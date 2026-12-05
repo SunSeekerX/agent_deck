@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AgentDeck — 次世代多 AI 编程智能体原生 GPU 控制台</title>
+    <meta
+      name="description"
+      content="AgentDeck (agent_deck) — 纯 Go 1.27 + MyGo 原生 GPU UI，零 WebView2 依赖。统一纳管 Windows、WSL 与 SSH 下 31 款 AI 编程智能体、五层原生数据底座、星型多协议路由网关与并发终端指挥塔。"
+    />
+    <meta name="theme-color" content="#060911" />
+    <link rel="icon" type="image/svg+xml" href="./brand_nexus.svg" />
+    <script>
+      // Synchronous anti-FOUC bootstrap: restores saved appearance/light-dark & RTL before first paint
+      ;(function () {
+        try {
+          var raw = window.localStorage.getItem('agent_deck_web_prefs_v1')
+          if (!raw) return
+          var p = JSON.parse(raw)
+          var mode = p && (p.appearance === 'light' || p.appearance === 'dark' || p.appearance === 'system') ? p.appearance : 'dark'
+          var resolved =
+            mode === 'system'
+              ? window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
+                ? 'light'
+                : 'dark'
+              : mode
+          var root = document.documentElement
+          root.classList.toggle('dark', resolved === 'dark')
+          root.classList.toggle('light', resolved === 'light')
+          if (p && p.language === 'ar') {
+            root.dir = 'rtl'
+            root.lang = 'ar'
+          }
+        } catch (_) {}
+      })()
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

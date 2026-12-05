@@ -1,0 +1,1213 @@
+package ui
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode"
+
+	appcfg "agent_deck/internal/core/config"
+	"agent_deck/internal/core/env"
+	"agent_deck/internal/core/host"
+	"agent_deck/internal/core/storage"
+	"agent_deck/internal/core/telemetry"
+	"agent_deck/internal/core/uikit"
+	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/uistore"
+	syncbundle "agent_deck/internal/modules/settings/sync_bundle"
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+)
+
+// stubHost 实现最小化测试宿主上下文，用于无头验证设置/历史/热力图三积木
+type stubHost struct {
+	uiMu          sync.Mutex
+	cfg           appcfg.Config
+	layout        appcfg.DataLayout
+	dataDir       string
+	snapDir       string
+	cfgPath       string
+	hub           *storage.Hub
+	demo          bool
+	active        host.ModuleID
+	query         string
+	overlays      *uistore.OverlayStack[*ui.Context, uikit.Palette]
+	events        *uistore.EventBus
+	services      *host.ServiceStore
+	saveQueues    *host.SaveCoordinator
+	toasts        []host.ToastSpec
+	confirms      []host.ConfirmSpec
+	navHistory    []host.ModuleID
+	copiedText    string
+	saveCount     int
+	refreshCount  int
+	relaunchCount int
+	startedAt     time.Time
+	envs          []envscan.Environment
+}
+
+func newStubHost(t *testing.T, demo bool) *stubHost {
+	t.Helper()
+	dir := t.TempDir()
+	layout := appcfg.DataLayout{
+		Root:         dir,
+		Mode:         appcfg.DataModePortable,
+		ConfigFile:   filepath.Join(dir, "config", "app.json"),
+		SnapshotsDir: filepath.Join(dir, "snapshots"),
+		BackupsDir:   filepath.Join(dir, "backups"),
+		LogsDir:      filepath.Join(dir, "logs"),
+	}
+	return &stubHost{
+		cfg:        appcfg.DefaultConfig(),
+		layout:     layout,
+		dataDir:    dir,
+		snapDir:    filepath.Join(dir, "snapshots"),
+		cfgPath:    layout.ConfigFile,
+		demo:       demo,
+		active:     host.ModuleSettings,
+		overlays:   &uistore.OverlayStack[*ui.Context, uikit.Palette]{},
+		events:     uistore.NewEventBus(),
+		services:   host.NewServiceStore(),
+		saveQueues: host.NewSaveCoordinator(),
+		startedAt:  time.Now().Add(-5 * time.Minute),
+	}
+}
+
+func (s *stubHost) ActiveModule() host.ModuleID { return s.active }
+func (s *stubHost) Navigate(id host.ModuleID, payload any) {
+	s.active = id
+	s.navHistory = append(s.navHistory, id)
+}
+func (s *stubHost) SetSidebarMode(mode string)            {}
+func (s *stubHost) Confirm(spec host.ConfirmSpec)         { s.confirms = append(s.confirms, spec) }
+func (s *stubHost) OpenFileLock(spec host.FileLockSpec)   {}
+func (s *stubHost) Toast(spec host.ToastSpec)             { s.toasts = append(s.toasts, spec) }
+func (s *stubHost) Notify(spec host.NotificationSpec)     {}
+func (s *stubHost) TrackFeature(cat, act, tgt string, props map[string]any) {
+}
+func (s *stubHost) UpdateUI(fn func()) {
+	s.uiMu.Lock()
+	defer s.uiMu.Unlock()
+	fn()
+}
+func (s *stubHost) Config() appcfg.Config                                       { return s.cfg }
+func (s *stubHost) UpdateConfig(fn func(*appcfg.Config))                        { fn(&s.cfg) }
+func (s *stubHost) SaveConfigAsync()                                            { s.saveCount++ }
+func (s *stubHost) Layout() appcfg.DataLayout                                   { return s.layout }
+func (s *stubHost) DataDir() string                                             { return s.dataDir }
+func (s *stubHost) SnapDir() string                                             { return s.snapDir }
+func (s *stubHost) ConfigPath() string                                          { return s.cfgPath }
+func (s *stubHost) Hub() *storage.Hub                                           { return s.hub }
+func (s *stubHost) Writable() bool                                              { return true }
+func (s *stubHost) IsDemo() bool                                                { return s.demo }
+func (s *stubHost) IsDev() bool                                                 { return true }
+func (s *stubHost) DisableDesktop() bool                                        { return true }
+func (s *stubHost) IsRTL() bool                                                 { return false }
+func (s *stubHost) IsCJK() bool                                                 { return true }
+func (s *stubHost) EffectiveLocale() string                                     { return "zh-CN" }
+func (s *stubHost) StartedAt() time.Time                                        { return s.startedAt }
+func (s *stubHost) Query() string                                               { return s.query }
+func (s *stubHost) SetQuery(q string)                                           { s.query = q }
+func (s *stubHost) Window() *mygo.Window                                        { return nil }
+func (s *stubHost) Overlays() *uistore.OverlayStack[*ui.Context, uikit.Palette] { return s.overlays }
+func (s *stubHost) Events() *uistore.EventBus                                   { return s.events }
+func (s *stubHost) Services() *host.ServiceStore                                { return s.services }
+func (s *stubHost) SaveQueues() *host.SaveCoordinator                           { return s.saveQueues }
+func (s *stubHost) Terminal() host.TerminalPort                                 { return nil }
+func (s *stubHost) Editor() host.EditorPort                                     { return nil }
+func (s *stubHost) CopyToClipboard(text string)                                 { s.copiedText = text }
+func (s *stubHost) Environments() []envscan.Environment                         { return s.envs }
+func (s *stubHost) RefreshAll()                                                 { s.refreshCount++ }
+func (s *stubHost) RecordChange(rec appcfg.ChangeRecord)                        {}
+func (s *stubHost) RefreshChangeLogs()                                          {}
+func (s *stubHost) ShowAndFocus()                                               {}
+func (s *stubHost) RequestQuitForRelaunch()                                     { s.relaunchCount++ }
+
+func TestFeaturesSharedControllerAndRoutes(t *testing.T) {
+	h := newStubHost(t, true)
+	sf := NewSettingsFeature()
+	hf := NewHistoryFeature()
+	hm := NewHeatmapFeature()
+
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("SettingsFeature.Init failed: %v", err)
+	}
+	if err := hf.Init(h); err != nil {
+		t.Fatalf("HistoryFeature.Init failed: %v", err)
+	}
+	if err := hm.Init(h); err != nil {
+		t.Fatalf("HeatmapFeature.Init failed: %v", err)
+	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
+
+	if sf.ID() != host.ModuleSettings || hf.ID() != host.ModuleHistory || hm.ID() != host.ModuleHeatmap {
+		t.Fatalf("unexpected module IDs: %q %q %q", sf.ID(), hf.ID(), hm.ID())
+	}
+	if sf.Controller() == nil || sf.Controller() != hf.Controller() || sf.Controller() != hm.Controller() {
+		t.Fatal("expected all three features to share a single Controller via HostContext ServiceStore")
+	}
+
+	// RouteReceiver 跳转校验
+	sf.OnNavigate("about")
+	if sf.Controller().settingsSection != "about" || !sf.Controller().about.SnapshotLoaded {
+		t.Fatalf("expected about section loaded, got section=%q loaded=%v", sf.Controller().settingsSection, sf.Controller().about.SnapshotLoaded)
+	}
+	sf.OnNavigate("sync")
+	if sf.Controller().settingsSection != "storage" {
+		t.Fatalf("expected sync route to jump to storage section, got %q", sf.Controller().settingsSection)
+	}
+	sf.OnNavigate(RoutePayload{Section: "appearance", Overlay: "ui_font"})
+	if sf.Controller().settingsSection != "appearance" || !sf.Controller().settingsUIFontModalOpen {
+		t.Fatalf("expected appearance + ui font modal open")
+	}
+	hm.OnNavigate("onboarding")
+	if !sf.Controller().roleOnboardingOpen {
+		t.Fatal("expected heatmap onboarding route to open role onboarding modal")
+	}
+
+	if len(sf.Commands()) == 0 || len(hf.Commands()) == 0 || len(hm.Commands()) == 0 {
+		t.Fatal("expected non-empty commands on all three features")
+	}
+}
+
+func TestOverlaysRegistrationAndEscapeDismissal(t *testing.T) {
+	h := newStubHost(t, true)
+	sf, _, _ := NewFeatureSet()
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
+	ctrl := sf.Controller()
+
+	if h.Overlays().Len() != 5 {
+		t.Fatalf("expected 5 overlays registered, got %d", h.Overlays().Len())
+	}
+
+	ctrl.OpenDrawer()
+	ctrl.OpenUIFontPickerModal()
+	ctrl.OpenMonoFontPickerModal()
+	ctrl.OpenSyncBundleModal()
+	ctrl.OpenRoleOnboarding()
+
+	if h.Overlays().TopOpenID() != overlayRoleOnboarding {
+		t.Fatalf("expected top overlay %q, got %q", overlayRoleOnboarding, h.Overlays().TopOpenID())
+	}
+	// 最高优先级 RoleOnboarding(52) 先关闭
+	if !h.Overlays().HandleEscape() || ctrl.roleOnboardingOpen {
+		t.Fatal("expected Escape to close RoleOnboarding first")
+	}
+	// 依次关闭 SyncBundle(50), MonoFont(49), UIFont(48), Drawer(22)
+	for i := 0; i < 4; i++ {
+		if !h.Overlays().HandleEscape() {
+			t.Fatalf("expected Escape #%d to close an overlay", i+2)
+		}
+	}
+	if h.Overlays().TopOpenID() != "" {
+		t.Fatalf("expected all overlays closed after 5 Escapes, still open: %q", h.Overlays().TopOpenID())
+	}
+}
+
+func TestAsyncBackupAndHistorySnapshotState(t *testing.T) {
+	h := newStubHost(t, false)
+	sf, hf, _ := NewFeatureSet()
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	if err := hf.Init(h); err != nil {
+		t.Fatalf("History Init failed: %v", err)
+	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
+	ctrl := sf.Controller()
+
+	// 创建临时快照文件与目标文件，验证异步 HistorySnapCache
+	snapFile := filepath.Join(h.SnapDir(), "claude_settings.snap")
+	targetFile := filepath.Join(h.DataDir(), "target.json")
+	if err := os.MkdirAll(filepath.Dir(snapFile), 0o700); err != nil {
+		t.Fatalf("mkdir snapDir: %v", err)
+	}
+	if err := os.WriteFile(snapFile, []byte(`{"model":"claude-sonnet-4"}`), 0o600); err != nil {
+		t.Fatalf("write snap: %v", err)
+	}
+	if err := os.WriteFile(targetFile, []byte(`{"model":"claude-opus-4"}`), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+
+	rec := appcfg.ChangeRecord{
+		ID:           "chg-test-1",
+		Timestamp:    time.Now().UTC(),
+		Category:     "agent_config",
+		Action:       "Save Config",
+		AgentID:      "claude_code",
+		AgentName:    "Claude Code",
+		TargetPath:   targetFile,
+		SnapshotPath: snapFile,
+		CanRollback:  true,
+	}
+	ctrl.prependChangeRecord(rec)
+	uistore.Publish(h.Events(), host.ChangeLogAppendedEvent{Category: rec.Category, RecordID: rec.ID})
+	if len(ctrl.changeLogs) == 0 || ctrl.changeLogs[0].ID != "chg-test-1" {
+		t.Fatalf("expected changelog record prepended, got %d", len(ctrl.changeLogs))
+	}
+
+	var snapSt HistorySnapStatus
+	snapReady := false
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		h.UpdateUI(func() {
+			if st, ok := ctrl.ensureHistorySnapChecked(rec); ok && st.Ready {
+				snapSt = st
+				snapReady = true
+			}
+		})
+		if snapReady {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !snapReady {
+		t.Fatal("timed out waiting for async history snapshot verification")
+	}
+	if !snapSt.Exists || !snapSt.FileExists {
+		t.Fatalf("expected snapshot and target to exist, got %+v", snapSt)
+	}
+
+	// 验证 demo 备份创建、校验、迁移包和角色切换
+	hDemo := newStubHost(t, true)
+	sfDemo := NewSettingsFeature()
+	if err := sfDemo.Init(hDemo); err != nil {
+		t.Fatalf("demo Init failed: %v", err)
+	}
+	defer func() { _ = sfDemo.Shutdown(context.Background()) }()
+	sfDemo.LoadDemoData()
+	dc := sfDemo.Controller()
+
+	beforeBk := len(dc.backups)
+	dc.createManualBackupAsync()
+	if len(dc.backups) != beforeBk+1 {
+		t.Fatalf("expected demo backup count to increment from %d to %d, got %d", beforeBk, beforeBk+1, len(dc.backups))
+	}
+	dc.verifyBackupAsync(dc.backups[0].DirPath)
+	if !dc.backupVerify[dc.backups[0].DirPath].OK {
+		t.Fatal("expected demo backup verify OK")
+	}
+
+	// 同步包演示导出、解析与合入
+	dc.syncBundle.ExportPassphrase = "secret-pass-123"
+	dc.exportSyncBundleAsync()
+	if dc.syncBundle.ExportLastPath == "" {
+		t.Fatal("expected demo sync bundle export path")
+	}
+	dc.syncBundle.ImportPassphrase = "secret-pass-123"
+	dc.inspectSyncBundleAsync()
+	if dc.syncBundle.ImportSummary == nil || !dc.syncBundleModalOpen {
+		t.Fatal("expected sync bundle inspect to populate summary and open modal")
+	}
+	dc.applySyncBundleAsync()
+	if dc.syncBundle.ImportLastReport == nil || dc.syncBundleModalOpen {
+		t.Fatal("expected sync bundle apply to record report and close modal")
+	}
+
+	// 角色切换
+	dc.applyUserRole("devops_ssh", true)
+	if hDemo.Config().UserRole != "devops_ssh" || !hDemo.Config().OnboardingDone {
+		t.Fatalf("expected role persisted, got %q onboarded=%v", hDemo.Config().UserRole, hDemo.Config().OnboardingDone)
+	}
+}
+
+func TestHeadlessRenderLightAndDark(t *testing.T) {
+	h := newStubHost(t, true)
+	sf, hf, hm := NewFeatureSet()
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("Settings Init failed: %v", err)
+	}
+	if err := hf.Init(h); err != nil {
+		t.Fatalf("History Init failed: %v", err)
+	}
+	if err := hm.Init(h); err != nil {
+		t.Fatalf("Heatmap Init failed: %v", err)
+	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
+	sf.LoadDemoData()
+	ctrl := sf.Controller()
+
+	palettes := []struct {
+		name string
+		p    uikit.Palette
+	}{
+		{"light", uikit.SoftLightPalette()},
+		{"dark", uikit.ObsidianDarkPalette()},
+	}
+
+	sections := []string{"general", "appearance", "terminal", "gateway", "storage", "heatmap", "about"}
+	for _, pal := range palettes {
+		p := pal.p
+		for _, sec := range sections {
+			ctrl.settingsSection = sec
+			if sec == "appearance" {
+				ctrl.settingsUIFontPickerOpen = true
+				ctrl.settingsMonoFontPickerOpen = true
+			}
+			tt := ui.NewTester(func(c *ui.Context) {
+				ui.Column(c).Fill().Children(func() {
+					sf.Render(c, p)
+				})
+			}, 1280, 800)
+			tt.Frame()
+		}
+
+		// History feature headless render
+		ttHist := ui.NewTester(func(c *ui.Context) {
+			ui.Column(c).Fill().Children(func() {
+				hf.Render(c, p)
+			})
+		}, 1280, 800)
+		ttHist.Frame()
+
+		// Heatmap feature headless render
+		ttHM := ui.NewTester(func(c *ui.Context) {
+			ui.Column(c).Fill().Children(func() {
+				hm.Render(c, p)
+			})
+		}, 1280, 800)
+		ttHM.Frame()
+
+		// All 5 Overlays headless render
+		ctrl.OpenDrawer()
+		ctrl.OpenUIFontPickerModal()
+		ctrl.OpenMonoFontPickerModal()
+		ctrl.OpenRoleOnboarding()
+		ctrl.seedDemoSyncBundlePreview()
+		ctrl.OpenSyncBundleModal()
+
+		ttOv := ui.NewTester(func(c *ui.Context) {
+			ui.Column(c).Fill().Children(func() {
+				h.Overlays().RenderAll(c, p)
+			})
+		}, 1280, 800)
+		ttOv.Frame()
+	}
+}
+
+func TestSharedTelemetryCollectorReuseAndShutdown(t *testing.T) {
+	// 1. When HostContext registers a shared *telemetry.Collector, settings Controller reuses exact pointer and does NOT close it on Shutdown.
+	h := newStubHost(t, false)
+	shared := telemetry.NewCollector("", "test-v1", "ai_coder", true)
+	defer shared.Close()
+	host.ProvideService[*telemetry.Collector](h, shared)
+
+	sf, _, hm := NewFeatureSet()
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("SettingsFeature.Init failed: %v", err)
+	}
+	if err := hm.Init(h); err != nil {
+		t.Fatalf("HeatmapFeature.Init failed: %v", err)
+	}
+
+	ctrl := sf.Controller()
+	if ctrl.Telemetry() != shared {
+		t.Fatalf("expected Controller to reuse exact shared *telemetry.Collector pointer, got %p vs %p", ctrl.Telemetry(), shared)
+	}
+	if ctrl.ownsTelemetry {
+		t.Fatal("expected ownsTelemetry=false when reusing host shared collector")
+	}
+
+	// Events tracked by the host on shared collector must be immediately visible via Controller.Telemetry().
+	shared.Track(telemetry.CategoryClick, "host.topbar.refresh", "shell", nil)
+	shared.Flush()
+	snap := ctrl.Telemetry().Snapshot()
+	if snap.TotalEvents == 0 {
+		t.Fatalf("expected shared collector events visible via Controller.Telemetry(), got snapshot=%+v", snap)
+	}
+
+	// Shutting down SettingsFeature must NOT close the host-owned shared collector.
+	if err := sf.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+	shared.Track(telemetry.CategoryNav, "after.settings.shutdown", "shell", nil)
+	shared.Flush()
+	afterSnap := shared.Snapshot()
+	if afterSnap.TotalEvents <= snap.TotalEvents {
+		t.Fatalf("expected shared collector to remain open after settings Shutdown: before=%d after=%d", snap.TotalEvents, afterSnap.TotalEvents)
+	}
+
+	// 2. Fallback: without shared collector registered on HostContext, Controller creates and owns its own collector.
+	hIso := newStubHost(t, false)
+	sfIso := NewSettingsFeature()
+	if err := sfIso.Init(hIso); err != nil {
+		t.Fatalf("isolated Init failed: %v", err)
+	}
+	if sfIso.Controller().Telemetry() == nil || !sfIso.Controller().ownsTelemetry {
+		t.Fatalf("expected isolated Controller to create and own standalone collector: ptr=%v owns=%v",
+			sfIso.Controller().Telemetry(), sfIso.Controller().ownsTelemetry)
+	}
+	if err := sfIso.Shutdown(context.Background()); err != nil {
+		t.Fatalf("isolated Shutdown failed: %v", err)
+	}
+}
+
+type stubRestorePort struct {
+	mu        sync.Mutex
+	calls     int
+	lastDir   string
+	lastID    string
+	returnErr error
+}
+
+func (p *stubRestorePort) RestoreBackup(dir, id string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	p.lastDir = dir
+	p.lastID = id
+	return p.returnErr
+}
+
+func TestRestoreBackupDelegatesToHostStorageRestorePort(t *testing.T) {
+	// 1. 未注册 StorageRestorePort 时必须明确报错，绝不直接调用 storage.RestoreBackupToLayout
+	hNoPort := newStubHost(t, false)
+	sfNoPort := NewSettingsFeature()
+	if err := sfNoPort.Init(hNoPort); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = sfNoPort.Shutdown(context.Background()) }()
+	ctrlNoPort := sfNoPort.Controller()
+	ctrlNoPort.restoreBackupAsync(storage.BackupInfo{ID: "bk-1", DirPath: filepath.Join(hNoPort.DataDir(), "backups", "bk-1")})
+	if ctrlNoPort.backupRestoring {
+		t.Fatal("expected restoreBackupAsync to abort synchronously when StorageRestorePort is unregistered")
+	}
+	if len(hNoPort.toasts) == 0 || hNoPort.toasts[len(hNoPort.toasts)-1].Kind != "error" {
+		t.Fatalf("expected error toast when StorageRestorePort missing, got %+v", hNoPort.toasts)
+	}
+
+	// 2. 已注册 StorageRestorePort 时委托给宿主协调还原
+	h := newStubHost(t, false)
+	port := &stubRestorePort{}
+	host.ProvideService[host.StorageRestorePort](h, port)
+	sf := NewSettingsFeature()
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
+	ctrl := sf.Controller()
+
+	bkDir := filepath.Join(h.DataDir(), "backups", "bk-2")
+	ctrl.restoreBackupAsync(storage.BackupInfo{ID: "bk-2", DirPath: bkDir})
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		var busy bool
+		h.UpdateUI(func() { busy = ctrl.backupRestoring })
+		if !busy {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	port.mu.Lock()
+	calls, lastDir, lastID := port.calls, port.lastDir, port.lastID
+	port.mu.Unlock()
+	if calls != 1 || lastDir != bkDir || lastID != "bk-2" {
+		t.Fatalf("expected StorageRestorePort called once with (%q, %q), got calls=%d (%q, %q)", bkDir, "bk-2", calls, lastDir, lastID)
+	}
+
+	// 3. 还原错误透传为 error toast
+	port.returnErr = errors.New("backup checksum mismatch")
+	ctrl.restoreBackupAsync(storage.BackupInfo{ID: "bk-bad", DirPath: bkDir})
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		var busy bool
+		h.UpdateUI(func() { busy = ctrl.backupRestoring })
+		if !busy {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var lastToast host.ToastSpec
+	var toastCount int
+	h.UpdateUI(func() {
+		toastCount = len(h.toasts)
+		if toastCount > 0 {
+			lastToast = h.toasts[toastCount-1]
+		}
+	})
+	if toastCount == 0 || lastToast.Kind != "error" {
+		t.Fatalf("expected error toast on restore failure, got count=%d last=%+v", toastCount, lastToast)
+	}
+}
+
+func TestSyncBundleInspectReloadsWhenPathChanges(t *testing.T) {
+	h := newStubHost(t, false)
+	sf := NewSettingsFeature()
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
+	ctrl := sf.Controller()
+
+	tmp := t.TempDir()
+	cfgA := appcfg.DefaultConfig()
+	cfgA.ThemePreset = "nord"
+	blobA, err := syncbundle.SealBundle(syncbundle.BundlePayload{
+		SchemaVersion: syncbundle.CurrentSchemaVersion,
+		AppVersion:    "v10",
+		MachineHint:   "HOST-A",
+		Config:        &cfgA,
+	}, "pass-alpha-123")
+	if err != nil {
+		t.Fatalf("SealBundle A: %v", err)
+	}
+	pathA := filepath.Join(tmp, "bundle_a"+syncbundle.BundleFileExtension)
+	if err := os.WriteFile(pathA, blobA, 0o600); err != nil {
+		t.Fatalf("write bundle A: %v", err)
+	}
+
+	cfgBSamePass := appcfg.DefaultConfig()
+	cfgBSamePass.ThemePreset = "tokyo_night"
+	blobBSamePass, err := syncbundle.SealBundle(syncbundle.BundlePayload{
+		SchemaVersion: syncbundle.CurrentSchemaVersion,
+		AppVersion:    "v11",
+		MachineHint:   "HOST-B-SAME-PASS",
+		Config:        &cfgBSamePass,
+	}, "pass-alpha-123")
+	if err != nil {
+		t.Fatalf("SealBundle B same pass: %v", err)
+	}
+	pathBSamePass := filepath.Join(tmp, "bundle_b_same"+syncbundle.BundleFileExtension)
+	if err := os.WriteFile(pathBSamePass, blobBSamePass, 0o600); err != nil {
+		t.Fatalf("write bundle B same pass: %v", err)
+	}
+
+	cfgBDiffPass := appcfg.DefaultConfig()
+	cfgBDiffPass.ThemePreset = "dracula"
+	blobBDiffPass, err := syncbundle.SealBundle(syncbundle.BundlePayload{
+		SchemaVersion: syncbundle.CurrentSchemaVersion,
+		AppVersion:    "v12",
+		MachineHint:   "HOST-B-DIFF-PASS",
+		Config:        &cfgBDiffPass,
+	}, "pass-beta-456")
+	if err != nil {
+		t.Fatalf("SealBundle B diff pass: %v", err)
+	}
+	pathBDiffPass := filepath.Join(tmp, "bundle_b_diff"+syncbundle.BundleFileExtension)
+	if err := os.WriteFile(pathBDiffPass, blobBDiffPass, 0o600); err != nil {
+		t.Fatalf("write bundle B diff pass: %v", err)
+	}
+
+	waitInspect := func() {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			var busy bool
+			h.UpdateUI(func() { busy = ctrl.syncBundle.ImportBusy })
+			if !busy {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for inspectSyncBundleAsync")
+	}
+
+	// 1. 预览包 A
+	ctrl.syncBundle.ImportFilePath = pathA
+	ctrl.syncBundle.ImportPassphrase = "pass-alpha-123"
+	ctrl.inspectSyncBundleAsync()
+	waitInspect()
+	if ctrl.syncBundle.ImportSummary == nil || ctrl.syncBundle.ImportSummary.MachineHint != "HOST-A" {
+		t.Fatalf("expected bundle A summary, got %+v (err=%q)", ctrl.syncBundle.ImportSummary, ctrl.syncBundle.ImportErr)
+	}
+	if ctrl.syncBundle.ImportBlobOrigin != "file" || ctrl.syncBundle.ImportBlobPath != pathA {
+		t.Fatalf("unexpected blob origin/path for A: origin=%q path=%q", ctrl.syncBundle.ImportBlobOrigin, ctrl.syncBundle.ImportBlobPath)
+	}
+
+	// 2. 更换路径为同口令的包 B：必须从磁盘重新读取 B，绝不复用缓存的 A
+	ctrl.syncBundle.ImportFilePath = pathBSamePass
+	ctrl.inspectSyncBundleAsync()
+	waitInspect()
+	if ctrl.syncBundle.ImportSummary == nil || ctrl.syncBundle.ImportSummary.MachineHint != "HOST-B-SAME-PASS" {
+		t.Fatalf("expected bundle B (same pass) after path change, got %+v (err=%q)", ctrl.syncBundle.ImportSummary, ctrl.syncBundle.ImportErr)
+	}
+	if ctrl.syncBundle.ImportPayload == nil || ctrl.syncBundle.ImportPayload.Config == nil || ctrl.syncBundle.ImportPayload.Config.ThemePreset != "tokyo_night" {
+		t.Fatalf("expected bundle B config tokyo_night, got %+v", ctrl.syncBundle.ImportPayload)
+	}
+	if ctrl.syncBundle.ImportBlobPath != pathBSamePass {
+		t.Fatalf("expected ImportBlobPath=%q, got %q", pathBSamePass, ctrl.syncBundle.ImportBlobPath)
+	}
+
+	// 3. 更换路径为不同口令的包 B（仍用旧口令）：必须失败并清空陈旧预览，绝不残留旧包
+	ctrl.syncBundle.ImportFilePath = pathBDiffPass
+	ctrl.inspectSyncBundleAsync()
+	waitInspect()
+	if ctrl.syncBundle.ImportErr == "" || ctrl.syncBundle.ImportPayload != nil || ctrl.syncBundle.ImportSummary != nil || len(ctrl.syncBundle.ImportRawBlob) != 0 {
+		t.Fatalf("expected stale preview cleared on wrong passphrase for new file: err=%q payload=%v summary=%v blobLen=%d",
+			ctrl.syncBundle.ImportErr, ctrl.syncBundle.ImportPayload, ctrl.syncBundle.ImportSummary, len(ctrl.syncBundle.ImportRawBlob))
+	}
+
+	// 4. 输入正确口令后成功读取包 B
+	ctrl.syncBundle.ImportPassphrase = "pass-beta-456"
+	ctrl.inspectSyncBundleAsync()
+	waitInspect()
+	if ctrl.syncBundle.ImportErr != "" || ctrl.syncBundle.ImportSummary == nil || ctrl.syncBundle.ImportSummary.MachineHint != "HOST-B-DIFF-PASS" {
+		t.Fatalf("expected bundle B (diff pass) decoded cleanly, got summary=%+v err=%q", ctrl.syncBundle.ImportSummary, ctrl.syncBundle.ImportErr)
+	}
+	if ctrl.syncBundle.ImportPayload == nil || ctrl.syncBundle.ImportPayload.Config == nil || ctrl.syncBundle.ImportPayload.Config.ThemePreset != "dracula" {
+		t.Fatalf("expected bundle B config dracula, got %+v", ctrl.syncBundle.ImportPayload)
+	}
+
+	// 5. WebDAV 内存包回退场景：当 ImportFilePath 为空且 ImportRawBlob 来自 WebDAV 时仍可正常解密预览
+	ctrl.syncBundle.ImportFilePath = ""
+	ctrl.syncBundle.ImportRawBlob = blobA
+	ctrl.syncBundle.ImportBlobOrigin = "webdav"
+	ctrl.syncBundle.ImportBlobPath = ""
+	ctrl.syncBundle.ImportPassphrase = "pass-alpha-123"
+	ctrl.inspectSyncBundleAsync()
+	waitInspect()
+	if ctrl.syncBundle.ImportErr != "" || ctrl.syncBundle.ImportSummary == nil || ctrl.syncBundle.ImportSummary.MachineHint != "HOST-A" || ctrl.syncBundle.ImportBlobOrigin != "webdav" {
+		t.Fatalf("expected WebDAV memory blob inspect to succeed, got summary=%+v origin=%q err=%q", ctrl.syncBundle.ImportSummary, ctrl.syncBundle.ImportBlobOrigin, ctrl.syncBundle.ImportErr)
+	}
+}
+
+func TestSyncBundleInspectDiscardsStaleResultWhenPathChangesInFlight(t *testing.T) {
+	tmp := t.TempDir()
+	const pass = "pass-race-123"
+
+	cfgA := appcfg.DefaultConfig()
+	cfgA.ThemePreset = "nord"
+	blobA, err := syncbundle.SealBundle(syncbundle.BundlePayload{
+		SchemaVersion: syncbundle.CurrentSchemaVersion,
+		AppVersion:    "v20",
+		MachineHint:   "HOST-A",
+		Config:        &cfgA,
+	}, pass)
+	if err != nil {
+		t.Fatalf("SealBundle A: %v", err)
+	}
+	pathA := filepath.Join(tmp, "bundle_a"+syncbundle.BundleFileExtension)
+	if err := os.WriteFile(pathA, blobA, 0o600); err != nil {
+		t.Fatalf("write bundle A: %v", err)
+	}
+
+	cfgB := appcfg.DefaultConfig()
+	cfgB.ThemePreset = "tokyo_night"
+	blobB, err := syncbundle.SealBundle(syncbundle.BundlePayload{
+		SchemaVersion: syncbundle.CurrentSchemaVersion,
+		AppVersion:    "v21",
+		MachineHint:   "HOST-B",
+		Config:        &cfgB,
+	}, pass)
+	if err != nil {
+		t.Fatalf("SealBundle B: %v", err)
+	}
+	pathB := filepath.Join(tmp, "bundle_b"+syncbundle.BundleFileExtension)
+	if err := os.WriteFile(pathB, blobB, 0o600); err != nil {
+		t.Fatalf("write bundle B: %v", err)
+	}
+
+	// 场景 1：预览 A 阻塞解密期间更换路径为 B，不重新点击预览直接放行 A -> A 迟到结果不得回写或弹窗
+	t.Run("change_path_without_repreview_discards_late_A", func(t *testing.T) {
+		h := newStubHost(t, false)
+		sf := NewSettingsFeature()
+		if err := sf.Init(h); err != nil {
+			t.Fatalf("Init failed: %v", err)
+		}
+		defer func() { _ = sf.Shutdown(context.Background()) }()
+		ctrl := sf.Controller()
+
+		aStarted := make(chan struct{})
+		releaseA := make(chan struct{})
+		aReturned := make(chan struct{})
+		ctrl.syncBundle.importOpenFn = func(blob []byte, p string) (syncbundle.BundlePayload, error) {
+			if bytes.Equal(blob, blobA) {
+				close(aStarted)
+				<-releaseA
+				defer close(aReturned)
+			}
+			return syncbundle.OpenBundle(blob, p)
+		}
+
+		h.UpdateUI(func() {
+			ctrl.syncBundle.ImportFilePath = pathA
+			ctrl.syncBundle.ImportPassphrase = pass
+			ctrl.inspectSyncBundleAsync()
+		})
+
+		select {
+		case <-aStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for inspect A to enter decryption")
+		}
+
+		var toastsBefore int
+		h.UpdateUI(func() {
+			ctrl.syncBundle.ImportFilePath = pathB
+			ctrl.onImportFilePathChanged()
+			toastsBefore = len(h.toasts)
+			if ctrl.syncBundle.ImportBusy {
+				t.Fatalf("expected ImportBusy reset to false on path change so user can immediately preview B")
+			}
+		})
+
+		close(releaseA)
+		select {
+		case <-aReturned:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for stale inspect A to finish")
+		}
+		time.Sleep(40 * time.Millisecond)
+
+		h.UpdateUI(func() {
+			if ctrl.syncBundle.ImportPayload != nil || ctrl.syncBundle.ImportSummary != nil || len(ctrl.syncBundle.ImportRawBlob) != 0 {
+				t.Fatalf("stale inspect A leaked into preview state: payload=%v summary=%+v blobLen=%d",
+					ctrl.syncBundle.ImportPayload, ctrl.syncBundle.ImportSummary, len(ctrl.syncBundle.ImportRawBlob))
+			}
+			if ctrl.syncBundleModalOpen {
+				t.Fatal("stale inspect A must not open sync bundle modal")
+			}
+			if ctrl.syncBundle.ImportErr != "" || len(h.toasts) != toastsBefore {
+				t.Fatalf("stale inspect A must not set error or emit toast: err=%q toasts=%d (want %d)",
+					ctrl.syncBundle.ImportErr, len(h.toasts), toastsBefore)
+			}
+		})
+	})
+
+	// 场景 2：预览 A 阻塞期间更换路径为 B 并立即预览 B，待 B 完成后再放行迟到的 A -> 状态必须严格保持为 B
+	t.Run("change_path_and_preview_B_keeps_B_when_late_A_returns", func(t *testing.T) {
+		h := newStubHost(t, false)
+		sf := NewSettingsFeature()
+		if err := sf.Init(h); err != nil {
+			t.Fatalf("Init failed: %v", err)
+		}
+		defer func() { _ = sf.Shutdown(context.Background()) }()
+		ctrl := sf.Controller()
+
+		aStarted := make(chan struct{})
+		releaseA := make(chan struct{})
+		aReturned := make(chan struct{})
+		ctrl.syncBundle.importOpenFn = func(blob []byte, p string) (syncbundle.BundlePayload, error) {
+			if bytes.Equal(blob, blobA) {
+				close(aStarted)
+				<-releaseA
+				defer close(aReturned)
+			}
+			return syncbundle.OpenBundle(blob, p)
+		}
+
+		h.UpdateUI(func() {
+			ctrl.syncBundle.ImportFilePath = pathA
+			ctrl.syncBundle.ImportPassphrase = pass
+			ctrl.inspectSyncBundleAsync()
+		})
+
+		select {
+		case <-aStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for inspect A to enter decryption")
+		}
+
+		h.UpdateUI(func() {
+			ctrl.syncBundle.ImportFilePath = pathB
+			ctrl.onImportFilePathChanged()
+			ctrl.inspectSyncBundleAsync()
+		})
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			var ready bool
+			h.UpdateUI(func() {
+				ready = !ctrl.syncBundle.ImportBusy && ctrl.syncBundle.ImportSummary != nil
+			})
+			if ready {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		h.UpdateUI(func() {
+			if ctrl.syncBundle.ImportSummary == nil || ctrl.syncBundle.ImportSummary.MachineHint != "HOST-B" {
+				t.Fatalf("expected bundle B summary ready before releasing A, got %+v (err=%q)", ctrl.syncBundle.ImportSummary, ctrl.syncBundle.ImportErr)
+			}
+		})
+
+		// 放行迟到的 A
+		close(releaseA)
+		select {
+		case <-aReturned:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for late inspect A to finish")
+		}
+		time.Sleep(40 * time.Millisecond)
+
+		h.UpdateUI(func() {
+			if ctrl.syncBundle.ImportSummary == nil || ctrl.syncBundle.ImportSummary.MachineHint != "HOST-B" {
+				t.Fatalf("late inspect A overwrote bundle B summary: %+v", ctrl.syncBundle.ImportSummary)
+			}
+			if ctrl.syncBundle.ImportPayload == nil || ctrl.syncBundle.ImportPayload.Config == nil || ctrl.syncBundle.ImportPayload.Config.ThemePreset != "tokyo_night" {
+				t.Fatalf("late inspect A overwrote bundle B payload: %+v", ctrl.syncBundle.ImportPayload)
+			}
+			if ctrl.syncBundle.ImportBlobPath != pathB || !ctrl.syncBundleModalOpen {
+				t.Fatalf("expected bundle B blobPath=%q and modal open, got path=%q open=%v",
+					pathB, ctrl.syncBundle.ImportBlobPath, ctrl.syncBundleModalOpen)
+			}
+		})
+	})
+
+	// 场景 3：即便解密完成时 ctx 未取消，updateUI 回调中的路径与代次双校验仍必须丢弃过期 A
+	t.Run("ui_callback_guard_discards_stale_A_without_cancel", func(t *testing.T) {
+		h := newStubHost(t, false)
+		sf := NewSettingsFeature()
+		if err := sf.Init(h); err != nil {
+			t.Fatalf("Init failed: %v", err)
+		}
+		defer func() { _ = sf.Shutdown(context.Background()) }()
+		ctrl := sf.Controller()
+
+		aDone := make(chan struct{})
+		ctrl.syncBundle.importOpenFn = func(blob []byte, p string) (syncbundle.BundlePayload, error) {
+			payload, err := syncbundle.OpenBundle(blob, p)
+			h.UpdateUI(func() {
+				ctrl.syncBundle.ImportFilePath = pathB
+			})
+			close(aDone)
+			return payload, err
+		}
+
+		var toastsBefore int
+		h.UpdateUI(func() {
+			ctrl.syncBundle.ImportFilePath = pathA
+			ctrl.syncBundle.ImportPassphrase = pass
+			toastsBefore = len(h.toasts)
+			ctrl.inspectSyncBundleAsync()
+		})
+
+		select {
+		case <-aDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for inspect A openFn")
+		}
+		time.Sleep(40 * time.Millisecond)
+
+		h.UpdateUI(func() {
+			if ctrl.syncBundle.ImportPayload != nil || ctrl.syncBundle.ImportSummary != nil || ctrl.syncBundleModalOpen || len(h.toasts) != toastsBefore {
+				t.Fatalf("updateUI path guard failed to discard stale A: payload=%v summary=%+v open=%v toasts=%d/%d",
+					ctrl.syncBundle.ImportPayload, ctrl.syncBundle.ImportSummary, ctrl.syncBundleModalOpen, len(h.toasts), toastsBefore)
+			}
+		})
+	})
+}
+
+func TestAboutOpenSourceLibrariesClickable(t *testing.T) {
+	h := newStubHost(t, true)
+	h.cfg.Updater.GitHubRepo = "ssx/agent_deck"
+	sf, _, _ := NewFeatureSet()
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
+	sf.LoadDemoData()
+	ctrl := sf.Controller()
+	ctrl.settingsSection = "about"
+	ctrl.refreshAboutSnapshot()
+
+	var opened []string
+	ctrl.openURLFn = func(u string) error {
+		opened = append(opened, u)
+		return nil
+	}
+
+	p := uikit.SoftLightPalette()
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Children(func() {
+			sf.Render(c, p)
+		})
+	}, 1280, 2800)
+	tt.Frame()
+
+	// 1. 验证项目自身与所有开源库 GitHub 地址均明文展示在界面上
+	for _, mustURL := range []string{
+		"https://github.com/ssx/agent_deck",
+		"https://github.com/egoist/mygo",
+		"https://github.com/golang/go",
+		"https://github.com/tursodatabase/turso",
+		"https://github.com/duckdb/duckdb",
+		"https://github.com/ghostty-org/ghostty",
+		"https://github.com/zvec-ai/zvec-go",
+		"https://github.com/googlefonts/nunito",
+		"https://github.com/duckdb/duckdb-go",
+	} {
+		if !tt.HasText(mustURL) {
+			t.Fatalf("expected visible open-source URL %q in about page", mustURL)
+		}
+	}
+
+	// 2. 直接点击明文 GitHub 地址 -> 打开对应开源仓库
+	clickURLs := []string{
+		"https://github.com/ssx/agent_deck",
+		"https://github.com/egoist/mygo",
+		"https://github.com/ghostty-org/ghostty",
+		"https://github.com/googlefonts/nunito",
+		"https://github.com/duckdb/duckdb-go",
+	}
+	for _, u := range clickURLs {
+		if err := tt.Click(u); err != nil {
+			t.Fatalf("click URL %q failed: %v", u, err)
+		}
+	}
+	if len(opened) != len(clickURLs) {
+		t.Fatalf("opened URLs count = %d (%v), want %d (%v)", len(opened), opened, len(clickURLs), clickURLs)
+	}
+	for i, want := range clickURLs {
+		if opened[i] != want {
+			t.Errorf("opened[%d] = %q, want %q", i, opened[i], want)
+		}
+	}
+
+	// 3. 点击紧邻的「复制」按钮 -> 精确复制对应 GitHub 地址到剪贴板，且不误触打开浏览器
+	openedBeforeCopy := len(opened)
+	copyLabel := "复制"
+	if !tt.HasText(copyLabel) {
+		copyLabel = "Copy"
+	}
+	if !tt.HasText(copyLabel) {
+		t.Fatalf("expected Copy buttons rendered alongside open-source URLs")
+	}
+	for _, u := range []string{
+		"https://github.com/ssx/agent_deck",
+		"https://github.com/egoist/mygo",
+		"https://github.com/ghostty-org/ghostty",
+		"https://github.com/googlefonts/nunito",
+		"https://github.com/duckdb/duckdb-go",
+	} {
+		h.copiedText = ""
+		toastsBefore := len(h.toasts)
+		if err := tt.Click(copyLabel + " " + u); err != nil {
+			t.Fatalf("click Copy for %q failed: %v", u, err)
+		}
+		if h.copiedText != u {
+			t.Fatalf("copiedText = %q, want %q", h.copiedText, u)
+		}
+		if len(h.toasts) <= toastsBefore {
+			t.Fatalf("expected copy confirmation toast after copying %q", u)
+		}
+	}
+	if len(opened) != openedBeforeCopy {
+		t.Fatalf("clicking Copy buttons unexpectedly triggered openURL: before=%d after=%d (%v)", openedBeforeCopy, len(opened), opened)
+	}
+
+	// 4. 验证抽屉宽度（520px）下开源地址以单列完整渲染且同样可点击/可复制
+	ttDrawer := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Width(520).Padding(12).Gap(10).Children(func() {
+			ctrl.renderSettingsSectionAbout(c, p, 10, p.Card, true)
+		})
+	}, 520, 3200)
+	ttDrawer.Frame()
+	for _, mustURL := range []string{
+		"https://github.com/ghostty-org/ghostty",
+		"https://github.com/zvec-ai/zvec-go",
+		"https://github.com/googlefonts/nunito",
+		"https://github.com/googlefonts/rubik",
+	} {
+		if !ttDrawer.HasText(mustURL) {
+			t.Fatalf("drawer mode missing open-source URL %q", mustURL)
+		}
+	}
+}
+
+func TestAboutRefreshReloadsStorageStats(t *testing.T) {
+	h := newStubHost(t, false)
+	h.hub = &storage.Hub{Layout: h.layout}
+	sf, _, _ := NewFeatureSet()
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
+	ctrl := sf.Controller()
+	ctrl.settingsSection = "about"
+
+	// 首次刷新（初始空目录 -> 0 字节、0 备份）
+	ctrl.refreshAboutSnapshot()
+	waitUntil := func(cond func() bool) bool {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			ok := false
+			h.UpdateUI(func() {
+				ok = cond()
+			})
+			if ok {
+				return true
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		return false
+	}
+	if !waitUntil(func() bool { return !ctrl.storageStatsLoading }) {
+		t.Fatal("timed out waiting for initial storage stats refresh")
+	}
+	if ctrl.about.Snapshot.Storage.TotalDiskBytes != 0 || ctrl.about.Snapshot.Storage.BackupCount != 0 {
+		t.Fatalf("expected initial storage stats 0/0, got bytes=%d backups=%d",
+			ctrl.about.Snapshot.Storage.TotalDiskBytes, ctrl.about.Snapshot.Storage.BackupCount)
+	}
+
+	// 新增 4096 字节快照文件与 1 份备份清单，模拟磁盘状态变化
+	if err := os.MkdirAll(h.layout.SnapshotsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.layout.SnapshotsDir, "snap_4096.bin"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bkDir := filepath.Join(h.layout.BackupsDir, "bk-test-1")
+	if err := os.MkdirAll(bkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bkDir, "backup_manifest.json"), []byte(`{"id":"bk-test-1","reason":"manual"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 再次刷新快照 -> 异步重采 hub.Stats() 并回写 about.Snapshot.Storage
+	ctrl.refreshAboutSnapshot()
+	if !waitUntil(func() bool {
+		return ctrl.about.Snapshot.Storage.TotalDiskBytes >= 4096 && ctrl.about.Snapshot.Storage.BackupCount == 1
+	}) {
+		t.Fatalf("expected refreshed storage stats >=4096 bytes & 1 backup, got bytes=%d backups=%d",
+			ctrl.about.Snapshot.Storage.TotalDiskBytes, ctrl.about.Snapshot.Storage.BackupCount)
+	}
+}
+
+func TestAboutRuntimeMetricsLocalized(t *testing.T) {
+	origLocale := i18n.Active()
+	defer i18n.SetActive(origLocale)
+
+	h := newStubHost(t, true)
+	sf, _, _ := NewFeatureSet()
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
+	sf.LoadDemoData()
+	ctrl := sf.Controller()
+	ctrl.settingsSection = "about"
+	ctrl.refreshAboutSnapshot()
+	p := uikit.SoftLightPalette()
+
+	// 1. 简体中文界面：全部运行指标均应译为中文，不泄漏硬编码英文
+	i18n.SetActive("zh-Hans")
+	ttZH := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Children(func() {
+			sf.Render(c, p)
+		})
+	}, 1280, 1400)
+	ttZH.Frame()
+	for _, want := range []string{"堆内存占用", "活跃协程", "智能体", "本地存储"} {
+		if !ttZH.HasText(want) {
+			t.Fatalf("zh-Hans about page missing localized metric label %q", want)
+		}
+	}
+	for _, forbidden := range []string{"Heap Alloc", "Goroutines", "Storage"} {
+		if ttZH.HasText(forbidden) {
+			t.Fatalf("zh-Hans about page leaked hardcoded English metric label %q", forbidden)
+		}
+	}
+
+	// 2. 日语界面：验证多语言同步生效
+	i18n.SetActive("ja")
+	ttJA := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Children(func() {
+			sf.Render(c, p)
+		})
+	}, 1280, 1400)
+	ttJA.Frame()
+	for _, want := range []string{"ヒープ使用量", "ゴルーチン", "エージェント", "ローカル保存領域"} {
+		if !ttJA.HasText(want) {
+			t.Fatalf("ja about page missing localized metric label %q", want)
+		}
+	}
+}
+
+func TestASTImportBoundaryAndZeroCJK(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("ReadDir failed: %v", err)
+	}
+	fset := token.NewFileSet()
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s failed: %v", name, err)
+		}
+
+		// 1. 严格导入边界守卫
+		for _, imp := range file.Imports {
+			p, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				t.Fatalf("%s invalid import %s", name, imp.Path.Value)
+			}
+			if strings.HasPrefix(p, "agent_deck/") {
+				allowed := strings.HasPrefix(p, "agent_deck/internal/kit/") ||
+					strings.HasPrefix(p, "agent_deck/internal/core/") ||
+					strings.HasPrefix(p, "agent_deck/internal/drivers/") ||
+					p == "agent_deck/internal/modules/settings/sync_bundle" ||
+					strings.HasPrefix(p, "agent_deck/internal/modules/settings/sync_bundle/")
+				if !allowed {
+					t.Errorf("FORBIDDEN import %q in %s (must not import workbench, shell, or sibling modules)", p, name)
+				}
+			}
+		}
+
+		// 2. 非测试源码零硬编码中文字符守卫
+		ast.Inspect(file, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			val, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				return true
+			}
+			for _, r := range val {
+				if unicode.Is(unicode.Han, r) {
+					pos := fset.Position(lit.Pos())
+					t.Errorf("FORBIDDEN hardcoded CJK rune %q in string literal at %s:%d: %s", string(r), pos.Filename, pos.Line, lit.Value)
+					break
+				}
+			}
+			return true
+		})
+	}
+}
+
+func TestResolveEnvironmentForReloadPreservesWSLDistroAndHome(t *testing.T) {
+	h := newStubHost(t, false)
+	h.envs = []envscan.Environment{
+		{ID: "windows", Kind: envscan.KindWindows, Label: "Windows 11", HomeDir: `C:\Users\demo`},
+		{ID: "wsl:Ubuntu-24.04:demo", Kind: envscan.KindWSL, Distro: "Ubuntu-24.04", Label: "WSL · Ubuntu 24.04", HomeDir: `\\wsl.localhost\Ubuntu-24.04\home\demo`},
+	}
+	ctrl := &Controller{host: h}
+
+	// 1. 宿主环境列表命中时，完整保留 Distro 与 HomeDir
+	env, ok := ctrl.resolveEnvironmentForReload("wsl:Ubuntu-24.04:demo", "WSL · Ubuntu 24.04", `\\wsl.localhost\Ubuntu-24.04\home\demo\.codex\config.toml`)
+	if !ok || env.Kind != envscan.KindWSL || env.Distro != "Ubuntu-24.04" || env.HomeDir != `\\wsl.localhost\Ubuntu-24.04\home\demo` {
+		t.Fatalf("expected full WSL env from host, got ok=%v env=%+v", ok, env)
+	}
+
+	// 2. 宿主环境列表未命中但目标路径含 WSL UNC 路径时，从 UNC 路径安全还原 Distro 与 HomeDir
+	h.envs = nil
+	env2, ok2 := ctrl.resolveEnvironmentForReload("wsl:Debian", "Debian", `\\wsl.localhost\Debian\home\alice\.codex\config.toml`)
+	if !ok2 || env2.Distro != "Debian" || env2.HomeDir != `\\wsl.localhost\Debian\home\alice` {
+		t.Fatalf("expected WSL env parsed from UNC path, got ok=%v env=%+v", ok2, env2)
+	}
+
+	// 3. 既无宿主记录又无 UNC HomeDir 的不完整 WSL 记录必须返回 ok=false，阻止误扫 Windows 目录或默认发行版
+	_, ok3 := ctrl.resolveEnvironmentForReload("wsl:Unknown", "Unknown", "")
+	if ok3 {
+		t.Fatalf("incomplete WSL env without HomeDir must return ok=false")
+	}
+}

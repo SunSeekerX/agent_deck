@@ -1,0 +1,783 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"agent_deck/internal/core/config"
+	"agent_deck/internal/core/host"
+	"agent_deck/internal/core/model"
+	"agent_deck/internal/core/storage"
+	"agent_deck/internal/core/telemetry"
+	registry "agent_deck/internal/drivers/agents"
+	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/uistore"
+	costledger "agent_deck/internal/modules/cost_ledger"
+)
+
+const (
+	// maxSessionDetailLoadCount 限制单次后台账本计算惰性读取的本地会话详情上限，兼顾跨天/5h 精准度与流畅度。
+	maxSessionDetailLoadCount = 64
+	// maxSessionDetailFileBytes 限制单次惰性读取的单个会话源文件大小上限（20MB），避免超大历史文件阻塞。
+	maxSessionDetailFileBytes = 20 * 1024 * 1024
+)
+
+// costLedgerUIState 承载 AI 效能账本、缓存收益、5h/7d 配额雷达、贡献日历与可编辑单价表的视图状态。
+type costLedgerUIState struct {
+	// 账本汇总缓存与后台异步重算控制（热路径零磁盘 I/O 与零 O(N) 扫描）
+	Summary         costledger.LedgerSummary
+	HasSummary      bool
+	Loading         bool
+	LastComputedAt  time.Time
+	LastFingerprint string
+	PricingVersion  uint64
+	ComputeRunner   uistore.LatestRunner
+	SourceTab       int
+	LoadError       string
+	PricingRunner   uistore.LatestRunner
+
+	// 用户自定义模型单价覆盖状态（<dataDir>/config/model_pricing.json）
+	CustomPricesLoaded bool
+	CustomPrices       map[string]costledger.ModelPrice
+	PricingExpanded    bool
+	PricingSearch      string
+	AddingCustomModel  bool
+	EditingModel       string
+	NewModelIDDraft    string
+	EditInputStr       string
+	EditOutputStr      string
+	EditCacheReadStr   string
+	EditCacheWriteStr  string
+	EditReasonStr      string
+	PricingErr         string
+	PricingSaving      bool
+
+	// 日/月预算红线输入草稿（双向绑定 Config.BudgetDailyUSD / Config.BudgetMonthlyUSD）
+	DailyBudgetDraft   string
+	MonthlyBudgetDraft string
+	BudgetDraftSynced  bool
+	BudgetErr          string
+
+	// 三维消耗排行子页签：0=按 Agent, 1=按模型, 2=按项目
+	BreakdownTab int
+
+	// 年度贡献热力日历悬停日期下标（-1 表示未悬停）
+	HoverDayIndex int
+}
+
+// ensureState 惰性初始化并返回费用账本视图状态。
+func (m *Module) ensureState() *costLedgerUIState {
+	if m.state == nil {
+		m.state = &costLedgerUIState{
+			HoverDayIndex: -1,
+			CustomPrices:  map[string]costledger.ModelPrice{},
+		}
+	}
+	if m.state.CustomPrices == nil {
+		m.state.CustomPrices = map[string]costledger.ModelPrice{}
+	}
+	if !m.state.BudgetDraftSynced {
+		m.syncBudgetDraftsFromConfig()
+	}
+	return m.state
+}
+
+func (m *Module) syncBudgetDraftsFromConfig() {
+	st := m.state
+	if st == nil {
+		return
+	}
+	cfg := m.config()
+	st.DailyBudgetDraft = formatBudgetDraft(cfg.BudgetDailyUSD)
+	st.MonthlyBudgetDraft = formatBudgetDraft(cfg.BudgetMonthlyUSD)
+	st.BudgetDraftSynced = true
+	st.BudgetErr = ""
+}
+
+func formatBudgetDraft(v float64) string {
+	if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return "0"
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
+func formatPriceInput(v float64) string {
+	if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return "0"
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
+func formatUSD(v float64) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return "$0.00"
+	}
+	if v < 0.01 {
+		return fmt.Sprintf("$%.4f", v)
+	}
+	if v < 100 {
+		return fmt.Sprintf("$%.2f", v)
+	}
+	return fmt.Sprintf("$%.1f", v)
+}
+
+func formatQuotaResetDuration(d time.Duration) string {
+	if d <= 0 {
+		return "0m"
+	}
+	if d < time.Minute {
+		return "<1m"
+	}
+	totalMins := int(d.Minutes())
+	days := totalMins / (60 * 24)
+	hrs := (totalMins % (60 * 24)) / 60
+	mins := totalMins % 60
+	if days > 0 {
+		if hrs > 0 {
+			return fmt.Sprintf("%dd %dh", days, hrs)
+		}
+		return fmt.Sprintf("%dd", days)
+	}
+	if hrs > 0 {
+		if mins > 0 {
+			return fmt.Sprintf("%dh %dm", hrs, mins)
+		}
+		return fmt.Sprintf("%dh", hrs)
+	}
+	return fmt.Sprintf("%dm", mins)
+}
+
+func (m *Module) runtimeSessions() []model.SessionMeta {
+	if svc, ok := host.UseService[host.SessionRuntimePort](m.host); ok && svc != nil {
+		return svc.AllSessions()
+	}
+	return nil
+}
+
+func (m *Module) runtimeSessionReader() model.SessionReader {
+	if svc, ok := host.UseService[host.SessionRuntimePort](m.host); ok && svc != nil {
+		return svc.Reader()
+	}
+	return nil
+}
+
+func (m *Module) runtimeGatewayLogsAndStats() ([]model.GatewayLogRow, model.GatewayStatsSummary) {
+	if svc, ok := host.UseService[host.GatewayRuntimePort](m.host); ok && svc != nil {
+		return svc.RecentLogs(), svc.Stats()
+	}
+	return nil, model.GatewayStatsSummary{}
+}
+
+// costLedgerFingerprint 以 O(1) 轻量摘要判定账本是否需要触发异步重算，避免每帧扫描全量会话。
+func (m *Module) costLedgerFingerprint(st *costLedgerUIState) string {
+	allSessions := m.runtimeSessions()
+	sessN := len(allSessions)
+	var firstSessKey, lastSessKey string
+	var firstSessAt, lastSessAt int64
+	if sessN > 0 {
+		firstSessKey = allSessions[0].Key
+		firstSessAt = allSessions[0].LastActiveAt
+		lastSessKey = allSessions[sessN-1].Key
+		lastSessAt = allSessions[sessN-1].LastActiveAt
+	}
+	gwLogs, gwStats := m.runtimeGatewayLogsAndStats()
+	gwN := len(gwLogs)
+	var firstGwID, firstGwAt int64
+	if gwN > 0 {
+		firstGwID = gwLogs[0].ID
+		firstGwAt = gwLogs[0].Timestamp
+	}
+	cfg := m.config()
+	return fmt.Sprintf(
+		"%d|%s|%d|%s|%d|%d|%d|%d|%d|%.4f|%.4f|%s|%d|%d",
+		sessN, firstSessKey, firstSessAt, lastSessKey, lastSessAt,
+		gwN, firstGwID, firstGwAt, gwStats.TotalRequests,
+		cfg.BudgetDailyUSD, cfg.BudgetMonthlyUSD,
+		cfg.NormalizedTimeZone(), len(st.CustomPrices), st.PricingVersion,
+	)
+}
+
+func (m *Module) collectActiveAgentsAndPlans() ([]string, map[string]string) {
+	seen := map[string]bool{}
+	var active []string
+	plans := map[string]string{}
+	add := func(id, plan string) {
+		norm := strings.ToLower(strings.TrimSpace(id))
+		if norm == "" {
+			return
+		}
+		if !seen[norm] {
+			seen[norm] = true
+			active = append(active, norm)
+		}
+		if p := strings.TrimSpace(plan); p != "" && plans[norm] == "" {
+			plans[norm] = p
+		}
+	}
+	if agentSvc, ok := host.UseService[registry.AgentRuntimePort](m.host); ok && agentSvc != nil {
+		for _, ag := range agentSvc.Agents() {
+			if !ag.Installed {
+				continue
+			}
+			plan := ""
+			if ag.OAuth != nil {
+				plan = ag.OAuth.Plan
+			}
+			add(ag.Spec.ID, plan)
+		}
+		for _, acc := range agentSvc.SavedAccounts() {
+			add(acc.AgentID, acc.Plan)
+		}
+	}
+	return active, plans
+}
+
+func cloneCustomPricingMap(src map[string]costledger.ModelPrice) map[string]costledger.ModelPrice {
+	if len(src) == 0 {
+		return map[string]costledger.ModelPrice{}
+	}
+	out := make(map[string]costledger.ModelPrice, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+type costComputeResult struct {
+	err          error
+	summary      costledger.LedgerSummary
+	fingerprint  string
+	loadedCustom bool
+	customPrices map[string]costledger.ModelPrice
+}
+
+// ensureCostLedgerFresh 按需触发账本重算：缓存有效时 O(1) 直接返回，失效时通过 LatestRunner 在后台协程计算并安全回写。
+func (m *Module) ensureCostLedgerFresh(force bool) {
+	st := m.ensureState()
+	fp := m.costLedgerFingerprint(st)
+	cfg := m.config()
+
+	if m.isDemo() {
+		if !force && st.HasSummary && st.LastFingerprint == fp {
+			return
+		}
+		loc := cfg.EffectiveLocation()
+		activeAgents, plans := m.collectActiveAgentsAndPlans()
+		demoSess, demoLogs := m.buildDemoCostLedgerData(time.Now().In(loc))
+		st.Summary = costledger.BuildLedger(costledger.LedgerInput{
+			Now:              time.Now(),
+			Location:         loc,
+			Sessions:         demoSess,
+			GatewayLogs:      demoLogs,
+			CustomPrices:     cloneCustomPricingMap(st.CustomPrices),
+			BudgetDailyUSD:   cfg.BudgetDailyUSD,
+			BudgetMonthlyUSD: cfg.BudgetMonthlyUSD,
+			ActiveAgents:     activeAgents,
+			AccountPlans:     plans,
+		})
+		st.HasSummary = true
+		st.CustomPricesLoaded = true
+		st.Loading = false
+		st.LastFingerprint = fp
+		st.LastComputedAt = time.Now()
+		return
+	}
+
+	if !force && st.HasSummary && st.LastFingerprint == fp && time.Since(st.LastComputedAt) < 20*time.Second {
+		return
+	}
+	if st.Loading && !force {
+		return
+	}
+
+	// 捕获只读快照进入后台协程，避免与 UI 线程并发读写切片
+	allSessions := m.runtimeSessions()
+	sessReader := m.runtimeSessionReader()
+	gwLogs, _ := m.runtimeGatewayLogsAndStats()
+	sessSnap := append([]model.SessionMeta(nil), allSessions...)
+	memLogsSnap := append([]model.GatewayLogRow(nil), gwLogs...)
+	activeAgents, plans := m.collectActiveAgentsAndPlans()
+	customSnap := cloneCustomPricingMap(st.CustomPrices)
+	needLoadCustom := !st.CustomPricesLoaded
+	dataDir := m.dataDir()
+	var analytics *storage.AnalyticsDB
+	if m.host != nil && m.host.Hub() != nil {
+		analytics = m.host.Hub().Analytics
+	}
+	dailyBudget := cfg.BudgetDailyUSD
+	monthlyBudget := cfg.BudgetMonthlyUSD
+	loc := cfg.EffectiveLocation()
+
+	st.Loading = true
+	uistore.RunLatest(
+		&st.ComputeRunner,
+		context.Background(),
+		m.updateUI,
+		func(ctx context.Context) costComputeResult {
+			prices := customSnap
+			loadedCustom := false
+			if needLoadCustom && strings.TrimSpace(dataDir) != "" {
+				if loaded, err := costledger.LoadCustomPricing(dataDir); err == nil {
+					prices = loaded
+					loadedCustom = true
+				}
+			}
+
+			now := time.Now().In(loc)
+			usagePoints := collectSessionUsagePoints(ctx, sessReader, sessSnap)
+			var aggBuckets []costledger.GatewayAggBucket
+			var windows []costledger.GatewayWindow
+			var receipts []model.GatewayLogRow
+			if analytics != nil {
+				receipts = []model.GatewayLogRow{}
+				var ids []string
+				for _, points := range usagePoints {
+					for _, point := range points {
+						if point.ResponseID != "" {
+							ids = append(ids, point.ResponseID)
+						}
+					}
+				}
+				snapshot, err := analytics.ReadGatewayLedger(ctx, ids, now)
+				if err != nil {
+					return costComputeResult{err: err}
+				}
+				aggBuckets = convertGatewayCostBuckets(snapshot.Hours)
+				if aggBuckets == nil {
+					aggBuckets = []costledger.GatewayAggBucket{}
+				}
+				windows = []costledger.GatewayWindow{}
+				for _, w := range snapshot.Windows {
+					windows = append(windows, costledger.GatewayWindow{Kind: w.Kind, AgentID: w.AgentID, Model: w.Model, EarliestMs: w.EarliestMs, Calls: w.Calls, InputTokens: w.InputTokens, OutputTokens: w.OutputTokens, CacheReadTokens: w.CacheReadTokens, CacheWriteTokens: w.CacheWriteTokens, ReasoningTokens: w.ReasoningTokens})
+				}
+				for _, r := range snapshot.Receipts {
+					receipts = append(receipts, model.GatewayLogRow{ID: r.ID, ResponseID: r.ResponseID, Timestamp: r.Timestamp, AgentID: r.AgentID, RequestModel: r.RequestModel, UpstreamModel: r.UpstreamModel, StatusCode: r.StatusCode, InputTokens: r.InputTokens, OutputTokens: r.OutputTokens, CacheReadTokens: r.CacheReadTokens, CacheWriteTokens: r.CacheWriteTokens, ReasoningTokens: r.ReasoningTokens})
+				}
+			}
+
+			sum := costledger.BuildLedger(costledger.LedgerInput{
+				Now:                now,
+				Location:           loc,
+				Sessions:           sessSnap,
+				SessionUsagePoints: usagePoints,
+				GatewayLogs:        memLogsSnap,
+				GatewayReceipts:    receipts,
+				GatewayWindows:     windows,
+				GatewayAggBuckets:  aggBuckets,
+				CustomPrices:       prices,
+				BudgetDailyUSD:     dailyBudget,
+				BudgetMonthlyUSD:   monthlyBudget,
+				ActiveAgents:       activeAgents,
+				AccountPlans:       plans,
+			})
+			return costComputeResult{
+				summary:      sum,
+				fingerprint:  fp,
+				loadedCustom: loadedCustom,
+				customPrices: prices,
+			}
+		},
+		func(res costComputeResult) {
+			cur := m.ensureState()
+			cur.Loading = false
+			if res.err != nil {
+				cur.LoadError = i18n.FormatError(res.err)
+				return
+			}
+			cur.LoadError = ""
+			if res.loadedCustom && !cur.CustomPricesLoaded {
+				cur.CustomPrices = res.customPrices
+				cur.CustomPricesLoaded = true
+			}
+			cur.Summary = res.summary
+			cur.HasSummary = true
+			cur.LastFingerprint = m.costLedgerFingerprint(cur)
+			cur.LastComputedAt = time.Now()
+		},
+	)
+}
+
+func convertGatewayCostBuckets(dbBuckets []storage.GatewayCostBucket) []costledger.GatewayAggBucket {
+	out := make([]costledger.GatewayAggBucket, 0, len(dbBuckets))
+	for _, b := range dbBuckets {
+		out = append(out, costledger.GatewayAggBucket{
+			HourBucketMs:     b.HourBucketMs,
+			AgentID:          b.AgentID,
+			Model:            b.Model,
+			Calls:            b.Calls,
+			InputTokens:      b.InputTokens,
+			OutputTokens:     b.OutputTokens,
+			CacheReadTokens:  b.CacheReadTokens,
+			CacheWriteTokens: b.CacheWriteTokens,
+			ReasoningTokens:  b.ReasoningTokens,
+		})
+	}
+	return out
+}
+
+func normalizeSessionUnixTime(candidates ...int64) time.Time {
+	for _, ts := range candidates {
+		if ts <= 0 {
+			continue
+		}
+		if ts >= 100_000_000_000 {
+			return time.UnixMilli(ts)
+		}
+		return time.Unix(ts, 0)
+	}
+	return time.Time{}
+}
+
+// collectSessionUsagePoints 在后台协程中对跨天活跃或近 7 天长时会话惰性读取缓存的逐条消息用量时间轴，
+// 受会话数上限（64）与单文件体积上限（20MB）双重保护，绝不阻塞主线程。
+func collectSessionUsagePoints(
+	ctx context.Context,
+	reader model.SessionReader,
+	sessions []model.SessionMeta,
+) map[string][]costledger.SessionUsagePoint {
+	if reader == nil || len(sessions) == 0 || ctx.Err() != nil {
+		return nil
+	}
+
+	type candidate struct {
+		meta  model.SessionMeta
+		endAt time.Time
+	}
+	candidates := make([]candidate, 0, 16)
+	for _, s := range sessions {
+		if s.Key == "" {
+			continue
+		}
+		if s.SourceSize > maxSessionDetailFileBytes {
+			continue
+		}
+		endTime := normalizeSessionUnixTime(s.LastActiveAt, s.CreatedAt, s.SourceMtime)
+		candidates = append(candidates, candidate{meta: s, endAt: endTime})
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].endAt.After(candidates[j].endAt)
+	})
+	if len(candidates) > maxSessionDetailLoadCount {
+		candidates = candidates[:maxSessionDetailLoadCount]
+	}
+
+	out := make(map[string][]costledger.SessionUsagePoint, len(candidates))
+	for _, c := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		detail, err := reader.LoadDetail(c.meta)
+		if err != nil || detail == nil {
+			continue
+		}
+		pts := make([]costledger.SessionUsagePoint, 0, len(detail.Messages))
+		if len(detail.UsageRecords) > 0 {
+			for _, u := range detail.UsageRecords {
+				pts = append(pts, costledger.SessionUsagePoint{ResponseID: u.ResponseID, Timestamp: u.Timestamp, Model: u.Model, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, CacheReadTokens: u.CacheReadTokens, CacheWriteTokens: u.CacheWriteTokens, ReasoningTokens: u.ReasoningTokens})
+			}
+			out[c.meta.Key] = pts
+			continue
+		}
+		for _, msg := range detail.Messages {
+			if msg.Meta == nil || msg.Timestamp <= 0 {
+				continue
+			}
+			mm := msg.Meta
+			if mm.InputTokens <= 0 && mm.OutputTokens <= 0 &&
+				mm.CacheReadTokens <= 0 && mm.CacheWriteTokens <= 0 &&
+				mm.ReasoningTokens <= 0 {
+				continue
+			}
+			pts = append(pts, costledger.SessionUsagePoint{
+				Timestamp:        msg.Timestamp,
+				Model:            strings.TrimSpace(mm.Model),
+				InputTokens:      mm.InputTokens,
+				OutputTokens:     mm.OutputTokens,
+				CacheReadTokens:  mm.CacheReadTokens,
+				CacheWriteTokens: mm.CacheWriteTokens,
+				ReasoningTokens:  mm.ReasoningTokens,
+			})
+		}
+		if len(pts) > 0 {
+			out[c.meta.Key] = pts
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// buildDemoCostLedgerData 在演示模式下补充代表性历史日历、缓存命中与 5h/7d 配额样例。
+func (m *Module) buildDemoCostLedgerData(now time.Time) ([]model.SessionMeta, []model.GatewayLogRow) {
+	sess := append([]model.SessionMeta(nil), m.runtimeSessions()...)
+	gwLogs, _ := m.runtimeGatewayLogsAndStats()
+	logs := append([]model.GatewayLogRow(nil), gwLogs...)
+
+	demoNowMs := now.UnixMilli()
+	logs = append(logs,
+		model.GatewayLogRow{
+			ID: 9001, Timestamp: demoNowMs - 40*60*1000, AgentID: "claude",
+			UpstreamModel: "claude-sonnet-4-5-20250929", StatusCode: 200, LatencyMs: 710,
+			InputTokens: 64_000, OutputTokens: 18_500, CacheReadTokens: 420_000, CacheWriteTokens: 48_000, ReasoningTokens: 12_000,
+		},
+		model.GatewayLogRow{
+			ID: 9002, Timestamp: demoNowMs - 115*60*1000, AgentID: "codex",
+			UpstreamModel: "gpt-5.4", StatusCode: 200, LatencyMs: 840,
+			InputTokens: 82_000, OutputTokens: 24_000, CacheReadTokens: 310_000, ReasoningTokens: 28_000,
+		},
+		model.GatewayLogRow{
+			ID: 9003, Timestamp: demoNowMs - 190*60*1000, AgentID: "claude",
+			UpstreamModel: "claude-opus-4-5", StatusCode: 200, LatencyMs: 1120,
+			InputTokens: 52_000, OutputTokens: 14_200, CacheReadTokens: 260_000, CacheWriteTokens: 32_000, ReasoningTokens: 19_000,
+		},
+	)
+
+	agents := []struct {
+		id    string
+		name  string
+		model string
+		proj  string
+	}{
+		{"claude", "Claude Code", "claude-sonnet-4-5-20250929", `D:\code\ssx\agent_deck`},
+		{"codex", "Codex CLI", "gpt-5.4", `D:\code\ssx\agent_deck`},
+		{"gemini", "Gemini CLI", "gemini-2.5-pro", `D:\code\ssx\llysc`},
+		{"kiro", "Kiro", "claude-sonnet-4-5", `D:\code\ssx\agent_deck`},
+		{"copilot", "GitHub Copilot", "gpt-4.1", `D:\code\ssx\web_console`},
+		{"grokbuild", "Grok Build", "grok-4.7", `D:\code\ssx\llysc`},
+	}
+	for dayBack := 1; dayBack <= 168; dayBack++ {
+		h := (dayBack*37 + 13) % 11
+		if h == 0 || h == 4 || h == 8 {
+			continue
+		}
+		ag := agents[(dayBack*5)%len(agents)]
+		scale := int64(1 + (dayBack*7)%5)
+		ts := now.AddDate(0, 0, -dayBack).UnixMilli()
+		sess = append(sess, model.SessionMeta{
+			Key:               fmt.Sprintf("demo-cal-%d", dayBack),
+			AgentID:           ag.id,
+			AgentName:         ag.name,
+			ProjectDir:        ag.proj,
+			Model:             ag.model,
+			LastActiveAt:      ts,
+			MessageCount:      int(4 + scale*2),
+			TotalInputTokens:  scale * 42_000,
+			TotalOutputTokens: scale * 8_500,
+		})
+	}
+	return sess, logs
+}
+
+// applyCostBudgetDrafts 校验并持久化日/月预算红线到应用配置，随后立即重算账本。
+func (m *Module) applyCostBudgetDrafts() {
+	st := m.ensureState()
+	parseBudget := func(raw string) (float64, bool) {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return 0, true
+		}
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return 0, false
+		}
+		return v, true
+	}
+
+	daily, okD := parseBudget(st.DailyBudgetDraft)
+	monthly, okM := parseBudget(st.MonthlyBudgetDraft)
+	if !okD || !okM {
+		st.BudgetErr = i18n.T("t_cost_budget_err_invalid")
+		return
+	}
+	st.BudgetErr = ""
+	if m.host != nil {
+		m.host.UpdateConfig(func(cfg *appcfg.Config) {
+			cfg.BudgetDailyUSD = daily
+			cfg.BudgetMonthlyUSD = monthly
+		})
+	}
+	st.DailyBudgetDraft = formatBudgetDraft(daily)
+	st.MonthlyBudgetDraft = formatBudgetDraft(monthly)
+	st.BudgetDraftSynced = true
+
+	if m.host != nil {
+		if !m.isDemo() {
+			m.host.SaveConfigAsync()
+		}
+		m.host.TrackFeature(string(telemetry.CategorySwitch), "cost.budget.update", string(host.ModuleHeatmap), nil)
+	}
+	m.ensureCostLedgerFresh(true)
+
+	dailyLbl := i18n.T("t_cost_budget_off_label")
+	if daily > 0 {
+		dailyLbl = formatUSD(daily)
+	}
+	monthlyLbl := i18n.T("t_cost_budget_off_label")
+	if monthly > 0 {
+		monthlyLbl = formatUSD(monthly)
+	}
+	m.toast(
+		i18n.T("t_cost_budget_toast_saved"),
+		i18n.Tf("t_cost_budget_toast_desc", i18n.Args{"daily": dailyLbl, "monthly": monthlyLbl}),
+		"success",
+	)
+}
+
+func (m *Module) setQuickBudgetPreset(daily, monthly float64) {
+	st := m.ensureState()
+	st.DailyBudgetDraft = formatBudgetDraft(daily)
+	st.MonthlyBudgetDraft = formatBudgetDraft(monthly)
+	m.applyCostBudgetDrafts()
+}
+
+func (m *Module) startEditModelPrice(mp costledger.ModelPrice) {
+	st := m.ensureState()
+	st.AddingCustomModel = false
+	st.EditingModel = mp.Model
+	st.EditInputStr = formatPriceInput(mp.InputPerM)
+	st.EditOutputStr = formatPriceInput(mp.OutputPerM)
+	st.EditCacheReadStr = formatPriceInput(mp.CacheReadPerM)
+	st.EditCacheWriteStr = formatPriceInput(mp.CacheWritePerM)
+	st.EditReasonStr = formatPriceInput(mp.ReasoningPerM)
+	st.PricingErr = ""
+}
+
+func (m *Module) startAddCustomModelPrice() {
+	st := m.ensureState()
+	st.EditingModel = ""
+	st.AddingCustomModel = true
+	st.NewModelIDDraft = ""
+	st.EditInputStr = "1.0"
+	st.EditOutputStr = "4.0"
+	st.EditCacheReadStr = "0.1"
+	st.EditCacheWriteStr = "0"
+	st.EditReasonStr = "4.0"
+	st.PricingErr = ""
+}
+
+func (m *Module) cancelEditModelPrice() {
+	st := m.ensureState()
+	st.EditingModel = ""
+	st.AddingCustomModel = false
+	st.PricingErr = ""
+}
+
+func parseNonNegPriceField(raw string) (float64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, true
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func (m *Module) commitModelPriceEdit(modelID string, isNew bool) {
+	st := m.ensureState()
+	id := costledger.NormalizeModelID(modelID)
+	if id == "" {
+		st.PricingErr = i18n.T("t_cost_pricing_err_model_empty")
+		return
+	}
+	inP, ok1 := parseNonNegPriceField(st.EditInputStr)
+	outP, ok2 := parseNonNegPriceField(st.EditOutputStr)
+	crP, ok3 := parseNonNegPriceField(st.EditCacheReadStr)
+	cwP, ok4 := parseNonNegPriceField(st.EditCacheWriteStr)
+	rsP, ok5 := parseNonNegPriceField(st.EditReasonStr)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
+		st.PricingErr = i18n.T("t_cost_pricing_err_invalid_num")
+		return
+	}
+	st.PricingErr = ""
+
+	next := cloneCustomPricingMap(st.CustomPrices)
+	existing := costledger.LookupPriceWithOverrides(id, st.CustomPrices)
+	displayName := existing.DisplayName
+	provider := existing.Provider
+	if isNew || existing.Estimated {
+		displayName = id
+		provider = "Custom"
+	}
+	next[id] = costledger.ModelPrice{
+		Model:          id,
+		DisplayName:    displayName,
+		Provider:       provider,
+		InputPerM:      inP,
+		OutputPerM:     outP,
+		CacheReadPerM:  crP,
+		CacheWritePerM: cwP,
+		ReasoningPerM:  rsP,
+		Custom:         true,
+	}
+	m.persistCustomPricingMap(next, i18n.T("t_cost_pricing_toast_saved"), id)
+}
+
+func (m *Module) resetSingleModelPrice(modelID string) {
+	st := m.ensureState()
+	id := costledger.NormalizeModelID(modelID)
+	if id == "" {
+		return
+	}
+	next := cloneCustomPricingMap(st.CustomPrices)
+	delete(next, id)
+	m.persistCustomPricingMap(next, i18n.T("t_cost_pricing_toast_reset"), id)
+}
+
+func (m *Module) resetAllModelPrices() {
+	m.persistCustomPricingMap(map[string]costledger.ModelPrice{}, i18n.T("t_cost_pricing_toast_reset"), "")
+}
+
+func (m *Module) persistCustomPricingMap(next map[string]costledger.ModelPrice, okTitle, okDesc string) {
+	st := m.ensureState()
+	dataDir := m.dataDir()
+	if m.isDemo() || strings.TrimSpace(dataDir) == "" {
+		st.CustomPrices = next
+		st.CustomPricesLoaded = true
+		st.PricingVersion++
+		st.EditingModel = ""
+		st.AddingCustomModel = false
+		st.PricingErr = ""
+		m.ensureCostLedgerFresh(true)
+		m.toast(okTitle, okDesc, "success")
+		return
+	}
+
+	snapshot := cloneCustomPricingMap(next)
+	st.PricingSaving = true
+	uistore.RunLatest(
+		&st.PricingRunner,
+		context.Background(),
+		m.updateUI,
+		func(_ context.Context) error {
+			return costledger.SaveCustomPricing(dataDir, snapshot)
+		},
+		func(err error) {
+			cur := m.ensureState()
+			cur.PricingSaving = false
+			if err != nil {
+				cur.PricingErr = err.Error()
+				m.toast(i18n.T("t_cost_pricing_toast_fail"), err.Error(), "error")
+				return
+			}
+			cur.CustomPrices = snapshot
+			cur.CustomPricesLoaded = true
+			cur.PricingVersion++
+			cur.EditingModel = ""
+			cur.AddingCustomModel = false
+			cur.PricingErr = ""
+			m.ensureCostLedgerFresh(true)
+			m.toast(okTitle, okDesc, "success")
+		},
+	)
+}

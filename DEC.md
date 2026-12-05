@@ -1,0 +1,394 @@
+# 架构与产品决策记录 (DEC)
+
+## 2026-12-03（北京时间）立项核心决策
+
+1. **项目命名与位置**：定名为 `agent_deck`（展示名 **AgentDeck / 智能体控制台**），创建于 `D:\code\ssx\agent_deck`。
+2. **UI 架构与组件路线**：采用纯 Go + 在线发布版 `github.com/egoist/mygo`（`v0.11.1`，禁止本地 `replace`）原生 GPU UI；继承 `browser_launcher` 的护眼冷雾纸白/曜石蓝灰日夜双模式与抽屉/快捷键交互理念；内置 `ui/editor` 与 `ui/markdown`；借鉴 `MujicaUI` 的 `agent`/`chat` 结构化卡片语义。
+3. **集合工作台可扩展架构**：
+   - 将应用按统一 **集合工作台（Unified Workbench）** 分层设计，所有能力作为独立业务域模块注册到工作台导航轨、快捷键与命令总线：
+     - **V1 落地模块**：`agents`（Agent 配置与热重载）、`sessions`（全 Agent 对话历史与 FTS5 检索）、`mcp`（MCP 服务中心）、`rules`（Rules / Prompts / Skills 中心）、`gateway`（官方协议对齐本地路由/聚合代理网关）。
+     - **V2+ 平滑扩展位**（统一接入点，零空壳代码）：`terminal`（内嵌终端多标签/分屏，复用 `TerminalOpener` 承接会话一键恢复）、`ssh`（SSH 主机与跳板管理，扩展 `envscan.Environment` 的 `Kind="ssh"` 远程目标）、`chat`（多模型直连对话，复用 `gateway` 协议客户端与 `sessions` 渲染块）、`sftp`（远程文件传输与编辑，复用 `ui/editor` 与 SSH 连接池）。
+   - 存储层统一收口：应用配置走 `%APPDATA%\agent_deck\config.toml`（分节存储），索引/日志/历史走 `%APPDATA%\agent_deck\agent_deck.db`（带 `user_version` 迁移与域前缀表名），配置快照走 `%APPDATA%\agent_deck\snapshots\`。
+4. **Agent 覆盖梯度与双环境**：
+   - 第一梯队深度适配（8 大主力）：Claude Code、Codex CLI、Gemini CLI、Grok Build、OpenCode、Kiro、Cursor、Antigravity；
+   - 第二梯队自动发现与配置/会话解析：Claude Desktop、GitHub Copilot CLI、Cline / Roo Code、Hermes、Pi / Oh My Pi、Kimi Code、OpenClaw、WorkBuddy / CodeBuddy / ZCode / MiniMax Code / DeepSeek Harness、Aider / Goose + 自定义配置文件入口；
+   - 原生支持 Windows + WSL 双环境自动发现与标识。
+5. **写入安全与智能重载策略**：写入前先做格式语法校验、自动在快照目录留档并采用临时文件原子替换，同时保留 JSONC/TOML/`.env` 原有注释与无关字段；保存后按各 Agent 真实能力执行热生效、终端恢复引导或桌面端显式优雅重启确认，绝不盲杀运行中终端对话。
+
+## 2026-12-03（北京时间）v1 原生高性能数据底座与升级分发架构决策
+
+1. **全新 v1 规范化数据目录树（推倒重来、零历史兼容包袱）**：
+   - 路径解析优先级：`--data-dir` / `AGENT_DECK_HOME` > `--config` 所在目录 > 便携模式（EXE 同目录存在 `portable.flag` 或 `--portable` -> `<exe_dir>\data`）> 安装模式（`%APPDATA%\agent_deck`）。
+   - 目录分层：
+     - `meta.json`（应用版本、目录布局版本、各引擎 Schema 版本、运行模式）
+     - `config/config.toml`（应用配置，原子写 + `.bak`）
+     - `core/agent_deck.db`（Turso Rust MVCC 核心关系主库：`sessions_meta`、`ssh_*`、`oauth_accounts`、`change_logs`）
+     - `kv/pebble/`（CockroachDB Pebble v2 LSM-Tree：zstd 压缩会话详情缓存、终端分页缓冲、网关抓包缓冲）
+     - `analytics/metrics.duckdb` 与 `analytics/archive/*.parquet`（DuckDB 2.0 LTS 列存分析库与 ZSTD Parquet 冷归档）
+     - `search/zvec/` 与 `search/fallback_fts.db`（Alibaba Zvec Proxima 混合检索索引与原生 C SQLite FTS5 `trigram` 精确子串倒排）
+     - `snapshots/`（外部 Agent 配置文件快照与永不清理的 `baseline`）
+     - `backups/`（版本升级前自动全量备份与用户手动备份）
+     - `logs/`（运行与升级日志）
+2. **原生重炮五层数据引擎选型**：
+   - **热缓存层**：`Otter v2` + `FastCache`（进程内纳秒级无锁缓存 + 堆外零 GC 字节缓存）。
+   - **核心关系事务层**：`Turso Rust (tursogo)` MVCC 模式（彻底消除单写者锁，支持多协程并发事务）。
+   - **持久化高吞吐 KV 层**：`CockroachDB Pebble v2` + `zstd` 压缩。
+   - **列存分析层**：`DuckDB 2.0 LTS`（承载网关全量流水、小时级预聚合、P50/P95 延迟统计、SSH 主机监控时序及 ZSTD Parquet 归档）。
+   - **混合搜索层**：`Alibaba Zvec (zvec-go -tags purego + zvec_c_api.dll)` HNSW 向量 + BM25，与原生 C `SQLite FTS5 trigram` 通过 RRF 融合，彻底消灭中文全表 `LIKE` 扫盘；外部 Agent 原生 `.sqlite3` 改用原生 C `mattn/go-sqlite3`，移除 `modernc.org/sqlite`。
+3. **凭据与审计统一收口加固**：
+   - 提取共享加密层 `internal/secretvault`（Windows DPAPI / 非 Windows AES-256-GCM），统一保护 SSH 凭据与 OAuth 多账号库，淘汰明文 `oauth_accounts.json` 与散落 `changelog.jsonl`。
+4. **双形态分发与完整软件升级体系**：
+   - 统一构建产出「绿色免安装便携 ZIP（带 `portable.flag`、`ghostty-vt.dll`、`zvec_c_api.dll`）」与「Windows NSIS 安装包（默认 `$LOCALAPPDATA\Programs\AgentDeck` 免 UAC、保留用户数据覆盖升级、可选保留数据卸载）」，同步生成 `SHA256SUMS.txt` 与 `update-windows-amd64.json`。
+   - 内置 `internal/updater` 支持 GitHub Releases / 自定义 Feed 检查更新、SHA256 强制校验、升级前自动触发 `backups/` 全量快照备份、按便携/安装模式自动无缝替换并重启。
+
+## 2026-12-03（北京时间）原生终端与 Windows Terminal 混合联动决策
+
+1. **原生内嵌终端引擎路线**：基于 MyGo 官方内置插件 `github.com/egoist/mygo/plugins/terminal`（Windows ConPTY + Ghostty `libghostty-vt` 动态库 + 原生 GPU UI），严格保持 `CGO_ENABLED=0` 与 `-tags mygo_nowebview` 零 WebView2 架构；拒绝跨进程 `SetParent` 硬嵌 `wt.exe` 窗口（避免原生 HWND 遮挡抽屉/弹窗与 XAML Islands 输入法/焦点缺陷）。
+2. **垂直侧边栏会话工作区**：注册 `ModuleTerminal`（`Ctrl+9`）到工作台「连接与工作台」分组，提供可折叠且可调宽的垂直终端会话侧边栏（支持搜索、置顶、内联重命名、运行状态点与分屏数标识）、一键专注模式（收起/恢复主导航栏）、以及基于 `ui.SplitPercent` / `ui.SplitVerticalPercent` 的递归左右/上下分屏。
+3. **Windows Terminal 配置自动同步与混合联动**：只读解析本机 Windows Terminal JSONC `settings.json`（自动展开 `%VAR%`、映射动态 PowerShell/WSL Profile、过滤隐藏项与 `wt.exe` 自循环）并合并 `envscan` 发现的 WSL 发行版；默认由内嵌原生终端接管全部会话一键恢复与命令运行入口，同时在侧栏、工具栏、会话详情与 Agent 抽屉保留随时一键弹出到外部 Windows Terminal（支持 `-w agent_deck` 复用专属窗口与分屏参数）的双向联动能力。
+4. **交互与护眼视觉一致性**：引入 `github.com/egoist/mygo/locales/zh-Hans` 使终端内置右键菜单全程简体中文；默认沿用 Windows Terminal `Ctrl+C/V` 智能复制粘贴（支持截图粘贴给编码 Agent）并防止终端活跃时主窗口全局快捷键误抢占 `Ctrl+R/F/K` 与 `/`/`Esc`；终端配色默认自动跟随 AgentDeck 护眼日夜色板，同时支持实时切换 Ghostty 精选配色与等宽字体/字号。
+
+## 2026-12-03（北京时间）支持的 Agent 链接直显、环境管理与分层网络诊断决策
+
+1. **「支持的 Agent」链接与安装联动**：在 `registry` 中补充 31 款主流 Agent 的官方安装规格与前置依赖（`InstallSpec` / `ToolRequirement` / `DocsURL`）；卡片直接明文展示可点击的官网 URL、开源仓库 URL、推荐安装命令预览（均带一键复制），并内嵌实时官网可达性延迟徽章与「安装检查」直达入口。
+2. **独立「环境与诊断」分组（`ModuleEnv` + `ModuleNetwork`）**：
+   - **环境管理 (`internal/envmgr`，`Ctrl+Shift+E`)**：支持 Windows 本机与 WSL 发行版切换扫描（Windows 零黑框并发探测 + WSL 单进程有界脚本探测），覆盖 Node.js / npm / pnpm / bun / Python / uv / pipx / Git / Git Bash / Go / Rust / WinGet / Scoop / Choco 及全部 Agent CLI；内置目标 Agent 安装前体检（如 Windows 安装 Codex CLI 自动核验 Node.js >= 20 / npm / WinGet），安装/补依赖通过内嵌原生终端执行可见输出；提供 npm 镜像源一键切换、终端代理注入脚本，以及带快照备份与 `WM_SETTINGCHANGE` 广播的 Windows 用户 PATH 安全追加。
+   - **网络检查 (`internal/netcheck`，`Ctrl+Shift+N`)**：采用 `httptrace.ClientTrace` 精确测量 DNS / TCP / TLS / HTTP 首字节耗时，支持自动代理（含 Windows 注册表代理）、强制直连及自定义 HTTP/HTTPS/SOCKS5 代理；按中国大陆、国际互联网、包源镜像、AI 模型 API 与全部 31 款 Agent 官网分层并发检测（同 URL 去重），并在应用冷启动时后台静默运行一次全量探测，结果实时共享给状态栏与「支持的 Agent」页。
+   - **多线程带宽测速与双测对比（集成于「网络检查」双子页签）**：在 `internal/netcheck/speedtest.go` 实现纯 Go 多线程测速引擎，内置 Cloudflare 全球边缘（延迟/抖动 + 多线程上下行 + 机房识别）、国内高速镜像（腾讯云/华为云/清华 TUNA/阿里云 BGP 下行）与自定义 URL，支持「轻量省流 / 标准均衡 / 千兆压测」三档并发与流量保护、原生 GPU 实时速率波形图与一键「直连 vs 代理」双轮对比；测速历史无缝接入五层存储中枢的 DuckDB 2.0 LTS 列存分析库（`network_speed_records`）。
+
+## 2026-12-04（北京时间）Dev/Prod 双环境隔离、低占盘分级正文索引与启动懒加载决策
+
+1. **Dev/Prod 双环境与数据完全隔离**：
+   - 开发模式（`mygo dev` / `go run` / `MYGO_ENV=development`）默认落盘至独立数据目录 `%APPDATA%\agent_deck_dev`（`DataModeDev`），与生产 `%APPDATA%\agent_deck` 物理隔离；窗口标题、托盘提示、侧栏品牌区与状态栏均清晰展示 `[DEV]` 标识。
+   - 开发模式默认关闭启动自动后台正文索引、启动自动 CLI 环境体检、启动自动网络全量探测、自动检查更新与全局热键，杜绝热重载反复扫盘；同时提供 `pnpm dev:real`（`--real-data` / `AGENT_DECK_USE_REAL_DATA=1`，界面醒目标识 `DEV · REAL`）按需挂接真实生产数据联调。
+2. **智能分级正文索引与 20 MB 单文件首尾采样**：
+   - 混合检索引擎升级为 V2 轻量结构：原生 C SQLite FTS5 采用 `content='', contentless_delete=1` + `rowid = doc_id` 实现 O(1) 删改（彻底消除 `DELETE WHERE doc_key = ?` 的 $O(N^2)$ 全表扫与原文冗余副本），`search_fts_tokens` 使用有序去重词项与 `detail=none`，`Alibaba Zvec` 专注 128 维 Proxima HNSW 语义向量与标量过滤，单批统一事务落盘。
+   - 生产态启动仅自动索引 **最近 30 天（上限 200 条）** 活跃会话；自动索引时，单个会话文件超过 **20 MB** 通过 `ReadAt` 仅随机采样首尾各 **256 KB** 窗口抽取高密度对话文本（过滤 base64 二进制噪音），避免巨型日志读爆磁盘；在「对话历史中心」与「设置 -> 存储中枢」提供一键「补全全量索引」/「暂停」按钮与实时进度反馈。
+3. **启动零无谓扫盘与缓存闭环**：
+   - 环境管理 CLI 体检改为首次切入「环境管理」模块时按需懒加载（启动阶段 0 外部 CLI 版本探测子进程）；
+   - 补齐 `hermes` 多会话 SQLite (`sqlite:<dbPath>:<id>`) 的 `scanCache` 多源路径解析，并将 Codex `session_index.jsonl` 读取移至缓存未命中后惰性加载，确保二次启动全量会话扫描严格走 `os.Stat` 增量缓存。
+
+## 2026-12-04（北京时间）「Win 优化」Windows 10/11 系统优化与安全精简模块决策
+
+1. **模块命名与低版本自适应体验**：挂入工作台「环境与诊断 (`GroupTools`)」分组，侧栏命名 **「Win 优化 (`ModuleWinTweak`，`Ctrl+Shift+W`)」**，同时兼容 Windows 10（含 Win10 IoT Enterprise LTSC 2021）与 Windows 11（22H2/23H2/24H2/25H2）；每项调优内置 `MinBuild` 声明，在低版本系统上自动排至分组末尾、整卡置灰不可点击并明确标注所需版本（如「需 Windows 11」「需 Windows 11 24H2+」），批量预设自动跳过不兼容项。
+2. **吸收 V1.12 与开源生态共识的声明式调优 + Dism++ 风格空间回收 (`internal/wintweak`)**：
+   - 完整对标《Windows11轻松设置 V1.12 正式版》（含 24H2/25H2/Win10 下放的 **UCPD 驱动与 `UCPD velocity` 自愈任务禁用/恢复**），并吸收 `WinUtil`、`Sophia Script`、`Win11Debloat`、`privacy.sexy` 与社区避坑共识：
+     - 新增开发者刚需项（Win32 长路径支持、开发者模式、Win11 原生 `sudo` 内联、任务栏右键结束任务、关闭 Recall/Copilot/必应搜索/Edge 启动增强/遥测计划任务/外设厂商应用自动安装/MPO 闪屏修复/卓越性能电源计划）；
+     - 拒绝破坏性杀软外挂（不内置 `MinSudo` 强改 `MsMpEng.exe`，Defender 采用只读安全态势面板 + 一键直达官方安全中心），锁定保护 Microsoft Store 防误卸，常用软件全部改用官方 WinGet ID 并在内置终端透明执行；
+     - 集成 Dism++ 风格安全空间回收（`DISM /StartComponentCleanup`、`/ResetBase`、`DISM /RestoreHealth` + `sfc /scannow`、系统可选功能巡检与低频旧组件精简、`cleanmgr`）。
+3. **写前快照 + 永久 Baseline + 按需 UAC 提权 + 即时 Loading 反馈**：
+   - 每次修改注册表或系统服务前均强制留档精确快照与永不裁剪的 `baseline`，写入 `appcfg.ChangeRecord`（`Category: "wintweak"`）并注册 `appcfg.RegisterRollbackHandler("win_tweak_snapshot", ...)`，支持在「Win 优化」与全局「更新记录」双向一键回退；
+   - `HKCU` 用户态直写免管理员，系统级 `HKLM`/服务项在非管理员态下通过原生 Windows UAC (`ShellExecuteExW("runas")`) 单次批处理提权执行；点击任何扫描、应用、回退或维护按钮均即时展示顶部 60fps 动态进度条与卡片级「应用中.../回退中...」加载状态。
+
+## 2026-12-04（北京时间）环境管理 V2：原生版本管理器薄壳与 Windows 环境变量全能工作台决策
+
+1. **原生版本管理器优先原则（少接管、不造重复轮子）**：
+   - 当本机已安装官方/主流版本管理器时，AgentDeck 作为可视化「点点点」控制外壳直接委派给原生工具而非另建托管副本：
+     - **Node.js (`nvm-windows` / `fnm`)**：版本清单走 `nvm ls`，可下载列表走 `nvm ls available`，安装走 `nvm install <ver>`，切换走 `nvm use <ver>`（按需 UAC 提权），卸载走 `nvm uninstall <ver>`；
+     - **Python (`uv` / `pyenv` / Official)**：可下载列表走 `uv python list`，安装走 `uv python install <ver>`（或 `winget`），切换多个已装 Python 通过成对置顶 `PythonXX` 与 `PythonXX\Scripts` 的 User PATH 顺序零侵入实现；
+     - **Rust (`rustup`)**：列出走 `rustup toolchain list -v`，切换走 `rustup default`，安装/更新/卸载走 `rustup toolchain install` / `rustup update` / `rustup toolchain uninstall`；
+     - **Java / Go / PHP / .NET / Swift / C++ / Android / Bun**：自动深度发现本地全部 JDK（零子进程读取 `release`）、XAMPP/系统 PHP 兄弟目录、`.NET SDK`、`Swift Toolchains`、`MinGW/LLVM/CMake`、`Android SDK` 与 `config.toml` 自定义扫描目录；JDK/Go/PHP 切换智能识别 Machine vs User 作用域联动更新 `JAVA_HOME`/`GOROOT` 与 `%JAVA_HOME%\bin` 等 PATH 引用，安装优先走原生 `winget` / `go install golang.org/dl/go<ver>@latest`，仅无原生管理器时退化到内置 HTTP 直下解压。
+2. **Windows 环境变量与 PATH 完整管理 + 广播与进程热刷新**：
+   - 纯 Go 零子进程读取 `HKCU\Environment` 与 `HKLM\...\Environment`，支持敏感密钥默认脱敏（可点击明文）、路径存在性标注、变量增删改、PATH 逐条置顶/上移/下移/增删、一键清理失效与重复 PATH 条目、以及基于合并 PATH 顺序的命令遮蔽冲突诊断 (`where`)。
+   - 每次写入强制留档 `.envsnap.json` 快照并注册 `appcfg.RegisterRollbackHandler("win_env_snapshot", ...)`，系统级 (`HKLM`) 变更支持非管理员自动弹出原生 Windows UAC 提权执行；提供一键「刷新环境变量」，同时执行 `WM_SETTINGCHANGE("Environment")` 系统广播与当前 AgentDeck 进程环境块热同步（新开内置终端即刻生效，并提供已开外部 PowerShell 同步命令）。
+3. **多生态镜像源统一收口**：在原有 npm 镜像与代理脚本之上，扩展 `Go (GOPROXY)`、`Python pip`、`uv (UV_DEFAULT_INDEX)` 与 `Rust (RUSTUP_DIST_SERVER)` 一键探测与切换。
+4. **环境管理 V3 扩展闭环（生态缓存、项目绑定、WSL 原生管理器与 Node LTS 自动检出）**：
+   - **独立「缓存与项目」页签 (`envTab == 5`)**：顶栏保持清晰层级（多版本 / 环境变量 / 缓存与项目 / 工具链 / 镜像 / 安装体检），内部双子页签承载各生态缓存空间清理与项目版本绑定，并持久化最近扫描项目列表至 `config.toml`（`env_project_dirs`）；
+   - **生态全局缓存统计与原生清理 (`envmgr/cache_mgr.go`)**：切入页签时按需并发有界统计 `npm` / `pnpm` / `Yarn` / `Bun` / `Go Build & Mod` / `uv` / `pip` / `Cargo` / `Composer` / `NuGet` / `Gradle` 真实目录体积（自动读取自定义环境变量与 CLI 真实缓存路径，兼容 Windows 与 WSL）；清理前强制弹窗预览路径、体积与原生命令，优先执行原生 CLI 清理命令；
+   - **项目级版本绑定双向工作流 (`envmgr/project_pin.go`)**：自动识别 `.nvmrc`、`.node-version`、`.python-version`、`.java-version`、`global.json`、`rust-toolchain.toml`、`.tool-versions`、`mise.toml` 及只读识别 `go.mod` / `package.json (engines.node)`，高亮对比本机当前版本并支持一键「切换本机对齐」；支持多选标准格式一键生成/更新，写入前强制快照备份并原子替换（保留 `global.json` / `rust-toolchain.toml` / `.tool-versions` / `mise.toml` 既有配置）；
+   - **WSL 原生版本管理器读写联动 (`envmgr/wsl_runtimes.go` + `wsl_script.go`)**：单进程扩展探测 WSL 内 `nvm` / `fnm` / `rustup` / `uv` / `pyenv` 多版本及环境变量/PATH，支持可视化切换默认版本（`nvm alias default` / `fnm default` / `rustup default` / `pyenv global`）、安装与卸载，严禁静默改写 `~/.bashrc`/`~/.zshrc`；
+   - **Node.js 全量 LTS 检出与首次选中自动拉取 (`envmgr/downloader.go`)**：并发合并 `nvm ls available` 与官方/`npmmirror` `index.json`，展示完整活跃/维护 LTS 线（含代号、发布日期与 LTS 筛选），全部直接绑定 `nvm install <ver>`，并在首次选中语言运行时自动加载远程列表无需手工点刷新；同步实现流式 HTTP 拉取/下载的实时执行命令、已接收字节、智能 `KB/s ~ MB/s` 网速与 ETA 遥测。
+   - **全能开发者「工具商店」(`envTab == 6`，`envmgr/dev_store*.go` + `workbench/view_env_store.go`)**：收录面向全栈/AI/云原生/移动端/系统开发者的 8 大分类 66 款精选软件与工具链（语言与版本管理、包管理与构建、编辑器与 IDE、Git 与终端效率、数据库与 API、容器与云原生、移动桌面与底层编译、AI 编码与效率软件）及 5 套一键装机场景套装；Windows 侧零子进程扫描卸载注册表 + 复用已探测运行时/CLI 实现毫秒级已装识别，WSL 侧单进程批量探测；每张卡片完整覆盖「安装 / 切换版本（直达多版本页签）/ 更新 / 卸载（强制确认）/ 清理（联动缓存清理或原生命令，强制确认）」，并提供手动一键「检查可更新版本」（`winget upgrade` / WSL `apt list --upgradable`）及克制柔和的 60fps 左侧导航与内容区动态 Loading 指示。
+   - **多版本与工具链双向联动 + 多生态「全局包管理」（`VersionsSubTab == 3`，`envmgr/global_pkgs.go` + `workbench/view_env_global_pkgs.go`）**：选中开发语言时概览卡直显关联包管理器与工具链芯片（如 Node.js 直显 `npm / pnpm / Yarn / nvm` 实时版本，一键直达全局包管理或商店补装），「运行时与工具链扫描」每行双向提供「管理多版本」「管理全局包」直跳入口；全局包管理统一覆盖 `npm (-g)`、`pnpm (-g)`、`pip`、`uv tool`、`Cargo`，支持全量检查新版本、每行独立勾选与目标版本编辑、「选版本」实时拉取 `dist-tags` 与历史版本点选、一键「全部更新到最新」以及按各包目标版本精准拼装批量原生命令（自动对 `@scope/pkg` 加单引号防 PowerShell splatting）后预览确认执行。
+
+## 2026-12-04（北京时间）开发态可观测性、网络调试面板与 Dev 进程身份决策
+
+1. **命名与协作规范落地**：所有自建文件夹与文件名统一采用小写下划线 `_` 连接、禁用连字符 `-`（便于鼠标双击整体选中复制；仅第三方框架或标准强制约定的路径/文件名如 MyGo 自动查找的 `icon-dev.png`、`zh-Hans` 除外）；凡涉及架构/交互/命名等需用户拍板的分支，统一通过选择器提供带推荐项的最佳实践方案供决策。
+2. **开发版进程名与 DEV 角标图标区分**：
+   - 新增 `app/mygo.json`（`name: "AgentDeck"`、`slug: "agentdeck"`、`identifier: "com.ssx.agentdeck"`、`icon: "assets/icon.png"`），配合 `cmd/genicon` 生成带高对比度琥珀橙 `DEV` 徽章的 `assets/icon-dev.png` 与 `assets/tray_icon_dev.png`；
+   - 取消 `app/rsrc_windows_amd64.syso` 常驻提交，改为由 `app/scripts/build.ps1` 构建正式版时临时生成含 `RT_VERSION`（`FileDescription = "AgentDeck"`）的资源文件并在 `finally` 中自动清理，确保 `mygo dev` 自动产出 `AgentDeck Dev.exe`（任务管理器清晰显示 `AgentDeck Dev` + `DEV` 图标，与正式版 `AgentDeck` 100% 区分）。
+3. **开发态原生 Inspector 默认展开 + 底部可调高 DevTools 网络调试面板 (`internal/devnet`)**：
+   - 开发态（`DevMode` 且未带 `mygo_noinspector`）启动窗口首次展示后自动展开 MyGo 原生 UI Inspector（支持 `AGENT_DECK_NO_INSPECTOR=1` 临时跳过）；
+   - 新增 `internal/devnet` 开发态全应用 HTTP 捕获总线（条件编译：`//go:build !mygo_noinspector`，正式版直接编译为零开销空壳），统一拦截 `gateway`、`netcheck`、`speedtest`（测速大包仅记录元数据与耗时）、`updater` 及 `http.DefaultTransport`；
+   - 采集 `httptrace` 分段 Timing（DNS / TCP / TLS / TTFB / 传输）、64KB 有界请求/响应体预览（流式 SSE 透明 tee 不阻塞）、敏感头（`Authorization` / `x-api-key` / `Cookie` 等）默认脱敏；
+   - 在工作台主内容区下方挂载原生可拖拽调高停靠面板（`Ctrl+Shift+L` + 顶栏 Dev 实时请求数/异常数徽标），与右侧 MyGo Inspector 错开同屏对照，支持实时过滤、分段瀑布条、JSON 格式化预览、一键「复制给 AI（Markdown 诊断包）」、一键「复制 cURL」与一键「重放（Replay）」。
+
+## 设置保存失败时的退出行为
+
+退出时若最新设置保存失败，保留应用和未保存设置，允许重试保存、导出当前设置，或经明确确认放弃未保存修改后退出；重试始终经过同一最新版本保存队列。
+
+保存错误提示只展示当前仍未解决的最新失败，待派发通知最多保留一条；新保存、恢复成功或明确放弃后不补发旧提示，UI 显示前再次核验保存序号，每次明确保存仍独立返回其真实结果。
+
+退出时网关先等待在途请求自然完成，宽限期为 5 秒；超时取消剩余请求并记录取消原因，等待请求处理与全部日志落盘完成后再关闭存储和退出。
+
+## 正文索引覆盖范围
+
+自动索引限于近期会话并允许首尾采样；用户手动补全时读取完整正文，采样状态与完整索引状态分开记录，已采样的大文件仍须进入手动补全队列，所有正文最终可搜索。
+
+## 2026-12-04（北京时间）多 Agent 并发终端指挥塔（Terminal Commander）决策
+
+1. **产品定位与明确排除项**：面向「拆分需求 -> 并发起多个次抛 WSL Agent（`agy`/Claude/Codex/Gemini/OpenCode）-> 并行跑多个 Win PowerShell 常驻开发服务 -> 配合 VS Code 浏览代码」的真实日常研发流，升级原生终端模块为多 Agent 并发指挥塔；**明确不引入 `tmux` 后台保活**，保持次抛会话轻量简洁。
+2. **项目分组侧边栏 + 混合底部服务抽屉（A1 最佳实践）**：
+   - `termkit/workspaces.go` 持久化项目分组（`terminal_workspaces.json`）与常驻服务模板，内置 Windows 与 WSL 路径双向映射（`D:\code\...` <-> `/mnt/d/code/...`），项目默认 Agent 环境自动优先 WSL、常驻服务环境自动优先 Windows PowerShell；
+   - 左侧垂直侧边栏按项目分组展示并发 Agent 对话与紧凑服务状态灯（启/停/重启），点击任一服务即在主画布下方展开可拖拽调高的 **底部可折叠服务抽屉（`Ctrl+\``）**，不打断上方 WSL Agent 对话；`ServiceSessions` 与 Agent `Sessions` 彻底隔离，严格保证任一帧内单个 `terminal.Terminal` 仅由唯一 `terminal.View` 渲染。
+3. **状态雷达 + 2×2 监工网格（A2 最佳实践）**：
+   - 结合 `OnTitle`（原生解析 `agy` 等 CLI 的 Braille spinner `Working` 与 `Ready` 标题）、`OnBell` / `OnNotify`、退出码与 2 秒后台尾部输出哈希静默探测，自动在侧栏顶部提醒条与全局底部状态栏点亮琥珀色「待处理」状态，支持全局 `Alt+N` 一键跳转到下一个等你处理的对话；
+   - 新增「单屏 / 2×2 监工网格」（`Alt+G`）同屏监看最多 4 个并发 Agent，支持网格内一键放大到单屏专注操作、归档或移出网格，彻底取代桌面层叠错角窗口。
+4. **3 秒速启单个任务 + 一键批量拆需求（A3 最佳实践）**：
+   - 统一任务启动弹窗（`Ctrl+Shift+B` 直达批量模式）支持单个速启（项目 + Agent 预设 + 运行环境 + 可选短标题，Enter 直启）与多行子需求批量解析（自动剥离 `1.` / `- ` / `[ ]` 前缀），可一键并发启动 N 条命名对话并自动切入 2×2 监工网格。
+5. **VS Code 深度联动 + 次抛对话轻量归档（A4 最佳实践）**：
+   - 新增 `registry/vscode*.go`，支持一键在 VS Code 中打开项目/目录（自动识别本地盘符与 `code --remote wsl+<distro>`），终端内 `Ctrl+左键` 点击带行号/列号路径（`file:line:col` / `file(line,col)` / `file#L12C3`）默认优先跳转到 VS Code 精确行号（可在终端外观抽屉交互页签关闭并回退资源管理器）；
+   - 关闭或完成次抛对话时自动提取清洗后的文本快照持久化至 `terminal_archives.json`（最多 200 条），挂载于侧栏底部可折叠「最近归档」区，支持关键词搜索、快照弹窗回看/复制与原目录一键重新启动。
+6. **全量 16 语言 `i18n` 与真机验证闭环**：词条纳入 `i18n/catalogs/<lang>.json` 覆盖 16 种语言并零裸写中文通过 `TestWorkbenchASTNoHardcodedCJKInViews`；经真实 Windows ConPTY 冒烟测试、5 张 2x 离屏截图与真机 `agent_deck.exe` 实测确认渲染无错位、退出零子进程残留（`leakedChildren=0`）。
+
+## 2026-12-04（北京时间）全链路 16 语国际化（含 RTL）、各国国民圆润字体与 NSIS 多语言决策
+
+1. **双层融合架构（MyGo 原生底座 + 单文件扁平 `internal/i18n` 引擎）**：
+   - 底层复用 `github.com/egoist/mygo v0.11.1` 的 `App.SetLanguages` / `App.SetLocale` / `App.OnLocaleChanged` / `mygo/locales/{zh-Hans,zh-Hant,ja}` 与 `mygo/i18n`（CLDR 复数与相对时间），同时通过 `i18n/mygo_overrides/*.json` 注册其余 12 语的 `mygo.<key>` 框架内置控件翻译，使代码编辑器/终端右键菜单、查找替换栏与系统对话框在全部 16 语下原生本地化；
+   - 启动阶段在非 Demo 模式下先调用 `mygo.App.SetPath(mygo.PathUserData, layout.Root)`，以 `config.toml` 的 `language` 字段为唯一配置真源（SSOT），彻底避免 `SetLocale` 污染宿主 `%APPDATA%` 破坏便携模式与多实例隔离；
+   - 业务词条参照 `llysc` 最佳实践收敛为 `//go:embed catalogs/*.json` 的 **16 份单语言扁平 JSON 文件**（从 512 份分片合并为 16 份，大幅减少文件数），全部词条键统一采用 `t_` 前缀 + 小写下划线扁平命名（正则 `^t_[a-z0-9_]+$`，复数后缀 `key_<category>`，如 `t_agents_showing_count_one`），便于全局 `t_` 检索、双击整体选中键名与跨语对照，并辅以 `atomic.Pointer[Bundle]` 无锁 O(1) 热路径查询、动态 ID 连字符兜底转换、命名占位符 `{param}` 与 `LocalizedError`（支持 `errors.Is`/`errors.As`）。
+2. **极限全量 16 语覆盖与默认策略**：
+   - 全量内置 16 种主流开发语言（`zh-Hans`, `en`, `zh-Hant`, `ja`, `ko`, `de`, `fr`, `es`, `pt-BR`, `ru`, `it`, `pl`, `vi`, `id`, `tr`, `ar`），设置面板以母语自称（`NativeName`）一键无重启热切换（同步更新窗口标题、系统托盘菜单与 Tooltip、字体栈、Demo 数据与视图重绘），支持 CLI `--lang` 与 `AGENT_DECK_LANG` 覆盖；
+   - 默认策略：`language = "auto"`（首次启动跟随系统语言）+ `timezone = "local"`（跟随系统本地时区，设置支持切 `local` / `Asia/Shanghai` / `UTC`，全面解除 24 处硬编码北京时间）；
+   - **地域自适应排序**：简/繁中保持中国大陆网络节点与国内 npm 镜像靠前；海外 14 语自动将 `Global Internet` / `AI Model APIs` / `Agent Websites` 与 `npm Official` 置顶、`China Mainland` 置底。
+3. **阿拉伯语 RTL 镜像布局 + 各国圆润与国民字体栈**：
+   - 动态切换 `root.Lang(locale)` 与 `root.Direction(ui.LeftToRight / ui.RightToLeft)`，右侧抽屉、侧栏滑入与分隔线全面迁移至逻辑边（`End`/`MarginStart`/`BorderEndWidth`/`PaddingStart`），同时保留顶栏物理 `bar.Right` 避让 Windows 原生窗口按钮，并对代码编辑器、终端画布、路径、命令、URL、API Key、Diff、隧道地址显式锁死 `.Direction(ui.LeftToRight)`；
+   - 内嵌开源 OFL 1.1 可变圆润字体 `Nunito-Variable.ttf`（271 KB）与 `Rubik-Variable.ttf`（352 KB，总计仅 623 KB / 安装包约 +310 KB）并通过 `ui.RegisterFont` 注册为 `AgentDeck Nunito` / `AgentDeck Rubik`，使 12 种欧美/俄/越/土/阿拉伯语在任意纯净 Windows 上开箱即享圆润渲染；简/繁/日/韩全部置顶各国国民圆润与现代字体栈（粉圓/源泉圓體、M PLUS Rounded 1c/BIZ UDPGothic、NanumSquareRound/Pretendard）并保留 CJK 防缺字回退。
+4. **全链路收口与四层自动化守卫**：
+   - 协议网关 (`internal/gateway`) 下游 HTTP JSON 错误统一规范为标准英文；`netcheck.ProbeResult` 新增 `ErrorCode`、`appcfg.ChangeRecord` 新增 `ActionCode`（向下兼容历史中文库记录）；`sessions.ExportMarkdown` 与 `netcheck.FormatReport` 跟随当前语言导出；
+   - `app/scripts/installer.nsi` 升级为 UTF-8 BOM + 16 语 MUI2 `LangString` + 自动读取 Windows UI 语言（`GetUserDefaultUILanguage`），快捷方式名统一为语言无关的 `AgentDeck.lnk` 防跨语言卸载残留，并经本机 `makensis.exe` 实测 0 error 0 warning 通过；
+   - 纳入 `go test` 强制守卫：`TestCatalogIntegrityAll16Locales`（校验 `catalogs/` 严格仅有 16 份单语言 JSON 文件、每语 4,588 Keys 全部符合 `^t_[a-z0-9_]+$`、零缺漏、零占位符失配、零非法 CJK 泄漏）、`TestTnUnderscorePluralAndHyphenFallback`、`TestWorkbenchASTNoHardcodedCJKInViews`（Go AST 防裸中文回潮）、`TestWorkbenchMultiLanguageHotSwitchAndRTL`（16 语全模块热切与 RTL 回归）以及 `TestCaptureMultiLangDesignSnapshots`（10 张 2x 多语言离屏视觉验收图）。
+
+## 2026-12-04（北京时间）「空间分析 (`ModuleDisk`)」Windows NTFS MFT + WSL 原生极速占用分析与软件归属引擎决策
+
+1. **模块定位与无热力图纯列表体验**：挂入工作台「环境与诊断 (`GroupTools`)」分组，侧栏命名 **「空间分析 (`ModuleDisk`，`Ctrl+Shift+U`)」**；严格不做热力图/Treemap，专注高密度虚拟滚动 **树形列表（默认按物理占用降序）**，顶部提供「目录树列表 / 大文件 Top 榜 / 按软件归属 / 疑似卸载残留」四视图切换、安全等级与 `>100 MB` 快速筛选、面包屑目录钻取，底部选中操作条全部使用带文字标签按钮。
+2. **双环境极致性能架构（`internal/disklens` + `cmd/diskscan_wsl`）**：
+   - **紧凑零 GC Arena 树**：采用 56 字节无指针 `Node` 数组 + 连续 `NameBuf` 字节池存放目录树，百万节点几乎零 Go GC 扫描开销，支持删除后 O(depth) 原地瞬时扣减无需全盘重扫；
+   - **Windows 双引擎 + 按需提权子进程**：管理员态或经「NTFS 极速扫描 (UAC)」按需拉起自身 exe（`--internal-mft-scan --mft-target ... --mft-pipe ...`，主进程保持普通权限不影响拖拽）直读 NTFS 卷 `$MFT`（4 MB 顺序块读、支持碎片化 Data Runs 与 `$ATTRIBUTE_LIST`、硬链接去重、WOF CompactOS 命名流真实分配、排除 `$BadClus` 虚拟流，真机实测 300 GB 卷 185 万文件耗时 **1.95 秒**、物理占用与卷已用吻合度 99.6%）；免提权或非 NTFS 卷平滑走多核 `FindFirstFileExW(LARGE_FETCH + FindExInfoBasic)` 并发遍历；
+   - **WSL 原生静态 Helper + `ext4.vhdx` 膨胀诊断**：规避慢速 9P `\\wsl.localhost`，内嵌 Zstd 压缩的静态 Linux `amd64` 扫描器（`cmd/diskscan_wsl`，753 KB，基于 `unix.Getdents` + `unix.Statx` 并发 + `dev+ino` 硬链接去重 + 默认跳过 `/proc`/`/sys`/`/mnt/*`，真机实测 Ubuntu 37.6 万文件耗时 **0.24 秒**），并自动关联注册表 `Lxss` 下 `ext4.vhdx` 物理大小检测可回收膨胀空间，提供 `wsl --shutdown` + `Optimize-VHD`/`diskpart` 一键复制/终端执行引导。
+3. **四层软件归属识别、三梯队图标与在线 JSON 规则下发体系**：
+   - 融合「内置基线 `rules_builtin.json`（60 款高频软件、86 条 Windows/WSL 规则）+ AgentDeck 31 款 AI Agent 注册表动态规则 + 在线规则同步层（支持 `manifest.json` + `.json`/`.json.zst`、ETag 304 增量与 SHA256 校验，协议见 `internal/disklens/rules_schema.md`）+ 用户自定义标记（`rules/disk_rules_user.json`，可导出标准 JSON 投稿）+ Windows 卸载注册表/AppX 实时指纹关联与疑似卸载残留识别」；
+   - 三梯队图标呈现：优先渲染官方 AI 品牌/内置高频软件矢量图标，未命中时对本机已安装软件按需懒提取 `.exe`/`.ico` 真实图标（纯 Go `ExtractIconExW`/`GetDIBits` 有界缓存、零 CGO 与零 GDI 句柄泄漏），最后回退语义分类图标；
+   - 防误删护栏：硬锁保护 `C:\Windows` / `WinSxS` / `C:\Users\<user>` / WSL `/usr` `/etc` `/home/<user>` 等系统关键路径，Windows 默认优先移入回收站（`SHFileOperationW` `FOF_ALLOWUNDO`）且占用失败自动联动 `filelock` 进程解锁弹窗，全部文案纳入 16 语 `i18n` 与 AST/多语回归守卫。
+4. **二期深度提速、左栏双模式文件管理与 Windows 原生 Shell 右键菜单演进**：
+   - **MFT 引擎与全链路 2.6×~10× 提速**：将 `$MFT` 读取升级为 4~6 路并发 `FILE_FLAG_NO_BUFFERING`（4 KB 页对齐）QD4 直读 + 零锁分片解析 + `$BITMAP` 空洞块跳过；Record 0 改由 `FSCTL_GET_NTFS_FILE_RECORD` 从内核 MFT 缓存亚毫秒直取（消除首次裸卷缓冲读触发的 ~500 ms 全卷 `CcFlushCache` 停顿）；`Finalize()` 拓扑逆序 O(N) 汇总 + 多核零锁并行目录子项排序；提权 Named Pipe IPC 引入 `wireFrameArenaBulk` 零序列化整块传输（2 MB 管道缓冲，消除 300 万次逐节点编解码与二次 `Finalize`，IPC 提速 **10.4×**）；软件归属引擎重构为真前缀树（Segment Prefix Trie）+ 零堆分配字节查表（归属提速 **8.6×**）。真机实测 `C:\`（317 万节点 / 439 GB / 3.03 GB `$MFT`）端到端从 ~6.2s 降至 **~2.35s**，`X:\`（185 万节点）仅 **1.07s**。
+   - **左侧垂直盘符菜单 + 双模式无缝融合**：移除顶部横排盘符条与占高的 4 枚 KPI 大卡，改由左侧 198 px 垂直菜单分组展示 Windows 磁盘 / WSL 发行版 / 自定义目录（独立缓存各盘分析树，切盘秒回）+ 28 px 极简内联汇总条；点击尚未分析的盘符或 WSL 零等待、零 UAC 弹窗秒开实时普通文件管理器（Windows `FindFirstFileExW` / WSL `find -printf \0` 单层秒列 + `MatchSinglePath` 实时软件归属标识 + 双击打开/进入 + 新建文件夹 + 重命名 + 多选/批量删除 + 右键单目录分析占用），右上角主按钮一键原地升级全盘极速分析。
+   - **纯 Go Win32 COM 原生 Shell 右键菜单（`shell_menu_windows.go`）**：在独立 STA 线程与隐藏辅助宿主窗口中通过 `IShellFolder::GetUIObjectOf` + `IContextMenu / IContextMenu2 / IContextMenu3` 弹出完整 Windows 原生右键菜单（原生支持 7-Zip / WinRAR / VS Code / Git / 属性 / 发送到 / 删除等本机扩展与动态子菜单绘制，支持单选与同目录多选），并在菜单顶部无缝置入 AgentDeck 专属命令（分析占用 / 标记归属 / 终端打开 / 重命名 / 批量删除等），执行变更类原生命令后自动局部刷新目录；WSL 路径默认提供轻量内置右键菜单并附带 `\\wsl.localhost` 唤起 Windows 原生菜单入口。
+
+
+## 空间分析路径、容量与缓存一致性
+
+Linux 路径按原始字符和大小写处理；自定义归属规则使用 v2 字面路径语义，导出与重新导入不得把文件名中的星号、反斜杠或空格解释成其他路径。
+WSL 扫描结果携带文件身份和硬链接组；提取子树、局部刷新与跨进程传输保留身份，目录外的存活链接继续计入其真实占用。
+剩余可用空间使用用户可用容量，VHDX 可回收估算使用根文件系统实际已用容量，二者不得通过相减互相推导；删除后的容量刷新同时更新侧栏和 VHDX 提示。
+已分析目录重命名时跟随新路径并保留分析结果；目录及祖先被删除时使相关缓存失效，回到可浏览的父目录。
+原生菜单动作绑定打开菜单时的环境和路径，异步返回不得使用其他盘符的活动树；跨目录检测和多选汇总按选择及树版本缓存，不在每个可视行重复遍历。
+空间分析验证使用 Windows 原生工具链、总超时与 Job Object 进程树回收，应用数据与 WSL 文件操作全部限于任务自己的临时目录；测试名单精确限定，禁止接触真实会话索引。
+
+## 2026-12-04（北京时间）Agent 列表快捷切换上游、真实认证方式识别与官方版本更新闭环决策
+
+1. **官方基准优先与规范收口**：在 `CLAUDE.md` 固化各主力 Agent（Claude Code、Codex、Grok Build、Cursor、Kiro、Gemini、Antigravity 等）官方协议与更新基准，所有配置字段、认证判断、版本检测接口与更新命令严格以官方规范为准。
+2. **彻底替代模糊的「官方默认端点」为可验证认证与真实端点识别 (`registry/auth_detect.go`)**：
+   - 按各 Agent 官方优先级检查配置文件、凭据文件、OAuth 会话与宿主环境变量，精确识别并分类：`official_oauth`（如 Claude.ai OAuth Max/Pro、ChatGPT Plus/Pro OAuth、Google OAuth、xAI OIDC、Kiro Social/IdC、Cursor Session、GitHub OAuth）、`official_api_key` / `official_auth_token` / `official_env_key` / `official_helper`、`cloud_bedrock` / `cloud_vertex` / `cloud_foundry`、`local_provider`、`gateway`、`relay`（自定义中转/上游）以及 `unauthenticated`（未登录/未配密钥）；
+   - 同时展示真实生效的官方或自定义端点（如 `api.anthropic.com`、`chatgpt.com/backend-api/codex`、`api.openai.com/v1`、`generativelanguage.googleapis.com`、`cli-chat-proxy.grok.com/v1`、`api2.cursor.sh`）与凭据来源（配置文件 / 凭据文件 / 环境变量名），在卡片、列表与编辑抽屉中一目了然。
+3. **Agent 列表与卡片下方一键切换配置/上游方案 (`registry/config_profiles.go` + `workbench/agent_profiles.go`)**：
+   - 将列表行升级为紧凑双层布局：上行呈现状态、版本更新、认证方式、生效端点与快捷操作，下行常驻 **快捷配置/上游切换条**，点击芯片即可原子切换多文件配置方案（语法预校验 -> 全量备份 -> 原子替换 -> 变更记录可一键回退）；
+   - 升级配置方案弹窗支持双模式：「保存当前配置」与「新建上游/中转配置」（支持直接选用内置供应商/中转目录预设、自定义 Base URL / API Key / Model / Auth Mode，首次新增上游时默认自动勾选「同时保存当前配置为备份方案」，并通过隔离临时目录复用官方 `ApplyVisualConfig` 注释保真补丁合成标准多文件快照，不污染当前磁盘配置）。
+4. **官方版本探测、可更新提醒与通道感知一键官方更新 (`registry/version_check.go` + `workbench/agent_versions.go`)**：
+   - 本地版本探测保持冷启动零阻塞：桌面/IDE 零子进程直读 Windows 卸载注册表 `DisplayVersion` 与 Electron `package.json`，Windows CLI 与 WSL CLI（单脚本批处理）走有界超时后台异步探测，并基于可执行路径识别真实安装通道（`native` / `npm` / `pnpm` / `bun` / `winget` / `scoop` / `uv` / `pipx`）；
+   - 官方最新版本直连各官方发布源（Claude Code GCS `latest`、Codex GitHub Releases / npm、Grok Build `x.ai/cli/stable` + GCS 兜底、Kiro CLI/IDE 官方 Manifest、Antigravity 自动更新 Manifest、Cursor 官方更新 API、Gemini/OpenCode/Copilot/Kimi/Pi/OMP/CodeBuddy/OpenClaw/Cline npm、Aider PyPI、Goose/Hermes/Zed/ZCode GitHub Releases）并带 15 分钟内存缓存；
+   - 有新版本时在卡片与列表醒目标注「可更新 vX.Y.Z」，点击打开官方更新确认面板，自动匹配当前安装通道对应的官方更新命令（如 `claude update`、`grok update`、`kiro-cli update`、`npm install -g @openai/codex@latest`、`winget upgrade --id ...`），一键在内置终端或外部终端透明执行官方更新，桌面安装包支持直达官方下载页。
+
+## 2026-12-04（北京时间）代码工作台专属工作区格式（`.deck_ws.json`）、万能解析导入预览与 VS Code 风格排序拖放决策
+
+1. **AgentDeck 专属极简工作区格式与 UI 态解耦 (`codews/workspace_file.go` + `appcfg.DataLayout.WorkspacesDir`)**：
+   - 采用 `.deck_ws.json`（JSON/JSONC：读支持注释、尾随逗号与纯字符串路径简写，写输出整洁标准 JSON，与工作区文件同盘且位于同级/子目录时自动存简洁相对路径，跨盘/系统目录存规范绝对路径，默认同名别名自动省略）；
+   - 工作区配置文件只管文件夹清单，布局/展开目录/打开标签/画布坐标仍留在内部 `config/code_workspace.json`，实现「应用 `workspaces/` 目录托管秒切 + 任意磁盘路径打开/另存 + 一键导出 VS Code `.code-workspace`」，且 `workspaces/` 自动纳入全量 SHA256 数据备份。
+2. **VS Code 风格排序与系统级拖放体验 (`codews/sort.go` + `workbench/code_workspace_view.go`)**：
+   - 左侧根文件夹默认保留手动顺序与置顶分组，基于 MyGo 原生 `Drag` / `DragOver` / `Drop` 实现鼠标直接拖拽上下重排（带插入指示线与跨置顶边界自动对齐）并原子写回当前 `.deck_ws.json`，配套右键「上移 / 下移 / 移到顶部 / 移到底部 / 重命名别名 / 用 VS Code 打开」及顶栏「排序」菜单（手动 / 名称 A→Z / Z→A / 最近打开 / 路径 + 一键永久重排保存）；目录树文件排序升级为 VS Code 风格自然数字排序（`file2` < `file10`）；
+   - 左侧工作区文件树整块接入原生 OLE `FileDragOver` / `DroppedFiles`：从 Windows 资源管理器拖入文件夹直接批量去重加入并落盘，拖入常见工作区配置文件自动呼出导入预览弹窗，拖入普通源码文件直接在右侧编辑器打开。
+3. **万能工作区解析器与导入预览 Dialog (`codews/universal_parser.go` + `workbench/code_workspace_modals.go`)**：
+   - 统一自动识别并解析 `.deck_ws.json`、VS Code `.code-workspace`（含 `file:///` 与 `vscode-remote://wsl+...`，单次 URI 解码且保留 WSL Linux 路径大小写敏感语义）、Sublime `.sublime-project/.sublime-workspace`（带循环引用检测与深度上限）、Visual Studio `.sln/.slnx`、JetBrains `.idea/modules.xml` & `recentProjects.xml`、`pnpm-workspace.yaml`、`package.json (workspaces)`、`lerna.json`、`rush.json`、`go.work`（接入官方 `golang.org/x/mod/modfile.ParseWork`）、`Cargo.toml`、`pyproject.toml (uv.workspace)`（补齐 Cargo/uv/pnpm 隐式根项目与 `**` 16 层深度清单过滤及截断告警）、纯文本路径清单（支持单段相对目录名与 `别名 = 路径`）及未知 JSON/YAML/TOML 启发式兜底；
+   - 导入弹窗支持多选添加文件/目录、弹窗内直接拖放及粘贴文本片段，实时展示格式徽标、目录/非目录存在性与重复统计、超过 200 项的固定底部分页审阅条、勾选筛选与行内别名编辑，底部清晰切换「合并到当前工作区」或「新建工作区配置文件（托管或自定义路径并可选立即切换）」；所有导入来源均严格只读解析并复制转换为 AgentDeck `.deck_ws.json`，`SaveWorkspaceFileAtomic` 内置后缀护栏，绝不改动或回写任何外部原工作区文件。
+4. **串行最新快照落盘队列、损坏文件保护与只读安全护栏 (`workbench/code_workspace_save_queue.go`)**：
+   - `.deck_ws.json` 全部落盘统一收口至单协程串行最新快照队列（消除并发占用与旧异步快照覆盖新状态），切换/导入/新建先同步校验保存成功再变更内存状态；启动或重载发现损坏 `.deck_ws.json` 时进入保护态并展示侧栏恢复横幅，严禁退出或保存静默覆盖；导入解析、切换、刷新、另存与导出全链路后台协程异步执行不阻塞 UI 线程，且统一遵守 `writable` 只读状态门禁。
+
+## 2026-12-04（北京时间）单整数版本号、最高性能并行打包与统一分发目录决策
+
+1. **单整数递增版本号规范**：应用版本号由 `x.y.z` 简化为单一正整数（`1`、`2`、`3`…，展示为 `v1`、`v2`、`v3`），根目录 `package.json` 作为单一真源，`app/scripts/version.mjs` 支持 `npm run version:next` 递增与 `npm run version:set <N>` 设定；Windows PE `VS_FIXEDFILEINFO` 自动映射 `N.0.0.0`，`internal/updater.CompareVersions` 原生按整数序比较（并平滑兼容历史 `1.0.0`）。
+2. **最高性能打包链路 (`build.ps1` + `package.ps1` + `installer.nsi`)**：
+   - 默认直编直包跳过全量单测（`npm run pkg` / `npm run build`），仅在显式传 `-WithTest`（`npm run pkg:verify` / `npm run build:verify`）时执行测试门禁；
+   - `build.ps1` 缓存 `genicon.exe`、启用 `-buildvcs=false` 并对 `mygo dev` 并发 `.syso` 瞬时竞争自动重试；
+   - `package.ps1` 使用 NTFS 硬链接零拷贝暂存、后台 Runspace 并行执行 `.NET ZipFile (Fastest)` 与 NSIS `zlib` 压缩，并直调 .NET `SHA256` 规避 PowerShell 5/7 `Get-FileHash` 模块加载失败（需最小体积可运行 `npm run pkg:small` / `-Ultra` 切换 `/SOLID lzma` + `Optimal` ZIP）。
+3. **根目录统一分发目录与小写下划线发布目录**：打包双产物及校验/更新清单统一输出至 `D:\code\ssx\agent_deck\dist\`（已加入 `.gitignore`，支持 `npm run pkg:open` 一键打开资源管理器分发）；发布文件夹名统一采用小写下划线 `agent_deck`（便携 ZIP 解压为 `agent_deck/` 且全部数据固定落在便携目录 `.\data\` 下，NSIS 默认安装目录为 `$LOCALAPPDATA\Programs\agent_deck`）。
+4. **窗口与托盘默认体验 (`appcfg.DefaultConfig`)**：默认开启「记住上次关闭时的窗口位置与尺寸」（`RememberWindowBounds: true`）与「关闭窗口时最小化到系统托盘」（`EnableTray: true`、`CloseToTray: true`），点击窗口关闭按钮自动记录当前边界并隐藏至托盘，从托盘单击还原、右键退出时完整保存状态并退出。
+
+## 本地草稿与跨系统终端目录
+
+退出时自动保存未提交的源码草稿，下次启动恢复；不自动覆盖项目源码，草稿或工作区保存失败时保留应用并提供重试、导出或明确放弃退出。
+WSL 项目临时启动 Windows 终端时保持原项目目录；支持 UNC 的 Shell 使用对应 WSL UNC 路径，不支持时提示选择兼容 Shell 或取消，禁止静默回退用户目录。
+
+## 2026-12-04（北京时间）「命令与教程 (`ModuleCommands`)」高频排序跨 Agent 官方命令速查与实战教程决策
+
+1. **双入口可执行命令中枢**：
+   - 新增独立侧栏模块 **「命令与教程 (`ModuleCommands`，`Ctrl+Shift+G`)」**（承载 4 大子页签：跨 Agent 对照矩阵 / 官方命令大全 / 6 套实战 Playbook / 我的常用模板）；
+   - 新增全局可唤起的 **终端伴随命令速查抽屉 (`Ctrl+Shift+/`)**（3 个子页签：当前 Agent / 跨 Agent 对照 / 我的模板），并挂入「终端指挥塔」与「代码工作台」终端工具栏（全带清晰文字标签）；抽屉自动感知当前活跃终端会话的 `AgentID`/标题并默认切至对应 Agent 命令集；同时在「Agent 配置」与「支持的 Agent」卡片提供直达对应官方命令手册的快捷入口。
+2. **官方源码基准 + 实战高频排序 (`internal/cmdguide`)**：
+   - 首批内置 8 大主力 Agent（按真实高频排序：Codex CLI、Claude Code、Antigravity `agy`、Gemini CLI、Grok Build、OpenCode、Kiro CLI、Cursor CLI）共 178 条核对自官方源码/CLI 的斜杠命令、CLI 启动与子命令、特殊前缀（`@` / `!`）、快捷键及 16 行跨 Agent 同义命令对照矩阵（Rosetta Stone），已安装主力自动置顶高亮；
+   - 不面向终端用户暴露「扫描本机历史」功能，而是将真实高频开发统计直接沉淀为内置命令与对照矩阵的 `Rank` 降序排列、`Hot`「高频」角标及一键「仅看高频」筛选芯片，确保新用户零记录开箱即见最高频实用命令；
+   - 「填入终端」统一调用 `mygo/plugins/terminal` 的 `Terminal.Paste`（Bracketed Paste mode 2004），安全粘贴至当前活跃终端光标处且**默认不自动附带回车**以防高风险命令误执行；CLI/Shell 命令支持「新终端运行」（经 `TerminalLaunchRequest`）；含 `{{var}}` 占位符的命令或模板自动弹出参数快速填充窗。
+3. **个人模板持久化与 16 语全链路守卫**：
+   - 预置精选高频开箱模板（`/goal {{objective}}`、`codex resume --last`、`claude -c`、`agy -c`、Git 一键提交推送、`ncu -g`、`wsl --shutdown` 等），支持自定义分组、置顶与 `{{var}}` 占位符，原子落盘至 `config/command_snippets.json`（保留 `.bak` 备份并纳入全量备份）；
+   - 全部新增界面文案与命令/教程说明完整接入 16 语 `i18n`（含阿拉伯语 RTL 镜像与命令区 `ui.LeftToRight` 锁定）及 Go AST 无裸中文守卫。
+
+## 工作区异步操作与保存一致性
+
+切换、新建、另存和提交导入期间短暂锁定工作区变更，编辑器和终端保持可用；退出必须等操作结果已回写界面后再采集保存快照，失败保留应用和当前状态。
+异步拖入或目录选择绑定发起时的工作区；返回时若工作区已经切换，则取消添加并提示重试，不改写当前或已离开的工作区。
+自动保存可合并同一路径的待写快照，明确提交独立排队并返回自己的结果；WSL 文件路径按 Linux 子路径大小写区分，刷新结果只应用于未变化的工作区版本。
+原生工作区字段类型不合法时拒绝整份文档并保留原文件与缓存；pnpm 根包不受成员排除规则影响，包含和排除模式统一规范化路径段。
+
+
+## 2026-12-04（北京时间）P0–P4 全量演进架构决策（用户选择器确认）
+
+1. **全量推进与分波次验证纪律**：按 P0（止血与唤醒沉睡后端）→ P1（多 Agent Git/Worktree 编排 + 代码工作台基建 + 全局命令面板/OS 通知/智能防休眠）→ P2（AI 费用/缓存/5h 配额账本 + 网关高级治理与显式 OAuth 账号池 + 项目级 MCP/Rules/Skills 与 Hooks/Permissions 安全中心 + `ModuleChat`）→ P3（独立双栏 `ModuleSFTP` + 终端能力对齐 + 端口/进程/Hosts/WSL2/Defender/空间进阶）→ P4（内置本地 MCP Server + AES-256-GCM Bundle/WebDAV 同步）分波次实施，每波均严格执行 Windows 原生 `go vet`、`go test` 与 16 语完整性/AST 守卫验证。
+2. **全局神经中枢与防休眠交互**：`Ctrl+K` 升级为全局统一命令面板（顶栏上下文过滤使用 `Ctrl+F` 与 `/`）；默认开启托盘/后台 Windows 原生通知（与终端注意力雷达、网关熔断、长任务完成联动）并配套通知中心；提供手动定时与智能自动防休眠（检测到活跃 Agent / 下载 / 测速时通过 `SetThreadExecutionState` 防睡，空闲后自动恢复）。
+3. **Git Worktree 隔离目录规范**：启用多 Agent Worktree 隔离时，统一在项目同级兄弟目录 `<repo>_worktrees/<branch>` 创建隔离工作树（零污染主仓），自动复制根目录 `.env*` 并可选注入 `PORT` 端口偏移；批量拆需求支持将子任务 Prompt 自动传递至对应 Agent CLI。
+4. **预留模块导航落位**：将 `ModuleChat`（多模型并排对比 Arena + 跨 Agent 会话交接 + 提炼 Rule/Skill）与 `ModuleSFTP`（独立双栏本地↔远端/远端↔远端 SFTP 管理器 + 代码工作台挂载远端目录）注册为独立侧栏模块；其余新增能力（端口占用、Hosts、WSL2 治理、Defender 排除、存储备份还原、安全策略等）全部收口至现有模块子页签与全局命令面板，克制侧栏膨胀。
+5. **网关 OAuth 账号池与费用核算策略**：本地网关支持显式挂载已保存 OAuth 账号池做 429/限额轮转（默认关闭，需用户主动开启），并补全 401/402/403 故障转移、权重均衡、`Retry-After` 与 `LogBodies` 排障；AI 费用按内置可编辑模型单价表本地离线计算（保留 `CacheRead`/`CacheWrite`/`ReasoningTokens`），融合 17 款会话数据与 DuckDB 网关流水，提供 5h/7d 滚动窗口估算与 `New-API`/`Sub2API` 余额查询。
+6. **本地 MCP Server 安全边界与跨机同步**：AgentDeck 内置本地 MCP Server 默认关闭（设置页一键开启，支持 `agent_deck.exe mcp-serve` stdio 子命令与仅 `127.0.0.1` 监听，暴露只读跨 Agent 记忆检索、桌面通知与工作台跳转）；跨机迁移支持 AES-256-GCM 加密 `.agentdeck_bundle` 导入导出与可选 WebDAV 加密同步。
+7. **在线源与系统高危项边界**：更新/规则/中转在线源保持用户可配并提供标准模板与离线兜底（不硬编码无效域名）；Windows Defender 开发者排除目录与开机启动项管理均采用预览确认 + 单次按需 UAC 提权 + 快照可逆回退。
+
+## 2026-12-04（北京时间）Clean Slate 四层同心圆与垂直业务积木全栈架构重构决策（用户选择器确认）
+
+1. **零历史包袱一步到位重构**：应用尚处于立项初期未对外发布，直接采用 **四层同心圆（`kit` → `core` → `drivers` → `modules` → `shell`）** 模块化单体架构，彻底拆解 12.3 万行 `internal/workbench` 上帝包，实现“删 1 个模块目录 + 删 1 行注册 = 完整移除 1 个功能”。
+2. **域内纯逻辑与 UI 同域分包**：每个业务积木收口于 `app/internal/modules/<domain>/`，根目录包承载零 UI 依赖的纯业务逻辑（可供 CLI、MCP Server 与极速单测复用），`ui/` 子包承载 MyGo 视图与状态并对外暴露 `host.Feature` 积木入口；同层 `modules/*` 禁止互相 `import`，全部通过 `core/host.HostContext` 窄端口与 `kit/uistore.EventBus` 协作。
+3. **双轴可插拔驱动注册表**：
+   - 协议轴（`internal/drivers/protocols/`）：建立星型 Canonical IR + 同协议 Fast-Path 无损透传 + `RawExtras` 扩展袋 + 官方 Protocol Codec 注册表（`anthropic` / `openai_responses` / `openai_chat` / `grok_responses` / `gemini` / `kiro`），将网关存储从 `sessions` 彻底剥离。
+   - Agent 轴（`internal/drivers/agents/`）：建立能力接口注册表（`contract`），8 大主力 Agent 按目录纵向收口 + 声明式驱动覆盖长尾 Agent，显著收敛跨包硬编码 `switch agentID`。
+4. **去中心化配置/存储与 16 语单文件保留**：`core/config` 支持模块自注册配置节，`core/storage` 支持模块自注册 Schema Migration；保留 `internal/kit/i18n/catalogs/` 16 份单语言扁平 JSON 与 `t_` 键守卫；全面清理 `p0_*`、`fix*`、`audit*`、`recheck*` 时间补丁式命名，并落地 `app/arch_guard_test.go` Go AST 自动化架构门禁测试。
+
+## 重置与上游认证安全
+
+共享项目目录重置只清理能确认属于 AgentDeck 的数据；不确定项保留，并在执行前明确列出。
+切换到不同上游且未明确提供新密钥或选择 OAuth 时，不自动复用旧凭据。仅修改模型、协议或其他元数据时保留原认证来源。
+
+## 2026-12-04（北京时间）Go 原生轻量全局数据流治理决策（`internal/uistore`，用户确认）
+
+1. **拒绝前端响应式运行时，吸收 Pinia 领域治理思想**：MyGo 为单线程立即模式声明式 GPU UI，不存在 Web/Tauri 组件树隔离与跨进程 IPC 序列化；引入 Signal/Proxy 响应式框架或 Redux 全量拷贝既无法减少整帧渲染，又会增加 GC 压力。因此明确不引入响应式运行时，而是沉淀零第三方依赖、热路径零堆分配的纯 Go 轻量状态流原语库 `app/internal/uistore/`。
+2. **核心原语落位 (`app/internal/uistore`)**：
+   - **衍生缓存 (`revision.go`)**：`Revision` 单调版本号 + `Memo[K comparable, V any]` 泛型缓存（对标 Pinia `getters`），按 `(store.Rev, filterKey)` 命中即 O(1) 零分配返回，支撑 60/120fps 列表筛选与统计；
+   - **类型安全领域事件总线 (`event_bus.go`)**：`EventBus` + 泛型 `Subscribe[T]` / `Publish[T]` / `HasSubscribers[T]`（≤8 订阅者走栈缓冲快照零分配，支持派发期间重入发布与动态取消订阅），用于在 UI 线程内确定性解耦跨 Store 联动（如配置变更通知编辑抽屉、托盘、历史快照缓存、通知中心与命令面板）；
+   - **异步竞态治理 (`latest_runner.go`)**：`LatestRunner` / `KeyedLatestRunner[K]` 及 `RunLatest` / `RunKeyedLatest`，新任务或 `Invalidate()` 自动取消前序 `context` 并递增代次，在 UI 回调内做最终 `Finish(seq)` 守卫，彻底根治迟到异步刷新回滚覆盖新状态（同时保留父 context 超时的错误回写能力）；
+   - **统一串行落盘队列 (`save_queue.go`)**：`SerialSaveQueue[T]`，统一融合高频防抖合并（`Enqueue`）、不可跳过顺序明确提交（`Submit` / `SaveSync`）、退出全量冲刷（`Flush`）、基于最新快照重试（`RetryLatest`）与关闭丢弃（`DiscardPending`）；
+   - **统一浮层栈 (`overlay_stack.go`)**：`OverlayStack[C, P]`，单一注册点统一管理 `OverlayPassive` / `OverlayDrawer` / `OverlayModal` / `OverlayCritical` 的 z-order 渲染（保留关闭态离场动画调用）、模态快捷键阻塞判定与 `Esc` 逆序关闭。
+3. **渐进演进与零冲突边界**：本轮仅落地 `internal/uistore` 基础包与全量并发/零分配单测，不改动存量 `workbench` 模块以避免与 P0 并行波次冲突；后续 P1–P4 新模块强制基于 `internal/uistore` 组织状态，存量模块（如 `App` 顶层核心字段、`view.go` 浮层清单、`backgroundLoop` 空载唤醒与 `filteredAgents` 帧缓存）随日常迭代渐进收口。
+
+## 2026-12-04（北京时间）SSH 对话树无限嵌套、MobaXterm 级全能开发运维工作站与 AI 终端副驾演进决策（用户选择器确认）
+
+1. **无限层级文件夹树、三段式拖拽排序与属性继承（Wave 1，`sshcore/tree.go` + `workbench/ssh_tree_ops.go`）**：
+   - 放开原两层目录硬限制（支持任意深度嵌套并做环检测保护、防重名同级校验与 `SortOrder` 持久化），同时修复编辑主机/文件夹弹窗丢失既有 `SortOrder` 与扩展元数据的问题；
+   - 基于 MyGo 原生 `Drag` / `DragOver` / `Drop` 实现同级上/下插入线排序、拖入文件夹（450ms 悬停自动展开）、拖回根目录落点、以及拖到终端画布四向边缘（左/右/上/下）直建分屏；配套「置顶收藏」「最近连接」、多选批量操作栏、右键全功能菜单、文件夹一键批量连接/广播/探测与团队共享只读会话目录；
+   - **文件夹级配置继承与 `~/.ssh/config` 订阅（用户确认）**：文件夹可设默认 `EnvTier` / `User` / `JumpHostID` / `KeyID` / `Proxy*`（子文件夹与主机按路径自顶向下继承并支持单主机显式覆写）；支持可选实时监听 `~/.ssh/config` 挂载树底只读订阅分组（支持一键克隆转托管）；导入/导出全面补齐 MobaXterm `.mxtsessions`、Xshell `.xsh`、PuTTY `.reg`、Tabby YAML、FinalShell JSON、SecureCRT `.ini` 与 WindTerm JSON。
+2. **终端交互增强、宏录制、Zmodem 与分屏布局（Wave 2，`termemu` + `sshcore/macros.go` + `workbench/ssh_term_ext.go`）**：
+   - 补全内置 6 套语义日志语法高亮模板（通用 / Linux / Nginx / K8s / Docker / SQL）与可编译缓存的自定义正则规则；终端控件新增行级时间戳显示、`Alt+拖动` 矩形列选、自定义双击分词符、中键粘贴、`Ctrl+滚轮` 字号缩放、暂停/恢复滚屏、清空滚动缓冲、Reset、正则/大小写/全词检索及匹配行导出、输出静默/关键词监控与多行粘贴二次确认防误触；
+   - 实现原生纯 Go Zmodem（`rz`/`sz` 自动检测拦截与单/多文件安全收发，零空闲开销）、快捷键触发的交互式宏录制/步骤编辑/连接自动宏执行，以及 2×2 四宫格、单分屏全屏放大（Zoom）、标签拖拽排序/颜色标记/重命名/锁定防误关。
+3. **SFTP 生产力增强与保守冲突外编热同步（Wave 3，`sftpfs` + `workbench/ssh_sftp_ext.go`）**：
+   - 传输引擎新增冲突策略（覆盖 / 跳过 / 自动改名 / 仅较新覆盖）、断点续传（`Resume`）与目录小文件 `tar.gz` 打包极速传（带 ZipSlip/符号链接越界校验与自动回退纯 SFTP）；
+   - **双击内置、右键外编热同步（用户确认）**：双击远端文件保持打开内置 `ui/editor`，右键支持调用外部编辑器（VS Code / Cursor 等）临时镜像热同步，采用 SHA256 去重与保守远端 `mtime` 冲突检测（发现远端并发修改时暂停覆盖并弹出确认对比）；同步落地路径书签、远端内容搜索、实时日志 `tail -f`、本地↔远端目录对比同步与 Myers Unified Diff 视图。
+4. **多协议接入、隧道可视化、集群批量运维与临时共享（Wave 4，`sshcore/protocols.go` + `serial_windows.go` + `x11.go` + `reverse_proxy.go` + `cluster_runner.go` + `http_share.go`）**：
+   - **原生多协议路线（用户确认）**：纯 Go 原生实现 **Serial 串口（Win32 注册表 COM 枚举 + Overlapped I/O + Hex 视图）**、**Telnet（RFC 854/1073 IAC/NAWS）**、**Docker & Kubernetes Exec（本机与远程 SSH 复用）**；**RDP** 在会话树内统一托管凭据（DPAPI 加密）并一键调起系统原生 `mstsc.exe`；**X11 Forwarding** 通过 RFC 4254 `x11-req` 通道桥接本机 WSLg / VcXsrv；
+   - 隧道管理补充 MySQL/Redis/Postgres/K8s/SOCKS5 预设、本地端口占用检测、断线自动愈合恢复与直观 ASCII/卡片拓扑流向图；新增一键本机代理反向隧道注入、Cluster Runner 多主机并发矩阵命令执行（实时进度与结果汇总导出）、远端 Systemd 服务白名单管控 + Crontab 解析（挂载于检视抽屉 `SubTab 5/6`，与 DuckDB 历史监控 `SubTab 4` 零冲突），以及带 128 位随机 URL Token `/s/<token>/...`、可选本机/局域网绑定与 30 分钟自动停机 TTL 的临时 HTTP 文件共享。
+5. **主密码保险库锁、AI 终端运维副驾与 FTS5 会话日志归档（Wave 5，`sshcore/vault_lock.go` + `workbench/ssh_ai_copilot.go`）**：
+   - **主密码保险库锁（用户确认）**：默认关闭，可在设置中按需开启并配置空闲自动锁定（`scrypt` 派生 + 恒定时间比对），锁定态拦截凭据解密与新建连接并展示锁屏解锁弹窗；
+   - **AI 终端运维副驾与安全底线（用户确认）**：复用本地网关或已配置上游提供「错误诊断」与命令面板 `#` 自然语言生成命令；诊断前经 `RedactSSHLogSecrets` 自动脱敏密钥/Token/密码，生成命令仅预览确认并过 `sshcore.DetectDangerousCommand` 高危检测，填入终端**严格不自动附带回车（`\r`/`\n`）**；支持终端关闭或手动归档日志至 FTS5 索引库供全局秒搜；全部 607 条新增词条完整纳入 16 语 `i18n/catalogs/*.json` 与 AST 无裸中文/多语 RTL 回归守卫。
+
+## 2026-12-05（北京时间）「软件管理 (`ModuleSoftware`)」独立全量软件盘点与专业卸载器决策（用户选择器确认）
+
+1. **模块落位与共享底座沉淀（严守四层同心圆）**：
+   - 沉淀零业务语义的 `L0 internal/kit/winicon/`（纯 Go 零 CGO 提取 `.exe`/`.ico`/`.dll,index` 及 AppX/MSIX Logo `.png`，配 512 项有界并发缓存），由「空间分析 (`disk_lens`)」与「软件管理 (`software_manager`)」共享复用；
+   - 新增独立垂直业务积木 `L3 internal/modules/software_manager/`（纯逻辑核心包零 UI 依赖 + `ui/` 视图子包注册 `host.Feature` 至 `GroupTools`，快捷键 `Ctrl+Shift+A`），保持「删 1 目录 + 删 1 行注册 = 全仓编译全绿」黄金可删性；与「空间分析」通过 `host.Navigate` 实现零水平依赖的双向跳转联动（空间分析按软件归属直达软件管理筛选，软件管理详情直达空间分析扫描安装目录）。
+2. **吸收开源标杆核心能力（BCUninstaller + UniGetUI + WinUtil 精华）**：
+   - **两阶段毫秒级扫描**：Phase 1 零子进程直读 `HKLM`（64/32 位）与 `HKCU` 卸载注册表秒开首屏；Phase 2 后台异步枚举 Store/MSIX `Get-AppxPackage`（解析 `AppxManifest.xml` 真实显示名与 `scale-200`/`targetsize-48` Logo 变体）；支持按需运行有界 `winget list` 建立 `ARP` ↔ WinGet 包 ID 与可更新版本映射；系统组件与补丁默认折叠、一键展开，自动识别安装目录与卸载程序均消失的「失效孤儿卸载项」。
+   - **安装器框架分类与专业卸载**：精准识别 `MSI`（`/I` 自动规范为 `/x`、静默 `/qn /norestart`）、`Inno Setup`（`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`）、`NSIS`（`/S`）、`WiX Burn`（`/uninstall /quiet /norestart`）、`Squirrel/Electron`（`--uninstall -s`）、`InstallShield` 与 `Store AppX`（支持当前用户与 `-AllUsers` UAC 卸载），以及多选顺序批量队列卸载与受保护核心系统组件/自保护防误卸锁。
+   - **置信度分级深度残留扫描与安全清理**：内置系统核心目录保护名单、注册表白名单子树与共存已装软件冲突交叉剔除，将磁盘目录、AppData/ProgramData/AppX Packages、桌面/开始菜单快捷方式与注册表残留分为「高置信度（安全默认勾选）」与「建议复核（默认不选）」；清理时文件强制走 COM `IFileOperation + FOFX_RECYCLEONDELETE` 移入回收站（遇进程占用自动收集并一键联动 `filelock` 解锁重试），注册表键删除前自动导出 `.reg` 快照备份并记录审计日志；支持 `regedit.exe -m` `LastKey` 直达注册表键与 CSV (UTF-8 BOM) / JSON / Markdown 清单导出，全部 176+ 新增词条完整覆盖 16 语及 CLDR 复数形。
+
+## 2026-12-05（北京时间）配置/账号/MCP 切换后运行中桌面端、守护进程与 IDE 插件重载闭环决策
+
+1. **基于官方客户端源码与逆向实证的分层生效策略（严守官方规范、绝不盲杀）**：
+   - **ChatGPT / Codex Desktop (`OpenAI.Codex` MSIX)**：实证 `ChatGPT.exe` + 内置 `app/resources/codex.exe app-server`（`codex-rs/login/src/auth/manager.rs` 仅启动时读盘缓存 `auth.json` 与模型目录），需分组结束 `ChatGPT.exe` 及其内置子进程树（PID + StartTime 双重校验防复用），释放单实例锁后经 `AppExecutionAlias`（`chatgpt-desktop.exe`）或 `explorer.exe shell:AppsFolder\<PFN>!App` 安全重拉（规避 `WindowsApps` 目录直启 ACL 报错）；
+   - **Codex Managed Daemon (`codex app-server --managed-daemon`)**：实证 Codex 0.159+ 全终端共享后台托管守护进程（`<CODEX_HOME>/app-server-daemon/daemon.pid` + Windows FILETIME），需显式执行 `codex app-server daemon restart`（Windows 与 WSL 分别在对应环境执行，**严禁绑定 `KILL_ON_JOB_CLOSE` Job Object** 以免新拉起的守护进程随句柄关闭被回收）；
+   - **VS Code / Fork IDE 插件 (`openai.chatgpt`、`anthropic.claude-code`、`cline`/`roo`/`kilocode`/`vscode_copilot`/`continue`/`cody`/`amazon_q`)**：优先仅识别并结束独立扩展子进程（如 `openai.chatgpt-*\bin\...\codex.exe`、`anthropic.claude-code-*\...\claude.exe`）且绝不误杀 IDE 主进程；若无本地独立 worker（如 Remote-WSL）或属宿主内联插件，则给出「复制 `Developer: Reload Window` 命令」推荐指引，仅在用户主动点击「关闭并重启 IDE」并经二次确认（提醒未保存文件）时才执行 IDE 重启；批量一键重启严格排除 `ClientKindIDEHost` 与 `ClientKindCLISession`；
+   - **Claude Code vs Claude Desktop 严格隔离**：实证 `claude-code` 的 `settings.env` 热重载为 **additive-only**（增量修改中转 URL/密钥无需重启弹窗；删除/清空 `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` 如切回官方、切 OAuth 账号或改 `.claude.json` MCP 时触发精确提示）；结合 Windows PE `Subsystem == WINDOWS_GUI` 严格隔离 `Claude.exe` 桌面端与 `claude.exe` CLI，绝不互相误杀；
+   - **Antigravity / Kiro / Cursor / 混合与桌面端 Agent**：Antigravity Desktop、Claude Desktop 与 Kiro IDE（OAuth 切号，MCP 仍热加载）在陈旧态（进程启动早于配置修改时间）主动提示一键重启；交互式 CLI 会话（`codex`/`claude`/`agy`/`kiro-cli` 等）永不自动强杀，仅提供非阻塞「新开终端会话」快捷入口。
+2. **四层同心圆零水平依赖落位 (`L2 drivers/agents` + `L3 modules/agents/ui`)**：
+   - `L2 internal/drivers/agents/client_reload*.go` 提供纯 Go 零子进程 Win32 进程/PEB 命令行/MSIX PFN/PE GUI/守护进程/扩展目录探测引擎与跨模块窄服务端口 `ClientReloadPort`；同步升级 `app_probe_windows.go` 与 `launch_windows.go` 原生支持 `OpenAI.Codex` MSIX 与 `AppExecutionAlias` 探测/启动；
+   - `L3 internal/modules/agents/ui/reload_modal.go` 实现 `ClientReloadPort`、注册统一浮层栈弹窗 `agents_client_reload_modal`（`Order: 38`）、首页未处理待重启横幅与编辑抽屉底部入口，支持单条处理、一键批量重启（自动排除 IDE Host）、实时重新检测进程与 68 条 16 语全量国际化词条；
+   - 全量接入 6 大写入域（Agents 配置方案/可视化与原始编辑/快照与基线恢复/网关切换、Quickstart 应用与 Claude Desktop 1P 恢复、Accounts OAuth 切号与跨环境同步、MCP Sync 单个与全量去重合并同步、Gateway 路由矩阵切换、Settings 全局变更回滚与基线恢复），通过 `host.UseService[registry.ClientReloadPort]` 保持零模块间水平依赖并通过 `arch_guard_test.go` 与 16 语完整性测试守卫。
+3. **进程安全与状态一致性硬护栏（14 项边界加固）**：
+   - **进程身份与终止强校验（Fail-Closed）**：`filterVerifiedLivePIDs` 严格要求每个待终止 PID 均具备精确 100ns Win32 `CreationFiletime`（或精确匹配 `StartTime`），缺失或任何偏差一律拒杀；终止失败或进程仍存活时明确返回 `Success: false` 并中止重拉，绝不向旧实例虚报成功；
+   - **交互式 CLI 与 WSL 环境严格隔离**：`matchClaudeExtensionWorker` 移除宽泛 `--ide` 匹配并排除终端 Shell（`pwsh`/`powershell`/`cmd`/`bash`/`conhost`/`wt` 等）祖先，确保 VS Code 集成终端中的 `claude --ide` 绝不被误杀；修改 WSL 配置时不选中 Windows 本地扩展/桌面端，WSL `daemon.pid` 经目标发行版 `/proc/<pid>/cmdline` + `lstart` 实证存活且要求显式 `Distro` + `HomeDir`（缺失时绝不回退 Windows 用户目录或默认 WSL 发行版）；
+   - **IDE 二次确认、合并复检与并发防竞态**：Antigravity IDE 与 Kiro IDE 均归类为 `ClientKindIDEHost`，排除出批量重启并对一切重启/终止动作强制弹窗二次确认；VS Code/Fork 执行 `Developer: Reload Window` 后按同组新建子 `renderer`/`extensionHost` 启动时间自动识别已生效；合并计划保留全部 `SourceRequests` 支持完整复检，多次跨 Agent 切换自动合并未处理待重启队列，异步回调以单调 `PlanSeq` 拦截过期结果；配置方案切换按 OAuth 指纹与凭据文件自动推断 `ChangeKindAccount`，Quickstart Claude 认证方式切换同步透传 `ClaudeRemovedEnv`，全部文件占用解锁重试回调同样接入重载检测。
+
+## 环境变量批量修改的并发冲突处理
+
+重复 PATH 条目在确认期间增减且无法确定所选副本身份时，取消整批操作并要求重新确认。
+从确认弹窗采集的原值开始校验；提交或补偿回滚发现相关环境变量被其他进程修改时，保留外部修改、取消本批并要求重新确认，不自动合并或覆盖并发更新。
+
+## 2026-12-05（北京时间）生产级崩溃捕获、结构化日志落盘与脱敏诊断体系决策
+
+1. **L0 零依赖日志与四层崩溃防线 (`internal/kit/applog`)**：
+   - **结构化轮转落盘 + 自动脱敏**：基于标准库 `log/slog` 落地 JSONL 轮转日志（`<LogsDir>/app.jsonl`，按单文件上限滚动并 gzip 归档、按份数与天数自动清理），`WARN`/`ERROR` 与退出立即 `Flush + fsync`，桥接标准库 `log.SetOutput` / `slog.SetDefault`；底层全局强制脱敏 API Key、Bearer/Basic、JWT、PEM 私钥、URL 凭据与敏感属性键（同时保留 `input_tokens`/`output_tokens` 等用量指标）；内存维护 2000 条并发安全环形缓冲供实时浏览；
+   - **Go Runtime 内核崩溃落盘 (`debug.SetCrashOutput`)**：启用 `debug.SetCrashOutput` + `debug.SetTraceback("all")`（未覆写 `GOTRACEBACK` 时）将未捕获 panic、runtime fatal throw 与信号崩溃的全量协程栈直写 `logs/crashes/runtime_crash_*.log`，正常优雅退出先调用 `SetCrashOutput(nil)` 释放 Windows 复制句柄再删除 0 字节空文件；
+   - **Windows GUI 无控制台原生 stderr 捕获**：在 `-H=windowsgui` 脱离控制台或指向 `NUL`（`FILE_TYPE_CHAR` 且 `GetConsoleMode` 失败）时将 `STD_ERROR_HANDLE` 接管至 `logs/crashes/native_stderr_*.log` 以捕获 Turso Rust / DuckDB / Zvec / Ghostty / MyGo 原生错误，有控制台或管道时绝不劫持，空文件优雅退出时自动清理；
+   - **非正常退出哨兵与模块级渲染错误边界**：通过 `logs/session_active.json` 在下次启动核验上次 PID 存活状态，自动关联 `runtime_crash` / `native_stderr` 或合成带日志尾部的 `unclean_exit_*.log` 并推送通知；`uistore`（`LatestRunner`/`SerialSaveQueue`）、`gateway` HTTP handler、`shell` 模块渲染与浮层、以及 `main` 均接入 panic 恢复与崩溃落盘，单模块渲染异常自动降级为可重试错误卡片而不带崩整个工作台；正式 GUI 致命启动失败经原生 Win32 `MessageBoxW` 指引日志路径；`mcp-serve` 使用独立 `mcp_serve.jsonl` 保持 `stdout` 纯净零污染。
+2. **L1 诊断包导出、配置热更新与安全重置 (`internal/core/diagnostics` + `config` + `storage` + `updater`)**：
+   - `config.toml` 新增 `[logging]` 节（`level` / `max_size_mb` / `max_files` / `max_age_days` / `compress` / `keep_crash_reports`），支持 `--log-level` / `AGENT_DECK_LOG_LEVEL` 与设置页零重启热切换；
+   - 替换 `storage/kv.go` 静默 Pebble logger 为真实日志器，`storage/hub.go` 全量记录引擎打开、升级前备份与关闭异常；
+   - `core/diagnostics` 提供一键导出脱敏诊断包（`.zip`，含 `diagnostics.md`、`runtime_snapshot.json`、深度脱敏 `config_redacted.toml`、活跃与历史日志及近期崩溃报告）；`updater/reset_plan.go` 严格按归属特征识别 AgentDeck 日志与崩溃文件，保留共享目录内未知用户文件。
+3. **L3 应用内「日志与诊断」工作台与全链路验证 (`internal/modules/settings/ui`)**：
+   - 在偏好设置新增「日志与诊断」分区（日志策略热调、一键导出诊断包、崩溃报告列表与脱敏堆栈原地预览、实时日志流搜索/级别筛选/暂停/复制），并在命令面板与「关于」页挂载直达入口，补齐全部 69 条 16 语词条并通过 Go AST 架构/无裸中文/词条完整性守卫、`shell < 2500` 原始行门禁、真实 Windows 子进程 `SetCrashOutput`/无控制台 stderr 测试与正式 `-H=windowsgui` 二进制端到端冒烟验收。
+
+## 2026-12-05（北京时间）开发环境 `dev_data/` 仓内收口、便携版全链路零外泄与日志崩溃 18 项加固决策（用户选择器确认）
+
+1. **开发环境全数据收口至仓库根 `dev_data/`（已加入 `.gitignore`）**：
+   - `appcfg.ResolveLayout` 在 `DevMode`（且未启用 `--real-data` / `AGENT_DECK_USE_REAL_DATA=1`）时优先从工作目录/可执行目录上溯定位仓库根（含 `package.json` + `app/go.mod`），将全部开发态数据（`config/`、`core/`、`kv/`、`analytics/`、`search/`、`logs/`、`cache/`、`tmp/`、`runtimes/`）收敛于仓库根目录 `dev_data/`（避开 `app/` 防止触发 `mygo dev` 热重载死循环）；干净启新不自动搬运历史 `%APPDATA%\agent_deck_dev`，脱离仓库运行 `build:debug` 时安全回退 `%APPDATA%\agent_deck_dev`。
+2. **便携版与开发版全链路零外泄 (`appcfg.SetActiveLayout` + `TempDir` / `ManagedRuntimesDir`)**：
+   - 启动时除 `mygo.PathUserData` 外同步将 `mygo.PathCache` / `mygo.PathLogs` / `mygo.PathTemp` 全部重定向至当前隔离根目录（演示模式使用自动清理的独立临时目录，绝不污染 `%APPDATA%`）；
+   - `env_manager.ManagedRuntimesRoot()` 在便携/开发/自定义隔离模式下严格收口至 `<DataRoot>\runtimes`（仅标准安装版保留 `%LOCALAPPDATA%\agent_deck\runtimes`）；
+   - 全部业务临时文件（SFTP 外部编辑副本、SSH 日志/下载/Zmodem 兜底、Chat handoff、RDP 临时文件、DuckDB `temp_directory`、升级暂存目录、配置合成与 UAC/PowerShell 短命脚本）全部收口至 `<DataRoot>\tmp\` 并随启动清理超期短命残留（仅“重置清空整个 data 目录”的自删脚本按需暂用系统 Temp 并退出即自删）；`updater/reset_plan.go` 同步支持 `dev_data` 与 `cache/`、`tmp/`、`mcp_serve_pid*.jsonl` 归属校验清理并保留未知用户文件与 `runtimes/`。
+3. **日志与崩溃体系 18 项深度审查问题全量闭环**：
+   - **脱敏深化**：`RedactTOMLConfig` 完整状态机覆盖多行 `"""..."""`、`'''...'''` 与多行数组凭据及点分/引号键；`RedactAttr`/`RedactValue` 通过反射递归脱敏嵌套 `map`/`struct`/`slice`/`pointer`/`LogValuer`（含未导出敏感字段与环引用保护）。
+   - **写入与轮转健壮性**：`slog.SetDefault` 先于 `log.SetOutput(&stdLogBridge)` 安装且检测 `log.Fatal*`/`log.Panic*` 调用栈强制 `ERROR + fsync`；`RotatingWriter` 遇瞬时写失败先 `buf.Reset(file)` 自愈、连续失败关闭重开，轮转重开失败绝不空指针崩溃；归档清理/清空双重校验时间戳命名正则与 AgentDeck JSONL 内容归属，绝不误删 `app_user_notes.jsonl` 等未知文件；`mcp-serve` 按 PID 独立 `mcp_serve_pid<PID>.jsonl` + 共享 `mcp_serve_` 配额，消除 Windows 多实例重命名锁冲突。
+   - **原生崩溃、哨兵与网关/UI 加固**：Windows 无控制台接管同步重定向 Win32 `STD_ERROR_HANDLE` 与 `ucrtbase.dll`/`msvcrt.dll` CRT `fd 2` + `stderr`（兼容 `_NO_CONSOLE_FILENO`）；崩溃报告使用 `O_CREATE|O_EXCL` + 原子序号消除并发覆盖；主线程 panic 与 `App.Run` 致命错误调用 `CloseAbnormal(&rep)` 保留并关联崩溃报告哨兵，哨兵校验 Win32 `GetProcessTimes` 进程创建时间识破 PID 复用；磁盘日志初始化失败计入 `WriteErrors`/`LastWriteError`、`Initialized=false` 并在桌面通知与日志页告警；日志页渲染改用零磁盘 I/O 的 `LiveMemoryStats()`，订阅回调全原子化通过 `-race`；网关已提交响应后的 panic 触发标准 `http.ErrAbortHandler` 中止连接而非伪造 200；无关配置变更不撤销 `--log-level` / 开发态默认 `DEBUG`；诊断包流式环形读取 gzip 尾部 6MB 并收录全部 `mcp_serve_*` 活跃与历史归档。
+
+## 软件管理后台更新与安全执行
+
+后台补全软件清单、关联信息与体积时保持当前行序，新发现软件追加到末尾；主动刷新或切换排序时统一重排。
+卸载状态读取失败时保留未知状态并阻止残留清理；孤儿卸载项与残留所属软件在实际删除前重新核验。
+卸载任务等待整棵进程树退出，提权任务通过校验进程身份及请求摘要的原生管道交付，由提权辅助进程回收本次任务的子进程。
+
+## 客户端重载确认与进程归属
+
+IDE 与 WSL 插件采用自动核验加手动确认：只有全部可核验旧窗口或 worker 已退出或替换时自动完成，证据不足时保留待处理状态，允许用户明确确认已在相关客户端完成重载，并标示为手动确认。
+同一 Agent 在不同系统、WSL 发行版和用户下的客户端独立管理，新的需重载变更使此前手动确认失效；支持热加载的变更保持原有行为。
+Windows 进程身份核验、终止和等待使用同一进程句柄；身份未知或检测失败不能视为已退出，不能继续强制结束或重拉。
+WSL 重载检测只读取明确目标发行版与用户的进程，守护进程按官方 PID 记录的内核启动身份核验，插件提供目标窗口重载指引，不终止无关 Windows 编辑器进程。
+多文件配置回滚按全部实际目标文件判断账号、认证和 MCP 重载需求，解锁重试沿用相同检测流程。
+可结束的插件后台进程须同时具备后台协议参数、明确的 IDE 父进程链以及可核验的管道输出；WSL 只读识别兼容官方插件来源标记与进程标题变化，终端输出不作为插件通道，交互终端不进入自动终止路径。
+
+## 日志可靠性、临时文件归属与缓存边界
+
+开发版与便携版的日志、配置、账号、业务缓存和临时文件留在各自数据目录内；仅允许 MyGo 的 GPU 着色器缓存使用 Windows 系统缓存目录，继续使用官方发布版本，不维护框架补丁。
+开发态未设置日志级别时默认 DEBUG，正式版默认 INFO；显式配置、启动参数和用户在日志页的选择优先，轮转策略变化不撤销临时日志级别。
+临时文件自动清理和重置只删除有归属记录且内容校验一致的文件；旧文件、未知文件和被修改文件保留并列入保留清单，不凭目录或文件前缀递归删除。
+备份不包含 tmp 与 cache，恢复旧备份时也不还原这两个目录中的临时工作数据。
+诊断包先收录崩溃报告，为应用日志与 MCP 日志分别分配空间，并附带截断与遗漏清单；配置无法安全解析时不导出原文。
+日志磁盘故障时保留已接受的未写入字节并重试，内存待写缓冲限制为 8 MiB；空间耗尽时明确记录新日志未被接受，避免无限增长或阻塞界面。
+
+同一物理数据目录只运行一个 AgentDeck 实例，不同便携或开发数据目录可独立运行；Windows 单实例协调使用内核对象与仅当前用户可访问的本机命名管道，不在系统临时目录写锁文件。
+
+## 发布并发与失败恢复
+
+发布与历史清理共用远端执行权，并发任务立即提示冲突退出，不自动排队。
+同版本同内容自动校验续传并补完发布；文件内容不同必须递增版本，不清空或覆盖同版本目录。

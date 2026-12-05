@@ -1,0 +1,1553 @@
+{
+  "schema_version": 1,
+  "version": "2026.12.04.1",
+  "updated_at": "2026-12-04T02:00:00Z",
+  "apps": {
+    "windows_os": {
+      "name": { "zh-Hans": "Windows 系统", "en": "Windows OS" },
+      "vendor": "Microsoft",
+      "category": "system",
+      "icon": "windows"
+    },
+    "wsl": {
+      "name": { "zh-Hans": "WSL 虚拟磁盘", "en": "WSL Virtual Disk" },
+      "vendor": "Microsoft",
+      "category": "system",
+      "icon": "linux"
+    },
+    "linux_os": {
+      "name": { "zh-Hans": "Linux 系统", "en": "Linux System" },
+      "vendor": "Linux",
+      "category": "system",
+      "icon": "linux"
+    },
+    "docker": {
+      "name": { "zh-Hans": "Docker", "en": "Docker" },
+      "vendor": "Docker Inc.",
+      "category": "dev",
+      "icon": "docker",
+      "detect_uninstall_keys": ["Docker Desktop"],
+      "detect_exes": ["Docker Desktop.exe"]
+    },
+    "vscode": {
+      "name": { "zh-Hans": "VS Code", "en": "Visual Studio Code" },
+      "vendor": "Microsoft",
+      "category": "dev",
+      "icon": "vscode",
+      "detect_uninstall_keys": ["Visual Studio Code"],
+      "detect_exes": ["Code.exe"]
+    },
+    "visual_studio": {
+      "name": { "zh-Hans": "Visual Studio", "en": "Visual Studio" },
+      "vendor": "Microsoft",
+      "category": "dev",
+      "icon": "visualstudio",
+      "detect_uninstall_keys": ["Visual Studio"],
+      "detect_exes": ["devenv.exe"]
+    },
+    "jetbrains": {
+      "name": { "zh-Hans": "JetBrains IDE", "en": "JetBrains IDEs" },
+      "vendor": "JetBrains",
+      "category": "dev",
+      "icon": "jetbrains",
+      "detect_uninstall_keys": ["JetBrains", "IntelliJ", "PyCharm", "GoLand", "WebStorm", "CLion", "Rider", "DataGrip"],
+      "detect_exes": ["idea64.exe", "goland64.exe", "pycharm64.exe", "webstorm64.exe", "jetbrains-toolbox.exe"]
+    },
+    "android_sdk": {
+      "name": { "zh-Hans": "Android SDK / Studio", "en": "Android SDK / Studio" },
+      "vendor": "Google",
+      "category": "dev",
+      "icon": "android",
+      "detect_uninstall_keys": ["Android Studio"],
+      "detect_exes": ["studio64.exe"]
+    },
+    "chrome": {
+      "name": { "zh-Hans": "Google Chrome", "en": "Google Chrome" },
+      "vendor": "Google",
+      "category": "browser",
+      "icon": "chrome",
+      "detect_uninstall_keys": ["Google Chrome"],
+      "detect_exes": ["chrome.exe"]
+    },
+    "edge": {
+      "name": { "zh-Hans": "Microsoft Edge", "en": "Microsoft Edge" },
+      "vendor": "Microsoft",
+      "category": "browser",
+      "icon": "edge",
+      "detect_uninstall_keys": ["Microsoft Edge"],
+      "detect_exes": ["msedge.exe"]
+    },
+    "firefox": {
+      "name": { "zh-Hans": "Mozilla Firefox", "en": "Mozilla Firefox" },
+      "vendor": "Mozilla",
+      "category": "browser",
+      "icon": "firefox",
+      "detect_uninstall_keys": ["Mozilla Firefox"],
+      "detect_exes": ["firefox.exe"]
+    },
+    "brave": {
+      "name": { "zh-Hans": "Brave 浏览器", "en": "Brave Browser" },
+      "vendor": "Brave Software",
+      "category": "browser",
+      "icon": "browser",
+      "detect_uninstall_keys": ["Brave"],
+      "detect_exes": ["brave.exe"]
+    },
+    "wechat": {
+      "name": { "zh-Hans": "微信", "en": "WeChat" },
+      "vendor": "Tencent",
+      "category": "social",
+      "icon": "wechat",
+      "detect_uninstall_keys": ["微信", "WeChat", "Weixin"],
+      "detect_exes": ["WeChat.exe", "Weixin.exe"]
+    },
+    "wecom": {
+      "name": { "zh-Hans": "企业微信", "en": "WeCom" },
+      "vendor": "Tencent",
+      "category": "social",
+      "icon": "wechat",
+      "detect_uninstall_keys": ["企业微信", "WXWork", "WeCom"],
+      "detect_exes": ["WXWork.exe"]
+    },
+    "qq": {
+      "name": { "zh-Hans": "QQ / QQNT", "en": "QQ" },
+      "vendor": "Tencent",
+      "category": "social",
+      "icon": "qq",
+      "detect_uninstall_keys": ["QQ", "腾讯QQ"],
+      "detect_exes": ["QQ.exe"]
+    },
+    "dingtalk": {
+      "name": { "zh-Hans": "钉钉", "en": "DingTalk" },
+      "vendor": "Alibaba",
+      "category": "social",
+      "icon": "social",
+      "detect_uninstall_keys": ["钉钉", "DingTalk"],
+      "detect_exes": ["DingTalk.exe"]
+    },
+    "feishu": {
+      "name": { "zh-Hans": "飞书 / Lark", "en": "Feishu / Lark" },
+      "vendor": "ByteDance",
+      "category": "social",
+      "icon": "social",
+      "detect_uninstall_keys": ["飞书", "Feishu", "Lark"],
+      "detect_exes": ["Feishu.exe", "Lark.exe"]
+    },
+    "telegram": {
+      "name": { "zh-Hans": "Telegram", "en": "Telegram" },
+      "vendor": "Telegram",
+      "category": "social",
+      "icon": "telegram",
+      "detect_uninstall_keys": ["Telegram"],
+      "detect_exes": ["Telegram.exe"]
+    },
+    "discord": {
+      "name": { "zh-Hans": "Discord", "en": "Discord" },
+      "vendor": "Discord Inc.",
+      "category": "social",
+      "icon": "discord",
+      "detect_uninstall_keys": ["Discord"],
+      "detect_exes": ["Discord.exe"]
+    },
+    "slack": {
+      "name": { "zh-Hans": "Slack", "en": "Slack" },
+      "vendor": "Salesforce",
+      "category": "social",
+      "icon": "social",
+      "detect_uninstall_keys": ["Slack"],
+      "detect_exes": ["slack.exe"]
+    },
+    "teams": {
+      "name": { "zh-Hans": "Microsoft Teams", "en": "Microsoft Teams" },
+      "vendor": "Microsoft",
+      "category": "social",
+      "icon": "social",
+      "detect_uninstall_keys": ["Microsoft Teams", "Teams"],
+      "detect_exes": ["ms-teams.exe", "Teams.exe"]
+    },
+    "wps": {
+      "name": { "zh-Hans": "WPS Office", "en": "WPS Office" },
+      "vendor": "Kingsoft",
+      "category": "office",
+      "icon": "office",
+      "detect_uninstall_keys": ["WPS Office"],
+      "detect_exes": ["wps.exe", "ksolaunch.exe"]
+    },
+    "office": {
+      "name": { "zh-Hans": "Microsoft Office", "en": "Microsoft Office" },
+      "vendor": "Microsoft",
+      "category": "office",
+      "icon": "office",
+      "detect_uninstall_keys": ["Microsoft 365", "Microsoft Office"],
+      "detect_exes": ["WINWORD.EXE", "EXCEL.EXE"]
+    },
+    "onedrive": {
+      "name": { "zh-Hans": "OneDrive", "en": "OneDrive" },
+      "vendor": "Microsoft",
+      "category": "storage",
+      "icon": "cloud",
+      "detect_uninstall_keys": ["Microsoft OneDrive"],
+      "detect_exes": ["OneDrive.exe"]
+    },
+    "baidu_netdisk": {
+      "name": { "zh-Hans": "百度网盘", "en": "Baidu Netdisk" },
+      "vendor": "Baidu",
+      "category": "storage",
+      "icon": "cloud",
+      "detect_uninstall_keys": ["百度网盘", "BaiduNetdisk"],
+      "detect_exes": ["BaiduNetdisk.exe"]
+    },
+    "aliyun_drive": {
+      "name": { "zh-Hans": "阿里云盘", "en": "Aliyun Drive" },
+      "vendor": "Alibaba",
+      "category": "storage",
+      "icon": "cloud",
+      "detect_uninstall_keys": ["阿里云盘", "aDrive"],
+      "detect_exes": ["aDrive.exe"]
+    },
+    "thunder": {
+      "name": { "zh-Hans": "迅雷", "en": "Thunder / Xunlei" },
+      "vendor": "Xunlei",
+      "category": "storage",
+      "icon": "cloud",
+      "detect_uninstall_keys": ["迅雷", "Thunder"],
+      "detect_exes": ["Thunder.exe"]
+    },
+    "netease_music": {
+      "name": { "zh-Hans": "网易云音乐", "en": "NetEase Cloud Music" },
+      "vendor": "NetEase",
+      "category": "media",
+      "icon": "media",
+      "detect_uninstall_keys": ["网易云音乐", "CloudMusic"],
+      "detect_exes": ["cloudmusic.exe"]
+    },
+    "qq_music": {
+      "name": { "zh-Hans": "QQ音乐", "en": "QQ Music" },
+      "vendor": "Tencent",
+      "category": "media",
+      "icon": "media",
+      "detect_uninstall_keys": ["QQ音乐", "QQMusic"],
+      "detect_exes": ["QQMusic.exe"]
+    },
+    "spotify": {
+      "name": { "zh-Hans": "Spotify", "en": "Spotify" },
+      "vendor": "Spotify",
+      "category": "media",
+      "icon": "media",
+      "detect_uninstall_keys": ["Spotify"],
+      "detect_exes": ["Spotify.exe"]
+    },
+    "jianying": {
+      "name": { "zh-Hans": "剪映专业版", "en": "CapCut / JianyingPro" },
+      "vendor": "ByteDance",
+      "category": "media",
+      "icon": "media",
+      "detect_uninstall_keys": ["剪映", "JianyingPro", "CapCut"],
+      "detect_exes": ["JianyingPro.exe", "CapCut.exe"]
+    },
+    "adobe": {
+      "name": { "zh-Hans": "Adobe Creative Cloud", "en": "Adobe Creative Cloud" },
+      "vendor": "Adobe",
+      "category": "media",
+      "icon": "media",
+      "detect_uninstall_keys": ["Adobe"],
+      "detect_exes": ["Photoshop.exe", "Adobe Premiere Pro.exe", "Creative Cloud.exe"]
+    },
+    "obs": {
+      "name": { "zh-Hans": "OBS Studio", "en": "OBS Studio" },
+      "vendor": "OBS Project",
+      "category": "media",
+      "icon": "media",
+      "detect_uninstall_keys": ["OBS Studio"],
+      "detect_exes": ["obs64.exe"]
+    },
+    "notion": {
+      "name": { "zh-Hans": "Notion", "en": "Notion" },
+      "vendor": "Notion Labs",
+      "category": "office",
+      "icon": "office",
+      "detect_uninstall_keys": ["Notion"],
+      "detect_exes": ["Notion.exe"]
+    },
+    "obsidian": {
+      "name": { "zh-Hans": "Obsidian", "en": "Obsidian" },
+      "vendor": "Dynalist",
+      "category": "office",
+      "icon": "office",
+      "detect_uninstall_keys": ["Obsidian"],
+      "detect_exes": ["Obsidian.exe"]
+    },
+    "steam": {
+      "name": { "zh-Hans": "Steam", "en": "Steam" },
+      "vendor": "Valve",
+      "category": "game",
+      "icon": "steam",
+      "detect_uninstall_keys": ["Steam"],
+      "detect_exes": ["steam.exe"]
+    },
+    "epic_games": {
+      "name": { "zh-Hans": "Epic Games", "en": "Epic Games" },
+      "vendor": "Epic Games",
+      "category": "game",
+      "icon": "game",
+      "detect_uninstall_keys": ["Epic Games"],
+      "detect_exes": ["EpicGamesLauncher.exe"]
+    },
+    "hoyoverse": {
+      "name": { "zh-Hans": "米哈游启动器", "en": "HoYoPlay / miHoYo" },
+      "vendor": "miHoYo",
+      "category": "game",
+      "icon": "game",
+      "detect_uninstall_keys": ["miHoYo", "HoYoPlay", "米哈游", "Genshin", "Star Rail"],
+      "detect_exes": ["launcher.exe"]
+    },
+    "riot": {
+      "name": { "zh-Hans": "Riot Games", "en": "Riot Games" },
+      "vendor": "Riot Games",
+      "category": "game",
+      "icon": "game",
+      "detect_uninstall_keys": ["Riot", "League of Legends", "VALORANT"],
+      "detect_exes": ["RiotClientServices.exe"]
+    },
+    "battlenet": {
+      "name": { "zh-Hans": "暴雪战网", "en": "Battle.net" },
+      "vendor": "Blizzard",
+      "category": "game",
+      "icon": "game",
+      "detect_uninstall_keys": ["Battle.net"],
+      "detect_exes": ["Battle.net.exe"]
+    },
+    "nvidia": {
+      "name": { "zh-Hans": "NVIDIA 驱动与着色器", "en": "NVIDIA Drivers & Shader Cache" },
+      "vendor": "NVIDIA",
+      "category": "gpu",
+      "icon": "nvidia",
+      "detect_uninstall_keys": ["NVIDIA"],
+      "detect_exes": ["nvcontainer.exe"]
+    },
+    "amd": {
+      "name": { "zh-Hans": "AMD 驱动与着色器", "en": "AMD Drivers & Shader Cache" },
+      "vendor": "AMD",
+      "category": "gpu",
+      "icon": "gpu",
+      "detect_uninstall_keys": ["AMD"],
+      "detect_exes": ["RadeonSoftware.exe"]
+    },
+    "nodejs": {
+      "name": { "zh-Hans": "Node.js / npm / pnpm", "en": "Node.js / npm / pnpm" },
+      "vendor": "OpenJS",
+      "category": "dev",
+      "icon": "node"
+    },
+    "bun": {
+      "name": { "zh-Hans": "Bun 运行时", "en": "Bun Runtime" },
+      "vendor": "Oven",
+      "category": "dev",
+      "icon": "node"
+    },
+    "golang": {
+      "name": { "zh-Hans": "Go 工具链", "en": "Go Toolchain" },
+      "vendor": "Google",
+      "category": "dev",
+      "icon": "go"
+    },
+    "rust": {
+      "name": { "zh-Hans": "Rust / Cargo / Rustup", "en": "Rust / Cargo / Rustup" },
+      "vendor": "Rust Foundation",
+      "category": "dev",
+      "icon": "rust"
+    },
+    "python": {
+      "name": { "zh-Hans": "Python / pip / uv / Conda", "en": "Python / pip / uv / Conda" },
+      "vendor": "PSF",
+      "category": "dev",
+      "icon": "python"
+    },
+    "java": {
+      "name": { "zh-Hans": "Java / Gradle / Maven", "en": "Java / Gradle / Maven" },
+      "vendor": "OpenJDK",
+      "category": "dev",
+      "icon": "java"
+    },
+    "dotnet": {
+      "name": { "zh-Hans": ".NET / NuGet", "en": ".NET / NuGet" },
+      "vendor": "Microsoft",
+      "category": "dev",
+      "icon": "dev"
+    },
+    "php": {
+      "name": { "zh-Hans": "PHP / Composer", "en": "PHP / Composer" },
+      "vendor": "Composer",
+      "category": "dev",
+      "icon": "dev"
+    },
+    "git": {
+      "name": { "zh-Hans": "Git 仓库", "en": "Git Repository" },
+      "vendor": "Git",
+      "category": "dev",
+      "icon": "git"
+    },
+    "ollama": {
+      "name": { "zh-Hans": "Ollama 本地模型", "en": "Ollama Local Models" },
+      "vendor": "Ollama",
+      "category": "ai",
+      "icon": "ai",
+      "detect_uninstall_keys": ["Ollama"],
+      "detect_exes": ["ollama.exe"]
+    },
+    "lmstudio": {
+      "name": { "zh-Hans": "LM Studio", "en": "LM Studio" },
+      "vendor": "LM Studio",
+      "category": "ai",
+      "icon": "ai",
+      "detect_uninstall_keys": ["LM Studio"],
+      "detect_exes": ["LM Studio.exe"]
+    },
+    "huggingface": {
+      "name": { "zh-Hans": "Hugging Face 模型缓存", "en": "Hugging Face Hub Cache" },
+      "vendor": "Hugging Face",
+      "category": "ai",
+      "icon": "ai"
+    },
+    "pytorch": {
+      "name": { "zh-Hans": "PyTorch 模型与缓存", "en": "PyTorch Models & Cache" },
+      "vendor": "PyTorch",
+      "category": "ai",
+      "icon": "ai"
+    },
+    "ai_weights": {
+      "name": { "zh-Hans": "本地 AI 模型权重", "en": "Local AI Model Weights" },
+      "vendor": "AI",
+      "category": "ai",
+      "icon": "ai"
+    },
+    "vm_image": {
+      "name": { "zh-Hans": "虚拟机 / 磁盘镜像", "en": "VM / Virtual Disk Image" },
+      "vendor": "System",
+      "category": "storage",
+      "icon": "disk"
+    },
+    "pkg_mgr": {
+      "name": { "zh-Hans": "包管理器缓存", "en": "Package Manager Cache" },
+      "vendor": "System",
+      "category": "dev",
+      "icon": "package"
+    },
+    "clash": {
+      "name": { "zh-Hans": "Clash Verge / Mihomo", "en": "Clash Verge / Mihomo" },
+      "vendor": "Clash",
+      "category": "tool",
+      "icon": "network",
+      "detect_uninstall_keys": ["Clash Verge", "Clash"],
+      "detect_exes": ["clash-verge.exe"]
+    },
+    "agent_deck": {
+      "name": { "zh-Hans": "AgentDeck", "en": "AgentDeck" },
+      "vendor": "AgentDeck",
+      "category": "ai",
+      "icon": "agent_deck"
+    }
+  },
+  "rules": [
+    {
+      "id": "win_root_windows",
+      "app_id": "windows_os",
+      "os": "windows",
+      "paths": ["%WINDIR%"],
+      "role": "system",
+      "safety": "system",
+      "note": {
+        "zh-Hans": "Windows 操作系统核心目录，严禁手动删除。",
+        "en": "Core Windows operating system directory. Do not delete."
+      }
+    },
+    {
+      "id": "win_winsxs",
+      "app_id": "windows_os",
+      "os": "windows",
+      "paths": ["%WINDIR%\\WinSxS"],
+      "role": "system",
+      "safety": "system",
+      "note": {
+        "zh-Hans": "Windows 组件存储区（大量硬链接）；如需瘦身请到「Win 优化」运行 DISM /StartComponentCleanup，严禁手删。",
+        "en": "Windows Side-by-Side component store (heavily hardlinked). Use DISM /StartComponentCleanup in Win Tweak instead of manual deletion."
+      }
+    },
+    {
+      "id": "win_software_distribution",
+      "app_id": "windows_os",
+      "os": "windows",
+      "paths": ["%WINDIR%\\SoftwareDistribution\\Download"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Windows Update 已下载补丁安装包缓存；停止 wuauserv 服务后可安全清理。",
+        "en": "Windows Update downloaded patch cache. Safe to clear after pausing Windows Update."
+      }
+    },
+    {
+      "id": "win_installer",
+      "app_id": "windows_os",
+      "os": "windows",
+      "paths": ["%WINDIR%\\Installer"],
+      "role": "system",
+      "safety": "system",
+      "note": {
+        "zh-Hans": "MSI/MSP 软件卸载与修复元数据，直接删除会导致已装软件无法卸载或更新。",
+        "en": "MSI/MSP installer metadata required for repairing or uninstalling apps. Do not delete manually."
+      }
+    },
+    {
+      "id": "win_temp",
+      "app_id": "windows_os",
+      "os": "windows",
+      "paths": ["%WINDIR%\\Temp", "%TEMP%", "%LOCALAPPDATA%\\Temp"],
+      "role": "temp",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "系统与应用运行时临时文件，除正在占用的文件外均可安全清理。",
+        "en": "Temporary files created by Windows and apps. Safe to delete (in-use files are skipped)."
+      }
+    },
+    {
+      "id": "win_crashdumps",
+      "app_id": "windows_os",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\CrashDumps", "%WINDIR%\\Minidump", "%WINDIR%\\LiveKernelReports"],
+      "role": "logs",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "程序崩溃或蓝屏生成的内存转储文件，不用于排查崩溃时可直接删除。",
+        "en": "Application crash and kernel dump files. Safe to delete unless debugging crashes."
+      }
+    },
+    {
+      "id": "win_recycle_bin",
+      "app_id": "windows_os",
+      "os": "windows",
+      "paths": ["*\\$Recycle.Bin"],
+      "role": "temp",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Windows 回收站目录，确认无需还原文件后可直接清空回收站释放空间。",
+        "en": "Windows Recycle Bin. Empty it if you no longer need deleted items."
+      }
+    },
+    {
+      "id": "win_sys_vol_info",
+      "app_id": "windows_os",
+      "os": "windows",
+      "paths": ["*\\System Volume Information"],
+      "role": "system",
+      "safety": "system",
+      "note": {
+        "zh-Hans": "系统还原点与卷影副本（VSS）隐藏目录，请通过系统还原设置调整配额。",
+        "en": "System Restore points and Volume Shadow Copies. Adjust via System Protection settings."
+      }
+    },
+    {
+      "id": "win_hiber_page",
+      "app_id": "windows_os",
+      "os": "windows",
+      "paths": ["*\\hiberfil.sys", "*\\pagefile.sys", "*\\swapfile.sys"],
+      "role": "system",
+      "safety": "system",
+      "note": {
+        "zh-Hans": "休眠与虚拟内存系统文件；如需回收休眠空间可在终端执行 powercfg -h off。",
+        "en": "Windows hibernation or paging system file. Disable hibernation with 'powercfg -h off' if not needed."
+      }
+    },
+    {
+      "id": "win_package_cache",
+      "app_id": "windows_os",
+      "os": "windows",
+      "paths": ["%PROGRAMDATA%\\Package Cache"],
+      "role": "cache",
+      "safety": "caution",
+      "note": {
+        "zh-Hans": "Visual Studio / VC++ 等安装程序的离线安装包缓存，删除可能影响后续修复卸载。",
+        "en": "Installer cache for Visual Studio and VC++ redistributables. Removing may break repair/uninstall."
+      }
+    },
+    {
+      "id": "win_d3d_cache",
+      "app_id": "windows_os",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\D3DSCache"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Direct3D 着色器编译缓存，可安全删除，下次运行游戏或 GPU 应用时会自动重建。",
+        "en": "Direct3D shader cache. Safe to delete; rebuilt automatically when needed."
+      }
+    },
+    {
+      "id": "wsl_packages_vhdx",
+      "app_id": "wsl",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\Packages\\CanonicalGroupLimited*", "%LOCALAPPDATA%\\wsl", "%LOCALAPPDATA%\\Docker\\wsl"],
+      "role": "vhdx",
+      "safety": "caution",
+      "note": {
+        "zh-Hans": "WSL2 / Docker 虚拟硬盘（ext4.vhdx）所在目录；请勿直接删除文件，应切换到对应 WSL 目标分析内部占用或压缩 VHDX。",
+        "en": "WSL2 / Docker virtual disk (ext4.vhdx). Do not delete raw VHDX blindly; inspect inside WSL target or compact VHDX."
+      }
+    },
+    {
+      "id": "docker_win",
+      "app_id": "docker",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\Docker", "%APPDATA%\\Docker", "%PROGRAMDATA%\\DockerDesktop"],
+      "role": "user_data",
+      "safety": "caution",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "Docker Desktop 镜像、容器卷与虚拟磁盘，建议优先使用 docker system prune 清理无用镜像与构建缓存。",
+        "en": "Docker Desktop data, images and WSL virtual disks. Prefer 'docker system prune' to reclaim space safely."
+      }
+    },
+    {
+      "id": "vscode_cache_win",
+      "app_id": "vscode",
+      "os": "windows",
+      "paths": ["%APPDATA%\\Code\\Cache", "%APPDATA%\\Code\\CachedData", "%APPDATA%\\Code\\CachedExtensionVSIXs", "%APPDATA%\\Code\\logs"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "VS Code 界面渲染、旧版扩展安装包与日志缓存，清理不影响插件和设置。",
+        "en": "VS Code renderer cache, old VSIX downloads and logs. Safe to delete without losing settings."
+      }
+    },
+    {
+      "id": "vscode_data_win",
+      "app_id": "vscode",
+      "os": "windows",
+      "paths": ["%APPDATA%\\Code", "%USERPROFILE%\\.vscode"],
+      "role": "user_data",
+      "safety": "caution",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "VS Code 用户设置、已安装扩展与工作区状态，谨慎删除。",
+        "en": "VS Code user settings, extensions and workspace storage."
+      }
+    },
+    {
+      "id": "jetbrains_cache_win",
+      "app_id": "jetbrains",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\JetBrains"],
+      "role": "cache",
+      "safety": "safe",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "JetBrains IDE（IDEA/GoLand/PyCharm 等）索引与旧版本缓存，尤其升级大版本后常残留数 GB 旧版目录。",
+        "en": "JetBrains IDE caches, indexes and old version directories. Old IDE version folders can be safely removed."
+      }
+    },
+    {
+      "id": "jetbrains_config_win",
+      "app_id": "jetbrains",
+      "os": "windows",
+      "paths": ["%APPDATA%\\JetBrains"],
+      "role": "user_data",
+      "safety": "caution",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "JetBrains IDE 配置文件、插件与快捷键方案。",
+        "en": "JetBrains IDE user configuration, keymaps and installed plugins."
+      }
+    },
+    {
+      "id": "android_sdk_win",
+      "app_id": "android_sdk",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\Android\\Sdk", "%USERPROFILE%\\.android\\avd"],
+      "role": "program",
+      "safety": "reauth",
+      "note": {
+        "zh-Hans": "Android SDK 平台镜像与 AVD 模拟器磁盘（单个模拟器可达 10+ GB），不用的旧版本镜像可安全清理。",
+        "en": "Android SDK platforms and AVD emulator images (often 10+ GB each). Unused system images can be removed."
+      }
+    },
+    {
+      "id": "chrome_cache_win",
+      "app_id": "chrome",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Cache", "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Code Cache", "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\ShaderCache"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Chrome 网页与脚本缓存，关闭浏览器后可安全删除，不影响书签与登录状态。",
+        "en": "Chrome web and code cache. Safe to delete when Chrome is closed."
+      }
+    },
+    {
+      "id": "chrome_data_win",
+      "app_id": "chrome",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\Google\\Chrome"],
+      "role": "user_data",
+      "safety": "caution",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "Chrome 浏览器全部配置、扩展、书签与本地 Cookie，请勿直接删除整目录。",
+        "en": "Google Chrome profiles, bookmarks, extensions and cookies. Avoid deleting the whole folder."
+      }
+    },
+    {
+      "id": "edge_cache_win",
+      "app_id": "edge",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\Cache", "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\Code Cache"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Microsoft Edge 网页与脚本缓存，关闭浏览器后可安全清理。",
+        "en": "Microsoft Edge web and script cache. Safe to clear when closed."
+      }
+    },
+    {
+      "id": "edge_data_win",
+      "app_id": "edge",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\Microsoft\\Edge"],
+      "role": "user_data",
+      "safety": "caution",
+      "note": {
+        "zh-Hans": "Microsoft Edge 用户配置文件与扩展数据。",
+        "en": "Microsoft Edge user profiles and extension data."
+      }
+    },
+    {
+      "id": "firefox_cache_win",
+      "app_id": "firefox",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\Mozilla\\Firefox"],
+      "role": "cache",
+      "safety": "safe",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "Firefox 网页缓存与离线缓存目录，关闭后可安全删除。",
+        "en": "Mozilla Firefox local cache directory. Safe to delete when closed."
+      }
+    },
+    {
+      "id": "firefox_data_win",
+      "app_id": "firefox",
+      "os": "windows",
+      "paths": ["%APPDATA%\\Mozilla\\Firefox"],
+      "role": "user_data",
+      "safety": "caution",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "Firefox 书签、密码与个人配置文件。",
+        "en": "Mozilla Firefox profiles, bookmarks and extensions."
+      }
+    },
+    {
+      "id": "brave_data_win",
+      "app_id": "brave",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser"],
+      "role": "user_data",
+      "safety": "caution",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "Brave 浏览器配置文件与缓存目录。",
+        "en": "Brave Browser user profile and cache."
+      }
+    },
+    {
+      "id": "wechat_data_win",
+      "app_id": "wechat",
+      "os": "windows",
+      "paths": ["%USERPROFILE%\\Documents\\WeChat Files", "%USERPROFILE%\\Documents\\xwechat_files", "%APPDATA%\\Tencent\\WeChat", "%APPDATA%\\Tencent\\xwechat"],
+      "role": "user_data",
+      "safety": "caution",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "微信聊天记录、图片、视频与接收文件（常见 C 盘占用大户），建议通过微信「设置 -> 存储空间管理」按群聊精准清理或迁移到非系统盘。",
+        "en": "WeChat chat history, media and received files. Prefer cleaning or relocating inside WeChat storage settings."
+      }
+    },
+    {
+      "id": "wecom_data_win",
+      "app_id": "wecom",
+      "os": "windows",
+      "paths": ["%USERPROFILE%\\Documents\\WXWork", "%APPDATA%\\Tencent\\WXWork"],
+      "role": "user_data",
+      "safety": "caution",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "企业微信工作文档与聊天缓存，清理前确认重要工作文件已归档。",
+        "en": "WeCom workspace chat history and cached documents."
+      }
+    },
+    {
+      "id": "qq_data_win",
+      "app_id": "qq",
+      "os": "windows",
+      "paths": ["%USERPROFILE%\\Documents\\Tencent Files", "%APPDATA%\\Tencent\\QQ", "%LOCALAPPDATA%\\Tencent\\QQ"],
+      "role": "user_data",
+      "safety": "caution",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "QQ / QQNT 聊天记录、图片视频与群文件缓存，建议通过 QQ 存储管理清理缓存。",
+        "en": "QQ / QQNT chat history, group media and received files."
+      }
+    },
+    {
+      "id": "dingtalk_data_win",
+      "app_id": "dingtalk",
+      "os": "windows",
+      "paths": ["%APPDATA%\\DingTalk", "%LOCALAPPDATA%\\DingTalk"],
+      "role": "user_data",
+      "safety": "caution",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "钉钉消息与本地文档缓存。",
+        "en": "DingTalk messages and local cache."
+      }
+    },
+    {
+      "id": "feishu_data_win",
+      "app_id": "feishu",
+      "os": "windows",
+      "paths": ["%APPDATA%\\LarkShell", "%LOCALAPPDATA%\\Feishu", "%LOCALAPPDATA%\\Lark"],
+      "role": "cache",
+      "safety": "reauth",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "飞书 / Lark 本地消息与媒体缓存（云端同步），清理后重新登录即可恢复。",
+        "en": "Feishu / Lark local cache (cloud synced). Clearing requires signing in again."
+      }
+    },
+    {
+      "id": "telegram_data_win",
+      "app_id": "telegram",
+      "os": "windows",
+      "paths": ["%APPDATA%\\Telegram Desktop"],
+      "role": "cache",
+      "safety": "reauth",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "Telegram 桌面版媒体缓存与会话，消息均在云端，可在 Telegram 设置限制缓存上限或清理后重登。",
+        "en": "Telegram Desktop cache and session data (cloud synced). Clearing requires re-login."
+      }
+    },
+    {
+      "id": "discord_cache_win",
+      "app_id": "discord",
+      "os": "windows",
+      "paths": ["%APPDATA%\\discord\\Cache", "%APPDATA%\\discord\\Code Cache", "%APPDATA%\\discord\\GPUCache"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Discord 图片与媒体缓存，可安全删除。",
+        "en": "Discord image and media cache. Safe to delete."
+      }
+    },
+    {
+      "id": "discord_data_win",
+      "app_id": "discord",
+      "os": "windows",
+      "paths": ["%APPDATA%\\discord", "%LOCALAPPDATA%\\Discord"],
+      "role": "program",
+      "safety": "reauth",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "Discord 程序本体与本地缓存（旧版本 app-* 目录可删）。",
+        "en": "Discord installation and local data."
+      }
+    },
+    {
+      "id": "slack_data_win",
+      "app_id": "slack",
+      "os": "windows",
+      "paths": ["%APPDATA%\\Slack", "%LOCALAPPDATA%\\slack"],
+      "role": "cache",
+      "safety": "reauth",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "Slack 客户端与本地缓存，清理后需重新登录工作区。",
+        "en": "Slack app and local cache."
+      }
+    },
+    {
+      "id": "teams_data_win",
+      "app_id": "teams",
+      "os": "windows",
+      "paths": ["%APPDATA%\\Microsoft\\Teams", "%LOCALAPPDATA%\\Packages\\MSTeams*"],
+      "role": "cache",
+      "safety": "reauth",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "Microsoft Teams 会议与消息缓存，清理后需重新登录。",
+        "en": "Microsoft Teams cache and local storage."
+      }
+    },
+    {
+      "id": "wps_data_win",
+      "app_id": "wps",
+      "os": "windows",
+      "paths": ["%APPDATA%\\kingsoft", "%LOCALAPPDATA%\\Kingsoft"],
+      "role": "cache",
+      "safety": "caution",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "WPS Office 缓存、模板与自动备份文件（backup 目录含文档恢复副本）。",
+        "en": "WPS Office cache, templates and auto-backup files."
+      }
+    },
+    {
+      "id": "onedrive_data_win",
+      "app_id": "onedrive",
+      "os": "windows",
+      "paths": ["%USERPROFILE%\\OneDrive", "%LOCALAPPDATA%\\Microsoft\\OneDrive"],
+      "role": "user_data",
+      "safety": "caution",
+      "note": {
+        "zh-Hans": "OneDrive 本地同步文件与客户端日志，请勿直接删除同步文件夹以免误删云端文件。",
+        "en": "OneDrive synced files and client data. Do not delete synced files directly."
+      }
+    },
+    {
+      "id": "baidu_netdisk_win",
+      "app_id": "baidu_netdisk",
+      "os": "windows",
+      "paths": ["%APPDATA%\\baidu\\BaiduNetdisk", "%LOCALAPPDATA%\\BaiduNetdisk"],
+      "role": "cache",
+      "safety": "reauth",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "百度网盘客户端缓存与数据库，清理后需重新登录。",
+        "en": "Baidu Netdisk cache and local database."
+      }
+    },
+    {
+      "id": "aliyun_drive_win",
+      "app_id": "aliyun_drive",
+      "os": "windows",
+      "paths": ["%APPDATA%\\aDrive", "%LOCALAPPDATA%\\aDrive"],
+      "role": "cache",
+      "safety": "reauth",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "阿里云盘客户端缓存与视频转码缓存。",
+        "en": "Aliyun Drive client and media cache."
+      }
+    },
+    {
+      "id": "netease_music_win",
+      "app_id": "netease_music",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\NetEase\\CloudMusic"],
+      "role": "cache",
+      "safety": "safe",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "网易云音乐试听音频缓存，清理不影响歌单与已下载音乐。",
+        "en": "NetEase Cloud Music streaming audio cache. Safe to delete."
+      }
+    },
+    {
+      "id": "spotify_cache_win",
+      "app_id": "spotify",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\Spotify\\Storage", "%LOCALAPPDATA%\\Spotify\\Data"],
+      "role": "cache",
+      "safety": "safe",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "Spotify 离线音频流缓存，可安全删除。",
+        "en": "Spotify streaming audio cache. Safe to delete."
+      }
+    },
+    {
+      "id": "jianying_win",
+      "app_id": "jianying",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\JianyingPro", "%LOCALAPPDATA%\\CapCut"],
+      "role": "user_data",
+      "safety": "caution",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "剪映 / CapCut 草稿工程、代理视频与特效缓存（其中 User Data\\Cache 可安全清，Drafts 为工程慎删）。",
+        "en": "CapCut / JianyingPro projects and render cache. Cache subfolder is safe; Drafts holds projects."
+      }
+    },
+    {
+      "id": "adobe_cache_win",
+      "app_id": "adobe",
+      "os": "windows",
+      "paths": ["%APPDATA%\\Adobe\\Common\\Media Cache Files", "%APPDATA%\\Adobe\\Common\\Media Cache"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Adobe Premiere / After Effects 媒体缓存（极易膨胀至数十 GB），可安全清理并在打开工程时自动重建。",
+        "en": "Adobe Premiere / After Effects media cache (often grows to tens of GB). Safe to clear."
+      }
+    },
+    {
+      "id": "adobe_data_win",
+      "app_id": "adobe",
+      "os": "windows",
+      "paths": ["%APPDATA%\\Adobe", "%LOCALAPPDATA%\\Adobe", "%PROGRAMDATA%\\Adobe"],
+      "role": "user_data",
+      "safety": "caution",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "Adobe Creative Cloud 配置、预设与插件缓存。",
+        "en": "Adobe Creative Cloud settings, presets and shared data."
+      }
+    },
+    {
+      "id": "notion_win",
+      "app_id": "notion",
+      "os": "windows",
+      "paths": ["%APPDATA%\\Notion"],
+      "role": "cache",
+      "safety": "reauth",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "Notion 桌面端离线缓存（数据云端同步），清理后重新登录即可。",
+        "en": "Notion Desktop offline cache (cloud synced)."
+      }
+    },
+    {
+      "id": "steam_games_win",
+      "app_id": "steam",
+      "os": "windows",
+      "paths": ["%PROGRAMFILES(X86)%\\Steam", "*\\SteamLibrary", "%LOCALAPPDATA%\\Steam"],
+      "role": "program",
+      "safety": "reauth",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "Steam 游戏安装库与着色器/下载缓存（downloading 与 htmlcache 目录可安全清，游戏建议在 Steam 内卸载）。",
+        "en": "Steam game library and caches. Prefer uninstalling games from Steam; htmlcache/downloading are safe to clear."
+      }
+    },
+    {
+      "id": "epic_games_win",
+      "app_id": "epic_games",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\EpicGamesLauncher", "%PROGRAMDATA%\\Epic"],
+      "role": "cache",
+      "safety": "reauth",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "Epic Games 启动器缓存与清单数据。",
+        "en": "Epic Games Launcher cache and manifest data."
+      }
+    },
+    {
+      "id": "nvidia_cache_win",
+      "app_id": "nvidia",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\NVIDIA\\DXCache", "%LOCALAPPDATA%\\NVIDIA\\GLCache", "%PROGRAMDATA%\\NVIDIA Corporation\\Downloader", "*\\NVIDIA"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "NVIDIA 驱动解压安装包与 DirectX/OpenGL 着色器缓存，可安全删除释放数 GB 空间。",
+        "en": "NVIDIA extracted driver installers and DX/GL shader caches. Safe to delete."
+      }
+    },
+    {
+      "id": "amd_cache_win",
+      "app_id": "amd",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\AMD\\DxCache", "%LOCALAPPDATA%\\AMD\\GLCache", "*\\AMD"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "AMD 驱动解压包与显卡着色器缓存，可安全清理。",
+        "en": "AMD extracted driver packages and shader caches. Safe to clear."
+      }
+    },
+    {
+      "id": "npm_pnpm_win",
+      "app_id": "nodejs",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\npm-cache", "%APPDATA%\\npm-cache", "%LOCALAPPDATA%\\pnpm\\store", "%LOCALAPPDATA%\\Yarn\\Cache", "%USERPROFILE%\\.npm", "%USERPROFILE%\\.pnpm-store"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Node.js（npm / pnpm / Yarn）全局依赖包缓存，可安全删除或到「环境管理 -> 缓存」执行原生清理命令。",
+        "en": "Node.js (npm / pnpm / Yarn) package store & cache. Safe to clean."
+      }
+    },
+    {
+      "id": "bun_cache_win",
+      "app_id": "bun",
+      "os": "windows",
+      "paths": ["%USERPROFILE%\\.bun\\install\\cache"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Bun 包安装全局缓存，可安全清理。",
+        "en": "Bun package manager global cache. Safe to clean."
+      }
+    },
+    {
+      "id": "go_cache_win",
+      "app_id": "golang",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\go-build", "%USERPROFILE%\\go\\pkg\\mod"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Go 编译构建缓存与模块下载缓存，可安全清理（下次构建按需重下依赖）。",
+        "en": "Go build cache and module download cache. Safe to delete."
+      }
+    },
+    {
+      "id": "rust_cache_win",
+      "app_id": "rust",
+      "os": "windows",
+      "paths": ["%USERPROFILE%\\.cargo\\registry", "%USERPROFILE%\\.cargo\\git"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Rust Cargo crate 源码与索引缓存，可安全清理。",
+        "en": "Rust Cargo crate download cache. Safe to clean."
+      }
+    },
+    {
+      "id": "rustup_toolchains_win",
+      "app_id": "rust",
+      "os": "windows",
+      "paths": ["%USERPROFILE%\\.rustup\\toolchains"],
+      "role": "program",
+      "safety": "reauth",
+      "note": {
+        "zh-Hans": "Rustup 已安装的编译器工具链，建议在「环境管理」卸载不再使用的旧版本。",
+        "en": "Installed rustup toolchains. Uninstall unused toolchains in Env Manager."
+      }
+    },
+    {
+      "id": "python_cache_win",
+      "app_id": "python",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\pip\\Cache", "%LOCALAPPDATA%\\uv\\cache", "%USERPROFILE%\\.conda\\pkgs", "%USERPROFILE%\\miniconda3\\pkgs", "%USERPROFILE%\\anaconda3\\pkgs"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Python（pip / uv / Conda）wheel 与包下载缓存，删除不影响已装虚拟环境。",
+        "en": "Python (pip / uv / Conda) package download cache. Safe to remove."
+      }
+    },
+    {
+      "id": "java_cache_win",
+      "app_id": "java",
+      "os": "windows",
+      "paths": ["%USERPROFILE%\\.gradle\\caches", "%USERPROFILE%\\.m2\\repository"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Gradle 与 Maven 本地依赖库缓存，构建时可自动重新拉取。",
+        "en": "Gradle and Maven dependency caches. Safe to clean; re-downloaded on next build."
+      }
+    },
+    {
+      "id": "nuget_cache_win",
+      "app_id": "dotnet",
+      "os": "windows",
+      "paths": ["%USERPROFILE%\\.nuget\\packages"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": ".NET NuGet 全局包缓存，可安全清理。",
+        "en": ".NET NuGet global packages cache. Safe to clean."
+      }
+    },
+    {
+      "id": "composer_cache_win",
+      "app_id": "php",
+      "os": "windows",
+      "paths": ["%LOCALAPPDATA%\\Composer"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "PHP Composer 包缓存，可安全删除。",
+        "en": "PHP Composer cache. Safe to clean."
+      }
+    },
+    {
+      "id": "scoop_choco_winget_win",
+      "app_id": "pkg_mgr",
+      "os": "windows",
+      "paths": ["%USERPROFILE%\\scoop\\cache", "%LOCALAPPDATA%\\Temp\\chocolatey", "%PROGRAMDATA%\\chocolatey\\cache", "%LOCALAPPDATA%\\Packages\\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\\TempState"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Scoop / Chocolatey / WinGet 安装包下载缓存，可安全清理。",
+        "en": "Scoop / Chocolatey / WinGet downloaded installer cache."
+      }
+    },
+    {
+      "id": "choco_lib_win",
+      "app_id": "pkg_mgr",
+      "os": "windows",
+      "paths": ["%PROGRAMDATA%\\chocolatey\\lib"],
+      "role": "program",
+      "safety": "caution",
+      "note": {
+        "zh-Hans": "Chocolatey 已安装软件本体与包管理元数据，直接删除会破坏已装软件，请使用 choco uninstall 管理。",
+        "en": "Chocolatey installed packages and metadata. Deleting directly breaks installed software; use 'choco uninstall'."
+      }
+    },
+    {
+      "id": "ollama_models_win",
+      "app_id": "ollama",
+      "os": "windows",
+      "paths": ["%USERPROFILE%\\.ollama\\models", "%USERPROFILE%\\.ollama"],
+      "role": "models",
+      "safety": "reauth",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "Ollama 本地大语言模型权重文件（单个模型常占 4~40 GB），建议用 ollama rm 卸载不用的模型。",
+        "en": "Ollama local LLM model blobs (4~40 GB each). Prefer removing unused models via 'ollama rm'."
+      }
+    },
+    {
+      "id": "lmstudio_models_win",
+      "app_id": "lmstudio",
+      "os": "windows",
+      "paths": ["%USERPROFILE%\\.cache\\lm-studio", "%USERPROFILE%\\.lmstudio"],
+      "role": "models",
+      "safety": "reauth",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "LM Studio 本地 GGUF 模型权重与运行环境，清理后可按需重新下载。",
+        "en": "LM Studio local GGUF models and runtime files."
+      }
+    },
+    {
+      "id": "huggingface_cache_win",
+      "app_id": "huggingface",
+      "os": "windows",
+      "paths": ["%USERPROFILE%\\.cache\\huggingface"],
+      "role": "models",
+      "safety": "reauth",
+      "note": {
+        "zh-Hans": "Hugging Face Hub 模型与数据集本地缓存，删除后运行脚本时会重新下载。",
+        "en": "Hugging Face Hub downloaded models and datasets cache."
+      }
+    },
+    {
+      "id": "pytorch_cache_win",
+      "app_id": "pytorch",
+      "os": "windows",
+      "paths": ["%USERPROFILE%\\.cache\\torch"],
+      "role": "models",
+      "safety": "reauth",
+      "note": {
+        "zh-Hans": "PyTorch 预训练权重与内核编译缓存，可安全清理。",
+        "en": "PyTorch pretrained weights and hub cache."
+      }
+    },
+    {
+      "id": "clash_win",
+      "app_id": "clash",
+      "os": "windows",
+      "paths": ["%APPDATA%\\io.github.clash-verge-rev.clash-verge-rev", "%APPDATA%\\clash-verge"],
+      "role": "user_data",
+      "safety": "caution",
+      "check_leftover": true,
+      "note": {
+        "zh-Hans": "Clash Verge 代理订阅配置与运行日志。",
+        "en": "Clash Verge subscription profiles and logs."
+      }
+    },
+    {
+      "id": "agent_deck_win",
+      "app_id": "agent_deck",
+      "os": "windows",
+      "paths": ["%APPDATA%\\agent_deck", "%APPDATA%\\agent_deck_dev"],
+      "role": "user_data",
+      "safety": "caution",
+      "note": {
+        "zh-Hans": "AgentDeck 应用配置、会话索引、加密账号库与快照备份目录。",
+        "en": "AgentDeck settings, session index, encrypted vault and snapshots."
+      }
+    },
+
+    {
+      "id": "wsl_sys_core",
+      "app_id": "linux_os",
+      "os": "wsl",
+      "paths": ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/boot"],
+      "role": "system",
+      "safety": "system",
+      "note": {
+        "zh-Hans": "Linux / WSL 系统核心二进制与配置目录，严禁手动删除。",
+        "en": "Core Linux / WSL system directory. Do not delete manually."
+      }
+    },
+    {
+      "id": "wsl_apt_cache",
+      "app_id": "pkg_mgr",
+      "os": "wsl",
+      "paths": ["/var/cache/apt", "/var/cache/dnf", "/var/cache/pacman/pkg"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Linux 包管理器（apt/dnf/pacman）软件包下载缓存，可安全执行 sudo apt clean 清理。",
+        "en": "Linux package manager download cache. Safe to clear via 'sudo apt clean'."
+      }
+    },
+    {
+      "id": "wsl_var_log",
+      "app_id": "linux_os",
+      "os": "wsl",
+      "paths": ["/var/log", "/tmp"],
+      "role": "logs",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Linux 系统日志与临时文件目录，历史轮转日志与旧临时文件可安全清理。",
+        "en": "Linux system logs and temporary files."
+      }
+    },
+    {
+      "id": "wsl_docker",
+      "app_id": "docker",
+      "os": "wsl",
+      "paths": ["/var/lib/docker", "/var/lib/containerd"],
+      "role": "user_data",
+      "safety": "caution",
+      "note": {
+        "zh-Hans": "WSL 内 Docker / containerd 镜像层与容器卷，建议运行 docker system prune 释放空间。",
+        "en": "Docker / containerd layers and volumes inside WSL. Prefer 'docker system prune'."
+      }
+    },
+    {
+      "id": "wsl_vscode_server",
+      "app_id": "vscode",
+      "os": "wsl",
+      "paths": ["~/.vscode-server", "~/.cursor-server", "~/.antigravity-server", "~/.windsurf-server"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "IDE Remote-WSL 服务端组件与旧版本残留（删除后下次从 Windows 连接会自动重建）。",
+        "en": "IDE Remote-WSL server binaries and extensions. Reinstalled automatically on next remote connect."
+      }
+    },
+    {
+      "id": "wsl_npm_pnpm_bun",
+      "app_id": "nodejs",
+      "os": "wsl",
+      "paths": ["~/.npm", "~/.pnpm-store", "~/.local/share/pnpm/store", "~/.cache/yarn", "~/.bun/install/cache", "~/.nvm/.cache"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "WSL 内 Node.js / npm / pnpm / Yarn / Bun / nvm 下载缓存，可安全清理。",
+        "en": "WSL Node.js / npm / pnpm / Yarn / Bun / nvm download caches."
+      }
+    },
+    {
+      "id": "wsl_nvm_env",
+      "app_id": "nodejs",
+      "os": "wsl",
+      "paths": ["~/.nvm"],
+      "role": "program",
+      "safety": "caution",
+      "note": {
+        "zh-Hans": "WSL 内 nvm 管理的 Node.js 运行时安装目录与全局包，删除会破坏现有 Node 环境，请通过 nvm uninstall 清理旧版本。",
+        "en": "NVM-managed Node.js installations and global packages in WSL. Use 'nvm uninstall' to remove unused versions."
+      }
+    },
+    {
+      "id": "wsl_go_cache",
+      "app_id": "golang",
+      "os": "wsl",
+      "paths": ["~/go/pkg/mod", "~/.cache/go-build"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "WSL 内 Go 模块与编译构建缓存，可安全清理（go clean -cache -modcache）。",
+        "en": "WSL Go module and build cache. Safe to clean."
+      }
+    },
+    {
+      "id": "wsl_rust_cache",
+      "app_id": "rust",
+      "os": "wsl",
+      "paths": ["~/.cargo/registry", "~/.cargo/git", "~/.rustup/toolchains"],
+      "role": "cache",
+      "safety": "reauth",
+      "note": {
+        "zh-Hans": "WSL 内 Cargo 依赖缓存与 Rustup 工具链。",
+        "en": "WSL Cargo registry cache and rustup toolchains."
+      }
+    },
+    {
+      "id": "wsl_python_cache",
+      "app_id": "python",
+      "os": "wsl",
+      "paths": ["~/.cache/pip", "~/.cache/uv", "~/.conda/pkgs", "~/.cache/pypoetry"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "WSL 内 Python（pip / uv / Poetry / Conda）下载缓存，可安全清理。",
+        "en": "WSL Python (pip / uv / Poetry / Conda) download cache."
+      }
+    },
+    {
+      "id": "wsl_uv_env",
+      "app_id": "python",
+      "os": "wsl",
+      "paths": ["~/.local/share/uv"],
+      "role": "program",
+      "safety": "caution",
+      "note": {
+        "zh-Hans": "WSL 内 uv 管理的独立 Python 解释器与工具安装目录，直接删除会破坏依赖 uv 的 Python 环境，请使用 uv python uninstall / uv tool uninstall 管理。",
+        "en": "uv-managed Python runtimes and installed tools in WSL. Use 'uv python/tool uninstall' instead of deleting directly."
+      }
+    },
+    {
+      "id": "wsl_java_cache",
+      "app_id": "java",
+      "os": "wsl",
+      "paths": ["~/.gradle/caches", "~/.m2/repository"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "WSL 内 Gradle / Maven 依赖缓存，可安全删除。",
+        "en": "WSL Gradle / Maven dependency cache."
+      }
+    },
+    {
+      "id": "wsl_ai_models",
+      "app_id": "ollama",
+      "os": "wsl",
+      "paths": ["~/.ollama/models", "/usr/share/ollama/.ollama/models"],
+      "role": "models",
+      "safety": "reauth",
+      "note": {
+        "zh-Hans": "WSL 内 Ollama 本地大模型权重文件。",
+        "en": "Ollama local LLM model files in WSL."
+      }
+    },
+    {
+      "id": "wsl_hf_torch",
+      "app_id": "huggingface",
+      "os": "wsl",
+      "paths": ["~/.cache/huggingface", "~/.cache/torch"],
+      "role": "models",
+      "safety": "reauth",
+      "note": {
+        "zh-Hans": "WSL 内 Hugging Face / PyTorch 本地模型权重与缓存。",
+        "en": "Hugging Face / PyTorch model cache in WSL."
+      }
+    },
+    {
+      "id": "wsl_user_cache",
+      "app_id": "linux_os",
+      "os": "wsl",
+      "paths": ["~/.cache"],
+      "role": "cache",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Linux XDG 用户级应用缓存总目录，通常可安全按子项清理。",
+        "en": "XDG user-level application cache directory."
+      }
+    },
+
+    {
+      "id": "heur_node_modules",
+      "app_id": "nodejs",
+      "os": "any",
+      "dir_names": ["node_modules"],
+      "role": "build",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "前端/Node.js 项目依赖目录，旧项目可放心删除，需要时重新运行 npm/pnpm install 即可恢复。",
+        "en": "Node.js project dependencies. Safe to delete for inactive projects and restore with npm/pnpm install."
+      }
+    },
+    {
+      "id": "heur_python_venv",
+      "app_id": "python",
+      "os": "any",
+      "dir_names": [".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache"],
+      "role": "build",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Python 虚拟环境或字节码缓存，旧项目可安全删除并在需要时重建。",
+        "en": "Python virtual environment or bytecode cache. Recreate from requirements/pyproject when needed."
+      }
+    },
+    {
+      "id": "heur_rust_target",
+      "app_id": "rust",
+      "os": "any",
+      "dir_names": ["target"],
+      "role": "build",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "编译构建产物目录（Rust Cargo / Maven 常见占用数 GB），源码不受影响，可随时重新编译。",
+        "en": "Build output directory (often multi-GB in Rust/Maven projects). Safe to delete and rebuild."
+      }
+    },
+    {
+      "id": "heur_next_nuxt_dist",
+      "app_id": "nodejs",
+      "os": "any",
+      "dir_names": [".next", ".nuxt", ".turbo", ".parcel-cache"],
+      "role": "build",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "前端框架构建与增量编译缓存，可安全删除。",
+        "en": "Frontend framework build and incremental cache. Safe to delete."
+      }
+    },
+    {
+      "id": "heur_gradle_build",
+      "app_id": "java",
+      "os": "any",
+      "dir_names": [".gradle"],
+      "role": "build",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Gradle 项目级构建缓存，可安全清理。",
+        "en": "Project-local Gradle cache. Safe to clean."
+      }
+    },
+    {
+      "id": "heur_git_dir",
+      "app_id": "git",
+      "os": "any",
+      "dir_names": [".git"],
+      "role": "user_data",
+      "safety": "caution",
+      "note": {
+        "zh-Hans": "Git 版本控制历史仓库；如需瘦身请执行 git gc --aggressive，切勿直接删除否则丢失提交历史。",
+        "en": "Git version history database. Use 'git gc' to shrink; deleting removes commit history."
+      }
+    },
+    {
+      "id": "heur_ai_model_files",
+      "app_id": "ai_weights",
+      "os": "any",
+      "file_exts": [".gguf", ".safetensors", ".ckpt", ".onnx", ".pt", ".pth"],
+      "role": "models",
+      "safety": "reauth",
+      "note": {
+        "zh-Hans": "本地 AI 模型权重文件，确认无本地推理任务依赖后可清理释放大量空间。",
+        "en": "Local AI model weight file. Remove if no longer needed for local inference."
+      }
+    },
+    {
+      "id": "heur_vm_disk_files",
+      "app_id": "vm_image",
+      "os": "any",
+      "file_exts": [".vhdx", ".vhd", ".vmdk", ".vdi", ".qcow2", ".iso"],
+      "role": "vhdx",
+      "safety": "caution",
+      "note": {
+        "zh-Hans": "虚拟硬盘或系统安装光盘镜像，删除前请确认对应虚拟机/WSL 发行版已不再使用。",
+        "en": "Virtual disk or ISO image. Verify no VM or WSL distro depends on it before deleting."
+      }
+    }
+  ]
+}

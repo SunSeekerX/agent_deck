@@ -1,0 +1,492 @@
+package ui
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"agent_deck/internal/core/config"
+	"agent_deck/internal/core/env"
+	"agent_deck/internal/core/host"
+	"agent_deck/internal/core/uikit"
+	"agent_deck/internal/drivers/agents"
+	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/netproxy"
+	"agent_deck/internal/kit/uistore"
+	"agent_deck/internal/modules/quickstart/relay_dir"
+	"github.com/egoist/mygo/ui"
+)
+
+// Module 是「5 步新手快速引导与中转目录」垂直业务积木的独立 UI 入口。
+type Module struct {
+	host        host.HostContext
+	relayDir    *relaydir.Manager
+	state       quickstartUIState
+	unsubLocale func()
+}
+
+var (
+	_ host.Feature         = (*Module)(nil)
+	_ host.OverlayProvider = (*Module)(nil)
+	_ host.LifecycleHook   = (*Module)(nil)
+	_ host.RouteReceiver   = (*Module)(nil)
+	_ host.CommandProvider = (*Module)(nil)
+	_ host.DemoLoader      = (*Module)(nil)
+)
+
+// New 创建新手快速引导垂直业务积木实例。
+func New() *Module {
+	return &Module{}
+}
+
+// ID 返回模块全局唯一标识。
+func (m *Module) ID() host.ModuleID {
+	return host.ModuleQuickstart
+}
+
+// Meta 返回侧栏导航轨展示与加载态元数据。
+func (m *Module) Meta() host.ModuleMeta {
+	return host.ModuleMeta{
+		ID:           host.ModuleQuickstart,
+		Group:        host.GroupAgents,
+		LabelKey:     "t_nav_module_quickstart",
+		DescKey:      "t_nav_module_quickstart_desc",
+		Icon:         uikit.IconSparkle,
+		ShortcutHint: "Ctrl+Shift+Q",
+		Loading: func() bool {
+			return m.state.DoctorBusy || m.state.FetchingModels || m.state.Saving
+		},
+	}
+}
+
+// Init 绑定宿主上下文、初始化中转站目录管理器与默认引导状态并订阅语言切换事件。
+func (m *Module) Init(h host.HostContext) error {
+	m.host = h
+	m.initQuickstartWorkspace()
+	if h != nil {
+		m.unsubLocale = uistore.Subscribe(h.Events(), func(_ host.LocaleChangedEvent) {
+			if m.isDemo() {
+				m.RefreshDemoLocalizedData()
+			}
+		})
+	}
+	return nil
+}
+
+// Render 渲染 5 步新手快速引导主视图。
+func (m *Module) Render(c *ui.Context, p uikit.Palette) {
+	m.renderQuickstartModule(c, p)
+}
+
+// RegisterOverlays 向宿主统一浮层栈注册中转目录同步弹窗与深度链接导入弹窗。
+func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
+	if stack == nil {
+		return
+	}
+	stack.Register(host.OverlaySpec{
+		ID:    "quickstart-sync-modal",
+		Kind:  uistore.OverlayModal,
+		Order: 37,
+		IsOpen: func() bool {
+			return m.state.SyncModal.Open
+		},
+		OnEscape: func() bool {
+			if m.state.SyncModal.Busy {
+				return true
+			}
+			m.state.SyncModal.Open = false
+			return true
+		},
+		Render: func(c *ui.Context, p uikit.Palette) {
+			m.renderQuickstartSyncModal(c, p)
+		},
+	})
+	stack.Register(host.OverlaySpec{
+		ID:    "quickstart-import-modal",
+		Kind:  uistore.OverlayModal,
+		Order: 38,
+		IsOpen: func() bool {
+			return m.state.ImportModal.Open
+		},
+		OnEscape: func() bool {
+			m.state.ImportModal.Open = false
+			return true
+		},
+		Render: func(c *ui.Context, p uikit.Palette) {
+			m.renderQuickstartImportModal(c, p)
+		},
+	})
+}
+
+// OnEnter 在进入引导视图时确保工作区已初始化并按需启动环境体检。
+func (m *Module) OnEnter() {
+	m.ensureQuickstartReady()
+}
+
+// OnLeave 在离开引导视图时保持状态不丢弃。
+func (m *Module) OnLeave() {}
+
+// BeforeQuit 引导向导无阻塞退出的未保存文档。
+func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
+	return nil
+}
+
+// Shutdown 推进全部异步任务代际号使在途回调静默失效，并退订事件总线。
+func (m *Module) Shutdown(_ context.Context) error {
+	m.state.DoctorSeq++
+	m.state.LineSeq++
+	m.state.FetchSeq++
+	m.state.ProbeSeq++
+	m.state.DoctorBusy = false
+	m.state.LineProbing = false
+	m.state.FetchingModels = false
+	m.state.Probing = false
+	if m.unsubLocale != nil {
+		m.unsubLocale()
+		m.unsubLocale = nil
+	}
+	return nil
+}
+
+// OnNavigate 接收跨模块路由参数：支持 agentdeck:// / ccswitch:// 深度导入链接、ImportPayload 或目标客户端 ID。
+func (m *Module) OnNavigate(payload any) {
+	m.initQuickstartWorkspace()
+	switch v := payload.(type) {
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return
+		}
+		low := strings.ToLower(trimmed)
+		if strings.HasPrefix(low, "agentdeck://") || strings.HasPrefix(low, "ccswitch://") {
+			m.applyImportURIInUI(trimmed, false)
+			return
+		}
+		if m.hasQuickstartTarget(trimmed) {
+			m.setQuickstartTarget(trimmed)
+		}
+	case relaydir.ImportPayload:
+		m.applyImportPayloadInUI(v, false)
+	case *relaydir.ImportPayload:
+		if v != nil {
+			m.applyImportPayloadInUI(*v, false)
+		}
+	case map[string]string:
+		if uri := strings.TrimSpace(firstNonEmpty(v["uri"], v["import_uri"], v["deeplink"])); uri != "" {
+			m.applyImportURIInUI(uri, false)
+			return
+		}
+		if target := strings.TrimSpace(v["target"]); target != "" && m.hasQuickstartTarget(target) {
+			m.setQuickstartTarget(target)
+		}
+	}
+}
+
+// Commands 向全局命令面板贡献快速引导、深度链接导入、中转目录同步与环境体检命令。
+func (m *Module) Commands() []host.CommandAction {
+	cat := i18n.T("t_palette_cat_action")
+	badge := i18n.T("t_nav_module_quickstart")
+	cmds := []host.CommandAction{
+		{
+			ID:       "quickstart.import_uri",
+			Category: cat,
+			Title:    i18n.T("t_quickstart_btn_import_uri"),
+			Subtitle: i18n.T("t_quickstart_import_desc"),
+			Badge:    badge,
+			Keywords: "quickstart import uri deeplink agentdeck ccswitch api key",
+			Icon:     uikit.IconLink,
+			Priority: 72,
+			Execute: func(_ *ui.Context) {
+				m.initQuickstartWorkspace()
+				m.navigateSelf()
+				m.state.ImportModal.Open = true
+				m.state.ImportModal.ErrMsg = ""
+			},
+		},
+		{
+			ID:       "quickstart.sync_dir",
+			Category: cat,
+			Title:    i18n.T("t_quickstart_btn_sync_dir"),
+			Subtitle: i18n.T("t_relaydir_sync_title"),
+			Badge:    badge,
+			Keywords: "quickstart relay directory sync custom provider",
+			Icon:     uikit.IconGlobe,
+			Priority: 68,
+			Execute: func(_ *ui.Context) {
+				m.initQuickstartWorkspace()
+				m.navigateSelf()
+				m.state.SyncModal.Open = true
+				m.state.SyncModal.ErrMsg = ""
+				if m.state.SyncModal.FeedURLDraft == "" {
+					m.state.SyncModal.FeedURLDraft = strings.TrimSpace(m.cfg().RelayDir.FeedURL)
+				}
+			},
+		},
+		{
+			ID:       "quickstart.run_doctor",
+			Category: cat,
+			Title:    i18n.T("t_quickstart_step2_title"),
+			Subtitle: i18n.T("t_quickstart_step2_desc"),
+			Badge:    badge,
+			Keywords: "quickstart doctor environment preflight powershell path git node",
+			Icon:     uikit.IconShield,
+			Priority: 66,
+			Execute: func(_ *ui.Context) {
+				m.initQuickstartWorkspace()
+				m.state.Step = 2
+				m.navigateSelf()
+				m.runQuickstartDoctorAsync(true)
+			},
+		},
+	}
+	if envDoc, ok := m.envDoctor(); ok {
+		cmds = append(cmds, host.CommandAction{
+			ID:       "quickstart.open_env_doctor",
+			Category: cat,
+			Title:    i18n.T("t_env_tab_preflight"),
+			Subtitle: i18n.T("t_quickstart_step2_desc"),
+			Badge:    badge,
+			Keywords: "env doctor preflight runtime toolchain",
+			Icon:     uikit.IconEnv,
+			Priority: 60,
+			Execute: func(_ *ui.Context) {
+				envDoc.OpenAgentDoctor(m.state.TargetID)
+			},
+		})
+	}
+	return cmds
+}
+
+// LoadDemoData 在演示模式下预置默认推荐中转与体检结果。
+func (m *Module) LoadDemoData() {
+	m.initQuickstartWorkspace()
+	m.seedDemoQuickstart()
+}
+
+// RefreshDemoLocalizedData 在语言热切换时重新本地化演示模式体检项文案。
+func (m *Module) RefreshDemoLocalizedData() {
+	m.seedDemoDoctor()
+}
+
+// --- 跨模块窄服务端口查询 ---
+
+func (m *Module) agentRuntime() (registry.AgentRuntimePort, bool) {
+	return host.UseService[registry.AgentRuntimePort](m.host)
+}
+
+func (m *Module) gatewayRuntime() (host.GatewayRuntimePort, bool) {
+	return host.UseService[host.GatewayRuntimePort](m.host)
+}
+
+func (m *Module) envDoctor() (host.EnvDoctorPort, bool) {
+	return host.UseService[host.EnvDoctorPort](m.host)
+}
+
+// --- 宿主上下文安全便捷包装 ---
+
+func (m *Module) isDemo() bool {
+	return m.host != nil && m.host.IsDemo()
+}
+
+func (m *Module) disableDesktop() bool {
+	return m.host != nil && m.host.DisableDesktop()
+}
+
+func (m *Module) dataDir() string {
+	if m.host == nil {
+		return ""
+	}
+	return m.host.DataDir()
+}
+
+func (m *Module) snapDir() string {
+	if m.host == nil {
+		return ""
+	}
+	return m.host.SnapDir()
+}
+
+func (m *Module) cfg() appcfg.Config {
+	if m.host == nil {
+		return appcfg.DefaultConfig()
+	}
+	return m.host.Config()
+}
+
+func (m *Module) effectiveLocale() string {
+	if m.host != nil {
+		if loc := m.host.EffectiveLocale(); loc != "" {
+			return loc
+		}
+	}
+	return i18n.Active()
+}
+
+func (m *Module) isCJK() bool {
+	if m.host != nil {
+		return m.host.IsCJK()
+	}
+	return i18n.IsCJK(m.effectiveLocale())
+}
+
+func (m *Module) privacyMask() bool {
+	return m.cfg().PrivacyMask
+}
+
+func (m *Module) updateUI(fn func()) {
+	if fn == nil {
+		return
+	}
+	if m.host != nil {
+		m.host.UpdateUI(fn)
+		return
+	}
+	fn()
+}
+
+func (m *Module) toast(title, desc, kind string) {
+	if m.host == nil {
+		return
+	}
+	m.host.Toast(host.ToastSpec{
+		Title:       title,
+		Description: desc,
+		Kind:        kind,
+	})
+}
+
+func (m *Module) navigateSelf() {
+	if m.host == nil {
+		return
+	}
+	if m.host.ActiveModule() != host.ModuleQuickstart {
+		m.host.Navigate(host.ModuleQuickstart, nil)
+	}
+}
+
+func (m *Module) copyTextToClipboard(label, value string) {
+	val := strings.TrimSpace(value)
+	if val == "" {
+		return
+	}
+	if m.host != nil && !m.host.DisableDesktop() {
+		m.host.CopyToClipboard(val)
+	}
+	title := i18n.T("t_common_copied")
+	if strings.TrimSpace(label) != "" {
+		title = i18n.Tf("t_common_copied_item", i18n.Args{"item": label})
+	}
+	preview := uikit.TruncateText(val, 68)
+	if m.privacyMask() {
+		preview = i18n.T("t_common_privacy_clipboard_notice")
+	}
+	m.toast(title, preview, "success")
+}
+
+func (m *Module) openExternalURL(title, rawURL string) {
+	if m.isDemo() {
+		m.toast(i18n.T("t_supported_toast_demo_mode"), title+": "+rawURL, "info")
+		return
+	}
+	if err := registry.OpenURL(rawURL); err != nil {
+		m.toast(i18n.T("t_supported_toast_open_url_failed"), i18n.FormatError(err), "error")
+	}
+}
+
+func (m *Module) coreModalWidth(c *ui.Context, cjkW, nonCJKDelta float32) float32 {
+	w := cjkW
+	if !m.isCJK() {
+		w += nonCJKDelta
+	}
+	winW, _ := c.Size()
+	if winW > 0 && winW-32 < w {
+		w = max(float32(300), winW-32)
+	}
+	return w
+}
+
+func (m *Module) resolveEnvOSFamily(envID, envLabel string) string {
+	id := strings.ToLower(strings.TrimSpace(envID))
+	switch id {
+	case "wsl", "ssh":
+		return "linux"
+	}
+	var envs []envscan.Environment
+	if m.host != nil {
+		envs = m.host.Environments()
+	}
+	for _, e := range envs {
+		if strings.EqualFold(e.ID, id) {
+			if e.OSFamily != "" {
+				return e.OSFamily
+			}
+			fam, _ := envscan.ResolveOSInfo(e.Kind, e.Distro, e.ID, e.Label, envscan.OSReleaseInfo{})
+			return fam
+		}
+	}
+	if id == "windows" {
+		for _, e := range envs {
+			if e.Kind == envscan.KindWindows && e.OSFamily != "" {
+				return e.OSFamily
+			}
+		}
+		return "windows10"
+	}
+	kind := envscan.KindLinux
+	if strings.HasPrefix(id, "wsl:") {
+		kind = envscan.KindWSL
+	}
+	fam, _ := envscan.ResolveOSInfo(kind, "", envID, envLabel, envscan.OSReleaseInfo{})
+	return fam
+}
+
+func (m *Module) lookupOrQueueRuntimeRelayIcon(hostName string) (ui.ImageSource, bool) {
+	req := uikit.SiteFaviconRequest{Origin: uikit.FaviconOrigin("https://" + hostName)}
+	proxyCfg := netproxy.DetectProxyConfig()
+	proxyKey := fmt.Sprintf("auto|%x", sha256.Sum256([]byte(proxyCfg.EffectiveProxy)))
+	return uikit.LookupOrQueueSiteFavicon(req, uikit.SiteFaviconLookupOptions{
+		Disabled:      m.isDemo() || m.disableDesktop(),
+		DataDir:       m.dataDir(),
+		ProxyCacheKey: proxyKey,
+		BuildClient: func() (*http.Client, error) {
+			tr := &http.Transport{}
+			if proxyCfg.EffectiveProxy != "" {
+				if u, err := url.Parse(proxyCfg.EffectiveProxy); err == nil {
+					tr.Proxy = http.ProxyURL(u)
+				}
+			} else {
+				tr.Proxy = http.ProxyFromEnvironment
+			}
+			return &http.Client{Timeout: 4500 * time.Millisecond, Transport: tr}, nil
+		},
+		OnLoaded: func() { m.updateUI(func() {}) },
+	})
+}
+
+func (m *Module) renderRelayIcon(c *ui.Context, p uikit.Palette, entry relaydir.RelayEntry, boxSize float32) {
+	endpoints := make([]string, 0, len(entry.Endpoints))
+	for _, ep := range entry.Endpoints {
+		endpoints = append(endpoints, ep)
+	}
+	spec := uikit.RelayIconSpec{
+		ID:        entry.ID,
+		Name:      entry.Name,
+		Homepage:  entry.Homepage,
+		APIKeyURL: entry.APIKeyURL,
+		Endpoints: endpoints,
+	}
+	uikit.RenderRelayIcon(c, p, spec, boxSize, m.lookupOrQueueRuntimeRelayIcon)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}

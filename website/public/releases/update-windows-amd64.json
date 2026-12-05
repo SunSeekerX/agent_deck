@@ -1,0 +1,10 @@
+{
+    "version":  "1",
+    "channel":  "stable",
+    "publishedAt":  "2026-12-04T11:12:08Z",
+    "notes":  "AgentDeck v1：五层本地高性能数据底座（Otter/FastCache + Turso MVCC + Pebble v2 + DuckDB 2.0 LTS + Zvec Proxima）与平滑双形态升级体系。",
+    "portableUrl":  "agent_deck_v1_windows_amd64_portable.zip",
+    "portableSha256":  "99a4efc781debd67ee22eb7a89dfdc5bc1ab4a19801a67b6e9076727ca40978c",
+    "installerUrl":  "agent_deck_v1_windows_amd64_setup.exe",
+    "installerSha256":  "cbf9f80d49ea3e327d85346b0d066475999a325c2d974b5046b12cfb310dd88a"
+}

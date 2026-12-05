@@ -1,0 +1,67 @@
+name: Relay Directory Sync & Validation
+
+on:
+  schedule:
+    # 每日 UTC 03:00 定时拉取开源社区中转站目录并校验去重
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      fetch_oss:
+        description: "Fetch open-source community READMEs"
+        required: false
+        default: "true"
+      probe_live:
+        description: "Probe community endpoints for liveness"
+        required: false
+        default: "true"
+  pull_request:
+    paths:
+      - "app/internal/relaydir/**"
+      - "app/cmd/relay_sync/**"
+
+permissions:
+  contents: read
+
+jobs:
+  validate_and_sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: app/go.mod
+          cache-dependency-path: app/go.sum
+
+      - name: Run relaydir and relay_sync unit tests
+        working-directory: app
+        run: go test -count=1 -v ./internal/relaydir ./cmd/relay_sync
+
+      - name: Build sanitized relay directory bundle
+        working-directory: app
+        run: |
+          ARGS="-out ../dist/relay_directory -version $(date -u +%Y.%m.%d)"
+          if [ "${{ github.event_name }}" != "pull_request" ] && [ "${{ github.event.inputs.fetch_oss || 'true' }}" = "true" ]; then
+            ARGS="$ARGS -fetch-oss"
+          fi
+          if [ "${{ github.event_name }}" != "pull_request" ] && [ "${{ github.event.inputs.probe_live || 'true' }}" = "true" ]; then
+            ARGS="$ARGS -probe"
+          fi
+          go run ./cmd/relay_sync $ARGS
+
+      - name: Verify zero affiliate/referral tracking parameters in output
+        run: |
+          if grep -Eqi '[?&](aff|ref|invite|invitecode|utm_source)=' dist/relay_directory/relay_directory_v1.json; then
+            echo "ERROR: affiliate/referral tracking parameter detected in generated bundle!"
+            exit 1
+          fi
+          echo "Clean bundle verified."
+
+      - name: Upload directory artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay_directory_v1
+          path: dist/relay_directory/
+          retention-days: 14

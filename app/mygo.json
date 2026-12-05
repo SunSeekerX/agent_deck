@@ -1,0 +1,8 @@
+{
+  "name": "AgentDeck",
+  "slug": "agentdeck",
+  "identifier": "com.ssx.agentdeck",
+  "icon": "assets/icon.png",
+  "publisher": "AgentDeck",
+  "copyright": "Copyright (c) 2026 AgentDeck"
+}

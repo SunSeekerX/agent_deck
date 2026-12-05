@@ -1,0 +1,1793 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	appcfg "agent_deck/internal/core/config"
+	envscan "agent_deck/internal/core/env"
+	"agent_deck/internal/core/host"
+	"agent_deck/internal/core/model"
+	"agent_deck/internal/core/uikit"
+	registry "agent_deck/internal/drivers/agents"
+	"agent_deck/internal/kit/filelock"
+	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/uistore"
+	"agent_deck/internal/modules/sessions"
+)
+
+// --- SessionReader adapter ---
+
+type sessionReaderAdapter struct {
+	m *Module
+}
+
+func (r *sessionReaderAdapter) LoadAllSessions() ([]model.SessionMeta, error) {
+	if r == nil || r.m == nil {
+		return nil, nil
+	}
+	if r.m.isDemo() || r.m.store == nil {
+		return r.m.AllSessions(), nil
+	}
+	stored, err := r.m.store.LoadAllSessions()
+	if err != nil {
+		return nil, err
+	}
+	var remote []sessions.SessionMeta
+	for _, meta := range r.m.allSessions {
+		if isSSHEnvID(meta.EnvID) {
+			remote = append(remote, meta)
+		}
+	}
+	return mergeAndSortSessions(stored, remote), nil
+}
+
+func (r *sessionReaderAdapter) Search(q model.SearchQuery) ([]model.SearchResult, error) {
+	if r == nil || r.m == nil {
+		return nil, nil
+	}
+	useStore := !r.m.isDemo() && r.m.store != nil
+	var out []model.SearchResult
+	seen := map[string]bool{}
+	if useStore {
+		metas, err := r.m.store.Search(q)
+		if err != nil {
+			return nil, err
+		}
+		out = make([]model.SearchResult, 0, len(metas))
+		for _, meta := range metas {
+			out = append(out, model.SearchResult{Meta: meta, MatchKind: "fts"})
+			seen[meta.Key] = true
+		}
+	}
+	needle := strings.ToLower(strings.TrimSpace(q.Text))
+	for _, s := range r.m.allSessions {
+		if q.Limit > 0 && len(out) >= q.Limit {
+			break
+		}
+		if seen[s.Key] || (useStore && !isSSHEnvID(s.EnvID)) {
+			continue
+		}
+		if q.AgentID != "" && !matchesSessionAgentFilter(s.AgentID, q.AgentID) {
+			continue
+		}
+		if q.EnvID != "" && !strings.EqualFold(s.EnvID, q.EnvID) {
+			continue
+		}
+		if q.EnvPrefix != "" && !strings.HasPrefix(strings.ToLower(s.EnvID), strings.ToLower(q.EnvPrefix)) {
+			continue
+		}
+		if q.ProjectDir != "" && !equalPath(s.ProjectDir, q.ProjectDir) {
+			continue
+		}
+		if needle != "" {
+			hay := strings.ToLower(s.Title + " " + s.Summary + " " + s.ProjectDir + " " + s.AgentName + " " + s.Model + " " + s.SessionID + " " + s.EnvLabel + " " + s.EnvID)
+			if !strings.Contains(hay, needle) {
+				continue
+			}
+		}
+		out = append(out, model.SearchResult{Meta: s, MatchKind: "meta"})
+		if q.Limit > 0 && len(out) >= q.Limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (r *sessionReaderAdapter) LoadDetail(meta model.SessionMeta) (*model.SessionDetail, error) {
+	if r == nil || r.m == nil {
+		return nil, nil
+	}
+	if r.m.isDemo() {
+		if d, ok := r.m.demoDetails[meta.Key]; ok {
+			cp := d
+			return &cp, nil
+		}
+		return &model.SessionDetail{Meta: meta}, nil
+	}
+	var (
+		det sessions.SessionDetail
+		err error
+	)
+	det, err = r.m.loadSessionDetail(meta, r.m.store, r.m.cfg().Storage.EnableDetailCache)
+	if err != nil {
+		return nil, err
+	}
+	return &det, nil
+}
+
+// --- Host event subscriptions, remote SSH merge & session scanning ---
+
+func (m *Module) isStopped() bool {
+	if m.stopCh == nil {
+		return false
+	}
+	select {
+	case <-m.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Module) subscribeHostEvents() {
+	m.unsubscribeHostEvents()
+	if m.host == nil || m.host.Events() == nil {
+		return
+	}
+	bus := m.host.Events()
+	unsubs := []func(){
+		uistore.Subscribe(bus, func(ev host.RefreshRequestedEvent) {
+			if m.isDemo() || m.isStopped() {
+				return
+			}
+			envs := append([]envscan.Environment(nil), ev.Environments...)
+			m.updateUI(func() {
+				if m.isDemo() || m.isStopped() {
+					return
+				}
+				m.RefreshSessionsAsync(envs)
+			})
+		}),
+		uistore.Subscribe(bus, func(ev host.RemoteHostSyncEvent) {
+			if m.isStopped() {
+				return
+			}
+			evCopy := host.RemoteHostSyncEvent{
+				Env:      ev.Env,
+				Sessions: append([]model.SessionMeta(nil), ev.Sessions...),
+			}
+			m.updateUI(func() {
+				if m.isStopped() {
+					return
+				}
+				m.applyRemoteHostSync(evCopy)
+			})
+		}),
+	}
+	m.eventUnsubsMu.Lock()
+	m.eventUnsubs = unsubs
+	m.eventUnsubsMu.Unlock()
+}
+
+func (m *Module) unsubscribeHostEvents() {
+	m.eventUnsubsMu.Lock()
+	unsubs := m.eventUnsubs
+	m.eventUnsubs = nil
+	m.eventUnsubsMu.Unlock()
+	for _, fn := range unsubs {
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
+// RefreshSessionsAsync runs an incremental local scan across envs, syncs the SQLite store,
+// merges any synced remote SSH sessions, re-applies filters, and publishes SessionsRefreshedEvent.
+func (m *Module) RefreshSessionsAsync(envs []envscan.Environment) {
+	if m.isDemo() {
+		m.LoadDemoData()
+		return
+	}
+	if m.isStopped() {
+		return
+	}
+	if len(envs) == 0 {
+		envs = m.environments()
+	}
+	envList := append([]envscan.Environment(nil), envs...)
+	if m.scanning {
+		m.pendingRefresh = true
+		m.pendingRefreshEnvs = envList
+		return
+	}
+	m.scanning = true
+	cached := filterNonSSHSessions(m.allSessions)
+	st := m.store
+	scan := m.scanFn
+	if scan == nil {
+		scan = sessions.ScanAllWithCacheReport
+	}
+	go func() {
+		if len(cached) == 0 && st != nil {
+			if fromDB, err := st.LoadAllSessions(); err == nil && len(fromDB) > 0 {
+				cached = filterNonSSHSessions(fromDB)
+			}
+		}
+		report := scan(envList, cached)
+		localSessions := filterNonSSHSessions(report.Sessions)
+		if st != nil {
+			_, _, _ = st.SyncSessionsIncrementalScoped(localSessions, report.ScannedEnvIDs, report.PreserveEnvIDs)
+		}
+		var bodyProg sessions.BodyIndexProgress
+		if st != nil {
+			bodyProg, _ = st.BodyIndexStats()
+		}
+		m.updateUI(func() {
+			if m.isStopped() {
+				m.scanning = false
+				return
+			}
+			var snapSessions []sessions.SessionMeta
+			if prov, ok := host.UseService[registry.RemoteDiscoveryProvider](m.host); ok && prov != nil {
+				snap := prov.RemoteSnapshot()
+				m.captureRemoteSnapshotLocked(snap)
+				snapSessions = snap.Sessions
+			}
+			remote := m.collectRemoteSessionsLocked("", snapSessions)
+			m.allSessions = mergeAndSortSessions(localSessions, remote)
+			m.bodyIndexStats = bodyProg
+			m.scanning = false
+			m.applySessionFilterLocked()
+			m.publishSessionsRefreshed(len(m.allSessions))
+			if m.pendingRefresh {
+				nextEnvs := m.pendingRefreshEnvs
+				m.pendingRefresh = false
+				m.pendingRefreshEnvs = nil
+				m.RefreshSessionsAsync(nextEnvs)
+			}
+		})
+		if !m.isStopped() {
+			m.StartBackgroundBodyIndexing()
+		}
+	}()
+}
+
+func (m *Module) reloadSessionsAsync() {
+	m.RefreshSessionsAsync(m.environments())
+}
+
+func (m *Module) captureRemoteSnapshotLocked(snap registry.RemoteDiscoverySnapshot) {
+	if m.remoteEnvs == nil {
+		m.remoteEnvs = make(map[string]envscan.Environment)
+	}
+	for _, env := range snap.Envs {
+		k := strings.ToLower(strings.TrimSpace(env.ID))
+		if k != "" {
+			m.remoteEnvs[k] = env
+		}
+	}
+}
+
+func (m *Module) applyRemoteHostSync(ev host.RemoteHostSyncEvent) {
+	if m.remoteSessionsByEnv == nil {
+		m.remoteSessionsByEnv = make(map[string][]sessions.SessionMeta)
+	}
+	envID := strings.TrimSpace(ev.Env.ID)
+	envKey := strings.ToLower(envID)
+	incoming := normalizeRemoteSessions(ev.Env, ev.Sessions)
+
+	var snapSessions []sessions.SessionMeta
+	if prov, ok := host.UseService[registry.RemoteDiscoveryProvider](m.host); ok && prov != nil {
+		snap := prov.RemoteSnapshot()
+		m.captureRemoteSnapshotLocked(snap)
+		snapSessions = snap.Sessions
+	}
+
+	if envKey != "" {
+		if len(incoming) > 0 {
+			m.remoteSessionsByEnv[envKey] = incoming
+		} else if len(snapSessions) > 0 {
+			var matched []sessions.SessionMeta
+			for _, s := range snapSessions {
+				if strings.EqualFold(strings.TrimSpace(s.EnvID), envID) {
+					matched = append(matched, normalizeRemoteSessionMeta(ev.Env, s))
+				}
+			}
+			if len(matched) > 0 {
+				m.remoteSessionsByEnv[envKey] = matched
+			} else {
+				delete(m.remoteSessionsByEnv, envKey)
+			}
+		} else {
+			delete(m.remoteSessionsByEnv, envKey)
+		}
+		if ev.Env.Kind == envscan.KindSSH || strings.HasPrefix(envKey, "ssh:") {
+			if m.remoteEnvs == nil {
+				m.remoteEnvs = make(map[string]envscan.Environment)
+			}
+			if len(m.remoteSessionsByEnv[envKey]) > 0 {
+				m.remoteEnvs[envKey] = ev.Env
+			} else {
+				delete(m.remoteEnvs, envKey)
+			}
+		}
+	} else if len(incoming) > 0 {
+		grouped := map[string][]sessions.SessionMeta{}
+		for _, s := range incoming {
+			k := strings.ToLower(strings.TrimSpace(s.EnvID))
+			if k == "" {
+				k = "ssh:remote"
+				s.EnvID = k
+			}
+			grouped[k] = append(grouped[k], s)
+		}
+		for k, list := range grouped {
+			m.remoteSessionsByEnv[k] = list
+		}
+	} else if len(snapSessions) > 0 {
+		next := map[string][]sessions.SessionMeta{}
+		for _, s := range snapSessions {
+			k := strings.ToLower(strings.TrimSpace(s.EnvID))
+			if k == "" {
+				continue
+			}
+			next[k] = append(next[k], normalizeRemoteSessionMeta(envscan.Environment{
+				ID:    s.EnvID,
+				Label: s.EnvLabel,
+				Kind:  envscan.KindSSH,
+			}, s))
+		}
+		m.remoteSessionsByEnv = next
+	}
+
+	base := make([]sessions.SessionMeta, 0, len(m.allSessions))
+	for _, s := range m.allSessions {
+		sEnvKey := strings.ToLower(strings.TrimSpace(s.EnvID))
+		if envKey != "" && sEnvKey == envKey {
+			continue
+		}
+		if envKey == "" && strings.HasPrefix(sEnvKey, "ssh:") {
+			continue
+		}
+		base = append(base, s)
+	}
+
+	remote := m.collectRemoteSessionsLocked(envKey, snapSessions)
+	m.allSessions = mergeAndSortSessions(base, remote)
+	m.applySessionFilterLocked()
+	m.publishSessionsRefreshed(len(m.allSessions))
+}
+
+func (m *Module) collectRemoteSessionsLocked(overrideEnvKey string, snapSessions []sessions.SessionMeta) []sessions.SessionMeta {
+	byEnv := make(map[string][]sessions.SessionMeta, len(m.remoteSessionsByEnv)+2)
+	if overrideEnvKey == "" {
+		// Full refresh path: start from remembered remote sessions, then let live provider snapshot take precedence per env.
+		for k, list := range m.remoteSessionsByEnv {
+			byEnv[k] = append([]sessions.SessionMeta(nil), list...)
+		}
+		if len(snapSessions) > 0 {
+			snapByEnv := make(map[string][]sessions.SessionMeta)
+			for _, s := range snapSessions {
+				k := strings.ToLower(strings.TrimSpace(s.EnvID))
+				if k == "" {
+					continue
+				}
+				env := m.remoteEnvs[k]
+				if env.ID == "" {
+					env = envscan.Environment{ID: s.EnvID, Label: s.EnvLabel, Kind: envscan.KindSSH}
+				}
+				snapByEnv[k] = append(snapByEnv[k], normalizeRemoteSessionMeta(env, s))
+			}
+			for k, list := range snapByEnv {
+				byEnv[k] = list
+			}
+		}
+	} else {
+		// Incremental RemoteHostSyncEvent path: include other envs from provider snapshot if not yet tracked,
+		// and always let m.remoteSessionsByEnv govern the synced envKey.
+		for _, s := range snapSessions {
+			k := strings.ToLower(strings.TrimSpace(s.EnvID))
+			if k == "" || k == overrideEnvKey {
+				continue
+			}
+			if _, exists := m.remoteSessionsByEnv[k]; exists {
+				continue
+			}
+			env := m.remoteEnvs[k]
+			if env.ID == "" {
+				env = envscan.Environment{ID: s.EnvID, Label: s.EnvLabel, Kind: envscan.KindSSH}
+			}
+			byEnv[k] = append(byEnv[k], normalizeRemoteSessionMeta(env, s))
+		}
+		for k, list := range m.remoteSessionsByEnv {
+			byEnv[k] = append([]sessions.SessionMeta(nil), list...)
+		}
+	}
+
+	var out []sessions.SessionMeta
+	for _, list := range byEnv {
+		out = append(out, list...)
+	}
+	return out
+}
+
+func normalizeRemoteSessions(env envscan.Environment, list []model.SessionMeta) []sessions.SessionMeta {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]sessions.SessionMeta, 0, len(list))
+	for _, s := range list {
+		out = append(out, normalizeRemoteSessionMeta(env, s))
+	}
+	return out
+}
+
+func normalizeRemoteSessionMeta(env envscan.Environment, s model.SessionMeta) sessions.SessionMeta {
+	if strings.TrimSpace(s.EnvID) == "" && strings.TrimSpace(env.ID) != "" {
+		s.EnvID = strings.TrimSpace(env.ID)
+	}
+	if strings.TrimSpace(s.EnvLabel) == "" {
+		s.EnvLabel = firstNonEmpty(env.Label, env.SSHHost, s.EnvID)
+	}
+	if strings.TrimSpace(s.Key) == "" {
+		s.Key = fmt.Sprintf("%s:%s:%s", strings.TrimSpace(s.EnvID), strings.TrimSpace(s.AgentID), strings.TrimSpace(s.SessionID))
+	}
+	return s
+}
+
+func isSSHEnvID(envID string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(envID)), "ssh:")
+}
+
+func filterNonSSHSessions(list []sessions.SessionMeta) []sessions.SessionMeta {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]sessions.SessionMeta, 0, len(list))
+	for _, s := range list {
+		if isSSHEnvID(s.EnvID) {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func mergeAndSortSessions(base, overlay []sessions.SessionMeta) []sessions.SessionMeta {
+	dedup := make(map[string]sessions.SessionMeta, len(base)+len(overlay))
+	put := func(s sessions.SessionMeta, prefer bool) {
+		key := strings.TrimSpace(s.Key)
+		if key == "" {
+			key = fmt.Sprintf("%s:%s:%s", strings.TrimSpace(s.EnvID), strings.TrimSpace(s.AgentID), strings.TrimSpace(s.SessionID))
+			s.Key = key
+		}
+		if prev, exists := dedup[key]; !exists || prefer || s.LastActiveAt > prev.LastActiveAt {
+			dedup[key] = s
+		}
+	}
+	for _, s := range base {
+		put(s, false)
+	}
+	for _, s := range overlay {
+		put(s, true)
+	}
+	out := make([]sessions.SessionMeta, 0, len(dedup))
+	for _, s := range dedup {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].LastActiveAt != out[j].LastActiveAt {
+			return out[i].LastActiveAt > out[j].LastActiveAt
+		}
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt > out[j].CreatedAt
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out
+}
+
+// SetSessions replaces the in-memory session list, re-applies filters, and notifies subscribers.
+func (m *Module) SetSessions(list []sessions.SessionMeta) {
+	m.allSessions = append([]sessions.SessionMeta(nil), list...)
+	m.applySessionFilterLocked()
+	m.publishSessionsRefreshed(len(m.allSessions))
+}
+
+// SetFilters updates environment, agent, and project filters and re-applies filtering.
+func (m *Module) SetFilters(envFilter, agentFilter, projectFilter string) {
+	if envFilter != "" {
+		m.sessionEnvFilter = envFilter
+	}
+	if agentFilter != "" {
+		m.sessionAgentFilter = agentFilter
+	}
+	m.projectFilter = strings.TrimSpace(projectFilter)
+	m.applySessionFilterLocked()
+}
+
+// FilteredSessions returns the currently displayed sessions after env, agent, query, project, and pin filters.
+func (m *Module) FilteredSessions() []sessions.SessionMeta {
+	return m.filteredDisplaySessions(m.projectFilter)
+}
+
+func (m *Module) applySessionFilterLocked() {
+	q := ""
+	if m.host != nil && m.host.ActiveModule() == host.ModuleSessions {
+		q = strings.ToLower(strings.TrimSpace(m.host.Query()))
+	}
+	if !m.isDemo() && m.store != nil && q != "" {
+		rawQ := ""
+		if m.host != nil {
+			rawQ = strings.TrimSpace(m.host.Query())
+		}
+		sq := sessions.SearchQuery{
+			Text:    rawQ,
+			AgentID: filterValue(m.sessionAgentFilter),
+			Limit:   200,
+		}
+		switch m.sessionEnvFilter {
+		case "", "all":
+		case "wsl":
+			sq.EnvPrefix = "wsl:"
+		case "ssh":
+			sq.EnvPrefix = "ssh:"
+		default:
+			sq.EnvID = m.sessionEnvFilter
+		}
+		res, err := m.store.Search(sq)
+		if err == nil && len(res) > 0 {
+			seen := make(map[string]bool, len(res))
+			for _, s := range res {
+				seen[s.Key] = true
+			}
+			for _, s := range m.allSessions {
+				if seen[s.Key] || !isSSHEnvID(s.EnvID) {
+					continue
+				}
+				if !matchesSessionAgentFilter(s.AgentID, m.sessionAgentFilter) || !matchesEnvFilter(s.EnvID, m.sessionEnvFilter) {
+					continue
+				}
+				hay := strings.ToLower(s.Title + " " + s.Summary + " " + s.ProjectDir + " " + s.AgentName + " " + s.Model + " " + s.SessionID + " " + s.EnvLabel + " " + s.EnvID)
+				if strings.Contains(hay, q) {
+					res = append(res, s)
+					seen[s.Key] = true
+				}
+			}
+			m.sessions = res
+			m.reconcileSelectedSessionLocked()
+			return
+		}
+	}
+
+	out := make([]sessions.SessionMeta, 0, len(m.allSessions))
+	for _, s := range m.allSessions {
+		if !matchesSessionAgentFilter(s.AgentID, m.sessionAgentFilter) {
+			continue
+		}
+		if !matchesEnvFilter(s.EnvID, m.sessionEnvFilter) {
+			continue
+		}
+		if q != "" {
+			hay := strings.ToLower(s.Title + " " + s.Summary + " " + s.ProjectDir + " " + s.AgentName + " " + s.Model + " " + s.SessionID + " " + s.EnvLabel + " " + s.EnvID)
+			if !strings.Contains(hay, q) {
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	m.sessions = out
+	m.reconcileSelectedSessionLocked()
+}
+
+func (m *Module) reconcileSelectedSessionLocked() {
+	if len(m.sessions) == 0 {
+		m.selectedSessionKey = ""
+		m.sessionDetail = nil
+		m.sessionLoading = false
+		return
+	}
+	for _, s := range m.sessions {
+		if s.Key == m.selectedSessionKey {
+			return
+		}
+	}
+	m.SelectSession(m.sessions[0])
+}
+
+// SelectSession selects a session and loads its structured messages asynchronously (or immediately in demo mode).
+func (m *Module) SelectSession(meta sessions.SessionMeta) {
+	m.selectedSessionKey = meta.Key
+	if m.isDemo() {
+		if d, ok := m.demoDetails[meta.Key]; ok {
+			copied := d
+			m.sessionDetail = &copied
+		} else {
+			m.sessionDetail = &sessions.SessionDetail{Meta: meta}
+		}
+		m.sessionLoading = false
+		return
+	}
+	m.sessionLoading = true
+	m.sessionDetail = nil
+	st := m.store
+	enableCache := m.cfg().Storage.EnableDetailCache
+	go func() {
+		var (
+			detail sessions.SessionDetail
+			err    error
+		)
+		detail, err = m.loadSessionDetail(meta, st, enableCache)
+		m.updateUI(func() {
+			if m.isStopped() || m.selectedSessionKey != meta.Key {
+				return
+			}
+			m.sessionLoading = false
+			if err != nil {
+				m.toast(i18n.T("t_common_session_load_failed"), i18n.FormatError(err), "error")
+				return
+			}
+			m.sessionDetail = &detail
+		})
+	}()
+}
+
+// --- Background & Full Body Indexing ---
+
+// BodyIndexStats returns the latest body-indexing progress snapshot.
+func (m *Module) BodyIndexStats() sessions.BodyIndexProgress {
+	return m.bodyIndexStats
+}
+
+// IsBodyIndexingRunning reports whether a body-indexing pass is currently active.
+func (m *Module) IsBodyIndexingRunning() bool {
+	return m.bodyIndexRunning.Load()
+}
+
+// IsBodyIndexingPaused reports whether the user manually paused body indexing.
+func (m *Module) IsBodyIndexingPaused() bool {
+	return m.bodyIndexPaused
+}
+
+// StartBackgroundBodyIndexing schedules throttled recent-session body indexing in production mode.
+func (m *Module) StartBackgroundBodyIndexing() {
+	if m.isDemo() || m.isDev() || m.store == nil {
+		return
+	}
+	if !m.bodyIndexRunning.CompareAndSwap(false, true) {
+		m.bodyIndexRescan.Store(true)
+		return
+	}
+	initDelay := m.bodyIndexInitDelay
+	if initDelay <= 0 {
+		initDelay = 12 * time.Second
+	}
+	itemDelay := m.bodyIndexItemDelay
+	if itemDelay <= 0 {
+		itemDelay = 150 * time.Millisecond
+	}
+	batchPause := m.bodyIndexBatchPause
+	if batchPause <= 0 {
+		batchPause = 2500 * time.Millisecond
+	}
+	ctx := m.resetBodyIndexCtx()
+	m.updateUI(func() {
+		m.bodyIndexScope = "recent"
+		m.bodyIndexPaused = false
+	})
+	go func() {
+		defer func() {
+			m.bodyIndexRunning.Store(false)
+			m.updateUI(func() {
+				if m.bodyIndexScope == "recent" {
+					m.bodyIndexScope = ""
+				}
+			})
+		}()
+		select {
+		case <-m.stopCh:
+			return
+		case <-ctx.Done():
+			return
+		case <-time.After(initDelay):
+		}
+		for {
+			m.bodyIndexRescan.Store(false)
+			sinceMs := time.Now().Add(-time.Duration(sessions.DefaultAutoBodyIndexDays) * 24 * time.Hour).UnixMilli()
+			m.runBodyIndexPassWithOptions(ctx, itemDelay, batchPause, sinceMs, sessions.DefaultAutoBodyIndexLimit)
+			if ctx.Err() != nil || !m.bodyIndexRescan.Swap(false) {
+				return
+			}
+		}
+	}()
+}
+
+// StartFullBodyIndexingAsync starts manual full-history session body indexing with pause support.
+func (m *Module) StartFullBodyIndexingAsync() {
+	if m.isDemo() {
+		m.toast(i18n.T("t_demo_mode_title"), i18n.T("t_sessions_body_index_demo_notice"), "info")
+		return
+	}
+	if m.store == nil {
+		return
+	}
+	if m.bodyIndexRunning.Load() {
+		if m.bodyIndexScope == "full" {
+			return
+		}
+		m.cancelBodyIndexCtx()
+		for i := 0; i < 40 && m.bodyIndexRunning.Load(); i++ {
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	if !m.bodyIndexRunning.CompareAndSwap(false, true) {
+		return
+	}
+	itemDelay := m.bodyIndexItemDelay
+	if itemDelay <= 0 {
+		itemDelay = 40 * time.Millisecond
+	}
+	batchPause := m.bodyIndexBatchPause
+	if batchPause <= 0 {
+		batchPause = 800 * time.Millisecond
+	}
+	ctx := m.resetBodyIndexCtx()
+	m.updateUI(func() {
+		m.bodyIndexScope = "full"
+		m.bodyIndexPaused = false
+	})
+	m.toast(i18n.T("t_sessions_body_index_started_title"), i18n.T("t_sessions_body_index_started_desc"), "info")
+	go func() {
+		defer func() {
+			m.bodyIndexRunning.Store(false)
+			m.updateUI(func() {
+				m.bodyIndexScope = ""
+			})
+		}()
+		indexed, failed := m.runBodyIndexPassWithOptions(ctx, itemDelay, batchPause, 0, 0)
+		var finalProg sessions.BodyIndexProgress
+		if m.store != nil {
+			finalProg, _ = m.store.BodyIndexStats()
+		}
+		canceled := ctx.Err() != nil
+		m.updateUI(func() {
+			m.bodyIndexStats = finalProg
+			if canceled {
+				m.bodyIndexPaused = true
+				m.toast(
+					i18n.T("t_sessions_body_index_paused_title"),
+					i18n.Tf("t_sessions_body_index_progress_desc", i18n.Args{"indexed": finalProg.Indexed, "total": finalProg.Total}),
+					"info",
+				)
+			} else if indexed > 0 || finalProg.Pending == 0 {
+				m.bodyIndexPaused = false
+				m.toast(
+					i18n.T("t_sessions_body_index_done_title"),
+					i18n.Tf("t_sessions_body_index_done_desc", i18n.Args{"indexed": finalProg.Indexed, "total": finalProg.Total, "failed": failed}),
+					"success",
+				)
+			}
+		})
+	}()
+}
+
+// PauseBodyIndexing immediately cancels the active body-indexing pass and flushes parsed items.
+func (m *Module) PauseBodyIndexing() {
+	if !m.bodyIndexRunning.Load() {
+		return
+	}
+	m.cancelBodyIndexCtx()
+	m.bodyIndexPaused = true
+}
+
+func (m *Module) resetBodyIndexCtx() context.Context {
+	m.bodyIndexCancelMu.Lock()
+	defer m.bodyIndexCancelMu.Unlock()
+	if m.bodyIndexCancel != nil {
+		m.bodyIndexCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.bodyIndexCancel = cancel
+	return ctx
+}
+
+func (m *Module) cancelBodyIndexCtx() {
+	m.bodyIndexCancelMu.Lock()
+	cancel := m.bodyIndexCancel
+	m.bodyIndexCancel = nil
+	m.bodyIndexCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (m *Module) runBodyIndexPassWithOptions(ctx context.Context, itemDelay, batchPause time.Duration, sinceUnixMs int64, maxItems int) (indexed int, failed int) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	const maxReadyBytes = 4 * 1024 * 1024
+	const maxReadyItems = 32
+	requireComplete := sinceUnixMs <= 0
+	extractBody := sessions.ExtractSessionBodyForIndex
+	if requireComplete {
+		extractBody = sessions.ExtractCompleteSessionBodyForIndex
+	}
+	failedKeys := make(map[string]bool)
+	attempted, lastPauseIndexed := 0, 0
+	flushProgress := func(st *sessions.Store) {
+		if prog, perr := st.BodyIndexStats(); perr == nil {
+			m.updateUI(func() {
+				m.bodyIndexStats = prog
+			})
+		}
+	}
+	for {
+		select {
+		case <-m.stopCh:
+			return indexed, failed
+		case <-ctx.Done():
+			return indexed, failed
+		default:
+		}
+		if maxItems > 0 && attempted >= maxItems {
+			return indexed, failed
+		}
+		st := m.store
+		if st == nil {
+			return indexed, failed
+		}
+		batchSize := 10
+		if maxItems > 0 && maxItems-attempted < batchSize {
+			batchSize = maxItems - attempted
+		}
+		batch, err := st.SessionsNeedingBodyIndexForMode(batchSize, sinceUnixMs, failedKeys, requireComplete)
+		if err != nil || len(batch) == 0 {
+			return indexed, failed
+		}
+		ready := make([]sessions.BodyIndexItem, 0, len(batch))
+		readyBytes := 0
+		flushReady := func() {
+			if len(ready) == 0 {
+				return
+			}
+			committed, berr := st.IndexSessionBodiesBatch(ready)
+			indexed += committed
+			if berr != nil || committed < len(ready) {
+				failed += len(ready) - committed
+				for _, item := range ready {
+					failedKeys[item.Meta.Key] = true
+				}
+			}
+			ready = nil
+			readyBytes = 0
+			flushProgress(st)
+		}
+		for _, meta := range batch {
+			select {
+			case <-m.stopCh:
+				flushReady()
+				return indexed, failed
+			case <-ctx.Done():
+				flushReady()
+				return indexed, failed
+			default:
+			}
+			if meta.SourceSize >= maxReadyBytes {
+				flushReady()
+			}
+			attempted++
+			outMeta, plainText, sampled, derr := extractBody(meta)
+			if derr != nil {
+				failedKeys[meta.Key] = true
+				failed++
+			} else {
+				if readyBytes+len(plainText) > maxReadyBytes || len(ready) >= maxReadyItems {
+					flushReady()
+				}
+				ready = append(ready, sessions.BodyIndexItem{
+					Meta:      outMeta,
+					PlainText: plainText,
+					Sampled:   sampled,
+				})
+				readyBytes += len(plainText)
+				if readyBytes >= maxReadyBytes || len(ready) >= maxReadyItems {
+					flushReady()
+				}
+			}
+			if itemDelay > 0 {
+				select {
+				case <-m.stopCh:
+					flushReady()
+					return indexed, failed
+				case <-ctx.Done():
+					flushReady()
+					return indexed, failed
+				case <-time.After(itemDelay):
+				}
+			}
+		}
+		flushReady()
+		if indexed-lastPauseIndexed >= 100 && batchPause > 0 {
+			lastPauseIndexed = indexed
+			select {
+			case <-m.stopCh:
+				return indexed, failed
+			case <-ctx.Done():
+				return indexed, failed
+			case <-time.After(batchPause):
+			}
+		}
+	}
+}
+
+// --- Local Annotations (Shared Host Store: Pin / Note / Tags) & Batch Cleanup ---
+
+func (m *Module) annotStore() *host.SessionAnnotationStore {
+	if m.host != nil {
+		return host.SharedAnnotationStore(m.host)
+	}
+	if m.annotFallback == nil {
+		m.annotFallback = host.NewSessionAnnotationStore(nil)
+	}
+	return m.annotFallback
+}
+
+// EnsureSessionAnnotationsLoaded lazily loads shared session_annotations.json from disk.
+func (m *Module) EnsureSessionAnnotationsLoaded() {
+	m.annotStore().EnsureLoaded()
+}
+
+func (m *Module) ensureSessionAnnotationsLoaded() {
+	m.EnsureSessionAnnotationsLoaded()
+}
+
+// FlushAnnotations synchronously flushes any pending shared session annotation writes to disk.
+func (m *Module) FlushAnnotations() error {
+	return m.annotStore().Flush()
+}
+
+func (m *Module) sessionAnnotationFor(key string) SessionAnnotation {
+	return m.annotStore().Get(key)
+}
+
+func (m *Module) isSessionPinned(key string) bool {
+	return m.annotStore().IsPinned(key)
+}
+
+func (m *Module) pinnedSessionCount() int {
+	return m.annotStore().PinnedCount()
+}
+
+// TogglePinSession pins or unpins a session by key and persists via the shared annotation store.
+func (m *Module) TogglePinSession(key string) {
+	if strings.TrimSpace(key) == "" {
+		return
+	}
+	pinned := m.annotStore().TogglePin(key)
+	if pinned {
+		m.toast(i18n.T("t_sessions_toast_pinned"), "", "success")
+	} else {
+		m.toast(i18n.T("t_sessions_toast_unpinned"), "", "info")
+	}
+}
+
+func (m *Module) openSessionNoteEditor(key string) {
+	if m.noteEditingKey == key {
+		m.noteEditingKey = ""
+		return
+	}
+	ann := m.sessionAnnotationFor(key)
+	m.noteEditingKey = key
+	m.noteDraft = ann.Note
+	m.tagsDraft = strings.Join(ann.Tags, ", ")
+}
+
+func (m *Module) commitSessionNoteEditor(key string) {
+	m.annotStore().SetNote(key, m.noteDraft, parseSessionTags(m.tagsDraft))
+	m.noteEditingKey = ""
+	m.toast(i18n.T("t_sessions_toast_note_saved"), "", "success")
+}
+
+func parseSessionTags(raw string) []string {
+	repl := strings.NewReplacer(";", ",", "|", ",", "\n", ",")
+	parts := strings.Split(repl.Replace(raw), ",")
+	out := make([]string, 0, len(parts))
+	seen := map[string]bool{}
+	for _, p := range parts {
+		t := strings.TrimSpace(p)
+		if t == "" {
+			continue
+		}
+		key := strings.ToLower(t)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, uikit.TruncateText(t, 24))
+		if len(out) >= 8 {
+			break
+		}
+	}
+	return out
+}
+
+func isDeletableSessionSource(meta sessions.SessionMeta) bool {
+	src := strings.TrimSpace(meta.SourcePath)
+	if src == "" {
+		return false
+	}
+	if strings.HasPrefix(src, "sqlite:") || strings.HasPrefix(src, "cursor-vscdb:") {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(meta.Format), "aider-md") {
+		return false
+	}
+	return true
+}
+
+func (m *Module) findOldDeletableSessions(days int) (candidates []sessions.SessionMeta, skipped int, totalBytes int64) {
+	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
+	for _, s := range m.allSessions {
+		ts := s.LastActiveAt
+		if ts <= 0 {
+			ts = s.CreatedAt
+		}
+		if ts <= 0 || ts >= cutoff {
+			continue
+		}
+		if m.isSessionPinned(s.Key) || !isDeletableSessionSource(s) {
+			skipped++
+			continue
+		}
+		candidates = append(candidates, s)
+		if s.SourceSize > 0 {
+			totalBytes += s.SourceSize
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].LastActiveAt < candidates[j].LastActiveAt
+	})
+	return candidates, skipped, totalBytes
+}
+
+func (m *Module) previewAndConfirmOldSessionCleanup(days int) {
+	if m.cleanupBusy {
+		return
+	}
+	candidates, skipped, totalBytes := m.findOldDeletableSessions(days)
+	if len(candidates) == 0 {
+		m.toast(
+			i18n.T("t_sessions_cleanup_none_title"),
+			i18n.Tf("t_sessions_cleanup_none_desc", i18n.Args{"days": days}),
+			"info",
+		)
+		return
+	}
+
+	details := make([]string, 0, 8)
+	if skipped > 0 {
+		details = append(details, i18n.Tf("t_sessions_cleanup_skipped_note", i18n.Args{"count": skipped}))
+	}
+	limit := len(candidates)
+	if limit > 6 {
+		limit = 6
+	}
+	for i := 0; i < limit; i++ {
+		s := candidates[i]
+		details = append(details, fmt.Sprintf("%s · %s (%s)",
+			firstNonEmpty(s.AgentName, s.AgentID),
+			uikit.TruncateText(firstNonEmpty(s.Title, s.SessionID), 42),
+			uikit.FormatBytes(s.SourceSize),
+		))
+	}
+	if len(candidates) > limit {
+		details = append(details, i18n.Tf("t_sessions_cleanup_more_items", i18n.Args{"count": len(candidates) - limit}))
+	}
+
+	candCopy := append([]sessions.SessionMeta(nil), candidates...)
+	m.confirm(host.ConfirmSpec{
+		Title: i18n.Tf("t_sessions_cleanup_confirm_title", i18n.Args{"days": days}),
+		Message: i18n.Tf("t_sessions_cleanup_confirm_msg", i18n.Args{
+			"count": len(candCopy),
+			"size":  uikit.FormatBytes(totalBytes),
+			"days":  days,
+		}),
+		Details:      strings.Join(details, "\n"),
+		ConfirmLabel: i18n.Tf("t_sessions_cleanup_confirm_ok", i18n.Args{"count": len(candCopy)}),
+		Danger:       true,
+		OnConfirm: func() {
+			m.executeOldSessionCleanupAsync(candCopy)
+		},
+	})
+}
+
+func (m *Module) executeOldSessionCleanupAsync(candidates []sessions.SessionMeta) {
+	if len(candidates) == 0 || m.cleanupBusy {
+		return
+	}
+	if m.isDemo() {
+		delKeys := make(map[string]bool, len(candidates))
+		for _, c := range candidates {
+			delKeys[c.Key] = true
+		}
+		next := make([]sessions.SessionMeta, 0, len(m.allSessions))
+		for _, s := range m.allSessions {
+			if !delKeys[s.Key] {
+				next = append(next, s)
+			}
+		}
+		m.allSessions = next
+		m.applySessionFilterLocked()
+		m.publishSessionsRefreshed(len(m.allSessions))
+		m.toast(
+			i18n.T("t_sessions_cleanup_done_title"),
+			i18n.Tf("t_sessions_cleanup_done_desc", i18n.Args{"deleted": len(candidates), "failed": 0}),
+			"success",
+		)
+		return
+	}
+
+	m.cleanupBusy = true
+	go func() {
+		deletedKeys := make(map[string]bool, len(candidates))
+		failed := 0
+		for _, meta := range candidates {
+			if err := sessions.DeleteSession(meta); err != nil {
+				failed++
+				continue
+			}
+			deletedKeys[meta.Key] = true
+		}
+		m.updateUI(func() {
+			m.cleanupBusy = false
+			if len(deletedKeys) > 0 {
+				if m.store != nil {
+					for k := range deletedKeys {
+						_ = m.store.DeleteIndexedSession(k)
+					}
+				}
+				next := make([]sessions.SessionMeta, 0, len(m.allSessions))
+				for _, s := range m.allSessions {
+					if !deletedKeys[s.Key] {
+						next = append(next, s)
+					}
+				}
+				m.allSessions = next
+				if deletedKeys[m.selectedSessionKey] {
+					m.selectedSessionKey = ""
+					m.sessionDetail = nil
+				}
+				m.applySessionFilterLocked()
+				m.publishSessionsRefreshed(len(m.allSessions))
+			}
+			kind := "success"
+			if failed > 0 && len(deletedKeys) > 0 {
+				kind = "warning"
+			} else if failed > 0 {
+				kind = "error"
+			}
+			m.toast(
+				i18n.T("t_sessions_cleanup_done_title"),
+				i18n.Tf("t_sessions_cleanup_done_desc", i18n.Args{"deleted": len(deletedKeys), "failed": failed}),
+				kind,
+			)
+		})
+	}()
+}
+
+// --- Handoff, Resume, Export & Delete ---
+
+// HandoffToChat navigates to ModuleChat with the given session detail.
+func (m *Module) HandoffToChat(detail *sessions.SessionDetail) {
+	if detail == nil || m.host == nil {
+		return
+	}
+	m.host.Navigate(host.ModuleChat, detail)
+}
+
+// ExtractRuleSkillToChat navigates to ModuleChat's Handoff tab preselected for Rule/Skill extraction.
+func (m *Module) ExtractRuleSkillToChat(detail *sessions.SessionDetail) {
+	if detail == nil || m.host == nil {
+		return
+	}
+	m.host.Navigate(host.ModuleChat, map[string]any{
+		"detail":      detail,
+		"initialKind": "rule",
+	})
+}
+
+func (m *Module) resumeSessionInTerminal(meta sessions.SessionMeta, forceExternal bool) {
+	targetEnv := m.envForSessionMeta(meta)
+	cmd := effectiveResumeCommand(meta, targetEnv)
+	if cmd == "" {
+		m.toast(i18n.T("t_sessions_toast_cannot_resume_title"), i18n.T("t_sessions_toast_cannot_resume_desc"), "warning")
+		return
+	}
+	if m.host == nil || m.host.Terminal() == nil {
+		m.toast(i18n.T("t_sessions_toast_resume_failed"), "", "error")
+		return
+	}
+	err := m.host.Terminal().Open(host.TerminalLaunchRequest{
+		Title:         firstNonEmpty(meta.Title, meta.AgentName+" · "+shortSessionIDTag(meta.SessionID)),
+		WorkDir:       meta.ProjectDir,
+		Command:       cmd,
+		Env:           targetEnv,
+		ForceExternal: forceExternal,
+		AgentID:       meta.AgentID,
+	})
+	if err != nil {
+		m.toast(i18n.T("t_sessions_toast_resume_failed"), i18n.FormatError(err), "error")
+		return
+	}
+	if forceExternal || !m.cfg().PreferEmbeddedTerminal() {
+		m.toast(i18n.T("t_sessions_toast_resumed_external"), cmd, "success")
+	} else {
+		m.toast(i18n.T("t_sessions_toast_resumed_embedded"), cmd, "success")
+	}
+}
+
+func (m *Module) exportSessionMarkdown(detail sessions.SessionDetail) {
+	md := sessions.ExportMarkdown(detail)
+	if m.isDemo() {
+		m.toast(i18n.T("t_sessions_toast_demo_mode"), i18n.Tn("t_sessions_toast_demo_exported_md", len(md), nil), "success")
+		return
+	}
+	dir, err := os.UserHomeDir()
+	if err != nil {
+		dir = appcfg.TempDir()
+	}
+	outName := fmt.Sprintf("session_%s_%s.md", detail.Meta.AgentID, uikit.TruncateText(detail.Meta.SessionID, 12))
+	outName = strings.NewReplacer("/", "_", `\`, "_", ":", "_", " ", "_").Replace(outName)
+	outPath := filepath.Join(dir, "Downloads", outName)
+	go func() {
+		_ = os.MkdirAll(filepath.Dir(outPath), 0o755)
+		werr := os.WriteFile(outPath, []byte(md), 0o644)
+		m.updateUI(func() {
+			if werr != nil {
+				m.toast(i18n.T("t_sessions_toast_export_failed"), i18n.FormatError(werr), "error")
+				return
+			}
+			m.toast(i18n.T("t_sessions_toast_exported_md"), outPath, "success")
+		})
+	}()
+}
+
+func (m *Module) exportSessionJSON(detail sessions.SessionDetail) {
+	raw, err := sessions.ExportJSON(detail)
+	if err != nil {
+		m.toast(i18n.T("t_sessions_toast_export_failed"), i18n.FormatError(err), "error")
+		return
+	}
+	if m.isDemo() {
+		m.toast(
+			i18n.T("t_sessions_toast_demo_mode"),
+			i18n.Tf("t_sessions_toast_demo_exported_json", i18n.Args{"bytes": len(raw)}),
+			"success",
+		)
+		return
+	}
+	dir, derr := os.UserHomeDir()
+	if derr != nil {
+		dir = appcfg.TempDir()
+	}
+	outName := fmt.Sprintf("session_%s_%s.json", detail.Meta.AgentID, uikit.TruncateText(detail.Meta.SessionID, 12))
+	outName = strings.NewReplacer("/", "_", `\`, "_", ":", "_", " ", "_").Replace(outName)
+	outPath := filepath.Join(dir, "Downloads", outName)
+	go func() {
+		_ = os.MkdirAll(filepath.Dir(outPath), 0o755)
+		werr := os.WriteFile(outPath, raw, 0o644)
+		m.updateUI(func() {
+			if werr != nil {
+				m.toast(i18n.T("t_sessions_toast_export_failed"), i18n.FormatError(werr), "error")
+				return
+			}
+			m.toast(i18n.T("t_sessions_toast_exported_json"), outPath, "success")
+		})
+	}()
+}
+
+func (m *Module) deleteSessionAsync(meta sessions.SessionMeta) {
+	if m.isDemo() {
+		next := make([]sessions.SessionMeta, 0, len(m.allSessions))
+		for _, s := range m.allSessions {
+			if s.Key != meta.Key {
+				next = append(next, s)
+			}
+		}
+		m.allSessions = next
+		m.applySessionFilterLocked()
+		m.sessionDetail = nil
+		m.selectedSessionKey = ""
+		m.publishSessionsRefreshed(len(m.allSessions))
+		m.toast(i18n.T("t_sessions_toast_demo_mode"), i18n.T("t_sessions_toast_demo_deleted"), "info")
+		return
+	}
+	opLabel := i18n.T("t_sessions_op_delete_session")
+	go func() {
+		err := sessions.DeleteSession(meta)
+		if err != nil {
+			err = filelock.WrapIfLocked(meta.SourcePath, opLabel, err)
+		}
+		m.updateUI(func() {
+			if err != nil {
+				m.handlePossibleFileLockError(err, meta.SourcePath, opLabel, func() error {
+					return sessions.DeleteSession(meta)
+				})
+				return
+			}
+			if m.store != nil {
+				_ = m.store.DeleteIndexedSession(meta.Key)
+			}
+			next := make([]sessions.SessionMeta, 0, len(m.allSessions))
+			for _, s := range m.allSessions {
+				if s.Key != meta.Key {
+					next = append(next, s)
+				}
+			}
+			m.allSessions = next
+			m.applySessionFilterLocked()
+			if m.selectedSessionKey == meta.Key {
+				m.selectedSessionKey = ""
+				m.sessionDetail = nil
+			}
+			m.publishSessionsRefreshed(len(m.allSessions))
+			m.toast(i18n.T("t_sessions_toast_deleted"), filepath.Base(meta.SourcePath), "success")
+		})
+	}()
+}
+
+// --- Pure helper utilities ---
+
+func matchesEnvFilter(envID, filter string) bool {
+	f := strings.ToLower(strings.TrimSpace(filter))
+	if f == "" || f == "all" {
+		return true
+	}
+	id := strings.ToLower(strings.TrimSpace(envID))
+	switch f {
+	case "windows":
+		return id == "windows" || (!strings.HasPrefix(id, "wsl:") && !strings.HasPrefix(id, "ssh:"))
+	case "wsl":
+		return strings.HasPrefix(id, "wsl:")
+	case "ssh":
+		return strings.HasPrefix(id, "ssh:")
+	default:
+		return id == f
+	}
+}
+
+func isWSLEnvID(envID string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(envID)), "wsl:")
+}
+
+func matchesSessionAgentFilter(agentID, filter string) bool {
+	f := strings.ToLower(strings.TrimSpace(filter))
+	if f == "" || f == "all" {
+		return true
+	}
+	id := strings.ToLower(strings.TrimSpace(agentID))
+	if id == f {
+		return true
+	}
+	if (f == "grokbuild" && id == "grok") || (f == "grok" && id == "grokbuild") {
+		return true
+	}
+	return false
+}
+
+func filterValue(v string) string {
+	if v == "" || v == "all" {
+		return ""
+	}
+	return v
+}
+
+func equalPath(a, b string) bool {
+	sa := strings.TrimSpace(a)
+	sb := strings.TrimSpace(b)
+	if sa == "" || sb == "" {
+		return sa == sb
+	}
+	if dA, uA, okA := envscan.ToWSLUnixPath(sa); okA {
+		dB, uB, okB := envscan.ToWSLUnixPath(sb)
+		if !okB {
+			return false
+		}
+		return strings.EqualFold(dA, dB) && path.Clean(uA) == path.Clean(uB)
+	}
+	if _, _, okB := envscan.ToWSLUnixPath(sb); okB {
+		return false
+	}
+	ca := strings.TrimRight(filepath.ToSlash(filepath.Clean(sa)), "/")
+	cb := strings.TrimRight(filepath.ToSlash(filepath.Clean(sb)), "/")
+	return strings.EqualFold(ca, cb)
+}
+
+func shortEnvChipLabel(env envscan.Environment) string {
+	switch env.Kind {
+	case envscan.KindWindows:
+		if env.OSVersion != "" {
+			return "Windows " + strings.Fields(env.OSVersion)[0]
+		}
+		return "Windows"
+	case envscan.KindWSL:
+		name := strings.TrimSpace(env.Distro)
+		if name != "" {
+			if env.OSVersion != "" && !strings.Contains(strings.ToLower(name), strings.ToLower(env.OSVersion)) {
+				name += " " + env.OSVersion
+			}
+			return "WSL · " + name
+		}
+		return firstNonEmpty(env.Label, "WSL")
+	case envscan.KindSSH:
+		if strings.TrimSpace(env.SSHHost) != "" {
+			return "SSH · " + env.SSHHost
+		}
+		return firstNonEmpty(env.Label, "SSH")
+	default:
+		return firstNonEmpty(env.Label, env.ID)
+	}
+}
+
+func shortSessionEnvBadge(envID, envLabel string) (label string, isWSL bool) {
+	if isWSLEnvID(envID) {
+		lbl := strings.TrimSpace(envLabel)
+		lbl = strings.TrimSuffix(lbl, " (demo)")
+		if lbl == "" {
+			parts := strings.Split(envID, ":")
+			if len(parts) >= 2 && parts[1] != "" {
+				lbl = "WSL · " + parts[1]
+			} else {
+				lbl = "WSL"
+			}
+		}
+		return lbl, true
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(envID)), "ssh:") {
+		return firstNonEmpty(envLabel, "SSH"), true
+	}
+	lowerLbl := strings.ToLower(envLabel)
+	if strings.Contains(lowerLbl, "11") {
+		return "Win 11", false
+	}
+	if strings.Contains(lowerLbl, "10") {
+		return "Win 10", false
+	}
+	return "Win", false
+}
+
+func shortAgentName(id string) string {
+	switch strings.ToLower(strings.TrimSpace(id)) {
+	case "claude":
+		return "Claude"
+	case "claude_desktop":
+		return "Claude Desk"
+	case "codex":
+		return "Codex"
+	case "gemini":
+		return "Gemini"
+	case "grokbuild", "grok":
+		return "Grok"
+	case "opencode":
+		return "OpenCode"
+	case "cursor":
+		return "Cursor"
+	case "kiro":
+		return "Kiro"
+	case "antigravity":
+		return "Antigravity"
+	case "copilot":
+		return "Copilot"
+	case "vscode_copilot":
+		return "VS Code"
+	case "cline":
+		return "Cline"
+	case "roo":
+		return "Roo"
+	case "windsurf":
+		return "Windsurf"
+	case "aider":
+		return "Aider"
+	case "goose":
+		return "Goose"
+	default:
+		return id
+	}
+}
+
+func matchesSessionMessageQuery(msg sessions.SessionMessage, lowerQuery string) bool {
+	if lowerQuery == "" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(msg.PlainText), lowerQuery) {
+		return true
+	}
+	if msg.Meta != nil && strings.Contains(strings.ToLower(msg.Meta.Model), lowerQuery) {
+		return true
+	}
+	for _, blk := range msg.Blocks {
+		if strings.Contains(strings.ToLower(blk.Text), lowerQuery) ||
+			strings.Contains(strings.ToLower(blk.Title), lowerQuery) ||
+			strings.Contains(strings.ToLower(blk.ToolName), lowerQuery) ||
+			strings.Contains(strings.ToLower(blk.Detail), lowerQuery) ||
+			strings.Contains(strings.ToLower(blk.InputPreview), lowerQuery) ||
+			strings.Contains(strings.ToLower(blk.OutputPreview), lowerQuery) {
+			return true
+		}
+		if blk.Diff != nil &&
+			(strings.Contains(strings.ToLower(blk.Diff.FilePath), lowerQuery) ||
+				strings.Contains(strings.ToLower(blk.Diff.Preview), lowerQuery)) {
+			return true
+		}
+	}
+	return false
+}
+
+func effectiveResumeCommand(meta sessions.SessionMeta, env envscan.Environment) string {
+	if safe := strings.TrimSpace(sessions.BuildSafeResumeCommand(env, meta)); safe != "" {
+		return safe
+	}
+	if cmd := strings.TrimSpace(meta.ResumeCommand); cmd != "" {
+		return cmd
+	}
+	sid := sessions.SanitizeShellToken(meta.SessionID)
+	if sid == "" {
+		return ""
+	}
+	specID := meta.AgentID
+	if specID == "grok" {
+		specID = "grokbuild"
+	}
+	if spec, ok := registry.FindSpec(specID); ok && strings.TrimSpace(spec.ResumeTemplate) != "" {
+		quoted := sessions.QuoteShellArg(env, sid)
+		cmd := strings.ReplaceAll(spec.ResumeTemplate, "{{session_id}}", quoted)
+		cmd = strings.ReplaceAll(cmd, "{{id}}", quoted)
+		return cmd
+	}
+	return ""
+}
+
+// --- Localized Demo Dataset ---
+
+func buildDemoSessions() ([]sessions.SessionMeta, map[string]sessions.SessionDetail) {
+	nowMs := time.Now().UnixMilli()
+	s1 := sessions.SessionMeta{
+		Key:               "windows:claude:demo-s1",
+		AgentID:           "claude",
+		AgentName:         "Claude Code",
+		EnvID:             "windows",
+		EnvLabel:          "Windows 11 (24H2)",
+		SessionID:         "7f8e9a12-4c3b-4d21-9012-abcdef012345",
+		Title:             i18n.T("t_demo_session_s1_title"),
+		Summary:           i18n.T("t_demo_session_s1_summary"),
+		ProjectDir:        `D:\code\ssx\agent_deck`,
+		Model:             "claude-sonnet-4-5-20250929",
+		CreatedAt:         nowMs - 3600*1000*2,
+		LastActiveAt:      nowMs - 300*1000,
+		MessageCount:      4,
+		TotalInputTokens:  18420,
+		TotalOutputTokens: 3910,
+		SourcePath:        `C:\Users\demo\.claude\projects\d-code-ssx-agent-deck\7f8e9a12.jsonl`,
+		ResumeCommand:     "claude --resume 7f8e9a12-4c3b-4d21-9012-abcdef012345",
+		Format:            "jsonl",
+	}
+	s2 := sessions.SessionMeta{
+		Key:               "windows:codex:demo-s2",
+		AgentID:           "codex",
+		AgentName:         "Codex CLI",
+		EnvID:             "windows",
+		EnvLabel:          "Windows 11 (24H2)",
+		SessionID:         "0195b8f0-1122-7abc-9900-112233445566",
+		Title:             i18n.T("t_demo_session_s2_title"),
+		Summary:           i18n.T("t_demo_session_s2_summary"),
+		ProjectDir:        `D:\code\ssx\agent_deck`,
+		Model:             "gpt-5.4",
+		CreatedAt:         nowMs - 3600*1000*5,
+		LastActiveAt:      nowMs - 1800*1000,
+		MessageCount:      3,
+		TotalInputTokens:  12340,
+		TotalOutputTokens: 2180,
+		SourcePath:        `C:\Users\demo\.codex\sessions\2026\12\03\rollout-0195b8f0.jsonl`,
+		ResumeCommand:     "codex resume 0195b8f0-1122-7abc-9900-112233445566",
+		Format:            "jsonl",
+	}
+	s3 := sessions.SessionMeta{
+		Key:               "wsl:ubuntu-24.04:demo:claude:demo-s3",
+		AgentID:           "claude",
+		AgentName:         "Claude Code",
+		EnvID:             "wsl:ubuntu-24.04:demo",
+		EnvLabel:          "WSL · Ubuntu 24.04 (demo)",
+		SessionID:         "wsl-9921-abcd",
+		Title:             i18n.T("t_demo_session_s3_title"),
+		Summary:           i18n.T("t_demo_session_s3_summary"),
+		ProjectDir:        "/home/demo/projects/relay",
+		Model:             "claude-opus-4-1",
+		CreatedAt:         nowMs - 3600*1000*14,
+		LastActiveAt:      nowMs - 3600*1000*4,
+		MessageCount:      2,
+		TotalInputTokens:  9200,
+		TotalOutputTokens: 1640,
+		SourcePath:        `\\wsl.localhost\Ubuntu-24.04\home\demo\.claude\projects\-home-demo-projects-relay\wsl-9921-abcd.jsonl`,
+		ResumeCommand:     "claude --resume wsl-9921-abcd",
+		Format:            "jsonl",
+	}
+	s5 := sessions.SessionMeta{
+		Key:               "wsl:debian:demo:codex:demo-s5",
+		AgentID:           "codex",
+		AgentName:         "Codex CLI",
+		EnvID:             "wsl:debian:demo",
+		EnvLabel:          "WSL · Debian 12 (demo)",
+		SessionID:         "deb-20261203-09",
+		Title:             i18n.T("t_demo_session_s5_title"),
+		Summary:           i18n.T("t_demo_session_s5_summary"),
+		ProjectDir:        "/home/demo/srv/gateway",
+		Model:             "gpt-5.4",
+		CreatedAt:         nowMs - 3600*1000*18,
+		LastActiveAt:      nowMs - 3600*1000*6,
+		MessageCount:      2,
+		TotalInputTokens:  8120,
+		TotalOutputTokens: 1510,
+		SourcePath:        `\\wsl.localhost\Debian\home\demo\.codex\sessions\2026\12\03\rollout-deb-09.jsonl`,
+		ResumeCommand:     "codex resume deb-20261203-09",
+		Format:            "jsonl",
+	}
+	s4 := sessions.SessionMeta{
+		Key:               "windows:gemini:demo-s4",
+		AgentID:           "gemini",
+		AgentName:         "Gemini CLI",
+		EnvID:             "windows",
+		EnvLabel:          "Windows 11 (24H2)",
+		SessionID:         "gem-20261203-01",
+		Title:             i18n.T("t_demo_session_s4_title"),
+		Summary:           i18n.T("t_demo_session_s4_summary"),
+		ProjectDir:        `D:\code\ssx\llysc`,
+		Model:             "gemini-2.5-pro",
+		CreatedAt:         nowMs - 3600*1000*26,
+		LastActiveAt:      nowMs - 3600*1000*8,
+		MessageCount:      2,
+		TotalInputTokens:  7610,
+		TotalOutputTokens: 1420,
+		SourcePath:        `C:\Users\demo\.gemini\tmp\llysc\chats\session-gem-01.jsonl`,
+		ResumeCommand:     "gemini --resume gem-20261203-01",
+		Format:            "jsonl",
+	}
+
+	s1m1 := i18n.T("t_demo_session_s1_m1")
+	s1m3 := i18n.T("t_demo_session_s1_m3")
+	details := map[string]sessions.SessionDetail{
+		s1.Key: {
+			Meta: s1,
+			Turns: []sessions.TurnAnchor{
+				{TurnID: "t1", MessageIndex: 0, Title: i18n.T("t_demo_session_s1_t1"), Timestamp: s1.CreatedAt},
+				{TurnID: "t2", MessageIndex: 2, Title: i18n.T("t_demo_session_s1_t2"), Timestamp: s1.LastActiveAt - 600*1000},
+			},
+			Messages: []sessions.SessionMessage{
+				{
+					ID: "m1", TurnID: "t1", Role: "user", Timestamp: s1.CreatedAt,
+					PlainText: s1m1,
+					Blocks:    []sessions.SessionBlock{{Type: sessions.BlockText, Text: s1m1}},
+				},
+				{
+					ID: "m2", TurnID: "t1", Role: "assistant", Timestamp: s1.CreatedAt + 12000,
+					Meta: &sessions.MessageMeta{Model: "claude-sonnet-4-5-20250929", InputTokens: 9120, OutputTokens: 1890, CacheReadTokens: 6400, StopReason: "end_turn"},
+					Blocks: []sessions.SessionBlock{
+						{
+							Type:    sessions.BlockThinking,
+							Summary: i18n.T("t_demo_session_s1_thinking_summary"),
+							Text:    i18n.T("t_demo_session_s1_thinking_text"),
+						},
+						{
+							Type:         sessions.BlockToolCall,
+							CallID:       "call_edit_01",
+							ToolName:     "Edit",
+							ToolKind:     sessions.ToolEdit,
+							Title:        "internal/gateway/translate_anthropic_responses.go",
+							Detail:       i18n.T("t_demo_session_s1_tool1_detail"),
+							InputPreview: "AnthropicToOpenAIResponsesReq / StreamOpenAIResponsesToAnthropic",
+							Status:       "ok",
+							Diff:         &sessions.DiffSummary{FilePath: "internal/gateway/translate_anthropic_responses.go", Added: 148, Removed: 12},
+						},
+						{
+							Type: sessions.BlockText,
+							Text: i18n.T("t_demo_session_s1_m2_text"),
+						},
+					},
+				},
+				{
+					ID: "m3", TurnID: "t2", Role: "user", Timestamp: s1.LastActiveAt - 600*1000,
+					PlainText: s1m3,
+					Blocks:    []sessions.SessionBlock{{Type: sessions.BlockText, Text: s1m3}},
+				},
+				{
+					ID: "m4", TurnID: "t2", Role: "assistant", Timestamp: s1.LastActiveAt,
+					Meta: &sessions.MessageMeta{Model: "claude-sonnet-4-5-20250929", InputTokens: 9300, OutputTokens: 2020, StopReason: "end_turn"},
+					Blocks: []sessions.SessionBlock{
+						{
+							Type:          sessions.BlockToolCall,
+							CallID:        "call_shell_02",
+							ToolName:      "Bash",
+							ToolKind:      sessions.ToolShell,
+							Title:         "go test -v -count=1 ./internal/gateway",
+							OutputPreview: "PASS\nok\tagent_deck/internal/gateway\t0.058s (8/8 passed)",
+							Status:        "ok",
+							DurationMs:    58,
+						},
+						{
+							Type: sessions.BlockText,
+							Text: i18n.T("t_demo_session_s1_m4_text"),
+						},
+					},
+				},
+			},
+		},
+		s2.Key: {
+			Meta: s2,
+			Turns: []sessions.TurnAnchor{
+				{TurnID: "t1", MessageIndex: 0, Title: i18n.T("t_demo_session_s2_t1"), Timestamp: s2.CreatedAt},
+			},
+			Messages: []sessions.SessionMessage{
+				{
+					ID: "c1", TurnID: "t1", Role: "user", Timestamp: s2.CreatedAt,
+					Blocks: []sessions.SessionBlock{{Type: sessions.BlockText, Text: i18n.T("t_demo_session_s2_c1")}},
+				},
+				{
+					ID: "c2", TurnID: "t1", Role: "assistant", Timestamp: s2.LastActiveAt,
+					Meta: &sessions.MessageMeta{Model: "gpt-5.4", InputTokens: 12340, OutputTokens: 2180, ReasoningTokens: 540},
+					Blocks: []sessions.SessionBlock{
+						{
+							Type:    sessions.BlockThinking,
+							Summary: i18n.T("t_demo_session_s2_thinking_summary"),
+							Text:    i18n.T("t_demo_session_s2_thinking_text"),
+						},
+						{
+							Type:     sessions.BlockToolCall,
+							CallID:   "fc_patch_01",
+							ToolName: "apply_patch",
+							ToolKind: sessions.ToolEdit,
+							Title:    "internal/filelock/filelock_windows.go",
+							Status:   "ok",
+							Diff:     &sessions.DiffSummary{FilePath: "internal/filelock/filelock_windows.go", Added: 215, Removed: 0},
+						},
+						{
+							Type: sessions.BlockText,
+							Text: i18n.T("t_demo_session_s2_c2_text"),
+						},
+					},
+				},
+			},
+		},
+		s3.Key: {
+			Meta:  s3,
+			Turns: []sessions.TurnAnchor{{TurnID: "t1", MessageIndex: 0, Title: i18n.T("t_demo_session_s3_t1"), Timestamp: s3.CreatedAt}},
+			Messages: []sessions.SessionMessage{
+				{ID: "w1", TurnID: "t1", Role: "user", Timestamp: s3.CreatedAt, Blocks: []sessions.SessionBlock{{Type: sessions.BlockText, Text: i18n.T("t_demo_session_s3_w1")}}},
+				{ID: "w2", TurnID: "t1", Role: "assistant", Timestamp: s3.LastActiveAt, Meta: &sessions.MessageMeta{Model: "claude-opus-4-1", InputTokens: 9200, OutputTokens: 1640}, Blocks: []sessions.SessionBlock{{Type: sessions.BlockText, Text: i18n.T("t_demo_session_s3_w2")}}},
+			},
+		},
+		s4.Key: {
+			Meta:  s4,
+			Turns: []sessions.TurnAnchor{{TurnID: "t1", MessageIndex: 0, Title: i18n.T("t_demo_session_s4_t1"), Timestamp: s4.CreatedAt}},
+			Messages: []sessions.SessionMessage{
+				{ID: "g1", TurnID: "t1", Role: "user", Timestamp: s4.CreatedAt, Blocks: []sessions.SessionBlock{{Type: sessions.BlockText, Text: i18n.T("t_demo_session_s4_g1")}}},
+				{ID: "g2", TurnID: "t1", Role: "assistant", Timestamp: s4.LastActiveAt, Meta: &sessions.MessageMeta{Model: "gemini-2.5-pro", InputTokens: 7610, OutputTokens: 1420}, Blocks: []sessions.SessionBlock{{Type: sessions.BlockText, Text: i18n.T("t_demo_session_s4_g2")}}},
+			},
+		},
+		s5.Key: {
+			Meta:  s5,
+			Turns: []sessions.TurnAnchor{{TurnID: "t1", MessageIndex: 0, Title: i18n.T("t_demo_session_s5_t1"), Timestamp: s5.CreatedAt}},
+			Messages: []sessions.SessionMessage{
+				{ID: "d1", TurnID: "t1", Role: "user", Timestamp: s5.CreatedAt, Blocks: []sessions.SessionBlock{{Type: sessions.BlockText, Text: i18n.T("t_demo_session_s5_d1")}}},
+				{ID: "d2", TurnID: "t1", Role: "assistant", Timestamp: s5.LastActiveAt, Meta: &sessions.MessageMeta{Model: "gpt-5.4", InputTokens: 8120, OutputTokens: 1510}, Blocks: []sessions.SessionBlock{{Type: sessions.BlockText, Text: i18n.T("t_demo_session_s5_d2")}}},
+			},
+		},
+	}
+
+	return []sessions.SessionMeta{s1, s2, s3, s5, s4}, details
+}

@@ -1,0 +1,546 @@
+package main
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"unicode"
+
+	"agent_deck/internal/kit/i18n"
+)
+
+const modulePrefix = "agent_deck/internal/"
+
+type archLayer int
+
+const (
+	layerUnknown archLayer = iota
+	layerKit               // L0 internal/kit/*
+	layerCore              // L1 internal/core/*
+	layerDrivers           // L2 internal/drivers/*
+	layerModules           // L3 internal/modules/<domain>/...
+	layerShell             // L4 internal/shell
+)
+
+func classifyImportLayer(impPath string) (archLayer, string) {
+	if !strings.HasPrefix(impPath, modulePrefix) {
+		return layerUnknown, ""
+	}
+	rel := strings.TrimPrefix(impPath, modulePrefix)
+	parts := strings.Split(rel, "/")
+	if len(parts) == 0 {
+		return layerUnknown, ""
+	}
+	switch parts[0] {
+	case "kit":
+		return layerKit, ""
+	case "core":
+		return layerCore, ""
+	case "drivers":
+		return layerDrivers, ""
+	case "modules":
+		if len(parts) >= 2 {
+			return layerModules, parts[1]
+		}
+		return layerModules, ""
+	case "shell":
+		return layerShell, ""
+	default:
+		return layerUnknown, parts[0]
+	}
+}
+
+func walkInternalGoFiles(t *testing.T, includeTests bool, fn func(relPath, pkgImport string, file *ast.File, fset *token.FileSet)) {
+	t.Helper()
+	fset := token.NewFileSet()
+	err := filepath.WalkDir("internal", func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(name, ".go") {
+			return nil
+		}
+		if !includeTests && strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		parsed, perr := parser.ParseFile(fset, path, nil, 0)
+		if perr != nil {
+			t.Errorf("parse %s: %v", path, perr)
+			return nil
+		}
+		rel := filepath.ToSlash(path)
+		pkgRel := strings.TrimPrefix(filepath.ToSlash(filepath.Dir(path)), "internal/")
+		fn(rel, modulePrefix+pkgRel, parsed, fset)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk internal: %v", err)
+	}
+}
+
+// TestArchGuardFourLayerDAGAndZeroHorizontalModules 强制守卫四层单向依赖（ADP/SDP）与同层 modules/* 零互引。
+func TestArchGuardFourLayerDAGAndZeroHorizontalModules(t *testing.T) {
+	var violations []string
+	walkInternalGoFiles(t, true, func(relPath, pkgImport string, file *ast.File, _ *token.FileSet) {
+		srcLayer, srcDomain := classifyImportLayer(pkgImport)
+		if srcLayer == layerUnknown {
+			violations = append(violations, relPath+": package outside L0-L4 concentric layers ("+pkgImport+")")
+			return
+		}
+		for _, imp := range file.Imports {
+			dst, err := strconv.Unquote(imp.Path.Value)
+			if err != nil || !strings.HasPrefix(dst, modulePrefix) {
+				continue
+			}
+			dstLayer, dstDomain := classifyImportLayer(dst)
+			if dstLayer == layerUnknown {
+				violations = append(violations, relPath+": imports non-layered internal package "+dst)
+				continue
+			}
+			// 禁止下层反向引用上层
+			if dstLayer > srcLayer {
+				violations = append(violations, relPath+": upward layer violation ("+pkgImport+" -> "+dst+")")
+			}
+			// 禁止同层 modules/<A> 引用 modules/<B>
+			if srcLayer == layerModules && dstLayer == layerModules && srcDomain != dstDomain {
+				violations = append(violations, relPath+": horizontal module violation (modules/"+srcDomain+" -> modules/"+dstDomain+")")
+			}
+			// 禁止极薄 shell 耦合具体业务模块或驱动
+			if srcLayer == layerShell && (dstLayer == layerModules || dstLayer == layerDrivers) {
+				violations = append(violations, relPath+": shell must not import modules/drivers ("+dst+")")
+			}
+		}
+	})
+	if len(violations) > 0 {
+		t.Fatalf("architecture layer/isolation violations (%d):\n%s", len(violations), strings.Join(violations, "\n"))
+	}
+}
+
+// TestArchGuardPureDomainLogicZeroUIDeps 守卫每个业务域的纯逻辑核心包（modules/<domain> 非 ui 子包）绝不依赖 UI 框架或宿主。
+func TestArchGuardPureDomainLogicZeroUIDeps(t *testing.T) {
+	forbidden := []string{
+		"github.com/egoist/mygo",
+		"agent_deck/internal/core/uikit",
+		"agent_deck/internal/core/host",
+		"agent_deck/internal/shell",
+	}
+	var violations []string
+	walkInternalGoFiles(t, false, func(relPath, pkgImport string, file *ast.File, _ *token.FileSet) {
+		layer, _ := classifyImportLayer(pkgImport)
+		if layer != layerModules {
+			return
+		}
+		if strings.HasSuffix(pkgImport, "/ui") || strings.Contains(pkgImport, "/ui/") {
+			return
+		}
+		for _, imp := range file.Imports {
+			dst, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				continue
+			}
+			for _, bad := range forbidden {
+				if dst == bad || strings.HasPrefix(dst, bad+"/") {
+					violations = append(violations, relPath+": pure logic package imports UI dependency "+dst)
+				}
+			}
+		}
+	})
+	if len(violations) > 0 {
+		t.Fatalf("pure domain logic UI-leak violations (%d):\n%s", len(violations), strings.Join(violations, "\n"))
+	}
+}
+
+// TestArchGuardZeroWorkbenchRemnantsAndThinShell 守卫旧 workbench 上帝包已彻底清除，且新 shell 保持极薄（< 2,500 代码行）。
+func TestArchGuardZeroWorkbenchRemnantsAndThinShell(t *testing.T) {
+	if _, err := os.Stat(filepath.Join("internal", "workbench")); !os.IsNotExist(err) {
+		t.Fatalf("legacy god package internal/workbench must not exist")
+	}
+	entries, err := os.ReadDir(filepath.Join("internal", "shell"))
+	if err != nil {
+		t.Fatalf("read internal/shell: %v", err)
+	}
+	codeLines := 0
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		raw, rerr := os.ReadFile(filepath.Join("internal", "shell", name))
+		if rerr != nil {
+			t.Fatalf("read shell/%s: %v", name, rerr)
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			tr := strings.TrimSpace(line)
+			if tr == "" || strings.HasPrefix(tr, "//") {
+				continue
+			}
+			codeLines++
+		}
+	}
+	if codeLines >= 2500 {
+		t.Fatalf("internal/shell exceeded ultra-thin LOC budget: %d >= 2500", codeLines)
+	}
+}
+
+// TestArchGuardZeroTemporalPatchNames 守卫全仓杜绝 p0_* / fix* / audit* / recheck* 时间补丁式文件名，以及目录/文件名下划线规范。
+func TestArchGuardZeroTemporalPatchNames(t *testing.T) {
+	temporalRe := regexp.MustCompile(`^(p\d+_|fix\d+_|recheck\d+_|audit\d*_)`)
+	var violations []string
+	err := filepath.WalkDir("internal", func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		name := d.Name()
+		rel := filepath.ToSlash(path)
+		if d.IsDir() {
+			if strings.Contains(name, "-") && !strings.Contains(rel, "i18n/catalogs") && !strings.Contains(rel, "mygo_overrides") {
+				violations = append(violations, rel+": directory name contains hyphen '-' (use underscore '_')")
+			}
+			return nil
+		}
+		if !strings.HasSuffix(name, ".go") {
+			return nil
+		}
+		if temporalRe.MatchString(name) {
+			violations = append(violations, rel+": temporal/patch-named file violates Clean Slate discipline")
+		}
+		if strings.Contains(name, "-") {
+			violations = append(violations, rel+": Go filename contains hyphen '-' (use underscore '_')")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk internal: %v", err)
+	}
+	if len(violations) > 0 {
+		t.Fatalf("naming discipline violations (%d):\n%s", len(violations), strings.Join(violations, "\n"))
+	}
+}
+
+// TestArchGuardZeroHardcodedCJKInAllUI 全 UI 视图层（shell + core/uikit + core/host + 全部 modules/*/ui）零裸中文 Go AST 守卫。
+func TestArchGuardZeroHardcodedCJKInAllUI(t *testing.T) {
+	allowedFiles := map[string]bool{
+		"internal/core/uikit/theme.go": true, // DirectWrite 字体族名（如 源泉圓體月 / 霞鹜文楷）
+	}
+	var violations []string
+	walkInternalGoFiles(t, false, func(relPath, pkgImport string, file *ast.File, fset *token.FileSet) {
+		isUI := strings.HasPrefix(relPath, "internal/shell/") ||
+			strings.HasPrefix(relPath, "internal/core/uikit/") ||
+			strings.HasPrefix(relPath, "internal/core/host/") ||
+			(strings.HasPrefix(relPath, "internal/modules/") && strings.Contains(relPath, "/ui/"))
+		if !isUI || allowedFiles[relPath] {
+			return
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			val, uerr := strconv.Unquote(lit.Value)
+			if uerr != nil {
+				return true
+			}
+			for _, r := range val {
+				if unicode.Is(unicode.Han, r) {
+					pos := fset.Position(lit.Pos())
+					violations = append(violations, pos.String()+": "+val)
+					break
+				}
+			}
+			return true
+		})
+	})
+	if len(violations) > 0 {
+		limit := len(violations)
+		if limit > 30 {
+			limit = 30
+		}
+		t.Fatalf("found %d hardcoded CJK string literals across UI packages (first %d):\n%s",
+			len(violations), limit, strings.Join(violations[:limit], "\n"))
+	}
+}
+
+// TestArchGuardAllStaticI18nKeysAndPlaceholders 守卫全仓生产代码引用的静态 t_* 词条键全部存在于内置词条表，
+// 且严格对齐运行时语义：仅 i18n.Tn 允许按 _other 复数族解析，其余全部调用与静态键均要求精确键命中，
+// 并校验 i18n.T / i18n.Tf / i18n.Tn 与模板中单花括号占位符的一致性。
+func TestArchGuardAllStaticI18nKeysAndPlaceholders(t *testing.T) {
+	zh := i18n.BundleFor("zh-Hans")
+	en := i18n.BundleFor("en")
+
+	var violations []string
+	walkInternalGoFiles(t, false, func(relPath, _ string, file *ast.File, fset *token.FileSet) {
+		if strings.HasPrefix(relPath, "internal/kit/i18n/") {
+			return
+		}
+		violations = append(violations, auditStaticI18nFile(file, fset, zh, en)...)
+	})
+
+	if len(violations) > 0 {
+		limit := len(violations)
+		if limit > 40 {
+			limit = 40
+		}
+		t.Fatalf("found %d i18n key/placeholder violations (first %d):\n%s",
+			len(violations), limit, strings.Join(violations[:limit], "\n"))
+	}
+}
+
+func auditStaticI18nFile(file *ast.File, fset *token.FileSet, zh, en *i18n.Bundle) []string {
+	staticKeyRe := regexp.MustCompile(`^t_[a-z0-9_]+$`)
+	doubleBraceRe := regexp.MustCompile(`\{\{[^{}]*\}\}`)
+	singlePhRe := regexp.MustCompile(`\{([a-zA-Z0-9_]+)\}`)
+
+	extractPlaceholders := func(tmpl string) []string {
+		cleaned := doubleBraceRe.ReplaceAllString(tmpl, "")
+		matches := singlePhRe.FindAllStringSubmatch(cleaned, -1)
+		if len(matches) == 0 {
+			return nil
+		}
+		seen := make(map[string]bool, len(matches))
+		var out []string
+		for _, m := range matches {
+			if !seen[m[1]] {
+				seen[m[1]] = true
+				out = append(out, m[1])
+			}
+		}
+		return out
+	}
+
+	lookupExact := func(key string) (string, bool) {
+		v, zhOK := zh.Raw(key)
+		if !zhOK {
+			return "", false
+		}
+		if _, enOK := en.Raw(key); !enOK {
+			return "", false
+		}
+		return v, true
+	}
+
+	// 严格对齐 Bundle.Tn 的运行时解析：优先 key_other（CLDR 复数族必填兜底），其次回退精确键。
+	lookupPlural := func(key string) (string, bool) {
+		if v, zhOK := zh.Raw(key + "_other"); zhOK {
+			if _, enOK := en.Raw(key + "_other"); enOK {
+				return v, true
+			}
+			return "", false
+		}
+		return lookupExact(key)
+	}
+
+	var violations []string
+	// 带显式 fallback 的 i18n.Lookup / Lookupf 首参允许不存在
+	optionalLookupLits := map[*ast.BasicLit]bool{}
+	// 仅 i18n.Tn 的首参字面量允许命中 _other 复数族
+	tnKeyLits := map[*ast.BasicLit]bool{}
+	// 已在调用级报错的字面量，避免全文件字面量扫描重复报告
+	reportedLits := map[*ast.BasicLit]bool{}
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		pkgIdent, ok := sel.X.(*ast.Ident)
+		if !ok || pkgIdent.Name != "i18n" {
+			return true
+		}
+		fnName := sel.Sel.Name
+		if (fnName == "Lookup" || fnName == "Lookupf") && len(call.Args) >= 1 {
+			if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				optionalLookupLits[lit] = true
+			}
+			return true
+		}
+
+		if (fnName != "T" && fnName != "Tf" && fnName != "Tn") || len(call.Args) == 0 {
+			return true
+		}
+		lit, ok := call.Args[0].(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return true
+		}
+		key, uerr := strconv.Unquote(lit.Value)
+		if uerr != nil || !staticKeyRe.MatchString(key) || strings.HasSuffix(key, "_") {
+			return true
+		}
+		pos := fset.Position(call.Pos()).String()
+
+		var (
+			tmpl   string
+			exists bool
+		)
+		if fnName == "Tn" {
+			tnKeyLits[lit] = true
+			tmpl, exists = lookupPlural(key)
+			if !exists {
+				reportedLits[lit] = true
+				violations = append(violations, pos+": missing i18n plural key "+key)
+				return true
+			}
+		} else {
+			tmpl, exists = lookupExact(key)
+			if !exists {
+				reportedLits[lit] = true
+				if _, isPlural := lookupPlural(key); isPlural {
+					violations = append(violations, pos+": i18n."+fnName+"("+key+") uses plural-only key; use i18n.Tn instead")
+				} else {
+					violations = append(violations, pos+": missing i18n key "+key)
+				}
+				return true
+			}
+		}
+
+		needed := extractPlaceholders(tmpl)
+		if len(needed) == 0 {
+			return true
+		}
+		if fnName == "T" {
+			violations = append(violations, pos+": i18n.T("+key+") called for template requiring placeholders "+strings.Join(needed, ","))
+			return true
+		}
+		argIdx := 1
+		if fnName == "Tn" {
+			argIdx = 2
+		}
+		if len(call.Args) <= argIdx {
+			return true
+		}
+		comp, ok := call.Args[argIdx].(*ast.CompositeLit)
+		if !ok {
+			if ident, isNil := call.Args[argIdx].(*ast.Ident); isNil && ident.Name == "nil" {
+				for _, ph := range needed {
+					if fnName == "Tn" && ph == "count" {
+						continue
+					}
+					violations = append(violations, pos+": i18n."+fnName+"("+key+") passes nil args but template requires {"+ph+"}")
+				}
+			}
+			return true
+		}
+		provided := make(map[string]bool, len(comp.Elts))
+		for _, elt := range comp.Elts {
+			kv, ok := elt.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			klit, ok := kv.Key.(*ast.BasicLit)
+			if !ok || klit.Kind != token.STRING {
+				continue
+			}
+			if kstr, kerr := strconv.Unquote(klit.Value); kerr == nil {
+				provided[kstr] = true
+			}
+		}
+		for _, ph := range needed {
+			if fnName == "Tn" && ph == "count" {
+				continue
+			}
+			if !provided[ph] {
+				violations = append(violations, pos+": i18n."+fnName+"("+key+") missing placeholder arg {"+ph+"}")
+			}
+		}
+		return true
+	})
+
+	// 扫描全文件其余静态 t_* 字符串字面量（如结构体 LabelKey / 常量 / switch 返回值），均要求精确键命中
+	ast.Inspect(file, func(n ast.Node) bool {
+		lit, ok := n.(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING || optionalLookupLits[lit] || tnKeyLits[lit] || reportedLits[lit] {
+			return true
+		}
+		val, uerr := strconv.Unquote(lit.Value)
+		if uerr != nil || !staticKeyRe.MatchString(val) || strings.HasSuffix(val, "_") {
+			return true
+		}
+		if _, exists := lookupExact(val); !exists {
+			pos := fset.Position(lit.Pos()).String()
+			if _, isPlural := lookupPlural(val); isPlural {
+				violations = append(violations, pos+": plural-only i18n key "+val+" can only be used with i18n.Tn")
+			} else {
+				violations = append(violations, pos+": missing i18n key "+val)
+			}
+		}
+		return true
+	})
+
+	return violations
+}
+
+// TestArchGuardStaticI18nAuditRejectsRegressions 自测静态词条守卫，确保复数基键误传给 T/Tf/普通字面量、
+// 缺失词条及占位符漏传均会被可靠拦截，且合法的 Tn 与带 fallback 的 Lookup 正常放行。
+func TestArchGuardStaticI18nAuditRejectsRegressions(t *testing.T) {
+	zh := i18n.BundleFor("zh-Hans")
+	en := i18n.BundleFor("en")
+
+	parseAndAudit := func(src string) []string {
+		t.Helper()
+		fset := token.NewFileSet()
+		parsed, err := parser.ParseFile(fset, "sample.go", src, 0)
+		if err != nil {
+			t.Fatalf("parse sample: %v", err)
+		}
+		return auditStaticI18nFile(parsed, fset, zh, en)
+	}
+
+	t.Run("rejects_plural_only_key_in_Tf_T_and_plain_literal", func(t *testing.T) {
+		src := `package sample
+import "agent_deck/internal/kit/i18n"
+func demo() {
+	_ = i18n.Tf("t_agents_showing_count", i18n.Args{"count": 1})
+	_ = i18n.T("t_agents_showing_count")
+	_ = "t_agents_showing_count"
+}`
+		got := parseAndAudit(src)
+		if len(got) != 3 {
+			t.Fatalf("expected 3 violations for plural-only key misuse, got %d:\n%s", len(got), strings.Join(got, "\n"))
+		}
+		for _, v := range got {
+			if !strings.Contains(v, "plural-only") {
+				t.Errorf("expected plural-only diagnostic, got: %s", v)
+			}
+		}
+	})
+
+	t.Run("allows_valid_Tn_and_optional_Lookup", func(t *testing.T) {
+		src := `package sample
+import "agent_deck/internal/kit/i18n"
+func demo(n int) {
+	_ = i18n.Tn("t_agents_showing_count", n, nil)
+	_ = i18n.Lookup("t_optional_custom_entity_label", "Fallback")
+	_ = i18n.Tf("t_settings_backup_restore_confirm_msg", i18n.Args{"id": "1", "time": "now", "files": 2})
+}`
+		if got := parseAndAudit(src); len(got) != 0 {
+			t.Fatalf("expected 0 violations for valid calls, got:\n%s", strings.Join(got, "\n"))
+		}
+	})
+
+	t.Run("rejects_missing_key_and_placeholder_errors", func(t *testing.T) {
+		src := `package sample
+import "agent_deck/internal/kit/i18n"
+func demo() {
+	_ = i18n.T("t_nonexistent_guard_test_key")
+	_ = i18n.T("t_settings_backup_verify_ok_desc")
+	_ = i18n.Tf("t_settings_backup_restore_confirm_msg", i18n.Args{"id": "1", "time": "now"})
+}`
+		got := parseAndAudit(src)
+		if len(got) != 3 {
+			t.Fatalf("expected 3 violations, got %d:\n%s", len(got), strings.Join(got, "\n"))
+		}
+	})
+}

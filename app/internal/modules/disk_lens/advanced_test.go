@@ -1,0 +1,215 @@
+package disklens
+
+import (
+	"bytes"
+	"context"
+	"encoding/csv"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestFindDuplicateFilesThreeStageExactDedup(t *testing.T) {
+	root := t.TempDir()
+	// 构造 32KB 文件，覆盖 8KB 首尾快速指纹与中间字节差异场景
+	makePayload := func(head, mid, tail byte) []byte {
+		b := make([]byte, 32*1024)
+		for i := 0; i < 8*1024; i++ {
+			b[i] = head
+		}
+		for i := 8 * 1024; i < 24*1024; i++ {
+			b[i] = mid
+		}
+		for i := 24 * 1024; i < 32*1024; i++ {
+			b[i] = tail
+		}
+		return b
+	}
+
+	writeF := func(rel string, data []byte) {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	dupPayload := makePayload('A', 'M', 'Z')
+	sameHeadTailDiffMid := makePayload('A', 'X', 'Z') // 同大小且首尾8KB完全一致，但中间不同 -> 必须被 Stage 3 剔除！
+	sameSizeDiffTail := makePayload('A', 'M', 'Q')    // 同大小但尾部不同 -> 必须被 Stage 2 剔除！
+	smallDup := []byte("tiny")
+
+	writeF("dir1/copy1.bin", dupPayload)
+	writeF("dir2/copy2.bin", dupPayload)
+	writeF("dir2/copy3.bin", dupPayload)
+	writeF("dir1/diff_mid.bin", sameHeadTailDiffMid)
+	writeF("dir1/diff_tail.bin", sameSizeDiffTail)
+	writeF("dir1/small1.txt", smallDup)
+	writeF("dir2/small2.txt", smallDup)
+
+	tree := NewScanTree(ScanTarget{ID: "test_dup", Kind: TargetFolder, Path: root}, EngineWalk, 32)
+	d1 := tree.AddChild(0, "dir1", FlagDir, 100, 0, 0)
+	d2 := tree.AddChild(0, "dir2", FlagDir, 100, 0, 0)
+	sz := int64(len(dupPayload))
+	tree.AddChild(d1, "copy1.bin", 0, 100, sz, sz)
+	tree.AddChild(d2, "copy2.bin", 0, 100, sz, sz)
+	tree.AddChild(d2, "copy3.bin", 0, 100, sz, sz)
+	// 硬链接标记必须被跳过，不能误判为可释放重复
+	tree.AddChild(d2, "copy2_hl.bin", FlagHardlink, 100, sz, 0)
+	tree.AddChild(d1, "diff_mid.bin", 0, 100, sz, sz)
+	tree.AddChild(d1, "diff_tail.bin", 0, 100, sz, sz)
+	tree.AddChild(d1, "small1.txt", 0, 100, int64(len(smallDup)), int64(len(smallDup)))
+	tree.AddChild(d2, "small2.txt", 0, 100, int64(len(smallDup)), int64(len(smallDup)))
+	tree.Finalize()
+
+	groups, err := FindDuplicateFiles(context.Background(), tree, 1024, 50)
+	if err != nil {
+		t.Fatalf("FindDuplicateFiles: %v", err)
+	}
+	if len(groups) != 1 {
+		t.Fatalf("expected exactly 1 exact duplicate group, got %d: %+v", len(groups), groups)
+	}
+	g := groups[0]
+	if len(g.Files) != 3 {
+		t.Fatalf("expected 3 identical files in group, got %d: %+v", len(g.Files), g.Files)
+	}
+	wantWasted := sz * 2
+	if g.WastedBytes != wantWasted {
+		t.Fatalf("WastedBytes = %d, want %d", g.WastedBytes, wantWasted)
+	}
+	if len(g.Hash) != 64 {
+		t.Fatalf("expected 64-char sha256 hex, got %q", g.Hash)
+	}
+}
+
+func TestAggregateByExtension(t *testing.T) {
+	tree := NewScanTree(ScanTarget{ID: "test_ext", Kind: TargetFolder, Path: `D:\work`}, EngineWalk, 16)
+	d := tree.AddChild(0, "models", FlagDir, 100, 0, 0)
+	tree.AddChild(d, "llama.GGUF", 0, 100, 4000, 4000)
+	tree.AddChild(d, "qwen.gguf", 0, 100, 3000, 3000)
+	tree.AddChild(d, "ext4.vhdx", 0, 100, 2000, 2000)
+	tree.AddChild(d, "archive.zip", 0, 100, 600, 600)
+	tree.AddChild(d, "README", 0, 100, 400, 400)
+	tree.AddChild(d, "deleted.vhdx", FlagDeleted, 100, 9999, 9999)
+	tree.Finalize()
+
+	res := AggregateByExtension(tree, 3)
+	if len(res) != 3 {
+		t.Fatalf("expected top 3 entries (2 + other), got %d: %+v", len(res), res)
+	}
+	if res[0].Ext != ".gguf" || res[0].FileCount != 2 || res[0].TotalAlloc != 7000 {
+		t.Fatalf("unexpected ext[0]: %+v", res[0])
+	}
+	if res[1].Ext != ".vhdx" || res[1].TotalAlloc != 2000 {
+		t.Fatalf("unexpected ext[1]: %+v", res[1])
+	}
+	if res[2].Ext != "other" || res[2].TotalAlloc != 1000 {
+		t.Fatalf("unexpected ext[2] other bucket: %+v", res[2])
+	}
+}
+
+func TestScanGrowthSnapshotAndDiff(t *testing.T) {
+	dataDir := t.TempDir()
+	target := ScanTarget{ID: "drive:C", Kind: TargetDrive, Path: `C:\`}
+
+	tree1 := NewScanTree(target, EngineWalk, 16)
+	tree1.ScannedAt = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	u1 := tree1.AddChild(0, "Users", FlagDir, 100, 0, 0)
+	cache1 := tree1.AddChild(u1, "Cache", FlagDir, 100, 0, 0)
+	tree1.AddChild(cache1, "a.bin", 0, 100, 1000, 1000)
+	oldDir := tree1.AddChild(0, "TempOld", FlagDir, 100, 0, 0)
+	tree1.AddChild(oldDir, "old.log", 0, 100, 5000, 5000)
+	tree1.Finalize()
+
+	if _, err := SaveScanSummarySnapshot(dataDir, tree1); err != nil {
+		t.Fatalf("SaveScanSummarySnapshot #1: %v", err)
+	}
+
+	latest1, err := LoadLatestScanSummary(dataDir, target.ID)
+	if err != nil || latest1 == nil || latest1.RootAlloc != 6000 {
+		t.Fatalf("LoadLatestScanSummary #1 unexpected: %+v, err=%v", latest1, err)
+	}
+
+	tree2 := NewScanTree(target, EngineWalk, 16)
+	tree2.ScannedAt = time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	u2 := tree2.AddChild(0, "Users", FlagDir, 200, 0, 0)
+	cache2 := tree2.AddChild(u2, "Cache", FlagDir, 200, 0, 0)
+	tree2.AddChild(cache2, "a.bin", 0, 200, 9000, 9000) // +8000 暴涨
+	models2 := tree2.AddChild(0, "Models", FlagDir, 200, 0, 0)
+	tree2.AddChild(models2, "m.gguf", 0, 200, 4000, 4000) // 新增目录 +4000
+	tree2.Finalize()
+
+	if _, err := SaveScanSummarySnapshot(dataDir, tree2); err != nil {
+		t.Fatalf("SaveScanSummarySnapshot #2: %v", err)
+	}
+
+	hist, err := LoadScanGrowthHistory(dataDir, target.ID)
+	if err != nil || hist == nil || hist.Previous == nil || hist.Latest == nil {
+		t.Fatalf("expected both Previous and Latest snapshots, got: %+v, err=%v", hist, err)
+	}
+
+	diff := DiffScanSummaries(hist.Previous, hist.Latest, 10)
+	if !diff.HasPrevious || diff.RootDeltaBytes != 7000 {
+		t.Fatalf("unexpected root diff: %+v", diff)
+	}
+	if len(diff.TopGrown) < 2 {
+		t.Fatalf("expected grown directories, got: %+v", diff.TopGrown)
+	}
+	if diff.TopGrown[0].DeltaBytes != 8000 {
+		t.Fatalf("expected largest growth +8000, got: %+v", diff.TopGrown[0])
+	}
+	if len(diff.TopShrunk) != 1 || diff.TopShrunk[0].DeltaBytes != -5000 {
+		t.Fatalf("expected TempOld shrunk -5000, got: %+v", diff.TopShrunk)
+	}
+}
+
+func TestExportTreeCSVAndJSON(t *testing.T) {
+	dir := t.TempDir()
+	tree := NewScanTree(ScanTarget{ID: "exp", Kind: TargetFolder, Path: `D:\proj`}, EngineWalk, 16)
+	sub := tree.AddChild(0, "logs", FlagDir, 1700000000, 0, 0)
+	tree.AddChild(sub, "app.log", 0, 1700000000, 2048, 4096)
+	tree.Finalize()
+
+	csvPath := filepath.Join(dir, "report.csv")
+	if err := ExportTreeCSV(tree, csvPath); err != nil {
+		t.Fatalf("ExportTreeCSV: %v", err)
+	}
+	csvRaw, err := os.ReadFile(csvPath)
+	if err != nil {
+		t.Fatalf("read csv: %v", err)
+	}
+	if !bytes.HasPrefix(csvRaw, []byte{0xEF, 0xBB, 0xBF}) {
+		t.Fatalf("expected UTF-8 BOM in CSV export")
+	}
+	records, err := csv.NewReader(bytes.NewReader(csvRaw[3:])).ReadAll()
+	if err != nil {
+		t.Fatalf("parse csv: %v", err)
+	}
+	if len(records) != 4 { // header + root + logs + app.log
+		t.Fatalf("expected 4 CSV rows, got %d: %+v", len(records), records)
+	}
+	if !strings.HasSuffix(records[3][0], "app.log") || records[3][3] != "4096" {
+		t.Fatalf("unexpected CSV file row: %+v", records[3])
+	}
+
+	jsonPath := filepath.Join(dir, "report.json")
+	if err := ExportTreeJSON(tree, jsonPath); err != nil {
+		t.Fatalf("ExportTreeJSON: %v", err)
+	}
+	jsonRaw, err := os.ReadFile(jsonPath)
+	if err != nil {
+		t.Fatalf("read json: %v", err)
+	}
+	var report TreeJSONReport
+	if err := json.Unmarshal(jsonRaw, &report); err != nil {
+		t.Fatalf("unmarshal json report: %v", err)
+	}
+	if report.RootAllocBytes != 4096 || report.TotalFiles != 1 || len(report.Extensions) != 1 || report.Extensions[0].Ext != ".log" {
+		t.Fatalf("unexpected JSON report: %+v", report)
+	}
+}

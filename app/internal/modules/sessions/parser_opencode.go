@@ -1,0 +1,773 @@
+package sessions
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"agent_deck/internal/core/env"
+)
+
+const (
+	opencodeAgentID   = "opencode"
+	opencodeAgentName = "OpenCode"
+)
+
+// scanOpenCode 扫描 OpenCode SQLite（V1/V2）与传统 JSON 存储目录并按 ID 去重
+func scanOpenCode(env envscan.Environment) []SessionMeta {
+	return scanOpenCodeCached(env, nil)
+}
+
+func scanOpenCodeCached(env envscan.Environment, cache *scanCache) []SessionMeta {
+	baseDirs := opencodeBaseDirs(env)
+	var (
+		sqliteSessions []SessionMeta
+		jsonSessions   []SessionMeta
+		seenDB         = make(map[string]bool)
+	)
+
+	for _, baseDir := range baseDirs {
+		dbPath := filepath.Join(baseDir, "opencode.db")
+		if !seenDB[dbPath] {
+			seenDB[dbPath] = true
+			sqliteSessions = append(sqliteSessions, scanOpenCodeSQLite(env, dbPath, cache)...)
+		}
+		jsonSessions = append(jsonSessions, scanOpenCodeJSON(env, filepath.Join(baseDir, "storage"), cache)...)
+	}
+
+	if len(sqliteSessions) == 0 {
+		return jsonSessions
+	}
+	if len(jsonSessions) == 0 {
+		return sqliteSessions
+	}
+
+	seenIDs := make(map[string]bool, len(sqliteSessions))
+	merged := make([]SessionMeta, 0, len(sqliteSessions)+len(jsonSessions))
+	for _, s := range sqliteSessions {
+		if !seenIDs[s.SessionID] {
+			seenIDs[s.SessionID] = true
+			merged = append(merged, s)
+		}
+	}
+	for _, s := range jsonSessions {
+		if !seenIDs[s.SessionID] {
+			seenIDs[s.SessionID] = true
+			merged = append(merged, s)
+		}
+	}
+	return merged
+}
+
+func opencodeBaseDirs(env envscan.Environment) []string {
+	var dirs []string
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		for _, exist := range dirs {
+			if strings.EqualFold(exist, clean) {
+				return
+			}
+		}
+		dirs = append(dirs, clean)
+	}
+	add(env.JoinXDGData("opencode"))
+	add(env.JoinHome(".local", "share", "opencode"))
+	return dirs
+}
+
+func formatOpenCodeSQLiteSource(dbPath, sessionID string) string {
+	return "sqlite:" + dbPath + ":" + sessionID
+}
+
+func parseOpenCodeSQLiteSource(source, expectedSessionID string) (string, string, bool) {
+	if !strings.HasPrefix(source, "sqlite:") {
+		return "", "", false
+	}
+	rest := strings.TrimPrefix(source, "sqlite:")
+	if expectedSessionID != "" {
+		suffix := ":" + expectedSessionID
+		if strings.HasSuffix(rest, suffix) {
+			return strings.TrimSuffix(rest, suffix), expectedSessionID, true
+		}
+	}
+	idx := strings.LastIndex(rest, ":")
+	if idx <= 0 || idx+1 >= len(rest) {
+		return "", "", false
+	}
+	return rest[:idx], rest[idx+1:], true
+}
+
+func scanOpenCodeSQLite(env envscan.Environment, dbPath string, cache *scanCache) []SessionMeta {
+	fileSize, fileMtime, ok := effectiveSQLiteStat(dbPath)
+	if !ok {
+		return nil
+	}
+	if cached, hit := cache.hitMulti(env, opencodeAgentID, dbPath, fileSize, fileMtime); hit {
+		return cached
+	}
+
+	db, err := openSQLiteReadOnly(dbPath)
+	if err != nil {
+		return cache.fallbackMulti(env, opencodeAgentID, dbPath)
+	}
+	defer db.Close()
+
+	isV2 := sqliteTableExists(db, "session_v2") && sqliteTableExists(db, "session_message")
+	if isV2 {
+		return scanOpenCodeSQLiteV2(env, db, dbPath, fileSize, fileMtime)
+	}
+	if sqliteTableExists(db, "session") {
+		return scanOpenCodeSQLiteV1(env, db, dbPath, fileSize, fileMtime)
+	}
+	return nil
+}
+
+func scanOpenCodeSQLiteV1(env envscan.Environment, db *sql.DB, dbPath string, fileSize, fileMtime int64) []SessionMeta {
+	rows, err := db.Query(
+		`SELECT id, COALESCE(title, ''), COALESCE(directory, ''), COALESCE(time_created, 0), COALESCE(time_updated, 0)
+		 FROM session ORDER BY time_updated DESC`,
+	)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	return collectOpenCodeSQLiteRows(env, rows, dbPath, "opencode-sqlite-v1", fileSize, fileMtime)
+}
+
+func scanOpenCodeSQLiteV2(env envscan.Environment, db *sql.DB, dbPath string, fileSize, fileMtime int64) []SessionMeta {
+	rows, err := db.Query(
+		`SELECT s.id,
+		        COALESCE(s.title, ''),
+		        COALESCE(s.directory, ''),
+		        COALESCE(s.time_created, 0),
+		        MAX(COALESCE(s.time_updated, 0), COALESCE(MAX(m.time_updated), COALESCE(s.time_updated, 0))) AS last_active_at
+		 FROM session_v2 s
+		 LEFT JOIN session_message m ON m.session_id = s.id
+		 GROUP BY s.id
+		 ORDER BY last_active_at DESC`,
+	)
+	if err != nil {
+		return nil
+	}
+	sessions := collectOpenCodeSQLiteRows(env, rows, dbPath, "opencode-sqlite-v2", fileSize, fileMtime)
+	_ = rows.Close()
+
+	// 兼容 V1/V2 混合库：将迁移截止之后仍在 V1 更新的会话合并进来
+	if sqliteTableExists(db, "session") {
+		cutoff := getOpenCodeV2Cutoff(db)
+		v1Rows, err := db.Query(
+			`SELECT id, COALESCE(title, ''), COALESCE(directory, ''), COALESCE(time_created, 0), COALESCE(time_updated, 0)
+			 FROM session WHERE COALESCE(time_updated, 0) > ? ORDER BY time_updated DESC`,
+			cutoff,
+		)
+		if err == nil {
+			v1List := collectOpenCodeSQLiteRows(env, v1Rows, dbPath, "opencode-sqlite-v1", fileSize, fileMtime)
+			_ = v1Rows.Close()
+
+			byID := make(map[string]int, len(sessions))
+			for i, s := range sessions {
+				byID[s.SessionID] = i
+			}
+			for _, v1 := range v1List {
+				if idx, ok := byID[v1.SessionID]; ok {
+					if v1.LastActiveAt > sessions[idx].LastActiveAt {
+						if v1.Title == "" && sessions[idx].Title != "" {
+							v1.Title = sessions[idx].Title
+						}
+						sessions[idx] = v1
+					}
+				} else {
+					byID[v1.SessionID] = len(sessions)
+					sessions = append(sessions, v1)
+				}
+			}
+		}
+	}
+	return sessions
+}
+
+func getOpenCodeV2Cutoff(db *sql.DB) int64 {
+	if !sqliteTableExists(db, "kv") {
+		return 0
+	}
+	var rawVal string
+	var ts int64
+	err := db.QueryRow(
+		`SELECT COALESCE(value, ''), MAX(COALESCE(time_created, 0), COALESCE(time_updated, 0))
+		 FROM kv WHERE key = 'migration.v1-v2'`,
+	).Scan(&rawVal, &ts)
+	if err != nil {
+		return 0
+	}
+	var payload map[string]any
+	if json.Unmarshal([]byte(rawVal), &payload) == nil && asString(payload["phase"]) == "completed" {
+		return ts
+	}
+	return 0
+}
+
+func collectOpenCodeSQLiteRows(env envscan.Environment, rows *sql.Rows, dbPath, format string, fileSize, fileMtime int64) []SessionMeta {
+	var list []SessionMeta
+	for rows.Next() {
+		var (
+			id      string
+			title   string
+			dir     string
+			created int64
+			updated int64
+		)
+		if err := rows.Scan(&id, &title, &dir, &created, &updated); err != nil {
+			continue
+		}
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		meta := initSessionMeta(env, opencodeAgentID, opencodeAgentName, id, format)
+		meta.Title = strings.TrimSpace(title)
+		meta.Summary = meta.Title
+		meta.ProjectDir = strings.TrimSpace(dir)
+		meta.CreatedAt = normalizeUnixMs(created)
+		meta.LastActiveAt = normalizeUnixMs(updated)
+		meta.SourcePath = formatOpenCodeSQLiteSource(dbPath, id)
+		meta.SourceSize = fileSize
+		meta.SourceMtime = fileMtime
+		meta.ResumeCommand = "opencode -s " + QuoteShellArg(env, id)
+		fillFileMeta(&meta, "")
+		list = append(list, meta)
+	}
+	return list
+}
+
+func scanOpenCodeJSON(env envscan.Environment, storageDir string, cache *scanCache) []SessionMeta {
+	sessionDir := filepath.Join(storageDir, "session")
+	if _, err := os.Stat(sessionDir); err != nil {
+		return nil
+	}
+
+	var results []SessionMeta
+	_ = filepath.WalkDir(sessionDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if !strings.EqualFold(filepath.Ext(path), ".json") {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil {
+			if cached, hit := cache.hit(env, path, info.Size(), info.ModTime().UnixMilli()); hit {
+				results = append(results, cached)
+				return nil
+			}
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		var doc map[string]any
+		if json.Unmarshal(raw, &doc) != nil {
+			return nil
+		}
+		id := strings.TrimSpace(asString(doc["id"]))
+		if id == "" {
+			return nil
+		}
+		timeObj := asMap(doc["time"])
+		created := parseTimestampMs(doc["time_created"])
+		updated := parseTimestampMs(doc["time_updated"])
+		if timeObj != nil {
+			if created == 0 {
+				created = parseTimestampMs(timeObj["created"])
+			}
+			if updated == 0 {
+				updated = parseTimestampMs(timeObj["updated"])
+			}
+		}
+
+		meta := initSessionMeta(env, opencodeAgentID, opencodeAgentName, id, "opencode-json")
+		meta.Title = strings.TrimSpace(asString(doc["title"]))
+		meta.Summary = meta.Title
+		meta.ProjectDir = strings.TrimSpace(asString(doc["directory"]))
+		meta.CreatedAt = created
+		meta.LastActiveAt = updated
+		// SourcePath 指向会话 JSON 文件本身，加载时通过父级 storage/message/<id> 读取正文
+		meta.SourcePath = path
+		meta.ResumeCommand = "opencode -s " + QuoteShellArg(env, id)
+		fillFileMeta(&meta, path)
+		results = append(results, meta)
+		return nil
+	})
+	return results
+}
+
+// loadOpenCode 从 SQLite（V1/V2 自动识别）或传统 JSON 存储加载完整会话消息
+func loadOpenCode(meta SessionMeta) (SessionDetail, error) {
+	if dbPath, sessionID, ok := parseOpenCodeSQLiteSource(meta.SourcePath, meta.SessionID); ok {
+		return loadOpenCodeSQLite(meta, dbPath, sessionID)
+	}
+	return loadOpenCodeJSON(meta)
+}
+
+func loadOpenCodeSQLite(meta SessionMeta, dbPath, sessionID string) (SessionDetail, error) {
+	db, err := openSQLiteReadOnly(dbPath)
+	if err != nil {
+		return SessionDetail{}, fmt.Errorf("打开 OpenCode 数据库失败: %w", err)
+	}
+	defer db.Close()
+
+	hasV2 := sqliteTableExists(db, "session_v2") && sqliteTableExists(db, "session_message")
+	if !hasV2 {
+		msgs, err := loadOpenCodeSQLiteV1Messages(db, sessionID)
+		if err != nil {
+			return SessionDetail{}, err
+		}
+		return finalizeSessionDetail(meta, msgs), nil
+	}
+
+	var inV2 int
+	_ = db.QueryRow("SELECT EXISTS(SELECT 1 FROM session_v2 WHERE id = ?)", sessionID).Scan(&inV2)
+	if inV2 == 1 {
+		// 混合库比较 V1/V2 消息最新更新时间
+		preferV1 := false
+		if sqliteTableExists(db, "message") {
+			var v1Max, v2Max sql.NullInt64
+			_ = db.QueryRow("SELECT MAX(time_created) FROM message WHERE session_id = ?", sessionID).Scan(&v1Max)
+			_ = db.QueryRow("SELECT MAX(COALESCE(time_updated, time_created)) FROM session_message WHERE session_id = ?", sessionID).Scan(&v2Max)
+			if v1Max.Valid && (!v2Max.Valid || v1Max.Int64 > v2Max.Int64) {
+				preferV1 = true
+			}
+		}
+		if preferV1 {
+			msgs, err := loadOpenCodeSQLiteV1Messages(db, sessionID)
+			if err != nil {
+				return SessionDetail{}, err
+			}
+			return finalizeSessionDetail(meta, msgs), nil
+		}
+		msgs, err := loadOpenCodeSQLiteV2Messages(db, sessionID)
+		if err != nil {
+			return SessionDetail{}, err
+		}
+		return finalizeSessionDetail(meta, msgs), nil
+	}
+
+	if sqliteTableExists(db, "message") {
+		msgs, err := loadOpenCodeSQLiteV1Messages(db, sessionID)
+		if err != nil {
+			return SessionDetail{}, err
+		}
+		return finalizeSessionDetail(meta, msgs), nil
+	}
+	msgs, err := loadOpenCodeSQLiteV2Messages(db, sessionID)
+	if err != nil {
+		return SessionDetail{}, err
+	}
+	return finalizeSessionDetail(meta, msgs), nil
+}
+
+func loadOpenCodeSQLiteV1Messages(db *sql.DB, sessionID string) ([]SessionMessage, error) {
+	partsMap := make(map[string][]map[string]any)
+	if sqliteTableExists(db, "part") {
+		pRows, err := db.Query(
+			`SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC`,
+			sessionID,
+		)
+		if err == nil {
+			for pRows.Next() {
+				var msgID, rawData string
+				if pRows.Scan(&msgID, &rawData) != nil {
+					continue
+				}
+				var part map[string]any
+				if json.Unmarshal([]byte(rawData), &part) == nil {
+					partsMap[msgID] = append(partsMap[msgID], part)
+				}
+			}
+			_ = pRows.Close()
+		}
+	}
+
+	mRows, err := db.Query(
+		`SELECT id, COALESCE(time_created, 0), data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer mRows.Close()
+
+	var messages []SessionMessage
+	for mRows.Next() {
+		var (
+			msgID   string
+			ts      int64
+			rawData string
+		)
+		if mRows.Scan(&msgID, &ts, &rawData) != nil {
+			continue
+		}
+		var info map[string]any
+		if json.Unmarshal([]byte(rawData), &info) != nil {
+			continue
+		}
+		role := firstNonEmpty(asString(info["role"]), "assistant")
+		msg := buildOpenCodeMessage(role, msgID, normalizeUnixMs(ts), info, partsMap[msgID])
+		if len(msg.Blocks) > 0 {
+			messages = append(messages, msg)
+		}
+	}
+	return messages, nil
+}
+
+func loadOpenCodeSQLiteV2Messages(db *sql.DB, sessionID string) ([]SessionMessage, error) {
+	splitParts := make(map[string][]map[string]any)
+	if sqliteTableExists(db, "session_part") {
+		pRows, err := db.Query(
+			`SELECT message_id, type, data FROM session_part WHERE session_id = ? ORDER BY message_id ASC, ordinal ASC`,
+			sessionID,
+		)
+		if err == nil {
+			for pRows.Next() {
+				var msgID, partType, rawData string
+				if pRows.Scan(&msgID, &partType, &rawData) != nil {
+					continue
+				}
+				var part map[string]any
+				if json.Unmarshal([]byte(rawData), &part) == nil {
+					part["type"] = partType
+					splitParts[msgID] = append(splitParts[msgID], part)
+				}
+			}
+			_ = pRows.Close()
+		}
+	}
+
+	mRows, err := db.Query(
+		`SELECT id, type, COALESCE(time_created, 0), data
+		 FROM session_message WHERE session_id = ? ORDER BY seq ASC, rowid ASC`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer mRows.Close()
+
+	var messages []SessionMessage
+	for mRows.Next() {
+		var (
+			rowID   string
+			msgType string
+			ts      int64
+			rawData string
+		)
+		if mRows.Scan(&rowID, &msgType, &ts, &rawData) != nil {
+			continue
+		}
+		if msgType != "user" && msgType != "assistant" && msgType != "system" {
+			continue
+		}
+		var info map[string]any
+		if json.Unmarshal([]byte(rawData), &info) != nil {
+			continue
+		}
+
+		var parts []map[string]any
+		if (msgType == "user" || msgType == "system") && asString(info["text"]) != "" {
+			parts = append(parts, map[string]any{"type": "text", "text": asString(info["text"])})
+		} else if items := asSlice(info["content"]); len(items) > 0 && msgType != "system" {
+			for _, rawItem := range items {
+				if p := asMap(rawItem); p != nil {
+					parts = append(parts, p)
+				}
+			}
+		} else if msgType == "user" && asString(info["content"]) != "" {
+			parts = append(parts, map[string]any{"type": "text", "text": asString(info["content"])})
+		} else if asString(info["text"]) != "" {
+			parts = append(parts, map[string]any{"type": "text", "text": asString(info["text"])})
+		}
+
+		if msgType == "assistant" && len(splitParts[rowID]) > 0 {
+			combined := make([]map[string]any, 0, len(splitParts[rowID])+len(parts))
+			combined = append(combined, splitParts[rowID]...)
+			combined = append(combined, parts...)
+			parts = combined
+		}
+
+		msg := buildOpenCodeMessage(msgType, rowID, normalizeUnixMs(ts), info, parts)
+		if len(msg.Blocks) > 0 {
+			messages = append(messages, msg)
+		}
+	}
+	return messages, nil
+}
+
+func loadOpenCodeJSON(meta SessionMeta) (SessionDetail, error) {
+	storageRoot := findOpenCodeStorageRoot(meta.SourcePath)
+	if storageRoot == "" {
+		return SessionDetail{}, fmt.Errorf("无法定位 OpenCode storage 根目录: %s", meta.SourcePath)
+	}
+	msgDir := filepath.Join(storageRoot, "message", meta.SessionID)
+	entries, err := os.ReadDir(msgDir)
+	if err != nil {
+		return SessionDetail{}, err
+	}
+
+	type msgEntry struct {
+		created int64
+		id      string
+		msg     SessionMessage
+	}
+	var items []msgEntry
+
+	for _, e := range entries {
+		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(msgDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var info map[string]any
+		if json.Unmarshal(raw, &info) != nil {
+			continue
+		}
+		msgID := asString(info["id"])
+		if msgID == "" {
+			continue
+		}
+		role := firstNonEmpty(asString(info["role"]), "assistant")
+		var created int64
+		if timeObj := asMap(info["time"]); timeObj != nil {
+			created = parseTimestampMs(timeObj["created"])
+		}
+
+		// 读取 storage/part/<msgID> 下的 part JSON 并按文件名排序
+		var parts []map[string]any
+		partDir := filepath.Join(storageRoot, "part", msgID)
+		if pEntries, perr := os.ReadDir(partDir); perr == nil {
+			var names []string
+			for _, pe := range pEntries {
+				if !pe.IsDir() && strings.EqualFold(filepath.Ext(pe.Name()), ".json") {
+					names = append(names, pe.Name())
+				}
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				if pRaw, rerr := os.ReadFile(filepath.Join(partDir, name)); rerr == nil {
+					var part map[string]any
+					if json.Unmarshal(pRaw, &part) == nil {
+						parts = append(parts, part)
+					}
+				}
+			}
+		}
+
+		msg := buildOpenCodeMessage(role, msgID, created, info, parts)
+		if len(msg.Blocks) > 0 {
+			items = append(items, msgEntry{created: created, id: msgID, msg: msg})
+		}
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].created != items[j].created {
+			return items[i].created < items[j].created
+		}
+		return items[i].id < items[j].id
+	})
+
+	messages := make([]SessionMessage, 0, len(items))
+	for _, it := range items {
+		messages = append(messages, it.msg)
+	}
+	return finalizeSessionDetail(meta, messages), nil
+}
+
+func findOpenCodeStorageRoot(sourcePath string) string {
+	dir := filepath.Dir(sourcePath)
+	for i := 0; i < 6; i++ {
+		if strings.EqualFold(filepath.Base(dir), "storage") {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ""
+}
+
+func buildOpenCodeMessage(role, id string, ts int64, info map[string]any, parts []map[string]any) SessionMessage {
+	var blocks []SessionBlock
+	for _, part := range parts {
+		switch asString(part["type"]) {
+		case "text":
+			if asBool(part["synthetic"]) || asBool(part["ignored"]) {
+				continue
+			}
+			if text := asString(part["text"]); strings.TrimSpace(text) != "" {
+				blocks = append(blocks, SessionBlock{Type: BlockText, Text: text})
+			}
+		case "reasoning":
+			text := asString(part["text"])
+			if strings.TrimSpace(text) != "" {
+				blocks = append(blocks, SessionBlock{
+					Type:       BlockThinking,
+					Text:       text,
+					DurationMs: openCodeTimeSpan(part),
+				})
+			}
+		case "tool":
+			blocks = append(blocks, buildOpenCodeToolBlocks(part)...)
+		case "patch":
+			files := asSlice(part["files"])
+			if len(files) > 0 {
+				var names []string
+				for _, f := range files {
+					if s := asString(f); s != "" {
+						names = append(names, s)
+					}
+				}
+				if len(names) > 0 {
+					blocks = append(blocks, SessionBlock{
+						Type: BlockDiff,
+						Diff: &DiffSummary{
+							FilePath: names[0],
+							Preview:  strings.Join(names, "\n"),
+						},
+					})
+				}
+			}
+		case "agent":
+			if name := asString(part["name"]); name != "" {
+				blocks = append(blocks, SessionBlock{Type: BlockEvent, Text: "@" + name})
+			}
+		}
+	}
+
+	if errObj := asMap(info["error"]); errObj != nil {
+		errText := firstNonEmpty(asString(errObj["message"]), asString(errObj["name"]))
+		if errText != "" {
+			blocks = append(blocks, SessionBlock{Type: BlockEvent, Text: errText})
+		}
+	}
+
+	msg := SessionMessage{
+		ID:        id,
+		Role:      role,
+		Timestamp: ts,
+		Injected:  role == "system",
+		Blocks:    blocks,
+	}
+	if role == "assistant" {
+		msg.Meta = extractOpenCodeMessageMeta(info)
+	}
+	return msg
+}
+
+func buildOpenCodeToolBlocks(part map[string]any) []SessionBlock {
+	name := firstNonEmpty(asString(part["tool"]), asString(part["name"]), "unknown")
+	callID := firstNonEmpty(asString(part["callID"]), asString(part["id"]))
+	state := asMap(part["state"])
+	var input any = part["input"]
+	if state != nil && state["input"] != nil {
+		input = state["input"]
+	}
+
+	callBlock := buildToolCallBlock(opencodeAgentID, callID, name, "", input)
+	if state != nil {
+		if title := strings.TrimSpace(asString(state["title"])); title != "" {
+			if callBlock.ToolKind == ToolEdit || callBlock.ToolKind == ToolWrite || callBlock.Title == name {
+				callBlock.Title = oneLineSummary(title, 200)
+			}
+		}
+		if meta := asMap(state["metadata"]); meta != nil {
+			if fdiff := asMap(meta["filediff"]); fdiff != nil {
+				add := int(asInt64(fdiff["additions"]))
+				del := int(asInt64(fdiff["deletions"]))
+				callBlock.Diff = &DiffSummary{
+					FilePath: callBlock.Title,
+					Added:    add,
+					Removed:  del,
+					Preview:  truncateRunes(asString(meta["diff"]), diffPreviewMaxRunes),
+				}
+			} else if diffText := asString(meta["diff"]); diffText != "" {
+				add, del := countUnifiedDiff(diffText)
+				callBlock.Diff = &DiffSummary{
+					FilePath: callBlock.Title,
+					Added:    add,
+					Removed:  del,
+					Preview:  truncateRunes(diffText, diffPreviewMaxRunes),
+				}
+			}
+		}
+	}
+
+	statusRaw := ""
+	output := ""
+	var durMs int64
+	if state != nil {
+		statusRaw = asString(state["status"])
+		errStr := asString(state["error"])
+		outStr := asString(state["output"])
+		if outStr != "" && (statusRaw != "error" || errStr == "") {
+			output = outStr
+		} else if errStr != "" {
+			output = errStr
+		}
+		durMs = openCodeTimeSpan(state)
+	}
+
+	return []SessionBlock{
+		callBlock,
+		buildToolResultBlock(callID, statusRaw, output, durMs),
+	}
+}
+
+func openCodeTimeSpan(m map[string]any) int64 {
+	timeObj := asMap(m["time"])
+	if timeObj == nil {
+		return 0
+	}
+	start := asInt64(timeObj["start"])
+	end := asInt64(timeObj["end"])
+	if end > start && start > 0 {
+		return end - start
+	}
+	return 0
+}
+
+func extractOpenCodeMessageMeta(info map[string]any) *MessageMeta {
+	modelID := firstNonEmpty(asString(info["modelID"]), asString(info["modelId"]))
+	providerID := firstNonEmpty(asString(info["providerID"]), asString(info["providerId"]))
+	model := modelID
+	if providerID != "" && modelID != "" {
+		model = providerID + "/" + modelID
+	}
+
+	m := &MessageMeta{
+		Model:      model,
+		CostUSD:    asFloat64(info["cost"]),
+		StopReason: asString(info["finish"]),
+	}
+	if tokens := asMap(info["tokens"]); tokens != nil {
+		m.InputTokens = asInt64(tokens["input"])
+		m.OutputTokens = asInt64(tokens["output"])
+		m.ReasoningTokens = asInt64(tokens["reasoning"])
+		if cache := asMap(tokens["cache"]); cache != nil {
+			m.CacheReadTokens = asInt64(cache["read"])
+			m.CacheWriteTokens = asInt64(cache["write"])
+		}
+	}
+	if !isNonEmptyMessageMeta(m) {
+		return nil
+	}
+	return m
+}

@@ -1,0 +1,856 @@
+{
+  "schema_version": 1,
+  "version": "2026.12.04.1",
+  "updated_at": "2026-12-04T04:30:00Z",
+  "providers": [
+    {
+      "id": "nexus_llysc",
+      "name": "Nexus (llysc)",
+      "vendor": "llysc",
+      "description": "Multi-line AI relay supporting unified /api/common routing, public key groups, and balance query",
+      "desc_map": {
+        "zh-Hans": "多线路 AI 中转生态标杆，支持统一路由 /api/common、自动查询 Key 余额与可用分组、多节点测速优选",
+        "en": "Multi-line AI relay ecosystem supporting unified /api/common routing, live Key balance/group lookup, and multi-region lines"
+      },
+      "tier": "featured_ecosystem",
+      "adapter": "llysc",
+      "region": "cn_and_global",
+      "homepage": "https://nexus.itssx.com",
+      "api_key_url": "https://nexusacc.itssx.com/relay/key",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini", "grok_responses"],
+      "endpoints": {
+        "anthropic_messages": "https://nexusacc.itssx.com/api/common",
+        "openai_responses": "https://nexusacc.itssx.com/api/common/v1",
+        "openai_chat": "https://nexusacc.itssx.com/api/common/v1",
+        "gemini": "https://nexusacc.itssx.com/api/common",
+        "grok_responses": "https://nexusacc.itssx.com/api/grok/v1"
+      },
+      "endpoint_candidates": [
+        "https://nexusacc.itssx.com",
+        "https://nexusjp.itssx.com",
+        "https://nexushk.itssx.com",
+        "https://nexus.itssx.com"
+      ],
+      "default_models": {
+        "anthropic_messages": "claude-sonnet-4-5",
+        "openai_responses": "gpt-5.4",
+        "openai_chat": "gpt-5.4",
+        "gemini": "gemini-2.5-pro",
+        "grok_responses": "grok-4.7"
+      },
+      "fast_models": {
+        "anthropic_messages": "claude-haiku-4-5",
+        "openai_responses": "gpt-5.4-mini",
+        "gemini": "gemini-2.5-flash"
+      },
+      "supports_public_groups": "/api/relay/public-key-groups",
+      "supports_key_query": "/api/relay/key-query",
+      "sources": ["llysc", "claude_code_tutorial"],
+      "cross_source_count": 2,
+      "tags": ["unified_route", "multi_line", "balance_api", "claude_code", "codex", "gemini", "grok"]
+    },
+    {
+      "id": "generic_newapi",
+      "name": "New-API / One-API",
+      "vendor": "Open Source",
+      "description": "Universal template for self-hosted or third-party New-API / One-API relay gateways",
+      "desc_map": {
+        "zh-Hans": "兼容全部基于 New-API / One-API 搭建的自建或第三方中转站，填入站点地址与 Key 自动拉取模型",
+        "en": "Universal template for any New-API or One-API relay gateway with automatic model discovery"
+      },
+      "tier": "featured_ecosystem",
+      "adapter": "new_api",
+      "region": "global",
+      "homepage": "https://github.com/QuantumNous/new-api",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "is_template": true,
+      "sources": ["new-api", "cc-switch"],
+      "cross_source_count": 2,
+      "tags": ["template", "self_hosted", "universal"]
+    },
+    {
+      "id": "generic_sub2api",
+      "name": "Sub2API",
+      "vendor": "Open Source",
+      "description": "Universal template for Sub2API subscription-sharing gateways",
+      "desc_map": {
+        "zh-Hans": "兼容全部基于 Sub2API 搭建的订阅分发中转网关，原生支持 Claude Code / Codex / Gemini CLI",
+        "en": "Universal template for Sub2API subscription quota gateways supporting Claude Code, Codex, and Gemini CLI"
+      },
+      "tier": "featured_ecosystem",
+      "adapter": "sub2api",
+      "region": "global",
+      "homepage": "https://github.com/Wei-Shaw/sub2api",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "is_template": true,
+      "sources": ["sub2api"],
+      "cross_source_count": 1,
+      "tags": ["template", "self_hosted", "subscription"]
+    },
+    {
+      "id": "custom_relay",
+      "name": "Custom Relay",
+      "vendor": "Custom",
+      "description": "Connect any custom API relay by entering your Base URL and API Key",
+      "desc_map": {
+        "zh-Hans": "任意第三方或私有中转站通用入口，粘贴站点 Base URL 与 API Key 即可验活并拉取模型",
+        "en": "Connect any third-party or private API relay by entering its Base URL and API Key"
+      },
+      "tier": "featured_ecosystem",
+      "adapter": "generic",
+      "region": "global",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini", "grok_responses"],
+      "is_template": true,
+      "sources": ["agent_deck"],
+      "cross_source_count": 1,
+      "tags": ["template", "custom"]
+    },
+    {
+      "id": "openrouter",
+      "name": "OpenRouter",
+      "vendor": "OpenRouter",
+      "description": "Global unified LLM gateway with 200+ models and native balance query",
+      "desc_map": {
+        "zh-Hans": "全球老牌多模型统一聚合网关，汇聚 200+ 国内外模型并支持 Key 余额查询与免费体验模型",
+        "en": "Global unified LLM aggregator with 200+ models, balance API, and free-tier routes"
+      },
+      "tier": "relay_verified",
+      "adapter": "openrouter",
+      "region": "global",
+      "homepage": "https://openrouter.ai",
+      "api_key_url": "https://openrouter.ai/keys",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat"],
+      "endpoints": {
+        "anthropic_messages": "https://openrouter.ai/api",
+        "openai_responses": "https://openrouter.ai/api/v1",
+        "openai_chat": "https://openrouter.ai/api/v1"
+      },
+      "default_models": {
+        "anthropic_messages": "anthropic/claude-sonnet-4-5",
+        "openai_responses": "openai/gpt-5.4",
+        "openai_chat": "anthropic/claude-sonnet-4-5"
+      },
+      "sources": ["agent_deck", "cc-switch", "cherry-studio", "awesome-ai-api"],
+      "cross_source_count": 4,
+      "tags": ["global_standard", "balance_api", "aggregator"]
+    },
+    {
+      "id": "packycode",
+      "name": "PackyCode (PackyAPI)",
+      "vendor": "PackyCode",
+      "description": "Multi-line coding relay for Claude Code, Codex, and Gemini CLI",
+      "desc_map": {
+        "zh-Hans": "多开源项目交叉收录的高人气编码中转站，支持多线路测速与 Claude Code / Codex / Gemini",
+        "en": "Widely listed coding relay with multi-line endpoints for Claude Code, Codex, and Gemini CLI"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "cn_and_global",
+      "homepage": "https://www.packyapi.ai",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://www.packyapi.ai",
+        "openai_responses": "https://www.packyapi.ai/v1",
+        "openai_chat": "https://www.packyapi.ai/v1",
+        "gemini": "https://www.packyapi.ai"
+      },
+      "endpoint_candidates": [
+        "https://www.packyapi.ai",
+        "https://cf.api.fan",
+        "https://slb-v1.api.fan",
+        "https://www.packyapi.com"
+      ],
+      "sources": ["cc-switch", "CLIProxyAPI", "awesome-ai-api"],
+      "cross_source_count": 3,
+      "tags": ["multi_repo_verified", "multi_line", "claude_code", "codex", "gemini"]
+    },
+    {
+      "id": "apikey_fun",
+      "name": "APIKEY.FUN",
+      "vendor": "APIKEY.FUN",
+      "description": "Multi-protocol AI relay supporting Claude Code, Codex, and Gemini",
+      "desc_map": {
+        "zh-Hans": "三大开源项目交叉收录的多协议中转平台，支持 Claude Code / Codex / Gemini 原生接口",
+        "en": "Cross-verified multi-protocol AI relay supporting Claude Code, Codex, and Gemini"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "cn_and_global",
+      "homepage": "https://apikey.fan",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://api.apikey.fan",
+        "openai_responses": "https://api.apikey.fan/v1",
+        "openai_chat": "https://api.apikey.fan/v1",
+        "gemini": "https://api.apikey.fan"
+      },
+      "sources": ["cc-switch", "CLIProxyAPI", "sub2api"],
+      "cross_source_count": 3,
+      "tags": ["multi_repo_verified", "claude_code", "codex", "gemini"]
+    },
+    {
+      "id": "fenno_ai",
+      "name": "FennoAI",
+      "vendor": "FennoAI",
+      "description": "Coding-focused API relay supporting OpenAI Responses and Anthropic protocols",
+      "desc_map": {
+        "zh-Hans": "三大开源项目交叉收录的编程中转站，专注 Codex / Claude Code 高并发与企业开票",
+        "en": "Cross-verified coding API relay for Codex, Claude Code, and OpenCode"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "cn_and_global",
+      "homepage": "https://api.fenno.ai",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://api.fenno.ai",
+        "openai_responses": "https://api.fenno.ai/v1",
+        "openai_chat": "https://api.fenno.ai/v1",
+        "gemini": "https://api.fenno.ai"
+      },
+      "sources": ["cc-switch", "CLIProxyAPI", "sub2api"],
+      "cross_source_count": 3,
+      "tags": ["multi_repo_verified", "codex", "claude_code"]
+    },
+    {
+      "id": "pateway_ai",
+      "name": "PatewayAI",
+      "vendor": "PatewayAI",
+      "description": "Developer API relay supporting Claude and Codex model families",
+      "desc_map": {
+        "zh-Hans": "三大开源项目交叉收录的开发者中转站，完整覆盖 Claude / Codex 系列模型",
+        "en": "Cross-verified developer relay covering Claude and Codex model families"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "cn_and_global",
+      "homepage": "https://pateway.ai",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://api.pateway.ai",
+        "openai_responses": "https://api.pateway.ai/v1",
+        "openai_chat": "https://api.pateway.ai/v1",
+        "gemini": "https://api.pateway.ai"
+      },
+      "claude_api_key_field": "ANTHROPIC_API_KEY",
+      "sources": ["cc-switch", "CLIProxyAPI", "sub2api"],
+      "cross_source_count": 3,
+      "tags": ["multi_repo_verified", "claude_code", "codex"]
+    },
+    {
+      "id": "aihubmix",
+      "name": "AiHubMix",
+      "vendor": "AiHubMix",
+      "description": "Long-running multi-model aggregator with CN and global routing",
+      "desc_map": {
+        "zh-Hans": "国内口碑老牌多模型聚合中转站，支持 OpenAI / Claude / Gemini 原生多协议统一计费",
+        "en": "Established multi-model API aggregator supporting OpenAI, Anthropic, and Gemini protocols"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "cn_and_global",
+      "homepage": "https://aihubmix.com",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://aihubmix.com",
+        "openai_responses": "https://aihubmix.com/v1",
+        "openai_chat": "https://aihubmix.com/v1",
+        "gemini": "https://aihubmix.com/gemini"
+      },
+      "sources": ["cc-switch", "cherry-studio", "awesome-ai-api"],
+      "cross_source_count": 3,
+      "tags": ["long_running", "aggregator", "cn_friendly"]
+    },
+    {
+      "id": "302_ai",
+      "name": "302.AI",
+      "vendor": "302.AI",
+      "description": "Pay-as-you-go AI model and multimodal API hub",
+      "desc_map": {
+        "zh-Hans": "知名按需付费 AI 聚合平台，覆盖文本编程与多模态模型，国内访问友好",
+        "en": "Pay-as-you-go AI model and multimodal API aggregation platform"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "cn_and_global",
+      "homepage": "https://302.ai",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://api.302.ai",
+        "openai_responses": "https://api.302.ai/v1",
+        "openai_chat": "https://api.302.ai/v1",
+        "gemini": "https://api.302.ai"
+      },
+      "sources": ["cherry-studio", "awesome-ai-api"],
+      "cross_source_count": 2,
+      "tags": ["long_running", "aggregator"]
+    },
+    {
+      "id": "dmxapi",
+      "name": "DMXAPI",
+      "vendor": "DMXAPI",
+      "description": "CN & global unified model API platform with enterprise invoicing",
+      "desc_map": {
+        "zh-Hans": "国内直连老牌聚合中转，1 元起充、支持企业当天开票与国内/国际双线路",
+        "en": "CN and global unified model API gateway with low entry threshold and enterprise billing"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "cn_and_global",
+      "homepage": "https://www.dmxapi.cn",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://www.dmxapi.cn",
+        "openai_responses": "https://www.dmxapi.cn/v1",
+        "openai_chat": "https://www.dmxapi.cn/v1",
+        "gemini": "https://www.dmxapi.cn"
+      },
+      "endpoint_candidates": [
+        "https://www.dmxapi.cn",
+        "https://www.dmxapi.com"
+      ],
+      "sources": ["cc-switch", "cherry-studio"],
+      "cross_source_count": 2,
+      "tags": ["long_running", "cn_direct", "multi_line"]
+    },
+    {
+      "id": "yunwu_ai",
+      "name": "Yunwu AI (云雾)",
+      "vendor": "Yunwu",
+      "description": "Popular New-API based multi-model relay station",
+      "desc_map": {
+        "zh-Hans": "社区高频提及的大型 New-API 聚合中转站，模型覆盖全面且支持多协议",
+        "en": "Popular New-API based multi-model relay with broad model coverage"
+      },
+      "tier": "relay_verified",
+      "adapter": "new_api",
+      "region": "cn_and_global",
+      "homepage": "https://yunwu.ai",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://yunwu.ai",
+        "openai_responses": "https://yunwu.ai/v1",
+        "openai_chat": "https://yunwu.ai/v1",
+        "gemini": "https://yunwu.ai"
+      },
+      "sources": ["awesome-ai-api", "community"],
+      "cross_source_count": 2,
+      "tags": ["long_running", "new_api", "cn_friendly"]
+    },
+    {
+      "id": "aicodemirror",
+      "name": "AICodeMirror",
+      "vendor": "AICodeMirror",
+      "description": "Dedicated relay endpoints for Claude Code, Codex, and Gemini CLI",
+      "desc_map": {
+        "zh-Hans": "双开源仓交叉收录，提供 Claude Code / Codex / Gemini 独立专线接口",
+        "en": "Cross-listed coding relay with dedicated endpoints for Claude Code, Codex, and Gemini"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "cn_and_global",
+      "homepage": "https://www.aicodemirror.ai",
+      "protocols": ["anthropic_messages", "openai_responses", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://api.aicodemirror.ai/api/claudecode",
+        "openai_responses": "https://api.aicodemirror.ai/api/codex/backend-api/codex",
+        "gemini": "https://api.aicodemirror.ai/api/gemini"
+      },
+      "sources": ["cc-switch", "CLIProxyAPI"],
+      "cross_source_count": 2,
+      "tags": ["multi_repo_verified", "claude_code", "codex", "gemini"]
+    },
+    {
+      "id": "aigocode",
+      "name": "AIGoCode",
+      "vendor": "AIGoCode",
+      "description": "Subscription-based coding relay with CN direct access",
+      "desc_map": {
+        "zh-Hans": "双开源仓交叉收录的包月订阅制编程中转平台，支持国内直连 Claude Code / Codex / Gemini",
+        "en": "Subscription-based coding relay supporting Claude Code, Codex, and Gemini with CN direct routes"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "cn_direct",
+      "homepage": "https://aigocode.net",
+      "protocols": ["anthropic_messages", "openai_responses", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://api.aigocode.dev",
+        "openai_responses": "https://api.aigocode.dev/v1",
+        "gemini": "https://api.aigocode.dev"
+      },
+      "sources": ["cc-switch", "sub2api"],
+      "cross_source_count": 2,
+      "tags": ["multi_repo_verified", "subscription", "cn_direct"]
+    },
+    {
+      "id": "cubence",
+      "name": "Cubence",
+      "vendor": "Cubence",
+      "description": "Flexible pay-as-you-go and monthly coding relay",
+      "desc_map": {
+        "zh-Hans": "双开源仓交叉收录，支持按量与包月计费的 Claude Code / Codex / Gemini 中转服务",
+        "en": "Cross-listed coding relay supporting both pay-as-you-go and monthly subscriptions"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "cn_and_global",
+      "homepage": "https://cubence.com",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://api.cubence.com",
+        "openai_responses": "https://api.cubence.com/v1",
+        "openai_chat": "https://api.cubence.com/v1",
+        "gemini": "https://api.cubence.com"
+      },
+      "sources": ["cc-switch", "CLIProxyAPI"],
+      "cross_source_count": 2,
+      "tags": ["multi_repo_verified", "claude_code", "codex"]
+    },
+    {
+      "id": "modelflare",
+      "name": "Modelflare",
+      "vendor": "Modelflare",
+      "description": "Global SOTA model gateway with CN origin line and cache hit guarantee",
+      "desc_map": {
+        "zh-Hans": "双开源仓交叉收录，提供 EdgeOne 回源国内加速线与缓存命中率保障机制",
+        "en": "Cross-listed global model gateway featuring CN acceleration and cache-hit guarantees"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "cn_and_global",
+      "homepage": "https://modelflare.dev",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://modelflare.dev",
+        "openai_responses": "https://modelflare.dev/v1",
+        "openai_chat": "https://modelflare.dev/v1",
+        "gemini": "https://modelflare.dev"
+      },
+      "endpoint_candidates": [
+        "https://modelflare.dev",
+        "https://origin.modelflare.dev"
+      ],
+      "sources": ["cc-switch", "sub2api"],
+      "cross_source_count": 2,
+      "tags": ["multi_repo_verified", "multi_line", "cache_guarantee"]
+    },
+    {
+      "id": "hao_ai",
+      "name": "hao.ai",
+      "vendor": "hao.ai",
+      "description": "Unified model gateway with failover and full usage logs",
+      "desc_map": {
+        "zh-Hans": "双开源仓交叉收录的统一模型网关，支持故障自动回退与多协议统一接入",
+        "en": "Cross-listed unified LLM gateway with failover and full request logging"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "cn_and_global",
+      "homepage": "https://hao.ai",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://api.hao.ai/anthropic",
+        "openai_responses": "https://api.hao.ai/v1",
+        "openai_chat": "https://api.hao.ai/v1",
+        "gemini": "https://api.hao.ai/gemini"
+      },
+      "sources": ["cc-switch", "sub2api"],
+      "cross_source_count": 2,
+      "tags": ["multi_repo_verified", "aggregator"]
+    },
+    {
+      "id": "openmodel_ai",
+      "name": "OpenModel",
+      "vendor": "OpenModel",
+      "description": "Client-aware discounted routing for Codex and Claude Code",
+      "desc_map": {
+        "zh-Hans": "双开源仓交叉收录，自动识别 Codex 与 Claude Code 客户端并匹配高性价比路由",
+        "en": "Cross-listed gateway with automatic client-aware routing for Codex and Claude Code"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "global",
+      "homepage": "https://www.openmodel.ai",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://api.openmodel.ai",
+        "openai_responses": "https://api.openmodel.ai/v1",
+        "openai_chat": "https://api.openmodel.ai/v1",
+        "gemini": "https://api.openmodel.ai"
+      },
+      "sources": ["cc-switch", "sub2api"],
+      "cross_source_count": 2,
+      "tags": ["multi_repo_verified", "coding_discount"]
+    },
+    {
+      "id": "soleapi",
+      "name": "SoleAPI",
+      "vendor": "SoleAPI",
+      "description": "Latency-aware AI gateway with automatic channel failover",
+      "desc_map": {
+        "zh-Hans": "双开源仓交叉收录，基于延迟与健康度智能选路的统一多模型网关",
+        "en": "Cross-listed latency-aware AI gateway with automatic channel failover"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "global",
+      "homepage": "https://soleapi.com",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://soleapi.com",
+        "openai_responses": "https://soleapi.com/v1",
+        "openai_chat": "https://soleapi.com/v1",
+        "gemini": "https://soleapi.com"
+      },
+      "sources": ["cc-switch", "sub2api"],
+      "cross_source_count": 2,
+      "tags": ["multi_repo_verified", "aggregator"]
+    },
+    {
+      "id": "subrouter",
+      "name": "SubRouter",
+      "vendor": "SubRouter",
+      "description": "Multi-supplier marketplace and smart routing AI gateway",
+      "desc_map": {
+        "zh-Hans": "双开源仓交叉收录的多供货商智能路由市场，余额永不过期",
+        "en": "Cross-listed multi-supplier smart routing gateway with non-expiring credits"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "global",
+      "homepage": "https://subrouter.ai",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://subrouter.ai",
+        "openai_responses": "https://subrouter.ai/v1",
+        "openai_chat": "https://subrouter.ai/v1",
+        "gemini": "https://subrouter.ai/v1beta"
+      },
+      "sources": ["cc-switch", "CLIProxyAPI"],
+      "cross_source_count": 2,
+      "tags": ["multi_repo_verified", "marketplace"]
+    },
+    {
+      "id": "shengsuanyun",
+      "name": "Shengsuanyun (胜算云)",
+      "vendor": "Shengsuanyun",
+      "description": "Enterprise AI gateway with public status page and domestic direct routes",
+      "desc_map": {
+        "zh-Hans": "国内企业级多模型算力聚合平台，提供公开健康状态页与正规对公开票",
+        "en": "Enterprise AI model aggregation platform with public SLA monitoring"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "cn_direct",
+      "homepage": "https://www.shengsuanyun.com",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://router.shengsuanyun.com/api",
+        "openai_responses": "https://router.shengsuanyun.com/api/v1",
+        "openai_chat": "https://router.shengsuanyun.com/api/v1",
+        "gemini": "https://router.shengsuanyun.com/api"
+      },
+      "sources": ["cc-switch"],
+      "cross_source_count": 1,
+      "tags": ["cn_direct", "enterprise"]
+    },
+    {
+      "id": "ohmygpt",
+      "name": "OhMyGPT",
+      "vendor": "OhMyGPT",
+      "description": "Long-running multi-protocol AI relay gateway",
+      "desc_map": {
+        "zh-Hans": "运营历史较长的多模型聚合中转站，兼容 OpenAI / Anthropic / Gemini 协议",
+        "en": "Long-running multi-protocol AI model relay platform"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "cn_and_global",
+      "homepage": "https://www.ohmygpt.com",
+      "protocols": ["anthropic_messages", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://api.ohmygpt.com",
+        "openai_chat": "https://api.ohmygpt.com/v1",
+        "gemini": "https://api.ohmygpt.com"
+      },
+      "sources": ["community"],
+      "cross_source_count": 1,
+      "tags": ["long_running", "aggregator"]
+    },
+    {
+      "id": "closeai",
+      "name": "CloseAI",
+      "vendor": "CloseAI",
+      "description": "Enterprise-oriented Asia API proxy for OpenAI, Claude, and Gemini",
+      "desc_map": {
+        "zh-Hans": "专注亚洲与企业稳定访问的老牌代理平台，提供 OpenAI / Anthropic / Google 独立路径",
+        "en": "Established Asia-focused enterprise proxy for OpenAI, Anthropic, and Google APIs"
+      },
+      "tier": "relay_verified",
+      "adapter": "generic",
+      "region": "cn_and_global",
+      "homepage": "https://closeai-asia.com",
+      "protocols": ["anthropic_messages", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://api.openai-proxy.org/anthropic",
+        "openai_chat": "https://api.openai-proxy.org/v1",
+        "gemini": "https://api.openai-proxy.org/google"
+      },
+      "sources": ["community"],
+      "cross_source_count": 1,
+      "tags": ["long_running", "enterprise"]
+    },
+    {
+      "id": "siliconflow",
+      "name": "SiliconFlow (硅基流动)",
+      "vendor": "SiliconFlow",
+      "description": "High-speed Chinese AI cloud hosting open-weight coding models with balance API",
+      "desc_map": {
+        "zh-Hans": "国内高性能 AI 推理云，汇聚 DeepSeek / Qwen 等开源旗舰模型并支持余额实时查询",
+        "en": "High-speed AI inference cloud hosting open-weight coding models with live balance API"
+      },
+      "tier": "cn_cloud",
+      "adapter": "siliconflow",
+      "region": "cn_and_global",
+      "homepage": "https://cloud.siliconflow.cn",
+      "protocols": ["anthropic_messages", "openai_chat"],
+      "endpoints": {
+        "anthropic_messages": "https://api.siliconflow.cn",
+        "openai_chat": "https://api.siliconflow.cn/v1"
+      },
+      "endpoint_candidates": [
+        "https://api.siliconflow.cn",
+        "https://api.siliconflow.com"
+      ],
+      "sources": ["agent_deck", "cc-switch", "cherry-studio"],
+      "cross_source_count": 3,
+      "tags": ["cn_cloud", "balance_api", "open_weights"]
+    },
+    {
+      "id": "qiniu_ai",
+      "name": "Qiniu AI (七牛云)",
+      "vendor": "Qiniu Cloud",
+      "description": "Listed cloud vendor MaaS gateway covering 150+ global models",
+      "desc_map": {
+        "zh-Hans": "上市公司七牛云旗下企业级大模型平台，国内直连支持 150+ 国内外主流模型",
+        "en": "Enterprise MaaS platform from Qiniu Cloud with 150+ models and domestic direct access"
+      },
+      "tier": "cn_cloud",
+      "adapter": "generic",
+      "region": "cn_direct",
+      "homepage": "https://www.qiniu.com",
+      "protocols": ["anthropic_messages", "openai_chat", "gemini"],
+      "endpoints": {
+        "anthropic_messages": "https://api.qnaigc.com",
+        "openai_chat": "https://api.qnaigc.com/v1",
+        "gemini": "https://api.qnaigc.com/bypass/vertex"
+      },
+      "sources": ["cc-switch", "CLIProxyAPI", "sub2api"],
+      "cross_source_count": 3,
+      "tags": ["cn_cloud", "multi_repo_verified"]
+    },
+    {
+      "id": "kimi_coding",
+      "name": "Kimi / Kimi For Coding",
+      "vendor": "Moonshot AI",
+      "description": "Moonshot AI official API and Coding Plan supporting Anthropic and Responses",
+      "desc_map": {
+        "zh-Hans": "月之暗面官方开放平台与 Kimi Coding 套餐，原生支持 Anthropic 与 OpenAI Responses 协议",
+        "en": "Moonshot AI official platform & Kimi Coding Plan supporting Anthropic and Responses APIs"
+      },
+      "tier": "cn_cloud",
+      "adapter": "generic",
+      "region": "cn_and_global",
+      "homepage": "https://www.kimi.com/code/",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat"],
+      "endpoints": {
+        "anthropic_messages": "https://api.kimi.com/coding",
+        "openai_responses": "https://api.moonshot.cn/v1",
+        "openai_chat": "https://api.moonshot.cn/v1"
+      },
+      "default_models": {
+        "anthropic_messages": "kimi-for-coding",
+        "openai_responses": "kimi-k2-thinking",
+        "openai_chat": "kimi-k2-thinking"
+      },
+      "sources": ["agent_deck", "cc-switch", "CLIProxyAPI"],
+      "cross_source_count": 3,
+      "tags": ["cn_official", "coding_plan"]
+    },
+    {
+      "id": "volcengine_ark",
+      "name": "Volcengine Ark (火山方舟)",
+      "vendor": "ByteDance",
+      "description": "ByteDance Ark platform and Coding Plan with Anthropic and Responses endpoints",
+      "desc_map": {
+        "zh-Hans": "字节跳动火山方舟大模型平台与 Coding Plan，国内直连支持 Claude Code 与 Codex",
+        "en": "ByteDance Volcengine Ark & Coding Plan supporting Anthropic and Responses endpoints"
+      },
+      "tier": "cn_cloud",
+      "adapter": "generic",
+      "region": "cn_direct",
+      "homepage": "https://www.volcengine.com/activity/codingplan",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat"],
+      "endpoints": {
+        "anthropic_messages": "https://ark.cn-beijing.volces.com/api/coding",
+        "openai_responses": "https://ark.cn-beijing.volces.com/api/v3",
+        "openai_chat": "https://ark.cn-beijing.volces.com/api/v3"
+      },
+      "sources": ["agent_deck", "cc-switch"],
+      "cross_source_count": 2,
+      "tags": ["cn_official", "coding_plan"]
+    },
+    {
+      "id": "aliyun_bailian",
+      "name": "Alibaba Bailian (阿里百炼)",
+      "vendor": "Alibaba Cloud",
+      "description": "Alibaba Cloud DashScope & Qwen Coding Plan with Anthropic and Responses support",
+      "desc_map": {
+        "zh-Hans": "阿里云百炼 DashScope 与千问 Coding Plan，国内高速直连支持多编程工具",
+        "en": "Alibaba Cloud Bailian DashScope & Qwen Coding Plan"
+      },
+      "tier": "cn_cloud",
+      "adapter": "generic",
+      "region": "cn_direct",
+      "homepage": "https://bailian.console.aliyun.com",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat"],
+      "endpoints": {
+        "anthropic_messages": "https://coding.dashscope.aliyuncs.com/apps/anthropic",
+        "openai_responses": "https://dashscope.aliyuncs.com/api/v2/apps/protocols/compatible-mode/v1",
+        "openai_chat": "https://dashscope.aliyuncs.com/compatible-mode/v1"
+      },
+      "sources": ["agent_deck", "cc-switch"],
+      "cross_source_count": 2,
+      "tags": ["cn_official", "coding_plan"]
+    },
+    {
+      "id": "deepseek_official",
+      "name": "DeepSeek Official",
+      "vendor": "DeepSeek",
+      "description": "DeepSeek official API with OpenAI, Anthropic compatibility, and balance query",
+      "desc_map": {
+        "zh-Hans": "深度求索官方 API，原生提供 OpenAI 与 Anthropic 兼容端点并支持余额查询",
+        "en": "DeepSeek official API with OpenAI and Anthropic compatibility plus balance query"
+      },
+      "tier": "cn_cloud",
+      "adapter": "deepseek",
+      "region": "cn_and_global",
+      "homepage": "https://platform.deepseek.com",
+      "protocols": ["anthropic_messages", "openai_chat"],
+      "endpoints": {
+        "anthropic_messages": "https://api.deepseek.com/anthropic",
+        "openai_chat": "https://api.deepseek.com/v1"
+      },
+      "default_models": {
+        "anthropic_messages": "deepseek-chat",
+        "openai_chat": "deepseek-reasoner"
+      },
+      "sources": ["agent_deck", "cc-switch"],
+      "cross_source_count": 2,
+      "tags": ["cn_official", "balance_api"]
+    },
+    {
+      "id": "zhipu_glm",
+      "name": "Zhipu GLM (智谱开放平台)",
+      "vendor": "Zhipu AI",
+      "description": "Zhipu BigModel API supporting OpenAI, Anthropic, and Responses protocols",
+      "desc_map": {
+        "zh-Hans": "智谱开放平台 BigModel，国内直连兼容 OpenAI / Anthropic / Responses 协议",
+        "en": "Zhipu BigModel platform supporting OpenAI, Anthropic, and Responses protocols"
+      },
+      "tier": "cn_cloud",
+      "adapter": "generic",
+      "region": "cn_and_global",
+      "homepage": "https://open.bigmodel.cn",
+      "protocols": ["anthropic_messages", "openai_responses", "openai_chat"],
+      "endpoints": {
+        "anthropic_messages": "https://open.bigmodel.cn/api/anthropic",
+        "openai_responses": "https://open.bigmodel.cn/api/paas/v4",
+        "openai_chat": "https://open.bigmodel.cn/api/paas/v4"
+      },
+      "sources": ["agent_deck", "cc-switch"],
+      "cross_source_count": 2,
+      "tags": ["cn_official", "coding_plan"]
+    },
+    {
+      "id": "anthropic_official",
+      "name": "Anthropic Official",
+      "vendor": "Anthropic",
+      "description": "Official Anthropic Claude Messages API",
+      "desc_map": {
+        "zh-Hans": "Anthropic 官方直连（需海外网络或代理）",
+        "en": "Official Anthropic Claude Messages API"
+      },
+      "tier": "official",
+      "adapter": "generic",
+      "region": "global",
+      "homepage": "https://console.anthropic.com",
+      "protocols": ["anthropic_messages"],
+      "endpoints": {
+        "anthropic_messages": "https://api.anthropic.com"
+      },
+      "default_models": {
+        "anthropic_messages": "claude-sonnet-4-5"
+      },
+      "fast_models": {
+        "anthropic_messages": "claude-haiku-4-5"
+      },
+      "sources": ["agent_deck"],
+      "cross_source_count": 1,
+      "tags": ["official", "claude"]
+    },
+    {
+      "id": "openai_official",
+      "name": "OpenAI Official",
+      "vendor": "OpenAI",
+      "description": "Official OpenAI Responses & Chat Completions API",
+      "desc_map": {
+        "zh-Hans": "OpenAI 官方直连（支持 Codex Responses 与 Chat Completions，需海外网络或代理）",
+        "en": "Official OpenAI Responses & Chat Completions API"
+      },
+      "tier": "official",
+      "adapter": "generic",
+      "region": "global",
+      "homepage": "https://platform.openai.com",
+      "protocols": ["openai_responses", "openai_chat"],
+      "endpoints": {
+        "openai_responses": "https://api.openai.com/v1",
+        "openai_chat": "https://api.openai.com/v1"
+      },
+      "default_models": {
+        "openai_responses": "gpt-5.4",
+        "openai_chat": "gpt-5.4"
+      },
+      "sources": ["agent_deck"],
+      "cross_source_count": 1,
+      "tags": ["official", "openai", "codex"]
+    },
+    {
+      "id": "google_gemini_official",
+      "name": "Google Gemini Official",
+      "vendor": "Google",
+      "description": "Official Google AI Studio Gemini API",
+      "desc_map": {
+        "zh-Hans": "Google AI Studio 官方 Gemini API（需海外网络或代理）",
+        "en": "Official Google AI Studio Gemini API"
+      },
+      "tier": "official",
+      "adapter": "generic",
+      "region": "global",
+      "homepage": "https://aistudio.google.com",
+      "protocols": ["gemini", "openai_chat"],
+      "endpoints": {
+        "gemini": "https://generativelanguage.googleapis.com",
+        "openai_chat": "https://generativelanguage.googleapis.com/v1beta/openai"
+      },
+      "default_models": {
+        "gemini": "gemini-2.5-pro",
+        "openai_chat": "gemini-2.5-pro"
+      },
+      "sources": ["agent_deck"],
+      "cross_source_count": 1,
+      "tags": ["official", "google", "gemini"]
+    }
+  ]
+}

@@ -1,0 +1,2739 @@
+package syncmgr
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"agent_deck/internal/core/config"
+	"agent_deck/internal/core/env"
+	"agent_deck/internal/kit/formats"
+	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/secret_vault"
+	"gopkg.in/yaml.v3"
+)
+
+// SyncReport 记录单次 MCP 或规则文件跨 Agent 同步的执行结果
+type SyncReport struct {
+	AgentID       string `json:"agentId"`
+	EnvID         string `json:"envId"`
+	TargetPath    string `json:"targetPath"`
+	SnapshotPath  string `json:"snapshotPath,omitempty"`
+	ExistedBefore bool   `json:"existedBefore"`
+	Action        string `json:"action"`
+	Success       bool   `json:"success"`
+	Error         string `json:"error,omitempty"`
+}
+
+// RollbackEntry 返回本次写入（批量同步时为整批写入）之前的精确文件状态。
+func (r SyncReport) RollbackEntry() appcfg.RollbackFileEntry {
+	return appcfg.RollbackFileEntry{
+		TargetPath: r.TargetPath, SnapshotPath: r.SnapshotPath,
+		ExistedBefore: r.ExistedBefore, Kind: "file",
+	}
+}
+
+// SupportedMCPAgents 返回支持跨工具 MCP 同步的全部 25 款 Agent 标识
+func SupportedMCPAgents() []string {
+	return []string{
+		"claude",
+		"claude_desktop",
+		"codex",
+		"gemini",
+		"grokbuild",
+		"opencode",
+		"cursor",
+		"kiro",
+		"antigravity",
+		"copilot",
+		"vscode_copilot",
+		"cline",
+		"roo",
+		"kilocode",
+		"windsurf",
+		"zed",
+		"hermes",
+		"omp",
+		"kimi",
+		"openclaw",
+		"goose",
+		"continue",
+		"workbuddy",
+		"codebuddy",
+		"zcode",
+	}
+}
+
+func resolveFirstExistingAppData(env envscan.Environment, rels ...[]string) string {
+	var fallback string
+	for i, parts := range rels {
+		p := env.JoinAppData(parts...)
+		if p == "" {
+			continue
+		}
+		if i == 0 {
+			fallback = p
+		}
+		if fileExists(p) {
+			return p
+		}
+	}
+	return fallback
+}
+
+// MCPTargetPath 返回指定 Agent 在目标环境下的官方 MCP 配置文件路径与格式
+func MCPTargetPath(agentID string, env envscan.Environment) (string, formats.Format, bool) {
+	switch normalizeAgentID(agentID) {
+	case "claude":
+		p := env.JoinHome(".claude.json")
+		return p, formats.FormatJSON, p != ""
+	case "claude_desktop":
+		p := env.JoinAppData("Claude", "claude_desktop_config.json")
+		return p, formats.FormatJSON, p != ""
+	case "codex":
+		p := env.JoinHome(".codex", "config.toml")
+		return p, formats.FormatTOML, p != ""
+	case "gemini":
+		p := env.JoinHome(".gemini", "settings.json")
+		return p, formats.FormatJSON, p != ""
+	case "grokbuild":
+		p := env.JoinHome(".grok", "config.toml")
+		return p, formats.FormatTOML, p != ""
+	case "opencode":
+		jsoncPath := env.JoinXDGConfig("opencode", "opencode.jsonc")
+		jsonPath := env.JoinXDGConfig("opencode", "opencode.json")
+		if jsoncPath == "" {
+			return "", "", false
+		}
+		if fileExists(jsoncPath) {
+			return jsoncPath, formats.FormatJSONC, true
+		}
+		if fileExists(jsonPath) {
+			return jsonPath, formats.FormatJSON, true
+		}
+		return jsonPath, formats.FormatJSON, true
+	case "cursor":
+		p := env.JoinHome(".cursor", "mcp.json")
+		return p, formats.FormatJSON, p != ""
+	case "kiro":
+		p := env.JoinHome(".kiro", "settings", "mcp.json")
+		return p, formats.FormatJSON, p != ""
+	case "antigravity":
+		p := env.JoinHome(".gemini", "antigravity", "mcp_config.json")
+		return p, formats.FormatJSON, p != ""
+	case "copilot":
+		p := env.JoinHome(".copilot", "mcp-config.json")
+		return p, formats.FormatJSON, p != ""
+	case "vscode_copilot":
+		p := resolveFirstExistingAppData(env,
+			[]string{"Code", "User", "mcp.json"},
+			[]string{"Code - Insiders", "User", "mcp.json"},
+		)
+		return p, formats.FormatJSONC, p != ""
+	case "cline":
+		p := resolveFirstExistingAppData(env,
+			[]string{"Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"},
+			[]string{"Code - Insiders", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"},
+			[]string{"Cursor", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"},
+			[]string{"Windsurf", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"},
+			[]string{"Kiro", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"},
+			[]string{"Antigravity", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"},
+		)
+		return p, formats.FormatJSON, p != ""
+	case "roo":
+		p := resolveFirstExistingAppData(env,
+			[]string{"Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"},
+			[]string{"Code - Insiders", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"},
+			[]string{"Cursor", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"},
+			[]string{"Windsurf", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"},
+			[]string{"Kiro", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"},
+			[]string{"Antigravity", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"},
+		)
+		return p, formats.FormatJSON, p != ""
+	case "kilocode":
+		p := resolveFirstExistingAppData(env,
+			[]string{"Code", "User", "globalStorage", "kilocode.kilo-code", "settings", "mcp_settings.json"},
+			[]string{"Code - Insiders", "User", "globalStorage", "kilocode.kilo-code", "settings", "mcp_settings.json"},
+			[]string{"Cursor", "User", "globalStorage", "kilocode.kilo-code", "settings", "mcp_settings.json"},
+			[]string{"Windsurf", "User", "globalStorage", "kilocode.kilo-code", "settings", "mcp_settings.json"},
+			[]string{"Kiro", "User", "globalStorage", "kilocode.kilo-code", "settings", "mcp_settings.json"},
+			[]string{"Antigravity", "User", "globalStorage", "kilocode.kilo-code", "settings", "mcp_settings.json"},
+		)
+		return p, formats.FormatJSON, p != ""
+	case "windsurf":
+		p := env.JoinHome(".codeium", "windsurf", "mcp_config.json")
+		return p, formats.FormatJSON, p != ""
+	case "zed":
+		appPath := env.JoinAppData("Zed", "settings.json")
+		xdgPath := env.JoinXDGConfig("zed", "settings.json")
+		if env.Kind == envscan.KindWindows && env.AppDataDir != "" {
+			if fileExists(appPath) || !fileExists(xdgPath) {
+				return appPath, formats.FormatJSONC, appPath != ""
+			}
+			return xdgPath, formats.FormatJSONC, xdgPath != ""
+		}
+		if xdgPath != "" {
+			return xdgPath, formats.FormatJSONC, true
+		}
+		return appPath, formats.FormatJSONC, appPath != ""
+	case "hermes":
+		p := env.JoinHome(".hermes", "config.yaml")
+		return p, formats.FormatYAML, p != ""
+	case "omp":
+		p := env.JoinHome(".omp", "agent", "mcp.json")
+		return p, formats.FormatJSON, p != ""
+	case "kimi":
+		primary := env.JoinHome(".kimi-code", "mcp.json")
+		alt := env.JoinHome(".kimi", "mcp.json")
+		if primary != "" && fileExists(primary) {
+			return primary, formats.FormatJSON, true
+		}
+		if alt != "" && fileExists(alt) {
+			return alt, formats.FormatJSON, true
+		}
+		return primary, formats.FormatJSON, primary != ""
+	case "openclaw":
+		p := env.JoinHome(".openclaw", "openclaw.json")
+		return p, formats.FormatJSONC, p != ""
+	case "goose":
+		winPath := env.JoinAppData("Block", "goose", "config", "config.yaml")
+		xdgPath := env.JoinXDGConfig("goose", "config.yaml")
+		if env.Kind == envscan.KindWindows && env.AppDataDir != "" {
+			if fileExists(winPath) || !fileExists(xdgPath) {
+				return winPath, formats.FormatYAML, winPath != ""
+			}
+			return xdgPath, formats.FormatYAML, xdgPath != ""
+		}
+		if xdgPath != "" {
+			return xdgPath, formats.FormatYAML, true
+		}
+		return winPath, formats.FormatYAML, winPath != ""
+	case "continue":
+		p := env.JoinHome(".continue", "config.yaml")
+		return p, formats.FormatYAML, p != ""
+	case "workbuddy":
+		p := env.JoinHome(".workbuddy", "mcp.json")
+		return p, formats.FormatJSON, p != ""
+	case "codebuddy":
+		p := env.JoinHome(".codebuddy", "mcp.json")
+		return p, formats.FormatJSON, p != ""
+	case "zcode":
+		p := env.JoinHome(".zcode", "cli", "config.json")
+		return p, formats.FormatJSON, p != ""
+	default:
+		return "", "", false
+	}
+}
+
+// ImportAllMCPServers 从全部已发现环境中读取并按名称归并现有 MCP 服务器配置
+func ImportAllMCPServers(envs []envscan.Environment) ([]appcfg.MCPServerConfig, error) {
+	merged := make(map[string]*appcfg.MCPServerConfig)
+	var errs []error
+
+	agents := SupportedMCPAgents()
+	for _, env := range envs {
+		for _, agentID := range agents {
+			targetPath, format, ok := MCPTargetPath(agentID, env)
+			if !ok {
+				continue
+			}
+			rawBytes, err := os.ReadFile(targetPath)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				errs = append(errs, i18n.NewError("t_err_sync_mcp_read_failed", "Failed to read {agent} ({path}) MCP config", i18n.Args{"agent": agentID, "path": targetPath}, err))
+				continue
+			}
+			entries, err := parseAgentMCPServers(agentID, format, string(rawBytes))
+			if err != nil {
+				errs = append(errs, i18n.NewError("t_err_sync_mcp_parse_failed", "Failed to parse {agent} ({path}) MCP config", i18n.Args{"agent": agentID, "path": targetPath}, err))
+				continue
+			}
+			for _, parsed := range entries {
+				key := mcpServerKey(parsed.server)
+				if key == "" {
+					continue
+				}
+				existing, found := merged[key]
+				if !found {
+					cloned := cloneMCPServer(parsed.server)
+					cloned.ID = key
+					if strings.TrimSpace(cloned.Name) == "" {
+						cloned.Name = key
+					}
+					cloned.EnabledAgents = map[string]bool{
+						agentID: parsed.enabled,
+					}
+					merged[key] = &cloned
+					continue
+				}
+				if existing.EnabledAgents == nil {
+					existing.EnabledAgents = map[string]bool{}
+				}
+				if parsed.enabled {
+					existing.EnabledAgents[agentID] = true
+				} else if _, exists := existing.EnabledAgents[agentID]; !exists {
+					existing.EnabledAgents[agentID] = false
+				}
+				backfillMCPServer(existing, parsed.server)
+			}
+		}
+	}
+
+	out := make([]appcfg.MCPServerConfig, 0, len(merged))
+	for _, srv := range merged {
+		out = append(out, *srv)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		li := strings.ToLower(out[i].Name)
+		lj := strings.ToLower(out[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, errors.Join(errs...)
+}
+
+// SyncMCPServerToAgent 将单个 MCP 服务器按目标 Agent 原生格式写入或移除，并执行快照与原子落盘
+func SyncMCPServerToAgent(server appcfg.MCPServerConfig, agentID string, env envscan.Environment, enabled bool, snapDir string, maxSnaps int) SyncReport {
+	return syncMCPServerToAgent(server, agentID, env, enabled, snapDir, maxSnaps, true)
+}
+
+func syncMCPServerToAgent(server appcfg.MCPServerConfig, agentID string, env envscan.Environment, enabled bool, snapDir string, maxSnaps int, createSnapshot bool) SyncReport {
+	normAgent := normalizeAgentID(agentID)
+	report := SyncReport{
+		AgentID: normAgent,
+		EnvID:   env.ID,
+		Action:  "upsert",
+	}
+	if !enabled {
+		report.Action = "remove"
+	}
+
+	serverID := mcpServerKey(server)
+	if serverID == "" {
+		report.Error = i18n.T("t_err_sync_mcp_id_empty")
+		return report
+	}
+
+	targetPath, format, ok := MCPTargetPath(normAgent, env)
+	if !ok {
+		if !enabled {
+			report.Action = "skip"
+			report.Success = true
+			return report
+		}
+		report.Error = i18n.Tf("t_err_sync_mcp_unsupported_agent", i18n.Args{"agent": agentID})
+		return report
+	}
+	report.TargetPath = targetPath
+
+	if enabled {
+		if err := validateMCPServerForAgent(server, normAgent); err != nil {
+			report.Error = err.Error()
+			return report
+		}
+	}
+
+	rawBytes, err := os.ReadFile(targetPath)
+	existed := true
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			existed = false
+			rawBytes = nil
+		} else {
+			report.Error = i18n.FormatError(i18n.NewError("t_err_sync_mcp_read_config_failed", "Failed to read configuration file", nil, err))
+			return report
+		}
+	}
+	if !enabled && !existed {
+		report.Action = "skip"
+		report.Success = true
+		return report
+	}
+	report.ExistedBefore = existed
+
+	resolvedServer := ResolveMCPServerSecrets(server)
+	rawText := string(rawBytes)
+	var updated string
+	var changed bool
+	switch format {
+	case formats.FormatJSON, formats.FormatJSONC:
+		updated, changed, err = applyJSONMCPChange(normAgent, format, rawText, serverID, resolvedServer, enabled)
+	case formats.FormatTOML:
+		updated, changed, err = applyTOMLMCPChange(normAgent, rawText, serverID, resolvedServer, enabled)
+	case formats.FormatYAML:
+		updated, changed, err = applyYAMLMCPChange(normAgent, rawText, serverID, resolvedServer, enabled)
+	default:
+		err = i18n.NewError("t_err_sync_mcp_unsupported_format", "Unsupported MCP config format: {format}", i18n.Args{"format": format}, nil)
+	}
+	if err != nil {
+		report.Error = i18n.FormatError(err)
+		return report
+	}
+	if !enabled && !changed {
+		report.Action = "skip"
+		report.Success = true
+		return report
+	}
+
+	if err := formats.Validate(format, updated); err != nil {
+		report.Error = i18n.FormatError(i18n.NewError("t_err_sync_mcp_validate_failed", "Syntax validation failed before write", nil, err))
+		return report
+	}
+	if existed && createSnapshot {
+		meta, serr := appcfg.CreateSnapshot(snapDir, normAgent, targetPath, maxSnaps)
+		if serr != nil {
+			report.Error = i18n.FormatError(i18n.NewError("t_err_sync_mcp_snapshot_failed", "Failed to create configuration snapshot", nil, serr))
+			return report
+		}
+		report.SnapshotPath = meta.SnapPath
+	}
+	if err := appcfg.AtomicWriteFile(targetPath, []byte(updated), 0o600); err != nil {
+		report.Error = i18n.FormatError(i18n.NewError("t_err_sync_mcp_atomic_write_failed", "Failed to atomically write configuration file", nil, err))
+		return report
+	}
+
+	report.Success = true
+	return report
+}
+
+// SyncAllMCP 批量将统一 MCP 服务器列表同步至目标环境下各支持 Agent；
+// 同一目标文件在同一批次仅在首次实际写入前创建一次快照并统一绑定该 SnapshotPath，避免受 maxSnaps 裁剪冲掉批次前快照。
+func SyncAllMCP(servers []appcfg.MCPServerConfig, env envscan.Environment, snapDir string, maxSnaps int) []SyncReport {
+	agents := SupportedMCPAgents()
+	reports := make([]SyncReport, 0)
+	beforeByTarget := map[string]appcfg.RollbackFileEntry{}
+	for _, srv := range servers {
+		for _, agentID := range agents {
+			enabled := !srv.Disabled && srv.EnabledAgents[agentID]
+			normAgent := normalizeAgentID(agentID)
+			targetPath, _, hasTarget := MCPTargetPath(normAgent, env)
+			targetKey := ""
+			createSnap := true
+			if hasTarget && targetPath != "" {
+				targetKey = normAgent + "\x00" + strings.ToLower(filepath.Clean(targetPath))
+				if _, touched := beforeByTarget[targetKey]; touched {
+					createSnap = false
+				}
+			}
+			report := syncMCPServerToAgent(srv, agentID, env, enabled, snapDir, maxSnaps, createSnap)
+			if report.Action == "skip" && report.Success {
+				continue
+			}
+			if report.Success && report.TargetPath != "" {
+				key := targetKey
+				if key == "" {
+					key = report.AgentID + "\x00" + strings.ToLower(filepath.Clean(report.TargetPath))
+				}
+				if before, seen := beforeByTarget[key]; seen {
+					report.SnapshotPath = before.SnapshotPath
+					report.ExistedBefore = before.ExistedBefore
+				} else {
+					beforeByTarget[key] = report.RollbackEntry()
+				}
+			}
+			reports = append(reports, report)
+		}
+	}
+	return reports
+}
+
+type parsedMCPEntry struct {
+	server  appcfg.MCPServerConfig
+	enabled bool
+}
+
+func parseAgentMCPServers(agentID string, format formats.Format, raw string) ([]parsedMCPEntry, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	switch format {
+	case formats.FormatJSON, formats.FormatJSONC:
+		root, err := formats.ParseJSONObject(raw)
+		if err != nil {
+			return nil, err
+		}
+		containerKey := jsonMCPContainerKey(agentID)
+		rawVal, exists := root[containerKey]
+		if !exists || rawVal == nil {
+			return nil, nil
+		}
+		serversMap, ok := rawVal.(map[string]any)
+		if !ok {
+			return nil, i18n.NewError("t_err_sync_mcp_field_not_object", "Field {field} is not a JSON object", i18n.Args{"field": containerKey}, nil)
+		}
+		return parseJSONMCPEntries(agentID, serversMap), nil
+	case formats.FormatTOML:
+		root, err := formats.ParseTOML(raw)
+		if err != nil {
+			return nil, err
+		}
+		var out []parsedMCPEntry
+		// Codex 容错读取历史错误段落 [mcp.servers]
+		if agentID == "codex" {
+			if mcpMap, ok := root["mcp"].(map[string]any); ok {
+				if legacyServers, ok := mcpMap["servers"].(map[string]any); ok {
+					out = append(out, parseTOMLMCPEntries(legacyServers)...)
+				}
+			}
+		}
+		if serversMap, ok := root["mcp_servers"].(map[string]any); ok {
+			out = append(out, parseTOMLMCPEntries(serversMap)...)
+		}
+		return out, nil
+	case formats.FormatYAML:
+		return parseYAMLMCPServers(agentID, raw)
+	default:
+		return nil, i18n.NewError("t_err_sync_unsupported_format", "Unsupported config format: {format}", i18n.Args{"format": format}, nil)
+	}
+}
+
+func parseJSONMCPEntries(agentID string, serversMap map[string]any) []parsedMCPEntry {
+	keys := sortedMapKeys(serversMap)
+	out := make([]parsedMCPEntry, 0, len(keys))
+	for _, id := range keys {
+		entryMap, ok := serversMap[id].(map[string]any)
+		if !ok || entryMap == nil {
+			continue
+		}
+		var parsed parsedMCPEntry
+		switch agentID {
+		case "opencode":
+			parsed, ok = parseOpenCodeMCPEntry(id, entryMap)
+		case "zed":
+			parsed, ok = parseZedMCPEntry(id, entryMap)
+		default:
+			parsed, ok = parseStandardJSONMCPEntry(agentID, id, entryMap)
+		}
+		if ok {
+			out = append(out, parsed)
+		}
+	}
+	return out
+}
+
+func parseOpenCodeMCPEntry(id string, m map[string]any) (parsedMCPEntry, bool) {
+	enabled := true
+	if v, ok := m["enabled"].(bool); ok {
+		enabled = v
+	}
+	typ := strings.ToLower(strings.TrimSpace(asString(m["type"])))
+	if typ == "" {
+		if strings.TrimSpace(asString(m["url"])) != "" {
+			typ = "remote"
+		} else {
+			typ = "local"
+		}
+	}
+	srv := appcfg.MCPServerConfig{
+		ID:   id,
+		Name: id,
+	}
+	switch typ {
+	case "local", "stdio":
+		cmdSlice := asStringSlice(m["command"])
+		if len(cmdSlice) == 0 {
+			if single := strings.TrimSpace(asString(m["command"])); single != "" {
+				cmdSlice = []string{single}
+			}
+		}
+		if len(cmdSlice) == 0 {
+			return parsedMCPEntry{}, false
+		}
+		srv.Transport = "stdio"
+		srv.Command = cmdSlice[0]
+		if len(cmdSlice) > 1 {
+			srv.Args = append([]string{}, cmdSlice[1:]...)
+		}
+		srv.Env = asStringMap(m["environment"])
+		if len(srv.Env) == 0 {
+			srv.Env = asStringMap(m["env"])
+		}
+	case "remote", "http", "sse":
+		u := strings.TrimSpace(asString(m["url"]))
+		if u == "" {
+			return parsedMCPEntry{}, false
+		}
+		srv.Transport = "http"
+		if typ == "sse" {
+			srv.Transport = "sse"
+		}
+		srv.URL = u
+		srv.Headers = asStringMap(m["headers"])
+	default:
+		return parsedMCPEntry{}, false
+	}
+	return parsedMCPEntry{server: srv, enabled: enabled}, true
+}
+
+func parseStandardJSONMCPEntry(agentID, id string, m map[string]any) (parsedMCPEntry, bool) {
+	enabled := true
+	if disabled, ok := m["disabled"].(bool); ok && disabled {
+		enabled = false
+	}
+	if en, ok := m["enabled"].(bool); ok {
+		enabled = en
+	}
+
+	rawType := normalizeTransportName(asString(m["type"]))
+	httpURL := strings.TrimSpace(asString(m["httpUrl"]))
+	serverURL := strings.TrimSpace(asString(m["serverUrl"]))
+	rawURL := strings.TrimSpace(asString(m["url"]))
+	cmd := strings.TrimSpace(asString(m["command"]))
+
+	srv := appcfg.MCPServerConfig{
+		ID:   id,
+		Name: id,
+	}
+
+	if agentID == "gemini" && httpURL != "" {
+		srv.Transport = "http"
+		srv.URL = httpURL
+		srv.Headers = asStringMap(m["headers"])
+		return parsedMCPEntry{server: srv, enabled: enabled}, true
+	}
+
+	effectiveURL := rawURL
+	if effectiveURL == "" && serverURL != "" {
+		effectiveURL = serverURL
+	}
+	if effectiveURL == "" && httpURL != "" {
+		effectiveURL = httpURL
+	}
+
+	transport := rawType
+	if transport == "" {
+		switch {
+		case cmd != "":
+			transport = "stdio"
+		case agentID == "gemini" && rawURL != "":
+			transport = "sse"
+		case effectiveURL != "":
+			transport = "http"
+		}
+	}
+
+	switch transport {
+	case "stdio":
+		if cmd == "" {
+			return parsedMCPEntry{}, false
+		}
+		srv.Transport = "stdio"
+		srv.Command = cmd
+		srv.Args = asStringSlice(m["args"])
+		srv.Env = asStringMap(m["env"])
+	case "http", "sse":
+		if effectiveURL == "" {
+			return parsedMCPEntry{}, false
+		}
+		srv.Transport = transport
+		srv.URL = effectiveURL
+		srv.Headers = asStringMap(m["headers"])
+	default:
+		return parsedMCPEntry{}, false
+	}
+	return parsedMCPEntry{server: srv, enabled: enabled}, true
+}
+
+func parseTOMLMCPEntries(serversMap map[string]any) []parsedMCPEntry {
+	keys := sortedMapKeys(serversMap)
+	out := make([]parsedMCPEntry, 0, len(keys))
+	for _, id := range keys {
+		entryMap, ok := serversMap[id].(map[string]any)
+		if !ok || entryMap == nil {
+			continue
+		}
+		enabled := true
+		if disabled, ok := entryMap["disabled"].(bool); ok && disabled {
+			enabled = false
+		}
+		if en, ok := entryMap["enabled"].(bool); ok {
+			enabled = en
+		}
+		cmd := strings.TrimSpace(asString(entryMap["command"]))
+		rawURL := strings.TrimSpace(asString(entryMap["url"]))
+		transport := normalizeTransportName(asString(entryMap["type"]))
+		if transport == "" {
+			if rawURL != "" {
+				transport = "http"
+			} else if cmd != "" {
+				transport = "stdio"
+			}
+		}
+
+		srv := appcfg.MCPServerConfig{
+			ID:   id,
+			Name: id,
+		}
+		switch transport {
+		case "stdio":
+			if cmd == "" {
+				continue
+			}
+			srv.Transport = "stdio"
+			srv.Command = cmd
+			srv.Args = asStringSlice(entryMap["args"])
+			srv.Env = asStringMap(entryMap["env"])
+		case "http", "sse":
+			if rawURL == "" {
+				continue
+			}
+			srv.Transport = transport
+			srv.URL = rawURL
+			headers := asStringMap(entryMap["http_headers"])
+			if len(headers) == 0 {
+				headers = asStringMap(entryMap["headers"])
+			}
+			srv.Headers = headers
+		default:
+			continue
+		}
+		out = append(out, parsedMCPEntry{server: srv, enabled: enabled})
+	}
+	return out
+}
+
+func applyJSONMCPChange(agentID string, format formats.Format, raw, serverID string, server appcfg.MCPServerConfig, enabled bool) (string, bool, error) {
+	if strings.TrimSpace(raw) == "" {
+		if !enabled {
+			return raw, false, nil
+		}
+		raw = "{}\n"
+	}
+	root, err := formats.ParseJSONObject(raw)
+	if err != nil {
+		return "", false, err
+	}
+	containerKey := jsonMCPContainerKey(agentID)
+	var serversMap map[string]any
+	if existingVal, ok := root[containerKey]; ok && existingVal != nil {
+		casted, isObj := existingVal.(map[string]any)
+		if !isObj {
+			return "", false, i18n.NewError("t_err_sync_mcp_container_not_object", "Field {field} in config file is not an object; overwrite refused", i18n.Args{"field": containerKey}, nil)
+		}
+		serversMap = casted
+	} else {
+		serversMap = map[string]any{}
+	}
+
+	if enabled {
+		var existingEntry map[string]any
+		if prev, ok := serversMap[serverID].(map[string]any); ok {
+			existingEntry = prev
+		}
+		entry, err := buildJSONMCPEntry(agentID, server, existingEntry)
+		if err != nil {
+			return "", false, err
+		}
+		serversMap[serverID] = entry
+	} else {
+		if _, exists := serversMap[serverID]; !exists {
+			return raw, false, nil
+		}
+		delete(serversMap, serverID)
+	}
+
+	// 单层路径打补丁以便在 JSONC 含注释时触发原位替换
+	patched, err := formats.PatchJSONPath(raw, []string{containerKey}, serversMap)
+	if err != nil {
+		return "", false, err
+	}
+	// 当 JSONC 原先缺少顶层键导致回退重序列化时，尝试在末大括号前保注释插入
+	if format == formats.FormatJSONC && formats.HasJSONCComments(raw) && !formats.HasJSONCComments(patched) {
+		if inserted, ok := insertTopLevelJSONCKey(raw, containerKey, serversMap); ok {
+			if vErr := formats.Validate(formats.FormatJSONC, inserted); vErr == nil {
+				if verified, pErr := formats.ParseJSONObject(inserted); pErr == nil {
+					if _, hasKey := verified[containerKey]; hasKey {
+						return inserted, true, nil
+					}
+				}
+			}
+		}
+	}
+	return patched, true, nil
+}
+
+func buildJSONMCPEntry(agentID string, server appcfg.MCPServerConfig, existing map[string]any) (map[string]any, error) {
+	transport := effectiveTransport(server)
+	entry := make(map[string]any)
+	// 保留已有条目中的扩展字段（例如 timeout、autoApprove），并同步清除旧的禁用标记
+	for k, v := range existing {
+		if isManagedMCPTransportField(k) {
+			continue
+		}
+		if k == "disabled" {
+			if dis, ok := v.(bool); ok && dis {
+				continue
+			}
+		}
+		if k == "enabled" {
+			if en, ok := v.(bool); ok && !en {
+				continue
+			}
+		}
+		entry[k] = v
+	}
+
+	switch agentID {
+	case "opencode":
+		switch transport {
+		case "stdio":
+			cmdArr := make([]string, 0, 1+len(server.Args))
+			cmdArr = append(cmdArr, server.Command)
+			cmdArr = append(cmdArr, server.Args...)
+			entry["type"] = "local"
+			entry["command"] = cmdArr
+			if len(server.Env) > 0 {
+				entry["environment"] = cloneStringMap(server.Env)
+			}
+			entry["enabled"] = true
+		case "http", "sse":
+			entry["type"] = "remote"
+			entry["url"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+			entry["enabled"] = true
+		default:
+			return nil, i18n.NewError("t_err_sync_mcp_unsupported_transport", "Unsupported transport type: {transport}", i18n.Args{"transport": transport}, nil)
+		}
+		return entry, nil
+
+	case "gemini":
+		// Gemini CLI 不使用 type 字段，以 httpUrl 表示 streamable HTTP、url 表示 SSE
+		switch transport {
+		case "stdio":
+			entry["command"] = server.Command
+			if len(server.Args) > 0 {
+				entry["args"] = append([]string{}, server.Args...)
+			}
+			if len(server.Env) > 0 {
+				entry["env"] = cloneStringMap(server.Env)
+			}
+		case "http":
+			entry["httpUrl"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+		case "sse":
+			entry["url"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+		default:
+			return nil, i18n.NewError("t_err_sync_mcp_unsupported_transport", "Unsupported transport type: {transport}", i18n.Args{"transport": transport}, nil)
+		}
+		return entry, nil
+
+	case "antigravity":
+		switch transport {
+		case "stdio":
+			entry["command"] = server.Command
+			if len(server.Args) > 0 {
+				entry["args"] = append([]string{}, server.Args...)
+			}
+			if len(server.Env) > 0 {
+				entry["env"] = cloneStringMap(server.Env)
+			}
+			entry["disabled"] = false
+		case "http":
+			entry["url"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+			entry["disabled"] = false
+		default:
+			return nil, i18n.NewError("t_err_sync_mcp_antigravity_transport", "Antigravity only supports stdio and http transports, not {transport}", i18n.Args{"transport": transport}, nil)
+		}
+		return entry, nil
+
+	case "kiro":
+		switch transport {
+		case "stdio":
+			entry["command"] = server.Command
+			if len(server.Args) > 0 {
+				entry["args"] = append([]string{}, server.Args...)
+			}
+			if len(server.Env) > 0 {
+				entry["env"] = cloneStringMap(server.Env)
+			}
+			entry["disabled"] = false
+		case "http", "sse":
+			entry["url"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+			entry["disabled"] = false
+		default:
+			return nil, i18n.NewError("t_err_sync_mcp_unsupported_transport", "Unsupported transport type: {transport}", i18n.Args{"transport": transport}, nil)
+		}
+		return entry, nil
+
+	case "cursor":
+		switch transport {
+		case "stdio":
+			entry["command"] = server.Command
+			if len(server.Args) > 0 {
+				entry["args"] = append([]string{}, server.Args...)
+			}
+			if len(server.Env) > 0 {
+				entry["env"] = cloneStringMap(server.Env)
+			}
+		case "http", "sse":
+			entry["url"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+		default:
+			return nil, i18n.NewError("t_err_sync_mcp_unsupported_transport", "Unsupported transport type: {transport}", i18n.Args{"transport": transport}, nil)
+		}
+		return entry, nil
+
+	case "windsurf":
+		// Windsurf 官方采用 mcpServers，远程服务使用 serverUrl 字段
+		switch transport {
+		case "stdio":
+			entry["command"] = server.Command
+			if len(server.Args) > 0 {
+				entry["args"] = append([]string{}, server.Args...)
+			}
+			if len(server.Env) > 0 {
+				entry["env"] = cloneStringMap(server.Env)
+			}
+		case "http", "sse":
+			entry["serverUrl"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+		default:
+			return nil, i18n.NewError("t_err_sync_mcp_unsupported_transport", "Unsupported transport type: {transport}", i18n.Args{"transport": transport}, nil)
+		}
+		return entry, nil
+
+	case "zed":
+		// Zed 官方使用 context_servers，支持 command/args/env 或远程 url/headers
+		switch transport {
+		case "stdio":
+			entry["command"] = server.Command
+			if len(server.Args) > 0 {
+				entry["args"] = append([]string{}, server.Args...)
+			}
+			if len(server.Env) > 0 {
+				entry["env"] = cloneStringMap(server.Env)
+			}
+		case "http", "sse":
+			entry["url"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+		default:
+			return nil, i18n.NewError("t_err_sync_mcp_unsupported_transport", "Unsupported transport type: {transport}", i18n.Args{"transport": transport}, nil)
+		}
+		return entry, nil
+
+	case "cline", "roo", "kilocode":
+		// Cline / Roo Code / Kilo Code 使用 mcpServers + disabled: false，保留 autoApprove / alwaysAllow / timeout
+		switch transport {
+		case "stdio":
+			entry["command"] = server.Command
+			if len(server.Args) > 0 {
+				entry["args"] = append([]string{}, server.Args...)
+			}
+			if len(server.Env) > 0 {
+				entry["env"] = cloneStringMap(server.Env)
+			}
+			entry["disabled"] = false
+		case "http":
+			entry["type"] = "streamableHttp"
+			entry["url"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+			entry["disabled"] = false
+		case "sse":
+			entry["type"] = "sse"
+			entry["url"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+			entry["disabled"] = false
+		default:
+			return nil, i18n.NewError("t_err_sync_mcp_unsupported_transport", "Unsupported transport type: {transport}", i18n.Args{"transport": transport}, nil)
+		}
+		return entry, nil
+
+	case "copilot":
+		// GitHub Copilot CLI 官方 ~/.copilot/mcp-config.json 使用 type: local|http|sse + tools
+		if _, hasTools := entry["tools"]; !hasTools {
+			entry["tools"] = []string{"*"}
+		}
+		switch transport {
+		case "stdio":
+			entry["type"] = "local"
+			entry["command"] = server.Command
+			if len(server.Args) > 0 {
+				entry["args"] = append([]string{}, server.Args...)
+			}
+			if len(server.Env) > 0 {
+				entry["env"] = cloneStringMap(server.Env)
+			}
+		case "http", "sse":
+			entry["type"] = transport
+			entry["url"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+		default:
+			return nil, i18n.NewError("t_err_sync_mcp_unsupported_transport", "Unsupported transport type: {transport}", i18n.Args{"transport": transport}, nil)
+		}
+		return entry, nil
+
+	default:
+		// Claude Code / Claude Desktop / VS Code Copilot / OMP / Kimi / OpenClaw / WorkBuddy / CodeBuddy / ZCode 采用标准对象格式
+		switch transport {
+		case "stdio":
+			entry["type"] = "stdio"
+			entry["command"] = server.Command
+			if len(server.Args) > 0 {
+				entry["args"] = append([]string{}, server.Args...)
+			}
+			if len(server.Env) > 0 {
+				entry["env"] = cloneStringMap(server.Env)
+			}
+		case "http", "sse":
+			entry["type"] = transport
+			entry["url"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+		default:
+			return nil, i18n.NewError("t_err_sync_mcp_unsupported_transport", "Unsupported transport type: {transport}", i18n.Args{"transport": transport}, nil)
+		}
+		return entry, nil
+	}
+}
+
+func applyTOMLMCPChange(agentID, raw, serverID string, server appcfg.MCPServerConfig, enabled bool) (string, bool, error) {
+	if strings.TrimSpace(raw) != "" {
+		if _, err := formats.ParseTOML(raw); err != nil {
+			return "", false, err
+		}
+	}
+
+	cur := raw
+	deletedAny := false
+
+	// 仅在禁用/移除时才删除整棵节树；启用/更新时原地修补受管键，完整保留用户自定义的
+	// disabled_tools / enabled_tools / bearer_token_env_var / startup_timeout_sec / cwd 等权限与高级字段
+	if !enabled {
+		var deletedMain bool
+		var err error
+		cur, deletedMain, err = deleteTOMLSectionTree(cur, []string{"mcp_servers", serverID})
+		if err != nil {
+			return "", false, err
+		}
+		deletedAny = deletedMain
+
+		if parsed, pErr := formats.ParseTOML(cur); pErr == nil {
+			if tbl, ok := parsed["mcp_servers"].(map[string]any); ok {
+				if _, exists := tbl[serverID]; exists {
+					cur, err = formats.DeleteTOMLKey(cur, "mcp_servers", serverID)
+					if err != nil {
+						return "", false, err
+					}
+					deletedAny = true
+				}
+			}
+		}
+
+		if agentID == "codex" {
+			var deletedLegacy bool
+			cur, deletedLegacy, err = deleteTOMLSectionTree(cur, []string{"mcp", "servers", serverID})
+			if err != nil {
+				return "", false, err
+			}
+			if deletedLegacy {
+				deletedAny = true
+			}
+		}
+		return cur, deletedAny, nil
+	}
+
+	// 兼容从行内表形式迁移：提取已有额外键后转为标准节表，不丢用户权限配置
+	preservedExtra := map[string]any{}
+	if parsed, pErr := formats.ParseTOML(cur); pErr == nil {
+		if tbl, ok := parsed["mcp_servers"].(map[string]any); ok {
+			if existing, exists := tbl[serverID].(map[string]any); exists {
+				// 若原条目是 [mcp_servers] 下的行内表，先提取其余键再清理行内表键
+				for k, v := range existing {
+					preservedExtra[k] = v
+				}
+			}
+		}
+	}
+
+	// Codex 清理历史错误节 [mcp.servers.<id>]（不删标准 [mcp_servers.<id>]）
+	if agentID == "codex" {
+		var err error
+		cur, _, err = deleteTOMLSectionTree(cur, []string{"mcp", "servers", serverID})
+		if err != nil {
+			return "", false, err
+		}
+	}
+
+	// 若 [mcp_servers] 下存在行内表键，先删除该行内键（下文会在标准表 [mcp_servers.<id>] 中回写受管+保留键）
+	hadInlineKey := false
+	if parsed, pErr := formats.ParseTOML(cur); pErr == nil {
+		if tbl, ok := parsed["mcp_servers"].(map[string]any); ok {
+			if _, exists := tbl[serverID]; exists {
+				var derr error
+				next, derr := formats.DeleteTOMLKey(cur, "mcp_servers", serverID)
+				if derr == nil && next != cur {
+					cur = next
+					hadInlineKey = true
+				}
+			}
+		}
+	}
+
+	tablePath := formatTOMLTablePath("mcp_servers", serverID)
+	transport := effectiveTransport(server)
+	kv := make(map[string]any)
+	var keysToDelete []string
+
+	// Codex 与 Grok Build 均不写出 type 字段，按 command 或 url 推断传输类型
+	switch transport {
+	case "stdio":
+		kv["command"] = server.Command
+		keysToDelete = append(keysToDelete, "url", "headers", "http_headers")
+		if len(server.Args) > 0 {
+			kv["args"] = append([]string{}, server.Args...)
+		} else {
+			keysToDelete = append(keysToDelete, "args")
+		}
+		if len(server.Env) > 0 {
+			kv["env"] = cloneStringMap(server.Env)
+		} else {
+			keysToDelete = append(keysToDelete, "env")
+		}
+	case "http", "sse":
+		kv["url"] = server.URL
+		keysToDelete = append(keysToDelete, "command", "args", "env")
+		if len(server.Headers) > 0 {
+			if agentID == "grokbuild" {
+				kv["headers"] = cloneStringMap(server.Headers)
+				keysToDelete = append(keysToDelete, "http_headers")
+			} else {
+				kv["http_headers"] = cloneStringMap(server.Headers)
+				keysToDelete = append(keysToDelete, "headers")
+			}
+		} else {
+			keysToDelete = append(keysToDelete, "headers", "http_headers")
+		}
+	default:
+		return "", false, i18n.NewError("t_err_sync_mcp_unsupported_transport", "Unsupported transport type: {transport}", i18n.Args{"transport": transport}, nil)
+	}
+
+	if hadInlineKey {
+		managed := map[string]bool{"command": true, "args": true, "env": true, "url": true, "headers": true, "http_headers": true, "type": true, "enabled": true, "disabled": true}
+		for k, v := range preservedExtra {
+			if !managed[k] {
+				kv[k] = v
+			}
+		}
+	}
+
+	// 启用该服务时同步清除残留的禁用标记：若原先存在 enabled = false 则显式改为 enabled = true，
+	// 若原先存在 disabled = true 则删除该键，避免 Codex/Grok 仍按禁用状态忽略该服务
+	if en, ok := preservedExtra["enabled"].(bool); ok {
+		if !en {
+			kv["enabled"] = true
+		} else if hadInlineKey {
+			kv["enabled"] = true
+		}
+	}
+	if dis, ok := preservedExtra["disabled"].(bool); ok && dis {
+		keysToDelete = append(keysToDelete, "disabled")
+	} else if dis, ok := preservedExtra["disabled"].(bool); ok && !dis && hadInlineKey {
+		kv["disabled"] = false
+	}
+
+	// 删除需要清空的冲突/旧受管键（包括子节如 [mcp_servers.<id>.env] / [mcp_servers.<id>.http_headers]）
+	for _, dk := range keysToDelete {
+		var err error
+		cur, err = formats.DeleteTOMLKey(cur, tablePath, dk)
+		if err != nil {
+			return "", false, err
+		}
+		if dk == "env" || dk == "headers" || dk == "http_headers" {
+			cur, _, err = deleteTOMLSectionTree(cur, []string{"mcp_servers", serverID, dk})
+			if err != nil {
+				return "", false, err
+			}
+		}
+	}
+	// 当新写入 env/headers 时，清理同名子表防止与行内表重复冲突
+	if _, hasEnv := kv["env"]; hasEnv {
+		var err error
+		cur, _, err = deleteTOMLSectionTree(cur, []string{"mcp_servers", serverID, "env"})
+		if err != nil {
+			return "", false, err
+		}
+	}
+	if _, hasH := kv["headers"]; hasH {
+		var err error
+		cur, _, err = deleteTOMLSectionTree(cur, []string{"mcp_servers", serverID, "headers"})
+		if err != nil {
+			return "", false, err
+		}
+	}
+	if _, hasHH := kv["http_headers"]; hasHH {
+		var err error
+		cur, _, err = deleteTOMLSectionTree(cur, []string{"mcp_servers", serverID, "http_headers"})
+		if err != nil {
+			return "", false, err
+		}
+	}
+
+	updated, err := formats.UpsertTOMLTable(cur, tablePath, kv)
+	if err != nil {
+		return "", false, err
+	}
+	return updated, true, nil
+}
+
+func deleteTOMLSectionTree(src string, prefix []string) (string, bool, error) {
+	if strings.TrimSpace(src) == "" || len(prefix) == 0 {
+		return src, false, nil
+	}
+	lineEnding := "\n"
+	if strings.Contains(src, "\r\n") {
+		lineEnding = "\r\n"
+	}
+	lines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	deleting := false
+	deleted := false
+
+	for _, line := range lines {
+		if segs, ok := parseTOMLAnyHeaderSegments(line); ok {
+			if hasTOMLPathPrefix(segs, prefix) {
+				deleting = true
+				deleted = true
+				// 顺手去除被删节前的多余空行
+				if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
+					out = out[:len(out)-1]
+				}
+				continue
+			}
+			deleting = false
+		}
+		if deleting {
+			continue
+		}
+		out = append(out, line)
+	}
+	if !deleted {
+		return src, false, nil
+	}
+	for len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
+		out = out[:len(out)-1]
+	}
+	result := strings.Join(out, lineEnding)
+	if result != "" {
+		result += lineEnding
+	}
+	if err := formats.Validate(formats.FormatTOML, result); err != nil {
+		return "", false, err
+	}
+	return result, true, nil
+}
+
+func parseTOMLAnyHeaderSegments(line string) ([]string, bool) {
+	trimmed := strings.TrimSpace(stripTOMLLineComment(line))
+	if len(trimmed) < 3 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
+		return nil, false
+	}
+	inner := trimmed[1 : len(trimmed)-1]
+	if strings.HasPrefix(trimmed, "[[") && strings.HasSuffix(trimmed, "]]") && len(trimmed) >= 5 {
+		inner = trimmed[2 : len(trimmed)-2]
+	}
+	parts := splitTOMLHeaderSegments(strings.TrimSpace(inner))
+	if len(parts) == 0 {
+		return nil, false
+	}
+	return parts, true
+}
+
+func stripTOMLLineComment(line string) string {
+	inDouble := false
+	inSingle := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if inDouble {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inDouble = true
+		} else if ch == '\'' {
+			inSingle = true
+		} else if ch == '#' {
+			return line[:i]
+		}
+	}
+	return line
+}
+
+func splitTOMLHeaderSegments(path string) []string {
+	if path == "" {
+		return nil
+	}
+	var out []string
+	var cur strings.Builder
+	inQuote := byte(0)
+	escaped := false
+	for i := 0; i < len(path); i++ {
+		ch := path[i]
+		if inQuote != 0 {
+			cur.WriteByte(ch)
+			if inQuote == '"' {
+				if escaped {
+					escaped = false
+				} else if ch == '\\' {
+					escaped = true
+				} else if ch == '"' {
+					inQuote = 0
+				}
+			} else if ch == '\'' {
+				inQuote = 0
+			}
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			inQuote = ch
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '.' {
+			out = append(out, unquoteTOMLKey(cur.String()))
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	if cur.Len() > 0 {
+		out = append(out, unquoteTOMLKey(cur.String()))
+	}
+	return out
+}
+
+func unquoteTOMLKey(k string) string {
+	k = strings.TrimSpace(k)
+	if len(k) >= 2 && ((k[0] == '"' && k[len(k)-1] == '"') || (k[0] == '\'' && k[len(k)-1] == '\'')) {
+		if unq, err := strconv.Unquote(k); err == nil {
+			return unq
+		}
+		return k[1 : len(k)-1]
+	}
+	return k
+}
+
+func hasTOMLPathPrefix(segs, prefix []string) bool {
+	if len(segs) < len(prefix) {
+		return false
+	}
+	for i := range prefix {
+		if segs[i] != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func formatTOMLTablePath(parts ...string) string {
+	encoded := make([]string, len(parts))
+	for i, part := range parts {
+		if isBareTOMLSegment(part) {
+			encoded[i] = part
+		} else {
+			encoded[i] = strconv.Quote(part)
+		}
+	}
+	return strings.Join(encoded, ".")
+}
+
+func isBareTOMLSegment(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// insertTopLevelJSONCKey 在保留已有 JSONC 注释的前提下向根对象末尾追加一个新键
+func insertTopLevelJSONCKey(src, key string, value any) (string, bool) {
+	encodedVal, err := json.MarshalIndent(value, "  ", "  ")
+	if err != nil {
+		return "", false
+	}
+	encodedKey, err := json.Marshal(key)
+	if err != nil {
+		return "", false
+	}
+
+	closeIdx := findRootJSONCloseBrace(src)
+	if closeIdx <= 0 {
+		return "", false
+	}
+	prevTokenIdx := findLastNonCommentTokenBefore(src, closeIdx)
+	if prevTokenIdx < 0 {
+		return "", false
+	}
+
+	var b strings.Builder
+	b.Grow(len(src) + len(encodedVal) + 32)
+	prevCh := src[prevTokenIdx]
+	if prevCh == '{' || prevCh == ',' {
+		b.WriteString(src[:closeIdx])
+		if closeIdx > 0 && src[closeIdx-1] != '\n' {
+			b.WriteByte('\n')
+		}
+		b.WriteString("  ")
+		b.Write(encodedKey)
+		b.WriteString(": ")
+		b.Write(encodedVal)
+		b.WriteByte('\n')
+		b.WriteString(src[closeIdx:])
+	} else {
+		// 紧跟上一个值尾部补逗号，保留值后的行尾或块注释
+		b.WriteString(src[:prevTokenIdx+1])
+		b.WriteByte(',')
+		between := src[prevTokenIdx+1 : closeIdx]
+		b.WriteString(between)
+		if !strings.HasSuffix(between, "\n") {
+			b.WriteByte('\n')
+		}
+		b.WriteString("  ")
+		b.Write(encodedKey)
+		b.WriteString(": ")
+		b.Write(encodedVal)
+		b.WriteByte('\n')
+		b.WriteString(src[closeIdx:])
+	}
+	return b.String(), true
+}
+
+func findRootJSONCloseBrace(s string) int {
+	inString := false
+	escaped := false
+	inLine := false
+	inBlock := false
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inLine {
+			if ch == '\n' {
+				inLine = false
+			}
+			continue
+		}
+		if inBlock {
+			if ch == '*' && i+1 < len(s) && s[i+1] == '/' {
+				inBlock = false
+				i++
+			}
+			continue
+		}
+		if inString {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inString = true
+			continue
+		}
+		if ch == '/' && i+1 < len(s) {
+			if s[i+1] == '/' {
+				inLine = true
+				i++
+				continue
+			}
+			if s[i+1] == '*' {
+				inBlock = true
+				i++
+				continue
+			}
+		}
+		if ch == '{' {
+			depth++
+		} else if ch == '}' {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func findLastNonCommentTokenBefore(s string, limit int) int {
+	inString := false
+	escaped := false
+	inLine := false
+	inBlock := false
+	lastIdx := -1
+	for i := 0; i < limit; i++ {
+		ch := s[i]
+		if inLine {
+			if ch == '\n' {
+				inLine = false
+			}
+			continue
+		}
+		if inBlock {
+			if ch == '*' && i+1 < limit && s[i+1] == '/' {
+				inBlock = false
+				i++
+			}
+			continue
+		}
+		if inString {
+			lastIdx = i
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inString = true
+			lastIdx = i
+			continue
+		}
+		if ch == '/' && i+1 < limit {
+			if s[i+1] == '/' {
+				inLine = true
+				i++
+				continue
+			}
+			if s[i+1] == '*' {
+				inBlock = true
+				i++
+				continue
+			}
+		}
+		if ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' {
+			lastIdx = i
+		}
+	}
+	return lastIdx
+}
+
+func validateMCPServerForAgent(server appcfg.MCPServerConfig, agentID string) error {
+	transport := effectiveTransport(server)
+	switch transport {
+	case "stdio":
+		if strings.TrimSpace(server.Command) == "" {
+			return i18n.NewError("t_err_sync_mcp_stdio_missing_cmd", "stdio MCP server is missing command field", nil, nil)
+		}
+	case "http", "sse":
+		if strings.TrimSpace(server.URL) == "" {
+			return i18n.NewError("t_err_sync_mcp_missing_url", "{transport} MCP server is missing url field", i18n.Args{"transport": transport}, nil)
+		}
+		if agentID == "antigravity" && transport == "sse" {
+			return i18n.NewError("t_err_sync_mcp_antigravity_no_sse", "Antigravity only supports stdio and http transports, not sse", nil, nil)
+		}
+	default:
+		return i18n.NewError("t_err_sync_mcp_unsupported_transport", "Unsupported transport type: {transport}", i18n.Args{"transport": transport}, nil)
+	}
+	return nil
+}
+
+func jsonMCPContainerKey(agentID string) string {
+	switch agentID {
+	case "opencode":
+		return "mcp"
+	case "vscode_copilot":
+		return "servers"
+	case "zed":
+		return "context_servers"
+	default:
+		return "mcpServers"
+	}
+}
+
+func isManagedMCPTransportField(key string) bool {
+	switch key {
+	case "type", "command", "args", "env", "environment", "url", "httpUrl", "serverUrl", "headers", "http_headers", "enabled", "disabled":
+		return true
+	default:
+		return false
+	}
+}
+
+func mcpServerKey(server appcfg.MCPServerConfig) string {
+	if id := strings.TrimSpace(server.ID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(server.Name)
+}
+
+func effectiveTransport(server appcfg.MCPServerConfig) string {
+	if t := normalizeTransportName(server.Transport); t != "" {
+		return t
+	}
+	if strings.TrimSpace(server.URL) != "" {
+		return "http"
+	}
+	return "stdio"
+}
+
+func normalizeTransportName(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "stdio", "local":
+		return "stdio"
+	case "http", "remote", "streamable-http", "streamable_http", "streamablehttp":
+		return "http"
+	case "sse":
+		return "sse"
+	default:
+		return ""
+	}
+}
+
+func normalizeAgentID(agentID string) string {
+	id := strings.ToLower(strings.TrimSpace(agentID))
+	switch id {
+	case "grok":
+		return "grokbuild"
+	case "agy":
+		return "antigravity"
+	default:
+		return id
+	}
+}
+
+func agentDisplayName(agentID string) string {
+	switch normalizeAgentID(agentID) {
+	case "claude":
+		return "Claude Code"
+	case "claude_desktop":
+		return "Claude Desktop"
+	case "codex":
+		return "Codex CLI"
+	case "gemini":
+		return "Gemini CLI"
+	case "grokbuild":
+		return "Grok Build"
+	case "opencode":
+		return "OpenCode"
+	case "cursor":
+		return "Cursor"
+	case "kiro":
+		return "Kiro"
+	case "antigravity":
+		return "Antigravity"
+	case "copilot":
+		return "GitHub Copilot CLI"
+	case "vscode_copilot":
+		return "VS Code Copilot"
+	case "cline":
+		return "Cline"
+	case "roo":
+		return "Roo Code"
+	case "kilocode":
+		return "Kilo Code"
+	case "windsurf":
+		return "Windsurf"
+	case "zed":
+		return "Zed AI"
+	case "hermes":
+		return "Hermes Agent"
+	case "omp":
+		return "Oh My Pi"
+	case "kimi":
+		return "Kimi Code"
+	case "openclaw":
+		return "OpenClaw"
+	case "goose":
+		return "Goose"
+	case "continue":
+		return "Continue"
+	case "workbuddy":
+		return "WorkBuddy"
+	case "codebuddy":
+		return "CodeBuddy"
+	case "zcode":
+		return "ZCode"
+	case "agents", "shared":
+		return i18n.T("t_err_sync_shared_agents")
+	default:
+		return agentID
+	}
+}
+
+func envDisplayLabel(env envscan.Environment) string {
+	if label := strings.TrimSpace(env.Label); label != "" {
+		return label
+	}
+	if strings.TrimSpace(env.Distro) != "" {
+		return "WSL (" + strings.TrimSpace(env.Distro) + ")"
+	}
+	if strings.TrimSpace(env.ID) != "" {
+		return strings.TrimSpace(env.ID)
+	}
+	return string(env.Kind)
+}
+
+func cloneMCPServer(src appcfg.MCPServerConfig) appcfg.MCPServerConfig {
+	dst := src
+	if len(src.Args) > 0 {
+		dst.Args = append([]string{}, src.Args...)
+	}
+	dst.Env = cloneStringMap(src.Env)
+	dst.Headers = cloneStringMap(src.Headers)
+	if len(src.EnabledAgents) > 0 {
+		dst.EnabledAgents = make(map[string]bool, len(src.EnabledAgents))
+		for k, v := range src.EnabledAgents {
+			dst.EnabledAgents[k] = v
+		}
+	}
+	return dst
+}
+
+func backfillMCPServer(dst *appcfg.MCPServerConfig, src appcfg.MCPServerConfig) {
+	if dst.Transport == "" {
+		dst.Transport = src.Transport
+	}
+	if dst.Command == "" {
+		dst.Command = src.Command
+	}
+	if len(dst.Args) == 0 && len(src.Args) > 0 {
+		dst.Args = append([]string{}, src.Args...)
+	}
+	if dst.URL == "" {
+		dst.URL = src.URL
+	}
+	if len(dst.Env) == 0 && len(src.Env) > 0 {
+		dst.Env = cloneStringMap(src.Env)
+	}
+	if len(dst.Headers) == 0 && len(src.Headers) > 0 {
+		dst.Headers = cloneStringMap(src.Headers)
+	}
+}
+
+func cloneStringMap(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func asString(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func asStringSlice(v any) []string {
+	switch arr := v.(type) {
+	case []string:
+		if len(arr) == 0 {
+			return nil
+		}
+		return append([]string{}, arr...)
+	case []any:
+		out := make([]string, 0, len(arr))
+		for _, item := range arr {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func asStringMap(v any) map[string]string {
+	switch m := v.(type) {
+	case map[string]string:
+		return cloneStringMap(m)
+	case map[string]any:
+		out := make(map[string]string, len(m))
+		for k, val := range m {
+			if s, ok := val.(string); ok {
+				out[k] = s
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func sortedMapKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func fileExists(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func dirExists(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Clean(path))
+	return err == nil && info.IsDir()
+}
+
+// ResolveMCPServerSecrets 返回将 secretvault 密文透明解密后的 MCP 服务器副本（仅用于写入外部 Agent 配置或运行时体检）。
+func ResolveMCPServerSecrets(server appcfg.MCPServerConfig) appcfg.MCPServerConfig {
+	out := cloneMCPServer(server)
+	if len(out.Env) > 0 {
+		for k, v := range out.Env {
+			if secretvault.IsProtected(v) {
+				if plain, err := secretvault.Unprotect(v); err == nil {
+					out.Env[k] = plain
+				}
+			}
+		}
+	}
+	if len(out.Headers) > 0 {
+		for k, v := range out.Headers {
+			if secretvault.IsProtected(v) {
+				if plain, err := secretvault.Unprotect(v); err == nil {
+					out.Headers[k] = plain
+				}
+			}
+		}
+	}
+	return out
+}
+
+func parseZedMCPEntry(id string, m map[string]any) (parsedMCPEntry, bool) {
+	enabled := true
+	if dis, ok := m["disabled"].(bool); ok && dis {
+		enabled = false
+	}
+	if en, ok := m["enabled"].(bool); ok {
+		enabled = en
+	}
+	// Zed 兼容旧式嵌套 command 对象 {"command": {"path": "...", "args": [...], "env": {...}}}
+	if cmdObj, ok := m["command"].(map[string]any); ok {
+		cmdPath := strings.TrimSpace(asString(cmdObj["path"]))
+		if cmdPath == "" {
+			cmdPath = strings.TrimSpace(asString(cmdObj["command"]))
+		}
+		if cmdPath == "" {
+			return parsedMCPEntry{}, false
+		}
+		srv := appcfg.MCPServerConfig{
+			ID:        id,
+			Name:      id,
+			Transport: "stdio",
+			Command:   cmdPath,
+			Args:      asStringSlice(cmdObj["args"]),
+			Env:       asStringMap(cmdObj["env"]),
+		}
+		return parsedMCPEntry{server: srv, enabled: enabled}, true
+	}
+	return parseStandardJSONMCPEntry("zed", id, m)
+}
+
+// --- YAML MCP 解析与注释保真写入（Hermes / Goose / Continue） ---
+
+func parseYAMLMCPServers(agentID, raw string) ([]parsedMCPEntry, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var root map[string]any
+	if err := yaml.Unmarshal([]byte(raw), &root); err != nil {
+		return nil, i18n.NewError("t_err_formats_yaml_syntax", "YAML syntax error", nil, err)
+	}
+	if len(root) == 0 {
+		return nil, nil
+	}
+	switch agentID {
+	case "hermes":
+		m, ok := root["mcp_servers"].(map[string]any)
+		if !ok {
+			return nil, nil
+		}
+		return parseJSONMCPEntries("hermes", m), nil
+	case "goose":
+		exts, ok := root["extensions"].(map[string]any)
+		if !ok {
+			return nil, nil
+		}
+		return parseGooseYAMLEntries(exts), nil
+	case "continue":
+		rawVal, exists := root["mcpServers"]
+		if !exists || rawVal == nil {
+			return nil, nil
+		}
+		switch typed := rawVal.(type) {
+		case map[string]any:
+			return parseJSONMCPEntries("continue", typed), nil
+		case []any:
+			out := make([]parsedMCPEntry, 0, len(typed))
+			for idx, item := range typed {
+				m, ok := item.(map[string]any)
+				if !ok || m == nil {
+					continue
+				}
+				name := strings.TrimSpace(asString(m["name"]))
+				if name == "" {
+					name = strings.TrimSpace(asString(m["id"]))
+				}
+				if name == "" {
+					name = "mcp_" + strconv.Itoa(idx+1)
+				}
+				if parsed, ok := parseStandardJSONMCPEntry("continue", name, m); ok {
+					out = append(out, parsed)
+				}
+			}
+			return out, nil
+		}
+	}
+	return nil, nil
+}
+
+func parseGooseYAMLEntries(exts map[string]any) []parsedMCPEntry {
+	keys := sortedMapKeys(exts)
+	out := make([]parsedMCPEntry, 0, len(keys))
+	for _, id := range keys {
+		m, ok := exts[id].(map[string]any)
+		if !ok || m == nil {
+			continue
+		}
+		rawType := strings.ToLower(strings.TrimSpace(asString(m["type"])))
+		// 跳过 Goose 内置扩展（如 builtin developer / computercontroller）
+		if rawType == "builtin" || rawType == "platform" || rawType == "frontend" {
+			continue
+		}
+		enabled := true
+		if en, ok := m["enabled"].(bool); ok {
+			enabled = en
+		}
+		cmd := strings.TrimSpace(asString(m["cmd"]))
+		if cmd == "" {
+			cmd = strings.TrimSpace(asString(m["command"]))
+		}
+		uri := strings.TrimSpace(asString(m["uri"]))
+		if uri == "" {
+			uri = strings.TrimSpace(asString(m["url"]))
+		}
+		transport := normalizeTransportName(rawType)
+		if transport == "" {
+			if cmd != "" {
+				transport = "stdio"
+			} else if uri != "" {
+				transport = "http"
+			}
+		}
+		srv := appcfg.MCPServerConfig{
+			ID:   id,
+			Name: id,
+		}
+		if n := strings.TrimSpace(asString(m["name"])); n != "" {
+			srv.Name = n
+		}
+		switch transport {
+		case "stdio":
+			if cmd == "" {
+				continue
+			}
+			srv.Transport = "stdio"
+			srv.Command = cmd
+			srv.Args = asStringSlice(m["args"])
+			envs := asStringMap(m["envs"])
+			if len(envs) == 0 {
+				envs = asStringMap(m["env"])
+			}
+			srv.Env = envs
+		case "http", "sse":
+			if uri == "" {
+				continue
+			}
+			srv.Transport = transport
+			srv.URL = uri
+			srv.Headers = asStringMap(m["headers"])
+		default:
+			continue
+		}
+		out = append(out, parsedMCPEntry{server: srv, enabled: enabled})
+	}
+	return out
+}
+
+func yamlMCPContainerKey(agentID string) string {
+	switch agentID {
+	case "hermes":
+		return "mcp_servers"
+	case "goose":
+		return "extensions"
+	default:
+		return "mcpServers"
+	}
+}
+
+func applyYAMLMCPChange(agentID, raw, serverID string, server appcfg.MCPServerConfig, enabled bool) (string, bool, error) {
+	var doc yaml.Node
+	if strings.TrimSpace(raw) == "" {
+		if !enabled {
+			return raw, false, nil
+		}
+		doc = yaml.Node{
+			Kind: yaml.DocumentNode,
+			Content: []*yaml.Node{
+				{Kind: yaml.MappingNode, Tag: "!!map"},
+			},
+		}
+	} else {
+		if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
+			return "", false, i18n.NewError("t_err_formats_yaml_syntax", "YAML syntax error", nil, err)
+		}
+		if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+			if !enabled {
+				return raw, false, nil
+			}
+			doc = yaml.Node{
+				Kind: yaml.DocumentNode,
+				Content: []*yaml.Node{
+					{Kind: yaml.MappingNode, Tag: "!!map"},
+				},
+			}
+		}
+	}
+
+	rootMap := doc.Content[0]
+	if rootMap.Kind == yaml.ScalarNode && (rootMap.Tag == "!!null" || strings.TrimSpace(rootMap.Value) == "") {
+		if !enabled {
+			return raw, false, nil
+		}
+		rootMap.Kind = yaml.MappingNode
+		rootMap.Tag = "!!map"
+		rootMap.Value = ""
+		rootMap.Content = nil
+	}
+	if rootMap.Kind != yaml.MappingNode {
+		return "", false, i18n.NewError("t_err_formats_yaml_syntax", "YAML root must be a mapping", nil, nil)
+	}
+
+	containerKey := yamlMCPContainerKey(agentID)
+	containerNode := yamlMapLookup(rootMap, containerKey)
+
+	if !enabled {
+		if containerNode == nil {
+			return raw, false, nil
+		}
+		changed := false
+		if agentID == "continue" && containerNode.Kind == yaml.SequenceNode {
+			changed = yamlSeqDeleteByName(containerNode, serverID)
+		} else if containerNode.Kind == yaml.MappingNode {
+			changed = yamlMapDeleteKey(containerNode, serverID)
+		}
+		if !changed {
+			return raw, false, nil
+		}
+		out, err := encodeYAMLNode(&doc)
+		return out, true, err
+	}
+
+	// 启用 / 更新
+	if agentID == "continue" {
+		if containerNode == nil {
+			containerNode = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+			yamlMapSetNode(rootMap, containerKey, containerNode)
+		}
+		if containerNode.Kind == yaml.SequenceNode {
+			var existingMap map[string]any
+			idx := yamlSeqFindByName(containerNode, serverID)
+			if idx >= 0 {
+				_ = containerNode.Content[idx].Decode(&existingMap)
+			}
+			entry := buildYAMLMCPEntry(agentID, serverID, server, existingMap)
+			entryNode, err := toYAMLNode(entry)
+			if err != nil {
+				return "", false, err
+			}
+			if idx >= 0 {
+				containerNode.Content[idx] = entryNode
+			} else {
+				containerNode.Content = append(containerNode.Content, entryNode)
+			}
+			out, err := encodeYAMLNode(&doc)
+			return out, true, err
+		}
+		if containerNode.Kind != yaml.MappingNode {
+			return "", false, i18n.NewError("t_err_sync_mcp_container_not_object", "Field {field} in config file is not an object; overwrite refused", i18n.Args{"field": containerKey}, nil)
+		}
+	}
+
+	if containerNode == nil {
+		containerNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		yamlMapSetNode(rootMap, containerKey, containerNode)
+	} else if containerNode.Kind != yaml.MappingNode {
+		return "", false, i18n.NewError("t_err_sync_mcp_container_not_object", "Field {field} in config file is not an object; overwrite refused", i18n.Args{"field": containerKey}, nil)
+	}
+
+	var existingMap map[string]any
+	if prev := yamlMapLookup(containerNode, serverID); prev != nil {
+		_ = prev.Decode(&existingMap)
+	}
+	entry := buildYAMLMCPEntry(agentID, serverID, server, existingMap)
+	entryNode, err := toYAMLNode(entry)
+	if err != nil {
+		return "", false, err
+	}
+	yamlMapSetNode(containerNode, serverID, entryNode)
+	out, err := encodeYAMLNode(&doc)
+	return out, true, err
+}
+
+func buildYAMLMCPEntry(agentID, serverID string, server appcfg.MCPServerConfig, existing map[string]any) map[string]any {
+	transport := effectiveTransport(server)
+	entry := make(map[string]any)
+	for k, v := range existing {
+		if isManagedMCPTransportField(k) || k == "cmd" || k == "envs" || k == "uri" || k == "name" {
+			continue
+		}
+		entry[k] = v
+	}
+
+	switch agentID {
+	case "goose":
+		name := strings.TrimSpace(server.Name)
+		if name == "" {
+			name = serverID
+		}
+		entry["name"] = name
+		entry["enabled"] = true
+		switch transport {
+		case "stdio":
+			entry["type"] = "stdio"
+			entry["cmd"] = server.Command
+			if len(server.Args) > 0 {
+				entry["args"] = append([]string{}, server.Args...)
+			}
+			if len(server.Env) > 0 {
+				entry["envs"] = cloneStringMap(server.Env)
+			}
+		case "http":
+			entry["type"] = "streamable_http"
+			entry["uri"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+		case "sse":
+			entry["type"] = "sse"
+			entry["uri"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+		}
+		return entry
+
+	case "continue":
+		name := strings.TrimSpace(server.Name)
+		if name == "" {
+			name = serverID
+		}
+		entry["name"] = name
+		switch transport {
+		case "stdio":
+			entry["command"] = server.Command
+			if len(server.Args) > 0 {
+				entry["args"] = append([]string{}, server.Args...)
+			}
+			if len(server.Env) > 0 {
+				entry["env"] = cloneStringMap(server.Env)
+			}
+		case "http", "sse":
+			entry["type"] = transport
+			entry["url"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+		}
+		return entry
+
+	default:
+		// Hermes config.yaml: mcp_servers.<id>
+		switch transport {
+		case "stdio":
+			entry["command"] = server.Command
+			if len(server.Args) > 0 {
+				entry["args"] = append([]string{}, server.Args...)
+			}
+			if len(server.Env) > 0 {
+				entry["env"] = cloneStringMap(server.Env)
+			}
+		case "http", "sse":
+			entry["url"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+		}
+		return entry
+	}
+}
+
+func yamlMapLookup(m *yaml.Node, key string) *yaml.Node {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return m.Content[i+1]
+		}
+	}
+	return nil
+}
+
+func yamlMapSetNode(m *yaml.Node, key string, val *yaml.Node) {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			m.Content[i+1] = val
+			return
+		}
+	}
+	m.Content = append(m.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		val,
+	)
+}
+
+func yamlMapDeleteKey(m *yaml.Node, key string) bool {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			m.Content = append(m.Content[:i], m.Content[i+2:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func yamlSeqFindByName(seq *yaml.Node, name string) int {
+	if seq == nil || seq.Kind != yaml.SequenceNode {
+		return -1
+	}
+	for i, item := range seq.Content {
+		if item.Kind != yaml.MappingNode {
+			continue
+		}
+		if n := yamlMapLookup(item, "name"); n != nil && strings.EqualFold(strings.TrimSpace(n.Value), name) {
+			return i
+		}
+		if id := yamlMapLookup(item, "id"); id != nil && strings.EqualFold(strings.TrimSpace(id.Value), name) {
+			return i
+		}
+	}
+	return -1
+}
+
+func yamlSeqDeleteByName(seq *yaml.Node, name string) bool {
+	idx := yamlSeqFindByName(seq, name)
+	if idx < 0 {
+		return false
+	}
+	seq.Content = append(seq.Content[:idx], seq.Content[idx+1:]...)
+	return true
+}
+
+func toYAMLNode(v any) (*yaml.Node, error) {
+	raw, err := yaml.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
+		return doc.Content[0], nil
+	}
+	return &doc, nil
+}
+
+func encodeYAMLNode(doc *yaml.Node) (string, error) {
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(doc); err != nil {
+		return "", err
+	}
+	if err := enc.Close(); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
+// --- JSON 片段智能解析、内置高频 MCP 模板库与智能归并 ---
+
+// ParseMCPJSONSnippet 自动解析 mcpServers / servers / mcp / context_servers 包装对象、命名映射或单条服务器 JSON/JSONC 片段。
+func ParseMCPJSONSnippet(raw string) ([]appcfg.MCPServerConfig, error) {
+	cleaned := stripMarkdownCodeFence(strings.TrimSpace(raw))
+	if cleaned == "" {
+		return nil, i18n.NewError("t_err_sync_p2_mcp_snippet_empty", "MCP JSON snippet cannot be empty", nil, nil)
+	}
+	obj, err := formats.ParseJSONObject(cleaned)
+	if err != nil {
+		return nil, i18n.NewError("t_err_sync_p2_mcp_snippet_invalid_json", "Invalid MCP JSON snippet", nil, err)
+	}
+
+	var parsed []parsedMCPEntry
+	// 1. 识别常见包装字段（mcpServers / servers / mcp / context_servers）
+	for _, container := range []struct {
+		key     string
+		agentID string
+	}{
+		{"mcpServers", "claude"},
+		{"servers", "vscode_copilot"},
+		{"mcp", "opencode"},
+		{"context_servers", "zed"},
+	} {
+		if val, exists := obj[container.key]; exists && val != nil {
+			if m, ok := val.(map[string]any); ok {
+				parsed = append(parsed, parseJSONMCPEntries(container.agentID, m)...)
+			}
+		}
+	}
+
+	// 2. 单条服务器对象片段（直接包含 command / url / httpUrl / serverUrl）
+	if len(parsed) == 0 && looksLikeSingleMCPObject(obj) {
+		id := strings.TrimSpace(asString(obj["id"]))
+		name := strings.TrimSpace(asString(obj["name"]))
+		if id == "" {
+			id = name
+		}
+		if id == "" {
+			id = inferMCPIDFromObject(obj)
+		}
+		if name == "" {
+			name = id
+		}
+		var entry parsedMCPEntry
+		var ok bool
+		if _, isArr := obj["command"].([]any); isArr {
+			entry, ok = parseOpenCodeMCPEntry(id, obj)
+		} else if _, isObj := obj["command"].(map[string]any); isObj {
+			entry, ok = parseZedMCPEntry(id, obj)
+		} else {
+			entry, ok = parseStandardJSONMCPEntry("claude", id, obj)
+		}
+		if ok {
+			entry.server.ID = sanitizeMCPID(id)
+			entry.server.Name = name
+			parsed = append(parsed, entry)
+		}
+	}
+
+	// 3. 无外层包装的命名映射（例如 {"filesystem": {"command": "npx", ...}}）
+	if len(parsed) == 0 {
+		for _, k := range sortedMapKeys(obj) {
+			sub, ok := obj[k].(map[string]any)
+			if !ok || !looksLikeSingleMCPObject(sub) {
+				continue
+			}
+			var entry parsedMCPEntry
+			var parsedOK bool
+			if _, isArr := sub["command"].([]any); isArr {
+				entry, parsedOK = parseOpenCodeMCPEntry(k, sub)
+			} else if _, isObj := sub["command"].(map[string]any); isObj {
+				entry, parsedOK = parseZedMCPEntry(k, sub)
+			} else {
+				entry, parsedOK = parseStandardJSONMCPEntry("claude", k, sub)
+			}
+			if parsedOK {
+				parsed = append(parsed, entry)
+			}
+		}
+	}
+
+	if len(parsed) == 0 {
+		return nil, i18n.NewError("t_err_sync_p2_mcp_snippet_no_servers", "No valid MCP server definitions found in JSON snippet", nil, nil)
+	}
+
+	dedup := make(map[string]appcfg.MCPServerConfig, len(parsed))
+	for _, p := range parsed {
+		srv := cloneMCPServer(p.server)
+		srv.ID = sanitizeMCPID(mcpServerKey(srv))
+		if srv.ID == "" {
+			continue
+		}
+		if strings.TrimSpace(srv.Name) == "" {
+			srv.Name = srv.ID
+		}
+		if !p.enabled {
+			srv.Disabled = true
+		}
+		if srv.EnabledAgents == nil {
+			srv.EnabledAgents = map[string]bool{"claude": true, "codex": true}
+		}
+		dedup[srv.ID] = srv
+	}
+
+	out := make([]appcfg.MCPServerConfig, 0, len(dedup))
+	for _, srv := range dedup {
+		out = append(out, srv)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	return out, nil
+}
+
+func stripMarkdownCodeFence(s string) string {
+	if !strings.HasPrefix(s, "```") {
+		return s
+	}
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	if len(lines) < 2 {
+		return s
+	}
+	start := 1
+	end := len(lines)
+	for end > start && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	if end > start && strings.HasPrefix(strings.TrimSpace(lines[end-1]), "```") {
+		end--
+	}
+	return strings.TrimSpace(strings.Join(lines[start:end], "\n"))
+}
+
+func looksLikeSingleMCPObject(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	for _, k := range []string{"command", "url", "httpUrl", "serverUrl"} {
+		if v, ok := m[k]; ok && v != nil {
+			switch x := v.(type) {
+			case string:
+				if strings.TrimSpace(x) != "" {
+					return true
+				}
+			case []any, map[string]any:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func inferMCPIDFromObject(m map[string]any) string {
+	for _, arg := range asStringSlice(m["args"]) {
+		if strings.HasPrefix(arg, "@") || strings.Contains(arg, "mcp") || strings.Contains(arg, "server-") {
+			seg := arg
+			if idx := strings.LastIndex(seg, "/"); idx >= 0 {
+				seg = seg[idx+1:]
+			}
+			if idx := strings.Index(seg, "@"); idx > 0 {
+				seg = seg[:idx]
+			}
+			seg = strings.TrimPrefix(seg, "server-")
+			seg = strings.TrimPrefix(seg, "mcp-server-")
+			seg = strings.TrimSuffix(seg, "-mcp")
+			if cleaned := sanitizeMCPID(seg); cleaned != "" {
+				return cleaned
+			}
+		}
+	}
+	for _, key := range []string{"url", "httpUrl", "serverUrl"} {
+		if rawU := strings.TrimSpace(asString(m[key])); rawU != "" {
+			if u, err := url.Parse(rawU); err == nil && u.Hostname() != "" {
+				host := strings.TrimPrefix(u.Hostname(), "mcp.")
+				if dot := strings.IndexByte(host, '.'); dot > 0 {
+					host = host[:dot]
+				}
+				if cleaned := sanitizeMCPID(host); cleaned != "" {
+					return cleaned
+				}
+			}
+		}
+	}
+	if cmd := strings.TrimSpace(asString(m["command"])); cmd != "" {
+		base := strings.TrimSuffix(filepath.Base(cmd), filepath.Ext(cmd))
+		if cleaned := sanitizeMCPID(base); cleaned != "" && cleaned != "npx" && cleaned != "uvx" && cleaned != "node" && cleaned != "python" {
+			return cleaned
+		}
+	}
+	return "custom_mcp"
+}
+
+func sanitizeMCPID(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-':
+			b.WriteRune(r)
+		case r == ' ' || r == '.' || r == '/':
+			b.WriteByte('_')
+		}
+	}
+	return strings.Trim(b.String(), "_-")
+}
+
+// MCPTemplate 描述内置官方高频 MCP 一键模板
+type MCPTemplate struct {
+	ID          string                 `json:"id"`
+	Name        string                 `json:"name"`
+	Category    string                 `json:"category"`
+	DescKey     string                 `json:"descKey"`
+	DefaultDesc string                 `json:"defaultDesc"`
+	DocsURL     string                 `json:"docsUrl,omitempty"`
+	RequiredEnv []string               `json:"requiredEnv,omitempty"`
+	Server      appcfg.MCPServerConfig `json:"server"`
+}
+
+// BuiltinMCPTemplates 返回精选 8 款官方高频 MCP 模板，支持一键加入并编辑参数/密钥。
+func BuiltinMCPTemplates() []MCPTemplate {
+	return []MCPTemplate{
+		{
+			ID:          "filesystem",
+			Name:        "Filesystem",
+			Category:    "core",
+			DescKey:     "t_mcp_tpl_filesystem_desc",
+			DefaultDesc: "Official local file read/write/search MCP server scoped to allowed directories",
+			DocsURL:     "https://github.com/modelcontextprotocol/servers",
+			Server: appcfg.MCPServerConfig{
+				ID:            "filesystem",
+				Name:          "filesystem",
+				Transport:     "stdio",
+				Command:       "npx",
+				Args:          []string{"-y", "@modelcontextprotocol/server-filesystem", "."},
+				EnabledAgents: map[string]bool{"claude": true, "codex": true},
+			},
+		},
+		{
+			ID:          "github",
+			Name:        "GitHub",
+			Category:    "devtools",
+			DescKey:     "t_mcp_tpl_github_desc",
+			DefaultDesc: "Manage repositories, issues, pull requests, and code search via GitHub API",
+			DocsURL:     "https://github.com/modelcontextprotocol/servers",
+			RequiredEnv: []string{"GITHUB_PERSONAL_ACCESS_TOKEN"},
+			Server: appcfg.MCPServerConfig{
+				ID:            "github",
+				Name:          "github",
+				Transport:     "stdio",
+				Command:       "npx",
+				Args:          []string{"-y", "@modelcontextprotocol/server-github"},
+				Env:           map[string]string{"GITHUB_PERSONAL_ACCESS_TOKEN": ""},
+				EnabledAgents: map[string]bool{"claude": true, "codex": true},
+			},
+		},
+		{
+			ID:          "fetch",
+			Name:        "Fetch",
+			Category:    "web",
+			DescKey:     "t_mcp_tpl_fetch_desc",
+			DefaultDesc: "Fetch web pages and convert HTML into clean Markdown for LLM context",
+			DocsURL:     "https://github.com/modelcontextprotocol/servers",
+			Server: appcfg.MCPServerConfig{
+				ID:            "fetch",
+				Name:          "fetch",
+				Transport:     "stdio",
+				Command:       "uvx",
+				Args:          []string{"mcp-server-fetch"},
+				EnabledAgents: map[string]bool{"claude": true, "codex": true},
+			},
+		},
+		{
+			ID:          "context7",
+			Name:        "Context7",
+			Category:    "docs",
+			DescKey:     "t_mcp_tpl_context7_desc",
+			DefaultDesc: "Up-to-date official library documentation and code examples injection",
+			DocsURL:     "https://context7.com",
+			Server: appcfg.MCPServerConfig{
+				ID:            "context7",
+				Name:          "context7",
+				Transport:     "stdio",
+				Command:       "npx",
+				Args:          []string{"-y", "@upstash/context7-mcp@latest"},
+				EnabledAgents: map[string]bool{"claude": true, "codex": true},
+			},
+		},
+		{
+			ID:          "postgres",
+			Name:        "PostgreSQL",
+			Category:    "data",
+			DescKey:     "t_mcp_tpl_postgres_desc",
+			DefaultDesc: "Read-only schema inspection and SQL query execution against PostgreSQL",
+			DocsURL:     "https://github.com/modelcontextprotocol/servers",
+			Server: appcfg.MCPServerConfig{
+				ID:            "postgres",
+				Name:          "postgres",
+				Transport:     "stdio",
+				Command:       "npx",
+				Args:          []string{"-y", "@modelcontextprotocol/server-postgres", "postgresql://localhost/mydb"},
+				EnabledAgents: map[string]bool{"claude": true, "codex": true},
+			},
+		},
+		{
+			ID:          "playwright",
+			Name:        "Playwright",
+			Category:    "web",
+			DescKey:     "t_mcp_tpl_playwright_desc",
+			DefaultDesc: "Official browser automation, accessibility snapshots, and E2E testing",
+			DocsURL:     "https://github.com/microsoft/playwright-mcp",
+			Server: appcfg.MCPServerConfig{
+				ID:            "playwright",
+				Name:          "playwright",
+				Transport:     "stdio",
+				Command:       "npx",
+				Args:          []string{"-y", "@playwright/mcp@latest"},
+				EnabledAgents: map[string]bool{"claude": true, "codex": true},
+			},
+		},
+		{
+			ID:          "memory",
+			Name:        "Memory",
+			Category:    "core",
+			DescKey:     "t_mcp_tpl_memory_desc",
+			DefaultDesc: "Persistent local knowledge-graph memory across sessions and tasks",
+			DocsURL:     "https://github.com/modelcontextprotocol/servers",
+			Server: appcfg.MCPServerConfig{
+				ID:            "memory",
+				Name:          "memory",
+				Transport:     "stdio",
+				Command:       "npx",
+				Args:          []string{"-y", "@modelcontextprotocol/server-memory"},
+				EnabledAgents: map[string]bool{"claude": true, "codex": true},
+			},
+		},
+		{
+			ID:          "sequential_thinking",
+			Name:        "Sequential Thinking",
+			Category:    "core",
+			DescKey:     "t_mcp_tpl_sequential_desc",
+			DefaultDesc: "Structured multi-step reasoning and problem decomposition tool",
+			DocsURL:     "https://github.com/modelcontextprotocol/servers",
+			Server: appcfg.MCPServerConfig{
+				ID:            "sequential_thinking",
+				Name:          "sequential-thinking",
+				Transport:     "stdio",
+				Command:       "npx",
+				Args:          []string{"-y", "@modelcontextprotocol/server-sequential-thinking"},
+				EnabledAgents: map[string]bool{"claude": true, "codex": true},
+			},
+		},
+	}
+}
+
+// MergeMCPServers 将新导入的 MCP 服务器智能归并到已有列表（保留既有配置与自建项，绝不暴力覆盖）。
+func MergeMCPServers(existing, incoming []appcfg.MCPServerConfig) (merged []appcfg.MCPServerConfig, added int, updated int) {
+	out := make([]appcfg.MCPServerConfig, 0, len(existing)+len(incoming))
+	indexByKey := make(map[string]int, len(existing))
+	for _, srv := range existing {
+		cloned := cloneMCPServer(srv)
+		key := strings.ToLower(mcpServerKey(cloned))
+		if key != "" {
+			indexByKey[key] = len(out)
+		}
+		out = append(out, cloned)
+	}
+
+	for _, inc := range incoming {
+		cloned := cloneMCPServer(inc)
+		key := strings.ToLower(mcpServerKey(cloned))
+		if key == "" {
+			continue
+		}
+		if idx, found := indexByKey[key]; found {
+			dst := &out[idx]
+			changed := false
+			if dst.EnabledAgents == nil {
+				dst.EnabledAgents = map[string]bool{}
+			}
+			for ag, en := range cloned.EnabledAgents {
+				if en && !dst.EnabledAgents[ag] {
+					dst.EnabledAgents[ag] = true
+					changed = true
+				} else if _, exists := dst.EnabledAgents[ag]; !exists {
+					dst.EnabledAgents[ag] = en
+				}
+			}
+			beforeCmd, beforeURL := dst.Command, dst.URL
+			beforeArgs, beforeEnv, beforeHdr := len(dst.Args), len(dst.Env), len(dst.Headers)
+			backfillMCPServer(dst, cloned)
+			if dst.Command != beforeCmd || dst.URL != beforeURL || len(dst.Args) != beforeArgs || len(dst.Env) != beforeEnv || len(dst.Headers) != beforeHdr {
+				changed = true
+			}
+			if changed {
+				updated++
+			}
+			continue
+		}
+		indexByKey[key] = len(out)
+		out = append(out, cloned)
+		added++
+	}
+	return out, added, updated
+}

@@ -1,0 +1,53 @@
+# Build outputs & native binaries
+app/.mygo/
+app/agent_deck.exe
+app/ghostty-vt.dll
+app/zvec_c_api.dll
+app/lib/
+app/native_libs/
+app/dist/
+app/rsrc_windows_amd64.syso
+dist/
+release/
+website/node_modules/
+website/dist/
+*.exe
+*.dll
+*.zip
+*.syso
+
+# Local secrets, credentials & release env (NEVER commit!)
+.env
+.env.local
+.env.release
+.env.release.local
+.env.*.local
+!.env.release.example
+secrets/
+credentials/
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+*.secrets
+
+# Local dev data, temp & verification artifacts
+dev_data/
+.agent_tmp/
+.tmp.*
+*.tmp
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.db-log
+*.duckdb
+*.duckdb.wal
+*.parquet
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

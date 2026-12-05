@@ -1,0 +1,1595 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	appcfg "agent_deck/internal/core/config"
+	envscan "agent_deck/internal/core/env"
+	"agent_deck/internal/core/host"
+	"agent_deck/internal/core/telemetry"
+	"agent_deck/internal/core/uikit"
+	"agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/kit/filelock"
+	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/uistore"
+	codews "agent_deck/internal/modules/code_workspace"
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+)
+
+const workspaceTopBarHeight = float32(42)
+
+// RoutePayload describes structured navigation arguments when jumping into the code workspace module.
+type RoutePayload struct {
+	Path      string
+	Line      int
+	Col       int
+	Layout    codews.LayoutMode
+	GitReview string
+	Worktrees string
+}
+
+// Module implements the standalone vertical UI feature for Code Workspace + Git Workspace.
+type Module struct {
+	host            host.HostContext
+	focusContext    *ui.Context
+	radarRunner     uistore.LatestRunner
+	lastRadarPollAt time.Time
+
+	codeWS   codeWorkspaceUIState
+	cwsPower *codeWorkspacePowerState
+	gitUI    *gitWorkspaceUIState
+	term     embeddedTermState
+
+	// Async jump state for terminal error links / external JumpToLocation calls.
+	pendingJumpPath string
+	pendingJumpLine int
+	pendingJumpCol  int
+	pendingJumpGen  uint64
+
+	// Local quit/runtime guards.
+	quitting        bool
+	quitSaveBusy    bool
+	quitApproved    bool
+	cachedThemeDark bool
+
+	// SaveCoordinator participants backed by uistore.SerialSaveQueue.
+	stateSavePart *host.SerialSaveParticipant[codeWorkspaceSaveSnap]
+
+	// Optional hook used by tests to capture/step UI-thread async callbacks deterministically.
+	uiUpdateHook func(func())
+
+	unsubLocale func()
+	unsubConfig func()
+}
+
+var (
+	_ host.Feature               = (*Module)(nil)
+	_ host.OverlayProvider       = (*Module)(nil)
+	_ host.LifecycleHook         = (*Module)(nil)
+	_ host.BackgroundTicker      = (*Module)(nil)
+	_ host.ExternalNavProvider   = (*Module)(nil)
+	_ host.CommandProvider       = (*Module)(nil)
+	_ host.ShortcutProvider      = (*Module)(nil)
+	_ host.DemoLoader            = (*Module)(nil)
+	_ host.RouteReceiver         = (*Module)(nil)
+	_ host.AwakeActivityProvider = (*Module)(nil)
+	_ host.CodeWorkspacePort     = (*Module)(nil)
+	_ host.ActiveTerminalTarget  = (*Module)(nil)
+)
+
+// New creates a standalone Code Workspace vertical feature module.
+func New() *Module {
+	m := &Module{}
+	m.initCodeWorkspaceState()
+	m.initEmbeddedTerminalState()
+	return m
+}
+
+// ID returns the canonical module identifier.
+func (m *Module) ID() host.ModuleID {
+	return host.ModuleCodeWorkspace
+}
+
+// Meta returns module metadata (Hidden: true as Code Workspace is hosted via sidebar workspace mode).
+func (m *Module) Meta() host.ModuleMeta {
+	return host.ModuleMeta{
+		ID:       host.ModuleCodeWorkspace,
+		Group:    host.GroupTools,
+		LabelKey: "t_codews_mode_workbench",
+		DescKey:  "t_codews_sidebar_subtitle",
+		Icon:     uikit.IconCode,
+		Hidden:   true,
+	}
+}
+
+// Init binds the host context, registers CodeWorkspacePort and save queues, and loads workspace state.
+func (m *Module) Init(h host.HostContext) error {
+	m.host = h
+	m.quitting = false
+	m.quitSaveBusy = false
+	m.quitApproved = false
+
+	m.initEmbeddedTerminalState()
+	m.loadCodeWorkspaceData()
+	m.registerSaveQueues(h)
+
+	if h != nil {
+		host.ProvideService[host.CodeWorkspacePort](h, m)
+		if bus := h.Events(); bus != nil {
+			m.unsubLocale = uistore.Subscribe(bus, func(_ host.LocaleChangedEvent) {
+				if m.isDemo() {
+					m.RefreshDemoLocalizedData()
+				}
+			})
+			m.unsubConfig = uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
+				m.applyTerminalAppearanceToAll()
+			})
+		}
+	}
+	return nil
+}
+
+// Render renders the main Code Workspace editing/terminal/canvas stage.
+func (m *Module) Render(c *ui.Context, p uikit.Palette) {
+	m.focusContext = c
+	m.cachedThemeDark = p.Dark
+	m.syncGitPalette(p)
+	m.tryApplyPendingWorkspaceJump()
+	m.renderCodeWorkspaceMainArea(c, p)
+}
+
+// RegisterOverlays registers all Code Workspace and Git Workspace modals onto the host OverlayStack.
+func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
+	if stack == nil {
+		return
+	}
+	stack.Register(host.OverlaySpec{
+		ID:     "codews.quick_open",
+		Kind:   uistore.OverlayModal,
+		Order:  36,
+		IsOpen: func() bool { return m.codeWS.QuickOpen.Open },
+		OnEscape: func() bool {
+			if !m.codeWS.QuickOpen.Open {
+				return false
+			}
+			m.codeWS.QuickOpen.Open = false
+			return true
+		},
+		Render: m.renderQuickOpenModal,
+	})
+	stack.Register(host.OverlaySpec{
+		ID:     "codews.import",
+		Kind:   uistore.OverlayModal,
+		Order:  37,
+		IsOpen: func() bool { return m.codeWS.ImportModal.Open },
+		OnEscape: func() bool {
+			if !m.codeWS.ImportModal.Open {
+				return false
+			}
+			if !m.codeWS.ImportModal.Committing {
+				m.codeWS.ImportModal.Open = false
+			}
+			return true
+		},
+		Render: m.renderWorkspaceImportModal,
+	})
+	stack.Register(host.OverlaySpec{
+		ID:     "codews.create",
+		Kind:   uistore.OverlayModal,
+		Order:  38,
+		IsOpen: func() bool { return m.codeWS.CreateModal.Open },
+		OnEscape: func() bool {
+			if !m.codeWS.CreateModal.Open {
+				return false
+			}
+			if !m.codeWS.CreateModal.Busy {
+				m.codeWS.CreateModal.Open = false
+			}
+			return true
+		},
+		Render: m.renderWorkspaceCreateModal,
+	})
+	stack.Register(host.OverlaySpec{
+		ID:     "codews.rename_folder",
+		Kind:   uistore.OverlayModal,
+		Order:  39,
+		IsOpen: func() bool { return m.codeWS.RenameModal.Open },
+		OnEscape: func() bool {
+			if !m.codeWS.RenameModal.Open {
+				return false
+			}
+			m.codeWS.RenameModal.Open = false
+			return true
+		},
+		Render: m.renderWorkspaceRenameFolderModal,
+	})
+	stack.Register(host.OverlaySpec{
+		ID:    "codews.search",
+		Kind:  uistore.OverlayModal,
+		Order: 40,
+		IsOpen: func() bool {
+			return m.cwsPower != nil && m.cwsPower.SearchModal.Open
+		},
+		OnEscape: func() bool {
+			if m.cwsPower == nil || !m.cwsPower.SearchModal.Open {
+				return false
+			}
+			m.closeWorkspaceSearchModal()
+			return true
+		},
+		Render: m.renderWorkspaceSearchModal,
+	})
+	stack.Register(host.OverlaySpec{
+		ID:    "codews.external_diff",
+		Kind:  uistore.OverlayModal,
+		Order: 41,
+		IsOpen: func() bool {
+			return m.cwsPower != nil && m.cwsPower.ExtDiffModal.Open
+		},
+		OnEscape: func() bool {
+			if m.cwsPower == nil || !m.cwsPower.ExtDiffModal.Open {
+				return false
+			}
+			m.cwsPower.ExtDiffModal.Open = false
+			return true
+		},
+		Render: m.renderExternalDiffModal,
+	})
+	stack.Register(host.OverlaySpec{
+		ID:    "codews.tree_entry",
+		Kind:  uistore.OverlayModal,
+		Order: 42,
+		IsOpen: func() bool {
+			return m.cwsPower != nil && m.cwsPower.TreeModal.Open
+		},
+		OnEscape: func() bool {
+			if m.cwsPower == nil || !m.cwsPower.TreeModal.Open {
+				return false
+			}
+			if !m.cwsPower.TreeModal.Busy {
+				m.cwsPower.TreeModal.Open = false
+			}
+			return true
+		},
+		Render: m.renderTreeEntryInputModal,
+	})
+	stack.Register(host.OverlaySpec{
+		ID:    "codews.scene_presets",
+		Kind:  uistore.OverlayModal,
+		Order: 43,
+		IsOpen: func() bool {
+			return m.cwsPower != nil && m.cwsPower.SceneModal.Open
+		},
+		OnEscape: func() bool {
+			if m.cwsPower == nil || !m.cwsPower.SceneModal.Open {
+				return false
+			}
+			m.cwsPower.SceneModal.Open = false
+			return true
+		},
+		Render: m.renderScenePresetsModal,
+	})
+	stack.Register(host.OverlaySpec{
+		ID:    "codews.git_review",
+		Kind:  uistore.OverlayModal,
+		Order: 44,
+		IsOpen: func() bool {
+			return m.gitUI != nil && m.gitUI.Review.Open
+		},
+		OnEscape: func() bool {
+			if m.gitUI == nil || !m.gitUI.Review.Open {
+				return false
+			}
+			if !m.gitUI.Review.Committing {
+				m.gitUI.Review.Open = false
+			}
+			return true
+		},
+		Render: m.renderGitReviewModal,
+	})
+	stack.Register(host.OverlaySpec{
+		ID:    "codews.git_worktree",
+		Kind:  uistore.OverlayModal,
+		Order: 45,
+		IsOpen: func() bool {
+			return m.gitUI != nil && m.gitUI.Worktree.Open
+		},
+		OnEscape: func() bool {
+			if m.gitUI == nil || !m.gitUI.Worktree.Open {
+				return false
+			}
+			if !m.gitUI.Worktree.Busy {
+				m.gitUI.Worktree.Open = false
+			}
+			return true
+		},
+		Render: m.renderWorktreeManagerModal,
+	})
+}
+
+// --- host.LifecycleHook ---
+
+func (m *Module) OnEnter() {
+	if len(m.term.Profiles) == 0 {
+		m.refreshTerminalProfiles()
+	}
+	if !m.isDemo() {
+		if m.shouldRunWorkspaceIOAsync() {
+			m.refreshManagedWorkspacesAsync()
+		} else {
+			m.refreshManagedWorkspaces()
+		}
+	}
+}
+
+func (m *Module) OnLeave() {}
+
+// BeforeQuit flushes source drafts, code_workspace.json, and active .deck_ws.json before exiting.
+// Returns a QuitBlocker if an operation is in progress or persistence fails (e.g. read-only mode with unsaved drafts).
+func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
+	if m.isDemo() {
+		return nil
+	}
+	hasDrafts := m.HasUnsavedDrafts()
+	if m.codeWS.Operation != nil {
+		return &host.QuitBlocker{
+			ModuleID:   host.ModuleCodeWorkspace,
+			Reason:     i18n.FormatError(workspaceOperationBusyError()),
+			HasUnsaved: hasDrafts,
+			RetrySave:  m.retryLatestCodeWorkspaceSave,
+			Discard:    m.discardPendingCodeWorkspaceSave,
+			Export:     m.exportWorkspaceSnapshotViaDialog,
+		}
+	}
+	if err := m.flushCodeWorkspaceSync(); err != nil {
+		return &host.QuitBlocker{
+			ModuleID:   host.ModuleCodeWorkspace,
+			Reason:     err.Error(),
+			HasUnsaved: hasDrafts,
+			RetrySave:  m.retryLatestCodeWorkspaceSave,
+			Discard:    m.discardPendingCodeWorkspaceSave,
+			Export:     m.exportWorkspaceSnapshotViaDialog,
+		}
+	}
+	return nil
+}
+
+// Shutdown cancels background runners, unsubscribes events, and terminates all embedded workspace PTYs.
+func (m *Module) Shutdown(_ context.Context) error {
+	m.quitting = true
+	m.radarRunner.Cancel()
+	m.focusContext = nil
+	if m.unsubLocale != nil {
+		m.unsubLocale()
+		m.unsubLocale = nil
+	}
+	if m.unsubConfig != nil {
+		m.unsubConfig()
+		m.unsubConfig = nil
+	}
+	if m.cwsPower != nil && m.cwsPower.SearchModal.cancel != nil {
+		m.cwsPower.SearchModal.cancel()
+		m.cwsPower.SearchModal.cancel = nil
+	}
+	if m.gitUI != nil {
+		m.gitUI.StatusRunner.CancelAll()
+		m.gitUI.ReviewRunner.Cancel()
+		m.gitUI.DiffRunner.Cancel()
+		m.gitUI.AIMsgRunner.Cancel()
+		m.gitUI.WorktreeRunner.Cancel()
+	}
+	m.closeAllEmbeddedTerminals()
+	if m.stateSavePart != nil {
+		_ = m.stateSavePart.Flush()
+		m.stateSavePart.Discard()
+	}
+	if m.codeWS.WSFileQueue != nil {
+		_ = m.codeWS.WSFileQueue.FlushAll(m.codeWS.Data.ActiveWorkspaceFile)
+		m.codeWS.WSFileQueue.DiscardPending()
+	}
+	return nil
+}
+
+// --- host.BackgroundTicker ---
+
+func (m *Module) OnTick(now time.Time, tickCount int) {
+	if m.quitting {
+		return
+	}
+	m.pollEmbeddedTerminalRadar(now)
+	m.flushDebouncedCanvasSave()
+	if tickCount%3 == 0 {
+		m.pollCodeWorkspaceOpenTabsDiskChanges()
+	}
+}
+
+// --- host.ExternalNavProvider ---
+
+// HasUnsavedDrafts returns true if any open code editor tab has unsaved modifications.
+func (m *Module) HasUnsavedDrafts() bool {
+	for _, tab := range m.codeWS.Tabs {
+		if tab != nil && tab.modified() {
+			return true
+		}
+	}
+	return false
+}
+
+// --- host.DemoLoader ---
+
+func (m *Module) LoadDemoData() {
+	m.initCodeWorkspaceState()
+	m.initEmbeddedTerminalState()
+	m.seedDemoCodeWorkspace()
+	m.seedDemoEmbeddedTerminals()
+	m.syncWorkspaceFoldersToTerminalProjects()
+}
+
+func (m *Module) RefreshDemoLocalizedData() {
+	if !m.isDemo() {
+		return
+	}
+	m.refreshTerminalProfiles()
+	for i := range m.codeWS.Data.Canvas.Windows {
+		if m.codeWS.Data.Canvas.Windows[i].ID == "cv-note-demo-1" {
+			m.codeWS.Data.Canvas.Windows[i].Title = i18n.T("t_codews_canvas_note_title")
+			m.codeWS.Data.Canvas.Windows[i].NoteText = i18n.T("t_codews_canvas_demo_note")
+		}
+	}
+}
+
+// --- host.AwakeActivityProvider ---
+
+// AwakeActivityReason reports whether any embedded workspace terminal pane is actively running.
+func (m *Module) AwakeActivityReason() (bool, string) {
+	for _, sess := range m.term.Sessions {
+		if sess != nil && sess.hasRunningPane() {
+			return true, "terminal"
+		}
+	}
+	return false, ""
+}
+
+// --- host.RouteReceiver ---
+
+func (m *Module) OnNavigate(payload any) {
+	switch v := payload.(type) {
+	case host.WorkspaceRoutePayload:
+		m.handleWorkspaceRoutePayload(v)
+	case *host.WorkspaceRoutePayload:
+		if v != nil {
+			m.handleWorkspaceRoutePayload(*v)
+		}
+	case map[string]any:
+		m.handleWorkspaceRoutePayload(workspaceRoutePayloadFromMap(v))
+	case RoutePayload:
+		if v.Layout != "" {
+			m.setWorkspaceLayoutMode(v.Layout)
+		}
+		if strings.TrimSpace(v.Path) != "" {
+			m.JumpToLocation(v.Path, v.Line, v.Col)
+		}
+		if strings.TrimSpace(v.GitReview) != "" {
+			m.OpenGitReviewModal(v.GitReview)
+		}
+		if strings.TrimSpace(v.Worktrees) != "" {
+			m.OpenWorktreeManagerModal(v.Worktrees)
+		}
+	case *RoutePayload:
+		if v != nil {
+			m.OnNavigate(*v)
+		}
+	case string:
+		if p := strings.TrimSpace(v); p != "" {
+			m.JumpToLocation(p, 0, 0)
+		}
+	}
+}
+
+func (m *Module) handleWorkspaceRoutePayload(v host.WorkspaceRoutePayload) {
+	if mode, ok := parseWorkspaceLayoutMode(v.Layout); ok {
+		m.setWorkspaceLayoutMode(mode)
+	}
+	if sid := strings.TrimSpace(v.FocusSessionID); sid != "" {
+		m.FocusTerminalSession(sid)
+	}
+	if act := strings.ToLower(strings.TrimSpace(v.GitAction)); act != "" {
+		if m.host != nil {
+			m.host.SetSidebarMode("workspace")
+		}
+		switch act {
+		case "review":
+			m.OpenGitReviewModal(v.Path)
+		case "merge", "worktrees", "worktree":
+			m.OpenWorktreeManagerModal(v.Path)
+		}
+	} else if p := strings.TrimSpace(v.Path); p != "" {
+		m.JumpToLocation(p, v.Line, v.Col)
+	}
+}
+
+func parseWorkspaceLayoutMode(raw string) (codews.LayoutMode, bool) {
+	switch mode := codews.LayoutMode(strings.ToLower(strings.TrimSpace(raw))); mode {
+	case codews.LayoutBento, codews.LayoutCanvas, codews.LayoutStrip, codews.LayoutStage,
+		codews.LayoutMatrix, codews.LayoutDock, codews.LayoutSplitH, codews.LayoutSplitV,
+		codews.LayoutCodeOnly, codews.LayoutTermOnly:
+		return mode, true
+	default:
+		return "", false
+	}
+}
+
+func workspaceRoutePayloadFromMap(mp map[string]any) host.WorkspaceRoutePayload {
+	if len(mp) == 0 {
+		return host.WorkspaceRoutePayload{}
+	}
+	strVal := func(keys ...string) string {
+		for _, k := range keys {
+			if raw, ok := mp[k]; ok {
+				if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s)
+				}
+			}
+		}
+		return ""
+	}
+	intVal := func(keys ...string) int {
+		for _, k := range keys {
+			if raw, ok := mp[k]; ok {
+				switch n := raw.(type) {
+				case int:
+					return n
+				case int64:
+					return int(n)
+				case float64:
+					return int(n)
+				}
+			}
+		}
+		return 0
+	}
+	return host.WorkspaceRoutePayload{
+		Path:           strVal("path"),
+		Line:           intVal("line"),
+		Col:            intVal("col"),
+		GitAction:      strVal("gitAction", "git_action"),
+		Branch:         strVal("branch"),
+		FocusSessionID: strVal("focusSessionID", "sessionId", "sessionID", "focus_session_id"),
+		Layout:         strVal("layout"),
+	}
+}
+
+// --- host.CodeWorkspacePort ---
+
+func (m *Module) IsWorkspaceMode() bool {
+	return m.isWorkspaceMode()
+}
+
+// ActiveTerminalContext 返回代码工作台当前活跃终端（或激活项目目录）的只读上下文，
+// 供命令速查准确感知当前工作台 Agent、目录、Win/WSL 环境与目标 Shell 族。
+func (m *Module) ActiveTerminalContext() host.ActiveTerminalContext {
+	if sess := m.workspaceActiveTerminalSession(); sess != nil {
+		if pane := sess.activePane(); pane != nil {
+			isWSL := pane.Spec.IsWSL || isSessionWSL(sess) || pane.Env.Kind == envscan.KindWSL || sess.Env.Kind == envscan.KindWSL
+			distro := firstNonEmpty(pane.Spec.Distro, pane.Profile.Distro, pane.Env.Distro, sess.Env.Distro)
+			env := pane.Env
+			if env.ID == "" {
+				env = sess.Env
+			}
+			if env.ID == "" {
+				env = m.resolveWorkspaceEnv(isWSL, distro)
+			}
+			return host.ActiveTerminalContext{
+				SessionID:    sess.ID,
+				PaneID:       pane.ID,
+				Title:        sess.displayTitle(),
+				AgentID:      detectWorkspaceSessionAgentID(sess, pane),
+				WorkDir:      pane.currentDir(),
+				Env:          env,
+				ProfileID:    pane.Profile.ID,
+				ShellFamily:  detectWorkspaceShellFamily(pane.Profile.Program, isWSL),
+				ShellProgram: pane.Profile.Program,
+				IsWSL:        isWSL,
+				Distro:       distro,
+				HasActive:    true,
+			}
+		}
+	}
+
+	ctx := host.ActiveTerminalContext{}
+	if folder := m.activeCodeFolder(); folder != nil && strings.TrimSpace(folder.Path) != "" {
+		ctx.WorkDir = strings.TrimSpace(folder.Path)
+		if d, _, ok := envscan.ToWSLUnixPath(ctx.WorkDir); ok {
+			ctx.IsWSL = true
+			ctx.Distro = d
+			ctx.Env = m.resolveWorkspaceEnv(true, d)
+			ctx.ShellFamily = "bash"
+			return ctx
+		}
+	}
+	if prof, isWSL, env, err := m.workspaceResolveTerminalTarget(""); err == nil {
+		ctx.IsWSL = isWSL
+		ctx.Distro = firstNonEmpty(prof.Distro, env.Distro)
+		ctx.Env = env
+		ctx.ProfileID = prof.ID
+		ctx.ShellFamily = detectWorkspaceShellFamily(prof.Program, isWSL)
+		ctx.ShellProgram = prof.Program
+	}
+	return ctx
+}
+
+// PasteToActiveTerminal 将命令文本安全粘贴到代码工作台当前活跃内嵌终端，绝不误发往后台终端指挥塔。
+func (m *Module) PasteToActiveTerminal(text string) error {
+	sess := m.workspaceActiveTerminalSession()
+	if sess == nil {
+		return fmt.Errorf("no active workspace terminal session")
+	}
+	pane := sess.activePane()
+	if pane == nil {
+		return fmt.Errorf("no active workspace terminal pane")
+	}
+	if pane.Term != nil {
+		pane.Term.Paste(text)
+		pane.ViewHandle.Focus()
+		return nil
+	}
+	if m.isDemo() || m.disableDesktop() {
+		pane.DemoLines = append(pane.DemoLines, "$ "+strings.TrimSpace(text))
+		return nil
+	}
+	return fmt.Errorf("active workspace terminal is not attached")
+}
+
+// Open 在代码工作台内按给定项目目录与环境启动新终端会话并执行命令。
+func (m *Module) Open(req host.TerminalLaunchRequest) error {
+	if req.ExactProfile {
+		sess, err := m.openEmbeddedTerminal(req)
+		if err != nil {
+			return err
+		}
+		m.finishWorkspaceTerminalLaunch(sess, isSessionWSL(sess), "")
+		return nil
+	}
+	targetOverride := ""
+	if strings.TrimSpace(req.ProfileID) != "" {
+		if len(m.term.Profiles) == 0 {
+			m.refreshTerminalProfiles()
+		}
+		for _, p := range m.term.Profiles {
+			if strings.EqualFold(p.ID, req.ProfileID) {
+				targetOverride = "profile:" + p.ID
+				break
+			}
+		}
+	}
+	if targetOverride == "" {
+		switch req.Env.Kind {
+		case envscan.KindWSL:
+			if d := strings.TrimSpace(req.Env.Distro); d != "" {
+				targetOverride = "wsl:" + d
+			} else {
+				targetOverride = "wsl"
+			}
+		case envscan.KindWindows:
+			targetOverride = "win"
+		}
+	}
+	if _, _, _, err := m.workspaceResolveTerminalTarget(targetOverride); err != nil {
+		return err
+	}
+	_ = m.launchWorkspaceTerminalCustom(m.activeCodeFolder(), req.WorkDir, req.AgentID, req.Command, req.Title, targetOverride, req.ForceExternal, "")
+	return nil
+}
+
+func (m *Module) PrepareCommandLaunch(req host.TerminalLaunchRequest) (host.TerminalLaunchRequest, host.ActiveTerminalContext, error) {
+	target := ""
+	if req.ProfileID != "" {
+		target = "profile:" + req.ProfileID
+	} else if req.Env.Kind == envscan.KindWSL {
+		target = "wsl:" + req.Env.Distro
+	} else if req.Env.Kind == envscan.KindWindows {
+		target = "win"
+	}
+	p, isWSL, env, err := m.workspaceResolveTerminalTarget(target)
+	if err != nil {
+		return req, host.ActiveTerminalContext{}, err
+	}
+	if _, ok := m.findTerminalProfile(p.ID); !ok {
+		m.term.Profiles = append(m.term.Profiles, p)
+	}
+	if isWSL {
+		if _, dir, ok := envscan.ToWSLUnixPath(req.WorkDir); ok {
+			req.WorkDir = dir
+		} else if dir, ok := termkit.WindowsToWSLPath(req.WorkDir); ok {
+			req.WorkDir = dir
+		}
+	}
+	req.ProfileID, req.Env, req.ExactProfile, req.StrictWorkDir = p.ID, env, true, req.WorkDir != ""
+	if folder := m.activeCodeFolder(); folder != nil {
+		req.ProjectID = m.resolveOrSyncProjectIDForFolder(folder)
+	}
+	return req, host.ActiveTerminalContext{ProfileID: p.ID, ShellFamily: termkit.ShellFamily(p.Program, isWSL), ShellProgram: p.Program, WorkDir: req.WorkDir, Env: env, IsWSL: isWSL, Distro: firstNonEmpty(p.Distro, env.Distro)}, nil
+}
+
+func (m *Module) resolveWorkspaceEnv(isWSL bool, distro string) envscan.Environment {
+	envs := m.environments()
+	for _, e := range envs {
+		if isWSL {
+			if e.Kind == envscan.KindWSL && (distro == "" || strings.EqualFold(e.Distro, distro)) {
+				return e
+			}
+		} else if e.Kind == envscan.KindWindows {
+			return e
+		}
+	}
+	if isWSL {
+		return envscan.Environment{
+			ID:     "wsl:" + strings.ToLower(firstNonEmpty(distro, "default")),
+			Kind:   envscan.KindWSL,
+			Distro: distro,
+			Label:  firstNonEmpty(distro, "WSL"),
+		}
+	}
+	return envscan.Environment{ID: "windows", Kind: envscan.KindWindows, Label: "Windows", IsPrimary: true}
+}
+
+func detectWorkspaceSessionAgentID(sess *embeddedTermSession, pane *embeddedTermPane) string {
+	if sess == nil {
+		return ""
+	}
+	probes := []string{sess.AgentID, sess.CustomTitle}
+	if pane != nil {
+		probes = append(probes, strings.Join(pane.Spec.Command, " "), pane.Title)
+		if pane.Term != nil {
+			probes = append(probes, pane.Term.Title())
+		}
+	}
+	for _, raw := range probes {
+		low := strings.ToLower(strings.TrimSpace(raw))
+		if low == "" || low == "shell" {
+			continue
+		}
+		switch {
+		case strings.Contains(low, "codex"):
+			return "codex"
+		case strings.Contains(low, "claude"):
+			return "claude"
+		case strings.Contains(low, "antigravity") || low == "agy" || strings.Contains(low, "agy "):
+			return "antigravity"
+		case strings.Contains(low, "gemini"):
+			return "gemini"
+		case strings.Contains(low, "grok"):
+			return "grokbuild"
+		case strings.Contains(low, "opencode"):
+			return "opencode"
+		case strings.Contains(low, "kiro"):
+			return "kiro"
+		case strings.Contains(low, "cursor"):
+			return "cursor"
+		}
+	}
+	return ""
+}
+
+func detectWorkspaceShellFamily(program string, isWSL bool) string {
+	if isWSL {
+		return "bash"
+	}
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(program))), ".exe")
+	switch base {
+	case "pwsh", "powershell", "cmd", "bash", "zsh", "sh":
+		return base
+	case "git-bash":
+		return "bash"
+	default:
+		return ""
+	}
+}
+
+// FocusTerminalSession activates and focuses an embedded terminal session inside Code Workspace.
+// Returns false cleanly when sessionID does not belong to Code Workspace's embedded sessions.
+func (m *Module) FocusTerminalSession(sessionID string) bool {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return false
+	}
+	sess := m.workspaceFindSessionByID(sid)
+	if sess == nil {
+		return false
+	}
+	if m.host != nil {
+		m.host.SetSidebarMode("workspace")
+	}
+	if m.codeWS.Data.LayoutMode == codews.LayoutCodeOnly {
+		m.setWorkspaceLayoutMode(codews.LayoutBento)
+	}
+
+	hostID := m.findCardHostForSession(sess.ID)
+	if hostID != "" && hostID != sess.ID {
+		m.selectCardTab(hostID, sess.ID)
+	}
+
+	if !m.codeWS.Data.ShowAllTerminals {
+		visible := false
+		for _, s := range m.workspaceFilteredTerminals() {
+			if s != nil && s.ID == sess.ID {
+				visible = true
+				break
+			}
+		}
+		if !visible {
+			m.codeWS.Data.ShowAllTerminals = true
+		}
+	}
+
+	m.codeWS.ActiveTermID = sess.ID
+	if isSessionWSL(sess) {
+		m.codeWS.ActiveWSLTermID = sess.ID
+	} else {
+		m.codeWS.ActiveWinTermID = sess.ID
+	}
+	m.selectTerminalSession(sess.ID)
+
+	switch m.codeWS.Data.LayoutMode {
+	case codews.LayoutCanvas:
+		m.ensureCanvasSynced()
+		targetHost := hostID
+		if targetHost == "" {
+			targetHost = sess.ID
+		}
+		foundWin := false
+		for i := range m.codeWS.Data.Canvas.Windows {
+			w := &m.codeWS.Data.Canvas.Windows[i]
+			if w.Kind == "term" && (w.SessionID == sess.ID || w.SessionID == targetHost) {
+				m.raiseCanvasWindow(w.ID)
+				m.flyCanvasToRect(w.X, w.Y, w.W, w.H, 0.95)
+				foundWin = true
+				break
+			}
+		}
+		if !foundWin {
+			if hs := m.workspaceFindSessionByID(targetHost); hs != nil {
+				m.attachTerminalToCanvas(hs, true)
+			} else {
+				m.attachTerminalToCanvas(sess, true)
+			}
+		}
+	case codews.LayoutDock:
+		m.ensureDockSynced()
+		targetHost := hostID
+		if targetHost == "" {
+			targetHost = sess.ID
+		}
+		if m.codeWS.DockPlacement[targetHost] == "bottom" {
+			if m.codeWS.DockBottomVisible == nil {
+				m.codeWS.DockBottomVisible = map[string]bool{}
+			}
+			m.codeWS.DockBottomVisible[targetHost] = true
+			m.codeWS.DockFocusedBottomID = targetHost
+		} else {
+			m.codeWS.Data.Dock.TopMode = "stack"
+			m.selectDockTopSession(sess.ID)
+		}
+	case codews.LayoutStrip:
+		m.codeWS.StripFocusKey = sess.ID
+		m.codeWS.StripScrollIntoKey = sess.ID
+	case codews.LayoutStage:
+		m.codeWS.StageTarget = "term:" + sess.ID
+		if m.codeWS.StagePeekTermID == sess.ID {
+			m.codeWS.StagePeekTermID = ""
+		}
+	}
+
+	m.codeWS.ActiveTermID = sess.ID
+	m.term.ActiveSessionID = sess.ID
+	m.markSessionSeen(sess)
+	if ap := sess.activePane(); ap != nil {
+		ap.ViewHandle.Focus()
+	}
+	return true
+}
+
+// JumpToLocation opens absPath in the code workspace editor and positions the cursor at 1-based line/col,
+// queuing an async pending jump when the file loads in the background.
+func (m *Module) JumpToLocation(absPath string, line, col int) {
+	clean := filepath.Clean(strings.TrimSpace(absPath))
+	if clean == "" || clean == "." {
+		return
+	}
+	if m.host != nil {
+		m.host.SetSidebarMode("workspace")
+	}
+	m.pendingJumpGen++
+	m.pendingJumpPath = clean
+	m.pendingJumpLine = line
+	m.pendingJumpCol = col
+	m.openWorkspaceFileAtLine(clean, line, col)
+	m.tryApplyPendingWorkspaceJump()
+}
+
+func (m *Module) OpenQuickOpen() {
+	m.OpenQuickOpenModal()
+}
+
+func (m *Module) RenderSidebar(c *ui.Context, p uikit.Palette) {
+	m.cachedThemeDark = p.Dark
+	m.syncGitPalette(p)
+	m.renderCodeWorkspaceSidebar(c, p)
+}
+
+func (m *Module) SidebarWidth() float32 {
+	if m.codeWS.Data.SidebarWidth < 200 || m.codeWS.Data.SidebarWidth > 440 {
+		m.codeWS.Data.SidebarWidth = 262
+	}
+	return m.codeWS.Data.SidebarWidth
+}
+
+func (m *Module) SetSidebarWidth(w float32) {
+	if w < 200 {
+		w = 200
+	}
+	if w > 440 {
+		w = 440
+	}
+	if m.codeWS.Data.SidebarWidth == w {
+		return
+	}
+	m.codeWS.Data.SidebarWidth = w
+	m.saveCodeWorkspaceAsync()
+}
+
+func (m *Module) IsTerminalOnlyLayout() bool {
+	return m.codeWS.Data.LayoutMode == codews.LayoutTermOnly
+}
+
+// --- host.CommandProvider ---
+
+func (m *Module) Commands() []host.CommandAction {
+	catAction := i18n.T("t_palette_cat_action")
+	catWS := i18n.T("t_codews_mode_workbench")
+	cmds := []host.CommandAction{
+		{
+			ID:       "codews.quick_open",
+			Category: catWS,
+			Title:    i18n.T("t_codews_btn_quick_open"),
+			Subtitle: "Ctrl+P",
+			Badge:    catAction,
+			Keywords: "quick open file jump workspace ctrl+p",
+			Icon:     uikit.IconSearch,
+			Priority: 84,
+			Execute: func(_ *ui.Context) {
+				if m.host != nil {
+					m.host.SetSidebarMode("workspace")
+				}
+				m.OpenQuickOpenModal()
+			},
+		},
+		{
+			ID:       "codews.global_search",
+			Category: catWS,
+			Title:    i18n.T("t_codews_btn_global_search"),
+			Subtitle: "Ctrl+Shift+F",
+			Badge:    catAction,
+			Keywords: "search grep workspace content find ctrl+shift+f",
+			Icon:     uikit.IconSearch,
+			Priority: 82,
+			Execute: func(_ *ui.Context) {
+				if m.host != nil {
+					m.host.SetSidebarMode("workspace")
+				}
+				m.OpenWorkspaceSearchModal()
+			},
+		},
+		{
+			ID:       "codews.git_review",
+			Category: catWS,
+			Title:    i18n.T("t_codews_btn_git_review"),
+			Subtitle: i18n.T("t_git_review_title"),
+			Badge:    catAction,
+			Keywords: "git diff review stage commit status",
+			Icon:     uikit.IconDiff,
+			Priority: 78,
+			Execute: func(_ *ui.Context) {
+				folder := ""
+				if af := m.activeCodeFolder(); af != nil {
+					folder = af.Path
+				}
+				m.OpenGitReviewModal(folder)
+			},
+		},
+		{
+			ID:       "codews.git_worktrees",
+			Category: catWS,
+			Title:    i18n.T("t_codews_btn_worktrees"),
+			Subtitle: i18n.T("t_git_wt_title"),
+			Badge:    catAction,
+			Keywords: "git worktree branch merge isolate parallel",
+			Icon:     uikit.IconLayers,
+			Priority: 76,
+			Execute: func(_ *ui.Context) {
+				folder := ""
+				if af := m.activeCodeFolder(); af != nil {
+					folder = af.Path
+				}
+				m.OpenWorktreeManagerModal(folder)
+			},
+		},
+		{
+			ID:       "codews.scene_presets",
+			Category: catWS,
+			Title:    i18n.T("t_codews_btn_scene_presets"),
+			Subtitle: i18n.T("t_codews_scene_modal_subtitle"),
+			Badge:    catAction,
+			Keywords: "scene preset layout snapshot canvas dock restore",
+			Icon:     uikit.IconArchive,
+			Priority: 72,
+			Execute: func(_ *ui.Context) {
+				if m.host != nil {
+					m.host.SetSidebarMode("workspace")
+				}
+				m.OpenScenePresetsModal()
+			},
+		},
+		{
+			ID:       "codews.import_workspace",
+			Category: catWS,
+			Title:    i18n.T("t_codews_btn_import_ws"),
+			Subtitle: i18n.T("t_codews_import_modal_subtitle"),
+			Badge:    catAction,
+			Keywords: "import workspace vscode sublime sln go.work pnpm",
+			Icon:     uikit.IconLayers,
+			Priority: 68,
+			Execute: func(_ *ui.Context) {
+				if m.host != nil {
+					m.host.SetSidebarMode("workspace")
+				}
+				m.OpenWorkspaceImportModal()
+			},
+		},
+		{
+			ID:       "codews.new_workspace",
+			Category: catWS,
+			Title:    i18n.T("t_codews_menu_new_ws"),
+			Subtitle: i18n.T("t_codews_create_modal_title"),
+			Badge:    catAction,
+			Keywords: "create new workspace deck_ws",
+			Icon:     uikit.IconFolderPlus,
+			Priority: 66,
+			Execute: func(_ *ui.Context) {
+				if m.host != nil {
+					m.host.SetSidebarMode("workspace")
+				}
+				m.OpenCreateWorkspaceModal()
+			},
+		},
+	}
+
+	// Dynamic open tab shortcuts
+	for _, tab := range m.codeWS.Tabs {
+		if tab == nil {
+			continue
+		}
+		tPath := tab.Path
+		tName := tab.Name
+		tRel := tab.RelPath
+		cmds = append(cmds, host.CommandAction{
+			ID:       "codews.tab." + tPath,
+			Category: catWS,
+			Title:    tName,
+			Subtitle: tRel,
+			Keywords: tName + " " + tRel,
+			Icon:     uikit.IconFile,
+			Priority: 52,
+			Execute: func(_ *ui.Context) {
+				if m.host != nil {
+					m.host.SetSidebarMode("workspace")
+				}
+				m.openWorkspaceFile(tPath)
+			},
+		})
+	}
+
+	// Dynamic workspace folder shortcuts
+	for _, folder := range m.codeWS.Data.Folders {
+		fCopy := folder
+		cmds = append(cmds, host.CommandAction{
+			ID:       "codews.folder." + fCopy.ID,
+			Category: catWS,
+			Title:    fCopy.Name,
+			Subtitle: fCopy.Path,
+			Keywords: fCopy.Name + " " + fCopy.Path,
+			Icon:     uikit.IconFolder,
+			Priority: 48,
+			Execute: func(_ *ui.Context) {
+				if m.host != nil {
+					m.host.SetSidebarMode("workspace")
+				}
+				m.codeWS.Data.ActiveFolderID = fCopy.ID
+				m.codeWS.Data.ExpandedDirs[fCopy.Path] = true
+				m.ensureDirLoaded(fCopy.Path)
+			},
+		})
+	}
+	return cmds
+}
+
+// --- host.ShortcutProvider ---
+
+func (m *Module) HandleShortcut(c *ui.Context) bool {
+	if c == nil || !m.isWorkspaceMode() || m.hasBlockingOverlay() {
+		return false
+	}
+	if c.Shortcut(ui.Cmd, ui.KeyP) {
+		m.OpenQuickOpenModal()
+		return true
+	}
+	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyF) {
+		m.OpenWorkspaceSearchModal()
+		return true
+	}
+	if c.Shortcut(ui.Alt, ui.Key1) {
+		m.setWorkspaceLayoutMode(codews.LayoutBento)
+		return true
+	}
+	if c.Shortcut(ui.Alt, ui.Key2) {
+		m.setWorkspaceLayoutMode(codews.LayoutCanvas)
+		return true
+	}
+	if c.Shortcut(ui.Alt, ui.Key3) {
+		m.setWorkspaceLayoutMode(codews.LayoutStrip)
+		return true
+	}
+	if c.Shortcut(ui.Alt, ui.Key4) {
+		m.setWorkspaceLayoutMode(codews.LayoutStage)
+		return true
+	}
+	if c.Shortcut(ui.Alt, ui.Key5) {
+		m.setWorkspaceLayoutMode(codews.LayoutMatrix)
+		return true
+	}
+	if c.Shortcut(ui.Alt, ui.Key6) {
+		m.setWorkspaceLayoutMode(codews.LayoutDock)
+		return true
+	}
+	if c.Shortcut(ui.Alt, ui.KeyBracketLeft) {
+		m.cycleWorkspaceStackLayer(-1)
+		return true
+	}
+	if c.Shortcut(ui.Alt, ui.KeyBracketRight) {
+		m.cycleWorkspaceStackLayer(1)
+		return true
+	}
+	if c.Shortcut(ui.Alt|ui.Shift, ui.KeyBracketLeft) || c.Shortcut(ui.Ctrl|ui.Alt, ui.KeyLeft) {
+		m.cycleFocusedWorkspaceCardTab(-1)
+		return true
+	}
+	if c.Shortcut(ui.Alt|ui.Shift, ui.KeyBracketRight) || c.Shortcut(ui.Ctrl|ui.Alt, ui.KeyRight) {
+		m.cycleFocusedWorkspaceCardTab(1)
+		return true
+	}
+	if m.codeWS.Data.LayoutMode == codews.LayoutCanvas {
+		if c.Shortcut(ui.Alt, ui.KeyEqual) {
+			m.setCanvasZoomAroundCenter(m.codeWS.Data.Canvas.Zoom + 0.15)
+			return true
+		}
+		if c.Shortcut(ui.Alt, ui.KeyMinus) {
+			m.setCanvasZoomAroundCenter(m.codeWS.Data.Canvas.Zoom - 0.15)
+			return true
+		}
+		if c.Shortcut(ui.Alt, ui.Key0) {
+			m.setCanvasZoomAroundCenter(1.0)
+			return true
+		}
+	}
+	if c.Shortcut(ui.Ctrl, ui.KeyBackquote) {
+		if m.codeWS.Data.LayoutMode == codews.LayoutCodeOnly {
+			m.setWorkspaceLayoutMode(codews.LayoutBento)
+		} else {
+			m.setWorkspaceLayoutMode(codews.LayoutCodeOnly)
+		}
+		m.trackFeature(telemetry.CategoryShortcut, "workspace.toggle_term_shortcut", "workspace", nil)
+		return true
+	}
+
+	inTerminal := m.hasFocusedEmbeddedTerminal(c) || m.codeWS.Data.LayoutMode == codews.LayoutTermOnly
+	if !inTerminal {
+		if c.Shortcut(ui.Cmd, ui.KeyS) && m.activeCodeTab() != nil {
+			m.saveActiveCodeTab()
+			return true
+		}
+		if c.Shortcut(ui.Cmd, ui.KeyF) && m.activeCodeTab() != nil {
+			m.OpenCodeEditorFindBar()
+			return true
+		}
+	}
+
+	if c.Shortcut(0, ui.KeyEscape) {
+		if m.cwsPower != nil && m.cwsPower.FindBar.Open {
+			m.closeCodeEditorFindBar()
+			return true
+		}
+		if m.codeWS.StagePeekTermID != "" {
+			m.codeWS.StagePeekTermID = ""
+			return true
+		}
+		if m.codeWS.MatrixCodeDrawerOpen {
+			m.codeWS.MatrixCodeDrawerOpen = false
+			return true
+		}
+	}
+	return false
+}
+
+// --- SaveCoordinator integration ---
+
+func (m *Module) registerSaveQueues(h host.HostContext) {
+	if h == nil || h.SaveQueues() == nil {
+		return
+	}
+	factory := func() *uistore.SerialSaveQueue[codeWorkspaceSaveSnap] {
+		return uistore.NewSerialSaveQueue[codeWorkspaceSaveSnap](
+			func(s codeWorkspaceSaveSnap) error {
+				fn := m.codeWS.wsSaveFn
+				if fn == nil {
+					fn = codews.SaveStateAtomic
+				}
+				return fn(s.Path, s.State)
+			},
+			nil,
+		)
+	}
+	m.stateSavePart = host.NewSerialSaveParticipant[codeWorkspaceSaveSnap](m.ensureStateSaveQueue(), factory)
+	h.SaveQueues().Register("code_workspace_state", m.stateSavePart)
+	h.SaveQueues().Register("code_workspace_file", host.FuncSaveParticipant{
+		FlushFn: func() error {
+			return m.flushActiveWorkspaceFileOnQuit()
+		},
+		RetryFn: func() error {
+			return m.flushActiveWorkspaceFileOnQuit()
+		},
+		DiscardFn: func() {
+			if m.codeWS.WSFileQueue != nil {
+				m.codeWS.WSFileQueue.DiscardPending()
+			}
+		},
+		ReopenFn: func() {
+			if m.codeWS.WSFileQueue != nil {
+				m.codeWS.WSFileQueue.Reopen()
+			}
+		},
+	})
+}
+
+func (m *Module) exportWorkspaceSnapshotViaDialog() error {
+	snap := m.snapshotCodeWorkspaceForSave()
+	defaultDir := m.dataDir()
+	if p := m.cfgPath(); p != "" {
+		defaultDir = filepath.Dir(p)
+	}
+	if m.disableDesktop() || m.isDemo() {
+		if defaultDir == "" {
+			return fmt.Errorf("export directory unavailable")
+		}
+		dst := filepath.Join(defaultDir, fmt.Sprintf("code_workspace_export_%d.json", time.Now().Unix()))
+		return codews.SaveStateAtomic(dst, snap)
+	}
+	dst, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+		Parent:            m.window(),
+		Title:             i18n.T("t_config_exit_export"),
+		DefaultPath:       filepath.Join(defaultDir, "code_workspace_export.json"),
+		Filters:           []mygo.FileFilter{{Name: "JSON", Extensions: []string{"json"}}},
+		CreateDirectories: true,
+	})
+	if err != nil || strings.TrimSpace(dst) == "" {
+		return err
+	}
+	return codews.SaveStateAtomic(dst, snap)
+}
+
+// --- Host bridge helpers ---
+
+func (m *Module) cfg() appcfg.Config {
+	if m.host != nil {
+		return m.host.Config()
+	}
+	return appcfg.DefaultConfig()
+}
+
+func (m *Module) updateConfig(fn func(*appcfg.Config)) {
+	if m.host != nil {
+		m.host.UpdateConfig(fn)
+	}
+}
+
+func (m *Module) saveAppConfigAsync() {
+	if m.host != nil {
+		m.host.SaveConfigAsync()
+	}
+}
+
+func (m *Module) isDemo() bool {
+	return m.host != nil && m.host.IsDemo()
+}
+
+func (m *Module) writable() bool {
+	if m.host == nil {
+		return true
+	}
+	return m.host.Writable()
+}
+
+func (m *Module) disableDesktop() bool {
+	if m.host == nil {
+		return true
+	}
+	return m.host.DisableDesktop()
+}
+
+func (m *Module) dataDir() string {
+	if m.host != nil {
+		return m.host.DataDir()
+	}
+	return ""
+}
+
+func (m *Module) cfgPath() string {
+	if m.host != nil {
+		return m.host.ConfigPath()
+	}
+	return ""
+}
+
+func (m *Module) window() *mygo.Window {
+	if m.host != nil {
+		return m.host.Window()
+	}
+	return nil
+}
+
+func (m *Module) environments() []envscan.Environment {
+	if m.host != nil {
+		return m.host.Environments()
+	}
+	return nil
+}
+
+func (m *Module) isRTL() bool {
+	return m.host != nil && m.host.IsRTL()
+}
+
+func (m *Module) isCJK() bool {
+	if m.host != nil {
+		return m.host.IsCJK()
+	}
+	return i18n.IsCJK(i18n.Active())
+}
+
+func (m *Module) effectiveFileIconPack() uikit.FileIconPackID {
+	return uikit.ParseFileIconPack(m.cfg().FileIconTheme)
+}
+
+func (m *Module) updateUI(fn func()) {
+	if fn == nil {
+		return
+	}
+	if m.uiUpdateHook != nil {
+		m.uiUpdateHook(fn)
+		return
+	}
+	if m.host != nil {
+		m.host.UpdateUI(fn)
+		return
+	}
+	fn()
+}
+
+func (m *Module) toast(title, desc, kind string) {
+	if m.host == nil {
+		return
+	}
+	m.host.Toast(host.ToastSpec{
+		Title:       title,
+		Description: desc,
+		Kind:        kind,
+	})
+}
+
+func (m *Module) notify(spec host.NotificationSpec) {
+	if m.host != nil {
+		m.host.Notify(spec)
+	}
+}
+
+func (m *Module) confirm(spec host.ConfirmSpec) {
+	if m.host != nil {
+		m.host.Confirm(spec)
+	}
+}
+
+func (m *Module) openFileLock(spec host.FileLockSpec) {
+	if m.host != nil {
+		m.host.OpenFileLock(spec)
+	}
+}
+
+func (m *Module) handlePossibleFileLockError(err error, fallbackPath, op string, retryFn func() error) {
+	if err == nil {
+		return
+	}
+	if lockErr, ok := filelock.AsFileLockError(err); ok {
+		m.openFileLock(host.FileLockSpec{
+			Path:        firstNonEmpty(lockErr.Path, fallbackPath),
+			Operation:   firstNonEmpty(lockErr.Operation, op),
+			RetryLabel:  i18n.T("t_common_filelock_kill_and_retry"),
+			RetryAction: retryFn,
+		})
+		return
+	}
+	m.toast(i18n.Tf("t_common_op_failed", i18n.Args{"op": op}), i18n.FormatError(err), "error")
+}
+
+func (m *Module) copyToClipboard(text string) {
+	if m.host != nil {
+		m.host.CopyToClipboard(text)
+		return
+	}
+	if !m.disableDesktop() {
+		mygo.Clipboard.WriteText(text)
+	}
+}
+
+func (m *Module) trackFeature(cat telemetry.EventCategory, action, target string, props map[string]string) {
+	if m.host == nil {
+		return
+	}
+	var anyProps map[string]any
+	if len(props) > 0 {
+		anyProps = make(map[string]any, len(props))
+		for k, v := range props {
+			anyProps[k] = v
+		}
+	}
+	m.host.TrackFeature(string(cat), action, target, anyProps)
+}
+
+func (m *Module) hasBlockingOverlay() bool {
+	if m.hasCodeWorkspaceModalOpen() || m.hasCodeWorkspacePowerModalOpen() || m.hasGitWorkspaceModalOpen() || m.codeWS.QuickOpen.Open {
+		return true
+	}
+	if m.host != nil && m.host.Overlays() != nil && m.host.Overlays().HasBlockingModal() {
+		return true
+	}
+	return false
+}
+
+func (m *Module) coreModalWidth(c *ui.Context, cjkW, nonCJKDelta float32) float32 {
+	w := cjkW
+	if !m.isCJK() {
+		w += nonCJKDelta
+	}
+	winW, _ := c.Size()
+	if winW > 0 && winW-32 < w {
+		w = max(float32(300), winW-32)
+	}
+	return w
+}
+
+func (m *Module) isGatewayRunning() bool {
+	if gw, ok := host.UseService[host.GatewayRuntimePort](m.host); ok && gw != nil {
+		return gw.Running()
+	}
+	return false
+}
+
+func (m *Module) gatewayClientAddr() string {
+	if gw, ok := host.UseService[host.GatewayRuntimePort](m.host); ok && gw != nil {
+		if addr := strings.TrimSpace(gw.Addr()); addr != "" {
+			return addr
+		}
+	}
+	return m.cfg().EffectiveGatewayClientAddr()
+}
+
+func (m *Module) gatewayClientKey() string {
+	cfg := m.cfg()
+	if cfg.Gateway.RequireAuth && strings.TrimSpace(cfg.Gateway.AuthToken) != "" {
+		return strings.TrimSpace(cfg.Gateway.AuthToken)
+	}
+	return "agentdeck-gateway"
+}
+
+func (m *Module) isCommandGuideDrawerOpen() bool {
+	if cg, ok := host.UseService[host.CommandGuidePort](m.host); ok && cg != nil {
+		return cg.IsDrawerOpen()
+	}
+	return false
+}
+
+func (m *Module) toggleCommandGuideDrawer() {
+	if cg, ok := host.UseService[host.CommandGuidePort](m.host); ok && cg != nil {
+		cg.ToggleDrawer()
+		return
+	}
+	if m.host != nil && m.host.Events() != nil {
+		uistore.Publish(m.host.Events(), host.OpenCommandGuideDrawerEvent{})
+	}
+}
+
+func (m *Module) setSidebarMode(mode string) {
+	if m.host != nil {
+		m.host.SetSidebarMode(mode)
+	}
+}
+
+func (m *Module) openSettingsPage(tab string) {
+	if m.host == nil {
+		return
+	}
+	m.host.SetSidebarMode("console")
+	m.host.Navigate(host.ModuleSettings, tab)
+}
+
+func (m *Module) renderFileIcon(c *ui.Context, p uikit.Palette, name string, size float32) {
+	uikit.RenderFileIcon(c, p, m.effectiveFileIconPack(), name, size)
+}
+
+func (m *Module) renderFolderIcon(c *ui.Context, p uikit.Palette, name string, isRoot, open bool, size float32) {
+	uikit.RenderFolderIcon(c, p, m.effectiveFileIconPack(), name, isRoot, open, size)
+}
+
+func renderWorkspaceCheckbox(c *ui.Context, p uikit.Palette, key string, checked bool, label string) bool {
+	box := ui.ButtonBase(c.Key(key)).Size(16, 16).Radius(4).Center().Cursor(ui.CursorPointer).Shrink(0).Label(label)
+	if checked {
+		box.Background(p.Accent).Border(1, p.Accent)
+	} else if box.Hovered() {
+		box.Background(p.Card).Border(1.5, p.Accent)
+	} else {
+		box.Background(p.Card).Border(1.5, p.BorderStrong)
+	}
+	box.Children(func() {
+		if checked {
+			ui.Icon(c, uikit.IconCheck).Size(10, 10).TextColor(ui.Hex("#FFFFFF"))
+		}
+	})
+	return box.Clicked()
+}
+
+func renderSidebarAction(c *ui.Context, p uikit.Palette, key, label string, icon *ui.SVG, onClick func()) {
+	btn := ui.ButtonBase(c.Key("side-"+key)).FillWidth().Height(28).Padding(0, 8).Radius(p.ControlRadius).
+		Justify(ui.Start).AlignItems(ui.Center).Gap(8).Cursor(ui.CursorPointer).Label(label)
+	if btn.Hovered() {
+		btn.Background(p.NavHoverBg)
+	}
+	btn.Children(func() {
+		ui.Icon(c, icon).Size(13.5, 13.5).TextColor(p.NavTextMuted).Shrink(0)
+		ui.Text(c, label).FontSize(p.FS(12)).FontWeight(p.FW(500)).TextColor(p.NavTextSecondary).SingleLine()
+	})
+	if btn.Clicked() && onClick != nil {
+		onClick()
+	}
+}
+
+func effectiveTopBarHeight(bar ui.TitleBar) float32 {
+	h := workspaceTopBarHeight
+	if bar.Height > h {
+		h = bar.Height
+	}
+	if bar.Bottom > h {
+		h = bar.Bottom
+	}
+	return h
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
