@@ -6,7 +6,6 @@
 //   - AGENTDECK_DEPLOY_PORT        : SSH 端口（必填）
 //   - AGENTDECK_DEPLOY_DIR         : 远端站点根目录（必填）
 //   - AGENTDECK_DEPLOY_CRED_ID     : Jenkins Username with password 凭据 ID（必填）
-//   - AGENTDECK_DEPLOY_KNOWN_HOSTS : 目标服务器固定 SSH 主机公钥（必填，由 ssh-keyscan -p <port> <host> 获取）
 pipeline {
     agent any
 
@@ -56,14 +55,12 @@ pipeline {
                     def deployPort = (env.AGENTDECK_DEPLOY_PORT ?: '').trim()
                     def deployDir = (env.AGENTDECK_DEPLOY_DIR ?: '').trim()
                     def deployCredId = (env.AGENTDECK_DEPLOY_CRED_ID ?: '').trim()
-                    def deployKnownHosts = (env.AGENTDECK_DEPLOY_KNOWN_HOSTS ?: '').trim()
 
                     def missing = []
                     if (!deployHost) missing << 'AGENTDECK_DEPLOY_HOST'
                     if (!deployPort) missing << 'AGENTDECK_DEPLOY_PORT'
                     if (!deployDir) missing << 'AGENTDECK_DEPLOY_DIR'
                     if (!deployCredId) missing << 'AGENTDECK_DEPLOY_CRED_ID'
-                    if (!deployKnownHosts) missing << 'AGENTDECK_DEPLOY_KNOWN_HOSTS'
                     if (!missing.isEmpty()) {
                         error("Missing Jenkins environment variables: ${missing.join(', ')}")
                     }
@@ -72,7 +69,6 @@ pipeline {
                         "DEPLOY_HOST=${deployHost}",
                         "DEPLOY_PORT=${deployPort}",
                         "DEPLOY_DIR=${deployDir}",
-                        "DEPLOY_KNOWN_HOSTS=${deployKnownHosts}",
                     ]) {
                         withCredentials([usernamePassword(
                             credentialsId: deployCredId,
@@ -89,12 +85,8 @@ pipeline {
                                     fi
                                 done
 
-                                KNOWN_HOSTS_FILE="$(mktemp)"
-                                trap 'rm -f "${KNOWN_HOSTS_FILE}"' EXIT
-                                chmod 600 "${KNOWN_HOSTS_FILE}"
-                                printf '%s\n' "${DEPLOY_KNOWN_HOSTS}" > "${KNOWN_HOSTS_FILE}"
-
-                                SSH_OPTS="-p ${DEPLOY_PORT} -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${KNOWN_HOSTS_FILE} -o ConnectTimeout=15"
+                                mkdir -p -m 700 "${HOME}/.ssh"
+                                SSH_OPTS="-p ${DEPLOY_PORT} -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15"
 
                                 sshpass -e ssh ${SSH_OPTS} "${SSH_USER}@${DEPLOY_HOST}" "mkdir -p '${DEPLOY_DIR}'"
 

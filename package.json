@@ -9,6 +9,7 @@
   },
   "description": "AgentDeck (agent_deck) 仓库根本地开发与双产物构建命令(Windows Go + MyGo 原生 GPU UI + 五层高性能本地数据底座)",
   "scripts": {
+    "gs": "git add -A && (git diff --cached --quiet || git commit -m \"1\") && git pull && git push",
     "native:libs": "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File app/scripts/fetch_native_libs.ps1",
     "dev": "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File app/scripts/build_command_runner.ps1 && cd app && set \"CGO_ENABLED=1\" && set \"GOFLAGS=-tags=mygo_nowebview,purego,sqlite_fts5 -buildvcs=false\" && go tool mygo dev",
     "dev:real": "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File app/scripts/build_command_runner.ps1 && cd app && set \"CGO_ENABLED=1\" && set \"AGENT_DECK_USE_REAL_DATA=1\" && set \"GOFLAGS=-tags=mygo_nowebview,purego,sqlite_fts5 -buildvcs=false\" && go tool mygo dev",

@@ -662,14 +662,14 @@ test('[#11] runCommandBounded enforces timeout and kills entire Windows child+gr
 
 // --- [#4, #5, #7] 部署配置静态安全守卫 ---
 
-test('[#4, #5, #7] Jenkinsfiles enforce bash shebang + pinned SSH known_hosts, and Nginx blocks hidden dotfiles', () => {
+test('[#4, #5, #7] Jenkinsfiles enforce bash shebang + automatic first-connection host keys, and Nginx blocks hidden dotfiles', () => {
   for (const relPath of ['website/Jenkinsfile', 'website/deploy/jenkins_pipeline.groovy']) {
     const content = fs.readFileSync(path.join(ROOT_DIR, relPath), 'utf8')
     // 禁止取消主机校验
     assert.equal(content.includes('StrictHostKeyChecking=no'), false, `${relPath} must not disable StrictHostKeyChecking`)
     assert.equal(content.includes('UserKnownHostsFile=/dev/null'), false, `${relPath} must not discard UserKnownHostsFile`)
-    assert.match(content, /StrictHostKeyChecking=yes/, `${relPath} must enforce StrictHostKeyChecking=yes`)
-    assert.match(content, /AGENTDECK_DEPLOY_KNOWN_HOSTS/, `${relPath} must require pinned AGENTDECK_DEPLOY_KNOWN_HOSTS`)
+    assert.match(content, /StrictHostKeyChecking=accept-new/, `${relPath} must automatically remember new host keys`)
+    assert.equal(content.includes('AGENTDECK_DEPLOY_KNOWN_HOSTS'), false, `${relPath} must not require manual host-key configuration`)
 
     // 每个使用 set -euo pipefail 的多行 sh 块都必须以紧贴的 #!/usr/bin/env bash 开头（不能在 dash 下报错）
     const shBlocks = [...content.matchAll(/sh\s+'''([\s\S]*?)'''/g)]
