@@ -15,6 +15,7 @@ import (
 // TestRecheck29ConcurrentAccountSwitchCoherence 回归测试 #1：
 // 多协程并发切号必须串行化，绝不能留下账号文件与令牌文件分属不同账号的混合身份。
 func TestRecheck29ConcurrentAccountSwitchCoherence(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	dataDir := filepath.Join(t.TempDir(), "data")
 	snapDir := filepath.Join(t.TempDir(), "snaps")
@@ -72,6 +73,7 @@ func TestRecheck29ConcurrentAccountSwitchCoherence(t *testing.T) {
 // TestRecheck29RejectCorruptCredentialBundle 回归测试 #2：
 // 收藏包中的普通 JSON 凭证载荷若已损坏（如 {broken），预校验必须直接拒绝写入，保留磁盘健康凭证。
 func TestRecheck29RejectCorruptCredentialBundle(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	dataDir := filepath.Join(t.TempDir(), "data")
 	snapDir := filepath.Join(t.TempDir(), "snaps")
@@ -106,6 +108,7 @@ func TestRecheck29RejectCorruptCredentialBundle(t *testing.T) {
 // TestRecheck29NullClaudeStateDoesNotPanic 回归测试 #3：
 // .claude.json 内容为 null 时切号不得 panic（assignment to entry in nil map），应安全转为合法 JSON 对象写入 oauthAccount。
 func TestRecheck29NullClaudeStateDoesNotPanic(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	dataDir := filepath.Join(t.TempDir(), "data")
 	snapDir := filepath.Join(t.TempDir(), "snaps")
@@ -142,6 +145,7 @@ func TestRecheck29NullClaudeStateDoesNotPanic(t *testing.T) {
 // TestRecheck29OpenCodeDirectRoundTrip 回归测试 #13：
 // OpenCode 官方默认配置经 Routing -> Direct 切回后，必须彻底清除本地网关 baseURL 与 apiKey 覆写。
 func TestRecheck29OpenCodeDirectRoundTrip(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	snapDir := filepath.Join(t.TempDir(), "snaps")
 	cfgPath := filepath.Join(home, ".config", "opencode", "opencode.json")

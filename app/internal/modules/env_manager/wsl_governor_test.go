@@ -14,6 +14,7 @@ import (
 )
 
 func TestWSLConfigCommentPreservingSaveAndRollback(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, ".wslconfig")
 	snapDir := filepath.Join(dir, "snapshots")
@@ -106,6 +107,7 @@ func TestWSLConfigCommentPreservingSaveAndRollback(t *testing.T) {
 }
 
 func TestValidateWSLConfigRejectsInvalid(t *testing.T) {
+	t.Parallel()
 	badCases := []WSLConfig{
 		{Memory: "8GB\n[evil]"},
 		{Memory: "abc"},
@@ -135,6 +137,7 @@ func TestValidateWSLConfigRejectsInvalid(t *testing.T) {
 }
 
 func TestWSLCommandBuildersAndSafety(t *testing.T) {
+	t.Parallel()
 	if got := BuildWSLShutdownCmd(); got != "wsl.exe --shutdown" {
 		t.Fatalf("unexpected shutdown cmd: %q", got)
 	}
@@ -222,6 +225,7 @@ func TestWSLCommandBuildersAndSafety(t *testing.T) {
 }
 
 func TestWSLMigratePlanRetryPreservesSoleRecoveryArchive(t *testing.T) {
+	t.Parallel()
 	plan, err := BuildWSLMigratePlan("Ubuntu-24.04", `D:\WSL\Ubuntu-24.04`)
 	if err != nil {
 		t.Fatalf("BuildWSLMigratePlan: %v", err)
@@ -257,6 +261,7 @@ func TestWSLMigratePlanRetryPreservesSoleRecoveryArchive(t *testing.T) {
 }
 
 func TestParseWSLListVerboseAndLxssReg(t *testing.T) {
+	t.Parallel()
 	text := "  NAME                   STATE           VERSION\r\n" +
 		"* Ubuntu-24.04           Running         2\r\n" +
 		"  Debian                 Stopped         2\r\n"
@@ -293,6 +298,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{abc-123}
 }
 
 func TestFilterAndCleanAllSafeCaches(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	pwDir := filepath.Join(root, "ms-playwright")
 	ollamaDir := filepath.Join(root, ".ollama", "models")
@@ -338,6 +344,7 @@ func TestFilterAndCleanAllSafeCaches(t *testing.T) {
 }
 
 func TestParseWSLMirrorProbeOutput(t *testing.T) {
+	t.Parallel()
 	sample := strings.Join([]string{
 		"MIRROR|npm|1|https://registry.npmmirror.com/",
 		"MIRROR|go|1|https://goproxy.cn,direct",

@@ -3,7 +3,6 @@ package envmgr
 import (
 	"context"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,10 +11,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agent_deck/internal/core/env"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/winfs"
 )
 
 // EcoCacheEntry 描述单个开发生态的全局缓存路径、占用体积与原生安全清理命令
@@ -100,6 +101,10 @@ func ScanEcoCaches(ctx context.Context, env envscan.Environment) EcoCacheReport 
 		localApp = os.Getenv("LOCALAPPDATA")
 	}
 
+	// Pre-read deterministic Go & npm cache directories directly from config files without spawning CLIs.
+	goCacheFast, goModCacheFast := readGoCacheDirsFast(env)
+	npmCacheFast := readNpmCacheDirFast(env)
+
 	type probeSpec struct {
 		id, name, eco, cleanCmd, hint string
 		caution                       bool
@@ -116,10 +121,16 @@ func ScanEcoCaches(ctx context.Context, env envscan.Environment) EcoCacheReport 
 				if _, err := exec.LookPath("npm"); err != nil {
 					return ""
 				}
+				if npmCacheFast != "" && dirExistsCross(npmCacheFast) {
+					return npmCacheFast
+				}
 				if out, err := runCmdHiddenCross(c, 3*time.Second, "npm", "config", "get", "cache"); err == nil {
 					if d := strings.TrimSpace(firstLineCross(out)); d != "" && d != "undefined" {
 						return d
 					}
+				}
+				if npmCacheFast != "" {
+					return npmCacheFast
 				}
 				if localApp != "" {
 					return filepath.Join(localApp, "npm-cache")
@@ -177,10 +188,13 @@ func ScanEcoCaches(ctx context.Context, env envscan.Environment) EcoCacheReport 
 				if _, err := exec.LookPath("go"); err != nil {
 					return ""
 				}
+				if goCacheFast != "" && dirExistsCross(goCacheFast) {
+					return goCacheFast
+				}
 				if out, err := runCmdHiddenCross(c, 2500*time.Millisecond, "go", "env", "GOCACHE"); err == nil {
 					return strings.TrimSpace(firstLineCross(out))
 				}
-				return ""
+				return goCacheFast
 			},
 		},
 		{
@@ -192,10 +206,13 @@ func ScanEcoCaches(ctx context.Context, env envscan.Environment) EcoCacheReport 
 				if _, err := exec.LookPath("go"); err != nil {
 					return ""
 				}
+				if goModCacheFast != "" && dirExistsCross(goModCacheFast) {
+					return goModCacheFast
+				}
 				if out, err := runCmdHiddenCross(c, 2500*time.Millisecond, "go", "env", "GOMODCACHE"); err == nil {
 					return strings.TrimSpace(firstLineCross(out))
 				}
-				return ""
+				return goModCacheFast
 			},
 		},
 		{
@@ -205,6 +222,14 @@ func ScanEcoCaches(ctx context.Context, env envscan.Environment) EcoCacheReport 
 			resolveDir: func(c context.Context) string {
 				if _, err := exec.LookPath("uv"); err != nil {
 					return ""
+				}
+				if d := strings.TrimSpace(os.Getenv("UV_CACHE_DIR")); d != "" && dirExistsCross(d) {
+					return d
+				}
+				if localApp != "" {
+					if cand := filepath.Join(localApp, "uv", "cache"); dirExistsCross(cand) {
+						return cand
+					}
 				}
 				if out, err := runCmdHiddenCross(c, 2500*time.Millisecond, "uv", "cache", "dir"); err == nil {
 					return strings.TrimSpace(firstLineCross(out))
@@ -217,15 +242,17 @@ func ScanEcoCaches(ctx context.Context, env envscan.Environment) EcoCacheReport 
 			cleanCmd: "pip cache purge",
 			hint:     "Python pip wheel & HTTP download cache",
 			resolveDir: func(c context.Context) string {
+				if d := strings.TrimSpace(os.Getenv("PIP_CACHE_DIR")); d != "" && dirExistsCross(d) {
+					return d
+				}
+				if localApp != "" {
+					if cand := filepath.Join(localApp, "pip", "cache"); dirExistsCross(cand) {
+						return cand
+					}
+				}
 				if _, err := exec.LookPath("pip"); err == nil {
 					if out, err := runCmdHiddenCross(c, 2500*time.Millisecond, "pip", "cache", "dir"); err == nil {
 						return strings.TrimSpace(firstLineCross(out))
-					}
-				}
-				if localApp != "" {
-					cand := filepath.Join(localApp, "pip", "cache")
-					if dirExistsCross(cand) {
-						return cand
 					}
 				}
 				return ""
@@ -531,6 +558,12 @@ func ScanEcoCaches(ctx context.Context, env envscan.Environment) EcoCacheReport 
 
 // CleanEcoCache 优先调用对应生态原生清理命令安全清理缓存，并返回清理前后空间变化
 func CleanEcoCache(ctx context.Context, env envscan.Environment, entry EcoCacheEntry) (CacheCleanResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return CacheCleanResult{}, err
+	}
 	if env.Kind == envscan.KindWSL {
 		return cleanWSLEcoCache(ctx, env, entry)
 	}
@@ -561,25 +594,25 @@ func CleanEcoCache(ctx context.Context, env envscan.Environment, entry EcoCacheE
 		out, err = runCmdHiddenCross(ctx, 45*time.Second, "dotnet", "nuget", "locals", "http-cache", "--clear")
 	case "cargo":
 		// 严格限定仅清理 ~/.cargo/registry/cache 与 ~/.cargo/registry/src，绝不触碰 bin 或配置
-		if err = safeCleanCargoRegistrySubdirs(entry.Path); err == nil {
+		if err = safeCleanCargoRegistrySubdirs(ctx, entry.Path); err == nil {
 			out = "cleaned cargo registry/cache and registry/src"
 		}
 	case "gradle":
-		if err = safeCleanGradleCaches(entry.Path); err == nil {
+		if err = safeCleanGradleCaches(ctx, entry.Path); err == nil {
 			out = "cleaned gradle caches"
 		}
 	case "conda":
 		out, err = runCmdHiddenCross(ctx, 90*time.Second, "conda", "clean", "--all", "-y")
 	case "maven":
-		if err = safeCleanMavenRepository(entry.Path); err == nil {
+		if err = safeCleanMavenRepository(ctx, entry.Path); err == nil {
 			out = "cleaned maven repository cache"
 		}
 	case "playwright":
-		if err = safeCleanPlaywrightCache(entry.Path); err == nil {
+		if err = safeCleanPlaywrightCache(ctx, entry.Path); err == nil {
 			out = "cleaned playwright browser cache"
 		}
 	case "huggingface":
-		if err = safeCleanHuggingFaceCache(entry.Path); err == nil {
+		if err = safeCleanHuggingFaceCache(ctx, entry.Path); err == nil {
 			out = "cleaned huggingface cache"
 		}
 	case "docker", "ollama":
@@ -615,7 +648,7 @@ func CleanEcoCache(ctx context.Context, env envscan.Environment, entry EcoCacheE
 	}, nil
 }
 
-func safeCleanCargoRegistrySubdirs(regDir string) error {
+func safeCleanCargoRegistrySubdirs(ctx context.Context, regDir string) error {
 	clean := filepath.Clean(strings.TrimSpace(regDir))
 	low := strings.ToLower(filepath.ToSlash(clean))
 	if !strings.HasSuffix(low, "/.cargo/registry") && !strings.HasSuffix(low, "/cargo/registry") {
@@ -624,7 +657,7 @@ func safeCleanCargoRegistrySubdirs(regDir string) error {
 	for _, sub := range []string{"cache", "src"} {
 		target := filepath.Join(clean, sub)
 		if dirExistsCross(target) {
-			if err := os.RemoveAll(target); err != nil {
+			if err := removeCacheTree(ctx, target); err != nil {
 				return err
 			}
 		}
@@ -632,25 +665,25 @@ func safeCleanCargoRegistrySubdirs(regDir string) error {
 	return nil
 }
 
-func safeCleanGradleCaches(gradleCachesDir string) error {
+func safeCleanGradleCaches(ctx context.Context, gradleCachesDir string) error {
 	clean := filepath.Clean(strings.TrimSpace(gradleCachesDir))
 	low := strings.ToLower(filepath.ToSlash(clean))
 	if !strings.HasSuffix(low, "/.gradle/caches") {
 		return fmt.Errorf("refusing to clean unexpected gradle cache path: %s", clean)
 	}
-	return os.RemoveAll(clean)
+	return removeCacheTree(ctx, clean)
 }
 
-func safeCleanMavenRepository(mavenRepoDir string) error {
+func safeCleanMavenRepository(ctx context.Context, mavenRepoDir string) error {
 	clean := filepath.Clean(strings.TrimSpace(mavenRepoDir))
 	low := strings.ToLower(filepath.ToSlash(clean))
 	if !strings.HasSuffix(low, "/.m2/repository") {
 		return fmt.Errorf("refusing to clean unexpected maven repository path: %s", clean)
 	}
-	return os.RemoveAll(clean)
+	return removeCacheTree(ctx, clean)
 }
 
-func safeCleanPlaywrightCache(pwDir string) error {
+func safeCleanPlaywrightCache(ctx context.Context, pwDir string) error {
 	clean := filepath.Clean(strings.TrimSpace(pwDir))
 	low := strings.ToLower(filepath.ToSlash(clean))
 	if !strings.HasSuffix(low, "/ms-playwright") && !strings.Contains(low, "ms-playwright") {
@@ -659,10 +692,10 @@ func safeCleanPlaywrightCache(pwDir string) error {
 	if len(clean) <= 4 {
 		return fmt.Errorf("refusing to clean root path: %s", clean)
 	}
-	return os.RemoveAll(clean)
+	return removeCacheTree(ctx, clean)
 }
 
-func safeCleanHuggingFaceCache(hfDir string) error {
+func safeCleanHuggingFaceCache(ctx context.Context, hfDir string) error {
 	clean := filepath.Clean(strings.TrimSpace(hfDir))
 	low := strings.ToLower(filepath.ToSlash(clean))
 	if !strings.HasSuffix(low, "/huggingface") && !strings.Contains(low, "/huggingface/") {
@@ -671,7 +704,24 @@ func safeCleanHuggingFaceCache(hfDir string) error {
 	if len(clean) <= 4 {
 		return fmt.Errorf("refusing to clean root path: %s", clean)
 	}
-	return os.RemoveAll(clean)
+	return removeCacheTree(ctx, clean)
+}
+
+func removeCacheTree(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	stats := winfs.DeleteTreeWithinRoot(ctx, filepath.Dir(path), path, 0, false, nil)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(stats.Errors) > 0 {
+		return fmt.Errorf("clean cache: %s", strings.Join(stats.Errors, "; "))
+	}
+	if stats.SkippedLocked > 0 || stats.SkippedReparse > 0 {
+		return fmt.Errorf("cache cleanup incomplete: locked=%d linked=%d", stats.SkippedLocked, stats.SkippedReparse)
+	}
+	return nil
 }
 
 // FilterSafeCleanableCaches 筛选全部可安全一键清理的缓存项（必须满足 Exists && !Caution && CanDirectClean）
@@ -710,37 +760,124 @@ func CleanAllSafeCaches(ctx context.Context, env envscan.Environment, entries []
 	return res, nil
 }
 
+// measureDirSizeBounded performs a bounded concurrent os.ReadDir walk with strict deadline and file-count caps.
 func measureDirSizeBounded(ctx context.Context, root string, maxDur time.Duration, maxFiles int) (total int64, count int, truncated bool) {
 	if !dirExistsCross(root) {
 		return 0, 0, false
 	}
 	deadline := time.Now().Add(maxDur)
-	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
+	var (
+		totalBytes atomic.Int64
+		fileCount  atomic.Int64
+		stopFlag   atomic.Bool
+		truncFlag  atomic.Bool
+	)
+
+	shouldStop := func() bool {
+		if stopFlag.Load() {
+			return true
 		}
 		if ctx != nil && ctx.Err() != nil {
-			truncated = true
-			return fs.SkipAll
+			truncFlag.Store(true)
+			stopFlag.Store(true)
+			return true
 		}
-		if count%1024 == 0 && time.Now().After(deadline) {
-			truncated = true
-			return fs.SkipAll
+		if time.Now().After(deadline) {
+			truncFlag.Store(true)
+			stopFlag.Store(true)
+			return true
 		}
-		if d.IsDir() {
-			return nil
-		}
-		count++
-		if maxFiles > 0 && count > maxFiles {
-			truncated = true
-			return fs.SkipAll
-		}
-		if info, ierr := d.Info(); ierr == nil {
-			total += info.Size()
-		}
-		return nil
-	})
-	return total, count, truncated
+		return false
+	}
+
+	// Bounded concurrent work queue (4 workers) traversing subdirectories in parallel.
+	const maxWorkers = 4
+	var (
+		mu       sync.Mutex
+		cond     = sync.NewCond(&mu)
+		queue    = []string{root}
+		inFlight int
+	)
+
+	var wg sync.WaitGroup
+	for w := 0; w < maxWorkers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				for len(queue) == 0 && inFlight > 0 && !stopFlag.Load() {
+					cond.Wait()
+				}
+				if stopFlag.Load() || (len(queue) == 0 && inFlight == 0) {
+					mu.Unlock()
+					return
+				}
+				// Pop from stack (LIFO keeps queue memory bounded on deep trees).
+				n := len(queue) - 1
+				dir := queue[n]
+				queue = queue[:n]
+				inFlight++
+				mu.Unlock()
+
+				if !shouldStop() {
+					entries, err := os.ReadDir(dir)
+					if err == nil {
+						var subDirs []string
+						var localBytes int64
+						var localFiles int64
+						for _, d := range entries {
+							if d.IsDir() {
+								subDirs = append(subDirs, filepath.Join(dir, d.Name()))
+								continue
+							}
+							localFiles++
+							if maxFiles > 0 && int(fileCount.Load()+localFiles) > maxFiles {
+								truncFlag.Store(true)
+								stopFlag.Store(true)
+								break
+							}
+							if (localFiles&255) == 0 && shouldStop() {
+								break
+							}
+							if info, ierr := d.Info(); ierr == nil {
+								localBytes += info.Size()
+							}
+						}
+						if localBytes > 0 {
+							totalBytes.Add(localBytes)
+						}
+						if localFiles > 0 {
+							newCount := fileCount.Add(localFiles)
+							if maxFiles > 0 && int(newCount) > maxFiles {
+								truncFlag.Store(true)
+								stopFlag.Store(true)
+							}
+						}
+						if len(subDirs) > 0 && !stopFlag.Load() {
+							mu.Lock()
+							queue = append(queue, subDirs...)
+							if len(subDirs) == 1 {
+								cond.Signal()
+							} else {
+								cond.Broadcast()
+							}
+							mu.Unlock()
+						}
+					}
+				}
+
+				mu.Lock()
+				inFlight--
+				if stopFlag.Load() || (len(queue) == 0 && inFlight == 0) {
+					cond.Broadcast()
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return totalBytes.Load(), int(fileCount.Load()), truncFlag.Load()
 }
 
 func dirExistsCross(p string) bool {
@@ -760,20 +897,44 @@ func scanWSLEcoCaches(ctx context.Context, env envscan.Environment, start time.T
 	script := `
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.bun/bin:/usr/local/go/bin:$PATH"
 if [ -d "$HOME/.nvm/versions/node" ]; then last=$(ls -1 "$HOME/.nvm/versions/node" 2>/dev/null | sort -V | tail -n 1); [ -n "$last" ] && export PATH="$HOME/.nvm/versions/node/$last/bin:$PATH"; fi
-check_cache() { id="$1"; dir="$2"; if [ -n "$dir" ] && [ -d "$dir" ]; then sz=$(du -sb "$dir" 2>/dev/null | awk '{print $1}'); printf 'CACHE|%s|%s|%s\n' "$id" "$dir" "${sz:-0}"; fi; }
-if command -v npm >/dev/null 2>&1; then check_cache npm "$(npm config get cache 2>/dev/null | head -n 1)"; fi
-if command -v pnpm >/dev/null 2>&1; then check_cache pnpm "$(pnpm store path 2>/dev/null | head -n 1)"; fi
-if command -v go >/dev/null 2>&1; then check_cache go_build "$(go env GOCACHE 2>/dev/null | head -n 1)"; check_cache go_mod "$(go env GOMODCACHE 2>/dev/null | head -n 1)"; fi
-if command -v uv >/dev/null 2>&1; then check_cache uv "$(uv cache dir 2>/dev/null | head -n 1)"; fi
-if command -v pip3 >/dev/null 2>&1; then check_cache pip "$(pip3 cache dir 2>/dev/null | head -n 1)"; elif [ -d "$HOME/.cache/pip" ]; then check_cache pip "$HOME/.cache/pip"; fi
-if [ -d "$HOME/.cargo/registry/cache" ]; then check_cache cargo "$HOME/.cargo/registry/cache"; fi
-if [ -d "$HOME/.bun/install/cache" ]; then check_cache bun "$HOME/.bun/install/cache"; fi
-hf_dir="${HF_HOME:-$HOME/.cache/huggingface}"; if [ -d "$hf_dir" ]; then check_cache huggingface "$hf_dir"; fi
-ol_dir="${OLLAMA_MODELS:-$HOME/.ollama/models}"; if [ -d "$ol_dir" ]; then check_cache ollama "$ol_dir"; elif [ -d "/usr/share/ollama/.ollama/models" ]; then check_cache ollama "/usr/share/ollama/.ollama/models"; fi
-if [ -d "$HOME/.m2/repository" ]; then check_cache maven "$HOME/.m2/repository"; fi
-pw_dir="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"; if [ -d "$pw_dir" ]; then check_cache playwright "$pw_dir"; fi
-for cdir in "$HOME/.conda/pkgs" "$HOME/miniconda3/pkgs" "$HOME/anaconda3/pkgs" "$HOME/miniforge3/pkgs"; do if [ -d "$cdir" ]; then check_cache conda "$cdir"; break; fi; done
-if [ -d "$HOME/.docker/buildx" ]; then check_cache docker "$HOME/.docker/buildx"; elif command -v docker >/dev/null 2>&1; then printf 'CACHE|docker|/var/lib/docker|0\n'; fi
+ids=(); dirs=()
+add_cache() { id="$1"; dir="$2"; if [ -n "$dir" ] && [ -d "$dir" ]; then ids+=("$id"); dirs+=("$dir"); fi; }
+npm_cache="${NPM_CONFIG_CACHE:-}"
+if [ -z "$npm_cache" ] && [ -f "$HOME/.npmrc" ]; then npm_cache=$(grep -E '^[[:space:]]*cache[[:space:]]*=' "$HOME/.npmrc" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r"); fi
+[ -z "$npm_cache" ] && [ -d "$HOME/.npm" ] && npm_cache="$HOME/.npm"
+if [ -z "$npm_cache" ] && command -v npm >/dev/null 2>&1; then npm_cache=$(npm config get cache 2>/dev/null | head -n 1); fi
+add_cache npm "$npm_cache"
+pnpm_store="${XDG_DATA_HOME:-$HOME/.local/share}/pnpm/store"
+if [ ! -d "$pnpm_store" ] && command -v pnpm >/dev/null 2>&1; then pnpm_store=$(pnpm store path 2>/dev/null | head -n 1); fi
+add_cache pnpm "$pnpm_store"
+go_env_file="${GOENV:-${XDG_CONFIG_HOME:-$HOME/.config}/go/env}"
+go_cache="${GOCACHE:-}"
+if [ -z "$go_cache" ] && [ -f "$go_env_file" ]; then go_cache=$(grep -E '^GOCACHE=' "$go_env_file" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"'\r"); fi
+[ -z "$go_cache" ] && go_cache="${XDG_CACHE_HOME:-$HOME/.cache}/go-build"
+add_cache go_build "$go_cache"
+go_mod="${GOMODCACHE:-}"
+if [ -z "$go_mod" ] && [ -f "$go_env_file" ]; then go_mod=$(grep -E '^GOMODCACHE=' "$go_env_file" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"'\r"); fi
+if [ -z "$go_mod" ]; then gp="${GOPATH:-$HOME/go}"; go_mod="$gp/pkg/mod"; fi
+add_cache go_mod "$go_mod"
+add_cache uv "${UV_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/uv}"
+add_cache pip "${PIP_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/pip}"
+add_cache cargo "${CARGO_HOME:-$HOME/.cargo}/registry/cache"
+add_cache bun "$HOME/.bun/install/cache"
+add_cache huggingface "${HF_HOME:-$HOME/.cache/huggingface}"
+ol_dir="${OLLAMA_MODELS:-$HOME/.ollama/models}"; if [ -d "$ol_dir" ]; then add_cache ollama "$ol_dir"; elif [ -d "/usr/share/ollama/.ollama/models" ]; then add_cache ollama "/usr/share/ollama/.ollama/models"; fi
+add_cache maven "$HOME/.m2/repository"
+add_cache playwright "${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
+for cdir in "$HOME/.conda/pkgs" "$HOME/miniconda3/pkgs" "$HOME/anaconda3/pkgs" "$HOME/miniforge3/pkgs"; do if [ -d "$cdir" ]; then add_cache conda "$cdir"; break; fi; done
+if [ -d "$HOME/.docker/buildx" ]; then add_cache docker "$HOME/.docker/buildx"; elif command -v docker >/dev/null 2>&1; then printf 'CACHE|docker|/var/lib/docker|0\n'; fi
+if [ "${#dirs[@]}" -gt 0 ]; then
+  du -sb -- "${dirs[@]}" 2>/dev/null | while IFS=$(printf '\t') read -r sz dpath; do
+    for i in "${!dirs[@]}"; do
+      if [ "${dirs[$i]}" = "$dpath" ]; then
+        printf 'CACHE|%s|%s|%s\n' "${ids[$i]}" "$dpath" "${sz:-0}"
+      fi
+    done
+  done
+fi
 `
 	out, _ := runWSLCommandCross(ctx, 12*time.Second, env, script)
 	meta := map[string]struct {

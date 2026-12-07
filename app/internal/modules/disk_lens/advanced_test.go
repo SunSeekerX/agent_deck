@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -211,5 +212,77 @@ func TestExportTreeCSVAndJSON(t *testing.T) {
 	}
 	if report.RootAllocBytes != 4096 || report.TotalFiles != 1 || len(report.Extensions) != 1 || report.Extensions[0].Ext != ".log" {
 		t.Fatalf("unexpected JSON report: %+v", report)
+	}
+}
+
+func TestFindDuplicateFilesBranchAndBoundAndSmallFastPath(t *testing.T) {
+	root := t.TempDir()
+	tree := NewScanTree(ScanTarget{ID: "test_dup_bb", Kind: TargetFolder, Path: root}, EngineWalk, 64)
+	dir := tree.AddChild(0, "files", FlagDir, 100, 0, 0)
+
+	addDupGroup := func(prefix string, size int, copies int, fill byte) {
+		payload := bytes.Repeat([]byte{fill}, size)
+		for i := 0; i < copies; i++ {
+			name := fmt.Sprintf("%s_%d.bin", prefix, i)
+			p := filepath.Join(root, "files", name)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			tree.AddChild(dir, name, 0, 100, int64(size), int64(size))
+		}
+	}
+
+	// Large >32KB duplicates (goes through parallel Stage 2 + Stage 3)
+	addDupGroup("large_a", 40*1024, 3, 'A') // waste = 80KB
+	addDupGroup("large_b", 36*1024, 2, 'B') // waste = 36KB
+	// Small <=16KB duplicates (hits Stage 2 full-file hash fast-path, skips Stage 3)
+	addDupGroup("small_c", 4*1024, 3, 'C') // waste = 8KB
+	addDupGroup("small_d", 2*1024, 2, 'D') // waste = 2KB
+	tree.Finalize()
+
+	// Request top 2 groups -> branch-and-bound prunes small buckets
+	top2, err := FindDuplicateFiles(context.Background(), tree, 1024, 2)
+	if err != nil {
+		t.Fatalf("FindDuplicateFiles(maxGroups=2): %v", err)
+	}
+	if len(top2) != 2 {
+		t.Fatalf("expected 2 groups, got %d", len(top2))
+	}
+	if top2[0].WastedBytes != 80*1024 || top2[1].WastedBytes != 36*1024 {
+		t.Fatalf("unexpected top2 wasted bytes: [%d, %d]", top2[0].WastedBytes, top2[1].WastedBytes)
+	}
+
+	// Request all 4 groups -> verifies <=16KB fast-path produces exact 64-char SHA-256 hashes
+	all4, err := FindDuplicateFiles(context.Background(), tree, 1024, 10)
+	if err != nil {
+		t.Fatalf("FindDuplicateFiles(maxGroups=10): %v", err)
+	}
+	if len(all4) != 4 {
+		t.Fatalf("expected 4 groups, got %d", len(all4))
+	}
+	for i, g := range all4 {
+		if len(g.Hash) != 64 {
+			t.Fatalf("group[%d] invalid sha256 hex %q", i, g.Hash)
+		}
+	}
+	if all4[2].WastedBytes != 8*1024 || all4[3].WastedBytes != 2*1024 {
+		t.Fatalf("unexpected small fast-path groups: %+v", all4[2:])
+	}
+
+	// Verify DeleteTargetsBatch removes multiple files in one call and rejects protected path
+	p1 := filepath.Join(root, "files", "small_d_0.bin")
+	p2 := filepath.Join(root, "files", "small_d_1.bin")
+	errs := DeleteTargetsBatch(context.Background(), ScanTarget{Kind: TargetFolder, Path: root}, []string{p1, p2}, true)
+	if len(errs) != 2 || errs[0] != nil || errs[1] != nil {
+		t.Fatalf("DeleteTargetsBatch permanent failed: %v", errs)
+	}
+	if _, err := os.Stat(p1); !os.IsNotExist(err) {
+		t.Fatalf("expected %s deleted", p1)
+	}
+	if _, err := os.Stat(p2); !os.IsNotExist(err) {
+		t.Fatalf("expected %s deleted", p2)
 	}
 }

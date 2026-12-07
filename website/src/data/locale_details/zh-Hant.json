@@ -1,0 +1,290 @@
+{
+  "storage": {
+    "hot_cache": {
+      "analogy": "行程內 Redis 層",
+      "desc": "Otter v2 無鎖 S3-FIFO 物件快取搭配 FastCache 堆外零 GC 位元組池，讓清單篩選、Agent 指紋比對與圖示繪製在 60/120fps 下保持快速回應。",
+      "metric": "奈秒級命中 · 無 GC 暫停"
+    },
+    "core_tx": {
+      "analogy": "MVCC 核心交易資料庫",
+      "desc": "透過 purego 載入 Turso Rust 核心，消除單一寫入者的鎖定競爭；統一儲存工作階段中繼資料、SSH 主機樹、DPAPI 加密 OAuth 帳號保管庫及設定變更稽核。",
+      "metric": "MVCC 並行寫入 · DPAPI 加密"
+    },
+    "kv_lsm": {
+      "analogy": "高吞吐量持久化 KV 層",
+      "desc": "以 Zstd 壓縮處理大量讀寫，儲存跨 Agent 對話詳情快取、終端回捲分頁與閘道封包擷取緩衝，兼顧寫入吞吐量和磁碟空間。",
+      "metric": "Zstd 即時壓縮 · 高寫入吞吐量"
+    },
+    "columnar": {
+      "analogy": "嵌入式 ClickHouse 分析層",
+      "desc": "靜態連結 DuckDB 2.0 LTS，支援閘道請求紀錄、P50/P95 延遲、5 小時／7 天費用帳本、SSH 監控與測速歷史，並提供 ZSTD Parquet 冷資料封存。",
+      "metric": "即時欄式分析 · Parquet 封存"
+    },
+    "hybrid_search": {
+      "analogy": "向量與三元組混合搜尋",
+      "desc": "透過 RRF 融合 Alibaba Zvec Proxima 的 128 維語意向量與原生 C SQLite FTS5 trigram 索引，快速完成精確中文字串及跨 Agent 歷史語意搜尋。",
+      "metric": "128 維語意 · 精確中文字串"
+    }
+  },
+  "agents": {
+    "claude": "保留註解的設定修補、MCP 同步、JSONL 工作階段及僅新增環境變數的熱重載偵測",
+    "codex": "ChatGPT OAuth、受管理常駐服務重啟、rollout 對話紀錄與官方更新",
+    "gemini": "辨識 Google OAuth／Code Assist、$rewindTo 對話重播與 MCP／GEMINI.md 同步",
+    "grokbuild": "辨識 xAI OIDC 登入、偵測官方更新來源及串流協議閘道轉換",
+    "opencode": "保留註解的 JSONC 編輯、SQLite V1/V2 對話索引與上游設定切換",
+    "kiro": "IDE／CLI 雙形態偵測、Social／IdC 驗證、Steering 規則同步與重載偵測",
+    "cursor": "三種儲存格式的對話解析、Cursor Rules／MCP 同步與官方更新 API 偵測",
+    "antigravity": "多途徑驗證辨識、brain 對話搜尋與 agy CLI 待處理狀態雷達",
+    "claude_desktop": "隔離 PE 圖形介面行程、統一 MCP 管理與一鍵還原官方端點",
+    "copilot": "GitHub OAuth 偵測、npm 版本追蹤與 Windows／WSL 雙環境探索",
+    "cline": "探索 VS Code 及其衍生版本的擴充套件、同步 MCP 並提供重載指引",
+    "roo": "擴充套件工作區規則、MCP 彙整與快速切換上游設定",
+    "hermes": "原生 SQLite 多工作階段增量掃描與跨環境規則同步",
+    "pi": "自動探索設定、檢查 npm 版本與建立對話搜尋索引",
+    "omp": "自動探索設定及對話路徑，一鍵接入本機協議閘道",
+    "kimi": "官方 Kimi 預設、保留註解的 TOML 修補與一鍵更新",
+    "openclaw": "智能體設定管理、上游設定切換與 npm 發佈追蹤",
+    "workbuddy": "桌面軟體形態偵測、快速啟動與快照還原",
+    "codebuddy": "CLI 偵測、版本更新檢查與視覺化設定編輯",
+    "zcode": "桌面軟體探索、GitHub Releases 更新檢查與快速啟動",
+    "mcode": "內建 MiniMax 預設、無縫閘道橋接與設定快照",
+    "dsh": "DeepSeek 預設、保留註解的 .env 修補與健康檢查",
+    "aider": "YAML／.env 原子修補、PyPI 發佈檢查與 uv／pipx 通道更新",
+    "goose": "YAML 設定編輯、MCP 同步與 GitHub Releases 更新偵測",
+    "vscode_copilot": "探索擴充套件與 MCP，絕不強制結束使用中的 VS Code 視窗",
+    "continue": "YAML 模型設定解析、本機閘道接入與差異快照還原",
+    "kilocode": "擴充套件設定管理、中轉切換與重載狀態驗證",
+    "cody": "自動辨識擴充套件狀態與設定入口，統一納入快照保護",
+    "windsurf": "IDE 形態偵測、MCP／Rules 同步與即時啟動",
+    "amazon_q": "AWS 驗證辨識與擴充套件、CLI 統一檢視",
+    "zed": "保留註解的 JSONC 修補、GitHub Releases 追蹤與模型端點管理"
+  },
+  "protocols": {
+    "anthropic": "支援延伸思考、提示詞快取、工具使用及無損 Fast-Path 透傳",
+    "openai_responses": "原生對齊 Codex CLI：推理摘要、apply_patch 工具與指令對應",
+    "openai_chat": "橋接 22 家中轉與本機 Ollama／vLLM，統一 tool_calls 與 usage",
+    "gemini": "對齊 systemInstruction、思考軌跡及 Gemini／Antigravity 多途徑驗證",
+    "grok_responses": "對齊官方 Grok Build CLI 與 OIDC，支援串流推理及工具呼叫轉換",
+    "kiro": "辨識 Social／IdC 驗證、雙向橋接 Canonical IR，並以 RawExtras 保留專有欄位"
+  },
+  "architecture": {
+    "L0": {
+      "name": "零業務語意基礎元件",
+      "rule": "不依賴上層 · 僅含純技術基礎元件",
+      "packages": [
+        "i18n (16 語 O(1))",
+        "uistore (EventBus / Memo)",
+        "formats (JSONC/TOML/YAML/.env)",
+        "filelock (Restart Manager)",
+        "secret_vault (DPAPI/AES-GCM)",
+        "applog (崩潰紀錄與敏感資料遮蔽)",
+        "winicon (無 CGO 圖示擷取)",
+        "syspower / netproxy / devnet"
+      ]
+    },
+    "L1": {
+      "name": "平台微核心與設計系統",
+      "rule": "僅依賴 L0 · 窄服務契約與 17 套主題",
+      "packages": [
+        "host (Feature／Port 契約)",
+        "uikit (MyGo GPU 元件與主題)",
+        "storage (五層資料底座與遷移)",
+        "config (領域設定註冊與原子快照)",
+        "env (統一探索 Windows、WSL 與 SSH)",
+        "updater (單整數版本與 SHA256 更新)",
+        "diagnostics / telemetry / model"
+      ]
+    },
+    "L2": {
+      "name": "雙軸可插拔驅動層",
+      "rule": "協議與 Agent 註冊表 · 不含業務頁面",
+      "packages": [
+        "protocols/ir (Canonical IR + Fast-Path)",
+        "protocols/{anthropic,openai,gemini,grok,kiro}",
+        "agents/{claude,codex,gemini,grok,kiro,cursor,opencode,antigravity}",
+        "agents/declarative (23 款擴充 Agent)",
+        "terminal (ConPTY + Ghostty VT)",
+        "ssh / git (Worktree) / sysnet"
+      ]
+    },
+    "L3": {
+      "name": "20 個垂直功能模組（無橫向匯入）",
+      "rule": "刪除一個目錄與一行註冊即可乾淨移除功能，並維持編譯通過",
+      "packages": [
+        "agents",
+        "accounts",
+        "sessions",
+        "mcp_sync",
+        "gateway",
+        "quickstart",
+        "terminal",
+        "code_workspace",
+        "chat",
+        "cmd_guide",
+        "cost_ledger",
+        "ssh",
+        "sftp",
+        "env_manager",
+        "network",
+        "disk_lens",
+        "software_manager",
+        "win_tweak",
+        "mcp_server",
+        "settings"
+      ]
+    },
+    "L4": {
+      "name": "極薄工作台外殼（少於 2,500 行）",
+      "rule": "僅組裝視窗、系統匣、浮層與命令面板 · 不含業務規則",
+      "packages": [
+        "視窗與系統匣宿主",
+        "浮層堆疊順序",
+        "Ctrl+K 命令面板",
+        "全域通知"
+      ]
+    }
+  },
+  "cli": {
+    "portable": "可攜模式：所有設定、資料庫、快取與紀錄皆位於同目錄 .\\data\\",
+    "demo": "以曜石夜色啟動隔離示範模式，不存取真實 Agent 設定",
+    "module": "直接進入終端指揮塔，亦支援 agents／gateway／sessions／disk",
+    "mcp_serve": "以 stdio 啟動唯讀本機 MCP 伺服器，提供跨 Agent 記憶搜尋"
+  },
+  "categories": {
+    "CLI": "CLI",
+    "IDE": "IDE",
+    "Desktop": "桌面軟體",
+    "Extension": "擴充套件",
+    "Agent": "智能體"
+  },
+  "noAgentMatches": "沒有符合條件的 Agent，請嘗試清除篩選。",
+  "eyebrows": {
+    "previews": "原生 GPU 實機直出 · 2 倍解析度",
+    "bento": "能力矩陣 · 20 個垂直功能模組",
+    "storage": "五層嵌入式資料引擎",
+    "ecosystem": "31 款 AI 智能體 · WINDOWS + WSL + SSH",
+    "architecture": "模組化單體 · GO AST 架構守衛",
+    "download": "發佈 V1 · 雙形態分發 · SHA256 校驗"
+  },
+  "accessibility": {
+    "navigation": "主導覽",
+    "language": "語言",
+    "menu": "展開或收合選單",
+    "closeInspector": "關閉詳細資訊"
+  },
+  "distribution": {
+    "portable": "可攜版",
+    "installer": "安裝版",
+    "deployment": "支援 Jenkins + Nginx 部署"
+  },
+  "themes": {
+    "default": "護眼預設",
+    "liquid_glass": "液態玻璃",
+    "macos": "macOS",
+    "azure": "晴空",
+    "smartisan": "錘子",
+    "neon_hk": "霓虹港",
+    "celadon": "青瓷",
+    "cinnabar": "朱砂",
+    "jade": "墨玉",
+    "indigo": "藏藍",
+    "amber": "琥珀",
+    "rouge": "胭脂",
+    "slate": "岩灰紫",
+    "zinc": "極簡石墨",
+    "emerald": "松煙綠",
+    "classic": "經典藍",
+    "muted": "莫蘭迪暖石"
+  },
+  "ui": {
+    "freezeLabel": "定格",
+    "allForms": "全部形態",
+    "tierCore": "第一梯隊主力",
+    "pkgsUnit": "項",
+    "astGuardBadge": "Go AST 架構守衛持續校驗",
+    "dagRule": "單向依賴鐵律：L0 kit → L1 core → L2 drivers → L3 modules → L4 shell",
+    "loadingManifest": "正在取得最新版本清單與 SHA256 校驗資訊...",
+    "manifestErrorTitle": "暫時無法取得最新有效版本清單",
+    "invalidManifestDesc": "遠端發佈清單缺少完整版本資訊或合法的 64 位 SHA256 校驗碼，為保障下載安全已暫停直連下載。",
+    "networkErrorDesc": "拉取發佈清單失敗（為避免提供已過期或已清理的歷史版本連結，已停用回退舊連結）。請稍後重試或前往 GitHub Releases 下載。",
+    "retryLabel": "重新取得",
+    "openGithubReleases": "前往 GitHub Releases",
+    "hotspots": {
+      "nexus_core": {
+        "label": "Nexus 光路由核心",
+        "title": "星型多協議編織核心",
+        "desc": "基於 AgentDeck 標誌性雙臂編織幾何打造。內部運行 6 大官方協議的 Canonical IR 轉換矩陣與同協議 Fast-Path 零損透傳，429/5xx 自動故障轉移並經 DuckDB 即時記錄每筆流水。",
+        "metrics": [
+          "官方協議矩陣",
+          "透傳損耗",
+          "自動故障切換"
+        ]
+      },
+      "storage_stack": {
+        "label": "五層原生資料晶圓",
+        "title": "本地五層混合資料底座",
+        "desc": "拖曳下方「物理爆炸拆解」可逐層審視 5 塊矽晶資料板：Otter v2 奈秒快取、Turso Rust MVCC 並發寫入、Pebble v2 Zstd KV、DuckDB 2.0 LTS 欄式分析與 Alibaba Zvec + SQLite FTS5 RRF 混合檢索。",
+        "metrics": [
+          "C 槽 MFT 掃描",
+          "WSL 掃描速度",
+          "憑證加密底座"
+        ]
+      },
+      "agent_orbit": {
+        "label": "8 大主力 Agent 星座",
+        "title": "31 款 AI 智能體全形態統一納管",
+        "desc": "外環 8 枚衛星對應 Claude Code、Codex CLI、Gemini CLI、Grok Build、OpenCode、Kiro、Cursor、Antigravity 主力深度驅動，連同 23 款聲明式長尾驅動實現零阻塞探測、保註解原子寫入與精準用戶端重載。",
+        "metrics": [
+          "覆蓋 Agent 總數",
+          "內建中轉預設",
+          "官方命令速查"
+        ]
+      },
+      "gpu_display": {
+        "label": "原生 GPU 懸浮螢幕",
+        "title": "60/120fps 原生 GPU 工作台視窗",
+        "desc": "拋棄 Electron 與 WebView2 記憶體黑洞，採用純 Go + MyGo 立即模式 GPU 渲染。內建 Ghostty VT 並發終端指揮塔、無限畫布程式碼工作台、17 套護眼日夜主題與 16 種語言含阿拉伯語 RTL 無重啟熱切換。",
+        "metrics": [
+          "WebView2 依賴",
+          "內建護眼主題",
+          "原生語言熱切"
+        ]
+      }
+    },
+    "bento": {
+      "gatewayTag": "本地協議路由與聚合閘道",
+      "fastPathBadge": "Fast-Path 同協議無損透傳",
+      "canonicalBadge": "Canonical IR 串流 SSE 互轉",
+      "gatewayTitle": "6 大官方協議全矩陣雙向轉換 · 429/5xx 自動故障切換",
+      "gatewayDesc": "點選下方用戶端協議與目標上游，即時觀察 Canonical IR 轉換鏈路與 RawExtras 官方擴充欄位保留策略。",
+      "inboundLabel": "入站用戶端協議",
+      "targetLabel": "目標上游協議",
+      "patchTag": "保註解原子寫入 & 佔用解鎖",
+      "diffBtn": "變更 Diff",
+      "rawBtn": "JSONC 原始碼",
+      "patchTitle": "語法校驗 → 快照備份 → 原子替換",
+      "patchComment": "// 嚴格保留使用者手寫註解與無關 hooks",
+      "patchSnapshotOk": "✓ Snapshot #20261205_1740 · Restart Manager 零鎖衝突",
+      "neverKillsCli": "絕不盲殺執行中終端",
+      "terminalTag": "多 Agent 並發終端指揮塔",
+      "terminalTitle": "ConPTY + Ghostty VT · 2×2 監工網格",
+      "terminalDesc": "一鍵批次拆分需求啟動多個 WSL Agent 並自動隔離至獨立 Git Worktree 目錄，底部常駐 Win PowerShell 服務抽屜，按住 Space 自由平移無限畫布。",
+      "terminalChips": [
+        "Alt+G 2×2 網格",
+        "Alt+N 待處理雷達",
+        "Git Worktree 隔離",
+        "Ctrl+左鍵跳 VS Code"
+      ],
+      "diskTag": "NTFS $MFT + WSL 空間分析與維運",
+      "diskTitle": "QD4 並發裸磁區直讀 · 56 位元組零 GC Arena 樹",
+      "diskRows": [
+        "Windows C:\\ (317 萬節點 / 439 GB)",
+        "NTFS 資料磁區 (185 萬節點 / 300 GB)",
+        "WSL Ubuntu (37.6 萬檔案原生 Helper)"
+      ],
+      "opsTag": "16 語熱切 · SSH/SFTP · 系統最佳化",
+      "opsTitle": "全能維運工作站與全球化原生體驗",
+      "opsDesc": "內建無限樹 SSH、雙欄 SFTP（Zmodem/熱同步）、66 款開發者工具商店、18ms 軟體解除安裝清理與 16 語言無重啟熱切換（含阿語完整 RTL）。"
+    }
+  }
+}

@@ -16,6 +16,7 @@ import (
 // TestAuditKiroSwitchPreservesOtherAWSSSOFiles 回归测试 #1：
 // Kiro 切号只能清理旧 Kiro 凭证对应的 clientIdHash OIDC 注册文件，绝不得误删同目录其他 AWS SSO 缓存。
 func TestAuditKiroSwitchPreservesOtherAWSSSOFiles(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	dataDir := filepath.Join(t.TempDir(), "data")
 	snapDir := filepath.Join(t.TempDir(), "snaps")
@@ -75,6 +76,7 @@ func TestAuditKiroSwitchPreservesOtherAWSSSOFiles(t *testing.T) {
 
 // TestAuditClaudeDesktopBlockedFromClaudeCodeVault 回归测试 #4
 func TestAuditClaudeDesktopBlockedFromClaudeCodeVault(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	dataDir := filepath.Join(t.TempDir(), "data")
 	snapDir := filepath.Join(t.TempDir(), "snaps")
@@ -104,6 +106,7 @@ func TestAuditClaudeDesktopBlockedFromClaudeCodeVault(t *testing.T) {
 // TestAuditMultiFileSwitchRollbackOnMidFlightFailure 回归测试 #5：
 // 多文件切号中途失败时必须逆序回滚之前已写入文件，不能留下混合身份。
 func TestAuditMultiFileSwitchRollbackOnMidFlightFailure(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	dataDir := filepath.Join(t.TempDir(), "data")
 	snapDir := filepath.Join(t.TempDir(), "snaps")
@@ -134,6 +137,7 @@ func TestAuditMultiFileSwitchRollbackOnMidFlightFailure(t *testing.T) {
 
 // TestAuditConcurrentCaptureAndLiveRedetectAndOpenCodeDedup 回归测试 #8, #9, #10
 func TestAuditConcurrentCaptureAndLiveRedetectAndOpenCodeDedup(t *testing.T) {
+	t.Parallel()
 	dataDir := filepath.Join(t.TempDir(), "data")
 
 	// #8: 10 路并发收藏不同环境/账号不能静默丢失记录
@@ -228,6 +232,7 @@ func TestAuditConcurrentCaptureAndLiveRedetectAndOpenCodeDedup(t *testing.T) {
 
 // TestAuditCodexAuthModeAndDirectPreservation 回归测试 #11 & #12
 func TestAuditCodexAuthModeAndDirectPreservation(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	snapDir := filepath.Join(t.TempDir(), "snaps")
 	cfgPath := filepath.Join(home, ".codex", "config.toml")
@@ -284,8 +289,67 @@ func TestAuditCodexAuthModeAndDirectPreservation(t *testing.T) {
 	}
 }
 
+func TestApplyVisualConfigCodexSyncsModelCatalogURL(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	snapDir := filepath.Join(t.TempDir(), "snaps")
+	cfgPath := filepath.Join(home, ".codex", "config.toml")
+	authPath := filepath.Join(home, ".codex", "auth.json")
+
+	mustWriteFile(t, cfgPath, strings.Join([]string{
+		`model = "gpt-5.4"`,
+		`model_provider = "nexus_llysc"`,
+		``,
+		`[model_providers.nexus_llysc]`,
+		`name = "OpenAI"`,
+		`base_url = "https://nexus.itssx.com/api/common/v1"`,
+		`model_catalog_url = "https://nexus.itssx.com/api/common/v1/models"`,
+		`wire_api = "responses"`,
+		`requires_openai_auth = true`,
+		``,
+	}, "\n"))
+	mustWriteFile(t, authPath, `{"OPENAI_API_KEY":"sk-old","auth_mode":"apikey"}`)
+
+	ag := makeTestAgent(t, "codex", home)
+
+	// 切换分组 base_url 时，已有的 model_catalog_url 必须同步到新地址的 /models
+	if err := ApplyVisualConfig(ag, VisualConfig{
+		BaseURL: "https://nexus.itssx.com/api/claude_max_lite/",
+		APIKey:  "sk-new",
+		Model:   "gpt-5.4",
+		WireAPI: "responses",
+	}, snapDir, 10); err != nil {
+		t.Fatalf("ApplyVisualConfig(codex switch group) failed: %v", err)
+	}
+	gotTOML := mustReadFile(t, cfgPath)
+	if !strings.Contains(gotTOML, `model_catalog_url = "https://nexus.itssx.com/api/claude_max_lite/models"`) {
+		t.Fatalf("expected model_catalog_url synced to new base_url/models, got:\n%s", gotTOML)
+	}
+
+	// 若未变更 base_url（仅改 model），应保留手动定制的 model_catalog_url
+	customTOML := strings.Replace(gotTOML,
+		`model_catalog_url = "https://nexus.itssx.com/api/claude_max_lite/models"`,
+		`model_catalog_url = "https://catalog.example.com/custom/models"`,
+		1,
+	)
+	mustWriteFile(t, cfgPath, customTOML)
+	if err := ApplyVisualConfig(ag, VisualConfig{
+		BaseURL: "https://nexus.itssx.com/api/claude_max_lite",
+		APIKey:  "sk-new",
+		Model:   "gpt-5.6-sol",
+		WireAPI: "responses",
+	}, snapDir, 10); err != nil {
+		t.Fatalf("ApplyVisualConfig(codex model-only) failed: %v", err)
+	}
+	gotTOML = mustReadFile(t, cfgPath)
+	if !strings.Contains(gotTOML, `model_catalog_url = "https://catalog.example.com/custom/models"`) {
+		t.Fatalf("expected custom model_catalog_url preserved when base_url unchanged, got:\n%s", gotTOML)
+	}
+}
+
 // TestAuditExtensionNotInstalledByVSCodeProcessAlone 回归测试 #31
 func TestAuditExtensionNotInstalledByVSCodeProcessAlone(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	env := envscan.Environment{
 		ID:         "windows",
@@ -308,6 +372,7 @@ func TestAuditExtensionNotInstalledByVSCodeProcessAlone(t *testing.T) {
 
 // TestAuditContinueAndAiderYAMLVisualRoundTrip 回归测试 #33
 func TestAuditContinueAndAiderYAMLVisualRoundTrip(t *testing.T) {
+	t.Parallel()
 	snapDir := filepath.Join(t.TempDir(), "snaps")
 
 	// Continue YAML

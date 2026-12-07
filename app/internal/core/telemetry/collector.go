@@ -43,6 +43,20 @@ type Collector struct {
 	activeModule   string
 	activeModuleAt time.Time
 
+	totalEvents atomic.Int64
+	version     atomic.Uint64
+	loaded      atomic.Bool
+	loadedCh    chan struct{}
+
+	// 不可变快照缓存（仅在版本号、UTC 日期或活跃模块停留秒数变化时重建，避免高频 UI 帧深拷贝与排序）
+	snapMu           sync.RWMutex
+	snapValid        bool
+	snapVersion      uint64
+	snapDay          string
+	snapActiveMod    string
+	snapLiveDwellSec int64
+	snapCached       Snapshot
+
 	inCh     chan Event
 	flushCh  chan chan struct{}
 	stopCh   chan struct{}
@@ -57,19 +71,49 @@ func NewCollector(dataDir, appVersion, userRole string, enabled bool) *Collector
 	if strings.TrimSpace(dataDir) != "" {
 		dir = filepath.Join(strings.TrimSpace(dataDir), "telemetry")
 	}
+	role := strings.TrimSpace(userRole)
 	c := &Collector{
 		dir:        dir,
 		appVersion: strings.TrimSpace(appVersion),
 		sessionID:  newRandHex(6),
-		inCh:       make(chan Event, 512),
-		flushCh:    make(chan chan struct{}, 4),
-		stopCh:     make(chan struct{}),
-		doneCh:     make(chan struct{}),
+		summary: HeatmapSummary{
+			SchemaVersion:  SchemaVersion,
+			InstallID:      "inst_" + newRandHex(8),
+			UserRole:       role,
+			UpdatedAt:      time.Now().UTC(),
+			ModuleDwellSec: map[string]int64{},
+			RoleCounts:     map[string]int64{},
+			Features:       map[string]*FeatureHeatStat{},
+		},
+		loadedCh: make(chan struct{}),
+		inCh:     make(chan Event, 512),
+		flushCh:  make(chan chan struct{}, 4),
+		stopCh:   make(chan struct{}),
+		doneCh:   make(chan struct{}),
 	}
 	c.enabled.Store(enabled)
-	c.loadFromDisk(strings.TrimSpace(userRole))
-	go c.runLoop()
+	if dir == "" {
+		c.loaded.Store(true)
+		close(c.loadedCh)
+	}
+	go c.runLoop(role)
 	return c
+}
+
+func (c *Collector) waitLoaded() {
+	if c == nil || c.loaded.Load() {
+		return
+	}
+	<-c.loadedCh
+}
+
+// TotalEvents 无锁返回已聚合的事件总数（冷加载完成后仅执行单次原子读，零锁零分配）
+func (c *Collector) TotalEvents() int64 {
+	if c == nil {
+		return 0
+	}
+	c.waitLoaded()
+	return c.totalEvents.Load()
 }
 
 // SetEnabled 动态开关本地热力采集；关闭时立即停止模块停留计时，重新开启时从当前时刻恢复计时
@@ -77,6 +121,7 @@ func (c *Collector) SetEnabled(enabled bool) {
 	if c == nil {
 		return
 	}
+	c.waitLoaded()
 	now := time.Now().UTC()
 	c.mu.Lock()
 	wasEnabled := c.enabled.Swap(enabled)
@@ -96,6 +141,7 @@ func (c *Collector) SetEnabled(enabled bool) {
 			c.activeModuleAt = now
 		}
 	}
+	c.version.Add(1)
 	c.mu.Unlock()
 }
 
@@ -112,10 +158,12 @@ func (c *Collector) SetUserRole(role string) {
 	if c == nil {
 		return
 	}
+	c.waitLoaded()
 	norm := strings.TrimSpace(role)
 	c.mu.Lock()
 	c.summary.UserRole = norm
 	c.summary.UpdatedAt = time.Now().UTC()
+	c.version.Add(1)
 	c.mu.Unlock()
 }
 
@@ -173,10 +221,12 @@ func (c *Collector) EnterModule(module string) {
 	if mod == "" {
 		return
 	}
+	c.waitLoaded()
 	if !c.enabled.Load() {
 		c.mu.Lock()
 		c.activeModule = mod
 		c.activeModuleAt = time.Time{}
+		c.version.Add(1)
 		c.mu.Unlock()
 		return
 	}
@@ -188,6 +238,7 @@ func (c *Collector) EnterModule(module string) {
 	if prevMod == mod {
 		if c.activeModuleAt.IsZero() {
 			c.activeModuleAt = now
+			c.version.Add(1)
 		}
 		c.mu.Unlock()
 		return
@@ -203,6 +254,7 @@ func (c *Collector) EnterModule(module string) {
 	}
 	c.activeModule = mod
 	c.activeModuleAt = now
+	c.version.Add(1)
 	c.mu.Unlock()
 
 	c.Track(CategoryNav, "nav.enter."+mod, mod, nil)
@@ -213,6 +265,7 @@ func (c *Collector) Flush() {
 	if c == nil {
 		return
 	}
+	c.waitLoaded()
 	c.flushActiveDwell()
 	ack := make(chan struct{})
 	select {
@@ -230,6 +283,7 @@ func (c *Collector) Close() {
 	if c == nil {
 		return
 	}
+	c.waitLoaded()
 	c.flushActiveDwell()
 	c.stopOnce.Do(func() {
 		close(c.stopCh)
@@ -237,15 +291,36 @@ func (c *Collector) Close() {
 	<-c.doneCh
 }
 
-// Snapshot 返回当前热力聚合快照的线程安全深拷贝（供 UI 展示与导出）
+// Snapshot 返回当前热力聚合快照的线程安全不可变视图（带版本/日期/停留秒数缓存，避免高频 UI 帧重复克隆与排序）
 func (c *Collector) Snapshot() Snapshot {
 	if c == nil {
 		return Snapshot{}
 	}
+	c.waitLoaded()
+	now := time.Now().UTC()
+	todayKey := now.Format("2006-01-02")
+
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	todayKey := time.Now().UTC().Format("2006-01-02")
+	ver := c.version.Load()
+	activeMod := ""
+	var liveDwell int64
+	if c.enabled.Load() && c.activeModule != "" && !c.activeModuleAt.IsZero() {
+		activeMod = c.activeModule
+		if live := int64(now.Sub(c.activeModuleAt).Seconds()); live > 0 && live < 12*3600 {
+			liveDwell = live
+		}
+	}
+
+	c.snapMu.RLock()
+	if c.snapValid && c.snapVersion == ver && c.snapDay == todayKey && c.snapActiveMod == activeMod && c.snapLiveDwellSec == liveDwell {
+		snap := c.snapCached
+		c.snapMu.RUnlock()
+		return snap
+	}
+	c.snapMu.RUnlock()
+
 	var todayCount int64
 	features := make([]FeatureHeatStat, 0, len(c.summary.Features))
 	for _, st := range c.summary.Features {
@@ -260,7 +335,7 @@ func (c *Collector) Snapshot() Snapshot {
 			}
 			todayCount += st.RecentDays[todayKey]
 		}
-		cp.Last7dCount = sumLastNDays(st.RecentDays, 7, time.Now().UTC())
+		cp.Last7dCount = sumLastNDays(st.RecentDays, 7, now)
 		features = append(features, cp)
 	}
 	sort.Slice(features, func(i, j int) bool {
@@ -270,15 +345,12 @@ func (c *Collector) Snapshot() Snapshot {
 		return features[i].TargetID < features[j].TargetID
 	})
 
-	dwell := make(map[string]int64, len(c.summary.ModuleDwellSec))
+	dwell := make(map[string]int64, len(c.summary.ModuleDwellSec)+1)
 	for k, v := range c.summary.ModuleDwellSec {
 		dwell[k] = v
 	}
-	// 叠加当前正在停留模块的实时未结算秒数（仅在采集启用时累计）
-	if c.enabled.Load() && c.activeModule != "" && !c.activeModuleAt.IsZero() {
-		if live := int64(time.Since(c.activeModuleAt).Seconds()); live > 0 && live < 12*3600 {
-			dwell[c.activeModule] += live
-		}
+	if activeMod != "" && liveDwell > 0 {
+		dwell[activeMod] += liveDwell
 	}
 
 	roles := make(map[string]int64, len(c.summary.RoleCounts))
@@ -286,7 +358,7 @@ func (c *Collector) Snapshot() Snapshot {
 		roles[k] = v
 	}
 
-	return Snapshot{
+	snap := Snapshot{
 		InstallID:       c.summary.InstallID,
 		UserRole:        c.summary.UserRole,
 		UpdatedAt:       c.summary.UpdatedAt,
@@ -301,6 +373,17 @@ func (c *Collector) Snapshot() Snapshot {
 		RoleCounts:      roles,
 		Features:        features,
 	}
+
+	c.snapMu.Lock()
+	c.snapCached = snap
+	c.snapVersion = ver
+	c.snapDay = todayKey
+	c.snapActiveMod = activeMod
+	c.snapLiveDwellSec = liveDwell
+	c.snapValid = true
+	c.snapMu.Unlock()
+
+	return snap
 }
 
 // Clear 清空本地热力统计与待上传事件队列（保留匿名 InstallID 与 UserRole）
@@ -308,6 +391,7 @@ func (c *Collector) Clear() error {
 	if c == nil {
 		return nil
 	}
+	c.waitLoaded()
 	c.Flush()
 	c.mu.Lock()
 	installID := c.summary.InstallID
@@ -328,6 +412,8 @@ func (c *Collector) Clear() error {
 	} else {
 		c.activeModuleAt = time.Time{}
 	}
+	c.totalEvents.Store(0)
+	c.version.Add(1)
 	dir := c.dir
 	c.mu.Unlock()
 
@@ -378,6 +464,7 @@ func (c *Collector) SeedDemoStats(role string) {
 	if c == nil {
 		return
 	}
+	c.waitLoaded()
 	now := time.Now().UTC()
 	d0 := now.Format("2006-01-02")
 	d1 := now.AddDate(0, 0, -1).Format("2006-01-02")
@@ -455,6 +542,8 @@ func (c *Collector) SeedDemoStats(role string) {
 		},
 	}
 	c.pendingCount = 24
+	c.totalEvents.Store(c.summary.TotalEvents)
+	c.version.Add(1)
 }
 
 func (c *Collector) flushActiveDwell() {
@@ -473,24 +562,53 @@ func (c *Collector) flushActiveDwell() {
 			}
 			c.summary.ModuleDwellSec[c.activeModule] += secs
 			c.activeModuleAt = now
+			c.version.Add(1)
 		}
 	}
 	c.mu.Unlock()
 }
 
-func (c *Collector) runLoop() {
+func (c *Collector) runLoop(initialRole string) {
 	defer close(c.doneCh)
-	ticker := time.NewTicker(DefaultFlushPeriod)
-	defer ticker.Stop()
+	if c.dir != "" {
+		c.loadFromDisk(initialRole)
+		c.loaded.Store(true)
+		close(c.loadedCh)
+	}
+
+	var (
+		timer   *time.Timer
+		timerCh <-chan time.Time
+	)
+	armTimer := func() {
+		if timer == nil {
+			timer = time.NewTimer(DefaultFlushPeriod)
+			timerCh = timer.C
+		}
+	}
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerCh = nil
+		}
+	}
+	defer stopTimer()
 
 	batch := make([]Event, 0, 32)
-	flushBatch := func() {
+	flushBatch := func(forcePersist bool) {
+		stopTimer()
 		if len(batch) > 0 {
 			c.applyEvents(batch)
 			c.appendPendingEvents(batch)
 			batch = batch[:0]
 			_ = c.persistSummary()
-		} else if c.dir != "" {
+		} else if forcePersist && c.dir != "" {
 			_ = c.persistSummary()
 		}
 	}
@@ -500,11 +618,15 @@ func (c *Collector) runLoop() {
 		case ev := <-c.inCh:
 			batch = append(batch, ev)
 			if len(batch) >= 32 {
-				flushBatch()
+				flushBatch(false)
+			} else {
+				armTimer()
 			}
-		case <-ticker.C:
+		case <-timerCh:
+			timer = nil
+			timerCh = nil
 			if len(batch) > 0 {
-				flushBatch()
+				flushBatch(false)
 			}
 		case ack := <-c.flushCh:
 			for {
@@ -516,7 +638,7 @@ func (c *Collector) runLoop() {
 				}
 			}
 		drainedFlush:
-			flushBatch()
+			flushBatch(true)
 			close(ack)
 		case <-c.stopCh:
 			for {
@@ -528,7 +650,7 @@ func (c *Collector) runLoop() {
 				}
 			}
 		drainedStop:
-			flushBatch()
+			flushBatch(true)
 			return
 		}
 	}
@@ -545,7 +667,11 @@ func (c *Collector) applyEvents(events []Event) {
 	}
 	cutoffDay := time.Now().UTC().AddDate(0, 0, -30).Format("2006-01-02")
 
-	for _, ev := range events {
+	for i := range events {
+		ev := &events[i]
+		if ev.UserRole == "" && c.summary.UserRole != "" {
+			ev.UserRole = c.summary.UserRole
+		}
 		ts := ev.Timestamp.UTC()
 		if ts.IsZero() {
 			ts = time.Now().UTC()
@@ -583,47 +709,52 @@ func (c *Collector) applyEvents(events []Event) {
 			}
 		}
 	}
+	c.totalEvents.Store(c.summary.TotalEvents)
+	c.version.Add(1)
 }
 
 func (c *Collector) loadFromDisk(defaultRole string) {
-	c.summary = HeatmapSummary{
-		SchemaVersion:  SchemaVersion,
-		InstallID:      "inst_" + newRandHex(8),
-		UserRole:       defaultRole,
-		UpdatedAt:      time.Now().UTC(),
-		ModuleDwellSec: map[string]int64{},
-		RoleCounts:     map[string]int64{},
-		Features:       map[string]*FeatureHeatStat{},
-	}
 	if c.dir == "" {
 		return
 	}
 	sumPath := filepath.Join(c.dir, summaryFileName)
+	var (
+		loaded    HeatmapSummary
+		hasLoaded bool
+	)
 	if raw, err := os.ReadFile(sumPath); err == nil && len(raw) > 0 {
-		var loaded HeatmapSummary
 		if json.Unmarshal(raw, &loaded) == nil {
-			if loaded.InstallID == "" {
-				loaded.InstallID = c.summary.InstallID
-			}
-			if loaded.SchemaVersion == "" {
-				loaded.SchemaVersion = SchemaVersion
-			}
-			if loaded.ModuleDwellSec == nil {
-				loaded.ModuleDwellSec = map[string]int64{}
-			}
-			if loaded.RoleCounts == nil {
-				loaded.RoleCounts = map[string]int64{}
-			}
-			if loaded.Features == nil {
-				loaded.Features = map[string]*FeatureHeatStat{}
-			}
-			if defaultRole != "" {
-				loaded.UserRole = defaultRole
-			}
-			c.summary = loaded
+			hasLoaded = true
 		}
 	}
-	c.pendingCount = countJSONLLines(filepath.Join(c.dir, pendingFileName))
+	pendingCnt := countJSONLLines(filepath.Join(c.dir, pendingFileName))
+
+	c.mu.Lock()
+	if hasLoaded {
+		if loaded.InstallID == "" {
+			loaded.InstallID = c.summary.InstallID
+		}
+		if loaded.SchemaVersion == "" {
+			loaded.SchemaVersion = SchemaVersion
+		}
+		if loaded.ModuleDwellSec == nil {
+			loaded.ModuleDwellSec = map[string]int64{}
+		}
+		if loaded.RoleCounts == nil {
+			loaded.RoleCounts = map[string]int64{}
+		}
+		if loaded.Features == nil {
+			loaded.Features = map[string]*FeatureHeatStat{}
+		}
+		if defaultRole != "" {
+			loaded.UserRole = defaultRole
+		}
+		c.summary = loaded
+	}
+	c.pendingCount = pendingCnt
+	c.totalEvents.Store(c.summary.TotalEvents)
+	c.version.Add(1)
+	c.mu.Unlock()
 }
 
 func (c *Collector) persistSummary() error {
@@ -666,6 +797,9 @@ func (c *Collector) appendPendingEvents(events []Event) {
 
 	c.mu.Lock()
 	c.pendingCount += written
+	if written > 0 {
+		c.version.Add(1)
+	}
 	overLimit := c.pendingCount > MaxPendingEvents
 	c.mu.Unlock()
 
@@ -692,6 +826,7 @@ func (c *Collector) trimPendingQueueLocked(maxKeep int) {
 	if appcfg.AtomicWriteFile(p, []byte(buf.String()), 0o600) == nil {
 		c.mu.Lock()
 		c.pendingCount = len(kept)
+		c.version.Add(1)
 		c.mu.Unlock()
 	}
 }

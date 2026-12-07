@@ -87,7 +87,7 @@ func PatchTOMLKey(src, table, key string, value any) (string, error) {
 	if len(lines) > 0 {
 		lines = append(lines, "")
 	}
-	lines = append(lines, "["+table+"]", formattedLine)
+	lines = append(lines, "["+targetTable+"]", formattedLine)
 	return finalizeTOML(lines, lineEnding)
 }
 
@@ -120,22 +120,104 @@ func DeleteTOMLKey(src, table, key string) (string, error) {
 	return finalizeTOML(out, lineEnding)
 }
 
-// UpsertTOMLTable 在保留其余注释与节的前提下，批量更新一个 TOML 表下的键值对
+// UpsertTOMLTable 在保留其余注释与节的前提下，单趟批量更新一个 TOML 表下的键值对
 func UpsertTOMLTable(src, table string, kv map[string]any) (string, error) {
+	if len(kv) == 0 {
+		return src, nil
+	}
 	keys := make([]string, 0, len(kv))
 	for k := range kv {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	cur := src
-	var err error
+
+	type tomlPatchItem struct {
+		normKey       string
+		formattedLine string
+		applied       bool
+	}
+	items := make([]tomlPatchItem, 0, len(keys))
+	itemByNorm := make(map[string]int, len(keys))
 	for _, k := range keys {
-		cur, err = PatchTOMLKey(cur, table, k, kv[k])
+		tk := strings.TrimSpace(k)
+		if tk == "" {
+			return "", i18n.NewError("t_err_formats_toml_key_empty", "TOML key name cannot be empty", nil, nil)
+		}
+		encodedVal, err := encodeTOMLValue(kv[k])
 		if err != nil {
 			return "", err
 		}
+		normKey := normalizeTOMLKey(tk)
+		formattedLine := formatTOMLKey(tk) + " = " + encodedVal
+		if prevIdx, exists := itemByNorm[normKey]; exists {
+			items[prevIdx].formattedLine = formattedLine
+		} else {
+			itemByNorm[normKey] = len(items)
+			items = append(items, tomlPatchItem{
+				normKey:       normKey,
+				formattedLine: formattedLine,
+			})
+		}
 	}
-	return cur, nil
+
+	lineEnding := "\n"
+	if strings.Contains(src, "\r\n") {
+		lineEnding = "\r\n"
+	}
+	normalized := strings.ReplaceAll(src, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	if len(lines) == 1 && lines[0] == "" {
+		lines = nil
+	}
+
+	targetTable := normalizeTOMLTableName(table)
+	sectionStart, sectionEnd, foundSection := findTOMLSectionBounds(lines, targetTable)
+	if foundSection {
+		for i := sectionStart; i < sectionEnd; i++ {
+			k, inlineComment, ok := parseTOMLAssignmentLine(lines[i])
+			if !ok {
+				continue
+			}
+			idx, want := itemByNorm[normalizeTOMLKey(k)]
+			if !want || items[idx].applied {
+				continue
+			}
+			if inlineComment != "" {
+				lines[i] = items[idx].formattedLine + " " + inlineComment
+			} else {
+				lines[i] = items[idx].formattedLine
+			}
+			items[idx].applied = true
+		}
+
+		var toInsert []string
+		for i := range items {
+			if !items[i].applied {
+				toInsert = append(toInsert, items[i].formattedLine)
+			}
+		}
+		if len(toInsert) > 0 {
+			insertAt := sectionEnd
+			for insertAt > sectionStart && strings.TrimSpace(lines[insertAt-1]) == "" {
+				insertAt--
+			}
+			lines = insertLinesAt(lines, insertAt, toInsert)
+		}
+		return finalizeTOML(lines, lineEnding)
+	}
+
+	// 目标命名节不存在：追加在文末
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) > 0 {
+		lines = append(lines, "")
+	}
+	lines = append(lines, "["+targetTable+"]")
+	for i := range items {
+		lines = append(lines, items[i].formattedLine)
+	}
+	return finalizeTOML(lines, lineEnding)
 }
 
 // DeleteTOMLTable 删除整个 [table] 节（保留其他节与注释）
@@ -308,10 +390,31 @@ func findUnquotedByte(s string, target byte) int {
 	return -1
 }
 
+// FormatTOMLTablePath 将未扁平化的 TOML 表路径切片格式化为规范表头路径。
+// 包含点号或非裸键字符的段会严格保留引号（如 ["model_providers", "a.b"] -> model_providers."a.b"），
+// 避免与 ["model_providers", "a", "b"] (model_providers.a.b) 发生路径碰撞。
+func FormatTOMLTablePath(segments []string) string {
+	if len(segments) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(segments))
+	for _, seg := range segments {
+		parts = append(parts, formatTOMLSegment(seg))
+	}
+	return strings.Join(parts, ".")
+}
+
+func formatTOMLSegment(seg string) string {
+	if isBareTOMLKey(seg) {
+		return seg
+	}
+	return strconv.Quote(seg)
+}
+
 func normalizeTOMLTableName(name string) string {
 	parts := splitTOMLPath(strings.TrimSpace(name))
 	for i, p := range parts {
-		parts[i] = normalizeTOMLKey(p)
+		parts[i] = formatTOMLSegment(normalizeTOMLKey(p))
 	}
 	return strings.Join(parts, ".")
 }
@@ -323,13 +426,19 @@ func splitTOMLPath(path string) []string {
 	var out []string
 	var cur strings.Builder
 	inQuote := byte(0)
+	escaped := false
 	for i := 0; i < len(path); i++ {
 		ch := path[i]
 		if inQuote != 0 {
 			cur.WriteByte(ch)
-			if ch == inQuote {
+			if inQuote == '"' && !escaped && ch == '\\' {
+				escaped = true
+				continue
+			}
+			if !escaped && ch == inQuote {
 				inQuote = 0
 			}
+			escaped = false
 			continue
 		}
 		if ch == '"' || ch == '\'' {
@@ -382,6 +491,14 @@ func isBareTOMLKey(k string) bool {
 	return true
 }
 
+func formatTOMLFloat(v float64, bits int) string {
+	s := strings.ToLower(strconv.FormatFloat(v, 'f', -1, bits))
+	if !strings.ContainsAny(s, ".e") && !strings.Contains(s, "inf") && s != "nan" {
+		s += ".0"
+	}
+	return s
+}
+
 func encodeTOMLValue(v any) (string, error) {
 	switch x := v.(type) {
 	case string:
@@ -402,9 +519,9 @@ func encodeTOMLValue(v any) (string, error) {
 	case uint64:
 		return strconv.FormatUint(x, 10), nil
 	case float32:
-		return strconv.FormatFloat(float64(x), 'f', -1, 32), nil
+		return formatTOMLFloat(float64(x), 32), nil
 	case float64:
-		return strconv.FormatFloat(x, 'f', -1, 64), nil
+		return formatTOMLFloat(x, 64), nil
 	case []string:
 		parts := make([]string, len(x))
 		for i, item := range x {
@@ -481,15 +598,22 @@ func encodeTOMLValue(v any) (string, error) {
 }
 
 func insertLineAt(lines []string, idx int, line string) []string {
+	return insertLinesAt(lines, idx, []string{line})
+}
+
+func insertLinesAt(lines []string, idx int, extra []string) []string {
+	if len(extra) == 0 {
+		return lines
+	}
 	if idx < 0 {
 		idx = 0
 	}
 	if idx > len(lines) {
 		idx = len(lines)
 	}
-	out := make([]string, 0, len(lines)+1)
+	out := make([]string, 0, len(lines)+len(extra))
 	out = append(out, lines[:idx]...)
-	out = append(out, line)
+	out = append(out, extra...)
 	out = append(out, lines[idx:]...)
 	return out
 }

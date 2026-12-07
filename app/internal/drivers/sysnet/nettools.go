@@ -523,6 +523,8 @@ func ListLocalAdapters() ([]LocalAdapterInfo, error) {
 		})
 	}
 
+	out = enrichAdaptersPlatform(out)
+
 	kindOrder := func(k AdapterKind) int {
 		switch k {
 		case AdapterPhysical:

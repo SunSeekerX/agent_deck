@@ -3,6 +3,7 @@ package disklens
 import (
 	"os"
 	"strings"
+	"sync"
 
 	"agent_deck/internal/drivers/agents"
 )
@@ -94,6 +95,64 @@ type AttributionEngine struct {
 	fileExts     map[string]*compiledRule
 	localApps    *LocalAppIndex
 	winEnv       map[string]string
+}
+
+var (
+	nilRuleEngineMu    sync.Mutex
+	nilRuleEngineCache = make(map[string]cachedAttrEngine, 2)
+)
+
+// CachedAttributionEngine 复用与 (RuleManager 版本, LocalAppIndex, osKind) 匹配的只读归属引擎实例，
+// 避免每次扫描、标签切换或单路径匹配重复编译前缀树；规则发生热更新/用户标注/清除时自动失效重建。
+func CachedAttributionEngine(rm *RuleManager, localApps *LocalAppIndex, osKind string) *AttributionEngine {
+	if osKind != "wsl" {
+		osKind = "windows"
+	}
+	if rm == nil {
+		nilRuleEngineMu.Lock()
+		defer nilRuleEngineMu.Unlock()
+		if entry, ok := nilRuleEngineCache[osKind]; ok && entry.localApps == localApps && entry.engine != nil {
+			return entry.engine
+		}
+		ae := NewAttributionEngine(nil, localApps, osKind)
+		nilRuleEngineCache[osKind] = cachedAttrEngine{
+			localApps: localApps,
+			engine:    ae,
+		}
+		return ae
+	}
+	return rm.AttributionEngine(localApps, osKind)
+}
+
+// AttributionEngine 返回当前规则版本对应的缓存归属引擎实例（只读可并发复用）。
+func (rm *RuleManager) AttributionEngine(localApps *LocalAppIndex, osKind string) *AttributionEngine {
+	if osKind != "wsl" {
+		osKind = "windows"
+	}
+	if rm == nil {
+		return CachedAttributionEngine(nil, localApps, osKind)
+	}
+	rm.engineMu.Lock()
+	defer rm.engineMu.Unlock()
+
+	ver := rm.version.Load()
+	if rm.engineCache != nil {
+		if entry, ok := rm.engineCache[osKind]; ok && entry.version == ver && entry.localApps == localApps && entry.engine != nil {
+			return entry.engine
+		}
+	}
+	ae := NewAttributionEngine(rm, localApps, osKind)
+	if rm.version.Load() == ver {
+		if rm.engineCache == nil {
+			rm.engineCache = make(map[string]cachedAttrEngine, 2)
+		}
+		rm.engineCache[osKind] = cachedAttrEngine{
+			version:   ver,
+			localApps: localApps,
+			engine:    ae,
+		}
+	}
+	return ae
 }
 
 // NewAttributionEngine 构建针对指定环境（windows / wsl）的极速归属匹配引擎

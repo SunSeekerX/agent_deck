@@ -23,8 +23,10 @@ import (
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
 	sshcore "agent_deck/internal/drivers/ssh"
+	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -334,7 +336,7 @@ func TestAgentsOverlaysAndCustomConfigModal(t *testing.T) {
 	}
 	// 演示态可视保存
 	m.editorDrawer.Model = "claude-sonnet-4-6"
-	m.saveVisualConfig(false)
+	m.saveEditorConfig(false)
 	if m.editorDrawer.ValidationErr != "" {
 		t.Fatalf("unexpected demo visual save error: %q", m.editorDrawer.ValidationErr)
 	}
@@ -529,17 +531,17 @@ func TestHeadlessRenderAgentsSupportedAndOverlays(t *testing.T) {
 		p := uikit.PaletteFor(dark)
 		for _, mode := range []appcfg.ViewMode{appcfg.ViewGrid, appcfg.ViewList} {
 			h.UpdateConfig(func(cfg *appcfg.Config) { cfg.ViewMode = string(mode) })
-			tt := ui.NewTester(func(c *ui.Context) {
-				ui.Column(c).Fill().Children(func() {
-					m.Render(c, p)
+			tt := ui.NewTester(func() {
+				ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+					m.Render(p)
 				})
-				h.Overlays().RenderAll(c, p)
+				h.Overlays().RenderAll(p)
 			}, 1280, 800)
 			tt.Frame()
 		}
-		ttSup := ui.NewTester(func(c *ui.Context) {
-			ui.Column(c).Fill().Children(func() {
-				sf.Render(c, p)
+		ttSup := ui.NewTester(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				sf.Render(p)
 			})
 		}, 1280, 800)
 		ttSup.Frame()
@@ -551,9 +553,9 @@ func TestHeadlessRenderAgentsSupportedAndOverlays(t *testing.T) {
 	m.OpenAgentEditor(ag.Key, 0)
 	for tab := 0; tab <= 3; tab++ {
 		m.editorDrawer.SubTab = tab
-		tt := ui.NewTester(func(c *ui.Context) {
-			ui.Column(c).Fill().Children(func() { m.Render(c, p) })
-			h.Overlays().RenderAll(c, p)
+		tt := ui.NewTester(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() { m.Render(p) })
+			h.Overlays().RenderAll(p)
 		}, 1280, 800)
 		tt.Frame()
 	}
@@ -561,26 +563,176 @@ func TestHeadlessRenderAgentsSupportedAndOverlays(t *testing.T) {
 	m.syncEditorWatchSnapshot()
 
 	m.OpenSaveConfigProfileModal(ag)
-	ui.NewTester(func(c *ui.Context) { h.Overlays().RenderAll(c, p) }, 1280, 800).Frame()
+	ui.NewTester(func() { h.Overlays().RenderAll(p) }, 1280, 800).Frame()
 	m.OpenAddUpstreamProfileModal(ag)
-	ui.NewTester(func(c *ui.Context) { h.Overlays().RenderAll(c, p) }, 1280, 800).Frame()
+	ui.NewTester(func() { h.Overlays().RenderAll(p) }, 1280, 800).Frame()
 	m.profileModal.Open = false
 
 	m.OpenAgentUpdateModal(ag)
-	ui.NewTester(func(c *ui.Context) { h.Overlays().RenderAll(c, p) }, 1280, 800).Frame()
+	ui.NewTester(func() { h.Overlays().RenderAll(p) }, 1280, 800).Frame()
 	m.agentUpdateModal.Open = false
 
 	m.OpenCustomConfigModal(-1)
-	ui.NewTester(func(c *ui.Context) { h.Overlays().RenderAll(c, p) }, 1280, 800).Frame()
+	ui.NewTester(func() { h.Overlays().RenderAll(p) }, 1280, 800).Frame()
 	m.customCfgModal.Open = false
 
 	// 3. 空态无头渲染
 	hEmpty := newStubAgentsHost(false)
 	mEmpty := New()
 	_ = mEmpty.Init(hEmpty)
-	ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { mEmpty.Render(c, p) })
+	ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() { mEmpty.Render(p) })
 	}, 1280, 800).Frame()
+}
+
+func TestMyGo10ReactivityEditorAndSearchFocusRetention(t *testing.T) {
+	h := newStubAgentsHost(true)
+	host.ProvideService[host.GatewayRuntimePort](h, &stubGatewayPort{running: true, addr: "127.0.0.1:18765"})
+	host.ProvideService[host.NetworkProbePort](h, &stubNetworkProbePort{
+		results: map[string]host.NetProbeInfo{
+			"claude": {TargetID: "claude", OK: true, LatencyMs: 36, Status: 200},
+		},
+	})
+
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	m.RegisterOverlays(h.Overlays())
+	m.LoadDemoData()
+
+	p := uikit.PaletteFor(false)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			m.Render(p)
+		})
+		h.Overlays().RenderAll(p)
+	}, 1280, 800)
+	tt.Frame()
+
+	// 1. 校验首页卡片快捷上游切换与列表切换无未追踪读取或非法写信号
+	if got := tt.Untracked(); len(got) > 0 {
+		t.Fatalf("unexpected Untracked reads on home view: %v", got)
+	}
+	if got := tt.OwnedWrites(); len(got) > 0 {
+		t.Fatalf("unexpected OwnedWrites on home view: %v", got)
+	}
+	if got := tt.StaticEffects(); len(got) > 0 {
+		t.Fatalf("unexpected StaticEffects on home view: %v", got)
+	}
+
+	// 响应窗口缩放不应报错或产生未追踪读取
+	tt.Resize(700, 800)
+	tt.Resize(1280, 800)
+
+	// 2. 打开配置编辑抽屉 -> Raw Tab，确认 editor.View 处于粗粒度 uikit.Dynamic 之外，
+	// 触发 uikit.BumpUI() 时编辑器焦点、内容与软换行切换均稳定保持
+	ag := m.agents[0]
+	m.OpenAgentEditor(ag.Key, 1)
+	uikit.BumpUI()
+	tt.Frame()
+
+	if m.editorDrawer.CodeEditor == nil {
+		t.Fatal("expected CodeEditor initialized for Raw tab")
+	}
+	// 点击编辑器区域以获取焦点
+	edRect, ok := tt.Find("Code editor")
+	if !ok {
+		t.Fatal("expected Code editor element mounted in Raw tab")
+	}
+	tt.ClickAt(ui.Point{X: edRect.X + edRect.W/2, Y: edRect.Y + edRect.H/2})
+	if !m.editorDrawer.CodeEditor.Focused() {
+		t.Fatal("expected editor.View to hold focus after click")
+	}
+	beforeText := m.editorDrawer.EditBuf.String()
+	tt.Type(" ")
+	if m.editorDrawer.EditBuf.String() == beforeText {
+		t.Fatal("expected typing into editor.View to modify buffer")
+	}
+	// 触发无关 UIRev 刷新（模拟后台刷新或同抽屉其他状态变化），编辑器绝不能失焦或重建
+	uikit.BumpUI()
+	tt.Frame()
+	if !m.editorDrawer.CodeEditor.Focused() {
+		t.Fatal("editor.View lost focus after uikit.BumpUI(); it must stay outside coarse uikit.Dynamic")
+	}
+
+	// 3. 切回 Visual Tab 并展开供应商搜索框（PickerQuery）与模型搜索框（ModelQuery），
+	// 打字实时筛选时输入框绝不能失焦
+	m.editorDrawer.SubTab = 0
+	m.editorTools.ContextKey = ag.Key
+	m.editorTools.PickerOpen = true
+	models := make([]fetchedModelItem, 0, 12)
+	for i := 0; i < 12; i++ {
+		models = append(models, fetchedModelItem{ID: "claude-model-" + strconv.Itoa(i)})
+	}
+	m.editorTools.FetchResult = &endpointFetchResult{Models: models, LatencyMs: 25}
+	uikit.BumpUI()
+	tt.Frame()
+
+	searchLabel := i18n.T("t_shared_ep_relay_search_ph")
+	if err := tt.Focus(searchLabel); err != nil {
+		t.Fatalf("Focus relay search input (%q) failed: %v", searchLabel, err)
+	}
+	tt.Type("open")
+	if m.editorTools.PickerQuery != "open" {
+		t.Fatalf("PickerQuery = %q, want %q", m.editorTools.PickerQuery, "open")
+	}
+	if !tt.Focused(searchLabel) {
+		t.Fatal("relay search TextInput lost focus while typing live filter query")
+	}
+
+	modelSearchLabel := i18n.T("t_shared_ep_model_filter_ph")
+	if err := tt.Focus(modelSearchLabel); err != nil {
+		t.Fatalf("Focus model search input (%q) failed: %v", modelSearchLabel, err)
+	}
+	tt.Type("model-1")
+	if m.editorTools.ModelQuery != "model-1" {
+		t.Fatalf("ModelQuery = %q, want %q", m.editorTools.ModelQuery, "model-1")
+	}
+	if !tt.Focused(modelSearchLabel) {
+		t.Fatal("model search TextInput lost focus while typing live filter query")
+	}
+
+	// 4. 关闭编辑抽屉，等待抽屉离场动效结束后验证首页卡片上的快捷上游配置切换条可点击切换
+	m.CloseEditorDrawer()
+	uikit.BumpUI()
+	tt.Advance(300 * time.Millisecond)
+	origProfileID := m.agents[0].ActiveProfileID
+	otherProfileLabel := i18n.T("t_profiles_demo_claude_official_name")
+	if err := tt.Click(otherProfileLabel); err != nil {
+		t.Fatalf("Click quick profile chip (%q) failed: %v", otherProfileLabel, err)
+	}
+	if m.agents[0].ActiveProfileID == origProfileID {
+		t.Fatalf("expected clicking quick profile chip to switch active profile from %q", origProfileID)
+	}
+
+	// 5. 逐一打开并关闭全部弹窗，确认零 Untracked / OwnedWrites / StaticEffects
+	m.OpenAddUpstreamProfileModal(m.agents[0])
+	uikit.BumpUI()
+	tt.Frame()
+	m.profileModal.Open = false
+
+	m.OpenAgentUpdateModal(m.agents[0])
+	uikit.BumpUI()
+	tt.Frame()
+	m.agentUpdateModal.Open = false
+
+	m.OpenCustomConfigModal(-1)
+	uikit.BumpUI()
+	tt.Frame()
+	m.customCfgModal.Open = false
+	uikit.BumpUI()
+	tt.Frame()
+
+	if got := tt.Untracked(); len(got) > 0 {
+		t.Fatalf("unexpected Untracked reads after full interaction: %v", got)
+	}
+	if got := tt.OwnedWrites(); len(got) > 0 {
+		t.Fatalf("unexpected OwnedWrites after full interaction: %v", got)
+	}
+	if got := tt.StaticEffects(); len(got) > 0 {
+		t.Fatalf("unexpected StaticEffects after full interaction: %v", got)
+	}
 }
 
 type stubRemoteDiscoveryProv struct {
@@ -822,15 +974,15 @@ func TestRemoteFileEditingInEditorDrawer(t *testing.T) {
 	p := uikit.PaletteFor(false)
 	for _, tab := range []int{1, 2} {
 		m.editorDrawer.SubTab = tab
-		ui.NewTester(func(c *ui.Context) {
-			h.Overlays().RenderAll(c, p)
+		ui.NewTester(func() {
+			h.Overlays().RenderAll(p)
 		}, 1280, 800).Frame()
 	}
 	m.editorDrawer.SubTab = 1
 
 	// 3. Invalid JSON blocks remote write
 	m.editorDrawer.EditBuf.Reset("{invalid-json")
-	m.saveRawEditorConfig(false)
+	m.saveEditorConfig(false)
 	if m.editorDrawer.ValidationErr == "" || rfStub.writeCalls != 0 {
 		t.Fatalf("expected syntax validation error to block remote write: err=%q writes=%d", m.editorDrawer.ValidationErr, rfStub.writeCalls)
 	}
@@ -838,7 +990,7 @@ func TestRemoteFileEditingInEditorDrawer(t *testing.T) {
 	// 4. Valid JSON saves via WriteRemoteFile and closes drawer when requested
 	updatedJSON := "{\n  \"model\": \"claude-opus-4-6\"\n}\n"
 	m.editorDrawer.EditBuf.Reset(updatedJSON)
-	m.saveRawEditorConfig(true)
+	m.saveEditorConfig(true)
 	if rfStub.writeCalls != 1 || string(rfStub.lastWritten) != updatedJSON {
 		t.Fatalf("expected WriteRemoteFile called with updated content, calls=%d written=%q", rfStub.writeCalls, string(rfStub.lastWritten))
 	}

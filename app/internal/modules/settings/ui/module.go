@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 
 	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/host"
@@ -16,6 +17,7 @@ import (
 	"agent_deck/internal/kit/uistore"
 	syncbundle "agent_deck/internal/modules/settings/sync_bundle"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 )
 
 const (
@@ -50,6 +52,14 @@ var PresetGlobalShortcuts = []GlobalShortcutPreset{
 	{ID: "alt_shift_d", Label: "Alt+Shift+D", Value: "Alt+Shift+D"},
 }
 
+// PresetQuakeShortcuts 提供用于一键唤起/收起 Quake 下拉终端的全局热键预设
+var PresetQuakeShortcuts = []GlobalShortcutPreset{
+	{ID: "off", LabelKey: "t_settings_shortcut_off", Value: ""},
+	{ID: "alt_shift_q", Label: "Alt+Shift+Q", Value: "Alt+Shift+Q"},
+	{ID: "ctrl_alt_t", Label: "Ctrl+Alt+T", Value: "Ctrl+Alt+T"},
+	{ID: "alt_backquote", Label: "Alt+Backquote", Value: "Alt+Backquote"},
+}
+
 // RoutePayload 支持以结构化参数跳转到设置指定分区或直接打开指定浮层
 type RoutePayload struct {
 	Section string
@@ -63,6 +73,7 @@ type Controller struct {
 
 	initOnce    sync.Once
 	unsubEvents []func()
+	shutDown    bool
 
 	// 偏好设置主页面与抽屉状态
 	settingsSection            string
@@ -71,18 +82,15 @@ type Controller struct {
 	prevModuleBeforeSettings   host.ModuleID
 	winWidthInput              string
 	winHeightInput             string
+	scrollbackMBInput          string
 	settingsUIFontPickerOpen   bool
 	settingsUIFontModalOpen    bool
 	settingsUIFontSearch       string
 	settingsUIFontOnlyMono     bool
-	settingsUIFontList         ui.ListState
-	settingsUIFontModalList    ui.ListState
 	settingsMonoFontPickerOpen bool
 	settingsMonoFontModalOpen  bool
 	settingsMonoFontSearch     string
 	settingsMonoFontOnlyMono   bool
-	settingsMonoFontList       ui.ListState
-	settingsMonoFontModalList  ui.ListState
 
 	// 系统字体异步枚举缓存
 	systemFonts  []termkit.SystemFont
@@ -94,18 +102,24 @@ type Controller struct {
 	autoStartBusy    bool
 	autoStartEnabled bool
 
+	// 资源管理器右键菜单注册状态（HKCU 免 UAC）
+	explorerMenuChecked    bool
+	explorerMenuBusy       bool
+	explorerMenuRegistered bool
+
 	// 五层存储统计与历史备份包状态
 	storageStats        storage.HubStats
+	runtimeUsage        runtimeUsageSnapshot
 	storageStatsLoading bool
 	storageStatsPending bool
 	storageBusy         bool
-	backups         []storage.BackupInfo
-	backupsLoaded   bool
-	backupsLoading  bool
-	backupErr       string
-	backupBusyDir   string
-	backupRestoring bool
-	backupVerify    map[string]BackupVerifyState
+	backups             []storage.BackupInfo
+	backupsLoaded       bool
+	backupsLoading      bool
+	backupErr           string
+	backupBusyDir       string
+	backupRestoring     bool
+	backupVerify        map[string]BackupVerifyState
 
 	// 应用内版本更新检查与下载状态
 	updateChecking bool
@@ -115,17 +129,34 @@ type Controller struct {
 	updateResult   *updater.CheckResult
 
 	// 变更审计历史与异步快照核验缓存
-	changeLogs           []appcfg.ChangeRecord
-	historyFilter        string
-	selectedChangeID     string
-	historyList          ui.ListState
-	historySnapCache     map[string]HistorySnapStatus
-	historySnapCheckBusy map[string]bool
+	changeLogs              []appcfg.ChangeRecord
+	historyFilter           string
+	selectedChangeID        string
+	historySummaryScroll    *ui.ScrollState
+	historySnapCache        map[string]HistorySnapStatus
+	historySnapCheckBusy    map[string]bool
+	historyFullDiffCache    map[string]*historyFullDiffEntry
+	historyFullDiffBusy     map[string]bool
+	historyFullDiffFile     map[string]string
+	historyDiffModeOverride map[string]string
+	historyDiffLayout       editor.DiffLayout
+	historyDiffWrap         bool
+	historyDiffGen          uint64
+	changeLogReloadMu       sync.Mutex
+	changeLogReloadTimer   *time.Timer
+	changeLogReloadRunning bool
+	changeLogReloadDirty   bool
+	changeLogReloadClosed  bool
 
 	// 脱敏功能热力图与角色画像引导状态
 	telemetry              *telemetry.Collector
 	ownsTelemetry          bool
 	heatmapCategory        string
+	heatmapSnapValid       bool
+	heatmapSnapCol         *telemetry.Collector
+	heatmapSnapTotal       int64
+	heatmapSnapAt          time.Time
+	heatmapSnapCache       telemetry.Snapshot
 	telemetryUploading     bool
 	telemetryLastUploadMsg string
 	telemetryLastUploadErr string
@@ -141,6 +172,22 @@ type Controller struct {
 	// 加密配置迁移包（.agentdeck_bundle）与 WebDAV 同步状态
 	syncBundle          syncBundleUIState
 	syncBundleModalOpen bool
+
+	// 细粒度响应式版本修订号（按子域隔离，避免整树重建）
+	settingsRev uikit.Rev
+	historyRev  uikit.Rev
+	heatmapRev  uikit.Rev
+	logsRev     uikit.Rev
+	modalRev    uikit.Rev
+}
+
+func (m *Controller) bumpAllScoped() {
+	m.settingsRev.Bump()
+	m.historyRev.Bump()
+	m.heatmapRev.Bump()
+	m.logsRev.Bump()
+	m.modalRev.Bump()
+	uikit.BumpChrome()
 }
 
 // NewController 创建一个新的设置域共享控制器
@@ -151,8 +198,14 @@ func NewController() *Controller {
 		historyFilter:        "all",
 		heatmapCategory:      "all",
 		backupVerify:         map[string]BackupVerifyState{},
-		historySnapCache:     map[string]HistorySnapStatus{},
-		historySnapCheckBusy: map[string]bool{},
+		historySnapCache:        map[string]HistorySnapStatus{},
+		historySnapCheckBusy:    map[string]bool{},
+		historyFullDiffCache:    map[string]*historyFullDiffEntry{},
+		historyFullDiffBusy:     map[string]bool{},
+		historyFullDiffFile:     map[string]string{},
+		historyDiffModeOverride: map[string]string{},
+		historyDiffLayout:       editor.DiffUnified,
+		historyDiffWrap:         true,
 		syncBundle: syncBundleUIState{
 			ExportIncludeSecrets: true,
 			ImportOpts:           syncbundle.DefaultImportOptions(),
@@ -207,66 +260,65 @@ func resolveController(h host.HostContext, explicit *Controller) *Controller {
 	return NewController()
 }
 
-func (m *Controller) registerOverlaysTo(stack *uistore.OverlayStack[*ui.Context, uikit.Palette]) {
+func (m *Controller) registerOverlaysTo(stack *uistore.OverlayStack[uikit.Palette]) {
 	if stack == nil {
 		return
 	}
-	stack.Register(uistore.OverlaySpec[*ui.Context, uikit.Palette]{
-		ID:                   overlaySettingsDrawer,
-		Kind:                 uistore.OverlayDrawer,
-		Order:                22,
-		SkipRenderWhenClosed: true,
-		IsOpen:               func() bool { return m.settingsOpen },
+	stack.Register(uistore.OverlaySpec[uikit.Palette]{
+		ID:     overlaySettingsDrawer,
+		Kind:   uistore.OverlayDrawer,
+		Order:  22,
+		IsOpen: func() bool { return m.settingsOpen },
 		OnEscape: func() bool {
-			m.settingsOpen = false
+			m.CloseDrawer()
 			return true
 		},
 		Render: m.renderSettingsDrawer,
 	})
-	stack.Register(uistore.OverlaySpec[*ui.Context, uikit.Palette]{
-		ID:                   overlayUIFontPicker,
-		Kind:                 uistore.OverlayModal,
-		Order:                48,
-		SkipRenderWhenClosed: true,
-		IsOpen:               func() bool { return m.settingsUIFontModalOpen },
+	stack.Register(uistore.OverlaySpec[uikit.Palette]{
+		ID:     overlayUIFontPicker,
+		Kind:   uistore.OverlayModal,
+		Order:  48,
+		IsOpen: func() bool { return m.settingsUIFontModalOpen },
 		OnEscape: func() bool {
 			m.settingsUIFontModalOpen = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderUIFontPickerModal,
 	})
-	stack.Register(uistore.OverlaySpec[*ui.Context, uikit.Palette]{
-		ID:                   overlayMonoFontPicker,
-		Kind:                 uistore.OverlayModal,
-		Order:                49,
-		SkipRenderWhenClosed: true,
-		IsOpen:               func() bool { return m.settingsMonoFontModalOpen },
+	stack.Register(uistore.OverlaySpec[uikit.Palette]{
+		ID:     overlayMonoFontPicker,
+		Kind:   uistore.OverlayModal,
+		Order:  49,
+		IsOpen: func() bool { return m.settingsMonoFontModalOpen },
 		OnEscape: func() bool {
 			m.settingsMonoFontModalOpen = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderMonoFontPickerModal,
 	})
-	stack.Register(uistore.OverlaySpec[*ui.Context, uikit.Palette]{
-		ID:                   overlaySyncBundleModal,
-		Kind:                 uistore.OverlayModal,
-		Order:                50,
-		SkipRenderWhenClosed: true,
-		IsOpen:               func() bool { return m.syncBundleModalOpen },
+	stack.Register(uistore.OverlaySpec[uikit.Palette]{
+		ID:     overlaySyncBundleModal,
+		Kind:   uistore.OverlayModal,
+		Order:  50,
+		IsOpen: func() bool { return m.syncBundleModalOpen },
 		OnEscape: func() bool {
 			m.syncBundleModalOpen = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderSyncBundleModal,
 	})
-	stack.Register(uistore.OverlaySpec[*ui.Context, uikit.Palette]{
-		ID:                   overlayRoleOnboarding,
-		Kind:                 uistore.OverlayModal,
-		Order:                52,
-		SkipRenderWhenClosed: true,
-		IsOpen:               func() bool { return m.roleOnboardingOpen },
+	stack.Register(uistore.OverlaySpec[uikit.Palette]{
+		ID:     overlayRoleOnboarding,
+		Kind:   uistore.OverlayModal,
+		Order:  52,
+		IsOpen: func() bool { return m.roleOnboardingOpen },
 		OnEscape: func() bool {
 			m.roleOnboardingOpen = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderRoleOnboardingModal,
@@ -281,8 +333,9 @@ func (m *Controller) subscribeEvents() {
 		if ev.RecordID != "" {
 			delete(m.historySnapCache, ev.RecordID)
 		}
+		m.resetHistoryDiffCache()
 		if !m.isDemo() {
-			m.reloadChangeLogsAsync(true)
+			m.scheduleChangeLogsReload()
 		}
 	})
 	unsubCfg := uistore.Subscribe(m.host.Events(), func(ev host.ConfigChangedEvent) {
@@ -293,12 +346,18 @@ func (m *Controller) subscribeEvents() {
 			if role := cfg.NormalizedUserRole(); role != "" {
 				m.telemetry.SetUserRole(role)
 			}
+			m.invalidateTelemetrySnapCache()
 		}
+		m.settingsRev.Bump()
+		m.heatmapRev.Bump()
+		m.logsRev.Bump()
 	})
 	m.unsubEvents = append(m.unsubEvents, unsubChg, unsubCfg)
 }
 
 func (m *Controller) shutdown() {
+	m.shutDown = true
+	m.stopChangeLogsReload()
 	m.stopLogSubscription()
 	for _, fn := range m.unsubEvents {
 		if fn != nil {
@@ -312,6 +371,7 @@ func (m *Controller) shutdown() {
 		}
 		m.telemetry = nil
 		m.ownsTelemetry = false
+		m.invalidateTelemetrySnapCache()
 	}
 }
 
@@ -327,12 +387,14 @@ func (m *Controller) OpenDrawer() {
 	if m.settingsDrawerFilter == "" {
 		m.settingsDrawerFilter = "all"
 	}
+	m.modalRev.Bump()
 }
 
 // CloseDrawer 关闭右侧设置抽屉
 func (m *Controller) CloseDrawer() {
 	m.settingsOpen = false
 	m.syncLogsWatchState(false)
+	m.modalRev.Bump()
 }
 
 // ToggleDrawer 切换右侧设置抽屉开关状态
@@ -353,6 +415,7 @@ func (m *Controller) IsDrawerOpen() bool {
 func (m *Controller) OpenUIFontPickerModal() {
 	m.ensureSystemFontsLoaded(false)
 	m.settingsUIFontModalOpen = true
+	m.modalRev.Bump()
 }
 
 // OpenMonoFontPickerModal 打开系统等宽代码字体选择弹窗
@@ -360,16 +423,19 @@ func (m *Controller) OpenMonoFontPickerModal() {
 	m.ensureSystemFontsLoaded(false)
 	m.settingsMonoFontOnlyMono = true
 	m.settingsMonoFontModalOpen = true
+	m.modalRev.Bump()
 }
 
 // OpenRoleOnboarding 打开首次/切换角色画像引导弹窗
 func (m *Controller) OpenRoleOnboarding() {
 	m.roleOnboardingOpen = true
+	m.modalRev.Bump()
 }
 
 // OpenSyncBundleModal 打开加密配置迁移包预览与选择性导入弹窗
 func (m *Controller) OpenSyncBundleModal() {
 	m.syncBundleModalOpen = true
+	m.modalRev.Bump()
 }
 
 // JumpSection 切换到指定设置分区（支持 "sync" 映射到 "storage" 并预加载 WebDAV 凭据）
@@ -413,6 +479,7 @@ func (m *Controller) JumpSection(section string) {
 	default:
 		m.settingsSection = "general"
 	}
+	m.settingsRev.Bump()
 }
 
 func (m *Controller) handleRoutePayload(payload any) {
@@ -490,14 +557,14 @@ func (f *SettingsFeature) Init(h host.HostContext) error {
 	return nil
 }
 
-func (f *SettingsFeature) Render(c *ui.Context, p uikit.Palette) {
+func (f *SettingsFeature) Render(p uikit.Palette) {
 	if f.ctrl == nil {
 		return
 	}
-	f.ctrl.renderSettingsPage(c, p)
+	f.ctrl.renderSettingsPage(p)
 }
 
-func (f *SettingsFeature) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit.Palette]) {
+func (f *SettingsFeature) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 	if f.ctrl == nil {
 		return
 	}
@@ -551,7 +618,7 @@ func (f *SettingsFeature) Commands() []host.CommandAction {
 			Keywords: "settings preferences theme language font",
 			Icon:     uikit.IconSettings,
 			Priority: 60,
-			Execute: func(c *ui.Context) {
+			Execute: func() {
 				if f.ctrl != nil && f.ctrl.host != nil {
 					f.ctrl.host.Navigate(host.ModuleSettings, "general")
 				}
@@ -565,7 +632,7 @@ func (f *SettingsFeature) Commands() []host.CommandAction {
 			Keywords: "settings drawer quick",
 			Icon:     uikit.IconSidebar,
 			Priority: 55,
-			Execute: func(c *ui.Context) {
+			Execute: func() {
 				if f.ctrl != nil {
 					f.ctrl.ToggleDrawer()
 				}
@@ -579,7 +646,7 @@ func (f *SettingsFeature) Commands() []host.CommandAction {
 			Keywords: "about version build diagnostics",
 			Icon:     uikit.IconInfo,
 			Priority: 50,
-			Execute: func(c *ui.Context) {
+			Execute: func() {
 				if f.ctrl != nil && f.ctrl.host != nil {
 					f.ctrl.host.Navigate(host.ModuleSettings, "about")
 				}
@@ -593,7 +660,7 @@ func (f *SettingsFeature) Commands() []host.CommandAction {
 			Keywords: "storage backup sync bundle webdav update",
 			Icon:     uikit.IconDisk,
 			Priority: 52,
-			Execute: func(c *ui.Context) {
+			Execute: func() {
 				if f.ctrl != nil && f.ctrl.host != nil {
 					f.ctrl.host.Navigate(host.ModuleSettings, "storage")
 				}
@@ -607,7 +674,7 @@ func (f *SettingsFeature) Commands() []host.CommandAction {
 			Keywords: "logs crash panic error diagnostics debug jsonl stack",
 			Icon:     uikit.IconFile,
 			Priority: 53,
-			Execute: func(c *ui.Context) {
+			Execute: func() {
 				if f.ctrl != nil && f.ctrl.host != nil {
 					f.ctrl.host.Navigate(host.ModuleSettings, "logs")
 				}
@@ -621,7 +688,7 @@ func (f *SettingsFeature) Commands() []host.CommandAction {
 			Keywords: "diagnostics export zip logs crash report bundle",
 			Icon:     uikit.IconDownload,
 			Priority: 51,
-			Execute: func(c *ui.Context) {
+			Execute: func() {
 				if f.ctrl != nil {
 					f.ctrl.exportDiagnosticBundleAsync()
 				}
@@ -687,11 +754,11 @@ func (f *HistoryFeature) Init(h host.HostContext) error {
 	return nil
 }
 
-func (f *HistoryFeature) Render(c *ui.Context, p uikit.Palette) {
+func (f *HistoryFeature) Render(p uikit.Palette) {
 	if f.ctrl == nil {
 		return
 	}
-	f.ctrl.renderHistoryModule(c, p)
+	f.ctrl.renderHistoryModule(p)
 }
 
 func (f *HistoryFeature) OnEnter() {
@@ -719,7 +786,7 @@ func (f *HistoryFeature) Commands() []host.CommandAction {
 			Keywords: "history changelog audit rollback snapshot",
 			Icon:     uikit.IconHistory,
 			Priority: 54,
-			Execute: func(c *ui.Context) {
+			Execute: func() {
 				if f.ctrl != nil && f.ctrl.host != nil {
 					f.ctrl.host.Navigate(host.ModuleHistory, nil)
 				}
@@ -779,11 +846,11 @@ func (f *HeatmapFeature) Init(h host.HostContext) error {
 	return nil
 }
 
-func (f *HeatmapFeature) Render(c *ui.Context, p uikit.Palette) {
+func (f *HeatmapFeature) Render(p uikit.Palette) {
 	if f.ctrl == nil {
 		return
 	}
-	f.ctrl.renderHeatmapModule(c, p)
+	f.ctrl.renderHeatmapModule(p)
 }
 
 func (f *HeatmapFeature) OnEnter() {
@@ -808,6 +875,7 @@ func (f *HeatmapFeature) OnNavigate(payload any) {
 			f.ctrl.OpenRoleOnboarding()
 		case "nav", "click", "switch", "launch", "workspace", "shortcut", "all":
 			f.ctrl.heatmapCategory = strings.ToLower(strings.TrimSpace(s))
+			f.ctrl.heatmapRev.Bump()
 		}
 	}
 }
@@ -822,7 +890,7 @@ func (f *HeatmapFeature) Commands() []host.CommandAction {
 			Keywords: "heatmap telemetry analytics role usage",
 			Icon:     uikit.IconMonitor,
 			Priority: 50,
-			Execute: func(c *ui.Context) {
+			Execute: func() {
 				if f.ctrl != nil && f.ctrl.host != nil {
 					f.ctrl.host.Navigate(host.ModuleHeatmap, nil)
 				}
@@ -836,7 +904,7 @@ func (f *HeatmapFeature) Commands() []host.CommandAction {
 			Keywords: "role persona onboarding",
 			Icon:     uikit.IconSparkle,
 			Priority: 48,
-			Execute: func(c *ui.Context) {
+			Execute: func() {
 				if f.ctrl != nil {
 					f.ctrl.OpenRoleOnboarding()
 				}

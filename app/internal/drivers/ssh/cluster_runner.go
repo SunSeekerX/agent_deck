@@ -181,7 +181,7 @@ func runSingleClusterHost(parent context.Context, pool *Pool, h HostProfile, cmd
 		res.HostName = h.Host
 	}
 
-	hostCtx, cancel := context.WithTimeout(parent, timeout)
+	hostCtx, cancel := context.WithTimeout(WithInteractiveAuth(parent, false), timeout)
 	defer cancel()
 
 	lease, err := pool.Acquire(hostCtx, h)

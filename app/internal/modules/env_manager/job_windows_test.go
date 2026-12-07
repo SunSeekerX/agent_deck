@@ -17,6 +17,7 @@ import (
 
 // TestWindowsProxyScriptNoCodeExecution 验证生成的 PowerShell 代理脚本在真实 PowerShell 下绝不执行注入载荷 (#2)
 func TestWindowsProxyScriptNoCodeExecution(t *testing.T) {
+	t.Parallel()
 	// 即便在合法 userinfo 中放入 PowerShell $() 表达式，单引号转义也必须将其当作纯字面量
 	scripts := BuildProxyScripts("http://user:p$([Console]::WriteLine('AUDIT_MARKER'))@127.0.0.1:7890")
 	cmdText := scripts.PowerShellSet + "; [Console]::WriteLine('DONE')"
@@ -34,6 +35,7 @@ func TestWindowsProxyScriptNoCodeExecution(t *testing.T) {
 
 // TestWriteUserPathBackupSnapshotMandatory 验证 PATH 备份目录为空或不可写时严格报错，禁止跳过备份 (#3)
 func TestWriteUserPathBackupSnapshotMandatory(t *testing.T) {
+	t.Parallel()
 	if _, err := writeUserPathBackupSnapshot("", `C:\Users\dev\.local\bin`, `C:\a`, `C:\a;C:\Users\dev\.local\bin`, 2); err == nil {
 		t.Fatal("expected error when snapshot dir is empty")
 	}
@@ -59,6 +61,7 @@ func TestWriteUserPathBackupSnapshotMandatory(t *testing.T) {
 
 // TestRunHiddenCommandTimeoutKillsChildTree 验证 Windows 超时后 Job Object 原子终止子孙进程树 (#8)
 func TestRunHiddenCommandTimeoutKillsChildTree(t *testing.T) {
+	t.Parallel()
 	pidFile := filepath.Join(t.TempDir(), "child.pid")
 	psScript := `$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30' -WindowStyle Hidden -PassThru; Set-Content -LiteralPath '` + pidFile + `' -Value $p.Id; Start-Sleep -Seconds 30`
 
@@ -95,6 +98,7 @@ func TestRunHiddenCommandTimeoutKillsChildTree(t *testing.T) {
 
 // 复核 #4：交互式 CMD 执行代理脚本必须原样保留合法百分号编码密码（如 p%40ss），同时杜绝 & 命令注入
 func TestWindowsCMDProxyScriptRoundTripPreservesPercentEncoding(t *testing.T) {
+	t.Parallel()
 	desired := "http://audit:p%40ss@127.0.0.1:7890"
 	scripts := BuildProxyScripts(desired)
 	stdinCmd := scripts.CMDSet + "\r\nset HTTP_PROXY\r\nexit\r\n"
@@ -121,6 +125,7 @@ func TestWindowsCMDProxyScriptRoundTripPreservesPercentEncoding(t *testing.T) {
 
 // 复核 #3：验证 CREATE_SUSPENDED + Job Object 启动器正确兼容带空格路径的 .cmd 批处理垫片并原子回收首指令即派生的子进程
 func TestRunHiddenCommandCmdShimAndImmediateChildTree(t *testing.T) {
+	t.Parallel()
 	spacedDir := filepath.Join(t.TempDir(), "dir with space")
 	if err := os.MkdirAll(spacedDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -162,6 +167,7 @@ func TestRunHiddenCommandCmdShimAndImmediateChildTree(t *testing.T) {
 
 // 复核 #10：在真实 Git Bash 中执行 buildWSLProbeScript 的 nvm default 解析前缀，验证主版本/次版本/链式别名与 system
 func TestWSLScriptNVMDefaultAliases(t *testing.T) {
+	t.Parallel()
 	bashPath, _ := findGitBashPath(envscan.Environment{Kind: envscan.KindWindows})
 	if bashPath == "" {
 		t.Skip("Git Bash not available on this Windows host")

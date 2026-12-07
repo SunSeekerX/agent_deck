@@ -126,4 +126,17 @@ func TestAnthropicExtractAndMergeUsage(t *testing.T) {
 	if streamUsage.InputTokens != 100 || streamUsage.CacheReadTokens != 80 || streamUsage.OutputTokens != 15 {
 		t.Fatalf("unexpected stream usage: %+v", streamUsage)
 	}
+
+	// Escaped JSON key "us\u0061ge" must not be skipped by byte gating.
+	escapedBody := []byte(`{"us\u0061ge":{"input_tokens":10,"output_tokens":4}}`)
+	eu := c.ExtractUsage(escapedBody)
+	if eu.InputTokens != 10 || eu.OutputTokens != 4 {
+		t.Fatalf("escaped ExtractUsage = %+v, want input=10 output=4", eu)
+	}
+	var esu ir.Usage
+	c.MergeStreamUsage([]byte(`{"type":"message_start","message":{"us\u0061ge":{"input_tokens":10,"output_tokens":0}}}`), &esu)
+	c.MergeStreamUsage([]byte(`{"type":"message_delta","us\u0061ge":{"output_tokens":4}}`), &esu)
+	if esu.InputTokens != 10 || esu.OutputTokens != 4 {
+		t.Fatalf("escaped MergeStreamUsage = %+v, want input=10 output=4", esu)
+	}
 }

@@ -25,6 +25,7 @@ import (
 	"agent_deck/internal/kit/uistore"
 	"agent_deck/internal/modules/cmd_guide"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -150,7 +151,7 @@ func (p *stubTerminalControlPort) PasteToActive(text string) error {
 	p.pasted = append(p.pasted, text)
 	return nil
 }
-func (p *stubTerminalControlPort) HasFocusedTerminal(_ *ui.Context) bool { return false }
+func (p *stubTerminalControlPort) HasFocusedTerminal() bool { return false }
 func (p *stubTerminalControlPort) OpenLocalTerminalTab(req host.TerminalLaunchRequest, _ string) error {
 	p.opened = append(p.opened, req)
 	return nil
@@ -228,7 +229,7 @@ func TestCmdGuideModuleContractServicesOverlaysAndRender(t *testing.T) {
 	}
 
 	// 4. Verify PasteToActive through TerminalControlPort
-	mod.TriggerCommandAction(nil, "paste", "Compact", "/compact", "antigravity", "")
+	mod.TriggerCommandAction("paste", "Compact", "/compact", "antigravity", "")
 	if len(termPort.pasted) != 1 || termPort.pasted[0] != "/compact" {
 		t.Fatalf("expected /compact pasted via TerminalControlPort, got %v", termPort.pasted)
 	}
@@ -238,7 +239,7 @@ func TestCmdGuideModuleContractServicesOverlaysAndRender(t *testing.T) {
 
 	// 5. Verify Paste fallback to clipboard when TerminalControlPort returns error
 	termPort.pasteErr = errors.New("no active terminal")
-	mod.TriggerCommandAction(nil, "paste", "Review", "/review", "codex", "")
+	mod.TriggerCommandAction("paste", "Review", "/review", "codex", "")
 	if len(h.copied) == 0 || h.copied[len(h.copied)-1] != "/review" {
 		t.Fatalf("expected fallback clipboard copy of /review, got %v", h.copied)
 	}
@@ -257,7 +258,7 @@ func TestCmdGuideModuleContractServicesOverlaysAndRender(t *testing.T) {
 	// 7. Verify OverlayStack z-order & Escape chain (fill modal -> snippet modal -> drawer)
 	cgPort.OpenDrawer("codex")
 	mod.OpenSnippetModal("", "Test Template", "/goal {{objective}}", "agy", cmdguide.KindPrompt)
-	mod.TriggerCommandAction(nil, "paste", "Goal", "/goal {{objective}}", "antigravity", "")
+	mod.TriggerCommandAction("paste", "Goal", "/goal {{objective}}", "antigravity", "")
 
 	if !h.Overlays().HasBlockingModal() || !h.Overlays().HasOpenDrawer() {
 		t.Fatalf("expected both blocking modal and drawer open")
@@ -287,55 +288,79 @@ func TestCmdGuideModuleContractServicesOverlaysAndRender(t *testing.T) {
 	// 9. Headless render across all 4 tabs, all 8 core agents, playbooks, drawer tabs & modals in Light/Dark/RTL
 	for _, dark := range []bool{false, true} {
 		pal := uikit.PaletteFor(dark)
-		tt := ui.NewTester(func(c *ui.Context) {
-			ui.Column(c).Fill().Background(pal.Canvas).Children(func() {
-				mod.Render(c, pal)
+		alive := ui.NewSignal(true)
+		tt := ui.NewTester(func() {
+			ui.Show(alive, func() {
+				ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(pal.Canvas)).Children(func() {
+					mod.Render(pal)
+				})
+				h.Overlays().RenderAll(pal)
 			})
-			h.Overlays().RenderAll(c, pal)
 		}, 1280, 800)
 		tt.SetLocale("zh-Hans")
 
 		for tab := cmdGuideTabMatrix; tab <= cmdGuideTabSnippets; tab++ {
 			mod.state.Tab = tab
+			uikit.BumpUI()
 			tt.Frame()
 		}
 		mod.state.Tab = cmdGuideTabReference
 		for _, agID := range cmdguide.CoreAgentIDs {
 			mod.state.SelectedAgentID = agID
+			uikit.BumpUI()
 			tt.Frame()
 		}
 		mod.state.Tab = cmdGuideTabPlaybooks
 		for _, pb := range cmdguide.Playbooks() {
 			mod.state.SelectedPlaybookID = pb.ID
+			uikit.BumpUI()
 			tt.Frame()
 		}
 		cgPort.OpenDrawer("codex")
 		for dTab := 0; dTab <= 2; dTab++ {
 			mod.state.DrawerTab = dTab
+			uikit.BumpUI()
 			tt.Frame()
 		}
 		mod.OpenSnippetModal("", "Demo", "/plan {{topic}}", "claude", cmdguide.KindSlash)
 		tt.Frame()
-		mod.TriggerCommandAction(nil, "paste", "Plan", "/plan {{topic}}", "claude", "")
+		mod.TriggerCommandAction("paste", "Plan", "/plan {{topic}}", "claude", "")
 		tt.Frame()
 		mod.state.FillModalOpen = false
 		mod.state.SnippetModalOpen = false
 		mod.state.DrawerOpen = false
+		uikit.BumpUI()
+		tt.Frame()
+		alive.Set(false)
+		tt.Frame()
+		if u := tt.Untracked(); len(u) > 0 {
+			t.Fatalf("untracked signal reads (dark=%v): %v", dark, u)
+		}
+		if ow := tt.OwnedWrites(); len(ow) > 0 {
+			t.Fatalf("owned writes (dark=%v): %v", dark, ow)
+		}
+		if se := tt.StaticEffects(); len(se) > 0 {
+			t.Fatalf("static effects (dark=%v): %v", dark, se)
+		}
 	}
 
 	// English & Arabic RTL render
 	pal := uikit.PaletteFor(false)
-	ttRTL := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Background(pal.Canvas).Children(func() {
-			mod.Render(c, pal)
+	aliveRTL := ui.NewSignal(true)
+	ttRTL := ui.NewTester(func() {
+		ui.Show(aliveRTL, func() {
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(pal.Canvas)).Children(func() {
+				mod.Render(pal)
+			})
+			h.Overlays().RenderAll(pal)
 		})
-		h.Overlays().RenderAll(c, pal)
 	}, 1080, 680)
 	i18n.SetActive("en")
 	h.locale = "en"
 	ttRTL.SetLocale("en")
 	ttRTL.SetDirection(ui.LeftToRight)
 	mod.state.Tab = cmdGuideTabMatrix
+	uikit.BumpUI()
 	ttRTL.Frame()
 
 	i18n.SetActive("ar")
@@ -345,6 +370,10 @@ func TestCmdGuideModuleContractServicesOverlaysAndRender(t *testing.T) {
 	cgPort.OpenDrawer("claude")
 	ttRTL.Frame()
 	mod.state.DrawerOpen = false
+	uikit.BumpUI()
+	ttRTL.Frame()
+	aliveRTL.Set(false)
+	ttRTL.Frame()
 
 	// 10. Shutdown unsubscribes EventBus handler
 	if err := mod.Shutdown(context.Background()); err != nil {
@@ -450,14 +479,14 @@ type stubCodeWorkspaceTarget struct {
 	opened        []host.TerminalLaunchRequest
 }
 
-func (w *stubCodeWorkspaceTarget) IsWorkspaceMode() bool                        { return w.workspaceMode }
-func (w *stubCodeWorkspaceTarget) JumpToLocation(_ string, _, _ int)            {}
-func (w *stubCodeWorkspaceTarget) FocusTerminalSession(_ string) bool           { return false }
-func (w *stubCodeWorkspaceTarget) OpenQuickOpen()                               {}
-func (w *stubCodeWorkspaceTarget) RenderSidebar(_ *ui.Context, _ uikit.Palette) {}
-func (w *stubCodeWorkspaceTarget) SidebarWidth() float32                        { return 260 }
-func (w *stubCodeWorkspaceTarget) SetSidebarWidth(_ float32)                    {}
-func (w *stubCodeWorkspaceTarget) IsTerminalOnlyLayout() bool                   { return false }
+func (w *stubCodeWorkspaceTarget) IsWorkspaceMode() bool              { return w.workspaceMode }
+func (w *stubCodeWorkspaceTarget) JumpToLocation(_ string, _, _ int)  {}
+func (w *stubCodeWorkspaceTarget) FocusTerminalSession(_ string) bool { return false }
+func (w *stubCodeWorkspaceTarget) OpenQuickOpen()                     {}
+func (w *stubCodeWorkspaceTarget) RenderSidebar(_ uikit.Palette)      {}
+func (w *stubCodeWorkspaceTarget) SidebarWidth() float32              { return 260 }
+func (w *stubCodeWorkspaceTarget) SetSidebarWidth(_ float32)          {}
+func (w *stubCodeWorkspaceTarget) IsTerminalOnlyLayout() bool         { return false }
 func (w *stubCodeWorkspaceTarget) ActiveTerminalContext() host.ActiveTerminalContext {
 	return w.ctx
 }
@@ -501,7 +530,7 @@ func TestCmdGuideSecurityWorkspaceRoutingAndSafetyGuards(t *testing.T) {
 		_ = mod.Init(h)
 
 		// Issue #1: CLI template escapes $(whoami) and quotes for POSIX shell
-		mod.TriggerCommandActionWithKind(nil, "run", "Claude Print", `claude -p "{{prompt}}"`, "claude", "", cmdguide.KindCLI)
+		mod.TriggerCommandActionWithKind("run", "Claude Print", `claude -p "{{prompt}}"`, "claude", "", cmdguide.KindCLI)
 		if !mod.state.FillModalOpen {
 			t.Fatal("expected fill modal open")
 		}
@@ -511,7 +540,7 @@ func TestCmdGuideSecurityWorkspaceRoutingAndSafetyGuards(t *testing.T) {
 		if preview != want {
 			t.Fatalf("fill preview = %q, want %q", preview, want)
 		}
-		mod.executeFilledCommand(nil, "run")
+		mod.executeFilledCommand("run")
 		if len(termTarget.opened) != 1 {
 			t.Fatalf("expected 1 terminal launch, got %d", len(termTarget.opened))
 		}
@@ -521,7 +550,7 @@ func TestCmdGuideSecurityWorkspaceRoutingAndSafetyGuards(t *testing.T) {
 		}
 
 		// Issue #2: Multiline paste must ask for confirmation instead of silently pasting
-		mod.TriggerCommandActionWithKind(nil, "paste", "Multi", "echo first\necho second", "", "", cmdguide.KindShell)
+		mod.TriggerCommandActionWithKind("paste", "Multi", "echo first\necho second", "", "", cmdguide.KindShell)
 		if len(termTarget.pasted) != 0 {
 			t.Fatalf("multiline text must not paste before confirm, got %v", termTarget.pasted)
 		}
@@ -570,7 +599,7 @@ func TestCmdGuideSecurityWorkspaceRoutingAndSafetyGuards(t *testing.T) {
 			t.Fatalf("expected workspace terminal agent 'codex', got %q", mod.state.DrawerAgentID)
 		}
 
-		mod.TriggerCommandAction(nil, "paste", "Diff", "/diff", "codex", "")
+		mod.TriggerCommandAction("paste", "Diff", "/diff", "codex", "")
 		if len(cw.pasted) != 1 || cw.pasted[0] != "/diff" {
 			t.Fatalf("expected paste to workspace terminal, got cw=%v cmdr=%v", cw.pasted, cmdr.pasted)
 		}
@@ -579,14 +608,14 @@ func TestCmdGuideSecurityWorkspaceRoutingAndSafetyGuards(t *testing.T) {
 		}
 
 		// Issue #5: New terminal run in workspace mode launches inside workspace with active dir & env
-		mod.TriggerCommandActionWithKind(nil, "run", "Codex Resume", "codex resume --last", "codex", "", cmdguide.KindCLI)
+		mod.TriggerCommandActionWithKind("run", "Codex Resume", "codex resume --last", "codex", "", cmdguide.KindCLI)
 		if len(cw.opened) != 1 || cw.opened[0].WorkDir != `D:\active_workspace_repo` || cw.opened[0].ProfileID != "pwsh-1" {
 			t.Fatalf("expected workspace launch with active dir/profile, got %+v", cw.opened)
 		}
 
 		// When workspace has NO active terminal, paste degrades to clipboard and NEVER touches hidden commander
 		cw.ctx.HasActive = false
-		mod.TriggerCommandAction(nil, "paste", "Review", "/review", "codex", "")
+		mod.TriggerCommandAction("paste", "Review", "/review", "codex", "")
 		if len(cmdr.pasted) != 0 {
 			t.Fatalf("hidden commander must not be pasted when workspace has no terminal, got %v", cmdr.pasted)
 		}
@@ -650,7 +679,7 @@ func TestCmdGuideSecurityWorkspaceRoutingAndSafetyGuards(t *testing.T) {
 		_ = mod.Init(h)
 
 		origCount := len(mod.state.Snippets)
-		mod.TriggerCommandAction(nil, "copy", mod.state.Snippets[0].Title, mod.state.Snippets[0].Content, mod.state.Snippets[0].AgentID, mod.state.Snippets[0].ID)
+		mod.TriggerCommandAction("copy", mod.state.Snippets[0].Title, mod.state.Snippets[0].Content, mod.state.Snippets[0].AgentID, mod.state.Snippets[0].ID)
 		mod.toggleSnippetPin(mod.state.Snippets[0].ID)
 		mod.deleteSnippet(mod.state.Snippets[0].ID)
 		mod.OpenSnippetModal("", "RO Test", "echo ro", "", cmdguide.KindShell)
@@ -718,21 +747,26 @@ func TestCmdGuideSecurityWorkspaceRoutingAndSafetyGuards(t *testing.T) {
 		_ = mod.Init(h)
 
 		pal := uikit.PaletteFor(false)
-		handled := false
-		tt := ui.NewTester(func(c *ui.Context) {
-			if mod.HandleShortcut(c) {
-				handled = true
-			}
-			ui.Column(c).Fill().Background(pal.Canvas).Children(func() {
-				mod.Render(c, pal)
+		alive := ui.NewSignal(true)
+		tt := ui.NewTester(func() {
+			ui.Show(alive, func() {
+				mod.HandleShortcut()
+
+				ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(pal.Canvas)).Children(func() {
+					mod.Render(pal)
+				})
 			})
 		}, 1080, 680)
+		defer func() {
+			alive.Set(false)
+			tt.Frame()
+		}()
 		tt.Frame()
 		tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
 		tt.Frame()
 
-		if !handled || h.active != host.ModuleCommands || h.sidebarMode != "console" {
-			t.Fatalf("Ctrl+Shift+G expected console ModuleCommands, got handled=%v active=%q mode=%q", handled, h.active, h.sidebarMode)
+		if h.active != host.ModuleCommands || h.sidebarMode != "console" {
+			t.Fatalf("Ctrl+Shift+G expected console ModuleCommands, got active=%q mode=%q", h.active, h.sidebarMode)
 		}
 	})
 }
@@ -844,11 +878,161 @@ func TestCmdGuideFillRejectsChangedTerminal(t *testing.T) {
 	host.ProvideService[host.TerminalControlPort](h, target)
 	m := New()
 	_ = m.Init(h)
-	m.TriggerCommandActionWithKind(nil, "paste", "Goal", "/goal {{task}}", "codex", "", cmdguide.KindSlash)
+	m.TriggerCommandActionWithKind("paste", "Goal", "/goal {{task}}", "codex", "", cmdguide.KindSlash)
 	m.state.FillValues["task"] = "review"
 	target.ctx.SessionID = "second"
-	m.executeFilledCommand(nil, "paste")
+	m.executeFilledCommand("paste")
 	if len(target.pasted) != 0 || m.state.FillError == "" || !m.state.FillModalOpen {
 		t.Fatal("changed target accepted")
+	}
+}
+
+type stubDispatchPort struct {
+	cwd     string
+	pasted  []string
+	ran     []string
+	pasteOK bool
+	runOK   bool
+}
+
+func (s *stubDispatchPort) DispatchTerminalCommandLine(string) error           { return nil }
+func (s *stubDispatchPort) ValidateTerminalCommandLine(string) (string, error) { return "", nil }
+func (s *stubDispatchPort) ToggleQuakeTerminal()                               {}
+func (s *stubDispatchPort) PasteIntoActiveTerminal(text string) bool {
+	s.pasted = append(s.pasted, text)
+	return s.pasteOK
+}
+func (s *stubDispatchPort) RunInNewTerminal(command string) bool {
+	s.ran = append(s.ran, command)
+	return s.runOK
+}
+func (s *stubDispatchPort) ActiveTerminalCWD() string { return s.cwd }
+
+func TestCmdGuideDrawerDiscoversAndPastesProjectSnippets(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "packages", "web")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	wtJSON := `{
+		"snippets": [
+			{"name": "Git Status", "input": "git status\r\n", "description": "Check repo state"},
+			{"name": "Build App", "input": "npm run build", "description": "Compile bundle"}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(root, ".wt.json"), []byte(wtJSON), 0o600); err != nil {
+		t.Fatalf("write .wt.json: %v", err)
+	}
+
+	h := newStubHost(true)
+	dp := &stubDispatchPort{cwd: sub, pasteOK: true}
+	host.ProvideService[host.TerminalCommandDispatchPort](h, dp)
+
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+
+	cwd, items := m.discoverActiveProjectSnippets()
+	if cwd != sub {
+		t.Fatalf("cwd = %q, want %q", cwd, sub)
+	}
+	if len(items) != 2 {
+		t.Fatalf("discovered %d snippets, want 2", len(items))
+	}
+
+	filtered := filterProjectSnippets(items, "gtst")
+	if len(filtered) == 0 || filtered[0].Name != "Git Status" {
+		t.Fatalf("expected 'gtst' to rank 'Git Status' first, got %+v", filtered)
+	}
+
+	m.pasteProjectSnippetIntoTerminal(filtered[0])
+	if len(dp.pasted) != 1 || dp.pasted[0] != "git status" {
+		t.Fatalf("expected paste without trailing newline, got %#v", dp.pasted)
+	}
+}
+
+func TestCmdGuideInteractiveReactivityDrawerSearchAndFillPreview(t *testing.T) {
+	prev := i18n.Active()
+	defer i18n.SetActive(prev)
+	i18n.SetActive("en")
+
+	h := newStubHost(true)
+	mod := New()
+	if err := mod.Init(h); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer func() { _ = mod.Shutdown(context.Background()) }()
+	mod.RegisterOverlays(h.Overlays())
+
+	pal := uikit.PaletteFor(false)
+	alive := ui.NewSignal(true)
+	tt := ui.NewTester(func() {
+		ui.Show(alive, func() {
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(pal.Canvas)).Children(func() {
+				mod.Render(pal)
+			})
+			h.Overlays().RenderAll(pal)
+		})
+	}, 1280, 800)
+	t.Cleanup(func() {
+		alive.Set(false)
+		tt.Frame()
+	})
+
+	// 1. Clicking Open Drawer button opens companion drawer reactively
+	if err := tt.Click(i18n.T("t_cmdguide_btn_open_drawer")); err != nil {
+		t.Fatalf("click open drawer: %v", err)
+	}
+	tt.Advance(500 * time.Millisecond)
+	if !mod.state.DrawerOpen || !tt.HasText(i18n.T("t_cmdguide_drawer_title")) {
+		t.Fatalf("expected drawer open and rendered after click, open=%v", mod.state.DrawerOpen)
+	}
+
+	// 2. Typing in drawer search box updates filter live without losing input focus
+	searchLabel := i18n.T("t_cmdguide_drawer_search_ph")
+	if err := tt.Focus(searchLabel); err != nil {
+		t.Fatalf("focus drawer search: %v", err)
+	}
+	tt.Type("compact")
+	if mod.state.DrawerSearch != "compact" {
+		t.Fatalf("DrawerSearch = %q, want compact", mod.state.DrawerSearch)
+	}
+	if !tt.Focused(searchLabel) {
+		t.Fatal("expected drawer search input to keep focus while typing")
+	}
+	if !tt.HasText(i18n.T("t_common_clear")) {
+		t.Fatal("expected clear button visible when drawer search is non-empty")
+	}
+	if err := tt.Click(i18n.T("t_common_clear")); err != nil {
+		r, ok := tt.Find(i18n.T("t_common_clear"))
+		t.Fatalf("click clear drawer search: %v (found=%v rect=%+v)", err, ok, r)
+	}
+	if mod.state.DrawerSearch != "" {
+		t.Fatalf("expected DrawerSearch cleared, got %q", mod.state.DrawerSearch)
+	}
+
+	// 3. Placeholder fill modal live preview updates as user types
+	mod.TriggerCommandActionWithKind("paste", "Goal", "/goal {{objective}}", "codex", "", cmdguide.KindSlash)
+	tt.Advance(500 * time.Millisecond)
+	if err := tt.Focus("{{objective}}"); err != nil {
+		t.Fatalf("focus placeholder input: %v", err)
+	}
+	tt.Type("ship v2")
+	if mod.state.FillValues["objective"] != "ship v2" {
+		t.Fatalf("FillValues[objective] = %q, want 'ship v2'", mod.state.FillValues["objective"])
+	}
+	if !tt.HasText("/goal ship v2") {
+		t.Fatal("expected placeholder fill modal preview to update live to '/goal ship v2'")
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked signal reads: %v", u)
+	}
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("owned writes: %v", ow)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("static effects: %v", se)
 	}
 }

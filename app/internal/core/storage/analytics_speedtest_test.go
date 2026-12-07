@@ -6,6 +6,7 @@ import (
 )
 
 func TestAnalyticsSpeedTestRecordsCRUD(t *testing.T) {
+	t.Parallel()
 	db, err := OpenAnalyticsDB(":memory:", "")
 	if err != nil {
 		t.Fatalf("OpenAnalyticsDB failed: %v", err)

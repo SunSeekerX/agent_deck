@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"agent_deck/internal/core/env"
@@ -19,16 +20,47 @@ func scanExtra(env envscan.Environment) []SessionMeta {
 }
 
 func scanExtraCached(env envscan.Environment, cache *scanCache) []SessionMeta {
-	var all []SessionMeta
-	all = append(all, scanCopilot(env, cache)...)
-	all = append(all, scanClineFamily(env, "cline", "Cline", "saoudrizwan.claude-dev", cache)...)
-	all = append(all, scanClineFamily(env, "roo", "Roo Code", "rooveterinaryinc.roo-cline", cache)...)
-	all = append(all, scanHermes(env, cache)...)
-	all = append(all, scanPiFamily(env, "pi", "Pi", ".pi", cache)...)
-	all = append(all, scanPiFamily(env, "omp", "Oh My Pi", ".omp", cache)...)
-	all = append(all, scanKimi(env, cache)...)
-	all = append(all, scanOpenClaw(env, cache)...)
-	all = append(all, scanAider(env, cache)...)
+	tasks := []func() []SessionMeta{
+		func() []SessionMeta { return scanCopilot(env, cache) },
+		func() []SessionMeta { return scanClineFamily(env, "cline", "Cline", "saoudrizwan.claude-dev", cache) },
+		func() []SessionMeta { return scanClineFamily(env, "roo", "Roo Code", "rooveterinaryinc.roo-cline", cache) },
+		func() []SessionMeta { return scanHermes(env, cache) },
+		func() []SessionMeta { return scanPiFamily(env, "pi", "Pi", ".pi", cache) },
+		func() []SessionMeta { return scanPiFamily(env, "omp", "Oh My Pi", ".omp", cache) },
+		func() []SessionMeta { return scanKimi(env, cache) },
+		func() []SessionMeta { return scanOpenClaw(env, cache) },
+		func() []SessionMeta { return scanAider(env, cache) },
+	}
+	buckets := make([][]SessionMeta, len(tasks))
+	const workers = 6
+	jobs := make(chan int, len(tasks))
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				buckets[idx] = tasks[idx]()
+			}
+		}()
+	}
+	for i := range tasks {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+
+	total := 0
+	for _, b := range buckets {
+		total += len(b)
+	}
+	if total == 0 {
+		return nil
+	}
+	all := make([]SessionMeta, 0, total)
+	for _, b := range buckets {
+		all = append(all, b...)
+	}
 	return all
 }
 
@@ -60,21 +92,27 @@ func scanCopilot(env envscan.Environment, cache *scanCache) []SessionMeta {
 	if err != nil {
 		return nil
 	}
-
-	var results []SessionMeta
+	dirNames := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
+		if entry.IsDir() {
+			dirNames = append(dirNames, entry.Name())
 		}
-		dir := filepath.Join(root, entry.Name())
+	}
+	if len(dirNames) == 0 {
+		return nil
+	}
+
+	scanOne := func(dirName string) (SessionMeta, bool) {
+		dir := filepath.Join(root, dirName)
 		eventsPath := filepath.Join(dir, "events.jsonl")
 		evInfo, err := os.Stat(eventsPath)
 		if err != nil {
-			continue
+			return SessionMeta{}, false
 		}
-		if cached, hit := cache.hit(env, eventsPath, evInfo.Size(), evInfo.ModTime().UnixMilli()); hit {
-			results = append(results, cached)
-			continue
+		evSize := evInfo.Size()
+		evMtime := evInfo.ModTime().UnixMilli()
+		if cached, hit := cache.hit(env, eventsPath, evSize, evMtime); hit {
+			return cached, true
 		}
 		var ws struct {
 			ID        string `yaml:"id"`
@@ -90,7 +128,7 @@ func scanCopilot(env envscan.Environment, cache *scanCache) []SessionMeta {
 
 		head, tail, err := readHeadTailLines(eventsPath, 32, 8)
 		if err != nil {
-			continue
+			return SessionMeta{}, false
 		}
 		sessionID := strings.TrimSpace(ws.ID)
 		projectDir := strings.TrimSpace(ws.CWD)
@@ -138,7 +176,7 @@ func scanCopilot(env envscan.Environment, cache *scanCache) []SessionMeta {
 		}
 
 		if sessionID == "" {
-			sessionID = entry.Name()
+			sessionID = dirName
 		}
 		meta := initSessionMeta(env, "copilot", "GitHub Copilot CLI", sessionID, "copilot-jsonl")
 		meta.Title = firstNonEmpty(ws.Name, firstPrompt)
@@ -147,8 +185,41 @@ func scanCopilot(env envscan.Environment, cache *scanCache) []SessionMeta {
 		meta.CreatedAt = createdAt
 		meta.LastActiveAt = updatedAt
 		meta.ResumeCommand = "copilot --resume " + QuoteShellArg(env, sessionID)
-		fillFileMeta(&meta, eventsPath)
-		results = append(results, meta)
+		fillFileMetaKnownStat(&meta, eventsPath, evSize, evMtime)
+		return meta, true
+	}
+
+	metas := make([]SessionMeta, len(dirNames))
+	okFlags := make([]bool, len(dirNames))
+	if len(dirNames) <= 4 {
+		for i, name := range dirNames {
+			metas[i], okFlags[i] = scanOne(name)
+		}
+	} else {
+		workers := 4
+		jobs := make(chan int, len(dirNames))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					metas[idx], okFlags[idx] = scanOne(dirNames[idx])
+				}
+			}()
+		}
+		for i := range dirNames {
+			jobs <- i
+		}
+		close(jobs)
+		wg.Wait()
+	}
+
+	results := make([]SessionMeta, 0, len(dirNames))
+	for i, ok := range okFlags {
+		if ok {
+			results = append(results, metas[i])
+		}
 	}
 	return results
 }
@@ -229,6 +300,7 @@ func scanClineFamily(env envscan.Environment, agentID, agentName, extID string, 
 		if err != nil {
 			continue
 		}
+		taskIDs := make([]string, 0, len(entries))
 		for _, entry := range entries {
 			if !entry.IsDir() {
 				continue
@@ -237,23 +309,29 @@ func scanClineFamily(env envscan.Environment, agentID, agentName, extID string, 
 			if seen[taskID] {
 				continue
 			}
+			taskIDs = append(taskIDs, taskID)
+		}
+		if len(taskIDs) == 0 {
+			continue
+		}
+		scanTask := func(taskID string) (SessionMeta, bool) {
 			histPath := filepath.Join(tasksDir, taskID, "api_conversation_history.json")
 			hInfo, err := os.Stat(histPath)
 			if err != nil {
-				continue
+				return SessionMeta{}, false
 			}
-			if cached, hit := cache.hit(env, histPath, hInfo.Size(), hInfo.ModTime().UnixMilli()); hit {
-				seen[taskID] = true
-				results = append(results, cached)
-				continue
+			hSize := hInfo.Size()
+			hMtime := hInfo.ModTime().UnixMilli()
+			if cached, hit := cache.hit(env, histPath, hSize, hMtime); hit {
+				return cached, true
 			}
 			raw, err := os.ReadFile(histPath)
 			if err != nil {
-				continue
+				return SessionMeta{}, false
 			}
 			var list []map[string]any
 			if json.Unmarshal(raw, &list) != nil || len(list) == 0 {
-				continue
+				return SessionMeta{}, false
 			}
 			firstPrompt := ""
 			for _, m := range list {
@@ -264,7 +342,6 @@ func scanClineFamily(env envscan.Environment, agentID, agentName, extID string, 
 					}
 				}
 			}
-			seen[taskID] = true
 			meta := initSessionMeta(env, agentID, agentName, taskID, agentID+"-json")
 			meta.Title = firstPrompt
 			meta.Summary = firstPrompt
@@ -272,8 +349,40 @@ func scanClineFamily(env envscan.Environment, agentID, agentName, extID string, 
 			if created, err := strconv.ParseInt(taskID, 10, 64); err == nil {
 				meta.CreatedAt = normalizeUnixMs(created)
 			}
-			fillFileMeta(&meta, histPath)
-			results = append(results, meta)
+			fillFileMetaKnownStat(&meta, histPath, hSize, hMtime)
+			return meta, true
+		}
+
+		metas := make([]SessionMeta, len(taskIDs))
+		okFlags := make([]bool, len(taskIDs))
+		if len(taskIDs) <= 4 {
+			for i, tid := range taskIDs {
+				metas[i], okFlags[i] = scanTask(tid)
+			}
+		} else {
+			workers := 4
+			jobs := make(chan int, len(taskIDs))
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for idx := range jobs {
+						metas[idx], okFlags[idx] = scanTask(taskIDs[idx])
+					}
+				}()
+			}
+			for i := range taskIDs {
+				jobs <- i
+			}
+			close(jobs)
+			wg.Wait()
+		}
+		for i, ok := range okFlags {
+			if ok && !seen[taskIDs[i]] {
+				seen[taskIDs[i]] = true
+				results = append(results, metas[i])
+			}
 		}
 	}
 	return results

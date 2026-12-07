@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"agent_deck/internal/core/config"
@@ -20,6 +21,7 @@ import (
 	"agent_deck/internal/kit/uistore"
 	chatarena "agent_deck/internal/modules/chat"
 	"github.com/egoist/mygo/ui/editor"
+	"github.com/egoist/mygo/ui/markdown"
 )
 
 type arenaModelSource struct {
@@ -54,6 +56,22 @@ type arenaColumnUI struct {
 	EstCostUSD   float64
 	Error        string
 	Winner       bool
+
+	// Cached streaming block split to avoid re-scanning unchanged content on hover/scroll frames
+	cachedSplitSrc       string
+	cachedSplitCompleted []string
+	cachedSplitTail      string
+}
+
+type markdownOptionsCacheKey struct {
+	dark          bool
+	presetID      string
+	locale        string
+	monoFont      string
+	fontScale     float32
+	fontWeight    int
+	monoWeight    int
+	controlRadius float32
 }
 
 // SessionAnnotation stores persisted user pin state, note, and tags for a historical session.
@@ -99,6 +117,27 @@ type chatUIState struct {
 	SessNoteEditingKey string
 	SessNoteDraft      string
 	SessTagsDraft      string
+
+	// Cached model sources invalidated on config/agent/gateway events
+	sourcesCacheValid     bool
+	sourcesCacheDemo      bool
+	sourcesCacheGWRunning bool
+	sourcesCacheGWAddr    string
+	sourcesCache          []arenaModelSource
+
+	// Cached Markdown renderer options keyed by palette appearance and active locale
+	mdOptsKey   markdownOptionsCacheKey
+	mdOptsCache *markdown.Options
+
+	// Memoized filtered session list for Handoff sidebar
+	handoffSessionsRev          uint64
+	filteredSessionsCacheValid  bool
+	filteredSessionsCacheRev    uint64
+	filteredSessionsCacheLen    int
+	filteredSessionsCacheFirstK string
+	filteredSessionsCacheLastK  string
+	filteredSessionsCacheQuery  string
+	filteredSessionsCache       []model.SessionMeta
 }
 
 func (m *Module) ensureState() *chatUIState {
@@ -223,7 +262,97 @@ func (m *Module) chatGatewayAuthToken() string {
 	return strings.TrimSpace(m.cfg().Gateway.AuthToken)
 }
 
+func (m *Module) invalidateArenaSourcesCache() {
+	if m.state != nil {
+		m.state.sourcesCacheValid = false
+	}
+	m.tabRev.Bump()
+	m.msgRev.Bump()
+	m.handoffRev.Bump()
+}
+
+func (m *Module) invalidateHandoffSessionsCache() {
+	if m.state != nil {
+		m.state.handoffSessionsRev++
+		m.state.filteredSessionsCacheValid = false
+	}
+	m.sidebarRev.Bump()
+}
+
+func (m *Module) filteredHandoffSessions(allSessions []model.SessionMeta, query string) []model.SessionMeta {
+	st := m.ensureState()
+	q := strings.ToLower(strings.TrimSpace(query))
+	n := len(allSessions)
+	firstK, lastK := "", ""
+	if n > 0 {
+		firstK = allSessions[0].Key
+		lastK = allSessions[n-1].Key
+	}
+	if st.filteredSessionsCacheValid &&
+		st.filteredSessionsCacheRev == st.handoffSessionsRev &&
+		st.filteredSessionsCacheLen == n &&
+		st.filteredSessionsCacheFirstK == firstK &&
+		st.filteredSessionsCacheLastK == lastK &&
+		st.filteredSessionsCacheQuery == q {
+		return st.filteredSessionsCache
+	}
+	const maxShown = 60
+	capHint := n
+	if capHint > maxShown {
+		capHint = maxShown
+	}
+	out := make([]model.SessionMeta, 0, capHint)
+	for _, meta := range allSessions {
+		if q != "" {
+			hay := strings.ToLower(meta.Title + " " + meta.AgentName + " " + meta.ProjectDir + " " + meta.SessionID)
+			if !strings.Contains(hay, q) {
+				continue
+			}
+		}
+		out = append(out, meta)
+		if len(out) >= maxShown {
+			break
+		}
+	}
+	st.filteredSessionsCacheValid = true
+	st.filteredSessionsCacheRev = st.handoffSessionsRev
+	st.filteredSessionsCacheLen = n
+	st.filteredSessionsCacheFirstK = firstK
+	st.filteredSessionsCacheLastK = lastK
+	st.filteredSessionsCacheQuery = q
+	st.filteredSessionsCache = out
+	return out
+}
+
+func (m *Module) gatewayStateKey() (running bool, addr string) {
+	if gw, ok := m.gatewayPort(); ok && gw != nil {
+		return gw.Running(), strings.TrimSpace(gw.Addr())
+	}
+	return false, ""
+}
+
 func (m *Module) collectArenaModelSources() []arenaModelSource {
+	st := m.state
+	demo := m.isDemo()
+	gwUp, gwAddr := m.gatewayStateKey()
+	if st != nil && st.sourcesCacheValid &&
+		st.sourcesCacheDemo == demo &&
+		st.sourcesCacheGWRunning == gwUp &&
+		st.sourcesCacheGWAddr == gwAddr {
+		return st.sourcesCache
+	}
+	out := m.buildArenaModelSources()
+	if st != nil {
+		st.sourcesCache = out
+		st.sourcesCacheDemo = demo
+		st.sourcesCacheGWRunning = gwUp
+		st.sourcesCacheGWAddr = gwAddr
+		st.sourcesCacheValid = true
+	}
+	return out
+}
+
+func (m *Module) buildArenaModelSources() []arenaModelSource {
 	if m.isDemo() {
 		return []arenaModelSource{
 			{
@@ -468,6 +597,8 @@ func (m *Module) addArenaColumn() {
 		ExtraHeaders: picked.ExtraHeaders,
 		Status:       "idle",
 	})
+	m.msgRev.Bump()
+	m.tabRev.Bump()
 }
 
 func (m *Module) removeArenaColumn(idx int) {
@@ -476,6 +607,8 @@ func (m *Module) removeArenaColumn(idx int) {
 		return
 	}
 	st.Columns = append(st.Columns[:idx], st.Columns[idx+1:]...)
+	m.msgRev.Bump()
+	m.tabRev.Bump()
 }
 
 func (m *Module) applyArenaSourceToColumn(colIdx int, src arenaModelSource) {
@@ -492,6 +625,7 @@ func (m *Module) applyArenaSourceToColumn(colIdx int, src arenaModelSource) {
 	col.APIKey = src.APIKey
 	col.Model = src.Model
 	col.ExtraHeaders = src.ExtraHeaders
+	m.msgRev.Bump()
 }
 
 func (m *Module) markArenaWinner(colID string) {
@@ -503,6 +637,7 @@ func (m *Module) markArenaWinner(colID string) {
 			st.Columns[i].Winner = false
 		}
 	}
+	m.msgRev.Bump()
 }
 
 func (m *Module) stopArenaComparison() {
@@ -518,6 +653,9 @@ func (m *Module) stopArenaComparison() {
 			st.Columns[i].Status = "canceled"
 		}
 	}
+	m.composerRev.Bump()
+	m.msgRev.Bump()
+	m.tabRev.Bump()
 }
 
 func (m *Module) clearArenaConversation() {
@@ -536,7 +674,13 @@ func (m *Module) clearArenaConversation() {
 		st.Columns[i].EstCostUSD = 0
 		st.Columns[i].Error = ""
 		st.Columns[i].Winner = false
+		st.Columns[i].cachedSplitSrc = ""
+		st.Columns[i].cachedSplitCompleted = nil
+		st.Columns[i].cachedSplitTail = ""
 	}
+	m.composerRev.Bump()
+	m.msgRev.Bump()
+	m.tabRev.Bump()
 }
 
 func (m *Module) startArenaComparison() {
@@ -584,6 +728,9 @@ func (m *Module) startArenaComparison() {
 		col.EstCostUSD = 0
 		col.Error = ""
 		col.Winner = false
+		col.cachedSplitSrc = ""
+		col.cachedSplitCompleted = nil
+		col.cachedSplitTail = ""
 
 		runCols = append(runCols, chatarena.ArenaColumn{
 			ID:           col.ID,
@@ -596,6 +743,9 @@ func (m *Module) startArenaComparison() {
 			ExtraHeaders: col.ExtraHeaders,
 		})
 	}
+	m.composerRev.Bump()
+	m.msgRev.Bump()
+	m.tabRev.Bump()
 
 	if m.isDemo() {
 		go m.runDemoArenaStream(ctx, seq, runCols, prompt)
@@ -603,32 +753,71 @@ func (m *Module) startArenaComparison() {
 	}
 
 	go func() {
-		chatarena.RunArenaConcurrent(ctx, runCols, msgs,
-			func(colID, chunk string) {
-				m.updateUI(func() {
-					cur := m.ensureState()
-					if cur.RunSeq != seq {
-						return
-					}
+		coalescer := newArenaStreamCoalescer(runCols)
+		flushDirty := func() {
+			snaps := coalescer.DrainDirty()
+			if len(snaps) == 0 {
+				return
+			}
+			m.updateUI(func() {
+				cur := m.ensureState()
+				if cur.RunSeq != seq {
+					uikit.MarkScopedUpdate()
+					return
+				}
+				for _, snap := range snaps {
 					for i := range cur.Columns {
-						if cur.Columns[i].ID == colID {
-							cur.Columns[i].Content += chunk
+						if cur.Columns[i].ID == snap.colID {
+							if cur.Columns[i].Running {
+								cur.Columns[i].Content = snap.content
+							}
 							break
 						}
 					}
-				})
+				}
+				m.msgRev.Bump()
+			})
+		}
+
+		stopTicker := make(chan struct{})
+		tickerDone := make(chan struct{})
+		go func() {
+			defer close(tickerDone)
+			ticker := time.NewTicker(33 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopTicker:
+					return
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					flushDirty()
+				}
+			}
+		}()
+
+		chatarena.RunArenaConcurrent(ctx, runCols, msgs,
+			func(colID, chunk string) {
+				coalescer.Append(colID, chunk)
 			},
 			func(resp chatarena.ArenaResponse) {
+				buffered := coalescer.MarkDone(resp.ColumnID)
+				finalContent := resp.Content
+				if finalContent == "" && buffered != "" {
+					finalContent = buffered
+				}
 				m.updateUI(func() {
 					cur := m.ensureState()
 					if cur.RunSeq != seq {
+						uikit.MarkScopedUpdate()
 						return
 					}
 					for i := range cur.Columns {
 						if cur.Columns[i].ID == resp.ColumnID {
 							c := &cur.Columns[i]
 							c.Running = false
-							c.Content = resp.Content
+							c.Content = finalContent
 							c.TTFTMs = resp.TTFTMs
 							c.TotalMs = resp.TotalMs
 							c.InputTokens = resp.InputTokens
@@ -646,12 +835,17 @@ func (m *Module) startArenaComparison() {
 							break
 						}
 					}
+					m.msgRev.Bump()
 				})
 			},
 		)
+		close(stopTicker)
+		<-tickerDone
+		flushDirty()
 		m.updateUI(func() {
 			cur := m.ensureState()
 			if cur.RunSeq != seq {
+				uikit.MarkScopedUpdate()
 				return
 			}
 			cur.Running = false
@@ -659,8 +853,92 @@ func (m *Module) startArenaComparison() {
 				cur.Cancel()
 				cur.Cancel = nil
 			}
+			m.composerRev.Bump()
+			m.msgRev.Bump()
+			m.tabRev.Bump()
 		})
 	}()
+}
+
+type colStreamSnapshot struct {
+	colID   string
+	content string
+}
+
+type arenaStreamColAccum struct {
+	buf   strings.Builder
+	dirty bool
+	done  bool
+}
+
+type arenaStreamCoalescer struct {
+	mu       sync.Mutex
+	cols     map[string]*arenaStreamColAccum
+	order    []string
+	anyDirty bool
+}
+
+func newArenaStreamCoalescer(cols []chatarena.ArenaColumn) *arenaStreamCoalescer {
+	c := &arenaStreamCoalescer{
+		cols:  make(map[string]*arenaStreamColAccum, len(cols)),
+		order: make([]string, 0, len(cols)),
+	}
+	for _, col := range cols {
+		if _, exists := c.cols[col.ID]; exists {
+			continue
+		}
+		c.cols[col.ID] = &arenaStreamColAccum{}
+		c.order = append(c.order, col.ID)
+	}
+	return c
+}
+
+func (c *arenaStreamCoalescer) Append(colID, chunk string) {
+	if chunk == "" {
+		return
+	}
+	c.mu.Lock()
+	acc := c.cols[colID]
+	if acc != nil && !acc.done {
+		acc.buf.WriteString(chunk)
+		acc.dirty = true
+		c.anyDirty = true
+	}
+	c.mu.Unlock()
+}
+
+func (c *arenaStreamCoalescer) DrainDirty() []colStreamSnapshot {
+	c.mu.Lock()
+	if !c.anyDirty {
+		c.mu.Unlock()
+		return nil
+	}
+	var snaps []colStreamSnapshot
+	for _, id := range c.order {
+		acc := c.cols[id]
+		if acc != nil && acc.dirty && !acc.done {
+			snaps = append(snaps, colStreamSnapshot{
+				colID:   id,
+				content: acc.buf.String(),
+			})
+			acc.dirty = false
+		}
+	}
+	c.anyDirty = false
+	c.mu.Unlock()
+	return snaps
+}
+
+func (c *arenaStreamCoalescer) MarkDone(colID string) string {
+	c.mu.Lock()
+	var content string
+	if acc := c.cols[colID]; acc != nil {
+		acc.done = true
+		acc.dirty = false
+		content = acc.buf.String()
+	}
+	c.mu.Unlock()
+	return content
 }
 
 func (m *Module) runDemoArenaStream(ctx context.Context, seq uint64, cols []chatarena.ArenaColumn, prompt string) {
@@ -748,21 +1026,25 @@ func (m *Module) runDemoArenaStream(ctx context.Context, seq uint64, cols []chat
 				case <-time.After(time.Duration(prof.stepMs) * time.Millisecond):
 				}
 				acc.WriteString(ch)
-				chunkCopy := ch
+				snap := acc.String()
 				m.updateUI(func() {
 					cur := m.ensureState()
 					if cur.RunSeq != seq {
+						uikit.MarkScopedUpdate()
 						return
 					}
 					for ci := range cur.Columns {
 						if cur.Columns[ci].ID == c.ID {
-							cur.Columns[ci].Content += chunkCopy
+							if cur.Columns[ci].Running {
+								cur.Columns[ci].Content = snap
+							}
 							if cur.Columns[ci].TTFTMs == 0 {
 								cur.Columns[ci].TTFTMs = ttft
 							}
 							break
 						}
 					}
+					m.msgRev.Bump()
 				})
 			}
 			m.finishDemoArenaCol(seq, c.ID, acc.String(), ttft, time.Since(start).Milliseconds(), prof.inTok, prof.outTok, false)
@@ -774,6 +1056,7 @@ func (m *Module) runDemoArenaStream(ctx context.Context, seq uint64, cols []chat
 	m.updateUI(func() {
 		cur := m.ensureState()
 		if cur.RunSeq != seq {
+			uikit.MarkScopedUpdate()
 			return
 		}
 		cur.Running = false
@@ -781,6 +1064,9 @@ func (m *Module) runDemoArenaStream(ctx context.Context, seq uint64, cols []chat
 			cur.Cancel()
 			cur.Cancel = nil
 		}
+		m.composerRev.Bump()
+		m.msgRev.Bump()
+		m.tabRev.Bump()
 	})
 }
 
@@ -788,6 +1074,7 @@ func (m *Module) finishDemoArenaCol(seq uint64, colID, content string, ttftMs, t
 	m.updateUI(func() {
 		cur := m.ensureState()
 		if cur.RunSeq != seq {
+			uikit.MarkScopedUpdate()
 			return
 		}
 		for i := range cur.Columns {
@@ -808,6 +1095,7 @@ func (m *Module) finishDemoArenaCol(seq uint64, colID, content string, ttftMs, t
 				break
 			}
 		}
+		m.msgRev.Bump()
 	})
 }
 
@@ -821,10 +1109,13 @@ func (m *Module) setHandoffEditorText(filename, text string) {
 		buf.SetLanguage(editor.LanguageForText(firstNonEmpty(filepath.Base(filename), "handoff.md"), text))
 		st.HandoffBuf = buf
 		st.HandoffEditor = &editor.State{Buffer: buf, SoftWrap: true}
+		m.handoffRev.Bump()
 		return
 	}
 	st.HandoffBuf.Reset(text)
 	st.HandoffBuf.SetLanguage(editor.LanguageForText(firstNonEmpty(filepath.Base(filename), "handoff.md"), text))
+	st.HandoffEditor.Refresh()
+	m.handoffRev.Bump()
 }
 
 func (m *Module) currentHandoffEditorText() string {
@@ -841,12 +1132,14 @@ func (m *Module) openSessionInHandoffState(detail model.SessionDetail, initialKi
 	st := m.ensureState()
 	st.SubTab = SubTabHandoff
 	st.HandoffLoading = false
+	m.tabRev.Bump()
 	m.applyLoadedHandoffDetail(detail, initialKind)
 }
 
 func (m *Module) loadSessionForHandoffWithKind(meta model.SessionMeta, initialKind string) {
 	st := m.ensureState()
 	st.HandoffSessionKey = meta.Key
+	m.sidebarRev.Bump()
 
 	sp, hasSP := m.sessionPort()
 	if hasSP && sp != nil {
@@ -871,6 +1164,7 @@ func (m *Module) loadSessionForHandoffWithKind(meta model.SessionMeta, initialKi
 		err    error
 	}
 	st.HandoffLoading = true
+	m.handoffRev.Bump()
 	uistore.RunLatest(&st.HandoffLoadRunner, context.Background(), m.updateUI, func(_ context.Context) handoffLoadResult {
 		loaded, err := reader.LoadDetail(meta)
 		if err != nil {
@@ -884,6 +1178,7 @@ func (m *Module) loadSessionForHandoffWithKind(meta model.SessionMeta, initialKi
 		cur := m.ensureState()
 		cur.HandoffLoading = false
 		if res.err != nil {
+			m.handoffRev.Bump()
 			m.toast(i18n.T("t_common_session_load_failed"), i18n.FormatError(res.err), "error")
 			return
 		}
@@ -902,16 +1197,18 @@ func (m *Module) applyLoadedHandoffDetail(detail model.SessionDetail, draftKind 
 	switch strings.ToLower(strings.TrimSpace(draftKind)) {
 	case DraftKindRule:
 		st.HandoffDraftKind = DraftKindRule
-		fname, content := chatarena.BuildRuleOrSkillDraftFromSession(copied, DraftKindRule)
+		fname, content := chatarena.BuildRuleOrSkillDraftFromPackage(pkg, copied.Meta.Summary, DraftKindRule)
 		m.setHandoffEditorText(fname, content)
 	case DraftKindSkill:
 		st.HandoffDraftKind = DraftKindSkill
-		fname, content := chatarena.BuildRuleOrSkillDraftFromSession(copied, DraftKindSkill)
+		fname, content := chatarena.BuildRuleOrSkillDraftFromPackage(pkg, copied.Meta.Summary, DraftKindSkill)
 		m.setHandoffEditorText(fname, content)
 	default:
 		st.HandoffDraftKind = DraftKindHandoff
 		m.setHandoffEditorText("handoff.md", pkg.Markdown)
 	}
+	m.sidebarRev.Bump()
+	m.handoffRev.Bump()
 }
 
 func (m *Module) generateLocalHandoffNow() {
@@ -924,6 +1221,8 @@ func (m *Module) generateLocalHandoffNow() {
 	st.HandoffPackage = &pkg
 	st.HandoffDraftKind = DraftKindHandoff
 	m.setHandoffEditorText("handoff.md", pkg.Markdown)
+	m.sidebarRev.Bump()
+	m.handoffRev.Bump()
 	m.toast(i18n.T("t_chat_handoff_generated_title"), firstNonEmpty(pkg.Title, "handoff.md"), "success")
 }
 
@@ -933,9 +1232,18 @@ func (m *Module) generateHandoffRuleOrSkillNow(kind string) {
 		m.toast(i18n.T("t_chat_handoff_no_session_title"), i18n.T("t_chat_handoff_no_session_desc"), "warning")
 		return
 	}
-	fname, content := chatarena.BuildRuleOrSkillDraftFromSession(*st.HandoffDetail, kind)
+	var pkg chatarena.HandoffPackage
+	if st.HandoffPackage != nil {
+		pkg = *st.HandoffPackage
+	} else {
+		pkg = chatarena.BuildDeterministicHandoff(*st.HandoffDetail)
+		st.HandoffPackage = &pkg
+	}
+	fname, content := chatarena.BuildRuleOrSkillDraftFromPackage(pkg, st.HandoffDetail.Meta.Summary, kind)
 	st.HandoffDraftKind = kind
 	m.setHandoffEditorText(fname, content)
+	m.sidebarRev.Bump()
+	m.handoffRev.Bump()
 	m.toast(i18n.T("t_chat_handoff_distilled_title"), fname, "success")
 }
 
@@ -958,6 +1266,8 @@ func (m *Module) refineHandoffWithAIAsync() {
 
 	if m.isDemo() {
 		st.HandoffRefining = true
+		m.sidebarRev.Bump()
+		m.handoffRev.Bump()
 		uistore.RunLatest(&st.HandoffRefineRunner, context.Background(), m.updateUI, func(ctx context.Context) string {
 			select {
 			case <-ctx.Done():
@@ -974,7 +1284,9 @@ func (m *Module) refineHandoffWithAIAsync() {
 		}, func(refined string) {
 			cur := m.ensureState()
 			cur.HandoffRefining = false
+			m.sidebarRev.Bump()
 			if strings.TrimSpace(refined) == "" {
+				m.handoffRev.Bump()
 				return
 			}
 			cur.HandoffDraftKind = DraftKindHandoff
@@ -997,6 +1309,8 @@ func (m *Module) refineHandoffWithAIAsync() {
 	gwToken := m.chatGatewayAuthToken()
 	mod := firstNonEmpty(pkg.Model, m.defaultGatewayRefineModel())
 	st.HandoffRefining = true
+	m.sidebarRev.Bump()
+	m.handoffRev.Bump()
 
 	uistore.RunLatest(&st.HandoffRefineRunner, context.Background(), m.updateUI, func(ctx context.Context) handoffRefineResult {
 		rctx, cancel := context.WithTimeout(ctx, 90*time.Second)
@@ -1006,7 +1320,9 @@ func (m *Module) refineHandoffWithAIAsync() {
 	}, func(res handoffRefineResult) {
 		cur := m.ensureState()
 		cur.HandoffRefining = false
+		m.sidebarRev.Bump()
 		if res.err != nil {
+			m.handoffRev.Bump()
 			m.toast(i18n.T("t_chat_handoff_refine_failed"), res.err.Error(), "error")
 			return
 		}
@@ -1110,6 +1426,7 @@ func (m *Module) launchHandoffInAgentTerminal(agentID string) {
 		return
 	}
 	st.HandoffLaunching = true
+	m.handoffRev.Bump()
 	dataDir := m.dataDir()
 	go func() {
 		handoffPath, werr := writeTempHandoffFile(workDir, dataDir, content)
@@ -1124,6 +1441,7 @@ func (m *Module) launchHandoffInAgentTerminal(agentID string) {
 		m.updateUI(func() {
 			cur := m.ensureState()
 			cur.HandoffLaunching = false
+			m.handoffRev.Bump()
 			if cmd == "" {
 				m.toast(i18n.T("t_chat_handoff_launch_failed"), agentID, "error")
 				return
@@ -1248,6 +1566,7 @@ func (m *Module) saveHandoffAsSkillAsync(content string) {
 	}
 	targetPath := filepath.Join(rootDir, slug, "SKILL.md")
 	st.HandoffSaving = true
+	m.handoffRev.Bump()
 	snapDir := m.snapDir()
 	dataDir := m.dataDir()
 	maxSnaps := m.cfg().EffectiveMaxSnapshots()
@@ -1280,6 +1599,7 @@ func (m *Module) saveHandoffAsSkillAsync(content string) {
 		m.updateUI(func() {
 			cur := m.ensureState()
 			cur.HandoffSaving = false
+			m.handoffRev.Bump()
 			if werr != nil {
 				m.toast(i18n.T("t_chat_handoff_save_failed"), i18n.FormatError(werr), "error")
 				return
@@ -1309,6 +1629,7 @@ func (m *Module) saveHandoffAsRuleAsync(content string) {
 	}
 
 	st.HandoffSaving = true
+	m.handoffRev.Bump()
 	snapDir := m.snapDir()
 	dataDir := m.dataDir()
 	maxSnaps := m.cfg().EffectiveMaxSnapshots()
@@ -1349,6 +1670,7 @@ func (m *Module) saveHandoffAsRuleAsync(content string) {
 		m.updateUI(func() {
 			cur := m.ensureState()
 			cur.HandoffSaving = false
+			m.handoffRev.Bump()
 			if err != nil {
 				m.toast(i18n.T("t_chat_handoff_save_failed"), i18n.FormatError(err), "error")
 				return

@@ -6,6 +6,7 @@ import (
 )
 
 func TestAnalyticsGatewayCostHourlyAggNo4000RowTruncation(t *testing.T) {
+	t.Parallel()
 	adb, err := OpenAnalyticsDB(":memory:", t.TempDir())
 	if err != nil {
 		t.Fatalf("OpenAnalyticsDB failed: %v", err)
@@ -192,6 +193,7 @@ func TestAnalyticsGatewayCostHourlyAggNo4000RowTruncation(t *testing.T) {
 }
 
 func TestAnalyticsGatewayEarliestTimestampsSince(t *testing.T) {
+	t.Parallel()
 	adb, err := OpenAnalyticsDB(":memory:", t.TempDir())
 	if err != nil {
 		t.Fatalf("OpenAnalyticsDB failed: %v", err)

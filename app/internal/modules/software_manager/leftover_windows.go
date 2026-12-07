@@ -15,9 +15,247 @@ import (
 	winreg "golang.org/x/sys/windows/registry"
 )
 
+type snapDirEntry struct {
+	name      string
+	nameLow   string
+	nameNoExt string
+	isDir     bool
+	isLnk     bool
+	de        os.DirEntry
+}
+
+type snapContainer struct {
+	root    string
+	entries []snapDirEntry
+}
+
+type snapRegSub struct {
+	name    string
+	nameLow string
+}
+
+type snapRegRoot struct {
+	key      winreg.Key
+	rootName string
+	basePath string
+	subs     []snapRegSub
+}
+
+// leftoverEnvSnapshot 缓存单次文件系统容器目录与 Software 注册表一级子键快照，供批量残留扫描跨软件零重复 I/O 复用。
+type leftoverEnvSnapshot struct {
+	localApp      string
+	containers    []snapContainer
+	shortcutRoots []snapContainer
+	regRoots      []snapRegRoot
+	vendorDirs    map[string][]snapDirEntry
+	vendorRegSubs map[string][]snapRegSub
+}
+
+func captureLeftoverEnvSnapshot(ctx context.Context) *leftoverEnvSnapshot {
+	localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+	roamingApp := strings.TrimSpace(os.Getenv("APPDATA"))
+	progData := strings.TrimSpace(os.Getenv("PROGRAMDATA"))
+	userProfile := strings.TrimSpace(os.Getenv("USERPROFILE"))
+	localLow := ""
+	if userProfile != "" {
+		localLow = filepath.Join(userProfile, "AppData", "LocalLow")
+	}
+
+	snap := &leftoverEnvSnapshot{
+		localApp:      localApp,
+		vendorDirs:    make(map[string][]snapDirEntry, 16),
+		vendorRegSubs: make(map[string][]snapRegSub, 16),
+	}
+
+	containerPaths := []string{
+		localApp,
+		roamingApp,
+		localLow,
+		progData,
+		filepath.Join(localApp, "Programs"),
+	}
+	for _, root := range containerPaths {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		if root == "" {
+			continue
+		}
+		rawEntries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		dirs := make([]snapDirEntry, 0, len(rawEntries))
+		for _, de := range rawEntries {
+			if !de.IsDir() {
+				continue
+			}
+			name := de.Name()
+			dirs = append(dirs, snapDirEntry{
+				name:    name,
+				nameLow: strings.ToLower(name),
+				isDir:   true,
+			})
+		}
+		snap.containers = append(snap.containers, snapContainer{root: root, entries: dirs})
+	}
+
+	shortcutPaths := []string{}
+	if roamingApp != "" {
+		shortcutPaths = append(shortcutPaths, filepath.Join(roamingApp, "Microsoft", "Windows", "Start Menu", "Programs"))
+	}
+	if progData != "" {
+		shortcutPaths = append(shortcutPaths, filepath.Join(progData, "Microsoft", "Windows", "Start Menu", "Programs"))
+	}
+	if userProfile != "" {
+		shortcutPaths = append(shortcutPaths, filepath.Join(userProfile, "Desktop"))
+	}
+	if pub := strings.TrimSpace(os.Getenv("PUBLIC")); pub != "" {
+		shortcutPaths = append(shortcutPaths, filepath.Join(pub, "Desktop"))
+	}
+	for _, sroot := range shortcutPaths {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		rawEntries, err := os.ReadDir(sroot)
+		if err != nil {
+			continue
+		}
+		list := make([]snapDirEntry, 0, len(rawEntries))
+		for _, de := range rawEntries {
+			name := de.Name()
+			isDir := de.IsDir()
+			ext := filepath.Ext(name)
+			isLnk := !isDir && strings.EqualFold(ext, ".lnk")
+			if !isDir && !isLnk {
+				continue
+			}
+			nameNoExt := name
+			if isLnk {
+				nameNoExt = strings.TrimSuffix(name, ext)
+			}
+			list = append(list, snapDirEntry{
+				name:      name,
+				nameLow:   strings.ToLower(name),
+				nameNoExt: nameNoExt,
+				isDir:     isDir,
+				isLnk:     isLnk,
+				de:        de,
+			})
+		}
+		snap.shortcutRoots = append(snap.shortcutRoots, snapContainer{root: sroot, entries: list})
+	}
+
+	regSoftwareRoots := []struct {
+		key      winreg.Key
+		rootName string
+		basePath string
+	}{
+		{winreg.CURRENT_USER, "HKCU", `Software`},
+		{winreg.LOCAL_MACHINE, "HKLM", `SOFTWARE`},
+		{winreg.LOCAL_MACHINE, "HKLM", `SOFTWARE\WOW6432Node`},
+	}
+	for _, rr := range regSoftwareRoots {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		k, err := winreg.OpenKey(rr.key, rr.basePath, winreg.ENUMERATE_SUB_KEYS)
+		if err != nil {
+			continue
+		}
+		rawSubs, rerr := k.ReadSubKeyNames(-1)
+		_ = k.Close()
+		if rerr != nil {
+			continue
+		}
+		subs := make([]snapRegSub, 0, len(rawSubs))
+		for _, sub := range rawSubs {
+			subs = append(subs, snapRegSub{name: sub, nameLow: strings.ToLower(sub)})
+		}
+		snap.regRoots = append(snap.regRoots, snapRegRoot{
+			key:      rr.key,
+			rootName: rr.rootName,
+			basePath: rr.basePath,
+			subs:     subs,
+		})
+	}
+	return snap
+}
+
+func (s *leftoverEnvSnapshot) vendorSubDirs(full string) []snapDirEntry {
+	key := strings.ToLower(full)
+	if cached, ok := s.vendorDirs[key]; ok {
+		return cached
+	}
+	raw, err := os.ReadDir(full)
+	if err != nil {
+		s.vendorDirs[key] = nil
+		return nil
+	}
+	out := make([]snapDirEntry, 0, len(raw))
+	for _, sde := range raw {
+		if !sde.IsDir() {
+			continue
+		}
+		name := sde.Name()
+		out = append(out, snapDirEntry{name: name, nameLow: strings.ToLower(name), isDir: true})
+	}
+	s.vendorDirs[key] = out
+	return out
+}
+
+func (s *leftoverEnvSnapshot) vendorRegSubKeys(rootKey winreg.Key, rootName, fullSub string) []snapRegSub {
+	cacheKey := rootName + "|" + strings.ToLower(fullSub)
+	if cached, ok := s.vendorRegSubs[cacheKey]; ok {
+		return cached
+	}
+	vk, err := winreg.OpenKey(rootKey, fullSub, winreg.ENUMERATE_SUB_KEYS)
+	if err != nil {
+		s.vendorRegSubs[cacheKey] = nil
+		return nil
+	}
+	raw, rerr := vk.ReadSubKeyNames(-1)
+	_ = vk.Close()
+	if rerr != nil {
+		s.vendorRegSubs[cacheKey] = nil
+		return nil
+	}
+	out := make([]snapRegSub, 0, len(raw))
+	for _, vsub := range raw {
+		out = append(out, snapRegSub{name: vsub, nameLow: strings.ToLower(vsub)})
+	}
+	s.vendorRegSubs[cacheKey] = out
+	return out
+}
+
+// ScanLeftoversBatch 在批量卸载后的多软件残留扫描中共享单次文件系统与注册表快照，避免 N 次重复 ReadDir / ReadSubKeyNames。
+func (w *windowsBackend) ScanLeftoversBatch(ctx context.Context, targets []SoftwareEntry, remaining []SoftwareEntry) []LeftoverScanResult {
+	if len(targets) == 0 {
+		return nil
+	}
+	var snap *leftoverEnvSnapshot
+	results := make([]LeftoverScanResult, 0, len(targets))
+	for i := range targets {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		res, usedSnap := w.scanLeftoversWithSnapshot(ctx, targets[i], remaining, snap)
+		if snap == nil && usedSnap != nil {
+			snap = usedSnap
+		}
+		results = append(results, res)
+	}
+	return results
+}
+
 // ScanLeftovers 针对已卸载或孤儿软件扫描残留文件目录、AppData/Packages、开始菜单/桌面快捷方式与白名单注册表键。
 // 若目标软件当前仍正常安装（非孤儿且仍存在于注册表或 remaining 活跃列表中），严格拒绝将其自身文件标为可清理残留。
 func (w *windowsBackend) ScanLeftovers(ctx context.Context, target SoftwareEntry, remaining []SoftwareEntry) LeftoverScanResult {
+	res, _ := w.scanLeftoversWithSnapshot(ctx, target, remaining, nil)
+	return res
+}
+
+func (w *windowsBackend) scanLeftoversWithSnapshot(ctx context.Context, target SoftwareEntry, remaining []SoftwareEntry, snap *leftoverEnvSnapshot) (LeftoverScanResult, *leftoverEnvSnapshot) {
 	start := time.Now()
 	res := LeftoverScanResult{
 		AppID:     target.ID,
@@ -28,33 +266,37 @@ func (w *windowsBackend) ScanLeftovers(ctx context.Context, target SoftwareEntry
 	if IsTargetActiveInRemaining(target, remaining) {
 		res.TargetStillInstalled = true
 		res.ElapsedMs = time.Since(start).Milliseconds()
-		return res
+		return res, snap
 	}
 	registered, registrationErr := w.IsEntryStillRegistered(ctx, target)
 	if registrationErr != nil {
 		res.Error = registrationErr.Error()
-		return res
+		return res, snap
 	}
 	if registered {
 		if !target.IsOrphaned {
 			res.TargetStillInstalled = true
-			return res
+			return res, snap
 		}
 		current, err := w.currentOrphan(ctx, target)
 		if err != nil {
 			res.Error = err.Error()
-			return res
+			return res, snap
 		}
 		if current == nil {
 			res.TargetStillInstalled = true
-			return res
+			return res, snap
 		}
 		target = *current
 	} else if target.IsOrphaned && target.InstallLocation != "" {
 		if _, err := os.Stat(target.InstallLocation); !os.IsNotExist(err) {
 			res.TargetStillInstalled = true
-			return res
+			return res, snap
 		}
+	}
+
+	if snap == nil {
+		snap = captureLeftoverEnvSnapshot(ctx)
 	}
 
 	tok := ExtractAppTokens(target)
@@ -82,19 +324,9 @@ func (w *windowsBackend) ScanLeftovers(ctx context.Context, target SoftwareEntry
 		}
 	}
 
-	// 2. AppData (Local / Roaming / LocalLow)、ProgramData 与 AppX Packages
-	localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
-	roamingApp := strings.TrimSpace(os.Getenv("APPDATA"))
-	progData := strings.TrimSpace(os.Getenv("PROGRAMDATA"))
-	userProfile := strings.TrimSpace(os.Getenv("USERPROFILE"))
-	localLow := ""
-	if userProfile != "" {
-		localLow = filepath.Join(userProfile, "AppData", "LocalLow")
-	}
-
 	// 2a. AppX PackageFamilyName 数据目录
-	if tok.FamilyName != "" && localApp != "" {
-		pkgDir := filepath.Join(localApp, "Packages", target.PackageFamilyName)
+	if tok.FamilyName != "" && snap.localApp != "" {
+		pkgDir := filepath.Join(snap.localApp, "Packages", target.PackageFamilyName)
 		if !IsProtectedFilePath(pkgDir) && !conflicts.ConflictsWithPath(pkgDir) {
 			if fi, err := os.Stat(pkgDir); err == nil && fi.IsDir() {
 				sz, fcnt := quickDirStat(ctx, pkgDir)
@@ -112,138 +344,111 @@ func (w *windowsBackend) ScanLeftovers(ctx context.Context, target SoftwareEntry
 		}
 	}
 
-	// 2b. 一级容器子目录扫描（仅单层 os.ReadDir，极速且不递归全盘）
-	containers := []string{
-		localApp,
-		roamingApp,
-		localLow,
-		progData,
-		filepath.Join(localApp, "Programs"),
-	}
-	for _, root := range containers {
+	// 2b. 一级容器子目录扫描：先做廉价名称/厂商匹配，命中后再做路径拼接与 ConflictsWithPath 校验
+	for _, cont := range snap.containers {
 		if ctx.Err() != nil {
 			break
 		}
-		if root == "" {
-			continue
-		}
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			continue
-		}
-		for _, de := range entries {
-			if !de.IsDir() {
-				continue
-			}
-			full := filepath.Join(root, de.Name())
-			if IsProtectedFilePath(full) || conflicts.ConflictsWithPath(full) {
-				continue
-			}
-			if conf, reason, ok := MatchFolderConfidence(de.Name(), tok); ok {
-				sz, fcnt := quickDirStat(ctx, full)
-				res.Items = append(res.Items, LeftoverItem{
-					ID:         nextID("appd"),
-					Kind:       LeftoverDir,
-					Path:       full,
-					SizeBytes:  sz,
-					FileCount:  fcnt,
-					Confidence: conf,
-					ReasonCode: reason,
-					Selected:   conf == ConfidenceHigh,
-				})
+		for _, de := range cont.entries {
+			if conf, reason, ok := MatchFolderConfidence(de.name, tok); ok {
+				full := filepath.Join(cont.root, de.name)
+				if !IsProtectedFilePath(full) && !conflicts.ConflictsWithPath(full) {
+					sz, fcnt := quickDirStat(ctx, full)
+					res.Items = append(res.Items, LeftoverItem{
+						ID:         nextID("appd"),
+						Kind:       LeftoverDir,
+						Path:       full,
+						SizeBytes:  sz,
+						FileCount:  fcnt,
+						Confidence: conf,
+						ReasonCode: reason,
+						Selected:   conf == ConfidenceHigh,
+					})
+				}
 				continue
 			}
 			// 厂商二级子目录检查（如 AppData\Roaming\<Vendor>\<AppName>）
-			if tok.VendorNames[strings.ToLower(de.Name())] {
-				subEntries, serr := os.ReadDir(full)
-				if serr != nil {
+			if tok.VendorNames[de.nameLow] {
+				full := filepath.Join(cont.root, de.name)
+				if IsProtectedFilePath(full) || conflicts.ConflictsWithPath(full) {
 					continue
 				}
-				for _, sde := range subEntries {
-					if !sde.IsDir() {
+				for _, sde := range snap.vendorSubDirs(full) {
+					conf, reason, ok := MatchFolderConfidence(sde.name, tok)
+					if !ok {
 						continue
 					}
-					subFull := filepath.Join(full, sde.Name())
+					subFull := filepath.Join(full, sde.name)
 					if IsProtectedFilePath(subFull) || conflicts.ConflictsWithPath(subFull) {
 						continue
 					}
-					if conf, reason, ok := MatchFolderConfidence(sde.Name(), tok); ok {
-						sz, fcnt := quickDirStat(ctx, subFull)
-						res.Items = append(res.Items, LeftoverItem{
-							ID:         nextID("vend"),
-							Kind:       LeftoverDir,
-							Path:       subFull,
-							SizeBytes:  sz,
-							FileCount:  fcnt,
-							Confidence: conf,
-							ReasonCode: reason,
-							Selected:   conf == ConfidenceHigh,
-						})
-					}
+					sz, fcnt := quickDirStat(ctx, subFull)
+					res.Items = append(res.Items, LeftoverItem{
+						ID:         nextID("vend"),
+						Kind:       LeftoverDir,
+						Path:       subFull,
+						SizeBytes:  sz,
+						FileCount:  fcnt,
+						Confidence: conf,
+						ReasonCode: reason,
+						Selected:   conf == ConfidenceHigh,
+					})
 				}
 			}
 		}
 	}
 
-	// 3. 开始菜单与桌面同名快捷方式（仅高精确匹配 .lnk）
-	shortcutRoots := []string{}
-	if roamingApp != "" {
-		shortcutRoots = append(shortcutRoots, filepath.Join(roamingApp, "Microsoft", "Windows", "Start Menu", "Programs"))
-	}
-	if progData != "" {
-		shortcutRoots = append(shortcutRoots, filepath.Join(progData, "Microsoft", "Windows", "Start Menu", "Programs"))
-	}
-	if userProfile != "" {
-		shortcutRoots = append(shortcutRoots, filepath.Join(userProfile, "Desktop"))
-	}
-	if pub := strings.TrimSpace(os.Getenv("PUBLIC")); pub != "" {
-		shortcutRoots = append(shortcutRoots, filepath.Join(pub, "Desktop"))
-	}
-	for _, sroot := range shortcutRoots {
+	// 3. 开始菜单与桌面同名快捷方式（先做高置信度名称匹配再做路径保护与冲突检查）
+	for _, sc := range snap.shortcutRoots {
 		if ctx.Err() != nil {
 			break
 		}
-		entries, err := os.ReadDir(sroot)
-		if err != nil {
-			continue
-		}
-		for _, de := range entries {
-			full := filepath.Join(sroot, de.Name())
-			if IsProtectedFilePath(full) || conflicts.ConflictsWithPath(full) {
-				continue
-			}
-			nameNoExt := strings.TrimSuffix(de.Name(), filepath.Ext(de.Name()))
-			if !de.IsDir() && strings.EqualFold(filepath.Ext(de.Name()), ".lnk") {
-				if conf, _, ok := MatchFolderConfidence(nameNoExt, tok); ok && conf == ConfidenceHigh {
-					var sz int64
-					if info, ierr := de.Info(); ierr == nil {
+		for _, de := range sc.entries {
+			if de.isLnk {
+				conf, _, ok := MatchFolderConfidence(de.nameNoExt, tok)
+				if !ok || conf != ConfidenceHigh {
+					continue
+				}
+				full := filepath.Join(sc.root, de.name)
+				if IsProtectedFilePath(full) || conflicts.ConflictsWithPath(full) {
+					continue
+				}
+				var sz int64
+				if de.de != nil {
+					if info, ierr := de.de.Info(); ierr == nil {
 						sz = info.Size()
 					}
-					res.Items = append(res.Items, LeftoverItem{
-						ID:         nextID("lnk"),
-						Kind:       LeftoverShortcut,
-						Path:       full,
-						SizeBytes:  sz,
-						FileCount:  1,
-						Confidence: ConfidenceHigh,
-						ReasonCode: "shortcut_broken",
-						Selected:   true,
-					})
 				}
-			} else if de.IsDir() {
-				if conf, _, ok := MatchFolderConfidence(de.Name(), tok); ok && conf == ConfidenceHigh {
-					sz, fcnt := quickDirStat(ctx, full)
-					res.Items = append(res.Items, LeftoverItem{
-						ID:         nextID("sdir"),
-						Kind:       LeftoverDir,
-						Path:       full,
-						SizeBytes:  sz,
-						FileCount:  fcnt,
-						Confidence: ConfidenceHigh,
-						ReasonCode: "shortcut_broken",
-						Selected:   true,
-					})
+				res.Items = append(res.Items, LeftoverItem{
+					ID:         nextID("lnk"),
+					Kind:       LeftoverShortcut,
+					Path:       full,
+					SizeBytes:  sz,
+					FileCount:  1,
+					Confidence: ConfidenceHigh,
+					ReasonCode: "shortcut_broken",
+					Selected:   true,
+				})
+			} else if de.isDir {
+				conf, _, ok := MatchFolderConfidence(de.name, tok)
+				if !ok || conf != ConfidenceHigh {
+					continue
 				}
+				full := filepath.Join(sc.root, de.name)
+				if IsProtectedFilePath(full) || conflicts.ConflictsWithPath(full) {
+					continue
+				}
+				sz, fcnt := quickDirStat(ctx, full)
+				res.Items = append(res.Items, LeftoverItem{
+					ID:         nextID("sdir"),
+					Kind:       LeftoverDir,
+					Path:       full,
+					SizeBytes:  sz,
+					FileCount:  fcnt,
+					Confidence: ConfidenceHigh,
+					ReasonCode: "shortcut_broken",
+					Selected:   true,
+				})
 			}
 		}
 	}
@@ -267,103 +472,118 @@ func (w *windowsBackend) ScanLeftovers(ctx context.Context, target SoftwareEntry
 		}
 	}
 
-	regSoftwareRoots := []struct {
-		key      winreg.Key
-		rootName string
-		basePath string
-	}{
-		{winreg.CURRENT_USER, "HKCU", `Software`},
-		{winreg.LOCAL_MACHINE, "HKLM", `SOFTWARE`},
-		{winreg.LOCAL_MACHINE, "HKLM", `SOFTWARE\WOW6432Node`},
-	}
-	for _, rr := range regSoftwareRoots {
+	for _, rr := range snap.regRoots {
 		if ctx.Err() != nil {
 			break
 		}
-		k, err := winreg.OpenKey(rr.key, rr.basePath, winreg.ENUMERATE_SUB_KEYS)
-		if err != nil {
-			continue
-		}
-		subs, err := k.ReadSubKeyNames(-1)
-		_ = k.Close()
-		if err != nil {
-			continue
-		}
-		for _, sub := range subs {
-			subLow := strings.ToLower(sub)
-			fullSub := rr.basePath + `\` + sub
-			if !IsProtectedRegistryPath(rr.rootName, fullSub) && !conflicts.ExactNames[subLow] {
-				if conf, _, ok := MatchFolderConfidence(sub, tok); ok {
-					reason := "reg_software_exact"
-					if conf != ConfidenceHigh {
-						reason = "reg_software_vendor"
+		for _, sub := range rr.subs {
+			if !conflicts.ExactNames[sub.nameLow] {
+				if conf, _, ok := MatchFolderConfidence(sub.name, tok); ok {
+					fullSub := rr.basePath + `\` + sub.name
+					if !IsProtectedRegistryPath(rr.rootName, fullSub) {
+						reason := "reg_software_exact"
+						if conf != ConfidenceHigh {
+							reason = "reg_software_vendor"
+						}
+						res.Items = append(res.Items, LeftoverItem{
+							ID:           nextID("regs"),
+							Kind:         LeftoverRegistryKey,
+							Path:         expandRegRoot(rr.rootName) + `\` + fullSub,
+							RegistryRoot: rr.rootName,
+							RegistryPath: fullSub,
+							Confidence:   conf,
+							ReasonCode:   reason,
+							Selected:     conf == ConfidenceHigh,
+						})
 					}
-					res.Items = append(res.Items, LeftoverItem{
-						ID:           nextID("regs"),
-						Kind:         LeftoverRegistryKey,
-						Path:         expandRegRoot(rr.rootName) + `\` + fullSub,
-						RegistryRoot: rr.rootName,
-						RegistryPath: fullSub,
-						Confidence:   conf,
-						ReasonCode:   reason,
-						Selected:     conf == ConfidenceHigh,
-					})
 					continue
 				}
 			}
 			// 厂商二级注册表键（HKCU\Software\<Vendor>\<AppName>）
-			if tok.VendorNames[subLow] {
-				vk, verr := winreg.OpenKey(rr.key, fullSub, winreg.ENUMERATE_SUB_KEYS)
-				if verr != nil {
-					continue
-				}
-				vsubs, verr := vk.ReadSubKeyNames(-1)
-				_ = vk.Close()
-				if verr != nil {
-					continue
-				}
-				for _, vsub := range vsubs {
-					vsubLow := strings.ToLower(vsub)
-					vFull := fullSub + `\` + vsub
-					if IsProtectedRegistryPath(rr.rootName, vFull) || conflicts.ExactNames[vsubLow] {
+			if tok.VendorNames[sub.nameLow] {
+				fullSub := rr.basePath + `\` + sub.name
+				for _, vsub := range snap.vendorRegSubKeys(rr.key, rr.rootName, fullSub) {
+					if conflicts.ExactNames[vsub.nameLow] {
 						continue
 					}
-					if conf, _, ok := MatchFolderConfidence(vsub, tok); ok {
-						res.Items = append(res.Items, LeftoverItem{
-							ID:           nextID("regv"),
-							Kind:         LeftoverRegistryKey,
-							Path:         expandRegRoot(rr.rootName) + `\` + vFull,
-							RegistryRoot: rr.rootName,
-							RegistryPath: vFull,
-							Confidence:   conf,
-							ReasonCode:   "reg_software_vendor",
-							Selected:     conf == ConfidenceHigh,
-						})
+					conf, _, ok := MatchFolderConfidence(vsub.name, tok)
+					if !ok {
+						continue
 					}
+					vFull := fullSub + `\` + vsub.name
+					if IsProtectedRegistryPath(rr.rootName, vFull) {
+						continue
+					}
+					res.Items = append(res.Items, LeftoverItem{
+						ID:           nextID("regv"),
+						Kind:         LeftoverRegistryKey,
+						Path:         expandRegRoot(rr.rootName) + `\` + vFull,
+						RegistryRoot: rr.rootName,
+						RegistryPath: vFull,
+						Confidence:   conf,
+						ReasonCode:   "reg_software_vendor",
+						Selected:     conf == ConfidenceHigh,
+					})
 				}
 			}
 		}
 	}
 
 	res.ElapsedMs = time.Since(start).Milliseconds()
+	ownerCopy := target
 	for i := range res.Items {
-		res.Items[i].Owner = &target
+		res.Items[i].Owner = &ownerCopy
 	}
-	return FinalizeLeftoverScan(res)
+	return FinalizeLeftoverScan(res), snap
 }
 
+// currentOrphan 直接按目标注册表单键探测当前是否仍为合法孤儿条目，避免全量重扫数百条 Uninstall 键。
 func (w *windowsBackend) currentOrphan(ctx context.Context, target SoftwareEntry) (*SoftwareEntry, error) {
-	entries, err := w.ScanWin32Registry(ctx)
-	if err != nil {
-		return nil, err
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	for _, entry := range entries {
-		if strings.EqualFold(entry.FullRegistryPath(), target.FullRegistryPath()) && entry.FullRegistryPath() != "" {
-			if entry.IsOrphaned && !entry.IsProtected {
-				return &entry, nil
-			}
-			return nil, nil
+	rootKey, ok := parseRegistryRoot(target.RegistryRoot)
+	if !ok || strings.TrimSpace(target.RegistryKeyPath) == "" {
+		return nil, nil
+	}
+	keyPath := strings.Trim(strings.TrimSpace(target.RegistryKeyPath), `\`)
+	sub := strings.TrimSpace(target.RegistrySubKey)
+	if sub == "" {
+		if idx := strings.LastIndexByte(keyPath, '\\'); idx >= 0 && idx+1 < len(keyPath) {
+			sub = keyPath[idx+1:]
+		} else {
+			sub = keyPath
 		}
+	}
+	matchedRoot := win32UninstallRoot{
+		rootKey:  rootKey,
+		rootName: strings.ToUpper(strings.TrimSpace(target.RegistryRoot)),
+		source:   target.Source,
+		arch:     target.Arch,
+		scope:    target.Scope,
+	}
+	keyLow := strings.ToLower(keyPath)
+	for _, r := range win32UninstallRoots {
+		if r.rootKey == rootKey && strings.HasPrefix(keyLow, strings.ToLower(r.regPath)+`\`) {
+			matchedRoot = r
+			break
+		}
+	}
+	if matchedRoot.source == "" {
+		if rootKey == winreg.CURRENT_USER {
+			matchedRoot.source, matchedRoot.arch, matchedRoot.scope = SourceWin32User, "x64", "user"
+		} else if strings.Contains(keyLow, `\wow6432node\`) {
+			matchedRoot.source, matchedRoot.arch, matchedRoot.scope = SourceWin32X86, "x86", "machine"
+		} else {
+			matchedRoot.source, matchedRoot.arch, matchedRoot.scope = SourceWin32X64, "x64", "machine"
+		}
+	}
+	entry, exists := readWin32UninstallEntry(matchedRoot, keyPath, sub)
+	if !exists {
+		return nil, nil
+	}
+	if entry.IsOrphaned && !entry.IsProtected {
+		return &entry, nil
 	}
 	return nil, nil
 }

@@ -33,7 +33,7 @@ func probeLocalAgentVersions(ctx context.Context, agents []DiscoveredAgent) map[
 	sem := make(chan struct{}, 6)
 
 	for _, ag := range agents {
-		if !ag.HasCLI || editorLauncherOnlyAgents[strings.ToLower(strings.TrimSpace(ag.Spec.ID))] {
+		if isDesktopOrIDECategory(ag.Spec.Category) || !ag.HasCLI {
 			if strings.TrimSpace(ag.AppVersion) != "" {
 				mu.Lock()
 				out[ag.Key] = localAgentVersionProbe{
@@ -63,30 +63,42 @@ func probeLocalAgentVersions(ctx context.Context, agents []DiscoveredAgent) map[
 			if exe == "" {
 				return
 			}
-			cctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-			defer cancel()
-			cmd := exec.CommandContext(cctx, exe, "--version")
-			cmd.Stdin = nil
-			var buf bytes.Buffer
-			cmd.Stdout = &buf
-			cmd.Stderr = &buf
-			runErr := cmd.Run()
-			raw := strings.TrimSpace(buf.String())
-			ver := ExtractAgentSemVer(raw)
-			first := firstNonEmptyLine(raw)
-			errMsg := ""
-			if runErr != nil {
-				ver = ""
-				errMsg = runErr.Error()
-			} else if ver == "" {
-				errMsg = "version output empty"
-			}
-			{
+			ch := DetectInstallChannel(agentCopy)
+			if ver, rawVer, cacheKey, cacheable, hit := lookupLocalCLIVersionCache(exe); hit {
+				mu.Lock()
+				out[agentCopy.Key] = localAgentVersionProbe{
+					Version:        ver,
+					RawVersion:     rawVer,
+					InstallChannel: ch,
+				}
+				mu.Unlock()
+				return
+			} else {
+				cctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+				defer cancel()
+				cmd := exec.CommandContext(cctx, exe, "--version")
+				cmd.Stdin = nil
+				var buf bytes.Buffer
+				cmd.Stdout = &buf
+				cmd.Stderr = &buf
+				runErr := cmd.Run()
+				raw := strings.TrimSpace(buf.String())
+				ver = ExtractAgentSemVer(raw)
+				first := firstNonEmptyLine(raw)
+				errMsg := ""
+				if runErr != nil {
+					ver = ""
+					errMsg = runErr.Error()
+				} else if ver == "" {
+					errMsg = "version output empty"
+				} else if cacheable {
+					storeLocalCLIVersionCache(cacheKey, ver, first)
+				}
 				mu.Lock()
 				out[agentCopy.Key] = localAgentVersionProbe{
 					Version:        ver,
 					RawVersion:     first,
-					InstallChannel: DetectInstallChannel(agentCopy),
+					InstallChannel: ch,
 					Error:          errMsg,
 				}
 				mu.Unlock()

@@ -163,7 +163,7 @@ func TestFix14KiroCLILogicalSnapshotAndRollback(t *testing.T) {
 	}
 	cfg := filepath.Join(home, "settings.json")
 	fix14Write(t, cfg, `{}`)
-	ag := DiscoveredAgent{Spec: AgentSpec{ID: "kiro"}, Env: envscan.Environment{ID: "windows", Kind: envscan.KindWindows, HomeDir: home}, Files: []DiscoveredFile{{Spec: ConfigFileSpec{Role: "settings", RelPath: "settings.json", Editable: true, Primary: true, Format: formats.FormatJSON}, AbsPath: cfg, Format: formats.FormatJSON}}}
+	ag := DiscoveredAgent{Spec: AgentSpec{ID: "kiro_cli"}, Env: envscan.Environment{ID: "windows", Kind: envscan.KindWindows, HomeDir: home}, Files: []DiscoveredFile{{Spec: ConfigFileSpec{Role: "settings", RelPath: "settings.json", Editable: true, Primary: true, Format: formats.FormatJSON}, AbsPath: cfg, Format: formats.FormatJSON}}}
 	prof, err := CaptureCurrentConfigProfile(filepath.Join(root, "data"), ag, "A", "")
 	if err != nil {
 		t.Fatal(err)

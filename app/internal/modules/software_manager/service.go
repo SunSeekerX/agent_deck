@@ -22,6 +22,11 @@ type Backend interface {
 	OpenExternalURL(rawURL string) error
 }
 
+// BatchLeftoverScanner 为支持跨多个软件共享单次文件系统与注册表快照的批量残留扫描可选扩展接口。
+type BatchLeftoverScanner interface {
+	ScanLeftoversBatch(ctx context.Context, targets []SoftwareEntry, remaining []SoftwareEntry) []LeftoverScanResult
+}
+
 // Service 提供软件全生命周期管理的高层纯逻辑服务（零 UI 依赖）。
 type Service struct {
 	backend     Backend
@@ -97,6 +102,24 @@ func (s *Service) Uninstall(ctx context.Context, entry SoftwareEntry, mode Unins
 // ScanLeftovers 针对指定软件执行文件系统、快捷方式与注册表深度残留扫描。
 func (s *Service) ScanLeftovers(ctx context.Context, target SoftwareEntry, remaining []SoftwareEntry) LeftoverScanResult {
 	return s.backend.ScanLeftovers(ctx, target, remaining)
+}
+
+// ScanLeftoversBatch 针对多个软件批量扫描残留，后端支持时共享单次文件系统与注册表快照以避免重复 I/O。
+func (s *Service) ScanLeftoversBatch(ctx context.Context, targets []SoftwareEntry, remaining []SoftwareEntry) []LeftoverScanResult {
+	if len(targets) == 0 {
+		return nil
+	}
+	if bs, ok := s.backend.(BatchLeftoverScanner); ok {
+		return bs.ScanLeftoversBatch(ctx, targets, remaining)
+	}
+	results := make([]LeftoverScanResult, 0, len(targets))
+	for _, t := range targets {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		results = append(results, s.backend.ScanLeftovers(ctx, t, remaining))
+	}
+	return results
 }
 
 // CleanLeftovers 安全清理用户勾选的残留条目（文件移入回收站、注册表删除前先留档 .reg 快照）。

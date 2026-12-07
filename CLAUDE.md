@@ -50,6 +50,8 @@ agent_deck/
 │       │   ├── secret_vault/   # Windows DPAPI / AES-256-GCM 凭据加密底座
 │       │   ├── syspower/       # 智能防休眠与开机自启
 │       │   ├── uistore/        # 泛型 SerialSaveQueue / OverlayStack / EventBus / LatestRunner / Memo
+│       │   ├── winelev/        # 受限白名单 UAC 提权 Named Pipe 调度与原生系统还原点 (srclient.dll)
+│       │   ├── winfs/          # 回收站查询/清空、策略预检、COM IFileOperation 与零 TOCTOU 句柄安全删
 │       │   └── winicon/        # Windows .exe/.ico/AppX Logo PNG 零 CGO 图标提取与有界并发缓存
 │       ├── core/               # L1 平台微内核（契约、底座与设计系统，零具体业务）
 │       │   ├── buildinfo/      # 构建与依赖清单元数据
@@ -65,9 +67,12 @@ agent_deck/
 │       │   ├── protocols/      # 协议轴：ir(Canonical IR + Codec Registry + Fast-Path) + anthropic / openai_responses / openai_chat / grok_responses / gemini / kiro
 │       │   ├── agents/         # Agent 轴：contract(能力接口+注册表) + 8 大主力子包(claude/codex/grok_build/gemini/kiro/cursor/opencode/antigravity) + declarative
 │       │   ├── git/            # Git / Worktree 隔离操作驱动
+│       │   ├── hwids/          # 离线压缩 pci.ids / usb.ids / pnp.ids 懒加载硬件厂商与官方门户识别
 │       │   ├── ssh/            # SSH 连接池、隧道、主机库、加密保险库与远端巡检驱动
 │       │   ├── sysnet/         # 端口占用、进程监控、Hosts 与系统代理驱动
-│       │   └── terminal/       # 内置终端共享引擎（kit 配置/分屏树/工作区 + emu ConPTY/SSH/ZMODEM）
+│       │   ├── terminal/       # 内置终端共享引擎（kit 配置/分屏树/工作区 + emu ConPTY/SSH/ZMODEM）
+│       │   ├── winclean/       # 零注册表垃圾清理、冷构建产物扫描、Winapp2 净化、COM VolumeCaches 与孤儿 MSI 隔离驱动
+│       │   └── windrv/         # drvstore/cfgmgr32 驱动枚举、WUA/Catalog 官方更新、Authenticode 验签与 SHA-256 备份驱动
 │       ├── modules/            # L3 垂直业务积木（1 功能 = 1 域：根包纯逻辑零 UI 依赖，ui/ 子包暴露 host.Feature）
 │       │   ├── accounts/       # OAuth 多账号保险库
 │       │   ├── agents/         # Agent 配置管理、快捷方案切换与官方更新
@@ -76,8 +81,10 @@ agent_deck/
 │       │   ├── code_workspace/ # 代码工作台、.deck_ws.json 与无限画布
 │       │   ├── cost_ledger/    # AI 费用、缓存与 5h/7d 配额账本
 │       │   ├── disk_lens/      # NTFS $MFT + WSL 原生空间分析与文件管理
+│       │   ├── driver_manager/ # Windows 纯官方渠道驱动巡检、DriverStore 清理、校验备份与诊断
 │       │   ├── env_manager/    # 多版本管理器、环境变量、缓存、项目绑定与工具商店
 │       │   ├── gateway/        # 本地协议路由/聚合网关（独立 gateway 存储，零耦合 sessions）
+│       │   ├── junk_cleaner/   # 分级透明零注册表垃圾清理、开发冷构建产物与重型系统维护
 │       │   ├── mcp_server/     # 内置本地只读 MCP Server
 │       │   ├── mcp_sync/       # MCP / Rules / Skills / Hooks 安全同步中心
 │       │   ├── network/        # 分层网络诊断、多线程测速与系统网络工具
@@ -145,6 +152,21 @@ agent_deck/
 
 - 共享目录重置仅删除已确认属于 AgentDeck 的数据，不确定项保留并在确认界面列明。
 - 更换上游且未明确提供新密钥或选择 OAuth 时，不自动复用旧凭据；仅修改模型或其他元数据保留原认证来源。
+
+## 极致性能量化红线（高频反模式防复发守卫）
+
+以下规则由全仓多 Agent 性能审计与 Windows 实机基准沉淀，所有新代码与重构必须严格遵守：
+
+- **UI 帧预算（`<1ms` 视图构建、零同步 I/O、零全量深拷）**：`View()`/`Render()` 严禁读盘/注册表/SQLite/DPAPI/`exec.LookPath`/编译正则、严禁每帧深拷贝大切片（`Catalog`/`AllSessions`/`Environments`/`EditBuf.String`）或急切求值 `pick(..., i18n.Tf(...))`；所有列表派生、计数与脏态判定走单调版本号 + `uistore.Memo`（命中 O(1) 零分配）；`>60` 行滚动区强制虚拟化；流式文本走 `strings.Builder` + `≥33ms` 合并刷帧 + 增量块渲染；拖拽落盘走 `≥300ms` 延迟快照防抖；终端雷达禁周期全量导 `term.Text()`（复用有界 `OutputPreview`）。
+- **静态空闲零唤醒（0 FPS / 0 Hz）**：禁用固定短间隔轮询（如 25ms `WaitForSingleObject`、无条件 1Hz `win.Update()`、空队列常驻 `time.Ticker`）；阻塞 I/O 走事件驱动，模块按需实现 `host.TickNeedChecker`，隐藏至托盘时后台维护走 `mygo.RunOnMain` 不触发 GPU 重绘。
+- **零无谓子进程 & WSL 9P 节流**：纯 Win32/注册表/本地元数据可完成的探测（启动项/Defender/AppX/`GetExtendedTcpTable`/`nvml.dll`/`DnsFlushResolverCache`/包清单/`.cmd`→`package.json`）严禁冷启 `powershell`/`reg`/`netstat`/`ipconfig`/`nvidia-smi`/`cmd`；必要子进程批量合并 + `singleflight` 防惊群；`\\wsl.localhost` 9P 优先单次 `os.ReadDir` 或 WSL 侧单进程批处理。
+- **DPAPI 与锁边界**：`CryptUnprotectData` 严禁出现在渲染帧、列表刷新、网关每请求热路径或去重循环中；高频只读凭据在业务层用 `atomic.Pointer` 缓存并在写删切时失效（严禁在 L0 `secret_vault` 缓存明文绕过 `VaultLockManager` 锁屏清零）。
+- **存储、协议与 SFTP 零放大**：
+  - DuckDB 禁循环逐行 `INSERT`/`ON CONFLICT`（须 Go 内存预聚合 + 显式列名多行 SQL 批量写，保 `SetMaxOpenConns(1)`；0 Parquet 直查热表免 `QUALIFY`）；
+  - SQLite 前缀查询禁 `LIKE 'prefix:%'`（改 `>= 'prefix:' AND < 'prefix;'` 走 B-Tree 索引），禁 N+1 与干净镜像启动重建，FTS5 CJK 禁加 `*` 且锁外零分配预计算向量/词元；
+  - 日志脱敏/SSE 用量先逐正则关键词门控；网关同协议无变更零拷贝透传原字节（保 Prompt Cache 键序且严守 `thought_signature`/ID 校验），跨协议解码单趟 `map[string]json.RawMessage`，无关配置变更禁 `CloseIdleConnections()`，传输层死主机按 `Host` 短路；
+  - SFTP 统一收口 `L2 internal/drivers/sftp`（并发流水线 + 锁外探活 + 远端哈希续传）。
+- **启动/资源/构建与 3D 官网**：包 `init()` 零重计算（`i18n` 按语种 `sync.Once` 懒加载且 `errcode` 仅查已加载语种；图标/字体按需解码，内置小图标 `≤128×128`）；`SharedReadOnly` 子进程跳过 64 MB 字节缓存；重型 CGO 驱动（`duckdbdriver`）独立按需注册、Dev/Test 动态链接 + `t.Parallel()` + `Benchmark*` 回归守卫；官网 3D 零 React 30Hz 重渲染、禁 `transmission` 双通渲染、缓存双套 `PMREM`、离屏真停 rAF、动态懒加载 3D 与 16 语 JSON、显式拆分 `react-dom/client`、子集 WOFF2。
 
 ## UI 全局数据流与状态治理约定（`internal/uistore`）
 

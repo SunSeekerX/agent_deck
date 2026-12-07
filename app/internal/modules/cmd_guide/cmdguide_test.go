@@ -206,3 +206,60 @@ func TestOfficialCatalogAndMatrixAccuracy(t *testing.T) {
 		t.Fatalf("grokbuild headless_pipe = %q, want grok -p", got)
 	}
 }
+
+func TestFuzzyFilterCommandsMatrixSnippetsAndPlaybooks(t *testing.T) {
+	// 1. Subsequence fuzzy match ranks exact/tight matches first (e.g. "gtst" -> "git status").
+	custom := []CommandEntry{
+		{ID: "other", AgentID: "claude", Command: "go test ./...", Kind: KindShell, Category: CatDaily, Rank: 90, Hot: true, DescKey: "d1"},
+		{ID: "git_status", AgentID: "claude", Command: "git status", Kind: KindShell, Category: CatDaily, Rank: 50, DescKey: "d2"},
+		{ID: "claude_resume", AgentID: "claude", Command: "claude --resume", Kind: KindCLI, Category: CatSession, Rank: 80, DescKey: "d3", Keywords: []string{"previous", "resume"}},
+	}
+	gtstHits := FilterCommands(custom, false, "", "", "gtst", nil)
+	if len(gtstHits) == 0 || gtstHits[0].ID != "git_status" {
+		t.Fatalf("expected 'gtst' to rank 'git status' first, got %+v", gtstHits)
+	}
+
+	// 2. Fuzzy match on built-in Claude guide: "cpr" hits claude -p "{{prompt}}" and "clres" hits claude -r.
+	claude, ok := FindGuide("claude")
+	if !ok {
+		t.Fatal("missing claude guide")
+	}
+	cprHits := FilterCommands(claude.Commands, false, "", "", "cpr", nil)
+	foundPrint := false
+	for _, h := range cprHits {
+		if h.ID == "cc_cli_print" {
+			foundPrint = true
+			break
+		}
+	}
+	if !foundPrint {
+		t.Fatalf("expected 'cpr' to fuzzy-match cc_cli_print, got %d hits", len(cprHits))
+	}
+
+	// 3. Matrix fuzzy match orders tight command matches at the top.
+	mxHits := FilterMatrix(Matrix(), false, "", "cldr", nil)
+	if len(mxHits) == 0 {
+		t.Fatal("expected 'cldr' to fuzzy-match matrix rows")
+	}
+
+	// 4. Snippets fuzzy match ranks "git status" ahead of looser matches.
+	snips := []Snippet{
+		{ID: "s1", Title: "General Task List", Content: "echo task", Group: "dev"},
+		{ID: "s2", Title: "Git Status Check", Content: "git status", Group: "git"},
+		{ID: "s3", Title: "Resume Claude", Content: "claude --resume", Group: "agent"},
+	}
+	snHits := FilterSnippets(snips, "all", "gtst")
+	if len(snHits) == 0 || snHits[0].ID != "s2" {
+		t.Fatalf("expected FilterSnippets('gtst') to rank git status first, got %+v", snHits)
+	}
+	clHits := FilterSnippets(snips, "all", "clres")
+	if len(clHits) == 0 || clHits[0].ID != "s3" {
+		t.Fatalf("expected FilterSnippets('clres') to rank claude --resume first, got %+v", clHits)
+	}
+
+	// 5. Playbooks fuzzy match works against step commands.
+	pbHits := FilterPlaybooks(Playbooks(), "cxdr", nil)
+	if len(pbHits) == 0 {
+		t.Fatal("expected FilterPlaybooks('cxdr') to match codex doctor playbook")
+	}
+}

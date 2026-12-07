@@ -9,7 +9,6 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/uistore"
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/ui"
 )
 
 // TerminalPort 定义跨模块发起终端会话或命令执行的窄服务端口
@@ -88,7 +87,7 @@ type HostContext interface {
 	Query() string
 	SetQuery(q string)
 	Window() *mygo.Window
-	Overlays() *uistore.OverlayStack[*ui.Context, uikit.Palette]
+	Overlays() *uistore.OverlayStack[uikit.Palette]
 	Events() *uistore.EventBus
 	Services() *ServiceStore
 	SaveQueues() *SaveCoordinator

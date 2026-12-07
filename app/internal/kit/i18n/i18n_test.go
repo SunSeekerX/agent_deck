@@ -154,8 +154,13 @@ func TestFormatErrorPreservesJoinedAndWrappedErrors(t *testing.T) {
 	}
 
 	SetActive("de")
+	loadedBefore := len(loadedBundlesSnapshot())
 	if got := FormatError(wrapped); got != "apply mirror: "+BundleFor("de").T("t_err_envmgr_mirror_empty") {
 		t.Fatalf("wrapped error did not relocalize after SetActive(de): got %q", got)
+	}
+	if loadedAfter := len(loadedBundlesSnapshot()); loadedAfter != loadedBefore {
+		t.Fatalf("FormatError unexpectedly loaded %d extra locale catalogs (before=%d after=%d)",
+			loadedAfter-loadedBefore, loadedBefore, loadedAfter)
 	}
 }
 
@@ -463,6 +468,80 @@ func TestCatalogIntegrityAll16Locales(t *testing.T) {
 		// 校验各语言字体栈非空
 		if DefaultFontStack(tag) == "" || SystemFontStack(tag) == "" {
 			t.Errorf("[%s] font stack must not be empty", tag)
+		}
+		if b.Info() != InfoFor(tag) {
+			t.Errorf("[%s] Bundle.Info()=%+v, want %+v", tag, b.Info(), InfoFor(tag))
+		}
+	}
+}
+
+func TestParseFlatJSONCatalogParityAndEscapes(t *testing.T) {
+	raw := []byte(`{
+		"@@locale": "en",
+		"t_plain": "hello world",
+		"t_escapes": "quote=\" slash=\\ fwd=\/ bs=\b ff=\f nl=\n cr=\r tab=\t",
+		"t_unicode": "\u4e2d\u6587 \uD83D\uDE80 \uD83D\u0041 \uDC00"
+	}`)
+	got, err := parseFlatJSONCatalog(raw)
+	if err != nil {
+		t.Fatalf("parseFlatJSONCatalog failed: %v", err)
+	}
+	var std map[string]string
+	if err := json.Unmarshal(raw, &std); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	delete(std, "@@locale")
+	if len(got) != len(std) {
+		t.Fatalf("key count mismatch: got=%d want=%d", len(got), len(std))
+	}
+	for k, want := range std {
+		if got[k] != want {
+			t.Errorf("key %q: got %q, want %q", k, got[k], want)
+		}
+	}
+
+	// Duplicate keys and malformed JSON must be rejected.
+	for _, bad := range []string{
+		`{"t_a":"1","t_a":"2"}`,
+		`{"t_a":"1",}`,
+		`{"t_a":123}`,
+		`{"t_a":"unterminated`,
+		`{"t_a":"bad\xescape"}`,
+		`{"t_a":"raw
+newline"}`,
+	} {
+		if _, err := parseFlatJSONCatalog([]byte(bad)); err == nil {
+			t.Errorf("expected parseFlatJSONCatalog to reject %q", bad)
+		}
+	}
+
+	// Verify byte-for-byte parity with encoding/json on all 16 embedded catalogs.
+	for _, info := range SupportedLocales {
+		p := "catalogs/" + info.Tag + ".json"
+		data, err := catalogFS.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		fastMap, err := parseFlatJSONCatalog(data)
+		if err != nil {
+			t.Fatalf("parseFlatJSONCatalog(%s): %v", p, err)
+		}
+		var stdMap map[string]string
+		if err := json.Unmarshal(data, &stdMap); err != nil {
+			t.Fatalf("json.Unmarshal(%s): %v", p, err)
+		}
+		for k := range stdMap {
+			if strings.HasPrefix(k, "@") {
+				delete(stdMap, k)
+			}
+		}
+		if len(fastMap) != len(stdMap) {
+			t.Fatalf("[%s] len=%d want %d", info.Tag, len(fastMap), len(stdMap))
+		}
+		for k, want := range stdMap {
+			if fastMap[k] != want {
+				t.Fatalf("[%s] key %q mismatch: got %q want %q", info.Tag, k, fastMap[k], want)
+			}
 		}
 	}
 }

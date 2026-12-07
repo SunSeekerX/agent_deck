@@ -6,6 +6,8 @@ import (
 	"agent_deck/internal/kit/i18n"
 )
 
+const ZCodeCLIQuickstartURL = "https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/usage/01-quickstart.md"
+
 type agentExtraMeta struct {
 	DocsURL string
 	Install *InstallSpec
@@ -34,18 +36,26 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 					},
 				},
 				{
-					ID:          "winget",
-					Label:       "WinGet 原生安装 (Windows)",
-					Platform:    "windows",
-					Command:     "winget install OpenAI.Codex",
-					UpgradeCmd:  "winget upgrade OpenAI.Codex",
-					VerifyCmd:   "codex --version",
-					Notes:       "无需 Node.js，直接拉取官方原生可执行文件；安装后请重开终端刷新 PATH",
+					ID:         "winget",
+					Label:      "WinGet 原生安装 (Windows)",
+					Platform:   "windows",
+					Command:    "winget install OpenAI.Codex",
+					UpgradeCmd: "winget upgrade OpenAI.Codex",
+					VerifyCmd:  "codex --version",
+					Notes:      "无需 Node.js，直接拉取官方原生可执行文件；安装后请重开终端刷新 PATH",
 					Requires: []ToolRequirement{
 						{ToolID: "winget", Label: "WinGet (Windows 包管理器)", Platforms: "windows", Reason: "通过 Windows 官方源安装 OpenAI.Codex"},
 						{ToolID: "git", Label: "Git", Optional: true, Reason: "推荐安装以支持仓库级上下文与补丁回退"},
 					},
 				},
+			},
+		},
+	},
+	"codex_desktop": {
+		DocsURL: "https://developers.openai.com/codex/app",
+		Install: &InstallSpec{
+			Summary: "从 Microsoft Store 或 WinGet 安装 OpenAI 官方 Codex Desktop 客户端（与 Codex CLI 共享 ~/.codex 配置）",
+			Methods: []InstallMethod{
 				{
 					ID:          "desktop_store",
 					Label:       "Codex Desktop 桌面版 (Microsoft Store)",
@@ -53,6 +63,7 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 					Command:     "winget install 9PLM9XGG6VKS --source msstore --accept-package-agreements --accept-source-agreements",
 					UpgradeCmd:  "winget upgrade 9PLM9XGG6VKS --source msstore",
 					DownloadURL: "ms-windows-store://pdp/?ProductId=9PLM9XGG6VKS",
+					Recommended: true,
 					Notes:       "OpenAI 官方桌面端，与 Codex CLI 共用 ~/.codex/config.toml 和 ~/.codex/auth.json",
 					Requires: []ToolRequirement{
 						{ToolID: "winget", Label: "WinGet (Windows 包管理器)", Optional: true, Platforms: "windows", Reason: "可通过微软商店源静默安装，也可直接点击商店链接安装"},
@@ -81,13 +92,13 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 					},
 				},
 				{
-					ID:          "winget",
-					Label:       "WinGet 安装 (Windows)",
-					Platform:    "windows",
-					Command:     "winget install Anthropic.ClaudeCode",
-					UpgradeCmd:  "winget upgrade Anthropic.ClaudeCode",
-					VerifyCmd:   "claude --version",
-					Notes:       "通过 WinGet 维护，升级需手动执行 winget upgrade",
+					ID:         "winget",
+					Label:      "WinGet 安装 (Windows)",
+					Platform:   "windows",
+					Command:    "winget install Anthropic.ClaudeCode",
+					UpgradeCmd: "winget upgrade Anthropic.ClaudeCode",
+					VerifyCmd:  "claude --version",
+					Notes:      "通过 WinGet 维护，升级需手动执行 winget upgrade",
 					Requires: []ToolRequirement{
 						{ToolID: "winget", Label: "WinGet (Windows 包管理器)", Platforms: "windows", Reason: "拉取官方 Anthropic.ClaudeCode 安装包"},
 						{ToolID: "git_bash", Label: "Git for Windows (Git Bash)", Platforms: "windows", Reason: "Claude Code 工具命令执行依赖"},
@@ -245,6 +256,21 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 			},
 		},
 	},
+	"opencode_desktop": {
+		DocsURL: "https://opencode.ai/docs",
+		Install: &InstallSpec{
+			Summary: "从 OpenCode 官网或 GitHub Releases 下载官方桌面客户端（与 OpenCode CLI 共享 opencode.json[c]）",
+			Methods: []InstallMethod{
+				{
+					ID:          "download",
+					Label:       "官网下载 OpenCode Desktop (推荐)",
+					Platform:    "all",
+					DownloadURL: "https://opencode.ai/download",
+					Recommended: true,
+				},
+			},
+		},
+	},
 	"copilot": {
 		DocsURL: "https://docs.github.com/en/copilot/how-tos/copilot-cli",
 		Install: &InstallSpec{
@@ -300,12 +326,12 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 					},
 				},
 				{
-					ID:         "ps1",
-					Label:      "PowerShell 官方脚本 (Windows)",
-					Platform:   "windows",
-					Command:    "powershell -ExecutionPolicy ByPass -c \"irm https://aider.chat/install.ps1 | iex\"",
-					VerifyCmd:  "aider --version",
-					Notes:      "官方一键脚本，缺失 uv 时自动引导安装",
+					ID:        "ps1",
+					Label:     "PowerShell 官方脚本 (Windows)",
+					Platform:  "windows",
+					Command:   "powershell -ExecutionPolicy ByPass -c \"irm https://aider.chat/install.ps1 | iex\"",
+					VerifyCmd: "aider --version",
+					Notes:     "官方一键脚本，缺失 uv 时自动引导安装",
 					Requires: []ToolRequirement{
 						{ToolID: "git", Label: "Git", Optional: true, Reason: "仓库自动提交推荐"},
 					},
@@ -415,10 +441,10 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 					},
 				},
 				{
-					ID:       "sh",
-					Label:    "Shell 安装脚本 (WSL / Linux)",
-					Platform: "unix",
-					Command:  "curl -fsSL https://pi.dev/install.sh | sh",
+					ID:        "sh",
+					Label:     "Shell 安装脚本 (WSL / Linux)",
+					Platform:  "unix",
+					Command:   "curl -fsSL https://pi.dev/install.sh | sh",
 					VerifyCmd: "pi --version",
 					Requires: []ToolRequirement{
 						{ToolID: "curl", Label: "curl", Reason: "拉取官方安装脚本"},
@@ -483,7 +509,7 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 	"goose": {
 		DocsURL: "https://block.github.io/goose/docs/getting-started/installation",
 		Install: &InstallSpec{
-			Summary: "WSL/Linux 支持官方 Shell 脚本安装，Windows 可通过官网下载桌面版或在 WSL 内安装 CLI",
+			Summary: "WSL/Linux 支持官方 Shell 脚本安装 goose CLI，Windows 可从 GitHub Releases 获取 CLI 二进制",
 			Methods: []InstallMethod{
 				{
 					ID:          "sh",
@@ -498,11 +524,25 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 				},
 				{
 					ID:          "download",
-					Label:       "官网下载 Windows 客户端 / Releases",
+					Label:       "GitHub Releases 下载 CLI",
 					Platform:    "windows",
 					DownloadURL: "https://github.com/aaif-goose/goose/releases",
 					Recommended: true,
-					Notes:       "Windows 可直接下载 Goose 桌面客户端，或在 WSL 环境下使用 Shell 脚本安装 CLI",
+				},
+			},
+		},
+	},
+	"goose_desktop": {
+		DocsURL: "https://block.github.io/goose/docs/getting-started/installation",
+		Install: &InstallSpec{
+			Summary: "从 GitHub Releases 下载 Goose Desktop 官方桌面安装包（与 Goose CLI 共享 config.yaml）",
+			Methods: []InstallMethod{
+				{
+					ID:          "download",
+					Label:       "官网下载 Goose Desktop (推荐)",
+					Platform:    "all",
+					DownloadURL: "https://github.com/aaif-goose/goose/releases",
+					Recommended: true,
 				},
 			},
 		},
@@ -510,15 +550,45 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 	"kiro": {
 		DocsURL: "https://kiro.dev/docs",
 		Install: &InstallSpec{
-			Summary: "从 Kiro 官网下载桌面 IDE 安装包，CLI 可按官方文档配置 kiro-cli",
+			Summary: "从 Kiro 官网下载桌面 IDE 安装包（与 Kiro CLI 独立版本追踪）",
 			Methods: []InstallMethod{
 				{
 					ID:          "download",
 					Label:       "官网下载 Kiro IDE (推荐)",
 					Platform:    "all",
-					DownloadURL: "https://kiro.dev",
+					DownloadURL: "https://kiro.dev/downloads/",
 					Recommended: true,
-					Notes:       "支持 Windows / macOS / Linux，安装后自动启用 ~/.kiro 配置与 MCP 热加载",
+					Notes:       "支持 Windows / macOS / Linux，安装后自动启用 Kiro IDE 设置与 MCP 热加载",
+				},
+			},
+		},
+	},
+	"kiro_cli": {
+		DocsURL: "https://kiro.dev/docs/cli/",
+		Install: &InstallSpec{
+			Summary: "支持通过官方 Shell / PowerShell 安装器安装 kiro-cli，内置 kiro-cli update 自更新",
+			Methods: []InstallMethod{
+				{
+					ID:          "sh",
+					Label:       "Shell 官方脚本 (WSL / Linux / macOS)",
+					Platform:    "unix",
+					Command:     "curl -fsSL https://cli.kiro.dev/install | bash",
+					UpgradeCmd:  "kiro-cli update",
+					VerifyCmd:   "kiro-cli --version",
+					Recommended: true,
+					Requires: []ToolRequirement{
+						{ToolID: "curl", Label: "curl", Reason: "下载官方 kiro-cli 安装脚本"},
+					},
+				},
+				{
+					ID:          "download",
+					Label:       "官网下载 Kiro CLI (Windows)",
+					Platform:    "windows",
+					UpgradeCmd:  "kiro-cli update",
+					VerifyCmd:   "kiro-cli --version",
+					DownloadURL: "https://kiro.dev/cli/",
+					Recommended: true,
+					Notes:       "Windows 安装后默认位于 %LOCALAPPDATA%\\Kiro-Cli\\kiro-cli.exe，支持 kiro-cli update 原地自更新",
 				},
 			},
 		},
@@ -526,7 +596,7 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 	"cursor": {
 		DocsURL: "https://docs.cursor.com",
 		Install: &InstallSpec{
-			Summary: "从 Cursor 官网下载安装包，或在 Windows 通过 WinGet 安装",
+			Summary: "从 Cursor 官网下载桌面 IDE 安装包，或在 Windows 通过 WinGet 安装",
 			Methods: []InstallMethod{
 				{
 					ID:          "download",
@@ -541,9 +611,38 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 					Platform:   "windows",
 					Command:    "winget install Anysphere.Cursor",
 					UpgradeCmd: "winget upgrade Anysphere.Cursor",
-					VerifyCmd:  "cursor --version",
 					Requires: []ToolRequirement{
 						{ToolID: "winget", Label: "WinGet (Windows 包管理器)", Platforms: "windows", Reason: "拉取 Anysphere.Cursor 安装包"},
+					},
+				},
+			},
+		},
+	},
+	"cursor_cli": {
+		DocsURL: "https://docs.cursor.com/en/cli/overview",
+		Install: &InstallSpec{
+			Summary: "支持通过 Cursor 官方 PowerShell / Shell 脚本安装 cursor-agent（别名 agent），内置 cursor-agent update 自更新",
+			Methods: []InstallMethod{
+				{
+					ID:          "ps1",
+					Label:       "PowerShell 官方脚本 (Windows)",
+					Platform:    "windows",
+					Command:     "irm 'https://cursor.com/install?win32=true' | iex",
+					UpgradeCmd:  "cursor-agent update",
+					VerifyCmd:   "cursor-agent --version",
+					Recommended: true,
+					Notes:       "默认安装到 %LOCALAPPDATA%\\cursor-agent，提供 cursor-agent 与 agent 命令入口",
+				},
+				{
+					ID:          "sh",
+					Label:       "Shell 官方脚本 (WSL / Linux / macOS)",
+					Platform:    "unix",
+					Command:     "curl https://cursor.com/install -fsS | bash",
+					UpgradeCmd:  "cursor-agent update",
+					VerifyCmd:   "cursor-agent --version",
+					Recommended: true,
+					Requires: []ToolRequirement{
+						{ToolID: "curl", Label: "curl", Reason: "下载 Cursor CLI 官方安装脚本"},
 					},
 				},
 			},
@@ -552,14 +651,32 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 	"antigravity": {
 		DocsURL: "https://antigravity.google",
 		Install: &InstallSpec{
-			Summary: "从 Google Antigravity 官网下载桌面 IDE 与 agy 终端工作台",
+			Summary: "从 Google Antigravity 官网下载桌面 IDE 安装包",
 			Methods: []InstallMethod{
 				{
 					ID:          "download",
-					Label:       "官网下载 Antigravity",
+					Label:       "官网下载 Antigravity IDE (推荐)",
 					Platform:    "all",
 					DownloadURL: "https://antigravity.google",
 					Recommended: true,
+				},
+			},
+		},
+	},
+	"antigravity_cli": {
+		DocsURL: "https://antigravity.google",
+		Install: &InstallSpec{
+			Summary: "通过 Antigravity 官方安装包获取 agy CLI，已安装后内置 agy update 自更新",
+			Methods: []InstallMethod{
+				{
+					ID:          "download",
+					Label:       "官网获取 Antigravity CLI (agy)",
+					Platform:    "all",
+					UpgradeCmd:  "agy update",
+					VerifyCmd:   "agy --version",
+					DownloadURL: "https://antigravity.google",
+					Recommended: true,
+					Notes:       "已安装 agy 后可直接执行 agy update 自动升级至官方最新清单版本",
 				},
 			},
 		},
@@ -602,11 +719,11 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 					Recommended: true,
 				},
 				{
-					ID:         "npm",
-					Label:      "npm 全局安装 Cline CLI",
-					Platform:   "all",
-					Command:    "npm install -g cline",
-					VerifyCmd:  "cline --version",
+					ID:        "npm",
+					Label:     "npm 全局安装 Cline CLI",
+					Platform:  "all",
+					Command:   "npm install -g cline",
+					VerifyCmd: "cline --version",
 					Requires: []ToolRequirement{
 						{ToolID: "node", Label: "Node.js (>= 18)", MinVersion: "18.0.0", Reason: "运行 Cline CLI"},
 						{ToolID: "npm", Label: "npm 包管理器", Reason: "安装 cline CLI"},
@@ -633,7 +750,7 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 	"openclaw": {
 		DocsURL: "https://github.com/OpenClaw/OpenClaw",
 		Install: &InstallSpec{
-			Summary: "通过 Node.js (>=24.16.0 <25 || >=26.1.0) + npm 安装 OpenClaw 或参考 GitHub 仓库部署",
+			Summary: "通过 Node.js (>=24.16.0 <25 || >=26.1.0) + npm 安装 OpenClaw CLI",
 			Methods: []InstallMethod{
 				{
 					ID:          "npm",
@@ -647,6 +764,21 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 						{ToolID: "node", Label: "Node.js (>=24.16.0 <25 || >=26.1.0)", MinVersion: ">=24.16.0 <25 || >=26.1.0", Reason: "OpenClaw 官方运行时契约要求 Node.js >=24.16.0 <25 或 >=26.1.0（不支持 22/23/25）"},
 						{ToolID: "npm", Label: "npm 包管理器", Reason: "全局安装 openclaw"},
 					},
+				},
+			},
+		},
+	},
+	"openclaw_desktop": {
+		DocsURL: "https://github.com/OpenClaw/OpenClaw",
+		Install: &InstallSpec{
+			Summary: "从 GitHub Releases 下载 OpenClaw Desktop 桌面客户端",
+			Methods: []InstallMethod{
+				{
+					ID:          "download",
+					Label:       "下载 OpenClaw Desktop",
+					Platform:    "all",
+					DownloadURL: "https://github.com/OpenClaw/OpenClaw/releases",
+					Recommended: true,
 				},
 			},
 		},
@@ -669,13 +801,29 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 	"zcode": {
 		DocsURL: "https://github.com/zai-org/ZCode",
 		Install: &InstallSpec{
-			Summary: "从智谱 ZCode 官网或 GitHub Releases 下载桌面端/CLI",
+			Summary: "从智谱 ZCode 官网或 GitHub Releases 下载 ZCode Desktop 桌面安装包",
 			Methods: []InstallMethod{
 				{
 					ID:          "download",
-					Label:       "官网下载 ZCode",
+					Label:       "官网下载 ZCode Desktop",
 					Platform:    "all",
 					DownloadURL: "https://zcode.z.ai",
+					Recommended: true,
+				},
+			},
+		},
+	},
+	"zcode_cli": {
+		DocsURL: ZCodeCLIQuickstartURL,
+		Install: &InstallSpec{
+			Summary: "从智谱 ZCode 官方仓库获取并安装 zcode CLI",
+			Methods: []InstallMethod{
+				{
+					ID:          "download",
+					Label:       "查看 ZCode CLI 安装指引",
+					Platform:    "all",
+					VerifyCmd:   "zcode --version",
+					DownloadURL: ZCodeCLIQuickstartURL,
 					Recommended: true,
 				},
 			},

@@ -4,4 +4,4 @@ package ui
 
 import "github.com/egoist/mygo/plugins/terminal"
 
-func attachTerminalOutputPreview(opts *terminal.Options, pane *terminalPane) {}
+func attachTerminalManagedConn(_ *terminal.Options, _ *terminalPane, _ managedConnConfig) {}

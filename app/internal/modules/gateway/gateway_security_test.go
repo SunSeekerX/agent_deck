@@ -14,6 +14,7 @@ import (
 // TestAuditGatewayAPIKeyAuthFailClosedAndHeaders 回归测试 #16：
 // 启用鉴权后拒绝无 Key/错误 Key（401），空 Token 时默认拒绝（fail-closed），支持 Bearer / x-api-key / x-goog-api-key / ?key=，/health 保持开放。
 func TestAuditGatewayAPIKeyAuthFailClosedAndHeaders(t *testing.T) {
+	t.Parallel()
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"id":          "msg_ok",
@@ -89,6 +90,7 @@ func TestAuditGatewayAPIKeyAuthFailClosedAndHeaders(t *testing.T) {
 // TestAuditStreamingErrorNotConvertedToCompleted 回归测试 #17：
 // Anthropic 上游 SSE 报错事件转为 Responses 时必须输出 response.failed，绝不能补发 response.completed。
 func TestAuditStreamingErrorNotConvertedToCompleted(t *testing.T) {
+	t.Parallel()
 	anthErrSSE := strings.Join([]string{
 		`event: message_start`,
 		`data: {"type":"message_start","message":{"id":"msg_e1","role":"assistant","content":[],"model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":0}}}`,
@@ -138,6 +140,7 @@ func TestAuditStreamingErrorNotConvertedToCompleted(t *testing.T) {
 // TestAuditParallelInterleavedToolCallsNoDeltaAfterStop 回归测试 #18：
 // OpenAI Chat 流式并发交错输出 tool index 0 与 index 1 的增量参数时，绝不得在 content_block_stop(idx) 之后继续向 idx 发送 delta。
 func TestAuditParallelInterleavedToolCallsNoDeltaAfterStop(t *testing.T) {
+	t.Parallel()
 	chatSSE := strings.Join([]string{
 		`data: {"id":"chatcmpl-1","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a"}}]}}]}`,
 		``,
@@ -193,6 +196,7 @@ func TestAuditParallelInterleavedToolCallsNoDeltaAfterStop(t *testing.T) {
 // TestAuditCodexCustomToolApplyPatchRoundTrip 回归测试 #19：
 // Codex custom 工具（apply_patch）与 custom_tool_call/custom_tool_call_output 经过 Responses <-> Anthropic 互转不得静默丢失。
 func TestAuditCodexCustomToolApplyPatchRoundTrip(t *testing.T) {
+	t.Parallel()
 	reqBody := map[string]any{
 		"model": "gpt-5-codex",
 		"tools": []any{
@@ -336,6 +340,7 @@ func TestAuditGemini3ThoughtSignatureCaptureAndRestore(t *testing.T) {
 
 // TestAuditInboundGeminiAndOpenAIChatCrossProtocolAndPerEnvModes 回归测试 #27 & #28
 func TestAuditInboundGeminiAndOpenAIChatCrossProtocolAndPerEnvModes(t *testing.T) {
+	t.Parallel()
 	anthUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		body, _ := decodeJSONMap(raw)

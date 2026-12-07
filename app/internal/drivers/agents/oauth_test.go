@@ -54,6 +54,7 @@ func writeTestFile(t *testing.T, path string, data []byte) {
 }
 
 func TestDetectOAuthAllProviders(t *testing.T) {
+	t.Parallel()
 	env := makeTestEnv(t)
 	futureMs := time.Now().Add(2 * time.Hour).UnixMilli()
 	futureUnix := time.Now().Add(3 * time.Hour).Unix()
@@ -182,6 +183,7 @@ func TestDetectOAuthAllProviders(t *testing.T) {
 }
 
 func TestAccountVaultCaptureAndSwitchClaudeAndKiro(t *testing.T) {
+	t.Parallel()
 	env := makeTestEnv(t)
 	dataDir := filepath.Join(t.TempDir(), "data")
 	snapDir := filepath.Join(t.TempDir(), "snaps")
@@ -234,7 +236,7 @@ func TestAccountVaultCaptureAndSwitchClaudeAndKiro(t *testing.T) {
 		t.Fatalf("expected permanent baseline backup created before first account switch")
 	}
 
-	// --- Kiro IDE + Kiro CLI SQLite 联合切号与旧注册文件清理 ---
+	// --- Kiro IDE 与 Kiro CLI 各自独立 OAuth 收藏/切号（互不覆盖）---
 	ssoDir := env.JoinHome(".aws", "sso", "cache")
 	cliDB := filepath.Join(env.LocalAppDataDir, "kiro-cli", "data.sqlite3")
 	if err := os.MkdirAll(filepath.Dir(cliDB), 0o755); err != nil {
@@ -261,21 +263,31 @@ func TestAccountVaultCaptureAndSwitchClaudeAndKiro(t *testing.T) {
 		"authMethod": "social",
 		"provider": "Google"
 	}`))
-	// 放一个陈旧的客户端注册文件，稍后切回 social 账号时应被自动清理
+	// 放一个陈旧的客户端注册文件，稍后 Kiro IDE 切回 social 账号时应被自动清理
 	staleReg := filepath.Join(ssoDir, "deadbeef1234.json")
 	writeTestFile(t, staleReg, []byte(`{"clientId":"old","clientSecret":"old"}`))
 
 	kiroSpec, _ := FindSpec("kiro")
 	kiroAg := DiscoveredAgent{Spec: kiroSpec, Env: env, Installed: true, OAuth: DetectOAuthAccount(env, "kiro")}
-	kiroSaved, err := CaptureCurrentAccount(dataDir, kiroAg, "Google 社交主号")
-	if err != nil {
-		t.Fatalf("capture kiro failed: %v", err)
+	if kiroAg.OAuth == nil || kiroAg.OAuth.Plan != "social · IDE" {
+		t.Fatalf("expected Kiro IDE-only OAuth detected, got %+v", kiroAg.OAuth)
 	}
-	if kiroAg.OAuth == nil || !strings.Contains(kiroAg.OAuth.Plan, "IDE + CLI") {
-		t.Fatalf("expected Kiro IDE + CLI detected, got %+v", kiroAg.OAuth)
+	kiroSaved, err := CaptureCurrentAccount(dataDir, kiroAg, "Google IDE 主号")
+	if err != nil {
+		t.Fatalf("capture kiro IDE failed: %v", err)
 	}
 
-	// 模拟切到另一个 Kiro 账号
+	kiroCLISpec, _ := FindSpec("kiro_cli")
+	kiroCLIAg := DiscoveredAgent{Spec: kiroCLISpec, Env: env, Installed: true, OAuth: DetectOAuthAccount(env, "kiro_cli")}
+	if kiroCLIAg.OAuth == nil || kiroCLIAg.OAuth.Plan != "social · CLI" {
+		t.Fatalf("expected Kiro CLI-only OAuth detected, got %+v", kiroCLIAg.OAuth)
+	}
+	kiroCLISaved, err := CaptureCurrentAccount(dataDir, kiroCLIAg, "Google CLI 主号")
+	if err != nil {
+		t.Fatalf("capture kiro CLI failed: %v", err)
+	}
+
+	// 模拟 Kiro IDE 切到另一个账号，再切回：仅修改 IDE 凭据并清理旧 reg，不触发 CLI SQLite 写入
 	writeTestFile(t, filepath.Join(ssoDir, "kiro-auth-token.json"), []byte(`{
 		"accessToken": "ide-tok-2",
 		"refreshToken": "ide-ref-2",
@@ -286,13 +298,31 @@ func TestAccountVaultCaptureAndSwitchClaudeAndKiro(t *testing.T) {
 	}`))
 	kRes, err := SwitchToSavedAccount(dataDir, snapDir, 10, kiroSaved, env)
 	if err != nil {
-		t.Fatalf("switch kiro failed: %v", err)
+		t.Fatalf("switch kiro IDE failed: %v", err)
 	}
-	if !kRes.CLISynced || kRes.PrunedRegFiles != 1 {
-		t.Fatalf("expected kiro CLI synced and 1 stale reg pruned, got %+v", kRes)
+	if kRes.CLISynced || kRes.PrunedRegFiles != 1 {
+		t.Fatalf("expected kiro IDE switch to prune 1 stale reg without touching CLI sqlite, got %+v", kRes)
 	}
 	if _, statErr := os.Stat(staleReg); !os.IsNotExist(statErr) {
 		t.Fatalf("expected stale client reg %s removed on social switch", staleReg)
+	}
+
+	// 模拟 Kiro CLI SQLite 变更后切回：仅写 CLI SQLite，不触碰 IDE token
+	if err := writeKiroCLISnapshot(cliDB, kiroCLISnapshot{
+		AuthKV: map[string]string{"kirocli:social:token": `{"access_token":"cli-tok-2","refresh_token":"cli-ref-2","provider":"google","auth_method":"social"}`},
+		State:  map[string]string{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	kCLIRes, err := SwitchToSavedAccount(dataDir, snapDir, 10, kiroCLISaved, env)
+	if err != nil {
+		t.Fatalf("switch kiro CLI failed: %v", err)
+	}
+	if !kCLIRes.CLISynced {
+		t.Fatalf("expected kiro_cli switch to sync CLI sqlite, got %+v", kCLIRes)
+	}
+	if snapAfter, rerr := readKiroCLISnapshot(cliDB); rerr != nil || !strings.Contains(snapAfter.AuthKV["kirocli:social:token"], "cli-tok-1") {
+		t.Fatalf("expected kiro_cli sqlite restored to cli-tok-1, got %+v err=%v", snapAfter, rerr)
 	}
 
 	logs, err := appcfg.ListChangeLogs(dataDir, 20)

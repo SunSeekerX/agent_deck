@@ -3,7 +3,7 @@ package declarative
 import "agent_deck/internal/drivers/agents/contract"
 
 // standaloneQuickstartSpecs registers quickstart onboarding metadata for targets
-// that are outside the 31 catalog agent specs (e.g., IDE plugins, desktop variants, universal batch).
+// that are outside the builtin catalog agent specs (e.g., IDE plugins, standalone CLIs, universal batch).
 var standaloneQuickstartSpecs = map[string]contract.QuickstartCapability{
 	"vscode_claude": {
 		Supported:          true,
@@ -14,16 +14,6 @@ var standaloneQuickstartSpecs = map[string]contract.QuickstartCapability{
 		PreviewPaths: []contract.QuickstartPathSpec{
 			{BaseDir: "home", RelPath: ".claude/settings.json"},
 			{BaseDir: "home", RelPath: ".claude/config.json"},
-		},
-	},
-	"codex_desktop": {
-		Supported:     true,
-		DefaultModel:  "gpt-5.4",
-		ProtocolRule:  contract.QSProtocolFixed,
-		FixedProtocol: "openai_responses",
-		PreviewPaths: []contract.QuickstartPathSpec{
-			{BaseDir: "home", RelPath: ".codex/config.toml"},
-			{BaseDir: "home", RelPath: ".codex/auth.json"},
 		},
 	},
 	"universal": {

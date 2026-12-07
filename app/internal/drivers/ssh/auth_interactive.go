@@ -1,17 +1,121 @@
 package sshcore
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha1"
+	"crypto/x509"
 	"encoding/base32"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
 	"time"
 
 	"agent_deck/internal/kit/i18n"
+	"golang.org/x/crypto/ssh"
 )
+
+type interactiveAuthCtxKey struct{}
+
+// ErrAuthCanceled 标识用户主动取消了交互式 SSH 密码或私钥口令认证弹窗
+var ErrAuthCanceled = errors.New("ssh interactive authentication canceled")
+
+var errNeedPasswordPrompt = errors.New("ssh interactive password prompt required")
+
+// WithInteractiveAuth 控制当前拨号上下文是否允许触发交互式凭据弹窗（默认 true；后台自动重连、批量运维等设为 false）
+func WithInteractiveAuth(ctx context.Context, enabled bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, interactiveAuthCtxKey{}, enabled)
+}
+
+// InteractiveAuthEnabled 返回当前拨号上下文是否允许触发交互式凭据弹窗（默认 true）
+func InteractiveAuthEnabled(ctx context.Context) bool {
+	if ctx == nil {
+		return true
+	}
+	if v, ok := ctx.Value(interactiveAuthCtxKey{}).(bool); ok {
+		return v
+	}
+	return true
+}
+
+// NewAuthCanceledError 返回带国际化键的交互认证取消错误（支持 errors.Is(err, ErrAuthCanceled)）
+func NewAuthCanceledError() error {
+	return i18n.NewError("t_err_ssh_auth_canceled", "SSH authentication canceled", nil, ErrAuthCanceled)
+}
+
+// IsAuthCanceledError 判断错误是否由用户主动取消交互式认证弹窗产生
+func IsAuthCanceledError(err error) bool {
+	return err != nil && errors.Is(err, ErrAuthCanceled)
+}
+
+func isSSHPassphraseError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pmErr *ssh.PassphraseMissingError
+	if errors.As(err, &pmErr) {
+		return true
+	}
+	if errors.Is(err, x509.IncorrectPasswordError) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "cannot decode encrypted private keys") ||
+		strings.Contains(low, "decryption password incorrect") ||
+		strings.Contains(low, "incorrect passphrase")
+}
+
+func isSSHAuthFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || IsAuthCanceledError(err) {
+		return false
+	}
+	if errors.Is(err, errNeedPasswordPrompt) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	for _, nonAuth := range []string{
+		"known_hosts",
+		"host key fingerprint",
+		"untrusted host fingerprint",
+		"2fa authentication canceled",
+		"t_err_ssh_hostkey_rejected",
+		"t_err_ssh_hostkey_changed",
+		"t_err_ssh_2fa_canceled",
+	} {
+		if strings.Contains(low, nonAuth) {
+			return false
+		}
+	}
+	return strings.Contains(low, "unable to authenticate")
+}
+
+// serverRejectedAllPasswordMethods 在已向服务器同时提供 password 与 keyboard-interactive 凭据后，
+// 判断服务器是否完全未开放任何密码类认证方式（例如仅允许 publickey），避免无意义循环弹窗。
+func serverRejectedAllPasswordMethods(err error, triedPassword bool) bool {
+	if !triedPassword || err == nil || errors.Is(err, errNeedPasswordPrompt) {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	idx := strings.Index(low, "attempted methods [")
+	if idx < 0 {
+		return false
+	}
+	rest := low[idx+len("attempted methods ["):]
+	end := strings.IndexByte(rest, ']')
+	if end < 0 {
+		return false
+	}
+	methods := rest[:end]
+	return !strings.Contains(methods, "password") && !strings.Contains(methods, "keyboard-interactive")
+}
 
 // NormalizeTOTPSecret 规范化 Base32 TOTP 密钥（支持粘贴 otpauth://totp/... URI 与含空格/连字符的手动密钥）
 func NormalizeTOTPSecret(raw string) string {

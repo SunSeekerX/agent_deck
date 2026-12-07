@@ -18,6 +18,7 @@ import (
 // envVarModalState 管理新增/编辑 Windows 环境变量的模态弹窗状态
 type envVarModalState struct {
 	Open      bool
+	OpenSeq   uint64
 	IsEdit    bool
 	OrigScope envmgr.EnvVarScope
 	OrigName  string
@@ -247,16 +248,26 @@ func (m *Module) ScanEnvAsync(env envscan.Environment, notify bool) {
 		return
 	}
 	m.scanning[env.ID] = true
+	gen := m.nextEnvRefreshGen(env.ID)
 
 	extraDirs := append([]string(nil), m.cfg().EnvScanDirs...)
-	go func(target envscan.Environment) {
+	go func(target envscan.Environment, reqGen uint64) {
+		envmgr.InvalidateToolVersionCache()
 		ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
 		defer cancel()
-		rep := envmgr.ScanEnvironmentWithOptions(ctx, target, envmgr.ScanOptions{
+		rep := scanEnvWithOptsFn(ctx, target, envmgr.ScanOptions{
 			ExtraScanDirs: extraDirs,
 		})
 		m.updateUI(func() {
 			m.scanning[target.ID] = false
+			if m.envRefreshGen[target.ID] != reqGen {
+				// 扫描期间已发生更新的环境变量变更或快速刷新：保留最新的 WinEnv/Shadows/PathEntries，防止旧扫描回写
+				if existing, ok := m.reports[target.ID]; ok {
+					rep.WinEnv = existing.WinEnv
+					rep.Shadows = existing.Shadows
+					rep.PathEntries = existing.PathEntries
+				}
+			}
 			m.reports[target.ID] = rep
 			if target.ID == m.selectedEnvID {
 				m.pruneEnvSelection(rep.WinEnv)
@@ -282,7 +293,7 @@ func (m *Module) ScanEnvAsync(env envscan.Environment, notify bool) {
 				}
 			}
 		})
-	}(env)
+	}(env, gen)
 }
 
 func (m *Module) isLoading() bool {
@@ -936,12 +947,15 @@ func (m *Module) OpenNewEnvVarModal(scope envmgr.EnvVarScope) {
 	if scope != envmgr.ScopeMachine {
 		scope = envmgr.ScopeUser
 	}
+	seq := m.ws.VarModal.OpenSeq + 1
 	m.ws.VarModal = envVarModalState{
 		Open:    true,
+		OpenSeq: seq,
 		IsEdit:  false,
 		Scope:   scope,
 		RegType: "REG_SZ",
 	}
+	m.modalRev.Bump()
 }
 
 // OpenEditEnvVarModal 打开编辑 Windows 环境变量模态弹窗
@@ -950,8 +964,10 @@ func (m *Module) OpenEditEnvVarModal(v envmgr.EnvVarEntry) {
 	if rt == "" {
 		rt = "REG_SZ"
 	}
+	seq := m.ws.VarModal.OpenSeq + 1
 	m.ws.VarModal = envVarModalState{
 		Open:      true,
+		OpenSeq:   seq,
 		IsEdit:    true,
 		OrigScope: v.Scope,
 		OrigName:  v.Name,
@@ -960,6 +976,7 @@ func (m *Module) OpenEditEnvVarModal(v envmgr.EnvVarEntry) {
 		Value:     v.Value,
 		RegType:   rt,
 	}
+	m.modalRev.Bump()
 }
 
 func (m *Module) commitEnvVarModal() {
@@ -967,10 +984,12 @@ func (m *Module) commitEnvVarModal() {
 	name := strings.TrimSpace(vm.Name)
 	if name == "" || strings.ContainsAny(name, "=\x00") {
 		vm.ErrMsg = i18n.T("t_env_vars_err_name_required")
+		m.modalRev.Bump()
 		return
 	}
 	if strings.EqualFold(name, "Path") {
 		vm.ErrMsg = i18n.T("t_env_vars_err_use_path_tab")
+		m.modalRev.Bump()
 		return
 	}
 	scope := vm.Scope
@@ -980,6 +999,7 @@ func (m *Module) commitEnvVarModal() {
 	origScope := vm.OrigScope
 	origName := vm.OrigName
 	vm.Open = false
+	m.modalRev.Bump()
 
 	if m.isDemo() {
 		if rep, ok := m.reports[m.selectedEnvID]; ok {
@@ -1005,12 +1025,14 @@ func (m *Module) commitEnvVarModal() {
 			}
 			m.reports[m.selectedEnvID] = rep
 		}
+		m.bodyRev.Bump()
 		m.toast(i18n.T("t_env_toast_var_saved_title"), name, "success")
 		return
 	}
 
 	m.ws.Busy = true
 	m.ws.BusyLabel = i18n.Tf("t_env_busy_saving_var", i18n.Args{"name": name})
+	m.headerRev.Bump()
 	snapDir := m.snapDir()
 	go func() {
 		changes := []envmgr.EnvVarChange{{
@@ -1038,7 +1060,7 @@ func (m *Module) commitEnvVarModal() {
 			}
 			m.refreshEnvSnapshots()
 			m.toast(i18n.T("t_env_toast_var_saved_title"), i18n.Tf("t_env_toast_var_saved_desc", i18n.Args{"name": name}), "success")
-			m.ScanSelectedEnvAsync(false)
+			m.refreshWinEnvStateFastAsync()
 		})
 	}()
 }
@@ -1094,7 +1116,7 @@ func (m *Module) deleteEnvVarAsync(v envmgr.EnvVarEntry) {
 			m.refreshEnvSnapshots()
 			m.ClearEnvVarSelection()
 			m.toast(i18n.T("t_env_toast_var_deleted_title"), v.Name, "success")
-			m.ScanSelectedEnvAsync(false)
+			m.refreshWinEnvStateFastAsync()
 		})
 	}()
 }
@@ -1104,7 +1126,18 @@ var (
 	deleteEnvVarsBatchWithBackupFn = envmgr.DeleteEnvVarsBatchWithBackup
 	updatePathEntriesWithBackupFn  = envmgr.UpdatePathEntriesWithBackup
 	deleteEnvVarWithBackupFn       = envmgr.DeleteEnvVarWithBackup
+	readWinEnvStateFn              = envmgr.ReadWinEnvState
+	scanCommandShadowsFn           = envmgr.ScanCommandShadows
+	scanEnvWithOptsFn              = envmgr.ScanEnvironmentWithOptions
 )
+
+func (m *Module) nextEnvRefreshGen(envID string) uint64 {
+	if m.envRefreshGen == nil {
+		m.envRefreshGen = map[string]uint64{}
+	}
+	m.envRefreshGen[envID]++
+	return m.envRefreshGen[envID]
+}
 
 type pathItemIdentity struct {
 	Key        string
@@ -1123,9 +1156,54 @@ func (m *Module) handleEnvMutationError(res envmgr.EnvMutationResult, err error,
 	if res.Changed || errors.Is(err, envmgr.ErrEnvChanged) {
 		m.ClearPathSelection()
 		m.ClearEnvVarSelection()
-		m.ScanSelectedEnvAsync(false)
+		m.refreshWinEnvStateFastAsync()
 	}
 	return true
+}
+
+// refreshWinEnvStateFastAsync 仅毫秒级增量刷新 Windows 环境变量、PATH 健康度与命令遮蔽，
+// 避免删除/修改单条环境变量后同步触发耗时的全量运行时与子进程扫描。
+func (m *Module) refreshWinEnvStateFastAsync() {
+	if m.isDemo() {
+		return
+	}
+	env, ok := m.selectedEnvForTools()
+	if !ok || env.Kind == envscan.KindWSL {
+		m.ScanSelectedEnvAsync(false)
+		return
+	}
+	envID := env.ID
+	reqGen := m.nextEnvRefreshGen(envID)
+	go func(gen uint64) {
+		winEnv := readWinEnvStateFn()
+		shadows := scanCommandShadowsFn(winEnv)
+		pathEntries := make([]string, 0, len(winEnv.PathItems))
+		seenPath := make(map[string]bool, len(winEnv.PathItems))
+		for _, it := range winEnv.PathItems {
+			norm := envmgr.NormalizePathKey(it.Expanded)
+			if norm == "" || seenPath[norm] {
+				continue
+			}
+			seenPath[norm] = true
+			pathEntries = append(pathEntries, it.Expanded)
+		}
+		m.updateUI(func() {
+			// 若已有更新的刷新或全量扫描启动，丢弃过期的旧结果，防止把已删除/刚修改的条目重新覆盖回来
+			if m.envRefreshGen[envID] != gen {
+				return
+			}
+			if rep, exists := m.reports[envID]; exists {
+				rep.WinEnv = winEnv
+				rep.Shadows = shadows
+				rep.PathEntries = pathEntries
+				rep.ScannedAt = time.Now()
+				m.reports[envID] = rep
+				if envID == m.selectedEnvID {
+					m.pruneEnvSelection(winEnv)
+				}
+			}
+		})
+	}(reqGen)
 }
 
 func pathSlotKey(scope envmgr.EnvVarScope, index int) string {
@@ -1384,7 +1462,7 @@ func (m *Module) deleteSelectedPathItemsAsync(targets []envmgr.PathRemovalTarget
 			m.ClearPathSelection()
 			m.refreshEnvSnapshots()
 			m.toast(i18n.T("t_env_toast_path_updated_title"), summary, "success")
-			m.ScanSelectedEnvAsync(false)
+			m.refreshWinEnvStateFastAsync()
 		})
 	}()
 }
@@ -1531,7 +1609,7 @@ func (m *Module) deleteSelectedEnvVarsAsync(targets []envmgr.EnvVarChange) {
 				i18n.Tf("t_env_toast_vars_batch_deleted_desc", i18n.Args{"count": len(targets)}),
 				"success",
 			)
-			m.ScanSelectedEnvAsync(false)
+			m.refreshWinEnvStateFastAsync()
 		})
 	}()
 }
@@ -1650,7 +1728,7 @@ func (m *Module) updateScopePathAsync(scope envmgr.EnvVarScope, entries []string
 			m.ClearPathSelection()
 			m.refreshEnvSnapshots()
 			m.toast(i18n.T("t_env_toast_path_updated_title"), summary, "success")
-			m.ScanSelectedEnvAsync(false)
+			m.refreshWinEnvStateFastAsync()
 		})
 	}()
 }
@@ -1733,7 +1811,7 @@ func (m *Module) cleanupPathAsync(scope envmgr.EnvVarScope) {
 				}),
 				"success",
 			)
-			m.ScanSelectedEnvAsync(false)
+			m.refreshWinEnvStateFastAsync()
 		})
 	}()
 }
@@ -1772,7 +1850,7 @@ func (m *Module) restoreEnvSnapshotAsync(snap envmgr.EnvSnapshotSummary) {
 			}
 			m.refreshEnvSnapshots()
 			m.toast(i18n.T("t_env_toast_restore_done_title"), snap.Summary, "success")
-			m.ScanSelectedEnvAsync(false)
+			m.refreshWinEnvStateFastAsync()
 		})
 	}()
 }
@@ -2455,6 +2533,8 @@ func (m *Module) StoreSwitchVersion(st envmgr.DevStoreStatus) {
 	m.ws.SelectedRuntimeID = st.Item.RuntimeID
 	m.ws.VersionsSubTab = 0
 	m.activeTab = 3
+	m.tabRev.Bump()
+	m.bodyRev.Bump()
 }
 
 // StoreUpgradeItem 通过终端执行单款开发工具的原生更新命令
@@ -2527,6 +2607,8 @@ func (m *Module) StoreRequestCleanItem(env envscan.Environment, st envmgr.DevSto
 	}
 	m.activeTab = 5
 	m.ws.CacheProjectSubTab = 0
+	m.tabRev.Bump()
+	m.bodyRev.Bump()
 }
 
 // StoreRequestInstallBundleMissing 弹窗预览套装内全部缺失项的批量安装命令并在确认后执行
@@ -2598,6 +2680,8 @@ func (m *Module) OpenRuntimeVersions(runtimeID string) {
 	m.ws.SelectedRuntimeID = runtimeID
 	m.ws.VersionsSubTab = 0
 	m.activeTab = 3
+	m.tabRev.Bump()
+	m.bodyRev.Bump()
 }
 
 // OpenRuntimeGlobalPackages 从概览卡伴生包管理器芯片或工具链扫描页一键直达该语言的「全局包管理」视图
@@ -2611,6 +2695,8 @@ func (m *Module) OpenRuntimeGlobalPackages(runtimeID, managerID string) {
 	}
 	m.ws.VersionsSubTab = 3
 	m.activeTab = 3
+	m.tabRev.Bump()
+	m.bodyRev.Bump()
 }
 
 // EnsureGlobalPackagesLoaded 首次切入某语言全局包管理子页签时按需加载已装全局包列表

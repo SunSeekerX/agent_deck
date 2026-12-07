@@ -129,6 +129,13 @@ func (m *Module) AnalyzeFolder(baseTarget disklens.ScanTarget, dirPath string) {
 // openDiskBrowseDir 实时列出指定目录单层子项并附加微秒级软件归属匹配。
 func (m *Module) openDiskBrowseDir(target disklens.ScanTarget, dirPath string, fallback ...bool) {
 	norm := disklens.NormalizeBrowsePath(target, dirPath)
+	if m.diskWS.BrowseTarget.ID != target.ID || m.diskWS.BrowsePath != norm {
+		if m.diskWS.BrowseScroll != nil {
+			m.diskWS.BrowseScroll.ScrollTo(0, 0)
+		}
+	}
+	m.diskWS.lastBrowseClickPath = ""
+	m.diskWS.lastBrowseClickAt = time.Time{}
 	m.diskWS.BrowseTarget = target
 	m.diskWS.BrowsePath = norm
 	m.diskWS.BrowseErr = ""
@@ -156,7 +163,7 @@ func (m *Module) openDiskBrowseDir(target disklens.ScanTarget, dirPath string, f
 		if target.Kind == disklens.TargetWSL {
 			osKind = "wsl"
 		}
-		ae := disklens.NewAttributionEngine(rm, localIdx, osKind)
+		ae := disklens.CachedAttributionEngine(rm, localIdx, osKind)
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		entries, err := disklens.ListDirectory(ctx, target, norm, ae)
@@ -203,7 +210,7 @@ func (m *Module) reattributeDiskBrowseEntriesLocked() {
 	if m.diskWS.BrowseTarget.Kind == disklens.TargetWSL {
 		osKind = "wsl"
 	}
-	ae := disklens.NewAttributionEngine(m.diskWS.RuleMgr, m.diskWS.LocalApps, osKind)
+	ae := disklens.CachedAttributionEngine(m.diskWS.RuleMgr, m.diskWS.LocalApps, osKind)
 	for i := range m.diskWS.BrowseEntries {
 		e := &m.diskWS.BrowseEntries[i]
 		sz := e.AllocSize
@@ -534,6 +541,7 @@ func (m *Module) confirmDiskNewFolderAsync() {
 	}
 	if err := disklens.ValidateEntryName(name, isWSL); err != nil {
 		m.diskWS.NewFolderModal.ErrMsg = err.Error()
+		m.modalRev.Bump()
 		return
 	}
 	if m.isDemo() {
@@ -551,12 +559,15 @@ func (m *Module) confirmDiskNewFolderAsync() {
 		disklens.SortBrowseEntries(m.diskWS.BrowseEntries, m.diskWS.BrowseSortCol, m.diskWS.BrowseSortAsc)
 		m.syncAnalyzedCacheAfterNewFolderLocked(nm.Target, nm.ParentDir, name)
 		m.diskWS.NewFolderModal.Open = false
+		m.modalRev.Bump()
+		m.contentRev.Bump()
 		m.toast(i18n.T("t_disk_title"), i18n.Tf("t_disk_toast_folder_created", i18n.Args{"name": name}), "success")
 		return
 	}
 
 	m.diskWS.NewFolderModal.Busy = true
 	m.diskWS.NewFolderModal.ErrMsg = ""
+	m.modalRev.Bump()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -624,10 +635,12 @@ func (m *Module) confirmDiskRenameAsync() {
 	}
 	if err := disklens.ValidateEntryName(newName, isWSL); err != nil {
 		m.diskWS.RenameModal.ErrMsg = err.Error()
+		m.modalRev.Bump()
 		return
 	}
 	if newName == rm.OldName {
 		m.diskWS.RenameModal.Open = false
+		m.modalRev.Bump()
 		return
 	}
 	if m.isDemo() {
@@ -648,6 +661,7 @@ func (m *Module) confirmDiskRenameAsync() {
 			m.clearDiskBrowseSelection()
 			m.syncAnalyzedCacheAfterRenameLocked(rm.Target, rm.TargetPath, newName)
 		} else if rm.SourceTree != nil && rm.NodeIdx > 0 {
+			m.stopDiskFlatSearchLocked()
 			if renameDiskTreePath(rm.SourceTree, rm.TargetPath, newName) {
 				m.reattributeDiskTreeLocked(rm.SourceTree)
 				if m.diskWS.ActiveTree == rm.SourceTree {
@@ -656,12 +670,15 @@ func (m *Module) confirmDiskRenameAsync() {
 			}
 		}
 		m.diskWS.RenameModal.Open = false
+		m.modalRev.Bump()
+		m.contentRev.Bump()
 		m.toast(i18n.T("t_disk_title"), i18n.Tf("t_disk_toast_renamed", i18n.Args{"name": newName}), "success")
 		return
 	}
 
 	m.diskWS.RenameModal.Busy = true
 	m.diskWS.RenameModal.ErrMsg = ""
+	m.modalRev.Bump()
 	srcTree := rm.SourceTree
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -679,6 +696,7 @@ func (m *Module) confirmDiskRenameAsync() {
 				m.syncAnalyzedCacheAfterRenameLocked(rm.Target, rm.TargetPath, newName)
 				m.refreshDiskBrowseDir()
 			} else if srcTree != nil && rm.NodeIdx > 0 && int(rm.NodeIdx) < len(srcTree.Nodes) {
+				m.stopDiskFlatSearchLocked()
 				if renameDiskTreePath(srcTree, rm.TargetPath, newName) {
 					m.reattributeDiskTreeLocked(srcTree)
 					if m.diskWS.ActiveTree == srcTree {

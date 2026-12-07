@@ -1,0 +1,221 @@
+{
+  "brandSub": "ネイティブ GPU AI エージェント統合コンソール",
+  "nav": {
+    "stage": "3D ステージ",
+    "previews": "実機 UI",
+    "features": "コア機能",
+    "storage": "5層エンジン",
+    "ecosystem": "31 Agent",
+    "architecture": "アーキテクチャ",
+    "download": "ダウンロード v1"
+  },
+  "actions": {
+    "downloadNow": "Windows v1 をダウンロード",
+    "enterExplode": "3D 分解ビュー",
+    "enterPureMode": "没入 3D スタジオ",
+    "exitPureMode": "スタジオ終了 (Esc)",
+    "browserFullscreen": "ブラウザ全画面",
+    "exitBrowserFullscreen": "全画面を終了",
+    "hideHud": "UI 非表示 (H)",
+    "showHud": "UI 表示 (H)",
+    "exportSnapshot": "高解像度画像を保存",
+    "snapshotSaved": "保存しました",
+    "speedLabel": "フロー速度",
+    "resetCamera": "視点リセット",
+    "autoRotateOn": "自動回転を停止",
+    "autoRotateOff": "自動回転を開始",
+    "hotspotsOn": "ピンを非表示",
+    "hotspotsOff": "ピンを表示",
+    "themeToLight": "ライトへ切替",
+    "themeToDark": "ダークへ切替",
+    "langSwitch": "EN",
+    "copy": "コピー",
+    "copied": "コピー済",
+    "inspectIn3d": "3D ステージでこの層を見る",
+    "zoomIn": "拡大",
+    "zoomOut": "縮小"
+  },
+  "appearancePanel": {
+    "buttonLabel": "テーマ外観",
+    "menuLabel": "メニュー",
+    "system": "システム連動",
+    "dark": "ダーク",
+    "light": "ライト",
+    "modern": "モダン質感",
+    "guofeng": "東洋雅趣",
+    "classic": "クラシック",
+    "autoLang": "システム言語に従う",
+    "syncHint": "17 種のテーマと明暗設定を自動保存し、3D ステージの照明パレットへ即座に反映します。"
+  },
+  "hero": {
+    "eyebrow": "GO 1.27 · MYGO NATIVE GPU UI · WEBVIEW2 不要 · RELEASE V1",
+    "titleLine1": "すべての AI コーディングエージェントを",
+    "titleLine2": "ネイティブ GPU で統合指揮",
+    "subtitle": "Electron / WebView2 のメモリ肥大化を排除。純 Go ネイティブ GPU 描画で Windows・WSL・SSH 上の 31 種の AI Agent、5 層ローカルデータ基盤、6 大公式プロトコル高速ゲートウェイ、Ghostty 並列ターミナルを一元統括します。",
+    "dragHint": "ドラッグで 360° 回転 · F キーで全画面 3D スタジオ · ピンをクリックで部品詳細",
+    "pureStudioTitle": "AgentDeck Nexus Rig · 没入 3D スタジオ",
+    "pureStudioHint": "左ドラッグ回転 · ホイール拡大縮小 · 右ドラッグ移動 · ダブルクリック初期化 · H で UI 非表示 · Esc で終了",
+    "kpiStrip": [
+      {
+        "value": "31 種",
+        "label": "AI Agent を一元管理"
+      },
+      {
+        "value": "20 基",
+        "label": "疎結合垂直モジュール"
+      },
+      {
+        "value": "5 層",
+        "label": "組込みデータエンジン"
+      },
+      {
+        "value": "0 MB",
+        "label": "WebView2 / Electron 不要"
+      },
+      {
+        "value": "2.35秒",
+        "label": "NTFS MFT 317万件スキャン"
+      },
+      {
+        "value": "16 言語",
+        "label": "即時切替 & RTL 対応"
+      }
+    ]
+  },
+  "controls": {
+    "cameraGroup": "カメラ視点",
+    "materialGroup": "シェーダー材質",
+    "explodeLabel": "物理分解ビュー",
+    "displayGroup": "3D 画面表示",
+    "presets": {
+      "overview": "全体ビュー",
+      "storage": "5層スタック",
+      "gateway": "プロトコル網",
+      "workstation": "GPU 画面",
+      "blueprint": "上面トポロジー"
+    },
+    "materials": {
+      "obsidian": "黒曜メタル",
+      "ceramic": "セラミック白",
+      "wireframe": "CAD ワイヤー",
+      "hologram": "ホロ透過"
+    },
+    "screens": {
+      "agents_dark": "Agent 設定",
+      "terminal_dark": "並列ターミナル",
+      "gateway_dark": "プロトコルGW",
+      "software_dark": "ソフト管理",
+      "agents_light": "ライト表示",
+      "canvas_light": "無限キャンバス"
+    }
+  },
+  "previews": {
+    "eyebrow": "REAL 2X NATIVE GPU CAPTURE",
+    "title": "無加工の実機画面 · すべてネイティブ GPU 直出力",
+    "subtitle": "AgentDeck の 2560×1600 ネイティブ GPU レンダラーから直接収録。ダーク/ライト切替、無限キャンバス、並列ターミナル、ローカルゲートウェイ、ソフト管理、16 言語 RTL に対応。",
+    "nativeResLabel": "ネイティブ描画解像度",
+    "pipelineLabel": "描画パイプライン",
+    "inspectOn3d": "上部 3D フローティング画面で表示",
+    "items": [
+      {
+        "id": "agents_dark",
+        "tab": "Agent 設定ハブ",
+        "badge": "ダークモード · 上流ワンクリック切替",
+        "title": "31 種の Agent 自動検出と複数設定ファイルの原子切替",
+        "desc": "デスクトップ・IDE・CLI・拡張機能の形態や OAuth/API 認証・実効エンドポイントを自動識別し、リスト直下で上流プロファイルを安全に一発切替します。",
+        "src": "./previews/agents_dark.webp"
+      },
+      {
+        "id": "terminal_dark",
+        "tab": "並列ターミナル司令塔",
+        "badge": "ConPTY + Ghostty VT",
+        "title": "WSL Agent 並列セッション × Windows サービスドロワー",
+        "desc": "複数の WSL Agent と Windows 開発サーバーを同時監視する実務ワークフローに最適化。2×2 グリッド、状態通知レーダー、VS Code 行番号ジャンプを搭載。",
+        "src": "./previews/terminal_dark.webp"
+      },
+      {
+        "id": "canvas_light",
+        "tab": "無限キャンバス",
+        "badge": "ライトモード · Space ドラッグ移動",
+        "title": "固定ソースコード編集区 + 視錐台カリング無限画布",
+        "desc": "コードエディタは倍率固定で鮮明表示。無限画布は重なり・整列・ミニマップを備え、背面の端末を 34px バーに自動軽量化して 120fps を維持します。",
+        "src": "./previews/canvas_light.webp"
+      },
+      {
+        "id": "gateway_dark",
+        "tab": "プロトコルゲートウェイ",
+        "badge": "6プロトコル相互変換 · DuckDB 計測",
+        "title": "公式仕様準拠のルーティング・集約・フェイルオーバー",
+        "desc": "Direct / Routing / Aggregation の 3 モードで Claude / OpenAI / Gemini / Grok / Kiro の SSE ストリームと 429/5xx 自動フェイルオーバーを忠実に制御。",
+        "src": "./previews/gateway_dark.webp"
+      },
+      {
+        "id": "sessions_light",
+        "tab": "統合セッション履歴",
+        "badge": "Zvec + FTS5 ミリ秒検索",
+        "title": "Windows と WSL を横断する全 Agent 会話検索ハブ",
+        "desc": "ネイティブ GPU Markdown 描画、思考チェーン折りたたみ、ツール呼び出し Diff 集計、ターン目次からワンクリックで内蔵端末にセッション再開。",
+        "src": "./previews/sessions_light.webp"
+      },
+      {
+        "id": "software_dark",
+        "tab": "ソフト完全管理",
+        "badge": "18ms 棚卸し · 残留ファイル深層解析",
+        "title": "高速 Win32 / Store インベントリと信頼度別残留クリーンアップ",
+        "desc": "MSI / Inno / NSIS / WiX / Squirrel / AppX を自動分類し、サイレント一括削除、ごみ箱保護、レジストリバックアップ、ファイルロック解除を提供。",
+        "src": "./previews/software_dark.webp"
+      },
+      {
+        "id": "about_rtl_ar",
+        "tab": "16 言語 & RTL",
+        "badge": "アラビア語完全論理ミラーリング",
+        "title": "再起動不要の 16 言語ホット切替と丸文字フォント統合",
+        "desc": "ロックフリー O(1) フラット JSON 辞書で即時切替。アラビア語 RTL レイアウトを完全ミラーしつつ、コード・端末・パス・API キーは厳格に LTR 固定。",
+        "src": "./previews/about_rtl_ar.webp"
+      }
+    ]
+  },
+  "bento": {
+    "eyebrow": "CAPABILITY MATRIX · 20 VERTICAL MODULES",
+    "title": "AI 設定管理から OS 運用まで一貫したエンジニアリング",
+    "subtitle": "単なる Web ラッパーではなく、すべての機能を OS ネイティブ API と公式 CLI 仕様に厳密準拠して構築。"
+  },
+  "storage": {
+    "eyebrow": "FIVE-TIER EMBEDDED DATA ENGINE",
+    "title": "Redis・SQL・LSM・ClickHouse・ベクトル検索を単一バイナリに凝縮",
+    "subtitle": "外部デーモン不要。ポータブル版はすべてのデータを .\\data\\ に完全隔離。各層カードをクリックすると上部 3D モデルの対応ウェハーへズームします。"
+  },
+  "ecosystem": {
+    "eyebrow": "31 AI AGENTS · WINDOWS + WSL + SSH",
+    "title": "主要 31 種の AI コーディングエージェントを一つの画面で統括",
+    "subtitle": "第 1 梯隊 8 種の深層ドライバ + 第 2 梯隊 23 種の宣言型ドライバを搭載。公式バンドルアイコンとともに梯隊・形態別に即時フィルタ可能。",
+    "filterAll": "全 31 種",
+    "filterCore": "主力 8 種",
+    "filterExtended": "拡張 23 種",
+    "searchPlaceholder": "Agent 名・設定形式・プロトコルを検索…"
+  },
+  "architecture": {
+    "eyebrow": "CLEAN SLATE MODULAR MONOLITH · GO AST GUARDED",
+    "title": "4 層同心円アーキテクチャ + 20 独立業務モジュール",
+    "subtitle": "app/arch_guard_test.go の Go AST 門番テストで L0→L4 単方向依存を継続保証。同層モジュール間の相互 import を厳禁し、1 フォルダ削除で機能を完全撤去可能。"
+  },
+  "download": {
+    "eyebrow": "RELEASE V1 · DUAL DISTRIBUTION · VERIFIED SHA256",
+    "title": "ポータブル ZIP & NSIS インストーラー（SHA256 自動検証）",
+    "subtitle": "単一整数バージョニング（v1 / v2 / v3）を採用し、更新前の自動スナップショットと SHA256 検証を標準搭載。Nginx の /releases/update-windows-amd64.json で自動同期。",
+    "portableTitle": "ポータブル版 (Windows x64 ZIP)",
+    "portableDesc": "解凍するだけですぐ起動。portable.flag、ghostty-vt.dll、zvec_c_api.dll を同梱し、全設定・DB・ログを .\\data\\ 内に完全隔離します。",
+    "portableCta": "ポータブル ZIP をダウンロード",
+    "installerTitle": "Windows インストーラー (NSIS EXE)",
+    "installerDesc": "UAC 不要で %LOCALAPPDATA%\\Programs\\agent_deck へ導入。16 言語ウィザード、データ保持の上書き更新、安全なアンインストールに対応。",
+    "installerCta": "インストーラー EXE をダウンロード",
+    "shaLabel": "SHA256 チェックサム",
+    "cliTitle": "CLI クイック起動 & 自動化オプション",
+    "deployHintTitle": "Jenkins + Nginx 静的ホスティング対応済",
+    "deployHintDesc": "website/Jenkinsfile と nginx_site.conf を同梱。新ビルドと update-windows-amd64.json を /releases/ に配置するだけでサイト表示が自動更新されます。"
+  },
+  "footer": {
+    "tagline": "マルチ AI エージェント向け次世代ネイティブ GPU コンソール · Go 1.27 + MyGo + 5 層データエンジン",
+    "builtWith": "独自 Three.js PBR/GLSL エンジンによる 3D 展示 · 外部 CDN 不要 · オフライン静的配信対応"
+  }
+}

@@ -26,6 +26,7 @@ func recheckWrite(t *testing.T, p, s string) {
 	}
 }
 func TestQuickstartFixPowerShellSmartQuoteInjection(t *testing.T) {
+	t.Parallel()
 	g := BuildQuickstartManualGuide(QuickstartApplyRequest{TargetID: "copilot", Env: envscan.Environment{Kind: envscan.KindWindows}, BaseURL: "https://relay.example/v1", APIKey: "fake\u2019; Write-Output RECHECK_INJECTION_MARKER; #", Model: "model"})
 	p := filepath.Join(t.TempDir(), "snippet.ps1")
 	recheckWrite(t, p, "\ufeff"+g.EnvSnippet)
@@ -40,6 +41,7 @@ func TestQuickstartFixPowerShellSmartQuoteInjection(t *testing.T) {
 	}
 }
 func TestQuickstartFixRollbackFailureSilent(t *testing.T) {
+	t.Parallel()
 	p := filepath.Join(t.TempDir(), "target.json")
 	snap := filepath.Join(t.TempDir(), "snapshot.json")
 	recheckWrite(t, p, `{"key":"new"}`)
@@ -67,6 +69,7 @@ func TestQuickstartFixRollbackFailureSilent(t *testing.T) {
 	t.Log("locked target and recovery snapshot remain available")
 }
 func TestQuickstartFixOpenURLRejectsValidQuery(t *testing.T) {
+	t.Parallel()
 	u, e := validateExternalURL("https://relay.example/register?plan=pro&source=docs")
 	if e != nil || !strings.Contains(u, "&source=docs") {
 		t.Fatal(u, e)
@@ -74,6 +77,7 @@ func TestQuickstartFixOpenURLRejectsValidQuery(t *testing.T) {
 }
 
 func TestQuickstartFixCodexCommandAuthConflict(t *testing.T) {
+	t.Parallel()
 	h := t.TempDir()
 	cfg := filepath.Join(h, ".codex", "config.toml")
 	recheckWrite(t, cfg, "model_provider = \"custom\"\n[model_providers.custom]\nname = \"Old\"\nbase_url = \"https://old.example/v1\"\n[model_providers.custom.auth]\ncommand = \"echo\"\n")
@@ -88,6 +92,7 @@ func TestQuickstartFixCodexCommandAuthConflict(t *testing.T) {
 }
 
 func TestQuickstartFixPowerShellAllQuotesRoundTrip(t *testing.T) {
+	t.Parallel()
 	values := []string{"a'b", "a\u2018; Write-Output INJECTED; #", "a\u2019; Write-Output INJECTED; #", "a\u201a; Write-Output INJECTED; #", "a\u201b; Write-Output INJECTED; #", "$(Write-Output INJECTED)`\"\\hello"}
 	script := "\ufeff"
 	var want []string
@@ -105,6 +110,7 @@ func TestQuickstartFixPowerShellAllQuotesRoundTrip(t *testing.T) {
 	}
 }
 func TestQuickstartFixUniversalRollsBackEarlierClients(t *testing.T) {
+	t.Parallel()
 	h := t.TempDir()
 	old := map[string]string{".claude/settings.json": `{"env":{"ANTHROPIC_AUTH_TOKEN":"old"}}`, ".codex/config.toml": "model = \"old\"\n", ".codex/auth.json": `{"OPENAI_API_KEY":"old"}`, ".gemini/settings.json": "{broken"}
 	for path, body := range old {
@@ -125,6 +131,7 @@ func TestQuickstartFixUniversalRollsBackEarlierClients(t *testing.T) {
 	}
 }
 func TestQuickstartFixRollbackResultRetainsFailures(t *testing.T) {
+	t.Parallel()
 	h := t.TempDir()
 	path := filepath.Join(h, "target.json")
 	recheckWrite(t, path, `{"key":"new"}`)
@@ -135,6 +142,7 @@ func TestQuickstartFixRollbackResultRetainsFailures(t *testing.T) {
 	}
 }
 func TestQuickstartFixCodexNestedAuth(t *testing.T) {
+	t.Parallel()
 	h := t.TempDir()
 	path := filepath.Join(h, ".codex", "config.toml")
 	recheckWrite(t, path, "model_provider = \"custom\"\n[model_providers.custom]\nname = \"Old\"\n[model_providers.custom.auth]\ncommand = \"echo\"\n[model_providers.custom.auth.env]\nOLD = \"old\"\n[mcp_servers.keep]\ncommand = \"keep\"\n")

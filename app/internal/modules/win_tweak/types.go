@@ -118,6 +118,8 @@ func EffectLabel(e EffectTiming) string {
 // MinBuildLabel 返回可读的最低 Windows 版本要求文案（供低版本系统置灰提示）
 func MinBuildLabel(minBuild int) string {
 	switch {
+	case minBuild >= 26200:
+		return i18n.Lookup("t_wintweak_ui_req_win11_25h2", "需 Windows 11 25H2+")
 	case minBuild >= 26100:
 		return i18n.Lookup("t_wintweak_ui_req_win11_24h2", "需 Windows 11 24H2+")
 	case minBuild >= 22631:
@@ -131,6 +133,14 @@ func MinBuildLabel(minBuild int) string {
 	default:
 		return i18n.Lookup("t_wintweak_ui_req_unsupported_os", "当前系统不支持")
 	}
+}
+
+// MaxBuildLabel 返回可读的最高 Windows 版本限制文案（供仅限旧系统项展示）
+func MaxBuildLabel(maxBuild int) string {
+	if maxBuild > 0 && maxBuild < 22000 {
+		return i18n.Lookup("t_wintweak_ui_req_win10_only", "仅限 Windows 10")
+	}
+	return i18n.Lookup("t_wintweak_ui_req_unsupported_os", "当前系统不支持")
 }
 
 // TweakKind 区分二元开关与多档选项
@@ -149,6 +159,7 @@ const (
 	RegSZ          RegValueKind = "sz"
 	RegExpandSZ    RegValueKind = "expand_sz"
 	RegBinary      RegValueKind = "binary"
+	RegRaw         RegValueKind = "raw"
 	RegDeleteValue RegValueKind = "delete_value"
 	RegDeleteKey   RegValueKind = "delete_key"
 	RegCreateKey   RegValueKind = "create_key"
@@ -163,6 +174,7 @@ type RegOp struct {
 	DWORDValue  uint32       `json:"dwordValue,omitempty"`
 	StringValue string       `json:"stringValue,omitempty"`
 	BinaryValue []byte       `json:"binaryValue,omitempty"`
+	RawType     uint32       `json:"rawType,omitempty"`
 }
 
 // RegTarget 指定单条注册表读取目标
@@ -183,6 +195,19 @@ type RegSnapshotValue struct {
 	DWORDValue  uint32       `json:"dwordValue,omitempty"`
 	StringValue string       `json:"stringValue,omitempty"`
 	BinaryValue []byte       `json:"binaryValue,omitempty"`
+	RawType     uint32       `json:"rawType,omitempty"`
+}
+
+type RegTreeKey struct {
+	Path   string             `json:"path"`
+	Values []RegSnapshotValue `json:"values,omitempty"`
+}
+
+type RegTreeSnapshot struct {
+	Root    string       `json:"root"`
+	Path    string       `json:"path"`
+	Existed bool         `json:"existed"`
+	Keys    []RegTreeKey `json:"keys,omitempty"`
 }
 
 // TweakOption 描述一个可选状态（开关的启用/关闭或多档枚举项）
@@ -192,15 +217,23 @@ type TweakOption struct {
 	Hint  string `json:"hint,omitempty"`
 }
 
+// RegMatchOverride 描述在主规则前按序判定的辅助注册表键/值覆盖项（用于多键组合策略精准读回）
+type RegMatchOverride struct {
+	Target   RegTarget         `json:"target"`
+	Kind     RegValueKind      `json:"kind,omitempty"`
+	ValueMap map[string]string `json:"valueMap,omitempty"`
+}
+
 // RegMatchRule 描述根据某个注册表键/值反推当前状态值的规则
 type RegMatchRule struct {
-	Target      RegTarget    `json:"target"`
-	CheckKey    bool         `json:"checkKey,omitempty"`    // true 表示以键是否存在判断状态
-	ExistsValue string       `json:"existsValue,omitempty"` // 键存在时映射的值
-	AbsentValue string       `json:"absentValue,omitempty"` // 键不存在时映射的值
-	Kind        RegValueKind `json:"kind,omitempty"`
-	ValueMap    map[string]string `json:"valueMap,omitempty"` // 原始值字符串 -> 选项值
-	MissingVal  string       `json:"missingVal,omitempty"`    // 键或值不存在时的默认映射
+	Target      RegTarget          `json:"target"`
+	Overrides   []RegMatchOverride `json:"overrides,omitempty"`   // 优先于 Target 判定的辅助键规则
+	CheckKey    bool               `json:"checkKey,omitempty"`    // true 表示以键是否存在判断状态
+	ExistsValue string             `json:"existsValue,omitempty"` // 键存在时映射的值
+	AbsentValue string             `json:"absentValue,omitempty"` // 键不存在时映射的值
+	Kind        RegValueKind       `json:"kind,omitempty"`
+	ValueMap    map[string]string  `json:"valueMap,omitempty"`   // 原始值字符串 -> 选项值
+	MissingVal  string             `json:"missingVal,omitempty"` // 键或值不存在时的默认映射
 }
 
 // TweakSpec 声明式定义一项 Windows 10/11 调优能力（借鉴 WinUtil + Sophia Script 透明可控设计）
@@ -217,7 +250,9 @@ type TweakSpec struct {
 	Scope            ApplyScope         `json:"scope"`
 	Effect           EffectTiming       `json:"effect"`
 	Recommended      bool               `json:"recommended"`
-	MinBuild         int                `json:"minBuild,omitempty"` // 0 表示 Win10/11 通用；22000=Win11+；22621=Win11 22H2+；26100=Win11 24H2+
+	MinBuild         int                `json:"minBuild,omitempty"`   // 0 表示 Win10/11 通用；22000=Win11+；22621=Win11 22H2+；26100=Win11 24H2+；26200=Win11 25H2+
+	MaxBuild         int                `json:"maxBuild,omitempty"`   // 0 表示无上限；21999=仅限 Win10
+	RequiresS0       bool               `json:"requiresS0,omitempty"` // true 表示需要设备固件支持 S0 现代待机
 	DefaultValue     string             `json:"defaultValue"`
 	RecommendedValue string             `json:"recommendedValue"`
 	Options          []TweakOption      `json:"options"`
@@ -286,40 +321,41 @@ type PresetSpec struct {
 
 // PlannedChange 描述应用前的单条预览差异
 type PlannedChange struct {
-	Spec         TweakSpec `json:"spec"`
-	BeforeValue  string    `json:"beforeValue"`
-	BeforeLabel  string    `json:"beforeLabel"`
-	AfterValue   string    `json:"afterValue"`
-	AfterLabel   string    `json:"afterLabel"`
-	NoOp         bool      `json:"noOp"`
+	Spec        TweakSpec `json:"spec"`
+	BeforeValue string    `json:"beforeValue"`
+	BeforeLabel string    `json:"beforeLabel"`
+	AfterValue  string    `json:"afterValue"`
+	AfterLabel  string    `json:"afterLabel"`
+	NoOp        bool      `json:"noOp"`
 }
 
 // SystemOverview 汇总当前 Windows 系统版本、权限、UCPD/Defender 态势与基本硬件信息
 type SystemOverview struct {
-	OSName              string    `json:"osName"`
-	DisplayVersion      string    `json:"displayVersion"`
-	BuildNumber         int       `json:"buildNumber"`
-	FullBuild           string    `json:"fullBuild"`
-	Arch                string    `json:"arch"`
-	IsWin11             bool      `json:"isWin11"`
-	IsAdmin             bool      `json:"isAdmin"`
-	CPU                 string    `json:"cpu"`
-	MemoryTotalGB       float64   `json:"memoryTotalGb"`
-	GPU                 string    `json:"gpu"`
-	DiskSummary         string    `json:"diskSummary"`
-	UCPDServiceDisabled bool      `json:"ucpdServiceDisabled"`
-	UCPDTaskDisabled    bool      `json:"ucpdTaskDisabled"`
-	UCPDStatusLabel     string    `json:"ucpdStatusLabel"`
-	DefenderPresent     bool      `json:"defenderPresent"`
-	DefenderRunning     bool      `json:"defenderRunning"`
-	DefenderRealtime    bool      `json:"defenderRealtime"`
-	DefenderTamper      bool      `json:"defenderTamper"`
-	DefenderStatusLabel string    `json:"defenderStatusLabel"`
-	WinGetAvailable     bool      `json:"wingetAvailable"`
-	WinGetVersion       string    `json:"wingetVersion"`
-	PowerShellPath      string    `json:"powerShellPath"`
-	ScannedAt           time.Time `json:"scannedAt"`
-	ElapsedMs           int64     `json:"elapsedMs"`
+	OSName                string    `json:"osName"`
+	DisplayVersion        string    `json:"displayVersion"`
+	BuildNumber           int       `json:"buildNumber"`
+	FullBuild             string    `json:"fullBuild"`
+	Arch                  string    `json:"arch"`
+	IsWin11               bool      `json:"isWin11"`
+	IsAdmin               bool      `json:"isAdmin"`
+	CPU                   string    `json:"cpu"`
+	MemoryTotalGB         float64   `json:"memoryTotalGb"`
+	GPU                   string    `json:"gpu"`
+	DiskSummary           string    `json:"diskSummary"`
+	UCPDServiceDisabled   bool      `json:"ucpdServiceDisabled"`
+	UCPDTaskDisabled      bool      `json:"ucpdTaskDisabled"`
+	UCPDStatusLabel       string    `json:"ucpdStatusLabel"`
+	DefenderPresent       bool      `json:"defenderPresent"`
+	DefenderRunning       bool      `json:"defenderRunning"`
+	DefenderRealtime      bool      `json:"defenderRealtime"`
+	DefenderTamper        bool      `json:"defenderTamper"`
+	DefenderStatusLabel   string    `json:"defenderStatusLabel"`
+	WinGetAvailable       bool      `json:"wingetAvailable"`
+	WinGetVersion         string    `json:"wingetVersion"`
+	PowerShellPath        string    `json:"powerShellPath"`
+	SupportsModernStandby bool      `json:"supportsModernStandby"`
+	ScannedAt             time.Time `json:"scannedAt"`
+	ElapsedMs             int64     `json:"elapsedMs"`
 }
 
 // AppXApp 描述 Windows 内置预装 UWP/MSIX 应用项
@@ -392,35 +428,36 @@ type SnapshotPayload struct {
 	SystemBuild   string             `json:"systemBuild"`
 	Changes       []SnapshotChange   `json:"changes"`
 	RegSnapshots  []RegSnapshotValue `json:"regSnapshots,omitempty"`
+	RegTrees      []RegTreeSnapshot  `json:"regTrees,omitempty"`
 	SpecialBefore map[string]string  `json:"specialBefore,omitempty"`
 }
 
 // SnapshotChange 记录快照中某项调优的前后对比信息
 type SnapshotChange struct {
-	SpecID      string `json:"specId"`
-	Title       string `json:"title"`
-	BeforeValue string `json:"beforeValue"`
-	BeforeLabel string `json:"beforeLabel"`
-	AfterValue  string `json:"afterValue"`
-	AfterLabel  string `json:"afterLabel"`
-	Scope       ApplyScope `json:"scope"`
+	SpecID      string       `json:"specId"`
+	Title       string       `json:"title"`
+	BeforeValue string       `json:"beforeValue"`
+	BeforeLabel string       `json:"beforeLabel"`
+	AfterValue  string       `json:"afterValue"`
+	AfterLabel  string       `json:"afterLabel"`
+	Scope       ApplyScope   `json:"scope"`
 	Effect      EffectTiming `json:"effect"`
 }
 
 // ApplyResult 返回单次或批量应用调优后的执行结果与回退凭据
 type ApplyResult struct {
-	ActionTitle      string           `json:"actionTitle"`
-	AppliedCount     int              `json:"appliedCount"`
-	SkippedCount     int              `json:"skippedCount"`
-	UsedElevation    bool             `json:"usedElevation"`
-	NeedsExplorer    bool             `json:"needsExplorer"`
-	NeedsSignOut     bool             `json:"needsSignOut"`
-	NeedsReboot      bool             `json:"needsReboot"`
-	SnapshotPath     string           `json:"snapshotPath,omitempty"`
-	BaselineCreated  bool             `json:"baselineCreated"`
-	ChangeRecordID   string           `json:"changeRecordId,omitempty"`
-	DiffPreview      string           `json:"diffPreview"`
-	AppliedChanges   []SnapshotChange `json:"appliedChanges"`
+	ActionTitle     string           `json:"actionTitle"`
+	AppliedCount    int              `json:"appliedCount"`
+	SkippedCount    int              `json:"skippedCount"`
+	UsedElevation   bool             `json:"usedElevation"`
+	NeedsExplorer   bool             `json:"needsExplorer"`
+	NeedsSignOut    bool             `json:"needsSignOut"`
+	NeedsReboot     bool             `json:"needsReboot"`
+	SnapshotPath    string           `json:"snapshotPath,omitempty"`
+	BaselineCreated bool             `json:"baselineCreated"`
+	ChangeRecordID  string           `json:"changeRecordId,omitempty"`
+	DiffPreview     string           `json:"diffPreview"`
+	AppliedChanges  []SnapshotChange `json:"appliedChanges"`
 }
 
 // FormatSystemReport 生成适合一键复制分享的本机系统与调优概览文本（按当前语言输出）

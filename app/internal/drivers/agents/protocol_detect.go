@@ -2,7 +2,6 @@ package registry
 
 import (
 	"net/url"
-	"os"
 	"strings"
 
 	"agent_deck/internal/core/config"
@@ -16,6 +15,16 @@ import (
 //   - label: 面向界面的清晰协议展示名（如 Claude Messages / OpenAI Responses / Grok Responses / Amazon Kiro）
 //   - wirePath: 实际请求路径或底层传输说明（如 /v1/messages、/v1/responses、/v1/chat/completions、/v1beta/models、AWS EventStream）
 func ResolveEffectiveProtocol(agent DiscoveredAgent, auth EndpointAuthInfo) (code, label, wirePath string) {
+	return resolveEffectiveProtocol(agent, auth, true)
+}
+
+// ResolveEffectiveProtocolNoIO 纯内存解析 Agent 协议（跳过 DetectFromConfig 磁盘读取），
+// 专供 UI 渲染帧在缺少预计算字段时安全兜底，确保渲染主线程零磁盘 I/O。
+func ResolveEffectiveProtocolNoIO(agent DiscoveredAgent, auth EndpointAuthInfo) (code, label, wirePath string) {
+	return resolveEffectiveProtocol(agent, auth, false)
+}
+
+func resolveEffectiveProtocol(agent DiscoveredAgent, auth EndpointAuthInfo, allowDiskRead bool) (code, label, wirePath string) {
 	// 1. 云厂商托管轨道优先（Bedrock / Vertex / Foundry）
 	switch auth.Kind {
 	case AuthKindCloudBedrock:
@@ -64,8 +73,10 @@ func ResolveEffectiveProtocol(agent DiscoveredAgent, auth EndpointAuthInfo) (cod
 			}
 			return wp.Code, wp.Label, wp.WirePath
 		case wp.DetectFromConfig:
-			if c, l, w, ok := detectOpenCodeWireProtocol(agent, endpoint); ok {
-				return c, l, w
+			if allowDiskRead {
+				if c, l, w, ok := detectOpenCodeWireProtocol(agent, endpoint); ok {
+					return c, l, w
+				}
 			}
 		case wp.Code != "":
 			if wp.AllowVendorRefine {
@@ -112,7 +123,7 @@ func detectOpenCodeWireProtocol(agent DiscoveredAgent, endpoint string) (code, l
 	if cfgPath == "" {
 		return "", "", "", false
 	}
-	raw, err := os.ReadFile(cfgPath)
+	raw, err := readCachedFile(cfgPath)
 	if err != nil {
 		return "", "", "", false
 	}

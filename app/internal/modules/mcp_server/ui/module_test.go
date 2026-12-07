@@ -133,25 +133,25 @@ func (f *fakeMCPHost) SaveConfigAsync() {
 	f.saveConfigCnt++
 	f.mu.Unlock()
 }
-func (f *fakeMCPHost) Layout() appcfg.DataLayout     { return appcfg.DataLayout{} }
-func (f *fakeMCPHost) DataDir() string               { return f.dataDir }
-func (f *fakeMCPHost) SnapDir() string               { return filepath.Join(f.dataDir, "snapshots") }
-func (f *fakeMCPHost) ConfigPath() string            { return f.cfgPath }
-func (f *fakeMCPHost) Hub() *storage.Hub             { return f.hub }
-func (f *fakeMCPHost) Writable() bool                { return true }
-func (f *fakeMCPHost) IsDemo() bool                  { return f.demo }
-func (f *fakeMCPHost) IsDev() bool                   { return false }
-func (f *fakeMCPHost) DisableDesktop() bool          { return true }
-func (f *fakeMCPHost) IsRTL() bool                   { return false }
-func (f *fakeMCPHost) IsCJK() bool                   { return false }
-func (f *fakeMCPHost) EffectiveLocale() string       { return "en" }
-func (f *fakeMCPHost) StartedAt() time.Time          { return time.Now() }
-func (f *fakeMCPHost) Query() string                 { return "" }
-func (f *fakeMCPHost) SetQuery(string)               {}
-func (f *fakeMCPHost) Window() *mygo.Window          { return nil }
-func (f *fakeMCPHost) Overlays() *host.OverlayStack  { return f.overlays }
-func (f *fakeMCPHost) Events() *uistore.EventBus     { return f.events }
-func (f *fakeMCPHost) Services() *host.ServiceStore  { return f.services }
+func (f *fakeMCPHost) Layout() appcfg.DataLayout    { return appcfg.DataLayout{} }
+func (f *fakeMCPHost) DataDir() string              { return f.dataDir }
+func (f *fakeMCPHost) SnapDir() string              { return filepath.Join(f.dataDir, "snapshots") }
+func (f *fakeMCPHost) ConfigPath() string           { return f.cfgPath }
+func (f *fakeMCPHost) Hub() *storage.Hub            { return f.hub }
+func (f *fakeMCPHost) Writable() bool               { return true }
+func (f *fakeMCPHost) IsDemo() bool                 { return f.demo }
+func (f *fakeMCPHost) IsDev() bool                  { return false }
+func (f *fakeMCPHost) DisableDesktop() bool         { return true }
+func (f *fakeMCPHost) IsRTL() bool                  { return false }
+func (f *fakeMCPHost) IsCJK() bool                  { return false }
+func (f *fakeMCPHost) EffectiveLocale() string      { return "en" }
+func (f *fakeMCPHost) StartedAt() time.Time         { return time.Now() }
+func (f *fakeMCPHost) Query() string                { return "" }
+func (f *fakeMCPHost) SetQuery(string)              {}
+func (f *fakeMCPHost) Window() *mygo.Window         { return nil }
+func (f *fakeMCPHost) Overlays() *host.OverlayStack { return f.overlays }
+func (f *fakeMCPHost) Events() *uistore.EventBus    { return f.events }
+func (f *fakeMCPHost) Services() *host.ServiceStore { return f.services }
 func (f *fakeMCPHost) SaveQueues() *host.SaveCoordinator {
 	return f.saveQueues
 }
@@ -522,8 +522,8 @@ func TestMCPServerHeadlessRender(t *testing.T) {
 
 	for _, pal := range palettes {
 		p := pal
-		testerPanel := ui.NewTester(func(c *ui.Context) {
-			m.RenderPanel(c, p)
+		testerPanel := ui.NewTester(func() {
+			m.RenderPanel(p)
 		}, 1000, 820)
 
 		// Stopped + stdio
@@ -542,8 +542,8 @@ func TestMCPServerHeadlessRender(t *testing.T) {
 		// Error state + standalone Render()
 		m.state.running = false
 		m.state.lastErr = "bind failed"
-		testerFull := ui.NewTester(func(c *ui.Context) {
-			m.Render(c, p)
+		testerFull := ui.NewTester(func() {
+			m.Render(p)
 		}, 1100, 860)
 		testerFull.Frame()
 	}

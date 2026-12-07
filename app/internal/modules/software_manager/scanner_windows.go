@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -43,25 +44,160 @@ func (w *windowsBackend) IsElevated() bool {
 	return windows.GetCurrentProcessToken().IsElevated()
 }
 
-// ScanWin32Registry 纯 Go 零子进程直读 HKLM(64/32) 与 HKCU 卸载注册表，毫秒级产出全量桌面软件列表。
-func (w *windowsBackend) ScanWin32Registry(ctx context.Context) ([]SoftwareEntry, error) {
-	roots := []struct {
-		rootKey  winreg.Key
-		rootName string
-		regPath  string
-		source   SoftwareSource
-		arch     string
-		scope    string
-	}{
-		{winreg.LOCAL_MACHINE, "HKLM", `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`, SourceWin32X64, "x64", "machine"},
-		{winreg.LOCAL_MACHINE, "HKLM", `SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`, SourceWin32X86, "x86", "machine"},
-		{winreg.CURRENT_USER, "HKCU", `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`, SourceWin32User, "x64", "user"},
+type win32UninstallRoot struct {
+	rootKey  winreg.Key
+	rootName string
+	regPath  string
+	source   SoftwareSource
+	arch     string
+	scope    string
+}
+
+var win32UninstallRoots = []win32UninstallRoot{
+	{winreg.LOCAL_MACHINE, "HKLM", `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`, SourceWin32X64, "x64", "machine"},
+	{winreg.LOCAL_MACHINE, "HKLM", `SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`, SourceWin32X86, "x86", "machine"},
+	{winreg.CURRENT_USER, "HKCU", `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`, SourceWin32User, "x64", "user"},
+}
+
+// readWin32UninstallEntry 读取单个 Win32 Uninstall 注册表子键并构造完整 SoftwareEntry（供全量扫描与单键孤儿复核共用）。
+func readWin32UninstallEntry(r win32UninstallRoot, fullSubPath, sub string) (SoftwareEntry, bool) {
+	sk, serr := winreg.OpenKey(r.rootKey, fullSubPath, winreg.QUERY_VALUE)
+	if serr != nil {
+		return SoftwareEntry{}, false
 	}
 
+	disp, _, _ := sk.GetStringValue("DisplayName")
+	disp = strings.TrimSpace(disp)
+	if disp == "" {
+		_ = sk.Close()
+		return SoftwareEntry{}, false
+	}
+
+	ver, _, _ := sk.GetStringValue("DisplayVersion")
+	pub, _, _ := sk.GetStringValue("Publisher")
+	dateRaw, _, _ := sk.GetStringValue("InstallDate")
+	loc, _, _ := sk.GetStringValue("InstallLocation")
+	ico, _, _ := sk.GetStringValue("DisplayIcon")
+	uninst, _, _ := sk.GetStringValue("UninstallString")
+	quietUninst, _, _ := sk.GetStringValue("QuietUninstallString")
+	modifyPath, _, _ := sk.GetStringValue("ModifyPath")
+	helpLink, _, _ := sk.GetStringValue("HelpLink")
+	urlAbout, _, _ := sk.GetStringValue("URLInfoAbout")
+	comments, _, _ := sk.GetStringValue("Comments")
+	parentKey, _, _ := sk.GetStringValue("ParentKeyName")
+	releaseType, _, _ := sk.GetStringValue("ReleaseType")
+	innoHint, _, _ := sk.GetStringValue("Inno Setup: Setup Version")
+	bundleCache, _, _ := sk.GetStringValue("BundleCachePath")
+	estKB, _, estErr := sk.GetIntegerValue("EstimatedSize")
+	sysCompVal, _, _ := sk.GetIntegerValue("SystemComponent")
+	winInstVal, _, _ := sk.GetIntegerValue("WindowsInstaller")
+	statInfo, statErr := sk.Stat()
+	_ = sk.Close()
+
+	// 过滤完全无卸载方式且标为系统更新补丁的噪声，仅保留可展示条目
+	isUpdate := strings.TrimSpace(parentKey) != "" ||
+		strings.EqualFold(strings.TrimSpace(releaseType), "Update") ||
+		strings.EqualFold(strings.TrimSpace(releaseType), "Hotfix") ||
+		strings.EqualFold(strings.TrimSpace(releaseType), "Security Update")
+	isSys := sysCompVal == 1
+
+	// 解析图标与可执行路径，必要时推断安装目录
+	cleanLoc := cleanRawWinDir(loc)
+	cleanIco, exePath := resolveDisplayIcon(ico)
+	uninstExe, _ := SplitWindowsCommandLine(uninst)
+	if cleanLoc == "" {
+		if exePath != "" {
+			cand := filepath.Dir(exePath)
+			if !IsProtectedFilePath(cand) {
+				cleanLoc = cand
+			}
+		} else if uninstExe != "" && !strings.EqualFold(filepath.Base(uninstExe), "msiexec.exe") {
+			cand := filepath.Dir(uninstExe)
+			if !IsProtectedFilePath(cand) && !strings.Contains(strings.ToLower(cand), `\package cache\`) {
+				cleanLoc = cand
+			}
+		}
+	}
+
+	// 格式化安装日期，缺失时回退注册表键最后写入时间
+	installDate := FormatInstallDate(dateRaw)
+	if installDate == "" && statErr == nil && statInfo != nil {
+		modTime := statInfo.ModTime()
+		if modTime.Year() >= 2000 && modTime.Year() <= 2100 {
+			installDate = modTime.Format("2006-01-02")
+		}
+	}
+
+	var sizeBytes int64
+	if estErr == nil && estKB > 0 && estKB < 1<<31 {
+		sizeBytes = int64(estKB) * 1024
+	}
+
+	kind := DetectInstallerKind(uninst, quietUninst, sub, innoHint, bundleCache, winInstVal == 1, r.source)
+
+	// 孤儿失效条目判定：非 MSI、非系统组件，且安装目录与卸载可执行文件均已不存在
+	isOrphan := false
+	if !isSys && !isUpdate && kind != InstallerMSI {
+		uninstMissing := false
+		if uninstExe != "" && filepath.IsAbs(uninstExe) {
+			if _, err := os.Stat(uninstExe); os.IsNotExist(err) {
+				uninstMissing = true
+			}
+		}
+		locMissing := cleanLoc == ""
+		if cleanLoc != "" {
+			_, locErr := os.Stat(cleanLoc)
+			locMissing = os.IsNotExist(locErr)
+		}
+		if uninstMissing && locMissing {
+			isOrphan = true
+		}
+	}
+
+	entry := SoftwareEntry{
+		ID:                   "reg:" + string(r.source) + ":" + sub,
+		DisplayName:          disp,
+		Version:              strings.TrimSpace(ver),
+		Publisher:            strings.TrimSpace(pub),
+		InstallDate:          installDate,
+		InstallDateRaw:       strings.TrimSpace(dateRaw),
+		SizeBytes:            sizeBytes,
+		Source:               r.source,
+		Arch:                 r.arch,
+		Scope:                r.scope,
+		InstallerKind:        kind,
+		InstallLocation:      cleanLoc,
+		DisplayIcon:          cleanIco,
+		ExePath:              exePath,
+		UninstallString:      strings.TrimSpace(uninst),
+		QuietUninstallString: strings.TrimSpace(quietUninst),
+		ModifyPath:           strings.TrimSpace(modifyPath),
+		RegistryRoot:         r.rootName,
+		RegistryKeyPath:      fullSubPath,
+		RegistrySubKey:       sub,
+		IsSystemComponent:    isSys,
+		IsUpdate:             isUpdate,
+		IsOrphaned:           isOrphan,
+		HelpLink:             strings.TrimSpace(helpLink),
+		URLInfoAbout:         strings.TrimSpace(urlAbout),
+		Comments:             strings.TrimSpace(comments),
+		WindowsInstaller:     winInstVal == 1,
+		BundleCachePath:      strings.TrimSpace(bundleCache),
+		InnoHint:             strings.TrimSpace(innoHint),
+	}
+	if prot, reason := IsProtectedApp(entry); prot {
+		entry.IsProtected = true
+		entry.ProtectedReason = reason
+	}
+	return entry, true
+}
+
+// ScanWin32Registry 纯 Go 零子进程直读 HKLM(64/32) 与 HKCU 卸载注册表，毫秒级产出全量桌面软件列表。
+func (w *windowsBackend) ScanWin32Registry(ctx context.Context) ([]SoftwareEntry, error) {
 	entries := make([]SoftwareEntry, 0, 256)
 	seen := make(map[string]bool, 256)
 
-	for _, r := range roots {
+	for _, r := range win32UninstallRoots {
 		if ctx.Err() != nil {
 			return entries, ctx.Err()
 		}
@@ -80,141 +216,16 @@ func (w *windowsBackend) ScanWin32Registry(ctx context.Context) ([]SoftwareEntry
 				return entries, ctx.Err()
 			}
 			fullSubPath := r.regPath + `\` + sub
-			sk, serr := winreg.OpenKey(r.rootKey, fullSubPath, winreg.QUERY_VALUE)
-			if serr != nil {
+			entry, ok := readWin32UninstallEntry(r, fullSubPath, sub)
+			if !ok {
 				continue
 			}
 
-			disp, _, _ := sk.GetStringValue("DisplayName")
-			disp = strings.TrimSpace(disp)
-			if disp == "" {
-				_ = sk.Close()
-				continue
-			}
-
-			ver, _, _ := sk.GetStringValue("DisplayVersion")
-			pub, _, _ := sk.GetStringValue("Publisher")
-			dateRaw, _, _ := sk.GetStringValue("InstallDate")
-			loc, _, _ := sk.GetStringValue("InstallLocation")
-			ico, _, _ := sk.GetStringValue("DisplayIcon")
-			uninst, _, _ := sk.GetStringValue("UninstallString")
-			quietUninst, _, _ := sk.GetStringValue("QuietUninstallString")
-			modifyPath, _, _ := sk.GetStringValue("ModifyPath")
-			helpLink, _, _ := sk.GetStringValue("HelpLink")
-			urlAbout, _, _ := sk.GetStringValue("URLInfoAbout")
-			comments, _, _ := sk.GetStringValue("Comments")
-			parentKey, _, _ := sk.GetStringValue("ParentKeyName")
-			releaseType, _, _ := sk.GetStringValue("ReleaseType")
-			innoHint, _, _ := sk.GetStringValue("Inno Setup: Setup Version")
-			bundleCache, _, _ := sk.GetStringValue("BundleCachePath")
-			estKB, _, estErr := sk.GetIntegerValue("EstimatedSize")
-			sysCompVal, _, _ := sk.GetIntegerValue("SystemComponent")
-			winInstVal, _, _ := sk.GetIntegerValue("WindowsInstaller")
-			statInfo, statErr := sk.Stat()
-			_ = sk.Close()
-
-			// 过滤完全无卸载方式且标为系统更新补丁的噪声，仅保留可展示条目
-			isUpdate := strings.TrimSpace(parentKey) != "" ||
-				strings.EqualFold(strings.TrimSpace(releaseType), "Update") ||
-				strings.EqualFold(strings.TrimSpace(releaseType), "Hotfix") ||
-				strings.EqualFold(strings.TrimSpace(releaseType), "Security Update")
-			isSys := sysCompVal == 1
-
-			// 解析图标与可执行路径，必要时推断安装目录
-			cleanLoc := cleanRawWinDir(loc)
-			cleanIco, exePath := resolveDisplayIcon(ico)
-			uninstExe, _ := SplitWindowsCommandLine(uninst)
-			if cleanLoc == "" {
-				if exePath != "" {
-					cand := filepath.Dir(exePath)
-					if !IsProtectedFilePath(cand) {
-						cleanLoc = cand
-					}
-				} else if uninstExe != "" && !strings.EqualFold(filepath.Base(uninstExe), "msiexec.exe") {
-					cand := filepath.Dir(uninstExe)
-					if !IsProtectedFilePath(cand) && !strings.Contains(strings.ToLower(cand), `\package cache\`) {
-						cleanLoc = cand
-					}
-				}
-			}
-
-			// 格式化安装日期，缺失时回退注册表键最后写入时间
-			installDate := FormatInstallDate(dateRaw)
-			if installDate == "" && statErr == nil && statInfo != nil {
-				modTime := statInfo.ModTime()
-				if modTime.Year() >= 2000 && modTime.Year() <= 2100 {
-					installDate = modTime.Format("2006-01-02")
-				}
-			}
-
-			var sizeBytes int64
-			if estErr == nil && estKB > 0 && estKB < 1<<31 {
-				sizeBytes = int64(estKB) * 1024
-			}
-
-			kind := DetectInstallerKind(uninst, quietUninst, sub, innoHint, bundleCache, winInstVal == 1, r.source)
-
-			// 孤儿失效条目判定：非 MSI、非系统组件，且安装目录与卸载可执行文件均已不存在
-			isOrphan := false
-			if !isSys && !isUpdate && kind != InstallerMSI {
-				uninstMissing := false
-				if uninstExe != "" && filepath.IsAbs(uninstExe) {
-					if _, err := os.Stat(uninstExe); os.IsNotExist(err) {
-						uninstMissing = true
-					}
-				}
-				locMissing := cleanLoc == ""
-				if cleanLoc != "" {
-					_, locErr := os.Stat(cleanLoc)
-					locMissing = os.IsNotExist(locErr)
-				}
-				if uninstMissing && locMissing {
-					isOrphan = true
-				}
-			}
-
-			id := "reg:" + string(r.source) + ":" + sub
-			dedupKey := strings.ToLower(disp + "|" + strings.TrimSpace(ver) + "|" + r.scope + "|" + strings.ToLower(cleanLoc))
+			dedupKey := strings.ToLower(entry.DisplayName + "|" + entry.Version + "|" + r.scope + "|" + strings.ToLower(entry.InstallLocation))
 			if seen[dedupKey] {
 				continue
 			}
 			seen[dedupKey] = true
-
-			entry := SoftwareEntry{
-				ID:                   id,
-				DisplayName:          disp,
-				Version:              strings.TrimSpace(ver),
-				Publisher:            strings.TrimSpace(pub),
-				InstallDate:          installDate,
-				InstallDateRaw:       strings.TrimSpace(dateRaw),
-				SizeBytes:            sizeBytes,
-				Source:               r.source,
-				Arch:                 r.arch,
-				Scope:                r.scope,
-				InstallerKind:        kind,
-				InstallLocation:      cleanLoc,
-				DisplayIcon:          cleanIco,
-				ExePath:              exePath,
-				UninstallString:      strings.TrimSpace(uninst),
-				QuietUninstallString: strings.TrimSpace(quietUninst),
-				ModifyPath:           strings.TrimSpace(modifyPath),
-				RegistryRoot:         r.rootName,
-				RegistryKeyPath:      fullSubPath,
-				RegistrySubKey:       sub,
-				IsSystemComponent:    isSys,
-				IsUpdate:             isUpdate,
-				IsOrphaned:           isOrphan,
-				HelpLink:             strings.TrimSpace(helpLink),
-				URLInfoAbout:         strings.TrimSpace(urlAbout),
-				Comments:             strings.TrimSpace(comments),
-				WindowsInstaller:     winInstVal == 1,
-				BundleCachePath:      strings.TrimSpace(bundleCache),
-				InnoHint:             strings.TrimSpace(innoHint),
-			}
-			if prot, reason := IsProtectedApp(entry); prot {
-				entry.IsProtected = true
-				entry.ProtectedReason = reason
-			}
 			entries = append(entries, entry)
 		}
 	}
@@ -263,8 +274,369 @@ type appxRawItem struct {
 	SignatureKind     flexJSONString `json:"SignatureKind"`
 }
 
-// ScanAppXPackages 通过单次有界无黑框 PowerShell 枚举本机 Store / MSIX AppX 包，并解析 AppxManifest.xml 还原可读名称与 Logo PNG。
+const (
+	appxUserRepoRegPath      = `SOFTWARE\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages`
+	appxAllUserStoreBasePath = `SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore`
+	appxManifestWorkers      = 8
+)
+
+type appxRegCandidate struct {
+	fullName        string
+	installLocation string
+	regDisplayName  string
+	regModTime      time.Time
+}
+
+type parsedAppxFullName struct {
+	Name              string
+	Version           string
+	Arch              string
+	ResourceID        string
+	PublisherID       string
+	PackageFamilyName string
+}
+
+// parseAppxFullName 按 MSIX PackageFullName 规范（<Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>）从右向左无歧义拆分字段。
+func parseAppxFullName(fullName string) (parsedAppxFullName, bool) {
+	full := strings.TrimSpace(fullName)
+	idx4 := strings.LastIndexByte(full, '_')
+	if idx4 <= 0 || idx4+1 >= len(full) {
+		return parsedAppxFullName{}, false
+	}
+	idx3 := strings.LastIndexByte(full[:idx4], '_')
+	if idx3 <= 0 {
+		return parsedAppxFullName{}, false
+	}
+	idx2 := strings.LastIndexByte(full[:idx3], '_')
+	if idx2 <= 0 {
+		return parsedAppxFullName{}, false
+	}
+	idx1 := strings.LastIndexByte(full[:idx2], '_')
+	if idx1 <= 0 {
+		return parsedAppxFullName{}, false
+	}
+	name := full[:idx1]
+	ver := full[idx1+1 : idx2]
+	arch := full[idx2+1 : idx3]
+	resID := full[idx3+1 : idx4]
+	pubID := full[idx4+1:]
+	if name == "" || ver == "" || pubID == "" {
+		return parsedAppxFullName{}, false
+	}
+	return parsedAppxFullName{
+		Name:              name,
+		Version:           ver,
+		Arch:              arch,
+		ResourceID:        resID,
+		PublisherID:       pubID,
+		PackageFamilyName: name + "_" + pubID,
+	}, true
+}
+
+func currentUserSIDString() string {
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil || tu == nil || tu.User.Sid == nil {
+		return ""
+	}
+	return tu.User.Sid.String()
+}
+
+func isSystemAppXLocation(installLoc string) bool {
+	if installLoc == "" {
+		return false
+	}
+	low := strings.ToLower(filepath.Clean(installLoc))
+	sysRoot := strings.ToLower(strings.TrimRight(filepath.Clean(firstNonEmpty(os.Getenv("SystemRoot"), os.Getenv("WINDIR"), `C:\Windows`)), `\`))
+	if sysRoot != "" && strings.HasPrefix(low, sysRoot+`\`) {
+		return true
+	}
+	return strings.Contains(low, `\windows\systemapps\`) ||
+		strings.Contains(low, `\windows\immersivecontrolpanel`) ||
+		strings.Contains(low, `\windows\printdialog`)
+}
+
+// ScanAppXPackages 优先直读 Windows AppModel / AppxAllUserStore 注册表 + 8 Worker 并发解析 AppxManifest.xml（零 PowerShell 冷启），
+// 系统/框架组件延迟按需解析 Logo；仅在注册表路径不可用或返回空时平滑回退 PowerShell Get-AppxPackage。
 func (w *windowsBackend) ScanAppXPackages(ctx context.Context) ([]SoftwareEntry, error) {
+	if entries, err := w.scanAppXPackagesViaRegistry(ctx); err == nil && len(entries) > 0 {
+		return entries, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return w.scanAppXPackagesViaPowerShell(ctx)
+}
+
+func (w *windowsBackend) scanAppXPackagesViaRegistry(ctx context.Context) ([]SoftwareEntry, error) {
+	candsByFull := make(map[string]*appxRegCandidate, 160)
+	order := make([]string, 0, 160)
+
+	addCand := func(full, loc, disp string, mod time.Time) {
+		full = strings.TrimSpace(full)
+		if full == "" {
+			return
+		}
+		if existing, ok := candsByFull[full]; ok {
+			if existing.installLocation == "" && loc != "" {
+				existing.installLocation = loc
+			}
+			if existing.regDisplayName == "" && disp != "" {
+				existing.regDisplayName = disp
+			}
+			if existing.regModTime.IsZero() && !mod.IsZero() {
+				existing.regModTime = mod
+			}
+			return
+		}
+		c := &appxRegCandidate{
+			fullName:        full,
+			installLocation: loc,
+			regDisplayName:  disp,
+			regModTime:      mod,
+		}
+		candsByFull[full] = c
+		order = append(order, full)
+	}
+
+	// 1. 当前用户权威 AppX 仓库：HKCU\...\AppModel\Repository\Packages
+	if k, err := winreg.OpenKey(winreg.CURRENT_USER, appxUserRepoRegPath, winreg.ENUMERATE_SUB_KEYS); err == nil {
+		subNames, rerr := k.ReadSubKeyNames(-1)
+		_ = k.Close()
+		if rerr == nil {
+			for _, sub := range subNames {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				var loc, disp string
+				var mod time.Time
+				if sk, serr := winreg.OpenKey(winreg.CURRENT_USER, appxUserRepoRegPath+`\`+sub, winreg.QUERY_VALUE); serr == nil {
+					loc, _, _ = sk.GetStringValue("PackageRootFolder")
+					disp, _, _ = sk.GetStringValue("DisplayName")
+					if st, stErr := sk.Stat(); stErr == nil && st != nil {
+						mod = st.ModTime()
+					}
+					_ = sk.Close()
+				}
+				addCand(sub, strings.TrimSpace(loc), strings.TrimSpace(disp), mod)
+			}
+		}
+	}
+
+	// 2. 补充当前用户 SID 在 HKLM\...\AppxAllUserStore\<SID> 下的记录（或补全缺失的 PackageRootFolder）
+	if sid := currentUserSIDString(); sid != "" {
+		sidPath := appxAllUserStoreBasePath + `\` + sid
+		if k, err := winreg.OpenKey(winreg.LOCAL_MACHINE, sidPath, winreg.ENUMERATE_SUB_KEYS); err == nil {
+			subNames, rerr := k.ReadSubKeyNames(-1)
+			_ = k.Close()
+			if rerr == nil {
+				for _, sub := range subNames {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					var loc string
+					var mod time.Time
+					if sk, serr := winreg.OpenKey(winreg.LOCAL_MACHINE, sidPath+`\`+sub, winreg.QUERY_VALUE); serr == nil {
+						if p, _, perr := sk.GetStringValue("Path"); perr == nil && strings.TrimSpace(p) != "" {
+							loc = dirFromManifestOrFolder(p)
+						}
+						if st, stErr := sk.Stat(); stErr == nil && st != nil {
+							mod = st.ModTime()
+						}
+						_ = sk.Close()
+					}
+					addCand(sub, loc, "", mod)
+				}
+			}
+		}
+	}
+
+	// 3. 若部分已登记包缺少 InstallLocation，或用户级键为空，则查阅 AppxAllUserStore\Applications 补全路径
+	needAppsLookup := len(order) == 0
+	if !needAppsLookup {
+		for _, c := range candsByFull {
+			if c.installLocation == "" {
+				needAppsLookup = true
+				break
+			}
+		}
+	}
+	if needAppsLookup {
+		appsPath := appxAllUserStoreBasePath + `\Applications`
+		if k, err := winreg.OpenKey(winreg.LOCAL_MACHINE, appsPath, winreg.ENUMERATE_SUB_KEYS); err == nil {
+			subNames, rerr := k.ReadSubKeyNames(-1)
+			_ = k.Close()
+			if rerr == nil {
+				userHadEntries := len(order) > 0
+				for _, sub := range subNames {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					existing, has := candsByFull[sub]
+					if userHadEntries && (!has || existing.installLocation != "") {
+						continue
+					}
+					var loc string
+					var mod time.Time
+					if sk, serr := winreg.OpenKey(winreg.LOCAL_MACHINE, appsPath+`\`+sub, winreg.QUERY_VALUE); serr == nil {
+						if p, _, perr := sk.GetStringValue("Path"); perr == nil && strings.TrimSpace(p) != "" {
+							loc = dirFromManifestOrFolder(p)
+						}
+						if st, stErr := sk.Stat(); stErr == nil && st != nil {
+							mod = st.ModTime()
+						}
+						_ = sk.Close()
+					}
+					if userHadEntries {
+						existing.installLocation = loc
+					} else {
+						addCand(sub, loc, "", mod)
+					}
+				}
+			}
+		}
+	}
+
+	if len(order) == 0 {
+		return nil, errors.New("AppX registry returned no packages")
+	}
+
+	cands := make([]*appxRegCandidate, 0, len(order))
+	for _, full := range order {
+		cands = append(cands, candsByFull[full])
+	}
+
+	// 4. 有界 8 Worker 并行解析 AppxManifest.xml；系统/框架组件延迟 Logo 解析（仅保存 AppXLogoRel 供 UI 按需懒加载）
+	results := make([]SoftwareEntry, len(cands))
+	valid := make([]bool, len(cands))
+	workers := appxManifestWorkers
+	if len(cands) < workers {
+		workers = len(cands)
+	}
+	idxCh := make(chan int, len(cands))
+	for i := range cands {
+		idxCh <- i
+	}
+	close(idxCh)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for wIdx := 0; wIdx < workers; wIdx++ {
+		go func() {
+			defer wg.Done()
+			for i := range idxCh {
+				if ctx.Err() != nil {
+					return
+				}
+				entry, ok := buildAppXEntryFromRegistryCandidate(cands[i])
+				if ok {
+					results[i] = entry
+					valid[i] = true
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	out := make([]SoftwareEntry, 0, len(cands))
+	for i, ok := range valid {
+		if ok {
+			out = append(out, results[i])
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("AppX registry produced no valid packages")
+	}
+	return out, nil
+}
+
+func dirFromManifestOrFolder(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return ""
+	}
+	if strings.EqualFold(filepath.Base(p), "AppxManifest.xml") {
+		return filepath.Dir(p)
+	}
+	return p
+}
+
+func buildAppXEntryFromRegistryCandidate(c *appxRegCandidate) (SoftwareEntry, bool) {
+	parsed, ok := parseAppxFullName(c.fullName)
+	if !ok {
+		return SoftwareEntry{}, false
+	}
+	// 资源分包（split.scale-* / split.language-*）直接跳过，避免无谓读盘
+	if strings.HasPrefix(strings.ToLower(parsed.ResourceID), "split.") {
+		return SoftwareEntry{}, false
+	}
+
+	installLoc := strings.TrimSpace(c.installLocation)
+	meta := parseAppxManifestMeta(installLoc)
+	if meta.IsResourcePackage {
+		return SoftwareEntry{}, false
+	}
+
+	pkgName := firstNonEmpty(meta.IdentityName, parsed.Name)
+	ver := firstNonEmpty(meta.IdentityVersion, parsed.Version)
+	arch := normalizeAppxArch(firstNonEmpty(meta.IdentityArch, parsed.Arch))
+	regDisp := strings.TrimSpace(c.regDisplayName)
+	if strings.HasPrefix(regDisp, "@{") || strings.HasPrefix(strings.ToLower(regDisp), "ms-resource:") {
+		regDisp = ""
+	}
+	dispName := firstNonEmpty(meta.DisplayName, regDisp, beautifyAppxName(pkgName))
+	publisher := firstNonEmpty(meta.PublisherDisplayName, cleanAppxPublisher(meta.IdentityPublisher))
+
+	installDate := ""
+	if installLoc != "" {
+		if fi, err := os.Stat(installLoc); err == nil {
+			installDate = fi.ModTime().Format("2006-01-02")
+		}
+	}
+	if installDate == "" && !c.regModTime.IsZero() && c.regModTime.Year() >= 2000 && c.regModTime.Year() <= 2100 {
+		installDate = c.regModTime.Format("2006-01-02")
+	}
+
+	nonRemovable := isSystemAppXLocation(installLoc)
+	isSys := meta.IsFramework || nonRemovable
+
+	// 仅对默认展示的非系统 Store 应用预解析 Logo（单次 ReadDir）；系统/框架组件保留 AppXLogoRel 由 UI 按需懒解析
+	logoPath := ""
+	if !isSys && meta.LogoRel != "" && installLoc != "" {
+		logoPath = resolveAppxLogoFileFast(installLoc, meta.LogoRel)
+	}
+
+	entry := SoftwareEntry{
+		ID:                "appx:" + c.fullName,
+		DisplayName:       dispName,
+		Version:           strings.TrimSpace(ver),
+		Publisher:         publisher,
+		InstallDate:       installDate,
+		Source:            SourceAppX,
+		Arch:              arch,
+		Scope:             "user",
+		InstallerKind:     InstallerAppX,
+		InstallLocation:   installLoc,
+		DisplayIcon:       logoPath,
+		AppXLogoRel:       meta.LogoRel,
+		PackageFullName:   c.fullName,
+		PackageFamilyName: parsed.PackageFamilyName,
+		IsSystemComponent: isSys,
+	}
+	if nonRemovable {
+		entry.IsProtected = true
+		entry.ProtectedReason = "protected_windows_nonremovable"
+	} else if prot, reason := IsProtectedApp(entry); prot {
+		entry.IsProtected = true
+		entry.ProtectedReason = reason
+	}
+	return entry, true
+}
+
+// scanAppXPackagesViaPowerShell 仅作为注册表枚举不可用时的兜底回退路径。
+func (w *windowsBackend) scanAppXPackagesViaPowerShell(ctx context.Context) ([]SoftwareEntry, error) {
 	psExe := findPowerShellExe()
 	if psExe == "" {
 		return nil, errors.New("PowerShell is unavailable for AppX enumeration")
@@ -310,9 +682,9 @@ func (w *windowsBackend) ScanAppXPackages(ctx context.Context) ([]SoftwareEntry,
 		if it.IsResourcePackage || strings.TrimSpace(it.PackageFullName) == "" {
 			continue
 		}
-		manifestName, manifestPub, logoPath := parseAppxManifest(it.InstallLocation)
-		dispName := firstNonEmpty(manifestName, beautifyAppxName(it.Name))
-		publisher := firstNonEmpty(manifestPub, cleanAppxPublisher(it.Publisher))
+		meta := parseAppxManifestMeta(it.InstallLocation)
+		dispName := firstNonEmpty(meta.DisplayName, beautifyAppxName(it.Name))
+		publisher := firstNonEmpty(meta.PublisherDisplayName, cleanAppxPublisher(it.Publisher))
 		arch := normalizeAppxArch(string(it.Architecture))
 		installDate := ""
 		if it.InstallLocation != "" {
@@ -323,6 +695,10 @@ func (w *windowsBackend) ScanAppXPackages(ctx context.Context) ([]SoftwareEntry,
 
 		sig := strings.TrimSpace(string(it.SignatureKind))
 		isSys := it.IsFramework || it.NonRemovable || strings.EqualFold(sig, "System") || sig == "4"
+		logoPath := ""
+		if !isSys && meta.LogoRel != "" && it.InstallLocation != "" {
+			logoPath = resolveAppxLogoFileFast(it.InstallLocation, meta.LogoRel)
+		}
 		entry := SoftwareEntry{
 			ID:                "appx:" + it.PackageFullName,
 			DisplayName:       dispName,
@@ -335,6 +711,7 @@ func (w *windowsBackend) ScanAppXPackages(ctx context.Context) ([]SoftwareEntry,
 			InstallerKind:     InstallerAppX,
 			InstallLocation:   strings.TrimSpace(it.InstallLocation),
 			DisplayIcon:       logoPath,
+			AppXLogoRel:       meta.LogoRel,
 			PackageFullName:   strings.TrimSpace(it.PackageFullName),
 			PackageFamilyName: strings.TrimSpace(it.PackageFamilyName),
 			IsSystemComponent: isSys,
@@ -352,76 +729,147 @@ func (w *windowsBackend) ScanAppXPackages(ctx context.Context) ([]SoftwareEntry,
 }
 
 type appxManifestXML struct {
+	Identity struct {
+		Name                  string `xml:"Name,attr"`
+		Publisher             string `xml:"Publisher,attr"`
+		Version               string `xml:"Version,attr"`
+		ProcessorArchitecture string `xml:"ProcessorArchitecture,attr"`
+		ResourceId            string `xml:"ResourceId,attr"`
+	} `xml:"Identity"`
 	Properties struct {
 		DisplayName          string `xml:"DisplayName"`
 		PublisherDisplayName string `xml:"PublisherDisplayName"`
 		Logo                 string `xml:"Logo"`
+		Framework            string `xml:"Framework"`
+		ResourcePackage      string `xml:"ResourcePackage"`
 	} `xml:"Properties"`
 }
 
-func parseAppxManifest(installDir string) (displayName, publisher, logoPath string) {
+type appxManifestMeta struct {
+	IdentityName         string
+	IdentityPublisher    string
+	IdentityVersion      string
+	IdentityArch         string
+	DisplayName          string
+	PublisherDisplayName string
+	LogoRel              string
+	IsFramework          bool
+	IsResourcePackage    bool
+}
+
+func parseAppxManifestMeta(installDir string) appxManifestMeta {
 	installDir = strings.TrimSpace(installDir)
 	if installDir == "" {
-		return "", "", ""
+		return appxManifestMeta{}
 	}
 	raw, err := os.ReadFile(filepath.Join(installDir, "AppxManifest.xml"))
 	if err != nil {
-		return "", "", ""
+		return appxManifestMeta{}
 	}
+	return parseAppxManifestBytes(raw)
+}
+
+func parseAppxManifestBytes(raw []byte) appxManifestMeta {
 	var m appxManifestXML
 	if err := xml.Unmarshal(raw, &m); err != nil {
-		return "", "", ""
+		return appxManifestMeta{}
+	}
+	meta := appxManifestMeta{
+		IdentityName:      strings.TrimSpace(m.Identity.Name),
+		IdentityPublisher: strings.TrimSpace(m.Identity.Publisher),
+		IdentityVersion:   strings.TrimSpace(m.Identity.Version),
+		IdentityArch:      strings.TrimSpace(m.Identity.ProcessorArchitecture),
+		LogoRel:           strings.TrimSpace(m.Properties.Logo),
+		IsFramework:       strings.EqualFold(strings.TrimSpace(m.Properties.Framework), "true"),
+		IsResourcePackage: strings.EqualFold(strings.TrimSpace(m.Properties.ResourcePackage), "true"),
 	}
 	dn := strings.TrimSpace(m.Properties.DisplayName)
 	if dn != "" && !strings.HasPrefix(strings.ToLower(dn), "ms-resource:") {
-		displayName = dn
+		meta.DisplayName = dn
 	}
 	pub := strings.TrimSpace(m.Properties.PublisherDisplayName)
 	if pub != "" && !strings.HasPrefix(strings.ToLower(pub), "ms-resource:") {
-		publisher = pub
+		meta.PublisherDisplayName = pub
 	}
-	if relLogo := strings.TrimSpace(m.Properties.Logo); relLogo != "" {
-		logoPath = resolveAppxLogoFile(installDir, relLogo)
-	}
-	return displayName, publisher, logoPath
+	return meta
 }
 
-// resolveAppxLogoFile 解析 AppX Logo 相对路径并自动寻找 scale-200 / scale-100 / targetsize-48 等变体 PNG。
-func resolveAppxLogoFile(installDir, relLogo string) string {
+// ResolveAppXLogo 按需解析 AppX Logo 相对路径为真实磁盘图片路径（供 UI 懒加载系统/商店图标）。
+func ResolveAppXLogo(installDir, relLogo string) string {
+	installDir = strings.TrimSpace(installDir)
+	relLogo = strings.TrimSpace(relLogo)
+	if installDir == "" || relLogo == "" {
+		return ""
+	}
+	return resolveAppxLogoFileFast(installDir, relLogo)
+}
+
+// resolveAppxLogoFileFast 最多 1 次 os.Stat + 1 次 os.ReadDir 解析 AppX Logo（替代 10 次串行 Stat + Glob）。
+func resolveAppxLogoFileFast(installDir, relLogo string) string {
 	full := filepath.Join(installDir, filepath.FromSlash(strings.ReplaceAll(relLogo, `\`, "/")))
 	if fi, err := os.Stat(full); err == nil && !fi.IsDir() {
 		return full
 	}
-	ext := filepath.Ext(full)
-	base := strings.TrimSuffix(full, ext)
+	dir := filepath.Dir(full)
+	fileName := filepath.Base(full)
+	ext := filepath.Ext(fileName)
+	base := strings.TrimSuffix(fileName, ext)
 	if ext == "" {
 		ext = ".png"
 	}
-	candidates := []string{
-		base + ".scale-200" + ext,
-		base + ".scale-150" + ext,
-		base + ".scale-125" + ext,
-		base + ".scale-100" + ext,
-		base + ".targetsize-48" + ext,
-		base + ".targetsize-32" + ext,
-		base + ".targetsize-24" + ext,
-		base + ".scale-400" + ext,
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) == 0 {
+		return ""
 	}
-	for _, c := range candidates {
-		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
-			return c
+	extLow := strings.ToLower(ext)
+	prefixLow := strings.ToLower(base) + "."
+
+	preferred := []string{
+		strings.ToLower(base + ".scale-200" + ext),
+		strings.ToLower(base + ".scale-150" + ext),
+		strings.ToLower(base + ".scale-125" + ext),
+		strings.ToLower(base + ".scale-100" + ext),
+		strings.ToLower(base + ".targetsize-48" + ext),
+		strings.ToLower(base + ".targetsize-32" + ext),
+		strings.ToLower(base + ".targetsize-24" + ext),
+		strings.ToLower(base + ".scale-400" + ext),
+	}
+
+	bestRank := len(preferred) + 2
+	bestName := ""
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
 		}
-	}
-	// 兜底通配查找同目录前缀匹配的 PNG
-	if matches, err := filepath.Glob(base + ".*" + ext); err == nil && len(matches) > 0 {
-		for _, m := range matches {
-			if !strings.Contains(strings.ToLower(m), "contrast") {
-				return m
+		name := de.Name()
+		low := strings.ToLower(name)
+		if !strings.HasPrefix(low, prefixLow) || !strings.HasSuffix(low, extLow) {
+			continue
+		}
+		rank := len(preferred) + 1
+		matchedPref := false
+		for i, want := range preferred {
+			if low == want {
+				rank = i
+				matchedPref = true
+				break
 			}
 		}
-		return matches[0]
+		if !matchedPref && !strings.Contains(low, "contrast") {
+			rank = len(preferred)
+		}
+		if rank < bestRank {
+			bestRank = rank
+			bestName = name
+			if bestRank == 0 {
+				break
+			}
+		}
 	}
-	return ""
+	if bestName == "" {
+		return ""
+	}
+	return filepath.Join(dir, bestName)
 }
 
 func beautifyAppxName(pkgName string) string {
@@ -524,33 +972,22 @@ func (w *windowsBackend) MeasureDirSize(ctx context.Context, dir string) (int64,
 	return total, !truncated, ctx.Err()
 }
 
+var appXRegistryProbeFn = isAppXRegisteredViaRegistry
+
 // IsEntryStillRegistered 检查软件条目在执行卸载后是否仍存在于注册表或 AppX 中。
 func (w *windowsBackend) IsEntryStillRegistered(parent context.Context, entry SoftwareEntry) (bool, error) {
 	if err := parent.Err(); err != nil {
 		return false, err
 	}
 	if entry.Source == SourceAppX {
-		psExe := findPowerShellExe()
-		if psExe == "" || entry.PackageFullName == "" {
-			return false, errors.New("cannot query AppX registration without PowerShell and package identity")
+		pkg := strings.TrimSpace(entry.PackageFullName)
+		if pkg == "" {
+			return false, errors.New("cannot query AppX registration without package identity")
 		}
-		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
-		defer cancel()
-		escaped := strings.ReplaceAll(entry.PackageFullName, "'", "''")
-		out, err := runScanCommand(ctx, psExe, "-NoProfile", "-NonInteractive", "-Command",
-			`$ErrorActionPreference='Stop'; if (Get-AppxPackage -ErrorAction Stop | Where-Object { $_.PackageFullName -eq '`+escaped+`' }) { 'YES' } else { 'NO' }`)
-
-		if err != nil {
-			return false, fmt.Errorf("query AppX registration: %w", err)
+		if registered, answered := appXRegistryProbeFn(pkg); answered {
+			return registered, nil
 		}
-		switch strings.TrimSpace(strings.TrimPrefix(string(out), "\ufeff")) {
-		case "YES":
-			return true, nil
-		case "NO":
-			return false, nil
-		default:
-			return false, errors.New("invalid AppX registration response")
-		}
+		return w.isAppXRegisteredViaPowerShell(parent, pkg)
 	}
 
 	rootKey, ok := parseRegistryRoot(entry.RegistryRoot)
@@ -566,6 +1003,52 @@ func (w *windowsBackend) IsEntryStillRegistered(parent context.Context, entry So
 	}
 	_ = k.Close()
 	return true, nil
+}
+
+func isAppXRegisteredViaRegistry(pkgFullName string) (registered bool, answered bool) {
+	// 1. 优先直查当前用户权威 AppModel\Repository\Packages\<PackageFullName>
+	if k, err := winreg.OpenKey(winreg.CURRENT_USER, appxUserRepoRegPath+`\`+pkgFullName, winreg.QUERY_VALUE); err == nil {
+		_ = k.Close()
+		return true, true
+	}
+	// 2. 补充检查 HKLM\...\AppxAllUserStore\<SID>\<PackageFullName>
+	if sid := currentUserSIDString(); sid != "" {
+		if k, err := winreg.OpenKey(winreg.LOCAL_MACHINE, appxAllUserStoreBasePath+`\`+sid+`\`+pkgFullName, winreg.QUERY_VALUE); err == nil {
+			_ = k.Close()
+			return true, true
+		}
+	}
+	// 3. 校验父键 AppModel\Repository\Packages 可正常打开，确认“不存在”非权限/环境异常所致
+	parentKey, err := winreg.OpenKey(winreg.CURRENT_USER, appxUserRepoRegPath, winreg.ENUMERATE_SUB_KEYS)
+	if err != nil {
+		return false, false
+	}
+	_ = parentKey.Close()
+	return false, true
+}
+
+func (w *windowsBackend) isAppXRegisteredViaPowerShell(parent context.Context, pkgFullName string) (bool, error) {
+	psExe := findPowerShellExe()
+	if psExe == "" {
+		return false, errors.New("cannot query AppX registration without PowerShell and package identity")
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	escaped := strings.ReplaceAll(pkgFullName, "'", "''")
+	out, err := runScanCommand(ctx, psExe, "-NoProfile", "-NonInteractive", "-Command",
+		`$ErrorActionPreference='Stop'; if (Get-AppxPackage -ErrorAction Stop | Where-Object { $_.PackageFullName -eq '`+escaped+`' }) { 'YES' } else { 'NO' }`)
+
+	if err != nil {
+		return false, fmt.Errorf("query AppX registration: %w", err)
+	}
+	switch strings.TrimSpace(strings.TrimPrefix(string(out), "\ufeff")) {
+	case "YES":
+		return true, nil
+	case "NO":
+		return false, nil
+	default:
+		return false, errors.New("invalid AppX registration response")
+	}
 }
 
 func hasWinGetTable(output string) bool {

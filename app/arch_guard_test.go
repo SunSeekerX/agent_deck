@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"unicode"
 
@@ -56,35 +57,75 @@ func classifyImportLayer(impPath string) (archLayer, string) {
 	}
 }
 
+type internalGoFile struct {
+	relPath   string
+	pkgImport string
+	isTest    bool
+	file      *ast.File
+	parseErr  error
+}
+
+var (
+	internalASTOnce  sync.Once
+	internalASTFset  *token.FileSet
+	internalASTFiles []internalGoFile
+	internalASTErr   error
+
+	temporalPatchFileRe = regexp.MustCompile(`^(p\d+_|fix\d+_|recheck\d+_|audit\d*_)`)
+	staticI18nKeyRe     = regexp.MustCompile(`^t_[a-z0-9_]+$`)
+	doubleBraceRe       = regexp.MustCompile(`\{\{[^{}]*\}\}`)
+	singlePlaceholderRe = regexp.MustCompile(`\{([a-zA-Z0-9_]+)\}`)
+)
+
+func loadInternalGoFiles() (*token.FileSet, []internalGoFile, error) {
+	internalASTOnce.Do(func() {
+		fset := token.NewFileSet()
+		var files []internalGoFile
+		walkErr := filepath.WalkDir("internal", func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return nil
+			}
+			name := d.Name()
+			if !strings.HasSuffix(name, ".go") {
+				return nil
+			}
+			parsed, perr := parser.ParseFile(fset, path, nil, 0)
+			rel := filepath.ToSlash(path)
+			pkgRel := strings.TrimPrefix(filepath.ToSlash(filepath.Dir(path)), "internal/")
+			files = append(files, internalGoFile{
+				relPath:   rel,
+				pkgImport: modulePrefix + pkgRel,
+				isTest:    strings.HasSuffix(name, "_test.go"),
+				file:      parsed,
+				parseErr:  perr,
+			})
+			return nil
+		})
+		internalASTFset = fset
+		internalASTFiles = files
+		internalASTErr = walkErr
+	})
+	return internalASTFset, internalASTFiles, internalASTErr
+}
+
 func walkInternalGoFiles(t *testing.T, includeTests bool, fn func(relPath, pkgImport string, file *ast.File, fset *token.FileSet)) {
 	t.Helper()
-	fset := token.NewFileSet()
-	err := filepath.WalkDir("internal", func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			return nil
-		}
-		name := d.Name()
-		if !strings.HasSuffix(name, ".go") {
-			return nil
-		}
-		if !includeTests && strings.HasSuffix(name, "_test.go") {
-			return nil
-		}
-		parsed, perr := parser.ParseFile(fset, path, nil, 0)
-		if perr != nil {
-			t.Errorf("parse %s: %v", path, perr)
-			return nil
-		}
-		rel := filepath.ToSlash(path)
-		pkgRel := strings.TrimPrefix(filepath.ToSlash(filepath.Dir(path)), "internal/")
-		fn(rel, modulePrefix+pkgRel, parsed, fset)
-		return nil
-	})
+	fset, files, err := loadInternalGoFiles()
 	if err != nil {
 		t.Fatalf("walk internal: %v", err)
+	}
+	for _, entry := range files {
+		if !includeTests && entry.isTest {
+			continue
+		}
+		if entry.parseErr != nil {
+			t.Errorf("parse %s: %v", entry.relPath, entry.parseErr)
+			continue
+		}
+		fn(entry.relPath, entry.pkgImport, entry.file, fset)
 	}
 }
 
@@ -194,7 +235,6 @@ func TestArchGuardZeroWorkbenchRemnantsAndThinShell(t *testing.T) {
 
 // TestArchGuardZeroTemporalPatchNames 守卫全仓杜绝 p0_* / fix* / audit* / recheck* 时间补丁式文件名，以及目录/文件名下划线规范。
 func TestArchGuardZeroTemporalPatchNames(t *testing.T) {
-	temporalRe := regexp.MustCompile(`^(p\d+_|fix\d+_|recheck\d+_|audit\d*_)`)
 	var violations []string
 	err := filepath.WalkDir("internal", func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -211,7 +251,7 @@ func TestArchGuardZeroTemporalPatchNames(t *testing.T) {
 		if !strings.HasSuffix(name, ".go") {
 			return nil
 		}
-		if temporalRe.MatchString(name) {
+		if temporalPatchFileRe.MatchString(name) {
 			violations = append(violations, rel+": temporal/patch-named file violates Clean Slate discipline")
 		}
 		if strings.Contains(name, "-") {
@@ -296,13 +336,12 @@ func TestArchGuardAllStaticI18nKeysAndPlaceholders(t *testing.T) {
 }
 
 func auditStaticI18nFile(file *ast.File, fset *token.FileSet, zh, en *i18n.Bundle) []string {
-	staticKeyRe := regexp.MustCompile(`^t_[a-z0-9_]+$`)
-	doubleBraceRe := regexp.MustCompile(`\{\{[^{}]*\}\}`)
-	singlePhRe := regexp.MustCompile(`\{([a-zA-Z0-9_]+)\}`)
-
 	extractPlaceholders := func(tmpl string) []string {
+		if !strings.ContainsRune(tmpl, '{') {
+			return nil
+		}
 		cleaned := doubleBraceRe.ReplaceAllString(tmpl, "")
-		matches := singlePhRe.FindAllStringSubmatch(cleaned, -1)
+		matches := singlePlaceholderRe.FindAllStringSubmatch(cleaned, -1)
 		if len(matches) == 0 {
 			return nil
 		}
@@ -376,7 +415,7 @@ func auditStaticI18nFile(file *ast.File, fset *token.FileSet, zh, en *i18n.Bundl
 			return true
 		}
 		key, uerr := strconv.Unquote(lit.Value)
-		if uerr != nil || !staticKeyRe.MatchString(key) || strings.HasSuffix(key, "_") {
+		if uerr != nil || !strings.HasPrefix(key, "t_") || !staticI18nKeyRe.MatchString(key) || strings.HasSuffix(key, "_") {
 			return true
 		}
 		pos := fset.Position(call.Pos()).String()
@@ -465,7 +504,7 @@ func auditStaticI18nFile(file *ast.File, fset *token.FileSet, zh, en *i18n.Bundl
 			return true
 		}
 		val, uerr := strconv.Unquote(lit.Value)
-		if uerr != nil || !staticKeyRe.MatchString(val) || strings.HasSuffix(val, "_") {
+		if uerr != nil || !strings.HasPrefix(val, "t_") || !staticI18nKeyRe.MatchString(val) || strings.HasSuffix(val, "_") {
 			return true
 		}
 		if _, exists := lookupExact(val); !exists {
@@ -543,4 +582,202 @@ func demo() {
 			t.Fatalf("expected 3 violations, got %d:\n%s", len(got), strings.Join(got, "\n"))
 		}
 	})
+}
+
+// TestArchGuardAllDialogsSelectable 确保全仓所有 Role(ui.RoleDialog) 弹窗与抽屉均开启 Selectable()，
+// 保障用户可直接划选并复制弹窗中的错误信息、路径与说明文本，防止回退。
+func TestArchGuardAllDialogsSelectable(t *testing.T) {
+	var violations []string
+	walkInternalGoFiles(t, false, func(relPath, pkgImport string, file *ast.File, fset *token.FileSet) {
+		ast.Inspect(file, func(n ast.Node) bool {
+			// 检查语句或表达式顶层链，避免在链内每个节点重复检查
+			switch stmt := n.(type) {
+			case *ast.AssignStmt:
+				for _, rhs := range stmt.Rhs {
+					checkDialogChainSelectable(rhs, fset, &violations)
+				}
+			case *ast.ExprStmt:
+				checkDialogChainSelectable(stmt.X, fset, &violations)
+			}
+			return true
+		})
+	})
+	if len(violations) > 0 {
+		t.Fatalf("found %d dialogs missing .Selectable():\n%s", len(violations), strings.Join(violations, "\n"))
+	}
+}
+
+func checkDialogChainSelectable(expr ast.Expr, fset *token.FileSet, violations *[]string) {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return
+	}
+	hasRoleDialog := false
+	hasSelectable := false
+	var rolePos token.Pos
+	for cur := ast.Expr(call); cur != nil; {
+		c, ok := cur.(*ast.CallExpr)
+		if !ok {
+			break
+		}
+		sel, ok := c.Fun.(*ast.SelectorExpr)
+		if !ok {
+			break
+		}
+		switch sel.Sel.Name {
+		case "Selectable":
+			hasSelectable = true
+		case "Role":
+			if len(c.Args) == 1 {
+				if argSel, ok := c.Args[0].(*ast.SelectorExpr); ok && argSel.Sel.Name == "RoleDialog" {
+					hasRoleDialog = true
+					rolePos = c.Pos()
+				}
+			}
+		}
+		cur = sel.X
+	}
+	if hasRoleDialog && !hasSelectable {
+		*violations = append(*violations, fset.Position(rolePos).String()+": dialog missing .Selectable()")
+	}
+}
+
+// TestArchGuardNoCoarseGlobalDynamicOrBlockingToast 永久守卫 MyGo 1.0 细粒度响应式与防遮挡铁律：
+//  1. 严禁重新引入 uikit.Dynamic(...) 或裸 ui.Dynamic(...) 全量订阅整窗刷新；
+//  2. 严禁 ui.DynamicOn(uikit.UIRev().Get, ...) 等价粗粒度全窗重建；
+//  3. 所有 ui.ToastViewportBase 必须显式设置 Position(...Absolute) 避免撑满顶栏拦截点击。
+func TestArchGuardNoCoarseGlobalDynamicOrBlockingToast(t *testing.T) {
+	var violations []string
+
+	auditFile := func(file *ast.File, fset *token.FileSet) {
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			pkgIdent, ok := sel.X.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			pos := fset.Position(call.Pos()).String()
+			switch {
+			case pkgIdent.Name == "uikit" && sel.Sel.Name == "Dynamic":
+				violations = append(violations, pos+": forbidden coarse uikit.Dynamic(...); use scoped uikit.Rev + ui.DynamicOn / ui.Show / ui.For / ui.Text(fn)")
+			case pkgIdent.Name == "ui" && sel.Sel.Name == "Dynamic":
+				violations = append(violations, pos+": forbidden coarse ui.Dynamic(...); use ui.DynamicOn with a semantic key or scoped ui.Signal")
+			case pkgIdent.Name == "ui" && sel.Sel.Name == "DynamicOn" && len(call.Args) >= 1:
+				if argSel, ok := call.Args[0].(*ast.SelectorExpr); ok && argSel.Sel.Name == "Get" {
+					if innerCall, ok := argSel.X.(*ast.CallExpr); ok {
+						if innerSel, ok := innerCall.Fun.(*ast.SelectorExpr); ok && innerSel.Sel.Name == "UIRev" {
+							violations = append(violations, pos+": forbidden coarse ui.DynamicOn(UIRev().Get, ...); use scoped Rev + semantic key")
+						}
+					}
+				}
+			case pkgIdent.Name == "ui" && sel.Sel.Name == "ToastViewportBase" && len(call.Args) >= 1:
+				hasAbsolute := false
+				ast.Inspect(call.Args[0], func(sub ast.Node) bool {
+					subCall, ok := sub.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					subSel, ok := subCall.Fun.(*ast.SelectorExpr)
+					if !ok || subSel.Sel.Name != "Position" || len(subCall.Args) != 1 {
+						return true
+					}
+					if argSel, ok := subCall.Args[0].(*ast.SelectorExpr); ok && argSel.Sel.Name == "Absolute" {
+						hasAbsolute = true
+						return false
+					}
+					return true
+				})
+				if !hasAbsolute {
+					violations = append(violations, pos+": ui.ToastViewportBase setup must set style.Position(style.Absolute) so it never blocks TopBar clicks")
+				}
+			}
+			return true
+		})
+	}
+
+	walkInternalGoFiles(t, false, func(relPath, pkgImport string, file *ast.File, fset *token.FileSet) {
+		auditFile(file, fset)
+	})
+
+	// 同步扫描 app 根目录非测试 Go 文件（如 elevated_terminal.go、main.go）
+	rootEntries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read app root: %v", err)
+	}
+	rootFset := token.NewFileSet()
+	for _, e := range rootEntries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		parsed, perr := parser.ParseFile(rootFset, e.Name(), nil, 0)
+		if perr != nil {
+			t.Fatalf("parse %s: %v", e.Name(), perr)
+		}
+		auditFile(parsed, rootFset)
+	}
+
+	if len(violations) > 0 {
+		t.Fatalf("MyGo 1.0 reactivity / overlay guard violations (%d):\n%s", len(violations), strings.Join(violations, "\n"))
+	}
+}
+
+// TestArchGuardOverlayDirectChildrenForMotion 守卫 MyGo 1.0 ui.Overlay 动效铁律：
+// ui.Overlay(func() { ... }) 内部禁止再套一层 ui.Box().Key("...-layer") 包装盒，
+// 否则 MyGo 的 enters()/leaveLayer() 仅作用于直接一级子元素，会静默吞掉弹窗的 Enter 与 Exit GPU 动效。
+func TestArchGuardOverlayDirectChildrenForMotion(t *testing.T) {
+	var violations []string
+	walkInternalGoFiles(t, false, func(relPath, pkgImport string, file *ast.File, fset *token.FileSet) {
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) != 1 {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "Overlay" {
+				return true
+			}
+			pkgIdent, ok := sel.X.(*ast.Ident)
+			if !ok || pkgIdent.Name != "ui" {
+				return true
+			}
+			fnLit, ok := call.Args[0].(*ast.FuncLit)
+			if !ok || fnLit.Body == nil {
+				return true
+			}
+			for _, stmt := range fnLit.Body.List {
+				ast.Inspect(stmt, func(sub ast.Node) bool {
+					if sub != stmt {
+						if _, isFunc := sub.(*ast.FuncLit); isFunc {
+							return false
+						}
+					}
+					sc, ok := sub.(*ast.CallExpr)
+					if !ok || len(sc.Args) != 1 {
+						return true
+					}
+					ssel, ok := sc.Fun.(*ast.SelectorExpr)
+					if !ok || ssel.Sel.Name != "Key" {
+						return true
+					}
+					if lit, ok := sc.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						if k, err := strconv.Unquote(lit.Value); err == nil && strings.HasSuffix(k, "-layer") {
+							violations = append(violations, fset.Position(sc.Pos()).String()+": ui.Overlay contains animation-swallowing wrapper key "+k+"; mount backdrop and modal/drawer panel directly under ui.Overlay")
+						}
+					}
+					return true
+				})
+			}
+			return true
+		})
+	})
+	if len(violations) > 0 {
+		t.Fatalf("found %d ui.Overlay animation-swallowing -layer wrappers:\n%s", len(violations), strings.Join(violations, "\n"))
+	}
 }

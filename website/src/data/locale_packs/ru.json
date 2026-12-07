@@ -1,0 +1,221 @@
+{
+  "brandSub": "Нативный GPU-центр управления AI-агентами разработки",
+  "nav": {
+    "stage": "3D-сцена",
+    "previews": "Интерфейс",
+    "features": "Возможности",
+    "storage": "5 уровней",
+    "ecosystem": "31 агент",
+    "architecture": "Архитектура",
+    "download": "Скачать v1"
+  },
+  "actions": {
+    "downloadNow": "Скачать Windows v1",
+    "enterExplode": "3D-разборка",
+    "enterPureMode": "3D-студия на весь экран",
+    "exitPureMode": "Выход из студии (Esc)",
+    "browserFullscreen": "На весь экран",
+    "exitBrowserFullscreen": "Выйти из полного экрана",
+    "hideHud": "Скрыть HUD (H)",
+    "showHud": "Показать панель (H)",
+    "exportSnapshot": "Сохранить HD-снимок",
+    "snapshotSaved": "PNG сохранён",
+    "speedLabel": "Скорость потока",
+    "resetCamera": "Сбросить вид",
+    "autoRotateOn": "Остановить вращение",
+    "autoRotateOff": "Автовращение",
+    "hotspotsOn": "Скрыть метки",
+    "hotspotsOff": "Показать метки",
+    "themeToLight": "Светлая тема",
+    "themeToDark": "Тёмная тема",
+    "langSwitch": "EN",
+    "copy": "Копировать",
+    "copied": "Скопировано",
+    "inspectIn3d": "Показать слой в 3D",
+    "zoomIn": "Ближе",
+    "zoomOut": "Дальше"
+  },
+  "appearancePanel": {
+    "buttonLabel": "Тема",
+    "menuLabel": "Меню",
+    "system": "Система",
+    "dark": "Тёмная",
+    "light": "Светлая",
+    "modern": "Модерн",
+    "guofeng": "Восток",
+    "classic": "Классика",
+    "autoLang": "Язык системы",
+    "syncHint": "Все 17 тем и режим день/ночь сохраняются автоматически и сразу меняют освещение 3D-сцены."
+  },
+  "hero": {
+    "eyebrow": "GO 1.27 · MYGO NATIVE GPU UI · БЕЗ WEBVIEW2 · РЕЛИЗ V1",
+    "titleLine1": "Нативный GPU-центр управления",
+    "titleLine2": "для всех AI-агентов разработки",
+    "subtitle": "Никакого раздувания Electron и WebView2. Чистый Go с GPU-рендером объединяет 31 AI-агента в Windows, WSL и SSH — с 5-уровневым движком данных, шлюзом 6 протоколов и башней терминалов Ghostty.",
+    "dragHint": "Вращайте на 360° мышью · Клавиша F для 3D-студии · Нажмите на метки для деталей",
+    "pureStudioTitle": "AgentDeck Nexus Rig · Чистая 3D-студия",
+    "pureStudioHint": "ЛКМ вращение · Колесо зум · ПКМ сдвиг · Двойной клик сброс · H скрыть HUD · Esc выход",
+    "kpiStrip": [
+      {
+        "value": "31",
+        "label": "Управляемых AI-агентов"
+      },
+      {
+        "value": "20",
+        "label": "Независимых модулей"
+      },
+      {
+        "value": "5 уров.",
+        "label": "Встроенный движок данных"
+      },
+      {
+        "value": "0 МБ",
+        "label": "Зависимости WebView2 / Electron"
+      },
+      {
+        "value": "2.35с",
+        "label": "Скан NTFS MFT (3,17 млн файлов)"
+      },
+      {
+        "value": "16 яз.",
+        "label": "Горячее переключение + RTL"
+      }
+    ]
+  },
+  "controls": {
+    "cameraGroup": "Ракурсы камеры",
+    "materialGroup": "Шейдер / Материал",
+    "explodeLabel": "Разборка слоёв",
+    "displayGroup": "3D-экран",
+    "presets": {
+      "overview": "Общий вид",
+      "storage": "5 слоёв данных",
+      "gateway": "Протокол-хаб",
+      "workstation": "GPU-дисплей",
+      "blueprint": "Вид сверху"
+    },
+    "materials": {
+      "obsidian": "Обсидиан",
+      "ceramic": "Светлая керамика",
+      "wireframe": "CAD-сетка",
+      "hologram": "Голограмма"
+    },
+    "screens": {
+      "agents_dark": "Агенты",
+      "terminal_dark": "Терминалы",
+      "gateway_dark": "Шлюз",
+      "software_dark": "Программы",
+      "agents_light": "Светлая",
+      "canvas_light": "Холст"
+    }
+  },
+  "previews": {
+    "eyebrow": "REAL 2X NATIVE GPU CAPTURE",
+    "title": "Реальные кадры интерфейса напрямую с GPU",
+    "subtitle": "Снято напрямую с нативного GPU-рендера AgentDeck 2560×1600: тёмная и светлая темы, бесконечный холст, башня терминалов, шлюз протоколов, менеджер программ и 16 языков с RTL.",
+    "nativeResLabel": "Нативное разрешение захвата",
+    "pipelineLabel": "Графический конвейер",
+    "inspectOn3d": "Показать на 3D-экране выше",
+    "items": [
+      {
+        "id": "agents_dark",
+        "tab": "Консоль агентов",
+        "badge": "Тёмная · Смена провайдера в 1 клик",
+        "title": "Автопоиск 31 агента и атомарное переключение профилей",
+        "desc": "Распознаёт Desktop, IDE, CLI и плагины, реальную OAuth/API-авторизацию и активные эндпоинты с отслеживанием новых версий.",
+        "src": "./previews/agents_dark.webp"
+      },
+      {
+        "id": "terminal_dark",
+        "tab": "Башня терминалов",
+        "badge": "ConPTY + Ghostty VT",
+        "title": "Параллельные агенты WSL × панель сервисов Windows",
+        "desc": "Для одновременной работы нескольких WSL-агентов и серверов PowerShell: сетка 2×2, радар уведомлений и переход к строке в VS Code.",
+        "src": "./previews/terminal_dark.webp"
+      },
+      {
+        "id": "canvas_light",
+        "tab": "Бесконечный холст",
+        "badge": "Светлая · Удерживайте Space для сдвига",
+        "title": "Фиксированный редактор кода + пространственный холст 120fps",
+        "desc": "Код остаётся чётким без масштабирования, а перекрытые терминалы сворачиваются в полосы 34px ради стабильных 120fps.",
+        "src": "./previews/canvas_light.webp"
+      },
+      {
+        "id": "gateway_dark",
+        "tab": "Шлюз протоколов",
+        "badge": "6 протоколов · Телеметрия DuckDB",
+        "title": "Маршрутизация, агрегация и отказоустойчивость по стандарту",
+        "desc": "Режимы Direct, Routing и Aggregation с трансляцией SSE для Claude, OpenAI, Gemini, Grok и Kiro и защитой 429/5xx.",
+        "src": "./previews/gateway_dark.webp"
+      },
+      {
+        "id": "sessions_light",
+        "tab": "Единая история",
+        "badge": "Гибридный поиск Zvec + FTS5",
+        "title": "Поиск памяти всех агентов по Windows и WSL",
+        "desc": "Нативный GPU Markdown, сворачиваемые цепочки рассуждений, статистика diff и продолжение диалога в терминале в 1 клик.",
+        "src": "./previews/sessions_light.webp"
+      },
+      {
+        "id": "software_dark",
+        "tab": "Менеджер программ",
+        "badge": "Скан 18мс · Глубокая очистка",
+        "title": "Мгновенная инвентаризация Win32/Store и удаление остатков",
+        "desc": "Определяет MSI, Inno, NSIS, WiX, Squirrel и AppX; поддерживает тихое удаление, защиту Корзиной и бэкап реестра.",
+        "src": "./previews/software_dark.webp"
+      },
+      {
+        "id": "about_rtl_ar",
+        "tab": "16 языков и RTL",
+        "badge": "Полное арабское зеркалирование",
+        "title": "Переключение 16 языков на лету без перезапуска",
+        "desc": "Плоские JSON-словари O(1) без блокировок и полноценный арабский RTL при строгом LTR для кода, путей и API-ключей.",
+        "src": "./previews/about_rtl_ar.webp"
+      }
+    ]
+  },
+  "bento": {
+    "eyebrow": "CAPABILITY MATRIX · 20 VERTICAL MODULES",
+    "title": "Инженерная глубина от настроек AI до управления ОС",
+    "subtitle": "Не очередная веб-обёртка — каждый модуль построен на нативных системных API и официальных спецификациях."
+  },
+  "storage": {
+    "eyebrow": "FIVE-TIER EMBEDDED DATA ENGINE",
+    "title": "Redis, SQL, LSM, ClickHouse и векторный поиск в одном файле",
+    "subtitle": "Без внешних серверов; портативная версия хранит всё в .\\data\\. Нажмите на любой слой, чтобы приблизить его 3D-пластину."
+  },
+  "ecosystem": {
+    "eyebrow": "31 AI AGENTS · WINDOWS + WSL + SSH",
+    "title": "Все 31 ведущих AI-агента разработки в одной нативной консоли",
+    "subtitle": "8 глубоких драйверов 1-го уровня + 23 декларативных интеграции с встроенными иконками и мгновенной фильтрацией.",
+    "filterAll": "Все 31 агент",
+    "filterCore": "8 основных",
+    "filterExtended": "23 расширенных",
+    "searchPlaceholder": "Поиск агента, формата конфига или протокола…"
+  },
+  "architecture": {
+    "eyebrow": "CLEAN SLATE MODULAR MONOLITH · GO AST GUARDED",
+    "title": "Четыре концентрических слоя + 20 независимых модулей",
+    "subtitle": "Защищено Go AST-тестами в app/arch_guard_test.go: строгий однонаправленный граф L0→L4 и запрет перекрёстных импортов."
+  },
+  "download": {
+    "eyebrow": "RELEASE V1 · DUAL DISTRIBUTION · VERIFIED SHA256",
+    "title": "Двойная поставка с проверкой SHA256 и откатом обновлений",
+    "subtitle": "Целочисленные версии (v1 / v2 / v3) с автобэкапом перед обновлением и синхронизацией через /releases/update-windows-amd64.json.",
+    "portableTitle": "Портативный архив (Windows x64 ZIP)",
+    "portableDesc": "Распакуйте и запускайте с portable.flag, ghostty-vt.dll и zvec_c_api.dll; все данные изолированы в .\\data\\.",
+    "portableCta": "Скачать Portable ZIP",
+    "installerTitle": "Установщик Windows (NSIS EXE)",
+    "installerDesc": "Установка без UAC в %LOCALAPPDATA%\\Programs\\agent_deck с 16-язычным мастером и сохранением пользовательских данных.",
+    "installerCta": "Скачать установщик EXE",
+    "shaLabel": "Контрольная сумма SHA256",
+    "cliTitle": "Быстрый запуск CLI и флаги автоматизации",
+    "deployHintTitle": "Готово для статики Jenkins + Nginx",
+    "deployHintDesc": "Включены website/Jenkinsfile и nginx_site.conf. Загрузите новые пакеты и update-windows-amd64.json в /releases/."
+  },
+  "footer": {
+    "tagline": "Нативная GPU-консоль нового поколения для мультиагентной разработки · Go 1.27 + MyGo + 5 уровней данных",
+    "builtWith": "3D-сцена на собственном движке Three.js PBR/GLSL · Без внешних CDN · Статический деплой Nginx"
+  }
+}

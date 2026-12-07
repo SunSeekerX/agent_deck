@@ -12,91 +12,394 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
 	"agent_deck/internal/core/env"
 )
 
+// findLocalGitRoot 沿祖先目录快速检测 .git 标记（零子进程开销），用于非 Git 目录秒级剪枝与工作树根定位。
+func findLocalGitRoot(dir string) (string, bool) {
+	cur := filepath.Clean(strings.TrimSpace(dir))
+	if cur == "" || cur == "." {
+		return "", false
+	}
+	for i := 0; i < 64; i++ {
+		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
+			return cur, true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur || parent == "" {
+			break
+		}
+		cur = parent
+	}
+	return "", false
+}
+
+func isInsideGitAdminDir(dir string) bool {
+	s := strings.ReplaceAll(strings.TrimSpace(dir), `\`, "/")
+	for _, seg := range strings.Split(s, "/") {
+		if strings.EqualFold(seg, ".git") {
+			return true
+		}
+	}
+	return false
+}
+
+func canUseDirectLocalGitRoot(target gitTarget, dir string) bool {
+	return !target.isWSL &&
+		strings.TrimSpace(os.Getenv("GIT_DIR")) == "" &&
+		strings.TrimSpace(os.Getenv("GIT_WORK_TREE")) == "" &&
+		!isInsideGitAdminDir(dir)
+}
+
+func isHexSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// ReadDirectBranchFast reads the current branch name (or "(detached)" on detached HEAD)
+// directly from .git/HEAD without spawning a git subprocess. Supports both regular .git
+// directories and linked worktree .git files ("gitdir: ..."). Returns ("", "", false) for
+// non-git directories, WSL UNC paths, reftable/invalid HEAD sentinels, or non-branch symrefs.
+func ReadDirectBranchFast(dir string) (repoRoot, branch string, ok bool) {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" || envscan.IsWSLPath(trimmed) {
+		return "", "", false
+	}
+	target := resolveGitTarget(trimmed)
+	if !canUseDirectLocalGitRoot(target, trimmed) {
+		return "", "", false
+	}
+	root, found := findLocalGitRoot(target.hostDir)
+	if !found {
+		return "", "", false
+	}
+	dotGit := filepath.Join(root, ".git")
+	info, err := os.Stat(dotGit)
+	if err != nil {
+		return "", "", false
+	}
+	gitDir := dotGit
+	if !info.IsDir() {
+		raw, rerr := readFileCapped(dotGit, 4096)
+		if rerr != nil {
+			return "", "", false
+		}
+		line := strings.TrimSpace(firstNonEmptyLine(string(raw)))
+		if !strings.HasPrefix(strings.ToLower(line), "gitdir:") {
+			return "", "", false
+		}
+		targetDir := strings.TrimSpace(line[len("gitdir:"):])
+		if targetDir == "" {
+			return "", "", false
+		}
+		if !filepath.IsAbs(targetDir) && !isWindowsDrivePath(targetDir) {
+			targetDir = filepath.Clean(filepath.Join(root, filepath.FromSlash(targetDir)))
+		}
+		gi, serr := os.Stat(targetDir)
+		if serr != nil || !gi.IsDir() {
+			return "", "", false
+		}
+		gitDir = targetDir
+	}
+	rawHead, herr := readFileCapped(filepath.Join(gitDir, "HEAD"), 1024)
+	if herr != nil {
+		return "", "", false
+	}
+	head := strings.TrimSpace(string(rawHead))
+	if head == "" {
+		return "", "", false
+	}
+	if strings.HasPrefix(head, "ref:") {
+		refTarget := strings.TrimSpace(strings.TrimPrefix(head, "ref:"))
+		if !strings.HasPrefix(refTarget, "refs/heads/") {
+			return "", "", false
+		}
+		br := strings.TrimSpace(strings.TrimPrefix(refTarget, "refs/heads/"))
+		if br == "" || br == ".invalid" || strings.HasPrefix(br, ".invalid/") {
+			return "", "", false
+		}
+		return normalizeLocalRepoRoot(root), br, true
+	}
+	if isHexSHA(head) {
+		return normalizeLocalRepoRoot(root), "(detached)", true
+	}
+	return "", "", false
+}
+
 // DetectRepoStatus inspects dir to determine if it belongs to a Git repository and returns
-// its current branch, ahead/behind counts, and working tree / staged file changes.
+// its current branch, ahead/behind counts, and working tree / staged file changes (including diff numstat).
 func DetectRepoStatus(ctx context.Context, dir string) (RepoStatus, error) {
+	return detectRepoStatus(ctx, dir, "", false)
+}
+
+// DetectRepoStatusSummary performs a lightweight Git status probe suitable for workspace sidebar badges:
+// skips non-Git local folders without spawning git.exe and runs only `git status --porcelain=v2 --branch -uall`
+// (omitting extra rev-parse and diff --numstat subprocesses).
+func DetectRepoStatusSummary(ctx context.Context, dir string) (RepoStatus, error) {
+	return detectRepoStatus(ctx, dir, "", true)
+}
+
+const wslDetectRepoStatusScript = `top=$(git rev-parse --show-toplevel 2>&1) || { printf '%s\n' "$top" >&2; exit 12; }
+printf '__AD_TOP__\n%s\n' "$top"
+st=$(git -C "$top" -c core.quotepath=false status --porcelain=v2 --branch -uall 2>&1) || { printf '%s\n' "$st" >&2; exit 13; }
+printf '__AD_STATUS__\n%s\n' "$st"
+if [ "$1" = "0" ]; then
+  if printf '%s\n' "$st" | grep -qE '^[12u] .[^.]'; then
+    printf '__AD_UNSTAGED__\n'
+    git -C "$top" -c core.quotepath=false diff --numstat 2>/dev/null
+  fi
+  if printf '%s\n' "$st" | grep -qE '^[12u] [^.].'; then
+    printf '__AD_STAGED__\n'
+    git -C "$top" -c core.quotepath=false diff --cached --numstat 2>/dev/null
+  fi
+fi`
+
+func applyNumstatToChanges(changes []FileChange, unstagedStats, stagedStats map[string][2]int) {
+	if len(changes) == 0 || (len(unstagedStats) == 0 && len(stagedStats) == 0) {
+		return
+	}
+	for i := range changes {
+		if changes[i].Staged {
+			if stat, ok := stagedStats[changes[i].RelPath]; ok {
+				changes[i].AddedLines = stat[0]
+				changes[i].RemovedLines = stat[1]
+			}
+		} else if changes[i].Code != "U" {
+			if stat, ok := unstagedStats[changes[i].RelPath]; ok {
+				changes[i].AddedLines = stat[0]
+				changes[i].RemovedLines = stat[1]
+			}
+		}
+	}
+}
+
+func hasTrackedStagedAndUnstaged(changes []FileChange) (staged, unstaged bool) {
+	for _, ch := range changes {
+		if ch.Staged {
+			staged = true
+		} else if ch.Code != "U" {
+			unstaged = true
+		}
+		if staged && unstaged {
+			return true, true
+		}
+	}
+	return staged, unstaged
+}
+
+func parseWSLBatchRepoStatus(raw string) (top, statusRaw, unstagedRaw, stagedRaw string) {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	var (
+		section     string
+		statusBuf   strings.Builder
+		unstagedBuf strings.Builder
+		stagedBuf   strings.Builder
+	)
+	for _, line := range strings.Split(normalized, "\n") {
+		switch line {
+		case "__AD_TOP__":
+			section = "top"
+			continue
+		case "__AD_STATUS__":
+			section = "status"
+			continue
+		case "__AD_UNSTAGED__":
+			section = "unstaged"
+			continue
+		case "__AD_STAGED__":
+			section = "staged"
+			continue
+		}
+		switch section {
+		case "top":
+			if top == "" && strings.TrimSpace(line) != "" {
+				top = strings.TrimSpace(line)
+			}
+		case "status":
+			statusBuf.WriteString(line)
+			statusBuf.WriteByte('\n')
+		case "unstaged":
+			unstagedBuf.WriteString(line)
+			unstagedBuf.WriteByte('\n')
+		case "staged":
+			stagedBuf.WriteString(line)
+			stagedBuf.WriteByte('\n')
+		}
+	}
+	return top, statusBuf.String(), unstagedBuf.String(), stagedBuf.String()
+}
+
+func detectRepoStatusWSLBatch(ctx context.Context, target gitTarget, trimmed string, now time.Time, summaryOnly bool) (RepoStatus, error) {
+	sumArg := "0"
+	if summaryOnly {
+		sumArg = "1"
+	}
+	res, err := runWSLScript(ctx, target.distro, target.unixDir, wslDetectRepoStatusScript, sumArg)
+	if err != nil {
+		if res.exitCode == 12 {
+			if isNotGitRepoStderr(res.stderr) {
+				return RepoStatus{IsRepo: false, TargetDir: trimmed, CheckedAt: now}, nil
+			}
+			return RepoStatus{IsRepo: false, TargetDir: trimmed, CheckedAt: now}, formatGitError("rev-parse", res, err)
+		}
+		if res.exitCode == 13 {
+			return RepoStatus{IsRepo: false, TargetDir: trimmed, CheckedAt: now}, formatGitError("status", res, err)
+		}
+		return RepoStatus{IsRepo: false, TargetDir: trimmed, CheckedAt: now}, formatGitError("status", res, err)
+	}
+	rawTop, statusRaw, unstagedRaw, stagedRaw := parseWSLBatchRepoStatus(res.stdout)
+	if rawTop == "" {
+		return RepoStatus{IsRepo: false, TargetDir: trimmed, CheckedAt: now}, nil
+	}
+	st := RepoStatus{
+		IsRepo:      true,
+		TargetDir:   trimmed,
+		IsWSL:       true,
+		WSLDistro:   target.distro,
+		WSLUnixRoot: rawTop,
+		CheckedAt:   now,
+	}
+	if target.distro != "" {
+		st.RepoRoot = wslUnixToUNCPath(target.distro, rawTop)
+	} else {
+		st.RepoRoot = rawTop
+	}
+	branch, upstream, headSHA, ahead, behind, changes := ParsePorcelainV2Status(statusRaw)
+	st.Branch = branch
+	st.Upstream = upstream
+	st.HeadSHA = headSHA
+	st.Ahead = ahead
+	st.Behind = behind
+	if !summaryOnly && len(changes) > 0 {
+		var unstagedStats, stagedStats map[string][2]int
+		if strings.TrimSpace(unstagedRaw) != "" {
+			unstagedStats = ParseNumstat(unstagedRaw)
+		}
+		if strings.TrimSpace(stagedRaw) != "" {
+			stagedStats = ParseNumstat(stagedRaw)
+		}
+		applyNumstatToChanges(changes, unstagedStats, stagedStats)
+	}
+	st.Changes = changes
+	st.Clean = len(changes) == 0
+	return st, nil
+}
+
+func detectRepoStatus(ctx context.Context, dir, knownLocalRoot string, summaryOnly bool) (RepoStatus, error) {
 	now := time.Now()
 	trimmed := strings.TrimSpace(dir)
 	if trimmed == "" {
 		return RepoStatus{IsRepo: false, CheckedAt: now}, nil
 	}
 	target := resolveGitTarget(trimmed)
-	topRes, err := runGit(ctx, target, "rev-parse", "--show-toplevel")
-	if err != nil {
-		if isNotGitRepoStderr(topRes.stderr) {
+	if target.isWSL && canRunWSLBatch() {
+		return detectRepoStatusWSLBatch(ctx, target, trimmed, now, summaryOnly)
+	}
+
+	var st RepoStatus
+	if knownLocalRoot != "" && !target.isWSL {
+		st = RepoStatus{
+			IsRepo:    true,
+			TargetDir: trimmed,
+			RepoRoot:  normalizeLocalRepoRoot(knownLocalRoot),
+			CheckedAt: now,
+		}
+		target.hostDir = st.RepoRoot
+	} else if canUseDirectLocalGitRoot(target, trimmed) {
+		localRoot, ok := findLocalGitRoot(target.hostDir)
+		if !ok {
 			return RepoStatus{IsRepo: false, TargetDir: trimmed, CheckedAt: now}, nil
 		}
-		return RepoStatus{IsRepo: false, TargetDir: trimmed, CheckedAt: now}, formatGitError("rev-parse", topRes, err)
-	}
-
-	rawTop := strings.TrimSpace(topRes.stdout)
-	if rawTop == "" {
-		return RepoStatus{IsRepo: false, TargetDir: trimmed, CheckedAt: now}, nil
-	}
-
-	st := RepoStatus{
-		IsRepo:    true,
-		TargetDir: trimmed,
-		IsWSL:     target.isWSL,
-		WSLDistro: target.distro,
-		CheckedAt: now,
-	}
-	if target.isWSL {
-		st.WSLUnixRoot = rawTop
-		if target.distro != "" {
-			st.RepoRoot = wslUnixToUNCPath(target.distro, rawTop)
-		} else {
-			st.RepoRoot = rawTop
+		st = RepoStatus{
+			IsRepo:    true,
+			TargetDir: trimmed,
+			RepoRoot:  normalizeLocalRepoRoot(localRoot),
+			CheckedAt: now,
 		}
-		target.unixDir = rawTop
-		target.hostDir = st.RepoRoot
-	} else {
-		st.RepoRoot = normalizeLocalRepoRoot(rawTop)
 		target.hostDir = st.RepoRoot
 	}
+	if !st.IsRepo {
+		topRes, err := runGit(ctx, target, "rev-parse", "--show-toplevel")
+		if err != nil {
+			if isNotGitRepoStderr(topRes.stderr) {
+				return RepoStatus{IsRepo: false, TargetDir: trimmed, CheckedAt: now}, nil
+			}
+			return RepoStatus{IsRepo: false, TargetDir: trimmed, CheckedAt: now}, formatGitError("rev-parse", topRes, err)
+		}
 
-	statusRes, err := runGit(ctx, target, "status", "--porcelain=v1", "-b", "-uall")
+		rawTop := strings.TrimSpace(topRes.stdout)
+		if rawTop == "" {
+			return RepoStatus{IsRepo: false, TargetDir: trimmed, CheckedAt: now}, nil
+		}
+
+		st = RepoStatus{
+			IsRepo:    true,
+			TargetDir: trimmed,
+			IsWSL:     target.isWSL,
+			WSLDistro: target.distro,
+			CheckedAt: now,
+		}
+		if target.isWSL {
+			st.WSLUnixRoot = rawTop
+			if target.distro != "" {
+				st.RepoRoot = wslUnixToUNCPath(target.distro, rawTop)
+			} else {
+				st.RepoRoot = rawTop
+			}
+			target.unixDir = rawTop
+			target.hostDir = st.RepoRoot
+		} else {
+			st.RepoRoot = normalizeLocalRepoRoot(rawTop)
+			target.hostDir = st.RepoRoot
+		}
+	}
+
+	statusRes, err := runGit(ctx, target, "status", "--porcelain=v2", "--branch", "-uall")
 	if err != nil {
+		if isNotGitRepoStderr(statusRes.stderr) {
+			return RepoStatus{IsRepo: false, TargetDir: trimmed, CheckedAt: now}, nil
+		}
 		return st, formatGitError("status", statusRes, err)
 	}
-	branch, upstream, ahead, behind, changes := ParsePorcelainStatus(statusRes.stdout)
+	branch, upstream, headSHA, ahead, behind, changes := ParsePorcelainV2Status(statusRes.stdout)
 	st.Branch = branch
 	st.Upstream = upstream
+	st.HeadSHA = headSHA
 	st.Ahead = ahead
 	st.Behind = behind
 
-	if headRes, herr := runGit(ctx, target, "rev-parse", "--short", "HEAD"); herr == nil {
-		st.HeadSHA = strings.TrimSpace(headRes.stdout)
+	if summaryOnly {
+		st.Changes = changes
+		st.Clean = len(changes) == 0
+		return st, nil
 	}
 
 	if len(changes) > 0 {
-		unstagedStats := map[string][2]int{}
-		stagedStats := map[string][2]int{}
-		if res, nerr := runGit(ctx, target, "diff", "--numstat"); nerr == nil {
-			unstagedStats = ParseNumstat(res.stdout)
-		}
-		if res, nerr := runGit(ctx, target, "diff", "--cached", "--numstat"); nerr == nil {
-			stagedStats = ParseNumstat(res.stdout)
-		}
-		for i := range changes {
-			if changes[i].Staged {
-				if stat, ok := stagedStats[changes[i].RelPath]; ok {
-					changes[i].AddedLines = stat[0]
-					changes[i].RemovedLines = stat[1]
-				}
-			} else {
-				if stat, ok := unstagedStats[changes[i].RelPath]; ok {
-					changes[i].AddedLines = stat[0]
-					changes[i].RemovedLines = stat[1]
-				}
+		hasStaged, hasUnstaged := hasTrackedStagedAndUnstaged(changes)
+		var unstagedStats, stagedStats map[string][2]int
+		if hasUnstaged {
+			if res, nerr := runGit(ctx, target, "diff", "--numstat"); nerr == nil {
+				unstagedStats = ParseNumstat(res.stdout)
 			}
 		}
+		if hasStaged {
+			if res, nerr := runGit(ctx, target, "diff", "--cached", "--numstat"); nerr == nil {
+				stagedStats = ParseNumstat(res.stdout)
+			}
+		}
+		applyNumstatToChanges(changes, unstagedStats, stagedStats)
 	}
 
 	st.Changes = changes
@@ -107,6 +410,17 @@ func DetectRepoStatus(ctx context.Context, dir string) (RepoStatus, error) {
 // FileDiff returns the old text, new text, and unified diff for a file in a Git repository.
 // When staged is true, it compares HEAD against the index; otherwise it compares the index against the working tree.
 func FileDiff(ctx context.Context, repoDir, relPath string, staged bool) (oldText, newText, unified string, err error) {
+	return fileDiffInternal(ctx, repoDir, relPath, staged, true)
+}
+
+// FileDiffForViewer returns only the old text and new text for side-by-side/unified diff viewer
+// rendering, skipping the extra `git diff -- <rel>` subprocess when unified diff text is not needed.
+func FileDiffForViewer(ctx context.Context, repoDir, relPath string, staged bool) (oldText, newText string, err error) {
+	oldText, newText, _, err = fileDiffInternal(ctx, repoDir, relPath, staged, false)
+	return oldText, newText, err
+}
+
+func fileDiffInternal(ctx context.Context, repoDir, relPath string, staged, wantUnified bool) (oldText, newText, unified string, err error) {
 	cleanRel, err := cleanRepoRelPath(relPath)
 	if err != nil {
 		return "", "", "", err
@@ -123,8 +437,10 @@ func FileDiff(ctx context.Context, repoDir, relPath string, staged bool) (oldTex
 		if res, rerr := runGit(ctx, target, "show", ":"+cleanRel); rerr == nil {
 			newText = sanitizeDiffBlob(res.stdout)
 		}
-		if res, rerr := runGit(ctx, target, "diff", "--cached", "--", cleanRel); rerr == nil {
-			unified = res.stdout
+		if wantUnified {
+			if res, rerr := runGit(ctx, target, "diff", "--cached", "--", cleanRel); rerr == nil {
+				unified = res.stdout
+			}
 		}
 		return oldText, newText, unified, nil
 	}
@@ -142,11 +458,13 @@ func FileDiff(ctx context.Context, repoDir, relPath string, staged bool) (oldTex
 		}
 	}
 
-	if res, rerr := runGit(ctx, target, "diff", "--", cleanRel); rerr == nil {
-		unified = res.stdout
-	}
-	if strings.TrimSpace(unified) == "" && oldText == "" && newText != "" {
-		unified = buildSyntheticAddedUnifiedDiff(cleanRel, newText)
+	if wantUnified {
+		if res, rerr := runGit(ctx, target, "diff", "--", cleanRel); rerr == nil {
+			unified = res.stdout
+		}
+		if strings.TrimSpace(unified) == "" && oldText == "" && newText != "" {
+			unified = buildSyntheticAddedUnifiedDiff(cleanRel, newText)
+		}
 	}
 	return oldText, newText, unified, nil
 }
@@ -347,21 +665,13 @@ func CreateWorktree(ctx context.Context, opts CreateWorktreeOptions) (CreateWork
 	return out, nil
 }
 
-// ListWorktrees enumerates all registered worktrees for a Git repository along with
-// per-worktree change counts and +/- line statistics.
-func ListWorktrees(ctx context.Context, repoDir string) ([]WorktreeInfo, error) {
-	ctx, cancel := withMinimumTimeout(ctx, LongCommandTimeout)
-	defer cancel()
-
-	target, _, err := resolveVerifiedRepoTarget(ctx, repoDir)
-	if err != nil {
-		return nil, err
-	}
+// listWorktreesRaw enumerates registered worktrees with a single `git worktree list --porcelain`
+// invocation without probing per-worktree working-tree status.
+func listWorktreesRaw(ctx context.Context, target gitTarget) ([]WorktreeInfo, error) {
 	res, rerr := runGit(ctx, target, "worktree", "list", "--porcelain")
 	if rerr != nil {
 		return nil, formatGitError("worktree list", res, rerr)
 	}
-
 	list := ParseWorktreeListPorcelain(res.stdout)
 	for i := range list {
 		if target.isWSL {
@@ -374,24 +684,209 @@ func ListWorktrees(ctx context.Context, repoDir string) ([]WorktreeInfo, error) 
 		}
 		if list[i].Prunable {
 			list[i].Clean = true
+		}
+	}
+	return list, nil
+}
+
+const wslBatchWorktreesStatusScript = `for d in "$@"; do
+  printf '__AD_WT_START__\t%s\n' "$d"
+  if st=$(git -C "$d" -c core.quotepath=false status --porcelain=v2 --branch -uall 2>/dev/null); then
+    printf '__AD_WT_STATUS__\n%s\n' "$st"
+    if printf '%s\n' "$st" | grep -qE '^[12u] .[^.]'; then
+      printf '__AD_WT_UNSTAGED__\n'
+      git -C "$d" -c core.quotepath=false diff --numstat 2>/dev/null
+    fi
+    if printf '%s\n' "$st" | grep -qE '^[12u] [^.].'; then
+      printf '__AD_WT_STAGED__\n'
+      git -C "$d" -c core.quotepath=false diff --cached --numstat 2>/dev/null
+    fi
+  fi
+  printf '__AD_WT_END__\n'
+done`
+
+type wslWorktreeBatchStat struct {
+	branch       string
+	changedFiles int
+	addedLines   int
+	removedLines int
+	clean        bool
+	valid        bool
+}
+
+func parseWSLBatchWorktreeStatuses(raw string) map[string]wslWorktreeBatchStat {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	out := make(map[string]wslWorktreeBatchStat)
+	var (
+		curDir      string
+		section     string
+		hasStatus   bool
+		statusBuf   strings.Builder
+		unstagedBuf strings.Builder
+		stagedBuf   strings.Builder
+	)
+	flush := func() {
+		if curDir == "" {
+			return
+		}
+		if hasStatus {
+			branch, _, _, _, _, changes := ParsePorcelainV2Status(statusBuf.String())
+			if len(changes) > 0 {
+				var unstagedStats, stagedStats map[string][2]int
+				if strings.TrimSpace(unstagedBuf.String()) != "" {
+					unstagedStats = ParseNumstat(unstagedBuf.String())
+				}
+				if strings.TrimSpace(stagedBuf.String()) != "" {
+					stagedStats = ParseNumstat(stagedBuf.String())
+				}
+				applyNumstatToChanges(changes, unstagedStats, stagedStats)
+			}
+			rs := RepoStatus{IsRepo: true, Branch: branch, Changes: changes, Clean: len(changes) == 0}
+			add, del := rs.TotalDiffLines()
+			out[curDir] = wslWorktreeBatchStat{
+				branch:       branch,
+				changedFiles: rs.ChangedFileCount(),
+				addedLines:   add,
+				removedLines: del,
+				clean:        rs.Clean,
+				valid:        true,
+			}
+		}
+		curDir = ""
+		section = ""
+		hasStatus = false
+		statusBuf.Reset()
+		unstagedBuf.Reset()
+		stagedBuf.Reset()
+	}
+	for _, line := range strings.Split(normalized, "\n") {
+		if strings.HasPrefix(line, "__AD_WT_START__\t") {
+			flush()
+			curDir = strings.TrimPrefix(line, "__AD_WT_START__\t")
 			continue
 		}
-		if i < 16 {
-			subCtx, subCancel := context.WithTimeout(ctx, 8*time.Second)
-			st, serr := DetectRepoStatus(subCtx, list[i].Path)
-			subCancel()
-			if serr == nil && st.IsRepo {
-				list[i].ChangedFiles = st.ChangedFileCount()
-				add, del := st.TotalDiffLines()
-				list[i].AddedLines = add
-				list[i].RemovedLines = del
-				list[i].Clean = st.Clean
-				if list[i].Branch == "" && st.Branch != "" {
-					list[i].Branch = st.Branch
+		switch line {
+		case "__AD_WT_STATUS__":
+			section = "status"
+			hasStatus = true
+			continue
+		case "__AD_WT_UNSTAGED__":
+			section = "unstaged"
+			continue
+		case "__AD_WT_STAGED__":
+			section = "staged"
+			continue
+		case "__AD_WT_END__":
+			flush()
+			continue
+		}
+		switch section {
+		case "status":
+			statusBuf.WriteString(line)
+			statusBuf.WriteByte('\n')
+		case "unstaged":
+			unstagedBuf.WriteString(line)
+			unstagedBuf.WriteByte('\n')
+		case "staged":
+			stagedBuf.WriteString(line)
+			stagedBuf.WriteByte('\n')
+		}
+	}
+	flush()
+	return out
+}
+
+// ListWorktrees enumerates all registered worktrees for a Git repository along with
+// per-worktree change counts and +/- line statistics.
+func ListWorktrees(ctx context.Context, repoDir string) ([]WorktreeInfo, error) {
+	ctx, cancel := withMinimumTimeout(ctx, LongCommandTimeout)
+	defer cancel()
+
+	target, _, err := resolveVerifiedRepoTarget(ctx, repoDir)
+	if err != nil {
+		return nil, err
+	}
+	list, err := listWorktreesRaw(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+
+	probeIndices := make([]int, 0, min(len(list), 16))
+	for i := range list {
+		if i >= 16 {
+			break
+		}
+		if list[i].Prunable {
+			continue
+		}
+		probeIndices = append(probeIndices, i)
+	}
+	if len(probeIndices) == 0 {
+		return list, nil
+	}
+
+	if target.isWSL && canRunWSLBatch() {
+		unixDirs := make([]string, 0, len(probeIndices))
+		for _, idx := range probeIndices {
+			u := strings.TrimSpace(list[idx].WSLUnixPath)
+			if u != "" && !strings.ContainsAny(u, "\x00\r\n") {
+				unixDirs = append(unixDirs, u)
+			}
+		}
+		if len(unixDirs) > 0 {
+			if bRes, bErr := runWSLScript(ctx, target.distro, target.unixDir, wslBatchWorktreesStatusScript, unixDirs...); bErr == nil {
+				parsed := parseWSLBatchWorktreeStatuses(bRes.stdout)
+				for _, idx := range probeIndices {
+					if st, ok := parsed[list[idx].WSLUnixPath]; ok && st.valid {
+						list[idx].ChangedFiles = st.changedFiles
+						list[idx].AddedLines = st.addedLines
+						list[idx].RemovedLines = st.removedLines
+						list[idx].Clean = st.clean
+						if list[idx].Branch == "" && st.branch != "" {
+							list[idx].Branch = st.branch
+						}
+					}
 				}
+				return list, nil
 			}
 		}
 	}
+
+	const maxWorkers = 6
+	sem := make(chan struct{}, maxWorkers)
+	var wg sync.WaitGroup
+	for _, idx := range probeIndices {
+		wtIdx := idx
+		wtPath := list[wtIdx].Path
+		knownRoot := ""
+		if !target.isWSL {
+			knownRoot = wtPath
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			subCtx, subCancel := context.WithTimeout(ctx, 8*time.Second)
+			st, serr := detectRepoStatus(subCtx, wtPath, knownRoot, false)
+			subCancel()
+			if serr == nil && st.IsRepo {
+				list[wtIdx].ChangedFiles = st.ChangedFileCount()
+				add, del := st.TotalDiffLines()
+				list[wtIdx].AddedLines = add
+				list[wtIdx].RemovedLines = del
+				list[wtIdx].Clean = st.Clean
+				if list[wtIdx].Branch == "" && st.Branch != "" {
+					list[wtIdx].Branch = st.Branch
+				}
+			}
+		}()
+	}
+	wg.Wait()
 	return list, nil
 }
 
@@ -489,7 +984,7 @@ func RemoveWorktree(ctx context.Context, repoDir, wtPath string, deleteBranch bo
 	if err != nil {
 		return err
 	}
-	list, err := ListWorktrees(ctx, repoDir)
+	list, err := listWorktreesRaw(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -890,6 +1385,177 @@ func QuotePowerShell(s string) string {
 	return b.String()
 }
 
+func normalizeV2StatusByte(b byte) byte {
+	if b == '.' {
+		return ' '
+	}
+	return b
+}
+
+func skipSpaceSeparatedFields(line string, count int) (string, bool) {
+	pos := 0
+	for i := 0; i < count; i++ {
+		idx := strings.IndexByte(line[pos:], ' ')
+		if idx < 0 {
+			return "", false
+		}
+		pos += idx + 1
+	}
+	return line[pos:], true
+}
+
+// ParsePorcelainV2Status parses `git status --porcelain=v2 --branch -uall` output, extracting
+// branch, upstream, short HEAD SHA, ahead/behind counts, and FileChange entries matching ParsePorcelainStatus.
+func ParsePorcelainV2Status(raw string) (branch, upstream, headSHA string, ahead, behind int, changes []FileChange) {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
+		if line == "" {
+			continue
+		}
+		switch line[0] {
+		case '#':
+			switch {
+			case strings.HasPrefix(line, "# branch.oid "):
+				oid := strings.TrimSpace(strings.TrimPrefix(line, "# branch.oid "))
+				if oid != "" && oid != "(initial)" {
+					if len(oid) > 7 {
+						oid = oid[:7]
+					}
+					headSHA = oid
+				}
+			case strings.HasPrefix(line, "# branch.head "):
+				branch = strings.TrimSpace(strings.TrimPrefix(line, "# branch.head "))
+			case strings.HasPrefix(line, "# branch.upstream "):
+				upstream = strings.TrimSpace(strings.TrimPrefix(line, "# branch.upstream "))
+			case strings.HasPrefix(line, "# branch.ab "):
+				for _, tok := range strings.Fields(strings.TrimPrefix(line, "# branch.ab ")) {
+					if strings.HasPrefix(tok, "+") {
+						ahead, _ = strconv.Atoi(tok[1:])
+					} else if strings.HasPrefix(tok, "-") {
+						behind, _ = strconv.Atoi(tok[1:])
+					}
+				}
+			}
+		case '1':
+			if len(line) < 5 || line[1] != ' ' {
+				continue
+			}
+			x, y := line[2], line[3]
+			rest, ok := skipSpaceSeparatedFields(line, 8)
+			if !ok {
+				continue
+			}
+			relPath := unquoteGitPath(rest)
+			if relPath == "" {
+				continue
+			}
+			nx, ny := normalizeV2StatusByte(x), normalizeV2StatusByte(y)
+			if x != '.' {
+				changes = append(changes, FileChange{
+					RelPath:        relPath,
+					Code:           mapPorcelainCode(x),
+					IndexStatus:    nx,
+					WorkTreeStatus: ny,
+					Staged:         true,
+				})
+			}
+			if y != '.' {
+				changes = append(changes, FileChange{
+					RelPath:        relPath,
+					Code:           mapPorcelainCode(y),
+					IndexStatus:    nx,
+					WorkTreeStatus: ny,
+					Staged:         false,
+				})
+			}
+		case '2':
+			if len(line) < 5 || line[1] != ' ' {
+				continue
+			}
+			x, y := line[2], line[3]
+			rest, ok := skipSpaceSeparatedFields(line, 9)
+			if !ok {
+				continue
+			}
+			left, right, hasTab := strings.Cut(rest, "\t")
+			relPath := unquoteGitPath(left)
+			origPath := ""
+			if hasTab {
+				origPath = unquoteGitPath(right)
+			}
+			if relPath == "" {
+				continue
+			}
+			nx, ny := normalizeV2StatusByte(x), normalizeV2StatusByte(y)
+			if x != '.' {
+				changes = append(changes, FileChange{
+					RelPath:        relPath,
+					OrigPath:       origPath,
+					Code:           mapPorcelainCode(x),
+					IndexStatus:    nx,
+					WorkTreeStatus: ny,
+					Staged:         true,
+				})
+			}
+			if y != '.' {
+				changes = append(changes, FileChange{
+					RelPath:        relPath,
+					Code:           mapPorcelainCode(y),
+					IndexStatus:    nx,
+					WorkTreeStatus: ny,
+					Staged:         false,
+				})
+			}
+		case 'u':
+			if len(line) < 5 || line[1] != ' ' {
+				continue
+			}
+			x, y := line[2], line[3]
+			rest, ok := skipSpaceSeparatedFields(line, 10)
+			if !ok {
+				continue
+			}
+			relPath := unquoteGitPath(rest)
+			if relPath == "" {
+				continue
+			}
+			nx, ny := normalizeV2StatusByte(x), normalizeV2StatusByte(y)
+			if x != '.' {
+				changes = append(changes, FileChange{
+					RelPath:        relPath,
+					Code:           mapPorcelainCode(x),
+					IndexStatus:    nx,
+					WorkTreeStatus: ny,
+					Staged:         true,
+				})
+			}
+			if y != '.' {
+				changes = append(changes, FileChange{
+					RelPath:        relPath,
+					Code:           mapPorcelainCode(y),
+					IndexStatus:    nx,
+					WorkTreeStatus: ny,
+					Staged:         false,
+				})
+			}
+		case '?':
+			if len(line) < 3 || line[1] != ' ' {
+				continue
+			}
+			if rel := unquoteGitPath(line[2:]); rel != "" {
+				changes = append(changes, FileChange{
+					RelPath:        rel,
+					Code:           "U",
+					IndexStatus:    '?',
+					WorkTreeStatus: '?',
+					Staged:         false,
+				})
+			}
+		}
+	}
+	return branch, upstream, headSHA, ahead, behind, changes
+}
+
 // ParsePorcelainStatus parses `git status --porcelain=v1 -b -uall` output.
 func ParsePorcelainStatus(raw string) (branch, upstream string, ahead, behind int, changes []FileChange) {
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
@@ -1047,6 +1713,13 @@ func resolveVerifiedRepoTarget(ctx context.Context, dir string) (gitTarget, stri
 		return gitTarget{}, "", fmt.Errorf("repository directory cannot be empty")
 	}
 	target := resolveGitTarget(trimmed)
+	if canUseDirectLocalGitRoot(target, trimmed) {
+		if localRoot, ok := findLocalGitRoot(target.hostDir); ok {
+			repoRoot := normalizeLocalRepoRoot(localRoot)
+			target.hostDir = repoRoot
+			return target, repoRoot, nil
+		}
+	}
 	res, err := runGit(ctx, target, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return gitTarget{}, "", formatGitError("rev-parse", res, err)

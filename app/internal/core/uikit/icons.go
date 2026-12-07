@@ -1,26 +1,52 @@
 package uikit
 
 import (
+	"sync"
+
 	"agent_deck/assets"
 	"github.com/egoist/mygo/ui"
 )
 
-// SVGIcon 解析标准 24x24 线性描边矢量图标
-func SVGIcon(paths string) *ui.SVG {
-	return ui.MustParseSVG([]byte(
-		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">` +
-			paths +
-			`</svg>`,
-	))
+var (
+	svgIconCacheMu sync.RWMutex
+	svgIconCache   = map[string]*ui.SVG{}
+)
+
+func cachedSVG(cacheKey, rawSVG string) *ui.SVG {
+	svgIconCacheMu.RLock()
+	if cached, ok := svgIconCache[cacheKey]; ok {
+		svgIconCacheMu.RUnlock()
+		return cached
+	}
+	svgIconCacheMu.RUnlock()
+
+	parsed := ui.MustParseSVG([]byte(rawSVG))
+	svgIconCacheMu.Lock()
+	if existing, ok := svgIconCache[cacheKey]; ok {
+		svgIconCacheMu.Unlock()
+		return existing
+	}
+	svgIconCache[cacheKey] = parsed
+	svgIconCacheMu.Unlock()
+	return parsed
 }
 
-// SVGFilled 解析标准 24x24 实心填充矢量图标
-func SVGFilled(paths string) *ui.SVG {
-	return ui.MustParseSVG([]byte(
-		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">` +
-			paths +
+// SVGIcon 解析标准 24x24 线性描边矢量图标（按路径缓存复用）
+func SVGIcon(paths string) *ui.SVG {
+	return cachedSVG("s:"+paths,
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">`+
+			paths+
 			`</svg>`,
-	))
+	)
+}
+
+// SVGFilled 解析标准 24x24 实心填充矢量图标（按路径缓存复用）
+func SVGFilled(paths string) *ui.SVG {
+	return cachedSVG("f:"+paths,
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">`+
+			paths+
+			`</svg>`,
+	)
 }
 
 var (
@@ -112,6 +138,22 @@ var (
 	IconTag          = SVGIcon(`<path d="M12 2H2v10l9.29 9.29c.94.94 2.48.94 3.42 0l6.58-6.58c.94-.94.94-2.48 0-3.42L12 2Z"/><path d="M7 7h.01"/>`)
 	IconBook         = SVGIcon(`<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><path d="M8 7h8"/><path d="M8 11h6"/>`)
 	IconInfo         = SVGIcon(`<circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><path d="M12 8h.01"/>`)
+	IconFilePlus     = SVGIcon(`<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M12 18v-6"/><path d="M9 15h6"/>`)
+	IconFolderOpen   = SVGIcon(`<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>`)
+	IconMoveUp       = SVGIcon(`<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>`)
+	IconMoveDown     = SVGIcon(`<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>`)
+	IconMoveTop      = SVGIcon(`<path d="M5 4h14"/><path d="M12 20V8"/><path d="m6 14 6-6 6 6"/>`)
+	IconMoveBottom   = SVGIcon(`<path d="M5 20h14"/><path d="M12 4v12"/><path d="m6 10 6 6 6-6"/>`)
+	IconSave         = SVGIcon(`<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8"/><path d="M7 3v5h8"/>`)
+	IconGitBranch    = SVGIcon(`<line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>`)
+	IconSortAsc      = SVGIcon(`<path d="M11 5h10"/><path d="M11 9h7"/><path d="M11 13h4"/><path d="m3 17 3 3 3-3"/><path d="M6 18V4"/>`)
+	IconSortDesc     = SVGIcon(`<path d="M11 5h4"/><path d="M11 9h7"/><path d="M11 13h10"/><path d="m3 17 3 3 3-3"/><path d="M6 18V4"/>`)
+	IconClipboard    = SVGIcon(`<rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>`)
+	IconPause        = SVGIcon(`<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>`)
+	IconEraser       = SVGIcon(`<path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/>`)
+	IconDriver       = SVGIcon(`<rect x="4" y="5" width="16" height="12" rx="2"/><rect x="8" y="8.5" width="5" height="5" rx="1"/><path d="M16 9h.01"/><path d="M16 13h.01"/><path d="M7 17v3"/><path d="M11 17v3"/><path d="M15 17v3"/>`)
+	IconBroom        = SVGIcon(`<path d="m19 3-8.5 8.5"/><path d="M8.5 11.5 5 15l4 4 3.5-3.5"/><path d="M5 15c-1.5 1.5-2 3.5-2 6 2.5 0 4.5-.5 6-2"/>`)
+	IconClock        = SVGIcon(`<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>`)
 )
 
 // TrayIconPNG 返回预嵌入的 32x32 抗锯齿托盘图标

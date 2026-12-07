@@ -1,6 +1,7 @@
 package gemini
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -98,7 +99,57 @@ func (c *Codec) PatchSameProtocolBody(body []byte, _, _ string) []byte {
 	return body
 }
 
+var usageMetadataKeyBytes = []byte(`"usageMetadata"`)
+
+type geminiUsageWire struct {
+	PromptTokenCount        int64 `json:"promptTokenCount"`
+	CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+	ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
+	CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+	TotalTokenCount         int64 `json:"totalTokenCount"`
+}
+
+func (w geminiUsageWire) toIR() ir.Usage {
+	out := ir.Usage{
+		InputTokens:     w.PromptTokenCount,
+		ReasoningTokens: w.ThoughtsTokenCount,
+		CacheReadTokens: w.CachedContentTokenCount,
+		OutputTokens:    w.CandidatesTokenCount + w.ThoughtsTokenCount,
+	}
+	if out.OutputTokens == 0 && w.TotalTokenCount > out.InputTokens {
+		out.OutputTokens = w.TotalTokenCount - out.InputTokens
+	}
+	return out
+}
+
+func extractUsageRaw(raw json.RawMessage) ir.Usage {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '{' {
+		return ir.Usage{}
+	}
+	var w geminiUsageWire
+	if err := json.Unmarshal(b, &w); err == nil {
+		return w.toIR()
+	}
+	if m, err := ir.DecodeJSONMap(b); err == nil {
+		return extractUsageMap(m)
+	}
+	return ir.Usage{}
+}
+
 func (c *Codec) ExtractUsage(body []byte) ir.Usage {
+	if !ir.ContainsJSONMarkerOrEscapedIdent(body, usageMetadataKeyBytes) {
+		return ir.Usage{}
+	}
+	var doc struct {
+		UsageMetadata *geminiUsageWire `json:"usageMetadata"`
+	}
+	if err := json.Unmarshal(body, &doc); err == nil {
+		if doc.UsageMetadata == nil {
+			return ir.Usage{}
+		}
+		return doc.UsageMetadata.toIR()
+	}
 	m, err := ir.DecodeJSONMap(body)
 	if err != nil {
 		return ir.Usage{}
@@ -108,7 +159,19 @@ func (c *Codec) ExtractUsage(body []byte) ir.Usage {
 
 // MergeStreamUsage 从 Gemini SSE 载荷（usageMetadata）中提取并更新 Usage。
 func (c *Codec) MergeStreamUsage(data []byte, dst *ir.Usage) {
-	if dst == nil {
+	if dst == nil || !ir.ContainsJSONMarkerOrEscapedIdent(data, usageMetadataKeyBytes) {
+		return
+	}
+	var doc struct {
+		UsageMetadata *geminiUsageWire `json:"usageMetadata"`
+	}
+	if err := json.Unmarshal(data, &doc); err == nil {
+		if doc.UsageMetadata != nil {
+			u := doc.UsageMetadata.toIR()
+			if u.InputTokens > 0 || u.OutputTokens > 0 {
+				*dst = u
+			}
+		}
 		return
 	}
 	m, err := ir.DecodeJSONMap(data)
@@ -141,18 +204,14 @@ func extractUsageMap(raw any) ir.Usage {
 }
 
 func (c *Codec) DecodeRequest(body []byte, model string, isStream bool) (*ir.CanonicalRequest, error) {
-	reqMap, err := ir.DecodeJSONMap(body)
-	if err != nil {
-		return nil, fmt.Errorf("decode gemini request: %w", err)
-	}
 	rawTop, err := ir.DecodeRawMap(body)
 	if err != nil {
-		return nil, fmt.Errorf("decode gemini raw fields: %w", err)
+		return nil, fmt.Errorf("decode gemini request: %w", err)
 	}
 
 	resolvedModel := strings.TrimPrefix(strings.TrimSpace(model), "models/")
 	if resolvedModel == "" {
-		resolvedModel = strings.TrimPrefix(strings.TrimSpace(ir.AsString(reqMap["model"])), "models/")
+		resolvedModel = strings.TrimPrefix(strings.TrimSpace(ir.RawString(rawTop["model"])), "models/")
 	}
 
 	out := &ir.CanonicalRequest{
@@ -162,11 +221,16 @@ func (c *Codec) DecodeRequest(body []byte, model string, isStream bool) (*ir.Can
 	}
 
 	for _, key := range []string{"systemInstruction", "system_instruction"} {
-		if sysInst := ir.AsMap(reqMap[key]); sysInst != nil {
-			for _, rawP := range ir.AsSlice(sysInst["parts"]) {
-				if pm := ir.AsMap(rawP); pm != nil {
-					if t := ir.AsString(pm["text"]); t != "" {
-						out.SystemBlocks = append(out.SystemBlocks, ir.SystemBlock{Text: t})
+		if rawSys := bytes.TrimSpace(rawTop[key]); len(rawSys) > 0 && rawSys[0] == '{' {
+			var sysInst struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			}
+			if json.Unmarshal(rawSys, &sysInst) == nil {
+				for _, pm := range sysInst.Parts {
+					if pm.Text != "" {
+						out.SystemBlocks = append(out.SystemBlocks, ir.SystemBlock{Text: pm.Text})
 					}
 				}
 			}
@@ -174,52 +238,56 @@ func (c *Codec) DecodeRequest(body []byte, model string, isStream bool) (*ir.Can
 	}
 
 	pendingCallIDsByName := map[string][]string{}
-	for _, rawContent := range ir.AsSlice(reqMap["contents"]) {
-		cObj := ir.AsMap(rawContent)
-		if cObj == nil {
-			continue
+	if rawContents := bytes.TrimSpace(rawTop["contents"]); len(rawContents) > 0 && rawContents[0] == '[' {
+		var contents []struct {
+			Role  string            `json:"role"`
+			Parts []json.RawMessage `json:"parts"`
 		}
-		role := "user"
-		if strings.EqualFold(ir.AsString(cObj["role"]), "model") {
-			role = "assistant"
-		}
-		blocks := decodeParts(ir.AsSlice(cObj["parts"]), pendingCallIDsByName)
-		if len(blocks) > 0 {
-			out.Messages = append(out.Messages, ir.CanonicalMessage{
-				Role:   role,
-				Blocks: blocks,
-			})
-		}
-	}
-
-	if genCfg := ir.AsMap(reqMap["generationConfig"]); genCfg != nil {
-		if maxOut, ok := ir.AsInt64(genCfg["maxOutputTokens"]); ok && maxOut > 0 {
-			out.MaxTokens = maxOut
-		}
-		if temp, ok := ir.AsFloat64(genCfg["temperature"]); ok {
-			out.Temperature = &temp
-		}
-		if topP, ok := ir.AsFloat64(genCfg["topP"]); ok {
-			out.TopP = &topP
-		}
-		if topK, ok := ir.AsInt64(genCfg["topK"]); ok {
-			out.TopK = &topK
-		}
-		for _, item := range ir.AsSlice(genCfg["stopSequences"]) {
-			if s := ir.AsString(item); s != "" {
-				out.StopSequences = append(out.StopSequences, s)
+		if json.Unmarshal(rawContents, &contents) == nil {
+			for _, cObj := range contents {
+				role := "user"
+				if strings.EqualFold(cObj.Role, "model") {
+					role = "assistant"
+				}
+				blocks := decodePartsRaw(cObj.Parts, pendingCallIDsByName)
+				if len(blocks) > 0 {
+					out.Messages = append(out.Messages, ir.CanonicalMessage{
+						Role:   role,
+						Blocks: blocks,
+					})
+				}
 			}
 		}
-		if tc := ir.AsMap(genCfg["thinkingConfig"]); tc != nil {
-			out.Reasoning = decodeThinkingConfig(tc)
+	}
+
+	if rawGen := bytes.TrimSpace(rawTop["generationConfig"]); len(rawGen) > 0 && rawGen[0] == '{' {
+		if genCfg, gerr := ir.DecodeRawMap(rawGen); gerr == nil {
+			if maxOut, ok := ir.RawInt64(genCfg["maxOutputTokens"]); ok && maxOut > 0 {
+				out.MaxTokens = maxOut
+			}
+			if temp, ok := ir.RawFloat64(genCfg["temperature"]); ok {
+				out.Temperature = &temp
+			}
+			if topP, ok := ir.RawFloat64(genCfg["topP"]); ok {
+				out.TopP = &topP
+			}
+			if topK, ok := ir.RawInt64(genCfg["topK"]); ok {
+				out.TopK = &topK
+			}
+			if stops := ir.RawStringSlice(genCfg["stopSequences"]); len(stops) > 0 {
+				out.StopSequences = stops
+			}
+			if rawTC := bytes.TrimSpace(genCfg["thinkingConfig"]); len(rawTC) > 0 && rawTC[0] == '{' {
+				out.Reasoning = decodeThinkingConfigRaw(rawTC)
+			}
 		}
 	}
 
-	if tools := ir.AsSlice(reqMap["tools"]); len(tools) > 0 {
-		out.Tools = decodeGeminiTools(tools)
+	if rawTools, ok := rawTop["tools"]; ok && len(rawTools) > 0 {
+		out.Tools = decodeGeminiToolsRaw(rawTools)
 	}
-	if toolCfg := ir.AsMap(reqMap["toolConfig"]); toolCfg != nil {
-		out.ToolChoice = decodeGeminiToolConfig(toolCfg)
+	if rawToolCfg, ok := rawTop["toolConfig"]; ok && len(rawToolCfg) > 0 {
+		out.ToolChoice = decodeGeminiToolConfigRaw(rawToolCfg)
 	}
 
 	out.RawExtras = ir.ExtractRawExtras(
@@ -328,29 +396,31 @@ func (c *Codec) EncodeRequest(req *ir.CanonicalRequest, targetModel string) ([]b
 }
 
 func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalResponse, error) {
-	respMap, err := ir.DecodeJSONMap(body)
+	rawTop, err := ir.DecodeRawMap(body)
 	if err != nil {
 		return nil, fmt.Errorf("decode gemini response: %w", err)
 	}
-	rawTop, _ := ir.DecodeRawMap(body)
 
 	model := strings.TrimSpace(reqModel)
 	if model == "" {
-		model = strings.TrimSpace(ir.AsString(respMap["modelVersion"]))
+		model = strings.TrimSpace(ir.RawString(rawTop["modelVersion"]))
 	}
-	id := ir.AsString(respMap["responseId"])
+	id := ir.RawString(rawTop["responseId"])
 	if id == "" {
 		id = ir.NextSynthID("gem")
 	}
-	usage := extractUsageMap(respMap["usageMetadata"])
+	usage := extractUsageRaw(rawTop["usageMetadata"])
 
-	if pf := ir.AsMap(respMap["promptFeedback"]); pf != nil {
-		if blockReason := ir.AsString(pf["blockReason"]); blockReason != "" {
+	if rawPF := bytes.TrimSpace(rawTop["promptFeedback"]); len(rawPF) > 0 && rawPF[0] == '{' {
+		var pf struct {
+			BlockReason string `json:"blockReason"`
+		}
+		if json.Unmarshal(rawPF, &pf) == nil && pf.BlockReason != "" {
 			return &ir.CanonicalResponse{
 				ID:         id,
 				Model:      model,
 				Role:       "assistant",
-				Blocks:     []ir.ContentBlock{{Kind: ir.BlockText, Text: "Request blocked by Gemini safety filters: " + blockReason}},
+				Blocks:     []ir.ContentBlock{{Kind: ir.BlockText, Text: "Request blocked by Gemini safety filters: " + pf.BlockReason}},
 				StopReason: "refusal",
 				Usage:      usage,
 			}, nil
@@ -361,11 +431,17 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 	hasToolUse := false
 	finishReason := ""
 
-	if candidates := ir.AsSlice(respMap["candidates"]); len(candidates) > 0 {
-		if cand := ir.AsMap(candidates[0]); cand != nil {
-			finishReason = ir.AsString(cand["finishReason"])
-			if candContent := ir.AsMap(cand["content"]); candContent != nil {
-				blocks = decodeParts(ir.AsSlice(candContent["parts"]), map[string][]string{})
+	if rawCands := bytes.TrimSpace(rawTop["candidates"]); len(rawCands) > 0 && rawCands[0] == '[' {
+		var candidates []struct {
+			FinishReason string `json:"finishReason"`
+			Content      *struct {
+				Parts []json.RawMessage `json:"parts"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(rawCands, &candidates) == nil && len(candidates) > 0 {
+			finishReason = candidates[0].FinishReason
+			if candidates[0].Content != nil {
+				blocks = decodePartsRaw(candidates[0].Content.Parts, map[string][]string{})
 				for _, b := range blocks {
 					if b.Kind == ir.BlockToolUse {
 						hasToolUse = true
@@ -449,30 +525,58 @@ func (c *Codec) EncodeResponse(resp *ir.CanonicalResponse, reqModel string) ([]b
 	return json.Marshal(out)
 }
 
-func decodeParts(rawParts []any, pendingCallIDsByName map[string][]string) []ir.ContentBlock {
+type geminiPartWire struct {
+	Thought          bool   `json:"thought"`
+	Text             string `json:"text"`
+	ThoughtSignature string `json:"thoughtSignature"`
+	InlineData       *struct {
+		MimeType string `json:"mimeType"`
+		Data     string `json:"data"`
+	} `json:"inlineData"`
+	FileData *struct {
+		MimeType string `json:"mimeType"`
+		FileURI  string `json:"fileUri"`
+	} `json:"fileData"`
+	FunctionCall *struct {
+		ID   string          `json:"id"`
+		Name string          `json:"name"`
+		Args json.RawMessage `json:"args"`
+	} `json:"functionCall"`
+	FunctionResponse *struct {
+		ID       string          `json:"id"`
+		Name     string          `json:"name"`
+		Response json.RawMessage `json:"response"`
+	} `json:"functionResponse"`
+}
+
+func decodePartsRaw(rawParts []json.RawMessage, pendingCallIDsByName map[string][]string) []ir.ContentBlock {
 	blocks := make([]ir.ContentBlock, 0, len(rawParts))
 	for _, rawPart := range rawParts {
-		part := ir.AsMap(rawPart)
-		if part == nil {
+		pb := bytes.TrimSpace(rawPart)
+		if len(pb) == 0 || pb[0] != '{' {
 			continue
 		}
-		if ir.AsBool(part["thought"]) {
-			if t := ir.AsString(part["text"]); t != "" {
+		var part geminiPartWire
+		if json.Unmarshal(pb, &part) != nil {
+			continue
+		}
+		if part.Thought {
+			if part.Text != "" {
 				blocks = append(blocks, ir.ContentBlock{
 					Kind:             ir.BlockThinking,
-					Thinking:         t,
-					ThoughtSignature: ir.AsString(part["thoughtSignature"]),
+					Thinking:         part.Text,
+					ThoughtSignature: part.ThoughtSignature,
 				})
 			}
 			continue
 		}
-		if t := ir.AsString(part["text"]); t != "" {
-			blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockText, Text: t})
+		if part.Text != "" {
+			blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockText, Text: part.Text})
 			continue
 		}
-		if inline := ir.AsMap(part["inlineData"]); inline != nil {
-			if data := ir.AsString(inline["data"]); data != "" {
-				mt := ir.AsString(inline["mimeType"])
+		if part.InlineData != nil {
+			if part.InlineData.Data != "" {
+				mt := part.InlineData.MimeType
 				if mt == "" {
 					mt = "image/png"
 				}
@@ -480,14 +584,14 @@ func decodeParts(rawParts []any, pendingCallIDsByName map[string][]string) []ir.
 					Kind:       ir.BlockImage,
 					SourceType: "base64",
 					MediaType:  mt,
-					Data:       data,
+					Data:       part.InlineData.Data,
 				})
 			}
 			continue
 		}
-		if fd := ir.AsMap(part["fileData"]); fd != nil {
-			if u := ir.AsString(fd["fileUri"]); u != "" {
-				mt := ir.AsString(fd["mimeType"])
+		if part.FileData != nil {
+			if part.FileData.FileURI != "" {
+				mt := part.FileData.MimeType
 				if mt == "" {
 					mt = "image/png"
 				}
@@ -495,14 +599,14 @@ func decodeParts(rawParts []any, pendingCallIDsByName map[string][]string) []ir.
 					Kind:       ir.BlockImage,
 					SourceType: "url",
 					MediaType:  mt,
-					URL:        u,
+					URL:        part.FileData.FileURI,
 				})
 			}
 			continue
 		}
-		if fc := ir.AsMap(part["functionCall"]); fc != nil {
-			name := ir.AsString(fc["name"])
-			callID := ir.AsString(fc["id"])
+		if part.FunctionCall != nil {
+			name := part.FunctionCall.Name
+			callID := part.FunctionCall.ID
 			if callID == "" {
 				callID = ir.NextSynthID("toolu_gem")
 			}
@@ -511,14 +615,14 @@ func decodeParts(rawParts []any, pendingCallIDsByName map[string][]string) []ir.
 				Kind:             ir.BlockToolUse,
 				ToolCallID:       callID,
 				ToolName:         name,
-				ToolInput:        ir.AsMapOrEmpty(fc["args"]),
-				ThoughtSignature: ir.AsString(part["thoughtSignature"]),
+				ToolInput:        ir.RawMapOrEmpty(part.FunctionCall.Args),
+				ThoughtSignature: part.ThoughtSignature,
 			})
 			continue
 		}
-		if fr := ir.AsMap(part["functionResponse"]); fr != nil {
-			name := ir.AsString(fr["name"])
-			callID := ir.AsString(fr["id"])
+		if part.FunctionResponse != nil {
+			name := part.FunctionResponse.Name
+			callID := part.FunctionResponse.ID
 			if callID == "" && len(pendingCallIDsByName[name]) > 0 {
 				callID = pendingCallIDsByName[name][0]
 				pendingCallIDsByName[name] = pendingCallIDsByName[name][1:]
@@ -528,7 +632,7 @@ func decodeParts(rawParts []any, pendingCallIDsByName map[string][]string) []ir.
 			}
 			respText := ""
 			isErr := false
-			if respMap := ir.AsMap(fr["response"]); respMap != nil {
+			if respMap := ir.RawMap(part.FunctionResponse.Response); respMap != nil {
 				if r := ir.AsString(respMap["result"]); r != "" {
 					respText = r
 				} else if e := ir.AsString(respMap["error"]); e != "" {
@@ -538,7 +642,7 @@ func decodeParts(rawParts []any, pendingCallIDsByName map[string][]string) []ir.
 					respText = string(raw)
 				}
 			} else {
-				respText = ir.ExtractToolResultText(fr["response"])
+				respText = ir.RawExtractToolResultText(part.FunctionResponse.Response)
 			}
 			blocks = append(blocks, ir.ContentBlock{
 				Kind:       ir.BlockToolResult,
@@ -549,9 +653,9 @@ func decodeParts(rawParts []any, pendingCallIDsByName map[string][]string) []ir.
 			})
 			continue
 		}
-		if raw, err := json.Marshal(part); err == nil {
-			blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockRaw, RawBlock: raw})
-		}
+		copied := make([]byte, len(pb))
+		copy(copied, pb)
+		blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockRaw, RawBlock: copied})
 	}
 	return blocks
 }
@@ -655,10 +759,14 @@ func encodeBlocksToParts(blocks []ir.ContentBlock, toolNameByID map[string]strin
 	return parts
 }
 
-func decodeThinkingConfig(tc map[string]any) *ir.ReasoningConfig {
-	budget, hasBudget := ir.AsInt64(tc["thinkingBudget"])
-	level := strings.ToLower(strings.TrimSpace(ir.AsString(tc["thinkingLevel"])))
-	includeThoughts := ir.AsBool(tc["includeThoughts"])
+func decodeThinkingConfigRaw(raw json.RawMessage) *ir.ReasoningConfig {
+	tc, err := ir.DecodeRawMap(raw)
+	if err != nil {
+		return nil
+	}
+	budget, hasBudget := ir.RawInt64(tc["thinkingBudget"])
+	level := strings.ToLower(strings.TrimSpace(ir.RawString(tc["thinkingLevel"])))
+	includeThoughts := ir.RawBool(tc["includeThoughts"])
 	if hasBudget && budget == 0 && level == "" {
 		disabled := false
 		return &ir.ReasoningConfig{Enabled: &disabled}
@@ -744,36 +852,43 @@ func encodeThinkingConfig(r *ir.ReasoningConfig, model string) map[string]any {
 	}
 }
 
-func decodeGeminiTools(tools []any) []ir.ToolDef {
+func decodeGeminiToolsRaw(raw json.RawMessage) []ir.ToolDef {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '[' {
+		return nil
+	}
+	var tools []struct {
+		FunctionDeclarations []struct {
+			Name                 string          `json:"name"`
+			Description          string          `json:"description"`
+			ParametersJSONSchema json.RawMessage `json:"parametersJsonSchema"`
+			ParametersSnake      json.RawMessage `json:"parameters_json_schema"`
+			Parameters           json.RawMessage `json:"parameters"`
+		} `json:"functionDeclarations"`
+	}
+	if json.Unmarshal(b, &tools) != nil {
+		return nil
+	}
 	out := make([]ir.ToolDef, 0, len(tools))
-	for _, rawT := range tools {
-		tm := ir.AsMap(rawT)
-		if tm == nil {
-			continue
-		}
-		for _, rawDecl := range ir.AsSlice(tm["functionDeclarations"]) {
-			decl := ir.AsMap(rawDecl)
-			if decl == nil {
+	for _, tm := range tools {
+		for _, decl := range tm.FunctionDeclarations {
+			if decl.Name == "" {
 				continue
 			}
-			name := ir.AsString(decl["name"])
-			if name == "" {
-				continue
-			}
-			schema := ir.AsMap(decl["parametersJsonSchema"])
+			schema := ir.RawMap(decl.ParametersJSONSchema)
 			if len(schema) == 0 {
-				schema = ir.AsMap(decl["parameters_json_schema"])
+				schema = ir.RawMap(decl.ParametersSnake)
 			}
 			if len(schema) == 0 {
-				schema = normalizeGeminiSchemaToJSONSchema(ir.AsMap(decl["parameters"]))
+				schema = normalizeGeminiSchemaToJSONSchema(ir.RawMap(decl.Parameters))
 			}
 			if len(schema) == 0 {
 				schema = map[string]any{"type": "object", "properties": map[string]any{}}
 			}
 			out = append(out, ir.ToolDef{
 				Kind:        "function",
-				Name:        name,
-				Description: ir.AsString(decl["description"]),
+				Name:        decl.Name,
+				Description: decl.Description,
 				InputSchema: schema,
 			})
 		}
@@ -807,21 +922,29 @@ func encodeGeminiTools(tools []ir.ToolDef) []any {
 	return decls
 }
 
-func decodeGeminiToolConfig(toolCfg map[string]any) *ir.ToolChoice {
-	fcc := ir.AsMap(toolCfg["functionCallingConfig"])
-	if fcc == nil {
+func decodeGeminiToolConfigRaw(raw json.RawMessage) *ir.ToolChoice {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '{' {
 		return nil
 	}
-	switch strings.ToUpper(ir.AsString(fcc["mode"])) {
+	var toolCfg struct {
+		FunctionCallingConfig *struct {
+			Mode                 string   `json:"mode"`
+			AllowedFunctionNames []string `json:"allowedFunctionNames"`
+		} `json:"functionCallingConfig"`
+	}
+	if json.Unmarshal(b, &toolCfg) != nil || toolCfg.FunctionCallingConfig == nil {
+		return nil
+	}
+	fcc := toolCfg.FunctionCallingConfig
+	switch strings.ToUpper(fcc.Mode) {
 	case "AUTO":
 		return &ir.ToolChoice{Mode: "auto"}
 	case "NONE":
 		return &ir.ToolChoice{Mode: "none"}
 	case "ANY":
-		if allowed := ir.AsSlice(fcc["allowedFunctionNames"]); len(allowed) == 1 {
-			if name := ir.AsString(allowed[0]); name != "" {
-				return &ir.ToolChoice{Mode: "tool", ToolName: name, ToolKind: "function"}
-			}
+		if len(fcc.AllowedFunctionNames) == 1 && fcc.AllowedFunctionNames[0] != "" {
+			return &ir.ToolChoice{Mode: "tool", ToolName: fcc.AllowedFunctionNames[0], ToolKind: "function"}
 		}
 		return &ir.ToolChoice{Mode: "any"}
 	default:

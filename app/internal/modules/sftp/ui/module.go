@@ -6,6 +6,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/host"
@@ -47,6 +48,27 @@ type Module struct {
 	baseCancel  context.CancelFunc
 	completedMu sync.Mutex
 	completedID map[string]bool
+	viewRefs    atomic.Int32
+
+	localRev    uikit.Rev // left dual pane (default local)
+	remoteRev   uikit.Rev // right dual pane (default remote)
+	transferRev uikit.Rev // transfer queue, options, external edit watchers
+	modalRev    uikit.Rev // modals and bookmarks strip
+}
+
+func (m *Module) paneRev(pane *sftpDualPaneState) *uikit.Rev {
+	if pane != nil && pane.Side == "right" {
+		return &m.remoteRev
+	}
+	return &m.localRev
+}
+
+func (m *Module) bumpAllRevs() {
+	m.localRev.Bump()
+	m.remoteRev.Bump()
+	m.transferRev.Bump()
+	m.modalRev.Bump()
+	uikit.BumpChrome()
 }
 
 var (
@@ -132,8 +154,8 @@ func (m *Module) Init(h host.HostContext) error {
 }
 
 // Render renders the dual-pane local/remote SFTP file manager workspace.
-func (m *Module) Render(c *ui.Context, p uikit.Palette) {
-	m.renderSFTPModule(c, p)
+func (m *Module) Render(p uikit.Palette) {
+	m.renderSFTPModule(p)
 }
 
 // RegisterOverlays registers SFTP modal dialogs into the host's unified overlay stack.
@@ -146,6 +168,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		Kind:  uistore.OverlayModal,
 		Order: 44,
 		IsOpen: func() bool {
+			_ = m.modalRev.Get()
 			return m.dual != nil && m.dual.Modal.Open
 		},
 		OnEscape: func() bool {
@@ -154,6 +177,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			}
 			if !m.dual.Modal.Busy {
 				m.dual.Modal.Open = false
+				m.modalRev.Bump()
 			}
 			return true
 		},
@@ -164,6 +188,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		Kind:  uistore.OverlayModal,
 		Order: 45,
 		IsOpen: func() bool {
+			_ = m.modalRev.Get()
 			return m.dual != nil && m.dual.RemoteConflictModal.Open
 		},
 		OnEscape: func() bool {
@@ -171,6 +196,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 				return false
 			}
 			m.dual.RemoteConflictModal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderRemoteSaveConflictModal,
@@ -180,6 +206,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		Kind:  uistore.OverlayModal,
 		Order: 46,
 		IsOpen: func() bool {
+			_ = m.modalRev.Get()
 			return m.dual != nil && m.dual.ExtEditConflictModal.Open
 		},
 		OnEscape: func() bool {
@@ -188,6 +215,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			}
 			if !m.dual.ExtEditConflictModal.Busy {
 				m.dual.ExtEditConflictModal.Open = false
+				m.modalRev.Bump()
 			}
 			return true
 		},
@@ -317,7 +345,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "sftp files dual pane upload download ssh remote transfer",
 			Icon:     uikit.IconSFTP,
 			Priority: 78,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.navigateSelf()
 			},
 		},
@@ -330,7 +358,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "sftp swap left right panes dual",
 			Icon:     uikit.IconSwitch,
 			Priority: 64,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.navigateSelf()
 				m.swapDualPanes()
 			},
@@ -344,10 +372,11 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "sftp transfer queue progress upload download",
 			Icon:     uikit.IconBottomPanel,
 			Priority: 62,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.navigateSelf()
 				d := m.ensureState()
 				d.QueueOpen = !d.QueueOpen
+				m.transferRev.Bump()
 			},
 		},
 		{
@@ -359,7 +388,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "sftp refresh reload local remote directory",
 			Icon:     uikit.IconRefresh,
 			Priority: 60,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.navigateSelf()
 				d := m.ensureState()
 				m.loadDualSFTPPaneAsync(&d.Left, d.Left.Path)
@@ -375,7 +404,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "sftp ssh terminal open remote shell host",
 			Icon:     uikit.IconTerminal,
 			Priority: 58,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				d := m.ensureState()
 				hostID := ""
 				if d.Right.SourceType == "ssh" && d.Right.HostID != "" {
@@ -394,6 +423,7 @@ func (m *Module) Commands() []host.CommandAction {
 // LoadDemoData seeds standalone demo SSH hosts, local/remote directory fixtures, bookmarks, and transfers.
 func (m *Module) LoadDemoData() {
 	m.seedDemoData()
+	m.bumpAllRevs()
 }
 
 // RefreshDemoLocalizedData refreshes demo state on live locale switches.
@@ -404,6 +434,7 @@ func (m *Module) RefreshDemoLocalizedData() {
 	if m.dual == nil {
 		m.seedDemoData()
 	}
+	m.bumpAllRevs()
 }
 
 // RefreshHosts reloads configured SSH hosts from sshcore.WorkspacePort.Store().
@@ -587,6 +618,13 @@ func (m *Module) fileIconPack() uikit.FileIconPackID {
 	return uikit.ParseFileIconPack(m.config().FileIconTheme)
 }
 
+func (m *Module) trackMountedView() {
+	m.viewRefs.Add(1)
+	ui.OnCleanup(func() {
+		m.viewRefs.Add(-1)
+	})
+}
+
 func (m *Module) updateUI(fn func()) {
 	if fn == nil {
 		return
@@ -595,7 +633,7 @@ func (m *Module) updateUI(fn func()) {
 		m.host.UpdateUI(fn)
 		return
 	}
-	fn()
+	uikit.BatchUI(fn)
 }
 
 func (m *Module) toast(title, desc, kind string) {
@@ -644,16 +682,13 @@ func (m *Module) copyTextToClipboard(label, value string) {
 	m.toast(title, preview, "success")
 }
 
-func (m *Module) modalWidth(c *ui.Context, cjkW, nonCJKDelta float32) float32 {
+func (m *Module) modalWidthFor(winW, cjkW, nonCJKDelta float32) float32 {
 	w := cjkW
 	if !m.isCJK() {
 		w += nonCJKDelta
 	}
-	if c != nil {
-		winW, _ := c.Size()
-		if winW > 0 && winW-32 < w {
-			w = max(float32(300), winW-32)
-		}
+	if winW > 0 && winW-32 < w {
+		w = max(float32(300), winW-32)
 	}
 	return w
 }

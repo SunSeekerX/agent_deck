@@ -21,6 +21,7 @@ import (
 	"agent_deck/internal/drivers/terminal/emu"
 	"agent_deck/internal/kit/i18n"
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )
@@ -362,7 +363,7 @@ func (a *Module) saveMacroFromModal() {
 		m.ErrMsg = i18n.FormatError(err)
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHMacrosOnly()
 	m.EditID, m.Name, m.Category, m.Description, m.StepsText, m.Steps = "", "", "", "", "", nil
 	m.Tab = 0
 	m.StatusMsg = i18n.Tf("t_ssh_macro_saved_ok", i18n.Args{"name": saved.Name})
@@ -395,7 +396,7 @@ func (a *Module) addSampleMacro(sample sshcore.MacroRecord) {
 		ws.macroModal.ErrMsg = i18n.FormatError(err)
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHMacrosOnly()
 	ws.macroModal.StatusMsg = i18n.Tf("t_ssh_macro_saved_ok", i18n.Args{"name": saved.Name})
 	a.pushToast(i18n.T("t_ssh_macro_saved_title"), saved.Name, "success")
 }
@@ -424,7 +425,7 @@ func (a *Module) deleteMacro(id string) {
 		ws.macroModal.ErrMsg = i18n.FormatError(err)
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHMacrosOnly()
 	a.pushToast(i18n.T("t_ssh_macro_deleted_title"), "", "info")
 }
 
@@ -787,6 +788,7 @@ func (a *Module) saveHighlightRuleFromModal() {
 				ws.hlRules = append(ws.hlRules, rule)
 			}
 		}
+		ws.hlRulesRev++
 		invalidateHighlightRuleCache()
 		m.EditID, m.Name, m.Pattern, m.BgHex, m.Bold = "", "", "", "", false
 		a.pushToast(i18n.T("t_ssh_hl_saved_title"), rule.Name, "success")
@@ -802,7 +804,7 @@ func (a *Module) saveHighlightRuleFromModal() {
 		m.ErrMsg = i18n.FormatError(err)
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHHighlightRulesOnly()
 	invalidateHighlightRuleCache()
 	m.EditID, m.Name, m.Pattern, m.BgHex, m.Bold = "", "", "", "", false
 	a.pushToast(i18n.T("t_ssh_hl_saved_title"), saved.Name, "success")
@@ -821,6 +823,7 @@ func (a *Module) deleteHighlightRule(id string) {
 			}
 		}
 		ws.hlRules = kept
+		ws.hlRulesRev++
 		invalidateHighlightRuleCache()
 		return
 	}
@@ -832,7 +835,7 @@ func (a *Module) deleteHighlightRule(id string) {
 		ws.hlRulesModal.ErrMsg = i18n.FormatError(err)
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHHighlightRulesOnly()
 	invalidateHighlightRuleCache()
 }
 
@@ -855,6 +858,7 @@ func (a *Module) toggleHighlightRule(id string) {
 	updated.Enabled = !updated.Enabled
 	if a.isDemo() {
 		ws.hlRules[idx] = updated
+		ws.hlRulesRev++
 		invalidateHighlightRuleCache()
 		return
 	}
@@ -866,7 +870,7 @@ func (a *Module) toggleHighlightRule(id string) {
 		ws.hlRulesModal.ErrMsg = i18n.FormatError(err)
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHHighlightRulesOnly()
 	invalidateHighlightRuleCache()
 }
 
@@ -1148,7 +1152,7 @@ func (a *Module) commitTabWatchModal() {
 
 					if !a.isDemo() && !a.disableDesktop() {
 						if a.hostConfig().Terminal.NotifySoundEnabled() {
-							playGentleTerminalChime()
+							playGentleTerminalChime(a.hostConfig().Terminal.BellSounds...)
 						}
 						if !a.isMainWindowInteractable() {
 							if a.hostConfig().NotifyDesktop {
@@ -1508,229 +1512,320 @@ func (a *Module) exportSearchMatchedLines() {
 // --- 7. 统一终端扩展弹窗渲染 ---
 
 // renderSSHTermExtModals 统一渲染宏库 / 日志高亮规则 / 多行粘贴预览 / 输出监控 / 标签重命名弹窗
-func (a *Module) renderSSHTermExtModals(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHTermExtModals(p uikit.Palette) {
 	if a.sshWS == nil {
 		return
 	}
-	a.renderSSHMacroModal(c, p)
-	a.renderSSHHighlightRulesModal(c, p)
-	a.renderSSHMultilinePasteModal(c, p)
-	a.renderSSHWatchModal(c, p)
-	a.renderSSHTabRenameModal(c, p)
+	a.renderSSHMacroModal(p)
+	a.renderSSHHighlightRulesModal(p)
+	a.renderSSHMultilinePasteModal(p)
+	a.renderSSHWatchModal(p)
+	a.renderSSHTabRenameModal(p)
 }
 
-func (a *Module) renderSSHMacroModal(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHMacroModal(p uikit.Palette) {
 	ws := a.sshWS
 	m := &ws.macroModal
-	panelW := a.sshModalWidth(c, 640, 680)
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("ssh-macro-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(35).Children(func() {
-			if !m.Open {
-				return
-			}
-			back := ui.Box(c.Key("sshmac-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(backdropMotion)
-			if back.Clicked() {
-				m.Open = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				title := i18n.T("t_ssh_macro_modal_title")
-				panel := ui.Column(c.Key("sshmac-panel")).Width(panelW).MaxHeight(680).Radius(13).Background(p.Drawer).
-					Border(1, p.BorderStrong).Shadow(0, 14, 38, 0, p.ShadowDrawer).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(modalMotion)
-				panel.Children(func() {
-					recording := ws.macroRecorder != nil && ws.macroRecorder.IsRecording()
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconBolt).Size(16, 16).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-						recLbl := i18n.T("t_ssh_macro_rec_start_btn")
-						recIcon := uikit.IconPlay
-						if recording {
-							recLbl = i18n.Tf("t_ssh_macro_rec_stop_btn", i18n.Args{"count": ws.macroRecorder.StepCount()})
-							recIcon = uikit.IconStop
-						}
-						if a.renderSSHTinyBtn(c, p, "mac-rec-tog", recIcon, recLbl, recording) {
-							a.toggleMacroRecording()
-						}
-						if uikit.RenderIconButton(c, p, "sshmac-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false) {
-							m.Open = false
-						}
-					})
-					ui.Row(c).Padding(0, 16, 10, 16).Gap(6).Children(func() {
-						if uikit.RenderToggleChip(c, p, "mac-tab-0", i18n.Tf("t_ssh_macro_tab_list", i18n.Args{"count": len(ws.macros)}), m.Tab == 0) {
-							m.Tab = 0
-							m.ErrMsg = ""
-						}
-						editTabLbl := i18n.T("t_ssh_macro_tab_new")
-						if m.EditID != "" {
-							editTabLbl = i18n.T("t_ssh_macro_tab_edit")
-						}
-						if uikit.RenderToggleChip(c, p, "mac-tab-1", editTabLbl, m.Tab == 1) {
-							m.Tab = 1
-							m.ErrMsg = ""
-						}
-					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
+	if !m.Open {
+		return
+	}
+	panelW := a.sshModalWidth(640, 680)
+	ui.Overlay(func() {
+		back := ui.Box().Key("sshmac-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(35), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			m.Open = false
+		}))
+		ui.Column().Key("sshmac-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(36), uikit.ModalMotion).PassThrough(true).Children(func() {
+			title := i18n.T("t_ssh_macro_modal_title")
 
-					ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-						ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-							if m.ErrMsg != "" {
-								ui.Text(c, m.ErrMsg).FontSize(p.FS(12)).TextColor(p.Danger)
+			panel := ui.Column().Key("sshmac-panel").Selectable().Style(s.Width(panelW), s.MaxHeight(680), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
+				Modal().Role(ui.RoleDialog).Label(title)
+				panel.Children(func() {
+					ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+						ui.Icon(uikit.IconBolt).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Accent), s.NoShrink(true))
+						ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+						a.renderSSHTinyBtnReactive(p, "mac-rec-tog",
+							func() *ui.SVG {
+								a.modalRev.Track()
+								a.termRev.Track()
+								if ws.macroRecorder != nil && ws.macroRecorder.IsRecording() {
+									return uikit.IconStop
+								}
+								return uikit.IconPlay
+							},
+							func() string {
+								a.modalRev.Track()
+								a.termRev.Track()
+								if ws.macroRecorder != nil && ws.macroRecorder.IsRecording() {
+									return i18n.Tf("t_ssh_macro_rec_stop_btn", i18n.Args{"count": ws.macroRecorder.StepCount()})
+								}
+								return i18n.T("t_ssh_macro_rec_start_btn")
+							},
+							func() bool {
+								a.modalRev.Track()
+								a.termRev.Track()
+								return ws.macroRecorder != nil && ws.macroRecorder.IsRecording()
+							},
+							func() {
+								a.toggleMacroRecording()
+								a.bumpModal()
+								a.bumpTerm()
+							})
+						uikit.RenderIconButton(p, "sshmac-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
+							m.Open = false
+							a.bumpModal()
+						})
+
+					})
+					ui.Row().Style(s.Padding(0, 16, 10, 16), s.Gap(6)).Children(func() {
+						renderSSHToggleChipReactive(p, "mac-tab-0",
+							func() string {
+								a.modalRev.Track()
+								return i18n.Tf("t_ssh_macro_tab_list", i18n.Args{"count": len(ws.macros)})
+							},
+							func() bool { a.modalRev.Track(); return m.Tab == 0 },
+							func() {
+								m.Tab = 0
+								m.ErrMsg = ""
+								a.bumpModal()
+							})
+						renderSSHToggleChipReactive(p, "mac-tab-1",
+							func() string {
+								a.modalRev.Track()
+								if m.EditID != "" {
+									return i18n.T("t_ssh_macro_tab_edit")
+								}
+								return i18n.T("t_ssh_macro_tab_new")
+							},
+							func() bool { a.modalRev.Track(); return m.Tab == 1 },
+							func() {
+								m.Tab = 1
+								m.ErrMsg = ""
+								a.bumpModal()
+							})
+					})
+
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+
+					ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+						ui.DynamicOn(func() uint64 {
+							a.modalRev.Track()
+							h := newSSHHash64()
+							h.writeInt(m.Tab)
+							h.writeString(m.EditID)
+							h.writeString(m.ErrMsg)
+							h.writeString(m.StatusMsg)
+							h.writeString(m.RunningID)
+							h.writeInt(len(ws.macros))
+							for _, mc := range ws.macros {
+								h.writeString(mc.ID)
+								h.writeString(mc.Name)
 							}
+							return h.sum()
+						}, func(_ uint64) {
+							ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+
+							if m.ErrMsg != "" {
+
+								ui.Text(m.ErrMsg).Style(s.FontSize(p.FS(12)), s.TextColor(p.Danger))
+							}
+
 							if m.StatusMsg != "" {
-								ui.Box(c).FillWidth().Padding(8, 10).Radius(7).Background(p.SuccessSoft).Children(func() {
-									ui.Text(c, m.StatusMsg).FontSize(p.FS(11.5)).TextColor(p.Success)
+
+								ui.Box().Style(s.Width(s.Fill), s.Padding(8, 10), s.Radius(7), s.Background(p.SuccessSoft)).Children(func() {
+
+									ui.Text(m.StatusMsg).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Success))
 								})
 							}
 
 							if m.Tab == 0 {
 								if len(ws.macros) == 0 {
-									ui.Column(c).FillWidth().Padding(18).Gap(6).AlignItems(ui.Center).Children(func() {
-										ui.Text(c, i18n.T("t_ssh_macro_empty")).FontSize(p.FS(12)).TextColor(p.TextMuted)
+									ui.Column().Style(s.Width(s.Fill), s.Padding(18), s.Gap(6), s.Align(s.Center)).Children(func() {
+
+										ui.Text(i18n.T("t_ssh_macro_empty")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextMuted))
 									})
 								} else {
 									focused := a.focusedTerminalTab()
 									for _, rec := range ws.macros {
 										rc := rec
 										isRunning := focused != nil && focused.MacroRunning && m.RunningID == rc.ID
-										ui.Column(c.Key("mac-item-"+rc.ID)).FillWidth().Padding(10, 12).Gap(5).Radius(9).Background(p.Card).Border(1, p.Border).Children(func() {
-											ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-												ui.Text(c, rc.Name).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
+
+										ui.Column().Key("mac-item-"+rc.ID).Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(5), s.Radius(9), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+											ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+
+												ui.Text(rc.Name).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
 												if rc.Category != "" {
-													uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, rc.Category)
+													uikit.RenderBadge(p, p.AccentSoft, p.Accent, rc.Category)
 												}
-												uikit.RenderBadge(c, p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_ssh_macro_steps_count", i18n.Args{"count": len(rc.Steps)}))
+												uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_ssh_macro_steps_count", i18n.Args{"count": len(rc.Steps)}))
 											})
 											if rc.Description != "" {
-												ui.Text(c, rc.Description).FontSize(p.FS(11)).TextColor(p.TextSecondary)
+
+												ui.Text(rc.Description).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary))
 											}
-											ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+											ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
 												if isRunning {
-													if uikit.RenderDangerAction(c, p, "mac-stop-"+rc.ID, uikit.IconStop, i18n.T("t_ssh_macro_stop_btn")) {
+													uikit.RenderDangerAction(p, "mac-stop-"+rc.ID, uikit.IconStop, i18n.T("t_ssh_macro_stop_btn"), func() {
 														a.stopTabMacro(focused)
-													}
+													})
+
 												} else {
-													if a.renderSSHTinyBtn(c, p, "mac-run-"+rc.ID, uikit.IconPlay, i18n.T("t_ssh_macro_run_btn"), true) {
+													a.renderSSHTinyBtn(p, "mac-run-"+rc.ID, uikit.IconPlay, i18n.T("t_ssh_macro_run_btn"), true, func() {
 														a.runMacroOnTab(focused, rc)
-													}
+													})
 												}
-												if a.renderSSHTinyBtn(c, p, "mac-ed-"+rc.ID, uikit.IconEdit, i18n.T("t_ssh_action_edit"), false) {
+												a.renderSSHTinyBtn(p, "mac-ed-"+rc.ID, uikit.IconEdit, i18n.T("t_ssh_action_edit"), false, func() {
 													a.openEditMacroModal(rc)
-												}
-												ui.Spacer(c)
-												if a.renderSSHTinyBtn(c, p, "mac-del-"+rc.ID, uikit.IconTrash, i18n.T("t_ssh_action_delete"), false) {
+												})
+												ui.Spacer()
+												a.renderSSHTinyBtn(p, "mac-del-"+rc.ID, uikit.IconTrash, i18n.T("t_ssh_action_delete"), false, func() {
 													a.deleteMacro(rc.ID)
-												}
+												})
 											})
 										})
 									}
 								}
 
 								// 内置示例一键添加
-								ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-								ui.Text(c, i18n.T("t_ssh_macro_samples_heading")).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.TextSecondary)
+
+								ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+
+								ui.Text(i18n.T("t_ssh_macro_samples_heading")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.TextSecondary))
 								for _, sm := range sshcore.DefaultSampleMacros() {
 									sc := sm
-									ui.Row(c.Key("mac-sm-"+sc.ID)).FillWidth().Padding(8, 10).Gap(8).Radius(8).Background(p.SurfaceSub).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
-										ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-											ui.Text(c, sc.Name).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine()
-											ui.Text(c, sc.Description).FontSize(p.FS(10.5)).TextColor(p.TextMuted).SingleLine()
+
+									ui.Row().Key("mac-sm-"+sc.ID).Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(8), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Children(func() {
+										ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+
+											ui.Text(sc.Name).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
+
+											ui.Text(sc.Description).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.SingleLine(true))
 										})
-										if a.renderSSHTinyBtn(c, p, "mac-add-sm-"+sc.ID, uikit.IconPlus, i18n.T("t_ssh_macro_add_sample_btn"), false) {
+										a.renderSSHTinyBtn(p, "mac-add-sm-"+sc.ID, uikit.IconPlus, i18n.T("t_ssh_macro_add_sample_btn"), false, func() {
 											a.addSampleMacro(sc)
-										}
+										})
 									})
 								}
 							} else {
-								uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_macro_name_label"), "")
-								uikit.RenderStyledInput(c, p, "mac-name", &m.Name, i18n.T("t_ssh_macro_name_placeholder"), i18n.T("t_ssh_macro_name_label"), false)
-								ui.Row(c).Gap(8).Children(func() {
-									ui.Column(c).Width(160).Shrink(0).Gap(4).Children(func() {
-										uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_macro_category_label"), "")
-										uikit.RenderStyledInput(c, p, "mac-cat", &m.Category, "bastion / ops", i18n.T("t_ssh_macro_category_label"), false)
+								uikit.RenderFieldLabel(p, i18n.T("t_ssh_macro_name_label"), "")
+								uikit.RenderStyledInput(p, "mac-name", &m.Name, i18n.T("t_ssh_macro_name_placeholder"), i18n.T("t_ssh_macro_name_label"), false)
+								ui.Row().Style(s.Gap(8)).Children(func() {
+									ui.Column().Style(s.Width(160), s.NoShrink(true), s.Gap(4)).Children(func() {
+										uikit.RenderFieldLabel(p, i18n.T("t_ssh_macro_category_label"), "")
+										uikit.RenderStyledInput(p, "mac-cat", &m.Category, "bastion / ops", i18n.T("t_ssh_macro_category_label"), false)
 									})
-									ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-										uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_macro_desc_label"), "")
-										uikit.RenderStyledInput(c, p, "mac-desc", &m.Description, i18n.T("t_ssh_macro_desc_placeholder"), i18n.T("t_ssh_macro_desc_label"), false)
+									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+										uikit.RenderFieldLabel(p, i18n.T("t_ssh_macro_desc_label"), "")
+										uikit.RenderStyledInput(p, "mac-desc", &m.Description, i18n.T("t_ssh_macro_desc_placeholder"), i18n.T("t_ssh_macro_desc_label"), false)
 									})
 								})
 								parsedCnt := len(parseMacroStepsText(m.StepsText))
-								ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-									uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_macro_steps_label"), "")
-									ui.Spacer(c)
-									uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.Tf("t_ssh_macro_steps_count", i18n.Args{"count": parsedCnt}))
+								ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+									uikit.RenderFieldLabel(p, i18n.T("t_ssh_macro_steps_label"), "")
+									ui.Spacer()
+									uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_ssh_macro_steps_count", i18n.Args{"count": parsedCnt}))
 								})
-								ui.Text(c, i18n.T("t_ssh_macro_steps_syntax_hint")).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.TextMuted)
-								box := ui.Box(c).FillWidth().Height(156).Padding(8, 10).Direction(ui.LeftToRight)
+
+								ui.Text(i18n.T("t_ssh_macro_steps_syntax_hint")).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted)).Direction(ui.LeftToRight)
+								box := ui.Box().Style(s.Width(s.Fill), s.Height(156), s.Padding(8, 10)).Direction(ui.LeftToRight)
 								uikit.StyleInputBox(box, p, false)
 								box.Children(func() {
-									ui.TextAreaBase(c.Key("mac-steps-area"), &m.StepsText).
-										Fill().Font(p.Mono()).FontWeight(p.MonoWeight()).FontSize(p.FS(11.5)).
-										Direction(ui.LeftToRight).TextColor(p.Text).
+									ui.TextAreaBase(uikit.BindString(&m.StepsText)).
 										Placeholder("WAIT:Opt>:10000\nENTER:1\nDELAY:300\nENTER:uptime").
+										Key("mac-steps-area").
+										Style(s.Width(s.Fill), s.Height(s.Fill), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.FontSize(p.FS(11.5)), s.TextColor(p.Text)).Direction(ui.LeftToRight).
 										Label(i18n.T("t_ssh_macro_steps_label"))
 								})
-								ui.Row(c).Gap(8).Children(func() {
-									ui.Spacer(c)
-									if uikit.RenderPillButton(c, p, "mac-edit-cancel", nil, i18n.T("t_ssh_action_cancel"), false) {
+								ui.Row().Style(s.Gap(8)).Children(func() {
+									ui.Spacer()
+									uikit.RenderPillButton(p, "mac-edit-cancel", nil, i18n.T("t_ssh_action_cancel"), false, func() {
 										m.EditID, m.Name, m.Category, m.Description, m.StepsText, m.Steps = "", "", "", "", "", nil
 										m.Tab = 0
-									}
-									if uikit.RenderPrimaryAction(c, p, "mac-save", uikit.IconCheck, i18n.T("t_ssh_macro_save_btn")) {
+									})
+
+									uikit.RenderPrimaryAction(p, "mac-save", uikit.IconCheck, i18n.T("t_ssh_macro_save_btn"), func() {
 										a.saveMacroFromModal()
-									}
+									})
+
 								})
 							}
 						})
+						})
 					})
 
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPrimaryAction(c, p, "sshmac-done", uikit.IconCheck, i18n.T("t_ssh_settings_done")) {
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Row().Style(s.Padding(10, 16)).Children(func() {
+						ui.Spacer()
+						uikit.RenderPrimaryAction(p, "sshmac-done", uikit.IconCheck, i18n.T("t_ssh_settings_done"), func() {
 							m.Open = false
-						}
+							a.bumpModal()
+						})
+
 					})
 				})
 			})
-		})
 	})
 }
 
-func (a *Module) renderSSHHighlightRulesModal(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHHighlightRulesModal(p uikit.Palette) {
 	ws := a.sshWS
 	m := &ws.hlRulesModal
-	panelW := a.sshModalWidth(c, 640, 680)
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("ssh-hl-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(35).Children(func() {
-			if !m.Open {
-				return
-			}
-			back := ui.Box(c.Key("sshhl-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(backdropMotion)
-			if back.Clicked() {
-				m.Open = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				title := i18n.T("t_ssh_hl_modal_title")
-				panel := ui.Column(c.Key("sshhl-panel")).Width(panelW).MaxHeight(690).Radius(13).Background(p.Drawer).
-					Border(1, p.BorderStrong).Shadow(0, 14, 38, 0, p.ShadowDrawer).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(modalMotion)
-				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconPalette).Size(16, 16).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-						if uikit.RenderIconButton(c, p, "sshhl-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false) {
-							m.Open = false
-						}
-					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
+	if !m.Open {
+		return
+	}
+	panelW := a.sshModalWidth(640, 680)
+	ui.Overlay(func() {
+		back := ui.Box().Key("sshhl-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(35), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			m.Open = false
+		}))
+		ui.Column().Key("sshhl-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(36), uikit.ModalMotion).PassThrough(true).Children(func() {
+			title := i18n.T("t_ssh_hl_modal_title")
 
-					ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-						ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-							// 1. 内置场景高亮模板切换
-							activeProf := normalizeHighlightProfile(a.sshCfg.HighlightProfile)
-							ui.Column(c).FillWidth().Padding(10, 12).Gap(6).Radius(9).Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-								ui.Text(c, i18n.T("t_ssh_hl_profile_section")).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Text)
-								ui.Row(c).Gap(6).Wrap().Children(func() {
+			panel := ui.Column().Key("sshhl-panel").Selectable().Style(s.Width(panelW), s.MaxHeight(690), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
+				Modal().Role(ui.RoleDialog).Label(title)
+				panel.Children(func() {
+					ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+
+						ui.Icon(uikit.IconPalette).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Accent), s.NoShrink(true))
+
+						ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+						uikit.RenderIconButton(p, "sshhl-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
+							m.Open = false
+						})
+
+					})
+
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+
+					ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+						ui.DynamicOn(func() uint64 {
+							a.modalRev.Track()
+							h := newSSHHash64()
+							h.writeString(a.sshCfg.HighlightProfile)
+							h.writeString(m.EditID)
+							h.writeString(m.Profile)
+							h.writeString(m.ColorHex)
+							h.writeString(m.BgHex)
+							h.writeBool(m.Bold)
+							h.writeString(m.ErrMsg)
+							h.writeUint64(ws.hlRulesRev)
+							h.writeInt(len(ws.hlRules))
+							for _, r := range ws.hlRules {
+								h.writeString(r.ID)
+								h.writeString(r.Name)
+								h.writeBool(r.Enabled)
+							}
+							return h.sum()
+						}, func(_ uint64) {
+							ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+								// 1. 内置场景高亮模板切换
+								activeProf := normalizeHighlightProfile(a.sshCfg.HighlightProfile)
+
+							ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(6), s.Radius(9), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+
+								ui.Text(i18n.T("t_ssh_hl_profile_section")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+								ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
 									profiles := []struct {
 										id    string
 										label string
@@ -1743,46 +1838,51 @@ func (a *Module) renderSSHHighlightRulesModal(c *ui.Context, p uikit.Palette) {
 										{"network", i18n.T("t_ssh_hl_profile_network")},
 									}
 									for _, pr := range profiles {
-										if uikit.RenderToggleChip(c, p, "hl-pr-"+pr.id, pr.label, activeProf == pr.id) {
+										uikit.RenderToggleChip(p, "hl-pr-"+pr.id, pr.label, activeProf == pr.id, func() {
 											a.sshCfg.HighlightProfile = pr.id
 											a.applySSHSettingsToTabs()
-										}
+										})
+
 									}
 								})
 							})
 
 							// 2. 自定义规则表单（新建/编辑）
-							ui.Column(c).FillWidth().Padding(10, 12).Gap(8).Radius(9).Background(p.Card).Border(1, p.Border).Children(func() {
+
+							ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(8), s.Radius(9), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
 								formTitle := i18n.T("t_ssh_hl_new_rule_heading")
 								if m.EditID != "" {
 									formTitle = i18n.T("t_ssh_hl_edit_rule_heading")
 								}
-								ui.Text(c, formTitle).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Text)
+
+								ui.Text(formTitle).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+
 								if m.ErrMsg != "" {
-									ui.Text(c, m.ErrMsg).FontSize(p.FS(11.5)).TextColor(p.Danger)
+
+									ui.Text(m.ErrMsg).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger))
 								}
-								ui.Row(c).Gap(8).Children(func() {
-									ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-										uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_hl_name_label"), "")
-										uikit.RenderStyledInput(c, p, "hl-name", &m.Name, i18n.T("t_ssh_hl_name_placeholder"), i18n.T("t_ssh_hl_name_label"), false)
+								ui.Row().Style(s.Gap(8)).Children(func() {
+									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+										uikit.RenderFieldLabel(p, i18n.T("t_ssh_hl_name_label"), "")
+										uikit.RenderStyledInput(p, "hl-name", &m.Name, i18n.T("t_ssh_hl_name_placeholder"), i18n.T("t_ssh_hl_name_label"), false)
 									})
-									ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-										uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_hl_pattern_label"), "")
-										a.renderSSHLTRInput(c, p, "hl-pat", &m.Pattern, `(?i)\b(TRACE|DEBUG)\b`, i18n.T("t_ssh_hl_pattern_label"), false)
+									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+										uikit.RenderFieldLabel(p, i18n.T("t_ssh_hl_pattern_label"), "")
+										a.renderSSHLTRInput(p, "hl-pat", &m.Pattern, `(?i)\b(TRACE|DEBUG)\b`, i18n.T("t_ssh_hl_pattern_label"), false)
 									})
 								})
-								ui.Row(c).Gap(8).Children(func() {
-									ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-										uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_hl_fg_label"), "")
-										a.renderSSHLTRInput(c, p, "hl-fg", &m.ColorHex, "#38BDF8", i18n.T("t_ssh_hl_fg_label"), false)
+								ui.Row().Style(s.Gap(8)).Children(func() {
+									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+										uikit.RenderFieldLabel(p, i18n.T("t_ssh_hl_fg_label"), "")
+										a.renderSSHLTRInput(p, "hl-fg", &m.ColorHex, "#38BDF8", i18n.T("t_ssh_hl_fg_label"), false)
 									})
-									ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-										uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_hl_bg_label"), i18n.T("t_ssh_hl_bg_optional"))
-										a.renderSSHLTRInput(c, p, "hl-bg", &m.BgHex, "#3F1D2B", i18n.T("t_ssh_hl_bg_label"), false)
+									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+										uikit.RenderFieldLabel(p, i18n.T("t_ssh_hl_bg_label"), i18n.T("t_ssh_hl_bg_optional"))
+										a.renderSSHLTRInput(p, "hl-bg", &m.BgHex, "#3F1D2B", i18n.T("t_ssh_hl_bg_label"), false)
 									})
 								})
 								// 精选色板快捷选择（每项均含色点 + 文字标签）
-								ui.Row(c).Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
+								ui.Row().Style(s.Gap(5), s.Wrap(true), s.Align(s.Center)).Children(func() {
 									swatches := []struct {
 										hex   string
 										label string
@@ -1797,55 +1897,74 @@ func (a *Module) renderSSHHighlightRulesModal(c *ui.Context, p uikit.Palette) {
 									for _, sw := range swatches {
 										sc := sw
 										active := strings.EqualFold(strings.TrimSpace(m.ColorHex), sc.hex)
-										btn := ui.ButtonBase(c.Key("hl-sw-"+sc.hex)).Height(24).Padding(0, 7).Radius(6).
-											AlignItems(ui.Center).Gap(5).Cursor(ui.CursorPointer).Label(sc.label).Shrink(0)
+										btnAttrs := []s.Attr{
+											s.Height(24),
+											s.Padding(0, 7),
+											s.Radius(6),
+											s.Align(s.Center),
+											s.Gap(5),
+											s.Cursor(s.CursorPointer),
+											s.NoShrink(true),
+											s.BorderWidth(1),
+										}
 										if active {
-											btn.Background(p.AccentSoft).Border(1, p.AccentBorder)
-										} else if btn.Hovered() {
-											btn.Background(p.SurfaceSub).Border(1, p.BorderStrong)
+											btnAttrs = append(btnAttrs, s.Background(p.AccentSoft), s.BorderColor(p.AccentBorder))
 										} else {
-											btn.Background(p.Card).Border(1, p.Border)
+											btnAttrs = append(btnAttrs,
+												s.Background(p.Card),
+												s.BorderColor(p.Border),
+												s.Hover(s.Background(p.SurfaceSub), s.BorderColor(p.BorderStrong)),
+											)
 										}
+										btn := ui.ButtonBase().Key("hl-sw-"+sc.hex).Style(btnAttrs...).Label(sc.label)
 										btn.Children(func() {
-											ui.Box(c).Size(8, 8).Radius(99).Background(ui.Hex(sc.hex)).Shrink(0)
-											ui.Text(c, sc.label).FontSize(p.FS(10.5)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine()
+											ui.Box().Style(uikit.SizeAttr(8, 8), s.Radius(99), s.Background(s.Hex(sc.hex)), s.NoShrink(true))
+											ui.Text(sc.label).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
 										})
-										if btn.Clicked() {
+										btn.OnClick(uikit.Action(func() {
 											m.ColorHex = sc.hex
-										}
+										}))
 									}
-									if uikit.RenderToggleChip(c, p, "hl-bold", i18n.T("t_ssh_hl_bold_toggle"), m.Bold) {
+									uikit.RenderToggleChip(p, "hl-bold", i18n.T("t_ssh_hl_bold_toggle"), m.Bold, func() {
 										m.Bold = !m.Bold
-									}
+									})
+
 								})
-								ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+								ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 									scopeCustom := m.Profile == "" || m.Profile == "custom" || m.Profile == "all"
-									if uikit.RenderToggleChip(c, p, "hl-sc-all", i18n.T("t_ssh_hl_scope_all"), scopeCustom) {
+									uikit.RenderToggleChip(p, "hl-sc-all", i18n.T("t_ssh_hl_scope_all"), scopeCustom, func() {
 										m.Profile = "custom"
-									}
-									if uikit.RenderToggleChip(c, p, "hl-sc-cur", i18n.Tf("t_ssh_hl_scope_profile", i18n.Args{"profile": activeProf}), !scopeCustom) {
+									})
+
+									uikit.RenderToggleChip(p, "hl-sc-cur", i18n.Tf("t_ssh_hl_scope_profile", i18n.Args{"profile": activeProf}), !scopeCustom, func() {
 										m.Profile = activeProf
-									}
-									ui.Spacer(c)
+									})
+
+									ui.Spacer()
 									if m.EditID != "" {
-										if uikit.RenderPillButton(c, p, "hl-ed-cancel", nil, i18n.T("t_ssh_action_cancel"), false) {
+										uikit.RenderPillButton(p, "hl-ed-cancel", nil, i18n.T("t_ssh_action_cancel"), false, func() {
 											m.EditID, m.Name, m.Pattern, m.BgHex, m.Bold = "", "", "", "", false
-										}
+										})
+
 									}
 									saveLbl := i18n.T("t_ssh_hl_add_rule_btn")
 									if m.EditID != "" {
 										saveLbl = i18n.T("t_ssh_hl_save_rule_btn")
 									}
-									if uikit.RenderPrimaryAction(c, p, "hl-save", uikit.IconPlus, saveLbl) {
+									uikit.RenderPrimaryAction(p, "hl-save", uikit.IconPlus, saveLbl, func() {
 										a.saveHighlightRuleFromModal()
-									}
+									})
+
 								})
 							})
 
 							// 3. 已保存自定义规则列表
-							ui.Text(c, i18n.Tf("t_ssh_hl_rules_list_title", i18n.Args{"count": len(ws.hlRules)})).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.TextSecondary)
+
+							ui.Text(i18n.Tf("t_ssh_hl_rules_list_title", i18n.Args{"count": len(ws.hlRules)})).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.TextSecondary))
+
 							if len(ws.hlRules) == 0 {
-								ui.Text(c, i18n.T("t_ssh_hl_rules_empty")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
+
+								ui.Text(i18n.T("t_ssh_hl_rules_empty")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
 							} else {
 								for _, r := range ws.hlRules {
 									rc := r
@@ -1853,235 +1972,277 @@ func (a *Module) renderSSHHighlightRulesModal(c *ui.Context, p uikit.Palette) {
 									if !ok {
 										fgCol = p.Accent
 									}
-									ui.Row(c.Key("hl-row-"+rc.ID)).FillWidth().Padding(7, 10).Gap(8).Radius(8).
-										Background(p.Card).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
-										ui.Box(c).Size(9, 9).Radius(99).Background(fgCol).Shrink(0)
-										ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-											ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-												ui.Text(c, rc.Name).FontSize(p.FS(11.5)).FontWeight(p.FW(700)).TextColor(p.Text).SingleLine()
+
+									ui.Row().Key("hl-row-"+rc.ID).Style(s.Width(s.Fill), s.Padding(7, 10), s.Gap(8), s.Radius(8), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Children(func() {
+
+										ui.Box().Style(uikit.SizeAttr(9, 9), s.Radius(99), s.Background(fgCol), s.NoShrink(true))
+										ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+											ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+
+												ui.Text(rc.Name).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
 												if rc.ProfileName != "" && rc.ProfileName != "custom" {
-													uikit.RenderBadge(c, p, p.SurfaceSub, p.TextMuted, rc.ProfileName)
+													uikit.RenderBadge(p, p.SurfaceSub, p.TextMuted, rc.ProfileName)
 												}
 											})
-											ui.Text(c, rc.Pattern).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.TextSecondary).SingleLine()
+
+											ui.Text(rc.Pattern).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
 										})
 										togLbl := i18n.T("t_ssh_hl_state_off")
 										if rc.Enabled {
 											togLbl = i18n.T("t_ssh_hl_state_on")
 										}
-										if uikit.RenderToggleChip(c, p, "hl-tog-"+rc.ID, togLbl, rc.Enabled) {
+										uikit.RenderToggleChip(p, "hl-tog-"+rc.ID, togLbl, rc.Enabled, func() {
 											a.toggleHighlightRule(rc.ID)
-										}
-										if a.renderSSHTinyBtn(c, p, "hl-ed-"+rc.ID, uikit.IconEdit, i18n.T("t_ssh_action_edit"), false) {
+										})
+
+										a.renderSSHTinyBtn(p, "hl-ed-"+rc.ID, uikit.IconEdit, i18n.T("t_ssh_action_edit"), false, func() {
 											a.openEditHighlightRule(rc)
-										}
-										if a.renderSSHTinyBtn(c, p, "hl-del-"+rc.ID, uikit.IconTrash, i18n.T("t_ssh_action_delete"), false) {
+										})
+										a.renderSSHTinyBtn(p, "hl-del-"+rc.ID, uikit.IconTrash, i18n.T("t_ssh_action_delete"), false, func() {
 											a.deleteHighlightRule(rc.ID)
-										}
+										})
 									})
 								}
 							}
 						})
+						})
 					})
 
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPrimaryAction(c, p, "sshhl-done", uikit.IconCheck, i18n.T("t_ssh_settings_done")) {
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Row().Style(s.Padding(10, 16)).Children(func() {
+						ui.Spacer()
+						uikit.RenderPrimaryAction(p, "sshhl-done", uikit.IconCheck, i18n.T("t_ssh_settings_done"), func() {
 							m.Open = false
-						}
+							a.bumpModal()
+						})
+
 					})
 				})
 			})
-		})
 	})
 }
 
-func (a *Module) renderSSHMultilinePasteModal(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHMultilinePasteModal(p uikit.Palette) {
 	ws := a.sshWS
 	m := &ws.multilinePasteModal
-	panelW := a.sshModalWidth(c, 560, 600)
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("ssh-mlpaste-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(37).Children(func() {
-			if !m.Open {
-				return
-			}
-			back := ui.Box(c.Key("sshmlp-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(backdropMotion)
-			if back.Clicked() {
-				m.Open = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				title := i18n.T("t_ssh_paste_modal_title")
-				panel := ui.Column(c.Key("sshmlp-panel")).Width(panelW).MaxHeight(580).Radius(13).Background(p.Drawer).
-					Border(1, p.Warning.Alpha(0.55)).Shadow(0, 14, 38, 0, p.ShadowDrawer).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(modalMotion)
+	if !m.Open {
+		return
+	}
+	panelW := a.sshModalWidth(560, 600)
+	ui.Overlay(func() {
+		back := ui.Box().Key("sshmlp-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(37), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			m.Open = false
+		}))
+		ui.Column().Key("sshmlp-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(38), uikit.ModalMotion).PassThrough(true).Children(func() {
+			title := i18n.T("t_ssh_paste_modal_title")
+
+			panel := ui.Column().Key("sshmlp-panel").Selectable().Style(s.Width(panelW), s.MaxHeight(580), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.Warning.Alpha(0.55)), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
+				Modal().Role(ui.RoleDialog).Label(title)
 				panel.Children(func() {
 					curLines := countPasteLines(m.Text)
 					m.LineCount = curLines
-					ui.Row(c).Padding(12, 16).Gap(8).Background(p.WarningSoft).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconAlert).Size(16, 16).TextColor(p.Warning).Shrink(0)
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Warning).Grow(1).SingleLine()
-						uikit.RenderBadge(c, p, p.Card, p.Warning, i18n.Tf("t_ssh_paste_lines_badge", i18n.Args{"count": curLines}))
-						if uikit.RenderIconButton(c, p, "sshmlp-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false) {
-							m.Open = false
-						}
-					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
 
-					ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-						ui.Text(c, i18n.T("t_ssh_paste_modal_desc")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
-						box := ui.Box(c).FillWidth().Height(196).Padding(8, 10).Direction(ui.LeftToRight)
+					ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Background(p.WarningSoft), s.Align(s.Center)).Children(func() {
+
+						ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Warning), s.NoShrink(true))
+
+						ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Warning), s.Grow(1), s.SingleLine(true))
+						uikit.RenderBadge(p, p.Card, p.Warning, i18n.Tf("t_ssh_paste_lines_badge", i18n.Args{"count": curLines}))
+						uikit.RenderIconButton(p, "sshmlp-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
+							m.Open = false
+						})
+
+					})
+
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+
+					ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+
+						ui.Text(i18n.T("t_ssh_paste_modal_desc")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
+						box := ui.Box().Style(s.Width(s.Fill), s.Height(196), s.Padding(8, 10)).Direction(ui.LeftToRight)
 						uikit.StyleInputBox(box, p, false)
 						box.Children(func() {
-							ui.TextAreaBase(c.Key("sshmlp-text"), &m.Text).
-								Fill().Font(p.Mono()).FontWeight(p.MonoWeight()).FontSize(p.FS(11.5)).
-								Direction(ui.LeftToRight).TextColor(p.Text).
+							ui.TextAreaBase(uikit.BindString(&m.Text)).Key("sshmlp-text").
+								Style(s.Width(s.Fill), s.Height(s.Fill), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.FontSize(p.FS(11.5)), s.TextColor(p.Text)).Direction(ui.LeftToRight).
 								Label(i18n.T("t_ssh_paste_preview_label"))
 						})
-						ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-							ui.Text(c, i18n.T("t_ssh_paste_delay_label")).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.TextSecondary)
+						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+
+							ui.Text(i18n.T("t_ssh_paste_delay_label")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
 							for _, ms := range []int{30, 80, 150, 300} {
-								if uikit.RenderToggleChip(c, p, fmt.Sprintf("mlp-dl-%d", ms), fmt.Sprintf("%dms", ms), m.DelayMs == ms) {
+								uikit.RenderToggleChip(p, fmt.Sprintf("mlp-dl-%d", ms), fmt.Sprintf("%dms", ms), m.DelayMs == ms, func() {
 									m.DelayMs = ms
-								}
+								})
+
 							}
 						})
 					})
 
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-						if uikit.RenderPillButton(c, p, "sshmlp-cancel", uikit.IconClose, i18n.T("t_ssh_action_cancel"), false) {
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Row().Style(s.Padding(10, 16), s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+						uikit.RenderPillButton(p, "sshmlp-cancel", uikit.IconClose, i18n.T("t_ssh_action_cancel"), false, func() {
 							m.Open = false
-						}
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "sshmlp-single", uikit.IconCopy, i18n.T("t_ssh_paste_single_line_btn"), false) {
+						})
+
+						ui.Spacer()
+						uikit.RenderPillButton(p, "sshmlp-single", uikit.IconCopy, i18n.T("t_ssh_paste_single_line_btn"), false, func() {
 							a.commitMultilinePaste("single_line")
-						}
-						if uikit.RenderPillButton(c, p, "sshmlp-slow", uikit.IconPlay, i18n.T("t_ssh_paste_line_by_line_btn"), false) {
+						})
+
+						uikit.RenderPillButton(p, "sshmlp-slow", uikit.IconPlay, i18n.T("t_ssh_paste_line_by_line_btn"), false, func() {
 							a.commitMultilinePaste("line_by_line")
-						}
-						if uikit.RenderPrimaryAction(c, p, "sshmlp-direct", uikit.IconCheck, i18n.T("t_ssh_paste_direct_btn")) {
+						})
+
+						uikit.RenderPrimaryAction(p, "sshmlp-direct", uikit.IconCheck, i18n.T("t_ssh_paste_direct_btn"), func() {
 							a.commitMultilinePaste("direct")
-						}
+						})
+
 					})
 				})
 			})
-		})
 	})
 }
 
-func (a *Module) renderSSHWatchModal(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHWatchModal(p uikit.Palette) {
 	ws := a.sshWS
 	m := &ws.watchModal
-	panelW := a.sshModalWidth(c, 460, 500)
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("ssh-watch-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(35).Children(func() {
-			if !m.Open {
-				return
-			}
-			back := ui.Box(c.Key("sshwat-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(backdropMotion)
-			if back.Clicked() {
-				m.Open = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				title := i18n.T("t_ssh_watch_modal_title")
-				panel := ui.Column(c.Key("sshwat-panel")).Width(panelW).Radius(13).Background(p.Drawer).
-					Border(1, p.BorderStrong).Shadow(0, 14, 38, 0, p.ShadowDrawer).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(modalMotion)
-				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconBell).Size(16, 16).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-						if uikit.RenderIconButton(c, p, "sshwat-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false) {
-							m.Open = false
-						}
-					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
+	if !m.Open {
+		return
+	}
+	panelW := a.sshModalWidth(460, 500)
+	ui.Overlay(func() {
+		back := ui.Box().Key("sshwat-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(35), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			m.Open = false
+		}))
+		ui.Column().Key("sshwat-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(36), uikit.ModalMotion).PassThrough(true).Children(func() {
+			title := i18n.T("t_ssh_watch_modal_title")
 
-					ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-						if m.ErrMsg != "" {
-							ui.Text(c, m.ErrMsg).FontSize(p.FS(11.5)).TextColor(p.Danger)
-						}
-						if t := ws.tabs[m.TabID]; t != nil {
-							ui.Text(c, i18n.Tf("t_ssh_watch_target_host", i18n.Args{"host": t.Title})).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.Accent)
-						}
-						ui.Row(c).Gap(6).Wrap().Children(func() {
-							if uikit.RenderToggleChip(c, p, "wat-en", i18n.T("t_ssh_watch_enable_toggle"), m.Enabled) {
-								m.Enabled = !m.Enabled
-							}
-							if uikit.RenderToggleChip(c, p, "wat-once", i18n.T("t_ssh_watch_notify_once"), m.NotifyOnce) {
-								m.NotifyOnce = !m.NotifyOnce
-							}
+			panel := ui.Column().Key("sshwat-panel").Selectable().Style(s.Width(panelW), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
+				Modal().Role(ui.RoleDialog).Label(title)
+				panel.Children(func() {
+					ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+
+						ui.Icon(uikit.IconBell).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Accent), s.NoShrink(true))
+
+						ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+						uikit.RenderIconButton(p, "sshwat-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
+							m.Open = false
 						})
 
-						uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_watch_silence_label"), i18n.T("t_ssh_watch_silence_hint"))
-						a.renderSSHLTRInput(c, p, "wat-sil", &m.SilenceSecTxt, "10", i18n.T("t_ssh_watch_silence_label"), false)
-						ui.Row(c).Gap(5).Wrap().Children(func() {
+					})
+
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+
+					ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+						ui.Show(func() bool {
+							a.modalRev.Track()
+							return m.ErrMsg != ""
+						}, func() {
+							ui.Text(func() string {
+								a.modalRev.Track()
+								return m.ErrMsg
+							}).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger))
+						})
+
+						if t := ws.tabs[m.TabID]; t != nil {
+							ui.Text(i18n.Tf("t_ssh_watch_target_host", i18n.Args{"host": t.Title})).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Accent))
+						}
+						ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
+							renderSSHToggleChipReactive(p, "wat-en",
+								func() string { return i18n.T("t_ssh_watch_enable_toggle") },
+								func() bool { a.modalRev.Track(); return m.Enabled },
+								func() {
+									m.Enabled = !m.Enabled
+									a.bumpModal()
+								})
+							renderSSHToggleChipReactive(p, "wat-once",
+								func() string { return i18n.T("t_ssh_watch_notify_once") },
+								func() bool { a.modalRev.Track(); return m.NotifyOnce },
+								func() {
+									m.NotifyOnce = !m.NotifyOnce
+									a.bumpModal()
+								})
+						})
+
+						uikit.RenderFieldLabel(p, i18n.T("t_ssh_watch_silence_label"), i18n.T("t_ssh_watch_silence_hint"))
+						a.renderSSHLTRInput(p, "wat-sil", &m.SilenceSecTxt, "10", i18n.T("t_ssh_watch_silence_label"), false)
+						ui.Row().Style(s.Gap(5), s.Wrap(true)).Children(func() {
 							for _, sec := range []string{"0", "5", "10", "30", "60"} {
-								lbl := sec + "s"
-								if sec == "0" {
+								secCopy := sec
+								lbl := secCopy + "s"
+								if secCopy == "0" {
 									lbl = i18n.T("t_ssh_watch_silence_off")
 								}
-								if uikit.RenderToggleChip(c, p, "wat-sp-"+sec, lbl, strings.TrimSpace(m.SilenceSecTxt) == sec) {
-									m.SilenceSecTxt = sec
-								}
+								renderSSHToggleChipReactive(p, "wat-sp-"+secCopy,
+									func() string { return lbl },
+									func() bool { a.modalRev.Track(); return strings.TrimSpace(m.SilenceSecTxt) == secCopy },
+									func() {
+										m.SilenceSecTxt = secCopy
+										a.bumpModal()
+									})
 							}
 						})
 
-						uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_watch_pattern_label"), i18n.T("t_ssh_watch_pattern_hint"))
-						a.renderSSHLTRInput(c, p, "wat-pat", &m.Pattern, `(?i)(done|completed|error|ready)`, i18n.T("t_ssh_watch_pattern_label"), false)
+						uikit.RenderFieldLabel(p, i18n.T("t_ssh_watch_pattern_label"), i18n.T("t_ssh_watch_pattern_hint"))
+						a.renderSSHLTRInput(p, "wat-pat", &m.Pattern, `(?i)(done|completed|error|ready)`, i18n.T("t_ssh_watch_pattern_label"), false)
 					})
 
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "sshwat-cancel", nil, i18n.T("t_ssh_action_cancel"), false) {
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Row().Style(s.Padding(10, 16), s.Gap(8)).Children(func() {
+						ui.Spacer()
+						uikit.RenderPillButton(p, "sshwat-cancel", nil, i18n.T("t_ssh_action_cancel"), false, func() {
 							m.Open = false
-						}
-						if uikit.RenderPrimaryAction(c, p, "sshwat-save", uikit.IconCheck, i18n.T("t_ssh_watch_save_btn")) {
+						})
+
+						uikit.RenderPrimaryAction(p, "sshwat-save", uikit.IconCheck, i18n.T("t_ssh_watch_save_btn"), func() {
 							a.commitTabWatchModal()
-						}
+						})
+
 					})
 				})
 			})
-		})
 	})
 }
 
-func (a *Module) renderSSHTabRenameModal(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHTabRenameModal(p uikit.Palette) {
 	ws := a.sshWS
 	m := &ws.tabRenameModal
-	panelW := a.sshModalWidth(c, 420, 460)
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("ssh-tabren-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(35).Children(func() {
-			if !m.Open {
-				return
-			}
-			back := ui.Box(c.Key("sshtr-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(backdropMotion)
-			if back.Clicked() {
-				m.Open = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				title := i18n.T("t_ssh_tab_rename_title")
-				panel := ui.Column(c.Key("sshtr-panel")).Width(panelW).Radius(13).Background(p.Drawer).
-					Border(1, p.BorderStrong).Shadow(0, 14, 38, 0, p.ShadowDrawer).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(modalMotion)
+	if !m.Open {
+		return
+	}
+	panelW := a.sshModalWidth(420, 460)
+	ui.Overlay(func() {
+		back := ui.Box().Key("sshtr-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(35), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			m.Open = false
+		}))
+		ui.Column().Key("sshtr-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(36), uikit.ModalMotion).PassThrough(true).Children(func() {
+			title := i18n.T("t_ssh_tab_rename_title")
+
+			panel := ui.Column().Key("sshtr-panel").Selectable().Style(s.Width(panelW), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
+				Modal().Role(ui.RoleDialog).Label(title)
 				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconTag).Size(16, 16).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-						if uikit.RenderIconButton(c, p, "sshtr-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false) {
+					ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+
+						ui.Icon(uikit.IconTag).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Accent), s.NoShrink(true))
+
+						ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+						uikit.RenderIconButton(p, "sshtr-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
 							m.Open = false
-						}
+						})
+
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
 
-					ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-						uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_tab_rename_name_label"), "")
-						uikit.RenderStyledInput(c, p, "sshtr-title", &m.Title, i18n.T("t_ssh_tab_rename_name_placeholder"), i18n.T("t_ssh_tab_rename_name_label"), false)
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
 
-						uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_tab_rename_color_label"), "")
-						ui.Row(c).Gap(6).Wrap().Children(func() {
+					ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+						uikit.RenderFieldLabel(p, i18n.T("t_ssh_tab_rename_name_label"), "")
+						uikit.RenderStyledInput(p, "sshtr-title", &m.Title, i18n.T("t_ssh_tab_rename_name_placeholder"), i18n.T("t_ssh_tab_rename_name_label"), false)
+
+						uikit.RenderFieldLabel(p, i18n.T("t_ssh_tab_rename_color_label"), "")
+						ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
 							colors := []struct {
 								id    string
 								hex   string
@@ -2097,41 +2258,67 @@ func (a *Module) renderSSHTabRenameModal(c *ui.Context, p uikit.Palette) {
 							}
 							for _, co := range colors {
 								cc := co
-								active := m.Color == cc.id
-								btn := ui.ButtonBase(c.Key("tr-col-"+cc.id)).Height(25).Padding(0, 8).Radius(6).
-									AlignItems(ui.Center).Gap(5).Cursor(ui.CursorPointer).Label(cc.label).Shrink(0)
-								if active {
-									btn.Background(p.AccentSoft).Border(1, p.AccentBorder)
-								} else if btn.Hovered() {
-									btn.Background(p.SurfaceSub).Border(1, p.BorderStrong)
-								} else {
-									btn.Background(p.Card).Border(1, p.Border)
+								hovered := ui.NewSignal(false)
+								isActive := func() bool {
+									a.modalRev.Track()
+									return m.Color == cc.id
 								}
+								btn := ui.ButtonBase().Key("tr-col-"+cc.id).Style(
+									s.Height(25),
+									s.Padding(0, 8),
+									s.Radius(6),
+									s.Align(s.Center),
+									s.Gap(5),
+									s.Cursor(s.CursorPointer),
+									s.NoShrink(true),
+									s.BorderWidth(1),
+									s.Background(func() s.Color {
+										if isActive() {
+											return p.AccentSoft
+										}
+										if hovered.Get() {
+											return p.SurfaceSub
+										}
+										return p.Card
+									}),
+									s.BorderColor(func() s.Color {
+										if isActive() {
+											return p.AccentBorder
+										}
+										if hovered.Get() {
+											return p.BorderStrong
+										}
+										return p.Border
+									}),
+								).Label(cc.label)
+								btn.OnHover(func(in bool) { hovered.Set(in) })
 								btn.Children(func() {
 									if cc.hex != "" {
-										ui.Box(c).Size(8, 8).Radius(99).Background(ui.Hex(cc.hex)).Shrink(0)
+										ui.Box().Style(uikit.SizeAttr(8, 8), s.Radius(99), s.Background(s.Hex(cc.hex)), s.NoShrink(true))
 									}
-									ui.Text(c, cc.label).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine()
+									ui.Text(cc.label).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
 								})
-								if btn.Clicked() {
+								btn.OnClick(uikit.Action(func() {
 									m.Color = cc.id
-								}
+									a.bumpModal()
+								}))
 							}
 						})
 					})
 
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "sshtr-cancel", nil, i18n.T("t_ssh_action_cancel"), false) {
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Row().Style(s.Padding(10, 16), s.Gap(8)).Children(func() {
+						ui.Spacer()
+						uikit.RenderPillButton(p, "sshtr-cancel", nil, i18n.T("t_ssh_action_cancel"), false, func() {
 							m.Open = false
-						}
-						if uikit.RenderPrimaryAction(c, p, "sshtr-save", uikit.IconCheck, i18n.T("t_ssh_tab_rename_save_btn")) {
+						})
+
+						uikit.RenderPrimaryAction(p, "sshtr-save", uikit.IconCheck, i18n.T("t_ssh_tab_rename_save_btn"), func() {
 							a.commitTabRenameModal()
-						}
+						})
+
 					})
 				})
 			})
-		})
 	})
 }

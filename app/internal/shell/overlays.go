@@ -2,6 +2,7 @@ package shell
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"agent_deck/internal/kit/syspower"
 	"agent_deck/internal/kit/uistore"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -27,7 +29,7 @@ type (
 	confirmModalState struct {
 		Open, Danger                          bool
 		Title, Message, Details, ConfirmLabel string
-		OnConfirm                             func()
+		OnConfirm, OnCancel                   func()
 	}
 	fileLockModalState struct {
 		Open, Busy                             bool
@@ -47,102 +49,91 @@ type (
 		OnClick                          func()
 	}
 	shellHubState struct {
-		PaletteOpen, ShortcutsOpen, LangPopoverOpen, NotifyOpen, AwakePopoverOpen, AwakeActive bool
-		PaletteQuery, PaletteCategory, paletteLastKey, AwakeReasonKey, AwakeError              string
-		PaletteSelected, UnreadCount                                                           int
-		PaletteInput                                                                           ui.Handle
-		Notifications                                                                          []notificationEntry
-		NotifySeq                                                                              uint64
-		AwakeTimerUntil, AwakeGraceUntil                                                       time.Time
+		PaletteOpen, ShortcutsOpen, LangPopoverOpen, NotifyOpen, AwakePopoverOpen, AwakeActive      bool
+		PaletteQuery, PaletteCategory, paletteLastKey, palettePreviewID, AwakeReasonKey, AwakeError string
+		PaletteSelected, UnreadCount                                                                int
+		PaletteInput                                                                                *ui.TextInputElement
+		paletteQuerySig                                                                             *ui.Signal[string]
+		palettePreviewCancel                                                                        func()
+		paletteCache                                                                                host.CommandPaletteCache
+		Notifications                                                                               []notificationEntry
+		NotifySeq, PaletteOpenSeq                                                                   uint64
+		AwakeTimerUntil, AwakeGraceUntil                                                            time.Time
 	}
 )
 
 var smartAwakeModuleReason = map[host.ModuleID]string{host.ModuleDisk: "disk", host.ModuleSFTP: "sftp", host.ModuleNetwork: "speed"}
 
 func (a *App) registerShellOverlays() {
-	reg := func(id string, kind uistore.OverlayKind, order int, open *bool, render func(*ui.Context, uikit.Palette)) {
-		a.overlays.Register(host.OverlaySpec{ID: id, Kind: kind, Order: order, SkipRenderWhenClosed: true, IsOpen: func() bool { return *open }, OnEscape: func() bool { *open = false; return true }, Render: render})
+	reg := func(id string, kind uistore.OverlayKind, order int, open *bool, render func(uikit.Palette)) {
+		a.overlays.Register(host.OverlaySpec{ID: id, Kind: kind, Order: order, SkipRenderWhenClosed: true, IsOpen: func() bool { return *open }, OnEscape: func() bool { *open = false; uikit.BumpUI(); return true }, Render: render})
 	}
 	a.overlays.Register(host.OverlaySpec{ID: "shell_toasts", Kind: uistore.OverlayPassive, Order: 10, IsOpen: func() bool { return true }, Render: a.renderToastViewport})
 	reg("shell_notify_drawer", uistore.OverlayDrawer, 38, &a.hubUI.NotifyOpen, a.renderNotificationDrawer)
 	reg("shell_awake_popover", uistore.OverlayModal, 39, &a.hubUI.AwakePopoverOpen, a.renderAwakePopover)
 	reg("shell_lang_popover", uistore.OverlayModal, 40, &a.hubUI.LangPopoverOpen, a.renderLanguagePopover)
 	reg("shell_shortcuts_modal", uistore.OverlayModal, 42, &a.hubUI.ShortcutsOpen, a.renderShortcutsModal)
-	reg("shell_command_palette", uistore.OverlayModal, 44, &a.hubUI.PaletteOpen, a.renderCommandPaletteModal)
-	a.overlays.Register(host.OverlaySpec{ID: "shell_filelock_modal", Kind: uistore.OverlayCritical, Order: 46, SkipRenderWhenClosed: true, IsOpen: func() bool { return a.fileLockModal.Open }, OnEscape: func() bool { a.fileLockModal.Open = a.fileLockModal.Busy; return true }, Render: a.renderFileLockModal})
-	reg("shell_confirm_modal", uistore.OverlayCritical, 48, &a.confirmModal.Open, a.renderConfirmModal)
-	a.overlays.Register(host.OverlaySpec{ID: "shell_quit_save_modal", Kind: uistore.OverlayCritical, Order: 50, SkipRenderWhenClosed: true, IsOpen: func() bool { return a.quitModal.Open || a.quitModal.Busy }, OnEscape: func() bool {
-		onClick(!a.quitModal.Busy, func() { a.quitModal.Open, a.quitBlockersBypass = false, false })
-		return true
-	}, Render: a.renderQuitSaveModal})
+	a.overlays.Register(host.OverlaySpec{ID: "shell_command_palette", Kind: uistore.OverlayModal, Order: 44, SkipRenderWhenClosed: true, IsOpen: func() bool { return a.hubUI.PaletteOpen }, OnEscape: func() bool { a.closeCommandPalette(true); return true }, Render: a.renderCommandPaletteModal})
+	a.overlays.Register(host.OverlaySpec{ID: "shell_filelock_modal", Kind: uistore.OverlayCritical, Order: 46, SkipRenderWhenClosed: true, IsOpen: func() bool { return a.fileLockModal.Open }, OnEscape: func() bool { a.fileLockModal.Open = a.fileLockModal.Busy; uikit.BumpUI(); return true }, Render: a.renderFileLockModal})
+	a.overlays.Register(host.OverlaySpec{ID: "shell_confirm_modal", Kind: uistore.OverlayCritical, Order: 48, SkipRenderWhenClosed: true, IsOpen: func() bool { return a.confirmModal.Open }, OnEscape: func() bool { a.finishConfirmation(false); return true }, Render: a.renderConfirmModal})
+	a.overlays.Register(host.OverlaySpec{ID: "shell_quit_save_modal", Kind: uistore.OverlayCritical, Order: 50, SkipRenderWhenClosed: true, IsOpen: func() bool { return a.quitModal.Open || a.quitModal.Busy }, OnEscape: func() bool { onClick(!a.quitModal.Busy, func() { a.quitModal.Open, a.quitBlockersBypass = false, false; uikit.BumpUI() }); return true }, Render: a.renderQuitSaveModal})
 }
-
-func (a *App) closeHubPopovers() {
-	a.hubUI.PaletteOpen, a.hubUI.ShortcutsOpen, a.hubUI.AwakePopoverOpen, a.hubUI.NotifyOpen, a.hubUI.LangPopoverOpen = false, false, false, false, false
+func (a *App) cancelPalettePreview() { fn := a.hubUI.palettePreviewCancel; a.hubUI.palettePreviewCancel, a.hubUI.palettePreviewID = nil, ""; onClick(fn != nil, fn) }
+func (a *App) closeCommandPalette(revert bool) {
+	a.hubUI.PaletteOpen = false
+	a.hubUI.paletteCache.Invalidate()
+	if revert { a.cancelPalettePreview() } else { a.hubUI.palettePreviewCancel, a.hubUI.palettePreviewID = nil, "" }
+	uikit.BumpUI()
 }
-func (a *App) togglePopover(flag *bool)  { open := !*flag; a.closeHubPopovers(); *flag = open }
-func (a *App) OpenShortcutsModal()       { a.closeHubPopovers(); a.hubUI.ShortcutsOpen = true }
+func (a *App) closeHubPopovers() { a.cancelPalettePreview(); a.hubUI.PaletteOpen, a.hubUI.ShortcutsOpen, a.hubUI.AwakePopoverOpen, a.hubUI.NotifyOpen, a.hubUI.LangPopoverOpen = false, false, false, false, false }
+func (a *App) togglePopover(flag *bool)  { open := !*flag; a.closeHubPopovers(); *flag = open; uikit.BumpUI() }
+func (a *App) OpenShortcutsModal()       { a.closeHubPopovers(); a.hubUI.ShortcutsOpen = true; uikit.BumpUI() }
 func (a *App) ToggleNotificationCenter() { a.togglePopover(&a.hubUI.NotifyOpen) }
-func (a *App) Confirm(s host.ConfirmSpec) {
-	a.confirmModal = confirmModalState{Open: true, Danger: s.Danger, Title: s.Title, Message: s.Message, Details: s.Details, ConfirmLabel: s.ConfirmLabel, OnConfirm: s.OnConfirm}
-}
-func (a *App) OpenFileLock(s host.FileLockSpec) {
-	a.fileLockModal = fileLockModalState{Open: true, Path: s.Path, Operation: s.Operation, RetryLabel: s.RetryLabel, RetryAction: s.RetryAction}
-	a.InspectAndShowFileLocks(s.Path)
-}
+func (a *App) Confirm(s host.ConfirmSpec) { a.finishConfirmation(false); a.confirmModal = confirmModalState{Open: true, Danger: s.Danger, Title: s.Title, Message: s.Message, Details: s.Details, ConfirmLabel: s.ConfirmLabel, OnConfirm: s.OnConfirm, OnCancel: s.OnCancel}; uikit.BumpUI() }
+func (a *App) finishConfirmation(accepted bool) { if !a.confirmModal.Open { return }; fn := pick(accepted, a.confirmModal.OnConfirm, a.confirmModal.OnCancel); a.confirmModal = confirmModalState{}; uikit.BumpUI(); if fn != nil { fn() } }
+func (a *App) OpenFileLock(s host.FileLockSpec) { a.fileLockModal = fileLockModalState{Open: true, Path: s.Path, Operation: s.Operation, RetryLabel: s.RetryLabel, RetryAction: s.RetryAction}; a.InspectAndShowFileLocks(s.Path); uikit.BumpUI() }
+func (a *App) SetPaletteQuery(q string) { a.hubUI.PaletteQuery = q; if a.hubUI.paletteQuerySig != nil && a.hubUI.paletteQuerySig.Peek() != q { a.hubUI.paletteQuerySig.Set(q) }; uikit.BumpUI() }
 func (a *App) OpenCommandPalette() {
 	a.closeHubPopovers()
+	a.hubUI.paletteCache.Invalidate()
+	a.hubUI.PaletteOpenSeq++
 	a.hubUI.PaletteOpen, a.hubUI.PaletteQuery, a.hubUI.PaletteCategory, a.hubUI.PaletteSelected, a.hubUI.paletteLastKey = true, "", "all", 0, "all\x00"
-	a.hubUI.PaletteInput.SelectAll()
+	if a.hubUI.paletteQuerySig != nil { a.hubUI.paletteQuerySig.Set("") }
+	if a.hubUI.PaletteInput != nil { a.hubUI.PaletteInput.Focus(); a.hubUI.PaletteInput.SetTextSelection(0, math.MaxInt) }
 	a.TrackFeature(string(telemetry.CategoryShortcut), "shell.command_palette.open", string(a.activeModule), nil)
+	uikit.BumpUI()
 }
 
 func (a *App) notifySpec(s host.NotificationSpec) {
 	title, body := strings.TrimSpace(s.Title), strings.TrimSpace(s.Body)
 	if title == "" {
-		if body == "" {
-			return
-		}
+		if body == "" { return }
 		title, body = body, ""
 	}
 	now, lvl := time.Now(), strings.ToLower(strings.TrimSpace(s.Level))
 	a.hubUI.NotifySeq++
 	id, lvl := fmt.Sprintf("ntf-%d-%d", now.UnixMilli(), a.hubUI.NotifySeq), pick(lvl == "success" || lvl == "warning" || lvl == "error", lvl, "info")
-	if len(a.hubUI.Notifications) >= maxNotifications && !a.hubUI.Notifications[maxNotifications-1].Read {
-		a.hubUI.UnreadCount = max(0, a.hubUI.UnreadCount-1)
-	}
+	if len(a.hubUI.Notifications) >= maxNotifications && !a.hubUI.Notifications[maxNotifications-1].Read { a.hubUI.UnreadCount = max(0, a.hubUI.UnreadCount-1) }
 	a.hubUI.Notifications = append([]notificationEntry{{ID: id, Category: firstNonEmpty(strings.ToLower(strings.TrimSpace(s.Category)), "system"), Title: title, Body: body, Level: lvl, At: now, OnClick: s.OnClick}}, a.hubUI.Notifications[:min(len(a.hubUI.Notifications), maxNotifications-1)]...)
 	a.hubUI.UnreadCount++
 	dedupeID := strings.TrimSpace(s.ID)
 	if a.isMainWindowInteractable() || a.opts.DisableDesktop {
 		spec := host.ToastSpec{ID: pick(dedupeID != "", dedupeID, "hub-"+id), Title: title, Description: body, Kind: firstNonEmpty(strings.ToLower(strings.TrimSpace(s.ToastKind)), lvl), Timeout: pick(s.Timeout > 0, s.Timeout, 3800*time.Millisecond)}
-		if s.OnClick != nil {
-			spec.Action, spec.OnAction = firstNonEmpty(s.ActionLabel, i18n.T("t_shell_notify_action_view")), func() { a.markNotificationRead(id); s.OnClick() }
-		}
+		if s.OnClick != nil { spec.Action, spec.OnAction = firstNonEmpty(s.ActionLabel, i18n.T("t_shell_notify_action_view")), func() { a.markNotificationRead(id); s.OnClick() } }
 		a.Toast(spec)
 	} else {
 		if a.cfg.NotifyDesktop && !a.opts.Demo {
 			opts := mygo.NotificationOptions{ID: "agent-deck-" + pick(dedupeID != "", dedupeID, id), Title: title, Body: firstNonEmpty(body, title), Silent: s.Silent}
 			onActivate := func() { a.UpdateUI(func() { a.ShowAndFocus(); a.markNotificationRead(id); onClick(s.OnClick != nil, s.OnClick) }) }
-			if a.desktopNotifyHook != nil {
-				a.desktopNotifyHook(opts, onActivate)
-			} else {
-				n := mygo.NewNotification(opts)
-				n.OnClick(onActivate)
-				go func() { _ = n.Show() }()
-			}
+			if a.desktopNotifyHook != nil { a.desktopNotifyHook(opts, onActivate) } else { n := mygo.NewNotification(opts); n.OnClick(onActivate); go func() { _ = n.Show() }() }
 		}
-		if s.FlashFrame && !a.opts.Demo && !a.opts.DisableDesktop && !a.hidden.Load() && a.win != nil {
-			a.win.FlashFrame(true)
-		}
+		if s.FlashFrame && !a.opts.Demo && !a.opts.DisableDesktop && !a.hidden.Load() && a.win != nil { a.win.FlashFrame(true) }
 	}
+	uikit.BumpUI()
 }
 func (a *App) markNotificationRead(id string) {
 	for i := range a.hubUI.Notifications {
-		if a.hubUI.Notifications[i].ID == id && !a.hubUI.Notifications[i].Read {
-			a.hubUI.Notifications[i].Read, a.hubUI.UnreadCount = true, max(0, a.hubUI.UnreadCount-1)
-			return
-		}
+		if a.hubUI.Notifications[i].ID == id && !a.hubUI.Notifications[i].Read { a.hubUI.Notifications[i].Read, a.hubUI.UnreadCount = true, max(0, a.hubUI.UnreadCount-1); uikit.BumpUI(); return }
 	}
 }
 
@@ -152,164 +143,144 @@ func (a *App) SetAwakeMode(mode string) {
 	a.hubUI.AwakeGraceUntil = pick(a.cfg.AwakeMode == appcfg.AwakeModeOff, time.Time{}, a.hubUI.AwakeGraceUntil)
 	a.SaveConfigAsync()
 	a.evaluateSmartAwakeAt(time.Now())
+	uikit.BumpUI()
 }
 func (a *App) StartAwakeTimer(d time.Duration) {
 	now := time.Now()
 	a.hubUI.AwakeTimerUntil = pick(d > 0, now.Add(d), time.Time{})
 	a.evaluateSmartAwakeAt(now)
+	uikit.BumpUI()
 }
 func (a *App) releaseAwakeOnQuit() {
 	a.hubUI.AwakeTimerUntil, a.hubUI.AwakeGraceUntil, a.hubUI.AwakeActive, a.hubUI.AwakeReasonKey, a.hubUI.AwakeError = time.Time{}, time.Time{}, false, "", ""
-	if !a.opts.Demo && !a.opts.DisableDesktop {
-		_ = syspower.ClearAwake()
-	}
+	a.awakeTimerUntilUnix.Store(0)
+	if !a.opts.Demo && !a.opts.DisableDesktop { _ = syspower.ClearAwake() }
 }
-func (a *App) evaluateSmartAwakeAt(now time.Time) {
-	want, reason := false, ""
-	switch mode := a.cfg.NormalizedAwakeMode(); {
-	case a.hubUI.AwakeTimerUntil.After(now):
-		want, reason = true, "timer"
-	case mode == appcfg.AwakeModeAlways:
-		a.hubUI.AwakeTimerUntil, want, reason = time.Time{}, true, "always"
-	case mode == appcfg.AwakeModeSmart:
-		a.hubUI.AwakeTimerUntil = time.Time{}
-		for _, f := range a.registry.All() {
-			if ap, ok := f.(host.AwakeActivityProvider); ok {
-				if active, r := ap.AwakeActivityReason(); active {
-					a.hubUI.AwakeGraceUntil, want, reason = now.Add(smartAwakeGracePeriod), true, firstNonEmpty(r, smartAwakeModuleReason[f.ID()], "terminal")
-					break
-				}
-			}
-			if m := f.Meta(); m.Loading != nil && m.Loading() {
-				a.hubUI.AwakeGraceUntil, want, reason = now.Add(smartAwakeGracePeriod), true, firstNonEmpty(smartAwakeModuleReason[m.ID], "terminal")
-				break
-			}
+func (a *App) evaluateSmartAwakeAt(now time.Time) bool {
+	prevActive, prevReason, prevErr := a.hubUI.AwakeActive, a.hubUI.AwakeReasonKey, a.hubUI.AwakeError
+	want, reason, nextTimer, nextGrace := host.EvaluateSmartAwake(now, a.cfg.NormalizedAwakeMode(), a.hubUI.AwakeTimerUntil, a.hubUI.AwakeGraceUntil, smartAwakeGracePeriod, a.registry, smartAwakeModuleReason)
+	a.hubUI.AwakeTimerUntil, a.hubUI.AwakeGraceUntil, a.hubUI.AwakeReasonKey = nextTimer, nextGrace, reason
+	a.awakeTimerUntilUnix.Store(pick(!nextTimer.IsZero(), nextTimer.Unix(), int64(0)))
+	if want != a.hubUI.AwakeActive || a.hubUI.AwakeError != "" {
+		if !a.opts.Demo && !a.opts.DisableDesktop {
+			if err := pick(want, func() error { return syspower.SetAwake(false) }, syspower.ClearAwake)(); err != nil { a.hubUI.AwakeError = err.Error(); return true }
 		}
-		if !want && a.hubUI.AwakeGraceUntil.After(now) {
-			want, reason = true, "grace"
+		a.hubUI.AwakeActive, a.hubUI.AwakeError = want, ""
+	}
+	return a.hubUI.AwakeActive != prevActive || a.hubUI.AwakeReasonKey != prevReason || a.hubUI.AwakeError != prevErr
+}
+
+func (a *App) renderTopBarAwakeAndNotifyPills(p uikit.Palette) {
+	rem := max(time.Until(a.hubUI.AwakeTimerUntil), 0)
+	lbl, dot, bg, bd, fg := i18n.T(pick(a.cfg.NormalizedAwakeMode() == appcfg.AwakeModeOff, "t_shell_awake_pill_off", "t_shell_awake_pill_smart")), p.TextMuted, style.Transparent, style.Transparent, p.TextSecondary
+	if a.hubUI.AwakeActive && rem > 0 { lbl, dot, bg, bd, fg = i18n.Tf("t_shell_awake_pill_timer", i18n.Args{"left": formatCountdown(rem)}), p.Warning, p.WarningSoft, p.Warning.Alpha(0.38), p.Warning } else if a.hubUI.AwakeActive || a.hubUI.AwakePopoverOpen { lbl, dot, bg, bd, fg = pick(a.hubUI.AwakeActive, i18n.T("t_shell_awake_pill_active"), lbl), pick(a.hubUI.AwakeActive, p.Success, dot), p.AccentSoft, p.AccentBorder, p.Accent }
+	renderBarPill(p, false, "topbar-awake", lbl, lbl, dot, bg, bd, fg, uikit.IconBolt, "", func() { a.togglePopover(&a.hubUI.AwakePopoverOpen) })
+	u, nLbl := a.hubUI.UnreadCount, i18n.T("t_shell_notify_pill_label")
+	renderBarPill(p, false, "topbar-notify", nLbl, nLbl, style.Transparent, pick(a.hubUI.NotifyOpen, p.AccentSoft, pick(u > 0, p.Card, style.Transparent)), pick(a.hubUI.NotifyOpen, p.AccentBorder, pick(u > 0, p.Danger.Alpha(0.38), style.Transparent)), pick(a.hubUI.NotifyOpen, p.Accent, pick(u > 0, p.Text, p.TextSecondary)), uikit.IconBell, pick(u > 99, "99+", pick(u > 0, fmt.Sprintf("%d", u), "")), a.ToggleNotificationCenter)
+}
+
+func (a *App) renderSheet(p uikit.Palette, key string, z, mode int, w, maxH float32, title string, icon *ui.SVG, onBack, body func()) {
+	c := ui.Current()
+	ui.Overlay(func() {
+		bgAttrs := []style.Attr{style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.ZIndex(z)}
+		if mode != 2 { bgAttrs = append(bgAttrs, style.Background(p.Backdrop), uikit.BackdropMotion) }
+		bg := ui.Box().Key(key + "-back").Style(bgAttrs...)
+		bg.OnPointer(func(ui.PointerEvent) {})
+		newPanel := func() ui.Element {
+			pAttrs := []style.Attr{style.Width(w), style.Overflow(style.Clip), style.ZIndex(z + 1)}
+			if maxH > 0 { pAttrs = append(pAttrs, style.MaxHeight(maxH)) }
+			panel := ui.Column().Key(key + "-panel").Selectable().Style(pAttrs...).Modal().Role(ui.RoleDialog).Label(title)
+			if onBack != nil { panel.OnPressOutside(uikit.Action(onBack)) }
+			return panel
 		}
-	default:
-		a.hubUI.AwakeTimerUntil, a.hubUI.AwakeGraceUntil = time.Time{}, time.Time{}
-	}
-	a.hubUI.AwakeReasonKey = reason
-	if want == a.hubUI.AwakeActive && a.hubUI.AwakeError == "" {
-		return
-	}
-	if !a.opts.Demo && !a.opts.DisableDesktop {
-		if err := pick(want, func() error { return syspower.SetAwake(false) }, syspower.ClearAwake)(); err != nil {
-			a.hubUI.AwakeError = err.Error()
+		fill := func() {
+			if icon != nil {
+				ui.Row().Unselectable().Style(style.Padding(9, 13), style.Gap(7), style.Align(style.Center), style.Background(p.Card), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+					ui.Icon(icon).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Accent), style.NoShrink(true))
+					ui.Text(title).Style(style.FontSize(p.FS(13)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+					if onBack != nil { uikit.RenderIconButton(p, key+"-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, onBack) }
+				})
+			}
+			body()
+		}
+		if mode >= 2 {
+			posAttrs := []style.Attr{style.Position(style.Absolute), style.Top(effectiveTopBarHeight(c.TitleBar().Peek()) + pick(mode == 3, float32(8), float32(6))), style.InsetEnd(pick(mode == 3, float32(10), float32(14))), pick(mode == 3, a.drawerTransition(), uikit.ModalMotion)}
+			if mode == 3 { posAttrs = append(posAttrs, style.Bottom(10)) }
+			uikit.StyleFloatingPanel(newPanel().Style(posAttrs...), p, pick(mode == 3, float32(14), float32(12)), true).Children(fill)
 			return
 		}
-	}
-	a.hubUI.AwakeActive, a.hubUI.AwakeError = want, ""
-}
-
-func (a *App) renderTopBarAwakeAndNotifyPills(c *ui.Context, p uikit.Palette) {
-	rem := max(time.Until(a.hubUI.AwakeTimerUntil), 0)
-	lbl, dot, bg, bd, fg := i18n.T(pick(a.cfg.NormalizedAwakeMode() == appcfg.AwakeModeOff, "t_shell_awake_pill_off", "t_shell_awake_pill_smart")), p.TextMuted, ui.Transparent, ui.Transparent, p.TextSecondary
-	if a.hubUI.AwakeActive && rem > 0 {
-		lbl, dot, bg, bd, fg = i18n.Tf("t_shell_awake_pill_timer", i18n.Args{"left": formatCountdown(rem)}), p.Warning, p.WarningSoft, p.Warning.Alpha(0.38), p.Warning
-	} else if a.hubUI.AwakeActive || a.hubUI.AwakePopoverOpen {
-		lbl, dot, bg, bd, fg = pick(a.hubUI.AwakeActive, i18n.T("t_shell_awake_pill_active"), lbl), pick(a.hubUI.AwakeActive, p.Success, dot), p.AccentSoft, p.AccentBorder, p.Accent
-	}
-	onClick(renderBarPill(c, p, false, "topbar-awake", lbl, lbl, dot, bg, bd, fg, uikit.IconBolt, ""), func() { a.togglePopover(&a.hubUI.AwakePopoverOpen) })
-	u, nLbl := a.hubUI.UnreadCount, i18n.T("t_shell_notify_pill_label")
-	onClick(renderBarPill(c, p, false, "topbar-notify", nLbl, nLbl, ui.Transparent, pick(a.hubUI.NotifyOpen, p.AccentSoft, pick(u > 0, p.Card, ui.Transparent)), pick(a.hubUI.NotifyOpen, p.AccentBorder, pick(u > 0, p.Danger.Alpha(0.38), ui.Transparent)), pick(a.hubUI.NotifyOpen, p.Accent, pick(u > 0, p.Text, p.TextSecondary)), uikit.IconBell, pick(u > 99, "99+", pick(u > 0, fmt.Sprintf("%d", u), ""))), a.ToggleNotificationCenter)
-}
-
-func (a *App) renderSheet(c *ui.Context, p uikit.Palette, key string, z, mode int, w, maxH float32, title string, icon *ui.SVG, onBack, body func()) {
-	ui.Overlay(c, func() {
-		ui.Box(c.Key(key + "-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(z).Children(func() {
-			bg := ui.Box(c.Key(key + "-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).ZIndex(1)
-			onClick(mode != 2, func() { bg.Background(p.Backdrop).Transition(uikit.BackdropMotion) })
-			onClick(bg.Clicked() && onBack != nil, onBack)
-			newPanel := func() ui.Element {
-				panel := ui.Column(c.Key(key + "-panel")).Selectable().Width(w).Clip().ZIndex(2).Modal().Role(ui.RoleDialog).Label(title)
-				onClick(maxH > 0, func() { panel.MaxHeight(maxH) })
-				return panel
-			}
-			fill := func() {
-				if icon != nil {
-					ui.Row(c).Unselectable().Padding(9, 13).Gap(7).AlignItems(ui.Center).Background(p.Card).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
-						ui.Icon(c, icon).Size(14, 14).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, title).FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-						onClick(onBack != nil && uikit.RenderIconButton(c, p, key+"-close", uikit.IconClose, i18n.T("t_modals_action_close"), false), onBack)
-					})
-				}
-				body()
-			}
-			if mode >= 2 {
-				panel := newPanel()
-				panel.Absolute().Top(effectiveTopBarHeight(c.TitleBar()) + pick(mode == 3, float32(8), float32(6))).End(pick(mode == 3, float32(10), float32(14))).Transition(pick(mode == 3, a.drawerTransition(), uikit.ModalMotion))
-				onClick(mode == 3, func() { panel.Bottom(10) })
-				uikit.StyleFloatingPanel(panel, p, pick(mode == 3, float32(14), float32(12)), true).Children(fill)
-				return
-			}
-			wrap := ui.Column(c).Absolute().Left(0).Right(0).ZIndex(2).PassThrough()
-			pick(mode == 1, func() { wrap.Top(54).AlignItems(ui.Center) }, func() { wrap.Top(0).Bottom(0).Center() })()
-			wrap.Children(func() { uikit.StyleFloatingPanel(newPanel().Transition(uikit.ModalMotion), p, 13, false).Children(fill) })
+		wrapAttrs := []style.Attr{style.Position(style.Absolute), style.Left(0), style.Right(0), style.ZIndex(z + 1), uikit.ModalMotion}
+		if mode == 1 { wrapAttrs = append(wrapAttrs, style.Top(54), style.Align(style.Center)) } else { wrapAttrs = append(wrapAttrs, style.Top(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center)) }
+		ui.Column().Style(wrapAttrs...).PassThrough(true).Children(func() {
+			uikit.StyleFloatingPanel(newPanel(), p, 13, false).Children(fill)
 		})
 	})
 }
-func renderModalFooter(c *ui.Context, p uikit.Palette, body func()) {
-	ui.Row(c).Padding(10, 16).Gap(8).AlignItems(ui.Center).Background(p.Card).BorderWidth(1, 0, 0, 0).BorderColor(p.Divider).Wrap().Children(body)
+func renderModalFooter(p uikit.Palette, body func()) {
+	ui.Row().Style(style.Padding(10, 16), style.Gap(8), style.Align(style.Center), style.Background(p.Card), style.BorderColor(p.Divider), style.Wrap(true), style.BorderWidth(1, 0, 0, 0)).Children(body)
 }
-func renderRowBtn(c *ui.Context, p uikit.Palette, key, title, sub, badge string, icon *ui.SVG, selected, card bool) bool {
-	row := ui.ButtonBase(c.Key(key)).FillWidth().Padding(8, 10).Radius(8).Justify(ui.Start).AlignItems(ui.Center).Gap(8).Cursor(ui.CursorPointer).Label(title)
-	if selected {
-		row.Background(p.AccentSoft).Border(1, p.AccentBorder)
-	} else if card || row.Hovered() {
-		row.Background(pick(card, pick(row.Hovered(), p.CardHover, p.Card), p.SurfaceSub)).Border(1, p.Border)
-	}
+func renderRowBtn(p uikit.Palette, key, title, sub, badge string, icon *ui.SVG, selected, card bool, onTap func()) ui.Element {
+	attrs := []style.Attr{style.Width(style.Fill), style.Padding(8, 10), style.Radius(8), style.Justify(style.Start), style.Align(style.Center), style.Gap(8), style.Cursor(style.CursorPointer)}
+	if selected { attrs = append(attrs, style.Background(p.AccentSoft), style.BorderWidth(1), style.BorderColor(p.AccentBorder)) } else if card { attrs = append(attrs, style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Border), style.Hover(style.Background(p.CardHover))) } else { attrs = append(attrs, style.BorderWidth(1), style.BorderColor(style.Transparent), style.Hover(style.Background(p.SurfaceSub), style.BorderColor(p.Border))) }
+	row := ui.ButtonBase().Key(key).Style(attrs...).Label(title)
 	fg := pick(selected, p.Accent, p.Text)
 	row.Children(func() {
-		onClick(icon != nil, func() { ui.Icon(c, icon).Size(14, 14).TextColor(fg).Shrink(0) })
-		ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-			ui.Text(c, title).FontSize(p.FS(12.5)).FontWeight(p.FW(600)).TextColor(fg).SingleLine()
-			onClick(sub != "", func() { ui.Text(c, sub).FontSize(p.FS(10.5)).TextColor(p.TextMuted).MaxLines(2) })
+		if icon != nil { ui.Icon(icon).Style(uikit.SizeAttr(14, 14), style.TextColor(fg), style.NoShrink(true)) }
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
+			ui.Text(title).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(fg), style.SingleLine(true))
+			if sub != "" { ui.Text(sub).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted), style.MaxLines(2)) }
 		})
-		onClick(badge != "", func() { uikit.RenderBadge(c, p, p.SurfaceSub, p.TextSecondary, badge) })
+		if badge != "" { uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, badge) }
 	})
-	return row.Clicked()
+	if onTap != nil { row.OnClick(uikit.Action(onTap)) }
+	return row
 }
 
-func (a *App) renderToastViewport(c *ui.Context, p uikit.Palette) {
-	ui.ToastViewportBase(c, func(vp ui.Element, toasts []ui.Toast) {
-		vp.Padding(12, 16, 36, 16).AlignItems(ui.End).Gap(8)
-		for _, t := range toasts {
-			tb := ui.ToastBase(c, t)
-			col := pick(t.Type == "success", p.Success, pick(t.Type == "warning", p.Warning, pick(t.Type == "error", p.Danger, p.Accent)))
-			ico := pick(t.Type == "success", uikit.IconCheck, pick(t.Type == "warning" || t.Type == "error", uikit.IconAlert, pick(t.Type == "bell", uikit.IconBell, uikit.IconSparkle)))
-			uikit.StyleFloatingPanel(tb.Root.Row().MaxWidth(370).Padding(9, 12).Gap(9).AlignItems(ui.Center), p, max(p.CardRadius, 8), false).Children(func() {
-				ui.Icon(c, ico).Size(14, 14).TextColor(col).Shrink(0)
-				ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-					ui.Text(c, t.Title).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine()
-					onClick(t.Description != "", func() { ui.Text(c, t.Description).FontSize(p.FS(11)).TextColor(p.TextSecondary).MaxLines(2) })
-				})
-				onClick(t.Action != "", func() {
-					tb.ActionButton().Height(24).Padding(0, 8).Radius(6).Center().Background(p.AccentSoft).Border(1, p.AccentBorder).Cursor(ui.CursorPointer).Label(t.Action).Shrink(0).Children(func() { ui.Text(c, t.Action).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.Accent).SingleLine() })
-				})
-				tb.CloseButton().Size(20, 20).Radius(5).Center().Cursor(ui.CursorPointer).Label(i18n.T("t_modals_toast_close_aria")).Children(func() { ui.Icon(c, uikit.IconClose).Size(11, 11).TextColor(p.TextMuted) })
+func (a *App) renderToastViewport(_ uikit.Palette) {
+	ui.ToastViewportBase(func(vp ui.Element) {
+		vp.Style(style.Position(style.Absolute), style.Bottom(36), style.InsetEnd(16), style.Align(style.End), style.Gap(8))
+	}, func(tb ui.ToastParts) {
+		t, p := tb.Toast, a.currentPalette(ui.Current())
+		col := pick(t.Type == "success", p.Success, pick(t.Type == "warning", p.Warning, pick(t.Type == "error", p.Danger, p.Accent)))
+		ico := pick(t.Type == "success", uikit.IconCheck, pick(t.Type == "warning" || t.Type == "error", uikit.IconAlert, pick(t.Type == "bell", uikit.IconBell, uikit.IconSparkle)))
+		uikit.StyleFloatingPanel(tb.Root.Style(style.MaxWidth(370), style.Padding(9, 12), uikit.ToastMotion), p, max(p.CardRadius, 8), false)
+		ui.Row().Style(style.Gap(9), style.Align(style.Center)).Children(func() {
+			ui.Icon(ico).Style(uikit.SizeAttr(14, 14), style.TextColor(col), style.NoShrink(true))
+			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
+				ui.Text(t.Title).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.SingleLine(true))
+				if t.Description != "" { ui.Text(t.Description).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary), style.MaxLines(2)) }
 			})
-		}
+			if t.Action != "" {
+				tb.ActionButton().Style(style.Height(24), style.Padding(0, 8), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Background(p.AccentSoft), style.BorderWidth(1), style.BorderColor(p.AccentBorder), style.Cursor(style.CursorPointer), style.NoShrink(true)).Label(t.Action).Children(func() {
+					ui.Text(t.Action).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Accent), style.SingleLine(true))
+				})
+			}
+			tb.CloseButton().Style(uikit.SizeAttr(20, 20), style.Radius(5), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).Label(i18n.T("t_modals_toast_close_aria")).Children(func() {
+				ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(11, 11), style.TextColor(p.TextMuted))
+			})
+		})
 	})
 }
 
-func (a *App) renderConfirmModal(c *ui.Context, p uikit.Palette) {
-	a.renderSheet(c, p, "confirm", 48, 0, a.modalWidth(c, 420, 32), 0, a.confirmModal.Title, nil, func() { a.confirmModal.Open = false }, func() {
-		ui.Column(c).Padding(16, 18).Gap(8).Children(func() {
-			ui.Text(c, a.confirmModal.Title).FontSize(p.FS(14.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-			ui.Text(c, a.confirmModal.Message).FontSize(p.FS(12.5)).TextColor(p.TextSecondary)
-			onClick(a.confirmModal.Details != "", func() {
-				ui.Scroll(c).Height(160).FillWidth().Children(func() {
-					ui.Text(c, a.confirmModal.Details).FontSize(p.FS(11)).Font(p.Mono()).Direction(ui.LeftToRight).TextColor(p.TextSecondary)
-				})
+func (a *App) renderConfirmModal(_ uikit.Palette) {
+	ui.DynamicOn(func() string { _ = uikit.UIRev().Get(); return fmt.Sprintf("%s|%s|%s|%v|%s", a.confirmModal.Title, a.confirmModal.Message, a.confirmModal.Details, a.confirmModal.Danger, a.paletteKey()) }, func(_ string) {
+		p := a.currentPalette(ui.Current())
+		a.renderSheet(p, "confirm", 48, 0, a.modalWidth(420, 32), 0, a.confirmModal.Title, nil, func() { a.finishConfirmation(false) }, func() {
+			ui.Column().Style(style.Padding(16, 18), style.Gap(8)).Children(func() {
+				ui.Text(a.confirmModal.Title).Style(style.FontSize(p.FS(14.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+				ui.Text(a.confirmModal.Message).Style(style.FontSize(p.FS(12.5)), style.TextColor(p.TextSecondary))
+				if a.confirmModal.Details != "" {
+					ui.ScrollView().Style(style.Height(160), style.Width(style.Fill)).Children(func() {
+						ui.Text(a.confirmModal.Details).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
+					})
+				}
 			})
-		})
-		renderModalFooter(c, p, func() {
-			ui.Spacer(c)
-			onClick(uikit.RenderPillButton(c, p, "cfm-cancel", nil, i18n.T("t_modals_action_cancel"), false), func() { a.confirmModal.Open = false })
-			onClick(pick(a.confirmModal.Danger, uikit.RenderDangerAction, uikit.RenderPrimaryAction)(c, p, "cfm-ok", uikit.IconCheck, firstNonEmpty(a.confirmModal.ConfirmLabel, i18n.T("t_modals_action_confirm"))), func() { fn := a.confirmModal.OnConfirm; a.confirmModal.Open = false; onClick(fn != nil, fn) })
+			renderModalFooter(p, func() {
+				ui.Spacer()
+				uikit.RenderPillButton(p, "cfm-cancel", nil, i18n.T("t_modals_action_cancel"), false, func() { a.finishConfirmation(false) })
+				lbl := firstNonEmpty(a.confirmModal.ConfirmLabel, i18n.T("t_modals_action_confirm"))
+				if a.confirmModal.Danger { uikit.RenderDangerAction(p, "cfm-ok", uikit.IconCheck, lbl, func() { a.finishConfirmation(true) }) } else { uikit.RenderPrimaryAction(p, "cfm-ok", uikit.IconCheck, lbl, func() { a.finishConfirmation(true) }) }
+			})
 		})
 	})
 }
@@ -317,49 +288,36 @@ func (a *App) renderConfirmModal(c *ui.Context, p uikit.Palette) {
 func (a *App) handlePossibleFileLockError(err error, fallbackPath, op string, retryFn func() error) {
 	if lockErr, ok := filelock.AsFileLockError(err); ok {
 		a.fileLockModal = fileLockModalState{Open: true, Path: firstNonEmpty(lockErr.Path, fallbackPath), Operation: firstNonEmpty(lockErr.Operation, op), Lockers: lockErr.Lockers, StatusMsg: i18n.FormatError(lockErr), RetryLabel: i18n.T("t_common_filelock_kill_and_retry"), RetryAction: retryFn}
+		uikit.BumpUI()
 	} else if err != nil {
 		a.pushToast(i18n.Tf("t_common_op_failed", i18n.Args{"op": op}), i18n.FormatError(err), "error")
 	}
 }
-func (a *App) InspectAndShowFileLocks(targetPath string) {
-	a.runFileLock(targetPath, "t_common_filelock_inspecting", nil, false)
-}
+func (a *App) InspectAndShowFileLocks(targetPath string) { a.runFileLock(targetPath, "t_common_filelock_inspecting", nil, false) }
 func (a *App) runFileLock(path, statusKey string, kill []filelock.LockerProcess, retry bool) {
-	if strings.TrimSpace(path) == "" {
-		return
-	}
+	if strings.TrimSpace(path) == "" { return }
 	retryFn := a.fileLockModal.RetryAction
 	a.fileLockModal.Open, a.fileLockModal.Path, a.fileLockModal.Busy, a.fileLockModal.StatusMsg = true, path, true, i18n.T(statusKey)
+	uikit.BumpUI()
 	go func() {
 		ended, failed := 0, []string(nil)
 		if len(kill) > 0 {
 			for _, r := range filelock.TerminateLockers(kill, true) {
-				if r.Success {
-					ended++
-				} else if r.Error != "" {
-					failed = append(failed, fmt.Sprintf("PID %d: %s", r.PID, r.Error))
-				}
+				if r.Success { ended++ } else if r.Error != "" { failed = append(failed, fmt.Sprintf("PID %d: %s", r.PID, r.Error)) }
 			}
 			time.Sleep(250 * time.Millisecond)
 		}
 		rem, err := filelock.InspectFileLocks(path)
 		var rErr error
-		if len(kill) > 0 && retry && retryFn != nil && len(rem) == 0 {
-			rErr = retryFn()
-		}
+		if len(kill) > 0 && retry && retryFn != nil && len(rem) == 0 { rErr = retryFn() }
 		a.UpdateUI(func() {
 			a.fileLockModal.Busy, a.fileLockModal.Lockers = false, rem
 			switch {
-			case len(kill) == 0 && err != nil:
-				a.fileLockModal.StatusMsg = i18n.Tf("t_common_filelock_inspect_err", i18n.Args{"err": i18n.FormatError(err)})
-			case len(kill) == 0:
-				a.fileLockModal.StatusMsg = pick(len(rem) == 0, i18n.T("t_common_filelock_none_found"), i18n.Tf("t_common_filelock_found_count", i18n.Args{"count": len(rem)}))
-			case rErr != nil:
-				a.fileLockModal.StatusMsg = i18n.Tf("t_common_filelock_retry_failed", i18n.Args{"err": i18n.FormatError(rErr)})
-			case len(failed) > 0:
-				a.fileLockModal.StatusMsg = i18n.Tf("t_common_filelock_partial_failed", i18n.Args{"ended": ended, "errors": strings.Join(failed, "; ")})
-			case len(rem) > 0:
-				a.fileLockModal.StatusMsg = i18n.Tf("t_common_filelock_remaining_status", i18n.Args{"ended": ended, "remaining": len(rem)})
+			case len(kill) == 0 && err != nil: a.fileLockModal.StatusMsg = i18n.Tf("t_common_filelock_inspect_err", i18n.Args{"err": i18n.FormatError(err)})
+			case len(kill) == 0: a.fileLockModal.StatusMsg = pick(len(rem) == 0, i18n.T("t_common_filelock_none_found"), i18n.Tf("t_common_filelock_found_count", i18n.Args{"count": len(rem)}))
+			case rErr != nil: a.fileLockModal.StatusMsg = i18n.Tf("t_common_filelock_retry_failed", i18n.Args{"err": i18n.FormatError(rErr)})
+			case len(failed) > 0: a.fileLockModal.StatusMsg = i18n.Tf("t_common_filelock_partial_failed", i18n.Args{"ended": ended, "errors": strings.Join(failed, "; ")})
+			case len(rem) > 0: a.fileLockModal.StatusMsg = i18n.Tf("t_common_filelock_remaining_status", i18n.Args{"ended": ended, "remaining": len(rem)})
 			default:
 				retried := retry && retryFn != nil
 				a.fileLockModal.Open, a.fileLockModal.StatusMsg = !retried, i18n.Tf("t_common_filelock_released_status", i18n.Args{"ended": ended})
@@ -368,206 +326,293 @@ func (a *App) runFileLock(path, statusKey string, kill []filelock.LockerProcess,
 		})
 	}()
 }
-func (a *App) renderFileLockModal(c *ui.Context, p uikit.Palette) {
-	closeFL := func() { a.fileLockModal.Open = a.fileLockModal.Busy }
-	a.renderSheet(c, p, "filelock", 46, 0, a.modalWidth(c, 540, 40), 520, i18n.Tf("t_modals_filelock_title", i18n.Args{"file": filepath.Base(a.fileLockModal.Path)}), uikit.IconAlert, closeFL, func() {
-		var killable []filelock.LockerProcess
-		ui.Column(c).Padding(12, 16).Gap(8).Grow(1).MinHeight(0).Children(func() {
-			ui.Text(c, a.fileLockModal.Path+"\n"+a.fileLockModal.StatusMsg).FontSize(p.FS(12)).TextColor(p.Text)
-			if len(a.fileLockModal.Lockers) == 0 && !a.fileLockModal.Busy {
-				ui.Text(c, i18n.T("t_modals_filelock_no_lockers")).FontSize(p.FS(12.5)).FontWeight(p.FW(600)).TextColor(p.Success)
-			} else if len(a.fileLockModal.Lockers) > 0 {
-				ui.Scroll(c).MaxHeight(220).Children(func() {
-					for _, proc := range a.fileLockModal.Lockers {
-						canKill := !proc.Critical && !proc.IsSelf
-						if canKill {
-							killable = append(killable, proc)
+func (a *App) renderFileLockModal(_ uikit.Palette) {
+	ui.DynamicOn(func() string { _ = uikit.UIRev().Get(); return fmt.Sprintf("%s|%v|%d|%s|%s", a.fileLockModal.Path, a.fileLockModal.Busy, len(a.fileLockModal.Lockers), a.fileLockModal.StatusMsg, a.paletteKey()) }, func(_ string) {
+		p := a.currentPalette(ui.Current())
+		closeFL := func() { a.fileLockModal.Open = a.fileLockModal.Busy }
+		a.renderSheet(p, "filelock", 46, 0, a.modalWidth(540, 40), 520, i18n.Tf("t_modals_filelock_title", i18n.Args{"file": filepath.Base(a.fileLockModal.Path)}), uikit.IconAlert, closeFL, func() {
+			var killable []filelock.LockerProcess
+			ui.Column().Style(style.Padding(12, 16), style.Gap(8), style.Grow(1), style.MinHeight(0)).Children(func() {
+				ui.Text(a.fileLockModal.Path+"\n"+a.fileLockModal.StatusMsg).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text))
+				if len(a.fileLockModal.Lockers) == 0 && !a.fileLockModal.Busy {
+					ui.Text(i18n.T("t_modals_filelock_no_lockers")).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Success))
+				} else if len(a.fileLockModal.Lockers) > 0 {
+					ui.ScrollView().Style(style.MaxHeight(220)).Children(func() {
+						for _, proc := range a.fileLockModal.Lockers {
+							pr := proc
+							canKill := !pr.Critical && !pr.IsSelf
+							if canKill { killable = append(killable, pr) }
+							renderRowBtn(p, fmt.Sprintf("flp-%d", pr.PID), pr.DisplayLabel(), "", pick(canKill, i18n.T("t_modals_filelock_kill_process"), ""), uikit.IconStop, false, true, func() {
+								if canKill { a.runFileLock(a.fileLockModal.Path, "t_common_filelock_terminating", []filelock.LockerProcess{pr}, false) }
+							})
 						}
-						onClick(renderRowBtn(c, p, fmt.Sprintf("flp-%d", proc.PID), proc.DisplayLabel(), "", pick(canKill, i18n.T("t_modals_filelock_kill_process"), ""), uikit.IconStop, false, true) && canKill, func() {
-							a.runFileLock(a.fileLockModal.Path, "t_common_filelock_terminating", []filelock.LockerProcess{proc}, false)
+					})
+				}
+			})
+			renderModalFooter(p, func() {
+				uikit.RenderPillButton(p, "fl-recheck", uikit.IconRefresh, i18n.T("t_modals_filelock_recheck"), false, func() { a.InspectAndShowFileLocks(a.fileLockModal.Path) })
+				ui.Spacer()
+				uikit.RenderPillButton(p, "fl-dismiss", nil, i18n.T("t_modals_action_close"), false, closeFL)
+				if len(killable) > 0 && !a.fileLockModal.Busy {
+					killCopy := append([]filelock.LockerProcess(nil), killable...)
+					uikit.RenderDangerAction(p, "fl-kill-all", uikit.IconBolt, firstNonEmpty(a.fileLockModal.RetryLabel, i18n.T("t_modals_filelock_kill_all")), func() { a.runFileLock(a.fileLockModal.Path, "t_common_filelock_terminating", killCopy, a.fileLockModal.RetryAction != nil) })
+				}
+			})
+		})
+	})
+}
+
+func (a *App) renderQuitSaveModal(_ uikit.Palette) {
+	ui.DynamicOn(func() string { _ = uikit.UIRev().Get(); return fmt.Sprintf("%v|%d|%s|%s", a.quitModal.Busy, len(a.quitModal.Blockers), a.quitModal.Error, a.paletteKey()) }, func(_ string) {
+		p := a.currentPalette(ui.Current())
+		a.renderSheet(p, "quit-save", 50, 0, a.modalWidth(540, 56), 0, i18n.T("t_config_exit_title"), nil, nil, func() {
+			ui.Column().Style(style.Padding(20), style.Gap(10)).Children(func() {
+				ui.Text(i18n.T("t_config_exit_title")).Style(style.FontSize(p.FS(16)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+				ui.Text(i18n.T(pick(a.quitModal.Busy, "t_config_exit_busy", "t_config_exit_message"))).Style(style.FontSize(p.FS(13)), style.TextColor(pick(a.quitModal.Busy, p.TextSecondary, p.Text)))
+				if !a.quitModal.Busy {
+					var lines []string
+					if a.quitModal.Error != "" { lines = append(lines, a.quitModal.Error) }
+					for _, b := range a.quitModal.Blockers {
+						if b.Reason != "" { lines = append(lines, fmt.Sprintf("• [%s] %s", b.ModuleID, b.Reason)) }
+					}
+					if len(lines) > 0 { ui.Text(strings.Join(lines, "\n")).Style(style.FontSize(p.FS(12)), style.TextColor(pick(a.quitModal.Error != "", p.Danger, p.Warning))) }
+				}
+			})
+			if !a.quitModal.Busy {
+				renderModalFooter(p, func() {
+					if !host.HasWaitOnlyBlocker(a.quitModal.Blockers) {
+						uikit.RenderPrimaryAction(p, "q-retry", uikit.IconRefresh, i18n.T("t_config_exit_retry"), func() {
+							for _, b := range a.quitModal.Blockers {
+								if b.RetrySave != nil { if err := b.RetrySave(); err != nil { a.quitModal.Error = err.Error(); return } }
+							}
+							a.quitBlockersBypass = true
+							a.requestSavedQuit(true)
+						})
+						uikit.RenderPillButton(p, "q-export", uikit.IconDownload, i18n.T("t_config_exit_export"), false, a.exportUnsavedSettings)
+					}
+					uikit.RenderPillButton(p, "q-cancel", nil, i18n.T("t_config_exit_keep_open"), false, func() { a.quitModal.Open, a.quitBlockersBypass = false, false })
+					if !host.HasWaitOnlyBlocker(a.quitModal.Blockers) {
+						uikit.RenderDangerAction(p, "q-discard", uikit.IconClose, i18n.T("t_config_exit_discard"), func() {
+							a.quitModal.Open = false
+							a.Confirm(host.ConfirmSpec{Title: i18n.T("t_config_exit_discard_title"), Message: i18n.T("t_config_exit_discard_message"), ConfirmLabel: i18n.T("t_config_exit_discard"), Danger: true, OnConfirm: a.discardAndQuit})
 						})
 					}
 				})
 			}
 		})
-		renderModalFooter(c, p, func() {
-			onClick(uikit.RenderPillButton(c, p, "fl-recheck", uikit.IconRefresh, i18n.T("t_modals_filelock_recheck"), false), func() { a.InspectAndShowFileLocks(a.fileLockModal.Path) })
-			ui.Spacer(c)
-			onClick(uikit.RenderPillButton(c, p, "fl-dismiss", nil, i18n.T("t_modals_action_close"), false), closeFL)
-			onClick(len(killable) > 0 && !a.fileLockModal.Busy && uikit.RenderDangerAction(c, p, "fl-kill-all", uikit.IconBolt, firstNonEmpty(a.fileLockModal.RetryLabel, i18n.T("t_modals_filelock_kill_all"))), func() {
-				a.runFileLock(a.fileLockModal.Path, "t_common_filelock_terminating", killable, a.fileLockModal.RetryAction != nil)
-			})
-		})
-	})
-}
-
-func (a *App) renderQuitSaveModal(c *ui.Context, p uikit.Palette) {
-	a.renderSheet(c, p, "quit-save", 50, 0, a.modalWidth(c, 540, 56), 0, i18n.T("t_config_exit_title"), nil, nil, func() {
-		ui.Column(c).Padding(20).Gap(10).Children(func() {
-			ui.Text(c, i18n.T("t_config_exit_title")).FontSize(p.FS(16)).FontWeight(p.FW(700)).TextColor(p.Text)
-			ui.Text(c, i18n.T(pick(a.quitModal.Busy, "t_config_exit_busy", "t_config_exit_message"))).FontSize(p.FS(13)).TextColor(pick(a.quitModal.Busy, p.TextSecondary, p.Text))
-			if !a.quitModal.Busy {
-				var lines []string
-				onClick(a.quitModal.Error != "", func() { lines = append(lines, a.quitModal.Error) })
-				for _, b := range a.quitModal.Blockers {
-					onClick(b.Reason != "", func() { lines = append(lines, fmt.Sprintf("• [%s] %s", b.ModuleID, b.Reason)) })
-				}
-				onClick(len(lines) > 0, func() {
-					ui.Text(c, strings.Join(lines, "\n")).FontSize(p.FS(12)).TextColor(pick(a.quitModal.Error != "", p.Danger, p.Warning))
-				})
-			}
-		})
-		if !a.quitModal.Busy {
-			renderModalFooter(c, p, func() {
-				onClick(uikit.RenderPrimaryAction(c, p, "q-retry", uikit.IconRefresh, i18n.T("t_config_exit_retry")), func() {
-					for _, b := range a.quitModal.Blockers {
-						if b.RetrySave != nil {
-							if err := b.RetrySave(); err != nil {
-								a.quitModal.Error = err.Error()
-								return
-							}
-						}
-					}
-					a.quitBlockersBypass = true
-					a.requestSavedQuit(true)
-				})
-				onClick(uikit.RenderPillButton(c, p, "q-export", uikit.IconDownload, i18n.T("t_config_exit_export"), false), a.exportUnsavedSettings)
-				onClick(uikit.RenderPillButton(c, p, "q-cancel", nil, i18n.T("t_config_exit_keep_open"), false), func() { a.quitModal.Open, a.quitBlockersBypass = false, false })
-				onClick(uikit.RenderDangerAction(c, p, "q-discard", uikit.IconClose, i18n.T("t_config_exit_discard")), func() {
-					a.quitModal.Open = false
-					a.Confirm(host.ConfirmSpec{Title: i18n.T("t_config_exit_discard_title"), Message: i18n.T("t_config_exit_discard_message"), ConfirmLabel: i18n.T("t_config_exit_discard"), Danger: true, OnConfirm: a.discardAndQuit})
-				})
-			})
-		}
 	})
 }
 
 func (a *App) CollectCommandPaletteItems() []host.CommandAction {
 	ws := a.isWorkspaceMode()
-	items := []host.CommandAction{{ID: pick(ws, "mod:console", "mod:workspace"), Category: "module", Title: i18n.T(pick(ws, "t_palette_mod_switch_console", "t_palette_mod_switch_workspace")), Badge: i18n.T(pick(ws, "t_palette_cat_module", "t_palette_cat_workspace")), Keywords: "workspace console editor", Icon: pick(ws, uikit.IconAgents, uikit.IconCode), Priority: 98, Execute: func(*ui.Context) { a.SetSidebarMode(pick(ws, "console", "workspace")) }}}
+	items := []host.CommandAction{{ID: pick(ws, "mod:console", "mod:workspace"), Category: "module", Title: i18n.T(pick(ws, "t_palette_mod_switch_console", "t_palette_mod_switch_workspace")), Badge: i18n.T(pick(ws, "t_palette_cat_module", "t_palette_cat_workspace")), Keywords: "workspace console editor", Icon: pick(ws, uikit.IconAgents, uikit.IconCode), Priority: 98, Execute: func() { a.SetSidebarMode(pick(ws, "console", "workspace")) }}}
 	for idx, f := range a.registry.All() {
 		if m := f.Meta(); !m.Hidden {
 			id := m.ID
-			items = append(items, host.CommandAction{ID: "mod:" + string(id), Category: "module", Title: m.DisplayLabel(), Subtitle: m.DisplayDescription(), Badge: firstNonEmpty(m.ShortcutHint, i18n.T("t_palette_cat_module")), Keywords: string(id) + " " + string(m.Group), Icon: m.Icon, Priority: 92 - idx, Execute: func(*ui.Context) { a.SetActiveModule(id) }})
+			items = append(items, host.CommandAction{ID: "mod:" + string(id), Category: "module", Title: m.DisplayLabel(), Subtitle: m.DisplayDescription(), Badge: firstNonEmpty(m.ShortcutHint, i18n.T("t_palette_cat_module")), Keywords: string(id) + " " + string(m.Group), Icon: m.Icon, Priority: 92 - idx, Execute: func() { a.SetActiveModule(id) }})
 		}
 	}
 	return append(append(items, a.registry.CollectCommands()...),
-		host.CommandAction{ID: "act:refresh", Category: "action", Title: i18n.T("t_palette_act_refresh_all"), Badge: "Ctrl+R", Keywords: "refresh scan", Icon: uikit.IconRefresh, Priority: 65, Execute: func(*ui.Context) { a.RefreshAll() }},
-		host.CommandAction{ID: "act:appearance", Category: "action", Title: i18n.T("t_palette_act_cycle_appearance"), Badge: "Ctrl+Shift+D", Keywords: "theme light dark", Icon: uikit.IconThemeAuto, Priority: 62, Execute: func(*ui.Context) { a.CycleAppearance() }},
-		host.CommandAction{ID: "act:notify", Category: "action", Title: i18n.T("t_palette_act_notifications"), Keywords: "alerts notifications", Icon: uikit.IconBell, Priority: 60, Execute: func(*ui.Context) { a.ToggleNotificationCenter() }},
-		host.CommandAction{ID: "act:keys", Category: "action", Title: i18n.T("t_palette_act_shortcuts"), Badge: "?", Keywords: "keys shortcuts", Icon: uikit.IconSliders, Priority: 58, Execute: func(*ui.Context) { a.OpenShortcutsModal() }},
+		host.CommandAction{ID: "act:refresh", Category: "action", Title: i18n.T("t_palette_act_refresh_all"), Badge: "Ctrl+R", Keywords: "refresh scan", Icon: uikit.IconRefresh, Priority: 65, Execute: func() { a.RefreshAll() }},
+		host.CommandAction{ID: "act:appearance", Category: "action", Title: i18n.T("t_palette_act_cycle_appearance"), Badge: "Ctrl+Shift+D", Keywords: "theme light dark", Icon: uikit.IconThemeAuto, Priority: 62, Execute: func() { a.CycleAppearance() }},
+		host.CommandAction{ID: "act:notify", Category: "action", Title: i18n.T("t_palette_act_notifications"), Keywords: "alerts notifications", Icon: uikit.IconBell, Priority: 60, Execute: func() { a.ToggleNotificationCenter() }},
+		host.CommandAction{ID: "act:keys", Category: "action", Title: i18n.T("t_palette_act_shortcuts"), Badge: "?", Keywords: "keys shortcuts", Icon: uikit.IconSliders, Priority: 58, Execute: func() { a.OpenShortcutsModal() }},
+		host.CommandAction{ID: "act:always_on_top", Category: "action", Title: i18n.T("t_shell_cmd_always_on_top"), LanguageNeutralName: "Toggle Window Always on Top", Keywords: "pin top window float always on top", Icon: uikit.IconPin, Priority: 56, Execute: func() { a.SetAlwaysOnTop(!a.IsAlwaysOnTop()) }},
+		host.CommandAction{ID: "act:fullscreen", Category: "action", Title: i18n.T("t_shell_cmd_fullscreen"), LanguageNeutralName: "Toggle Window Fullscreen", Badge: "F11", Keywords: "fullscreen maximize window", Icon: uikit.IconMaximize, Priority: 55, Execute: func() { a.ToggleFullScreen() }},
+		host.CommandAction{ID: "act:quake", Category: "action", Title: i18n.T("t_shell_cmd_quake"), LanguageNeutralName: "Toggle Quake Drop-Down Terminal", Badge: a.cfg.Terminal.QuakeShortcut, Keywords: "quake dropdown terminal shell", Icon: uikit.IconTerminal, Priority: 54, Execute: func() {
+			if td, ok := host.LookupService[host.TerminalCommandDispatchPort](a.services); ok { td.ToggleQuakeTerminal() }
+		}},
+		host.CommandAction{ID: "act:restore_closed", Category: "action", Title: i18n.T("t_shell_cmd_restore_closed"), LanguageNeutralName: "Restore Last Closed Terminal", Badge: "Ctrl+Shift+T", Keywords: "undo reopen restore closed terminal pane", Icon: uikit.IconHistory, Priority: 53, Execute: func() { a.Navigate(host.ModuleTerminal, "restore_closed") }},
 	)
 }
 func filterAndRankCommands(items []host.CommandAction, category, query string) []host.CommandAction {
 	return host.FilterAndRankCommands(items, category, query, 60)
 }
-func (a *App) renderCommandPaletteModal(c *ui.Context, p uikit.Palette) {
+func (a *App) resolvePaletteState() (isCLI bool, hits []host.CommandAction, rawCmd, sum string, valErr error, td host.TerminalCommandDispatchPort, hasTD bool) {
 	sh := &a.hubUI
-	hits := filterAndRankCommands(a.CollectCommandPaletteItems(), sh.PaletteCategory, sh.PaletteQuery)
-	if key := sh.PaletteCategory + "\x00" + sh.PaletteQuery; key != sh.paletteLastKey {
-		sh.paletteLastKey, sh.PaletteSelected = key, 0
+	trimmedQ := strings.TrimSpace(sh.PaletteQuery)
+	isCLI = strings.HasPrefix(trimmedQ, ">")
+	td, hasTD = host.LookupService[host.TerminalCommandDispatchPort](a.services)
+	if isCLI {
+		a.cancelPalettePreview()
+		rawCmd = strings.TrimSpace(strings.TrimPrefix(trimmedQ, ">"))
+		if rawCmd != "" && hasTD { sum, valErr = td.ValidateTerminalCommandLine(rawCmd) }
+		return
 	}
+	hits = sh.paletteCache.Resolve(a.EffectiveLocale(), a.isWorkspaceMode(), a.registry.Version(), sh.PaletteCategory, sh.PaletteQuery, 60, a.CollectCommandPaletteItems)
+	if key := sh.PaletteCategory + "\x00" + sh.PaletteQuery; key != sh.paletteLastKey { sh.paletteLastKey, sh.PaletteSelected = key, 0 }
 	sh.PaletteSelected = pick(len(hits) == 0, 0, min(sh.PaletteSelected, max(0, len(hits)-1)))
-	runHit := func(hit host.CommandAction) {
-		sh.PaletteOpen = false
-		onClick(hit.Execute != nil, func() { hit.Execute(c) })
+	return
+}
+func (a *App) executePaletteEnter() {
+	sh := &a.hubUI
+	isCLI, hits, rawCmd, _, valErr, td, hasTD := a.resolvePaletteState()
+	if isCLI {
+		if rawCmd == "" || !hasTD || valErr != nil { return }
+		a.closeCommandPalette(false)
+		if err := td.DispatchTerminalCommandLine(rawCmd); err != nil { a.pushToast(i18n.T("t_palette_title"), err.Error(), "error") }
+		return
 	}
-	a.renderSheet(c, p, "palette", 44, 1, a.modalWidth(c, 640, 56), 0, i18n.T("t_palette_title"), nil, func() { sh.PaletteOpen = false }, func() {
-		ui.Row(c).Unselectable().Padding(10, 14).Gap(8).AlignItems(ui.Center).Background(p.Card).Children(func() {
-			ui.Icon(c, uikit.IconSearch).Size(15, 15).TextColor(p.Accent).Shrink(0)
-			inp := ui.TextInputBase(c.Key("sh-pal-input"), &sh.PaletteQuery).Bind(&sh.PaletteInput).Grow(1).MinWidth(0).FontSize(p.FS(13.5)).TextColor(p.Text).Placeholder(i18n.T("t_palette_placeholder")).Label(i18n.T("t_palette_title"))
-			hitKey := func(k ui.Key) bool { return len(hits) > 0 && (inp.Shortcut(0, k) || c.Shortcut(0, k)) }
-			onClick(hitKey(ui.KeyDown), func() { sh.PaletteSelected = (sh.PaletteSelected + 1) % len(hits) })
-			onClick(hitKey(ui.KeyUp), func() { sh.PaletteSelected = (sh.PaletteSelected - 1 + len(hits)) % len(hits) })
-			onClick(hitKey(ui.KeyEnter), func() { runHit(hits[sh.PaletteSelected]) })
-			onClick(uikit.RenderIconButton(c, p, "sh-pal-close", uikit.IconClose, i18n.T("t_modals_action_close"), false), func() { sh.PaletteOpen = false })
-		})
-		ui.Row(c).Unselectable().Padding(6, 14).Gap(5).Wrap().AlignItems(ui.Center).Background(p.TopBar).BorderWidth(1, 0, 1, 0).BorderColor(p.Divider).Children(func() {
-			for _, cat := range [][2]string{{"all", "t_palette_cat_all"}, {"module", "t_palette_cat_module"}, {"agent", "t_palette_cat_agent"}, {"action", "t_palette_cat_action"}} {
-				onClick(uikit.RenderToggleChip(c, p, "sh-pal-cat-"+cat[0], i18n.T(cat[1]), sh.PaletteCategory == cat[0]), func() { sh.PaletteCategory, sh.PaletteSelected = cat[0], 0 })
-			}
-			ui.Spacer(c)
-			ui.Text(c, i18n.Tf("t_palette_result_count", i18n.Args{"count": len(hits)})).FontSize(p.FS(10.5)).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-		})
-		ui.Scroll(c).MaxHeight(360).Padding(6, 8).Children(func() {
-			onClick(len(hits) == 0, func() {
-				ui.Text(c, i18n.T("t_palette_empty_title")).Padding(20).FontSize(p.FS(12.5)).TextColor(p.TextMuted)
+	if len(hits) == 0 { return }
+	hit := hits[sh.PaletteSelected]
+	if sh.palettePreviewID != "" && sh.palettePreviewID != hit.ID { a.cancelPalettePreview() }
+	a.closeCommandPalette(false)
+	onClick(hit.Execute != nil, func() { hit.Execute() })
+}
+func (a *App) movePaletteSelection(delta int) {
+	sh := &a.hubUI
+	isCLI, hits, _, _, _, _, _ := a.resolvePaletteState()
+	if !isCLI && len(hits) > 0 { sh.PaletteSelected = (sh.PaletteSelected + delta + len(hits)) % len(hits); uikit.BumpUI() }
+}
+
+func (a *App) renderCommandPaletteModal(p uikit.Palette) {
+	sh := &a.hubUI
+	qSig := ui.NewSignal(sh.PaletteQuery)
+	sh.paletteQuerySig = qSig
+	ui.OnCleanup(func() {
+		if sh.paletteQuerySig == qSig { sh.paletteQuerySig = nil }
+		sh.PaletteInput = nil
+	})
+	a.renderSheet(p, "palette", 44, 1, a.modalWidth(640, 56), 0, i18n.T("t_palette_title"), nil, func() { a.closeCommandPalette(true) }, func() {
+		ui.Shortcut(0, ui.KeyEnter, uikit.Action(a.executePaletteEnter))
+		ui.Shortcut(0, ui.KeyDown, func() { a.movePaletteSelection(1) })
+		ui.Shortcut(0, ui.KeyUp, func() { a.movePaletteSelection(-1) })
+		ui.Row().Unselectable().Style(style.Padding(10, 14), style.Gap(8), style.Align(style.Center), style.Background(p.Card)).Children(func() {
+			ui.Icon(uikit.IconSearch).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent), style.NoShrink(true))
+			inp := ui.TextInputBase(qSig).Placeholder(i18n.T("t_palette_placeholder")).OnChange(func() { sh.PaletteQuery = qSig.Peek(); uikit.BumpUI() }).OnSubmit(uikit.Action(a.executePaletteEnter)).OnTextKey(func(k ui.TextKey) bool {
+				switch k.Key {
+				case ui.KeyDown: a.movePaletteSelection(1); return true
+				case ui.KeyUp: a.movePaletteSelection(-1); return true
+				case ui.KeyEnter: uikit.Action(a.executePaletteEnter)(); return true
+				case ui.KeyEscape: a.closeCommandPalette(true); return true
+				}
+				return false
 			})
-			for idx, hit := range hits {
-				onClick(renderRowBtn(c, p, fmt.Sprintf("sh-pal-%d-%s", idx, hit.ID), hit.Title, hit.Subtitle, hit.Badge, pick(hit.Icon != nil, hit.Icon, uikit.IconBolt), idx == sh.PaletteSelected, false), func() { sh.PaletteSelected = idx; runHit(hit) })
+			inp.Key("sh-pal-input").AutoFocus().Style(style.Grow(1), style.MinWidth(0), style.FontSize(p.FS(13.5)), style.TextColor(p.Text)).Label(i18n.T("t_palette_title"))
+			sh.PaletteInput = inp
+			uikit.RenderIconButton(p, "sh-pal-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() { a.closeCommandPalette(true) })
+		})
+		ui.DynamicOn(func() string { _ = uikit.UIRev().Get(); return fmt.Sprintf("%d|%s|%s|%d|%s", sh.PaletteOpenSeq, sh.PaletteQuery, sh.PaletteCategory, sh.PaletteSelected, a.paletteKey()) }, func(_ string) {
+			pal := a.currentPalette(ui.Current())
+			isCLI, hits, rawCmd, sum, valErr, td, hasTD := a.resolvePaletteState()
+			runHit := func(hit host.CommandAction) {
+				if sh.palettePreviewID != "" && sh.palettePreviewID != hit.ID { a.cancelPalettePreview() }
+				a.closeCommandPalette(false)
+				onClick(hit.Execute != nil, func() { hit.Execute() })
 			}
+			runCLI := func() {
+				if rawCmd == "" || !hasTD || valErr != nil { return }
+				a.closeCommandPalette(false)
+				if err := td.DispatchTerminalCommandLine(rawCmd); err != nil { a.pushToast(i18n.T("t_palette_title"), err.Error(), "error") }
+			}
+			if isCLI {
+				ui.Column().Style(style.Padding(10, 14), style.Gap(8), style.BorderColor(pal.Divider), style.BorderWidth(1, 0, 0, 0)).Children(func() {
+					if rawCmd == "" { ui.Text(i18n.T("t_shell_palette_cli_hint")).Style(style.FontSize(pal.FS(12)), style.TextColor(pal.TextMuted)) } else if valErr != nil {
+						ui.Row().Key("sh-pal-cli-err").Style(style.Width(style.Fill), style.Padding(10, 12), style.Radius(8), style.Gap(8), style.Align(style.Center), style.Background(pal.DangerSoft), style.BorderWidth(1), style.BorderColor(pal.Danger.Alpha(0.4))).Children(func() {
+							ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(14, 14), style.TextColor(pal.Danger), style.NoShrink(true))
+							ui.Text(i18n.Tf("t_shell_palette_cli_err", i18n.Args{"err": valErr.Error()})).Style(style.FontSize(pal.FS(12)), style.TextColor(pal.Danger), style.Grow(1))
+						})
+					} else { renderRowBtn(pal, "sh-pal-cli-run", i18n.Tf("t_shell_palette_cli_preview", i18n.Args{"summary": firstNonEmpty(sum, rawCmd)}), i18n.T("t_shell_palette_cli_exec"), "Enter", uikit.IconTerminal, true, true, runCLI) }
+				})
+				return
+			}
+			if sh.PaletteOpen {
+				if len(hits) == 0 { a.cancelPalettePreview() } else if sel := hits[sh.PaletteSelected]; sel.ID != sh.palettePreviewID {
+					a.cancelPalettePreview()
+					if sel.OnPreview != nil { sel.OnPreview(); sh.palettePreviewCancel, sh.palettePreviewID = sel.OnCancelPreview, sel.ID }
+				}
+			}
+			ui.Row().Unselectable().Style(style.Padding(6, 14), style.Gap(5), style.Wrap(true), style.Align(style.Center), style.Background(pal.TopBar), style.BorderColor(pal.Divider), style.BorderWidth(1, 0, 1, 0)).Children(func() {
+				for _, cat := range [][2]string{{"all", "t_palette_cat_all"}, {"module", "t_palette_cat_module"}, {"agent", "t_palette_cat_agent"}, {"action", "t_palette_cat_action"}} {
+					catID := cat[0]
+					uikit.RenderToggleChip(pal, "sh-pal-cat-"+catID, i18n.T(cat[1]), sh.PaletteCategory == catID, func() { sh.PaletteCategory, sh.PaletteSelected = catID, 0 })
+				}
+				ui.Spacer()
+				ui.Text(i18n.Tf("t_palette_result_count", i18n.Args{"count": len(hits)})).Style(style.FontSize(pal.FS(10.5)), style.FontFeatures("tnum"), style.TextColor(pal.TextMuted), style.SingleLine(true))
+			})
+			ui.ScrollView().Style(style.MaxHeight(360), style.Padding(6, 8)).Children(func() {
+				if len(hits) == 0 { ui.Text(i18n.T("t_palette_empty_title")).Style(style.Padding(20), style.FontSize(pal.FS(12.5)), style.TextColor(pal.TextMuted)) }
+				for idx, hit := range hits {
+					hIdx, h := idx, hit
+					renderRowBtn(pal, fmt.Sprintf("sh-pal-%d-%s", hIdx, h.ID), h.Title, h.Subtitle, h.Badge, pick(h.Icon != nil, h.Icon, uikit.IconBolt), hIdx == sh.PaletteSelected, false, func() { sh.PaletteSelected = hIdx; runHit(h) })
+				}
+			})
+			ui.Row().Unselectable().Style(style.Padding(6, 14), style.Background(pal.TopBar), style.BorderColor(pal.Divider), style.BorderWidth(1, 0, 0, 0)).Children(func() {
+				ui.Text(i18n.T("t_shell_palette_cli_hint")).Style(style.FontSize(pal.FS(10.5)), style.TextColor(pal.TextMuted), style.SingleLine(true))
+			})
 		})
 	})
 }
 
-func (a *App) renderShortcutsModal(c *ui.Context, p uikit.Palette) {
-	a.renderSheet(c, p, "shortcuts", 42, 0, a.modalWidth(c, 520, 48), 500, i18n.T("t_shortcuts_title"), uikit.IconSliders, func() { a.hubUI.ShortcutsOpen = false }, func() {
-		ui.Column(c).Padding(12, 16).Gap(7).Children(func() {
+func (a *App) renderShortcutsModal(p uikit.Palette) {
+	a.renderSheet(p, "shortcuts", 42, 0, a.modalWidth(520, 48), 500, i18n.T("t_shortcuts_title"), uikit.IconSliders, func() { a.hubUI.ShortcutsOpen = false }, func() {
+		ui.Column().Style(style.Padding(12, 16), style.Gap(7)).Children(func() {
 			for i, it := range [][2]string{{"Ctrl+K", "t_shortcuts_item_palette"}, {"Ctrl+/ · ?", "t_shortcuts_item_cheatsheet"}, {"Ctrl+F · /", "t_shortcuts_item_search"}, {"Ctrl+,", "t_shortcuts_item_settings"}, {"Ctrl+Shift+D", "t_shortcuts_item_appearance"}, {"Ctrl+R", "t_shortcuts_item_refresh"}, {"Ctrl++ / - / 0", "t_shortcuts_item_zoom"}, {"Esc", "t_shortcuts_item_escape"}} {
-				ui.Row(c.Key(fmt.Sprintf("sh-ki-%d", i))).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Text(c, i18n.T(it[1])).FontSize(p.FS(12)).TextColor(p.TextSecondary).Grow(1)
-					uikit.RenderBadge(c, p, p.SurfaceSub, p.TextSecondary, it[0])
+				ui.Row().Key(fmt.Sprintf("sh-ki-%d", i)).Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+					ui.Text(i18n.T(it[1])).Style(style.FontSize(p.FS(12)), style.TextColor(p.TextSecondary), style.Grow(1))
+					uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, it[0])
 				})
 			}
 		})
 	})
 }
-func (a *App) renderLanguagePopover(c *ui.Context, p uikit.Palette) {
+func (a *App) renderLanguagePopover(p uikit.Palette) {
 	setLang := func(tag string) { a.SetLanguage(tag); a.hubUI.LangPopoverOpen = false }
-	a.renderSheet(c, p, "lang", 40, 2, 240, 420, i18n.T("t_settings_lang_title"), uikit.IconGlobe, func() { a.hubUI.LangPopoverOpen = false }, func() {
-		ui.Scroll(c).Grow(1).MinHeight(0).Padding(6, 8).Children(func() {
+	a.renderSheet(p, "lang", 40, 2, 240, 420, i18n.T("t_settings_lang_title"), uikit.IconGlobe, func() { a.hubUI.LangPopoverOpen = false }, func() {
+		ui.ScrollView().Style(style.Grow(1), style.MinHeight(0), style.Padding(6, 8)).Children(func() {
 			isAuto, active := a.cfg.NormalizedLanguage() == "auto", a.EffectiveLocale()
-			onClick(uikit.RenderPillButton(c, p, "lang-auto", uikit.IconGlobe, i18n.T("t_settings_lang_follow_system"), isAuto), func() { setLang("auto") })
+			uikit.RenderPillButton(p, "lang-auto", uikit.IconGlobe, i18n.T("t_settings_lang_follow_system"), isAuto, func() { setLang("auto") })
 			for _, loc := range i18n.SupportedLocales {
-				onClick(renderRowBtn(c, p, "lang-"+loc.Tag, loc.NativeName, "", loc.Tag, nil, !isAuto && active == loc.Tag, false), func() { setLang(loc.Tag) })
+				tag := loc.Tag
+				renderRowBtn(p, "lang-"+tag, loc.NativeName, "", tag, nil, !isAuto && active == tag, false, func() { setLang(tag) })
 			}
 		})
 	})
 }
-func (a *App) renderAwakePopover(c *ui.Context, p uikit.Palette) {
-	a.renderSheet(c, p, "awake", 39, 2, 330, 0, i18n.T("t_shell_awake_title"), uikit.IconBolt, func() { a.hubUI.AwakePopoverOpen = false }, func() {
-		mode, rem := a.cfg.NormalizedAwakeMode(), max(time.Until(a.hubUI.AwakeTimerUntil), 0)
-		reason := pick(a.hubUI.AwakeReasonKey == "timer", i18n.Tf("t_shell_awake_reason_timer", i18n.Args{"left": formatCountdown(rem)}), pick(a.hubUI.AwakeReasonKey != "", i18n.T("t_shell_awake_reason_"+a.hubUI.AwakeReasonKey), i18n.T(pick(mode == appcfg.AwakeModeOff, "t_shell_awake_reason_off", "t_shell_awake_reason_idle"))))
-		ui.Column(c).Padding(12, 14).Gap(10).Children(func() {
-			ui.Text(c, reason).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
-			onClick(a.hubUI.AwakeError != "", func() { ui.Text(c, a.hubUI.AwakeError).FontSize(p.FS(10.5)).TextColor(p.Danger) })
-			ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
-				for _, m := range [][2]string{{appcfg.AwakeModeOff, "t_shell_awake_mode_off"}, {appcfg.AwakeModeSmart, "t_shell_awake_mode_smart"}, {appcfg.AwakeModeAlways, "t_shell_awake_mode_always"}} {
-					onClick(uikit.RenderToggleChip(c, p, "sh-aw-"+m[0], i18n.T(m[1]), rem == 0 && mode == m[0]), func() { a.SetAwakeMode(m[0]) })
-				}
-				for i, d := range []time.Duration{30 * time.Minute, time.Hour, 2 * time.Hour} {
-					onClick(uikit.RenderPillButton(c, p, fmt.Sprintf("sh-aw-t%d", i), uikit.IconHistory, i18n.T([]string{"t_shell_awake_timer_30m", "t_shell_awake_timer_1h", "t_shell_awake_timer_2h"}[i]), false), func() { a.StartAwakeTimer(d) })
-				}
-				onClick(rem > 0 && uikit.RenderPillButton(c, p, "sh-aw-cancel", uikit.IconClose, i18n.T("t_shell_awake_timer_cancel"), true), func() { a.StartAwakeTimer(0) })
-			})
-		})
-	})
-}
-func (a *App) renderNotificationDrawer(c *ui.Context, p uikit.Palette) {
-	sh := &a.hubUI
-	a.renderSheet(c, p, "sh-notify", 38, 3, a.modalWidth(c, 400, 20), 0, i18n.T("t_shell_notify_title"), uikit.IconBell, func() { sh.NotifyOpen = false }, func() {
-		if len(sh.Notifications) > 0 {
-			ui.Row(c).Unselectable().Padding(6, 12).Gap(6).Background(p.TopBar).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
-				onClick(sh.UnreadCount > 0 && uikit.RenderPillButton(c, p, "sh-ntf-read", uikit.IconCheck, i18n.T("t_shell_notify_mark_all_read"), false), func() {
-					for i := range sh.Notifications {
-						sh.Notifications[i].Read = true
+func (a *App) renderAwakePopover(_ uikit.Palette) {
+	ui.DynamicOn(func() string { _ = uikit.UIRev().Get(); return fmt.Sprintf("%s|%s|%s|%d|%s", a.cfg.NormalizedAwakeMode(), a.hubUI.AwakeReasonKey, a.hubUI.AwakeError, int(max(time.Until(a.hubUI.AwakeTimerUntil), 0)/time.Second), a.paletteKey()) }, func(_ string) {
+		p := a.currentPalette(ui.Current())
+		a.renderSheet(p, "awake", 39, 2, 330, 0, i18n.T("t_shell_awake_title"), uikit.IconBolt, func() { a.hubUI.AwakePopoverOpen = false }, func() {
+			mode, rem := a.cfg.NormalizedAwakeMode(), max(time.Until(a.hubUI.AwakeTimerUntil), 0)
+			reason := pick(a.hubUI.AwakeReasonKey == "timer", i18n.Tf("t_shell_awake_reason_timer", i18n.Args{"left": formatCountdown(rem)}), pick(a.hubUI.AwakeReasonKey != "", i18n.T("t_shell_awake_reason_"+a.hubUI.AwakeReasonKey), i18n.T(pick(mode == appcfg.AwakeModeOff, "t_shell_awake_reason_off", "t_shell_awake_reason_idle"))))
+			ui.Column().Style(style.Padding(12, 14), style.Gap(10)).Children(func() {
+				ui.Text(reason).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary))
+				if a.hubUI.AwakeError != "" { ui.Text(a.hubUI.AwakeError).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.Danger)) }
+				ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Wrap(true)).Children(func() {
+					for _, m := range [][2]string{{appcfg.AwakeModeOff, "t_shell_awake_mode_off"}, {appcfg.AwakeModeSmart, "t_shell_awake_mode_smart"}, {appcfg.AwakeModeAlways, "t_shell_awake_mode_always"}} {
+						mv := m[0]
+						uikit.RenderToggleChip(p, "sh-aw-"+mv, i18n.T(m[1]), rem == 0 && mode == mv, func() { a.SetAwakeMode(mv) })
 					}
-					sh.UnreadCount = 0
+					for i, d := range []time.Duration{30 * time.Minute, time.Hour, 2 * time.Hour} {
+						dur := d
+						uikit.RenderPillButton(p, fmt.Sprintf("sh-aw-t%d", i), uikit.IconHistory, i18n.T([]string{"t_shell_awake_timer_30m", "t_shell_awake_timer_1h", "t_shell_awake_timer_2h"}[i]), false, func() { a.StartAwakeTimer(dur) })
+					}
+					if rem > 0 { uikit.RenderPillButton(p, "sh-aw-cancel", uikit.IconClose, i18n.T("t_shell_awake_timer_cancel"), true, func() { a.StartAwakeTimer(0) }) }
 				})
-				onClick(uikit.RenderPillButton(c, p, "sh-ntf-clr", uikit.IconTrash, i18n.T("t_shell_notify_clear"), false), func() { sh.Notifications, sh.UnreadCount = nil, 0 })
 			})
-		}
-		ui.Scroll(c).Grow(1).MinHeight(0).Padding(10, 12).Children(func() {
-			onClick(len(sh.Notifications) == 0, func() {
-				ui.Text(c, i18n.T("t_shell_notify_empty_title")).Padding(28).FontSize(p.FS(12.5)).TextColor(p.TextMuted)
-			})
-			now := time.Now()
-			for _, item := range sh.Notifications {
-				onClick(renderRowBtn(c, p, "sh-ntf-"+item.ID, item.Title, item.Body, i18n.FormatRelativeTime(item.At, now), nil, false, true), func() {
-					a.markNotificationRead(item.ID)
-					onClick(item.OnClick != nil, func() { sh.NotifyOpen = false; item.OnClick() })
+		})
+	})
+}
+func (a *App) renderNotificationDrawer(p uikit.Palette) {
+	sh := &a.hubUI
+	a.renderSheet(p, "sh-notify", 38, 3, a.modalWidth(400, 20), 0, i18n.T("t_shell_notify_title"), uikit.IconBell, func() { sh.NotifyOpen = false }, func() {
+		ui.DynamicOn(func() string { _ = uikit.UIRev().Get(); return fmt.Sprintf("%d|%d", len(sh.Notifications), sh.UnreadCount) }, func(_ string) {
+			if len(sh.Notifications) > 0 {
+				ui.Row().Unselectable().Style(style.Padding(6, 12), style.Gap(6), style.Background(p.TopBar), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+					if sh.UnreadCount > 0 { uikit.RenderPillButton(p, "sh-ntf-read", uikit.IconCheck, i18n.T("t_shell_notify_mark_all_read"), false, func() { for i := range sh.Notifications { sh.Notifications[i].Read = true }; sh.UnreadCount = 0 }) }
+					uikit.RenderPillButton(p, "sh-ntf-clr", uikit.IconTrash, i18n.T("t_shell_notify_clear"), false, func() { sh.Notifications, sh.UnreadCount = nil, 0 })
 				})
 			}
+		})
+		ui.ScrollView().Style(style.Grow(1), style.MinHeight(0), style.Padding(10, 12)).Children(func() {
+			ui.DynamicOn(func() string { _ = uikit.UIRev().Get(); return fmt.Sprintf("%d|%d|%d", sh.NotifySeq, sh.UnreadCount, len(sh.Notifications)) }, func(_ string) {
+				if len(sh.Notifications) == 0 { ui.Text(i18n.T("t_shell_notify_empty_title")).Style(style.Padding(28), style.FontSize(p.FS(12.5)), style.TextColor(p.TextMuted)) }
+				now := time.Now()
+				for _, item := range sh.Notifications {
+					it := item
+					renderRowBtn(p, "sh-ntf-"+it.ID, it.Title, it.Body, i18n.FormatRelativeTime(it.At, now), nil, false, true, func() { a.markNotificationRead(it.ID); if it.OnClick != nil { sh.NotifyOpen = false; it.OnClick() } })
+				}
+			})
 		})
 	})
 }

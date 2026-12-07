@@ -175,11 +175,17 @@ func ParseUVPythonList(raw string) []RemoteVersion {
 
 func buildEnvHTTPClient(timeout time.Duration) *http.Client {
 	tr := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		ForceAttemptHTTP2: true,
+		Proxy:             http.ProxyFromEnvironment,
 	}
 	if cfg := DetectProxyConfig(); cfg.EffectiveProxy != "" {
 		if u, err := url.Parse(cfg.EffectiveProxy); err == nil {
-			tr.Proxy = http.ProxyURL(u)
+			tr.Proxy = func(req *http.Request) (*url.URL, error) {
+				if shouldBypassLoopbackOrNoProxy(req.URL) {
+					return nil, nil
+				}
+				return u, nil
+			}
 		}
 	}
 	return &http.Client{

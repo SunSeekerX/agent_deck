@@ -6,559 +6,863 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
 	softwaremgr "agent_deck/internal/modules/software_manager"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func (m *Module) renderSoftwareModule(c *ui.Context, p uikit.Palette) {
-	m.ensureScanned()
-	rep := m.ws.Report
-	sum := rep.Summary
-	items := m.filteredEntries()
-	selEntry, hasSel := m.selectedEntry()
-	checkedList, checkedBytes := m.checkedEntries()
+type swHeaderKey struct {
+	rev          uint64
+	listRev      uint64
+	dataRev      uint64
+	viewRev      uint64
+	checkedRev   uint64
+	query        string
+	scanningFast bool
+	scanningAppX bool
+	syncingWG    bool
+	loaded       bool
+	scanErr      string
+	appxWarn     string
+	sourceFilter string
+	showSystem   bool
+	sortBy       softwaremgr.SortField
+	sortAsc      bool
+	locale       string
+}
 
-	ui.Column(c).Grow(1).MinHeight(0).Padding(10, 14).Gap(8).Children(func() {
-		// 1. 顶部态势横幅与核心动作条
-		ui.Row(c).Selectable().FillWidth().Padding(8, 12).Gap(10).Radius(11).AlignItems(ui.Center).Wrap().
-			Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Shrink(0).Children(func() {
-			ui.Column(c).Grow(1).MinWidth(220).Gap(3).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(7).Wrap().Children(func() {
-					ui.Icon(c, uikit.IconPackage).Size(15, 15).TextColor(p.Accent).Shrink(0)
-					ui.Text(c, i18n.T("t_software_title")).FontSize(p.FS(14.5)).FontWeight(p.FW(700)).TextColor(p.Text).SingleLine()
+type swListKey struct {
+	dataRev    uint64
+	viewRev    uint64
+	query      string
+	entryCount int
+	locale     string
+}
+
+type swDetailKey struct {
+	rev         uint64
+	dataRev     uint64
+	selectedID  string
+	detailOpen  bool
+	measuringID string
+	locale      string
+}
+
+func (m *Module) renderSoftwareModule(p uikit.Palette) {
+	m.ensureScanned()
+
+	headerKey := func() swHeaderKey {
+		m.headerRev.Track()
+		m.listRev.Track()
+		uikit.TrackQuery()
+		return swHeaderKey{
+			rev:          m.headerRev.Peek(),
+			listRev:      m.listRev.Peek(),
+			dataRev:      m.ws.dataRev.Value(),
+			viewRev:      m.ws.rev.Value(),
+			checkedRev:   m.ws.checkedRev.Value(),
+			query:        m.activeQuery(),
+			scanningFast: m.ws.ScanningFast,
+			scanningAppX: m.ws.ScanningAppX,
+			syncingWG:    m.ws.SyncingWinGet,
+			loaded:       m.ws.Loaded,
+			scanErr:      m.ws.ScanErr,
+			appxWarn:     m.ws.Report.AppXWarning,
+			sourceFilter: m.ws.SourceFilter,
+			showSystem:   m.ws.ShowSystem,
+			sortBy:       m.ws.SortBy,
+			sortAsc:      m.ws.SortAsc,
+			locale:       i18n.Active(),
+		}
+	}
+
+	ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Padding(10, 14), style.Gap(8)).Children(func() {
+		ui.Shortcut(ui.Cmd, ui.KeyA, func() {
+			if m.hasBlockingModal() {
+				return
+			}
+			if cur := ui.Current(); cur != nil && cur.FocusTakesText() {
+				return
+			}
+			m.selectAllVisible()
+		})
+		ui.Shortcut(0, ui.KeyEscape, func() {
+			if m.hasBlockingModal() {
+				return
+			}
+			if cur := ui.Current(); cur != nil && cur.FocusTakesText() {
+				return
+			}
+			if len(m.ws.CheckedIDs) > 0 {
+				m.clearSelection()
+				return
+			}
+			if m.ws.DetailOpen {
+				m.ws.DetailOpen = false
+				m.detailRev.Bump()
+				m.listRev.Bump()
+			}
+		})
+
+		// 1. 顶部态势横幅 + 动态 Loading 提示 + 2. 多维筛选排序条
+		ui.DynamicOn(headerKey, func(_ swHeaderKey) {
+			rep := m.ws.Report
+			sum := rep.Summary
+			items := m.filteredEntries()
+			checkedList, _ := m.checkedEntries()
+
+			ui.Row().Selectable().Style(style.Width(style.Fill), style.Padding(8, 12), style.Gap(10), style.Radius(11), style.Align(style.Center), style.Wrap(true), style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Border), style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard}), style.NoShrink(true)).Children(func() {
+				ui.Column().Style(style.Grow(1), style.MinWidth(220), style.Gap(3)).Children(func() {
+					ui.Row().Style(style.Align(style.Center), style.Gap(7), style.Wrap(true)).Children(func() {
+						ui.Icon(uikit.IconPackage).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent), style.NoShrink(true))
+						ui.Text(i18n.T("t_software_title")).Style(style.FontSize(p.FS(14.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.SingleLine(true))
+						if m.ws.ScanningFast {
+							uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.T("t_software_badge_scanning"))
+						} else if m.ws.Loaded {
+							uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_software_badge_scanned_ms", i18n.Args{"ms": rep.ElapsedMs}))
+						}
+						if m.ws.ScanningAppX {
+							uikit.RenderBadge(p, p.CyanSoft, p.Cyan, i18n.T("t_software_badge_loading_appx"))
+						}
+						if rep.WinGetLoaded {
+							uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_software_badge_winget_linked", i18n.Args{"count": sum.WinGetCount}))
+						}
+						if rep.IsAdmin {
+							uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_wintweak_ui_admin_ready"))
+						}
+					})
+					ui.Text(i18n.T("t_software_subtitle")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary), style.SingleLine(true))
+				})
+
+				ui.Row().Style(style.Gap(6), style.NoShrink(true), style.Align(style.Center), style.Wrap(true)).Children(func() {
+					rescanLbl := i18n.T("t_software_btn_refresh")
 					if m.ws.ScanningFast {
-						uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.T("t_software_badge_scanning"))
-					} else if m.ws.Loaded {
-						uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.Tf("t_software_badge_scanned_ms", i18n.Args{"ms": rep.ElapsedMs}))
+						rescanLbl = i18n.T("t_software_badge_scanning")
 					}
-					if m.ws.ScanningAppX {
-						uikit.RenderBadge(c, p, p.CyanSoft, p.Cyan, i18n.T("t_software_badge_loading_appx"))
+					uikit.RenderPillButton(p, "sw-refresh", uikit.IconRefresh, rescanLbl, m.ws.ScanningFast, func() {
+						m.ScanAllAsync(true)
+						m.headerRev.Bump()
+					})
+
+					wgLbl := i18n.T("t_software_btn_sync_winget")
+					if m.ws.SyncingWinGet {
+						wgLbl = i18n.T("t_software_badge_syncing_winget")
 					}
-					if rep.WinGetLoaded {
-						uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.Tf("t_software_badge_winget_linked", i18n.Args{"count": sum.WinGetCount}))
-					}
-					if rep.IsAdmin {
-						uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_wintweak_ui_admin_ready"))
+					uikit.RenderPillButton(p, "sw-winget", uikit.IconLink, wgLbl, m.ws.SyncingWinGet, func() {
+						m.SyncWinGetAsync()
+						m.headerRev.Bump()
+					})
+
+					uikit.RenderPillButton(p, "sw-export", uikit.IconDownload, i18n.T("t_software_btn_export"), false, func() {
+						m.OpenExportModal()
+					})
+
+					if len(checkedList) > 0 {
+						uikit.RenderDangerAction(p, "sw-batch-open", uikit.IconTrash, i18n.Tf("t_software_btn_batch_uninstall", i18n.Args{"count": len(checkedList)}), func() {
+							m.OpenBatchModal(true)
+						})
 					}
 				})
-				ui.Text(c, i18n.T("t_software_subtitle")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary).SingleLine()
 			})
 
-			ui.Row(c).Gap(6).Shrink(0).AlignItems(ui.Center).Wrap().Children(func() {
-				rescanLbl := i18n.T("t_software_btn_refresh")
-				if m.ws.ScanningFast {
-					rescanLbl = i18n.T("t_software_badge_scanning")
+			if m.ws.ScanningFast || m.ws.SyncingWinGet {
+				title := i18n.T("t_software_loading_scan_title")
+				desc := i18n.T("t_software_loading_scan_desc")
+				if m.ws.SyncingWinGet && !m.ws.ScanningFast {
+					title = i18n.T("t_software_loading_winget_title")
+					desc = i18n.T("t_software_loading_winget_desc")
 				}
-				if uikit.RenderPillButton(c, p, "sw-refresh", uikit.IconRefresh, rescanLbl, m.ws.ScanningFast) {
-					m.ScanAllAsync(true)
-				}
-				wgLbl := i18n.T("t_software_btn_sync_winget")
-				if m.ws.SyncingWinGet {
-					wgLbl = i18n.T("t_software_badge_syncing_winget")
-				}
-				if uikit.RenderPillButton(c, p, "sw-winget", uikit.IconLink, wgLbl, m.ws.SyncingWinGet) {
-					m.SyncWinGetAsync()
-				}
-				if uikit.RenderPillButton(c, p, "sw-export", uikit.IconDownload, i18n.T("t_software_btn_export"), false) {
-					m.OpenExportModal()
-				}
-				if len(checkedList) > 0 {
-					if uikit.RenderDangerAction(c, p, "sw-batch-open", uikit.IconTrash, i18n.Tf("t_software_btn_batch_uninstall", i18n.Args{"count": len(checkedList)})) {
-						m.OpenBatchModal(true)
-					}
-				}
-			})
-		})
-
-		// 1.5 动态 Loading 状态提示卡
-		if m.ws.ScanningFast || m.ws.SyncingWinGet {
-			title := i18n.T("t_software_loading_scan_title")
-			desc := i18n.T("t_software_loading_scan_desc")
-			if m.ws.SyncingWinGet && !m.ws.ScanningFast {
-				title = i18n.T("t_software_loading_winget_title")
-				desc = i18n.T("t_software_loading_winget_desc")
+				uikit.RenderBusyLoadingCard(p, "sw-busy", title, desc, "", "", false, 0, "", nil)
+			} else if m.ws.ScanErr != "" {
+				ui.Row().Selectable().Style(style.Width(style.Fill), style.Padding(7, 11), style.Gap(8), style.Radius(9), style.Align(style.Center), style.Background(p.DangerSoft), style.BorderWidth(1), style.BorderColor(p.Danger.Alpha(0.35)), style.NoShrink(true)).Children(func() {
+					ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Danger), style.NoShrink(true))
+					ui.Text(m.ws.ScanErr).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Danger), style.Grow(1))
+					uikit.RenderPillButton(p, "sw-err-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
+						m.ws.ScanErr = ""
+						m.headerRev.Bump()
+					})
+				})
+			} else if rep.AppXWarning != "" {
+				ui.Row().Selectable().Style(style.Width(style.Fill), style.Padding(7, 11), style.Gap(8), style.Radius(9), style.Align(style.Center), style.Background(p.WarningSoft), style.BorderWidth(1), style.BorderColor(p.Warning.Alpha(0.35)), style.NoShrink(true)).Children(func() {
+					ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Warning), style.NoShrink(true))
+					ui.Text(i18n.Tf("t_software_appx_warning_banner", i18n.Args{"err": rep.AppXWarning})).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Warning), style.Grow(1))
+					uikit.RenderPillButton(p, "sw-appx-warn-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
+						m.ws.Report.AppXWarning = ""
+						m.headerRev.Bump()
+					})
+				})
 			}
-			uikit.RenderBusyLoadingCard(c, p, "sw-busy", title, desc, "", "", false, 0, "", nil)
-		} else if m.ws.ScanErr != "" {
-			ui.Row(c).Selectable().FillWidth().Padding(7, 11).Gap(8).Radius(9).AlignItems(ui.Center).
-				Background(p.DangerSoft).Border(1, p.Danger.Alpha(0.35)).Shrink(0).Children(func() {
-				ui.Icon(c, uikit.IconAlert).Size(14, 14).TextColor(p.Danger).Shrink(0)
-				ui.Text(c, m.ws.ScanErr).FontSize(p.FS(11.5)).TextColor(p.Danger).Grow(1)
-				if uikit.RenderPillButton(c, p, "sw-err-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) {
-					m.ws.ScanErr = ""
-				}
-			})
-		} else if rep.AppXWarning != "" {
-			ui.Row(c).Selectable().FillWidth().Padding(7, 11).Gap(8).Radius(9).AlignItems(ui.Center).
-				Background(p.WarningSoft).Border(1, p.Warning.Alpha(0.35)).Shrink(0).Children(func() {
-				ui.Icon(c, uikit.IconAlert).Size(14, 14).TextColor(p.Warning).Shrink(0)
-				ui.Text(c, i18n.Tf("t_software_appx_warning_banner", i18n.Args{"err": rep.AppXWarning})).FontSize(p.FS(11.5)).TextColor(p.Warning).Grow(1)
-				if uikit.RenderPillButton(c, p, "sw-appx-warn-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) {
-					m.ws.Report.AppXWarning = ""
-				}
-			})
-		}
 
-		// 2. 紧凑内联 KPI 与多维筛选/排序条
-		ui.Column(c).FillWidth().Padding(8, 12).Gap(7).Radius(10).Shrink(0).
-			Background(p.Card).Border(1, p.Border).Children(func() {
-			// 来源筛选芯片 + 系统组件开关（计数严格与当前系统组件显隐状态保持所见即所得一致）
-			counts := m.sourceCounts()
-			allCnt, win32Cnt, appxCnt, wingetCnt, orphanCnt := counts[0], counts[1], counts[2], counts[3], counts[4]
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-				sources := []struct {
-					id    string
-					label string
-				}{
-					{"all", i18n.Tf("t_software_filter_all", i18n.Args{"count": allCnt})},
-					{"win32", i18n.Tf("t_software_filter_win32", i18n.Args{"count": win32Cnt})},
-					{"appx", i18n.Tf("t_software_filter_appx", i18n.Args{"count": appxCnt})},
-					{"winget", i18n.Tf("t_software_filter_winget", i18n.Args{"count": wingetCnt})},
-					{"orphan", i18n.Tf("t_software_filter_orphan", i18n.Args{"count": orphanCnt})},
-				}
-				for _, sf := range sources {
-					if uikit.RenderToggleChip(c, p, "sw-sf-"+sf.id, sf.label, m.ws.SourceFilter == sf.id) {
-						m.ws.SourceFilter = sf.id
+			ui.Column().Style(style.Width(style.Fill), style.Padding(8, 12), style.Gap(7), style.Radius(10), style.NoShrink(true), style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+				counts := m.sourceCounts()
+				allCnt, win32Cnt, appxCnt, wingetCnt, orphanCnt := counts[0], counts[1], counts[2], counts[3], counts[4]
+				ui.Row().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+					sources := []struct {
+						id    string
+						label string
+					}{
+						{"all", i18n.Tf("t_software_filter_all", i18n.Args{"count": allCnt})},
+						{"win32", i18n.Tf("t_software_filter_win32", i18n.Args{"count": win32Cnt})},
+						{"appx", i18n.Tf("t_software_filter_appx", i18n.Args{"count": appxCnt})},
+						{"winget", i18n.Tf("t_software_filter_winget", i18n.Args{"count": wingetCnt})},
+						{"orphan", i18n.Tf("t_software_filter_orphan", i18n.Args{"count": orphanCnt})},
+					}
+					for _, sf := range sources {
+						sfID := sf.id
+						uikit.RenderToggleChip(p, "sw-sf-"+sfID, sf.label, m.ws.SourceFilter == sfID, func() {
+							m.ws.SourceFilter = sfID
+							m.ws.rev.Bump()
+							m.headerRev.Bump()
+							m.listRev.Bump()
+						})
+					}
+					ui.Spacer()
+					uikit.RenderToggleChip(p, "sw-show-sys", i18n.Tf("t_software_toggle_system", i18n.Args{"count": sum.SystemCount}), m.ws.ShowSystem, func() {
+						m.ws.ShowSystem = !m.ws.ShowSystem
 						m.ws.rev.Bump()
-					}
-				}
-				ui.Spacer(c)
-				if uikit.RenderToggleChip(c, p, "sw-show-sys", i18n.Tf("t_software_toggle_system", i18n.Args{"count": sum.SystemCount}), m.ws.ShowSystem) {
-					m.ws.ShowSystem = !m.ws.ShowSystem
-					m.ws.rev.Bump()
-				}
-			})
+						m.headerRev.Bump()
+						m.listRev.Bump()
+					})
+				})
 
-			// 排序芯片 + 当前显示统计与估算总体积
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-				ui.Text(c, i18n.T("t_software_sort_label")).FontSize(p.FS(11)).TextColor(p.TextMuted).Shrink(0)
-				sorts := []struct {
-					field softwaremgr.SortField
-					label string
-				}{
-					{softwaremgr.SortBySize, i18n.T("t_software_sort_size")},
-					{softwaremgr.SortByName, i18n.T("t_software_sort_name")},
-					{softwaremgr.SortByDate, i18n.T("t_software_sort_date")},
-					{softwaremgr.SortByPublisher, i18n.T("t_software_sort_publisher")},
-				}
-				for _, s := range sorts {
-					active := m.ws.SortBy == s.field
-					lbl := s.label
-					if active {
-						if m.ws.SortAsc {
-							lbl += " ↑"
-						} else {
-							lbl += " ↓"
+				ui.Row().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+					ui.Text(i18n.T("t_software_sort_label")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted), style.NoShrink(true))
+					sorts := []struct {
+						field softwaremgr.SortField
+						label string
+					}{
+						{softwaremgr.SortBySize, i18n.T("t_software_sort_size")},
+						{softwaremgr.SortByName, i18n.T("t_software_sort_name")},
+						{softwaremgr.SortByDate, i18n.T("t_software_sort_date")},
+						{softwaremgr.SortByPublisher, i18n.T("t_software_sort_publisher")},
+					}
+					for _, s := range sorts {
+						sf := s.field
+						active := m.ws.SortBy == sf
+						lbl := s.label
+						if active {
+							if m.ws.SortAsc {
+								lbl += " ↑"
+							} else {
+								lbl += " ↓"
+							}
 						}
+						uikit.RenderToggleChip(p, "sw-sort-"+string(sf), lbl, active, func() {
+							m.setSort(sf)
+						})
 					}
-					if uikit.RenderToggleChip(c, p, "sw-sort-"+string(s.field), lbl, active) {
-						m.setSort(s.field)
-					}
-				}
-				ui.Spacer(c)
-				ui.Text(c, i18n.Tf("t_software_summary_strip", i18n.Args{
-					"shown": len(items),
-					"total": sum.TotalCount,
-					"size":  softwaremgr.FormatBytes(sum.VisibleSizeBytes),
-				})).FontSize(p.FS(11.5)).FontFeatures("tnum").TextColor(p.TextSecondary).SingleLine()
+					ui.Spacer()
+					ui.Text(i18n.Tf("t_software_summary_strip", i18n.Args{
+						"shown": len(items),
+						"total": sum.TotalCount,
+						"size":  softwaremgr.FormatBytes(sum.VisibleSizeBytes),
+					})).Style(style.FontSize(p.FS(11.5)), style.FontFeatures("tnum"), style.TextColor(p.TextSecondary), style.SingleLine(true))
+				})
 			})
 		})
 
-		// 3. 主体双栏区（左：高密度虚拟滚动软件列表；右：按需展开详情与快捷运维面板）
-		ui.Row(c).Grow(1).MinHeight(0).Gap(10).AlignItems(ui.Stretch).Children(func() {
+		// 3. 主体双栏区（左：高密度虚拟滚动软件列表；右：按需展开详情面板，ScrollView 永不重置）
+		ui.Row().Style(style.Grow(1), style.MinHeight(0), style.Gap(10), style.Align(style.Stretch)).Children(func() {
 			// 左侧软件列表面板
-			ui.Column(c).Grow(1).MinWidth(0).MinHeight(0).Radius(10).Clip().
-				Background(p.Card).Border(1, p.Border).Children(func() {
-				m.renderSoftwareTableHeader(c, p, items)
-				if len(items) == 0 {
-					m.renderSoftwareEmptyState(c, p)
-				} else {
-					m.renderSoftwareList(c, p, items)
-				}
+			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0), style.Radius(10), style.Overflow(style.Clip), style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+				ui.DynamicOn(func() struct {
+					allChecked bool
+					locale     string
+				} {
+					m.listRev.Track()
+					uikit.TrackQuery()
+					return struct {
+						allChecked bool
+						locale     string
+					}{allChecked: m.allVisibleChecked(), locale: i18n.Active()}
+				}, func(_ struct {
+					allChecked bool
+					locale     string
+				}) {
+					m.renderSoftwareTableHeader(p)
+				})
+
+				ui.DynamicOn(func() swListKey {
+					m.listRev.Track()
+					uikit.TrackQuery()
+					return swListKey{
+						dataRev:    m.ws.dataRev.Value(),
+						viewRev:    m.ws.rev.Value(),
+						query:      m.activeQuery(),
+						entryCount: len(m.ws.Report.Entries),
+						locale:     i18n.Active(),
+					}
+				}, func(_ swListKey) {
+					items := m.filteredEntries()
+					if len(items) == 0 {
+						m.renderSoftwareEmptyState(p)
+					} else {
+						m.renderSoftwareList(p, items)
+					}
+				})
 			})
 
-			// 右侧软件详情与操作面板
-			if m.ws.DetailOpen && hasSel {
-				m.renderSoftwareDetailPanel(c, p, selEntry)
-			}
+			// 右侧软件详情与操作面板（ScrollView 挂载在 detailRev DynamicOn 外部）
+			ui.Show(func() bool {
+				m.detailRev.Track()
+				m.listRev.Track()
+				_, hasSel := m.selectedEntry()
+				return m.ws.DetailOpen && hasSel
+			}, func() {
+				m.renderSoftwareDetailPanel(p)
+			})
 		})
 
 		// 4. 底部多选批量操作 bar
-		if len(checkedList) > 0 {
-			m.renderBatchSelectionBar(c, p, checkedList, checkedBytes)
-		}
+		ui.DynamicOn(func() struct {
+			checkedRev uint64
+			dataRev    uint64
+			count      int
+			locale     string
+		} {
+			m.listRev.Track()
+			m.headerRev.Track()
+			checkedList, _ := m.checkedEntries()
+			return struct {
+				checkedRev uint64
+				dataRev    uint64
+				count      int
+				locale     string
+			}{
+				checkedRev: m.ws.checkedRev.Value(),
+				dataRev:    m.ws.dataRev.Value(),
+				count:      len(checkedList),
+				locale:     i18n.Active(),
+			}
+		}, func(bk struct {
+			checkedRev uint64
+			dataRev    uint64
+			count      int
+			locale     string
+		}) {
+			if bk.count == 0 {
+				return
+			}
+			checkedList, checkedBytes := m.checkedEntries()
+			if len(checkedList) > 0 {
+				m.renderBatchSelectionBar(p, checkedList, checkedBytes)
+			}
+		})
 	})
 }
 
-func (m *Module) renderSoftwareTableHeader(c *ui.Context, p uikit.Palette, items []softwaremgr.SoftwareEntry) {
+func (m *Module) renderSoftwareTableHeader(p uikit.Palette) {
 	allChecked := m.allVisibleChecked()
 
-	ui.Row(c).FillWidth().Height(30).Padding(0, 12).Gap(8).AlignItems(ui.Center).
-		Background(p.Rail).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Shrink(0).Children(func() {
-		if renderSoftCheckbox(c, p, "sw-chk-all", allChecked, false, i18n.T("t_software_action_select_all")) {
+	ui.Row().Style(style.Width(style.Fill), style.Height(30), style.Padding(0, 12), style.Gap(8), style.Align(style.Center), style.Background(p.Rail), style.BorderColor(p.Divider), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+		renderSoftCheckbox(p, "sw-chk-all", allChecked, false, i18n.T("t_software_action_select_all"), func() {
 			m.selectAllVisible()
-		}
-		ui.Text(c, i18n.T("t_software_col_name")).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Grow(1).SingleLine()
-		ui.Text(c, i18n.T("t_software_col_date")).Width(82).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Shrink(0).SingleLine()
-		ui.Text(c, i18n.T("t_software_col_size")).Width(76).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Shrink(0).SingleLine()
-		ui.Text(c, i18n.T("t_software_col_actions")).Width(134).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Shrink(0).SingleLine()
+		})
+
+		ui.Text(i18n.T("t_software_col_name")).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true))
+		ui.Text(i18n.T("t_software_col_date")).Style(style.Width(82), style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.NoShrink(true), style.SingleLine(true))
+		ui.Text(i18n.T("t_software_col_size")).Style(style.Width(76), style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.NoShrink(true), style.SingleLine(true))
+		ui.Text(i18n.T("t_software_col_actions")).Style(style.Width(134), style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.NoShrink(true), style.SingleLine(true))
 	})
 }
 
-func (m *Module) renderSoftwareEmptyState(c *ui.Context, p uikit.Palette) {
-	ui.Column(c).Grow(1).Center().Gap(8).Padding(28).Children(func() {
-		ui.Icon(c, uikit.IconPackage).Size(30, 30).TextColor(p.TextMuted)
-		ui.Text(c, i18n.T("t_software_empty_title")).FontSize(p.FS(13.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-		ui.Text(c, i18n.T("t_software_empty_desc")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
+func (m *Module) renderSoftwareEmptyState(p uikit.Palette) {
+	ui.Column().Style(style.Grow(1), style.Align(style.Center), style.Justify(style.Center), style.Gap(8), style.Padding(28)).Children(func() {
+		ui.Icon(uikit.IconPackage).Style(uikit.SizeAttr(30, 30), style.TextColor(p.TextMuted))
+		ui.Text(i18n.T("t_software_empty_title")).Style(style.FontSize(p.FS(13.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+		ui.Text(i18n.T("t_software_empty_desc")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary))
 		if m.ws.SourceFilter != "all" || m.activeQuery() != "" || !m.ws.ShowSystem {
-			if uikit.RenderPillButton(c, p, "sw-empty-reset", uikit.IconRefresh, i18n.T("t_software_btn_reset_filter"), false) {
+			uikit.RenderPillButton(p, "sw-empty-reset", uikit.IconRefresh, i18n.T("t_software_btn_reset_filter"), false, func() {
 				m.ws.SourceFilter = "all"
 				if m.host != nil {
 					m.host.SetQuery("")
 				}
 				m.ws.rev.Bump()
-			}
+				m.headerRev.Bump()
+				m.listRev.Bump()
+			})
 		}
 	})
 }
 
-func (m *Module) renderSoftwareList(c *ui.Context, p uikit.Palette, items []softwaremgr.SoftwareEntry) {
-	m.ws.ListState.Key = func(i int) any { return items[i].ID }
-	ui.List(c, &m.ws.ListState, len(items), func(i int) {
-		it := items[i]
-		selected := m.ws.SelectedID == it.ID
-		checked := m.ws.CheckedIDs[it.ID]
-		childClicked := false
+func (m *Module) renderSoftwareList(p uikit.Palette, items []softwaremgr.SoftwareEntry) {
+	ui.List(items, func(it softwaremgr.SoftwareEntry) string { return it.ID }, func(it softwaremgr.SoftwareEntry, _ ui.ListRow) {
+		entry := it
+		id := entry.ID
 
-		row := ui.ButtonBase(c.Key("sw-row-"+it.ID)).FillWidth().Padding(7, 12).
-			AlignItems(ui.Center).Gap(8).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider.Alpha(0.55)).
-			Cursor(ui.CursorPointer).Label(it.DisplayName)
-		if selected {
-			row.Background(p.AccentSoft)
-		} else if checked {
-			row.Background(p.CyanSoft.Alpha(0.65))
-		} else if row.Hovered() {
-			row.Background(p.CardHover)
-		}
+		row := ui.ButtonBase().Key("sw-row-" + id).Style(
+			style.Width(style.Fill),
+			style.Padding(7, 12),
+			style.Align(style.Center),
+			style.Gap(8),
+			style.BorderColor(p.Divider.Alpha(0.55)),
+			style.Cursor(style.CursorPointer),
+			style.BorderWidth(0, 0, 1, 0),
+			style.Background(func() style.Color {
+				m.listRev.Track()
+				if m.ws.SelectedID == id {
+					return p.AccentSoft
+				}
+				if m.ws.CheckedIDs[id] {
+					return p.CyanSoft.Alpha(0.65)
+				}
+				return p.Card
+			}),
+			style.Hover(style.Background(p.CardHover)),
+		).Label(entry.DisplayName)
 
 		row.Children(func() {
-			if renderSoftCheckbox(c, p, "sw-chk-"+it.ID, checked, it.IsProtected, it.DisplayName) {
-				childClicked = true
-				if !it.IsProtected {
-					m.toggleChecked(it.ID)
-				}
+			cbOpacity := float32(1)
+			cbCursor := style.CursorPointer
+			if entry.IsProtected {
+				cbOpacity = 0.45
+				cbCursor = style.CursorDefault
+			}
+			cbBtn := ui.ButtonBase().Key("sw-chk-" + id).Style(
+				uikit.SizeAttr(17, 17),
+				style.Radius(4),
+				style.Align(style.Center),
+				style.Justify(style.Center),
+				style.NoShrink(true),
+				style.BorderWidth(1),
+				style.Background(func() style.Color {
+					m.listRev.Track()
+					if entry.IsProtected {
+						return p.SurfaceSub
+					}
+					if m.ws.CheckedIDs[id] {
+						return p.Accent
+					}
+					return p.Canvas
+				}),
+				style.BorderColor(func() style.Color {
+					m.listRev.Track()
+					if entry.IsProtected {
+						return p.Divider
+					}
+					if m.ws.CheckedIDs[id] {
+						return p.Accent
+					}
+					return p.BorderStrong
+				}),
+				style.Opacity(cbOpacity),
+				style.Cursor(cbCursor),
+			).Label(entry.DisplayName)
+			cbBtn.Children(func() {
+				ui.Show(func() bool {
+					m.listRev.Track()
+					return !entry.IsProtected && m.ws.CheckedIDs[id]
+				}, func() {
+					ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(11, 11), style.TextColor(p.AccentText))
+				})
+			})
+			if !entry.IsProtected {
+				cbBtn.OnClick(func() {
+					m.toggleChecked(id)
+				})
 			}
 
-			m.renderSoftwareIcon(c, p, it, 26)
+			m.renderSoftwareIcon(p, entry, 26)
 
 			// 名称、版本、来源/框架徽标与发布者
-			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-					ui.Text(c, it.DisplayName).FontSize(p.FS(12.5)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine().Shrink(1)
-					if it.Version != "" {
-						ui.Text(c, it.Version).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextMuted).Direction(ui.LeftToRight).SingleLine().Shrink(0)
+			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+				ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+					ui.Text(entry.DisplayName).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.SingleLine(true), style.Shrink(1))
+					if entry.Version != "" {
+						ui.Text(entry.Version).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.SingleLine(true), style.NoShrink(true)).Direction(ui.LeftToRight)
 					}
-					m.renderSourceBadge(c, p, it)
-					if it.IsOrphaned {
-						uikit.RenderTinyTag(c, p, p.WarningSoft, p.Warning, i18n.T("t_software_badge_orphan"))
+					m.renderSourceBadge(p, entry)
+					if entry.IsOrphaned {
+						uikit.RenderTinyTag(p, p.WarningSoft, p.Warning, i18n.T("t_software_badge_orphan"))
 					}
-					if it.IsProtected {
-						uikit.RenderTinyTag(c, p, p.DangerSoft, p.Danger, i18n.T("t_software_badge_protected"))
+					if entry.IsProtected {
+						uikit.RenderTinyTag(p, p.DangerSoft, p.Danger, i18n.T("t_software_badge_protected"))
 					}
-					if it.WingetID != "" {
-						uikit.RenderTinyTag(c, p, p.AccentSoft, p.Accent, "WinGet")
+					if entry.WingetID != "" {
+						uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, "WinGet")
 					}
 				})
 
 				subParts := make([]string, 0, 3)
-				if it.Publisher != "" {
-					subParts = append(subParts, it.Publisher)
+				if entry.Publisher != "" {
+					subParts = append(subParts, entry.Publisher)
 				}
-				if kLbl := installerKindLabel(it.InstallerKind); kLbl != "" {
+				if kLbl := installerKindLabel(entry.InstallerKind); kLbl != "" {
 					subParts = append(subParts, kLbl)
 				}
-				if it.InstallLocation != "" {
-					subParts = append(subParts, uikit.TruncateText(it.InstallLocation, 56))
+				if entry.InstallLocation != "" {
+					subParts = append(subParts, uikit.TruncateText(entry.InstallLocation, 56))
 				}
-				ui.Text(c, strings.Join(subParts, " · ")).FontSize(p.FS(11)).TextColor(p.TextSecondary).SingleLine()
+				ui.Text(strings.Join(subParts, " · ")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary), style.SingleLine(true))
 			})
 
-			// 安装日期
-			dateStr := it.InstallDate
+			dateStr := entry.InstallDate
 			if dateStr == "" {
 				dateStr = "-"
 			}
-			ui.Text(c, dateStr).Width(82).FontSize(p.FS(11)).FontFeatures("tnum").TextColor(p.TextMuted).Direction(ui.LeftToRight).Shrink(0).SingleLine()
+			ui.Text(dateStr).Style(style.Width(82), style.FontSize(p.FS(11)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted), style.NoShrink(true), style.SingleLine(true)).Direction(ui.LeftToRight)
 
-			// 体积（大体积柔和色阶高亮）
 			sizeCol := p.TextSecondary
-			if it.SizeBytes >= 2<<30 {
+			if entry.SizeBytes >= 2<<30 {
 				sizeCol = p.Danger
-			} else if it.SizeBytes >= 500<<20 {
+			} else if entry.SizeBytes >= 500<<20 {
 				sizeCol = p.Warning
 			}
-			ui.Text(c, softwaremgr.FormatBytes(it.SizeBytes)).Width(76).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).FontFeatures("tnum").TextColor(sizeCol).Direction(ui.LeftToRight).Shrink(0).SingleLine()
+			ui.Text(softwaremgr.FormatBytes(entry.SizeBytes)).Style(style.Width(76), style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.FontFeatures("tnum"), style.TextColor(sizeCol), style.NoShrink(true), style.SingleLine(true)).Direction(ui.LeftToRight)
 
 			// 行操作按钮（均带清晰文字标签）
-			ui.Row(c).Width(134).Shrink(0).Gap(5).Justify(ui.End).AlignItems(ui.Center).Children(func() {
-				if it.IsOrphaned {
-					if uikit.RenderDangerAction(c, p, "sw-rmo-"+it.ID, uikit.IconTrash, i18n.T("t_software_btn_clean_short")) {
-						childClicked = true
-						m.RequestRemoveOrphanKey(it)
-					}
-				} else if !it.IsProtected {
-					if uikit.RenderDangerAction(c, p, "sw-un-"+it.ID, uikit.IconTrash, i18n.T("t_software_btn_uninstall")) {
-						childClicked = true
-						m.OpenUninstallModal(it, false)
-					}
+			ui.Row().Style(style.Width(134), style.NoShrink(true), style.Gap(5), style.Justify(style.End), style.Align(style.Center)).Children(func() {
+				if entry.IsOrphaned {
+					uikit.RenderDangerAction(p, "sw-rmo-"+id, uikit.IconTrash, i18n.T("t_software_btn_clean_short"), func() {
+						m.RequestRemoveOrphanKey(entry)
+					})
+				} else if !entry.IsProtected {
+					uikit.RenderDangerAction(p, "sw-un-"+id, uikit.IconTrash, i18n.T("t_software_btn_uninstall"), func() {
+						m.OpenUninstallModal(entry, false)
+					})
 				}
-				if uikit.RenderPillButton(c, p, "sw-det-"+it.ID, nil, i18n.T("t_software_btn_detail"), selected && m.ws.DetailOpen) {
-					childClicked = true
-					if selected && m.ws.DetailOpen {
+				detBtn := ui.ButtonBase().Key("sw-det-" + id).Style(
+					style.Height(26),
+					style.Padding(0, 9),
+					style.Radius(p.ControlRadius),
+					style.Align(style.Center),
+					style.Justify(style.Center),
+					style.Cursor(style.CursorPointer),
+					style.NoShrink(true),
+					style.BorderWidth(1),
+					style.Background(func() style.Color {
+						m.listRev.Track()
+						m.detailRev.Track()
+						if m.ws.SelectedID == id && m.ws.DetailOpen {
+							return p.AccentSoft
+						}
+						return p.Card
+					}),
+					style.BorderColor(func() style.Color {
+						m.listRev.Track()
+						m.detailRev.Track()
+						if m.ws.SelectedID == id && m.ws.DetailOpen {
+							return p.AccentBorder
+						}
+						return p.Border
+					}),
+					style.Hover(style.Background(p.CardHover), style.BorderColor(p.BorderStrong)),
+				).Label(i18n.T("t_software_btn_detail"))
+				detBtn.Children(func() {
+					ui.Text(i18n.T("t_software_btn_detail")).Style(
+						style.FontSize(p.FS(11.5)),
+						style.FontWeight(style.Weight(p.FW(500))),
+						style.TextColor(func() style.Color {
+							m.listRev.Track()
+							m.detailRev.Track()
+							if m.ws.SelectedID == id && m.ws.DetailOpen {
+								return p.Accent
+							}
+							return p.TextSecondary
+						}),
+						style.SingleLine(true),
+					)
+				})
+				detBtn.OnClick(func() {
+					if m.ws.SelectedID == id && m.ws.DetailOpen {
 						m.ws.DetailOpen = false
+						m.detailRev.Bump()
+						m.listRev.Bump()
 					} else {
-						m.selectEntry(it, true)
+						m.selectEntry(entry, true)
 					}
-				}
+				})
 			})
 		})
 
-		m.attachSoftwareContextMenu(row, it)
-		if !childClicked && row.Clicked() {
-			m.selectEntry(it, true)
-		}
-	}).Grow(1).MinHeight(0)
+		m.attachSoftwareContextMenu(row, entry)
+		row.OnClick(func() {
+			m.selectEntry(entry, true)
+		})
+	}).Style(style.Grow(1), style.MinHeight(0))
 }
 
 func (m *Module) attachSoftwareContextMenu(row ui.Element, it softwaremgr.SoftwareEntry) {
 	row.ContextMenu(func(menu *ui.Menu) {
 		if !it.IsProtected {
-			if menu.Item(i18n.T("t_software_action_uninstall_std")).Chosen() {
+			menu.Item(i18n.T("t_software_action_uninstall_std")).OnClick(uikit.Action(func() {
 				m.OpenUninstallModal(it, false)
-			}
+			}))
 			if softwaremgr.SupportsQuietUninstall(it) {
-				if menu.Item(i18n.T("t_software_action_uninstall_quiet")).Chosen() {
+				menu.Item(i18n.T("t_software_action_uninstall_quiet")).OnClick(uikit.Action(func() {
 					m.OpenUninstallModal(it, true)
-				}
+				}))
 			}
 			if it.IsOrphaned {
-				if menu.Item(i18n.T("t_software_action_scan_leftover")).Chosen() {
+				menu.Item(i18n.T("t_software_action_scan_leftover")).OnClick(uikit.Action(func() {
 					m.OpenLeftoverScanModal(it)
-				}
-				if menu.Item(i18n.T("t_software_btn_remove_orphan")).Chosen() {
+				}))
+				menu.Item(i18n.T("t_software_btn_remove_orphan")).OnClick(uikit.Action(func() {
 					m.RequestRemoveOrphanKey(it)
-				}
+				}))
 			}
 			menu.Separator()
 		}
 		if it.InstallLocation != "" {
-			if menu.Item(i18n.T("t_software_btn_open_dir")).Chosen() {
+			menu.Item(i18n.T("t_software_btn_open_dir")).OnClick(uikit.Action(func() {
 				m.OpenInstallDirAction(it)
-			}
-			if menu.Item(i18n.T("t_software_btn_analyze_disk")).Chosen() {
+			}))
+			menu.Item(i18n.T("t_software_btn_analyze_disk")).OnClick(uikit.Action(func() {
 				m.AnalyzeInDiskLens(it)
-			}
+			}))
 		}
 		if it.HasWin32Registry() {
-			if menu.Item(i18n.T("t_software_btn_open_reg")).Chosen() {
+			menu.Item(i18n.T("t_software_btn_open_reg")).OnClick(uikit.Action(func() {
 				m.OpenRegeditAction(it)
-			}
+			}))
 		}
 		if cmd := firstNonEmptyStr(it.UninstallString, it.QuietUninstallString, it.PackageFullName); cmd != "" {
-			if menu.Item(i18n.T("t_software_btn_copy_cmd")).Chosen() {
+			menu.Item(i18n.T("t_software_btn_copy_cmd")).OnClick(uikit.Action(func() {
 				m.copyText(i18n.T("t_software_field_uninstall_cmd"), cmd)
-			}
+			}))
 		}
 		if it.WebsiteURL() != "" {
-			if menu.Item(i18n.T("t_software_btn_open_web")).Chosen() {
+			menu.Item(i18n.T("t_software_btn_open_web")).OnClick(uikit.Action(func() {
 				m.OpenWebsiteAction(it)
-			}
+			}))
 		}
 	})
 }
 
-func (m *Module) renderSoftwareDetailPanel(c *ui.Context, p uikit.Palette, it softwaremgr.SoftwareEntry) {
-	ui.Column(c).Width(338).Shrink(0).MinHeight(0).Radius(10).Clip().
-		Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-		// 详情顶栏
-		ui.Row(c).Padding(10, 12).Gap(8).AlignItems(ui.Center).Background(p.SurfaceSub).
-			BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Shrink(0).Children(func() {
-			m.renderSoftwareIcon(c, p, it, 32)
-			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-				ui.Text(c, it.DisplayName).FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text).SingleLine()
-				verPub := strings.TrimSpace(it.Version)
-				if it.Publisher != "" {
-					if verPub != "" {
-						verPub += " · " + it.Publisher
-					} else {
-						verPub = it.Publisher
-					}
-				}
-				ui.Text(c, firstNonEmptyStr(verPub, "-")).FontSize(p.FS(11)).TextColor(p.TextSecondary).SingleLine()
-			})
-			if uikit.RenderIconButton(c, p, "sw-det-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) {
-				m.ws.DetailOpen = false
-			}
-		})
-
-		ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-			ui.Column(c).Selectable().Padding(11, 12).Gap(10).Children(func() {
-				// 保护或孤儿状态提示
-				if it.IsProtected {
-					ui.Row(c).FillWidth().Padding(8, 10).Gap(7).Radius(8).
-						Background(p.DangerSoft).Border(1, p.Danger.Alpha(0.3)).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconShield).Size(14, 14).TextColor(p.Danger).Shrink(0)
-						ui.Text(c, i18n.T("t_software_protected_notice")).FontSize(p.FS(11.5)).TextColor(p.Danger).Grow(1)
-					})
-				} else if it.IsOrphaned {
-					ui.Row(c).FillWidth().Padding(8, 10).Gap(7).Radius(8).
-						Background(p.WarningSoft).Border(1, p.Warning.Alpha(0.35)).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconAlert).Size(14, 14).TextColor(p.Warning).Shrink(0)
-						ui.Text(c, i18n.T("t_software_orphan_notice")).FontSize(p.FS(11.5)).TextColor(p.Warning).Grow(1)
-					})
-				}
-
-				// 主操作按钮组（清晰带文字标签）
-				ui.Row(c).Gap(6).Wrap().Children(func() {
-					if !it.IsProtected {
-						if uikit.RenderDangerAction(c, p, "swd-unstd", uikit.IconTrash, i18n.T("t_software_action_uninstall_std")) {
-							m.OpenUninstallModal(it, false)
-						}
-						if softwaremgr.SupportsQuietUninstall(it) {
-							if uikit.RenderPillButton(c, p, "swd-unquiet", uikit.IconBolt, i18n.T("t_software_action_uninstall_quiet"), false) {
-								m.OpenUninstallModal(it, true)
-							}
-						}
-						if it.IsOrphaned {
-							if uikit.RenderPillButton(c, p, "swd-leftover", uikit.IconSearch, i18n.T("t_software_action_scan_leftover"), false) {
-								m.OpenLeftoverScanModal(it)
-							}
-						}
-						if it.IsOrphaned && it.HasWin32Registry() {
-							if uikit.RenderDangerAction(c, p, "swd-rmorphan", uikit.IconTrash, i18n.T("t_software_btn_remove_orphan")) {
-								m.RequestRemoveOrphanKey(it)
-							}
-						}
-					}
-				})
-
-				// 辅助快捷入口
-				ui.Row(c).Gap(6).Wrap().Children(func() {
-					if it.InstallLocation != "" {
-						if uikit.RenderPillButton(c, p, "swd-dir", uikit.IconFolder, i18n.T("t_software_btn_open_dir"), false) {
-							m.OpenInstallDirAction(it)
-						}
-						if uikit.RenderPillButton(c, p, "swd-disk", uikit.IconDisk, i18n.T("t_software_btn_analyze_disk"), false) {
-							m.AnalyzeInDiskLens(it)
-						}
-					}
-					if it.HasWin32Registry() {
-						if uikit.RenderPillButton(c, p, "swd-reg", uikit.IconKey, i18n.T("t_software_btn_open_reg"), false) {
-							m.OpenRegeditAction(it)
-						}
-					}
-					if cmd := firstNonEmptyStr(it.UninstallString, it.QuietUninstallString, it.PackageFullName); cmd != "" {
-						if uikit.RenderPillButton(c, p, "swd-copy", uikit.IconCopy, i18n.T("t_software_btn_copy_cmd"), false) {
-							m.copyText(i18n.T("t_software_field_uninstall_cmd"), cmd)
-						}
-					}
-					if it.WebsiteURL() != "" {
-						if uikit.RenderPillButton(c, p, "swd-web", uikit.IconExternalLink, i18n.T("t_software_btn_open_web"), false) {
-							m.OpenWebsiteAction(it)
-						}
-					}
-				})
-
-				// 元数据卡片
-				ui.Column(c).FillWidth().Padding(9, 10).Gap(6).Radius(8).Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-					sizeText := softwaremgr.FormatBytes(it.SizeBytes)
-					if m.ws.MeasuringID == it.ID {
-						sizeText += " · " + i18n.T("t_software_measuring_size")
-					}
-					renderDetailKV(c, p, i18n.T("t_software_field_source"), sourceLabel(it.Source)+" · "+strings.ToUpper(firstNonEmptyStr(it.Arch, "-")))
-					renderDetailKV(c, p, i18n.T("t_software_field_installer"), installerKindLabel(it.InstallerKind))
-					renderDetailKV(c, p, i18n.T("t_software_field_scope"), scopeLabel(it.Scope))
-					renderDetailKV(c, p, i18n.T("t_software_field_size"), sizeText)
-					renderDetailKV(c, p, i18n.T("t_software_field_date"), firstNonEmptyStr(it.InstallDate, "-"))
-					if it.WingetID != "" {
-						wgVal := it.WingetID
-						if it.WingetAvailable != "" {
-							wgVal += " → " + it.WingetAvailable
-						}
-						renderDetailKV(c, p, "WinGet ID", wgVal)
-					}
-				})
-
-				// 路径与命令明细（显式 LTR 锁定）
-				if it.InstallLocation != "" {
-					renderMonoDetailBlock(c, p, i18n.T("t_software_field_install_dir"), it.InstallLocation, func() {
-						m.copyText(i18n.T("t_software_field_install_dir"), it.InstallLocation)
-					}, "swd-cp-dir")
-				}
-				if it.HasWin32Registry() {
-					renderMonoDetailBlock(c, p, i18n.T("t_software_field_reg_path"), it.FullRegistryPath(), func() {
-						m.copyText(i18n.T("t_software_field_reg_path"), it.FullRegistryPath())
-					}, "swd-cp-reg")
-				}
-				if it.PackageFullName != "" {
-					renderMonoDetailBlock(c, p, i18n.T("t_software_field_pkg_name"), it.PackageFullName, func() {
-						m.copyText(i18n.T("t_software_field_pkg_name"), it.PackageFullName)
-					}, "swd-cp-pkg")
-				}
-				if it.UninstallString != "" {
-					renderMonoDetailBlock(c, p, i18n.T("t_software_field_uninstall_cmd"), it.UninstallString, func() {
-						m.copyText(i18n.T("t_software_field_uninstall_cmd"), it.UninstallString)
-					}, "swd-cp-un")
-				}
-				if plan := softwaremgr.BuildUninstallPlan(it, softwaremgr.UninstallQuiet); plan.Supported {
-					renderMonoDetailBlock(c, p, i18n.T("t_software_field_quiet_cmd"), plan.DisplayCommand, func() {
-						m.copyText(i18n.T("t_software_field_quiet_cmd"), plan.DisplayCommand)
-					}, "swd-cp-qu")
-				}
-			})
-		})
-	})
-}
-
-func (m *Module) renderBatchSelectionBar(c *ui.Context, p uikit.Palette, checked []softwaremgr.SoftwareEntry, totalBytes int64) {
-	ui.Row(c).Selectable().FillWidth().Padding(8, 12).Gap(8).Radius(10).AlignItems(ui.Center).Wrap().
-		Background(p.AccentSoft).Border(1, p.AccentBorder).Shrink(0).Children(func() {
-		ui.Icon(c, uikit.IconLayers).Size(14, 14).TextColor(p.Accent).Shrink(0)
-		ui.Text(c, i18n.Tf("t_software_batch_bar_summary", i18n.Args{
-			"count": len(checked),
-			"size":  softwaremgr.FormatBytes(totalBytes),
-		})).FontSize(p.FS(12)).FontWeight(p.FW(600)).FontFeatures("tnum").TextColor(p.Text).Grow(1)
-		if uikit.RenderDangerAction(c, p, "swb-quiet", uikit.IconBolt, i18n.T("t_software_btn_batch_quiet")) {
-			m.OpenBatchModal(true)
-		}
-		if uikit.RenderPillButton(c, p, "swb-std", uikit.IconTrash, i18n.T("t_software_btn_batch_std"), false) {
-			m.OpenBatchModal(false)
-		}
-		if uikit.RenderPillButton(c, p, "swb-clear", uikit.IconClose, i18n.T("t_software_btn_clear_sel"), false) {
-			m.clearSelection()
-		}
-	})
-}
-
-func (m *Module) renderSoftwareIcon(c *ui.Context, p uikit.Palette, it softwaremgr.SoftwareEntry, boxSize float32) {
-	// 1. 优先提取真实软件 .exe/.ico/AppX Logo .png
-	if spec := it.IconSpec(); spec != "" {
-		if img := m.lookupOrScheduleAppIcon(spec); img != nil {
-			r := max(float32(5), boxSize*0.22)
-			ui.Box(c).Size(boxSize, boxSize).Radius(r).Center().Clip().Shrink(0).Children(func() {
-				ui.Image(c, img).Size(boxSize-2, boxSize-2)
-			})
-			return
+func (m *Module) renderSoftwareDetailPanel(p uikit.Palette) {
+	detKey := func() swDetailKey {
+		m.detailRev.Track()
+		m.listRev.Track()
+		return swDetailKey{
+			rev:         m.detailRev.Peek(),
+			dataRev:     m.ws.dataRev.Value(),
+			selectedID:  m.ws.SelectedID,
+			detailOpen:  m.ws.DetailOpen,
+			measuringID: m.ws.MeasuringID,
+			locale:      i18n.Active(),
 		}
 	}
-	// 2. 语义/品牌矢量回退
-	svg, bg, fg := resolveSoftwareFallbackIcon(p, it)
-	r := max(float32(5), boxSize*0.24)
-	ui.Box(c).Size(boxSize, boxSize).Radius(r).Background(bg).Center().Shrink(0).Children(func() {
-		ui.Icon(c, svg).Size(boxSize*0.60, boxSize*0.60).TextColor(fg)
+
+	ui.Column().Style(style.Width(338), style.NoShrink(true), style.MinHeight(0), style.Radius(10), style.Overflow(style.Clip), style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Border), style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+		// 详情顶栏
+		ui.DynamicOn(detKey, func(_ swDetailKey) {
+			it, ok := m.selectedEntry()
+			if !ok {
+				return
+			}
+			ui.Row().Style(style.Padding(10, 12), style.Gap(8), style.Align(style.Center), style.Background(p.SurfaceSub), style.BorderColor(p.Divider), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+				m.renderSoftwareIcon(p, it, 32)
+				ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+					ui.Text(it.DisplayName).Style(style.FontSize(p.FS(13)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.SingleLine(true))
+					verPub := strings.TrimSpace(it.Version)
+					if it.Publisher != "" {
+						if verPub != "" {
+							verPub += " · " + it.Publisher
+						} else {
+							verPub = it.Publisher
+						}
+					}
+					ui.Text(firstNonEmptyStr(verPub, "-")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary), style.SingleLine(true))
+				})
+				uikit.RenderIconButton(p, "sw-det-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
+					m.ws.DetailOpen = false
+					m.detailRev.Bump()
+					m.listRev.Bump()
+				})
+			})
+		})
+
+		// ScrollView 永久挂载在 DynamicOn 外部，测算目录大小完成或列表勾选不重置滚动位置
+		ui.ScrollView().Key("sw-detail-scroll").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+			ui.Column().Selectable().Style(style.Padding(11, 12), style.Gap(10)).Children(func() {
+				ui.DynamicOn(detKey, func(_ swDetailKey) {
+					it, ok := m.selectedEntry()
+					if !ok {
+						return
+					}
+					if it.IsProtected {
+						ui.Row().Style(style.Width(style.Fill), style.Padding(8, 10), style.Gap(7), style.Radius(8), style.Background(p.DangerSoft), style.BorderWidth(1), style.BorderColor(p.Danger.Alpha(0.3)), style.Align(style.Center)).Children(func() {
+							ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Danger), style.NoShrink(true))
+							ui.Text(i18n.T("t_software_protected_notice")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Danger), style.Grow(1))
+						})
+					} else if it.IsOrphaned {
+						ui.Row().Style(style.Width(style.Fill), style.Padding(8, 10), style.Gap(7), style.Radius(8), style.Background(p.WarningSoft), style.BorderWidth(1), style.BorderColor(p.Warning.Alpha(0.35)), style.Align(style.Center)).Children(func() {
+							ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Warning), style.NoShrink(true))
+							ui.Text(i18n.T("t_software_orphan_notice")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Warning), style.Grow(1))
+						})
+					}
+
+					ui.Row().Style(style.Gap(6), style.Wrap(true)).Children(func() {
+						if !it.IsProtected {
+							uikit.RenderDangerAction(p, "swd-unstd", uikit.IconTrash, i18n.T("t_software_action_uninstall_std"), func() {
+								m.OpenUninstallModal(it, false)
+							})
+							if softwaremgr.SupportsQuietUninstall(it) {
+								uikit.RenderPillButton(p, "swd-unquiet", uikit.IconBolt, i18n.T("t_software_action_uninstall_quiet"), false, func() {
+									m.OpenUninstallModal(it, true)
+								})
+							}
+							if it.IsOrphaned {
+								uikit.RenderPillButton(p, "swd-leftover", uikit.IconSearch, i18n.T("t_software_action_scan_leftover"), false, func() {
+									m.OpenLeftoverScanModal(it)
+								})
+							}
+							if it.IsOrphaned && it.HasWin32Registry() {
+								uikit.RenderDangerAction(p, "swd-rmorphan", uikit.IconTrash, i18n.T("t_software_btn_remove_orphan"), func() {
+									m.RequestRemoveOrphanKey(it)
+								})
+							}
+						}
+					})
+
+					ui.Row().Style(style.Gap(6), style.Wrap(true)).Children(func() {
+						if it.InstallLocation != "" {
+							uikit.RenderPillButton(p, "swd-dir", uikit.IconFolder, i18n.T("t_software_btn_open_dir"), false, func() {
+								m.OpenInstallDirAction(it)
+							})
+							uikit.RenderPillButton(p, "swd-disk", uikit.IconDisk, i18n.T("t_software_btn_analyze_disk"), false, func() {
+								m.AnalyzeInDiskLens(it)
+							})
+						}
+						if it.HasWin32Registry() {
+							uikit.RenderPillButton(p, "swd-reg", uikit.IconKey, i18n.T("t_software_btn_open_reg"), false, func() {
+								m.OpenRegeditAction(it)
+							})
+						}
+						if cmd := firstNonEmptyStr(it.UninstallString, it.QuietUninstallString, it.PackageFullName); cmd != "" {
+							uikit.RenderPillButton(p, "swd-copy", uikit.IconCopy, i18n.T("t_software_btn_copy_cmd"), false, func() {
+								m.copyText(i18n.T("t_software_field_uninstall_cmd"), cmd)
+							})
+						}
+						if it.WebsiteURL() != "" {
+							uikit.RenderPillButton(p, "swd-web", uikit.IconExternalLink, i18n.T("t_software_btn_open_web"), false, func() {
+								m.OpenWebsiteAction(it)
+							})
+						}
+					})
+
+					ui.Column().Style(style.Width(style.Fill), style.Padding(9, 10), style.Gap(6), style.Radius(8), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+						sizeText := softwaremgr.FormatBytes(it.SizeBytes)
+						if m.ws.MeasuringID == it.ID {
+							sizeText += " · " + i18n.T("t_software_measuring_size")
+						}
+						renderDetailKV(p, i18n.T("t_software_field_source"), sourceLabel(it.Source)+" · "+strings.ToUpper(firstNonEmptyStr(it.Arch, "-")))
+						renderDetailKV(p, i18n.T("t_software_field_installer"), installerKindLabel(it.InstallerKind))
+						renderDetailKV(p, i18n.T("t_software_field_scope"), scopeLabel(it.Scope))
+						renderDetailKV(p, i18n.T("t_software_field_size"), sizeText)
+						renderDetailKV(p, i18n.T("t_software_field_date"), firstNonEmptyStr(it.InstallDate, "-"))
+						if it.WingetID != "" {
+							wgVal := it.WingetID
+							if it.WingetAvailable != "" {
+								wgVal += " → " + it.WingetAvailable
+							}
+							renderDetailKV(p, "WinGet ID", wgVal)
+						}
+					})
+
+					if it.InstallLocation != "" {
+						renderMonoDetailBlock(p, i18n.T("t_software_field_install_dir"), it.InstallLocation, func() {
+							m.copyText(i18n.T("t_software_field_install_dir"), it.InstallLocation)
+						}, "swd-cp-dir")
+					}
+					if it.HasWin32Registry() {
+						renderMonoDetailBlock(p, i18n.T("t_software_field_reg_path"), it.FullRegistryPath(), func() {
+							m.copyText(i18n.T("t_software_field_reg_path"), it.FullRegistryPath())
+						}, "swd-cp-reg")
+					}
+					if it.PackageFullName != "" {
+						renderMonoDetailBlock(p, i18n.T("t_software_field_pkg_name"), it.PackageFullName, func() {
+							m.copyText(i18n.T("t_software_field_pkg_name"), it.PackageFullName)
+						}, "swd-cp-pkg")
+					}
+					if it.UninstallString != "" {
+						renderMonoDetailBlock(p, i18n.T("t_software_field_uninstall_cmd"), it.UninstallString, func() {
+							m.copyText(i18n.T("t_software_field_uninstall_cmd"), it.UninstallString)
+						}, "swd-cp-un")
+					}
+					if plan := softwaremgr.BuildUninstallPlan(it, softwaremgr.UninstallQuiet); plan.Supported {
+						renderMonoDetailBlock(p, i18n.T("t_software_field_quiet_cmd"), plan.DisplayCommand, func() {
+							m.copyText(i18n.T("t_software_field_quiet_cmd"), plan.DisplayCommand)
+						}, "swd-cp-qu")
+					}
+				})
+			})
+		})
 	})
 }
 
-func resolveSoftwareFallbackIcon(p uikit.Palette, it softwaremgr.SoftwareEntry) (*ui.SVG, ui.Color, ui.Color) {
+func (m *Module) renderBatchSelectionBar(p uikit.Palette, checked []softwaremgr.SoftwareEntry, totalBytes int64) {
+
+	ui.Row().Selectable().Style(style.Width(style.Fill), style.Padding(8, 12), style.Gap(8), style.Radius(10), style.Align(style.Center), style.Wrap(true), style.Background(p.AccentSoft), style.BorderWidth(1), style.BorderColor(p.AccentBorder), style.NoShrink(true)).Children(func() {
+
+		ui.Icon(uikit.IconLayers).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Accent), style.NoShrink(true))
+
+		ui.Text(i18n.Tf("t_software_batch_bar_summary", i18n.Args{
+			"count": len(checked),
+			"size":  softwaremgr.FormatBytes(totalBytes),
+		})).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.FontFeatures("tnum"), style.TextColor(p.Text), style.Grow(1))
+		uikit.RenderDangerAction(p, "swb-quiet", uikit.IconBolt, i18n.T("t_software_btn_batch_quiet"), func() {
+			m.OpenBatchModal(true)
+		})
+
+		uikit.RenderPillButton(p, "swb-std", uikit.IconTrash, i18n.T("t_software_btn_batch_std"), false, func() {
+			m.OpenBatchModal(false)
+		})
+
+		uikit.RenderPillButton(p, "swb-clear", uikit.IconClose, i18n.T("t_software_btn_clear_sel"), false, func() {
+			m.clearSelection()
+		})
+
+	})
+}
+
+func (m *Module) renderSoftwareIcon(p uikit.Palette, it softwaremgr.SoftwareEntry, boxSize float32) {
+	resolveImg := func() ui.ImageSource {
+		if spec := it.IconSpec(); spec != "" {
+			return m.lookupOrScheduleAppIcon(spec)
+		}
+		if it.Source == softwaremgr.SourceAppX && it.AppXLogoRel != "" {
+			return m.lookupOrScheduleAppXLogo(it)
+		}
+		return nil
+	}
+	// 图标就绪时直出，未就绪时仅订阅 iconRev 局部就地替换，绝不触发列表重排或滚动重置
+	if img := resolveImg(); img != nil {
+		r := max(float32(5), boxSize*0.22)
+		ui.Box().Style(uikit.SizeAttr(boxSize, boxSize), style.Radius(r), style.Align(style.Center), style.Justify(style.Center), style.Overflow(style.Clip), style.NoShrink(true)).Children(func() {
+			uikit.Image(img).Style(uikit.SizeAttr(boxSize-2, boxSize-2))
+		})
+		return
+	}
+	if (it.IconSpec() != "" || (it.Source == softwaremgr.SourceAppX && it.AppXLogoRel != "")) && !m.isDemo() && !m.disableDesktop() && m.ws.iconCache != nil {
+		ui.DynamicOn(func() bool {
+			_ = m.iconRev.Get()
+			return resolveImg() != nil
+		}, func(ready bool) {
+			if ready {
+				if img := resolveImg(); img != nil {
+					r := max(float32(5), boxSize*0.22)
+					ui.Box().Style(uikit.SizeAttr(boxSize, boxSize), style.Radius(r), style.Align(style.Center), style.Justify(style.Center), style.Overflow(style.Clip), style.NoShrink(true)).Children(func() {
+						uikit.Image(img).Style(uikit.SizeAttr(boxSize-2, boxSize-2))
+					})
+					return
+				}
+			}
+			svg, bg, fg := resolveSoftwareFallbackIcon(p, it)
+			r := max(float32(5), boxSize*0.24)
+			ui.Box().Style(uikit.SizeAttr(boxSize, boxSize), style.Radius(r), style.Background(bg), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true)).Children(func() {
+				ui.Icon(svg).Style(uikit.SizeAttr(boxSize*0.60, boxSize*0.60), style.TextColor(fg))
+			})
+		})
+		return
+	}
+	svg, bg, fg := resolveSoftwareFallbackIcon(p, it)
+	r := max(float32(5), boxSize*0.24)
+	ui.Box().Style(uikit.SizeAttr(boxSize, boxSize), style.Radius(r), style.Background(bg), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true)).Children(func() {
+		ui.Icon(svg).Style(uikit.SizeAttr(boxSize*0.60, boxSize*0.60), style.TextColor(fg))
+	})
+}
+
+func resolveSoftwareFallbackIcon(p uikit.Palette, it softwaremgr.SoftwareEntry) (*ui.SVG, style.Color, style.Color) {
 	if it.IsOrphaned {
 		return uikit.IconAlert, p.WarningSoft, p.Warning
 	}
@@ -588,53 +892,72 @@ func resolveSoftwareFallbackIcon(p uikit.Palette, it softwaremgr.SoftwareEntry) 
 	}
 }
 
-func (m *Module) renderSourceBadge(c *ui.Context, p uikit.Palette, it softwaremgr.SoftwareEntry) {
+func (m *Module) renderSourceBadge(p uikit.Palette, it softwaremgr.SoftwareEntry) {
 	switch it.Source {
 	case softwaremgr.SourceAppX:
-		uikit.RenderTinyTag(c, p, p.CyanSoft, p.Cyan, i18n.T("t_software_source_appx"))
+		uikit.RenderTinyTag(p, p.CyanSoft, p.Cyan, i18n.T("t_software_source_appx"))
 	case softwaremgr.SourceWin32User:
-		uikit.RenderTinyTag(c, p, p.SuccessSoft, p.Success, i18n.T("t_software_source_user"))
+		uikit.RenderTinyTag(p, p.SuccessSoft, p.Success, i18n.T("t_software_source_user"))
 	case softwaremgr.SourceWin32X86:
-		uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextSecondary, "Win32 x86")
+		uikit.RenderTinyTag(p, p.SurfaceSub, p.TextSecondary, "Win32 x86")
 	default:
-		uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextSecondary, "Win32 x64")
+		uikit.RenderTinyTag(p, p.SurfaceSub, p.TextSecondary, "Win32 x64")
 	}
 }
 
-func renderSoftCheckbox(c *ui.Context, p uikit.Palette, key string, checked, disabled bool, label string) bool {
-	btn := ui.ButtonBase(c.Key(key)).Size(17, 17).Radius(4).Center().Shrink(0).Label(label)
-	if disabled {
-		btn.Background(p.SurfaceSub).Border(1, p.Divider).Opacity(0.45)
-	} else if checked {
-		btn.Background(p.Accent).Border(1, p.Accent).Cursor(ui.CursorPointer)
-	} else {
-		btn.Background(p.Canvas).Border(1, p.BorderStrong).Cursor(ui.CursorPointer)
+func renderSoftCheckbox(p uikit.Palette, key string, checked, disabled bool, label string, onClick func()) {
+	attrs := []style.Attr{
+		uikit.SizeAttr(17, 17),
+		style.Radius(4),
+		style.Align(style.Center),
+		style.Justify(style.Center),
+		style.NoShrink(true),
+		style.BorderWidth(1),
 	}
+	if disabled {
+		attrs = append(attrs, style.Background(p.SurfaceSub), style.BorderColor(p.Divider), style.Opacity(0.45))
+	} else if checked {
+		attrs = append(attrs, style.Background(p.Accent), style.BorderColor(p.Accent), style.Cursor(style.CursorPointer))
+	} else {
+		attrs = append(attrs, style.Background(p.Canvas), style.BorderColor(p.BorderStrong), style.Cursor(style.CursorPointer))
+	}
+	btn := ui.ButtonBase().Key(key).Style(attrs...).Label(label)
 	btn.Children(func() {
 		if checked && !disabled {
-			ui.Icon(c, uikit.IconCheck).Size(11, 11).TextColor(p.AccentText)
+
+			ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(11, 11), style.TextColor(p.AccentText))
 		}
 	})
-	return !disabled && btn.Clicked()
+	if !disabled && onClick != nil {
+		btn.OnClick(uikit.Action(onClick))
+	}
 }
 
-func renderDetailKV(c *ui.Context, p uikit.Palette, label, value string) {
-	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, label).Width(78).FontSize(p.FS(11)).TextColor(p.TextMuted).Shrink(0).SingleLine()
-		ui.Text(c, firstNonEmptyStr(value, "-")).FontSize(p.FS(11.5)).FontWeight(p.FW(500)).TextColor(p.Text).Grow(1).SingleLine()
+func renderDetailKV(p uikit.Palette, label, value string) {
+	ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {
+
+		ui.Text(label).Style(style.Width(78), style.FontSize(p.FS(11)), style.TextColor(p.TextMuted), style.NoShrink(true), style.SingleLine(true))
+
+		ui.Text(firstNonEmptyStr(value, "-")).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(500))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
 	})
 }
 
-func renderMonoDetailBlock(c *ui.Context, p uikit.Palette, label, value string, onCopy func(), key string) {
-	ui.Column(c).FillWidth().Gap(4).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-			ui.Text(c, label).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextSecondary).Grow(1).SingleLine()
-			if uikit.RenderPillButton(c, p, key, uikit.IconCopy, i18n.T("t_common_copy"), false) && onCopy != nil {
-				onCopy()
-			}
+func renderMonoDetailBlock(p uikit.Palette, label, value string, onCopy func(), key string) {
+	ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
+
+			ui.Text(label).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextSecondary), style.Grow(1), style.SingleLine(true))
+			uikit.RenderPillButton(p, key, uikit.IconCopy, i18n.T("t_common_copy"), false, func() {
+				if onCopy != nil {
+					onCopy()
+				}
+			})
+
 		})
-		ui.Box(c).FillWidth().Padding(6, 8).Radius(7).Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-			ui.Text(c, value).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).Direction(ui.LeftToRight)
+
+		ui.Box().Style(style.Width(style.Fill), style.Padding(6, 8), style.Radius(7), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+
+			ui.Text(value).Style(style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.Text)).Direction(ui.LeftToRight)
 		})
 	})
 }

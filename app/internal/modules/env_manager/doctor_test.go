@@ -11,6 +11,7 @@ import (
 )
 
 func TestScanAgentEnvConflictsStrictAllowlist(t *testing.T) {
+	t.Parallel()
 	state := WinEnvState{
 		IsAdmin: false,
 		Vars: []EnvVarEntry{
@@ -49,6 +50,7 @@ func TestScanAgentEnvConflictsStrictAllowlist(t *testing.T) {
 }
 
 func TestRunQuickstartDoctorGitVersionAndNodeChecks(t *testing.T) {
+	t.Parallel()
 	env := envscan.Environment{
 		ID:      "windows:local",
 		Kind:    envscan.KindWindows,
@@ -111,6 +113,7 @@ func TestRunQuickstartDoctorGitVersionAndNodeChecks(t *testing.T) {
 }
 
 func TestDecideChinaMirrorAndInstallPlans(t *testing.T) {
+	t.Parallel()
 	if !DecideChinaMirror(false, true, true, false) {
 		t.Fatalf("claude.ai 不可达且 npmmirror 可达时应推荐国内镜像")
 	}
@@ -134,6 +137,7 @@ func TestDecideChinaMirrorAndInstallPlans(t *testing.T) {
 }
 
 func TestNormalizePSExecutionPolicyRejectsErrorsAndMojibake(t *testing.T) {
+	t.Parallel()
 	if got, ok := NormalizePSExecutionPolicy("  remotesigned \r\n"); !ok || got != "RemoteSigned" {
 		t.Fatalf("合法策略应规范化为 RemoteSigned，实际 (%q, %v)", got, ok)
 	}
@@ -152,6 +156,7 @@ func TestNormalizePSExecutionPolicyRejectsErrorsAndMojibake(t *testing.T) {
 }
 
 func TestDoctorPreferenceEnvVarsAndIgnoreFilter(t *testing.T) {
+	t.Parallel()
 	env := envscan.Environment{
 		ID:      "windows:local",
 		Kind:    envscan.KindWindows,
@@ -192,6 +197,7 @@ func TestDoctorPreferenceEnvVarsAndIgnoreFilter(t *testing.T) {
 }
 
 func TestResolvePSExecutionPolicyOfficialPrecedenceAndPwsh(t *testing.T) {
+	t.Parallel()
 	// 1. MachinePolicy 必须严格优先于 ProcessPolicy 和 CurrentUser（修复 Process 误置于组策略之前的缺陷）
 	st := ResolvePSExecutionPolicy(PSExecutionPolicySources{
 		MachinePolicy: "Restricted",
@@ -227,6 +233,7 @@ func TestResolvePSExecutionPolicyOfficialPrecedenceAndPwsh(t *testing.T) {
 }
 
 func TestSavePSPolicySnapshotRecordsPriorExistenceAndValue(t *testing.T) {
+	t.Parallel()
 	snapDir := t.TempDir()
 	snapPath, err := SavePSPolicySnapshot(snapDir, PSPolicySnapshotPayload{
 		Summary:      "Set CurrentUser PowerShell ExecutionPolicy to RemoteSigned",
@@ -255,6 +262,7 @@ func TestSavePSPolicySnapshotRecordsPriorExistenceAndValue(t *testing.T) {
 }
 
 func TestDoctorChecksUVRequirementForPythonCLIs(t *testing.T) {
+	t.Parallel()
 	env := envscan.Environment{
 		ID:      "windows:local",
 		Kind:    envscan.KindWindows,

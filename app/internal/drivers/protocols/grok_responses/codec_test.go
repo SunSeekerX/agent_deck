@@ -76,3 +76,27 @@ func TestGrokResponsesFamilyAndSanitization(t *testing.T) {
 		t.Fatalf("EncodeRequest leaked Grok-forbidden fields: %s", encoded)
 	}
 }
+
+func TestGrokResponsesSameProtocolZeroCopyFastPath(t *testing.T) {
+	gc := grokresponses.New()
+
+	// Clean Grok body with same model must return byte-verbatim original slice without re-marshaling.
+	clean := []byte(`{"z_order":1,"model":"grok-4.7","input":[{"type":"message","role":"user","content":"hi"}]}`)
+	patched := gc.PatchSameProtocolBody(clean, "grok-4.7", "grok-4.7")
+	if string(patched) != string(clean) {
+		t.Fatalf("expected byte-verbatim zero-copy passthrough for clean Grok body, got %s", patched)
+	}
+
+	// Clean Grok body with model change must preserve unknown fields while updating model.
+	retargeted := gc.PatchSameProtocolBody(clean, "grok-4.7", "grok-4.8")
+	if !strings.Contains(string(retargeted), `"model":"grok-4.8"`) || !strings.Contains(string(retargeted), `"z_order":1`) {
+		t.Fatalf("expected clean model patch to preserve fields, got %s", retargeted)
+	}
+
+	// grok-4.5 with stop field must still trigger sanitization even when model is unchanged.
+	withStop := []byte(`{"model":"grok-4.5","stop":["END"],"input":"hi"}`)
+	sanitized := gc.PatchSameProtocolBody(withStop, "grok-4.5", "grok-4.5")
+	if strings.Contains(string(sanitized), `"stop"`) {
+		t.Fatalf("expected stop stripped for grok-4.5, got %s", sanitized)
+	}
+}

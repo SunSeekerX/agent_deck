@@ -12,9 +12,14 @@ import (
 )
 
 func TestClassifyInstallKindAndLaunchCapabilities(t *testing.T) {
+	t.Parallel()
 	claudeSpec, _ := FindSpec("claude")
 	kiroSpec, _ := FindSpec("kiro")
+	kiroCLISpec, _ := FindSpec("kiro_cli")
 	cursorSpec, _ := FindSpec("cursor")
+	cursorCLISpec, _ := FindSpec("cursor_cli")
+	agySpec, _ := FindSpec("antigravity")
+	agyCLISpec, _ := FindSpec("antigravity_cli")
 	desktopSpec, _ := FindSpec("claude_desktop")
 	clineSpec, _ := FindSpec("cline")
 
@@ -27,23 +32,43 @@ func TestClassifyInstallKindAndLaunchCapabilities(t *testing.T) {
 	if got := classifyInstallKind(cursorSpec, true, false); got != InstallKindIDE {
 		t.Fatalf("cursor kind = %q, want ide", got)
 	}
-	if got := classifyInstallKind(kiroSpec, true, true); got != InstallKindHybrid {
-		t.Fatalf("kiro hybrid kind = %q, want hybrid", got)
+	if got := classifyInstallKind(cursorCLISpec, false, true); got != InstallKindCLI {
+		t.Fatalf("cursor_cli kind = %q, want cli", got)
+	}
+	if got := classifyInstallKind(kiroSpec, true, true); got != InstallKindIDE {
+		t.Fatalf("kiro IDE kind = %q, want ide (never hybrid)", got)
+	}
+	if got := classifyInstallKind(kiroCLISpec, true, true); got != InstallKindCLI {
+		t.Fatalf("kiro_cli kind = %q, want cli (never hybrid)", got)
+	}
+	if got := classifyInstallKind(agySpec, true, true); got != InstallKindIDE {
+		t.Fatalf("antigravity IDE kind = %q, want ide (never hybrid)", got)
+	}
+	if got := classifyInstallKind(agyCLISpec, true, true); got != InstallKindCLI {
+		t.Fatalf("antigravity_cli kind = %q, want cli (never hybrid)", got)
 	}
 	if got := classifyInstallKind(clineSpec, true, true); got != InstallKindExtension {
 		t.Fatalf("cline extension kind = %q, want extension", got)
 	}
 
-	agHybrid := DiscoveredAgent{
+	agKiroIDE := DiscoveredAgent{
 		Spec:          kiroSpec,
-		InstallKind:   InstallKindHybrid,
+		InstallKind:   InstallKindIDE,
 		HasDesktopApp: true,
 		AppExePath:    `C:\Kiro\Kiro.exe`,
-		HasCLI:        true,
-		CLIPath:       `C:\bin\kiro-cli.exe`,
 	}
-	if !agHybrid.CanLaunchApp() || !agHybrid.CanLaunchCLI() {
-		t.Fatalf("hybrid agent should allow both app and cli launch: app=%v cli=%v", agHybrid.CanLaunchApp(), agHybrid.CanLaunchCLI())
+	if !agKiroIDE.CanLaunchApp() || agKiroIDE.CanLaunchCLI() {
+		t.Fatalf("Kiro IDE should launch app only: app=%v cli=%v", agKiroIDE.CanLaunchApp(), agKiroIDE.CanLaunchCLI())
+	}
+
+	agKiroCLI := DiscoveredAgent{
+		Spec:        kiroCLISpec,
+		InstallKind: InstallKindCLI,
+		HasCLI:      true,
+		CLIPath:     `C:\Users\demo\AppData\Local\Kiro-Cli\kiro-cli.exe`,
+	}
+	if agKiroCLI.CanLaunchApp() || !agKiroCLI.CanLaunchCLI() {
+		t.Fatalf("Kiro CLI should launch CLI only: app=%v cli=%v", agKiroCLI.CanLaunchApp(), agKiroCLI.CanLaunchCLI())
 	}
 
 	agDeskOnly := DiscoveredAgent{
@@ -89,6 +114,7 @@ func makeTempGeminiAgent(t *testing.T, home string) DiscoveredAgent {
 }
 
 func TestConfigProfileCaptureMatchSwitchAndRollback(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	dataDir := filepath.Join(root, "data")
@@ -238,6 +264,7 @@ func TestConfigProfileCaptureMatchSwitchAndRollback(t *testing.T) {
 }
 
 func TestConfigProfileRejectsCorruptAndCrossEnv(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	dataDir := filepath.Join(root, "data")
@@ -286,6 +313,7 @@ func TestConfigProfileRejectsCorruptAndCrossEnv(t *testing.T) {
 }
 
 func TestConfigProfileConcurrentSwitchSerialization(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	dataDir := filepath.Join(root, "data")

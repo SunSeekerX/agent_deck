@@ -70,7 +70,12 @@ func OpenURL(rawURL string) error {
 }
 
 // OpenTerminal 在非 Windows 平台非阻塞启动交互式终端
-func OpenTerminal(workDir, command, _ string, env envscan.Environment) error {
+func OpenTerminal(workDir, command, terminalProfile string, env envscan.Environment) error {
+	return OpenTerminalWithEnv(workDir, command, terminalProfile, env, nil)
+}
+
+// OpenTerminalWithEnv 在非 Windows 平台非阻塞启动交互式终端并支持覆写子进程环境
+func OpenTerminalWithEnv(workDir, command, _ string, env envscan.Environment, processEnv []string) error {
 	workDir = strings.TrimSpace(workDir)
 	if workDir == "" {
 		workDir = strings.TrimSpace(env.HomeDir)
@@ -108,6 +113,9 @@ func OpenTerminal(workDir, command, _ string, env envscan.Environment) error {
 			cmd = exec.Command("bash", "-lc", shellCmd)
 		}
 	}
+	if len(processEnv) > 0 {
+		cmd.Env = processEnv
+	}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("启动终端失败: %w", err)
 	}
@@ -116,7 +124,7 @@ func OpenTerminal(workDir, command, _ string, env envscan.Environment) error {
 
 // OpenInExternalWT 在非 Windows 平台回退调用系统外部终端
 func OpenInExternalWT(opts ExternalWTOptions) error {
-	return OpenTerminal(opts.WorkDir, opts.Command, "auto", opts.Env)
+	return OpenTerminalWithEnv(opts.WorkDir, opts.Command, "auto", opts.Env, opts.ProcessEnv)
 }
 
 // DetectRunningProcesses 在 Linux 平台通过 /proc 纯 Go 检测匹配进程 PID（零子进程开销）
@@ -188,7 +196,25 @@ func matchRunningPIDs(byName map[string][]int, names []string) []int {
 }
 
 func matchRunningPIDsForSpec(byName map[string][]int, spec AgentSpec) []int {
-	return matchRunningPIDs(byName, spec.ProcessNames)
+	pids := matchRunningPIDs(byName, spec.ProcessNames)
+	if !strings.EqualFold(strings.TrimSpace(spec.ID), "cursor_cli") || runtime.GOOS != "linux" {
+		return pids
+	}
+	seen := make(map[int]bool, len(pids))
+	for _, pid := range pids {
+		seen[pid] = true
+	}
+	for _, pid := range byName["node"] {
+		if seen[pid] {
+			continue
+		}
+		if exe, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe")); err == nil && isCursorCLIExePath(exe) {
+			seen[pid] = true
+			pids = append(pids, pid)
+		}
+	}
+	sort.Ints(pids)
+	return pids
 }
 
 // GracefulRestartAgent 优雅重启指定 Agent 桌面应用

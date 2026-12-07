@@ -20,16 +20,24 @@ type Module struct {
 	host      host.HostContext
 	diskWS    diskWorkspaceState
 	analytics diskAnalyticsState
+
+	sidebarRev   uikit.Rev
+	headerRev    uikit.Rev
+	contentRev   uikit.Rev
+	analyticsRev uikit.Rev
+	modalRev     uikit.Rev
+	iconRev      uikit.Rev
 }
 
 var (
-	_ host.Feature          = (*Module)(nil)
-	_ host.OverlayProvider  = (*Module)(nil)
-	_ host.LifecycleHook    = (*Module)(nil)
-	_ host.DemoLoader       = (*Module)(nil)
-	_ host.CommandProvider  = (*Module)(nil)
-	_ host.RouteReceiver    = (*Module)(nil)
-	_ host.ShortcutProvider = (*Module)(nil)
+	_ host.Feature            = (*Module)(nil)
+	_ host.OverlayProvider    = (*Module)(nil)
+	_ host.LifecycleHook      = (*Module)(nil)
+	_ host.DemoLoader         = (*Module)(nil)
+	_ host.CommandProvider    = (*Module)(nil)
+	_ host.RouteReceiver      = (*Module)(nil)
+	_ host.ShortcutProvider   = (*Module)(nil)
+	_ host.DiskLensBridgePort = (*Module)(nil)
 )
 
 // New 创建空间占用分析垂直业务积木实例。
@@ -68,6 +76,9 @@ func (m *Module) Meta() host.ModuleMeta {
 // Init 绑定宿主上下文并按运行模式初始化规则管理器与演示数据。
 func (m *Module) Init(h host.HostContext) error {
 	m.host = h
+	if h != nil {
+		host.ProvideService[host.DiskLensBridgePort](h, m)
+	}
 	rulesDir := ""
 	if h != nil && !h.IsDemo() {
 		rulesDir = h.Layout().RulesDir
@@ -80,19 +91,19 @@ func (m *Module) Init(h host.HostContext) error {
 }
 
 // Render 渲染空间占用分析与文件浏览主界面。
-func (m *Module) Render(c *ui.Context, p uikit.Palette) {
-	m.renderDiskModule(c, p)
+func (m *Module) Render(p uikit.Palette) {
+	m.renderDiskModule(p)
 }
 
 // RegisterOverlays 向宿主统一浮层栈注册空间分析模块的全部模态弹窗。
-func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit.Palette]) {
+func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 	if stack == nil {
 		return
 	}
 	stack.Register(host.OverlaySpec{
-		ID:     "disk.delete",
-		Kind:   uistore.OverlayModal,
-		Order:  36,
+		ID:   "disk.delete",
+		Kind: uistore.OverlayModal,
+		Order: 36,
 		IsOpen: func() bool { return m.diskWS.DeleteModal.Open },
 		OnEscape: func() bool {
 			if !m.diskWS.DeleteModal.Open {
@@ -100,29 +111,31 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit
 			}
 			if !m.diskWS.DeleteModal.Busy {
 				m.diskWS.DeleteModal.Open = false
+				m.modalRev.Bump()
 			}
 			return true
 		},
 		Render: m.renderDiskDeleteModal,
 	})
 	stack.Register(host.OverlaySpec{
-		ID:     "disk.tag",
-		Kind:   uistore.OverlayModal,
-		Order:  36,
+		ID:   "disk.tag",
+		Kind: uistore.OverlayModal,
+		Order: 36,
 		IsOpen: func() bool { return m.diskWS.TagModal.Open },
 		OnEscape: func() bool {
 			if !m.diskWS.TagModal.Open {
 				return false
 			}
 			m.diskWS.TagModal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderDiskTagModal,
 	})
 	stack.Register(host.OverlaySpec{
-		ID:     "disk.rules",
-		Kind:   uistore.OverlayModal,
-		Order:  36,
+		ID:   "disk.rules",
+		Kind: uistore.OverlayModal,
+		Order: 36,
 		IsOpen: func() bool { return m.diskWS.RulesModal.Open },
 		OnEscape: func() bool {
 			if !m.diskWS.RulesModal.Open {
@@ -130,29 +143,31 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit
 			}
 			if !m.diskWS.RulesModal.Syncing {
 				m.diskWS.RulesModal.Open = false
+				m.modalRev.Bump()
 			}
 			return true
 		},
 		Render: m.renderDiskRulesModal,
 	})
 	stack.Register(host.OverlaySpec{
-		ID:     "disk.vhdx",
-		Kind:   uistore.OverlayModal,
-		Order:  36,
+		ID:   "disk.vhdx",
+		Kind: uistore.OverlayModal,
+		Order: 36,
 		IsOpen: func() bool { return m.diskWS.VHDXModal.Open },
 		OnEscape: func() bool {
 			if !m.diskWS.VHDXModal.Open {
 				return false
 			}
 			m.diskWS.VHDXModal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderDiskVHDXModal,
 	})
 	stack.Register(host.OverlaySpec{
-		ID:     "disk.new_folder",
-		Kind:   uistore.OverlayModal,
-		Order:  36,
+		ID:   "disk.new_folder",
+		Kind: uistore.OverlayModal,
+		Order: 36,
 		IsOpen: func() bool { return m.diskWS.NewFolderModal.Open },
 		OnEscape: func() bool {
 			if !m.diskWS.NewFolderModal.Open {
@@ -160,15 +175,16 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit
 			}
 			if !m.diskWS.NewFolderModal.Busy {
 				m.diskWS.NewFolderModal.Open = false
+				m.modalRev.Bump()
 			}
 			return true
 		},
 		Render: m.renderDiskNewFolderModal,
 	})
 	stack.Register(host.OverlaySpec{
-		ID:     "disk.rename",
-		Kind:   uistore.OverlayModal,
-		Order:  36,
+		ID:   "disk.rename",
+		Kind: uistore.OverlayModal,
+		Order: 36,
 		IsOpen: func() bool { return m.diskWS.RenameModal.Open },
 		OnEscape: func() bool {
 			if !m.diskWS.RenameModal.Open {
@@ -176,6 +192,7 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit
 			}
 			if !m.diskWS.RenameModal.Busy {
 				m.diskWS.RenameModal.Open = false
+				m.modalRev.Bump()
 			}
 			return true
 		},
@@ -222,9 +239,10 @@ func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
 	return nil
 }
 
-// Shutdown 有序取消全部在途扫盘、重复文件扫描、扩展名统计与增长对比后台任务。
+// Shutdown 有序取消全部在途扫盘、异步搜索、重复文件扫描、扩展名统计与增长对比后台任务。
 func (m *Module) Shutdown(_ context.Context) error {
 	m.StopScan()
+	m.stopDiskFlatSearchLocked()
 	m.StopDuplicateScan()
 	m.analytics.DiskExtRunner.Cancel()
 	m.analytics.DiskGrowthRunner.Cancel()
@@ -296,11 +314,11 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "disk lens space storage analyzer mft wsl vhdx folder",
 			Icon:     uikit.IconDisk,
 			Priority: 80,
-			Execute: func(_ *ui.Context) {
+			Execute: uikit.Action(func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleDisk, nil)
 				}
-			},
+			}),
 		},
 		{
 			ID:       "disk.scan_selected",
@@ -311,12 +329,12 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "disk scan analyze space mft drive",
 			Icon:     uikit.IconBolt,
 			Priority: 70,
-			Execute: func(_ *ui.Context) {
+			Execute: uikit.Action(func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleDisk, nil)
 				}
 				m.StartSelectedScan()
-			},
+			}),
 		},
 		{
 			ID:       "disk.pick_folder",
@@ -327,12 +345,12 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "disk pick folder scan directory size",
 			Icon:     uikit.IconFolderPlus,
 			Priority: 66,
-			Execute: func(_ *ui.Context) {
+			Execute: uikit.Action(func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleDisk, nil)
 				}
 				m.PickFolderAndScan()
-			},
+			}),
 		},
 		{
 			ID:       "disk.rules",
@@ -343,12 +361,12 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "disk rules attribution sync custom",
 			Icon:     uikit.IconTag,
 			Priority: 60,
-			Execute: func(_ *ui.Context) {
+			Execute: uikit.Action(func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleDisk, nil)
 				}
 				m.OpenRulesModal()
-			},
+			}),
 		},
 		{
 			ID:       "disk.check_lock",
@@ -359,35 +377,19 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "disk file lock handle unlock process",
 			Icon:     uikit.IconKey,
 			Priority: 62,
-			Execute: func(_ *ui.Context) {
+			Execute: uikit.Action(func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleDisk, nil)
 				}
 				inBrowse := m.diskWS.BrowseMode || m.diskWS.ActiveTree == nil
 				m.TriggerLockInspect(m.diskWS.ActiveTree, inBrowse)
-			},
+			}),
 		},
 	}
 }
 
-// HandleShortcut 在空间分析模块处于活跃态时处理 Esc 清除多选区。
-func (m *Module) HandleShortcut(c *ui.Context) bool {
-	if c == nil || m.host == nil || m.host.ActiveModule() != host.ModuleDisk {
-		return false
-	}
-	if m.hasBlockingModal() || c.FocusTakesText() {
-		return false
-	}
-	if c.Shortcut(0, ui.KeyEscape) {
-		if m.diskWS.BrowseMode && m.diskBrowseSelectedCount() > 0 {
-			m.clearDiskBrowseSelection()
-			return true
-		}
-		if !m.diskWS.BrowseMode && m.diskSelectedCount() > 0 {
-			m.clearDiskSelection()
-			return true
-		}
-	}
+// HandleShortcut 满足 host.ShortcutProvider 契约；空间分析模块的全部快捷键（含 Esc 清除多选区）已由视图内 ui.Shortcut 统一托管。
+func (m *Module) HandleShortcut() bool {
 	return false
 }
 
@@ -404,6 +406,30 @@ func (m *Module) StartSelectedScan() {
 // StopScan 取消当前正在进行的扫描任务。
 func (m *Module) StopScan() {
 	m.StopDiskScan()
+}
+
+// DiscoverWSLVHDX 实现 host.DiskLensBridgePort，暴露已探测到的 WSL2 ext4.vhdx 磁盘摘要供垃圾清理重型维护卡片联动。
+func (m *Module) DiscoverWSLVHDX() []host.DiskWSLVHDXInfo {
+	targets := disklens.DiscoverTargets(true)
+	var out []host.DiskWSLVHDXInfo
+	for _, t := range targets {
+		if t.Kind != disklens.TargetWSL || strings.TrimSpace(t.VHDXPath) == "" {
+			continue
+		}
+		out = append(out, host.DiskWSLVHDXInfo{
+			Distro:    t.Distro,
+			VHDXPath:  t.VHDXPath,
+			SizeBytes: t.VHDXPhysical,
+		})
+	}
+	return out
+}
+
+// OpenPathInDiskLens 实现 host.DiskLensBridgePort，跳转到空间分析并对指定目录发起分析。
+func (m *Module) OpenPathInDiskLens(path string) {
+	if m.host != nil {
+		m.host.Navigate(host.ModuleDisk, path)
+	}
 }
 
 // --- 宿主桥接辅助方法 ---
@@ -464,7 +490,15 @@ func (m *Module) window() *mygo.Window {
 	return nil
 }
 
-func (m *Module) updateUI(fn func()) {
+func (m *Module) bumpAllScoped() {
+	m.sidebarRev.Bump()
+	m.headerRev.Bump()
+	m.contentRev.Bump()
+	m.analyticsRev.Bump()
+	m.modalRev.Bump()
+}
+
+func (m *Module) runOnUI(fn func()) {
 	if fn == nil {
 		return
 	}
@@ -473,6 +507,22 @@ func (m *Module) updateUI(fn func()) {
 		return
 	}
 	fn()
+}
+
+func (m *Module) updateUI(fn func()) {
+	if fn == nil {
+		return
+	}
+	if m.host != nil {
+		m.host.UpdateUI(func() {
+			fn()
+			m.bumpAllScoped()
+			uikit.BumpChrome()
+		})
+		return
+	}
+	fn()
+	m.bumpAllScoped()
 }
 
 func (m *Module) toast(title, desc, kind string) {
@@ -530,19 +580,32 @@ func (m *Module) formatShortTime(ms int64) string {
 	return uikit.FormatShortTime(ms, loc)
 }
 
-func (m *Module) modalWidth(c *ui.Context, cjkW, nonCJKDelta float32) float32 {
+func (m *Module) modalWidth(cjkW, nonCJKDelta float32) float32 {
+	c := ui.Current()
 	w := cjkW
 	if !m.isCJK() {
 		w += nonCJKDelta
 	}
-	winW, _ := c.Size()
-	if winW > 0 && winW-32 < w {
-		w = max(float32(300), winW-32)
+	if c != nil {
+		winW := c.Size().Peek().Width
+		if winW > 0 && winW-32 < w {
+			w = max(float32(300), winW-32)
+		}
 	}
 	return w
 }
 
-func (m *Module) renderDiskEntryIcon(c *ui.Context, p uikit.Palette, attr *disklens.Attribution, isDir bool, boxSize float32) {
+func (m *Module) hasDecodedDiskExeIcon(exePath string) bool {
+	if exePath == "" {
+		return false
+	}
+	m.diskWS.iconMu.RLock()
+	ok := m.diskWS.decodedIcons[exePath] != nil
+	m.diskWS.iconMu.RUnlock()
+	return ok
+}
+
+func (m *Module) renderDiskEntryIcon(p uikit.Palette, attr *disklens.Attribution, isDir bool, boxSize float32) {
 	var spec *uikit.DiskEntryIconSpec
 	if attr != nil {
 		spec = &uikit.DiskEntryIconSpec{
@@ -554,7 +617,17 @@ func (m *Module) renderDiskEntryIcon(c *ui.Context, p uikit.Palette, attr *diskl
 			LookupExeIcon: m.lookupOrScheduleDiskExeIcon,
 		}
 	}
-	uikit.RenderDiskEntryIcon(c, p, spec, isDir, boxSize)
+	if attr != nil && attr.ExeIconPath != "" {
+		exePath := attr.ExeIconPath
+		ui.DynamicOn(func() bool {
+			m.iconRev.Track()
+			return m.hasDecodedDiskExeIcon(exePath)
+		}, func(_ bool) {
+			uikit.RenderDiskEntryIcon(p, spec, isDir, boxSize)
+		})
+		return
+	}
+	uikit.RenderDiskEntryIcon(p, spec, isDir, boxSize)
 }
 
 func (m *Module) lookupOrScheduleDiskExeIcon(exePath string) ui.ImageSource {
@@ -578,7 +651,9 @@ func (m *Module) lookupOrScheduleDiskExeIcon(exePath string) ui.ImageSource {
 		}
 		m.diskWS.decodedIcons[spec] = decoded
 		m.diskWS.iconMu.Unlock()
-		m.updateUI(func() {})
+		m.runOnUI(func() {
+			m.iconRev.Bump()
+		})
 	}); ok && len(pngBytes) > 0 {
 		if decoded, err := ui.DecodeImage(pngBytes); err == nil && decoded != nil {
 			m.diskWS.iconMu.Lock()

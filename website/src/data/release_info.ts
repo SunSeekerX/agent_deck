@@ -170,7 +170,7 @@ export interface CliCommandExample {
   enLabel: string
 }
 
-export const CLI_QUICK_COMMANDS: CliCommandExample[] = [
+export const CLI_QUICK_COMMANDS = [
   {
     id: 'portable',
     command: '.\\agent_deck.exe --portable',
@@ -195,4 +195,4 @@ export const CLI_QUICK_COMMANDS: CliCommandExample[] = [
     zhLabel: '启用内置只读本地 MCP Server（stdio 传输，向外部 AI 提供跨 Agent 记忆检索）',
     enLabel: 'Run built-in read-only local MCP Server (stdio) for cross-agent memory recall',
   },
-]
+] as const satisfies readonly CliCommandExample[]

@@ -313,7 +313,7 @@ func (c *sshConfigCollector) parseFile(filePath string, depth int, outerConds []
 	c.activeStack[stackKey] = true
 	defer delete(c.activeStack, stackKey)
 
-	content := strings.TrimPrefix(string(raw), "\uFEFF")
+	content, _ := DecodeImportBytes(raw)
 	curPatterns := []string{"*"}
 	inActiveHost := false
 	inUnsupportedMatch := false
@@ -567,6 +567,36 @@ func isSafeSSHJumpHop(hop string) bool {
 	return true
 }
 
+func splitJumpHopTargetPort(hop string) (target string, port string) {
+	// 解析 [user@]host[:port] 或 [user@][ipv6]:port，保留 user@ 前缀供 ssh -p <port> -W %h:%p 使用
+	userPrefix := ""
+	hostPart := hop
+	if at := strings.IndexByte(hop, '@'); at >= 0 {
+		userPrefix = hop[:at+1]
+		hostPart = hop[at+1:]
+	}
+	if strings.HasPrefix(hostPart, "[") {
+		if closeIdx := strings.IndexByte(hostPart, ']'); closeIdx > 1 {
+			h := hostPart[1:closeIdx]
+			rest := hostPart[closeIdx+1:]
+			if strings.HasPrefix(rest, ":") {
+				if p, err := strconv.Atoi(rest[1:]); err == nil && p > 0 && p <= 65535 {
+					return userPrefix + h, strconv.Itoa(p)
+				}
+			}
+			return userPrefix + h, ""
+		}
+	}
+	if strings.Count(hostPart, ":") == 1 {
+		if idx := strings.LastIndexByte(hostPart, ':'); idx > 0 {
+			if p, err := strconv.Atoi(hostPart[idx+1:]); err == nil && p > 0 && p <= 65535 {
+				return userPrefix + hostPart[:idx], strconv.Itoa(p)
+			}
+		}
+	}
+	return hop, ""
+}
+
 func buildSSHProxyJumpCommand(proxyJump string) string {
 	pj := strings.TrimSpace(proxyJump)
 	if pj == "" || strings.EqualFold(pj, "none") {
@@ -584,10 +614,54 @@ func buildSSHProxyJumpCommand(proxyJump string) string {
 	if len(hops) == 0 {
 		return ""
 	}
-	if len(hops) == 1 {
-		return "ssh -W %h:%p " + hops[0]
+	lastTarget, lastPort := splitJumpHopTargetPort(hops[len(hops)-1])
+	portFlag := ""
+	if lastPort != "" {
+		portFlag = "-p " + lastPort + " "
 	}
-	return "ssh -J " + strings.Join(hops[:len(hops)-1], ",") + " -W %h:%p " + hops[len(hops)-1]
+	if len(hops) == 1 {
+		return "ssh " + portFlag + "-W %h:%p " + lastTarget
+	}
+	return "ssh -J " + strings.Join(hops[:len(hops)-1], ",") + " " + portFlag + "-W %h:%p " + lastTarget
+}
+
+// ResolveProxyJump 解析 ssh -J / ProxyJump 规格：单跳命中已知主机时优先绑定托管 JumpHostID，
+// 否则构造经过注入校验的 OpenSSH ProxyCommand（支持 user@host:port 与多跳逗号链）。
+func ResolveProxyJump(jumpSpec string, knownHosts []HostProfile) (jumpHostID string, proxyType ProxyType, proxyCmd string) {
+	pj := strings.TrimSpace(jumpSpec)
+	if pj == "" || strings.EqualFold(pj, "none") {
+		return "", ProxyNone, ""
+	}
+	if !strings.Contains(pj, ",") {
+		targetNoPort, portStr := splitJumpHopTargetPort(pj)
+		jumpUser := ""
+		jumpHost := targetNoPort
+		if at := strings.IndexByte(targetNoPort, '@'); at >= 0 {
+			jumpUser = strings.TrimSpace(targetNoPort[:at])
+			jumpHost = strings.TrimSpace(targetNoPort[at+1:])
+		}
+		jumpPort := 0
+		if portStr != "" {
+			jumpPort, _ = strconv.Atoi(portStr)
+		}
+		for _, kh := range knownHosts {
+			id := strings.TrimSpace(kh.ID)
+			if id == "" {
+				continue
+			}
+			nameMatch := strings.EqualFold(strings.TrimSpace(kh.Name), pj)
+			hostMatch := strings.EqualFold(strings.TrimSpace(kh.Host), jumpHost) &&
+				(jumpPort == 0 || kh.EffectivePort() == jumpPort) &&
+				(jumpUser == "" || strings.EqualFold(strings.TrimSpace(kh.User), jumpUser))
+			if nameMatch || hostMatch {
+				return id, ProxyNone, ""
+			}
+		}
+	}
+	if built := buildSSHProxyJumpCommand(pj); built != "" {
+		return "", ProxyCommand, built
+	}
+	return "", ProxyNone, ""
 }
 
 // ConvertExternalSSHConfigToProfile 将 ~/.ssh/config 只读发现条目一键转为受管 HostProfile 模板
@@ -651,20 +725,19 @@ func ConvertExternalSSHConfigToProfileWithHosts(e ExternalSSHConfigHost, folderI
 		return prof
 	}
 	pj := strings.TrimSpace(e.ProxyJump)
-	if pj == "" || strings.EqualFold(pj, "none") || strings.Contains(pj, ",") {
+	if pj == "" || strings.EqualFold(pj, "none") {
 		return prof
 	}
-	for _, kh := range knownHosts {
-		id := strings.TrimSpace(kh.ID)
-		if id == "" {
-			continue
-		}
-		if strings.EqualFold(strings.TrimSpace(kh.Name), pj) || strings.EqualFold(strings.TrimSpace(kh.Host), pj) {
-			prof.JumpHostID = id
-			prof.ProxyType = ProxyNone
-			prof.ProxyCommand = ""
-			return prof
-		}
+	jumpID, pType, pCmd := ResolveProxyJump(pj, knownHosts)
+	if jumpID != "" {
+		prof.JumpHostID = jumpID
+		prof.ProxyType = ProxyNone
+		prof.ProxyCommand = ""
+		return prof
+	}
+	if pType == ProxyCommand && pCmd != "" {
+		prof.ProxyType = pType
+		prof.ProxyCommand = pCmd
 	}
 	return prof
 }

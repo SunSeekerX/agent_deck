@@ -11,6 +11,7 @@ import (
 )
 
 func TestFolderBreadcrumbAndCycleProtection(t *testing.T) {
+	t.Parallel()
 	folders := []Folder{
 		{ID: "f-root", ParentID: "", Name: "生产环境"},
 		{ID: "f-gpu", ParentID: "f-root", Name: "GPU集群"},
@@ -58,6 +59,7 @@ func TestFolderBreadcrumbAndCycleProtection(t *testing.T) {
 }
 
 func TestResolveEffectiveHostInheritance(t *testing.T) {
+	t.Parallel()
 	folders := []Folder{
 		{
 			ID:                "f-prod",
@@ -141,6 +143,7 @@ func TestResolveEffectiveHostInheritance(t *testing.T) {
 }
 
 func TestNaturalSortAndCollectRecursive(t *testing.T) {
+	t.Parallel()
 	folders := []Folder{
 		{ID: "f2", ParentID: "f-root", Name: "rack10", SortOrder: 20},
 		{ID: "f1", ParentID: "f-root", Name: "rack2", SortOrder: 10},
@@ -191,6 +194,7 @@ func TestNaturalSortAndCollectRecursive(t *testing.T) {
 }
 
 func TestStoreTreeDragReorderBatchMoveDuplicateAndPermanentSort(t *testing.T) {
+	t.Parallel()
 	store, err := OpenStore(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -331,6 +335,7 @@ func TestStoreTreeDragReorderBatchMoveDuplicateAndPermanentSort(t *testing.T) {
 }
 
 func TestMemoryTreeHelpers(t *testing.T) {
+	t.Parallel()
 	folders := []Folder{
 		{ID: "f1", ParentID: "", Name: "Parent", SortOrder: 10},
 		{ID: "f2", ParentID: "f1", Name: "Child", SortOrder: 10},
@@ -391,6 +396,7 @@ func TestMemoryTreeHelpers(t *testing.T) {
 }
 
 func TestSSHConfigWatcherIncludeDepthAndRefresh(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	confDir := filepath.Join(dir, "conf.d")
 	if err := os.MkdirAll(confDir, 0o755); err != nil {
@@ -480,6 +486,7 @@ Host gpu-01
 }
 
 func TestSharedSessionsSanitizedExportAndLoad(t *testing.T) {
+	t.Parallel()
 	folders := []Folder{
 		{
 			ID:               "f-team",
@@ -574,6 +581,7 @@ hosts:
 }
 
 func TestMobaXtermExportAndExtendedBackupRoundTrip(t *testing.T) {
+	t.Parallel()
 	src, err := OpenStore(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -671,11 +679,20 @@ func TestMobaXtermExportAndExtendedBackupRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected MobaXterm content:\n%s", mobaRes.Content)
 	}
 	mobaPrev, err := ParseUniversalImport(nil, mobaRes.Content, "export.mxtsessions", ImportFormatAuto, "")
-	if err != nil || mobaPrev.DetectedFormat != ImportFormatMobaXterm || len(mobaPrev.Items) != 1 {
+	if err != nil || mobaPrev.DetectedFormat != ImportFormatMobaXterm || len(mobaPrev.Items) != 2 {
 		t.Fatalf("MobaXterm round-trip parse failed: fmt=%s items=%d err=%v", mobaPrev.DetectedFormat, len(mobaPrev.Items), err)
 	}
-	if mobaPrev.Items[0].FolderPath != "Prod/GPU" || mobaPrev.Items[0].Profile.Port != 2222 || mobaPrev.Items[0].Profile.KeyPath != "~/.ssh/id_h100" {
-		t.Fatalf("unexpected MobaXterm parsed item: %+v", mobaPrev.Items[0])
+	foundGPU, foundSerial := false, false
+	for _, it := range mobaPrev.Items {
+		if it.Profile.Name == "h100-node" && it.FolderPath == "Prod/GPU" && it.Profile.Port == 2222 && it.Profile.KeyPath == "~/.ssh/id_h100" && it.Profile.EffectiveProtocol() == ProtocolSSH {
+			foundGPU = true
+		}
+		if it.Profile.Name == "switch-console" && it.Profile.EffectiveProtocol() == ProtocolSerial && it.Profile.ProtocolCfg.Serial != nil && it.Profile.ProtocolCfg.Serial.PortName == "COM4" && it.Profile.ProtocolCfg.Serial.BaudRate == 9600 {
+			foundSerial = true
+		}
+	}
+	if !foundGPU || !foundSerial {
+		t.Fatalf("unexpected MobaXterm parsed items: %+v", mobaPrev.Items)
 	}
 
 	// 2. 扩展 JSON 备份无损往返到全新 Store
@@ -747,6 +764,7 @@ func TestMobaXtermExportAndExtendedBackupRoundTrip(t *testing.T) {
 }
 
 func TestMultiClientImportDetectionAndParsing(t *testing.T) {
+	t.Parallel()
 	// 1. Xshell (.xsh)
 	xsh := `
 [SessionInfo]
@@ -924,6 +942,7 @@ Z:"Description"=00000001
 }
 
 func TestSharedSessionsSanitizesFreeTextAndEnvVars(t *testing.T) {
+	t.Parallel()
 	folders := []Folder{
 		{
 			ID:                  "f-sec",
@@ -1021,6 +1040,7 @@ hosts:
 }
 
 func TestSSHConfigWatcherWildcardsIncludeAndProxyJump(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	mainCfg := filepath.Join(dir, "config")
 	extraCfg := filepath.Join(dir, "extra.conf")
@@ -1148,6 +1168,7 @@ Host *
 }
 
 func TestPermanentTreeSortOnlinePriority(t *testing.T) {
+	t.Parallel()
 	store, err := OpenStore(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -1189,6 +1210,7 @@ func TestPermanentTreeSortOnlinePriority(t *testing.T) {
 }
 
 func TestDeepFolderHierarchyBeyond64Levels(t *testing.T) {
+	t.Parallel()
 	const depth = 75
 	folders := make([]Folder, depth)
 	for i := 0; i < depth; i++ {
@@ -1254,5 +1276,131 @@ func TestDeepFolderHierarchyBeyond64Levels(t *testing.T) {
 	}
 	if _, err := store.SaveFolder(Folder{ID: rootID, ParentID: prevID, Name: "db-lvl-0"}); err == nil {
 		t.Fatalf("expected SaveFolder to reject cycle across 70 folder levels")
+	}
+}
+
+func TestDeleteFoldersAndHostsRecursiveAndCleanup(t *testing.T) {
+	t.Parallel()
+
+	// 1. 内存版测试：嵌套分组 + 环路防死循环 + 显式重叠主机 + 清理悬空跳板机引用
+	memFolders := []Folder{
+		{ID: "f-keep", Name: "Keep", DefaultJumpHostID: "h-sub"},
+		{ID: "f-del", Name: "DelRoot"},
+		{ID: "f-sub", ParentID: "f-del", Name: "DelSub"},
+		{ID: "f-cyc-a", ParentID: "f-cyc-b", Name: "CycleA"},
+		{ID: "f-cyc-b", ParentID: "f-cyc-a", Name: "CycleB"},
+	}
+	memHosts := []HostProfile{
+		{ID: "h-keep", FolderID: "f-keep", Name: "keep-1", Host: "10.0.0.1", JumpHostID: "h-explicit"},
+		{ID: "h-sub", FolderID: "f-sub", Name: "sub-1", Host: "10.0.0.2"},
+		{ID: "h-explicit", FolderID: "f-keep", Name: "exp-1", Host: "10.0.0.3"},
+		{ID: "h-cyc", FolderID: "f-cyc-b", Name: "cyc-1", Host: "10.0.0.4"},
+	}
+	nextF, nextH, delFCnt, delHCnt := DeleteFoldersAndHostsMemory(
+		memFolders, memHosts,
+		[]string{"f-del", "f-sub", "f-cyc-a", "missing"},
+		[]string{"h-explicit", "h-sub", "missing"},
+	)
+	if delFCnt != 4 || delHCnt != 3 {
+		t.Fatalf("memory delete count mismatch: delF=%d delH=%d (want 4, 3)", delFCnt, delHCnt)
+	}
+	if len(nextF) != 1 || nextF[0].ID != "f-keep" || nextF[0].DefaultJumpHostID != "" {
+		t.Fatalf("expected only f-keep with cleared DefaultJumpHostID, got %+v", nextF)
+	}
+	if len(nextH) != 1 || nextH[0].ID != "h-keep" || nextH[0].JumpHostID != "" {
+		t.Fatalf("expected only h-keep with cleared JumpHostID, got %+v", nextH)
+	}
+
+	// 2. SQLite 事务版测试：递归删除分组与主机，清理 tunnels / sftp_bookmarks / jump_host_id
+	store, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	fKeep, err := store.SaveFolder(Folder{Name: "Keep"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fDel, err := store.SaveFolder(Folder{Name: "Imported"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fChild, err := store.SaveFolder(Folder{ParentID: fDel.ID, Name: "ImportedChild"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hJump, err := store.SaveHost(HostProfile{FolderID: fChild.ID, Name: "jump-in-child", Host: "10.1.0.1", Port: 22, User: "root"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hExplicit, err := store.SaveHost(HostProfile{FolderID: fKeep.ID, Name: "explicit-del", Host: "10.1.0.2", Port: 22, User: "root"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hStay, err := store.SaveHost(HostProfile{FolderID: fKeep.ID, Name: "stay-host", Host: "10.1.0.3", Port: 22, User: "root", JumpHostID: hJump.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fKeep.DefaultJumpHostID = hExplicit.ID
+	if _, err := store.SaveFolder(fKeep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveTunnel(TunnelRule{HostID: hJump.ID, Name: "t-del", Mode: TunnelLocal, BindHost: "127.0.0.1", ListenPort: 18080, TargetHost: "127.0.0.1", TargetPort: 80}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveTunnel(TunnelRule{HostID: hStay.ID, Name: "t-stay", Mode: TunnelLocal, BindHost: "127.0.0.1", ListenPort: 18081, TargetHost: "127.0.0.1", TargetPort: 81}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveSFTPBookmark(SFTPBookmark{HostID: hExplicit.ID, Name: "bm-del", RemotePath: "/tmp"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveSFTPBookmark(SFTPBookmark{HostID: hStay.ID, Name: "bm-stay", RemotePath: "/var"}); err != nil {
+		t.Fatal(err)
+	}
+
+	df, dh, err := store.DeleteFoldersAndHosts([]string{fDel.ID}, []string{hExplicit.ID, hJump.ID})
+	if err != nil {
+		t.Fatalf("DeleteFoldersAndHosts failed: %v", err)
+	}
+	if df != 2 || dh != 2 {
+		t.Fatalf("SQLite delete count mismatch: df=%d dh=%d (want 2, 2)", df, dh)
+	}
+
+	folders, err := store.ListFolders()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(folders) != 1 || folders[0].ID != fKeep.ID || folders[0].DefaultJumpHostID != "" {
+		t.Fatalf("remaining folders mismatch: %+v", folders)
+	}
+	hosts, err := store.ListHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts) != 1 || hosts[0].ID != hStay.ID || hosts[0].JumpHostID != "" {
+		t.Fatalf("remaining hosts mismatch: %+v", hosts)
+	}
+	tunnels, err := store.ListTunnels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tunnels) != 1 || tunnels[0].HostID != hStay.ID {
+		t.Fatalf("remaining tunnels mismatch: %+v", tunnels)
+	}
+	bms, err := store.ListSFTPBookmarks(hExplicit.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bms) != 0 {
+		t.Fatalf("expected deleted host SFTP bookmarks cleared, got %+v", bms)
+	}
+	stayBms, err := store.ListSFTPBookmarks(hStay.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stayBms) != 1 {
+		t.Fatalf("expected staying host SFTP bookmark preserved, got %+v", stayBms)
 	}
 }

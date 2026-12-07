@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -26,7 +28,9 @@ import (
 	"agent_deck/internal/kit/uistore"
 	syncbundle "agent_deck/internal/modules/settings/sync_bundle"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 )
 
 // stubHost 实现最小化测试宿主上下文，用于无头验证设置/历史/热力图三积木
@@ -41,7 +45,7 @@ type stubHost struct {
 	demo          bool
 	active        host.ModuleID
 	query         string
-	overlays      *uistore.OverlayStack[*ui.Context, uikit.Palette]
+	overlays      *uistore.OverlayStack[uikit.Palette]
 	events        *uistore.EventBus
 	services      *host.ServiceStore
 	saveQueues    *host.SaveCoordinator
@@ -75,7 +79,7 @@ func newStubHost(t *testing.T, demo bool) *stubHost {
 		cfgPath:    layout.ConfigFile,
 		demo:       demo,
 		active:     host.ModuleSettings,
-		overlays:   &uistore.OverlayStack[*ui.Context, uikit.Palette]{},
+		overlays:   &uistore.OverlayStack[uikit.Palette]{},
 		events:     uistore.NewEventBus(),
 		services:   host.NewServiceStore(),
 		saveQueues: host.NewSaveCoordinator(),
@@ -88,11 +92,11 @@ func (s *stubHost) Navigate(id host.ModuleID, payload any) {
 	s.active = id
 	s.navHistory = append(s.navHistory, id)
 }
-func (s *stubHost) SetSidebarMode(mode string)            {}
-func (s *stubHost) Confirm(spec host.ConfirmSpec)         { s.confirms = append(s.confirms, spec) }
-func (s *stubHost) OpenFileLock(spec host.FileLockSpec)   {}
-func (s *stubHost) Toast(spec host.ToastSpec)             { s.toasts = append(s.toasts, spec) }
-func (s *stubHost) Notify(spec host.NotificationSpec)     {}
+func (s *stubHost) SetSidebarMode(mode string)          {}
+func (s *stubHost) Confirm(spec host.ConfirmSpec)       { s.confirms = append(s.confirms, spec) }
+func (s *stubHost) OpenFileLock(spec host.FileLockSpec) {}
+func (s *stubHost) Toast(spec host.ToastSpec)           { s.toasts = append(s.toasts, spec) }
+func (s *stubHost) Notify(spec host.NotificationSpec)   {}
 func (s *stubHost) TrackFeature(cat, act, tgt string, props map[string]any) {
 }
 func (s *stubHost) UpdateUI(fn func()) {
@@ -100,38 +104,38 @@ func (s *stubHost) UpdateUI(fn func()) {
 	defer s.uiMu.Unlock()
 	fn()
 }
-func (s *stubHost) Config() appcfg.Config                                       { return s.cfg }
-func (s *stubHost) UpdateConfig(fn func(*appcfg.Config))                        { fn(&s.cfg) }
-func (s *stubHost) SaveConfigAsync()                                            { s.saveCount++ }
-func (s *stubHost) Layout() appcfg.DataLayout                                   { return s.layout }
-func (s *stubHost) DataDir() string                                             { return s.dataDir }
-func (s *stubHost) SnapDir() string                                             { return s.snapDir }
-func (s *stubHost) ConfigPath() string                                          { return s.cfgPath }
-func (s *stubHost) Hub() *storage.Hub                                           { return s.hub }
-func (s *stubHost) Writable() bool                                              { return true }
-func (s *stubHost) IsDemo() bool                                                { return s.demo }
-func (s *stubHost) IsDev() bool                                                 { return true }
-func (s *stubHost) DisableDesktop() bool                                        { return true }
-func (s *stubHost) IsRTL() bool                                                 { return false }
-func (s *stubHost) IsCJK() bool                                                 { return true }
-func (s *stubHost) EffectiveLocale() string                                     { return "zh-CN" }
-func (s *stubHost) StartedAt() time.Time                                        { return s.startedAt }
-func (s *stubHost) Query() string                                               { return s.query }
-func (s *stubHost) SetQuery(q string)                                           { s.query = q }
-func (s *stubHost) Window() *mygo.Window                                        { return nil }
-func (s *stubHost) Overlays() *uistore.OverlayStack[*ui.Context, uikit.Palette] { return s.overlays }
-func (s *stubHost) Events() *uistore.EventBus                                   { return s.events }
-func (s *stubHost) Services() *host.ServiceStore                                { return s.services }
-func (s *stubHost) SaveQueues() *host.SaveCoordinator                           { return s.saveQueues }
-func (s *stubHost) Terminal() host.TerminalPort                                 { return nil }
-func (s *stubHost) Editor() host.EditorPort                                     { return nil }
-func (s *stubHost) CopyToClipboard(text string)                                 { s.copiedText = text }
-func (s *stubHost) Environments() []envscan.Environment                         { return s.envs }
-func (s *stubHost) RefreshAll()                                                 { s.refreshCount++ }
-func (s *stubHost) RecordChange(rec appcfg.ChangeRecord)                        {}
-func (s *stubHost) RefreshChangeLogs()                                          {}
-func (s *stubHost) ShowAndFocus()                                               {}
-func (s *stubHost) RequestQuitForRelaunch()                                     { s.relaunchCount++ }
+func (s *stubHost) Config() appcfg.Config                          { return s.cfg }
+func (s *stubHost) UpdateConfig(fn func(*appcfg.Config))           { fn(&s.cfg) }
+func (s *stubHost) SaveConfigAsync()                               { s.saveCount++ }
+func (s *stubHost) Layout() appcfg.DataLayout                      { return s.layout }
+func (s *stubHost) DataDir() string                                { return s.dataDir }
+func (s *stubHost) SnapDir() string                                { return s.snapDir }
+func (s *stubHost) ConfigPath() string                             { return s.cfgPath }
+func (s *stubHost) Hub() *storage.Hub                              { return s.hub }
+func (s *stubHost) Writable() bool                                 { return true }
+func (s *stubHost) IsDemo() bool                                   { return s.demo }
+func (s *stubHost) IsDev() bool                                    { return true }
+func (s *stubHost) DisableDesktop() bool                           { return true }
+func (s *stubHost) IsRTL() bool                                    { return false }
+func (s *stubHost) IsCJK() bool                                    { return true }
+func (s *stubHost) EffectiveLocale() string                        { return "zh-CN" }
+func (s *stubHost) StartedAt() time.Time                           { return s.startedAt }
+func (s *stubHost) Query() string                                  { return s.query }
+func (s *stubHost) SetQuery(q string)                              { s.query = q }
+func (s *stubHost) Window() *mygo.Window                           { return nil }
+func (s *stubHost) Overlays() *uistore.OverlayStack[uikit.Palette] { return s.overlays }
+func (s *stubHost) Events() *uistore.EventBus                      { return s.events }
+func (s *stubHost) Services() *host.ServiceStore                   { return s.services }
+func (s *stubHost) SaveQueues() *host.SaveCoordinator              { return s.saveQueues }
+func (s *stubHost) Terminal() host.TerminalPort                    { return nil }
+func (s *stubHost) Editor() host.EditorPort                        { return nil }
+func (s *stubHost) CopyToClipboard(text string)                    { s.copiedText = text }
+func (s *stubHost) Environments() []envscan.Environment            { return s.envs }
+func (s *stubHost) RefreshAll()                                    { s.refreshCount++ }
+func (s *stubHost) RecordChange(rec appcfg.ChangeRecord)           {}
+func (s *stubHost) RefreshChangeLogs()                             {}
+func (s *stubHost) ShowAndFocus()                                  {}
+func (s *stubHost) RequestQuitForRelaunch()                        { s.relaunchCount++ }
 
 func TestFeaturesSharedControllerAndRoutes(t *testing.T) {
 	h := newStubHost(t, true)
@@ -357,26 +361,26 @@ func TestHeadlessRenderLightAndDark(t *testing.T) {
 				ctrl.settingsUIFontPickerOpen = true
 				ctrl.settingsMonoFontPickerOpen = true
 			}
-			tt := ui.NewTester(func(c *ui.Context) {
-				ui.Column(c).Fill().Children(func() {
-					sf.Render(c, p)
+			tt := ui.NewTester(func() {
+				ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+					sf.Render(p)
 				})
 			}, 1280, 800)
 			tt.Frame()
 		}
 
 		// History feature headless render
-		ttHist := ui.NewTester(func(c *ui.Context) {
-			ui.Column(c).Fill().Children(func() {
-				hf.Render(c, p)
+		ttHist := ui.NewTester(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				hf.Render(p)
 			})
 		}, 1280, 800)
 		ttHist.Frame()
 
 		// Heatmap feature headless render
-		ttHM := ui.NewTester(func(c *ui.Context) {
-			ui.Column(c).Fill().Children(func() {
-				hm.Render(c, p)
+		ttHM := ui.NewTester(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				hm.Render(p)
 			})
 		}, 1280, 800)
 		ttHM.Frame()
@@ -389,9 +393,9 @@ func TestHeadlessRenderLightAndDark(t *testing.T) {
 		ctrl.seedDemoSyncBundlePreview()
 		ctrl.OpenSyncBundleModal()
 
-		ttOv := ui.NewTester(func(c *ui.Context) {
-			ui.Column(c).Fill().Children(func() {
-				h.Overlays().RenderAll(c, p)
+		ttOv := ui.NewTester(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				h.Overlays().RenderAll(p)
 			})
 		}, 1280, 800)
 		ttOv.Frame()
@@ -921,9 +925,9 @@ func TestAboutOpenSourceLibrariesClickable(t *testing.T) {
 	}
 
 	p := uikit.SoftLightPalette()
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() {
-			sf.Render(c, p)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			sf.Render(p)
 		})
 	}, 1280, 2800)
 	tt.Frame()
@@ -1000,9 +1004,9 @@ func TestAboutOpenSourceLibrariesClickable(t *testing.T) {
 	}
 
 	// 4. 验证抽屉宽度（520px）下开源地址以单列完整渲染且同样可点击/可复制
-	ttDrawer := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Width(520).Padding(12).Gap(10).Children(func() {
-			ctrl.renderSettingsSectionAbout(c, p, 10, p.Card, true)
+	ttDrawer := ui.NewTester(func() {
+		ui.Column().Style(style.Width(520), style.Padding(12), style.Gap(10)).Children(func() {
+			ctrl.renderSettingsSectionAbout(p, 10, p.Card, true)
 		})
 	}, 520, 3200)
 	ttDrawer.Frame()
@@ -1096,9 +1100,9 @@ func TestAboutRuntimeMetricsLocalized(t *testing.T) {
 
 	// 1. 简体中文界面：全部运行指标均应译为中文，不泄漏硬编码英文
 	i18n.SetActive("zh-Hans")
-	ttZH := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() {
-			sf.Render(c, p)
+	ttZH := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			sf.Render(p)
 		})
 	}, 1280, 1400)
 	ttZH.Frame()
@@ -1115,9 +1119,9 @@ func TestAboutRuntimeMetricsLocalized(t *testing.T) {
 
 	// 2. 日语界面：验证多语言同步生效
 	i18n.SetActive("ja")
-	ttJA := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() {
-			sf.Render(c, p)
+	ttJA := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			sf.Render(p)
 		})
 	}, 1280, 1400)
 	ttJA.Frame()
@@ -1209,5 +1213,584 @@ func TestResolveEnvironmentForReloadPreservesWSLDistroAndHome(t *testing.T) {
 	_, ok3 := ctrl.resolveEnvironmentForReload("wsl:Unknown", "Unknown", "")
 	if ok3 {
 		t.Fatalf("incomplete WSL env without HomeDir must return ok=false")
+	}
+}
+
+func TestSettingsVibrancyQuakeShortcutAndExplorerMenu(t *testing.T) {
+	h := newStubHost(t, true)
+	sf := NewSettingsFeature()
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
+	ctrl := sf.Controller()
+
+	cfgEvents := 0
+	uistore.Subscribe(h.Events(), func(ev host.ConfigChangedEvent) {
+		cfgEvents++
+	})
+
+	// 1. Window vibrancy updates config & normalizes invalid values to "none".
+	for _, mode := range []string{"mica", "acrylic", "tabbed", "none"} {
+		ctrl.setWindowVibrancy(mode)
+		if got := h.Config().Terminal.WindowVibrancy; got != mode {
+			t.Fatalf("WindowVibrancy = %q, want %q", got, mode)
+		}
+	}
+	ctrl.setWindowVibrancy("unsupported")
+	if got := h.Config().Terminal.WindowVibrancy; got != "none" {
+		t.Fatalf("invalid WindowVibrancy normalized = %q, want none", got)
+	}
+
+	// 2. Quake shortcut presets cover off + 3 hotkeys and emit ConfigChangedEvent.
+	if len(PresetQuakeShortcuts) != 4 {
+		t.Fatalf("PresetQuakeShortcuts len = %d, want 4", len(PresetQuakeShortcuts))
+	}
+	prevEvents := cfgEvents
+	ctrl.setQuakeShortcut("Alt+Backquote")
+	if got := h.Config().Terminal.QuakeShortcut; got != "Alt+Backquote" {
+		t.Fatalf("QuakeShortcut = %q, want Alt+Backquote", got)
+	}
+	if cfgEvents <= prevEvents {
+		t.Fatal("expected setQuakeShortcut to emit ConfigChangedEvent")
+	}
+
+	// 3. Explorer context menu toggles state, updates config, and emits feedback toast.
+	prevToasts := len(h.toasts)
+	ctrl.refreshExplorerMenuStateAsync()
+	if !ctrl.explorerMenuChecked || ctrl.explorerMenuRegistered {
+		t.Fatalf("unexpected initial explorer menu state: checked=%v reg=%v", ctrl.explorerMenuChecked, ctrl.explorerMenuRegistered)
+	}
+	ctrl.toggleExplorerContextMenu()
+	if !ctrl.explorerMenuRegistered || !h.Config().Terminal.ExplorerContextMenu {
+		t.Fatal("expected explorer menu registered after toggle")
+	}
+	if len(h.toasts) <= prevToasts {
+		t.Fatal("expected toast feedback after explorer menu toggle")
+	}
+	ctrl.toggleExplorerContextMenu()
+	if ctrl.explorerMenuRegistered || h.Config().Terminal.ExplorerContextMenu {
+		t.Fatal("expected explorer menu unregistered after second toggle")
+	}
+}
+
+func TestSettingsTerminalScrollbackConfigAndSearchKeywords(t *testing.T) {
+	origLocale := i18n.Active()
+	defer i18n.SetActive(origLocale)
+	i18n.SetActive("en")
+
+	h := newStubHost(t, true)
+	sf := NewSettingsFeature()
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
+	sf.LoadDemoData()
+	ctrl := sf.Controller()
+	ctrl.settingsSection = "terminal"
+
+	// 1. Default scrollback is 0 (effective 128 MB) and clamping enforces [4, 512].
+	if got := h.Config().Terminal.EffectiveScrollbackMB(); got != appcfg.DefaultTerminalScrollbackMB {
+		t.Fatalf("default EffectiveScrollbackMB = %d, want %d", got, appcfg.DefaultTerminalScrollbackMB)
+	}
+	ctrl.setTerminalScrollbackMB(2)
+	if got := h.Config().Terminal.ScrollbackMB; got != appcfg.MinTerminalScrollbackMB {
+		t.Fatalf("clamped min ScrollbackMB = %d, want %d", got, appcfg.MinTerminalScrollbackMB)
+	}
+	ctrl.setTerminalScrollbackMB(999)
+	if got := h.Config().Terminal.ScrollbackMB; got != appcfg.MaxTerminalScrollbackMB {
+		t.Fatalf("clamped max ScrollbackMB = %d, want %d", got, appcfg.MaxTerminalScrollbackMB)
+	}
+	ctrl.scrollbackMBInput = "192"
+	ctrl.commitTerminalScrollbackInput()
+	if got := h.Config().Terminal.ScrollbackMB; got != 192 {
+		t.Fatalf("custom ScrollbackMB = %d, want 192", got)
+	}
+	ctrl.scrollbackMBInput = ""
+	ctrl.commitTerminalScrollbackInput()
+	if got := h.Config().Terminal.ScrollbackMB; got != 0 || h.Config().Terminal.EffectiveScrollbackMB() != 128 {
+		t.Fatalf("reset ScrollbackMB = %d (eff %d), want 0 (eff 128)", got, h.Config().Terminal.EffectiveScrollbackMB())
+	}
+
+	// 2. Interactive headless render: Scrollback card visible and clicking preset chips updates config & UI reactively.
+	p := uikit.ObsidianDarkPalette()
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			sf.Render(p)
+		})
+	}, 1280, 900)
+	tt.Frame()
+
+	if !tt.HasText(i18n.T("t_term_cfg_scrollback_title")) {
+		t.Fatalf("expected Scrollback Buffer Limit card title in terminal settings")
+	}
+	if !tt.HasText(i18n.Tf("t_term_cfg_scrollback_effective", i18n.Args{"mb": 128})) {
+		t.Fatalf("expected default effective 128 MB badge")
+	}
+
+	if err := tt.Click("256 MB"); err != nil {
+		t.Fatalf("click 256 MB chip failed: %v", err)
+	}
+	tt.Frame()
+	if got := h.Config().Terminal.ScrollbackMB; got != 256 {
+		t.Fatalf("after clicking 256 MB chip: ScrollbackMB = %d, want 256", got)
+	}
+	if !tt.HasText(i18n.Tf("t_term_cfg_scrollback_effective", i18n.Args{"mb": 256})) {
+		t.Fatalf("expected effective badge updated reactively to 256 MB")
+	}
+
+	if err := tt.Click(i18n.T("t_term_cfg_scrollback_auto")); err != nil {
+		t.Fatalf("click Default (128 MB) chip failed: %v", err)
+	}
+	tt.Frame()
+	if got := h.Config().Terminal.ScrollbackMB; got != 0 {
+		t.Fatalf("after clicking auto chip: ScrollbackMB = %d, want 0", got)
+	}
+
+	// 3. Search keywords (ASCII & localized CJK via i18n) match the terminal section & render scrollback card.
+	for _, query := range []string{"scrollback", "buffer", "history"} {
+		h.SetQuery(query)
+		ttQ := ui.NewTester(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				sf.Render(p)
+			})
+		}, 1280, 900)
+		ttQ.Frame()
+		if !ttQ.HasText(i18n.T("t_term_cfg_scrollback_title")) {
+			t.Fatalf("search query %q did not match terminal scrollback card", query)
+		}
+	}
+
+	i18n.SetActive("zh-Hans")
+	h.SetQuery(i18n.T("t_term_cfg_scrollback_title"))
+	ttZH := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			sf.Render(p)
+		})
+	}, 1280, 900)
+	ttZH.Frame()
+	if !ttZH.HasText(i18n.T("t_term_cfg_scrollback_title")) {
+		t.Fatalf("localized zh-Hans scrollback title search did not match terminal section")
+	}
+}
+
+func TestSettingsReactiveDiagnosticsAndInteractions(t *testing.T) {
+	origLocale := i18n.Active()
+	defer i18n.SetActive(origLocale)
+	i18n.SetActive("en")
+
+	h := newStubHost(t, true)
+	sf, hf, hm := NewFeatureSet()
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("Settings Init: %v", err)
+	}
+	if err := hf.Init(h); err != nil {
+		t.Fatalf("History Init: %v", err)
+	}
+	if err := hm.Init(h); err != nil {
+		t.Fatalf("Heatmap Init: %v", err)
+	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
+	sf.LoadDemoData()
+	ctrl := sf.Controller()
+	p := uikit.SoftLightPalette()
+
+	checkDiag := func(name string, tt *ui.Tester) {
+		t.Helper()
+		if got := tt.Untracked(); len(got) > 0 {
+			t.Errorf("%s: unexpected untracked signal reads: %v", name, got)
+		}
+		if got := tt.OwnedWrites(); len(got) > 0 {
+			t.Errorf("%s: unexpected owned-scope signal writes: %v", name, got)
+		}
+		if got := tt.StoreWrites(); len(got) > 0 {
+			t.Errorf("%s: unexpected store writes outside Update: %v", name, got)
+		}
+		if got := tt.StaticEffects(); len(got) > 0 {
+			t.Errorf("%s: unexpected static effects: %v", name, got)
+		}
+	}
+
+	// 1. Settings page: interactive section switching + switch toggle + theme chip click
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			sf.Render(p)
+		})
+	}, 1280, 1200)
+	tt.Frame()
+
+	// Toggle RememberWindowBounds switch in General section
+	beforeRem := h.Config().RememberWindowBounds
+	if err := tt.Click(i18n.T("t_settings_window_remember_bounds_a11y")); err != nil {
+		t.Fatalf("click RememberWindowBounds switch failed: %v", err)
+	}
+	tt.Frame()
+	if h.Config().RememberWindowBounds == beforeRem {
+		t.Fatalf("RememberWindowBounds did not toggle after clicking switch")
+	}
+
+	// Navigate to Appearance via sidebar click and pick a theme preset swatch chip
+	if err := tt.Click(i18n.T("t_settings_sec_appearance")); err != nil {
+		t.Fatalf("click appearance nav failed: %v", err)
+	}
+	tt.Frame()
+	if ctrl.settingsSection != "appearance" {
+		t.Fatalf("settingsSection = %q, want appearance", ctrl.settingsSection)
+	}
+	if err := tt.Click(i18n.Tf("t_settings_theme_swatch_a11y", i18n.Args{"name": uikit.ThemePresetName("liquid_glass")})); err != nil {
+		t.Fatalf("click liquid_glass theme swatch chip failed: %v", err)
+	}
+	tt.Frame()
+	if got := h.Config().ThemePreset; got != "liquid_glass" {
+		t.Fatalf("ThemePreset = %q, want liquid_glass", got)
+	}
+
+	// Navigate to Gateway and toggle EnableTray switch
+	if err := tt.Click(i18n.T("t_settings_sec_gateway")); err != nil {
+		t.Fatalf("click gateway nav failed: %v", err)
+	}
+	tt.Frame()
+	if ctrl.settingsSection != "gateway" {
+		t.Fatalf("settingsSection = %q, want gateway", ctrl.settingsSection)
+	}
+	beforeTray := h.Config().EnableTray
+	if err := tt.Click(i18n.T("t_settings_desktop_enable_tray_a11y")); err != nil {
+		t.Fatalf("click EnableTray switch failed: %v", err)
+	}
+	tt.Frame()
+	if h.Config().EnableTray == beforeTray {
+		t.Fatalf("EnableTray did not toggle after clicking switch")
+	}
+	checkDiag("settings_page", tt)
+
+	// 2. History & Heatmap & Overlays reactive diagnostics
+	ttHist := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			hf.Render(p)
+		})
+	}, 1280, 800)
+	ttHist.Frame()
+	checkDiag("history", ttHist)
+
+	ttHM := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			hm.Render(p)
+		})
+	}, 1280, 800)
+	ttHM.Frame()
+	checkDiag("heatmap", ttHM)
+
+	ctrl.OpenDrawer()
+	ctrl.OpenUIFontPickerModal()
+	ctrl.OpenMonoFontPickerModal()
+	ctrl.OpenRoleOnboarding()
+	ctrl.seedDemoSyncBundlePreview()
+	ctrl.OpenSyncBundleModal()
+	ttOv := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			h.Overlays().RenderAll(p)
+		})
+	}, 1280, 900)
+	ttOv.Frame()
+	checkDiag("overlays", ttOv)
+}
+
+func TestHistoryDetailDiffScrollsDown(t *testing.T) {
+	origLocale := i18n.Active()
+	defer i18n.SetActive(origLocale)
+	i18n.SetActive("zh-Hans")
+
+	h := newStubHost(t, true)
+	h.active = host.ModuleHistory
+	sf, hf, _ := NewFeatureSet()
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("Settings Init: %v", err)
+	}
+	if err := hf.Init(h); err != nil {
+		t.Fatalf("History Init: %v", err)
+	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
+
+	var diffLines []string
+	for i := 0; i < 120; i++ {
+		if i%2 == 0 {
+			diffLines = append(diffLines, fmt.Sprintf("+ added_config_key_%03d = \"value_%03d\"", i, i))
+		} else {
+			diffLines = append(diffLines, fmt.Sprintf("- removed_config_key_%03d = \"old_%03d\"", i, i))
+		}
+	}
+	ctrl := sf.Controller()
+	ctrl.changeLogs = []appcfg.ChangeRecord{
+		{
+			ID:           "chg-long-diff",
+			Timestamp:    time.Now(),
+			Category:     "agent_config",
+			Action:       "源码修改",
+			AgentID:      "claude",
+			AgentName:    "Claude Code",
+			EnvLabel:     "Windows",
+			TargetPath:   `C:\Users\demo\.claude\settings.json`,
+			Summary:      "大段配置变更用于测试 Diff 窗口内独立纵向滚动",
+			AddedLines:   60,
+			RemovedLines: 60,
+			DiffPreview:  strings.Join(diffLines, "\n"),
+		},
+	}
+	ctrl.selectedChangeID = "chg-long-diff"
+	ctrl.historyRev.Bump()
+
+	p := uikit.PaletteFor(true)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			hf.Render(p)
+		})
+	}, 1280, 720)
+	tt.Frame()
+
+	firstLine := "+ added_config_key_000 = \"value_000\""
+	lastLine := "- removed_config_key_119 = \"old_119\""
+	hdrBefore, ok := tt.Find(`C:\Users\demo\.claude\settings.json`)
+	if !ok {
+		t.Fatalf("header target path not found")
+	}
+	bFirstBefore, ok := tt.Find(firstLine)
+	if !ok {
+		t.Fatalf("first diff line not found")
+	}
+	if bFirstBefore.Y < hdrBefore.Y || bFirstBefore.Y > 700 {
+		t.Fatalf("first diff line Y=%.1f not below header Y=%.1f inside 720px viewport", bFirstBefore.Y, hdrBefore.Y)
+	}
+
+	// 在 Diff 窗口内向下滚轮（正 dy 为向下滚动），验证窗口内独立滚动到底部且顶部信息卡固定不动
+	scrollPt := ui.Point{X: 800, Y: 520}
+	for i := 0; i < 20; i++ {
+		tt.Scroll(scrollPt, 0, 220)
+	}
+	tt.Frame()
+
+	hdrAfter, ok := tt.Find(`C:\Users\demo\.claude\settings.json`)
+	if !ok {
+		t.Fatalf("header target path missing after scrolling diff window")
+	}
+	if hdrAfter.Y != hdrBefore.Y {
+		t.Fatalf("expected header card pinned during in-window diff scroll: Y %.1f -> %.1f", hdrBefore.Y, hdrAfter.Y)
+	}
+	bLastAfter, ok := tt.Find(lastLine)
+	if !ok {
+		t.Fatalf("last diff line %q not brought into view after scrolling diff window", lastLine)
+	}
+	if bLastAfter.Y < hdrAfter.Y || bLastAfter.Y+bLastAfter.H > 720 {
+		t.Fatalf("after scrolling down, last diff line outside Diff viewport: %+v (hdr=%+v)", bLastAfter, hdrAfter)
+	}
+
+	// 再滚回顶部，确认首行重新进入视口
+	for i := 0; i < 20; i++ {
+		tt.Scroll(scrollPt, 0, -220)
+	}
+	tt.Frame()
+	if bFirstTop, ok := tt.Find(firstLine); !ok || bFirstTop.Y < hdrAfter.Y || bFirstTop.Y > 700 {
+		t.Fatalf("after scrolling back up, first diff line not visible: ok=%v bounds=%+v", ok, bFirstTop)
+	}
+}
+
+func TestHistoryFullSnapshotDiffLoadsCompleteAndScrollsInWindow(t *testing.T) {
+	origLocale := i18n.Active()
+	defer i18n.SetActive(origLocale)
+	i18n.SetActive("zh-Hans")
+
+	h := newStubHost(t, false)
+	h.active = host.ModuleHistory
+	sf, hf, _ := NewFeatureSet()
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("Settings Init: %v", err)
+	}
+	if err := hf.Init(h); err != nil {
+		t.Fatalf("History Init: %v", err)
+	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
+
+	tmp := t.TempDir()
+	targetPath := filepath.Join(tmp, "settings.json")
+	snapV1 := filepath.Join(tmp, "settings_v1.snap")
+	snapV2 := filepath.Join(tmp, "settings_v2.snap")
+
+	mkConfig := func(topVal, bottomVal string, editedCount int) string {
+		lines := make([]string, 0, 220)
+		lines = append(lines, "{")
+		lines = append(lines, fmt.Sprintf(`  "topModel": %q,`, topVal))
+		for i := 1; i <= 200; i++ {
+			if i <= editedCount {
+				lines = append(lines, fmt.Sprintf(`  "setting_%03d": "updated_%03d",`, i, i))
+			} else {
+				lines = append(lines, fmt.Sprintf(`  "setting_%03d": "unchanged_%03d",`, i, i))
+			}
+		}
+		lines = append(lines, fmt.Sprintf(`  "bottomModel": %q`, bottomVal))
+		lines = append(lines, "}")
+		return strings.Join(lines, "\n") + "\n"
+	}
+
+	v1 := mkConfig("claude-sonnet-4", "gpt-5.2", 0)
+	v2 := mkConfig("claude-opus-4-1", "gpt-5.3", 58)
+	v3 := mkConfig("claude-opus-4-1", "gpt-5.4", 58)
+	if err := os.WriteFile(snapV1, []byte(v1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(snapV2, []byte(v2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(targetPath, []byte(v3), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	ctrl := sf.Controller()
+	// 两条按时间倒序排列的记录：r2(最新)对比 snapV2<->targetPath；r1(较早)精确对比 snapV1<->snapV2
+	ctrl.changeLogs = []appcfg.ChangeRecord{
+		{
+			ID:           "chg-v2-to-v3",
+			Timestamp:    now,
+			Category:     "agent_config",
+			Action:       "源码修改",
+			AgentID:      "claude",
+			AgentName:    "Claude Code",
+			EnvLabel:     "Windows",
+			TargetPath:   targetPath,
+			SnapshotPath: snapV2,
+			Summary:      "更新底部模型配置",
+			AddedLines:   1,
+			RemovedLines: 1,
+			DiffPreview:  "-   \"bottomModel\": \"gpt-5.3\"\n+   \"bottomModel\": \"gpt-5.4\"\n  ...（其余差异已省略，共 +517 -517 行）",
+			CanRollback:  true,
+		},
+		{
+			ID:           "chg-v1-to-v2",
+			Timestamp:    now.Add(-5 * time.Minute),
+			Category:     "agent_config",
+			Action:       "源码修改",
+			AgentID:      "claude",
+			AgentName:    "Claude Code",
+			EnvLabel:     "Windows",
+			TargetPath:   targetPath,
+			SnapshotPath: snapV1,
+			Summary:      "同时更新首尾两处模型配置",
+			AddedLines:   517,
+			RemovedLines: 517,
+			DiffPreview:  "-   \"topModel\": \"claude-sonnet-4\",\n+   \"topModel\": \"claude-opus-4-1\",\n  ...（其余差异已省略，共 +517 -517 行）",
+			CanRollback:  true,
+		},
+	}
+	ctrl.selectedChangeID = "chg-v1-to-v2"
+	ctrl.resetHistoryDiffCache()
+	ctrl.historyRev.Bump()
+
+	// 先触发并等待异步完整快照 Diff 加载就绪，避免后台线程与 Tester 同帧竞争
+	_ = ctrl.ensureHistoryFullDiff(ctrl.changeLogs[1])
+	_ = ctrl.ensureHistoryFullDiff(ctrl.changeLogs[0])
+	deadline := time.Now().Add(5 * time.Second)
+	k1 := historyDiffCacheKey("chg-v1-to-v2", targetPath)
+	k2 := historyDiffCacheKey("chg-v2-to-v3", targetPath)
+	for time.Now().Before(deadline) {
+		e1 := ctrl.historyFullDiffCache[k1]
+		e2 := ctrl.historyFullDiffCache[k2]
+		if e1 != nil && e1.Ready && e2 != nil && e2.Ready {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	e1 := ctrl.historyFullDiffCache[k1]
+	if e1 == nil || !e1.Available || e1.Viewer == nil {
+		t.Fatalf("expected full diff available for chg-v1-to-v2, got %+v", e1)
+	}
+	if e1.CompareKind != "next_snapshot" {
+		t.Fatalf("expected chg-v1-to-v2 to compare against next snapshot, got %q", e1.CompareKind)
+	}
+	if e1.AddedLines != 60 || e1.RemovedLines != 60 {
+		t.Fatalf("expected exact +60 -60 for chg-v1-to-v2, got +%d -%d", e1.AddedLines, e1.RemovedLines)
+	}
+	e2 := ctrl.historyFullDiffCache[k2]
+	if e2 == nil || !e2.Available || e2.CompareKind != "current_file" {
+		t.Fatalf("expected latest record chg-v2-to-v3 to compare against current_file, got %+v", e2)
+	}
+	// 等待后台快照存在性核验完成，避免 Tester 运行期触发并发 UI 回调
+	_, _ = ctrl.ensureHistorySnapChecked(ctrl.changeLogs[1])
+	for time.Now().Before(deadline) {
+		if st, ok := ctrl.historySnapCache["chg-v1-to-v2"]; ok && st.Ready {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	p := uikit.PaletteFor(true)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.Canvas)).Children(func() {
+			hf.Render(p)
+		})
+	}, 1280, 760)
+	tt.SetDark(true)
+	tt.Frame()
+	for i := 0; i < 20 && e1.Viewer.Comparing(); i++ {
+		time.Sleep(15 * time.Millisecond)
+		tt.Frame()
+	}
+
+	// 验证默认自动进入「完整差异」模式且工具栏展示模式/分栏切换按钮
+	if !tt.HasText(i18n.T("t_history_diff_mode_full")) || !tt.HasText(i18n.T("t_codews_ext_diff_split")) {
+		t.Fatalf("expected full diff & split view controls rendered, texts=%v", tt.Texts())
+	}
+	if !tt.HasText(i18n.T("t_history_diff_src_next_snap")) {
+		t.Fatalf("expected next_snapshot source badge rendered")
+	}
+
+	// 在完整 Diff 窗口内滚轮下滑，验证原生 editor.DiffView 窗口内独立滚动且顶部卡片固定不动
+	hdrBefore, ok := tt.Find(targetPath)
+	if !ok {
+		t.Fatalf("header target path not found")
+	}
+	beforeSY := e1.Viewer.ScrollY()
+	for i := 0; i < 12; i++ {
+		tt.Scroll(ui.Point{X: 820, Y: 540}, 0, 180)
+	}
+	tt.Frame()
+	if e1.Viewer.ScrollY() <= beforeSY {
+		t.Fatalf("expected full DiffView to scroll down inside panel: scrollY %.1f -> %.1f", beforeSY, e1.Viewer.ScrollY())
+	}
+	if hdrAfter, ok := tt.Find(targetPath); !ok || hdrAfter.Y != hdrBefore.Y {
+		t.Fatalf("expected header card pinned while scrolling full DiffView: before=%+v after=%+v", hdrBefore, hdrAfter)
+	}
+
+	// 点击「分栏对比」切换到 Split 模式
+	if err := tt.Click(i18n.T("t_codews_ext_diff_split")); err != nil {
+		t.Fatalf("click split diff toggle failed: %v", err)
+	}
+	tt.Frame()
+	for i := 0; i < 20 && e1.Viewer.Comparing(); i++ {
+		time.Sleep(15 * time.Millisecond)
+		tt.Frame()
+	}
+	if ctrl.historyDiffLayout != editor.DiffSplit {
+		t.Fatalf("expected historyDiffLayout=DiffSplit, got %v", ctrl.historyDiffLayout)
+	}
+
+	// 若设置了截图输出目录，保存深色分栏完整 Diff 效果图供视觉核验
+	if dir := strings.TrimSpace(os.Getenv("CAPTURE_HISTORY_DIFF_DIR")); dir != "" {
+		_ = os.MkdirAll(dir, 0o755)
+		if img := tt.Image(); img != nil {
+			f, err := os.Create(filepath.Join(dir, "history_full_diff_dark.png"))
+			if err == nil {
+				_ = png.Encode(f, img)
+				_ = f.Close()
+			}
+		}
+	}
+
+	// 点击「变更摘要」切换回摘要视图
+	if err := tt.Click(i18n.T("t_history_diff_mode_summary")); err != nil {
+		t.Fatalf("click summary toggle failed: %v", err)
+	}
+	tt.Frame()
+	if ctrl.historyDiffModeOverride["chg-v1-to-v2"] != "preview" {
+		t.Fatalf("expected mode override switched to preview, got %q", ctrl.historyDiffModeOverride["chg-v1-to-v2"])
 	}
 }

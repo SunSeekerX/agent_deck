@@ -20,6 +20,7 @@ import (
 	"agent_deck/internal/kit/uistore"
 	"agent_deck/internal/modules/sessions"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
 )
 
 // RoutePayload describes structured navigation filters or selection targets for Sessions.
@@ -58,18 +59,18 @@ type Module struct {
 	scanning           bool
 	showInjectedMsgs   bool
 
-	sessionListState ui.ListState
-	messageListState ui.ListState
 	expandedBlocks   map[string]bool
 
 	// In-session detail search & local annotations (pin / note / tags / batch cleanup)
-	detailSearch   string
-	pinnedOnly     bool
-	cleanupBusy    bool
-	noteEditingKey string
-	noteDraft      string
-	tagsDraft      string
-	annotFallback  *host.SessionAnnotationStore
+	detailSearch    string
+	pinnedOnly      bool
+	cleanupBusy     bool
+	batchExportBusy bool
+	selectedKeys    uistore.SelectionSet
+	noteEditingKey  string
+	noteDraft       string
+	tagsDraft       string
+	annotFallback   *host.SessionAnnotationStore
 
 	// Host event subscriptions, remote SSH discovery state, and incremental scan hooks
 	eventUnsubsMu       sync.Mutex
@@ -91,16 +92,38 @@ type Module struct {
 	bodyIndexPaused     bool
 	bodyIndexCancelMu   sync.Mutex
 	bodyIndexCancel     context.CancelFunc
+
+	// Scoped reactive revisions (zero global UIRev crosstalk)
+	listRev   uikit.Rev
+	detailRev uikit.Rev
+	filterRev uikit.Rev
+	modalRev  uikit.Rev
+
+	// O(1) session lookup, monotonic revision counters, async search & per-frame view caches
+	sessionsRev      atomic.Uint64
+	annotRev         atomic.Uint64
+	searchResultsRev uint64
+	sessionByKeyMu   sync.RWMutex
+	sessionByKey     map[string]model.SessionMeta
+	sessionByID      map[string]model.SessionMeta
+	searchRunner     uistore.LatestRunner
+	searchDebounce   time.Duration
+	viewMemo         uistore.Memo[sessionViewMemoKey, sessionViewDerived]
+	detailMsgsMemo   uistore.Memo[detailMsgsMemoKey, detailMsgsDerived]
+	markdownOptsMemo uistore.Memo[markdownOptsMemoKey, *markdown.Options]
+	activeTurnIdx    int
 }
 
 var (
-	_ host.Feature              = (*Module)(nil)
-	_ host.LifecycleHook        = (*Module)(nil)
-	_ host.StorageLifecycleHook = (*Module)(nil)
-	_ host.CommandProvider      = (*Module)(nil)
-	_ host.RouteReceiver      = (*Module)(nil)
-	_ host.DemoLoader         = (*Module)(nil)
-	_ host.SessionRuntimePort = (*Module)(nil)
+	_ host.Feature                = (*Module)(nil)
+	_ host.LifecycleHook          = (*Module)(nil)
+	_ host.StorageLifecycleHook   = (*Module)(nil)
+	_ host.CommandProvider        = (*Module)(nil)
+	_ host.RouteReceiver          = (*Module)(nil)
+	_ host.DemoLoader             = (*Module)(nil)
+	_ host.SessionRuntimePort     = (*Module)(nil)
+	_ host.SessionVersionProvider = (*Module)(nil)
+	_ host.SessionLookupProvider  = (*Module)(nil)
 )
 
 // New constructs a standalone Session History Center UI module.
@@ -178,6 +201,35 @@ func (m *Module) Init(h host.HostContext) error {
 	if m.store == nil && h.Hub() != nil {
 		m.store = sessions.OpenStoreWithHub(h.Hub())
 	}
+	// 非会话首页启动时（如直接进入代码工作台）将初始 SQLite 全量会话读取挪到后台协程，避免阻塞主窗口首帧显现
+	cfg := h.Config()
+	deferCacheLoad := !h.DisableDesktop() && (cfg.NormalizedSidebarMode() == "workspace" || (cfg.ActiveModule != "" && cfg.ActiveModule != string(host.ModuleSessions)))
+	if deferCacheLoad && m.store != nil {
+		st := m.store
+		go func() {
+			prog, progErr := st.BodyIndexStats()
+			cached, loadErr := st.LoadAllSessions()
+			m.updateUI(func() {
+				if progErr == nil {
+					m.bodyIndexStats = prog
+				}
+				if loadErr == nil && len(cached) > 0 && len(m.allSessions) == 0 {
+					initial := cached
+					if prov, ok := host.UseService[registry.RemoteDiscoveryProvider](h); ok && prov != nil {
+						snap := prov.RemoteSnapshot()
+						if len(snap.Sessions) > 0 {
+							m.captureRemoteSnapshotLocked(snap)
+							initial = mergeAndSortSessions(initial, m.collectRemoteSessionsLocked("", snap.Sessions))
+						}
+					}
+					m.setAllSessionsLocked(initial)
+					m.applySessionFilterLocked()
+				}
+				m.EnsureSessionAnnotationsLoaded()
+			})
+		}()
+		return nil
+	}
 	var initial []sessions.SessionMeta
 	if m.store != nil {
 		if prog, err := m.store.BodyIndexStats(); err == nil {
@@ -195,7 +247,7 @@ func (m *Module) Init(h host.HostContext) error {
 		}
 	}
 	if len(initial) > 0 {
-		m.allSessions = initial
+		m.setAllSessionsLocked(initial)
 		m.applySessionFilterLocked()
 	}
 	m.EnsureSessionAnnotationsLoaded()
@@ -218,7 +270,7 @@ func (m *Module) Store() *sessions.Store {
 }
 
 // Render draws the Sessions list and structured conversation reader.
-func (m *Module) Render(c *ui.Context, p uikit.Palette) {
+func (m *Module) Render(p uikit.Palette) {
 	if m.host != nil {
 		curQ := m.host.Query()
 		if curQ != m.lastQuery {
@@ -226,7 +278,7 @@ func (m *Module) Render(c *ui.Context, p uikit.Palette) {
 			m.applySessionFilterLocked()
 		}
 	}
-	m.renderSessionsModule(c, p)
+	m.renderSessionsModule(p)
 }
 
 // OnEnter refreshes lazy annotations and query filtering when entering Sessions.
@@ -279,6 +331,7 @@ func (m *Module) Shutdown(_ context.Context) error {
 		}
 	})
 	m.unsubscribeHostEvents()
+	m.searchRunner.Cancel()
 	m.cancelBodyIndexCtx()
 	var firstErr error
 	if err := m.FlushAnnotations(); err != nil {
@@ -295,6 +348,7 @@ func (m *Module) Shutdown(_ context.Context) error {
 
 // BeforeStorageRestore cancels background body indexing and releases the sessions Store before backup restore.
 func (m *Module) BeforeStorageRestore(ctx context.Context) error {
+	m.searchRunner.Cancel()
 	m.cancelBodyIndexCtx()
 	if ctx == nil {
 		ctx = context.Background()
@@ -353,7 +407,7 @@ func (m *Module) AfterStorageRestore(hub *storage.Hub) {
 				initial = mergeAndSortSessions(initial, m.collectRemoteSessionsLocked("", snap.Sessions))
 			}
 		}
-		m.allSessions = initial
+		m.setAllSessionsLocked(initial)
 		m.selectedSessionKey = ""
 		m.sessionDetail = nil
 		m.applySessionFilterLocked()
@@ -425,7 +479,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "sessions history chat log resume claude codex gemini",
 			Icon:     uikit.IconSessions,
 			Priority: 78,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleSessions, nil)
 				}
@@ -439,7 +493,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "sessions rescan refresh reload sync",
 			Icon:     uikit.IconRefresh,
 			Priority: 64,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleSessions, nil)
 				}
@@ -454,7 +508,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "sessions fts5 index full body search",
 			Icon:     uikit.IconSearch,
 			Priority: 56,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleSessions, nil)
 				}
@@ -469,8 +523,9 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "sessions pin star favorite filter",
 			Icon:     uikit.IconPin,
 			Priority: 52,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.pinnedOnly = !m.pinnedOnly
+				m.filterRev.Bump()
 				if m.host != nil {
 					m.host.Navigate(host.ModuleSessions, nil)
 				}
@@ -482,9 +537,10 @@ func (m *Module) Commands() []host.CommandAction {
 // LoadDemoData populates realistic cross-environment demo sessions and full conversation details.
 func (m *Module) LoadDemoData() {
 	metas, details := buildDemoSessions()
-	m.allSessions = metas
+	m.setAllSessionsLocked(metas)
 	m.demoDetails = details
 	m.sessions = append([]sessions.SessionMeta(nil), metas...)
+	m.searchResultsRev++
 	m.bodyIndexStats = sessions.BodyIndexProgress{
 		Total:   len(metas),
 		Indexed: len(metas),
@@ -492,18 +548,22 @@ func (m *Module) LoadDemoData() {
 	m.EnsureSessionAnnotationsLoaded()
 	if len(m.sessions) > 0 {
 		m.selectedSessionKey = m.sessions[0].Key
+		m.activeTurnIdx = 0
 		if d, ok := m.demoDetails[m.selectedSessionKey]; ok {
 			copied := d
 			m.sessionDetail = &copied
 		}
 	}
 	m.publishSessionsRefreshed(len(m.allSessions))
+	m.listRev.Bump()
+	m.detailRev.Bump()
+	uikit.BumpChrome()
 }
 
 // RefreshDemoLocalizedData rebuilds localized demo sessions after a runtime locale switch.
 func (m *Module) RefreshDemoLocalizedData() {
 	metas, details := buildDemoSessions()
-	m.allSessions = metas
+	m.setAllSessionsLocked(metas)
 	m.demoDetails = details
 	m.applySessionFilterLocked()
 	if m.selectedSessionKey != "" {
@@ -514,7 +574,41 @@ func (m *Module) RefreshDemoLocalizedData() {
 	}
 }
 
-// --- host.SessionRuntimePort implementation ---
+// --- host.SessionRuntimePort / SessionVersionProvider / SessionLookupProvider implementation ---
+
+// SessionsVersion returns a monotonic revision counter incremented whenever the session catalog changes.
+func (m *Module) SessionsVersion() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.sessionsRev.Load()
+}
+
+// FindSession returns the session metadata matching key in O(1) time.
+func (m *Module) FindSession(key string) (model.SessionMeta, bool) {
+	if m == nil {
+		return model.SessionMeta{}, false
+	}
+	target := strings.TrimSpace(key)
+	if target == "" {
+		return model.SessionMeta{}, false
+	}
+	m.sessionByKeyMu.RLock()
+	meta, ok := m.sessionByKey[target]
+	idxLen := len(m.sessionByKey)
+	m.sessionByKeyMu.RUnlock()
+	if ok {
+		return meta, true
+	}
+	if idxLen != len(m.allSessions) {
+		for _, s := range m.allSessions {
+			if s.Key == target {
+				return s, true
+			}
+		}
+	}
+	return model.SessionMeta{}, false
+}
 
 // AllSessions returns a shallow copy of all currently discovered sessions.
 func (m *Module) AllSessions() []model.SessionMeta {
@@ -546,13 +640,33 @@ func (m *Module) OpenSession(key string) {
 	if target == "" {
 		return
 	}
-	for _, s := range m.allSessions {
-		if s.Key == target || s.SessionID == target {
-			m.SelectSession(s)
-			if m.host != nil && m.host.ActiveModule() != host.ModuleSessions {
-				m.host.Navigate(host.ModuleSessions, nil)
+	if meta, ok := m.FindSession(target); ok {
+		m.SelectSession(meta)
+		if m.host != nil && m.host.ActiveModule() != host.ModuleSessions {
+			m.host.Navigate(host.ModuleSessions, nil)
+		}
+		return
+	}
+	m.sessionByKeyMu.RLock()
+	byIDMeta, byIDOK := m.sessionByID[target]
+	idxLen := len(m.sessionByKey)
+	m.sessionByKeyMu.RUnlock()
+	if byIDOK {
+		m.SelectSession(byIDMeta)
+		if m.host != nil && m.host.ActiveModule() != host.ModuleSessions {
+			m.host.Navigate(host.ModuleSessions, nil)
+		}
+		return
+	}
+	if idxLen != len(m.allSessions) {
+		for _, s := range m.allSessions {
+			if s.Key == target || s.SessionID == target {
+				m.SelectSession(s)
+				if m.host != nil && m.host.ActiveModule() != host.ModuleSessions {
+					m.host.Navigate(host.ModuleSessions, nil)
+				}
+				return
 			}
-			return
 		}
 	}
 }
@@ -592,11 +706,17 @@ func (m *Module) updateUI(fn func()) {
 	if fn == nil {
 		return
 	}
+	wrapped := func() {
+		fn()
+		m.listRev.Bump()
+		m.detailRev.Bump()
+		uikit.BumpChrome()
+	}
 	if m.host != nil {
-		m.host.UpdateUI(fn)
+		m.host.UpdateUI(wrapped)
 		return
 	}
-	fn()
+	wrapped()
 }
 
 func (m *Module) toast(title, desc, kind string) {

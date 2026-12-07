@@ -2,7 +2,7 @@ package cursor
 
 import "agent_deck/internal/drivers/agents/contract"
 
-// Driver implements the tier-1 capability driver for Anysphere Cursor.
+// Driver implements the tier-1 capability driver for Anysphere Cursor IDE.
 type Driver struct{}
 
 var (
@@ -23,7 +23,7 @@ func init() {
 }
 
 func (*Driver) ID() string          { return "cursor" }
-func (*Driver) DisplayName() string { return "Cursor" }
+func (*Driver) DisplayName() string { return "Cursor IDE" }
 func (*Driver) Tier() int           { return contract.TierCore }
 
 func (*Driver) DefaultOfficialAuthMode() string { return "" }
@@ -40,17 +40,17 @@ func (*Driver) AuthHintKeys() []string {
 }
 
 func (*Driver) ReleaseChannel() contract.ReleaseChannelSpec {
+	ideSource := contract.ReleaseSourceSpec{
+		Kind:        contract.ReleaseProbeJSONField,
+		URL:         "https://api2.cursor.sh/updates/api/update/win32-x64-user/cursor/0.0.0/stable",
+		JSONField:   "version",
+		OverrideKey: "cursor_api",
+		SourceLabel: "Cursor Official",
+		ReleaseURL:  "https://www.cursor.com/downloads",
+	}
 	return contract.ReleaseChannelSpec{
-		Sources: []contract.ReleaseSourceSpec{
-			{
-				Kind:        contract.ReleaseProbeJSONField,
-				URL:         "https://api2.cursor.sh/updates/api/update/win32-x64-user/cursor/0.0.0/stable",
-				JSONField:   "version",
-				OverrideKey: "cursor_api",
-				SourceLabel: "Cursor Official",
-				ReleaseURL:  "https://www.cursor.com/downloads",
-			},
-		},
+		DesktopSources: []contract.ReleaseSourceSpec{ideSource},
+		Sources:        []contract.ReleaseSourceSpec{ideSource},
 		UpdateOptions: []contract.UpdateCommandSpec{
 			{Channel: "winget", Label: "WinGet (Anysphere.Cursor)", Command: "winget upgrade --id Anysphere.Cursor -e", Platform: "windows"},
 			{Channel: "download", Label: "Cursor Official Download", DownloadURL: "https://www.cursor.com/downloads"},

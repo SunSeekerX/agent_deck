@@ -16,7 +16,13 @@ import (
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 )
+
+type liveLogRow struct {
+	entry applog.Entry
+	line  string
+}
 
 type logsUIState struct {
 	Health                 diagnostics.HealthSummary
@@ -34,6 +40,21 @@ type logsUIState struct {
 	SearchQuery            string
 	Paused                 bool
 	PausedSnapshot         []applog.Entry
+	liveTickSig            *ui.Signal[uint64]
+	pausedRev              uint64
+	liveCacheValid         bool
+	liveCachePaused        bool
+	liveCachePausedRev     uint64
+	liveCachePausedLen     int
+	liveCachePausedFirst   uint64
+	liveCachePausedLast    uint64
+	liveCacheTotalSeq      uint64
+	liveCacheBuffered      int
+	liveCacheLevel         string
+	liveCacheQuery         string
+	liveCacheEntries       []applog.Entry
+	liveCacheLines         []string
+	liveCacheRows          []liveLogRow
 	ExportBusy             bool
 	ExportLastPath         string
 	ExportLastDesc         string
@@ -43,6 +64,18 @@ type logsUIState struct {
 	subClosed              atomic.Bool
 	winRef                 atomic.Pointer[mygo.Window]
 	invalidatePending      atomic.Bool
+}
+
+func (m *Controller) liveLogTick() *ui.Signal[uint64] {
+	if m.logs.liveTickSig == nil {
+		m.logs.liveTickSig = ui.NewSignal[uint64](0)
+	}
+	return m.logs.liveTickSig
+}
+
+func (m *Controller) bumpLiveLogs() {
+	sig := m.liveLogTick()
+	sig.Set(sig.Peek() + 1)
 }
 
 func (m *Controller) syncLogsWatchState(viewing bool) {
@@ -79,7 +112,9 @@ func (m *Controller) initLogSubscription() {
 					return
 				}
 				if w := m.logs.winRef.Load(); w != nil && !w.IsDestroyed() {
-					w.Invalidate()
+					w.Update(func() {
+						m.bumpLiveLogs()
+					})
 				}
 			})
 		}
@@ -173,6 +208,7 @@ func (m *Controller) selectCrashReportAsync(rep applog.CrashReport) {
 	m.logs.SelectedCrashPath = rep.FilePath
 	m.logs.SelectedCrashLoading = true
 	m.logs.SelectedCrashErr = ""
+	m.logsRev.Bump()
 	targetFile := rep.FileName
 	targetPath := rep.FilePath
 	go func() {
@@ -412,12 +448,59 @@ func (m *Controller) changeLoggingConfig(fn func(*appcfg.LoggingConfig), explici
 		uistore.Publish(m.host.Events(), host.ConfigChangedEvent{Reason: reason})
 	}
 	m.logs.Health.Level = applog.CurrentLevel().String()
+	m.logsRev.Bump()
 }
 
 func (m *Controller) filteredLiveLogs() []applog.Entry {
+	entries, _ := m.filteredLiveLogsWithLines()
+	return entries
+}
+
+func (m *Controller) filteredLiveLogsWithLines() ([]applog.Entry, []string) {
 	if m.logs.Paused {
-		return filterEntriesClientSide(m.logs.PausedSnapshot, m.logs.LevelFilter, m.logs.SearchQuery)
+		pLen := len(m.logs.PausedSnapshot)
+		var firstSeq, lastSeq uint64
+		if pLen > 0 {
+			firstSeq = m.logs.PausedSnapshot[0].Seq
+			lastSeq = m.logs.PausedSnapshot[pLen-1].Seq
+		}
+		if m.logs.liveCacheValid &&
+			m.logs.liveCachePaused &&
+			m.logs.liveCachePausedRev == m.logs.pausedRev &&
+			m.logs.liveCachePausedLen == pLen &&
+			m.logs.liveCachePausedFirst == firstSeq &&
+			m.logs.liveCachePausedLast == lastSeq &&
+			m.logs.liveCacheLevel == m.logs.LevelFilter &&
+			m.logs.liveCacheQuery == m.logs.SearchQuery {
+			return m.logs.liveCacheEntries, m.logs.liveCacheLines
+		}
+		entries := filterEntriesClientSide(m.logs.PausedSnapshot, m.logs.LevelFilter, m.logs.SearchQuery)
+		lines := buildCompactLogLines(entries)
+		rows := buildLiveLogRows(entries, lines)
+		m.logs.liveCacheValid = true
+		m.logs.liveCachePaused = true
+		m.logs.liveCachePausedRev = m.logs.pausedRev
+		m.logs.liveCachePausedLen = pLen
+		m.logs.liveCachePausedFirst = firstSeq
+		m.logs.liveCachePausedLast = lastSeq
+		m.logs.liveCacheLevel = m.logs.LevelFilter
+		m.logs.liveCacheQuery = m.logs.SearchQuery
+		m.logs.liveCacheEntries = entries
+		m.logs.liveCacheLines = lines
+		m.logs.liveCacheRows = rows
+		return entries, lines
 	}
+
+	stats := applog.LiveMemoryStats()
+	if m.logs.liveCacheValid &&
+		!m.logs.liveCachePaused &&
+		m.logs.liveCacheTotalSeq == stats.TotalLogged &&
+		m.logs.liveCacheBuffered == stats.BufferedEntries &&
+		m.logs.liveCacheLevel == m.logs.LevelFilter &&
+		m.logs.liveCacheQuery == m.logs.SearchQuery {
+		return m.logs.liveCacheEntries, m.logs.liveCacheLines
+	}
+
 	f := applog.EntryFilter{
 		MinLevel: applog.LevelDebug,
 		Query:    m.logs.SearchQuery,
@@ -438,7 +521,63 @@ func (m *Controller) filteredLiveLogs() []applog.Entry {
 		f.MinLevel = applog.LevelError
 		f.ExactOnly = true
 	}
-	return applog.Recent(f)
+	entries := applog.Recent(f)
+	lines := buildCompactLogLines(entries)
+	rows := buildLiveLogRows(entries, lines)
+	m.logs.liveCacheValid = true
+	m.logs.liveCachePaused = false
+	m.logs.liveCacheTotalSeq = stats.TotalLogged
+	m.logs.liveCacheBuffered = stats.BufferedEntries
+	m.logs.liveCacheLevel = m.logs.LevelFilter
+	m.logs.liveCacheQuery = m.logs.SearchQuery
+	m.logs.liveCacheEntries = entries
+	m.logs.liveCacheLines = lines
+	m.logs.liveCacheRows = rows
+	return entries, lines
+}
+
+func (m *Controller) filteredLiveLogRows() []liveLogRow {
+	_, _ = m.filteredLiveLogsWithLines()
+	return m.logs.liveCacheRows
+}
+
+func buildLiveLogRows(entries []applog.Entry, lines []string) []liveLogRow {
+	if len(entries) == 0 {
+		return nil
+	}
+	rows := make([]liveLogRow, len(entries))
+	for i, e := range entries {
+		line := e.Message
+		if i < len(lines) {
+			line = lines[i]
+		}
+		rows[i] = liveLogRow{entry: e, line: line}
+	}
+	return rows
+}
+
+func buildCompactLogLines(entries []applog.Entry) []string {
+	if len(entries) == 0 {
+		return nil
+	}
+	lines := make([]string, len(entries))
+	for i, e := range entries {
+		line := e.Message
+		if attrStr := formatCompactLogAttrs(e.Attrs); attrStr != "" {
+			line += "  " + attrStr
+		}
+		lines[i] = line
+	}
+	return lines
+}
+
+func (m *Controller) clearLiveLogView() {
+	applog.ClearRing()
+	m.logs.PausedSnapshot = nil
+	m.logs.pausedRev++
+	m.logs.liveCacheValid = false
+	m.logsRev.Bump()
+	m.bumpLiveLogs()
 }
 
 func filterEntriesClientSide(src []applog.Entry, levelFilter, query string) []applog.Entry {
@@ -473,16 +612,24 @@ func (m *Controller) toggleLiveLogPause() {
 	if m.logs.Paused {
 		m.logs.Paused = false
 		m.logs.PausedSnapshot = nil
+		m.logs.pausedRev++
+		m.logs.liveCacheValid = false
 		m.syncLogsWatchState(true)
+		m.logsRev.Bump()
+		m.bumpLiveLogs()
 		return
 	}
 	m.logs.Paused = true
+	m.logs.pausedRev++
+	m.logs.liveCacheValid = false
 	m.syncLogsWatchState(false)
 	m.logs.PausedSnapshot = applog.Recent(applog.EntryFilter{
 		MinLevel: applog.LevelDebug,
 		Limit:    400,
 		Newest:   true,
 	})
+	m.logsRev.Bump()
+	m.bumpLiveLogs()
 }
 
 func (m *Controller) copyFilteredLogs() {

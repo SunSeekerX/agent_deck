@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"agent_deck/internal/core/config"
@@ -111,17 +112,34 @@ func NormalizeWebDAVRemotePath(raw string) string {
 	return cleaned
 }
 
-func newWebDAVClient() *http.Client {
-	return &http.Client{
-		Timeout: DefaultWebDAVTimeout,
-		Transport: &http.Transport{
-			Proxy:               http.ProxyFromEnvironment,
-			TLSHandshakeTimeout: 10 * time.Second,
-			TLSClientConfig: &tls.Config{
-				MinVersion: tls.VersionTLS12,
+var (
+	webdavClientOnce sync.Once
+	webdavHTTPClient *http.Client
+)
+
+// sharedWebDAVClient returns a single persistent HTTP client with connection pooling and TLS keep-alive reuse.
+func sharedWebDAVClient() *http.Client {
+	webdavClientOnce.Do(func() {
+		webdavHTTPClient = &http.Client{
+			Timeout: DefaultWebDAVTimeout,
+			Transport: &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				MaxIdleConns:          16,
+				MaxIdleConnsPerHost:   8,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ExpectContinueTimeout: 1 * time.Second,
+				TLSClientConfig: &tls.Config{
+					MinVersion: tls.VersionTLS12,
+				},
 			},
-		},
-	}
+		}
+	})
+	return webdavHTTPClient
+}
+
+func newWebDAVClient() *http.Client {
+	return sharedWebDAVClient()
 }
 
 func withBoundedWebDAVContext(ctx context.Context) (context.Context, context.CancelFunc) {

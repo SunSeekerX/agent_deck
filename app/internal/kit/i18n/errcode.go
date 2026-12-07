@@ -82,9 +82,15 @@ func replaceLocalizedChild(raw string, child error, b *Bundle) (string, bool) {
 		}
 	}
 	// fmt.Errorf("%w", err) 在构造时即冻结当时语言的 child.Error()；
-	// 当全局语言随后发生切换时，遍历全部已支持语种匹配该冻结片段并替换为目标语种文案。
-	for _, info := range SupportedLocales {
-		cand := FormatErrorFor(BundleFor(info.Tag), child)
+	// 仅遍历本次进程实际加载过的语种包匹配该冻结片段并替换为目标语种文案，避免误触发加载全部 16 份未使用的语言目录。
+	loaded := loadedBundlesSnapshot()
+	if len(loaded) == 0 {
+		return raw, false
+	}
+	cands := make([]string, len(loaded))
+	for i, candBundle := range loaded {
+		cand := FormatErrorFor(candBundle, child)
+		cands[i] = cand
 		if cand == "" {
 			continue
 		}
@@ -95,8 +101,7 @@ func replaceLocalizedChild(raw string, child error, b *Bundle) (string, bool) {
 			return raw[:len(raw)-len(cand)] + locChild, true
 		}
 	}
-	for _, info := range SupportedLocales {
-		cand := FormatErrorFor(BundleFor(info.Tag), child)
+	for _, cand := range cands {
 		if cand != "" && strings.Contains(raw, cand) {
 			return strings.Replace(raw, cand, locChild, 1), true
 		}

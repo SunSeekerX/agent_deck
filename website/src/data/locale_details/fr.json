@@ -1,0 +1,290 @@
+{
+  "storage": {
+    "hot_cache": {
+      "analogy": "Couche Redis dans le processus",
+      "desc": "Le cache d’objets Otter v2 S3-FIFO sans verrou s’associe aux tampons FastCache hors tas et sans GC. Il soutient le filtrage des listes, la comparaison des empreintes d’agents et le dessin des icônes à 60/120 images/s.",
+      "metric": "Accès en nanosecondes · Aucune pause GC"
+    },
+    "core_tx": {
+      "analogy": "Cœur transactionnel MVCC",
+      "desc": "Charge Turso Rust via purego pour supprimer la contention d’un rédacteur unique. Centralise les métadonnées de sessions, les hôtes SSH, les coffres OAuth chiffrés par DPAPI et les audits de configuration.",
+      "metric": "Écritures MVCC concurrentes · Chiffrement DPAPI"
+    },
+    "kv_lsm": {
+      "analogy": "Couche KV persistante à haut débit",
+      "desc": "La compression Zstd absorbe les lectures et écritures intensives des caches de conversations, pages d’historique des terminaux et tampons de capture de la passerelle, avec un débit élevé et une faible occupation disque.",
+      "metric": "Compression Zstd en direct · Écritures rapides"
+    },
+    "columnar": {
+      "analogy": "Analyse ClickHouse embarquée",
+      "desc": "DuckDB 2.0 LTS lié statiquement analyse les journaux de passerelle, latences P50/P95, coûts sur 5 heures et 7 jours, mesures SSH et historiques de débit, avec archivage à froid en ZSTD Parquet.",
+      "metric": "Analyse en colonnes immédiate · Archives Parquet"
+    },
+    "hybrid_search": {
+      "analogy": "Recherche hybride vecteurs et trigrammes",
+      "desc": "Fusionne par RRF les vecteurs sémantiques Alibaba Zvec Proxima à 128 dimensions avec les index SQLite FTS5 trigram natifs en C, pour retrouver exactement les sous-chaînes CJK et les conversations inter-agents par leur sens.",
+      "metric": "Sémantique à 128 dimensions · Sous-chaînes CJK"
+    }
+  },
+  "agents": {
+    "claude": "Modifications conservant les commentaires, synchronisation MCP, sessions JSONL et détection du rechargement uniquement additif",
+    "codex": "ChatGPT OAuth, redémarrage du démon géré, conversations rollout et mises à jour officielles",
+    "gemini": "Détection Google OAuth et Code Assist, relecture $rewindTo et synchronisation MCP/GEMINI.md",
+    "grokbuild": "Reconnaissance xAI OIDC, vérification du canal officiel et conversion des protocoles en continu",
+    "opencode": "Édition JSONC avec commentaires préservés, index SQLite V1/V2 et changement de profil fournisseur",
+    "kiro": "Détection IDE et CLI, authentification Social/IdC, synchronisation Steering et détection du rechargement",
+    "cursor": "Analyse de trois formats de conversations, synchronisation Cursor Rules/MCP et vérification de l’API de mise à jour",
+    "antigravity": "Reconnaissance des voies d’authentification, recherche des conversations brain et radar d’attention agy CLI",
+    "claude_desktop": "Isolation des processus PE graphiques, gestion MCP unifiée et restauration du point d’accès officiel en un clic",
+    "copilot": "Vérification GitHub OAuth, suivi des versions npm et détection sous Windows et WSL",
+    "cline": "Découverte des paramètres d’extensions VS Code et dérivés, synchronisation MCP et aide au rechargement",
+    "roo": "Règles d’espace de travail des extensions, agrégation MCP et changement rapide de fournisseur",
+    "hermes": "Analyse incrémentale de plusieurs sessions SQLite natives et synchronisation des règles entre environnements",
+    "pi": "Découverte automatique des paramètres, vérification npm et indexation des conversations",
+    "omp": "Détecte les chemins des paramètres et conversations et connecte la passerelle locale en un clic",
+    "kimi": "Préréglage Kimi officiel, modifications TOML préservant les commentaires et mise à jour en un clic",
+    "openclaw": "Gestion des paramètres d’agents, changement de fournisseur et suivi des publications npm",
+    "workbuddy": "Détection de l’application de bureau, lancement rapide et restauration par instantané",
+    "codebuddy": "Détection CLI, recherche de mises à jour et édition visuelle des paramètres",
+    "zcode": "Découverte de l’application de bureau, vérification GitHub Releases et lancement rapide",
+    "mcode": "Préréglage MiniMax intégré, connexion à la passerelle et instantanés de configuration",
+    "dsh": "Préréglage DeepSeek, modifications .env avec commentaires conservés et contrôle de santé",
+    "aider": "Modifications atomiques YAML/.env, suivi PyPI et mises à jour via uv ou pipx",
+    "goose": "Édition YAML, synchronisation MCP et détection des mises à jour GitHub Releases",
+    "vscode_copilot": "Détecte les extensions et MCP sans jamais fermer de force les fenêtres VS Code actives",
+    "continue": "Analyse des modèles YAML, connexion à la passerelle locale et restauration des différences",
+    "kilocode": "Gestion des paramètres d’extensions, changement de relais et vérification du rechargement",
+    "cody": "Détecte l’état et les paramètres des extensions sous protection unifiée par instantanés",
+    "windsurf": "Détection de l’IDE, synchronisation MCP/Rules et lancement immédiat",
+    "amazon_q": "Reconnaissance de l’authentification AWS et inspection unifiée des extensions et CLI",
+    "zed": "Modifications JSONC préservant les commentaires, suivi GitHub Releases et gestion des points d’accès"
+  },
+  "protocols": {
+    "anthropic": "Raisonnement étendu, cache des invites, outils et transmission Fast-Path sans perte",
+    "openai_responses": "Conformité native Codex CLI : résumés du raisonnement, outils apply_patch et correspondance des instructions",
+    "openai_chat": "Relie 22 relais et les instances locales Ollama/vLLM avec normalisation de tool_calls et usage",
+    "gemini": "Prend en charge systemInstruction, les traces de réflexion et les voies d’authentification Gemini/Antigravity",
+    "grok_responses": "Conformité Grok Build CLI et OIDC avec conversion en continu du raisonnement et des appels d’outils",
+    "kiro": "Détection Social/IdC, pont Canonical IR bidirectionnel et conservation des champs propres via RawExtras"
+  },
+  "architecture": {
+    "L0": {
+      "name": "Briques de base sans logique métier",
+      "rule": "Aucune dépendance vers le haut · Fondations techniques uniquement",
+      "packages": [
+        "i18n (16 langues, O(1))",
+        "uistore (EventBus / Memo)",
+        "formats (JSONC/TOML/YAML/.env)",
+        "filelock (Restart Manager)",
+        "secret_vault (DPAPI/AES-GCM)",
+        "applog (rapports de plantage et masquage des données sensibles)",
+        "winicon (extraction d’icônes sans CGO)",
+        "syspower / netproxy / devnet"
+      ]
+    },
+    "L1": {
+      "name": "Micronoyau de plateforme et système de conception",
+      "rule": "Dépend uniquement de L0 · Contrats de services restreints et 17 thèmes",
+      "packages": [
+        "host (contrats Feature/Port)",
+        "uikit (composants GPU MyGo et thèmes)",
+        "storage (cinq couches de stockage et migrations)",
+        "config (enregistrement des paramètres métier et instantanés atomiques)",
+        "env (découverte unifiée Windows, WSL et SSH)",
+        "updater (versions entières et mises à jour SHA256)",
+        "diagnostics / telemetry / model"
+      ]
+    },
+    "L2": {
+      "name": "Pilotes interchangeables sur deux axes",
+      "rule": "Registres de protocoles et d’agents · Aucune page métier",
+      "packages": [
+        "protocols/ir (Canonical IR + Fast-Path)",
+        "protocols/{anthropic,openai,gemini,grok,kiro}",
+        "agents/{claude,codex,gemini,grok,kiro,cursor,opencode,antigravity}",
+        "agents/declarative (23 agents supplémentaires)",
+        "terminal (ConPTY + Ghostty VT)",
+        "ssh / git (Worktree) / sysnet"
+      ]
+    },
+    "L3": {
+      "name": "20 modules fonctionnels sans imports croisés",
+      "rule": "Supprimer un dossier et une ligne d’enregistrement retire la fonction sans casser la compilation",
+      "packages": [
+        "agents",
+        "accounts",
+        "sessions",
+        "mcp_sync",
+        "gateway",
+        "quickstart",
+        "terminal",
+        "code_workspace",
+        "chat",
+        "cmd_guide",
+        "cost_ledger",
+        "ssh",
+        "sftp",
+        "env_manager",
+        "network",
+        "disk_lens",
+        "software_manager",
+        "win_tweak",
+        "mcp_server",
+        "settings"
+      ]
+    },
+    "L4": {
+      "name": "Enveloppe de travail légère (moins de 2 500 lignes)",
+      "rule": "Fenêtres, zone de notification, superpositions et palette de commandes uniquement · Aucune règle métier",
+      "packages": [
+        "Hôte des fenêtres et de la zone de notification",
+        "Ordre des superpositions",
+        "Palette de commandes Ctrl+K",
+        "Notifications globales"
+      ]
+    }
+  },
+  "cli": {
+    "portable": "Mode portable : paramètres, bases, cache et journaux isolés dans le dossier voisin .\\data\\",
+    "demo": "Démarre une démonstration sombre isolée sans toucher aux paramètres réels des agents",
+    "module": "Ouvre directement la tour des terminaux ; accepte aussi agents, gateway, sessions et disk",
+    "mcp_serve": "Serveur MCP local en lecture seule via stdio pour rechercher la mémoire entre agents"
+  },
+  "categories": {
+    "CLI": "CLI",
+    "IDE": "IDE",
+    "Desktop": "Application de bureau",
+    "Extension": "Extension",
+    "Agent": "Agent"
+  },
+  "noAgentMatches": "Aucun agent ne correspond. Essayez d’effacer les filtres.",
+  "eyebrows": {
+    "previews": "CAPTURES GPU NATIVES · DOUBLE RÉSOLUTION",
+    "bento": "MATRICE DE CAPACITÉS · 20 MODULES INDÉPENDANTS",
+    "storage": "MOTEUR DE DONNÉES EMBARQUÉ À CINQ COUCHES",
+    "ecosystem": "31 AGENTS IA · WINDOWS + WSL + SSH",
+    "architecture": "MONOLITHE MODULAIRE · CONTRÔLE GO AST",
+    "download": "VERSION V1 · DEUX FORMATS · SHA256 VÉRIFIÉ"
+  },
+  "accessibility": {
+    "navigation": "Navigation principale",
+    "language": "Langue",
+    "menu": "Ouvrir ou fermer le menu",
+    "closeInspector": "Fermer les détails"
+  },
+  "distribution": {
+    "portable": "Version portable",
+    "installer": "Programme d’installation",
+    "deployment": "Prêt pour Jenkins + Nginx"
+  },
+  "ui": {
+    "freezeLabel": "Pause",
+    "allForms": "Tous types",
+    "tierCore": "Cœur Tier-1",
+    "pkgsUnit": "paquets",
+    "astGuardBadge": "Vérifié par Go AST Guard",
+    "dagRule": "Dépendances à sens unique : L0 kit → L1 core → L2 drivers → L3 modules → L4 shell",
+    "loadingManifest": "Chargement du manifeste de version et des sommes SHA256...",
+    "manifestErrorTitle": "Impossible de charger le manifeste vérifié",
+    "invalidManifestDesc": "Le manifeste ne contient pas tous les champs requis ou des empreintes SHA256 valides de 64 caractères hexadécimaux. Les téléchargements directs sont suspendus.",
+    "networkErrorDesc": "Le flux de versions est inaccessible. Les anciens liens ne sont pas réutilisés. Réessayez ou ouvrez GitHub Releases.",
+    "retryLabel": "Réessayer",
+    "openGithubReleases": "Ouvrir GitHub Releases",
+    "hotspots": {
+      "nexus_core": {
+        "label": "Cœur optique Nexus",
+        "title": "Cœur tressé de routage en étoile",
+        "desc": "Relie six protocoles officiels via Canonical IR, transmet les protocoles identiques sans perte par Fast-Path et enregistre les basculements 429/5xx automatiques dans DuckDB.",
+        "metrics": [
+          "Protocoles officiels",
+          "Perte de transmission",
+          "Basculement automatique"
+        ]
+      },
+      "storage_stack": {
+        "label": "Cinq couches de données natives",
+        "title": "Socle de stockage local à cinq couches",
+        "desc": "Décomposez les couches avec le curseur : cache Otter v2, MVCC Turso Rust, KV Pebble v2 Zstd, analyse DuckDB 2.0 LTS et recherche Alibaba Zvec/FTS5 fusionnée par RRF.",
+        "metrics": [
+          "Analyse NTFS MFT",
+          "Vitesse d’analyse WSL",
+          "Coffre chiffré"
+        ]
+      },
+      "agent_orbit": {
+        "label": "Huit agents principaux en orbite",
+        "title": "31 agents IA gérés ensemble",
+        "desc": "Claude Code, Codex, Gemini, Grok Build, OpenCode, Kiro, Cursor et Antigravity forment huit pilotes majeurs, complétés par 23 pilotes avec découverte non bloquante, modifications conservant les commentaires et rechargement ciblé.",
+        "metrics": [
+          "Agents pris en charge",
+          "Préréglages fournisseurs",
+          "Commandes officielles"
+        ]
+      },
+      "gpu_display": {
+        "label": "Écran GPU natif flottant",
+        "title": "Poste GPU natif à 60/120 images/s",
+        "desc": "Go et MyGo rendent sans Electron ni WebView2 : terminaux Ghostty VT, canevas infini, 17 thèmes et changement immédiat entre 16 langues, dont l’arabe RTL.",
+        "metrics": [
+          "Dépendance WebView2",
+          "Thèmes intégrés",
+          "Langues sans redémarrage"
+        ]
+      }
+    },
+    "bento": {
+      "gatewayTag": "Passerelle multi-protocoles locale",
+      "fastPathBadge": "Fast-Path : transmission sans perte",
+      "canonicalBadge": "Canonical IR : conversion SSE en continu",
+      "gatewayTitle": "Matrice 6×6 officielle · Basculement 429/5xx automatique",
+      "gatewayDesc": "Choisissez le protocole client et le fournisseur cible pour voir le routage Canonical IR et la conservation des champs officiels RawExtras.",
+      "inboundLabel": "Client entrant",
+      "targetLabel": "Fournisseur cible",
+      "patchTag": "Écritures atomiques préservant les commentaires",
+      "diffBtn": "Différences",
+      "rawBtn": "JSONC",
+      "patchTitle": "Valider → Snapshot → Remplacement atomique",
+      "patchComment": "// Conserve les commentaires et les hooks indépendants",
+      "patchSnapshotOk": "✓ Instantané #20261205_1740 · Aucun conflit de verrou Restart Manager",
+      "neverKillsCli": "Ne ferme jamais les CLI actifs",
+      "terminalTag": "Tour de terminaux & Canevas infini",
+      "terminalTitle": "ConPTY + Ghostty VT · Grille de supervision 2×2",
+      "terminalDesc": "Lance plusieurs agents WSL dans des Git Worktrees isolés, avec tiroir de services PowerShell et canevas infini fluide.",
+      "terminalChips": [
+        "Alt+G Grille 2×2",
+        "Alt+N Radar d’attention",
+        "Isolation Git Worktree",
+        "Ctrl+clic vers VS Code"
+      ],
+      "diskTag": "Analyse disque NTFS $MFT & WSL",
+      "diskTitle": "Lecture directe QD4 $MFT · Arbre Arena sans GC",
+      "diskRows": [
+        "Windows C:\\ (3,17 M de nœuds / 439 Go)",
+        "Volume NTFS (1,85 M de nœuds / 300 Go)",
+        "WSL Ubuntu (376 000 fichiers, auxiliaire natif)"
+      ],
+      "opsTag": "16 langues RTL · SSH/SFTP · Optimisation Win",
+      "opsTitle": "Poste Ops complet & UX native mondiale",
+      "opsDesc": "Arborescence SSH, SFTP à deux volets avec Zmodem et synchronisation, 66 outils de développement, analyse logicielle en 18 ms et 16 langues à changement immédiat, RTL compris."
+    }
+  },
+  "themes": {
+    "default": "Confort par défaut",
+    "liquid_glass": "Verre liquide",
+    "macos": "macOS",
+    "azure": "Ciel azur",
+    "smartisan": "Smartisan",
+    "neon_hk": "Néon HK",
+    "celadon": "Céladon",
+    "cinnabar": "Cinabre",
+    "jade": "Jade sombre",
+    "indigo": "Indigo",
+    "amber": "Ambre",
+    "rouge": "Carmin",
+    "slate": "Ardoise violet",
+    "zinc": "Zinc minimal",
+    "emerald": "Émeraude pin",
+    "classic": "Bleu classique",
+    "muted": "Morandi chaud"
+  }
+}

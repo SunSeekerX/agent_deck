@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -173,5 +174,45 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
 	}
 	if !strings.Contains(ps, `$name = 'O''App'`) || !strings.Contains(ps, `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AgentDeck_DisabledRun`) {
 		t.Fatalf("unexpected generated startup reg script:\n%s", ps)
+	}
+}
+
+func TestMergeDefenderExclusionReadsPolicyMergeAndAccessDenied(t *testing.T) {
+	// 1. Merges primary + policy paths with case-insensitive deduplication
+	st := mergeDefenderExclusionReads(
+		[]string{`D:\code\repo`, `C:\Users\dev\.cargo`},
+		nil,
+		[]string{`d:\code\repo`, `E:\policy_only`},
+		nil,
+	)
+	if !st.Supported || st.NeedsAdmin || st.Error != "" {
+		t.Fatalf("expected clean merged state, got %+v", st)
+	}
+	if len(st.Exclusions) != 3 {
+		t.Fatalf("expected 3 deduplicated paths, got %+v", st.Exclusions)
+	}
+
+	// 2. Primary ERROR_ACCESS_DENIED (errno 5) + policy missing -> NeedsAdmin=true
+	denied := mergeDefenderExclusionReads(nil, syscall.Errno(5), nil, os.ErrNotExist)
+	if !denied.Supported || !denied.NeedsAdmin || denied.Error == "" {
+		t.Fatalf("expected NeedsAdmin=true on ERROR_ACCESS_DENIED, got %+v", denied)
+	}
+
+	// 3. Primary ERROR_ACCESS_DENIED + readable policy -> NeedsAdmin=true while preserving policy paths
+	partial := mergeDefenderExclusionReads(nil, syscall.Errno(5), []string{`E:\corp_policy`}, nil)
+	if !partial.Supported || !partial.NeedsAdmin || len(partial.Exclusions) != 1 || partial.Exclusions[0] != `E:\corp_policy` {
+		t.Fatalf("expected NeedsAdmin=true with preserved policy paths, got %+v", partial)
+	}
+
+	// 4. os.ErrPermission on policy key -> NeedsAdmin=true
+	permDenied := mergeDefenderExclusionReads([]string{`D:\local`}, nil, nil, os.ErrPermission)
+	if !permDenied.NeedsAdmin || len(permDenied.Exclusions) != 1 {
+		t.Fatalf("expected NeedsAdmin=true on policy ErrPermission, got %+v", permDenied)
+	}
+
+	// 5. Both keys missing (NotExist) -> clean empty state, NeedsAdmin=false
+	empty := mergeDefenderExclusionReads(nil, os.ErrNotExist, nil, syscall.Errno(2))
+	if !empty.Supported || empty.NeedsAdmin || empty.Error != "" || len(empty.Exclusions) != 0 {
+		t.Fatalf("expected clean empty state when keys do not exist, got %+v", empty)
 	}
 }

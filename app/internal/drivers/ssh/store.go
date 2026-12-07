@@ -1,6 +1,7 @@
 package sshcore
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -17,9 +18,10 @@ import (
 
 // Store 负责 SSH 会话树、加密凭据、端口转发、KnownHosts 与快捷命令的 SQLite 持久化
 type Store struct {
-	db      *sql.DB
-	ownsDB  bool
-	mu      sync.Mutex
+	db     *sql.DB
+	ownsDB bool
+	closed bool
+	mu     sync.Mutex
 }
 
 // OpenStore 打开独立或共享的 Turso 核心数据库并自动创建 ssh_* 域前缀表
@@ -64,11 +66,17 @@ func AttachDB(db *sql.DB) (*Store, error) {
 	return st, nil
 }
 
-// Close 仅关闭自身独占打开的 SQLite 连接
+// Close 仅关闭自身独占打开的 SQLite 连接（幂等且并发安全）
 func (s *Store) Close() error {
-	if s == nil || s.db == nil || !s.ownsDB {
+	if s == nil {
 		return nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.db == nil || !s.ownsDB {
+		return nil
+	}
+	s.closed = true
 	return s.db.Close()
 }
 
@@ -289,67 +297,123 @@ func (s *Store) migrate() error {
 
 // --- 文件夹 CRUD ---
 
-func (s *Store) ListFolders() ([]Folder, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rows, err := s.db.Query(`
-		SELECT id, parent_id, name, color, icon,
+const folderSelectCols = `id, parent_id, name, color, icon,
 			default_env_tier, default_user, default_jump_host_id, default_key_id,
 			default_proxy_type, default_proxy_host, default_proxy_port, default_proxy_user,
 			default_proxy_pass_enc, default_proxy_command, expanded,
-			sort_order, created_at, updated_at
-		FROM ssh_folders
-		ORDER BY sort_order ASC, name ASC
-	`)
+			sort_order, created_at, updated_at`
+
+func scanFolderRow(sc hostScanner, decryptSecrets bool) (Folder, error) {
+	var (
+		f           Folder
+		proxyStr    string
+		proxyPasEnc string
+		expInt      int
+	)
+	if err := sc.Scan(
+		&f.ID, &f.ParentID, &f.Name, &f.Color, &f.Icon,
+		&f.DefaultEnvTier, &f.DefaultUser, &f.DefaultJumpHostID, &f.DefaultKeyID,
+		&proxyStr, &f.DefaultProxyHost, &f.DefaultProxyPort, &f.DefaultProxyUser,
+		&proxyPasEnc, &f.DefaultProxyCommand, &expInt,
+		&f.SortOrder, &f.CreatedAt, &f.UpdatedAt,
+	); err != nil {
+		return f, err
+	}
+	f.DefaultProxyType = ProxyType(proxyStr)
+	if f.DefaultProxyType == "" {
+		f.DefaultProxyType = ProxyNone
+	}
+	f.Expanded = expInt != 0
+	f.HasDefaultProxyPass = proxyPasEnc != ""
+	f.SecretsLoaded = decryptSecrets
+	if decryptSecrets && proxyPasEnc != "" {
+		if dec, derr := UnprotectSecret(proxyPasEnc); derr == nil {
+			f.DefaultProxyPass = dec
+		}
+	}
+	return f, nil
+}
+
+func (s *Store) listFoldersInternal(decryptSecrets bool) ([]Folder, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(`SELECT ` + folderSelectCols + ` FROM ssh_folders ORDER BY sort_order ASC, name ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []Folder
 	for rows.Next() {
-		var (
-			f           Folder
-			proxyStr    string
-			proxyPasEnc string
-			expInt      int
-		)
-		if err := rows.Scan(
-			&f.ID, &f.ParentID, &f.Name, &f.Color, &f.Icon,
-			&f.DefaultEnvTier, &f.DefaultUser, &f.DefaultJumpHostID, &f.DefaultKeyID,
-			&proxyStr, &f.DefaultProxyHost, &f.DefaultProxyPort, &f.DefaultProxyUser,
-			&proxyPasEnc, &f.DefaultProxyCommand, &expInt,
-			&f.SortOrder, &f.CreatedAt, &f.UpdatedAt,
-		); err != nil {
+		f, err := scanFolderRow(rows, decryptSecrets)
+		if err != nil {
 			return nil, err
-		}
-		f.DefaultProxyType = ProxyType(proxyStr)
-		if f.DefaultProxyType == "" {
-			f.DefaultProxyType = ProxyNone
-		}
-		f.Expanded = expInt != 0
-		if proxyPasEnc != "" {
-			if dec, derr := UnprotectSecret(proxyPasEnc); derr == nil {
-				f.DefaultProxyPass = dec
-			}
 		}
 		out = append(out, f)
 	}
 	return out, rows.Err()
 }
 
+func (s *Store) ListFolders() ([]Folder, error) {
+	return s.listFoldersInternal(true)
+}
+
+// ListFoldersMeta 仅加载文件夹元数据并标记 HasDefaultProxyPass，跳过 DPAPI 解密 RPC。
+func (s *Store) ListFoldersMeta() ([]Folder, error) {
+	return s.listFoldersInternal(false)
+}
+
+// GetFolderWithSecrets 按 ID 读取并按需解密单个文件夹（含 DefaultProxyPass）。
+func (s *Store) GetFolderWithSecrets(id string) (Folder, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row := s.db.QueryRow(`SELECT `+folderSelectCols+` FROM ssh_folders WHERE id = ?`, id)
+	f, err := scanFolderRow(row, true)
+	if err == sql.ErrNoRows {
+		return Folder{}, false, nil
+	}
+	if err != nil {
+		return Folder{}, false, err
+	}
+	return f, true, nil
+}
+
+// RenameFolder 仅原地更新文件夹名称与更新时间，零 DPAPI 加解密且不触碰既有加密代理口令。
+func (s *Store) RenameFolder(id, newName string) error {
+	id = sanitizeDBText(strings.TrimSpace(id))
+	newName = sanitizeDBText(strings.TrimSpace(newName))
+	if newName == "" {
+		return i18n.NewError("t_err_ssh_folder_name_empty", "Folder name cannot be empty", nil, nil)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`UPDATE ssh_folders SET name = ?, updated_at = ? WHERE id = ?`, newName, time.Now().UnixMilli(), id)
+	return err
+}
+
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
 func (s *Store) SaveFolder(f Folder) (Folder, error) {
-	f.Name = strings.TrimSpace(f.Name)
+	return s.saveFolder(f, true)
+}
+
+func (s *Store) saveFolder(f Folder, defaultExpanded bool) (Folder, error) {
+	f.ID = sanitizeDBText(strings.TrimSpace(f.ID))
+	f.ParentID = sanitizeDBText(strings.TrimSpace(f.ParentID))
+	f.Name = sanitizeDBText(strings.TrimSpace(f.Name))
 	if f.Name == "" {
 		return f, i18n.NewError("t_err_ssh_folder_name_empty", "Folder name cannot be empty", nil, nil)
 	}
-	f.Color = strings.TrimSpace(f.Color)
-	f.Icon = strings.TrimSpace(f.Icon)
-	f.DefaultUser = strings.TrimSpace(f.DefaultUser)
-	f.DefaultJumpHostID = strings.TrimSpace(f.DefaultJumpHostID)
-	f.DefaultKeyID = strings.TrimSpace(f.DefaultKeyID)
-	f.DefaultProxyHost = strings.TrimSpace(f.DefaultProxyHost)
-	f.DefaultProxyUser = strings.TrimSpace(f.DefaultProxyUser)
-	f.DefaultProxyCommand = strings.TrimSpace(f.DefaultProxyCommand)
+	f.Color = sanitizeDBText(strings.TrimSpace(f.Color))
+	f.Icon = sanitizeDBText(strings.TrimSpace(f.Icon))
+	f.DefaultUser = sanitizeDBText(strings.TrimSpace(f.DefaultUser))
+	f.DefaultJumpHostID = sanitizeDBText(strings.TrimSpace(f.DefaultJumpHostID))
+	f.DefaultKeyID = sanitizeDBText(strings.TrimSpace(f.DefaultKeyID))
+	f.DefaultProxyHost = sanitizeDBText(strings.TrimSpace(f.DefaultProxyHost))
+	f.DefaultProxyUser = sanitizeDBText(strings.TrimSpace(f.DefaultProxyUser))
+	f.DefaultProxyCommand = sanitizeDBText(strings.TrimSpace(f.DefaultProxyCommand))
 	switch strings.ToLower(strings.TrimSpace(f.DefaultEnvTier)) {
 	case "prod", "staging", "dev":
 		f.DefaultEnvTier = strings.ToLower(strings.TrimSpace(f.DefaultEnvTier))
@@ -361,20 +425,20 @@ func (s *Store) SaveFolder(f Folder) (Folder, error) {
 	}
 
 	now := time.Now().UnixMilli()
-	isNew := strings.TrimSpace(f.ID) == ""
+	isNew := f.ID == ""
 	if isNew {
 		f.ID = "fld-" + uuid.NewString()[:8]
 		f.CreatedAt = now
-		f.Expanded = true
+		f.Expanded = defaultExpanded
 	}
 	f.UpdatedAt = now
 
-	// 防成环检查
+	// 防成环检查（仅需父子拓扑元数据，零 DPAPI 解密）
 	if f.ParentID != "" {
 		if f.ParentID == f.ID {
 			return f, i18n.NewError("t_err_ssh_folder_move_self", "Folder cannot be moved into itself", nil, nil)
 		}
-		folders, err := s.ListFolders()
+		folders, err := s.ListFoldersMeta()
 		if err != nil {
 			return f, err
 		}
@@ -387,6 +451,8 @@ func (s *Store) SaveFolder(f Folder) (Folder, error) {
 	if err != nil {
 		return f, err
 	}
+	f.HasDefaultProxyPass = f.DefaultProxyPass != ""
+	f.SecretsLoaded = true
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -395,7 +461,12 @@ func (s *Store) SaveFolder(f Folder) (Folder, error) {
 		_ = s.db.QueryRow(`SELECT COALESCE(MAX(sort_order), 0) FROM ssh_folders WHERE parent_id = ?`, f.ParentID).Scan(&maxOrd)
 		f.SortOrder = maxOrd + 10
 	}
-	_, err = s.db.Exec(`
+	err = execSaveFolderSQL(s.db, f, proxyPassEnc)
+	return f, err
+}
+
+func execSaveFolderSQL(ex sqlExecer, f Folder, proxyPassEnc string) error {
+	_, err := ex.Exec(`
 		INSERT INTO ssh_folders(
 			id, parent_id, name, color, icon,
 			default_env_tier, default_user, default_jump_host_id, default_key_id,
@@ -427,7 +498,7 @@ func (s *Store) SaveFolder(f Folder) (Folder, error) {
 		proxyPassEnc, f.DefaultProxyCommand, boolToInt(f.Expanded),
 		f.SortOrder, f.CreatedAt, f.UpdatedAt,
 	)
-	return f, err
+	return err
 }
 
 func (s *Store) SetFolderExpanded(id string, expanded bool) error {
@@ -477,7 +548,7 @@ const hostSelectCols = `id, folder_id, name, protocol, host, port, username, aut
 			tags_json, notes, os_family,
 			sort_order, last_used_at, created_at, updated_at`
 
-func (s *Store) ListHosts() ([]HostProfile, error) {
+func (s *Store) listHostsInternal(decryptSecrets bool) ([]HostProfile, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(`SELECT ` + hostSelectCols + ` FROM ssh_hosts ORDER BY sort_order ASC, name ASC`)
@@ -487,7 +558,7 @@ func (s *Store) ListHosts() ([]HostProfile, error) {
 	defer rows.Close()
 	var out []HostProfile
 	for rows.Next() {
-		h, err := scanHostRow(rows)
+		h, err := scanHostRow(rows, decryptSecrets)
 		if err != nil {
 			return nil, err
 		}
@@ -496,11 +567,20 @@ func (s *Store) ListHosts() ([]HostProfile, error) {
 	return out, rows.Err()
 }
 
+func (s *Store) ListHosts() ([]HostProfile, error) {
+	return s.listHostsInternal(true)
+}
+
+// ListHostsMeta 仅加载主机非敏感元数据并填充 Has* 存在性标记，跳过全部 DPAPI LSASS RPC 解密。
+func (s *Store) ListHostsMeta() ([]HostProfile, error) {
+	return s.listHostsInternal(false)
+}
+
 func (s *Store) GetHost(id string) (HostProfile, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	row := s.db.QueryRow(`SELECT `+hostSelectCols+` FROM ssh_hosts WHERE id = ?`, id)
-	h, err := scanHostRow(row)
+	h, err := scanHostRow(row, true)
 	if err == sql.ErrNoRows {
 		return HostProfile{}, false, nil
 	}
@@ -510,11 +590,16 @@ func (s *Store) GetHost(id string) (HostProfile, bool, error) {
 	return h, true, nil
 }
 
+// GetHostWithSecrets 按需读取并解密单台主机的全部凭据（仅在建连、编辑或导出时调用）。
+func (s *Store) GetHostWithSecrets(id string) (HostProfile, bool, error) {
+	return s.GetHost(id)
+}
+
 type hostScanner interface {
 	Scan(dest ...any) error
 }
 
-func scanHostRow(sc hostScanner) (HostProfile, error) {
+func scanHostRow(sc hostScanner, decryptSecrets bool) (HostProfile, error) {
 	var (
 		h            HostProfile
 		protoStr     string
@@ -565,40 +650,98 @@ func scanHostRow(sc hostScanner) (HostProfile, error) {
 	if tagsJSON != "" {
 		_ = json.Unmarshal([]byte(tagsJSON), &h.Tags)
 	}
-	if passEnc != "" {
-		if dec, err := UnprotectSecret(passEnc); err == nil {
-			h.Password = dec
+	h.HasPassword = passEnc != ""
+	h.HasKeyContent = keyContEnc != ""
+	h.HasPassphrase = passphrEnc != ""
+	h.HasTOTPSecret = totpEnc != ""
+	h.HasProxyPass = proxyPasEnc != ""
+	h.SecretsLoaded = decryptSecrets
+	if decryptSecrets {
+		if passEnc != "" {
+			if dec, err := UnprotectSecret(passEnc); err == nil {
+				h.Password = dec
+			}
 		}
-	}
-	if keyContEnc != "" {
-		if dec, err := UnprotectSecret(keyContEnc); err == nil {
-			h.KeyContent = dec
+		if keyContEnc != "" {
+			if dec, err := UnprotectSecret(keyContEnc); err == nil {
+				h.KeyContent = dec
+			}
 		}
-	}
-	if passphrEnc != "" {
-		if dec, err := UnprotectSecret(passphrEnc); err == nil {
-			h.Passphrase = dec
+		if passphrEnc != "" {
+			if dec, err := UnprotectSecret(passphrEnc); err == nil {
+				h.Passphrase = dec
+			}
 		}
-	}
-	if totpEnc != "" {
-		if dec, err := UnprotectSecret(totpEnc); err == nil {
-			h.TOTPSecret = dec
+		if totpEnc != "" {
+			if dec, err := UnprotectSecret(totpEnc); err == nil {
+				h.TOTPSecret = dec
+			}
 		}
-	}
-	if proxyPasEnc != "" {
-		if dec, err := UnprotectSecret(proxyPasEnc); err == nil {
-			h.ProxyPass = dec
+		if proxyPasEnc != "" {
+			if dec, err := UnprotectSecret(proxyPasEnc); err == nil {
+				h.ProxyPass = dec
+			}
 		}
 	}
 	return h, nil
 }
 
-func (s *Store) SaveHost(h HostProfile) (HostProfile, error) {
+type preparedHostWrite struct {
+	host         HostProfile
+	isNew        bool
+	passEnc      string
+	keyContEnc   string
+	passphrEnc   string
+	totpEnc      string
+	proxyPassEnc string
+	protoCfgJSON string
+	tagsJSON     string
+}
+
+func normalizeHostProfile(h HostProfile, hasFolder bool) (HostProfile, error) {
 	h.Protocol = h.EffectiveProtocol()
-	h.FolderID = strings.TrimSpace(h.FolderID)
-	h.Host = strings.TrimSpace(h.Host)
-	h.Name = strings.TrimSpace(h.Name)
-	h.User = strings.TrimSpace(h.User)
+	h.ID = sanitizeDBText(strings.TrimSpace(h.ID))
+	h.FolderID = sanitizeDBText(strings.TrimSpace(h.FolderID))
+	h.Host = sanitizeDBText(strings.TrimSpace(h.Host))
+	h.Name = sanitizeDBText(strings.TrimSpace(h.Name))
+	h.User = sanitizeDBText(strings.TrimSpace(h.User))
+	h.KeyPath = sanitizeDBText(h.KeyPath)
+	h.JumpHostID = sanitizeDBText(strings.TrimSpace(h.JumpHostID))
+	h.ProxyHost = sanitizeDBText(strings.TrimSpace(h.ProxyHost))
+	h.ProxyUser = sanitizeDBText(strings.TrimSpace(h.ProxyUser))
+	h.ProxyCommand = sanitizeDBText(strings.TrimSpace(h.ProxyCommand))
+	h.StartupCmd = sanitizeDBText(h.StartupCmd)
+	h.Notes = sanitizeDBText(h.Notes)
+	h.OSFamily = sanitizeDBText(strings.TrimSpace(h.OSFamily))
+	if len(h.Tags) > 0 {
+		tags := make([]string, len(h.Tags))
+		for i := range h.Tags {
+			tags[i] = sanitizeDBText(h.Tags[i])
+		}
+		h.Tags = tags
+	}
+	if h.ProtocolCfg.Serial != nil {
+		sc := *h.ProtocolCfg.Serial
+		sc.PortName = sanitizeDBText(strings.TrimSpace(sc.PortName))
+		sc.Parity = sanitizeDBText(strings.TrimSpace(sc.Parity))
+		sc.FlowControl = sanitizeDBText(strings.TrimSpace(sc.FlowControl))
+		h.ProtocolCfg.Serial = &sc
+	}
+	if h.ProtocolCfg.RDP != nil {
+		rc := *h.ProtocolCfg.RDP
+		rc.Domain = sanitizeDBText(strings.TrimSpace(rc.Domain))
+		h.ProtocolCfg.RDP = &rc
+	}
+	if h.ProtocolCfg.Exec != nil {
+		ec := *h.ProtocolCfg.Exec
+		ec.SSHHostID = sanitizeDBText(strings.TrimSpace(ec.SSHHostID))
+		ec.Container = sanitizeDBText(strings.TrimSpace(ec.Container))
+		ec.Namespace = sanitizeDBText(strings.TrimSpace(ec.Namespace))
+		ec.Pod = sanitizeDBText(strings.TrimSpace(ec.Pod))
+		ec.KubeContext = sanitizeDBText(strings.TrimSpace(ec.KubeContext))
+		ec.Shell = sanitizeDBText(strings.TrimSpace(ec.Shell))
+		h.ProtocolCfg.Exec = &ec
+	}
 	// 非 SSH 协议根据 ProtocolCfg 兜底主目标标识
 	switch h.Protocol {
 	case ProtocolSerial:
@@ -620,7 +763,7 @@ func (s *Store) SaveHost(h HostProfile) (HostProfile, error) {
 	if h.Name == "" {
 		h.Name = h.Host
 	}
-	if h.User == "" && h.Protocol == ProtocolSSH && !(h.InheritFolderDefaults && h.FolderID != "") {
+	if h.User == "" && h.Protocol == ProtocolSSH && !(h.InheritFolderDefaults && (hasFolder || h.FolderID != "")) {
 		h.User = "root"
 	}
 	if h.Port <= 0 || h.Port > 65535 {
@@ -642,64 +785,93 @@ func (s *Store) SaveHost(h HostProfile) (HostProfile, error) {
 	if h.ConnectTimeoutSec < 0 {
 		h.ConnectTimeoutSec = 0
 	}
-	h.TermType = strings.TrimSpace(h.TermType)
-	h.EnvVars = strings.TrimSpace(h.EnvVars)
-	h.KeyID = strings.TrimSpace(h.KeyID)
-	h.AutoMacroID = strings.TrimSpace(h.AutoMacroID)
-	h.Color = strings.TrimSpace(h.Color)
-	h.TmuxSession = strings.TrimSpace(h.TmuxSession)
+	h.TermType = sanitizeDBText(strings.TrimSpace(h.TermType))
+	h.EnvVars = sanitizeDBText(strings.TrimSpace(h.EnvVars))
+	h.KeyID = sanitizeDBText(strings.TrimSpace(h.KeyID))
+	h.AutoMacroID = sanitizeDBText(strings.TrimSpace(h.AutoMacroID))
+	h.Color = sanitizeDBText(strings.TrimSpace(h.Color))
+	h.TmuxSession = sanitizeDBText(strings.TrimSpace(h.TmuxSession))
 	switch strings.ToLower(strings.TrimSpace(h.EnvTier)) {
 	case "prod", "staging", "dev":
 		h.EnvTier = strings.ToLower(strings.TrimSpace(h.EnvTier))
 	default:
 		h.EnvTier = ""
 	}
-	h.TOTPSecret = NormalizeTOTPSecret(h.TOTPSecret)
+	h.TOTPSecret = sanitizeDBText(NormalizeTOTPSecret(h.TOTPSecret))
+	return h, nil
+}
+
+func prepareHostForSave(h HostProfile) (preparedHostWrite, error) {
+	h, err := normalizeHostProfile(h, strings.TrimSpace(h.FolderID) != "")
+	if err != nil {
+		return preparedHostWrite{host: h}, err
+	}
 	now := time.Now().UnixMilli()
-	isNew := strings.TrimSpace(h.ID) == ""
+	isNew := h.ID == ""
 	if isNew {
 		h.ID = "ssh-" + uuid.NewString()[:8]
 		h.CreatedAt = now
 	}
 	h.UpdatedAt = now
 	if h.JumpHostID == h.ID {
-		return h, i18n.NewError("t_err_ssh_jump_self", "Jump host cannot point to the host itself", nil, nil)
+		return preparedHostWrite{host: h}, i18n.NewError("t_err_ssh_jump_self", "Jump host cannot point to the host itself", nil, nil)
 	}
 
 	passEnc, err := ProtectSecret(h.Password)
 	if err != nil {
-		return h, err
+		return preparedHostWrite{host: h}, err
 	}
 	keyContEnc, err := ProtectSecret(h.KeyContent)
 	if err != nil {
-		return h, err
+		return preparedHostWrite{host: h}, err
 	}
 	passphrEnc, err := ProtectSecret(h.Passphrase)
 	if err != nil {
-		return h, err
+		return preparedHostWrite{host: h}, err
 	}
 	totpEnc, err := ProtectSecret(h.TOTPSecret)
 	if err != nil {
-		return h, err
+		return preparedHostWrite{host: h}, err
 	}
 	proxyPassEnc, err := ProtectSecret(h.ProxyPass)
 	if err != nil {
-		return h, err
+		return preparedHostWrite{host: h}, err
 	}
+	h.HasPassword = h.Password != ""
+	h.HasKeyContent = h.KeyContent != ""
+	h.HasPassphrase = h.Passphrase != ""
+	h.HasTOTPSecret = h.TOTPSecret != ""
+	h.HasProxyPass = h.ProxyPass != ""
+	h.SecretsLoaded = true
 	tagsBytes, _ := json.Marshal(h.Tags)
+	if len(tagsBytes) == 0 {
+		tagsBytes = []byte("[]")
+	}
 	protoCfgBytes, _ := json.Marshal(h.ProtocolCfg)
 	if len(protoCfgBytes) == 0 {
 		protoCfgBytes = []byte("{}")
 	}
+	return preparedHostWrite{
+		host:         h,
+		isNew:        isNew,
+		passEnc:      passEnc,
+		keyContEnc:   keyContEnc,
+		passphrEnc:   passphrEnc,
+		totpEnc:      totpEnc,
+		proxyPassEnc: proxyPassEnc,
+		protoCfgJSON: sanitizeDBText(string(protoCfgBytes)),
+		tagsJSON:     sanitizeDBText(string(tagsBytes)),
+	}, nil
+}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if isNew && h.SortOrder == 0 {
+func execSaveHostSQL(ex sqlExecer, pw *preparedHostWrite) error {
+	h := &pw.host
+	if pw.isNew && h.SortOrder == 0 {
 		var maxOrd int
-		_ = s.db.QueryRow(`SELECT COALESCE(MAX(sort_order), 0) FROM ssh_hosts WHERE folder_id = ?`, h.FolderID).Scan(&maxOrd)
+		_ = ex.QueryRow(`SELECT COALESCE(MAX(sort_order), 0) FROM ssh_hosts WHERE folder_id = ?`, h.FolderID).Scan(&maxOrd)
 		h.SortOrder = maxOrd + 10
 	}
-	_, err = s.db.Exec(`
+	_, err := ex.Exec(`
 		INSERT INTO ssh_hosts(
 			id, folder_id, name, protocol, host, port, username, auth_type,
 			password_enc, key_id, key_path, key_content_enc, passphrase_enc, totp_secret_enc, env_tier, tmux_session,
@@ -753,14 +925,169 @@ func (s *Store) SaveHost(h HostProfile) (HostProfile, error) {
 			updated_at = excluded.updated_at
 	`,
 		h.ID, h.FolderID, h.Name, string(h.Protocol), h.Host, h.Port, h.User, string(h.AuthType),
-		passEnc, h.KeyID, h.KeyPath, keyContEnc, passphrEnc, totpEnc, h.EnvTier, h.TmuxSession,
-		h.JumpHostID, string(h.ProxyType), h.ProxyHost, h.ProxyPort, h.ProxyUser, proxyPassEnc, h.ProxyCommand,
+		pw.passEnc, h.KeyID, h.KeyPath, pw.keyContEnc, pw.passphrEnc, pw.totpEnc, h.EnvTier, h.TmuxSession,
+		h.JumpHostID, string(h.ProxyType), h.ProxyHost, h.ProxyPort, h.ProxyUser, pw.proxyPassEnc, h.ProxyCommand,
 		h.KeepAliveSec, h.ConnectTimeoutSec, h.TermType, boolToInt(h.ForwardAgent), boolToInt(h.EnableX11), h.EnvVars,
-		h.StartupCmd, h.AutoMacroID, boolToInt(h.FollowSFTP), boolToInt(h.Pinned), boolToInt(h.InheritFolderDefaults), h.Color, string(protoCfgBytes),
-		string(tagsBytes), h.Notes, h.OSFamily,
+		h.StartupCmd, h.AutoMacroID, boolToInt(h.FollowSFTP), boolToInt(h.Pinned), boolToInt(h.InheritFolderDefaults), h.Color, pw.protoCfgJSON,
+		pw.tagsJSON, h.Notes, h.OSFamily,
 		h.SortOrder, h.LastUsedAt, h.CreatedAt, h.UpdatedAt,
 	)
-	return h, err
+	return err
+}
+
+func (s *Store) SaveHost(h HostProfile) (HostProfile, error) {
+	pw, err := prepareHostForSave(h)
+	if err != nil {
+		return pw.host, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err = execSaveHostSQL(s.db, &pw)
+	return pw.host, err
+}
+
+type batchHostWrite struct {
+	Profile HostProfile
+	IsNew   bool
+}
+
+// savePreparedHostsBatchTx 在单个数据库事务内写入已完成校验与凭据加密的主机批次。
+func (s *Store) savePreparedHostsBatchTx(prepared []preparedHostWrite) ([]HostProfile, []error) {
+	return s.savePreparedHostsBatchTxContext(context.Background(), prepared)
+}
+
+type importTxExecer struct {
+	ctx context.Context
+	tx  *sql.Tx
+}
+
+func (e importTxExecer) Exec(query string, args ...any) (sql.Result, error) {
+	return e.tx.ExecContext(e.ctx, query, args...)
+}
+
+func (e importTxExecer) QueryRow(query string, args ...any) *sql.Row {
+	return e.tx.QueryRowContext(e.ctx, query, args...)
+}
+
+func (s *Store) savePreparedHostsBatchTxContext(ctx context.Context, prepared []preparedHostWrite) ([]HostProfile, []error) {
+	if len(prepared) == 0 {
+		return nil, nil
+	}
+	errs := make([]error, len(prepared))
+	out := make([]HostProfile, len(prepared))
+	failBatch := func(err error) ([]HostProfile, []error) {
+		for i := range prepared {
+			out[i] = prepared[i].host
+			if errs[i] == nil {
+				errs[i] = err
+			}
+		}
+		return out, errs
+	}
+	if err := ctx.Err(); err != nil {
+		return failBatch(err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return failBatch(err)
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return failBatch(err)
+	}
+	// Conn.Close 等待 context 触发的自动回滚结束，返回后才允许宿主关库。
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return failBatch(err)
+	}
+	defer tx.Rollback()
+	ex := importTxExecer{ctx: ctx, tx: tx}
+
+	maxOrderByFolder := make(map[string]int)
+	assignedOrderByID := make(map[string]int, len(prepared))
+	for idx := range prepared {
+		if err := ctx.Err(); err != nil {
+			return failBatch(err)
+		}
+		pw := &prepared[idx]
+		if _, loaded := maxOrderByFolder[pw.host.FolderID]; !loaded {
+			var maxOrd int
+			if err := ex.QueryRow(`SELECT COALESCE(MAX(sort_order), 0) FROM ssh_hosts WHERE folder_id = ?`, pw.host.FolderID).Scan(&maxOrd); err != nil {
+				return failBatch(err)
+			}
+			maxOrderByFolder[pw.host.FolderID] = maxOrd
+		}
+		if pw.host.SortOrder == 0 {
+			if pw.isNew {
+				pw.host.SortOrder = maxOrderByFolder[pw.host.FolderID] + 10
+			} else if prevOrd := assignedOrderByID[pw.host.ID]; prevOrd > 0 {
+				pw.host.SortOrder = prevOrd
+			}
+		}
+		if pw.host.SortOrder > 0 {
+			assignedOrderByID[pw.host.ID] = pw.host.SortOrder
+			if pw.host.SortOrder > maxOrderByFolder[pw.host.FolderID] {
+				maxOrderByFolder[pw.host.FolderID] = pw.host.SortOrder
+			}
+		}
+		if err := execSaveHostSQL(ex, pw); err != nil {
+			errs[idx] = err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return failBatch(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return failBatch(err)
+	}
+	for i := range prepared {
+		out[i] = prepared[i].host
+	}
+	return out, errs
+}
+
+// saveHostsBatchTx 在单个数据库事务内批量落库多台主机（DPAPI 加密在锁外完成），避免百/千台主机导入逐条刷盘。
+func (s *Store) saveHostsBatchTx(items []batchHostWrite) ([]HostProfile, []error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	prepared := make([]preparedHostWrite, 0, len(items))
+	validIdx := make([]int, 0, len(items))
+	errs := make([]error, len(items))
+	out := make([]HostProfile, len(items))
+	usedNewIDs := make(map[string]bool, len(items))
+	for i, it := range items {
+		pw, err := prepareHostForSave(it.Profile)
+		if err != nil {
+			errs[i] = err
+			out[i] = pw.host
+			continue
+		}
+		if it.IsNew {
+			pw.isNew = true
+			if pw.host.CreatedAt == 0 {
+				pw.host.CreatedAt = pw.host.UpdatedAt
+			}
+			for usedNewIDs[pw.host.ID] {
+				pw.host.ID = "ssh-" + uuid.NewString()[:8]
+			}
+			usedNewIDs[pw.host.ID] = true
+		}
+		prepared = append(prepared, pw)
+		validIdx = append(validIdx, i)
+	}
+	if len(prepared) == 0 {
+		return out, errs
+	}
+	saved, batchErrs := s.savePreparedHostsBatchTx(prepared)
+	for j, idx := range validIdx {
+		out[idx] = saved[j]
+		errs[idx] = batchErrs[j]
+	}
+	return out, errs
 }
 
 func (s *Store) SetHostPinned(id string, pinned bool) error {
@@ -771,10 +1098,12 @@ func (s *Store) SetHostPinned(id string, pinned bool) error {
 }
 
 func (s *Store) TouchHostUsed(id, osFamily string) error {
+	id = sanitizeDBText(strings.TrimSpace(id))
+	osFamily = sanitizeDBText(strings.TrimSpace(osFamily))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UnixMilli()
-	if strings.TrimSpace(osFamily) != "" {
+	if osFamily != "" {
 		_, err := s.db.Exec(`UPDATE ssh_hosts SET last_used_at = ?, os_family = ? WHERE id = ?`, now, osFamily, id)
 		return err
 	}
@@ -829,9 +1158,10 @@ func (s *Store) ListTunnels() ([]TunnelRule, error) {
 }
 
 func (s *Store) SaveTunnel(r TunnelRule) (TunnelRule, error) {
-	r.HostID = strings.TrimSpace(r.HostID)
-	r.Name = strings.TrimSpace(r.Name)
-	r.BindHost = strings.TrimSpace(r.BindHost)
+	r.ID = sanitizeDBText(strings.TrimSpace(r.ID))
+	r.HostID = sanitizeDBText(strings.TrimSpace(r.HostID))
+	r.Name = sanitizeDBText(strings.TrimSpace(r.Name))
+	r.BindHost = sanitizeDBText(strings.TrimSpace(r.BindHost))
 	if r.HostID == "" {
 		return r, i18n.NewError("t_err_ssh_tunnel_host_required", "Please select an SSH host for the tunnel", nil, nil)
 	}
@@ -845,7 +1175,7 @@ func (s *Store) SaveTunnel(r TunnelRule) (TunnelRule, error) {
 		return r, i18n.NewError("t_err_ssh_tunnel_listen_port_range", "Listen port must be in range 1-65535", nil, nil)
 	}
 	if r.Mode != TunnelDynamic {
-		r.TargetHost = strings.TrimSpace(r.TargetHost)
+		r.TargetHost = sanitizeDBText(strings.TrimSpace(r.TargetHost))
 		if r.TargetHost == "" {
 			r.TargetHost = "127.0.0.1"
 		}
@@ -908,6 +1238,10 @@ func (s *Store) GetKnownHost(hostAddr string) (KnownHostEntry, bool, error) {
 }
 
 func (s *Store) SaveKnownHost(e KnownHostEntry) error {
+	e.HostAddr = sanitizeDBText(e.HostAddr)
+	e.KeyType = sanitizeDBText(e.KeyType)
+	e.Fingerprint = sanitizeDBText(e.Fingerprint)
+	e.PublicKey = sanitizeDBText(e.PublicKey)
 	if e.AddedAt == 0 {
 		e.AddedAt = time.Now().UnixMilli()
 	}
@@ -956,15 +1290,17 @@ func (s *Store) ListSnippets() ([]QuickSnippet, error) {
 }
 
 func (s *Store) SaveSnippet(sn QuickSnippet) (QuickSnippet, error) {
-	sn.Name = strings.TrimSpace(sn.Name)
-	sn.Command = strings.TrimSpace(sn.Command)
+	sn.ID = sanitizeDBText(strings.TrimSpace(sn.ID))
+	sn.Name = sanitizeDBText(strings.TrimSpace(sn.Name))
+	sn.Command = sanitizeDBText(strings.TrimSpace(sn.Command))
+	sn.Category = sanitizeDBText(strings.TrimSpace(sn.Category))
 	if sn.Name == "" || sn.Command == "" {
 		return sn, i18n.NewError("t_err_ssh_snippet_empty", "Snippet name and command cannot be empty", nil, nil)
 	}
-	if strings.TrimSpace(sn.Category) == "" {
+	if sn.Category == "" {
 		sn.Category = i18n.T("t_err_ssh_snip_cat_default")
 	}
-	if strings.TrimSpace(sn.ID) == "" {
+	if sn.ID == "" {
 		sn.ID = "snip-" + uuid.NewString()[:8]
 	}
 	s.mu.Lock()
@@ -991,7 +1327,7 @@ func (s *Store) DeleteSnippet(id string) error {
 
 // --- SSH 密钥库 CRUD（Windows DPAPI 加密托管私钥与口令） ---
 
-func (s *Store) ListKeys() ([]SSHKeyRecord, error) {
+func (s *Store) listKeysInternal(decryptSecrets bool) ([]SSHKeyRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(`
@@ -1009,19 +1345,33 @@ func (s *Store) ListKeys() ([]SSHKeyRecord, error) {
 		if err := rows.Scan(&k.ID, &k.Name, &k.KeyType, &k.Fingerprint, &k.PublicKey, &privEnc, &passEnc, &k.Notes, &k.CreatedAt, &k.UpdatedAt); err != nil {
 			return nil, err
 		}
-		if privEnc != "" {
-			if dec, derr := UnprotectSecret(privEnc); derr == nil {
-				k.PrivateKey = dec
+		k.HasPrivateKey = privEnc != ""
+		k.HasPassphrase = passEnc != ""
+		k.SecretsLoaded = decryptSecrets
+		if decryptSecrets {
+			if privEnc != "" {
+				if dec, derr := UnprotectSecret(privEnc); derr == nil {
+					k.PrivateKey = dec
+				}
 			}
-		}
-		if passEnc != "" {
-			if dec, derr := UnprotectSecret(passEnc); derr == nil {
-				k.Passphrase = dec
+			if passEnc != "" {
+				if dec, derr := UnprotectSecret(passEnc); derr == nil {
+					k.Passphrase = dec
+				}
 			}
 		}
 		out = append(out, k)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) ListKeys() ([]SSHKeyRecord, error) {
+	return s.listKeysInternal(true)
+}
+
+// ListKeysMeta 仅加载密钥列表公开元数据（公钥/指纹/备注），跳过私钥与口令 DPAPI 解密 RPC。
+func (s *Store) ListKeysMeta() ([]SSHKeyRecord, error) {
+	return s.listKeysInternal(false)
 }
 
 func (s *Store) GetKey(id string) (SSHKeyRecord, bool, error) {
@@ -1039,6 +1389,9 @@ func (s *Store) GetKey(id string) (SSHKeyRecord, bool, error) {
 	if err != nil {
 		return k, false, err
 	}
+	k.HasPrivateKey = privEnc != ""
+	k.HasPassphrase = passEnc != ""
+	k.SecretsLoaded = true
 	if privEnc != "" {
 		if dec, derr := UnprotectSecret(privEnc); derr == nil {
 			k.PrivateKey = dec
@@ -1052,13 +1405,23 @@ func (s *Store) GetKey(id string) (SSHKeyRecord, bool, error) {
 	return k, true, nil
 }
 
+// GetKeyWithSecrets 按需读取并解密单把托管密钥（含私钥与口令）。
+func (s *Store) GetKeyWithSecrets(id string) (SSHKeyRecord, bool, error) {
+	return s.GetKey(id)
+}
+
 func (s *Store) SaveKey(k SSHKeyRecord) (SSHKeyRecord, error) {
-	k.Name = strings.TrimSpace(k.Name)
+	k.ID = sanitizeDBText(strings.TrimSpace(k.ID))
+	k.Name = sanitizeDBText(strings.TrimSpace(k.Name))
+	k.KeyType = sanitizeDBText(strings.TrimSpace(k.KeyType))
+	k.Fingerprint = sanitizeDBText(strings.TrimSpace(k.Fingerprint))
+	k.PublicKey = sanitizeDBText(k.PublicKey)
+	k.Notes = sanitizeDBText(strings.TrimSpace(k.Notes))
 	if k.Name == "" {
 		return k, i18n.NewError("t_err_ssh_key_name_empty", "Key name cannot be empty", nil, nil)
 	}
 	now := time.Now().UnixMilli()
-	if strings.TrimSpace(k.ID) == "" {
+	if k.ID == "" {
 		k.ID = "key-" + uuid.NewString()[:8]
 		k.CreatedAt = now
 	}
@@ -1071,6 +1434,9 @@ func (s *Store) SaveKey(k SSHKeyRecord) (SSHKeyRecord, error) {
 	if err != nil {
 		return k, err
 	}
+	k.HasPrivateKey = k.PrivateKey != ""
+	k.HasPassphrase = k.Passphrase != ""
+	k.SecretsLoaded = true
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err = s.db.Exec(`
@@ -1107,7 +1473,9 @@ func (s *Store) DeleteKey(id string) error {
 // --- 跨主机命令历史 ---
 
 func (s *Store) RecordCommandHistory(hostID, hostName, command string) error {
-	cmd := strings.TrimSpace(command)
+	hostID = sanitizeDBText(hostID)
+	hostName = sanitizeDBText(hostName)
+	cmd := sanitizeDBText(strings.TrimSpace(command))
 	if len(cmd) < 2 || len(cmd) > 600 || strings.ContainsAny(cmd, "\r\n") {
 		return nil
 	}
@@ -1187,12 +1555,16 @@ func (s *Store) ListMacros() ([]MacroRecord, error) {
 }
 
 func (s *Store) SaveMacro(m MacroRecord) (MacroRecord, error) {
-	m.Name = strings.TrimSpace(m.Name)
+	m.ID = sanitizeDBText(strings.TrimSpace(m.ID))
+	m.Name = sanitizeDBText(strings.TrimSpace(m.Name))
+	m.Category = sanitizeDBText(strings.TrimSpace(m.Category))
+	m.HostID = sanitizeDBText(strings.TrimSpace(m.HostID))
+	m.Description = sanitizeDBText(strings.TrimSpace(m.Description))
 	if m.Name == "" {
 		return m, i18n.NewError("t_err_ssh_macro_name_empty", "Macro name cannot be empty", nil, nil)
 	}
 	now := time.Now().UnixMilli()
-	if strings.TrimSpace(m.ID) == "" {
+	if m.ID == "" {
 		m.ID = "mac-" + uuid.NewString()[:8]
 		m.CreatedAt = now
 	}
@@ -1214,7 +1586,7 @@ func (s *Store) SaveMacro(m MacroRecord) (MacroRecord, error) {
 			steps_json = excluded.steps_json,
 			sort_order = excluded.sort_order,
 			updated_at = excluded.updated_at
-	`, m.ID, m.Name, strings.TrimSpace(m.Category), strings.TrimSpace(m.HostID), strings.TrimSpace(m.Description), string(stepsBytes), m.SortOrder, m.CreatedAt, m.UpdatedAt)
+	`, m.ID, m.Name, m.Category, m.HostID, m.Description, sanitizeDBText(string(stepsBytes)), m.SortOrder, m.CreatedAt, m.UpdatedAt)
 	return m, err
 }
 
@@ -1263,16 +1635,17 @@ func (s *Store) ListSFTPBookmarks(hostID string) ([]SFTPBookmark, error) {
 }
 
 func (s *Store) SaveSFTPBookmark(b SFTPBookmark) (SFTPBookmark, error) {
-	b.HostID = strings.TrimSpace(b.HostID)
-	b.RemotePath = strings.TrimSpace(b.RemotePath)
-	b.Name = strings.TrimSpace(b.Name)
+	b.ID = sanitizeDBText(strings.TrimSpace(b.ID))
+	b.HostID = sanitizeDBText(strings.TrimSpace(b.HostID))
+	b.RemotePath = sanitizeDBText(strings.TrimSpace(b.RemotePath))
+	b.Name = sanitizeDBText(strings.TrimSpace(b.Name))
 	if b.HostID == "" || b.RemotePath == "" {
 		return b, i18n.NewError("t_err_ssh_bookmark_invalid", "Bookmark host and path are required", nil, nil)
 	}
 	if b.Name == "" {
 		b.Name = b.RemotePath
 	}
-	if strings.TrimSpace(b.ID) == "" {
+	if b.ID == "" {
 		b.ID = "bm-" + uuid.NewString()[:8]
 		b.CreatedAt = time.Now().UnixMilli()
 	}
@@ -1322,18 +1695,22 @@ func (s *Store) ListHighlightRules() ([]HighlightRule, error) {
 }
 
 func (s *Store) SaveHighlightRule(r HighlightRule) (HighlightRule, error) {
-	r.Name = strings.TrimSpace(r.Name)
-	r.Pattern = strings.TrimSpace(r.Pattern)
+	r.ID = sanitizeDBText(strings.TrimSpace(r.ID))
+	r.Name = sanitizeDBText(strings.TrimSpace(r.Name))
+	r.Pattern = sanitizeDBText(strings.TrimSpace(r.Pattern))
+	r.ProfileName = sanitizeDBText(strings.TrimSpace(r.ProfileName))
+	r.ColorHex = sanitizeDBText(strings.TrimSpace(r.ColorHex))
+	r.BgHex = sanitizeDBText(strings.TrimSpace(r.BgHex))
 	if r.Name == "" || r.Pattern == "" {
 		return r, i18n.NewError("t_err_ssh_hl_rule_invalid", "Highlight rule name and pattern cannot be empty", nil, nil)
 	}
-	if strings.TrimSpace(r.ProfileName) == "" {
+	if r.ProfileName == "" {
 		r.ProfileName = "custom"
 	}
-	if strings.TrimSpace(r.ColorHex) == "" {
+	if r.ColorHex == "" {
 		r.ColorHex = "#38bdf8"
 	}
-	if strings.TrimSpace(r.ID) == "" {
+	if r.ID == "" {
 		r.ID = "hl-" + uuid.NewString()[:8]
 	}
 	s.mu.Lock()
@@ -1350,7 +1727,7 @@ func (s *Store) SaveHighlightRule(r HighlightRule) (HighlightRule, error) {
 			bold = excluded.bold,
 			enabled = excluded.enabled,
 			sort_order = excluded.sort_order
-	`, r.ID, r.ProfileName, r.Name, r.Pattern, r.ColorHex, strings.TrimSpace(r.BgHex), boolToInt(r.Bold), boolToInt(r.Enabled), r.SortOrder)
+	`, r.ID, r.ProfileName, r.Name, r.Pattern, r.ColorHex, r.BgHex, boolToInt(r.Bold), boolToInt(r.Enabled), r.SortOrder)
 	return r, err
 }
 
@@ -1378,6 +1755,8 @@ func (s *Store) GetVaultMeta(key string) (string, bool, error) {
 }
 
 func (s *Store) SetVaultMeta(key, val string) error {
+	key = sanitizeDBText(key)
+	val = sanitizeDBText(val)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`

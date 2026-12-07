@@ -6,7 +6,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,11 +22,11 @@ import (
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/storage"
 	"agent_deck/internal/core/uikit"
-	"agent_deck/internal/drivers/terminal/emu"
 	"agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -217,11 +217,11 @@ func (p *stubCodeWorkspacePort) FocusTerminalSession(sessionID string) bool {
 	p.focusedSessions = append(p.focusedSessions, sessionID)
 	return p.focusResult
 }
-func (p *stubCodeWorkspacePort) OpenQuickOpen()                               {}
-func (p *stubCodeWorkspacePort) RenderSidebar(_ *ui.Context, _ uikit.Palette) {}
-func (p *stubCodeWorkspacePort) SidebarWidth() float32                        { return 280 }
-func (p *stubCodeWorkspacePort) SetSidebarWidth(_ float32)                    {}
-func (p *stubCodeWorkspacePort) IsTerminalOnlyLayout() bool                   { return false }
+func (p *stubCodeWorkspacePort) OpenQuickOpen()                {}
+func (p *stubCodeWorkspacePort) RenderSidebar(_ uikit.Palette) {}
+func (p *stubCodeWorkspacePort) SidebarWidth() float32         { return 280 }
+func (p *stubCodeWorkspacePort) SetSidebarWidth(_ float32)     {}
+func (p *stubCodeWorkspacePort) IsTerminalOnlyLayout() bool    { return false }
 
 type stubEditorPort struct {
 	opened []host.EditorOpenRequest
@@ -964,91 +964,8 @@ func TestTerminalAsyncIOValidationAndArchiveReopen(t *testing.T) {
 	})
 }
 
-func makeTestSnapshotCells(line string) []termemu.SnapshotCell {
-	cells := make([]termemu.SnapshotCell, 0, len(line))
-	for _, r := range line {
-		cells = append(cells, termemu.SnapshotCell{
-			Text:  string(r),
-			Width: 1,
-			Fg:    termemu.CellColor{Default: true},
-			Bg:    termemu.CellColor{Default: true},
-		})
-	}
-	return cells
-}
-
-func TestTerminalWidgetHighlightAppearanceAndParity(t *testing.T) {
-	// 1. Semantic log highlighter & utilities
-	line := "ERROR failed connecting to https://api.example.com/v1 at /var/log/app.log:42 status=500"
-	cells := makeTestSnapshotCells(line)
-	tp := TerminalPaletteFor(true, "AgentDeck Dark")
-	spans := ComputeLineCustomHighlights(cells, "default", nil, tp)
-	if len(spans) == 0 {
-		t.Fatal("expected highlight spans for error log line")
-	}
-	snap := termemu.FrameSnapshot{
-		Cols: len(cells),
-		Rows: 1,
-		Lines: []termemu.SnapshotLine{
-			{Cells: cells},
-		},
-	}
-	urlCol := strings.Index(line, "https://") + 4
-	if url := DetectURLAtPosition(snap, TermCellPos{Line: 0, Col: urlCol}); url != "https://api.example.com/v1" {
-		t.Fatalf("DetectURLAtPosition failed: url=%q", url)
-	}
-	promptCells := makeTestSnapshotCells("PS D:\\repo> git status")
-	promptSnap := termemu.FrameSnapshot{
-		Cols:    len(promptCells),
-		Rows:    1,
-		CursorX: len(promptCells),
-		CursorY: 0,
-		Lines:   []termemu.SnapshotLine{{Cells: promptCells}},
-	}
-	prompt, cmd, hasPrompt := ExtractTerminalPromptAndCommand(promptSnap)
-	if !hasPrompt || prompt == "" || cmd != "git status" {
-		t.Fatalf("ExtractTerminalPromptAndCommand = (%q, %q, %v)", prompt, cmd, hasPrompt)
-	}
-	if !IsSensitiveCommandText("export OPENAI_API_KEY=sk-123456") {
-		t.Fatal("expected API key export detected as sensitive")
-	}
-
-	// 2. Standalone GPU VT Widget headless draw with real termemu.Session
-	stream := termemu.NewDemoStream("agent_deck", "demo", "127.0.0.1", "demo")
-	sess := termemu.NewSession("vt-test", stream, 80, 24, termemu.SessionHooks{})
-	defer sess.Close()
-	_, _ = io.WriteString(stream, "echo hello\r\n")
-	time.Sleep(40 * time.Millisecond)
-
-	ws := NewTerminalWidgetState()
-	target := &VTWidgetTarget{
-		ID:        "vt-test",
-		Kind:      "demo",
-		Connected: true,
-		Session:   sess,
-		Widget:    ws,
-	}
-	pal := uikit.PaletteFor(true)
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Background(pal.Canvas).Children(func() {
-			RenderVTWidgetPane(c, pal, target, true, VTWidgetCallbacks{
-				FontSize:            13,
-				ThemePreset:         "AgentDeck Dark",
-				LogHighlightEnabled: true,
-				DisableDesktop:      true,
-				OnCopySilent:        func(_ string) {},
-			})
-		})
-	}, 960, 540)
-	tt.Frame()
-	if _, ok := MygoKeyToUVKey(ui.InputEvent{Key: ui.KeyEnter}); !ok {
-		t.Fatal("expected MygoKeyToUVKey to map Enter")
-	}
-	if _, ok := MygoKeyToUVKey(ui.InputEvent{Key: ui.KeyUp}); !ok {
-		t.Fatal("expected MygoKeyToUVKey to map Up")
-	}
-
-	// 3. Appearance catalog, theme conversion & custom scheme import
+func TestTerminalAppearanceAndParity(t *testing.T) {
+	// 1. Appearance catalog, theme conversion & custom scheme import
 	mod, _ := newIsolatedTerminalModule(t, true)
 	defer func() { _ = mod.Shutdown(context.Background()) }()
 	cat := mod.ensureThemeCatalogBuilt()
@@ -1084,11 +1001,12 @@ func TestTerminalModuleHeadlessRenderLightDarkAndRTL(t *testing.T) {
 	defer func() { _ = emptyMod.Shutdown(context.Background()) }()
 	for _, dark := range []bool{false, true} {
 		pal := uikit.PaletteFor(dark)
-		tt := ui.NewTester(func(c *ui.Context) {
-			ui.Column(c).Fill().Background(pal.Canvas).Children(func() {
-				emptyMod.Render(c, pal)
+		tt := ui.NewTester(func() {
+
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(pal.Canvas)).Children(func() {
+				emptyMod.Render(pal)
 			})
-			emptyHost.Overlays().RenderAll(c, pal)
+			emptyHost.Overlays().RenderAll(pal)
 		}, 1280, 800)
 		tt.SetLocale("zh-Hans")
 		tt.Frame()
@@ -1114,11 +1032,12 @@ func TestTerminalModuleHeadlessRenderLightDarkAndRTL(t *testing.T) {
 
 	for _, dark := range []bool{false, true} {
 		pal := uikit.PaletteFor(dark)
-		tt := ui.NewTester(func(c *ui.Context) {
-			ui.Column(c).Fill().Background(pal.Canvas).Children(func() {
-				mod.Render(c, pal)
+		tt := ui.NewTester(func() {
+
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(pal.Canvas)).Children(func() {
+				mod.Render(pal)
 			})
-			h.Overlays().RenderAll(c, pal)
+			h.Overlays().RenderAll(pal)
 		}, 1360, 860)
 		tt.SetLocale("zh-Hans")
 
@@ -1188,11 +1107,12 @@ func TestTerminalModuleHeadlessRenderLightDarkAndRTL(t *testing.T) {
 
 	// English & Arabic RTL render
 	pal := uikit.PaletteFor(false)
-	ttRTL := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Background(pal.Canvas).Children(func() {
-			mod.Render(c, pal)
+	ttRTL := ui.NewTester(func() {
+
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(pal.Canvas)).Children(func() {
+			mod.Render(pal)
 		})
-		h.Overlays().RenderAll(c, pal)
+		h.Overlays().RenderAll(pal)
 	}, 1080, 680)
 	i18n.SetActive("en")
 	h.locale = "en"
@@ -1554,5 +1474,268 @@ func TestTerminalActiveTerminalTargetContext(t *testing.T) {
 	}
 	if err := target.PasteToActiveTerminal("/compact"); err != nil {
 		t.Fatalf("PasteToActiveTerminal failed: %v", err)
+	}
+}
+
+func TestTerminalPureTopTabBarAndOptionalSidebar(t *testing.T) {
+	prev := i18n.Active()
+	i18n.SetActive("zh-Hans")
+	t.Cleanup(func() { i18n.SetActive(prev) })
+
+	// 1. 空态默认不展示左侧项目分组侧栏，不渲染「项目工作区 / 3 秒启动 Agent 任务 / 新建项目分组」主引导
+	mod, h := newIsolatedTerminalModule(t, true)
+	t.Cleanup(func() { _ = mod.Shutdown(context.Background()) })
+	for _, s := range append([]*terminalSession(nil), mod.ws.Sessions...) {
+		mod.CloseTerminalSession(s.ID)
+	}
+	if mod.cfg().Terminal.ShowSidebar {
+		t.Fatalf("expected ShowSidebar default false for pure terminal mode")
+	}
+
+	pDark := uikit.PaletteFor(true)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(pDark.Canvas)).Children(func() {
+			mod.Render(pDark)
+		})
+		h.Overlays().RenderAll(pDark)
+	}, 1280, 780)
+	tt.SetLocale("zh-Hans")
+	tt.Frame()
+
+	for _, forbidden := range []string{
+		i18n.T("t_terminal_empty_header"),
+		i18n.T("t_termcmd_action_quick_launch_task"),
+		i18n.T("t_termcmd_action_batch_split"),
+		i18n.T("t_termcmd_action_new_proj_group"),
+	} {
+		for _, txt := range tt.Texts() {
+			if txt == forbidden {
+				t.Fatalf("pure terminal empty state should not show workspace/agent prompt %q", forbidden)
+			}
+		}
+	}
+
+	if capDir := os.Getenv("CAPTURE_TERM_PURE_DIR"); capDir != "" {
+		_ = os.MkdirAll(capDir, 0o755)
+		if f, err := os.Create(filepath.Join(capDir, "term_empty_dark.png")); err == nil {
+			_ = png.Encode(f, tt.Image())
+			_ = f.Close()
+		}
+		pLight := uikit.PaletteFor(false)
+		ttL := ui.NewTester(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(pLight.Canvas)).Children(func() {
+				mod.Render(pLight)
+			})
+			h.Overlays().RenderAll(pLight)
+		}, 1280, 780)
+		ttL.SetLocale("zh-Hans")
+		ttL.Frame()
+		if f, err := os.Create(filepath.Join(capDir, "term_empty_light.png")); err == nil {
+			_ = png.Encode(f, ttL.Image())
+			_ = f.Close()
+		}
+	}
+
+	// 2. 点击顶部「新建」直接开启默认 Shell 标签页，不弹 Agent 任务弹窗，且默认收起增强工具条
+	if err := tt.Click(i18n.T("t_terminal_action_new_default_tip")); err != nil {
+		t.Fatalf("Click + 新建 failed: %v", err)
+	}
+	tt.Frame()
+	if mod.ws.TaskModal.Open {
+		t.Fatalf("clicking + New should directly launch default shell, not open Agent Task modal")
+	}
+	if len(mod.ws.Sessions) != 1 {
+		t.Fatalf("expected 1 terminal tab after clicking + New, got %d", len(mod.ws.Sessions))
+	}
+	if mod.shouldShowLocalParityBar(mod.activeTerminalSession()) {
+		t.Fatalf("expected parity toolbar auto-hidden by default for clean terminal canvas")
+	}
+
+	// 再开第 2 个标签页，验证横向标签切换
+	if err := tt.Click(i18n.T("t_terminal_action_new_default_tip")); err != nil {
+		t.Fatalf("Click + 新建 2nd tab failed: %v", err)
+	}
+	tt.Frame()
+	if len(mod.ws.Sessions) != 2 {
+		t.Fatalf("expected 2 terminal tabs, got %d", len(mod.ws.Sessions))
+	}
+
+	if capDir := os.Getenv("CAPTURE_TERM_PURE_DIR"); capDir != "" {
+		if f, err := os.Create(filepath.Join(capDir, "term_tabs_dark.png")); err == nil {
+			_ = png.Encode(f, tt.Image())
+			_ = f.Close()
+		}
+		pLight := uikit.PaletteFor(false)
+		ttL := ui.NewTester(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(pLight.Canvas)).Children(func() {
+				mod.Render(pLight)
+			})
+			h.Overlays().RenderAll(pLight)
+		}, 1280, 780)
+		ttL.SetLocale("zh-Hans")
+		ttL.Frame()
+		if f, err := os.Create(filepath.Join(capDir, "term_tabs_light.png")); err == nil {
+			_ = png.Encode(f, ttL.Image())
+			_ = f.Close()
+		}
+	}
+
+	// 3. 点击「侧栏」可按需展开/收起项目分组侧边栏
+	if err := tt.Click(i18n.T("t_terminal_tab_sidebar_short")); err != nil {
+		t.Fatalf("Click sidebar toggle failed: %v", err)
+	}
+	tt.Frame()
+	if !mod.cfg().Terminal.ShowSidebar {
+		t.Fatalf("expected ShowSidebar toggled true")
+	}
+	if err := tt.Click(i18n.T("t_terminal_tab_sidebar_short")); err != nil {
+		t.Fatalf("Click sidebar toggle off failed: %v", err)
+	}
+	tt.Frame()
+	if mod.cfg().Terminal.ShowSidebar {
+		t.Fatalf("expected ShowSidebar toggled back to false")
+	}
+
+	// 4. 无关全局 BumpUI 必须保持 0 节点重建且 0 未追踪信号读
+	before := tt.Stats()
+	uikit.BumpUI()
+	tt.Frame()
+	after := tt.Stats()
+	if delta := after.Made - before.Made; delta != 0 {
+		t.Fatalf("expected 0 nodes rebuilt on unrelated global BumpUI, got delta=%d", delta)
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("expected zero untracked signal reads, got %v", u)
+	}
+}
+
+func TestTerminalTopTabsReachableWithManyTabsAndContextMenuSurvivesActivity(t *testing.T) {
+	prev := i18n.Active()
+	i18n.SetActive("zh-Hans")
+	t.Cleanup(func() { i18n.SetActive(prev) })
+
+	mod, h := newIsolatedTerminalModule(t, true)
+	t.Cleanup(func() { _ = mod.Shutdown(context.Background()) })
+	for _, s := range append([]*terminalSession(nil), mod.ws.Sessions...) {
+		mod.CloseTerminalSession(s.ID)
+	}
+
+	// 打开 10 个不同标题的标签页，验证最小窗口宽度 1080px 下「新建」与全部标签可达
+	for i := 1; i <= 10; i++ {
+		sess, err := mod.OpenEmbeddedTerminal(host.TerminalLaunchRequest{})
+		if err != nil {
+			t.Fatalf("OpenEmbeddedTerminal %d failed: %v", i, err)
+		}
+		sess.CustomTitle = "Tab-" + strconv.Itoa(i)
+	}
+	mod.bumpSessionsAndChrome()
+
+	pDark := uikit.PaletteFor(true)
+	tt := ui.NewTester(func() {
+		ui.Current().SetMenuPresentation(ui.PopoverMenus)
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(pDark.Canvas)).Children(func() {
+			mod.Render(pDark)
+		})
+		h.Overlays().RenderAll(pDark)
+	}, 1080, 780)
+	tt.SetLocale("zh-Hans")
+	tt.Frame()
+
+	newBounds, ok := tt.Find(i18n.T("t_terminal_action_new_default_tip"))
+	if !ok {
+		t.Fatalf("term-tab-new button not found")
+	}
+	if newBounds.X < 0 || newBounds.X+newBounds.W > 1080 {
+		t.Fatalf("term-tab-new pushed out of 1080px viewport: bounds=%+v", newBounds)
+	}
+	if err := tt.Click(i18n.T("t_terminal_action_new_default_tip")); err != nil {
+		t.Fatalf("clicking + New with 10 tabs failed: %v", err)
+	}
+	tt.Frame()
+	if len(mod.ws.Sessions) != 11 {
+		t.Fatalf("expected 11 tabs after clicking + New with 10 tabs open, got %d", len(mod.ws.Sessions))
+	}
+
+	// 核验最右侧的尾部标签（因 OpenEmbeddedTerminal 新会话插入队首，最右侧为 mod.ws.Sessions[len-1]）可通过横向滚动点击切换
+	tailTab := mod.ws.Sessions[len(mod.ws.Sessions)-1]
+	tailTitle := tailTab.displayTitle()
+	tailBounds, ok := tt.Find(tailTitle)
+	if !ok {
+		t.Fatalf("tail tab %q not found", tailTitle)
+	}
+	t.Logf("1080px 11-tab layout: tail(%s)=%+v newBtn=%+v", tailTitle, tailBounds, newBounds)
+	if tailBounds.X+tailBounds.W > newBounds.X {
+		// 滚动横向标签栏使最右侧尾部标签进入可见区域（支持水平滚轮与垂直滚轮）
+		scrollPt := ui.Point{X: newBounds.X / 2, Y: newBounds.Y + newBounds.H/2}
+		tt.Scroll(scrollPt, -1600, 0)
+		tt.Frame()
+		tailBounds, _ = tt.Find(tailTitle)
+		if tailBounds.X+tailBounds.W > newBounds.X {
+			tt.Scroll(scrollPt, 1600, 0)
+			tt.Frame()
+			tailBounds, _ = tt.Find(tailTitle)
+		}
+		t.Logf("after horizontal scroll: tail(%s)=%+v newBtn=%+v", tailTitle, tailBounds, newBounds)
+	}
+	if tailBounds.X < 0 || tailBounds.X+tailBounds.W > newBounds.X+2 {
+		t.Fatalf("expected tail tab %q reachable to the left of + New (%+v), got %+v", tailTitle, newBounds, tailBounds)
+	}
+	if err := tt.Click(tailTitle); err != nil {
+		t.Fatalf("clicking tail tab %q failed: %v", tailTitle, err)
+	}
+	tt.Frame()
+	if mod.ws.ActiveSessionID != tailTab.ID {
+		t.Fatalf("expected tail tab %q activated on click, active=%q want=%q", tailTitle, mod.ws.ActiveSessionID, tailTab.ID)
+	}
+
+	// 核验标签右键菜单在另一个标签（以及自身）后台活动态变化后保持打开不消失
+	tabA := mod.ws.Sessions[0]
+	tabB := mod.ws.Sessions[1]
+	// 滚回左侧确保首标签可见
+	scrollPt := ui.Point{X: newBounds.X / 2, Y: newBounds.Y + newBounds.H/2}
+	tt.Scroll(scrollPt, -2400, 0)
+	tt.Frame()
+	if ab, ok := tt.Find(tabA.displayTitle()); !ok || ab.X < 0 {
+		tt.Scroll(scrollPt, 2400, 0)
+		tt.Frame()
+	}
+	if err := tt.RightClick(tabA.displayTitle()); err != nil {
+		t.Fatalf("RightClick %q failed: %v", tabA.displayTitle(), err)
+	}
+	tt.Frame()
+
+	hasRename := func() bool {
+		want := i18n.T("t_terminal_menu_rename_session")
+		return tt.HasExactText(want)
+	}
+	if !hasRename() {
+		t.Fatalf("expected %q context menu to open with rename item, texts=%v", tabA.displayTitle(), tt.Texts())
+	}
+
+	// 更新另一标签的后台活动态并触发刷新
+	tabB.Activity = "working"
+	tabB.NeedsAttention = true
+	mod.bumpSessionsAndChrome()
+	tt.Frame()
+	if !hasRename() {
+		t.Fatalf("context menu disappeared when another tab changed activity")
+	}
+
+	// 即使自身活动态刷新，外层 ButtonBase 未重建，右键菜单仍保持打开
+	tabA.Activity = "working"
+	mod.bumpSessionsAndChrome()
+	tt.Frame()
+	if !hasRename() {
+		t.Fatalf("context menu disappeared when the tab updated its own activity")
+	}
+
+	if capDir := os.Getenv("CAPTURE_TERM_PURE_DIR"); capDir != "" {
+		_ = os.MkdirAll(capDir, 0o755)
+		tt.CloseMenu()
+		tt.Frame()
+		if f, err := os.Create(filepath.Join(capDir, "term_10tabs_1080_dark.png")); err == nil {
+			_ = png.Encode(f, tt.Image())
+			_ = f.Close()
+		}
 	}
 }

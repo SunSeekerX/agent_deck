@@ -79,7 +79,7 @@ func (m *Module) isSessionVisibleInActiveView(sessID string) bool {
 		return false
 	}
 	for _, pane := range sess.Panes {
-		if pane != nil && pane.ViewHandle.Focused(m.focusContext) {
+		if pane != nil && pane.ViewHandle.Focused() {
 			return true
 		}
 	}
@@ -109,9 +109,9 @@ func (m *Module) emitTerminalGentleReminder(sess *terminalSession, kind, rawTitl
 	winActive := m.isMainWindowInteractable()
 	soundOn := cfg.Terminal.NotifySoundEnabled()
 
-	// 1. 温和轻提示音（非无头、非 Demo 模式）
+	// 1. 温和轻提示音（非无头、非 Demo 模式；支持自定义 WAV 数组随机播放并回退内置风铃）
 	if soundOn && !m.isDemo() && !m.disableDesktop() {
-		termkit.PlayGentleChime()
+		termkit.PlayBellSound(cfg.Terminal.BellSounds)
 	}
 
 	// 若用户此刻正盯着这个终端看且窗口在前台，声音已轻柔提醒完毕，不再额外弹 Toast 或桌面通知
@@ -173,7 +173,7 @@ func (m *Module) emitTerminalGentleReminder(sess *terminalSession, kind, rawTitl
 // PlayTerminalChimePreview 供设置界面试听温和完成轻提示音
 func (m *Module) PlayTerminalChimePreview() {
 	if !m.disableDesktop() {
-		termkit.PlayGentleChime()
+		termkit.PlayBellSound(m.cfg().Terminal.BellSounds)
 	}
 	m.toastSpec(host.ToastSpec{
 		ID:          "term-alert-preview",

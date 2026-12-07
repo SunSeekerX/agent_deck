@@ -1,7 +1,9 @@
 package ui
 
 import (
+	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/uikit"
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -10,17 +12,20 @@ import (
 	"agent_deck/internal/drivers/agents"
 	"agent_deck/internal/drivers/ssh"
 	"agent_deck/internal/drivers/terminal/emu"
+	termkit "agent_deck/internal/drivers/terminal/kit"
+	termtheme "agent_deck/internal/drivers/terminal/theme"
 	"agent_deck/internal/kit/i18n"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/vt"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/terminal"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 const (
 	termPadX                 = float32(8)
 	termPadY                 = float32(6)
-	termScrollbarW           = float32(7)
 	termTimestampCols        = 11 // "[15:04:05] " 等宽时间前缀占用列数
 	termBlinkInterval        = 530 * time.Millisecond
 	termGlyphCacheCap        = 2048
@@ -29,80 +34,80 @@ const (
 
 // termThemePalette 定义护眼日夜双模式终端 16 色与画布基础色
 type termThemePalette struct {
-	Bg        ui.Color
-	Fg        ui.Color
-	Cursor    ui.Color
-	CursorFg  ui.Color
-	Selection ui.Color
-	SearchBg  ui.Color
-	SearchCur ui.Color
-	Ansi16    [16]ui.Color
+	Bg        style.Color
+	Fg        style.Color
+	Cursor    style.Color
+	CursorFg  style.Color
+	Selection style.Color
+	SearchBg  style.Color
+	SearchCur style.Color
+	Ansi16    [16]style.Color
 }
 
 func terminalPaletteFor(dark bool, preset string) termThemePalette {
 	switch strings.ToLower(strings.TrimSpace(preset)) {
 	case "tokyonight":
 		return termThemePalette{
-			Bg:        ui.Hex("#1A1B26"),
-			Fg:        ui.Hex("#C0CAF5"),
-			Cursor:    ui.Hex("#7AA2F7"),
-			CursorFg:  ui.Hex("#1A1B26"),
-			Selection: ui.RGBA(122, 162, 247, 0.30),
-			SearchBg:  ui.RGBA(224, 175, 104, 0.30),
-			SearchCur: ui.RGBA(224, 175, 104, 0.58),
-			Ansi16: [16]ui.Color{
-				ui.Hex("#414868"), ui.Hex("#F7768E"), ui.Hex("#9ECE6A"), ui.Hex("#E0AF68"),
-				ui.Hex("#7AA2F7"), ui.Hex("#BB9AF7"), ui.Hex("#7DCFFF"), ui.Hex("#A9B1D6"),
-				ui.Hex("#565F89"), ui.Hex("#FF899D"), ui.Hex("#B9F27C"), ui.Hex("#FF9E64"),
-				ui.Hex("#7DA6FF"), ui.Hex("#C0A7FF"), ui.Hex("#89DDFF"), ui.Hex("#C0CAF5"),
+			Bg:        style.Hex("#1A1B26"),
+			Fg:        style.Hex("#C0CAF5"),
+			Cursor:    style.Hex("#7AA2F7"),
+			CursorFg:  style.Hex("#1A1B26"),
+			Selection: style.RGBA(122, 162, 247, 0.30),
+			SearchBg:  style.RGBA(224, 175, 104, 0.30),
+			SearchCur: style.RGBA(224, 175, 104, 0.58),
+			Ansi16: [16]style.Color{
+				style.Hex("#414868"), style.Hex("#F7768E"), style.Hex("#9ECE6A"), style.Hex("#E0AF68"),
+				style.Hex("#7AA2F7"), style.Hex("#BB9AF7"), style.Hex("#7DCFFF"), style.Hex("#A9B1D6"),
+				style.Hex("#565F89"), style.Hex("#FF899D"), style.Hex("#B9F27C"), style.Hex("#FF9E64"),
+				style.Hex("#7DA6FF"), style.Hex("#C0A7FF"), style.Hex("#89DDFF"), style.Hex("#C0CAF5"),
 			},
 		}
 	case "dracula":
 		return termThemePalette{
-			Bg:        ui.Hex("#282A36"),
-			Fg:        ui.Hex("#F8F8F2"),
-			Cursor:    ui.Hex("#BD93F9"),
-			CursorFg:  ui.Hex("#282A36"),
-			Selection: ui.RGBA(189, 147, 249, 0.30),
-			SearchBg:  ui.RGBA(241, 250, 140, 0.28),
-			SearchCur: ui.RGBA(241, 250, 140, 0.55),
-			Ansi16: [16]ui.Color{
-				ui.Hex("#44475A"), ui.Hex("#FF5555"), ui.Hex("#50FA7B"), ui.Hex("#F1FA8C"),
-				ui.Hex("#BD93F9"), ui.Hex("#FF79C6"), ui.Hex("#8BE9FD"), ui.Hex("#F8F8F2"),
-				ui.Hex("#6272A4"), ui.Hex("#FF6E6E"), ui.Hex("#69FF94"), ui.Hex("#FFFFA5"),
-				ui.Hex("#D6ACFF"), ui.Hex("#FF92DF"), ui.Hex("#A4FFFF"), ui.Hex("#FFFFFF"),
+			Bg:        style.Hex("#282A36"),
+			Fg:        style.Hex("#F8F8F2"),
+			Cursor:    style.Hex("#BD93F9"),
+			CursorFg:  style.Hex("#282A36"),
+			Selection: style.RGBA(189, 147, 249, 0.30),
+			SearchBg:  style.RGBA(241, 250, 140, 0.28),
+			SearchCur: style.RGBA(241, 250, 140, 0.55),
+			Ansi16: [16]style.Color{
+				style.Hex("#44475A"), style.Hex("#FF5555"), style.Hex("#50FA7B"), style.Hex("#F1FA8C"),
+				style.Hex("#BD93F9"), style.Hex("#FF79C6"), style.Hex("#8BE9FD"), style.Hex("#F8F8F2"),
+				style.Hex("#6272A4"), style.Hex("#FF6E6E"), style.Hex("#69FF94"), style.Hex("#FFFFA5"),
+				style.Hex("#D6ACFF"), style.Hex("#FF92DF"), style.Hex("#A4FFFF"), style.Hex("#FFFFFF"),
 			},
 		}
 	case "catppuccin":
 		return termThemePalette{
-			Bg:        ui.Hex("#1E1E2E"),
-			Fg:        ui.Hex("#CDD6F4"),
-			Cursor:    ui.Hex("#89B4FA"),
-			CursorFg:  ui.Hex("#1E1E2E"),
-			Selection: ui.RGBA(137, 180, 250, 0.28),
-			SearchBg:  ui.RGBA(249, 226, 175, 0.28),
-			SearchCur: ui.RGBA(249, 226, 175, 0.55),
-			Ansi16: [16]ui.Color{
-				ui.Hex("#45475A"), ui.Hex("#F38BA8"), ui.Hex("#A6E3A1"), ui.Hex("#F9E2AF"),
-				ui.Hex("#89B4FA"), ui.Hex("#F5C2E7"), ui.Hex("#94E2D5"), ui.Hex("#BAC2DE"),
-				ui.Hex("#585B70"), ui.Hex("#F38BA8"), ui.Hex("#A6E3A1"), ui.Hex("#F9E2AF"),
-				ui.Hex("#89B4FA"), ui.Hex("#F5C2E7"), ui.Hex("#94E2D5"), ui.Hex("#A6ADC8"),
+			Bg:        style.Hex("#1E1E2E"),
+			Fg:        style.Hex("#CDD6F4"),
+			Cursor:    style.Hex("#89B4FA"),
+			CursorFg:  style.Hex("#1E1E2E"),
+			Selection: style.RGBA(137, 180, 250, 0.28),
+			SearchBg:  style.RGBA(249, 226, 175, 0.28),
+			SearchCur: style.RGBA(249, 226, 175, 0.55),
+			Ansi16: [16]style.Color{
+				style.Hex("#45475A"), style.Hex("#F38BA8"), style.Hex("#A6E3A1"), style.Hex("#F9E2AF"),
+				style.Hex("#89B4FA"), style.Hex("#F5C2E7"), style.Hex("#94E2D5"), style.Hex("#BAC2DE"),
+				style.Hex("#585B70"), style.Hex("#F38BA8"), style.Hex("#A6E3A1"), style.Hex("#F9E2AF"),
+				style.Hex("#89B4FA"), style.Hex("#F5C2E7"), style.Hex("#94E2D5"), style.Hex("#A6ADC8"),
 			},
 		}
 	case "light_slate":
 		return termThemePalette{
-			Bg:        ui.Hex("#F8FAFC"),
-			Fg:        ui.Hex("#1E293B"),
-			Cursor:    ui.Hex("#0284C7"),
-			CursorFg:  ui.Hex("#FFFFFF"),
-			Selection: ui.RGBA(2, 132, 199, 0.22),
-			SearchBg:  ui.RGBA(245, 158, 11, 0.26),
-			SearchCur: ui.RGBA(245, 158, 11, 0.52),
-			Ansi16: [16]ui.Color{
-				ui.Hex("#334155"), ui.Hex("#DC2626"), ui.Hex("#059669"), ui.Hex("#B45309"),
-				ui.Hex("#2563EB"), ui.Hex("#9333EA"), ui.Hex("#0891B2"), ui.Hex("#475569"),
-				ui.Hex("#64748B"), ui.Hex("#EF4444"), ui.Hex("#10B981"), ui.Hex("#D97706"),
-				ui.Hex("#3B82F6"), ui.Hex("#A855F7"), ui.Hex("#06B6D4"), ui.Hex("#0F172A"),
+			Bg:        style.Hex("#F8FAFC"),
+			Fg:        style.Hex("#1E293B"),
+			Cursor:    style.Hex("#0284C7"),
+			CursorFg:  style.Hex("#FFFFFF"),
+			Selection: style.RGBA(2, 132, 199, 0.22),
+			SearchBg:  style.RGBA(245, 158, 11, 0.26),
+			SearchCur: style.RGBA(245, 158, 11, 0.52),
+			Ansi16: [16]style.Color{
+				style.Hex("#334155"), style.Hex("#DC2626"), style.Hex("#059669"), style.Hex("#B45309"),
+				style.Hex("#2563EB"), style.Hex("#9333EA"), style.Hex("#0891B2"), style.Hex("#475569"),
+				style.Hex("#64748B"), style.Hex("#EF4444"), style.Hex("#10B981"), style.Hex("#D97706"),
+				style.Hex("#3B82F6"), style.Hex("#A855F7"), style.Hex("#06B6D4"), style.Hex("#0F172A"),
 			},
 		}
 	case "obsidian":
@@ -111,39 +116,39 @@ func terminalPaletteFor(dark bool, preset string) termThemePalette {
 	if !dark {
 		// 柔和日间护眼深墨蓝终端背景，避免全白终端伤眼且保证 ANSI 彩字清晰可读
 		return termThemePalette{
-			Bg:        ui.Hex("#161D2B"),
-			Fg:        ui.Hex("#E4EBF5"),
-			Cursor:    ui.Hex("#38BDF8"),
-			CursorFg:  ui.Hex("#0E121A"),
-			Selection: ui.RGBA(56, 189, 248, 0.30),
-			SearchBg:  ui.RGBA(251, 191, 36, 0.30),
-			SearchCur: ui.RGBA(251, 191, 36, 0.58),
-			Ansi16: [16]ui.Color{
-				ui.Hex("#263042"), ui.Hex("#F87171"), ui.Hex("#34D399"), ui.Hex("#FBBF24"),
-				ui.Hex("#60A5FA"), ui.Hex("#C084FC"), ui.Hex("#38BDF8"), ui.Hex("#CBD5E1"),
-				ui.Hex("#64748B"), ui.Hex("#FCA5A5"), ui.Hex("#6EE7B7"), ui.Hex("#FDE68A"),
-				ui.Hex("#93C5FD"), ui.Hex("#D8B4FE"), ui.Hex("#7DD3FC"), ui.Hex("#F8FAFC"),
+			Bg:        style.Hex("#161D2B"),
+			Fg:        style.Hex("#E4EBF5"),
+			Cursor:    style.Hex("#38BDF8"),
+			CursorFg:  style.Hex("#0E121A"),
+			Selection: style.RGBA(56, 189, 248, 0.30),
+			SearchBg:  style.RGBA(251, 191, 36, 0.30),
+			SearchCur: style.RGBA(251, 191, 36, 0.58),
+			Ansi16: [16]style.Color{
+				style.Hex("#263042"), style.Hex("#F87171"), style.Hex("#34D399"), style.Hex("#FBBF24"),
+				style.Hex("#60A5FA"), style.Hex("#C084FC"), style.Hex("#38BDF8"), style.Hex("#CBD5E1"),
+				style.Hex("#64748B"), style.Hex("#FCA5A5"), style.Hex("#6EE7B7"), style.Hex("#FDE68A"),
+				style.Hex("#93C5FD"), style.Hex("#D8B4FE"), style.Hex("#7DD3FC"), style.Hex("#F8FAFC"),
 			},
 		}
 	}
 	return termThemePalette{
-		Bg:        ui.Hex("#0B1018"),
-		Fg:        ui.Hex("#DCE5F2"),
-		Cursor:    ui.Hex("#38BDF8"),
-		CursorFg:  ui.Hex("#0B1018"),
-		Selection: ui.RGBA(56, 189, 248, 0.28),
-		SearchBg:  ui.RGBA(251, 191, 36, 0.26),
-		SearchCur: ui.RGBA(251, 191, 36, 0.55),
-		Ansi16: [16]ui.Color{
-			ui.Hex("#1E293B"), ui.Hex("#F87171"), ui.Hex("#34D399"), ui.Hex("#FBBF24"),
-			ui.Hex("#60A5FA"), ui.Hex("#C084FC"), ui.Hex("#38BDF8"), ui.Hex("#CBD5E1"),
-			ui.Hex("#64748B"), ui.Hex("#FCA5A5"), ui.Hex("#6EE7B7"), ui.Hex("#FDE68A"),
-			ui.Hex("#93C5FD"), ui.Hex("#D8B4FE"), ui.Hex("#7DD3FC"), ui.Hex("#F8FAFC"),
+		Bg:        style.Hex("#0B1018"),
+		Fg:        style.Hex("#DCE5F2"),
+		Cursor:    style.Hex("#38BDF8"),
+		CursorFg:  style.Hex("#0B1018"),
+		Selection: style.RGBA(56, 189, 248, 0.28),
+		SearchBg:  style.RGBA(251, 191, 36, 0.26),
+		SearchCur: style.RGBA(251, 191, 36, 0.55),
+		Ansi16: [16]style.Color{
+			style.Hex("#1E293B"), style.Hex("#F87171"), style.Hex("#34D399"), style.Hex("#FBBF24"),
+			style.Hex("#60A5FA"), style.Hex("#C084FC"), style.Hex("#38BDF8"), style.Hex("#CBD5E1"),
+			style.Hex("#64748B"), style.Hex("#FCA5A5"), style.Hex("#6EE7B7"), style.Hex("#FDE68A"),
+			style.Hex("#93C5FD"), style.Hex("#D8B4FE"), style.Hex("#7DD3FC"), style.Hex("#F8FAFC"),
 		},
 	}
 }
 
-func resolveTermColor(c termemu.CellColor, fallback ui.Color, tp termThemePalette) ui.Color {
+func resolveTermColor(c termemu.CellColor, fallback style.Color, tp termThemePalette) style.Color {
 	if c.Default {
 		return fallback
 	}
@@ -158,12 +163,12 @@ func resolveTermColor(c termemu.CellColor, fallback ui.Color, tp termThemePalett
 			g := (n / 6) % 6
 			b := n % 6
 			levels := [6]uint8{0, 95, 135, 175, 215, 255}
-			return ui.RGB(levels[r], levels[g], levels[b])
+			return style.RGB(levels[r], levels[g], levels[b])
 		}
 		gray := uint8(8 + (int(idx)-232)*10)
-		return ui.RGB(gray, gray, gray)
+		return style.RGB(gray, gray, gray)
 	}
-	return ui.RGB(c.R, c.G, c.B)
+	return style.RGB(c.R, c.G, c.B)
 }
 
 type termCellPos struct {
@@ -174,13 +179,13 @@ type termCellPos struct {
 type cachedGlyphRun struct {
 	glyphs []ui.Glyph
 	x      float32
-	color  ui.Color
+	color  style.Color
 }
 
 type cachedHighlightBg struct {
 	startCol int
 	endCol   int
-	color    ui.Color
+	color    style.Color
 }
 
 type cachedLinePaint struct {
@@ -198,8 +203,11 @@ type cachedLinePaint struct {
 
 // terminalWidgetState 持有单个原生 GPU 终端视口的排版缓存、选区、IME 与搜索态
 type terminalWidgetState struct {
-	handle       ui.Handle
+	handle       ui.Element
 	pendingFocus bool
+	focused      bool
+	hovered      bool
+	dragOver     bool
 	fontFamily   string
 	fontSize     float32
 	cellW        float32
@@ -216,12 +224,23 @@ type terminalWidgetState struct {
 	timeLoc                *time.Location
 	suppressRightClickMenu bool
 
-	// 鼠标拖选状态（绝对行号 + 列号，支持 Alt+拖动矩形列选）
-	selecting bool
-	hasSel    bool
-	rectSel   bool
-	selAnchor termCellPos
-	selHead   termCellPos
+	// 鼠标拖选状态（绝对行号 + 列号，支持 Alt+拖动矩形列选与越界分级加速滚选）
+	selecting        bool
+	hasSel           bool
+	rectSel          bool
+	selAnchor        termCellPos
+	selHead          termCellPos
+	dragPointerX     float32
+	dragPointerY     float32
+	autoScroll       termkit.DragAutoscrollState
+	autoScrollCancel func()
+
+	// 右侧滚动条拖拽与样式状态（同步全局 TerminalConfig.Scrollbar* 配置）
+	scrollbarDrag  bool
+	scrollbarHover bool
+	scrollbarGrabY float32
+	scrollbarMode  string
+	scrollbarStyle ui.ScrollbarStyle
 
 	// 原生中文 IME 预编辑文本与光标
 	preeditText  string
@@ -233,14 +252,18 @@ type terminalWidgetState struct {
 	cachedHighlightSig string
 	lastSnap           termemu.FrameSnapshot
 
-	// 终端内搜索高亮
-	searchMatches []termemu.SearchMatch
-	searchCurrent int
+	// 终端内搜索高亮（按 searchGen + 命中数缓存行索引表，避免每帧重建 map）
+	searchMatches         []termemu.SearchMatch
+	searchCurrent         int
+	searchGen             uint64
+	cachedSearchByLineGen uint64
+	cachedSearchByLineLen int
+	cachedSearchByLine    map[int][]int
 }
 
 func newTerminalWidgetState() *terminalWidgetState {
 	return &terminalWidgetState{
-		fontSize:  13,
+		fontSize:  appcfg.DefaultTerminalFontSize,
 		blinkBase: time.Now(),
 		lineCache: map[uint64]cachedLinePaint{},
 	}
@@ -251,7 +274,7 @@ func (w *terminalWidgetState) ensureMetrics(monoFont string) {
 		monoFont = uikit.MonoFontFamily
 	}
 	if w.fontSize < 10 {
-		w.fontSize = 13
+		w.fontSize = appcfg.DefaultTerminalFontSize
 	}
 	if w.fontFamily != monoFont {
 		w.fontFamily = monoFont
@@ -394,85 +417,438 @@ func (w *terminalWidgetState) selectionColsForAbsLine(absLine, maxCols int) (int
 	return start, end, true
 }
 
+func (w *terminalWidgetState) repaint() {
+	if w != nil && w.handle.Valid() {
+		w.handle.Repaint()
+	}
+}
+
+func (w *terminalWidgetState) stopAutoScroll() {
+	if w == nil {
+		return
+	}
+	if w.autoScrollCancel != nil {
+		cancel := w.autoScrollCancel
+		w.autoScrollCancel = nil
+		cancel()
+	}
+	w.autoScroll.Reset()
+}
+
+func (w *terminalWidgetState) scheduleAutoScroll(c *ui.Context, tab *sshTerminalTab) {
+	if w == nil || c == nil || tab == nil || tab.session == nil || !w.selecting || w.lastSnap.AltScreen {
+		w.stopAutoScroll()
+		return
+	}
+	b := w.handle.Bounds()
+	if b.H <= 0 {
+		return
+	}
+	dir, lines, next := w.autoScroll.Step(w.dragPointerY, b.H, time.Now())
+	if dir == 0 {
+		if w.autoScrollCancel != nil {
+			cancel := w.autoScrollCancel
+			w.autoScrollCancel = nil
+			cancel()
+		}
+		return
+	}
+	if lines > 0 {
+		tab.session.ScrollBy(-dir * lines)
+		snap := tab.session.Snapshot()
+		w.lastSnap = snap
+		w.selHead = w.hitCell(w.dragPointerX, w.dragPointerY, snap)
+		w.hasSel = w.selHead != w.selAnchor
+		w.repaint()
+	}
+	if w.autoScrollCancel != nil {
+		w.autoScrollCancel()
+		w.autoScrollCancel = nil
+	}
+	w.autoScrollCancel = c.After(next, func() {
+		w.autoScrollCancel = nil
+		if !w.selecting || tab.session == nil || w.lastSnap.AltScreen {
+			w.autoScroll.Reset()
+			return
+		}
+		w.scheduleAutoScroll(c, tab)
+	})
+}
+
+type sshTermTextClient struct {
+	mod *Module
+	tab *sshTerminalTab
+}
+
+func (tc *sshTermTextClient) InsertText(text string, _ bool, _, _ int) {
+	if tc == nil || tc.mod == nil || tc.tab == nil || tc.tab.widget == nil {
+		return
+	}
+	tc.mod.handleTerminalText(tc.tab, text)
+	tc.tab.widget.repaint()
+}
+
+func (tc *sshTermTextClient) Compose(text string, caret int, _ bool, _, _ int) {
+	if tc == nil || tc.mod == nil || tc.tab == nil || tc.tab.widget == nil {
+		return
+	}
+	w := tc.tab.widget
+	tc.mod.touchSSHVaultActivity()
+	w.blinkBase = time.Now()
+	w.preeditText = text
+	w.preeditCaret = caret
+	w.repaint()
+}
+
+func (tc *sshTermTextClient) EndComposition() {
+	if tc == nil || tc.tab == nil || tc.tab.widget == nil {
+		return
+	}
+	w := tc.tab.widget
+	if w.preeditText != "" {
+		w.preeditText = ""
+		w.repaint()
+	}
+}
+
+func (tc *sshTermTextClient) TextInputState() ui.TextInputState {
+	if tc == nil || tc.tab == nil || tc.tab.widget == nil {
+		return ui.TextInputState{}
+	}
+	w := tc.tab.widget
+	snap := w.lastSnap
+	tsPrefixW := w.timestampPrefixWidth(snap)
+	caret := ui.Rect{
+		X: termPadX + tsPrefixW + float32(snap.CursorX)*w.cellW,
+		Y: termPadY + float32(snap.CursorY)*w.cellH,
+		W: max(w.cellW, 2),
+		H: max(w.cellH, 12),
+	}
+	if w.handle.Valid() {
+		b := w.handle.Bounds()
+		caret.X += b.X
+		caret.Y += b.Y
+	}
+	return ui.TextInputState{Caret: caret}
+}
+
+func (tc *sshTermTextClient) PointerCursor(x, y float32) style.CursorShape {
+	if tc == nil || tc.tab == nil || tc.tab.widget == nil {
+		return style.CursorText
+	}
+	w := tc.tab.widget
+	hover := w.scrollbarDrag || w.overSSHScrollbar(x, y)
+	if hover != w.scrollbarHover {
+		w.scrollbarHover = hover
+		w.repaint()
+	}
+	if w.scrollbarHover || w.scrollbarDrag {
+		return style.CursorDefault
+	}
+	return style.CursorText
+}
+
+func (tc *sshTermTextClient) Command(name string, run bool) bool {
+	if tc == nil || tc.mod == nil || tc.tab == nil || tc.tab.widget == nil {
+		return false
+	}
+	w := tc.tab.widget
+	switch name {
+	case "copy":
+		text, ok := w.selectedText(tc.tab.session)
+		if !ok {
+			return false
+		}
+		if run {
+			tc.mod.touchSSHVaultActivity()
+			tc.mod.copyTerminalTextSilent(text)
+			w.hasSel = false
+			w.repaint()
+		}
+		return true
+	case "paste", "pasteAndMatchStyle":
+		if tc.tab.session == nil {
+			return false
+		}
+		if run {
+			tc.mod.touchSSHVaultActivity()
+			tc.mod.pasteIntoTerminal(tc.tab)
+			w.repaint()
+		}
+		return true
+	case "selectAll":
+		if tc.tab.session == nil {
+			return false
+		}
+		if run {
+			tc.mod.touchSSHVaultActivity()
+			w.selectAll(tc.tab.session)
+			if tc.mod.sshCfg.CopyOnSelect {
+				if text, ok := w.selectedText(tc.tab.session); ok {
+					tc.mod.copyTerminalTextSilent(text)
+				}
+			}
+			w.repaint()
+		}
+		return true
+	}
+	return false
+}
+
 // renderNativeTerminalPane 使用 MyGo Painter 在原生 GPU 画布上直接绘制 VT 终端网格
-func (a *Module) renderNativeTerminalPane(c *ui.Context, p uikit.Palette, tab *sshTerminalTab, focusedPane bool) {
+func (a *Module) renderNativeTerminalPane(p uikit.Palette, tab *sshTerminalTab) {
+	c := ui.Current()
 	if tab == nil || tab.widget == nil {
 		return
 	}
 	w := tab.widget
-	sshCfg := a.sshCfg
-	if sshCfg.FontSize >= 10 && sshCfg.FontSize <= 24 && w.fontSize != sshCfg.FontSize {
-		w.setFontSize(sshCfg.FontSize)
-	}
 	monoFont := p.Mono()
 	w.ensureMetrics(monoFont)
-	w.showTimestamps = tab.ShowTimestamps
-	w.timeLoc = a.effectiveTimeLocation()
-	themePreset := sshCfg.ThemePreset
-	if themePreset == "" {
-		themePreset = "auto"
-	}
-	tp := terminalPaletteFor(p.Dark, themePreset)
 
-	hlProfile := normalizeHighlightProfile(sshCfg.HighlightProfile)
-	var customRules []sshcore.HighlightRule
-	if a.sshWS != nil {
-		customRules = a.sshWS.hlRules
-	}
-	hlSig := highlightRulesSignature(hlProfile, customRules)
-	if w.cachedHighlightSig != hlSig {
-		clear(w.lineCache)
-		w.lineCacheOrder = w.lineCacheOrder[:0]
-		w.cachedHighlightSig = hlSig
-	}
-
-	var snap termemu.FrameSnapshot
-	if tab.session != nil {
-		snap = tab.session.Snapshot()
-		w.lastSnap = snap
-	}
-
-	// 计算光标格位置，供系统中文 IME 候选框精确锚定
-	tsPrefixW := w.timestampPrefixWidth(snap)
-	caretRect := ui.Rect{
-		X: termPadX + tsPrefixW + float32(snap.CursorX)*w.cellW,
-		Y: termPadY + float32(snap.CursorY)*w.cellH,
-		W: max(w.cellW, 2),
-		H: w.cellH,
-	}
-
-	box := ui.Box(c.Key("term-canvas-" + tab.ID)).Bind(&w.handle).
+	box := ui.Box().Key("term-canvas-"+tab.ID).Ref(&w.handle).
 		Direction(ui.LeftToRight).
-		Fill().Background(tp.Bg).Cursor(ui.CursorText).
-		Focusable().TextCaret(caretRect).InputMethod(true).
-		Clip()
+		Style(
+			style.Width(style.Fill),
+			style.Height(style.Fill),
+			style.Background(func() style.Color {
+				a.termRev.Track()
+				preset := a.sshCfg.ThemePreset
+				if preset == "" {
+					preset = "auto"
+				}
+				tp, _ := a.resolveSSHTerminalPalette(p.Dark, preset)
+				return tp.Bg
+			}),
+			style.Cursor(style.CursorText),
+			style.Overflow(style.Clip),
+		).Focusable()
+
 	if w.pendingFocus {
 		w.pendingFocus = false
-		w.handle.Focus()
+		box.AutoFocus()
 	}
 
-	// 支持从资源管理器直接拖拽本地文件到 SSH 终端画布自动经 SFTP 上传到当前目录
-	dragOver := false
-	if tab.Kind == "ssh" && tab.Connected {
-		dragOver = box.FileDragOver()
-		if dropped := box.DroppedFiles(); len(dropped) > 0 {
-			dropDir := firstNonEmpty(tab.CWD, a.sshWS.statsByHost[tab.HostID].HomeDir, "")
-			a.uploadDroppedFilesToSSH(tab.HostID, dropDir, dropped)
+	box.TextClient(&sshTermTextClient{mod: a, tab: tab})
+
+	box.OnFocus(func(in bool) {
+		w.focused = in
+		w.blinkBase = time.Now()
+		a.refreshFocusedTerminalFlag()
+		w.repaint()
+	})
+
+	box.OnHover(func(in bool) {
+		w.hovered = in
+		if !in && !w.scrollbarDrag {
+			w.scrollbarHover = false
 		}
-	}
+		w.repaint()
+	})
 
-	box.HandleInput(func(ev ui.InputEvent) bool {
-		return a.handleTerminalInput(tab, ev)
+	box.OnPointer(func(ev ui.PointerEvent) {
+		a.handleTerminalPointer(tab, ev)
+		if w.selecting {
+			w.scheduleAutoScroll(c, tab)
+		} else {
+			w.stopAutoScroll()
+		}
+		w.repaint()
+	})
+
+	box.OnPointerMove(func(x, y float32) {
+		a.handleTerminalPointerHover(tab, x, y)
+	})
+
+	box.OnScroll(func(ev ui.ScrollEvent) bool {
+		took := a.handleTerminalScroll(tab, ev)
+		if took {
+			w.repaint()
+		}
+		return took
+	})
+
+	box.OnKey(func(ev ui.KeyEvent) bool {
+		took := a.handleTerminalKey(tab, ev)
+		if took {
+			w.repaint()
+		}
+		return took
+	})
+
+	box.OnFileDragOver(func(over bool) {
+		if tab.Kind == "ssh" && tab.Connected {
+			w.dragOver = over
+			w.repaint()
+		} else if w.dragOver {
+			w.dragOver = false
+			w.repaint()
+		}
+	})
+
+	box.OnFileDrop(func(files []string) {
+		if w.dragOver {
+			w.dragOver = false
+			w.repaint()
+		}
+		if tab.Kind == "ssh" && tab.Connected && len(files) > 0 {
+			dropDir := firstNonEmpty(tab.CWD, a.sshWS.statsByHost[tab.HostID].HomeDir, "")
+			a.uploadDroppedFilesToSSH(tab.HostID, dropDir, files)
+		}
 	})
 
 	box.ContextMenu(func(m *ui.Menu) {
 		a.buildTerminalContextMenu(m, tab)
 	})
 
-	hlEnabled := sshCfg.LogHighlightEnabled
-	box.Draw(func(pt *ui.Painter, r ui.Rect) {
-		w.drawTerminal(pt, r, tab, tp, p.Dark, themePreset, monoFont, focusedPane && w.handle.Focused(c), sshCfg.CursorStyle, sshCfg.CursorBlink, hlEnabled, hlProfile, hlSig, customRules, dragOver)
+	ui.Effect(func() {
+		a.termRev.Get()
+		a.modalRev.Get()
+		if w.pendingFocus && w.handle.Valid() && !a.hasSSHModalOpen() {
+			w.pendingFocus = false
+			w.handle.Focus()
+		}
+		w.repaint()
 	})
+
+	ui.OnCleanup(func() {
+		w.stopAutoScroll()
+		if w.focused {
+			w.focused = false
+			a.refreshFocusedTerminalFlag()
+		}
+	})
+
+	box.Draw(func(pt *ui.Painter, r ui.Rect) {
+		sshCfg := a.sshCfg
+		if sshCfg.FontSize >= 10 && sshCfg.FontSize <= 24 && w.fontSize != sshCfg.FontSize {
+			w.setFontSize(sshCfg.FontSize)
+		}
+		w.showTimestamps = tab.ShowTimestamps
+		w.timeLoc = a.effectiveTimeLocation()
+		themePreset := sshCfg.ThemePreset
+		if themePreset == "" {
+			themePreset = "auto"
+		}
+		tp, themeKey := a.resolveSSHTerminalPalette(p.Dark, themePreset)
+
+		hlProfile := normalizeHighlightProfile(sshCfg.HighlightProfile)
+		var customRules []sshcore.HighlightRule
+		hlSig := hlProfile
+		if a.sshWS != nil {
+			customRules = a.sshWS.hlRules
+			if len(customRules) > 0 {
+				if a.sshWS.cachedHLSigProfile != hlProfile || a.sshWS.cachedHLSigRev != a.sshWS.hlRulesRev || a.sshWS.cachedHLSig == "" {
+					a.sshWS.cachedHLSig = highlightRulesSignature(hlProfile, customRules)
+					a.sshWS.cachedHLSigProfile = hlProfile
+					a.sshWS.cachedHLSigRev = a.sshWS.hlRulesRev
+				}
+				hlSig = a.sshWS.cachedHLSig
+			}
+		}
+		if w.cachedHighlightSig != hlSig {
+			clear(w.lineCache)
+			w.lineCacheOrder = w.lineCacheOrder[:0]
+			w.cachedHighlightSig = hlSig
+		}
+
+		var termCfg appcfg.TerminalConfig
+		if a.host != nil {
+			termCfg = a.host.Config().Terminal
+		} else {
+			termCfg = appcfg.DefaultConfig().Terminal
+		}
+		barMode := termCfg.NormalizedScrollbarMode()
+		barStyle := termtheme.ResolveScrollbarStyle(termCfg, tp.Fg, p.Dark)
+		w.scrollbarMode = barMode
+		w.scrollbarStyle = barStyle
+
+		focusedPane := a.sshWS != nil && a.sshWS.focusedTabID == tab.ID
+		w.drawTerminal(pt, r, tab, tp, p.Dark, themeKey, monoFont, focusedPane && w.focused, sshCfg.CursorStyle, sshCfg.CursorBlink, sshCfg.LogHighlightEnabled, hlProfile, hlSig, customRules, w.dragOver, w.hovered, barMode, barStyle)
+	})
+}
+
+func (a *Module) resolveSSHTerminalPalette(appDark bool, preset string) (termThemePalette, string) {
+	norm := strings.ToLower(strings.TrimSpace(preset))
+	if norm == "" || norm == "auto" {
+		if a.host != nil {
+			cfg := a.host.Config()
+			lightTh, darkTh := a.termThemeCache.Resolve(cfg, a.customTermSchemes, a.customTermSchemesRev)
+			active := termtheme.Active(lightTh, darkTh, appDark)
+			if active != nil {
+				pal := terminalThemeToSSHPalette(active)
+				// 缓存键纳入自定义配色版本与实际解析调色板指纹，同名自定义配色更新时强制失效旧行缓存
+				key := fmt.Sprintf("global:%s|crev=%d|pal=%016x", cfg.Terminal.ThemeFingerprint(cfg.EffectiveThemeBrightness()), a.customTermSchemesRev, pal.colorHash())
+				return pal, key
+			}
+		}
+		return terminalPaletteFor(appDark, "auto"), "auto"
+	}
+	return terminalPaletteFor(appDark, norm), norm
+}
+
+func (p termThemePalette) colorHash() uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	mix := func(c style.Color) {
+		h ^= uint64(c.R)
+		h *= prime64
+		h ^= uint64(c.G)
+		h *= prime64
+		h ^= uint64(c.B)
+		h *= prime64
+		h ^= uint64(c.A)
+		h *= prime64
+	}
+	mix(p.Bg)
+	mix(p.Fg)
+	mix(p.Cursor)
+	mix(p.CursorFg)
+	mix(p.Selection)
+	mix(p.SearchBg)
+	mix(p.SearchCur)
+	for i := range p.Ansi16 {
+		mix(p.Ansi16[i])
+	}
+	return h
+}
+
+func terminalThemeToSSHPalette(th *terminal.Theme) termThemePalette {
+	if th == nil {
+		return terminalPaletteFor(true, "obsidian")
+	}
+	cursor := th.Cursor
+	if cursor.A == 0 {
+		cursor = th.Foreground
+	}
+	cursorFg := th.CursorText
+	if cursorFg.A == 0 {
+		cursorFg = th.Background
+	}
+	sel := th.Selection
+	if sel.A == 0 {
+		sel = style.RGBA(56, 189, 248, 0.28)
+	}
+	searchBg := th.Search
+	if searchBg.A == 0 {
+		searchBg = style.RGBA(251, 191, 36, 0.30)
+	}
+	searchCur := th.SearchSelected
+	if searchCur.A == 0 {
+		searchCur = style.RGBA(251, 191, 36, 0.58)
+	}
+	return termThemePalette{
+		Bg:        th.Background,
+		Fg:        th.Foreground,
+		Cursor:    cursor,
+		CursorFg:  cursorFg,
+		Selection: sel,
+		SearchBg:  searchBg,
+		SearchCur: searchCur,
+		Ansi16:    th.Palette,
+	}
 }
 
 func (a *Module) buildTerminalContextMenu(m *ui.Menu, tab *sshTerminalTab) {
@@ -486,50 +862,63 @@ func (a *Module) buildTerminalContextMenu(m *ui.Menu, tab *sshTerminalTab) {
 	selText, hasSel := w.selectedText(tab.session)
 	hasSess := tab.session != nil
 
-	if m.Item(i18n.T("t_ssh_ctx_copy")).Disabled(!hasSel).Chosen() {
+	m.Item(i18n.T("t_ssh_ctx_copy")).Shortcut(ui.Ctrl, ui.KeyC).Disabled(!hasSel).OnClick(uikit.Action(func() {
 		a.copyTerminalTextSilent(selText)
 		w.hasSel = false
-	}
-	if m.Item(i18n.T("t_ssh_ctx_paste")).Disabled(!hasSess).Chosen() {
+	}))
+	m.Item(i18n.T("t_ssh_ctx_paste")).Shortcut(ui.Ctrl, ui.KeyV).Disabled(!hasSess).OnClick(uikit.Action(func() {
 		a.pasteIntoTerminal(tab)
-	}
+	}))
+	m.Item(i18n.T("t_terminal_select_all_short")).Shortcut(ui.Ctrl|ui.Shift, ui.KeyA).Disabled(!hasSess).OnClick(uikit.Action(func() {
+		w.selectAll(tab.session)
+		if a.sshCfg.CopyOnSelect {
+			if text, ok := w.selectedText(tab.session); ok {
+				a.copyTerminalTextSilent(text)
+			}
+		}
+	}))
+	m.Item(i18n.T("t_terminal_copy_all_short")).Disabled(!hasSess).OnClick(uikit.Action(func() {
+		a.copySSHTabAllText(tab)
+	}))
 	m.Separator()
-	if m.Item(i18n.T("t_ssh_ctx_ai_diagnose")).Disabled(!hasSess).Chosen() {
+	m.Item(i18n.T("t_ssh_ctx_ai_diagnose")).Disabled(!hasSess).OnClick(uikit.Action(func() {
 		a.openSSHAIDiagnoseModal(tab, selText)
-	}
-	if m.Item(i18n.T("t_ssh_ctx_ai_cmdgen")).Chosen() {
+	}))
+	m.Item(i18n.T("t_ssh_ctx_ai_cmdgen")).OnClick(uikit.Action(func() {
 		a.openSSHAICommandGenModal(tab, "")
-	}
+	}))
 	m.Separator()
-	if m.Item(i18n.T("t_ssh_ctx_watch")).Disabled(!hasSess).Chosen() {
+	m.Item(i18n.T("t_ssh_ctx_watch")).Disabled(!hasSess).OnClick(uikit.Action(func() {
 		a.openTabWatchModal(tab)
-	}
+	}))
 	paused := hasSess && tab.session.IsPaused()
 	freezeLbl := i18n.T("t_ssh_ctx_freeze")
 	if paused {
 		freezeLbl = i18n.T("t_ssh_ctx_resume")
 	}
-	if m.Item(freezeLbl).Disabled(!hasSess).Chosen() {
+	m.Item(freezeLbl).Disabled(!hasSess).OnClick(uikit.Action(func() {
 		tab.session.SetPaused(!paused)
-	}
+	}))
 	m.Separator()
-	if m.Item(i18n.T("t_ssh_ctx_reset")).Disabled(!hasSess).Chosen() {
+	m.Item(i18n.T("t_ssh_ctx_reset")).Disabled(!hasSess).OnClick(uikit.Action(func() {
 		tab.session.ResetTerminal()
-	}
-	if m.Item(i18n.T("t_ssh_ctx_clear_scrollback")).Disabled(!hasSess).Chosen() {
+	}))
+	m.Item(i18n.T("t_ssh_ctx_clear_scrollback")).Disabled(!hasSess).OnClick(uikit.Action(func() {
 		tab.session.ClearScrollback()
-	}
-	if m.Item(i18n.T("t_ssh_ctx_export_text")).Disabled(!hasSess).Chosen() {
+	}))
+	m.Item(i18n.T("t_ssh_ctx_export_text")).Disabled(!hasSess).OnClick(uikit.Action(func() {
 		a.exportTabTranscript(tab)
-	}
+	}))
 }
 
-func (w *terminalWidgetState) drawTerminal(pt *ui.Painter, r ui.Rect, tab *sshTerminalTab, tp termThemePalette, dark bool, themeKey, monoFont string, hasFocus bool, cursorPref string, cursorBlink bool, hlEnabled bool, hlProfile, hlSig string, customRules []sshcore.HighlightRule, dragOver bool) {
+func (w *terminalWidgetState) drawTerminal(pt *ui.Painter, r ui.Rect, tab *sshTerminalTab, tp termThemePalette, dark bool, themeKey, monoFont string, hasFocus bool, cursorPref string, cursorBlink bool, hlEnabled bool, hlProfile, hlSig string, customRules []sshcore.HighlightRule, dragOver bool, hovered bool, barMode string, barStyle ui.ScrollbarStyle) {
 	w.ensureMetrics(monoFont)
+	w.lastW = r.W
+	w.lastH = r.H
 	pt.Fill(r, tp.Bg, 0)
 
-	snap := w.lastSnap
-	if tab.session != nil && len(snap.Lines) == 0 {
+	var snap termemu.FrameSnapshot
+	if tab.session != nil {
 		snap = tab.session.Snapshot()
 		w.lastSnap = snap
 	}
@@ -540,7 +929,16 @@ func (w *terminalWidgetState) drawTerminal(pt *ui.Painter, r ui.Rect, tab *sshTe
 	}
 
 	// 根据视口实际像素（扣除时间戳前缀列与滚动条）计算行列并自动通知 PTY Resize
-	availW := r.W - termPadX*2 - tsPrefixW - termScrollbarW - 2
+	reservedBarW := float32(0)
+	if !snap.AltScreen {
+		switch barMode {
+		case "always":
+			reservedBarW = barStyle.TrackWidth
+		case "hover":
+			reservedBarW = min(barStyle.TrackWidth, float32(10))
+		}
+	}
+	availW := r.W - termPadX*2 - tsPrefixW - reservedBarW - 2
 	availH := r.H - termPadY*2
 	if availW > w.cellW*10 && availH > w.cellH*4 {
 		newCols := int(availW / w.cellW)
@@ -561,19 +959,34 @@ func (w *terminalWidgetState) drawTerminal(pt *ui.Painter, r ui.Rect, tab *sshTe
 		if msg == "" {
 			msg = i18n.T("t_terminal_widget_connecting")
 		}
-		pt.Text(r.X+16, r.Y+24, msg, 13, tp.Fg)
+		l := pt.ShapeText(msg, style.FontSize(13), max(r.W-32, 0))
+		pt.Text(l, r.X+16, r.Y+16, tp.Fg)
+		if !tab.Connecting && !tab.Connected {
+			hint := i18n.T("t_ssh_canvas_press_r_reconnect")
+			hl := pt.ShapeText(hint, style.FontSize(12), max(r.W-32, 0))
+			pt.Text(hl, r.X+16, r.Y+16+l.Height+10, tp.Fg.Alpha(0.64))
+		}
 		return
 	}
 
 	originX := r.X + termPadX + tsPrefixW
 
-	// 为搜索结果建立按绝对行索引的查找表
+	// 复用按 (searchGen, matchCount) 缓存的搜索结果行查找表，避免打开搜索栏时每帧重建 map
 	var searchByLine map[int][]int
 	if len(w.searchMatches) > 0 {
-		searchByLine = make(map[int][]int, 16)
-		for idx, m := range w.searchMatches {
-			searchByLine[m.AbsLine] = append(searchByLine[m.AbsLine], idx)
+		if w.cachedSearchByLine == nil || w.cachedSearchByLineGen != w.searchGen || w.cachedSearchByLineLen != len(w.searchMatches) {
+			byLine := make(map[int][]int, 16)
+			for idx, m := range w.searchMatches {
+				byLine[m.AbsLine] = append(byLine[m.AbsLine], idx)
+			}
+			w.cachedSearchByLine = byLine
+			w.cachedSearchByLineGen = w.searchGen
+			w.cachedSearchByLineLen = len(w.searchMatches)
 		}
+		searchByLine = w.cachedSearchByLine
+	} else if w.cachedSearchByLine != nil {
+		w.cachedSearchByLine = nil
+		w.cachedSearchByLineLen = 0
 	}
 
 	baseFont := ui.Font{Family: w.fontFamily, Size: w.fontSize, Weight: 400}
@@ -615,7 +1028,7 @@ func (w *terminalWidgetState) drawTerminal(pt *ui.Painter, r ui.Rect, tab *sshTe
 
 		// 1. 合并同行连续同背景色的单元格，单次 Fill 降低 GPU Draw Call
 		runStart := -1
-		var runBg ui.Color
+		var runBg style.Color
 		flushBg := func(endCol int) {
 			if runStart >= 0 && endCol > runStart {
 				bgRect := ui.Rect{
@@ -731,11 +1144,11 @@ func (w *terminalWidgetState) drawTerminal(pt *ui.Painter, r ui.Rect, tab *sshTe
 				phase = 0
 			}
 			showCursor = (phase/termBlinkInterval)%2 == 0
-			pt.After(termBlinkInterval - phase%termBlinkInterval)
+			pt.RepaintAfter(termBlinkInterval - phase%termBlinkInterval)
 		}
 		if showCursor {
 			if !hasFocus {
-				pt.Stroke(ui.Rect{X: cx, Y: cy, W: w.cellW, H: w.cellH}, tp.Cursor.Alpha(0.75), 1, 1)
+				pt.Border(ui.Rect{X: cx, Y: cy, W: w.cellW, H: w.cellH}, tp.Cursor.Alpha(0.75), 1, 1)
 			} else {
 				effectiveStyle := snap.CursorStyle
 				switch cursorPref {
@@ -783,30 +1196,37 @@ func (w *terminalWidgetState) drawTerminal(pt *ui.Painter, r ui.Rect, tab *sshTe
 			px = max(r.X+4, r.X+r.W-boxW-4)
 		}
 		imeRect := ui.Rect{X: px, Y: py, W: boxW, H: w.cellH}
-		pt.Fill(imeRect, ui.Hex("#1E293B"), 3)
-		pt.Stroke(imeRect, tp.Cursor, 3, 1)
-		pt.Glyphs(gs, px+4, py+w.ascent, ui.Hex("#F8FAFC"))
+		pt.Fill(imeRect, style.Hex("#1E293B"), 3)
+		pt.Border(imeRect, tp.Cursor, 1, 3)
+		pt.Glyphs(gs, px+4, py+w.ascent, style.Hex("#F8FAFC"))
 		pt.Line(px+3, py+w.cellH-1.5, px+boxW-3, py+w.cellH-1.5, 1.5, tp.Cursor)
 	}
 
-	// 8. 右侧紧凑 Scrollback 滚动条
-	if snap.ScrollbackLen > 0 && !snap.AltScreen {
-		total := float32(snap.ScrollbackLen + snap.Rows)
-		trackH := r.H - 8
-		if trackH > 20 && total > 0 {
-			thumbH := max(22, trackH*(float32(snap.Rows)/total))
-			ratio := 1 - float32(snap.ScrollOffset)/float32(snap.ScrollbackLen)
-			thumbY := r.Y + 4 + (trackH-thumbH)*ratio
-			trackX := r.X + r.W - termScrollbarW - 2
-			pt.Fill(ui.Rect{X: trackX, Y: r.Y + 4, W: termScrollbarW - 2, H: trackH}, ui.RGBA(255, 255, 255, 0.06), 3)
-			pt.Fill(ui.Rect{X: trackX, Y: thumbY, W: termScrollbarW - 2, H: thumbH}, ui.RGBA(148, 163, 184, 0.45), 3)
+	// 8. 右侧可配置 Scrollback 滚动条（与主终端 / 代码工作台共用配置，支持拖拽与轨道点击）
+	if barMode != "hidden" && !snap.AltScreen {
+		if snap.ScrollbackLen > 0 {
+			if barMode == "always" || hovered || w.scrollbarDrag {
+				sb := ui.Scrollbar{
+					Box:     r,
+					View:    float32(max(1, snap.Rows)),
+					Content: float32(snap.ScrollbackLen + max(1, snap.Rows)),
+					Offset:  float32(snap.ScrollbackLen - snap.ScrollOffset),
+					Style:   barStyle,
+				}
+				pt.Scrollbar(sb, ui.ScrollbarState{
+					Hovered:  w.scrollbarHover,
+					Dragging: w.scrollbarDrag,
+				})
+			}
+		} else if barMode == "always" {
+			termtheme.DrawIdleScrollbar(pt, r, barStyle, tp.Fg)
 		}
 	}
 
 	// 9. 拖拽本地文件悬停高亮上传提示框
 	if dragOver {
 		pt.Fill(r, tp.Cursor.Alpha(0.10), 0)
-		pt.Stroke(ui.Rect{X: r.X + 3, Y: r.Y + 3, W: r.W - 6, H: r.H - 6}, tp.Cursor, 6, 2)
+		pt.Border(ui.Rect{X: r.X + 3, Y: r.Y + 3, W: r.W - 6, H: r.H - 6}, tp.Cursor, 2, 6)
 	}
 }
 
@@ -819,11 +1239,11 @@ func (w *terminalWidgetState) cachedRunsForLine(line termemu.SnapshotLine, tp te
 	var urlSpans [][2]int
 	var hlBgs []cachedHighlightBg
 	if hlEnabled {
-		customHL = computeLineCustomHighlights(line.Cells, hlProfile, customRules, tp)
+		customHL = computeLineCustomHighlightsWithSig(line.Cells, hlProfile, hlSig, customRules, tp)
 		if customHL != nil {
 			urlStart := -1
 			bgStart := -1
-			var bgColor ui.Color
+			var bgColor style.Color
 			flushHLBg := func(endCol int) {
 				if bgStart >= 0 && endCol > bgStart {
 					hlBgs = append(hlBgs, cachedHighlightBg{startCol: bgStart, endCol: endCol, color: bgColor})
@@ -857,7 +1277,7 @@ func (w *terminalWidgetState) cachedRunsForLine(line termemu.SnapshotLine, tp te
 		}
 	}
 
-	cellColor := func(idx int, cell termemu.SnapshotCell) ui.Color {
+	cellColor := func(idx int, cell termemu.SnapshotCell) style.Color {
 		fg := resolveTermColor(cell.Fg, tp.Fg, tp)
 		if cell.Reverse {
 			fg = resolveTermColor(cell.Bg, tp.Bg, tp)
@@ -895,10 +1315,12 @@ func (w *terminalWidgetState) cachedRunsForLine(line termemu.SnapshotLine, tp te
 			f.Italic = true
 		}
 
-		// 仅将连续同样式的纯 ASCII 单宽字符合并为一次 Shape；宽字符（中文/Emoji）按精确格位定位防止漂移
+		// 将连续同样式的纯 ASCII 单宽字符（含 0x20 空格）合并为单次 Shape，大幅削减逐词 Shape 次数；
+		// 宽字符/非 ASCII 仍按精确格位定位，且裁剪 run 尾部空白避免无谓排版。
 		if cell.Width == 1 && isPlainASCII(cell.Text) {
 			startCol := col
 			var sb strings.Builder
+			lastNonSpaceLen := 0
 			for col < n {
 				c2 := line.Cells[col]
 				if c2.Width != 1 || !isPlainASCII(c2.Text) {
@@ -909,20 +1331,25 @@ func (w *terminalWidgetState) cachedRunsForLine(line termemu.SnapshotLine, tp te
 				if fg2 != fg || b2 != isBold || c2.Italic != cell.Italic {
 					break
 				}
-				sb.WriteString(c2.Text)
+				sb.WriteByte(c2.Text[0])
+				if c2.Text[0] != ' ' {
+					lastNonSpaceLen = sb.Len()
+				}
 				col++
 			}
-			txt := sb.String()
-			gs := ui.Shape(txt, f)
-			// 强制对齐每一列网格坐标，彻底消除字距累积误差
-			for i := range gs {
-				gs[i].X = float32(gs[i].Cluster) * w.cellW
+			if lastNonSpaceLen > 0 {
+				txt := sb.String()[:lastNonSpaceLen]
+				gs := ui.Shape(txt, f)
+				// 强制对齐每一列网格坐标，彻底消除字距累积误差
+				for i := range gs {
+					gs[i].X = float32(gs[i].Cluster) * w.cellW
+				}
+				runs = append(runs, cachedGlyphRun{
+					glyphs: gs,
+					x:      float32(startCol) * w.cellW,
+					color:  fg,
+				})
 			}
-			runs = append(runs, cachedGlyphRun{
-				glyphs: gs,
-				x:      float32(startCol) * w.cellW,
-				color:  fg,
-			})
 			continue
 		}
 
@@ -967,7 +1394,7 @@ func isPlainASCII(s string) bool {
 		return false
 	}
 	b := s[0]
-	return b >= 0x21 && b <= 0x7e
+	return b >= 0x20 && b <= 0x7e
 }
 
 // copyTerminalTextSilent 静默复制终端选中内容至剪贴板（不弹 Toast 提示，避免高频选中打扰）
@@ -980,17 +1407,36 @@ func (a *Module) copyTerminalTextSilent(value string) {
 	}
 }
 
-func (a *Module) handleTerminalInput(tab *sshTerminalTab, ev ui.InputEvent) bool {
+func (a *Module) handleTerminalPointerHover(tab *sshTerminalTab, x, y float32) {
+	if tab == nil || tab.widget == nil {
+		return
+	}
+	w := tab.widget
+	hover := w.scrollbarDrag || w.overSSHScrollbar(x, y)
+	if hover != w.scrollbarHover {
+		w.scrollbarHover = hover
+		w.repaint()
+	}
+}
+
+func (a *Module) handleTerminalPointer(tab *sshTerminalTab, ev ui.PointerEvent) bool {
 	if tab == nil || tab.widget == nil {
 		return false
 	}
 	w := tab.widget
-	w.blinkBase = ev.Time
+	w.blinkBase = time.Now()
 
 	switch ev.Kind {
-	case ui.InputPointerDown:
+	case ui.PointerPress:
 		a.touchSSHVaultActivity()
+		prevFocused := ""
+		if a.sshWS != nil {
+			prevFocused = a.sshWS.focusedTabID
+		}
 		a.focusSSHTab(tab.ID)
+		if prevFocused != tab.ID && w.handle.Valid() {
+			a.bumpTerm()
+		}
 		if ev.Button == 1 {
 			shift := ev.Mods&ui.Shift != 0
 			if a.sshCfg.RightClickPaste && !shift {
@@ -1015,6 +1461,21 @@ func (a *Module) handleTerminalInput(tab *sshTerminalTab, ev ui.InputEvent) bool
 			return true
 		}
 		if ev.Button == 0 && tab.session != nil {
+			if w.overSSHScrollbar(ev.X, ev.Y) {
+				sb, ok := w.sshScrollbarForRect()
+				if ok {
+					thumbY, thumbH := sb.Thumb()
+					w.scrollbarGrabY = thumbH / 2
+					if ev.Y >= thumbY && ev.Y < thumbY+thumbH {
+						w.scrollbarGrabY = ev.Y - thumbY
+					}
+					w.scrollbarDrag = true
+					w.scrollbarHover = true
+					w.selecting = false
+					w.dragSSHScrollbar(tab.session, ev.Y)
+					return true
+				}
+			}
 			pos := w.hitCell(ev.X, ev.Y, w.lastSnap)
 			// Ctrl+点击：识别 OSC 8 超链接或明文 http(s):// URL 直接在浏览器打开
 			if ev.Mods&ui.Ctrl != 0 {
@@ -1039,6 +1500,15 @@ func (a *Module) handleTerminalInput(tab *sshTerminalTab, ev ui.InputEvent) bool
 				}
 				return true
 			}
+			w.dragPointerX, w.dragPointerY = ev.X, ev.Y
+			w.autoScroll.Reset()
+			if ev.Mods&ui.Shift != 0 && (w.hasSel || w.selAnchor != (termCellPos{})) {
+				w.selecting = true
+				w.rectSel = ev.Mods&ui.Alt != 0
+				w.selHead = pos
+				w.hasSel = pos != w.selAnchor
+				return true
+			}
 			w.selecting = true
 			w.rectSel = ev.Mods&ui.Alt != 0
 			w.hasSel = false
@@ -1048,8 +1518,14 @@ func (a *Module) handleTerminalInput(tab *sshTerminalTab, ev ui.InputEvent) bool
 		}
 		return true
 
-	case ui.InputPointerMove:
+	case ui.PointerMove:
+		w.scrollbarHover = w.scrollbarDrag || w.overSSHScrollbar(ev.X, ev.Y)
+		if w.scrollbarDrag && tab.session != nil {
+			w.dragSSHScrollbar(tab.session, ev.Y)
+			return true
+		}
 		if w.selecting && ev.Button == 0 {
+			w.dragPointerX, w.dragPointerY = ev.X, ev.Y
 			if ev.Mods&ui.Alt != 0 {
 				w.rectSel = true
 			}
@@ -1060,12 +1536,18 @@ func (a *Module) handleTerminalInput(tab *sshTerminalTab, ev ui.InputEvent) bool
 		}
 		return false
 
-	case ui.InputPointerUp:
+	case ui.PointerRelease, ui.PointerCancel:
+		if ev.Button == 0 && w.scrollbarDrag {
+			w.scrollbarDrag = false
+			w.scrollbarHover = w.overSSHScrollbar(ev.X, ev.Y)
+			return true
+		}
 		if ev.Button == 1 && w.suppressRightClickMenu {
 			return true
 		}
 		if w.selecting {
 			w.selecting = false
+			w.stopAutoScroll()
 			if a.sshCfg.CopyOnSelect {
 				if text, ok := w.selectedText(tab.session); ok {
 					a.copyTerminalTextSilent(text)
@@ -1074,94 +1556,139 @@ func (a *Module) handleTerminalInput(tab *sshTerminalTab, ev ui.InputEvent) bool
 			return true
 		}
 		return false
+	}
+	return false
+}
 
-	case ui.InputScroll:
-		a.touchSSHVaultActivity()
-		if ev.Mods&ui.Ctrl != 0 {
-			if ev.DY == 0 {
-				return true
-			}
-			nextSz := w.fontSize
-			if ev.DY < 0 {
-				nextSz = min(float32(24), nextSz+1)
-			} else {
-				nextSz = max(float32(10), nextSz-1)
-			}
-			if nextSz != a.sshCfg.FontSize || nextSz != w.fontSize {
-				a.sshCfg.FontSize = nextSz
-				a.applySSHSettingsToTabs()
-			}
+func (a *Module) handleTerminalScroll(tab *sshTerminalTab, ev ui.ScrollEvent) bool {
+	if tab == nil || tab.widget == nil {
+		return false
+	}
+	w := tab.widget
+	w.blinkBase = time.Now()
+	a.touchSSHVaultActivity()
+	if ev.Mods&ui.Ctrl != 0 {
+		if ev.DY == 0 {
 			return true
 		}
-		if tab.session == nil {
-			return false
-		}
-		lines := int(math.Round(float64(-ev.DY / 24)))
-		if lines == 0 {
-			if ev.DY < 0 {
-				lines = 3
-			} else if ev.DY > 0 {
-				lines = -3
-			}
-		}
-		if w.lastSnap.AltScreen {
-			// 替代屏幕（vim / less / htop）透传滚轮为鼠标事件
-			btn := vt.MouseWheelUp
-			if lines < 0 {
-				btn = vt.MouseWheelDown
-			}
-			pos := w.hitCell(ev.X, ev.Y, w.lastSnap)
-			tab.session.SendMouse(vt.MouseWheel{
-				X:      pos.col,
-				Y:      max(0, pos.line-w.lastSnap.ScrollbackLen),
-				Button: btn,
-			})
-			return true
-		}
-		tab.session.ScrollBy(lines)
-		return true
-
-	case ui.InputCompose:
-		a.touchSSHVaultActivity()
-		w.preeditText = ev.Text
-		w.preeditCaret = ev.Caret
-		return true
-
-	case ui.InputText:
-		a.touchSSHVaultActivity()
-		w.preeditText = ""
-		if ev.Text == "" {
-			return false
-		}
-		w.hasSel = false
-		a.recordMacroTextIfActive(tab, ev.Text)
-		if strings.ContainsAny(ev.Text, "\r\n") {
-			a.pasteTerminalText(tab, ev.Text)
+		nextSz := w.fontSize
+		if ev.DY < 0 {
+			nextSz = min(float32(24), nextSz+1)
 		} else {
-			a.dispatchTerminalText(tab, ev.Text)
+			nextSz = max(float32(10), nextSz-1)
+		}
+		if nextSz != a.sshCfg.FontSize || nextSz != w.fontSize {
+			a.sshCfg.FontSize = nextSz
+			a.applySSHSettingsToTabs()
+			if w.handle.Valid() {
+				a.bumpTerm()
+			}
 		}
 		return true
+	}
+	if tab.session == nil {
+		return false
+	}
+	lines := int(math.Round(float64(-ev.DY / 24)))
+	if lines == 0 {
+		if ev.DY < 0 {
+			lines = 3
+		} else if ev.DY > 0 {
+			lines = -3
+		}
+	}
+	if w.lastSnap.AltScreen {
+		// 替代屏幕（vim / less / htop）透传滚轮为鼠标事件
+		btn := vt.MouseWheelUp
+		if lines < 0 {
+			btn = vt.MouseWheelDown
+		}
+		pos := w.hitCell(ev.X, ev.Y, w.lastSnap)
+		tab.session.SendMouse(vt.MouseWheel{
+			X:      pos.col,
+			Y:      max(0, pos.line-w.lastSnap.ScrollbackLen),
+			Button: btn,
+		})
+		return true
+	}
+	tab.session.ScrollBy(lines)
+	return true
+}
 
-	case ui.InputCommand:
-		a.touchSSHVaultActivity()
-		switch ev.Text {
-		case "copy":
-			if text, ok := w.selectedText(tab.session); ok {
-				a.copyTerminalTextSilent(text)
-				w.hasSel = false
-				return true
-			}
-		case "paste", "pasteAndMatchStyle":
-			a.pasteIntoTerminal(tab)
+func (a *Module) handleTerminalText(tab *sshTerminalTab, text string) bool {
+	if tab == nil || tab.widget == nil {
+		return false
+	}
+	w := tab.widget
+	w.blinkBase = time.Now()
+	a.touchSSHVaultActivity()
+	w.preeditText = ""
+	if text == "" {
+		return false
+	}
+	if !tab.Connected && !tab.Connecting {
+		if strings.EqualFold(strings.TrimSpace(text), "r") {
+			a.ReconnectTab(tab)
+			a.bumpTerm()
 			return true
 		}
 		return false
-
-	case ui.InputKeyDown:
-		a.touchSSHVaultActivity()
-		return a.handleTerminalKeyDown(tab, ev)
 	}
-	return false
+	w.hasSel = false
+	a.recordMacroTextIfActive(tab, text)
+	if strings.ContainsAny(text, "\r\n") {
+		a.pasteTerminalText(tab, text)
+	} else {
+		a.dispatchTerminalText(tab, text)
+	}
+	return true
+}
+
+func (a *Module) handleTerminalKey(tab *sshTerminalTab, ev ui.KeyEvent) bool {
+	if tab == nil || tab.widget == nil {
+		return false
+	}
+	tab.widget.blinkBase = time.Now()
+	a.touchSSHVaultActivity()
+	return a.handleTerminalKeyDown(tab, ev)
+}
+
+func (w *terminalWidgetState) sshScrollbarForRect() (ui.Scrollbar, bool) {
+	if w.scrollbarMode == "hidden" || w.lastSnap.AltScreen || w.lastSnap.ScrollbackLen <= 0 || w.lastW <= 0 || w.lastH <= 0 {
+		return ui.Scrollbar{}, false
+	}
+	return ui.Scrollbar{
+		Box:     ui.Rect{X: 0, Y: 0, W: w.lastW, H: w.lastH},
+		View:    float32(max(1, w.lastSnap.Rows)),
+		Content: float32(w.lastSnap.ScrollbackLen + max(1, w.lastSnap.Rows)),
+		Offset:  float32(w.lastSnap.ScrollbackLen - w.lastSnap.ScrollOffset),
+		Style:   w.scrollbarStyle,
+	}, true
+}
+
+func (w *terminalWidgetState) overSSHScrollbar(x, y float32) bool {
+	if w.scrollbarMode == "hidden" || w.lastSnap.AltScreen || w.lastSnap.ScrollbackLen <= 0 || w.lastW <= 0 || w.lastH <= 0 {
+		return false
+	}
+	tw := w.scrollbarStyle.TrackWidth
+	if tw < 10 {
+		tw = 10
+	}
+	return x >= w.lastW-tw && x <= w.lastW && y >= 0 && y <= w.lastH
+}
+
+func (w *terminalWidgetState) dragSSHScrollbar(sess *termemu.Session, y float32) {
+	if sess == nil {
+		return
+	}
+	sb, ok := w.sshScrollbarForRect()
+	if !ok {
+		return
+	}
+	topOffset := int(math.Round(float64(sb.OffsetAt(y - w.scrollbarGrabY))))
+	scrollOffset := w.lastSnap.ScrollbackLen - topOffset
+	sess.SetScrollOffset(scrollOffset)
+	w.lastSnap = sess.Snapshot()
 }
 
 func (w *terminalWidgetState) selectedText(sess *termemu.Session) (string, bool) {
@@ -1240,6 +1767,40 @@ func (w *terminalWidgetState) selectWordAt(pos termCellPos, snap termemu.FrameSn
 	w.hasSel = true
 }
 
+func (w *terminalWidgetState) selectAll(sess *termemu.Session) {
+	if sess == nil {
+		return
+	}
+	snap := sess.Snapshot()
+	w.lastSnap = snap
+	totalLines := snap.ScrollbackLen + snap.Rows
+	if totalLines <= 0 || snap.Cols <= 0 {
+		return
+	}
+	w.rectSel = false
+	w.selAnchor = termCellPos{line: 0, col: 0}
+	w.selHead = termCellPos{line: totalLines - 1, col: snap.Cols - 1}
+	w.hasSel = true
+}
+
+func (a *Module) copySSHTabAllText(tab *sshTerminalTab) {
+	if tab == nil || tab.session == nil {
+		return
+	}
+	cleaned := termkit.TrimTerminalCopyText(tab.session.ExportTranscript())
+	if cleaned == "" {
+		a.pushToast(i18n.T("t_terminal_copy_all_short"), i18n.T("t_terminal_copy_all_empty"), "info")
+		return
+	}
+	a.copyTerminalTextSilent(cleaned)
+	lines := strings.Count(cleaned, "\n") + 1
+	a.pushToast(
+		i18n.T("t_common_copied"),
+		i18n.Tf("t_terminal_copy_all_toast", i18n.Args{"lines": lines}),
+		"success",
+	)
+}
+
 func (a *Module) pasteIntoTerminal(tab *sshTerminalTab) {
 	if tab == nil || tab.session == nil || a.disableDesktop() {
 		return
@@ -1254,21 +1815,30 @@ func (a *Module) pasteIntoTerminal(tab *sshTerminalTab) {
 	a.pasteTerminalText(tab, txt)
 }
 
-func (a *Module) handleTerminalKeyDown(tab *sshTerminalTab, ev ui.InputEvent) bool {
+func (a *Module) handleTerminalKeyDown(tab *sshTerminalTab, ev ui.KeyEvent) bool {
 	w := tab.widget
 	ctrl := ev.Mods&ui.Ctrl != 0
 	shift := ev.Mods&ui.Shift != 0
 	alt := ev.Mods&ui.Alt != 0
 
-	// 终端常用快捷键：Ctrl+Shift+C 静默复制、Ctrl+Shift+V 粘贴、Ctrl+C 有选区先静默复制
-	if ctrl && shift && ev.Key == ui.KeyC {
+	// 终端常用快捷键：Ctrl+Shift+A 全选，Ctrl+Shift+C / Ctrl+Insert 复制，Ctrl+V / Ctrl+Shift+V / Shift+Insert 粘贴，Ctrl+C 有选区复制无选区发中断
+	if ctrl && shift && ev.Key == ui.KeyA && tab.session != nil {
+		w.selectAll(tab.session)
+		if a.sshCfg.CopyOnSelect {
+			if text, ok := w.selectedText(tab.session); ok {
+				a.copyTerminalTextSilent(text)
+			}
+		}
+		return true
+	}
+	if (ctrl && shift && ev.Key == ui.KeyC) || (ctrl && !shift && !alt && ev.Key == ui.KeyInsert) {
 		if text, ok := w.selectedText(tab.session); ok {
 			a.copyTerminalTextSilent(text)
 			w.hasSel = false
 		}
 		return true
 	}
-	if (ctrl && shift && ev.Key == ui.KeyV) || (shift && ev.Key == ui.KeyInsert) {
+	if (ctrl && shift && ev.Key == ui.KeyV) || (ctrl && !shift && !alt && ev.Key == ui.KeyV) || (shift && ev.Key == ui.KeyInsert) {
 		a.pasteIntoTerminal(tab)
 		return true
 	}
@@ -1279,11 +1849,53 @@ func (a *Module) handleTerminalKeyDown(tab *sshTerminalTab, ev ui.InputEvent) bo
 			return true
 		}
 	}
+	if a.host != nil {
+		if kb, ok := termtheme.MatchCustomKeybinding(ev.Mods, ev.Key, a.host.Config().Terminal.Keybindings); ok {
+			switch strings.ToLower(strings.TrimSpace(kb.Action)) {
+			case termkit.KeyActionInsertNewline:
+				w.hasSel = false
+				a.recordMacroKeyIfActive(tab, ev)
+				a.dispatchTerminalRaw(tab, []byte("\x1b\r"))
+				return true
+			case termkit.KeyActionSendInput:
+				if data := termkit.DecodeSendInput(kb.Input); len(data) > 0 {
+					w.hasSel = false
+					a.recordMacroKeyIfActive(tab, ev)
+					a.dispatchTerminalRaw(tab, data)
+					return true
+				}
+			case termkit.KeyActionSearch:
+				a.sshWS.searchOpen = !a.sshWS.searchOpen
+				if w.handle.Valid() {
+					a.bumpTerm()
+				}
+				return true
+			case termkit.KeyActionCopyAll:
+				if tab.session != nil {
+					w.selectAll(tab.session)
+					if text, ok := w.selectedText(tab.session); ok {
+						a.copyTerminalTextSilent(text)
+						w.hasSel = false
+					}
+					return true
+				}
+			case termkit.KeyActionClearScreen:
+				if tab.session != nil {
+					w.hasSel = false
+					a.dispatchTerminalRaw(tab, []byte{0x0c})
+					return true
+				}
+			}
+		}
+	}
 	if ctrl && !shift && !alt && ev.Key == ui.KeyEqual {
 		nextSz := min(float32(24), w.fontSize+1)
 		w.setFontSize(nextSz)
 		a.sshCfg.FontSize = nextSz
 		a.saveSSHConfigAsync()
+		if w.handle.Valid() {
+			a.bumpTerm()
+		}
 		return true
 	}
 	if ctrl && !shift && !alt && ev.Key == ui.KeyMinus {
@@ -1291,25 +1903,38 @@ func (a *Module) handleTerminalKeyDown(tab *sshTerminalTab, ev ui.InputEvent) bo
 		w.setFontSize(nextSz)
 		a.sshCfg.FontSize = nextSz
 		a.saveSSHConfigAsync()
+		if w.handle.Valid() {
+			a.bumpTerm()
+		}
 		return true
 	}
 	if ctrl && !shift && !alt && ev.Key == ui.Key0 {
-		w.setFontSize(13)
-		a.sshCfg.FontSize = 13
+		w.setFontSize(appcfg.DefaultTerminalFontSize)
+		a.sshCfg.FontSize = appcfg.DefaultTerminalFontSize
 		a.saveSSHConfigAsync()
+		if w.handle.Valid() {
+			a.bumpTerm()
+		}
 		return true
 	}
 	if ctrl && shift && ev.Key == ui.KeyF {
 		a.sshWS.searchOpen = !a.sshWS.searchOpen
+		if w.handle.Valid() {
+			a.bumpTerm()
+		}
 		return true
 	}
 	if ctrl && shift && ev.Key == ui.KeyP {
 		a.openSSHCommandPalette()
+		if w.handle.Valid() {
+			a.bumpModal()
+		}
 		return true
 	}
-	// 断线状态按 Enter 立即一键重连
-	if !tab.Connected && !tab.Connecting && !ctrl && !shift && !alt && ev.Key == ui.KeyEnter {
+	// 断线或未连接状态按 R / Enter 立即一键重连（兼容 MobaXterm / Xshell 习惯）
+	if !tab.Connected && !tab.Connecting && !ctrl && !alt && (ev.Key == ui.KeyEnter || ev.Key == ui.KeyR) {
 		a.ReconnectTab(tab)
+		a.bumpTerm()
 		return true
 	}
 	// Shift+PageUp / PageDown 快速翻看历史
@@ -1385,7 +2010,7 @@ func (a *Module) recordMacroTextIfActive(tab *sshTerminalTab, text string) {
 	a.sshWS.macroRecorder.RecordText(text)
 }
 
-func (a *Module) recordMacroKeyIfActive(tab *sshTerminalTab, ev ui.InputEvent) {
+func (a *Module) recordMacroKeyIfActive(tab *sshTerminalTab, ev ui.KeyEvent) {
 	if a.sshWS == nil || a.sshWS.macroRecorder == nil || !a.sshWS.macroRecorder.IsRecording() {
 		return
 	}
@@ -1401,7 +2026,7 @@ func (a *Module) recordMacroKeyIfActive(tab *sshTerminalTab, ev ui.InputEvent) {
 	}
 }
 
-func macroKeyNameFromInput(ev ui.InputEvent) string {
+func macroKeyNameFromInput(ev ui.KeyEvent) string {
 	ctrl := ev.Mods&ui.Ctrl != 0
 	shift := ev.Mods&ui.Shift != 0
 	alt := ev.Mods&ui.Alt != 0
@@ -1454,7 +2079,7 @@ func macroKeyNameFromInput(ev ui.InputEvent) string {
 	return ""
 }
 
-func mygoKeyToUVKey(ev ui.InputEvent) (uv.KeyPressEvent, bool) {
+func mygoKeyToUVKey(ev ui.KeyEvent) (uv.KeyPressEvent, bool) {
 	var mod uv.KeyMod
 	if ev.Mods&ui.Shift != 0 {
 		mod |= vt.ModShift

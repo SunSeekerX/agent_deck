@@ -8,274 +8,374 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
 	envmgr "agent_deck/internal/modules/env_manager"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
+type envCacheProjBarKey struct {
+	rev       uint64
+	headerRev uint64
+	subTab    int
+	scanning  bool
+	cleaning  bool
+	total     int64
+	locale    string
+}
+
+type envCacheProjSlotKey struct {
+	subTab int
+	envID  string
+	locale string
+}
+
+type envEcoCacheKey struct {
+	rev        uint64
+	scanning   bool
+	cleaningID string
+	total      int64
+	entryCnt   int
+	locale     string
+}
+
+type envProjPinsKey struct {
+	rev        uint64
+	pinErr     string
+	pinFiles   int
+	mismatch   int
+	recentCnt  int
+	pinSelHash uint64
+	locale     string
+}
+
 // 页签 5：各生态全局缓存空间统计清理 + 项目级版本绑定识别与安全生成 + WSL2 全生命周期治理中心
-func (m *Module) renderEnvCacheAndProjectTab(c *ui.Context, p uikit.Palette, curEnv envscan.Environment, rep *envmgr.EnvReport) {
+func (m *Module) renderEnvCacheAndProjectTab(p uikit.Palette, curEnv envscan.Environment, rep *envmgr.EnvReport) {
 	m.EnsureEcoCachesScanned(curEnv)
 	m.syncDefaultPinDraftsFromReport(rep)
 
-	cacheRep, hasCache := m.ws.CacheReports[curEnv.ID]
-	cacheScanning := m.ws.CacheScanning[curEnv.ID]
-
-	ui.Column(c).Grow(1).MinHeight(0).Gap(9).Children(func() {
+	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Gap(9)).Children(func() {
 		// 顶部三子页签切换条
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Shrink(0).Children(func() {
-			cacheLbl := i18n.T("t_env_cache_sub_tab")
-			if hasCache && cacheRep.TotalBytes > 0 {
-				cacheLbl = i18n.Tf("t_env_cache_sub_tab_size", i18n.Args{"size": envmgr.FormatByteSize(cacheRep.TotalBytes)})
+		ui.DynamicOn(func() envCacheProjBarKey {
+			m.bodyRev.Track()
+			m.headerRev.Track()
+			cacheRep := m.ws.CacheReports[curEnv.ID]
+			return envCacheProjBarKey{
+				rev:       m.bodyRev.Peek(),
+				headerRev: m.headerRev.Peek(),
+				subTab:    m.ws.CacheProjectSubTab,
+				scanning:  m.ws.CacheScanning[curEnv.ID],
+				cleaning:  m.ws.CacheBatchCleaning,
+				total:     cacheRep.TotalBytes,
+				locale:    i18n.Active(),
 			}
-			if m.renderEnvSubTabWithLoading(c, p, "ecp-sub-0", uikit.IconArchive, cacheLbl, m.ws.CacheProjectSubTab == 0, cacheScanning) {
-				m.ws.CacheProjectSubTab = 0
-			}
-			if uikit.RenderPillButton(c, p, "ecp-sub-1", uikit.IconFile, i18n.T("t_env_proj_sub_tab"), m.ws.CacheProjectSubTab == 1) {
-				m.ws.CacheProjectSubTab = 1
-			}
-			if uikit.RenderPillButton(c, p, "ecp-sub-2", uikit.IconTerminal, i18n.T("t_sysops_wsl_tab"), m.ws.CacheProjectSubTab == 2) {
-				m.ws.CacheProjectSubTab = 2
-			}
-			ui.Spacer(c)
-			if m.ws.CacheProjectSubTab == 0 {
-				if hasCache && !cacheScanning {
-					safeList := envmgr.FilterSafeCleanableCaches(cacheRep.Entries)
-					var safeBytes int64
-					safeCnt := 0
-					for _, se := range safeList {
-						if se.SizeBytes > 0 {
-							safeCnt++
-							safeBytes += se.SizeBytes
+		}, func(bk envCacheProjBarKey) {
+			cacheRep, hasCache := m.ws.CacheReports[curEnv.ID]
+			cacheScanning := bk.scanning
+			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true), s.NoShrink(true)).Children(func() {
+				cacheLbl := i18n.T("t_env_cache_sub_tab")
+				if hasCache && cacheRep.TotalBytes > 0 {
+					cacheLbl = i18n.Tf("t_env_cache_sub_tab_size", i18n.Args{"size": envmgr.FormatByteSize(cacheRep.TotalBytes)})
+				}
+				m.renderEnvSubTabWithLoading(p, "ecp-sub-0", uikit.IconArchive, cacheLbl, m.ws.CacheProjectSubTab == 0, cacheScanning, func() {
+					m.ws.CacheProjectSubTab = 0
+					m.bodyRev.Bump()
+				})
+				uikit.RenderPillButton(p, "ecp-sub-1", uikit.IconFile, i18n.T("t_env_proj_sub_tab"), m.ws.CacheProjectSubTab == 1, func() {
+					m.ws.CacheProjectSubTab = 1
+					m.bodyRev.Bump()
+				})
+				uikit.RenderPillButton(p, "ecp-sub-2", uikit.IconTerminal, i18n.T("t_sysops_wsl_tab"), m.ws.CacheProjectSubTab == 2, func() {
+					m.ws.CacheProjectSubTab = 2
+					m.bodyRev.Bump()
+				})
+
+				ui.Spacer()
+				if m.ws.CacheProjectSubTab == 0 {
+					if hasCache && !cacheScanning {
+						safeList := envmgr.FilterSafeCleanableCaches(cacheRep.Entries)
+						var safeBytes int64
+						safeCnt := 0
+						for _, se := range safeList {
+							if se.SizeBytes > 0 {
+								safeCnt++
+								safeBytes += se.SizeBytes
+							}
+						}
+						if safeCnt > 0 {
+							clnLbl := i18n.Tf("t_sysops_cache_btn_clean_safe", i18n.Args{
+								"count": safeCnt,
+								"size":  envmgr.FormatByteSize(safeBytes),
+							})
+							if m.ws.CacheBatchCleaning {
+								clnLbl = i18n.T("t_sysops_cache_cleaning_safe")
+							}
+							uikit.RenderPrimaryAction(p, "ecp-cache-clean-safe", uikit.IconTrash, clnLbl, func() {
+								m.RequestCleanAllSafeEcoCaches(curEnv, cacheRep)
+							})
 						}
 					}
-					if safeCnt > 0 {
-						clnLbl := i18n.Tf("t_sysops_cache_btn_clean_safe", i18n.Args{
-							"count": safeCnt,
-							"size":  envmgr.FormatByteSize(safeBytes),
-						})
-						if m.ws.CacheBatchCleaning {
-							clnLbl = i18n.T("t_sysops_cache_cleaning_safe")
-						}
-						if uikit.RenderPrimaryAction(c, p, "ecp-cache-clean-safe", uikit.IconTrash, clnLbl) {
-							m.RequestCleanAllSafeEcoCaches(curEnv, cacheRep)
-						}
+					btnLbl := i18n.T("t_env_cache_btn_rescan")
+					if cacheScanning {
+						btnLbl = i18n.T("t_env_cache_scanning")
 					}
+					m.renderEnvSubTabWithLoading(p, "ecp-cache-rescan", uikit.IconRefresh, btnLbl, cacheScanning, cacheScanning, func() {
+						m.ScanEcoCachesAsync(curEnv, true)
+					})
 				}
-				btnLbl := i18n.T("t_env_cache_btn_rescan")
-				if cacheScanning {
-					btnLbl = i18n.T("t_env_cache_scanning")
-				}
-				if m.renderEnvSubTabWithLoading(c, p, "ecp-cache-rescan", uikit.IconRefresh, btnLbl, cacheScanning, cacheScanning) {
-					m.ScanEcoCachesAsync(curEnv, true)
-				}
-			}
+			})
 		})
 
-		switch m.ws.CacheProjectSubTab {
-		case 0:
-			m.renderEnvEcoCacheSubTab(c, p, curEnv, cacheRep, hasCache, cacheScanning)
-		case 1:
-			m.renderEnvProjectPinsSubTab(c, p, curEnv, rep)
-		default:
-			m.renderEnvWSL2GovernorSubTab(c, p, curEnv)
-		}
+		ui.DynamicOn(func() envCacheProjSlotKey {
+			m.bodyRev.Track()
+			return envCacheProjSlotKey{
+				subTab: m.ws.CacheProjectSubTab,
+				envID:  curEnv.ID,
+				locale: i18n.Active(),
+			}
+		}, func(sk envCacheProjSlotKey) {
+			switch sk.subTab {
+			case 0:
+				m.renderEnvEcoCacheSubTab(p, curEnv)
+			case 1:
+				m.renderEnvProjectPinsSubTab(p, curEnv)
+			default:
+				m.renderEnvWSL2GovernorSubTab(p, curEnv)
+			}
+		})
 	})
 }
 
-func (m *Module) renderEnvEcoCacheSubTab(c *ui.Context, p uikit.Palette, curEnv envscan.Environment, rep envmgr.EcoCacheReport, hasRep bool, scanning bool) {
+func (m *Module) renderEnvEcoCacheSubTab(p uikit.Palette, curEnv envscan.Environment) {
 	isWin := curEnv.Kind == envscan.KindWindows
-	ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-		ui.Column(c).Selectable().Gap(10).Padding(0, 2, 16, 0).Children(func() {
-			// 总占用概览条
-			ui.Row(c).FillWidth().Padding(11, 15).Gap(12).Radius(11).AlignItems(ui.Center).Wrap().
-				Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-				ui.Icon(c, uikit.IconArchive).Size(18, 18).TextColor(p.Accent).Shrink(0)
-				ui.Column(c).Grow(1).MinWidth(220).Gap(2).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-						ui.Text(c, i18n.T("t_env_cache_title")).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text)
-						if scanning {
-							uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.T("t_env_cache_scanning"))
-						} else if hasRep {
-							uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.Tf("t_env_cache_total_badge", i18n.Args{"size": envmgr.FormatByteSize(rep.TotalBytes)}))
-							uikit.RenderBadge(c, p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_env_cache_count_badge", i18n.Args{"count": len(rep.Entries), "ms": rep.ElapsedMs}))
-						}
+	ui.ScrollView().Key("env-cache-scroll").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Column().Selectable().Style(s.Gap(10), s.Padding(0, 2, 16, 0)).Children(func() {
+			ui.DynamicOn(func() envEcoCacheKey {
+				m.bodyRev.Track()
+				rep := m.ws.CacheReports[curEnv.ID]
+				return envEcoCacheKey{
+					rev:        m.bodyRev.Peek(),
+					scanning:   m.ws.CacheScanning[curEnv.ID],
+					cleaningID: m.ws.CacheCleaningID,
+					total:      rep.TotalBytes,
+					entryCnt:   len(rep.Entries),
+					locale:     i18n.Active(),
+				}
+			}, func(ck envEcoCacheKey) {
+				rep, hasRep := m.ws.CacheReports[curEnv.ID]
+				scanning := ck.scanning
+				// 总占用概览条
+				ui.Row().Style(s.Width(s.Fill), s.Padding(11, 15), s.Gap(12), s.Radius(11), s.Align(s.Center), s.Wrap(true), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+					ui.Icon(uikit.IconArchive).Style(uikit.SizeAttr(18, 18), s.TextColor(p.Accent), s.NoShrink(true))
+					ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(2)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+							ui.Text(i18n.T("t_env_cache_title")).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+							if scanning {
+								uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.T("t_env_cache_scanning"))
+							} else if hasRep {
+								uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_env_cache_total_badge", i18n.Args{"size": envmgr.FormatByteSize(rep.TotalBytes)}))
+								uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_env_cache_count_badge", i18n.Args{"count": len(rep.Entries), "ms": rep.ElapsedMs}))
+							}
+						})
+						ui.Text(i18n.T("t_env_cache_desc")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 					})
-					ui.Text(c, i18n.T("t_env_cache_desc")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
 				})
-			})
 
-			if scanning {
-				uikit.RenderBusyLoadingCard(c, p, "ecache-scan-card", i18n.T("t_env_cache_scanning"), i18n.T("t_env_cache_scanning_detail"), "", "", false, 0, "", nil)
-				if !hasRep {
+				if scanning {
+					uikit.RenderBusyLoadingCard(p, "ecache-scan-card", i18n.T("t_env_cache_scanning"), i18n.T("t_env_cache_scanning_detail"), "", "", false, 0, "", nil)
+					if !hasRep {
+						return
+					}
+				}
+				if !hasRep || len(rep.Entries) == 0 {
+					ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Padding(32), s.Gap(8)).Children(func() {
+						ui.Text(i18n.T("t_env_cache_empty")).Style(s.FontSize(p.FS(12.5)), s.TextColor(p.TextMuted))
+					})
 					return
 				}
-			}
-			if !hasRep || len(rep.Entries) == 0 {
-				ui.Column(c).Center().Padding(32).Gap(8).Children(func() {
-					ui.Text(c, i18n.T("t_env_cache_empty")).FontSize(p.FS(12.5)).TextColor(p.TextMuted)
-				})
-				return
-			}
 
-			var maxBytes int64 = 1
-			for _, ent := range rep.Entries {
-				if ent.SizeBytes > maxBytes {
-					maxBytes = ent.SizeBytes
-				}
-			}
-
-			for _, ent := range rep.Entries {
-				e := ent
-				rk := "ecache-" + e.ID
-				cleaning := m.ws.CacheCleaningID == e.ID
-				ui.Column(c.Key(rk)).FillWidth().Padding(10, 13).Gap(7).Radius(10).
-					Background(p.Card).Border(1, p.Border).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-						m.renderEnvToolIcon(c, p, e.ID, e.Name, "", "", "", 22)
-						ui.Text(c, e.Name).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-						uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextSecondary, e.Ecosystem)
-						if e.Caution {
-							uikit.RenderTinyTag(c, p, p.WarningSoft, p.Warning, i18n.T("t_env_cache_caution_tag"))
-						}
-						if e.Truncated {
-							uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextMuted, i18n.T("t_env_cache_estimated_tag"))
-						}
-						ui.Spacer(c)
-						sizeCol := p.Text
-						if e.SizeBytes >= 1024*1024*1024 {
-							sizeCol = p.Warning
-						} else if e.SizeBytes == 0 {
-							sizeCol = p.TextMuted
-						}
-						ui.Text(c, envmgr.FormatByteSize(e.SizeBytes)).Shrink(0).
-							FontSize(p.FS(13)).Font(p.Mono()).FontWeight(p.MonoFW(700)).FontFeatures("tnum").TextColor(sizeCol).Direction(ui.LeftToRight)
-					})
-
-					if e.SizeBytes > 0 {
-						pct := float32(float64(e.SizeBytes) * 100.0 / float64(maxBytes))
-						if pct < 2 {
-							pct = 2
-						}
-						if pct > 100 {
-							pct = 100
-						}
-						barCol := p.Accent
-						if e.SizeBytes >= 10*1024*1024*1024 {
-							barCol = p.Warning
-						}
-						ui.Box(c).FillWidth().Height(4).Radius(99).Background(p.SurfaceSub).Clip().Children(func() {
-							ui.Box(c).WidthPercent(pct).Height(4).Radius(99).Background(barCol)
-						})
+				var maxBytes int64 = 1
+				for _, ent := range rep.Entries {
+					if ent.SizeBytes > maxBytes {
+						maxBytes = ent.SizeBytes
 					}
+				}
 
-					ui.Row(c).AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
-						ui.Column(c).Grow(1).MinWidth(240).Gap(2).Children(func() {
-							ui.Text(c, e.Path).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextSecondary).Direction(ui.LeftToRight).SingleLine()
-							ui.Text(c, "$ "+e.CleanCmd).FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Accent.Alpha(0.85)).Direction(ui.LeftToRight).SingleLine()
+				for _, ent := range rep.Entries {
+					e := ent
+					rk := "ecache-" + e.ID
+					cleaning := m.ws.CacheCleaningID == e.ID
+
+					ui.Column().Key(rk).Style(s.Width(s.Fill), s.Padding(10, 13), s.Gap(7), s.Radius(10), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+							m.renderEnvToolIcon(p, e.ID, e.Name, "", "", "", 22)
+							ui.Text(e.Name).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+							uikit.RenderTinyTag(p, p.SurfaceSub, p.TextSecondary, e.Ecosystem)
+							if e.Caution {
+								uikit.RenderTinyTag(p, p.WarningSoft, p.Warning, i18n.T("t_env_cache_caution_tag"))
+							}
+							if e.Truncated {
+								uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, i18n.T("t_env_cache_estimated_tag"))
+							}
+							ui.Spacer()
+							sizeCol := p.Text
+							if e.SizeBytes >= 1024*1024*1024 {
+								sizeCol = p.Warning
+							} else if e.SizeBytes == 0 {
+								sizeCol = p.TextMuted
+							}
+							ui.Text(envmgr.FormatByteSize(e.SizeBytes)).Style(s.NoShrink(true), s.FontSize(p.FS(13)), s.Font(p.Mono()), s.FontWeight(s.Weight(
+								p.MonoFW(700))), s.FontFeatures("tnum"), s.TextColor(sizeCol)).Direction(ui.LeftToRight)
 						})
 
-						ui.Row(c).Gap(6).Shrink(0).AlignItems(ui.Center).Wrap().Children(func() {
-							if isWin && e.Exists {
-								if uikit.RenderPillButton(c, p, rk+"-open", uikit.IconFolder, i18n.T("t_env_btn_open_folder"), false) {
-									m.openLocalPathInExplorer(e.Path)
-								}
+						if e.SizeBytes > 0 {
+							pct := float32(float64(e.SizeBytes) * 100.0 / float64(maxBytes))
+							if pct < 2 {
+								pct = 2
 							}
-							uikit.RenderCopyPillButton(c, p, rk+"-cp", i18n.T("t_env_btn_copy"), e.Name, e.Path, m.copyToClipboard)
-							if !strings.HasPrefix(e.CleanCmd, "clean ") && e.CleanCmd != "" {
-								if uikit.RenderPillButton(c, p, rk+"-term", uikit.IconTerminal, i18n.T("t_env_cache_btn_term"), false) {
-									m.runInstallCommandInTerminal(e.Name, e.CleanCmd, curEnv, false)
-								}
+							if pct > 100 {
+								pct = 100
 							}
-							if e.CanDirectClean && e.SizeBytes > 0 {
-								btnLbl := i18n.T("t_env_cache_btn_clean")
-								if cleaning {
-									btnLbl = i18n.T("t_env_cache_cleaning")
+							barCol := p.Accent
+							if e.SizeBytes >= 10*1024*1024*1024 {
+								barCol = p.Warning
+							}
+							ui.Box().Style(s.Width(s.Fill), s.Height(4), s.Radius(99), s.Background(p.SurfaceSub), s.Overflow(s.Clip)).Children(func() {
+								ui.Box().Style(s.Width(s.Percent(pct)), s.Height(4), s.Radius(99), s.Background(barCol))
+							})
+						}
+
+						ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
+							ui.Column().Style(s.Grow(1), s.MinWidth(240), s.Gap(2)).Children(func() {
+								ui.Text(e.Path).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
+								ui.Text("$ "+e.CleanCmd).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Accent.Alpha(0.85)), s.SingleLine(true)).Direction(ui.LeftToRight)
+							})
+
+							ui.Row().Style(s.Gap(6), s.NoShrink(true), s.Align(s.Center), s.Wrap(true)).Children(func() {
+								if isWin && e.Exists {
+									uikit.RenderPillButton(p, rk+"-open", uikit.IconFolder, i18n.T("t_env_btn_open_folder"), false, func() {
+										m.openLocalPathInExplorer(e.Path)
+									})
 								}
-								if e.Caution {
-									if uikit.RenderPillButton(c, p, rk+"-cln", uikit.IconTrash, btnLbl, cleaning) {
-										m.RequestCleanEcoCache(curEnv, e)
+								uikit.RenderCopyPillButton(p, rk+"-cp", i18n.T("t_env_btn_copy"), e.Name, e.Path, m.copyToClipboard)
+								if !strings.HasPrefix(e.CleanCmd, "clean ") && e.CleanCmd != "" {
+									uikit.RenderPillButton(p, rk+"-term", uikit.IconTerminal, i18n.T("t_env_cache_btn_term"), false, func() {
+										m.runInstallCommandInTerminal(e.Name, e.CleanCmd, curEnv, false)
+									})
+								}
+								if e.CanDirectClean && e.SizeBytes > 0 {
+									btnLbl := i18n.T("t_env_cache_btn_clean")
+									if cleaning {
+										btnLbl = i18n.T("t_env_cache_cleaning")
 									}
-								} else {
-									if uikit.RenderPrimaryAction(c, p, rk+"-cln", uikit.IconTrash, btnLbl) {
-										m.RequestCleanEcoCache(curEnv, e)
+									if e.Caution {
+										uikit.RenderPillButton(p, rk+"-cln", uikit.IconTrash, btnLbl, cleaning, func() {
+											m.RequestCleanEcoCache(curEnv, e)
+										})
+									} else {
+										uikit.RenderPrimaryAction(p, rk+"-cln", uikit.IconTrash, btnLbl, func() {
+											m.RequestCleanEcoCache(curEnv, e)
+										})
 									}
 								}
-							}
+							})
 						})
 					})
-				})
-			}
+				}
+			})
 		})
 	})
 }
 
-func (m *Module) renderEnvProjectPinsSubTab(c *ui.Context, p uikit.Palette, curEnv envscan.Environment, _ *envmgr.EnvReport) {
+func (m *Module) renderEnvProjectPinsSubTab(p uikit.Palette, curEnv envscan.Environment) {
 	isWin := curEnv.Kind == envscan.KindWindows
-	recentDirs := m.cfg().EnvProjectDirs
+	projKey := func() envProjPinsKey {
+		m.bodyRev.Track()
+		files, mismatch := 0, 0
+		if m.ws.ProjectPin != nil {
+			files = len(m.ws.ProjectPin.Files)
+			mismatch = m.ws.ProjectPin.MismatchCount
+		}
+		return envProjPinsKey{
+			rev:        m.bodyRev.Peek(),
+			pinErr:     m.ws.ProjectPinErr,
+			pinFiles:   files,
+			mismatch:   mismatch,
+			recentCnt:  len(m.cfg().EnvProjectDirs),
+			pinSelHash: envHashBoolMap(m.ws.PinSelected),
+			locale:     i18n.Active(),
+		}
+	}
 
-	ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-		ui.Column(c).Selectable().Gap(11).Padding(0, 2, 16, 0).Children(func() {
-			// 卡片 1：项目目录选择与快捷历史
-			ui.Column(c).Padding(12, 15).Gap(8).Radius(11).
-				Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Icon(c, uikit.IconFolder).Size(15, 15).TextColor(p.Accent).Shrink(0)
-					ui.Text(c, i18n.T("t_env_proj_title")).FontSize(p.FS(13.5)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
+	ui.ScrollView().Key("env-proj-scroll").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Column().Selectable().Style(s.Gap(11), s.Padding(0, 2, 16, 0)).Children(func() {
+			// 卡片 1：项目目录选择与快捷历史（输入框永久挂载在 DynamicOn 外部）
+			ui.Column().Style(s.Padding(12, 15), s.Gap(8), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+					ui.Icon(uikit.IconFolder).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Accent), s.NoShrink(true))
+					ui.Text(i18n.T("t_env_proj_title")).Style(s.FontSize(p.FS(13.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
 				})
-				ui.Text(c, i18n.T("t_env_proj_desc")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
+				ui.Text(i18n.T("t_env_proj_desc")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					box := ui.Row(c).Grow(1).MinWidth(0).Height(32).Padding(0, 10).Radius(8).
-						Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Direction(ui.LeftToRight)
+				projDirSig := uikit.BindString(&m.ws.ProjectDirDraft)
+				ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+					box := ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Height(32), s.Padding(0, 10), s.Radius(8), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Direction(ui.LeftToRight)
 					box.Children(func() {
-						ui.TextInputBase(c.Key("env-proj-dir-input"), &m.ws.ProjectDirDraft).
-							Grow(1).MinWidth(0).FontSize(p.FS(12)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).
-							Placeholder(i18n.T("t_env_proj_dir_placeholder")).Label(i18n.T("t_env_proj_dir_aria"))
+						ui.TextInputBase(projDirSig).
+							Placeholder(i18n.T("t_env_proj_dir_placeholder")).Key("env-proj-dir-input").
+							Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(12)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
+							Label(i18n.T("t_env_proj_dir_aria"))
 					})
-					if uikit.RenderPrimaryAction(c, p, "env-proj-inspect", uikit.IconSearch, i18n.T("t_env_proj_btn_inspect")) {
+					uikit.RenderPrimaryAction(p, "env-proj-inspect", uikit.IconSearch, i18n.T("t_env_proj_btn_inspect"), func() {
 						m.InspectProjectPinsNow(m.ws.ProjectDirDraft)
-					}
-					if isWin && strings.TrimSpace(m.ws.ProjectDirDraft) != "" {
-						if uikit.RenderPillButton(c, p, "env-proj-open", uikit.IconFolder, i18n.T("t_env_btn_open_folder"), false) {
+						m.bodyRev.Bump()
+					})
+					ui.Show(func() bool { return isWin && strings.TrimSpace(projDirSig.Get()) != "" }, func() {
+						uikit.RenderPillButton(p, "env-proj-open", uikit.IconFolder, i18n.T("t_env_btn_open_folder"), false, func() {
 							m.openLocalPathInExplorer(m.ws.ProjectDirDraft)
-						}
-					}
+						})
+					})
 				})
 
-				if m.ws.ProjectPinErr != "" {
-					ui.Text(c, m.ws.ProjectPinErr).FontSize(p.FS(11.5)).TextColor(p.Danger)
-				}
-
-				if len(recentDirs) > 0 {
-					ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-						ui.Text(c, i18n.T("t_env_proj_recent")).FontSize(p.FS(11)).TextColor(p.TextMuted).Shrink(0)
-						for idx, dir := range recentDirs {
-							d := dir
-							active := strings.EqualFold(strings.TrimSpace(m.ws.ProjectDirDraft), d)
-							if uikit.RenderToggleChip(c, p, fmt.Sprintf("projrec-%d", idx), d, active) {
-								m.InspectProjectPinsNow(d)
+				ui.DynamicOn(projKey, func(pk envProjPinsKey) {
+					if pk.pinErr != "" {
+						ui.Text(pk.pinErr).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger))
+					}
+					recentDirs := m.cfg().EnvProjectDirs
+					if len(recentDirs) > 0 {
+						ui.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+							ui.Text(i18n.T("t_env_proj_recent")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted), s.NoShrink(true))
+							for idx, dir := range recentDirs {
+								d := dir
+								active := strings.EqualFold(strings.TrimSpace(m.ws.ProjectDirDraft), d)
+								uikit.RenderToggleChip(p, fmt.Sprintf("projrec-%d", idx), d, active, func() {
+									projDirSig.Set(d)
+									m.InspectProjectPinsNow(d)
+									m.bodyRev.Bump()
+								})
 							}
-						}
-					})
-				}
+						})
+					}
+				})
 			})
 
 			// 卡片 2：已识别的项目版本绑定文件与一键同步本机版本
-			if m.ws.ProjectPin != nil {
+			ui.DynamicOn(projKey, func(_ envProjPinsKey) {
+				if m.ws.ProjectPin == nil {
+					return
+				}
 				insp := m.ws.ProjectPin
-				ui.Column(c).Padding(12, 15).Gap(8).Radius(11).
-					Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-						ui.Icon(c, uikit.IconFile).Size(15, 15).TextColor(p.Cyan).Shrink(0)
-						ui.Text(c, i18n.T("t_env_proj_detected_title")).FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
+				ui.Column().Style(s.Padding(12, 15), s.Gap(8), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+						ui.Icon(uikit.IconFile).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Cyan), s.NoShrink(true))
+						ui.Text(i18n.T("t_env_proj_detected_title")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
 						if insp.MismatchCount == 0 && len(insp.Files) > 0 {
-							uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_env_proj_all_matched"))
+							uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_env_proj_all_matched"))
 						} else if insp.MismatchCount > 0 {
-							uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.Tf("t_env_proj_mismatch_badge", i18n.Args{"count": insp.MismatchCount}))
+							uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.Tf("t_env_proj_mismatch_badge", i18n.Args{"count": insp.MismatchCount}))
 						}
 					})
 
 					if len(insp.Files) == 0 {
-						ui.Text(c, i18n.T("t_env_proj_no_files")).FontSize(p.FS(12)).TextColor(p.TextMuted)
+						ui.Text(i18n.T("t_env_proj_no_files")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextMuted))
 					} else {
 						for idx, pf := range insp.Files {
 							item := pf
@@ -286,58 +386,57 @@ func (m *Module) renderEnvProjectPinsSubTab(c *ui.Context, p uikit.Palette, curE
 								bg = p.WarningSoft.Alpha(0.28)
 								bCol = p.Warning.Alpha(0.35)
 							}
-							ui.Row(c.Key(rk)).FillWidth().Padding(8, 11).Gap(10).Radius(8).
-								Background(bg).Border(1, bCol).AlignItems(ui.Center).Children(func() {
-								m.renderEnvToolIcon(c, p, item.RuntimeID, item.RuntimeName, "", "", "", 22)
-								ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-									ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-										ui.Text(c, item.FileName).FontSize(p.FS(12)).Font(p.Mono()).FontWeight(p.MonoFW(700)).TextColor(p.Text).Direction(ui.LeftToRight)
-										uikit.RenderTinyTag(c, p, p.Card, p.TextSecondary, item.RuntimeName)
+							ui.Row().Key(rk).Style(s.Width(s.Fill), s.Padding(8, 11), s.Gap(10), s.Radius(8), s.Background(bg), s.BorderWidth(1), s.BorderColor(bCol), s.Align(s.Center)).Children(func() {
+								m.renderEnvToolIcon(p, item.RuntimeID, item.RuntimeName, "", "", "", 22)
+								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+										ui.Text(item.FileName).Style(s.FontSize(p.FS(12)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(700))), s.TextColor(p.Text)).Direction(ui.LeftToRight)
+										uikit.RenderTinyTag(p, p.Card, p.TextSecondary, item.RuntimeName)
 										if item.ReadOnly {
-											uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextMuted, i18n.T("t_env_proj_readonly_tag"))
+											uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, i18n.T("t_env_proj_readonly_tag"))
 										}
 										if item.Matched {
-											uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_env_proj_status_match"))
+											uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_env_proj_status_match"))
 										} else {
-											uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.T("t_env_proj_status_mismatch"))
+											uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_env_proj_status_mismatch"))
 										}
 									})
 									curVer := firstNonEmpty(item.CurrentVersion, "-")
-									ui.Text(c, i18n.Tf("t_env_proj_compare_line", i18n.Args{
+									ui.Text(i18n.Tf("t_env_proj_compare_line", i18n.Args{
 										"pin": item.PinnedVersion,
 										"cur": curVer,
-									})).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextSecondary).Direction(ui.LeftToRight)
+									})).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
 								})
-
-								ui.Row(c).Gap(6).Shrink(0).AlignItems(ui.Center).Children(func() {
+								ui.Row().Style(s.Gap(6), s.NoShrink(true), s.Align(s.Center)).Children(func() {
 									if item.CanSwitchLocal && item.LocalTarget != nil {
-										if uikit.RenderPrimaryAction(c, p, rk+"-sw", uikit.IconSwitch, i18n.T("t_env_proj_btn_switch_local")) {
+										uikit.RenderPrimaryAction(p, rk+"-sw", uikit.IconSwitch, i18n.T("t_env_proj_btn_switch_local"), func() {
 											m.SwitchLocalFromProjectPin(item)
-										}
+										})
 									}
 									if isWin {
-										if uikit.RenderPillButton(c, p, rk+"-open", uikit.IconFolder, i18n.T("t_env_btn_open_folder"), false) {
+										uikit.RenderPillButton(p, rk+"-open", uikit.IconFolder, i18n.T("t_env_btn_open_folder"), false, func() {
 											m.openLocalPathInExplorer(item.FilePath)
-										}
+										})
 									}
 								})
 							})
 						}
 					}
 				})
-			}
+			})
 
-			// 卡片 3：一键生成 / 更新项目版本绑定文件
-			ui.Column(c).Padding(12, 15).Gap(9).Radius(11).
-				Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-					ui.Icon(c, uikit.IconSparkle).Size(15, 15).TextColor(p.Accent).Shrink(0)
-					ui.Text(c, i18n.T("t_env_proj_gen_title")).FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-					if uikit.RenderPrimaryAction(c, p, "env-proj-gen-btn", uikit.IconCheck, i18n.T("t_env_proj_btn_generate")) {
+			// 卡片 3：一键生成 / 更新项目版本绑定文件（输入框永久挂载在 DynamicOn 外部）
+			ui.Column().Style(s.Padding(12, 15), s.Gap(9), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+					ui.Icon(uikit.IconSparkle).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Accent), s.NoShrink(true))
+					ui.Text(i18n.T("t_env_proj_gen_title")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
+					uikit.RenderPrimaryAction(p, "env-proj-gen-btn", uikit.IconCheck, i18n.T("t_env_proj_btn_generate"), func() {
 						m.GenerateSelectedProjectPinFiles()
-					}
+						m.bodyRev.Bump()
+					})
 				})
-				ui.Text(c, i18n.T("t_env_proj_gen_desc")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
+
+				ui.Text(i18n.T("t_env_proj_gen_desc")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 
 				fileDefs := []struct{ kind, label string }{
 					{"nvmrc", ".nvmrc (Node)"},
@@ -348,13 +447,16 @@ func (m *Module) renderEnvProjectPinsSubTab(c *ui.Context, p uikit.Palette, curE
 					{"tool_versions", ".tool-versions (asdf)"},
 					{"mise_toml", "mise.toml"},
 				}
-				ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-					for _, fd := range fileDefs {
-						k := fd.kind
-						if uikit.RenderToggleChip(c, p, "pinsel-"+k, fd.label, m.ws.PinSelected[k]) {
-							m.ws.PinSelected[k] = !m.ws.PinSelected[k]
+				ui.DynamicOn(projKey, func(_ envProjPinsKey) {
+					ui.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+						for _, fd := range fileDefs {
+							k := fd.kind
+							uikit.RenderToggleChip(p, "pinsel-"+k, fd.label, m.ws.PinSelected[k], func() {
+								m.ws.PinSelected[k] = !m.ws.PinSelected[k]
+								m.bodyRev.Bump()
+							})
 						}
-					}
+					})
 				})
 
 				rtInputs := []struct{ id, label, ph string }{
@@ -365,20 +467,25 @@ func (m *Module) renderEnvProjectPinsSubTab(c *ui.Context, p uikit.Palette, curE
 					{"rust", "Rust", "stable"},
 					{"dotnet", ".NET SDK", "9.0.304"},
 				}
-				ui.Column(c).Gap(6).Children(func() {
+				ui.Column().Style(s.Gap(6)).Children(func() {
 					for _, ri := range rtInputs {
 						id := ri.id
 						val := m.ws.PinVerDrafts[id]
-						ui.Row(c.Key("pinver-" + id)).AlignItems(ui.Center).Gap(8).Children(func() {
-							ui.Text(c, ri.label).Width(104).Shrink(0).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.TextSecondary)
-							box := ui.Row(c).Grow(1).MinWidth(0).Height(28).Padding(0, 9).Radius(7).
-								Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Direction(ui.LeftToRight)
+						ui.Row().Key("pinver-"+id).Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+							ui.Text(ri.label).Style(s.Width(104), s.NoShrink(true), s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
+							box := ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Height(28), s.Padding(0, 9), s.Radius(7), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Direction(ui.LeftToRight)
 							box.Children(func() {
-								ui.TextInputBase(c.Key("pinver-in-"+id), &val).
-									Grow(1).MinWidth(0).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).
-									Placeholder(ri.ph).Label(ri.label)
+								pinSig := uikit.BindString(&val, func(v string) {
+									if m.ws.PinVerDrafts == nil {
+										m.ws.PinVerDrafts = map[string]string{}
+									}
+									m.ws.PinVerDrafts[id] = v
+								})
+								ui.TextInputBase(pinSig).
+									Placeholder(ri.ph).Key("pinver-in-"+id).
+									Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
+									Label(ri.label)
 							})
-							m.ws.PinVerDrafts[id] = val
 						})
 					}
 				})

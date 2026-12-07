@@ -36,6 +36,9 @@ type RequestLog struct {
 	UpstreamName     string `json:"upstreamName"`
 	RequestModel     string `json:"requestModel"`
 	UpstreamModel    string `json:"upstreamModel"`
+	ResponseModel    string `json:"responseModel,omitempty"`
+	ModelDowngraded  bool   `json:"modelDowngraded,omitempty"`
+	SecretLeakAction string `json:"secretLeakAction,omitempty"`
 	StatusCode       int    `json:"statusCode"`
 	LatencyMs        int64  `json:"latencyMs"`
 	InputTokens      int64  `json:"inputTokens"`

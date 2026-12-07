@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -107,6 +108,12 @@ type UserRuleInput struct {
 	Note     string
 }
 
+type cachedAttrEngine struct {
+	version   uint64
+	localApps *LocalAppIndex
+	engine    *AttributionEngine
+}
+
 // RuleManager 统一管理内置基线、在线缓存与用户自定义三层规则，线程安全且支持热更新
 type RuleManager struct {
 	mu       sync.RWMutex
@@ -116,6 +123,10 @@ type RuleManager struct {
 	online     *RuleBundle
 	onlineMeta OnlineRulesMeta
 	user       RuleBundle
+
+	version     atomic.Uint64
+	engineMu    sync.Mutex
+	engineCache map[string]cachedAttrEngine
 }
 
 // NewRuleManager 初始化规则管理器并加载内置基线以及（若存在）本地在线缓存与用户自定义标注
@@ -127,7 +138,9 @@ func NewRuleManager(rulesDir string) *RuleManager {
 			Version:       "user-local",
 			Apps:          map[string]AppMeta{},
 		},
+		engineCache: make(map[string]cachedAttrEngine, 2),
 	}
+	rm.version.Store(1)
 	var base RuleBundle
 	if err := json.Unmarshal(builtinRulesRaw, &base); err == nil {
 		if base.Apps == nil {
@@ -318,12 +331,21 @@ func (rm *RuleManager) ImportRulesJSON(raw []byte) (string, int, error) {
 	return bundle.Version, len(bundle.Rules), nil
 }
 
+// Version 返回规则库单调递增版本号，用于归属引擎缓存失效判定
+func (rm *RuleManager) Version() uint64 {
+	if rm == nil {
+		return 0
+	}
+	return rm.version.Load()
+}
+
 // ClearOnlineRules 清除本地缓存的在线规则，回退至内置基线 + 用户自定义标注
 func (rm *RuleManager) ClearOnlineRules() error {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	rm.online = nil
 	rm.onlineMeta = OnlineRulesMeta{}
+	rm.version.Add(1)
 	if rm.rulesDir != "" {
 		_ = os.Remove(filepath.Join(rm.rulesDir, "disk_rules_online.json"))
 		_ = os.Remove(filepath.Join(rm.rulesDir, "disk_rules_meta.json"))
@@ -401,6 +423,7 @@ func (rm *RuleManager) AddOrUpdateUserRule(in UserRuleInput) error {
 	if !replaced {
 		rm.user.Rules = append(rm.user.Rules, newRule)
 	}
+	rm.version.Add(1)
 	return rm.persistUserLocked()
 }
 
@@ -422,6 +445,7 @@ func (rm *RuleManager) saveOnlineBundle(b RuleBundle, meta OnlineRulesMeta) erro
 	defer rm.mu.Unlock()
 	rm.online = &b
 	rm.onlineMeta = meta
+	rm.version.Add(1)
 	if rm.rulesDir == "" {
 		return nil
 	}

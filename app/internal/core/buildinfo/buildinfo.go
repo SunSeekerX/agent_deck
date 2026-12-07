@@ -991,7 +991,7 @@ func buildCoreStack(rt RuntimeInfo, st StorageSummary, depVer func(string) strin
 		}
 	}
 
-	mygoVer := firstNonEmpty(depVer("github.com/egoist/mygo"), "v0.11.1")
+	mygoVer := firstNonEmpty(depVer("github.com/egoist/mygo"), "v1.0.0-beta.2")
 	tursoVer := firstNonEmpty(depVer("turso.tech/database/tursogo"), "v0.8.4")
 	duckVer := firstNonEmpty(depVer("github.com/duckdb/duckdb-go/v2"), "v2.20001.0")
 	pebbleVer := firstNonEmpty(depVer("github.com/cockroachdb/pebble/v2"), "v2.1.7")

@@ -1,0 +1,290 @@
+{
+  "storage": {
+    "hot_cache": {
+      "analogy": "İşlem içi Redis katmanı",
+      "desc": "Kilitsiz Otter v2 S3-FIFO nesne önbelleğini, yığın dışında çalışan GC’siz FastCache tamponlarıyla birleştirir. Liste süzme, ajan parmak izi karşılaştırma ve simge çizimini 60/120 fps hızında destekler.",
+      "metric": "Nanosaniyelik erişim · GC duraklaması yok"
+    },
+    "core_tx": {
+      "analogy": "MVCC işlem çekirdeği",
+      "desc": "Turso Rust’ı purego ile yükleyerek tek yazıcının kilit çekişmesini giderir. Oturum üst verilerini, SSH sunucularını, DPAPI ile şifrelenmiş OAuth kasalarını ve yapılandırma denetimlerini birlikte saklar.",
+      "metric": "Eşzamanlı MVCC yazımı · DPAPI şifreleme"
+    },
+    "kv_lsm": {
+      "analogy": "Yüksek kapasiteli kalıcı KV katmanı",
+      "desc": "Yoğun okuma ve yazma yüklerini Zstd sıkıştırmasıyla işler: konuşma ayrıntı önbellekleri, terminal geçmiş sayfaları ve ağ geçidi yakalama tamponları. Yazma hızıyla disk verimliliğini birlikte korur.",
+      "metric": "Gerçek zamanlı Zstd · Yüksek yazma hızı"
+    },
+    "columnar": {
+      "analogy": "Gömülü ClickHouse analitiği",
+      "desc": "Statik bağlı DuckDB 2.0 LTS; ağ geçidi günlüklerini, P50/P95 gecikmelerini, 5 saatlik ve 7 günlük maliyetleri, SSH ölçümlerini ve hız testi geçmişini analiz eder, ZSTD Parquet soğuk arşivlemeyi destekler.",
+      "metric": "Anlık sütun analizi · Parquet arşivi"
+    },
+    "hybrid_search": {
+      "analogy": "Vektör ve trigram karma araması",
+      "desc": "Alibaba Zvec Proxima’nın 128 boyutlu anlamsal vektörlerini yerel C SQLite FTS5 trigram dizinleriyle RRF üzerinden birleştirir. Kesin CJK alt dizi araması ve ajanlar arası konuşmalarda anlamsal erişim sağlar.",
+      "metric": "128 boyutlu anlam · Kesin CJK alt dizileri"
+    }
+  },
+  "agents": {
+    "claude": "Yorumları koruyan yapılandırma yamaları, MCP eşitleme, JSONL oturumları ve yalnız eklemeli yeniden yükleme algılama",
+    "codex": "ChatGPT OAuth, yönetilen arka plan hizmetini yeniden başlatma, rollout konuşmaları ve resmî güncellemeler",
+    "gemini": "Google OAuth ve Code Assist algılama, $rewindTo oynatma ve MCP/GEMINI.md eşitleme",
+    "grokbuild": "xAI OIDC tanıma, resmî güncelleme kanalı denetimi ve akış protokolü dönüştürme",
+    "opencode": "Yorumları koruyan JSONC düzenleme, SQLite V1/V2 konuşma dizini ve sağlayıcı profili değiştirme",
+    "kiro": "IDE ve CLI algılama, Social/IdC kimlik doğrulama, Steering eşitleme ve yeniden yükleme algılama",
+    "cursor": "Üç konuşma biçimini çözümleme, Cursor Rules/MCP eşitleme ve resmî güncelleme API’sini denetleme",
+    "antigravity": "Çoklu kimlik doğrulama yollarını tanıma, brain konuşma araması ve agy CLI dikkat radarı",
+    "claude_desktop": "Grafik PE işlemlerini yalıtma, birleşik MCP yönetimi ve resmî uç noktayı tek tıkla geri yükleme",
+    "copilot": "GitHub OAuth denetimi, npm sürüm takibi ve Windows ile WSL ortamlarını keşfetme",
+    "cline": "VS Code ve türevlerinin eklenti ayarlarını bulur, MCP eşitler ve yeniden yükleme rehberi sunar",
+    "roo": "Eklenti çalışma alanı kuralları, MCP birleştirme ve hızlı sağlayıcı profili değişimi",
+    "hermes": "Yerel SQLite oturumlarını artımlı tarama ve ortamlar arasında kural eşitleme",
+    "pi": "Otomatik yapılandırma keşfi, npm sürüm denetimi ve konuşma dizinleme",
+    "omp": "Yapılandırma ve konuşma yollarını bulur, yerel ağ geçidine tek tıkla bağlanır",
+    "kimi": "Resmî Kimi ön ayarı, yorumları koruyan TOML yaması ve tek tıkla güncelleme",
+    "openclaw": "Ajan yapılandırma yönetimi, sağlayıcı değiştirme ve npm sürüm takibi",
+    "workbuddy": "Masaüstü kurulumunu algılama, hızlı başlatma ve anlık görüntüden geri yükleme",
+    "codebuddy": "CLI algılama, güncelleme denetimi ve görsel yapılandırma düzenleme",
+    "zcode": "Masaüstü uygulamasını bulma, GitHub Releases denetimi ve hızlı başlatma",
+    "mcode": "Yerleşik MiniMax ön ayarı, ağ geçidi bağlantısı ve yapılandırma anlık görüntüleri",
+    "dsh": "DeepSeek ön ayarı, yorumları koruyan .env yaması ve sağlık denetimi",
+    "aider": "Atomik YAML/.env yamaları, PyPI sürüm denetimi ve uv veya pipx üzerinden güncelleme",
+    "goose": "YAML yapılandırma düzenleme, MCP eşitleme ve GitHub Releases güncellemelerini algılama",
+    "vscode_copilot": "Çalışan VS Code pencerelerini zorla kapatmadan eklenti ve MCP keşfi",
+    "continue": "YAML model ayarlarını çözümleme, yerel ağ geçidi bağlantısı ve farklara göre geri alma",
+    "kilocode": "Eklenti yapılandırma yönetimi, aktarıcı değiştirme ve yeniden yükleme doğrulama",
+    "cody": "Eklenti durumunu ve ayarlarını birleşik anlık görüntü korumasıyla otomatik keşfeder",
+    "windsurf": "IDE algılama, MCP/Rules eşitleme ve anında başlatma",
+    "amazon_q": "AWS kimlik doğrulamasını tanıma, eklenti ve CLI ortamlarını birlikte inceleme",
+    "zed": "Yorumları koruyan JSONC yaması, GitHub Releases takibi ve model uç noktası yönetimi"
+  },
+  "protocols": {
+    "anthropic": "Genişletilmiş düşünme, istem önbelleği, araç kullanımı ve kayıpsız Fast-Path geçişi",
+    "openai_responses": "Yerel Codex CLI uyumu: akıl yürütme özetleri, apply_patch araçları ve talimat eşleştirme",
+    "openai_chat": "22 aktarıcı ile yerel Ollama/vLLM’yi bağlar, tool_calls ve usage alanlarını normalleştirir",
+    "gemini": "systemInstruction, düşünme izleri ve çoklu Gemini/Antigravity kimlik doğrulama yollarını destekler",
+    "grok_responses": "Resmî Grok Build CLI ve OIDC uyumuyla akıştaki akıl yürütme ve araç çağrılarını dönüştürür",
+    "kiro": "Social/IdC algılama, çift yönlü Canonical IR bağlantısı ve RawExtras ile özel alanları koruma"
+  },
+  "architecture": {
+    "L0": {
+      "name": "İş mantığı içermeyen temel bileşenler",
+      "rule": "Üst katman bağımlılığı yok · Yalnız teknik temeller",
+      "packages": [
+        "i18n (16 dil, O(1))",
+        "uistore (EventBus / Memo)",
+        "formats (JSONC/TOML/YAML/.env)",
+        "filelock (Restart Manager)",
+        "secret_vault (DPAPI/AES-GCM)",
+        "applog (çökme raporları ve hassas veri temizleme)",
+        "winicon (CGO olmadan simge çıkarma)",
+        "syspower / netproxy / devnet"
+      ]
+    },
+    "L1": {
+      "name": "Platform mikroçekirdeği ve tasarım sistemi",
+      "rule": "Yalnız L0’a bağımlı · Dar hizmet sözleşmeleri ve 17 tema",
+      "packages": [
+        "host (Feature/Port sözleşmeleri)",
+        "uikit (MyGo GPU bileşenleri ve temalar)",
+        "storage (beş depolama katmanı ve geçişler)",
+        "config (alan ayarlarının kaydı ve atomik anlık görüntüler)",
+        "env (Birleşik Windows, WSL ve SSH keşfi)",
+        "updater (tam sayı sürümleri ve SHA256 güncellemeleri)",
+        "diagnostics / telemetry / model"
+      ]
+    },
+    "L2": {
+      "name": "İki eksende değiştirilebilir sürücüler",
+      "rule": "Protokol ve ajan kayıtları · İş sayfası içermez",
+      "packages": [
+        "protocols/ir (Canonical IR + Fast-Path)",
+        "protocols/{anthropic,openai,gemini,grok,kiro}",
+        "agents/{claude,codex,gemini,grok,kiro,cursor,opencode,antigravity}",
+        "agents/declarative (23 ek ajan)",
+        "terminal (ConPTY + Ghostty VT)",
+        "ssh / git (Worktree) / sysnet"
+      ]
+    },
+    "L3": {
+      "name": "Çapraz içe aktarma olmadan 20 işlev modülü",
+      "rule": "Bir klasör ve bir kayıt satırı silinerek işlev kaldırılır; derleme başarılı kalır",
+      "packages": [
+        "agents",
+        "accounts",
+        "sessions",
+        "mcp_sync",
+        "gateway",
+        "quickstart",
+        "terminal",
+        "code_workspace",
+        "chat",
+        "cmd_guide",
+        "cost_ledger",
+        "ssh",
+        "sftp",
+        "env_manager",
+        "network",
+        "disk_lens",
+        "software_manager",
+        "win_tweak",
+        "mcp_server",
+        "settings"
+      ]
+    },
+    "L4": {
+      "name": "İnce çalışma alanı kabuğu (2.500 satırdan az)",
+      "rule": "Yalnız pencere, sistem tepsisi, katmanlar ve komut paleti · İş kuralı yok",
+      "packages": [
+        "Pencere ve sistem tepsisi sunucusu",
+        "Katman sırası",
+        "Ctrl+K komut paleti",
+        "Genel bildirimler"
+      ]
+    }
+  },
+  "cli": {
+    "portable": "Taşınabilir mod: yapılandırma, DB, önbellek ve günlükleri aynı konumdaki .\\data\\ içinde yalıtır",
+    "demo": "Gerçek ajan ayarlarına dokunmadan yalıtılmış koyu temalı demoyu başlatır",
+    "module": "Terminal merkezini açar; agents, gateway, sessions ve disk de desteklenir",
+    "mcp_serve": "Ajanlar arası bellek araması için stdio üzerinden salt okunur yerel MCP sunucusu"
+  },
+  "categories": {
+    "CLI": "CLI",
+    "IDE": "IDE",
+    "Desktop": "Masaüstü uygulaması",
+    "Extension": "Eklenti",
+    "Agent": "Ajan"
+  },
+  "noAgentMatches": "Eşleşen ajan yok. Filtreleri temizlemeyi deneyin.",
+  "eyebrows": {
+    "previews": "YEREL GPU GÖRÜNTÜLERİ · ÇİFT ÇÖZÜNÜRLÜK",
+    "bento": "YETENEK MATRİSİ · 20 BAĞIMSIZ MODÜL",
+    "storage": "BEŞ KATMANLI GÖMÜLÜ VERİ MOTORU",
+    "ecosystem": "31 AI AJANI · WINDOWS + WSL + SSH",
+    "architecture": "MODÜLER MONOLİT · GO AST DENETİMİ",
+    "download": "SÜRÜM V1 · İKİ BİÇİM · SHA256 DOĞRULAMASI"
+  },
+  "accessibility": {
+    "navigation": "Ana gezinme",
+    "language": "Dil",
+    "menu": "Menüyü aç veya kapat",
+    "closeInspector": "Ayrıntıları kapat"
+  },
+  "distribution": {
+    "portable": "Taşınabilir sürüm",
+    "installer": "Yükleyici",
+    "deployment": "Jenkins + Nginx için hazır"
+  },
+  "ui": {
+    "freezeLabel": "Duraklat",
+    "allForms": "Tüm Biçimler",
+    "tierCore": "Tier-1 Çekirdek",
+    "pkgsUnit": "paket",
+    "astGuardBadge": "Go AST Guard ile Doğrulanır",
+    "dagRule": "Tek yönlü bağımlılıklar: L0 kit → L1 core → L2 drivers → L3 modules → L4 shell",
+    "loadingManifest": "En son sürüm bildirimi ve SHA256 doğrulama kodları alınıyor...",
+    "manifestErrorTitle": "Doğrulanmış Sürüm Bildirimi Yüklenemedi",
+    "invalidManifestDesc": "Bildirimde zorunlu alanlar veya geçerli 64 basamaklı onaltılık SHA256 değerleri eksik. Doğrudan indirmeler geçici olarak durduruldu.",
+    "networkErrorDesc": "Sürüm kanalına ulaşılamıyor. Eski bağlantılar yeniden kullanılmaz. Tekrar deneyin veya GitHub Releases’i açın.",
+    "retryLabel": "Tekrar Dene",
+    "openGithubReleases": "GitHub Releases Aç",
+    "hotspots": {
+      "nexus_core": {
+        "label": "Nexus optik çekirdeği",
+        "title": "Yıldız yönlendirme için örgülü çekirdek",
+        "desc": "Altı resmî protokolü Canonical IR üzerinden bağlar, aynı protokolleri Fast-Path ile kayıpsız iletir ve 429/5xx hatalarında otomatik geçişleri DuckDB’ye kaydeder.",
+        "metrics": [
+          "Resmî protokoller",
+          "İletim kaybı",
+          "Otomatik geçiş"
+        ]
+      },
+      "storage_stack": {
+        "label": "Beş yerel veri katmanı",
+        "title": "Beş katmanlı yerel depolama temeli",
+        "desc": "Kaydırıcıyla katmanları ayırın: Otter v2 önbelleği, Turso Rust MVCC, Pebble v2 Zstd KV, DuckDB 2.0 LTS analizi ve RRF ile birleştirilmiş Alibaba Zvec/FTS5 araması.",
+        "metrics": [
+          "NTFS MFT taraması",
+          "WSL tarama hızı",
+          "Şifreli kasa"
+        ]
+      },
+      "agent_orbit": {
+        "label": "Yörüngedeki sekiz ana ajan",
+        "title": "31 AI ajanını birlikte yönetin",
+        "desc": "Claude Code, Codex, Gemini, Grok Build, OpenCode, Kiro, Cursor ve Antigravity sekiz ana sürücüyü oluşturur. Ek 23 sürücü engellemesiz keşif, yorumları koruma ve hedefli yeniden yükleme sunar.",
+        "metrics": [
+          "Desteklenen ajanlar",
+          "Sağlayıcı ön ayarları",
+          "Resmî komutlar"
+        ]
+      },
+      "gpu_display": {
+        "label": "Yüzen yerel GPU ekranı",
+        "title": "60/120 fps yerel GPU çalışma alanı",
+        "desc": "Go ve MyGo, Electron veya WebView2 olmadan görüntüler. Ghostty VT terminalleri, sonsuz tuval, 17 tema ve Arapça RTL dahil 16 dil arasında anlık geçiş içerir.",
+        "metrics": [
+          "WebView2 bağımlılığı",
+          "Yerleşik temalar",
+          "Yeniden başlatmasız diller"
+        ]
+      }
+    },
+    "bento": {
+      "gatewayTag": "Yerel Çoklu Protokol Ağ Geçidi",
+      "fastPathBadge": "Fast-Path: kayıpsız geçiş",
+      "canonicalBadge": "Canonical IR: SSE akış dönüşümü",
+      "gatewayTitle": "6×6 Resmi Protokol Matrisi · Otomatik 429/5xx Yedekleme",
+      "gatewayDesc": "Canonical IR rotasını ve resmî RawExtras alanlarının korunmasını görmek için istemci protokolünü ve hedef sağlayıcıyı seçin.",
+      "inboundLabel": "Gelen İstemci",
+      "targetLabel": "Hedef Sağlayıcı",
+      "patchTag": "Yorum Koruyan Atomik Yazım",
+      "diffBtn": "Farklar",
+      "rawBtn": "JSONC",
+      "patchTitle": "Doğrula → Anlık Görüntü → Atomik Değişim",
+      "patchComment": "// Kullanıcı yorumlarını ve bağımsız hook’ları korur",
+      "patchSnapshotOk": "✓ Anlık görüntü #20261205_1740 · Restart Manager kilit çakışması yok",
+      "neverKillsCli": "Aktif CLI Oturumlarını Asla Kapatmaz",
+      "terminalTag": "Terminal Komuta Kulesi & Sonsuz Tuval",
+      "terminalTitle": "ConPTY + Ghostty VT · 2×2 gözetim ızgarası",
+      "terminalDesc": "Birden fazla WSL ajanını yalıtılmış Git Worktrees içinde, PowerShell hizmet paneli ve akıcı sonsuz tuvalle başlatır.",
+      "terminalChips": [
+        "Alt+G 2×2 ızgara",
+        "Alt+N Dikkat radarı",
+        "Git Worktree yalıtımı",
+        "Ctrl+tıklama ile VS Code"
+      ],
+      "diskTag": "NTFS $MFT ve WSL Disk Analizi",
+      "diskTitle": "Doğrudan QD4 $MFT okuma · GC’siz Arena ağacı",
+      "diskRows": [
+        "Windows C:\\ (3,17 milyon düğüm / 439 GB)",
+        "NTFS birimi (1,85 milyon düğüm / 300 GB)",
+        "WSL Ubuntu (376 bin dosya, yerel yardımcı)"
+      ],
+      "opsTag": "16 Dil RTL · SSH/SFTP · Win İyileştirme",
+      "opsTitle": "Tam Kapsamlı Operasyon & Küresel Yerel UX",
+      "opsDesc": "SSH ağacı, Zmodem ve eşitlemeli çift panelli SFTP, 66 geliştirici aracı, 18 ms yazılım taraması ve RTL dahil 16 dilde anlık geçiş."
+    }
+  },
+  "themes": {
+    "default": "Göz Koruyucu Varsayılan",
+    "liquid_glass": "Sıvı Cam",
+    "macos": "macOS",
+    "azure": "Gök Mavisi",
+    "smartisan": "Smartisan",
+    "neon_hk": "Neon HK",
+    "celadon": "Seladon",
+    "cinnabar": "Zincifre",
+    "jade": "Koyu Yeşim",
+    "indigo": "Çivit",
+    "amber": "Kehribar",
+    "rouge": "Allık",
+    "slate": "Arduvaz Menekşe",
+    "zinc": "Minimal Çinko",
+    "emerald": "Çam Zümrüdü",
+    "classic": "Klasik Mavi",
+    "muted": "Sıcak Morandi"
+  }
+}

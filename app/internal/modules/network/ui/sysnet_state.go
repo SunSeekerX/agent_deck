@@ -10,6 +10,7 @@ import (
 
 	"agent_deck/internal/core/config"
 	"agent_deck/internal/core/host"
+	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/drivers/sysnet"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
@@ -33,10 +34,13 @@ type sysNetUIState struct {
 	PerfLoaded      bool
 	PerfRefreshing  bool
 	LastPerfRefresh time.Time
-	KillBusyPID     int
-	PortsRunner     uistore.LatestRunner
-	PerfRunner      uistore.LatestRunner
-	KillRunner      uistore.LatestRunner
+	KillBusyPID       int
+	PortsBatchKilling bool
+	SelectedPorts     uistore.SelectionSet
+	PortsRunner       uistore.LatestRunner
+	PerfRunner        uistore.LatestRunner
+	KillRunner        uistore.LatestRunner
+	BatchKillRunner   uistore.LatestRunner
 
 	// Tab 3: 可视化 Hosts 方案管理
 	HostsLoaded          bool
@@ -91,11 +95,63 @@ type sysNetUIState struct {
 	TLSErr     string
 	TLSRunner  uistore.LatestRunner
 
-	AdaptersLoaded  bool
-	AdaptersLoading bool
-	Adapters        []sysnet.LocalAdapterInfo
-	AdapterFilter   string // all | up | virtual
-	AdaptersRunner  uistore.LatestRunner
+	AdaptersLoaded      bool
+	AdaptersLoading     bool
+	AdapterToggleBusy   bool
+	Adapters            []sysnet.LocalAdapterInfo
+	AdapterFilter       string // all | up | virtual | disabled
+	SelectedAdapters    uistore.SelectionSet
+	AdaptersRunner      uistore.LatestRunner
+	AdapterToggleRunner uistore.LatestRunner
+
+	// 扩展诊断工具箱（ICMP Ping / Traceroute / Port Check / Wake-on-LAN / CIDR 计算器）
+	PingTarget  string
+	PingCount   int
+	PingRunning bool
+	PingReplies []sysnet.PingReply
+	PingSummary sysnet.PingSummary
+	PingErr     string
+	PingRunner  uistore.LatestRunner
+
+	TraceTarget  string
+	TraceMaxHops int
+	TraceRunning bool
+	TraceHops    []sysnet.TracerouteHop
+	TraceErr     string
+	TraceRunner  uistore.LatestRunner
+
+	PortCheckHost    string
+	PortCheckSpec    string
+	PortCheckRunning bool
+	PortCheckResults []sysnet.PortCheckResult
+	PortCheckErr     string
+	PortCheckRunner  uistore.LatestRunner
+
+	WoLMAC       string
+	WoLBroadcast string
+	WoLPortTxt   string
+	WoLSending   bool
+	WoLStatus    string
+	WoLErr       string
+	WoLRunner    uistore.LatestRunner
+
+	SubnetInput     string
+	SubnetLastInput string
+	SubnetResult    *sysnet.SubnetInfo
+	SubnetErr       string
+
+	// 细粒度子卡片数据修订号（避免单卡片数据或遥测刷新导致无关卡片重建）
+	PortsVer     uint64
+	HostsVer     uint64
+	ProxyVer     uint64
+	DNSVer       uint64
+	TCPingVer    uint64
+	TLSVer       uint64
+	AdaptersVer  uint64
+	PingVer      uint64
+	TraceVer     uint64
+	PortCheckVer uint64
+	WoLVer       uint64
 }
 
 // ensureSysNetUI 惰性初始化并返回模块内部系统网络工具状态
@@ -110,6 +166,15 @@ func (m *Module) ensureSysNetUI() *sysNetUIState {
 			TCPingRounds:      6,
 			TLSTarget:         "api.openai.com:443",
 			AdapterFilter:     "all",
+			PingTarget:        "1.1.1.1",
+			PingCount:         4,
+			TraceTarget:       "1.1.1.1",
+			TraceMaxHops:      20,
+			PortCheckHost:     "127.0.0.1",
+			PortCheckSpec:     "22,80,443,3306,5432,6379,8080",
+			WoLBroadcast:      "255.255.255.255",
+			WoLPortTxt:        "9",
+			SubnetInput:       "192.168.1.10/24",
 		}
 	}
 	if m.sysNetUI.PortFilter == "" {
@@ -120,6 +185,18 @@ func (m *Module) ensureSysNetUI() *sysNetUIState {
 	}
 	if m.sysNetUI.TCPingRounds <= 0 {
 		m.sysNetUI.TCPingRounds = 6
+	}
+	if m.sysNetUI.PingCount <= 0 {
+		m.sysNetUI.PingCount = 4
+	}
+	if m.sysNetUI.TraceMaxHops <= 0 {
+		m.sysNetUI.TraceMaxHops = 20
+	}
+	if m.sysNetUI.WoLBroadcast == "" {
+		m.sysNetUI.WoLBroadcast = "255.255.255.255"
+	}
+	if m.sysNetUI.WoLPortTxt == "" {
+		m.sysNetUI.WoLPortTxt = "9"
 	}
 	return m.sysNetUI
 }
@@ -132,6 +209,7 @@ func (m *Module) cancelSysNetRunners() {
 	st.PortsRunner.Cancel()
 	st.PerfRunner.Cancel()
 	st.KillRunner.Cancel()
+	st.BatchKillRunner.Cancel()
 	st.HostsRunner.Cancel()
 	st.HostsApplyRunner.Cancel()
 	st.ProxyRunner.Cancel()
@@ -140,11 +218,22 @@ func (m *Module) cancelSysNetRunners() {
 	st.TCPingRunner.Cancel()
 	st.TLSRunner.Cancel()
 	st.AdaptersRunner.Cancel()
+	st.AdapterToggleRunner.Cancel()
+	st.PingRunner.Cancel()
+	st.TraceRunner.Cancel()
+	st.PortCheckRunner.Cancel()
+	st.WoLRunner.Cancel()
 	st.PortsScanning = false
+	st.PortsBatchKilling = false
 	st.PerfRefreshing = false
 	st.TCPingRunning = false
 	st.DNSRunning = false
 	st.TLSRunning = false
+	st.AdapterToggleBusy = false
+	st.PingRunning = false
+	st.TraceRunning = false
+	st.PortCheckRunning = false
+	st.WoLSending = false
 }
 
 // --- Tab 2: 端口与开发进程 ---
@@ -161,6 +250,10 @@ func (m *Module) ensureSysNetPortsLoaded(force bool) {
 	if m.isDemo() {
 		if !st.PortsLoaded || force {
 			m.seedDemoSysNetPorts(st)
+			if force {
+				m.sysnetRev.Bump()
+				m.tabRev.Bump()
+			}
 		}
 		return
 	}
@@ -170,6 +263,10 @@ func (m *Module) ensureSysNetPortsLoaded(force bool) {
 	includeWSL := st.PortsIncludeWSL
 	st.PortsScanning = true
 	st.PortsErr = ""
+	m.syncTickNeedFlags()
+	if force {
+		m.sysnetRev.Bump()
+	}
 
 	uistore.RunLatest(
 		&st.PortsRunner,
@@ -211,6 +308,10 @@ func (m *Module) ensureSysNetPortsLoaded(force bool) {
 				cur.PerfLoaded = true
 				cur.LastPerfRefresh = time.Now()
 			}
+			cur.PortsVer++
+			m.syncTickNeedFlags()
+			m.sysnetRev.Bump()
+			m.tabRev.Bump()
 		},
 	)
 }
@@ -224,6 +325,7 @@ func (m *Module) refreshSysNetPerfAsync(now time.Time) {
 	st := m.ensureSysNetUI()
 	st.PerfRefreshing = true
 	st.LastPerfRefresh = now
+	m.syncTickNeedFlags()
 	uistore.RunLatest(
 		&st.PerfRunner,
 		context.Background(),
@@ -242,14 +344,19 @@ func (m *Module) refreshSysNetPerfAsync(now time.Time) {
 				cur.Perf = out.perf
 				cur.PerfLoaded = true
 			}
+			m.syncTickNeedFlags()
+			m.sysnetRev.Bump()
 		},
 	)
 }
 
 func (m *Module) requestKillListeningPort(port sysnet.ListeningPort) {
-	if port.Protected {
+	st := m.ensureSysNetUI()
+	if port.Protected || st.PortsBatchKilling || st.KillBusyPID != 0 {
+		uikit.MarkScopedUpdate()
 		return
 	}
+	uikit.MarkScopedUpdate()
 	procName := firstNonEmpty(port.ProcessName, fmt.Sprintf("PID %d", port.PID))
 	details := fmt.Sprintf("Env: %s\nListen: %s:%d (%s)\nPID: %d\nProcess: %s",
 		port.Env, port.Address, port.Port, strings.ToUpper(port.Protocol), port.PID, procName)
@@ -285,6 +392,9 @@ func (m *Module) killListeningPortAsync(port sysnet.ListeningPort) {
 			next = append(next, item)
 		}
 		st.Ports = next
+		st.PortsVer++
+		m.sysnetRev.Bump()
+		m.tabRev.Bump()
 		m.toast(
 			i18n.T("t_sysnet_ports_kill_toast_ok"),
 			i18n.Tf("t_sysnet_ports_demo_kill_desc", i18n.Args{"name": procName, "pid": port.PID}),
@@ -294,6 +404,8 @@ func (m *Module) killListeningPortAsync(port sysnet.ListeningPort) {
 	}
 
 	st.KillBusyPID = port.PID
+	st.PortsVer++
+	m.sysnetRev.Bump()
 	uistore.RunLatest(
 		&st.KillRunner,
 		context.Background(),
@@ -304,6 +416,8 @@ func (m *Module) killListeningPortAsync(port sysnet.ListeningPort) {
 		func(err error) {
 			cur := m.ensureSysNetUI()
 			cur.KillBusyPID = 0
+			cur.PortsVer++
+			m.sysnetRev.Bump()
 			if err != nil {
 				m.toast(i18n.T("t_sysnet_ports_kill_toast_fail"), i18n.FormatError(err), "error")
 				return
@@ -357,6 +471,7 @@ func (m *Module) seedDemoSysNetPorts(st *sysNetUIState) {
 			{Category: "claude", Name: "Claude", Count: 2, MemoryMB: 310, TopPID: 19204},
 		},
 	}
+	st.PortsVer++
 }
 
 // --- Tab 3: Hosts 方案管理 ---
@@ -374,6 +489,10 @@ func (m *Module) ensureSysNetHostsLoaded(force bool) {
 	if m.isDemo() {
 		if !st.HostsLoaded || force {
 			m.seedDemoSysNetHosts(st)
+			if force {
+				m.sysnetRev.Bump()
+				m.tabRev.Bump()
+			}
 		}
 		return
 	}
@@ -383,6 +502,9 @@ func (m *Module) ensureSysNetHostsLoaded(force bool) {
 	dataDir := m.dataDir()
 	st.HostsLoading = true
 	st.HostsErr = ""
+	if force {
+		m.sysnetRev.Bump()
+	}
 
 	uistore.RunLatest(
 		&st.HostsRunner,
@@ -428,6 +550,9 @@ func (m *Module) ensureSysNetHostsLoaded(force bool) {
 			}
 			cur.syncHostsEditorToSelected(true)
 			cur.recomputeHostsConflicts()
+			cur.HostsVer++
+			m.sysnetRev.Bump()
+			m.tabRev.Bump()
 		},
 	)
 }
@@ -455,6 +580,7 @@ func (st *sysNetUIState) syncHostsEditorBufferBack() {
 		st.HostsProfiles[idx].UpdatedAt = time.Now().UTC()
 		st.HostsDirty = true
 		st.recomputeHostsConflicts()
+		st.HostsVer++
 	}
 }
 
@@ -492,6 +618,8 @@ func (m *Module) selectHostsProfile(id string) {
 	st.syncHostsEditorBufferBack()
 	st.SelectedProfileID = id
 	st.syncHostsEditorToSelected(true)
+	st.HostsVer++
+	m.sysnetRev.Bump()
 }
 
 func (m *Module) toggleHostsProfileEnabled(id string) {
@@ -499,12 +627,16 @@ func (m *Module) toggleHostsProfileEnabled(id string) {
 	st.syncHostsEditorBufferBack()
 	idx := st.findHostsProfileIndex(id)
 	if idx < 0 {
+		uikit.MarkScopedUpdate()
 		return
 	}
 	st.HostsProfiles[idx].Enabled = !st.HostsProfiles[idx].Enabled
 	st.HostsProfiles[idx].UpdatedAt = time.Now().UTC()
 	st.HostsDirty = true
 	st.recomputeHostsConflicts()
+	st.HostsVer++
+	m.sysnetRev.Bump()
+	m.tabRev.Bump()
 	m.saveHostsProfilesAsync(false)
 }
 
@@ -512,6 +644,7 @@ func (m *Module) createNewHostsProfile() {
 	st := m.ensureSysNetUI()
 	name := strings.TrimSpace(st.HostsNewNameDraft)
 	if name == "" {
+		uikit.MarkScopedUpdate()
 		return
 	}
 	st.syncHostsEditorBufferBack()
@@ -530,10 +663,14 @@ func (m *Module) createNewHostsProfile() {
 	st.HostsDirty = true
 	st.syncHostsEditorToSelected(true)
 	st.recomputeHostsConflicts()
+	st.HostsVer++
+	m.sysnetRev.Bump()
+	m.tabRev.Bump()
 	m.saveHostsProfilesAsync(false)
 }
 
 func (m *Module) confirmDeleteHostsProfile(prof sysnet.HostsProfile) {
+	uikit.MarkScopedUpdate()
 	m.confirm(host.ConfirmSpec{
 		Title:        i18n.T("t_sysnet_hosts_delete_title"),
 		Message:      i18n.Tf("t_sysnet_hosts_delete_msg", i18n.Args{"name": prof.Name}),
@@ -557,6 +694,9 @@ func (m *Module) confirmDeleteHostsProfile(prof sysnet.HostsProfile) {
 			st.HostsDirty = true
 			st.syncHostsEditorToSelected(true)
 			st.recomputeHostsConflicts()
+			st.HostsVer++
+			m.sysnetRev.Bump()
+			m.tabRev.Bump()
 			m.saveHostsProfilesAsync(false)
 		},
 	})
@@ -567,6 +707,8 @@ func (m *Module) saveHostsProfilesAsync(notify bool) {
 	st.syncHostsEditorBufferBack()
 	if m.isDemo() {
 		st.HostsDirty = false
+		st.HostsVer++
+		m.sysnetRev.Bump()
 		if notify {
 			m.toast(i18n.T("t_sysnet_hosts_toast_saved"), "", "success")
 		}
@@ -575,6 +717,8 @@ func (m *Module) saveHostsProfilesAsync(notify bool) {
 	dataDir := m.dataDir()
 	profsSnap := append([]sysnet.HostsProfile(nil), st.HostsProfiles...)
 	st.HostsSaving = true
+	st.HostsVer++
+	m.sysnetRev.Bump()
 	go func() {
 		err := sysnet.SaveHostsProfiles(dataDir, sysnet.HostsProfilesStore{
 			Version:  1,
@@ -583,8 +727,10 @@ func (m *Module) saveHostsProfilesAsync(notify bool) {
 		m.updateUI(func() {
 			cur := m.ensureSysNetUI()
 			cur.HostsSaving = false
+			cur.HostsVer++
 			if err != nil {
 				cur.HostsErr = i18n.FormatError(err)
+				m.sysnetRev.Bump()
 				if notify {
 					m.toast(i18n.T("t_sysnet_hosts_toast_save_fail"), i18n.FormatError(err), "error")
 				}
@@ -592,6 +738,7 @@ func (m *Module) saveHostsProfilesAsync(notify bool) {
 			}
 			cur.HostsDirty = false
 			cur.HostsErr = ""
+			m.sysnetRev.Bump()
 			if notify {
 				m.toast(i18n.T("t_sysnet_hosts_toast_saved"), "", "success")
 			}
@@ -611,6 +758,7 @@ func (m *Module) applyHostsToSystemAsync() {
 	st := m.ensureSysNetUI()
 	st.syncHostsEditorBufferBack()
 	if st.HostsApplying {
+		uikit.MarkScopedUpdate()
 		return
 	}
 	if m.isDemo() {
@@ -618,6 +766,8 @@ func (m *Module) applyHostsToSystemAsync() {
 		st.HostsSystemRaw = merged
 		st.HostsDirty = false
 		st.HostsLastAppliedAt = time.Now()
+		st.HostsVer++
+		m.sysnetRev.Bump()
 		m.toast(
 			i18n.T("t_sysnet_hosts_toast_applied"),
 			i18n.Tf("t_sysnet_hosts_toast_demo_applied", i18n.Args{"lines": lines}),
@@ -634,6 +784,8 @@ func (m *Module) applyHostsToSystemAsync() {
 	actionTitle := i18n.T("t_sysnet_hosts_changelog_action")
 	st.HostsApplying = true
 	st.HostsErr = ""
+	st.HostsVer++
+	m.sysnetRev.Bump()
 
 	uistore.RunLatest(
 		&st.HostsApplyRunner,
@@ -680,8 +832,10 @@ func (m *Module) applyHostsToSystemAsync() {
 		func(out sysNetHostsApplyOutcome) {
 			cur := m.ensureSysNetUI()
 			cur.HostsApplying = false
+			cur.HostsVer++
 			if out.err != nil {
 				cur.HostsErr = i18n.FormatError(out.err)
+				m.sysnetRev.Bump()
 				m.toast(i18n.T("t_sysnet_hosts_toast_apply_fail"), i18n.FormatError(out.err), "error")
 				return
 			}
@@ -691,6 +845,8 @@ func (m *Module) applyHostsToSystemAsync() {
 			cur.HostsSystemBase = out.base
 			cur.HostsLastAppliedAt = time.Now()
 			cur.recomputeHostsConflicts()
+			m.sysnetRev.Bump()
+			m.tabRev.Bump()
 			if out.record != nil && m.host != nil {
 				m.host.RecordChange(*out.record)
 			}
@@ -710,13 +866,16 @@ func (m *Module) applyHostsToSystemAsync() {
 func (m *Module) flushSystemDNSAsync() {
 	if m.isDemo() {
 		m.toast(i18n.T("t_sysnet_hosts_toast_dns_flushed"), "", "success")
+		uikit.MarkScopedUpdate()
 		return
 	}
+	uikit.MarkScopedUpdate()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		err := sysnet.FlushDNS(ctx)
 		cancel()
 		m.updateUI(func() {
+			uikit.MarkScopedUpdate()
 			if err != nil {
 				m.toast(i18n.T("t_sysnet_hosts_toast_dns_fail"), i18n.FormatError(err), "error")
 				return
@@ -757,6 +916,7 @@ func (m *Module) seedDemoSysNetHosts(st *sysNetUIState) {
 	st.HostsDirty = false
 	st.syncHostsEditorToSelected(true)
 	st.recomputeHostsConflicts()
+	st.HostsVer++
 }
 
 // --- Tab 4: 系统代理与高级网络工具箱 ---
@@ -776,25 +936,39 @@ func (m *Module) ensureSysNetToolsLoaded(force bool) {
 	if m.isDemo() {
 		if !st.ProxyLoaded || !st.AdaptersLoaded || force {
 			m.seedDemoSysNetTools(st)
+			if force {
+				m.sysnetRev.Bump()
+			}
 		}
 		return
 	}
 	if force || (!st.ProxyLoaded && !st.ProxyLoading) {
-		m.loadSystemProxyAsync()
+		m.loadSystemProxyAsyncInternal(force)
 	}
 	if force || (!st.AdaptersLoaded && !st.AdaptersLoading) {
-		m.loadLocalAdaptersAsync()
+		m.loadLocalAdaptersAsyncInternal(force)
 	}
 }
 
 func (m *Module) loadSystemProxyAsync() {
+	m.loadSystemProxyAsyncInternal(true)
+}
+
+func (m *Module) loadSystemProxyAsyncInternal(bumpSync bool) {
 	st := m.ensureSysNetUI()
 	if m.isDemo() {
 		m.seedDemoSysNetTools(st)
+		if bumpSync {
+			m.sysnetRev.Bump()
+		}
 		return
 	}
 	st.ProxyLoading = true
 	st.ProxyErr = ""
+	if bumpSync {
+		st.ProxyVer++
+		m.sysnetRev.Bump()
+	}
 	uistore.RunLatest(
 		&st.ProxyRunner,
 		context.Background(),
@@ -808,8 +982,10 @@ func (m *Module) loadSystemProxyAsync() {
 			cur.ProxyLoading = false
 			cur.ProxyLoaded = true
 			cur.ProxySupported = out.cfg.Supported
+			cur.ProxyVer++
 			if out.err != nil {
 				cur.ProxyErr = i18n.FormatError(out.err)
+				m.sysnetRev.Bump()
 				return
 			}
 			cur.ProxyErr = ""
@@ -817,6 +993,7 @@ func (m *Module) loadSystemProxyAsync() {
 			cur.ProxyServer = out.cfg.Server
 			cur.ProxyOverride = out.cfg.Override
 			cur.ProxyPAC = out.cfg.AutoConfigURL
+			m.sysnetRev.Bump()
 		},
 	)
 }
@@ -832,10 +1009,14 @@ func (m *Module) applySystemProxyAsync() {
 	}
 	if cfg.Enabled && cfg.Server == "" {
 		st.ProxyErr = i18n.T("t_sysnet_err_proxy_server_empty")
+		st.ProxyVer++
+		m.sysnetRev.Bump()
 		return
 	}
 	st.ProxyErr = ""
 	if m.isDemo() {
+		st.ProxyVer++
+		m.sysnetRev.Bump()
 		if cfg.Enabled {
 			m.toast(i18n.T("t_sysnet_proxy_toast_applied"), cfg.Server, "success")
 		} else {
@@ -844,6 +1025,8 @@ func (m *Module) applySystemProxyAsync() {
 		return
 	}
 	st.ProxySaving = true
+	st.ProxyVer++
+	m.sysnetRev.Bump()
 	uistore.RunLatest(
 		&st.ProxySaveRunner,
 		context.Background(),
@@ -854,12 +1037,15 @@ func (m *Module) applySystemProxyAsync() {
 		func(err error) {
 			cur := m.ensureSysNetUI()
 			cur.ProxySaving = false
+			cur.ProxyVer++
 			if err != nil {
 				cur.ProxyErr = i18n.FormatError(err)
+				m.sysnetRev.Bump()
 				m.toast(i18n.T("t_sysnet_proxy_toast_fail"), i18n.FormatError(err), "error")
 				return
 			}
 			cur.ProxyErr = ""
+			m.sysnetRev.Bump()
 			if cfg.Enabled {
 				m.toast(i18n.T("t_sysnet_proxy_toast_applied"), cfg.Server, "success")
 			} else {
@@ -873,6 +1059,7 @@ func (m *Module) runDNSCompareAsync() {
 	st := m.ensureSysNetUI()
 	domain := strings.TrimSpace(st.DNSDomain)
 	if domain == "" {
+		uikit.MarkScopedUpdate()
 		return
 	}
 	if m.isDemo() {
@@ -885,9 +1072,13 @@ func (m *Module) runDNSCompareAsync() {
 		}
 		sysnet.AnalyzeDNSDivergence(demo)
 		st.DNSResults = demo
+		st.DNSVer++
+		m.sysnetRev.Bump()
 		return
 	}
 	st.DNSRunning = true
+	st.DNSVer++
+	m.sysnetRev.Bump()
 	uistore.RunLatest(
 		&st.DNSRunner,
 		context.Background(),
@@ -899,6 +1090,8 @@ func (m *Module) runDNSCompareAsync() {
 			cur := m.ensureSysNetUI()
 			cur.DNSRunning = false
 			cur.DNSResults = results
+			cur.DNSVer++
+			m.sysnetRev.Bump()
 		},
 	)
 }
@@ -907,6 +1100,7 @@ func (m *Module) startTCPingAsync() {
 	st := m.ensureSysNetUI()
 	target := strings.TrimSpace(st.TCPingTarget)
 	if target == "" {
+		uikit.MarkScopedUpdate()
 		return
 	}
 	rounds := st.TCPingRounds
@@ -924,12 +1118,17 @@ func (m *Module) startTCPingAsync() {
 		st.TCPingSamples = samples
 		st.TCPingSummary = sysnet.SummarizeTCPing(samples)
 		st.TCPingRunning = false
+		st.TCPingVer++
+		m.sysnetRev.Bump()
 		return
 	}
 
 	st.TCPingSamples = nil
 	st.TCPingSummary = sysnet.TCPingSummary{}
 	st.TCPingRunning = true
+	st.TCPingVer++
+	m.syncTickNeedFlags()
+	m.sysnetRev.Bump()
 	ctx, seq := st.TCPingRunner.Begin(context.Background())
 
 	go func() {
@@ -947,10 +1146,13 @@ func (m *Module) startTCPingAsync() {
 			m.updateUI(func() {
 				cur := m.ensureSysNetUI()
 				if !cur.TCPingRunner.IsCurrent(seq) {
+					uikit.MarkScopedUpdate()
 					return
 				}
 				cur.TCPingSamples = snapSamples
 				cur.TCPingSummary = snapSum
+				cur.TCPingVer++
+				m.sysnetRev.Bump()
 			})
 			if i < rounds {
 				select {
@@ -964,6 +1166,11 @@ func (m *Module) startTCPingAsync() {
 			cur := m.ensureSysNetUI()
 			if cur.TCPingRunner.Finish(seq) {
 				cur.TCPingRunning = false
+				cur.TCPingVer++
+				m.syncTickNeedFlags()
+				m.sysnetRev.Bump()
+			} else {
+				uikit.MarkScopedUpdate()
 			}
 		})
 	}()
@@ -973,6 +1180,9 @@ func (m *Module) stopTCPing() {
 	st := m.ensureSysNetUI()
 	st.TCPingRunner.Cancel()
 	st.TCPingRunning = false
+	st.TCPingVer++
+	m.syncTickNeedFlags()
+	m.sysnetRev.Bump()
 }
 
 type sysNetTLSInspectOutcome struct {
@@ -984,6 +1194,7 @@ func (m *Module) inspectTLSCertAsync() {
 	st := m.ensureSysNetUI()
 	target := strings.TrimSpace(st.TLSTarget)
 	if target == "" {
+		uikit.MarkScopedUpdate()
 		return
 	}
 	if m.isDemo() {
@@ -1010,11 +1221,15 @@ func (m *Module) inspectTLSCertAsync() {
 		}
 		st.TLSResult = &res
 		st.TLSErr = ""
+		st.TLSVer++
+		m.sysnetRev.Bump()
 		return
 	}
 
 	st.TLSRunning = true
 	st.TLSErr = ""
+	st.TLSVer++
+	m.sysnetRev.Bump()
 	uistore.RunLatest(
 		&st.TLSRunner,
 		context.Background(),
@@ -1026,25 +1241,39 @@ func (m *Module) inspectTLSCertAsync() {
 		func(out sysNetTLSInspectOutcome) {
 			cur := m.ensureSysNetUI()
 			cur.TLSRunning = false
+			cur.TLSVer++
 			if out.err != nil {
 				cur.TLSErr = i18n.FormatError(out.err)
 				cur.TLSResult = nil
+				m.sysnetRev.Bump()
 				return
 			}
 			cur.TLSErr = ""
 			cp := out.info
 			cur.TLSResult = &cp
+			m.sysnetRev.Bump()
 		},
 	)
 }
 
 func (m *Module) loadLocalAdaptersAsync() {
+	m.loadLocalAdaptersAsyncInternal(true)
+}
+
+func (m *Module) loadLocalAdaptersAsyncInternal(bumpSync bool) {
 	st := m.ensureSysNetUI()
 	if m.isDemo() {
 		m.seedDemoSysNetTools(st)
+		if bumpSync {
+			m.sysnetRev.Bump()
+		}
 		return
 	}
 	st.AdaptersLoading = true
+	if bumpSync {
+		st.AdaptersVer++
+		m.sysnetRev.Bump()
+	}
 	uistore.RunLatest(
 		&st.AdaptersRunner,
 		context.Background(),
@@ -1060,6 +1289,8 @@ func (m *Module) loadLocalAdaptersAsync() {
 			if out.err == nil {
 				cur.Adapters = out.list
 			}
+			cur.AdaptersVer++
+			m.sysnetRev.Bump()
 		},
 	)
 }
@@ -1088,13 +1319,17 @@ func (m *Module) seedDemoSysNetTools(st *sysNetUIState) {
 	st.AdaptersLoaded = true
 	st.AdaptersLoading = false
 	st.Adapters = []sysnet.LocalAdapterInfo{
-		{Index: 1, Name: "Ethernet", Kind: sysnet.AdapterPhysical, KindTag: "Ethernet", MAC: "A8:A1:59:2C:10:8F", MTU: 1500, Up: true, Running: true, IPv4Addrs: []string{"192.168.1.108/24"}, IPv6Addrs: []string{"fe80::21a9:10ff:fe88:12c/64"}},
-		{Index: 2, Name: "Mihomo", Kind: sysnet.AdapterProxyTUN, KindTag: "Clash / Mihomo TUN", MTU: 9000, Up: true, Running: true, IPv4Addrs: []string{"198.18.0.1/30"}},
-		{Index: 3, Name: "Tailscale", Kind: sysnet.AdapterVPN, KindTag: "Tailscale", MTU: 1280, Up: true, Running: true, IPv4Addrs: []string{"100.88.42.19/32"}},
-		{Index: 4, Name: "vEthernet (WSL (Hyper-V firewall))", Kind: sysnet.AdapterWSLHyperV, KindTag: "WSL2 / Hyper-V", MAC: "00:15:5D:32:7A:01", MTU: 1500, Up: true, Running: true, IPv4Addrs: []string{"172.24.160.1/20"}},
-		{Index: 5, Name: "docker0", Kind: sysnet.AdapterDocker, KindTag: "Docker", MAC: "02:42:AC:11:00:01", MTU: 1500, Up: true, Running: true, IPv4Addrs: []string{"172.17.0.1/16"}},
-		{Index: 6, Name: "Loopback Pseudo-Interface 1", Kind: sysnet.AdapterLoopback, KindTag: "Loopback", MTU: 65536, Up: true, Running: true, IPv4Addrs: []string{"127.0.0.1/8"}, IPv6Addrs: []string{"::1/128"}},
+		{Index: 1, Name: "Ethernet", InterfaceDesc: "Intel(R) Ethernet Controller I225-V", Kind: sysnet.AdapterPhysical, KindTag: "Ethernet", MAC: "A8:A1:59:2C:10:8F", MTU: 1500, Up: true, Running: true, CanToggle: true, IPv4Addrs: []string{"192.168.1.108/24"}, IPv6Addrs: []string{"fe80::21a9:10ff:fe88:12c/64"}},
+		{Index: 2, Name: "Wi-Fi", InterfaceDesc: "Intel(R) Wi-Fi 6E AX211 160MHz", Kind: sysnet.AdapterPhysical, KindTag: "Wi-Fi", MAC: "D4:3B:04:91:22:7C", MTU: 1500, Up: false, Running: false, AdminDisabled: true, CanToggle: true},
+		{Index: 3, Name: "Mihomo", InterfaceDesc: "Wintun Userspace Tunnel", Kind: sysnet.AdapterProxyTUN, KindTag: "Clash / Mihomo TUN", MTU: 9000, Up: true, Running: true, CanToggle: true, IPv4Addrs: []string{"198.18.0.1/30"}},
+		{Index: 4, Name: "Tailscale", InterfaceDesc: "Tailscale Tunnel", Kind: sysnet.AdapterVPN, KindTag: "Tailscale", MTU: 1280, Up: true, Running: true, CanToggle: true, IPv4Addrs: []string{"100.88.42.19/32"}},
+		{Index: 5, Name: "vEthernet (WSL (Hyper-V firewall))", InterfaceDesc: "Hyper-V Virtual Ethernet Adapter", Kind: sysnet.AdapterWSLHyperV, KindTag: "WSL2 / Hyper-V", MAC: "00:15:5D:32:7A:01", MTU: 1500, Up: true, Running: true, CanToggle: true, IPv4Addrs: []string{"172.24.160.1/20"}},
+		{Index: 6, Name: "docker0", Kind: sysnet.AdapterDocker, KindTag: "Docker", MAC: "02:42:AC:11:00:01", MTU: 1500, Up: true, Running: true, CanToggle: true, IPv4Addrs: []string{"172.17.0.1/16"}},
+		{Index: 7, Name: "Loopback Pseudo-Interface 1", Kind: sysnet.AdapterLoopback, KindTag: "Loopback", MTU: 65536, Up: true, Running: true, CanToggle: false, IPv4Addrs: []string{"127.0.0.1/8"}, IPv6Addrs: []string{"::1/128"}},
 	}
+	st.ProxyVer++
+	st.DNSVer++
+	st.AdaptersVer++
 }
 
 func formatMemoryMB(mb float64) string {

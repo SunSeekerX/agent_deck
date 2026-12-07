@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf16"
 
 	"agent_deck/internal/core/config"
@@ -393,38 +392,10 @@ func SaveWSLConfig(path string, cfg WSLConfig, snapDir string, maxKeep int) (app
 	return snapMeta, nil
 }
 
-// ListWSLDistroRuntime 探测本机各 WSL 发行版运行状态（Running/Stopped）、版本、安装路径与 ext4.vhdx 物理体积
+// ListWSLDistroRuntime 探测本机各 WSL 发行版运行状态（Running/Stopped）、版本、安装路径与 ext4.vhdx 物理体积。
+// 优先直读 HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss 注册表，且仅在检测到活跃 WSL VM/主机进程时才查询运行态，绝不唤醒休眠 VM。
 func ListWSLDistroRuntime(ctx context.Context) ([]WSLDistroRuntime, error) {
-	if runtime.GOOS != "windows" {
-		return nil, nil
-	}
-	out, err := runCmdHiddenCross(ctx, 6*time.Second, "wsl.exe", "-l", "-v")
-	if err != nil && strings.TrimSpace(out) == "" {
-		return nil, err
-	}
-	distros := ParseWSLListVerbose([]byte(out))
-	if len(distros) == 0 {
-		return nil, nil
-	}
-
-	regOut, regErr := runCmdHiddenCross(ctx, 5*time.Second, "reg.exe", "query", `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss`, "/s")
-	if regErr == nil && strings.TrimSpace(regOut) != "" {
-		basePaths := ParseLxssBasePaths(regOut)
-		for i := range distros {
-			bp := basePaths[strings.ToLower(distros[i].Name)]
-			if bp == "" {
-				continue
-			}
-			distros[i].BasePath = bp
-			vhdx := filepath.Join(bp, "ext4.vhdx")
-			if info, serr := os.Stat(vhdx); serr == nil && !info.IsDir() {
-				distros[i].VHDXPath = vhdx
-				distros[i].VHDXSizeBytes = info.Size()
-				distros[i].VHDXExists = true
-			}
-		}
-	}
-	return distros, nil
+	return listWSLDistroRuntimeOS(ctx)
 }
 
 // ParseWSLListVerbose 解析 `wsl.exe -l -v` 的原始字节输出（自动兼容 UTF-16LE / UTF-8）

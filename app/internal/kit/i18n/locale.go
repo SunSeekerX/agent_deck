@@ -37,17 +37,17 @@ var SupportedLocales = []LocaleInfo{
 }
 
 var (
-	supportedTags   []string
-	localeInfoByTag map[string]LocaleInfo
+	supportedTags, localeInfoByTag = buildLocaleIndex()
 )
 
-func init() {
-	supportedTags = make([]string, len(SupportedLocales))
-	localeInfoByTag = make(map[string]LocaleInfo, len(SupportedLocales))
+func buildLocaleIndex() ([]string, map[string]LocaleInfo) {
+	tags := make([]string, len(SupportedLocales))
+	byTag := make(map[string]LocaleInfo, len(SupportedLocales))
 	for i, info := range SupportedLocales {
-		supportedTags[i] = info.Tag
-		localeInfoByTag[info.Tag] = info
+		tags[i] = info.Tag
+		byTag[info.Tag] = info
 	}
+	return tags, byTag
 }
 
 // SupportedTags 返回传给 mygo.App.SetLanguages 的全部 BCP 47 语言标签（英文置顶作为未支持系统语言的兜底，与 ResolveLocale 保持一致）
@@ -70,6 +70,9 @@ func IsAutoLocale(raw string) bool {
 
 // InfoFor 返回指定语言的元数据，未知时回退 en
 func InfoFor(tag string) LocaleInfo {
+	if info, ok := localeInfoByTag[tag]; ok {
+		return info
+	}
 	norm := NormalizeLocale(tag)
 	if info, ok := localeInfoByTag[norm]; ok {
 		return info
@@ -80,6 +83,9 @@ func InfoFor(tag string) LocaleInfo {
 // NormalizeLocale 将任意大小写、下划线或区域变体规范化为本应用支持的 16 个标准 BCP 47 标签之一；
 // 传入 "" 或 "auto" 时返回 ""（表示跟随系统）。
 func NormalizeLocale(raw string) string {
+	if _, ok := localeInfoByTag[raw]; ok {
+		return raw
+	}
 	s := strings.TrimSpace(raw)
 	if s == "" || strings.EqualFold(s, "auto") || strings.EqualFold(s, "system") {
 		return ""

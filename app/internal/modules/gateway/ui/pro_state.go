@@ -13,6 +13,7 @@ import (
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/modules/gateway"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -33,6 +34,86 @@ var (
 	awsRegionPattern = regexp.MustCompile("^[a-z]{2}(-[a-z]+)+-[0-9]+$")
 )
 
+// cachedOAuthCred pairs an extracted OAuth pool credential with its account expiry timestamp
+// so fresh-before-stale ordering is preserved dynamically at request time without touching SQLite or DPAPI.
+type cachedOAuthCred struct {
+	cred      gateway.OAuthPoolCredential
+	expiresAt time.Time
+}
+
+func buildOAuthPoolCacheMap(accounts []registry.SavedOAuthAccount) map[string][]cachedOAuthCred {
+	byAgent := make(map[string][]cachedOAuthCred, len(oauthPoolSupportedAgents))
+	for _, acc := range accounts {
+		agentKey := normalizeOAuthPoolAgentKey(acc.AgentID)
+		if agentKey == "" {
+			continue
+		}
+		creds := savedAccountToOAuthPoolCredentials(acc)
+		if len(creds) == 0 {
+			continue
+		}
+		for _, cr := range creds {
+			byAgent[agentKey] = append(byAgent[agentKey], cachedOAuthCred{
+				cred:      cr,
+				expiresAt: acc.ExpiresAt,
+			})
+		}
+	}
+	return byAgent
+}
+
+func lookupCachedOAuthPoolCreds(cache *map[string][]cachedOAuthCred, targetAgentID string, now time.Time) []gateway.OAuthPoolCredential {
+	if cache == nil || len(*cache) == 0 {
+		return nil
+	}
+	want := normalizeOAuthPoolAgentKey(targetAgentID)
+	if want == "" {
+		return nil
+	}
+	entries := (*cache)[want]
+	if len(entries) == 0 {
+		return nil
+	}
+	fresh := make([]gateway.OAuthPoolCredential, 0, len(entries))
+	var stale []gateway.OAuthPoolCredential
+	for _, entry := range entries {
+		if !entry.expiresAt.IsZero() && now.After(entry.expiresAt) {
+			stale = append(stale, entry.cred)
+		} else {
+			fresh = append(fresh, entry.cred)
+		}
+	}
+	if len(stale) == 0 {
+		return fresh
+	}
+	if len(fresh) == 0 {
+		return stale
+	}
+	return append(fresh, stale...)
+}
+
+// refreshOAuthPoolCache synchronously reloads saved OAuth accounts and swaps the lock-free snapshot cache.
+// Plaintext tokens stay strictly in-memory and are never logged or written back to disk.
+func (m *Module) refreshOAuthPoolCache() *map[string][]cachedOAuthCred {
+	var accounts []registry.SavedOAuthAccount
+	if m.isDemo() {
+		accounts = m.savedAccounts()
+	} else {
+		if dataDir := m.dataDir(); dataDir != "" {
+			if list, err := registry.ListSavedAccounts(dataDir); err == nil && len(list) > 0 {
+				accounts = list
+			}
+		}
+		if len(accounts) == 0 {
+			accounts = m.savedAccounts()
+		}
+	}
+	snap := buildOAuthPoolCacheMap(accounts)
+	m.oauthPoolCache.Store(&snap)
+	m.oauthPoolCacheRev.Add(1)
+	return &snap
+}
+
 // ensureGatewayOAuthPoolWired 惰性为本地网关挂载显式 OAuth 账号池提供器（严格仅在配置显式启用时触发）。
 func (m *Module) ensureGatewayOAuthPoolWired() {
 	if m.oauthPoolWired || m.gw == nil {
@@ -42,29 +123,14 @@ func (m *Module) ensureGatewayOAuthPoolWired() {
 	m.syncGatewayOAuthPoolProvider()
 }
 
-// syncGatewayOAuthPoolProvider 向本地网关注册并发安全的 OAuth 账号池凭证提取回调。
+// syncGatewayOAuthPoolProvider 立即刷新内存 OAuth 凭据快照缓存并向本地网关注册无锁读取回调。
 func (m *Module) syncGatewayOAuthPoolProvider() {
+	m.refreshOAuthPoolCache()
 	if m.gw == nil {
 		return
 	}
-	if m.isDemo() {
-		snap := m.savedAccounts()
-		m.gw.SetOAuthPoolProvider(func(agentID string) []gateway.OAuthPoolCredential {
-			return extractOAuthPoolCredsFromAccounts(snap, agentID)
-		})
-		return
-	}
-	dataDir := m.dataDir()
 	m.gw.SetOAuthPoolProvider(func(agentID string) []gateway.OAuthPoolCredential {
-		if dataDir != "" {
-			if accounts, err := registry.ListSavedAccounts(dataDir); err == nil && len(accounts) > 0 {
-				return extractOAuthPoolCredsFromAccounts(accounts, agentID)
-			}
-		}
-		if fallback := m.savedAccounts(); len(fallback) > 0 {
-			return extractOAuthPoolCredsFromAccounts(fallback, agentID)
-		}
-		return nil
+		return lookupCachedOAuthPoolCreds(m.oauthPoolCache.Load(), agentID, time.Now().UTC())
 	})
 }
 
@@ -414,105 +480,154 @@ func savedAccountToOAuthPoolCredentials(acc registry.SavedOAuthAccount) []gatewa
 	return nil
 }
 
+type gwRoutesCardKey struct {
+	rev           uint64
+	upstreamCnt   int
+	routeCnt      int
+	selectedDraft string
+	locale        string
+}
+
+type gwLogBodiesKey struct {
+	rev        uint64
+	logBodies  bool
+	captureCnt int
+	expandedID string
+	locale     string
+}
+
 // renderGatewayModelRoutesCard 渲染全局精确模型路由（ModelRoutes: request_model -> upstream_id）配置卡。
-func (m *Module) renderGatewayModelRoutesCard(c *ui.Context, p uikit.Palette) {
-	cfg := m.cfg()
-	upstreams := cfg.Gateway.Upstreams
-	upNameByID := make(map[string]string, len(upstreams))
-	for _, u := range upstreams {
-		upNameByID[u.ID] = firstNonEmpty(u.Name, u.ID)
-	}
-	if m.routeUpstreamDraft == "" && len(upstreams) > 0 {
-		m.routeUpstreamDraft = upstreams[0].ID
+func (m *Module) renderGatewayModelRoutesCard(p uikit.Palette) {
+	routesKey := func() gwRoutesCardKey {
+		m.listRev.Track()
+		m.statusRev.Track()
+		cfg := m.cfg()
+		return gwRoutesCardKey{
+			rev:           m.listRev.Peek(),
+			upstreamCnt:   len(cfg.Gateway.Upstreams),
+			routeCnt:      len(cfg.Gateway.ModelRoutes),
+			selectedDraft: m.routeUpstreamDraft,
+			locale:        i18n.Active(),
+		}
 	}
 
-	keys := make([]string, 0, len(cfg.Gateway.ModelRoutes))
-	for k := range cfg.Gateway.ModelRoutes {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	card := ui.Column(c.Key("gw-pro-model-routes")).Selectable().FillWidth().Padding(11, 14).Gap(8)
+	card := ui.Column().Key("gw-pro-model-routes").Selectable().Style(style.Width(style.Fill), style.Padding(11, 14), style.Gap(8))
 	uikit.StyleCard(card, p, false, false).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-			ui.Icon(c, uikit.IconLayers).Size(14, 14).TextColor(p.Accent).Shrink(0)
-			ui.Text(c, i18n.T("t_gateway_pro_routes_title")).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-			uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, fmt.Sprintf("%d", len(keys)))
-			ui.Text(c, i18n.T("t_gateway_pro_routes_desc")).FontSize(p.FS(11)).TextColor(p.TextMuted)
-		})
-
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-			ui.Box(c).Width(220).Direction(ui.LeftToRight).Children(func() {
-				uikit.RenderStyledInput(c, p, "gw-route-model-in", &m.routeModelDraft,
-					i18n.T("t_gateway_pro_routes_model_ph"), i18n.T("t_gateway_pro_routes_model_aria"), false)
+		ui.DynamicOn(routesKey, func(rk gwRoutesCardKey) {
+			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+				ui.Icon(uikit.IconLayers).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Accent), style.NoShrink(true))
+				ui.Text(i18n.T("t_gateway_pro_routes_title")).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+				uikit.RenderBadge(p, p.AccentSoft, p.Accent, fmt.Sprintf("%d", rk.routeCnt))
+				ui.Text(i18n.T("t_gateway_pro_routes_desc")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted))
 			})
-			ui.Text(c, "->").FontSize(p.FS(12)).Font(p.Mono()).TextColor(p.TextMuted).Shrink(0)
-			if len(upstreams) == 0 {
-				ui.Text(c, i18n.T("t_gateway_pro_routes_no_upstreams")).FontSize(p.FS(11)).TextColor(p.TextMuted)
-			} else {
-				ui.Row(c).Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
-					for _, u := range upstreams {
-						uID := u.ID
-						uLabel := firstNonEmpty(u.Name, u.ID)
-						if uikit.RenderToggleChip(c, p, "gw-rt-up-"+uID, uLabel, m.routeUpstreamDraft == uID) {
-							m.routeUpstreamDraft = uID
-						}
-					}
-				})
-				if uikit.RenderPrimaryAction(c, p, "gw-rt-add", uikit.IconPlus, i18n.T("t_gateway_pro_btn_add_route")) {
-					reqModel := strings.TrimSpace(m.routeModelDraft)
-					targetUp := strings.TrimSpace(m.routeUpstreamDraft)
-					if reqModel == "" || targetUp == "" {
-						m.toast(i18n.T("t_gateway_pro_routes_missing_fields"), "", "warning")
-					} else {
-						m.updateConfig(func(cf *appcfg.Config) {
-							if cf.Gateway.ModelRoutes == nil {
-								cf.Gateway.ModelRoutes = make(map[string]string)
-							}
-							cf.Gateway.ModelRoutes[reqModel] = targetUp
-						})
-						m.routeModelDraft = ""
-						m.Reload()
-						m.saveConfigAsync()
-						m.toast(i18n.T("t_gateway_pro_routes_saved"), reqModel+" -> "+firstNonEmpty(upNameByID[targetUp], targetUp), "success")
-					}
-				}
-			}
 		})
 
-		if len(keys) == 0 {
-			ui.Text(c, i18n.T("t_gateway_pro_routes_empty")).FontSize(p.FS(11)).TextColor(p.TextMuted)
-		} else {
-			ui.Column(c).FillWidth().Gap(5).Children(func() {
-				for _, rk := range keys {
-					kCopy := rk
-					targetID := cfg.Gateway.ModelRoutes[kCopy]
-					targetLabel := firstNonEmpty(upNameByID[targetID], targetID)
-					ui.Row(c.Key("gw-rt-row-"+kCopy)).FillWidth().Padding(6, 10).Gap(8).Radius(7).
-						Background(p.SurfaceSub).AlignItems(ui.Center).Wrap().Children(func() {
-						ui.Text(c, kCopy).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoFW(600)).
-							TextColor(p.Text).Direction(ui.LeftToRight)
-						ui.Text(c, "->").FontSize(p.FS(11)).Font(p.Mono()).TextColor(p.TextMuted)
-						uikit.RenderBadge(c, p, p.CyanSoft, p.Cyan, targetLabel)
-						ui.Text(c, targetID).FontSize(p.FS(10)).Font(p.Mono()).TextColor(p.TextMuted).Direction(ui.LeftToRight)
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "gw-rt-del-"+kCopy, uikit.IconTrash, i18n.T("t_gateway_pro_btn_delete"), false) {
-							m.updateConfig(func(cf *appcfg.Config) {
-								delete(cf.Gateway.ModelRoutes, kCopy)
+		ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center), style.Wrap(true)).Children(func() {
+			// 模型名称输入框独立于芯片刷新，仅在提交清空草稿时重置
+			ui.DynamicOn(func() uint64 {
+				m.listRev.Track()
+				return m.routeDraftClearSeq
+			}, func(_ uint64) {
+				ui.Box().Style(style.Width(220)).Direction(ui.LeftToRight).Children(func() {
+					uikit.RenderStyledInput(p, "gw-route-model-in", &m.routeModelDraft,
+						i18n.T("t_gateway_pro_routes_model_ph"), i18n.T("t_gateway_pro_routes_model_aria"), false)
+				})
+			})
+
+			ui.Text("->").Style(style.FontSize(p.FS(12)), style.Font(p.Mono()), style.TextColor(p.TextMuted), style.NoShrink(true))
+
+			ui.DynamicOn(routesKey, func(_ gwRoutesCardKey) {
+				cfg := m.cfg()
+				upstreams := cfg.Gateway.Upstreams
+				upNameByID := make(map[string]string, len(upstreams))
+				for _, u := range upstreams {
+					upNameByID[u.ID] = firstNonEmpty(u.Name, u.ID)
+				}
+				if m.routeUpstreamDraft == "" && len(upstreams) > 0 {
+					m.routeUpstreamDraft = upstreams[0].ID
+				}
+				if len(upstreams) == 0 {
+					ui.Text(i18n.T("t_gateway_pro_routes_no_upstreams")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted))
+				} else {
+					ui.Row().Style(style.Gap(5), style.Wrap(true), style.Align(style.Center)).Children(func() {
+						for _, u := range upstreams {
+							uID := u.ID
+							uLabel := firstNonEmpty(u.Name, u.ID)
+							uikit.RenderToggleChip(p, "gw-rt-up-"+uID, uLabel, m.routeUpstreamDraft == uID, func() {
+								m.routeUpstreamDraft = uID
+								m.listRev.Bump()
 							})
+						}
+					})
+					uikit.RenderPrimaryAction(p, "gw-rt-add", uikit.IconPlus, i18n.T("t_gateway_pro_btn_add_route"), func() {
+						reqModel := strings.TrimSpace(m.routeModelDraft)
+						targetUp := strings.TrimSpace(m.routeUpstreamDraft)
+						if reqModel == "" || targetUp == "" {
+							m.toast(i18n.T("t_gateway_pro_routes_missing_fields"), "", "warning")
+						} else {
+							m.updateConfig(func(cf *appcfg.Config) {
+								if cf.Gateway.ModelRoutes == nil {
+									cf.Gateway.ModelRoutes = make(map[string]string)
+								}
+								cf.Gateway.ModelRoutes[reqModel] = targetUp
+							})
+							m.routeModelDraft = ""
+							m.routeDraftClearSeq++
 							m.Reload()
 							m.saveConfigAsync()
-							m.toast(i18n.T("t_gateway_pro_routes_deleted"), kCopy, "info")
+							m.listRev.Bump()
+							m.toast(i18n.T("t_gateway_pro_routes_saved"), reqModel+" -> "+firstNonEmpty(upNameByID[targetUp], targetUp), "success")
 						}
 					})
 				}
 			})
-		}
+		})
+
+		ui.DynamicOn(routesKey, func(_ gwRoutesCardKey) {
+			cfg := m.cfg()
+			upstreams := cfg.Gateway.Upstreams
+			upNameByID := make(map[string]string, len(upstreams))
+			for _, u := range upstreams {
+				upNameByID[u.ID] = firstNonEmpty(u.Name, u.ID)
+			}
+			keys := make([]string, 0, len(cfg.Gateway.ModelRoutes))
+			for k := range cfg.Gateway.ModelRoutes {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			if len(keys) == 0 {
+				ui.Text(i18n.T("t_gateway_pro_routes_empty")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted))
+			} else {
+				ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
+					for _, rk := range keys {
+						kCopy := rk
+						targetID := cfg.Gateway.ModelRoutes[kCopy]
+						targetLabel := firstNonEmpty(upNameByID[targetID], targetID)
+						ui.Row().Key("gw-rt-row-"+kCopy).Style(style.Width(style.Fill), style.Padding(6, 10), style.Gap(8), style.Radius(7), style.Background(p.SurfaceSub), style.Align(style.Center), style.Wrap(true)).Children(func() {
+							ui.Text(kCopy).Style(style.FontSize(p.FS(11.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoFW(600))), style.TextColor(p.Text)).Direction(ui.LeftToRight)
+							ui.Text("->").Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.TextColor(p.TextMuted))
+							uikit.RenderBadge(p, p.CyanSoft, p.Cyan, targetLabel)
+							ui.Text(targetID).Style(style.FontSize(p.FS(10)), style.Font(p.Mono()), style.TextColor(p.TextMuted)).Direction(ui.LeftToRight)
+							ui.Spacer()
+							uikit.RenderPillButton(p, "gw-rt-del-"+kCopy, uikit.IconTrash, i18n.T("t_gateway_pro_btn_delete"), false, func() {
+								m.updateConfig(func(cf *appcfg.Config) {
+									delete(cf.Gateway.ModelRoutes, kCopy)
+								})
+								m.Reload()
+								m.saveConfigAsync()
+								m.listRev.Bump()
+								m.toast(i18n.T("t_gateway_pro_routes_deleted"), kCopy, "info")
+							})
+						})
+					}
+				})
+			}
+		})
 	})
 }
 
 // renderGatewayOAuthPoolCard 渲染显式 OAuth 多账号轮转池卡片（默认严格关闭）。
-func (m *Module) renderGatewayOAuthPoolCard(c *ui.Context, p uikit.Palette) {
+func (m *Module) renderGatewayOAuthPoolCard(p uikit.Palette) {
 	m.ensureGatewayOAuthPoolWired()
 	cfg := m.cfg()
 	poolEnabled := cfg.Gateway.OAuthPoolEnabled
@@ -529,52 +644,61 @@ func (m *Module) renderGatewayOAuthPoolCard(c *ui.Context, p uikit.Palette) {
 		}
 	}
 
-	card := ui.Column(c.Key("gw-pro-oauth-pool")).Selectable().FillWidth().Padding(11, 14).Gap(8)
+	card := ui.Column().Key("gw-pro-oauth-pool").Selectable().Style(style.Width(style.Fill), style.Padding(11, 14), style.Gap(8))
 	uikit.StyleCard(card, p, poolEnabled, false).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-			ui.Icon(c, uikit.IconShield).Size(14, 14).TextColor(p.Accent).Shrink(0)
-			ui.Text(c, i18n.T("t_gateway_pro_oauth_pool_title")).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text)
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+
+			ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Accent), style.NoShrink(true))
+
+			ui.Text(i18n.T("t_gateway_pro_oauth_pool_title")).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
 			if poolEnabled {
-				uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_gateway_pro_oauth_pool_on"))
+				uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_gateway_pro_oauth_pool_on"))
 			} else {
-				uikit.RenderBadge(c, p, p.SurfaceSub, p.TextMuted, i18n.T("t_gateway_pro_oauth_pool_off"))
+				uikit.RenderBadge(p, p.SurfaceSub, p.TextMuted, i18n.T("t_gateway_pro_oauth_pool_off"))
 			}
-			ui.Spacer(c)
-			if uikit.RenderPillButton(c, p, "gw-pool-inspect", uikit.IconEye, i18n.T("t_accounts_action_config"), false) {
+			ui.Spacer()
+			uikit.RenderPillButton(p, "gw-pool-inspect", uikit.IconEye, i18n.T("t_accounts_action_config"), false, func() {
 				m.OpenOAuthPoolModal()
-			}
+			})
+
 			if poolEnabled {
-				if uikit.RenderPillButton(c, p, "gw-pool-rst", uikit.IconRefresh, i18n.T("t_gateway_pro_btn_reset_pool_cooldown"), false) {
+				uikit.RenderPillButton(p, "gw-pool-rst", uikit.IconRefresh, i18n.T("t_gateway_pro_btn_reset_pool_cooldown"), false, func() {
 					if m.gw != nil {
 						m.gw.ResetOAuthPoolCooldowns()
 					}
 					m.toast(i18n.T("t_gateway_pro_pool_cooldown_reset"), "", "success")
-				}
+				})
+
 			}
 			swVal := poolEnabled
-			if ui.Switch(c.Key("gw-pool-master"), &swVal).
-				Label(i18n.T("t_gateway_pro_oauth_pool_switch_a11y")).Changed() {
+			swSig := uikit.BindBool(&swVal, func(v bool) {
 				m.updateConfig(func(cf *appcfg.Config) {
-					cf.Gateway.OAuthPoolEnabled = swVal
+					cf.Gateway.OAuthPoolEnabled = v
 				})
 				m.syncGatewayOAuthPoolProvider()
 				m.Reload()
 				m.saveConfigAsync()
-			}
+				m.listRev.Bump()
+				m.modalRev.Bump()
+			})
+			ui.Switch(swSig, "").Key("gw-pool-master").
+				Label(i18n.T("t_gateway_pro_oauth_pool_switch_a11y"))
 		})
 
-		ui.Text(c, i18n.T("t_gateway_pro_oauth_pool_desc")).FontSize(p.FS(11)).TextColor(p.TextSecondary)
+		ui.Text(i18n.T("t_gateway_pro_oauth_pool_desc")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary))
 
-		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-			ui.Text(c, i18n.T("t_gateway_pro_oauth_pool_agents_label")).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Shrink(0)
+		ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center), style.Wrap(true)).Children(func() {
+
+			ui.Text(i18n.T("t_gateway_pro_oauth_pool_agents_label")).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.NoShrink(true))
 			for _, ag := range oauthPoolSupportedAgents {
 				agID := ag.ID
 				cnt := savedCountByAgent[agID]
 				lbl := fmt.Sprintf("%s (%d)", ag.Label, cnt)
 				active := enabledSet[agID]
-				if uikit.RenderToggleChip(c, p, "gw-pool-ag-"+agID, lbl, active) {
+				uikit.RenderToggleChip(p, "gw-pool-ag-"+agID, lbl, active, func() {
 					m.toggleOAuthPoolAgent(agID)
-				}
+				})
+
 			}
 		})
 	})
@@ -606,124 +730,159 @@ func (m *Module) toggleOAuthPoolAgent(agentID string) {
 	m.syncGatewayOAuthPoolProvider()
 	m.Reload()
 	m.saveConfigAsync()
+	m.listRev.Bump()
+	m.modalRev.Bump()
 }
 
 // renderGatewayLogBodiesCard 渲染网关请求/响应体脱敏抓包调试面板（LogBodies，最多 50 条）。
-func (m *Module) renderGatewayLogBodiesCard(c *ui.Context, p uikit.Palette) {
-	cfg := m.cfg()
-	var records []gateway.CapturedBodyRecord
-	if m.gw != nil {
-		records = m.gw.RecentCapturedBodies()
+func (m *Module) renderGatewayLogBodiesCard(p uikit.Palette) {
+	capKey := func() gwLogBodiesKey {
+		m.listRev.Track()
+		m.statusRev.Track()
+		cfg := m.cfg()
+		cnt := 0
+		if m.gw != nil {
+			cnt = len(m.gw.RecentCapturedBodies())
+		}
+		return gwLogBodiesKey{
+			rev:        m.listRev.Peek(),
+			logBodies:  cfg.Gateway.LogBodies,
+			captureCnt: cnt,
+			expandedID: m.expandedCaptureID,
+			locale:     i18n.Active(),
+		}
 	}
 
-	card := ui.Column(c.Key("gw-pro-log-bodies")).Selectable().FillWidth().Padding(10, 14).Gap(8).Shrink(0)
+	card := ui.Column().Key("gw-pro-log-bodies").Selectable().Style(style.Width(style.Fill), style.Padding(10, 14), style.Gap(8), style.NoShrink(true))
 	uikit.StyleCard(card, p, false, false).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-			ui.Icon(c, uikit.IconCode).Size(14, 14).TextColor(p.Cyan).Shrink(0)
-			ui.Text(c, i18n.T("t_gateway_pro_log_bodies_title")).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-			uikit.RenderBadge(c, p, p.SurfaceSub, p.TextSecondary, fmt.Sprintf("%d/50", len(records)))
-			uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_gateway_pro_log_bodies_redacted_badge"))
-			ui.Spacer(c)
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, i18n.T("t_gateway_pro_log_bodies_switch")).FontSize(p.FS(11)).TextColor(p.TextSecondary)
-				logBodies := cfg.Gateway.LogBodies
-				if ui.Switch(c.Key("gw-log-bodies-sw"), &logBodies).
-					Label(i18n.T("t_gateway_pro_log_bodies_switch_a11y")).Changed() {
-					m.updateConfig(func(cf *appcfg.Config) {
-						cf.Gateway.LogBodies = logBodies
+		ui.DynamicOn(capKey, func(ck gwLogBodiesKey) {
+			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+				ui.Icon(uikit.IconCode).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Cyan), style.NoShrink(true))
+				ui.Text(i18n.T("t_gateway_pro_log_bodies_title")).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+				uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, fmt.Sprintf("%d/50", ck.captureCnt))
+				uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_gateway_pro_log_bodies_redacted_badge"))
+				ui.Spacer()
+				ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+					ui.Text(i18n.T("t_gateway_pro_log_bodies_switch")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary))
+					logBodies := ck.logBodies
+					logBodiesSig := uikit.BindBool(&logBodies, func(v bool) {
+						m.updateConfig(func(cf *appcfg.Config) {
+							cf.Gateway.LogBodies = v
+						})
+						m.Reload()
+						m.saveConfigAsync()
+						m.listRev.Bump()
 					})
-					m.Reload()
-					m.saveConfigAsync()
+					ui.Switch(logBodiesSig, "").Key("gw-log-bodies-sw").
+						Label(i18n.T("t_gateway_pro_log_bodies_switch_a11y"))
+				})
+				if ck.captureCnt > 0 {
+					uikit.RenderPillButton(p, "gw-cap-clear", uikit.IconTrash, i18n.T("t_gateway_pro_btn_clear_captures"), false, func() {
+						if m.gw != nil {
+							m.gw.ClearCapturedBodies()
+						}
+						m.expandedCaptureID = ""
+						m.listRev.Bump()
+						m.toast(i18n.T("t_gateway_pro_captures_cleared"), "", "info")
+					})
 				}
 			})
-			if len(records) > 0 {
-				if uikit.RenderPillButton(c, p, "gw-cap-clear", uikit.IconTrash, i18n.T("t_gateway_pro_btn_clear_captures"), false) {
-					if m.gw != nil {
-						m.gw.ClearCapturedBodies()
-					}
-					m.expandedCaptureID = ""
-					m.toast(i18n.T("t_gateway_pro_captures_cleared"), "", "info")
-				}
-			}
 		})
 
-		if !cfg.Gateway.LogBodies && len(records) == 0 {
-			ui.Text(c, i18n.T("t_gateway_pro_log_bodies_off_hint")).FontSize(p.FS(11)).TextColor(p.TextMuted)
-			return
-		}
-		if len(records) == 0 {
-			ui.Text(c, i18n.T("t_gateway_pro_log_bodies_empty")).FontSize(p.FS(11)).TextColor(p.TextMuted)
-			return
-		}
+		ui.Show(func() bool {
+			m.listRev.Track()
+			m.statusRev.Track()
+			return m.gw == nil || len(m.gw.RecentCapturedBodies()) == 0
+		}, func() {
+			ui.Text(func() string {
+				m.listRev.Track()
+				m.statusRev.Track()
+				if !m.cfg().Gateway.LogBodies {
+					return i18n.T("t_gateway_pro_log_bodies_off_hint")
+				}
+				return i18n.T("t_gateway_pro_log_bodies_empty")
+			}).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted))
+		})
 
-		ui.Scroll(c).FillWidth().MaxHeight(260).Children(func() {
-			ui.Column(c).FillWidth().Gap(5).Children(func() {
-				for _, rec := range records {
-					rCopy := rec
-					expanded := m.expandedCaptureID == rCopy.ID
-					stBg, stFg := p.SuccessSoft, p.Success
-					if rCopy.StatusCode >= 400 || rCopy.StatusCode == 0 {
-						stBg, stFg = p.DangerSoft, p.Danger
-					}
-					itemBox := ui.Column(c.Key("gw-cap-"+rCopy.ID)).FillWidth().Radius(7).
-						Background(p.SurfaceSub).Border(1, p.Border)
-					itemBox.Children(func() {
-						hdr := ui.ButtonBase(c.Key("gw-cap-hdr-"+rCopy.ID)).FillWidth().Padding(6, 10).Gap(8).
-							AlignItems(ui.Center).Cursor(ui.CursorPointer).Label(rCopy.Path)
-						hdr.Children(func() {
-							chev := uikit.IconChevronRight
-							if expanded {
-								chev = uikit.IconChevronDown
-							}
-							ui.Icon(c, chev).Size(11, 11).TextColor(p.TextMuted).Shrink(0)
-							ui.Text(c, m.formatShortTime(rCopy.Timestamp)).Width(66).Shrink(0).
-								FontSize(p.FS(10.5)).FontFeatures("tnum").TextColor(p.TextMuted).Direction(ui.LeftToRight)
-							uikit.RenderBadge(c, p, stBg, stFg, fmt.Sprintf("%d", rCopy.StatusCode))
-							uikit.RenderTinyTag(c, p, p.AccentSoft, p.Accent, rCopy.Method)
-							ui.Text(c, rCopy.Path).Grow(1).MinWidth(80).FontSize(p.FS(11)).Font(p.Mono()).
-								TextColor(p.Text).Direction(ui.LeftToRight).SingleLine()
-							if rCopy.RequestModel != "" {
-								uikit.RenderTinyTag(c, p, p.CyanSoft, p.Cyan, rCopy.RequestModel)
-							}
-							if rCopy.Truncated {
-								uikit.RenderTinyTag(c, p, p.WarningSoft, p.Warning, i18n.T("t_gateway_pro_cap_truncated"))
-							}
-							ui.Textf(c, "%dms", rCopy.LatencyMs).FontSize(p.FS(10.5)).FontFeatures("tnum").TextColor(p.Cyan).Direction(ui.LeftToRight)
-						})
-						if hdr.Clicked() {
-							if expanded {
-								m.expandedCaptureID = ""
-							} else {
-								m.expandedCaptureID = rCopy.ID
-							}
+		// 抓包列表 ScrollView 挂载在 DynamicOn 外部，展开抓包详情绝不滚回顶部
+		ui.Show(func() bool {
+			m.listRev.Track()
+			m.statusRev.Track()
+			return m.gw != nil && len(m.gw.RecentCapturedBodies()) > 0
+		}, func() {
+			ui.ScrollView().Key("gw-cap-scroll").Style(style.Width(style.Fill), style.MaxHeight(260)).Children(func() {
+				ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
+					ui.DynamicOn(capKey, func(_ gwLogBodiesKey) {
+						var records []gateway.CapturedBodyRecord
+						if m.gw != nil {
+							records = m.gw.RecentCapturedBodies()
 						}
+						loc := m.cfg().EffectiveLocation()
+						for _, rec := range records {
+							rCopy := rec
+							expanded := m.expandedCaptureID == rCopy.ID
+							stBg, stFg := p.SuccessSoft, p.Success
+							if rCopy.StatusCode >= 400 || rCopy.StatusCode == 0 {
+								stBg, stFg = p.DangerSoft, p.Danger
+							}
 
-						if expanded {
-							ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-							ui.Column(c).FillWidth().Padding(8, 10).Gap(8).Background(p.Card).Children(func() {
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-									ui.Text(c, i18n.T("t_gateway_pro_cap_req_label")).FontSize(p.FS(11)).FontWeight(p.FW(700)).TextColor(p.Text)
-									ui.Spacer(c)
-									if uikit.RenderPillButton(c, p, "gw-cap-cpreq-"+rCopy.ID, uikit.IconCopy, i18n.T("t_gateway_pro_btn_copy_req"), false) {
-										m.copyToClipboard(i18n.T("t_gateway_pro_cap_req_label"), rCopy.RequestBody)
+							itemBox := ui.Column().Key("gw-cap-"+rCopy.ID).Style(style.Width(style.Fill), style.Radius(7), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border))
+							itemBox.Children(func() {
+								hdr := ui.ButtonBase().Key("gw-cap-hdr-"+rCopy.ID).Style(style.Width(style.Fill), style.Padding(6, 10), style.Gap(8), style.Align(style.Center), style.Cursor(style.CursorPointer)).Label(rCopy.Path)
+								hdr.Children(func() {
+									chev := uikit.IconChevronRight
+									if expanded {
+										chev = uikit.IconChevronDown
 									}
-									if uikit.RenderPillButton(c, p, "gw-cap-cpresp-"+rCopy.ID, uikit.IconCopy, i18n.T("t_gateway_pro_btn_copy_resp"), false) {
-										m.copyToClipboard(i18n.T("t_gateway_pro_cap_resp_label"), rCopy.ResponseBody)
+									ui.Icon(chev).Style(uikit.SizeAttr(11, 11), style.TextColor(p.TextMuted), style.NoShrink(true))
+									ui.Text(uikit.FormatShortTime(rCopy.Timestamp, loc)).Style(style.Width(66), style.NoShrink(true), style.FontSize(p.FS(10.5)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted)).Direction(ui.LeftToRight)
+									uikit.RenderBadge(p, stBg, stFg, fmt.Sprintf("%d", rCopy.StatusCode))
+									uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, rCopy.Method)
+									ui.Text(rCopy.Path).Style(style.Grow(1), style.MinWidth(80), style.FontSize(p.FS(11)), style.Font(p.Mono()), style.TextColor(p.Text), style.SingleLine(true)).Direction(ui.LeftToRight)
+									if rCopy.RequestModel != "" {
+										uikit.RenderTinyTag(p, p.CyanSoft, p.Cyan, rCopy.RequestModel)
 									}
+									if rCopy.Truncated {
+										uikit.RenderTinyTag(p, p.WarningSoft, p.Warning, i18n.T("t_gateway_pro_cap_truncated"))
+									}
+									ui.Textf("%dms", rCopy.LatencyMs).Style(style.FontSize(p.FS(10.5)), style.FontFeatures("tnum"), style.TextColor(p.Cyan)).Direction(ui.LeftToRight)
 								})
-								ui.Box(c).FillWidth().Padding(7, 9).Radius(6).Background(p.SurfaceSub).Border(1, p.Divider).Direction(ui.LeftToRight).Children(func() {
-									reqPreview := uikit.TruncateText(firstNonEmpty(rCopy.RequestBody, i18n.T("t_gateway_pro_cap_empty_body")), 1200)
-									ui.Text(c, reqPreview).Selectable().Font(p.Mono()).FontWeight(p.MonoWeight()).FontSize(p.FS(10.5)).TextColor(p.TextSecondary)
-								})
-								ui.Text(c, i18n.T("t_gateway_pro_cap_resp_label")).FontSize(p.FS(11)).FontWeight(p.FW(700)).TextColor(p.Text)
-								ui.Box(c).FillWidth().Padding(7, 9).Radius(6).Background(p.SurfaceSub).Border(1, p.Divider).Direction(ui.LeftToRight).Children(func() {
-									respPreview := uikit.TruncateText(firstNonEmpty(rCopy.ResponseBody, i18n.T("t_gateway_pro_cap_empty_body")), 1200)
-									ui.Text(c, respPreview).Selectable().Font(p.Mono()).FontWeight(p.MonoWeight()).FontSize(p.FS(10.5)).TextColor(p.TextSecondary)
-								})
+								hdr.OnClick(m.listRev.Action(func() {
+									if expanded {
+										m.expandedCaptureID = ""
+									} else {
+										m.expandedCaptureID = rCopy.ID
+									}
+								}))
+
+								if expanded {
+									ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
+									ui.Column().Style(style.Width(style.Fill), style.Padding(8, 10), style.Gap(8), style.Background(p.Card)).Children(func() {
+										ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+											ui.Text(i18n.T("t_gateway_pro_cap_req_label")).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+											ui.Spacer()
+											uikit.RenderPillButton(p, "gw-cap-cpreq-"+rCopy.ID, uikit.IconCopy, i18n.T("t_gateway_pro_btn_copy_req"), false, func() {
+												m.copyToClipboard(i18n.T("t_gateway_pro_cap_req_label"), rCopy.RequestBody)
+											})
+											uikit.RenderPillButton(p, "gw-cap-cpresp-"+rCopy.ID, uikit.IconCopy, i18n.T("t_gateway_pro_btn_copy_resp"), false, func() {
+												m.copyToClipboard(i18n.T("t_gateway_pro_cap_resp_label"), rCopy.ResponseBody)
+											})
+										})
+										ui.Box().Style(style.Width(style.Fill), style.Padding(7, 9), style.Radius(6), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Divider)).Direction(ui.LeftToRight).Children(func() {
+											reqPreview := uikit.TruncateText(firstNonEmpty(rCopy.RequestBody, i18n.T("t_gateway_pro_cap_empty_body")), 1200)
+											ui.Text(reqPreview).Selectable().Style(style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.FontSize(p.FS(10.5)), style.TextColor(p.TextSecondary))
+										})
+										ui.Text(i18n.T("t_gateway_pro_cap_resp_label")).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+										ui.Box().Style(style.Width(style.Fill), style.Padding(7, 9), style.Radius(6), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Divider)).Direction(ui.LeftToRight).Children(func() {
+											respPreview := uikit.TruncateText(firstNonEmpty(rCopy.ResponseBody, i18n.T("t_gateway_pro_cap_empty_body")), 1200)
+											ui.Text(respPreview).Selectable().Style(style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.FontSize(p.FS(10.5)), style.TextColor(p.TextSecondary))
+										})
+									})
+								}
 							})
 						}
 					})
-				}
+				})
 			})
 		})
 	})

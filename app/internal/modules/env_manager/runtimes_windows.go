@@ -27,6 +27,10 @@ func ManagedRuntimesRoot() string {
 
 // DiscoverRuntimeGroups 并发深度扫描 Windows 本机所有主流开发语言与工具链的多版本实例
 func DiscoverRuntimeGroups(ctx context.Context, env envscan.Environment, winEnv WinEnvState, extraScanDirs []string) []RuntimeGroup {
+	if _, hasScope := ctx.Value(toolVersionCacheCtxKey{}).(*toolVersionCache); !hasScope {
+		InvalidateToolVersionCache()
+		ctx = withToolVersionCache(ctx)
+	}
 	pathSet := map[string]bool{}
 	for _, it := range winEnv.PathItems {
 		if norm := NormalizePathKey(it.Expanded); norm != "" {
@@ -153,10 +157,8 @@ func discoverNodeGroup(ctx context.Context, env envscan.Environment, winEnv WinE
 	if nvmExe != "" {
 		g.Manager = "nvm-windows"
 		g.ManagerPath = nvmExe
-		if out, err := runHiddenCommand(ctx, 1500*time.Millisecond, nvmExe, "version"); err == nil {
-			if v := ExtractVersion(out); v != "" {
-				g.Manager = "nvm-windows v" + v
-			}
+		if _, v, err := probeBinaryVersionCached(ctx, 1500*time.Millisecond, nvmExe, "version"); err == nil && v != "" {
+			g.Manager = "nvm-windows v" + v
 		}
 	} else if p, err := exec.LookPath("fnm.exe"); err == nil {
 		g.Manager = "fnm"
@@ -189,8 +191,8 @@ func discoverNodeGroup(ctx context.Context, env envscan.Environment, winEnv WinE
 
 		ver := ExtractVersion(verHint)
 		if ver == "" {
-			if out, err := runHiddenCommand(ctx, 1800*time.Millisecond, exe, "--version"); err == nil {
-				ver = ExtractVersion(out)
+			if _, v, err := probeBinaryVersionCached(ctx, 1800*time.Millisecond, exe, "--version"); err == nil && v != "" {
+				ver = v
 			}
 		}
 		if ver == "" {
@@ -472,7 +474,7 @@ func discoverJavaGroup(ctx context.Context, env envscan.Environment, winEnv WinE
 			}
 			ver, vendor := readJavaReleaseInfo(rc.rootDir)
 			if ver == "" {
-				if out, err := runHiddenCommand(ctx, 1800*time.Millisecond, javaExe, "-version"); err == nil || strings.TrimSpace(out) != "" {
+				if out, _, err := probeBinaryVersionCached(ctx, 1800*time.Millisecond, javaExe, "-version"); err == nil || strings.TrimSpace(out) != "" {
 					ver = extractJavaVersionString(out)
 				}
 			}
@@ -755,8 +757,12 @@ func discoverPythonGroup(ctx context.Context, env envscan.Environment, winEnv Wi
 		go func(idx int, rc rawPy) {
 			defer wg.Done()
 			ver := ""
-			if out, err := runHiddenCommand(ctx, 1800*time.Millisecond, rc.exe, "--version"); err == nil || strings.TrimSpace(out) != "" {
-				ver = ExtractVersion(out)
+			if out, v, err := probeBinaryVersionCached(ctx, 1800*time.Millisecond, rc.exe, "--version"); err == nil || strings.TrimSpace(out) != "" {
+				if v != "" {
+					ver = v
+				} else {
+					ver = ExtractVersion(out)
+				}
 			}
 			if ver == "" {
 				ver = filepath.Base(rc.rootDir)
@@ -854,8 +860,8 @@ func discoverGoGroup(ctx context.Context, env envscan.Environment, winEnv WinEnv
 
 		ver := readGoVersionFile(rootDir)
 		if ver == "" {
-			if out, err := runHiddenCommand(ctx, 1800*time.Millisecond, exe, "version"); err == nil {
-				ver = ExtractVersion(out)
+			if _, v, err := probeBinaryVersionCached(ctx, 1800*time.Millisecond, exe, "version"); err == nil && v != "" {
+				ver = v
 			}
 		}
 		if ver == "" {
@@ -1022,18 +1028,16 @@ func discoverRustGroup(ctx context.Context, env envscan.Environment, pathSet map
 				if isActive {
 					g.ActiveVersion = ver
 					g.ActivePath = rv.Executable
-					if vout, verr := runHiddenCommand(ctx, 1800*time.Millisecond, rustcExe, "--version"); verr == nil {
-						if exact := ExtractVersion(vout); exact != "" {
-							g.ActiveVersion = exact + " (" + strings.Split(tcName, "-")[0] + ")"
-						}
+					if _, exact, verr := probeBinaryVersionCached(ctx, 1800*time.Millisecond, rustcExe, "--version"); verr == nil && exact != "" {
+						g.ActiveVersion = exact + " (" + strings.Split(tcName, "-")[0] + ")"
 					}
 				}
 			}
 		}
 	} else if rustcPath, err := exec.LookPath("rustc.exe"); err == nil {
 		ver := ""
-		if out, err := runHiddenCommand(ctx, 1800*time.Millisecond, rustcPath, "--version"); err == nil {
-			ver = ExtractVersion(out)
+		if _, v, err := probeBinaryVersionCached(ctx, 1800*time.Millisecond, rustcPath, "--version"); err == nil && v != "" {
+			ver = v
 		}
 		g.ActiveVersion = ver
 		g.ActivePath = rustcPath
@@ -1174,8 +1178,12 @@ func discoverPHPGroup(ctx context.Context, env envscan.Environment, winEnv WinEn
 			defer wg.Done()
 			exe := filepath.Join(rc.dir, "php.exe")
 			ver := ""
-			if out, err := runHiddenCommand(ctx, 1800*time.Millisecond, exe, "-v"); err == nil || strings.TrimSpace(out) != "" {
-				ver = ExtractVersion(out)
+			if out, v, err := probeBinaryVersionCached(ctx, 1800*time.Millisecond, exe, "-v"); err == nil || strings.TrimSpace(out) != "" {
+				if v != "" {
+					ver = v
+				} else {
+					ver = ExtractVersion(out)
+				}
 			}
 			if ver == "" {
 				ver = filepath.Base(filepath.Dir(rc.dir))
@@ -1244,7 +1252,7 @@ func discoverDotnetGroup(ctx context.Context, _ envscan.Environment, pathSet map
 	}
 
 	activeVer := ""
-	if out, err := runHiddenCommand(ctx, 2*time.Second, dotnetExe, "--version"); err == nil {
+	if out, _, err := probeBinaryVersionCached(ctx, 2*time.Second, dotnetExe, "--version"); err == nil {
 		activeVer = strings.TrimSpace(firstLine(out))
 		g.ActiveVersion = activeVer
 	}
@@ -1320,8 +1328,8 @@ func discoverSwiftGroup(ctx context.Context, env envscan.Environment, winEnv Win
 		seen[key] = true
 		ver := ExtractVersion(filepath.Base(tcDir))
 		if ver == "" {
-			if out, err := runHiddenCommand(ctx, 2*time.Second, exe, "--version"); err == nil {
-				ver = ExtractVersion(out)
+			if _, v, err := probeBinaryVersionCached(ctx, 2*time.Second, exe, "--version"); err == nil && v != "" {
+				ver = v
 			}
 		}
 		isActive := activeRealNorm != "" && key == activeRealNorm
@@ -1389,8 +1397,8 @@ func discoverCPPGroup(ctx context.Context, _ envscan.Environment, winEnv WinEnvS
 		}
 		seen[key] = true
 		ver := ""
-		if out, err := runHiddenCommand(ctx, 1800*time.Millisecond, exe, "--version"); err == nil {
-			ver = ExtractVersion(out)
+		if _, v, err := probeBinaryVersionCached(ctx, 1800*time.Millisecond, exe, "--version"); err == nil && v != "" {
+			ver = v
 		}
 		isActive := activeExe != "" && NormalizePathKey(resolveRealPath(activeExe)) == key
 		binDir := filepath.Dir(exe)
@@ -1534,8 +1542,8 @@ func discoverBunGroup(ctx context.Context, env envscan.Environment, pathSet map[
 		return nil
 	}
 	ver := ""
-	if out, err := runHiddenCommand(ctx, 1800*time.Millisecond, bunExe, "--version"); err == nil {
-		ver = ExtractVersion(out)
+	if _, v, err := probeBinaryVersionCached(ctx, 1800*time.Millisecond, bunExe, "--version"); err == nil && v != "" {
+		ver = v
 	}
 	binDir := filepath.Dir(bunExe)
 	return &RuntimeGroup{
@@ -1566,6 +1574,7 @@ func discoverBunGroup(ctx context.Context, env envscan.Environment, pathSet map[
 
 // SwitchRuntimeVersion 将本机默认激活版本切换到指定 RuntimeVersion，所有注册表修改自动备份、按需 UAC 并立即广播热刷新
 func SwitchRuntimeVersion(ctx context.Context, rv RuntimeVersion, snapDir string) (EnvMutationResult, error) {
+	defer InvalidateToolVersionCache()
 	if strings.TrimSpace(rv.RuntimeID) == "" || strings.TrimSpace(rv.Executable) == "" {
 		return EnvMutationResult{}, i18n.NewError("t_err_envmgr_switch_invalid_target", "Invalid runtime version target", nil, nil)
 	}
@@ -1855,6 +1864,7 @@ func switchGenericUserPathVersion(rv RuntimeVersion, snapDir string) (EnvMutatio
 
 // UninstallRuntimeVersion 安全卸载受控版本（nvm / rustup / uv / AgentDeck 托管目录）
 func UninstallRuntimeVersion(ctx context.Context, rv RuntimeVersion) error {
+	defer InvalidateToolVersionCache()
 	if rv.Active {
 		return i18n.NewError("t_err_envmgr_uninstall_active", "Cannot uninstall the currently active version; switch to another version first", nil, nil)
 	}

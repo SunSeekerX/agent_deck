@@ -42,15 +42,16 @@ const (
 
 // ConfigFileSpec 描述单个官方配置文件的定位与权限属性
 type ConfigFileSpec struct {
-	Role            string         `json:"role"`
-	Label           string         `json:"label"`
-	RelPath         string         `json:"relPath"`
-	BaseDir         string         `json:"baseDir"`
-	AltRelPaths     []string       `json:"altRelPaths,omitempty"`
-	Format          formats.Format `json:"format"`
-	Editable        bool           `json:"editable"`
-	ContainsSecrets bool           `json:"containsSecrets"`
-	Primary         bool           `json:"primary"`
+	Role              string         `json:"role"`
+	Label             string         `json:"label"`
+	RelPath           string         `json:"relPath"`
+	BaseDir           string         `json:"baseDir"`
+	AltRelPaths       []string       `json:"altRelPaths,omitempty"`
+	Format            formats.Format `json:"format"`
+	Editable          bool           `json:"editable"`
+	ContainsSecrets   bool           `json:"containsSecrets"`
+	Primary           bool           `json:"primary"`
+	SharedWithSibling bool           `json:"sharedWithSibling,omitempty"`
 }
 
 // ToolRequirement 描述安装或运行某 Agent 所需的单个前置工具/运行时依赖
@@ -85,26 +86,27 @@ type InstallSpec struct {
 
 // AgentSpec 描述单个 AI Agent 的静态规格与文件映射
 type AgentSpec struct {
-	ID             string           `json:"id"`
-	Name           string           `json:"name"`
-	Vendor         string           `json:"vendor"`
-	Category       string           `json:"category"`
-	Tier           Tier             `json:"tier"`
-	Protocol       appcfg.Protocol  `json:"protocol"`
-	ReloadKind     ReloadKind       `json:"reloadKind"`
-	ReloadHint     string           `json:"reloadHint"`
-	ProcessNames   []string         `json:"processNames,omitempty"`
-	CLICommand     string           `json:"cliCommand,omitempty"`
-	ResumeTemplate string           `json:"resumeTemplate,omitempty"`
-	Description    string           `json:"description,omitempty"`
-	Homepage       string           `json:"homepage,omitempty"`
-	RepoURL        string           `json:"repoUrl,omitempty"`
-	DocsURL        string           `json:"docsUrl,omitempty"`
-	Install        *InstallSpec     `json:"install,omitempty"`
-	ConfigFiles    []ConfigFileSpec `json:"configFiles"`
-	RulesPath      string           `json:"rulesPath,omitempty"`
-	SkillsRelPath  string           `json:"skillsRelPath,omitempty"`
-	MCPTarget      bool             `json:"mcpTarget"`
+	ID                string           `json:"id"`
+	Name              string           `json:"name"`
+	Vendor            string           `json:"vendor"`
+	Category          string           `json:"category"`
+	Tier              Tier             `json:"tier"`
+	Protocol          appcfg.Protocol  `json:"protocol"`
+	ReloadKind        ReloadKind       `json:"reloadKind"`
+	ReloadHint        string           `json:"reloadHint"`
+	ProcessNames      []string         `json:"processNames,omitempty"`
+	CLICommand        string           `json:"cliCommand,omitempty"`
+	CLICommandAliases []string         `json:"cliCommandAliases,omitempty"`
+	ResumeTemplate    string           `json:"resumeTemplate,omitempty"`
+	Description       string           `json:"description,omitempty"`
+	Homepage          string           `json:"homepage,omitempty"`
+	RepoURL           string           `json:"repoUrl,omitempty"`
+	DocsURL           string           `json:"docsUrl,omitempty"`
+	Install           *InstallSpec     `json:"install,omitempty"`
+	ConfigFiles       []ConfigFileSpec `json:"configFiles"`
+	RulesPath         string           `json:"rulesPath,omitempty"`
+	SkillsRelPath     string           `json:"skillsRelPath,omitempty"`
+	MCPTarget         bool             `json:"mcpTarget"`
 }
 
 // DiscoveredFile 描述特定环境下扫描到的具体配置文件状态
@@ -186,18 +188,19 @@ type UpdateOption struct {
 
 // AgentVersionInfo 描述单个已安装 Agent 的本机版本、官方最新版本与通道感知更新计划
 type AgentVersionInfo struct {
-	AgentKey         string         `json:"agentKey"`
-	InstalledVersion string         `json:"installedVersion,omitempty"`
-	RawInstalled     string         `json:"rawInstalled,omitempty"`
-	LatestVersion    string         `json:"latestVersion,omitempty"`
-	LatestSource     string         `json:"latestSource,omitempty"`
-	ReleaseURL       string         `json:"releaseUrl,omitempty"`
-	InstallChannel   string         `json:"installChannel,omitempty"`
-	HasUpdate        bool           `json:"hasUpdate,omitempty"`
-	Checking         bool           `json:"checking,omitempty"`
-	CheckedAt        time.Time      `json:"checkedAt,omitempty"`
-	Error            string         `json:"error,omitempty"`
-	Options          []UpdateOption `json:"options,omitempty"`
+	AgentKey         string                 `json:"agentKey"`
+	InstalledVersion string                 `json:"installedVersion,omitempty"`
+	RawInstalled     string                 `json:"rawInstalled,omitempty"`
+	LatestVersion    string                 `json:"latestVersion,omitempty"`
+	LatestSource     string                 `json:"latestSource,omitempty"`
+	ReleaseURL       string                 `json:"releaseUrl,omitempty"`
+	InstallChannel   string                 `json:"installChannel,omitempty"`
+	HasUpdate        bool                   `json:"hasUpdate,omitempty"`
+	Checking         bool                   `json:"checking,omitempty"`
+	CheckedAt        time.Time              `json:"checkedAt,omitempty"`
+	Error            string                 `json:"error,omitempty"`
+	SecurityAdvisory *SecurityAdvisoryMatch `json:"securityAdvisory,omitempty"`
+	Options          []UpdateOption         `json:"options,omitempty"`
 }
 
 // OAuthAccount 描述本机检出的 Agent OAuth 登录账号元信息（绝不在展示层暴露明文 Token）
@@ -283,6 +286,7 @@ type ConfigProfile struct {
 	UpdatedAt   time.Time           `json:"updatedAt,omitempty"`
 	LastUsedAt  time.Time           `json:"lastUsedAt,omitempty"`
 	Files       []ConfigProfileFile `json:"files"`
+	FileHashes  map[string]string   `json:"-"`
 }
 
 // SwitchConfigProfileResult 描述一次一键切换配置方案的执行结果与可回退明细
@@ -320,6 +324,7 @@ type DiscoveredAgent struct {
 	Files                  []DiscoveredFile          `json:"files"`
 	PrimaryConfigPath      string                    `json:"primaryConfigPath"`
 	CustomEntry            *appcfg.CustomConfigEntry `json:"customEntry,omitempty"`
+	configDraft            *ConfigDraft
 }
 
 // EffectiveInstallKind 返回规范化的安装形态（未显式探测时按规格类别安全回退）

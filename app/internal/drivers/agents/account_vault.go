@@ -42,9 +42,19 @@ type AccountVaultBackend interface {
 	DeleteSavedAccount(id string) error
 }
 
+// AccountVaultMetaBackend 允许支持纯元数据列表查询的后端跳过加密 Files 字段与 DPAPI 解密 RPC
+type AccountVaultMetaBackend interface {
+	ListSavedAccountMetas() ([]SavedOAuthAccount, error)
+}
+
+// AccountVaultLookupBackend 允许按 ID 精准读取并解密单条账号记录，避免全量 DPAPI 解密
+type AccountVaultLookupBackend interface {
+	GetSavedAccount(id string) (SavedOAuthAccount, bool, error)
+}
+
 var (
 	oauthVaultMu       sync.Mutex
-	oauthSwitchMu      sync.Mutex // 串行化本机多文件 OAuth 切号与失败回滚，杜绝并发切号产生混合身份
+	oauthSwitchMu      sync.RWMutex // 读写锁：并发只读指纹/配置快照持 RLock，多文件 OAuth/方案切换与回滚持 Lock 串行化
 	oauthVaultBackends = map[string]AccountVaultBackend{}
 )
 
@@ -121,6 +131,44 @@ func ListSavedAccounts(dataDir string) ([]SavedOAuthAccount, error) {
 	return listSavedAccountsLocked(dataDir)
 }
 
+// ListSavedAccountMetas 仅读取已收藏 OAuth 账号的非敏感元数据（Files 为 nil），
+// 挂载 CoreDB 后端时零 DPAPI CryptUnprotectData 调用，适合批量去重与列表元数据查询。
+func ListSavedAccountMetas(dataDir string) ([]SavedOAuthAccount, error) {
+	oauthVaultMu.Lock()
+	defer oauthVaultMu.Unlock()
+	return listSavedAccountMetasLocked(dataDir)
+}
+
+func listSavedAccountMetasLocked(dataDir string) ([]SavedOAuthAccount, error) {
+	if backend := getAccountVaultBackendLocked(dataDir); backend != nil {
+		if metaBackend, ok := backend.(AccountVaultMetaBackend); ok {
+			list, err := metaBackend.ListSavedAccountMetas()
+			if err != nil {
+				return nil, err
+			}
+			sortSavedAccounts(list)
+			return list, nil
+		}
+		list, err := backend.ListSavedAccounts()
+		if err != nil {
+			return nil, err
+		}
+		for i := range list {
+			list[i].Files = nil
+		}
+		sortSavedAccounts(list)
+		return list, nil
+	}
+	list, err := listSavedAccountsLocked(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		list[i].Files = nil
+	}
+	return list, nil
+}
+
 func listSavedAccountsLocked(dataDir string) ([]SavedOAuthAccount, error) {
 	if backend := getAccountVaultBackendLocked(dataDir); backend != nil {
 		list, err := backend.ListSavedAccounts()
@@ -170,7 +218,11 @@ func saveVaultAccountsLocked(dataDir string, accounts []SavedOAuthAccount) error
 	if err != nil {
 		return i18n.NewError("t_err_account_encrypt_vault", "Failed to encrypt OAuth account vault", nil, err)
 	}
-	return appcfg.AtomicWriteFile(vp, []byte(enc), 0o600)
+	if err := appcfg.AtomicWriteFile(vp, []byte(enc), 0o600); err != nil {
+		return err
+	}
+	InvalidateAgentFileCache(vp)
+	return nil
 }
 
 func sortSavedAccounts(list []SavedOAuthAccount) {
@@ -220,7 +272,14 @@ func CaptureCurrentAccount(dataDir string, ag DiscoveredAgent, note string) (Sav
 		return SavedOAuthAccount{}, i18n.NewError("t_err_account_no_credential_files", "No saveable OAuth credential files found for {agent}", i18n.Args{"agent": ag.Spec.Name}, nil)
 	}
 
-	existing, err := listSavedAccountsLocked(dataDir)
+	backend := getAccountVaultBackendLocked(dataDir)
+	var existing []SavedOAuthAccount
+	if backend != nil {
+		// 挂载数据库后端时仅做身份元数据去重，零 DPAPI 解密既有账号凭据包
+		existing, err = listSavedAccountMetasLocked(dataDir)
+	} else {
+		existing, err = listSavedAccountsLocked(dataDir)
+	}
 	if err != nil {
 		return SavedOAuthAccount{}, err
 	}
@@ -254,7 +313,8 @@ func CaptureCurrentAccount(dataDir string, ag DiscoveredAgent, note string) (Sav
 			continue
 		}
 		sameIdentity := cur.Fingerprint != "" && rec.Fingerprint != "" && cur.Fingerprint == rec.Fingerprint
-		if !sameIdentity && strings.ToLower(strings.TrimSpace(rec.AgentID)) != "opencode" &&
+		recIDLow := strings.ToLower(strings.TrimSpace(rec.AgentID))
+		if !sameIdentity && recIDLow != "opencode" && recIDLow != "opencode_desktop" &&
 			isEmailIdentity(cur.Account) && isEmailIdentity(rec.Account) &&
 			strings.EqualFold(cur.Account, rec.Account) {
 			sameIdentity = true
@@ -273,7 +333,7 @@ func CaptureCurrentAccount(dataDir string, ag DiscoveredAgent, note string) (Sav
 		existing = append(existing, rec)
 	}
 
-	if backend := getAccountVaultBackendLocked(dataDir); backend != nil {
+	if backend != nil {
 		if err := backend.SaveSavedAccount(rec); err != nil {
 			return SavedOAuthAccount{}, err
 		}
@@ -405,19 +465,8 @@ var oauthSwitchPlanners = map[string]oauthSwitchPlanner{
 		}
 		return steps, i18n.T("t_err_account_reload_claude"), nil
 	},
-	"codex": func(target SavedOAuthAccount, targetEnv envscan.Environment) ([]plannedSwitchStep, string, error) {
-		var steps []plannedSwitchStep
-		for _, f := range target.Files {
-			if f.RelKey == "codex_auth" {
-				steps = append(steps, plannedSwitchStep{
-					kind:    stepWriteRaw,
-					dstPath: targetEnv.JoinHome(".codex", "auth.json"),
-					rawData: []byte(f.Content),
-				})
-			}
-		}
-		return steps, i18n.T("t_err_account_reload_codex"), nil
-	},
+	"codex":         planCodexOAuthSwitch,
+	"codex_desktop": planCodexOAuthSwitch,
 	"gemini": func(target SavedOAuthAccount, targetEnv envscan.Environment) ([]plannedSwitchStep, string, error) {
 		var steps []plannedSwitchStep
 		for _, f := range target.Files {
@@ -490,6 +539,32 @@ var oauthSwitchPlanners = map[string]oauthSwitchPlanner{
 		}
 		return steps, i18n.T("t_err_account_reload_kiro"), nil
 	},
+	"kiro_cli": func(target SavedOAuthAccount, targetEnv envscan.Environment) ([]plannedSwitchStep, string, error) {
+		var steps []plannedSwitchStep
+		for _, f := range target.Files {
+			if f.RelKey != "kiro_cli_sqlite" {
+				continue
+			}
+			dbPath := kiroCLIDBPath(targetEnv)
+			if dbPath == "" {
+				continue
+			}
+			var snap kiroCLISnapshot
+			if err := json.Unmarshal([]byte(f.Content), &snap); err != nil {
+				return nil, "", i18n.NewError("t_err_account_parse_kiro_snap", "Failed to parse saved Kiro CLI snapshot", nil, err)
+			}
+			if snap.AuthKV == nil || snap.State == nil {
+				return nil, "", i18n.NewError("t_err_account_parse_kiro_snap", "Failed to parse saved Kiro CLI snapshot", nil, errors.New("snapshot must contain authKv and state objects"))
+			}
+			steps = append(steps, plannedSwitchStep{
+				kind:      stepWriteKiroSQLite,
+				dstPath:   dbPath,
+				kiroSnap:  snap,
+				rollbackK: "kiro_cli_sqlite",
+			})
+		}
+		return steps, i18n.T("t_err_account_reload_kiro"), nil
+	},
 	"grokbuild": func(target SavedOAuthAccount, targetEnv envscan.Environment) ([]plannedSwitchStep, string, error) {
 		var steps []plannedSwitchStep
 		for _, f := range target.Files {
@@ -503,42 +578,62 @@ var oauthSwitchPlanners = map[string]oauthSwitchPlanner{
 		}
 		return steps, i18n.T("t_err_account_reload_grok"), nil
 	},
-	"opencode": func(target SavedOAuthAccount, targetEnv envscan.Environment) ([]plannedSwitchStep, string, error) {
-		var steps []plannedSwitchStep
-		for _, f := range target.Files {
-			if f.RelKey == "opencode_auth" {
-				steps = append(steps, plannedSwitchStep{
-					kind:    stepWriteRaw,
-					dstPath: targetEnv.JoinXDGData("opencode", "auth.json"),
-					rawData: []byte(f.Content),
-				})
-			}
+	"opencode":         planOpenCodeOAuthSwitch,
+	"opencode_desktop": planOpenCodeOAuthSwitch,
+	"copilot":          planCopilotOAuthSwitch,
+	"vscode_copilot":   planCopilotOAuthSwitch,
+	"antigravity":      planAntigravityCLIOAuthSwitch,
+	"antigravity_cli":  planAntigravityCLIOAuthSwitch,
+}
+
+func planCodexOAuthSwitch(target SavedOAuthAccount, targetEnv envscan.Environment) ([]plannedSwitchStep, string, error) {
+	var steps []plannedSwitchStep
+	for _, f := range target.Files {
+		if f.RelKey == "codex_auth" {
+			steps = append(steps, plannedSwitchStep{
+				kind:    stepWriteRaw,
+				dstPath: targetEnv.JoinHome(".codex", "auth.json"),
+				rawData: []byte(f.Content),
+			})
 		}
-		return steps, i18n.T("t_err_account_reload_opencode"), nil
-	},
-	"copilot":        planCopilotOAuthSwitch,
-	"vscode_copilot": planCopilotOAuthSwitch,
-	"antigravity": func(target SavedOAuthAccount, targetEnv envscan.Environment) ([]plannedSwitchStep, string, error) {
-		var steps []plannedSwitchStep
-		for _, f := range target.Files {
-			switch f.RelKey {
-			case "antigravity_oauth_token":
-				steps = append(steps, plannedSwitchStep{
-					kind:         stepWriteRaw,
-					dstPath:      targetEnv.JoinHome(".gemini", "antigravity-cli", "antigravity-oauth-token"),
-					rawData:      []byte(f.Content),
-					validateJSON: true,
-				})
-			case "antigravity_accounts":
-				steps = append(steps, plannedSwitchStep{
-					kind:    stepWriteRaw,
-					dstPath: targetEnv.JoinHome(".gemini", "antigravity-cli", "google_accounts.json"),
-					rawData: []byte(f.Content),
-				})
-			}
+	}
+	return steps, i18n.T("t_err_account_reload_codex"), nil
+}
+
+func planOpenCodeOAuthSwitch(target SavedOAuthAccount, targetEnv envscan.Environment) ([]plannedSwitchStep, string, error) {
+	var steps []plannedSwitchStep
+	for _, f := range target.Files {
+		if f.RelKey == "opencode_auth" {
+			steps = append(steps, plannedSwitchStep{
+				kind:    stepWriteRaw,
+				dstPath: targetEnv.JoinXDGData("opencode", "auth.json"),
+				rawData: []byte(f.Content),
+			})
 		}
-		return steps, i18n.T("t_err_account_reload_antigravity"), nil
-	},
+	}
+	return steps, i18n.T("t_err_account_reload_opencode"), nil
+}
+
+func planAntigravityCLIOAuthSwitch(target SavedOAuthAccount, targetEnv envscan.Environment) ([]plannedSwitchStep, string, error) {
+	var steps []plannedSwitchStep
+	for _, f := range target.Files {
+		switch f.RelKey {
+		case "antigravity_oauth_token":
+			steps = append(steps, plannedSwitchStep{
+				kind:         stepWriteRaw,
+				dstPath:      targetEnv.JoinHome(".gemini", "antigravity-cli", "antigravity-oauth-token"),
+				rawData:      []byte(f.Content),
+				validateJSON: true,
+			})
+		case "antigravity_accounts":
+			steps = append(steps, plannedSwitchStep{
+				kind:    stepWriteRaw,
+				dstPath: targetEnv.JoinHome(".gemini", "antigravity-cli", "google_accounts.json"),
+				rawData: []byte(f.Content),
+			})
+		}
+	}
+	return steps, i18n.T("t_err_account_reload_antigravity"), nil
 }
 
 func planCopilotOAuthSwitch(target SavedOAuthAccount, targetEnv envscan.Environment) ([]plannedSwitchStep, string, error) {
@@ -760,6 +855,9 @@ func SwitchToSavedAccount(dataDir, snapDir string, maxKeep int, target SavedOAut
 		CanRollback:  len(applied) > 0,
 	})
 
+	if len(res.WrittenPaths) > 0 {
+		InvalidateAgentFileCache(res.WrittenPaths...)
+	}
 	res.UpdatedOAuth = DetectOAuthAccount(targetEnv, target.AgentID)
 	return res, nil
 }
@@ -824,10 +922,8 @@ var oauthBundleCollectors = map[string]oauthBundleCollector{
 		}
 		return nil
 	},
-	"codex": func(env envscan.Environment, addRaw func(relKey, absPath string)) []SavedOAuthFile {
-		addRaw("codex_auth", env.JoinHome(".codex", "auth.json"))
-		return nil
-	},
+	"codex":         collectCodexOAuthBundle,
+	"codex_desktop": collectCodexOAuthBundle,
 	"gemini": func(env envscan.Environment, addRaw func(relKey, absPath string)) []SavedOAuthFile {
 		addRaw("gemini_accounts", env.JoinHome(".gemini", "google_accounts.json"))
 		addRaw("gemini_oauth_creds", env.JoinHome(".gemini", "oauth_creds.json"))
@@ -857,6 +953,10 @@ var oauthBundleCollectors = map[string]oauthBundleCollector{
 				}
 			}
 		}
+		return extra
+	},
+	"kiro_cli": func(env envscan.Environment, _ func(relKey, absPath string)) []SavedOAuthFile {
+		var extra []SavedOAuthFile
 		if dbPath := kiroCLIDBPath(env); dbPath != "" {
 			if snap, err := readKiroCLISnapshot(dbPath); err == nil && len(snap.AuthKV) > 0 {
 				if encoded, merr := json.Marshal(snap); merr == nil {
@@ -874,24 +974,34 @@ var oauthBundleCollectors = map[string]oauthBundleCollector{
 		addRaw("grok_auth", env.JoinHome(".grok", "auth.json"))
 		return nil
 	},
-	"opencode": func(env envscan.Environment, addRaw func(relKey, absPath string)) []SavedOAuthFile {
-		addRaw("opencode_auth", env.JoinXDGData("opencode", "auth.json"))
-		return nil
-	},
-	"copilot":        collectCopilotOAuthBundle,
-	"vscode_copilot": collectCopilotOAuthBundle,
-	"antigravity": func(env envscan.Environment, addRaw func(relKey, absPath string)) []SavedOAuthFile {
-		tokPath := env.JoinHome(".gemini", "antigravity-cli", "antigravity-oauth-token")
-		if _, err := os.Stat(tokPath); err != nil {
-			altPath := env.JoinHome(".gemini", "antigravity", "antigravity-oauth-token")
-			if _, aerr := os.Stat(altPath); aerr == nil {
-				tokPath = altPath
-			}
+	"opencode":         collectOpenCodeOAuthBundle,
+	"opencode_desktop": collectOpenCodeOAuthBundle,
+	"copilot":          collectCopilotOAuthBundle,
+	"vscode_copilot":   collectCopilotOAuthBundle,
+	"antigravity_cli":  collectAntigravityCLIOAuthBundle,
+}
+
+func collectCodexOAuthBundle(env envscan.Environment, addRaw func(relKey, absPath string)) []SavedOAuthFile {
+	addRaw("codex_auth", env.JoinHome(".codex", "auth.json"))
+	return nil
+}
+
+func collectOpenCodeOAuthBundle(env envscan.Environment, addRaw func(relKey, absPath string)) []SavedOAuthFile {
+	addRaw("opencode_auth", env.JoinXDGData("opencode", "auth.json"))
+	return nil
+}
+
+func collectAntigravityCLIOAuthBundle(env envscan.Environment, addRaw func(relKey, absPath string)) []SavedOAuthFile {
+	tokPath := env.JoinHome(".gemini", "antigravity-cli", "antigravity-oauth-token")
+	if _, err := os.Stat(tokPath); err != nil {
+		altPath := env.JoinHome(".gemini", "antigravity", "antigravity-oauth-token")
+		if _, aerr := os.Stat(altPath); aerr == nil {
+			tokPath = altPath
 		}
-		addRaw("antigravity_oauth_token", tokPath)
-		addRaw("antigravity_accounts", env.JoinHome(".gemini", "antigravity-cli", "google_accounts.json"))
-		return nil
-	},
+	}
+	addRaw("antigravity_oauth_token", tokPath)
+	addRaw("antigravity_accounts", env.JoinHome(".gemini", "antigravity-cli", "google_accounts.json"))
+	return nil
 }
 
 func collectCopilotOAuthBundle(env envscan.Environment, addRaw func(relKey, absPath string)) []SavedOAuthFile {
@@ -1076,17 +1186,30 @@ func SyncAccountToEnv(dataDir, accountID string, targetEnv envscan.Environment, 
 		return SwitchAccountResult{}, i18n.NewError("t_err_account_invalid_target_env", "Invalid target environment (missing home directory); account switch aborted", nil, nil)
 	}
 
-	saved, err := ListSavedAccounts(dataDir)
-	if err != nil {
-		return SwitchAccountResult{}, err
-	}
-	var src SavedOAuthAccount
-	found := false
-	for _, acc := range saved {
-		if acc.ID == id {
-			src = acc
-			found = true
-			break
+	var (
+		src   SavedOAuthAccount
+		found bool
+	)
+	oauthVaultMu.Lock()
+	if lookupBackend, ok := getAccountVaultBackendLocked(dataDir).(AccountVaultLookupBackend); ok {
+		acc, exists, gerr := lookupBackend.GetSavedAccount(id)
+		oauthVaultMu.Unlock()
+		if gerr != nil {
+			return SwitchAccountResult{}, gerr
+		}
+		src, found = acc, exists
+	} else {
+		saved, err := listSavedAccountsLocked(dataDir)
+		oauthVaultMu.Unlock()
+		if err != nil {
+			return SwitchAccountResult{}, err
+		}
+		for _, acc := range saved {
+			if acc.ID == id {
+				src = acc
+				found = true
+				break
+			}
 		}
 	}
 	if !found {
@@ -1268,11 +1391,20 @@ func upsertSavedAccounts(dataDir string, incoming []SavedOAuthAccount) error {
 	oauthVaultMu.Lock()
 	defer oauthVaultMu.Unlock()
 
-	existing, err := listSavedAccountsLocked(dataDir)
+	backend := getAccountVaultBackendLocked(dataDir)
+	var (
+		existing []SavedOAuthAccount
+		err      error
+	)
+	if backend != nil {
+		// 挂载数据库后端时仅拉取元数据列去重，避免为既有账号逐条触发 DPAPI 解密 RPC
+		existing, err = listSavedAccountMetasLocked(dataDir)
+	} else {
+		existing, err = listSavedAccountsLocked(dataDir)
+	}
 	if err != nil {
 		return err
 	}
-	backend := getAccountVaultBackendLocked(dataDir)
 
 	for _, rec := range incoming {
 		matchedIdx := -1

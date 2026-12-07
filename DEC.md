@@ -392,3 +392,127 @@ WSL 重载检测只读取明确目标发行版与用户的进程，守护进程�
 
 发布与历史清理共用远端执行权，并发任务立即提示冲突退出，不自动排队。
 同版本同内容自动校验续传并补完发布；文件内容不同必须递增版本，不清空或覆盖同版本目录。
+
+## CMD 文件路径粘贴
+
+CMD 文件路径包含 `!` 时保留当前终端，不猜测可在运行中切换的延迟变量展开状态；提示用户关闭延迟展开后手动粘贴，并提供「复制原路径」按钮，不自动更换 Shell 或执行命令。
+
+## 2026-12-06（北京时间）Windows Terminal 全量深度对标与次世代原生终端工作台决策（用户选择器确认）
+
+基于对 `D:\code\github\windows_terminal` 的 9 域源码级深度对标与零 MyGo 框架补丁约束，经用户 7 项选择器拍板确定以下长期产品与架构决策：
+
+1. **极致满配覆盖范围与死代码清理**：
+   - 一次性推进 P0 + P1 + P2 全部零补丁原生特性（显式跳过 DefTerm COM 劫持、Azure Cloud Shell、VT52/DRCS/VT420 宏、动态 GIF 与彩虹边框等非目标项）；
+   - 彻底清理 `modules/terminal/ui` 中历史废弃文件 `widget.go` 与 `highlight.go`（-2,247 LOC），统一主终端、代码工作台嵌入式终端与 SSH 终端的三端能力对等（共享 `termkit` 粘贴/链接防护、快捷键、音效与主题内核）。
+2. **ConPTY 底座、OSC 全协议栈与零污染 Shell 集成 (`internal/drivers/terminal/kit`)**：
+   - **ConPTY 增强**：外置现代 `conpty.dll` 自动启用 `PSEUDOCONSOLE_GLYPH_WIDTH_GRAPHEMES (0x08)`（低版本安全回退 `0`）；每次启动/重连均经 Windows 4 层注册表实时重载环境变量并自动注入 `WT_SESSION` / `WT_PROFILE_ID`（`WSLENV` 自动过滤 `PATH` 防止污染）；
+   - **OSC 状态机**：内置 `TerminalStreamSniffer` 实时解析 `OSC 9;4` 任务栏进度（多窗格优先级聚合）、`OSC 9;9` / `OSC 7` 工作目录追踪、`OSC 9;12` / `OSC 99` 通知、`OSC 133` Shell Integration 命令标记、`OSC 1337`（`SetUserVar` / `ClearScrollback`）与 `OSC 9001` 主题提示，并内置环形命令历史与命令缺失 Quick Fix 联动环境管理；
+   - **零污染 Shell 集成**：默认开启会话级临时初始化脚本自动注入 PowerShell、WSL bash/zsh 与 Git Bash 的 `OSC 133` 提示符标记（绝不修改用户 `~/.bashrc` / `~/.zshrc` / `$PROFILE`，设置可开关）；
+   - **配置与生态**：兼容 Windows Terminal JSON Fragment 扩展与 `updates` GUID 补丁、多渠道 `pwsh` 自动发现与版本降序排序、Visual Studio DevCmd/DevShell、以及 `~/.ssh/config` 远端 Profile 发现；支持 `agent_deck term <cmd> ; <cmd>` 串联复合命令与 `\;` 转义。
+3. **粘贴安全、超链接防钓鱼与 `closeOnExit` 进程重连防护**：
+   - **粘贴防护**：强制剥离危险 C0/C1 控制字符（关闭 PSReadLine `Shift+Insert` 绕过通道）、支持首尾空白修剪、`multiLinePaste = automatic` 与 `largePaste`（>5 KiB）安全确认弹窗（最多 512 字符预览，关闭后即时清零）；
+   - **链接安全**：`safeUriSchemes` 白名单校验、默认拦截远程 UNC（放行本地 WSL `\\wsl$\`/`\\wsl.localhost\`）、`%PATHEXT%` 可执行文件二次确认，以及底部 `HoveredLink()` 预览条配合 `golang.org/x/net/idna` 的 IDN Punycode 仿冒域名告警；
+   - **退出与重连 (`ReconnectableConn`)**：完整实现 `closeOnExit` 四档（`never` / `graceful` / `always` / `automatic`，默认 `never`）；进程退出保留历史输出，按 `Enter` 发送 `DECSTR` 原地热重建 ConPTY 而不丢回滚历史，按 `Ctrl+D` 关闭窗格；同步支持只读模式与右侧 VT 原始字节流调试分屏（Debug Tap）。
+4. **会话持久化、150 项撤销关闭与多窗口形态**：
+   - **会话恢复**：默认开启 `layout_and_content`（每 5 分钟定时与退出落盘至 `<DataRoot>/state/`，重启还原递归分屏树、CWD 与带 `[Restored <timestamp>]` 分隔线的 ANSI 历史输出，单窗格设上限且**严禁持久化管理员提权窗格内容**；可在设置切换 `layout_only` 或 `off`）；内置 150 条 `Ctrl+Shift+T` 撤销关闭栈；
+   - **Quake 与 Tab 撕出**：提供轻量顶部 50% 失焦自动隐藏并跟随鼠标显示器的 Quake 下拉终端（全局热键可自定义），以及不杀 ConPTY 的原生实时 Tab 撕出独立窗口与一键归位主窗能力；
+   - **UAC 提权隔离**：主进程始终保持普通用户权限以保护 Windows OLE 拖拽能力，提权 Profile 经 `--elevated-terminal` 启动独立受管提权终端窗口并标注 UAC 盾牌徽章。
+5. **交互效率、Kage 视觉质感与系统深度集成**：
+   - **49 项快捷键与命令面板**：`kit/fuzzy` 引入 fzf V2 Smith-Waterman 模糊匹配与高亮；命令面板支持中英双语匹配（`LanguageNeutralName`）、实时主题预览与 `Esc` 无痕回滚、以及 `>` 内联终端复合命令模式；支持全部 49 项终端动作、`unbound` 显式解绑、`multiple_actions` 宏序列、冲突检测与四向几何分屏焦点/互换；
+   - **富文本复制与 Markdown 联动**：支持 `CF_HTML` + `RTF` + 纯文本同步写入系统剪贴板；Chat / Sessions / MCP 规则的 Markdown 代码块内置一键「粘贴到终端（绝不自动追加回车）」与「在新终端运行」；命令向导抽屉自动向上发现项目级 `.deck_snippets.json` / `.wt.json` 片段；
+   - **视觉与系统入口**：默认开启柔和的 `unfocusedAppearance` 非聚焦窗格降亮；内置 Retro CRT 与 Soft Glow Kage GPU 着色器、Mica / Acrylic / Mica Alt 亚克力材质与透明度调节、静态自定义背景图、可视化响铃闪烁与自定义 WAV 铃声列表（均默认关闭、一键启用）；集成 Windows 任务栏进度、Jump List、DWM 边框着色与 HKCU/NSIS 资源管理器右键「在此处用 AgentDeck 打开」菜单（16 语安装包可选组件 + 卸载自动清理）。
+6. **WSL 零污染引导加固与单项目目录多终端兼容 (`shell_integration.go` + `code_workspace/ui/multi_terminal.go`)**：
+   - **WSL 启动零污染引导**：统一改用 `wsl.exe -e /bin/sh -c`（`--exec`）直连 `/bin/sh` 杜绝 `wsl.exe --` 经外层登录 Shell 二次展开 `$ad_sh` 引发的退出码 126 失败；`zsh` 提示符使用 `$'\e]133;A\a'` 真实 ESC 字节，且 `.zshenv`/`.zprofile`/`.zshrc` 均经临时文件原子 `mv -f` 替换消除并发多终端启动竞态。
+   - **单目录高密度多终端组织与防挤压**：同目录同类终端自动分配最小空闲编号（`#2`/`#3`…）并支持双击/右键内联重命名；修复 Dock/Canvas 层叠（Cascade）滑动窗口定位偏移并对 Vertical/Spine 实施上限收折（顶部统一保留可滚动层条，确保活跃终端始终保留 ≥65% 可视面积）；画布项目区支持「按环境 / 按角色 / 按子目录」拆堆与 2–4 列自适应多列平铺网格。
+   - **智能护航与高频操控**：`termkit.AdaptiveScrollbackBytes` 按总窗格数自适应回滚缓冲（1–8 个 32 MiB、9–16 个 8 MiB、17+ 个 4 MiB）；重启恢复采用「前台 1 个立即拉起 + 后台其余零进程懒启动待机（点击或错峰批量拉起，提权窗格严禁落盘内容）」；侧栏目录终端数徽章支持一键展开子列表（含模糊过滤、末行预览、跳转聚焦、清理已退出、本目录批量关闭）及单目录多终端编排模板一键保存/复现。
+7. **极速冷启动优化、单行合并顶栏极简减法与上下终端坞同步路径隔离（用户选择器确认）**：
+   - **启动关键路径加速**：`storage.OpenHub` 四大独立引擎（Turso MVCC / Pebble v2 / DuckDB 2.0 LTS / Zvec + SQLite FTS5）并发初始化（实测开库 `208–424ms → 87ms`）；`termkit.DiscoverProfilesWithOptions` 引入进程内短 TTL 缓存与子探测并发消除 `terminal/ui` 与 `code_workspace/ui` 双次扫描；`gitops.DetectRepoStatusSummary` 增加本地 `.git` 零子进程快速剪枝并省去侧栏徽章多余 `diff --numstat`，配合 `gitWorkspaceUIState` 2 并发信号量与 450ms 首帧错峰，根治多项目（50+ 目录）首帧并发 `git.exe` 风暴；桌面启动期会话恢复先以零开销懒占位完成 `Init`，`RevealInitialWindow` 后异步拉起前台 ConPTY，并将非会话首页的 SQLite 全量会话读取与全局 `RefreshAll()` 错峰挪至首帧显现后执行（`AgentDeck starting → shell initialized` 实测 `390–1750ms → 202ms`，首窗显现 `515ms`）。
+   - **垂直高度优先 UI 大减法与合并顶栏**：工作台顶栏由 16 键精简为单行 36px 统一顶栏（10 种布局收进带图标「布局 ▾」下拉菜单，Worktrees/场景快照/隐藏文件收进「更多 ▾」菜单），宽屏终端坞模式直接合并原第二行顶部终端栏至主顶栏、单终端时自动隐藏图层条、上下区「默认预设 + 启动 + 临时启动」合为单键「+ 启动 | ▾」组合键、移除卡片头/叠放条/左侧边栏全部重复入口与多余自明文字（`区 N`、`M 分屏`、`点击置顶`、`叠组 N`、`N 叠` 等），次要操作统一收归右键菜单。
+
+## 2026-12-06（北京时间）「网络检查」全球数据包链路地图、免管理员 MTR、实时外连与 AI 出口体检强化决策（用户选择器确认）
+
+1. **满配四维强化架构（严守 L2 `drivers/sysnet` → L3 `modules/network` → `modules/network/ui` 四层单向依赖）**：
+   - **原生免管理员底层探测 (`drivers/sysnet/traceroute*.go`, `connections*.go`)**：Windows 端零 UAC、零黑框子进程直调 `iphlpapi.dll` 的 `IcmpSendEcho`（TTL 1..32 逐跳探测 + 禁 ICMP 终端自动 TCP 回退）与 `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` 实时枚举本机 IPv4/IPv6 `ESTABLISHED`/`SYN_SENT` 外连并按进程分类（AI Agents / 代理 / Node / 浏览器 / 其他）。
+   - **三层混合 GeoIP + 骨干线路识别 + 离线世界地图真源 (`modules/network/geoip.go`, `world_map_data.go`, `route_trace.go`)**：内置离线世界大陆与主要岛屿闭合轮廓（同时光栅化衍生赛博点阵地图保证像素级对齐）、Cloudflare 80+ 机场码坐标、私网/Fake-IP(`198.18.x`) 智能本地锚定、权威骨干与云厂线路标签识别（`CN2 GIA` / `CT 163` / `CU 9929` / `CU 4837` / `CMI` / `Cloudflare` / `AWS` / `Google` / `NTT` 等），异步批量公共 GeoIP/ASN 补全（`ip-api.com/batch` + `ipwho.is` 降级）并复用 Pebble v2 KV 24h 持久化缓存。
+   - **双风格原生 GPU 交互世界地图 (`modules/network/ui/map_canvas.go`, `view_map.go`, `map_state.go`)**：在「网络检查」新增独立「链路地图」子页签（第 2 位），内置 **路由追踪 MTR / 连通性全景飞线 / 本机实时连接** 三模式切换与 **「精密矢量轮廓 / 赛博点阵」** 双离线底图热切；支持大圆弧线跨日期变更线拆段、60fps 动态彗星尾流光数据包粒子（暂停或空载严格零动画帧唤醒）、鼠标滚轮缩放/左键拖拽/一键聚焦、悬停玻璃感浮动详情卡、隐私打码与每跳行内延迟火花图。
+   - **出口画像/AI 地区解锁体检与瀑布条联动 (`modules/network/exit_audit.go`, `view_network.go`)**：在「连通性诊断」顶部增加可折叠「网络出口画像与 AI 可用性体检卡」（国内外双出口 Geo/ASN/机房类型、IPv4/IPv6 双栈、HTTP/2、TLS 1.3、TUN/Fake-IP、DNS 泄漏判定及 OpenAI/Claude/Gemini/xAI/GitHub 5 大 AI 服务地区可用性徽章）；每行诊断结果升级为彩色分段瀑布条（DNS/TCP/TLS/TTFB）并附带带文字标签的「追踪 / DNS / TLS / 重测」跨工具一键钻取；全量 75 项新增词条覆盖 16 语及阿拉伯语 RTL 安全镜像。
+   - **上下终端坞同步按项目目录隔离 + 右键双坞启动**：宽屏终端坞默认开启上下区同步按当前选中项目目录隔离（`BottomScopeProject = true` + `ScopeInitialized` 迁移，各目录独立记忆顶部活跃卡片与底部活跃区，切换路径即切至干净独立终端工作区、原路径终端后台保活，支持一键切换「全部项目」）；工作区根目录与子目录/文件右键菜单均提供「在顶部终端坞打开 ▸」与「在底部终端坞打开 ▸」（含默认预设与完整 Windows/WSL/Agent 二级选择）。
+
+
+## 2026-12-06（北京时间）面向 2025–2026 AI 编程 Agent 新兴威胁的全链路安全加固与提醒体系决策（用户 6 项选择器确认）
+
+针对 2025–2026 年爆发的 TrustFall 仓库配置自动执行、MCP 工具投毒与 Rug Pull、Rules/Skills 隐形 Unicode 后门、Localhost DNS Rebinding / 跨站劫持、第三方中转模型降级与密钥外泄、Agent 死循环烧钱（DoW）及高危 CLI CVE 等真实威胁，按四层同心圆零水平耦合架构全量落地 P0 + P1 + 高性价比 P2 防线：
+
+1. **L0 零业务依赖共享安全原语 (`internal/kit/secguard`)**：
+   - 统一收敛隐形 Unicode 扫描与安全剥离（覆盖 Unicode Tags `U+E0000..U+E007F` + 变体选择符补充区 `U+E0100..U+E01EF` + BiDi 双向控制符 + 零宽字符，自动保留文件首 BOM 与合法 Emoji ZWJ 序列）；
+   - 静态投毒规则扫描器（提示词覆盖、隐瞒指令、敏感路径外泄指令、`curl|sh` / `irm|iex` / `powershell -enc` / LOLBin / 未锁版本 `npx -y` 与 `uvx`）；
+   - 高置信度凭据扫描/脱敏器（PEM 私钥、AWS/GitHub/Anthropic/OpenAI/Google/Slack/Stripe/数据库 URI，过滤占位示例）；
+   - 毫秒级有界仓库安全哨兵 `ScanRepoSecurity`（识别 `.mcp.json` / `.claude/settings*.json` / `.gemini/.env` / `.cursor/mcp.json` / `.codex/config.toml` / `.vscode/tasks.json (folderOpen)`、项目规则/技能隐形投毒及未加入 `.gitignore` 的本地 AI 敏感痕迹，并生成内容指纹供信任校验）。
+2. **P0 自身安全边界加固（兼容环回零配置、封堵跨站与环境变量泄漏）**：
+   - **本地代理网关 (`modules/gateway`)**：移除非本地来源的 `Access-Control-Allow-Origin: *`，拒绝非环回且未入 `allowed_origins` 白名单的浏览器 `Origin`（HTTP 403），环回监听时校验 `Host` 头防御 DNS Rebinding，监听非环回地址（如 `0.0.0.0`）且未启用鉴权/令牌时 fail-closed 拒绝启动；
+   - **内置 HTTP MCP Server (`modules/mcp_server`)**：拒绝空 `Host` 与非环回 `Origin`（HTTP 403），`POST /mcp` 与 `/notify` 强制要求 `Content-Type: application/json`（HTTP 415，封堵浏览器简单请求 CSRF），提供可选本机 Bearer Token（`mcp_server_auth_token`，`agent_deck mcp-serve` 与 `notify` 自动透传，设置页支持一键生成/保存/清除并同步写入客户端 JSON 片段）；
+   - **Stdio MCP 体检隔离 (`modules/mcp_sync/mcp_audit.go`)**：探测子进程改为最小系统环境变量白名单 + 该 MCP 显式 `Env`，彻底杜绝将宿主 `ANTHROPIC_API_KEY`/`OPENAI_API_KEY`/`AWS_*`/`GITHUB_TOKEN` 泄漏给待体检 MCP；
+   - **终端粘贴防钓鱼升级 (`drivers/terminal/kit/paste_guard.go`)**：复用 `secguard` 补齐 Unicode Tags 隐形字符、`powershell -enc`、LOLBin 与未锁版本包执行拦截。
+3. **P1 + P2 核心产品安全提醒与防护闭环**：
+   - **网关运行时护栏 (`modules/gateway/security_guard.go` + `ui/security_view.go`)**：滑动 60 秒窗口检测同 Agent 高频重复请求/突发 RPM/Token 飙升（默认告警，可一键开关自动 `429` 熔断）、上游响应真实 `model` 与请求模型族/档位比对检测疑似模型降级、非环回 `http://` 明文中转红标、以及发往第三方中转的出站密钥检测（支持「告警 / 自动脱敏 / 拦截 / 关闭」四档，默认告警）；
+   - **MCP Rug Pull 指纹 + Rules/Skills 投毒扫描 + 凭据外泄预设 (`modules/mcp_sync`)**：持久化各 MCP 的规范化 `tools/list` SHA256 指纹与工具摘要至 `config/mcp_fingerprints.json`，检测后续定义突变（Rug Pull）展示 Diff 并支持「接受新指纹」，检出高危投毒或 Rug Pull 时同步前强确认；Rules/Skills 编辑器与详情页内置静态扫描告警条与「一键清除隐形字符」（写前自动快照）及同步前确认门禁；安全策略预设新增 `credential_exfil_guard`（屏蔽 `.env`、`~/.ssh/*`、`~/.aws/*`、`~/.kube/*` 与远程管道执行）；
+   - **Agent 高危 CVE 安全基线 (`drivers/agents/security_advisories.go` + `modules/agents/ui`)**：内置官方高危 CVE 最低安全版本基线（Gemini CLI `0.39.1` `CVE-2026-12537`、Claude Code `2.1.163` `CVE-2026-54316` 等）并支持可选在线 JSON 订阅（`security_advisories_url`，ETag 缓存 + SHA256 校验，默认离线）；命中时将首页版本胶囊升级为醒目红色「安全更新 · CVE」并展示漏洞详情直达官方更新；
+   - **仓库安全哨兵与脱敏环境启动 (`modules/code_workspace/ui`, `modules/terminal/ui`, `drivers/terminal/kit/env_sanitize.go`)**：代码工作台切入项目后台毫秒级扫描并展示顶部非阻塞警示条（审查风险 / 清除隐形字符 / 补全 `.gitignore` / 信任此项目，指纹变动自动失效）；工作台与终端指挥塔启动 AI Agent 前若存在未信任高危仓库配置，弹出确认框提供「脱敏环境启动」（自动剥离 AWS/Azure/GitHub/npm/PyPI 及其他 Agent 密钥并同步清理 WSL `WSLENV` / `unset`，仅保留目标 Agent 自身凭据）或「信任此项目并启动」；全量 72 项新增词条覆盖 16 语并通过 Go AST 架构与多语完整性守卫。
+
+网络检查的 AI 服务体检分别显示连通性与地区验证：未认证的 2xx/401/404/405 只表示接口可达，地区没有服务自身明确错误证据时显示未验证；不使用网页域名、其他服务出口或静态国家名单推断 API 地区限制。
+网络检查的实时连接列表与 GeoIP 定位使用独立任务：列表每三秒刷新不取消进行中的定位，切换代理、离开地图或退出时取消对应任务并拒绝迟到结果。
+
+## 2026-12-06（北京时间）全栈极致性能优化与量化防复发体系决策（A1–A6，用户 6 项选择器确认）
+
+经 9 路并发 Agent 全仓审计并经用户通过 6 项最佳实践选择器拍板，按 L0→L4 四层同心圆零水平耦合架构全量落地 5 浪（Waves A–E）改造，并将 8 条高频性能反模式量化红线写入 [AGENTS.md](AGENTS.md) 与 [CLAUDE.md](CLAUDE.md) 长期固化：
+
+1. **核心架构决策（A1–A6）**：
+   - **A1（DuckDB 驱动解耦与开发动态链接）**：将 `duckdb-go/v2` 收口至独立驱动包 `internal/core/storage/duckdbdriver`（`cmd/agent_deck` 与需要 DuckDB 的测试按需注册），UI/业务包彻底脱离 `100 MB libduckdb.a` 链接税；开发与测试期经 `app/scripts/fetch_native_libs.ps1` 拉取校验官方 DuckDB v2.0.1 `duckdb.dll` 至隔离目录 `app/lib/duckdb_dev/` 并由 `app/scripts/run_go_dev.ps1` 注入 `-tags duckdb_use_lib`，**Release 构建（`build.ps1` / `package.ps1`）严格保持 100% 静态单文件发布并由 `objdump` 自动守卫零 `duckdb.dll`/`libstdc++`/`libgcc_s`/`libwinpthread` 依赖**（`cmd_guide/ui` 链接耗时 `6,850 ms → 2,486 ms`，`core/storage` 开发链接 `2,428 ms`，Release 构建 `20.33s`）。
+   - **A2（SFTP 引擎收口 L2 + 并发流水线）**：统一抽离纯协议引擎至 `L2 internal/drivers/sftp`（删除 `modules/ssh/ui/sftp_*.go` 168 KB 重复实现），默认启用 `UseConcurrentReads/Writes` 并发读写流水线、远端 `head -c | sha256sum` 续传校验（平滑回退）与单次 RTT 目录差异比对。
+   - **A3（SSH 终端引擎单锁解耦与缓存）**：重构 `drivers/terminal/emu` 与 `modules/ssh/ui/term_widget`，将 `writeLoop` 与 `streamWriteLoop` 通过异步 TX 队列解耦彻底消除管道死锁，引入内联 FNV-1a 行哈希、静态帧快照缓存（命中 `144.23 µs → 23.56 ns`，**6,122×**）与防抖异步搜索。
+   - **A4（3D 官网 `website/` 极速渲染与瘦包）**：热点投影与鼠标视差改用 DOM `ref.style.transform` 零 React 重渲染；移除触发全屏二次渲染的 `transmission` 材质改用单趟 PBR `clearcoat`、合批 `InstancedMesh`（~252 → ~45 draw calls）、暗/亮双 PMREM 缓存复用与定格/离屏自动停 rAF（真 0 FPS）；拆分 `react_vendor` 并全量动态懒加载 `three_vendor` 与 14 份语种 JSON，`nunito_variable.ttf`（276.93 kB）转为子集化 `nunito_variable.woff2`（**79.86 kB，缩小 3.47×**），修复 Nginx `/assets/` 静态命中规则。
+   - **A5（`kit/i18n` 懒加载与无反射扫描）**：16 语词表改为按语种 `sync.Once` 懒加载 + 零反射扁平 JSON 扫描器，`errcode.go` 仅查已加载语种（启动解析 `76.50 ms / 48.94 MB / 311,974 allocs → 0.874 ms / 1.41 MB / 157 allocs`，提速 **87.5×**，内存降 **97.1%**，`i18n.T` **11.02 ns / 0 allocs**）。
+   - **A6（静置与托盘真 0 Hz 零唤醒）**：`core/instance/broker_windows.go` 改为事件驱动 `WaitForMultipleObjects(INFINITE)` 消除 40Hz 空转轮询；`core/host` 引入可选 `TickNeedChecker` 接口并在 `shell`、`gateway/ui`、`ssh/ui`、`agents/ui`、`network/ui` 接入，窗口隐藏或静置时 0 FPS 重绘。
+2. **全链路关键热路径实测提速（Windows 原生工具链，同硬件基线对比）**：
+   - **零无谓子进程 / Win32 直调**：`win_tweak.ListDefenderExclusions` `295.34 ms → <1 ms`（**>500×**）、`win_tweak.ListStartupItems` `27.00 ms → 0.519 ms`（**52.0×**）、`software_manager.ScanAppXPackages` `745.26 ms → 17.86 ms`（**41.7×**）、`win_tweak.Service.Scan` `1,291.45 ms → 111.69 ms`（**11.6×**）、`sysnet.ScanListeningPorts` `28.00 ms → 11.00 ms`（**2.55×**）、`30× netproxy.DetectProxyConfig` `1.54 ms → <1 µs`（**>1,500×**）。
+   - **存储、协议、搜索与树计算**：`DiskLens` 1M 节点安全筛选 `5.186 ms → 5.005 µs`（**1,036×**）；`Sessions` UTF-8 裁剪由 $O(N^2)$ `902.83 ms` 降至 O(1) 边界线性扫描 `44.61 µs`（2.30 GB/s）；`DuckDB AppendGatewayLogsBatch(200行)` `1,671–2,960 ms → 65.35 ms`（**25.6×–45.3×**）；`DuckDB ReadGatewayLedger(10.4k行)` `73.00 ms → 35.35 ms`（**2.07×**）；`FuzzyRank 5000` MissHeavy `11.87 ms → 0.300 ms`（**39.6×**）/ Hit100 `6.16 ms → 0.550 ms`（**11.2×**）；`applog.RedactString` 清洁日志 `36.1–59.1 µs → 2.32 µs / 0 allocs`（**15.6×–25.5×**）；`storage.EmbedText128(50KB)` `1,912 µs → 442.5 µs`（**4.32×**）；`Anthropic DecodeRequest(4MB)` `52.41 ms → 19.84 ms`（**2.64×**）；`Gateway` 清洁同协议转发实现指针原址零拷贝（`3.4–4.8 µs / 0 allocs`，1.48–1.87 GB/s）。
+3. **长期防复发保障**：
+   - 在 10 个核心包固化永久 `perf_bench_test.go` 基准套件；`app/arch_guard_test.go` 引入 `sync.Once` AST 缓存（4 项守卫合计 `~0.21s`）；205 个安全隔离单测并行化（`t.Parallel()`）；8 条量化性能红线已固化至 `AGENTS.md` 与 `CLAUDE.md`。
+
+## 2026-12-06（北京时间）「驱动管理」与「垃圾清理」两大独立垂直业务积木架构决策（经 19 个开源仓库审计与 2 轮选择器确认）
+
+完成全网 19 个主流开源驱动管理与清理项目克隆审计（`ref/`，严格规避 GPL/Non-Commercial/EULA 污染，100% 自主净室实现），新增 2 个独立 L3 垂直业务积木挂入「环境与诊断 (`GroupTools`)」，严格保持 **`internal/shell` 零改动**、**黄金可删性（删 1 目录 + 删 1 行注册 = 编译全绿）** 以及 **零回归重构旧模块**：
+
+1. **全新 L0 共享底座与 L2 驱动层**：
+   - **`L0 kit/winfs`**：回收站零子进程查询与清空（`SHQueryRecycleBinW` / `SHEmptyRecycleBinW`）、`BitBucket\Volume\{guid}` 策略/容量预检、COM `IFileOperation`（`FOFX_RECYCLEONDELETE`）、句柄级零 TOCTOU 安全删除（`GetFinalPathNameByHandleW` + `FileDispositionInfoEx`）。
+   - **`L0 kit/winelev`**：编译期白名单受限提权任务调度（`--internal-elevated-op`），基于受限 DACL Named Pipe + 事件驱动 `WaitForMultipleObjects(INFINITE)` + 父 PID 与请求 SHA-256 摘要校验 + `KILL_ON_JOB_CLOSE` Job Object，内置零 PowerShell 的 `srclient.dll!SRSetRestorePointW` 系统还原点创建。
+   - **`L2 drivers/hwids`**：嵌入压缩离线 `pci.ids.gz` / `usb.ids.gz` / `pnp.ids.gz`（按需 `sync.Once` 懒加载，查找 `436 ns/op`），按设备绑定子系统 ID 并精准处理 Windows `SUBSYS_<SubDev><SubVen>` 反序，映射主流硬件原厂官方支持门户。
+   - **`L2 drivers/windrv`**：零子进程原生 `drvstore.dll`（带双读 `ClassGuid` ABI 布局自检，校验失败自动降级只读）+ `cfgmgr32.dll` 硬件枚举与设备启停/幽灵清理 + `wintrust.dll` Authenticode 验签 + `newdev.dll!DiRollbackDriver` 回滚 + WUA COM 官方更新频道 + 按需 Microsoft Update Catalog 客户端（ASP.NET PostBack 按 `LastUpdated` 降序 + 7 天跨分支防回滚 + 微软下载域名白名单 + CAB 解包与 `.cat` 验签 + HWID 匹配）+ SHA-256 清单备份/还原。
+   - **`L2 drivers/winclean`**：内置 100% 自研零注册表规则、强保护路径/Reparse Point 防御、20+ 语言冷项目构建产物扫描器（`nextTo` + `contains` + `pnpm` 硬链接提示）、外部 `Winapp2.ini` 零注册表 + 55+ 高危词净化过滤器、原生 STA COM `IEmptyVolumeCache2` 白名单处理器、SCM 启停 `wuauserv`/`bits` 清理 `SoftwareDistribution\Download`、以及四重门控 + `msi.dll`/注册表双源 + 128 位 `FILE_ID_INFO` 的孤儿 MSI/MSP 隔离区扫描与还原。
+2. **L1 跨模块窄端口与 L3 独立积木**：
+   - 在 `core/host/domain_ports.go` 扩展 `EcoCachePort`（由 `env_manager/ui` 注册）与 `DiskLensBridgePort`（由 `disk_lens/ui` 注册），通过事件总线 `DriverStoreChangedEvent` 实现双向联动而不产生任何 L3 水平 `import`；
+   - **`modules/driver_manager`（`host.ModuleDrivers`，`Ctrl+Shift+M`）**：纯官方路线（零第三方私服），提供「硬件与设备 / DriverStore 仓库 / 官方更新 / 备份与还原 / 问题诊断」5 子页签与侧滑详情抽屉；
+   - **`modules/junk_cleaner`（`host.ModuleCleaner`，`Ctrl+Shift+J`）**：分级透明清理（安全推荐 / 需人工确认 / 开发冷构建产物 / 重型系统维护 / 记录与规则），明确承诺「零注册表清理 / 严格保留登录态与 AI 记忆 / 默认先入回收站」；
+   - 全量新增 368 条 `t_*` 词条同步补齐全部 16 种语言并通过 Windows 原生 `go vet`、16 语完整性与 AST 架构门禁、无头 GPU（Light/Dark/RTL）渲染测试及 `-tags mygo_noinspector` 实机构建冒烟验收。
+
+普通垃圾清理确认后关闭确认弹窗，在主页面展示进度、取消入口与完成报告；取消必须等待后台实际收尾，期间禁止重复清理或启动遮挡取消入口的扫描。
+驱动安装、还原、MSI 隔离及重型维护执行期间，主动退出必须等待任务完成；宿主不得通过重试保存或放弃退出绕过执行中的任务，也不因用户主动退出而中断系统变更。
+
+## 2026-12-07（北京时间）代码工作台子项目智能隔离、零跳动 VS Code 目录树与顶坞批量管理决策（用户 4 项选择器确认）
+
+1. **智能子项目感知与手动容器目录标记（A1，`modules/code_workspace/project_scope.go` + `ui/dock.go`）**：
+   - 新增纯逻辑项目特征探测（`ListDirEntriesWithMeta` 在目录扫描同一次 `os.ReadDir` 中复用结果、零额外系统调用，识别 `.git`、`go.mod`、`package.json`、`Cargo.toml`、`pyproject.toml`、`pom.xml`、`*.sln` 等项目标记）；
+   - 工作区根目录或嵌套目录若本身不含项目标记、且存在直接子目录（或右键手动设为「项目集合容器」`ContainerFolders`），自动将直接子目录视为独立子项目并支持多级嵌套容器；浏览普通源码子目录（如 `app/internal`）仍保持所属项目终端上下文不丢失，遇独立 `.git` 子仓、右键「聚焦本目录终端」（`ScopedSubDirs`）或该目录已存在专属终端时精确聚焦该子目录；
+   - 上下终端坞同步升级为项目/子项目双层作用域隔离与记忆（`activeDockScope`），跨 Windows 路径、WSL `/mnt/<drive>` 与 `\\wsl.localhost\<distro>` 统一精准配对；空子项目即刻呈现对应子项目名的洁净启动引导视图。
+2. **零跳动 VS Code 风格虚拟化目录树与 Sticky Scroll（A2 + A3，`ui/sidebar_tree.go`）**：
+   - 根治目录树展开点击位偏移：展开状态键按工作区根目录作用域隔离（`dir::<folderID>::<path>`，消除同一路径既作独立根目录又作容器子目录时的联动展开跳动）；采用虚拟化 `ui.List` + 版本号缓存拍平行模型（`TreeRevision`，热路径缓存命中 `0 allocs/op`）+ 行键锚定滚动补偿 + 固定均匀行高与占位边框 + 会话内 `FolderSortRecent` 行序稳定锁；
+   - 补齐 VS Code 缩进参考线、顶部浮层粘性父级标题（Tree Sticky Scroll，最多 4 层、覆盖渲染杜绝视口高度抖动）、一键全部折叠、单次点击展开、以及根目录与子目录完全一致的终端计数/状态徽章与可展开行内终端子列表。
+3. **顶部终端坞工作区内一键批量关闭、叠放卡内 `+ 标签` 恢复与左上角版本号（A4，`ui/dock.go` + `ui/stack_styles.go` + `ui/view.go` + `shell/layout.go`）**：
+   - 顶部终端坞图层条新增带文字标签的「关闭顶部 ▾」（同步收口至顶栏「更多 ▾」、「+ 启动 ▾」与顶部模式胶囊右键菜单），明确区分「关闭当前范围顶部终端 / 关闭本工作区全部顶部终端 / 仅清理已退出」，运行中进程弹出二次确认且严格隔离后台其他工作区；
+   - 恢复叠放终端卡片头与底坞卡片可见的带文字标签「`+ 标签` | `▾`」组合按钮，支持一键新建同卡多 Tab 并切换；
+   - 控制台侧栏、代码工作台侧栏及侧栏收起态顶栏左上角统一展示单整数应用版本号徽标（`updater.DisplayVersion()`），全部 18 条新增词条完整覆盖 16 语种。
+4. **三端统一终端滚动条可配置、工作区默认显示点文件、Git 忽略着色与 Jenkinsfile 语法高亮（用户 3 项选择器确认）**：
+   - **三端统一终端滚动条（`core/config` + `drivers/terminal/kit/scrollbar_tracker.go` + `drivers/terminal/theme/scrollbar.go` + `modules/ssh/ui/term_widget.go`）**：`TerminalConfig` 新增 `scrollbar_mode`（`always` / `hover` / `hidden`，默认 `always`）、`scrollbar_width`（`4..20` DIP，默认 `10` 对应 14px 轨道）、`scrollbar_style`（`rounded` 圆角胶囊 / `square` VS Code 直角贴边）与 `scrollbar_track`（`auto` / `always` / `hidden`）；主终端与代码工作台通过零分配 `ui.Themed` 派生主题注入 MyGo 原生 `ScrollbarStyle` 并辅以无闪烁 `DrawOver` + 轻量 `ScrollbarTracker` 实现「始终显示」接力绘制（零框架补丁），SSH 终端同步接入配置并补齐鼠标拖拽滑块与轨道跳转；外观中心「光标与交互」新增实时可预览配置卡并在代码工作台「更多 ▾」提供直达入口。
+   - **工作区开发者友好默认文件树（`modules/code_workspace/types.go` + `ui/sidebar_tree.go`）**：默认显示全部 `.` 开头点文件与目录（`.env`/`.gitignore`/`.github`/`.vscode`/`.claude` 等），仅默认隐藏 `.git` 内部目录（对齐 VS Code），旧工作区经 `ShowHiddenInitialized` 自动迁移生效；菜单支持独立切换「隐藏文件」与「显示 .git 内部目录」。
+   - **纯 Go `.gitignore` 规则引擎与容器子仓着色（`drivers/git/gitignore.go` + `modules/code_workspace/ui/git_state.go`）**：零子进程实现完整 `gitignore(5)` 语义（`.git/info/exclude`、根与多级子目录 `.gitignore`、`!` 反选、`/` 目录限定、`**` 通配与祖先目录短路），后台异步加载确保 `View()` 零磁盘 I/O；同步支持容器目录内嵌套子项目 Git 仓库自动识别与祖先目录脏态向上传播，命中忽略的文件/目录与图标自动灰显降权。
+   - **Jenkinsfile / Groovy 等开发格式高亮（`modules/code_workspace/ui/editor_lang.go` + `core/uikit/file_icons.go`）**：补充 `Jenkinsfile`/`Jenkinsfile.*`/`*.jenkinsfile`/`*.groovy`/`*.gradle`（保留 `.gradle.kts` 为 Kotlin）、`.gitignore`、`.env*`、`PowerShell (.ps1/.psm1/.psd1)`、`Dockerfile.*` 与 `Makefile.*` 的完整词法高亮、括号配对与图标映射，新增 23 条词条完整覆盖 16 语。

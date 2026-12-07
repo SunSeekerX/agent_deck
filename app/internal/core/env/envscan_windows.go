@@ -226,11 +226,11 @@ func probeWSLDistroSync(distro string) []Environment {
 	var cands []wslUserCand
 
 	rootDir := filepath.Join(uncRoot, "root")
-	if info, rerr := os.Stat(rootDir); rerr == nil && info.IsDir() {
+	if exists, hasAgents, _ := probeWSLHomeDir(rootDir); exists {
 		cands = append(cands, wslUserCand{
 			user:       "root",
 			homeDir:    rootDir,
-			hasAgents:  hasAgentFootprint(rootDir),
+			hasAgents:  hasAgents,
 			isRealHome: true,
 		})
 	}
@@ -243,11 +243,12 @@ func probeWSLDistroSync(distro string) []Environment {
 			continue
 		}
 		userHome := filepath.Join(homeBase, user)
+		_, hasAgents, hasProfile := probeWSLHomeDir(userHome)
 		cands = append(cands, wslUserCand{
 			user:       user,
 			homeDir:    userHome,
-			hasAgents:  hasAgentFootprint(userHome),
-			isRealHome: hasShellProfile(userHome),
+			hasAgents:  hasAgents,
+			isRealHome: hasProfile,
 		})
 	}
 
@@ -287,53 +288,107 @@ func probeWSLDistroSync(distro string) []Environment {
 	return out
 }
 
-func hasAgentFootprint(homeDir string) bool {
-	probes := []string{
-		".claude",
-		".claude.json",
-		".codex",
-		".gemini",
-		".grok",
-		".cursor",
-		".kiro",
-		".copilot",
-		".cline",
-		".roo",
-		".hermes",
-		".pi",
-		".omp",
-		".kimi-code",
-		".kimi",
-		".openclaw",
-		".workbuddy",
-		".codebuddy",
-		".zcode",
-		".minimax",
-		".dsh",
-		".aider.conf.yml",
-		".continue",
-		".codeium",
-		".kilocode",
-		filepath.Join(".aws", "amazonq"),
-		filepath.Join(".config", "opencode"),
-		filepath.Join(".config", "goose"),
-		filepath.Join(".config", "antigravity"),
-		filepath.Join(".config", "zed"),
-		filepath.Join(".config", "cody"),
+var (
+	wslHomeAgentEntries = map[string]struct{}{
+		".claude":         {},
+		".claude.json":    {},
+		".codex":          {},
+		".gemini":         {},
+		".grok":           {},
+		".cursor":         {},
+		".kiro":           {},
+		".copilot":        {},
+		".cline":          {},
+		".roo":            {},
+		".hermes":         {},
+		".pi":             {},
+		".omp":            {},
+		".kimi-code":      {},
+		".kimi":           {},
+		".openclaw":       {},
+		".workbuddy":      {},
+		".codebuddy":      {},
+		".zcode":          {},
+		".minimax":        {},
+		".dsh":            {},
+		".aider.conf.yml": {},
+		".continue":       {},
+		".codeium":        {},
+		".kilocode":       {},
 	}
-	for _, rel := range probes {
-		if _, err := os.Stat(filepath.Join(homeDir, rel)); err == nil {
-			return true
-		}
+	wslConfigAgentEntries = map[string]struct{}{
+		"opencode":    {},
+		"goose":       {},
+		"antigravity": {},
+		"zed":         {},
+		"cody":        {},
 	}
-	return false
-}
+	wslAWSAgentEntries = map[string]struct{}{
+		"amazonq": {},
+	}
+	wslShellProfileEntries = map[string]struct{}{
+		".bashrc":       {},
+		".profile":      {},
+		".zshrc":        {},
+		".bash_profile": {},
+	}
+)
 
-func hasShellProfile(homeDir string) bool {
-	for _, f := range []string{".bashrc", ".profile", ".zshrc", ".bash_profile"} {
-		if _, err := os.Stat(filepath.Join(homeDir, f)); err == nil {
-			return true
+// probeWSLHomeDir 以单次 os.ReadDir(homeDir) 同时完成全部 Agent 足迹与 Shell 配置文件探测，
+// 仅在顶层未命中且存在对应子目录时再按需列举 .config / .aws，将 35+ 次串行 9P Stat 压缩为 1–3 次 RPC。
+func probeWSLHomeDir(homeDir string) (exists bool, hasAgents bool, hasProfile bool) {
+	entries, err := os.ReadDir(homeDir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			if info, serr := os.Stat(homeDir); serr == nil && info.IsDir() {
+				return true, false, false
+			}
+		}
+		return false, false, false
+	}
+
+	var hasConfigDir, hasAWSDir bool
+	for _, e := range entries {
+		name := e.Name()
+		if !hasAgents {
+			if _, ok := wslHomeAgentEntries[name]; ok {
+				hasAgents = true
+			}
+		}
+		if !hasProfile {
+			if _, ok := wslShellProfileEntries[name]; ok {
+				hasProfile = true
+			}
+		}
+		if name == ".config" && (e.IsDir() || e.Type()&os.ModeSymlink != 0) {
+			hasConfigDir = true
+		} else if name == ".aws" && (e.IsDir() || e.Type()&os.ModeSymlink != 0) {
+			hasAWSDir = true
+		}
+		if hasAgents && hasProfile {
+			return true, true, true
 		}
 	}
-	return false
+
+	if !hasAgents && hasConfigDir {
+		if sub, serr := os.ReadDir(filepath.Join(homeDir, ".config")); serr == nil {
+			for _, e := range sub {
+				if _, ok := wslConfigAgentEntries[e.Name()]; ok {
+					hasAgents = true
+					break
+				}
+			}
+		}
+	}
+	if !hasAgents && hasAWSDir {
+		if sub, serr := os.ReadDir(filepath.Join(homeDir, ".aws")); serr == nil {
+			for _, e := range sub {
+				if _, ok := wslAWSAgentEntries[e.Name()]; ok {
+					hasAgents = true
+					break
+				}
+			}
+		}
+	}
+	return true, hasAgents, hasProfile
 }

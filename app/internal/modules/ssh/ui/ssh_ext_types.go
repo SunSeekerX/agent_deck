@@ -126,9 +126,12 @@ type sshClusterModalState struct {
 	Command        string
 	TimeoutSecTxt  string
 	ConcurrencyTxt string
+	CanaryMode     bool
+	GroupedView    bool
 	Running        bool
 	Cancel         context.CancelFunc
 	Results        []sshcore.ClusterHostResult
+	Summary        sshcore.ClusterPhasedSummary
 	ExpandedHostID string
 	ErrMsg         string
 }

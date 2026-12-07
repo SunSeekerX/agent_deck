@@ -19,6 +19,7 @@ import (
 	"agent_deck/internal/drivers/terminal/emu"
 	"agent_deck/internal/kit/i18n"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -44,7 +45,7 @@ func (a *Module) connectNonSSHProtocolTabAsync(tab *sshTerminalTab, prof sshcore
 		return
 	}
 	a.touchSSHVaultActivity()
-	prof, _ = sshcore.ResolveEffectiveHost(prof, ws.folders)
+	prof, _ = a.resolveEffectiveHostWithSecrets(prof, ws.folders)
 	proto := prof.EffectiveProtocol()
 	cols, rows := 100, 30
 	if tab.widget != nil && tab.widget.lastCols >= 20 && tab.widget.lastRows >= 8 {
@@ -67,7 +68,7 @@ func (a *Module) connectNonSSHProtocolTabAsync(tab *sshTerminalTab, prof sshcore
 		execSSHID = strings.TrimSpace(prof.ProtocolCfg.Exec.SSHHostID)
 		if execSSHID != "" {
 			if rawHost, ok := a.findSSHHost(execSSHID); ok {
-				jumpHost, _ = sshcore.ResolveEffectiveHost(rawHost, ws.folders)
+				jumpHost, _ = a.resolveEffectiveHostWithSecrets(rawHost, ws.folders)
 				hasJumpHost = true
 			}
 		}
@@ -76,17 +77,36 @@ func (a *Module) connectNonSSHProtocolTabAsync(tab *sshTerminalTab, prof sshcore
 	dialTimeout := prof.EffectiveConnectTimeout() + 10*time.Second
 	tab.ConnectSeq++
 	connSeq := tab.ConnectSeq
-	dialCtx, dialCancel := context.WithTimeout(context.Background(), dialTimeout)
+	timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), dialTimeout)
+	dialCtx, releasePermit := ws.vaultLock.ConnectionContext(timeoutCtx)
+	dialCancel := func() { timeoutCancel(); releasePermit() }
 	tab.ConnectCancel = dialCancel
 
 	go func() {
-		defer dialCancel()
+		deliveryPending := false
+		defer func() {
+			if !deliveryPending {
+				dialCancel()
+			}
+		}()
 
 		var (
-			stream termemu.Stream
-			lease  *sshcore.Lease
-			err    error
+			stream       termemu.Stream
+			serialHandle *sshcore.SerialStream
+			lease        *sshcore.Lease
+			err          error
 		)
+		if err = dialCtx.Err(); err != nil {
+			a.updateUI(func() {
+				if a.sshWS == ws && !tab.UserClosed && ws.tabs[tab.ID] == tab && tab.ConnectSeq == connSeq {
+					tab.ConnectCancel = nil
+					tab.Connecting = false
+					tab.Connected = false
+					tab.StatusText = i18n.Tf("t_ssh_status_connect_failed", i18n.Args{"err": i18n.FormatError(err)})
+				}
+			})
+			return
+		}
 
 		switch proto {
 		case sshcore.ProtocolSerial:
@@ -104,7 +124,10 @@ func (a *Module) connectNonSSHProtocolTabAsync(tab *sshTerminalTab, prof sshcore
 					scfg.PortName = prof.Host
 				}
 			}
-			stream, err = sshcore.OpenSerialStream(scfg)
+			serialHandle, err = sshcore.OpenSerialStream(scfg)
+			if err == nil {
+				stream = serialHandle
+			}
 
 		case sshcore.ProtocolTelnet:
 			stream, err = sshcore.OpenTelnetStream(dialCtx, prof.Host, prof.EffectivePort(), cols, rows)
@@ -128,13 +151,13 @@ func (a *Module) connectNonSSHProtocolTabAsync(tab *sshTerminalTab, prof sshcore
 					lease, err = pool.Acquire(dialCtx, jumpHost)
 					if err == nil {
 						if dialCtx.Err() != nil {
-							pool.Release(lease.HostID, false)
+							pool.Release(lease.HostID, true)
 							lease = nil
 							err = dialCtx.Err()
 						} else {
 							stream, err = sshcore.OpenRemoteExecStream(dialCtx, lease, execCfg, proto, cols, rows)
 							if err != nil {
-								pool.Release(lease.HostID, false)
+								pool.Release(lease.HostID, true)
 								lease = nil
 							}
 						}
@@ -176,12 +199,21 @@ func (a *Module) connectNonSSHProtocolTabAsync(tab *sshTerminalTab, prof sshcore
 		if dialCtx.Err() != nil {
 			_ = stream.Close()
 			if lease != nil && pool != nil {
-				pool.Release(lease.HostID, false)
+				pool.Release(lease.HostID, true)
 			}
+			a.updateUI(func() {
+				if a.sshWS == ws && !tab.UserClosed && ws.tabs[tab.ID] == tab && tab.ConnectSeq == connSeq {
+					tab.ConnectCancel = nil
+					tab.Connecting = false
+					tab.Connected = false
+					tab.StatusText = i18n.Tf("t_ssh_status_connect_failed", i18n.Args{"err": i18n.FormatError(dialCtx.Err())})
+				}
+			})
 			return
 		}
 
 		sess := a.newBoundTermSession(tab, stream)
+		stopPendingClose := context.AfterFunc(dialCtx, func() { _ = sess.Close() })
 		if autoRecordLog {
 			a.startTabSessionLogQuiet(tab, sess)
 		}
@@ -189,16 +221,26 @@ func (a *Module) connectNonSSHProtocolTabAsync(tab *sshTerminalTab, prof sshcore
 			_ = store.TouchHostUsed(prof.ID, prof.OSFamily)
 		}
 
+		deliveryPending = true
 		a.updateUI(func() {
-			if a.sshWS != ws || tab.UserClosed || ws.tabs[tab.ID] != tab || tab.ConnectSeq != connSeq {
+			defer dialCancel()
+			stillPending := stopPendingClose()
+			if !stillPending || dialCtx.Err() != nil || a.sshWS != ws || tab.UserClosed || ws.tabs[tab.ID] != tab || tab.ConnectSeq != connSeq || a.isSSHVaultLocked() {
 				_ = sess.Close()
 				if lease != nil && pool != nil {
-					pool.Release(lease.HostID, false)
+					pool.Release(lease.HostID, true)
+				}
+				if a.sshWS == ws && !tab.UserClosed && ws.tabs[tab.ID] == tab && tab.ConnectSeq == connSeq {
+					tab.ConnectCancel = nil
+					tab.Connecting = false
+					tab.Connected = false
+					tab.StatusText = i18n.Tf("t_ssh_status_connect_failed", i18n.Args{"err": i18n.FormatError(context.Canceled)})
 				}
 				return
 			}
 			tab.ConnectCancel = nil
 			tab.Lease = lease
+			tab.serialStream = serialHandle
 			tab.session = sess
 			tab.Connecting = false
 			tab.Connected = true
@@ -206,7 +248,9 @@ func (a *Module) connectNonSSHProtocolTabAsync(tab *sshTerminalTab, prof sshcore
 			tab.StatusText = i18n.Tf("t_ssh_proto_connected_status", i18n.Args{"proto": strings.ToUpper(string(proto))})
 			if prof.ID != "" {
 				ws.activeHostIDs[prof.ID] = true
+				ws.treeRev++
 			}
+			a.syncTickAtomics()
 			a.syncTerminalVisibility()
 			a.focusTerminalWidget(tab)
 			if strings.TrimSpace(prof.AutoMacroID) != "" {
@@ -457,7 +501,7 @@ func (a *Module) stopRevProxy(hostID string, unsetInTerm bool) {
 
 // --- Visual tunnel topology card ---
 
-func (a *Module) renderSSHTunnelTopologyDiagram(c *ui.Context, p uikit.Palette, r sshcore.TunnelRule, hostLabel string, running bool) {
+func (a *Module) renderSSHTunnelTopologyDiagram(p uikit.Palette, r sshcore.TunnelRule, hostLabel string, running bool) {
 	bind := firstNonEmpty(strings.TrimSpace(r.BindHost), "127.0.0.1")
 	target := firstNonEmpty(strings.TrimSpace(r.TargetHost), "127.0.0.1")
 	hostDisplay := uikit.TruncateText(firstNonEmpty(strings.TrimSpace(hostLabel), r.HostID, "SSH"), 14)
@@ -502,22 +546,22 @@ func (a *Module) renderSSHTunnelTopologyDiagram(c *ui.Context, p uikit.Palette, 
 		midFg = p.Accent
 	}
 
-	renderNode := func(tag, addr string, bg, brd, tagFg ui.Color) {
-		ui.Column(c).Grow(1).MinWidth(0).Padding(4, 6).Gap(1).Radius(6).
-			Background(bg).Border(1, brd).Direction(ui.LeftToRight).Children(func() {
-			ui.Text(c, tag).FontSize(p.FS(8.5)).FontWeight(p.FW(700)).TextColor(tagFg).SingleLine()
-			ui.Text(c, addr).FontSize(p.FS(9.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).
-				Direction(ui.LeftToRight).TextColor(p.Text).SingleLine()
+	renderNode := func(tag, addr string, bg, brd, tagFg style.Color) {
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Padding(4, 6), style.Gap(1), style.Radius(6), style.Background(bg), style.BorderWidth(1), style.BorderColor(brd)).Direction(ui.LeftToRight).Children(func() {
+
+			ui.Text(tag).Style(style.FontSize(p.FS(8.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(tagFg), style.SingleLine(true))
+
+			ui.Text(addr).Style(style.FontSize(p.FS(9.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.Text), style.SingleLine(true)).Direction(ui.LeftToRight)
 		})
 	}
 
-	ui.Row(c.Key("tun-topo-" + r.ID)).FillWidth().Gap(4).AlignItems(ui.Center).Direction(ui.LeftToRight).Children(func() {
+	ui.Row().Key("tun-topo-"+r.ID).Style(style.Width(style.Fill), style.Gap(4), style.Align(style.Center)).Direction(ui.LeftToRight).Children(func() {
 		renderNode(leftTag, leftAddr, nodeBg, nodeBorder, p.TextMuted)
-		ui.Text(c, arrow1).FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoFW(700)).
-			Direction(ui.LeftToRight).TextColor(arrowCol).SingleLine().Shrink(0)
+
+		ui.Text(arrow1).Style(style.FontSize(p.FS(10)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoFW(700))), style.TextColor(arrowCol), style.SingleLine(true), style.NoShrink(true)).Direction(ui.LeftToRight)
 		renderNode("SSH", hostDisplay, midBg, midBorder, midFg)
-		ui.Text(c, arrow2).FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoFW(700)).
-			Direction(ui.LeftToRight).TextColor(arrowCol).SingleLine().Shrink(0)
+
+		ui.Text(arrow2).Style(style.FontSize(p.FS(10)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoFW(700))), style.TextColor(arrowCol), style.SingleLine(true), style.NoShrink(true)).Direction(ui.LeftToRight)
 		renderNode(rightTag, rightAddr, nodeBg, nodeBorder, p.TextMuted)
 	})
 }
@@ -533,12 +577,16 @@ func (a *Module) openClusterRunnerForFolder(folderID string) {
 	a.cancelClusterRunner()
 
 	rawHosts := sshcore.CollectFolderHostsRecursive(folderID, ws.folders, ws.hosts)
+	folderByID := make(map[string]sshcore.Folder, len(ws.folders))
+	for _, f := range ws.folders {
+		folderByID[f.ID] = f
+	}
 	targets := make([]sshcore.HostProfile, 0, len(rawHosts))
 	for _, h := range rawHosts {
 		if h.EffectiveProtocol() != sshcore.ProtocolSSH {
 			continue
 		}
-		eff, _ := sshcore.ResolveEffectiveHost(h, ws.folders)
+		eff, _ := sshcore.ResolveEffectiveHostWithMap(h, folderByID)
 		targets = append(targets, eff)
 	}
 	if len(targets) == 0 {
@@ -553,6 +601,7 @@ func (a *Module) openClusterRunnerForFolder(folderID string) {
 		}
 	}
 
+	plan := sshcore.BuildClusterPlan(targets, false)
 	ws.clusterModal = sshClusterModalState{
 		Open:           true,
 		FolderID:       folderID,
@@ -560,6 +609,8 @@ func (a *Module) openClusterRunnerForFolder(folderID string) {
 		Targets:        targets,
 		TimeoutSecTxt:  "30",
 		ConcurrencyTxt: "6",
+		CanaryMode:     plan.ProdCount > 0 || len(targets) > 1,
+		GroupedView:    len(targets) >= 3,
 	}
 }
 
@@ -635,9 +686,13 @@ func (a *Module) executeClusterRunnerConfirmed() {
 		conc = 32
 	}
 
+	folderByID := make(map[string]sshcore.Folder, len(ws.folders))
+	for _, f := range ws.folders {
+		folderByID[f.ID] = f
+	}
 	targets := make([]sshcore.HostProfile, 0, len(m.Targets))
 	for _, raw := range m.Targets {
-		eff, _ := sshcore.ResolveEffectiveHost(raw, ws.folders)
+		eff, _ := sshcore.ResolveEffectiveHostWithMap(raw, folderByID)
 		targets = append(targets, eff)
 	}
 	initResults := make([]sshcore.ClusterHostResult, len(targets))
@@ -691,6 +746,10 @@ func (a *Module) executeClusterRunnerConfirmed() {
 				if a.sshWS != ws || clusterRunSeq.Load() != seq {
 					return
 				}
+				ws.clusterModal.Summary = sshcore.ClusterPhasedSummary{
+					Results: ws.clusterModal.Results,
+					Groups:  sshcore.GroupClusterResults(ws.clusterModal.Results),
+				}
 				ws.clusterModal.Running = false
 				ws.clusterModal.Cancel = nil
 				a.pushClusterSummaryToast(ws.clusterModal.Results)
@@ -700,14 +759,25 @@ func (a *Module) executeClusterRunnerConfirmed() {
 	}
 
 	pool := ws.pool
-	opts := sshcore.ClusterExecOptions{
-		Command:     cmd,
-		TimeoutSec:  timeoutSec,
-		Concurrency: conc,
+	auditPath := ""
+	if dd := strings.TrimSpace(a.dataDir()); dd != "" {
+		auditPath = filepath.Join(dd, "logs", "cluster_audit.jsonl")
+	}
+	opts := sshcore.ClusterPhasedOptions{
+		ClusterExecOptions: sshcore.ClusterExecOptions{
+			Command:     cmd,
+			TimeoutSec:  timeoutSec,
+			Concurrency: conc,
+		},
+		CanaryMode:              m.CanaryMode,
+		StopOnCanaryFail:        true,
+		MaxConsecutiveAuthFails: 3,
+		AuditLogPath:            auditPath,
+		RedactCommandInAudit:    true,
 	}
 	go func() {
 		defer cancel()
-		finalResults := sshcore.RunClusterCommand(ctx, pool, targets, opts, func(res sshcore.ClusterHostResult) {
+		summary := sshcore.RunClusterPhased(ctx, pool, targets, opts, func(res sshcore.ClusterHostResult) {
 			rCopy := res
 			a.updateUI(func() {
 				if a.sshWS != ws || clusterRunSeq.Load() != seq {
@@ -720,10 +790,11 @@ func (a *Module) executeClusterRunnerConfirmed() {
 			if a.sshWS != ws || clusterRunSeq.Load() != seq {
 				return
 			}
-			ws.clusterModal.Results = finalResults
+			ws.clusterModal.Results = summary.Results
+			ws.clusterModal.Summary = summary
 			ws.clusterModal.Running = false
 			ws.clusterModal.Cancel = nil
-			a.pushClusterSummaryToast(finalResults)
+			a.pushClusterSummaryToast(summary.Results)
 		})
 	}()
 }
@@ -805,6 +876,44 @@ func (a *Module) copyClusterReportMarkdown() {
 	}
 	md := sshcore.FormatClusterReportMarkdown(ws.clusterModal.Command, ws.clusterModal.Results)
 	a.copyTextToClipboard(i18n.T("t_ssh_cluster_report_label"), md)
+}
+
+func (a *Module) copyClusterReportTSV() {
+	ws := a.sshWS
+	if ws == nil || len(ws.clusterModal.Results) == 0 {
+		return
+	}
+	tsv := sshcore.FormatClusterReportTSV(ws.clusterModal.Command, ws.clusterModal.Results)
+	a.copyTextToClipboard(i18n.T("t_ssh_cluster_copy_tsv_btn"), tsv)
+}
+
+func (a *Module) copyClusterReportJSON() {
+	ws := a.sshWS
+	if ws == nil || len(ws.clusterModal.Results) == 0 {
+		return
+	}
+	raw, err := sshcore.FormatClusterReportJSON(ws.clusterModal.Command, ws.clusterModal.Results)
+	if err != nil {
+		return
+	}
+	a.copyTextToClipboard(i18n.T("t_ssh_cluster_copy_json_btn"), string(raw))
+}
+
+func (a *Module) sendSerialBreakAsync(tab *sshTerminalTab) {
+	if tab == nil || tab.serialStream == nil {
+		return
+	}
+	st := tab.serialStream
+	go func() {
+		err := st.SendBreak(250 * time.Millisecond)
+		a.updateUI(func() {
+			if err != nil {
+				a.pushToast(i18n.T("t_ssh_serial_break_btn"), i18n.FormatError(err), "error")
+				return
+			}
+			a.pushToast(i18n.T("t_ssh_serial_break_btn"), i18n.T("t_ssh_serial_break_sent"), "success")
+		})
+	}()
 }
 
 // --- Portable temporary HTTP file share ---

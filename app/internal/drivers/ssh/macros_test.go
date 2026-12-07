@@ -12,6 +12,7 @@ import (
 )
 
 func TestMacroRecorderMergeAndSplit(t *testing.T) {
+	t.Parallel()
 	rec := NewMacroRecorder()
 
 	// 未启动录制时所有记录操作应被忽略
@@ -80,6 +81,7 @@ func TestMacroRecorderMergeAndSplit(t *testing.T) {
 }
 
 func TestMacroRecorderConcurrentSafety(t *testing.T) {
+	t.Parallel()
 	rec := NewMacroRecorder()
 	rec.Start("host-race")
 
@@ -105,6 +107,7 @@ func TestMacroRecorderConcurrentSafety(t *testing.T) {
 }
 
 func TestMacroKeyBytesMapping(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		want []byte
@@ -135,6 +138,7 @@ func TestMacroKeyBytesMapping(t *testing.T) {
 }
 
 func TestRunMacroExpectBastionFlow(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		screen   = "JumpServer Bastion\nOpt> "
@@ -207,6 +211,7 @@ func TestRunMacroExpectBastionFlow(t *testing.T) {
 }
 
 func TestRunMacroTimeoutCancelAndValidation(t *testing.T) {
+	t.Parallel()
 	// 1. 等待模式超时应返回含 DeadlineExceeded 的错误
 	err := RunMacro(
 		context.Background(),
@@ -260,6 +265,7 @@ func TestRunMacroTimeoutCancelAndValidation(t *testing.T) {
 }
 
 func TestDefaultSampleMacros(t *testing.T) {
+	t.Parallel()
 	samples := DefaultSampleMacros()
 	if len(samples) < 2 {
 		t.Fatalf("expected at least 2 sample macros, got %d", len(samples))

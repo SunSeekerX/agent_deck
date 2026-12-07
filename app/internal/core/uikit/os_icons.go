@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"agent_deck/assets"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -23,8 +24,9 @@ type LoadedOSIcon struct {
 }
 
 var (
-	osIconsOnce sync.Once
-	osIconCache map[string]*LoadedOSIcon
+	osIconsAllOnce sync.Once
+	osIconMu       sync.RWMutex
+	osIconCache    = map[string]*LoadedOSIcon{}
 )
 
 // osIconRegistry 覆盖 Windows 10/11、主流 WSL Linux 发行版、macOS、FreeBSD 与 Docker 官方矢量图标
@@ -53,37 +55,60 @@ var osIconRegistry = map[string]OSIconSpec{
 	"linux":     {File: "linux.svg", Mono: true},
 }
 
-// EnsureOSIconsLoaded 惰性解析并缓存全部内置操作系统与发行版矢量图标
+// EnsureOSIconsLoaded 预热解析并缓存全部内置操作系统与发行版矢量图标（常规渲染按族名惰性解析）
 func EnsureOSIconsLoaded() {
-	osIconsOnce.Do(func() {
-		osIconCache = make(map[string]*LoadedOSIcon, len(osIconRegistry))
-		for fam, spec := range osIconRegistry {
-			fullPath := path.Join("os", spec.File)
-			raw, err := assets.OSFS.ReadFile(fullPath)
-			if err != nil {
-				panic(fmt.Sprintf("missing embedded os svg %s: %v", fullPath, err))
-			}
-			osIconCache[fam] = &LoadedOSIcon{
-				Spec: spec,
-				SVG:  ui.MustParseSVG(raw),
-			}
+	osIconsAllOnce.Do(func() {
+		for fam := range osIconRegistry {
+			_ = LookupOSIcon(fam)
 		}
 	})
 }
 
-// LookupOSIcon 按操作系统族名查找内置矢量图标，未命中时回退通用 Linux 图标
+// LookupOSIcon 按操作系统族名惰性解析并缓存内置矢量图标，未命中时回退通用 Linux 图标
 func LookupOSIcon(family string) *LoadedOSIcon {
-	EnsureOSIconsLoaded()
 	key := strings.ToLower(strings.TrimSpace(family))
-	if ico, ok := osIconCache[key]; ok {
+	switch key {
+	case "win", "windows":
+		key = "windows11"
+	}
+	spec, ok := osIconRegistry[key]
+	if !ok {
+		key = "linux"
+		spec = osIconRegistry[key]
+	}
+
+	osIconMu.RLock()
+	if ico, exists := osIconCache[key]; exists {
+		osIconMu.RUnlock()
 		return ico
 	}
-	return osIconCache["linux"]
+	osIconMu.RUnlock()
+
+	fullPath := path.Join("os", spec.File)
+	raw, err := assets.OSFS.ReadFile(fullPath)
+	if err != nil {
+		panic(fmt.Sprintf("missing embedded os svg %s: %v", fullPath, err))
+	}
+	loaded := &LoadedOSIcon{
+		Spec: spec,
+		SVG:  ui.MustParseSVG(raw),
+	}
+
+	osIconMu.Lock()
+	if existing, exists := osIconCache[key]; exists {
+		osIconMu.Unlock()
+		return existing
+	}
+	osIconCache[key] = loaded
+	osIconMu.Unlock()
+	return loaded
 }
 
 // AllOSIcons 返回全部已加载操作系统矢量图标的只读浅拷贝映射
 func AllOSIcons() map[string]*LoadedOSIcon {
 	EnsureOSIconsLoaded()
+	osIconMu.RLock()
+	defer osIconMu.RUnlock()
 	out := make(map[string]*LoadedOSIcon, len(osIconCache))
 	for k, v := range osIconCache {
 		out[k] = v
@@ -92,15 +117,15 @@ func AllOSIcons() map[string]*LoadedOSIcon {
 }
 
 // RenderOSIcon 渲染对应操作系统或 WSL Linux 发行版的官方矢量图标
-func RenderOSIcon(c *ui.Context, _ Palette, osFamily string, size float32, monoTint ui.Color) {
+func RenderOSIcon(_ Palette, osFamily string, size float32, monoTint s.Color) {
 	ico := LookupOSIcon(osFamily)
 	if ico == nil || ico.SVG == nil {
-		ui.Icon(c, IconGlobe).Size(size, size).TextColor(monoTint).Shrink(0)
+		ui.Icon(IconGlobe).Style(s.Width(size), s.Height(size), s.TextColor(monoTint), s.NoShrink(true))
 		return
 	}
 	if ico.Spec.Mono {
-		ui.Icon(c, ico.SVG).Size(size, size).TextColor(monoTint).Shrink(0)
+		ui.Icon(ico.SVG).Style(s.Width(size), s.Height(size), s.TextColor(monoTint), s.NoShrink(true))
 		return
 	}
-	ui.Image(c, ico.SVG).Size(size, size).TextColor(monoTint).Shrink(0)
+	ui.Image(ico.SVG).Style(s.Width(size), s.Height(size), s.TextColor(monoTint), s.NoShrink(true))
 }

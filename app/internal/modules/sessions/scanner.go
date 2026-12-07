@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -251,6 +252,13 @@ func ScanAllWithCacheReport(envs []envscan.Environment, cached []SessionMeta) Sc
 		raw       []SessionMeta
 		preserved []SessionMeta
 	)
+	maxScanConcurrency := runtime.NumCPU() / 2
+	if maxScanConcurrency < 2 {
+		maxScanConcurrency = 2
+	} else if maxScanConcurrency > 4 {
+		maxScanConcurrency = 4
+	}
+	scanSem := make(chan struct{}, maxScanConcurrency)
 
 	for _, env := range envs {
 		reachable := env.Available && strings.TrimSpace(env.HomeDir) != ""
@@ -276,7 +284,9 @@ func ScanAllWithCacheReport(envs []envscan.Environment, cached []SessionMeta) Sc
 			wg.Add(1)
 			go func(target envscan.Environment, scanFn envScannerFunc) {
 				defer wg.Done()
+				scanSem <- struct{}{}
 				found := scanFn(target, cache)
+				<-scanSem
 				if len(found) == 0 {
 					return
 				}

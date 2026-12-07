@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,6 +23,7 @@ const (
 	defaultDupMinBytes   int64 = 1 << 20 // 默认仅查 >= 1MB 重复大文件
 	defaultDupMaxGroups        = 200
 	dupQuickSampleBytes  int64 = 8 * 1024
+	dupHashWorkers             = 8
 	defaultExportMaxRows       = 250000
 )
 
@@ -86,10 +88,11 @@ type GrowthDiffReport struct {
 	TopShrunk      []DirGrowthEntry `json:"topShrunk"`
 }
 
-// FindDuplicateFiles 基于内存 Arena 树零重扫实施三阶段精确去重：
-// 1) 按 LogicalSize 分桶过滤唯一大小项；
-// 2) 仅对同大小 >=2 项计算 8KB 首尾快速指纹；
-// 3) 对通过快速指纹碰撞的候选文件计算全量流式 SHA-256 精确分组，按可节省空间降序返回。
+// FindDuplicateFiles 基于内存 Arena 树零重扫实施三阶段并行精确去重：
+// 1) 按 LogicalSize 分桶过滤唯一大小项，按潜在可节省空间降序排列；
+// 2) 使用有界 8 Worker 并发计算 8KB 首尾快速指纹（<=16KB 文件一步即得完整 SHA-256 跳过第三阶段），
+//    并结合 Top-K 最小堆分支定界早停（当后续桶最大潜在节省空间无法超越当前第 K 名时直接终止）；
+// 3) 对通过快速指纹碰撞且仍能进入 Top-K 的候选文件并行计算全量流式 SHA-256 精确分组，按可节省空间降序返回。
 func FindDuplicateFiles(ctx context.Context, tree *ScanTree, minBytes int64, maxGroups int) ([]DuplicateGroup, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -104,7 +107,7 @@ func FindDuplicateFiles(ctx context.Context, tree *ScanTree, minBytes int64, max
 		maxGroups = defaultDupMaxGroups
 	}
 
-	// Stage 1: O(N) 内存 Arena 按逻辑大小分桶
+	// Stage 1: O(N) 内存 Arena 按精确逻辑大小分桶
 	sizeBuckets := make(map[int64][]uint32, 1024)
 	for i := 1; i < len(tree.Nodes); i++ {
 		if i&0x3FFF == 0 {
@@ -127,15 +130,19 @@ func FindDuplicateFiles(ctx context.Context, tree *ScanTree, minBytes int64, max
 		nodes []uint32
 	}
 	cands := make([]sizeCand, 0, len(sizeBuckets))
+	maxBucketLen := 0
 	for sz, idxs := range sizeBuckets {
 		if len(idxs) >= 2 {
 			cands = append(cands, sizeCand{size: sz, nodes: idxs})
+			if len(idxs) > maxBucketLen {
+				maxBucketLen = len(idxs)
+			}
 		}
 	}
 	if len(cands) == 0 {
 		return nil, nil
 	}
-	// 优先处理潜在节省空间最大的桶，保证即使提前取消或海量数据也能聚焦核心大文件
+	// 优先处理潜在节省空间最大的桶，配合 Top-K 分支定界实现提前早停
 	sort.Slice(cands, func(i, j int) bool {
 		wi := int64(len(cands[i].nodes)-1) * cands[i].size
 		wj := int64(len(cands[j].nodes)-1) * cands[j].size
@@ -150,51 +157,212 @@ func FindDuplicateFiles(ctx context.Context, tree *ScanTree, minBytes int64, max
 		path   string
 		osPath string
 	}
+	type quickRes struct {
+		hash [32]byte
+		ok   bool
+	}
+	type fullRes struct {
+		hash string
+		ok   bool
+	}
+	type hashJob struct {
+		fullMode     bool
+		osPath       string
+		expectedSize int64
+		quickOut     *quickRes
+		fullOut      *fullRes
+		wg           *sync.WaitGroup
+	}
 
-	groups := make([]DuplicateGroup, 0, min(len(cands), maxGroups))
-	copyBuf := make([]byte, 64*1024)
-	headBuf := make([]byte, dupQuickSampleBytes)
-	tailBuf := make([]byte, dupQuickSampleBytes)
+	// 持久化有界 8 Worker 池：每个 Worker 复用独立 8KB 首尾缓冲与按需分配的 64KB 流式哈希缓冲
+	numWorkers := dupHashWorkers
+	if maxBucketLen < numWorkers {
+		numWorkers = maxBucketLen
+	}
+	if numWorkers < 1 {
+		numWorkers = 1
+	}
+	jobCh := make(chan hashJob, numWorkers*4)
+	var poolWG sync.WaitGroup
+	poolWG.Add(numWorkers)
+	for w := 0; w < numWorkers; w++ {
+		go func() {
+			defer poolWG.Done()
+			headBuf := make([]byte, dupQuickSampleBytes)
+			tailBuf := make([]byte, dupQuickSampleBytes)
+			var copyBuf []byte
+			for job := range jobCh {
+				if ctx.Err() == nil {
+					if job.fullMode {
+						if copyBuf == nil {
+							copyBuf = make([]byte, 64*1024)
+						}
+						sum, ok := fullFileSHA256(ctx, job.osPath, copyBuf)
+						job.fullOut.hash = sum
+						job.fullOut.ok = ok
+					} else {
+						qHash, ok := quickHeadTailHash(job.osPath, job.expectedSize, headBuf, tailBuf)
+						job.quickOut.hash = qHash
+						job.quickOut.ok = ok
+					}
+				}
+				job.wg.Done()
+			}
+		}()
+	}
+	defer func() {
+		close(jobCh)
+		poolWG.Wait()
+	}()
+
+	// 有界 Top-K 最小堆（堆顶为当前最弱条目：WastedBytes 最小，其次 SizeBytes 最小，其次 Hash 最大）
+	topHeap := make([]DuplicateGroup, 0, min(len(cands), maxGroups))
+	pushGroup := func(g DuplicateGroup) {
+		if len(topHeap) < maxGroups {
+			topHeap = append(topHeap, g)
+			dupHeapSiftUp(topHeap, len(topHeap)-1)
+			return
+		}
+		if dupGroupBetter(g, topHeap[0]) {
+			topHeap[0] = g
+			dupHeapSiftDown(topHeap, 0)
+		}
+	}
+	canBeatTopK := func(potentialWaste, fileSize int64) bool {
+		if len(topHeap) < maxGroups {
+			return true
+		}
+		worst := topHeap[0]
+		if potentialWaste != worst.WastedBytes {
+			return potentialWaste > worst.WastedBytes
+		}
+		return fileSize >= worst.SizeBytes
+	}
+	sortedResult := func() []DuplicateGroup {
+		out := make([]DuplicateGroup, len(topHeap))
+		copy(out, topHeap)
+		sort.Slice(out, func(i, j int) bool {
+			return dupGroupBetter(out[i], out[j])
+		})
+		return out
+	}
+
+	type quickSubBucket struct {
+		hash  [32]byte
+		nodes []resolvedNode
+	}
 
 	for _, c := range cands {
+		maxPotential := int64(len(c.nodes)-1) * c.size
+		// 分支定界早停：cands 已按最大潜在节省空间降序，当前桶无法进入 Top-K 则后续桶必不可能进入
+		if !canBeatTopK(maxPotential, c.size) {
+			break
+		}
 		if err := ctx.Err(); err != nil {
-			return groups, err
+			return sortedResult(), err
 		}
 
-		// Stage 2: 8KB 首尾快速指纹过滤
-		quickBuckets := make(map[[32]byte][]resolvedNode, len(c.nodes))
-		for _, idx := range c.nodes {
-			if err := ctx.Err(); err != nil {
-				return groups, err
-			}
+		// Stage 2: 8 Worker 并发计算 8KB 首尾快速指纹
+		resolved := make([]resolvedNode, len(c.nodes))
+		quickResults := make([]quickRes, len(c.nodes))
+		var batchWG sync.WaitGroup
+		for i, idx := range c.nodes {
 			fullPath := tree.FullPath(idx)
 			osPath := resolveNodeOSPath(tree, fullPath)
-			qHash, ok := quickHeadTailHash(osPath, c.size, headBuf, tailBuf)
-			if !ok {
-				continue
+			resolved[i] = resolvedNode{idx: idx, path: fullPath, osPath: osPath}
+		}
+		batchWG.Add(len(resolved))
+		for i := range resolved {
+			jobCh <- hashJob{
+				fullMode:     false,
+				osPath:       resolved[i].osPath,
+				expectedSize: c.size,
+				quickOut:     &quickResults[i],
+				wg:           &batchWG,
 			}
-			quickBuckets[qHash] = append(quickBuckets[qHash], resolvedNode{
-				idx:    idx,
-				path:   fullPath,
-				osPath: osPath,
-			})
+		}
+		batchWG.Wait()
+		if err := ctx.Err(); err != nil {
+			return sortedResult(), err
 		}
 
-		// Stage 3: 全量流式 SHA-256 精确去重
-		for _, qNodes := range quickBuckets {
-			if len(qNodes) < 2 {
+		quickMap := make(map[[32]byte][]resolvedNode, len(resolved))
+		for i, res := range quickResults {
+			if !res.ok {
 				continue
 			}
-			fullBuckets := make(map[string][]DuplicateFile, len(qNodes))
-			for _, rn := range qNodes {
-				if err := ctx.Err(); err != nil {
-					return groups, err
+			quickMap[res.hash] = append(quickMap[res.hash], resolved[i])
+		}
+
+		subBuckets := make([]quickSubBucket, 0, len(quickMap))
+		for qh, qNodes := range quickMap {
+			if len(qNodes) >= 2 {
+				subBuckets = append(subBuckets, quickSubBucket{hash: qh, nodes: qNodes})
+			}
+		}
+		if len(subBuckets) == 0 {
+			continue
+		}
+		sort.Slice(subBuckets, func(i, j int) bool {
+			return len(subBuckets[i].nodes) > len(subBuckets[j].nodes)
+		})
+
+		// Stage 3: 对碰撞子桶实施二次分支定界 + 8 Worker 并行全量流式 SHA-256
+		quickCoversWholeFile := c.size <= dupQuickSampleBytes*2
+		for _, sb := range subBuckets {
+			subPotential := int64(len(sb.nodes)-1) * c.size
+			if !canBeatTopK(subPotential, c.size) {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return sortedResult(), err
+			}
+
+			if quickCoversWholeFile {
+				// <=16KB 文件在 Stage 2 已完成完整内容 SHA-256，免去重复读盘
+				files := make([]DuplicateFile, 0, len(sb.nodes))
+				for _, rn := range sb.nodes {
+					files = append(files, DuplicateFile{
+						NodeIdx: rn.idx,
+						Path:    rn.path,
+						Name:    tree.NodeName(rn.idx),
+						ModTime: tree.Nodes[rn.idx].ModTime,
+					})
 				}
-				sum, ok := fullFileSHA256(ctx, rn.osPath, copyBuf)
-				if !ok {
+				sort.Slice(files, func(i, j int) bool {
+					return files[i].Path < files[j].Path
+				})
+				pushGroup(DuplicateGroup{
+					Hash:        hex.EncodeToString(sb.hash[:]),
+					SizeBytes:   c.size,
+					WastedBytes: int64(len(files)-1) * c.size,
+					Files:       files,
+				})
+				continue
+			}
+
+			fullResults := make([]fullRes, len(sb.nodes))
+			batchWG.Add(len(sb.nodes))
+			for i := range sb.nodes {
+				jobCh <- hashJob{
+					fullMode: true,
+					osPath:   sb.nodes[i].osPath,
+					fullOut:  &fullResults[i],
+					wg:       &batchWG,
+				}
+			}
+			batchWG.Wait()
+			if err := ctx.Err(); err != nil {
+				return sortedResult(), err
+			}
+
+			fullBuckets := make(map[string][]DuplicateFile, len(sb.nodes))
+			for i, res := range fullResults {
+				if !res.ok {
 					continue
 				}
-				fullBuckets[sum] = append(fullBuckets[sum], DuplicateFile{
+				rn := sb.nodes[i]
+				fullBuckets[res.hash] = append(fullBuckets[res.hash], DuplicateFile{
 					NodeIdx: rn.idx,
 					Path:    rn.path,
 					Name:    tree.NodeName(rn.idx),
@@ -208,7 +376,7 @@ func FindDuplicateFiles(ctx context.Context, tree *ScanTree, minBytes int64, max
 				sort.Slice(files, func(i, j int) bool {
 					return files[i].Path < files[j].Path
 				})
-				groups = append(groups, DuplicateGroup{
+				pushGroup(DuplicateGroup{
 					Hash:        sum,
 					SizeBytes:   c.size,
 					WastedBytes: int64(len(files)-1) * c.size,
@@ -218,19 +386,47 @@ func FindDuplicateFiles(ctx context.Context, tree *ScanTree, minBytes int64, max
 		}
 	}
 
-	sort.Slice(groups, func(i, j int) bool {
-		if groups[i].WastedBytes != groups[j].WastedBytes {
-			return groups[i].WastedBytes > groups[j].WastedBytes
-		}
-		if groups[i].SizeBytes != groups[j].SizeBytes {
-			return groups[i].SizeBytes > groups[j].SizeBytes
-		}
-		return groups[i].Hash < groups[j].Hash
-	})
-	if len(groups) > maxGroups {
-		groups = groups[:maxGroups]
+	return sortedResult(), nil
+}
+
+func dupGroupBetter(a, b DuplicateGroup) bool {
+	if a.WastedBytes != b.WastedBytes {
+		return a.WastedBytes > b.WastedBytes
 	}
-	return groups, nil
+	if a.SizeBytes != b.SizeBytes {
+		return a.SizeBytes > b.SizeBytes
+	}
+	return a.Hash < b.Hash
+}
+
+func dupHeapSiftUp(h []DuplicateGroup, i int) {
+	for i > 0 {
+		p := (i - 1) / 2
+		if !dupGroupBetter(h[p], h[i]) {
+			break
+		}
+		h[p], h[i] = h[i], h[p]
+		i = p
+	}
+}
+
+func dupHeapSiftDown(h []DuplicateGroup, i int) {
+	n := len(h)
+	for {
+		l := 2*i + 1
+		if l >= n {
+			break
+		}
+		worst := l
+		if r := l + 1; r < n && dupGroupBetter(h[worst], h[r]) {
+			worst = r
+		}
+		if !dupGroupBetter(h[i], h[worst]) {
+			break
+		}
+		h[i], h[worst] = h[worst], h[i]
+		i = worst
+	}
 }
 
 func resolveNodeOSPath(tree *ScanTree, fullPath string) string {
@@ -261,15 +457,16 @@ func quickHeadTailHash(path string, expectedSize int64, headBuf, tailBuf []byte)
 
 	h := sha256.New()
 	if realSize <= dupQuickSampleBytes*2 {
-		n, rerr := io.ReadFull(f, headBuf[:min(realSize, dupQuickSampleBytes)])
-		if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+		firstLen := min(realSize, dupQuickSampleBytes)
+		n, rerr := io.ReadFull(f, headBuf[:firstLen])
+		if rerr != nil || int64(n) != firstLen {
 			return zero, false
 		}
 		h.Write(headBuf[:n])
 		if realSize > dupQuickSampleBytes {
 			rem := realSize - dupQuickSampleBytes
 			n2, rerr2 := io.ReadFull(f, tailBuf[:rem])
-			if rerr2 != nil && !errors.Is(rerr2, io.EOF) && !errors.Is(rerr2, io.ErrUnexpectedEOF) {
+			if rerr2 != nil || int64(n2) != rem {
 				return zero, false
 			}
 			h.Write(tailBuf[:n2])

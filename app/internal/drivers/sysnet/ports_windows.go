@@ -29,6 +29,13 @@ var (
 
 	modPsapiSysNet           = windows.NewLazySystemDLL("psapi.dll")
 	procGetProcessMemoryInfo = modPsapiSysNet.NewProc("GetProcessMemoryInfo")
+
+	procGetExtendedUdpTable = modIphlpapiSysNet.NewProc("GetExtendedUdpTable")
+)
+
+const (
+	tcpTableOwnerPIDListenerWin uintptr = 3
+	udpTableOwnerPIDWin         uintptr = 1
 )
 
 type memoryStatusEx struct {
@@ -64,11 +71,14 @@ var (
 	cpuLastAt     time.Time
 )
 
-// ScanListeningPorts 扫描 Windows 本机监听端口（netstat -ano + Win32 进程路径），可选并发探测默认 WSL 发行版 ss -tulpn
+// ScanListeningPorts 扫描 Windows 本机监听端口（原生 Win32 GetExtendedTcpTable/GetExtendedUdpTable + 进程路径），
+// 可选并发探测当前已在运行中的 WSL 发行版 ss -tulpn（绝不唤醒休眠/已停止的 WSL VM）
 func ScanListeningPorts(ctx context.Context, includeWSL bool) ([]ListeningPort, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+
+	procNames := snapshotProcessNameMap()
 
 	var (
 		wg       sync.WaitGroup
@@ -80,17 +90,18 @@ func ScanListeningPorts(ctx context.Context, includeWSL bool) ([]ListeningPort, 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		winPorts, winErr = scanWindowsListeningPorts(ctx)
+		winPorts, winErr = scanWindowsListeningPortsWithProcs(ctx, procNames)
 	}()
 
-	if includeWSL {
-		if distro := defaultRegisteredWSLDistro(); distro != "" {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+	if includeWSL && (hasRunningWSLVMProcess(procNames) || hasRegisteredWSL1Distro()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			running := listRunningWSLDistrosWin(ctx)
+			if distro := selectRunningWSLDistro(running, defaultRegisteredWSLDistro()); distro != "" {
 				wslPorts = scanWSLListeningPorts(ctx, distro)
-			}()
-		}
+			}
+		}()
 	}
 
 	wg.Wait()
@@ -106,20 +117,25 @@ func ScanListeningPorts(ctx context.Context, includeWSL bool) ([]ListeningPort, 
 }
 
 func scanWindowsListeningPorts(parent context.Context) ([]ListeningPort, error) {
-	ctx, cancel := context.WithTimeout(parent, 6*time.Second)
-	defer cancel()
+	return scanWindowsListeningPortsWithProcs(parent, nil)
+}
 
-	cmd := exec.CommandContext(ctx, "netstat", "-ano")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Run(); err != nil {
-		return nil, i18n.NewError("t_sysnet_err_netstat_failed", "Failed to query Windows listening ports via netstat", nil, err)
+func scanWindowsListeningPortsWithProcs(parent context.Context, procNames map[uint32]string) ([]ListeningPort, error) {
+	if parent != nil && parent.Err() != nil {
+		return nil, parent.Err()
 	}
 
-	ports := ParseWindowsNetstatOutput(out.String())
-	procNames := snapshotProcessNameMap()
+	ports, err := scanWindowsListeningPortsWin32()
+	if err != nil {
+		ports, err = scanWindowsListeningPortsNetstat(parent)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if procNames == nil {
+		procNames = snapshotProcessNameMap()
+	}
 	pathCache := make(map[uint32]string, len(ports))
 
 	for i := range ports {
@@ -141,6 +157,155 @@ func scanWindowsListeningPorts(parent context.Context) ([]ListeningPort, error) 
 		ports[i].Protected = IsProtectedProcess(ports[i].PID, name)
 	}
 	return ports, nil
+}
+
+func queryExtendedNetTableBuffer(proc *windows.LazyProc, family, tableClass uintptr) ([]byte, error) {
+	if proc == nil {
+		return nil, fmt.Errorf("nil iphlpapi proc")
+	}
+	if err := proc.Find(); err != nil {
+		return nil, err
+	}
+	var size uint32
+	for attempt := 0; attempt < 4; attempt++ {
+		var bufPtr uintptr
+		var buf []byte
+		if size > 0 {
+			buf = make([]byte, size)
+			bufPtr = uintptr(unsafe.Pointer(&buf[0]))
+		}
+		ret, _, _ := proc.Call(
+			bufPtr,
+			uintptr(unsafe.Pointer(&size)),
+			0, // bOrder = FALSE
+			family,
+			tableClass,
+			0,
+		)
+		if ret == 0 {
+			return buf, nil
+		}
+		if ret == errInsufficientBufferWin {
+			size += 4096
+			continue
+		}
+		return nil, fmt.Errorf("iphlpapi table query(family=%d,class=%d) failed with code %d", family, tableClass, ret)
+	}
+	return nil, fmt.Errorf("iphlpapi table query(family=%d,class=%d) buffer retry exhausted", family, tableClass)
+}
+
+func scanWindowsListeningPortsWin32() ([]ListeningPort, error) {
+	var (
+		tcp4Ports, tcp6Ports, udp4Ports, udp6Ports []ListeningPort
+		successCount                               int
+		firstErr                                   error
+	)
+
+	if buf, err := queryExtendedNetTableBuffer(procGetExtendedTcpTable, afInetWin, tcpTableOwnerPIDListenerWin); err == nil {
+		tcp4Ports = parseWinTCP4ListenerTable(buf)
+		successCount++
+	} else if firstErr == nil {
+		firstErr = err
+	}
+
+	if buf, err := queryExtendedNetTableBuffer(procGetExtendedTcpTable, afInet6Win, tcpTableOwnerPIDListenerWin); err == nil {
+		tcp6Ports = parseWinTCP6ListenerTable(buf)
+		successCount++
+	} else if firstErr == nil {
+		firstErr = err
+	}
+
+	if buf, err := queryExtendedNetTableBuffer(procGetExtendedUdpTable, afInetWin, udpTableOwnerPIDWin); err == nil {
+		udp4Ports = parseWinUDP4OwnerTable(buf)
+		successCount++
+	} else if firstErr == nil {
+		firstErr = err
+	}
+
+	if buf, err := queryExtendedNetTableBuffer(procGetExtendedUdpTable, afInet6Win, udpTableOwnerPIDWin); err == nil {
+		udp6Ports = parseWinUDP6OwnerTable(buf)
+		successCount++
+	} else if firstErr == nil {
+		firstErr = err
+	}
+
+	if successCount == 0 {
+		return nil, firstErr
+	}
+	return mergeWinListeningPorts(tcp4Ports, tcp6Ports, udp4Ports, udp6Ports), nil
+}
+
+func scanWindowsListeningPortsNetstat(parent context.Context) ([]ListeningPort, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 6*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "netstat", "-ano")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		return nil, i18n.NewError("t_sysnet_err_netstat_failed", "Failed to query Windows listening ports via netstat", nil, err)
+	}
+	return ParseWindowsNetstatOutput(out.String()), nil
+}
+
+func listRunningWSLDistrosWin(parent context.Context) []string {
+	wslExe, err := exec.LookPath("wsl.exe")
+	if err != nil {
+		return nil
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 2500*time.Millisecond)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, wslExe, "--list", "--quiet", "--running")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil && out.Len() == 0 {
+		return nil
+	}
+	return parseWSLRunningDistroNames(out.Bytes())
+}
+
+func hasRegisteredWSL1Distro() bool {
+	root, err := winreg.OpenKey(winreg.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Lxss`, winreg.ENUMERATE_SUB_KEYS)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+
+	subkeys, err := root.ReadSubKeyNames(-1)
+	if err != nil {
+		return false
+	}
+	for _, sk := range subkeys {
+		k, oerr := winreg.OpenKey(root, sk, winreg.QUERY_VALUE)
+		if oerr != nil {
+			continue
+		}
+		name, _, nerr := k.GetStringValue("DistributionName")
+		ver, _, verr := k.GetIntegerValue("Version")
+		flags, _, ferr := k.GetIntegerValue("Flags")
+		_ = k.Close()
+		name = strings.TrimSpace(name)
+		if nerr != nil || name == "" || strings.HasPrefix(strings.ToLower(name), "docker-desktop") {
+			continue
+		}
+		if verr == nil && ver == 1 {
+			return true
+		}
+		if verr != nil && ferr == nil && (flags&0x8) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func scanWSLListeningPorts(parent context.Context, distro string) []ListeningPort {
@@ -448,27 +613,6 @@ func computeCPUPct(i1, k1, u1, i2, k2, u2 uint64) float64 {
 		return 100
 	}
 	return pct
-}
-
-func probeNvidiaGPUWin(parent context.Context) GPUSnapshot {
-	exe, err := exec.LookPath("nvidia-smi")
-	if err != nil {
-		return GPUSnapshot{}
-	}
-	ctx, cancel := context.WithTimeout(parent, 2500*time.Millisecond)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, exe,
-		"--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu",
-		"--format=csv,noheader,nounits",
-	)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
-		return GPUSnapshot{}
-	}
-	return ParseNvidiaSMIOutput(out.String())
 }
 
 func aggregateWindowsDevProcesses() ([]DevProcessStat, int) {

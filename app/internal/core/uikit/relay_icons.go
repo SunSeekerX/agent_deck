@@ -24,12 +24,16 @@ import (
 	"unicode"
 
 	"agent_deck/assets"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 var (
-	relayEmbeddedOnce  sync.Once
-	relayEmbeddedIcons map[string]ui.ImageSource
+	relayEmbeddedAllOnce sync.Once
+	relayEmbeddedMu      sync.RWMutex
+	relayEmbeddedIcons   = map[string]ui.ImageSource{}
+
+	pngMagic = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
 
 	relayRuntimeMu      sync.RWMutex
 	relayRuntimeIcons   = map[string]ui.ImageSource{}
@@ -56,10 +60,9 @@ type RelayIconSpec struct {
 	Endpoints []string
 }
 
-// EnsureRelayEmbeddedIconsLoaded 惰性解码全部随包嵌入的中转站 64x64 PNG 图标
+// EnsureRelayEmbeddedIconsLoaded 预热加载全部随包嵌入的中转站 64x64 PNG 图标（常规渲染走按 ID 惰性解码缓存）
 func EnsureRelayEmbeddedIconsLoaded() {
-	relayEmbeddedOnce.Do(func() {
-		relayEmbeddedIcons = map[string]ui.ImageSource{}
+	relayEmbeddedAllOnce.Do(func() {
 		entries, err := assets.RelaysFS.ReadDir("relays")
 		if err != nil {
 			return
@@ -72,16 +75,8 @@ func EnsureRelayEmbeddedIconsLoaded() {
 			if !strings.HasSuffix(strings.ToLower(name), ".png") {
 				continue
 			}
-			raw, err := assets.RelaysFS.ReadFile("relays/" + name)
-			if err != nil || len(raw) == 0 {
-				continue
-			}
-			img, err := ui.DecodeImage(raw)
-			if err != nil {
-				continue
-			}
 			id := strings.TrimSuffix(strings.ToLower(name), ".png")
-			relayEmbeddedIcons[id] = img
+			_, _ = LookupRelayEmbeddedIcon(id)
 		}
 	})
 }
@@ -89,48 +84,77 @@ func EnsureRelayEmbeddedIconsLoaded() {
 // RelayEmbeddedIcons 返回全部已加载嵌入中转图标的只读浅拷贝映射
 func RelayEmbeddedIcons() map[string]ui.ImageSource {
 	EnsureRelayEmbeddedIconsLoaded()
+	relayEmbeddedMu.RLock()
+	defer relayEmbeddedMu.RUnlock()
 	out := make(map[string]ui.ImageSource, len(relayEmbeddedIcons))
 	for k, v := range relayEmbeddedIcons {
-		out[k] = v
+		if v != nil {
+			out[k] = v
+		}
 	}
 	return out
 }
 
-// LookupRelayEmbeddedIcon 按内置中转 ID 查询随包嵌入的 PNG 图标
+// LookupRelayEmbeddedIcon 按内置中转 ID 惰性解码并缓存随包嵌入的 PNG 图标
 func LookupRelayEmbeddedIcon(id string) (ui.ImageSource, bool) {
-	EnsureRelayEmbeddedIconsLoaded()
-	img, ok := relayEmbeddedIcons[strings.ToLower(strings.TrimSpace(id))]
-	return img, ok
+	key := strings.ToLower(strings.TrimSpace(id))
+	if key == "" || strings.ContainsAny(key, `/\`) || strings.Contains(key, "..") {
+		return nil, false
+	}
+
+	relayEmbeddedMu.RLock()
+	img, ok := relayEmbeddedIcons[key]
+	relayEmbeddedMu.RUnlock()
+	if ok {
+		return img, img != nil
+	}
+
+	raw, err := assets.RelaysFS.ReadFile("relays/" + key + ".png")
+	var decoded ui.ImageSource
+	if err == nil && len(raw) > 0 {
+		if d, derr := ui.DecodeImage(raw); derr == nil {
+			decoded = d
+		}
+	}
+
+	relayEmbeddedMu.Lock()
+	if existing, exists := relayEmbeddedIcons[key]; exists {
+		relayEmbeddedMu.Unlock()
+		return existing, existing != nil
+	}
+	relayEmbeddedIcons[key] = decoded
+	relayEmbeddedMu.Unlock()
+	return decoded, decoded != nil
 }
 
 // RenderRelayIcon 为中转站目录卡片渲染高清站点图标：
 // 1) 官方品牌站点复用矢量 Brand SVG；2) 内置精选站点直出随包嵌入的 64x64 PNG；
 // 3) 在线同步/用户自增站点通过 lookupFavicon 异步拉取缓存；4) 离线/兜底显示克制彩色双字母徽标。
-func RenderRelayIcon(c *ui.Context, p Palette, spec RelayIconSpec, boxSize float32, lookupFavicon func(host string) (ui.ImageSource, bool)) {
+func RenderRelayIcon(p Palette, spec RelayIconSpec, boxSize float32, lookupFavicon func(host string) (ui.ImageSource, bool)) {
 	id := strings.ToLower(strings.TrimSpace(spec.ID))
 	radius := max(float32(6), boxSize*0.26)
 
 	if id == "custom_relay" {
-		ui.Box(c).Size(boxSize, boxSize).Radius(radius).Background(p.AccentSoft).Center().Shrink(0).Children(func() {
-			ui.Icon(c, IconGlobe).Size(boxSize*0.56, boxSize*0.56).TextColor(p.Accent)
+		ui.Box().Style(s.Width(boxSize), s.Height(boxSize), s.Radius(radius), s.Background(p.AccentSoft), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+			ui.Icon(IconGlobe).Style(s.Width(boxSize*0.56), s.Height(boxSize*0.56), s.TextColor(p.Accent))
 		})
 		return
 	}
 
 	if brandID, ok := RelayBrandAliasMap[id]; ok {
-		RenderAgentIcon(c, p, brandID, boxSize)
+		RenderAgentIcon(p, brandID, boxSize)
 		return
 	}
 
 	if img, ok := LookupRelayEmbeddedIcon(id); ok {
-		RenderRelayBitmapTile(c, p, img, boxSize, radius)
+		RenderRelayBitmapTile(p, img, boxSize, radius)
 		return
 	}
 
 	host := ExtractRelayIconHost(spec)
 	if host != "" && lookupFavicon != nil {
 		if img, ok := lookupFavicon(host); ok {
-			RenderRelayBitmapTile(c, p, img, boxSize, radius)
+			RenderRelayBitmapTile(p, img, boxSize, radius)
 			return
 		}
 	}
@@ -138,23 +162,22 @@ func RenderRelayIcon(c *ui.Context, p Palette, spec RelayIconSpec, boxSize float
 	bg, fg := RelayMonogramColors(p, id+spec.Name)
 	mono := RelayMonogramText(spec.Name, id)
 	fontSz := max(float32(9.5), boxSize*0.38)
-	ui.Box(c).Size(boxSize, boxSize).Radius(radius).Background(bg).Center().Shrink(0).Children(func() {
-		ui.Text(c, mono).FontSize(fontSz).FontWeight(p.FW(700)).TextColor(fg).SingleLine()
+	ui.Box().Style(s.Width(boxSize), s.Height(boxSize), s.Radius(radius), s.Background(bg), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+		ui.Text(mono).Style(s.FontSize(fontSz), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(fg), s.SingleLine(true))
 	})
 }
 
 // RenderRelayBitmapTile 渲染带统一边框与内边距的站点位图图标底座
-func RenderRelayBitmapTile(c *ui.Context, p Palette, img ui.ImageSource, boxSize, radius float32) {
-	tileBg := ui.Hex("#FFFFFF")
+func RenderRelayBitmapTile(p Palette, img ui.ImageSource, boxSize, radius float32) {
+	tileBg := s.Hex("#FFFFFF")
 	tileBorder := p.Border.Alpha(0.75)
 	if p.Dark {
-		tileBg = ui.Hex("#1E2636")
-		tileBorder = ui.RGBA(255, 255, 255, 0.14)
+		tileBg = s.Hex("#1E2636")
+		tileBorder = s.RGBA(255, 255, 255, 0.14)
 	}
 	inner := boxSize * 0.80
-	ui.Box(c).Size(boxSize, boxSize).Radius(radius).Background(tileBg).
-		Border(1, tileBorder).Clip().Center().Shrink(0).Children(func() {
-		ui.Image(c, img).Size(inner, inner)
+	ui.Box().Style(s.Width(boxSize), s.Height(boxSize), s.Radius(radius), s.Background(tileBg), s.BorderWidth(1), s.BorderColor(tileBorder), s.Overflow(s.Clip), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+		Image(img).Style(s.Width(inner), s.Height(inner))
 	})
 }
 
@@ -247,17 +270,24 @@ func LookupOrQueueSiteFavicon(request SiteFaviconRequest, opts SiteFaviconLookup
 			relayRuntimeMu.Unlock()
 		}
 		store := func(raw []byte) bool {
-			img := DecodeAnyFavicon(raw)
-			if img == nil {
-				return false
+			var decoded ui.ImageSource
+			var err error
+			if bytes.HasPrefix(raw, pngMagic) {
+				decoded, err = ui.DecodeImage(raw)
 			}
-			var encoded bytes.Buffer
-			if png.Encode(&encoded, img) != nil {
-				return false
-			}
-			decoded, err := ui.DecodeImage(encoded.Bytes())
-			if err != nil {
-				return false
+			if decoded == nil || err != nil {
+				img := DecodeAnyFavicon(raw)
+				if img == nil {
+					return false
+				}
+				var encoded bytes.Buffer
+				if png.Encode(&encoded, img) != nil {
+					return false
+				}
+				decoded, err = ui.DecodeImage(encoded.Bytes())
+				if err != nil {
+					return false
+				}
 			}
 			relayRuntimeMu.Lock()
 			relayRuntimeIcons[key] = decoded
@@ -550,7 +580,7 @@ func RelayMonogramText(name, id string) string {
 }
 
 // RelayMonogramColors 按种子稳定映射柔和双字母徽标的背景色与前景色
-func RelayMonogramColors(p Palette, seed string) (bg, fg ui.Color) {
+func RelayMonogramColors(p Palette, seed string) (bg, fg s.Color) {
 	paletteLight := [][2]string{
 		{"#E0EDFF", "#1D4ED8"},
 		{"#E6F6EC", "#15803D"},
@@ -574,5 +604,5 @@ func RelayMonogramColors(p Palette, seed string) (bg, fg ui.Color) {
 	if p.Dark {
 		pair = paletteDark[idx]
 	}
-	return ui.Hex(pair[0]), ui.Hex(pair[1])
+	return s.Hex(pair[0]), s.Hex(pair[1])
 }

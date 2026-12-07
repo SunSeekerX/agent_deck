@@ -25,6 +25,7 @@ import (
 	"agent_deck/internal/kit/uistore"
 	softwaremgr "agent_deck/internal/modules/software_manager"
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -289,11 +290,12 @@ func TestSoftwareModuleDemoAnd16LocaleRender(t *testing.T) {
 
 	// 验证 Demo 渲染覆盖全部 16 语种（含阿拉伯语 RTL）、日夜模式、最小窗口 1080x680 及 4 个弹窗无 panic
 	var activePal uikit.Palette
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Background(activePal.Canvas).Children(func() {
-			mod.Render(c, activePal)
+	tt := ui.NewTester(func() {
+
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(activePal.Canvas)).Children(func() {
+			mod.Render(activePal)
 		})
-		h.Overlays().RenderAll(c, activePal)
+		h.Overlays().RenderAll(activePal)
 	}, 1280, 760)
 
 	for _, info := range i18n.SupportedLocales {
@@ -307,6 +309,7 @@ func TestSoftwareModuleDemoAnd16LocaleRender(t *testing.T) {
 		} else {
 			tt.SetDirection(ui.LeftToRight)
 		}
+		uikit.BumpUI()
 		tt.Frame()
 	}
 
@@ -314,11 +317,12 @@ func TestSoftwareModuleDemoAnd16LocaleRender(t *testing.T) {
 	i18n.SetActive("zh-Hans")
 	h.locale = "zh-Hans"
 	activePal = uikit.PaletteFor(false)
-	minTT := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Background(activePal.Canvas).Children(func() {
-			mod.Render(c, activePal)
+	minTT := ui.NewTester(func() {
+
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(activePal.Canvas)).Children(func() {
+			mod.Render(activePal)
 		})
-		h.Overlays().RenderAll(c, activePal)
+		h.Overlays().RenderAll(activePal)
 	}, 1080, 680)
 	minTT.SetLocale("zh-Hans")
 	minTT.Frame()
@@ -329,11 +333,13 @@ func TestSoftwareModuleDemoAnd16LocaleRender(t *testing.T) {
 	// 测试单软件卸载 -> 渲染弹窗 -> 自动进入残留扫描 -> 渲染弹窗 -> 清理闭环
 	target := mod.ws.Report.Entries[0]
 	mod.OpenUninstallModal(target, true)
+	uikit.BumpUI()
 	minTT.Frame()
 	mod.StartSingleUninstallAsync()
 	if !mod.ws.LeftoverModal.Open || len(mod.ws.LeftoverModal.ScanResult.Items) == 0 {
 		t.Fatalf("expected auto leftover scan modal after demo uninstall")
 	}
+	uikit.BumpUI()
 	minTT.Frame()
 	mod.CleanSelectedLeftoversAsync()
 	if !mod.ws.LeftoverModal.CleanDone || mod.ws.LeftoverModal.CleanRes.RemovedCount == 0 {
@@ -347,6 +353,7 @@ func TestSoftwareModuleDemoAnd16LocaleRender(t *testing.T) {
 	if !mod.ws.BatchModal.Open || len(mod.ws.BatchModal.Rows) != 1 {
 		t.Fatalf("expected batch modal with 1 queued app")
 	}
+	uikit.BumpUI()
 	minTT.Frame()
 	mod.StartBatchUninstallAsync()
 
@@ -362,6 +369,7 @@ func TestSoftwareModuleDemoAnd16LocaleRender(t *testing.T) {
 
 	// 测试导出弹窗与文件占用解锁联动
 	mod.OpenExportModal()
+	uikit.BumpUI()
 	minTT.Frame()
 	mod.CopyExportedList()
 	if len(h.copied) == 0 {
@@ -393,18 +401,22 @@ func TestCaptureSoftwareDesignSnapshots(t *testing.T) {
 	mod.RegisterOverlays(h.Overlays())
 
 	var activePal uikit.Palette
-	tt := ui.NewTester(func(c *ui.Context) {
-		c.Root().Lang("zh-Hans").Direction(ui.LeftToRight).Background(activePal.Canvas).TextColor(activePal.Text)
-		ui.Column(c).Fill().Background(activePal.Canvas).Children(func() {
-			mod.Render(c, activePal)
+	tt := ui.NewTester(func() {
+		c := ui.Current()
+
+		c.Root().Lang("zh-Hans").Direction(ui.LeftToRight).Style(s.Background(activePal.Canvas), s.TextColor(activePal.Text))
+
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(activePal.Canvas)).Children(func() {
+			mod.Render(activePal)
 		})
-		h.Overlays().RenderAll(c, activePal)
+		h.Overlays().RenderAll(activePal)
 	}, 1280, 760)
 	tt.SetScale(2)
 	tt.SetLocale("zh-Hans")
 
 	saveShot := func(name string) {
 		t.Helper()
+		uikit.BumpUI()
 		tt.Frame()
 		tt.Advance(250 * time.Millisecond)
 		tt.Frame()
@@ -670,11 +682,12 @@ func TestBatchStopRemainingAndAsyncAutoLeftoverRender(t *testing.T) {
 
 	// 真实 MyGo Tester 渲染两款软件合并残留弹窗，验证绝不报重复 widget key
 	pal := uikit.PaletteFor(false)
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Background(pal.Canvas).Children(func() {
-			mod2.Render(c, pal)
+	tt := ui.NewTester(func() {
+
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(pal.Canvas)).Children(func() {
+			mod2.Render(pal)
 		})
-		h2.Overlays().RenderAll(c, pal)
+		h2.Overlays().RenderAll(pal)
 	}, 1280, 760)
 	tt.Frame()
 	_ = mod2.Shutdown(context.Background())

@@ -36,6 +36,7 @@ type Manager struct {
 	onlineMeta OnlineDirectoryMeta
 	user       DirectoryBundle
 	merged     []RelayEntry
+	rev        uint64
 }
 
 // BuiltinBundle 返回内嵌于二进制中的精选离线基线中转站目录副本
@@ -96,6 +97,17 @@ func (m *Manager) rebuildMergedLocked() {
 		layers = append(layers, m.user.Providers)
 	}
 	m.merged = MergeAndDedupe(layers...)
+	m.rev++
+}
+
+// Revision 返回目录合并结果的单调递增修订号，供 UI 层 O(1) 校验筛选缓存有效性
+func (m *Manager) Revision() uint64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.rev
 }
 
 // Status 返回三层中转站目录当前统计概览

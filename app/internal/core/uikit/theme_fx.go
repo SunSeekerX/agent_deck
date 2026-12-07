@@ -4,49 +4,137 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/plugins/glass"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-// 通用浮层与抽屉过渡动画预设，供壳层与各垂直模块共享一致动效
+// navIndicatorMatch 与 tabIndicatorMatch 用于 MyGo 1.0 共享元素（Transition.Match）弹簧滑翔标识。
+type navIndicatorMatch struct{}
+type tabIndicatorMatch string
+
+// 通用次世代 GPU 过渡动画预设（克制丝滑 · 线性工业风，纯 Pose/Opacity/Colors 零布局开销，静止 0 FPS，自动遵循系统 Reduce Motion）
 var (
-	BackdropMotion = ui.ElementTransition{
-		Duration:     160 * time.Millisecond,
-		ExitDuration: 130 * time.Millisecond,
-		Ease:         ui.EaseOut,
-		ExitEase:     ui.EaseIn,
-		Enter:        &ui.Motion{Opacity: 0},
-		Exit:         &ui.Motion{Opacity: 0},
-	}
-	DrawerMotion = ui.ElementTransition{
-		Animation:    &ui.Snappy,
-		ExitDuration: 160 * time.Millisecond,
-		ExitEase:     ui.EaseInOut,
-		Enter:        &ui.Motion{Opacity: 0.5, XPercent: 100},
-		Exit:         &ui.Motion{Opacity: 0, XPercent: 100},
-	}
-	DrawerMotionRTL = ui.ElementTransition{
-		Animation:    &ui.Snappy,
-		ExitDuration: 160 * time.Millisecond,
-		ExitEase:     ui.EaseInOut,
-		Enter:        &ui.Motion{Opacity: 0.5, XPercent: -100},
-		Exit:         &ui.Motion{Opacity: 0, XPercent: -100},
-	}
-	ModalMotion = ui.ElementTransition{
-		Animation:    &ui.Snappy,
-		ExitDuration: 130 * time.Millisecond,
-		ExitEase:     ui.EaseIn,
-		Enter:        &ui.Motion{Opacity: 0, Scale: 0.93, Y: 12},
-		Exit:         &ui.Motion{Opacity: 0, Scale: 0.96, Y: 6},
-	}
+	linearSpring = ui.Animation{Spring: ui.SpringOptions{Duration: 260 * time.Millisecond, Bounce: 0.08}}
+	glideSpring  = ui.Animation{Spring: ui.SpringOptions{Duration: 280 * time.Millisecond, Bounce: 0.06}}
+
+	// ControlMotion 为按钮/芯片提供 120ms 顺滑色彩过渡与 0.975 按压微回弹，绝不改动 BorderWidth/Padding。
+	ControlMotion = s.Of(
+		s.Pressed(s.Scale(0.975)),
+		ui.Animate(&ui.Transition{
+			Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut},
+			Colors:    true,
+			Pose:      true,
+		}),
+	)
+
+	// PageEnterMotion 为模块页面与分节切换提供克制的 140ms 淡入 + 6px 轻浮入场（纯 GPU Pose+Opacity）。
+	PageEnterMotion = s.Of(
+		s.Enter(s.Opacity(0), s.Y(6)),
+		ui.Animate(&ui.Transition{
+			Animation: ui.Animation{Duration: 140 * time.Millisecond, Ease: ui.EaseOut},
+			Opacity:   true,
+			Pose:      true,
+		}),
+	)
+
+	// NavIndicatorMotion 为主侧边栏当前激活模块的 2.5px 指示条提供跨项弹簧滑翔（matchedGeometryEffect）。
+	NavIndicatorMotion = ui.Animate(&ui.Transition{
+		Animation: glideSpring,
+		Match:     navIndicatorMatch{},
+	})
+
+	// ToastMotion 为通知卡片提供轻快弹入与向上渐隐退出。
+	ToastMotion = s.Of(
+		s.Enter(s.Opacity(0), s.Y(10), s.Scale(0.96)),
+		s.Exit(s.Opacity(0), s.Y(-6), s.Scale(0.97)),
+		ui.Animate(&ui.Transition{
+			Animation:    linearSpring,
+			ExitDuration: 120 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+			Opacity:      true,
+			Pose:         true,
+		}),
+	)
+
+	// FloatingFindMotion 为终端右上角悬浮查找条提供清爽下拉入场与上收退出。
+	FloatingFindMotion = s.Of(
+		s.Enter(s.Opacity(0), s.Y(-8), s.Scale(0.97)),
+		s.Exit(s.Opacity(0), s.Y(-6), s.Scale(0.98)),
+		ui.Animate(&ui.Transition{
+			Animation:    linearSpring,
+			ExitDuration: 110 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+			Opacity:      true,
+			Pose:         true,
+		}),
+	)
+
+	// NumericTransition 用于统计数字/计数徽章的变化滚轮动画（仅变动字符垂直滚动，零布局重算）。
+	NumericTransition = ui.ContentTransition{Numeric: true, Animation: glideSpring}
+
+	// IconSwapTransition 用于主题日夜切换、防休眠与状态图标的平滑缩放替换。
+	IconSwapTransition = ui.ContentTransition{Animation: linearSpring}
+
+	BackdropMotion = s.Of(
+		s.Enter(s.Opacity(0)),
+		s.Exit(s.Opacity(0)),
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.EaseOut},
+			ExitDuration: 120 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+			Opacity:      true,
+		}),
+	)
+	DrawerMotion = s.Of(
+		s.Enter(s.Opacity(0.45), s.TranslatePercent(100, 0)),
+		s.Exit(s.Opacity(0), s.TranslatePercent(100, 0)),
+		ui.Animate(&ui.Transition{
+			Animation:    linearSpring,
+			ExitDuration: 150 * time.Millisecond,
+			ExitEase:     ui.EaseInOut,
+			Opacity:      true,
+			Pose:         true,
+		}),
+	)
+	DrawerMotionRTL = s.Of(
+		s.Enter(s.Opacity(0.45), s.TranslatePercent(-100, 0)),
+		s.Exit(s.Opacity(0), s.TranslatePercent(-100, 0)),
+		ui.Animate(&ui.Transition{
+			Animation:    linearSpring,
+			ExitDuration: 150 * time.Millisecond,
+			ExitEase:     ui.EaseInOut,
+			Opacity:      true,
+			Pose:         true,
+		}),
+	)
+	ModalMotion = s.Of(
+		s.Enter(s.Opacity(0), s.Scale(0.95), s.Y(10)),
+		s.Exit(s.Opacity(0), s.Scale(0.97), s.Y(6)),
+		ui.Animate(&ui.Transition{
+			Animation:    linearSpring,
+			ExitDuration: 120 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+			Opacity:      true,
+			Pose:         true,
+		}),
+	)
 )
+
+// TabIndicatorMotion 返回按作用域隔离的 Tab/大纲激活指示条共享元素弹簧滑翔属性。
+func TabIndicatorMotion(scope string) s.Attr {
+	return ui.Animate(&ui.Transition{
+		Animation: glideSpring,
+		Match:     tabIndicatorMatch(scope),
+	})
+}
 
 // FrostedSurfaceMaterial 将 MyGo 原生高斯背景模糊着色器与半透明表面色彩/光泽融合，
 // 让液态玻璃、苹果毛玻璃与墨玉透光卡片在真实 GPU 与 2x 截图下均具备深度层次，同时保证文字高对比度。
 type FrostedSurfaceMaterial struct {
 	Blur       float32
-	Fill       ui.Color
-	GradTop    ui.Color
-	GradBottom ui.Color
+	Fill       s.Color
+	GradTop    s.Color
+	GradBottom s.Color
 	GradAngle  float32
 }
 
@@ -102,23 +190,28 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 	p.NavBadgeBg = p.SurfaceSub
 	p.NavBadgeFg = p.TextMuted
 
-	white := ui.RGB(255, 255, 255)
-	black := ui.RGB(0, 0, 0)
+	white := s.RGB(255, 255, 255)
+	black := s.RGB(0, 0, 0)
 
 	switch id {
 	case "default":
 		p.CardRadius = 11
 		p.ControlRadius = 7
 		if !p.Dark {
-			p.CanvasGradFrom = ui.Hex("#EFF3F8")
-			p.CanvasGradTo = ui.Hex("#E7ECF3")
-			p.Orb1 = ui.RGBA(59, 130, 246, 0.06)
-			p.Orb2 = ui.RGBA(14, 165, 233, 0.05)
+			p.CanvasGradFrom = s.Hex("#EFF3F8")
+			p.CanvasGradTo = s.Hex("#E7ECF3")
+			p.Orb1 = s.RGBA(59, 130, 246, 0.06)
+			p.Orb2 = s.RGBA(14, 165, 233, 0.05)
 		} else {
-			p.CanvasGradFrom = ui.Hex("#101520")
-			p.CanvasGradTo = ui.Hex("#0B0F17")
-			p.Orb1 = ui.RGBA(56, 189, 248, 0.07)
-			p.Orb2 = ui.RGBA(99, 102, 241, 0.06)
+			p.CanvasGradFrom = s.Hex("#171D2B")
+			p.CanvasGradTo = s.Hex("#111622")
+			p.Orb1 = s.RGBA(96, 165, 250, 0.08)
+			p.Orb2 = s.RGBA(99, 102, 241, 0.06)
+			p.NavActiveBg = p.CardSelected
+			p.NavActiveBorder = p.AccentBorder
+			p.NavActiveAccent = p.AccentHover
+			p.NavBadgeBg = p.SurfaceSub
+			p.NavBadgeFg = p.TextSecondary
 		}
 
 	case "liquid_glass":
@@ -132,33 +225,33 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 		p.CardShadowY = 4
 		p.CardShadowBlur = 14
 		if !p.Dark {
-			p.CanvasGradFrom = ui.Hex("#E6EFFB")
-			p.CanvasGradTo = ui.Hex("#EEF1FA")
-			p.Orb1 = ui.RGBA(56, 152, 255, 0.24)
-			p.Orb2 = ui.RGBA(168, 120, 255, 0.20)
-			p.Orb3 = ui.RGBA(45, 212, 191, 0.16)
-			p.CardGradTop = ui.RGBA(255, 255, 255, 0.80)
-			p.CardGradBottom = ui.RGBA(246, 250, 255, 0.66)
-			p.CardBorderGrad = ui.RGBA(255, 255, 255, 0.92)
-			p.InnerGlow = ui.RGBA(255, 255, 255, 0.95)
-			p.PrimaryGradTop = ui.Hex("#359BFF")
-			p.OrnamentColor = ui.RGBA(255, 255, 255, 0.92)
-			p.ShadowCard = ui.RGBA(20, 50, 100, 0.08)
-			p.ShadowHover = ui.RGBA(0, 122, 255, 0.16)
+			p.CanvasGradFrom = s.Hex("#E6EFFB")
+			p.CanvasGradTo = s.Hex("#EEF1FA")
+			p.Orb1 = s.RGBA(56, 152, 255, 0.24)
+			p.Orb2 = s.RGBA(168, 120, 255, 0.20)
+			p.Orb3 = s.RGBA(45, 212, 191, 0.16)
+			p.CardGradTop = s.RGBA(255, 255, 255, 0.80)
+			p.CardGradBottom = s.RGBA(246, 250, 255, 0.66)
+			p.CardBorderGrad = s.RGBA(255, 255, 255, 0.92)
+			p.InnerGlow = s.RGBA(255, 255, 255, 0.95)
+			p.PrimaryGradTop = s.Hex("#359BFF")
+			p.OrnamentColor = s.RGBA(255, 255, 255, 0.92)
+			p.ShadowCard = s.RGBA(20, 50, 100, 0.08)
+			p.ShadowHover = s.RGBA(0, 122, 255, 0.16)
 		} else {
-			p.CanvasGradFrom = ui.Hex("#0B1322")
-			p.CanvasGradTo = ui.Hex("#0D0F1E")
-			p.Orb1 = ui.RGBA(14, 145, 255, 0.26)
-			p.Orb2 = ui.RGBA(139, 92, 246, 0.22)
-			p.Orb3 = ui.RGBA(20, 184, 166, 0.16)
-			p.CardGradTop = ui.RGBA(34, 48, 74, 0.72)
-			p.CardGradBottom = ui.RGBA(18, 28, 46, 0.64)
-			p.CardBorderGrad = ui.RGBA(180, 218, 255, 0.34)
-			p.InnerGlow = ui.RGBA(210, 234, 255, 0.22)
-			p.PrimaryGradTop = ui.Hex("#3B9EFF")
-			p.OrnamentColor = ui.RGBA(190, 224, 255, 0.28)
-			p.ShadowCard = ui.RGBA(0, 0, 0, 0.36)
-			p.ShadowHover = ui.RGBA(10, 132, 255, 0.24)
+			p.CanvasGradFrom = s.Hex("#0B1322")
+			p.CanvasGradTo = s.Hex("#0D0F1E")
+			p.Orb1 = s.RGBA(14, 145, 255, 0.26)
+			p.Orb2 = s.RGBA(139, 92, 246, 0.22)
+			p.Orb3 = s.RGBA(20, 184, 166, 0.16)
+			p.CardGradTop = s.RGBA(34, 48, 74, 0.72)
+			p.CardGradBottom = s.RGBA(18, 28, 46, 0.64)
+			p.CardBorderGrad = s.RGBA(180, 218, 255, 0.34)
+			p.InnerGlow = s.RGBA(210, 234, 255, 0.22)
+			p.PrimaryGradTop = s.Hex("#3B9EFF")
+			p.OrnamentColor = s.RGBA(190, 224, 255, 0.28)
+			p.ShadowCard = s.RGBA(0, 0, 0, 0.36)
+			p.ShadowHover = s.RGBA(10, 132, 255, 0.24)
 		}
 
 	case "macos":
@@ -169,22 +262,22 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 		p.CardShadowY = 3
 		p.CardShadowBlur = 10
 		if !p.Dark {
-			p.CanvasGradFrom = ui.Hex("#F2F2F6")
-			p.CanvasGradTo = ui.Hex("#EAEAF0")
-			p.Orb1 = ui.RGBA(0, 122, 255, 0.07)
-			p.Orb2 = ui.RGBA(175, 82, 222, 0.05)
-			p.CardGradTop = ui.Hex("#FCFCFE")
-			p.CardGradBottom = ui.Hex("#F6F6FA")
-			p.PrimaryGradTop = ui.Hex("#2892FF")
-			p.ShadowCard = ui.RGBA(0, 0, 0, 0.055)
+			p.CanvasGradFrom = s.Hex("#F2F2F6")
+			p.CanvasGradTo = s.Hex("#EAEAF0")
+			p.Orb1 = s.RGBA(0, 122, 255, 0.07)
+			p.Orb2 = s.RGBA(175, 82, 222, 0.05)
+			p.CardGradTop = s.Hex("#FCFCFE")
+			p.CardGradBottom = s.Hex("#F6F6FA")
+			p.PrimaryGradTop = s.Hex("#2892FF")
+			p.ShadowCard = s.RGBA(0, 0, 0, 0.055)
 		} else {
-			p.CanvasGradFrom = ui.Hex("#1A1A1E")
-			p.CanvasGradTo = ui.Hex("#141417")
-			p.Orb1 = ui.RGBA(10, 132, 255, 0.09)
-			p.CardGradTop = ui.Hex("#232327")
-			p.CardGradBottom = ui.Hex("#1C1C20")
-			p.PrimaryGradTop = ui.Hex("#2F96FF")
-			p.ShadowCard = ui.RGBA(0, 0, 0, 0.34)
+			p.CanvasGradFrom = s.Hex("#1A1A1E")
+			p.CanvasGradTo = s.Hex("#141417")
+			p.Orb1 = s.RGBA(10, 132, 255, 0.09)
+			p.CardGradTop = s.Hex("#232327")
+			p.CardGradBottom = s.Hex("#1C1C20")
+			p.PrimaryGradTop = s.Hex("#2F96FF")
+			p.ShadowCard = s.RGBA(0, 0, 0, 0.34)
 		}
 
 	case "azure":
@@ -195,24 +288,24 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 		p.CardShadowY = 3
 		p.CardShadowBlur = 11
 		if !p.Dark {
-			p.CanvasGradFrom = ui.Hex("#DFF1FF")
-			p.CanvasGradTo = ui.Hex("#EEF7FF")
-			p.Orb1 = ui.RGBA(56, 189, 248, 0.24)
-			p.Orb2 = ui.RGBA(37, 99, 235, 0.14)
-			p.CardGradTop = ui.Hex("#FFFFFF")
-			p.CardGradBottom = ui.Hex("#F4FAFF")
-			p.PrimaryGradTop = ui.Hex("#3B82F6")
-			p.ShadowCard = ui.RGBA(37, 99, 235, 0.075)
-			p.ShadowHover = ui.RGBA(37, 99, 235, 0.16)
+			p.CanvasGradFrom = s.Hex("#DFF1FF")
+			p.CanvasGradTo = s.Hex("#EEF7FF")
+			p.Orb1 = s.RGBA(56, 189, 248, 0.24)
+			p.Orb2 = s.RGBA(37, 99, 235, 0.14)
+			p.CardGradTop = s.Hex("#FFFFFF")
+			p.CardGradBottom = s.Hex("#F4FAFF")
+			p.PrimaryGradTop = s.Hex("#3B82F6")
+			p.ShadowCard = s.RGBA(37, 99, 235, 0.075)
+			p.ShadowHover = s.RGBA(37, 99, 235, 0.16)
 		} else {
-			p.CanvasGradFrom = ui.Hex("#121D36")
-			p.CanvasGradTo = ui.Hex("#0E1528")
-			p.Orb1 = ui.RGBA(56, 189, 248, 0.18)
-			p.Orb2 = ui.RGBA(37, 99, 235, 0.16)
-			p.CardGradTop = ui.Hex("#1F2B47")
-			p.CardGradBottom = ui.Hex("#17213A")
-			p.PrimaryGradTop = ui.Hex("#60A5FA")
-			p.ShadowCard = ui.RGBA(4, 10, 26, 0.36)
+			p.CanvasGradFrom = s.Hex("#121D36")
+			p.CanvasGradTo = s.Hex("#0E1528")
+			p.Orb1 = s.RGBA(56, 189, 248, 0.18)
+			p.Orb2 = s.RGBA(37, 99, 235, 0.16)
+			p.CardGradTop = s.Hex("#1F2B47")
+			p.CardGradBottom = s.Hex("#17213A")
+			p.PrimaryGradTop = s.Hex("#60A5FA")
+			p.ShadowCard = s.RGBA(4, 10, 26, 0.36)
 		}
 
 	case "smartisan":
@@ -225,53 +318,53 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 		p.CardShadowBlur = 6
 		p.NavDark = true
 		if !p.Dark {
-			p.CanvasGradFrom = ui.Hex("#EDE5DC")
-			p.CanvasGradTo = ui.Hex("#E3D9CE")
-			p.CardGradTop = ui.Hex("#FAF6F1")
-			p.CardGradBottom = ui.Hex("#EFE8DF")
-			p.InnerGlow = ui.RGBA(255, 255, 255, 0.85)
-			p.InputInsetShadow = ui.RGBA(44, 32, 22, 0.15)
-			p.PrimaryGradTop = ui.Hex("#D84A3A")
-			p.PrimaryBorder = ui.Hex("#9E2B20")
-			p.ShadowCard = ui.RGBA(44, 32, 22, 0.10)
-			p.NavBg = ui.Hex("#342820")
-			p.NavGradFrom = ui.Hex("#3E3128")
-			p.NavGradTo = ui.Hex("#281D15")
-			p.NavText = ui.Hex("#F6EDE3")
-			p.NavTextSecondary = ui.Hex("#D5C7B8")
-			p.NavTextMuted = ui.Hex("#A89888")
-			p.NavActiveBg = ui.RGBA(192, 57, 43, 0.28)
-			p.NavActiveBorder = ui.RGBA(231, 76, 60, 0.48)
-			p.NavActiveText = ui.Hex("#FFF7F0")
-			p.NavActiveAccent = ui.Hex("#F06557")
-			p.NavHoverBg = ui.RGBA(255, 245, 235, 0.08)
-			p.NavDivider = ui.RGBA(255, 235, 215, 0.12)
-			p.NavBadgeBg = ui.RGBA(255, 245, 235, 0.12)
-			p.NavBadgeFg = ui.Hex("#DFD3C6")
+			p.CanvasGradFrom = s.Hex("#EDE5DC")
+			p.CanvasGradTo = s.Hex("#E3D9CE")
+			p.CardGradTop = s.Hex("#FAF6F1")
+			p.CardGradBottom = s.Hex("#EFE8DF")
+			p.InnerGlow = s.RGBA(255, 255, 255, 0.85)
+			p.InputInsetShadow = s.RGBA(44, 32, 22, 0.15)
+			p.PrimaryGradTop = s.Hex("#D84A3A")
+			p.PrimaryBorder = s.Hex("#9E2B20")
+			p.ShadowCard = s.RGBA(44, 32, 22, 0.10)
+			p.NavBg = s.Hex("#342820")
+			p.NavGradFrom = s.Hex("#3E3128")
+			p.NavGradTo = s.Hex("#281D15")
+			p.NavText = s.Hex("#F6EDE3")
+			p.NavTextSecondary = s.Hex("#D5C7B8")
+			p.NavTextMuted = s.Hex("#A89888")
+			p.NavActiveBg = s.RGBA(192, 57, 43, 0.28)
+			p.NavActiveBorder = s.RGBA(231, 76, 60, 0.48)
+			p.NavActiveText = s.Hex("#FFF7F0")
+			p.NavActiveAccent = s.Hex("#F06557")
+			p.NavHoverBg = s.RGBA(255, 245, 235, 0.08)
+			p.NavDivider = s.RGBA(255, 235, 215, 0.12)
+			p.NavBadgeBg = s.RGBA(255, 245, 235, 0.12)
+			p.NavBadgeFg = s.Hex("#DFD3C6")
 		} else {
-			p.CanvasGradFrom = ui.Hex("#1B140F")
-			p.CanvasGradTo = ui.Hex("#130E0A")
-			p.CardGradTop = ui.Hex("#32261C")
-			p.CardGradBottom = ui.Hex("#251C14")
-			p.InnerGlow = ui.RGBA(255, 235, 210, 0.10)
-			p.InputInsetShadow = ui.RGBA(0, 0, 0, 0.34)
-			p.PrimaryGradTop = ui.Hex("#F05D4E")
-			p.PrimaryBorder = ui.Hex("#B83528")
-			p.ShadowCard = ui.RGBA(0, 0, 0, 0.36)
-			p.NavBg = ui.Hex("#1F1711")
-			p.NavGradFrom = ui.Hex("#261D15")
-			p.NavGradTo = ui.Hex("#150F0B")
-			p.NavText = ui.Hex("#EFE5DA")
-			p.NavTextSecondary = ui.Hex("#C5B6A6")
-			p.NavTextMuted = ui.Hex("#8E7E70")
-			p.NavActiveBg = ui.RGBA(231, 76, 60, 0.24)
-			p.NavActiveBorder = ui.RGBA(231, 76, 60, 0.45)
-			p.NavActiveText = ui.Hex("#FFF5EB")
-			p.NavActiveAccent = ui.Hex("#F06A5E")
-			p.NavHoverBg = ui.RGBA(255, 240, 220, 0.07)
-			p.NavDivider = ui.RGBA(255, 230, 200, 0.10)
-			p.NavBadgeBg = ui.RGBA(255, 240, 220, 0.10)
-			p.NavBadgeFg = ui.Hex("#C5B6A6")
+			p.CanvasGradFrom = s.Hex("#1B140F")
+			p.CanvasGradTo = s.Hex("#130E0A")
+			p.CardGradTop = s.Hex("#32261C")
+			p.CardGradBottom = s.Hex("#251C14")
+			p.InnerGlow = s.RGBA(255, 235, 210, 0.10)
+			p.InputInsetShadow = s.RGBA(0, 0, 0, 0.34)
+			p.PrimaryGradTop = s.Hex("#F05D4E")
+			p.PrimaryBorder = s.Hex("#B83528")
+			p.ShadowCard = s.RGBA(0, 0, 0, 0.36)
+			p.NavBg = s.Hex("#1F1711")
+			p.NavGradFrom = s.Hex("#261D15")
+			p.NavGradTo = s.Hex("#150F0B")
+			p.NavText = s.Hex("#EFE5DA")
+			p.NavTextSecondary = s.Hex("#C5B6A6")
+			p.NavTextMuted = s.Hex("#8E7E70")
+			p.NavActiveBg = s.RGBA(231, 76, 60, 0.24)
+			p.NavActiveBorder = s.RGBA(231, 76, 60, 0.45)
+			p.NavActiveText = s.Hex("#FFF5EB")
+			p.NavActiveAccent = s.Hex("#F06A5E")
+			p.NavHoverBg = s.RGBA(255, 240, 220, 0.07)
+			p.NavDivider = s.RGBA(255, 230, 200, 0.10)
+			p.NavBadgeBg = s.RGBA(255, 240, 220, 0.10)
+			p.NavBadgeFg = s.Hex("#C5B6A6")
 		}
 
 	case "neon_hk":
@@ -281,31 +374,31 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 		p.CardShadowY = 3
 		p.CardShadowBlur = 12
 		if !p.Dark {
-			p.CanvasGradFrom = ui.Hex("#FCE9EE")
-			p.CanvasGradTo = ui.Hex("#F4EEF8")
-			p.Orb1 = ui.RGBA(230, 57, 80, 0.17)
-			p.Orb2 = ui.RGBA(6, 182, 212, 0.14)
-			p.CardGradTop = ui.Hex("#FFFBFD")
-			p.CardGradBottom = ui.Hex("#FDF3F6")
-			p.PrimaryGradTop = ui.Hex("#E84A6A")
-			p.PrimaryBorder = ui.RGBA(200, 56, 90, 0.65)
-			p.OrnamentColor = ui.RGBA(218, 48, 86, 0.72)
-			p.OrnamentAltColor = ui.RGBA(8, 175, 205, 0.62)
-			p.ShadowCard = ui.RGBA(200, 56, 90, 0.08)
+			p.CanvasGradFrom = s.Hex("#FCE9EE")
+			p.CanvasGradTo = s.Hex("#F4EEF8")
+			p.Orb1 = s.RGBA(230, 57, 80, 0.17)
+			p.Orb2 = s.RGBA(6, 182, 212, 0.14)
+			p.CardGradTop = s.Hex("#FFFBFD")
+			p.CardGradBottom = s.Hex("#FDF3F6")
+			p.PrimaryGradTop = s.Hex("#E84A6A")
+			p.PrimaryBorder = s.RGBA(200, 56, 90, 0.65)
+			p.OrnamentColor = s.RGBA(218, 48, 86, 0.72)
+			p.OrnamentAltColor = s.RGBA(8, 175, 205, 0.62)
+			p.ShadowCard = s.RGBA(200, 56, 90, 0.08)
 		} else {
-			p.CanvasGradFrom = ui.Hex("#110B1F")
-			p.CanvasGradTo = ui.Hex("#080B18")
-			p.Orb1 = ui.RGBA(236, 48, 88, 0.25)
-			p.Orb2 = ui.RGBA(0, 229, 255, 0.18)
-			p.Orb3 = ui.RGBA(147, 51, 234, 0.16)
-			p.CardGradTop = ui.Hex("#1E1432")
-			p.CardGradBottom = ui.Hex("#140E24")
-			p.PrimaryGradTop = ui.Hex("#FF5470")
-			p.PrimaryBorder = ui.RGBA(255, 107, 129, 0.65)
-			p.OrnamentColor = ui.RGBA(255, 72, 105, 0.85)
-			p.OrnamentAltColor = ui.RGBA(0, 229, 255, 0.72)
-			p.ShadowCard = ui.RGBA(230, 57, 80, 0.16)
-			p.ShadowHover = ui.RGBA(0, 229, 255, 0.20)
+			p.CanvasGradFrom = s.Hex("#110B1F")
+			p.CanvasGradTo = s.Hex("#080B18")
+			p.Orb1 = s.RGBA(236, 48, 88, 0.25)
+			p.Orb2 = s.RGBA(0, 229, 255, 0.18)
+			p.Orb3 = s.RGBA(147, 51, 234, 0.16)
+			p.CardGradTop = s.Hex("#1E1432")
+			p.CardGradBottom = s.Hex("#140E24")
+			p.PrimaryGradTop = s.Hex("#FF5470")
+			p.PrimaryBorder = s.RGBA(255, 107, 129, 0.65)
+			p.OrnamentColor = s.RGBA(255, 72, 105, 0.85)
+			p.OrnamentAltColor = s.RGBA(0, 229, 255, 0.72)
+			p.ShadowCard = s.RGBA(230, 57, 80, 0.16)
+			p.ShadowHover = s.RGBA(0, 229, 255, 0.20)
 		}
 
 	case "celadon":
@@ -316,27 +409,27 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 		p.CardShadowY = 3
 		p.CardShadowBlur = 10
 		if !p.Dark {
-			p.CanvasGradFrom = ui.Hex("#E8F4F5")
-			p.CanvasGradTo = ui.Hex("#D5E9EC")
-			p.Orb1 = ui.RGBA(112, 176, 182, 0.22)
-			p.Orb2 = ui.RGBA(255, 255, 255, 0.42)
-			p.CardGradTop = ui.Hex("#FAFEFE")
-			p.CardGradBottom = ui.Hex("#EFF7F8")
-			p.InnerGlow = ui.RGBA(255, 255, 255, 0.90)
-			p.PrimaryGradTop = ui.Hex("#679DA2")
-			p.OrnamentColor = ui.RGBA(82, 133, 138, 0.34)
-			p.ShadowCard = ui.RGBA(56, 108, 114, 0.08)
+			p.CanvasGradFrom = s.Hex("#E8F4F5")
+			p.CanvasGradTo = s.Hex("#D5E9EC")
+			p.Orb1 = s.RGBA(112, 176, 182, 0.22)
+			p.Orb2 = s.RGBA(255, 255, 255, 0.42)
+			p.CardGradTop = s.Hex("#FAFEFE")
+			p.CardGradBottom = s.Hex("#EFF7F8")
+			p.InnerGlow = s.RGBA(255, 255, 255, 0.90)
+			p.PrimaryGradTop = s.Hex("#679DA2")
+			p.OrnamentColor = s.RGBA(82, 133, 138, 0.34)
+			p.ShadowCard = s.RGBA(56, 108, 114, 0.08)
 		} else {
-			p.CanvasGradFrom = ui.Hex("#102427")
-			p.CanvasGradTo = ui.Hex("#0A171A")
-			p.Orb1 = ui.RGBA(127, 194, 198, 0.16)
-			p.Orb2 = ui.RGBA(56, 132, 140, 0.14)
-			p.CardGradTop = ui.Hex("#18373C")
-			p.CardGradBottom = ui.Hex("#11292E")
-			p.InnerGlow = ui.RGBA(184, 232, 236, 0.14)
-			p.PrimaryGradTop = ui.Hex("#B2DBDE")
-			p.OrnamentColor = ui.RGBA(168, 218, 222, 0.34)
-			p.ShadowCard = ui.RGBA(0, 12, 14, 0.34)
+			p.CanvasGradFrom = s.Hex("#102427")
+			p.CanvasGradTo = s.Hex("#0A171A")
+			p.Orb1 = s.RGBA(127, 194, 198, 0.16)
+			p.Orb2 = s.RGBA(56, 132, 140, 0.14)
+			p.CardGradTop = s.Hex("#18373C")
+			p.CardGradBottom = s.Hex("#11292E")
+			p.InnerGlow = s.RGBA(184, 232, 236, 0.14)
+			p.PrimaryGradTop = s.Hex("#B2DBDE")
+			p.OrnamentColor = s.RGBA(168, 218, 222, 0.34)
+			p.ShadowCard = s.RGBA(0, 12, 14, 0.34)
 		}
 
 	case "cinnabar":
@@ -347,29 +440,29 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 		p.CardShadowY = 2
 		p.CardShadowBlur = 8
 		if !p.Dark {
-			p.CanvasGradFrom = ui.Hex("#F4EAE4")
-			p.CanvasGradTo = ui.Hex("#E7D8D0")
-			p.Orb1 = ui.RGBA(184, 74, 74, 0.12)
-			p.Orb2 = ui.RGBA(212, 162, 92, 0.14)
-			p.CardGradTop = ui.Hex("#FCF6F2")
-			p.CardGradBottom = ui.Hex("#F3E8E2")
-			p.InputInsetShadow = ui.RGBA(90, 32, 28, 0.12)
-			p.PrimaryGradTop = ui.Hex("#CC5B5B")
-			p.PrimaryBorder = ui.RGBA(206, 158, 92, 0.78)
-			p.OrnamentColor = ui.RGBA(202, 152, 84, 0.72)
-			p.ShadowCard = ui.RGBA(90, 28, 28, 0.08)
+			p.CanvasGradFrom = s.Hex("#F4EAE4")
+			p.CanvasGradTo = s.Hex("#E7D8D0")
+			p.Orb1 = s.RGBA(184, 74, 74, 0.12)
+			p.Orb2 = s.RGBA(212, 162, 92, 0.14)
+			p.CardGradTop = s.Hex("#FCF6F2")
+			p.CardGradBottom = s.Hex("#F3E8E2")
+			p.InputInsetShadow = s.RGBA(90, 32, 28, 0.12)
+			p.PrimaryGradTop = s.Hex("#CC5B5B")
+			p.PrimaryBorder = s.RGBA(206, 158, 92, 0.78)
+			p.OrnamentColor = s.RGBA(202, 152, 84, 0.72)
+			p.ShadowCard = s.RGBA(90, 28, 28, 0.08)
 		} else {
-			p.CanvasGradFrom = ui.Hex("#1E0C0A")
-			p.CanvasGradTo = ui.Hex("#130605")
-			p.Orb1 = ui.RGBA(196, 78, 70, 0.18)
-			p.Orb2 = ui.RGBA(218, 168, 96, 0.13)
-			p.CardGradTop = ui.Hex("#331815")
-			p.CardGradBottom = ui.Hex("#24100E")
-			p.InputInsetShadow = ui.RGBA(0, 0, 0, 0.32)
-			p.PrimaryGradTop = ui.Hex("#EE8A8A")
-			p.PrimaryBorder = ui.RGBA(224, 178, 108, 0.72)
-			p.OrnamentColor = ui.RGBA(226, 180, 108, 0.68)
-			p.ShadowCard = ui.RGBA(0, 0, 0, 0.38)
+			p.CanvasGradFrom = s.Hex("#1E0C0A")
+			p.CanvasGradTo = s.Hex("#130605")
+			p.Orb1 = s.RGBA(196, 78, 70, 0.18)
+			p.Orb2 = s.RGBA(218, 168, 96, 0.13)
+			p.CardGradTop = s.Hex("#331815")
+			p.CardGradBottom = s.Hex("#24100E")
+			p.InputInsetShadow = s.RGBA(0, 0, 0, 0.32)
+			p.PrimaryGradTop = s.Hex("#EE8A8A")
+			p.PrimaryBorder = s.RGBA(224, 178, 108, 0.72)
+			p.OrnamentColor = s.RGBA(226, 180, 108, 0.68)
+			p.ShadowCard = s.RGBA(0, 0, 0, 0.38)
 		}
 
 	case "jade":
@@ -381,25 +474,25 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 		p.CardShadowY = 3
 		p.CardShadowBlur = 12
 		if RelativeLuminance(p.Canvas) > 0.03 {
-			p.CanvasGradFrom = ui.Hex("#265638")
-			p.CanvasGradTo = ui.Hex("#1B3F28")
-			p.Orb1 = ui.RGBA(126, 214, 156, 0.24)
-			p.Orb2 = ui.RGBA(68, 168, 114, 0.20)
-			p.CardGradTop = ui.RGBA(240, 255, 245, 0.16)
-			p.CardGradBottom = ui.RGBA(215, 248, 228, 0.10)
-			p.InnerGlow = ui.RGBA(220, 255, 232, 0.22)
-			p.PrimaryGradTop = ui.Hex("#82C495")
-			p.OrnamentColor = ui.RGBA(186, 242, 204, 0.34)
+			p.CanvasGradFrom = s.Hex("#265638")
+			p.CanvasGradTo = s.Hex("#1B3F28")
+			p.Orb1 = s.RGBA(126, 214, 156, 0.24)
+			p.Orb2 = s.RGBA(68, 168, 114, 0.20)
+			p.CardGradTop = s.RGBA(240, 255, 245, 0.16)
+			p.CardGradBottom = s.RGBA(215, 248, 228, 0.10)
+			p.InnerGlow = s.RGBA(220, 255, 232, 0.22)
+			p.PrimaryGradTop = s.Hex("#82C495")
+			p.OrnamentColor = s.RGBA(186, 242, 204, 0.34)
 		} else {
-			p.CanvasGradFrom = ui.Hex("#0D2114")
-			p.CanvasGradTo = ui.Hex("#08140C")
-			p.Orb1 = ui.RGBA(106, 178, 130, 0.20)
-			p.Orb2 = ui.RGBA(52, 132, 86, 0.16)
-			p.CardGradTop = ui.RGBA(24, 62, 38, 0.74)
-			p.CardGradBottom = ui.RGBA(14, 40, 24, 0.66)
-			p.InnerGlow = ui.RGBA(170, 230, 190, 0.15)
-			p.PrimaryGradTop = ui.Hex("#82BA92")
-			p.OrnamentColor = ui.RGBA(142, 208, 164, 0.30)
+			p.CanvasGradFrom = s.Hex("#0D2114")
+			p.CanvasGradTo = s.Hex("#08140C")
+			p.Orb1 = s.RGBA(106, 178, 130, 0.20)
+			p.Orb2 = s.RGBA(52, 132, 86, 0.16)
+			p.CardGradTop = s.RGBA(24, 62, 38, 0.74)
+			p.CardGradBottom = s.RGBA(14, 40, 24, 0.66)
+			p.InnerGlow = s.RGBA(170, 230, 190, 0.15)
+			p.PrimaryGradTop = s.Hex("#82BA92")
+			p.OrnamentColor = s.RGBA(142, 208, 164, 0.30)
 		}
 
 	case "indigo":
@@ -410,23 +503,23 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 		p.CardShadowY = 2
 		p.CardShadowBlur = 7
 		if !p.Dark {
-			p.CanvasGradFrom = ui.Hex("#F7F3EC")
-			p.CanvasGradTo = ui.Hex("#EDE7DC")
-			p.Orb1 = ui.RGBA(58, 90, 140, 0.10)
-			p.Orb2 = ui.RGBA(106, 138, 184, 0.08)
-			p.CardGradTop = ui.Hex("#FFFEFA")
-			p.CardGradBottom = ui.Hex("#FAF6EE")
-			p.PrimaryGradTop = ui.Hex("#4D71A8")
-			p.OrnamentColor = ui.RGBA(58, 90, 140, 0.62)
+			p.CanvasGradFrom = s.Hex("#F7F3EC")
+			p.CanvasGradTo = s.Hex("#EDE7DC")
+			p.Orb1 = s.RGBA(58, 90, 140, 0.10)
+			p.Orb2 = s.RGBA(106, 138, 184, 0.08)
+			p.CardGradTop = s.Hex("#FFFEFA")
+			p.CardGradBottom = s.Hex("#FAF6EE")
+			p.PrimaryGradTop = s.Hex("#4D71A8")
+			p.OrnamentColor = s.RGBA(58, 90, 140, 0.62)
 		} else {
-			p.CanvasGradFrom = ui.Hex("#0D0F24")
-			p.CanvasGradTo = ui.Hex("#070816")
-			p.Orb1 = ui.RGBA(96, 136, 204, 0.18)
-			p.Orb2 = ui.RGBA(58, 90, 140, 0.14)
-			p.CardGradTop = ui.Hex("#1A1F42")
-			p.CardGradBottom = ui.Hex("#121633")
-			p.PrimaryGradTop = ui.Hex("#83A6DA")
-			p.OrnamentColor = ui.RGBA(134, 168, 224, 0.60)
+			p.CanvasGradFrom = s.Hex("#0D0F24")
+			p.CanvasGradTo = s.Hex("#070816")
+			p.Orb1 = s.RGBA(96, 136, 204, 0.18)
+			p.Orb2 = s.RGBA(58, 90, 140, 0.14)
+			p.CardGradTop = s.Hex("#1A1F42")
+			p.CardGradBottom = s.Hex("#121633")
+			p.PrimaryGradTop = s.Hex("#83A6DA")
+			p.OrnamentColor = s.RGBA(134, 168, 224, 0.60)
 		}
 
 	case "amber":
@@ -436,27 +529,27 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 		p.CardShadowY = 2.5
 		p.CardShadowBlur = 9
 		if !p.Dark {
-			p.CanvasGradFrom = ui.Hex("#F7EFE0")
-			p.CanvasGradTo = ui.Hex("#EDE0C6")
-			p.Orb1 = ui.RGBA(218, 165, 48, 0.22)
-			p.Orb2 = ui.RGBA(245, 198, 92, 0.16)
-			p.CardGradTop = ui.Hex("#FFFDF5")
-			p.CardGradBottom = ui.Hex("#FCF4E0")
-			p.PrimaryGradTop = ui.Hex("#CCA032")
-			p.PrimaryBorder = ui.RGBA(175, 128, 24, 0.65)
-			p.OrnamentColor = ui.RGBA(228, 172, 48, 0.26)
-			p.ShadowCard = ui.RGBA(140, 100, 18, 0.08)
+			p.CanvasGradFrom = s.Hex("#F7EFE0")
+			p.CanvasGradTo = s.Hex("#EDE0C6")
+			p.Orb1 = s.RGBA(218, 165, 48, 0.22)
+			p.Orb2 = s.RGBA(245, 198, 92, 0.16)
+			p.CardGradTop = s.Hex("#FFFDF5")
+			p.CardGradBottom = s.Hex("#FCF4E0")
+			p.PrimaryGradTop = s.Hex("#CCA032")
+			p.PrimaryBorder = s.RGBA(175, 128, 24, 0.65)
+			p.OrnamentColor = s.RGBA(228, 172, 48, 0.26)
+			p.ShadowCard = s.RGBA(140, 100, 18, 0.08)
 		} else {
-			p.CanvasGradFrom = ui.Hex("#1B1609")
-			p.CanvasGradTo = ui.Hex("#120F05")
-			p.Orb1 = ui.RGBA(228, 180, 68, 0.18)
-			p.Orb2 = ui.RGBA(184, 134, 32, 0.12)
-			p.CardGradTop = ui.Hex("#2F2712")
-			p.CardGradBottom = ui.Hex("#221C0D")
-			p.PrimaryGradTop = ui.Hex("#F0C86B")
-			p.PrimaryBorder = ui.RGBA(240, 200, 107, 0.60)
-			p.OrnamentColor = ui.RGBA(236, 188, 72, 0.22)
-			p.ShadowCard = ui.RGBA(0, 0, 0, 0.36)
+			p.CanvasGradFrom = s.Hex("#1B1609")
+			p.CanvasGradTo = s.Hex("#120F05")
+			p.Orb1 = s.RGBA(228, 180, 68, 0.18)
+			p.Orb2 = s.RGBA(184, 134, 32, 0.12)
+			p.CardGradTop = s.Hex("#2F2712")
+			p.CardGradBottom = s.Hex("#221C0D")
+			p.PrimaryGradTop = s.Hex("#F0C86B")
+			p.PrimaryBorder = s.RGBA(240, 200, 107, 0.60)
+			p.OrnamentColor = s.RGBA(236, 188, 72, 0.22)
+			p.ShadowCard = s.RGBA(0, 0, 0, 0.36)
 		}
 
 	case "rouge":
@@ -467,72 +560,72 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 		p.CardShadowY = 3
 		p.CardShadowBlur = 12
 		if !p.Dark {
-			p.CanvasGradFrom = ui.Hex("#FEF0F4")
-			p.CanvasGradTo = ui.Hex("#F8E1E8")
-			p.Orb1 = ui.RGBA(224, 128, 152, 0.20)
-			p.Orb2 = ui.RGBA(248, 178, 198, 0.18)
-			p.CardGradTop = ui.Hex("#FFFDFF")
-			p.CardGradBottom = ui.Hex("#FFF4F7")
-			p.InnerGlow = ui.RGBA(255, 255, 255, 0.92)
-			p.PrimaryGradTop = ui.Hex("#CC6E7E")
-			p.OrnamentColor = ui.RGBA(216, 128, 150, 0.22)
-			p.ShadowCard = ui.RGBA(168, 80, 102, 0.07)
+			p.CanvasGradFrom = s.Hex("#FEF0F4")
+			p.CanvasGradTo = s.Hex("#F8E1E8")
+			p.Orb1 = s.RGBA(224, 128, 152, 0.20)
+			p.Orb2 = s.RGBA(248, 178, 198, 0.18)
+			p.CardGradTop = s.Hex("#FFFDFF")
+			p.CardGradBottom = s.Hex("#FFF4F7")
+			p.InnerGlow = s.RGBA(255, 255, 255, 0.92)
+			p.PrimaryGradTop = s.Hex("#CC6E7E")
+			p.OrnamentColor = s.RGBA(216, 128, 150, 0.22)
+			p.ShadowCard = s.RGBA(168, 80, 102, 0.07)
 		} else {
-			p.CanvasGradFrom = ui.Hex("#1D0F16")
-			p.CanvasGradTo = ui.Hex("#14090F")
-			p.Orb1 = ui.RGBA(216, 122, 144, 0.18)
-			p.Orb2 = ui.RGBA(168, 86, 112, 0.14)
-			p.CardGradTop = ui.Hex("#2D1822")
-			p.CardGradBottom = ui.Hex("#221119")
-			p.InnerGlow = ui.RGBA(255, 210, 224, 0.12)
-			p.PrimaryGradTop = ui.Hex("#E690A0")
-			p.OrnamentColor = ui.RGBA(232, 148, 168, 0.20)
+			p.CanvasGradFrom = s.Hex("#1D0F16")
+			p.CanvasGradTo = s.Hex("#14090F")
+			p.Orb1 = s.RGBA(216, 122, 144, 0.18)
+			p.Orb2 = s.RGBA(168, 86, 112, 0.14)
+			p.CardGradTop = s.Hex("#2D1822")
+			p.CardGradBottom = s.Hex("#221119")
+			p.InnerGlow = s.RGBA(255, 210, 224, 0.12)
+			p.PrimaryGradTop = s.Hex("#E690A0")
+			p.OrnamentColor = s.RGBA(232, 148, 168, 0.20)
 		}
 
 	case "slate":
 		p.CardRadius = 9
 		p.ControlRadius = 7
 		if !p.Dark {
-			p.CanvasGradFrom = ui.Hex("#EBF0F6")
-			p.CanvasGradTo = ui.Hex("#E3E9F0")
+			p.CanvasGradFrom = s.Hex("#EBF0F6")
+			p.CanvasGradTo = s.Hex("#E3E9F0")
 			p.NavDark = true
-			p.NavBg = ui.Hex("#1E293B")
-			p.NavGradFrom = ui.Hex("#233046")
-			p.NavGradTo = ui.Hex("#172033")
-			p.NavText = ui.Hex("#F1F5F9")
-			p.NavTextSecondary = ui.Hex("#CBD5E1")
-			p.NavTextMuted = ui.Hex("#94A3B8")
-			p.NavActiveBg = ui.RGBA(99, 102, 241, 0.26)
-			p.NavActiveBorder = ui.RGBA(129, 140, 248, 0.45)
-			p.NavActiveText = ui.Hex("#FFFFFF")
-			p.NavActiveAccent = ui.Hex("#818CF8")
-			p.NavHoverBg = ui.RGBA(255, 255, 255, 0.07)
-			p.NavDivider = ui.RGBA(148, 163, 184, 0.16)
-			p.NavBadgeBg = ui.RGBA(255, 255, 255, 0.10)
-			p.NavBadgeFg = ui.Hex("#CBD5E1")
+			p.NavBg = s.Hex("#1E293B")
+			p.NavGradFrom = s.Hex("#233046")
+			p.NavGradTo = s.Hex("#172033")
+			p.NavText = s.Hex("#F1F5F9")
+			p.NavTextSecondary = s.Hex("#CBD5E1")
+			p.NavTextMuted = s.Hex("#94A3B8")
+			p.NavActiveBg = s.RGBA(99, 102, 241, 0.26)
+			p.NavActiveBorder = s.RGBA(129, 140, 248, 0.45)
+			p.NavActiveText = s.Hex("#FFFFFF")
+			p.NavActiveAccent = s.Hex("#818CF8")
+			p.NavHoverBg = s.RGBA(255, 255, 255, 0.07)
+			p.NavDivider = s.RGBA(148, 163, 184, 0.16)
+			p.NavBadgeBg = s.RGBA(255, 255, 255, 0.10)
+			p.NavBadgeFg = s.Hex("#CBD5E1")
 		}
 
 	case "emerald":
 		p.CardRadius = 9
 		p.ControlRadius = 7
 		if !p.Dark {
-			p.CanvasGradFrom = ui.Hex("#E2ECE6")
-			p.CanvasGradTo = ui.Hex("#D8E4DD")
+			p.CanvasGradFrom = s.Hex("#E2ECE6")
+			p.CanvasGradTo = s.Hex("#D8E4DD")
 			p.NavDark = true
-			p.NavBg = ui.Hex("#192D24")
-			p.NavGradFrom = ui.Hex("#1F372C")
-			p.NavGradTo = ui.Hex("#13231C")
-			p.NavText = ui.Hex("#EEF5F1")
-			p.NavTextSecondary = ui.Hex("#BDD4C8")
-			p.NavTextMuted = ui.Hex("#89A898")
-			p.NavActiveBg = ui.RGBA(36, 156, 113, 0.28)
-			p.NavActiveBorder = ui.RGBA(52, 211, 153, 0.44)
-			p.NavActiveText = ui.Hex("#FFFFFF")
-			p.NavActiveAccent = ui.Hex("#34D399")
-			p.NavHoverBg = ui.RGBA(238, 245, 241, 0.07)
-			p.NavDivider = ui.RGBA(189, 212, 200, 0.15)
-			p.NavBadgeBg = ui.RGBA(238, 245, 241, 0.10)
-			p.NavBadgeFg = ui.Hex("#BDD4C8")
+			p.NavBg = s.Hex("#192D24")
+			p.NavGradFrom = s.Hex("#1F372C")
+			p.NavGradTo = s.Hex("#13231C")
+			p.NavText = s.Hex("#EEF5F1")
+			p.NavTextSecondary = s.Hex("#BDD4C8")
+			p.NavTextMuted = s.Hex("#89A898")
+			p.NavActiveBg = s.RGBA(36, 156, 113, 0.28)
+			p.NavActiveBorder = s.RGBA(52, 211, 153, 0.44)
+			p.NavActiveText = s.Hex("#FFFFFF")
+			p.NavActiveAccent = s.Hex("#34D399")
+			p.NavHoverBg = s.RGBA(238, 245, 241, 0.07)
+			p.NavDivider = s.RGBA(189, 212, 200, 0.15)
+			p.NavBadgeBg = s.RGBA(238, 245, 241, 0.10)
+			p.NavBadgeFg = s.Hex("#BDD4C8")
 		}
 
 	case "classic":
@@ -541,23 +634,23 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 		p.ChipRadius = 5
 		p.Radius = 5
 		if !p.Dark {
-			p.CanvasGradFrom = ui.Hex("#E5E9F0")
-			p.CanvasGradTo = ui.Hex("#DCE1EA")
+			p.CanvasGradFrom = s.Hex("#E5E9F0")
+			p.CanvasGradTo = s.Hex("#DCE1EA")
 			p.NavDark = true
-			p.NavBg = ui.Hex("#283647")
-			p.NavGradFrom = ui.Hex("#2E3E52")
-			p.NavGradTo = ui.Hex("#202C3B")
-			p.NavText = ui.Hex("#F2F5F9")
-			p.NavTextSecondary = ui.Hex("#C2CFDE")
-			p.NavTextMuted = ui.Hex("#8FA2B8")
-			p.NavActiveBg = ui.RGBA(75, 144, 239, 0.28)
-			p.NavActiveBorder = ui.RGBA(104, 164, 245, 0.46)
-			p.NavActiveText = ui.Hex("#FFFFFF")
-			p.NavActiveAccent = ui.Hex("#68A4F5")
-			p.NavHoverBg = ui.RGBA(242, 245, 249, 0.07)
-			p.NavDivider = ui.RGBA(194, 207, 222, 0.15)
-			p.NavBadgeBg = ui.RGBA(242, 245, 249, 0.10)
-			p.NavBadgeFg = ui.Hex("#C2CFDE")
+			p.NavBg = s.Hex("#283647")
+			p.NavGradFrom = s.Hex("#2E3E52")
+			p.NavGradTo = s.Hex("#202C3B")
+			p.NavText = s.Hex("#F2F5F9")
+			p.NavTextSecondary = s.Hex("#C2CFDE")
+			p.NavTextMuted = s.Hex("#8FA2B8")
+			p.NavActiveBg = s.RGBA(75, 144, 239, 0.28)
+			p.NavActiveBorder = s.RGBA(104, 164, 245, 0.46)
+			p.NavActiveText = s.Hex("#FFFFFF")
+			p.NavActiveAccent = s.Hex("#68A4F5")
+			p.NavHoverBg = s.RGBA(242, 245, 249, 0.07)
+			p.NavDivider = s.RGBA(194, 207, 222, 0.15)
+			p.NavBadgeBg = s.RGBA(242, 245, 249, 0.10)
+			p.NavBadgeFg = s.Hex("#C2CFDE")
 		}
 
 	case "muted":
@@ -566,23 +659,23 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 		p.ChipRadius = 5
 		p.Radius = 5
 		if !p.Dark {
-			p.CanvasGradFrom = ui.Hex("#E9E5DF")
-			p.CanvasGradTo = ui.Hex("#E0DBD3")
+			p.CanvasGradFrom = s.Hex("#E9E5DF")
+			p.CanvasGradTo = s.Hex("#E0DBD3")
 			p.NavDark = true
-			p.NavBg = ui.Hex("#282522")
-			p.NavGradFrom = ui.Hex("#2F2B28")
-			p.NavGradTo = ui.Hex("#1F1C1A")
-			p.NavText = ui.Hex("#F2EEE8")
-			p.NavTextSecondary = ui.Hex("#C5BEB6")
-			p.NavTextMuted = ui.Hex("#958D84")
-			p.NavActiveBg = ui.RGBA(151, 140, 128, 0.28)
-			p.NavActiveBorder = ui.RGBA(182, 171, 159, 0.45)
-			p.NavActiveText = ui.Hex("#FFFFFF")
-			p.NavActiveAccent = ui.Hex("#D4C9BC")
-			p.NavHoverBg = ui.RGBA(242, 238, 232, 0.07)
-			p.NavDivider = ui.RGBA(197, 190, 182, 0.14)
-			p.NavBadgeBg = ui.RGBA(242, 238, 232, 0.10)
-			p.NavBadgeFg = ui.Hex("#C5BEB6")
+			p.NavBg = s.Hex("#282522")
+			p.NavGradFrom = s.Hex("#2F2B28")
+			p.NavGradTo = s.Hex("#1F1C1A")
+			p.NavText = s.Hex("#F2EEE8")
+			p.NavTextSecondary = s.Hex("#C5BEB6")
+			p.NavTextMuted = s.Hex("#958D84")
+			p.NavActiveBg = s.RGBA(151, 140, 128, 0.28)
+			p.NavActiveBorder = s.RGBA(182, 171, 159, 0.45)
+			p.NavActiveText = s.Hex("#FFFFFF")
+			p.NavActiveAccent = s.Hex("#D4C9BC")
+			p.NavHoverBg = s.RGBA(242, 238, 232, 0.07)
+			p.NavDivider = s.RGBA(197, 190, 182, 0.14)
+			p.NavBadgeBg = s.RGBA(242, 238, 232, 0.10)
+			p.NavBadgeFg = s.Hex("#C5BEB6")
 		}
 
 	case "zinc":
@@ -610,6 +703,7 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 			p.CardGradBottom = p.Card
 		}
 	}
+	p.AccentActiveFG = computeActiveAccentFG(p)
 	return p
 }
 
@@ -663,10 +757,11 @@ func PaintCanvasAtmosphere(p *ui.Painter, r ui.Rect, pal Palette) {
 // StyleNavSidebar 为左侧主导航栏应用主题专属背景（胡桃木渐变、对比深色侧栏或原生毛玻璃）
 func StyleNavSidebar(el ui.Element, p Palette) ui.Element {
 	if p.NavGradFrom.A > 0 && p.NavGradTo.A > 0 {
-		el.Gradient(p.NavGradFrom, p.NavGradTo, 180)
+		attrs := []s.Attr{ui.GradientFill(ui.LinearGradient{From: p.NavGradFrom, To: p.NavGradTo, Angle: 180})}
 		if p.PresetID == "smartisan" {
-			el.InsetShadow(-1, 0, 0, 0, ui.RGBA(0, 0, 0, 0.25))
+			attrs = append(attrs, s.Shadow(s.BoxShadow{X: -1, Y: 0, Blur: 0, Spread: 0, Color: s.RGBA(0, 0, 0, 0.25), Inset: true}))
 		}
+		el.Style(attrs...)
 		return el
 	}
 	if p.DrawerBlurRadius > 0 && (p.PresetID == "liquid_glass" || p.PresetID == "macos" || p.PresetID == "jade") {
@@ -680,7 +775,7 @@ func StyleNavSidebar(el ui.Element, p Palette) ui.Element {
 		})
 		return el
 	}
-	el.Background(p.NavBg)
+	el.Style(s.Background(p.NavBg))
 	return el
 }
 
@@ -694,10 +789,10 @@ func StyleTopBar(el ui.Element, p Palette) ui.Element {
 		return el
 	}
 	if p.CanvasGradFrom.A > 0 {
-		el.Background(p.TopBar.Alpha(0.82))
+		el.Style(s.Background(p.TopBar.Alpha(0.82)))
 		return el
 	}
-	el.Background(p.TopBar)
+	el.Style(s.Background(p.TopBar))
 	return el
 }
 
@@ -707,17 +802,19 @@ func StyleCard(el ui.Element, p Palette, selected, hovered bool) ui.Element {
 	if r <= 0 {
 		r = 10
 	}
-	el.Radius(r)
-
 	borderCol := p.Border
 	if selected {
 		borderCol = p.BorderAccent
 	} else if hovered {
 		borderCol = p.BorderStrong
 	}
-	el.Border(1, borderCol)
+	attrs := []s.Attr{
+		s.Radius(r),
+		s.BorderWidth(1),
+		s.BorderColor(borderCol),
+	}
 	if p.CardDashedBorder && !selected {
-		el.BorderStyle(ui.BorderDashed)
+		attrs = append(attrs, s.BorderStyle(s.Dashed))
 	}
 
 	switch {
@@ -728,18 +825,18 @@ func StyleCard(el ui.Element, p Palette, selected, hovered bool) ui.Element {
 				Fill: p.CardSelected.Alpha(0.84),
 			})
 		} else {
-			el.Background(p.CardSelected)
+			attrs = append(attrs, s.Background(p.CardSelected))
 		}
 	case p.CardBlurRadius > 0:
 		top := p.CardGradTop
 		bot := p.CardGradBottom
 		if hovered {
 			if p.Dark {
-				top = top.Mix(ui.RGB(255, 255, 255), 0.08)
-				bot = bot.Mix(ui.RGB(255, 255, 255), 0.06)
+				top = top.Mix(s.RGB(255, 255, 255), 0.08)
+				bot = bot.Mix(s.RGB(255, 255, 255), 0.06)
 			} else {
-				top = top.Mix(ui.RGB(255, 255, 255), 0.35)
-				bot = bot.Mix(ui.RGB(255, 255, 255), 0.25)
+				top = top.Mix(s.RGB(255, 255, 255), 0.35)
+				bot = bot.Mix(s.RGB(255, 255, 255), 0.25)
 			}
 		}
 		el.Material(FrostedSurfaceMaterial{
@@ -753,28 +850,29 @@ func StyleCard(el ui.Element, p Palette, selected, hovered bool) ui.Element {
 		bot := p.CardGradBottom
 		if hovered {
 			if p.Dark {
-				top = top.Mix(ui.RGB(255, 255, 255), 0.06)
-				bot = bot.Mix(ui.RGB(255, 255, 255), 0.04)
+				top = top.Mix(s.RGB(255, 255, 255), 0.06)
+				bot = bot.Mix(s.RGB(255, 255, 255), 0.04)
 			} else {
-				top = top.Mix(ui.RGB(255, 255, 255), 0.35)
-				bot = bot.Mix(ui.RGB(255, 255, 255), 0.25)
+				top = top.Mix(s.RGB(255, 255, 255), 0.35)
+				bot = bot.Mix(s.RGB(255, 255, 255), 0.25)
 			}
 		}
-		el.Gradient(top, bot, 180)
+		attrs = append(attrs, ui.GradientFill(ui.LinearGradient{From: top, To: bot, Angle: 180}))
 	case hovered:
-		el.Background(p.CardHover)
+		attrs = append(attrs, s.Background(p.CardHover))
 	default:
-		el.Background(p.Card)
+		attrs = append(attrs, s.Background(p.Card))
 	}
 
+	var shadows []s.BoxShadow
 	if p.PresetID == "smartisan" {
-		el.InsetShadow(0, 1, 0, 0, p.InnerGlow)
+		shadows = append(shadows, s.BoxShadow{X: 0, Y: 1, Color: p.InnerGlow, Inset: true})
 		if !p.Dark {
-			el.InsetShadow(0, -1, 0, 0, ui.RGBA(44, 32, 22, 0.06))
+			shadows = append(shadows, s.BoxShadow{X: 0, Y: -1, Color: s.RGBA(44, 32, 22, 0.06), Inset: true})
 		}
 	} else if p.PresetID == "liquid_glass" || p.PresetID == "celadon" || p.PresetID == "jade" || p.PresetID == "rouge" {
 		if p.InnerGlow.A > 0 {
-			el.InsetShadow(0, 1, 0, 0, p.InnerGlow)
+			shadows = append(shadows, s.BoxShadow{X: 0, Y: 1, Color: p.InnerGlow, Inset: true})
 		}
 	}
 
@@ -789,8 +887,12 @@ func StyleCard(el ui.Element, p Palette, selected, hovered bool) ui.Element {
 		}
 	}
 	if shCol.A > 0 {
-		el.Shadow(0, shY, shBlur, 0, shCol)
+		shadows = append(shadows, s.BoxShadow{X: 0, Y: shY, Blur: shBlur, Color: shCol})
 	}
+	if len(shadows) > 0 {
+		attrs = append(attrs, s.Shadow(shadows[0], shadows[1:]...))
+	}
+	el.Style(attrs...)
 
 	if decor := p.CardDecor; decor != "" {
 		pal := p
@@ -906,13 +1008,17 @@ func StyleFloatingPanel(el ui.Element, p Palette, radius float32, drawer bool) u
 	if p.PresetID == "smartisan" || p.PresetID == "classic" || p.PresetID == "muted" {
 		radius = min(radius, 8)
 	}
-	el.Radius(radius).Border(1, p.BorderStrong)
+	attrs := []s.Attr{
+		s.Radius(radius),
+		s.BorderWidth(1),
+		s.BorderColor(p.BorderStrong),
+	}
 
 	switch {
 	case p.UseLiquidGlass:
-		tint := ui.RGBA(255, 255, 255, 0.56)
+		tint := s.RGBA(255, 255, 255, 0.56)
 		if p.Dark {
-			tint = ui.RGBA(14, 22, 38, 0.68)
+			tint = s.RGBA(14, 22, 38, 0.68)
 		}
 		el.Material(glass.Glass{
 			Style:   glass.Regular,
@@ -925,17 +1031,22 @@ func StyleFloatingPanel(el ui.Element, p Palette, radius float32, drawer bool) u
 			Fill: p.Drawer.Alpha(0.84),
 		})
 	default:
-		el.Background(p.Drawer)
+		attrs = append(attrs, s.Background(p.Drawer))
 	}
 
+	var shadows []s.BoxShadow
 	if p.InnerGlow.A > 0 {
-		el.InsetShadow(0, 1, 0, 0, p.InnerGlow)
+		shadows = append(shadows, s.BoxShadow{X: 0, Y: 1, Color: p.InnerGlow, Inset: true})
 	}
 	if drawer {
-		el.Shadow(-8, 12, 32, 0, p.ShadowDrawer)
+		shadows = append(shadows, s.BoxShadow{X: -8, Y: 12, Blur: 32, Color: p.ShadowDrawer})
 	} else {
-		el.Shadow(0, 14, 38, 0, p.ShadowDrawer)
+		shadows = append(shadows, s.BoxShadow{X: 0, Y: 14, Blur: 38, Color: p.ShadowDrawer})
 	}
+	if len(shadows) > 0 {
+		attrs = append(attrs, s.Shadow(shadows[0], shadows[1:]...))
+	}
+	el.Style(attrs...)
 	return el
 }
 
@@ -947,38 +1058,57 @@ func StyleInputBox(el ui.Element, p Palette, focused bool) ui.Element {
 		bg = p.InputFocus
 		border = p.BorderAccent
 	}
-	el.Radius(p.ControlRadius).Background(bg).Border(1, border)
-	if p.InputInsetShadow.A > 0 && !focused {
-		el.InsetShadow(0, 1.5, 3.5, 0, p.InputInsetShadow)
+	attrs := []s.Attr{
+		s.Radius(p.ControlRadius),
+		s.Background(bg),
+		s.BorderWidth(1),
+		s.BorderColor(border),
 	}
+	if p.InputInsetShadow.A > 0 && !focused {
+		attrs = append(attrs, s.Shadow(s.BoxShadow{X: 0, Y: 1.5, Blur: 3.5, Color: p.InputInsetShadow, Inset: true}))
+	}
+	el.Style(attrs...)
 	return el
 }
 
-// StylePrimaryButton 为主动作按钮注入主题专属光泽渐变、鎏金描边与强调投影
+// StylePrimaryButton 为主动作按钮注入主题专属光泽渐变、鎏金描边与强调投影（内置 Hover/Pressed 状态样式）
 func StylePrimaryButton(el ui.Element, p Palette, hovered, pressed bool) ui.Element {
-	el.Radius(p.ControlRadius)
-	if pressed {
-		el.Background(p.AccentPressed)
-	} else if hovered {
-		if p.PrimaryGradTop.A > 0 {
-			el.Gradient(p.PrimaryGradTop.Mix(ui.RGB(255, 255, 255), 0.10), p.AccentHover, 180)
-		} else {
-			el.Background(p.AccentHover)
-		}
-	} else if p.PrimaryGradTop.A > 0 && (p.PresetID == "liquid_glass" || p.PresetID == "azure" || p.PresetID == "smartisan" || p.PresetID == "neon_hk" || p.PresetID == "cinnabar" || p.PresetID == "amber" || p.PresetID == "macos") {
-		el.Gradient(p.PrimaryGradTop, p.Accent, 180)
-	} else {
-		el.Background(p.Accent)
+	attrs := []s.Attr{s.Radius(p.ControlRadius)}
+
+	baseGrad := p.PrimaryGradTop.A > 0 && (p.PresetID == "liquid_glass" || p.PresetID == "azure" || p.PresetID == "smartisan" || p.PresetID == "neon_hk" || p.PresetID == "cinnabar" || p.PresetID == "amber" || p.PresetID == "macos")
+	hoverAttr := s.Background(p.AccentHover)
+	if p.PrimaryGradTop.A > 0 {
+		hoverAttr = ui.GradientFill(ui.LinearGradient{
+			From:  p.PrimaryGradTop.Mix(s.RGB(255, 255, 255), 0.10),
+			To:    p.AccentHover,
+			Angle: 180,
+		})
 	}
 
-	if p.PrimaryBorder.A > 0 {
-		el.Border(1, p.PrimaryBorder)
+	if pressed {
+		attrs = append(attrs, s.Background(p.AccentPressed))
+	} else if hovered {
+		attrs = append(attrs, hoverAttr)
+	} else if baseGrad {
+		attrs = append(attrs, ui.GradientFill(ui.LinearGradient{From: p.PrimaryGradTop, To: p.Accent, Angle: 180}))
+	} else {
+		attrs = append(attrs, s.Background(p.Accent))
 	}
+	attrs = append(attrs, s.Hover(hoverAttr), s.Pressed(s.Background(p.AccentPressed)))
+
+	if p.PrimaryBorder.A > 0 {
+		attrs = append(attrs, s.BorderWidth(1), s.BorderColor(p.PrimaryBorder))
+	}
+	var shadows []s.BoxShadow
 	if p.PresetID == "liquid_glass" || p.PresetID == "smartisan" || p.PresetID == "azure" {
-		el.InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.30))
+		shadows = append(shadows, s.BoxShadow{X: 0, Y: 1, Color: s.RGBA(255, 255, 255, 0.30), Inset: true})
 	}
 	if p.PresetID == "liquid_glass" || p.PresetID == "neon_hk" || p.PresetID == "azure" {
-		el.Shadow(0, 2, 8, 0, p.Accent.Alpha(0.28))
+		shadows = append(shadows, s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: p.Accent.Alpha(0.28)})
 	}
+	if len(shadows) > 0 {
+		attrs = append(attrs, s.Shadow(shadows[0], shadows[1:]...))
+	}
+	el.Style(attrs...)
 	return el
 }

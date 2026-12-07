@@ -1,0 +1,221 @@
+{
+  "brandSub": "AI Kodlama Ajanları için Yerel GPU Komuta Merkezi",
+  "nav": {
+    "stage": "3B Sahne",
+    "previews": "Arayüz",
+    "features": "Özellikler",
+    "storage": "5 Katman",
+    "ecosystem": "31 Ajan",
+    "architecture": "Mimari",
+    "download": "İndir v1"
+  },
+  "actions": {
+    "downloadNow": "Windows v1 İndir",
+    "enterExplode": "3B Patlatılmış Görünüm",
+    "enterPureMode": "Tam Ekran 3B Stüdyo",
+    "exitPureMode": "Stüdyodan Çık (Esc)",
+    "browserFullscreen": "Tam ekran",
+    "exitBrowserFullscreen": "Tam ekrandan çık",
+    "hideHud": "HUD Gizle (H)",
+    "showHud": "Kontrolleri Göster (H)",
+    "exportSnapshot": "HD Görüntü Kaydet",
+    "snapshotSaved": "PNG kaydedildi",
+    "speedLabel": "Akış hızı",
+    "resetCamera": "Açıyı sıfırla",
+    "autoRotateOn": "Döndürmeyi durdur",
+    "autoRotateOff": "Otomatik döndür",
+    "hotspotsOn": "İğneleri gizle",
+    "hotspotsOff": "İğneleri göster",
+    "themeToLight": "Açık Mod",
+    "themeToDark": "Koyu Mod",
+    "langSwitch": "EN",
+    "copy": "Kopyala",
+    "copied": "Kopyalandı",
+    "inspectIn3d": "Bu katmanı 3B odakta gör",
+    "zoomIn": "Yakınlaştır",
+    "zoomOut": "Uzaklaştır"
+  },
+  "appearancePanel": {
+    "buttonLabel": "Tema",
+    "menuLabel": "Menü",
+    "system": "Sistem",
+    "dark": "Koyu",
+    "light": "Açık",
+    "modern": "Modern",
+    "guofeng": "Doğu",
+    "classic": "Klasik",
+    "autoLang": "Sistem dili",
+    "syncHint": "17 tema ve gece/gündüz tercihi otomatik kaydedilir ve 3B sahne ışıklarıyla anında eşitlenir."
+  },
+  "hero": {
+    "eyebrow": "GO 1.27 · MYGO NATIVE GPU UI · SIFIR WEBVIEW2 · SÜRÜM V1",
+    "titleLine1": "Her AI Kodlama Ajanı için",
+    "titleLine2": "Yerel GPU Komuta Merkezi",
+    "subtitle": "Electron veya WebView2 şişkinliği yok. Saf Go GPU arayüzüyle Windows, WSL ve SSH altındaki 31 AI ajanını, 5 katmanlı yerel veri motorunu, 6 protokollü ağ geçidini ve Ghostty terminal kulesini tek yerden yönetin.",
+    "dragHint": "360° döndürmek için sürükleyin · Tam ekran 3B için F · Detay için iğnelere tıklayın",
+    "pureStudioTitle": "AgentDeck Nexus Rig · Saf 3B Stüdyo",
+    "pureStudioHint": "Sol sürükle döndür · Tekerlek yakınlaştır · Sağ sürükle kaydır · Çift tık sıfırla · H HUD · Esc çıkış",
+    "kpiStrip": [
+      {
+        "value": "31",
+        "label": "Yönetilen AI Kodlama Ajanı"
+      },
+      {
+        "value": "20",
+        "label": "Bağımsız Dikey Modül"
+      },
+      {
+        "value": "5 Katman",
+        "label": "Gömülü Yerel Veri Motoru"
+      },
+      {
+        "value": "0 MB",
+        "label": "WebView2 / Electron Yükü"
+      },
+      {
+        "value": "2.35sn",
+        "label": "NTFS MFT Tarama (3,17M dosya)"
+      },
+      {
+        "value": "16 Dil",
+        "label": "Anında Geçiş + Arapça RTL"
+      }
+    ]
+  },
+  "controls": {
+    "cameraGroup": "Kamera Açıları",
+    "materialGroup": "Gölgelendirici / Malzeme",
+    "explodeLabel": "3B Patlatılmış Kurulum",
+    "displayGroup": "3B Ekran Yayını",
+    "presets": {
+      "overview": "Genel Bakış",
+      "storage": "5 Katman Yığını",
+      "gateway": "Protokol Merkezi",
+      "workstation": "GPU Ekranı",
+      "blueprint": "Üst Topoloji"
+    },
+    "materials": {
+      "obsidian": "Obsidyen Metal",
+      "ceramic": "Açık Seramik",
+      "wireframe": "CAD Tel Kafes",
+      "hologram": "Holo Röntgen"
+    },
+    "screens": {
+      "agents_dark": "Ajan Ayarları",
+      "terminal_dark": "Terminal Kulesi",
+      "gateway_dark": "Ağ Geçidi",
+      "software_dark": "Yazılım Yön.",
+      "agents_light": "Açık Mod",
+      "canvas_light": "Sonsuz Tuval"
+    }
+  },
+  "previews": {
+    "eyebrow": "REAL 2X NATIVE GPU CAPTURE",
+    "title": "Filtresiz Gerçek Görüntüler · Doğrudan GPU Çıktısı",
+    "subtitle": "AgentDeck 2560×1600 yerel GPU motorundan doğrudan yakalandı: koyu/açık mod, sonsuz tuval, paralel terminal kulesi, protokol geçidi, yazılım yöneticisi ve 16 dil RTL.",
+    "nativeResLabel": "Yerel yakalama çözünürlüğü",
+    "pipelineLabel": "Grafik hattı",
+    "inspectOn3d": "Yukarıdaki 3B ekranda incele",
+    "items": [
+      {
+        "id": "agents_dark",
+        "tab": "Ajan Konsolu",
+        "badge": "Koyu Mod · 1 Tıkla Sağlayıcı Değiştir",
+        "title": "31 Ajan Otomatik Keşfi ve Atomik Profil Geçişi",
+        "desc": "Masaüstü, IDE, CLI ve eklenti türleri ile gerçek OAuth/API kimliklerini algılar; tek tıkla sağlayıcı değiştirip sürüm güncellemelerini izler.",
+        "src": "./previews/agents_dark.webp"
+      },
+      {
+        "id": "terminal_dark",
+        "tab": "Terminal Kulesi",
+        "badge": "ConPTY + Ghostty VT",
+        "title": "Paralel WSL Ajanları × Windows Servis Çekmecesi",
+        "desc": "Birden çok WSL ajanı ve PowerShell sunucusunu aynı anda yönetmek için 2×2 izleme ızgarası, bildirim radarı ve VS Code satır atlama.",
+        "src": "./previews/terminal_dark.webp"
+      },
+      {
+        "id": "canvas_light",
+        "tab": "Sonsuz Tuval",
+        "badge": "Açık Mod · Kaydırmak için Space basılı tutun",
+        "title": "Sabit Kod Editörü + 120fps Uzamsal Terminal Tuvali",
+        "desc": "Kaynak kod ölçeklenmeden net kalırken altta kalan terminaller otomatik olarak 34px çubuklara küçülerek 120fps akıcılık sağlar.",
+        "src": "./previews/canvas_light.webp"
+      },
+      {
+        "id": "gateway_dark",
+        "tab": "Protokol Ağ Geçidi",
+        "badge": "6 Protokol · DuckDB Telemetri",
+        "title": "Resmi Protokollere Uyumlu Yönlendirme ve Hata Devri",
+        "desc": "Claude, OpenAI, Gemini, Grok ve Kiro için Direct/Routing/Aggregation modları, tam SSE çevirisi ve 429/5xx devre kesici.",
+        "src": "./previews/gateway_dark.webp"
+      },
+      {
+        "id": "sessions_light",
+        "tab": "Birleşik Geçmiş",
+        "badge": "Zvec + FTS5 Hibrit Arama",
+        "title": "Windows ve WSL Genelinde Tüm Ajan Konuşma Araması",
+        "desc": "Yerel GPU Markdown, katlanabilir düşünce zinciri, diff istatistikleri ve yerleşik terminalde tek tıkla oturum sürdürme.",
+        "src": "./previews/sessions_light.webp"
+      },
+      {
+        "id": "software_dark",
+        "tab": "Yazılım Yöneticisi",
+        "badge": "18ms Tarama · Derin Kalıntı Temizliği",
+        "title": "Milisaniye Win32/Store Envanteri ve Güvenli Temizlik",
+        "desc": "MSI, Inno, NSIS, WiX, Squirrel ve AppX kurulumlarını sınıflandırır; sessiz toplu kaldırma, Geri Dönüşüm koruması ve kayıt yedeği sunar.",
+        "src": "./previews/software_dark.webp"
+      },
+      {
+        "id": "about_rtl_ar",
+        "tab": "16 Dil ve RTL",
+        "badge": "Tam Arapça Mantıksal Aynalama",
+        "title": "Yeniden Başlatmadan 16 Dil Geçişi ve Gömülü Yazı Tipleri",
+        "desc": "Kilitsiz O(1) JSON katalogları ve tam Arapça RTL desteği; kod, terminal, dosya yolu ve API anahtarları kesin LTR kalır.",
+        "src": "./previews/about_rtl_ar.webp"
+      }
+    ]
+  },
+  "bento": {
+    "eyebrow": "CAPABILITY MATRIX · 20 VERTICAL MODULES",
+    "title": "AI Yapılandırmasından Sistem Yönetimine Uçtan Uca Mühendislik",
+    "subtitle": "Sıradan bir web sarmalayıcısı değil — her alt sistem yerel OS API’leri ve resmi CLI standartlarıyla uyumludur."
+  },
+  "storage": {
+    "eyebrow": "FIVE-TIER EMBEDDED DATA ENGINE",
+    "title": "Redis, SQL, LSM, ClickHouse ve Vektör Arama Tek Dosyada",
+    "subtitle": "Dış servis gerekmez; taşınabilir sürüm tüm verileri .\\data\\ içinde yalıtır. 3B katmana odaklanmak için herhangi bir karta tıklayın."
+  },
+  "ecosystem": {
+    "eyebrow": "31 AI AGENTS · WINDOWS + WSL + SSH",
+    "title": "Önde Gelen 31 AI Kodlama Ajanı Tek Yerel Konsolda",
+    "subtitle": "8 derin Seviye-1 sürücü + 23 bildirimsel sürücü, gömülü resmi marka simgeleri ve anında filtreleme ile birlikte.",
+    "filterAll": "Tümü (31)",
+    "filterCore": "8 Ana Sürücü",
+    "filterExtended": "23 Genişletilmiş",
+    "searchPlaceholder": "Ajan adı, yapılandırma formatı veya protokol ara…"
+  },
+  "architecture": {
+    "eyebrow": "CLEAN SLATE MODULAR MONOLITH · GO AST GUARDED",
+    "title": "Dört Eş Merkezli Katman + 20 Bağımsız İş Modülü",
+    "subtitle": "app/arch_guard_test.go Go AST denetimiyle korunur: kesin tek yönlü L0→L4 bağımlılığı ve modüller arası sıfır çapraz içe aktarma."
+  },
+  "download": {
+    "eyebrow": "RELEASE V1 · DUAL DISTRIBUTION · VERIFIED SHA256",
+    "title": "SHA256 Doğrulamalı Çift Dağıtım ve Güvenli Güncelleme",
+    "subtitle": "Tek tamsayı sürümleme (v1 / v2 / v3), güncelleme öncesi tam yedekleme ve /releases/update-windows-amd64.json ile otomatik eşitleme.",
+    "portableTitle": "Taşınabilir Arşiv (Windows x64 ZIP)",
+    "portableDesc": "Açın ve çalıştırın; portable.flag, ghostty-vt.dll ve zvec_c_api.dll dahil tüm veriler .\\data\\ klasöründe yalıtılır.",
+    "portableCta": "Taşınabilir ZIP İndir",
+    "installerTitle": "Windows Kurulum Sihirbazı (NSIS EXE)",
+    "installerDesc": "UAC olmadan %LOCALAPPDATA%\\Programs\\agent_deck dizinine 16 dil destekli kurulum ve veri koruyan güncelleme.",
+    "installerCta": "Kurulum EXE İndir",
+    "shaLabel": "SHA256 Doğrulama Kodu",
+    "cliTitle": "Hızlı CLI Başlatma ve Otomasyon Bayrakları",
+    "deployHintTitle": "Jenkins + Nginx Statik Barındırmaya Hazır",
+    "deployHintDesc": "website/Jenkinsfile ve nginx_site.conf dahildir. Yeni paketleri ve update-windows-amd64.json dosyasını /releases/ altına yükleyin."
+  },
+  "footer": {
+    "tagline": "Çoklu Ajan Mühendisliği için Yeni Nesil Yerel GPU Masaüstü · Go 1.27 + MyGo + 5 Katmanlı Veri",
+    "builtWith": "Özel Three.js PBR/GLSL motorlu 3B sahne · Harici CDN yok · Statik Nginx dağıtımına hazır"
+  }
+}

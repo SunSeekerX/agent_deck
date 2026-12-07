@@ -29,30 +29,18 @@ func (a *App) openDevInspectorOnce() {
 }
 
 func (a *App) scheduleDevInspectorTrigger(attempt int) {
-	if attempt >= 15 {
-		return
-	}
+	if attempt >= 15 { return }
 	go func() {
 		time.Sleep(pick(attempt == 0, 40*time.Millisecond, 80*time.Millisecond))
 		mygo.RunOnMain(func() {
-			if a.quitting || a.win == nil || a.win.IsDestroyed() {
-				return
-			}
+			if a.quitting || a.win == nil || a.win.IsDestroyed() { return }
 			for _, vk := range []uintptr{0x11, 0x10, 0x12, 0x5B, 0x5C} {
-				if st, _, _ := procDevGetKeyState.Call(vk); int16(st) < 0 {
-					a.scheduleDevInspectorTrigger(attempt + 1)
-					return
-				}
+				if st, _, _ := procDevGetKeyState.Call(vk); int16(st) < 0 { a.scheduleDevInspectorTrigger(attempt + 1); return }
 			}
 			cls, err := windows.UTF16PtrFromString("MyGoSurface")
-			if err != nil {
-				return
-			}
+			if err != nil { return }
 			surface, _, _ := procTrayFindWindowExW.Call(a.win.NativeHandle(), 0, uintptr(unsafe.Pointer(cls)), 0)
-			if surface == 0 {
-				a.scheduleDevInspectorTrigger(attempt + 1)
-				return
-			}
+			if surface == 0 { a.scheduleDevInspectorTrigger(attempt + 1); return }
 			scan, _, _ := procDevMapVirtualKey.Call(0x7B, 0)
 			down := (pick(scan != 0, scan, uintptr(0x58)) << 16) | 1
 			_, _, _ = procTrayPostMessageW.Call(surface, 0x0100, 0x7B, down)

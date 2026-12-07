@@ -1,6 +1,7 @@
 package appcfg
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -25,9 +26,10 @@ const (
 	MaxUIScale     = 150
 	DefaultUIScale = 100
 
-	MinFontSize     = 11
-	MaxFontSize     = 20
-	DefaultFontSize = 14
+	MinFontSize             = 11
+	MaxFontSize             = 20
+	DefaultFontSize         = 14
+	DefaultTerminalFontSize = 12
 
 	MinFontWeight     = 100
 	MaxFontWeight     = 900
@@ -118,9 +120,16 @@ type GatewayConfig struct {
 	LogBodies          bool                            `toml:"log_bodies" json:"logBodies"`
 	OAuthPoolEnabled   bool                            `toml:"oauth_pool_enabled" json:"oauthPoolEnabled,omitempty"`
 	OAuthPoolAgents    []string                        `toml:"oauth_pool_agents" json:"oauthPoolAgents,omitempty"`
-	BreakerThreshold   int                             `toml:"breaker_threshold" json:"breakerThreshold,omitempty"`
-	BreakerCooldownSec int                             `toml:"breaker_cooldown_sec" json:"breakerCooldownSec,omitempty"`
-	AgentModes         map[string]string               `toml:"agent_modes" json:"agentModes,omitempty"`
+	BreakerThreshold           int                             `toml:"breaker_threshold" json:"breakerThreshold,omitempty"`
+	BreakerCooldownSec         int                             `toml:"breaker_cooldown_sec" json:"breakerCooldownSec,omitempty"`
+	AllowedOrigins             []string                        `toml:"allowed_origins,omitempty" json:"allowedOrigins,omitempty"`
+	LoopGuardEnabled           bool                            `toml:"loop_guard_enabled,omitempty" json:"loopGuardEnabled,omitempty"`
+	LoopMaxRepeats             int                             `toml:"loop_max_repeats,omitempty" json:"loopMaxRepeats,omitempty"`
+	LoopMaxRPM                 int                             `toml:"loop_max_rpm,omitempty" json:"loopMaxRpm,omitempty"`
+	LoopBurstTokens            int64                           `toml:"loop_burst_tokens,omitempty" json:"loopBurstTokens,omitempty"`
+	RelayLeakGuard             string                          `toml:"relay_leak_guard,omitempty" json:"relayLeakGuard,omitempty"` // warn | redact | block | off
+	DisableModelDowngradeAlert bool                            `toml:"disable_model_downgrade_alert,omitempty" json:"disableModelDowngradeAlert,omitempty"`
+	AgentModes                 map[string]string               `toml:"agent_modes" json:"agentModes,omitempty"`
 	DirectBackups      map[string]DirectEndpointBackup `toml:"direct_backups" json:"directBackups,omitempty"`
 	ModelRoutes        map[string]string               `toml:"model_routes" json:"modelRoutes,omitempty"`
 	AgentModelMaps     map[string]map[string]string    `toml:"agent_model_maps,omitempty" json:"agentModelMaps,omitempty"`
@@ -181,13 +190,37 @@ type RemoteTargetConfig struct {
 	Tags    []string `toml:"tags" json:"tags,omitempty"`
 }
 
+// TerminalKeybinding 描述一条用户自定义终端快捷键映射（兼容 Windows Terminal actions/keybindings 模型）。
+type TerminalKeybinding struct {
+	ID       string   `toml:"id" json:"id"`
+	Keys     string   `toml:"keys" json:"keys"`
+	Action   string   `toml:"action" json:"action"`
+	Input    string   `toml:"input,omitempty" json:"input,omitempty"`
+	Actions  []string `toml:"actions,omitempty" json:"actions,omitempty"`
+	Label    string   `toml:"label,omitempty" json:"label,omitempty"`
+	Disabled bool     `toml:"disabled,omitempty" json:"disabled,omitempty"`
+}
+
+// DefaultTerminalKeybindings 返回开箱即用的终端快捷键默认集合：
+// 默认将 Shift+Enter 映射为智能插入换行（insert_newline）：在 Codex / Claude Code / Gemini CLI 等 TUI 中
+// 发送 \x1b\r，在空闲 Windows PowerShell 提示符下发送原生 Win32 Shift+Enter，实现全场景换行不提交。
+func DefaultTerminalKeybindings() []TerminalKeybinding {
+	return []TerminalKeybinding{
+		{
+			ID:     "builtin_shift_enter_newline",
+			Keys:   "shift+enter",
+			Action: "insert_newline",
+		},
+	}
+}
+
 // TerminalConfig 控制内置原生 GPU 终端的外观、排版、交互与混合联动偏好
 type TerminalConfig struct {
 	DefaultProfileID      string  `toml:"default_profile_id" json:"defaultProfileId,omitempty"`
-	ThemeMode             string  `toml:"theme_mode" json:"themeMode,omitempty"`                // auto | single | dual
-	ThemePreset           string  `toml:"theme_preset" json:"themePreset,omitempty"`            // single 模式下主题 ID（auto | ghostty:<name> | custom:<id> | <name>）
-	LightThemePreset      string  `toml:"light_theme_preset" json:"lightThemePreset,omitempty"` // dual 模式日间主题 ID
-	DarkThemePreset       string  `toml:"dark_theme_preset" json:"darkThemePreset,omitempty"`   // dual 模式夜间主题 ID
+	ThemeMode             string  `toml:"theme_mode" json:"themeMode,omitempty"`                // auto | dark | light | dual | single
+	ThemePreset           string  `toml:"theme_preset" json:"themePreset,omitempty"`            // single 模式下主题 ID（auto | auto:dark | auto:light | custom:<id> | <name>）
+	LightThemePreset      string  `toml:"light_theme_preset" json:"lightThemePreset,omitempty"` // light / dual 模式日间主题 ID
+	DarkThemePreset       string  `toml:"dark_theme_preset" json:"darkThemePreset,omitempty"`   // dark / dual 模式夜间主题 ID
 	FontFamily            string  `toml:"font_family" json:"fontFamily,omitempty"`              // 主终端字体名或字体栈
 	FallbackFonts         string  `toml:"fallback_fonts" json:"fallbackFonts,omitempty"`        // 中文与 Nerd Font 防缺字回退栈
 	FontSize              float32 `toml:"font_size" json:"fontSize,omitempty"`                  // 10.0..24.0
@@ -203,15 +236,322 @@ type TerminalConfig struct {
 	CopyOnSelect          bool    `toml:"copy_on_select" json:"copyOnSelect,omitempty"`         // true=划选文本松手后自动复制
 	RightClickAction      string  `toml:"right_click_action" json:"rightClickAction,omitempty"` // menu | copy_or_paste | paste
 	SidebarCollapsed      bool    `toml:"sidebar_collapsed" json:"sidebarCollapsed,omitempty"`
+	ShowSidebar           bool    `toml:"show_sidebar" json:"showSidebar,omitempty"` // false=默认纯粹顶部标签页模式；true=展开左侧会话与项目分组侧栏
 	SidebarWidth          float32 `toml:"sidebar_width" json:"sidebarWidth,omitempty"`
-	ServiceDrawerPercent  float32 `toml:"service_drawer_percent" json:"serviceDrawerPercent,omitempty"` // 底部服务抽屉高度占比（18..65，默认 34）
+	ServiceDrawerPercent  float32 `toml:"service_drawer_percent" json:"serviceDrawerPercent,omitempty"` // 底部服务抽屉高度占比（1..99，默认 34，由 SplitLimits 按窗口像素高度精确限位）
 	DefaultAgentPreset    string  `toml:"default_agent_preset" json:"defaultAgentPreset,omitempty"`     // agy | claude | codex | gemini | opencode | shell
 	DisableVSCodePathJump bool    `toml:"disable_vscode_path_jump" json:"disableVscodePathJump,omitempty"`
 	DisableBellNotify     bool    `toml:"disable_bell_notify" json:"disableBellNotify,omitempty"`         // true=关闭终端响铃/通知轻提醒
 	DisableNotifySound    bool    `toml:"disable_notify_sound" json:"disableNotifySound,omitempty"`       // true=关闭终端完成轻提示音
 	IdleAttentionFallback bool    `toml:"idle_attention_fallback" json:"idleAttentionFallback,omitempty"` // true=兼容模式：无显式通知时按静默推测待处理（默认关闭，防闲置误变橙）
-	FocusMode             bool    `toml:"focus_mode" json:"focusMode,omitempty"`
-	ReuseWTWindow         bool    `toml:"reuse_wt_window" json:"reuseWtWindow,omitempty"`
+	FocusMode               bool                 `toml:"focus_mode" json:"focusMode,omitempty"`
+	ReuseWTWindow           bool                 `toml:"reuse_wt_window" json:"reuseWtWindow,omitempty"`
+	KeybindingsInitialized  bool                 `toml:"keybindings_initialized,omitempty" json:"keybindingsInitialized,omitempty"`
+	Keybindings             []TerminalKeybinding `toml:"keybindings,omitempty" json:"keybindings,omitempty"`
+	DisableShellIntegration bool                 `toml:"disable_shell_integration,omitempty" json:"disableShellIntegration,omitempty"`
+	DisableReloadEnv        bool                 `toml:"disable_reload_env,omitempty" json:"disableReloadEnv,omitempty"`
+	SessionRestoreMode      string               `toml:"session_restore_mode,omitempty" json:"sessionRestoreMode,omitempty"` // layout_and_content | layout | off
+	CloseOnExit             string               `toml:"close_on_exit,omitempty" json:"closeOnExit,omitempty"`               // never | graceful | always | automatic
+	DisableTrimPaste        bool                 `toml:"disable_trim_paste,omitempty" json:"disableTrimPaste,omitempty"`
+	MultiLinePasteWarn      string               `toml:"multi_line_paste_warn,omitempty" json:"multiLinePasteWarn,omitempty"` // automatic | always | never
+	DisableLargePasteWarn   bool                 `toml:"disable_large_paste_warn,omitempty" json:"disableLargePasteWarn,omitempty"`
+	DefaultSanitizedEnv     bool                 `toml:"default_sanitized_env,omitempty" json:"defaultSanitizedEnv,omitempty"`
+	SafeURISchemes          []string             `toml:"safe_uri_schemes,omitempty" json:"safeUriSchemes,omitempty"`
+	DisableUnfocusedDim     bool                 `toml:"disable_unfocused_dim,omitempty" json:"disableUnfocusedDim,omitempty"`
+	ShaderPreset            string               `toml:"shader_preset,omitempty" json:"shaderPreset,omitempty"`                       // none | retro_crt | soft_glow
+	WindowVibrancy          string               `toml:"window_vibrancy,omitempty" json:"windowVibrancy,omitempty"`                   // none | mica | acrylic | tabbed
+	BackgroundOpacity       int                  `toml:"background_opacity,omitempty" json:"backgroundOpacity,omitempty"`             // 30..100，默认 100
+	BackgroundImagePath     string               `toml:"background_image_path,omitempty" json:"backgroundImagePath,omitempty"`        // 终端背景图本地路径
+	BackgroundImageOpacity  float32              `toml:"background_image_opacity,omitempty" json:"backgroundImageOpacity,omitempty"`  // 0.05..1.0，默认 0.22
+	BackgroundImageStretch  string               `toml:"background_image_stretch,omitempty" json:"backgroundImageStretch,omitempty"`  // cover | contain | fill
+	BellVisualFlash         bool                 `toml:"bell_visual_flash,omitempty" json:"bellVisualFlash,omitempty"`
+	BellSounds              []string             `toml:"bell_sounds,omitempty" json:"bellSounds,omitempty"`
+	QuakeShortcut           string               `toml:"quake_shortcut,omitempty" json:"quakeShortcut,omitempty"`
+	QuakeHeightPercent      int                  `toml:"quake_height_percent,omitempty" json:"quakeHeightPercent,omitempty"` // 25..85，默认 50
+	DisableQuakeAutoHide    bool                 `toml:"disable_quake_auto_hide,omitempty" json:"disableQuakeAutoHide,omitempty"`
+	ScrollMultiplier        float32              `toml:"scroll_multiplier,omitempty" json:"scrollMultiplier,omitempty"`     // 0.25..5.0，默认 1.0
+	ClipboardReadMode       string               `toml:"clipboard_read_mode,omitempty" json:"clipboardReadMode,omitempty"`  // ask | allow | deny
+	DisableClipboardWrite   bool                 `toml:"disable_clipboard_write,omitempty" json:"disableClipboardWrite,omitempty"`
+	DisableWTFragments      bool                 `toml:"disable_wt_fragments,omitempty" json:"disableWtFragments,omitempty"`
+	DisableOpenSSHProfiles  bool                 `toml:"disable_openssh_profiles,omitempty" json:"disableOpensshProfiles,omitempty"`
+	ExplorerContextMenu     bool                 `toml:"explorer_context_menu,omitempty" json:"explorerContextMenu,omitempty"`
+	ScrollbarMode           string               `toml:"scrollbar_mode,omitempty" json:"scrollbarMode,omitempty"`   // always | hover | hidden，默认 always
+	ScrollbarWidth          int                  `toml:"scrollbar_width,omitempty" json:"scrollbarWidth,omitempty"` // 4..20 DIP 滑块宽度，默认 10（对应 14px 轨道）
+	ScrollbarStyle          string               `toml:"scrollbar_style,omitempty" json:"scrollbarStyle,omitempty"` // rounded | square，默认 rounded
+	ScrollbarTrack          string               `toml:"scrollbar_track,omitempty" json:"scrollbarTrack,omitempty"` // auto | always | hidden，默认 auto
+	ScrollbackMB            int                  `toml:"scrollback_mb,omitempty" json:"scrollbackMb,omitempty"`     // 单终端回滚缓冲区上限（MiB，0=默认 128MiB 约 4 万行，4..512 可配，-1=关闭）
+}
+
+// 终端回滚缓冲区默认与范围常量（MiB，libghostty 按需惰性分配页面，空终端不预占内存）
+const (
+	DefaultTerminalScrollbackMB = 128
+	MinTerminalScrollbackMB     = 4
+	MaxTerminalScrollbackMB     = 512
+)
+
+// EffectiveScrollbackMB 返回规范化后的终端回滚缓冲区上限（MiB；0 表示禁用，正数范围 4..512，默认 128）。
+func (t TerminalConfig) EffectiveScrollbackMB() int {
+	if t.ScrollbackMB < 0 {
+		return 0
+	}
+	if t.ScrollbackMB == 0 {
+		return DefaultTerminalScrollbackMB
+	}
+	if t.ScrollbackMB < MinTerminalScrollbackMB {
+		return MinTerminalScrollbackMB
+	}
+	if t.ScrollbackMB > MaxTerminalScrollbackMB {
+		return MaxTerminalScrollbackMB
+	}
+	return t.ScrollbackMB
+}
+
+// ShellIntegrationEnabled 返回是否启用 Shell Integration（OSC 133 命令块标记，默认开启）
+func (t TerminalConfig) ShellIntegrationEnabled() bool {
+	return !t.DisableShellIntegration
+}
+
+// ReloadEnvEnabled 返回是否在新开终端时自动重载最新系统环境变量（默认开启）
+func (t TerminalConfig) ReloadEnvEnabled() bool {
+	return !t.DisableReloadEnv
+}
+
+// NormalizedSessionRestoreMode 返回规范化后的终端会话持久化恢复策略（layout_and_content | layout | off）
+func (t TerminalConfig) NormalizedSessionRestoreMode() string {
+	switch strings.ToLower(strings.TrimSpace(t.SessionRestoreMode)) {
+	case "layout_and_content", "layout", "off":
+		return strings.ToLower(strings.TrimSpace(t.SessionRestoreMode))
+	default:
+		return "layout_and_content"
+	}
+}
+
+// NormalizedCloseOnExit 返回规范化后的进程退出关闭窗格策略（never | graceful | always | automatic）
+func (t TerminalConfig) NormalizedCloseOnExit() string {
+	switch strings.ToLower(strings.TrimSpace(t.CloseOnExit)) {
+	case "never", "graceful", "always", "automatic":
+		return strings.ToLower(strings.TrimSpace(t.CloseOnExit))
+	default:
+		return "never"
+	}
+}
+
+// TrimPasteEnabled 返回是否在粘贴时自动裁剪首尾多余空白控制符（默认开启）
+func (t TerminalConfig) TrimPasteEnabled() bool {
+	return !t.DisableTrimPaste
+}
+
+// NormalizedMultiLinePasteWarn 返回规范化后的多行粘贴二次确认策略（automatic | always | never）
+func (t TerminalConfig) NormalizedMultiLinePasteWarn() string {
+	switch strings.ToLower(strings.TrimSpace(t.MultiLinePasteWarn)) {
+	case "automatic", "always", "never":
+		return strings.ToLower(strings.TrimSpace(t.MultiLinePasteWarn))
+	default:
+		return "automatic"
+	}
+}
+
+// LargePasteWarnEnabled 返回是否启用超大文本粘贴确认提醒（默认开启）
+func (t TerminalConfig) LargePasteWarnEnabled() bool {
+	return !t.DisableLargePasteWarn
+}
+
+// EffectiveSafeURISchemes 返回允许终端直接安全打开的 URI 协议白名单（默认 http/https/mailto）
+func (t TerminalConfig) EffectiveSafeURISchemes() []string {
+	if len(t.SafeURISchemes) == 0 {
+		return []string{"http", "https", "mailto"}
+	}
+	seen := make(map[string]bool, len(t.SafeURISchemes))
+	out := make([]string, 0, len(t.SafeURISchemes))
+	for _, raw := range t.SafeURISchemes {
+		s := strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), ":"))
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return []string{"http", "https", "mailto"}
+	}
+	return out
+}
+
+// UnfocusedDimEnabled 返回是否启用非活跃终端窗格柔和暗化（默认开启）
+func (t TerminalConfig) UnfocusedDimEnabled() bool {
+	return !t.DisableUnfocusedDim
+}
+
+// NormalizedShaderPreset 返回规范化后的终端 GPU 后处理着色器预设（none | retro_crt | soft_glow）
+func (t TerminalConfig) NormalizedShaderPreset() string {
+	switch strings.ToLower(strings.TrimSpace(t.ShaderPreset)) {
+	case "none", "retro_crt", "soft_glow":
+		return strings.ToLower(strings.TrimSpace(t.ShaderPreset))
+	default:
+		return "none"
+	}
+}
+
+// NormalizedWindowVibrancy 返回规范化后的窗口背景材质预设（none | mica | acrylic | tabbed）
+func (t TerminalConfig) NormalizedWindowVibrancy() string {
+	switch strings.ToLower(strings.TrimSpace(t.WindowVibrancy)) {
+	case "none", "mica", "acrylic", "tabbed":
+		return strings.ToLower(strings.TrimSpace(t.WindowVibrancy))
+	default:
+		return "none"
+	}
+}
+
+// EffectiveBackgroundOpacity 返回规范化后的终端背景不透明度百分比（30..100，默认 100）
+func (t TerminalConfig) EffectiveBackgroundOpacity() int {
+	if t.BackgroundOpacity <= 0 {
+		return 100
+	}
+	if t.BackgroundOpacity < 30 {
+		return 30
+	}
+	if t.BackgroundOpacity > 100 {
+		return 100
+	}
+	return t.BackgroundOpacity
+}
+
+// EffectiveBackgroundImageOpacity 返回规范化后的背景图叠加不透明度（0.05..1.0，默认 0.22）
+func (t TerminalConfig) EffectiveBackgroundImageOpacity() float32 {
+	v := float64(t.BackgroundImageOpacity)
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0.22
+	}
+	if v < 0.05 {
+		return 0.05
+	}
+	if v > 1.0 {
+		return 1.0
+	}
+	return float32(v)
+}
+
+// NormalizedBackgroundImageStretch 返回规范化后的背景图铺展方式（cover | contain | fill，默认 cover）
+func (t TerminalConfig) NormalizedBackgroundImageStretch() string {
+	switch strings.ToLower(strings.TrimSpace(t.BackgroundImageStretch)) {
+	case "cover", "contain", "fill":
+		return strings.ToLower(strings.TrimSpace(t.BackgroundImageStretch))
+	default:
+		return "cover"
+	}
+}
+
+// EffectiveQuakeHeightPercent 返回规范化后的下拉 Quake 终端高度占比（25..85，默认 50）
+func (t TerminalConfig) EffectiveQuakeHeightPercent() int {
+	if t.QuakeHeightPercent <= 0 {
+		return 50
+	}
+	if t.QuakeHeightPercent < 25 {
+		return 25
+	}
+	if t.QuakeHeightPercent > 85 {
+		return 85
+	}
+	return t.QuakeHeightPercent
+}
+
+// QuakeAutoHideEnabled 返回 Quake 终端失焦后是否自动收起（默认开启）
+func (t TerminalConfig) QuakeAutoHideEnabled() bool {
+	return !t.DisableQuakeAutoHide
+}
+
+// EffectiveScrollMultiplier 返回规范化后的终端滚轮速度倍率（0.25..5.0，默认 1.0）
+func (t TerminalConfig) EffectiveScrollMultiplier() float32 {
+	v := float64(t.ScrollMultiplier)
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 1.0
+	}
+	if v < 0.25 {
+		return 0.25
+	}
+	if v > 5.0 {
+		return 5.0
+	}
+	return float32(v)
+}
+
+// NormalizedClipboardReadMode 返回规范化后的 OSC 52 剪贴板读取安全策略（ask | allow | deny，默认 ask）
+func (t TerminalConfig) NormalizedClipboardReadMode() string {
+	switch strings.ToLower(strings.TrimSpace(t.ClipboardReadMode)) {
+	case "ask", "allow", "deny":
+		return strings.ToLower(strings.TrimSpace(t.ClipboardReadMode))
+	default:
+		return "ask"
+	}
+}
+
+// ClipboardWriteEnabled 返回是否允许 OSC 52 写入系统剪贴板（默认开启）
+func (t TerminalConfig) ClipboardWriteEnabled() bool {
+	return !t.DisableClipboardWrite
+}
+
+// WTFragmentsEnabled 返回是否自动发现 Windows Terminal JSON Fragment 扩展配置（默认开启）
+func (t TerminalConfig) WTFragmentsEnabled() bool {
+	return !t.DisableWTFragments
+}
+
+// OpenSSHProfilesEnabled 返回是否自动同步 ~/.ssh/config 主机为终端配置文件（默认开启）
+func (t TerminalConfig) OpenSSHProfilesEnabled() bool {
+	return !t.DisableOpenSSHProfiles
+}
+
+// NormalizedScrollbarMode 返回规范化后的终端滚动条显示策略（always | hover | hidden，默认 always）
+func (t TerminalConfig) NormalizedScrollbarMode() string {
+	switch strings.ToLower(strings.TrimSpace(t.ScrollbarMode)) {
+	case "always", "hover", "hidden":
+		return strings.ToLower(strings.TrimSpace(t.ScrollbarMode))
+	default:
+		return "always"
+	}
+}
+
+// EffectiveScrollbarWidth 返回规范化后的终端滚动条滑块宽度（4..20 DIP，默认 10）
+func (t TerminalConfig) EffectiveScrollbarWidth() int {
+	if t.ScrollbarWidth <= 0 {
+		return 10
+	}
+	if t.ScrollbarWidth < 4 {
+		return 4
+	}
+	if t.ScrollbarWidth > 20 {
+		return 20
+	}
+	return t.ScrollbarWidth
+}
+
+// NormalizedScrollbarStyle 返回规范化后的终端滚动条外观风格（rounded | square，默认 rounded）
+func (t TerminalConfig) NormalizedScrollbarStyle() string {
+	switch strings.ToLower(strings.TrimSpace(t.ScrollbarStyle)) {
+	case "rounded", "square":
+		return strings.ToLower(strings.TrimSpace(t.ScrollbarStyle))
+	default:
+		return "rounded"
+	}
+}
+
+// NormalizedScrollbarTrack 返回规范化后的终端滚动条轨道底色策略（auto | always | hidden，默认 auto）
+func (t TerminalConfig) NormalizedScrollbarTrack() string {
+	switch strings.ToLower(strings.TrimSpace(t.ScrollbarTrack)) {
+	case "auto", "always", "hidden":
+		return strings.ToLower(strings.TrimSpace(t.ScrollbarTrack))
+	default:
+		return "auto"
+	}
+}
+
+// ScrollbarFingerprint 返回终端滚动条配置的稳定指纹（供 ui.Themed 缓存复用，避免无关配置变更重建）。
+func (t TerminalConfig) ScrollbarFingerprint() string {
+	return fmt.Sprintf("%s|%d|%s|%s",
+		t.NormalizedScrollbarMode(),
+		t.EffectiveScrollbarWidth(),
+		t.NormalizedScrollbarStyle(),
+		t.NormalizedScrollbarTrack(),
+	)
 }
 
 // BellNotifyEnabled 返回是否启用终端响铃与完成轻提醒（默认开启）
@@ -222,6 +562,54 @@ func (t TerminalConfig) BellNotifyEnabled() bool {
 // NotifySoundEnabled 返回是否在终端完成/响铃轻提醒时播放温和提示音（默认开启）
 func (t TerminalConfig) NotifySoundEnabled() bool {
 	return !t.DisableNotifySound
+}
+
+// NormalizedThemeMode 返回规范化后的终端配色模式（auto / dark / light / dual / single）。
+func (t TerminalConfig) NormalizedThemeMode() string {
+	switch strings.ToLower(strings.TrimSpace(t.ThemeMode)) {
+	case "auto", "dark", "light", "dual", "single":
+		return strings.ToLower(strings.TrimSpace(t.ThemeMode))
+	default:
+		if strings.EqualFold(strings.TrimSpace(t.ThemePreset), "auto") || strings.TrimSpace(t.ThemePreset) == "" {
+			return "auto"
+		}
+		return "single"
+	}
+}
+
+// ThemeFingerprint 返回终端配色与全局亮度的组合指纹，用于避免无关配置变更触发重复 SetTheme 闪屏。
+func (t TerminalConfig) ThemeFingerprint(brightness int) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%d",
+		t.NormalizedThemeMode(),
+		strings.TrimSpace(t.ThemePreset),
+		strings.TrimSpace(t.LightThemePreset),
+		strings.TrimSpace(t.DarkThemePreset),
+		ClampThemeBrightness(brightness),
+	)
+}
+
+// FontFingerprint 返回终端字体与排版配置指纹，用于仅在排版实际变更时才刷新终端字体。
+func (t TerminalConfig) FontFingerprint() string {
+	return fmt.Sprintf("%s|%s|%.2f|%d|%.2f|%.2f|%v|%s",
+		strings.TrimSpace(t.FontFamily),
+		strings.TrimSpace(t.FallbackFonts),
+		t.FontSize,
+		t.FontWeight,
+		t.LineHeight,
+		t.CellWidth,
+		t.DisableLigatures,
+		strings.TrimSpace(t.FontFeatures),
+	)
+}
+
+// CursorFingerprint 返回终端光标样式与闪烁配置指纹，避免无关配置写入重复发送 DECSCUSR 序列。
+func (t TerminalConfig) CursorFingerprint() string {
+	return fmt.Sprintf("%s|%v", strings.ToLower(strings.TrimSpace(t.CursorStyle)), t.CursorNoBlink)
+}
+
+// InteractionFingerprint 返回终端对比度与划选复制配置指纹。
+func (t TerminalConfig) InteractionFingerprint() string {
+	return fmt.Sprintf("%.2f|%v", t.MinimumContrast, t.CopyOnSelect)
 }
 
 // LoggingConfig 控制结构化日志落盘、轮转归档与崩溃报告保留策略
@@ -371,13 +759,13 @@ type SSHConfig struct {
 func DefaultSSHConfig() SSHConfig {
 	return SSHConfig{
 		Configured:            true,
-		FontSize:              13,
+		FontSize:              DefaultTerminalFontSize,
 		ThemePreset:           "auto",
 		CursorStyle:           "block",
 		CursorBlink:           true,
 		ScrollbackLines:       10000,
 		TermType:              "xterm-256color",
-		CopyOnSelect:          true,
+		CopyOnSelect:          false,
 		RightClickPaste:       true,
 		BackspaceMode:         "del",
 		ConnectTimeoutSec:     15,
@@ -467,8 +855,11 @@ type Config struct {
 	AwakeMode            string                    `toml:"awake_mode"` // off | smart | always
 	WorktreeCopyEnv      bool                      `toml:"worktree_copy_env"`
 	WorktreePortOffset   bool                      `toml:"worktree_port_offset"`
-	MCPServerEnabled     bool                      `toml:"mcp_server_enabled"`
-	MCPServerListenAddr  string                    `toml:"mcp_server_listen_addr"`
+	MCPServerEnabled      bool                      `toml:"mcp_server_enabled"`
+	MCPServerListenAddr   string                    `toml:"mcp_server_listen_addr"`
+	MCPServerAuthToken    string                    `toml:"mcp_server_auth_token,omitempty"`
+	SecurityAdvisoriesURL string                    `toml:"security_advisories_url,omitempty"`
+	TrustedRepos          map[string]string         `toml:"trusted_repos,omitempty"`
 	BudgetDailyUSD       float64                   `toml:"budget_daily_usd"`
 	BudgetMonthlyUSD     float64                   `toml:"budget_monthly_usd"`
 	GlobalShortcut       string                    `toml:"global_shortcut"`
@@ -532,6 +923,7 @@ func DefaultConfig() Config {
 		WorktreePortOffset:   false,
 		MCPServerEnabled:     false,
 		MCPServerListenAddr:  DefaultMCPServerListenAddr,
+		TrustedRepos:         map[string]string{},
 		BudgetDailyUSD:       0,
 		BudgetMonthlyUSD:     0,
 		GlobalShortcut:       "",
@@ -547,7 +939,7 @@ func DefaultConfig() Config {
 			DarkThemePreset:      "auto",
 			FontFamily:           "Maple Mono NF CN",
 			FallbackFonts:        "Cascadia Code, Consolas, Microsoft YaHei UI, monospace",
-			FontSize:             13.5,
+			FontSize:             DefaultTerminalFontSize,
 			FontWeight:           400,
 			LineHeight:           1.15,
 			CellWidth:            1.00,
@@ -558,12 +950,31 @@ func DefaultConfig() Config {
 			PaddingPreset:        "comfortable",
 			CopyOnSelect:         false,
 			RightClickAction:     "menu",
-			SidebarCollapsed:     false,
+			SidebarCollapsed:     true,
+			ShowSidebar:          false,
 			SidebarWidth:         252,
 			ServiceDrawerPercent: 34,
 			DefaultAgentPreset:   "agy",
-			FocusMode:            false,
-			ReuseWTWindow:        true,
+			FocusMode:              false,
+			ReuseWTWindow:          true,
+			KeybindingsInitialized: true,
+			Keybindings:            DefaultTerminalKeybindings(),
+			SessionRestoreMode:     "layout_and_content",
+			CloseOnExit:            "never",
+			MultiLinePasteWarn:     "automatic",
+			SafeURISchemes:         []string{"http", "https", "mailto"},
+			ShaderPreset:           "none",
+			WindowVibrancy:         "none",
+			BackgroundOpacity:      100,
+			BackgroundImageOpacity: 0.22,
+			BackgroundImageStretch: "cover",
+			QuakeHeightPercent:     50,
+			ScrollMultiplier:       1.0,
+			ClipboardReadMode:      "ask",
+			ScrollbarMode:          "always",
+			ScrollbarWidth:         10,
+			ScrollbarStyle:         "rounded",
+			ScrollbarTrack:         "auto",
 		},
 		Gateway: GatewayConfig{
 			Enabled:            false,
@@ -574,6 +985,11 @@ func DefaultConfig() Config {
 			OAuthPoolEnabled:   false,
 			BreakerThreshold:   3,
 			BreakerCooldownSec: 30,
+			LoopGuardEnabled:   false,
+			LoopMaxRepeats:     8,
+			LoopMaxRPM:         60,
+			LoopBurstTokens:    250000,
+			RelayLeakGuard:     "warn",
 			AgentModes:         map[string]string{},
 			DirectBackups:      map[string]DirectEndpointBackup{},
 			ModelRoutes:        map[string]string{},
@@ -841,8 +1257,33 @@ func (c Config) Clone() Config {
 	if c.IgnoredDoctorEnvVars != nil {
 		out.IgnoredDoctorEnvVars = append([]string(nil), c.IgnoredDoctorEnvVars...)
 	}
+	if c.Terminal.Keybindings != nil {
+		out.Terminal.Keybindings = make([]TerminalKeybinding, len(c.Terminal.Keybindings))
+		for i, kb := range c.Terminal.Keybindings {
+			ckb := kb
+			if kb.Actions != nil {
+				ckb.Actions = append([]string(nil), kb.Actions...)
+			}
+			out.Terminal.Keybindings[i] = ckb
+		}
+	}
+	if c.Terminal.SafeURISchemes != nil {
+		out.Terminal.SafeURISchemes = append([]string(nil), c.Terminal.SafeURISchemes...)
+	}
+	if c.Terminal.BellSounds != nil {
+		out.Terminal.BellSounds = append([]string(nil), c.Terminal.BellSounds...)
+	}
 	if c.Gateway.OAuthPoolAgents != nil {
 		out.Gateway.OAuthPoolAgents = append([]string(nil), c.Gateway.OAuthPoolAgents...)
+	}
+	if c.Gateway.AllowedOrigins != nil {
+		out.Gateway.AllowedOrigins = append([]string(nil), c.Gateway.AllowedOrigins...)
+	}
+	if c.TrustedRepos != nil {
+		out.TrustedRepos = make(map[string]string, len(c.TrustedRepos))
+		for k, v := range c.TrustedRepos {
+			out.TrustedRepos[k] = v
+		}
 	}
 	if c.Gateway.AgentModes != nil {
 		out.Gateway.AgentModes = make(map[string]string, len(c.Gateway.AgentModes))
@@ -1109,7 +1550,7 @@ func (c *Config) Normalize() {
 	}
 	tm := strings.ToLower(strings.TrimSpace(c.Terminal.ThemeMode))
 	switch tm {
-	case "auto", "single", "dual":
+	case "auto", "dark", "light", "dual", "single":
 		c.Terminal.ThemeMode = tm
 	default:
 		if strings.EqualFold(strings.TrimSpace(c.Terminal.ThemePreset), "auto") {
@@ -1119,10 +1560,10 @@ func (c *Config) Normalize() {
 		}
 	}
 	if strings.TrimSpace(c.Terminal.LightThemePreset) == "" {
-		c.Terminal.LightThemePreset = "auto"
+		c.Terminal.LightThemePreset = "auto:light"
 	}
 	if strings.TrimSpace(c.Terminal.DarkThemePreset) == "" {
-		c.Terminal.DarkThemePreset = "auto"
+		c.Terminal.DarkThemePreset = "auto:dark"
 	}
 	if strings.TrimSpace(c.Terminal.FontFamily) == "" {
 		c.Terminal.FontFamily = "Maple Mono NF CN"
@@ -1131,7 +1572,7 @@ func (c *Config) Normalize() {
 		c.Terminal.FallbackFonts = "Cascadia Code, Consolas, Microsoft YaHei UI, monospace"
 	}
 	if c.Terminal.FontSize < 10 || c.Terminal.FontSize > 24 {
-		c.Terminal.FontSize = 13.5
+		c.Terminal.FontSize = DefaultTerminalFontSize
 	}
 	if c.Terminal.FontWeight < 100 || c.Terminal.FontWeight > 900 {
 		c.Terminal.FontWeight = 400
@@ -1163,11 +1604,78 @@ func (c *Config) Normalize() {
 	default:
 		c.Terminal.RightClickAction = "menu"
 	}
+	if !c.Terminal.KeybindingsInitialized && len(c.Terminal.Keybindings) == 0 {
+		c.Terminal.Keybindings = DefaultTerminalKeybindings()
+		c.Terminal.KeybindingsInitialized = true
+	} else if len(c.Terminal.Keybindings) > 0 {
+		c.Terminal.KeybindingsInitialized = true
+		cleaned := make([]TerminalKeybinding, 0, len(c.Terminal.Keybindings))
+		for idx, kb := range c.Terminal.Keybindings {
+			kb.ID = strings.TrimSpace(kb.ID)
+			kb.Keys = strings.ToLower(strings.TrimSpace(kb.Keys))
+			kb.Action = strings.ToLower(strings.TrimSpace(kb.Action))
+			if kb.Keys == "" || kb.Action == "" {
+				continue
+			}
+			if kb.ID == "" {
+				kb.ID = fmt.Sprintf("kb_%d", idx+1)
+			}
+			// 自动升级旧版内置/WT 导入的 shift+enter -> \n 规则为智能换行 insert_newline，
+			// 修复 Codex CLI（WSL 与 Windows 版）忽略裸 0x0a 无法换行的问题。
+			if kb.Keys == "shift+enter" && kb.Action == "send_input" && (kb.Input == `\n` || kb.Input == "\n") &&
+				(kb.ID == "builtin_shift_enter_newline" || strings.HasPrefix(strings.ToLower(kb.ID), "wt_") || strings.HasPrefix(strings.ToLower(kb.ID), "user.sendinput.")) {
+				kb.Action = "insert_newline"
+				kb.Input = ""
+			}
+			if len(kb.Actions) > 0 {
+				var acts []string
+				for _, a := range kb.Actions {
+					if tr := strings.TrimSpace(a); tr != "" {
+						acts = append(acts, tr)
+					}
+				}
+				kb.Actions = acts
+			}
+			cleaned = append(cleaned, kb)
+		}
+		c.Terminal.Keybindings = cleaned
+	}
+	c.Terminal.SessionRestoreMode = c.Terminal.NormalizedSessionRestoreMode()
+	c.Terminal.CloseOnExit = c.Terminal.NormalizedCloseOnExit()
+	c.Terminal.MultiLinePasteWarn = c.Terminal.NormalizedMultiLinePasteWarn()
+	c.Terminal.SafeURISchemes = c.Terminal.EffectiveSafeURISchemes()
+	c.Terminal.ShaderPreset = c.Terminal.NormalizedShaderPreset()
+	c.Terminal.WindowVibrancy = c.Terminal.NormalizedWindowVibrancy()
+	c.Terminal.BackgroundOpacity = c.Terminal.EffectiveBackgroundOpacity()
+	c.Terminal.BackgroundImagePath = strings.TrimSpace(c.Terminal.BackgroundImagePath)
+	c.Terminal.BackgroundImageOpacity = c.Terminal.EffectiveBackgroundImageOpacity()
+	c.Terminal.BackgroundImageStretch = c.Terminal.NormalizedBackgroundImageStretch()
+	if len(c.Terminal.BellSounds) > 0 {
+		var sounds []string
+		for _, s := range c.Terminal.BellSounds {
+			if tr := strings.TrimSpace(s); tr != "" {
+				sounds = append(sounds, tr)
+			}
+		}
+		c.Terminal.BellSounds = sounds
+	}
+	c.Terminal.QuakeShortcut = strings.TrimSpace(c.Terminal.QuakeShortcut)
+	c.Terminal.QuakeHeightPercent = c.Terminal.EffectiveQuakeHeightPercent()
+	c.Terminal.ScrollMultiplier = c.Terminal.EffectiveScrollMultiplier()
+	c.Terminal.ClipboardReadMode = c.Terminal.NormalizedClipboardReadMode()
+	c.Terminal.ScrollbarMode = c.Terminal.NormalizedScrollbarMode()
+	c.Terminal.ScrollbarWidth = c.Terminal.EffectiveScrollbarWidth()
+	c.Terminal.ScrollbarStyle = c.Terminal.NormalizedScrollbarStyle()
+	c.Terminal.ScrollbarTrack = c.Terminal.NormalizedScrollbarTrack()
 	if c.Terminal.SidebarWidth < 190 || c.Terminal.SidebarWidth > 420 {
 		c.Terminal.SidebarWidth = 252
 	}
-	if c.Terminal.ServiceDrawerPercent < 18 || c.Terminal.ServiceDrawerPercent > 65 {
+	if !(c.Terminal.ServiceDrawerPercent > 0) {
 		c.Terminal.ServiceDrawerPercent = 34
+	} else if c.Terminal.ServiceDrawerPercent < 1 {
+		c.Terminal.ServiceDrawerPercent = 1
+	} else if c.Terminal.ServiceDrawerPercent > 99 {
+		c.Terminal.ServiceDrawerPercent = 99
 	}
 	if strings.TrimSpace(c.Terminal.DefaultAgentPreset) == "" {
 		c.Terminal.DefaultAgentPreset = "agy"
@@ -1183,6 +1691,35 @@ func (c *Config) Normalize() {
 	}
 	if c.Gateway.BreakerCooldownSec <= 0 {
 		c.Gateway.BreakerCooldownSec = 30
+	}
+	if c.Gateway.LoopMaxRepeats <= 0 {
+		c.Gateway.LoopMaxRepeats = 8
+	}
+	if c.Gateway.LoopMaxRPM <= 0 {
+		c.Gateway.LoopMaxRPM = 60
+	}
+	if c.Gateway.LoopBurstTokens <= 0 {
+		c.Gateway.LoopBurstTokens = 250000
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Gateway.RelayLeakGuard)) {
+	case "warn", "redact", "block", "off":
+		c.Gateway.RelayLeakGuard = strings.ToLower(strings.TrimSpace(c.Gateway.RelayLeakGuard))
+	default:
+		c.Gateway.RelayLeakGuard = "warn"
+	}
+	if len(c.Gateway.AllowedOrigins) > 0 {
+		clean := make([]string, 0, len(c.Gateway.AllowedOrigins))
+		for _, orig := range c.Gateway.AllowedOrigins {
+			if t := strings.TrimSpace(orig); t != "" {
+				clean = append(clean, t)
+			}
+		}
+		c.Gateway.AllowedOrigins = clean
+	}
+	c.MCPServerAuthToken = strings.TrimSpace(c.MCPServerAuthToken)
+	c.SecurityAdvisoriesURL = strings.TrimSpace(c.SecurityAdvisoriesURL)
+	if c.TrustedRepos == nil {
+		c.TrustedRepos = map[string]string{}
 	}
 	if c.Gateway.AgentModes == nil {
 		c.Gateway.AgentModes = map[string]string{}
@@ -1247,7 +1784,7 @@ func (s *SSHConfig) Normalize() {
 	}
 	s.Configured = true
 	if s.FontSize < 10 || s.FontSize > 24 {
-		s.FontSize = 13
+		s.FontSize = DefaultTerminalFontSize
 	}
 	switch strings.ToLower(strings.TrimSpace(s.ThemePreset)) {
 	case "auto", "obsidian", "tokyonight", "dracula", "catppuccin", "light_slate":
@@ -1261,7 +1798,7 @@ func (s *SSHConfig) Normalize() {
 	default:
 		s.CursorStyle = "block"
 	}
-	if s.ScrollbackLines < 1000 || s.ScrollbackLines > 100000 {
+	if s.ScrollbackLines < 1000 || s.ScrollbackLines > 200000 {
 		s.ScrollbackLines = 10000
 	}
 	switch strings.TrimSpace(s.TermType) {

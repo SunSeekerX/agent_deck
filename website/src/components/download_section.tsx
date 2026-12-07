@@ -21,7 +21,8 @@ import {
   GITHUB_RELEASES_URL,
   type ReleaseFeedState,
 } from '../data/release_info'
-import { pickZhOrEn, type AppLocaleCode, type SiteCopyShape } from '../data/locales_16'
+import type { AppLocaleCode, SiteCopyShape } from '../data/locales_16'
+import { getLocaleDetails } from '../data/locale_details'
 import { getSectionUiExtras } from '../data/locale_ui_extras'
 
 interface DownloadSectionProps {
@@ -33,6 +34,7 @@ interface DownloadSectionProps {
 
 export function DownloadSection({ localeCode, copy, releaseState, onRetryManifest }: DownloadSectionProps) {
   const extras = getSectionUiExtras(localeCode)
+  const details = getLocaleDetails(localeCode)
   const t = copy
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
 
@@ -137,7 +139,7 @@ export function DownloadSection({ localeCode, copy, releaseState, onRetryManifes
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 rounded-xl bg-sky-500/15 px-3 py-1.5 text-[12px] font-bold text-[var(--accent-cyan)]">
                     <FolderArchive className="h-4 w-4" />
-                    Windows x64 · Portable
+                    Windows x64 · {details.distribution.portable}
                   </span>
                   <span className="font-mono-tech text-[13px] font-bold text-[var(--text-secondary)]">
                     v{readyManifest.version}
@@ -198,7 +200,7 @@ export function DownloadSection({ localeCode, copy, releaseState, onRetryManifes
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 rounded-xl bg-emerald-500/15 px-3 py-1.5 text-[12px] font-bold text-emerald-400">
                     <Package className="h-4 w-4" />
-                    Windows x64 · NSIS Setup
+                    Windows x64 · NSIS · {details.distribution.installer}
                   </span>
                   <span className="font-mono-tech text-[13px] font-bold text-[var(--text-secondary)]">
                     v{readyManifest.version}
@@ -273,7 +275,7 @@ export function DownloadSection({ localeCode, copy, releaseState, onRetryManifes
                       {item.command}
                     </code>
                     <span className="mt-0.5 block text-[12px] text-[var(--text-secondary)]">
-                      {pickZhOrEn(localeCode, item.zhLabel, item.enLabel)}
+                      {details.cli[item.id]}
                     </span>
                   </div>
                   <button
@@ -297,7 +299,7 @@ export function DownloadSection({ localeCode, copy, releaseState, onRetryManifes
             <div>
               <span className="inline-flex items-center gap-2 rounded-xl bg-sky-500/15 px-3 py-1.5 text-[12px] font-bold text-[var(--accent-cyan)]">
                 <Server className="h-4 w-4" />
-                Jenkins + Nginx Ready
+                {details.distribution.deployment}
               </span>
               <h3 className="mt-4 text-[18px] font-extrabold text-[var(--text-primary)]">
                 {t.download.deployHintTitle}

@@ -22,19 +22,30 @@ import (
 	termkit "agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
-	"github.com/egoist/mygo/ui"
+	codews "agent_deck/internal/modules/code_workspace"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui/editor"
 )
 
-const gitStatusCacheTTL = 12 * time.Second
+const (
+	gitStatusCacheTTL      = 30 * time.Second
+	gitNonRepoCacheTTL     = 90 * time.Second
+	gitStartupDeferWindow  = 450 * time.Millisecond
+	gitMaxConcurrentProbes = 2
+)
 
 type gitFolderCacheEntry struct {
-	Status    gitops.RepoStatus
-	ExactPath map[string]string
-	LowerPath map[string]string
-	LoadedAt  time.Time
-	Loading   bool
-	Err       string
+	Status        gitops.RepoStatus
+	ExactPath     map[string]string
+	LowerPath     map[string]string
+	DirExactPath  map[string]string
+	DirLowerPath  map[string]string
+	ChangedCount  int
+	RepoRootSlash string
+	FolderSlash   string
+	LoadedAt      time.Time
+	Loading       bool
+	Err           string
 }
 
 type sessionWorktreeBinding struct {
@@ -68,6 +79,14 @@ type gitReviewModalState struct {
 	DiffViewer      *editor.DiffState
 	DiffAddLines    int
 	DiffDelLines    int
+	DiffStatsReady  bool
+	Expanded        bool
+	FileListPercent float32
+
+	CachedStaged   []gitops.FileChange
+	CachedUnstaged []gitops.FileChange
+	CachedTotalAdd int
+	CachedTotalDel int
 
 	CommitMessage string
 	Committing    bool
@@ -97,9 +116,20 @@ type gitWorktreeManagerState struct {
 
 // gitWorkspaceUIState holds all Git diff review, worktree manager, and folder Git status cache state.
 type gitWorkspaceUIState struct {
-	statusMu       sync.RWMutex
-	StatusCache    map[string]*gitFolderCacheEntry
-	StatusRunner   uistore.KeyedLatestRunner[string]
+	statusMu      sync.RWMutex
+	StatusCache   map[string]*gitFolderCacheEntry
+	StatusRunner  uistore.KeyedLatestRunner[string]
+	statusSem     chan struct{}
+	startupAt     time.Time
+	deferredPaths map[string]string
+	deferredTimer bool
+
+	ignoreMu      sync.RWMutex
+	IgnoreCache   map[string]*gitops.IgnoreMatcher
+	ignoreLoading map[string]bool
+	ignoreFailed  map[string]bool
+	ignoreGen     uint64
+
 	ReviewRunner   uistore.LatestRunner
 	DiffRunner     uistore.LatestRunner
 	AIMsgRunner    uistore.LatestRunner
@@ -120,6 +150,9 @@ func (m *Module) ensureGitUI() *gitWorkspaceUIState {
 	if m.gitUI == nil {
 		m.gitUI = &gitWorkspaceUIState{
 			StatusCache:      map[string]*gitFolderCacheEntry{},
+			statusSem:        make(chan struct{}, gitMaxConcurrentProbes),
+			startupAt:        time.Now(),
+			deferredPaths:    map[string]string{},
 			SessionWorktrees: map[string]sessionWorktreeBinding{},
 			Review: gitReviewModalState{
 				DiffLayout:   editor.DiffSplit,
@@ -133,6 +166,24 @@ func (m *Module) ensureGitUI() *gitWorkspaceUIState {
 	}
 	if m.gitUI.StatusCache == nil {
 		m.gitUI.StatusCache = map[string]*gitFolderCacheEntry{}
+	}
+	if m.gitUI.IgnoreCache == nil {
+		m.gitUI.IgnoreCache = map[string]*gitops.IgnoreMatcher{}
+	}
+	if m.gitUI.ignoreLoading == nil {
+		m.gitUI.ignoreLoading = map[string]bool{}
+	}
+	if m.gitUI.ignoreFailed == nil {
+		m.gitUI.ignoreFailed = map[string]bool{}
+	}
+	if m.gitUI.statusSem == nil {
+		m.gitUI.statusSem = make(chan struct{}, gitMaxConcurrentProbes)
+	}
+	if m.gitUI.startupAt.IsZero() {
+		m.gitUI.startupAt = time.Now()
+	}
+	if m.gitUI.deferredPaths == nil {
+		m.gitUI.deferredPaths = map[string]string{}
 	}
 	if m.gitUI.SessionWorktrees == nil {
 		m.gitUI.SessionWorktrees = map[string]sessionWorktreeBinding{}
@@ -179,14 +230,18 @@ func normalizeGitFolderKey(folderPath string) string {
 	return strings.ToLower(strings.TrimRight(strings.ReplaceAll(filepath.Clean(trimmed), "/", `\`), `\`))
 }
 
-func buildGitRelPathMaps(changes []gitops.FileChange) (exact map[string]string, lower map[string]string) {
+func buildGitRelPathMaps(changes []gitops.FileChange) (exact, lower, dirExact, dirLower map[string]string) {
 	if len(changes) == 0 {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 	exact = make(map[string]string, len(changes))
 	lower = make(map[string]string, len(changes))
+	dirExact = make(map[string]string, len(changes))
+	dirLower = make(map[string]string, len(changes))
 	priority := func(code string) int {
 		switch code {
+		case "C", "UU":
+			return 6
 		case "M":
 			return 5
 		case "R":
@@ -203,6 +258,7 @@ func buildGitRelPathMaps(changes []gitops.FileChange) (exact map[string]string, 
 	}
 	for _, ch := range changes {
 		rel := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(ch.RelPath), `\`, "/"), "./")
+		rel = strings.TrimRight(rel, "/")
 		if rel == "" {
 			continue
 		}
@@ -213,12 +269,81 @@ func buildGitRelPathMaps(changes []gitops.FileChange) (exact map[string]string, 
 		if prev, ok := lower[low]; !ok || priority(ch.Code) > priority(prev) {
 			lower[low] = ch.Code
 		}
+		// 沿祖先目录向上传播最高优先级状态（对齐 VS Code 目录树脏态着色）
+		for idx := strings.LastIndexByte(rel, '/'); idx > 0; idx = strings.LastIndexByte(rel[:idx], '/') {
+			parent := rel[:idx]
+			if prev, ok := dirExact[parent]; !ok || priority(ch.Code) > priority(prev) {
+				dirExact[parent] = ch.Code
+			}
+			lowParent := low[:idx]
+			if prev, ok := dirLower[lowParent]; !ok || priority(ch.Code) > priority(prev) {
+				dirLower[lowParent] = ch.Code
+			}
+		}
 	}
-	return exact, lower
+	return exact, lower, dirExact, dirLower
 }
 
-func gitCodeColor(p uikit.Palette, code string) ui.Color {
+func normalizeGitSlashPrefix(p string) string {
+	s := strings.TrimSpace(p)
+	if s == "" {
+		return ""
+	}
+	if strings.IndexByte(s, '\\') >= 0 {
+		s = strings.ReplaceAll(s, `\`, "/")
+	}
+	return strings.TrimRight(s, "/")
+}
+
+func newGitFolderCacheEntry(folderPath string, st gitops.RepoStatus, loadedAt time.Time) *gitFolderCacheEntry {
+	exact, lower, dirExact, dirLower := buildGitRelPathMaps(st.Changes)
+	return &gitFolderCacheEntry{
+		Status:        st,
+		ExactPath:     exact,
+		LowerPath:     lower,
+		DirExactPath:  dirExact,
+		DirLowerPath:  dirLower,
+		ChangedCount:  st.ChangedFileCount(),
+		RepoRootSlash: normalizeGitSlashPrefix(st.RepoRoot),
+		FolderSlash:   normalizeGitSlashPrefix(folderPath),
+		LoadedAt:      loadedAt,
+	}
+}
+
+func rebuildGitReviewDerivedLists(rm *gitReviewModalState) {
+	if rm == nil {
+		return
+	}
+	changes := rm.Status.Changes
+	if len(changes) == 0 {
+		rm.CachedStaged = nil
+		rm.CachedUnstaged = nil
+		rm.CachedTotalAdd = 0
+		rm.CachedTotalDel = 0
+		return
+	}
+	staged := make([]gitops.FileChange, 0, len(changes))
+	unstaged := make([]gitops.FileChange, 0, len(changes))
+	addTotal, delTotal := 0, 0
+	for _, ch := range changes {
+		if ch.Staged {
+			staged = append(staged, ch)
+		} else {
+			unstaged = append(unstaged, ch)
+		}
+		addTotal += ch.AddedLines
+		delTotal += ch.RemovedLines
+	}
+	rm.CachedStaged = staged
+	rm.CachedUnstaged = unstaged
+	rm.CachedTotalAdd = addTotal
+	rm.CachedTotalDel = delTotal
+}
+
+func gitCodeColor(p uikit.Palette, code string) style.Color {
 	switch code {
+	case "C", "UU":
+		return p.Danger
 	case "M":
 		return p.Warning
 	case "A":
@@ -230,7 +355,7 @@ func gitCodeColor(p uikit.Palette, code string) ui.Color {
 	case "R":
 		return p.Purple
 	default:
-		return ui.Transparent
+		return style.Transparent
 	}
 }
 
@@ -278,6 +403,10 @@ func (m *Module) seedDemoGitRepoStatus(folderPath string) gitops.RepoStatus {
 
 // refreshGitStatusAsync asynchronously refreshes Git status for folderPath with TTL throttling.
 func (m *Module) refreshGitStatusAsync(folderPath string, force bool) {
+	m.refreshGitStatusAsyncOpts(folderPath, force, !force)
+}
+
+func (m *Module) refreshGitStatusAsyncOpts(folderPath string, force, summaryOnly bool) {
 	trimmed := strings.TrimSpace(folderPath)
 	if trimmed == "" || m.quitting {
 		return
@@ -290,7 +419,11 @@ func (m *Module) refreshGitStatusAsync(folderPath string, force bool) {
 	g.statusMu.RLock()
 	entry := g.StatusCache[key]
 	alreadyLoading := entry != nil && entry.Loading
-	fresh := entry != nil && !entry.LoadedAt.IsZero() && time.Since(entry.LoadedAt) < gitStatusCacheTTL
+	ttl := gitStatusCacheTTL
+	if entry != nil && !entry.Status.IsRepo {
+		ttl = gitNonRepoCacheTTL
+	}
+	fresh := entry != nil && !entry.LoadedAt.IsZero() && time.Since(entry.LoadedAt) < ttl
 	g.statusMu.RUnlock()
 	if entry != nil && !force && (alreadyLoading || fresh) {
 		return
@@ -298,14 +431,8 @@ func (m *Module) refreshGitStatusAsync(folderPath string, force bool) {
 
 	if m.isDemo() {
 		st := m.seedDemoGitRepoStatus(trimmed)
-		exact, lower := buildGitRelPathMaps(st.Changes)
 		g.statusMu.Lock()
-		g.StatusCache[key] = &gitFolderCacheEntry{
-			Status:    st,
-			ExactPath: exact,
-			LowerPath: lower,
-			LoadedAt:  time.Now(),
-		}
+		g.StatusCache[key] = newGitFolderCacheEntry(trimmed, st, time.Now())
 		g.statusMu.Unlock()
 		return
 	}
@@ -320,6 +447,7 @@ func (m *Module) refreshGitStatusAsync(folderPath string, force bool) {
 	}
 	g.statusMu.Unlock()
 
+	sem := g.statusSem
 	type statusRes struct {
 		st  gitops.RepoStatus
 		err error
@@ -330,28 +458,89 @@ func (m *Module) refreshGitStatusAsync(folderPath string, force bool) {
 		context.Background(),
 		m.updateUI,
 		func(ctx context.Context) statusRes {
+			// 通过有界信号量限制并发 git.exe 子进程数量，防止多项目工作区首帧并发风暴拖垮 Windows 启动帧率
+			if !force && sem != nil {
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return statusRes{err: ctx.Err()}
+				}
+			}
 			runCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 			defer cancel()
-			st, err := gitops.DetectRepoStatus(runCtx, trimmed)
+			var st gitops.RepoStatus
+			var err error
+			if summaryOnly {
+				st, err = gitops.DetectRepoStatusSummary(runCtx, trimmed)
+			} else {
+				st, err = gitops.DetectRepoStatus(runCtx, trimmed)
+			}
+			if err == nil {
+				g.refreshIgnoreIndex(st)
+			}
 			return statusRes{st: st, err: err}
 		},
 		func(res statusRes) {
 			cur := m.ensureGitUI()
-			next := &gitFolderCacheEntry{
-				LoadedAt: time.Now(),
-				Loading:  false,
-			}
+			var next *gitFolderCacheEntry
 			if res.err != nil {
-				next.Err = res.err.Error()
+				next = &gitFolderCacheEntry{
+					LoadedAt: time.Now(),
+					Loading:  false,
+					Err:      res.err.Error(),
+				}
 			} else {
-				next.Status = res.st
-				next.ExactPath, next.LowerPath = buildGitRelPathMaps(res.st.Changes)
+				next = newGitFolderCacheEntry(trimmed, res.st, time.Now())
 			}
 			cur.statusMu.Lock()
 			cur.StatusCache[key] = next
 			cur.statusMu.Unlock()
+			m.bumpFromAsync(&m.gitRev)
 		},
 	)
+}
+
+func (m *Module) scheduleDeferredGitRefresh(folderPath string) {
+	key := normalizeGitFolderKey(folderPath)
+	if key == "" {
+		return
+	}
+	g := m.ensureGitUI()
+	g.statusMu.Lock()
+	g.deferredPaths[key] = folderPath
+	needTimer := !g.deferredTimer
+	if needTimer {
+		g.deferredTimer = true
+	}
+	g.statusMu.Unlock()
+	if !needTimer {
+		return
+	}
+	wait := gitStartupDeferWindow - time.Since(g.startupAt)
+	if wait < 50*time.Millisecond {
+		wait = 50 * time.Millisecond
+	}
+	time.AfterFunc(wait, func() {
+		m.updateUI(func() {
+			if m.quitting {
+				return
+			}
+			cur := m.ensureGitUI()
+			cur.statusMu.Lock()
+			cur.deferredTimer = false
+			batch := make([]string, 0, len(cur.deferredPaths))
+			for _, p := range cur.deferredPaths {
+				batch = append(batch, p)
+			}
+			cur.deferredPaths = map[string]string{}
+			cur.statusMu.Unlock()
+			for _, p := range batch {
+				m.refreshGitStatusAsyncOpts(p, false, true)
+			}
+			m.bumpFromAsync()
+		})
+	})
 }
 
 func (m *Module) cachedGitStatus(folderPath string) *gitFolderCacheEntry {
@@ -363,58 +552,342 @@ func (m *Module) cachedGitStatus(folderPath string) *gitFolderCacheEntry {
 	g.statusMu.RLock()
 	entry := g.StatusCache[key]
 	g.statusMu.RUnlock()
-	if entry == nil {
-		m.refreshGitStatusAsync(folderPath, false)
-		return nil
+	ttl := gitStatusCacheTTL
+	if entry != nil && !entry.Status.IsRepo {
+		ttl = gitNonRepoCacheTTL
 	}
-	if !entry.Loading && (entry.LoadedAt.IsZero() || time.Since(entry.LoadedAt) >= gitStatusCacheTTL) {
-		m.refreshGitStatusAsync(folderPath, false)
+	needRefresh := entry == nil || (!entry.Loading && (entry.LoadedAt.IsZero() || time.Since(entry.LoadedAt) >= ttl))
+	if needRefresh {
+		if !m.disableDesktop() && !m.isDemo() && time.Since(g.startupAt) < gitStartupDeferWindow {
+			isPriority := m.codeWS.Data.ExpandedDirs[folderPath]
+			if !isPriority {
+				if af := m.activeCodeFolder(); af != nil && equalPath(af.Path, folderPath) {
+					isPriority = true
+				}
+			}
+			if !isPriority {
+				m.scheduleDeferredGitRefresh(folderPath)
+				return entry
+			}
+		}
+		m.refreshGitStatusAsyncOpts(folderPath, false, true)
+		if entry == nil && m.isDemo() {
+			g.statusMu.RLock()
+			entry = g.StatusCache[key]
+			g.statusMu.RUnlock()
+		}
 	}
 	return entry
 }
 
-// workspaceFileGitBadge returns the single-letter Git status badge ("M"/"A"/"U"/"D"/"R")
-// and its theme color for a file inside folderPath, or ("", ui.Transparent) if unchanged or not cached.
-func (m *Module) workspaceFileGitBadge(folderPath, relPath string) (string, ui.Color) {
-	trimmedFolder := strings.TrimSpace(folderPath)
-	trimmedRel := strings.TrimSpace(relPath)
-	if trimmedFolder == "" || trimmedRel == "" {
-		return "", ui.Transparent
+func stripGitSlashBase(norm, base string, isWSL bool) (string, bool) {
+	if base == "" || len(norm) <= len(base) || norm[len(base)] != '/' {
+		return norm, false
 	}
-	entry := m.cachedGitStatus(trimmedFolder)
+	if norm[:len(base)] == base {
+		return norm[len(base)+1:], true
+	}
+	if !isWSL && strings.EqualFold(norm[:len(base)], base) {
+		return norm[len(base)+1:], true
+	}
+	return norm, false
+}
+
+func hasUpperOrNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 || (c >= 'A' && c <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Module) workspaceFileGitBadgeWithEntry(entry *gitFolderCacheEntry, relPath string) (string, style.Color) {
 	if entry == nil || !entry.Status.IsRepo || len(entry.ExactPath) == 0 {
-		return "", ui.Transparent
+		return "", style.Transparent
+	}
+	trimmedRel := strings.TrimSpace(relPath)
+	if trimmedRel == "" {
+		return "", style.Transparent
 	}
 
-	norm := strings.ReplaceAll(trimmedRel, `\`, "/")
-	for _, base := range []string{entry.Status.RepoRoot, trimmedFolder} {
-		bNorm := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(base), `\`, "/"), "/")
-		if bNorm == "" {
-			continue
-		}
-		if strings.HasPrefix(norm, bNorm+"/") {
-			norm = strings.TrimPrefix(norm, bNorm+"/")
-			break
-		}
-		if !entry.Status.IsWSL && len(norm) > len(bNorm)+1 && strings.EqualFold(norm[:len(bNorm)+1], bNorm+"/") {
-			norm = norm[len(bNorm)+1:]
-			break
-		}
+	norm := trimmedRel
+	if strings.IndexByte(norm, '\\') >= 0 {
+		norm = strings.ReplaceAll(norm, `\`, "/")
+	}
+	if stripped, ok := stripGitSlashBase(norm, entry.RepoRootSlash, entry.Status.IsWSL); ok {
+		norm = stripped
+	} else if stripped, ok := stripGitSlashBase(norm, entry.FolderSlash, entry.Status.IsWSL); ok {
+		norm = stripped
 	}
 	norm = strings.TrimPrefix(norm, "./")
 	norm = strings.TrimPrefix(norm, "/")
 	if norm == "" {
-		return "", ui.Transparent
+		return "", style.Transparent
 	}
 
 	code := entry.ExactPath[norm]
 	if code == "" && !entry.Status.IsWSL {
-		code = entry.LowerPath[strings.ToLower(norm)]
+		if hasUpperOrNonASCII(norm) {
+			code = entry.LowerPath[strings.ToLower(norm)]
+		} else {
+			code = entry.LowerPath[norm]
+		}
 	}
 	if code == "" {
-		return "", ui.Transparent
+		return "", style.Transparent
 	}
 	return code, gitCodeColor(m.gitPalette(), code)
+}
+
+// workspaceFileGitBadge returns the single-letter Git status badge ("M"/"A"/"U"/"D"/"R"/"C")
+// and its theme color for a file inside folderPath, or ("", ui.Transparent) if unchanged or not cached.
+func (m *Module) workspaceFileGitBadge(folderPath, relPath string) (string, style.Color) {
+	trimmedFolder := strings.TrimSpace(folderPath)
+	trimmedRel := strings.TrimSpace(relPath)
+	if trimmedFolder == "" || trimmedRel == "" {
+		return "", style.Transparent
+	}
+	entry := m.cachedGitStatus(trimmedFolder)
+	return m.workspaceFileGitBadgeWithEntry(entry, trimmedRel)
+}
+
+// workspaceDirGitBadgeWithEntry 返回目录自身或其后代文件汇总后的最高优先级 Git 状态标记与颜色。
+func (m *Module) workspaceDirGitBadgeWithEntry(entry *gitFolderCacheEntry, relPath string) (string, style.Color) {
+	if entry == nil || !entry.Status.IsRepo {
+		return "", style.Transparent
+	}
+	if code, col := m.workspaceFileGitBadgeWithEntry(entry, relPath); code != "" {
+		return code, col
+	}
+	if len(entry.DirExactPath) == 0 {
+		return "", style.Transparent
+	}
+	norm := strings.TrimSpace(relPath)
+	if norm == "" {
+		return "", style.Transparent
+	}
+	if strings.IndexByte(norm, '\\') >= 0 {
+		norm = strings.ReplaceAll(norm, `\`, "/")
+	}
+	if stripped, ok := stripGitSlashBase(norm, entry.RepoRootSlash, entry.Status.IsWSL); ok {
+		norm = stripped
+	} else if stripped, ok := stripGitSlashBase(norm, entry.FolderSlash, entry.Status.IsWSL); ok {
+		norm = stripped
+	}
+	norm = strings.Trim(strings.TrimPrefix(norm, "./"), "/")
+	if norm == "" {
+		return "", style.Transparent
+	}
+	code := entry.DirExactPath[norm]
+	if code == "" && !entry.Status.IsWSL {
+		if hasUpperOrNonASCII(norm) {
+			code = entry.DirLowerPath[strings.ToLower(norm)]
+		} else {
+			code = entry.DirLowerPath[norm]
+		}
+	}
+	if code == "" {
+		return "", style.Transparent
+	}
+	return code, gitCodeColor(m.gitPalette(), code)
+}
+
+// effectiveGitRootForPath 在不触发任何磁盘系统调用的前提下解析某目录/文件所属的最近 Git 仓库根。
+// 若工作区根目录是集合容器（如 D:\code\ssx）且其子项目（如 agent_deck）在 DirMetaCache 中含有 .git，
+// 则精确返回子项目仓库根，确保容器内所有子项目均能获得 Git 状态与 .gitignore 着色。
+func (m *Module) effectiveGitRootForPath(rootPath, entryPath string) string {
+	cleanRoot := strings.TrimSpace(rootPath)
+	cleanEntry := strings.TrimSpace(entryPath)
+	if cleanEntry == "" {
+		return cleanRoot
+	}
+	if len(m.codeWS.DirMetaCache) > 0 && cleanRoot != "" {
+		chain := codews.DirChainBetween(cleanRoot, cleanEntry)
+		for i := len(chain) - 1; i >= 0; i-- {
+			d := chain[i]
+			if meta, ok := m.codeWS.DirMetaCache[codews.PathKey(d)]; ok && meta.HasGit {
+				return d
+			}
+		}
+	}
+	return cleanRoot
+}
+
+// invalidateGitIgnoreCache 清空全部 .gitignore 规则内存缓存（刷新目录树或保存 .gitignore 时调用）。
+func (m *Module) invalidateGitIgnoreCache() {
+	g := m.ensureGitUI()
+	g.ignoreMu.Lock()
+	g.ignoreGen++
+	g.IgnoreCache = map[string]*gitops.IgnoreMatcher{}
+	g.ignoreLoading = map[string]bool{}
+	g.ignoreFailed = map[string]bool{}
+	g.ignoreMu.Unlock()
+}
+
+// refreshIgnoreIndex 仅从后台 Git 探测调用，保证暂存、提交及外部索引变更同步到忽略着色。
+func (g *gitWorkspaceUIState) refreshIgnoreIndex(st gitops.RepoStatus) {
+	if !st.IsRepo || strings.TrimSpace(st.RepoRoot) == "" {
+		return
+	}
+	key := normalizeGitFolderKey(st.RepoRoot)
+	g.ignoreMu.RLock()
+	matcher, gen := g.IgnoreCache[key], g.ignoreGen
+	g.ignoreMu.RUnlock()
+	if matcher != nil {
+		matcher.RefreshTrackedPaths()
+		return
+	}
+	matcher = gitops.NewIgnoreMatcher(st.RepoRoot, !st.IsWSL)
+	if matcher == nil {
+		return
+	}
+	g.ignoreMu.Lock()
+	if g.ignoreGen == gen && g.IgnoreCache[key] == nil {
+		g.IgnoreCache[key] = matcher
+	}
+	g.ignoreMu.Unlock()
+}
+
+// ensureGitIgnoreLoadedForDir 在后台按需加载 repoRoot 及 relDir 沿途的 .gitignore / .git/info/exclude 规则。
+func (m *Module) ensureGitIgnoreLoadedForDir(repoRoot, dirPath string) {
+	trimmedRoot := strings.TrimSpace(repoRoot)
+	if trimmedRoot == "" || m.isDemo() || m.quitting {
+		return
+	}
+	rootKey := normalizeGitFolderKey(trimmedRoot)
+	if rootKey == "" {
+		return
+	}
+	relDir := ""
+	if dirPath != "" && !equalPath(trimmedRoot, dirPath) {
+		if r, err := filepath.Rel(trimmedRoot, dirPath); err == nil && !strings.HasPrefix(r, "..") {
+			relDir = filepath.ToSlash(r)
+		}
+	}
+	loadKey := rootKey + "|" + strings.ToLower(relDir)
+
+	g := m.ensureGitUI()
+	g.ignoreMu.RLock()
+	existing := g.IgnoreCache[rootKey]
+	loaded := existing != nil && existing.HasLoadedDir(relDir)
+	busy := g.ignoreLoading[loadKey]
+	failed := g.ignoreFailed[loadKey]
+	gen := g.ignoreGen
+	g.ignoreMu.RUnlock()
+	if loaded || busy || failed {
+		return
+	}
+
+	if !m.shouldRunWorkspaceIOAsync() {
+		matcher := existing
+		if matcher == nil {
+			matcher = gitops.NewIgnoreMatcher(trimmedRoot, !envscan.IsWSLPath(trimmedRoot))
+		}
+		if matcher != nil {
+			if relDir != "" {
+				matcher.LoadDirRules(relDir)
+			}
+			g.ignoreMu.Lock()
+			if g.ignoreGen == gen {
+				g.IgnoreCache[rootKey] = matcher
+			}
+			g.ignoreMu.Unlock()
+		}
+		return
+	}
+
+	g.ignoreMu.Lock()
+	if g.ignoreLoading[loadKey] {
+		g.ignoreMu.Unlock()
+		return
+	}
+	g.ignoreLoading[loadKey] = true
+	g.ignoreMu.Unlock()
+
+	go func() {
+		matcher := existing
+		if matcher == nil {
+			matcher = gitops.NewIgnoreMatcher(trimmedRoot, !envscan.IsWSLPath(trimmedRoot))
+		}
+		if matcher != nil && relDir != "" {
+			matcher.LoadDirRules(relDir)
+		}
+		m.updateUI(func() {
+			cur := m.ensureGitUI()
+			cur.ignoreMu.Lock()
+			delete(cur.ignoreLoading, loadKey)
+			if cur.ignoreGen == gen {
+				if matcher != nil {
+					cur.IgnoreCache[rootKey] = matcher
+					delete(cur.ignoreFailed, loadKey)
+				} else {
+					if cur.ignoreFailed == nil {
+						cur.ignoreFailed = map[string]bool{}
+					}
+					cur.ignoreFailed[loadKey] = true
+				}
+			}
+			cur.ignoreMu.Unlock()
+			if matcher != nil && matcher.HasRules() {
+				m.codeWS.TreeRevision++
+				m.bumpFromAsync(&m.sidebarRev)
+			} else {
+				m.bumpFromAsync()
+			}
+		})
+	}()
+}
+
+// isPathGitIgnoredCached 以纯内存零 I/O 方式判定 absPath 是否命中 .gitignore / .git/info/exclude；
+// 若当前目录规则尚未缓存则在后台异步加载。
+func (m *Module) isPathGitIgnoredCached(gitRoot, absPath string, isDir bool) bool {
+	trimmedRoot := strings.TrimSpace(gitRoot)
+	trimmedPath := strings.TrimSpace(absPath)
+	if trimmedRoot == "" || trimmedPath == "" || equalPath(trimmedRoot, trimmedPath) {
+		return false
+	}
+	// 若 gitRoot 本身位于更高层 Git 仓库内部，优先复用已探测到的 RepoRoot
+	effectiveRoot := trimmedRoot
+	if entry := m.cachedGitStatus(trimmedRoot); entry != nil && entry.Status.IsRepo && strings.TrimSpace(entry.Status.RepoRoot) != "" {
+		effectiveRoot = entry.Status.RepoRoot
+	}
+	rel, err := filepath.Rel(effectiveRoot, trimmedPath)
+	if err != nil || strings.HasPrefix(rel, "..") || rel == "." {
+		return false
+	}
+	relSlash := filepath.ToSlash(rel)
+
+	rootKey := normalizeGitFolderKey(effectiveRoot)
+	if rootKey == "" {
+		return false
+	}
+	parentRel := ""
+	if idx := strings.LastIndexByte(relSlash, '/'); idx > 0 {
+		parentRel = relSlash[:idx]
+	}
+
+	g := m.ensureGitUI()
+	g.ignoreMu.RLock()
+	matcher := g.IgnoreCache[rootKey]
+	ready := matcher != nil && matcher.HasLoadedDir(parentRel)
+	g.ignoreMu.RUnlock()
+
+	if !ready {
+		parentAbs := effectiveRoot
+		if parentRel != "" {
+			parentAbs = filepath.Join(effectiveRoot, filepath.FromSlash(parentRel))
+		}
+		m.ensureGitIgnoreLoadedForDir(effectiveRoot, parentAbs)
+		g.ignoreMu.RLock()
+		matcher = g.IgnoreCache[rootKey]
+		g.ignoreMu.RUnlock()
+	}
+	if matcher == nil {
+		return false
+	}
+	return matcher.Match(relSlash, isDir)
 }
 
 func (m *Module) resolveFallbackGitFolder(folderPath string) string {
@@ -464,11 +937,17 @@ func (m *Module) OpenGitReviewModal(folderPath string) {
 		rm.DiffErr = ""
 		rm.DiffAddLines = 0
 		rm.DiffDelLines = 0
+		rm.DiffStatsReady = false
+		rebuildGitReviewDerivedLists(rm)
 	}
 	if rm.DiffLayout != editor.DiffSplit && rm.DiffLayout != editor.DiffUnified {
 		rm.DiffLayout = editor.DiffSplit
 	}
+	if rm.FileListPercent < 12 || rm.FileListPercent > 55 {
+		rm.FileListPercent = 25
+	}
 	m.refreshGitReviewAsync(target)
+	m.bumpOverlayVisibility(&m.gitRev)
 }
 
 func (m *Module) refreshGitReviewAsync(folderPath string) {
@@ -478,6 +957,7 @@ func (m *Module) refreshGitReviewAsync(folderPath string) {
 	if target == "" {
 		rm.LoadingStatus = false
 		rm.Status = gitops.RepoStatus{}
+		rebuildGitReviewDerivedLists(rm)
 		return
 	}
 
@@ -487,6 +967,7 @@ func (m *Module) refreshGitReviewAsync(folderPath string) {
 		rm.StatusErr = ""
 		rm.Status = st
 		rm.RepoRoot = st.RepoRoot
+		rebuildGitReviewDerivedLists(rm)
 		m.updateGitCacheFromStatus(target, st)
 		m.ensureReviewSelectionAndLoadDiff()
 		return
@@ -506,6 +987,9 @@ func (m *Module) refreshGitReviewAsync(folderPath string) {
 			runCtx, cancel := context.WithTimeout(ctx, gitops.DefaultCommandTimeout)
 			defer cancel()
 			st, err := gitops.DetectRepoStatus(runCtx, target)
+			if err == nil {
+				g.refreshIgnoreIndex(st)
+			}
 			return resPack{st: st, err: err}
 		},
 		func(res resPack) {
@@ -514,26 +998,24 @@ func (m *Module) refreshGitReviewAsync(folderPath string) {
 			curRev.LoadingStatus = false
 			if res.err != nil {
 				curRev.StatusErr = res.err.Error()
+				m.bumpFromAsync(&m.gitRev)
 				return
 			}
 			curRev.StatusErr = ""
 			curRev.Status = res.st
 			curRev.RepoRoot = res.st.RepoRoot
+			rebuildGitReviewDerivedLists(curRev)
 			m.updateGitCacheFromStatus(target, res.st)
 			m.ensureReviewSelectionAndLoadDiff()
+			m.bumpFromAsync(&m.gitRev)
 		},
 	)
 }
 
 func (m *Module) updateGitCacheFromStatus(folderPath string, st gitops.RepoStatus) {
 	g := m.ensureGitUI()
-	exact, lower := buildGitRelPathMaps(st.Changes)
-	entry := &gitFolderCacheEntry{
-		Status:    st,
-		ExactPath: exact,
-		LowerPath: lower,
-		LoadedAt:  time.Now(),
-	}
+	now := time.Now()
+	entry := newGitFolderCacheEntry(folderPath, st, now)
 	g.statusMu.Lock()
 	if k := normalizeGitFolderKey(folderPath); k != "" {
 		g.StatusCache[k] = entry
@@ -590,6 +1072,7 @@ func (m *Module) selectGitReviewFile(relPath string, staged bool) {
 	rm.SelectedRelPath = relPath
 	rm.SelectedStaged = staged
 	m.loadGitReviewDiffAsync(relPath, staged)
+	m.gitRev.Bump()
 }
 
 func (m *Module) loadGitReviewDiffAsync(relPath string, staged bool) {
@@ -628,8 +1111,8 @@ func (m *Module) loadGitReviewDiffAsync(relPath string, staged bool) {
 		func(ctx context.Context) diffRes {
 			runCtx, cancel := context.WithTimeout(ctx, gitops.DefaultCommandTimeout)
 			defer cancel()
-			o, n, u, err := gitops.FileDiff(runCtx, repoDir, relPath, staged)
-			return diffRes{oldText: o, newText: n, unified: u, err: err}
+			o, n, err := gitops.FileDiffForViewer(runCtx, repoDir, relPath, staged)
+			return diffRes{oldText: o, newText: n, err: err}
 		},
 		func(res diffRes) {
 			cur := m.ensureGitUI()
@@ -638,6 +1121,7 @@ func (m *Module) loadGitReviewDiffAsync(relPath string, staged bool) {
 			if res.err != nil {
 				curRev.DiffErr = res.err.Error()
 				curRev.DiffViewer = nil
+				m.bumpFromAsync(&m.gitRev)
 				return
 			}
 			curRev.DiffErr = ""
@@ -645,6 +1129,7 @@ func (m *Module) loadGitReviewDiffAsync(relPath string, staged bool) {
 			curRev.DiffNewText = res.newText
 			curRev.DiffUnified = res.unified
 			m.applyReviewDiffBuffers(relPath, res.oldText, res.newText)
+			m.bumpFromAsync(&m.gitRev)
 		},
 	)
 }
@@ -654,7 +1139,7 @@ func (m *Module) applyReviewDiffBuffers(relPath, oldText, newText string) {
 	rm := &g.Review
 	oldBuf := editor.NewBuffer(oldText)
 	newBuf := editor.NewBuffer(newText)
-	lang := editor.LanguageForText(filepath.Base(relPath), firstNonEmpty(newText, oldText))
+	lang := resolveEditorLanguage(filepath.Base(relPath), firstNonEmpty(newText, oldText))
 	oldBuf.SetLanguage(lang)
 	newBuf.SetLanguage(lang)
 	ds := &editor.DiffState{
@@ -666,6 +1151,7 @@ func (m *Module) applyReviewDiffBuffers(relPath, oldText, newText string) {
 	}
 	rm.DiffViewer = ds
 	rm.DiffAddLines, rm.DiffDelLines = ds.Stats()
+	rm.DiffStatsReady = !ds.Comparing()
 }
 
 func buildDemoFileDiffTexts(relPath string) (string, string) {
@@ -724,12 +1210,15 @@ func (m *Module) stageGitFilesAsync(relPaths ...string) {
 				}
 			}
 		}
+		rebuildGitReviewDerivedLists(rm)
 		m.updateGitCacheFromStatus(rm.FolderPath, rm.Status)
+		m.gitRev.Bump()
 		return
 	}
 
 	rm.ActionBusy = true
 	rm.ActionErr = ""
+	m.gitRev.Bump()
 	pathsCopy := append([]string(nil), relPaths...)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), gitops.DefaultCommandTimeout)
@@ -740,10 +1229,12 @@ func (m *Module) stageGitFilesAsync(relPaths ...string) {
 			cur.Review.ActionBusy = false
 			if err != nil {
 				cur.Review.ActionErr = err.Error()
+				m.bumpFromAsync(&m.gitRev)
 				m.toast(i18n.T("t_git_review_toast_stage_failed"), err.Error(), "error")
 				return
 			}
 			m.refreshGitReviewAsync(cur.Review.FolderPath)
+			m.bumpFromAsync(&m.gitRev)
 		})
 	}()
 }
@@ -764,12 +1255,15 @@ func (m *Module) unstageGitFilesAsync(relPaths ...string) {
 				rm.Status.Changes[i].Staged = false
 			}
 		}
+		rebuildGitReviewDerivedLists(rm)
 		m.updateGitCacheFromStatus(rm.FolderPath, rm.Status)
+		m.gitRev.Bump()
 		return
 	}
 
 	rm.ActionBusy = true
 	rm.ActionErr = ""
+	m.gitRev.Bump()
 	pathsCopy := append([]string(nil), relPaths...)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), gitops.DefaultCommandTimeout)
@@ -780,10 +1274,12 @@ func (m *Module) unstageGitFilesAsync(relPaths ...string) {
 			cur.Review.ActionBusy = false
 			if err != nil {
 				cur.Review.ActionErr = err.Error()
+				m.bumpFromAsync(&m.gitRev)
 				m.toast(i18n.T("t_git_review_toast_unstage_failed"), err.Error(), "error")
 				return
 			}
 			m.refreshGitReviewAsync(cur.Review.FolderPath)
+			m.bumpFromAsync(&m.gitRev)
 		})
 	}()
 }
@@ -824,6 +1320,7 @@ func (m *Module) revertGitFileAsync(relPath string, isUntracked bool) {
 		}
 		rm.Status.Changes = kept
 		rm.Status.Clean = len(kept) == 0
+		rebuildGitReviewDerivedLists(rm)
 		m.updateGitCacheFromStatus(rm.FolderPath, rm.Status)
 		m.ensureReviewSelectionAndLoadDiff()
 		m.toast(i18n.T("t_git_review_toast_revert_done"), relPath, "info")
@@ -841,11 +1338,13 @@ func (m *Module) revertGitFileAsync(relPath string, isUntracked bool) {
 			cur.Review.ActionBusy = false
 			if err != nil {
 				cur.Review.ActionErr = err.Error()
+				m.bumpFromAsync(&m.gitRev)
 				m.toast(i18n.T("t_git_review_toast_revert_failed"), err.Error(), "error")
 				return
 			}
 			m.toast(i18n.T("t_git_review_toast_revert_done"), relPath, "info")
 			m.refreshGitReviewAsync(cur.Review.FolderPath)
+			m.bumpFromAsync(&m.gitRev)
 		})
 	}()
 }
@@ -859,10 +1358,12 @@ func (m *Module) commitGitChangesAsync() {
 	msg := strings.TrimSpace(rm.CommitMessage)
 	if msg == "" {
 		rm.ActionErr = i18n.T("t_git_review_err_msg_empty")
+		m.gitRev.Bump()
 		return
 	}
 	if rm.Status.StagedCount() == 0 {
 		rm.ActionErr = i18n.T("t_git_review_err_nothing_staged")
+		m.gitRev.Bump()
 		return
 	}
 	repoDir := firstNonEmpty(rm.RepoRoot, rm.FolderPath)
@@ -881,6 +1382,7 @@ func (m *Module) commitGitChangesAsync() {
 		rm.Status.Ahead++
 		rm.CommitMessage = ""
 		rm.ActionErr = ""
+		rebuildGitReviewDerivedLists(rm)
 		m.updateGitCacheFromStatus(rm.FolderPath, rm.Status)
 		m.ensureReviewSelectionAndLoadDiff()
 		m.toast(i18n.T("t_git_review_toast_committed"), msg, "success")
@@ -898,6 +1400,7 @@ func (m *Module) commitGitChangesAsync() {
 			cur.Review.Committing = false
 			if err != nil {
 				cur.Review.ActionErr = err.Error()
+				m.bumpFromAsync(&m.gitRev)
 				m.toast(i18n.T("t_git_review_toast_commit_failed"), err.Error(), "error")
 				return
 			}
@@ -912,6 +1415,7 @@ func (m *Module) commitGitChangesAsync() {
 			if cur.Worktree.Open {
 				m.refreshWorktreeListAsync(cur.Worktree.FolderPath)
 			}
+			m.bumpFromAsync(&m.gitRev)
 		})
 	}()
 }
@@ -927,6 +1431,9 @@ func (m *Module) generateAICommitMessageAsync() {
 
 	changesCopy := append([]gitops.FileChange(nil), rm.Status.Changes...)
 	diffSnippet := strings.TrimSpace(rm.DiffUnified)
+	repoDir := firstNonEmpty(rm.RepoRoot, rm.FolderPath)
+	selectedRel := strings.TrimSpace(rm.SelectedRelPath)
+	selectedStaged := rm.SelectedStaged
 	if len(diffSnippet) > 4096 {
 		diffSnippet = diffSnippet[:4096]
 	}
@@ -963,7 +1470,16 @@ func (m *Module) generateAICommitMessageAsync() {
 			}
 			aiCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
-			generated, err := requestGatewayCommitMessage(aiCtx, gwAddr, gwKey, aiModel, changesCopy, diffSnippet)
+			snippet := diffSnippet
+			if snippet == "" && repoDir != "" && selectedRel != "" {
+				if _, _, u, err := gitops.FileDiff(aiCtx, repoDir, selectedRel, selectedStaged); err == nil {
+					snippet = strings.TrimSpace(u)
+					if len(snippet) > 4096 {
+						snippet = snippet[:4096]
+					}
+				}
+			}
+			generated, err := requestGatewayCommitMessage(aiCtx, gwAddr, gwKey, aiModel, changesCopy, snippet)
 			if err != nil || strings.TrimSpace(generated) == "" {
 				return aiResult{msg: fallback, usedAI: false}
 			}
@@ -980,6 +1496,7 @@ func (m *Module) generateAICommitMessageAsync() {
 					m.toast(i18n.T("t_git_review_toast_ai_fallback"), res.msg, "info")
 				}
 			}
+			m.bumpFromAsync(&m.gitRev)
 		},
 	)
 }
@@ -1225,6 +1742,7 @@ func (m *Module) OpenWorktreeManagerModal(folderPath string) {
 		wm.NewPortOffsetStr = "10"
 	}
 	m.refreshWorktreeListAsync(target)
+	m.bumpOverlayVisibility(&m.gitRev)
 }
 
 func (m *Module) refreshWorktreeListAsync(folderPath string) {
@@ -1302,6 +1820,7 @@ func (m *Module) refreshWorktreeListAsync(folderPath string) {
 			curWT.Loading = false
 			if res.err != nil {
 				curWT.ErrMsg = res.err.Error()
+				m.bumpFromAsync(&m.gitRev)
 				return
 			}
 			curWT.ErrMsg = ""
@@ -1315,6 +1834,7 @@ func (m *Module) refreshWorktreeListAsync(folderPath string) {
 			if curWT.RepoRoot == "" {
 				curWT.RepoRoot = target
 			}
+			m.bumpFromAsync(&m.gitRev)
 		},
 	)
 }
@@ -1380,6 +1900,7 @@ func (m *Module) createWorktreeFromModalAsync(openTerminal bool) {
 			curWT.Busy = false
 			if err != nil {
 				curWT.ErrMsg = err.Error()
+				m.bumpFromAsync(&m.gitRev)
 				m.toast(i18n.T("t_git_wt_toast_create_failed"), err.Error(), "error")
 				return
 			}
@@ -1396,6 +1917,7 @@ func (m *Module) createWorktreeFromModalAsync(openTerminal bool) {
 					Branch:      res.Branch,
 				}, portOffset, res.ExtraEnv)
 			}
+			m.bumpFromAsync(&m.gitRev)
 		})
 	}()
 }
@@ -1459,6 +1981,7 @@ func (m *Module) openWorktreeInTerminal(wt gitops.WorktreeInfo, portOffset int, 
 	m.bindSessionWorktree(sess.ID, repoRoot, wt.Path, wt.WSLUnixPath, wt.Branch, portOffset, assignedPort, isWSL, distro)
 	m.codeWS.ActiveTermID = sess.ID
 	m.ensureGitUI().Worktree.Open = false
+	m.bumpOverlayVisibility(&m.gitRev, &m.termRev, &m.dockRev, &m.canvasRev)
 }
 
 func (m *Module) mergeWorktreeBranchAsync(wt gitops.WorktreeInfo) {
@@ -1499,6 +2022,7 @@ func (m *Module) mergeWorktreeBranchAsync(wt gitops.WorktreeInfo) {
 			curWT.LastMerge = &mrCopy
 			if err != nil {
 				curWT.LastMergeErr = err.Error()
+				m.bumpFromAsync(&m.gitRev)
 				m.toast(i18n.T("t_git_wt_toast_merge_failed"), err.Error(), "error")
 				m.refreshGitStatusAsync(repoDir, true)
 				return
@@ -1507,6 +2031,7 @@ func (m *Module) mergeWorktreeBranchAsync(wt gitops.WorktreeInfo) {
 			m.toast(i18n.T("t_git_wt_toast_merged"), mr.SourceBranch+" -> "+mr.TargetBranch, "success")
 			m.refreshWorktreeListAsync(curWT.FolderPath)
 			m.refreshGitStatusAsync(repoDir, true)
+			m.bumpFromAsync(&m.gitRev)
 		})
 	}()
 }
@@ -1573,6 +2098,7 @@ func (m *Module) removeWorktreeAsync(wt gitops.WorktreeInfo, deleteBranch bool) 
 			curWT.Busy = false
 			if err != nil {
 				curWT.ErrMsg = err.Error()
+				m.bumpFromAsync(&m.gitRev)
 				m.toast(i18n.T("t_git_wt_toast_remove_failed"), err.Error(), "error")
 				return
 			}
@@ -1583,6 +2109,7 @@ func (m *Module) removeWorktreeAsync(wt gitops.WorktreeInfo, deleteBranch bool) 
 			}
 			m.toast(i18n.T("t_git_wt_toast_removed"), wt.Branch, "success")
 			m.refreshWorktreeListAsync(curWT.FolderPath)
+			m.bumpFromAsync(&m.gitRev)
 		})
 	}()
 }

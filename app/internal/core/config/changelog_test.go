@@ -1,6 +1,7 @@
 package appcfg
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -170,5 +171,45 @@ func TestNormalizeActionCodeCoversSFTPAndEnglishFallback(t *testing.T) {
 		if got := NormalizeActionCode(lbl, "rule"); got != "remote_rule_save" {
 			t.Errorf("[%s] NormalizeActionCode(%q, \"rule\") = %q, want remote_rule_save", loc.Tag, lbl, got)
 		}
+	}
+}
+
+func TestBuildCompactDiffLargeFileSmallEditsUsesMyers(t *testing.T) {
+	oldLines := make([]string, 600)
+	newLines := make([]string, 600)
+	for i := 0; i < 600; i++ {
+		line := fmt.Sprintf("key_%03d = \"value_%03d\"", i, i)
+		oldLines[i] = line
+		newLines[i] = line
+	}
+	// 首尾各改 1 行：旧版 O(M*N) DP 会因 600*600 > 160000 退化为 +600 -600；Myers 必须精确算出 +2 -2
+	newLines[2] = `key_002 = "updated_top"`
+	newLines[597] = `key_597 = "updated_bottom"`
+
+	diffText, add, del := BuildCompactDiff(strings.Join(oldLines, "\n"), strings.Join(newLines, "\n"), 60)
+	if add != 2 || del != 2 {
+		t.Fatalf("expected exact +2 -2 diff on 600-line file, got +%d -%d\n%s", add, del, diffText)
+	}
+	if !strings.Contains(diffText, `+ key_002 = "updated_top"`) || !strings.Contains(diffText, `+ key_597 = "updated_bottom"`) {
+		t.Fatalf("expected both top and bottom edits in compact diff:\n%s", diffText)
+	}
+	if strings.Contains(diffText, "其余差异已省略") {
+		t.Fatalf("unexpected truncation for 2-line diff:\n%s", diffText)
+	}
+}
+
+func TestBuildFullDiffIncludesEveryChangedLine(t *testing.T) {
+	before := strings.Repeat("old\n", 60001)
+	after := strings.Repeat("new\n", 60001)
+	text, added, removed := BuildFullDiff(before, after)
+	if added != 60001 || removed != 60001 || strings.Count(text, "- old") != removed || strings.Count(text, "+ new") != added {
+		t.Fatalf("full diff lost lines: +%d -%d, output lines %d", added, removed, strings.Count(text, "\n")+1)
+	}
+	if strings.Contains(text, "其余差异已省略") {
+		t.Fatal("full diff must not truncate changed lines")
+	}
+	preview, previewAdded, previewRemoved := BuildCompactDiff(before, after, 10)
+	if previewAdded != added || previewRemoved != removed || !strings.Contains(preview, "其余差异已省略") {
+		t.Fatal("compact preview must retain its explicit output limit and complete totals")
 	}
 }

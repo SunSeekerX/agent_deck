@@ -24,6 +24,7 @@ import (
 	"agent_deck/internal/drivers/ssh"
 	termemu "agent_deck/internal/drivers/terminal/emu"
 	"agent_deck/internal/kit/i18n"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )
@@ -1211,6 +1212,7 @@ func (a *Module) submitSSHAICopilotPrompt() {
 			cur.Cancel = nil
 			if err != nil {
 				cur.ErrMsg = err.Error()
+				a.bumpModal()
 				return
 			}
 			cur.AnswerMarkdown = answer
@@ -1219,6 +1221,7 @@ func (a *Module) submitSSHAICopilotPrompt() {
 			cur.IsDangerous = isDangerous
 			cur.UsedModel = model
 			cur.ErrMsg = ""
+			a.bumpModal()
 		})
 	}()
 }
@@ -1369,225 +1372,336 @@ func splitAIMarkdownBlocks(md string) []aiMarkdownBlock {
 }
 
 // renderSSHAICopilotModal 渲染 AI 终端运维副驾模态弹窗（报错诊断 / 生成命令 / 高危警示 / 安全填入）
-func (a *Module) renderSSHAICopilotModal(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHAICopilotModal(p uikit.Palette) {
 	if a == nil || a.sshWS == nil {
 		return
 	}
 	m := &a.sshWS.aiCopilotModal
-	panelW := a.sshModalWidth(c, 640, 684)
+	panelW := a.sshModalWidth(640, 684)
 	title := i18n.T("t_ssh_ai_modal_title")
 
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("ssh-ai-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(36).Children(func() {
-			if !m.Open {
-				return
-			}
-			back := ui.Box(c.Key("sshai-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(backdropMotion)
-			if back.Clicked() {
-				a.closeSSHAICopilotModal()
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				panel := ui.Column(c.Key("sshai-panel")).Width(panelW).MaxHeight(640).Radius(13).Background(p.Drawer).
-					Border(1, p.BorderStrong).Shadow(0, 14, 38, 0, p.ShadowDrawer).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(modalMotion)
+	if !m.Open {
+		return
+	}
+	ui.Overlay(func() {
+		back := ui.Box().Key("sshai-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			a.closeSSHAICopilotModal()
+		}))
+		ui.Column().Key("sshai-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+
+			panel := ui.Column().Key("sshai-panel").Selectable().Style(style.Width(panelW), style.MaxHeight(640), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), style.Overflow(style.Clip)).
+				Modal().Role(ui.RoleDialog).Label(title)
 				panel.Children(func() {
 					// 顶部标题与模型/离线徽标
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconSparkle).Size(16, 16).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-						if strings.TrimSpace(m.UsedModel) != "" {
-							ui.Box(c).Padding(2, 8).Radius(99).Background(p.AccentSoft).Direction(ui.LeftToRight).Shrink(0).Children(func() {
-								ui.Text(c, m.UsedModel).FontSize(p.FS(10.5)).FontWeight(p.MonoFW(600)).Font(p.Mono()).TextColor(p.Accent).SingleLine()
-							})
-						} else if !m.Loading {
-							uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.T("t_ssh_ai_offline_badge"))
-						}
-						if uikit.RenderIconButton(c, p, "sshai-close-x", uikit.IconClose, i18n.T("t_ssh_action_close"), false) {
+					ui.Row().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
+
+						ui.Icon(uikit.IconSparkle).Style(uikit.SizeAttr(16, 16), style.TextColor(p.Accent), style.NoShrink(true))
+
+						ui.Text(title).Style(style.FontSize(p.FS(14)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+
+						ui.DynamicOn(func() struct {
+							model   string
+							loading bool
+						} {
+							a.modalRev.Track()
+							return struct {
+								model   string
+								loading bool
+							}{model: strings.TrimSpace(m.UsedModel), loading: m.Loading}
+						}, func(k struct {
+							model   string
+							loading bool
+						}) {
+							if k.model != "" {
+								ui.Box().Style(style.Padding(2, 8), style.Radius(99), style.Background(p.AccentSoft), style.NoShrink(true)).Direction(ui.LeftToRight).Children(func() {
+									ui.Text(k.model).Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.MonoFW(600))), style.Font(p.Mono()), style.TextColor(p.Accent), style.SingleLine(true))
+								})
+							} else if !k.loading {
+								uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_ssh_ai_offline_badge"))
+							}
+						})
+						uikit.RenderIconButton(p, "sshai-close-x", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
 							a.closeSSHAICopilotModal()
-						}
+							a.bumpModal()
+						})
+
 					})
 
 					// 顶部模式切页 + 当前主机 / OS / CWD 徽标
-					ui.Row(c).Padding(0, 16, 10, 16).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-						if uikit.RenderToggleChip(c, p, "sshai-mode-diag", i18n.T("t_ssh_ai_mode_diagnose"), m.Mode != "generate") {
-							m.Mode = "diagnose"
-							m.ErrMsg = ""
-						}
-						if uikit.RenderToggleChip(c, p, "sshai-mode-gen", i18n.T("t_ssh_ai_mode_generate"), m.Mode == "generate") {
-							m.Mode = "generate"
-							m.ErrMsg = ""
-						}
-						ui.Spacer(c)
+					ui.Row().Style(style.Padding(0, 16, 10, 16), style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
+						renderSSHToggleChipReactive(p, "sshai-mode-diag",
+							func() string { return i18n.T("t_ssh_ai_mode_diagnose") },
+							func() bool { a.modalRev.Track(); return m.Mode != "generate" },
+							func() {
+								m.Mode = "diagnose"
+								m.ErrMsg = ""
+								a.bumpModal()
+							})
+						renderSSHToggleChipReactive(p, "sshai-mode-gen",
+							func() string { return i18n.T("t_ssh_ai_mode_generate") },
+							func() bool { a.modalRev.Track(); return m.Mode == "generate" },
+							func() {
+								m.Mode = "generate"
+								m.ErrMsg = ""
+								a.bumpModal()
+							})
+
+						ui.Spacer()
+
 						if strings.TrimSpace(m.HostName) != "" {
-							ui.Box(c).Padding(2, 7).Radius(6).Background(p.SurfaceSub).Border(1, p.Border).Direction(ui.LeftToRight).Shrink(0).Children(func() {
-								ui.Text(c, m.HostName).FontSize(p.FS(10.5)).FontWeight(p.MonoFW(600)).Font(p.Mono()).TextColor(p.Text).SingleLine()
+
+							ui.Box().Style(style.Padding(2, 7), style.Radius(6), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border), style.NoShrink(true)).Direction(ui.LeftToRight).Children(func() {
+
+								ui.Text(m.HostName).Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.MonoFW(600))), style.Font(p.Mono()), style.TextColor(p.Text), style.SingleLine(true))
 							})
 						}
+
 						if strings.TrimSpace(m.OSFamily) != "" {
-							ui.Box(c).Padding(2, 7).Radius(6).Background(p.SurfaceSub).Border(1, p.Border).Direction(ui.LeftToRight).Shrink(0).Children(func() {
-								ui.Text(c, m.OSFamily).FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextSecondary).SingleLine()
+
+							ui.Box().Style(style.Padding(2, 7), style.Radius(6), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border), style.NoShrink(true)).Direction(ui.LeftToRight).Children(func() {
+
+								ui.Text(m.OSFamily).Style(style.FontSize(p.FS(10)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextSecondary), style.SingleLine(true))
 							})
 						}
+
 						if strings.TrimSpace(m.CWD) != "" {
-							ui.Box(c).Padding(2, 7).Radius(6).Background(p.SurfaceSub).Border(1, p.Border).Direction(ui.LeftToRight).Shrink(0).Children(func() {
-								ui.Text(c, uikit.TruncateText(m.CWD, 34)).FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextMuted).SingleLine()
+
+							ui.Box().Style(style.Padding(2, 7), style.Radius(6), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border), style.NoShrink(true)).Direction(ui.LeftToRight).Children(func() {
+
+								ui.Text(uikit.TruncateText(m.CWD, 34)).Style(style.FontSize(p.FS(10)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.SingleLine(true))
 							})
 						}
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
 
-					// 中间滚动内容区：错误提示 / 上下文摘要 / 需求输入 / AI 回答 / 命令预览卡片
-					ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-						ui.Column(c).FillWidth().Padding(14, 16).Gap(10).Children(func() {
-							if m.ErrMsg != "" {
-								bannerBg, bannerFg := p.DangerSoft, p.Danger
-								if m.ErrMsg == i18n.T("t_ssh_ai_offline_notice") {
-									bannerBg, bannerFg = p.WarningSoft, p.Warning
+					ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
+
+					// 中间滚动内容区：错误提示 / 上下文摘要 / 需求输入（常驻不失焦）/ AI 回答 / 命令预览卡片
+					ui.ScrollView().Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+						ui.Column().Style(style.Width(style.Fill), style.Padding(14, 16), style.Gap(10)).Children(func() {
+							ui.Show(func() bool {
+								a.modalRev.Track()
+								return m.ErrMsg != ""
+							}, func() {
+								isOffline := func() bool {
+									a.modalRev.Track()
+									return m.ErrMsg == i18n.T("t_ssh_ai_offline_notice")
 								}
-								ui.Row(c).FillWidth().Padding(8, 10).Gap(6).Radius(8).Background(bannerBg).AlignItems(ui.Center).Children(func() {
-									ui.Icon(c, uikit.IconAlert).Size(13, 13).TextColor(bannerFg).Shrink(0)
-									ui.Text(c, m.ErrMsg).FontSize(p.FS(11.5)).TextColor(bannerFg).Grow(1)
+								ui.Row().Style(style.Width(style.Fill), style.Padding(8, 10), style.Gap(6), style.Radius(8), style.Background(func() style.Color {
+									if isOffline() {
+										return p.WarningSoft
+									}
+									return p.DangerSoft
+								}), style.Align(style.Center)).Children(func() {
+									fgFn := func() style.Color {
+										if isOffline() {
+											return p.Warning
+										}
+										return p.Danger
+									}
+									ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(13, 13), style.TextColor(fgFn), style.NoShrink(true))
+									ui.Text(func() string {
+										a.modalRev.Track()
+										return m.ErrMsg
+									}).Style(style.FontSize(p.FS(11.5)), style.TextColor(fgFn), style.Grow(1))
 								})
-							}
+							})
 
 							if strings.TrimSpace(m.ContextSnippet) != "" {
 								lineCnt := strings.Count(m.ContextSnippet, "\n") + 1
-								uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_ai_context_label"), i18n.Tf("t_ssh_ai_context_lines", i18n.Args{"count": lineCnt}))
-								ui.Scroll(c).FillWidth().MaxHeight(104).Radius(8).Background(p.CodeBg).Border(1, p.Border).Children(func() {
-									ui.Box(c).FillWidth().Padding(8, 10).Direction(ui.LeftToRight).Selectable().Children(func() {
-										ui.Text(c, m.ContextSnippet).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextSecondary)
+								uikit.RenderFieldLabel(p, i18n.T("t_ssh_ai_context_label"), i18n.Tf("t_ssh_ai_context_lines", i18n.Args{"count": lineCnt}))
+
+								ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(104), style.Radius(8), style.Background(p.CodeBg), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+									ui.Box().Style(style.Width(style.Fill), style.Padding(8, 10)).Direction(ui.LeftToRight).Selectable().Children(func() {
+										ui.Text(m.ContextSnippet).Style(style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextSecondary))
 									})
 								})
 							}
 
-							// 需求输入框
-							promptLabel := i18n.T("t_ssh_ai_prompt_diagnose_label")
-							promptPlaceholder := i18n.T("t_ssh_ai_prompt_diagnose_placeholder")
-							if m.Mode == "generate" {
-								promptLabel = i18n.T("t_ssh_ai_prompt_generate_label")
-								promptPlaceholder = i18n.T("t_ssh_ai_prompt_generate_placeholder")
+							// 需求输入框（稳定挂载，切换模式或流式输出不丢焦）
+							promptLabelFn := func() string {
+								a.modalRev.Track()
+								if m.Mode == "generate" {
+									return i18n.T("t_ssh_ai_prompt_generate_label")
+								}
+								return i18n.T("t_ssh_ai_prompt_diagnose_label")
 							}
-							uikit.RenderFieldLabel(c, p, promptLabel, "")
-							inpBox := ui.Row(c).FillWidth().MinHeight(34).Padding(4, 10).AlignItems(ui.Center)
+							ui.Text(promptLabelFn).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
+							inpBox := ui.Row().Style(style.Width(style.Fill), style.MinHeight(34), style.Padding(4, 10), style.Align(style.Center))
 							uikit.StyleInputBox(inpBox, p, false)
 							inpBox.Children(func() {
-								inp := ui.TextInputBase(c.Key("sshai-prompt-inp"), &m.PromptInput).Grow(1).MinWidth(0).
-									FontSize(p.FS(12.5)).TextColor(p.Text).Placeholder(promptPlaceholder).Label(promptLabel)
-								if inp.Shortcut(0, ui.KeyEnter) && !m.Loading {
-									a.submitSSHAICopilotPrompt()
+								promptPlaceholder := i18n.T("t_ssh_ai_prompt_diagnose_placeholder")
+								if m.Mode == "generate" {
+									promptPlaceholder = i18n.T("t_ssh_ai_prompt_generate_placeholder")
 								}
-								if inp.Shortcut(0, ui.KeyEscape) {
-									a.closeSSHAICopilotModal()
-								}
+								inp := ui.TextInputBase(uikit.BindString(&m.PromptInput)).
+									Placeholder(promptPlaceholder).
+									OnSubmit(uikit.Action(func() {
+										if !m.Loading {
+											a.submitSSHAICopilotPrompt()
+											a.bumpModal()
+										}
+									})).
+									OnTextKey(func(k ui.TextKey) bool {
+										if k.Key == ui.KeyEscape {
+											uikit.Action(func() {
+												a.closeSSHAICopilotModal()
+												a.bumpModal()
+											})()
+											return true
+										}
+										return false
+									})
+								inp.Key("sshai-prompt-inp").Style(style.Grow(1), style.MinWidth(0), style.FontSize(p.FS(12.5)), style.TextColor(p.Text)).Label(promptLabelFn)
 							})
 
-							if m.Loading {
-								ui.Row(c).FillWidth().Padding(10, 12).Gap(8).Radius(8).Background(p.AccentSoft).AlignItems(ui.Center).Children(func() {
-									ui.Icon(c, uikit.IconSparkle).Size(14, 14).TextColor(p.Accent).Shrink(0)
-									ui.Text(c, i18n.T("t_ssh_ai_loading")).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Accent).Grow(1)
-									if uikit.RenderPillButton(c, p, "sshai-stop", uikit.IconStop, i18n.T("t_ssh_action_cancel"), false) {
-										if m.Cancel != nil {
-											m.Cancel()
-											m.Cancel = nil
-										}
-										m.Loading = false
-									}
-								})
-							}
-
-							// AI 回答展示区
-							if strings.TrimSpace(m.AnswerMarkdown) != "" {
-								uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_ai_answer_label"), "")
-								ui.Column(c).FillWidth().Padding(10, 12).Gap(8).Radius(9).Background(p.Card).Border(1, p.Border).Selectable().Children(func() {
-									blocks := splitAIMarkdownBlocks(m.AnswerMarkdown)
-									for idx, blk := range blocks {
-										blkCopy := blk
-										if blkCopy.isCode {
-											ui.Box(c.Key(fmt.Sprintf("sshai-blk-%d", idx))).FillWidth().Padding(8, 10).Radius(7).
-												Background(p.CodeBg).Border(1, p.Border).Direction(ui.LeftToRight).Children(func() {
-												ui.Text(c, blkCopy.text).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text)
-											})
-										} else {
-											ui.Text(c, blkCopy.text).FontSize(p.FS(12)).TextColor(p.Text)
-										}
-									}
-								})
-							}
-
-							// 生成命令预览卡片（强制高危检测与不自动回车提示）
-							if strings.TrimSpace(m.GeneratedCommand) != "" {
-								cardBorder := p.AccentBorder
-								cmdFg := p.Accent
-								if m.IsDangerous {
-									cardBorder = p.Danger
-									cmdFg = p.Danger
-								}
-								ui.Column(c.Key("sshai-cmd-card")).FillWidth().Padding(10, 12).Gap(8).Radius(9).
-									Background(p.Card).Border(1.5, cardBorder).Children(func() {
-									ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-										ui.Icon(c, uikit.IconTerminal).Size(13.5, 13.5).TextColor(cmdFg).Shrink(0)
-										ui.Text(c, i18n.T("t_ssh_ai_cmd_preview_title")).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-										uikit.RenderBadge(c, p, p.SurfaceSub, p.TextSecondary, i18n.T("t_ssh_ai_preview_no_enter_badge"))
-										if a.renderSSHTinyBtn(c, p, "sshai-cp-cmd", uikit.IconCopy, i18n.T("t_ssh_ai_copy_cmd_btn"), false) {
-											a.copyTextToClipboard(i18n.T("t_ssh_ai_cmd_preview_title"), sanitizeSingleLineShellCommand(m.GeneratedCommand))
-										}
-									})
-									if m.IsDangerous {
-										ui.Column(c).FillWidth().Padding(8, 10).Gap(4).Radius(7).Background(p.DangerSoft).Border(1, p.Danger.Alpha(0.45)).Children(func() {
-											ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-												ui.Icon(c, uikit.IconAlert).Size(14, 14).TextColor(p.Danger).Shrink(0)
-												ui.Text(c, i18n.T("t_ssh_ai_danger_warning")).FontSize(p.FS(11.5)).FontWeight(p.FW(700)).TextColor(p.Danger).Grow(1)
-											})
-											rulePattern := firstNonEmpty(m.DangerMatch.Pattern, m.DangerMatch.RuleID)
-											if rulePattern != "" {
-												ui.Text(c, i18n.Tf("t_ssh_danger_modal_rule", i18n.Args{"pattern": rulePattern})).
-													FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.Danger)
+							ui.DynamicOn(func() uint64 {
+								a.modalRev.Track()
+								h := newSSHHash64()
+								h.writeBool(m.Loading)
+								h.writeString(m.AnswerMarkdown)
+								h.writeString(m.GeneratedCommand)
+								h.writeBool(m.IsDangerous)
+								h.writeString(m.DangerMatch.Pattern)
+								h.writeString(m.DangerMatch.RuleID)
+								return h.sum()
+							}, func(_ uint64) {
+								if m.Loading {
+									ui.Row().Style(style.Width(style.Fill), style.Padding(10, 12), style.Gap(8), style.Radius(8), style.Background(p.AccentSoft), style.Align(style.Center)).Children(func() {
+										ui.Icon(uikit.IconSparkle).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Accent), style.NoShrink(true))
+										ui.Text(i18n.T("t_ssh_ai_loading")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Accent), style.Grow(1))
+										uikit.RenderPillButton(p, "sshai-stop", uikit.IconStop, i18n.T("t_ssh_action_cancel"), false, func() {
+											if m.Cancel != nil {
+												m.Cancel()
+												m.Cancel = nil
 											}
+											m.Loading = false
+											a.bumpModal()
 										})
-									}
-									ui.Box(c).FillWidth().Padding(9, 11).Radius(7).Background(p.CodeBg).Border(1, p.Border).Direction(ui.LeftToRight).Selectable().Children(func() {
-										ui.Text(c, m.GeneratedCommand).FontSize(p.FS(12)).FontWeight(p.MonoFW(700)).Font(p.Mono()).TextColor(cmdFg)
 									})
-								})
-							}
+								}
+
+								// AI 回答展示区
+								if strings.TrimSpace(m.AnswerMarkdown) != "" {
+									uikit.RenderFieldLabel(p, i18n.T("t_ssh_ai_answer_label"), "")
+									ui.Column().Style(style.Width(style.Fill), style.Padding(10, 12), style.Gap(8), style.Radius(9), style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Border)).Selectable().Children(func() {
+										blocks := splitAIMarkdownBlocks(m.AnswerMarkdown)
+										for idx, blk := range blocks {
+											blkCopy := blk
+											if blkCopy.isCode {
+												ui.Box().Key(fmt.Sprintf("sshai-blk-%d", idx)).Style(style.Width(style.Fill), style.Padding(8, 10), style.Radius(7), style.Background(p.CodeBg), style.BorderWidth(1), style.BorderColor(p.Border)).Direction(ui.LeftToRight).Children(func() {
+													ui.Text(blkCopy.text).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.Text))
+												})
+											} else {
+												ui.Text(blkCopy.text).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text))
+											}
+										}
+									})
+								}
+
+								// 生成命令预览卡片（强制高危检测与不自动回车提示）
+								if strings.TrimSpace(m.GeneratedCommand) != "" {
+									cardBorder := p.AccentBorder
+									cmdFg := p.Accent
+									if m.IsDangerous {
+										cardBorder = p.Danger
+										cmdFg = p.Danger
+									}
+
+									ui.Column().Key("sshai-cmd-card").Style(style.Width(style.Fill), style.Padding(10, 12), style.Gap(8), style.Radius(9), style.Background(p.Card), style.BorderWidth(1.5), style.BorderColor(cardBorder)).Children(func() {
+										ui.Row().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+											ui.Icon(uikit.IconTerminal).Style(uikit.SizeAttr(13.5, 13.5), style.TextColor(cmdFg), style.NoShrink(true))
+											ui.Text(i18n.T("t_ssh_ai_cmd_preview_title")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
+											uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.T("t_ssh_ai_preview_no_enter_badge"))
+											a.renderSSHTinyBtn(p, "sshai-cp-cmd", uikit.IconCopy, i18n.T("t_ssh_ai_copy_cmd_btn"), false, func() {
+												a.copyTextToClipboard(i18n.T("t_ssh_ai_cmd_preview_title"), sanitizeSingleLineShellCommand(m.GeneratedCommand))
+											})
+										})
+										if m.IsDangerous {
+											ui.Column().Style(style.Width(style.Fill), style.Padding(8, 10), style.Gap(4), style.Radius(7), style.Background(p.DangerSoft), style.BorderWidth(1), style.BorderColor(p.Danger.Alpha(0.45))).Children(func() {
+												ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+													ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Danger), style.NoShrink(true))
+													ui.Text(i18n.T("t_ssh_ai_danger_warning")).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Danger), style.Grow(1))
+												})
+												rulePattern := firstNonEmpty(m.DangerMatch.Pattern, m.DangerMatch.RuleID)
+												if rulePattern != "" {
+													ui.Text(i18n.Tf("t_ssh_danger_modal_rule", i18n.Args{"pattern": rulePattern})).
+														Style(style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.Danger)).Direction(ui.LeftToRight)
+												}
+											})
+										}
+
+										ui.Box().Style(style.Width(style.Fill), style.Padding(9, 11), style.Radius(7), style.Background(p.CodeBg), style.BorderWidth(1), style.BorderColor(p.Border)).Direction(ui.LeftToRight).Selectable().Children(func() {
+											ui.Text(m.GeneratedCommand).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.MonoFW(700))), style.Font(p.Mono()), style.TextColor(cmdFg))
+										})
+									})
+								}
+							})
 						})
 					})
 
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
+					ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
 					// 底部操作按钮区（所有操作按钮均带清晰简短文字标签）
-					ui.Row(c).Padding(10, 16).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-						if uikit.RenderPillButton(c, p, "sshai-copy-bundle", uikit.IconCopy, i18n.T("t_ssh_ai_copy_bundle_btn"), false) {
+					ui.Row().Style(style.Padding(10, 16), style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+						uikit.RenderPillButton(p, "sshai-copy-bundle", uikit.IconCopy, i18n.T("t_ssh_ai_copy_bundle_btn"), false, func() {
 							bundle := BuildAIDiagnosticBundle(m.HostName, m.OSFamily, m.CWD, m.ContextSnippet)
 							a.copyTextToClipboard(i18n.T("t_ssh_ai_copy_bundle_label"), bundle)
-						}
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "sshai-close-btn", nil, i18n.T("t_ssh_action_close"), false) {
+						})
+
+						ui.Spacer()
+						uikit.RenderPillButton(p, "sshai-close-btn", nil, i18n.T("t_ssh_action_close"), false, func() {
 							a.closeSSHAICopilotModal()
-						}
-						if strings.TrimSpace(m.GeneratedCommand) != "" {
-							if m.IsDangerous {
-								if uikit.RenderDangerAction(c, p, "sshai-insert-danger", uikit.IconTerminal, i18n.T("t_ssh_ai_insert_btn")) {
-									a.insertAIGeneratedCommandToTerminal()
-								}
-							} else {
-								if uikit.RenderPillButton(c, p, "sshai-insert-safe", uikit.IconTerminal, i18n.T("t_ssh_ai_insert_btn"), true) {
-									a.insertAIGeneratedCommandToTerminal()
-								}
+							a.bumpModal()
+						})
+
+						ui.DynamicOn(func() [2]bool {
+							a.modalRev.Track()
+							return [2]bool{strings.TrimSpace(m.GeneratedCommand) != "", m.IsDangerous}
+						}, func(k [2]bool) {
+							if !k[0] {
+								return
 							}
+							if k[1] {
+								uikit.RenderDangerAction(p, "sshai-insert-danger", uikit.IconTerminal, i18n.T("t_ssh_ai_insert_btn"), func() {
+									a.insertAIGeneratedCommandToTerminal()
+									a.bumpModal()
+								})
+							} else {
+								uikit.RenderPillButton(p, "sshai-insert-safe", uikit.IconTerminal, i18n.T("t_ssh_ai_insert_btn"), true, func() {
+									a.insertAIGeneratedCommandToTerminal()
+									a.bumpModal()
+								})
+							}
+						})
+						runLabelFn := func() string {
+							a.modalRev.Track()
+							if m.Loading {
+								return i18n.T("t_ssh_ai_loading_btn")
+							}
+							if m.Mode == "generate" {
+								return i18n.T("t_ssh_ai_run_generate_btn")
+							}
+							return i18n.T("t_ssh_ai_run_diagnose_btn")
 						}
-						runLabel := i18n.T("t_ssh_ai_run_diagnose_btn")
-						if m.Mode == "generate" {
-							runLabel = i18n.T("t_ssh_ai_run_generate_btn")
-						}
-						if m.Loading {
-							runLabel = i18n.T("t_ssh_ai_loading_btn")
-						}
-						if uikit.RenderPrimaryAction(c, p, "sshai-submit", uikit.IconSparkle, runLabel) && !m.Loading {
-							a.submitSSHAICopilotPrompt()
-						}
+						subBtn := ui.ButtonBase().Key("pa-sshai-submit").Style(
+							style.MinHeight(29), style.Padding(5, 13), style.Radius(p.ControlRadius),
+							style.Align(style.Center), style.Justify(style.Center), style.Gap(5),
+							style.Cursor(style.CursorPointer), style.NoShrink(true),
+							style.Background(p.Accent), uikit.ControlMotion,
+							style.Hover(style.Background(p.AccentHover)),
+						).Label(runLabelFn)
+						subBtn.Children(func() {
+							ui.Icon(uikit.IconSparkle).Style(style.Width(13), style.Height(13), style.TextColor(p.AccentText), style.NoShrink(true))
+							ui.Text(runLabelFn).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.AccentText), style.SingleLine(true))
+						})
+						subBtn.OnClick(uikit.Action(func() {
+							if !m.Loading {
+								a.submitSSHAICopilotPrompt()
+								a.bumpModal()
+							}
+						}))
 					})
 				})
 			})
-		})
 	})
 }

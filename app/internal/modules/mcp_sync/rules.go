@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"agent_deck/internal/core/config"
 	"agent_deck/internal/core/env"
@@ -16,39 +17,89 @@ import (
 // RuleFile 表示某个运行环境中特定 Agent 的全局提示词或规则文件
 type RuleFile = model.RuleFile
 
-// DiscoverRuleFiles 扫描全部环境下各主流 Agent 的全局提示词与规则文件
+const discoverRulesMaxWorkers = 6
+
+// DiscoverRuleFiles 扫描全部环境下各主流 Agent 的全局提示词与规则文件（按目标路径受限并发扫描并保持稳定输出顺序）
 func DiscoverRuleFiles(envs []envscan.Environment) []RuleFile {
-	out := make([]RuleFile, 0, len(envs)*8)
+	if len(envs) == 0 {
+		return make([]RuleFile, 0)
+	}
+	tasks := make([]func() []RuleFile, 0, len(envs)*7)
+	claudeTitle := i18n.T("t_err_sync_rule_claude")
+	codexTitle := i18n.T("t_err_sync_rule_codex")
+	geminiTitle := i18n.T("t_err_sync_rule_gemini")
+	opencodeTitle := i18n.T("t_err_sync_rule_opencode")
+	cursorTitle := i18n.T("t_err_sync_rule_cursor")
+
 	for _, env := range envs {
-		out = append(out, discoverEnvRuleFiles(env)...)
+		envCopy := env
+		envLabel := envDisplayLabel(envCopy)
+		addSingle := func(agentID, suffix, title, path string) {
+			if strings.TrimSpace(path) == "" {
+				return
+			}
+			tasks = append(tasks, func() []RuleFile {
+				return []RuleFile{buildRuleFile(envCopy, envLabel, agentID, suffix, title, path)}
+			})
+		}
+
+		addSingle("claude", "claude_md", claudeTitle, envCopy.JoinHome(".claude", "CLAUDE.md"))
+		addSingle("codex", "agents_md", codexTitle, envCopy.JoinHome(".codex", "AGENTS.md"))
+		addSingle("gemini", "gemini_md", geminiTitle, envCopy.JoinHome(".gemini", "GEMINI.md"))
+		addSingle("opencode", "agents_md", opencodeTitle, envCopy.JoinXDGConfig("opencode", "AGENTS.md"))
+		addSingle("cursor", "rules_md", cursorTitle, envCopy.JoinHome(".cursor", "rules.md"))
+
+		// Kiro 扫描 ~/.kiro/steering/*.md，目录为空或不存在时回退默认 global.md
+		tasks = append(tasks, func() []RuleFile {
+			return discoverKiroRuleFiles(envCopy, envLabel)
+		})
+		// Antigravity 同时识别 ~/.gemini/antigravity/RULES.md 与 ~/.gemini/config/rules/AGENTS.md
+		tasks = append(tasks, func() []RuleFile {
+			return discoverAntigravityRuleFiles(envCopy, envLabel)
+		})
+	}
+
+	if len(tasks) == 0 {
+		return make([]RuleFile, 0)
+	}
+	results := make([][]RuleFile, len(tasks))
+	workers := len(tasks)
+	if workers > discoverRulesMaxWorkers {
+		workers = discoverRulesMaxWorkers
+	}
+	if workers <= 1 {
+		for i, fn := range tasks {
+			results[i] = fn()
+		}
+	} else {
+		jobs := make(chan int, len(tasks))
+		for i := range tasks {
+			jobs <- i
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					results[idx] = tasks[idx]()
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	total := 0
+	for _, chunk := range results {
+		total += len(chunk)
+	}
+	out := make([]RuleFile, 0, total)
+	for _, chunk := range results {
+		out = append(out, chunk...)
 	}
 	return out
-}
-
-func discoverEnvRuleFiles(env envscan.Environment) []RuleFile {
-	var files []RuleFile
-	envLabel := envDisplayLabel(env)
-
-	addSingle := func(agentID, suffix, title, path string) {
-		if strings.TrimSpace(path) == "" {
-			return
-		}
-		files = append(files, buildRuleFile(env, envLabel, agentID, suffix, title, path))
-	}
-
-	addSingle("claude", "claude_md", i18n.T("t_err_sync_rule_claude"), env.JoinHome(".claude", "CLAUDE.md"))
-	addSingle("codex", "agents_md", i18n.T("t_err_sync_rule_codex"), env.JoinHome(".codex", "AGENTS.md"))
-	addSingle("gemini", "gemini_md", i18n.T("t_err_sync_rule_gemini"), env.JoinHome(".gemini", "GEMINI.md"))
-	addSingle("opencode", "agents_md", i18n.T("t_err_sync_rule_opencode"), env.JoinXDGConfig("opencode", "AGENTS.md"))
-	addSingle("cursor", "rules_md", i18n.T("t_err_sync_rule_cursor"), env.JoinHome(".cursor", "rules.md"))
-
-	// Kiro 扫描 ~/.kiro/steering/*.md，目录为空或不存在时回退默认 global.md
-	files = append(files, discoverKiroRuleFiles(env, envLabel)...)
-
-	// Antigravity 同时识别 ~/.gemini/antigravity/RULES.md 与 ~/.gemini/config/rules/AGENTS.md
-	files = append(files, discoverAntigravityRuleFiles(env, envLabel)...)
-
-	return files
 }
 
 func discoverKiroRuleFiles(env envscan.Environment, envLabel string) []RuleFile {

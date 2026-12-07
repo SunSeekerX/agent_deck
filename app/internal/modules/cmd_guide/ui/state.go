@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -13,10 +14,11 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/drivers/agents"
 	shellcmd "agent_deck/internal/drivers/terminal/command"
+	termkit "agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/kit/fuzzy"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
 	"agent_deck/internal/modules/cmd_guide"
-	"github.com/egoist/mygo/ui"
 )
 
 const (
@@ -24,7 +26,65 @@ const (
 	cmdGuideTabReference = 1
 	cmdGuideTabPlaybooks = 2
 	cmdGuideTabSnippets  = 3
+
+	projectSnippetsCacheTTL = 5 * time.Second
 )
+
+type cachedProjectSnippets struct {
+	items     []termkit.ProjectSnippet
+	fetchedAt time.Time
+}
+
+type installedAgentsMemoKey struct {
+	hasPort      bool
+	agentsRev    uint64
+	activeEnv    string
+	catalogCount int
+}
+
+type installedAgentsSnapshot struct {
+	installed map[string]bool
+	ordered   []cmdguide.AgentGuide
+}
+
+type matrixFilterKey struct {
+	hotOnly bool
+	cat     string
+	query   string
+	locale  string
+}
+
+type commandsFilterKey struct {
+	agentID string
+	hotOnly bool
+	kind    string
+	cat     string
+	query   string
+	locale  string
+}
+
+type playbooksFilterKey struct {
+	query  string
+	locale string
+}
+
+type snippetsFilterKey struct {
+	rev   uint64
+	count int
+	group string
+	query string
+}
+
+type snippetGroupsKey struct {
+	rev   uint64
+	count int
+}
+
+type projectSnippetsFilterKey struct {
+	rev   uint64
+	cwd   string
+	query string
+}
 
 type cmdGuideUIState struct {
 	Initialized bool
@@ -41,12 +101,34 @@ type cmdGuideUIState struct {
 	SnippetGroupFilter string
 
 	// 右侧伴随速查抽屉状态（终端 / 工作台随时唤起 Ctrl+Shift+/）
-	DrawerOpen        bool
-	DrawerTab         int // 0=当前Agent命令 1=跨Agent对照 2=我的模板
-	DrawerAgentID     string
-	DrawerHotOnly     bool
-	DrawerSearch      string
-	DrawerSearchInput ui.Handle
+	DrawerOpen    bool
+	DrawerTab     int // 0=当前Agent命令 1=跨Agent对照 2=我的模板
+	DrawerAgentID string
+	DrawerHotOnly bool
+	DrawerSearch  string
+
+	// 项目目录向上发现的 .wt.json / .deck_snippets.json 片段异步按目录缓存
+	ProjectSnippetsCWD      string
+	ProjectSnippetsAt       time.Time
+	ProjectSnippets         []termkit.ProjectSnippet
+	projectSnippetsCache    map[string]cachedProjectSnippets
+	projectSnippetsInFlight map[string]bool
+	projectSnippetsRev      uint64
+	projectSnippetsGen      uint64
+
+	// 高频模糊搜索与已安装 Agent 集合渲染期记忆化缓存
+	agentsEventRev            uint64
+	snippetsRev               uint64
+	installedAgentsMemo       uistore.Memo[installedAgentsMemoKey, installedAgentsSnapshot]
+	matrixMemo                uistore.Memo[matrixFilterKey, []cmdguide.MatrixRow]
+	drawerMatrixMemo          uistore.Memo[matrixFilterKey, []cmdguide.MatrixRow]
+	commandsMemo              uistore.Memo[commandsFilterKey, []cmdguide.CommandEntry]
+	drawerCommandsMemo        uistore.Memo[commandsFilterKey, []cmdguide.CommandEntry]
+	playbooksMemo             uistore.Memo[playbooksFilterKey, []cmdguide.Playbook]
+	snippetsMemo              uistore.Memo[snippetsFilterKey, []cmdguide.Snippet]
+	drawerSnippetsMemo        uistore.Memo[snippetsFilterKey, []cmdguide.Snippet]
+	snippetGroupsMemo         uistore.Memo[snippetGroupsKey, []string]
+	projectSnippetsFilterMemo uistore.Memo[projectSnippetsFilterKey, []termkit.ProjectSnippet]
 
 	// 个人常用模板库
 	Snippets              []cmdguide.Snippet
@@ -113,37 +195,172 @@ func (m *Module) defaultCmdGuideAgentID() string {
 	return "codex"
 }
 
-func (m *Module) installedCmdGuideAgentSet() map[string]bool {
-	out := make(map[string]bool)
+func (m *Module) activeEnvCacheKey() string {
+	if m.host == nil {
+		return ""
+	}
+	envs := m.host.Environments()
+	if len(envs) == 0 {
+		return ""
+	}
+	for _, e := range envs {
+		if e.IsPrimary {
+			return e.ID
+		}
+	}
+	return envs[0].ID
+}
+
+func (m *Module) cachedInstalledAgentsSnapshot() installedAgentsSnapshot {
 	agPort, ok := host.UseService[registry.AgentRuntimePort](m.host)
-	if !ok || agPort == nil {
-		return out
+	hasPort := ok && agPort != nil
+	key := installedAgentsMemoKey{
+		hasPort:      hasPort,
+		agentsRev:    m.state.agentsEventRev,
+		activeEnv:    m.activeEnvCacheKey(),
+		catalogCount: registry.CatalogCount(),
 	}
-	for _, ag := range agPort.Agents() {
-		if !ag.Installed {
-			continue
+	return m.state.installedAgentsMemo.Get(key, func() installedAgentsSnapshot {
+		installed := make(map[string]bool)
+		if hasPort {
+			for _, ag := range agPort.Agents() {
+				if !ag.Installed {
+					continue
+				}
+				norm := cmdguide.NormalizeAgentID(ag.Spec.ID)
+				if cmdguide.HasGuide(norm) {
+					installed[norm] = true
+				}
+			}
 		}
-		norm := cmdguide.NormalizeAgentID(ag.Spec.ID)
-		if cmdguide.HasGuide(norm) {
-			out[norm] = true
+		all := cmdguide.Catalog()
+		head := make([]cmdguide.AgentGuide, 0, len(all))
+		tail := make([]cmdguide.AgentGuide, 0, len(all))
+		for _, g := range all {
+			if installed[g.ID] {
+				head = append(head, g)
+			} else {
+				tail = append(tail, g)
+			}
 		}
-	}
-	return out
+		return installedAgentsSnapshot{
+			installed: installed,
+			ordered:   append(head, tail...),
+		}
+	})
+}
+
+func (m *Module) installedCmdGuideAgentSet() map[string]bool {
+	return m.cachedInstalledAgentsSnapshot().installed
 }
 
 // orderedCmdGuideAgents 返回将已安装主力 Agent 置顶后的手册顺序（供对照矩阵与切换条使用）。
 func (m *Module) orderedCmdGuideAgents() []cmdguide.AgentGuide {
-	all := cmdguide.Catalog()
-	installed := m.installedCmdGuideAgentSet()
-	var head, tail []cmdguide.AgentGuide
-	for _, g := range all {
-		if installed[g.ID] {
-			head = append(head, g)
-		} else {
-			tail = append(tail, g)
-		}
+	return m.cachedInstalledAgentsSnapshot().ordered
+}
+
+func (m *Module) cachedFilterMatrix(drawer, hotOnly bool, cat string, query string) []cmdguide.MatrixRow {
+	key := matrixFilterKey{
+		hotOnly: hotOnly,
+		cat:     cat,
+		query:   query,
+		locale:  i18n.Active(),
 	}
-	return append(head, tail...)
+	compute := func() []cmdguide.MatrixRow {
+		var catFilter cmdguide.CommandCategory
+		if cat != "" && cat != "all" {
+			catFilter = cmdguide.CommandCategory(cat)
+		}
+		return cmdguide.FilterMatrix(cmdguide.Matrix(), hotOnly, catFilter, query, i18n.T)
+	}
+	if drawer {
+		return m.state.drawerMatrixMemo.Get(key, compute)
+	}
+	return m.state.matrixMemo.Get(key, compute)
+}
+
+func (m *Module) cachedFilterCommands(drawer bool, guide cmdguide.AgentGuide, hotOnly bool, kind, cat, query string) []cmdguide.CommandEntry {
+	key := commandsFilterKey{
+		agentID: guide.ID,
+		hotOnly: hotOnly,
+		kind:    kind,
+		cat:     cat,
+		query:   query,
+		locale:  i18n.Active(),
+	}
+	compute := func() []cmdguide.CommandEntry {
+		var kindF cmdguide.CommandKind
+		if kind != "" && kind != "all" {
+			kindF = cmdguide.CommandKind(kind)
+		}
+		var catF cmdguide.CommandCategory
+		if cat != "" && cat != "all" {
+			catF = cmdguide.CommandCategory(cat)
+		}
+		return cmdguide.FilterCommands(guide.Commands, hotOnly, kindF, catF, query, i18n.T)
+	}
+	if drawer {
+		return m.state.drawerCommandsMemo.Get(key, compute)
+	}
+	return m.state.commandsMemo.Get(key, compute)
+}
+
+func (m *Module) cachedFilterPlaybooks(query string) []cmdguide.Playbook {
+	key := playbooksFilterKey{
+		query:  query,
+		locale: i18n.Active(),
+	}
+	return m.state.playbooksMemo.Get(key, func() []cmdguide.Playbook {
+		return cmdguide.FilterPlaybooks(cmdguide.Playbooks(), query, i18n.T)
+	})
+}
+
+func (m *Module) cachedFilterSnippets(drawer bool, group, query string) []cmdguide.Snippet {
+	ws := &m.state
+	key := snippetsFilterKey{
+		rev:   ws.snippetsRev,
+		count: len(ws.Snippets),
+		group: group,
+		query: query,
+	}
+	compute := func() []cmdguide.Snippet {
+		return cmdguide.FilterSnippets(ws.Snippets, group, query)
+	}
+	if drawer {
+		return ws.drawerSnippetsMemo.Get(key, compute)
+	}
+	return ws.snippetsMemo.Get(key, compute)
+}
+
+func (m *Module) cachedSnippetGroups() []string {
+	ws := &m.state
+	key := snippetGroupsKey{
+		rev:   ws.snippetsRev,
+		count: len(ws.Snippets),
+	}
+	return ws.snippetGroupsMemo.Get(key, func() []string {
+		groupSeen := map[string]bool{}
+		var groups []string
+		for _, s := range ws.Snippets {
+			g := firstNonEmpty(s.Group, "custom")
+			if !groupSeen[g] {
+				groupSeen[g] = true
+				groups = append(groups, g)
+			}
+		}
+		return groups
+	})
+}
+
+func (m *Module) cachedFilterProjectSnippets(cwd string, discovered []termkit.ProjectSnippet, query string) []termkit.ProjectSnippet {
+	key := projectSnippetsFilterKey{
+		rev:   m.state.projectSnippetsRev,
+		cwd:   cwd,
+		query: query,
+	}
+	return m.state.projectSnippetsFilterMemo.Get(key, func() []termkit.ProjectSnippet {
+		return filterProjectSnippets(discovered, query)
+	})
 }
 
 func (m *Module) cmdSnippetsPath() string {
@@ -163,6 +380,7 @@ func (m *Module) ensureCmdSnippetsLoaded() {
 		ws.SnippetsLoadFailed = false
 		ws.SnippetsErr = ""
 		ws.Snippets = cmdguide.DefaultSnippets()
+		ws.snippetsRev++
 		return
 	}
 	items, err := cmdguide.LoadSnippets(m.cmdSnippetsPath())
@@ -171,11 +389,13 @@ func (m *Module) ensureCmdSnippetsLoaded() {
 		ws.SnippetsLoadFailed = true
 		ws.SnippetsErr = err.Error()
 		ws.Snippets = nil
+		ws.snippetsRev++
 		return
 	}
 	ws.SnippetsLoadFailed = false
 	ws.SnippetsErr = ""
 	ws.Snippets = items
+	ws.snippetsRev++
 }
 
 func (m *Module) reloadCmdSnippets() {
@@ -186,6 +406,9 @@ func (m *Module) reloadCmdSnippets() {
 		ws.SnippetsDirty = false
 		ws.PendingFailedSnippets = nil
 	}
+	m.tabRev.Bump()
+	m.bodyRev.Bump()
+	m.drawerRev.Bump()
 }
 
 func (m *Module) canMutateSnippets() (bool, string) {
@@ -235,6 +458,9 @@ func (m *Module) OpenCommandGuideForAgent(agentID string) {
 	if m.host != nil {
 		m.host.Navigate(host.ModuleCommands, nil)
 	}
+	m.tabRev.Bump()
+	m.bodyRev.Bump()
+	m.drawerRev.Bump()
 	m.trackFeature(string(telemetry.CategoryNav), "cmdguide.open_for_agent", norm, nil)
 }
 
@@ -243,6 +469,7 @@ func (m *Module) ToggleCommandGuideDrawer() {
 	m.initState()
 	if m.state.DrawerOpen {
 		m.state.DrawerOpen = false
+		m.drawerRev.Bump()
 		return
 	}
 	m.OpenCommandGuideDrawer("")
@@ -261,6 +488,10 @@ func (m *Module) OpenCommandGuideDrawer(agentID string) {
 		m.state.DrawerAgentID = m.defaultCmdGuideAgentID()
 	}
 	m.state.DrawerOpen = true
+	if cwd := m.activeTerminalCWD(); cwd != "" {
+		m.requestProjectSnippetsRefresh(cwd, true)
+	}
+	m.drawerRev.Bump()
 	m.trackFeature(string(telemetry.CategoryNav), "cmdguide.drawer_open", m.state.DrawerAgentID, nil)
 }
 
@@ -321,7 +552,7 @@ func (m *Module) fillPreviewForModal() string {
 }
 
 // TriggerCommandAction 统一处理命令的「填入终端 / 新终端运行 / 复制」动作；若含 {{var}} 占位符则先弹窗引导填写。
-func (m *Module) TriggerCommandAction(c *ui.Context, mode, title, rawCmd, agentID, snippetID string) {
+func (m *Module) TriggerCommandAction(mode, title, rawCmd, agentID, snippetID string) {
 	kind := cmdguide.InferCommandKind(rawCmd)
 	if snippetID != "" {
 		for _, sn := range m.state.Snippets {
@@ -331,11 +562,11 @@ func (m *Module) TriggerCommandAction(c *ui.Context, mode, title, rawCmd, agentI
 			}
 		}
 	}
-	m.TriggerCommandActionWithKind(c, mode, title, rawCmd, agentID, snippetID, kind)
+	m.TriggerCommandActionWithKind(mode, title, rawCmd, agentID, snippetID, kind)
 }
 
 // TriggerCommandActionWithKind 带显式命令形态触发命令动作，以便占位符填充精确区分 Shell 与 Agent 提示词。
-func (m *Module) TriggerCommandActionWithKind(c *ui.Context, mode, title, rawCmd, agentID, snippetID string, kind cmdguide.CommandKind) {
+func (m *Module) TriggerCommandActionWithKind(mode, title, rawCmd, agentID, snippetID string, kind cmdguide.CommandKind) {
 	m.initState()
 	cmd := strings.TrimSpace(rawCmd)
 	if cmd == "" {
@@ -370,27 +601,33 @@ func (m *Module) TriggerCommandActionWithKind(c *ui.Context, mode, title, rawCmd
 				m.state.FillOpener, m.state.FillLaunch, m.state.FillContext = opener, req, ctx
 			}
 		}
+		m.modalRev.Bump()
 		return
 	}
-	m.executeResolvedCommandAction(c, mode, title, cmd, agentID, snippetID)
+	m.executeResolvedCommandAction(mode, title, cmd, agentID, snippetID)
 }
 
-func (m *Module) executeResolvedCommandAction(c *ui.Context, mode, title, cmd, agentID, snippetID string) {
+func (m *Module) executeResolvedCommandAction(mode, title, cmd, agentID, snippetID string) {
 	if snippetID != "" {
 		m.bumpSnippetUsage(snippetID)
 	}
 	switch mode {
 	case "copy":
-		m.copyToClipboard(c, cmd)
+		m.copyToClipboard(cmd)
 		m.toast(i18n.T("t_cmdguide_toast_copied"), uikit.TruncateText(cmd, 80), "info")
 	case "paste":
-		m.pasteCommandIntoActiveTerminal(c, cmd)
+		m.pasteCommandIntoActiveTerminal(cmd)
 	case "run":
 		m.runCommandInNewTerminal(title, cmd, agentID)
 	}
 }
 
-func (m *Module) executeFilledCommand(c *ui.Context, mode string) {
+func (m *Module) executeFilledCommand(mode string) {
+	defer func() {
+		m.modalRev.Bump()
+		m.drawerRev.Bump()
+		m.bodyRev.Bump()
+	}()
 	ws := &m.state
 	ws.FillError = ""
 	command := m.fillPreviewForModal()
@@ -436,9 +673,9 @@ func (m *Module) executeFilledCommand(c *ui.Context, mode string) {
 			ws.FillError = i18n.T("t_cmdguide_target_changed")
 			return
 		}
-		m.pasteCommandIntoActiveTerminal(c, command)
+		m.pasteCommandIntoActiveTerminal(command)
 	} else {
-		m.copyToClipboard(c, command)
+		m.copyToClipboard(command)
 		m.toast(i18n.T("t_cmdguide_toast_copied"), uikit.TruncateText(m.fillPreviewForModal(), 80), "info")
 	}
 	ws.FillModalOpen = false
@@ -451,14 +688,14 @@ func sameCommandTarget(a, b host.ActiveTerminalContext) bool {
 	return b.HasActive && a.SessionID == b.SessionID && a.PaneID == b.PaneID && a.ProfileID == b.ProfileID
 }
 
-func (m *Module) pasteCommandIntoActiveTerminal(c *ui.Context, cmd string) {
+func (m *Module) pasteCommandIntoActiveTerminal(cmd string) {
 	cleanCmd := strings.TrimRight(cmd, "\r\n")
 	if cleanCmd == "" {
 		return
 	}
 	if !m.hasPasteableActiveTerminal() {
 		// 无活跃终端时降级为复制到剪贴板并给出清晰引导
-		m.copyToClipboard(c, cleanCmd)
+		m.copyToClipboard(cleanCmd)
 		m.toast(
 			i18n.T("t_cmdguide_toast_no_term_title"),
 			i18n.Tf("t_cmdguide_toast_no_term_desc", i18n.Args{"cmd": uikit.TruncateText(cleanCmd, 60)}),
@@ -482,15 +719,15 @@ func (m *Module) pasteCommandIntoActiveTerminal(c *ui.Context, cmd string) {
 						m.toast(i18n.T("t_cmdguide_toast_run_failed"), i18n.T("t_cmdguide_target_changed"), "error")
 						return
 					}
-					m.performPasteToActiveTerminal(nil, cleanCmd)
+					m.performPasteToActiveTerminal(cleanCmd)
 				},
 			})
 			return
 		}
-		m.copyToClipboard(c, cleanCmd)
+		m.copyToClipboard(cleanCmd)
 		return
 	}
-	m.performPasteToActiveTerminal(c, cleanCmd)
+	m.performPasteToActiveTerminal(cleanCmd)
 }
 
 func (m *Module) hasPasteableActiveTerminal() bool {
@@ -501,19 +738,25 @@ func (m *Module) hasPasteableActiveTerminal() bool {
 	if target != nil {
 		return target.ActiveTerminalContext().HasActive
 	}
+	if m.host != nil {
+		if dp, ok := host.LookupService[host.TerminalCommandDispatchPort](m.host.Services()); ok && dp != nil {
+			return true
+		}
+	}
 	if termPort, ok := host.UseService[host.TerminalControlPort](m.host); ok && termPort != nil {
 		return true
 	}
 	return m.host != nil && m.host.Events() != nil && uistore.HasSubscribers[host.TerminalPasteRequestEvent](m.host.Events())
 }
 
-func (m *Module) performPasteToActiveTerminal(c *ui.Context, cmd string) {
+func (m *Module) performPasteToActiveTerminal(cmd string) {
 	target, inWorkspace := m.resolveActiveTerminalTarget()
 	if target != nil {
 		ctx := target.ActiveTerminalContext()
 		if ctx.HasActive {
 			if err := target.PasteToActiveTerminal(cmd); err == nil {
 				m.state.DrawerOpen = false
+				m.drawerRev.Bump()
 				targetName := firstNonEmpty(ctx.Title, cmdGuideAgentDisplayName(ctx.AgentID), i18n.T("t_nav_module_terminal"))
 				m.toast(
 					i18n.T("t_cmdguide_toast_pasted_title"),
@@ -525,9 +768,25 @@ func (m *Module) performPasteToActiveTerminal(c *ui.Context, cmd string) {
 			}
 		}
 	} else if !inWorkspace {
+		if m.host != nil {
+			if dp, ok := host.LookupService[host.TerminalCommandDispatchPort](m.host.Services()); ok && dp != nil {
+				if dp.PasteIntoActiveTerminal(cmd) {
+					m.state.DrawerOpen = false
+					m.drawerRev.Bump()
+					m.toast(
+						i18n.T("t_cmdguide_toast_pasted_title"),
+						i18n.Tf("t_cmdguide_toast_pasted_desc", i18n.Args{"target": i18n.T("t_nav_module_terminal"), "cmd": uikit.TruncateText(cmd, 60)}),
+						"success",
+					)
+					m.trackFeature(string(telemetry.CategoryClick), "cmdguide.paste_terminal", "", nil)
+					return
+				}
+			}
+		}
 		if termPort, ok := host.UseService[host.TerminalControlPort](m.host); ok && termPort != nil {
 			if err := termPort.PasteToActive(cmd); err == nil {
 				m.state.DrawerOpen = false
+				m.drawerRev.Bump()
 				activeID := cmdguide.NormalizeAgentID(termPort.ActiveAgentID())
 				targetName := cmdGuideAgentDisplayName(activeID)
 				if activeID == "" {
@@ -544,6 +803,7 @@ func (m *Module) performPasteToActiveTerminal(c *ui.Context, cmd string) {
 		} else if m.host != nil && m.host.Events() != nil && uistore.HasSubscribers[host.TerminalPasteRequestEvent](m.host.Events()) {
 			uistore.Publish(m.host.Events(), host.TerminalPasteRequestEvent{Text: cmd})
 			m.state.DrawerOpen = false
+			m.drawerRev.Bump()
 			m.toast(
 				i18n.T("t_cmdguide_toast_pasted_title"),
 				i18n.Tf("t_cmdguide_toast_pasted_desc", i18n.Args{"target": i18n.T("t_nav_module_terminal"), "cmd": uikit.TruncateText(cmd, 60)}),
@@ -555,12 +815,169 @@ func (m *Module) performPasteToActiveTerminal(c *ui.Context, cmd string) {
 	}
 
 	// 无活跃终端或目标未就绪时降级为复制到剪贴板并给出清晰引导
-	m.copyToClipboard(c, cmd)
+	m.copyToClipboard(cmd)
 	m.toast(
 		i18n.T("t_cmdguide_toast_no_term_title"),
 		i18n.Tf("t_cmdguide_toast_no_term_desc", i18n.Args{"cmd": uikit.TruncateText(cmd, 60)}),
 		"info",
 	)
+}
+
+func (m *Module) activeTerminalCWD() string {
+	if m.host != nil {
+		if dp, ok := host.LookupService[host.TerminalCommandDispatchPort](m.host.Services()); ok && dp != nil {
+			if cwd := strings.TrimSpace(dp.ActiveTerminalCWD()); cwd != "" {
+				return cwd
+			}
+		}
+	}
+	if ctx := m.resolveActiveTerminalContext(); ctx.HasActive {
+		if cwd := strings.TrimSpace(ctx.WorkDir); cwd != "" {
+			return cwd
+		}
+	}
+	return ""
+}
+
+func (m *Module) requestProjectSnippetsRefresh(cwd string, force bool) {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return
+	}
+	ws := &m.state
+	if ws.projectSnippetsCache == nil {
+		ws.projectSnippetsCache = make(map[string]cachedProjectSnippets)
+	}
+	if ws.projectSnippetsInFlight == nil {
+		ws.projectSnippetsInFlight = make(map[string]bool)
+	}
+	if !force {
+		if cached, ok := ws.projectSnippetsCache[cwd]; ok && time.Since(cached.fetchedAt) < projectSnippetsCacheTTL {
+			return
+		}
+	}
+	if ws.projectSnippetsInFlight[cwd] {
+		return
+	}
+	ws.projectSnippetsInFlight[cwd] = true
+	gen := ws.projectSnippetsGen
+	discoverFn := m.discoverProjectSnippetsFn
+	if discoverFn == nil {
+		discoverFn = termkit.DiscoverProjectSnippets
+	}
+
+	run := func(async bool) {
+		items := discoverFn(cwd)
+		fetchedAt := time.Now()
+		m.updateUI(func() {
+			if m.state.projectSnippetsGen != gen {
+				return
+			}
+			delete(m.state.projectSnippetsInFlight, cwd)
+			if m.state.projectSnippetsCache == nil {
+				m.state.projectSnippetsCache = make(map[string]cachedProjectSnippets)
+			}
+			m.state.projectSnippetsCache[cwd] = cachedProjectSnippets{
+				items:     items,
+				fetchedAt: fetchedAt,
+			}
+			m.state.projectSnippetsRev++
+			if m.activeTerminalCWD() == cwd || m.state.ProjectSnippetsCWD == cwd {
+				m.state.ProjectSnippetsCWD = cwd
+				m.state.ProjectSnippetsAt = fetchedAt
+				m.state.ProjectSnippets = items
+			}
+			if async {
+				m.drawerRev.Bump()
+			}
+		})
+	}
+	if m.host == nil || m.disableDesktop() {
+		run(false)
+	} else {
+		go run(true)
+	}
+}
+
+func (m *Module) discoverActiveProjectSnippets() (string, []termkit.ProjectSnippet) {
+	cwd := m.activeTerminalCWD()
+	if cwd == "" {
+		m.state.ProjectSnippetsCWD = ""
+		m.state.ProjectSnippets = nil
+		return "", nil
+	}
+	ws := &m.state
+	if cached, ok := ws.projectSnippetsCache[cwd]; ok {
+		ws.ProjectSnippetsCWD = cwd
+		ws.ProjectSnippetsAt = cached.fetchedAt
+		ws.ProjectSnippets = cached.items
+		if time.Since(cached.fetchedAt) < projectSnippetsCacheTTL {
+			return cwd, cached.items
+		}
+		m.requestProjectSnippetsRefresh(cwd, false)
+		return cwd, ws.projectSnippetsCache[cwd].items
+	}
+	ws.ProjectSnippetsCWD = cwd
+	m.requestProjectSnippetsRefresh(cwd, false)
+	if cached, ok := ws.projectSnippetsCache[cwd]; ok {
+		return cwd, cached.items
+	}
+	return cwd, nil
+}
+
+func filterProjectSnippets(items []termkit.ProjectSnippet, query string) []termkit.ProjectSnippet {
+	q := strings.TrimSpace(query)
+	if q == "" || len(items) == 0 {
+		return items
+	}
+	type scored struct {
+		item  termkit.ProjectSnippet
+		score int
+	}
+	hits := make([]scored, 0, len(items))
+	for _, it := range items {
+		matched := false
+		best := 0
+		consider := func(text string, bonus int) {
+			if strings.TrimSpace(text) == "" {
+				return
+			}
+			if res, ok := fuzzy.Match(q, text); ok {
+				sc := res.Score + bonus
+				if !matched || sc > best {
+					best = sc
+					matched = true
+				}
+			}
+		}
+		consider(it.Input, 20)
+		consider(it.Name, 15)
+		consider(it.Description, 5)
+		consider(it.Name+" "+it.Input+" "+it.Description, -4)
+		if matched {
+			hits = append(hits, scored{item: it, score: best})
+		}
+	}
+	sort.SliceStable(hits, func(i, j int) bool {
+		return hits[i].score > hits[j].score
+	})
+	out := make([]termkit.ProjectSnippet, len(hits))
+	for i, h := range hits {
+		out[i] = h.item
+	}
+	return out
+}
+
+func (m *Module) pasteProjectSnippetIntoTerminal(sn termkit.ProjectSnippet) {
+	clean := strings.TrimRight(sn.Input, "\r\n")
+	if strings.TrimSpace(clean) == "" {
+		return
+	}
+	if len(cmdguide.ExtractPlaceholders(clean)) > 0 {
+		m.TriggerCommandActionWithKind("paste", sn.Name, clean, "", "", cmdguide.KindShell)
+		return
+	}
+	m.pasteCommandIntoActiveTerminal(clean)
 }
 
 func (m *Module) resolveFallbackEnvForAgent(agentID string) envscan.Environment {
@@ -592,6 +1009,7 @@ func (m *Module) runCommandInNewTerminal(title, cmd, agentID string) {
 		return
 	}
 	m.state.DrawerOpen = false
+	m.drawerRev.Bump()
 	m.trackFeature(string(telemetry.CategoryLaunch), "cmdguide.run_terminal", agentID, nil)
 }
 
@@ -670,6 +1088,7 @@ func (m *Module) bumpSnippetUsage(id string) {
 	}
 	if saved, err := m.persistCmdSnippets(next); err == nil {
 		m.state.Snippets = saved
+		m.state.snippetsRev++
 	}
 }
 
@@ -689,6 +1108,7 @@ func (m *Module) OpenSnippetModal(editID, prefillTitle, prefillContent, prefillA
 				ws.SnippetGroupDraft = firstNonEmpty(s.Group, "custom")
 				ws.SnippetPinnedDraft = s.Pinned
 				ws.SnippetModalOpen = true
+				m.modalRev.Bump()
 				return
 			}
 		}
@@ -704,6 +1124,7 @@ func (m *Module) OpenSnippetModal(editID, prefillTitle, prefillContent, prefillA
 	ws.SnippetGroupDraft = "custom"
 	ws.SnippetPinnedDraft = false
 	ws.SnippetModalOpen = true
+	m.modalRev.Bump()
 }
 
 func (m *Module) closeSnippetModal() {
@@ -712,6 +1133,7 @@ func (m *Module) closeSnippetModal() {
 	ws.SnippetModalErr = ""
 	ws.SnippetsDirty = false
 	ws.PendingFailedSnippets = nil
+	m.modalRev.Bump()
 }
 
 func (m *Module) retryPendingSnippetsSave() error {
@@ -729,8 +1151,10 @@ func (m *Module) retryPendingSnippetsSave() error {
 		return err
 	}
 	ws.Snippets = saved
+	ws.snippetsRev++
 	ws.SnippetModalOpen = false
 	ws.SnippetModalErr = ""
+	m.bumpUI()
 	return nil
 }
 
@@ -739,6 +1163,7 @@ func (m *Module) discardPendingSnippetsSave() {
 }
 
 func (m *Module) saveSnippetFromModal() {
+	defer m.bumpUI()
 	ws := &m.state
 	if ok, reason := m.canMutateSnippets(); !ok {
 		ws.SnippetModalErr = reason
@@ -759,6 +1184,7 @@ func (m *Module) saveSnippetFromModal() {
 		return
 	}
 	ws.Snippets = saved
+	ws.snippetsRev++
 	ws.SnippetModalOpen = false
 	ws.SnippetModalErr = ""
 	m.toast(i18n.T("t_cmdguide_toast_snippet_saved"), strings.TrimSpace(ws.SnippetTitleDraft), "success")
@@ -850,6 +1276,10 @@ func (m *Module) toggleSnippetPin(id string) {
 		return
 	}
 	m.state.Snippets = saved
+	m.state.snippetsRev++
+	m.tabRev.Bump()
+	m.bodyRev.Bump()
+	m.drawerRev.Bump()
 }
 
 func (m *Module) deleteSnippet(id string) {
@@ -869,6 +1299,10 @@ func (m *Module) deleteSnippet(id string) {
 		return
 	}
 	m.state.Snippets = saved
+	m.state.snippetsRev++
+	m.tabRev.Bump()
+	m.bodyRev.Bump()
+	m.drawerRev.Bump()
 	m.toast(i18n.T("t_cmdguide_toast_snippet_deleted"), "", "info")
 }
 

@@ -9,7 +9,9 @@ import (
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 )
 
 func (m *Controller) filteredChangeLogs() []appcfg.ChangeRecord {
@@ -41,7 +43,7 @@ func (m *Controller) filteredChangeLogs() []appcfg.ChangeRecord {
 	return out
 }
 
-func historyCategoryMeta(cat string, p uikit.Palette) (string, ui.Color, ui.Color) {
+func historyCategoryMeta(cat string, p uikit.Palette) (string, s.Color, s.Color) {
 	switch cat {
 	case "config", "raw", "agent_config":
 		return i18n.T("t_history_filter_config"), p.AccentSoft, p.Accent
@@ -58,85 +60,216 @@ func historyCategoryMeta(cat string, p uikit.Palette) (string, ui.Color, ui.Colo
 	}
 }
 
-func (m *Controller) renderHistoryModule(c *ui.Context, p uikit.Palette) {
-	list := m.filteredChangeLogs()
-
-	var selected *appcfg.ChangeRecord
+func (m *Controller) resolveSelectedChangeLog(list []appcfg.ChangeRecord) *appcfg.ChangeRecord {
 	for i := range list {
 		if list[i].ID == m.selectedChangeID {
-			selected = &list[i]
-			break
+			return &list[i]
 		}
 	}
-	if selected == nil && len(list) > 0 {
+	if len(list) > 0 {
 		m.selectedChangeID = list[0].ID
-		selected = &list[0]
+		return &list[0]
 	}
+	return nil
+}
 
-	ui.Column(c).Grow(1).MinHeight(0).Children(func() {
-		// 顶部标题与操作栏
-		ui.Row(c).Padding(12, 18).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
-			ui.Column(c).Grow(1).MinWidth(220).Gap(2).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Text(c, i18n.T("t_history_header_title")).FontSize(p.FS(17)).FontWeight(p.FW(700)).TextColor(p.Text)
-					uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.Tf("t_history_badge_total", i18n.Args{"count": len(list)}))
-				})
-				ui.Text(c, i18n.T("t_nav_module_history_desc")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
-			})
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				if uikit.RenderPillButton(c, p, "hist-refresh", uikit.IconRefresh, i18n.T("t_common_refresh"), false) {
-					m.reloadChangeLogsAsync(false)
-				}
-			})
-		})
-
-		// 分类筛选胶囊条
-		ui.Row(c).Padding(0, 18, 10, 18).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-			cats := []struct {
-				id       string
-				labelKey string
-			}{
-				{"all", "t_common_all"},
-				{"agent_config", "t_history_filter_config"},
-				{"mcp_sync", "t_history_filter_mcp"},
-				{"rule_edit", "t_history_filter_rule"},
-				{"gateway_route", "t_history_filter_gateway"},
-				{"rollback", "t_history_filter_rollback"},
+func (m *Controller) renderHistoryModule(p uikit.Palette) {
+	ui.Show(func() bool {
+		m.historyRev.Track()
+		return !m.shutDown
+	}, func() {
+		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+			// 顶部标题、计数徽标与分类筛选条
+			type histHeaderKey struct {
+				count  int
+				filter string
+				query  string
+				locale string
 			}
-			for _, ct := range cats {
-				active := m.historyFilter == ct.id || (m.historyFilter == "" && ct.id == "all")
-				if uikit.RenderToggleChip(c, p, "hist-cat-"+ct.id, i18n.T(ct.labelKey), active) {
-					m.historyFilter = ct.id
+			ui.DynamicOn(func() histHeaderKey {
+				m.historyRev.Track()
+				uikit.TrackQuery()
+				q := ""
+				if m.host != nil && m.host.ActiveModule() == host.ModuleHistory {
+					q = strings.ToLower(strings.TrimSpace(m.host.Query()))
 				}
-			}
-		})
-
-		ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-
-		if len(list) == 0 {
-			ui.Column(c).Grow(1).Center().Gap(10).Padding(32).Children(func() {
-				ui.Box(c).Size(48, 48).Radius(14).Background(p.SurfaceSub).Center().Children(func() {
-					ui.Icon(c, uikit.IconHistory).Size(24, 24).TextColor(p.TextMuted)
+				return histHeaderKey{
+					count:  len(m.filteredChangeLogs()),
+					filter: m.historyFilter,
+					query:  q,
+					locale: i18n.Active(),
+				}
+			}, func(k histHeaderKey) {
+				ui.Row().Style(s.Padding(12, 18), s.Gap(10), s.Align(s.Center), s.Wrap(true)).Children(func() {
+					ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(2)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+							ui.Text(i18n.T("t_history_header_title")).Style(s.FontSize(p.FS(17)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+							uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_history_badge_total", i18n.Args{"count": k.count}))
+						})
+						ui.Text(i18n.T("t_nav_module_history_desc")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
+					})
+					ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+						uikit.RenderPillButton(p, "hist-refresh", uikit.IconRefresh, i18n.T("t_common_refresh"), false, func() {
+							m.reloadChangeLogsAsync(false)
+							m.historyRev.Bump()
+						})
+					})
 				})
-				ui.Text(c, i18n.T("t_history_empty_title")).FontSize(p.FS(14)).FontWeight(p.FW(600)).TextColor(p.Text)
-				ui.Text(c, i18n.T("t_history_empty_hint")).FontSize(p.FS(12)).TextColor(p.TextSecondary)
-			})
-			return
-		}
 
-		// 主从分栏
-		ui.Row(c).Grow(1).MinHeight(0).Children(func() {
-			ui.Column(c).Width(360).Shrink(0).FillHeight().Background(p.Rail).BorderEndWidth(1).BorderColor(p.Divider).Children(func() {
-				ui.List(c.Key("hist-list"), &m.historyList, len(list), func(i int) {
-					m.renderChangeLogListItem(c, p, list[i])
-				}).Fill().Padding(10).Gap(6)
-			})
-
-			ui.Scroll(c).Grow(1).MinWidth(0).MinHeight(0).Children(func() {
-				ui.Column(c).Selectable().FillWidth().Padding(18, 22, 24, 22).Gap(14).Children(func() {
-					if selected != nil {
-						m.renderChangeLogDetail(c, p, *selected)
+				ui.Row().Style(s.Padding(0, 18, 10, 18), s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+					cats := []struct {
+						id       string
+						labelKey string
+					}{
+						{"all", "t_common_all"},
+						{"agent_config", "t_history_filter_config"},
+						{"mcp_sync", "t_history_filter_mcp"},
+						{"rule_edit", "t_history_filter_rule"},
+						{"gateway_route", "t_history_filter_gateway"},
+						{"rollback", "t_history_filter_rollback"},
 					}
+					for _, ct := range cats {
+						ctID := ct.id
+						active := m.historyFilter == ctID || (m.historyFilter == "" && ctID == "all")
+						uikit.RenderToggleChip(p, "hist-cat-"+ctID, i18n.T(ct.labelKey), active, func() {
+							m.historyFilter = ctID
+							m.historyRev.Bump()
+						})
+					}
+				})
+			})
+
+			ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+
+			ui.Show(func() bool {
+				m.historyRev.Track()
+				uikit.TrackQuery()
+				return len(m.filteredChangeLogs()) == 0
+			}, func() {
+				ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(10), s.Padding(32)).Children(func() {
+					ui.Box().Style(uikit.SizeAttr(48, 48), s.Radius(14), s.Background(p.SurfaceSub), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+						ui.Icon(uikit.IconHistory).Style(uikit.SizeAttr(24, 24), s.TextColor(p.TextMuted))
+					})
+					ui.Text(i18n.T("t_history_empty_title")).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+					ui.Text(i18n.T("t_history_empty_hint")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextSecondary))
+				})
+			})
+
+			// 主从分栏：左侧列表不因 selectedChangeID 重建，右侧固定顶部摘要卡 + 独立窗口内滚动 Diff 面板
+			ui.Show(func() bool {
+				m.historyRev.Track()
+				uikit.TrackQuery()
+				return len(m.filteredChangeLogs()) > 0
+			}, func() {
+				type histListKey struct {
+					count   int
+					firstID string
+					lastID  string
+					filter  string
+					query   string
+					locale  string
+				}
+				type histDetailKey struct {
+					selID       string
+					snapReady   bool
+					snapExists  bool
+					snapHasBase bool
+					diffTarget  string
+					fullReady   bool
+					fullLoading bool
+					fullAvail   bool
+					fullIdent   bool
+					fullViewer  *editor.DiffState
+					fullErrKey  string
+					fullErrRaw  string
+					diffMode    string
+					diffLayout  editor.DiffLayout
+					diffWrap    bool
+					locale      string
+				}
+				ui.Row().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Align(s.Stretch)).Children(func() {
+					ui.Column().Style(s.Width(350), s.NoShrink(true), s.Height(s.Fill), s.Background(p.Rail), s.BorderColor(p.Divider), s.BorderWidth(s.Pad(0, 1, 0, 0).Logical())).Children(func() {
+						ui.DynamicOn(func() histListKey {
+							m.historyRev.Track()
+							uikit.TrackQuery()
+							list := m.filteredChangeLogs()
+							var firstID, lastID string
+							if len(list) > 0 {
+								firstID = list[0].ID
+								lastID = list[len(list)-1].ID
+							}
+							q := ""
+							if m.host != nil && m.host.ActiveModule() == host.ModuleHistory {
+								q = strings.ToLower(strings.TrimSpace(m.host.Query()))
+							}
+							return histListKey{
+								count:   len(list),
+								firstID: firstID,
+								lastID:  lastID,
+								filter:  m.historyFilter,
+								query:   q,
+								locale:  i18n.Active(),
+							}
+						}, func(_ histListKey) {
+							list := m.filteredChangeLogs()
+							_ = m.resolveSelectedChangeLog(list)
+							ui.List(list, func(r appcfg.ChangeRecord) string { return r.ID }, func(r appcfg.ChangeRecord, _ ui.ListRow) {
+								m.renderChangeLogListItem(p, r)
+							}).Key("hist-list").
+								Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(10), s.Gap(6))
+						})
+					})
+
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
+						ui.DynamicOn(func() histDetailKey {
+							m.historyRev.Track()
+							uikit.TrackQuery()
+							list := m.filteredChangeLogs()
+							sel := m.resolveSelectedChangeLog(list)
+							if sel == nil {
+								return histDetailKey{locale: i18n.Active()}
+							}
+							st, snapOK := m.historySnapCache[sel.ID]
+							k := histDetailKey{
+								selID:       sel.ID,
+								snapReady:   snapOK,
+								snapExists:  st.Exists,
+								snapHasBase: st.HasBase,
+								diffLayout:  m.historyDiffLayout,
+								diffWrap:    m.historyDiffWrap,
+								locale:      i18n.Active(),
+							}
+							var full *historyFullDiffEntry
+							if choice, _, hasChoice := m.selectedHistoryDiffChoice(*sel); hasChoice {
+								k.diffTarget = choice.TargetPath
+								cacheKey := historyDiffCacheKey(sel.ID, choice.TargetPath)
+								if cached, ok := m.historyFullDiffCache[cacheKey]; ok {
+									full = cached
+									k.fullReady = cached.Ready
+									k.fullLoading = cached.Loading
+									k.fullAvail = cached.Available
+									k.fullIdent = cached.Identical
+									k.fullViewer = cached.Viewer
+									k.fullErrKey = cached.ErrKey
+									k.fullErrRaw = cached.ErrRaw
+								} else if m.historyFullDiffBusy[cacheKey] {
+									k.fullLoading = true
+									full = &historyFullDiffEntry{RecordID: sel.ID, TargetPath: choice.TargetPath, Loading: true}
+								}
+							}
+							k.diffMode = m.effectiveHistoryDiffMode(*sel, full)
+							return k
+						}, func(_ histDetailKey) {
+							list := m.filteredChangeLogs()
+							sel := m.resolveSelectedChangeLog(list)
+							if sel == nil {
+								return
+							}
+							ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Height(s.Fill), s.MinHeight(0), s.Padding(14, 18), s.Gap(10)).Children(func() {
+								m.renderChangeLogDetail(p, *sel)
+							})
+						})
+					})
 				})
 			})
 		})
@@ -155,95 +288,107 @@ func changeActionLabel(rec appcfg.ChangeRecord) string {
 	return fallback
 }
 
-func (m *Controller) renderChangeLogListItem(c *ui.Context, p uikit.Palette, rec appcfg.ChangeRecord) {
-	selected := rec.ID == m.selectedChangeID
+func (m *Controller) renderChangeLogListItem(p uikit.Palette, rec appcfg.ChangeRecord) {
 	catLbl, catBg, catFg := historyCategoryMeta(rec.Category, p)
 	actionText := changeActionLabel(rec)
-	btn := ui.ButtonBase(c.Key("hist-item-"+rec.ID)).FillWidth().Padding(10, 12).Radius(9).
-		Justify(ui.Start).AlignItems(ui.Start).Cursor(ui.CursorPointer).Label(actionText)
-	if selected {
-		btn.Background(p.CardSelected).Border(1.5, p.Accent)
-	} else if btn.Hovered() {
-		btn.Background(p.CardHover).Border(1, p.BorderStrong)
-	} else {
-		btn.Background(p.Card).Border(1, p.Border)
-	}
+	recID := rec.ID
+	btn := ui.ButtonBase().Key("hist-item-"+recID).Style(
+		s.Width(s.Fill), s.Padding(10, 12), s.Radius(9),
+		s.Justify(s.Start), s.Align(s.Start), s.Cursor(s.CursorPointer),
+		s.BorderWidth(1),
+		s.Background(func() s.Color {
+			m.historyRev.Track()
+			if recID == m.selectedChangeID {
+				return p.CardSelected
+			}
+			return p.Card
+		}),
+		s.BorderColor(func() s.Color {
+			m.historyRev.Track()
+			if recID == m.selectedChangeID {
+				return p.Accent
+			}
+			return p.Border
+		}),
+		s.Hover(s.Background(p.CardHover), s.BorderColor(p.BorderStrong)),
+	).Label(actionText)
 
 	btn.Children(func() {
-		ui.Column(c).FillWidth().Gap(5).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				uikit.RenderTinyTag(c, p, catBg, catFg, catLbl)
+		ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+				uikit.RenderTinyTag(p, catBg, catFg, catLbl)
 				if rec.AgentName != "" {
-					ui.Text(c, rec.AgentName).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine()
+					ui.Text(rec.AgentName).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
 				}
-				ui.Spacer(c)
-				ui.Text(c, m.formatDateTime(rec.Timestamp)).FontSize(p.FS(10)).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+				ui.Spacer()
+				ui.Text(m.formatDateTime(rec.Timestamp)).Style(s.FontSize(p.FS(10)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
 			})
-			ui.Text(c, actionText).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text).SingleLine()
+
+			ui.Text(actionText).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
 			if rec.Summary != "" {
-				ui.Text(c, rec.Summary).FontSize(p.FS(11)).TextColor(p.TextSecondary).SingleLine()
+				ui.Text(rec.Summary).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary), s.SingleLine(true))
 			}
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 				if rec.TargetPath != "" {
-					ui.Text(c, filepath.Base(rec.TargetPath)).FontSize(p.FS(10.5)).Font(p.Mono()).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine()
+					ui.Text(filepath.Base(rec.TargetPath)).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.TextColor(p.TextMuted), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
 				}
 				if rec.AddedLines > 0 {
-					ui.Text(c, fmt.Sprintf("+%d", rec.AddedLines)).FontSize(p.FS(10.5)).FontFeatures("tnum").TextColor(p.Success)
+					ui.Textf("+%d", rec.AddedLines).Style(s.FontSize(p.FS(10.5)), s.FontFeatures("tnum"), s.TextColor(p.Success))
 				}
 				if rec.RemovedLines > 0 {
-					ui.Text(c, fmt.Sprintf("-%d", rec.RemovedLines)).FontSize(p.FS(10.5)).FontFeatures("tnum").TextColor(p.Danger)
+					ui.Textf("-%d", rec.RemovedLines).Style(s.FontSize(p.FS(10.5)), s.FontFeatures("tnum"), s.TextColor(p.Danger))
 				}
 			})
 		})
 	})
-	if btn.Clicked() {
-		m.selectedChangeID = rec.ID
-	}
+	btn.OnClick(uikit.Action(func() {
+		if m.selectedChangeID != recID {
+			m.selectedChangeID = recID
+			if m.historySummaryScroll != nil {
+				m.historySummaryScroll.ScrollTo(0, 0)
+			}
+			m.historyRev.Bump()
+		}
+	}))
 }
 
-func (m *Controller) renderChangeLogDetail(c *ui.Context, p uikit.Palette, rec appcfg.ChangeRecord) {
+func (m *Controller) renderChangeLogDetail(p uikit.Palette, rec appcfg.ChangeRecord) {
 	catLbl, catBg, catFg := historyCategoryMeta(rec.Category, p)
 	actionText := changeActionLabel(rec)
 	snapStatus, snapReady := m.ensureHistorySnapChecked(rec)
+	fullEntry := m.ensureHistoryFullDiff(rec)
 
-	// 顶部信息卡
-	ui.Column(c).FillWidth().Padding(14, 16).Gap(10).Radius(p.CardRadius).Background(p.Card).Border(1, p.Border).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-			uikit.RenderBadge(c, p, catBg, catFg, catLbl)
-			ui.Text(c, actionText).FontSize(p.FS(15)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-			ui.Text(c, m.formatDateTimeWithTZ(rec.Timestamp)).FontSize(p.FS(11)).FontFeatures("tnum").TextColor(p.TextMuted)
+	// 1. 顶部紧凑元数据卡（固定置顶不随 Diff 滚动消失，确保路径复制与一键回退随时可达）
+	ui.Column().Selectable().Style(
+		s.Width(s.Fill), s.NoShrink(true), s.Padding(12, 14), s.Gap(8),
+		s.Radius(p.CardRadius), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border),
+	).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+			uikit.RenderBadge(p, catBg, catFg, catLbl)
+			ui.Text(actionText).Style(s.FontSize(p.FS(14.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.MinWidth(140))
+			ui.Text(m.formatDateTimeWithTZ(rec.Timestamp)).Style(s.FontSize(p.FS(11)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
 		})
 		if rec.Summary != "" {
-			ui.Text(c, rec.Summary).FontSize(p.FS(12.5)).TextColor(p.TextSecondary)
+			ui.Text(rec.Summary).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextSecondary))
 		}
-		ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+		ui.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
 			if rec.AgentName != "" {
-				uikit.RenderBadge(c, p, p.SurfaceSub, p.Text, rec.AgentName)
+				uikit.RenderBadge(p, p.SurfaceSub, p.Text, rec.AgentName)
 			}
 			if rec.EnvLabel != "" {
-				uikit.RenderBadge(c, p, p.SurfaceSub, p.TextSecondary, rec.EnvLabel)
+				uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, rec.EnvLabel)
 			}
 			if !snapReady {
-				uikit.RenderBadge(c, p, p.SurfaceSub, p.TextMuted, i18n.T("t_common_loading"))
+				uikit.RenderBadge(p, p.SurfaceSub, p.TextMuted, i18n.T("t_common_loading"))
 			} else if snapStatus.Exists {
-				uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_history_tag_rollbackable"))
+				uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_history_tag_rollbackable"))
 			} else if rec.CanRollback {
-				uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.T("t_history_badge_no_snapshot"))
+				uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_history_badge_no_snapshot"))
 			}
-		})
-		if rec.TargetPath != "" {
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Padding(6, 9).Radius(7).Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-				ui.Icon(c, uikit.IconRules).Size(12.5, 12.5).TextColor(p.TextMuted).Shrink(0)
-				ui.Text(c, rec.TargetPath).FontSize(p.FS(11)).Font(p.Mono()).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine()
-				uikit.RenderCopyIconButton(c, p, "hist-cp-path", i18n.T("t_history_copy_target_path"), rec.TargetPath, m.copyToClipboard)
-			})
-		}
-
-		// 回滚与还原初始基准操作栏
-		ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
+			ui.Spacer()
 			canRB := rec.CanRollback && (!snapReady || snapStatus.Exists)
 			if canRB {
-				if uikit.RenderPrimaryAction(c, p, "hist-rb-"+rec.ID, uikit.IconHistory, i18n.T("t_history_btn_rollback")) {
+				uikit.RenderPrimaryAction(p, "hist-rb-"+rec.ID, uikit.IconHistory, i18n.T("t_history_btn_rollback"), func() {
 					recCopy := rec
 					if m.host != nil {
 						m.host.Confirm(host.ConfirmSpec{
@@ -261,10 +406,10 @@ func (m *Controller) renderChangeLogDetail(c *ui.Context, p uikit.Palette, rec a
 					} else {
 						m.rollbackChangeRecordAsync(recCopy)
 					}
-				}
+				})
 			}
 			if snapReady && snapStatus.HasBase && rec.AgentID != "" && rec.TargetPath != "" {
-				if uikit.RenderPillButton(c, p, "hist-base-"+rec.ID, uikit.IconRefresh, i18n.T("t_history_btn_restore_baseline"), false) {
+				uikit.RenderPillButton(p, "hist-base-"+rec.ID, uikit.IconRefresh, i18n.T("t_history_btn_restore_baseline"), false, func() {
 					recCopy := rec
 					if m.host != nil {
 						m.host.Confirm(host.ConfirmSpec{
@@ -278,39 +423,265 @@ func (m *Controller) renderChangeLogDetail(c *ui.Context, p uikit.Palette, rec a
 							},
 						})
 					}
-				}
+				})
 			}
 		})
+		if rec.TargetPath != "" {
+			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Padding(5, 9), s.Radius(7), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+				ui.Icon(uikit.IconRules).Style(uikit.SizeAttr(12.5, 12.5), s.TextColor(p.TextMuted), s.NoShrink(true))
+				ui.Text(rec.TargetPath).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.TextColor(p.Text), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+				uikit.RenderCopyIconButton(p, "hist-cp-path", i18n.T("t_history_copy_target_path"), rec.TargetPath, m.copyToClipboard)
+			})
+		}
 	})
 
-	// 差异预览区
-	if strings.TrimSpace(rec.DiffPreview) != "" {
-		ui.Column(c).FillWidth().Padding(14, 16).Gap(8).Radius(p.CardRadius).Background(p.Card).Border(1, p.Border).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Text(c, i18n.T("t_history_diff_title")).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-				if rec.AddedLines > 0 {
-					uikit.RenderTinyTag(c, p, p.SuccessSoft, p.Success, fmt.Sprintf("+%d", rec.AddedLines))
+	// 2. 占满剩余全部空间的独立窗口内滚动 Diff 面板（支持快照完整差异 + 统一/分栏切换 + 虚拟化摘要滚动）
+	m.renderChangeLogDiffWindow(p, rec, fullEntry)
+}
+
+func historyDiffSourceBadge(kind string) string {
+	switch kind {
+	case "next_snapshot":
+		return i18n.T("t_history_diff_src_next_snap")
+	case "current_file":
+		return i18n.T("t_history_diff_src_current_file")
+	case "deleted_file":
+		return i18n.T("t_history_diff_src_deleted_file")
+	default:
+		return ""
+	}
+}
+
+func (m *Controller) renderChangeLogDiffWindow(p uikit.Palette, rec appcfg.ChangeRecord, full *historyFullDiffEntry) {
+	choice, choices, hasChoices := m.selectedHistoryDiffChoice(rec)
+	mode := m.effectiveHistoryDiffMode(rec, full)
+	hasPreview := strings.TrimSpace(rec.DiffPreview) != ""
+
+	addCount, delCount := rec.AddedLines, rec.RemovedLines
+	if mode == "full" && full != nil && full.Available && !full.Identical {
+		addCount, delCount = full.AddedLines, full.RemovedLines
+	}
+
+	ui.Column().Style(
+		s.Width(s.Fill), s.Grow(1), s.MinHeight(0),
+		s.Radius(p.CardRadius), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Overflow(s.Clip),
+	).Children(func() {
+		// 固定 Diff 工具栏：标题、精确行数统计、完整/摘要切换、统一/分栏/换行与复制
+		ui.Row().Style(
+			s.Width(s.Fill), s.NoShrink(true), s.Padding(8, 12), s.Gap(6), s.Align(s.Center), s.Wrap(true),
+			s.Background(p.SurfaceSub.Alpha(0.5)), s.BorderColor(p.Divider), s.BorderWidth(0, 0, 1, 0),
+		).Children(func() {
+			ui.Icon(uikit.IconDiff).Style(uikit.SizeAttr(13.5, 13.5), s.TextColor(p.Accent), s.NoShrink(true))
+			ui.Text(i18n.T("t_history_diff_title")).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
+			if addCount > 0 {
+				uikit.RenderTinyTag(p, p.SuccessSoft, p.Success, fmt.Sprintf("+%d", addCount))
+			}
+			if delCount > 0 {
+				uikit.RenderTinyTag(p, p.DangerSoft, p.Danger, fmt.Sprintf("-%d", delCount))
+			}
+			if mode == "full" && full != nil {
+				if srcLbl := historyDiffSourceBadge(full.CompareKind); srcLbl != "" {
+					uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, srcLbl)
 				}
-				if rec.RemovedLines > 0 {
-					uikit.RenderTinyTag(c, p, p.DangerSoft, p.Danger, fmt.Sprintf("-%d", rec.RemovedLines))
-				}
-			})
-			ui.Column(c).FillWidth().Padding(10, 12).Gap(2).Radius(8).Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-				for idx, line := range strings.Split(rec.DiffPreview, "\n") {
-					col := p.TextSecondary
-					bg := ui.Transparent
-					if strings.HasPrefix(line, "+") {
-						col = p.Success
-						bg = p.SuccessSoft.Alpha(0.35)
-					} else if strings.HasPrefix(line, "-") {
-						col = p.Danger
-						bg = p.DangerSoft.Alpha(0.35)
+			}
+
+			ui.Spacer()
+
+			if full != nil && hasPreview {
+				uikit.RenderToggleChip(p, "hist-diff-full-"+rec.ID, i18n.T("t_history_diff_mode_full"), mode == "full", func() {
+					if m.historyDiffModeOverride == nil {
+						m.historyDiffModeOverride = map[string]string{}
 					}
-					ui.Box(c.Key(fmt.Sprintf("diff-%s-%d", rec.ID, idx))).FillWidth().Padding(1, 6).Radius(3).Background(bg).Children(func() {
-						ui.Text(c, line).Font(p.Mono()).FontSize(p.FS(11)).TextColor(col)
+					m.historyDiffModeOverride[rec.ID] = "full"
+					m.historyRev.Bump()
+				})
+				uikit.RenderToggleChip(p, "hist-diff-sum-"+rec.ID, i18n.T("t_history_diff_mode_summary"), mode == "preview", func() {
+					if m.historyDiffModeOverride == nil {
+						m.historyDiffModeOverride = map[string]string{}
+					}
+					m.historyDiffModeOverride[rec.ID] = "preview"
+					m.historyRev.Bump()
+				})
+			}
+
+			if mode == "full" && full != nil && full.Available && !full.Identical {
+				uikit.RenderToggleChip(p, "hist-diff-unified", i18n.T("t_codews_ext_diff_unified"), m.historyDiffLayout == editor.DiffUnified, func() {
+					if m.historyDiffLayout != editor.DiffUnified {
+						m.historyDiffLayout = editor.DiffUnified
+						rebuildHistoryDiffViewer(full, m.historyDiffLayout, m.historyDiffWrap)
+						m.historyRev.Bump()
+					}
+				})
+				uikit.RenderToggleChip(p, "hist-diff-split", i18n.T("t_codews_ext_diff_split"), m.historyDiffLayout == editor.DiffSplit, func() {
+					if m.historyDiffLayout != editor.DiffSplit {
+						m.historyDiffLayout = editor.DiffSplit
+						rebuildHistoryDiffViewer(full, m.historyDiffLayout, m.historyDiffWrap)
+						m.historyRev.Bump()
+					}
+				})
+				uikit.RenderToggleChip(p, "hist-diff-wrap", i18n.T("t_agents_raw_soft_wrap"), m.historyDiffWrap, func() {
+					m.historyDiffWrap = !m.historyDiffWrap
+					if full.Viewer != nil {
+						full.Viewer.Wrap = m.historyDiffWrap
+						full.Viewer.Refresh()
+					}
+					m.historyRev.Bump()
+				})
+			}
+
+			if hasPreview || (full != nil && full.Available) {
+				ui.DynamicOn(func() bool {
+					m.historyRev.Track()
+					return full != nil && full.Copying
+				}, func(copying bool) {
+					label := i18n.T("t_common_copy")
+					if copying {
+						label = i18n.T("t_common_loading")
+					}
+					uikit.RenderPillButton(p, "hist-diff-copy-"+rec.ID, uikit.IconCopy, label, false, func() {
+						m.copyHistoryDiff(rec, full, mode)
+					}).Disabled(copying)
+				})
+			}
+		})
+
+		// 即使当前文件缺失历史版本，其他文件仍可单独查看。
+		if hasChoices && len(choices) > 1 {
+			ui.Row().Style(
+				s.Width(s.Fill), s.NoShrink(true), s.Padding(6, 12), s.Gap(5), s.Wrap(true), s.Align(s.Center),
+				s.BorderColor(p.Divider), s.BorderWidth(0, 0, 1, 0),
+			).Children(func() {
+				for idx, c := range choices {
+					cTarget := c.TargetPath
+					uikit.RenderToggleChip(p, fmt.Sprintf("hist-file-%s-%d", rec.ID, idx), c.Label, cTarget == choice.TargetPath, func() {
+						if m.historyFullDiffFile == nil {
+							m.historyFullDiffFile = map[string]string{}
+						}
+						m.historyFullDiffFile[rec.ID] = cTarget
+						if m.historyDiffModeOverride == nil {
+							m.historyDiffModeOverride = map[string]string{}
+						}
+						m.historyDiffModeOverride[rec.ID] = "full"
+						m.historyRev.Bump()
 					})
 				}
 			})
+		}
+		if mode == "preview" && full != nil && full.Ready && !full.Available && full.ErrKey != "" {
+			ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(8, 12), s.Gap(7), s.Align(s.Center), s.Background(p.WarningSoft)).Children(func() {
+				ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(13, 13), s.NoShrink(true), s.TextColor(p.Warning))
+				ui.Text(i18n.T(full.ErrKey)).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary))
+			})
+		}
+
+		// 独立窗口内滚动视口：不撑高外层容器，确保滚轮/滚动条始终在 Diff 卡片内顺滑滚动
+		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+			if mode == "full" {
+				m.renderChangeLogFullDiffBody(p, rec, choice.TargetPath, full, hasPreview)
+				return
+			}
+			m.renderChangeLogSummaryDiffBody(p, rec)
 		})
+	})
+}
+
+func (m *Controller) renderChangeLogFullDiffBody(p uikit.Palette, rec appcfg.ChangeRecord, targetPath string, full *historyFullDiffEntry, hasPreview bool) {
+	if full == nil || full.Loading {
+		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(8), s.Padding(24)).Children(func() {
+			uikit.RenderLoadingDots("hist-diff-loading", p.Accent, 4)
+			ui.Text(i18n.T("t_history_diff_full_loading")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextMuted))
+		})
+		return
 	}
+	if !full.Available {
+		msg := full.ErrRaw
+		if full.ErrKey != "" {
+			msg = i18n.T(full.ErrKey)
+		}
+		if msg == "" {
+			msg = i18n.T("t_history_diff_empty")
+		}
+		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(10), s.Padding(24)).Children(func() {
+			ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(22, 22), s.TextColor(p.Warning))
+			ui.Text(msg).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextSecondary))
+			if hasPreview {
+				uikit.RenderPillButton(p, "hist-diff-fallback-sum", uikit.IconDiff, i18n.T("t_history_diff_mode_summary"), false, func() {
+					if m.historyDiffModeOverride == nil {
+						m.historyDiffModeOverride = map[string]string{}
+					}
+					m.historyDiffModeOverride[rec.ID] = "preview"
+					m.historyRev.Bump()
+				})
+			}
+		})
+		return
+	}
+	if full.Identical || full.Viewer == nil {
+		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(10), s.Padding(24)).Children(func() {
+			ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(22, 22), s.TextColor(p.Success))
+			ui.Text(i18n.T("t_history_detail_already_matches_snap")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextSecondary))
+			if hasPreview {
+				uikit.RenderPillButton(p, "hist-diff-view-sum", uikit.IconDiff, i18n.T("t_history_diff_mode_summary"), false, func() {
+					if m.historyDiffModeOverride == nil {
+						m.historyDiffModeOverride = map[string]string{}
+					}
+					m.historyDiffModeOverride[rec.ID] = "preview"
+					m.historyRev.Bump()
+				})
+			}
+		})
+		return
+	}
+
+	full.Viewer.Layout = m.historyDiffLayout
+	full.Viewer.Wrap = m.historyDiffWrap
+	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+		editor.DiffView(full.Viewer).Key(fmt.Sprintf("hist-full-diff-%s-%s-%d", rec.ID, targetPath, m.historyDiffLayout)).Style(s.Grow(1), s.Width(s.Fill))
+	})
+}
+
+type historySummaryDiffLine struct {
+	idx  int
+	text string
+}
+
+func (m *Controller) renderChangeLogSummaryDiffBody(p uikit.Palette, rec appcfg.ChangeRecord) {
+	if strings.TrimSpace(rec.DiffPreview) == "" {
+		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(8), s.Padding(24)).Children(func() {
+			ui.Icon(uikit.IconDiff).Style(uikit.SizeAttr(22, 22), s.TextColor(p.TextMuted))
+			ui.Text(i18n.T("t_history_diff_empty")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextMuted))
+		})
+		return
+	}
+
+	rawLines := strings.Split(rec.DiffPreview, "\n")
+	items := make([]historySummaryDiffLine, len(rawLines))
+	for i, ln := range rawLines {
+		items[i] = historySummaryDiffLine{idx: i, text: ln}
+	}
+	if m.historySummaryScroll == nil {
+		m.historySummaryScroll = ui.NewScrollState()
+	}
+
+	ui.List(items, func(it historySummaryDiffLine) int { return it.idx }, func(it historySummaryDiffLine, _ ui.ListRow) {
+		line := it.text
+		col := p.TextSecondary
+		bg := s.Transparent
+		if strings.HasPrefix(line, "+") {
+			col = p.Success
+			bg = p.SuccessSoft.Alpha(0.35)
+		} else if strings.HasPrefix(line, "-") {
+			col = p.Danger
+			bg = p.DangerSoft.Alpha(0.35)
+		}
+		ui.Row().Selectable().Key(fmt.Sprintf("diff-%s-%d", rec.ID, it.idx)).Style(
+			s.Width(s.Fill), s.Padding(1, 8), s.Gap(8), s.Align(s.Start), s.Radius(3), s.Background(bg),
+		).Direction(ui.LeftToRight).Children(func() {
+			ui.Textf("%3d", it.idx+1).Style(
+				s.Width(30), s.NoShrink(true), s.Font(p.Mono()), s.FontSize(p.FS(10)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true),
+			)
+			ui.Text(line).Style(s.Font(p.Mono()), s.FontSize(p.FS(11)), s.TextColor(col), s.Grow(1), s.MinWidth(0))
+		})
+	}).EstimatedRowHeight(20).Key("hist-summary-list-"+rec.ID).TrackScroll(m.historySummaryScroll).
+		Style(s.Width(s.Fill), s.Grow(1), s.Height(s.Fill), s.MinHeight(0), s.Padding(8, 10), s.Gap(1), s.Background(p.SurfaceSub.Alpha(0.35)))
 }

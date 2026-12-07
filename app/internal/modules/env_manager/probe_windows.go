@@ -81,6 +81,8 @@ func ScanEnvironmentWithOptions(ctx context.Context, env envscan.Environment, op
 }
 
 func scanWindowsEnvironment(ctx context.Context, env envscan.Environment, start time.Time, opts ScanOptions) EnvReport {
+	InvalidateToolVersionCache()
+	ctx = withToolVersionCache(ctx)
 	winEnv := ReadWinEnvState()
 	report := EnvReport{
 		Env:       env,
@@ -100,7 +102,18 @@ func scanWindowsEnvironment(ctx context.Context, env envscan.Environment, start 
 		report.Shell = "Windows PowerShell (powershell.exe)"
 	}
 
-	// 并发探测核心运行时与工具链 + 多版本深度发现 + PATH 命令遮蔽诊断
+	// 预先在微秒级无子进程读取 npm registry / prefix，使全部探测可收敛为单趟并发 DAG
+	_, npmLookErr := exec.LookPath("npm")
+	npmLikelyInstalled := npmLookErr == nil || findWindowsFallbackToolPath(env, "npm") != ""
+	npmRegFast := ""
+	npmPrefixFast := ""
+	if npmLikelyInstalled {
+		npmRegFast = readNpmRegistryFast(env)
+		npmPrefixFast = resolveNpmGlobalPrefixFast(env)
+	}
+
+	// 单趟并发 DAG：核心运行时 + 多版本深度发现 + PATH 命令遮蔽 + 全部 Agent CLI + 多生态镜像源同时执行
+	// （重叠二进制版本探测由 probeBinaryVersionCached 的 (path, mtime, size) 缓存与 singleflight 自动合并）
 	tools := make([]ToolInfo, len(coreToolSpecs))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 10)
@@ -116,7 +129,8 @@ func scanWindowsEnvironment(ctx context.Context, env envscan.Environment, start 
 
 	var runtimeGroups []RuntimeGroup
 	var shadows []CommandShadow
-	wg.Add(2)
+	var mirrors []EcoMirrorStatus
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		runtimeGroups = DiscoverRuntimeGroups(ctx, env, winEnv, opts.ExtraScanDirs)
@@ -125,42 +139,11 @@ func scanWindowsEnvironment(ctx context.Context, env envscan.Environment, start 
 		defer wg.Done()
 		shadows = ScanCommandShadows(winEnv)
 	}()
+	go func() {
+		defer wg.Done()
+		mirrors = ProbeEcoMirrors(ctx, env, winEnv, npmRegFast)
+	}()
 
-	wg.Wait()
-	report.Tools = tools
-	report.RuntimeGroups = runtimeGroups
-	report.Shadows = shadows
-
-	// 如果 npm 可用，并发查询 registry 与全局 prefix
-	npmFound := false
-	for _, t := range tools {
-		if t.ID == "npm" && t.Installed {
-			npmFound = true
-			break
-		}
-	}
-	if npmFound {
-		var npmWG sync.WaitGroup
-		npmWG.Add(2)
-		go func() {
-			defer npmWG.Done()
-			if out, err := runHiddenCommand(ctx, 2500*time.Millisecond, "npm", "config", "get", "registry"); err == nil {
-				line := strings.TrimSpace(firstLine(out))
-				if strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://") {
-					report.NpmRegistry = line
-				}
-			}
-		}()
-		go func() {
-			defer npmWG.Done()
-			if out, err := runHiddenCommand(ctx, 2500*time.Millisecond, "npm", "prefix", "-g"); err == nil {
-				report.NpmGlobalPrefix = strings.TrimSpace(firstLine(out))
-			}
-		}()
-		npmWG.Wait()
-	}
-
-	// 并发探测全部内置 Agent CLI 安装与版本状态 + 多生态镜像源状态
 	catalog := registry.Catalog()
 	cliSpecs := make([]registry.AgentSpec, 0, len(catalog))
 	for _, sp := range catalog {
@@ -175,18 +158,67 @@ func scanWindowsEnvironment(ctx context.Context, env envscan.Environment, start 
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			agentCLIs[idx] = probeWindowsAgentCLI(ctx, env, spec, report.NpmGlobalPrefix)
+			agentCLIs[idx] = probeWindowsAgentCLI(ctx, env, spec, npmPrefixFast)
 		}(i, sp)
 	}
-	var mirrors []EcoMirrorStatus
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		mirrors = ProbeEcoMirrors(ctx, env, winEnv, report.NpmRegistry)
-	}()
+
 	wg.Wait()
-	report.AgentCLIs = agentCLIs
+	report.Tools = tools
+	report.RuntimeGroups = runtimeGroups
+	report.Shadows = shadows
 	report.Mirrors = mirrors
+
+	// 若 npm 已安装但静态配置未解析到 registry 或全局 prefix，再按需兜底调用 npm CLI
+	npmFound := false
+	for _, t := range tools {
+		if t.ID == "npm" && t.Installed {
+			npmFound = true
+			break
+		}
+	}
+	if npmFound {
+		report.NpmRegistry = npmRegFast
+		report.NpmGlobalPrefix = npmPrefixFast
+		var npmWG sync.WaitGroup
+		if report.NpmRegistry == "" {
+			npmWG.Add(1)
+			go func() {
+				defer npmWG.Done()
+				if out, err := runHiddenCommand(ctx, 2500*time.Millisecond, "npm", "config", "get", "registry"); err == nil {
+					line := strings.TrimSpace(firstLine(out))
+					if strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://") {
+						report.NpmRegistry = line
+					}
+				}
+			}()
+		}
+		if report.NpmGlobalPrefix == "" {
+			npmWG.Add(1)
+			go func() {
+				defer npmWG.Done()
+				if out, err := runHiddenCommand(ctx, 2500*time.Millisecond, "npm", "prefix", "-g"); err == nil {
+					report.NpmGlobalPrefix = strings.TrimSpace(firstLine(out))
+				}
+			}()
+		}
+		npmWG.Wait()
+		if report.NpmRegistry != "" && npmRegFast == "" {
+			for i := range report.Mirrors {
+				if report.Mirrors[i].EcoID == "npm" && report.Mirrors[i].CurrentURL == "" {
+					report.Mirrors[i].CurrentURL = report.NpmRegistry
+					report.Mirrors[i].Available = true
+				}
+			}
+		}
+		if report.NpmGlobalPrefix != "" && npmPrefixFast == "" {
+			for i, sp := range cliSpecs {
+				if !agentCLIs[i].Installed {
+					agentCLIs[i] = probeWindowsAgentCLI(ctx, env, sp, report.NpmGlobalPrefix)
+				}
+			}
+		}
+	}
+	report.AgentCLIs = agentCLIs
 
 	report.PathDiags = buildWindowsPathDiagnostics(env, pathEntries, report.NpmGlobalPrefix)
 	report.ElapsedMs = time.Since(start).Milliseconds()
@@ -228,9 +260,13 @@ func probeWindowsTool(ctx context.Context, env envscan.Environment, spec toolSpe
 			ti.InPath = inPath
 			ti.Path = bashPath
 			ti.Status = ToolStatusOK
-			if out, err := runHiddenCommand(ctx, 2*time.Second, bashPath, "--version"); err == nil {
+			if out, ver, err := probeBinaryVersionCached(ctx, 2*time.Second, bashPath, "--version"); err == nil || strings.TrimSpace(out) != "" {
 				ti.RawVersion = strings.TrimSpace(firstLine(out))
-				ti.Version = ExtractVersion(out)
+				if ver != "" {
+					ti.Version = ver
+				} else {
+					ti.Version = ExtractVersion(out)
+				}
 			}
 			ti.Detail = i18n.T("t_envmgr_tool_git_bash_ready")
 		}
@@ -291,10 +327,14 @@ func probeWindowsTool(ctx context.Context, env envscan.Environment, spec toolSpe
 	}
 
 	if len(spec.VersionArgs) > 0 {
-		out, err := runHiddenCommand(ctx, 2500*time.Millisecond, exePath, spec.VersionArgs...)
+		out, ver, err := probeBinaryVersionCached(ctx, 2500*time.Millisecond, exePath, spec.VersionArgs...)
 		if err == nil || strings.TrimSpace(out) != "" {
 			ti.RawVersion = strings.TrimSpace(firstLine(out))
-			ti.Version = ExtractVersion(out)
+			if ver != "" {
+				ti.Version = ver
+			} else {
+				ti.Version = ExtractVersion(out)
+			}
 		}
 	}
 	return ti
@@ -355,9 +395,13 @@ func probeWindowsAgentCLI(ctx context.Context, env envscan.Environment, spec reg
 
 	// 跳过纯 GUI 启动器避免拉起窗口（cursor/zed 有时拉起编辑器）
 	if spec.ID != "cursor" && spec.ID != "zed" {
-		if out, err := runHiddenCommand(ctx, 2200*time.Millisecond, exePath, "--version"); err == nil || strings.TrimSpace(out) != "" {
+		if out, ver, err := probeBinaryVersionCached(ctx, 2200*time.Millisecond, exePath, "--version"); err == nil || strings.TrimSpace(out) != "" {
 			ti.RawVersion = strings.TrimSpace(firstLine(out))
-			ti.Version = ExtractVersion(out)
+			if ver != "" {
+				ti.Version = ver
+			} else {
+				ti.Version = ExtractVersion(out)
+			}
 		}
 	}
 	return ti
@@ -676,7 +720,38 @@ func AppendUserPathWithBackup(dir, snapDir string) (PathUpdateResult, error) {
 	return res, nil
 }
 
+var (
+	envBroadcastMu      sync.Mutex
+	envBroadcastRunning bool
+	envBroadcastPending bool
+)
+
 func broadcastEnvironmentChange() {
+	envBroadcastMu.Lock()
+	if envBroadcastRunning {
+		envBroadcastPending = true
+		envBroadcastMu.Unlock()
+		return
+	}
+	envBroadcastRunning = true
+	envBroadcastMu.Unlock()
+
+	go func() {
+		for {
+			sendEnvironmentSettingChangeOnce()
+			envBroadcastMu.Lock()
+			if !envBroadcastPending {
+				envBroadcastRunning = false
+				envBroadcastMu.Unlock()
+				return
+			}
+			envBroadcastPending = false
+			envBroadcastMu.Unlock()
+		}
+	}()
+}
+
+func sendEnvironmentSettingChangeOnce() {
 	envPtr, err := windows.UTF16PtrFromString("Environment")
 	if err != nil {
 		return
@@ -688,7 +763,7 @@ func broadcastEnvironmentChange() {
 		0,
 		uintptr(unsafe.Pointer(envPtr)),
 		smtoAbortIfHung,
-		1500,
+		500,
 		uintptr(unsafe.Pointer(&result)),
 	)
 }

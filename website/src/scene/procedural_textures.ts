@@ -19,7 +19,7 @@ function mulberry32(seed: number): () => number {
  * Generates an anisotropic brushed titanium roughness/bump texture for machined chassis parts.
  */
 export function createBrushedMetalTexture(): THREE.CanvasTexture {
-  const size = 512
+  const size = 256
   const canvas = document.createElement('canvas')
   canvas.width = size
   canvas.height = size
@@ -33,10 +33,10 @@ export function createBrushedMetalTexture(): THREE.CanvasTexture {
       ctx.fillStyle = `rgb(${lum},${lum},${lum})`
       ctx.fillRect(0, y, size, 1)
     }
-    for (let i = 0; i < 600; i++) {
+    for (let i = 0; i < 300; i++) {
       const y = rand() * size
       const x = rand() * size
-      const len = 40 + rand() * 180
+      const len = 24 + rand() * 96
       const alpha = 0.04 + rand() * 0.08
       ctx.fillStyle = rand() > 0.5 ? `rgba(255,255,255,${alpha})` : `rgba(0,0,0,${alpha})`
       ctx.fillRect(x, y, len, 1)
@@ -51,25 +51,31 @@ export function createBrushedMetalTexture(): THREE.CanvasTexture {
 }
 
 /**
- * Generates a 1024x1024 procedural silicon-glass wafer surface map + emissive circuit mask
- * for each of the 5 native storage engine layers.
+ * Generates a crisp 512x512 procedural silicon-glass wafer surface map + emissive circuit mask
+ * for each of the 5 native storage engine layers (4x less VRAM & Frame-0 paint work than 1024).
  */
 export function createWaferTextures(waferIndex: number): {
   map: THREE.CanvasTexture
   emissiveMap: THREE.CanvasTexture
 } {
   const layer = STORAGE_LAYERS[waferIndex] || STORAGE_LAYERS[0]
-  const size = 1024
+  const logicalSize = 1024
+  const pixelSize = 512
+  const scale = pixelSize / logicalSize
 
   const colorCanvas = document.createElement('canvas')
-  colorCanvas.width = size
-  colorCanvas.height = size
+  colorCanvas.width = pixelSize
+  colorCanvas.height = pixelSize
   const cctx = colorCanvas.getContext('2d')!
+  cctx.scale(scale, scale)
 
   const glowCanvas = document.createElement('canvas')
-  glowCanvas.width = size
-  glowCanvas.height = size
+  glowCanvas.width = pixelSize
+  glowCanvas.height = pixelSize
   const gctx = glowCanvas.getContext('2d')!
+  gctx.scale(scale, scale)
+
+  const size = logicalSize
 
   // Dark obsidian silicon substrate
   const grad = cctx.createLinearGradient(0, 0, size, size)
@@ -242,41 +248,65 @@ export function createWaferTextures(waferIndex: number): {
 }
 
 /**
- * Creates crisp metallic telemetry markings for the 8 flagship agent satellite caps.
+ * Packs all 8 flagship agent satellite caps into a single 4x2 GPU texture atlas
+ * (1 texture upload & 1 shared material instead of 8 separate CanvasTextures).
  */
-export function createAgentCapTexture(shortName: string, accentHex: string): THREE.CanvasTexture {
-  const size = 256
+export function createAgentCapsAtlasTexture(
+  satellites: ReadonlyArray<{ short: string; color: string }>
+): THREE.CanvasTexture {
+  const cols = 4
+  const rows = 2
+  const tile = 256
   const canvas = document.createElement('canvas')
-  canvas.width = size
-  canvas.height = size
+  canvas.width = cols * tile
+  canvas.height = rows * tile
   const ctx = canvas.getContext('2d')!
 
-  const grad = ctx.createRadialGradient(size * 0.4, size * 0.35, 12, size * 0.5, size * 0.5, size * 0.6)
-  grad.addColorStop(0, '#1e293b')
-  grad.addColorStop(1, '#090e19')
-  ctx.fillStyle = grad
-  ctx.fillRect(0, 0, size, size)
+  satellites.forEach((sat, idx) => {
+    const col = idx % cols
+    const row = Math.floor(idx / cols)
+    const ox = col * tile
+    const oy = row * tile
 
-  ctx.strokeStyle = accentHex
-  ctx.lineWidth = 10
-  ctx.beginPath()
-  ctx.roundRect(18, 18, size - 36, size - 36, 44)
-  ctx.stroke()
+    ctx.save()
+    ctx.translate(ox, oy)
 
-  ctx.fillStyle = accentHex
-  ctx.beginPath()
-  ctx.arc(size - 52, 52, 11, 0, Math.PI * 2)
-  ctx.fill()
+    const grad = ctx.createRadialGradient(
+      tile * 0.4,
+      tile * 0.35,
+      12,
+      tile * 0.5,
+      tile * 0.5,
+      tile * 0.6
+    )
+    grad.addColorStop(0, '#1e293b')
+    grad.addColorStop(1, '#090e19')
+    ctx.fillStyle = grad
+    ctx.fillRect(0, 0, tile, tile)
 
-  ctx.fillStyle = '#F8FAFC'
-  ctx.textAlign = 'center'
-  ctx.textBaseline = 'middle'
-  ctx.font = '800 44px "AgentDeck Nunito", system-ui, sans-serif'
-  ctx.fillText(shortName, size * 0.5, size * 0.52)
+    ctx.strokeStyle = sat.color
+    ctx.lineWidth = 10
+    ctx.beginPath()
+    ctx.roundRect(18, 18, tile - 36, tile - 36, 44)
+    ctx.stroke()
 
-  ctx.fillStyle = accentHex
-  ctx.font = '700 18px "JetBrains Mono", Consolas, monospace'
-  ctx.fillText('TIER-1', size * 0.5, size - 48)
+    ctx.fillStyle = sat.color
+    ctx.beginPath()
+    ctx.arc(tile - 52, 52, 11, 0, Math.PI * 2)
+    ctx.fill()
+
+    ctx.fillStyle = '#F8FAFC'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.font = '800 44px "AgentDeck Nunito", system-ui, sans-serif'
+    ctx.fillText(sat.short, tile * 0.5, tile * 0.52)
+
+    ctx.fillStyle = sat.color
+    ctx.font = '700 18px "JetBrains Mono", Consolas, monospace'
+    ctx.fillText('TIER-1', tile * 0.5, tile - 48)
+
+    ctx.restore()
+  })
 
   const tex = new THREE.CanvasTexture(canvas)
   tex.colorSpace = THREE.SRGBColorSpace
@@ -328,16 +358,22 @@ export function createDialRingTexture(): THREE.CanvasTexture {
 }
 
 /**
- * Synchronous Frame-0 AgentDeck Home Console canvas texture so the floating 3D GPU screen
- * NEVER renders black even for a single frame while high-res 2x WebP captures decode.
+ * Synchronous Frame-0 AgentDeck Home Console canvas texture (aspect-matched 640x400)
+ * so the floating 3D GPU screen NEVER renders black while high-res 2x WebP captures decode.
  */
 export function createInstantHomeScreenTexture(isLight: boolean): THREE.CanvasTexture {
-  const w = 1024
-  const h = 640
+  const logicalW = 1024
+  const logicalH = 640
+  const pixelW = 640
+  const pixelH = 400
   const canvas = document.createElement('canvas')
-  canvas.width = w
-  canvas.height = h
+  canvas.width = pixelW
+  canvas.height = pixelH
   const ctx = canvas.getContext('2d')!
+  ctx.scale(pixelW / logicalW, pixelH / logicalH)
+
+  const w = logicalW
+  const h = logicalH
 
   // Base window surface
   ctx.fillStyle = isLight ? '#EEF2F7' : '#0E131F'

@@ -37,6 +37,10 @@ func (o *otherBackend) ReadRegValue(root, path, name string) (RegSnapshotValue, 
 	return RegSnapshotValue{Root: root, Path: path, Name: name}, nil
 }
 
+func (o *otherBackend) ReadRegTree(root, path string) (RegTreeSnapshot, error) {
+	return RegTreeSnapshot{Root: root, Path: path}, nil
+}
+
 func (o *otherBackend) RegKeyExists(_, _ string) (bool, error) { return false, nil }
 func (o *otherBackend) ApplyRegOps(_ []RegOp) error {
 	return i18n.NewError("t_wintweak_err_windows_only", "仅支持 Windows 平台", nil, nil)
@@ -70,5 +74,8 @@ func (o *otherBackend) OpenHostsFile() error {
 	return i18n.NewError("t_wintweak_err_windows_only", "仅支持 Windows 平台", nil, nil)
 }
 func (o *otherBackend) RelaunchAsAdmin() error {
+	return i18n.NewError("t_wintweak_err_windows_only", "仅支持 Windows 平台", nil, nil)
+}
+func (o *otherBackend) CreateRestorePoint(_ context.Context, _ string) error {
 	return i18n.NewError("t_wintweak_err_windows_only", "仅支持 Windows 平台", nil, nil)
 }

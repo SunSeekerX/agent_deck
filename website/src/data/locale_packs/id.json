@@ -1,0 +1,221 @@
+{
+  "brandSub": "Pusat Kendali GPU Native untuk AI Coding Agent",
+  "nav": {
+    "stage": "Panggung 3D",
+    "previews": "Tampilan",
+    "features": "Fitur",
+    "storage": "Mesin 5 Lapis",
+    "ecosystem": "31 Agen",
+    "architecture": "Arsitektur",
+    "download": "Unduh v1"
+  },
+  "actions": {
+    "downloadNow": "Unduh Windows v1",
+    "enterExplode": "Tampilan Ledak 3D",
+    "enterPureMode": "Studio 3D Layar Penuh",
+    "exitPureMode": "Keluar Studio (Esc)",
+    "browserFullscreen": "Layar penuh",
+    "exitBrowserFullscreen": "Keluar layar penuh",
+    "hideHud": "Sembunyikan HUD (H)",
+    "showHud": "Tampilkan kontrol (H)",
+    "exportSnapshot": "Simpan Cuplikan HD",
+    "snapshotSaved": "PNG tersimpan",
+    "speedLabel": "Kecepatan alur",
+    "resetCamera": "Reset sudut",
+    "autoRotateOn": "Hentikan putar",
+    "autoRotateOff": "Putar otomatis",
+    "hotspotsOn": "Sembunyikan pin",
+    "hotspotsOff": "Tampilkan pin",
+    "themeToLight": "Mode Terang",
+    "themeToDark": "Mode Gelap",
+    "langSwitch": "EN",
+    "copy": "Salin",
+    "copied": "Tersalin",
+    "inspectIn3d": "Fokus lapisan ini di 3D",
+    "zoomIn": "Perbesar",
+    "zoomOut": "Perkecil"
+  },
+  "appearancePanel": {
+    "buttonLabel": "Tema",
+    "menuLabel": "Menu",
+    "system": "Sistem",
+    "dark": "Gelap",
+    "light": "Terang",
+    "modern": "Modern",
+    "guofeng": "Oriental",
+    "classic": "Klasik",
+    "autoLang": "Ikuti bahasa sistem",
+    "syncHint": "Semua 17 tema dan mode gelap/terang tersimpan otomatis dan menyinkronkan pencahayaan panggung 3D."
+  },
+  "hero": {
+    "eyebrow": "GO 1.27 · MYGO NATIVE GPU UI · TANPA WEBVIEW2 · RILIS V1",
+    "titleLine1": "Pusat Kendali GPU Native",
+    "titleLine2": "untuk Setiap AI Coding Agent",
+    "subtitle": "Tanpa beban memori Electron atau WebView2. Workbench GPU murni Go yang menyatukan 31 agen AI di Windows, WSL, dan SSH — lengkap dengan mesin data 5 lapis, gateway 6 protokol, dan menara terminal Ghostty.",
+    "dragHint": "Seret 360° untuk memutar · Tekan F untuk Studio 3D penuh · Klik pin untuk detail",
+    "pureStudioTitle": "AgentDeck Nexus Rig · Studio 3D Murni",
+    "pureStudioHint": "Seret kiri putar · Gulir zoom · Seret kanan geser · Klik ganda reset · H HUD · Esc keluar",
+    "kpiStrip": [
+      {
+        "value": "31",
+        "label": "AI Coding Agent terkelola"
+      },
+      {
+        "value": "20",
+        "label": "Modul vertikal mandiri"
+      },
+      {
+        "value": "5 Lapis",
+        "label": "Mesin data lokal terpadu"
+      },
+      {
+        "value": "0 MB",
+        "label": "Beban WebView2 / Electron"
+      },
+      {
+        "value": "2.35d",
+        "label": "Pindai NTFS MFT (3,17jt file)"
+      },
+      {
+        "value": "16 Bhs.",
+        "label": "Ganti langsung + Arab RTL"
+      }
+    ]
+  },
+  "controls": {
+    "cameraGroup": "Sudut kamera",
+    "materialGroup": "Mode Shader / Bahan",
+    "explodeLabel": "Bongkar 3D",
+    "displayGroup": "Layar 3D aktif",
+    "presets": {
+      "overview": "Ringkasan inti",
+      "storage": "Tumpukan 5 lapis",
+      "gateway": "Hub protokol",
+      "workstation": "Layar GPU",
+      "blueprint": "Topologi atas"
+    },
+    "materials": {
+      "obsidian": "Logam Obsidian",
+      "ceramic": "Keramik Terang",
+      "wireframe": "Rangka CAD",
+      "hologram": "Hologram X-Ray"
+    },
+    "screens": {
+      "agents_dark": "Konfig Agen",
+      "terminal_dark": "Menara Terminal",
+      "gateway_dark": "Gateway GW",
+      "software_dark": "Kelola Aplikasi",
+      "agents_light": "Mode Terang",
+      "canvas_light": "Kanvas Tak Terbatas"
+    }
+  },
+  "previews": {
+    "eyebrow": "REAL 2X NATIVE GPU CAPTURE",
+    "title": "Tangkapan Asli Tanpa Filter · Langsung dari GPU",
+    "subtitle": "Diambil langsung dari perender GPU 2560×1600 AgentDeck: mode gelap dan terang, kanvas tak terbatas, menara terminal, gateway protokol, pengelola perangkat lunak, dan RTL 16 bahasa.",
+    "nativeResLabel": "Resolusi tangkapan asli",
+    "pipelineLabel": "Pipeline grafis",
+    "inspectOn3d": "Tampilkan di layar mengambang 3D",
+    "items": [
+      {
+        "id": "agents_dark",
+        "tab": "Konsol Agen",
+        "badge": "Gelap · Ganti upstream 1 klik",
+        "title": "Deteksi 31 agen & peralihan profil multi-berkas atomik",
+        "desc": "Mengenali Desktop, IDE, CLI, dan ekstensi beserta kredensial OAuth/API aktif dengan pemantauan pembaruan versi resmi.",
+        "src": "./previews/agents_dark.webp"
+      },
+      {
+        "id": "terminal_dark",
+        "tab": "Menara Terminal",
+        "badge": "ConPTY + Ghostty VT",
+        "title": "Sesi WSL Agent paralel × Laci layanan Windows",
+        "desc": "Dirancang untuk menjalankan banyak agen WSL bersama server PowerShell dengan grid 2×2, radar status, dan lompat baris VS Code.",
+        "src": "./previews/terminal_dark.webp"
+      },
+      {
+        "id": "canvas_light",
+        "tab": "Kanvas Tak Terbatas",
+        "badge": "Terang · Tahan Spasi untuk geser",
+        "title": "Editor kode tetap + kanvas terminal spasial 120fps",
+        "desc": "Kode tetap tajam tanpa penskalaan sementara terminal yang tertutup otomatis mengecil ke bilah 34px demi kelancaran 120fps.",
+        "src": "./previews/canvas_light.webp"
+      },
+      {
+        "id": "gateway_dark",
+        "tab": "Gateway Protokol",
+        "badge": "6 protokol · Telemetri DuckDB",
+        "title": "Routing, agregasi, dan failover selaras protokol resmi",
+        "desc": "Mode Direct, Routing, dan Aggregation dengan terjemahan SSE Claude, OpenAI, Gemini, Grok, Kiro serta pemutus 429/5xx.",
+        "src": "./previews/gateway_dark.webp"
+      },
+      {
+        "id": "sessions_light",
+        "tab": "Riwayat Terpadu",
+        "badge": "Pencarian hibrida Zvec + FTS5",
+        "title": "Pusat pencarian memori seluruh agen lintas Windows & WSL",
+        "desc": "Markdown GPU asli, rantai penalaran lipat, statistik diff, dan lanjutkan sesi 1 klik di terminal bawaan.",
+        "src": "./previews/sessions_light.webp"
+      },
+      {
+        "id": "software_dark",
+        "tab": "Manajer Aplikasi",
+        "badge": "Pindai 18ms · Pembersihan mendalam",
+        "title": "Inventaris Win32/Store kilat & pembersihan sisa bertingkat",
+        "desc": "Mengenali MSI, Inno, NSIS, WiX, Squirrel, dan AppX dengan hapus senyap massal, perlindungan Recycle Bin, dan cadangan registri.",
+        "src": "./previews/software_dark.webp"
+      },
+      {
+        "id": "about_rtl_ar",
+        "tab": "16 Bahasa & RTL",
+        "badge": "Pencerminan penuh bahasa Arab",
+        "title": "Ganti langsung 16 bahasa tanpa restart dengan font terpadu",
+        "desc": "Katalog JSON datar O(1) tanpa kunci dan tata letak Arab RTL penuh sambil menjaga kode, jalur, dan API Key tetap LTR.",
+        "src": "./previews/about_rtl_ar.webp"
+      }
+    ]
+  },
+  "bento": {
+    "eyebrow": "CAPABILITY MATRIX · 20 VERTICAL MODULES",
+    "title": "Kedalaman rekayasa dari konfigurasi AI hingga operasi OS",
+    "subtitle": "Bukan sekadar pembungkus web — setiap subsistem dibangun langsung di atas API OS asli dan spesifikasi CLI resmi."
+  },
+  "storage": {
+    "eyebrow": "FIVE-TIER EMBEDDED DATA ENGINE",
+    "title": "Redis, SQL, LSM, ClickHouse & pencarian vektor dalam satu biner",
+    "subtitle": "Tanpa layanan eksternal; versi portabel mengisolasi seluruh data di .\\data\\. Klik lapisan mana pun untuk melihat wafer 3D-nya."
+  },
+  "ecosystem": {
+    "eyebrow": "31 AI AGENTS · WINDOWS + WSL + SSH",
+    "title": "Semua 31 agen AI pemrograman utama dalam satu konsol native",
+    "subtitle": "8 driver mendalam Tier-1 + 23 driver deklaratif lengkap dengan ikon resmi bawaan dan filter instan.",
+    "filterAll": "Semua 31 Agen",
+    "filterCore": "8 Utama",
+    "filterExtended": "23 Tambahan",
+    "searchPlaceholder": "Cari nama agen, format konfig, atau protokol…"
+  },
+  "architecture": {
+    "eyebrow": "CLEAN SLATE MODULAR MONOLITH · GO AST GUARDED",
+    "title": "Empat lapisan konsentris + 20 blok fitur tanpa saling impor",
+    "subtitle": "Dijaga ketat oleh uji Go AST di app/arch_guard_test.go: ketergantungan searah L0→L4 dan hapus 1 folder langsung mencabut fitur."
+  },
+  "download": {
+    "eyebrow": "RELEASE V1 · DUAL DISTRIBUTION · VERIFIED SHA256",
+    "title": "Distribusi ganda terverifikasi SHA256 & pembaruan aman",
+    "subtitle": "Versi bilangan bulat (v1 / v2 / v3) dengan snapshot otomatis sebelum upgrade lewat /releases/update-windows-amd64.json.",
+    "portableTitle": "Arsip Portabel (Windows x64 ZIP)",
+    "portableDesc": "Ekstrak dan jalankan dengan portable.flag, ghostty-vt.dll, dan zvec_c_api.dll; semua data terisolasi di .\\data\\.",
+    "portableCta": "Unduh Portable ZIP",
+    "installerTitle": "Pemasang Windows (NSIS EXE)",
+    "installerDesc": "Pasang tanpa UAC ke %LOCALAPPDATA%\\Programs\\agent_deck dengan panduan 16 bahasa serta pelestarian data.",
+    "installerCta": "Unduh Pemasang EXE",
+    "shaLabel": "Checksum SHA256",
+    "cliTitle": "Peluncuran cepat CLI & flag otomatisasi",
+    "deployHintTitle": "Siap untuk hosting statis Jenkins + Nginx",
+    "deployHintDesc": "Sudah menyertakan website/Jenkinsfile dan nginx_site.conf. Unggah paket baru beserta update-windows-amd64.json ke /releases/."
+  },
+  "footer": {
+    "tagline": "Workbench desktop GPU native generasi baru untuk rekayasa multi-agen · Go 1.27 + MyGo + 5 Lapis",
+    "builtWith": "Panggung 3D ditenagai mesin Three.js PBR/GLSL khusus · Tanpa CDN luar · Siap deploy statis Nginx"
+  }
+}

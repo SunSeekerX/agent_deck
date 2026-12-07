@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { buildNexusRig, type NexusRigHandle } from './nexus_rig_builder'
-import { buildStudioEnvironment } from './studio_env'
+import { createStudioEnvironmentCache, type StudioEnvironmentCache } from './studio_env'
 import type {
   CameraPresetId,
   DisplayScreenId,
@@ -38,13 +38,13 @@ const CAMERA_PRESETS: Record<CameraPresetId, CameraGoal> = {
   },
   workstation: {
     azimuth: 0.08,
-    polar: 1.50,
+    polar: 1.5,
     distance: 5.55,
     target: new THREE.Vector3(0.0, 0.54, 2.55),
   },
   blueprint: {
     azimuth: 0.0,
-    polar: 0.30,
+    polar: 0.3,
     distance: 8.85,
     target: new THREE.Vector3(0.0, -0.1, 0.0),
   },
@@ -61,13 +61,29 @@ const SCREEN_PATHS: Record<DisplayScreenId, string> = {
 
 export interface DeckStageCallbacks {
   onTelemetry?: (telemetry: EngineTelemetry) => void
-  onHotspots?: (hotspots: ProjectedHotspot[]) => void
+  onHotspots?: (hotspots: readonly ProjectedHotspot[]) => void
+}
+
+export interface DeckStageInitOptions {
+  theme: SiteTheme
+  primaryHex?: string
+  secondaryHex?: string
+  bgHex?: string
+  displayScreen?: DisplayScreenId
+  rtlLayout?: boolean
+  pureMode?: boolean
+  preset?: CameraPresetId
+  materialMode?: MaterialModeId
+  explode?: number
+  timeScale?: number
+  autoRotate?: boolean
+  callbacks?: DeckStageCallbacks
 }
 
 /**
  * Self-contained high-performance Three.js 3D Stage Engine.
- * Features spring-damped orbit controls, preset choreography, dynamic studio PMREM lighting,
- * zero-allocation per-frame projection of 3D HUD hotspots, and automatic offscreen pausing.
+ * Features spring-damped orbit controls, preset choreography, dual-cached PMREM studio lighting,
+ * zero-allocation 3D->2D hotspot projection, and true idle-0FPS demand-driven rAF scheduling.
  */
 export class DeckStageEngine {
   private container: HTMLElement
@@ -76,9 +92,11 @@ export class DeckStageEngine {
   private scene: THREE.Scene
   private camera: THREE.PerspectiveCamera
   private rig: NexusRigHandle
-  private envRenderTarget: THREE.WebGLRenderTarget | null = null
+  private envCache: StudioEnvironmentCache | null = null
+  private envWarmHandle: number | null = null
+  private envWarmUsesRic = false
   private screenTextureCache = new Map<DisplayScreenId, THREE.Texture>()
-  private activeDisplayScreen: DisplayScreenId = 'agents_dark'
+  private activeDisplayScreen: DisplayScreenId | null = null
   private displayScreenReqId = 0
 
   // Lights updated dynamically with theme
@@ -104,12 +122,14 @@ export class DeckStageEngine {
   private accentPrimaryHex = '#38DCFA'
   private accentSecondaryHex = '#3B82F6'
   private fogBgHex = '#060911'
+  private lastPaletteKey = ''
   private targetExplode = 0.08
   private currentExplode = 0.08
   private autoRotate = true
   private focusedWafer: number | null = null
   private workstationEmphasis = 0
   private pureMode = false
+  private rtlLayout = false
   private timeScale = 1.0
 
   // Pointer drag / pan state
@@ -121,12 +141,13 @@ export class DeckStageEngine {
   private panRight = new THREE.Vector3()
   private panUp = new THREE.Vector3()
 
-  // Lifecycle & telemetry
+  // Demand-driven rAF lifecycle & telemetry
   private rafId = 0
-  private clock = new THREE.Clock()
+  private dirtyFrames = 2
+  private timer = new THREE.Timer()
   private elapsed = 0
   private isVisible = true
-  private isTabVisible = true
+  private isTabVisible = typeof document !== 'undefined' ? !document.hidden : true
   private disposed = false
   private frameCounter = 0
   private lastTelemetryAt = 0
@@ -134,17 +155,51 @@ export class DeckStageEngine {
   private resizeObserver: ResizeObserver | null = null
   private intersectionObserver: IntersectionObserver | null = null
 
-  // Pre-allocated vector for hotspot 3D->2D projection
+  // Pre-allocated projection scratch & hotspot buffer (0 per-frame allocations)
   private projVec = new THREE.Vector3()
+  private hotspotEntries: Array<[string, THREE.Object3D]> = []
+  private projectedHotspots: ProjectedHotspot[] = []
   private rendererLabel = 'WebGL2 PBR'
 
-  constructor(container: HTMLElement, initialTheme: SiteTheme, callbacks: DeckStageCallbacks = {}) {
+  constructor(container: HTMLElement, options: DeckStageInitOptions) {
     this.container = container
-    this.theme = initialTheme
-    this.callbacks = callbacks
+    this.theme = options.theme
+    this.callbacks = options.callbacks ?? {}
+    this.accentPrimaryHex = options.primaryHex || (options.theme === 'light' ? '#2563EB' : '#38DCFA')
+    this.accentSecondaryHex = options.secondaryHex || (options.theme === 'light' ? '#0EA5E9' : '#3B82F6')
+    this.fogBgHex = options.bgHex || (options.theme === 'light' ? '#e7ecf4' : '#060911')
+    this.rtlLayout = Boolean(options.rtlLayout)
+    this.pureMode = Boolean(options.pureMode)
+    this.preset = options.preset ?? 'overview'
+    this.materialMode = options.materialMode ?? 'obsidian'
+    this.targetExplode = THREE.MathUtils.clamp(options.explode ?? 0.08, 0, 1)
+    this.currentExplode = this.targetExplode
+    this.timeScale = THREE.MathUtils.clamp(options.timeScale ?? 1.0, 0, 2.5)
+    this.autoRotate = options.autoRotate ?? true
+
+    // Respect OS reduced-motion preference unless explicitly configured
+    if (
+      options.autoRotate === undefined &&
+      window.matchMedia &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      this.autoRotate = false
+    }
+
+    // Apply initial camera preset immediately (no initial jump)
+    const initGoal = CAMERA_PRESETS[this.preset]
+    this.currentAzimuth = initGoal.azimuth
+    this.targetAzimuth = initGoal.azimuth
+    this.currentPolar = initGoal.polar
+    this.targetPolar = initGoal.polar
+    this.currentDistance = initGoal.distance
+    this.targetDistance = initGoal.distance
+    this.currentTarget.copy(initGoal.target)
+    this.goalTarget.copy(initGoal.target)
+    this.workstationEmphasis = this.preset === 'workstation' ? 1 : 0
 
     this.scene = new THREE.Scene()
-    this.updateSceneBackdrop(initialTheme)
+    this.updateSceneBackdrop(this.theme, this.fogBgHex)
 
     const width = Math.max(container.clientWidth, 320)
     const height = Math.max(container.clientHeight, 320)
@@ -159,11 +214,11 @@ export class DeckStageEngine {
     this.keyLight.position.set(5.5, 9.0, 6.5)
     this.scene.add(this.keyLight)
 
-    this.rimLightCyan = new THREE.PointLight(0x38dcfa, 18, 22, 1.8)
+    this.rimLightCyan = new THREE.PointLight(this.accentPrimaryHex, 18, 22, 1.8)
     this.rimLightCyan.position.set(4.5, 2.2, 3.5)
     this.scene.add(this.rimLightCyan)
 
-    this.rimLightBlue = new THREE.PointLight(0x3b82f6, 16, 22, 1.8)
+    this.rimLightBlue = new THREE.PointLight(this.accentSecondaryHex, 16, 22, 1.8)
     this.rimLightBlue.position.set(-4.8, 1.5, -3.5)
     this.scene.add(this.rimLightBlue)
 
@@ -177,14 +232,14 @@ export class DeckStageEngine {
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
       renderer.setSize(width, height, false)
       renderer.toneMapping = THREE.ACESFilmicToneMapping
-      renderer.toneMappingExposure = initialTheme === 'light' ? 1.15 : 1.08
+      renderer.toneMappingExposure = this.theme === 'light' ? 1.14 : 1.08
       renderer.outputColorSpace = THREE.SRGBColorSpace
 
       const canvas = renderer.domElement
       canvas.style.width = '100%'
       canvas.style.height = '100%'
       canvas.style.display = 'block'
-      canvas.style.touchAction = 'pan-y'
+      canvas.style.touchAction = this.pureMode ? 'none' : 'pan-y'
       canvas.style.cursor = 'grab'
       container.innerHTML = ''
       container.appendChild(canvas)
@@ -193,8 +248,10 @@ export class DeckStageEngine {
       const gl = renderer.getContext()
       this.rendererLabel = gl instanceof WebGL2RenderingContext ? 'WebGL2 ACES PBR' : 'WebGL1 PBR'
 
-      this.envRenderTarget = buildStudioEnvironment(renderer, initialTheme)
-      this.scene.environment = this.envRenderTarget.texture
+      // Dual-cached PMREM environment: bake active theme now, pre-warm opposite theme in idle
+      this.envCache = createStudioEnvironmentCache(renderer)
+      this.scene.environment = this.envCache.get(this.theme)
+      this.scheduleOppositeEnvWarm(this.theme === 'light' ? 'dark' : 'light')
     } catch {
       this.renderer = null
       this.callbacks.onTelemetry?.({
@@ -206,34 +263,77 @@ export class DeckStageEngine {
       })
     }
 
-    // Build procedural Nexus Rig MK-I
-    this.rig = buildNexusRig(initialTheme)
+    // Build procedural Nexus Rig MK-I with exact initial palette (zero redundant apply passes)
+    this.rig = buildNexusRig({
+      initialTheme: this.theme,
+      primaryHex: this.accentPrimaryHex,
+      secondaryHex: this.accentSecondaryHex,
+      onTextureHydrated: () => this.wake(1),
+    })
+    if (this.materialMode !== 'obsidian') {
+      this.rig.applyMaterialMode(this.materialMode, this.theme)
+    }
     this.scene.add(this.rig.root)
 
-    // Respect OS reduced-motion preference initially
-    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      this.autoRotate = false
-    }
+    // Pre-allocate hotspot projection slots once
+    this.hotspotEntries = Object.entries(this.rig.hotspots)
+    this.projectedHotspots = this.hotspotEntries.map(([id]) => ({
+      id,
+      x: 0,
+      y: 0,
+      visible: false,
+      depth: 0,
+    }))
 
-    // Load default real GPU screenshot onto floating display
-    this.setDisplayScreen(initialTheme === 'light' ? 'agents_light' : 'agents_dark')
-    this.syncLightRig(initialTheme)
+    this.lastPaletteKey = `${this.theme}|${this.accentPrimaryHex}|${this.accentSecondaryHex}|${this.fogBgHex}`
+    this.syncLightRig(this.theme)
+
+    // Load default real GPU screenshot once
+    const initialScreen: DisplayScreenId =
+      options.displayScreen ?? (this.theme === 'light' ? 'agents_light' : 'agents_dark')
+    this.setDisplayScreen(initialScreen)
 
     if (this.renderer) {
       this.bindEvents()
-      this.startLoop()
+      this.timer.connect(document)
+      this.timer.reset()
+      this.wake(2)
     }
   }
 
+  private scheduleOppositeEnvWarm(opposite: SiteTheme) {
+    const run = () => {
+      this.envWarmHandle = null
+      if (this.disposed || !this.envCache) return
+      this.envCache.warm(opposite)
+    }
+    const idleWin = window as Partial<Pick<Window, 'requestIdleCallback'>>
+    if (typeof idleWin.requestIdleCallback === 'function') {
+      this.envWarmUsesRic = true
+      this.envWarmHandle = idleWin.requestIdleCallback(run, { timeout: 2200 })
+    } else {
+      this.envWarmUsesRic = false
+      this.envWarmHandle = window.setTimeout(run, 450)
+    }
+  }
+
+  private cancelOppositeEnvWarm() {
+    if (this.envWarmHandle === null) return
+    const idleWin = window as Partial<Pick<Window, 'cancelIdleCallback'>>
+    if (this.envWarmUsesRic && typeof idleWin.cancelIdleCallback === 'function') {
+      idleWin.cancelIdleCallback(this.envWarmHandle)
+    } else {
+      window.clearTimeout(this.envWarmHandle)
+    }
+    this.envWarmHandle = null
+  }
+
   private applyResponsiveCameraOffset(width: number, height: number) {
-    // In Pure 3D Studio mode or on narrow screens, center the 3D Nexus Rig dead-middle.
-    // On desktop hero viewports (including 2K/4K/ultrawide), offset cleanly rightward so
-    // the sculpture breathes beside the left editorial typography without sliding off-screen.
     if (this.pureMode || width < 1024) {
       this.camera.clearViewOffset()
     } else {
       const shiftPx = Math.round(Math.min(width * 0.145, 290))
-      this.camera.setViewOffset(width, height, -shiftPx, 0, width, height)
+      this.camera.setViewOffset(width, height, this.rtlLayout ? shiftPx : -shiftPx, 0, width, height)
     }
   }
 
@@ -256,6 +356,10 @@ export class DeckStageEngine {
   }
 
   public setThemePalette(theme: SiteTheme, primaryHex: string, secondaryHex: string, bgHex: string) {
+    const key = `${theme}|${primaryHex}|${secondaryHex}|${bgHex}`
+    if (key === this.lastPaletteKey) return
+    this.lastPaletteKey = key
+
     const themeChanged = this.theme !== theme
     this.theme = theme
     this.accentPrimaryHex = primaryHex
@@ -267,15 +371,14 @@ export class DeckStageEngine {
     this.rimLightCyan.color.set(primaryHex)
     this.rimLightBlue.color.set(secondaryHex)
 
-    if (themeChanged && this.renderer) {
-      const nextEnv = buildStudioEnvironment(this.renderer, theme)
-      this.scene.environment = nextEnv.texture
-      this.envRenderTarget?.dispose()
-      this.envRenderTarget = nextEnv
+    // O(1) instant swap from dual PMREM cache (zero GPU re-bake stutter)
+    if (themeChanged && this.envCache) {
+      this.scene.environment = this.envCache.get(theme)
     }
 
     this.rig.applyTheme(theme, primaryHex, secondaryHex)
     this.rig.applyMaterialMode(this.materialMode, theme)
+    this.wake(2)
   }
 
   public setTheme(theme: SiteTheme) {
@@ -283,8 +386,10 @@ export class DeckStageEngine {
   }
 
   public setMaterialMode(mode: MaterialModeId) {
+    if (this.materialMode === mode) return
     this.materialMode = mode
     this.rig.applyMaterialMode(mode, this.theme)
+    this.wake(2)
   }
 
   public setPreset(preset: CameraPresetId): number {
@@ -302,15 +407,18 @@ export class DeckStageEngine {
     } else if (preset === 'workstation') {
       this.targetExplode = 0.12
     }
+    this.wake(2)
     return this.targetExplode
   }
 
   public setExplode(value: number) {
     this.targetExplode = THREE.MathUtils.clamp(value, 0, 1)
+    this.wake(2)
   }
 
   public setAutoRotate(enabled: boolean) {
     this.autoRotate = enabled
+    if (enabled) this.wake(1)
   }
 
   public setFocusedWafer(waferIdx: number | null) {
@@ -323,6 +431,7 @@ export class DeckStageEngine {
       this.targetDistance = 6.2
       this.goalTarget.set(0, -0.35 - waferIdx * 0.44, 0.25)
     }
+    this.wake(2)
   }
 
   public setPureMode(enabled: boolean) {
@@ -334,8 +443,17 @@ export class DeckStageEngine {
     this.handleResize()
   }
 
+  public setRTLLayout(enabled: boolean) {
+    if (this.rtlLayout === enabled) return
+    this.rtlLayout = enabled
+    this.handleResize()
+  }
+
   public setTimeScale(scale: number) {
-    this.timeScale = THREE.MathUtils.clamp(scale, 0, 2.5)
+    const next = THREE.MathUtils.clamp(scale, 0, 2.5)
+    if (next === this.timeScale) return
+    this.timeScale = next
+    this.wake(2)
   }
 
   public captureSnapshot(): string | null {
@@ -348,6 +466,7 @@ export class DeckStageEngine {
     const minD = this.pureMode ? 2.65 : 3.6
     const maxD = this.pureMode ? 12.8 : 11.5
     this.targetDistance = THREE.MathUtils.clamp(this.targetDistance + delta, minD, maxD)
+    this.wake(2)
   }
 
   public resetView() {
@@ -357,12 +476,14 @@ export class DeckStageEngine {
   }
 
   public setDisplayScreen(screenId: DisplayScreenId) {
+    if (this.activeDisplayScreen === screenId) return
     const reqId = ++this.displayScreenReqId
     this.activeDisplayScreen = screenId
 
     const cached = this.screenTextureCache.get(screenId)
     if (cached) {
       this.rig.setDisplayTexture(screenId, cached)
+      this.wake(2)
       return
     }
     const url = SCREEN_PATHS[screenId]
@@ -375,20 +496,27 @@ export class DeckStageEngine {
       if (!tex) {
         tex = new THREE.Texture(img)
         tex.colorSpace = THREE.SRGBColorSpace
-        tex.anisotropy = this.renderer ? Math.min(16, this.renderer.capabilities.getMaxAnisotropy()) : 8
+        tex.anisotropy = this.renderer
+          ? Math.min(16, this.renderer.capabilities.getMaxAnisotropy())
+          : 8
         tex.generateMipmaps = true
         tex.minFilter = THREE.LinearMipmapLinearFilter
         tex.magFilter = THREE.LinearFilter
         tex.needsUpdate = true
         this.screenTextureCache.set(screenId, tex)
       }
-      // Guard against stale async image arrivals overwriting a newer user/theme screen selection
       if (reqId !== this.displayScreenReqId || this.activeDisplayScreen !== screenId) {
         return
       }
       this.rig.setDisplayTexture(screenId, tex)
+      this.wake(2)
     }
     img.src = url
+  }
+
+  public syncHotspotsNow() {
+    if (this.disposed) return
+    this.emitHotspots(performance.now(), true)
   }
 
   private onPointerDown = (ev: PointerEvent) => {
@@ -406,6 +534,7 @@ export class DeckStageEngine {
     } catch {
       // Ignore synthetic pointer capture error
     }
+    this.wake(2)
   }
 
   private onPointerMove = (ev: PointerEvent) => {
@@ -423,11 +552,13 @@ export class DeckStageEngine {
       this.goalTarget.x = THREE.MathUtils.clamp(this.goalTarget.x, -4.5, 4.5)
       this.goalTarget.y = THREE.MathUtils.clamp(this.goalTarget.y, -3.5, 3.5)
       this.goalTarget.z = THREE.MathUtils.clamp(this.goalTarget.z, -4.5, 4.5)
+      this.wake(2)
       return
     }
 
     this.targetAzimuth -= dx * 0.0075
     this.targetPolar = THREE.MathUtils.clamp(this.targetPolar - dy * 0.0062, 0.18, 1.92)
+    this.wake(2)
   }
 
   private onPointerUp = (ev: PointerEvent) => {
@@ -443,6 +574,7 @@ export class DeckStageEngine {
         // Ignore release errors
       }
     }
+    this.wake(2)
   }
 
   private onContextMenu = (ev: MouseEvent) => {
@@ -458,8 +590,6 @@ export class DeckStageEngine {
   }
 
   private onWheel = (ev: WheelEvent) => {
-    // In Pure 3D Studio mode, direct mouse-wheel zooms smoothly without modifier keys.
-    // On normal landing page, require Shift/Ctrl so normal vertical page scroll stays silky smooth.
     if (!this.pureMode && !ev.shiftKey && !ev.ctrlKey) return
     ev.preventDefault()
     this.zoomBy(ev.deltaY * 0.0042)
@@ -467,8 +597,10 @@ export class DeckStageEngine {
 
   private onVisibilityChange = () => {
     this.isTabVisible = !document.hidden
-    if (this.isTabVisible && this.isVisible && !this.disposed) {
-      this.clock.getDelta()
+    if (!this.isTabVisible) {
+      this.stopLoop()
+    } else if (this.isVisible && !this.disposed) {
+      this.wake(2)
     }
   }
 
@@ -480,6 +612,7 @@ export class DeckStageEngine {
     this.applyResponsiveCameraOffset(w, h)
     this.camera.updateProjectionMatrix()
     this.renderer.setSize(w, h, false)
+    this.wake(2)
   }
 
   private bindEvents() {
@@ -501,9 +634,13 @@ export class DeckStageEngine {
     this.intersectionObserver = new IntersectionObserver(
       (entries) => {
         const entry = entries[0]
-        this.isVisible = entry ? entry.isIntersecting : true
-        if (this.isVisible) {
-          this.clock.getDelta()
+        const nextVisible = entry ? entry.isIntersecting : true
+        if (nextVisible === this.isVisible) return
+        this.isVisible = nextVisible
+        if (!this.isVisible) {
+          this.stopLoop()
+        } else if (this.isTabVisible && !this.disposed) {
+          this.wake(2)
         }
       },
       { threshold: 0.02 }
@@ -511,8 +648,9 @@ export class DeckStageEngine {
     this.intersectionObserver.observe(this.container)
   }
 
-  private emitHotspots(now: number) {
-    if (!this.callbacks.onHotspots || now - this.lastHotspotAt < 33) return
+  private emitHotspots(now: number, force = false) {
+    if (!this.callbacks.onHotspots) return
+    if (!force && now - this.lastHotspotAt < 16) return
     this.lastHotspotAt = now
 
     const width = this.container.clientWidth
@@ -520,109 +658,180 @@ export class DeckStageEngine {
     if (width <= 0 || height <= 0) return
 
     const isDesktop = width >= 1024
-    const results: ProjectedHotspot[] = []
-    for (const [id, anchor] of Object.entries(this.rig.hotspots)) {
+    for (let i = 0; i < this.hotspotEntries.length; i++) {
+      const anchor = this.hotspotEntries[i][1]
+      const slot = this.projectedHotspots[i]
       anchor.getWorldPosition(this.projVec)
       this.projVec.project(this.camera)
       const sx = (this.projVec.x * 0.5 + 0.5) * width
       const sy = (-this.projVec.y * 0.5 + 0.5) * height
 
-      // Keep hotspot pins strictly clear of desktop left editorial column & top-right telemetry HUD
-      // In Pure 3D mode, there is no left editorial column so full viewport is open!
-      const inLeftEditorial = !this.pureMode && isDesktop && sx < 525 && sy < 560
+      const inEditorial =
+        !this.pureMode &&
+        isDesktop &&
+        sy < 560 &&
+        (this.rtlLayout ? sx > width - 525 : sx < 525)
       const inTopTelemetry = sx > width - 440 && sy < 78
       const inBounds = sx >= 56 && sx <= width - 56 && sy >= 44 && sy <= height - 44
 
-      const visible =
+      slot.x = sx
+      slot.y = sy
+      slot.depth = this.projVec.z
+      slot.visible =
         this.projVec.z >= -1 &&
         this.projVec.z <= 1 &&
         inBounds &&
-        !inLeftEditorial &&
+        !inEditorial &&
         !inTopTelemetry
+    }
 
-      results.push({
-        id,
-        x: sx,
-        y: sy,
-        visible,
-        depth: this.projVec.z,
+    this.callbacks.onHotspots(this.projectedHotspots)
+  }
+
+  private isKinematicsSettled(): boolean {
+    const targetWorkstation = this.preset === 'workstation' ? 1 : 0
+    return (
+      Math.abs(this.targetAzimuth - this.currentAzimuth) < 1e-4 &&
+      Math.abs(this.targetPolar - this.currentPolar) < 1e-4 &&
+      Math.abs(this.targetDistance - this.currentDistance) < 1e-4 &&
+      this.currentTarget.distanceToSquared(this.goalTarget) < 1e-8 &&
+      Math.abs(this.targetExplode - this.currentExplode) < 1e-4 &&
+      Math.abs(targetWorkstation - this.workstationEmphasis) < 1e-4
+    )
+  }
+
+  private stopLoop() {
+    if (this.rafId !== 0) {
+      window.cancelAnimationFrame(this.rafId)
+      this.rafId = 0
+    }
+  }
+
+  private wake(dirtyFrames = 2) {
+    this.dirtyFrames = Math.max(this.dirtyFrames, dirtyFrames)
+    if (this.disposed || !this.renderer || !this.isVisible || !this.isTabVisible) {
+      return
+    }
+    if (this.rafId === 0) {
+      this.timer.reset()
+      this.frameCounter = 0
+      this.lastTelemetryAt = performance.now()
+      this.rafId = window.requestAnimationFrame(this.tick)
+    }
+  }
+
+  private tick = () => {
+    this.rafId = 0
+    if (this.disposed || !this.renderer || !this.isVisible || !this.isTabVisible) {
+      return
+    }
+
+    this.timer.update()
+    const dt = Math.min(Math.max(this.timer.getDelta(), 0), 0.05)
+    this.elapsed += dt * this.timeScale
+
+    // Smooth gentle auto-orbit when idle (paused in workstation mode, dragging, or frozen flow)
+    if (this.autoRotate && !this.isDragging && this.preset !== 'workstation' && this.timeScale > 0) {
+      this.targetAzimuth += dt * 0.17 * this.timeScale
+    }
+
+    // Exponential spring damping with clean epsilon snapping for deterministic idle stop
+    const damp = 1 - Math.exp(-dt * 6.5)
+    const expDamp = 1 - Math.exp(-dt * 5.8)
+    const wsDamp = 1 - Math.exp(-dt * 5.2)
+
+    if (Math.abs(this.targetAzimuth - this.currentAzimuth) < 1e-4) {
+      this.currentAzimuth = this.targetAzimuth
+    } else {
+      this.currentAzimuth += (this.targetAzimuth - this.currentAzimuth) * damp
+    }
+
+    if (Math.abs(this.targetPolar - this.currentPolar) < 1e-4) {
+      this.currentPolar = this.targetPolar
+    } else {
+      this.currentPolar += (this.targetPolar - this.currentPolar) * damp
+    }
+
+    if (Math.abs(this.targetDistance - this.currentDistance) < 1e-4) {
+      this.currentDistance = this.targetDistance
+    } else {
+      this.currentDistance += (this.targetDistance - this.currentDistance) * damp
+    }
+
+    if (this.currentTarget.distanceToSquared(this.goalTarget) < 1e-8) {
+      this.currentTarget.copy(this.goalTarget)
+    } else {
+      this.currentTarget.lerp(this.goalTarget, damp)
+    }
+
+    if (Math.abs(this.targetExplode - this.currentExplode) < 1e-4) {
+      this.currentExplode = this.targetExplode
+    } else {
+      this.currentExplode += (this.targetExplode - this.currentExplode) * expDamp
+    }
+
+    const targetWorkstation = this.preset === 'workstation' ? 1 : 0
+    if (Math.abs(targetWorkstation - this.workstationEmphasis) < 1e-4) {
+      this.workstationEmphasis = targetWorkstation
+    } else {
+      this.workstationEmphasis += (targetWorkstation - this.workstationEmphasis) * wsDamp
+    }
+
+    // Spherical to Cartesian camera placement
+    const sinP = Math.sin(this.currentPolar)
+    this.camera.position.set(
+      this.currentTarget.x + this.currentDistance * sinP * Math.sin(this.currentAzimuth),
+      this.currentTarget.y + this.currentDistance * Math.cos(this.currentPolar),
+      this.currentTarget.z + this.currentDistance * sinP * Math.cos(this.currentAzimuth)
+    )
+    this.camera.lookAt(this.currentTarget)
+
+    // Update procedural 3D hardware rig
+    this.rig.update(this.elapsed, this.currentExplode, this.focusedWafer, this.workstationEmphasis, dt)
+
+    this.renderer.render(this.scene, this.camera)
+
+    if (this.dirtyFrames > 0) {
+      this.dirtyFrames--
+    }
+
+    const needsContinue =
+      this.timeScale > 0 ||
+      this.isDragging ||
+      this.dirtyFrames > 0 ||
+      !this.isKinematicsSettled() ||
+      !this.rig.isSettled()
+
+    const now = performance.now()
+    // Force an exact hotspot projection on the final settled frame before rAF sleeps
+    this.emitHotspots(now, !needsContinue)
+
+    this.frameCounter++
+    if ((this.frameCounter >= 8 && now - this.lastTelemetryAt >= 650) || (!needsContinue && this.frameCounter > 0)) {
+      const elapsedMs = Math.max(now - this.lastTelemetryAt, 1)
+      const fps = Math.min(240, Math.max(15, Math.round((this.frameCounter * 1000) / elapsedMs)))
+      this.frameCounter = 0
+      this.lastTelemetryAt = now
+      this.callbacks.onTelemetry?.({
+        fps,
+        triangles: this.renderer.info.render.triangles,
+        drawCalls: this.renderer.info.render.calls,
+        rendererLabel: this.rendererLabel,
+        webglSupported: true,
       })
     }
 
-    this.callbacks.onHotspots(results)
-  }
-
-  private startLoop() {
-    this.clock.start()
-    this.lastTelemetryAt = performance.now()
-
-    const tick = () => {
-      if (this.disposed) return
-      this.rafId = window.requestAnimationFrame(tick)
-
-      if (!this.isVisible || !this.isTabVisible || !this.renderer) {
-        return
-      }
-
-      const dt = Math.min(this.clock.getDelta(), 0.05)
-      this.elapsed += dt * this.timeScale
-
-      // Smooth gentle auto-orbit when idle (paused in workstation front-on mode or while dragging or time frozen)
-      if (this.autoRotate && !this.isDragging && this.preset !== 'workstation' && this.timeScale > 0) {
-        this.targetAzimuth += dt * 0.17 * this.timeScale
-      }
-
-      // Exponential spring damping for camera kinematics
-      const damp = 1 - Math.exp(-dt * 6.5)
-      this.currentAzimuth += (this.targetAzimuth - this.currentAzimuth) * damp
-      this.currentPolar += (this.targetPolar - this.currentPolar) * damp
-      this.currentDistance += (this.targetDistance - this.currentDistance) * damp
-      this.currentTarget.lerp(this.goalTarget, damp)
-      this.currentExplode += (this.targetExplode - this.currentExplode) * (1 - Math.exp(-dt * 5.8))
-
-      const targetWorkstation = this.preset === 'workstation' ? 1 : 0
-      this.workstationEmphasis += (targetWorkstation - this.workstationEmphasis) * (1 - Math.exp(-dt * 5.2))
-
-      // Spherical to Cartesian camera placement
-      const sinP = Math.sin(this.currentPolar)
-      this.camera.position.set(
-        this.currentTarget.x + this.currentDistance * sinP * Math.sin(this.currentAzimuth),
-        this.currentTarget.y + this.currentDistance * Math.cos(this.currentPolar),
-        this.currentTarget.z + this.currentDistance * sinP * Math.cos(this.currentAzimuth)
-      )
-      this.camera.lookAt(this.currentTarget)
-
-      // Update procedural 3D hardware rig
-      this.rig.update(this.elapsed, this.currentExplode, this.focusedWafer, this.workstationEmphasis)
-
-      this.renderer.render(this.scene, this.camera)
-
-      const now = performance.now()
-      this.emitHotspots(now)
-
-      this.frameCounter++
-      if (this.frameCounter >= 8 && now - this.lastTelemetryAt >= 650) {
-        const fps = Math.min(240, Math.max(15, Math.round((this.frameCounter * 1000) / Math.max(now - this.lastTelemetryAt, 1))))
-        this.frameCounter = 0
-        this.lastTelemetryAt = now
-        this.callbacks.onTelemetry?.({
-          fps,
-          triangles: this.renderer.info.render.triangles,
-          drawCalls: this.renderer.info.render.calls,
-          rendererLabel: this.rendererLabel,
-          webglSupported: true,
-        })
-      }
+    if (needsContinue) {
+      this.rafId = window.requestAnimationFrame(this.tick)
     }
-
-    this.rafId = window.requestAnimationFrame(tick)
   }
 
   public dispose() {
     this.disposed = true
-    if (this.rafId) {
-      window.cancelAnimationFrame(this.rafId)
-    }
+    this.stopLoop()
+    this.timer.dispose()
+    this.cancelOppositeEnvWarm()
+
     const dom = this.renderer?.domElement
     if (dom) {
       dom.removeEventListener('pointerdown', this.onPointerDown)
@@ -640,8 +849,8 @@ export class DeckStageEngine {
 
     this.screenTextureCache.forEach((tex) => tex.dispose())
     this.screenTextureCache.clear()
-    this.envRenderTarget?.dispose()
-    this.envRenderTarget = null
+    this.envCache?.dispose()
+    this.envCache = null
     this.rig.dispose()
     this.renderer?.dispose()
     this.renderer = null

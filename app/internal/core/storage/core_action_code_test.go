@@ -10,6 +10,7 @@ import (
 )
 
 func TestCoreDBChangeLogsActionCodePersistenceAndV2Migration(t *testing.T) {
+	t.Parallel()
 	// 1. 全新数据库：验证 remote_rule_save 与 sftp_save 动作码完整写入并原样读回
 	dbPath := filepath.Join(t.TempDir(), "core.db")
 	core, err := OpenCoreDB(dbPath)

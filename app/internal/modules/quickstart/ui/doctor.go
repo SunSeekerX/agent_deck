@@ -17,6 +17,7 @@ import (
 
 	"agent_deck/internal/core/config"
 	"agent_deck/internal/core/env"
+	"agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/netproxy"
 )
@@ -116,6 +117,13 @@ type doctorPathUpdateResult struct {
 	Changed    bool
 }
 
+type doctorWinEnvSnapshot struct {
+	userVals    map[string]string
+	machineVals map[string]string
+	isAdmin     bool
+	loaded      bool
+}
+
 type doctorPSPolicySources struct {
 	MachinePolicy     string
 	UserPolicy        string
@@ -155,10 +163,10 @@ type doctorPSPolicySnapshotPayload struct {
 }
 
 type doctorEnvSnapshotPayload struct {
-	Timestamp time.Time                 `json:"timestamp"`
-	Summary   string                    `json:"summary"`
-	Scope     string                    `json:"scope"`
-	Entries   []doctorEnvSnapshotEntry  `json:"entries"`
+	Timestamp time.Time                `json:"timestamp"`
+	Summary   string                   `json:"summary"`
+	Scope     string                   `json:"scope"`
+	Entries   []doctorEnvSnapshotEntry `json:"entries"`
 }
 
 type doctorEnvSnapshotEntry struct {
@@ -176,9 +184,9 @@ type doctorConflictRule struct {
 }
 
 var doctorConflictAllowlist = map[string]doctorConflictRule{
-	"ANTHROPIC_API_KEY":                        {targets: []string{"claude", "claude_desktop", "vscode_claude", "opencode", "goose", "crush", "pi", "omp", "kimi", "universal"}, reason: "dual_auth_401"},
+	"ANTHROPIC_API_KEY":                        {targets: []string{"claude", "claude_desktop", "vscode_claude", "opencode", "opencode_desktop", "goose", "goose_desktop", "crush", "pi", "omp", "kimi", "universal"}, reason: "dual_auth_401"},
 	"ANTHROPIC_AUTH_TOKEN":                     {targets: []string{"claude", "claude_desktop", "vscode_claude", "universal"}, reason: "override_config"},
-	"ANTHROPIC_BASE_URL":                       {targets: []string{"claude", "claude_desktop", "vscode_claude", "opencode", "goose", "crush", "pi", "omp", "kimi", "universal"}, reason: "override_config"},
+	"ANTHROPIC_BASE_URL":                       {targets: []string{"claude", "claude_desktop", "vscode_claude", "opencode", "opencode_desktop", "goose", "goose_desktop", "crush", "pi", "omp", "kimi", "universal"}, reason: "override_config"},
 	"ANTHROPIC_MODEL":                          {targets: []string{"claude", "vscode_claude", "universal"}, reason: "override_config"},
 	"ANTHROPIC_SMALL_FAST_MODEL":               {targets: []string{"claude", "vscode_claude", "universal"}, reason: "override_config"},
 	"ANTHROPIC_DEFAULT_SONNET_MODEL":           {targets: []string{"claude", "vscode_claude", "universal"}, reason: "override_config"},
@@ -188,15 +196,15 @@ var doctorConflictAllowlist = map[string]doctorConflictRule{
 	"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": {targets: []string{"claude", "vscode_claude", "universal"}, reason: "user_preference", isPreference: true},
 	"CLAUDE_CODE_DISABLE_1M_CONTEXT":           {targets: []string{"claude", "vscode_claude", "universal"}, reason: "user_preference", isPreference: true},
 	"CLAUDE_CODE_MAX_OUTPUT_TOKENS":            {targets: []string{"claude", "vscode_claude", "universal"}, reason: "user_preference", isPreference: true},
-	"OPENAI_API_KEY":                           {targets: []string{"codex", "codex_desktop", "opencode", "qwen_code", "aider", "goose", "forge", "crush", "pi", "omp", "kimi", "openhands", "openinterpreter", "universal"}, reason: "override_config"},
-	"OPENAI_BASE_URL":                          {targets: []string{"codex", "codex_desktop", "opencode", "qwen_code", "aider", "goose", "forge", "crush", "pi", "omp", "kimi", "openhands", "openinterpreter", "universal"}, reason: "override_config"},
+	"OPENAI_API_KEY":                           {targets: []string{"codex", "codex_desktop", "opencode", "opencode_desktop", "qwen_code", "aider", "goose", "goose_desktop", "forge", "crush", "pi", "omp", "kimi", "openhands", "openinterpreter", "universal"}, reason: "override_config"},
+	"OPENAI_BASE_URL":                          {targets: []string{"codex", "codex_desktop", "opencode", "opencode_desktop", "qwen_code", "aider", "goose", "goose_desktop", "forge", "crush", "pi", "omp", "kimi", "openhands", "openinterpreter", "universal"}, reason: "override_config"},
 	"OPENAI_API_BASE":                          {targets: []string{"codex", "codex_desktop", "aider", "universal"}, reason: "override_config"},
 	"NEXUS_OAI_KEY":                            {targets: []string{"codex", "codex_desktop", "universal"}, reason: "stale_proxy_key"},
 	"CRS_OAI_KEY":                              {targets: []string{"codex", "codex_desktop", "universal"}, reason: "stale_proxy_key"},
-	"GEMINI_API_KEY":                           {targets: []string{"gemini", "antigravity", "universal"}, reason: "override_config"},
-	"GOOGLE_API_KEY":                           {targets: []string{"gemini", "antigravity", "universal"}, reason: "dual_auth_401"},
-	"GOOGLE_GEMINI_BASE_URL":                   {targets: []string{"gemini", "antigravity", "universal"}, reason: "override_config"},
-	"GEMINI_MODEL":                             {targets: []string{"gemini", "antigravity", "universal"}, reason: "override_config"},
+	"GEMINI_API_KEY":                           {targets: []string{"gemini", "antigravity", "antigravity_cli", "universal"}, reason: "override_config"},
+	"GOOGLE_API_KEY":                           {targets: []string{"gemini", "antigravity", "antigravity_cli", "universal"}, reason: "dual_auth_401"},
+	"GOOGLE_GEMINI_BASE_URL":                   {targets: []string{"gemini", "antigravity", "antigravity_cli", "universal"}, reason: "override_config"},
+	"GEMINI_MODEL":                             {targets: []string{"gemini", "antigravity", "antigravity_cli", "universal"}, reason: "override_config"},
 	"XAI_API_KEY":                              {targets: []string{"grokbuild"}, reason: "override_config"},
 	"XAI_BASE_URL":                             {targets: []string{"grokbuild"}, reason: "override_config"},
 }
@@ -267,9 +275,82 @@ func runQuickstartDoctor(ctx context.Context, targetID string, env envscan.Envir
 		CheckedAt: time.Now(),
 	}
 
+	needGitBash := isWindows && (target == "claude" || target == "vscode_claude" || target == "universal")
+	minNode := doctorRequiredNodeVersion(target)
+	needUV := doctorRequiredUV(target)
+
+	// 并行执行所有彼此独立的注册表、子进程与网络探测，并将 Windows 环境变量注册表读取收敛为单次快照
+	var (
+		wg            sync.WaitGroup
+		psState       doctorPSPolicyState
+		winEnvSnap    doctorWinEnvSnapshot
+		gitInstalled  bool
+		gitVersion    string
+		bashPath      string
+		nodeInstalled bool
+		nodeVersion   string
+		uvInstalled   bool
+		uvVer         string
+		claudeOK      bool
+		mirrorOK      bool
+		hasProxy      bool
+	)
+
+	if isWindows {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			psState = inspectDoctorPSExecutionPolicy(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			winEnvSnap = loadDoctorWinEnvSnapshot()
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		gitInstalled, gitVersion = probeDoctorToolVersion(ctx, env, "git", "--version")
+	}()
+
+	if needGitBash {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			bashPath = locateDoctorGitBash(env)
+		}()
+	}
+
+	if minNode != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			nodeInstalled, nodeVersion = probeDoctorToolVersion(ctx, env, "node", "-v")
+		}()
+	}
+
+	if needUV {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			uvInstalled, uvVer = probeDoctorToolVersion(ctx, env, "uv", "--version")
+		}()
+	}
+
+	if probeNetwork {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			claudeOK, mirrorOK = probeDoctorInstallNetwork(ctx)
+			hasProxy = netproxy.DetectProxyConfig().EffectiveProxy != ""
+		}()
+	}
+
+	wg.Wait()
+
 	// 1. PowerShell ExecutionPolicy（Windows 专属）
 	if isWindows {
-		psState := inspectDoctorPSExecutionPolicy(ctx)
 		if psState.EffectivePolicy != "" {
 			dr.PSExecutionPolicy = psState.EffectivePolicy
 			if psState.BlocksScripts {
@@ -310,9 +391,9 @@ func runQuickstartDoctor(ctx context.Context, targetID string, env envscan.Envir
 		}
 	}
 
-	// 2. 遗留冲突环境变量扫描（Windows 注册表）
+	// 2. 遗留冲突环境变量扫描（共享单次 Windows 注册表快照）
 	if isWindows {
-		rawConflicts := scanDoctorWinEnvConflicts(target)
+		rawConflicts := scanDoctorWinEnvConflictsFromSnapshot(target, winEnvSnap)
 		conflicts, ignoredItems := filterIgnoredEnvConflicts(rawConflicts, ignoredEnvVars)
 		dr.Conflicts = conflicts
 		dr.IgnoredConflicts = ignoredItems
@@ -363,8 +444,6 @@ func runQuickstartDoctor(ctx context.Context, targetID string, env envscan.Envir
 	}
 
 	// 3. Git 与 Git Bash 体检
-	needGitBash := isWindows && (target == "claude" || target == "vscode_claude" || target == "universal")
-	gitInstalled, gitVersion := probeDoctorToolVersion(ctx, env, "git", "--version")
 	if !gitInstalled {
 		sev := doctorWarn
 		if needGitBash {
@@ -405,9 +484,8 @@ func runQuickstartDoctor(ctx context.Context, targetID string, env envscan.Envir
 	}
 
 	if needGitBash {
-		bashPath := locateDoctorGitBash(env)
 		dr.DetectedGitBashPath = bashPath
-		curEnvBash := readDoctorWinEnvVar("CLAUDE_CODE_GIT_BASH_PATH")
+		curEnvBash := readDoctorWinEnvVarFromSnapshot("CLAUDE_CODE_GIT_BASH_PATH", winEnvSnap)
 		if bashPath == "" {
 			dr.Checks = append(dr.Checks, doctorCheckItem{
 				ID:       "git_bash",
@@ -440,9 +518,7 @@ func runQuickstartDoctor(ctx context.Context, targetID string, env envscan.Envir
 	}
 
 	// 4. Node.js 版本检查
-	minNode := doctorRequiredNodeVersion(target)
 	if minNode != "" {
-		nodeInstalled, nodeVersion := probeDoctorToolVersion(ctx, env, "node", "-v")
 		nodeInstallCmd := "winget install OpenJS.NodeJS.LTS"
 		if !isWindows {
 			nodeInstallCmd = "curl -fsSL https://fnm.vercel.app/install | bash && fnm install --lts"
@@ -482,8 +558,7 @@ func runQuickstartDoctor(ctx context.Context, targetID string, env envscan.Envir
 	}
 
 	// 4b. uv 依赖检查
-	if doctorRequiredUV(target) {
-		uvInstalled, uvVer := probeDoctorToolVersion(ctx, env, "uv", "--version")
+	if needUV {
 		uvInstallCmd := "irm https://astral.sh/uv/install.ps1 | iex"
 		if !isWindows {
 			uvInstallCmd = "curl -LsSf https://astral.sh/uv/install.sh | sh"
@@ -512,9 +587,9 @@ func runQuickstartDoctor(ctx context.Context, targetID string, env envscan.Envir
 		}
 	}
 
-	// 5. CLI PATH 卫生检查（Windows %APPDATA%\npm 与 %USERPROFILE%\.local\bin）
+	// 5. CLI PATH 卫生检查（共享单次 Windows 注册表快照）
 	if isWindows {
-		missingDirs := detectDoctorMissingUserPathDirs(env)
+		missingDirs := detectDoctorMissingUserPathDirsFromSnapshot(env, winEnvSnap)
 		if len(missingDirs) > 0 {
 			for _, item := range missingDirs {
 				dr.Checks = append(dr.Checks, doctorCheckItem{
@@ -540,10 +615,8 @@ func runQuickstartDoctor(ctx context.Context, targetID string, env envscan.Envir
 
 	// 6. 下载网络可达性与国内镜像策略
 	if probeNetwork {
-		claudeOK, mirrorOK := probeDoctorInstallNetwork(ctx)
 		dr.DirectClaudeReachable = claudeOK
 		dr.NpmMirrorReachable = mirrorOK
-		hasProxy := netproxy.DetectProxyConfig().EffectiveProxy != ""
 		dr.RecommendChinaMirror = decideDoctorChinaMirror(claudeOK, mirrorOK, i18n.PreferChineseRegion(i18n.Active()), hasProxy)
 		if dr.RecommendChinaMirror {
 			dr.Checks = append(dr.Checks, doctorCheckItem{
@@ -984,6 +1057,12 @@ func buildRecommendedInstallPlan(targetID string, env envscan.Environment, prefe
 			DownloadURL: "https://opencode.ai/docs",
 			UsesMirror:  preferChinaMirror,
 		}
+	case "opencode_desktop":
+		return recommendedInstallPlan{
+			TargetID:    "opencode_desktop",
+			DownloadURL: "https://opencode.ai/download",
+			IsDesktop:   true,
+		}
 	case "grokbuild":
 		if isWin {
 			return recommendedInstallPlan{
@@ -999,17 +1078,17 @@ func buildRecommendedInstallPlan(targetID string, env envscan.Environment, prefe
 			VerifyCmd:   "grok --version",
 			DownloadURL: "https://docs.x.ai",
 		}
-	case "antigravity":
+	case "antigravity", "antigravity_cli":
 		if isWin {
 			return recommendedInstallPlan{
-				TargetID:    "antigravity",
+				TargetID:    "antigravity_cli",
 				InstallCmd:  "irm https://antigravity.google/cli/install.ps1 | iex",
 				VerifyCmd:   "agy --version",
 				DownloadURL: "https://antigravity.google/docs/install?tab=cli",
 			}
 		}
 		return recommendedInstallPlan{
-			TargetID:    "antigravity",
+			TargetID:    "antigravity_cli",
 			InstallCmd:  "curl -fsSL https://antigravity.google/cli/install.sh | bash",
 			VerifyCmd:   "agy --version",
 			DownloadURL: "https://antigravity.google/docs/install?tab=cli",
@@ -1112,6 +1191,12 @@ func buildRecommendedInstallPlan(targetID string, env envscan.Environment, prefe
 			VerifyCmd:   "goose --version",
 			DownloadURL: "https://goose-docs.ai/",
 		}
+	case "goose_desktop":
+		return recommendedInstallPlan{
+			TargetID:    "goose_desktop",
+			DownloadURL: "https://block.github.io/goose/docs/getting-started/installation",
+			IsDesktop:   true,
+		}
 	case "aider":
 		return recommendedInstallPlan{
 			TargetID:    "aider",
@@ -1172,6 +1257,12 @@ func buildRecommendedInstallPlan(targetID string, env envscan.Environment, prefe
 			DownloadURL: "https://docs.openclaw.ai",
 			UsesMirror:  preferChinaMirror,
 		}
+	case "openclaw_desktop":
+		return recommendedInstallPlan{
+			TargetID:    "openclaw_desktop",
+			DownloadURL: "https://docs.openclaw.ai",
+			IsDesktop:   true,
+		}
 	case "dsh":
 		return recommendedInstallPlan{
 			TargetID:    "dsh",
@@ -1207,6 +1298,12 @@ func buildRecommendedInstallPlan(targetID string, env envscan.Environment, prefe
 			TargetID:    "zcode",
 			DownloadURL: "https://zcode.z.ai/cn/docs/configuration",
 			IsDesktop:   true,
+		}
+	case "zcode_cli":
+		return recommendedInstallPlan{
+			TargetID:    "zcode_cli",
+			VerifyCmd:   "zcode --version",
+			DownloadURL: registry.ZCodeCLIQuickstartURL,
 		}
 	case "warp":
 		cmd := ""

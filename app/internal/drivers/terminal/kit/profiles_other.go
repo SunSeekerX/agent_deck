@@ -11,8 +11,20 @@ import (
 	"agent_deck/internal/core/env"
 )
 
+// InvalidateProfileDiscoveryCache 非 Windows 平台无持久化缓存，保持兼容空操作。
+func InvalidateProfileDiscoveryCache() {}
+
 // DiscoverProfiles 在非 Windows 平台探测本地默认登录 Shell
-func DiscoverProfiles(_ []envscan.Environment) ([]Profile, WTSettingsMeta) {
+func DiscoverProfiles(envs []envscan.Environment) ([]Profile, WTSettingsMeta) {
+	return DiscoverProfilesWithOptions(envs, ProfileDiscoveryOptions{
+		IncludeWTFragments: true,
+		IncludeVS:          true,
+		IncludeOpenSSH:     true,
+	})
+}
+
+// DiscoverProfilesWithOptions 在非 Windows 平台探测本地默认登录 Shell
+func DiscoverProfilesWithOptions(_ []envscan.Environment, _ ProfileDiscoveryOptions) ([]Profile, WTSettingsMeta) {
 	sh := defaultFallbackShell()
 	osFam := "linux"
 	if runtime.GOOS == "darwin" {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"agent_deck/internal/core/env"
 )
@@ -30,43 +31,195 @@ func scanGeminiCached(env envscan.Environment, cache *scanCache) []SessionMeta {
 		return nil
 	}
 
-	var results []SessionMeta
+	projPaths := make([]string, 0, len(projects))
 	for _, projEntry := range projects {
-		if !projEntry.IsDir() {
-			continue
+		if projEntry.IsDir() {
+			projPaths = append(projPaths, filepath.Join(tmpDir, projEntry.Name()))
 		}
-		projPath := filepath.Join(tmpDir, projEntry.Name())
+	}
+	if len(projPaths) == 0 {
+		return nil
+	}
+
+	type geminiMiss struct {
+		path       string
+		projectDir string
+		size       int64
+		mtimeMs    int64
+		hasStat    bool
+	}
+	type geminiProjScan struct {
+		hits   []SessionMeta
+		misses []geminiMiss
+	}
+
+	caseInsensitive := env.Kind == envscan.KindWindows
+	projScans := make([]geminiProjScan, len(projPaths))
+
+	scanProj := func(idx int) {
+		projPath := projPaths[idx]
 		chatsDir := filepath.Join(projPath, "chats")
 		chatEntries, err := os.ReadDir(chatsDir)
-		if err != nil {
-			continue
+		if err != nil || len(chatEntries) == 0 {
+			return
+		}
+		// 一次建立目录内 .jsonl 集合，彻底消除逐文件 os.Stat(jsonlPath) 系统调用
+		jsonlNames := make(map[string]bool, len(chatEntries))
+		for _, entry := range chatEntries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if strings.EqualFold(filepath.Ext(name), ".jsonl") {
+				if caseInsensitive {
+					jsonlNames[strings.ToLower(name)] = true
+				} else {
+					jsonlNames[name] = true
+				}
+			}
 		}
 
-		projectDir := ""
-		if rawRoot, err := os.ReadFile(filepath.Join(projPath, ".project_root")); err == nil {
-			projectDir = strings.TrimSpace(string(rawRoot))
-		}
-
+		var (
+			hits          []SessionMeta
+			misses        []geminiMiss
+			projDirLoaded bool
+			projectDir    string
+		)
 		for _, fileEntry := range chatEntries {
 			if fileEntry.IsDir() {
 				continue
 			}
-			fullPath := filepath.Join(chatsDir, fileEntry.Name())
-			if !isGeminiSessionFile(fullPath) {
+			name := fileEntry.Name()
+			if !isGeminiSessionEntry(name, jsonlNames, caseInsensitive) {
 				continue
 			}
+			fullPath := filepath.Join(chatsDir, name)
+			var sz, mt int64
+			hasStat := false
 			if info, ierr := fileEntry.Info(); ierr == nil {
-				if cached, ok := cache.hit(env, fullPath, info.Size(), info.ModTime().UnixMilli()); ok {
-					results = append(results, cached)
+				sz = info.Size()
+				mt = info.ModTime().UnixMilli()
+				hasStat = true
+				if cached, ok := cache.hit(env, fullPath, sz, mt); ok {
+					hits = append(hits, cached)
 					continue
 				}
 			}
-			if meta, ok := parseGeminiMeta(env, fullPath, projectDir); ok {
-				results = append(results, meta)
+			// 仅在存在缓存未命中文件时惰性读取 .project_root，100% 命中时零额外 I/O
+			if !projDirLoaded {
+				projDirLoaded = true
+				if rawRoot, rerr := os.ReadFile(filepath.Join(projPath, ".project_root")); rerr == nil {
+					projectDir = strings.TrimSpace(string(rawRoot))
+				}
 			}
+			misses = append(misses, geminiMiss{
+				path:       fullPath,
+				projectDir: projectDir,
+				size:       sz,
+				mtimeMs:    mt,
+				hasStat:    hasStat,
+			})
+		}
+		projScans[idx] = geminiProjScan{hits: hits, misses: misses}
+	}
+
+	if len(projPaths) == 1 {
+		scanProj(0)
+	} else {
+		workers := 6
+		if len(projPaths) < workers {
+			workers = len(projPaths)
+		}
+		jobs := make(chan int, len(projPaths))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					scanProj(idx)
+				}
+			}()
+		}
+		for i := range projPaths {
+			jobs <- i
+		}
+		close(jobs)
+		wg.Wait()
+	}
+
+	totalHits := 0
+	totalMisses := 0
+	for i := range projScans {
+		totalHits += len(projScans[i].hits)
+		totalMisses += len(projScans[i].misses)
+	}
+
+	results := make([]SessionMeta, 0, totalHits+totalMisses)
+	var allMisses []geminiMiss
+	if totalMisses > 0 {
+		allMisses = make([]geminiMiss, 0, totalMisses)
+	}
+	for i := range projScans {
+		results = append(results, projScans[i].hits...)
+		allMisses = append(allMisses, projScans[i].misses...)
+	}
+	if len(allMisses) == 0 {
+		return results
+	}
+
+	parsedMetas := make([]SessionMeta, len(allMisses))
+	parsedOK := make([]bool, len(allMisses))
+	if len(allMisses) == 1 {
+		parsedMetas[0], parsedOK[0] = parseGeminiMetaWithStat(env, allMisses[0].path, allMisses[0].projectDir, allMisses[0].size, allMisses[0].mtimeMs, allMisses[0].hasStat)
+	} else {
+		workers := 6
+		if len(allMisses) < workers {
+			workers = len(allMisses)
+		}
+		jobs := make(chan int, len(allMisses))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					item := allMisses[idx]
+					parsedMetas[idx], parsedOK[idx] = parseGeminiMetaWithStat(env, item.path, item.projectDir, item.size, item.mtimeMs, item.hasStat)
+				}
+			}()
+		}
+		for i := range allMisses {
+			jobs <- i
+		}
+		close(jobs)
+		wg.Wait()
+	}
+	for i, ok := range parsedOK {
+		if ok {
+			results = append(results, parsedMetas[i])
 		}
 	}
 	return results
+}
+
+func isGeminiSessionEntry(base string, jsonlNames map[string]bool, caseInsensitive bool) bool {
+	if !strings.HasPrefix(base, "session-") {
+		return false
+	}
+	ext := filepath.Ext(base)
+	switch strings.ToLower(ext) {
+	case ".jsonl":
+		return true
+	case ".json":
+		jsonlName := strings.TrimSuffix(base, ext) + ".jsonl"
+		if caseInsensitive {
+			return !jsonlNames[strings.ToLower(jsonlName)]
+		}
+		return !jsonlNames[jsonlName]
+	default:
+		return false
+	}
 }
 
 func isGeminiSessionFile(path string) bool {
@@ -219,6 +372,10 @@ func extractGeminiMessagesSlice(v any) []map[string]any {
 }
 
 func parseGeminiMeta(env envscan.Environment, path, projectDir string) (SessionMeta, bool) {
+	return parseGeminiMetaWithStat(env, path, projectDir, 0, 0, false)
+}
+
+func parseGeminiMetaWithStat(env envscan.Environment, path, projectDir string, size, mtimeMs int64, hasStat bool) (SessionMeta, bool) {
 	doc, msgs, err := parseGeminiSessionDocument(path)
 	if err != nil {
 		return SessionMeta{}, false
@@ -258,7 +415,11 @@ func parseGeminiMeta(env envscan.Environment, path, projectDir string) (SessionM
 	meta.Summary = title
 	meta.MessageCount = len(msgs)
 	meta.ResumeCommand = "gemini --resume " + QuoteShellArg(env, sessionID)
-	fillFileMeta(&meta, path)
+	if hasStat {
+		fillFileMetaKnownStat(&meta, path, size, mtimeMs)
+	} else {
+		fillFileMeta(&meta, path)
+	}
 	return meta, true
 }
 

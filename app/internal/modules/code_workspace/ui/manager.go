@@ -201,12 +201,14 @@ func (m *Module) resolveActiveDeckWorkspaceTarget() (string, string) {
 }
 
 func (m *Module) ensureActiveDeckWorkspaceFile() string {
+	oldKey := m.activeWorkspaceScopeKey()
 	target, name := m.resolveActiveDeckWorkspaceTarget()
 	if target == "" {
 		return ""
 	}
 	m.codeWS.Data.ActiveWorkspaceFile = target
 	m.codeWS.Data.ActiveWorkspaceName = name
+	m.migrateActiveWorkspaceKey(oldKey, workspaceScopeKeyForPath(target))
 	m.addRecentWorkspace(target)
 	return target
 }
@@ -307,6 +309,7 @@ func (m *Module) FlushWorkspaceSaves() error {
 }
 
 func (m *Module) applyLoadedWorkspaceToState(clean string, doc codews.WorkspaceDocument, folders []codews.WorkspaceFolder, managed []codews.WorkspaceSummary) {
+	oldKey := m.activeWorkspaceScopeKey()
 	m.codeWS.WorkspaceRevision++
 	if !equalPath(m.codeWS.Data.ActiveWorkspaceFile, clean) {
 		m.codeWS.WorkspaceEpoch++
@@ -333,11 +336,18 @@ func (m *Module) applyLoadedWorkspaceToState(clean string, doc codews.WorkspaceD
 	m.addRecentWorkspace(clean)
 
 	m.codeWS.DirCacheGen++
+	m.codeWS.TreeRevision++
 	m.codeWS.DirCache = map[string][]codews.DirEntry{}
+	m.codeWS.DirMetaCache = map[string]codews.DirMeta{}
+	m.codeWS.DirMetaFailed = map[string]bool{}
+	m.codeWS.DirMetaLoading = map[string]bool{}
 	m.codeWS.DirErrors = map[string]string{}
 	m.codeWS.DirLoading = map[string]bool{}
 	m.codeWS.QuickCmdCache = map[string][]codews.ProjectQuickCommand{}
 	m.codeWS.QuickCmdLoading = map[string]bool{}
+	m.codeWS.recentSortAnchorOrder = nil
+	m.invalidateRepoSentinelCache()
+	m.invalidateGitIgnoreCache()
 
 	if len(folders) > 0 {
 		m.codeWS.Data.ActiveFolderID = folders[0].ID
@@ -347,6 +357,7 @@ func (m *Module) applyLoadedWorkspaceToState(clean string, doc codews.WorkspaceD
 	} else {
 		m.codeWS.Data.ActiveFolderID = ""
 	}
+	m.switchDockWorkspaceScope(oldKey, workspaceScopeKeyForPath(clean))
 	if managed != nil {
 		m.codeWS.ManagedWorkspaces = managed
 	}
@@ -474,14 +485,21 @@ func (m *Module) RefreshCodeWorkspaceTreeAsync() {
 	curWS := strings.TrimSpace(m.codeWS.Data.ActiveWorkspaceFile)
 	managedDir := m.codeWorkspacesDir()
 	m.codeWS.DirCacheGen++
+	m.codeWS.TreeRevision++
 	gen := m.codeWS.DirCacheGen
 	revision := m.codeWS.WorkspaceRevision
 	q := m.ensureWSFileQueue()
 	m.codeWS.DirCache = map[string][]codews.DirEntry{}
+	m.codeWS.DirMetaCache = map[string]codews.DirMeta{}
+	m.codeWS.DirMetaFailed = map[string]bool{}
+	m.codeWS.DirMetaLoading = map[string]bool{}
 	m.codeWS.DirErrors = map[string]string{}
 	m.codeWS.DirLoading = map[string]bool{}
 	m.codeWS.QuickCmdCache = map[string][]codews.ProjectQuickCommand{}
 	m.codeWS.QuickCmdLoading = map[string]bool{}
+	m.codeWS.recentSortAnchorOrder = nil
+	m.invalidateRepoSentinelCache()
+	m.invalidateGitIgnoreCache()
 
 	run := func() {
 		var (
@@ -544,8 +562,9 @@ func (m *Module) RefreshCodeWorkspaceTreeAsync() {
 					m.toast(i18n.T("t_codews_toast_ws_corrupt"), filepath.Base(curWS)+": "+loadErr.Error(), "error")
 				}
 			}
-			for dir, expanded := range m.codeWS.Data.ExpandedDirs {
+			for rawKey, expanded := range m.codeWS.Data.ExpandedDirs {
 				if expanded {
+					_, dir := splitExpandedDirKey(rawKey)
 					m.ensureDirLoaded(dir)
 				}
 			}
@@ -597,6 +616,7 @@ func (m *Module) CreateWorkspaceFile(name, customPath string, folders []codews.W
 			ModTime:     time.Now().UTC(),
 		}}, m.codeWS.ManagedWorkspaces...)
 		if switchNow {
+			oldKey := m.activeWorkspaceScopeKey()
 			m.codeWS.Data.ActiveWorkspaceFile = target
 			m.codeWS.Data.ActiveWorkspaceName = wsName
 			m.codeWS.Data.Folders = append([]codews.WorkspaceFolder(nil), folders...)
@@ -605,6 +625,7 @@ func (m *Module) CreateWorkspaceFile(name, customPath string, folders []codews.W
 			} else {
 				m.codeWS.Data.ActiveFolderID = ""
 			}
+			m.switchDockWorkspaceScope(oldKey, workspaceScopeKeyForPath(target))
 		}
 		m.toast(i18n.T("t_codews_toast_ws_created"), wsName, "success")
 		return target, nil
@@ -699,10 +720,12 @@ func (m *Module) SaveWorkspaceAs(dst string) error {
 	if err := m.saveWorkspaceFileThroughQueueSync(clean, wsName, folders); err != nil {
 		return err
 	}
+	oldKey := m.activeWorkspaceScopeKey()
 	if !equalPath(m.codeWS.Data.ActiveWorkspaceFile, clean) {
 		m.codeWS.WorkspaceEpoch++
 	}
 	m.codeWS.Data.ActiveWorkspaceFile = clean
+	m.migrateActiveWorkspaceKey(oldKey, workspaceScopeKeyForPath(clean))
 	m.codeWS.WorkspaceRevision++
 	m.codeWS.Data.ActiveWorkspaceName = wsName
 	m.codeWS.ActiveFileCorrupt = false
@@ -789,10 +812,12 @@ func (m *Module) SaveWorkspaceAsDialogAsync() {
 			return
 		}
 		m.updateUI(func() {
+			oldKey := m.activeWorkspaceScopeKey()
 			if !equalPath(m.codeWS.Data.ActiveWorkspaceFile, dst) {
 				m.codeWS.WorkspaceEpoch++
 			}
 			m.codeWS.Data.ActiveWorkspaceFile = dst
+			m.migrateActiveWorkspaceKey(oldKey, workspaceScopeKeyForPath(dst))
 			m.codeWS.WorkspaceRevision++
 			m.codeWS.Data.ActiveWorkspaceName = wsName
 			m.codeWS.ActiveFileCorrupt = false
@@ -885,6 +910,7 @@ func (m *Module) AddWorkspaceFoldersBatch(dirPaths []string) int {
 			m.codeWS.Data.Folders[existsIdx].LastOpenedAt = now
 			if len(dirPaths) == 1 {
 				m.codeWS.Data.ActiveFolderID = m.codeWS.Data.Folders[existsIdx].ID
+				m.codeWS.Data.ActiveSubDir = ""
 				m.codeWS.Data.ExpandedDirs[m.codeWS.Data.Folders[existsIdx].Path] = true
 				m.ensureDirLoaded(m.codeWS.Data.Folders[existsIdx].Path)
 			}
@@ -907,6 +933,7 @@ func (m *Module) AddWorkspaceFoldersBatch(dirPaths []string) int {
 
 	if added > 0 && firstAdded != nil {
 		m.codeWS.Data.ActiveFolderID = firstAdded.ID
+		m.codeWS.Data.ActiveSubDir = ""
 		m.codeWS.Data.ExpandedDirs[firstAdded.Path] = true
 		m.markWorkspaceFoldersChanged()
 		m.ensureDirLoaded(firstAdded.Path)
@@ -1005,6 +1032,9 @@ func (m *Module) SetWorkspaceFolderSortMode(mode codews.FolderSortMode) {
 	}
 	m.codeWS.Data.FolderSortMode = mode
 	m.codeWS.Data.Normalize()
+	m.codeWS.recentSortAnchorOrder = nil
+	m.codeWS.recentSortAnchorFP = 0
+	m.codeWS.TreeRevision++
 	m.saveCodeWorkspaceAsync()
 	m.trackFeature(telemetry.CategoryWorkspace, "workspace.folder.sort_mode", "workspace", map[string]string{"mode": string(mode)})
 }
@@ -1110,6 +1140,7 @@ func (m *Module) OpenRenameWorkspaceFolderModal(folderID string) {
 				Path:     f.Path,
 				Alias:    f.Name,
 			}
+			m.bumpOverlayVisibility()
 			return
 		}
 	}
@@ -1124,6 +1155,7 @@ func (m *Module) CommitRenameWorkspaceFolderModal() {
 	}
 	m.RenameWorkspaceFolder(m.codeWS.RenameModal.FolderID, m.codeWS.RenameModal.Alias)
 	m.codeWS.RenameModal.Open = false
+	m.bumpOverlayVisibility(&m.sidebarRev, &m.dockRev, &m.canvasRev)
 }
 
 func (m *Module) OpenCreateWorkspaceModal() {
@@ -1136,6 +1168,7 @@ func (m *Module) OpenCreateWorkspaceModal() {
 		Name:    "",
 		CopyCur: false,
 	}
+	m.bumpOverlayVisibility()
 }
 
 func (m *Module) BrowseCreateWorkspacePathAsync() {
@@ -1173,6 +1206,7 @@ func (m *Module) BrowseCreateWorkspacePathAsync() {
 			if strings.TrimSpace(m.codeWS.CreateModal.Name) == "" {
 				m.codeWS.CreateModal.Name = codews.WorkspaceDisplayNameFromPath(dst)
 			}
+			m.modalRev.Bump()
 		})
 	}()
 }
@@ -1198,9 +1232,11 @@ func (m *Module) CommitCreateWorkspaceModal() {
 	if !m.shouldRunWorkspaceIOAsync() || m.isDemo() {
 		if _, err := m.CreateWorkspaceFile(name, m.codeWS.CreateModal.CustomPath, folders, true); err != nil {
 			m.codeWS.CreateModal.ErrMsg = err.Error()
+			m.modalRev.Bump()
 			return
 		}
 		m.codeWS.CreateModal.Open = false
+		m.bumpOverlayVisibility(&m.sidebarRev, &m.editorRev, &m.dockRev, &m.canvasRev, &m.termRev)
 		return
 	}
 	op, err := m.beginWorkspaceOperation()
@@ -1250,10 +1286,12 @@ func (m *Module) CommitCreateWorkspaceModal() {
 			m.codeWS.CreateModal.Busy = false
 			if err != nil {
 				m.codeWS.CreateModal.ErrMsg = err.Error()
+				m.modalRev.Bump()
 			} else {
 				m.codeWS.CreateModal.Open = false
 				m.trackFeature(telemetry.CategoryWorkspace, "workspace.file.create", "workspace", nil)
 				m.applyLoadedWorkspaceToState(target, doc, loaded, managed)
+				m.bumpOverlayVisibility(&m.sidebarRev, &m.editorRev, &m.dockRev, &m.canvasRev, &m.termRev)
 			}
 			m.finishWorkspaceOperation(op, err)
 		})
@@ -1283,6 +1321,7 @@ func (m *Module) OpenWorkspaceImportModal(initialPaths ...string) {
 		}
 	}
 	m.trackFeature(telemetry.CategoryWorkspace, "workspace.import_modal.open", "workspace", nil)
+	m.bumpOverlayVisibility()
 }
 
 func (m *Module) applyParsedBatchToImportModal(batch []parsedSourceBatchItem) {
@@ -1514,6 +1553,7 @@ func (m *Module) SetWorkspaceImportTargetMode(mode string) {
 			}
 		}
 	}
+	m.modalRev.Bump()
 }
 
 func (m *Module) SelectWorkspaceImportPreset(preset string) {
@@ -1538,6 +1578,7 @@ func (m *Module) SelectWorkspaceImportPreset(preset string) {
 			im.Items[i].Selected = !im.Items[i].Duplicate && !isRegularFile
 		}
 	}
+	m.modalRev.Bump()
 }
 
 func (m *Module) ClearWorkspaceImportSources() {
@@ -1554,6 +1595,7 @@ func (m *Module) ClearWorkspaceImportSources() {
 	m.codeWS.ImportModal.FilterQuery = ""
 	m.codeWS.ImportModal.LastFilter = ""
 	m.codeWS.ImportModal.PreviewLimit = defaultImportPreviewPageSize
+	m.modalRev.Bump()
 }
 
 func (m *Module) BrowseImportWorkspaceFilesAsync() {
@@ -1671,6 +1713,7 @@ func (m *Module) BrowseImportNewWorkspaceSavePathAsync() {
 			if strings.TrimSpace(m.codeWS.ImportModal.NewWorkspaceName) == "" {
 				m.codeWS.ImportModal.NewWorkspaceName = codews.WorkspaceDisplayNameFromPath(dst)
 			}
+			m.modalRev.Bump()
 		})
 	}()
 }
@@ -1770,8 +1813,10 @@ func (m *Module) CommitWorkspaceImport() error {
 	m.codeWS.Data.Folders = merged
 	m.codeWS.WorkspaceRevision++
 	if wsFile != "" {
+		oldKey := m.activeWorkspaceScopeKey()
 		m.codeWS.Data.ActiveWorkspaceFile = wsFile
 		m.codeWS.Data.ActiveWorkspaceName = wsName
+		m.migrateActiveWorkspaceKey(oldKey, workspaceScopeKeyForPath(wsFile))
 		m.addRecentWorkspace(wsFile)
 	}
 	m.codeWS.WorkspaceFileDirty = false
@@ -1875,6 +1920,7 @@ func (m *Module) CommitWorkspaceImportAsync() {
 				m.codeWS.ImportModal.Committing = false
 				if err != nil {
 					m.codeWS.ImportModal.ParseErr = err.Error()
+					m.modalRev.Bump()
 				} else {
 					m.codeWS.ImportModal.Open = false
 					m.trackFeature(telemetry.CategoryWorkspace, "workspace.import.create_new", "workspace", nil)
@@ -1888,6 +1934,7 @@ func (m *Module) CommitWorkspaceImportAsync() {
 						m.saveCodeWorkspaceAsync()
 						m.toast(i18n.T("t_codews_toast_ws_created"), i18n.Tf("t_codews_toast_ws_created_desc", i18n.Args{"name": wsName, "file": filepath.Base(target)}), "success")
 					}
+					m.bumpOverlayVisibility(&m.sidebarRev, &m.editorRev, &m.dockRev, &m.canvasRev, &m.termRev)
 				}
 				m.finishWorkspaceOperation(op, err)
 			})
@@ -1920,12 +1967,15 @@ func (m *Module) CommitWorkspaceImportAsync() {
 			m.codeWS.ImportModal.Committing = false
 			if err != nil {
 				m.codeWS.ImportModal.ParseErr = err.Error()
+				m.modalRev.Bump()
 				m.toast(i18n.T("t_codews_toast_ws_save_failed"), err.Error(), "error")
 			} else {
+				oldKey := m.activeWorkspaceScopeKey()
 				m.codeWS.Data.Folders = merged
 				m.codeWS.WorkspaceRevision++
 				m.codeWS.Data.ActiveWorkspaceFile = wsFile
 				m.codeWS.Data.ActiveWorkspaceName = wsName
+				m.migrateActiveWorkspaceKey(oldKey, workspaceScopeKeyForPath(wsFile))
 				m.addRecentWorkspace(wsFile)
 				m.codeWS.WorkspaceFileDirty = false
 				if m.codeWS.Data.ActiveFolderID == "" && len(merged) > 0 {
@@ -1937,6 +1987,7 @@ func (m *Module) CommitWorkspaceImportAsync() {
 				m.codeWS.ImportModal.Open = false
 				m.trackFeature(telemetry.CategoryWorkspace, "workspace.import.merge", "workspace", nil)
 				m.toast(i18n.T("t_codews_toast_import_merged"), i18n.Tf("t_codews_toast_import_merged_desc", i18n.Args{"added": added, "total": len(merged)}), "success")
+				m.bumpOverlayVisibility(&m.sidebarRev, &m.dockRev, &m.canvasRev)
 			}
 			m.finishWorkspaceOperation(op, err)
 		})

@@ -16,6 +16,7 @@ import (
 	"agent_deck/internal/drivers/ssh"
 	"agent_deck/internal/kit/i18n"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )
@@ -124,7 +125,7 @@ func (a *Module) commitSFTPBookmarkModal() {
 		m.ErrMsg = i18n.FormatError(err)
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHSFTPBookmarksOnly()
 	m.Open = false
 	a.pushToast(i18n.T("t_ssh_sftp_bm_saved"), saved.Name, "success")
 }
@@ -153,7 +154,7 @@ func (a *Module) deleteSFTPBookmark(id string) {
 		a.pushToast(i18n.T("t_ssh_sftp_op_failed"), i18n.FormatError(err), "error")
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHSFTPBookmarksOnly()
 	a.pushToast(i18n.T("t_ssh_sftp_bm_deleted"), "", "info")
 }
 
@@ -171,83 +172,133 @@ func (a *Module) sftpBookmarksForHost(hostID string) []sshcore.SFTPBookmark {
 	return out
 }
 
-func (a *Module) renderSSHSFTPBookmarksBar(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHSFTPBookmarksBar(p uikit.Palette) {
 	ws := a.sshWS
 	if ws == nil {
 		return
 	}
-	hostID := firstNonEmpty(ws.sftpHostID, ws.selectedHostID)
-	bms := a.sftpBookmarksForHost(hostID)
-	policyOpen := sftpPolicyBarWS == ws
 
-	ui.Column(c.Key("sftp-ext-bar")).Shrink(0).Padding(0, 8, 5, 8).Gap(4).Children(func() {
+	ui.Column().Key("sftp-ext-bar").Style(style.NoShrink(true), style.Padding(0, 8, 5, 8), style.Gap(4)).Children(func() {
 		// Compact directory bookmark chips row
-		ui.Row(c).Gap(4).AlignItems(ui.Center).Wrap().Children(func() {
-			if a.renderSSHTinyBtn(c, p, "sftp-bm-add", uikit.IconPin, i18n.T("t_ssh_sftp_bm_add_btn"), false) {
+		ui.Row().Style(style.Gap(4), style.Align(style.Center), style.Wrap(true)).Children(func() {
+			a.renderSSHTinyBtn(p, "sftp-bm-add", uikit.IconPin, i18n.T("t_ssh_sftp_bm_add_btn"), false, func() {
 				a.openAddSFTPBookmarkModal()
-			}
-			for _, bm := range bms {
-				bmCopy := bm
-				active := ws.sftpHostID == bmCopy.HostID && ws.sftpPath == bmCopy.RemotePath
-				chip := ui.ButtonBase(c.Key("sftp-bm-"+bmCopy.ID)).Height(22).Padding(0, 7).Radius(6).
-					AlignItems(ui.Center).Gap(4).Cursor(ui.CursorPointer).Label(bmCopy.RemotePath).Shrink(0)
-				if active {
-					chip.Background(p.AccentSoft).Border(1, p.AccentBorder)
-				} else if chip.Hovered() {
-					chip.Background(p.CardHover).Border(1, p.BorderStrong)
-				} else {
-					chip.Background(p.Card).Border(1, p.Border)
+				a.bumpModal()
+			})
+
+			ui.DynamicOn(func() uint64 {
+				a.sftpRev.Track()
+				a.treeRev.Track()
+				hostID := firstNonEmpty(ws.sftpHostID, ws.selectedHostID)
+				bms := a.sftpBookmarksForHost(hostID)
+				h := newSSHHash64()
+				h.writeString(ws.sftpHostID)
+				h.writeString(ws.sftpPath)
+				h.writeInt(len(bms))
+				for _, bm := range bms {
+					h.writeString(bm.ID)
+					h.writeString(bm.HostID)
+					h.writeString(bm.Name)
+					h.writeString(bm.RemotePath)
 				}
-				fg := p.TextSecondary
-				if active {
-					fg = p.Accent
-				}
-				chip.Children(func() {
-					ui.Icon(c, uikit.IconFolder).Size(10.5, 10.5).TextColor(fg).Shrink(0)
-					ui.Text(c, uikit.TruncateText(bmCopy.Name, 18)).FontSize(p.FS(10.5)).FontWeight(p.FW(500)).TextColor(fg).SingleLine()
-				})
-				if chip.Clicked() {
-					a.loadSFTPDirAsync(bmCopy.HostID, bmCopy.RemotePath)
-				}
-				chip.ContextMenu(func(m *ui.Menu) {
-					if m.Item(i18n.T("t_ssh_sftp_menu_open_dir")).Chosen() {
+				return h.sum()
+			}, func(_ uint64) {
+				hostID := firstNonEmpty(ws.sftpHostID, ws.selectedHostID)
+				bms := a.sftpBookmarksForHost(hostID)
+				for _, bm := range bms {
+					bmCopy := bm
+					active := ws.sftpHostID == bmCopy.HostID && ws.sftpPath == bmCopy.RemotePath
+					chipAttrs := []style.Attr{
+						style.Height(22),
+						style.Padding(0, 7),
+						style.Radius(6),
+						style.Align(style.Center),
+						style.Gap(4),
+						style.Cursor(style.CursorPointer),
+						style.NoShrink(true),
+						style.BorderWidth(1),
+					}
+					if active {
+						chipAttrs = append(chipAttrs, style.Background(p.AccentSoft), style.BorderColor(p.AccentBorder))
+					} else {
+						chipAttrs = append(chipAttrs,
+							style.Background(p.Card),
+							style.BorderColor(p.Border),
+							style.Hover(style.Background(p.CardHover), style.BorderColor(p.BorderStrong)),
+						)
+					}
+					chip := ui.ButtonBase().Key("sftp-bm-"+bmCopy.ID).Style(chipAttrs...).Label(bmCopy.RemotePath)
+					fg := p.TextSecondary
+					if active {
+						fg = p.Accent
+					}
+					chip.Children(func() {
+						ui.Icon(uikit.IconFolder).Style(uikit.SizeAttr(10.5, 10.5), style.TextColor(fg), style.NoShrink(true))
+						ui.Text(uikit.TruncateText(bmCopy.Name, 18)).Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(500))), style.TextColor(fg), style.SingleLine(true))
+					})
+					chip.OnClick(uikit.Action(func() {
 						a.loadSFTPDirAsync(bmCopy.HostID, bmCopy.RemotePath)
-					}
-					if m.Item(i18n.T("t_ssh_sftp_menu_cd_here")).Chosen() {
-						a.syncTerminalCDToSFTP(bmCopy.RemotePath)
-					}
-					m.Separator()
-					if m.Item(i18n.T("t_ssh_sftp_bm_delete_menu")).Chosen() {
-						a.deleteSFTPBookmark(bmCopy.ID)
-					}
-				})
-			}
+						a.bumpSFTP()
+					}))
+					chip.ContextMenu(func(m *ui.Menu) {
+						m.Item(i18n.T("t_ssh_sftp_menu_open_dir")).OnClick(uikit.Action(func() {
+							a.loadSFTPDirAsync(bmCopy.HostID, bmCopy.RemotePath)
+							a.bumpSFTP()
+						}))
+						m.Item(i18n.T("t_ssh_sftp_menu_cd_here")).OnClick(uikit.Action(func() {
+							a.syncTerminalCDToSFTP(bmCopy.RemotePath)
+						}))
+						m.Separator()
+						m.Item(i18n.T("t_ssh_sftp_bm_delete_menu")).OnClick(uikit.Action(func() {
+							a.deleteSFTPBookmark(bmCopy.ID)
+							a.bumpSFTP()
+						}))
+					})
+				}
+			})
 		})
 
 		// Compact extended tools row: remote search, directory compare, transfer policy
-		ui.Row(c).Gap(4).AlignItems(ui.Center).Wrap().Children(func() {
-			if a.renderSSHTinyBtn(c, p, "sftp-ext-search", uikit.IconSearch, i18n.T("t_ssh_sftp_ext_search_btn"), ws.sftpSearchModal.Open) {
-				a.openSFTPSearchModal()
-			}
-			if a.renderSSHTinyBtn(c, p, "sftp-ext-sync", uikit.IconDiff, i18n.T("t_ssh_sftp_ext_dir_sync_btn"), ws.sftpDiffModal.Open && ws.sftpDiffModal.Mode == "dir") {
-				a.openSFTPDirSyncModal()
-			}
-			if a.renderSSHTinyBtn(c, p, "sftp-ext-policy", uikit.IconSliders, i18n.T("t_ssh_sftp_ext_policy_btn"), policyOpen) {
-				if policyOpen {
-					sftpPolicyBarWS = nil
-				} else {
-					sftpPolicyBarWS = ws
-				}
-			}
+		ui.Row().Style(style.Gap(4), style.Align(style.Center), style.Wrap(true)).Children(func() {
+			a.renderSSHTinyBtnReactive(p, "sftp-ext-search",
+				func() *ui.SVG { return uikit.IconSearch },
+				func() string { return i18n.T("t_ssh_sftp_ext_search_btn") },
+				func() bool { a.modalRev.Track(); return ws.sftpSearchModal.Open },
+				func() {
+					a.openSFTPSearchModal()
+					a.bumpModal()
+				})
+			a.renderSSHTinyBtnReactive(p, "sftp-ext-sync",
+				func() *ui.SVG { return uikit.IconDiff },
+				func() string { return i18n.T("t_ssh_sftp_ext_dir_sync_btn") },
+				func() bool { a.modalRev.Track(); return ws.sftpDiffModal.Open && ws.sftpDiffModal.Mode == "dir" },
+				func() {
+					a.openSFTPDirSyncModal()
+					a.bumpModal()
+				})
+			a.renderSSHTinyBtnReactive(p, "sftp-ext-policy",
+				func() *ui.SVG { return uikit.IconSliders },
+				func() string { return i18n.T("t_ssh_sftp_ext_policy_btn") },
+				func() bool { a.sftpRev.Track(); return sftpPolicyBarWS == ws },
+				func() {
+					if sftpPolicyBarWS == ws {
+						sftpPolicyBarWS = nil
+					} else {
+						sftpPolicyBarWS = ws
+					}
+					a.bumpSFTP()
+				})
 		})
 
 		// Expandable inline SFTP transfer policy settings bar
-		if policyOpen {
+		ui.Show(func() bool {
+			a.sftpRev.Track()
+			return sftpPolicyBarWS == ws
+		}, func() {
 			cfg := &a.sshCfg
-			ui.Column(c.Key("sftp-policy-inline")).FillWidth().Padding(7, 8).Gap(5).Radius(7).
-				Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-				ui.Row(c).Gap(4).AlignItems(ui.Center).Wrap().Children(func() {
-					ui.Text(c, i18n.T("t_ssh_sftp_policy_conflict_label")).FontSize(p.FS(10)).FontWeight(p.FW(600)).TextColor(p.TextMuted).SingleLine()
+			ui.Column().Key("sftp-policy-inline").Style(style.Width(style.Fill), style.Padding(7, 8), style.Gap(5), style.Radius(7), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+				ui.Row().Style(style.Gap(4), style.Align(style.Center), style.Wrap(true)).Children(func() {
+					ui.Text(i18n.T("t_ssh_sftp_policy_conflict_label")).Style(style.FontSize(p.FS(10)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.SingleLine(true))
 					for _, opt := range []struct {
 						id    string
 						label string
@@ -257,37 +308,56 @@ func (a *Module) renderSSHSFTPBookmarksBar(c *ui.Context, p uikit.Palette) {
 						{"skip", i18n.T("t_ssh_sftp_policy_skip")},
 						{"rename", i18n.T("t_ssh_sftp_policy_rename")},
 					} {
-						if uikit.RenderToggleChip(c, p, "sftp-pol-"+opt.id, opt.label, cfg.SFTPConflictPolicy == opt.id) {
-							cfg.SFTPConflictPolicy = opt.id
-							a.applySSHSettingsToTabs()
-						}
+						optCopy := opt
+						renderSSHToggleChipReactive(p, "sftp-pol-"+optCopy.id,
+							func() string { return optCopy.label },
+							func() bool { a.sftpRev.Track(); return cfg.SFTPConflictPolicy == optCopy.id },
+							func() {
+								cfg.SFTPConflictPolicy = optCopy.id
+								a.applySSHSettingsToTabs()
+								a.bumpSFTP()
+							})
 					}
 				})
-				ui.Row(c).Gap(4).AlignItems(ui.Center).Wrap().Children(func() {
-					if uikit.RenderToggleChip(c, p, "sftp-pol-resume", i18n.T("t_ssh_sftp_policy_resume"), cfg.SFTPResumeEnabled) {
-						cfg.SFTPResumeEnabled = !cfg.SFTPResumeEnabled
-						a.applySSHSettingsToTabs()
-					}
-					if uikit.RenderToggleChip(c, p, "sftp-pol-pack", i18n.T("t_ssh_sftp_policy_pack"), cfg.SFTPPackSmallFiles) {
-						cfg.SFTPPackSmallFiles = !cfg.SFTPPackSmallFiles
-						a.applySSHSettingsToTabs()
-					}
+				ui.Row().Style(style.Gap(4), style.Align(style.Center), style.Wrap(true)).Children(func() {
+					renderSSHToggleChipReactive(p, "sftp-pol-resume",
+						func() string { return i18n.T("t_ssh_sftp_policy_resume") },
+						func() bool { a.sftpRev.Track(); return cfg.SFTPResumeEnabled },
+						func() {
+							cfg.SFTPResumeEnabled = !cfg.SFTPResumeEnabled
+							a.applySSHSettingsToTabs()
+							a.bumpSFTP()
+						})
+					renderSSHToggleChipReactive(p, "sftp-pol-pack",
+						func() string { return i18n.T("t_ssh_sftp_policy_pack") },
+						func() bool { a.sftpRev.Track(); return cfg.SFTPPackSmallFiles },
+						func() {
+							cfg.SFTPPackSmallFiles = !cfg.SFTPPackSmallFiles
+							a.applySSHSettingsToTabs()
+							a.bumpSFTP()
+						})
 				})
 				if len(ws.availExtEditors) > 0 {
-					ui.Row(c).Gap(4).AlignItems(ui.Center).Wrap().Children(func() {
-						ui.Text(c, i18n.T("t_ssh_sftp_policy_ext_editor")).FontSize(p.FS(10)).FontWeight(p.FW(600)).TextColor(p.TextMuted).SingleLine()
+					ui.Row().Style(style.Gap(4), style.Align(style.Center), style.Wrap(true)).Children(func() {
+						ui.Text(i18n.T("t_ssh_sftp_policy_ext_editor")).Style(style.FontSize(p.FS(10)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.SingleLine(true))
 						for _, ed := range ws.availExtEditors {
 							edCopy := ed
-							selected := strings.TrimSpace(cfg.SFTPExternalEditor) == strings.TrimSpace(edCopy.Command)
-							if uikit.RenderToggleChip(c, p, "sftp-ed-"+edCopy.ID, edCopy.Name, selected) {
-								cfg.SFTPExternalEditor = edCopy.Command
-								a.saveSSHConfigAsync()
-							}
+							renderSSHToggleChipReactive(p, "sftp-ed-"+edCopy.ID,
+								func() string { return edCopy.Name },
+								func() bool {
+									a.sftpRev.Track()
+									return strings.TrimSpace(cfg.SFTPExternalEditor) == strings.TrimSpace(edCopy.Command)
+								},
+								func() {
+									cfg.SFTPExternalEditor = edCopy.Command
+									a.saveSSHConfigAsync()
+									a.bumpSFTP()
+								})
 						}
 					})
 				}
 			})
-		}
+		})
 	})
 }
 
@@ -544,33 +614,52 @@ func (a *Module) stopExtEditSessionAsync(sessionID, fileName string) {
 	}()
 }
 
-func (a *Module) renderSSHSFTPActiveExtEditsBar(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHSFTPActiveExtEditsBar(p uikit.Palette) {
 	ws := a.sshWS
-	if ws == nil || len(ws.extEditSessions) == 0 {
+	if ws == nil {
 		return
 	}
-	ui.Column(c.Key("sftp-extedit-active-bar")).Shrink(0).Padding(6, 8).Gap(4).
-		Background(p.AccentSoft).BorderWidth(0, 0, 1, 0).BorderColor(p.AccentBorder).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
-			ui.Icon(c, uikit.IconExternalLink).Size(11.5, 11.5).TextColor(p.Accent).Shrink(0)
-			ui.Text(c, i18n.Tf("t_ssh_extedit_active_title", i18n.Args{"count": len(ws.extEditSessions)})).
-				FontSize(p.FS(10.5)).FontWeight(p.FW(700)).TextColor(p.Accent).Grow(1).SingleLine()
-		})
-		for _, sess := range ws.extEditSessions {
-			sc := sess
-			ui.Row(c.Key("exted-row-"+sc.ID)).FillWidth().Padding(3, 6).Gap(5).Radius(5).
-				Background(p.Card).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, path.Base(sc.RemotePath)).FontSize(p.FS(10.5)).FontWeight(p.FW(600)).
-					Font(p.Mono()).Direction(ui.LeftToRight).TextColor(p.Text).Grow(1).SingleLine()
-				uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.Tf("t_ssh_extedit_sync_count", i18n.Args{"count": sc.SyncCount}))
-				if sc.LastErr != "" {
-					ui.Icon(c, uikit.IconAlert).Size(11, 11).TextColor(p.Warning).Shrink(0)
-				}
-				if a.renderSSHTinyBtn(c, p, "exted-stop-"+sc.ID, uikit.IconStop, i18n.T("t_ssh_extedit_stop_btn"), false) {
-					a.stopExtEditSessionAsync(sc.ID, path.Base(sc.RemotePath))
+	ui.Show(func() bool {
+		a.sftpRev.Track()
+		return len(ws.extEditSessions) > 0
+	}, func() {
+		ui.DynamicOn(func() uint64 {
+			a.sftpRev.Track()
+			h := newSSHHash64()
+			h.writeInt(len(ws.extEditSessions))
+			for _, sess := range ws.extEditSessions {
+				h.writeString(sess.ID)
+				h.writeString(sess.RemotePath)
+				h.writeInt(sess.SyncCount)
+				h.writeString(sess.LastErr)
+			}
+			return h.sum()
+		}, func(_ uint64) {
+			if len(ws.extEditSessions) == 0 {
+				return
+			}
+			ui.Column().Key("sftp-extedit-active-bar").Style(style.NoShrink(true), style.Padding(6, 8), style.Gap(4), style.Background(p.AccentSoft), style.BorderColor(p.AccentBorder), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+				ui.Row().Style(style.Align(style.Center), style.Gap(5)).Children(func() {
+					ui.Icon(uikit.IconExternalLink).Style(uikit.SizeAttr(11.5, 11.5), style.TextColor(p.Accent), style.NoShrink(true))
+					ui.Text(i18n.Tf("t_ssh_extedit_active_title", i18n.Args{"count": len(ws.extEditSessions)})).
+						Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Accent), style.Grow(1), style.SingleLine(true))
+				})
+				for _, sess := range ws.extEditSessions {
+					sc := sess
+					ui.Row().Key("exted-row-"+sc.ID).Style(style.Width(style.Fill), style.Padding(3, 6), style.Gap(5), style.Radius(5), style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Border), style.Align(style.Center)).Children(func() {
+						ui.Text(path.Base(sc.RemotePath)).Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(600))), style.Font(p.Mono()), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
+						uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_ssh_extedit_sync_count", i18n.Args{"count": sc.SyncCount}))
+						if sc.LastErr != "" {
+							ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(11, 11), style.TextColor(p.Warning), style.NoShrink(true))
+						}
+						a.renderSSHTinyBtn(p, "exted-stop-"+sc.ID, uikit.IconStop, i18n.T("t_ssh_extedit_stop_btn"), false, func() {
+							a.stopExtEditSessionAsync(sc.ID, path.Base(sc.RemotePath))
+							a.bumpSFTP()
+						})
+					})
 				}
 			})
-		}
+		})
 	})
 }
 

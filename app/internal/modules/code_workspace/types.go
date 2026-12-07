@@ -29,14 +29,15 @@ const (
 
 // CanvasZone 表示无限空间画布中某个项目的专属领地分区
 type CanvasZone struct {
-	FolderID  string  `json:"folderId"`
-	Title     string  `json:"title"`
-	X         float32 `json:"x"`
-	Y         float32 `json:"y"`
-	W         float32 `json:"w"`
-	H         float32 `json:"h"`
-	ColorTag  string  `json:"colorTag,omitempty"`  // blue | emerald | violet | amber | cyan
-	StackMode string  `json:"stackMode,omitempty"` // stacked（默认垂直露标题叠放）| tiled（平铺展开）
+	FolderID     string  `json:"folderId"`
+	Title        string  `json:"title"`
+	X            float32 `json:"x"`
+	Y            float32 `json:"y"`
+	W            float32 `json:"w"`
+	H            float32 `json:"h"`
+	ColorTag     string  `json:"colorTag,omitempty"`     // blue | emerald | violet | amber | cyan
+	StackMode    string  `json:"stackMode,omitempty"`    // stacked（默认叠放）| tiled（自适应多列平铺）
+	StackGroupBy string  `json:"stackGroupBy,omitempty"` // env（默认按 WSL/Win）| role（按 Agent/角色拆堆）| subdir（按子目录拆堆）
 }
 
 // CanvasWindow 表示无限空间画布中自由放置或叠放的任务窗口（Win/WSL 终端为主，兼顾轻量项目便签）
@@ -75,13 +76,19 @@ type TerminalLaunchPreset struct {
 	AgentID string `json:"agentId,omitempty"` // shell | claude | codex | gemini | agy
 }
 
-// DockWorkspaceState 持久化「宽屏终端坞」模式的上下分屏比例、顶部视角与上下区独立默认启动预设
+// DockWorkspaceState 持久化「宽屏终端坞」模式的上下分屏比例、顶部视角、底部区/拆分/最大化状态与上下区独立默认启动预设
 type DockWorkspaceState struct {
-	TopMode         string               `json:"topMode,omitempty"`         // code | stack
-	TopSplitPercent float32              `json:"topSplitPercent,omitempty"` // 上半区占比 25..78（默认 52）
-	MenuWidth       float32              `json:"menuWidth,omitempty"`       // 底部左侧垂直菜单宽度（默认 228）
-	TopDefault      TerminalLaunchPreset `json:"topDefault,omitempty"`      // 顶部叠放开发终端默认启动预设
-	BottomDefault   TerminalLaunchPreset `json:"bottomDefault,omitempty"`   // 底部多终端坞默认启动预设
+	TopMode                string               `json:"topMode,omitempty"`                // code | stack
+	TopSplitPercent        float32              `json:"topSplitPercent,omitempty"`        // 上半区占比 1..99（默认 52，由 SplitLimits 按窗口像素高度精确限位）
+	BottomCollapsed        bool                 `json:"bottomCollapsed,omitempty"`        // 底部终端坞是否单独收起折叠
+	BottomMaximized        bool                 `json:"bottomMaximized,omitempty"`        // 底部终端坞是否全高最大化展开
+	BottomSidebarCollapsed bool                 `json:"bottomSidebarCollapsed,omitempty"` // 底部右侧终端区列表是否折叠
+	BottomTileAll          bool                 `json:"bottomTileAll,omitempty"`          // false=VS Code 按区切换+区内拆分；true=全部并排
+	BottomScopeProject     bool                 `json:"bottomScopeProject,omitempty"`     // true=按当前选中项目文件夹独立隔离顶部与底部终端坞（默认开启）；false=显示当前工作区全部终端
+	ScopeInitialized       bool                 `json:"scopeInitialized,omitempty"`       // 标记旧版配置是否已完成默认按项目隔离迁移
+	MenuWidth              float32              `json:"menuWidth,omitempty"`              // 底部右侧终端区列表宽度（默认 228）
+	TopDefault             TerminalLaunchPreset `json:"topDefault,omitempty"`             // 顶部叠放开发终端默认启动预设
+	BottomDefault          TerminalLaunchPreset `json:"bottomDefault,omitempty"`          // 底部多终端坞默认启动预设
 }
 
 // FolderSortMode 控制左侧工作区文件夹列表的排序方式（默认手动拖拽顺序，兼容 VS Code 排序体验）
@@ -183,8 +190,11 @@ type CodeWorkspaceState struct {
 	FolderSortMode         FolderSortMode     `json:"folderSortMode,omitempty"`
 	Folders                []WorkspaceFolder  `json:"folders,omitempty"`
 	ActiveFolderID         string             `json:"activeFolderId,omitempty"`
-	ExpandedDirs           map[string]bool    `json:"expandedDirs,omitempty"`
-	OpenFiles              []string           `json:"openFiles,omitempty"`
+	ActiveSubDir           string             `json:"activeSubDir,omitempty"`
+	ExpandedDirs           map[string]bool          `json:"expandedDirs,omitempty"`
+	ContainerFolders       map[string]bool          `json:"containerFolders,omitempty"`
+	ScopedSubDirs          map[string]bool          `json:"scopedSubDirs,omitempty"`
+	OpenFiles              []string                 `json:"openFiles,omitempty"`
 	ActiveFilePath         string             `json:"activeFilePath,omitempty"`
 	LayoutMode             LayoutMode         `json:"layoutMode,omitempty"`
 	SidebarWidth           float32            `json:"sidebarWidth,omitempty"`
@@ -196,9 +206,55 @@ type CodeWorkspaceState struct {
 	Dock                   DockWorkspaceState `json:"dock,omitempty"`                   // 宽屏终端坞状态（上源码/叠放终端 + 下左垂直菜单与右无滚条横向终端）
 	StackStyle             StackStyle         `json:"stackStyle,omitempty"`             // 终端叠放视觉风格：cascade | vertical | spine
 	TerminalTarget         string             `json:"terminalTarget,omitempty"`         // win | wsl:<distro>
-	ShowAllTerminals       bool               `json:"showAllTerminals,omitempty"`
-	ShowHiddenFiles        bool               `json:"showHiddenFiles,omitempty"`
-	ScenePresets           []ScenePreset      `json:"scenePresets,omitempty"`
+	ShowAllTerminals       bool                     `json:"showAllTerminals,omitempty"`
+	ShowHiddenFiles        bool                     `json:"showHiddenFiles,omitempty"`
+	ShowGitDir             bool                     `json:"showGitDir,omitempty"`
+	ShowHiddenInitialized  bool                     `json:"showHiddenInitialized,omitempty"`
+	ScenePresets           []ScenePreset            `json:"scenePresets,omitempty"`
+	FolderTemplates        []FolderTermTemplate     `json:"folderTemplates,omitempty"`
+	SavedTerminals         []PersistedWorkspaceTerm `json:"savedTerminals,omitempty"`
+}
+
+// FolderTermTemplateItem 描述单目录多终端编排模板中的单个终端角色条目。
+type FolderTermTemplateItem struct {
+	Title      string `json:"title,omitempty"`
+	AgentID    string `json:"agentId,omitempty"`    // shell | claude | codex | gemini | agy | opencode
+	Target     string `json:"target,omitempty"`     // win | wsl | wsl:<distro>
+	SubDir     string `json:"subDir,omitempty"`     // 相对项目根目录的子目录路径（空表示根目录）
+	Command    string `json:"command,omitempty"`    // 可选自定义启动命令
+	DockZone   string `json:"dockZone,omitempty"`   // "" | "top" | "bottom"
+	StackGroup string `json:"stackGroup,omitempty"` // 可选画布叠放组
+}
+
+// FolderTermTemplate 描述某个项目目录可一键复现的多终端编排模板（例如 3 个 Agent + 2 个 Dev Server）。
+type FolderTermTemplate struct {
+	ID         string                   `json:"id"`
+	Name       string                   `json:"name"`
+	FolderPath string                   `json:"folderPath,omitempty"`
+	CreatedAt  string                   `json:"createdAt,omitempty"`
+	Items      []FolderTermTemplateItem `json:"items,omitempty"`
+}
+
+// PersistedWorkspaceTerm 描述工作台退出时落盘的终端快照（供重启前台即启 + 后台懒启动恢复）。
+type PersistedWorkspaceTerm struct {
+	SessionID    string   `json:"sessionId,omitempty"`
+	FolderID     string   `json:"folderId,omitempty"`
+	FolderPath   string   `json:"folderPath,omitempty"`
+	WorkDir      string   `json:"workDir,omitempty"`
+	Title        string   `json:"title,omitempty"`
+	CustomTitle  string   `json:"customTitle,omitempty"`
+	AgentID      string   `json:"agentId,omitempty"`
+	Target       string   `json:"target,omitempty"`
+	Command      string   `json:"command,omitempty"`
+	ProfileID    string   `json:"profileId,omitempty"`
+	DockZone     string   `json:"dockZone,omitempty"`
+	StackGroup   string   `json:"stackGroup,omitempty"`
+	CanvasX      float32  `json:"canvasX,omitempty"`
+	CanvasY      float32  `json:"canvasY,omitempty"`
+	CanvasW      float32  `json:"canvasW,omitempty"`
+	CanvasH      float32  `json:"canvasH,omitempty"`
+	WasActive    bool     `json:"wasActive,omitempty"`
+	RestoredTail []string `json:"restoredTail,omitempty"`
 }
 
 // SceneTermSpec 记录工作台场景快照中单个终端卡片的目录、Agent、目标环境及空间坐标/Dock 槽位
@@ -238,6 +294,12 @@ type DirEntry struct {
 	Hidden bool
 }
 
+// DirMeta 描述单层目录读取时顺带采集的项目特征元数据（零额外系统调用）
+type DirMeta struct {
+	HasGit           bool
+	HasProjectMarker bool
+}
+
 // FileSearchHit 描述工作区快速找文件（Ctrl+P）的命中条目
 type FileSearchHit struct {
 	FolderID   string
@@ -271,6 +333,8 @@ func DefaultState() CodeWorkspaceState {
 		Version:                1,
 		FolderSortMode:         FolderSortManual,
 		ExpandedDirs:           map[string]bool{},
+		ContainerFolders:       map[string]bool{},
+		ScopedSubDirs:          map[string]bool{},
 		LayoutMode:             LayoutBento,
 		SidebarWidth:           262,
 		SplitPercent:           52,
@@ -282,9 +346,11 @@ func DefaultState() CodeWorkspaceState {
 			CodeSplitPercent: 38,
 		},
 		Dock: DockWorkspaceState{
-			TopMode:         "code",
-			TopSplitPercent: 52,
-			MenuWidth:       228,
+			TopMode:            "code",
+			TopSplitPercent:    52,
+			BottomScopeProject: true,
+			ScopeInitialized:   true,
+			MenuWidth:          228,
 			TopDefault: TerminalLaunchPreset{
 				Target:  "wsl",
 				AgentID: "claude",
@@ -294,8 +360,11 @@ func DefaultState() CodeWorkspaceState {
 				AgentID: "shell",
 			},
 		},
-		StackStyle:     StackStyleCascade,
-		TerminalTarget: "win",
+		StackStyle:            StackStyleCascade,
+		TerminalTarget:        "win",
+		ShowHiddenFiles:       true,
+		ShowGitDir:            false,
+		ShowHiddenInitialized: true,
 	}
 }
 
@@ -306,6 +375,12 @@ func (s *CodeWorkspaceState) Normalize() {
 	}
 	if s.ExpandedDirs == nil {
 		s.ExpandedDirs = map[string]bool{}
+	}
+	if s.ContainerFolders == nil {
+		s.ContainerFolders = map[string]bool{}
+	}
+	if s.ScopedSubDirs == nil {
+		s.ScopedSubDirs = map[string]bool{}
 	}
 	if s.StripWidths == nil {
 		s.StripWidths = map[string]string{}
@@ -318,17 +393,37 @@ func (s *CodeWorkspaceState) Normalize() {
 	if s.Canvas.Zoom < 0.25 || s.Canvas.Zoom > 1.50 {
 		s.Canvas.Zoom = 0.85
 	}
-	if s.Canvas.CodeSplitPercent < 22 || s.Canvas.CodeSplitPercent > 65 {
+	if s.Canvas.CodeSplitPercent <= 0 {
 		s.Canvas.CodeSplitPercent = 38
+	} else if s.Canvas.CodeSplitPercent < 15 {
+		s.Canvas.CodeSplitPercent = 15
+	} else if s.Canvas.CodeSplitPercent > 75 {
+		s.Canvas.CodeSplitPercent = 75
 	}
 	if s.Dock.TopMode != "stack" {
 		s.Dock.TopMode = "code"
 	}
-	if s.Dock.TopSplitPercent < 25 || s.Dock.TopSplitPercent > 78 {
-		s.Dock.TopSplitPercent = 52
+	if !s.Dock.ScopeInitialized {
+		s.Dock.ScopeInitialized = true
+		s.Dock.BottomScopeProject = true
 	}
-	if s.Dock.MenuWidth < 180 || s.Dock.MenuWidth > 320 {
+	if !s.ShowHiddenInitialized {
+		s.ShowHiddenInitialized = true
+		s.ShowHiddenFiles = true
+	}
+	if !(s.Dock.TopSplitPercent > 0) {
+		s.Dock.TopSplitPercent = 52
+	} else if s.Dock.TopSplitPercent < 1 {
+		s.Dock.TopSplitPercent = 1
+	} else if s.Dock.TopSplitPercent > 99 {
+		s.Dock.TopSplitPercent = 99
+	}
+	if s.Dock.MenuWidth <= 0 {
 		s.Dock.MenuWidth = 228
+	} else if s.Dock.MenuWidth < 180 {
+		s.Dock.MenuWidth = 180
+	} else if s.Dock.MenuWidth > 320 {
+		s.Dock.MenuWidth = 320
 	}
 	if s.Dock.TopDefault.Target == "" {
 		s.Dock.TopDefault.Target = "wsl"
@@ -353,11 +448,19 @@ func (s *CodeWorkspaceState) Normalize() {
 	if s.SidebarWidth < 200 || s.SidebarWidth > 440 {
 		s.SidebarWidth = 262
 	}
-	if s.SplitPercent < 20 || s.SplitPercent > 80 {
+	if s.SplitPercent <= 0 {
 		s.SplitPercent = 52
+	} else if s.SplitPercent < 15 {
+		s.SplitPercent = 15
+	} else if s.SplitPercent > 85 {
+		s.SplitPercent = 85
 	}
-	if s.BentoRightSplitPercent < 20 || s.BentoRightSplitPercent > 80 {
+	if s.BentoRightSplitPercent <= 0 {
 		s.BentoRightSplitPercent = 52
+	} else if s.BentoRightSplitPercent < 15 {
+		s.BentoRightSplitPercent = 15
+	} else if s.BentoRightSplitPercent > 85 {
+		s.BentoRightSplitPercent = 85
 	}
 	switch s.FolderSortMode {
 	case FolderSortManual, FolderSortNameAsc, FolderSortNameDesc, FolderSortRecent, FolderSortPath:
@@ -386,5 +489,25 @@ func (s *CodeWorkspaceState) Normalize() {
 			valid = append(valid, p)
 		}
 		s.ScenePresets = valid
+	}
+	for i := range s.Canvas.Zones {
+		switch s.Canvas.Zones[i].StackGroupBy {
+		case "env", "role", "subdir":
+		default:
+			s.Canvas.Zones[i].StackGroupBy = "env"
+		}
+	}
+	if len(s.FolderTemplates) > 0 {
+		validTpls := make([]FolderTermTemplate, 0, len(s.FolderTemplates))
+		for _, tpl := range s.FolderTemplates {
+			if tpl.ID == "" && tpl.Name == "" {
+				continue
+			}
+			if len(tpl.Items) == 0 {
+				continue
+			}
+			validTpls = append(validTpls, tpl)
+		}
+		s.FolderTemplates = validTpls
 	}
 }

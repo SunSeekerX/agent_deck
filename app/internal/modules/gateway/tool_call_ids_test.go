@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -224,6 +225,7 @@ func TestToolCallIDsGatewayGeminiResponsesPersistBeforeSending(t *testing.T) {
 }
 
 func TestToolCallIDsStorageErrorsFailClosed(t *testing.T) {
+	t.Parallel()
 	legacyID := encodeGeminiCallIDWithSig("call_one", strings.Repeat("signature", 30))
 	for _, store := range []ToolCallStore{nil, &testToolCallStore{dir: t.TempDir(), writeErr: errors.New("disk full")}} {
 		ids := &toolCallIDs{store: store}
@@ -251,6 +253,7 @@ func TestToolCallIDsStorageErrorsFailClosed(t *testing.T) {
 }
 
 func TestToolCallIDsDoNotRewriteToolData(t *testing.T) {
+	t.Parallel()
 	legacyID := encodeGeminiCallIDWithSig("call_literal", strings.Repeat("signature", 30))
 	doc := map[string]any{"messages": []any{
 		map[string]any{"role": "assistant", "content": []any{map[string]any{
@@ -293,5 +296,203 @@ func TestToolCallIDsDoNotRewriteToolData(t *testing.T) {
 	}
 	if asMap(items[0])["call_id"] != asMap(items[1])["call_id"] || !strings.Contains(asString(asMap(items[0])["input"]), legacyID) {
 		t.Fatalf("custom tool identity or raw patch was altered: %s", out)
+	}
+}
+
+func TestToolCallIDsFastPathZeroCopyAndTrapGuards(t *testing.T) {
+	t.Parallel()
+	ids := &toolCallIDs{store: &testToolCallStore{dir: t.TempDir()}}
+
+	// 1. Body with no tool calls returns exact original byte slice (preserves key order for prompt cache).
+	noTools := []byte(`{"z_key":1,"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hello"}]}`)
+	out, same, err := ids.prepareOutboundBody(appcfg.ProtocolAnthropicMessages, appcfg.ProtocolAnthropicMessages, noTools, "claude-sonnet-4-5", "claude-sonnet-4-5", false, false)
+	if err != nil || !same || string(out) != string(noTools) {
+		t.Fatalf("expected byte-verbatim zero-copy for no-tool body: same=%v err=%v out=%s", same, err, out)
+	}
+
+	// 2. Native valid tool_use/tool_result IDs return exact original byte slice (preserves key order).
+	validNative := []byte(`{"z_key":1,"model":"claude-sonnet-4-5","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01AbCdEf_123","name":"read","input":{"path":"a.go"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01AbCdEf_123","content":"ok"}]}]}`)
+	out, same, err = ids.prepareOutboundBody(appcfg.ProtocolAnthropicMessages, appcfg.ProtocolAnthropicMessages, validNative, "claude-sonnet-4-5", "claude-sonnet-4-5", false, false)
+	if err != nil || !same || string(out) != string(validNative) {
+		t.Fatalf("expected byte-verbatim zero-copy for valid native tool IDs: same=%v err=%v out=%s", same, err, out)
+	}
+
+	// 3. User tool input containing invalid "id" falls back to full decode but returns original bytes untouched when !mutated.
+	invalidInInput := []byte(`{"z_key":1,"model":"claude-sonnet-4-5","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01Valid","name":"save","input":{"id":"has spaces and invalid chars!"}}]}]}`)
+	out, same, err = ids.prepareOutboundBody(appcfg.ProtocolAnthropicMessages, appcfg.ProtocolAnthropicMessages, invalidInInput, "claude-sonnet-4-5", "claude-sonnet-4-5", false, false)
+	if err != nil || !same || string(out) != string(invalidInInput) {
+		t.Fatalf("expected byte-verbatim return when no protocol tool ID mutated: same=%v err=%v out=%s", same, err, out)
+	}
+
+	// 4. TRAP GUARD: Anthropic tool_use with adk_tc_ ID and thought_signature/thoughtSignature MUST strip signatures!
+	shortID := shortToolCallID("legacy_call_sig")
+	withSig := []byte(`{"model":"claude-sonnet-4-5","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"` + shortID + `","name":"weather","input":{},"thought_signature":"sig_snake","thoughtSignature":"sig_camel"}]}]}`)
+	out, same, err = ids.prepareOutboundBody(appcfg.ProtocolAnthropicMessages, appcfg.ProtocolAnthropicMessages, withSig, "claude-sonnet-4-5", "claude-sonnet-4-5", false, false)
+	if err != nil || !same {
+		t.Fatalf("prepareOutboundBody failed: same=%v err=%v", same, err)
+	}
+	if strings.Contains(string(out), "thought_signature") || strings.Contains(string(out), "thoughtSignature") {
+		t.Fatalf("trap guard failed: thought_signature/thoughtSignature was not stripped from adk_tc_ block: %s", out)
+	}
+
+	// 5. Overlong tool call ID (> 64 chars) without __gts_ MUST still be shortened.
+	overlong := "call_" + strings.Repeat("x", 80)
+	overlongBody := []byte(`{"model":"gpt-5","input":[{"type":"function_call","call_id":"` + overlong + `","name":"run","arguments":"{}"}]}`)
+	out, same, err = ids.prepareOutboundBody(appcfg.ProtocolOpenAIResponses, appcfg.ProtocolOpenAIResponses, overlongBody, "gpt-5", "gpt-5", false, false)
+	if err != nil || !same || strings.Contains(string(out), overlong) || !strings.Contains(string(out), toolCallIDPrefix) {
+		t.Fatalf("expected overlong call_id to be shortened: same=%v err=%v out=%s", same, err, out)
+	}
+}
+
+func TestExtractTopLevelModelAndStreamAndReloadTransportReuse(t *testing.T) {
+	t.Parallel()
+	// Top-level model/stream scanner handles start, end after nested objects/escaped strings, and malformed JSON.
+	largeNested := `{"messages":[{"role":"user","content":"escaped \"model\":\"fake\" and \"stream\":true inside text \\"}],"stream":true,"model":"claude-sonnet-4-6"}`
+	m, st := extractTopLevelModelAndStream([]byte(largeNested), true, true)
+	if m != "claude-sonnet-4-6" || !st {
+		t.Fatalf("extractTopLevelModelAndStream(largeNested) = (%q, %v), want (claude-sonnet-4-6, true)", m, st)
+	}
+	m2, st2 := extractTopLevelModelAndStream([]byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}]}`), true, true)
+	if m2 != "gpt-5.4" || st2 {
+		t.Fatalf("extractTopLevelModelAndStream(nonStream) = (%q, %v), want (gpt-5.4, false)", m2, st2)
+	}
+	m3, st3 := extractTopLevelModelAndStream([]byte(`{"model":"bad", BROKEN`), true, true)
+	if m3 != "" || st3 {
+		t.Fatalf("extractTopLevelModelAndStream(malformed) = (%q, %v), want (\"\", false)", m3, st3)
+	}
+
+	// ReloadConfig keeps warm httpClient/Transport alive when DefaultTimeoutSec is unchanged.
+	srv := NewServer()
+	origClient := srv.httpClient
+	srv.ReloadConfig(appcfg.GatewayConfig{DefaultTimeoutSec: defaultGatewayTimeoutSec, EnableFailover: true})
+	if srv.httpClient != origClient {
+		t.Fatal("ReloadConfig recreated httpClient despite unchanged DefaultTimeoutSec")
+	}
+	srv.ReloadConfig(appcfg.GatewayConfig{DefaultTimeoutSec: 300})
+	if srv.httpClient == origClient {
+		t.Fatal("ReloadConfig did not rebuild httpClient when DefaultTimeoutSec changed")
+	}
+
+	// passthroughSSE handles >64KiB oversized SSE data line and extracts usage cleanly.
+	bigText := strings.Repeat("A", 70*1024)
+	ssePayload := "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"" + bigText + "\"}}\n\n" +
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":25,\"output_tokens\":0}}}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":19}}\n\n"
+	fakeResp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(ssePayload)),
+	}
+	rec := httptest.NewRecorder()
+	usage, err := passthroughSSE(fakeResp, rec, appcfg.ProtocolAnthropicMessages)
+	if err != nil {
+		t.Fatalf("passthroughSSE failed: %v", err)
+	}
+	if rec.Body.String() != ssePayload {
+		t.Fatalf("passthroughSSE altered oversized SSE stream (got %d bytes, want %d)", rec.Body.Len(), len(ssePayload))
+	}
+	if usage.InputTokens != 75 || usage.CacheReadTokens != 25 || usage.OutputTokens != 19 {
+		t.Fatalf("unexpected passthroughSSE usage: %+v", usage)
+	}
+}
+
+func TestExtractTopLevelModelAndStreamDuplicateKeysLastWins(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		body       string
+		wantModel  string
+		wantStream bool
+	}{
+		{
+			name:       "duplicate_model_and_stream_last_wins",
+			body:       `{"model":"route-a","stream":false,"messages":[{"role":"user","content":"hi"}],"model":"route-b","stream":true}`,
+			wantModel:  "route-b",
+			wantStream: true,
+		},
+		{
+			name:       "duplicate_model_cleared_by_null",
+			body:       `{"model":"route-a","stream":true,"model":null,"stream":false}`,
+			wantModel:  "",
+			wantStream: false,
+		},
+		{
+			name:       "escaped_duplicate_keys",
+			body:       `{"model":"route-a","stream":false,"mod\u0065l":"route-b","str\u0065am":true}`,
+			wantModel:  "route-b",
+			wantStream: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gotModel, gotStream := extractTopLevelModelAndStream([]byte(tc.body), true, true)
+			if gotModel != tc.wantModel || gotStream != tc.wantStream {
+				t.Fatalf("extractTopLevelModelAndStream(%s) = (%q, %v), want (%q, %v)", tc.body, gotModel, gotStream, tc.wantModel, tc.wantStream)
+			}
+		})
+	}
+}
+
+func TestToolCallIDEscapedKeysAndTypesNotBypassed(t *testing.T) {
+	t.Parallel()
+
+	ids := &toolCallIDs{store: &testToolCallStore{dir: t.TempDir()}}
+	escapedPayloads := []string{
+		`{"messages":[{"role":"assistant","content":[{"type":"tool_use","\u0069d":"bad id","name":"tool","input":{}}]}]}`,
+		`{"messages":[{"role":"assistant","content":[{"type":"tool\u005fuse","id":"bad id","name":"tool","input":{}}]}]}`,
+	}
+	for _, raw := range escapedPayloads {
+		out, err := rewriteToolCallBodyShorten([]byte(raw), appcfg.ProtocolAnthropicMessages, ids.shorten)
+		if err != nil {
+			t.Fatalf("rewriteToolCallBodyShorten failed: %v", err)
+		}
+		if strings.Contains(string(out), `"bad id"`) {
+			t.Fatalf("escaped tool_use/id bypassed rewriting: %s", string(out))
+		}
+		if !strings.Contains(string(out), toolCallIDPrefix) {
+			t.Fatalf("expected shortened adk_tc_ ID in rewritten output: %s", string(out))
+		}
+	}
+
+	// Standard Go HTML escapes (\u003c / \u003e / \u0026) in clean tool payloads must stay on the zero-copy fast path.
+	cleanWithHTML := []byte(`{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01CleanID_99","name":"write","input":{"html":"\u003cdiv\u003ea \u0026 b\u003c/div\u003e"}}]}]}`)
+	outClean, err := rewriteToolCallBodyShorten(cleanWithHTML, appcfg.ProtocolAnthropicMessages, ids.shorten)
+	if err != nil {
+		t.Fatalf("rewriteToolCallBodyShorten(cleanWithHTML) failed: %v", err)
+	}
+	if len(outClean) != len(cleanWithHTML) || &outClean[0] != &cleanWithHTML[0] {
+		t.Fatal("expected clean payload with HTML \\u003c/\\u0026 escapes to stay zero-copy")
+	}
+
+	// Escaped usage key in SSE passthrough must still be parsed instead of skipped.
+	sseEscaped := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"us\\u0061ge\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"us\\u0061ge\":{\"output_tokens\":4}}\n\n"
+	fakeResp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(sseEscaped)),
+	}
+	rec := httptest.NewRecorder()
+	u, err := passthroughSSE(fakeResp, rec, appcfg.ProtocolAnthropicMessages)
+	if err != nil {
+		t.Fatalf("passthroughSSE(escaped usage) failed: %v", err)
+	}
+	if u.InputTokens != 10 || u.OutputTokens != 4 {
+		t.Fatalf("escaped SSE usage = %+v, want input=10 output=4", u)
+	}
+}
+
+func TestRequestMetadataPreservesCaseSensitiveKeys(t *testing.T) {
+	body := []byte(`{"model":"route-a","stream":false,"Model":"route-b","Stream":true}`)
+	doc, err := decodeJSONMap(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, s := extractTopLevelModelAndStream(body, true, true)
+	if m != asString(doc["model"]) || s != asBool(doc["stream"]) {
+		t.Errorf("metadata=(%q,%v), exact JSON keys=(%q,%v)", m, s, doc["model"], doc["stream"])
 	}
 }

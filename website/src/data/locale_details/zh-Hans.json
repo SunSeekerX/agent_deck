@@ -1,0 +1,290 @@
+{
+  "storage": {
+    "hot_cache": {
+      "analogy": "进程内 Redis 位",
+      "desc": "Otter v2 无锁高命中率对象缓存叠加 FastCache 堆外零 GC 字节池，保证 60/120fps 列表筛选、Agent 指纹比对与图标绘制纳秒级零卡顿响应。",
+      "metric": "纳秒级命中 · 零 GC 停顿"
+    },
+    "core_tx": {
+      "analogy": "MVCC 核心事务主库",
+      "desc": "通过 purego 零头文件加载 Turso Rust 内核，消除传统 SQLite 单写者锁竞争；统一承载会话元数据、SSH 主机树、DPAPI 加密 OAuth 多账号保险库与配置变更审计。",
+      "metric": "多协程并发写 · DPAPI 加密"
+    },
+    "kv_lsm": {
+      "analogy": "高吞吐持久化 KV 层",
+      "desc": "承接高密度读写负载：zstd 实时压缩存储跨 Agent 对话详情缓存、多并发终端滚动落盘页与代理网关抓包缓冲，兼顾极高写入吞吐与极低磁盘膨胀。",
+      "metric": "Zstd 实时压缩 · 顺序高吞吐"
+    },
+    "columnar": {
+      "analogy": "本地 ClickHouse 列存位",
+      "desc": "静态链接 DuckDB 2.0 LTS，驱动协议网关请求流水、P50/P95 延迟分位、5h/7d 费用与缓存命中核算、SSH 监控时序与多线程测速历史，支持 ZSTD Parquet 冷归档。",
+      "metric": "P50/P95 毫秒聚合 · Parquet 归档"
+    },
+    "hybrid_search": {
+      "analogy": "向量 + 倒排混合检索位",
+      "desc": "Alibaba Zvec Proxima 128 维语义向量索引与原生 C SQLite FTS5 trigram 精确倒排经 RRF 倒数排名融合，彻底消灭中文子串全表扫盘，毫秒召回跨 Agent 历史记忆。",
+      "metric": "128 维语义 + 精确中文子串"
+    }
+  },
+  "agents": {
+    "claude": "全量配置保注释补丁、MCP 同步、JSONL 会话与 additive-only 热重载检测",
+    "codex": "支持 ChatGPT OAuth、Managed Daemon 重启闭环、rollout 会话与官方更新通道",
+    "gemini": "Google OAuth / Code Assist 识别、$rewindTo 会话回放与 MCP/GEMINI.md 同步",
+    "grokbuild": "xAI OIDC 会话识别、官方 stable/GCS 更新源检测与流式协议网关互转",
+    "opencode": "JSONC 注释保真补丁、SQLite V1/V2 对话索引与一键多上游方案秒切",
+    "kiro": "IDE + CLI 双形态探测、Social/IdC 认证识别、Steering 规则同步与热加载感知",
+    "cursor": "3 类原生存储解析、Cursor Rules/MCP 跨工具同步与官方更新 API 追踪",
+    "antigravity": "三端认证轨道识别、brain transcript 检索、agy CLI 标题状态雷达与终端指挥塔联动",
+    "claude_desktop": "PE GUI 进程严格隔离、MCP 统一纳管与官方 1P 端点一键恢复",
+    "copilot": "GitHub OAuth 凭据探测、npm 官方版本检查与双环境路径发现",
+    "cline": "自动识别 VS Code / Fork 扩展配置、MCP 列表同步与窗口重载指引",
+    "roo": "扩展工作区规则、MCP 聚合写入与上游中转快捷方案切换",
+    "hermes": "多会话原生 SQLite 增量缓存扫描与跨环境规则同步",
+    "pi": "自动配置发现、npm 版本更新探测与会话检索集成",
+    "omp": "自动探测配置与会话路径，支持一键接入本地协议网关",
+    "kimi": "官方 Kimi 端点预设、TOML 注释保真补丁与一键升级",
+    "openclaw": "智能体配置自动纳管、上游方案切换与官方 npm 渠道追踪",
+    "workbuddy": "桌面形态自动探测、安装路径直达与安全快照回滚",
+    "codebuddy": "CLI 环境探测、版本更新检测与配置可视化编辑",
+    "zcode": "桌面端自动发现、GitHub Releases 更新探测与一键启动",
+    "mcode": "内置 MiniMax 供应商预设，支持网关无缝桥接与配置备份",
+    "dsh": "内置 DeepSeek 供应商预设、环境变量补丁与快速健康检查",
+    "aider": "YAML/.env 原子补丁、PyPI 官方版本追踪与 uv/pipx 通道升级",
+    "goose": "YAML 配置管理、MCP 同步与 GitHub Releases 官方更新检查",
+    "vscode_copilot": "精准探测扩展形态与 MCP 配置，绝不误杀运行中 VS Code 窗口",
+    "continue": "YAML 模型配置解析、本地网关直连与快照 Diff 回滚",
+    "kilocode": "扩展配置纳管、中转方案一键切换与窗口重载状态核验",
+    "cody": "自动识别插件状态与配置文件入口，纳入统一快照保护",
+    "windsurf": "IDE 形态识别、MCP 与 Rules 双向同步及桌面快捷拉起",
+    "amazon_q": "AWS 认证状态识别、扩展与 CLI 环境统一检视",
+    "zed": "原生 JSONC 保注释补丁、GitHub Releases 检测与模型端点管理"
+  },
+  "protocols": {
+    "anthropic": "支持 Extended Thinking、Prompt Caching、Tool Use 与无损 Fast-Path 透传",
+    "openai_responses": "官方 Codex CLI 原生对齐：reasoning summary、apply_patch 工具与指令映射",
+    "openai_chat": "无缝桥接 22 家中转与本地 Ollama/vLLM，自动归一化 tool_calls 与 usage",
+    "gemini": "对齐 systemInstruction、thought:true 思维链与三端认证轨道（公开 API / CCPA / Gateway）",
+    "grok_responses": "官方 Grok Build CLI 协议与 OIDC 会话对齐，支持流式推理与多工具调用互转",
+    "kiro": "支持 Social / IdC 认证识别与 Canonical IR 双向桥接，RawExtras 保留官方专有字段"
+  },
+  "architecture": {
+    "L0": {
+      "name": "零业务原子基础件",
+      "rule": "零上层依赖 · 仅含纯技术底座",
+      "packages": [
+        "i18n (16 语 O(1))",
+        "uistore (EventBus / Memo)",
+        "formats (JSONC/TOML/YAML/.env)",
+        "filelock (Restart Manager)",
+        "secret_vault (DPAPI/AES-GCM)",
+        "applog (崩溃落盘与脱敏)",
+        "winicon (零 CGO 图标提取)",
+        "syspower / netproxy / devnet"
+      ]
+    },
+    "L1": {
+      "name": "平台微内核与设计系统",
+      "rule": "仅依赖 L0 · 窄端口契约 + 17 套护眼主题",
+      "packages": [
+        "host (Feature / Port 契约)",
+        "uikit (MyGo GPU 控件与主题)",
+        "storage (五层数据底座与迁移)",
+        "config (域配置节注册与原子快照)",
+        "env (统一发现 Windows、WSL 与 SSH)",
+        "updater (单整数版本与 SHA256 升级)",
+        "diagnostics / telemetry / model"
+      ]
+    },
+    "L2": {
+      "name": "双轴可插拔驱动层",
+      "rule": "协议轴 × Agent 轴开闭注册 · 零业务页面",
+      "packages": [
+        "protocols/ir (Canonical IR + Fast-Path)",
+        "protocols/{anthropic,openai,gemini,grok,kiro}",
+        "agents/{claude,codex,gemini,grok,kiro,cursor,opencode,antigravity}",
+        "agents/declarative (23 款扩展 Agent)",
+        "terminal (ConPTY + Ghostty VT)",
+        "ssh / git (Worktree) / sysnet"
+      ]
+    },
+    "L3": {
+      "name": "20 垂直业务积木（零水平互引）",
+      "rule": "删 1 目录 + 删 1 行注册 = 干净移除功能且全仓编译全绿",
+      "packages": [
+        "agents",
+        "accounts",
+        "sessions",
+        "mcp_sync",
+        "gateway",
+        "quickstart",
+        "terminal",
+        "code_workspace",
+        "chat",
+        "cmd_guide",
+        "cost_ledger",
+        "ssh",
+        "sftp",
+        "env_manager",
+        "network",
+        "disk_lens",
+        "software_manager",
+        "win_tweak",
+        "mcp_server",
+        "settings"
+      ]
+    },
+    "L4": {
+      "name": "极薄工作台外壳 (< 2,500 LOC)",
+      "rule": "仅装配窗口、托盘、浮层栈与命令面板 · 零业务规则",
+      "packages": [
+        "窗口与托盘宿主",
+        "浮层栈顺序",
+        "Ctrl+K 命令面板",
+        "全局通知"
+      ]
+    }
+  },
+  "cli": {
+    "portable": "绿色便携模式（全部配置/数据库/缓存/日志隔离在同目录 .\\data\\）",
+    "demo": "隔离演示模式启动深邃曜石主题，零触碰本机真实 Agent 配置",
+    "module": "启动直达多 Agent 并发终端指挥塔（支持 agents / gateway / sessions / disk 等）",
+    "mcp_serve": "启用内置只读本地 MCP Server（stdio 传输，向外部 AI 提供跨 Agent 记忆检索）"
+  },
+  "categories": {
+    "CLI": "CLI",
+    "IDE": "IDE",
+    "Desktop": "桌面软件",
+    "Extension": "扩展插件",
+    "Agent": "智能体"
+  },
+  "noAgentMatches": "没有匹配的 Agent，试试清空筛选条件。",
+  "eyebrows": {
+    "previews": "原生 GPU 实机直出 · 2 倍分辨率",
+    "bento": "能力矩阵 · 20 个垂直业务模块",
+    "storage": "五层嵌入式数据引擎",
+    "ecosystem": "31 款 AI 智能体 · WINDOWS + WSL + SSH",
+    "architecture": "模块化单体 · GO AST 架构守卫",
+    "download": "发布 V1 · 双形态分发 · SHA256 校验"
+  },
+  "accessibility": {
+    "navigation": "主导航",
+    "language": "语言",
+    "menu": "展开或收起菜单",
+    "closeInspector": "关闭详情"
+  },
+  "distribution": {
+    "portable": "便携版",
+    "installer": "安装版",
+    "deployment": "支持 Jenkins + Nginx 部署"
+  },
+  "themes": {
+    "default": "护眼默认",
+    "liquid_glass": "液态玻璃",
+    "macos": "苹果",
+    "azure": "晴空",
+    "smartisan": "锤子",
+    "neon_hk": "霓虹港",
+    "celadon": "青瓷",
+    "cinnabar": "朱砂",
+    "jade": "墨玉",
+    "indigo": "藏蓝",
+    "amber": "琥珀",
+    "rouge": "胭脂",
+    "slate": "岩灰紫",
+    "zinc": "极简石墨",
+    "emerald": "松烟绿",
+    "classic": "经典蓝",
+    "muted": "莫兰迪暖石"
+  },
+  "ui": {
+    "freezeLabel": "定格",
+    "allForms": "全部形态",
+    "tierCore": "第一梯队主力",
+    "pkgsUnit": "项",
+    "astGuardBadge": "Go AST 架构守卫持续校验",
+    "dagRule": "单向依赖铁律：L0 kit → L1 core → L2 drivers → L3 modules → L4 shell",
+    "loadingManifest": "正在获取最新版本清单与 SHA256 校验信息...",
+    "manifestErrorTitle": "暂时无法获取最新有效版本清单",
+    "invalidManifestDesc": "远端发布清单缺少完整版本信息或合法的 64 位 SHA256 校验和，为保障下载安全已暂停直链下载。",
+    "networkErrorDesc": "拉取发布清单失败（为避免提供已过期或已清理的历史版本链接，已禁用回退旧链接）。请稍后重试或前往 GitHub Releases 下载。",
+    "retryLabel": "重新获取",
+    "openGithubReleases": "前往 GitHub Releases",
+    "hotspots": {
+      "nexus_core": {
+        "label": "Nexus 光路由核心",
+        "title": "星型多协议编织内核",
+        "desc": "基于 AgentDeck 标志性双臂编织几何打造。内部运行 6 大官方协议的 Canonical IR 转换矩阵与同协议 Fast-Path 零损透传，429/5xx 自动故障转移并经 DuckDB 实时记录每笔流水。",
+        "metrics": [
+          "官方协议矩阵",
+          "透传损耗",
+          "自动故障切换"
+        ]
+      },
+      "storage_stack": {
+        "label": "五层原生数据晶圆",
+        "title": "本地重炮五层混合数据底座",
+        "desc": "拖动下方「爆炸拆解」可逐层审视 5 块硅晶数据板：Otter v2 纳秒缓存、Turso Rust MVCC 并发写、Pebble v2 Zstd KV、DuckDB 2.0 LTS 列存分析与 Alibaba Zvec + SQLite FTS5 RRF 混合检索。",
+        "metrics": [
+          "C 盘 MFT 扫描",
+          "WSL 扫描速度",
+          "凭据加密底座"
+        ]
+      },
+      "agent_orbit": {
+        "label": "8 大主力 Agent 星座",
+        "title": "31 款 AI 智能体全形态统一纳管",
+        "desc": "外环 8 枚卫星对应 Claude Code、Codex CLI、Gemini CLI、Grok Build、OpenCode、Kiro、Cursor、Antigravity 主力深度驱动，连同 23 款声明式长尾驱动实现零阻塞探测、保注释原子写入与精准客户端重载。",
+        "metrics": [
+          "覆盖 Agent 总数",
+          "内置中转预设",
+          "官方命令速查"
+        ]
+      },
+      "gpu_display": {
+        "label": "原生 GPU 悬浮屏",
+        "title": "60/120fps 原生 GPU 工作台视窗",
+        "desc": "抛弃 Electron 与 WebView2 内存黑洞，采用纯 Go + MyGo 立即模式 GPU 渲染。内置 Ghostty VT 并发终端指挥塔、无限画布代码工作台、17 套护眼日夜主题与 16 种语言含阿拉伯语 RTL 无重启热切换。",
+        "metrics": [
+          "WebView2 依赖",
+          "内置护眼主题",
+          "原生语言热切"
+        ]
+      }
+    },
+    "bento": {
+      "gatewayTag": "本地协议路由与聚合网关",
+      "fastPathBadge": "Fast-Path 同协议无损透传",
+      "canonicalBadge": "Canonical IR 流式 SSE 互转",
+      "gatewayTitle": "6 大官方协议全矩阵双向转换 · 429/5xx 自动故障切换",
+      "gatewayDesc": "点选下方客户端协议与目标上游，实时观察 Canonical IR 转换链路与 RawExtras 官方扩展字段保留策略。",
+      "inboundLabel": "入站客户端协议",
+      "targetLabel": "目标上游协议",
+      "patchTag": "保注释原子写入 & 占用解锁",
+      "diffBtn": "变更 Diff",
+      "rawBtn": "JSONC 源码",
+      "patchTitle": "语法校验 → 快照备份 → 原子替换",
+      "patchComment": "// 严格保留用户手写注释与无关 hooks",
+      "patchSnapshotOk": "✓ Snapshot #20261205_1740 · Restart Manager 零锁冲突",
+      "neverKillsCli": "绝不盲杀运行中终端",
+      "terminalTag": "多 Agent 并发终端指挥塔",
+      "terminalTitle": "ConPTY + Ghostty VT · 2×2 监工网格",
+      "terminalDesc": "一键批量拆需求拉起多个 WSL Agent 并自动隔离至独立 Git Worktree 目录，底部常驻 Win PowerShell 服务抽屉，按住 Space 自由平移无限画布。",
+      "terminalChips": [
+        "Alt+G 2×2 网格",
+        "Alt+N 待处理雷达",
+        "Git Worktree 隔离",
+        "Ctrl+左键跳 VS Code"
+      ],
+      "diskTag": "NTFS $MFT + WSL 空间分析与运维",
+      "diskTitle": "QD4 并发裸卷直读 · 56 字节零 GC Arena 树",
+      "diskRows": [
+        "Windows C:\\ (317 万节点 / 439 GB)",
+        "NTFS 数据卷 (185 万节点 / 300 GB)",
+        "WSL Ubuntu (37.6 万文件原生 Helper)"
+      ],
+      "opsTag": "16 语热切 · SSH/SFTP · 系统优化",
+      "opsTitle": "全能运维工作站与全球化原生体验",
+      "opsDesc": "内置无限树 SSH、双栏 SFTP（Zmodem/热同步）、66 款开发者工具商店、18ms 软件卸载清理与 16 语言无重启热切换（含阿语完整 RTL）。"
+    }
+  }
+}

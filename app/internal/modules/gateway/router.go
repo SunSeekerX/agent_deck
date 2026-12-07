@@ -4,6 +4,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agent_deck/internal/core/config"
@@ -50,6 +51,7 @@ type Router struct {
 	mu               sync.RWMutex
 	wrrMu            sync.Mutex
 	cfg              appcfg.GatewayConfig
+	cfgSnap          atomic.Pointer[appcfg.GatewayConfig]
 	breakers         map[string]*circuitState
 	swrrCurrent      map[string]map[string]int
 	failureThreshold int
@@ -74,9 +76,11 @@ func NewRouter(cfg appcfg.GatewayConfig) *Router {
 
 // UpdateConfig 热更新路由配置并保留仍存在上游的熔断状态
 func (r *Router) UpdateConfig(cfg appcfg.GatewayConfig) {
+	cloned := cloneGatewayConfig(cfg)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.cfg = cloneGatewayConfig(cfg)
+	r.cfg = cloned
+	r.cfgSnap.Store(&cloned)
 	if cfg.BreakerThreshold > 0 {
 		r.failureThreshold = cfg.BreakerThreshold
 	} else {
@@ -104,18 +108,25 @@ func (r *Router) UpdateConfig(cfg appcfg.GatewayConfig) {
 	r.wrrMu.Unlock()
 }
 
+// ConfigSnapshot 返回只读不可变的网关配置快照指针（无锁、零拷贝；调用方严禁修改返回结构内的映射与切片）。
+func (r *Router) ConfigSnapshot() *appcfg.GatewayConfig {
+	if r == nil {
+		return &appcfg.GatewayConfig{}
+	}
+	if snap := r.cfgSnap.Load(); snap != nil {
+		return snap
+	}
+	return &appcfg.GatewayConfig{}
+}
+
 // Config 返回当前网关配置副本
 func (r *Router) Config() appcfg.GatewayConfig {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return cloneGatewayConfig(r.cfg)
+	return cloneGatewayConfig(*r.ConfigSnapshot())
 }
 
 // RouteModeForAgent 解析当前 Agent 生效的接入模式
 func (r *Router) RouteModeForAgent(agentID string, reqModel string) appcfg.RouteMode {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.routeModeLocked(agentID, reqModel)
+	return routeModeFromConfig(r.ConfigSnapshot(), agentID, reqModel)
 }
 
 // baseAgentID 从带环境前缀的键（如 windows:claude、wsl:ubuntu:ssx:claude）提取基础产品 ID
@@ -127,13 +138,13 @@ func baseAgentID(agentID string) string {
 	return id
 }
 
-// routeModeLocked 在持有锁状态下解析接入模式（优先精确匹配环境键，其次兼容旧版产品 ID）
-func (r *Router) routeModeLocked(agentID string, reqModel string) appcfg.RouteMode {
-	if agentID != "" && len(r.cfg.AgentModes) > 0 {
-		raw, ok := lookupCaseInsensitive(r.cfg.AgentModes, agentID)
+// routeModeFromConfig 基于只读配置快照解析接入模式（优先精确匹配环境键，其次兼容旧版产品 ID）
+func routeModeFromConfig(cfg *appcfg.GatewayConfig, agentID string, reqModel string) appcfg.RouteMode {
+	if cfg != nil && agentID != "" && len(cfg.AgentModes) > 0 {
+		raw, ok := lookupCaseInsensitive(cfg.AgentModes, agentID)
 		if !ok {
 			if base := baseAgentID(agentID); base != agentID {
-				raw, ok = lookupCaseInsensitive(r.cfg.AgentModes, base)
+				raw, ok = lookupCaseInsensitive(cfg.AgentModes, base)
 			}
 		}
 		if ok {
@@ -147,13 +158,20 @@ func (r *Router) routeModeLocked(agentID string, reqModel string) appcfg.RouteMo
 			}
 		}
 	}
-	if reqModel != "" && r.hasExplicitModelRouteLocked(reqModel) {
-		return appcfg.RouteAggregation
+	if cfg != nil && reqModel != "" && len(cfg.ModelRoutes) > 0 {
+		if _, ok := lookupCaseInsensitive(cfg.ModelRoutes, reqModel); ok {
+			return appcfg.RouteAggregation
+		}
 	}
 	if agentID == "" {
 		return appcfg.RouteAggregation
 	}
 	return appcfg.RouteRouting
+}
+
+// routeModeLocked 在持有锁状态下解析接入模式（优先精确匹配环境键，其次兼容旧版产品 ID）
+func (r *Router) routeModeLocked(agentID string, reqModel string) appcfg.RouteMode {
+	return routeModeFromConfig(&r.cfg, agentID, reqModel)
 }
 
 // hasExplicitModelRouteLocked 判断 ModelRoutes 是否显式声明了指定模型路由
@@ -691,13 +709,12 @@ func (r *Router) ResolveAgentModelOverride(agentID, reqModel string) string {
 	if r == nil || req == "" {
 		return req
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if len(r.cfg.AgentModelMaps) == 0 {
+	cfg := r.ConfigSnapshot()
+	if len(cfg.AgentModelMaps) == 0 {
 		return req
 	}
 	var rules map[string]string
-	for ak, m := range r.cfg.AgentModelMaps {
+	for ak, m := range cfg.AgentModelMaps {
 		if strings.EqualFold(strings.TrimSpace(ak), strings.TrimSpace(agentID)) {
 			rules = m
 			break
@@ -705,7 +722,7 @@ func (r *Router) ResolveAgentModelOverride(agentID, reqModel string) string {
 	}
 	if len(rules) == 0 {
 		if base := baseAgentID(agentID); base != "" && !strings.EqualFold(base, strings.TrimSpace(agentID)) {
-			for ak, m := range r.cfg.AgentModelMaps {
+			for ak, m := range cfg.AgentModelMaps {
 				if strings.EqualFold(strings.TrimSpace(ak), base) {
 					rules = m
 					break

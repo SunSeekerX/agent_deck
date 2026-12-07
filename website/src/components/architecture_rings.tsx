@@ -1,7 +1,8 @@
 import { Box, Check, Shield } from 'lucide-react'
 import { useState } from 'react'
 import { CONCENTRIC_LAYERS } from '../data/architecture_data'
-import { pickZhOrEn, toZhHant, type AppLocaleCode, type SiteCopyShape } from '../data/locales_16'
+import type { AppLocaleCode, SiteCopyShape } from '../data/locales_16'
+import { getLocaleDetails } from '../data/locale_details'
 import { getSectionUiExtras } from '../data/locale_ui_extras'
 
 interface ArchitectureRingsProps {
@@ -11,6 +12,7 @@ interface ArchitectureRingsProps {
 
 export function ArchitectureRings({ localeCode, copy }: ArchitectureRingsProps) {
   const extras = getSectionUiExtras(localeCode)
+  const details = getLocaleDetails(localeCode)
   const t = copy.architecture
   const [selectedIdx, setSelectedIdx] = useState(3) // Default highlight L3 20 modules
   const active = CONCENTRIC_LAYERS[selectedIdx]
@@ -59,9 +61,9 @@ export function ArchitectureRings({ localeCode, copy }: ArchitectureRingsProps) 
                     </span>
                     <div>
                       <div className="text-[15px] font-extrabold text-[var(--text-primary)]">
-                        {pickZhOrEn(localeCode, layer.nameZh, layer.nameEn)}
+                        {details.architecture[layer.code].name}
                       </div>
-                      <div className="font-mono-tech mt-0.5 text-[11.5px] text-[var(--text-muted)]">
+                      <div dir="ltr" className="font-mono-tech mt-0.5 text-[11.5px] text-[var(--text-muted)]">
                         {layer.path}
                       </div>
                     </div>
@@ -79,6 +81,7 @@ export function ArchitectureRings({ localeCode, copy }: ArchitectureRingsProps) 
             <div>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span
+                  dir="ltr"
                   className="font-mono-tech rounded-lg px-3 py-1 text-[12px] font-extrabold"
                   style={{
                     backgroundColor: `${active.accentHex}20`,
@@ -94,21 +97,21 @@ export function ArchitectureRings({ localeCode, copy }: ArchitectureRingsProps) 
               </div>
 
               <h3 className="mt-4 text-[24px] font-extrabold text-[var(--text-primary)]">
-                {pickZhOrEn(localeCode, active.nameZh, active.nameEn)}
+                {details.architecture[active.code].name}
               </h3>
               <p className="mt-2 text-[14px] leading-relaxed text-[var(--text-secondary)]">
-                {pickZhOrEn(localeCode, active.ruleZh, active.ruleEn)}
+                {details.architecture[active.code].rule}
               </p>
 
               <div className="mt-6 grid gap-2.5 sm:grid-cols-2">
-                {active.packages.map((pkg) => (
+                {details.architecture[active.code].packages.map((pkg) => (
                   <div
                     key={pkg}
                     className="flex items-center gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-void)]/55 px-3.5 py-2.5"
                   >
                     <Box className="h-4 w-4 shrink-0" style={{ color: active.accentHex }} />
                     <span className="font-mono-tech text-[12.5px] font-semibold text-[var(--text-primary)]">
-                      {localeCode === 'zh-Hant' ? toZhHant(pkg) : pkg}
+                      {pkg}
                     </span>
                   </div>
                 ))}

@@ -1,0 +1,290 @@
+{
+  "storage": {
+    "hot_cache": {
+      "analogy": "طبقة Redis داخل العملية",
+      "desc": "يجمع بين ذاكرة الكائنات Otter v2 S3-FIFO دون أقفال ومخازن FastCache خارج الكومة دون GC، لدعم تصفية القوائم ومقارنة بصمات الوكلاء ورسم الأيقونات بسلاسة عند 60/120 إطاراً في الثانية.",
+      "metric": "إصابة بالنانوثانية · دون توقف GC"
+    },
+    "core_tx": {
+      "analogy": "قاعدة المعاملات الأساسية MVCC",
+      "desc": "يحمّل نواة Turso Rust عبر purego لإزالة تنازع قفل الكاتب الواحد، ويجمع بيانات الجلسات وبنية مضيفي SSH وخزنة OAuth المشفرة بـ DPAPI وسجلات تدقيق تغييرات الإعدادات.",
+      "metric": "كتابة MVCC متزامنة · تشفير DPAPI"
+    },
+    "kv_lsm": {
+      "analogy": "طبقة KV دائمة عالية الإنتاجية",
+      "desc": "يعالج أحمال القراءة والكتابة الكثيفة بضغط Zstd، لتخزين تفاصيل المحادثات بين الوكلاء وصفحات سجل الطرفيات ومخازن التقاط حزم البوابة، مع إنتاجية كتابة مرتفعة واستخدام فعال للقرص.",
+      "metric": "ضغط Zstd فوري · كتابة عالية الإنتاجية"
+    },
+    "columnar": {
+      "analogy": "طبقة تحليلات ClickHouse مضمنة",
+      "desc": "يحلل DuckDB 2.0 LTS المرتبط ثابتاً سجلات البوابة وأزمنة P50/P95 ودفاتر تكلفة 5 ساعات و7 أيام ومؤشرات SSH وسجل اختبارات السرعة، مع أرشفة البيانات الباردة بصيغة ZSTD Parquet.",
+      "metric": "تحليل عمودي فوري · أرشفة Parquet"
+    },
+    "hybrid_search": {
+      "analogy": "بحث هجين بالمتجهات والثلاثيات",
+      "desc": "يدمج عبر RRF متجهات Alibaba Zvec Proxima الدلالية ذات 128 بُعداً مع فهرس SQLite FTS5 trigram الأصلي بلغة C، للبحث الدقيق عن أجزاء النصوص CJK واسترجاع المحادثات دلالياً بين الوكلاء.",
+      "metric": "دلالة بـ 128 بُعداً · أجزاء نصوص CJK"
+    }
+  },
+  "agents": {
+    "claude": "تعديل الإعدادات مع حفظ التعليقات، ومزامنة MCP وجلسات JSONL وكشف إعادة التحميل الإضافية فقط",
+    "codex": "مصادقة ChatGPT OAuth وإعادة تشغيل الخدمة المدارة وسجلات rollout والتحديثات الرسمية",
+    "gemini": "كشف Google OAuth وCode Assist وإعادة تشغيل $rewindTo ومزامنة MCP وGEMINI.md",
+    "grokbuild": "تمييز مصادقة xAI OIDC وفحص قناة التحديث الرسمية وتحويل بروتوكولات البث",
+    "opencode": "تحرير JSONC مع حفظ التعليقات وفهرسة محادثات SQLite V1/V2 وتبديل إعدادات المزود",
+    "kiro": "كشف نسختي IDE وCLI ومصادقة Social وIdC ومزامنة Steering وكشف إعادة التحميل",
+    "cursor": "تحليل ثلاثة تنسيقات لتخزين المحادثات ومزامنة Cursor Rules وMCP وفحص واجهة التحديث الرسمية",
+    "antigravity": "تمييز مسارات المصادقة المتعددة والبحث في محادثات brain ورادار تنبيهات agy CLI",
+    "claude_desktop": "عزل عمليات واجهة PE وإدارة MCP الموحدة واستعادة العنوان الرسمي بنقرة",
+    "copilot": "فحص GitHub OAuth وتتبع إصدارات npm والاكتشاف في Windows وWSL",
+    "cline": "اكتشاف إعدادات إضافات VS Code ومشتقاته ومزامنة MCP وإرشادات إعادة التحميل",
+    "roo": "قواعد مساحة عمل الإضافة وتجميع MCP والتبديل السريع لإعدادات المزود",
+    "hermes": "مسح تزايدي لجلسات SQLite الأصلية المتعددة ومزامنة القواعد بين البيئات",
+    "pi": "اكتشاف الإعدادات تلقائياً وفحص إصدارات npm وفهرسة بحث المحادثات",
+    "omp": "اكتشاف مسارات الإعدادات والمحادثات تلقائياً والاتصال بالبوابة المحلية بنقرة",
+    "kimi": "إعداد Kimi الرسمي وتعديل TOML مع حفظ التعليقات والتحديث بنقرة",
+    "openclaw": "إدارة إعدادات الوكيل وتبديل ملفات المزود وتتبع إصدارات npm",
+    "workbuddy": "كشف تثبيت تطبيق سطح المكتب والتشغيل السريع والاستعادة من اللقطات",
+    "codebuddy": "كشف CLI وفحص تحديثات الإصدار وتحرير الإعدادات بصرياً",
+    "zcode": "اكتشاف تطبيق سطح المكتب وفحص GitHub Releases والتشغيل السريع",
+    "mcode": "إعداد MiniMax مدمج وربط البوابة بسلاسة ولقطات للإعدادات",
+    "dsh": "إعداد DeepSeek وتعديل .env مع حفظ التعليقات وفحص الصحة",
+    "aider": "تعديل YAML و.env ذرياً وفحص إصدارات PyPI والتحديث عبر uv وpipx",
+    "goose": "تحرير إعدادات YAML ومزامنة MCP وكشف تحديثات GitHub Releases",
+    "vscode_copilot": "اكتشاف الإضافة وMCP دون إغلاق نوافذ VS Code النشطة بالقوة",
+    "continue": "تحليل إعدادات نماذج YAML وربط البوابة المحلية والتراجع وفق الفروق",
+    "kilocode": "إدارة إعدادات الإضافة وتبديل الوسيط والتحقق من إعادة التحميل",
+    "cody": "تمييز حالة الإضافة وموقع الإعدادات تلقائياً وحمايتهما بلقطات موحدة",
+    "windsurf": "كشف هيئة IDE ومزامنة MCP وRules والتشغيل الفوري",
+    "amazon_q": "تمييز مصادقة AWS وفحص موحد لبيئات الإضافة وCLI",
+    "zed": "تعديل JSONC مع حفظ التعليقات وتتبع GitHub Releases وإدارة عناوين النماذج"
+  },
+  "protocols": {
+    "anthropic": "يدعم التفكير الممتد وذاكرة المطالبات واستخدام الأدوات والتمرير دون فقد عبر Fast-Path",
+    "openai_responses": "توافق أصلي مع Codex CLI: ملخصات الاستدلال وأدوات apply_patch وربط التعليمات",
+    "openai_chat": "يربط 22 وسيطاً مع Ollama وvLLM المحليين ويوحّد tool_calls وusage",
+    "gemini": "يدعم systemInstruction وآثار التفكير ومسارات مصادقة Gemini وAntigravity المتعددة",
+    "grok_responses": "توافق مع Grok Build CLI الرسمي وOIDC لتحويل الاستدلال واستدعاءات الأدوات المتدفقة",
+    "kiro": "كشف مصادقة Social وIdC وربط Canonical IR ثنائي الاتجاه وحفظ الحقول الخاصة عبر RawExtras"
+  },
+  "architecture": {
+    "L0": {
+      "name": "مكونات أساسية بلا منطق أعمال",
+      "rule": "دون اعتماد على الطبقات العليا · أسس تقنية فقط",
+      "packages": [
+        "i18n (16 لغة، O(1))",
+        "uistore (EventBus / Memo)",
+        "formats (JSONC/TOML/YAML/.env)",
+        "filelock (Restart Manager)",
+        "secret_vault (DPAPI/AES-GCM)",
+        "applog (سجلات الأعطال وتنقيح البيانات الحساسة)",
+        "winicon (استخراج الأيقونات دون CGO)",
+        "syspower / netproxy / devnet"
+      ]
+    },
+    "L1": {
+      "name": "نواة المنصة المصغرة ونظام التصميم",
+      "rule": "تعتمد على L0 فقط · عقود خدمات محدودة و17 سمة",
+      "packages": [
+        "host (عقود Feature وPort)",
+        "uikit (مكونات MyGo GPU والسمات)",
+        "storage (خمس طبقات تخزين وعمليات ترحيل)",
+        "config (تسجيل إعدادات المجالات واللقطات الذرية)",
+        "env (اكتشاف موحد لـ Windows وWSL وSSH)",
+        "updater (إصدارات صحيحة وتحديثات SHA256)",
+        "diagnostics / telemetry / model"
+      ]
+    },
+    "L2": {
+      "name": "تعريفات قابلة للتبديل على محورين",
+      "rule": "سجلات للبروتوكولات والوكلاء · دون صفحات أعمال",
+      "packages": [
+        "protocols/ir (Canonical IR + Fast-Path)",
+        "protocols/{anthropic,openai,gemini,grok,kiro}",
+        "agents/{claude,codex,gemini,grok,kiro,cursor,opencode,antigravity}",
+        "agents/declarative (23 وكيلاً إضافياً)",
+        "terminal (ConPTY + Ghostty VT)",
+        "ssh / git (Worktree) / sysnet"
+      ]
+    },
+    "L3": {
+      "name": "20 وحدة وظائف دون استيراد متبادل",
+      "rule": "حذف مجلد واحد وسطر تسجيل واحد يزيل الوظيفة مع بقاء البناء ناجحاً",
+      "packages": [
+        "agents",
+        "accounts",
+        "sessions",
+        "mcp_sync",
+        "gateway",
+        "quickstart",
+        "terminal",
+        "code_workspace",
+        "chat",
+        "cmd_guide",
+        "cost_ledger",
+        "ssh",
+        "sftp",
+        "env_manager",
+        "network",
+        "disk_lens",
+        "software_manager",
+        "win_tweak",
+        "mcp_server",
+        "settings"
+      ]
+    },
+    "L4": {
+      "name": "غلاف عمل خفيف جداً (أقل من 2,500 سطر)",
+      "rule": "النوافذ وصينية النظام والطبقات ولوحة الأوامر فقط · دون قواعد أعمال",
+      "packages": [
+        "مضيف النوافذ وصينية النظام",
+        "ترتيب طبقات الواجهة",
+        "لوحة أوامر Ctrl+K",
+        "الإشعارات العامة"
+      ]
+    }
+  },
+  "cli": {
+    "portable": "الوضع المحمول: يعزل الإعدادات والقواعد والذاكرة المؤقتة والسجلات في .\\data\\ المجاور",
+    "demo": "يشغّل عرضاً معزولاً بالسمة الداكنة دون لمس إعدادات الوكلاء الحقيقية",
+    "module": "يفتح برج الطرفيات مباشرة ويدعم أيضاً agents وgateway وsessions وdisk",
+    "mcp_serve": "يشغّل خادم MCP محلياً للقراءة فقط عبر stdio للبحث في ذاكرة الوكلاء المشتركة"
+  },
+  "categories": {
+    "CLI": "CLI",
+    "IDE": "IDE",
+    "Desktop": "سطح المكتب",
+    "Extension": "إضافة",
+    "Agent": "وكيل"
+  },
+  "noAgentMatches": "لا توجد وكلاء مطابقون. جرّب إزالة المرشحات.",
+  "eyebrows": {
+    "previews": "لقطات GPU أصلية · دقة مضاعفة",
+    "bento": "مصفوفة القدرات · 20 وحدة مستقلة",
+    "storage": "محرك بيانات مضمن بخمس طبقات",
+    "ecosystem": "31 وكيل ذكاء اصطناعي · WINDOWS + WSL + SSH",
+    "architecture": "تطبيق أحادي معياري · تحقق GO AST",
+    "download": "الإصدار V1 · صيغتا توزيع · تحقق SHA256"
+  },
+  "accessibility": {
+    "navigation": "التنقل الرئيسي",
+    "language": "اللغة",
+    "menu": "فتح القائمة أو إغلاقها",
+    "closeInspector": "إغلاق التفاصيل"
+  },
+  "distribution": {
+    "portable": "نسخة محمولة",
+    "installer": "برنامج تثبيت",
+    "deployment": "جاهز للنشر عبر Jenkins + Nginx"
+  },
+  "themes": {
+    "default": "افتراضي مريح للعين",
+    "liquid_glass": "زجاج سائل",
+    "macos": "macOS",
+    "azure": "سماء لازوردية",
+    "smartisan": "Smartisan",
+    "neon_hk": "نيون HK",
+    "celadon": "سيلادون",
+    "cinnabar": "زنجفري",
+    "jade": "يشم داكن",
+    "indigo": "نيلي",
+    "amber": "كهرماني",
+    "rouge": "أحمر وردي",
+    "slate": "أردوازي بنفسجي",
+    "zinc": "زنك بسيط",
+    "emerald": "زمرد الصنوبر",
+    "classic": "أزرق كلاسيكي",
+    "muted": "موراندي دافئ"
+  },
+  "ui": {
+    "freezeLabel": "تجميد",
+    "allForms": "جميع الأنماط",
+    "tierCore": "الفئة الأساسية",
+    "pkgsUnit": "حزم",
+    "astGuardBadge": "محمي عبر فحص Go AST التلقائي",
+    "dagRule": "اعتماد أحادي الاتجاه: L0 kit ← L1 core ← L2 drivers ← L3 modules ← L4 shell",
+    "loadingManifest": "جارٍ جلب بيان أحدث إصدار وقيم التحقق SHA256...",
+    "manifestErrorTitle": "تعذر تحميل بيان الإصدار الموثّق",
+    "invalidManifestDesc": "بيان الإصدار البعيد يفتقد الحقول المطلوبة أو توقيعات SHA256 الصالحة؛ تم إيقاف الروابط المباشرة حمايةً لك.",
+    "networkErrorDesc": "فشل الوصول إلى مصدر الإصدارات. أعد المحاولة أو افتح صفحة GitHub Releases.",
+    "retryLabel": "إعادة المحاولة",
+    "openGithubReleases": "فتح GitHub Releases",
+    "hotspots": {
+      "nexus_core": {
+        "label": "نواة Nexus الضوئية",
+        "title": "نواة توجيه البروتوكولات النجمية",
+        "desc": "تشغّل 6 بروتوكولات رسمية عبر Canonical IR مع تمرير Fast-Path دون فقدان، وتبديل تلقائي عند 429/5xx وتسجيل DuckDB فوري.",
+        "metrics": [
+          "بروتوكولات رسمية",
+          "فقدان التمرير",
+          "تبديل تلقائي"
+        ]
+      },
+      "storage_stack": {
+        "label": "رقائق التخزين الخمس",
+        "title": "محرك بيانات محلي مدمج من 5 طبقات",
+        "desc": "اسحب منزلق التفكيك لاستعراض الطبقات الخمس: Otter v2 و Turso Rust MVCC و Pebble v2 و DuckDB 2.0 و Zvec + FTS5.",
+        "metrics": [
+          "مسح NTFS MFT",
+          "مسح WSL الأصلي",
+          "تشفير الخزنة"
+        ]
+      },
+      "agent_orbit": {
+        "label": "مدار الوكلاء الثمانية الأساسيين",
+        "title": "إدارة موحّدة لـ 31 وكيل ذكاء اصطناعي",
+        "desc": "8 أقمار أساسية لـ Claude Code و Codex و Gemini و Grok Build و OpenCode و Kiro و Cursor و Antigravity مع 23 وكيلاً موسعاً وكتابة ذرية آمنة.",
+        "metrics": [
+          "الوكلاء المدعومون",
+          "القوالب المدمجة",
+          "الأوامر الرسمية"
+        ]
+      },
+      "gpu_display": {
+        "label": "شاشة GPU العائمة الأصلية",
+        "title": "منصة عمل GPU أصلية بسرعة 60/120fps",
+        "desc": "بدون Electron أو WebView2، برسوميات Go + MyGo الأصلية، وطرفيات Ghostty VT، و 17 سمة مريحة للعين و 16 لغة مع دعم العربية RTL.",
+        "metrics": [
+          "حجم WebView2",
+          "السمات المدمجة",
+          "اللغات الحية"
+        ]
+      }
+    },
+    "bento": {
+      "gatewayTag": "بوابة البروتوكولات المحلية",
+      "fastPathBadge": "تمرير Fast-Path دون فقدان",
+      "canonicalBadge": "ترجمة SSE حية عبر Canonical IR",
+      "gatewayTitle": "مصفوفة 6×6 للبروتوكولات الرسمية · تجاوز أعطال 429/5xx تلقائياً",
+      "gatewayDesc": "اختر بروتوكول العميل والمزود الهدف أدناه لمعاينة مسار Canonical IR وسياسة Fast-Path.",
+      "inboundLabel": "بروتوكول العميل",
+      "targetLabel": "المزود المستهدف",
+      "patchTag": "كتابة ذرية تحفظ التعليقات",
+      "diffBtn": "الفروق Diff",
+      "rawBtn": "مصدر JSONC",
+      "patchTitle": "تحقق نحوي ← نسخة احتياطية ← استبدال ذري",
+      "patchComment": "// يحفظ تعليقات المستخدم والـ hooks الأخرى بدقة",
+      "patchSnapshotOk": "✓ Snapshot #20261205_1740 · دون تعارض أقفال",
+      "neverKillsCli": "لا يغلق الطرفيات النشطة قسراً",
+      "terminalTag": "برج الطرفيات المتزامنة واللوحة اللانهائية",
+      "terminalTitle": "ConPTY + Ghostty VT · شبكة إشراف 2×2",
+      "terminalDesc": "تشغيل عدة وكلاء WSL بالتوازي داخل Git Worktrees معزولة مع درج خدمات PowerShell ولوحة عمل لانهائية سلسة.",
+      "terminalChips": [
+        "Alt+G شبكة 2×2",
+        "Alt+N رادار التنبيه",
+        "عزل Git Worktree",
+        "Ctrl+نقر VS Code"
+      ],
+      "diskTag": "محلل أقراص NTFS $MFT و WSL",
+      "diskTitle": "قراءة $MFT مباشرة · شجرة Arena دون GC",
+      "diskRows": [
+        "Windows C:\\ (3.17 مليون عنصر / 439 GB)",
+        "قرص بيانات NTFS (1.85 مليون عنصر / 300 GB)",
+        "WSL Ubuntu (376 ألف ملف عبر مساعد أصلي)"
+      ],
+      "opsTag": "16 لغة RTL · SSH/SFTP · تحسين النظام",
+      "opsTitle": "محطة عمليات متكاملة وتجربة عالمية أصلية",
+      "opsDesc": "SSH شجري، SFTP ثنائي الألواح، متجر 66 أداة للمطورين، إدارة برامج بـ 18ms وتبديل فوري لـ 16 لغة شاملة العربية RTL."
+    }
+  }
+}

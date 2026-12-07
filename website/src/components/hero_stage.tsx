@@ -13,22 +13,24 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
-import { toZhHant, type AppLocaleCode, type SiteCopyShape } from '../data/locales_16'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { AppLocaleCode, SiteCopyShape } from '../data/locales_16'
+import { getLocaleDetails } from '../data/locale_details'
 import { getSectionUiExtras } from '../data/locale_ui_extras'
 import { applyVersionText } from '../data/release_info'
 import { getThemePreset, type ThemePresetId } from '../data/theme_presets'
-import { DeckStageEngine } from '../scene/deck_stage_engine'
+import type { DeckStageEngine } from '../scene/deck_stage_engine'
 import {
   HOTSPOT_DEFINITIONS,
   type CameraPresetId,
   type DisplayScreenId,
-  type EngineTelemetry,
+  type HotspotId,
   type MaterialModeId,
   type ProjectedHotspot,
   type SiteTheme,
 } from '../scene/types'
 import { ShowroomControls } from './showroom_controls'
+import { createTelemetryStore, TelemetryBadge } from './telemetry_badge'
 
 export interface StageCommandHandle {
   focusStorageWafer: (waferIdx: number) => void
@@ -47,6 +49,41 @@ interface HeroStageProps {
   commandRef: React.MutableRefObject<StageCommandHandle | null>
 }
 
+interface CachedHotspotPose {
+  id: HotspotId
+  x: number
+  y: number
+  visible: boolean
+}
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  )
+}
+
+function applySingleHotspotDom(
+  el: HTMLButtonElement,
+  pose: CachedHotspotPose,
+  activePreset: CameraPresetId
+) {
+  const showPin = pose.visible && (activePreset !== 'workstation' || pose.id === 'gpu_display')
+  if (showPin) {
+    el.style.transform = `translate3d(${pose.x.toFixed(1)}px, ${pose.y.toFixed(1)}px, 0) translate(-50%, -50%)`
+    if (el.style.visibility !== 'visible') {
+      el.style.visibility = 'visible'
+      el.style.opacity = '1'
+      el.style.pointerEvents = 'auto'
+    }
+  } else if (el.style.visibility !== 'hidden') {
+    el.style.visibility = 'hidden'
+    el.style.opacity = '0'
+    el.style.pointerEvents = 'none'
+  }
+}
+
 export function HeroStage({
   localeCode,
   copy,
@@ -58,12 +95,16 @@ export function HeroStage({
 }: HeroStageProps) {
   const mountRef = useRef<HTMLDivElement | null>(null)
   const engineRef = useRef<DeckStageEngine | null>(null)
+  const pendingWaferRef = useRef<number | null>(null)
+  const toastTimerRef = useRef<number>(0)
+  const prevThemeRef = useRef<SiteTheme>(theme)
 
   const [preset, setPreset] = useState<CameraPresetId>('overview')
   const [materialMode, setMaterialMode] = useState<MaterialModeId>('obsidian')
   const [explode, setExplode] = useState<number>(0.08)
   const [timeScale, setTimeScale] = useState<number>(1.0)
-  const [autoRotate, setAutoRotate] = useState<boolean>(true)
+  const [autoRotate, setAutoRotate] = useState<boolean>(() => !prefersReducedMotion())
+  const userToggledAutoRotateRef = useRef<boolean>(false)
   const [showHotspots, setShowHotspots] = useState<boolean>(true)
   const [pureMode, setPureMode] = useState<boolean>(false)
   const [hudHidden, setHudHidden] = useState<boolean>(false)
@@ -73,54 +114,212 @@ export function HeroStage({
     theme === 'light' ? 'agents_light' : 'agents_dark'
   )
   const [activeHotspotId, setActiveHotspotId] = useState<string | null>(null)
-  const [projectedHotspots, setProjectedHotspots] = useState<ProjectedHotspot[]>([])
-  const [telemetry, setTelemetry] = useState<EngineTelemetry>({
-    fps: 60,
-    triangles: 0,
-    drawCalls: 0,
-    rendererLabel: 'WebGL2 ACES PBR',
-    webglSupported: true,
+  const [webglSupported, setWebglSupported] = useState<boolean>(true)
+  const [telemetryStore] = useState(createTelemetryStore)
+
+  // Direct DOM refs & zero-re-render projection cache for 3D spatial hotspot pins
+  const hotspotElRefs = useRef<Partial<Record<HotspotId, HTMLButtonElement | null>>>({})
+  const lastHotspotsRef = useRef<Partial<Record<HotspotId, CachedHotspotPose>>>({})
+  const presetRef = useRef<CameraPresetId>(preset)
+  presetRef.current = preset
+
+  const latestStateRef = useRef({
+    theme,
+    themePreset,
+    displayScreen,
+    localeCode,
+    pureMode,
+    preset,
+    materialMode,
+    explode,
+    timeScale,
+    autoRotate,
   })
+  latestStateRef.current = {
+    theme,
+    themePreset,
+    displayScreen,
+    localeCode,
+    pureMode,
+    preset,
+    materialMode,
+    explode,
+    timeScale,
+    autoRotate,
+  }
+
+  const applyHotspotsDom = useCallback((pins: readonly ProjectedHotspot[]) => {
+    const activePreset = presetRef.current
+    const cache = lastHotspotsRef.current
+    const els = hotspotElRefs.current
+    for (let i = 0; i < pins.length; i++) {
+      const pin = pins[i]
+      const id = pin.id as HotspotId
+      let pose = cache[id]
+      if (!pose) {
+        pose = { id, x: pin.x, y: pin.y, visible: pin.visible }
+        cache[id] = pose
+      } else {
+        pose.x = pin.x
+        pose.y = pin.y
+        pose.visible = pin.visible
+      }
+      const el = els[id]
+      if (el) {
+        applySingleHotspotDom(el, pose, activePreset)
+      }
+    }
+  }, [])
+
+  // Stable per-hotspot ref binders so React re-renders never detach/overwrite imperative transforms
+  const hotspotRefBinders = useMemo(() => {
+    const map = {} as Record<HotspotId, (el: HTMLButtonElement | null) => void>
+    for (const def of HOTSPOT_DEFINITIONS) {
+      map[def.id] = (el: HTMLButtonElement | null) => {
+        hotspotElRefs.current[def.id] = el
+        if (!el) return
+        const cached = lastHotspotsRef.current[def.id]
+        if (cached) {
+          applySingleHotspotDom(el, cached, presetRef.current)
+        } else {
+          el.style.visibility = 'hidden'
+          el.style.opacity = '0'
+          el.style.pointerEvents = 'none'
+          el.style.transform = 'translate3d(-9999px, -9999px, 0)'
+        }
+      }
+    }
+    return map
+  }, [])
 
   const extras = getSectionUiExtras(localeCode)
-  const formatMetricValue = (val: string) => (localeCode === 'zh-Hant' ? toZhHant(val) : val)
+  const details = getLocaleDetails(localeCode)
+  const metricValues = useMemo(() => {
+    const number = new Intl.NumberFormat(localeCode)
+    return {
+      nexus_core: ['6 × 6', '0%', '429 / 5xx'],
+      storage_stack: [
+        `2.35s / ${number.format(3170000)}`,
+        `0.24s / ${number.format(376000)}`,
+        'DPAPI + AES-GCM',
+      ],
+      agent_orbit: [number.format(31), number.format(22), number.format(178)],
+      gpu_display: ['0 MB', number.format(17), `${number.format(16)} + RTL`],
+    }
+  }, [localeCode])
 
-  // Mount Three.js engine once
+  // Dynamically load & mount Three.js engine once so initial HTML/CSS/React shell paints immediately
   useEffect(() => {
-    const el = mountRef.current
-    if (!el) return
+    let cancelled = false
 
-    const engine = new DeckStageEngine(el, theme, {
-      onTelemetry: (snap) => setTelemetry(snap),
-      onHotspots: (pins) => setProjectedHotspots(pins),
-    })
-    engineRef.current = engine
+    import('../scene/deck_stage_engine')
+      .then(({ DeckStageEngine }) => {
+        const el = mountRef.current
+        if (cancelled || !el) return
 
-    // Immediately sync saved 17-theme palette & default Home screen capture
+        const init = latestStateRef.current
+        const spec = getThemePreset(init.themePreset)
+        const pal = init.theme === 'light' ? spec.light : spec.dark
+
+        const engine = new DeckStageEngine(el, {
+          theme: init.theme,
+          primaryHex: spec.gl.primary,
+          secondaryHex: spec.gl.secondary,
+          bgHex: pal.void,
+          displayScreen: init.displayScreen,
+          rtlLayout: init.localeCode === 'ar',
+          pureMode: init.pureMode,
+          preset: init.preset,
+          materialMode: init.materialMode,
+          explode: init.explode,
+          timeScale: init.timeScale,
+          autoRotate: userToggledAutoRotateRef.current ? init.autoRotate : undefined,
+          callbacks: {
+            onTelemetry: (snap) => {
+              telemetryStore.publish(snap)
+              if (!snap.webglSupported) {
+                setWebglSupported(false)
+              }
+            },
+            onHotspots: applyHotspotsDom,
+          },
+        })
+
+        if (pendingWaferRef.current !== null) {
+          engine.setFocusedWafer(pendingWaferRef.current)
+          pendingWaferRef.current = null
+        }
+
+        engineRef.current = engine
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setWebglSupported(false)
+        }
+      })
+
+    return () => {
+      cancelled = true
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current)
+        toastTimerRef.current = 0
+      }
+      engineRef.current?.dispose()
+      engineRef.current = null
+    }
+  }, [applyHotspotsDom, telemetryStore])
+
+  // Sync theme + 17-theme palette live to 3D studio lighting & rig accents (deduped in engine)
+  useEffect(() => {
+    const engine = engineRef.current
+    if (!engine) return
     const spec = getThemePreset(themePreset)
     const pal = theme === 'light' ? spec.light : spec.dark
     engine.setThemePalette(theme, spec.gl.primary, spec.gl.secondary, pal.void)
-    engine.setDisplayScreen(theme === 'light' ? 'agents_light' : 'agents_dark')
-
-    return () => {
-      engine.dispose()
-      engineRef.current = null
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
-  // Sync theme + 17-theme palette live to 3D studio lighting, rig accents & default home display
-  useEffect(() => {
-    const spec = getThemePreset(themePreset)
-    const pal = theme === 'light' ? spec.light : spec.dark
-    engineRef.current?.setThemePalette(theme, spec.gl.primary, spec.gl.secondary, pal.void)
   }, [theme, themePreset])
 
+  // Sync default Home display capture only when theme actually switches (no duplicate init load)
   useEffect(() => {
+    if (prevThemeRef.current === theme) return
+    prevThemeRef.current = theme
     const nextScreen: DisplayScreenId = theme === 'light' ? 'agents_light' : 'agents_dark'
     setDisplayScreen(nextScreen)
     engineRef.current?.setDisplayScreen(nextScreen)
   }, [theme])
+
+  useEffect(() => {
+    engineRef.current?.setRTLLayout(localeCode === 'ar')
+  }, [localeCode])
+
+  // Follow OS prefers-reduced-motion changes unless the user explicitly toggled auto-rotate
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
+    const onMotionPrefChange = (ev: MediaQueryListEvent) => {
+      if (userToggledAutoRotateRef.current) return
+      const next = !ev.matches
+      setAutoRotate(next)
+      engineRef.current?.setAutoRotate(next)
+    }
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onMotionPrefChange)
+      return () => mq.removeEventListener('change', onMotionPrefChange)
+    }
+    return undefined
+  }, [])
+
+  // Immediately re-evaluate hotspot pin visibility when preset changes (even when engine is frozen)
+  useEffect(() => {
+    const cache = lastHotspotsRef.current
+    const els = hotspotElRefs.current
+    for (const def of HOTSPOT_DEFINITIONS) {
+      const el = els[def.id]
+      const pose = cache[def.id]
+      if (el && pose) {
+        applySingleHotspotDom(el, pose, preset)
+      }
+    }
+  }, [preset])
 
   // Sync Pure 3D Studio mode
   useEffect(() => {
@@ -163,8 +362,9 @@ export function HeroStage({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [pureMode])
 
-  const handleSelectPreset = (next: CameraPresetId) => {
+  const handleSelectPreset = useCallback((next: CameraPresetId) => {
     setPreset(next)
+    pendingWaferRef.current = null
     engineRef.current?.setFocusedWafer(null)
     const syncedExplode = engineRef.current?.setPreset(next)
     if (typeof syncedExplode === 'number') {
@@ -176,53 +376,59 @@ export function HeroStage({
     } else if (next === 'workstation') {
       setExplode(0.12)
     }
-  }
+  }, [])
 
-  const handleSelectMaterial = (next: MaterialModeId) => {
+  const handleSelectMaterial = useCallback((next: MaterialModeId) => {
     setMaterialMode(next)
     engineRef.current?.setMaterialMode(next)
-  }
+  }, [])
 
-  const handleChangeExplode = (val: number) => {
+  const handleChangeExplode = useCallback((val: number) => {
     setExplode(val)
     engineRef.current?.setExplode(val)
-  }
+  }, [])
 
-  const handleChangeTimeScale = (val: number) => {
+  const handleChangeTimeScale = useCallback((val: number) => {
     setTimeScale(val)
     engineRef.current?.setTimeScale(val)
-  }
+  }, [])
 
-  const handleToggleAutoRotate = () => {
+  const handleToggleAutoRotate = useCallback(() => {
+    userToggledAutoRotateRef.current = true
     setAutoRotate((prev) => {
       const next = !prev
       engineRef.current?.setAutoRotate(next)
       return next
     })
-  }
+  }, [])
 
-  const handleSelectScreen = (screen: DisplayScreenId) => {
+  const handleToggleHotspots = useCallback(() => {
+    setShowHotspots((v) => !v)
+  }, [])
+
+  const handleSelectScreen = useCallback((screen: DisplayScreenId) => {
     setDisplayScreen(screen)
     engineRef.current?.setDisplayScreen(screen)
-    if (preset !== 'workstation') {
+    if (presetRef.current !== 'workstation') {
       setPreset('workstation')
       const syncedExplode = engineRef.current?.setPreset('workstation')
       setExplode(typeof syncedExplode === 'number' ? syncedExplode : 0.12)
     }
-  }
+  }, [])
 
-  const handleReset = () => {
+  const handleReset = useCallback(() => {
     setActiveHotspotId(null)
     setPreset('overview')
     setMaterialMode('obsidian')
     setExplode(0.08)
     setTimeScale(1.0)
+    pendingWaferRef.current = null
     engineRef.current?.setTimeScale(1.0)
     engineRef.current?.setMaterialMode('obsidian')
     engineRef.current?.resetView()
-  }
+  }, [])
 
-  const handleClickHotspot = (hotspotId: string) => {
+  const handleClickHotspot = useCallback((hotspotId: string) => {
     const def = HOTSPOT_DEFINITIONS.find((h) => h.id === hotspotId)
     if (!def) return
     setActiveHotspotId(hotspotId)
@@ -234,17 +440,17 @@ export function HeroStage({
     } else if (typeof syncedExplode === 'number') {
       setExplode(syncedExplode)
     }
-  }
+  }, [])
 
-  const handleToggleBrowserFullscreen = () => {
+  const handleToggleBrowserFullscreen = useCallback(() => {
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {})
     } else {
       document.documentElement.requestFullscreen?.().catch(() => {})
     }
-  }
+  }, [])
 
-  const handleExportSnapshot = () => {
+  const handleExportSnapshot = useCallback(() => {
     const dataUrl = engineRef.current?.captureSnapshot()
     if (!dataUrl) return
     const link = document.createElement('a')
@@ -254,8 +460,14 @@ export function HeroStage({
     link.click()
     document.body.removeChild(link)
     setSnapshotToast(true)
-    window.setTimeout(() => setSnapshotToast(false), 1800)
-  }
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current)
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = 0
+      setSnapshotToast(false)
+    }, 1800)
+  }, [version])
 
   useEffect(() => {
     commandRef.current = {
@@ -263,7 +475,11 @@ export function HeroStage({
         setPreset('storage')
         setExplode(0.92)
         setActiveHotspotId('storage_stack')
-        engineRef.current?.setFocusedWafer(waferIdx)
+        if (engineRef.current) {
+          engineRef.current.setFocusedWafer(waferIdx)
+        } else {
+          pendingWaferRef.current = waferIdx
+        }
         document.getElementById('stage')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
       },
       selectPreset: (p: CameraPresetId) => {
@@ -279,7 +495,7 @@ export function HeroStage({
         setPureMode(true)
       },
     }
-  })
+  }, [commandRef, handleSelectPreset, handleSelectScreen])
 
   const activeHotspot = HOTSPOT_DEFINITIONS.find((h) => h.id === activeHotspotId) || null
   const activePresetSpec = getThemePreset(themePreset)
@@ -360,7 +576,7 @@ export function HeroStage({
         >
           <div ref={mountRef} className="absolute inset-0 h-full w-full" />
 
-          {!telemetry.webglSupported && (
+          {!webglSupported && (
             <div className="absolute inset-0 flex flex-col items-center justify-center bg-[var(--bg-surface)] p-8 text-center">
               <img
                 src={theme === 'light' ? './previews/agents_light.webp' : './previews/agents_dark.webp'}
@@ -373,9 +589,9 @@ export function HeroStage({
           {/* Desktop Left Editorial Gradient Scrim */}
           {!pureMode && (
             <div
-              className="pointer-events-none absolute inset-y-0 left-0 hidden lg:block lg:w-[44%]"
+              className={`pointer-events-none absolute inset-y-0 hidden lg:block lg:w-[44%] ${localeCode === 'ar' ? 'right-0' : 'left-0'}`}
               style={{
-                background: `linear-gradient(90deg, ${scrimHex}eb 0%, ${scrimHex}9e 58%, transparent 100%)`,
+                background: `linear-gradient(${localeCode === 'ar' ? '270deg' : '90deg'}, ${scrimHex}eb 0%, ${scrimHex}9e 58%, transparent 100%)`,
               }}
             />
           )}
@@ -390,9 +606,7 @@ export function HeroStage({
                     <span className="text-[13.5px] font-extrabold text-[var(--text-primary)]">
                       {copy.hero.pureStudioTitle}
                     </span>
-                    <span className="font-mono-tech rounded bg-[var(--bg-pill)] px-1.5 py-0.5 text-[10.5px] font-bold text-[var(--accent-cyan)]">
-                      {telemetry.fps} FPS
-                    </span>
+                    <TelemetryBadge store={telemetryStore} variant="studio" />
                   </div>
                   <div className="mt-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
                     {copy.hero.pureStudioHint}
@@ -469,22 +683,7 @@ export function HeroStage({
           {/* LANDING MODE TOP-RIGHT TELEMETRY, ZOOM & PURE STUDIO TRIGGER */}
           {!pureMode && (
             <div className="absolute top-4 right-4 z-20 flex flex-wrap items-center justify-end gap-2 sm:right-6 xl:right-10">
-              <div className="glass-panel hidden items-center gap-2.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold text-[var(--text-secondary)] md:flex">
-                <span className="inline-flex items-center gap-1.5 text-[var(--accent-emerald)]">
-                  <span className="h-2 w-2 rounded-full bg-emerald-400" />
-                  <span className="font-mono-tech">{telemetry.fps} FPS</span>
-                </span>
-                <span className="opacity-30">|</span>
-                <span className="font-mono-tech">{telemetry.rendererLabel}</span>
-                {telemetry.triangles > 0 && (
-                  <>
-                    <span className="opacity-30">|</span>
-                    <span className="font-mono-tech">
-                      {(telemetry.triangles / 1000).toFixed(1)}K tris
-                    </span>
-                  </>
-                )}
-              </div>
+              <TelemetryBadge store={telemetryStore} variant="landing" />
 
               <div className="glass-panel flex items-center gap-1 rounded-xl p-1">
                 <button
@@ -515,24 +714,18 @@ export function HeroStage({
             </div>
           )}
 
-          {/* 3D Projected Interactive Spatial Hotspots */}
+          {/* 3D Projected Interactive Spatial Hotspots (imperative ref transforms: 0 React re-renders/sec) */}
           {showHotspots &&
             !hudHidden &&
-            telemetry.webglSupported &&
-            projectedHotspots.map((pin) => {
-              if (!pin.visible) return null
-              if (preset === 'workstation' && pin.id !== 'gpu_display') return null
-              const def = HOTSPOT_DEFINITIONS.find((h) => h.id === pin.id)
-              if (!def) return null
-              const isSelected = activeHotspotId === pin.id
+            webglSupported &&
+            HOTSPOT_DEFINITIONS.map((def) => {
+              const isSelected = activeHotspotId === def.id
               return (
                 <button
-                  key={pin.id}
+                  key={def.id}
+                  ref={hotspotRefBinders[def.id]}
                   type="button"
-                  onClick={() => handleClickHotspot(pin.id)}
-                  style={{
-                    transform: `translate3d(${pin.x}px, ${pin.y}px, 0) translate(-50%, -50%)`,
-                  }}
+                  onClick={() => handleClickHotspot(def.id)}
                   className={`group absolute top-0 left-0 z-10 flex items-center gap-2 rounded-full border px-2.5 py-1 text-[11px] font-bold shadow-lg transition-colors will-change-transform ${
                     isSelected
                       ? 'btn-brand border-transparent'
@@ -549,9 +742,7 @@ export function HeroStage({
                       style={{ backgroundColor: isSelected ? '#ffffff' : 'var(--accent-cyan)' }}
                     />
                   </span>
-                  <span className="whitespace-nowrap">
-                    {extras.hotspots[def.id as keyof typeof extras.hotspots]?.label ?? def.labelEn}
-                  </span>
+                  <span className="whitespace-nowrap">{extras.hotspots[def.id].label}</span>
                 </button>
               )
             })}
@@ -635,13 +826,13 @@ export function HeroStage({
                     {activeHotspot.badgeEn}
                   </span>
                   <h3 className="mt-2 text-[16px] font-extrabold text-[var(--text-primary)]">
-                    {extras.hotspots[activeHotspot.id as keyof typeof extras.hotspots]?.title ?? activeHotspot.titleEn}
+                    {extras.hotspots[activeHotspot.id].title}
                   </h3>
                 </div>
                 <button
                   type="button"
                   onClick={() => setActiveHotspotId(null)}
-                  aria-label="Close inspector"
+                  aria-label={details.accessibility.closeInspector}
                   className="rounded-lg p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-pill)] hover:text-[var(--text-primary)]"
                 >
                   <X className="h-4 w-4" />
@@ -649,19 +840,19 @@ export function HeroStage({
               </div>
 
               <p className="mt-2 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-                {extras.hotspots[activeHotspot.id as keyof typeof extras.hotspots]?.desc ?? activeHotspot.descEn}
+                {extras.hotspots[activeHotspot.id].desc}
               </p>
 
               <div className="mt-3 grid grid-cols-3 gap-2 border-t border-[var(--border-subtle)] pt-3">
                 {activeHotspot.metrics.map((m, mIdx) => {
-                  const locHotspot = extras.hotspots[activeHotspot.id as keyof typeof extras.hotspots]
+                  const locHotspot = extras.hotspots[activeHotspot.id]
                   return (
                     <div key={m.labelEn} className="rounded-xl bg-[var(--bg-pill)] px-2 py-1.5">
                       <div className="font-mono-tech text-[12px] font-extrabold text-[var(--accent-cyan)]">
-                        {formatMetricValue(m.value)}
+                        {metricValues[activeHotspot.id][mIdx]}
                       </div>
                       <div className="mt-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
-                        {locHotspot?.metrics[mIdx] ?? m.labelEn}
+                        {locHotspot.metrics[mIdx]}
                       </div>
                     </div>
                   )
@@ -692,7 +883,7 @@ export function HeroStage({
                   onChangeTimeScale={handleChangeTimeScale}
                   onToggleTheme={onToggleTheme}
                   onToggleAutoRotate={handleToggleAutoRotate}
-                  onToggleHotspots={() => setShowHotspots((v) => !v)}
+                  onToggleHotspots={handleToggleHotspots}
                   onSelectScreen={handleSelectScreen}
                   onReset={handleReset}
                 />
@@ -719,7 +910,7 @@ export function HeroStage({
                 onSelectMaterial={handleSelectMaterial}
                 onChangeExplode={handleChangeExplode}
                 onToggleAutoRotate={handleToggleAutoRotate}
-                onToggleHotspots={() => setShowHotspots((v) => !v)}
+                onToggleHotspots={handleToggleHotspots}
                 onSelectScreen={handleSelectScreen}
                 onReset={handleReset}
               />

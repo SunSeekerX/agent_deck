@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"agent_deck/internal/core/config"
@@ -141,36 +142,80 @@ func init() {
 	}, ".startup_item.json")
 }
 
-// ListDefenderExclusions 只读获取本机 Windows Defender 排除目录列表（无权限时友好标注 NeedsAdmin）
+// ListDefenderExclusions 只读获取本机 Windows Defender 排除目录列表（纯 Win32 注册表直读并合并组策略键，无权限时精准标注 NeedsAdmin）
 func ListDefenderExclusions(ctx context.Context) DefenderExclusionState {
 	if runtime.GOOS != "windows" {
 		return DefenderExclusionState{Supported: false}
 	}
-	script := `try { $p = (Get-MpPreference).ExclusionPath; if ($null -eq $p) { '[]' } else { @($p) | ConvertTo-Json -Compress } } catch { Write-Output ('ERR:' + $_.Exception.Message); exit 2 }`
-	out, err := dsRunHiddenPS(ctx, 10*time.Second, script)
-	trimmed := strings.TrimSpace(out)
-	if err != nil || strings.HasPrefix(trimmed, "ERR:") {
-		low := strings.ToLower(trimmed)
-		if err != nil {
-			low += " " + strings.ToLower(err.Error())
+	return dsListDefenderExclusionsPlatform(ctx)
+}
+
+// mergeDefenderExclusionReads 合并主 Defender Exclusions\Paths 与 Policies 组策略键的读取结果，
+// 并将 ERROR_ACCESS_DENIED / os.ErrPermission 精准映射为 NeedsAdmin=true，同时保留任何可读路径。
+func mergeDefenderExclusionReads(primaryPaths []string, primaryErr error, policyPaths []string, policyErr error) DefenderExclusionState {
+	merged := dsDedupePaths(append(append([]string(nil), primaryPaths...), policyPaths...))
+
+	primaryDenied := isDefenderAccessDenied(primaryErr)
+	policyDenied := isDefenderAccessDenied(policyErr)
+	if primaryDenied || policyDenied {
+		errMsg := ""
+		if primaryDenied {
+			errMsg = primaryErr.Error()
+		} else {
+			errMsg = policyErr.Error()
 		}
-		needsAdmin := strings.Contains(low, "access") ||
-			strings.Contains(low, "denied") ||
-			strings.Contains(low, "permission") ||
-			strings.Contains(low, "0x80070005") ||
-			strings.Contains(low, "not enough") ||
-			strings.Contains(low, "拒绝访问")
 		return DefenderExclusionState{
 			Supported:  true,
-			NeedsAdmin: needsAdmin,
-			Error:      strings.TrimPrefix(trimmed, "ERR:"),
+			Exclusions: merged,
+			NeedsAdmin: true,
+			Error:      errMsg,
 		}
 	}
-	paths := dsParsePSStringListJSON(trimmed)
+
+	if primaryErr != nil && !isDefenderNotExist(primaryErr) {
+		return DefenderExclusionState{
+			Supported:  true,
+			Exclusions: merged,
+			Error:      primaryErr.Error(),
+		}
+	}
+	if policyErr != nil && !isDefenderNotExist(policyErr) && len(merged) == 0 {
+		return DefenderExclusionState{
+			Supported:  true,
+			Exclusions: merged,
+			Error:      policyErr.Error(),
+		}
+	}
+
 	return DefenderExclusionState{
 		Supported:  true,
-		Exclusions: paths,
+		Exclusions: merged,
 	}
+}
+
+func isDefenderAccessDenied(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.Errno(5)) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "access is denied") ||
+		strings.Contains(low, "access denied") ||
+		strings.Contains(low, "permission") ||
+		strings.Contains(low, "0x80070005") ||
+		strings.Contains(low, "not enough") ||
+		strings.Contains(low, "拒绝访问")
+}
+
+func isDefenderNotExist(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.Errno(2)) ||
+		errors.Is(err, syscall.Errno(3))
 }
 
 // RecommendedDevExclusions 基于工作区项目目录 + .cargo + .gradle + go-build + AgentDeck 目录生成去重推荐列表
@@ -437,25 +482,8 @@ func ListStartupItems(ctx context.Context) ([]StartupItem, error) {
 	}
 	var items []StartupItem
 
-	// 1. 注册表 HKCU / HKLM Run 与 AgentDeck 可逆禁用备份键
-	regSources := []struct {
-		key     string
-		baseKey string
-		scope   StartupScope
-		enabled bool
-	}{
-		{dsRegHKCURun, dsRegHKCURun, StartupScopeUser, true},
-		{dsRegHKCUDisabledRun, dsRegHKCURun, StartupScopeUser, false},
-		{dsRegHKLMRun, dsRegHKLMRun, StartupScopeMachine, true},
-		{dsRegHKLMDisabledRun, dsRegHKLMRun, StartupScopeMachine, false},
-	}
-	for _, rs := range regSources {
-		out, err := dsRunHiddenCmd(ctx, 5*time.Second, "reg.exe", "query", rs.key)
-		if err != nil && strings.TrimSpace(out) == "" {
-			continue
-		}
-		items = append(items, dsParseRegRunQuery(out, rs.baseKey, rs.scope, rs.enabled)...)
-	}
+	// 1. 纯 Win32 注册表直读 HKCU / HKLM Run 与 AgentDeck 可逆禁用备份键（零 reg.exe 子进程）
+	items = append(items, dsListStartupRegistryItemsPlatform(ctx)...)
 
 	// 2. 用户启动文件夹
 	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
@@ -664,6 +692,12 @@ func BuildStartupRegTogglePSScript(scope StartupScope, valueName, fallbackComman
 }
 
 func dsToggleStartupRegistryItem(ctx context.Context, item StartupItem, enabled bool) error {
+	// HKCU 用户级（或当前进程已提权时的 HKLM）直接走纯 Go winreg API 搬迁键值，零 PowerShell 冷启；
+	// 非管理员下的 HKLM 保持原有单次 UAC 提权 PowerShell 路径。
+	if handled, err := dsToggleStartupRegistryDirectPlatform(item, enabled); handled {
+		return err
+	}
+
 	scriptFile, err := appcfg.CreateTemp("agent_deck_startup_reg_*.ps1")
 	if err != nil {
 		return err

@@ -17,6 +17,7 @@ import (
 )
 
 func TestSmoothWeightedRoundRobinSamePriorityAndCrossPriorityFailover(t *testing.T) {
+	t.Parallel()
 	cfg := appcfg.GatewayConfig{
 		EnableFailover: true,
 		Upstreams: []appcfg.GatewayUpstream{
@@ -92,6 +93,7 @@ func TestSmoothWeightedRoundRobinSamePriorityAndCrossPriorityFailover(t *testing
 }
 
 func TestFailoverOn401_402_403AndSingleUpstreamPassthrough(t *testing.T) {
+	t.Parallel()
 	codes := []int{http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden}
 	for _, failCode := range codes {
 		var primaryHits atomic.Int32
@@ -153,6 +155,7 @@ func TestFailoverOn401_402_403AndSingleUpstreamPassthrough(t *testing.T) {
 }
 
 func TestRetryAfterSecondsHTTPDateAndCap(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	if got := parseRetryAfter("45", now); got != 45*time.Second {
 		t.Fatalf("expected 45s, got %v", got)
@@ -224,6 +227,7 @@ func TestRetryAfterSecondsHTTPDateAndCap(t *testing.T) {
 }
 
 func TestCORS_GeminiModels_And_EmbeddingsEndpoints(t *testing.T) {
+	t.Parallel()
 	geminiUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1beta/models" {
 			w.Header().Set("Content-Type", "application/json")
@@ -303,6 +307,7 @@ func TestCORS_GeminiModels_And_EmbeddingsEndpoints(t *testing.T) {
 }
 
 func TestLogBodiesRedactionCapAndClear(t *testing.T) {
+	t.Parallel()
 	largePadding := strings.Repeat("A", 40*1024)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -397,6 +402,7 @@ func TestLogBodiesRedactionCapAndClear(t *testing.T) {
 }
 
 func TestExplicitOAuthPoolDefaultOffAndRotation(t *testing.T) {
+	t.Parallel()
 	var regularHits atomic.Int32
 	var acc1Hits atomic.Int32
 	var acc2Hits atomic.Int32
@@ -541,6 +547,7 @@ func TestExplicitOAuthPoolDefaultOffAndRotation(t *testing.T) {
 }
 
 func TestOpenCodeOAuthPoolStrictProviderRoutingAndNoCredentialLeak(t *testing.T) {
+	t.Parallel()
 	var openaiHits atomic.Int32
 	var anthropicHits atomic.Int32
 	var fallbackHits atomic.Int32
@@ -738,6 +745,7 @@ func TestOpenCodeOAuthPoolStrictProviderRoutingAndNoCredentialLeak(t *testing.T)
 }
 
 func TestKiroOAuthPoolEndToEndEventStreamEndpoint(t *testing.T) {
+	t.Parallel()
 	var gotPath, gotAuth, gotAccept, gotOptOut string
 	var gotBody string
 
@@ -836,6 +844,7 @@ func TestKiroOAuthPoolEndToEndEventStreamEndpoint(t *testing.T) {
 }
 
 func TestGeminiAndAntigravityOAuthPoolCredentialsRejected(t *testing.T) {
+	t.Parallel()
 	var regularHits atomic.Int32
 	regularSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		regularHits.Add(1)
@@ -893,6 +902,7 @@ func TestGeminiAndAntigravityOAuthPoolCredentialsRejected(t *testing.T) {
 }
 
 func TestOpenCodeChatGPTOAuthCodexEndpointAcceptedByPool(t *testing.T) {
+	t.Parallel()
 	srv := NewServer()
 	srv.SetOAuthPoolProvider(func(agentID string) []OAuthPoolCredential {
 		if !strings.EqualFold(baseAgentID(agentID), "opencode") {

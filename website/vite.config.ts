@@ -9,12 +9,26 @@ export default defineConfig({
     target: 'es2022',
     sourcemap: false,
     chunkSizeWarningLimit: 600,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks: {
-          three_vendor: ['three'],
-          react_vendor: ['react', 'react-dom'],
-          icons_vendor: ['lucide-react'],
+        codeSplitting: {
+          groups: [
+            {
+              name: 'three_vendor',
+              test: /[\\/]node_modules[\\/]three[\\/]/,
+              priority: 30,
+            },
+            {
+              name: 'react_vendor',
+              test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+              priority: 20,
+            },
+            {
+              name: 'icons_vendor',
+              test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+              priority: 10,
+            },
+          ],
         },
       },
     },

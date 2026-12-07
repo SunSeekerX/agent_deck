@@ -26,6 +26,7 @@ import (
 	"agent_deck/internal/kit/uistore"
 	sftpfs "agent_deck/internal/modules/sftp"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -91,13 +92,13 @@ type stubCodeWorkspacePort struct {
 	mounted []string
 }
 
-func (c *stubCodeWorkspacePort) IsWorkspaceMode() bool                     { return true }
-func (c *stubCodeWorkspacePort) JumpToLocation(_ string, _, _ int)         {}
-func (c *stubCodeWorkspacePort) OpenQuickOpen()                            {}
-func (c *stubCodeWorkspacePort) RenderSidebar(_ *ui.Context, _ uikit.Palette) {}
-func (c *stubCodeWorkspacePort) SidebarWidth() float32                     { return 260 }
-func (c *stubCodeWorkspacePort) SetSidebarWidth(_ float32)                 {}
-func (c *stubCodeWorkspacePort) IsTerminalOnlyLayout() bool                { return false }
+func (c *stubCodeWorkspacePort) IsWorkspaceMode() bool             { return true }
+func (c *stubCodeWorkspacePort) JumpToLocation(_ string, _, _ int) {}
+func (c *stubCodeWorkspacePort) OpenQuickOpen()                    {}
+func (c *stubCodeWorkspacePort) RenderSidebar(_ uikit.Palette)     {}
+func (c *stubCodeWorkspacePort) SidebarWidth() float32             { return 260 }
+func (c *stubCodeWorkspacePort) SetSidebarWidth(_ float32)         {}
+func (c *stubCodeWorkspacePort) IsTerminalOnlyLayout() bool        { return false }
 func (c *stubCodeWorkspacePort) AddWorkspaceFolder(dir string) {
 	c.mu.Lock()
 	c.mounted = append(c.mounted, dir)
@@ -107,6 +108,7 @@ func (c *stubCodeWorkspacePort) FocusTerminalSession(string) bool { return false
 
 type stubSFTPHost struct {
 	mu          sync.Mutex
+	uiMu        sync.Mutex
 	cfg         appcfg.Config
 	dataDir     string
 	demo        bool
@@ -158,12 +160,15 @@ func (h *stubSFTPHost) Toast(spec host.ToastSpec) {
 	h.toasts = append(h.toasts, spec)
 	h.mu.Unlock()
 }
-func (h *stubSFTPHost) Notify(host.NotificationSpec)                {}
+func (h *stubSFTPHost) Notify(host.NotificationSpec)                  {}
 func (h *stubSFTPHost) TrackFeature(_, _, _ string, _ map[string]any) {}
 func (h *stubSFTPHost) UpdateUI(fn func()) {
-	if fn != nil {
-		fn()
+	if fn == nil {
+		return
 	}
+	h.uiMu.Lock()
+	defer h.uiMu.Unlock()
+	fn()
 }
 func (h *stubSFTPHost) Config() appcfg.Config {
 	h.mu.Lock()
@@ -236,13 +241,22 @@ func newDemoSFTPTester(t *testing.T, dark bool, w, h int) (*Module, *stubSFTPHos
 
 	pal := uikit.PaletteFor(dark)
 	theme := uikit.BuildUITheme(pal, appcfg.FontSystem)
-	tt := ui.NewTesterWith(func(c *ui.Context) {
+	alive := ui.NewSignal(true)
+	tt := ui.NewTesterWith(func() {
+		c := ui.Current()
 		c.SetTheme(theme)
-		ui.Box(c).FillWidth().FillHeight().Background(pal.Canvas).Children(func() {
-			mod.Render(c, pal)
+
+		ui.Show(alive, func() {
+			ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(pal.Canvas)).Children(func() {
+				mod.Render(pal)
+			})
+			stHost.Overlays().RenderAll(pal)
 		})
-		stHost.Overlays().RenderAll(c, pal)
-	}, w, h, ui.TesterOptions{Dark: dark})
+	}, float32(w), float32(h), ui.TesterOptions{Dark: dark})
+	t.Cleanup(func() {
+		alive.Set(false)
+		tt.Frame()
+	})
 	tt.Frame()
 	return mod, stHost, tt
 }
@@ -282,6 +296,7 @@ func TestSFTPModuleFeatureOverlaysDemoAndHeadlessLightDark(t *testing.T) {
 
 			// Toggle bookmarks bar and remote search panel
 			mod.dual.BookmarksOpen = "left"
+			mod.modalRev.Bump()
 			mod.dual.Right.SearchOpen = true
 			mod.dual.Right.SearchQuery = "vllm"
 			mod.dual.Right.SearchContent = true
@@ -334,6 +349,7 @@ func TestSFTPModuleFeatureOverlaysDemoAndHeadlessLightDark(t *testing.T) {
 					ActualMtime:   time.Now(),
 				},
 			}
+			uikit.BumpUI()
 			tt.Frame()
 			if !stHost.Overlays().HasBlockingModal() || !tt.HasText(i18n.T("t_ssh_extedit_conflict_title")) {
 				t.Fatal("expected external edit conflict modal rendered via OverlayStack")
@@ -356,6 +372,16 @@ func TestSFTPModuleFeatureOverlaysDemoAndHeadlessLightDark(t *testing.T) {
 			mod.RefreshDemoLocalizedData()
 			tt.Frame()
 			i18n.SetActive("en")
+
+			if u := tt.Untracked(); len(u) > 0 {
+				t.Fatalf("untracked signal reads (%s): %v", modeName, u)
+			}
+			if ow := tt.OwnedWrites(); len(ow) > 0 {
+				t.Fatalf("owned writes (%s): %v", modeName, ow)
+			}
+			if se := tt.StaticEffects(); len(se) > 0 {
+				t.Fatalf("static effects (%s): %v", modeName, se)
+			}
 		})
 	}
 }
@@ -840,5 +866,177 @@ func TestLocalCopyBlocksSelfRecursionAndHonorsCancel(t *testing.T) {
 	}
 	if _, statErr := os.Stat(dstFile + ".agentdeck.tmp"); !os.IsNotExist(statErr) {
 		t.Fatalf("expected no leftover .agentdeck.tmp file on cancel")
+	}
+}
+
+func TestDecodeWSLPUADisplayAndLocalBreadcrumbs(t *testing.T) {
+	rawSeg := "d\uF03A\uF05Cdata\uF05Cnode_package\uF05Cnpm_cache"
+	wantDisp := `d:\data\node_package\npm_cache`
+	if got := decodeWSLPUADisplay(rawSeg); got != wantDisp {
+		t.Fatalf("decodeWSLPUADisplay got %q, want %q", got, wantDisp)
+	}
+	if got := decodeWSLPUADisplay("normal_folder"); got != "normal_folder" {
+		t.Fatalf("plain name mutated: %q", got)
+	}
+
+	pane := &sftpDualPaneState{
+		SourceType: "local",
+		Path:       `C:\Users\ssx\` + rawSeg,
+	}
+	crumbs := dualPaneBreadcrumbs(pane)
+	if len(crumbs) != 4 {
+		t.Fatalf("expected 4 breadcrumbs, got %+v", crumbs)
+	}
+	last := crumbs[len(crumbs)-1]
+	if last.Label != wantDisp {
+		t.Fatalf("last breadcrumb Label=%q, want %q", last.Label, wantDisp)
+	}
+	// 底层真实 NTFS 路径必须保留原始 PUA 码位，确保点击面包屑可正常打开
+	if !strings.Contains(last.Path, "\uF03A\uF05C") {
+		t.Fatalf("breadcrumb Path must preserve raw NTFS PUA runes, got %q", last.Path)
+	}
+
+	// 验证 Windows 盘符根目录点击返回上级不会退化为 "C:."
+	m := New()
+	rootPane := &sftpDualPaneState{SourceType: "local", Path: `C:\`}
+	if parent := m.dualPaneParentPath(rootPane); parent != `C:\` {
+		t.Fatalf("dualPaneParentPath(C:\\) = %q, want C:\\", parent)
+	}
+}
+
+func TestSFTPInteractiveReactivityFilterSelectionAndChmodModal(t *testing.T) {
+	prev := i18n.Active()
+	defer i18n.SetActive(prev)
+	i18n.SetActive("en")
+
+	mod, _, tt := newDemoSFTPTester(t, false, 1320, 840)
+
+	// 1. Live filtering in left pane keeps input focus and filters visible rows
+	filterLbl := i18n.T("t_sftp_filter_placeholder")
+	if err := tt.Focus(filterLbl); err != nil {
+		t.Fatalf("focus filter input: %v", err)
+	}
+	tt.Type("README")
+	if mod.dual.Left.Filter != "README" {
+		t.Fatalf("Left.Filter = %q, want README", mod.dual.Left.Filter)
+	}
+	if !tt.Focused(filterLbl) {
+		t.Fatal("expected filter input to keep focus while typing")
+	}
+	if !tt.HasText("README.md") {
+		t.Fatal("expected README.md visible after filtering")
+	}
+	// Clear filter via state + BumpUI to verify two-way sync back to signal
+	mod.dual.Left.Filter = ""
+	uikit.BumpUI()
+	tt.Frame()
+	if !tt.HasText("docker-compose.yml") {
+		t.Fatal("expected docker-compose.yml restored after clearing filter")
+	}
+
+	// 2. Clicking a file row selects it and reveals batch actions in toolbar
+	if err := tt.Click("README.md"); err != nil {
+		t.Fatalf("click README.md row: %v", err)
+	}
+	if len(mod.dual.Left.Selected) != 1 {
+		t.Fatalf("expected 1 selected entry after click, got %v", mod.dual.Left.Selected)
+	}
+	if !tt.HasText(i18n.T("t_sftp_btn_open_editor")) {
+		t.Fatal("expected batch action button rendered when file is selected")
+	}
+
+	// 3. Chmod modal preset chip updates modal.Value reactively
+	mod.openDualModal(&mod.dual.Right, "chmod", []string{"/home/deploy/deploy.sh"}, "755")
+	tt.Frame()
+	if err := tt.Click("600"); err != nil {
+		t.Fatalf("click chmod preset 600: %v", err)
+	}
+	if mod.dual.Modal.Value != "600" {
+		t.Fatalf("Modal.Value = %q, want 600", mod.dual.Modal.Value)
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked signal reads: %v", u)
+	}
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("owned writes: %v", ow)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("static effects: %v", se)
+	}
+}
+
+func TestSFTPReactivityFineGrainedBudget(t *testing.T) {
+	prev := i18n.Active()
+	defer i18n.SetActive(prev)
+	i18n.SetActive("en")
+
+	mod, _, tt := newDemoSFTPTester(t, false, 1320, 840)
+
+	// Seed an active running transfer and an external edit session to exercise live streaming paths.
+	mod.dual.DemoTransfers = append([]sftpfs.TransferItem{
+		{
+			ID:         "live-xfer-1",
+			HostID:     "ssh-gpu-01",
+			HostName:   "prod-gpu-01",
+			Direction:  sftpfs.DirectionUpload,
+			RemotePath: "/home/deploy/model.bin",
+			FileName:   "model.bin",
+			TotalBytes: 10000,
+			DoneBytes:  2500,
+			SpeedBPS:   1024 * 512,
+			State:      sftpfs.StateRunning,
+		},
+	}, mod.dual.DemoTransfers...)
+	mod.OpenRemoteFileExternalEditor("ssh-gpu-01", "/home/deploy/deploy.sh", "code --wait")
+	mod.dual.QueueOpen = true
+	mod.transferRev.Bump()
+	tt.Frame()
+
+	// 1. Unrelated global BumpUI must NOT rebuild any nodes in dual-pane + transfer queue.
+	beforeGlobal := tt.Stats()
+	uikit.BumpUI()
+	tt.Frame()
+	if delta := tt.Stats().Made - beforeGlobal.Made; delta != 0 {
+		t.Fatalf("SFTP unrelated BumpUI rebuilt %d nodes, want 0", delta)
+	}
+
+	// 2. Live transfer progress & speed updates via transferRev must NOT rebuild any nodes (or ScrollView).
+	beforeProg := tt.Stats()
+	mod.dual.DemoTransfers[0].DoneBytes = 6800
+	mod.dual.DemoTransfers[0].SpeedBPS = 1024 * 1280
+	mod.transferRev.Bump()
+	tt.Frame()
+	if delta := tt.Stats().Made - beforeProg.Made; delta != 0 {
+		t.Fatalf("SFTP live transfer progress rebuilt %d nodes, want 0", delta)
+	}
+
+	// 3. External edit sync counter bump via transferRev must NOT rebuild any nodes.
+	beforeExt := tt.Stats()
+	mod.dual.ExtEditSessions[0].SyncCount++
+	mod.transferRev.Bump()
+	tt.Frame()
+	if delta := tt.Stats().Made - beforeExt.Made; delta != 0 {
+		t.Fatalf("SFTP ext-edit sync count bump rebuilt %d nodes, want 0", delta)
+	}
+
+	// 4. Open modal, then verify unrelated global BumpUI does NOT rebuild modal or main view.
+	mod.openDualModal(&mod.dual.Right, "chmod", []string{"/home/deploy/deploy.sh"}, "755")
+	tt.Frame()
+	beforeModalGlobal := tt.Stats()
+	uikit.BumpUI()
+	tt.Frame()
+	if delta := tt.Stats().Made - beforeModalGlobal.Made; delta != 0 {
+		t.Fatalf("SFTP modal unrelated BumpUI rebuilt %d nodes, want 0", delta)
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked signal reads: %v", u)
+	}
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("owned writes: %v", ow)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("static effects: %v", se)
 	}
 }

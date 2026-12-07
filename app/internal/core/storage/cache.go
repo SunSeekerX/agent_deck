@@ -52,16 +52,10 @@ type HotCache struct {
 	byteMisses atomic.Int64
 }
 
-// NewHotCache 创建进程内双引擎热缓存；byteBudgetMB 为 FastCache 字节预算（默认 64MB）
+// NewHotCache 创建进程内双引擎热缓存；byteBudgetMB 为 FastCache 字节预算（传 <=0 时跳过堆外字节缓存，仅启用 Otter v2 对象缓存）
 func NewHotCache(maxObjects int, byteBudgetMB int) (*HotCache, error) {
 	if maxObjects <= 0 {
 		maxObjects = 4096
-	}
-	if byteBudgetMB < 16 {
-		byteBudgetMB = 32
-	}
-	if byteBudgetMB > 1024 {
-		byteBudgetMB = 1024
 	}
 	oc, err := otter.New(&otter.Options[string, any]{
 		MaximumSize: maxObjects,
@@ -69,7 +63,16 @@ func NewHotCache(maxObjects int, byteBudgetMB int) (*HotCache, error) {
 	if err != nil {
 		return nil, err
 	}
-	fc := fastcache.New(byteBudgetMB * 1024 * 1024)
+	var fc *fastcache.Cache
+	if byteBudgetMB > 0 {
+		if byteBudgetMB < 16 {
+			byteBudgetMB = 32
+		}
+		if byteBudgetMB > 1024 {
+			byteBudgetMB = 1024
+		}
+		fc = fastcache.New(byteBudgetMB * 1024 * 1024)
+	}
 	return &HotCache{
 		objCache:  oc,
 		byteCache: fc,

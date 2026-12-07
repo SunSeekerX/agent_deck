@@ -2,11 +2,13 @@ package ui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"agent_deck/internal/core/config"
@@ -25,7 +27,30 @@ const (
 	maxSessionDetailLoadCount = 64
 	// maxSessionDetailFileBytes 限制单次惰性读取的单个会话源文件大小上限（20MB），避免超大历史文件阻塞。
 	maxSessionDetailFileBytes = 20 * 1024 * 1024
+	// usagePointsKVNamespace 持久化缓存已提取的轻量会话用量时间点，避免重复打开账本重解析 64 份完整详情。
+	usagePointsKVNamespace = "cusage"
+	// maxInMemoryUsageCacheEntries 限制内存中缓存的会话用量点条目数上限。
+	maxInMemoryUsageCacheEntries = 256
 )
+
+type costLedgerFastKey struct {
+	hasSessVer    bool
+	sessVer       uint64
+	hasGwRev      bool
+	gwRev         uint64
+	budgetDaily   float64
+	budgetMonthly float64
+	timeZone      string
+	customLen     int
+	pricingVer    uint64
+	dayYMD        int
+}
+
+type usagePointCacheKey struct {
+	key         string
+	sourceMtime int64
+	sourceSize  int64
+}
 
 // costLedgerUIState 承载 AI 效能账本、缓存收益、5h/7d 配额雷达、贡献日历与可编辑单价表的视图状态。
 type costLedgerUIState struct {
@@ -35,11 +60,17 @@ type costLedgerUIState struct {
 	Loading         bool
 	LastComputedAt  time.Time
 	LastFingerprint string
+	lastFastKey     costLedgerFastKey
+	hasFastKey      bool
 	PricingVersion  uint64
 	ComputeRunner   uistore.LatestRunner
 	SourceTab       int
 	LoadError       string
 	PricingRunner   uistore.LatestRunner
+
+	// 紧凑会话用量时间点内存缓存（按 key + mtime + size 索引）
+	usageCacheMu sync.Mutex
+	usageCache   map[usagePointCacheKey][]costledger.SessionUsagePoint
 
 	// 用户自定义模型单价覆盖状态（<dataDir>/config/model_pricing.json）
 	CustomPricesLoaded bool
@@ -61,6 +92,7 @@ type costLedgerUIState struct {
 	DailyBudgetDraft   string
 	MonthlyBudgetDraft string
 	BudgetDraftSynced  bool
+	BudgetSyncSeq      uint64
 	BudgetErr          string
 
 	// 三维消耗排行子页签：0=按 Agent, 1=按模型, 2=按项目
@@ -96,6 +128,7 @@ func (m *Module) syncBudgetDraftsFromConfig() {
 	st.DailyBudgetDraft = formatBudgetDraft(cfg.BudgetDailyUSD)
 	st.MonthlyBudgetDraft = formatBudgetDraft(cfg.BudgetMonthlyUSD)
 	st.BudgetDraftSynced = true
+	st.BudgetSyncSeq++
 	st.BudgetErr = ""
 }
 
@@ -173,32 +206,77 @@ func (m *Module) runtimeGatewayLogsAndStats() ([]model.GatewayLogRow, model.Gate
 	return nil, model.GatewayStatsSummary{}
 }
 
-// costLedgerFingerprint 以 O(1) 轻量摘要判定账本是否需要触发异步重算，避免每帧扫描全量会话。
+func (m *Module) buildFastLedgerKey(st *costLedgerUIState, cfg appcfg.Config) costLedgerFastKey {
+	y, mo, d := time.Now().In(cfg.EffectiveLocation()).Date()
+	fk := costLedgerFastKey{
+		budgetDaily:   cfg.BudgetDailyUSD,
+		budgetMonthly: cfg.BudgetMonthlyUSD,
+		timeZone:      cfg.NormalizedTimeZone(),
+		customLen:     len(st.CustomPrices),
+		pricingVer:    st.PricingVersion,
+		dayYMD:        y*10000 + int(mo)*100 + d,
+	}
+	if svc, ok := host.UseService[host.SessionRuntimePort](m.host); ok && svc != nil {
+		if vp, ok := svc.(host.SessionVersionProvider); ok {
+			fk.hasSessVer = true
+			fk.sessVer = vp.SessionsVersion()
+		}
+	} else {
+		fk.hasSessVer = true
+	}
+	if svc, ok := host.UseService[host.GatewayRuntimePort](m.host); ok && svc != nil {
+		if rp, ok := svc.(host.GatewayRevisionProvider); ok {
+			fk.hasGwRev = true
+			fk.gwRev = rp.GatewayStatsRevision()
+		}
+	} else {
+		fk.hasGwRev = true
+	}
+	return fk
+}
+
+// costLedgerFingerprint 以 O(1) 轻量摘要判定账本是否需要触发异步重算：
+// 优先消费 SessionVersionProvider / GatewayRevisionProvider 零拷贝版本号，避免每帧深拷贝全量会话与网关流水。
 func (m *Module) costLedgerFingerprint(st *costLedgerUIState) string {
-	allSessions := m.runtimeSessions()
-	sessN := len(allSessions)
-	var firstSessKey, lastSessKey string
-	var firstSessAt, lastSessAt int64
-	if sessN > 0 {
-		firstSessKey = allSessions[0].Key
-		firstSessAt = allSessions[0].LastActiveAt
-		lastSessKey = allSessions[sessN-1].Key
-		lastSessAt = allSessions[sessN-1].LastActiveAt
-	}
-	gwLogs, gwStats := m.runtimeGatewayLogsAndStats()
-	gwN := len(gwLogs)
-	var firstGwID, firstGwAt int64
-	if gwN > 0 {
-		firstGwID = gwLogs[0].ID
-		firstGwAt = gwLogs[0].Timestamp
-	}
 	cfg := m.config()
+	fk := m.buildFastLedgerKey(st, cfg)
+
+	var sessPart string
+	if fk.hasSessVer {
+		sessPart = "v" + strconv.FormatUint(fk.sessVer, 10)
+	} else {
+		allSessions := m.runtimeSessions()
+		sessN := len(allSessions)
+		var firstSessKey, lastSessKey string
+		var firstSessAt, lastSessAt int64
+		if sessN > 0 {
+			firstSessKey = allSessions[0].Key
+			firstSessAt = allSessions[0].LastActiveAt
+			lastSessKey = allSessions[sessN-1].Key
+			lastSessAt = allSessions[sessN-1].LastActiveAt
+		}
+		sessPart = fmt.Sprintf("%d|%s|%d|%s|%d", sessN, firstSessKey, firstSessAt, lastSessKey, lastSessAt)
+	}
+
+	var gwPart string
+	if fk.hasGwRev {
+		gwPart = "v" + strconv.FormatUint(fk.gwRev, 10)
+	} else {
+		gwLogs, gwStats := m.runtimeGatewayLogsAndStats()
+		gwN := len(gwLogs)
+		var firstGwID, firstGwAt int64
+		if gwN > 0 {
+			firstGwID = gwLogs[0].ID
+			firstGwAt = gwLogs[0].Timestamp
+		}
+		gwPart = fmt.Sprintf("%d|%d|%d|%d", gwN, firstGwID, firstGwAt, gwStats.TotalRequests)
+	}
+
 	return fmt.Sprintf(
-		"%d|%s|%d|%s|%d|%d|%d|%d|%d|%.4f|%.4f|%s|%d|%d",
-		sessN, firstSessKey, firstSessAt, lastSessKey, lastSessAt,
-		gwN, firstGwID, firstGwAt, gwStats.TotalRequests,
+		"%s||%s||%.4f|%.4f|%s|%d|%d|%d",
+		sessPart, gwPart,
 		cfg.BudgetDailyUSD, cfg.BudgetMonthlyUSD,
-		cfg.NormalizedTimeZone(), len(st.CustomPrices), st.PricingVersion,
+		cfg.NormalizedTimeZone(), len(st.CustomPrices), st.PricingVersion, fk.dayYMD,
 	)
 }
 
@@ -256,11 +334,19 @@ type costComputeResult struct {
 	customPrices map[string]costledger.ModelPrice
 }
 
-// ensureCostLedgerFresh 按需触发账本重算：缓存有效时 O(1) 直接返回，失效时通过 LatestRunner 在后台协程计算并安全回写。
+// ensureCostLedgerFresh 按需触发账本重算：缓存有效时 O(1) 零分配直接返回，失效时通过 LatestRunner 在后台协程计算并安全回写。
 func (m *Module) ensureCostLedgerFresh(force bool) {
 	st := m.ensureState()
-	fp := m.costLedgerFingerprint(st)
 	cfg := m.config()
+	fastKey := m.buildFastLedgerKey(st, cfg)
+
+	// 版本提供者就绪且指纹未被外部事件清空时，零拷贝零分配 O(1) 命中热路径
+	if !m.isDemo() && !force && st.HasSummary && st.LastFingerprint != "" &&
+		st.hasFastKey && fastKey.hasSessVer && fastKey.hasGwRev && st.lastFastKey == fastKey {
+		return
+	}
+
+	fp := m.costLedgerFingerprint(st)
 
 	if m.isDemo() {
 		if !force && st.HasSummary && st.LastFingerprint == fp {
@@ -284,11 +370,15 @@ func (m *Module) ensureCostLedgerFresh(force bool) {
 		st.CustomPricesLoaded = true
 		st.Loading = false
 		st.LastFingerprint = fp
+		st.lastFastKey = fastKey
+		st.hasFastKey = true
 		st.LastComputedAt = time.Now()
 		return
 	}
 
-	if !force && st.HasSummary && st.LastFingerprint == fp && time.Since(st.LastComputedAt) < 20*time.Second {
+	if !force && st.HasSummary && st.LastFingerprint == fp {
+		st.lastFastKey = fastKey
+		st.hasFastKey = true
 		return
 	}
 	if st.Loading && !force {
@@ -305,9 +395,13 @@ func (m *Module) ensureCostLedgerFresh(force bool) {
 	customSnap := cloneCustomPricingMap(st.CustomPrices)
 	needLoadCustom := !st.CustomPricesLoaded
 	dataDir := m.dataDir()
-	var analytics *storage.AnalyticsDB
+	var (
+		analytics *storage.AnalyticsDB
+		kvStore   *storage.KVStore
+	)
 	if m.host != nil && m.host.Hub() != nil {
 		analytics = m.host.Hub().Analytics
+		kvStore = m.host.Hub().KV
 	}
 	dailyBudget := cfg.BudgetDailyUSD
 	monthlyBudget := cfg.BudgetMonthlyUSD
@@ -329,7 +423,7 @@ func (m *Module) ensureCostLedgerFresh(force bool) {
 			}
 
 			now := time.Now().In(loc)
-			usagePoints := collectSessionUsagePoints(ctx, sessReader, sessSnap)
+			usagePoints := collectSessionUsagePointsCached(ctx, sessReader, kvStore, st, sessSnap)
 			var aggBuckets []costledger.GatewayAggBucket
 			var windows []costledger.GatewayWindow
 			var receipts []model.GatewayLogRow
@@ -397,6 +491,8 @@ func (m *Module) ensureCostLedgerFresh(force bool) {
 			cur.Summary = res.summary
 			cur.HasSummary = true
 			cur.LastFingerprint = m.costLedgerFingerprint(cur)
+			cur.lastFastKey = m.buildFastLedgerKey(cur, m.config())
+			cur.hasFastKey = true
 			cur.LastComputedAt = time.Now()
 		},
 	)
@@ -433,11 +529,68 @@ func normalizeSessionUnixTime(candidates ...int64) time.Time {
 	return time.Time{}
 }
 
-// collectSessionUsagePoints 在后台协程中对跨天活跃或近 7 天长时会话惰性读取缓存的逐条消息用量时间轴，
-// 受会话数上限（64）与单文件体积上限（20MB）双重保护，绝不阻塞主线程。
+// collectSessionUsagePoints 在后台协程中并行读取最近会话的逐条消息用量时间轴（受 64 会话与 20MB 单文件上限保护）。
 func collectSessionUsagePoints(
 	ctx context.Context,
 	reader model.SessionReader,
+	sessions []model.SessionMeta,
+) map[string][]costledger.SessionUsagePoint {
+	return collectSessionUsagePointsCached(ctx, reader, nil, nil, sessions)
+}
+
+func usagePointKVKey(meta model.SessionMeta) string {
+	return fmt.Sprintf("%s@%d:%d:v1", meta.Key, meta.SourceMtime, meta.SourceSize)
+}
+
+func extractUsagePointsFromDetail(detail *model.SessionDetail) []costledger.SessionUsagePoint {
+	if detail == nil {
+		return nil
+	}
+	if len(detail.UsageRecords) > 0 {
+		pts := make([]costledger.SessionUsagePoint, 0, len(detail.UsageRecords))
+		for _, u := range detail.UsageRecords {
+			pts = append(pts, costledger.SessionUsagePoint{
+				ResponseID:       u.ResponseID,
+				Timestamp:        u.Timestamp,
+				Model:            u.Model,
+				InputTokens:      u.InputTokens,
+				OutputTokens:     u.OutputTokens,
+				CacheReadTokens:  u.CacheReadTokens,
+				CacheWriteTokens: u.CacheWriteTokens,
+				ReasoningTokens:  u.ReasoningTokens,
+			})
+		}
+		return pts
+	}
+	pts := make([]costledger.SessionUsagePoint, 0, len(detail.Messages))
+	for _, msg := range detail.Messages {
+		if msg.Meta == nil || msg.Timestamp <= 0 {
+			continue
+		}
+		mm := msg.Meta
+		if mm.InputTokens <= 0 && mm.OutputTokens <= 0 &&
+			mm.CacheReadTokens <= 0 && mm.CacheWriteTokens <= 0 &&
+			mm.ReasoningTokens <= 0 {
+			continue
+		}
+		pts = append(pts, costledger.SessionUsagePoint{
+			Timestamp:        msg.Timestamp,
+			Model:            strings.TrimSpace(mm.Model),
+			InputTokens:      mm.InputTokens,
+			OutputTokens:     mm.OutputTokens,
+			CacheReadTokens:  mm.CacheReadTokens,
+			CacheWriteTokens: mm.CacheWriteTokens,
+			ReasoningTokens:  mm.ReasoningTokens,
+		})
+	}
+	return pts
+}
+
+func collectSessionUsagePointsCached(
+	ctx context.Context,
+	reader model.SessionReader,
+	kv *storage.KVStore,
+	st *costLedgerUIState,
 	sessions []model.SessionMeta,
 ) map[string][]costledger.SessionUsagePoint {
 	if reader == nil || len(sessions) == 0 || ctx.Err() != nil {
@@ -470,46 +623,129 @@ func collectSessionUsagePoints(
 	}
 
 	out := make(map[string][]costledger.SessionUsagePoint, len(candidates))
-	for _, c := range candidates {
-		if ctx.Err() != nil {
-			break
-		}
-		detail, err := reader.LoadDetail(c.meta)
-		if err != nil || detail == nil {
-			continue
-		}
-		pts := make([]costledger.SessionUsagePoint, 0, len(detail.Messages))
-		if len(detail.UsageRecords) > 0 {
-			for _, u := range detail.UsageRecords {
-				pts = append(pts, costledger.SessionUsagePoint{ResponseID: u.ResponseID, Timestamp: u.Timestamp, Model: u.Model, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, CacheReadTokens: u.CacheReadTokens, CacheWriteTokens: u.CacheWriteTokens, ReasoningTokens: u.ReasoningTokens})
+	var misses []candidate
+
+	if st != nil {
+		st.usageCacheMu.Lock()
+		for _, c := range candidates {
+			if c.meta.SourceMtime > 0 || c.meta.SourceSize > 0 {
+				ck := usagePointCacheKey{
+					key:         c.meta.Key,
+					sourceMtime: c.meta.SourceMtime,
+					sourceSize:  c.meta.SourceSize,
+				}
+				if cached, ok := st.usageCache[ck]; ok {
+					if len(cached) > 0 {
+						out[c.meta.Key] = cached
+					}
+					continue
+				}
 			}
-			out[c.meta.Key] = pts
-			continue
+			misses = append(misses, c)
 		}
-		for _, msg := range detail.Messages {
-			if msg.Meta == nil || msg.Timestamp <= 0 {
-				continue
-			}
-			mm := msg.Meta
-			if mm.InputTokens <= 0 && mm.OutputTokens <= 0 &&
-				mm.CacheReadTokens <= 0 && mm.CacheWriteTokens <= 0 &&
-				mm.ReasoningTokens <= 0 {
-				continue
-			}
-			pts = append(pts, costledger.SessionUsagePoint{
-				Timestamp:        msg.Timestamp,
-				Model:            strings.TrimSpace(mm.Model),
-				InputTokens:      mm.InputTokens,
-				OutputTokens:     mm.OutputTokens,
-				CacheReadTokens:  mm.CacheReadTokens,
-				CacheWriteTokens: mm.CacheWriteTokens,
-				ReasoningTokens:  mm.ReasoningTokens,
-			})
+		st.usageCacheMu.Unlock()
+	} else {
+		misses = candidates
+	}
+
+	if len(misses) > 0 {
+		type missRes struct {
+			meta      model.SessionMeta
+			pts       []costledger.SessionUsagePoint
+			ok        bool
+			cacheable bool
 		}
-		if len(pts) > 0 {
-			out[c.meta.Key] = pts
+		results := make([]missRes, len(misses))
+		workers := 8
+		if len(misses) < workers {
+			workers = len(misses)
+		}
+		jobs := make(chan int, len(misses))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					meta := misses[idx].meta
+					cacheable := meta.SourceMtime > 0 || meta.SourceSize > 0
+					if cacheable && kv != nil {
+						if raw, found, err := kv.GetCompressed(usagePointsKVNamespace, usagePointKVKey(meta)); err == nil && found {
+							var decoded []costledger.SessionUsagePoint
+							if json.Unmarshal(raw, &decoded) == nil {
+								results[idx] = missRes{meta: meta, pts: decoded, ok: true, cacheable: true}
+								continue
+							}
+						}
+					}
+					detail, err := reader.LoadDetail(meta)
+					if err != nil || detail == nil {
+						continue
+					}
+					pts := extractUsagePointsFromDetail(detail)
+					if cacheable && kv != nil {
+						if raw, merr := json.Marshal(pts); merr == nil {
+							_ = kv.PutCompressed(usagePointsKVNamespace, usagePointKVKey(meta), raw)
+						}
+					}
+					results[idx] = missRes{meta: meta, pts: pts, ok: true, cacheable: cacheable}
+				}
+			}()
+		}
+		for i := range misses {
+			jobs <- i
+		}
+		close(jobs)
+		wg.Wait()
+
+		if st != nil {
+			st.usageCacheMu.Lock()
+			if st.usageCache == nil {
+				st.usageCache = make(map[usagePointCacheKey][]costledger.SessionUsagePoint, len(results))
+			}
+			for _, res := range results {
+				if !res.ok {
+					continue
+				}
+				if len(res.pts) > 0 {
+					out[res.meta.Key] = res.pts
+				}
+				if res.cacheable {
+					ck := usagePointCacheKey{
+						key:         res.meta.Key,
+						sourceMtime: res.meta.SourceMtime,
+						sourceSize:  res.meta.SourceSize,
+					}
+					// Clear older version entries for the same session key.
+					for existingKey := range st.usageCache {
+						if existingKey.key == res.meta.Key && existingKey != ck {
+							delete(st.usageCache, existingKey)
+						}
+					}
+					if len(st.usageCache) >= maxInMemoryUsageCacheEntries {
+						for k := range st.usageCache {
+							delete(st.usageCache, k)
+							if len(st.usageCache) < maxInMemoryUsageCacheEntries {
+								break
+							}
+						}
+					}
+					st.usageCache[ck] = res.pts
+				}
+			}
+			st.usageCacheMu.Unlock()
+		} else {
+			for _, res := range results {
+				if res.ok && len(res.pts) > 0 {
+					out[res.meta.Key] = res.pts
+				}
+			}
 		}
 	}
+
 	if len(out) == 0 {
 		return nil
 	}
@@ -596,6 +832,7 @@ func (m *Module) applyCostBudgetDrafts() {
 	monthly, okM := parseBudget(st.MonthlyBudgetDraft)
 	if !okD || !okM {
 		st.BudgetErr = i18n.T("t_cost_budget_err_invalid")
+		m.summaryRev.Bump()
 		return
 	}
 	st.BudgetErr = ""
@@ -608,6 +845,8 @@ func (m *Module) applyCostBudgetDrafts() {
 	st.DailyBudgetDraft = formatBudgetDraft(daily)
 	st.MonthlyBudgetDraft = formatBudgetDraft(monthly)
 	st.BudgetDraftSynced = true
+	st.BudgetSyncSeq++
+	m.summaryRev.Bump()
 
 	if m.host != nil {
 		if !m.isDemo() {
@@ -649,6 +888,7 @@ func (m *Module) startEditModelPrice(mp costledger.ModelPrice) {
 	st.EditCacheWriteStr = formatPriceInput(mp.CacheWritePerM)
 	st.EditReasonStr = formatPriceInput(mp.ReasoningPerM)
 	st.PricingErr = ""
+	m.pricingRev.Bump()
 }
 
 func (m *Module) startAddCustomModelPrice() {
@@ -662,6 +902,7 @@ func (m *Module) startAddCustomModelPrice() {
 	st.EditCacheWriteStr = "0"
 	st.EditReasonStr = "4.0"
 	st.PricingErr = ""
+	m.pricingRev.Bump()
 }
 
 func (m *Module) cancelEditModelPrice() {
@@ -669,6 +910,7 @@ func (m *Module) cancelEditModelPrice() {
 	st.EditingModel = ""
 	st.AddingCustomModel = false
 	st.PricingErr = ""
+	m.pricingRev.Bump()
 }
 
 func parseNonNegPriceField(raw string) (float64, bool) {
@@ -688,6 +930,7 @@ func (m *Module) commitModelPriceEdit(modelID string, isNew bool) {
 	id := costledger.NormalizeModelID(modelID)
 	if id == "" {
 		st.PricingErr = i18n.T("t_cost_pricing_err_model_empty")
+		m.pricingRev.Bump()
 		return
 	}
 	inP, ok1 := parseNonNegPriceField(st.EditInputStr)
@@ -697,6 +940,7 @@ func (m *Module) commitModelPriceEdit(modelID string, isNew bool) {
 	rsP, ok5 := parseNonNegPriceField(st.EditReasonStr)
 	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
 		st.PricingErr = i18n.T("t_cost_pricing_err_invalid_num")
+		m.pricingRev.Bump()
 		return
 	}
 	st.PricingErr = ""
@@ -749,12 +993,15 @@ func (m *Module) persistCustomPricingMap(next map[string]costledger.ModelPrice, 
 		st.AddingCustomModel = false
 		st.PricingErr = ""
 		m.ensureCostLedgerFresh(true)
+		m.pricingRev.Bump()
+		m.summaryRev.Bump()
 		m.toast(okTitle, okDesc, "success")
 		return
 	}
 
 	snapshot := cloneCustomPricingMap(next)
 	st.PricingSaving = true
+	m.pricingRev.Bump()
 	uistore.RunLatest(
 		&st.PricingRunner,
 		context.Background(),

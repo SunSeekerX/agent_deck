@@ -414,20 +414,24 @@ func TestAntigravityCLIOAuthTokenDetection(t *testing.T) {
 	wslEnvCacheMu.Lock()
 	wslEnvCache[env.ID+"|"+filepath.Clean(env.HomeDir)] = cachedWSLEnv{vars: map[string]string{}, fetchedAt: time.Now()}
 	wslEnvCacheMu.Unlock()
-	oa := DetectOAuthAccount(env, "antigravity")
+	oa := DetectOAuthAccount(env, "antigravity_cli")
 	if oa == nil || !oa.Active {
 		t.Fatalf("expected active Antigravity CLI OAuth account, got %+v", oa)
 	}
 	if oa.Account != "agy.user@gmail.com" || !oa.HasRefreshToken || oa.Expired || oa.Plan != "Consumer" {
-		t.Fatalf("unexpected Antigravity OAuth fields: %+v", oa)
+		t.Fatalf("unexpected Antigravity CLI OAuth fields: %+v", oa)
+	}
+	// Antigravity IDE (state.vscdb) must NOT misread CLI's antigravity-oauth-token
+	if ideOA := DetectOAuthAccount(env, "antigravity"); ideOA != nil {
+		t.Fatalf("antigravity IDE must not pick up agy CLI oauth token, got %+v", ideOA)
 	}
 
-	agySpec, ok := FindSpec("antigravity")
+	agySpec, ok := FindSpec("antigravity_cli")
 	if !ok {
-		t.Fatal("antigravity spec not found")
+		t.Fatal("antigravity_cli spec not found")
 	}
 	ag := DiscoveredAgent{
-		Key:       env.ID + ":antigravity",
+		Key:       env.ID + ":antigravity_cli",
 		Spec:      agySpec,
 		Env:       env,
 		Installed: true,
@@ -435,7 +439,7 @@ func TestAntigravityCLIOAuthTokenDetection(t *testing.T) {
 	}
 	auth := DetectEndpointAuth(ag)
 	if auth.Kind != AuthKindOfficialOAuth || auth.MethodCode != "google_oauth" || auth.CredentialSource != "antigravity-oauth-token" || auth.AccountLabel != "agy.user@gmail.com" {
-		t.Fatalf("unexpected Antigravity EndpointAuthInfo: %+v", auth)
+		t.Fatalf("unexpected Antigravity CLI EndpointAuthInfo: %+v", auth)
 	}
 }
 
@@ -776,25 +780,34 @@ requires_openai_auth = false
 		t.Fatalf("claude cloud flags not cleaned or unrelated key lost:\n%s", string(rawClaude))
 	}
 
-	// #4: Antigravity WSL 更新命令必须使用 /cli/install.sh
-	agySpec, _ := FindSpec("antigravity")
+	// #4: Antigravity CLI（antigravity_cli）在 WSL 与 Windows 下的更新命令均须使用官方内置 agy update；Antigravity IDE 则走官方下载页
+	agyCLISpec, _ := FindSpec("antigravity_cli")
 	wslEnv := envscan.Environment{ID: "wsl:ubuntu:ssx", Kind: envscan.KindWSL, Distro: "Ubuntu", HomeDir: filepath.Join(tmp, "wsl_home")}
-	agyOpts := BuildAgentUpdateOptions(DiscoveredAgent{Key: "wsl:ubuntu:ssx:antigravity", Spec: agySpec, Env: wslEnv, HasCLI: true}, "native")
-	if len(agyOpts) == 0 || !strings.Contains(agyOpts[0].Command, "https://antigravity.google/cli/install.sh") {
-		t.Fatalf("expected antigravity WSL update command to use /cli/install.sh, got %+v", agyOpts)
+	agyOpts := BuildAgentUpdateOptions(DiscoveredAgent{Key: "wsl:ubuntu:ssx:antigravity_cli", Spec: agyCLISpec, Env: wslEnv, HasCLI: true}, "native")
+	if len(agyOpts) == 0 || agyOpts[0].Command != "agy update" {
+		t.Fatalf("expected antigravity_cli WSL update command to use 'agy update', got %+v", agyOpts)
+	}
+	agyWinOpts := BuildAgentUpdateOptions(DiscoveredAgent{Key: "windows:antigravity_cli", Spec: agyCLISpec, Env: env, HasCLI: true}, "native")
+	if len(agyWinOpts) == 0 || agyWinOpts[0].Command != "agy update" {
+		t.Fatalf("expected antigravity_cli Windows update command to use 'agy update', got %+v", agyWinOpts)
+	}
+	agyIDESpec, _ := FindSpec("antigravity")
+	agyIDEOpts := BuildAgentUpdateOptions(DiscoveredAgent{Key: "windows:antigravity", Spec: agyIDESpec, Env: env, HasDesktopApp: true}, "desktop")
+	if len(agyIDEOpts) == 0 || agyIDEOpts[0].DownloadURL != "https://antigravity.google" {
+		t.Fatalf("expected antigravity IDE update option to use official download URL, got %+v", agyIDEOpts)
 	}
 
-	// #11: 混合形态（HasCLI=true 且 HasDesktopApp=true）CLI 探测失败时，严禁用桌面 AppVersion 3.3.0 与 CLI 最新版 2.0.0 混比
+	// #11: CLI Agent（kiro_cli）CLI 探测失败时，严禁用残留的桌面 AppVersion 3.3.0 与 CLI 最新版 2.0.0 混比
 	ClearLatestVersionCache()
 	defer ClearLatestVersionCache()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"version":"2.0.0"}`))
 	}))
 	defer srv.Close()
-	kiroSpec, _ := FindSpec("kiro")
-	hybridKiro := DiscoveredAgent{
-		Key:           "windows:kiro",
-		Spec:          kiroSpec,
+	kiroCLISpec, _ := FindSpec("kiro_cli")
+	brokenKiroCLI := DiscoveredAgent{
+		Key:           "windows:kiro_cli",
+		Spec:          kiroCLISpec,
 		Env:           env,
 		Installed:     true,
 		HasCLI:        true,
@@ -802,15 +815,15 @@ requires_openai_auth = false
 		HasDesktopApp: true,
 		AppVersion:    "3.3.0",
 	}
-	verRes := CheckAgentVersions(context.Background(), []DiscoveredAgent{hybridKiro}, VersionCheckOptions{
+	verRes := CheckAgentVersions(context.Background(), []DiscoveredAgent{brokenKiroCLI}, VersionCheckOptions{
 		ForceRemote: true,
 		HTTPClient:  srv.Client(),
 		TestEndpoints: map[string]string{
 			"kiro_cli": srv.URL,
 		},
 	})
-	if kv := verRes["windows:kiro"]; kv.InstalledVersion != "" || kv.Error == "" {
-		t.Fatalf("hybrid kiro CLI failure must NOT fall back to desktop AppVersion 3.3.0: got %+v", kv)
+	if kv := verRes["windows:kiro_cli"]; kv.InstalledVersion != "" || kv.Error == "" {
+		t.Fatalf("kiro_cli probe failure must NOT fall back to desktop AppVersion 3.3.0: got %+v", kv)
 	}
 
 	// #12: WSL shell 启动脚本中的环境变量导出（含 Ubuntu .bashrc 非交互早退段之后的 export）必须被正确探测

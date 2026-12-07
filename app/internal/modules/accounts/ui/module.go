@@ -40,8 +40,21 @@ type Module struct {
 	switchGuard accountSwitchGuardModalState
 	vaultCrypto vaultCryptoModalState
 
+	// 按子域拆分的细粒度响应式版本号
+	listRev  uikit.Rev
+	modalRev uikit.Rev
+
 	unsubAgents func()
 	unsubConfig func()
+}
+
+func (m *Module) bumpList() {
+	m.listRev.Bump()
+	uikit.BumpChrome()
+}
+
+func (m *Module) bumpModal() {
+	m.modalRev.Bump()
 }
 
 var (
@@ -100,11 +113,13 @@ func (m *Module) Init(h host.HostContext) error {
 				m.hasAgentOverride = false
 				m.agentOverride = nil
 			}
+			m.bumpList()
 		})
 		m.unsubConfig = uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
 			if m.host != nil {
 				m.privacyMask = m.host.Config().PrivacyMask
 			}
+			m.bumpList()
 		})
 	}
 	return nil
@@ -127,6 +142,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 				return false
 			}
 			m.noteModal.Open = false
+			m.bumpModal()
 			return true
 		},
 		Render: m.renderAccountNoteModal,
@@ -143,6 +159,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 				return false
 			}
 			m.switchGuard.Open = false
+			m.bumpModal()
 			return true
 		},
 		Render: m.renderAccountSwitchGuardModal,
@@ -159,6 +176,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 				return false
 			}
 			m.vaultCrypto.Open = false
+			m.bumpModal()
 			return true
 		},
 		Render: m.renderVaultCryptoModal,
@@ -210,6 +228,7 @@ func (m *Module) OnNavigate(payload any) {
 			m.agentFilter = id
 		}
 	}
+	m.bumpList()
 }
 
 // Commands 向全局命令面板贡献多账号管理快捷命令
@@ -224,7 +243,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "oauth account switch vault login claude codex gemini kiro",
 			Icon:     uikit.IconUser,
 			Priority: 62,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleAccounts, nil)
 				}
@@ -238,7 +257,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "privacy mask hide email account",
 			Icon:     uikit.IconShield,
 			Priority: 58,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.TogglePrivacyMask()
 			},
 		},
@@ -250,7 +269,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "oauth save snapshot capture vault backup",
 			Icon:     uikit.IconPlus,
 			Priority: 56,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleAccounts, nil)
 				}
@@ -265,7 +284,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "vault export encrypted aes backup",
 			Icon:     uikit.IconDownload,
 			Priority: 54,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleAccounts, nil)
 				}
@@ -280,7 +299,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "vault import encrypted aes restore",
 			Icon:     uikit.IconUpload,
 			Priority: 52,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleAccounts, nil)
 				}
@@ -321,11 +340,16 @@ func (m *Module) updateUI(fn func()) {
 	if fn == nil {
 		return
 	}
+	wrapped := func() {
+		fn()
+		m.bumpList()
+		m.bumpModal()
+	}
 	if m.host != nil {
-		m.host.UpdateUI(fn)
+		m.host.UpdateUI(wrapped)
 		return
 	}
-	fn()
+	wrapped()
 }
 
 func (m *Module) toast(title, desc, kind string) {
@@ -353,12 +377,13 @@ func (m *Module) isCJK() bool {
 	return i18n.IsCJK(i18n.Active())
 }
 
-func (m *Module) coreModalWidth(c *ui.Context, cjkW, nonCJKDelta float32) float32 {
+func (m *Module) coreModalWidth(cjkW, nonCJKDelta float32) float32 {
+	c := ui.Current()
 	w := cjkW
 	if !m.isCJK() {
 		w += nonCJKDelta
 	}
-	winW, _ := c.Size()
+	winW := c.Size().Peek().Width
 	if winW > 0 && winW-32 < w {
 		w = max(float32(300), winW-32)
 	}

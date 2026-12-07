@@ -305,6 +305,10 @@ func TestRealGitRepoAndWorktreeLifecycle(t *testing.T) {
 	if !strings.Contains(oldTxt, "line 1") || !strings.Contains(newTxt, "line 2") || !strings.Contains(unified, "+line 2") {
 		t.Fatalf("unexpected FileDiff result: old=%q new=%q unified=%q", oldTxt, newTxt, unified)
 	}
+	vOld, vNew, vErr := FileDiffForViewer(ctx, repoDir, "README.md", false)
+	if vErr != nil || vOld != oldTxt || vNew != newTxt {
+		t.Fatalf("FileDiffForViewer mismatch: err=%v old=%q new=%q", vErr, vOld, vNew)
+	}
 	if err := StageFiles(ctx, repoDir, "README.md"); err != nil {
 		t.Fatalf("StageFiles failed: %v", err)
 	}
@@ -371,5 +375,141 @@ func TestRealGitRepoAndWorktreeLifecycle(t *testing.T) {
 	wtsAfter, err := ListWorktrees(ctx, repoDir)
 	if err != nil || len(wtsAfter) != 1 {
 		t.Fatalf("expected 1 worktree after removal, got %d err=%v", len(wtsAfter), err)
+	}
+}
+
+func TestParsePorcelainV2StatusAndWSLBatchParsers(t *testing.T) {
+	rawV2 := strings.Join([]string{
+		"# branch.oid 1234567890abcdef1234567890abcdef12345678",
+		"# branch.head feat/gitops",
+		"# branch.upstream origin/feat/gitops",
+		"# branch.ab +2 -1",
+		"1 MM N... 100644 100644 100644 aaaaaaa bbbbbbb app/main.go",
+		"1 A. N... 000000 100644 100644 0000000 ccccccc app/new file.go",
+		"2 R. N... 100644 100644 100644 ddddddd eeeeeee R100 new/path.go\told/path.go",
+		"1 .D N... 100644 100644 000000 fffffff fffffff removed.txt",
+		"? scratch/notes.md",
+		"! ignored.log",
+	}, "\n")
+
+	branch, upstream, headSHA, ahead, behind, changes := ParsePorcelainV2Status(rawV2)
+	if branch != "feat/gitops" || upstream != "origin/feat/gitops" || headSHA != "1234567" || ahead != 2 || behind != 1 {
+		t.Fatalf("unexpected v2 header: branch=%q upstream=%q sha=%q ahead=%d behind=%d", branch, upstream, headSHA, ahead, behind)
+	}
+	if len(changes) != 6 {
+		t.Fatalf("expected 6 changes, got %d: %+v", len(changes), changes)
+	}
+	if changes[0].RelPath != "app/main.go" || !changes[0].Staged || changes[0].Code != "M" {
+		t.Fatalf("unexpected staged MM: %+v", changes[0])
+	}
+	if changes[1].RelPath != "app/main.go" || changes[1].Staged || changes[1].Code != "M" {
+		t.Fatalf("unexpected unstaged MM: %+v", changes[1])
+	}
+	if changes[2].RelPath != "app/new file.go" || !changes[2].Staged || changes[2].Code != "A" {
+		t.Fatalf("unexpected added path with space: %+v", changes[2])
+	}
+	if changes[3].Code != "R" || changes[3].OrigPath != "old/path.go" || changes[3].RelPath != "new/path.go" {
+		t.Fatalf("unexpected v2 rename: %+v", changes[3])
+	}
+	if changes[4].Code != "D" || changes[4].Staged || changes[4].RelPath != "removed.txt" {
+		t.Fatalf("unexpected unstaged delete: %+v", changes[4])
+	}
+	if changes[5].Code != "U" || changes[5].Staged || changes[5].RelPath != "scratch/notes.md" {
+		t.Fatalf("unexpected untracked: %+v", changes[5])
+	}
+
+	batchRaw := strings.Join([]string{
+		"__AD_TOP__",
+		"/home/ssx/repo",
+		"__AD_STATUS__",
+		rawV2,
+		"__AD_UNSTAGED__",
+		"5\t2\tapp/main.go",
+		"__AD_STAGED__",
+		"10\t0\tapp/new file.go",
+	}, "\n")
+	top, statusRaw, unstagedRaw, stagedRaw := parseWSLBatchRepoStatus(batchRaw)
+	if top != "/home/ssx/repo" || !strings.Contains(statusRaw, "# branch.head feat/gitops") || !strings.Contains(unstagedRaw, "app/main.go") || !strings.Contains(stagedRaw, "app/new file.go") {
+		t.Fatalf("unexpected batch repo status split: top=%q", top)
+	}
+
+	wtBatch := strings.Join([]string{
+		"__AD_WT_START__\t/home/ssx/repo",
+		"__AD_WT_STATUS__",
+		"# branch.head main",
+		"__AD_WT_END__",
+		"__AD_WT_START__\t/home/ssx/repo_wt",
+		"__AD_WT_STATUS__",
+		"# branch.head feat/x",
+		"1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb a.go",
+		"__AD_WT_UNSTAGED__",
+		"7\t3\ta.go",
+		"__AD_WT_END__",
+	}, "\n")
+	wtMap := parseWSLBatchWorktreeStatuses(wtBatch)
+	if !wtMap["/home/ssx/repo"].clean || wtMap["/home/ssx/repo"].branch != "main" {
+		t.Fatalf("unexpected main wt batch stat: %+v", wtMap["/home/ssx/repo"])
+	}
+	if wtMap["/home/ssx/repo_wt"].clean || wtMap["/home/ssx/repo_wt"].changedFiles != 1 || wtMap["/home/ssx/repo_wt"].addedLines != 7 || wtMap["/home/ssx/repo_wt"].removedLines != 3 {
+		t.Fatalf("unexpected dirty wt batch stat: %+v", wtMap["/home/ssx/repo_wt"])
+	}
+}
+
+func TestReadDirectBranchFast(t *testing.T) {
+	// 1. Regular .git directory
+	repo := t.TempDir()
+	dotGit := filepath.Join(repo, ".git")
+	if err := os.MkdirAll(dotGit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dotGit, "HEAD"), []byte("ref: refs/heads/feat/fast_branch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(repo, "pkg", "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root, br, ok := ReadDirectBranchFast(sub)
+	if !ok || br != "feat/fast_branch" || root == "" {
+		t.Fatalf("ReadDirectBranchFast regular repo = (%q, %q, %v)", root, br, ok)
+	}
+
+	// 2. Linked worktree .git file
+	wtDir := t.TempDir()
+	wtGitDir := filepath.Join(dotGit, "worktrees", "wt1")
+	if err := os.MkdirAll(wtGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtGitDir, "HEAD"), []byte("ref: refs/heads/wt/linked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+wtGitDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, wtBr, wtOK := ReadDirectBranchFast(wtDir)
+	if !wtOK || wtBr != "wt/linked" {
+		t.Fatalf("ReadDirectBranchFast linked worktree = (%q, %v)", wtBr, wtOK)
+	}
+
+	// 3. Detached HEAD
+	if err := os.WriteFile(filepath.Join(wtGitDir, "HEAD"), []byte("0123456789abcdef0123456789abcdef01234567\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, detBr, detOK := ReadDirectBranchFast(wtDir)
+	if !detOK || detBr != "(detached)" {
+		t.Fatalf("ReadDirectBranchFast detached = (%q, %v)", detBr, detOK)
+	}
+
+	// 4. Reftable sentinel (.invalid) must fall back cleanly
+	if err := os.WriteFile(filepath.Join(wtGitDir, "HEAD"), []byte("ref: refs/heads/.invalid\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, invOK := ReadDirectBranchFast(wtDir); invOK {
+		t.Fatalf("ReadDirectBranchFast must return ok=false on reftable .invalid sentinel")
+	}
+
+	// 5. Non-git directory
+	if _, _, nonOK := ReadDirectBranchFast(t.TempDir()); nonOK {
+		t.Fatalf("ReadDirectBranchFast must return ok=false for non-git dir")
 	}
 }

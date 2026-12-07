@@ -591,26 +591,28 @@ func hasCJKRune(s string) bool {
 
 func trimValidUTF8Prefix(b []byte) string {
 	b = bytes.TrimRight(b, "\x00")
-	for len(b) > 0 && !utf8.Valid(b) {
-		// 仅尾部可能被切断 1~3 个字节
-		if len(b) <= 4 {
-			return ""
+	// 仅末尾切分边界可能存在至多 3 字节不完整 UTF-8 序列，O(1) 剥离
+	for trimmed := 0; trimmed < 3 && len(b) > 0; trimmed++ {
+		r, size := utf8.DecodeLastRune(b)
+		if r != utf8.RuneError || size != 1 {
+			break
 		}
 		b = b[:len(b)-1]
+	}
+	if !utf8.Valid(b) {
+		b = bytes.ToValidUTF8(b, nil)
 	}
 	return string(b)
 }
 
 func trimValidUTF8Suffix(b []byte) string {
 	b = bytes.TrimLeft(b, "\x00")
-	for len(b) > 0 && !utf8.RuneStart(b[0]) {
+	// 仅起始切分边界可能存在至多 3 字节 UTF-8 续字节，O(1) 剥离
+	for trimmed := 0; trimmed < 3 && len(b) > 0 && !utf8.RuneStart(b[0]); trimmed++ {
 		b = b[1:]
 	}
-	for len(b) > 0 && !utf8.Valid(b) {
-		if len(b) <= 4 {
-			return ""
-		}
-		b = b[1:]
+	if !utf8.Valid(b) {
+		b = bytes.ToValidUTF8(b, nil)
 	}
 	return string(b)
 }

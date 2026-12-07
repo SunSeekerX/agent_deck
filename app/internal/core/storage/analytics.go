@@ -13,7 +13,6 @@ import (
 	"time"
 
 	appcfg "agent_deck/internal/core/config"
-	_ "github.com/duckdb/duckdb-go/v2"
 )
 
 const (
@@ -141,10 +140,22 @@ type AnalyticsDB struct {
 	recentNextSlot  int
 }
 
+func hasSQLDriver(name string) bool {
+	for _, d := range sql.Drivers() {
+		if d == name {
+			return true
+		}
+	}
+	return false
+}
+
 // OpenAnalyticsDB 打开或初始化 DuckDB 2.0 LTS 列存分析库
 func OpenAnalyticsDB(dbPath, archiveDir string) (*AnalyticsDB, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, fmt.Errorf("DuckDB analytics path cannot be empty")
+	}
+	if !hasSQLDriver("duckdb") {
+		return nil, fmt.Errorf("failed to open DuckDB 2.0: sql driver \"duckdb\" is not registered (import _ \"agent_deck/internal/core/storage/duckdbdriver\")")
 	}
 	if dbPath != ":memory:" {
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
@@ -447,11 +458,79 @@ func (a *AnalyticsDB) AppendGatewayLog(row GatewayLogRecord) error {
 	return nil
 }
 
+type hourlyAggKey struct {
+	hourBucket int64
+	agentID    string
+	model      string
+}
+
+type hourlyAggDelta struct {
+	requests         int64
+	successes        int64
+	failures         int64
+	inputTokens      int64
+	outputTokens     int64
+	cacheReadTokens  int64
+	cacheWriteTokens int64
+	reasoningTokens  int64
+	totalLatencyMs   int64
+}
+
+type recentLatencyEntry struct {
+	slot        int
+	id          int64
+	timestampMs int64
+	latencyMs   int64
+}
+
 // AppendGatewayLogsBatch 在单个 DuckDB 事务内批量写入多条网关流水并同步聚合小时表与延迟环，显著降低大批量写入开销。
 func (a *AnalyticsDB) AppendGatewayLogsBatch(rows []GatewayLogRecord) error {
 	if a == nil || len(rows) == 0 {
 		return nil
 	}
+
+	nowMs := time.Now().UnixMilli()
+	timestamps := make([]int64, len(rows))
+	hourlyCap := min(len(rows), 32)
+	hourlyMap := make(map[hourlyAggKey]*hourlyAggDelta, hourlyCap)
+	hourlyKeys := make([]hourlyAggKey, 0, hourlyCap)
+	for i := range rows {
+		row := &rows[i]
+		ts := row.Timestamp
+		if ts <= 0 {
+			ts = nowMs
+		}
+		timestamps[i] = ts
+		model := strings.TrimSpace(row.UpstreamModel)
+		if model == "" {
+			model = strings.TrimSpace(row.RequestModel)
+		}
+		isSuccess := row.StatusCode >= 200 && row.StatusCode < 400 && strings.TrimSpace(row.ErrorMsg) == ""
+		key := hourlyAggKey{
+			hourBucket: (ts / 3600000) * 3600000,
+			agentID:    row.AgentID,
+			model:      model,
+		}
+		delta := hourlyMap[key]
+		if delta == nil {
+			delta = &hourlyAggDelta{}
+			hourlyMap[key] = delta
+			hourlyKeys = append(hourlyKeys, key)
+		}
+		delta.requests++
+		if isSuccess {
+			delta.successes++
+		} else {
+			delta.failures++
+		}
+		delta.inputTokens += row.InputTokens
+		delta.outputTokens += row.OutputTokens
+		delta.cacheReadTokens += row.CacheReadTokens
+		delta.cacheWriteTokens += row.CacheWriteTokens
+		delta.reasoningTokens += row.ReasoningTokens
+		delta.totalLatencyMs += row.LatencyMs
+	}
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed || a.db == nil {
@@ -464,28 +543,116 @@ func (a *AnalyticsDB) AppendGatewayLogsBatch(rows []GatewayLogRecord) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	insLogStmt, err := tx.Prepare(`
-		INSERT INTO gateway_request_logs (
+	const (
+		logBatchChunkSize     = 250
+		hourlyBatchChunkSize  = 250
+		latencyBatchChunkSize = 250
+		logRowTuple           = "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+		hourlyRowTuple        = "(?,?,?,?,?,?,?,?,?,?,?,?)"
+		latRowTuple           = "(?,?,?,?)"
+	)
+
+	startLatIdx := len(rows) - recentLatencyWindowSize
+	if startLatIdx < 0 {
+		startLatIdx = 0
+	}
+	baseSlot := a.recentNextSlot
+	recentEntries := make([]recentLatencyEntry, 0, len(rows)-startLatIdx)
+
+	// 1. 分块多行 INSERT 写入 gateway_request_logs；仅对落入最近 2000 延迟环尾部的分块请求 RETURNING id
+	for start := 0; start < len(rows); start += logBatchChunkSize {
+		end := min(start+logBatchChunkSize, len(rows))
+		chunkLen := end - start
+		needIDs := end > startLatIdx
+
+		var sb strings.Builder
+		sb.Grow(320 + chunkLen*(len(logRowTuple)+1))
+		sb.WriteString(`INSERT INTO gateway_request_logs (
 			timestamp_ms, agent_id, route_mode, source_protocol, target_protocol,
 			upstream_name, request_model, upstream_model, status_code, latency_ms,
 			input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
 			error_msg, response_id
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		RETURNING id
-	`)
-	if err != nil {
-		return err
+		) VALUES `)
+		args := make([]any, 0, chunkLen*17)
+		for i := start; i < end; i++ {
+			if i > start {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(logRowTuple)
+			row := &rows[i]
+			args = append(args,
+				timestamps[i], row.AgentID, row.RouteMode, row.SourceProtocol, row.TargetProtocol,
+				row.UpstreamName, row.RequestModel, row.UpstreamModel, row.StatusCode, row.LatencyMs,
+				row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens, row.ReasoningTokens,
+				row.ErrorMsg, row.ResponseID,
+			)
+		}
+		if needIDs {
+			sb.WriteString(" RETURNING id")
+			r, err := tx.Query(sb.String(), args...)
+			if err != nil {
+				return err
+			}
+			idx := start
+			for r.Next() {
+				var insertedID int64
+				if err := r.Scan(&insertedID); err != nil {
+					_ = r.Close()
+					return err
+				}
+				if idx < end && idx >= startLatIdx {
+					recentEntries = append(recentEntries, recentLatencyEntry{
+						slot:        (baseSlot + idx) % recentLatencyWindowSize,
+						id:          insertedID,
+						timestampMs: timestamps[idx],
+						latencyMs:   rows[idx].LatencyMs,
+					})
+				}
+				idx++
+			}
+			rErr := r.Err()
+			_ = r.Close()
+			if rErr != nil {
+				return rErr
+			}
+			if idx != end {
+				return fmt.Errorf("gateway_request_logs bulk insert returned %d ids, expected %d", idx-start, chunkLen)
+			}
+		} else {
+			if _, err := tx.Exec(sb.String(), args...); err != nil {
+				return err
+			}
+		}
 	}
-	defer func() { _ = insLogStmt.Close() }()
 
-	upsertHourlyStmt, err := tx.Prepare(`
-		INSERT INTO gateway_stats_hourly (
+	// 2. 分块多行 UPSERT 内存预聚合后的唯一 (hour_bucket_ms, agent_id, model) 增量桶
+	for start := 0; start < len(hourlyKeys); start += hourlyBatchChunkSize {
+		end := min(start+hourlyBatchChunkSize, len(hourlyKeys))
+		chunkLen := end - start
+
+		var sb strings.Builder
+		sb.Grow(640 + chunkLen*(len(hourlyRowTuple)+1))
+		sb.WriteString(`INSERT INTO gateway_stats_hourly (
 			hour_bucket_ms, agent_id, model, requests, successes, failures,
 			input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
 			total_latency_ms
-		) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (hour_bucket_ms, agent_id, model) DO UPDATE SET
-			requests = gateway_stats_hourly.requests + 1,
+		) VALUES `)
+		args := make([]any, 0, chunkLen*12)
+		for i := start; i < end; i++ {
+			if i > start {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(hourlyRowTuple)
+			k := hourlyKeys[i]
+			d := hourlyMap[k]
+			args = append(args,
+				k.hourBucket, k.agentID, k.model, d.requests, d.successes, d.failures,
+				d.inputTokens, d.outputTokens, d.cacheReadTokens, d.cacheWriteTokens, d.reasoningTokens,
+				d.totalLatencyMs,
+			)
+		}
+		sb.WriteString(` ON CONFLICT (hour_bucket_ms, agent_id, model) DO UPDATE SET
+			requests = gateway_stats_hourly.requests + excluded.requests,
 			successes = gateway_stats_hourly.successes + excluded.successes,
 			failures = gateway_stats_hourly.failures + excluded.failures,
 			input_tokens = gateway_stats_hourly.input_tokens + excluded.input_tokens,
@@ -493,67 +660,39 @@ func (a *AnalyticsDB) AppendGatewayLogsBatch(rows []GatewayLogRecord) error {
 			cache_read_tokens = COALESCE(gateway_stats_hourly.cache_read_tokens, 0) + excluded.cache_read_tokens,
 			cache_write_tokens = COALESCE(gateway_stats_hourly.cache_write_tokens, 0) + excluded.cache_write_tokens,
 			reasoning_tokens = COALESCE(gateway_stats_hourly.reasoning_tokens, 0) + excluded.reasoning_tokens,
-			total_latency_ms = gateway_stats_hourly.total_latency_ms + excluded.total_latency_ms
-	`)
-	if err != nil {
-		return err
+			total_latency_ms = gateway_stats_hourly.total_latency_ms + excluded.total_latency_ms`)
+		if _, err := tx.Exec(sb.String(), args...); err != nil {
+			return err
+		}
 	}
-	defer func() { _ = upsertHourlyStmt.Close() }()
 
-	upsertLatStmt, err := tx.Prepare(`
-		INSERT INTO gateway_recent_latencies (slot, id, timestamp_ms, latency_ms)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT (slot) DO UPDATE SET
+	// 3. 分块多行 UPSERT 折叠后的唯一环形延迟槽位（最多 recentLatencyWindowSize 条）
+	for start := 0; start < len(recentEntries); start += latencyBatchChunkSize {
+		end := min(start+latencyBatchChunkSize, len(recentEntries))
+		chunkLen := end - start
+
+		var sb strings.Builder
+		sb.Grow(240 + chunkLen*(len(latRowTuple)+1))
+		sb.WriteString(`INSERT INTO gateway_recent_latencies (slot, id, timestamp_ms, latency_ms) VALUES `)
+		args := make([]any, 0, chunkLen*4)
+		for i := start; i < end; i++ {
+			if i > start {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(latRowTuple)
+			e := recentEntries[i]
+			args = append(args, e.slot, e.id, e.timestampMs, e.latencyMs)
+		}
+		sb.WriteString(` ON CONFLICT (slot) DO UPDATE SET
 			id = excluded.id,
 			timestamp_ms = excluded.timestamp_ms,
-			latency_ms = excluded.latency_ms
-	`)
-	if err != nil {
-		return err
+			latency_ms = excluded.latency_ms`)
+		if _, err := tx.Exec(sb.String(), args...); err != nil {
+			return err
+		}
 	}
-	defer func() { _ = upsertLatStmt.Close() }()
 
-	nextSlot := a.recentNextSlot
-	latencies := make([]int64, 0, len(rows))
-	for _, row := range rows {
-		if row.Timestamp <= 0 {
-			row.Timestamp = time.Now().UnixMilli()
-		}
-		model := strings.TrimSpace(row.UpstreamModel)
-		if model == "" {
-			model = strings.TrimSpace(row.RequestModel)
-		}
-		isSuccess := row.StatusCode >= 200 && row.StatusCode < 400 && strings.TrimSpace(row.ErrorMsg) == ""
-		var succInc, failInc int64
-		if isSuccess {
-			succInc = 1
-		} else {
-			failInc = 1
-		}
-		hourBucket := (row.Timestamp / 3600000) * 3600000
-
-		var insertedID int64
-		if err := insLogStmt.QueryRow(
-			row.Timestamp, row.AgentID, row.RouteMode, row.SourceProtocol, row.TargetProtocol,
-			row.UpstreamName, row.RequestModel, row.UpstreamModel, row.StatusCode, row.LatencyMs,
-			row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens, row.ReasoningTokens,
-			row.ErrorMsg, row.ResponseID,
-		).Scan(&insertedID); err != nil {
-			return err
-		}
-		if _, err := upsertHourlyStmt.Exec(
-			hourBucket, row.AgentID, model, succInc, failInc,
-			row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens, row.ReasoningTokens,
-			row.LatencyMs,
-		); err != nil {
-			return err
-		}
-		if _, err := upsertLatStmt.Exec(nextSlot, insertedID, row.Timestamp, row.LatencyMs); err != nil {
-			return err
-		}
-		nextSlot = (nextSlot + 1) % recentLatencyWindowSize
-		latencies = append(latencies, row.LatencyMs)
-	}
+	nextSlot := (baseSlot + len(rows)) % recentLatencyWindowSize
 	if _, err := tx.Exec(`UPDATE gateway_recent_state SET next_slot = ? WHERE id = 1`, nextSlot); err != nil {
 		return err
 	}
@@ -561,9 +700,7 @@ func (a *AnalyticsDB) AppendGatewayLogsBatch(rows []GatewayLogRecord) error {
 		return err
 	}
 	a.recentNextSlot = nextSlot
-	for _, lat := range latencies {
-		a.pushRecentLatencyLocked(lat)
-	}
+	a.pushRecentLatencyEntriesLocked(recentEntries)
 	a.statsDirty.Store(true)
 	return nil
 }
@@ -755,6 +892,38 @@ func (a *AnalyticsDB) pushRecentLatencyLocked(latMs int64) {
 	} else {
 		a.recentLatRing[a.recentLatIdx] = latMs
 		a.recentLatIdx = (a.recentLatIdx + 1) % recentLatencyWindowSize
+	}
+}
+
+func (a *AnalyticsDB) pushRecentLatencyEntriesLocked(entries []recentLatencyEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	a.recentLatMu.Lock()
+	defer a.recentLatMu.Unlock()
+	if !a.recentLatLoaded {
+		return
+	}
+	if len(entries) >= recentLatencyWindowSize {
+		tail := entries[len(entries)-recentLatencyWindowSize:]
+		if cap(a.recentLatRing) < recentLatencyWindowSize {
+			a.recentLatRing = make([]int64, recentLatencyWindowSize)
+		} else {
+			a.recentLatRing = a.recentLatRing[:recentLatencyWindowSize]
+		}
+		for i, e := range tail {
+			a.recentLatRing[i] = e.latencyMs
+		}
+		a.recentLatIdx = 0
+		return
+	}
+	for _, e := range entries {
+		if len(a.recentLatRing) < recentLatencyWindowSize {
+			a.recentLatRing = append(a.recentLatRing, e.latencyMs)
+		} else {
+			a.recentLatRing[a.recentLatIdx] = e.latencyMs
+			a.recentLatIdx = (a.recentLatIdx + 1) % recentLatencyWindowSize
+		}
 	}
 }
 
@@ -1223,6 +1392,9 @@ func (a *AnalyticsDB) WithQuiescedFile(fn func() error) error {
 	}
 
 	reopen := func() error {
+		if !hasSQLDriver("duckdb") {
+			return fmt.Errorf("failed to reopen DuckDB after online backup: sql driver \"duckdb\" is not registered")
+		}
 		db, err := sql.Open("duckdb", a.path)
 		if err != nil {
 			return fmt.Errorf("failed to reopen DuckDB after online backup: %w", err)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"agent_deck/internal/core/host"
+	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
 	"agent_deck/internal/kit/winicon"
@@ -118,8 +119,6 @@ type softwareWorkspaceState struct {
 	DetailOpen bool
 	CheckedIDs map[string]bool
 
-	ListState ui.ListState
-
 	UninstallModal uninstallModalState
 	LeftoverModal  leftoverModalState
 	BatchModal     batchModalState
@@ -140,20 +139,27 @@ type softwareWorkspaceState struct {
 	wgRunner    uistore.LatestRunner
 	sizeRunner  uistore.LatestRunner
 
-	iconCache    *winicon.IconPNGCache
-	iconMu       sync.RWMutex
-	decodedIcons map[string]ui.ImageSource
+	iconCache        *winicon.IconPNGCache
+	iconMu           sync.RWMutex
+	decodedIcons     map[string]ui.ImageSource
+	appXLogoMu       sync.Mutex
+	appXLogoResolved map[string]string
+	appXLogoPending  map[string]bool
+	appXLogoSem      chan struct{}
 }
 
 func (m *Module) initState(backend softwaremgr.Backend, snapDir string) {
 	m.ws = softwareWorkspaceState{
-		Service:      softwaremgr.NewService(backend, snapDir),
-		SourceFilter: "all",
-		SortBy:       softwaremgr.SortBySize,
-		SortAsc:      false,
-		CheckedIDs:   make(map[string]bool, 16),
-		iconCache:    winicon.NewIconPNGCache(512),
-		decodedIcons: make(map[string]ui.ImageSource, 64),
+		Service:          softwaremgr.NewService(backend, snapDir),
+		SourceFilter:     "all",
+		SortBy:           softwaremgr.SortBySize,
+		SortAsc:          false,
+		CheckedIDs:       make(map[string]bool, 16),
+		iconCache:        winicon.NewIconPNGCache(512),
+		decodedIcons:     make(map[string]ui.ImageSource, 64),
+		appXLogoResolved: make(map[string]string, 64),
+		appXLogoPending:  make(map[string]bool, 16),
+		appXLogoSem:      make(chan struct{}, 4),
 	}
 	m.ws.UninstallModal.ScanLeftoverNext = true
 	m.ws.BatchModal.PreferQuiet = true
@@ -419,6 +425,8 @@ func (m *Module) selectEntry(entry softwaremgr.SoftwareEntry, openDetail bool) {
 	if !m.isDemo() && !entry.SizeExact && entry.InstallLocation != "" {
 		m.measureSelectedSizeAsync(entry)
 	}
+	m.detailRev.Bump()
+	m.listRev.Bump()
 }
 
 func (m *Module) selectFirstMatchingEntry(query string) {
@@ -507,6 +515,8 @@ func (m *Module) toggleChecked(id string) {
 	} else {
 		m.ws.CheckedIDs[id] = true
 	}
+	m.listRev.Bump()
+	m.headerRev.Bump()
 }
 
 func (m *Module) selectAllVisible() {
@@ -529,6 +539,8 @@ func (m *Module) selectAllVisible() {
 		for _, e := range vis {
 			delete(m.ws.CheckedIDs, e.ID)
 		}
+		m.listRev.Bump()
+		m.headerRev.Bump()
 		return
 	}
 	for _, e := range vis {
@@ -536,11 +548,15 @@ func (m *Module) selectAllVisible() {
 			m.ws.CheckedIDs[e.ID] = true
 		}
 	}
+	m.listRev.Bump()
+	m.headerRev.Bump()
 }
 
 func (m *Module) clearSelection() {
 	m.ws.checkedRev.Bump()
 	clear(m.ws.CheckedIDs)
+	m.listRev.Bump()
+	m.headerRev.Bump()
 }
 
 func (m *Module) checkedEntries() ([]softwaremgr.SoftwareEntry, int64) {
@@ -608,6 +624,8 @@ func (m *Module) setSort(field softwaremgr.SortField) {
 		m.ws.SortAsc = field == softwaremgr.SortByName || field == softwaremgr.SortByPublisher
 	}
 	m.ws.rev.Bump()
+	m.listRev.Bump()
+	m.headerRev.Bump()
 }
 
 // --- 图标懒提取与解码缓存 ---
@@ -633,7 +651,7 @@ func (m *Module) lookupOrScheduleAppIcon(iconSpec string) ui.ImageSource {
 		}
 		m.ws.decodedIcons[spec] = decoded
 		m.ws.iconMu.Unlock()
-		m.updateUI(func() {})
+		m.bumpIconsUI()
 	}); ok && len(pngBytes) > 0 {
 		if decoded, err := ui.DecodeImage(pngBytes); err == nil && decoded != nil {
 			m.ws.iconMu.Lock()
@@ -642,6 +660,56 @@ func (m *Module) lookupOrScheduleAppIcon(iconSpec string) ui.ImageSource {
 			return decoded
 		}
 	}
+	return nil
+}
+
+// lookupOrScheduleAppXLogo 在系统/框架 AppX 条目首次被渲染到屏幕时按需异步解析 Logo 文件路径并解码缓存，零主线程磁盘 I/O。
+func (m *Module) lookupOrScheduleAppXLogo(it softwaremgr.SoftwareEntry) ui.ImageSource {
+	if it.Source != softwaremgr.SourceAppX || it.InstallLocation == "" || it.AppXLogoRel == "" ||
+		m.isDemo() || m.disableDesktop() || m.ws.iconCache == nil {
+		return nil
+	}
+	m.ws.appXLogoMu.Lock()
+	if m.ws.appXLogoResolved == nil {
+		m.ws.appXLogoResolved = make(map[string]string, 64)
+	}
+	if m.ws.appXLogoPending == nil {
+		m.ws.appXLogoPending = make(map[string]bool, 16)
+	}
+	if resolved, ok := m.ws.appXLogoResolved[it.ID]; ok {
+		m.ws.appXLogoMu.Unlock()
+		if resolved == "" {
+			return nil
+		}
+		return m.lookupOrScheduleAppIcon(resolved)
+	}
+	if m.ws.appXLogoPending[it.ID] {
+		m.ws.appXLogoMu.Unlock()
+		return nil
+	}
+	m.ws.appXLogoPending[it.ID] = true
+	sem := m.ws.appXLogoSem
+	m.ws.appXLogoMu.Unlock()
+
+	id := it.ID
+	installDir := it.InstallLocation
+	relLogo := it.AppXLogoRel
+	go func() {
+		if sem != nil {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+		}
+		resolved := softwaremgr.ResolveAppXLogo(installDir, relLogo)
+		m.ws.appXLogoMu.Lock()
+		m.ws.appXLogoResolved[id] = resolved
+		delete(m.ws.appXLogoPending, id)
+		m.ws.appXLogoMu.Unlock()
+		if resolved != "" {
+			// 直接在后台预触发图标缓存提取，避免 UI 二次重绘
+			m.lookupOrScheduleAppIcon(resolved)
+			m.bumpIconsUI()
+		}
+	}()
 	return nil
 }
 
@@ -660,6 +728,7 @@ func (m *Module) OpenUninstallModal(entry softwaremgr.SoftwareEntry, preferQuiet
 		Mode:             mode,
 		ScanLeftoverNext: true,
 	}
+	m.modalRev.Bump()
 }
 
 func (m *Module) StartSingleUninstallAsync() {
@@ -687,6 +756,11 @@ func (m *Module) StartSingleUninstallAsync() {
 			um.Open = false
 			m.OpenLeftoverScanModal(entry)
 		}
+		m.modalRev.Bump()
+		m.headerRev.Bump()
+		m.listRev.Bump()
+		m.detailRev.Bump()
+		uikit.BumpChrome()
 		return
 	}
 
@@ -695,6 +769,8 @@ func (m *Module) StartSingleUninstallAsync() {
 	um.Running = true
 	um.Done = false
 	um.Result = softwaremgr.UninstallResult{}
+	m.modalRev.Bump()
+	uikit.BumpChrome()
 	svc := m.ws.Service
 
 	go func() {
@@ -749,11 +825,13 @@ func (m *Module) OpenLeftoverScanModal(target softwaremgr.SoftwareEntry) {
 	if m.isDemo() {
 		m.ws.LeftoverModal.Scanning = false
 		m.ws.LeftoverModal.ScanResult = buildDemoLeftovers(target)
+		m.modalRev.Bump()
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	m.ws.LeftoverModal.cancel = cancel
+	m.modalRev.Bump()
 	remaining := append([]softwaremgr.SoftwareEntry(nil), m.ws.Report.Entries...)
 	svc := m.ws.Service
 
@@ -791,11 +869,13 @@ func (m *Module) OpenBatchLeftoverScanModal(targets []softwaremgr.SoftwareEntry)
 		}
 		m.ws.LeftoverModal.Scanning = false
 		m.ws.LeftoverModal.ScanResult = softwaremgr.FinalizeLeftoverScan(merged)
+		m.modalRev.Bump()
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	m.ws.LeftoverModal.cancel = cancel
+	m.modalRev.Bump()
 	remaining := append([]softwaremgr.SoftwareEntry(nil), m.ws.Report.Entries...)
 	targetsCopy := append([]softwaremgr.SoftwareEntry(nil), targets...)
 	batchTitle := m.ws.LeftoverModal.Target.DisplayName
@@ -809,15 +889,16 @@ func (m *Module) OpenBatchLeftoverScanModal(targets []softwaremgr.SoftwareEntry)
 			ScannedAt: start,
 		}
 		var scanWarnings []string
-		for _, t := range targetsCopy {
-			if ctx.Err() != nil {
-				break
+		subResults := svc.ScanLeftoversBatch(ctx, targetsCopy, remaining)
+		for i, sub := range subResults {
+			appName := sub.AppName
+			if appName == "" && i < len(targetsCopy) {
+				appName = targetsCopy[i].DisplayName
 			}
-			sub := svc.ScanLeftovers(ctx, t, remaining)
 			if sub.Error != "" {
-				scanWarnings = append(scanWarnings, t.DisplayName+": "+sub.Error)
+				scanWarnings = append(scanWarnings, appName+": "+sub.Error)
 			} else if sub.TargetStillInstalled {
-				scanWarnings = append(scanWarnings, t.DisplayName+": "+stillInstalledWarning)
+				scanWarnings = append(scanWarnings, appName+": "+stillInstalledWarning)
 			}
 			merged.Items = append(merged.Items, sub.Items...)
 		}
@@ -873,6 +954,7 @@ func (m *Module) CleanSelectedLeftoversAsync() {
 			"count": selectedCnt,
 			"size":  softwaremgr.FormatBytes(reclaimed),
 		}), "success")
+		m.modalRev.Bump()
 		return
 	}
 
@@ -880,6 +962,7 @@ func (m *Module) CleanSelectedLeftoversAsync() {
 	lm.cancel = cancel
 	lm.Cleaning = true
 	lm.CleanDone = false
+	m.modalRev.Bump()
 	svc := m.ws.Service
 	targetName := lm.Target.DisplayName
 
@@ -1001,6 +1084,7 @@ func (m *Module) OpenBatchModal(preferQuiet bool) {
 		ScanLeftoverNext: true,
 		Rows:             rows,
 	}
+	m.modalRev.Bump()
 }
 
 // RequestStopRemainingBatch 仅优雅中止尚未开始的后续队列项，绝不强行打断当前正在执行的卸载进程。
@@ -1013,6 +1097,7 @@ func (m *Module) RequestStopRemainingBatch() {
 	if bm.stopRemaining != nil {
 		bm.stopRemaining.Store(true)
 	}
+	m.modalRev.Bump()
 }
 
 func (m *Module) StartBatchUninstallAsync() {
@@ -1037,6 +1122,11 @@ func (m *Module) StartBatchUninstallAsync() {
 			bm.Open = false
 			m.OpenBatchLeftoverScanModal(completed)
 		}
+		m.modalRev.Bump()
+		m.headerRev.Bump()
+		m.listRev.Bump()
+		m.detailRev.Bump()
+		uikit.BumpChrome()
 		return
 	}
 
@@ -1188,6 +1278,7 @@ func (m *Module) OpenExportModal() {
 		Format:   softwaremgr.ExportCSV,
 		ScopeAll: false,
 	}
+	m.modalRev.Bump()
 }
 
 func (m *Module) exportTargetEntries() []softwaremgr.SoftwareEntry {
@@ -1202,10 +1293,12 @@ func (m *Module) CopyExportedList() {
 	raw, err := softwaremgr.ExportEntries(entries, m.ws.ExportModal.Format)
 	if err != nil {
 		m.ws.ExportModal.ErrMsg = err.Error()
+		m.modalRev.Bump()
 		return
 	}
 	m.copyText(i18n.T("t_software_export_title"), string(raw))
 	m.ws.ExportModal.Open = false
+	m.modalRev.Bump()
 }
 
 func (m *Module) SaveExportedListFile() {

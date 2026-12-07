@@ -31,6 +31,25 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// runtimeUsageSnapshot 保存按需采集的轻量本进程内存与协程快照（仅打开存储页或点击刷新时采集，不做帧级轮询）
+type runtimeUsageSnapshot struct {
+	HeapAllocBytes uint64
+	SysBytes       uint64
+	Goroutines     int
+	CollectedAt    time.Time
+}
+
+func captureRuntimeUsage() runtimeUsageSnapshot {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return runtimeUsageSnapshot{
+		HeapAllocBytes: ms.HeapAlloc,
+		SysBytes:       ms.Sys,
+		Goroutines:     runtime.NumGoroutine(),
+		CollectedAt:    time.Now(),
+	}
+}
+
 // BackupVerifyState 缓存某次历史备份包的 SHA256 完整性校验结果
 type BackupVerifyState struct {
 	CheckedAt time.Time
@@ -58,7 +77,6 @@ type aboutUIState struct {
 	ExeHashLoaded  bool
 	DepSearch      string
 	DepScope       string // "all" | "direct" | "indirect"
-	DepListState   ui.ListState
 	UpdatedAt      time.Time
 }
 
@@ -190,10 +208,14 @@ func (m *Controller) updateUI(fn func()) {
 		return
 	}
 	if m.host != nil {
-		m.host.UpdateUI(fn)
+		m.host.UpdateUI(func() {
+			fn()
+			m.bumpAllScoped()
+		})
 		return
 	}
 	fn()
+	m.bumpAllScoped()
 }
 
 func (m *Controller) pushToast(title, body, level string) {
@@ -270,6 +292,52 @@ func (m *Controller) syncWindowSizeInputs() {
 	cfg := m.cfg()
 	m.winWidthInput = strconv.Itoa(cfg.EffectiveWindowWidth())
 	m.winHeightInput = strconv.Itoa(cfg.EffectiveWindowHeight())
+	m.syncScrollbackInput()
+}
+
+func (m *Controller) syncScrollbackInput() {
+	cfg := m.cfg()
+	if cfg.Terminal.ScrollbackMB > 0 {
+		m.scrollbackMBInput = strconv.Itoa(cfg.Terminal.EffectiveScrollbackMB())
+	} else {
+		m.scrollbackMBInput = ""
+	}
+}
+
+func (m *Controller) setTerminalScrollbackMB(mb int) {
+	norm := 0
+	if mb > 0 {
+		norm = mb
+		if norm < appcfg.MinTerminalScrollbackMB {
+			norm = appcfg.MinTerminalScrollbackMB
+		}
+		if norm > appcfg.MaxTerminalScrollbackMB {
+			norm = appcfg.MaxTerminalScrollbackMB
+		}
+	}
+	m.updateConfig(func(c *appcfg.Config) {
+		c.Terminal.ScrollbackMB = norm
+	})
+	m.syncScrollbackInput()
+	m.saveConfigAsync()
+}
+
+func (m *Controller) commitTerminalScrollbackInput() {
+	raw := strings.TrimSpace(m.scrollbackMBInput)
+	if raw == "" {
+		m.setTerminalScrollbackMB(0)
+		return
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		m.syncScrollbackInput()
+		return
+	}
+	if v <= 0 {
+		m.setTerminalScrollbackMB(0)
+		return
+	}
+	m.setTerminalScrollbackMB(v)
 }
 
 func (m *Controller) commitWindowSizeInputs(applyNow bool) {
@@ -374,6 +442,7 @@ func (m *Controller) setSettingsLayout(layout string) {
 	m.saveConfigAsync()
 	if norm == appcfg.SettingsLayoutDrawer {
 		m.settingsOpen = true
+		m.modalRev.Bump()
 		if m.host != nil && m.host.ActiveModule() == host.ModuleSettings {
 			target := m.prevModuleBeforeSettings
 			if target == "" || target == host.ModuleSettings {
@@ -383,6 +452,7 @@ func (m *Controller) setSettingsLayout(layout string) {
 		}
 	} else {
 		m.settingsOpen = false
+		m.modalRev.Bump()
 		if m.host != nil {
 			m.host.Navigate(host.ModuleSettings, m.settingsSection)
 		}
@@ -391,6 +461,7 @@ func (m *Controller) setSettingsLayout(layout string) {
 
 func (m *Controller) closeSettings() {
 	m.settingsOpen = false
+	m.modalRev.Bump()
 	if m.host != nil && m.host.ActiveModule() == host.ModuleSettings {
 		target := m.prevModuleBeforeSettings
 		if target == "" || target == host.ModuleSettings {
@@ -410,6 +481,7 @@ func (m *Controller) setLanguage(lang string) {
 		uistore.Publish(m.host.Events(), host.LocaleChangedEvent{Locale: effective, RTL: i18n.IsRTL(effective)})
 	}
 	m.saveConfigAsync()
+	uikit.BumpUI()
 }
 
 func (m *Controller) applyUserRole(roleID string, fromModal bool) {
@@ -419,12 +491,16 @@ func (m *Controller) applyUserRole(roleID string, fromModal bool) {
 	})
 	if m.telemetry != nil {
 		m.telemetry.SetUserRole(roleID)
+		m.invalidateTelemetrySnapCache()
 	}
 	m.trackFeature(telemetry.CategorySwitch, "role."+roleID, "heatmap", map[string]string{"role": roleID})
 	m.saveConfigAsync()
 	if fromModal {
 		m.roleOnboardingOpen = false
+		m.modalRev.Bump()
 	}
+	m.heatmapRev.Bump()
+	m.settingsRev.Bump()
 	m.pushToast(i18n.T("t_heatmap_role_switched_toast"), i18n.T(roleTitleKeyFor(roleID)), "success")
 }
 
@@ -487,6 +563,96 @@ func (m *Controller) setAwakeMode(mode string) {
 		} else if mode == appcfg.AwakeModeOff {
 			_ = syspower.ClearAwake()
 		}
+	}()
+}
+
+func (m *Controller) setWindowVibrancy(mode string) {
+	norm := (appcfg.TerminalConfig{WindowVibrancy: mode}).NormalizedWindowVibrancy()
+	m.updateConfig(func(c *appcfg.Config) {
+		c.Terminal.WindowVibrancy = norm
+	})
+	m.saveConfigAsync()
+}
+
+func (m *Controller) setQuakeShortcut(shortcut string) {
+	val := strings.TrimSpace(shortcut)
+	m.updateConfig(func(c *appcfg.Config) {
+		c.Terminal.QuakeShortcut = val
+	})
+	m.saveConfigAsync()
+}
+
+func (m *Controller) refreshExplorerMenuStateAsync() {
+	if m.explorerMenuBusy {
+		return
+	}
+	if m.isDemo() || m.disableDesktop() {
+		m.explorerMenuChecked = true
+		m.explorerMenuRegistered = m.cfg().Terminal.ExplorerContextMenu
+		return
+	}
+	m.explorerMenuBusy = true
+	go func() {
+		registered := uikit.IsExplorerContextMenuRegistered()
+		m.updateUI(func() {
+			m.explorerMenuBusy = false
+			m.explorerMenuChecked = true
+			m.explorerMenuRegistered = registered
+		})
+	}()
+}
+
+func (m *Controller) toggleExplorerContextMenu() {
+	if m.explorerMenuBusy {
+		return
+	}
+	wantRegister := !m.explorerMenuRegistered
+	label := i18n.T("t_term_cfg_explorer_menu_label")
+	if m.isDemo() || m.disableDesktop() {
+		m.explorerMenuChecked = true
+		m.explorerMenuRegistered = wantRegister
+		m.updateConfig(func(c *appcfg.Config) {
+			c.Terminal.ExplorerContextMenu = wantRegister
+		})
+		m.saveConfigAsync()
+		if wantRegister {
+			m.pushToast(i18n.T("t_term_cfg_explorer_menu"), i18n.T("t_term_cfg_explorer_menu_on"), "success")
+		} else {
+			m.pushToast(i18n.T("t_term_cfg_explorer_menu"), i18n.T("t_term_cfg_explorer_menu_off"), "info")
+		}
+		return
+	}
+	m.explorerMenuBusy = true
+	go func() {
+		var err error
+		if wantRegister {
+			var exePath string
+			exePath, err = os.Executable()
+			if err == nil {
+				err = uikit.RegisterExplorerContextMenu(exePath, label)
+			}
+		} else {
+			err = uikit.UnregisterExplorerContextMenu()
+		}
+		actual := uikit.IsExplorerContextMenuRegistered()
+		m.updateUI(func() {
+			m.explorerMenuBusy = false
+			m.explorerMenuChecked = true
+			m.explorerMenuRegistered = actual
+			m.updateConfig(func(c *appcfg.Config) {
+				c.Terminal.ExplorerContextMenu = actual
+			})
+			m.saveConfigAsync()
+			if err != nil {
+				m.pushToast(i18n.T("t_term_cfg_explorer_menu"), i18n.FormatError(err), "error")
+				return
+			}
+			if actual {
+				m.pushToast(i18n.T("t_term_cfg_explorer_menu"), i18n.T("t_term_cfg_explorer_menu_on"), "success")
+			} else {
+				m.pushToast(i18n.T("t_term_cfg_explorer_menu"), i18n.T("t_term_cfg_explorer_menu_off"), "info")
+			}
+		})
 	}()
 }
 
@@ -570,6 +736,7 @@ func (m *Controller) refreshStorageStatsAsync() {
 				}
 			}
 		}
+		m.runtimeUsage = captureRuntimeUsage()
 		m.setStorageStats(storage.HubStats{
 			DataRoot:       `%APPDATA%\agent_deck`,
 			Mode:           appcfg.DataModeInstalled,
@@ -582,6 +749,10 @@ func (m *Controller) refreshStorageStatsAsync() {
 			AnalyticsBytes: 2150 * 1024,
 			SearchName:     "Alibaba Zvec (Proxima) + SQLite FTS5 trigram",
 			SearchBytes:    3890 * 1024,
+			SnapshotsBytes: 620 * 1024,
+			BackupsBytes:   2450 * 1024,
+			LogsBytes:      340 * 1024,
+			OtherBytes:     410 * 1024,
 			ZvecActive:     true,
 			IndexedDocs:    docCount,
 			BackupCount:    len(m.backups),
@@ -599,8 +770,10 @@ func (m *Controller) refreshStorageStatsAsync() {
 	hub := m.host.Hub()
 	go func() {
 		st := hub.Stats()
+		rt := captureRuntimeUsage()
 		m.updateUI(func() {
 			m.storageStatsLoading = false
+			m.runtimeUsage = rt
 			m.setStorageStats(st)
 			if m.storageStatsPending {
 				m.storageStatsPending = false
@@ -689,6 +862,63 @@ func (m *Controller) compactStorageAsync() {
 	}()
 }
 
+func (m *Controller) requestRebuildSearchIndex() {
+	if m.isDemo() {
+		m.pushToast(
+			i18n.T("t_settings_storage_rebuild_search_done"),
+			i18n.Tf("t_settings_storage_rebuild_search_done_desc", i18n.Args{
+				"before": formatByteSize(m.storageStats.SearchBytes),
+				"after":  formatByteSize(m.storageStats.SearchBytes / 4),
+			}),
+			"success",
+		)
+		return
+	}
+	if m.host == nil || m.host.Hub() == nil || m.storageBusy {
+		return
+	}
+	m.host.Confirm(host.ConfirmSpec{
+		Title:        i18n.T("t_settings_storage_rebuild_search_confirm_title"),
+		Message:      i18n.T("t_settings_storage_rebuild_search_confirm_msg"),
+		ConfirmLabel: i18n.T("t_settings_storage_rebuild_search_confirm_btn"),
+		OnConfirm:    func() { m.rebuildSearchIndexAsync() },
+	})
+}
+
+func (m *Controller) rebuildSearchIndexAsync() {
+	if m.host == nil || m.host.Hub() == nil || m.storageBusy {
+		return
+	}
+	m.storageBusy = true
+	hub := m.host.Hub()
+	go func() {
+		beforeBytes, afterBytes, err := hub.RebuildSearchIndex()
+		st := hub.Stats()
+		m.updateUI(func() {
+			m.storageBusy = false
+			m.setStorageStats(st)
+			if err != nil {
+				m.pushToast(i18n.T("t_settings_storage_rebuild_search_failed"), i18n.FormatError(err), "error")
+				return
+			}
+			m.pushToast(
+				i18n.T("t_settings_storage_rebuild_search_done"),
+				i18n.Tf("t_settings_storage_rebuild_search_done_desc", i18n.Args{
+					"before": formatByteSize(beforeBytes),
+					"after":  formatByteSize(afterBytes),
+				}),
+				"success",
+			)
+			if sp, ok := host.UseService[host.SessionRuntimePort](m.host); ok && sp != nil {
+				sp.ReloadSessions()
+			}
+			if rp, ok := host.UseService[host.RulesRuntimePort](m.host); ok && rp != nil {
+				rp.ReloadAssets()
+			}
+		})
+	}()
+}
+
 func (m *Controller) archiveAnalyticsAsync() {
 	if m.isDemo() {
 		m.pushToast(i18n.T("t_demo_storage_archive_title"), i18n.T("t_demo_storage_archive_desc"), "success")
@@ -746,6 +976,26 @@ func (m *Controller) openAppDataFolder() {
 		if d, err := appcfg.DefaultDir(); err == nil {
 			dir = d
 		}
+	}
+	if err := registry.OpenInExplorer(dir); err != nil {
+		m.pushToast(i18n.T("t_common_open_dir_failed"), i18n.FormatError(err), "error")
+	}
+}
+
+func (m *Controller) openStorageSubDir(targetDir string) {
+	if m.isDemo() {
+		m.pushToast(i18n.T("t_demo_mode_title"), i18n.T("t_demo_data_dir_notice"), "info")
+		return
+	}
+	dir := strings.TrimSpace(targetDir)
+	if dir != "" {
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			dir = ""
+		}
+	}
+	if dir == "" {
+		m.openAppDataFolder()
+		return
 	}
 	if err := registry.OpenInExplorer(dir); err != nil {
 		m.pushToast(i18n.T("t_common_open_dir_failed"), i18n.FormatError(err), "error")
@@ -1217,6 +1467,93 @@ func (m *Controller) prependChangeRecord(rec appcfg.ChangeRecord) {
 		m.selectedChangeID = rec.ID
 	}
 	delete(m.historySnapCache, rec.ID)
+	m.resetHistoryDiffCache()
+}
+
+const changeLogReloadCoalesceDelay = 80 * time.Millisecond
+
+func (m *Controller) scheduleChangeLogsReload() {
+	if m.isDemo() || m.host == nil {
+		return
+	}
+	m.changeLogReloadMu.Lock()
+	if m.changeLogReloadClosed {
+		m.changeLogReloadMu.Unlock()
+		return
+	}
+	if m.changeLogReloadRunning {
+		m.changeLogReloadDirty = true
+		m.changeLogReloadMu.Unlock()
+		return
+	}
+	if m.changeLogReloadTimer != nil {
+		m.changeLogReloadMu.Unlock()
+		return
+	}
+	m.changeLogReloadTimer = time.AfterFunc(changeLogReloadCoalesceDelay, func() {
+		m.changeLogReloadMu.Lock()
+		m.changeLogReloadTimer = nil
+		if m.changeLogReloadClosed {
+			m.changeLogReloadMu.Unlock()
+			return
+		}
+		m.changeLogReloadMu.Unlock()
+		m.runCoalescedChangeLogsReload()
+	})
+	m.changeLogReloadMu.Unlock()
+}
+
+func (m *Controller) runCoalescedChangeLogsReload() {
+	if m.isDemo() || m.host == nil {
+		return
+	}
+	m.changeLogReloadMu.Lock()
+	if m.changeLogReloadClosed {
+		m.changeLogReloadMu.Unlock()
+		return
+	}
+	if m.changeLogReloadRunning {
+		m.changeLogReloadDirty = true
+		m.changeLogReloadMu.Unlock()
+		return
+	}
+	m.changeLogReloadRunning = true
+	m.changeLogReloadDirty = false
+	m.changeLogReloadMu.Unlock()
+
+	dataDir := m.host.DataDir()
+	go func() {
+		for {
+			logs, err := appcfg.ListChangeLogs(dataDir, 300)
+			m.changeLogReloadMu.Lock()
+			closed := m.changeLogReloadClosed
+			dirty := m.changeLogReloadDirty
+			if closed || !dirty {
+				m.changeLogReloadRunning = false
+				m.changeLogReloadDirty = false
+				m.changeLogReloadMu.Unlock()
+				if !closed && err == nil {
+					m.updateUI(func() {
+						m.changeLogs = logs
+						m.historySnapCache = map[string]HistorySnapStatus{}
+					})
+				}
+				return
+			}
+			m.changeLogReloadDirty = false
+			m.changeLogReloadMu.Unlock()
+		}
+	}()
+}
+
+func (m *Controller) stopChangeLogsReload() {
+	m.changeLogReloadMu.Lock()
+	m.changeLogReloadClosed = true
+	if m.changeLogReloadTimer != nil {
+		m.changeLogReloadTimer.Stop()
+		m.changeLogReloadTimer = nil
+	}
+	m.changeLogReloadMu.Unlock()
 }
 
 func (m *Controller) reloadChangeLogsAsync(silent bool) {
@@ -1241,6 +1578,7 @@ func (m *Controller) reloadChangeLogsAsync(silent bool) {
 			}
 			m.changeLogs = logs
 			m.historySnapCache = map[string]HistorySnapStatus{}
+			m.resetHistoryDiffCache()
 			if !silent {
 				m.pushToast(i18n.T("t_common_changelog_refreshed_title"), i18n.Tf("t_common_changelog_refreshed_desc", i18n.Args{"count": len(logs)}), "info")
 			}
@@ -1626,6 +1964,33 @@ func (m *Controller) initTelemetry() {
 		}
 		m.telemetry.SeedDemoStats(role)
 	}
+	m.invalidateTelemetrySnapCache()
+}
+
+const telemetrySnapshotCacheTTL = time.Second
+
+func (m *Controller) invalidateTelemetrySnapCache() {
+	m.heatmapSnapValid = false
+}
+
+// cachedTelemetrySnapshot reuses the last telemetry.Snapshot while TotalEvents() is unchanged
+// within the 1s dwell-update window, avoiding per-frame lock acquisition and full map/slice copies.
+func (m *Controller) cachedTelemetrySnapshot() telemetry.Snapshot {
+	if m.telemetry == nil {
+		return telemetry.Snapshot{}
+	}
+	total := m.telemetry.TotalEvents()
+	now := time.Now()
+	if m.heatmapSnapValid && m.heatmapSnapCol == m.telemetry && m.heatmapSnapTotal == total && now.Sub(m.heatmapSnapAt) < telemetrySnapshotCacheTTL {
+		return m.heatmapSnapCache
+	}
+	snap := m.telemetry.Snapshot()
+	m.heatmapSnapCache = snap
+	m.heatmapSnapCol = m.telemetry
+	m.heatmapSnapTotal = snap.TotalEvents
+	m.heatmapSnapAt = now
+	m.heatmapSnapValid = true
+	return snap
 }
 
 func (m *Controller) uploadTelemetryAsync(manual bool) {
@@ -1662,6 +2027,7 @@ func (m *Controller) uploadTelemetryAsync(manual bool) {
 		res, err := col.UploadPendingBatch(ctx, upCfg, nil)
 		m.updateUI(func() {
 			m.telemetryUploading = false
+			m.invalidateTelemetrySnapCache()
 			if err != nil {
 				m.telemetryLastUploadErr = i18n.FormatError(err)
 				if manual {
@@ -2468,6 +2834,7 @@ func (m *Controller) loadDemoData() {
 			role = "ai_coder"
 		}
 		m.telemetry.SeedDemoStats(role)
+		m.invalidateTelemetrySnapCache()
 	}
 	m.refreshAboutSnapshot()
 }

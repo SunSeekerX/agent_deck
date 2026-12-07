@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -25,12 +27,35 @@ import (
 )
 
 var (
-	user32TweakDLL          = windows.NewLazySystemDLL("user32.dll")
-	shell32TweakDLL         = windows.NewLazySystemDLL("shell32.dll")
-	procSendMessageTimeoutW = user32TweakDLL.NewProc("SendMessageTimeoutW")
-	procSHChangeNotify      = shell32TweakDLL.NewProc("SHChangeNotify")
-	procShellExecuteExW     = shell32TweakDLL.NewProc("ShellExecuteExW")
+	kernel32TweakDLL           = windows.NewLazySystemDLL("kernel32.dll")
+	user32TweakDLL             = windows.NewLazySystemDLL("user32.dll")
+	shell32TweakDLL            = windows.NewLazySystemDLL("shell32.dll")
+	powrprofTweakDLL           = windows.NewLazySystemDLL("powrprof.dll")
+	dnsapiTweakDLL             = windows.NewLazySystemDLL("dnsapi.dll")
+	procGlobalMemoryStatusEx   = kernel32TweakDLL.NewProc("GlobalMemoryStatusEx")
+	procGetLogicalDrives       = kernel32TweakDLL.NewProc("GetLogicalDrives")
+	procGetDriveTypeW          = kernel32TweakDLL.NewProc("GetDriveTypeW")
+	procGetDiskFreeSpaceExW    = kernel32TweakDLL.NewProc("GetDiskFreeSpaceExW")
+	procSendMessageTimeoutW    = user32TweakDLL.NewProc("SendMessageTimeoutW")
+	procSHChangeNotify         = shell32TweakDLL.NewProc("SHChangeNotify")
+	procShellExecuteExW        = shell32TweakDLL.NewProc("ShellExecuteExW")
+	procCallNtPowerInformation = powrprofTweakDLL.NewProc("CallNtPowerInformation")
+	procPowerGetActiveScheme   = powrprofTweakDLL.NewProc("PowerGetActiveScheme")
+	procPowerReadFriendlyName  = powrprofTweakDLL.NewProc("PowerReadFriendlyName")
+	procDnsFlushResolverCache  = dnsapiTweakDLL.NewProc("DnsFlushResolverCache")
 )
+
+type memoryStatusEx struct {
+	Length               uint32
+	MemoryLoad           uint32
+	TotalPhys            uint64
+	AvailPhys            uint64
+	TotalPageFile        uint64
+	AvailPageFile        uint64
+	TotalVirtual         uint64
+	AvailVirtual         uint64
+	AvailExtendedVirtual uint64
+}
 
 const (
 	hwndBroadcast       = 0xFFFF
@@ -133,9 +158,10 @@ func (w *windowsBackend) ProbeSystem(ctx context.Context) (SystemOverview, []App
 	swList := CuratedSoftwareCatalog()
 	w.probeInstalledSoftwareReg(swList)
 
-	// 4. 单次有界隐藏 PowerShell 采集硬件信息（RAM/GPU/Disk）、UCPD 计划任务、Defender 实时状态、WinGet 与 AppX
+	// 4. 纯 Win32 API + 注册表零子进程采集硬件（RAM/GPU/Disk/S0 待机）、UCPD 计划任务、WinGet 与 AppX，
+	// 仅在 AppX 注册表仓库不可访问时才触发单次有界 PowerShell 兜底。
 	appxList := AppXCatalog()
-	w.probeExtendedInfoPS(ctx, &sys, appxList)
+	w.probeExtendedInfoNative(ctx, &sys, appxList)
 
 	sys.ElapsedMs = time.Since(start).Milliseconds()
 	return sys, appxList, swList, nil
@@ -269,6 +295,7 @@ type psProbePayload struct {
 	DiskSummary string  `json:"diskSummary"`
 	UCPDTaskDis bool    `json:"ucpdTaskDisabled"`
 	WinGetVer   string  `json:"wingetVer"`
+	PowerCfgA   string  `json:"powerCfgA"`
 	AppX        []struct {
 		Name     string `json:"Name"`
 		FullName string `json:"PackageFullName"`
@@ -276,27 +303,326 @@ type psProbePayload struct {
 	} `json:"appx"`
 }
 
-func (w *windowsBackend) probeExtendedInfoPS(ctx context.Context, sys *SystemOverview, appxList []AppXApp) {
+func (w *windowsBackend) probeExtendedInfoNative(ctx context.Context, sys *SystemOverview, appxList []AppXApp) {
+	// 1. 物理内存容量：kernel32!GlobalMemoryStatusEx
+	if gb := probeMemoryTotalGBNative(); gb > 0 {
+		sys.MemoryTotalGB = gb
+	}
+
+	// 2. 显卡摘要：直读 Display Class 注册表
+	if gpu := probeGPUSummaryReg(); gpu != "" {
+		sys.GPU = gpu
+	}
+
+	// 3. 本地固定盘容量摘要：Win32 GetLogicalDrives + GetDriveType + GetDiskFreeSpaceEx
+	if disks := probeDiskSummaryNative(); disks != "" {
+		sys.DiskSummary = disks
+	}
+
+	// 4. 现代待机（S0 Low Power Idle）：powrprof!CallNtPowerInformation(SystemPowerCapabilities)
+	if s0, ok := probeModernStandbyNative(); ok {
+		sys.SupportsModernStandby = s0
+	} else if out, err := runHiddenCmd(ctx, 3*time.Second, "powercfg.exe", "/a"); err == nil {
+		sys.SupportsModernStandby = ParsePowerCfgModernStandby(out)
+	}
+
+	// 5. UCPD 自愈计划任务状态：优先直读 System32\Tasks XML，无权限时回退轻量 schtasks.exe
+	if dis, ok := readScheduledTaskDisabledNative(ctx, `Microsoft\Windows\AppxDeploymentClient\UCPD velocity`, `\Microsoft\Windows\AppxDeploymentClient\UCPD velocity`); ok {
+		sys.UCPDTaskDisabled = dis
+	}
+	if sys.UCPDServiceDisabled && sys.UCPDTaskDisabled {
+		sys.UCPDStatusLabel = i18n.Lookup("t_wintweak_status_ucpd_disabled_full", "已禁用（服务与自愈任务均已停用）")
+	} else if sys.UCPDServiceDisabled {
+		sys.UCPDStatusLabel = i18n.Lookup("t_wintweak_status_ucpd_disabled_svc_only", "服务已禁用（建议同时停用自愈任务）")
+	}
+
+	// 6. 预装 AppX 清单与 WinGet 版本：直读 AppModel\Repository\Packages 注册表
+	appxOK, wingetPkgVer := probeAppXRegistryNative(appxList)
+	if _, err := exec.LookPath("winget.exe"); err == nil {
+		sys.WinGetAvailable = true
+		if wingetPkgVer != "" {
+			sys.WinGetVersion = "v" + wingetPkgVer
+		}
+	}
+
+	// 仅在 AppX 注册表读取失败（或核心硬件均未取到）时，才触发单次 PowerShell 兜底
+	if !appxOK {
+		w.probeExtendedInfoPSFallback(ctx, sys, appxList)
+	}
+}
+
+func probeMemoryTotalGBNative() float64 {
+	var ms memoryStatusEx
+	ms.Length = uint32(unsafe.Sizeof(ms))
+	r, _, _ := procGlobalMemoryStatusEx.Call(uintptr(unsafe.Pointer(&ms)))
+	if r == 0 || ms.TotalPhys == 0 {
+		return 0
+	}
+	gb := float64(ms.TotalPhys) / (1024 * 1024 * 1024)
+	return math.Round(gb*10) / 10
+}
+
+func probeGPUSummaryReg() string {
+	const displayClassKey = `SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}`
+	k, err := winreg.OpenKey(winreg.LOCAL_MACHINE, displayClassKey, winreg.ENUMERATE_SUB_KEYS)
+	if err != nil {
+		return ""
+	}
+	subNames, err := k.ReadSubKeyNames(-1)
+	_ = k.Close()
+	if err != nil {
+		return ""
+	}
+	sort.Strings(subNames)
+	seen := make(map[string]bool, 4)
+	gpus := make([]string, 0, 2)
+	for _, sub := range subNames {
+		if len(sub) != 4 || sub[0] < '0' || sub[0] > '9' {
+			continue
+		}
+		sk, serr := winreg.OpenKey(winreg.LOCAL_MACHINE, displayClassKey+`\`+sub, winreg.QUERY_VALUE)
+		if serr != nil {
+			continue
+		}
+		desc, _, _ := sk.GetStringValue("DriverDesc")
+		if strings.TrimSpace(desc) == "" {
+			desc, _, _ = sk.GetStringValue("HardwareInformation.AdapterString")
+		}
+		_ = sk.Close()
+		desc = strings.TrimSpace(desc)
+		if desc == "" {
+			continue
+		}
+		low := strings.ToLower(desc)
+		if strings.Contains(low, "microsoft basic") || seen[low] {
+			continue
+		}
+		seen[low] = true
+		gpus = append(gpus, desc)
+		if len(gpus) >= 2 {
+			break
+		}
+	}
+	return strings.Join(gpus, " + ")
+}
+
+func probeDiskSummaryNative() string {
+	const winDriveFixed = 3
+	rMask, _, _ := procGetLogicalDrives.Call()
+	mask := uint32(rMask)
+	if mask == 0 {
+		return ""
+	}
+	disks := make([]string, 0, 3)
+	for i := 0; i < 26 && len(disks) < 3; i++ {
+		if mask&(1<<uint(i)) == 0 {
+			continue
+		}
+		letter := byte('A' + i)
+		root := string([]byte{letter, ':', '\\'})
+		u16, uerr := windows.UTF16PtrFromString(root)
+		if uerr != nil {
+			continue
+		}
+		dt, _, _ := procGetDriveTypeW.Call(uintptr(unsafe.Pointer(u16)))
+		if uint32(dt) != winDriveFixed {
+			continue
+		}
+		var avail, total, free uint64
+		ok, _, _ := procGetDiskFreeSpaceExW.Call(
+			uintptr(unsafe.Pointer(u16)),
+			uintptr(unsafe.Pointer(&avail)),
+			uintptr(unsafe.Pointer(&total)),
+			uintptr(unsafe.Pointer(&free)),
+		)
+		if ok == 0 || total == 0 {
+			continue
+		}
+		gb := math.Round(float64(total) / (1024 * 1024 * 1024))
+		disks = append(disks, fmt.Sprintf("%c: %.0fGB", letter, gb))
+	}
+	return strings.Join(disks, " + ")
+}
+
+// probeModernStandbyNative 通过 powrprof.dll!CallNtPowerInformation(SystemPowerCapabilities) 读取 AoAc (S0 现代待机) 硬件位。
+func probeModernStandbyNative() (supported bool, ok bool) {
+	if procCallNtPowerInformation.Find() != nil {
+		return false, false
+	}
+	const systemPowerCapabilities = 4
+	// SYSTEM_POWER_CAPABILITIES 固定 76 字节，AoAc 字段位于偏移 20
+	var caps [76]byte
+	status, _, _ := procCallNtPowerInformation.Call(
+		systemPowerCapabilities,
+		0,
+		0,
+		uintptr(unsafe.Pointer(&caps[0])),
+		uintptr(len(caps)),
+	)
+	if status != 0 {
+		return false, false
+	}
+	return caps[20] != 0, true
+}
+
+func probeAppXRegistryNative(appxList []AppXApp) (ok bool, wingetPkgVer string) {
+	const userRepoPath = `SOFTWARE\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages`
+	const allUserBase = `SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore`
+
+	seen := make(map[string]bool, 160)
+	type pkgInfo struct {
+		name     string
+		nameLow  string
+		fullName string
+		fullLow  string
+		version  string
+	}
+	pkgs := make([]pkgInfo, 0, 160)
+	collectKey := func(root winreg.Key, keyPath string) bool {
+		k, err := winreg.OpenKey(root, keyPath, winreg.ENUMERATE_SUB_KEYS)
+		if err != nil {
+			return false
+		}
+		names, rerr := k.ReadSubKeyNames(-1)
+		_ = k.Close()
+		if rerr != nil {
+			return false
+		}
+		for _, full := range names {
+			if seen[full] {
+				continue
+			}
+			seen[full] = true
+			name, ver, parsed := parseWinTweakAppxSubkey(full)
+			if !parsed {
+				continue
+			}
+			nameLow := strings.ToLower(name)
+			if wingetPkgVer == "" && strings.HasPrefix(nameLow, "microsoft.desktopappinstaller") {
+				wingetPkgVer = ver
+			}
+			pkgs = append(pkgs, pkgInfo{
+				name:     name,
+				nameLow:  nameLow,
+				fullName: full,
+				fullLow:  strings.ToLower(full),
+				version:  ver,
+			})
+		}
+		return true
+	}
+
+	gotUser := collectKey(winreg.CURRENT_USER, userRepoPath)
+	if tu, err := windows.GetCurrentProcessToken().GetTokenUser(); err == nil && tu != nil && tu.User.Sid != nil {
+		if collectKey(winreg.LOCAL_MACHINE, allUserBase+`\`+tu.User.Sid.String()) {
+			gotUser = true
+		}
+	}
+	if !gotUser || len(pkgs) == 0 {
+		return false, wingetPkgVer
+	}
+
+	for i := range appxList {
+		pat := strings.ToLower(strings.TrimSpace(appxList[i].PackagePattern))
+		if pat == "" {
+			continue
+		}
+		for _, pkg := range pkgs {
+			if strings.Contains(pkg.nameLow, pat) || strings.Contains(pkg.fullLow, pat) {
+				appxList[i].Installed = true
+				appxList[i].PackageFullName = pkg.fullName
+				appxList[i].Version = pkg.version
+				break
+			}
+		}
+	}
+	return true, wingetPkgVer
+}
+
+func readScheduledTaskDisabledNative(ctx context.Context, relXMLPath, taskName string) (disabled bool, ok bool) {
+	sysRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	xmlPath := filepath.Join(sysRoot, "System32", "Tasks", relXMLPath)
+	raw, err := os.ReadFile(xmlPath)
+	if err == nil {
+		if dis, parsed := parseTaskXMLDisabled(raw); parsed {
+			return dis, true
+		}
+	} else if os.IsNotExist(err) {
+		return false, true
+	}
+
+	// 仅在普通权限读取 System32\Tasks XML 被拒绝或格式无法解析时，回退轻量原生 schtasks.exe
+	out, serr := runHiddenCmd(ctx, 4*time.Second, "schtasks.exe", "/Query", "/TN", taskName, "/FO", "CSV", "/NH")
+	if serr != nil {
+		return false, false
+	}
+	lo := strings.ToLower(out)
+	return strings.Contains(lo, "disabled") || strings.Contains(out, "已禁用"), true
+}
+
+func readActivePowerSchemeUltimateNative() (isUltimate bool, ok bool) {
+	if procPowerGetActiveScheme.Find() != nil {
+		return false, false
+	}
+	var activeGUID *windows.GUID
+	ret, _, _ := procPowerGetActiveScheme.Call(0, uintptr(unsafe.Pointer(&activeGUID)))
+	if ret != 0 || activeGUID == nil {
+		return false, false
+	}
+	defer windows.LocalFree(windows.Handle(uintptr(unsafe.Pointer(activeGUID))))
+
+	guidStr := formatWinGUIDLower(*activeGUID)
+	if isUltimatePowerSchemeName(guidStr, "") {
+		return true, true
+	}
+
+	// 读取本地化友好名称（powercfg -duplicatescheme 会生成新随机 GUID，但保留友好名称）
+	friendly := ""
+	if procPowerReadFriendlyName.Find() == nil {
+		var buf [512]byte
+		bufSize := uint32(len(buf))
+		r2, _, _ := procPowerReadFriendlyName.Call(
+			0,
+			uintptr(unsafe.Pointer(activeGUID)),
+			0,
+			0,
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&bufSize)),
+		)
+		if r2 == 0 && bufSize >= 2 {
+			u16 := unsafe.Slice((*uint16)(unsafe.Pointer(&buf[0])), bufSize/2)
+			friendly = strings.TrimSpace(windows.UTF16ToString(u16))
+		}
+	}
+	if friendly == "" {
+		if k, err := winreg.OpenKey(winreg.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\`+guidStr, winreg.QUERY_VALUE); err == nil {
+			friendly, _, _ = k.GetStringValue("FriendlyName")
+			_ = k.Close()
+		}
+	}
+	return isUltimatePowerSchemeName(guidStr, friendly), true
+}
+
+func formatWinGUIDLower(g windows.GUID) string {
+	return fmt.Sprintf("%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+		g.Data1, g.Data2, g.Data3,
+		g.Data4[0], g.Data4[1],
+		g.Data4[2], g.Data4[3], g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7],
+	)
+}
+
+func (w *windowsBackend) probeExtendedInfoPSFallback(ctx context.Context, sys *SystemOverview, appxList []AppXApp) {
 	script := `
 $ErrorActionPreference = 'SilentlyContinue'
-$mem = [Math]::Round(((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB), 1)
-$gpus = @(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name | Where-Object { $_ -and $_ -notmatch 'Microsoft Basic' })
-$gpu = ($gpus | Select-Object -First 2) -join ' + '
-$disks = @(Get-CimInstance Win32_DiskDrive | ForEach-Object { "$([Math]::Round($_.Size/1GB,0))GB" })
-$diskSum = ($disks | Select-Object -First 3) -join ' + '
-$ucpdDis = $false
-$t = Get-ScheduledTask -TaskPath '\Microsoft\Windows\AppxDeploymentClient\' -TaskName 'UCPD velocity'
-if ($t -and $t.State -eq 'Disabled') { $ucpdDis = $true }
+$pkgs = @(Get-AppxPackage | Select-Object Name, PackageFullName, Version)
 $wg = ''
 if (Get-Command winget.exe -ErrorAction SilentlyContinue) {
   $wg = ((& winget.exe --version 2>$null) | Select-Object -First 1)
 }
-$pkgs = @(Get-AppxPackage | Select-Object Name, PackageFullName, Version)
 @{
-  memGb = $mem
-  gpu = $gpu
-  diskSummary = $diskSum
-  ucpdTaskDisabled = $ucpdDis
   wingetVer = [string]$wg
   appx = $pkgs
 } | ConvertTo-Json -Depth 4 -Compress
@@ -313,26 +639,10 @@ $pkgs = @(Get-AppxPackage | Select-Object Name, PackageFullName, Version)
 	if json.Unmarshal([]byte(out[idx:]), &payload) != nil {
 		return
 	}
-	if payload.MemGB > 0 {
-		sys.MemoryTotalGB = payload.MemGB
-	}
-	if strings.TrimSpace(payload.GPU) != "" {
-		sys.GPU = strings.TrimSpace(payload.GPU)
-	}
-	if strings.TrimSpace(payload.DiskSummary) != "" {
-		sys.DiskSummary = strings.TrimSpace(payload.DiskSummary)
-	}
-	sys.UCPDTaskDisabled = payload.UCPDTaskDis
-	if sys.UCPDServiceDisabled && sys.UCPDTaskDisabled {
-		sys.UCPDStatusLabel = i18n.Lookup("t_wintweak_status_ucpd_disabled_full", "已禁用（服务与自愈任务均已停用）")
-	} else if sys.UCPDServiceDisabled {
-		sys.UCPDStatusLabel = i18n.Lookup("t_wintweak_status_ucpd_disabled_svc_only", "服务已禁用（建议同时停用自愈任务）")
-	}
 	if wg := strings.TrimSpace(payload.WinGetVer); wg != "" {
 		sys.WinGetAvailable = true
 		sys.WinGetVersion = wg
 	}
-
 	for i := range appxList {
 		pat := strings.ToLower(strings.TrimSpace(appxList[i].PackagePattern))
 		if pat == "" {
@@ -355,6 +665,10 @@ func openRootKey(root string) (winreg.Key, error) {
 		return winreg.CURRENT_USER, nil
 	case "HKLM", "HKEY_LOCAL_MACHINE":
 		return winreg.LOCAL_MACHINE, nil
+	case "HKCR", "HKEY_CLASSES_ROOT":
+		return winreg.CLASSES_ROOT, nil
+	case "HKU", "HKEY_USERS":
+		return winreg.USERS, nil
 	default:
 		return 0, i18n.NewError("t_wintweak_err_unsupported_reg_root", "不支持的注册表根键: {root}", i18n.Args{"root": root}, nil)
 	}
@@ -480,6 +794,8 @@ func (w *windowsBackend) ApplyRegOps(ops []RegOp) error {
 				werr = k.SetExpandStringValue(op.Name, op.StringValue)
 			case RegBinary:
 				werr = k.SetBinaryValue(op.Name, op.BinaryValue)
+			case RegRaw:
+				werr = setRawRegValue(k, op.Name, op.RawType, op.BinaryValue)
 			default:
 				werr = k.SetStringValue(op.Name, op.StringValue)
 			}
@@ -527,6 +843,7 @@ func (w *windowsBackend) RestoreRegSnapshots(snaps []RegSnapshotValue) error {
 			DWORDValue:  rs.DWORDValue,
 			StringValue: rs.StringValue,
 			BinaryValue: rs.BinaryValue,
+			RawType:     rs.RawType,
 		})
 	}
 	return w.ApplyRegOps(ops)
@@ -610,23 +927,45 @@ func (w *windowsBackend) ReadSpecial(ctx context.Context, specialID string, sys 
 		return w.readServiceEnabled("SysMain"), true, nil
 	case "service_wsearch":
 		return w.readServiceEnabled("WSearch"), true, nil
-	case "telemetry_tasks":
-		out, err := runHiddenCmd(ctx, 4*time.Second, "schtasks.exe", "/Query", "/TN", `\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser`, "/FO", "CSV", "/NH")
-		if err != nil {
-			return "disabled", true, nil
+	case "service_diagtrack":
+		return w.readServiceEnabled("DiagTrack"), true, nil
+	case "service_wsaifabric":
+		v, err := w.ReadRegValue("HKLM", `SYSTEM\CurrentControlSet\Services\WSAIFabricSvc`, "Start")
+		if err != nil || !v.KeyExisted {
+			return "auto", false, nil
 		}
-		lo := strings.ToLower(out)
-		if strings.Contains(lo, "disabled") || strings.Contains(out, "已禁用") {
+		if v.ValExisted && (v.DWORDValue == 3 || v.DWORDValue == 4) {
+			return "manual", true, nil
+		}
+		return "auto", true, nil
+	case "opt_sandbox":
+		if sys.BuildNumber > 0 && sys.BuildNumber < 22483 {
+			return "disabled", false, nil
+		}
+		return w.readOptionalFeatureEnabled(ctx, "Containers-DisposableClientVM"), true, nil
+	case "opt_wsl":
+		if sys.BuildNumber > 0 && sys.BuildNumber < 22000 {
+			return "disabled", false, nil
+		}
+		value, err := w.readWSLCombinedFeatureState(ctx)
+		return value, true, err
+	case "telemetry_tasks":
+		if disabled, ok := readScheduledTaskDisabledNative(ctx, `Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser`, `\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser`); ok && disabled {
 			return "enabled", true, nil
 		}
 		return "disabled", true, nil
 	case "ultimate_power":
+		if isUlt, ok := readActivePowerSchemeUltimateNative(); ok {
+			if isUlt {
+				return "ultimate", true, nil
+			}
+			return "balanced", true, nil
+		}
 		out, err := runHiddenCmd(ctx, 3*time.Second, "powercfg.exe", "/getactivescheme")
 		if err != nil {
 			return "balanced", true, nil
 		}
-		lo := strings.ToLower(out)
-		if strings.Contains(lo, "ultimate") || strings.Contains(out, "卓越") || strings.Contains(lo, "e9a42b02-d5df-448d-aa00-03f14749eb61") {
+		if isUltimatePowerSchemeName("", out) {
 			return "ultimate", true, nil
 		}
 		return "balanced", true, nil
@@ -644,6 +983,61 @@ func (w *windowsBackend) readServiceEnabled(svcName string) string {
 		return "disabled"
 	}
 	return "enabled"
+}
+
+func (w *windowsBackend) readWSLCombinedFeatureState(ctx context.Context) (string, error) {
+	const wsl = "Microsoft-Windows-Subsystem-Linux"
+	const vmp = "VirtualMachinePlatform"
+	states, err := queryOptionalFeatureStates(ctx, wsl, vmp)
+	if err != nil {
+		return "", err
+	}
+	wslOn, err := optionalFeatureEnabled(states, wsl)
+	if err != nil {
+		return "", err
+	}
+	vmpOn, err := optionalFeatureEnabled(states, vmp)
+	if err != nil {
+		return "", err
+	}
+	return CombineWSLFeatureStates(wslOn, vmpOn), nil
+}
+
+func (w *windowsBackend) readOptionalFeatureEnabled(ctx context.Context, featureName string) string {
+	// 纯文件与注册表零子进程探测（杜绝未安装时冷启 PowerShell WMI 耗费 1.2s）
+	if featureName == "Microsoft-Windows-Subsystem-Linux" {
+		if v, err := w.ReadRegValue("HKLM", `SYSTEM\CurrentControlSet\Services\LxssManager`, "Start"); err == nil && v.KeyExisted && (!v.ValExisted || v.DWORDValue != 4) {
+			return "enabled"
+		}
+		if v, err := w.ReadRegValue("HKLM", `SYSTEM\CurrentControlSet\Services\WSLService`, "Start"); err == nil && v.KeyExisted && (!v.ValExisted || v.DWORDValue != 4) {
+			return "enabled"
+		}
+		return "disabled"
+	}
+	if featureName == "Containers-DisposableClientVM" {
+		sysRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
+		if sysRoot == "" {
+			sysRoot = `C:\Windows`
+		}
+		if _, err := os.Stat(filepath.Join(sysRoot, "System32", "WindowsSandbox.exe")); err == nil {
+			return "enabled"
+		}
+		return "disabled"
+	}
+	cmd := fmt.Sprintf("(Get-CimInstance -ClassName Win32_OptionalFeature -Filter \"Name='%s'\" -ErrorAction SilentlyContinue).InstallState", featureName)
+	out, err := runHiddenCmd(ctx, 4*time.Second, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd)
+	if err == nil && strings.TrimSpace(out) == "1" {
+		return "enabled"
+	}
+	return "disabled"
+}
+
+func (w *windowsBackend) CreateRestorePoint(ctx context.Context, description string) error {
+	desc := strings.TrimSpace(description)
+	if desc == "" {
+		desc = "AgentDeck System Tweak Restore Point"
+	}
+	return w.runBatchScript(ctx, nil, nil, []SpecialApplyItem{{SpecialID: "create_restore_point", Value: desc}}, SystemOverview{}, !IsProcessElevated())
 }
 
 func (w *windowsBackend) ApplySpecial(ctx context.Context, specialID, value string, sys SystemOverview) error {
@@ -797,6 +1191,11 @@ func (w *windowsBackend) RestartExplorer(ctx context.Context) error {
 }
 
 func (w *windowsBackend) FlushDNSCache(ctx context.Context) error {
+	if procDnsFlushResolverCache.Find() == nil {
+		if r, _, _ := procDnsFlushResolverCache.Call(); r != 0 {
+			return nil
+		}
+	}
 	_, err := runHiddenCmd(ctx, 6*time.Second, "ipconfig.exe", "/flushdns")
 	return err
 }

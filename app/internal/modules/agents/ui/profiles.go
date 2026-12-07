@@ -15,6 +15,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -39,23 +40,57 @@ type configProfileModalState struct {
 	ErrMsg          string
 }
 
-func (m *Module) configProfilesForAgent(envID, agentID string) []registry.ConfigProfile {
-	var out []registry.ConfigProfile
-	for _, p := range m.configProfiles {
-		if strings.EqualFold(p.EnvID, envID) && strings.EqualFold(p.AgentID, agentID) {
-			out = append(out, p)
-		}
+func profileAgentIndexKey(envID, agentID string) string {
+	return strings.ToLower(strings.TrimSpace(envID)) + "\x00" + strings.ToLower(strings.TrimSpace(agentID))
+}
+
+func (m *Module) rebuildConfigProfilesIndexLocked() {
+	if len(m.configProfiles) == 0 {
+		m.configProfilesByAgent = nil
+		m.configProfilesIndexLen = 0
+		m.configProfilesIndexFirst = nil
+		return
 	}
-	return out
+	idx := make(map[string][]registry.ConfigProfile, len(m.configProfiles))
+	for _, p := range m.configProfiles {
+		k := profileAgentIndexKey(p.EnvID, p.AgentID)
+		idx[k] = append(idx[k], p)
+	}
+	m.configProfilesByAgent = idx
+	m.configProfilesIndexLen = len(m.configProfiles)
+	m.configProfilesIndexFirst = &m.configProfiles[0]
+}
+
+func (m *Module) ensureConfigProfilesIndexLocked() {
+	n := len(m.configProfiles)
+	if n == 0 {
+		if m.configProfilesIndexLen != 0 || m.configProfilesByAgent != nil {
+			m.rebuildConfigProfilesIndexLocked()
+		}
+		return
+	}
+	if m.configProfilesByAgent == nil || m.configProfilesIndexLen != n || m.configProfilesIndexFirst != &m.configProfiles[0] {
+		m.rebuildConfigProfilesIndexLocked()
+	}
+}
+
+func (m *Module) configProfilesForAgent(envID, agentID string) []registry.ConfigProfile {
+	if len(m.configProfiles) == 0 {
+		return nil
+	}
+	m.ensureConfigProfilesIndexLocked()
+	return m.configProfilesByAgent[profileAgentIndexKey(envID, agentID)]
 }
 
 func (m *Module) syncAgentActiveProfilesLocked() {
+	m.rebuildConfigProfilesIndexLocked()
 	for i := range m.agents {
 		ag := &m.agents[i]
 		if m.isDemo() {
 			ag.ConfigFingerprint = m.computeDemoAgentFingerprint(*ag)
 		}
-		if matched := registry.MatchActiveConfigProfile(*ag, m.configProfiles); matched != nil {
+		candidates := m.configProfilesForAgent(ag.Env.ID, ag.Spec.ID)
+		if matched := registry.MatchActiveConfigProfile(*ag, candidates); matched != nil {
 			ag.ActiveProfileID = matched.ID
 			ag.ActiveProfile = matched.Name
 		} else {
@@ -103,17 +138,17 @@ func installKindBadgeText(ag registry.DiscoveredAgent) string {
 	}
 }
 
-func (m *Module) renderInstallKindBadge(c *ui.Context, p uikit.Palette, ag registry.DiscoveredAgent) {
+func (m *Module) renderInstallKindBadge(p uikit.Palette, ag registry.DiscoveredAgent) {
 	label := installKindBadgeText(ag)
 	switch ag.EffectiveInstallKind() {
 	case registry.InstallKindDesktop, registry.InstallKindIDE:
-		uikit.RenderTinyTag(c, p, p.AccentSoft, p.Accent, label)
+		uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, label)
 	case registry.InstallKindHybrid:
-		uikit.RenderTinyTag(c, p, p.CyanSoft, p.Cyan, label)
+		uikit.RenderTinyTag(p, p.CyanSoft, p.Cyan, label)
 	case registry.InstallKindExtension:
-		uikit.RenderTinyTag(c, p, p.WarningSoft, p.Warning, label)
+		uikit.RenderTinyTag(p, p.WarningSoft, p.Warning, label)
 	default:
-		uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextSecondary, label)
+		uikit.RenderTinyTag(p, p.SurfaceSub, p.TextSecondary, label)
 	}
 }
 
@@ -153,18 +188,20 @@ func (m *Module) primaryLaunchButtonInfo(ag registry.DiscoveredAgent, compact bo
 	return "", nil, "", false
 }
 
-func (m *Module) renderAgentQuickLaunchButtons(c *ui.Context, p uikit.Palette, keyPrefix string, ag registry.DiscoveredAgent, compact bool) {
+func (m *Module) renderAgentQuickLaunchButtons(p uikit.Palette, keyPrefix string, ag registry.DiscoveredAgent, compact bool) {
 	target, ico, label, ok := m.primaryLaunchButtonInfo(ag, compact)
 	if !ok {
 		return
 	}
-	if uikit.RenderPillButton(c, p, keyPrefix+"-open-"+ag.Key, ico, label, true) {
+	uikit.RenderPillButton(p, keyPrefix+"-open-"+ag.Key, ico, label, true, func() {
 		m.launchAgentQuick(ag, target)
-	}
+	})
+
 	if target == "app" && ag.CanLaunchCLI() {
-		if uikit.RenderPillButton(c, p, keyPrefix+"-opencli-"+ag.Key, uikit.IconTerminal, i18n.T("t_agents_kind_cli"), false) {
+		uikit.RenderPillButton(p, keyPrefix+"-opencli-"+ag.Key, uikit.IconTerminal, i18n.T("t_agents_kind_cli"), false, func() {
 			m.launchAgentQuick(ag, "cli")
-		}
+		})
+
 	}
 }
 
@@ -271,6 +308,7 @@ func (m *Module) OpenSaveConfigProfileModal(ag registry.DiscoveredAgent) {
 		BackupCurrent: len(m.configProfilesForAgent(ag.Env.ID, ag.Spec.ID)) == 0,
 		ApplyNow:      true,
 	}
+	m.bumpModal()
 }
 
 // OpenAddUpstreamProfileModal 打开「新增上游/中转配置方案」弹窗。
@@ -292,6 +330,7 @@ func (m *Module) OpenAddUpstreamProfileModal(ag registry.DiscoveredAgent) {
 		BackupCurrent: len(m.configProfilesForAgent(ag.Env.ID, ag.Spec.ID)) == 0,
 		ApplyNow:      true,
 	}
+	m.bumpModal()
 }
 
 func (m *Module) openEditConfigProfileModal(ag registry.DiscoveredAgent, prof registry.ConfigProfile) {
@@ -303,6 +342,7 @@ func (m *Module) openEditConfigProfileModal(ag registry.DiscoveredAgent, prof re
 		Name:     prof.Name,
 		Note:     prof.Note,
 	}
+	m.bumpModal()
 }
 
 func snapshotAgentFileStats(files []registry.DiscoveredFile) []registry.DiscoveredFile {
@@ -1088,17 +1128,21 @@ func profileQuickChipText(prof registry.ConfigProfile, maxName int, includeHost 
 	return lbl + " · " + uikit.TruncateText(h, 20)
 }
 
-func (m *Module) renderQuickProfileChip(c *ui.Context, p uikit.Palette, key string, prof registry.ConfigProfile, active bool, showHost bool) bool {
+func (m *Module) renderQuickProfileChip(p uikit.Palette, key string, prof registry.ConfigProfile, active bool, showHost bool, onClick func()) {
 	text := profileQuickChipText(prof, 16, showHost)
-	btn := ui.ButtonBase(c.Key(key)).Height(24).Padding(0, 9).Radius(99).
-		AlignItems(ui.Center).Gap(5).Cursor(ui.CursorPointer).Label(text).Shrink(0)
-	if active {
-		btn.Background(p.AccentSoft).Border(1, p.AccentBorder)
-	} else if btn.Hovered() {
-		btn.Background(p.CardHover).Border(1, p.BorderStrong)
-	} else {
-		btn.Background(p.Card).Border(1, p.Border)
+	attrs := []s.Attr{
+		s.Height(24), s.Padding(0, 9), s.Radius(99), s.Align(s.Center), s.Gap(5),
+		s.Cursor(s.CursorPointer), s.NoShrink(true), s.BorderWidth(1),
 	}
+	if active {
+		attrs = append(attrs, s.Background(p.AccentSoft), s.BorderColor(p.AccentBorder))
+	} else {
+		attrs = append(attrs,
+			s.Background(p.Card), s.BorderColor(p.Border),
+			s.Hover(s.Background(p.CardHover), s.BorderColor(p.BorderStrong)),
+		)
+	}
+	btn := ui.ButtonBase().Key(key).Style(attrs...).Label(text)
 	dotCol := p.TextMuted
 	switch strings.ToLower(strings.TrimSpace(prof.Kind)) {
 	case "official":
@@ -1120,99 +1164,110 @@ func (m *Module) renderQuickProfileChip(c *ui.Context, p uikit.Palette, key stri
 		weight = 600
 	}
 	btn.Children(func() {
-		ui.Box(c).Size(6, 6).Radius(99).Background(dotCol).Shrink(0)
-		ui.Text(c, text).FontSize(p.FS(11)).FontWeight(p.FW(weight)).TextColor(fg).SingleLine()
+		ui.Box().Style(uikit.SizeAttr(6, 6), s.Radius(99), s.Background(dotCol), s.NoShrink(true))
+		ui.Text(text).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(weight))), s.TextColor(fg), s.SingleLine(true))
 	})
-	return btn.Clicked()
+	if onClick != nil {
+		btn.OnClick(uikit.Action(onClick))
+	}
 }
 
-func (m *Module) renderAgentCardProfileStrip(c *ui.Context, p uikit.Palette, ag registry.DiscoveredAgent) {
+func (m *Module) renderAgentCardProfileStrip(p uikit.Palette, ag registry.DiscoveredAgent) {
 	if isAgentRemoteSFTP(ag) || len(registry.ProfileTargetFiles(ag)) == 0 {
 		return
 	}
 	profs := m.configProfilesForAgent(ag.Env.ID, ag.Spec.ID)
 
-	ui.Row(c).AlignItems(ui.Center).Gap(5).Wrap().Children(func() {
-		ui.Text(c, i18n.T("t_profiles_card_label")).FontSize(p.FS(10.5)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Shrink(0)
+	ui.Row().Style(s.Align(s.Center), s.Gap(5), s.Wrap(true)).Children(func() {
+		ui.Text(i18n.T("t_profiles_card_label")).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextMuted), s.NoShrink(true))
 		limit := min(len(profs), 4)
 		for i := 0; i < limit; i++ {
 			prof := profs[i]
 			active := ag.ActiveProfileID != "" && ag.ActiveProfileID == prof.ID
-			if m.renderQuickProfileChip(c, p, "cprof-"+ag.Key+"-"+prof.ID, prof, active, false) && !active {
-				m.switchConfigProfileAsync(ag, prof)
-			}
+			m.renderQuickProfileChip(p, "cprof-"+ag.Key+"-"+prof.ID, prof, active, false, func() {
+				if !active {
+					m.switchConfigProfileAsync(ag, prof)
+				}
+			})
 		}
 		if len(profs) > limit {
 			moreLbl := i18n.Tf("t_profiles_action_more", i18n.Args{"count": len(profs) - limit})
-			if uikit.RenderToggleChip(c, p, "cprof-more-"+ag.Key, moreLbl, false) {
+			uikit.RenderToggleChip(p, "cprof-more-"+ag.Key, moreLbl, false, func() {
 				m.OpenAgentEditor(ag.Key, 0)
-			}
+			})
 		}
 		saveLbl := i18n.T("t_profiles_action_save_short")
 		if len(profs) == 0 {
 			saveLbl = i18n.T("t_profiles_action_save_current")
 		}
-		if uikit.RenderPillButton(c, p, "cprof-add-"+ag.Key, uikit.IconPlus, saveLbl, false) {
+		uikit.RenderPillButton(p, "cprof-add-"+ag.Key, uikit.IconPlus, saveLbl, false, func() {
 			m.OpenSaveConfigProfileModal(ag)
-		}
-		if uikit.RenderPillButton(c, p, "cprof-up-"+ag.Key, uikit.IconLink, i18n.T("t_profiles_action_add_upstream"), false) {
+		})
+
+		uikit.RenderPillButton(p, "cprof-up-"+ag.Key, uikit.IconLink, i18n.T("t_profiles_action_add_upstream"), false, func() {
 			m.OpenAddUpstreamProfileModal(ag)
-		}
+		})
 	})
 }
 
-func (m *Module) renderAgentListProfileStrip(c *ui.Context, p uikit.Palette, ag registry.DiscoveredAgent) {
+func (m *Module) renderAgentListProfileStrip(p uikit.Palette, ag registry.DiscoveredAgent) {
 	if isAgentRemoteSFTP(ag) || len(registry.ProfileTargetFiles(ag)) == 0 {
 		return
 	}
 	profs := m.configProfilesForAgent(ag.Env.ID, ag.Spec.ID)
 
-	ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-	ui.Row(c).FillWidth().Padding(6, 12).Gap(6).AlignItems(ui.Center).Background(p.SurfaceSub).Wrap().Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
-			ui.Icon(c, uikit.IconLayers).Size(12, 12).TextColor(p.TextMuted).Shrink(0)
-			ui.Text(c, i18n.T("t_profiles_strip_list_label")).FontSize(p.FS(10.5)).FontWeight(p.FW(600)).TextColor(p.TextMuted).SingleLine()
+	ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+
+	ui.Row().Style(s.Width(s.Fill), s.Padding(6, 12), s.Gap(6), s.Align(s.Center), s.Background(p.SurfaceSub), s.Wrap(true)).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
+			ui.Icon(uikit.IconLayers).Style(uikit.SizeAttr(12, 12), s.TextColor(p.TextMuted), s.NoShrink(true))
+			ui.Text(i18n.T("t_profiles_strip_list_label")).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextMuted), s.SingleLine(true))
 		})
 
 		if len(profs) == 0 {
-			ui.Text(c, i18n.T("t_profiles_strip_empty_hint")).FontSize(p.FS(10.5)).TextColor(p.TextMuted).SingleLine()
+			ui.Text(i18n.T("t_profiles_strip_empty_hint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.SingleLine(true))
 		} else {
 			limit := min(len(profs), 6)
 			for i := 0; i < limit; i++ {
 				prof := profs[i]
 				active := ag.ActiveProfileID != "" && ag.ActiveProfileID == prof.ID
-				if m.renderQuickProfileChip(c, p, "lprof-"+ag.Key+"-"+prof.ID, prof, active, true) && !active {
-					m.switchConfigProfileAsync(ag, prof)
-				}
+				m.renderQuickProfileChip(p, "lprof-"+ag.Key+"-"+prof.ID, prof, active, true, func() {
+					if !active {
+						m.switchConfigProfileAsync(ag, prof)
+					}
+				})
 			}
 			if len(profs) > limit {
 				moreLbl := i18n.Tf("t_profiles_action_more", i18n.Args{"count": len(profs) - limit})
-				if uikit.RenderToggleChip(c, p, "lprof-more-"+ag.Key, moreLbl, false) {
+				uikit.RenderToggleChip(p, "lprof-more-"+ag.Key, moreLbl, false, func() {
 					m.OpenAgentEditor(ag.Key, 0)
-				}
+				})
 			}
 		}
 
-		ui.Spacer(c)
+		ui.Spacer()
 		saveLbl := i18n.T("t_profiles_action_save_short")
 		if len(profs) == 0 {
 			saveLbl = i18n.T("t_profiles_action_save_current")
 		}
-		if uikit.RenderPillButton(c, p, "lprof-save-"+ag.Key, uikit.IconPlus, saveLbl, false) {
+		uikit.RenderPillButton(p, "lprof-save-"+ag.Key, uikit.IconPlus, saveLbl, false, func() {
 			m.OpenSaveConfigProfileModal(ag)
-		}
-		if uikit.RenderPillButton(c, p, "lprof-up-"+ag.Key, uikit.IconLink, i18n.T("t_profiles_action_add_upstream"), false) {
+		})
+
+		uikit.RenderPillButton(p, "lprof-up-"+ag.Key, uikit.IconLink, i18n.T("t_profiles_action_add_upstream"), false, func() {
 			m.OpenAddUpstreamProfileModal(ag)
-		}
+		})
+
 		if len(profs) > 0 {
-			if uikit.RenderPillButton(c, p, "lprof-mgr-"+ag.Key, uikit.IconEdit, i18n.T("t_profiles_action_manage"), false) {
+			uikit.RenderPillButton(p, "lprof-mgr-"+ag.Key, uikit.IconEdit, i18n.T("t_profiles_action_manage"), false, func() {
 				m.OpenAgentEditor(ag.Key, 0)
-			}
+			})
+
 		}
 	})
 }
 
-func (m *Module) renderEditorProfilesPanel(c *ui.Context, p uikit.Palette, ag registry.DiscoveredAgent) {
+func (m *Module) renderEditorProfilesPanel(p uikit.Palette, ag registry.DiscoveredAgent) {
 	if isAgentRemoteSFTP(ag) {
 		return
 	}
@@ -1231,35 +1286,42 @@ func (m *Module) renderEditorProfilesPanel(c *ui.Context, p uikit.Palette, ag re
 		fileNames = append(fileNames, base)
 	}
 
-	ui.Column(c).Gap(8).Padding(10, 12).Radius(9).Background(p.Card).Border(1, p.Border).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(7).Wrap().Children(func() {
-			ui.Icon(c, uikit.IconLayers).Size(14, 14).TextColor(p.Accent).Shrink(0)
-			ui.Text(c, i18n.T("t_profiles_drawer_title")).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Text)
+	ui.Column().Style(s.Gap(8), s.Padding(10, 12), s.Radius(9), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(7), s.Wrap(true)).Children(func() {
+
+			ui.Icon(uikit.IconLayers).Style(uikit.SizeAttr(14, 14), s.TextColor(p.Accent), s.NoShrink(true))
+
+			ui.Text(i18n.T("t_profiles_drawer_title")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
 			if ag.ActiveProfile != "" {
-				uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, ag.ActiveProfile)
+				uikit.RenderBadge(p, p.SuccessSoft, p.Success, ag.ActiveProfile)
 			} else if len(profs) > 0 {
-				uikit.RenderBadge(c, p, p.SurfaceSub, p.TextMuted, i18n.T("t_profiles_badge_unsaved"))
+				uikit.RenderBadge(p, p.SurfaceSub, p.TextMuted, i18n.T("t_profiles_badge_unsaved"))
 			}
-			ui.Spacer(c)
-			if uikit.RenderPillButton(c, p, "ed-prof-save", uikit.IconPlus, i18n.T("t_profiles_action_save_current"), false) {
+			ui.Spacer()
+			uikit.RenderPillButton(p, "ed-prof-save", uikit.IconPlus, i18n.T("t_profiles_action_save_current"), false, func() {
 				m.OpenSaveConfigProfileModal(ag)
-			}
-			if uikit.RenderPillButton(c, p, "ed-prof-add-up", uikit.IconLink, i18n.T("t_profiles_action_add_upstream"), true) {
+			})
+
+			uikit.RenderPillButton(p, "ed-prof-add-up", uikit.IconLink, i18n.T("t_profiles_action_add_upstream"), true, func() {
 				m.OpenAddUpstreamProfileModal(ag)
-			}
+			})
+
 		})
 
-		ui.Text(c, i18n.T("t_profiles_drawer_hint")+" · "+i18n.Tf("t_profiles_drawer_files_hint", i18n.Args{"files": strings.Join(fileNames, " + ")})).
-			FontSize(p.FS(10.5)).TextColor(p.TextMuted)
+		ui.Text(i18n.T("t_profiles_drawer_hint")+" · "+i18n.Tf("t_profiles_drawer_files_hint", i18n.Args{"files": strings.Join(fileNames, " + ")})).
+			Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted))
 
 		if len(profs) == 0 {
-			ui.Box(c).Padding(8, 10).Radius(7).Background(p.SurfaceSub).Children(func() {
-				ui.Text(c, i18n.T("t_profiles_drawer_empty")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
+
+			ui.Box().Style(s.Padding(8, 10), s.Radius(7), s.Background(p.SurfaceSub)).Children(func() {
+
+				ui.Text(i18n.T("t_profiles_drawer_empty")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 			})
 			return
 		}
 
-		ui.Column(c).Gap(6).Children(func() {
+		ui.Column().Style(s.Gap(6)).Children(func() {
+
 			for idx, prof := range profs {
 				profCopy := prof
 				profIdx := idx
@@ -1270,14 +1332,15 @@ func (m *Module) renderEditorProfilesPanel(c *ui.Context, p uikit.Palette, ag re
 					rowBg = p.AccentSoft.Alpha(0.55)
 					rowBorder = p.AccentBorder
 				}
-				ui.Row(c.Key("ed-prof-"+profCopy.ID)).FillWidth().Padding(8, 10).Gap(8).Radius(8).
-					AlignItems(ui.Center).Background(rowBg).Border(1, rowBorder).Wrap().Children(func() {
-					ui.Column(c).Grow(1).MinWidth(160).Gap(2).Children(func() {
-						ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-							ui.Text(c, profCopy.Name).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Text).SingleLine()
-							renderProfileKindTag(c, p, profCopy.Kind)
+
+				ui.Row().Key("ed-prof-"+profCopy.ID).Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(8), s.Radius(8), s.Align(s.Center), s.Background(rowBg), s.BorderWidth(1), s.BorderColor(rowBorder), s.Wrap(true)).Children(func() {
+					ui.Column().Style(s.Grow(1), s.MinWidth(160), s.Gap(2)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+
+							ui.Text(profCopy.Name).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
+							renderProfileKindTag(p, profCopy.Kind)
 							if active {
-								uikit.RenderTinyTag(c, p, p.SuccessSoft, p.Success, i18n.T("t_profiles_badge_active"))
+								uikit.RenderTinyTag(p, p.SuccessSoft, p.Success, i18n.T("t_profiles_badge_active"))
 							}
 						})
 						meta := make([]string, 0, 3)
@@ -1292,14 +1355,16 @@ func (m *Module) renderEditorProfilesPanel(c *ui.Context, p uikit.Palette, ag re
 						if profCopy.Note != "" {
 							meta = append(meta, profCopy.Note)
 						}
-						ui.Text(c, strings.Join(meta, " · ")).FontSize(p.FS(10.5)).TextColor(p.TextSecondary).SingleLine()
+
+						ui.Text(strings.Join(meta, " · ")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextSecondary), s.SingleLine(true))
 					})
 
 					if !active {
-						if uikit.RenderPillButton(c, p, "ed-prof-sw-"+profCopy.ID, uikit.IconSwitch, i18n.T("t_profiles_action_switch"), true) {
+						uikit.RenderPillButton(p, "ed-prof-sw-"+profCopy.ID, uikit.IconSwitch, i18n.T("t_profiles_action_switch"), true, func() {
 							m.switchConfigProfileAsync(ag, profCopy)
-						}
-						if uikit.RenderPillButton(c, p, "ed-prof-ow-"+profCopy.ID, uikit.IconRefresh, i18n.T("t_profiles_action_overwrite"), false) {
+						})
+
+						uikit.RenderPillButton(p, "ed-prof-ow-"+profCopy.ID, uikit.IconRefresh, i18n.T("t_profiles_action_overwrite"), false, func() {
 							m.confirm(host.ConfirmSpec{
 								Title:        i18n.T("t_profiles_confirm_overwrite_title"),
 								Message:      i18n.Tf("t_profiles_confirm_overwrite_msg", i18n.Args{"agent": ag.Spec.Name, "name": profCopy.Name}),
@@ -1308,27 +1373,32 @@ func (m *Module) renderEditorProfilesPanel(c *ui.Context, p uikit.Palette, ag re
 									m.updateConfigProfileFromCurrentAsync(ag, profCopy)
 								},
 							})
-						}
+						})
+
 					}
 					if len(profs) > 1 {
 						if profIdx > 0 {
-							if uikit.RenderPillButton(c, p, "ed-prof-top-"+profCopy.ID, uikit.IconPin, i18n.T("t_profiles_action_pin_top"), false) {
+							uikit.RenderPillButton(p, "ed-prof-top-"+profCopy.ID, uikit.IconPin, i18n.T("t_profiles_action_pin_top"), false, func() {
 								m.moveConfigProfileAsync(ag, profCopy.ID, 0, true)
-							}
-							if uikit.RenderPillButton(c, p, "ed-prof-up-"+profCopy.ID, uikit.IconArrowUp, i18n.T("t_profiles_action_move_up"), false) {
+							})
+
+							uikit.RenderPillButton(p, "ed-prof-up-"+profCopy.ID, uikit.IconArrowUp, i18n.T("t_profiles_action_move_up"), false, func() {
 								m.moveConfigProfileAsync(ag, profCopy.ID, -1, false)
-							}
+							})
+
 						}
 						if profIdx < len(profs)-1 {
-							if uikit.RenderPillButton(c, p, "ed-prof-dn-"+profCopy.ID, uikit.IconChevronDown, i18n.T("t_profiles_action_move_down"), false) {
+							uikit.RenderPillButton(p, "ed-prof-dn-"+profCopy.ID, uikit.IconChevronDown, i18n.T("t_profiles_action_move_down"), false, func() {
 								m.moveConfigProfileAsync(ag, profCopy.ID, 1, false)
-							}
+							})
+
 						}
 					}
-					if uikit.RenderPillButton(c, p, "ed-prof-ed-"+profCopy.ID, uikit.IconEdit, i18n.T("t_profiles_action_edit"), false) {
+					uikit.RenderPillButton(p, "ed-prof-ed-"+profCopy.ID, uikit.IconEdit, i18n.T("t_profiles_action_edit"), false, func() {
 						m.openEditConfigProfileModal(ag, profCopy)
-					}
-					if uikit.RenderPillButton(c, p, "ed-prof-del-"+profCopy.ID, uikit.IconTrash, i18n.T("t_profiles_action_delete"), false) {
+					})
+
+					uikit.RenderPillButton(p, "ed-prof-del-"+profCopy.ID, uikit.IconTrash, i18n.T("t_profiles_action_delete"), false, func() {
 						m.confirm(host.ConfirmSpec{
 							Title:        i18n.T("t_profiles_confirm_delete_title"),
 							Message:      i18n.Tf("t_profiles_confirm_delete_msg", i18n.Args{"name": profCopy.Name}),
@@ -1338,38 +1408,43 @@ func (m *Module) renderEditorProfilesPanel(c *ui.Context, p uikit.Palette, ag re
 								m.deleteConfigProfileAsync(profCopy)
 							},
 						})
-					}
+					})
+
 				})
 			}
 		})
 	})
 }
 
-func renderProfileKindTag(c *ui.Context, p uikit.Palette, kind string) {
+func renderProfileKindTag(p uikit.Palette, kind string) {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "official":
-		uikit.RenderTinyTag(c, p, p.AccentSoft, p.Accent, i18n.T("t_profiles_kind_official"))
+		uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.T("t_profiles_kind_official"))
 	case "gateway":
-		uikit.RenderTinyTag(c, p, p.CyanSoft, p.Cyan, i18n.T("t_profiles_kind_gateway"))
+		uikit.RenderTinyTag(p, p.CyanSoft, p.Cyan, i18n.T("t_profiles_kind_gateway"))
 	default:
-		uikit.RenderTinyTag(c, p, p.Card, p.TextMuted, i18n.T("t_profiles_kind_custom"))
+		uikit.RenderTinyTag(p, p.Card, p.TextMuted, i18n.T("t_profiles_kind_custom"))
 	}
 }
 
-func renderModalCheckboxRow(c *ui.Context, p uikit.Palette, key, label string, checked bool) bool {
-	btn := ui.ButtonBase(c.Key(key)).FillWidth().Padding(4, 6).Radius(6).
-		AlignItems(ui.Center).Gap(8).Cursor(ui.CursorPointer).Label(label)
-	if btn.Hovered() {
-		btn.Background(p.Card)
-	}
+func renderModalCheckboxRow(p uikit.Palette, key, label string, checked bool, onToggle func()) {
+	btn := ui.ButtonBase().Key(key).Style(
+		s.Width(s.Fill), s.Padding(4, 6), s.Radius(6), s.Align(s.Center), s.Gap(8),
+		s.Cursor(s.CursorPointer), s.Hover(s.Background(p.Card)),
+	).Label(label)
 	btn.Children(func() {
-		box := ui.Box(c).Size(15, 15).Radius(4).Center().Shrink(0)
+		boxAttrs := []s.Attr{
+			uikit.SizeAttr(15, 15), s.Radius(4), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+			s.BorderWidth(1),
+		}
 		if checked {
-			box.Background(p.Accent).Border(1, p.Accent).Children(func() {
-				ui.Icon(c, uikit.IconCheck).Size(10, 10).TextColor(p.AccentText)
+			boxAttrs = append(boxAttrs, s.Background(p.Accent), s.BorderColor(p.Accent))
+			ui.Box().Style(boxAttrs...).Children(func() {
+				ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(10, 10), s.TextColor(p.AccentText))
 			})
 		} else {
-			box.Background(p.Card).Border(1, p.BorderStrong)
+			boxAttrs = append(boxAttrs, s.Background(p.Card), s.BorderColor(p.BorderStrong))
+			ui.Box().Style(boxAttrs...)
 		}
 		fg := p.TextSecondary
 		weight := 500
@@ -1377,273 +1452,379 @@ func renderModalCheckboxRow(c *ui.Context, p uikit.Palette, key, label string, c
 			fg = p.Text
 			weight = 600
 		}
-		ui.Text(c, label).FontSize(p.FS(11.5)).FontWeight(p.FW(weight)).TextColor(fg).Grow(1)
+
+		ui.Text(label).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(weight))), s.TextColor(fg), s.Grow(1))
 	})
-	return btn.Clicked()
+	if onToggle != nil {
+		btn.OnClick(uikit.Action(onToggle))
+	}
 }
 
-func (m *Module) renderConfigProfileModal(c *ui.Context, p uikit.Palette) {
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("cfgprof-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(32).Children(func() {
-			if !m.profileModal.Open {
-				return
-			}
-			back := ui.Box(c.Key("cfgprof-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(uikit.BackdropMotion)
-			if back.Clicked() {
+type profileModalBodyKey struct {
+	modalRev        uint64
+	agentKey        string
+	editID          string
+	mode            int
+	errMsg          string
+	showAPIKey      bool
+	officialDefault bool
+	backupCurrent   bool
+	applyNow        bool
+	pickerOpen      bool
+	fetching        bool
+	fetchErr        string
+	fetchResPtr     *endpointFetchResult
+	probing         bool
+	probeResPtr     *endpointProbeResult
+}
+
+func (m *Module) renderConfigProfileModal(p uikit.Palette) {
+	winSize := ui.Current().Size()
+	ui.Show(func() bool {
+		m.modalRev.Track()
+		return m.profileModal.Open
+	}, func() {
+		ui.Overlay(func() {
+			back := ui.Box().Key("cfgprof-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(32), uikit.BackdropMotion)
+			back.OnClick(m.modalRev.Action(func() {
 				m.profileModal.Open = false
-			}
-			ag, _, hasAgent := m.findAgentByKey(m.profileModal.AgentKey)
-			isEdit := strings.TrimSpace(m.profileModal.EditID) != ""
-			isUpstream := !isEdit && m.profileModal.Mode == 1
-			title := i18n.T("t_profiles_modal_title_save")
-			if isEdit {
-				title = i18n.T("t_profiles_modal_title_edit")
-			} else if isUpstream {
-				title = i18n.T("t_profiles_modal_title_add_upstream")
-			}
-			modalWidth := float32(480)
-			if isUpstream {
-				modalWidth = 560
+			}))
+
+			widthFn := func() float32 {
+				m.modalRev.Track()
+				isEdit := strings.TrimSpace(m.profileModal.EditID) != ""
+				w := float32(480)
+				if !isEdit && m.profileModal.Mode == 1 {
+					w = 560
+				}
+				if !m.isCJK() {
+					w += 40
+				}
+				winW := winSize.Get().Width
+				if winW > 0 && winW-32 < w {
+					w = max(float32(300), winW-32)
+				}
+				return w
 			}
 
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				panel := ui.Column(c.Key("cfgprof-panel")).Width(m.coreModalWidth(c, modalWidth, 40)).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(uikit.ModalMotion)
-				uikit.StyleFloatingPanel(panel, p, 13, false)
-				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-						if hasAgent {
-							uikit.RenderAgentIcon(c, p, ag.Spec.ID, 24)
-						}
-						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-							ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).SingleLine()
-							if hasAgent {
-								ui.Text(c, ag.Spec.Name+" · "+ag.Env.Label).FontSize(p.FS(11)).TextColor(p.TextMuted).SingleLine()
+			ui.Column().Key("cfgprof-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
+				panel := ui.Column().Key("cfgprof-panel").Selectable().Style(s.Width(widthFn), s.Overflow(s.Clip)).
+						Modal().Role(ui.RoleDialog).Label(i18n.T("t_profiles_modal_title_save"))
+					uikit.StyleFloatingPanel(panel, p, 13, false)
+					panel.Children(func() {
+						// 顶部标题栏（按模式/编辑态精准刷新）
+						ui.DynamicOn(func() [3]string {
+							m.modalRev.Track()
+							return [3]string{m.profileModal.AgentKey, m.profileModal.EditID, fmt.Sprintf("%d", m.profileModal.Mode)}
+						}, func(_ [3]string) {
+							ag, _, hasAgent := m.findAgentByKey(m.profileModal.AgentKey)
+							isEdit := strings.TrimSpace(m.profileModal.EditID) != ""
+							isUpstream := !isEdit && m.profileModal.Mode == 1
+							title := i18n.T("t_profiles_modal_title_save")
+							if isEdit {
+								title = i18n.T("t_profiles_modal_title_edit")
+							} else if isUpstream {
+								title = i18n.T("t_profiles_modal_title_add_upstream")
 							}
+							ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+								if hasAgent {
+									uikit.RenderAgentIcon(p, ag.Spec.ID, 24)
+								}
+								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+									ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
+									if hasAgent {
+										ui.Text(ag.Spec.Name+" · "+ag.Env.Label).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted), s.SingleLine(true))
+									}
+								})
+								uikit.RenderIconButton(p, "cfgprof-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
+									m.profileModal.Open = false
+									m.bumpModal()
+								})
+							})
 						})
-						if uikit.RenderIconButton(c, p, "cfgprof-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) {
-							m.profileModal.Open = false
-						}
-					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
 
-					ui.Scroll(c).FillWidth().MaxHeight(560).Children(func() {
-						ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-							if !isEdit && hasAgent {
-								prevMode := m.profileModal.Mode
-								ui.Segmented(c.Key("cfgprof-mode"), &m.profileModal.Mode,
-									i18n.T("t_profiles_modal_tab_capture"),
-									i18n.T("t_profiles_modal_tab_upstream"),
-								)
-								if m.profileModal.Mode != prevMode {
-									m.profileModal.ErrMsg = ""
-									if m.profileModal.Mode == 0 && strings.TrimSpace(m.profileModal.Name) == "" {
-										m.profileModal.Name = registry.SuggestProfileName(ag)
-									}
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+
+						// ScrollView 挂载在 DynamicOn 外部只挂载一次，滚距永不回顶
+						ui.ScrollView().Key("cfgprof-scroll").Style(s.Width(s.Fill), s.MaxHeight(560)).Children(func() {
+							ui.DynamicOn(func() profileModalBodyKey {
+								m.modalRev.Track()
+								return profileModalBodyKey{
+									modalRev:        m.modalRev.Peek(),
+									agentKey:        m.profileModal.AgentKey,
+									editID:          m.profileModal.EditID,
+									mode:            m.profileModal.Mode,
+									errMsg:          m.profileModal.ErrMsg,
+									showAPIKey:      m.profileModal.ShowAPIKey,
+									officialDefault: m.profileModal.OfficialDefault,
+									backupCurrent:   m.profileModal.BackupCurrent,
+									applyNow:        m.profileModal.ApplyNow,
+									pickerOpen:      m.profileTools.PickerOpen,
+									fetching:        m.profileTools.FetchingModels,
+									fetchErr:        m.profileTools.FetchErr,
+									fetchResPtr:     m.profileTools.FetchResult,
+									probing:         m.profileTools.Probing,
+									probeResPtr:     m.profileTools.ProbeResult,
 								}
-							}
+							}, func(_ profileModalBodyKey) {
+								ag, _, hasAgent := m.findAgentByKey(m.profileModal.AgentKey)
+								isEdit := strings.TrimSpace(m.profileModal.EditID) != ""
 
-							if m.profileModal.ErrMsg != "" {
-								ui.Text(c, m.profileModal.ErrMsg).FontSize(p.FS(12)).TextColor(p.Danger)
-							}
-
-							if !isEdit && m.profileModal.Mode == 1 && hasAgent {
-								presets := registry.PresetsForProtocol(ag.Spec.Protocol)
-								uikit.RenderFieldLabel(c, p, i18n.T("t_profiles_modal_presets_label"), "")
-								ui.Row(c).Gap(5).Wrap().Children(func() {
-									if uikit.RenderToggleChip(c, p, "cfgprof-pre-official", i18n.T("t_profiles_modal_preset_official"), m.profileModal.OfficialDefault) {
-										m.profileModal.OfficialDefault = true
-										m.profileModal.BaseURL = ""
-										m.profileModal.APIKey = ""
-										m.profileModal.Name = i18n.T("t_profiles_modal_preset_official")
-										m.profileModal.ErrMsg = ""
-									}
-									gwURL := m.gatewayProxyURLForAgent(ag)
-									gwActive := !m.profileModal.OfficialDefault && strings.EqualFold(strings.TrimRight(m.profileModal.BaseURL, "/"), strings.TrimRight(gwURL, "/"))
-									if uikit.RenderToggleChip(c, p, "cfgprof-pre-gw", i18n.T("t_profiles_modal_preset_gateway"), gwActive) {
-										m.profileModal.OfficialDefault = false
-										m.profileModal.BaseURL = gwURL
-										m.profileModal.APIKey = m.gatewayClientKey()
-										m.profileModal.Name = i18n.T("t_profiles_modal_preset_gateway")
-										m.profileModal.ErrMsg = ""
-									}
-									limit := min(len(presets), 6)
-									for _, pre := range presets[:limit] {
-										if pre.ID == "agentdeck_gateway" {
-											continue
-										}
-										u := pre.BaseURLs[ag.Spec.Protocol]
-										if u == "" {
-											continue
-										}
-										active := !m.profileModal.OfficialDefault && strings.EqualFold(strings.TrimRight(m.profileModal.BaseURL, "/"), strings.TrimRight(u, "/"))
-										if uikit.RenderToggleChip(c, p, "cfgprof-pre-"+pre.ID, agentsPresetLabel(pre), active) {
-											m.profileModal.OfficialDefault = false
-											m.profileModal.BaseURL = u
-											m.profileModal.Name = agentsPresetLabel(pre)
-											if dm := pre.DefaultModels[ag.Spec.Protocol]; dm != "" {
-												m.profileModal.Model = dm
-											}
-											if fm := pre.FastModels[ag.Spec.Protocol]; fm != "" {
-												m.profileModal.FastModel = fm
-											}
-											if pre.WireAPI != "" {
-												m.profileModal.WireAPI = pre.WireAPI
-											}
+								ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+									if !isEdit && hasAgent {
+										modeSig := uikit.BindInt(&m.profileModal.Mode, func(v int) {
 											m.profileModal.ErrMsg = ""
-										}
-									}
-								})
-
-								uikit.RenderFieldLabel(c, p, i18n.T("t_profiles_modal_name_label"), "")
-								uikit.RenderStyledInput(c, p, "cfgprof-name", &m.profileModal.Name, i18n.T("t_profiles_modal_name_placeholder"), i18n.T("t_profiles_modal_name_aria"), false)
-
-								uikit.RenderFieldLabel(c, p, i18n.T("t_profiles_modal_baseurl_label"), "")
-								prevBase := m.profileModal.BaseURL
-								ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-									uikit.RenderStyledInput(c, p, "cfgprof-baseurl", &m.profileModal.BaseURL, i18n.T("t_profiles_modal_baseurl_placeholder"), i18n.T("t_agents_form_base_url_aria"), false)
-								})
-								if m.profileModal.BaseURL != prevBase && strings.TrimSpace(m.profileModal.BaseURL) != "" {
-									m.profileModal.OfficialDefault = false
-								}
-
-								ui.Row(c).AlignItems(ui.Center).Children(func() {
-									ui.Text(c, i18n.T("t_profiles_modal_apikey_label")).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Text).Grow(1)
-									eyeLbl := i18n.T("t_agents_form_show_key")
-									if m.profileModal.ShowAPIKey {
-										eyeLbl = i18n.T("t_agents_form_hide_key")
-									}
-									if uikit.RenderToggleChip(c, p, "cfgprof-toggle-key", eyeLbl, m.profileModal.ShowAPIKey) {
-										m.profileModal.ShowAPIKey = !m.profileModal.ShowAPIKey
-									}
-								})
-								ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-									previousKey := m.profileModal.APIKey
-									uikit.RenderStyledInput(c, p, "cfgprof-apikey", &m.profileModal.APIKey, i18n.T("t_profiles_modal_apikey_placeholder"), i18n.T("t_agents_form_api_key_aria"), !m.profileModal.ShowAPIKey)
-									if ag.Spec.ID == "codex" && previousKey != m.profileModal.APIKey && m.profileModal.APIKey != "" {
-										m.profileModal.AuthMode = "api_key"
-									}
-								})
-
-								if ag.Spec.ID == "codex" {
-									uikit.RenderFieldLabel(c, p, i18n.T("t_agents_form_auth_mode"), "")
-									ui.Row(c).Gap(6).Wrap().Children(func() {
-										for _, choice := range []struct{ mode, key string }{
-											{"api_key", "t_agents_form_api_key"},
-											{"chatgpt", "t_agents_auth_badge_chatgpt_oauth"},
-											{"none", "t_agents_auth_no_credentials"},
-										} {
-											active := m.profileModal.AuthMode == choice.mode || (choice.mode == "api_key" && m.profileModal.AuthMode == "")
-											if uikit.RenderToggleChip(c, p, "cfgprof-auth-"+choice.mode, i18n.T(choice.key), active) {
-												m.profileModal.AuthMode = choice.mode
-												if choice.mode != "api_key" {
-													m.profileModal.APIKey = ""
-												}
+											if v == 0 && strings.TrimSpace(m.profileModal.Name) == "" {
+												m.profileModal.Name = registry.SuggestProfileName(ag)
 											}
-										}
-									})
-								}
-
-								m.renderEndpointToolbar(c, p, &m.profileTools, endpointToolTarget{
-									Scope:      "profile",
-									ContextKey: ag.Key + ":profile",
-									Protocol:   ag.Spec.Protocol,
-									BaseURL:    &m.profileModal.BaseURL,
-									APIKey:     &m.profileModal.APIKey,
-									Model:      &m.profileModal.Model,
-									FastModel:  &m.profileModal.FastModel,
-									Name:       &m.profileModal.Name,
-									WireAPI:    &m.profileModal.WireAPI,
-									OnURLChanged: func() {
-										m.profileModal.OfficialDefault = false
-										m.profileModal.ErrMsg = ""
-									},
-								})
-
-								ui.Row(c).Gap(10).Children(func() {
-									ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-										uikit.RenderFieldLabel(c, p, i18n.T("t_profiles_modal_model_label"), "")
-										ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-											uikit.RenderStyledInput(c, p, "cfgprof-model", &m.profileModal.Model, i18n.T("t_profiles_modal_model_placeholder"), i18n.T("t_agents_form_model_aria"), false)
+											m.bumpModal()
 										})
-									})
-									ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-										uikit.RenderFieldLabel(c, p, i18n.T("t_profiles_modal_note_label"), "")
-										uikit.RenderStyledInput(c, p, "cfgprof-note", &m.profileModal.Note, i18n.T("t_profiles_modal_note_placeholder"), i18n.T("t_profiles_modal_note_aria"), false)
-									})
-								})
-
-								ui.Column(c).Gap(6).Padding(8, 10).Radius(8).Background(p.SurfaceSub).Children(func() {
-									if renderModalCheckboxRow(c, p, "cfgprof-bak-cur", i18n.T("t_profiles_modal_backup_current"), m.profileModal.BackupCurrent) {
-										m.profileModal.BackupCurrent = !m.profileModal.BackupCurrent
+										ui.Segmented(modeSig,
+											i18n.T("t_profiles_modal_tab_capture"),
+											i18n.T("t_profiles_modal_tab_upstream"),
+										).Key("cfgprof-mode")
 									}
-									if renderModalCheckboxRow(c, p, "cfgprof-apply-now", i18n.T("t_profiles_modal_apply_now"), m.profileModal.ApplyNow) {
-										m.profileModal.ApplyNow = !m.profileModal.ApplyNow
+
+									if m.profileModal.ErrMsg != "" {
+										ui.Text(m.profileModal.ErrMsg).Style(s.FontSize(p.FS(12)), s.TextColor(p.Danger))
 									}
-								})
-							} else {
-								uikit.RenderFieldLabel(c, p, i18n.T("t_profiles_modal_name_label"), "")
-								uikit.RenderStyledInput(c, p, "cfgprof-name", &m.profileModal.Name, i18n.T("t_profiles_modal_name_placeholder"), i18n.T("t_profiles_modal_name_aria"), false)
 
-								ui.Row(c).Gap(5).Wrap().Children(func() {
-									for _, qk := range []string{
-										"t_profiles_modal_quick_official",
-										"t_profiles_modal_quick_company",
-										"t_profiles_modal_quick_personal",
-										"t_profiles_modal_quick_gateway",
-									} {
-										lbl := i18n.T(qk)
-										if uikit.RenderToggleChip(c, p, "cfgprof-q-"+qk, lbl, strings.TrimSpace(m.profileModal.Name) == lbl) {
-											m.profileModal.Name = lbl
-											m.profileModal.ErrMsg = ""
-										}
-									}
-								})
+									if !isEdit && m.profileModal.Mode == 1 && hasAgent {
+										presets := registry.PresetsForProtocol(ag.Spec.Protocol)
+										officialSig := ui.NewSignal(m.profileModal.OfficialDefault)
+										codexAuthSig := ui.NewSignal(m.profileModal.AuthMode)
+										baseURLSig := uikit.BindString(&m.profileModal.BaseURL, func(v string) {
+											if strings.TrimSpace(v) != "" && m.profileModal.OfficialDefault {
+												m.profileModal.OfficialDefault = false
+												officialSig.Set(false)
+											}
+										})
+										apiKeySig := uikit.BindString(&m.profileModal.APIKey, func(v string) {
+											if ag.Spec.ID == "codex" && v != "" {
+												m.profileModal.AuthMode = "api_key"
+												codexAuthSig.Set("api_key")
+											}
+										})
 
-								uikit.RenderFieldLabel(c, p, i18n.T("t_profiles_modal_note_label"), "")
-								uikit.RenderStyledInput(c, p, "cfgprof-note", &m.profileModal.Note, i18n.T("t_profiles_modal_note_placeholder"), i18n.T("t_profiles_modal_note_aria"), false)
+										uikit.RenderFieldLabel(p, i18n.T("t_profiles_modal_presets_label"), "")
+										ui.Row().Style(s.Gap(5), s.Wrap(true)).Children(func() {
+											ui.DynamicOn(officialSig.Get, func(isOfficial bool) {
+												uikit.RenderToggleChip(p, "cfgprof-pre-official", i18n.T("t_profiles_modal_preset_official"), isOfficial, func() {
+													m.profileModal.OfficialDefault = true
+													m.profileModal.BaseURL = ""
+													m.profileModal.APIKey = ""
+													m.profileModal.Name = i18n.T("t_profiles_modal_preset_official")
+													m.profileModal.ErrMsg = ""
+													m.bumpModal()
+												})
+											})
 
-								if !isEdit && hasAgent {
-									targets := registry.ProfileTargetFiles(ag)
-									if len(targets) > 0 {
-										ui.Column(c).Gap(5).Padding(8, 10).Radius(8).Background(p.SurfaceSub).Children(func() {
-											ui.Text(c, i18n.T("t_profiles_modal_files_label")).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextSecondary)
-											for _, f := range targets {
-												exists := f.Exists
-												if m.isDemo() {
-													_, exists = m.demoFiles[f.AbsPath]
+											gwURL := m.gatewayProxyURLForAgent(ag)
+											gwActive := !m.profileModal.OfficialDefault && strings.EqualFold(strings.TrimRight(m.profileModal.BaseURL, "/"), strings.TrimRight(gwURL, "/"))
+											uikit.RenderToggleChip(p, "cfgprof-pre-gw", i18n.T("t_profiles_modal_preset_gateway"), gwActive, func() {
+												m.profileModal.OfficialDefault = false
+												m.profileModal.BaseURL = gwURL
+												m.profileModal.APIKey = m.gatewayClientKey()
+												m.profileModal.Name = i18n.T("t_profiles_modal_preset_gateway")
+												m.profileModal.ErrMsg = ""
+												m.bumpModal()
+											})
+
+											limit := min(len(presets), 6)
+											for _, pre := range presets[:limit] {
+												preCopy := pre
+												if preCopy.ID == "agentdeck_gateway" {
+													continue
 												}
-												ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-													ui.Text(c, filepath.Base(f.AbsPath)).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).Direction(ui.LeftToRight).Grow(1).SingleLine()
-													if exists {
-														uikit.RenderTinyTag(c, p, p.SuccessSoft, p.Success, i18n.T("t_profiles_modal_file_exists"))
-													} else {
-														uikit.RenderTinyTag(c, p, p.Card, p.TextMuted, i18n.T("t_profiles_modal_file_missing"))
+												u := preCopy.BaseURLs[ag.Spec.Protocol]
+												if u == "" {
+													continue
+												}
+												active := !m.profileModal.OfficialDefault && strings.EqualFold(strings.TrimRight(m.profileModal.BaseURL, "/"), strings.TrimRight(u, "/"))
+												uikit.RenderToggleChip(p, "cfgprof-pre-"+preCopy.ID, agentsPresetLabel(preCopy), active, func() {
+													m.profileModal.OfficialDefault = false
+													m.profileModal.BaseURL = u
+													m.profileModal.Name = agentsPresetLabel(preCopy)
+													if dm := preCopy.DefaultModels[ag.Spec.Protocol]; dm != "" {
+														m.profileModal.Model = dm
 													}
+													if fm := preCopy.FastModels[ag.Spec.Protocol]; fm != "" {
+														m.profileModal.FastModel = fm
+													}
+													if preCopy.WireAPI != "" {
+														m.profileModal.WireAPI = preCopy.WireAPI
+													}
+													m.profileModal.ErrMsg = ""
+													m.bumpModal()
 												})
 											}
 										})
+
+										uikit.RenderFieldLabel(p, i18n.T("t_profiles_modal_name_label"), "")
+										uikit.RenderStyledInput(p, "cfgprof-name", &m.profileModal.Name, i18n.T("t_profiles_modal_name_placeholder"), i18n.T("t_profiles_modal_name_aria"), false)
+
+										uikit.RenderFieldLabel(p, i18n.T("t_profiles_modal_baseurl_label"), "")
+										ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+											renderStyledInputSig(p, "cfgprof-baseurl", baseURLSig, i18n.T("t_profiles_modal_baseurl_placeholder"), i18n.T("t_agents_form_base_url_aria"), false)
+										})
+
+										ui.Row().Style(s.Align(s.Center)).Children(func() {
+											ui.Text(i18n.T("t_profiles_modal_apikey_label")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1))
+											eyeLbl := i18n.T("t_agents_form_show_key")
+											if m.profileModal.ShowAPIKey {
+												eyeLbl = i18n.T("t_agents_form_hide_key")
+											}
+											uikit.RenderToggleChip(p, "cfgprof-toggle-key", eyeLbl, m.profileModal.ShowAPIKey, func() {
+												m.profileModal.ShowAPIKey = !m.profileModal.ShowAPIKey
+												m.bumpModal()
+											})
+										})
+										ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+											renderStyledInputSig(p, "cfgprof-apikey", apiKeySig, i18n.T("t_profiles_modal_apikey_placeholder"), i18n.T("t_agents_form_api_key_aria"), !m.profileModal.ShowAPIKey)
+										})
+
+										if ag.Spec.ID == "codex" {
+											uikit.RenderFieldLabel(p, i18n.T("t_agents_form_auth_mode"), "")
+											ui.DynamicOn(codexAuthSig.Get, func(curAuth string) {
+												ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
+													for _, choice := range []struct{ mode, key string }{
+														{"api_key", "t_agents_form_api_key"},
+														{"chatgpt", "t_agents_auth_badge_chatgpt_oauth"},
+														{"none", "t_agents_auth_no_credentials"},
+													} {
+														ch := choice
+														active := curAuth == ch.mode || (ch.mode == "api_key" && curAuth == "")
+														uikit.RenderToggleChip(p, "cfgprof-auth-"+ch.mode, i18n.T(ch.key), active, func() {
+															m.profileModal.AuthMode = ch.mode
+															codexAuthSig.Set(ch.mode)
+															if ch.mode != "api_key" {
+																m.profileModal.APIKey = ""
+																apiKeySig.Set("")
+															}
+															uikit.MarkScopedUpdate()
+														})
+													}
+												})
+											})
+										}
+
+										m.renderEndpointToolbar(p, &m.profileTools, endpointToolTarget{
+											Scope:      "profile",
+											ContextKey: ag.Key + ":profile",
+											Protocol:   ag.Spec.Protocol,
+											BaseURL:    &m.profileModal.BaseURL,
+											APIKey:     &m.profileModal.APIKey,
+											Model:      &m.profileModal.Model,
+											FastModel:  &m.profileModal.FastModel,
+											Name:       &m.profileModal.Name,
+											WireAPI:    &m.profileModal.WireAPI,
+											OnURLChanged: func() {
+												m.profileModal.OfficialDefault = false
+												m.profileModal.ErrMsg = ""
+											},
+										})
+
+										ui.Row().Style(s.Gap(10)).Children(func() {
+											ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+												uikit.RenderFieldLabel(p, i18n.T("t_profiles_modal_model_label"), "")
+												ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+													uikit.RenderStyledInput(p, "cfgprof-model", &m.profileModal.Model, i18n.T("t_profiles_modal_model_placeholder"), i18n.T("t_agents_form_model_aria"), false)
+												})
+											})
+											ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+												uikit.RenderFieldLabel(p, i18n.T("t_profiles_modal_note_label"), "")
+												uikit.RenderStyledInput(p, "cfgprof-note", &m.profileModal.Note, i18n.T("t_profiles_modal_note_placeholder"), i18n.T("t_profiles_modal_note_aria"), false)
+											})
+										})
+
+										ui.Column().Style(s.Gap(6), s.Padding(8, 10), s.Radius(8), s.Background(p.SurfaceSub)).Children(func() {
+											renderModalCheckboxRow(p, "cfgprof-bak-cur", i18n.T("t_profiles_modal_backup_current"), m.profileModal.BackupCurrent, func() {
+												m.profileModal.BackupCurrent = !m.profileModal.BackupCurrent
+												m.bumpModal()
+											})
+											renderModalCheckboxRow(p, "cfgprof-apply-now", i18n.T("t_profiles_modal_apply_now"), m.profileModal.ApplyNow, func() {
+												m.profileModal.ApplyNow = !m.profileModal.ApplyNow
+												m.bumpModal()
+											})
+										})
+									} else {
+										uikit.RenderFieldLabel(p, i18n.T("t_profiles_modal_name_label"), "")
+										uikit.RenderStyledInput(p, "cfgprof-name", &m.profileModal.Name, i18n.T("t_profiles_modal_name_placeholder"), i18n.T("t_profiles_modal_name_aria"), false)
+
+										ui.Row().Style(s.Gap(5), s.Wrap(true)).Children(func() {
+											for _, qk := range []string{
+												"t_profiles_modal_quick_official",
+												"t_profiles_modal_quick_company",
+												"t_profiles_modal_quick_personal",
+												"t_profiles_modal_quick_gateway",
+											} {
+												lbl := i18n.T(qk)
+												uikit.RenderToggleChip(p, "cfgprof-q-"+qk, lbl, strings.TrimSpace(m.profileModal.Name) == lbl, func() {
+													m.profileModal.Name = lbl
+													m.profileModal.ErrMsg = ""
+													m.bumpModal()
+												})
+											}
+										})
+
+										uikit.RenderFieldLabel(p, i18n.T("t_profiles_modal_note_label"), "")
+										uikit.RenderStyledInput(p, "cfgprof-note", &m.profileModal.Note, i18n.T("t_profiles_modal_note_placeholder"), i18n.T("t_profiles_modal_note_aria"), false)
+
+										if !isEdit && hasAgent {
+											targets := registry.ProfileTargetFiles(ag)
+											if len(targets) > 0 {
+												ui.Column().Style(s.Gap(5), s.Padding(8, 10), s.Radius(8), s.Background(p.SurfaceSub)).Children(func() {
+													ui.Text(i18n.T("t_profiles_modal_files_label")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
+													for _, f := range targets {
+														exists := f.Exists
+														if m.isDemo() {
+															_, exists = m.demoFiles[f.AbsPath]
+														}
+														ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+															ui.Text(filepath.Base(f.AbsPath)).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+															if exists {
+																uikit.RenderTinyTag(p, p.SuccessSoft, p.Success, i18n.T("t_profiles_modal_file_exists"))
+															} else {
+																uikit.RenderTinyTag(p, p.Card, p.TextMuted, i18n.T("t_profiles_modal_file_missing"))
+															}
+														})
+													}
+												})
+											}
+										}
 									}
+								})
+							})
+						})
+
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+
+						ui.DynamicOn(func() [3]bool {
+							m.modalRev.Track()
+							isEdit := strings.TrimSpace(m.profileModal.EditID) != ""
+							isUpstream := !isEdit && m.profileModal.Mode == 1
+							return [3]bool{isEdit, isUpstream, m.profileModal.ApplyNow}
+						}, func(flags [3]bool) {
+							ui.Row().Style(s.Padding(10, 16), s.Gap(8), s.Background(p.Card)).Children(func() {
+								ui.Spacer()
+								uikit.RenderPillButton(p, "cfgprof-cancel", nil, i18n.T("t_modals_action_cancel"), false, func() {
+									m.profileModal.Open = false
+									m.bumpModal()
+								})
+
+								saveBtnLbl := i18n.T("t_profiles_modal_save")
+								if flags[1] && flags[2] {
+									saveBtnLbl = i18n.T("t_profiles_modal_save_and_switch")
 								}
-							}
+								uikit.RenderPrimaryAction(p, "cfgprof-save", uikit.IconCheck, saveBtnLbl, func() {
+									m.submitConfigProfileModal()
+									m.bumpModal()
+									m.bumpList()
+									m.bumpEditor()
+								})
+							})
 						})
 					})
-
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).Background(p.Card).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "cfgprof-cancel", nil, i18n.T("t_modals_action_cancel"), false) {
-							m.profileModal.Open = false
-						}
-						saveBtnLbl := i18n.T("t_profiles_modal_save")
-						if isUpstream && m.profileModal.ApplyNow {
-							saveBtnLbl = i18n.T("t_profiles_modal_save_and_switch")
-						}
-						if uikit.RenderPrimaryAction(c, p, "cfgprof-save", uikit.IconCheck, saveBtnLbl) {
-							m.submitConfigProfileModal()
-						}
-					})
-				})
 			})
 		})
 	})

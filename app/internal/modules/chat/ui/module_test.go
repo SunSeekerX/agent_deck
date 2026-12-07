@@ -24,6 +24,7 @@ import (
 	"agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
+	chatarena "agent_deck/internal/modules/chat"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
@@ -94,7 +95,7 @@ func (f *fakeHost) Toast(spec host.ToastSpec) {
 	defer f.mu.Unlock()
 	f.toasts = append(f.toasts, spec)
 }
-func (f *fakeHost) Notify(host.NotificationSpec)              {}
+func (f *fakeHost) Notify(host.NotificationSpec)                        {}
 func (f *fakeHost) TrackFeature(string, string, string, map[string]any) {}
 func (f *fakeHost) UpdateUI(fn func()) {
 	if fn == nil {
@@ -121,25 +122,25 @@ func (f *fakeHost) SaveConfigAsync() {
 	f.saveConfigCnt++
 	f.mu.Unlock()
 }
-func (f *fakeHost) Layout() appcfg.DataLayout     { return appcfg.DataLayout{} }
-func (f *fakeHost) DataDir() string               { return f.dataDir }
-func (f *fakeHost) SnapDir() string               { return f.snapDir }
-func (f *fakeHost) ConfigPath() string            { return f.cfgPath }
-func (f *fakeHost) Hub() *storage.Hub             { return nil }
-func (f *fakeHost) Writable() bool                { return true }
-func (f *fakeHost) IsDemo() bool                  { return f.demo }
-func (f *fakeHost) IsDev() bool                   { return false }
-func (f *fakeHost) DisableDesktop() bool          { return true }
-func (f *fakeHost) IsRTL() bool                   { return false }
-func (f *fakeHost) IsCJK() bool                   { return false }
-func (f *fakeHost) EffectiveLocale() string       { return "en" }
-func (f *fakeHost) StartedAt() time.Time          { return time.Now() }
-func (f *fakeHost) Query() string                 { return "" }
-func (f *fakeHost) SetQuery(string)               {}
-func (f *fakeHost) Window() *mygo.Window          { return nil }
-func (f *fakeHost) Overlays() *host.OverlayStack  { return f.overlays }
-func (f *fakeHost) Events() *uistore.EventBus     { return f.events }
-func (f *fakeHost) Services() *host.ServiceStore  { return f.services }
+func (f *fakeHost) Layout() appcfg.DataLayout    { return appcfg.DataLayout{} }
+func (f *fakeHost) DataDir() string              { return f.dataDir }
+func (f *fakeHost) SnapDir() string              { return f.snapDir }
+func (f *fakeHost) ConfigPath() string           { return f.cfgPath }
+func (f *fakeHost) Hub() *storage.Hub            { return nil }
+func (f *fakeHost) Writable() bool               { return true }
+func (f *fakeHost) IsDemo() bool                 { return f.demo }
+func (f *fakeHost) IsDev() bool                  { return false }
+func (f *fakeHost) DisableDesktop() bool         { return true }
+func (f *fakeHost) IsRTL() bool                  { return false }
+func (f *fakeHost) IsCJK() bool                  { return false }
+func (f *fakeHost) EffectiveLocale() string      { return "en" }
+func (f *fakeHost) StartedAt() time.Time         { return time.Now() }
+func (f *fakeHost) Query() string                { return "" }
+func (f *fakeHost) SetQuery(string)              {}
+func (f *fakeHost) Window() *mygo.Window         { return nil }
+func (f *fakeHost) Overlays() *host.OverlayStack { return f.overlays }
+func (f *fakeHost) Events() *uistore.EventBus    { return f.events }
+func (f *fakeHost) Services() *host.ServiceStore { return f.services }
 func (f *fakeHost) SaveQueues() *host.SaveCoordinator {
 	return f.saveQueues
 }
@@ -209,13 +210,13 @@ type fakeGatewayPort struct {
 	addr    string
 }
 
-func (p *fakeGatewayPort) Running() bool                        { return p.running }
-func (p *fakeGatewayPort) Addr() string                         { return p.addr }
-func (p *fakeGatewayPort) Start() error                         { p.running = true; return nil }
-func (p *fakeGatewayPort) Stop() error                          { p.running = false; return nil }
-func (p *fakeGatewayPort) Reload()                              {}
-func (p *fakeGatewayPort) RecentLogs() []model.GatewayLogRow    { return nil }
-func (p *fakeGatewayPort) Stats() model.GatewayStatsSummary     { return model.GatewayStatsSummary{} }
+func (p *fakeGatewayPort) Running() bool                     { return p.running }
+func (p *fakeGatewayPort) Addr() string                      { return p.addr }
+func (p *fakeGatewayPort) Start() error                      { p.running = true; return nil }
+func (p *fakeGatewayPort) Stop() error                       { p.running = false; return nil }
+func (p *fakeGatewayPort) Reload()                           {}
+func (p *fakeGatewayPort) RecentLogs() []model.GatewayLogRow { return nil }
+func (p *fakeGatewayPort) Stats() model.GatewayStatsSummary  { return model.GatewayStatsSummary{} }
 func (p *fakeGatewayPort) HourlyBuckets(int) ([]storage.HourlyBucket, error) {
 	return nil, nil
 }
@@ -306,11 +307,11 @@ func TestChatFeatureContractAndLifecycle(t *testing.T) {
 	if len(cmds) < 2 {
 		t.Fatalf("expected at least 2 commands, got %d", len(cmds))
 	}
-	cmds[1].Execute(nil)
+	cmds[1].Execute()
 	if m.state.SubTab != SubTabHandoff || h.ActiveModule() != host.ModuleChat {
 		t.Fatalf("open_handoff command did not switch subtab/module: tab=%d active=%q", m.state.SubTab, h.ActiveModule())
 	}
-	cmds[0].Execute(nil)
+	cmds[0].Execute()
 	if m.state.SubTab != SubTabArena {
 		t.Fatalf("open_arena command did not switch to arena tab")
 	}
@@ -724,8 +725,8 @@ func TestChatHeadlessRenderArenaAndHandoff(t *testing.T) {
 
 	for _, pal := range palettes {
 		p := pal
-		tester := ui.NewTester(func(c *ui.Context) {
-			m.Render(c, p)
+		tester := ui.NewTester(func() {
+			m.Render(p)
 		}, 1360, 860)
 
 		// 1. Arena idle + expanded system prompt + populated column responses (done, winner, error)
@@ -816,5 +817,315 @@ func TestChatLayerBoundaryAndNoHardcodedCJK(t *testing.T) {
 			}
 			return true
 		})
+	}
+}
+
+type stubChatDispatchPort struct {
+	pasted  []string
+	ran     []string
+	pasteOK bool
+	runOK   bool
+}
+
+func (s *stubChatDispatchPort) DispatchTerminalCommandLine(string) error           { return nil }
+func (s *stubChatDispatchPort) ValidateTerminalCommandLine(string) (string, error) { return "", nil }
+func (s *stubChatDispatchPort) ToggleQuakeTerminal()                               {}
+func (s *stubChatDispatchPort) PasteIntoActiveTerminal(text string) bool {
+	s.pasted = append(s.pasted, text)
+	return s.pasteOK
+}
+func (s *stubChatDispatchPort) RunInNewTerminal(command string) bool {
+	s.ran = append(s.ran, command)
+	return s.runOK
+}
+func (s *stubChatDispatchPort) ActiveTerminalCWD() string { return "" }
+
+func TestChatMarkdownCodeTerminalActions(t *testing.T) {
+	h := newFakeHost(t, true)
+	var fallbackOpened []host.TerminalLaunchRequest
+	h.termPort = host.TerminalPortFunc(func(req host.TerminalLaunchRequest) error {
+		fallbackOpened = append(fallbackOpened, req)
+		return nil
+	})
+	var pasteEvents []string
+	uistore.Subscribe(h.Events(), func(ev host.TerminalPasteRequestEvent) {
+		pasteEvents = append(pasteEvents, ev.Text)
+	})
+
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+
+	if opts := m.markdownOptions(uikit.PaletteFor(true)); opts == nil || opts.CodeBlock == nil {
+		t.Fatal("expected markdownOptions with custom CodeBlock renderer")
+	}
+
+	// Without dispatch port registered: paste publishes event without trailing newline; run opens TerminalPort.
+	m.pasteMarkdownCodeToTerminal("git status\r\n")
+	if len(pasteEvents) != 1 || pasteEvents[0] != "git status" {
+		t.Fatalf("expected TerminalPasteRequestEvent fallback without newline, got %#v", pasteEvents)
+	}
+	m.runMarkdownCodeInTerminal("echo hi\n")
+	if len(fallbackOpened) != 1 || fallbackOpened[0].Command != "echo hi" {
+		t.Fatalf("expected TerminalPort fallback command 'echo hi', got %+v", fallbackOpened)
+	}
+
+	// With dispatch port registered: both paste and run go through dispatch port first.
+	dp := &stubChatDispatchPort{pasteOK: true, runOK: true}
+	host.ProvideService[host.TerminalCommandDispatchPort](h, dp)
+	m.pasteMarkdownCodeToTerminal("go version\n")
+	m.runMarkdownCodeInTerminal("go env\r\n")
+	if len(dp.pasted) != 1 || dp.pasted[0] != "go version" {
+		t.Fatalf("expected dispatch paste 'go version', got %#v", dp.pasted)
+	}
+	if len(dp.ran) != 1 || dp.ran[0] != "go env" {
+		t.Fatalf("expected dispatch run 'go env', got %#v", dp.ran)
+	}
+}
+
+func TestSplitCompletedMarkdownBlocks(t *testing.T) {
+	if comp, tail := splitCompletedMarkdownBlocks(""); len(comp) != 0 || tail != "" {
+		t.Fatalf("empty input: got comp=%v tail=%q", comp, tail)
+	}
+
+	if comp, tail := splitCompletedMarkdownBlocks("Hello streaming world"); len(comp) != 0 || tail != "Hello streaming world" {
+		t.Fatalf("single block: got comp=%v tail=%q", comp, tail)
+	}
+
+	// Open backtick fence with blank line inside must NEVER be split mid-fence.
+	openFence := "Intro paragraph\n\n```go\nfunc foo() {\n\n\treturn\n}"
+	comp, tail := splitCompletedMarkdownBlocks(openFence)
+	if len(comp) != 1 || comp[0] != "Intro paragraph" {
+		t.Fatalf("open fence completed mismatch: %#v", comp)
+	}
+	if tail != "```go\nfunc foo() {\n\n\treturn\n}" {
+		t.Fatalf("open fence tail mismatch: %q", tail)
+	}
+
+	// Closed tilde fence containing backticks and blank lines completes cleanly at blank line after close.
+	closedTilde := "~~~~md\n```inner```\n\n~~~~\n\nTrailing tail"
+	comp, tail = splitCompletedMarkdownBlocks(closedTilde)
+	if len(comp) != 1 || comp[0] != "~~~~md\n```inner```\n\n~~~~" || tail != "Trailing tail" {
+		t.Fatalf("closed tilde fence mismatch: comp=%#v tail=%q", comp, tail)
+	}
+
+	// Inline triple backtick code span on a single line must not open a fence.
+	inlineTriple := "```inline```\n\nSecond paragraph"
+	comp, tail = splitCompletedMarkdownBlocks(inlineTriple)
+	if len(comp) != 1 || comp[0] != "```inline```" || tail != "Second paragraph" {
+		t.Fatalf("inline triple backtick mismatch: comp=%#v tail=%q", comp, tail)
+	}
+
+	// Trailing blank line completes block with empty tail.
+	comp, tail = splitCompletedMarkdownBlocks("First\r\n\r\n")
+	if len(comp) != 1 || comp[0] != "First" || tail != "" {
+		t.Fatalf("trailing CRLF blank mismatch: comp=%#v tail=%q", comp, tail)
+	}
+}
+
+func TestArenaStreamCoalescerBatchingAndDone(t *testing.T) {
+	c := newArenaStreamCoalescer([]chatarena.ArenaColumn{
+		{ID: "col-1"},
+		{ID: "col-2"},
+	})
+	if snaps := c.DrainDirty(); len(snaps) != 0 {
+		t.Fatalf("expected empty drain initially, got %+v", snaps)
+	}
+
+	c.Append("col-1", "Hello ")
+	c.Append("col-1", "world")
+	c.Append("col-2", "Alpha")
+	snaps := c.DrainDirty()
+	if len(snaps) != 2 || snaps[0].colID != "col-1" || snaps[0].content != "Hello world" || snaps[1].content != "Alpha" {
+		t.Fatalf("unexpected first drain: %+v", snaps)
+	}
+	if snaps2 := c.DrainDirty(); len(snaps2) != 0 {
+		t.Fatalf("expected second drain empty when no new chunks arrived, got %+v", snaps2)
+	}
+
+	c.Append("col-1", "!")
+	doneContent := c.MarkDone("col-1")
+	if doneContent != "Hello world!" {
+		t.Fatalf("MarkDone content = %q, want 'Hello world!'", doneContent)
+	}
+	c.Append("col-1", "ignored-after-done")
+	if snaps3 := c.DrainDirty(); len(snaps3) != 0 {
+		t.Fatalf("expected no dirty snapshot after MarkDone, got %+v", snaps3)
+	}
+}
+
+func TestChatCachesMarkdownOptionsSourcesAndSessions(t *testing.T) {
+	prevLocale := i18n.Active()
+	defer i18n.SetActive(prevLocale)
+	i18n.SetActive("en")
+
+	h := newFakeHost(t, false)
+	gw := &fakeGatewayPort{running: false, addr: "127.0.0.1:18789"}
+	host.ProvideService[host.GatewayRuntimePort](h, gw)
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer func() { _ = m.Shutdown(context.Background()) }()
+
+	// 1. markdownOptions caches by palette/locale.
+	darkPal := uikit.ObsidianDarkPalette()
+	lightPal := uikit.SoftLightPalette()
+	opt1 := m.markdownOptions(darkPal)
+	opt2 := m.markdownOptions(darkPal)
+	if opt1 != opt2 {
+		t.Fatal("expected cached *markdown.Options pointer on identical palette and locale")
+	}
+	opt3 := m.markdownOptions(lightPal)
+	if opt3 == opt1 {
+		t.Fatal("expected new *markdown.Options when palette dark mode changes")
+	}
+	i18n.SetActive("zh-CN")
+	opt4 := m.markdownOptions(lightPal)
+	if opt4 == opt3 {
+		t.Fatal("expected new *markdown.Options when locale changes")
+	}
+	i18n.SetActive("en")
+
+	// 2. collectArenaModelSources caches and invalidates on ConfigChangedEvent / GatewayStateChangedEvent.
+	s1 := m.collectArenaModelSources()
+	s2 := m.collectArenaModelSources()
+	if len(s1) == 0 || &s1[0] != &s2[0] {
+		t.Fatal("expected collectArenaModelSources to return cached slice between events")
+	}
+	h.UpdateConfig(func(cfg *appcfg.Config) {
+		cfg.Gateway.Upstreams = append(cfg.Gateway.Upstreams, appcfg.GatewayUpstream{
+			ID:           "up-1",
+			Name:         "Custom Relay",
+			Enabled:      true,
+			Protocol:     appcfg.ProtocolOpenAIChat,
+			BaseURL:      "https://relay.example.com/v1",
+			DefaultModel: "gpt-5",
+		})
+	})
+	uistore.Publish(h.Events(), host.ConfigChangedEvent{Reason: "test"})
+	s3 := m.collectArenaModelSources()
+	foundCustom := false
+	for _, src := range s3 {
+		if src.Label == "Custom Relay" {
+			foundCustom = true
+			break
+		}
+	}
+	if !foundCustom {
+		t.Fatalf("expected ConfigChangedEvent to invalidate sources cache, got %+v", s3)
+	}
+
+	// 3. filteredHandoffSessions memoizes by session list + query and invalidates on query / SessionsRefreshedEvent.
+	dA := sampleSessionDetail("k-1", "Alpha Session")
+	dB := sampleSessionDetail("k-2", "Beta Session")
+	list := []model.SessionMeta{dA.Meta, dB.Meta}
+	f1 := m.filteredHandoffSessions(list, "alpha")
+	f2 := m.filteredHandoffSessions(list, "  ALPHA ")
+	if len(f1) != 1 || f1[0].Key != "k-1" || &f1[0] != &f2[0] {
+		t.Fatalf("expected memoized filteredHandoffSessions hit, got f1=%+v f2=%+v", f1, f2)
+	}
+	f3 := m.filteredHandoffSessions(list, "beta")
+	if len(f3) != 1 || f3[0].Key != "k-2" {
+		t.Fatalf("expected query change to recompute filtered sessions, got %+v", f3)
+	}
+
+	// 4. Streaming headless render with open fenced code block + transition to completed canonical view.
+	m.state.SubTab = SubTabArena
+	m.state.Columns[0].Running = true
+	m.state.Columns[0].Status = "running"
+	m.state.Columns[0].Content = "Heading\n\n```go\nfunc main() {\n\n}"
+	tt := ui.NewTester(func() {
+		m.Render(darkPal)
+	}, 1280, 760)
+	tt.Frame()
+	m.state.Columns[0].Running = false
+	m.state.Columns[0].Status = "done"
+	m.state.Columns[0].Content = "Heading\n\n```go\nfunc main() {\n\n}\n```"
+	tt.Frame()
+}
+
+func TestChatReactivityFineGrainedBudget(t *testing.T) {
+	prevLocale := i18n.Active()
+	defer i18n.SetActive(prevLocale)
+	i18n.SetActive("en")
+
+	h := newFakeHost(t, true)
+	detail := sampleSessionDetail("sess-budget", "Budget Check Session")
+	host.ProvideService[host.SessionRuntimePort](h, &fakeSessionPort{
+		all:     []model.SessionMeta{detail.Meta},
+		current: &detail,
+	})
+	host.ProvideService[registry.AgentRuntimePort](h, &fakeAgentPort{
+		ruleFiles: []model.RuleFile{
+			{ID: "rf-budget", AgentID: "claude", EnvLabel: "Win 11", Title: "CLAUDE.md"},
+		},
+	})
+
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer func() { _ = m.Shutdown(context.Background()) }()
+
+	pal := uikit.ObsidianDarkPalette()
+	m.state.SubTab = SubTabArena
+	m.state.SystemPromptExpanded = true
+	m.state.LastPrompt = "Verify retained-mode budget"
+	if len(m.state.Columns) >= 2 {
+		m.state.Columns[0].Running = true
+		m.state.Columns[0].Status = "running"
+		m.state.Columns[0].Content = "Streaming text"
+		m.state.Columns[0].TTFTMs = 120
+		m.state.Columns[0].TotalMs = 450
+		m.state.Columns[0].InputTokens = 100
+		m.state.Columns[0].OutputTokens = 40
+		m.state.Columns[0].EstCostUSD = 0.0012
+	}
+
+	tt := ui.NewTester(func() {
+		m.Render(pal)
+	}, 1360, 860)
+	tt.Frame()
+
+	// 1. Unrelated global BumpUI must NOT rebuild any nodes in Arena tab.
+	before := tt.Stats()
+	uikit.BumpUI()
+	tt.Frame()
+	if delta := tt.Stats().Made - before.Made; delta != 0 {
+		t.Fatalf("Arena tab unrelated BumpUI rebuilt %d nodes, want 0", delta)
+	}
+
+	// 2. Live metric value updates via msgRev must update text bindings with zero node creation.
+	beforeMetrics := tt.Stats()
+	m.state.Columns[0].TTFTMs = 135
+	m.state.Columns[0].TotalMs = 620
+	m.state.Columns[0].OutputTokens = 88
+	m.state.Columns[0].EstCostUSD = 0.0025
+	m.msgRev.Bump()
+	tt.Frame()
+	if delta := tt.Stats().Made - beforeMetrics.Made; delta != 0 {
+		t.Fatalf("Arena live metrics bump rebuilt %d nodes, want 0", delta)
+	}
+
+	// 3. Switch to Handoff tab with loaded session; unrelated global BumpUI must NOT rebuild any nodes.
+	m.openSessionInHandoffState(detail, DraftKindHandoff)
+	tt.Frame()
+
+	beforeHandoff := tt.Stats()
+	uikit.BumpUI()
+	tt.Frame()
+	if delta := tt.Stats().Made - beforeHandoff.Made; delta != 0 {
+		t.Fatalf("Handoff tab unrelated BumpUI rebuilt %d nodes, want 0", delta)
+	}
+
+	// 4. Reactive filename update via handoffRev must not rebuild nodes.
+	beforeFilename := tt.Stats()
+	m.state.HandoffFilename = "handoff_v2.md"
+	m.handoffRev.Bump()
+	tt.Frame()
+	if delta := tt.Stats().Made - beforeFilename.Made; delta != 0 {
+		t.Fatalf("Handoff filename update rebuilt %d nodes, want 0", delta)
 	}
 }

@@ -20,8 +20,11 @@ import (
 	"agent_deck/internal/core/storage"
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
+	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
+	syncmgr "agent_deck/internal/modules/mcp_sync"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -43,6 +46,7 @@ type stubMCPSyncHost struct {
 	copiedTexts   []string
 	saveCfgCalled int
 	quitRequested int
+	updateHook    func(func())
 }
 
 func newStubMCPSyncHost(demo bool) *stubMCPSyncHost {
@@ -63,10 +67,10 @@ func newStubMCPSyncHost(demo bool) *stubMCPSyncHost {
 
 var _ host.HostContext = (*stubMCPSyncHost)(nil)
 
-func (h *stubMCPSyncHost) ActiveModule() host.ModuleID   { return h.activeMod }
+func (h *stubMCPSyncHost) ActiveModule() host.ModuleID      { return h.activeMod }
 func (h *stubMCPSyncHost) Navigate(id host.ModuleID, _ any) { h.activeMod = id }
-func (h *stubMCPSyncHost) SetSidebarMode(_ string)       {}
-func (h *stubMCPSyncHost) Confirm(spec host.ConfirmSpec) { h.confirms = append(h.confirms, spec) }
+func (h *stubMCPSyncHost) SetSidebarMode(_ string)          {}
+func (h *stubMCPSyncHost) Confirm(spec host.ConfirmSpec)    { h.confirms = append(h.confirms, spec) }
 func (h *stubMCPSyncHost) OpenFileLock(_ host.FileLockSpec) {
 }
 func (h *stubMCPSyncHost) Toast(spec host.ToastSpec) { h.toasts = append(h.toasts, spec) }
@@ -74,9 +78,14 @@ func (h *stubMCPSyncHost) Notify(_ host.NotificationSpec) {
 }
 func (h *stubMCPSyncHost) TrackFeature(_, _, _ string, _ map[string]any) {}
 func (h *stubMCPSyncHost) UpdateUI(fn func()) {
-	if fn != nil {
-		fn()
+	if fn == nil {
+		return
 	}
+	if h.updateHook != nil {
+		h.updateHook(fn)
+		return
+	}
+	fn()
 }
 func (h *stubMCPSyncHost) Config() appcfg.Config { return h.cfg }
 func (h *stubMCPSyncHost) UpdateConfig(fn func(*appcfg.Config)) {
@@ -84,32 +93,32 @@ func (h *stubMCPSyncHost) UpdateConfig(fn func(*appcfg.Config)) {
 		fn(&h.cfg)
 	}
 }
-func (h *stubMCPSyncHost) SaveConfigAsync()                { h.saveCfgCalled++ }
-func (h *stubMCPSyncHost) Layout() appcfg.DataLayout       { return appcfg.DataLayout{Root: h.dataDir} }
-func (h *stubMCPSyncHost) DataDir() string                 { return h.dataDir }
-func (h *stubMCPSyncHost) SnapDir() string                 { return h.snapDir }
-func (h *stubMCPSyncHost) ConfigPath() string              { return "" }
-func (h *stubMCPSyncHost) Hub() *storage.Hub               { return nil }
-func (h *stubMCPSyncHost) Writable() bool                  { return true }
-func (h *stubMCPSyncHost) IsDemo() bool                    { return h.demo }
-func (h *stubMCPSyncHost) IsDev() bool                     { return false }
-func (h *stubMCPSyncHost) DisableDesktop() bool            { return true }
-func (h *stubMCPSyncHost) IsRTL() bool                     { return false }
-func (h *stubMCPSyncHost) IsCJK() bool                     { return false }
-func (h *stubMCPSyncHost) EffectiveLocale() string         { return "en" }
-func (h *stubMCPSyncHost) StartedAt() time.Time            { return time.Now() }
-func (h *stubMCPSyncHost) Query() string                   { return h.query }
-func (h *stubMCPSyncHost) SetQuery(q string)               { h.query = q }
-func (h *stubMCPSyncHost) Window() *mygo.Window            { return nil }
-func (h *stubMCPSyncHost) Overlays() *host.OverlayStack    { return h.overlays }
-func (h *stubMCPSyncHost) Events() *uistore.EventBus       { return h.events }
-func (h *stubMCPSyncHost) Services() *host.ServiceStore    { return h.services }
-func (h *stubMCPSyncHost) SaveQueues() *host.SaveCoordinator { return h.saveCoord }
-func (h *stubMCPSyncHost) Terminal() host.TerminalPort     { return nil }
-func (h *stubMCPSyncHost) Editor() host.EditorPort         { return nil }
-func (h *stubMCPSyncHost) CopyToClipboard(text string)     { h.copiedTexts = append(h.copiedTexts, text) }
+func (h *stubMCPSyncHost) SaveConfigAsync()                    { h.saveCfgCalled++ }
+func (h *stubMCPSyncHost) Layout() appcfg.DataLayout           { return appcfg.DataLayout{Root: h.dataDir} }
+func (h *stubMCPSyncHost) DataDir() string                     { return h.dataDir }
+func (h *stubMCPSyncHost) SnapDir() string                     { return h.snapDir }
+func (h *stubMCPSyncHost) ConfigPath() string                  { return "" }
+func (h *stubMCPSyncHost) Hub() *storage.Hub                   { return nil }
+func (h *stubMCPSyncHost) Writable() bool                      { return true }
+func (h *stubMCPSyncHost) IsDemo() bool                        { return h.demo }
+func (h *stubMCPSyncHost) IsDev() bool                         { return false }
+func (h *stubMCPSyncHost) DisableDesktop() bool                { return true }
+func (h *stubMCPSyncHost) IsRTL() bool                         { return false }
+func (h *stubMCPSyncHost) IsCJK() bool                         { return false }
+func (h *stubMCPSyncHost) EffectiveLocale() string             { return "en" }
+func (h *stubMCPSyncHost) StartedAt() time.Time                { return time.Now() }
+func (h *stubMCPSyncHost) Query() string                       { return h.query }
+func (h *stubMCPSyncHost) SetQuery(q string)                   { h.query = q }
+func (h *stubMCPSyncHost) Window() *mygo.Window                { return nil }
+func (h *stubMCPSyncHost) Overlays() *host.OverlayStack        { return h.overlays }
+func (h *stubMCPSyncHost) Events() *uistore.EventBus           { return h.events }
+func (h *stubMCPSyncHost) Services() *host.ServiceStore        { return h.services }
+func (h *stubMCPSyncHost) SaveQueues() *host.SaveCoordinator   { return h.saveCoord }
+func (h *stubMCPSyncHost) Terminal() host.TerminalPort         { return nil }
+func (h *stubMCPSyncHost) Editor() host.EditorPort             { return nil }
+func (h *stubMCPSyncHost) CopyToClipboard(text string)         { h.copiedTexts = append(h.copiedTexts, text) }
 func (h *stubMCPSyncHost) Environments() []envscan.Environment { return h.envs }
-func (h *stubMCPSyncHost) RefreshAll()                     {}
+func (h *stubMCPSyncHost) RefreshAll()                         {}
 func (h *stubMCPSyncHost) RecordChange(rec appcfg.ChangeRecord) {
 	h.changes = append(h.changes, rec)
 }
@@ -291,21 +300,21 @@ func TestHeadlessRenderMCPAndRulesAllTabsAndModals(t *testing.T) {
 		p := uikit.PaletteFor(dark)
 		for mcpTab := 0; mcpTab <= 1; mcpTab++ {
 			ctrl.mcpTab = mcpTab
-			tt := ui.NewTester(func(c *ui.Context) {
-				ui.Column(c).Fill().Children(func() {
-					fMCP.Render(c, p)
+			tt := ui.NewTester(func() {
+				ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+					fMCP.Render(p)
 				})
-				h.Overlays().RenderAll(c, p)
+				h.Overlays().RenderAll(p)
 			}, 1280, 800)
 			tt.Frame()
 		}
 		for rulesTab := 0; rulesTab <= 3; rulesTab++ {
 			ctrl.rulesTab = rulesTab
-			tt := ui.NewTester(func(c *ui.Context) {
-				ui.Column(c).Fill().Children(func() {
-					fRules.Render(c, p)
+			tt := ui.NewTester(func() {
+				ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+					fRules.Render(p)
 				})
-				h.Overlays().RenderAll(c, p)
+				h.Overlays().RenderAll(p)
 			}, 1280, 800)
 			tt.Frame()
 		}
@@ -321,11 +330,11 @@ func TestHeadlessRenderMCPAndRulesAllTabsAndModals(t *testing.T) {
 	ctrl.OpenRuleDraftQuitModal()
 
 	p := uikit.PaletteFor(false)
-	ttModals := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() {
-			fMCP.Render(c, p)
+	ttModals := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			fMCP.Render(p)
 		})
-		h.Overlays().RenderAll(c, p)
+		h.Overlays().RenderAll(p)
 	}, 1280, 800)
 	ttModals.Frame()
 }
@@ -534,5 +543,192 @@ func TestMCPSyncUIBoundaryAndNoHardcodedCJK(t *testing.T) {
 			}
 			return true
 		})
+	}
+}
+
+type stubMCPSyncDispatchPort struct {
+	pasted  []string
+	ran     []string
+	pasteOK bool
+	runOK   bool
+}
+
+func (s *stubMCPSyncDispatchPort) DispatchTerminalCommandLine(string) error           { return nil }
+func (s *stubMCPSyncDispatchPort) ValidateTerminalCommandLine(string) (string, error) { return "", nil }
+func (s *stubMCPSyncDispatchPort) ToggleQuakeTerminal()                               {}
+func (s *stubMCPSyncDispatchPort) PasteIntoActiveTerminal(text string) bool {
+	s.pasted = append(s.pasted, text)
+	return s.pasteOK
+}
+func (s *stubMCPSyncDispatchPort) RunInNewTerminal(command string) bool {
+	s.ran = append(s.ran, command)
+	return s.runOK
+}
+func (s *stubMCPSyncDispatchPort) ActiveTerminalCWD() string { return "" }
+
+func TestMCPSyncMarkdownCodeTerminalActions(t *testing.T) {
+	h := newStubMCPSyncHost(true)
+	var opened []host.TerminalLaunchRequest
+	host.ProvideService[host.TerminalPort](h, host.TerminalPortFunc(func(req host.TerminalLaunchRequest) error {
+		opened = append(opened, req)
+		return nil
+	}))
+	var pasteEvents []string
+	uistore.Subscribe(h.Events(), func(ev host.TerminalPasteRequestEvent) {
+		pasteEvents = append(pasteEvents, ev.Text)
+	})
+
+	ctrl := NewController()
+	if err := ctrl.init(h); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	defer ctrl.shutdown()
+
+	if opts := ctrl.markdownOptions(uikit.PaletteFor(true)); opts == nil || opts.CodeBlock == nil {
+		t.Fatal("expected markdownOptions with custom CodeBlock renderer")
+	}
+
+	ctrl.pasteMarkdownCodeToTerminal("claude mcp list\r\n")
+	if len(pasteEvents) != 1 || pasteEvents[0] != "claude mcp list" {
+		t.Fatalf("expected fallback paste event 'claude mcp list', got %#v", pasteEvents)
+	}
+	ctrl.runMarkdownCodeInTerminal("codex doctor\n")
+	if len(opened) != 1 || opened[0].Command != "codex doctor" {
+		t.Fatalf("expected TerminalPort fallback command 'codex doctor', got %+v", opened)
+	}
+
+	dp := &stubMCPSyncDispatchPort{pasteOK: true, runOK: true}
+	host.ProvideService[host.TerminalCommandDispatchPort](h, dp)
+	ctrl.pasteMarkdownCodeToTerminal("npm test\n")
+	ctrl.runMarkdownCodeInTerminal("go test ./...\r\n")
+	if len(dp.pasted) != 1 || dp.pasted[0] != "npm test" {
+		t.Fatalf("expected dispatch paste 'npm test', got %#v", dp.pasted)
+	}
+	if len(dp.ran) != 1 || dp.ran[0] != "go test ./..." {
+		t.Fatalf("expected dispatch run 'go test ./...', got %#v", dp.ran)
+	}
+}
+
+func TestMCPSyncReactivitySwitchEditorAndSecurityRemoval(t *testing.T) {
+	prev := i18n.Active()
+	defer i18n.SetActive(prev)
+	i18n.SetActive("en")
+
+	h := newStubMCPSyncHost(true)
+	reg := host.NewFeatureRegistry()
+	fMCP, fRules := NewFeaturePair()
+	reg.Register(fMCP)
+	reg.Register(fRules)
+	if err := reg.InitAll(h); err != nil {
+		t.Fatalf("InitAll failed: %v", err)
+	}
+	reg.RegisterAllOverlays(h.Overlays())
+
+	ctrl := fMCP.Controller()
+	p := uikit.PaletteFor(true)
+
+	// 1. MCP view: switch toggle, segmented tab switch, and permission/hook removal
+	ctrl.mcpTab = 0
+	ttMCP := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			fMCP.Render(p)
+		})
+		h.Overlays().RenderAll(p)
+	}, 1280, 860)
+	ttMCP.Frame()
+
+	firstName := ctrl.mcpServers[0].Name
+	initialDisabled := ctrl.mcpServers[0].Disabled
+	swLabel := i18n.Tf("t_mcp_switch_enable_a11y", i18n.Args{"name": firstName})
+	if err := ttMCP.Click(swLabel); err != nil {
+		t.Fatalf("click MCP enable switch %q: %v", swLabel, err)
+	}
+	if ctrl.mcpServers[0].Disabled == initialDisabled {
+		t.Fatalf("expected clicking MCP switch to toggle Disabled from %v", initialDisabled)
+	}
+
+	// Switch to Hooks & Permissions Security tab and verify Remove buttons actually remove rules/hooks
+	if err := ttMCP.Click(i18n.T("t_rules_tab_security")); err != nil {
+		t.Fatalf("click security tab: %v", err)
+	}
+	if ctrl.mcpTab != 1 {
+		t.Fatalf("expected mcpTab=1 after clicking security segment, got %d", ctrl.mcpTab)
+	}
+	st := ctrl.ensureMCPSecUI()
+	st.ClaudeSec.Permissions.Allow = []string{"Read(src/**)"}
+	st.ClaudeSec.Hooks = map[string][]syncmgr.ClaudeHookMatcher{
+		"PreToolUse": {
+			{Matcher: "Bash", Hooks: []syncmgr.ClaudeHookCommand{{Type: "command", Command: "echo check"}}},
+		},
+	}
+	st.HookActiveEvent = "PreToolUse"
+	uikit.BumpUI()
+	ttMCP.Frame()
+
+	if !ttMCP.HasText("Read(src/**)") {
+		t.Fatal("expected Read(src/**) permission rule rendered")
+	}
+	if err := ttMCP.Click(i18n.T("t_sec_btn_remove")); err != nil {
+		t.Fatalf("click remove permission rule: %v", err)
+	}
+	if len(st.ClaudeSec.Permissions.Allow) != 0 {
+		t.Fatalf("expected permission rule removed on click, still have %v", st.ClaudeSec.Permissions.Allow)
+	}
+
+	if u := ttMCP.Untracked(); len(u) > 0 {
+		t.Fatalf("MCP view untracked signal reads: %v", u)
+	}
+	if w := ttMCP.OwnedWrites(); len(w) > 0 {
+		t.Fatalf("MCP view owned writes: %v", w)
+	}
+	if se := ttMCP.StaticEffects(); len(se) > 0 {
+		t.Fatalf("MCP view static effects: %v", se)
+	}
+
+	// 2. Rules view: editor.View stays stable across sync-panel toggle and updates Modified badge on edit
+	ctrl.rulesTab = 0
+	ctrl.ruleSyncOpen = false
+	ttRules := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			fRules.Render(p)
+		})
+		h.Overlays().RenderAll(p)
+	}, 1280, 860)
+	ttRules.Frame()
+
+	if ttRules.HasText(i18n.T("t_agents_raw_modified")) {
+		t.Fatal("did not expect Modified badge before editing rule")
+	}
+	edBefore := ctrl.ruleEditor
+	edNode, okEd := ttRules.AccessByRole(ui.RoleTextField, "Code editor")
+	if !okEd {
+		t.Fatal("expected mounted rule editor text field")
+	}
+	ttRules.ClickAt(edNode.Bounds.Center())
+	ttRules.Type("# Live edited rule\n")
+	ttRules.Frame()
+	if !ttRules.HasText(i18n.T("t_agents_raw_modified")) {
+		t.Fatal("expected Modified badge to appear reactively after typing in editor")
+	}
+
+	// Toggling cross-agent sync panel must update header without remounting/replacing ruleEditor
+	if err := ttRules.Click(i18n.T("t_rules_sync_open_btn")); err != nil {
+		t.Fatalf("click rule sync toggle: %v", err)
+	}
+	if !ctrl.ruleSyncOpen || !ttRules.HasText(i18n.T("t_rules_sync_panel_title")) {
+		t.Fatal("expected cross-agent rule sync panel to open")
+	}
+	if ctrl.ruleEditor != edBefore {
+		t.Fatal("expected ruleEditor pointer to remain stable")
+	}
+
+	if u := ttRules.Untracked(); len(u) > 0 {
+		t.Fatalf("Rules view untracked signal reads: %v", u)
+	}
+	if w := ttRules.OwnedWrites(); len(w) > 0 {
+		t.Fatalf("Rules view owned writes: %v", w)
+	}
+	if se := ttRules.StaticEffects(); len(se) > 0 {
+		t.Fatalf("Rules view static effects: %v", se)
 	}
 }

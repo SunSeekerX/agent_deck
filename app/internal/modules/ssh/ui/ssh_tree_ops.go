@@ -9,11 +9,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agent_deck/internal/drivers/ssh"
 	"agent_deck/internal/kit/i18n"
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )
@@ -24,22 +26,41 @@ var (
 	iconSSHUnlock     = uikit.SVGIcon(`<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.7"/>`)
 )
 
-// sshTreeDragFrameMu 记录当帧是否仍有会话树节点处于 Dragging 状态，保证释放帧右侧画布能完整接到 Drop
+// sshTreeDragFrameMu 记录会话树拖拽状态与拖拽悬停自动展开定时器
 var (
 	sshTreeDragFrameMu     sync.Mutex
 	sshTreeDraggingFrame   = map[*sshWorkspaceState]bool{}
+	sshTreeDragSigs        = map[*sshWorkspaceState]*ui.Signal[bool]{}
 	sshDragExpandTimers    = map[*sshWorkspaceState]*time.Timer{}
 	sshDragExpandFolderKey = map[*sshWorkspaceState]string{}
 )
 
+func sshTreeDragSig(ws *sshWorkspaceState) *ui.Signal[bool] {
+	sshTreeDragFrameMu.Lock()
+	defer sshTreeDragFrameMu.Unlock()
+	sig := sshTreeDragSigs[ws]
+	if sig == nil {
+		sig = ui.NewSignal(ws != nil && ws.isDraggingTree)
+		sshTreeDragSigs[ws] = sig
+	}
+	return sig
+}
+
 func setSSHTreeDraggingThisFrame(ws *sshWorkspaceState, active bool) {
+	if ws != nil {
+		ws.isDraggingTree = active
+	}
 	sshTreeDragFrameMu.Lock()
 	if active {
 		sshTreeDraggingFrame[ws] = true
 	} else {
 		delete(sshTreeDraggingFrame, ws)
 	}
+	sig := sshTreeDragSigs[ws]
 	sshTreeDragFrameMu.Unlock()
+	if sig != nil && sig.Peek() != active {
+		sig.Set(active)
+	}
 }
 
 func isSSHTreeDraggingThisFrame(ws *sshWorkspaceState) bool {
@@ -50,7 +71,7 @@ func isSSHTreeDraggingThisFrame(ws *sshWorkspaceState) bool {
 }
 
 func (a *Module) scheduleDragAutoExpandWakeup(ws *sshWorkspaceState, folderID string) {
-	if a.win() == nil || ws == nil || folderID == "" {
+	if ws == nil || folderID == "" {
 		return
 	}
 	sshTreeDragFrameMu.Lock()
@@ -69,7 +90,13 @@ func (a *Module) scheduleDragAutoExpandWakeup(ws *sshWorkspaceState, folderID st
 			delete(sshDragExpandFolderKey, ws)
 		}
 		sshTreeDragFrameMu.Unlock()
-		a.updateUI(func() {})
+		a.updateUI(func() {
+			if ws.dragHoverFolderID == folderID {
+				a.toggleSSHFolderExpanded(folderID)
+				ws.dragHoverFolderID = ""
+				ws.dragHoverSince = time.Time{}
+			}
+		})
 	})
 }
 
@@ -87,7 +114,7 @@ func clearDragAutoExpandWakeup(ws *sshWorkspaceState) {
 }
 
 // folderAccentColor 将分组颜色名映射为当前护眼色板中的语义颜色
-func folderAccentColor(p uikit.Palette, colorName string) ui.Color {
+func folderAccentColor(p uikit.Palette, colorName string) s.Color {
 	switch strings.ToLower(strings.TrimSpace(colorName)) {
 	case "red":
 		return p.Danger
@@ -126,6 +153,7 @@ func (a *Module) toggleSSHFolderExpanded(folderID string) {
 			break
 		}
 	}
+	ws.expandedRev++
 	if !a.isDemo() && a.sshStorageReadOnlyErr() == "" && ws.store != nil {
 		_ = ws.store.SetFolderExpanded(folderID, next)
 	}
@@ -144,6 +172,7 @@ func (a *Module) setAllSSHFoldersExpanded(expanded bool) {
 		ws.folders[i].Expanded = expanded
 		ws.folderExpanded[ws.folders[i].ID] = expanded
 	}
+	ws.expandedRev++
 	if !a.isDemo() && a.sshStorageReadOnlyErr() == "" && ws.store != nil {
 		_ = ws.store.SetAllFoldersExpanded(expanded)
 	}
@@ -181,6 +210,8 @@ func (a *Module) moveSSHFolderDrop(srcID, targetParentID, anchorID string, inser
 		if targetParentID != "" {
 			ws.folderExpanded[targetParentID] = true
 		}
+		ws.treeRev++
+		ws.expandedRev++
 		return
 	}
 
@@ -195,9 +226,10 @@ func (a *Module) moveSSHFolderDrop(srcID, targetParentID, anchorID string, inser
 	if targetParentID != "" {
 		_ = ws.store.SetFolderExpanded(targetParentID, true)
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHFoldersOnly()
 	if targetParentID != "" {
 		ws.folderExpanded[targetParentID] = true
+		ws.expandedRev++
 	}
 }
 
@@ -229,6 +261,8 @@ func (a *Module) moveSSHHostDrop(srcID, targetFolderID, anchorID string, insertA
 		if targetFolderID != "" {
 			ws.folderExpanded[targetFolderID] = true
 		}
+		ws.treeRev++
+		ws.expandedRev++
 		return
 	}
 
@@ -243,9 +277,10 @@ func (a *Module) moveSSHHostDrop(srcID, targetFolderID, anchorID string, insertA
 	if targetFolderID != "" {
 		_ = ws.store.SetFolderExpanded(targetFolderID, true)
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHHostsOnly()
 	if targetFolderID != "" {
 		ws.folderExpanded[targetFolderID] = true
+		ws.expandedRev++
 	}
 }
 
@@ -334,6 +369,7 @@ func (a *Module) duplicateSSHHost(hostID string) {
 			return
 		}
 		ws.hosts = updated
+		ws.treeRev++
 		ws.selectedHostID = cloned.ID
 		a.pushToast(i18n.T("t_ssh_toast_host_duplicated"), cloned.Name, "success")
 		return
@@ -347,7 +383,7 @@ func (a *Module) duplicateSSHHost(hostID string) {
 		a.pushToast(i18n.T("t_ssh_tree_move_failed"), i18n.FormatError(err), "error")
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHHostsOnly()
 	ws.selectedHostID = cloned.ID
 	a.pushToast(i18n.T("t_ssh_toast_host_duplicated"), cloned.Name, "success")
 }
@@ -372,6 +408,7 @@ func (a *Module) toggleSSHHostPinned(hostID string) {
 	next := !ws.hosts[idx].Pinned
 	if a.isDemo() {
 		ws.hosts[idx].Pinned = next
+		ws.treeRev++
 		return
 	}
 	if ro := a.sshStorageReadOnlyErr(); ro != "" {
@@ -382,7 +419,7 @@ func (a *Module) toggleSSHHostPinned(hostID string) {
 		a.pushToast(i18n.T("t_ssh_tree_move_failed"), i18n.FormatError(err), "error")
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHHostsOnly()
 }
 
 func (a *Module) connectSSHFolderAll(folderID string, mode string, withBroadcast bool) {
@@ -394,44 +431,268 @@ func (a *Module) connectSSHFolderAll(folderID string, mode string, withBroadcast
 		return
 	}
 	a.touchSSHVaultActivity()
-	hosts := sshcore.CollectFolderHostsRecursive(folderID, ws.folders, ws.hosts)
-	if len(hosts) == 0 {
+	rawHosts := sshcore.CollectFolderHostsRecursive(folderID, ws.folders, ws.hosts)
+	if len(rawHosts) == 0 {
 		a.pushToast(i18n.T("t_ssh_tree_empty_folder_hosts"), "", "info")
 		return
 	}
-	targetTabIDs := make(map[string]bool, len(hosts))
-	if mode == "grid" {
-		openedPane := 0
-		for _, h := range hosts {
-			if h.EffectiveProtocol() == sshcore.ProtocolRDP {
-				a.ConnectSSHHost(h, "", "")
-				continue
+	// 先解析文件夹级继承（如上级文件夹配置了默认 EnvTier=prod），确保继承自生产目录的主机不会绕过安全排除
+	folderByID := make(map[string]sshcore.Folder, len(ws.folders))
+	for _, f := range ws.folders {
+		folderByID[f.ID] = f
+	}
+	hosts := make([]sshcore.HostProfile, len(rawHosts))
+	for i, h := range rawHosts {
+		eff, _ := sshcore.ResolveEffectiveHostWithMap(h, folderByID)
+		h.EnvTier = eff.EnvTier
+		hosts[i] = h
+	}
+
+	// 真实环境应用生产安全与限流保护：默认自动排除 PROD 主机，数量 > 10 时要求确认
+	if !a.isDemo() {
+		plan := sshcore.PlanFolderConnect(hosts, false)
+		if plan.ExcludedProdCount > 0 || plan.NeedsLargeConfirm || plan.TruncatedCount > 0 {
+			if len(plan.Targets) == 0 {
+				a.confirm(host.ConfirmSpec{
+					Title: i18n.T("t_ssh_batch_prod_confirm_title"),
+					Message: i18n.Tf("t_ssh_batch_prod_only_msg", i18n.Args{
+						"count": plan.ExcludedProdCount,
+					}),
+					ConfirmLabel: i18n.T("t_ssh_batch_connect_proceed_btn"),
+					Danger:       true,
+					OnConfirm: func() {
+						allPlan := sshcore.PlanFolderConnect(hosts, true)
+						a.executeFolderBatchConnect(allPlan.Targets, mode, withBroadcast)
+					},
+				})
+				return
 			}
-			var dir sshSplitDir
-			if openedPane > 0 {
-				if openedPane%2 == 1 {
-					dir = splitHorizontal
-				} else {
-					dir = splitVertical
+			if plan.NeedsLargeConfirm {
+				a.confirm(host.ConfirmSpec{
+					Title: i18n.T("t_ssh_batch_large_confirm_title"),
+					Message: i18n.Tf("t_ssh_batch_large_confirm_msg", i18n.Args{
+						"count":    len(plan.Targets),
+						"excluded": plan.ExcludedProdCount,
+					}),
+					ConfirmLabel: i18n.T("t_ssh_batch_connect_proceed_btn"),
+					OnConfirm: func() {
+						a.executeFolderBatchConnect(plan.Targets, mode, withBroadcast)
+					},
+				})
+				return
+			}
+			if plan.ExcludedProdCount > 0 {
+				a.pushToast(
+					i18n.T("t_ssh_batch_prod_skipped_title"),
+					i18n.Tf("t_ssh_batch_prod_skipped_msg", i18n.Args{"excluded": plan.ExcludedProdCount, "count": len(plan.Targets)}),
+					"warning",
+				)
+			}
+			a.executeFolderBatchConnect(plan.Targets, mode, withBroadcast)
+			return
+		}
+		a.executeFolderBatchConnect(plan.Targets, mode, withBroadcast)
+		return
+	}
+	a.executeFolderBatchConnect(hosts, mode, withBroadcast)
+}
+
+func (a *Module) executeFolderBatchConnect(hosts []sshcore.HostProfile, mode string, withBroadcast bool) {
+	ws := a.sshWS
+	if ws == nil || len(hosts) == 0 {
+		return
+	}
+	if a.isDemo() {
+		targetTabIDs := make(map[string]bool, len(hosts))
+		if mode == "grid" {
+			openedPane := 0
+			for _, h := range hosts {
+				if h.EffectiveProtocol() == sshcore.ProtocolRDP {
+					a.ConnectSSHHost(h, "", "")
+					continue
+				}
+				var dir sshSplitDir
+				if openedPane > 0 {
+					if openedPane%2 == 1 {
+						dir = splitHorizontal
+					} else {
+						dir = splitVertical
+					}
+				}
+				if tabID := a.connectSSHHostReturningTabID(h, dir, ""); tabID != "" {
+					targetTabIDs[tabID] = true
+				}
+				openedPane++
+			}
+		} else {
+			for _, h := range hosts {
+				if tabID := a.connectSSHHostReturningTabID(h, "", ""); tabID != "" {
+					targetTabIDs[tabID] = true
 				}
 			}
-			if tabID := a.connectSSHHostReturningTabID(h, dir, ""); tabID != "" {
-				targetTabIDs[tabID] = true
-			}
-			openedPane++
 		}
-	} else {
-		for _, h := range hosts {
-			if tabID := a.connectSSHHostReturningTabID(h, "", ""); tabID != "" {
-				targetTabIDs[tabID] = true
+		if withBroadcast && len(targetTabIDs) > 0 {
+			ws.broadcastAll = false
+			ws.broadcastMembers = targetTabIDs
+			ws.broadcastEnabled = true
+		}
+		return
+	}
+
+	// 真实环境接入 sshcore.RunBatchConnect：严格 4 路并发限流 + 首次认证失败即刻熔断暂停剩余队列，防止误锁账号
+	var sshTargets []sshcore.HostProfile
+	for _, raw := range hosts {
+		eff := raw
+		if eff.EffectiveProtocol() != sshcore.ProtocolSSH {
+			a.ConnectSSHHost(eff, "", "")
+			continue
+		}
+		if eff.KeepAliveSec == 0 {
+			if a.sshCfg.KeepAliveSec == 0 {
+				eff.KeepAliveSec = -1
+			} else {
+				eff.KeepAliveSec = a.sshCfg.KeepAliveSec
 			}
 		}
+		if eff.ConnectTimeoutSec == 0 {
+			eff.ConnectTimeoutSec = a.sshCfg.ConnectTimeoutSec
+		}
+		if strings.TrimSpace(eff.TermType) == "" {
+			eff.TermType = a.sshCfg.TermType
+		}
+		sshTargets = append(sshTargets, eff)
 	}
-	if withBroadcast && len(targetTabIDs) > 0 {
-		ws.broadcastAll = false
-		ws.broadcastMembers = targetTabIDs
-		ws.broadcastEnabled = true
+	if len(sshTargets) == 0 {
+		return
 	}
+
+	plan := sshcore.BatchConnectPlan{Targets: sshTargets}
+	pool := ws.pool
+	customDial := ws.batchDialFn
+	onDone := ws.onBatchConnectDone
+
+	batchCtx, batchCancel := ws.vaultLock.ConnectionContext(context.Background())
+	go func() {
+		defer batchCancel()
+		go func() {
+			select {
+			case <-a.stopCh:
+				batchCancel()
+			case <-batchCtx.Done():
+			}
+		}()
+
+		var (
+			uiMu         sync.Mutex
+			openedPane   int
+			targetTabIDs = make(map[string]bool, len(sshTargets))
+		)
+
+		summary := sshcore.RunBatchConnect(batchCtx, plan, func(ctx context.Context, h sshcore.HostProfile) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			perHostTimeout := h.EffectiveConnectTimeout() + 5*time.Second
+			dialCtx, dialCancel := context.WithTimeout(ctx, perHostTimeout)
+			defer dialCancel()
+
+			var (
+				lease *sshcore.Lease
+				err   error
+			)
+			if customDial != nil {
+				lease, err = customDial(dialCtx, h)
+			} else if pool != nil {
+				lease, err = pool.Acquire(dialCtx, h)
+			} else {
+				err = i18n.NewError("t_err_ssh_not_ready", "SSH connection is not ready", nil, nil)
+			}
+			if err != nil {
+				return err
+			}
+
+			var delivery atomic.Int32
+			delivered := make(chan struct{})
+			a.updateUI(func() {
+				if !delivery.CompareAndSwap(0, 1) {
+					return
+				}
+				defer close(delivered)
+				if a.sshWS != ws || ctx.Err() != nil || a.isSSHVaultLocked() {
+					if lease != nil && pool != nil {
+						pool.Release(lease.HostID, true)
+					}
+					return
+				}
+				var dir sshSplitDir
+				uiMu.Lock()
+				if mode == "grid" {
+					if openedPane > 0 {
+						if openedPane%2 == 1 {
+							dir = splitHorizontal
+						} else {
+							dir = splitVertical
+						}
+					}
+					openedPane++
+				}
+				uiMu.Unlock()
+				if lease == nil {
+					return
+				}
+				if tabID := a.connectSSHHostWithPreAcquiredLease(h, dir, "", lease); tabID != "" {
+					uiMu.Lock()
+					targetTabIDs[tabID] = true
+					uiMu.Unlock()
+				}
+			})
+			select {
+			case <-delivered:
+			case <-ctx.Done():
+				if delivery.CompareAndSwap(0, 2) && lease != nil && pool != nil {
+					pool.Release(lease.HostID, true)
+				}
+				return ctx.Err()
+			}
+			return nil
+		}, nil)
+
+		a.updateUI(func() {
+			if a.sshWS != ws {
+				return
+			}
+			uiMu.Lock()
+			if withBroadcast && len(targetTabIDs) > 0 {
+				ws.broadcastAll = false
+				ws.broadcastMembers = targetTabIDs
+				ws.broadcastEnabled = true
+			}
+			uiMu.Unlock()
+
+			if summary.PausedOnAuthError {
+				a.pushToast(
+					i18n.T("t_ssh_batch_auth_paused_title"),
+					i18n.Tf("t_ssh_batch_auth_paused_msg", i18n.Args{
+						"host":    summary.FirstAuthErrHost,
+						"skipped": summary.SkippedCount,
+					}),
+					"error",
+				)
+			} else if summary.FailedCount > 0 {
+				a.pushToast(
+					i18n.T("t_ssh_batch_partial_fail_title"),
+					i18n.Tf("t_ssh_batch_partial_fail_msg", i18n.Args{
+						"ok":   summary.ConnectedCount,
+						"fail": summary.FailedCount,
+					}),
+					"warning",
+				)
+			}
+			if onDone != nil {
+				onDone(summary)
+			}
+		})
+	}()
 }
 
 func (a *Module) testSSHFolderHostsAsync(folderID string) {
@@ -462,10 +723,14 @@ func (a *Module) testSSHHostsBatchAsync(targets []sshcore.HostProfile) {
 	a.touchSSHVaultActivity()
 	hostsCopy := append([]sshcore.HostProfile(nil), targets...)
 	foldersSnap := append([]sshcore.Folder(nil), ws.folders...)
+	folderByID := make(map[string]sshcore.Folder, len(foldersSnap))
+	for _, f := range foldersSnap {
+		folderByID[f.ID] = f
+	}
 	if a.isDemo() {
 		okCnt := 0
 		for _, h := range hostsCopy {
-			eff, _ := sshcore.ResolveEffectiveHost(h, foldersSnap)
+			eff, _ := sshcore.ResolveEffectiveHostWithMap(h, folderByID)
 			res := a.buildDemoConnTestResult(eff)
 			res.HostID = h.ID
 			ws.testResults[h.ID] = res
@@ -491,7 +756,7 @@ func (a *Module) testSSHHostsBatchAsync(targets []sshcore.HostProfile) {
 				defer func() { <-sem }()
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				eff, _ := sshcore.ResolveEffectiveHost(hc, foldersSnap)
+				eff, _ := sshcore.ResolveEffectiveHostWithMap(hc, folderByID)
 				res := pool.TestConnection(ctx, eff, false)
 				res.HostID = hc.ID
 				doneCh <- res
@@ -539,6 +804,7 @@ func (a *Module) applySSHTreeSortMode(mode sshcore.TreeSortMode, permanent bool)
 	if permanent {
 		if a.isDemo() {
 			applyPermanentSortMemory(ws, mode)
+			ws.treeRev++
 		} else {
 			if ro := a.sshStorageReadOnlyErr(); ro != "" {
 				a.pushToast(i18n.T("t_ssh_tree_move_failed"), ro, "error")
@@ -548,7 +814,7 @@ func (a *Module) applySSHTreeSortMode(mode sshcore.TreeSortMode, permanent bool)
 				a.pushToast(i18n.T("t_ssh_tree_move_failed"), i18n.FormatError(err), "error")
 				return
 			}
-			a.reloadSSHStoreLocked()
+			a.reloadSSHHostsAndFoldersOnly()
 		}
 		a.pushToast(i18n.T("t_ssh_tree_sort_saved_toast"), sshTreeSortLabel(mode), "success")
 	}
@@ -645,6 +911,8 @@ func (a *Module) commitMoveTargetModal() {
 			if m.TargetFolder != "" {
 				ws.folderExpanded[m.TargetFolder] = true
 			}
+			ws.treeRev++
+			ws.expandedRev++
 			a.clearSelectedSSHHosts()
 			a.pushToast(i18n.T("t_ssh_tree_batch_moved"), i18n.Tf("t_ssh_tree_batch_selected", i18n.Args{"count": len(m.SourceIDs)}), "success")
 			return
@@ -660,9 +928,10 @@ func (a *Module) commitMoveTargetModal() {
 		if m.TargetFolder != "" {
 			_ = ws.store.SetFolderExpanded(m.TargetFolder, true)
 		}
-		a.reloadSSHStoreLocked()
+		a.reloadSSHHostsOnly()
 		if m.TargetFolder != "" {
 			ws.folderExpanded[m.TargetFolder] = true
+			ws.expandedRev++
 		}
 		a.clearSelectedSSHHosts()
 		a.pushToast(i18n.T("t_ssh_tree_batch_moved"), i18n.Tf("t_ssh_tree_batch_selected", i18n.Args{"count": len(m.SourceIDs)}), "success")
@@ -693,6 +962,7 @@ func (a *Module) cloneProfileIntoManagedStoreReturning(prof sshcore.HostProfile,
 		prof.ID = "demo-ssh-" + uuid.NewString()[:6]
 		prof.SortOrder = (len(ws.hosts) + 1) * 10
 		ws.hosts = append(ws.hosts, prof)
+		ws.treeRev++
 		ws.selectedHostID = prof.ID
 		if notify {
 			a.pushToast(i18n.T("t_ssh_toast_ext_cloned"), prof.Name, "success")
@@ -708,7 +978,7 @@ func (a *Module) cloneProfileIntoManagedStoreReturning(prof sshcore.HostProfile,
 		a.pushToast(i18n.T("t_ssh_tree_move_failed"), i18n.FormatError(err), "error")
 		return sshcore.HostProfile{}, false
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHHostsOnly()
 	ws.selectedHostID = saved.ID
 	if notify {
 		a.pushToast(i18n.T("t_ssh_toast_ext_cloned"), saved.Name, "success")
@@ -942,6 +1212,7 @@ func (a *Module) refreshLocalSSHConfigAsync() {
 				return
 			}
 			ws.extSSHHosts = hosts
+			ws.treeRev++
 			a.pushToast(i18n.T("t_ssh_toast_ext_refreshed"), i18n.Tf("t_ssh_toast_ext_refreshed_desc", i18n.Args{"count": len(hosts)}), "success")
 		})
 	}()
@@ -963,6 +1234,7 @@ func (a *Module) pickSharedSessionsFile() {
 			}
 		}
 		ws.sharedExpanded = true
+		ws.treeRev++
 		a.pushToast(i18n.T("t_ssh_toast_shared_loaded"), ws.sharedCatalog.Name, "success")
 		return
 	}
@@ -990,6 +1262,7 @@ func (a *Module) pickSharedSessionsFile() {
 			}
 			ws.sharedCatalog = cat
 			ws.sharedExpanded = true
+			ws.treeRev++
 			a.sshCfg.SharedSessionsPath = chosen
 			a.saveSSHConfigAsync()
 			a.pushToast(i18n.T("t_ssh_toast_shared_loaded"), cat.Name, "success")
@@ -1038,6 +1311,26 @@ func (a *Module) exportSharedSessionsFile() {
 	}()
 }
 
+func (a *Module) isSSHMultiSelectActive() bool {
+	ws := a.sshWS
+	return ws != nil && (ws.multiSelectMode || len(ws.selectedHostIDs) > 0 || len(ws.selectedFolderIDs) > 0)
+}
+
+func (a *Module) toggleSSHMultiSelectMode() {
+	ws := a.sshWS
+	if ws == nil {
+		return
+	}
+	a.touchSSHVaultActivity()
+	if a.isSSHMultiSelectActive() {
+		a.clearSelectedSSHHosts()
+		return
+	}
+	ws.multiSelectMode = true
+	ws.selectionRev++
+	a.bumpTree()
+}
+
 func (a *Module) toggleSelectSSHHost(hostID string, multi bool) {
 	ws := a.sshWS
 	hostID = strings.TrimSpace(hostID)
@@ -1049,8 +1342,11 @@ func (a *Module) toggleSelectSSHHost(hostID string, multi bool) {
 		ws.selectedHostIDs = map[string]bool{}
 	}
 	if !multi {
-		wasOnly := len(ws.selectedHostIDs) == 1 && ws.selectedHostIDs[hostID]
+		wasOnly := len(ws.selectedHostIDs) == 1 && ws.selectedHostIDs[hostID] && len(ws.selectedFolderIDs) == 0
 		clear(ws.selectedHostIDs)
+		if ws.selectedFolderIDs != nil {
+			clear(ws.selectedFolderIDs)
+		}
 		if !wasOnly {
 			ws.selectedHostIDs[hostID] = true
 		}
@@ -1063,6 +1359,27 @@ func (a *Module) toggleSelectSSHHost(hostID string, multi bool) {
 	}
 	ws.selectedHostID = hostID
 	ws.lastClickedHostID = hostID
+	ws.selectionRev++
+	a.bumpTree()
+}
+
+func (a *Module) toggleSelectSSHFolder(folderID string) {
+	ws := a.sshWS
+	folderID = strings.TrimSpace(folderID)
+	if ws == nil || folderID == "" {
+		return
+	}
+	a.touchSSHVaultActivity()
+	if ws.selectedFolderIDs == nil {
+		ws.selectedFolderIDs = map[string]bool{}
+	}
+	if ws.selectedFolderIDs[folderID] {
+		delete(ws.selectedFolderIDs, folderID)
+	} else {
+		ws.selectedFolderIDs[folderID] = true
+	}
+	ws.selectionRev++
+	a.bumpTree()
 }
 
 func (a *Module) selectSSHHostRange(toHostID string, visibleOrder []string) {
@@ -1099,13 +1416,82 @@ func (a *Module) selectSSHHostRange(toHostID string, visibleOrder []string) {
 		ws.selectedHostIDs[visibleOrder[i]] = true
 	}
 	ws.selectedHostID = toHostID
+	ws.selectionRev++
+	a.bumpTree()
+}
+
+func (a *Module) selectAllVisibleSSHTreeItems(visibleFolderIDs, visibleHostIDs []string) {
+	ws := a.sshWS
+	if ws == nil {
+		return
+	}
+	a.touchSSHVaultActivity()
+	if ws.selectedFolderIDs == nil {
+		ws.selectedFolderIDs = map[string]bool{}
+	}
+	if ws.selectedHostIDs == nil {
+		ws.selectedHostIDs = map[string]bool{}
+	}
+	for _, fid := range visibleFolderIDs {
+		if fid != "" {
+			ws.selectedFolderIDs[fid] = true
+		}
+	}
+	for _, hid := range visibleHostIDs {
+		if hid != "" {
+			ws.selectedHostIDs[hid] = true
+		}
+	}
+	ws.multiSelectMode = true
+	ws.selectionRev++
+	a.bumpTree()
+}
+
+func (a *Module) clearSSHSelectionOnly() {
+	ws := a.sshWS
+	if ws == nil {
+		return
+	}
+	if ws.selectedHostIDs != nil {
+		clear(ws.selectedHostIDs)
+	}
+	if ws.selectedFolderIDs != nil {
+		clear(ws.selectedFolderIDs)
+	}
+	ws.selectionRev++
+	a.bumpTree()
 }
 
 func (a *Module) clearSelectedSSHHosts() {
-	if a.sshWS == nil || a.sshWS.selectedHostIDs == nil {
+	ws := a.sshWS
+	if ws == nil {
 		return
 	}
-	clear(a.sshWS.selectedHostIDs)
+	changed := ws.multiSelectMode || len(ws.selectedHostIDs) > 0 || len(ws.selectedFolderIDs) > 0
+	if ws.selectedHostIDs != nil {
+		clear(ws.selectedHostIDs)
+	}
+	if ws.selectedFolderIDs != nil {
+		clear(ws.selectedFolderIDs)
+	}
+	ws.multiSelectMode = false
+	if changed {
+		ws.selectionRev++
+	}
+}
+
+func (a *Module) selectedSSHFolderIDList() []string {
+	ws := a.sshWS
+	if ws == nil || len(ws.selectedFolderIDs) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(ws.selectedFolderIDs))
+	for _, f := range ws.folders {
+		if ws.selectedFolderIDs[f.ID] {
+			ids = append(ids, f.ID)
+		}
+	}
+	return ids
 }
 
 func (a *Module) selectedSSHHostIDList() []string {
@@ -1175,49 +1561,182 @@ func (a *Module) connectSelectedSSHHosts(withBroadcast bool) {
 }
 
 func (a *Module) deleteSelectedSSHHosts() {
-	ws := a.sshWS
-	if ws == nil || len(ws.selectedHostIDs) == 0 {
-		return
-	}
-	ids := a.selectedSSHHostIDList()
-	if len(ids) == 0 {
+	a.deleteSelectedSSHItems()
+}
+
+func (a *Module) deleteSelectedSSHItems() {
+	folderIDs := a.selectedSSHFolderIDList()
+	hostIDs := a.selectedSSHHostIDList()
+	if len(folderIDs) == 0 && len(hostIDs) == 0 {
 		a.clearSelectedSSHHosts()
 		return
 	}
+	a.deleteSSHFoldersAndHosts(folderIDs, hostIDs)
+}
+
+func (a *Module) deleteSSHFolderWithHosts(folderID string) {
+	folderID = strings.TrimSpace(folderID)
+	if folderID == "" {
+		return
+	}
+	a.deleteSSHFoldersAndHosts([]string{folderID}, nil)
+}
+
+func (a *Module) deleteSSHFoldersAndHosts(folderIDs, hostIDs []string) {
+	ws := a.sshWS
+	if ws == nil || (len(folderIDs) == 0 && len(hostIDs) == 0) {
+		return
+	}
+	delFolderIDs, delHostIDs := sshcore.CollectFoldersAndHostsForDelete(ws.folders, ws.hosts, folderIDs, hostIDs)
+	if len(delFolderIDs) == 0 && len(delHostIDs) == 0 {
+		a.clearSelectedSSHHosts()
+		return
+	}
+	delFSet := make(map[string]bool, len(delFolderIDs))
+	for _, id := range delFolderIDs {
+		delFSet[id] = true
+	}
+	delHSet := make(map[string]bool, len(delHostIDs))
+	for _, id := range delHostIDs {
+		delHSet[id] = true
+	}
+
+	var deletedFolders, deletedHosts int
 	if a.isDemo() {
-		delSet := make(map[string]bool, len(ids))
-		for _, id := range ids {
-			delSet[id] = true
+		nextF, nextH, df, dh := sshcore.DeleteFoldersAndHostsMemory(ws.folders, ws.hosts, folderIDs, hostIDs)
+		ws.folders = nextF
+		ws.hosts = nextH
+		deletedFolders, deletedHosts = df, dh
+		for id := range delFSet {
+			delete(ws.folderExpanded, id)
+		}
+		for id := range delHSet {
 			delete(ws.activeHostIDs, id)
+			delete(ws.testResults, id)
+			delete(ws.testingHost, id)
 		}
-		next := make([]sshcore.HostProfile, 0, len(ws.hosts))
-		for _, h := range ws.hosts {
-			if !delSet[h.ID] {
-				next = append(next, h)
-			}
-		}
-		ws.hosts = next
-		if delSet[ws.selectedHostID] {
+		if delHSet[ws.selectedHostID] {
 			ws.selectedHostID = ""
 		}
-		a.clearSelectedSSHHosts()
-		a.pushToast(i18n.T("t_ssh_tree_batch_deleted"), i18n.Tf("t_ssh_tree_batch_selected", i18n.Args{"count": len(ids)}), "info")
-		return
-	}
-	if ro := a.sshStorageReadOnlyErr(); ro != "" {
-		a.pushToast(i18n.T("t_ssh_toast_host_delete_failed"), ro, "error")
-		return
-	}
-	for _, id := range ids {
-		if err := ws.store.DeleteHost(id); err != nil {
-			a.pushToast(i18n.T("t_ssh_toast_host_delete_failed"), i18n.FormatError(err), "error")
-			a.reloadSSHStoreLocked()
+		if delFSet[ws.inlineRenameFolderID] {
+			ws.inlineRenameFolderID = ""
+			ws.inlineRenameText = ""
+		}
+		ws.treeRev++
+		ws.expandedRev++
+	} else {
+		if ro := a.sshStorageReadOnlyErr(); ro != "" {
+			a.pushToast(i18n.T("t_ssh_toast_host_delete_failed"), ro, "error")
 			return
 		}
+		if ws.store != nil {
+			df, dh, err := ws.store.DeleteFoldersAndHosts(folderIDs, hostIDs)
+			if err != nil {
+				a.pushToast(i18n.T("t_ssh_toast_host_delete_failed"), i18n.FormatError(err), "error")
+				a.reloadSSHHostsAndFoldersOnly()
+				a.reloadSSHTunnelsOnly()
+				return
+			}
+			deletedFolders, deletedHosts = df, dh
+		}
+		for id := range delFSet {
+			delete(ws.folderExpanded, id)
+		}
+		for id := range delHSet {
+			delete(ws.activeHostIDs, id)
+			delete(ws.testResults, id)
+			delete(ws.testingHost, id)
+		}
+		if delHSet[ws.selectedHostID] {
+			ws.selectedHostID = ""
+		}
+		if delFSet[ws.inlineRenameFolderID] {
+			ws.inlineRenameFolderID = ""
+			ws.inlineRenameText = ""
+		}
+		a.reloadSSHHostsAndFoldersOnly()
+		a.reloadSSHTunnelsOnly()
 	}
+
 	a.clearSelectedSSHHosts()
-	a.reloadSSHStoreLocked()
-	a.pushToast(i18n.T("t_ssh_tree_batch_deleted"), i18n.Tf("t_ssh_tree_batch_selected", i18n.Args{"count": len(ids)}), "info")
+	a.bumpTreeAndChrome()
+	switch {
+	case deletedFolders > 0 && deletedHosts > 0:
+		a.pushToast(
+			i18n.T("t_ssh_tree_batch_deleted_items"),
+			i18n.Tf("t_ssh_tree_batch_deleted_summary", i18n.Args{"folders": deletedFolders, "hosts": deletedHosts}),
+			"info",
+		)
+	case deletedFolders > 0:
+		a.pushToast(
+			i18n.T("t_ssh_tree_batch_deleted_items"),
+			i18n.Tf("t_ssh_tree_batch_deleted_folders_summary", i18n.Args{"folders": deletedFolders}),
+			"info",
+		)
+	default:
+		a.pushToast(
+			i18n.T("t_ssh_tree_batch_deleted"),
+			i18n.Tf("t_ssh_tree_batch_selected", i18n.Args{"count": deletedHosts}),
+			"info",
+		)
+	}
+}
+
+func (a *Module) confirmDeleteSelectedSSHItems() {
+	ws := a.sshWS
+	if ws == nil {
+		return
+	}
+	folderIDs := a.selectedSSHFolderIDList()
+	hostIDs := a.selectedSSHHostIDList()
+	delFolders, delHosts := sshcore.CollectFoldersAndHostsForDelete(ws.folders, ws.hosts, folderIDs, hostIDs)
+	if len(delFolders) == 0 && len(delHosts) == 0 {
+		return
+	}
+	title := i18n.T("t_ssh_tree_batch_delete_items_title")
+	var msg string
+	switch {
+	case len(delFolders) == 0:
+		title = i18n.T("t_ssh_tree_batch_delete_title")
+		msg = i18n.Tf("t_ssh_tree_batch_delete_msg", i18n.Args{"count": len(delHosts)})
+	case len(delHosts) == 0:
+		msg = i18n.Tf("t_ssh_tree_batch_delete_folders_msg", i18n.Args{"folders": len(delFolders)})
+	default:
+		msg = i18n.Tf("t_ssh_tree_batch_delete_mixed_msg", i18n.Args{"folders": len(delFolders), "hosts": len(delHosts)})
+	}
+	a.confirm(host.ConfirmSpec{
+		Title:        title,
+		Message:      msg,
+		ConfirmLabel: i18n.T("t_ssh_action_confirm_delete"),
+		Danger:       true,
+		OnConfirm:    func() { a.deleteSelectedSSHItems() },
+	})
+}
+
+func (a *Module) confirmDeleteSSHFolderWithHosts(f sshcore.Folder) {
+	ws := a.sshWS
+	if ws == nil || f.ID == "" {
+		return
+	}
+	delFolders, delHosts := sshcore.CollectFoldersAndHostsForDelete(ws.folders, ws.hosts, []string{f.ID}, nil)
+	if len(delFolders) == 0 {
+		return
+	}
+	msg := i18n.Tf("t_ssh_confirm_delete_folder_with_hosts_msg", i18n.Args{
+		"name":    f.Name,
+		"folders": len(delFolders),
+		"hosts":   len(delHosts),
+	})
+	if len(delHosts) == 0 {
+		msg = i18n.Tf("t_ssh_tree_batch_delete_folders_msg", i18n.Args{"folders": len(delFolders)})
+	}
+	a.confirm(host.ConfirmSpec{
+		Title:        i18n.T("t_ssh_confirm_delete_folder_with_hosts_title"),
+		Message:      msg,
+		ConfirmLabel: i18n.T("t_ssh_action_confirm_delete"),
+		Danger:       true,
+		OnConfirm:    func() { a.deleteSSHFolderWithHosts(f.ID) },
+	})
 }
 
 func (a *Module) startInlineRenameFolder(f sshcore.Folder) {
@@ -1252,19 +1771,18 @@ func (a *Module) commitInlineRenameFolder() {
 	}
 	if a.isDemo() {
 		ws.folders[idx].Name = newName
+		ws.treeRev++
 		return
 	}
 	if ro := a.sshStorageReadOnlyErr(); ro != "" {
 		a.pushToast(i18n.T("t_ssh_tree_move_failed"), ro, "error")
 		return
 	}
-	updated := ws.folders[idx]
-	updated.Name = newName
-	if _, err := ws.store.SaveFolder(updated); err != nil {
+	if err := ws.store.RenameFolder(fid, newName); err != nil {
 		a.pushToast(i18n.T("t_ssh_tree_move_failed"), i18n.FormatError(err), "error")
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHFoldersOnly()
 }
 
 // orderedSSHFoldersForSelect 按嵌套树顺序展开全部可选文件夹（支持排除指定集合，带防环保护）
@@ -1380,7 +1898,454 @@ func (a *Module) sshHostMatchesTreeFilter(h, eff sshcore.HostProfile, globalQ, t
 	return true
 }
 
+type sshTreeFlatRowKind uint8
+
+const (
+	sshRowFavHeader sshTreeFlatRowKind = iota
+	sshRowFavHost
+	sshRowDivider
+	sshRowRecentHeader
+	sshRowRecentHost
+	sshRowEmptyManaged
+	sshRowFolder
+	sshRowFolderAfterSlot
+	sshRowHost
+	sshRowRootDropZone
+	sshRowExtHeader
+	sshRowExtEmpty
+	sshRowExtHost
+	sshRowSharedHeader
+	sshRowSharedEmpty
+	sshRowSharedHost
+)
+
+// sshTreeFlatRow 表示虚拟化会话树中的单行预计算渲染描述符，每行带稳定 Key 与已解析继承结果。
+type sshTreeFlatRow struct {
+	Kind        sshTreeFlatRowKind
+	Key         string
+	Count       int
+	Title       string
+	ParentID    string
+	Depth       int
+	Indent      float32
+	Expanded    bool
+	InlineAfter bool // 折叠目录将 after 插入条直接合入同行，展开目录延后到子树尾部
+	Folder      sshcore.Folder
+	Host        sshcore.HostProfile
+	Eff         sshcore.HostProfile
+	Inh         sshcore.HostInheritanceInfo
+	ExtIdx      int
+	ExtHost     sshcore.ExternalSSHConfigHost
+	ExtEndpoint string
+	SharedIdx   int
+}
+
+// sshTreeViewModelCache 单趟 O(H+F) 缓存整个会话树视图模型，命中时 O(1) 零分配。
+type sshTreeViewModelCache struct {
+	valid             bool
+	vmGen             uint64
+	treeRev           uint64
+	expandedRev       uint64
+	hostsLen          int
+	foldersLen        int
+	activeLen         int
+	extLen            int
+	sharedCatalog     *sshcore.SharedSessionCatalog
+	watchLocalSSH     bool
+	globalQ           string
+	treeQ             string
+	quickF            string
+	sortMode          sshcore.TreeSortMode
+	favoritesExpanded bool
+	recentExpanded    bool
+	extSSHExpanded    bool
+	sharedExpanded    bool
+	rows              []sshTreeFlatRow
+	rowKeys           []string
+	rowByKey          map[string]int
+	visibleFolderIDs  []string
+	visibleHostIDs    []string
+}
+
+func (c *sshTreeViewModelCache) rowForKey(key string) (sshTreeFlatRow, bool) {
+	if c == nil || c.rowByKey == nil {
+		return sshTreeFlatRow{}, false
+	}
+	idx, ok := c.rowByKey[key]
+	if !ok || idx < 0 || idx >= len(c.rows) {
+		return sshTreeFlatRow{}, false
+	}
+	return c.rows[idx], true
+}
+
+func (a *Module) ensureSSHTreeViewModel(globalQ, treeQ, quickF string) *sshTreeViewModelCache {
+	ws := a.sshWS
+	c := &ws.treeCache
+	watchLocal := a.sshCfg.WatchLocalSSHConfig
+	if c.valid &&
+		c.treeRev == ws.treeRev &&
+		c.expandedRev == ws.expandedRev &&
+		c.hostsLen == len(ws.hosts) &&
+		c.foldersLen == len(ws.folders) &&
+		c.activeLen == len(ws.activeHostIDs) &&
+		c.extLen == len(ws.extSSHHosts) &&
+		c.sharedCatalog == ws.sharedCatalog &&
+		c.watchLocalSSH == watchLocal &&
+		c.globalQ == globalQ &&
+		c.treeQ == treeQ &&
+		c.quickF == quickF &&
+		c.sortMode == ws.treeSortMode &&
+		c.favoritesExpanded == ws.favoritesExpanded &&
+		c.recentExpanded == ws.recentExpanded &&
+		c.extSSHExpanded == ws.extSSHExpanded &&
+		c.sharedExpanded == ws.sharedExpanded {
+		return c
+	}
+
+	// 1. 单趟构建 folderByID 与 childFolders 邻接表
+	folderByID := make(map[string]sshcore.Folder, len(ws.folders))
+	childFolders := make(map[string][]sshcore.Folder, len(ws.folders)+1)
+	for _, f := range ws.folders {
+		folderByID[f.ID] = f
+		childFolders[f.ParentID] = append(childFolders[f.ParentID], f)
+	}
+	for pid, list := range childFolders {
+		childFolders[pid] = sshcore.SortFoldersSlice(list, ws.treeSortMode)
+	}
+
+	// 2. 单趟解析所有主机继承配置并按过滤条件归类（favorites / recent / folder buckets）
+	type resolvedHostItem struct {
+		raw sshcore.HostProfile
+		eff sshcore.HostProfile
+		inh sshcore.HostInheritanceInfo
+	}
+	resolvedByID := make(map[string]resolvedHostItem, len(ws.hosts))
+	hostsByFolder := make(map[string][]sshcore.HostProfile, len(ws.folders)+1)
+	var pinned []sshcore.HostProfile
+	var recent []sshcore.HostProfile
+
+	for _, h := range ws.hosts {
+		eff, inh := sshcore.ResolveEffectiveHostWithMap(h, folderByID)
+		if !a.sshHostMatchesTreeFilter(h, eff, globalQ, treeQ, quickF) {
+			continue
+		}
+		resolvedByID[h.ID] = resolvedHostItem{raw: h, eff: eff, inh: inh}
+		hostsByFolder[h.FolderID] = append(hostsByFolder[h.FolderID], h)
+		if h.Pinned {
+			pinned = append(pinned, h)
+		}
+		if h.LastUsedAt > 0 {
+			recent = append(recent, h)
+		}
+	}
+	for fid, list := range hostsByFolder {
+		hostsByFolder[fid] = sshcore.SortHostsSlice(list, ws.treeSortMode, ws.activeHostIDs)
+	}
+	if len(pinned) > 1 {
+		pinned = sshcore.SortHostsSlice(pinned, ws.treeSortMode, ws.activeHostIDs)
+	}
+	if len(recent) > 1 {
+		sort.SliceStable(recent, func(i, j int) bool {
+			if recent[i].LastUsedAt != recent[j].LastUsedAt {
+				return recent[i].LastUsedAt > recent[j].LastUsedAt
+			}
+			return recent[i].Name < recent[j].Name
+		})
+	}
+	if len(recent) > 5 {
+		recent = recent[:5]
+	}
+
+	// 3. 自底向上 O(F) 记忆化统计各目录递归匹配主机数（带环路保护）
+	countByFolder := make(map[string]int, len(ws.folders))
+	countComputed := make(map[string]bool, len(ws.folders))
+	countInStack := make(map[string]bool, 16)
+	var calcCount func(fid string) int
+	calcCount = func(fid string) int {
+		if countComputed[fid] {
+			return countByFolder[fid]
+		}
+		if countInStack[fid] {
+			return 0
+		}
+		countInStack[fid] = true
+		n := len(hostsByFolder[fid])
+		for _, sub := range childFolders[fid] {
+			n += calcCount(sub.ID)
+		}
+		delete(countInStack, fid)
+		countComputed[fid] = true
+		countByFolder[fid] = n
+		return n
+	}
+	for _, f := range ws.folders {
+		calcCount(f.ID)
+	}
+
+	rows := make([]sshTreeFlatRow, 0, len(ws.hosts)+len(ws.folders)+16)
+	visibleFolderIDs := make([]string, 0, len(ws.folders))
+	visibleHostIDs := make([]string, 0, len(resolvedByID))
+
+	// 4.1 收藏分组
+	if len(pinned) > 0 {
+		rows = append(rows, sshTreeFlatRow{
+			Kind:  sshRowFavHeader,
+			Key:   "sec-fav",
+			Count: len(pinned),
+		})
+		if ws.favoritesExpanded {
+			for _, h := range pinned {
+				item := resolvedByID[h.ID]
+				rows = append(rows, sshTreeFlatRow{
+					Kind: sshRowFavHost,
+					Key:  "fav-" + h.ID,
+					Host: h,
+					Eff:  item.eff,
+				})
+			}
+			rows = append(rows, sshTreeFlatRow{Kind: sshRowDivider, Key: "div-fav"})
+		}
+	}
+
+	// 4.2 最近连接分组
+	if len(recent) > 0 {
+		rows = append(rows, sshTreeFlatRow{
+			Kind:  sshRowRecentHeader,
+			Key:   "sec-rec",
+			Count: len(recent),
+		})
+		if ws.recentExpanded {
+			for _, h := range recent {
+				item := resolvedByID[h.ID]
+				rows = append(rows, sshTreeFlatRow{
+					Kind: sshRowRecentHost,
+					Key:  "rec-" + h.ID,
+					Host: h,
+					Eff:  item.eff,
+				})
+			}
+			rows = append(rows, sshTreeFlatRow{Kind: sshRowDivider, Key: "div-rec"})
+		}
+	}
+
+	// 4.3 托管会话树主体扁平展开
+	hasFilter := globalQ != "" || treeQ != "" || quickF != "all"
+	if len(ws.hosts) == 0 && len(ws.folders) == 0 {
+		rows = append(rows, sshTreeFlatRow{Kind: sshRowEmptyManaged, Key: "empty-managed"})
+	} else {
+		visited := make(map[string]bool, 32)
+		var flatten func(parentID string, depth int)
+		flatten = func(parentID string, depth int) {
+			if parentID != "" {
+				if visited[parentID] {
+					return
+				}
+				visited[parentID] = true
+				defer delete(visited, parentID)
+			}
+			indent := float32(min(depth, 8) * 12)
+			for _, f := range childFolders[parentID] {
+				if visited[f.ID] {
+					continue
+				}
+				hostCount := countByFolder[f.ID]
+				if hasFilter && hostCount == 0 {
+					lowerName := strings.ToLower(f.Name)
+					nameMatch := (globalQ == "" || strings.Contains(lowerName, globalQ)) &&
+						(treeQ == "" || strings.Contains(lowerName, treeQ)) &&
+						quickF == "all"
+					if !nameMatch {
+						continue
+					}
+				}
+				expanded := ws.folderExpanded[f.ID]
+				if hasFilter {
+					expanded = true
+				}
+				visibleFolderIDs = append(visibleFolderIDs, f.ID)
+				rows = append(rows, sshTreeFlatRow{
+					Kind:        sshRowFolder,
+					Key:         "fld-" + f.ID,
+					ParentID:    parentID,
+					Depth:       depth,
+					Indent:      indent,
+					Count:       hostCount,
+					Expanded:    expanded,
+					InlineAfter: !expanded,
+					Folder:      f,
+				})
+				if expanded {
+					flatten(f.ID, depth+1)
+					rows = append(rows, sshTreeFlatRow{
+						Kind:     sshRowFolderAfterSlot,
+						Key:      "fld-after-" + f.ID,
+						ParentID: parentID,
+						Folder:   f,
+					})
+				}
+			}
+			for _, h := range hostsByFolder[parentID] {
+				item := resolvedByID[h.ID]
+				visibleHostIDs = append(visibleHostIDs, h.ID)
+				rows = append(rows, sshTreeFlatRow{
+					Kind:     sshRowHost,
+					Key:      "host-" + h.ID,
+					ParentID: parentID,
+					Indent:   indent,
+					Host:     h,
+					Eff:      item.eff,
+					Inh:      item.inh,
+				})
+			}
+		}
+		flatten("", 0)
+	}
+
+	// 4.4 底部「移至根目录」放置区 + 只读订阅分隔线
+	rows = append(rows, sshTreeFlatRow{Kind: sshRowRootDropZone, Key: "drop-root"})
+	rows = append(rows, sshTreeFlatRow{Kind: sshRowDivider, Key: "div-sub"})
+
+	// 4.5 只读订阅 ~/.ssh/config
+	if watchLocal {
+		var filteredExt []sshcore.ExternalSSHConfigHost
+		for _, e := range ws.extSSHHosts {
+			if globalQ != "" || treeQ != "" {
+				hay := strings.ToLower(e.Alias + " " + e.Host + " " + e.User)
+				if globalQ != "" && !strings.Contains(hay, globalQ) {
+					continue
+				}
+				if treeQ != "" && !strings.Contains(hay, treeQ) {
+					continue
+				}
+			}
+			filteredExt = append(filteredExt, e)
+		}
+		rows = append(rows, sshTreeFlatRow{
+			Kind:  sshRowExtHeader,
+			Key:   "sec-ext",
+			Count: len(filteredExt),
+		})
+		if ws.extSSHExpanded {
+			if len(filteredExt) == 0 {
+				rows = append(rows, sshTreeFlatRow{Kind: sshRowExtEmpty, Key: "ext-empty"})
+			} else {
+				for idx, ec := range filteredExt {
+					port := ec.Port
+					if port <= 0 {
+						port = 22
+					}
+					ep := fmt.Sprintf("%s@%s:%d", firstNonEmpty(ec.User, "root"), ec.Host, port)
+					rows = append(rows, sshTreeFlatRow{
+						Kind:        sshRowExtHost,
+						Key:         fmt.Sprintf("ext-%d-%s", idx, ec.Alias),
+						ExtIdx:      idx,
+						ExtHost:     ec,
+						ExtEndpoint: ep,
+					})
+				}
+			}
+		}
+	}
+
+	// 4.6 只读团队共享清单
+	var filteredShared []struct {
+		raw sshcore.HostProfile
+		eff sshcore.HostProfile
+	}
+	if ws.sharedCatalog != nil {
+		sharedByID := make(map[string]sshcore.Folder, len(ws.sharedCatalog.Folders))
+		for _, sf := range ws.sharedCatalog.Folders {
+			sharedByID[sf.ID] = sf
+		}
+		for _, h := range ws.sharedCatalog.Hosts {
+			eff, _ := sshcore.ResolveEffectiveHostWithMap(h, sharedByID)
+			if globalQ != "" || treeQ != "" {
+				hay := strings.ToLower(h.Name + " " + h.Host + " " + eff.User + " " + eff.EnvTier + " " + strings.Join(h.Tags, " "))
+				if globalQ != "" && !strings.Contains(hay, globalQ) {
+					continue
+				}
+				if treeQ != "" && !strings.Contains(hay, treeQ) {
+					continue
+				}
+			}
+			filteredShared = append(filteredShared, struct {
+				raw sshcore.HostProfile
+				eff sshcore.HostProfile
+			}{raw: h, eff: eff})
+		}
+	}
+	sharedTitle := ""
+	if ws.sharedCatalog != nil && ws.sharedCatalog.Name != "" {
+		sharedTitle = ws.sharedCatalog.Name
+	}
+	rows = append(rows, sshTreeFlatRow{
+		Kind:  sshRowSharedHeader,
+		Key:   "sec-shared",
+		Count: len(filteredShared),
+		Title: sharedTitle,
+	})
+	if ws.sharedExpanded {
+		if len(filteredShared) == 0 {
+			rows = append(rows, sshTreeFlatRow{Kind: sshRowSharedEmpty, Key: "sh-empty"})
+		} else {
+			for idx, item := range filteredShared {
+				rows = append(rows, sshTreeFlatRow{
+					Kind:      sshRowSharedHost,
+					Key:       fmt.Sprintf("sh-%d-%s", idx, item.raw.ID),
+					SharedIdx: idx,
+					Host:      item.raw,
+					Eff:       item.eff,
+				})
+			}
+		}
+	}
+
+	rowKeys := make([]string, len(rows))
+	rowByKey := make(map[string]int, len(rows))
+	for i := range rows {
+		rowKeys[i] = rows[i].Key
+		rowByKey[rows[i].Key] = i
+	}
+
+	nextGen := c.vmGen + 1
+	*c = sshTreeViewModelCache{
+		valid:             true,
+		vmGen:             nextGen,
+		treeRev:           ws.treeRev,
+		expandedRev:       ws.expandedRev,
+		hostsLen:          len(ws.hosts),
+		foldersLen:        len(ws.folders),
+		activeLen:         len(ws.activeHostIDs),
+		extLen:            len(ws.extSSHHosts),
+		sharedCatalog:     ws.sharedCatalog,
+		watchLocalSSH:     watchLocal,
+		globalQ:           globalQ,
+		treeQ:             treeQ,
+		quickF:            quickF,
+		sortMode:          ws.treeSortMode,
+		favoritesExpanded: ws.favoritesExpanded,
+		recentExpanded:    ws.recentExpanded,
+		extSSHExpanded:    ws.extSSHExpanded,
+		sharedExpanded:    ws.sharedExpanded,
+		rows:              rows,
+		rowKeys:           rowKeys,
+		rowByKey:          rowByKey,
+		visibleFolderIDs:  visibleFolderIDs,
+		visibleHostIDs:    visibleHostIDs,
+	}
+	return c
+}
+
 func (a *Module) countHostsInFolderRecursiveV2(folderID, globalQ, treeQ, quickFilter string, visited map[string]bool) int {
+	ws := a.sshWS
+	folderByID := make(map[string]sshcore.Folder, len(ws.folders))
+	for _, f := range ws.folders {
+		folderByID[f.ID] = f
+	}
+	return a.countHostsInFolderRecursiveWithMap(folderID, globalQ, treeQ, quickFilter, visited, folderByID)
+}
+
+func (a *Module) countHostsInFolderRecursiveWithMap(folderID, globalQ, treeQ, quickFilter string, visited map[string]bool, folderByID map[string]sshcore.Folder) int {
 	if visited == nil {
 		visited = map[string]bool{}
 	}
@@ -1395,7 +2360,7 @@ func (a *Module) countHostsInFolderRecursiveV2(folderID, globalQ, treeQ, quickFi
 		if h.FolderID != folderID {
 			continue
 		}
-		eff, _ := sshcore.ResolveEffectiveHost(h, ws.folders)
+		eff, _ := sshcore.ResolveEffectiveHostWithMap(h, folderByID)
 		if !a.sshHostMatchesTreeFilter(h, eff, globalQ, treeQ, quickFilter) {
 			continue
 		}
@@ -1403,137 +2368,192 @@ func (a *Module) countHostsInFolderRecursiveV2(folderID, globalQ, treeQ, quickFi
 	}
 	for _, f := range ws.folders {
 		if f.ParentID == folderID {
-			n += a.countHostsInFolderRecursiveV2(f.ID, globalQ, treeQ, quickFilter, visited)
+			n += a.countHostsInFolderRecursiveWithMap(f.ID, globalQ, treeQ, quickFilter, visited, folderByID)
 		}
 	}
 	return n
 }
 
-func (a *Module) renderSSHSessionTreePanelV2(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHSessionTreePanelV2(p uikit.Palette) {
 	ws := a.sshWS
 	if ws == nil {
 		return
 	}
-	globalQ := strings.ToLower(strings.TrimSpace(a.searchQuery()))
-	if a.activeModule() != host.ModuleSSH {
-		globalQ = ""
+	treeFilterRev := ui.NewSignal(uint64(0))
+	filterSig := uikit.BindString(&ws.treeFilter, func(_ string) {
+		treeFilterRev.Set(treeFilterRev.Peek() + 1)
+	})
+	ui.Watch(func() string {
+		a.treeRev.Track()
+		return ws.treeFilter
+	}, func(next, _ string) {
+		if filterSig.Peek() != next {
+			filterSig.Set(next)
+		}
+	})
+	latestVM := func() *sshTreeViewModelCache {
+		globalQ := strings.ToLower(strings.TrimSpace(a.searchQuery()))
+		if a.activeModule() != host.ModuleSSH {
+			globalQ = ""
+		}
+		treeQ := strings.ToLower(strings.TrimSpace(ws.treeFilter))
+		quickF := firstNonEmpty(ws.treeQuickFilter, "all")
+		return a.ensureSSHTreeViewModel(globalQ, treeQ, quickF)
 	}
-	treeQ := strings.ToLower(strings.TrimSpace(ws.treeFilter))
-	quickF := firstNonEmpty(ws.treeQuickFilter, "all")
 
-	anyDragging := false
-	hoverFoldThisFrame := ""
-	visibleHostIDs := make([]string, 0, len(ws.hosts))
-
-	ui.Column(c).Grow(1).MinHeight(0).Children(func() {
-		// 1. 顶部快速连接栏（支持 user@host:port 回车直连，强制 LTR）
-		ui.Row(c).Padding(7, 8, 5, 8).Gap(5).Shrink(0).AlignItems(ui.Center).Children(func() {
-			ui.Row(c).Grow(1).MinWidth(0).Height(28).Padding(0, 7).Gap(5).Radius(7).Direction(ui.LeftToRight).
-				Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, uikit.IconBolt).Size(11.5, 11.5).TextColor(p.Accent).Shrink(0)
-				inp := ui.TextInputBase(c.Key("ssh-quick-conn"), &ws.quickConnectText).Grow(1).MinWidth(0).
-					FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.Text).
-					Placeholder(i18n.T("t_ssh_quick_connect_placeholder")).Label(i18n.T("t_ssh_quick_connect_label"))
-				if inp.Shortcut(0, ui.KeyEnter) {
-					a.QuickConnectSSH(ws.quickConnectText)
-					ws.quickConnectText = ""
-				}
-			})
-			goBtn := ui.ButtonBase(c.Key("ssh-quick-go")).Height(28).Padding(0, 9).Radius(7).
-				Center().Cursor(ui.CursorPointer).Label(i18n.T("t_ssh_quick_connect_go")).Shrink(0)
-			if goBtn.Hovered() {
-				goBtn.Background(p.AccentHover)
-			} else {
-				goBtn.Background(p.Accent)
-			}
-			goBtn.Children(func() {
-				ui.Text(c, i18n.T("t_ssh_quick_connect_go")).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.AccentText).SingleLine()
-			})
-			if goBtn.Clicked() {
-				a.QuickConnectSSH(ws.quickConnectText)
-				ws.quickConnectText = ""
-			}
-		})
-
-		// 2. 操作条：新建主机 / 新建分组 / 密钥库 / 宏 / 文件分享 / 导入 / 导出 / 测速 + 锁屏状态
-		ui.Row(c).Padding(0, 8, 6, 8).Gap(4).Shrink(0).AlignItems(ui.Center).Wrap().Children(func() {
-			if a.renderSSHTinyBtn(c, p, "ssh-add-host", uikit.IconPlus, i18n.T("t_ssh_action_add_host"), false) {
+	ui.Column().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+		// 1. 操作条：新建主机 / 新建分组 / 密钥库 / 宏 / 文件分享 / 导入 / 导出 / 测速 + 锁屏状态（稳定挂载）
+		ui.Row().Style(s.Padding(6, 8, 5, 8), s.Gap(4), s.NoShrink(true), s.Align(s.Center), s.Wrap(true)).Children(func() {
+			a.renderSSHTinyBtn(p, "ssh-add-host", uikit.IconPlus, i18n.T("t_ssh_action_add_host"), false, func() {
 				a.openNewHostModal("")
-			}
-			if a.renderSSHTinyBtn(c, p, "ssh-add-folder", uikit.IconFolderPlus, i18n.T("t_ssh_action_add_folder"), false) {
+				a.bumpModal()
+			})
+			a.renderSSHTinyBtn(p, "ssh-add-folder", uikit.IconFolderPlus, i18n.T("t_ssh_action_add_folder"), false, func() {
 				a.openNewFolderModal("")
-			}
-			if a.renderSSHTinyBtn(c, p, "ssh-key-vault", uikit.IconKey, i18n.T("t_ssh_action_key_vault"), ws.keyVaultModal.Open) {
-				a.openKeyVaultModal()
-			}
-			if a.renderSSHTinyBtn(c, p, "ssh-macros", uikit.IconBolt, i18n.T("t_ssh_action_macros"), ws.macroModal.Open) {
-				a.openMacroModal()
-			}
-			if a.renderSSHTinyBtn(c, p, "ssh-http-share", uikit.IconGlobe, i18n.T("t_ssh_action_http_share"), ws.httpShareModal.Open) {
-				a.openHTTPShareModal()
-			}
-			if a.renderSSHTinyBtn(c, p, "ssh-import", uikit.IconDownload, i18n.T("t_ssh_action_import"), false) {
+				a.bumpModal()
+			})
+			a.renderSSHTinyBtnReactive(p, "ssh-key-vault",
+				func() *ui.SVG { return uikit.IconKey },
+				func() string { return i18n.T("t_ssh_action_key_vault") },
+				func() bool { a.modalRev.Track(); return ws.keyVaultModal.Open },
+				func() {
+					a.openKeyVaultModal()
+					a.bumpModal()
+				})
+			a.renderSSHTinyBtnReactive(p, "ssh-macros",
+				func() *ui.SVG { return uikit.IconBolt },
+				func() string { return i18n.T("t_ssh_action_macros") },
+				func() bool { a.modalRev.Track(); return ws.macroModal.Open },
+				func() {
+					a.openMacroModal()
+					a.bumpModal()
+				})
+			a.renderSSHTinyBtnReactive(p, "ssh-http-share",
+				func() *ui.SVG { return uikit.IconGlobe },
+				func() string { return i18n.T("t_ssh_action_http_share") },
+				func() bool { a.modalRev.Track(); return ws.httpShareModal.Open },
+				func() {
+					a.openHTTPShareModal()
+					a.bumpModal()
+				})
+			a.renderSSHTinyBtn(p, "ssh-import", uikit.IconDownload, i18n.T("t_ssh_action_import"), false, func() {
 				a.openSSHImportModal("paste")
-			}
-			if a.renderSSHTinyBtn(c, p, "ssh-export", uikit.IconUpload, i18n.T("t_ssh_action_export"), false) {
+				a.bumpModal()
+			})
+			a.renderSSHTinyBtn(p, "ssh-export", uikit.IconUpload, i18n.T("t_ssh_action_export"), false, func() {
 				a.openSSHExportModal(sshcore.ExportFormatURI)
-			}
-			probeLbl := i18n.T("t_ssh_action_probe_all")
-			if ws.batchTesting {
-				probeLbl = i18n.T("t_ssh_action_probing")
-			}
-			if a.renderSSHTinyBtn(c, p, "ssh-probe-all", uikit.IconMonitor, probeLbl, ws.batchTesting) {
-				a.testAllHostsAsync()
-			}
-			// 锁屏状态按钮
-			a.renderSSHVaultLockTreeBtn(c, p)
-			ui.Spacer(c)
-			ui.Textf(c, "%d", len(ws.hosts)).FontSize(p.FS(10.5)).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+				a.bumpModal()
+			})
+			a.renderSSHTinyBtnReactive(p, "ssh-probe-all",
+				func() *ui.SVG { return uikit.IconMonitor },
+				func() string {
+					a.treeRev.Track()
+					if ws.batchTesting {
+						return i18n.T("t_ssh_action_probing")
+					}
+					return i18n.T("t_ssh_action_probe_all")
+				},
+				func() bool { a.treeRev.Track(); return ws.batchTesting },
+				func() {
+					a.testAllHostsAsync()
+					a.bumpTree()
+				})
+			// 锁屏状态按钮 + 多选批量管理开关
+			a.renderSSHVaultLockTreeBtn(p)
+			a.renderSSHTinyBtnReactive(p, "ssh-multi-select",
+				func() *ui.SVG { return uikit.IconCheck },
+				func() string {
+					a.treeRev.Track()
+					lbl := i18n.T("t_ssh_tree_multi_select")
+					if cnt := len(ws.selectedFolderIDs) + len(ws.selectedHostIDs); cnt > 0 {
+						return fmt.Sprintf("%s %d", lbl, cnt)
+					}
+					return lbl
+				},
+				func() bool {
+					a.treeRev.Track()
+					return a.isSSHMultiSelectActive()
+				},
+				func() {
+					a.toggleSSHMultiSelectMode()
+				})
+			ui.Spacer()
+
+			ui.Text(func() string {
+				a.treeRev.Track()
+				return fmt.Sprintf("%d", len(ws.hosts))
+			}).Style(s.FontSize(p.FS(10.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
 		})
 
-		// 3. 独立树过滤框 + 排序循环按钮 + 全部展开/折叠
-		ui.Column(c).Padding(0, 8, 6, 8).Gap(5).Shrink(0).Children(func() {
-			ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-				ui.Row(c).Grow(1).MinWidth(0).Height(25).Padding(0, 6).Gap(4).Radius(6).
-					Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, uikit.IconSearch).Size(11, 11).TextColor(p.TextMuted).Shrink(0)
-					ui.TextInputBase(c.Key("ssh-tree-filter"), &ws.treeFilter).Grow(1).MinWidth(0).
-						FontSize(p.FS(11)).TextColor(p.Text).
-						Placeholder(i18n.T("t_ssh_tree_filter_placeholder")).Label(i18n.T("t_ssh_tree_filter_label"))
-					if ws.treeFilter != "" {
-						clr := ui.ButtonBase(c.Key("ssh-tree-filter-clr")).Size(15, 15).Radius(99).Center().Cursor(ui.CursorPointer).Label(i18n.T("t_ssh_action_close"))
+		// 2. 独立树过滤框（常驻不丢焦） + 排序循环按钮 + 全部展开/折叠
+		ui.Column().Style(s.Padding(0, 8, 5, 8), s.Gap(4), s.NoShrink(true)).Children(func() {
+			ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
+				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Height(25), s.Padding(0, 6), s.Gap(4), s.Radius(6), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Children(func() {
+					ui.Icon(uikit.IconSearch).Style(uikit.SizeAttr(11, 11), s.TextColor(p.TextMuted), s.NoShrink(true))
+					ui.TextInputBase(filterSig).
+						Placeholder(i18n.T("t_ssh_tree_filter_placeholder")).Key("ssh-tree-filter").Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(11)), s.TextColor(p.Text)).
+						Label(i18n.T("t_ssh_tree_filter_label"))
+
+					ui.Show(func() bool { return filterSig.Get() != "" }, func() {
+						clr := ui.ButtonBase().Key("ssh-tree-filter-clr").Style(uikit.SizeAttr(15, 15), s.Radius(99), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer)).Label(i18n.T("t_ssh_action_close"))
 						clr.Children(func() {
-							ui.Icon(c, uikit.IconClose).Size(9.5, 9.5).TextColor(p.TextMuted)
+							ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(9.5, 9.5), s.TextColor(p.TextMuted))
 						})
-						if clr.Clicked() {
+						clr.OnClick(func() {
 							ws.treeFilter = ""
-						}
-					}
+							filterSig.Set("")
+							treeFilterRev.Set(treeFilterRev.Peek() + 1)
+						})
+					})
 				})
 
-				// 排序循环按钮（左键循环，右键含永久保存当前排序）
-				sortActive := ws.treeSortMode != sshcore.TreeSortManual
-				sortLbl := sshTreeSortLabel(ws.treeSortMode)
-				sortBtn := ui.ButtonBase(c.Key("ssh-tree-sort")).Height(25).Padding(0, 7).Radius(6).
-					AlignItems(ui.Center).Gap(3).Cursor(ui.CursorPointer).Label(sortLbl).Shrink(0)
-				if sortActive {
-					sortBtn.Background(p.AccentSoft).Border(1, p.AccentBorder)
-				} else if sortBtn.Hovered() {
-					sortBtn.Background(p.CardHover).Border(1, p.BorderStrong)
-				} else {
-					sortBtn.Background(p.Card).Border(1, p.Border)
+				// 排序循环按钮（左键循环，右键含永久保存当前排序，常驻稳定挂载）
+				sortHovered := ui.NewSignal(false)
+				isSortActive := func() bool {
+					a.treeRev.Track()
+					return ws.treeSortMode != sshcore.TreeSortManual
 				}
-				sortFg := p.TextSecondary
-				if sortActive {
-					sortFg = p.Accent
+				sortLblFn := func() string {
+					a.treeRev.Track()
+					return sshTreeSortLabel(ws.treeSortMode)
 				}
+				sortFgFn := func() s.Color {
+					if isSortActive() {
+						return p.Accent
+					}
+					return p.TextSecondary
+				}
+				sortBtn := ui.ButtonBase().Key("ssh-tree-sort").Style(
+					s.Height(25), s.Padding(0, 7), s.Radius(6), s.Align(s.Center), s.Gap(3), s.Cursor(s.CursorPointer), s.NoShrink(true),
+					s.BorderWidth(1),
+					s.Background(func() s.Color {
+						if isSortActive() {
+							return p.AccentSoft
+						}
+						if sortHovered.Get() {
+							return p.CardHover
+						}
+						return p.Card
+					}),
+					s.BorderColor(func() s.Color {
+						if isSortActive() {
+							return p.AccentBorder
+						}
+						if sortHovered.Get() {
+							return p.BorderStrong
+						}
+						return p.Border
+					}),
+				).Label(sortLblFn)
+				sortBtn.OnHover(func(in bool) { sortHovered.Set(in) })
 				sortBtn.Children(func() {
-					ui.Icon(c, uikit.IconSliders).Size(10.5, 10.5).TextColor(sortFg).Shrink(0)
-					ui.Text(c, sortLbl).FontSize(p.FS(10.5)).FontWeight(p.FW(600)).TextColor(sortFg).SingleLine()
+					ui.Icon(uikit.IconSliders).Style(uikit.SizeAttr(10.5, 10.5), s.TextColor(sortFgFn), s.NoShrink(true))
+					ui.Text(sortLblFn).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(sortFgFn), s.SingleLine(true))
 				})
-				if sortBtn.Clicked() {
+				sortBtn.OnClick(uikit.Action(func() {
 					a.applySSHTreeSortMode(nextSSHTreeSortMode(ws.treeSortMode), false)
-				}
+					a.bumpTree()
+				}))
 				sortBtn.ContextMenu(func(m *ui.Menu) {
 					modes := []sshcore.TreeSortMode{
 						sshcore.TreeSortManual,
@@ -1548,19 +2568,21 @@ func (a *Module) renderSSHSessionTreePanelV2(c *ui.Context, p uikit.Palette) {
 						if ws.treeSortMode == mc {
 							prefix = "✓ "
 						}
-						if m.Item(prefix + sshTreeSortLabel(mc)).Chosen() {
+						m.Item(prefix + sshTreeSortLabel(mc)).OnClick(uikit.Action(func() {
 							a.applySSHTreeSortMode(mc, false)
-						}
+							a.bumpTree()
+						}))
 					}
 					m.Separator()
-					if m.Item(i18n.T("t_ssh_tree_sort_save_permanent")).Chosen() {
+					m.Item(i18n.T("t_ssh_tree_sort_save_permanent")).OnClick(uikit.Action(func() {
 						a.applySSHTreeSortMode(ws.treeSortMode, true)
-					}
+						a.bumpTree()
+					}))
 				})
 			})
 
-			// 紧凑筛选芯片（全部 / 在线 / 收藏 / PROD）+ 全部展开 / 全部折叠
-			ui.Row(c).Gap(4).AlignItems(ui.Center).Wrap().Children(func() {
+			// 紧凑筛选芯片（全部 / 在线 / 收藏 / PROD）+ 全部展开 / 全部折叠（稳定挂载）
+			ui.Row().Style(s.Gap(4), s.Align(s.Center), s.Wrap(true)).Children(func() {
 				chips := []struct {
 					id    string
 					label string
@@ -1570,147 +2592,846 @@ func (a *Module) renderSSHSessionTreePanelV2(c *ui.Context, p uikit.Palette) {
 					{"pinned", i18n.T("t_ssh_tree_chip_pinned")},
 					{"prod", "PROD"},
 				}
-				for _, ch := range chips {
-					if a.renderSSHTreeMiniChip(c, p, "qf-"+ch.id, ch.label, quickF == ch.id) {
-						ws.treeQuickFilter = ch.id
-					}
+				for _, chipItem := range chips {
+					ch := chipItem
+					a.renderSSHTreeMiniChipReactive(p, "qf-"+ch.id, ch.label,
+						func() bool {
+							a.treeRev.Track()
+							return firstNonEmpty(ws.treeQuickFilter, "all") == ch.id
+						},
+						func() {
+							ws.treeQuickFilter = ch.id
+							a.bumpTree()
+						})
 				}
-				ui.Spacer(c)
-				if a.renderSSHTreeMiniChip(c, p, "exp-all", i18n.T("t_ssh_tree_expand_all"), false) {
+				ui.Spacer()
+				a.renderSSHTreeMiniChip(p, "exp-all", i18n.T("t_ssh_tree_expand_all"), false, func() {
 					a.setAllSSHFoldersExpanded(true)
-				}
-				if a.renderSSHTreeMiniChip(c, p, "col-all", i18n.T("t_ssh_tree_collapse_all"), false) {
+					a.bumpTree()
+				})
+				a.renderSSHTreeMiniChip(p, "col-all", i18n.T("t_ssh_tree_collapse_all"), false, func() {
 					a.setAllSSHFoldersExpanded(false)
-				}
+					a.bumpTree()
+				})
 			})
 		})
 
-		ui.Box(c).Height(1).FillWidth().Background(p.Divider)
+		ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
 
-		// 4. 滚动区：收藏分组 + 最近分组 + 三段精准拖拽嵌套树 + 移至根目录放置区 + 只读订阅区
-		ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-			ui.Column(c).FillWidth().Padding(5, 6, 8, 6).Gap(2).Children(func() {
-				// 4.1 收藏（星标）折叠分组
-				a.renderSSHFavoritesSection(c, p, globalQ, treeQ, quickF)
-
-				// 4.2 最近连接折叠分组（前 5 台）
-				a.renderSSHRecentSection(c, p, globalQ, treeQ, quickF)
-
-				// 4.3 层级托管会话树主体
-				if len(ws.hosts) == 0 && len(ws.folders) == 0 {
-					ui.Column(c).FillWidth().Padding(20, 12).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconSSH).Size(24, 24).TextColor(p.TextMuted)
-						ui.Text(c, i18n.T("t_ssh_empty_no_hosts_title")).FontSize(p.FS(12.5)).FontWeight(p.FW(600)).TextColor(p.TextSecondary)
-						ui.Text(c, i18n.T("t_ssh_empty_no_hosts_hint")).FontSize(p.FS(11)).TextColor(p.TextMuted)
-					})
-				} else {
-					a.renderSSHFolderBranchV2(c, p, "", 0, map[string]bool{}, globalQ, treeQ, quickF, &visibleHostIDs, &anyDragging, &hoverFoldThisFrame)
-				}
-
-				// 4.4 底部「移至根目录」放置区
-				a.renderSSHRootDropZone(c, p)
-
-				// 4.5 树底只读订阅区（~/.ssh/config + 团队共享清单）
-				a.renderSSHReadOnlySubscriptions(c, p, globalQ, treeQ)
+		// 4. 虚拟化滚动区：使用可比较的 rowKey ([]string) 驱动 ui.List，确保行宿主元素跨刷新稳定不卸载；
+		// 右键菜单挂载于稳定外层 lr.Element()，避免无关 UIRev / 后台 tick / 悬停状态变化导致弹出菜单消失。
+		ui.List(func() []string {
+			a.treeRev.Track()
+			uikit.TrackQuery()
+			_ = treeFilterRev.Get()
+			return latestVM().rowKeys
+		}, func(key string) string {
+			return key
+		}, func(rowKey string, lr ui.ListRow) {
+			lr.Element().ContextMenu(func(m *ui.Menu) {
+				a.buildSSHTreeRowContextMenu(m, rowKey, latestVM)
 			})
+			ui.DynamicOn(func() sshTreeRowSig {
+				a.treeRev.Track()
+				uikit.TrackQuery()
+				_ = treeFilterRev.Get()
+				return a.computeSSHTreeRowSig(latestVM(), rowKey)
+			}, func(sig sshTreeRowSig) {
+				if sig.missing {
+					return
+				}
+				vm := latestVM()
+				row, ok := vm.rowForKey(rowKey)
+				if !ok {
+					return
+				}
+				a.renderSSHTreeFlatRow(p, row, latestVM, nil, nil)
+			})
+		}).EstimatedRowHeight(26).Key("ssh-tree-list").
+			Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Padding(3, 5, 6, 5), s.Gap(1))
+
+		// 5. 底部多选批量操作条（进入多选模式或勾选任意分组/主机时挂载）
+		ui.Show(func() bool {
+			a.treeRev.Track()
+			return a.isSSHMultiSelectActive()
+		}, func() {
+			a.renderSSHBatchActionBar(p, latestVM)
 		})
-
-		// 5. 底部多选批量操作条（当选中主机数 > 0 时显示）
-		if len(ws.selectedHostIDs) > 0 {
-			a.renderSSHBatchActionBar(c, p)
-		}
-
-		// 6. 底部快捷运维 / AI Agent 命令片段区
-		a.renderSSHSnippetsFooterV2(c, p)
 	})
+}
 
-	// 同步本帧拖拽与自动展开状态（延迟 1 帧释放 isDraggingTree，确保右侧画布收到 Drop）
-	setSSHTreeDraggingThisFrame(ws, anyDragging)
-	if anyDragging {
-		ws.isDraggingTree = true
+type sshTreeRowSig struct {
+	missing     bool
+	kind        sshTreeFlatRowKind
+	title       string
+	subtitle    string
+	count       int
+	depth       int
+	indent      float32
+	expanded    bool
+	inlineAfter bool
+	color       string
+	hasInherit  bool
+	renaming    bool
+	selected    bool
+	multiSel    bool
+	multiMode   bool
+	online      bool
+	pinned      bool
+	proto       sshcore.HostProtocol
+	osFamily    string
+	envTier     string
+	hasJump     bool
+	testing     bool
+	hasTestRes  bool
+	testOK      bool
+	testMs      int64
+	lastUsedAt  int64
+	profileHash uint64
+}
+
+func sshHostProfileHash(h, eff sshcore.HostProfile) uint64 {
+	x := newSSHHash64()
+	x.writeString(h.ID)
+	x.writeString(h.Name)
+	x.writeString(h.Host)
+	x.writeInt(h.EffectivePort())
+	x.writeString(h.User)
+	x.writeString(string(h.AuthType))
+	x.writeString(string(h.EffectiveProtocol()))
+	x.writeString(eff.Host)
+	x.writeInt(eff.EffectivePort())
+	x.writeString(eff.User)
+	x.writeString(string(eff.AuthType))
+	x.writeString(string(eff.EffectiveProtocol()))
+	x.writeString(eff.KeyID)
+	x.writeString(eff.KeyPath)
+	x.writeString(eff.JumpHostID)
+	x.writeString(h.FolderID)
+	x.writeBool(h.InheritFolderDefaults)
+	x.writeBool(h.HasPassword)
+	x.writeBool(h.HasKeyContent)
+	x.writeBool(h.HasPassphrase)
+	x.writeBool(h.HasTOTPSecret)
+	x.writeString(eff.EnvTier)
+	x.writeString(eff.StartupCmd)
+	x.writeInt(eff.ConnectTimeoutSec)
+	x.writeInt(eff.KeepAliveSec)
+	x.writeString(eff.TermType)
+	x.writeInt64(h.UpdatedAt)
+	return x.sum()
+}
+
+func (a *Module) latestSSHHostProfile(fallback sshcore.HostProfile) sshcore.HostProfile {
+	if fallback.ID != "" {
+		if latest, ok := a.findSSHHost(fallback.ID); ok {
+			return latest
+		}
 	}
-	if hoverFoldThisFrame == "" {
-		ws.dragHoverFolderID = ""
-		ws.dragHoverSince = time.Time{}
-		clearDragAutoExpandWakeup(ws)
+	return fallback
+}
+
+func (a *Module) computeSSHTreeRowSig(vm *sshTreeViewModelCache, rowKey string) sshTreeRowSig {
+	ws := a.sshWS
+	if ws == nil || vm == nil {
+		return sshTreeRowSig{missing: true}
+	}
+	r, ok := vm.rowForKey(rowKey)
+	if !ok {
+		return sshTreeRowSig{missing: true}
+	}
+	multiMode := a.isSSHMultiSelectActive()
+	sig := sshTreeRowSig{
+		kind: r.Kind,
+	}
+	switch r.Kind {
+	case sshRowFavHeader:
+		sig.expanded = ws.favoritesExpanded
+		sig.count = r.Count
+	case sshRowFavHost:
+		sig.title = r.Host.Name
+		sig.subtitle = r.Host.Host
+		sig.proto = r.Eff.EffectiveProtocol()
+		sig.envTier = r.Eff.EnvTier
+		sig.online = ws.activeHostIDs[r.Host.ID]
+		sig.profileHash = sshHostProfileHash(r.Host, r.Eff)
+	case sshRowDivider:
+		sig.title = r.Key
+	case sshRowRecentHeader:
+		sig.expanded = ws.recentExpanded
+		sig.count = r.Count
+	case sshRowRecentHost:
+		sig.title = r.Host.Name
+		sig.subtitle = r.Host.Host
+		sig.lastUsedAt = r.Host.LastUsedAt
+		sig.online = ws.activeHostIDs[r.Host.ID]
+		sig.profileHash = sshHostProfileHash(r.Host, r.Eff)
+	case sshRowFolder:
+		f := r.Folder
+		sig.title = f.Name
+		sig.subtitle = r.ParentID
+		sig.color = f.Color
+		sig.hasInherit = f.HasInheritedDefaults()
+		sig.depth = r.Depth
+		sig.indent = r.Indent
+		sig.count = r.Count
+		sig.expanded = r.Expanded
+		sig.inlineAfter = r.InlineAfter
+		sig.renaming = ws.inlineRenameFolderID == f.ID
+		sig.multiSel = ws.selectedFolderIDs[f.ID]
+		sig.multiMode = multiMode
+	case sshRowFolderAfterSlot:
+		sig.title = r.Folder.ID
+		sig.subtitle = r.ParentID
+	case sshRowHost:
+		h := r.Host
+		eff := r.Eff
+		sig.title = h.Name
+		sig.subtitle = eff.Host + "|" + compactHostTreeEndpoint(eff)
+		sig.color = r.ParentID
+		sig.indent = r.Indent
+		sig.proto = eff.EffectiveProtocol()
+		sig.osFamily = h.OSFamily
+		sig.pinned = h.Pinned
+		sig.envTier = eff.EnvTier
+		sig.hasJump = eff.JumpHostID != ""
+		sig.hasInherit = r.Inh.HasAny()
+		sig.multiSel = ws.selectedHostIDs[h.ID]
+		sig.multiMode = multiMode
+		sig.online = ws.activeHostIDs[h.ID]
+		sig.testing = ws.testingHost[h.ID]
+		sig.profileHash = sshHostProfileHash(h, eff)
+		if tr, hasTR := ws.testResults[h.ID]; hasTR {
+			sig.hasTestRes = true
+			sig.testOK = tr.OK
+			sig.testMs = tr.TotalMs
+		}
+	case sshRowExtHeader:
+		sig.expanded = ws.extSSHExpanded
+		sig.count = r.Count
+	case sshRowExtHost:
+		sig.title = r.ExtHost.Alias
+		sig.subtitle = r.ExtEndpoint
+		sig.count = r.ExtIdx
+	case sshRowSharedHeader:
+		sig.expanded = ws.sharedExpanded
+		sig.count = r.Count
+		sig.title = r.Title
+	case sshRowSharedHost:
+		sig.title = r.Host.Name
+		sig.subtitle = r.Eff.EndpointLabel()
+		sig.count = r.SharedIdx
+	}
+	return sig
+}
+
+func (a *Module) buildSSHTreeRowContextMenu(m *ui.Menu, rowKey string, latestVM func() *sshTreeViewModelCache) {
+	ws := a.sshWS
+	if ws == nil || latestVM == nil {
+		return
+	}
+	r, ok := latestVM().rowForKey(rowKey)
+	if !ok {
+		return
+	}
+	switch r.Kind {
+	case sshRowFolder:
+		if ws.inlineRenameFolderID == r.Folder.ID {
+			return
+		}
+		a.buildSSHFolderContextMenu(m, r.Folder)
+	case sshRowHost, sshRowFavHost, sshRowRecentHost:
+		h := r.Host
+		eff := r.Eff
+		if eff.ID == "" {
+			eff, _ = sshcore.ResolveEffectiveHost(h, ws.folders)
+		}
+		a.buildSSHHostContextMenu(m, h, eff)
+	case sshRowExtHost:
+		a.buildSSHExtHostContextMenu(m, r.ExtHost)
+	case sshRowSharedHost:
+		a.buildSSHSharedHostContextMenu(m, r.Host)
 	}
 }
 
-func (a *Module) renderSSHVaultLockTreeBtn(c *ui.Context, p uikit.Palette) {
+func (a *Module) buildSSHFolderContextMenu(m *ui.Menu, f sshcore.Folder) {
 	ws := a.sshWS
-	locked := ws.vaultLock != nil && ws.vaultLock.IsLocked()
-	enabled := ws.vaultLock != nil && ws.vaultLock.IsEnabled()
-
-	lbl := i18n.T("t_ssh_vault_btn_setup")
-	ic := iconSSHUnlock
-	if locked {
-		lbl = i18n.T("t_ssh_vault_btn_locked")
-		ic = iconSSHLock
-	} else if enabled {
-		lbl = i18n.T("t_ssh_vault_btn_lock")
-		ic = iconSSHLock
+	if ws == nil || f.ID == "" {
+		return
 	}
-
-	btn := ui.ButtonBase(c.Key("st-ssh-vault-lock")).Height(24).Padding(0, 7).Radius(6).
-		AlignItems(ui.Center).Gap(4).Cursor(ui.CursorPointer).Label(lbl).Shrink(0)
-	fg := p.TextSecondary
-	if locked {
-		btn.Background(p.WarningSoft).Border(1, p.Warning.Alpha(0.55))
-		fg = p.Warning
-	} else if enabled {
-		btn.Background(p.AccentSoft).Border(1, p.AccentBorder)
-		fg = p.Accent
-	} else if btn.Hovered() {
-		btn.Background(p.CardHover).Border(1, p.BorderStrong)
-	} else {
-		btn.Background(p.Card).Border(1, p.Border)
+	m.Item(i18n.T("t_ssh_folder_add_host")).OnClick(uikit.Action(func() {
+		a.openNewHostModal(f.ID)
+		a.bumpModal()
+	}))
+	m.Item(i18n.T("t_ssh_folder_add_subfolder")).OnClick(uikit.Action(func() {
+		a.openNewFolderModal(f.ID)
+		a.bumpModal()
+	}))
+	m.Item(i18n.T("t_ssh_folder_menu_edit")).OnClick(uikit.Action(func() {
+		a.openEditFolderModal(f)
+		a.bumpModal()
+	}))
+	m.Item(i18n.T("t_ssh_folder_menu_rename")).OnClick(uikit.Action(func() {
+		a.startInlineRenameFolder(f)
+		a.bumpTree()
+	}))
+	selLbl := i18n.T("t_ssh_folder_menu_select")
+	if ws.selectedFolderIDs[f.ID] {
+		selLbl = i18n.T("t_ssh_folder_menu_unselect")
 	}
+	m.Item(selLbl).OnClick(uikit.Action(func() {
+		a.toggleSelectSSHFolder(f.ID)
+	}))
+	m.Separator()
+	m.Item(i18n.T("t_ssh_folder_menu_connect_tabs")).OnClick(uikit.Action(func() {
+		a.connectSSHFolderAll(f.ID, "tabs", false)
+	}))
+	m.Item(i18n.T("t_ssh_folder_menu_connect_grid")).OnClick(uikit.Action(func() {
+		a.connectSSHFolderAll(f.ID, "grid", false)
+	}))
+	m.Item(i18n.T("t_ssh_folder_menu_connect_broadcast")).OnClick(uikit.Action(func() {
+		a.connectSSHFolderAll(f.ID, "grid", true)
+	}))
+	m.Item(i18n.T("t_ssh_folder_menu_cluster")).OnClick(uikit.Action(func() {
+		a.openClusterRunnerForFolder(f.ID)
+		a.bumpModal()
+	}))
+	m.Item(i18n.T("t_ssh_folder_menu_probe")).OnClick(uikit.Action(func() {
+		a.testSSHFolderHostsAsync(f.ID)
+	}))
+	m.Separator()
+	m.Item(i18n.T("t_ssh_tree_menu_move_up")).OnClick(uikit.Action(func() {
+		a.stepSSHFolderOrder(f.ID, -1)
+	}))
+	m.Item(i18n.T("t_ssh_tree_menu_move_down")).OnClick(uikit.Action(func() {
+		a.stepSSHFolderOrder(f.ID, 1)
+	}))
+	m.Item(i18n.T("t_ssh_tree_menu_move_to")).OnClick(uikit.Action(func() {
+		a.openMoveTargetModal("folder", f.ID, nil, f.Name)
+		a.bumpModal()
+	}))
+	m.Separator()
+	m.Item(i18n.T("t_ssh_folder_delete")).OnClick(uikit.Action(func() {
+		a.confirm(host.ConfirmSpec{Title: i18n.T("t_ssh_confirm_delete_folder_title"),
+			Message:      i18n.Tf("t_ssh_confirm_delete_folder_msg", i18n.Args{"name": f.Name}),
+			ConfirmLabel: i18n.T("t_ssh_action_confirm_delete"),
+			Danger:       true,
+			OnConfirm:    func() { a.deleteSSHFolder(f.ID); a.bumpTreeAndChrome() },
+		})
+	}))
+	m.Item(i18n.T("t_ssh_folder_delete_with_hosts")).Danger().OnClick(uikit.Action(func() {
+		a.confirmDeleteSSHFolderWithHosts(f)
+	}))
+}
+
+func (a *Module) buildSSHHostContextMenu(m *ui.Menu, h, eff sshcore.HostProfile) {
+	ws := a.sshWS
+	if ws == nil || h.ID == "" {
+		return
+	}
+	proto := eff.EffectiveProtocol()
+	m.Item(i18n.T("t_ssh_host_menu_connect")).OnClick(uikit.Action(func() {
+		a.ConnectSSHHost(a.latestSSHHostProfile(h), "", "")
+	}))
+	if proto != sshcore.ProtocolRDP {
+		m.Item(i18n.T("t_ssh_host_menu_split_h")).OnClick(uikit.Action(func() {
+			a.ConnectSSHHost(a.latestSSHHostProfile(h), splitHorizontal, "")
+		}))
+		m.Item(i18n.T("t_ssh_host_menu_split_v")).OnClick(uikit.Action(func() {
+			a.ConnectSSHHost(a.latestSSHHostProfile(h), splitVertical, "")
+		}))
+	}
+	m.Item(i18n.T("t_ssh_host_menu_duplicate")).OnClick(uikit.Action(func() {
+		a.duplicateSSHHost(h.ID)
+	}))
+	pinMenuLbl := i18n.T("t_ssh_host_menu_pin")
+	if h.Pinned {
+		pinMenuLbl = i18n.T("t_ssh_host_menu_unpin")
+	}
+	m.Item(pinMenuLbl).OnClick(uikit.Action(func() {
+		a.toggleSSHHostPinned(h.ID)
+	}))
+	selMenuLbl := i18n.T("t_ssh_host_menu_select")
+	if ws.selectedHostIDs[h.ID] {
+		selMenuLbl = i18n.T("t_ssh_host_menu_unselect")
+	}
+	m.Item(selMenuLbl).OnClick(uikit.Action(func() {
+		a.toggleSelectSSHHost(h.ID, true)
+	}))
+	m.Separator()
+	m.Item(i18n.T("t_ssh_tree_menu_move_up")).OnClick(uikit.Action(func() {
+		a.stepSSHHostOrder(h.ID, -1)
+	}))
+	m.Item(i18n.T("t_ssh_tree_menu_move_down")).OnClick(uikit.Action(func() {
+		a.stepSSHHostOrder(h.ID, 1)
+	}))
+	m.Item(i18n.T("t_ssh_tree_menu_move_to")).OnClick(uikit.Action(func() {
+		a.openMoveTargetModal("host", h.ID, nil, h.Name)
+		a.bumpModal()
+	}))
+	m.Separator()
+	if proto == sshcore.ProtocolSSH {
+		m.Item(i18n.T("t_ssh_host_menu_test")).OnClick(uikit.Action(func() {
+			a.testSavedHostAsync(eff)
+		}))
+		m.Item(i18n.T("t_ssh_host_menu_browse_sftp")).OnClick(uikit.Action(func() {
+			ws.selectedHostID = h.ID
+			ws.leftPanelTab = 1
+			a.loadSFTPDirAsync(h.ID, "~")
+		}))
+		m.Item(i18n.T("t_ssh_host_menu_sync_agents")).OnClick(uikit.Action(func() {
+			a.SyncRemoteHostAgentsAsync(h.ID)
+		}))
+		m.Separator()
+	}
+	m.Item(i18n.T("t_ssh_host_menu_edit")).OnClick(uikit.Action(func() {
+		a.openEditHostModal(h)
+		a.bumpModal()
+	}))
+	m.Item(i18n.T("t_ssh_host_menu_delete")).Danger().OnClick(uikit.Action(func() {
+		a.confirm(host.ConfirmSpec{Title: i18n.T("t_ssh_confirm_delete_host_title"),
+			Message:      i18n.Tf("t_ssh_confirm_delete_host_msg", i18n.Args{"name": h.Name, "endpoint": eff.EndpointLabel()}),
+			ConfirmLabel: i18n.T("t_ssh_action_confirm_delete"),
+			Danger:       true,
+			OnConfirm:    func() { a.deleteSSHHost(h.ID); a.bumpTreeAndChrome() },
+		})
+	}))
+}
+
+func (a *Module) buildSSHExtHostContextMenu(m *ui.Menu, ec sshcore.ExternalSSHConfigHost) {
+	ws := a.sshWS
+	if ws == nil {
+		return
+	}
+	m.Item(i18n.T("t_ssh_host_menu_connect")).OnClick(uikit.Action(func() {
+		a.ConnectSSHHost(sshcore.ConvertExternalSSHConfigToProfileWithHosts(ec, "", ws.hosts), "", "")
+	}))
+	m.Item(i18n.T("t_ssh_tree_clone_to_managed")).OnClick(uikit.Action(func() {
+		a.cloneExternalSSHConfigHost(ec)
+	}))
+}
+
+func (a *Module) buildSSHSharedHostContextMenu(m *ui.Menu, sc sshcore.HostProfile) {
+	m.Item(i18n.T("t_ssh_host_menu_connect")).OnClick(uikit.Action(func() {
+		a.connectSharedCatalogHost(sc)
+	}))
+	m.Item(i18n.T("t_ssh_tree_clone_to_managed")).OnClick(uikit.Action(func() {
+		_, _ = a.cloneSharedCatalogHost(sc)
+	}))
+}
+
+func (a *Module) renderSSHTreeFlatRow(p uikit.Palette, r sshTreeFlatRow, latestVM func() *sshTreeViewModelCache, anyDragging *bool, hoverFold *string) {
+	ws := a.sshWS
+	switch r.Kind {
+	case sshRowFavHeader:
+		hdr := ui.ButtonBase().Key("ssh-sec-fav").Style(
+			s.Width(s.Fill), s.Height(22), s.Padding(0, 5), s.Radius(5), s.Justify(s.Start), s.Align(s.Center), s.Gap(4), s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(p.SurfaceSub)),
+		).Label(i18n.T("t_ssh_tree_section_favorites"))
+		hdr.Children(func() {
+			chev := uikit.IconChevronRight
+			if ws.favoritesExpanded {
+				chev = uikit.IconChevronDown
+			}
+			ui.Icon(chev).Style(uikit.SizeAttr(10, 10), s.TextColor(p.TextMuted), s.NoShrink(true))
+			ui.Icon(iconSSHStarFilled).Style(uikit.SizeAttr(11, 11), s.TextColor(p.Warning), s.NoShrink(true))
+			ui.Text(i18n.T("t_ssh_tree_section_favorites")).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true))
+			ui.Textf("%d", r.Count).Style(s.FontSize(p.FS(9.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
+		})
+		hdr.OnClick(uikit.Action(func() {
+			ws.favoritesExpanded = !ws.favoritesExpanded
+		}))
+
+	case sshRowFavHost:
+		hc := r.Host
+		hostID := hc.ID
+		eff := r.Eff
+		online := ws.activeHostIDs[hostID]
+		hoveredSig := ui.NewSignal(false)
+		rowAttrs := []s.Attr{
+			s.Width(s.Fill), s.Height(24), s.Padding(0, 5), s.PaddingStart(18), s.Radius(5),
+			s.Justify(s.Start), s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer),
+			s.BorderWidth(1),
+			s.Background(func() s.Color {
+				a.treeRev.Track()
+				if ws.selectedHostID == hostID {
+					return p.CardSelected
+				}
+				if hoveredSig.Get() {
+					return p.CardHover
+				}
+				return s.Transparent
+			}),
+			s.BorderColor(func() s.Color {
+				a.treeRev.Track()
+				if ws.selectedHostID == hostID {
+					return p.AccentBorder
+				}
+				return s.Transparent
+			}),
+		}
+		row := ui.ButtonBase().Key("ssh-fav-h-"+hostID).Style(rowAttrs...).Label(hc.Name)
+		row.OnHover(func(in bool) { hoveredSig.Set(in) })
+		row.Children(func() {
+			dotCol := p.BorderStrong
+			if online {
+				dotCol = p.Success
+			}
+			ui.Box().Style(uikit.SizeAttr(5.5, 5.5), s.Radius(99), s.Background(dotCol), s.NoShrink(true))
+			if protoBadge := sshProtocolShortBadge(eff.EffectiveProtocol()); protoBadge != "" {
+				ui.Box().Style(s.Padding(0, 3), s.Radius(3), s.Background(p.PurpleSoft), s.NoShrink(true)).Direction(ui.LeftToRight).Children(func() {
+					ui.Text(protoBadge).Style(s.FontSize(p.FS(8)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Purple), s.SingleLine(true))
+				})
+			}
+			ui.Text(firstNonEmpty(hc.Name, hc.Host)).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+			if eff.EnvTier != "" {
+				a.renderSSHEnvTierBadge(p, eff.EnvTier)
+			}
+			ui.Show(hoveredSig.Get, func() {
+				a.renderSSHTreeInlineAction(p, "fav-go-"+hc.ID, i18n.T("t_ssh_host_btn_connect"), true, false, func() {
+					ws.selectedHostID = hc.ID
+					a.ConnectSSHHost(a.latestSSHHostProfile(hc), "", "")
+				})
+			})
+		})
+		row.OnClick(uikit.Action(func() {
+			ws.selectedHostID = hc.ID
+		}))
+		row.OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 {
+				uikit.Action(func() {
+					ws.selectedHostID = hc.ID
+					a.ConnectSSHHost(a.latestSSHHostProfile(hc), "", "")
+				})()
+			}
+		})
+
+	case sshRowDivider:
+		alpha := float32(0.6)
+		if r.Key == "div-sub" {
+			alpha = 0.7
+		}
+		ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider.Alpha(alpha)))
+
+	case sshRowRecentHeader:
+		hdr := ui.ButtonBase().Key("ssh-sec-rec").Style(
+			s.Width(s.Fill), s.Height(22), s.Padding(0, 5), s.Radius(5), s.Justify(s.Start), s.Align(s.Center), s.Gap(4), s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(p.SurfaceSub)),
+		).Label(i18n.T("t_ssh_tree_section_recent"))
+		hdr.Children(func() {
+			chev := uikit.IconChevronRight
+			if ws.recentExpanded {
+				chev = uikit.IconChevronDown
+			}
+			ui.Icon(chev).Style(uikit.SizeAttr(10, 10), s.TextColor(p.TextMuted), s.NoShrink(true))
+			ui.Icon(uikit.IconHistory).Style(uikit.SizeAttr(11, 11), s.TextColor(p.Accent), s.NoShrink(true))
+			ui.Text(i18n.T("t_ssh_tree_section_recent")).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true))
+			ui.Textf("%d", r.Count).Style(s.FontSize(p.FS(9.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
+		})
+		hdr.OnClick(uikit.Action(func() {
+			ws.recentExpanded = !ws.recentExpanded
+		}))
+
+	case sshRowRecentHost:
+		hc := r.Host
+		row := ui.ButtonBase().Key("ssh-rec-h-"+hc.ID).Style(
+			s.Width(s.Fill), s.Height(24), s.Padding(0, 5), s.PaddingStart(18), s.Radius(5), s.Justify(s.Start), s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(p.CardHover)),
+		).Label(hc.Name)
+		row.Children(func() {
+			dotCol := p.BorderStrong
+			if ws.activeHostIDs[hc.ID] {
+				dotCol = p.Success
+			}
+			ui.Box().Style(uikit.SizeAttr(5.5, 5.5), s.Radius(99), s.Background(dotCol), s.NoShrink(true))
+			ui.Text(firstNonEmpty(hc.Name, hc.Host)).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(500))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+			ui.Text(a.formatShortTime(hc.LastUsedAt)).Style(s.FontSize(p.FS(9.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+		})
+		row.OnClick(uikit.Action(func() {
+			ws.selectedHostID = hc.ID
+		}))
+		row.OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 {
+				uikit.Action(func() {
+					ws.selectedHostID = hc.ID
+					a.ConnectSSHHost(a.latestSSHHostProfile(hc), "", "")
+				})()
+			}
+		})
+
+	case sshRowEmptyManaged:
+		ui.Column().Style(s.Width(s.Fill), s.Padding(20, 12), s.Gap(8), s.Align(s.Center)).Children(func() {
+			ui.Icon(uikit.IconSSH).Style(uikit.SizeAttr(24, 24), s.TextColor(p.TextMuted))
+			ui.Text(i18n.T("t_ssh_empty_no_hosts_title")).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
+			ui.Text(i18n.T("t_ssh_empty_no_hosts_hint")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted))
+		})
+
+	case sshRowFolder:
+		f := r.Folder
+		ui.Column().Style(s.Width(s.Fill), s.Gap(0)).Children(func() {
+			a.renderSSHFolderInsertSlot(p, "before", r.ParentID, f.ID, false)
+			if ws.inlineRenameFolderID == f.ID {
+				a.renderSSHFolderInlineRenameRow(p, f, r.Indent)
+			} else {
+				a.renderSSHFolderRowV2WithMenu(p, f, r.Depth, r.Indent, r.Count, r.Expanded, false)
+			}
+			if r.InlineAfter {
+				a.renderSSHFolderInsertSlot(p, "after", r.ParentID, f.ID, true)
+			}
+		})
+
+	case sshRowFolderAfterSlot:
+		a.renderSSHFolderInsertSlot(p, "after", r.ParentID, r.Folder.ID, true)
+
+	case sshRowHost:
+		ui.Column().Style(s.Width(s.Fill), s.Gap(0)).Children(func() {
+			a.renderSSHHostInsertSlot(p, "before", r.ParentID, r.Host.ID, false)
+			a.renderSSHHostTreeRowV2WithMenu(p, r.Host, r.Eff, r.Inh, r.Indent, latestVM, nil, false)
+			a.renderSSHHostInsertSlot(p, "after", r.ParentID, r.Host.ID, true)
+		})
+
+	case sshRowRootDropZone:
+		a.renderSSHRootDropZone(p)
+
+	case sshRowExtHeader:
+		ui.Row().Style(s.Width(s.Fill), s.Padding(2, 2), s.Gap(4), s.Align(s.Center)).Children(func() {
+			hdr := ui.ButtonBase().Key("ssh-sec-ext").Style(
+				s.Grow(1), s.MinWidth(0), s.Height(24), s.Padding(0, 5), s.Radius(5), s.Justify(s.Start), s.Align(s.Center), s.Gap(4), s.Cursor(s.CursorPointer),
+				s.Hover(s.Background(p.SurfaceSub)),
+			).Label(i18n.T("t_ssh_tree_section_ext_ssh"))
+			hdr.Children(func() {
+				chev := uikit.IconChevronRight
+				if ws.extSSHExpanded {
+					chev = uikit.IconChevronDown
+				}
+				ui.Icon(chev).Style(uikit.SizeAttr(10, 10), s.TextColor(p.TextMuted), s.NoShrink(true))
+				ui.Icon(uikit.IconFile).Style(uikit.SizeAttr(11, 11), s.TextColor(p.TextMuted), s.NoShrink(true))
+				ui.Text(i18n.T("t_ssh_tree_section_ext_ssh")).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true))
+				ui.Textf("%d", r.Count).Style(s.FontSize(p.FS(9.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
+			})
+			hdr.OnClick(uikit.Action(func() {
+				ws.extSSHExpanded = !ws.extSSHExpanded
+			}))
+			a.renderSSHTreeInlineAction(p, "ext-ref", i18n.T("t_ssh_action_refresh"), false, false, func() {
+				a.refreshLocalSSHConfigAsync()
+			})
+		})
+
+	case sshRowExtEmpty:
+		ui.Text(i18n.T("t_ssh_tree_ext_empty")).Style(s.Padding(2, 18), s.FontSize(p.FS(10)), s.TextColor(p.TextMuted), s.SingleLine(true))
+
+	case sshRowExtHost:
+		ec := r.ExtHost
+		idx := r.ExtIdx
+		hoveredSig := ui.NewSignal(false)
+		row := ui.ButtonBase().Key(fmt.Sprintf("ssh-ext-%d-%s", idx, ec.Alias)).Style(
+			s.Width(s.Fill), s.Height(25), s.Padding(0, 6), s.PaddingStart(18), s.Radius(6), s.Justify(s.Start), s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(p.CardHover)),
+		).Label(ec.Alias)
+		row.OnHover(func(in bool) { hoveredSig.Set(in) })
+		row.Children(func() {
+			ui.Text(firstNonEmpty(ec.Alias, ec.Host)).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
+			ui.Text(r.ExtEndpoint).Style(s.FontSize(p.FS(9.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+			ui.Show(hoveredSig.Get, func() {
+				a.renderSSHTreeInlineAction(p, fmt.Sprintf("ext-cl-%d", idx), i18n.T("t_ssh_tree_clone_btn"), true, false, func() {
+					a.cloneExternalSSHConfigHost(ec)
+				})
+			})
+		})
+		row.OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 {
+				uikit.Action(func() {
+					a.ConnectSSHHost(sshcore.ConvertExternalSSHConfigToProfileWithHosts(ec, "", ws.hosts), "", "")
+				})()
+			}
+		})
+
+	case sshRowSharedHeader:
+		sharedTitle := firstNonEmpty(r.Title, i18n.T("t_ssh_tree_section_shared"))
+		ui.Row().Style(s.Width(s.Fill), s.Padding(2, 2), s.Gap(4), s.Align(s.Center)).Children(func() {
+			hdr := ui.ButtonBase().Key("ssh-sec-shared").Style(
+				s.Grow(1), s.MinWidth(0), s.Height(24), s.Padding(0, 5), s.Radius(5), s.Justify(s.Start), s.Align(s.Center), s.Gap(4), s.Cursor(s.CursorPointer),
+				s.Hover(s.Background(p.SurfaceSub)),
+			).Label(sharedTitle)
+			hdr.Children(func() {
+				chev := uikit.IconChevronRight
+				if ws.sharedExpanded {
+					chev = uikit.IconChevronDown
+				}
+				ui.Icon(chev).Style(uikit.SizeAttr(10, 10), s.TextColor(p.TextMuted), s.NoShrink(true))
+				ui.Icon(uikit.IconLayers).Style(uikit.SizeAttr(11, 11), s.TextColor(p.Cyan), s.NoShrink(true))
+				ui.Text(sharedTitle).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true))
+				if r.Count > 0 {
+					ui.Textf("%d", r.Count).Style(s.FontSize(p.FS(9.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
+				}
+			})
+			hdr.OnClick(uikit.Action(func() {
+				ws.sharedExpanded = !ws.sharedExpanded
+			}))
+			a.renderSSHTreeInlineAction(p, "sh-open", i18n.T("t_ssh_tree_shared_open"), false, false, func() {
+				a.pickSharedSessionsFile()
+			})
+			a.renderSSHTreeInlineAction(p, "sh-exp", i18n.T("t_ssh_tree_shared_export"), false, false, func() {
+				a.exportSharedSessionsFile()
+			})
+		})
+
+	case sshRowSharedEmpty:
+		ui.Text(i18n.T("t_ssh_tree_shared_empty")).Style(s.Padding(2, 18), s.FontSize(p.FS(10)), s.TextColor(p.TextMuted), s.SingleLine(true))
+
+	case sshRowSharedHost:
+		sc := r.Host
+		effSc := r.Eff
+		idx := r.SharedIdx
+		hoveredSig := ui.NewSignal(false)
+		row := ui.ButtonBase().Key(fmt.Sprintf("ssh-sh-%d-%s", idx, sc.ID)).Style(
+			s.Width(s.Fill), s.Height(25), s.Padding(0, 6), s.PaddingStart(18), s.Radius(6), s.Justify(s.Start), s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(p.CardHover)),
+		).Label(sc.Name)
+		row.OnHover(func(in bool) { hoveredSig.Set(in) })
+		row.Children(func() {
+			ui.Text(firstNonEmpty(sc.Name, sc.Host)).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
+			ui.Text(effSc.EndpointLabel()).Style(s.FontSize(p.FS(9.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+			ui.Show(hoveredSig.Get, func() {
+				a.renderSSHTreeInlineAction(p, fmt.Sprintf("sh-cl-%d", idx), i18n.T("t_ssh_tree_clone_btn"), true, false, func() {
+					_, _ = a.cloneSharedCatalogHost(sc)
+				})
+			})
+		})
+		row.OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 {
+				uikit.Action(func() {
+					a.connectSharedCatalogHost(sc)
+				})()
+			}
+		})
+	}
+}
+
+func (a *Module) renderSSHVaultLockTreeBtn(p uikit.Palette) {
+	ws := a.sshWS
+	hovered := ui.NewSignal(false)
+	lockState := func() (locked, enabled bool) {
+		a.treeRev.Track()
+		a.modalRev.Track()
+		if ws.vaultLock == nil {
+			return false, false
+		}
+		return ws.vaultLock.IsLocked(), ws.vaultLock.IsEnabled()
+	}
+	lblFn := func() string {
+		locked, enabled := lockState()
+		if locked {
+			return i18n.T("t_ssh_vault_btn_locked")
+		}
+		if enabled {
+			return i18n.T("t_ssh_vault_btn_lock")
+		}
+		return i18n.T("t_ssh_vault_btn_setup")
+	}
+	iconFn := func() *ui.SVG {
+		locked, enabled := lockState()
+		if locked || enabled {
+			return iconSSHLock
+		}
+		return iconSSHUnlock
+	}
+	fgFn := func() s.Color {
+		locked, enabled := lockState()
+		if locked {
+			return p.Warning
+		}
+		if enabled {
+			return p.Accent
+		}
+		return p.TextSecondary
+	}
+	btn := ui.ButtonBase().Key("st-ssh-vault-lock").Style(
+		s.Height(24), s.Padding(0, 7), s.Radius(6), s.Align(s.Center), s.Gap(4), s.Cursor(s.CursorPointer), s.NoShrink(true),
+		s.BorderWidth(1),
+		s.Background(func() s.Color {
+			locked, enabled := lockState()
+			if locked {
+				return p.WarningSoft
+			}
+			if enabled {
+				return p.AccentSoft
+			}
+			if hovered.Get() {
+				return p.CardHover
+			}
+			return p.Card
+		}),
+		s.BorderColor(func() s.Color {
+			locked, enabled := lockState()
+			if locked {
+				return p.Warning.Alpha(0.55)
+			}
+			if enabled {
+				return p.AccentBorder
+			}
+			if hovered.Get() {
+				return p.BorderStrong
+			}
+			return p.Border
+		}),
+	).Label(lblFn)
+	btn.OnHover(func(in bool) { hovered.Set(in) })
 	btn.Children(func() {
-		ui.Icon(c, ic).Size(11.5, 11.5).TextColor(fg).Shrink(0)
-		ui.Text(c, lbl).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(fg).SingleLine()
+		ui.Icon(iconFn).Style(uikit.SizeAttr(11.5, 11.5), s.TextColor(fgFn), s.NoShrink(true))
+		ui.Text(lblFn).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(fgFn), s.SingleLine(true))
 	})
-	if btn.Clicked() {
+	btn.OnClick(uikit.Action(func() {
+		locked := ws.vaultLock != nil && ws.vaultLock.IsLocked()
+		enabled := ws.vaultLock != nil && ws.vaultLock.IsEnabled()
 		if locked {
 			a.openVaultUnlockModal()
+			a.bumpModal()
 		} else if enabled {
 			a.lockVaultNow()
+			a.bumpTree()
 		} else {
 			a.openVaultSetupModal()
+			a.bumpModal()
 		}
-	}
+	}))
 	btn.ContextMenu(func(m *ui.Menu) {
-		if m.Item(i18n.T("t_ssh_vault_menu_manage")).Chosen() {
+		m.Item(i18n.T("t_ssh_vault_menu_manage")).OnClick(uikit.Action(func() {
 			a.openVaultSetupModal()
-		}
-		if enabled && !locked {
-			if m.Item(i18n.T("t_ssh_vault_btn_lock")).Chosen() {
+			a.bumpModal()
+		}))
+		if ws.vaultLock != nil && ws.vaultLock.IsEnabled() && !ws.vaultLock.IsLocked() {
+			m.Item(i18n.T("t_ssh_vault_btn_lock")).OnClick(uikit.Action(func() {
 				a.lockVaultNow()
-			}
+				a.bumpTree()
+			}))
 		}
 	})
 }
 
-func (a *Module) renderSSHTreeMiniChip(c *ui.Context, p uikit.Palette, key, label string, active bool) bool {
-	btn := ui.ButtonBase(c.Key("tmc-"+key)).Height(21).Padding(0, 6).Radius(5).
-		Center().Cursor(ui.CursorPointer).Label(label).Shrink(0)
+func (a *Module) renderSSHTreeMiniChip(p uikit.Palette, key, label string, active bool, onClick ...func()) ui.Element {
+	bg, border, fg := p.Card, p.Border, p.TextSecondary
+	attrs := []s.Attr{
+		s.Height(21), s.Padding(0, 6), s.Radius(5), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer), s.NoShrink(true),
+		s.BorderWidth(1),
+	}
 	if active {
-		btn.Background(p.AccentSoft).Border(1, p.AccentBorder)
-	} else if btn.Hovered() {
-		btn.Background(p.SurfaceSub).Border(1, p.BorderStrong)
+		bg, border, fg = p.AccentSoft, p.AccentBorder, p.Accent
+		attrs = append(attrs, s.Background(bg), s.BorderColor(border))
 	} else {
-		btn.Background(p.Card).Border(1, p.Border)
+		attrs = append(attrs, s.Background(bg), s.BorderColor(border), s.Hover(s.Background(p.SurfaceSub), s.BorderColor(p.BorderStrong)))
 	}
-	fg := p.TextSecondary
-	if active {
-		fg = p.Accent
-	}
+	btn := ui.ButtonBase().Key("tmc-"+key).Style(attrs...).Label(label)
 	btn.Children(func() {
-		ui.Text(c, label).FontSize(p.FS(10)).FontWeight(p.FW(600)).TextColor(fg).SingleLine()
+		ui.Text(label).Style(s.FontSize(p.FS(10)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(fg), s.SingleLine(true))
 	})
-	return btn.Clicked()
+	if len(onClick) > 0 && onClick[0] != nil {
+		btn.OnClick(uikit.Action(onClick[0]))
+	}
+	return btn
 }
 
-func (a *Module) renderSSHFavoritesSection(c *ui.Context, p uikit.Palette, globalQ, treeQ, quickF string) {
+func (a *Module) renderSSHFavoritesSection(p uikit.Palette, globalQ, treeQ, quickF string) {
 	ws := a.sshWS
 	var pinned []sshcore.HostProfile
 	for _, h := range ws.hosts {
@@ -1728,24 +3449,23 @@ func (a *Module) renderSSHFavoritesSection(c *ui.Context, p uikit.Palette, globa
 	}
 	pinned = sshcore.SortHostsSlice(pinned, ws.treeSortMode, ws.activeHostIDs)
 
-	hdr := ui.ButtonBase(c.Key("ssh-sec-fav")).FillWidth().Height(24).Padding(0, 6).Radius(6).
-		Justify(ui.Start).AlignItems(ui.Center).Gap(5).Cursor(ui.CursorPointer).Label(i18n.T("t_ssh_tree_section_favorites"))
-	if hdr.Hovered() {
-		hdr.Background(p.SurfaceSub)
-	}
+	hdr := ui.ButtonBase().Key("ssh-sec-fav").Style(
+		s.Width(s.Fill), s.Height(24), s.Padding(0, 6), s.Radius(6), s.Justify(s.Start), s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(p.SurfaceSub)),
+	).Label(i18n.T("t_ssh_tree_section_favorites"))
 	hdr.Children(func() {
 		chev := uikit.IconChevronRight
 		if ws.favoritesExpanded {
 			chev = uikit.IconChevronDown
 		}
-		ui.Icon(c, chev).Size(10, 10).TextColor(p.TextMuted).Shrink(0)
-		ui.Icon(c, iconSSHStarFilled).Size(11, 11).TextColor(p.Warning).Shrink(0)
-		ui.Text(c, i18n.T("t_ssh_tree_section_favorites")).FontSize(p.FS(10.5)).FontWeight(p.FW(700)).TextColor(p.TextSecondary).Grow(1).SingleLine()
-		ui.Textf(c, "%d", len(pinned)).FontSize(p.FS(9.5)).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+		ui.Icon(chev).Style(uikit.SizeAttr(10, 10), s.TextColor(p.TextMuted), s.NoShrink(true))
+		ui.Icon(iconSSHStarFilled).Style(uikit.SizeAttr(11, 11), s.TextColor(p.Warning), s.NoShrink(true))
+		ui.Text(i18n.T("t_ssh_tree_section_favorites")).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true))
+		ui.Textf("%d", len(pinned)).Style(s.FontSize(p.FS(9.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
 	})
-	if hdr.Clicked() {
+	hdr.OnClick(uikit.Action(func() {
 		ws.favoritesExpanded = !ws.favoritesExpanded
-	}
+	}))
 	if !ws.favoritesExpanded {
 		return
 	}
@@ -1753,46 +3473,55 @@ func (a *Module) renderSSHFavoritesSection(c *ui.Context, p uikit.Palette, globa
 		hc := h
 		eff, _ := sshcore.ResolveEffectiveHost(hc, ws.folders)
 		online := ws.activeHostIDs[hc.ID]
-		row := ui.ButtonBase(c.Key("ssh-fav-h-"+hc.ID)).FillWidth().Height(25).Padding(0, 6).PaddingStart(20).Radius(6).
-			Justify(ui.Start).AlignItems(ui.Center).Gap(5).Cursor(ui.CursorPointer).Label(hc.Name)
-		if ws.selectedHostID == hc.ID {
-			row.Background(p.CardSelected).Border(1, p.AccentBorder)
-		} else if row.Hovered() {
-			row.Background(p.CardHover)
+		sel := ws.selectedHostID == hc.ID
+		hoveredSig := ui.NewSignal(false)
+		rowAttrs := []s.Attr{s.Width(s.Fill), s.Height(24), s.Padding(0, 5), s.PaddingStart(18), s.Radius(5), s.Justify(s.Start), s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer)}
+		if sel {
+			rowAttrs = append(rowAttrs, s.Background(p.CardSelected), s.BorderWidth(1), s.BorderColor(p.AccentBorder))
+		} else {
+			rowAttrs = append(rowAttrs, s.Hover(s.Background(p.CardHover)))
 		}
-		var doConn bool
+		row := ui.ButtonBase().Key("ssh-fav-h-"+hc.ID).Style(rowAttrs...).Label(hc.Name)
+		row.OnHover(func(in bool) { hoveredSig.Set(in) })
 		row.Children(func() {
 			dotCol := p.BorderStrong
 			if online {
 				dotCol = p.Success
 			}
-			ui.Box(c).Size(5.5, 5.5).Radius(99).Background(dotCol).Shrink(0)
+			ui.Box().Style(uikit.SizeAttr(5.5, 5.5), s.Radius(99), s.Background(dotCol), s.NoShrink(true))
 			if protoBadge := sshProtocolShortBadge(eff.EffectiveProtocol()); protoBadge != "" {
-				ui.Box(c).Padding(0, 3).Radius(3).Background(p.PurpleSoft).Shrink(0).Direction(ui.LeftToRight).Children(func() {
-					ui.Text(c, protoBadge).FontSize(p.FS(8)).FontWeight(p.FW(700)).TextColor(p.Purple).SingleLine()
+				ui.Box().Style(s.Padding(0, 3), s.Radius(3), s.Background(p.PurpleSoft), s.NoShrink(true)).Direction(ui.LeftToRight).Children(func() {
+					ui.Text(protoBadge).Style(s.FontSize(p.FS(8)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Purple), s.SingleLine(true))
 				})
 			}
-			ui.Text(c, firstNonEmpty(hc.Name, hc.Host)).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.Text).Grow(1).SingleLine()
+			ui.Text(firstNonEmpty(hc.Name, hc.Host)).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
 			if eff.EnvTier != "" {
-				a.renderSSHEnvTierBadge(c, p, eff.EnvTier)
+				a.renderSSHEnvTierBadge(p, eff.EnvTier)
 			}
-			if row.Hovered() {
-				if a.renderSSHTreeInlineAction(c, p, "fav-go-"+hc.ID, i18n.T("t_ssh_host_btn_connect"), true, false) {
-					doConn = true
-				}
+			ui.Show(hoveredSig.Get, func() {
+				a.renderSSHTreeInlineAction(p, "fav-go-"+hc.ID, i18n.T("t_ssh_host_btn_connect"), true, false, func() {
+					ws.selectedHostID = hc.ID
+					a.ConnectSSHHost(a.latestSSHHostProfile(hc), "", "")
+				})
+			})
+		})
+		row.OnClick(uikit.Action(func() {
+			ws.selectedHostID = hc.ID
+		}))
+		row.OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 {
+				uikit.Action(func() {
+					ws.selectedHostID = hc.ID
+					a.ConnectSSHHost(a.latestSSHHostProfile(hc), "", "")
+				})()
 			}
 		})
-		if doConn || row.DoubleClicked() {
-			ws.selectedHostID = hc.ID
-			a.ConnectSSHHost(hc, "", "")
-		} else if row.Clicked() {
-			ws.selectedHostID = hc.ID
-		}
 	}
-	ui.Box(c).Height(1).FillWidth().Background(p.Divider.Alpha(0.6))
+
+	ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider.Alpha(0.6)))
 }
 
-func (a *Module) renderSSHRecentSection(c *ui.Context, p uikit.Palette, globalQ, treeQ, quickF string) {
+func (a *Module) renderSSHRecentSection(p uikit.Palette, globalQ, treeQ, quickF string) {
 	ws := a.sshWS
 	var recent []sshcore.HostProfile
 	for _, h := range ws.hosts {
@@ -1818,54 +3547,58 @@ func (a *Module) renderSSHRecentSection(c *ui.Context, p uikit.Palette, globalQ,
 		recent = recent[:5]
 	}
 
-	hdr := ui.ButtonBase(c.Key("ssh-sec-rec")).FillWidth().Height(24).Padding(0, 6).Radius(6).
-		Justify(ui.Start).AlignItems(ui.Center).Gap(5).Cursor(ui.CursorPointer).Label(i18n.T("t_ssh_tree_section_recent"))
-	if hdr.Hovered() {
-		hdr.Background(p.SurfaceSub)
-	}
+	hdr := ui.ButtonBase().Key("ssh-sec-rec").Style(
+		s.Width(s.Fill), s.Height(24), s.Padding(0, 6), s.Radius(6), s.Justify(s.Start), s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(p.SurfaceSub)),
+	).Label(i18n.T("t_ssh_tree_section_recent"))
 	hdr.Children(func() {
 		chev := uikit.IconChevronRight
 		if ws.recentExpanded {
 			chev = uikit.IconChevronDown
 		}
-		ui.Icon(c, chev).Size(10, 10).TextColor(p.TextMuted).Shrink(0)
-		ui.Icon(c, uikit.IconHistory).Size(11, 11).TextColor(p.Accent).Shrink(0)
-		ui.Text(c, i18n.T("t_ssh_tree_section_recent")).FontSize(p.FS(10.5)).FontWeight(p.FW(700)).TextColor(p.TextSecondary).Grow(1).SingleLine()
-		ui.Textf(c, "%d", len(recent)).FontSize(p.FS(9.5)).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+		ui.Icon(chev).Style(uikit.SizeAttr(10, 10), s.TextColor(p.TextMuted), s.NoShrink(true))
+		ui.Icon(uikit.IconHistory).Style(uikit.SizeAttr(11, 11), s.TextColor(p.Accent), s.NoShrink(true))
+		ui.Text(i18n.T("t_ssh_tree_section_recent")).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true))
+		ui.Textf("%d", len(recent)).Style(s.FontSize(p.FS(9.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
 	})
-	if hdr.Clicked() {
+	hdr.OnClick(uikit.Action(func() {
 		ws.recentExpanded = !ws.recentExpanded
-	}
+	}))
 	if !ws.recentExpanded {
 		return
 	}
 	for _, h := range recent {
 		hc := h
-		row := ui.ButtonBase(c.Key("ssh-rec-h-"+hc.ID)).FillWidth().Height(24).Padding(0, 6).PaddingStart(20).Radius(6).
-			Justify(ui.Start).AlignItems(ui.Center).Gap(5).Cursor(ui.CursorPointer).Label(hc.Name)
-		if row.Hovered() {
-			row.Background(p.CardHover)
-		}
+		row := ui.ButtonBase().Key("ssh-rec-h-"+hc.ID).Style(
+			s.Width(s.Fill), s.Height(24), s.Padding(0, 6), s.PaddingStart(20), s.Radius(6), s.Justify(s.Start), s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(p.CardHover)),
+		).Label(hc.Name)
 		row.Children(func() {
 			dotCol := p.BorderStrong
 			if ws.activeHostIDs[hc.ID] {
 				dotCol = p.Success
 			}
-			ui.Box(c).Size(5.5, 5.5).Radius(99).Background(dotCol).Shrink(0)
-			ui.Text(c, firstNonEmpty(hc.Name, hc.Host)).FontSize(p.FS(11)).FontWeight(p.FW(500)).TextColor(p.Text).Grow(1).SingleLine()
-			ui.Text(c, a.formatShortTime(hc.LastUsedAt)).FontSize(p.FS(9.5)).FontFeatures("tnum").Direction(ui.LeftToRight).TextColor(p.TextMuted).SingleLine()
+			ui.Box().Style(uikit.SizeAttr(5.5, 5.5), s.Radius(99), s.Background(dotCol), s.NoShrink(true))
+			ui.Text(firstNonEmpty(hc.Name, hc.Host)).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(500))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+			ui.Text(a.formatShortTime(hc.LastUsedAt)).Style(s.FontSize(p.FS(9.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 		})
-		if row.DoubleClicked() {
+		row.OnClick(uikit.Action(func() {
 			ws.selectedHostID = hc.ID
-			a.ConnectSSHHost(hc, "", "")
-		} else if row.Clicked() {
-			ws.selectedHostID = hc.ID
-		}
+		}))
+		row.OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 {
+				uikit.Action(func() {
+					ws.selectedHostID = hc.ID
+					a.ConnectSSHHost(a.latestSSHHostProfile(hc), "", "")
+				})()
+			}
+		})
 	}
-	ui.Box(c).Height(1).FillWidth().Background(p.Divider.Alpha(0.6))
+
+	ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider.Alpha(0.6)))
 }
 
-func (a *Module) renderSSHFolderBranchV2(c *ui.Context, p uikit.Palette, parentID string, depth int, visited map[string]bool, globalQ, treeQ, quickF string, visibleHostIDs *[]string, anyDragging *bool, hoverFold *string) {
+func (a *Module) renderSSHFolderBranchV2(p uikit.Palette, parentID string, depth int, visited map[string]bool, globalQ, treeQ, quickF string, visibleHostIDs *[]string, anyDragging *bool, hoverFold *string) {
 	if visited == nil {
 		visited = map[string]bool{}
 	}
@@ -1877,7 +3610,7 @@ func (a *Module) renderSSHFolderBranchV2(c *ui.Context, p uikit.Palette, parentI
 		defer delete(visited, parentID)
 	}
 	ws := a.sshWS
-	indent := float32(min(depth, 8) * 14)
+	indent := float32(min(depth, 8) * 12)
 	hasFilter := globalQ != "" || treeQ != "" || quickF != "all"
 
 	// 先收集并按当前排序策略排序本层子文件夹
@@ -1907,21 +3640,21 @@ func (a *Module) renderSSHFolderBranchV2(c *ui.Context, p uikit.Palette, parentI
 		}
 
 		// 节点前 5px 透明插入条（悬停亮 2px 蓝线，松手同级插前）
-		a.renderSSHFolderInsertSlot(c, p, "before", parentID, f.ID, false)
+		a.renderSSHFolderInsertSlot(p, "before", parentID, f.ID, false)
 
 		// 文件夹行主体（内联重命名态 或 常规可拖拽行）
 		if ws.inlineRenameFolderID == f.ID {
-			a.renderSSHFolderInlineRenameRow(c, p, f, indent)
+			a.renderSSHFolderInlineRenameRow(p, f, indent)
 		} else {
-			a.renderSSHFolderRowV2(c, p, f, depth, indent, hostCount, expanded, anyDragging, hoverFold)
+			a.renderSSHFolderRowV2(p, f, depth, indent, hostCount, expanded, anyDragging, hoverFold)
 		}
 
 		if expanded {
-			a.renderSSHFolderBranchV2(c, p, f.ID, depth+1, visited, globalQ, treeQ, quickF, visibleHostIDs, anyDragging, hoverFold)
+			a.renderSSHFolderBranchV2(p, f.ID, depth+1, visited, globalQ, treeQ, quickF, visibleHostIDs, anyDragging, hoverFold)
 		}
 
 		// 节点后 5px 透明插入条（悬停亮 2px 蓝线，松手同级插后）
-		a.renderSSHFolderInsertSlot(c, p, "after", parentID, f.ID, true)
+		a.renderSSHFolderInsertSlot(p, "after", parentID, f.ID, true)
 	}
 
 	// 再收集并按当前排序策略排序本层主机
@@ -1942,129 +3675,214 @@ func (a *Module) renderSSHFolderBranchV2(c *ui.Context, p uikit.Palette, parentI
 		*visibleHostIDs = append(*visibleHostIDs, h.ID)
 
 		// 节点前 5px 透明插入条
-		a.renderSSHHostInsertSlot(c, p, "before", parentID, h.ID, false)
+		a.renderSSHHostInsertSlot(p, "before", parentID, h.ID, false)
 
 		// 主机行主体
-		a.renderSSHHostTreeRowV2(c, p, h, eff, inh, indent, visibleHostIDs, anyDragging)
+		a.renderSSHHostTreeRowV2(p, h, eff, inh, indent, visibleHostIDs, anyDragging)
 
 		// 节点后 5px 透明插入条
-		a.renderSSHHostInsertSlot(c, p, "after", parentID, h.ID, true)
+		a.renderSSHHostInsertSlot(p, "after", parentID, h.ID, true)
 	}
 }
 
-func (a *Module) renderSSHFolderInsertSlot(c *ui.Context, p uikit.Palette, edge, parentID, anchorID string, insertAfter bool) {
+func (a *Module) renderSSHFolderInsertSlot(p uikit.Palette, edge, parentID, anchorID string, insertAfter bool) {
 	ws := a.sshWS
-	slot := ui.Box(c.Key("ssh-fld-" + edge + "-" + anchorID)).FillWidth().Height(5).Center()
-	src, over := ui.DragOver[sshTreeDragPayload](slot)
-	validOver := over && src.ID != "" && (src.Kind == "host" || (src.Kind == "folder" && src.ID != anchorID && !sshcore.IsFolderCycle(src.ID, parentID, ws.folders)))
-	if validOver {
-		slot.Children(func() {
-			ui.Box(c).FillWidth().Height(2).Radius(99).Background(p.Accent)
-		})
-	}
-	if dsrc, dropped := ui.Drop[sshTreeDragPayload](slot); dropped && dsrc.ID != "" {
-		switch dsrc.Kind {
-		case "folder":
-			if dsrc.ID != anchorID {
-				a.moveSSHFolderDrop(dsrc.ID, parentID, anchorID, insertAfter)
+	dragSig := sshTreeDragSig(ws)
+	overSig := ui.NewSignal(false)
+	slot := ui.Box().Key("ssh-fld-"+edge+"-"+anchorID).Style(
+		s.Width(s.Fill),
+		s.Height(func() s.Length {
+			if overSig.Get() || dragSig.Get() || ws.isDraggingTree {
+				return s.Px(5)
 			}
-		case "host":
-			a.moveSSHHostDrop(dsrc.ID, parentID, "", false)
-		}
-	}
-}
-
-func (a *Module) renderSSHHostInsertSlot(c *ui.Context, p uikit.Palette, edge, parentID, anchorID string, insertAfter bool) {
-	slot := ui.Box(c.Key("ssh-host-" + edge + "-" + anchorID)).FillWidth().Height(5).Center()
-	src, over := ui.DragOver[sshTreeDragPayload](slot)
-	if over && src.Kind == "host" && src.ID != "" && src.ID != anchorID {
-		slot.Children(func() {
-			ui.Box(c).FillWidth().Height(2).Radius(99).Background(p.Accent)
+			return s.Px(0)
+		}),
+		s.Align(s.Center), s.Justify(s.Center),
+	)
+	slot.OnDragOver(func(src sshTreeDragPayload, over bool) {
+		validOver := over && src.ID != "" && (src.Kind == "host" || (src.Kind == "folder" && src.ID != anchorID && !sshcore.IsFolderCycle(src.ID, parentID, ws.folders)))
+		overSig.Set(validOver)
+	})
+	slot.Children(func() {
+		ui.Show(overSig.Get, func() {
+			ui.Box().Style(s.Width(s.Fill), s.Height(2), s.Radius(99), s.Background(p.Accent))
 		})
-	}
-	if dsrc, dropped := ui.Drop[sshTreeDragPayload](slot); dropped && dsrc.ID != "" {
-		if dsrc.Kind == "host" && dsrc.ID != anchorID {
-			a.moveSSHHostDrop(dsrc.ID, parentID, anchorID, insertAfter)
-		} else if dsrc.Kind == "folder" {
-			a.moveSSHFolderDrop(dsrc.ID, parentID, "", true)
+	})
+	slot.OnDrop(func(dsrc sshTreeDragPayload, _ ui.Point) {
+		overSig.Set(false)
+		if dsrc.ID == "" {
+			return
 		}
-	}
-}
-
-func (a *Module) renderSSHFolderInlineRenameRow(c *ui.Context, p uikit.Palette, f sshcore.Folder, indent float32) {
-	ws := a.sshWS
-	ui.Row(c.Key("ssh-fld-ren-"+f.ID)).FillWidth().Height(28).Padding(0, 6).PaddingStart(6+indent).Gap(4).
-		Radius(6).Background(p.Card).Border(1.5, p.Accent).AlignItems(ui.Center).Children(func() {
-		ui.Icon(c, uikit.IconFolder).Size(12.5, 12.5).TextColor(folderAccentColor(p, f.Color)).Shrink(0)
-		inp := ui.TextInputBase(c.Key("ssh-fld-ren-inp-"+f.ID), &ws.inlineRenameText).Grow(1).MinWidth(0).
-			FontSize(p.FS(11.5)).TextColor(p.Text).Label(i18n.T("t_ssh_folder_menu_rename"))
-		if inp.Shortcut(0, ui.KeyEnter) {
-			a.commitInlineRenameFolder()
-		}
-		if inp.Shortcut(0, ui.KeyEscape) {
-			ws.inlineRenameFolderID = ""
-			ws.inlineRenameText = ""
-		}
-		if a.renderSSHTreeInlineAction(c, p, "ren-ok-"+f.ID, i18n.T("t_ssh_inline_save"), true, false) {
-			a.commitInlineRenameFolder()
-		}
-		cls := ui.ButtonBase(c.Key("ren-can-"+f.ID)).Size(18, 18).Radius(4).Center().Cursor(ui.CursorPointer).Label(i18n.T("t_ssh_action_cancel"))
-		cls.Children(func() {
-			ui.Icon(c, uikit.IconClose).Size(10, 10).TextColor(p.TextMuted)
-		})
-		if cls.Clicked() {
-			ws.inlineRenameFolderID = ""
-			ws.inlineRenameText = ""
-		}
+		uikit.Action(func() {
+			switch dsrc.Kind {
+			case "folder":
+				if dsrc.ID != anchorID {
+					a.moveSSHFolderDrop(dsrc.ID, parentID, anchorID, insertAfter)
+				}
+			case "host":
+				a.moveSSHHostDrop(dsrc.ID, parentID, "", false)
+			}
+		})()
 	})
 }
 
-func (a *Module) renderSSHFolderRowV2(c *ui.Context, p uikit.Palette, f sshcore.Folder, depth int, indent float32, hostCount int, expanded bool, anyDragging *bool, hoverFold *string) {
+func (a *Module) renderSSHHostInsertSlot(p uikit.Palette, edge, parentID, anchorID string, insertAfter bool) {
 	ws := a.sshWS
-	row := ui.ButtonBase(c.Key("ssh-fld-v2-"+f.ID)).FillWidth().Height(27).Padding(0, 6).PaddingStart(6 + indent).Radius(6).
-		Justify(ui.Start).AlignItems(ui.Center).Gap(5).Cursor(ui.CursorPointer).Label(f.Name)
-	row.Drag(sshTreeDragPayload{Kind: "folder", ID: f.ID})
-	if row.Dragging() {
-		*anyDragging = true
-	}
+	dragSig := sshTreeDragSig(ws)
+	overSig := ui.NewSignal(false)
+	slot := ui.Box().Key("ssh-host-"+edge+"-"+anchorID).Style(
+		s.Width(s.Fill),
+		s.Height(func() s.Length {
+			if overSig.Get() || dragSig.Get() || ws.isDraggingTree {
+				return s.Px(5)
+			}
+			return s.Px(0)
+		}),
+		s.Align(s.Center), s.Justify(s.Center),
+	)
+	slot.OnDragOver(func(src sshTreeDragPayload, over bool) {
+		overSig.Set(over && src.Kind == "host" && src.ID != "" && src.ID != anchorID)
+	})
+	slot.Children(func() {
+		ui.Show(overSig.Get, func() {
+			ui.Box().Style(s.Width(s.Fill), s.Height(2), s.Radius(99), s.Background(p.Accent))
+		})
+	})
+	slot.OnDrop(func(dsrc sshTreeDragPayload, _ ui.Point) {
+		overSig.Set(false)
+		if dsrc.ID == "" {
+			return
+		}
+		uikit.Action(func() {
+			if dsrc.Kind == "host" && dsrc.ID != anchorID {
+				a.moveSSHHostDrop(dsrc.ID, parentID, anchorID, insertAfter)
+			} else if dsrc.Kind == "folder" {
+				a.moveSSHFolderDrop(dsrc.ID, parentID, "", true)
+			}
+		})()
+	})
+}
 
-	src, over := ui.DragOver[sshTreeDragPayload](row)
-	validDrop := over && src.ID != "" && (src.Kind == "host" || (src.Kind == "folder" && src.ID != f.ID && !sshcore.IsFolderCycle(src.ID, f.ID, ws.folders)))
-	if validDrop {
-		row.Background(p.AccentSoft).Border(1.5, p.Accent)
-		if !expanded {
-			*hoverFold = f.ID
-			now := c.Now()
+func (a *Module) renderSSHFolderInlineRenameRow(p uikit.Palette, f sshcore.Folder, indent float32) {
+	ws := a.sshWS
+	renameSig := uikit.BindString(&ws.inlineRenameText)
+
+	ui.Row().Key("ssh-fld-ren-"+f.ID).Style(s.Width(s.Fill), s.Height(28), s.Padding(0, 6), s.PaddingStart(6+indent), s.Gap(4), s.Radius(6), s.Background(p.Card), s.BorderWidth(1.5), s.BorderColor(p.Accent), s.Align(s.Center)).Children(func() {
+		ui.Icon(uikit.IconFolder).Style(uikit.SizeAttr(12.5, 12.5), s.TextColor(folderAccentColor(p, f.Color)), s.NoShrink(true))
+		ui.TextInputBase(renameSig).
+			OnSubmit(uikit.Action(func() {
+				a.commitInlineRenameFolder()
+			})).
+			OnTextKey(func(k ui.TextKey) bool {
+				if k.Key == ui.KeyEscape && k.Mods == 0 {
+					uikit.Action(func() {
+						ws.inlineRenameFolderID = ""
+						ws.inlineRenameText = ""
+					})()
+					return true
+				}
+				return false
+			}).
+			AutoFocus().
+			Key("ssh-fld-ren-inp-"+f.ID).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(11.5)), s.TextColor(p.Text)).Label(i18n.T("t_ssh_folder_menu_rename"))
+		a.renderSSHTreeInlineAction(p, "ren-ok-"+f.ID, i18n.T("t_ssh_inline_save"), true, false, func() {
+			a.commitInlineRenameFolder()
+		})
+		cls := ui.ButtonBase().Key("ren-can-"+f.ID).Style(uikit.SizeAttr(18, 18), s.Radius(4), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer)).Label(i18n.T("t_ssh_action_cancel"))
+		cls.Children(func() {
+			ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(10, 10), s.TextColor(p.TextMuted))
+		})
+		cls.OnClick(uikit.Action(func() {
+			ws.inlineRenameFolderID = ""
+			ws.inlineRenameText = ""
+		}))
+	})
+}
+
+func (a *Module) renderSSHFolderRowV2(p uikit.Palette, f sshcore.Folder, depth int, indent float32, hostCount int, expanded bool, _ *bool, _ *string) {
+	a.renderSSHFolderRowV2WithMenu(p, f, depth, indent, hostCount, expanded, true)
+}
+
+func (a *Module) renderSSHFolderRowV2WithMenu(p uikit.Palette, f sshcore.Folder, depth int, indent float32, hostCount int, expanded bool, attachMenu bool) {
+	ws := a.sshWS
+	multiMode := a.isSSHMultiSelectActive()
+	folderSel := ws.selectedFolderIDs[f.ID]
+	draggingSig := ui.NewSignal(false)
+	validDropSig := ui.NewSignal(false)
+	rowAttrs := []s.Attr{
+		s.Width(s.Fill), s.Height(24), s.Padding(0, 5), s.PaddingStart(3 + indent), s.Radius(5),
+		s.Justify(s.Start), s.Align(s.Center), s.Gap(4), s.Cursor(s.CursorPointer),
+		s.BorderWidth(1),
+		s.Background(func() s.Color {
+			if validDropSig.Get() {
+				return p.AccentSoft
+			}
+			if draggingSig.Get() {
+				return p.SurfaceSub.Alpha(0.5)
+			}
+			if folderSel {
+				return p.CardSelected
+			}
+			return s.Transparent
+		}),
+		s.BorderColor(func() s.Color {
+			if validDropSig.Get() {
+				return p.Accent
+			}
+			if draggingSig.Get() || folderSel {
+				return p.AccentBorder
+			}
+			return s.Transparent
+		}),
+	}
+	if !folderSel {
+		rowAttrs = append(rowAttrs, s.Hover(s.Background(p.SurfaceSub)))
+	}
+	row := ui.ButtonBase().Key("ssh-fld-v2-"+f.ID).Style(rowAttrs...).Label(f.Name)
+	row.Drag(sshTreeDragPayload{Kind: "folder", ID: f.ID})
+	row.OnDragging(func(active bool) {
+		draggingSig.Set(active)
+		setSSHTreeDraggingThisFrame(ws, active)
+		if !active {
+			ws.dragHoverFolderID = ""
+			ws.dragHoverSince = time.Time{}
+			clearDragAutoExpandWakeup(ws)
+		}
+	})
+	row.OnDragOver(func(src sshTreeDragPayload, over bool) {
+		validDrop := over && src.ID != "" && (src.Kind == "host" || (src.Kind == "folder" && src.ID != f.ID && !sshcore.IsFolderCycle(src.ID, f.ID, ws.folders)))
+		validDropSig.Set(validDrop)
+		if validDrop && !expanded {
 			if ws.dragHoverFolderID != f.ID {
 				ws.dragHoverFolderID = f.ID
-				ws.dragHoverSince = now
+				ws.dragHoverSince = time.Now()
 				a.scheduleDragAutoExpandWakeup(ws, f.ID)
-			} else if now.Sub(ws.dragHoverSince) >= 450*time.Millisecond {
-				a.toggleSSHFolderExpanded(f.ID)
-				ws.dragHoverFolderID = ""
-				ws.dragHoverSince = time.Time{}
-				clearDragAutoExpandWakeup(ws)
 			}
+		} else if !validDrop && ws.dragHoverFolderID == f.ID {
+			ws.dragHoverFolderID = ""
+			ws.dragHoverSince = time.Time{}
+			clearDragAutoExpandWakeup(ws)
 		}
-	} else if row.Dragging() {
-		row.Background(p.SurfaceSub.Alpha(0.5)).Border(1, p.AccentBorder)
-	} else if row.Hovered() {
-		row.Background(p.SurfaceSub)
-	}
-
-	if dsrc, dropped := ui.Drop[sshTreeDragPayload](row); dropped && dsrc.ID != "" {
+	})
+	row.OnDrop(func(dsrc sshTreeDragPayload, _ ui.Point) {
+		validDropSig.Set(false)
 		ws.dragHoverFolderID = ""
 		ws.dragHoverSince = time.Time{}
 		clearDragAutoExpandWakeup(ws)
-		switch dsrc.Kind {
-		case "host":
-			a.moveSSHHostDrop(dsrc.ID, f.ID, "", true)
-		case "folder":
-			if dsrc.ID != f.ID {
-				a.moveSSHFolderDrop(dsrc.ID, f.ID, "", true)
-			}
+		if dsrc.ID == "" {
+			return
 		}
-	}
+		uikit.Action(func() {
+			switch dsrc.Kind {
+			case "host":
+				a.moveSSHHostDrop(dsrc.ID, f.ID, "", true)
+			case "folder":
+				if dsrc.ID != f.ID {
+					a.moveSSHFolderDrop(dsrc.ID, f.ID, "", true)
+				}
+			}
+		})()
+	})
 
 	fldCol := folderAccentColor(p, f.Color)
 	row.Children(func() {
@@ -2072,372 +3890,423 @@ func (a *Module) renderSSHFolderRowV2(c *ui.Context, p uikit.Palette, f sshcore.
 		if expanded {
 			chev = uikit.IconChevronDown
 		}
-		ui.Icon(c, chev).Size(11, 11).TextColor(p.TextMuted).Shrink(0)
-		if strings.TrimSpace(f.Color) != "" {
-			ui.Box(c).Size(6, 6).Radius(99).Background(fldCol).Shrink(0)
+		expBtn := ui.ButtonBase().Key("fexp-"+f.ID).Style(
+			uikit.SizeAttr(16, 18), s.Radius(4), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer), s.NoShrink(true),
+			s.Hover(s.Background(p.CardHover)),
+		).Label("toggle-" + f.ID)
+		expBtn.Children(func() {
+			ui.Icon(chev).Style(uikit.SizeAttr(10, 10), s.TextColor(p.TextMuted), s.NoShrink(true))
+		})
+		expBtn.OnClick(uikit.Action(func() {
+			a.toggleSSHFolderExpanded(f.ID)
+			a.bumpTree()
+		}))
+
+		if multiMode {
+			chkBg, chkBorder := p.Input, p.BorderStrong
+			if folderSel {
+				chkBg, chkBorder = p.Accent, p.Accent
+			}
+			chk := ui.ButtonBase().Key("fchk-"+f.ID).Style(
+				uikit.SizeAttr(13, 13), s.Radius(3), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer), s.NoShrink(true),
+				s.Background(chkBg), s.BorderWidth(1), s.BorderColor(chkBorder),
+			).Label("select-" + f.ID)
+			chk.Children(func() {
+				if folderSel {
+					ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(8.5, 8.5), s.TextColor(p.AccentText))
+				}
+			})
+			chk.OnClick(uikit.Action(func() {
+				a.toggleSelectSSHFolder(f.ID)
+			}))
 		}
-		ui.Icon(c, uikit.IconFolder).Size(13, 13).TextColor(fldCol).Shrink(0)
-		ui.Text(c, f.Name).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.Text).Grow(1).SingleLine()
+
+		if strings.TrimSpace(f.Color) != "" {
+			ui.Box().Style(uikit.SizeAttr(5.5, 5.5), s.Radius(99), s.Background(fldCol), s.NoShrink(true))
+		}
+		ui.Icon(uikit.IconFolder).Style(uikit.SizeAttr(12, 12), s.TextColor(fldCol), s.NoShrink(true))
+		ui.Text(f.Name).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
 		if depth > 8 {
-			ui.Box(c).Padding(0, 4).Radius(4).Background(p.SurfaceSub).Border(1, p.Border).Direction(ui.LeftToRight).Shrink(0).Children(func() {
-				ui.Text(c, fmt.Sprintf("L%d", depth)).FontSize(p.FS(8.5)).Font(p.Mono()).FontWeight(p.MonoFW(600)).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+			ui.Box().Style(s.Padding(0, 3.5), s.Radius(3.5), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border), s.NoShrink(true)).Direction(ui.LeftToRight).Children(func() {
+				ui.Textf("L%d", depth).Style(s.FontSize(p.FS(8)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(600))), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
 			})
 		}
 		if f.HasInheritedDefaults() {
-			ui.Box(c).Padding(0, 4).Radius(4).Background(p.AccentSoft).Border(1, p.AccentBorder).Shrink(0).Children(func() {
-				ui.Text(c, i18n.T("t_ssh_folder_inherit_badge")).FontSize(p.FS(8.5)).FontWeight(p.FW(700)).TextColor(p.Accent).SingleLine()
+			ui.Box().Style(s.Padding(0, 3.5), s.Radius(3.5), s.Background(p.AccentSoft), s.BorderWidth(1), s.BorderColor(p.AccentBorder), s.NoShrink(true)).Children(func() {
+				ui.Text(i18n.T("t_ssh_folder_inherit_badge")).Style(s.FontSize(p.FS(8)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Accent), s.SingleLine(true))
 			})
 		}
 		if hostCount > 0 {
-			ui.Textf(c, "%d", hostCount).FontSize(p.FS(10)).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+			ui.Textf("%d", hostCount).Style(s.FontSize(p.FS(9.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
 		}
 	})
 
-	if row.Clicked() {
+	row.OnClick(uikit.Action(func() {
+		mods := ui.Current().Modifiers()
+		if mods&(ui.Ctrl|ui.Cmd) != 0 || a.isSSHMultiSelectActive() {
+			a.toggleSelectSSHFolder(f.ID)
+			return
+		}
 		a.toggleSSHFolderExpanded(f.ID)
-	}
+		a.bumpTree()
+	}))
 
-	row.ContextMenu(func(m *ui.Menu) {
-		if m.Item(i18n.T("t_ssh_folder_add_host")).Chosen() {
-			a.openNewHostModal(f.ID)
-		}
-		if m.Item(i18n.T("t_ssh_folder_add_subfolder")).Chosen() {
-			a.openNewFolderModal(f.ID)
-		}
-		if m.Item(i18n.T("t_ssh_folder_menu_edit")).Chosen() {
-			a.openEditFolderModal(f)
-		}
-		if m.Item(i18n.T("t_ssh_folder_menu_rename")).Chosen() {
-			a.startInlineRenameFolder(f)
-		}
-		m.Separator()
-		if m.Item(i18n.T("t_ssh_folder_menu_connect_tabs")).Chosen() {
-			a.connectSSHFolderAll(f.ID, "tabs", false)
-		}
-		if m.Item(i18n.T("t_ssh_folder_menu_connect_grid")).Chosen() {
-			a.connectSSHFolderAll(f.ID, "grid", false)
-		}
-		if m.Item(i18n.T("t_ssh_folder_menu_connect_broadcast")).Chosen() {
-			a.connectSSHFolderAll(f.ID, "grid", true)
-		}
-		if m.Item(i18n.T("t_ssh_folder_menu_cluster")).Chosen() {
-			a.openClusterRunnerForFolder(f.ID)
-		}
-		if m.Item(i18n.T("t_ssh_folder_menu_probe")).Chosen() {
-			a.testSSHFolderHostsAsync(f.ID)
-		}
-		m.Separator()
-		if m.Item(i18n.T("t_ssh_tree_menu_move_up")).Chosen() {
-			a.stepSSHFolderOrder(f.ID, -1)
-		}
-		if m.Item(i18n.T("t_ssh_tree_menu_move_down")).Chosen() {
-			a.stepSSHFolderOrder(f.ID, 1)
-		}
-		if m.Item(i18n.T("t_ssh_tree_menu_move_to")).Chosen() {
-			a.openMoveTargetModal("folder", f.ID, nil, f.Name)
-		}
-		m.Separator()
-		if m.Item(i18n.T("t_ssh_folder_delete")).Chosen() {
-			a.confirm(host.ConfirmSpec{Title: i18n.T("t_ssh_confirm_delete_folder_title"),
-				Message:      i18n.Tf("t_ssh_confirm_delete_folder_msg", i18n.Args{"name": f.Name}),
-				ConfirmLabel: i18n.T("t_ssh_action_confirm_delete"),
-				Danger:       true,
-				OnConfirm:    func() { a.deleteSSHFolder(f.ID) },
-			})
-		}
-	})
+	if attachMenu {
+		row.ContextMenu(func(m *ui.Menu) {
+			a.buildSSHFolderContextMenu(m, f)
+		})
+	}
 }
 
-func (a *Module) renderSSHHostTreeRowV2(c *ui.Context, p uikit.Palette, h, eff sshcore.HostProfile, inh sshcore.HostInheritanceInfo, indent float32, visibleHostIDs *[]string, anyDragging *bool) {
+func compactHostTreeEndpoint(eff sshcore.HostProfile) string {
+	switch eff.EffectiveProtocol() {
+	case sshcore.ProtocolSSH:
+		if eff.Host == "" {
+			return ""
+		}
+		if p := eff.EffectivePort(); p > 0 && p != 22 {
+			return fmt.Sprintf("%s:%d", eff.Host, p)
+		}
+		return eff.Host
+	case sshcore.ProtocolRDP:
+		if eff.Host == "" {
+			return ""
+		}
+		if p := eff.EffectivePort(); p > 0 && p != 3389 {
+			return fmt.Sprintf("%s:%d", eff.Host, p)
+		}
+		return eff.Host
+	case sshcore.ProtocolTelnet:
+		if eff.Host == "" {
+			return ""
+		}
+		if p := eff.EffectivePort(); p > 0 && p != 23 {
+			return fmt.Sprintf("%s:%d", eff.Host, p)
+		}
+		return eff.Host
+	default:
+		return eff.EndpointLabel()
+	}
+}
+
+func (a *Module) renderSSHHostTreeRowV2(p uikit.Palette, h, eff sshcore.HostProfile, inh sshcore.HostInheritanceInfo, indent float32, visibleHostIDs *[]string, _ *bool) {
+	a.renderSSHHostTreeRowV2WithMenu(p, h, eff, inh, indent, nil, visibleHostIDs, true)
+}
+
+func (a *Module) renderSSHHostTreeRowV2WithMenu(p uikit.Palette, h, eff sshcore.HostProfile, inh sshcore.HostInheritanceInfo, indent float32, latestVM func() *sshTreeViewModelCache, visibleHostIDs *[]string, attachMenu bool) {
 	ws := a.sshWS
-	selected := ws.selectedHostID == h.ID
-	multiSel := ws.selectedHostIDs[h.ID]
-	online := ws.activeHostIDs[h.ID]
+	hostID := h.ID
+	multiMode := a.isSSHMultiSelectActive()
+	multiSel := ws.selectedHostIDs[hostID]
+	online := ws.activeHostIDs[hostID]
 	proto := eff.EffectiveProtocol()
 	protoBadge := sshProtocolShortBadge(proto)
+	latestHost := func() sshcore.HostProfile {
+		if cur, ok := a.findSSHHost(h.ID); ok {
+			return cur
+		}
+		return h
+	}
+	resolveVisibleHostIDs := func() []string {
+		if latestVM != nil {
+			return latestVM().visibleHostIDs
+		}
+		if visibleHostIDs != nil {
+			return *visibleHostIDs
+		}
+		return nil
+	}
 
-	card := ui.ButtonBase(c.Key("ssh-host-v2-"+h.ID)).FillWidth().Padding(5, 6).PaddingStart(8 + indent).Radius(7).
-		Justify(ui.Start).AlignItems(ui.Stretch).Cursor(ui.CursorPointer).Label(h.Name)
+	draggingSig := ui.NewSignal(false)
+	hoveredSig := ui.NewSignal(false)
+	displayName := firstNonEmpty(h.Name, h.Host)
+	subEndpoint := ""
+	if eff.Host != "" && !strings.Contains(strings.ToLower(displayName), strings.ToLower(eff.Host)) {
+		subEndpoint = compactHostTreeEndpoint(eff)
+	}
+
+	cardAttrs := []s.Attr{
+		s.Width(s.Fill), s.Height(25), s.Padding(0, 5), s.PaddingStart(6 + indent), s.Radius(5),
+		s.Justify(s.Start), s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer),
+		s.BorderWidth(1),
+		s.Background(func() s.Color {
+			a.treeRev.Track()
+			if draggingSig.Get() {
+				return p.SurfaceSub.Alpha(0.55)
+			}
+			if multiSel || ws.selectedHostID == hostID {
+				return p.CardSelected
+			}
+			if hoveredSig.Get() {
+				return p.CardHover
+			}
+			return s.Transparent
+		}),
+		s.BorderColor(func() s.Color {
+			a.treeRev.Track()
+			if draggingSig.Get() || multiSel || ws.selectedHostID == hostID {
+				return p.AccentBorder
+			}
+			if hoveredSig.Get() {
+				return p.Border
+			}
+			return s.Transparent
+		}),
+	}
+	card := ui.ButtonBase().Key("ssh-host-v2-"+h.ID).Style(cardAttrs...).Label(displayName)
 	card.Drag(sshTreeDragPayload{Kind: "host", ID: h.ID})
-	if card.Dragging() {
-		*anyDragging = true
-	}
-
-	if card.Dragging() {
-		card.Background(p.SurfaceSub.Alpha(0.55)).Border(1, p.AccentBorder)
-	} else if multiSel || selected {
-		card.Background(p.CardSelected).Border(1, p.AccentBorder)
-	} else if card.Hovered() {
-		card.Background(p.CardHover).Border(1, p.Border)
-	} else {
-		card.Background(ui.Transparent).Border(1, ui.Transparent)
-	}
-
-	hovered := card.Hovered()
-	var doConn, doSplit, doPin, doEdit, doToggleMulti bool
+	card.OnHover(func(in bool) { hoveredSig.Set(in) })
+	card.OnDragging(func(active bool) {
+		draggingSig.Set(active)
+		setSSHTreeDraggingThisFrame(ws, active)
+	})
 	card.Children(func() {
-		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-				// 多选模式下显示复选指示块
-				if len(ws.selectedHostIDs) > 0 {
-					chk := ui.ButtonBase(c.Key("hchk-"+h.ID)).Size(14, 14).Radius(3.5).Center().Cursor(ui.CursorPointer).Shrink(0).Label(h.Name)
-					if multiSel {
-						chk.Background(p.Accent).Border(1, p.Accent)
-					} else {
-						chk.Background(p.Input).Border(1, p.BorderStrong)
-					}
-					chk.Children(func() {
-						if multiSel {
-							ui.Icon(c, uikit.IconCheck).Size(9, 9).TextColor(p.AccentText)
-						}
-					})
-					if chk.Clicked() {
-						doToggleMulti = true
-					}
+		// 多选模式下显示复选指示块
+		if multiMode {
+			chkBg, chkBorder := p.Input, p.BorderStrong
+			if multiSel {
+				chkBg, chkBorder = p.Accent, p.Accent
+			}
+			chk := ui.ButtonBase().Key("hchk-"+h.ID).Style(
+				uikit.SizeAttr(13, 13), s.Radius(3), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer), s.NoShrink(true),
+				s.Background(chkBg), s.BorderWidth(1), s.BorderColor(chkBorder),
+			).Label("select-" + h.ID)
+			chk.Children(func() {
+				if multiSel {
+					ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(8.5, 8.5), s.TextColor(p.AccentText))
 				}
+			})
+			chk.OnClick(uikit.Action(func() {
+				a.toggleSelectSSHHost(h.ID, true)
+			}))
+		}
 
-				dotCol := p.BorderStrong
-				if online {
-					dotCol = p.Success
-				}
-				ui.Box(c).Size(6, 6).Radius(99).Background(dotCol).Shrink(0)
-				if protoBadge != "" {
-					ui.Box(c).Padding(0, 3.5).Radius(4).Background(p.PurpleSoft).Border(1, p.Purple.Alpha(0.35)).Shrink(0).Direction(ui.LeftToRight).Children(func() {
-						ui.Text(c, protoBadge).FontSize(p.FS(8.5)).FontWeight(p.FW(800)).TextColor(p.Purple).SingleLine()
-					})
-				} else {
-					uikit.RenderOSIcon(c, p, firstNonEmpty(h.OSFamily, "linux"), 13, p.TextSecondary)
-				}
+		dotCol := p.BorderStrong
+		if online {
+			dotCol = p.Success
+		}
+		ui.Box().Style(uikit.SizeAttr(5.5, 5.5), s.Radius(99), s.Background(dotCol), s.NoShrink(true))
 
-				ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
-						fw := 500
-						fg := p.TextSecondary
-						if selected || multiSel || online {
-							fw = 600
-							fg = p.Text
-						}
-						ui.Text(c, firstNonEmpty(h.Name, h.Host)).FontSize(p.FS(12)).FontWeight(p.FW(fw)).TextColor(fg).Grow(1).SingleLine()
-						if h.Pinned {
-							ui.Icon(c, iconSSHStarFilled).Size(10.5, 10.5).TextColor(p.Warning).Shrink(0)
-						}
-						if eff.EnvTier != "" {
-							a.renderSSHEnvTierBadge(c, p, eff.EnvTier)
-						}
-						if ws.testingHost[h.ID] {
-							ui.Box(c).Padding(0, 4).Radius(4).Background(p.AccentSoft).Shrink(0).Children(func() {
-								ui.Text(c, i18n.T("t_ssh_host_badge_probing")).FontSize(p.FS(9)).FontWeight(p.FW(600)).TextColor(p.Accent).SingleLine()
-							})
-						} else if tr, hasTR := ws.testResults[h.ID]; hasTR {
-							if tr.OK {
-								ui.Box(c).Padding(0, 4).Radius(4).Background(p.SuccessSoft).Shrink(0).Direction(ui.LeftToRight).Children(func() {
-									ui.Textf(c, "%dms", tr.TotalMs).FontSize(p.FS(9)).FontWeight(p.FW(600)).FontFeatures("tnum").TextColor(p.Success).SingleLine()
-								})
-							} else {
-								ui.Box(c).Padding(0, 4).Radius(4).Background(p.DangerSoft).Shrink(0).Children(func() {
-									ui.Text(c, i18n.T("t_ssh_host_badge_unreachable")).FontSize(p.FS(9)).FontWeight(p.FW(600)).TextColor(p.Danger).SingleLine()
-								})
-							}
-						}
-						if eff.JumpHostID != "" {
-							ui.Box(c).Padding(0, 4).Radius(4).Background(p.AccentSoft).Shrink(0).Children(func() {
-								ui.Text(c, i18n.T("t_ssh_host_badge_jump")).FontSize(p.FS(9)).FontWeight(p.FW(600)).TextColor(p.Accent).SingleLine()
-							})
-						}
-					})
-					ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
-						ui.Text(c, eff.EndpointLabel()).FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.TextMuted).Grow(1).SingleLine()
-						if inh.HasAny() {
-							ui.Box(c).Size(5, 5).Radius(99).Background(p.Accent.Alpha(0.65)).Shrink(0)
-						}
-					})
+		if protoBadge != "" {
+			ui.Box().Style(s.Padding(0, 3), s.Radius(3), s.Background(p.PurpleSoft), s.BorderWidth(1), s.BorderColor(p.Purple.Alpha(0.3)), s.NoShrink(true)).Direction(ui.LeftToRight).Children(func() {
+				ui.Text(protoBadge).Style(s.FontSize(p.FS(8)), s.FontWeight(s.Weight(p.FW(800))), s.TextColor(p.Purple), s.SingleLine(true))
+			})
+		} else {
+			uikit.RenderOSIcon(p, firstNonEmpty(h.OSFamily, "linux"), 12, p.TextSecondary)
+		}
+
+		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(4)).Children(func() {
+			nameAttrs := []s.Attr{
+				s.FontSize(p.FS(11.5)),
+				s.FontWeight(func() s.Weight {
+					a.treeRev.Track()
+					if ws.selectedHostID == hostID || multiSel || online {
+						return s.Weight(p.FW(600))
+					}
+					return s.Weight(p.FW(500))
+				}),
+				s.TextColor(func() s.Color {
+					a.treeRev.Track()
+					if ws.selectedHostID == hostID || multiSel || online {
+						return p.Text
+					}
+					return p.TextSecondary
+				}),
+				s.MinWidth(0), s.SingleLine(true),
+			}
+			if subEndpoint == "" {
+				nameAttrs = append(nameAttrs, s.Grow(1))
+			}
+			ui.Text(displayName).Style(nameAttrs...)
+			if subEndpoint != "" {
+				ui.Show(func() bool { return !hoveredSig.Get() }, func() {
+					ui.Text(subEndpoint).Style(s.FontSize(p.FS(9.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.Grow(1), s.MinWidth(0), s.SingleLine(true)).Direction(ui.LeftToRight)
+				})
+			}
+		})
+
+		// 非悬停时展示紧凑状态微标；悬停时原地切换为单行操作按钮，零高度抖动
+		ui.Show(hoveredSig.Get, func() {
+			ui.Row().Style(s.Gap(3), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				a.renderSSHTreeInlineAction(p, "hc-"+h.ID, i18n.T("t_ssh_host_btn_connect"), true, false, func() {
+					ws.selectedHostID = h.ID
+					a.ConnectSSHHost(latestHost(), "", "")
+				})
+				a.renderSSHTreeInlineAction(p, "he-"+h.ID, i18n.T("t_ssh_action_edit"), false, false, func() {
+					a.openEditHostModal(latestHost())
+					a.bumpModal()
 				})
 			})
-
-			// 悬停或选中时展示带清晰简短文字的紧凑操作行（避免纯图标按钮且不挤占主机名）
-			if hovered || selected {
-				ui.Row(c).FillWidth().PaddingStart(16).Gap(4).AlignItems(ui.Center).Wrap().Children(func() {
-					if a.renderSSHTreeInlineAction(c, p, "hc-"+h.ID, i18n.T("t_ssh_host_btn_connect"), true, false) {
-						doConn = true
-					}
-					if proto != sshcore.ProtocolRDP {
-						if a.renderSSHTreeInlineAction(c, p, "hs-"+h.ID, i18n.T("t_ssh_host_btn_split"), false, false) {
-							doSplit = true
-						}
-					}
-					pinLbl := i18n.T("t_ssh_host_btn_pin")
-					if h.Pinned {
-						pinLbl = i18n.T("t_ssh_host_btn_unpin")
-					}
-					if a.renderSSHTreeInlineAction(c, p, "hp-"+h.ID, pinLbl, h.Pinned, false) {
-						doPin = true
-					}
-					if a.renderSSHTreeInlineAction(c, p, "he-"+h.ID, i18n.T("t_ssh_action_edit"), false, false) {
-						doEdit = true
-					}
+		}, func() {
+			if h.Pinned {
+				ui.Icon(iconSSHStarFilled).Style(uikit.SizeAttr(9.5, 9.5), s.TextColor(p.Warning), s.NoShrink(true))
+			}
+			if eff.EnvTier != "" {
+				a.renderSSHEnvTierBadge(p, eff.EnvTier)
+			}
+			if ws.testingHost[h.ID] {
+				ui.Box().Style(s.Padding(0, 3.5), s.Radius(3.5), s.Background(p.AccentSoft), s.NoShrink(true)).Children(func() {
+					ui.Text(i18n.T("t_ssh_host_badge_probing")).Style(s.FontSize(p.FS(8.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Accent), s.SingleLine(true))
 				})
+			} else if tr, hasTR := ws.testResults[h.ID]; hasTR {
+				if tr.OK {
+					ui.Box().Style(s.Padding(0, 3.5), s.Radius(3.5), s.Background(p.SuccessSoft), s.NoShrink(true)).Direction(ui.LeftToRight).Children(func() {
+						ui.Textf("%dms", tr.TotalMs).Style(s.FontSize(p.FS(8.5)), s.FontWeight(s.Weight(p.FW(600))), s.FontFeatures("tnum"), s.TextColor(p.Success), s.SingleLine(true))
+					})
+				} else {
+					ui.Box().Style(s.Padding(0, 3.5), s.Radius(3.5), s.Background(p.DangerSoft), s.NoShrink(true)).Children(func() {
+						ui.Text(i18n.T("t_ssh_host_badge_unreachable")).Style(s.FontSize(p.FS(8.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Danger), s.SingleLine(true))
+					})
+				}
+			}
+			if eff.JumpHostID != "" {
+				ui.Box().Style(s.Padding(0, 3.5), s.Radius(3.5), s.Background(p.AccentSoft), s.NoShrink(true)).Children(func() {
+					ui.Text(i18n.T("t_ssh_host_badge_jump")).Style(s.FontSize(p.FS(8.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Accent), s.SingleLine(true))
+				})
+			}
+			if inh.HasAny() {
+				ui.Box().Style(uikit.SizeAttr(4.5, 4.5), s.Radius(99), s.Background(p.Accent.Alpha(0.65)), s.NoShrink(true))
 			}
 		})
 	})
 
-	switch {
-	case doToggleMulti:
-		a.toggleSelectSSHHost(h.ID, true)
-	case doConn:
-		ws.selectedHostID = h.ID
-		a.ConnectSSHHost(h, "", "")
-	case doSplit:
-		ws.selectedHostID = h.ID
-		a.ConnectSSHHost(h, splitHorizontal, "")
-	case doPin:
-		a.toggleSSHHostPinned(h.ID)
-	case doEdit:
-		a.openEditHostModal(h)
-	case card.DoubleClicked():
-		ws.selectedHostID = h.ID
-		a.ConnectSSHHost(h, "", "")
-	case card.Clicked():
+	card.OnClick(uikit.Action(func() {
 		a.touchSSHVaultActivity()
-		mods := card.ClickModifiers()
-		if mods&(ui.Ctrl|ui.Cmd) != 0 {
+		mods := ui.Current().Modifiers()
+		if mods&ui.Shift != 0 && ws.lastClickedHostID != "" {
+			a.selectSSHHostRange(h.ID, resolveVisibleHostIDs())
+		} else if mods&(ui.Ctrl|ui.Cmd) != 0 || a.isSSHMultiSelectActive() {
 			a.toggleSelectSSHHost(h.ID, true)
-		} else if mods&ui.Shift != 0 && ws.lastClickedHostID != "" {
-			a.selectSSHHostRange(h.ID, *visibleHostIDs)
 		} else {
 			a.clearSelectedSSHHosts()
 			ws.selectedHostID = h.ID
 			ws.lastClickedHostID = h.ID
-			if ws.sftpFollow && online && proto == sshcore.ProtocolSSH {
+			a.bumpTree()
+			if ws.sftpFollow && ws.activeHostIDs[h.ID] && proto == sshcore.ProtocolSSH {
 				a.loadSFTPDirAsync(h.ID, "~")
 			}
 		}
-	}
-
-	card.ContextMenu(func(m *ui.Menu) {
-		if m.Item(i18n.T("t_ssh_host_menu_connect")).Chosen() {
-			a.ConnectSSHHost(h, "", "")
-		}
-		if proto != sshcore.ProtocolRDP {
-			if m.Item(i18n.T("t_ssh_host_menu_split_h")).Chosen() {
-				a.ConnectSSHHost(h, splitHorizontal, "")
-			}
-			if m.Item(i18n.T("t_ssh_host_menu_split_v")).Chosen() {
-				a.ConnectSSHHost(h, splitVertical, "")
-			}
-		}
-		if m.Item(i18n.T("t_ssh_host_menu_duplicate")).Chosen() {
-			a.duplicateSSHHost(h.ID)
-		}
-		pinMenuLbl := i18n.T("t_ssh_host_menu_pin")
-		if h.Pinned {
-			pinMenuLbl = i18n.T("t_ssh_host_menu_unpin")
-		}
-		if m.Item(pinMenuLbl).Chosen() {
-			a.toggleSSHHostPinned(h.ID)
-		}
-		selMenuLbl := i18n.T("t_ssh_host_menu_select")
-		if multiSel {
-			selMenuLbl = i18n.T("t_ssh_host_menu_unselect")
-		}
-		if m.Item(selMenuLbl).Chosen() {
-			a.toggleSelectSSHHost(h.ID, true)
-		}
-		m.Separator()
-		if m.Item(i18n.T("t_ssh_tree_menu_move_up")).Chosen() {
-			a.stepSSHHostOrder(h.ID, -1)
-		}
-		if m.Item(i18n.T("t_ssh_tree_menu_move_down")).Chosen() {
-			a.stepSSHHostOrder(h.ID, 1)
-		}
-		if m.Item(i18n.T("t_ssh_tree_menu_move_to")).Chosen() {
-			a.openMoveTargetModal("host", h.ID, nil, h.Name)
-		}
-		m.Separator()
-		if proto == sshcore.ProtocolSSH {
-			if m.Item(i18n.T("t_ssh_host_menu_test")).Chosen() {
-				a.testSavedHostAsync(eff)
-			}
-			if m.Item(i18n.T("t_ssh_host_menu_browse_sftp")).Chosen() {
+	}))
+	card.OnPointer(func(ev ui.PointerEvent) {
+		if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 && !a.isSSHMultiSelectActive() {
+			uikit.Action(func() {
 				ws.selectedHostID = h.ID
-				ws.leftPanelTab = 1
-				a.loadSFTPDirAsync(h.ID, "~")
-			}
-			if m.Item(i18n.T("t_ssh_host_menu_sync_agents")).Chosen() {
-				a.SyncRemoteHostAgentsAsync(h.ID)
-			}
-			m.Separator()
-		}
-		if m.Item(i18n.T("t_ssh_host_menu_edit")).Chosen() {
-			a.openEditHostModal(h)
-		}
-		if m.Item(i18n.T("t_ssh_host_menu_delete")).Chosen() {
-			a.confirm(host.ConfirmSpec{Title: i18n.T("t_ssh_confirm_delete_host_title"),
-				Message:      i18n.Tf("t_ssh_confirm_delete_host_msg", i18n.Args{"name": h.Name, "endpoint": eff.EndpointLabel()}),
-				ConfirmLabel: i18n.T("t_ssh_action_confirm_delete"),
-				Danger:       true,
-				OnConfirm:    func() { a.deleteSSHHost(h.ID) },
-			})
+				a.ConnectSSHHost(latestHost(), "", "")
+			})()
 		}
 	})
+
+	if attachMenu {
+		card.ContextMenu(func(m *ui.Menu) {
+			a.buildSSHHostContextMenu(m, latestHost(), eff)
+		})
+	}
 }
 
-func (a *Module) renderSSHTreeInlineAction(c *ui.Context, p uikit.Palette, key, label string, accent, danger bool) bool {
-	btn := ui.ButtonBase(c.Key("tia-"+key)).Height(19).Padding(0, 6).Radius(4).
-		Center().Cursor(ui.CursorPointer).Label(label).Shrink(0)
-	fg := p.TextSecondary
-	if danger {
-		fg = p.Danger
-		if btn.Hovered() {
-			btn.Background(p.DangerSoft).Border(1, p.Danger.Alpha(0.5))
-		} else {
-			btn.Background(p.Card).Border(1, p.Border)
-		}
-	} else if accent {
-		fg = p.Accent
-		btn.Background(p.AccentSoft).Border(1, p.AccentBorder)
-	} else if btn.Hovered() {
-		fg = p.Text
-		btn.Background(p.SurfaceSub).Border(1, p.BorderStrong)
-	} else {
-		btn.Background(p.Card).Border(1, p.Border)
+func (a *Module) renderSSHTreeInlineAction(p uikit.Palette, key, label string, accent, danger bool, onClick ...func()) ui.Element {
+	attrs := []s.Attr{
+		s.Height(18), s.Padding(0, 5), s.Radius(4), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer), s.NoShrink(true),
+		s.BorderWidth(1),
 	}
+	switch {
+	case danger:
+		attrs = append(attrs,
+			s.Background(p.Card), s.BorderColor(p.Border), s.TextColor(p.Danger),
+			s.Hover(s.Background(p.DangerSoft), s.BorderColor(p.Danger.Alpha(0.5))),
+		)
+	case accent:
+		attrs = append(attrs,
+			s.Background(p.AccentSoft), s.BorderColor(p.AccentBorder), s.TextColor(p.Accent),
+		)
+	default:
+		attrs = append(attrs,
+			s.Background(p.Card), s.BorderColor(p.Border), s.TextColor(p.TextSecondary),
+			s.Hover(s.Background(p.SurfaceSub), s.BorderColor(p.BorderStrong), s.TextColor(p.Text)),
+		)
+	}
+	btn := ui.ButtonBase().Key("tia-"+key).Style(attrs...).Label(label)
 	btn.Children(func() {
-		ui.Text(c, label).FontSize(p.FS(9.5)).FontWeight(p.FW(600)).TextColor(fg).SingleLine()
+		ui.Text(label).Style(s.FontSize(p.FS(9.5)), s.FontWeight(s.Weight(p.FW(600))), s.SingleLine(true))
 	})
-	return btn.Clicked()
+	if len(onClick) > 0 && onClick[0] != nil {
+		btn.OnClick(uikit.Action(onClick[0]))
+	}
+	return btn
 }
 
-func (a *Module) renderSSHRootDropZone(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHRootDropZone(p uikit.Palette) {
 	ws := a.sshWS
-	zone := ui.Box(c.Key("ssh-drop-root")).FillWidth().Radius(7).Center()
-	src, over := ui.DragOver[sshTreeDragPayload](zone)
-	validOver := over && src.ID != "" && (src.Kind == "host" || src.Kind == "folder")
-
-	if validOver {
-		zone.Height(30).Background(p.AccentSoft).Border(1.5, p.Accent).Children(func() {
-			ui.Text(c, i18n.T("t_ssh_tree_drop_root_hint")).FontSize(p.FS(10.5)).FontWeight(p.FW(700)).TextColor(p.Accent).SingleLine()
+	dragSig := sshTreeDragSig(ws)
+	overSig := ui.NewSignal(false)
+	zone := ui.Box().Key("ssh-drop-root").Style(
+		s.Width(s.Fill), s.Radius(7), s.Align(s.Center), s.Justify(s.Center),
+		s.BorderWidth(1),
+		s.Height(func() s.Length {
+			if overSig.Get() {
+				return s.Px(30)
+			}
+			if dragSig.Get() || ws.isDraggingTree {
+				return s.Px(26)
+			}
+			return s.Px(4)
+		}),
+		s.Background(func() s.Color {
+			if overSig.Get() {
+				return p.AccentSoft
+			}
+			if dragSig.Get() || ws.isDraggingTree {
+				return p.SurfaceSub.Alpha(0.75)
+			}
+			return s.Transparent
+		}),
+		s.BorderColor(func() s.Color {
+			if overSig.Get() {
+				return p.Accent
+			}
+			if dragSig.Get() || ws.isDraggingTree {
+				return p.BorderStrong
+			}
+			return s.Transparent
+		}),
+	)
+	zone.OnDragOver(func(src sshTreeDragPayload, over bool) {
+		overSig.Set(over && src.ID != "" && (src.Kind == "host" || src.Kind == "folder"))
+	})
+	zone.Children(func() {
+		ui.Show(func() bool { return overSig.Get() || dragSig.Get() || ws.isDraggingTree }, func() {
+			ui.Text(i18n.T("t_ssh_tree_drop_root_hint")).Style(
+				s.FontSize(p.FS(10)),
+				s.FontWeight(s.Weight(p.FW(600))),
+				s.TextColor(func() s.Color {
+					if overSig.Get() {
+						return p.Accent
+					}
+					return p.TextMuted
+				}),
+				s.SingleLine(true),
+			)
 		})
-	} else if ws.isDraggingTree {
-		zone.Height(26).Background(p.SurfaceSub.Alpha(0.75)).Border(1, p.BorderStrong).Children(func() {
-			ui.Text(c, i18n.T("t_ssh_tree_drop_root_hint")).FontSize(p.FS(10)).TextColor(p.TextMuted).SingleLine()
-		})
-	} else {
-		zone.Height(8)
-	}
-
-	if dsrc, dropped := ui.Drop[sshTreeDragPayload](zone); dropped && dsrc.ID != "" {
-		switch dsrc.Kind {
-		case "folder":
-			a.moveSSHFolderDrop(dsrc.ID, "", "", true)
-		case "host":
-			a.moveSSHHostDrop(dsrc.ID, "", "", true)
+	})
+	zone.OnDrop(func(dsrc sshTreeDragPayload, _ ui.Point) {
+		overSig.Set(false)
+		if dsrc.ID == "" {
+			return
 		}
-	}
+		uikit.Action(func() {
+			switch dsrc.Kind {
+			case "folder":
+				a.moveSSHFolderDrop(dsrc.ID, "", "", true)
+			case "host":
+				a.moveSSHHostDrop(dsrc.ID, "", "", true)
+			}
+		})()
+	})
 }
 
-func (a *Module) renderSSHReadOnlySubscriptions(c *ui.Context, p uikit.Palette, globalQ, treeQ string) {
+func (a *Module) renderSSHReadOnlySubscriptions(p uikit.Palette, globalQ, treeQ string) {
 	ws := a.sshWS
-	ui.Box(c).Height(1).FillWidth().Background(p.Divider.Alpha(0.7))
+
+	ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider.Alpha(0.7)))
 
 	// 1. 只读订阅 ~/.ssh/config
 	if a.sshCfg.WatchLocalSSHConfig {
@@ -2452,67 +4321,69 @@ func (a *Module) renderSSHReadOnlySubscriptions(c *ui.Context, p uikit.Palette, 
 			}
 			filteredExt = append(filteredExt, e)
 		}
-		ui.Row(c).FillWidth().Padding(2, 2).Gap(4).AlignItems(ui.Center).Children(func() {
-			hdr := ui.ButtonBase(c.Key("ssh-sec-ext")).Grow(1).MinWidth(0).Height(24).Padding(0, 5).Radius(5).
-				Justify(ui.Start).AlignItems(ui.Center).Gap(4).Cursor(ui.CursorPointer).Label(i18n.T("t_ssh_tree_section_ext_ssh"))
-			if hdr.Hovered() {
-				hdr.Background(p.SurfaceSub)
-			}
+		ui.Row().Style(s.Width(s.Fill), s.Padding(2, 2), s.Gap(4), s.Align(s.Center)).Children(func() {
+			hdr := ui.ButtonBase().Key("ssh-sec-ext").Style(
+				s.Grow(1), s.MinWidth(0), s.Height(24), s.Padding(0, 5), s.Radius(5), s.Justify(s.Start), s.Align(s.Center), s.Gap(4), s.Cursor(s.CursorPointer),
+				s.Hover(s.Background(p.SurfaceSub)),
+			).Label(i18n.T("t_ssh_tree_section_ext_ssh"))
 			hdr.Children(func() {
 				chev := uikit.IconChevronRight
 				if ws.extSSHExpanded {
 					chev = uikit.IconChevronDown
 				}
-				ui.Icon(c, chev).Size(10, 10).TextColor(p.TextMuted).Shrink(0)
-				ui.Icon(c, uikit.IconFile).Size(11, 11).TextColor(p.TextMuted).Shrink(0)
-				ui.Text(c, i18n.T("t_ssh_tree_section_ext_ssh")).FontSize(p.FS(10.5)).FontWeight(p.FW(600)).TextColor(p.TextSecondary).Grow(1).SingleLine()
-				ui.Textf(c, "%d", len(filteredExt)).FontSize(p.FS(9.5)).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+				ui.Icon(chev).Style(uikit.SizeAttr(10, 10), s.TextColor(p.TextMuted), s.NoShrink(true))
+				ui.Icon(uikit.IconFile).Style(uikit.SizeAttr(11, 11), s.TextColor(p.TextMuted), s.NoShrink(true))
+				ui.Text(i18n.T("t_ssh_tree_section_ext_ssh")).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true))
+				ui.Textf("%d", len(filteredExt)).Style(s.FontSize(p.FS(9.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
 			})
-			if hdr.Clicked() {
+			hdr.OnClick(uikit.Action(func() {
 				ws.extSSHExpanded = !ws.extSSHExpanded
-			}
-			if a.renderSSHTreeInlineAction(c, p, "ext-ref", i18n.T("t_ssh_action_refresh"), false, false) {
+			}))
+			a.renderSSHTreeInlineAction(p, "ext-ref", i18n.T("t_ssh_action_refresh"), false, false, func() {
 				a.refreshLocalSSHConfigAsync()
-			}
+			})
 		})
 		if ws.extSSHExpanded {
 			if len(filteredExt) == 0 {
-				ui.Text(c, i18n.T("t_ssh_tree_ext_empty")).Padding(2, 18).FontSize(p.FS(10)).TextColor(p.TextMuted).SingleLine()
+				ui.Text(i18n.T("t_ssh_tree_ext_empty")).Style(s.Padding(2, 18), s.FontSize(p.FS(10)), s.TextColor(p.TextMuted), s.SingleLine(true))
 			} else {
 				for idx, ext := range filteredExt {
 					ec := ext
-					row := ui.ButtonBase(c.Key(fmt.Sprintf("ssh-ext-%d-%s", idx, ec.Alias))).FillWidth().Height(25).Padding(0, 6).PaddingStart(18).Radius(6).
-						Justify(ui.Start).AlignItems(ui.Center).Gap(5).Cursor(ui.CursorPointer).Label(ec.Alias)
-					if row.Hovered() {
-						row.Background(p.CardHover)
-					}
-					var doClone bool
+					idxCopy := idx
+					hoveredSig := ui.NewSignal(false)
+					row := ui.ButtonBase().Key(fmt.Sprintf("ssh-ext-%d-%s", idxCopy, ec.Alias)).Style(
+						s.Width(s.Fill), s.Height(25), s.Padding(0, 6), s.PaddingStart(18), s.Radius(6), s.Justify(s.Start), s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer),
+						s.Hover(s.Background(p.CardHover)),
+					).Label(ec.Alias)
+					row.OnHover(func(in bool) { hoveredSig.Set(in) })
 					row.Children(func() {
-						ui.Text(c, firstNonEmpty(ec.Alias, ec.Host)).FontSize(p.FS(11)).FontWeight(p.FW(600)).Direction(ui.LeftToRight).TextColor(p.Text).SingleLine()
+						ui.Text(firstNonEmpty(ec.Alias, ec.Host)).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
 						port := ec.Port
 						if port <= 0 {
 							port = 22
 						}
 						ep := fmt.Sprintf("%s@%s:%d", firstNonEmpty(ec.User, "root"), ec.Host, port)
-						ui.Text(c, ep).FontSize(p.FS(9.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.TextMuted).Grow(1).SingleLine()
-						if row.Hovered() {
-							if a.renderSSHTreeInlineAction(c, p, fmt.Sprintf("ext-cl-%d", idx), i18n.T("t_ssh_tree_clone_btn"), true, false) {
-								doClone = true
-							}
+						ui.Text(ep).Style(s.FontSize(p.FS(9.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+						ui.Show(hoveredSig.Get, func() {
+							a.renderSSHTreeInlineAction(p, fmt.Sprintf("ext-cl-%d", idxCopy), i18n.T("t_ssh_tree_clone_btn"), true, false, func() {
+								a.cloneExternalSSHConfigHost(ec)
+							})
+						})
+					})
+					row.OnPointer(func(ev ui.PointerEvent) {
+						if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 {
+							uikit.Action(func() {
+								a.ConnectSSHHost(sshcore.ConvertExternalSSHConfigToProfileWithHosts(ec, "", ws.hosts), "", "")
+							})()
 						}
 					})
-					if doClone {
-						a.cloneExternalSSHConfigHost(ec)
-					} else if row.DoubleClicked() {
-						a.ConnectSSHHost(sshcore.ConvertExternalSSHConfigToProfileWithHosts(ec, "", ws.hosts), "", "")
-					}
 					row.ContextMenu(func(m *ui.Menu) {
-						if m.Item(i18n.T("t_ssh_host_menu_connect")).Chosen() {
+						m.Item(i18n.T("t_ssh_host_menu_connect")).OnClick(uikit.Action(func() {
 							a.ConnectSSHHost(sshcore.ConvertExternalSSHConfigToProfileWithHosts(ec, "", ws.hosts), "", "")
-						}
-						if m.Item(i18n.T("t_ssh_tree_clone_to_managed")).Chosen() {
+						}))
+						m.Item(i18n.T("t_ssh_tree_clone_to_managed")).OnClick(uikit.Action(func() {
 							a.cloneExternalSSHConfigHost(ec)
-						}
+						}))
 					})
 				}
 			}
@@ -2540,159 +4411,147 @@ func (a *Module) renderSSHReadOnlySubscriptions(c *ui.Context, p uikit.Palette, 
 	if ws.sharedCatalog != nil && ws.sharedCatalog.Name != "" {
 		sharedTitle = ws.sharedCatalog.Name
 	}
-	ui.Row(c).FillWidth().Padding(2, 2).Gap(4).AlignItems(ui.Center).Children(func() {
-		hdr := ui.ButtonBase(c.Key("ssh-sec-shared")).Grow(1).MinWidth(0).Height(24).Padding(0, 5).Radius(5).
-			Justify(ui.Start).AlignItems(ui.Center).Gap(4).Cursor(ui.CursorPointer).Label(sharedTitle)
-		if hdr.Hovered() {
-			hdr.Background(p.SurfaceSub)
-		}
+	ui.Row().Style(s.Width(s.Fill), s.Padding(2, 2), s.Gap(4), s.Align(s.Center)).Children(func() {
+		hdr := ui.ButtonBase().Key("ssh-sec-shared").Style(
+			s.Grow(1), s.MinWidth(0), s.Height(24), s.Padding(0, 5), s.Radius(5), s.Justify(s.Start), s.Align(s.Center), s.Gap(4), s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(p.SurfaceSub)),
+		).Label(sharedTitle)
 		hdr.Children(func() {
 			chev := uikit.IconChevronRight
 			if ws.sharedExpanded {
 				chev = uikit.IconChevronDown
 			}
-			ui.Icon(c, chev).Size(10, 10).TextColor(p.TextMuted).Shrink(0)
-			ui.Icon(c, uikit.IconLayers).Size(11, 11).TextColor(p.Cyan).Shrink(0)
-			ui.Text(c, sharedTitle).FontSize(p.FS(10.5)).FontWeight(p.FW(600)).TextColor(p.TextSecondary).Grow(1).SingleLine()
+			ui.Icon(chev).Style(uikit.SizeAttr(10, 10), s.TextColor(p.TextMuted), s.NoShrink(true))
+			ui.Icon(uikit.IconLayers).Style(uikit.SizeAttr(11, 11), s.TextColor(p.Cyan), s.NoShrink(true))
+			ui.Text(sharedTitle).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true))
 			if sharedCnt > 0 {
-				ui.Textf(c, "%d", sharedCnt).FontSize(p.FS(9.5)).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+				ui.Textf("%d", sharedCnt).Style(s.FontSize(p.FS(9.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
 			}
 		})
-		if hdr.Clicked() {
+		hdr.OnClick(uikit.Action(func() {
 			ws.sharedExpanded = !ws.sharedExpanded
-		}
-		if a.renderSSHTreeInlineAction(c, p, "sh-open", i18n.T("t_ssh_tree_shared_open"), false, false) {
+		}))
+		a.renderSSHTreeInlineAction(p, "sh-open", i18n.T("t_ssh_tree_shared_open"), false, false, func() {
 			a.pickSharedSessionsFile()
-		}
-		if a.renderSSHTreeInlineAction(c, p, "sh-exp", i18n.T("t_ssh_tree_shared_export"), false, false) {
+		})
+		a.renderSSHTreeInlineAction(p, "sh-exp", i18n.T("t_ssh_tree_shared_export"), false, false, func() {
 			a.exportSharedSessionsFile()
-		}
+		})
 	})
+
 	if ws.sharedExpanded {
 		if len(filteredShared) == 0 {
-			ui.Text(c, i18n.T("t_ssh_tree_shared_empty")).Padding(2, 18).FontSize(p.FS(10)).TextColor(p.TextMuted).SingleLine()
+			ui.Text(i18n.T("t_ssh_tree_shared_empty")).Style(s.Padding(2, 18), s.FontSize(p.FS(10)), s.TextColor(p.TextMuted), s.SingleLine(true))
 		} else {
 			for idx, sh := range filteredShared {
 				sc := sh
+				idxCopy := idx
 				effSc, _ := sshcore.ResolveEffectiveHost(sc, ws.sharedCatalog.Folders)
-				row := ui.ButtonBase(c.Key(fmt.Sprintf("ssh-sh-%d-%s", idx, sc.ID))).FillWidth().Height(25).Padding(0, 6).PaddingStart(18).Radius(6).
-					Justify(ui.Start).AlignItems(ui.Center).Gap(5).Cursor(ui.CursorPointer).Label(sc.Name)
-				if row.Hovered() {
-					row.Background(p.CardHover)
-				}
-				var doClone bool
+				hoveredSig := ui.NewSignal(false)
+				row := ui.ButtonBase().Key(fmt.Sprintf("ssh-sh-%d-%s", idxCopy, sc.ID)).Style(
+					s.Width(s.Fill), s.Height(25), s.Padding(0, 6), s.PaddingStart(18), s.Radius(6), s.Justify(s.Start), s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer),
+					s.Hover(s.Background(p.CardHover)),
+				).Label(sc.Name)
+				row.OnHover(func(in bool) { hoveredSig.Set(in) })
 				row.Children(func() {
-					ui.Text(c, firstNonEmpty(sc.Name, sc.Host)).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine()
-					ui.Text(c, effSc.EndpointLabel()).FontSize(p.FS(9.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.TextMuted).Grow(1).SingleLine()
-					if row.Hovered() {
-						if a.renderSSHTreeInlineAction(c, p, fmt.Sprintf("sh-cl-%d", idx), i18n.T("t_ssh_tree_clone_btn"), true, false) {
-							doClone = true
-						}
+					ui.Text(firstNonEmpty(sc.Name, sc.Host)).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
+					ui.Text(effSc.EndpointLabel()).Style(s.FontSize(p.FS(9.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+					ui.Show(hoveredSig.Get, func() {
+						a.renderSSHTreeInlineAction(p, fmt.Sprintf("sh-cl-%d", idxCopy), i18n.T("t_ssh_tree_clone_btn"), true, false, func() {
+							_, _ = a.cloneSharedCatalogHost(sc)
+						})
+					})
+				})
+				row.OnPointer(func(ev ui.PointerEvent) {
+					if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 {
+						uikit.Action(func() {
+							a.connectSharedCatalogHost(sc)
+						})()
 					}
 				})
-				if doClone {
-					_, _ = a.cloneSharedCatalogHost(sc)
-				} else if row.DoubleClicked() {
-					a.connectSharedCatalogHost(sc)
-				}
 				row.ContextMenu(func(m *ui.Menu) {
-					if m.Item(i18n.T("t_ssh_host_menu_connect")).Chosen() {
+					m.Item(i18n.T("t_ssh_host_menu_connect")).OnClick(uikit.Action(func() {
 						a.connectSharedCatalogHost(sc)
-					}
-					if m.Item(i18n.T("t_ssh_tree_clone_to_managed")).Chosen() {
+					}))
+					m.Item(i18n.T("t_ssh_tree_clone_to_managed")).OnClick(uikit.Action(func() {
 						_, _ = a.cloneSharedCatalogHost(sc)
-					}
+					}))
 				})
 			}
 		}
 	}
 }
 
-func (a *Module) renderSSHBatchActionBar(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHBatchActionBar(p uikit.Palette, latestVM func() *sshTreeViewModelCache) {
 	ws := a.sshWS
-	cnt := len(ws.selectedHostIDs)
-	ui.Box(c).Height(1).FillWidth().Background(p.AccentBorder)
-	ui.Column(c.Key("ssh-batch-bar")).Shrink(0).Padding(6, 8).Gap(5).Background(p.AccentSoft).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-			ui.Text(c, i18n.Tf("t_ssh_tree_batch_selected", i18n.Args{"count": cnt})).
-				FontSize(p.FS(11)).FontWeight(p.FW(700)).TextColor(p.Accent).Grow(1).SingleLine()
-			if a.renderSSHTreeInlineAction(c, p, "batch-can", i18n.T("t_ssh_action_cancel"), false, false) {
-				a.clearSelectedSSHHosts()
-			}
-		})
-		ui.Row(c).Gap(4).Wrap().Children(func() {
-			if a.renderSSHTreeInlineAction(c, p, "batch-conn", i18n.T("t_ssh_tree_batch_connect"), true, false) {
-				a.connectSelectedSSHHosts(false)
-			}
-			if a.renderSSHTreeInlineAction(c, p, "batch-bc", i18n.T("t_ssh_tree_batch_broadcast"), false, false) {
-				a.connectSelectedSSHHosts(true)
-			}
-			if a.renderSSHTreeInlineAction(c, p, "batch-mv", i18n.T("t_ssh_tree_batch_move"), false, false) {
-				ids := a.selectedSSHHostIDList()
-				a.openMoveTargetModal("hosts_batch", "", ids, i18n.Tf("t_ssh_tree_batch_selected", i18n.Args{"count": len(ids)}))
-			}
-			if a.renderSSHTreeInlineAction(c, p, "batch-del", i18n.T("t_ssh_tree_batch_delete"), false, true) {
-				a.confirm(host.ConfirmSpec{Title: i18n.T("t_ssh_tree_batch_delete_title"),
-					Message:      i18n.Tf("t_ssh_tree_batch_delete_msg", i18n.Args{"count": cnt}),
-					ConfirmLabel: i18n.T("t_ssh_action_confirm_delete"),
-					Danger:       true,
-					OnConfirm:    func() { a.deleteSelectedSSHHosts() },
-				})
-			}
-		})
-	})
-}
 
-func (a *Module) renderSSHSnippetsFooterV2(c *ui.Context, p uikit.Palette) {
-	ws := a.sshWS
-	ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-	ui.Column(c).Shrink(0).Padding(7, 8).Gap(5).Background(p.SurfaceSub.Alpha(0.5)).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-			ui.Icon(c, uikit.IconBolt).Size(12, 12).TextColor(p.Accent).Shrink(0)
-			title := i18n.T("t_ssh_snippets_title")
-			if ws.broadcastEnabled {
-				title = i18n.T("t_ssh_snippets_title_broadcast")
-			}
-			ui.Text(c, title).FontSize(p.FS(11)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-			if a.renderSSHTinyBtn(c, p, "ssh-add-snip", uikit.IconPlus, i18n.T("t_ssh_snippets_add_btn"), false) {
-				ws.snippetModal = sshSnippetModalState{Open: true, Category: i18n.T("t_ssh_snippet_default_category"), AutoEnter: true}
-			}
-		})
-		ui.Row(c).Gap(4).Wrap().Children(func() {
-			for _, sn := range ws.snippets {
-				snCopy := sn
-				chip := ui.ButtonBase(c.Key("snip-"+snCopy.ID)).Height(23).Padding(0, 7).Radius(6).
-					AlignItems(ui.Center).Gap(4).Cursor(ui.CursorPointer).Label(snCopy.Command)
-				if chip.Hovered() {
-					chip.Background(p.AccentSoft).Border(1, p.AccentBorder)
-				} else {
-					chip.Background(p.Card).Border(1, p.Border)
+	ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.AccentBorder))
+
+	type batchBarSig struct {
+		selectionRev uint64
+		hostCnt      int
+		folderCnt    int
+	}
+	ui.DynamicOn(func() batchBarSig {
+		a.treeRev.Track()
+		return batchBarSig{
+			selectionRev: ws.selectionRev,
+			hostCnt:      len(ws.selectedHostIDs),
+			folderCnt:    len(ws.selectedFolderIDs),
+		}
+	}, func(k batchBarSig) {
+		totalSel := k.hostCnt + k.folderCnt
+		var summary string
+		switch {
+		case totalSel == 0:
+			summary = i18n.T("t_ssh_tree_batch_pick_hint")
+		case k.folderCnt == 0:
+			summary = i18n.Tf("t_ssh_tree_batch_selected", i18n.Args{"count": k.hostCnt})
+		case k.hostCnt == 0:
+			summary = i18n.Tf("t_ssh_tree_batch_selected_folders", i18n.Args{"count": k.folderCnt})
+		default:
+			summary = i18n.Tf("t_ssh_tree_batch_selected_mixed", i18n.Args{"folders": k.folderCnt, "hosts": k.hostCnt})
+		}
+
+		ui.Column().Key("ssh-batch-bar").Style(s.NoShrink(true), s.Padding(6, 8), s.Gap(5), s.Background(p.AccentSoft)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+				ui.Text(summary).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Accent), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+				if latestVM != nil {
+					a.renderSSHTreeInlineAction(p, "batch-sel-all", i18n.T("t_ssh_tree_batch_select_all"), false, false, func() {
+						vm := latestVM()
+						a.selectAllVisibleSSHTreeItems(vm.visibleFolderIDs, vm.visibleHostIDs)
+					})
 				}
-				hasParams := len(sshcore.ParseSnippetParams(snCopy.Command)) > 0
-				chip.Children(func() {
-					fg := p.TextSecondary
-					if chip.Hovered() {
-						fg = p.Accent
-					}
-					ui.Text(c, snCopy.Name).FontSize(p.FS(10.5)).FontWeight(p.FW(500)).TextColor(fg).SingleLine()
-					if hasParams {
-						ui.Text(c, "{}").FontSize(p.FS(9)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.Accent).SingleLine()
-					}
+				if totalSel > 0 {
+					a.renderSSHTreeInlineAction(p, "batch-clr", i18n.T("t_ssh_tree_batch_clear"), false, false, func() {
+						a.clearSSHSelectionOnly()
+					})
+				}
+				a.renderSSHTreeInlineAction(p, "batch-can", i18n.T("t_ssh_tree_multi_select_done"), false, false, func() {
+					a.clearSelectedSSHHosts()
+					a.bumpTree()
 				})
-				if chip.Clicked() {
-					a.executeSnippet(snCopy, ws.broadcastEnabled)
-				}
-				chip.ContextMenu(func(m *ui.Menu) {
-					if m.Item(i18n.T("t_ssh_snippets_menu_send_active")).Chosen() {
-						a.executeSnippet(snCopy, false)
+			})
+			if totalSel > 0 {
+				ui.Row().Style(s.Gap(4), s.Wrap(true)).Children(func() {
+					if k.hostCnt > 0 {
+						a.renderSSHTreeInlineAction(p, "batch-conn", i18n.T("t_ssh_tree_batch_connect"), true, false, func() {
+							a.connectSelectedSSHHosts(false)
+							a.bumpTermAndChrome()
+						})
+						a.renderSSHTreeInlineAction(p, "batch-bc", i18n.T("t_ssh_tree_batch_broadcast"), false, false, func() {
+							a.connectSelectedSSHHosts(true)
+							a.bumpTermAndChrome()
+						})
+						a.renderSSHTreeInlineAction(p, "batch-mv", i18n.T("t_ssh_tree_batch_move"), false, false, func() {
+							ids := a.selectedSSHHostIDList()
+							a.openMoveTargetModal("hosts_batch", "", ids, i18n.Tf("t_ssh_tree_batch_selected", i18n.Args{"count": len(ids)}))
+							a.bumpModal()
+						})
 					}
-					if m.Item(i18n.T("t_ssh_snippets_menu_broadcast_all")).Chosen() {
-						a.executeSnippet(snCopy, true)
-					}
-					m.Separator()
-					if m.Item(i18n.T("t_ssh_snippets_menu_delete")).Chosen() {
-						a.deleteSSHSnippet(snCopy.ID)
-					}
+					a.renderSSHTreeInlineAction(p, "batch-del", i18n.T("t_ssh_tree_batch_delete"), false, true, func() {
+						a.confirmDeleteSelectedSSHItems()
+					})
 				})
 			}
 		})
@@ -2701,69 +4560,86 @@ func (a *Module) renderSSHSnippetsFooterV2(c *ui.Context, p uikit.Palette) {
 
 // --- 3. 移动到目标分组弹窗 renderSSHMoveTargetModal ---
 
-func (a *Module) renderSSHMoveTargetModal(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHMoveTargetModal(p uikit.Palette) {
 	ws := a.sshWS
 	if ws == nil {
 		return
 	}
 	m := &ws.moveTargetModal
-	panelW := a.sshModalWidth(c, 440, 480)
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("ssh-move-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(36).Children(func() {
-			if !m.Open {
-				return
-			}
-			back := ui.Box(c.Key("sshmv-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(backdropMotion)
-			if back.Clicked() {
-				m.Open = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				title := i18n.T("t_ssh_move_modal_title")
-				panel := ui.Column(c.Key("sshmv-panel")).Width(panelW).MaxHeight(520).Radius(13).Background(p.Drawer).
-					Border(1, p.BorderStrong).Shadow(0, 14, 38, 0, p.ShadowDrawer).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(modalMotion)
+	if !m.Open {
+		return
+	}
+	panelW := a.sshModalWidth(440, 480)
+	ui.Overlay(func() {
+		back := ui.Box().Key("sshmv-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(36), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			m.Open = false
+		}))
+		ui.Column().Key("sshmv-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+			title := i18n.T("t_ssh_move_modal_title")
+
+			panel := ui.Column().Key("sshmv-panel").Selectable().Style(s.Width(panelW), s.MaxHeight(520), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
+				Modal().Role(ui.RoleDialog).Label(title)
 				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconFolder).Size(15, 15).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-						if uikit.RenderIconButton(c, p, "sshmv-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false) {
+					ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+						ui.Icon(uikit.IconFolder).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Accent), s.NoShrink(true))
+						ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+						uikit.RenderIconButton(p, "sshmv-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
 							m.Open = false
-						}
+						})
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Column(c).Padding(12, 16).Gap(8).Grow(1).MinHeight(0).Children(func() {
+
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Column().Style(s.Padding(12, 16), s.Gap(8), s.Grow(1), s.MinHeight(0)).Children(func() {
 						if m.SourceLabel != "" {
-							ui.Text(c, i18n.Tf("t_ssh_move_modal_source", i18n.Args{"label": m.SourceLabel})).
-								FontSize(p.FS(11.5)).TextColor(p.TextSecondary).SingleLine()
+							ui.Text(i18n.Tf("t_ssh_move_modal_source", i18n.Args{"label": m.SourceLabel})).
+								Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary), s.SingleLine(true))
 						}
-						uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_move_modal_target_label"), "")
-						ui.Scroll(c).Grow(1).MinHeight(0).MaxHeight(300).Children(func() {
-							ui.Column(c).FillWidth().Gap(4).Children(func() {
+						uikit.RenderFieldLabel(p, i18n.T("t_ssh_move_modal_target_label"), "")
+						ui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.MaxHeight(300)).Children(func() {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 								renderTargetRow := func(id, label, colorName string) {
-									active := m.TargetFolder == id
-									row := ui.ButtonBase(c.Key("mv-dst-"+id)).FillWidth().Height(30).Padding(0, 10).Radius(7).
-										Justify(ui.Start).AlignItems(ui.Center).Gap(7).Cursor(ui.CursorPointer).Label(label)
-									if active {
-										row.Background(p.AccentSoft).Border(1, p.AccentBorder)
-									} else if row.Hovered() {
-										row.Background(p.CardHover).Border(1, p.Border)
-									} else {
-										row.Background(p.Card).Border(1, p.Border)
+									hovered := ui.NewSignal(false)
+									isActive := func() bool {
+										a.modalRev.Track()
+										return m.TargetFolder == id
 									}
-									fg := p.TextSecondary
-									if active {
-										fg = p.Accent
-									}
+									row := ui.ButtonBase().Key("mv-dst-"+id).Style(
+										s.Width(s.Fill), s.Height(30), s.Padding(0, 10), s.Radius(7), s.Justify(s.Start), s.Align(s.Center), s.Gap(7), s.Cursor(s.CursorPointer),
+										s.BorderWidth(1),
+										s.Background(func() s.Color {
+											if isActive() {
+												return p.AccentSoft
+											}
+											if hovered.Get() {
+												return p.CardHover
+											}
+											return p.Card
+										}),
+										s.BorderColor(func() s.Color {
+											if isActive() {
+												return p.AccentBorder
+											}
+											return p.Border
+										}),
+									).Label(label)
+									row.OnHover(func(in bool) { hovered.Set(in) })
 									row.Children(func() {
-										ui.Icon(c, uikit.IconFolder).Size(13, 13).TextColor(folderAccentColor(p, colorName)).Shrink(0)
-										ui.Text(c, label).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(fg).Grow(1).SingleLine()
-										if active {
-											ui.Icon(c, uikit.IconCheck).Size(12, 12).TextColor(p.Accent).Shrink(0)
-										}
+										ui.Icon(uikit.IconFolder).Style(uikit.SizeAttr(13, 13), s.TextColor(folderAccentColor(p, colorName)), s.NoShrink(true))
+										ui.Text(label).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(func() s.Color {
+											if isActive() {
+												return p.Accent
+											}
+											return p.TextSecondary
+										}), s.Grow(1), s.SingleLine(true))
+										ui.Show(isActive, func() {
+											ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(12, 12), s.TextColor(p.Accent), s.NoShrink(true))
+										})
 									})
-									if row.Clicked() {
+									row.OnClick(uikit.Action(func() {
 										m.TargetFolder = id
-									}
+										a.bumpModal()
+									}))
 								}
 								renderTargetRow("", i18n.T("t_ssh_modal_folder_parent_root"), "")
 								for _, f := range a.orderedSSHFoldersForSelect(m.ExcludeSet) {
@@ -2776,83 +4652,102 @@ func (a *Module) renderSSHMoveTargetModal(c *ui.Context, p uikit.Palette) {
 							})
 						})
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "sshmv-cancel", nil, i18n.T("t_ssh_action_cancel"), false) {
+
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Row().Style(s.Padding(10, 16), s.Gap(8)).Children(func() {
+						ui.Spacer()
+						uikit.RenderPillButton(p, "sshmv-cancel", nil, i18n.T("t_ssh_action_cancel"), false, func() {
 							m.Open = false
-						}
-						if uikit.RenderPrimaryAction(c, p, "sshmv-ok", uikit.IconCheck, i18n.T("t_ssh_move_modal_submit")) {
+							a.bumpModal()
+						})
+						uikit.RenderPrimaryAction(p, "sshmv-ok", uikit.IconCheck, i18n.T("t_ssh_move_modal_submit"), func() {
 							a.commitMoveTargetModal()
-						}
+							a.bumpTree()
+							a.bumpModal()
+						})
 					})
 				})
 			})
-		})
 	})
 }
 
 // --- 4. 右侧终端画布拖拽定向分屏覆盖层 renderSSHCanvasDropOverlay ---
 
-func (a *Module) renderSSHCanvasDropOverlay(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHCanvasDropOverlay(p uikit.Palette) {
 	ws := a.sshWS
-	if ws == nil || !ws.isDraggingTree {
+	if ws == nil {
 		return
 	}
-	if ws.leftCollapsed {
-		ws.isDraggingTree = false
-		return
-	}
+	dragSig := sshTreeDragSig(ws)
+	ui.Show(func() bool {
+		a.treeRev.Track()
+		return (dragSig.Get() || ws.isDraggingTree) && !ws.leftCollapsed
+	}, func() {
+		ui.Box().Key("ssh-canvas-drop-overlay").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.ZIndex(25)).PassThrough(true).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(6), s.Gap(6)).PassThrough(true).Children(func() {
+				// 上边缘落点条
+				a.renderSSHCanvasDropZone(p, "top", i18n.T("t_ssh_canvas_drop_top"), 0, 22)
 
-	ui.Box(c.Key("ssh-canvas-drop-overlay")).Absolute().Left(0).Top(0).Right(0).Bottom(0).ZIndex(25).PassThrough().Children(func() {
-		ui.Column(c).Fill().Padding(6).Gap(6).PassThrough().Children(func() {
-			// 上边缘落点条
-			a.renderSSHCanvasDropZone(c, p, "top", i18n.T("t_ssh_canvas_drop_top"), 0, 22)
+				// 中段：左边缘 + 中央新标签 + 右边缘
+				ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Gap(6)).PassThrough(true).Children(func() {
+					a.renderSSHCanvasDropZone(p, "left", i18n.T("t_ssh_canvas_drop_left"), 22, 0)
+					a.renderSSHCanvasDropZone(p, "center", i18n.T("t_ssh_canvas_drop_tab"), 0, 0)
+					a.renderSSHCanvasDropZone(p, "right", i18n.T("t_ssh_canvas_drop_right"), 22, 0)
+				})
 
-			// 中段：左边缘 + 中央新标签 + 右边缘
-			ui.Row(c).Grow(1).MinHeight(0).FillWidth().Gap(6).PassThrough().Children(func() {
-				a.renderSSHCanvasDropZone(c, p, "left", i18n.T("t_ssh_canvas_drop_left"), 22, 0)
-				a.renderSSHCanvasDropZone(c, p, "center", i18n.T("t_ssh_canvas_drop_tab"), 0, 0)
-				a.renderSSHCanvasDropZone(c, p, "right", i18n.T("t_ssh_canvas_drop_right"), 22, 0)
+				// 下边缘落点条
+				a.renderSSHCanvasDropZone(p, "bottom", i18n.T("t_ssh_canvas_drop_bottom"), 0, 22)
 			})
-
-			// 下边缘落点条
-			a.renderSSHCanvasDropZone(c, p, "bottom", i18n.T("t_ssh_canvas_drop_bottom"), 0, 22)
 		})
 	})
-
-	// 若左侧会话树本帧已结束拖拽（释放帧），在本层完成 Drop 检测后立即卸载覆盖层
-	if !isSSHTreeDraggingThisFrame(ws) {
-		ws.isDraggingTree = false
-	}
 }
 
-func (a *Module) renderSSHCanvasDropZone(c *ui.Context, p uikit.Palette, zone, label string, widthPct, heightPct float32) {
-	box := ui.Box(c.Key("ssh-cdrop-" + zone)).Radius(10).Center()
+func (a *Module) renderSSHCanvasDropZone(p uikit.Palette, zone, label string, widthPct, heightPct float32) {
+	overSig := ui.NewSignal(false)
+	attrs := []s.Attr{
+		s.Radius(10), s.Align(s.Center), s.Justify(s.Center),
+		s.BorderWidth(2),
+		s.Background(func() s.Color {
+			if overSig.Get() {
+				return p.Accent.Alpha(0.24)
+			}
+			return p.Accent.Alpha(0.05)
+		}),
+		s.BorderColor(func() s.Color {
+			if overSig.Get() {
+				return p.Accent
+			}
+			return p.AccentBorder.Alpha(0.45)
+		}),
+	}
 	if widthPct > 0 {
-		box.WidthPercent(widthPct).FillHeight()
+		attrs = append(attrs, s.Width(s.Percent(widthPct)), s.Height(s.Fill))
 	} else if heightPct > 0 {
-		box.FillWidth().HeightPercent(heightPct)
+		attrs = append(attrs, s.Width(s.Fill), s.Height(s.Percent(heightPct)))
 	} else {
-		box.Grow(1).FillHeight()
+		attrs = append(attrs, s.Grow(1), s.Height(s.Fill))
 	}
-
-	src, over := ui.DragOver[sshTreeDragPayload](box)
-	if over && src.Kind == "host" && src.ID != "" {
-		box.Background(p.Accent.Alpha(0.24)).Border(2, p.Accent).Children(func() {
-			ui.Box(c).Padding(6, 12).Radius(8).Background(p.Drawer).Border(1, p.AccentBorder).Children(func() {
-				ui.Text(c, label).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Accent).SingleLine()
+	box := ui.Box().Key("ssh-cdrop-"+zone).Style(attrs...)
+	box.OnDragOver(func(src sshTreeDragPayload, over bool) {
+		overSig.Set(over && src.Kind == "host" && src.ID != "")
+	})
+	box.OnDrop(func(dsrc sshTreeDragPayload, _ ui.Point) {
+		overSig.Set(false)
+		if dsrc.Kind == "host" && dsrc.ID != "" {
+			uikit.Action(func() {
+				a.connectSSHHostAtCanvasZone(dsrc.ID, zone)
+			})()
+		}
+	})
+	box.Children(func() {
+		ui.Show(overSig.Get, func() {
+			ui.Box().Style(s.Padding(6, 12), s.Radius(8), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.AccentBorder)).Children(func() {
+				ui.Text(label).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Accent), s.SingleLine(true))
 			})
+		}, func() {
+			ui.Text(label).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Accent.Alpha(0.8)), s.SingleLine(true))
 		})
-	} else {
-		box.Background(p.Accent.Alpha(0.05)).Border(1, p.AccentBorder.Alpha(0.45)).Children(func() {
-			ui.Text(c, label).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.Accent.Alpha(0.8)).SingleLine()
-		})
-	}
-
-	if dsrc, dropped := ui.Drop[sshTreeDragPayload](box); dropped && dsrc.Kind == "host" && dsrc.ID != "" {
-		a.connectSSHHostAtCanvasZone(dsrc.ID, zone)
-	}
+	})
 }
 
 func (a *Module) connectSSHHostAtCanvasZone(hostID, zone string) {

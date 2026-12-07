@@ -8,133 +8,291 @@ import (
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/secguard"
 	syncmgr "agent_deck/internal/modules/mcp_sync"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func (ctrl *Controller) renderMCPModule(c *ui.Context, p uikit.Palette) {
-	ui.Column(c).Grow(1).MinHeight(0).Children(func() {
+func (ctrl *Controller) renderMCPModule(p uikit.Palette) {
+	mcpTabSig := uikit.BindInt(&ctrl.mcpTab, func(v int) {
+		if v == 1 {
+			ctrl.ensureSecurityConfigLoaded(false)
+		}
+		ctrl.mcpRev.Bump()
+		ctrl.secRev.Bump()
+	})
+	ui.Watch(func() uint64 {
+		ctrl.mcpRev.Track()
+		return ctrl.mcpRev.Peek() ^ uikit.UIRev().Peek()
+	}, func(_, _ uint64) {
+		if mcpTabSig.Peek() != ctrl.mcpTab {
+			mcpTabSig.Set(ctrl.mcpTab)
+		}
+	})
+
+	ui.Column().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
 		// Sub-tab switcher: MCP Servers | Hooks & Permissions Security
-		ui.Row(c).Padding(10, 16, 8, 16).Gap(10).AlignItems(ui.Center).Wrap().
-			Background(p.TopBar).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Shrink(0).Children(func() {
-			ui.Segmented(c.Key("mcp-subtab"), &ctrl.mcpTab,
+		ui.Row().Style(s.Padding(10, 16, 8, 16), s.Gap(10), s.Align(s.Center), s.Wrap(true), s.Background(p.TopBar), s.BorderColor(p.Divider), s.NoShrink(true), s.BorderWidth(0, 0, 1, 0)).Children(func() {
+			ui.Segmented(mcpTabSig,
 				i18n.T("t_mcp_header_title"),
 				i18n.T("t_rules_tab_security"),
-			)
-			ui.Spacer(c)
-			if ctrl.mcpTab == 1 {
-				if uikit.RenderPillButton(c, p, "mcp-sec-refresh", uikit.IconRefresh, i18n.T("t_rules_btn_rescan"), false) {
+			).Key("mcp-subtab")
+
+			ui.Spacer()
+			ui.Show(func() bool {
+				ctrl.mcpRev.Track()
+				return ctrl.mcpTab == 1
+			}, func() {
+				uikit.RenderPillButton(p, "mcp-sec-refresh", uikit.IconRefresh, i18n.T("t_rules_btn_rescan"), false, func() {
 					ctrl.ensureSecurityConfigLoaded(true)
-				}
-			}
+					ctrl.secRev.Bump()
+				})
+			})
 		})
 
-		if ctrl.mcpTab == 1 {
-			ctrl.renderHooksSecurityTab(c, p)
-			return
-		}
-		ctrl.renderMCPServersTab(c, p)
+		ui.DynamicOn(func() struct {
+			tab    int
+			locale string
+		} {
+			ctrl.mcpRev.Track()
+			return struct {
+				tab    int
+				locale string
+			}{ctrl.mcpTab, i18n.Active()}
+		}, func(tk struct {
+			tab    int
+			locale string
+		}) {
+			if tk.tab == 1 {
+				ctrl.renderHooksSecurityTab(p)
+				return
+			}
+			ctrl.renderMCPServersTab(p)
+		})
 	})
 }
 
-func (ctrl *Controller) renderMCPServersTab(c *ui.Context, p uikit.Palette) {
+type mcpCardsKey struct {
+	rev       uint64
+	count     int
+	disabled  int
+	enabledAg int
+	auditRes  int
+	auditBusy int
+	expanded  int
+	targetEnv string
+	query     string
+	locale    string
+}
+
+func (ctrl *Controller) computeMCPCardsKey() mcpCardsKey {
+	ctrl.mcpRev.Track()
+	uikit.TrackQuery()
 	q := ""
 	if ctrl.host != nil && ctrl.host.ActiveModule() == host.ModuleMCP {
 		q = strings.ToLower(strings.TrimSpace(ctrl.host.Query()))
 	}
 	st := ctrl.ensureMCPSecUI()
+	disabled := 0
+	enabledAg := 0
+	for _, srv := range ctrl.mcpServers {
+		if srv.Disabled {
+			disabled++
+		}
+		for _, on := range srv.EnabledAgents {
+			if on {
+				enabledAg++
+			}
+		}
+	}
+	auditBusy := 0
+	for _, b := range st.AuditBusy {
+		if b {
+			auditBusy++
+		}
+	}
+	expanded := 0
+	for _, ex := range st.ExpandedAgents {
+		if ex {
+			expanded++
+		}
+	}
+	return mcpCardsKey{
+		rev:       ctrl.mcpRev.Peek(),
+		count:     len(ctrl.mcpServers),
+		disabled:  disabled,
+		enabledAg: enabledAg,
+		auditRes:  len(st.AuditResults),
+		auditBusy: auditBusy,
+		expanded:  expanded,
+		targetEnv: ctrl.mcpSelectedTargetEnv().ID,
+		query:     q,
+		locale:    i18n.Active(),
+	}
+}
+
+func (ctrl *Controller) renderMCPServersTab(p uikit.Palette) {
+	st := ctrl.ensureMCPSecUI()
 	supportedAgents := syncmgr.SupportedMCPAgents()
-	targetEnv := ctrl.mcpSelectedTargetEnv()
-	selectableEnvs := ctrl.localSelectableEnvs()
 
-	ui.Column(c).Grow(1).MinHeight(0).Padding(12, 16).Gap(10).Children(func() {
-		ui.Row(c).Selectable().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-			ui.Column(c).Grow(1).MinWidth(200).Gap(2).Children(func() {
-				ui.Text(c, i18n.T("t_mcp_header_title")).FontSize(p.FS(15)).FontWeight(p.FW(700)).TextColor(p.Text)
-				ui.Text(c, i18n.T("t_mcp_header_subtitle")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
+	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Padding(12, 16), s.Gap(10)).Children(func() {
+		ui.Row().Selectable().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(200), s.Gap(2)).Children(func() {
+				ui.Text(i18n.T("t_mcp_header_title")).Style(s.FontSize(p.FS(15)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+				ui.Text(i18n.T("t_mcp_header_subtitle")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 			})
-			if uikit.RenderPillButton(c, p, "mcp-paste-json", uikit.IconCode, i18n.T("t_mcp_btn_paste_json"), false) {
+			uikit.RenderPillButton(p, "mcp-paste-json", uikit.IconCode, i18n.T("t_mcp_btn_paste_json"), false, func() {
 				ctrl.OpenPasteMCPModal()
-			}
-			if uikit.RenderPillButton(c, p, "mcp-templates", uikit.IconSparkle, i18n.T("t_mcp_btn_templates"), false) {
+			})
+
+			uikit.RenderPillButton(p, "mcp-templates", uikit.IconSparkle, i18n.T("t_mcp_btn_templates"), false, func() {
 				ctrl.OpenTemplateMCPModal()
-			}
-			auditLbl := i18n.T("t_mcp_btn_audit_all")
-			if st.AuditAllBusy {
-				auditLbl = i18n.T("t_mcp_btn_auditing")
-			}
-			if uikit.RenderPillButton(c, p, "mcp-audit-all", uikit.IconBolt, auditLbl, st.AuditAllBusy) && !st.AuditAllBusy {
-				ctrl.auditAllMCPAsync()
-			}
-			if uikit.RenderPillButton(c, p, "mcp-import", uikit.IconUpload, i18n.T("t_mcp_btn_import"), false) {
-				ctrl.importMCPAsync()
-			}
-			if uikit.RenderPillButton(c, p, "mcp-sync-all", uikit.IconRefresh, i18n.T("t_mcp_btn_sync_all"), false) {
-				ctrl.syncAllMCPAsync()
-			}
-			if uikit.RenderPillButton(c, p, "mcp-sec-quick", uikit.IconShield, i18n.T("t_rules_tab_security"), false) {
-				ctrl.OpenHooksSecurityModal()
-			}
-			if uikit.RenderPrimaryAction(c, p, "mcp-add", uikit.IconPlus, i18n.T("t_mcp_btn_add")) {
-				ctrl.OpenAddMCPModal()
-			}
-		})
+			})
 
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Padding(6, 10).Radius(9).
-			Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-			ui.Text(c, i18n.T("t_mcp_target_env_label")).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.TextSecondary).Shrink(0)
-			for _, env := range selectableEnvs {
-				envCopy := env
-				active := envCopy.ID == targetEnv.ID
-				if ctrl.renderSystemFilterChip(c, p, "mcp-env-"+envCopy.ID, envCopy.ID, shortEnvChipLabel(envCopy), active) {
-					st.MCPTargetEnvID = envCopy.ID
+			ui.DynamicOn(func() struct {
+				busy   bool
+				locale string
+			} {
+				ctrl.mcpRev.Track()
+				return struct {
+					busy   bool
+					locale string
+				}{st.AuditAllBusy, i18n.Active()}
+			}, func(ak struct {
+				busy   bool
+				locale string
+			}) {
+				auditLbl := i18n.T("t_mcp_btn_audit_all")
+				if ak.busy {
+					auditLbl = i18n.T("t_mcp_btn_auditing")
 				}
-			}
-			ui.Spacer(c)
-			ui.Text(c, i18n.Tf("t_mcp_supported_count", i18n.Args{"count": len(supportedAgents)})).
-				FontSize(p.FS(11)).FontFeatures("tnum").TextColor(p.TextMuted).Shrink(0)
-		})
-
-		if len(ctrl.mcpServers) == 0 {
-			ui.Column(c).Selectable().Grow(1).Center().Gap(10).Children(func() {
-				if ctrl.scanning {
-					ui.Icon(c, uikit.IconRefresh).Size(28, 28).TextColor(p.Accent)
-					ui.Text(c, i18n.T("t_mcp_empty_scanning")).FontSize(p.FS(13.5)).FontWeight(p.FW(600)).TextColor(p.Text)
-					return
-				}
-				ui.Icon(c, uikit.IconMCP).Size(28, 28).TextColor(p.TextMuted)
-				ui.Text(c, i18n.T("t_mcp_empty_title")).FontSize(p.FS(13.5)).FontWeight(p.FW(600)).TextColor(p.Text)
-				ui.Text(c, i18n.T("t_mcp_empty_hint")).FontSize(p.FS(12)).TextColor(p.TextMuted)
-				ui.Row(c).Gap(8).Wrap().Center().Children(func() {
-					if uikit.RenderPillButton(c, p, "mcp-empty-paste", uikit.IconCode, i18n.T("t_mcp_btn_paste_json"), false) {
-						ctrl.OpenPasteMCPModal()
-					}
-					if uikit.RenderPrimaryAction(c, p, "mcp-empty-tpl", uikit.IconSparkle, i18n.T("t_mcp_btn_templates")) {
-						ctrl.OpenTemplateMCPModal()
+				uikit.RenderPillButton(p, "mcp-audit-all", uikit.IconBolt, auditLbl, ak.busy, func() {
+					if !st.AuditAllBusy {
+						ctrl.auditAllMCPAsync()
+						ctrl.mcpRev.Bump()
 					}
 				})
 			})
-			return
-		}
 
-		ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-			ui.Column(c).Gap(10).Padding(0, 2, 12, 0).Children(func() {
-				for idx := range ctrl.mcpServers {
-					srv := ctrl.mcpServers[idx]
-					if q != "" {
-						hay := strings.ToLower(srv.Name + " " + srv.Command + " " + srv.URL + " " + strings.Join(srv.Args, " "))
-						if !strings.Contains(hay, q) {
-							continue
-						}
-					}
-					ctrl.renderMCPServerCard(c, p, idx, supportedAgents, targetEnv)
+			uikit.RenderPillButton(p, "mcp-import", uikit.IconUpload, i18n.T("t_mcp_btn_import"), false, func() {
+				ctrl.importMCPAsync()
+				uikit.MarkScopedUpdate()
+			})
+
+			uikit.RenderPillButton(p, "mcp-sync-all", uikit.IconRefresh, i18n.T("t_mcp_btn_sync_all"), false, func() {
+				ctrl.guardedSyncAllMCP()
+				uikit.MarkScopedUpdate()
+			})
+
+			uikit.RenderPillButton(p, "mcp-sec-quick", uikit.IconShield, i18n.T("t_rules_tab_security"), false, func() {
+				ctrl.OpenHooksSecurityModal()
+			})
+
+			uikit.RenderPrimaryAction(p, "mcp-add", uikit.IconPlus, i18n.T("t_mcp_btn_add"), func() {
+				ctrl.OpenAddMCPModal()
+			})
+		})
+
+		ui.DynamicOn(func() struct {
+			targetEnv string
+			envCount  int
+			locale    string
+		} {
+			ctrl.mcpRev.Track()
+			return struct {
+				targetEnv string
+				envCount  int
+				locale    string
+			}{ctrl.mcpSelectedTargetEnv().ID, len(ctrl.localSelectableEnvs()), i18n.Active()}
+		}, func(_ struct {
+			targetEnv string
+			envCount  int
+			locale    string
+		}) {
+			targetEnv := ctrl.mcpSelectedTargetEnv()
+			selectableEnvs := ctrl.localSelectableEnvs()
+			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true), s.Padding(6, 10), s.Radius(9), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+				ui.Text(i18n.T("t_mcp_target_env_label")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.NoShrink(true))
+				for _, env := range selectableEnvs {
+					envCopy := env
+					active := envCopy.ID == targetEnv.ID
+					ctrl.renderSystemFilterChip(p, "mcp-env-"+envCopy.ID, envCopy.ID, shortEnvChipLabel(envCopy), active, func() {
+						st.MCPTargetEnvID = envCopy.ID
+						ctrl.mcpRev.Bump()
+					})
 				}
+				ui.Spacer()
+				ui.Text(i18n.Tf("t_mcp_supported_count", i18n.Args{"count": len(supportedAgents)})).
+					Style(s.FontSize(p.FS(11)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.NoShrink(true))
+			})
+		})
+
+		ui.Show(func() bool {
+			ctrl.mcpRev.Track()
+			return len(ctrl.mcpServers) == 0
+		}, func() {
+			ui.DynamicOn(func() struct {
+				scanning bool
+				locale   string
+			} {
+				ctrl.mcpRev.Track()
+				return struct {
+					scanning bool
+					locale   string
+				}{ctrl.scanning, i18n.Active()}
+			}, func(ek struct {
+				scanning bool
+				locale   string
+			}) {
+				ui.Column().Selectable().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).Children(func() {
+					if ek.scanning {
+						ui.Icon(uikit.IconRefresh).Style(uikit.SizeAttr(28, 28), s.TextColor(p.Accent))
+						ui.Text(i18n.T("t_mcp_empty_scanning")).Style(s.FontSize(p.FS(13.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+						return
+					}
+					ui.Icon(uikit.IconMCP).Style(uikit.SizeAttr(28, 28), s.TextColor(p.TextMuted))
+					ui.Text(i18n.T("t_mcp_empty_title")).Style(s.FontSize(p.FS(13.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+					ui.Text(i18n.T("t_mcp_empty_hint")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextMuted))
+					ui.Row().Style(s.Gap(8), s.Wrap(true), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+						uikit.RenderPillButton(p, "mcp-empty-paste", uikit.IconCode, i18n.T("t_mcp_btn_paste_json"), false, func() {
+							ctrl.OpenPasteMCPModal()
+						})
+						uikit.RenderPrimaryAction(p, "mcp-empty-tpl", uikit.IconSparkle, i18n.T("t_mcp_btn_templates"), func() {
+							ctrl.OpenTemplateMCPModal()
+						})
+					})
+				})
+			})
+		})
+
+		// 服务器列表 ScrollView 固定挂载在 DynamicOn 外部，点击开关/目标芯片/展开不滚回顶部
+		ui.Show(func() bool {
+			ctrl.mcpRev.Track()
+			return len(ctrl.mcpServers) > 0
+		}, func() {
+			ui.ScrollView().Key("mcp-servers-scroll").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+				ui.DynamicOn(ctrl.computeMCPCardsKey, func(k mcpCardsKey) {
+					targetEnv := ctrl.mcpSelectedTargetEnv()
+					ui.Column().Style(s.Gap(10), s.Padding(0, 2, 12, 0)).Children(func() {
+						for idx := range ctrl.mcpServers {
+							srv := ctrl.mcpServers[idx]
+							if k.query != "" {
+								hay := strings.ToLower(srv.Name + " " + srv.Command + " " + srv.URL + " " + strings.Join(srv.Args, " "))
+								if !strings.Contains(hay, k.query) {
+									continue
+								}
+							}
+							ctrl.renderMCPServerCard(p, idx, supportedAgents, targetEnv)
+						}
+					})
+				})
 			})
 		})
 	})
 }
 
-func (ctrl *Controller) renderMCPServerCard(c *ui.Context, p uikit.Palette, idx int, supportedAgents []string, targetEnv envscan.Environment) {
+func (ctrl *Controller) renderMCPServerCard(p uikit.Palette, idx int, supportedAgents []string, targetEnv envscan.Environment) {
 	if idx < 0 || idx >= len(ctrl.mcpServers) {
 		return
 	}
@@ -147,75 +305,108 @@ func (ctrl *Controller) renderMCPServerCard(c *ui.Context, p uikit.Palette, idx 
 	auditRes, hasAudit := st.AuditResults[srvKey]
 	auditing := st.AuditBusy[srvKey]
 
-	mcpCard := ui.Column(c.Key("mcp-card-"+srvKey)).Selectable().FillWidth().Padding(12, 14).Gap(9)
-	uikit.StyleCard(mcpCard, p, false, mcpCard.Hovered()).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(7).Wrap().Children(func() {
-			ui.Text(c, srv.Name).FontSize(p.FS(13.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-			uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, strings.ToUpper(firstNonEmpty(srv.Transport, "stdio")))
+	mcpCard := ui.Column().Key("mcp-card-"+srvKey).Selectable().Style(s.Width(s.Fill), s.Padding(12, 14), s.Gap(9))
+	uikit.StyleCard(mcpCard, p, false, false).Style(s.Hover(s.Background(p.CardHover), s.BorderColor(p.BorderStrong))).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(7), s.Wrap(true)).Children(func() {
+
+			ui.Text(srv.Name).Style(s.FontSize(p.FS(13.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+			uikit.RenderBadge(p, p.AccentSoft, p.Accent, strings.ToUpper(firstNonEmpty(srv.Transport, "stdio")))
 			if srv.Disabled {
-				uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.T("t_mcp_badge_disabled"))
+				uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_mcp_badge_disabled"))
 			}
 			if len(srv.Env) > 0 {
-				uikit.RenderBadge(c, p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_mcp_card_env_count", i18n.Args{"count": len(srv.Env)}))
+				uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_mcp_card_env_count", i18n.Args{"count": len(srv.Env)}))
 			}
 			if len(srv.Headers) > 0 {
-				uikit.RenderBadge(c, p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_mcp_card_hdr_count", i18n.Args{"count": len(srv.Headers)}))
+				uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_mcp_card_hdr_count", i18n.Args{"count": len(srv.Headers)}))
+			}
+			if (srv.Transport == "" || srv.Transport == "stdio") && secguard.IsUnpinnedPackageCommand(srv.Command, srv.Args) {
+				uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_mcp_sec_badge_unpinned"))
 			}
 
 			if auditing {
-				uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.T("t_mcp_btn_auditing"))
+				uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.T("t_mcp_btn_auditing"))
 			} else if hasAudit {
 				if auditRes.Reachable {
-					uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.Tf("t_mcp_audit_badge_ok", i18n.Args{"ms": auditRes.LatencyMs}))
+					uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_mcp_audit_badge_ok", i18n.Args{"ms": auditRes.LatencyMs}))
 					if auditRes.ToolCount > 0 || auditRes.EstimatedContextTokens > 0 {
 						if auditRes.HighContextWarning {
-							uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.Tf("t_mcp_audit_badge_high_ctx", i18n.Args{
+							uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.Tf("t_mcp_audit_badge_high_ctx", i18n.Args{
 								"tools":  auditRes.ToolCount,
 								"tokens": auditRes.EstimatedContextTokens,
 							}))
 						} else {
-							uikit.RenderBadge(c, p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_mcp_audit_badge_tools", i18n.Args{
+							uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_mcp_audit_badge_tools", i18n.Args{
 								"tools":  auditRes.ToolCount,
 								"tokens": auditRes.EstimatedContextTokens,
 							}))
 						}
 					}
 				} else {
-					uikit.RenderBadge(c, p, p.DangerSoft, p.Danger, i18n.T("t_mcp_audit_badge_fail"))
+					uikit.RenderBadge(p, p.DangerSoft, p.Danger, i18n.T("t_mcp_audit_badge_fail"))
+				}
+				if auditRes.RugPullDetected {
+					uikit.RenderBadge(p, p.DangerSoft, p.Danger, i18n.T("t_mcp_sec_badge_rug_pull"))
+				} else if syncmgr.HasHighMCPAuditSecurityRisks(auditRes) {
+					uikit.RenderBadge(p, p.DangerSoft, p.Danger, i18n.Tf("t_mcp_sec_badge_poisoning", i18n.Args{"count": len(auditRes.SecurityFindings)}))
 				}
 			}
 
-			ui.Spacer(c)
+			ui.Spacer()
 			enabled := !srv.Disabled
-			if ui.Switch(c.Key("mcp-sw-"+srvKey), &enabled).Label(i18n.Tf("t_mcp_switch_enable_a11y", i18n.Args{"name": srv.Name})).Changed() {
-				srv.Disabled = !enabled
-				ctrl.saveMCPServersToConfig()
-				ctrl.syncMCPServerAcrossEnabledAsync(*srv, enabled, false)
-			}
-			if uikit.RenderPillButton(c, p, "mcp-aud-"+srvKey, uikit.IconBolt, i18n.T("t_mcp_btn_audit_single"), auditing) && !auditing {
-				ctrl.auditSingleMCPAsync(*srv)
-			}
-			if uikit.RenderPillButton(c, p, "mcp-ed-"+srvKey, uikit.IconEdit, i18n.T("t_mcp_btn_edit"), false) {
+			srvIdx := idx
+			swSig := uikit.BindBool(&enabled)
+			ui.Switch(swSig, "").Key("mcp-sw-" + srvKey).Label(i18n.Tf("t_mcp_switch_enable_a11y", i18n.Args{"name": srv.Name})).OnChange(uikit.Action(func() {
+				ctrl.guardedToggleMCPEnabled(srvIdx, swSig.Peek())
+			}))
+			uikit.RenderPillButton(p, "mcp-aud-"+srvKey, uikit.IconBolt, i18n.T("t_mcp_btn_audit_single"), auditing, func() {
+				if !auditing {
+					ctrl.auditSingleMCPAsync(*srv)
+				}
+			})
+
+			uikit.RenderPillButton(p, "mcp-ed-"+srvKey, uikit.IconEdit, i18n.T("t_mcp_btn_edit"), false, func() {
 				ctrl.openMCPEditor(idx)
-			}
-			if uikit.RenderPillButton(c, p, "mcp-del-"+srvKey, uikit.IconTrash, i18n.T("t_mcp_btn_delete"), false) {
+			})
+
+			uikit.RenderPillButton(p, "mcp-del-"+srvKey, uikit.IconTrash, i18n.T("t_mcp_btn_delete"), false, func() {
 				ctrl.confirmDeleteMCPServer(idx)
-			}
+			})
+
 		})
 
 		targetSummary := srv.URL
 		if srv.Transport == "" || srv.Transport == "stdio" {
 			targetSummary = strings.TrimSpace(srv.Command + " " + strings.Join(srv.Args, " "))
 		}
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-			ui.Text(c, targetSummary).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextSecondary).Direction(ui.LeftToRight).Grow(1).SingleLine()
-			uikit.RenderCopyIconButton(c, p, "mcp-cmd-"+srvKey, i18n.T("t_mcp_copy_target_label"), targetSummary, ctrl.copyToClipboard)
+		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+
+			ui.Text(targetSummary).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+			uikit.RenderCopyIconButton(p, "mcp-cmd-"+srvKey, i18n.T("t_mcp_copy_target_label"), targetSummary, ctrl.copyToClipboard)
 		})
 
+		if hasAudit && syncmgr.HasHighMCPAuditSecurityRisks(auditRes) {
+
+			ui.Row().Style(s.Width(s.Fill), s.Padding(7, 10), s.Radius(7), s.Gap(8), s.Align(s.Center), s.Wrap(true), s.Background(p.DangerSoft), s.BorderWidth(1), s.BorderColor(p.Danger)).Children(func() {
+
+				ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(13.5, 13.5), s.TextColor(p.Danger), s.NoShrink(true))
+
+				ui.Text(uikit.TruncateText(formatMCPAuditRiskSummary(auditRes), 200)).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger), s.Grow(1))
+				if auditRes.RugPullDetected {
+					uikit.RenderPillButton(p, "mcp-accept-fp-"+srvKey, uikit.IconCheck, i18n.T("t_mcp_sec_btn_accept_fp"), false, func() {
+						ctrl.acceptMCPFingerprint(srvKey)
+					})
+
+				}
+			})
+		}
+
 		if hasAudit && !auditRes.Reachable && auditRes.Error != "" {
-			ui.Text(c, uikit.TruncateText(auditRes.Error, 180)).FontSize(p.FS(11)).TextColor(p.Danger)
+
+			ui.Text(uikit.TruncateText(auditRes.Error, 180)).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger))
 		} else if hasAudit && auditRes.HighContextWarning {
-			ui.Text(c, i18n.Tf("t_mcp_audit_high_ctx_hint", i18n.Args{"tokens": auditRes.EstimatedContextTokens})).FontSize(p.FS(11)).TextColor(p.Warning)
+
+			ui.Text(i18n.Tf("t_mcp_audit_high_ctx_hint", i18n.Args{"tokens": auditRes.EstimatedContextTokens})).Style(s.FontSize(p.FS(11)), s.TextColor(p.Warning))
 		}
 
 		expanded := st.ExpandedAgents[srvKey]
@@ -229,26 +420,26 @@ func (ctrl *Controller) renderMCPServerCard(c *ui.Context, p uikit.Palette, idx 
 			}
 		}
 
-		ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-			ui.Text(c, i18n.Tf("t_mcp_card_sync_targets_env", i18n.Args{"env": shortEnvChipLabel(targetEnv)})).FontSize(p.FS(11)).TextColor(p.TextMuted)
+		ui.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+
+			ui.Text(i18n.Tf("t_mcp_card_sync_targets_env", i18n.Args{"env": shortEnvChipLabel(targetEnv)})).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted))
 			for _, agID := range visibleAgents {
 				checked := srv.EnabledAgents[agID]
-				if uikit.RenderAgentChip(c, p, fmt.Sprintf("mcpt-%s-%s", srvKey, agID), agID, shortAgentName(agID), checked) {
-					next := !checked
-					srv.EnabledAgents[agID] = next
-					ctrl.saveMCPServersToConfig()
-					effectiveEnable := next && !srv.Disabled
-					ctrl.syncSingleMCPAsync(*srv, agID, effectiveEnable)
-				}
+				uikit.RenderAgentChip(p, fmt.Sprintf("mcpt-%s-%s", srvKey, agID), agID, shortAgentName(agID), checked, func() {
+					ctrl.guardedSyncSingleMCP(idx, agID, !checked)
+				})
+
 			}
 			if !expanded && hiddenCount > 0 {
-				if uikit.RenderToggleChip(c, p, "mcp-more-"+srvKey, i18n.Tf("t_mcp_agents_expand_more", i18n.Args{"count": hiddenCount}), false) {
+				uikit.RenderToggleChip(p, "mcp-more-"+srvKey, i18n.Tf("t_mcp_agents_expand_more", i18n.Args{"count": hiddenCount}), false, func() {
 					st.ExpandedAgents[srvKey] = true
-				}
+					ctrl.mcpRev.Bump()
+				})
 			} else if expanded && len(supportedAgents) > 9 {
-				if uikit.RenderToggleChip(c, p, "mcp-less-"+srvKey, i18n.T("t_mcp_agents_collapse"), true) {
+				uikit.RenderToggleChip(p, "mcp-less-"+srvKey, i18n.T("t_mcp_agents_collapse"), true, func() {
 					st.ExpandedAgents[srvKey] = false
-				}
+					ctrl.mcpRev.Bump()
+				})
 			}
 		})
 	})
@@ -256,349 +447,454 @@ func (ctrl *Controller) renderMCPServerCard(c *ui.Context, p uikit.Palette, idx 
 
 // --- MCP Overlays ---
 
-func (ctrl *Controller) renderMCPModal(c *ui.Context, p uikit.Palette) {
-	ctrl.syncMCPModalOnOpen()
-	st := ctrl.ensureMCPSecUI()
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("mcp-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(30).Children(func() {
-			if !ctrl.mcpModal.Open {
-				return
-			}
-			back := ui.Box(c.Key("mcp-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(uikit.BackdropMotion)
-			if back.Clicked() {
+func (ctrl *Controller) renderMCPModal(p uikit.Palette) {
+	ui.Show(func() bool {
+		ctrl.modalRev.Track()
+		return ctrl.mcpModal.Open
+	}, func() {
+		ctrl.syncMCPModalOnOpen()
+		st := ctrl.ensureMCPSecUI()
+		ui.Overlay(func() {
+			back := ui.Box().Key("mcp-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(30)).Style(uikit.BackdropMotion)
+			back.OnClick(uikit.Action(func() {
 				ctrl.mcpModal.Open = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
+				ctrl.modalRev.Bump()
+			}))
+			ui.Column().Key("mcp-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(31), uikit.ModalMotion).PassThrough(true).Children(func() {
 				title := i18n.T("t_modals_mcp_title_add")
 				if ctrl.mcpModal.EditIndex >= 0 {
 					title = i18n.T("t_modals_mcp_title_edit")
 				}
-				panel := ui.Column(c.Key("mcp-panel")).Width(ctrl.coreModalWidth(c, 540, 44)).MaxHeight(660).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(uikit.ModalMotion)
-				uikit.StyleFloatingPanel(panel, p, 13, false)
-				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if uikit.RenderIconButton(c, p, "mcp-m-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) {
-							ctrl.mcpModal.Open = false
-						}
-					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-						ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-							if ctrl.mcpModal.ErrMsg != "" {
-								ui.Text(c, ctrl.mcpModal.ErrMsg).FontSize(p.FS(12)).TextColor(p.Danger)
-							}
-							uikit.RenderFieldLabel(c, p, i18n.T("t_modals_mcp_name"), i18n.T("t_modals_mcp_name_hint"))
-							ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-								uikit.RenderStyledInput(c, p, "mcpm-name", &ctrl.mcpModal.Name, "filesystem", i18n.T("t_modals_mcp_name_aria"), false)
+
+				panel := ui.Column().Key("mcp-panel").Selectable().Style(s.Width(ctrl.coreModalWidth(540, 44)), s.MaxHeight(660), s.Overflow(s.Clip)).
+					Modal().Role(ui.RoleDialog).Label(title)
+					uikit.StyleFloatingPanel(panel, p, 13, false)
+					panel.Children(func() {
+						ui.Row().Style(s.Padding(12, 16), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+							ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
+							uikit.RenderIconButton(p, "mcp-m-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
+								ctrl.mcpModal.Open = false
+								ctrl.modalRev.Bump()
 							})
-
-							ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-								ui.Text(c, i18n.T("t_modals_mcp_transport")).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Text)
-								for _, tr := range []string{"stdio", "http", "sse"} {
-									if uikit.RenderToggleChip(c, p, "mcptr-"+tr, strings.ToUpper(tr), ctrl.mcpModal.Transport == tr) {
-										ctrl.mcpModal.Transport = tr
-									}
-								}
-							})
-
-							if ctrl.mcpModal.Transport == "stdio" {
-								uikit.RenderFieldLabel(c, p, i18n.T("t_modals_mcp_command"), i18n.T("t_modals_mcp_command_hint"))
-								ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-									uikit.RenderStyledInput(c, p, "mcpm-cmd", &ctrl.mcpModal.Command, "npx", i18n.T("t_modals_mcp_command_aria"), false)
-								})
-								uikit.RenderFieldLabel(c, p, i18n.T("t_modals_mcp_args"), i18n.T("t_modals_mcp_args_hint"))
-								ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-									uikit.RenderStyledInput(c, p, "mcpm-args", &ctrl.mcpModal.ArgsText, `-y @modelcontextprotocol/server-filesystem "D:\my code"`, i18n.T("t_modals_mcp_args_aria"), false)
-								})
-
-								hasSensEnv := hasSensitiveMCPKVText(ctrl.mcpModal.EnvText, false)
-								ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-									ui.Text(c, i18n.T("t_modals_mcp_env_label")).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Text)
-									ui.Text(c, i18n.T("t_modals_mcp_env_hint")).FontSize(p.FS(10.5)).TextColor(p.TextMuted).Grow(1)
-									if hasSensEnv {
-										uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_modals_mcp_vault_badge"))
-									}
-									toggleLbl := i18n.T("t_modals_mcp_btn_reveal")
-									if st.ModalRevealSecrets {
-										toggleLbl = i18n.T("t_modals_mcp_btn_mask")
-									}
-									if uikit.RenderPillButton(c, p, "mcpm-env-reveal", uikit.IconEye, toggleLbl, st.ModalRevealSecrets) {
-										st.ModalRevealSecrets = !st.ModalRevealSecrets
-									}
-								})
-								if !st.ModalRevealSecrets && hasSensEnv {
-									ui.Column(c).FillWidth().Padding(8, 10).Gap(6).Radius(8).
-										Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-										ui.Text(c, maskedMCPPreviewText(ctrl.mcpModal.EnvText, false)).
-											FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).
-											TextColor(p.TextSecondary).Direction(ui.LeftToRight)
-										ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-											ui.Text(c, i18n.T("t_modals_mcp_secret_masked_hint")).FontSize(p.FS(10.5)).TextColor(p.TextMuted).Grow(1)
-											if uikit.RenderPillButton(c, p, "mcpm-env-unlock", uikit.IconKey, i18n.T("t_modals_mcp_btn_reveal_edit"), false) {
-												st.ModalRevealSecrets = true
-											}
-										})
-									})
-								} else {
-									ui.Box(c).FillWidth().Height(104).Padding(7, 10).Radius(8).
-										Background(p.Input).Border(1, p.Border).Clip().Direction(ui.LeftToRight).Children(func() {
-										ui.TextAreaBase(c.Key("mcpm-env"), &ctrl.mcpModal.EnvText).
-											Fill().Font(p.Mono()).FontWeight(p.MonoWeight()).FontSize(p.FS(11.5)).
-											TextColor(p.Text).Direction(ui.LeftToRight).
-											Placeholder("GITHUB_PERSONAL_ACCESS_TOKEN=ghp_...\nNODE_ENV=production").
-											Label(i18n.T("t_modals_mcp_env_label"))
-									})
-									if hasSensEnv {
-										ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
-											ui.Icon(c, uikit.IconShield).Size(12, 12).TextColor(p.Success).Shrink(0)
-											ui.Text(c, i18n.T("t_modals_mcp_secret_vault_hint")).FontSize(p.FS(10.5)).TextColor(p.TextSecondary)
-										})
-									}
-								}
-							} else {
-								uikit.RenderFieldLabel(c, p, i18n.T("t_modals_mcp_url"), "")
-								ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-									uikit.RenderStyledInput(c, p, "mcpm-url", &ctrl.mcpModal.URL, "https://mcp.example.com/mcp", i18n.T("t_modals_mcp_url_aria"), false)
-								})
-
-								hasSensHdr := hasSensitiveMCPKVText(ctrl.mcpModal.HeadersText, true)
-								ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-									ui.Text(c, i18n.T("t_modals_mcp_headers_label")).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Text)
-									ui.Text(c, i18n.T("t_modals_mcp_headers_hint")).FontSize(p.FS(10.5)).TextColor(p.TextMuted).Grow(1)
-									if hasSensHdr {
-										uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_modals_mcp_vault_badge"))
-									}
-									toggleLbl := i18n.T("t_modals_mcp_btn_reveal")
-									if st.ModalRevealSecrets {
-										toggleLbl = i18n.T("t_modals_mcp_btn_mask")
-									}
-									if uikit.RenderPillButton(c, p, "mcpm-hdr-reveal", uikit.IconEye, toggleLbl, st.ModalRevealSecrets) {
-										st.ModalRevealSecrets = !st.ModalRevealSecrets
-									}
-								})
-								if !st.ModalRevealSecrets && hasSensHdr {
-									ui.Column(c).FillWidth().Padding(8, 10).Gap(6).Radius(8).
-										Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-										ui.Text(c, maskedMCPPreviewText(ctrl.mcpModal.HeadersText, true)).
-											FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).
-											TextColor(p.TextSecondary).Direction(ui.LeftToRight)
-										ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-											ui.Text(c, i18n.T("t_modals_mcp_secret_masked_hint")).FontSize(p.FS(10.5)).TextColor(p.TextMuted).Grow(1)
-											if uikit.RenderPillButton(c, p, "mcpm-hdr-unlock", uikit.IconKey, i18n.T("t_modals_mcp_btn_reveal_edit"), false) {
-												st.ModalRevealSecrets = true
-											}
-										})
-									})
-								} else {
-									ui.Box(c).FillWidth().Height(104).Padding(7, 10).Radius(8).
-										Background(p.Input).Border(1, p.Border).Clip().Direction(ui.LeftToRight).Children(func() {
-										ui.TextAreaBase(c.Key("mcpm-headers"), &ctrl.mcpModal.HeadersText).
-											Fill().Font(p.Mono()).FontWeight(p.MonoWeight()).FontSize(p.FS(11.5)).
-											TextColor(p.Text).Direction(ui.LeftToRight).
-											Placeholder("Authorization: Bearer sk-...\nX-API-Key: ...").
-											Label(i18n.T("t_modals_mcp_headers_label"))
-									})
-									if hasSensHdr {
-										ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
-											ui.Icon(c, uikit.IconShield).Size(12, 12).TextColor(p.Success).Shrink(0)
-											ui.Text(c, i18n.T("t_modals_mcp_secret_vault_hint")).FontSize(p.FS(10.5)).TextColor(p.TextSecondary)
-										})
-									}
-								}
-							}
-							if ctrl.mcpModal.EditIndex >= 0 && ctrl.mcpModal.EditIndex < len(ctrl.mcpServers) {
-								orig := ctrl.mcpServers[ctrl.mcpModal.EditIndex]
-								if orig.Disabled {
-									ui.Text(c, i18n.Tf("t_modals_mcp_kept_summary", i18n.Args{"items": i18n.T("t_modals_mcp_kept_disabled")})).FontSize(p.FS(11)).TextColor(p.TextMuted)
-								}
-							}
 						})
-					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).Wrap().Shrink(0).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "mcpm-cancel", nil, i18n.T("t_modals_action_cancel"), false) {
-							ctrl.mcpModal.Open = false
-						}
-						if uikit.RenderPrimaryAction(c, p, "mcpm-save", uikit.IconCheck, i18n.T("t_modals_action_save_close")) {
-							ctrl.commitMCPModal()
-						}
-					})
-				})
-			})
-		})
-	})
-}
 
-func (ctrl *Controller) renderMCPPasteModal(c *ui.Context, p uikit.Palette, st *mcpSecurityUIState) {
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("mcp-paste-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(31).Children(func() {
-			if !st.PasteModalOpen {
-				return
-			}
-			back := ui.Box(c.Key("mcp-paste-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(uikit.BackdropMotion)
-			if back.Clicked() {
-				st.PasteModalOpen = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				title := i18n.T("t_mcp_paste_modal_title")
-				panel := ui.Column(c.Key("mcp-paste-panel")).Width(ctrl.coreModalWidth(c, 560, 48)).MaxHeight(600).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(uikit.ModalMotion)
-				uikit.StyleFloatingPanel(panel, p, 13, false)
-				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if uikit.RenderIconButton(c, p, "mcp-paste-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) {
-							st.PasteModalOpen = false
-						}
-					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Column(c).Padding(14, 16).Gap(9).Grow(1).MinHeight(0).Children(func() {
-						ui.Text(c, i18n.T("t_mcp_paste_modal_hint")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
-						if st.PasteErrMsg != "" {
-							ui.Text(c, st.PasteErrMsg).FontSize(p.FS(12)).TextColor(p.Danger)
-						}
-						ui.Box(c).FillWidth().Height(230).Padding(8, 10).Radius(8).
-							Background(p.Input).Border(1, p.BorderStrong).Clip().Direction(ui.LeftToRight).Children(func() {
-							ui.TextAreaBase(c.Key("mcp-paste-area"), &st.PasteRawText).
-								Fill().Font(p.Mono()).FontWeight(p.MonoWeight()).FontSize(p.FS(11.5)).
-								TextColor(p.Text).Direction(ui.LeftToRight).
-								Placeholder(`{"mcpServers": {"context7": {"command": "npx", "args": ["-y", "@upstash/context7-mcp"]}}}`).
-								Label(title)
-						})
-					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).Wrap().Shrink(0).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "mcp-paste-cancel", nil, i18n.T("t_modals_action_cancel"), false) {
-							st.PasteModalOpen = false
-						}
-						if uikit.RenderPrimaryAction(c, p, "mcp-paste-apply", uikit.IconCheck, i18n.T("t_mcp_paste_btn_apply")) {
-							ctrl.commitMCPPasteModal()
-						}
-					})
-				})
-			})
-		})
-	})
-}
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+						ui.ScrollView().Key("mcp-modal-scroll").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+							ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+								ui.Show(func() bool {
+									ctrl.modalRev.Track()
+									return ctrl.mcpModal.ErrMsg != ""
+								}, func() {
+									ui.Text(func() string {
+										ctrl.modalRev.Track()
+										return ctrl.mcpModal.ErrMsg
+									}).Style(s.FontSize(p.FS(12)), s.TextColor(p.Danger))
+								})
+								uikit.RenderFieldLabel(p, i18n.T("t_modals_mcp_name"), i18n.T("t_modals_mcp_name_hint"))
+								ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+									uikit.RenderStyledInput(p, "mcpm-name", &ctrl.mcpModal.Name, "filesystem", i18n.T("t_modals_mcp_name_aria"), false)
+								})
 
-func (ctrl *Controller) renderMCPTemplateModal(c *ui.Context, p uikit.Palette, st *mcpSecurityUIState) {
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("mcp-tpl-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(31).Children(func() {
-			if !st.TemplateModalOpen {
-				return
-			}
-			back := ui.Box(c.Key("mcp-tpl-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(uikit.BackdropMotion)
-			if back.Clicked() {
-				st.TemplateModalOpen = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				title := i18n.T("t_mcp_tpl_modal_title")
-				panel := ui.Column(c.Key("mcp-tpl-panel")).Width(ctrl.coreModalWidth(c, 620, 56)).MaxHeight(620).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(uikit.ModalMotion)
-				uikit.StyleFloatingPanel(panel, p, 13, false)
-				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-							ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text)
-							ui.Text(c, i18n.T("t_mcp_tpl_modal_hint")).FontSize(p.FS(11)).TextColor(p.TextSecondary)
-						})
-						if uikit.RenderIconButton(c, p, "mcp-tpl-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) {
-							st.TemplateModalOpen = false
-						}
-					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-						ui.Column(c).Padding(12, 16).Gap(8).Children(func() {
-							for _, tpl := range syncmgr.BuiltinMCPTemplates() {
-								tplCopy := tpl
-								card := ui.Row(c.Key("mcptpl-"+tplCopy.ID)).FillWidth().Padding(10, 12).Gap(10).AlignItems(ui.Center)
-								uikit.StyleCard(card, p, false, card.Hovered()).Children(func() {
-									ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-										ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-											ui.Text(c, tplCopy.Name).FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text)
-											uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, strings.ToUpper(tplCopy.Category))
-											if len(tplCopy.RequiredEnv) > 0 {
-												uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.T("t_mcp_tpl_badge_needs_env"))
-											}
-										})
-										desc := i18n.T(tplCopy.DescKey)
-										if desc == "" || desc == tplCopy.DescKey {
-											desc = tplCopy.DefaultDesc
+								ui.DynamicOn(func() struct {
+									tr     string
+									locale string
+								} {
+									ctrl.modalRev.Track()
+									return struct {
+										tr     string
+										locale string
+									}{ctrl.mcpModal.Transport, i18n.Active()}
+								}, func(tk struct {
+									tr     string
+									locale string
+								}) {
+									ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
+										ui.Text(i18n.T("t_modals_mcp_transport")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+										for _, tr := range []string{"stdio", "http", "sse"} {
+											trCopy := tr
+											uikit.RenderToggleChip(p, "mcptr-"+trCopy, strings.ToUpper(trCopy), tk.tr == trCopy, func() {
+												ctrl.mcpModal.Transport = trCopy
+												ctrl.modalRev.Bump()
+											})
 										}
-										ui.Text(c, desc).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
-										cmdLine := strings.TrimSpace(tplCopy.Server.Command + " " + strings.Join(tplCopy.Server.Args, " "))
-										ui.Text(c, cmdLine).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextMuted).Direction(ui.LeftToRight).SingleLine()
 									})
-									if uikit.RenderPrimaryAction(c, p, "mcptpl-add-"+tplCopy.ID, uikit.IconPlus, i18n.T("t_mcp_tpl_btn_add")) {
-										ctrl.addMCPFromTemplate(tplCopy)
-									}
 								})
-							}
+
+								ui.DynamicOn(func() struct {
+									isStdio bool
+									locale  string
+								} {
+									ctrl.modalRev.Track()
+									return struct {
+										isStdio bool
+										locale  string
+									}{ctrl.mcpModal.Transport == "stdio", i18n.Active()}
+								}, func(tk struct {
+									isStdio bool
+									locale  string
+								}) {
+									if tk.isStdio {
+										uikit.RenderFieldLabel(p, i18n.T("t_modals_mcp_command"), i18n.T("t_modals_mcp_command_hint"))
+										ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+											uikit.RenderStyledInput(p, "mcpm-cmd", &ctrl.mcpModal.Command, "npx", i18n.T("t_modals_mcp_command_aria"), false)
+										})
+										uikit.RenderFieldLabel(p, i18n.T("t_modals_mcp_args"), i18n.T("t_modals_mcp_args_hint"))
+										ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+											uikit.RenderStyledInput(p, "mcpm-args", &ctrl.mcpModal.ArgsText, `-y @modelcontextprotocol/server-filesystem "D:\my code"`, i18n.T("t_modals_mcp_args_aria"), false)
+										})
+
+										ui.DynamicOn(func() struct {
+											reveal bool
+											sens   bool
+											locale string
+										} {
+											ctrl.modalRev.Track()
+											return struct {
+												reveal bool
+												sens   bool
+												locale string
+											}{
+												st.ModalRevealSecrets,
+												st.ModalEnvCache.hasSensitiveKV(ctrl.mcpModal.EditIndex, ctrl.mcpModal.EnvText, false),
+												i18n.Active(),
+											}
+										}, func(ek struct {
+											reveal bool
+											sens   bool
+											locale string
+										}) {
+											ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+												ui.Text(i18n.T("t_modals_mcp_env_label")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+												ui.Text(i18n.T("t_modals_mcp_env_hint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.Grow(1))
+												if ek.sens {
+													uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_modals_mcp_vault_badge"))
+												}
+												toggleLbl := i18n.T("t_modals_mcp_btn_reveal")
+												if ek.reveal {
+													toggleLbl = i18n.T("t_modals_mcp_btn_mask")
+												}
+												uikit.RenderPillButton(p, "mcpm-env-reveal", uikit.IconEye, toggleLbl, ek.reveal, func() {
+													st.ModalRevealSecrets = !st.ModalRevealSecrets
+													ctrl.modalRev.Bump()
+												})
+											})
+											if !ek.reveal && ek.sens {
+												ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(6), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+													ui.Text(st.ModalEnvCache.maskedPreview(ctrl.mcpModal.EditIndex, ctrl.mcpModal.EnvText, false)).
+														Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
+													ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+														ui.Text(i18n.T("t_modals_mcp_secret_masked_hint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.Grow(1))
+														uikit.RenderPillButton(p, "mcpm-env-unlock", uikit.IconKey, i18n.T("t_modals_mcp_btn_reveal_edit"), false, func() {
+															st.ModalRevealSecrets = true
+															ctrl.modalRev.Bump()
+														})
+													})
+												})
+											} else {
+												ui.Box().Style(s.Width(s.Fill), s.Height(104), s.Padding(7, 10), s.Radius(8), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Overflow(s.Clip)).Direction(ui.LeftToRight).Children(func() {
+													ui.TextAreaBase(uikit.BindString(&ctrl.mcpModal.EnvText)).
+														Placeholder("GITHUB_PERSONAL_ACCESS_TOKEN=ghp_...\nNODE_ENV=production").Key("mcpm-env").
+														Style(s.Width(s.Fill), s.Height(s.Fill), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.FontSize(p.FS(11.5)), s.TextColor(p.Text)).Direction(ui.LeftToRight).
+														Label(i18n.T("t_modals_mcp_env_label"))
+												})
+												if ek.sens {
+													ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+														ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(12, 12), s.TextColor(p.Success), s.NoShrink(true))
+														ui.Text(i18n.T("t_modals_mcp_secret_vault_hint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextSecondary))
+													})
+												}
+											}
+										})
+										return
+									}
+
+									uikit.RenderFieldLabel(p, i18n.T("t_modals_mcp_url"), "")
+									ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+										uikit.RenderStyledInput(p, "mcpm-url", &ctrl.mcpModal.URL, "https://mcp.example.com/mcp", i18n.T("t_modals_mcp_url_aria"), false)
+									})
+
+									ui.DynamicOn(func() struct {
+										reveal bool
+										sens   bool
+										locale string
+									} {
+										ctrl.modalRev.Track()
+										return struct {
+											reveal bool
+											sens   bool
+											locale string
+										}{
+											st.ModalRevealSecrets,
+											st.ModalHeadersCache.hasSensitiveKV(ctrl.mcpModal.EditIndex, ctrl.mcpModal.HeadersText, true),
+											i18n.Active(),
+										}
+									}, func(hk struct {
+										reveal bool
+										sens   bool
+										locale string
+									}) {
+										ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+											ui.Text(i18n.T("t_modals_mcp_headers_label")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+											ui.Text(i18n.T("t_modals_mcp_headers_hint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.Grow(1))
+											if hk.sens {
+												uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_modals_mcp_vault_badge"))
+											}
+											toggleLbl := i18n.T("t_modals_mcp_btn_reveal")
+											if hk.reveal {
+												toggleLbl = i18n.T("t_modals_mcp_btn_mask")
+											}
+											uikit.RenderPillButton(p, "mcpm-hdr-reveal", uikit.IconEye, toggleLbl, hk.reveal, func() {
+												st.ModalRevealSecrets = !st.ModalRevealSecrets
+												ctrl.modalRev.Bump()
+											})
+										})
+										if !hk.reveal && hk.sens {
+											ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(6), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+												ui.Text(st.ModalHeadersCache.maskedPreview(ctrl.mcpModal.EditIndex, ctrl.mcpModal.HeadersText, true)).
+													Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
+												ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+													ui.Text(i18n.T("t_modals_mcp_secret_masked_hint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.Grow(1))
+													uikit.RenderPillButton(p, "mcpm-hdr-unlock", uikit.IconKey, i18n.T("t_modals_mcp_btn_reveal_edit"), false, func() {
+														st.ModalRevealSecrets = true
+														ctrl.modalRev.Bump()
+													})
+												})
+											})
+										} else {
+											ui.Box().Style(s.Width(s.Fill), s.Height(104), s.Padding(7, 10), s.Radius(8), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Overflow(s.Clip)).Direction(ui.LeftToRight).Children(func() {
+												ui.TextAreaBase(uikit.BindString(&ctrl.mcpModal.HeadersText)).
+													Placeholder("Authorization: Bearer sk-...\nX-API-Key: ...").Key("mcpm-headers").
+													Style(s.Width(s.Fill), s.Height(s.Fill), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.FontSize(p.FS(11.5)), s.TextColor(p.Text)).Direction(ui.LeftToRight).
+													Label(i18n.T("t_modals_mcp_headers_label"))
+											})
+											if hk.sens {
+												ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+													ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(12, 12), s.TextColor(p.Success), s.NoShrink(true))
+													ui.Text(i18n.T("t_modals_mcp_secret_vault_hint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextSecondary))
+												})
+											}
+										}
+									})
+								})
+
+								if ctrl.mcpModal.EditIndex >= 0 && ctrl.mcpModal.EditIndex < len(ctrl.mcpServers) {
+									orig := ctrl.mcpServers[ctrl.mcpModal.EditIndex]
+									if orig.Disabled {
+										ui.Text(i18n.Tf("t_modals_mcp_kept_summary", i18n.Args{"items": i18n.T("t_modals_mcp_kept_disabled")})).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted))
+									}
+								}
+							})
+						})
+
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+						ui.Row().Style(s.Padding(10, 16), s.Gap(8), s.Wrap(true), s.NoShrink(true)).Children(func() {
+							ui.Spacer()
+							uikit.RenderPillButton(p, "mcpm-cancel", nil, i18n.T("t_modals_action_cancel"), false, func() {
+								ctrl.mcpModal.Open = false
+								ctrl.modalRev.Bump()
+							})
+							uikit.RenderPrimaryAction(p, "mcpm-save", uikit.IconCheck, i18n.T("t_modals_action_save_close"), func() {
+								ctrl.commitMCPModal()
+							})
 						})
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).Shrink(0).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "mcp-tpl-dismiss", nil, i18n.T("t_modals_action_close"), false) {
-							st.TemplateModalOpen = false
-						}
-					})
 				})
-			})
 		})
 	})
 }
 
-func (ctrl *Controller) renderHooksSecurityModal(c *ui.Context, p uikit.Palette) {
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("mcp-sec-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(33).Children(func() {
-			if !ctrl.secModal {
-				return
-			}
-			back := ui.Box(c.Key("mcp-sec-modal-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(uikit.BackdropMotion)
-			if back.Clicked() {
+func (ctrl *Controller) renderMCPPasteModal(p uikit.Palette, st *mcpSecurityUIState) {
+	ui.Show(func() bool {
+		ctrl.modalRev.Track()
+		return st.PasteModalOpen
+	}, func() {
+		ui.Overlay(func() {
+			back := ui.Box().Key("mcp-paste-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(31)).Style(uikit.BackdropMotion)
+			back.OnClick(uikit.Action(func() {
+				st.PasteModalOpen = false
+				ctrl.modalRev.Bump()
+			}))
+			ui.Column().Key("mcp-paste-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(32), uikit.ModalMotion).PassThrough(true).Children(func() {
+				title := i18n.T("t_mcp_paste_modal_title")
+
+				panel := ui.Column().Key("mcp-paste-panel").Selectable().Style(s.Width(ctrl.coreModalWidth(560, 48)), s.MaxHeight(600), s.Overflow(s.Clip)).
+					Modal().Role(ui.RoleDialog).Label(title)
+					uikit.StyleFloatingPanel(panel, p, 13, false)
+					panel.Children(func() {
+						ui.Row().Style(s.Padding(12, 16), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+							ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
+							uikit.RenderIconButton(p, "mcp-paste-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
+								st.PasteModalOpen = false
+								ctrl.modalRev.Bump()
+							})
+						})
+
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+						ui.Column().Style(s.Padding(14, 16), s.Gap(9), s.Grow(1), s.MinHeight(0)).Children(func() {
+							ui.Text(i18n.T("t_mcp_paste_modal_hint")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
+
+							ui.Show(func() bool {
+								ctrl.modalRev.Track()
+								return st.PasteErrMsg != ""
+							}, func() {
+								ui.Text(func() string {
+									ctrl.modalRev.Track()
+									return st.PasteErrMsg
+								}).Style(s.FontSize(p.FS(12)), s.TextColor(p.Danger))
+							})
+
+							ui.Box().Style(s.Width(s.Fill), s.Height(230), s.Padding(8, 10), s.Radius(8), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Overflow(s.Clip)).Direction(ui.LeftToRight).Children(func() {
+								ui.TextAreaBase(uikit.BindString(&st.PasteRawText)).
+									Placeholder(`{"mcpServers": {"context7": {"command": "npx", "args": ["-y", "@upstash/context7-mcp"]}}}`).Key("mcp-paste-area").
+									Style(s.Width(s.Fill), s.Height(s.Fill), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.FontSize(p.FS(11.5)), s.TextColor(p.Text)).Direction(ui.LeftToRight).
+									Label(title)
+							})
+						})
+
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+						ui.Row().Style(s.Padding(10, 16), s.Gap(8), s.Wrap(true), s.NoShrink(true)).Children(func() {
+							ui.Spacer()
+							uikit.RenderPillButton(p, "mcp-paste-cancel", nil, i18n.T("t_modals_action_cancel"), false, func() {
+								st.PasteModalOpen = false
+								ctrl.modalRev.Bump()
+							})
+							uikit.RenderPrimaryAction(p, "mcp-paste-apply", uikit.IconCheck, i18n.T("t_mcp_paste_btn_apply"), func() {
+								ctrl.commitMCPPasteModal()
+							})
+						})
+					})
+				})
+		})
+	})
+}
+
+func (ctrl *Controller) renderMCPTemplateModal(p uikit.Palette, st *mcpSecurityUIState) {
+	ui.Show(func() bool {
+		ctrl.modalRev.Track()
+		return st.TemplateModalOpen
+	}, func() {
+		ui.Overlay(func() {
+			back := ui.Box().Key("mcp-tpl-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(31)).Style(uikit.BackdropMotion)
+			back.OnClick(uikit.Action(func() {
+				st.TemplateModalOpen = false
+				ctrl.modalRev.Bump()
+			}))
+			ui.Column().Key("mcp-tpl-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(32), uikit.ModalMotion).PassThrough(true).Children(func() {
+				title := i18n.T("t_mcp_tpl_modal_title")
+
+				panel := ui.Column().Key("mcp-tpl-panel").Selectable().Style(s.Width(ctrl.coreModalWidth(620, 56)), s.MaxHeight(620), s.Overflow(s.Clip)).
+					Modal().Role(ui.RoleDialog).Label(title)
+					uikit.StyleFloatingPanel(panel, p, 13, false)
+					panel.Children(func() {
+						ui.Row().Style(s.Padding(12, 16), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+								ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+								ui.Text(i18n.T("t_mcp_tpl_modal_hint")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary))
+							})
+							uikit.RenderIconButton(p, "mcp-tpl-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
+								st.TemplateModalOpen = false
+								ctrl.modalRev.Bump()
+							})
+						})
+
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+						ui.ScrollView().Key("mcp-tpl-scroll").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+							ui.Column().Style(s.Padding(12, 16), s.Gap(8)).Children(func() {
+								for _, tpl := range syncmgr.BuiltinMCPTemplates() {
+									tplCopy := tpl
+									card := ui.Row().Key("mcptpl-"+tplCopy.ID).Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(10), s.Align(s.Center))
+									uikit.StyleCard(card, p, false, false).Style(s.Hover(s.Background(p.CardHover), s.BorderColor(p.BorderStrong))).Children(func() {
+										ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+											ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+												ui.Text(tplCopy.Name).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+												uikit.RenderBadge(p, p.AccentSoft, p.Accent, strings.ToUpper(tplCopy.Category))
+												if len(tplCopy.RequiredEnv) > 0 {
+													uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_mcp_tpl_badge_needs_env"))
+												}
+											})
+											desc := i18n.T(tplCopy.DescKey)
+											if desc == "" || desc == tplCopy.DescKey {
+												desc = tplCopy.DefaultDesc
+											}
+											ui.Text(desc).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
+											cmdLine := strings.TrimSpace(tplCopy.Server.Command + " " + strings.Join(tplCopy.Server.Args, " "))
+											ui.Text(cmdLine).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+										})
+										uikit.RenderPrimaryAction(p, "mcptpl-add-"+tplCopy.ID, uikit.IconPlus, i18n.T("t_mcp_tpl_btn_add"), func() {
+											ctrl.addMCPFromTemplate(tplCopy)
+										})
+									})
+								}
+							})
+						})
+
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+						ui.Row().Style(s.Padding(10, 16), s.Gap(8), s.NoShrink(true)).Children(func() {
+							ui.Spacer()
+							uikit.RenderPillButton(p, "mcp-tpl-dismiss", nil, i18n.T("t_modals_action_close"), false, func() {
+								st.TemplateModalOpen = false
+								ctrl.modalRev.Bump()
+							})
+						})
+					})
+				})
+		})
+	})
+}
+
+func (ctrl *Controller) renderHooksSecurityModal(p uikit.Palette) {
+	ui.Show(func() bool {
+		ctrl.modalRev.Track()
+		return ctrl.secModal
+	}, func() {
+		ui.Overlay(func() {
+			back := ui.Box().Key("mcp-sec-modal-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(33)).Style(uikit.BackdropMotion)
+			back.OnClick(uikit.Action(func() {
 				ctrl.secModal = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
+				ctrl.modalRev.Bump()
+			}))
+			ui.Column().Key("mcp-sec-modal-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(34), uikit.ModalMotion).PassThrough(true).Children(func() {
 				title := i18n.T("t_sec_header_title")
-				panel := ui.Column(c.Key("mcp-sec-modal-panel")).Width(ctrl.coreModalWidth(c, 820, 80)).MaxHeight(680).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(uikit.ModalMotion)
-				uikit.StyleFloatingPanel(panel, p, 13, false)
-				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Icon(c, uikit.IconShield).Size(15, 15).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if uikit.RenderIconButton(c, p, "mcp-sec-modal-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) {
-							ctrl.secModal = false
-						}
+
+				panel := ui.Column().Key("mcp-sec-modal-panel").Selectable().Style(s.Width(ctrl.coreModalWidth(820, 80)), s.MaxHeight(680), s.Overflow(s.Clip)).
+					Modal().Role(ui.RoleDialog).Label(title)
+					uikit.StyleFloatingPanel(panel, p, 13, false)
+					panel.Children(func() {
+						ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+							ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Accent), s.NoShrink(true))
+							ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
+							uikit.RenderIconButton(p, "mcp-sec-modal-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
+								ctrl.secModal = false
+								ctrl.modalRev.Bump()
+							})
+						})
+
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+						ctrl.renderHooksSecurityTab(p)
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ctrl.renderHooksSecurityTab(c, p)
 				})
-			})
 		})
 	})
 }
 
-func (ctrl *Controller) renderSystemFilterChip(c *ui.Context, p uikit.Palette, key, envID, label string, active bool) bool {
+func (ctrl *Controller) renderSystemFilterChip(p uikit.Palette, key, envID, label string, active bool, onClick func()) {
 	isWSL := envID == "wsl" || isWSLEnvID(envID)
-	btn := ui.ButtonBase(c.Key("sysf-"+key)).Height(25).Padding(0, 8).Radius(99).
-		AlignItems(ui.Center).Gap(4).Cursor(ui.CursorPointer).Label(label).Shrink(0)
+	var stateStyle s.Attr
 	if active {
 		if isWSL {
-			btn.Background(p.CyanSoft).Border(1, p.Cyan.Alpha(0.45))
+			stateStyle = s.Of(s.Background(p.CyanSoft), s.BorderWidth(1), s.BorderColor(p.Cyan.Alpha(0.45)))
 		} else {
-			btn.Background(p.AccentSoft).Border(1, p.AccentBorder)
+			stateStyle = s.Of(s.Background(p.AccentSoft), s.BorderWidth(1), s.BorderColor(p.AccentBorder))
 		}
-	} else if btn.Hovered() {
-		btn.Background(p.SurfaceSub).Border(1, p.BorderStrong)
 	} else {
-		btn.Background(p.Card).Border(1, p.Border)
+		stateStyle = s.Of(
+			s.Background(p.Card),
+			s.BorderWidth(1),
+			s.BorderColor(p.Border),
+			s.Hover(s.Background(p.SurfaceSub), s.BorderColor(p.BorderStrong)),
+		)
 	}
+	btn := ui.ButtonBase().Key("sysf-"+key).Style(s.Height(25), s.Padding(0, 8), s.Radius(99), s.Align(s.Center), s.Gap(4), s.Cursor(s.CursorPointer), s.NoShrink(true), stateStyle).Label(label)
 	fg := p.TextSecondary
 	if active {
 		if isWSL {
@@ -609,13 +905,17 @@ func (ctrl *Controller) renderSystemFilterChip(c *ui.Context, p uikit.Palette, k
 	}
 	btn.Children(func() {
 		if envID == "all" {
-			ui.Icon(c, uikit.IconGlobe).Size(11.5, 11.5).TextColor(fg).Shrink(0)
+
+			ui.Icon(uikit.IconGlobe).Style(uikit.SizeAttr(11.5, 11.5), s.TextColor(fg), s.NoShrink(true))
 		} else {
-			uikit.RenderOSIcon(c, p, ctrl.resolveEnvOSFamily(envID, label), 12, fg)
+			uikit.RenderOSIcon(p, ctrl.resolveEnvOSFamily(envID, label), 12, fg)
 		}
-		ui.Text(c, label).FontSize(p.FS(11)).FontWeight(p.FW(500)).FontFeatures("tnum").TextColor(fg).SingleLine()
+
+		ui.Text(label).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(500))), s.FontFeatures("tnum"), s.TextColor(fg), s.SingleLine(true))
 	})
-	return btn.Clicked()
+	if onClick != nil {
+		btn.OnClick(uikit.Action(onClick))
+	}
 }
 
 // formatCommandArgs serializes command args preserving spaces and Windows trailing backslashes.

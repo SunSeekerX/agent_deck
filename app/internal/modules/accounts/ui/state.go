@@ -13,7 +13,14 @@ import (
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/filelock"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/uistore"
 )
+
+// savedAccountsSnapshotSetter matches agents/ui.Module.SetSavedAccounts without importing modules/agents,
+// allowing accounts/ui to push a freshly loaded vault snapshot directly and skip a second DPAPI decrypt pass.
+type savedAccountsSnapshotSetter interface {
+	SetSavedAccounts(list []registry.SavedOAuthAccount)
+}
 
 // accountNoteModalState 持有编辑 OAuth 账号收藏备注弹窗状态
 type accountNoteModalState struct {
@@ -75,6 +82,84 @@ func (m *Module) savedAccounts() []registry.SavedOAuthAccount {
 	return nil
 }
 
+func (m *Module) applyFreshSavedAccounts(list []registry.SavedOAuthAccount, listErr error) {
+	p := m.agentPort()
+	if listErr != nil {
+		if p != nil {
+			p.RefreshAccounts()
+		}
+		return
+	}
+	if p != nil {
+		if setter, ok := p.(savedAccountsSnapshotSetter); ok {
+			setter.SetSavedAccounts(list)
+			m.hasAccountOverride = false
+			m.accountOverride = nil
+			if m.host != nil && m.host.Events() != nil {
+				installed := 0
+				for _, ag := range p.Agents() {
+					if ag.Installed {
+						installed++
+					}
+				}
+				uistore.Publish(m.host.Events(), host.AgentsRefreshedEvent{
+					At:    time.Now(),
+					Count: installed,
+				})
+			}
+			return
+		}
+		m.accountOverride = list
+		m.hasAccountOverride = true
+		p.RefreshAccounts()
+		return
+	}
+	m.accountOverride = list
+	m.hasAccountOverride = true
+}
+
+func (m *Module) upsertAccountOverride(rec registry.SavedOAuthAccount) {
+	if strings.TrimSpace(rec.ID) == "" && strings.TrimSpace(rec.Account) == "" {
+		return
+	}
+	cur := m.savedAccounts()
+	next := append([]registry.SavedOAuthAccount(nil), cur...)
+	replaced := false
+	for i := range next {
+		if (rec.ID != "" && next[i].ID == rec.ID) ||
+			(next[i].AgentID == rec.AgentID && next[i].EnvID == rec.EnvID &&
+				rec.Fingerprint != "" && next[i].Fingerprint == rec.Fingerprint) {
+			next[i] = rec
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		next = append([]registry.SavedOAuthAccount{rec}, next...)
+	}
+	m.accountOverride = next
+	m.hasAccountOverride = true
+}
+
+func (m *Module) markAccountOverrideUsed(accountID string, usedAt time.Time) {
+	if strings.TrimSpace(accountID) == "" {
+		return
+	}
+	cur := m.savedAccounts()
+	if len(cur) == 0 {
+		return
+	}
+	next := append([]registry.SavedOAuthAccount(nil), cur...)
+	for i := range next {
+		if next[i].ID == accountID {
+			next[i].LastUsedAt = usedAt
+			break
+		}
+	}
+	m.accountOverride = next
+	m.hasAccountOverride = true
+}
+
 func (m *Module) ensureMutableDemoAccounts() []registry.SavedOAuthAccount {
 	if !m.hasAccountOverride {
 		src := m.savedAccounts()
@@ -108,6 +193,7 @@ func (m *Module) TogglePrivacyMask() {
 		})
 		m.host.SaveConfigAsync()
 	}
+	m.bumpList()
 }
 
 // FormatAccountDisplay 按当前隐私打码开关返回用于展示的账号文本
@@ -126,6 +212,7 @@ func (m *Module) SetFilters(envFilter, agentFilter string) {
 	if strings.TrimSpace(agentFilter) != "" {
 		m.agentFilter = strings.TrimSpace(agentFilter)
 	}
+	m.bumpList()
 }
 
 func (m *Module) activeQuery() string {
@@ -174,17 +261,46 @@ func (m *Module) oauthAccountCountInEnv(envFilter string) int {
 
 // FilteredOAuthAgents 返回满足当前环境、Agent 与搜索词筛选的本机已登录 OAuth Agent 列表
 func (m *Module) FilteredOAuthAgents() []registry.DiscoveredAgent {
-	q := m.activeQuery()
-	agents := m.agents()
+	return filterOAuthAgents(m.agents(), m.envFilter, m.agentFilter, m.activeQuery())
+}
+
+func matchesAccountAgentFilter(agentID, filter string) bool {
+	f := strings.ToLower(strings.TrimSpace(filter))
+	if f == "" || f == "all" {
+		return true
+	}
+	id := strings.ToLower(strings.TrimSpace(agentID))
+	if id == f {
+		return true
+	}
+	switch f {
+	case "kiro":
+		return id == "kiro_cli"
+	case "antigravity":
+		return id == "antigravity_cli"
+	case "codex":
+		return id == "codex_desktop"
+	case "opencode":
+		return id == "opencode_desktop"
+	case "cursor":
+		return id == "cursor_cli"
+	case "copilot":
+		return id == "vscode_copilot"
+	default:
+		return false
+	}
+}
+
+func filterOAuthAgents(agents []registry.DiscoveredAgent, envFilter, agentFilter, q string) []registry.DiscoveredAgent {
 	out := make([]registry.DiscoveredAgent, 0, len(agents))
 	for _, ag := range agents {
 		if !ag.Installed || ag.OAuth == nil {
 			continue
 		}
-		if !matchesEnvFilter(ag.Env.ID, m.envFilter) {
+		if !matchesEnvFilter(ag.Env.ID, envFilter) {
 			continue
 		}
-		if m.agentFilter != "all" && !strings.EqualFold(ag.Spec.ID, m.agentFilter) {
+		if !matchesAccountAgentFilter(ag.Spec.ID, agentFilter) {
 			continue
 		}
 		if q != "" {
@@ -201,14 +317,16 @@ func (m *Module) FilteredOAuthAgents() []registry.DiscoveredAgent {
 
 // FilteredSavedAccounts 返回满足当前环境、Agent 与搜索词筛选的账号库收藏列表
 func (m *Module) FilteredSavedAccounts() []registry.SavedOAuthAccount {
-	q := m.activeQuery()
-	saved := m.savedAccounts()
+	return filterSavedAccounts(m.savedAccounts(), m.envFilter, m.agentFilter, m.activeQuery())
+}
+
+func filterSavedAccounts(saved []registry.SavedOAuthAccount, envFilter, agentFilter, q string) []registry.SavedOAuthAccount {
 	out := make([]registry.SavedOAuthAccount, 0, len(saved))
 	for _, acc := range saved {
-		if !matchesEnvFilter(acc.EnvID, m.envFilter) {
+		if !matchesEnvFilter(acc.EnvID, envFilter) {
 			continue
 		}
-		if m.agentFilter != "all" && !strings.EqualFold(acc.AgentID, m.agentFilter) {
+		if !matchesAccountAgentFilter(acc.AgentID, agentFilter) {
 			continue
 		}
 		if q != "" {
@@ -282,6 +400,7 @@ func (m *Module) OpenAccountNoteModal(acc registry.SavedOAuthAccount) {
 		AccountLabel: acc.AgentName + " · " + m.FormatAccountDisplay(acc.Account),
 		Note:         acc.Note,
 	}
+	m.bumpModal()
 }
 
 // OpenAccountSwitchGuardModal 在切号前检测当前活跃账号是否已收藏，未收藏时提供“先收藏再切换”防丢保护
@@ -303,6 +422,7 @@ func (m *Module) OpenAccountSwitchGuardModal(acc registry.SavedOAuthAccount) {
 		SaveCurrentFirst: unsaved != nil,
 		Busy:             false,
 	}
+	m.bumpModal()
 }
 
 // OpenVaultCryptoModal 打开 PBKDF2-SHA256 + AES-256-GCM 账号库加密导出/导入弹窗
@@ -320,6 +440,7 @@ func (m *Module) OpenVaultCryptoModal(mode int) {
 		Mode:     mode,
 		FilePath: defaultPath,
 	}
+	m.bumpModal()
 }
 
 func (m *Module) handlePossibleFileLockError(err error, fallbackPath, op string, retryFn func() error) {
@@ -378,17 +499,19 @@ func (m *Module) captureAgentAccountAsync(ag registry.DiscoveredAgent, note stri
 	dataDir := m.dataDir()
 	go func() {
 		rec, err := registry.CaptureCurrentAccount(dataDir, ag, note)
-		list, _ := registry.ListSavedAccounts(dataDir)
+		var (
+			list    []registry.SavedOAuthAccount
+			listErr error
+		)
+		if err == nil {
+			list, listErr = registry.ListSavedAccounts(dataDir)
+		}
 		m.updateUI(func() {
 			if err != nil {
 				m.toast(i18n.T("t_accounts_toast_save_failed"), i18n.FormatError(err), "error")
 				return
 			}
-			m.accountOverride = list
-			m.hasAccountOverride = true
-			if p := m.agentPort(); p != nil {
-				p.RefreshAccounts()
-			}
+			m.applyFreshSavedAccounts(list, listErr)
 			m.toast(i18n.T("t_accounts_toast_saved"), rec.AgentName+" · "+m.FormatAccountDisplay(rec.Account), "success")
 		})
 	}()
@@ -419,13 +542,9 @@ func (m *Module) captureAllActiveAccountsAsync() {
 				okCnt++
 			}
 		}
-		list, _ := registry.ListSavedAccounts(dataDir)
+		list, listErr := registry.ListSavedAccounts(dataDir)
 		m.updateUI(func() {
-			m.accountOverride = list
-			m.hasAccountOverride = true
-			if p := m.agentPort(); p != nil {
-				p.RefreshAccounts()
-			}
+			m.applyFreshSavedAccounts(list, listErr)
 			m.toast(i18n.T("t_accounts_toast_batch_saved_title"), i18n.Tn("t_accounts_toast_batch_saved_desc", okCnt, nil), "success")
 		})
 	}()
@@ -439,15 +558,18 @@ func (m *Module) captureThenSwitchAccountAsync(currentAg registry.DiscoveredAgen
 	}
 	dataDir := m.dataDir()
 	go func() {
-		_, capErr := registry.CaptureCurrentAccount(dataDir, currentAg, "")
-		list, _ := registry.ListSavedAccounts(dataDir)
+		rec, capErr := registry.CaptureCurrentAccount(dataDir, currentAg, "")
 		m.updateUI(func() {
 			if capErr != nil {
 				m.toast(i18n.T("t_accounts_guard_save_failed_abort"), i18n.FormatError(capErr), "error")
 				return
 			}
-			m.accountOverride = list
-			m.hasAccountOverride = true
+			m.upsertAccountOverride(rec)
+			if _, ok := m.findEnvByID(target.EnvID); !ok {
+				if p := m.agentPort(); p != nil {
+					p.RefreshAccounts()
+				}
+			}
 			m.switchSavedAccountAsync(target)
 		})
 	}()
@@ -504,10 +626,15 @@ func (m *Module) switchSavedAccountAsync(acc registry.SavedOAuthAccount) {
 	dataDir := m.dataDir()
 	snapDir := m.snapDir()
 	maxSnaps := m.cfg().EffectiveMaxSnapshots()
+	hasPort := m.agentPort() != nil
 
 	go func() {
 		res, err := registry.SwitchToSavedAccount(dataDir, snapDir, maxSnaps, acc, targetEnv)
-		list, _ := registry.ListSavedAccounts(dataDir)
+		var list []registry.SavedOAuthAccount
+		// RefreshAgents() already reloads ListSavedAccounts; only read directly when no AgentRuntimePort is wired.
+		if err == nil && !hasPort {
+			list, _ = registry.ListSavedAccounts(dataDir)
+		}
 		var reloadPlan *registry.ClientReloadPlan
 		if err == nil && (m.host == nil || !m.host.DisableDesktop()) {
 			pl := registry.EvaluateClientReload(registry.ClientReloadRequest{
@@ -553,13 +680,15 @@ func (m *Module) switchSavedAccountAsync(acc registry.SavedOAuthAccount) {
 				})
 				return
 			}
-			m.accountOverride = list
-			m.hasAccountOverride = true
+			if p := m.agentPort(); p != nil {
+				m.markAccountOverrideUsed(acc.ID, time.Now().UTC())
+				p.RefreshAgents()
+			} else {
+				m.accountOverride = list
+				m.hasAccountOverride = true
+			}
 			if m.host != nil {
 				m.host.RefreshChangeLogs()
-			}
-			if p := m.agentPort(); p != nil {
-				p.RefreshAgents()
 			}
 			m.toast(i18n.T("t_accounts_toast_switched_title"), firstNonEmpty(res.ReloadHint, acc.AgentName+" -> "+m.FormatAccountDisplay(acc.Account)), "success")
 			if reloadPlan != nil {
@@ -587,17 +716,19 @@ func (m *Module) deleteSavedAccountAsync(acc registry.SavedOAuthAccount) {
 	dataDir := m.dataDir()
 	go func() {
 		err := registry.DeleteSavedAccount(dataDir, acc.ID)
-		list, _ := registry.ListSavedAccounts(dataDir)
+		var (
+			list    []registry.SavedOAuthAccount
+			listErr error
+		)
+		if err == nil {
+			list, listErr = registry.ListSavedAccounts(dataDir)
+		}
 		m.updateUI(func() {
 			if err != nil {
 				m.toast(i18n.T("t_accounts_toast_remove_failed"), i18n.FormatError(err), "error")
 				return
 			}
-			m.accountOverride = list
-			m.hasAccountOverride = true
-			if p := m.agentPort(); p != nil {
-				p.RefreshAccounts()
-			}
+			m.applyFreshSavedAccounts(list, listErr)
 			m.toast(i18n.T("t_accounts_toast_removed"), m.FormatAccountDisplay(acc.Account), "info")
 		})
 	}()
@@ -607,6 +738,7 @@ func (m *Module) commitAccountNoteModal() {
 	id := m.noteModal.AccountID
 	note := strings.TrimSpace(m.noteModal.Note)
 	m.noteModal.Open = false
+	m.bumpModal()
 	if m.isDemo() {
 		saved := m.ensureMutableDemoAccounts()
 		for i := range saved {
@@ -615,23 +747,26 @@ func (m *Module) commitAccountNoteModal() {
 			}
 		}
 		m.accountOverride = saved
+		m.bumpList()
 		m.toast(i18n.T("t_accounts_toast_note_updated"), note, "success")
 		return
 	}
 	dataDir := m.dataDir()
 	go func() {
 		err := registry.UpdateSavedAccountNote(dataDir, id, note)
-		list, _ := registry.ListSavedAccounts(dataDir)
+		var (
+			list    []registry.SavedOAuthAccount
+			listErr error
+		)
+		if err == nil {
+			list, listErr = registry.ListSavedAccounts(dataDir)
+		}
 		m.updateUI(func() {
 			if err != nil {
 				m.toast(i18n.T("t_accounts_toast_note_update_failed"), i18n.FormatError(err), "error")
 				return
 			}
-			m.accountOverride = list
-			m.hasAccountOverride = true
-			if p := m.agentPort(); p != nil {
-				p.RefreshAccounts()
-			}
+			m.applyFreshSavedAccounts(list, listErr)
 			m.toast(i18n.T("t_accounts_toast_note_updated"), note, "success")
 		})
 	}()
@@ -648,10 +783,14 @@ func (m *Module) syncAccountToEnvAsync(acc registry.SavedOAuthAccount, targetEnv
 	dataDir := m.dataDir()
 	snapDir := m.snapDir()
 	maxSnaps := m.cfg().EffectiveMaxSnapshots()
+	hasPort := m.agentPort() != nil
 
 	go func() {
 		syncRes, err := registry.SyncAccountToEnv(dataDir, acc.ID, targetEnv, snapDir, maxSnaps)
-		list, _ := registry.ListSavedAccounts(dataDir)
+		var list []registry.SavedOAuthAccount
+		if err == nil && !hasPort {
+			list, _ = registry.ListSavedAccounts(dataDir)
+		}
 		var reloadPlan *registry.ClientReloadPlan
 		if err == nil && (m.host == nil || !m.host.DisableDesktop()) {
 			pl := registry.EvaluateClientReload(registry.ClientReloadRequest{
@@ -669,13 +808,14 @@ func (m *Module) syncAccountToEnvAsync(acc registry.SavedOAuthAccount, targetEnv
 				m.toast(i18n.T("t_accounts_sync_failed_title"), i18n.FormatError(err), "error")
 				return
 			}
-			m.accountOverride = list
-			m.hasAccountOverride = true
-			if m.host != nil {
-				m.host.RefreshChangeLogs()
-			}
 			if p := m.agentPort(); p != nil {
 				p.RefreshAgents()
+			} else {
+				m.accountOverride = list
+				m.hasAccountOverride = true
+			}
+			if m.host != nil {
+				m.host.RefreshChangeLogs()
 			}
 			m.toast(i18n.T("t_accounts_sync_success_title"), i18n.Tf("t_accounts_sync_success_desc", i18n.Args{
 				"account": m.FormatAccountDisplay(acc.Account),
@@ -767,22 +907,24 @@ func (m *Module) importVaultCryptoAsync(fromFile bool) {
 		} else {
 			blob = []byte(rawPayload)
 		}
-		var count int
+		var (
+			count   int
+			list    []registry.SavedOAuthAccount
+			listErr error
+		)
 		if err == nil {
 			count, err = registry.ImportEncryptedAccountVault(dataDir, pass, blob)
 		}
-		list, _ := registry.ListSavedAccounts(dataDir)
+		if err == nil {
+			list, listErr = registry.ListSavedAccounts(dataDir)
+		}
 		m.updateUI(func() {
 			st.Busy = false
 			if err != nil {
 				st.ErrMsg = i18n.FormatError(err)
 				return
 			}
-			m.accountOverride = list
-			m.hasAccountOverride = true
-			if p := m.agentPort(); p != nil {
-				p.RefreshAccounts()
-			}
+			m.applyFreshSavedAccounts(list, listErr)
 			st.StatusMsg = i18n.Tf("t_accounts_crypto_import_ok", i18n.Args{"count": count})
 			m.toast(i18n.T("t_accounts_crypto_import_ok_title"), st.StatusMsg, "success")
 		})

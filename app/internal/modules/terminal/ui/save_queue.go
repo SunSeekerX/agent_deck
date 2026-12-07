@@ -17,6 +17,7 @@ import (
 const (
 	saveParticipantWorkspaces = "terminal_workspaces"
 	saveParticipantArchives   = "terminal_archives"
+	saveParticipantThemes     = "terminal_custom_themes"
 )
 
 type workspacesSavePayload struct {
@@ -27,6 +28,11 @@ type workspacesSavePayload struct {
 type archivesSavePayload struct {
 	path string
 	list []termkit.ArchivedConversation
+}
+
+type customSchemesSavePayload struct {
+	path string
+	list []termkit.ColorScheme
 }
 
 func (m *Module) newWorkspacesSaveQueue() *uistore.SerialSaveQueue[workspacesSavePayload] {
@@ -79,12 +85,44 @@ func (m *Module) newArchivesSaveQueue() *uistore.SerialSaveQueue[archivesSavePay
 	return q
 }
 
+func (m *Module) newCustomSchemesSaveQueue() *uistore.SerialSaveQueue[customSchemesSavePayload] {
+	var q *uistore.SerialSaveQueue[customSchemesSavePayload]
+	q = uistore.NewSerialSaveQueue(
+		func(p customSchemesSavePayload) error {
+			saveFn := saveCustomSchemesAtomicFn
+			if saveFn == nil {
+				saveFn = termkit.SaveCustomSchemesAtomic
+			}
+			if err := saveFn(p.path, p.list); err != nil {
+				return fmt.Errorf("%s: %w", p.path, err)
+			}
+			// 仅在自定义配色文件原子落盘成功后再发布通知，确保工作台与 SSH 订阅者读到最新文件内容
+			m.updateUI(func() {
+				m.publishConfigChanged("terminal_themes")
+			})
+			return nil
+		},
+		func(seq uint64, _ bool, err error) {
+			m.updateUI(func() {
+				if !q.IsLatestError(seq) {
+					return
+				}
+				m.toast(i18n.T("t_terminal_toast_save_custom_themes_failed"), i18n.FormatError(err), "error")
+			})
+		},
+	)
+	return q
+}
+
 func (m *Module) registerSaveParticipants() {
 	if m.wsSavePart == nil {
 		m.wsSavePart = host.NewSerialSaveParticipant(nil, m.newWorkspacesSaveQueue)
 	}
 	if m.arcSavePart == nil {
 		m.arcSavePart = host.NewSerialSaveParticipant(nil, m.newArchivesSaveQueue)
+	}
+	if m.themesSavePart == nil {
+		m.themesSavePart = host.NewSerialSaveParticipant(nil, m.newCustomSchemesSaveQueue)
 	}
 	if m.host != nil && m.host.SaveQueues() != nil {
 		m.host.SaveQueues().Register(saveParticipantWorkspaces, host.FuncSaveParticipant{
@@ -112,6 +150,18 @@ func (m *Module) registerSaveParticipants() {
 			ReopenFn: func() {
 				m.quitDiscarded = false
 				m.arcSavePart.Reopen()
+			},
+		})
+		m.host.SaveQueues().Register(saveParticipantThemes, host.FuncSaveParticipant{
+			FlushFn: m.themesSavePart.Flush,
+			RetryFn: m.themesSavePart.RetryLatest,
+			DiscardFn: func() {
+				m.quitDiscarded = true
+				m.themesSavePart.Discard()
+			},
+			ReopenFn: func() {
+				m.quitDiscarded = false
+				m.themesSavePart.Reopen()
 			},
 		})
 	}
@@ -158,9 +208,11 @@ func (m *Module) loadTerminalCommanderData() {
 	if arcPath != "" {
 		if list, err := termkit.LoadArchives(arcPath); err == nil {
 			m.ws.Archives = list
+			m.bumpArchivesRev()
 		}
 	}
 	m.syncTerminalNextSeqFromPersisted()
+	m.restorePersistedTerminalSessions()
 }
 
 func (m *Module) syncTerminalNextSeqFromPersisted() {
@@ -302,7 +354,7 @@ func (m *Module) saveTerminalArchivesAsync() {
 	q.Enqueue(archivesSavePayload{path: path, list: copied}, 0)
 }
 
-// FlushTerminalCommanderSaves 同步等待全部在途项目分组与次抛归档写盘任务完成（用于应用优雅退出前防丢数据）
+// FlushTerminalCommanderSaves 同步等待全部在途项目分组、次抛归档与自定义配色写盘任务完成（用于应用优雅退出前防丢数据）
 func (m *Module) FlushTerminalCommanderSaves() error {
 	var errs []error
 	if m.wsSavePart != nil {
@@ -312,6 +364,11 @@ func (m *Module) FlushTerminalCommanderSaves() error {
 	}
 	if m.arcSavePart != nil {
 		if err := m.arcSavePart.Flush(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if m.themesSavePart != nil {
+		if err := m.themesSavePart.Flush(); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -357,6 +414,7 @@ func (m *Module) prepareTerminalQuitArchives() {
 		if len(m.ws.Archives) > 200 {
 			m.ws.Archives = m.ws.Archives[:200]
 		}
+		m.bumpArchivesRev()
 		m.saveTerminalArchivesAsync()
 	}
 }
@@ -375,10 +433,15 @@ func (m *Module) RetryLatestTerminalCommanderSaves() error {
 			errs = append(errs, err)
 		}
 	}
+	if m.themesSavePart != nil {
+		if err := m.themesSavePart.RetryLatest(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
 }
 
-// DiscardTerminalCommanderSaves 关闭队列并放弃全部尚未落盘的终端项目/归档快照。
+// DiscardTerminalCommanderSaves 关闭队列并放弃全部尚未落盘的终端项目/归档/自定义配色快照。
 func (m *Module) DiscardTerminalCommanderSaves() {
 	m.quitDiscarded = true
 	if m.wsSavePart != nil {
@@ -387,9 +450,12 @@ func (m *Module) DiscardTerminalCommanderSaves() {
 	if m.arcSavePart != nil {
 		m.arcSavePart.Discard()
 	}
+	if m.themesSavePart != nil {
+		m.themesSavePart.Discard()
+	}
 }
 
-// ReopenTerminalCommanderSaves 在用户取消退出后恢复项目分组与归档落盘通道。
+// ReopenTerminalCommanderSaves 在用户取消退出后恢复项目分组、归档与自定义配色落盘通道。
 func (m *Module) ReopenTerminalCommanderSaves() {
 	m.quitDiscarded = false
 	if m.wsSavePart != nil {
@@ -397,5 +463,8 @@ func (m *Module) ReopenTerminalCommanderSaves() {
 	}
 	if m.arcSavePart != nil {
 		m.arcSavePart.Reopen()
+	}
+	if m.themesSavePart != nil {
+		m.themesSavePart.Reopen()
 	}
 }

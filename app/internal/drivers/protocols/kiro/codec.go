@@ -109,6 +109,65 @@ func (c *Codec) PatchSameProtocolBody(body []byte, reqModel, targetModel string)
 	return patched
 }
 
+type kiroUsageInnerWire struct {
+	InputTokens           int64 `json:"inputTokens"`
+	InputTokensSnake      int64 `json:"input_tokens"`
+	OutputTokens          int64 `json:"outputTokens"`
+	OutputTokensSnake     int64 `json:"output_tokens"`
+	CacheReadInputTokens  int64 `json:"cacheReadInputTokens"`
+	CacheWriteInputTokens int64 `json:"cacheWriteInputTokens"`
+	ReasoningTokens       int64 `json:"reasoningTokens"`
+}
+
+func (u kiroUsageInnerWire) toIR() ir.Usage {
+	in := u.InputTokens
+	if in == 0 {
+		in = u.InputTokensSnake
+	}
+	out := u.OutputTokens
+	if out == 0 {
+		out = u.OutputTokensSnake
+	}
+	return ir.Usage{
+		InputTokens:      in,
+		OutputTokens:     out,
+		CacheReadTokens:  u.CacheReadInputTokens,
+		CacheWriteTokens: u.CacheWriteInputTokens,
+		ReasoningTokens:  u.ReasoningTokens,
+	}
+}
+
+func extractKiroUsageBytes(raw []byte) ir.Usage {
+	if !bytes.Contains(raw, []byte("Token")) && !bytes.Contains(raw, []byte("token")) && !bytes.Contains(raw, []byte("usage")) && !ir.ContainsJSONEscapedIdent(raw) {
+		return ir.Usage{}
+	}
+	var doc struct {
+		Usage             *kiroUsageInnerWire `json:"usage"`
+		InputTokens       int64               `json:"inputTokens"`
+		InputTokensSnake  int64               `json:"input_tokens"`
+		OutputTokens      int64               `json:"outputTokens"`
+		OutputTokensSnake int64               `json:"output_tokens"`
+	}
+	if err := json.Unmarshal(raw, &doc); err == nil {
+		if doc.Usage != nil {
+			return doc.Usage.toIR()
+		}
+		in := doc.InputTokens
+		if in == 0 {
+			in = doc.InputTokensSnake
+		}
+		out := doc.OutputTokens
+		if out == 0 {
+			out = doc.OutputTokensSnake
+		}
+		return ir.Usage{InputTokens: in, OutputTokens: out}
+	}
+	if m, err := ir.DecodeJSONMap(raw); err == nil {
+		return extractKiroUsageFromMap(m)
+	}
+	return ir.Usage{}
+}
+
 // ExtractUsage 从 Kiro AWS EventStream 二进制载荷或 JSON 响应中提取 Usage。
 func (c *Codec) ExtractUsage(body []byte) ir.Usage {
 	if len(body) == 0 {
@@ -116,9 +175,7 @@ func (c *Codec) ExtractUsage(body []byte) ir.Usage {
 	}
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
-		if m, err := ir.DecodeJSONMap(trimmed); err == nil {
-			return extractKiroUsageFromMap(m)
-		}
+		return extractKiroUsageBytes(trimmed)
 	}
 	frames, err := DecodeEventStreamAll(body)
 	if err != nil && len(frames) == 0 {
@@ -129,11 +186,7 @@ func (c *Codec) ExtractUsage(body []byte) ir.Usage {
 		if len(f.Payload) == 0 {
 			continue
 		}
-		m, merr := ir.DecodeJSONMap(f.Payload)
-		if merr != nil {
-			continue
-		}
-		u := extractKiroUsageFromMap(m)
+		u := extractKiroUsageBytes(f.Payload)
 		if u.InputTokens > 0 {
 			usage.InputTokens = u.InputTokens
 		}
@@ -184,19 +237,67 @@ func extractKiroUsageFromMap(m map[string]any) ir.Usage {
 	return out
 }
 
+type kiroToolSpecWire struct {
+	ToolSpecification *struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		InputSchema *struct {
+			JSON json.RawMessage `json:"json"`
+		} `json:"inputSchema"`
+	} `json:"toolSpecification"`
+}
+
+type kiroToolResultWire struct {
+	ToolUseID string `json:"toolUseId"`
+	Status    string `json:"status"`
+	Content   []struct {
+		Text string `json:"text"`
+	} `json:"content"`
+}
+
+type kiroUserInputWire struct {
+	Content                 string `json:"content"`
+	ModelID                 string `json:"modelId"`
+	UserInputMessageContext *struct {
+		Tools       []kiroToolSpecWire   `json:"tools"`
+		ToolResults []kiroToolResultWire `json:"toolResults"`
+	} `json:"userInputMessageContext"`
+}
+
+type kiroAssistantMsgWire struct {
+	Content  string `json:"content"`
+	ToolUses []struct {
+		ToolUseID string          `json:"toolUseId"`
+		Name      string          `json:"name"`
+		Input     json.RawMessage `json:"input"`
+	} `json:"toolUses"`
+}
+
+type kiroConversationStateWire struct {
+	ConversationID  string `json:"conversationId"`
+	ChatTriggerType string `json:"chatTriggerType"`
+	History         []struct {
+		UserInputMessage         *kiroUserInputWire    `json:"userInputMessage"`
+		AssistantResponseMessage *kiroAssistantMsgWire `json:"assistantResponseMessage"`
+	} `json:"history"`
+	CurrentMessage *struct {
+		UserInputMessage *kiroUserInputWire `json:"userInputMessage"`
+	} `json:"currentMessage"`
+}
+
 func (c *Codec) DecodeRequest(body []byte, model string, isStream bool) (*ir.CanonicalRequest, error) {
-	doc, err := ir.DecodeJSONMap(body)
+	rawTop, err := ir.DecodeRawMap(body)
 	if err != nil {
 		return nil, fmt.Errorf("decode kiro request: %w", err)
 	}
-	rawTop, err := ir.DecodeRawMap(body)
-	if err != nil {
-		return nil, fmt.Errorf("decode kiro raw fields: %w", err)
-	}
 
-	state := ir.AsMap(doc["conversationState"])
-	if state == nil {
+	rawState := bytes.TrimSpace(rawTop["conversationState"])
+	if len(rawState) == 0 || rawState[0] != '{' {
 		return nil, fmt.Errorf("decode kiro request: missing conversationState")
+	}
+	var state kiroConversationStateWire
+	if err := json.Unmarshal(rawState, &state); err != nil {
+		return nil, fmt.Errorf("decode kiro request: %w", err)
 	}
 
 	out := &ir.CanonicalRequest{
@@ -205,54 +306,49 @@ func (c *Codec) DecodeRequest(body []byte, model string, isStream bool) (*ir.Can
 		Stream:         isStream,
 	}
 
-	for _, rawH := range ir.AsSlice(state["history"]) {
-		hm := ir.AsMap(rawH)
-		if hm == nil {
-			continue
-		}
-		if uim := ir.AsMap(hm["userInputMessage"]); uim != nil {
+	for _, hm := range state.History {
+		if hm.UserInputMessage != nil {
 			if out.Model == "" {
-				out.Model = strings.TrimSpace(ir.AsString(uim["modelId"]))
+				out.Model = strings.TrimSpace(hm.UserInputMessage.ModelID)
 			}
-			if msg, ok := decodeKiroUserInput(uim); ok {
+			if msg, ok := decodeKiroUserInputWire(hm.UserInputMessage); ok {
 				out.Messages = append(out.Messages, msg)
 			}
 		}
-		if arm := ir.AsMap(hm["assistantResponseMessage"]); arm != nil {
-			if msg, ok := decodeKiroAssistantMsg(arm); ok {
+		if hm.AssistantResponseMessage != nil {
+			if msg, ok := decodeKiroAssistantMsgWire(hm.AssistantResponseMessage); ok {
 				out.Messages = append(out.Messages, msg)
 			}
 		}
 	}
 
-	if cur := ir.AsMap(state["currentMessage"]); cur != nil {
-		if uim := ir.AsMap(cur["userInputMessage"]); uim != nil {
-			if mid := strings.TrimSpace(ir.AsString(uim["modelId"])); mid != "" {
-				out.Model = mid
-			}
-			if ctxObj := ir.AsMap(uim["userInputMessageContext"]); ctxObj != nil {
-				out.Tools = decodeKiroTools(ir.AsSlice(ctxObj["tools"]))
-			}
-			if msg, ok := decodeKiroUserInput(uim); ok {
-				out.Messages = append(out.Messages, msg)
-			}
+	if state.CurrentMessage != nil && state.CurrentMessage.UserInputMessage != nil {
+		uim := state.CurrentMessage.UserInputMessage
+		if mid := strings.TrimSpace(uim.ModelID); mid != "" {
+			out.Model = mid
+		}
+		if uim.UserInputMessageContext != nil {
+			out.Tools = decodeKiroToolsWire(uim.UserInputMessageContext.Tools)
+		}
+		if msg, ok := decodeKiroUserInputWire(uim); ok {
+			out.Messages = append(out.Messages, msg)
 		}
 	}
 
 	out.RawExtras = ir.ExtractRawExtras(rawTop, "conversationState")
-	if convID := ir.AsString(state["conversationId"]); convID != "" {
+	if state.ConversationID != "" {
 		if out.RawExtras == nil {
 			out.RawExtras = make(map[string]json.RawMessage)
 		}
-		if b, merr := json.Marshal(convID); merr == nil {
+		if b, merr := json.Marshal(state.ConversationID); merr == nil {
 			out.RawExtras["_kiro_conversation_id"] = b
 		}
 	}
-	if trigger := ir.AsString(state["chatTriggerType"]); trigger != "" {
+	if state.ChatTriggerType != "" {
 		if out.RawExtras == nil {
 			out.RawExtras = make(map[string]json.RawMessage)
 		}
-		if b, merr := json.Marshal(trigger); merr == nil {
+		if b, merr := json.Marshal(state.ChatTriggerType); merr == nil {
 			out.RawExtras["_kiro_chat_trigger_type"] = b
 		}
 	}
@@ -586,32 +682,26 @@ func (c *Codec) EncodeResponse(resp *ir.CanonicalResponse, _ string) ([]byte, er
 	return out.Bytes(), nil
 }
 
-func decodeKiroUserInput(uim map[string]any) (ir.CanonicalMessage, bool) {
+func decodeKiroUserInputWire(uim *kiroUserInputWire) (ir.CanonicalMessage, bool) {
 	blocks := make([]ir.ContentBlock, 0, 2)
-	if ctxObj := ir.AsMap(uim["userInputMessageContext"]); ctxObj != nil {
-		for _, rawTR := range ir.AsSlice(ctxObj["toolResults"]) {
-			tr := ir.AsMap(rawTR)
-			if tr == nil {
-				continue
-			}
+	if uim.UserInputMessageContext != nil {
+		for _, tr := range uim.UserInputMessageContext.ToolResults {
 			var parts []string
-			for _, rawC := range ir.AsSlice(tr["content"]) {
-				if cm := ir.AsMap(rawC); cm != nil {
-					if t := ir.AsString(cm["text"]); t != "" {
-						parts = append(parts, t)
-					}
+			for _, cm := range tr.Content {
+				if cm.Text != "" {
+					parts = append(parts, cm.Text)
 				}
 			}
 			blocks = append(blocks, ir.ContentBlock{
 				Kind:       ir.BlockToolResult,
-				ToolCallID: ir.AsString(tr["toolUseId"]),
+				ToolCallID: tr.ToolUseID,
 				ToolOutput: strings.Join(parts, "\n"),
-				IsError:    strings.EqualFold(ir.AsString(tr["status"]), "error"),
+				IsError:    strings.EqualFold(tr.Status, "error"),
 			})
 		}
 	}
-	if text := ir.AsString(uim["content"]); text != "" {
-		blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockText, Text: text})
+	if uim.Content != "" {
+		blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockText, Text: uim.Content})
 	}
 	if len(blocks) == 0 {
 		return ir.CanonicalMessage{}, false
@@ -619,21 +709,17 @@ func decodeKiroUserInput(uim map[string]any) (ir.CanonicalMessage, bool) {
 	return ir.CanonicalMessage{Role: "user", Blocks: blocks}, true
 }
 
-func decodeKiroAssistantMsg(arm map[string]any) (ir.CanonicalMessage, bool) {
+func decodeKiroAssistantMsgWire(arm *kiroAssistantMsgWire) (ir.CanonicalMessage, bool) {
 	blocks := make([]ir.ContentBlock, 0, 2)
-	if text := ir.AsString(arm["content"]); text != "" {
-		blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockText, Text: text})
+	if arm.Content != "" {
+		blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockText, Text: arm.Content})
 	}
-	for _, rawTU := range ir.AsSlice(arm["toolUses"]) {
-		tu := ir.AsMap(rawTU)
-		if tu == nil {
-			continue
-		}
+	for _, tu := range arm.ToolUses {
 		blocks = append(blocks, ir.ContentBlock{
 			Kind:       ir.BlockToolUse,
-			ToolCallID: ir.AsString(tu["toolUseId"]),
-			ToolName:   ir.AsString(tu["name"]),
-			ToolInput:  ir.AsMapOrEmpty(tu["input"]),
+			ToolCallID: tu.ToolUseID,
+			ToolName:   tu.Name,
+			ToolInput:  ir.RawMapOrEmpty(tu.Input),
 		})
 	}
 	if len(blocks) == 0 {
@@ -642,32 +728,27 @@ func decodeKiroAssistantMsg(arm map[string]any) (ir.CanonicalMessage, bool) {
 	return ir.CanonicalMessage{Role: "assistant", Blocks: blocks}, true
 }
 
-func decodeKiroTools(rawTools []any) []ir.ToolDef {
+func decodeKiroToolsWire(rawTools []kiroToolSpecWire) []ir.ToolDef {
+	if len(rawTools) == 0 {
+		return nil
+	}
 	out := make([]ir.ToolDef, 0, len(rawTools))
-	for _, rawT := range rawTools {
-		tm := ir.AsMap(rawT)
-		if tm == nil {
-			continue
-		}
-		spec := ir.AsMap(tm["toolSpecification"])
-		if spec == nil {
-			continue
-		}
-		name := ir.AsString(spec["name"])
-		if name == "" {
+	for _, tm := range rawTools {
+		spec := tm.ToolSpecification
+		if spec == nil || spec.Name == "" {
 			continue
 		}
 		var schema map[string]any
-		if isObj := ir.AsMap(spec["inputSchema"]); isObj != nil {
-			schema = ir.AsMap(isObj["json"])
+		if spec.InputSchema != nil {
+			schema = ir.RawMap(spec.InputSchema.JSON)
 		}
 		if len(schema) == 0 {
 			schema = map[string]any{"type": "object", "properties": map[string]any{}}
 		}
 		out = append(out, ir.ToolDef{
 			Kind:        "function",
-			Name:        name,
-			Description: ir.AsString(spec["description"]),
+			Name:        spec.Name,
+			Description: spec.Description,
 			InputSchema: schema,
 		})
 	}
@@ -806,22 +887,23 @@ func collectTextBlocks(blocks []ir.ContentBlock, stripBilling bool) string {
 
 // ExtractRequestMeta 从 Kiro conversationState 嵌套载荷中提取 modelId。
 func (c *Codec) ExtractRequestMeta(body []byte) (string, bool) {
-	doc, err := ir.DecodeJSONMap(body)
-	if err != nil {
+	if !bytes.Contains(body, []byte("conversationState")) {
 		return "", false
 	}
-	state := ir.AsMap(doc["conversationState"])
-	if state == nil {
+	var doc struct {
+		ConversationState *struct {
+			CurrentMessage *struct {
+				UserInputMessage *struct {
+					ModelID string `json:"modelId"`
+				} `json:"userInputMessage"`
+			} `json:"currentMessage"`
+		} `json:"conversationState"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil || doc.ConversationState == nil ||
+		doc.ConversationState.CurrentMessage == nil || doc.ConversationState.CurrentMessage.UserInputMessage == nil {
 		return "", false
 	}
-	if cur := ir.AsMap(state["currentMessage"]); cur != nil {
-		if uim := ir.AsMap(cur["userInputMessage"]); uim != nil {
-			if mid := strings.TrimSpace(ir.AsString(uim["modelId"])); mid != "" {
-				return mid, false
-			}
-		}
-	}
-	return "", false
+	return strings.TrimSpace(doc.ConversationState.CurrentMessage.UserInputMessage.ModelID), false
 }
 
 var (

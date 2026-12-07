@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"math"
 	"net/http"
@@ -18,6 +17,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	_ "github.com/mattn/go-sqlite3"
 	zvec "github.com/zvec-ai/zvec-go"
@@ -26,7 +26,7 @@ import (
 const (
 	embeddingDim     = 128
 	rrfK             = 60.0
-	ftsSchemaVersion = "v3_complete_body"
+	ftsSchemaVersion = "v4_compact_body_tokens"
 	zvecSchemaMarker = ".schema_v2_vec_only"
 	searchBatchBytes = 4 * 1024 * 1024
 )
@@ -181,6 +181,7 @@ type SearchEngine struct {
 	zvecDir       string
 	ftsPath       string
 	zvecCol       *zvec.Collection
+	zvecEnabled   bool
 	zvecActive    bool
 	rebuilt       bool
 	readOnly      bool
@@ -203,10 +204,21 @@ func OpenSearchEngine(zvecDir, ftsDBPath string, enableZvec bool) (*SearchEngine
 	}
 
 	rebuilt := false
+	migrationDeferred := false
+	var preservedDocs []preservedSearchDoc
 	if ftsDBPath != ":memory:" {
 		if needsFTSRebuild(ftsDBPath) {
-			removeSQLiteFiles(ftsDBPath)
-			rebuilt = true
+			var snapErr error
+			preservedDocs, snapErr = snapshotNonSessionDocsFromPath(ftsDBPath)
+			if snapErr != nil {
+				// 无法安全恢复非会话正文词项时绝不删除旧库，延迟到下次启动再迁移
+				migrationDeferred = true
+			} else if rebuildErr := replaceCompactFTSFile(ftsDBPath, preservedDocs); rebuildErr == nil {
+				rebuilt = true
+			} else {
+				// 旧库被占用删除失败时保持原 schema_version，避免误标 v4 导致永久跳过迁移
+				migrationDeferred = true
+			}
 		}
 	}
 
@@ -216,17 +228,18 @@ func OpenSearchEngine(zvecDir, ftsDBPath string, enableZvec bool) (*SearchEngine
 	}
 
 	se := &SearchEngine{
-		zvecDir: zvecDir,
-		ftsPath: ftsDBPath,
-		ftsDB:   ftsDB,
-		rebuilt: rebuilt,
+		zvecDir:     zvecDir,
+		ftsPath:     ftsDBPath,
+		ftsDB:       ftsDB,
+		zvecEnabled: enableZvec && strings.TrimSpace(zvecDir) != "" && ftsDBPath != ":memory:",
+		rebuilt:     rebuilt,
 	}
-	if err := se.initFTSSchema(); err != nil {
+	if err := se.initFTSSchemaWithVersion(!migrationDeferred); err != nil {
 		_ = ftsDB.Close()
 		return nil, err
 	}
 
-	if enableZvec && strings.TrimSpace(zvecDir) != "" && ftsDBPath != ":memory:" {
+	if se.zvecEnabled {
 		if ok, _ := ensureZvecInitialized(); ok {
 			col, zRebuilt, zerr := openOrCreateZvecCollection(zvecDir)
 			if zerr == nil && col != nil {
@@ -237,6 +250,10 @@ func OpenSearchEngine(zvecDir, ftsDBPath string, enableZvec bool) (*SearchEngine
 				}
 			}
 		}
+	}
+
+	if rebuilt {
+		se.restorePreservedVectors(preservedDocs)
 	}
 
 	return se, nil
@@ -435,6 +452,7 @@ func openFTSDB(ftsDBPath string) (*sql.DB, error) {
 	}
 	ftsDB.SetMaxOpenConns(1)
 	if ftsDBPath != ":memory:" {
+		_, _ = ftsDB.Exec(`PRAGMA auto_vacuum = INCREMENTAL;`)
 		_, _ = ftsDB.Exec(`PRAGMA temp_store = MEMORY;`)
 		_, _ = ftsDB.Exec(`PRAGMA cache_size = -16000;`)
 		_, _ = ftsDB.Exec(`PRAGMA journal_size_limit = 8388608;`)
@@ -448,7 +466,7 @@ func needsFTSRebuild(ftsDBPath string) bool {
 	if err != nil || info.IsDir() || info.Size() == 0 {
 		return false
 	}
-	db, err := sql.Open("sqlite3", ftsDBPath+"?mode=ro&_busy_timeout=2000")
+	db, err := sql.Open("sqlite3", sqliteReadOnlyURI(ftsDBPath))
 	if err != nil {
 		return true
 	}
@@ -457,16 +475,21 @@ func needsFTSRebuild(ftsDBPath string) bool {
 	if err := db.QueryRow(`SELECT val FROM search_meta WHERE key = 'schema_version'`).Scan(&ver); err != nil {
 		return true
 	}
-	return ver != ftsSchemaVersion
-}
-
-func removeSQLiteFiles(dbPath string) {
-	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
-		_ = os.Remove(dbPath + suffix)
+	if ver != ftsSchemaVersion {
+		return true
 	}
+	var legacyTable string
+	if db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='search_fts_body'`).Scan(&legacyTable) == nil && legacyTable != "" {
+		return true
+	}
+	return false
 }
 
 func (s *SearchEngine) initFTSSchema() error {
+	return s.initFTSSchemaWithVersion(true)
+}
+
+func (s *SearchEngine) initFTSSchemaWithVersion(markCurrent bool) error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS search_meta (
 			key TEXT PRIMARY KEY,
@@ -502,9 +525,6 @@ func (s *SearchEngine) initFTSSchema() error {
 			contentless_delete=1,
 			detail=none
 		);`,
-		`CREATE VIRTUAL TABLE IF NOT EXISTS search_fts_body USING fts5(
-			body, tokenize='trigram', content='', contentless_delete=1
-		);`,
 		`CREATE TABLE IF NOT EXISTS sessions_meta (
 			session_key TEXT PRIMARY KEY,
 			agent_id TEXT NOT NULL DEFAULT '',
@@ -529,15 +549,28 @@ func (s *SearchEngine) initFTSSchema() error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_mirror_sessions_active ON sessions_meta(last_active_at DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_mirror_sessions_agent_env ON sessions_meta(agent_id, env_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_meta_session_id ON sessions_meta(session_id);`,
 		`CREATE VIRTUAL TABLE IF NOT EXISTS search_fts_body_tokens USING fts5(
 			tokens, tokenize='unicode61', content='', contentless_delete=1, detail=none
 		);`,
-		`INSERT INTO search_meta(key, val) VALUES('schema_version', '` + ftsSchemaVersion + `')
-		 ON CONFLICT(key) DO UPDATE SET val = excluded.val;`,
+		// 仅保存非 session 文档（如 ssh_log / rule / skill）的紧凑正文词项，确保瘦身重建时不丢失无外部源文件的检索记录。
+		`CREATE TABLE IF NOT EXISTS search_preserved_bodies (
+			doc_key TEXT PRIMARY KEY,
+			body_tokens TEXT NOT NULL DEFAULT ''
+		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.ftsDB.Exec(stmt); err != nil {
 			return fmt.Errorf("failed to initialize FTS5 search tables: %w", err)
+		}
+	}
+	if markCurrent {
+		var legacyTable string
+		hasLegacy := s.ftsDB.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='search_fts_body'`).Scan(&legacyTable) == nil && legacyTable != ""
+		if !hasLegacy {
+			if _, err := s.ftsDB.Exec(`INSERT INTO search_meta(key, val) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET val = excluded.val;`, ftsSchemaVersion); err != nil {
+				return fmt.Errorf("failed to update FTS5 schema version: %w", err)
+			}
 		}
 	}
 	return nil
@@ -696,8 +729,15 @@ func (s *SearchEngine) UpsertDocsBatch(docs []SearchDoc) error {
 	}
 	for start := 0; start < len(prepared); {
 		end, size := start, 0
-		for end < len(prepared) && end-start < 32 {
+		maxBatch := 256
+		for end < len(prepared) && end-start < maxBatch {
 			d := prepared[end]
+			if len(d.Body) > 0 && maxBatch > 32 {
+				if end-start >= 32 {
+					break
+				}
+				maxBatch = 32
+			}
 			n := len(d.Title) + len(d.Summary) + len(d.ProjectDir) + len(d.Body)
 			if end > start && size+n > searchBatchBytes {
 				break
@@ -713,7 +753,75 @@ func (s *SearchEngine) UpsertDocsBatch(docs []SearchDoc) error {
 	return nil
 }
 
+type preparedSearchDoc struct {
+	doc        SearchDoc
+	metaTokens string
+	bodyTokens string
+	bodyReady  bool
+	emb        []float32
+	embBytes   []byte
+}
+
 func (s *SearchEngine) upsertDocsTransaction(docs []SearchDoc) error {
+	s.mu.RLock()
+	readOnly, closed, dbNil := s.readOnly, s.closed, s.ftsDB == nil
+	s.mu.RUnlock()
+	if readOnly {
+		return fmt.Errorf("search engine is opened in read-only mode")
+	}
+	if closed || dbNil {
+		return fmt.Errorf("搜索引擎已关闭")
+	}
+
+	// 在写锁之外完成分词、去噪与 128 维特征向量计算，避免长会话正文预处理阻塞并发检索
+	prepped := make([]preparedSearchDoc, 0, len(docs))
+	for _, d := range docs {
+		d.Key = strings.TrimSpace(d.Key)
+		if d.Key == "" {
+			continue
+		}
+		if d.DocType == "" {
+			d.DocType = "session"
+		}
+		metaText := strings.Join([]string{d.Title, d.Summary, d.ProjectDir}, "\n")
+		metaTokens := buildSearchTokens(metaText)
+
+		var bodyTokens string
+		bodyReady := false
+		if !d.PreserveBody {
+			bodyTokens = buildBodySearchTokens(d.Body)
+			bodyReady = true
+		} else if strings.TrimSpace(d.Body) == "" {
+			bodyReady = true
+		}
+
+		var emb []float32
+		var embBytes []byte
+		if len(d.Embedding) > 0 {
+			if norm, ok := projectAndNormalizeEmbedding(d.Embedding, embeddingDim); ok {
+				emb = norm
+			}
+		}
+		if len(emb) != embeddingDim && !d.PreserveBody {
+			emb = EmbedText128(metaTokens + " " + bodyTokens)
+		}
+		if len(emb) == embeddingDim {
+			embBytes = encodeSearchEmbedding(emb)
+		}
+
+		prepped = append(prepped, preparedSearchDoc{
+			doc:        d,
+			metaTokens: metaTokens,
+			bodyTokens: bodyTokens,
+			bodyReady:  bodyReady,
+			emb:        emb,
+			embBytes:   embBytes,
+		})
+	}
+	if len(prepped) == 0 {
+		return nil
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.readOnly {
@@ -728,54 +836,124 @@ func (s *SearchEngine) upsertDocsTransaction(docs []SearchDoc) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	stmtSelect, err := tx.Prepare(`SELECT doc_id, embedding FROM search_docs WHERE doc_key = ?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmtSelect.Close() }()
+
+	stmtUpdateDoc, err := tx.Prepare(`UPDATE search_docs SET doc_type=?, agent_id=?, env_id=?, project_dir=?, title=?, summary=?, embedding=? WHERE doc_id=?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmtUpdateDoc.Close() }()
+
+	stmtInsertDoc, err := tx.Prepare(`INSERT INTO search_docs(doc_key,doc_type,agent_id,env_id,project_dir,title,summary,embedding) VALUES(?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmtInsertDoc.Close() }()
+
+	stmtDelTrigram, err := tx.Prepare(`DELETE FROM search_fts_trigram WHERE rowid=?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmtDelTrigram.Close() }()
+
+	stmtDelTokens, err := tx.Prepare(`DELETE FROM search_fts_tokens WHERE rowid=?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmtDelTokens.Close() }()
+
+	stmtInsTrigram, err := tx.Prepare(`INSERT INTO search_fts_trigram(rowid,title,summary,project_dir,snippet) VALUES(?,?,?,?,?)`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmtInsTrigram.Close() }()
+
+	stmtInsTokens, err := tx.Prepare(`INSERT INTO search_fts_tokens(rowid,tokens) VALUES(?,?)`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmtInsTokens.Close() }()
+
+	stmtDelBodyTokens, err := tx.Prepare(`DELETE FROM search_fts_body_tokens WHERE rowid=?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmtDelBodyTokens.Close() }()
+
+	stmtInsBodyTokens, err := tx.Prepare(`INSERT INTO search_fts_body_tokens(rowid,tokens) VALUES(?,?)`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmtInsBodyTokens.Close() }()
+
+	stmtUpsertPreserved, err := tx.Prepare(`INSERT INTO search_preserved_bodies(doc_key, body_tokens) VALUES(?, ?) ON CONFLICT(doc_key) DO UPDATE SET body_tokens=excluded.body_tokens`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmtUpsertPreserved.Close() }()
+
+	stmtDelPreserved, err := tx.Prepare(`DELETE FROM search_preserved_bodies WHERE doc_key=?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmtDelPreserved.Close() }()
+
 	var zdocs []*zvec.Doc
+	if s.zvecActive && s.zvecCol != nil {
+		zdocs = make([]*zvec.Doc, 0, len(prepped))
+	}
 	defer func() {
 		for _, doc := range zdocs {
 			doc.Destroy()
 		}
 	}()
-	for _, d := range docs {
-		d.Key = strings.TrimSpace(d.Key)
-		if d.Key == "" {
-			continue
-		}
-		if d.DocType == "" {
-			d.DocType = "session"
-		}
+
+	for i := range prepped {
+		p := &prepped[i]
+		d := p.doc
+
 		var docID int64
 		var oldEmbedding []byte
-		err := tx.QueryRow(`SELECT doc_id, embedding FROM search_docs WHERE doc_key = ?`, d.Key).Scan(&docID, &oldEmbedding)
+		err := stmtSelect.QueryRow(d.Key).Scan(&docID, &oldEmbedding)
 		existed := err == nil
 		if err != nil && err != sql.ErrNoRows {
 			return err
 		}
-		metaText := strings.Join([]string{d.Title, d.Summary, d.ProjectDir}, "\n")
-		metaTokens := buildSearchTokens(metaText)
-		var bodyTokens string
-		if !d.PreserveBody || !existed {
-			bodyTokens = buildSearchTokens(d.Body)
+
+		bodyTokens := p.bodyTokens
+		if (!d.PreserveBody || !existed) && !p.bodyReady {
+			bodyTokens = buildBodySearchTokens(d.Body)
 		}
-		var emb []float32
-		if len(d.Embedding) > 0 {
-			if norm, ok := projectAndNormalizeEmbedding(d.Embedding, embeddingDim); ok {
-				emb = norm
-			}
-		}
+
+		emb := p.emb
+		embBytes := p.embBytes
 		if len(emb) != embeddingDim && d.PreserveBody && existed {
 			emb = decodeSearchEmbedding(oldEmbedding)
+			if len(emb) == embeddingDim {
+				embBytes = oldEmbedding
+			}
 		}
 		if len(emb) != embeddingDim {
-			emb = EmbedText128(metaTokens + " " + bodyTokens)
+			emb = EmbedText128(p.metaTokens + " " + bodyTokens)
+			embBytes = encodeSearchEmbedding(emb)
 		}
-		embBytes := encodeSearchEmbedding(emb)
+
 		if existed {
-			if _, err := tx.Exec(`UPDATE search_docs SET doc_type=?, agent_id=?, env_id=?, project_dir=?, title=?, summary=?, embedding=? WHERE doc_id=?`,
-				d.DocType, d.AgentID, d.EnvID, d.ProjectDir, d.Title, d.Summary, embBytes, docID); err != nil {
+			if _, err := stmtUpdateDoc.Exec(d.DocType, d.AgentID, d.EnvID, d.ProjectDir, d.Title, d.Summary, embBytes, docID); err != nil {
+				return err
+			}
+			if _, err := stmtDelTrigram.Exec(docID); err != nil {
+				return err
+			}
+			if _, err := stmtDelTokens.Exec(docID); err != nil {
 				return err
 			}
 		} else {
-			res, err := tx.Exec(`INSERT INTO search_docs(doc_key,doc_type,agent_id,env_id,project_dir,title,summary,embedding) VALUES(?,?,?,?,?,?,?,?)`,
-				d.Key, d.DocType, d.AgentID, d.EnvID, d.ProjectDir, d.Title, d.Summary, embBytes)
+			res, err := stmtInsertDoc.Exec(d.Key, d.DocType, d.AgentID, d.EnvID, d.ProjectDir, d.Title, d.Summary, embBytes)
 			if err != nil {
 				return err
 			}
@@ -784,29 +962,31 @@ func (s *SearchEngine) upsertDocsTransaction(docs []SearchDoc) error {
 				return err
 			}
 		}
-		for _, table := range []string{"search_fts_trigram", "search_fts_tokens"} {
-			if _, err := tx.Exec("DELETE FROM "+table+" WHERE rowid=?", docID); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.Exec(`INSERT INTO search_fts_trigram(rowid,title,summary,project_dir,snippet) VALUES(?,?,?,?,?)`,
-			docID, d.Title, d.Summary, d.ProjectDir, ""); err != nil {
+		if _, err := stmtInsTrigram.Exec(docID, d.Title, d.Summary, d.ProjectDir, ""); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT INTO search_fts_tokens(rowid,tokens) VALUES(?,?)`, docID, metaTokens); err != nil {
+		if _, err := stmtInsTokens.Exec(docID, p.metaTokens); err != nil {
 			return err
 		}
 		if !d.PreserveBody || !existed {
-			for _, table := range []string{"search_fts_body", "search_fts_body_tokens"} {
-				if _, err := tx.Exec("DELETE FROM "+table+" WHERE rowid=?", docID); err != nil {
+			if existed {
+				if _, err := stmtDelBodyTokens.Exec(docID); err != nil {
 					return err
 				}
 			}
-			if _, err := tx.Exec(`INSERT INTO search_fts_body(rowid,body) VALUES(?,?)`, docID, d.Body); err != nil {
+			if _, err := stmtInsBodyTokens.Exec(docID, bodyTokens); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(`INSERT INTO search_fts_body_tokens(rowid,tokens) VALUES(?,?)`, docID, bodyTokens); err != nil {
-				return err
+			if d.DocType != "session" {
+				if bodyTokens != "" {
+					if _, err := stmtUpsertPreserved.Exec(d.Key, bodyTokens); err != nil {
+						return err
+					}
+				} else if existed {
+					if _, err := stmtDelPreserved.Exec(d.Key); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		if s.zvecActive && s.zvecCol != nil {
@@ -890,10 +1070,13 @@ func (s *SearchEngine) DeleteDocsBatch(keys []string) error {
 		if err != nil {
 			return err
 		}
-		for _, table := range []string{"search_fts_trigram", "search_fts_tokens", "search_fts_body", "search_fts_body_tokens"} {
+		for _, table := range []string{"search_fts_trigram", "search_fts_tokens", "search_fts_body_tokens"} {
 			if _, err := tx.Exec("DELETE FROM "+table+" WHERE rowid=?", docID); err != nil {
 				return err
 			}
+		}
+		if _, err := tx.Exec(`DELETE FROM search_preserved_bodies WHERE doc_key=?`, key); err != nil {
+			return err
 		}
 		if _, err := tx.Exec(`DELETE FROM search_docs WHERE doc_id=?`, docID); err != nil {
 			return err
@@ -1002,16 +1185,24 @@ func (s *SearchEngine) Search(q HybridQuery) ([]SearchHit, error) {
 		return nil, nil
 	}
 
-	// 若指定了过滤维度，用 search_docs 元数据做一次精准二次过滤
-	var allowed map[string]bool
-	if strings.TrimSpace(q.EnvPrefix) != "" || strings.TrimSpace(q.ProjectDir) != "" ||
-		strings.TrimSpace(q.AgentID) != "" || strings.TrimSpace(q.EnvID) != "" || strings.TrimSpace(q.DocType) != "" {
-		allowed = s.queryAllowedDocsLocked(q)
+	// queryFTS5Locked 已在同一把读锁下通过 JOIN search_docs + buildDocFilterSQL 完成存在性与标量过滤；
+	// 仅对纯向量召回（!item.hasFTS）的键回查 search_docs，避免 !zvecActive 时冗余二次查询。
+	var allowedVec map[string]bool
+	if s.zvecActive && s.zvecCol != nil {
+		var vecOnlyKeys []string
+		for key, item := range scores {
+			if !item.hasFTS {
+				vecOnlyKeys = append(vecOnlyKeys, key)
+			}
+		}
+		if len(vecOnlyKeys) > 0 {
+			allowedVec = s.queryAllowedDocsLocked(q, vecOnlyKeys)
+		}
 	}
 
 	hits := make([]SearchHit, 0, len(scores))
 	for k, item := range scores {
-		if allowed != nil && !allowed[k] {
+		if !item.hasFTS && !allowedVec[k] {
 			continue
 		}
 		kind := "fts"
@@ -1061,20 +1252,18 @@ func (s *SearchEngine) queryFTS5Locked(q HybridQuery, limit int) []string {
 		}
 	}
 
-	// 元数据与完整正文分别保留位置索引，任意位置的中文、代码和短语都可命中。
+	// 元数据（标题、摘要、路径）保留 trigram 任意子串索引；正文通过轻量去重词项表检索避免膨胀。
 	if len([]rune(text)) >= 3 {
 		expr := `"` + strings.ReplaceAll(text, `"`, `""`) + `"`
-		for _, table := range []string{"search_fts_trigram", "search_fts_body"} {
-			query := "SELECT d.doc_key FROM " + table + " t JOIN search_docs d ON d.doc_id=t.rowid WHERE " + table + " MATCH ?"
-			args := []any{expr}
-			if whereMeta != "" {
-				query += " AND " + whereMeta
-				args = append(args, metaArgs...)
-			}
-			query += " ORDER BY bm25(" + table + ") ASC LIMIT ?"
-			args = append(args, limit)
-			collect(query, args)
+		query := "SELECT d.doc_key FROM search_fts_trigram t JOIN search_docs d ON d.doc_id=t.rowid WHERE search_fts_trigram MATCH ?"
+		args := []any{expr}
+		if whereMeta != "" {
+			query += " AND " + whereMeta
+			args = append(args, metaArgs...)
 		}
+		query += " ORDER BY bm25(search_fts_trigram) ASC LIMIT ?"
+		args = append(args, limit)
+		collect(query, args)
 	}
 
 	// 每个词可位于标题或正文，按文档求交集，保留跨字段多词组合的语义。
@@ -1099,22 +1288,31 @@ func (s *SearchEngine) queryFTS5Locked(q HybridQuery, limit int) []string {
 	return ordered
 }
 
-func (s *SearchEngine) queryAllowedDocsLocked(q HybridQuery) map[string]bool {
+func (s *SearchEngine) queryAllowedDocsLocked(q HybridQuery, keys []string) map[string]bool {
 	whereMeta, metaArgs := buildDocFilterSQL("d", q)
-	if whereMeta == "" {
-		return nil
-	}
-	rows, err := s.ftsDB.Query("SELECT d.doc_key FROM search_docs d WHERE "+whereMeta, metaArgs...)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
 	out := make(map[string]bool, 64)
-	for rows.Next() {
-		var k string
-		if rows.Scan(&k) == nil {
-			out[k] = true
+	for start := 0; start < len(keys); start += 256 {
+		batch := keys[start:min(start+256, len(keys))]
+		args := make([]any, 0, len(batch)+len(metaArgs))
+		for _, key := range batch {
+			args = append(args, key)
 		}
+		query := "SELECT d.doc_key FROM search_docs d WHERE d.doc_key IN (" + strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",") + ")"
+		if whereMeta != "" {
+			query += " AND " + whereMeta
+			args = append(args, metaArgs...)
+		}
+		rows, err := s.ftsDB.Query(query, args...)
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var key string
+			if rows.Scan(&key) == nil {
+				out[key] = true
+			}
+		}
+		_ = rows.Close()
 	}
 	return out
 }
@@ -1238,11 +1436,466 @@ func (s *SearchEngine) Optimize() error {
 	if s.ftsDB != nil {
 		_, _ = s.ftsDB.Exec(`INSERT INTO search_fts_trigram(search_fts_trigram) VALUES('optimize');`)
 		_, _ = s.ftsDB.Exec(`INSERT INTO search_fts_tokens(search_fts_tokens) VALUES('optimize');`)
-		_, _ = s.ftsDB.Exec(`INSERT INTO search_fts_body(search_fts_body) VALUES('optimize');`)
 		_, _ = s.ftsDB.Exec(`INSERT INTO search_fts_body_tokens(search_fts_body_tokens) VALUES('optimize');`)
+		_, _ = s.ftsDB.Exec(`PRAGMA incremental_vacuum;`)
 		_, _ = s.ftsDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
 	}
 	return nil
+}
+
+type preservedSearchDoc struct {
+	DocID      int64
+	Key        string
+	DocType    string
+	AgentID    string
+	EnvID      string
+	ProjectDir string
+	Title      string
+	Summary    string
+	Embedding  []byte
+	BodyTokens string
+}
+
+// sqliteReadOnlyAllowTempURI 以 mode=ro 只读挂载主库文件，但刻意不设置 _query_only=1，
+// 以便连接在内存 temp 库中创建临时 fts5vocab 虚拟表恢复旧版正文倒排词项，同时绝不修改主库文件。
+func sqliteReadOnlyAllowTempURI(dbPath string) string {
+	slashPath := filepath.ToSlash(dbPath)
+	replacer := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23")
+	return "file:" + replacer.Replace(slashPath) + "?mode=ro&_busy_timeout=4000"
+}
+
+func snapshotNonSessionDocsFromPath(ftsDBPath string) ([]preservedSearchDoc, error) {
+	db, err := sql.Open("sqlite3", sqliteReadOnlyAllowTempURI(ftsDBPath))
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	// 强制单连接 + 内存临时库，确保 CREATE VIRTUAL TABLE temp._rebuild_body_vocab 与后续 SELECT 复用同一连接。
+	db.SetMaxOpenConns(1)
+	_, _ = db.Exec(`PRAGMA temp_store = MEMORY;`)
+	return snapshotNonSessionDocsFromDB(db)
+}
+
+func snapshotNonSessionDocsFromDB(db *sql.DB) ([]preservedSearchDoc, error) {
+	if db == nil {
+		return nil, nil
+	}
+	var docsTable string
+	if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='search_docs'`).Scan(&docsTable); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		// 无法读取 sqlite_master（如损坏文件）时允许继续走重建流程
+		return nil, nil
+	}
+	rows, err := db.Query(`SELECT doc_id, doc_key, doc_type, agent_id, env_id, project_dir, title, summary, embedding FROM search_docs WHERE doc_type <> 'session'`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query non-session search docs: %w", err)
+	}
+	var docs []preservedSearchDoc
+	for rows.Next() {
+		var d preservedSearchDoc
+		if rows.Scan(&d.DocID, &d.Key, &d.DocType, &d.AgentID, &d.EnvID, &d.ProjectDir, &d.Title, &d.Summary, &d.Embedding) != nil {
+			continue
+		}
+		if strings.TrimSpace(d.Key) != "" {
+			docs = append(docs, d)
+		}
+	}
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		return nil, fmt.Errorf("failed to scan non-session search docs: %w", rowsErr)
+	}
+	if len(docs) == 0 {
+		return nil, nil
+	}
+
+	// 1. 优先读取 search_preserved_bodies 中保存的精确正文词项
+	savedBodies := make(map[string]string, len(docs))
+	if bRows, bErr := db.Query(`SELECT doc_key, body_tokens FROM search_preserved_bodies`); bErr == nil {
+		for bRows.Next() {
+			var k, toks string
+			if bRows.Scan(&k, &toks) == nil && k != "" {
+				savedBodies[k] = toks
+			}
+		}
+		_ = bRows.Close()
+	}
+
+	var missingIDs []int64
+	for i := range docs {
+		if toks, ok := savedBodies[docs[i].Key]; ok && toks != "" {
+			docs[i].BodyTokens = toks
+		} else {
+			missingIDs = append(missingIDs, docs[i].DocID)
+		}
+	}
+
+	// 2. 兼容升级自旧版（尚未建立 search_preserved_bodies）的数据库：通过 SQLite fts5vocab 恢复已有正文倒排词项
+	if len(missingIDs) > 0 {
+		recovered, recErr := recoverBodyTokensViaVocab(db, missingIDs)
+		if recErr != nil {
+			return nil, recErr
+		}
+		for i := range docs {
+			if docs[i].BodyTokens == "" {
+				if toks := recovered[docs[i].DocID]; toks != "" {
+					docs[i].BodyTokens = toks
+				}
+			}
+		}
+	}
+	return docs, nil
+}
+
+func recoverBodyTokensViaVocab(db *sql.DB, docIDs []int64) (map[int64]string, error) {
+	out := make(map[int64]string, len(docIDs))
+	if db == nil || len(docIDs) == 0 {
+		return out, nil
+	}
+	var srcTables []string
+	for _, cand := range []string{"search_fts_body_tokens", "search_fts_body"} {
+		var name string
+		if db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, cand).Scan(&name) == nil && name == cand {
+			srcTables = append(srcTables, cand)
+		}
+	}
+	if len(srcTables) == 0 {
+		return out, nil
+	}
+
+	perDoc := make(map[int64][]string, len(docIDs))
+	seen := make(map[int64]map[string]struct{}, len(docIDs))
+	addTerm := func(id int64, term string) {
+		if term == "" {
+			return
+		}
+		m := seen[id]
+		if m == nil {
+			m = make(map[string]struct{}, 32)
+			seen[id] = m
+		}
+		if _, dup := m[term]; dup {
+			return
+		}
+		m[term] = struct{}{}
+		perDoc[id] = append(perDoc[id], term)
+	}
+
+	recoverFromTable := func(srcTable string, targetIDs []int64) error {
+		if len(targetIDs) == 0 {
+			return nil
+		}
+		var schema string
+		if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE name=?`, srcTable).Scan(&schema); err != nil {
+			return err
+		}
+		if strings.Contains(strings.ToLower(schema), "trigram") {
+			return recoverTrigramBodyTokens(db, srcTable, targetIDs, addTerm)
+		}
+		placeholders := make([]string, len(targetIDs))
+		idArgs := make([]any, len(targetIDs))
+		for i, id := range targetIDs {
+			placeholders[i] = "?"
+			idArgs[i] = id
+		}
+		inClause := strings.Join(placeholders, ",")
+
+		// 1. 优先尝试 fts5vocab(main, ..., instance)（适用于旧版 v3 等保留位置/列详情的 FTS5 表）
+		_, _ = db.Exec(`DROP TABLE IF EXISTS temp._rebuild_body_vocab`)
+		if _, err := db.Exec(`CREATE VIRTUAL TABLE temp._rebuild_body_vocab USING fts5vocab(main, ` + srcTable + `, instance)`); err == nil {
+			defer func() { _, _ = db.Exec(`DROP TABLE IF EXISTS temp._rebuild_body_vocab`) }()
+			q := `SELECT doc, term FROM temp._rebuild_body_vocab WHERE doc IN (` + inClause + `)`
+			rows, qerr := db.Query(q, idArgs...)
+			if qerr != nil {
+				return fmt.Errorf("failed to query fts5vocab instance table for %s: %w", srcTable, qerr)
+			}
+			for rows.Next() {
+				var id int64
+				var term string
+				if rows.Scan(&id, &term) == nil {
+					addTerm(id, term)
+				}
+			}
+			rerr := rows.Err()
+			_ = rows.Close()
+			if rerr != nil {
+				return fmt.Errorf("failed to scan fts5vocab instance rows for %s: %w", srcTable, rerr)
+			}
+			return nil
+		}
+
+		// 2. detail=none（如 v4 search_fts_body_tokens）不支持 instance 视图：
+		//    使用 row 视图枚举唯一词项，并通过批量 OR + 二分过滤精准反查目标非会话文档的倒排词项。
+		if _, err := db.Exec(`CREATE VIRTUAL TABLE temp._rebuild_body_vocab USING fts5vocab(main, ` + srcTable + `, row)`); err != nil {
+			return fmt.Errorf("failed to create temp fts5vocab table for %s: %w", srcTable, err)
+		}
+		defer func() { _, _ = db.Exec(`DROP TABLE IF EXISTS temp._rebuild_body_vocab`) }()
+
+		tRows, err := db.Query(`SELECT term FROM temp._rebuild_body_vocab`)
+		if err != nil {
+			return fmt.Errorf("failed to query fts5vocab row table for %s: %w", srcTable, err)
+		}
+		var allTerms []string
+		for tRows.Next() {
+			var term string
+			if tRows.Scan(&term) == nil && term != "" {
+				allTerms = append(allTerms, term)
+				if len(allTerms) >= 200000 {
+					break
+				}
+			}
+		}
+		tErr := tRows.Err()
+		_ = tRows.Close()
+		if tErr != nil {
+			return fmt.Errorf("failed to scan fts5vocab row table for %s: %w", srcTable, tErr)
+		}
+		if len(allTerms) == 0 {
+			return nil
+		}
+
+		matchSQL := `SELECT rowid FROM ` + srcTable + ` WHERE ` + srcTable + ` MATCH ? AND rowid IN (` + inClause + `)`
+		stmt, err := db.Prepare(matchSQL)
+		if err != nil {
+			return fmt.Errorf("failed to prepare fts5vocab match query for %s: %w", srcTable, err)
+		}
+		defer stmt.Close()
+
+		matchBatch := func(terms []string) []int64 {
+			var expr strings.Builder
+			for i, t := range terms {
+				if i > 0 {
+					expr.WriteString(" OR ")
+				}
+				expr.WriteByte('"')
+				expr.WriteString(strings.ReplaceAll(t, `"`, `""`))
+				expr.WriteByte('"')
+			}
+			args := make([]any, 0, 1+len(idArgs))
+			args = append(args, expr.String())
+			args = append(args, idArgs...)
+			rows, qerr := stmt.Query(args...)
+			if qerr != nil {
+				return nil
+			}
+			defer rows.Close()
+			var matched []int64
+			for rows.Next() {
+				var id int64
+				if rows.Scan(&id) == nil {
+					matched = append(matched, id)
+				}
+			}
+			return matched
+		}
+
+		var bisect func(terms []string)
+		bisect = func(terms []string) {
+			if len(terms) == 0 {
+				return
+			}
+			hits := matchBatch(terms)
+			if len(hits) == 0 {
+				return
+			}
+			if len(terms) == 1 {
+				for _, id := range hits {
+					addTerm(id, terms[0])
+				}
+				return
+			}
+			mid := len(terms) / 2
+			bisect(terms[:mid])
+			bisect(terms[mid:])
+		}
+
+		const batchSize = 64
+		for i := 0; i < len(allTerms); i += batchSize {
+			end := i + batchSize
+			if end > len(allTerms) {
+				end = len(allTerms)
+			}
+			bisect(allTerms[i:end])
+		}
+		return nil
+	}
+
+	// 依次扫描现存的新旧正文倒排表（延迟迁移后可能同时存在 search_fts_body_tokens 与旧版 search_fts_body），
+	// 对尚未恢复词项的文档继续回退扫描旧表，避免空新表遮蔽旧表词项。
+	pendingIDs := docIDs
+	for _, srcTable := range srcTables {
+		if err := recoverFromTable(srcTable, pendingIDs); err != nil {
+			return nil, err
+		}
+		nextPending := make([]int64, 0, len(pendingIDs))
+		for _, id := range pendingIDs {
+			if len(perDoc[id]) == 0 {
+				nextPending = append(nextPending, id)
+			}
+		}
+		pendingIDs = nextPending
+		if len(pendingIDs) == 0 {
+			break
+		}
+	}
+
+	for id, terms := range perDoc {
+		out[id] = strings.Join(terms, " ")
+	}
+	return out, nil
+}
+
+func (s *SearchEngine) restorePreservedDocsLocked(docs []preservedSearchDoc) error {
+	if s == nil || s.ftsDB == nil || len(docs) == 0 {
+		return nil
+	}
+	tx, err := s.ftsDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var zdocs []*zvec.Doc
+	defer func() {
+		for _, doc := range zdocs {
+			doc.Destroy()
+		}
+	}()
+
+	for _, d := range docs {
+		key := strings.TrimSpace(d.Key)
+		if key == "" {
+			continue
+		}
+		docType := strings.TrimSpace(d.DocType)
+		if docType == "" {
+			docType = "ssh_log"
+		}
+		metaText := strings.Join([]string{d.Title, d.Summary, d.ProjectDir}, "\n")
+		metaTokens := buildSearchTokens(metaText)
+		emb := decodeSearchEmbedding(d.Embedding)
+		if len(emb) != embeddingDim {
+			emb = EmbedText128(metaTokens + " " + d.BodyTokens)
+		}
+		embBytes := encodeSearchEmbedding(emb)
+
+		res, err := tx.Exec(`INSERT INTO search_docs(doc_key,doc_type,agent_id,env_id,project_dir,title,summary,embedding) VALUES(?,?,?,?,?,?,?,?)`,
+			key, docType, d.AgentID, d.EnvID, d.ProjectDir, d.Title, d.Summary, embBytes)
+		if err != nil {
+			return err
+		}
+		docID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO search_fts_trigram(rowid,title,summary,project_dir,snippet) VALUES(?,?,?,?,?)`,
+			docID, d.Title, d.Summary, d.ProjectDir, ""); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO search_fts_tokens(rowid,tokens) VALUES(?,?)`, docID, metaTokens); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO search_fts_body_tokens(rowid,tokens) VALUES(?,?)`, docID, d.BodyTokens); err != nil {
+			return err
+		}
+		if d.BodyTokens != "" {
+			if _, err := tx.Exec(`INSERT INTO search_preserved_bodies(doc_key, body_tokens) VALUES(?, ?) ON CONFLICT(doc_key) DO UPDATE SET body_tokens=excluded.body_tokens`,
+				key, d.BodyTokens); err != nil {
+				return err
+			}
+		}
+		if s.zvecActive && s.zvecCol != nil {
+			zdoc := zvec.NewDoc()
+			zdoc.SetPK(key)
+			_ = zdoc.AddStringField("doc_type", docType)
+			_ = zdoc.AddStringField("agent_id", d.AgentID)
+			_ = zdoc.AddStringField("env_id", d.EnvID)
+			_ = zdoc.AddVectorFP32Field("embedding", emb)
+			zdocs = append(zdocs, zdoc)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if len(zdocs) > 0 {
+		if _, err := s.zvecCol.Upsert(zdocs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RebuildCompact 删除并重建当前搜索索引为紧凑 v4 结构（无正文 trigram 写放大、启用 incremental auto_vacuum），
+// 自动保留 ssh_log / rule / skill 等非会话检索文档；当底层数据库文件被其他进程（如 MCP 只读连接）占用导致无法删除时，
+// 恢复原库连接并明确返回错误，绝不假报成功。
+func (s *SearchEngine) RebuildCompact() (beforeBytes, afterBytes int64, err error) {
+	if s == nil {
+		return 0, 0, fmt.Errorf("search engine unavailable")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readOnly {
+		return 0, 0, fmt.Errorf("search engine is opened in read-only mode")
+	}
+	if s.closed {
+		return 0, 0, fmt.Errorf("search engine closed")
+	}
+	beforeBytes = s.diskBytesLocked()
+	preserved, snapErr := snapshotNonSessionDocsFromDB(s.ftsDB)
+	if snapErr != nil {
+		return beforeBytes, beforeBytes, fmt.Errorf("failed to snapshot non-session search docs before rebuild: %w", snapErr)
+	}
+
+	if s.ftsPath == "" || s.ftsPath == ":memory:" {
+		if s.ftsDB != nil {
+			for _, stmt := range []string{
+				`DROP TABLE IF EXISTS search_fts_body;`,
+				`DROP TABLE IF EXISTS search_fts_body_tokens;`,
+				`DROP TABLE IF EXISTS search_fts_tokens;`,
+				`DROP TABLE IF EXISTS search_fts_trigram;`,
+				`DROP TABLE IF EXISTS search_preserved_bodies;`,
+				`DROP TABLE IF EXISTS search_docs;`,
+				`DROP TABLE IF EXISTS sessions_meta;`,
+				`DROP TABLE IF EXISTS search_meta;`,
+			} {
+				_, _ = s.ftsDB.Exec(stmt)
+			}
+			if err := s.initFTSSchema(); err != nil {
+				return beforeBytes, 0, err
+			}
+			if len(preserved) > 0 {
+				if err := s.restorePreservedDocsLocked(preserved); err != nil {
+					return beforeBytes, 0, err
+				}
+			}
+			s.rebuilt = true
+		}
+		return beforeBytes, 0, nil
+	}
+
+	if s.ftsDB != nil {
+		if err := s.ftsDB.Close(); err != nil {
+			return beforeBytes, beforeBytes, err
+		}
+		s.ftsDB = nil
+	}
+
+	rebuildErr := replaceCompactFTSFile(s.ftsPath, preserved)
+	ftsDB, openErr := openFTSDB(s.ftsPath)
+	s.ftsDB = ftsDB
+	if rebuildErr != nil {
+		return beforeBytes, s.diskBytesLocked(), fmt.Errorf("search index rebuild failed; original database retained: %w", rebuildErr)
+	}
+	if openErr != nil {
+		return beforeBytes, s.diskBytesLocked(), openErr
+	}
+	// 正文瘦身只替换 SQLite 索引；向量集合保持原有主键与数据，避免跨引擎失败时误删唯一副本。
+	s.restorePreservedVectors(preserved)
+	s.rebuilt = true
+	afterBytes = s.diskBytesLocked()
+	return beforeBytes, afterBytes, nil
 }
 
 // DiskBytes 返回检索索引总磁盘占用
@@ -1250,6 +1903,12 @@ func (s *SearchEngine) DiskBytes() int64 {
 	if s == nil {
 		return 0
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.diskBytesLocked()
+}
+
+func (s *SearchEngine) diskBytesLocked() int64 {
 	var total int64
 	if s.ftsPath != "" && s.ftsPath != ":memory:" {
 		for _, suffix := range []string{"", "-wal", "-shm"} {
@@ -1299,103 +1958,414 @@ func isCJK(r rune) bool {
 		unicode.Is(unicode.Hangul, r)
 }
 
-func visitSearchTokens(text string, emit func(string)) {
-	var ascii strings.Builder
+const (
+	fnvOffset64 uint64 = 14695981039346656037
+	fnvPrime64  uint64 = 1099511628211
+)
+
+func fnv64aBytes(b []byte) uint64 {
+	h := fnvOffset64
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= fnvPrime64
+	}
+	return h
+}
+
+func fnv64aTilde3(a, b, c byte) uint64 {
+	h := fnvOffset64
+	h ^= '~'
+	h *= fnvPrime64
+	h ^= uint64(a)
+	h *= fnvPrime64
+	h ^= uint64(b)
+	h *= fnvPrime64
+	h ^= uint64(c)
+	h *= fnvPrime64
+	return h
+}
+
+func visitSearchTokensBytes(text string, emit func(raw []byte, allASCII bool) bool) bool {
+	var wordBuf [72]byte
+	wordLen := 0
+	wordASCII := true
+	var cjkBuf [8]byte
 	var prevCJK rune
 	cjkCount := 0
-	flushASCII := func() {
-		if ascii.Len() >= 2 && ascii.Len() <= 64 {
-			emit(strings.ToLower(ascii.String()))
+
+	flushWord := func() bool {
+		if wordLen >= 2 && wordLen <= 64 {
+			if !emit(wordBuf[:wordLen], wordASCII) {
+				wordLen = 0
+				wordASCII = true
+				return false
+			}
 		}
-		ascii.Reset()
+		wordLen = 0
+		wordASCII = true
+		return true
 	}
-	flushCJK := func() {
+	flushCJK := func() bool {
 		if cjkCount == 1 {
-			emit(string(prevCJK))
+			n := utf8.EncodeRune(cjkBuf[:], prevCJK)
+			if !emit(cjkBuf[:n], false) {
+				cjkCount = 0
+				return false
+			}
 		}
 		cjkCount = 0
+		return true
 	}
+
 	for _, r := range text {
+		if r < 0x80 {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+				if !flushCJK() {
+					return false
+				}
+				if wordLen <= 68 {
+					wordBuf[wordLen] = byte(r)
+					wordLen++
+				}
+			} else {
+				if !flushWord() {
+					return false
+				}
+				if !flushCJK() {
+					return false
+				}
+			}
+			continue
+		}
 		switch {
 		case isCJK(r):
-			flushASCII()
+			if !flushWord() {
+				return false
+			}
 			if cjkCount > 0 {
-				emit(string([]rune{prevCJK, r}))
+				n1 := utf8.EncodeRune(cjkBuf[:], prevCJK)
+				n2 := utf8.EncodeRune(cjkBuf[n1:], r)
+				if !emit(cjkBuf[:n1+n2], false) {
+					return false
+				}
 			}
 			prevCJK = r
 			cjkCount++
-		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_':
-			flushCJK()
-			if ascii.Len() <= 68 {
-				ascii.WriteRune(r)
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			if !flushCJK() {
+				return false
+			}
+			if wordLen <= 68 {
+				wordASCII = false
+				wordLen += utf8.EncodeRune(wordBuf[wordLen:], r)
 			}
 		default:
-			flushASCII()
-			flushCJK()
+			if !flushWord() {
+				return false
+			}
+			if !flushCJK() {
+				return false
+			}
 		}
 	}
-	flushASCII()
-	flushCJK()
+	if !flushWord() {
+		return false
+	}
+	return flushCJK()
 }
 
-func extractTokens(text string) []string {
-	var tokens []string
-	visitSearchTokens(text, func(token string) { tokens = append(tokens, token) })
-	return tokens
+func emitCamelSubTokensBytes(raw []byte, lowerBuf []byte, emit func(tok []byte) bool) bool {
+	if len(raw) < 4 {
+		return true
+	}
+	hasUpper := false
+	hasLower := false
+	for _, b := range raw {
+		if b >= 0x80 {
+			return true
+		}
+		if b >= 'A' && b <= 'Z' {
+			hasUpper = true
+		} else if b >= 'a' && b <= 'z' {
+			hasLower = true
+		}
+	}
+	if !hasUpper || !hasLower {
+		return true
+	}
+	emitLowerSlice := func(seg []byte) bool {
+		for i, b := range seg {
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			lowerBuf[i] = b
+		}
+		return emit(lowerBuf[:len(seg)])
+	}
+	start := 0
+	for i := 1; i < len(raw); i++ {
+		prev := raw[i-1]
+		curr := raw[i]
+		isBoundary := (prev >= 'a' && prev <= 'z' && curr >= 'A' && curr <= 'Z') ||
+			((prev >= 'A' && prev <= 'Z' || prev >= 'a' && prev <= 'z') && curr >= '0' && curr <= '9') ||
+			(prev >= '0' && prev <= '9' && (curr >= 'A' && curr <= 'Z' || curr >= 'a' && curr <= 'z'))
+		if isBoundary {
+			if i-start >= 2 {
+				if !emitLowerSlice(raw[start:i]) {
+					return false
+				}
+			}
+			start = i
+		}
+	}
+	if len(raw)-start >= 2 && start > 0 {
+		return emitLowerSlice(raw[start:])
+	}
+	return true
+}
+
+// isBodyNoiseBytes 过滤长哈希、纯数字超长串、重复字符垃圾以及高熵 base64/JWT 噪声块，防止正文倒排表无界膨胀。
+func isBodyNoiseBytes(tok []byte) bool {
+	n := len(tok)
+	if n < 10 {
+		return false
+	}
+	allASCII := true
+	allHex := true
+	allDigit := true
+	hasLetter := false
+	hasDigit := false
+	var distinct [2]byte
+	distinctCnt := 0
+	for i := 0; i < n; i++ {
+		b := tok[i]
+		if b >= 0x80 {
+			allASCII = false
+			break
+		}
+		if b >= '0' && b <= '9' {
+			hasDigit = true
+		} else {
+			allDigit = false
+			if b >= 'a' && b <= 'z' {
+				hasLetter = true
+				if b > 'f' {
+					allHex = false
+				}
+			} else {
+				allHex = false
+			}
+		}
+		if distinctCnt == 0 {
+			distinct[0] = b
+			distinctCnt = 1
+		} else if distinctCnt == 1 && b != distinct[0] {
+			distinct[1] = b
+			distinctCnt = 2
+		} else if distinctCnt == 2 && b != distinct[0] && b != distinct[1] {
+			distinctCnt = 3
+		}
+	}
+	if !allASCII {
+		return false
+	}
+	if distinctCnt <= 2 {
+		return true
+	}
+	if allDigit && n >= 14 {
+		return true
+	}
+	if allHex && n >= 24 {
+		return true
+	}
+	if n >= 36 && hasLetter && hasDigit {
+		return true
+	}
+	return false
 }
 
 // buildSearchTokens 流式去重，保留全部独特词；不缓存重复日志的逐词中间数组。
 func buildSearchTokens(text string) string {
-	seen := make(map[string]bool, 1024)
+	seen := make(map[string]struct{}, 256)
 	var out strings.Builder
-	visitSearchTokens(text, func(token string) {
-		if seen[token] {
-			return
+	var lowerBuf [72]byte
+	var subBuf [72]byte
+	addBytes := func(tok []byte) bool {
+		if _, dup := seen[string(tok)]; dup {
+			return true
 		}
-		seen[token] = true
+		s := string(tok)
+		seen[s] = struct{}{}
 		if out.Len() > 0 {
 			out.WriteByte(' ')
 		}
-		out.WriteString(token)
+		out.WriteString(s)
+		return true
+	}
+	visitSearchTokensBytes(text, func(raw []byte, allASCII bool) bool {
+		if allASCII {
+			hasUpper := false
+			hasLower := false
+			for i, b := range raw {
+				if b >= 'A' && b <= 'Z' {
+					hasUpper = true
+					lowerBuf[i] = b + ('a' - 'A')
+				} else {
+					if b >= 'a' && b <= 'z' {
+						hasLower = true
+					}
+					lowerBuf[i] = b
+				}
+			}
+			addBytes(lowerBuf[:len(raw)])
+			if hasUpper && hasLower {
+				emitCamelSubTokensBytes(raw, subBuf[:], addBytes)
+			}
+			return true
+		}
+		r0, _ := utf8.DecodeRune(raw)
+		if isCJK(r0) {
+			addBytes(raw)
+			return true
+		}
+		low := strings.ToLower(string(raw))
+		if _, dup := seen[low]; !dup {
+			seen[low] = struct{}{}
+			if out.Len() > 0 {
+				out.WriteByte(' ')
+			}
+			out.WriteString(low)
+		}
+		return true
+	})
+	return out.String()
+}
+
+// buildBodySearchTokens 面向正文构建去噪、去重的紧凑词项集：
+// 过滤哈希/长数字/高熵 base64 与重复字符噪声，流式去重保留全部有效正文词项（配合 detail=none 无位置表膨胀）。
+func buildBodySearchTokens(body string) string {
+	if strings.TrimSpace(body) == "" {
+		return ""
+	}
+	seen := make(map[string]struct{}, 512)
+	var out strings.Builder
+	var lowerBuf [72]byte
+	var subBuf [72]byte
+	addBytes := func(tok []byte) bool {
+		if isBodyNoiseBytes(tok) {
+			return true
+		}
+		if _, dup := seen[string(tok)]; dup {
+			return true
+		}
+		s := string(tok)
+		seen[s] = struct{}{}
+		if out.Len() > 0 {
+			out.WriteByte(' ')
+		}
+		out.WriteString(s)
+		return true
+	}
+	visitSearchTokensBytes(body, func(raw []byte, allASCII bool) bool {
+		if allASCII {
+			hasUpper := false
+			hasLower := false
+			for i, b := range raw {
+				if b >= 'A' && b <= 'Z' {
+					hasUpper = true
+					lowerBuf[i] = b + ('a' - 'A')
+				} else {
+					if b >= 'a' && b <= 'z' {
+						hasLower = true
+					}
+					lowerBuf[i] = b
+				}
+			}
+			low := lowerBuf[:len(raw)]
+			if isBodyNoiseBytes(low) {
+				return true
+			}
+			addBytes(low)
+			if hasUpper && hasLower {
+				emitCamelSubTokensBytes(raw, subBuf[:], addBytes)
+			}
+			return true
+		}
+		r0, _ := utf8.DecodeRune(raw)
+		if isCJK(r0) {
+			addBytes(raw)
+			return true
+		}
+		low := strings.ToLower(string(raw))
+		if _, dup := seen[low]; !dup {
+			seen[low] = struct{}{}
+			if out.Len() > 0 {
+				out.WriteByte(' ')
+			}
+			out.WriteString(low)
+		}
+		return true
 	})
 	return out.String()
 }
 
 func buildTokenFTSExpr(query string) string {
-	toks := extractTokens(query)
-	if len(toks) == 0 {
-		return ""
-	}
-	seen := make(map[string]bool, len(toks))
-	parts := make([]string, 0, len(toks))
-	for _, t := range toks {
-		if seen[t] {
-			continue
+	var lowerBuf [72]byte
+	seen := make(map[string]struct{}, 12)
+	parts := make([]string, 0, 12)
+	visitSearchTokensBytes(query, func(raw []byte, allASCII bool) bool {
+		var (
+			tokStr  string
+			isCJKTk bool
+		)
+		if allASCII {
+			for i, b := range raw {
+				if b >= 'A' && b <= 'Z' {
+					b += 'a' - 'A'
+				}
+				lowerBuf[i] = b
+			}
+			low := lowerBuf[:len(raw)]
+			if _, dup := seen[string(low)]; dup {
+				return true
+			}
+			tokStr = string(low)
+		} else {
+			r0, _ := utf8.DecodeRune(raw)
+			if isCJK(r0) {
+				isCJKTk = true
+				if _, dup := seen[string(raw)]; dup {
+					return true
+				}
+				tokStr = string(raw)
+			} else {
+				tokStr = strings.ToLower(string(raw))
+				if _, dup := seen[tokStr]; dup {
+					return true
+				}
+			}
 		}
-		seen[t] = true
-		esc := strings.ReplaceAll(t, `"`, `""`)
+		seen[tokStr] = struct{}{}
+		esc := strings.ReplaceAll(tokStr, `"`, `""`)
 		if esc != "" {
-			parts = append(parts, `"`+esc+`"*`)
+			// CJK 1–2 字词项在倒排表中为精确词项，禁止追加前缀通配符 * 触发 FTS5 全词典前缀扫
+			if isCJKTk {
+				parts = append(parts, `"`+esc+`"`)
+			} else {
+				parts = append(parts, `"`+esc+`"*`)
+			}
 		}
-		if len(parts) >= 12 {
-			break
-		}
-	}
+		return len(parts) < 12
+	})
 	return strings.Join(parts, " AND ")
 }
 
 // EmbedText128 生成离线确定性 128 维 L2 归一化特征向量（兼顾 CJK 2/3-gram 与英文词干子串）
 func EmbedText128(text string) []float32 {
 	vec := make([]float32, embeddingDim)
-	toks := extractTokens(text)
-	if len(toks) == 0 {
-		vec[0] = 1
-		return vec
-	}
-	addFeature := func(feat string, weight float32) {
-		h := fnv.New64a()
-		_, _ = h.Write([]byte(feat))
-		v := h.Sum64()
+	var lowerBuf [72]byte
+	hasTokens := false
+	addHash := func(v uint64, weight float32) {
 		idx := int(v % embeddingDim)
 		sign := float32(1.0)
 		if (v>>63)&1 == 1 {
@@ -1403,14 +2373,37 @@ func EmbedText128(text string) []float32 {
 		}
 		vec[idx] += sign * weight
 	}
-	for _, tok := range toks {
-		addFeature(tok, 1.0)
+	visitSearchTokensBytes(text, func(raw []byte, allASCII bool) bool {
+		hasTokens = true
+		var tok []byte
+		if allASCII {
+			for i, b := range raw {
+				if b >= 'A' && b <= 'Z' {
+					b += 'a' - 'A'
+				}
+				lowerBuf[i] = b
+			}
+			tok = lowerBuf[:len(raw)]
+		} else {
+			r0, _ := utf8.DecodeRune(raw)
+			if isCJK(r0) {
+				tok = raw
+			} else {
+				tok = []byte(strings.ToLower(string(raw)))
+			}
+		}
+		addHash(fnv64aBytes(tok), 1.0)
 		// 对长英文词补充 3-gram 字符特征，提升拼写变体与词根语义召回
 		if len(tok) >= 5 && !isCJK(rune(tok[0])) {
 			for i := 0; i <= len(tok)-3 && i < 12; i++ {
-				addFeature("~"+tok[i:i+3], 0.35)
+				addHash(fnv64aTilde3(tok[i], tok[i+1], tok[i+2]), 0.35)
 			}
 		}
+		return true
+	})
+	if !hasTokens {
+		vec[0] = 1
+		return vec
 	}
 	var normSq float64
 	for _, x := range vec {

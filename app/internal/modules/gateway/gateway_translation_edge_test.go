@@ -14,6 +14,7 @@ import (
 // TestRecheck29GeminiOutboundTargetModel 回归测试 #5：
 // Gemini 入站转 Anthropic 上游时，发送给上游的 model 必须使用路由解析后的 targetModel，而非原始 gemini 模型名。
 func TestRecheck29GeminiOutboundTargetModel(t *testing.T) {
+	t.Parallel()
 	var seenModel string
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
@@ -68,6 +69,7 @@ func TestRecheck29GeminiOutboundTargetModel(t *testing.T) {
 // TestRecheck29GeminiParametersJSONSchema 回归测试 #6：
 // Gemini CLI 使用的 parametersJsonSchema 工具定义必须完整保留属性与 required 约束。
 func TestRecheck29GeminiParametersJSONSchema(t *testing.T) {
+	t.Parallel()
 	gemReq := map[string]any{
 		"contents": []any{
 			map[string]any{"role": "user", "parts": []any{map[string]any{"text": "read main.go"}}},
@@ -115,6 +117,7 @@ func TestRecheck29GeminiParametersJSONSchema(t *testing.T) {
 // TestRecheck29ResponsesParallelArgumentsOrder 回归测试 #7：
 // Responses 并发交错输出工具参数时，缓存的早期分片必须先于后续分片发送，拼接结果保持严格顺序。
 func TestRecheck29ResponsesParallelArgumentsOrder(t *testing.T) {
+	t.Parallel()
 	respSSE := strings.Join([]string{
 		`event: response.created`,
 		`data: {"type":"response.created","response":{"id":"resp_p1","status":"in_progress"}}`,
@@ -174,6 +177,7 @@ func TestRecheck29ResponsesParallelArgumentsOrder(t *testing.T) {
 // TestRecheck29TruncatedStreamMustNotSucceed 回归测试 #8：
 // 任意流式协议转换遇到缺少终止事件的提前 EOF，都必须返回错误且绝不能伪造完成事件。
 func TestRecheck29TruncatedStreamMustNotSucceed(t *testing.T) {
+	t.Parallel()
 	truncatedAnth := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_trunc\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\"}}\n\n"
 
 	recResp := httptest.NewRecorder()

@@ -77,6 +77,13 @@ func TestDetectProxyConfigAndBuildScripts(t *testing.T) {
 		t.Fatalf("unexpected DetectProxyConfig: %+v", cfg)
 	}
 
+	// Mutating env vars must immediately bust the TTL cache.
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9191")
+	cfg2 := DetectProxyConfig()
+	if cfg2.EffectiveProxy != "http://127.0.0.1:9191" || cfg2.Source != "env" {
+		t.Fatalf("DetectProxyConfig returned stale cached env proxy: %+v", cfg2)
+	}
+
 	scripts := BuildProxyScripts("127.0.0.1:7897")
 	if !strings.Contains(scripts.PowerShellSet, `'http://127.0.0.1:7897'`) ||
 		!strings.Contains(scripts.BashSet, `HTTPS_PROXY='http://127.0.0.1:7897'`) ||

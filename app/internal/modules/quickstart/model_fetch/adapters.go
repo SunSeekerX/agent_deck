@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"agent_deck/internal/core/config"
@@ -491,9 +492,23 @@ func querySub2APIBalance(ctx context.Context, baseURL, apiKey string, client *ht
 
 	// 1. 优先尝试 Sub2API 官方 /v1/usage 端点（返回 quota_limited / unrestricted 余额与订阅信息）
 	sawAuthErr := false
-	if bal, ok, authErr := querySub2APIUsageEndpoint(ctx, origin, apiKey, client); ok {
+	bal, ok, status, deadHost := querySub2APIUsageEndpoint(ctx, origin, apiKey, client)
+	if ok {
 		return bal
-	} else if authErr {
+	}
+	if deadHost {
+		return BalanceInfo{}
+	}
+	if status == http.StatusUnauthorized {
+		return BalanceInfo{
+			Supported:     true,
+			Valid:         false,
+			InvalidReason: "unauthorized",
+			Currency:      "USD",
+			Adapter:       relaydir.AdapterSub2API,
+		}
+	}
+	if status == http.StatusForbidden {
 		sawAuthErr = true
 	}
 
@@ -513,23 +528,23 @@ func querySub2APIBalance(ctx context.Context, baseURL, apiKey string, client *ht
 	return BalanceInfo{}
 }
 
-func querySub2APIUsageEndpoint(ctx context.Context, origin, apiKey string, client *http.Client) (BalanceInfo, bool, bool) {
+func querySub2APIUsageEndpoint(ctx context.Context, origin, apiKey string, client *http.Client) (BalanceInfo, bool, int, bool) {
 	status, body, err := fetchAdapterJSON(ctx, origin+"/v1/usage", apiKey, client)
 	if err != nil {
-		return BalanceInfo{}, false, false
+		return BalanceInfo{}, false, 0, isTransportDeadHostError(err)
 	}
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
-		return BalanceInfo{}, false, true
+		return BalanceInfo{}, false, status, false
 	}
 	if status != http.StatusOK {
-		return BalanceInfo{}, false, false
+		return BalanceInfo{}, false, status, false
 	}
 	var obj map[string]any
 	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
-		return BalanceInfo{}, false, false
+		return BalanceInfo{}, false, status, false
 	}
 	if _, hasErr := obj["error"]; hasErr {
-		return BalanceInfo{}, false, false
+		return BalanceInfo{}, false, status, false
 	}
 
 	currency := firstNonEmptyStr(asStr(obj["unit"]), "USD")
@@ -572,14 +587,14 @@ func querySub2APIUsageEndpoint(ctx context.Context, origin, apiKey string, clien
 			Remaining:     rem,
 			ExpireAt:      expireAt,
 			Adapter:       relaydir.AdapterSub2API,
-		}, true, false
+		}, true, status, false
 	}
 
 	// unrestricted 订阅或钱包余额模式
 	_, hasRem := obj["remaining"]
 	_, hasBal := obj["balance"]
 	if !hasRem && !hasBal {
-		return BalanceInfo{}, false, false
+		return BalanceInfo{}, false, status, false
 	}
 	rem := parseFlexFloat(obj["remaining"])
 	if !hasRem {
@@ -622,164 +637,289 @@ func querySub2APIUsageEndpoint(ctx context.Context, origin, apiKey string, clien
 		Unlimited:     unlimited,
 		ExpireAt:      expireAt,
 		Adapter:       relaydir.AdapterSub2API,
-	}, true, false
+	}, true, status, false
 }
 
-// queryOpenAIBillingAndUserSelf 依次尝试标准 /v1/dashboard/billing/subscription + usage 与 /api/user/self 兼容查询
-func queryOpenAIBillingAndUserSelf(ctx context.Context, origin, apiKey string, adapter relaydir.AdapterKind, client *http.Client) BalanceInfo {
-	sawAuthErr := false
+type adapterJSONResult struct {
+	status int
+	body   []byte
+	err    error
+}
 
-	// 1. 标准 /v1/dashboard/billing/subscription（404 时兼容 /dashboard/billing/subscription）
-	subPaths := []string{"/v1/dashboard/billing/subscription", "/dashboard/billing/subscription"}
-	for _, subPath := range subPaths {
-		if ctx.Err() != nil {
+type parsedBillingSubscription struct {
+	hardLimit float64
+	unlimited bool
+	expireAt  string
+	expired   bool
+	authErr   bool
+	ok        bool
+}
+
+func parseBillingSubscription(body []byte) parsedBillingSubscription {
+	var subObj map[string]any
+	if err := json.Unmarshal(body, &subObj); err != nil || subObj == nil {
+		return parsedBillingSubscription{}
+	}
+	if errObj, hasErr := subObj["error"]; hasErr && errObj != nil {
+		return parsedBillingSubscription{authErr: isBillingAuthError(errObj)}
+	}
+	_, hasHard := subObj["hard_limit_usd"]
+	_, hasSoft := subObj["soft_limit_usd"]
+	_, hasSysHard := subObj["system_hard_limit_usd"]
+	if !hasHard && !hasSoft && !hasSysHard {
+		return parsedBillingSubscription{}
+	}
+
+	hardLimit := parseFlexFloat(subObj["hard_limit_usd"])
+	if hardLimit == 0 {
+		hardLimit = parseFlexFloat(subObj["soft_limit_usd"])
+	}
+	if hardLimit == 0 {
+		hardLimit = parseFlexFloat(subObj["system_hard_limit_usd"])
+	}
+	unlimited := hardLimit >= newAPIUnlimitedThreshold || hardLimit < 0
+
+	expireAt := ""
+	expired := false
+	if ts := int64(parseFlexFloat(subObj["access_until"])); ts > 0 {
+		expTime := time.Unix(ts, 0).UTC()
+		expireAt = expTime.Format(time.RFC3339)
+		if expTime.Before(time.Now()) {
+			expired = true
+		}
+	}
+	return parsedBillingSubscription{
+		hardLimit: hardLimit,
+		unlimited: unlimited,
+		expireAt:  expireAt,
+		expired:   expired,
+		ok:        true,
+	}
+}
+
+func buildBillingBalanceInfo(sub parsedBillingSubscription, usedUSD float64, adapter relaydir.AdapterKind) BalanceInfo {
+	var total, rem float64
+	if !sub.unlimited {
+		total = sub.hardLimit
+		rem = total - usedUSD
+		if rem < 0 {
+			rem = 0
+		}
+	}
+	valid := !sub.expired
+	reason := ""
+	if sub.expired {
+		reason = "expired"
+	} else if !sub.unlimited && total > 0 && rem < 0.0001 {
+		valid = false
+		reason = "exhausted"
+	}
+	return BalanceInfo{
+		Supported:     true,
+		Valid:         valid,
+		InvalidReason: reason,
+		Currency:      "USD",
+		Total:         total,
+		Used:          usedUSD,
+		Remaining:     rem,
+		Unlimited:     sub.unlimited,
+		ExpireAt:      sub.expireAt,
+		Adapter:       adapter,
+	}
+}
+
+func parseBillingUsageUSD(body []byte) (float64, bool) {
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return 0, false
+	}
+	if _, hasTotal := obj["total_usage"]; !hasTotal {
+		return 0, false
+	}
+	cents := parseFlexFloat(obj["total_usage"])
+	if cents < 0 {
+		return 0, true
+	}
+	return cents / 100.0, true
+}
+
+func billingUsageQuery() string {
+	now := time.Now().UTC()
+	return fmt.Sprintf("?start_date=%s&end_date=%s",
+		now.AddDate(0, 0, -90).Format("2006-01-02"),
+		now.AddDate(0, 0, 1).Format("2006-01-02"),
+	)
+}
+
+func unauthorizedBalanceInfo(adapter relaydir.AdapterKind) BalanceInfo {
+	return BalanceInfo{
+		Supported:     true,
+		Valid:         false,
+		InvalidReason: "unauthorized",
+		Currency:      "USD",
+		Adapter:       adapter,
+	}
+}
+
+// queryOpenAIBillingAndUserSelf 并发探测独立只读计费端点，并在传输层不可达或 401 时立即短路次级探测，
+// 同时严格保持 /v1/dashboard/billing/subscription -> /dashboard/billing/subscription -> /api/user/self 回退优先级。
+func queryOpenAIBillingAndUserSelf(ctx context.Context, origin, apiKey string, adapter relaydir.AdapterKind, client *http.Client) BalanceInfo {
+	if ctx.Err() != nil {
+		return BalanceInfo{}
+	}
+	sawAuthErr := false
+	usageQuery := billingUsageQuery()
+
+	// Stage 1: 并发探测首选 /v1/dashboard/billing/subscription 与 /v1/dashboard/billing/usage（读多写零，1 RTT 完成）
+	stageCtx, stageCancel := context.WithCancel(ctx)
+	defer stageCancel()
+
+	var (
+		sub1Res   adapterJSONResult
+		usage1Res adapterJSONResult
+		wg1       sync.WaitGroup
+	)
+	wg1.Add(2)
+	go func() {
+		defer wg1.Done()
+		st, body, err := fetchAdapterJSON(stageCtx, origin+"/v1/dashboard/billing/subscription", apiKey, client)
+		sub1Res = adapterJSONResult{status: st, body: body, err: err}
+		if err != nil {
+			if isTransportDeadHostError(err) {
+				stageCancel()
+			}
+			return
+		}
+		if st == http.StatusUnauthorized {
+			stageCancel()
+		} else if st == http.StatusOK {
+			if parsed := parseBillingSubscription(body); parsed.authErr {
+				stageCancel()
+			}
+		}
+	}()
+	go func() {
+		defer wg1.Done()
+		st, body, err := fetchAdapterJSON(stageCtx, origin+"/v1/dashboard/billing/usage"+usageQuery, apiKey, client)
+		usage1Res = adapterJSONResult{status: st, body: body, err: err}
+	}()
+	wg1.Wait()
+
+	resolveUsedUSD := func() float64 {
+		if usage1Res.err == nil && usage1Res.status == http.StatusOK {
+			if usd, ok := parseBillingUsageUSD(usage1Res.body); ok {
+				return usd
+			}
+		}
+		if usage1Res.err != nil && isTransportDeadHostError(usage1Res.err) {
+			return 0
+		}
+		if usage1Res.status == http.StatusUnauthorized {
+			return 0
+		}
+		if usage1Res.status == http.StatusNotFound || usage1Res.status == http.StatusMethodNotAllowed || usage1Res.status == 0 {
+			return queryOpenAIBillingUsageFallback(ctx, origin, usageQuery, apiKey, client)
+		}
+		return 0
+	}
+
+	if sub1Res.err != nil {
+		if isTransportDeadHostError(sub1Res.err) || ctx.Err() != nil {
 			return BalanceInfo{}
 		}
-		status, body, err := fetchAdapterJSON(ctx, origin+subPath, apiKey, client)
-		if err != nil {
-			if ctx.Err() != nil {
-				return BalanceInfo{}
-			}
-			continue
-		}
-		if status == http.StatusUnauthorized || status == http.StatusForbidden {
+	} else {
+		switch sub1Res.status {
+		case http.StatusUnauthorized:
+			return unauthorizedBalanceInfo(adapter)
+		case http.StatusForbidden:
 			sawAuthErr = true
-			break
-		}
-		if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
-			continue
-		}
-		if status != http.StatusOK {
-			continue
-		}
-		var subObj map[string]any
-		if err := json.Unmarshal(body, &subObj); err != nil || subObj == nil {
-			continue
-		}
-		if errObj, hasErr := subObj["error"]; hasErr && errObj != nil {
-			if isBillingAuthError(errObj) {
-				sawAuthErr = true
+		case http.StatusOK:
+			parsed := parseBillingSubscription(sub1Res.body)
+			if parsed.authErr {
+				return unauthorizedBalanceInfo(adapter)
 			}
-			break
-		}
-		_, hasHard := subObj["hard_limit_usd"]
-		_, hasSoft := subObj["soft_limit_usd"]
-		_, hasSysHard := subObj["system_hard_limit_usd"]
-		if !hasHard && !hasSoft && !hasSysHard {
-			continue
-		}
-
-		hardLimit := parseFlexFloat(subObj["hard_limit_usd"])
-		if hardLimit == 0 {
-			hardLimit = parseFlexFloat(subObj["soft_limit_usd"])
-		}
-		if hardLimit == 0 {
-			hardLimit = parseFlexFloat(subObj["system_hard_limit_usd"])
-		}
-		unlimited := hardLimit >= newAPIUnlimitedThreshold || hardLimit < 0
-
-		expireAt := ""
-		expired := false
-		if ts := int64(parseFlexFloat(subObj["access_until"])); ts > 0 {
-			expTime := time.Unix(ts, 0).UTC()
-			expireAt = expTime.Format(time.RFC3339)
-			if expTime.Before(time.Now()) {
-				expired = true
+			if parsed.ok {
+				return buildBillingBalanceInfo(parsed, resolveUsedUSD(), adapter)
 			}
-		}
-
-		// 查询已用美元（New-API / OpenAI /v1/dashboard/billing/usage 返回美分 total_usage）
-		usedUSD := queryOpenAIBillingUsageUSD(ctx, origin, apiKey, client)
-		var total, rem float64
-		if !unlimited {
-			total = hardLimit
-			rem = total - usedUSD
-			if rem < 0 {
-				rem = 0
-			}
-		}
-
-		valid := !expired
-		reason := ""
-		if expired {
-			reason = "expired"
-		} else if !unlimited && total > 0 && rem < 0.0001 {
-			valid = false
-			reason = "exhausted"
-		}
-		return BalanceInfo{
-			Supported:     true,
-			Valid:         valid,
-			InvalidReason: reason,
-			Currency:      "USD",
-			Total:         total,
-			Used:          usedUSD,
-			Remaining:     rem,
-			Unlimited:     unlimited,
-			ExpireAt:      expireAt,
-			Adapter:       adapter,
 		}
 	}
 
-	// 2. 兼容 /api/user/self 端点（支持 New-API quota/used_quota 500000 换算与 USD balance 字段）
-	if ctx.Err() == nil {
-		status, body, err := fetchAdapterJSON(ctx, origin+"/api/user/self", apiKey, client)
-		if err == nil {
-			if status == http.StatusUnauthorized || status == http.StatusForbidden {
+	if ctx.Err() != nil {
+		return BalanceInfo{}
+	}
+
+	// Stage 2: 并发探测非 /v1 兼容订阅端点与 /api/user/self（保留严格回退顺序）
+	var (
+		sub2Res     adapterJSONResult
+		selfRes     adapterJSONResult
+		probedSub2  bool
+		wg2         sync.WaitGroup
+	)
+	if !sawAuthErr {
+		probedSub2 = true
+		wg2.Add(1)
+		go func() {
+			defer wg2.Done()
+			st, body, err := fetchAdapterJSON(ctx, origin+"/dashboard/billing/subscription", apiKey, client)
+			sub2Res = adapterJSONResult{status: st, body: body, err: err}
+		}()
+	}
+	wg2.Add(1)
+	go func() {
+		defer wg2.Done()
+		st, body, err := fetchAdapterJSON(ctx, origin+"/api/user/self", apiKey, client)
+		selfRes = adapterJSONResult{status: st, body: body, err: err}
+	}()
+	wg2.Wait()
+
+	if probedSub2 {
+		if sub2Res.err != nil && isTransportDeadHostError(sub2Res.err) {
+			return BalanceInfo{}
+		}
+		if sub2Res.err == nil {
+			switch sub2Res.status {
+			case http.StatusUnauthorized:
+				return unauthorizedBalanceInfo(adapter)
+			case http.StatusForbidden:
 				sawAuthErr = true
-			} else if status == http.StatusOK {
-				if bal, ok := parseUserSelfBalance(body, adapter); ok {
-					return bal
+			case http.StatusOK:
+				parsed := parseBillingSubscription(sub2Res.body)
+				if parsed.authErr {
+					return unauthorizedBalanceInfo(adapter)
+				}
+				if parsed.ok {
+					return buildBillingBalanceInfo(parsed, resolveUsedUSD(), adapter)
 				}
 			}
 		}
 	}
 
-	if sawAuthErr {
-		return BalanceInfo{
-			Supported:     true,
-			Valid:         false,
-			InvalidReason: "unauthorized",
-			Currency:      "USD",
-			Adapter:       adapter,
+	if selfRes.err == nil {
+		if selfRes.status == http.StatusUnauthorized || selfRes.status == http.StatusForbidden {
+			sawAuthErr = true
+		} else if selfRes.status == http.StatusOK {
+			if bal, ok := parseUserSelfBalance(selfRes.body, adapter); ok {
+				return bal
+			}
 		}
+	}
+
+	if sawAuthErr {
+		return unauthorizedBalanceInfo(adapter)
 	}
 	return BalanceInfo{}
 }
 
-func queryOpenAIBillingUsageUSD(ctx context.Context, origin, apiKey string, client *http.Client) float64 {
-	now := time.Now().UTC()
-	q := fmt.Sprintf("?start_date=%s&end_date=%s",
-		now.AddDate(0, 0, -90).Format("2006-01-02"),
-		now.AddDate(0, 0, 1).Format("2006-01-02"),
-	)
-	for _, usagePath := range []string{"/v1/dashboard/billing/usage", "/dashboard/billing/usage"} {
-		if ctx.Err() != nil {
-			return 0
-		}
-		status, body, err := fetchAdapterJSON(ctx, origin+usagePath+q, apiKey, client)
-		if err != nil {
-			continue
-		}
-		if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
-			continue
-		}
-		if status != http.StatusOK {
-			return 0
-		}
-		var obj map[string]any
-		if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
-			return 0
-		}
-		if _, hasTotal := obj["total_usage"]; hasTotal {
-			cents := parseFlexFloat(obj["total_usage"])
-			if cents < 0 {
-				return 0
-			}
-			return cents / 100.0
-		}
+func queryOpenAIBillingUsageFallback(ctx context.Context, origin, usageQuery, apiKey string, client *http.Client) float64 {
+	if ctx.Err() != nil {
+		return 0
 	}
-	return 0
+	status, body, err := fetchAdapterJSON(ctx, origin+"/dashboard/billing/usage"+usageQuery, apiKey, client)
+	if err != nil || status != http.StatusOK {
+		return 0
+	}
+	usd, _ := parseBillingUsageUSD(body)
+	return usd
 }
 
 func parseUserSelfBalance(body []byte, adapter relaydir.AdapterKind) (BalanceInfo, bool) {

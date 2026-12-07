@@ -1,6 +1,7 @@
 package openaichat
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -61,7 +62,61 @@ func (c *Codec) PatchSameProtocolBody(body []byte, reqModel, targetModel string)
 	return ir.PatchModelInBody(body, reqModel, targetModel)
 }
 
+var usageKeyBytes = []byte(`"usage"`)
+
+type chatUsageWire struct {
+	PromptTokens        int64 `json:"prompt_tokens"`
+	CompletionTokens    int64 `json:"completion_tokens"`
+	PromptTokensDetails *struct {
+		CachedTokens int64 `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	CompletionTokensDetails *struct {
+		ReasoningTokens int64 `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
+}
+
+func (w chatUsageWire) toIR() ir.Usage {
+	out := ir.Usage{
+		InputTokens:  w.PromptTokens,
+		OutputTokens: w.CompletionTokens,
+	}
+	if w.PromptTokensDetails != nil {
+		out.CacheReadTokens = w.PromptTokensDetails.CachedTokens
+	}
+	if w.CompletionTokensDetails != nil {
+		out.ReasoningTokens = w.CompletionTokensDetails.ReasoningTokens
+	}
+	return out
+}
+
+func extractUsageRaw(raw json.RawMessage) ir.Usage {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '{' {
+		return ir.Usage{}
+	}
+	var w chatUsageWire
+	if err := json.Unmarshal(b, &w); err == nil {
+		return w.toIR()
+	}
+	if m, err := ir.DecodeJSONMap(b); err == nil {
+		return extractUsageMap(m)
+	}
+	return ir.Usage{}
+}
+
 func (c *Codec) ExtractUsage(body []byte) ir.Usage {
+	if !ir.ContainsJSONMarkerOrEscapedIdent(body, usageKeyBytes) {
+		return ir.Usage{}
+	}
+	var doc struct {
+		Usage *chatUsageWire `json:"usage"`
+	}
+	if err := json.Unmarshal(body, &doc); err == nil {
+		if doc.Usage == nil {
+			return ir.Usage{}
+		}
+		return doc.Usage.toIR()
+	}
 	m, err := ir.DecodeJSONMap(body)
 	if err != nil {
 		return ir.Usage{}
@@ -71,7 +126,19 @@ func (c *Codec) ExtractUsage(body []byte) ir.Usage {
 
 // MergeStreamUsage 从 OpenAI Chat SSE 载荷提取并更新 Usage。
 func (c *Codec) MergeStreamUsage(data []byte, dst *ir.Usage) {
-	if dst == nil {
+	if dst == nil || !ir.ContainsJSONMarkerOrEscapedIdent(data, usageKeyBytes) {
+		return
+	}
+	var doc struct {
+		Usage *chatUsageWire `json:"usage"`
+	}
+	if err := json.Unmarshal(data, &doc); err == nil {
+		if doc.Usage != nil {
+			u := doc.Usage.toIR()
+			if u.InputTokens > 0 || u.OutputTokens > 0 {
+				*dst = u
+			}
+		}
 		return
 	}
 	m, err := ir.DecodeJSONMap(data)
@@ -101,17 +168,37 @@ func extractUsageMap(raw any) ir.Usage {
 	return out
 }
 
+type chatToolCallWire struct {
+	ID       string `json:"id"`
+	Function *struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+type chatMessageWire struct {
+	Role             string             `json:"role"`
+	Content          json.RawMessage    `json:"content"`
+	ReasoningContent string             `json:"reasoning_content"`
+	Reasoning        string             `json:"reasoning"`
+	ToolCallID       string             `json:"tool_call_id"`
+	ToolCalls        []chatToolCallWire `json:"tool_calls"`
+}
+
+func (m chatMessageWire) reasoningText() string {
+	if m.ReasoningContent != "" {
+		return m.ReasoningContent
+	}
+	return m.Reasoning
+}
+
 func (c *Codec) DecodeRequest(body []byte, model string, isStream bool) (*ir.CanonicalRequest, error) {
-	reqMap, err := ir.DecodeJSONMap(body)
+	rawTop, err := ir.DecodeRawMap(body)
 	if err != nil {
 		return nil, fmt.Errorf("decode openai_chat request: %w", err)
 	}
-	rawTop, err := ir.DecodeRawMap(body)
-	if err != nil {
-		return nil, fmt.Errorf("decode openai_chat raw fields: %w", err)
-	}
 
-	resolvedModel := strings.TrimSpace(ir.AsString(reqMap["model"]))
+	resolvedModel := strings.TrimSpace(ir.RawString(rawTop["model"]))
 	if resolvedModel == "" {
 		resolvedModel = strings.TrimSpace(model)
 	}
@@ -119,106 +206,97 @@ func (c *Codec) DecodeRequest(body []byte, model string, isStream bool) (*ir.Can
 	out := &ir.CanonicalRequest{
 		SourceProtocol: ir.ProtocolOpenAIChat,
 		Model:          resolvedModel,
-		Stream:         isStream || ir.AsBool(reqMap["stream"]),
+		Stream:         isStream || ir.RawBool(rawTop["stream"]),
 	}
 
-	for _, rawMsg := range ir.AsSlice(reqMap["messages"]) {
-		msg := ir.AsMap(rawMsg)
-		if msg == nil {
-			continue
-		}
-		role := strings.ToLower(strings.TrimSpace(ir.AsString(msg["role"])))
-		switch role {
-		case "system", "developer":
-			text := ir.ExtractToolResultText(msg["content"])
-			if text != "" {
-				if len(out.Messages) == 0 {
-					out.SystemBlocks = append(out.SystemBlocks, ir.SystemBlock{Text: text})
-				} else {
+	if rawMsgs := bytes.TrimSpace(rawTop["messages"]); len(rawMsgs) > 0 && rawMsgs[0] == '[' {
+		var msgs []chatMessageWire
+		if json.Unmarshal(rawMsgs, &msgs) == nil {
+			for _, msg := range msgs {
+				role := strings.ToLower(strings.TrimSpace(msg.Role))
+				switch role {
+				case "system", "developer":
+					text := ir.RawExtractToolResultText(msg.Content)
+					if text != "" {
+						if len(out.Messages) == 0 {
+							out.SystemBlocks = append(out.SystemBlocks, ir.SystemBlock{Text: text})
+						} else {
+							out.Messages = append(out.Messages, ir.CanonicalMessage{
+								Role:   role,
+								Blocks: []ir.ContentBlock{{Kind: ir.BlockText, Text: text}},
+							})
+						}
+					}
+				case "user":
+					blocks := decodeChatContentRaw(msg.Content)
+					if len(blocks) > 0 {
+						out.Messages = append(out.Messages, ir.CanonicalMessage{Role: "user", Blocks: blocks})
+					}
+				case "assistant":
+					blocks := make([]ir.ContentBlock, 0, 4)
+					if rText := msg.reasoningText(); rText != "" {
+						blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockThinking, Thinking: rText})
+					}
+					blocks = append(blocks, decodeChatContentRaw(msg.Content)...)
+					for _, tc := range msg.ToolCalls {
+						if tc.Function == nil {
+							continue
+						}
+						callID := tc.ID
+						if callID == "" {
+							callID = ir.NextSynthID("call")
+						}
+						rawArgs := tc.Function.Arguments
+						blocks = append(blocks, ir.ContentBlock{
+							Kind:       ir.BlockToolUse,
+							ToolCallID: callID,
+							ToolName:   tc.Function.Name,
+							ToolInput:  ir.ParseJSONArguments(rawArgs),
+							RawInput:   rawArgs,
+						})
+					}
+					if len(blocks) > 0 {
+						out.Messages = append(out.Messages, ir.CanonicalMessage{Role: "assistant", Blocks: blocks})
+					}
+				case "tool":
+					callID := msg.ToolCallID
+					if callID == "" {
+						callID = ir.NextSynthID("call")
+					}
 					out.Messages = append(out.Messages, ir.CanonicalMessage{
-						Role:   role,
-						Blocks: []ir.ContentBlock{{Kind: ir.BlockText, Text: text}},
+						Role: "user",
+						Blocks: []ir.ContentBlock{{
+							Kind:       ir.BlockToolResult,
+							ToolCallID: callID,
+							ToolOutput: ir.RawExtractToolResultText(msg.Content),
+						}},
 					})
 				}
 			}
-		case "user":
-			blocks := decodeChatContent(msg["content"])
-			if len(blocks) > 0 {
-				out.Messages = append(out.Messages, ir.CanonicalMessage{Role: "user", Blocks: blocks})
-			}
-		case "assistant":
-			blocks := make([]ir.ContentBlock, 0, 4)
-			if rText := extractChatReasoning(msg); rText != "" {
-				blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockThinking, Thinking: rText})
-			}
-			blocks = append(blocks, decodeChatContent(msg["content"])...)
-			for _, rawTC := range ir.AsSlice(msg["tool_calls"]) {
-				tc := ir.AsMap(rawTC)
-				if tc == nil {
-					continue
-				}
-				fn := ir.AsMap(tc["function"])
-				if fn == nil {
-					continue
-				}
-				callID := ir.AsString(tc["id"])
-				if callID == "" {
-					callID = ir.NextSynthID("call")
-				}
-				rawArgs := ir.AsString(fn["arguments"])
-				blocks = append(blocks, ir.ContentBlock{
-					Kind:       ir.BlockToolUse,
-					ToolCallID: callID,
-					ToolName:   ir.AsString(fn["name"]),
-					ToolInput:  ir.ParseJSONArguments(rawArgs),
-					RawInput:   rawArgs,
-				})
-			}
-			if len(blocks) > 0 {
-				out.Messages = append(out.Messages, ir.CanonicalMessage{Role: "assistant", Blocks: blocks})
-			}
-		case "tool":
-			callID := ir.AsString(msg["tool_call_id"])
-			if callID == "" {
-				callID = ir.NextSynthID("call")
-			}
-			out.Messages = append(out.Messages, ir.CanonicalMessage{
-				Role: "user",
-				Blocks: []ir.ContentBlock{{
-					Kind:       ir.BlockToolResult,
-					ToolCallID: callID,
-					ToolOutput: ir.ExtractToolResultText(msg["content"]),
-				}},
-			})
 		}
 	}
 
-	if maxComp, ok := ir.AsInt64(reqMap["max_completion_tokens"]); ok && maxComp > 0 {
+	if maxComp, ok := ir.RawInt64(rawTop["max_completion_tokens"]); ok && maxComp > 0 {
 		out.MaxTokens = maxComp
-	} else if maxTok, ok := ir.AsInt64(reqMap["max_tokens"]); ok && maxTok > 0 {
+	} else if maxTok, ok := ir.RawInt64(rawTop["max_tokens"]); ok && maxTok > 0 {
 		out.MaxTokens = maxTok
 	}
-	if temp, ok := ir.AsFloat64(reqMap["temperature"]); ok {
+	if temp, ok := ir.RawFloat64(rawTop["temperature"]); ok {
 		out.Temperature = &temp
 	}
-	if topP, ok := ir.AsFloat64(reqMap["top_p"]); ok {
+	if topP, ok := ir.RawFloat64(rawTop["top_p"]); ok {
 		out.TopP = &topP
 	}
-	if stop := reqMap["stop"]; stop != nil {
-		switch s := stop.(type) {
-		case string:
-			if s != "" {
+	if rawStop := bytes.TrimSpace(rawTop["stop"]); len(rawStop) > 0 {
+		if rawStop[0] == '"' {
+			if s := ir.RawString(rawStop); s != "" {
 				out.StopSequences = []string{s}
 			}
-		case []any:
-			for _, item := range s {
-				if st := ir.AsString(item); st != "" {
-					out.StopSequences = append(out.StopSequences, st)
-				}
-			}
+		} else if rawStop[0] == '[' {
+			out.StopSequences = ir.RawStringSlice(rawStop)
 		}
 	}
-	if effort := strings.ToLower(strings.TrimSpace(ir.AsString(reqMap["reasoning_effort"]))); effort != "" {
+	if effort := strings.ToLower(strings.TrimSpace(ir.RawString(rawTop["reasoning_effort"]))); effort != "" {
 		enabled := true
 		out.Reasoning = &ir.ReasoningConfig{
 			Enabled: &enabled,
@@ -336,17 +414,16 @@ func (c *Codec) EncodeRequest(req *ir.CanonicalRequest, targetModel string) ([]b
 }
 
 func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalResponse, error) {
-	respMap, err := ir.DecodeJSONMap(body)
+	rawTop, err := ir.DecodeRawMap(body)
 	if err != nil {
 		return nil, fmt.Errorf("decode openai_chat response: %w", err)
 	}
-	rawTop, _ := ir.DecodeRawMap(body)
 
 	model := strings.TrimSpace(reqModel)
 	if model == "" {
-		model = strings.TrimSpace(ir.AsString(respMap["model"]))
+		model = strings.TrimSpace(ir.RawString(rawTop["model"]))
 	}
-	id := ir.AsString(respMap["id"])
+	id := ir.RawString(rawTop["id"])
 	if id == "" {
 		id = ir.NextSynthID("chatcmpl")
 	}
@@ -355,33 +432,32 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 	hasToolUse := false
 	finishReason := ""
 
-	if choices := ir.AsSlice(respMap["choices"]); len(choices) > 0 {
-		if choice := ir.AsMap(choices[0]); choice != nil {
-			finishReason = ir.AsString(choice["finish_reason"])
-			if msg := ir.AsMap(choice["message"]); msg != nil {
-				if reasoning := extractChatReasoning(msg); reasoning != "" {
+	if rawChoices := bytes.TrimSpace(rawTop["choices"]); len(rawChoices) > 0 && rawChoices[0] == '[' {
+		var choices []struct {
+			FinishReason string           `json:"finish_reason"`
+			Message      *chatMessageWire `json:"message"`
+		}
+		if json.Unmarshal(rawChoices, &choices) == nil && len(choices) > 0 {
+			finishReason = choices[0].FinishReason
+			if msg := choices[0].Message; msg != nil {
+				if reasoning := msg.reasoningText(); reasoning != "" {
 					blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockThinking, Thinking: reasoning})
 				}
-				blocks = append(blocks, decodeChatContent(msg["content"])...)
-				for _, rawTC := range ir.AsSlice(msg["tool_calls"]) {
-					tc := ir.AsMap(rawTC)
-					if tc == nil {
-						continue
-					}
-					fn := ir.AsMap(tc["function"])
-					if fn == nil {
+				blocks = append(blocks, decodeChatContentRaw(msg.Content)...)
+				for _, tc := range msg.ToolCalls {
+					if tc.Function == nil {
 						continue
 					}
 					hasToolUse = true
-					callID := ir.AsString(tc["id"])
+					callID := tc.ID
 					if callID == "" {
 						callID = ir.NextSynthID("call")
 					}
-					rawArgs := ir.AsString(fn["arguments"])
+					rawArgs := tc.Function.Arguments
 					blocks = append(blocks, ir.ContentBlock{
 						Kind:       ir.BlockToolUse,
 						ToolCallID: callID,
-						ToolName:   ir.AsString(fn["name"]),
+						ToolName:   tc.Function.Name,
 						ToolInput:  ir.ParseJSONArguments(rawArgs),
 						RawInput:   rawArgs,
 					})
@@ -410,7 +486,7 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 		Role:       "assistant",
 		Blocks:     blocks,
 		StopReason: stopReason,
-		Usage:      extractUsageMap(respMap["usage"]),
+		Usage:      extractUsageRaw(rawTop["usage"]),
 		RawExtras:  ir.ExtractRawExtras(rawTop, "id", "object", "created", "model", "choices", "usage"),
 	}, nil
 }
@@ -475,43 +551,46 @@ func (c *Codec) EncodeResponse(resp *ir.CanonicalResponse, reqModel string) ([]b
 	return json.Marshal(out)
 }
 
-func extractChatReasoning(obj map[string]any) string {
-	if obj == nil {
-		return ""
+func decodeChatContentRaw(raw json.RawMessage) []ir.ContentBlock {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		return nil
 	}
-	if s := ir.AsString(obj["reasoning_content"]); s != "" {
-		return s
-	}
-	return ir.AsString(obj["reasoning"])
-}
-
-func decodeChatContent(content any) []ir.ContentBlock {
-	if s, ok := content.(string); ok {
-		if s == "" {
-			return nil
+	if b[0] == '"' {
+		var s string
+		if json.Unmarshal(b, &s) == nil {
+			if s == "" {
+				return nil
+			}
+			return []ir.ContentBlock{{Kind: ir.BlockText, Text: s}}
 		}
-		return []ir.ContentBlock{{Kind: ir.BlockText, Text: s}}
+		return nil
 	}
-	parts := ir.AsSlice(content)
-	if len(parts) == 0 {
+	if b[0] != '[' {
+		return nil
+	}
+	var parts []struct {
+		Type     string `json:"type"`
+		Text     string `json:"text"`
+		URL      string `json:"url"`
+		ImageURL *struct {
+			URL string `json:"url"`
+		} `json:"image_url"`
+	}
+	if json.Unmarshal(b, &parts) != nil || len(parts) == 0 {
 		return nil
 	}
 	blocks := make([]ir.ContentBlock, 0, len(parts))
-	for _, rawPart := range parts {
-		part := ir.AsMap(rawPart)
-		if part == nil {
-			continue
-		}
-		switch ir.AsString(part["type"]) {
+	for _, part := range parts {
+		switch part.Type {
 		case "text":
-			if t := ir.AsString(part["text"]); t != "" {
-				blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockText, Text: t})
+			if part.Text != "" {
+				blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockText, Text: part.Text})
 			}
 		case "image_url":
-			img := ir.AsMap(part["image_url"])
-			u := ir.AsString(part["url"])
-			if img != nil && u == "" {
-				u = ir.AsString(img["url"])
+			u := part.URL
+			if part.ImageURL != nil && u == "" {
+				u = part.ImageURL.URL
 			}
 			if mt, data, ok := ir.ParseDataURI(u); ok {
 				blocks = append(blocks, ir.ContentBlock{
@@ -644,29 +723,30 @@ func encodeAssistantToChat(blocks []ir.ContentBlock) map[string]any {
 }
 
 func decodeChatTools(raw json.RawMessage) []ir.ToolDef {
-	var items []json.RawMessage
-	if err := json.Unmarshal(raw, &items); err != nil {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '[' {
+		return nil
+	}
+	var items []struct {
+		Function *struct {
+			Name        string          `json:"name"`
+			Description string          `json:"description"`
+			Parameters  json.RawMessage `json:"parameters"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal(b, &items); err != nil {
 		return nil
 	}
 	out := make([]ir.ToolDef, 0, len(items))
 	for _, item := range items {
-		m, err := ir.DecodeJSONMap(item)
-		if err != nil {
-			continue
-		}
-		fn := ir.AsMap(m["function"])
-		if fn == nil {
-			continue
-		}
-		name := ir.AsString(fn["name"])
-		if name == "" {
+		if item.Function == nil || item.Function.Name == "" {
 			continue
 		}
 		out = append(out, ir.ToolDef{
 			Kind:        "function",
-			Name:        name,
-			Description: ir.AsString(fn["description"]),
-			InputSchema: ir.AsMap(fn["parameters"]),
+			Name:        item.Function.Name,
+			Description: item.Function.Description,
+			InputSchema: ir.RawMap(item.Function.Parameters),
 		})
 	}
 	return out
@@ -704,21 +784,34 @@ func encodeChatTools(tools []ir.ToolDef) []any {
 }
 
 func decodeChatToolChoice(raw json.RawMessage) *ir.ToolChoice {
-	var str string
-	if err := json.Unmarshal(raw, &str); err == nil && str != "" {
-		return &ir.ToolChoice{Mode: str}
-	}
-	m, err := ir.DecodeJSONMap(raw)
-	if err != nil {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
 		return nil
 	}
-	if fn := ir.AsMap(m["function"]); fn != nil {
-		if name := ir.AsString(fn["name"]); name != "" {
-			return &ir.ToolChoice{Mode: "tool", ToolName: name, ToolKind: "function"}
+	if b[0] == '"' {
+		var str string
+		if err := json.Unmarshal(b, &str); err == nil && str != "" {
+			return &ir.ToolChoice{Mode: str}
 		}
+		return nil
 	}
-	if name := ir.AsString(m["name"]); name != "" {
-		return &ir.ToolChoice{Mode: "tool", ToolName: name, ToolKind: "function"}
+	if b[0] != '{' {
+		return nil
+	}
+	var obj struct {
+		Name     string `json:"name"`
+		Function *struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	}
+	if json.Unmarshal(b, &obj) != nil {
+		return nil
+	}
+	if obj.Function != nil && obj.Function.Name != "" {
+		return &ir.ToolChoice{Mode: "tool", ToolName: obj.Function.Name, ToolKind: "function"}
+	}
+	if obj.Name != "" {
+		return &ir.ToolChoice{Mode: "tool", ToolName: obj.Name, ToolKind: "function"}
 	}
 	return nil
 }

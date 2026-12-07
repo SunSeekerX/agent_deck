@@ -27,15 +27,17 @@ func probeDesktopAppExe(candidateID string, _ []int, _ *installedDesktopSnapshot
 		bundle  string
 	}{
 		"claude_desktop":       {"Claude Desktop", "Claude.app"},
-		"cursor":               {"Cursor", "Cursor.app"},
-		"kiro":                 {"Kiro", "Kiro.app"},
-		"antigravity":          {"Antigravity", "Antigravity.app"},
+		"codex_desktop":        {"Codex Desktop", "Codex.app"},
+		"cursor":               {"Cursor IDE", "Cursor.app"},
+		"kiro":                 {"Kiro IDE", "Kiro.app"},
+		"antigravity":          {"Antigravity IDE", "Antigravity.app"},
 		"windsurf":             {"Windsurf", "Windsurf.app"},
 		"zed":                  {"Zed", "Zed.app"},
 		"workbuddy":            {"WorkBuddy", "WorkBuddy.app"},
-		"zcode":                {"ZCode", "ZCode.app"},
-		"opencode":             {"OpenCode", "OpenCode.app"},
-		"goose":                {"Goose", "Goose.app"},
+		"zcode":                {"ZCode Desktop", "ZCode.app"},
+		"opencode_desktop":     {"OpenCode Desktop", "OpenCode.app"},
+		"goose_desktop":        {"Goose Desktop", "Goose.app"},
+		"openclaw_desktop":     {"OpenClaw Desktop", "OpenClaw.app"},
 		"host_vscode":          {"VS Code", "Visual Studio Code.app"},
 		"host_vscode_insiders": {"VS Code Insiders", "Visual Studio Code - Insiders.app"},
 	}
@@ -56,7 +58,7 @@ func probeDesktopAppExe(candidateID string, _ []int, _ *installedDesktopSnapshot
 func probeAgentInstallRuntime(
 	env envscan.Environment,
 	spec AgentSpec,
-	files []DiscoveredFile,
+	_ []DiscoveredFile,
 	_ string,
 	_ []int,
 	isHostEnv bool,
@@ -65,30 +67,32 @@ func probeAgentInstallRuntime(
 ) installProbeResult {
 	var res installProbeResult
 	isExt := strings.EqualFold(strings.TrimSpace(spec.Category), "Extension")
+	isDeskOrIDE := isDesktopOrIDECategory(spec.Category)
 	if isHostEnv {
 		if isExt {
 			res.AppExePath, res.AppDisplayName = probeDesktopAppExe("host_vscode", nil, appSnap)
 			res.HasDesktopApp = res.AppExePath != ""
-		} else {
+		} else if isDeskOrIDE {
 			res.AppExePath, res.AppDisplayName = probeDesktopAppExe(spec.ID, nil, appSnap)
 			res.HasDesktopApp = res.AppExePath != ""
 		}
-		if cmd := strings.TrimSpace(spec.CLICommand); cmd != "" {
-			if p, err := exec.LookPath(cmd); err == nil {
-				if editorLauncherOnlyAgents[strings.ToLower(spec.ID)] && res.HasDesktopApp && !hasExistingFileRole(files, "cli_config") {
-					res.HasCLI = false
-				} else {
+		if !isDeskOrIDE {
+			for _, cmd := range specCLICommands(spec) {
+				if p, err := exec.LookPath(cmd); err == nil {
 					res.HasCLI = true
 					res.CLIPath = p
+					break
 				}
 			}
 		}
 	} else if env.Kind == envscan.KindWSL {
-		if p := probeWSLCLIPath(env, spec.CLICommand); p != "" {
-			res.HasCLI = true
-			res.CLIPath = p
+		if !isDeskOrIDE && len(specCLICommands(spec)) > 0 {
+			if p := probeWSLCLIPathForSpec(env, spec); p != "" {
+				res.HasCLI = true
+				res.CLIPath = p
+			}
 		}
-	} else if env.Kind == envscan.KindSSH && strings.TrimSpace(spec.CLICommand) != "" {
+	} else if env.Kind == envscan.KindSSH && !isDeskOrIDE && len(specCLICommands(spec)) > 0 {
 		res.HasCLI = true
 	}
 	res.Kind = classifyInstallKind(spec, res.HasDesktopApp, res.HasCLI)
@@ -97,3 +101,6 @@ func probeAgentInstallRuntime(
 
 // RefreshAgentDesktopVersion 非 Windows 平台占位实现
 func RefreshAgentDesktopVersion(_ *DiscoveredAgent) {}
+
+// RefreshAgentDesktopVersionsBatch 非 Windows 平台占位实现
+func RefreshAgentDesktopVersionsBatch(_ []DiscoveredAgent) {}

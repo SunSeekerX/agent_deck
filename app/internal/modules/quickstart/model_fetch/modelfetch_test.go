@@ -3,10 +3,14 @@ package modelfetch
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"agent_deck/internal/core/config"
 	"agent_deck/internal/modules/quickstart/relay_dir"
@@ -299,5 +303,128 @@ func TestInspectLLYSCSharedUserPoolNotExhausted(t *testing.T) {
 	info := InspectKey(context.Background(), srv.URL+"/api/common", "cr_shared_pool_key", relaydir.AdapterLLYSC, srv.Client())
 	if !info.Balance.Supported || !info.Balance.Valid || info.Balance.InvalidReason != "" || info.Balance.Remaining != 88 {
 		t.Fatalf("shared userPool key must not be marked exhausted: %+v", info.Balance)
+	}
+}
+
+func TestFetchModelsDeadHostShortCircuitsRemainingCandidates(t *testing.T) {
+	var attempts atomic.Int32
+	client := &http.Client{
+		Transport: recheckTransport(func(r *http.Request) (*http.Response, error) {
+			attempts.Add(1)
+			return nil, &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: errors.New("connect: connection refused"),
+			}
+		}),
+	}
+	// /anthropic generates 4 candidate URLs x 2 Anthropic auth styles = up to 8 requests without short-circuit.
+	_, err := FetchModels(context.Background(), FetchRequest{
+		BaseURL:  "https://dead-relay.invalid/anthropic",
+		APIKey:   "sk-test-dead",
+		Protocol: appcfg.ProtocolAnthropicMessages,
+		Client:   client,
+	})
+	if err == nil {
+		t.Fatal("expected error on dead host")
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 transport attempt before dead-host short-circuit, got %d", got)
+	}
+}
+
+func TestInspectKeyShortCircuitsSecondaryProbesOnDeadHostAnd401(t *testing.T) {
+	t.Run("sub2api_dead_host_single_probe", func(t *testing.T) {
+		var attempts atomic.Int32
+		client := &http.Client{
+			Transport: recheckTransport(func(r *http.Request) (*http.Response, error) {
+				attempts.Add(1)
+				return nil, &net.DNSError{Err: "no such host", Name: "dead-sub2.invalid"}
+			}),
+		}
+		res := InspectKey(context.Background(), "https://dead-sub2.invalid", "sk-dead", relaydir.AdapterSub2API, client)
+		if res.Balance.Supported {
+			t.Fatalf("expected unsupported on dead host, got %+v", res.Balance)
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("expected 1 attempt on dead Sub2API host, got %d", got)
+		}
+	})
+
+	t.Run("sub2api_401_skips_secondary_billing", func(t *testing.T) {
+		var paths []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			paths = append(paths, r.URL.Path)
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+
+		res := InspectKey(context.Background(), srv.URL, "sk-bad", relaydir.AdapterSub2API, srv.Client())
+		if !res.Balance.Supported || res.Balance.Valid || res.Balance.InvalidReason != "unauthorized" {
+			t.Fatalf("expected unauthorized on Sub2API 401, got %+v", res.Balance)
+		}
+		if len(paths) != 1 || paths[0] != "/v1/usage" {
+			t.Fatalf("expected Sub2API 401 to skip secondary probes, got paths=%v", paths)
+		}
+	})
+
+	t.Run("newapi_401_skips_stage2_probes", func(t *testing.T) {
+		var hitStage2 atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/dashboard/billing/subscription" || r.URL.Path == "/api/user/self" {
+				hitStage2.Store(true)
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+
+		res := InspectKey(context.Background(), srv.URL, "sk-bad", relaydir.AdapterNewAPI, srv.Client())
+		if !res.Balance.Supported || res.Balance.Valid || res.Balance.InvalidReason != "unauthorized" {
+			t.Fatalf("expected unauthorized on New-API 401, got %+v", res.Balance)
+		}
+		if hitStage2.Load() {
+			t.Fatal("expected New-API 401 to skip /dashboard/billing/subscription and /api/user/self")
+		}
+	})
+}
+
+func TestFetchModelsEndpointHeaderTimeoutFallsBackToSameHost(t *testing.T) {
+	releaseHang := make(chan struct{})
+	defer close(releaseHang)
+
+	var fallbackHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/anthropic/v1/models":
+			// Simulate one stalled compatibility path while the server itself is reachable.
+			select {
+			case <-releaseHang:
+			case <-r.Context().Done():
+			}
+		case "/v1/models":
+			fallbackHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"claude-sonnet-4-6","owned_by":"anthropic"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := &http.Client{Timeout: 80 * time.Millisecond}
+	res, err := FetchModels(context.Background(), FetchRequest{
+		BaseURL:  srv.URL + "/anthropic",
+		APIKey:   "sk-test-fallback",
+		Protocol: appcfg.ProtocolAnthropicMessages,
+		Client:   client,
+	})
+	if err != nil {
+		t.Fatalf("expected healthy same-host /v1/models fallback to succeed after /anthropic/v1/models header timeout, got err=%v (fallbackHits=%d)", err, fallbackHits.Load())
+	}
+	if fallbackHits.Load() < 1 {
+		t.Fatal("expected fallback /v1/models endpoint to be called")
+	}
+	if len(res.Models) != 1 || res.Models[0].ID != "claude-sonnet-4-6" {
+		t.Fatalf("unexpected fallback models: %+v", res.Models)
 	}
 }

@@ -12,6 +12,7 @@ import (
 )
 
 func TestKiroTypedSnapshotsRestoreWithoutReplacingDatabase(t *testing.T) {
+	t.Parallel()
 	for _, route := range []string{"baseline", "snapshot", "single_change", "multi_unspecified", "multi_file"} {
 		t.Run(route, func(t *testing.T) {
 			dataDir := t.TempDir()
@@ -102,6 +103,7 @@ func assertKiroDBState(t *testing.T, dbPath, want string) {
 }
 
 func TestCopilotJSONCCaptureAndSwitch(t *testing.T) {
+	t.Parallel()
 	env := makeTestEnv(t)
 	dataDir, snapDir := t.TempDir(), t.TempDir()
 	configPath := env.JoinHome(".copilot", "config.json")
@@ -144,6 +146,7 @@ func TestCopilotJSONCCaptureAndSwitch(t *testing.T) {
 }
 
 func TestOpenCodeDirectPreservesJSONCComments(t *testing.T) {
+	t.Parallel()
 	home, snapDir := t.TempDir(), t.TempDir()
 	configPath := filepath.Join(home, ".config", "opencode", "opencode.jsonc")
 	src := "{\n// top comment\n\"model\":\"openai/gpt-test\",\n\"provider\":{\"openai\":{\"options\":{/* keep options note */}}},\n/* MCP note */\"mcp\":{}\n}\n"

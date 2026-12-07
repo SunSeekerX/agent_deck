@@ -150,3 +150,18 @@ func TestRawExtrasAndPatchModelInBody(t *testing.T) {
 		t.Fatalf("RawExtras merge altered field: %s", check["keep_num"])
 	}
 }
+
+func TestContainsJSONEscapedIdent(t *testing.T) {
+	if !ir.ContainsJSONEscapedIdent([]byte(`{"us\u0061ge":{"input_tokens":1}}`)) {
+		t.Fatal("expected \\u0061 ('a') to trigger escaped-ident guard")
+	}
+	if !ir.ContainsJSONEscapedIdent([]byte(`{"\u0069d":"bad id"}`)) {
+		t.Fatal("expected \\u0069 ('i') to trigger escaped-ident guard")
+	}
+	if !ir.ContainsJSONEscapedIdent([]byte(`{"type":"tool\u005fuse"}`)) {
+		t.Fatal("expected \\u005f ('_') to trigger escaped-ident guard")
+	}
+	if ir.ContainsJSONEscapedIdent([]byte(`{"html":"\u003cdiv\u003ea \u0026 b\u003c/div\u003e","cn":"\u4e2d\u6587"}`)) {
+		t.Fatal("standard HTML and non-ASCII \\u escapes must not trigger escaped-ident fallback")
+	}
+}

@@ -10,6 +10,7 @@ import (
 )
 
 func TestToolCallIDsPebbleRestartAndCacheIsolation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	kv, err := storage.OpenKV(dir)
 	if err != nil {

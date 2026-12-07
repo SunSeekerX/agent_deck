@@ -107,10 +107,22 @@ func isOAuthPoolActiveForAgent(cfg appcfg.GatewayConfig, agentID string) bool {
 
 func normalizeOAuthPoolAgentID(id string) string {
 	s := strings.ToLower(strings.TrimSpace(id))
-	if s == "grok" {
+	switch s {
+	case "grok":
 		return "grokbuild"
+	case "codex_desktop":
+		return "codex"
+	case "opencode_desktop":
+		return "opencode"
+	case "kiro_cli":
+		return "kiro"
+	case "antigravity_cli":
+		return "antigravity"
+	case "cursor_cli":
+		return "cursor"
+	default:
+		return s
 	}
-	return s
 }
 
 func normalizeOAuthPoolProvider(raw string) string {

@@ -10,6 +10,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -35,6 +36,7 @@ func (m *Module) OpenCustomConfigModal(editIndex int) {
 	if editIndex >= 0 {
 		m.startEditCustomConfig(editIndex)
 	}
+	m.bumpModal()
 }
 
 func detectCustomConfigFormat(path string) string {
@@ -69,6 +71,7 @@ func (m *Module) startEditCustomConfig(idx int) {
 	cm.Format = firstNonEmpty(strings.ToLower(strings.TrimSpace(entry.Format)), detectCustomConfigFormat(entry.Path))
 	cm.Notes = entry.Notes
 	cm.ErrMsg = ""
+	m.bumpModal()
 }
 
 func (m *Module) resetCustomConfigForm() {
@@ -79,6 +82,7 @@ func (m *Module) resetCustomConfigForm() {
 	cm.Format = "json"
 	cm.Notes = ""
 	cm.ErrMsg = ""
+	m.bumpModal()
 }
 
 func (m *Module) commitCustomConfigEntry() {
@@ -87,6 +91,7 @@ func (m *Module) commitCustomConfigEntry() {
 	pathVal := strings.TrimSpace(cm.Path)
 	if name == "" || pathVal == "" {
 		cm.ErrMsg = i18n.T("t_custom_cfg_err_required")
+		m.bumpModal()
 		return
 	}
 	format := strings.ToLower(strings.TrimSpace(cm.Format))
@@ -151,167 +156,199 @@ func (m *Module) deleteCustomConfigEntry(idx int) {
 		cm.EditIndex--
 	}
 	m.RefreshAgentsAsync()
+	m.bumpModal()
 	m.toast(i18n.T("t_custom_cfg_toast_deleted"), removed.Name, "info")
 }
 
-func (m *Module) renderCustomConfigModal(c *ui.Context, p uikit.Palette) {
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("custom-cfg-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(36).Children(func() {
-			if !m.customCfgModal.Open {
-				return
-			}
+type customCfgBodyKey struct {
+	modalRev  uint64
+	editIndex int
+	format    string
+	errMsg    string
+	count     int
+}
+
+func (m *Module) renderCustomConfigModal(p uikit.Palette) {
+	ui.Show(func() bool {
+		m.modalRev.Track()
+		return m.customCfgModal.Open
+	}, func() {
+		ui.Overlay(func() {
 			cm := &m.customCfgModal
-			back := ui.Box(c.Key("ccfg-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
-				Background(p.Backdrop).ZIndex(1).Transition(uikit.BackdropMotion)
-			if back.Clicked() {
+
+			back := ui.Box().Key("ccfg-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(36), uikit.BackdropMotion)
+			back.OnClick(m.modalRev.Action(func() {
 				cm.Open = false
-			}
+			}))
 
-			customConfigs := m.cfg().CustomConfigs
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				panel := ui.Column(c.Key("ccfg-panel")).Selectable().Width(m.coreModalWidth(c, 580, 48)).MaxHeight(680).
-					Clip().Modal().Role(ui.RoleDialog).Label(i18n.T("t_custom_cfg_modal_title")).Transition(uikit.ModalMotion)
-				uikit.StyleFloatingPanel(panel, p, 13, false)
+			ui.Column().Key("ccfg-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+				panel := ui.Column().Key("ccfg-panel").Selectable().Style(s.Width(m.coreModalWidthFunc(580, 48)), s.MaxHeight(680), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_custom_cfg_modal_title"))
+					uikit.StyleFloatingPanel(panel, p, 13, false)
 
-				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Background(p.Card).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Shrink(0).Children(func() {
-						ui.Icon(c, uikit.IconSliders).Size(15, 15).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, i18n.T("t_custom_cfg_modal_title")).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if uikit.RenderIconButton(c, p, "ccfg-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) {
-							cm.Open = false
-						}
-					})
+					panel.Children(func() {
+						// 顶部标题栏静态一次挂载
+						ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center), s.Background(p.Card), s.BorderColor(p.Divider), s.NoShrink(true), s.BorderWidth(0, 0, 1, 0)).Children(func() {
+							ui.Icon(uikit.IconSliders).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Accent), s.NoShrink(true))
+							ui.Text(i18n.T("t_custom_cfg_modal_title")).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
+							uikit.RenderIconButton(p, "ccfg-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
+								cm.Open = false
+								m.bumpModal()
+							})
+						})
 
-					ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-						ui.Column(c).Padding(14, 16).Gap(12).Children(func() {
-							ui.Column(c).FillWidth().Padding(11, 13).Gap(8).Radius(9).
-								Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-								formTitle := i18n.T("t_custom_cfg_form_add")
-								submitLbl := i18n.T("t_custom_cfg_btn_add")
-								submitIco := uikit.IconPlus
-								if cm.EditIndex >= 0 {
-									formTitle = i18n.T("t_custom_cfg_form_edit")
-									submitLbl = i18n.T("t_custom_cfg_btn_update")
-									submitIco = uikit.IconCheck
+						// ScrollView 挂载在 DynamicOn 外部永不回顶
+						ui.ScrollView().Key("ccfg-scroll").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+							ui.DynamicOn(func() customCfgBodyKey {
+								m.modalRev.Track()
+								return customCfgBodyKey{
+									modalRev:  m.modalRev.Peek(),
+									editIndex: cm.EditIndex,
+									format:    cm.Format,
+									errMsg:    cm.ErrMsg,
+									count:     len(m.cfg().CustomConfigs),
 								}
-								ui.Text(c, formTitle).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-								if cm.ErrMsg != "" {
-									ui.Text(c, cm.ErrMsg).FontSize(p.FS(11.5)).TextColor(p.Danger)
-								}
-
-								uikit.RenderFieldLabel(c, p, i18n.T("t_custom_cfg_field_name"), "")
-								uikit.RenderStyledInput(c, p, "ccfg-name", &cm.Name, i18n.T("t_custom_cfg_name_ph"), i18n.T("t_custom_cfg_field_name"), false)
-
-								uikit.RenderFieldLabel(c, p, i18n.T("t_custom_cfg_field_path"), "")
-								ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-									ui.Column(c).Grow(1).MinWidth(0).Direction(ui.LeftToRight).Children(func() {
-										uikit.RenderStyledInput(c, p, "ccfg-path", &cm.Path, i18n.T("t_custom_cfg_path_ph"), i18n.T("t_custom_cfg_field_path"), false)
-									})
-									if uikit.RenderPillButton(c, p, "ccfg-browse", uikit.IconFolder, i18n.T("t_custom_cfg_btn_browse"), false) && !m.isDemo() && !m.disableDesktop() {
-										pickTitle := i18n.T("t_custom_cfg_dialog_pick_title")
-										var parent *mygo.Window
-										if m.host != nil {
-											parent = m.host.Window()
+							}, func(_ customCfgBodyKey) {
+								customConfigs := m.cfg().CustomConfigs
+								ui.Column().Style(s.Padding(14, 16), s.Gap(12)).Children(func() {
+									ui.Column().Style(s.Width(s.Fill), s.Padding(11, 13), s.Gap(8), s.Radius(9), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+										formTitle := i18n.T("t_custom_cfg_form_add")
+										submitLbl := i18n.T("t_custom_cfg_btn_add")
+										submitIco := uikit.IconPlus
+										if cm.EditIndex >= 0 {
+											formTitle = i18n.T("t_custom_cfg_form_edit")
+											submitLbl = i18n.T("t_custom_cfg_btn_update")
+											submitIco = uikit.IconCheck
 										}
-										go func() {
-											paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-												Parent: parent,
-												Title:  pickTitle,
+
+										ui.Text(formTitle).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+
+										if cm.ErrMsg != "" {
+											ui.Text(cm.ErrMsg).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger))
+										}
+
+										uikit.RenderFieldLabel(p, i18n.T("t_custom_cfg_field_name"), "")
+										uikit.RenderStyledInput(p, "ccfg-name", &cm.Name, i18n.T("t_custom_cfg_name_ph"), i18n.T("t_custom_cfg_field_name"), false)
+
+										uikit.RenderFieldLabel(p, i18n.T("t_custom_cfg_field_path"), "")
+										ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+											ui.Column().Style(s.Grow(1), s.MinWidth(0)).Direction(ui.LeftToRight).Children(func() {
+												uikit.RenderStyledInput(p, "ccfg-path", &cm.Path, i18n.T("t_custom_cfg_path_ph"), i18n.T("t_custom_cfg_field_path"), false)
 											})
-											if err == nil && len(paths) > 0 {
-												picked := paths[0]
-												m.updateUI(func() {
-													m.customCfgModal.Path = picked
-													m.customCfgModal.Format = detectCustomConfigFormat(picked)
-													if strings.TrimSpace(m.customCfgModal.Name) == "" {
-														m.customCfgModal.Name = filepath.Base(picked)
-													}
-												})
-											}
-										}()
-									}
-								})
-
-								ui.Row(c).Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
-									ui.Text(c, i18n.T("t_custom_cfg_field_format")).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.TextSecondary)
-									for _, fmtOpt := range customConfigFormatOptions {
-										if uikit.RenderToggleChip(c, p, "ccfg-fmt-"+fmtOpt, strings.ToUpper(fmtOpt), strings.EqualFold(cm.Format, fmtOpt)) {
-											cm.Format = fmtOpt
-										}
-									}
-								})
-
-								uikit.RenderFieldLabel(c, p, i18n.T("t_custom_cfg_field_notes"), "")
-								uikit.RenderStyledInput(c, p, "ccfg-notes", &cm.Notes, i18n.T("t_custom_cfg_notes_ph"), i18n.T("t_custom_cfg_field_notes"), false)
-
-								ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-									if uikit.RenderPrimaryAction(c, p, "ccfg-submit", submitIco, submitLbl) {
-										m.commitCustomConfigEntry()
-									}
-									if cm.EditIndex >= 0 {
-										if uikit.RenderPillButton(c, p, "ccfg-cancel-edit", uikit.IconClose, i18n.T("t_modals_action_cancel"), false) {
-											m.resetCustomConfigForm()
-										}
-									}
-								})
-							})
-
-							ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-								ui.Text(c, i18n.T("t_custom_cfg_list_title")).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-								uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, fmt.Sprintf("%d", len(customConfigs)))
-							})
-							if len(customConfigs) == 0 {
-								ui.Text(c, i18n.T("t_custom_cfg_list_empty")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
-							} else {
-								ui.Column(c).Gap(6).Children(func() {
-									deleteIdx := -1
-									for idx, item := range customConfigs {
-										iCopy := idx
-										itCopy := item
-										editing := cm.EditIndex == iCopy
-										rowBg := p.Card
-										rowBorder := p.Border
-										if editing {
-											rowBg = p.AccentSoft
-											rowBorder = p.AccentBorder
-										}
-										ui.Row(c.Key(fmt.Sprintf("ccfg-row-%d-%s", iCopy, itCopy.ID))).FillWidth().Padding(8, 10).Gap(8).Radius(8).
-											AlignItems(ui.Center).Background(rowBg).Border(1, rowBorder).Children(func() {
-											ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-												ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-													ui.Text(c, itCopy.Name).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Text).SingleLine()
-													uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextSecondary, strings.ToUpper(firstNonEmpty(itCopy.Format, "json")))
-												})
-												ui.Text(c, itCopy.Path).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextMuted).Direction(ui.LeftToRight).SingleLine()
-												if itCopy.Notes != "" {
-													ui.Text(c, itCopy.Notes).FontSize(p.FS(10.5)).TextColor(p.TextSecondary).SingleLine()
+											uikit.RenderPillButton(p, "ccfg-browse", uikit.IconFolder, i18n.T("t_custom_cfg_btn_browse"), false, func() {
+												if m.isDemo() || m.disableDesktop() {
+													uikit.MarkScopedUpdate()
+													return
 												}
+												pickTitle := i18n.T("t_custom_cfg_dialog_pick_title")
+												var parent *mygo.Window
+												if m.host != nil {
+													parent = m.host.Window()
+												}
+												go func() {
+													paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+														Parent: parent,
+														Title:  pickTitle,
+													})
+													if err == nil && len(paths) > 0 {
+														picked := paths[0]
+														m.updateUI(func() {
+															m.customCfgModal.Path = picked
+															m.customCfgModal.Format = detectCustomConfigFormat(picked)
+															if strings.TrimSpace(m.customCfgModal.Name) == "" {
+																m.customCfgModal.Name = filepath.Base(picked)
+															}
+															m.bumpModal()
+														})
+													}
+												}()
+												uikit.MarkScopedUpdate()
 											})
-											if uikit.RenderPillButton(c, p, fmt.Sprintf("ccfg-ed-%d", iCopy), uikit.IconEdit, i18n.T("t_custom_cfg_btn_edit"), editing) {
-												m.startEditCustomConfig(iCopy)
+										})
+
+										ui.Row().Style(s.Gap(5), s.Wrap(true), s.Align(s.Center)).Children(func() {
+											ui.Text(i18n.T("t_custom_cfg_field_format")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
+											for _, fmtOpt := range customConfigFormatOptions {
+												opt := fmtOpt
+												uikit.RenderToggleChip(p, "ccfg-fmt-"+opt, strings.ToUpper(opt), strings.EqualFold(cm.Format, opt), func() {
+													cm.Format = opt
+													m.bumpModal()
+												})
 											}
-											if uikit.RenderPillButton(c, p, fmt.Sprintf("ccfg-del-%d", iCopy), uikit.IconTrash, i18n.T("t_custom_cfg_btn_delete"), false) {
-												deleteIdx = iCopy
+										})
+
+										uikit.RenderFieldLabel(p, i18n.T("t_custom_cfg_field_notes"), "")
+										uikit.RenderStyledInput(p, "ccfg-notes", &cm.Notes, i18n.T("t_custom_cfg_notes_ph"), i18n.T("t_custom_cfg_field_notes"), false)
+
+										ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Wrap(true)).Children(func() {
+											uikit.RenderPrimaryAction(p, "ccfg-submit", submitIco, submitLbl, func() {
+												m.commitCustomConfigEntry()
+											})
+
+											if cm.EditIndex >= 0 {
+												uikit.RenderPillButton(p, "ccfg-cancel-edit", uikit.IconClose, i18n.T("t_modals_action_cancel"), false, func() {
+													m.resetCustomConfigForm()
+												})
+											}
+										})
+									})
+
+									ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+										ui.Text(i18n.T("t_custom_cfg_list_title")).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+										uikit.RenderBadge(p, p.AccentSoft, p.Accent, fmt.Sprintf("%d", len(customConfigs)))
+									})
+
+									if len(customConfigs) == 0 {
+										ui.Text(i18n.T("t_custom_cfg_list_empty")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
+									} else {
+										ui.Column().Style(s.Gap(6)).Children(func() {
+											for idx, item := range customConfigs {
+												iCopy := idx
+												itCopy := item
+												editing := cm.EditIndex == iCopy
+												rowBg := p.Card
+												rowBorder := p.Border
+												if editing {
+													rowBg = p.AccentSoft
+													rowBorder = p.AccentBorder
+												}
+
+												ui.Row().Key(fmt.Sprintf("ccfg-row-%d-%s", iCopy, itCopy.ID)).Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(8), s.Radius(8), s.Align(s.Center), s.Background(rowBg), s.BorderWidth(1), s.BorderColor(rowBorder)).Children(func() {
+													ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+														ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+															ui.Text(itCopy.Name).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
+															uikit.RenderTinyTag(p, p.SurfaceSub, p.TextSecondary, strings.ToUpper(firstNonEmpty(itCopy.Format, "json")))
+														})
+
+														ui.Text(itCopy.Path).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+														if itCopy.Notes != "" {
+															ui.Text(itCopy.Notes).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextSecondary), s.SingleLine(true))
+														}
+													})
+													uikit.RenderPillButton(p, fmt.Sprintf("ccfg-ed-%d", iCopy), uikit.IconEdit, i18n.T("t_custom_cfg_btn_edit"), editing, func() {
+														m.startEditCustomConfig(iCopy)
+													})
+
+													uikit.RenderPillButton(p, fmt.Sprintf("ccfg-del-%d", iCopy), uikit.IconTrash, i18n.T("t_custom_cfg_btn_delete"), false, func() {
+														m.deleteCustomConfigEntry(iCopy)
+													})
+												})
 											}
 										})
 									}
-									if deleteIdx >= 0 {
-										m.deleteCustomConfigEntry(deleteIdx)
-									}
 								})
-							}
+							})
+						})
+
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+
+						ui.Row().Style(s.Padding(10, 16), s.Gap(8), s.Align(s.Center), s.Background(p.Card), s.NoShrink(true)).Children(func() {
+							ui.Spacer()
+							uikit.RenderPillButton(p, "ccfg-done", uikit.IconCheck, i18n.T("t_modals_action_close"), false, func() {
+								cm.Open = false
+								m.bumpModal()
+							})
 						})
 					})
-
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).AlignItems(ui.Center).Background(p.Card).Shrink(0).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "ccfg-done", uikit.IconCheck, i18n.T("t_modals_action_close"), false) {
-							cm.Open = false
-						}
-					})
-				})
 			})
 		})
 	})

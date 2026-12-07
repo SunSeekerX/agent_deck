@@ -9,6 +9,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -105,16 +106,21 @@ func (m *Module) OpenClientReloadModal(plan registry.ClientReloadPlan) {
 			m.clientReloadModal.Fresh[cl.Key()] = !cl.ManuallyConfirmed
 		}
 	}
+	m.bumpModal()
+	m.bumpList()
 }
 
 func (m *Module) closeClientReloadModal() {
 	m.clientReloadModal.Open = false
 	m.syncPendingReloadPlanFromModalLocked()
+	m.bumpModal()
+	m.bumpList()
 }
 
 func (m *Module) dismissPendingReloadBanner() {
 	m.pendingReloadPlan = nil
 	m.clientReloadModal.PlanSeq = m.nextClientReloadPlanSeq()
+	m.bumpList()
 }
 
 func (m *Module) syncPendingReloadPlanFromModalLocked() {
@@ -307,6 +313,10 @@ func (m *Module) runSingleClientReloadActionAsync(cl registry.AffectedRunningCli
 				return
 			}
 			m.clientReloadModal.BusyClientID = ""
+			defer func() {
+				m.bumpModal()
+				m.bumpList()
+			}()
 			if m.clientReloadModal.Results == nil {
 				m.clientReloadModal.Results = map[string]registry.ClientReloadActionResult{}
 			}
@@ -403,6 +413,10 @@ func (m *Module) runBatchClientReloadAsync() {
 				return
 			}
 			m.clientReloadModal.BatchBusy = false
+			defer func() {
+				m.bumpModal()
+				m.bumpList()
+			}()
 			if m.clientReloadModal.Results == nil {
 				m.clientReloadModal.Results = map[string]registry.ClientReloadActionResult{}
 			}
@@ -461,6 +475,8 @@ func (m *Module) recheckClientReloadModalAsync() {
 			m.clientReloadModal.Rechecking = false
 			m.applyRecheckedPlanLocked(rechecked)
 			m.syncPendingReloadPlanFromModalLocked()
+			m.bumpModal()
+			m.bumpList()
 		})
 	}
 
@@ -526,13 +542,12 @@ func (m *Module) applyRecheckedPlanLocked(rechecked registry.ClientReloadPlan) {
 	}
 }
 
-func (m *Module) renderPendingReloadBanner(c *ui.Context, p uikit.Palette) {
+func (m *Module) renderPendingReloadBanner(p uikit.Palette) {
 	if m.pendingReloadPlan == nil {
 		return
 	}
 	cnt := m.pendingReloadPlan.RequiredBlockingCount()
 	if cnt <= 0 && len(m.pendingReloadPlan.ProbeErrors) == 0 {
-		m.pendingReloadPlan = nil
 		return
 	}
 	names := make([]string, 0, cnt)
@@ -543,130 +558,186 @@ func (m *Module) renderPendingReloadBanner(c *ui.Context, p uikit.Palette) {
 	}
 	planCopy := cloneClientReloadPlan(*m.pendingReloadPlan)
 
-	ui.Row(c.Key("agents-pending-reload-banner")).FillWidth().Padding(9, 12).Gap(10).Radius(9).
-		AlignItems(ui.Center).Wrap().Background(p.WarningSoft).Border(1, p.Warning.Alpha(0.45)).Children(func() {
-		ui.Icon(c, uikit.IconAlert).Size(15, 15).TextColor(p.Warning).Shrink(0)
-		ui.Column(c).Grow(1).MinWidth(220).Gap(2).Children(func() {
+	ui.Row().Key("agents-pending-reload-banner").Style(s.Width(s.Fill), s.Padding(9, 12), s.Gap(10), s.Radius(9), s.Align(s.Center), s.Wrap(true), s.Background(p.WarningSoft), s.BorderWidth(1), s.BorderColor(p.Warning.Alpha(0.45))).Children(func() {
+
+		ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Warning), s.NoShrink(true))
+		ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(2)).Children(func() {
 			title := i18n.Tf("t_client_reload_banner_title", i18n.Args{"count": cnt})
 			if len(planCopy.ProbeErrors) > 0 {
 				title = i18n.T("t_client_reload_probe_failed")
 			}
-			ui.Text(c, title).
-				FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Warning)
+
+			ui.Text(title).
+				Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Warning))
+
 			if len(names) > 0 {
-				ui.Text(c, planCopy.AgentName+" · "+strings.Join(names, " / ")).
-					FontSize(p.FS(11)).TextColor(p.TextSecondary).SingleLine()
+
+				ui.Text(planCopy.AgentName+" · "+strings.Join(names, " / ")).
+					Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary), s.SingleLine(true))
 			}
 		})
-		if uikit.RenderPrimaryAction(c, p, "agents-reload-banner-open", uikit.IconRefresh, i18n.T("t_client_reload_banner_btn_manage")) {
+		uikit.RenderPrimaryAction(p, "agents-reload-banner-open", uikit.IconRefresh, i18n.T("t_client_reload_banner_btn_manage"), func() {
 			m.OpenClientReloadModal(planCopy)
-		}
-		if uikit.RenderPillButton(c, p, "agents-reload-banner-dismiss", nil, i18n.T("t_client_reload_banner_btn_dismiss"), false) {
+		})
+
+		uikit.RenderPillButton(p, "agents-reload-banner-dismiss", nil, i18n.T("t_client_reload_banner_btn_dismiss"), false, func() {
 			m.dismissPendingReloadBanner()
-		}
+		})
+
 	})
 }
 
-func (m *Module) renderClientReloadModal(c *ui.Context, p uikit.Palette) {
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("client-reload-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(38).Children(func() {
-			if !m.clientReloadModal.Open {
-				return
+type clientReloadModalKey struct {
+	modalRev     uint64
+	planSeq      uint64
+	busyClientID string
+	batchBusy    bool
+	rechecking   bool
+	resolvedCnt  int
+	resultsCnt   int
+	probeErrCnt  int
+	clientCnt    int
+}
+
+func (m *Module) renderClientReloadModal(p uikit.Palette) {
+	ui.Show(func() bool {
+		m.modalRev.Track()
+		return m.clientReloadModal.Open
+	}, func() {
+		ui.Overlay(func() {
+			back := ui.Box().Key("cr-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(38), uikit.BackdropMotion)
+			back.OnClick(m.modalRev.Action(func() {
+				if m.clientReloadModal.BusyClientID == "" && !m.clientReloadModal.BatchBusy {
+					m.closeClientReloadModal()
+				}
+			}))
+
+			makeReloadKey := func() clientReloadModalKey {
+				m.modalRev.Track()
+				rm := &m.clientReloadModal
+				return clientReloadModalKey{
+					modalRev:     m.modalRev.Peek(),
+					planSeq:      rm.PlanSeq,
+					busyClientID: rm.BusyClientID,
+					batchBusy:    rm.BatchBusy,
+					rechecking:   rm.Rechecking,
+					resolvedCnt:  len(rm.Resolved),
+					resultsCnt:   len(rm.Results),
+					probeErrCnt:  len(rm.Plan.ProbeErrors),
+					clientCnt:    len(rm.Plan.Clients),
+				}
 			}
-			rm := &m.clientReloadModal
-			back := ui.Box(c.Key("cr-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
-				Background(p.Backdrop).ZIndex(1).Transition(uikit.BackdropMotion)
-			if back.Clicked() && rm.BusyClientID == "" && !rm.BatchBusy {
-				m.closeClientReloadModal()
-			}
 
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				panel := ui.Column(c.Key("cr-panel")).Selectable().Width(m.coreModalWidth(c, 650, 48)).MaxHeight(680).
-					Clip().Modal().Role(ui.RoleDialog).Label(i18n.T("t_client_reload_modal_title")).Transition(uikit.ModalMotion)
-				uikit.StyleFloatingPanel(panel, p, 13, false)
+			ui.Column().Key("cr-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
+				panel := ui.Column().Key("cr-panel").Selectable().Style(s.Width(m.coreModalWidthFunc(650, 48)), s.MaxHeight(680), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_client_reload_modal_title"))
+					uikit.StyleFloatingPanel(panel, p, 13, false)
 
-				panel.Children(func() {
-					// 顶部标题栏
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Background(p.Card).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Shrink(0).Children(func() {
-						ui.Icon(c, uikit.IconAlert).Size(16, 16).TextColor(p.Warning).Shrink(0)
-						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-							ui.Text(c, i18n.T("t_client_reload_modal_title")).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text)
-							ui.Text(c, i18n.Tf("t_client_reload_modal_subtitle", i18n.Args{
-								"agent":  firstNonEmpty(rm.Plan.AgentName, rm.Plan.AgentID),
-								"change": clientReloadChangeLabel(rm.Plan.ChangeKind),
-							})).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
-						})
-						if uikit.RenderIconButton(c, p, "cr-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) && rm.BusyClientID == "" && !rm.BatchBusy {
-							m.closeClientReloadModal()
-						}
-					})
-
-					// 客户端明细列表
-					ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-						ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-							if m.allRequiredClientsResolvedInModal() {
-								ui.Row(c).FillWidth().Padding(10, 12).Gap(8).Radius(9).AlignItems(ui.Center).
-									Background(p.SuccessSoft).Border(1, p.Success.Alpha(0.38)).Children(func() {
-									ui.Icon(c, uikit.IconCheck).Size(15, 15).TextColor(p.Success).Shrink(0)
-									ui.Text(c, i18n.T("t_client_reload_all_resolved")).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Success).Grow(1)
+					panel.Children(func() {
+						// 顶部标题栏
+						ui.DynamicOn(func() [3]string {
+							m.modalRev.Track()
+							rm := &m.clientReloadModal
+							return [3]string{rm.Plan.AgentName, rm.Plan.AgentID, string(rm.Plan.ChangeKind)}
+						}, func(_ [3]string) {
+							rm := &m.clientReloadModal
+							ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center), s.Background(p.Card), s.BorderColor(p.Divider), s.NoShrink(true), s.BorderWidth(0, 0, 1, 0)).Children(func() {
+								ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Warning), s.NoShrink(true))
+								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+									ui.Text(i18n.T("t_client_reload_modal_title")).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+									ui.Text(i18n.Tf("t_client_reload_modal_subtitle", i18n.Args{
+										"agent":  firstNonEmpty(rm.Plan.AgentName, rm.Plan.AgentID),
+										"change": clientReloadChangeLabel(rm.Plan.ChangeKind),
+									})).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 								})
-							}
-							for _, issue := range rm.Plan.ProbeErrors {
-								ui.Column(c.Key("cr-probe-"+issue.Request.Key())).FillWidth().Padding(11, 13).Gap(7).
-									Radius(10).Background(p.WarningSoft).Children(func() {
-									ui.Text(c, i18n.T("t_client_reload_probe_failed")).FontSize(p.FS(12)).TextColor(p.Warning)
-									ui.Text(c, firstNonEmpty(issue.Request.AgentName, issue.Request.AgentID)+" · "+firstNonEmpty(issue.Request.Env.Label, issue.Request.Env.ID)).FontSize(p.FS(11.5)).TextColor(p.Text)
-									ui.Text(c, issue.Message).FontSize(p.FS(11)).TextColor(p.TextSecondary)
-									if uikit.RenderPillButton(c, p, "cr-probe-confirm-"+issue.Request.Key(), uikit.IconCheck, i18n.T("t_client_reload_btn_confirm_reloaded"), false) {
-										m.acknowledgeReloadProbe(issue)
+								uikit.RenderIconButton(p, "cr-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
+									if rm.BusyClientID == "" && !rm.BatchBusy {
+										m.closeClientReloadModal()
+									}
+									uikit.MarkScopedUpdate()
+								})
+							})
+						})
+
+						// 客户端明细列表（ScrollView 挂载在 DynamicOn 外部永不回顶）
+						ui.ScrollView().Key("cr-scroll").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+							ui.DynamicOn(makeReloadKey, func(_ clientReloadModalKey) {
+								rm := &m.clientReloadModal
+								ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+									if m.allRequiredClientsResolvedInModal() {
+										ui.Row().Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(8), s.Radius(9), s.Align(s.Center), s.Background(p.SuccessSoft), s.BorderWidth(1), s.BorderColor(p.Success.Alpha(0.38))).Children(func() {
+											ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Success), s.NoShrink(true))
+											ui.Text(i18n.T("t_client_reload_all_resolved")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Success), s.Grow(1))
+										})
+									}
+
+									for _, issue := range rm.Plan.ProbeErrors {
+										issueCopy := issue
+										ui.Column().Key("cr-probe-"+issueCopy.Request.Key()).Style(s.Width(s.Fill), s.Padding(11, 13), s.Gap(7), s.Radius(10), s.Background(p.WarningSoft)).Children(func() {
+											ui.Text(i18n.T("t_client_reload_probe_failed")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Warning))
+											ui.Text(firstNonEmpty(issueCopy.Request.AgentName, issueCopy.Request.AgentID)+" · "+firstNonEmpty(issueCopy.Request.Env.Label, issueCopy.Request.Env.ID)).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Text))
+											ui.Text(issueCopy.Message).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary))
+											uikit.RenderPillButton(p, "cr-probe-confirm-"+issueCopy.Request.Key(), uikit.IconCheck, i18n.T("t_client_reload_btn_confirm_reloaded"), false, func() {
+												m.acknowledgeReloadProbe(issueCopy)
+												m.bumpModal()
+												m.bumpList()
+											})
+										})
+									}
+
+									for i := range rm.Plan.Clients {
+										cl := rm.Plan.Clients[i]
+										m.renderClientReloadCard(p, cl)
 									}
 								})
-							}
+							})
+						})
 
-							for i := range rm.Plan.Clients {
-								cl := rm.Plan.Clients[i]
-								m.renderClientReloadCard(c, p, cl)
-							}
+						// 底部操作栏
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+
+						ui.DynamicOn(makeReloadKey, func(_ clientReloadModalKey) {
+							rm := &m.clientReloadModal
+							ui.Row().Style(s.Padding(10, 16), s.Gap(8), s.Align(s.Center), s.Wrap(true), s.Background(p.Card), s.NoShrink(true)).Children(func() {
+								recheckLbl := i18n.T("t_client_reload_btn_recheck")
+								if rm.Rechecking {
+									recheckLbl = i18n.T("t_client_reload_btn_working")
+								}
+								uikit.RenderPillButton(p, "cr-recheck", uikit.IconRefresh, recheckLbl, false, func() {
+									m.recheckClientReloadModalAsync()
+									m.bumpModal()
+								})
+
+								ui.Spacer()
+								batchTargets := m.batchRestartableClientsInModal()
+								if len(batchTargets) > 1 {
+									batchLbl := i18n.T("t_client_reload_btn_restart_all")
+									if rm.BatchBusy {
+										batchLbl = i18n.T("t_client_reload_btn_working")
+									}
+									uikit.RenderDangerAction(p, "cr-restart-all", uikit.IconRefresh, batchLbl, func() {
+										m.runBatchClientReloadAsync()
+										m.bumpModal()
+									})
+								}
+								closeLbl := i18n.T("t_client_reload_btn_later")
+								if m.allRequiredClientsResolvedInModal() {
+									closeLbl = i18n.T("t_client_reload_btn_done")
+								}
+								uikit.RenderPillButton(p, "cr-later", nil, closeLbl, false, func() {
+									if rm.BusyClientID == "" && !rm.BatchBusy {
+										m.closeClientReloadModal()
+									}
+									uikit.MarkScopedUpdate()
+								})
+							})
 						})
 					})
-
-					// 底部操作栏
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).AlignItems(ui.Center).Wrap().Background(p.Card).Shrink(0).Children(func() {
-						recheckLbl := i18n.T("t_client_reload_btn_recheck")
-						if rm.Rechecking {
-							recheckLbl = i18n.T("t_client_reload_btn_working")
-						}
-						if uikit.RenderPillButton(c, p, "cr-recheck", uikit.IconRefresh, recheckLbl, false) {
-							m.recheckClientReloadModalAsync()
-						}
-						ui.Spacer(c)
-						batchTargets := m.batchRestartableClientsInModal()
-						if len(batchTargets) > 1 {
-							batchLbl := i18n.T("t_client_reload_btn_restart_all")
-							if rm.BatchBusy {
-								batchLbl = i18n.T("t_client_reload_btn_working")
-							}
-							if uikit.RenderDangerAction(c, p, "cr-restart-all", uikit.IconRefresh, batchLbl) {
-								m.runBatchClientReloadAsync()
-							}
-						}
-						closeLbl := i18n.T("t_client_reload_btn_later")
-						if m.allRequiredClientsResolvedInModal() {
-							closeLbl = i18n.T("t_client_reload_btn_done")
-						}
-						if uikit.RenderPillButton(c, p, "cr-later", nil, closeLbl, false) && rm.BusyClientID == "" && !rm.BatchBusy {
-							m.closeClientReloadModal()
-						}
-					})
-				})
 			})
 		})
 	})
 }
 
-func (m *Module) renderClientReloadCard(c *ui.Context, p uikit.Palette, cl registry.AffectedRunningClient) {
+func (m *Module) renderClientReloadCard(p uikit.Palette, cl registry.AffectedRunningClient) {
 	rm := &m.clientReloadModal
 	resolved := rm.Resolved[cl.Key()] || !cl.Stale || cl.ManuallyConfirmed
 	fresh := rm.Fresh[cl.Key()]
@@ -683,12 +754,12 @@ func (m *Module) renderClientReloadCard(c *ui.Context, p uikit.Palette, cl regis
 		cardBorder = p.Warning.Alpha(0.45)
 	}
 
-	ui.Column(c.Key("cr-card-"+cl.Key())).FillWidth().Padding(11, 13).Gap(7).Radius(10).
-		Background(cardBg).Border(1, cardBorder).Children(func() {
+	ui.Column().Key("cr-card-"+cl.Key()).Style(s.Width(s.Fill), s.Padding(11, 13), s.Gap(7), s.Radius(10), s.Background(cardBg), s.BorderWidth(1), s.BorderColor(cardBorder)).Children(func() {
 		// 标题与徽标行
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-			uikit.RenderTinyTag(c, p, p.AccentSoft, p.Accent, clientReloadKindLabel(cl.Kind))
-			ui.Text(c, cl.DisplayName).FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text)
+		ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+			uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, clientReloadKindLabel(cl.Kind))
+
+			ui.Text(cl.DisplayName).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
 			if resolved {
 				statusLbl := i18n.T("t_client_reload_badge_exited")
 				if cl.ManuallyConfirmed {
@@ -696,15 +767,15 @@ func (m *Module) renderClientReloadCard(c *ui.Context, p uikit.Palette, cl regis
 				} else if fresh {
 					statusLbl = i18n.T("t_client_reload_badge_fresh")
 				}
-				uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, statusLbl)
+				uikit.RenderBadge(p, p.SuccessSoft, p.Success, statusLbl)
 			} else {
 				if cl.Required {
-					uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.T("t_client_reload_badge_required"))
+					uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_client_reload_badge_required"))
 				} else {
-					uikit.RenderBadge(c, p, p.SurfaceSub, p.TextSecondary, i18n.T("t_client_reload_badge_optional"))
+					uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.T("t_client_reload_badge_optional"))
 				}
 				if cl.Stale {
-					uikit.RenderTinyTag(c, p, p.DangerSoft, p.Danger, i18n.T("t_client_reload_badge_stale"))
+					uikit.RenderTinyTag(p, p.DangerSoft, p.Danger, i18n.T("t_client_reload_badge_stale"))
 				}
 			}
 		})
@@ -727,20 +798,26 @@ func (m *Module) renderClientReloadCard(c *ui.Context, p uikit.Palette, cl regis
 				})
 			}
 			if cl.Env.Kind != "" {
-				ui.Text(c, firstNonEmpty(cl.Env.Label, cl.Env.ID, string(cl.Env.Kind))).FontSize(p.FS(11)).TextColor(p.TextMuted)
+
+				ui.Text(firstNonEmpty(cl.Env.Label, cl.Env.ID, string(cl.Env.Kind))).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted))
 			}
-			ui.Text(c, meta).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextMuted).Direction(ui.LeftToRight)
+
+			ui.Text(meta).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted)).Direction(ui.LeftToRight)
 		}
 
 		// 原因说明与操作建议
 		if reason := cl.LocalizedReason(); reason != "" {
-			ui.Text(c, reason).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
+
+			ui.Text(reason).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 		}
+
 		if guide := cl.LocalizedGuideHint(); guide != "" && !resolved {
-			ui.Text(c, guide).FontSize(p.FS(11)).TextColor(p.TextMuted)
+
+			ui.Text(guide).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted))
 		}
 
 		// 执行回执
+
 		if hasRes {
 			fg := p.Success
 			txt := res.Message
@@ -749,13 +826,15 @@ func (m *Module) renderClientReloadCard(c *ui.Context, p uikit.Palette, cl regis
 				txt = firstNonEmpty(res.Error, res.Message)
 			}
 			if txt != "" {
-				ui.Text(c, txt).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(fg)
+
+				ui.Text(txt).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(fg))
 			}
 		}
 
 		// 精确操作按钮行（全部带清晰简短文字标签）
+
 		if !resolved {
-			ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
+			ui.Row().Style(s.Gap(8), s.Wrap(true), s.Align(s.Center)).Children(func() {
 				switch cl.ActionMode {
 				case registry.ActionRestartApp:
 					if cl.CanRestartApp {
@@ -766,18 +845,20 @@ func (m *Module) renderClientReloadCard(c *ui.Context, p uikit.Palette, cl regis
 						if busy {
 							lbl = i18n.T("t_client_reload_btn_working")
 						}
-						if uikit.RenderDangerAction(c, p, "cr-act-restart-"+cl.Key(), uikit.IconRefresh, lbl) {
+						uikit.RenderDangerAction(p, "cr-act-restart-"+cl.Key(), uikit.IconRefresh, lbl, func() {
 							m.requestClientReloadAction(cl, registry.ActionRestartApp)
-						}
+						})
+
 					}
 					if cl.CanKillOnly {
 						lbl := i18n.T("t_client_reload_btn_kill_only")
 						if busy {
 							lbl = i18n.T("t_client_reload_btn_working")
 						}
-						if uikit.RenderPillButton(c, p, "cr-act-kill-"+cl.Key(), uikit.IconClose, lbl, false) {
+						uikit.RenderPillButton(p, "cr-act-kill-"+cl.Key(), uikit.IconClose, lbl, false, func() {
 							m.requestClientReloadAction(cl, registry.ActionKillOnly)
-						}
+						})
+
 					}
 
 				case registry.ActionRestartDaemon:
@@ -785,13 +866,15 @@ func (m *Module) renderClientReloadCard(c *ui.Context, p uikit.Palette, cl regis
 					if busy {
 						lbl = i18n.T("t_client_reload_btn_working")
 					}
-					if uikit.RenderPrimaryAction(c, p, "cr-act-daemon-"+cl.Key(), uikit.IconRefresh, lbl) {
+					uikit.RenderPrimaryAction(p, "cr-act-daemon-"+cl.Key(), uikit.IconRefresh, lbl, func() {
 						m.runSingleClientReloadActionAsync(cl, registry.ActionRestartDaemon)
-					}
+					})
+
 					if cl.CanKillOnly {
-						if uikit.RenderPillButton(c, p, "cr-act-daemon-kill-"+cl.Key(), uikit.IconClose, i18n.T("t_client_reload_btn_kill_only"), false) {
+						uikit.RenderPillButton(p, "cr-act-daemon-kill-"+cl.Key(), uikit.IconClose, i18n.T("t_client_reload_btn_kill_only"), false, func() {
 							m.runSingleClientReloadActionAsync(cl, registry.ActionKillOnly)
-						}
+						})
+
 					}
 
 				case registry.ActionKillWorker:
@@ -799,30 +882,33 @@ func (m *Module) renderClientReloadCard(c *ui.Context, p uikit.Palette, cl regis
 					if busy {
 						lbl = i18n.T("t_client_reload_btn_working")
 					}
-					if uikit.RenderPrimaryAction(c, p, "cr-act-worker-"+cl.Key(), uikit.IconRefresh, lbl) {
+					uikit.RenderPrimaryAction(p, "cr-act-worker-"+cl.Key(), uikit.IconRefresh, lbl, func() {
 						m.runSingleClientReloadActionAsync(cl, registry.ActionKillWorker)
-					}
-					if uikit.RenderPillButton(c, p, "cr-act-copy-"+cl.Key(), uikit.IconCopy, i18n.T("t_client_reload_btn_copy_reload_cmd"), false) {
+					})
+
+					uikit.RenderPillButton(p, "cr-act-copy-"+cl.Key(), uikit.IconCopy, i18n.T("t_client_reload_btn_copy_reload_cmd"), false, func() {
 						m.copyVSCodeReloadCommand(firstNonEmpty(cl.HostIDEName, cl.DisplayName))
-					}
+					})
 
 				case registry.ActionReloadIDEGuide:
-					if uikit.RenderPrimaryAction(c, p, "cr-act-copy-"+cl.Key(), uikit.IconCopy, i18n.T("t_client_reload_btn_copy_reload_cmd")) {
+					uikit.RenderPrimaryAction(p, "cr-act-copy-"+cl.Key(), uikit.IconCopy, i18n.T("t_client_reload_btn_copy_reload_cmd"), func() {
 						m.copyVSCodeReloadCommand(firstNonEmpty(cl.HostIDEName, cl.DisplayName))
-					}
+					})
+
 					if cl.CanRestartApp {
 						lbl := i18n.T("t_client_reload_btn_restart_ide")
 						if busy {
 							lbl = i18n.T("t_client_reload_btn_working")
 						}
-						if uikit.RenderDangerAction(c, p, "cr-act-ide-restart-"+cl.Key(), uikit.IconRefresh, lbl) {
+						uikit.RenderDangerAction(p, "cr-act-ide-restart-"+cl.Key(), uikit.IconRefresh, lbl, func() {
 							m.requestClientReloadAction(cl, registry.ActionRestartApp)
-						}
+						})
+
 					}
 
 				case registry.ActionNewCLISession:
 					if cl.CLICommand != "" {
-						if uikit.RenderPillButton(c, p, "cr-act-cli-"+cl.Key(), uikit.IconTerminal, i18n.T("t_client_reload_btn_open_new_cli"), false) {
+						uikit.RenderPillButton(p, "cr-act-cli-"+cl.Key(), uikit.IconTerminal, i18n.T("t_client_reload_btn_open_new_cli"), false, func() {
 							if m.host != nil && m.host.Terminal() != nil {
 								if err := m.host.Terminal().Open(host.TerminalLaunchRequest{
 									Title:   cl.DisplayName,
@@ -833,12 +919,14 @@ func (m *Module) renderClientReloadCard(c *ui.Context, p uikit.Palette, cl regis
 									m.toast(i18n.T("t_agents_toast_term_launch_failed"), i18n.FormatError(err), "error")
 								}
 							}
-						}
+						})
+
 					}
 					if cl.Kind == registry.ClientKindIDEHost || cl.Kind == registry.ClientKindIDEExtension {
-						if uikit.RenderPillButton(c, p, "cr-confirm-"+cl.Key(), uikit.IconCheck, i18n.T("t_client_reload_btn_confirm_reloaded"), false) {
+						uikit.RenderPillButton(p, "cr-confirm-"+cl.Key(), uikit.IconCheck, i18n.T("t_client_reload_btn_confirm_reloaded"), false, func() {
 							m.acknowledgeClientReload(cl)
-						}
+						})
+
 					}
 				}
 			})

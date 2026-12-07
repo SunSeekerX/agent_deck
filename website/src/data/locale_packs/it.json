@@ -1,0 +1,221 @@
+{
+  "brandSub": "Centro di comando GPU nativo per agenti AI di sviluppo",
+  "nav": {
+    "stage": "Scena 3D",
+    "previews": "Interfaccia",
+    "features": "Funzioni",
+    "storage": "5 Livelli",
+    "ecosystem": "31 Agenti",
+    "architecture": "Architettura",
+    "download": "Scarica v1"
+  },
+  "actions": {
+    "downloadNow": "Scarica Windows v1",
+    "enterExplode": "Vista Esplosa 3D",
+    "enterPureMode": "Studio 3D Schermo Intero",
+    "exitPureMode": "Esci dallo studio (Esc)",
+    "browserFullscreen": "Schermo intero",
+    "exitBrowserFullscreen": "Esci schermo intero",
+    "hideHud": "Nascondi HUD (H)",
+    "showHud": "Mostra controlli (H)",
+    "exportSnapshot": "Salva istantanea HD",
+    "snapshotSaved": "PNG salvato",
+    "speedLabel": "Velocità flusso",
+    "resetCamera": "Ripristina vista",
+    "autoRotateOn": "Ferma rotazione",
+    "autoRotateOff": "Rotazione auto",
+    "hotspotsOn": "Nascondi pin",
+    "hotspotsOff": "Mostra pin",
+    "themeToLight": "Modalità Chiara",
+    "themeToDark": "Modalità Scura",
+    "langSwitch": "EN",
+    "copy": "Copia",
+    "copied": "Copiato",
+    "inspectIn3d": "Metti a fuoco in 3D",
+    "zoomIn": "Zoom +",
+    "zoomOut": "Zoom −"
+  },
+  "appearancePanel": {
+    "buttonLabel": "Tema",
+    "menuLabel": "Menu",
+    "system": "Sistema",
+    "dark": "Scuro",
+    "light": "Chiaro",
+    "modern": "Moderno",
+    "guofeng": "Orientale",
+    "classic": "Classico",
+    "autoLang": "Lingua di sistema",
+    "syncHint": "Tutti i 17 temi e le preferenze giorno/notte si salvano automaticamente e aggiornano la scena 3D."
+  },
+  "hero": {
+    "eyebrow": "GO 1.27 · MYGO NATIVE GPU UI · ZERO WEBVIEW2 · VERSIONE V1",
+    "titleLine1": "Centro di comando GPU nativo",
+    "titleLine2": "per ogni agente AI di sviluppo",
+    "subtitle": "Nessun peso di Electron o WebView2. Workbench GPU nativo in Go che unifica 31 agenti AI su Windows, WSL e SSH, con motore dati a 5 livelli, gateway 6 protocolli e torre terminali Ghostty.",
+    "dragHint": "Trascina 360° per ruotare · Tasto F per Studio 3D · Clicca sui pin per i dettagli",
+    "pureStudioTitle": "AgentDeck Nexus Rig · Studio 3D Puro",
+    "pureStudioHint": "Sinistro ruota · Rotella zoom · Destro sposta · Doppio clic reset · H HUD · Esc esci",
+    "kpiStrip": [
+      {
+        "value": "31",
+        "label": "Agenti AI gestiti"
+      },
+      {
+        "value": "20",
+        "label": "Moduli disaccoppiati"
+      },
+      {
+        "value": "5 Liv.",
+        "label": "Motore dati integrato"
+      },
+      {
+        "value": "0 MB",
+        "label": "Zero WebView2 / Electron"
+      },
+      {
+        "value": "2.35s",
+        "label": "Scan NTFS MFT (3,17M file)"
+      },
+      {
+        "value": "16 Ling.",
+        "label": "Cambio istantaneo + RTL arabo"
+      }
+    ]
+  },
+  "controls": {
+    "cameraGroup": "Viste fotocamera",
+    "materialGroup": "Shader / Materiale",
+    "explodeLabel": "Esploso 3D",
+    "displayGroup": "Schermo 3D",
+    "presets": {
+      "overview": "Panoramica",
+      "storage": "Pila 5 livelli",
+      "gateway": "Hub protocolli",
+      "workstation": "Display GPU",
+      "blueprint": "Topologia alto"
+    },
+    "materials": {
+      "obsidian": "Metallo Ossidiana",
+      "ceramic": "Ceramica Chiara",
+      "wireframe": "Wireframe CAD",
+      "hologram": "Ologramma X-Ray"
+    },
+    "screens": {
+      "agents_dark": "Config Agenti",
+      "terminal_dark": "Torre Terminali",
+      "gateway_dark": "Gateway GW",
+      "software_dark": "Software",
+      "agents_light": "Modalità Chiara",
+      "canvas_light": "Canvas Infinito"
+    }
+  },
+  "previews": {
+    "eyebrow": "REAL 2X NATIVE GPU CAPTURE",
+    "title": "Catture native senza filtri · Direttamente dalla GPU",
+    "subtitle": "Acquisite dal renderer GPU nativo 2560×1600 di AgentDeck: modalità scura e chiara, canvas infinito, torre terminali, gateway protocolli, gestione software e RTL 16 lingue.",
+    "nativeResLabel": "Risoluzione nativa di cattura",
+    "pipelineLabel": "Pipeline grafica",
+    "inspectOn3d": "Esplora sullo schermo 3D",
+    "items": [
+      {
+        "id": "agents_dark",
+        "tab": "Console Agenti",
+        "badge": "Scuro · Cambio provider 1 clic",
+        "title": "Rilevamento di 31 agenti e cambio profili atomico",
+        "desc": "Identifica Desktop, IDE, CLI ed estensioni, credenziali OAuth/API reali ed endpoint attivi con monitoraggio delle versioni ufficiali.",
+        "src": "./previews/agents_dark.webp"
+      },
+      {
+        "id": "terminal_dark",
+        "tab": "Torre Terminali",
+        "badge": "ConPTY + Ghostty VT",
+        "title": "Sessioni WSL parallele × cassetto servizi Windows",
+        "desc": "Pensata per gestire più agenti WSL e server PowerShell con griglia 2×2, radar di stato e salto diretto alla riga in VS Code.",
+        "src": "./previews/terminal_dark.webp"
+      },
+      {
+        "id": "canvas_light",
+        "tab": "Canvas Infinito",
+        "badge": "Chiaro · Tieni Spazio per spostare",
+        "title": "Editor codice fisso + canvas spaziale di terminali 120fps",
+        "desc": "Il codice resta nitido senza ridimensionarsi mentre i terminali coperti si riducono a barre da 34px per 120fps fluidi.",
+        "src": "./previews/canvas_light.webp"
+      },
+      {
+        "id": "gateway_dark",
+        "tab": "Gateway Locale",
+        "badge": "6 protocolli · Telemetria DuckDB",
+        "title": "Routing, aggregazione e failover conformi alle specifiche",
+        "desc": "Modalità Direct, Routing e Aggregation con traduzione SSE per Claude, OpenAI, Gemini, Grok e Kiro e protezione 429/5xx.",
+        "src": "./previews/gateway_dark.webp"
+      },
+      {
+        "id": "sessions_light",
+        "tab": "Cronologia Unificata",
+        "badge": "Ricerca ibrida Zvec + FTS5",
+        "title": "Ricerca nella memoria di tutti gli agenti su Windows e WSL",
+        "desc": "Markdown GPU nativo, catene di ragionamento comprimibili, statistiche diff e ripresa in 1 clic nel terminale integrato.",
+        "src": "./previews/sessions_light.webp"
+      },
+      {
+        "id": "software_dark",
+        "tab": "Gestione Software",
+        "badge": "Scan 18ms · Pulizia profonda",
+        "title": "Inventario Win32/Store istantaneo e pulizia dei residui",
+        "desc": "Classifica MSI, Inno, NSIS, WiX, Squirrel e AppX con disinstallazione silenziosa, Cestino sicuro e backup del registro.",
+        "src": "./previews/software_dark.webp"
+      },
+      {
+        "id": "about_rtl_ar",
+        "tab": "16 Lingue & RTL",
+        "badge": "Specchio logico arabo completo",
+        "title": "Cambio istantaneo tra 16 lingue senza riavvio",
+        "desc": "Cataloghi JSON O(1) senza blocchi e pieno supporto arabo RTL mantenendo codice, percorsi e chiavi API in rigoroso LTR.",
+        "src": "./previews/about_rtl_ar.webp"
+      }
+    ]
+  },
+  "bento": {
+    "eyebrow": "CAPABILITY MATRIX · 20 VERTICAL MODULES",
+    "title": "Profondità ingegneristica dalla config AI alle operazioni OS",
+    "subtitle": "Non un semplice wrapper web: ogni modulo dialoga con le API native del sistema e le specifiche CLI ufficiali."
+  },
+  "storage": {
+    "eyebrow": "FIVE-TIER EMBEDDED DATA ENGINE",
+    "title": "Redis, SQL, LSM, ClickHouse e ricerca vettoriale in un unico eseguibile",
+    "subtitle": "Nessun demone esterno; la versione portatile isola tutto in .\\data\\. Clicca un livello per focalizzarne il wafer 3D."
+  },
+  "ecosystem": {
+    "eyebrow": "31 AI AGENTS · WINDOWS + WSL + SSH",
+    "title": "Tutti i 31 principali agenti AI sotto un’unica console nativa",
+    "subtitle": "8 driver profondi Tier-1 + 23 dichiarativi con icone ufficiali integrate e filtro immediato per categoria.",
+    "filterAll": "Tutti (31)",
+    "filterCore": "8 Principali",
+    "filterExtended": "23 Estesi",
+    "searchPlaceholder": "Cerca agente, formato config o protocollo…"
+  },
+  "architecture": {
+    "eyebrow": "CLEAN SLATE MODULAR MONOLITH · GO AST GUARDED",
+    "title": "Quattro strati concentrici + 20 moduli indipendenti",
+    "subtitle": "Verificato da test Go AST in app/arch_guard_test.go: dipendenze unidirezionali L0→L4 e zero import incrociati tra moduli."
+  },
+  "download": {
+    "eyebrow": "RELEASE V1 · DUAL DISTRIBUTION · VERIFIED SHA256",
+    "title": "Doppia distribuzione con SHA256 verificato e aggiornamenti sicuri",
+    "subtitle": "Versioni intere (v1 / v2 / v3) con backup automatico prima dell’aggiornamento tramite /releases/update-windows-amd64.json.",
+    "portableTitle": "Archivio Portatile (Windows x64 ZIP)",
+    "portableDesc": "Estrai e avvia con portable.flag, ghostty-vt.dll e zvec_c_api.dll; tutti i dati restano isolati in .\\data\\.",
+    "portableCta": "Scarica ZIP Portatile",
+    "installerTitle": "Installer Windows (NSIS EXE)",
+    "installerDesc": "Installazione senza UAC in %LOCALAPPDATA%\\Programs\\agent_deck con wizard in 16 lingue e preservazione dati.",
+    "installerCta": "Scarica Installer EXE",
+    "shaLabel": "Checksum SHA256",
+    "cliTitle": "Avvio rapido CLI e flag di automazione",
+    "deployHintTitle": "Pronto per hosting statico Jenkins + Nginx",
+    "deployHintDesc": "Include website/Jenkinsfile e nginx_site.conf. Carica i nuovi pacchetti e update-windows-amd64.json in /releases/."
+  },
+  "footer": {
+    "tagline": "Workbench desktop GPU nativo per ingegneria multi-agente · Go 1.27 + MyGo + Motore 5 livelli",
+    "builtWith": "Scena 3D con motore Three.js PBR/GLSL personalizzato · Zero CDN esterni · Pronto per Nginx statico"
+  }
+}

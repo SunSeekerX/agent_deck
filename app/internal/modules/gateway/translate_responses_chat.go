@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -38,22 +39,22 @@ func buildCustomToolFunctionSchema(t map[string]any) (name, desc string, schema 
 
 // extractCustomToolNames 从原始 Responses 请求体中收集所有 type="custom" 的工具名，供响应回译为 custom_tool_call
 func extractCustomToolNames(body []byte) map[string]bool {
-	if len(body) == 0 {
+	if len(body) == 0 || !bytes.Contains(body, []byte("custom")) {
 		return nil
 	}
-	req, err := decodeJSONMap(body)
-	if err != nil {
-		return nil
+	var doc struct {
+		Tools []struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		} `json:"tools"`
 	}
-	tools := asSlice(req["tools"])
-	if len(tools) == 0 {
+	if err := json.Unmarshal(body, &doc); err != nil || len(doc.Tools) == 0 {
 		return nil
 	}
 	var out map[string]bool
-	for _, rawTool := range tools {
-		t := asMap(rawTool)
-		if t != nil && asString(t["type"]) == "custom" {
-			if name := strings.TrimSpace(asString(t["name"])); name != "" {
+	for _, t := range doc.Tools {
+		if t.Type == "custom" {
+			if name := strings.TrimSpace(t.Name); name != "" {
 				if out == nil {
 					out = map[string]bool{}
 				}

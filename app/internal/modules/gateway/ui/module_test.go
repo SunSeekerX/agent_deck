@@ -26,6 +26,7 @@ import (
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/uistore"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -70,17 +71,17 @@ func newStubGatewayHost(demo bool, hub *storage.Hub) *stubGatewayHost {
 
 var _ host.HostContext = (*stubGatewayHost)(nil)
 
-func (h *stubGatewayHost) ActiveModule() host.ModuleID   { return h.activeMod }
+func (h *stubGatewayHost) ActiveModule() host.ModuleID      { return h.activeMod }
 func (h *stubGatewayHost) Navigate(id host.ModuleID, _ any) { h.activeMod = id }
-func (h *stubGatewayHost) SetSidebarMode(_ string)       {}
-func (h *stubGatewayHost) Confirm(_ host.ConfirmSpec)    {}
+func (h *stubGatewayHost) SetSidebarMode(_ string)          {}
+func (h *stubGatewayHost) Confirm(_ host.ConfirmSpec)       {}
 func (h *stubGatewayHost) OpenFileLock(_ host.FileLockSpec) {}
 func (h *stubGatewayHost) Toast(spec host.ToastSpec) {
 	h.mu.Lock()
 	h.toasts = append(h.toasts, spec)
 	h.mu.Unlock()
 }
-func (h *stubGatewayHost) Notify(_ host.NotificationSpec)              {}
+func (h *stubGatewayHost) Notify(_ host.NotificationSpec)                {}
 func (h *stubGatewayHost) TrackFeature(_, _, _ string, _ map[string]any) {}
 func (h *stubGatewayHost) UpdateUI(fn func()) {
 	if fn == nil {
@@ -109,28 +110,28 @@ func (h *stubGatewayHost) SaveConfigAsync() {
 	h.saveCfgCalled++
 	h.mu.Unlock()
 }
-func (h *stubGatewayHost) Layout() appcfg.DataLayout       { return appcfg.DataLayout{} }
-func (h *stubGatewayHost) DataDir() string                 { return "" }
-func (h *stubGatewayHost) SnapDir() string                 { return "" }
-func (h *stubGatewayHost) ConfigPath() string              { return "" }
-func (h *stubGatewayHost) Hub() *storage.Hub               { return h.hub }
-func (h *stubGatewayHost) Writable() bool                  { return true }
-func (h *stubGatewayHost) IsDemo() bool                    { return h.demo }
-func (h *stubGatewayHost) IsDev() bool                     { return false }
-func (h *stubGatewayHost) DisableDesktop() bool            { return !h.desktopMode }
-func (h *stubGatewayHost) IsRTL() bool                     { return false }
-func (h *stubGatewayHost) IsCJK() bool                     { return false }
-func (h *stubGatewayHost) EffectiveLocale() string         { return "en" }
-func (h *stubGatewayHost) StartedAt() time.Time            { return time.Now() }
-func (h *stubGatewayHost) Query() string                   { return h.query }
-func (h *stubGatewayHost) SetQuery(q string)               { h.query = q }
-func (h *stubGatewayHost) Window() *mygo.Window            { return nil }
-func (h *stubGatewayHost) Overlays() *host.OverlayStack    { return h.overlays }
-func (h *stubGatewayHost) Events() *uistore.EventBus       { return h.events }
-func (h *stubGatewayHost) Services() *host.ServiceStore    { return h.services }
+func (h *stubGatewayHost) Layout() appcfg.DataLayout         { return appcfg.DataLayout{} }
+func (h *stubGatewayHost) DataDir() string                   { return "" }
+func (h *stubGatewayHost) SnapDir() string                   { return "" }
+func (h *stubGatewayHost) ConfigPath() string                { return "" }
+func (h *stubGatewayHost) Hub() *storage.Hub                 { return h.hub }
+func (h *stubGatewayHost) Writable() bool                    { return true }
+func (h *stubGatewayHost) IsDemo() bool                      { return h.demo }
+func (h *stubGatewayHost) IsDev() bool                       { return false }
+func (h *stubGatewayHost) DisableDesktop() bool              { return !h.desktopMode }
+func (h *stubGatewayHost) IsRTL() bool                       { return false }
+func (h *stubGatewayHost) IsCJK() bool                       { return false }
+func (h *stubGatewayHost) EffectiveLocale() string           { return "en" }
+func (h *stubGatewayHost) StartedAt() time.Time              { return time.Now() }
+func (h *stubGatewayHost) Query() string                     { return h.query }
+func (h *stubGatewayHost) SetQuery(q string)                 { h.query = q }
+func (h *stubGatewayHost) Window() *mygo.Window              { return nil }
+func (h *stubGatewayHost) Overlays() *host.OverlayStack      { return h.overlays }
+func (h *stubGatewayHost) Events() *uistore.EventBus         { return h.events }
+func (h *stubGatewayHost) Services() *host.ServiceStore      { return h.services }
 func (h *stubGatewayHost) SaveQueues() *host.SaveCoordinator { return h.saveCoord }
-func (h *stubGatewayHost) Terminal() host.TerminalPort     { return nil }
-func (h *stubGatewayHost) Editor() host.EditorPort         { return nil }
+func (h *stubGatewayHost) Terminal() host.TerminalPort       { return nil }
+func (h *stubGatewayHost) Editor() host.EditorPort           { return nil }
 func (h *stubGatewayHost) CopyToClipboard(text string) {
 	h.mu.Lock()
 	h.copiedTexts = append(h.copiedTexts, text)
@@ -483,11 +484,11 @@ func TestHeadlessRenderGatewayTabsAndModals(t *testing.T) {
 		p := uikit.PaletteFor(dark)
 		for tab := 0; tab <= 2; tab++ {
 			m.gatewayTab = tab
-			tt := ui.NewTester(func(c *ui.Context) {
-				ui.Column(c).Fill().Children(func() {
-					m.Render(c, p)
+			tt := ui.NewTester(func() {
+				ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+					m.Render(p)
 				})
-				h.Overlays().RenderAll(c, p)
+				h.Overlays().RenderAll(p)
 			}, 1280, 800)
 			tt.Frame()
 		}
@@ -496,16 +497,16 @@ func TestHeadlessRenderGatewayTabsAndModals(t *testing.T) {
 	// 2. 渲染全部 3 个模态弹窗
 	p := uikit.PaletteFor(false)
 	m.OpenUpstreamModal(0)
-	ui.NewTester(func(c *ui.Context) { h.Overlays().RenderAll(c, p) }, 1280, 800).Frame()
+	ui.NewTester(func() { h.Overlays().RenderAll(p) }, 1280, 800).Frame()
 	m.upstreamModal.Open = false
 
 	m.OpenOAuthPoolModal()
-	ui.NewTester(func(c *ui.Context) { h.Overlays().RenderAll(c, p) }, 1280, 800).Frame()
+	ui.NewTester(func() { h.Overlays().RenderAll(p) }, 1280, 800).Frame()
 	m.oauthPoolModal.Open = false
 
 	m.OpenModelTestModal("")
 	m.runModelTestAsync()
-	ui.NewTester(func(c *ui.Context) { h.Overlays().RenderAll(c, p) }, 1280, 800).Frame()
+	ui.NewTester(func() { h.Overlays().RenderAll(p) }, 1280, 800).Frame()
 	m.modelTestModal.Open = false
 
 	// 3. 空态无头渲染
@@ -515,9 +516,9 @@ func TestHeadlessRenderGatewayTabsAndModals(t *testing.T) {
 	t.Cleanup(func() { _ = mEmpty.Shutdown(context.Background()) })
 	for tab := 0; tab <= 2; tab++ {
 		mEmpty.gatewayTab = tab
-		ui.NewTester(func(c *ui.Context) {
-			ui.Column(c).Fill().Children(func() {
-				mEmpty.Render(c, p)
+		ui.NewTester(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				mEmpty.Render(p)
 			})
 		}, 1280, 800).Frame()
 	}
@@ -775,6 +776,221 @@ func TestGatewayBeforeStorageRestoreRaceFreeWithQueuedStatusCallback(t *testing.
 		drainAll()
 		if m.gatewayStats.TotalRequests != 1 {
 			t.Fatalf("round %d expected TotalRequests=1 after AfterStorageRestore, got %d", round, m.gatewayStats.TotalRequests)
+		}
+	}
+}
+
+func TestGatewayRevisionProviderTickNeedCheckerAndOAuthCacheInvalidation(t *testing.T) {
+	h := newStubGatewayHost(false, nil)
+	fx := sampleGatewayAgentsFixture(h.envs)
+	host.ProvideService[registry.AgentRuntimePort](h, fx)
+
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = m.Shutdown(context.Background())
+	})
+
+	// 1. Verify GatewayRevisionProvider and TickNeedChecker interface compliance.
+	port, ok := host.UseService[host.GatewayRuntimePort](h)
+	if !ok || port == nil {
+		t.Fatal("expected GatewayRuntimePort registered")
+	}
+	revProvider, ok := port.(host.GatewayRevisionProvider)
+	if !ok {
+		t.Fatal("expected GatewayRuntimePort to implement host.GatewayRevisionProvider")
+	}
+	var ticker host.TickNeedChecker = m
+
+	// Stopped gateway never needs UI tick.
+	if ticker.NeedsUITick(time.Now(), 3) {
+		t.Fatal("stopped gateway should not request UI tick")
+	}
+
+	rev0 := revProvider.GatewayStatsRevision()
+	if err := port.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	rev1 := revProvider.GatewayStatsRevision()
+	if rev1 <= rev0 {
+		t.Fatalf("expected revision to increase after Start: rev0=%d rev1=%d", rev0, rev1)
+	}
+
+	// Running idle gateway with 0 new requests and no active cooldown must return false (zero idle GPU repaints).
+	if ticker.NeedsUITick(time.Now(), 1) || ticker.NeedsUITick(time.Now(), 3) {
+		t.Fatal("idle running gateway must not request UI tick")
+	}
+
+	// Active breaker cooldown triggers NeedsUITick only on tick%3==0.
+	m.setGatewayHealthUI(m.gw.HealthSnapshot())
+	m.gwHasActiveCooldown.Store(true)
+	if ticker.NeedsUITick(time.Now(), 1) {
+		t.Fatal("NeedsUITick must stay false on non-multiple-of-3 ticks")
+	}
+	if !ticker.NeedsUITick(time.Now(), 3) {
+		t.Fatal("NeedsUITick should return true on tick%3==0 when cooldown is active")
+	}
+	m.gwHasActiveCooldown.Store(false)
+
+	// 2. OAuth pool cache updates immediately on AgentsRefreshedEvent without per-request disk reads.
+	snap1 := m.oauthPoolCache.Load()
+	if snap1 == nil || len((*snap1)["claude"]) != 1 || (*snap1)["claude"][0].cred.Token != "tok-claude-pool-1" {
+		t.Fatalf("unexpected initial OAuth pool cache: %+v", snap1)
+	}
+	fx.savedAccounts[0].Files[0].Content = `{"claudeAiOauth":{"accessToken":"tok-claude-rotated-2"}}`
+	uistore.Publish(h.Events(), host.AgentsRefreshedEvent{At: time.Now(), Count: len(fx.agents)})
+	snap2 := m.oauthPoolCache.Load()
+	if snap2 == nil || len((*snap2)["claude"]) != 1 || (*snap2)["claude"][0].cred.Token != "tok-claude-rotated-2" {
+		t.Fatalf("expected OAuth pool cache refreshed immediately on AgentsRefreshedEvent, got %+v", snap2)
+	}
+
+	if err := port.Stop(); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	if revProvider.GatewayStatsRevision() <= rev1 {
+		t.Fatal("expected revision to increase after Stop")
+	}
+}
+
+func TestGatewayLogQueuePreservesAllRowsUnderBackpressure(t *testing.T) {
+	// 1. Blocked consumer scenario: enqueue 2,000 rows while gwLogCh is not being drained;
+	// verify 0 records are silently dropped or overwritten and strict FIFO order is maintained.
+	m := New()
+	m.gwLogCh = make(chan model.GatewayLogRow, gwLogQueueSize)
+	m.gwLogWake = make(chan struct{}, 1)
+
+	const total = 2000
+	for i := 0; i < total; i++ {
+		m.enqueueGatewayLog(model.GatewayLogRow{
+			ID:           int64(i + 1),
+			ResponseID:   "resp-" + strconv.Itoa(i),
+			Timestamp:    int64(1733000000000 + i),
+			AgentID:      "claude",
+			RequestModel: "claude-sonnet-4-6",
+			StatusCode:   200,
+			InputTokens:  10,
+			OutputTokens: 4,
+		})
+	}
+
+	m.gwLogMu.Lock()
+	overflowCount := len(m.gwLogOverflow) - m.gwLogOverflowHead
+	chCount := len(m.gwLogCh)
+	m.gwLogMu.Unlock()
+
+	if chCount+overflowCount != total {
+		t.Fatalf("expected all %d rows retained under backpressure, got ch=%d + overflow=%d = %d", total, chCount, overflowCount, chCount+overflowCount)
+	}
+
+	// Verify exact FIFO ordering across ch followed by overflow.
+	seen := 0
+	for len(m.gwLogCh) > 0 {
+		row := <-m.gwLogCh
+		want := "resp-" + strconv.Itoa(seen)
+		if row.ResponseID != want {
+			t.Fatalf("ch row %d out of order: got %q, want %q", seen, row.ResponseID, want)
+		}
+		seen++
+	}
+	for i := m.gwLogOverflowHead; i < len(m.gwLogOverflow); i++ {
+		want := "resp-" + strconv.Itoa(seen)
+		if m.gwLogOverflow[i].ResponseID != want {
+			t.Fatalf("overflow row %d out of order: got %q, want %q", seen, m.gwLogOverflow[i].ResponseID, want)
+		}
+		seen++
+	}
+	if seen != total {
+		t.Fatalf("expected %d rows drained in order, got %d", total, seen)
+	}
+
+	// 2. End-to-end drain with real worker + in-memory Hub persists all 2,000 rows on stopAndDrainGatewayLogWorker.
+	hub, err := storage.OpenHub(appcfg.DataLayout{}, storage.HubOptions{InMemory: true})
+	if err != nil {
+		t.Fatalf("OpenHub(InMemory) failed: %v", err)
+	}
+	defer hub.Close()
+
+	h := newStubGatewayHost(false, hub)
+	m2 := New()
+	if err := m2.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	for i := 0; i < total; i++ {
+		m2.enqueueGatewayLog(model.GatewayLogRow{
+			ResponseID:   "persist-" + strconv.Itoa(i),
+			Timestamp:    int64(1733000000000 + i),
+			AgentID:      "claude",
+			RequestModel: "claude-sonnet-4-6",
+			StatusCode:   200,
+			InputTokens:  10,
+			OutputTokens: 4,
+		})
+	}
+	m2.stopAndDrainGatewayLogWorker()
+
+	stats, serr := m2.Store().Stats()
+	if serr != nil {
+		t.Fatalf("Store.Stats failed: %v", serr)
+	}
+	if stats.TotalRequests != total {
+		t.Fatalf("expected %d persisted gateway log rows, got %d", total, stats.TotalRequests)
+	}
+}
+
+func TestGatewayLogFIFOAcrossOverflowFlush(t *testing.T) {
+	hub, err := storage.OpenHub(appcfg.DataLayout{}, storage.HubOptions{InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Close()
+	h := newStubGatewayHost(false, hub)
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatal(err)
+	}
+	mk := func(i int) model.GatewayLogRow {
+		return model.GatewayLogRow{Timestamp: 1733000000000, ResponseID: "fifo-" + strconv.Itoa(i), StatusCode: 200}
+	}
+	m.storeMu.Lock()
+	m.gwLogMu.Lock()
+	m.gwLogOverflow = append(m.gwLogOverflow, mk(0))
+	m.gwLogMu.Unlock()
+	m.gwLogWake <- struct{}{}
+	took := false
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		m.gwLogMu.Lock()
+		took = len(m.gwLogOverflow)-m.gwLogOverflowHead == 0
+		m.gwLogMu.Unlock()
+		if took {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !took {
+		m.storeMu.Unlock()
+		m.stopAndDrainGatewayLogWorker()
+		t.Fatal("worker did not take first overflow")
+	}
+	for i := 1; i <= gwLogQueueSize+1; i++ {
+		m.enqueueGatewayLog(mk(i))
+	}
+	m.storeMu.Unlock()
+	m.stopAndDrainGatewayLogWorker()
+	rows, err := hub.Analytics.ListGatewayLogs(gwLogQueueSize + 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != gwLogQueueSize+2 {
+		t.Fatalf("lost rows %d", len(rows))
+	}
+	for i := 0; i < len(rows); i++ {
+		got := rows[len(rows)-1-i].ResponseID
+		want := "fifo-" + strconv.Itoa(i)
+		if got != want {
+			t.Errorf("persist order at %d: got %s want %s (new overflow overtook buffered main channel)", i, got, want)
+			break
 		}
 	}
 }

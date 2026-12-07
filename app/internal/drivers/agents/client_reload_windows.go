@@ -61,6 +61,7 @@ var relevantReloadProcessNames = map[string]bool{
 	"code.exe":                 true,
 	"code - insiders.exe":      true,
 	"cursor.exe":               true,
+	"cursor-agent.exe":         true,
 	"windsurf.exe":             true,
 	"kiro.exe":                 true,
 	"kiro-cli.exe":             true,
@@ -153,8 +154,16 @@ func listRelevantProcessesWindows(env envscan.Environment) ([]ProcessRecord, err
 
 	// 收集候选目标及其祖先链上的 PID（便于从 extensionHost / node.exe 向上溯源到 Code.exe / Cursor.exe）
 	includePID := make(map[int]bool, 64)
+	cursorCLINodePIDs := make(map[int]bool)
 	for _, re := range all {
-		if !relevantReloadProcessNames[re.name] {
+		matched := relevantReloadProcessNames[re.name]
+		if !matched && re.name == "node.exe" {
+			if exe := queryWinProcessExePath(re.pid); isCursorCLIExePath(exe) {
+				matched = true
+				cursorCLINodePIDs[re.pid] = true
+			}
+		}
+		if !matched {
 			continue
 		}
 		includePID[re.pid] = true
@@ -189,7 +198,7 @@ func listRelevantProcessesWindows(env envscan.Environment) ([]ProcessRecord, err
 			Name:      re.name,
 		}
 		rec.ExePath, rec.StartedAt, rec.CreationFiletime, rec.PackageFamilyName = queryWinProcessIdentity(re.pid)
-		if relevantReloadProcessNames[re.name] {
+		if relevantReloadProcessNames[re.name] || cursorCLINodePIDs[re.pid] {
 			if rec.ExePath != "" {
 				key := strings.ToLower(rec.ExePath)
 				if cached, ok := guiCache[key]; ok {

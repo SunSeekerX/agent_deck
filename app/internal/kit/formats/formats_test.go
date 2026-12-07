@@ -82,3 +82,99 @@ func TestEnvPatchPreservesCommentsAndExport(t *testing.T) {
 		t.Fatalf("unexpected parsed env: %+v", parsed)
 	}
 }
+
+func TestUpsertTOMLTableSinglePassAndValidateJSONFastPath(t *testing.T) {
+	src := "# Header comment\r\nmodel = \"gpt-4\" # keep inline\r\n\r\n[model_providers.custom]\r\nname = \"Old\" # name comment\r\n\r\n[mcp_servers.fs]\r\ncommand = \"npx\"\r\n"
+	kv := map[string]any{
+		"name":     "Custom",
+		"base_url": "https://api.example.com/v1",
+		"wire_api": "responses",
+	}
+	got, err := UpsertTOMLTable(src, "model_providers.custom", kv)
+	if err != nil {
+		t.Fatalf("UpsertTOMLTable existing section failed: %v", err)
+	}
+	// Verify byte-for-byte parity with sequential PatchTOMLKey in sorted key order.
+	want := src
+	for _, k := range []string{"base_url", "name", "wire_api"} {
+		want, err = PatchTOMLKey(want, "model_providers.custom", k, kv[k])
+		if err != nil {
+			t.Fatalf("PatchTOMLKey(%s) failed: %v", k, err)
+		}
+	}
+	if got != want {
+		t.Fatalf("UpsertTOMLTable diverged from sequential PatchTOMLKey:\ngot:\n%q\nwant:\n%q", got, want)
+	}
+	if !strings.Contains(got, "# name comment") || !strings.Contains(got, "\r\n") {
+		t.Fatalf("expected inline comment and CRLF preserved:\n%q", got)
+	}
+
+	// New section creation + empty kv no-op
+	unchanged, err := UpsertTOMLTable(got, "new_sec", nil)
+	if err != nil || unchanged != got {
+		t.Fatalf("empty kv should be no-op: err=%v", err)
+	}
+	withNew, err := UpsertTOMLTable(got, "model_providers.added", map[string]any{"url": "https://added.example", "enabled": true})
+	if err != nil {
+		t.Fatalf("UpsertTOMLTable new section failed: %v", err)
+	}
+	if !strings.Contains(withNew, "[model_providers.added]\r\nenabled = true\r\nurl = \"https://added.example\"\r\n") {
+		t.Fatalf("unexpected new section output:\n%q", withNew)
+	}
+
+	// Validate JSON/JSONC valid and invalid error reporting
+	if err := Validate(FormatJSON, `{"ok":true,"n":42}`); err != nil {
+		t.Fatalf("Validate valid JSON failed: %v", err)
+	}
+	if err := Validate(FormatJSON, `{"bad":}`); err == nil {
+		t.Fatalf("expected Validate to reject invalid JSON")
+	}
+	if err := Validate(FormatJSONC, `{ // cmt`+"\n"+`"bad":}`); err == nil {
+		t.Fatalf("expected Validate to reject invalid JSONC")
+	}
+}
+
+func TestPatchTOMLKeyQuotedVsNestedDottedPaths(t *testing.T) {
+	src := "[model_providers.\"a.b\"]\nbase_url = \"https://quoted.example\"\n\n[model_providers.a.b]\nbase_url = \"https://nested.example\"\n"
+
+	// FormatTOMLTablePath must distinguish ["model_providers","a.b"] from ["model_providers","a","b"].
+	quotedTable := FormatTOMLTablePath([]string{"model_providers", "a.b"})
+	nestedTable := FormatTOMLTablePath([]string{"model_providers", "a", "b"})
+	if quotedTable != `model_providers."a.b"` || nestedTable != "model_providers.a.b" {
+		t.Fatalf("unexpected formatted tables: quoted=%q nested=%q", quotedTable, nestedTable)
+	}
+
+	// Patching model_providers.a.b must NOT overwrite model_providers."a.b".
+	updated, err := PatchTOMLKey(src, nestedTable, "base_url", "https://nested-new.example")
+	if err != nil {
+		t.Fatalf("PatchTOMLKey(nested) failed: %v", err)
+	}
+	parsed, err := ParseTOML(updated)
+	if err != nil {
+		t.Fatalf("ParseTOML failed: %v", err)
+	}
+	mp := parsed["model_providers"].(map[string]any)
+	if got := mp["a.b"].(map[string]any)["base_url"]; got != "https://quoted.example" {
+		t.Fatalf("quoted provider was overwritten: got %v", got)
+	}
+	if got := mp["a"].(map[string]any)["b"].(map[string]any)["base_url"]; got != "https://nested-new.example" {
+		t.Fatalf("nested provider was not updated: got %v", got)
+	}
+
+	// Patching model_providers."a.b" must NOT overwrite model_providers.a.b.
+	updated2, err := PatchTOMLKey(updated, quotedTable, "base_url", "https://quoted-new.example")
+	if err != nil {
+		t.Fatalf("PatchTOMLKey(quoted) failed: %v", err)
+	}
+	parsed2, err := ParseTOML(updated2)
+	if err != nil {
+		t.Fatalf("ParseTOML(2) failed: %v", err)
+	}
+	mp2 := parsed2["model_providers"].(map[string]any)
+	if got := mp2["a.b"].(map[string]any)["base_url"]; got != "https://quoted-new.example" {
+		t.Fatalf("quoted provider was not updated: got %v", got)
+	}
+	if got := mp2["a"].(map[string]any)["b"].(map[string]any)["base_url"]; got != "https://nested-new.example" {
+		t.Fatalf("nested provider was overwritten: got %v", got)
+	}
+}

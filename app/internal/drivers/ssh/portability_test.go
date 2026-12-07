@@ -5,9 +5,17 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/encoding/japanese"
+	"golang.org/x/text/encoding/korean"
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/encoding/traditionalchinese"
+	xunicode "golang.org/x/text/encoding/unicode"
 )
 
 func TestUniversalImportDetectionAndAllFormats(t *testing.T) {
+	t.Parallel()
 	// 1. 混合一行一台（URI + ssh 命令 + 空格简写 + 分组注释 + 无法识别告警行）
 	mixedLines := `
 # Folder: 生产集群/推理节点
@@ -102,6 +110,7 @@ profiles:
 }
 
 func TestExportSanitizationRoundTripAndEncryptedVault(t *testing.T) {
+	t.Parallel()
 	srcStore, err := OpenStore(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -271,6 +280,7 @@ func TestExportSanitizationRoundTripAndEncryptedVault(t *testing.T) {
 }
 
 func TestDuplicateMergePolicies(t *testing.T) {
+	t.Parallel()
 	store, err := OpenStore(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -322,5 +332,651 @@ func TestDuplicateMergePolicies(t *testing.T) {
 	all, _ := store.ListHosts()
 	if len(all) != 2 {
 		t.Fatalf("expected 2 hosts after keep_both, got %d", len(all))
+	}
+}
+
+func TestDecodeImportBytesMultiEncodingAndDBSanitize(t *testing.T) {
+	t.Parallel()
+
+	gbkText := "[Bookmarks_1]\r\nSubRep=生产集群\\华东机房\r\n主力节点=#109#0%10.1.2.3%22%root\r\n"
+	gbkBytes, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte(gbkText))
+	if err != nil {
+		t.Fatalf("encode GB18030 failed: %v", err)
+	}
+	decGBK, encGBK := DecodeImportBytes(gbkBytes)
+	if encGBK != "GB18030" || decGBK != gbkText {
+		t.Fatalf("GB18030 decode mismatch: enc=%q got=%q want=%q", encGBK, decGBK, gbkText)
+	}
+
+	utf16Text := "Windows Registry Editor Version 5.00\r\n[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\中文主机]\r\n"
+	utf16LE, err := xunicode.UTF16(xunicode.LittleEndian, xunicode.UseBOM).NewEncoder().Bytes([]byte(utf16Text))
+	if err != nil {
+		t.Fatalf("encode UTF-16LE failed: %v", err)
+	}
+	decU16, encU16 := DecodeImportBytes(utf16LE)
+	if encU16 != "UTF-16 LE" || decU16 != utf16Text {
+		t.Fatalf("UTF-16 LE decode mismatch: enc=%q got=%q", encU16, decU16)
+	}
+
+	sjisText := "本番サーバー=10.0.0.1"
+	sjisBytes, err := japanese.ShiftJIS.NewEncoder().Bytes([]byte(sjisText))
+	if err != nil {
+		t.Fatalf("encode Shift_JIS failed: %v", err)
+	}
+	decSJIS, encSJIS := DecodeImportBytes(sjisBytes)
+	if encSJIS != "Shift_JIS" || decSJIS != sjisText {
+		t.Fatalf("Shift_JIS decode mismatch: enc=%q got=%q", encSJIS, decSJIS)
+	}
+
+	krText := "운영서버=10.0.0.2"
+	krBytes, err := korean.EUCKR.NewEncoder().Bytes([]byte(krText))
+	if err != nil {
+		t.Fatalf("encode EUC-KR failed: %v", err)
+	}
+	decKR, encKR := decodeImportBytesWithPreferred(krBytes, "EUC-KR")
+	if encKR != "EUC-KR" || decKR != krText {
+		t.Fatalf("EUC-KR decode mismatch: enc=%q got=%q", encKR, decKR)
+	}
+
+	big5Text := "繁體測試機房=10.0.0.3"
+	big5Bytes, err := traditionalchinese.Big5.NewEncoder().Bytes([]byte(big5Text))
+	if err != nil {
+		t.Fatalf("encode Big5 failed: %v", err)
+	}
+	decBig5, encBig5 := decodeImportBytesWithPreferred(big5Bytes, "Big5")
+	if encBig5 != "Big5" || decBig5 != big5Text {
+		t.Fatalf("Big5 decode mismatch: enc=%q got=%q", encBig5, decBig5)
+	}
+
+	win1252Text := "Café München server"
+	w1252Bytes, err := charmap.Windows1252.NewEncoder().Bytes([]byte(win1252Text))
+	if err != nil {
+		t.Fatalf("encode Windows-1252 failed: %v", err)
+	}
+	decW1252, encW1252 := DecodeImportBytes(w1252Bytes)
+	if encW1252 != "Windows-1252" || decW1252 != win1252Text {
+		t.Fatalf("Windows-1252 decode mismatch: enc=%q got=%q", encW1252, decW1252)
+	}
+
+	// Turso 写库层对裸非法 UTF-8 与 NUL 字节进行安全净化，不再报 turso: API misuse
+	store, err := OpenStore(filepath.Join(t.TempDir(), "sanitize_mvcc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	badFolderName := string([]byte{'b', 'a', 'd', 0x00, 0xC9, 0xFA})
+	if _, err := store.SaveFolder(Folder{Name: badFolderName}); err != nil {
+		t.Fatalf("SaveFolder with invalid UTF-8 bytes must not fail: %v", err)
+	}
+	if _, err := store.SaveHost(HostProfile{
+		Name: badFolderName,
+		Host: "10.0.0.55",
+		Port: 22,
+		User: "root",
+	}); err != nil {
+		t.Fatalf("SaveHost with invalid UTF-8 bytes must not fail: %v", err)
+	}
+}
+
+func TestMobaXtermGBKMultiProtocolAndProtocolFilter(t *testing.T) {
+	t.Parallel()
+	mobaUTF8 := strings.Join([]string{
+		"[Bookmarks]",
+		"SubRep=",
+		"ImgNum=42",
+		"",
+		"[Bookmarks_1]",
+		`SubRep=核心生产\Linux节点`,
+		"ImgNum=41",
+		"主力网关__PIPE__01=#109#0%10.10.1.1%22%deploy%%-1%-1%%%%%0%0%0%~/.ssh/id_prod%%-1%0%0%0%%1080%%0%0%1#MobaFont#0# #-1",
+		"交换机Telnet=#98#1%10.10.1.2%23%admin%%-1%-1#MobaFont#0# #-1",
+		"串口控制台=#131#8%COM5%115200%3%0%0%1%2#MobaFont#0# #-1",
+		"",
+		"[Bookmarks_2]",
+		`SubRep=办公桌面\Windows主机`,
+		"ImgNum=41",
+		`财务远程桌面=#91#4%10.20.0.8%63333%CORP\admin%-1%0%0%0%-1%-1%0%-1#MobaFont#0# #-1`,
+		"",
+		"[Bookmarks_3]",
+		`SubRep=预留空目录`,
+		"ImgNum=41",
+		"",
+		"[Bookmarks_4]",
+		`SubRep=仅本地Shell目录`,
+		"ImgNum=41",
+		"本地终端=#109#10%bash%0#MobaFont#0# #-1",
+	}, "\r\n")
+
+	gbkBytes, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte(mobaUTF8))
+	if err != nil {
+		t.Fatalf("encode GB18030 failed: %v", err)
+	}
+	tmpPath := filepath.Join(t.TempDir(), "MobaXterm Sessions.mxtsessions")
+	if err := os.WriteFile(tmpPath, gbkBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prev, err := ParseUniversalImportFile(nil, tmpPath, ImportFormatAuto, "")
+	if err != nil {
+		t.Fatalf("ParseUniversalImportFile failed: %v", err)
+	}
+	if prev.DetectedFormat != ImportFormatMobaXterm {
+		t.Fatalf("expected mobaxterm format, got %s", prev.DetectedFormat)
+	}
+	if prev.DetectedEncoding != "GB18030" {
+		t.Fatalf("expected GB18030 encoding, got %q", prev.DetectedEncoding)
+	}
+	if len(prev.Items) != 4 {
+		t.Fatalf("expected 4 multi-protocol items (SSH/Telnet/Serial/RDP), got %d: %+v", len(prev.Items), prev.Items)
+	}
+	counts := ImportPreviewProtocolCounts(prev)
+	if counts[ProtocolSSH] != 1 || counts[ProtocolTelnet] != 1 || counts[ProtocolSerial] != 1 || counts[ProtocolRDP] != 1 {
+		t.Fatalf("unexpected protocol counts: %+v", counts)
+	}
+	// 不支持协议的「仅本地Shell目录」不得生成空分组，真正空目录「预留空目录」应保留
+	for _, fp := range prev.Folders {
+		if strings.Contains(fp, "仅本地Shell目录") {
+			t.Fatalf("unsupported-only folder should not be included: %v", prev.Folders)
+		}
+	}
+
+	// 1. 按协议筛选：只保留 SSH，自动剔除仅 RDP 的「办公桌面/Windows主机」空分组
+	sshOnly := FilterImportPreviewByProtocols(prev, map[HostProtocol]bool{ProtocolSSH: true})
+	if len(sshOnly.Items) != 1 || sshOnly.Items[0].Profile.Name != "主力网关|01" {
+		t.Fatalf("unexpected sshOnly items: %+v", sshOnly.Items)
+	}
+	for _, fp := range sshOnly.Folders {
+		if strings.Contains(fp, "办公桌面") || strings.Contains(fp, "Windows主机") {
+			t.Fatalf("deselected RDP folder leaked into sshOnly folders: %v", sshOnly.Folders)
+		}
+	}
+
+	// 2. 全量写入真实 Turso MVCC 文件库并验证字段与中文无损
+	store, err := OpenStore(filepath.Join(t.TempDir(), "moba_mvcc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	res, err := ApplyImportPreview(store, prev, DuplicateSkip)
+	if err != nil {
+		t.Fatalf("ApplyImportPreview failed: %v", err)
+	}
+	if res.HostsImported != 4 || len(res.Warnings) != 0 {
+		t.Fatalf("unexpected import result: %+v", res)
+	}
+	hosts, err := store.ListHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts) != 4 {
+		t.Fatalf("expected 4 hosts stored, got %d", len(hosts))
+	}
+	var gotRDP HostProfile
+	for _, h := range hosts {
+		if h.Protocol == ProtocolRDP {
+			gotRDP = h
+		}
+	}
+	if gotRDP.Name != "财务远程桌面" || gotRDP.Host != "10.20.0.8" || gotRDP.Port != 63333 || gotRDP.User != "admin" || gotRDP.ProtocolCfg.RDP == nil || gotRDP.ProtocolCfg.RDP.Domain != "CORP" {
+		t.Fatalf("unexpected imported RDP host: %+v", gotRDP)
+	}
+}
+
+func TestImportNormalizesEffectiveUserBeforeDedup(t *testing.T) {
+	t.Parallel()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "norm_dedup.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	prev, err := ParseUniversalImport(nil, "[Bookmarks]\nSubRep=\nA=#109#0%192.0.2.1%22%\nB=#109#0%192.0.2.1%22%root\n", "moba", ImportFormatMobaXterm, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := ApplyImportPreview(store, prev, DuplicateSkip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosts, err := store.ListHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts) != 1 || res.HostsImported != 1 || res.HostsSkipped != 1 {
+		t.Fatalf("expected empty-user and explicit root to deduplicate to 1 host, got hosts=%d added=%d skipped=%d", len(hosts), res.HostsImported, res.HostsSkipped)
+	}
+	if hosts[0].User != "root" {
+		t.Fatalf("expected stored SSH user normalized to root, got %q", hosts[0].User)
+	}
+
+	// 预览阶段对比库中已有 root@192.0.2.1:22 时，空用户名条目也应标记为重复
+	prev2, err := ParseUniversalImport(hosts, "[Bookmarks]\nSubRep=\nC=#109#0%192.0.2.1%22%\n", "moba", ImportFormatMobaXterm, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prev2.DuplicateCount != 1 || len(prev2.Items) != 1 || !prev2.Items[0].Duplicate {
+		t.Fatalf("expected empty-user SSH preview item marked duplicate against existing root host: %+v", prev2)
+	}
+}
+
+func TestImportRDPDedupIncludesDomain(t *testing.T) {
+	t.Parallel()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "rdp_domain.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	input := "[Bookmarks]\nSubRep=\nDomainA=#91#4%192.0.2.9%3389%ALPHA\\admin\nDomainB=#91#4%192.0.2.9%3389%BETA\\admin\nLocalAdmin=#91#4%192.0.2.9%3389%admin\n"
+	prev, err := ParseUniversalImport(nil, input, "moba", ImportFormatMobaXterm, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prev.Items) != 3 {
+		t.Fatalf("expected 3 RDP items, got %d", len(prev.Items))
+	}
+	res, err := ApplyImportPreview(store, prev, DuplicateSkip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosts, err := store.ListHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts) != 3 || res.HostsImported != 3 || res.HostsSkipped != 0 {
+		t.Fatalf("expected distinct RDP domains kept separate, got hosts=%d added=%d skipped=%d", len(hosts), res.HostsImported, res.HostsSkipped)
+	}
+
+	// 覆盖策略下再次导入同批次，3 条不同域仍保持独立更新，不互相覆盖
+	res2, err := ApplyImportPreview(store, prev, DuplicateOverwrite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosts2, err := store.ListHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts2) != 3 || res2.HostsUpdated != 3 {
+		t.Fatalf("expected overwrite to preserve 3 distinct RDP domain hosts, got hosts=%d updated=%d", len(hosts2), res2.HostsUpdated)
+	}
+
+	// MobaXterm 导出往返应保留 RDP.Domain
+	exp, err := ExportFromStore(store, ExportOptions{Format: ExportFormatMobaXterm})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundPrev, err := ParseUniversalImport(nil, exp.Content, "export.mxtsessions", ImportFormatAuto, "")
+	if err != nil || len(roundPrev.Items) != 3 {
+		t.Fatalf("expected 3 RDP hosts after MobaXterm round-trip, got len=%d err=%v", len(roundPrev.Items), err)
+	}
+	seenDomains := map[string]bool{}
+	for _, it := range roundPrev.Items {
+		if it.Profile.ProtocolCfg.RDP != nil {
+			seenDomains[it.Profile.ProtocolCfg.RDP.Domain] = true
+		}
+	}
+	if !seenDomains["ALPHA"] || !seenDomains["BETA"] || !seenDomains[""] {
+		t.Fatalf("expected ALPHA, BETA, and empty domain preserved, got %+v", seenDomains)
+	}
+}
+
+func TestImportInvalidRecordDoesNotPolluteDedupIndex(t *testing.T) {
+	t.Parallel()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "invalid_first.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	prev, err := ParseUniversalImport(nil, `[{"name":"same","host":"\u0000"},{"name":"same","host":"192.0.2.5"}]`, "json", ImportFormatGenericJSON, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := ApplyImportPreview(store, prev, DuplicateSkip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosts, err := store.ListHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts) != 1 || res.HostsImported != 1 || res.HostsSkipped != 0 || len(res.Warnings) != 1 {
+		t.Fatalf("expected invalid record to warn without blocking valid duplicate: hosts=%d added=%d skipped=%d warnings=%d",
+			len(hosts), res.HostsImported, res.HostsSkipped, len(res.Warnings))
+	}
+	if hosts[0].Host != "192.0.2.5" || hosts[0].Name != "same" {
+		t.Fatalf("unexpected saved host: %+v", hosts[0])
+	}
+}
+
+func TestMobaXtermSerialPortFieldLayouts(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		spec     string
+		wantPort string
+		wantBaud int
+		wantData int
+		wantStop int
+		wantPar  string
+		wantFlow string
+	}{
+		{
+			name:     "v23_1_standard_fields8_com1",
+			spec:     "#131#8%1%115200%3%0%0%1%2%COM1%0#MobaFont#0# #-1",
+			wantPort: "COM1",
+			wantBaud: 115200,
+			wantData: 8,
+			wantStop: 1,
+			wantPar:  "none",
+			wantFlow: "xonxoff",
+		},
+		{
+			name:     "v23_1_with_usb_description",
+			spec:     "#131#8%1%9600%2%2%2%2%2%COM12 (USB-SERIAL CH340)%0#MobaFont#0# #-1",
+			wantPort: "COM12",
+			wantBaud: 9600,
+			wantData: 7,
+			wantStop: 2,
+			wantPar:  "even",
+			wantFlow: "rtscts",
+		},
+		{
+			name:     "legacy_fields1_com5",
+			spec:     "#131#8%COM5%115200%3%0%0%0%2#MobaFont#0# #-1",
+			wantPort: "COM5",
+			wantBaud: 115200,
+			wantData: 8,
+			wantStop: 1,
+			wantPar:  "none",
+			wantFlow: "none",
+		},
+		{
+			name:     "numeric_index_only_com3",
+			spec:     "#131#8%3%57600%3%0%1%0%2#MobaFont#0# #-1",
+			wantPort: "COM3",
+			wantBaud: 57600,
+			wantData: 8,
+			wantStop: 1,
+			wantPar:  "odd",
+			wantFlow: "none",
+		},
+		{
+			name:     "posix_tty_device",
+			spec:     "#131#8%1%115200%3%0%0%0%2%/dev/ttyUSB0%0#MobaFont#0# #-1",
+			wantPort: "/dev/ttyUSB0",
+			wantBaud: 115200,
+			wantData: 8,
+			wantStop: 1,
+			wantPar:  "none",
+			wantFlow: "none",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prof, ok := parseMobaXtermEntry(tc.name, tc.spec)
+			if !ok || prof.Protocol != ProtocolSerial || prof.ProtocolCfg.Serial == nil {
+				t.Fatalf("failed to parse serial spec %q: ok=%v prof=%+v", tc.spec, ok, prof)
+			}
+			sc := prof.ProtocolCfg.Serial
+			if sc.PortName != tc.wantPort || prof.Host != tc.wantPort || sc.BaudRate != tc.wantBaud ||
+				sc.DataBits != tc.wantData || sc.StopBits != tc.wantStop || sc.Parity != tc.wantPar || sc.FlowControl != tc.wantFlow {
+				t.Fatalf("serial mismatch: got %+v (host=%q), want port=%q baud=%d data=%d stop=%d parity=%q flow=%q",
+					sc, prof.Host, tc.wantPort, tc.wantBaud, tc.wantData, tc.wantStop, tc.wantPar, tc.wantFlow)
+			}
+		})
+	}
+}
+
+func TestImportCrossDeviceDockerDedupAfterRename(t *testing.T) {
+	t.Parallel()
+	src, err := OpenStore(filepath.Join(t.TempDir(), "src.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	srcSSH, err := src.SaveHost(HostProfile{Name: "remote_ssh", Host: "192.0.2.20", User: "root"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.SaveHost(HostProfile{
+		Name:        "original_container",
+		Protocol:    ProtocolDocker,
+		Host:        "app",
+		ProtocolCfg: ProtocolConfig{Exec: &ExecTargetConfig{SSHHostID: srcSSH.ID, Container: "app"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	exp, err := ExportFromStore(src, ExportOptions{Format: ExportFormatAgentDeckJSON})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, err := ParseUniversalImport(nil, exp.Content, "backup.json", ImportFormatAuto, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dst, err := OpenStore(filepath.Join(t.TempDir(), "dst.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+
+	if _, err := ApplyImportPreview(dst, prev, DuplicateSkip); err != nil {
+		t.Fatal(err)
+	}
+	hosts, err := dst.ListHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range hosts {
+		if h.Protocol == ProtocolDocker {
+			h.Name = "locally_renamed_container"
+			if _, err := dst.SaveHost(h); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// 预览与再次导入都应通过跨设备重映射后的宿主机 ID 识别出重复容器（即使容器在备份中排在宿主机之前）
+	existingNow, err := dst.ListHostsMeta()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevAgain, err := ParseUniversalImport(existingNow, exp.Content, "backup.json", ImportFormatAuto, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prevAgain.DuplicateCount != 2 {
+		t.Fatalf("expected both SSH host and renamed Docker container marked duplicate in preview, got dup=%d items=%+v", prevAgain.DuplicateCount, prevAgain.Items)
+	}
+	// 反序摆放（Docker 在 SSH 宿主机之前）再提交，依然不得重复入库
+	reversed := prevAgain
+	reversed.Items = append([]ParsedHostItem(nil), prevAgain.Items...)
+	for i, j := 0, len(reversed.Items)-1; i < j; i, j = i+1, j-1 {
+		reversed.Items[i], reversed.Items[j] = reversed.Items[j], reversed.Items[i]
+	}
+	res, err := ApplyImportPreview(dst, reversed, DuplicateSkip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostsAfter, err := dst.ListHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	containers := 0
+	for _, h := range hostsAfter {
+		if h.Protocol == ProtocolDocker {
+			containers++
+		}
+	}
+	if containers != 1 || res.HostsImported != 0 || res.HostsSkipped != 2 {
+		t.Fatalf("expected renamed remote container deduplicated across devices: containers=%d imported=%d skipped=%d", containers, res.HostsImported, res.HostsSkipped)
+	}
+}
+
+func TestImportBatchDuplicateOverwritePreservesSortOrder(t *testing.T) {
+	t.Parallel()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "order.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := st.SaveHost(HostProfile{Name: "previous_host", Host: "192.0.2.10", SortOrder: 10}); err != nil {
+		t.Fatal(err)
+	}
+	prev, err := ParseUniversalImport(nil, "[Bookmarks]\nSubRep=\nrepeated=#109#0%192.0.2.11%22%root\nrepeated=#109#0%192.0.2.11%22%root\n", "moba", ImportFormatMobaXterm, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyImportPreview(st, prev, DuplicateOverwrite); err != nil {
+		t.Fatal(err)
+	}
+	hosts, err := st.ListHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, h := range hosts {
+		if h.Name == "repeated" {
+			found = true
+			if h.SortOrder <= 10 {
+				t.Fatalf("expected overwrite to preserve allocated sort_order > 10, got %d", h.SortOrder)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected repeated host saved")
+	}
+}
+
+func TestImportCommitWarningsSeparatedFromParseWarnings(t *testing.T) {
+	t.Parallel()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "warns.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	prev := ImportPreview{
+		DetectedFormat: ImportFormatGenericJSON,
+		Warnings:       []string{"parse-stage warning"},
+		Items: []ParsedHostItem{
+			{Profile: HostProfile{Name: "bad_host", Host: "\x00"}},
+		},
+	}
+	res, err := ApplyImportPreview(st, prev, DuplicateSkip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.CommitWarnings) != 1 || len(res.Warnings) != 2 {
+		t.Fatalf("expected 1 commit warning and 2 total warnings, got commit=%v total=%v", res.CommitWarnings, res.Warnings)
+	}
+	if strings.Contains(res.CommitWarnings[0], "parse-stage") {
+		t.Fatalf("parse warning leaked into CommitWarnings: %v", res.CommitWarnings)
+	}
+}
+
+func TestImportedFoldersDefaultCollapsedWhileBackupRestoresExpandedState(t *testing.T) {
+	t.Parallel()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "collapse.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 1. 手动新建分组仍保持默认展开
+	manualFld, err := st.SaveFolder(Folder{Name: "ManualGroup"})
+	if err != nil {
+		t.Fatalf("SaveFolder manual: %v", err)
+	}
+	if !manualFld.Expanded {
+		t.Fatalf("expected manually created folder to stay expanded by default")
+	}
+
+	// 2. MobaXterm 导入新建的多级分组全部默认收起
+	mobaText := strings.Join([]string{
+		"[Bookmarks]",
+		"SubRep=",
+		"ImgNum=42",
+		"[Bookmarks_1]",
+		`SubRep=archive\prod\cluster_a`,
+		"ImgNum=41",
+		"node-01=#109#0%10.0.1.11%22%root%%-1%-1%%%%%0%0%0%%%-1%0%0%0%%1080%%0%0%1#MobaFont#0# #-1",
+	}, "\r\n")
+	if _, err := ImportMobaXtermText(st, mobaText, "MobaXterm Sessions.mxtsessions"); err != nil {
+		t.Fatalf("ImportMobaXtermText: %v", err)
+	}
+	folders, err := st.ListFoldersMeta()
+	if err != nil {
+		t.Fatalf("ListFoldersMeta: %v", err)
+	}
+	importedChecked := 0
+	for _, f := range folders {
+		if f.ID == manualFld.ID {
+			if !f.Expanded {
+				t.Fatalf("manual folder should stay expanded")
+			}
+			continue
+		}
+		importedChecked++
+		if f.Expanded {
+			t.Fatalf("expected imported MobaXterm folder %q to default collapsed, got Expanded=true", f.Name)
+		}
+	}
+	if importedChecked != 3 {
+		t.Fatalf("expected 3 imported MobaXterm folders, got %d", importedChecked)
+	}
+
+	// 3. OpenSSH 导入新建的分组也默认收起
+	if _, err := ImportOpenSSHConfigText(st, "Host web-1\n  HostName 10.0.2.20\n  User ubuntu\n", "ssh_config"); err != nil {
+		t.Fatalf("ImportOpenSSHConfigText: %v", err)
+	}
+	foldersAfterSSH, err := st.ListFoldersMeta()
+	if err != nil {
+		t.Fatalf("ListFoldersMeta after ssh config: %v", err)
+	}
+	for _, f := range foldersAfterSSH {
+		if f.ID != manualFld.ID && f.Expanded {
+			t.Fatalf("expected imported OpenSSH folder %q to default collapsed", f.Name)
+		}
+	}
+
+	// 4. AgentDeck 备份包带 FolderConfigs 时精确恢复原始 Expanded 状态
+	dst, err := OpenStore(filepath.Join(t.TempDir(), "backup_restore.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	backupPrev := ImportPreview{
+		DetectedFormat: ImportFormatAgentDeckJSON,
+		FolderConfigs: []BackupFolder{
+			{Path: "ExpandedGrp", Name: "ExpandedGrp", Expanded: true},
+			{Path: "CollapsedGrp", Name: "CollapsedGrp", Expanded: false},
+		},
+		Folders: []string{"ExpandedGrp", "CollapsedGrp"},
+	}
+	if _, err := ApplyImportPreview(dst, backupPrev, DuplicateSkip); err != nil {
+		t.Fatalf("ApplyImportPreview backup: %v", err)
+	}
+	restored, err := dst.ListFoldersMeta()
+	if err != nil {
+		t.Fatalf("ListFoldersMeta restored: %v", err)
+	}
+	byName := map[string]bool{}
+	for _, f := range restored {
+		byName[f.Name] = f.Expanded
+	}
+	if !byName["ExpandedGrp"] {
+		t.Fatalf("expected backup folder ExpandedGrp to restore Expanded=true")
+	}
+	if byName["CollapsedGrp"] {
+		t.Fatalf("expected backup folder CollapsedGrp to restore Expanded=false")
 	}
 }

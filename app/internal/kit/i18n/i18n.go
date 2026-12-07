@@ -2,11 +2,11 @@ package i18n
 
 import (
 	"embed"
-	"encoding/json"
 	"fmt"
 	"io/fs"
 	"path"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,82 +24,102 @@ type Args map[string]any
 
 // Bundle 表示某一种语言完整解析后的只读不可变词条快照，支持无锁并发读取
 type Bundle struct {
-	locale   string
-	messages map[string]string
-	fallback []*Bundle
+	locale       string
+	info         LocaleInfo
+	messages     map[string]string
+	fallbackTags []string
+}
+
+type localeSlot struct {
+	tag    string
+	loaded atomic.Pointer[Bundle]
+	once   sync.Once
+}
+
+func (s *localeSlot) load() *Bundle {
+	if b := s.loaded.Load(); b != nil {
+		return b
+	}
+	s.once.Do(func() {
+		b, err := loadLocaleBundle(s.tag)
+		if err != nil {
+			panic("i18n: load embedded catalog " + s.tag + ": " + err.Error())
+		}
+		s.loaded.Store(b)
+		recordLoadedBundle(b)
+	})
+	return s.loaded.Load()
 }
 
 var (
-	bundlesByTag map[string]*Bundle
-	activeBundle atomic.Pointer[Bundle]
-	pseudoMode   atomic.Bool
+	localeSlots       map[string]*localeSlot
+	activeBundle      atomic.Pointer[Bundle]
+	pseudoMode        atomic.Bool
+	mygoOverridesOnce sync.Once
+	loadedBundlesMu   sync.Mutex
+	loadedBundles     atomic.Pointer[[]*Bundle]
 )
 
 func init() {
-	if err := loadEmbeddedCatalogs(); err != nil {
-		panic("i18n: load embedded catalogs: " + err.Error())
+	localeSlots = make(map[string]*localeSlot, len(SupportedLocales))
+	for _, info := range SupportedLocales {
+		localeSlots[info.Tag] = &localeSlot{tag: info.Tag}
 	}
-	registerMyGoControlOverrides()
-	SetActive("zh-Hans")
 }
 
-func loadEmbeddedCatalogs() error {
-	rawByTag := make(map[string]map[string]string, len(SupportedLocales))
-	for _, info := range SupportedLocales {
-		rawByTag[info.Tag] = make(map[string]string, 4600)
+func recordLoadedBundle(b *Bundle) {
+	if b == nil {
+		return
 	}
+	loadedBundlesMu.Lock()
+	defer loadedBundlesMu.Unlock()
+	var prev []*Bundle
+	if p := loadedBundles.Load(); p != nil {
+		prev = *p
+	}
+	for _, existing := range prev {
+		if existing.locale == b.locale {
+			return
+		}
+	}
+	next := make([]*Bundle, len(prev)+1)
+	copy(next, prev)
+	next[len(prev)] = b
+	loadedBundles.Store(&next)
+}
 
-	entries, err := fs.ReadDir(catalogFS, "catalogs")
-	if err != nil {
-		return err
-	}
-	for _, d := range entries {
-		if d.IsDir() || !strings.HasSuffix(d.Name(), ".json") {
-			continue
-		}
-		// 路径形态：catalogs/<tag>.json（单文件扁平词条库）
-		tag := strings.TrimSuffix(d.Name(), ".json")
-		dst, ok := rawByTag[tag]
-		if !ok {
-			continue
-		}
-		p := path.Join("catalogs", d.Name())
-		data, rerr := catalogFS.ReadFile(p)
-		if rerr != nil {
-			return fmt.Errorf("read %s: %w", p, rerr)
-		}
-		var chunk map[string]string
-		if uerr := json.Unmarshal(data, &chunk); uerr != nil {
-			return fmt.Errorf("parse %s: %w", p, uerr)
-		}
-		for k, v := range chunk {
-			if strings.HasPrefix(k, "@") {
-				continue
-			}
-			if _, dup := dst[k]; dup {
-				return fmt.Errorf("duplicate i18n key %q in %s", k, p)
-			}
-			dst[k] = v
-		}
-	}
-
-	bundlesByTag = make(map[string]*Bundle, len(SupportedLocales))
-	for _, info := range SupportedLocales {
-		bundlesByTag[info.Tag] = &Bundle{
-			locale:   info.Tag,
-			messages: rawByTag[info.Tag],
-		}
-	}
-	for _, info := range SupportedLocales {
-		b := bundlesByTag[info.Tag]
-		chain := FallbackChain(info.Tag)
-		for _, fbTag := range chain[1:] {
-			if fb, ok := bundlesByTag[fbTag]; ok {
-				b.fallback = append(b.fallback, fb)
-			}
-		}
+func loadedBundlesSnapshot() []*Bundle {
+	if p := loadedBundles.Load(); p != nil {
+		return *p
 	}
 	return nil
+}
+
+func loadLocaleBundle(tag string) (*Bundle, error) {
+	p := path.Join("catalogs", tag+".json")
+	data, err := catalogFS.ReadFile(p)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", p, err)
+	}
+	msgs, err := parseFlatJSONCatalog(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", p, err)
+	}
+	chain := FallbackChain(tag)
+	var fbTags []string
+	if len(chain) > 1 {
+		fbTags = chain[1:]
+	}
+	info, ok := localeInfoByTag[tag]
+	if !ok {
+		info = localeInfoByTag["en"]
+	}
+	return &Bundle{
+		locale:       tag,
+		info:         info,
+		messages:     msgs,
+		fallbackTags: fbTags,
+	}, nil
 }
 
 // LoadMyGoOverridesCatalog 加载并解析嵌入的 MyGo 内置控件多语言覆写目录（供初始化与测试守卫共用）
@@ -109,6 +129,10 @@ func LoadMyGoOverridesCatalog() (*mygoi18n.Catalog, error) {
 		return nil, err
 	}
 	return mygoi18n.NewCatalog(sub, "en")
+}
+
+func ensureMyGoControlOverrides() {
+	mygoOverridesOnce.Do(registerMyGoControlOverrides)
 }
 
 func registerMyGoControlOverrides() {
@@ -121,6 +145,7 @@ func registerMyGoControlOverrides() {
 
 // SetActive 原子切换当前全局活跃语言，返回规范化后的语言标签
 func SetActive(tag string) string {
+	ensureMyGoControlOverrides()
 	norm := NormalizeLocale(tag)
 	if norm == "" {
 		norm = "en"
@@ -143,19 +168,23 @@ func Current() *Bundle {
 	if b := activeBundle.Load(); b != nil {
 		return b
 	}
-	return BundleFor("zh-Hans")
+	b := BundleFor("zh-Hans")
+	if activeBundle.CompareAndSwap(nil, b) {
+		return b
+	}
+	return activeBundle.Load()
 }
 
-// BundleFor 返回指定语言的词条包（不修改全局状态，适合并行单测与导出功能）
+// BundleFor 返回指定语言的词条包（按需惰性解析并缓存，不修改全局状态，适合并行单测与导出功能）
 func BundleFor(tag string) *Bundle {
 	norm := NormalizeLocale(tag)
-	if b, ok := bundlesByTag[norm]; ok {
-		return b
+	if slot, ok := localeSlots[norm]; ok {
+		return slot.load()
 	}
-	if b, ok := bundlesByTag["en"]; ok {
-		return b
+	if slot, ok := localeSlots["en"]; ok {
+		return slot.load()
 	}
-	return bundlesByTag["zh-Hans"]
+	return localeSlots["zh-Hans"].load()
 }
 
 // SetPseudo 开启或关闭伪本地化压测模式（用于离屏布局溢出验收）
@@ -171,13 +200,25 @@ func (b *Bundle) Locale() string {
 	return b.locale
 }
 
+// Info 返回该词条包对应的语言元数据（O(1) 零分配）
+func (b *Bundle) Info() LocaleInfo {
+	if b == nil {
+		return localeInfoByTag["en"]
+	}
+	return b.info
+}
+
 func (b *Bundle) rawExact(key string) (string, bool) {
 	if v, ok := b.messages[key]; ok {
 		return v, true
 	}
-	for _, fb := range b.fallback {
-		if v, ok := fb.messages[key]; ok {
-			return v, true
+	for _, fbTag := range b.fallbackTags {
+		if slot, ok := localeSlots[fbTag]; ok {
+			if fb := slot.load(); fb != nil {
+				if v, ok := fb.messages[key]; ok {
+					return v, true
+				}
+			}
 		}
 	}
 	return "", false

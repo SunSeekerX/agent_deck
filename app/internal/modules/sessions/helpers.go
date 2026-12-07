@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -25,8 +26,12 @@ import (
 const (
 	// maxJSONLLineBytes 限制单行最大缓冲字节数，避免损坏超大行导致内存溢出
 	maxJSONLLineBytes = 16 * 1024 * 1024
+	// maxMetaScanLineBytes 限制首尾元数据快速扫描的单行上限（256 KiB），避免大体积图片/工具输出行造成 GB 级临时分配
+	maxMetaScanLineBytes = 256 * 1024
 	// defaultReaderBufSize 定义流式 JSONL 读取缓冲区大小
 	defaultReaderBufSize = 256 * 1024
+	// pooledReaderBufSize 定义元数据首尾扫描与流式解析复用的 64 KiB 读缓冲大小
+	pooledReaderBufSize = 64 * 1024
 	// titleMaxRunes 定义会话标题与大纲标题最大字符数
 	titleMaxRunes = 80
 	// summaryMaxRunes 定义会话摘要最大字符数
@@ -196,6 +201,104 @@ func readJSONLReader(source io.Reader, fn func(line []byte) error) error {
 	return nil
 }
 
+var bufioReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, pooledReaderBufSize)
+	},
+}
+
+func acquireBufioReader(r io.Reader) *bufio.Reader {
+	br := bufioReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br
+}
+
+func releaseBufioReader(br *bufio.Reader) {
+	if br == nil {
+		return
+	}
+	br.Reset(nil)
+	bufioReaderPool.Put(br)
+}
+
+var metaLineBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 8192)
+		return &b
+	},
+}
+
+// discardLine 使用 ReadSlice 零分配跳过当前行剩余字节直到换行或 EOF。
+func discardLine(r *bufio.Reader) error {
+	for {
+		_, err := r.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return err
+	}
+}
+
+// readLineBoundedScratch 按行读取并复用调用方缓冲；单次 ReadSlice 命中整行时零额外堆分配。
+func readLineBoundedScratch(r *bufio.Reader, maxBytes int, scratch []byte) ([]byte, []byte, bool, error) {
+	chunk, err := r.ReadSlice('\n')
+	if err == nil {
+		if len(chunk) <= maxBytes {
+			return trimLineEnding(chunk), scratch, false, nil
+		}
+		return trimLineEnding(chunk[:maxBytes]), scratch, true, nil
+	}
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		if errors.Is(err, io.EOF) {
+			if len(chunk) == 0 {
+				return nil, scratch, false, io.EOF
+			}
+			if len(chunk) <= maxBytes {
+				return trimLineEnding(chunk), scratch, false, nil
+			}
+			return trimLineEnding(chunk[:maxBytes]), scratch, true, nil
+		}
+		return nil, scratch, false, err
+	}
+
+	buf := scratch[:0]
+	truncated := false
+	appendChunk := func(c []byte) {
+		if truncated || len(c) == 0 {
+			return
+		}
+		remain := maxBytes - len(buf)
+		if remain <= 0 {
+			truncated = true
+			return
+		}
+		if len(c) > remain {
+			buf = append(buf, c[:remain]...)
+			truncated = true
+		} else {
+			buf = append(buf, c...)
+		}
+	}
+	appendChunk(chunk)
+	for {
+		chunk, err = r.ReadSlice('\n')
+		appendChunk(chunk)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if len(buf) == 0 && !truncated {
+					return nil, buf, false, io.EOF
+				}
+				return trimLineEnding(buf), buf, truncated, nil
+			}
+			return nil, buf, truncated, err
+		}
+		return trimLineEnding(buf), buf, truncated, nil
+	}
+}
+
 // readHeadTailLines 读取文件前 headN 行与后 tailN 行，适配大文件快速元数据扫描
 func readHeadTailLines(path string, headN, tailN int) ([]string, []string, error) {
 	f, err := os.Open(path)
@@ -209,10 +312,113 @@ func readHeadTailLines(path string, headN, tailN int) ([]string, []string, error
 		return nil, nil, err
 	}
 
-	reader := bufio.NewReaderSize(f, defaultReaderBufSize)
+	reader := acquireBufioReader(f)
+	defer releaseBufioReader(reader)
+
+	bufPtr := metaLineBufPool.Get().(*[]byte)
+	scratch := (*bufPtr)[:0]
+	defer func() {
+		if cap(scratch) <= maxMetaScanLineBytes {
+			*bufPtr = scratch[:0]
+			metaLineBufPool.Put(bufPtr)
+		}
+	}()
+
 	head := make([]string, 0, headN)
+	const tailWindow int64 = 256 * 1024
+
+	var (
+		ring      []string
+		ringStart int
+		ringCount int
+	)
+	pushTail := func(s string) {
+		if tailN <= 0 {
+			return
+		}
+		if ring == nil {
+			ring = make([]string, tailN)
+		}
+		if ringCount < tailN {
+			ring[(ringStart+ringCount)%tailN] = s
+			ringCount++
+		} else {
+			ring[ringStart] = s
+			ringStart = (ringStart + 1) % tailN
+		}
+	}
+	drainRing := func() []string {
+		if ringCount == 0 {
+			return nil
+		}
+		if ringStart == 0 {
+			return ring[:ringCount]
+		}
+		out := make([]string, ringCount)
+		first := copy(out, ring[ringStart:])
+		copy(out[first:], ring[:ringStart])
+		return out
+	}
+
+	if tailN <= 0 || info.Size() == 0 {
+		for len(head) < headN {
+			var (
+				line      []byte
+				truncated bool
+				rerr      error
+			)
+			line, scratch, truncated, rerr = readLineBoundedScratch(reader, maxMetaScanLineBytes, scratch)
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			if rerr != nil {
+				return head, nil, rerr
+			}
+			if !truncated && len(bytes.TrimSpace(line)) > 0 {
+				head = append(head, string(line))
+			}
+		}
+		return head, nil, nil
+	}
+
+	// <= 256 KiB 文件单遍顺序读完首尾，避免二次 Seek 与重复读盘
+	if info.Size() <= tailWindow {
+		for {
+			var (
+				line      []byte
+				truncated bool
+				rerr      error
+			)
+			line, scratch, truncated, rerr = readLineBoundedScratch(reader, maxMetaScanLineBytes, scratch)
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			if rerr != nil {
+				if len(head) < headN {
+					return head, nil, rerr
+				}
+				break
+			}
+			if truncated || len(bytes.TrimSpace(line)) == 0 {
+				continue
+			}
+			s := string(line)
+			if len(head) < headN {
+				head = append(head, s)
+			}
+			pushTail(s)
+		}
+		return head, drainRing(), nil
+	}
+
+	// 大文件：先读头部 headN 行，再 Seek 到末尾 256 KiB 窗口复用同一 pooled reader 读取尾部
 	for len(head) < headN {
-		line, truncated, rerr := readLineBounded(reader, maxJSONLLineBytes)
+		var (
+			line      []byte
+			truncated bool
+			rerr      error
+		)
+		line, scratch, truncated, rerr = readLineBoundedScratch(reader, maxMetaScanLineBytes, scratch)
 		if errors.Is(rerr, io.EOF) {
 			break
 		}
@@ -224,27 +430,20 @@ func readHeadTailLines(path string, headN, tailN int) ([]string, []string, error
 		}
 	}
 
-	if tailN <= 0 || info.Size() == 0 {
-		return head, nil, nil
-	}
-
-	// 文件不大时直接从头读完即可，大文件从尾部回退读取窗口
-	const tailWindow int64 = 256 * 1024
-	start := int64(0)
-	if info.Size() > tailWindow {
-		start = info.Size() - tailWindow
-	}
+	start := info.Size() - tailWindow
 	if _, err := f.Seek(start, io.SeekStart); err != nil {
 		return head, nil, err
 	}
-	tailReader := bufio.NewReaderSize(f, defaultReaderBufSize)
-	if start > 0 {
-		// 跳过可能从中间截断的第一行
-		_, _, _ = readLineBounded(tailReader, maxJSONLLineBytes)
-	}
-	ring := make([]string, 0, tailN)
+	reader.Reset(f)
+	// 零分配跳过可能从中间截断的第一行
+	_ = discardLine(reader)
 	for {
-		line, truncated, rerr := readLineBounded(tailReader, maxJSONLLineBytes)
+		var (
+			line      []byte
+			truncated bool
+			rerr      error
+		)
+		line, scratch, truncated, rerr = readLineBoundedScratch(reader, maxMetaScanLineBytes, scratch)
 		if errors.Is(rerr, io.EOF) {
 			break
 		}
@@ -254,14 +453,9 @@ func readHeadTailLines(path string, headN, tailN int) ([]string, []string, error
 		if truncated || len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		if len(ring) < tailN {
-			ring = append(ring, string(line))
-		} else {
-			copy(ring, ring[1:])
-			ring[len(ring)-1] = string(line)
-		}
+		pushTail(string(line))
 	}
-	return head, ring, nil
+	return head, drainRing(), nil
 }
 
 // readTailBytes 读取文件末尾至多 maxBytes 字节，并返回是否从文件中间偏移开始

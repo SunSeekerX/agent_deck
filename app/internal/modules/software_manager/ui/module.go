@@ -16,8 +16,13 @@ import (
 
 // Module 是已安装软件管理与专业卸载器的垂直业务 UI 积木。
 type Module struct {
-	host host.HostContext
-	ws   softwareWorkspaceState
+	host      host.HostContext
+	ws        softwareWorkspaceState
+	headerRev uikit.Rev
+	listRev   uikit.Rev
+	detailRev uikit.Rev
+	modalRev  uikit.Rev
+	iconRev   uikit.Rev
 }
 
 var (
@@ -79,19 +84,19 @@ func (m *Module) Init(h host.HostContext) error {
 }
 
 // Render 渲染软件管理主工作台。
-func (m *Module) Render(c *ui.Context, p uikit.Palette) {
-	m.renderSoftwareModule(c, p)
+func (m *Module) Render(p uikit.Palette) {
+	m.renderSoftwareModule(p)
 }
 
 // RegisterOverlays 向宿主统一浮层栈注册卸载、残留清理、批量队列与导出模态窗。
-func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit.Palette]) {
+func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 	if stack == nil {
 		return
 	}
 	stack.Register(host.OverlaySpec{
-		ID:     "software.uninstall",
-		Kind:   uistore.OverlayModal,
-		Order:  38,
+		ID:    "software.uninstall",
+		Kind:  uistore.OverlayModal,
+		Order: 38,
 		IsOpen: func() bool { return m.ws.UninstallModal.Open },
 		OnEscape: func() bool {
 			if !m.ws.UninstallModal.Open {
@@ -99,15 +104,16 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit
 			}
 			if !m.ws.UninstallModal.Running {
 				m.ws.UninstallModal.Open = false
+				m.modalRev.Bump()
 			}
 			return true
 		},
 		Render: m.renderUninstallModal,
 	})
 	stack.Register(host.OverlaySpec{
-		ID:     "software.leftover",
-		Kind:   uistore.OverlayModal,
-		Order:  39,
+		ID:    "software.leftover",
+		Kind:  uistore.OverlayModal,
+		Order: 39,
 		IsOpen: func() bool { return m.ws.LeftoverModal.Open },
 		OnEscape: func() bool {
 			if !m.ws.LeftoverModal.Open {
@@ -115,15 +121,16 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit
 			}
 			if !m.ws.LeftoverModal.Scanning && !m.ws.LeftoverModal.Cleaning {
 				m.ws.LeftoverModal.Open = false
+				m.modalRev.Bump()
 			}
 			return true
 		},
 		Render: m.renderLeftoverModal,
 	})
 	stack.Register(host.OverlaySpec{
-		ID:     "software.batch",
-		Kind:   uistore.OverlayModal,
-		Order:  38,
+		ID:    "software.batch",
+		Kind:  uistore.OverlayModal,
+		Order: 38,
 		IsOpen: func() bool { return m.ws.BatchModal.Open },
 		OnEscape: func() bool {
 			if !m.ws.BatchModal.Open {
@@ -131,21 +138,23 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit
 			}
 			if !m.ws.BatchModal.Running {
 				m.ws.BatchModal.Open = false
+				m.modalRev.Bump()
 			}
 			return true
 		},
 		Render: m.renderBatchModal,
 	})
 	stack.Register(host.OverlaySpec{
-		ID:     "software.export",
-		Kind:   uistore.OverlayModal,
-		Order:  37,
+		ID:    "software.export",
+		Kind:  uistore.OverlayModal,
+		Order: 37,
 		IsOpen: func() bool { return m.ws.ExportModal.Open },
 		OnEscape: func() bool {
 			if !m.ws.ExportModal.Open {
 				return false
 			}
 			m.ws.ExportModal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderExportModal,
@@ -202,6 +211,9 @@ func (m *Module) OnNavigate(payload any) {
 			m.ws.SourceFilter = "all"
 			m.ws.rev.Bump()
 			m.selectFirstMatchingEntry(q)
+			m.headerRev.Bump()
+			m.listRev.Bump()
+			m.detailRev.Bump()
 		}
 	}
 }
@@ -218,7 +230,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "software apps uninstall manager programs appx winget leftover junk",
 			Icon:     uikit.IconPackage,
 			Priority: 82,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleSoftware, nil)
 				}
@@ -233,7 +245,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "software refresh rescan registry appx",
 			Icon:     uikit.IconRefresh,
 			Priority: 68,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleSoftware, nil)
 				}
@@ -249,7 +261,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "software winget match upgrade sync",
 			Icon:     uikit.IconLink,
 			Priority: 64,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleSoftware, nil)
 				}
@@ -265,9 +277,11 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "software orphan broken ghost uninstall registry",
 			Icon:     uikit.IconAlert,
 			Priority: 62,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.ws.SourceFilter = "orphan"
 				m.ws.rev.Bump()
+				m.headerRev.Bump()
+				m.listRev.Bump()
 				if m.host != nil {
 					m.host.Navigate(host.ModuleSoftware, nil)
 				}
@@ -282,7 +296,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "software export list csv json markdown backup",
 			Icon:     uikit.IconDownload,
 			Priority: 60,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleSoftware, nil)
 				}
@@ -292,35 +306,18 @@ func (m *Module) Commands() []host.CommandAction {
 	}
 }
 
-// HandleShortcut 处理全局 Ctrl+Shift+A 切入软件管理，以及模块内 Esc / Ctrl+A。
-func (m *Module) HandleShortcut(c *ui.Context) bool {
+// HandleShortcut 处理全局 Ctrl+Shift+A 切入软件管理（模块内 Ctrl+A 与 Esc 随视图挂载注册）。
+func (m *Module) HandleShortcut() bool {
+	c := ui.Current()
 	if c == nil || m.host == nil {
 		return false
 	}
-	if !c.FocusTakesText() && c.Shortcut(ui.Cmd|ui.Shift, ui.KeyA) {
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyA, uikit.Action(func() {
+		if cur := ui.Current(); cur != nil && cur.FocusTakesText() {
+			return
+		}
 		m.host.Navigate(host.ModuleSoftware, nil)
-		return true
-	}
-	if m.host.ActiveModule() != host.ModuleSoftware {
-		return false
-	}
-	if m.hasBlockingModal() || c.FocusTakesText() {
-		return false
-	}
-	if c.Shortcut(ui.Cmd, ui.KeyA) {
-		m.selectAllVisible()
-		return true
-	}
-	if c.Shortcut(0, ui.KeyEscape) {
-		if len(m.ws.CheckedIDs) > 0 {
-			m.clearSelection()
-			return true
-		}
-		if m.ws.DetailOpen {
-			m.ws.DetailOpen = false
-			return true
-		}
-	}
+	}))
 	return false
 }
 
@@ -332,6 +329,10 @@ func (m *Module) LoadDemoData() {
 // RefreshDemoLocalizedData 在语言切换后刷新演示条目动态派生状态。
 func (m *Module) RefreshDemoLocalizedData() {
 	m.ws.rev.Bump()
+	m.headerRev.Bump()
+	m.listRev.Bump()
+	m.detailRev.Bump()
+	m.modalRev.Bump()
 }
 
 // AttachTestBackend 仅用于隔离单元测试注入内存替身后端。
@@ -374,11 +375,29 @@ func (m *Module) updateUI(fn func()) {
 	if fn == nil {
 		return
 	}
+	wrapped := func() {
+		fn()
+		m.headerRev.Bump()
+		m.listRev.Bump()
+		m.detailRev.Bump()
+		m.modalRev.Bump()
+		uikit.BumpChrome()
+	}
 	if m.host != nil {
-		m.host.UpdateUI(fn)
+		m.host.UpdateUI(wrapped)
 		return
 	}
-	fn()
+	wrapped()
+}
+
+func (m *Module) bumpIconsUI() {
+	if m.host != nil {
+		m.host.UpdateUI(func() {
+			m.iconRev.Bump()
+		})
+		return
+	}
+	m.iconRev.Bump()
 }
 
 func (m *Module) toast(title, desc, kind string) {
@@ -437,12 +456,13 @@ func (m *Module) hasBlockingModal() bool {
 	return false
 }
 
-func (m *Module) modalWidth(c *ui.Context, cjkW, nonCJKDelta float32) float32 {
+func (m *Module) modalWidth(cjkW, nonCJKDelta float32) float32 {
+	c := ui.Current()
 	w := cjkW
 	if !m.isCJK() {
 		w += nonCJKDelta
 	}
-	winW, _ := c.Size()
+	winW := c.Size().Get().Width
 	if winW > 0 && winW-32 < w {
 		w = max(float32(300), winW-32)
 	}

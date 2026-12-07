@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	appcfg "agent_deck/internal/core/config"
@@ -20,6 +21,7 @@ import (
 	registry "agent_deck/internal/drivers/agents"
 	sshcore "agent_deck/internal/drivers/ssh"
 	termemu "agent_deck/internal/drivers/terminal/emu"
+	termkit "agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/formats"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
@@ -69,6 +71,7 @@ type sshTerminalTab struct {
 	Profile          *sshcore.HostProfile
 	LocalOpts        *termemu.LocalShellOptions
 	Lease            *sshcore.Lease
+	serialStream     *sshcore.SerialStream
 	session          *termemu.Session
 	widget           *terminalWidgetState
 	Connecting       bool
@@ -212,17 +215,32 @@ type sshTunnelModalState struct {
 }
 
 type sshImportModalState struct {
-	Open            bool
-	SourceTab       int // 0=粘贴多行文本, 1=选择本地文件
-	FormatHint      sshcore.ImportFormat
-	FilePath        string
-	PasteBuf        *editor.Buffer
-	PasteEditor     *editor.State
-	Passphrase      string
-	DuplicatePolicy sshcore.DuplicatePolicy // skip | overwrite | keep_both
-	Preview         *sshcore.ImportPreview
-	StatusMsg       string
-	ErrMsg          string
+	Open              bool
+	FormatHint        sshcore.ImportFormat
+	FilePath          string
+	PasteBuf          *editor.Buffer
+	PasteEditor       *editor.State
+	ShowPasteEditor   bool
+	Passphrase        string
+	DuplicatePolicy   sshcore.DuplicatePolicy // skip | overwrite | keep_both
+	EnabledProtocols  map[sshcore.HostProtocol]bool
+	ProtoCounts       map[sshcore.HostProtocol]int
+	FilterQuery       string
+	PreviewRev        uint64
+	cachedPrevPtr     *sshcore.ImportPreview
+	cachedPrevLen     int
+	cachedFilterRev   uint64
+	cachedFilterQuery string
+	cachedMatchedIdx  []int
+	Parsing           bool
+	Committing        bool
+	ParseSeq          uint64
+	CommitSeq         uint64
+	Preview           *sshcore.ImportPreview
+	EffectivePreview  *sshcore.ImportPreview
+	Result            *sshcore.ImportResult
+	StatusMsg         string
+	ErrMsg            string
 }
 
 type sshExportModalState struct {
@@ -275,6 +293,9 @@ type sshWorkspaceState struct {
 	folderExpanded       map[string]bool
 	selectedHostID       string
 	selectedHostIDs      map[string]bool
+	selectedFolderIDs    map[string]bool
+	multiSelectMode      bool
+	selectionRev         uint64
 	lastClickedHostID    string
 	treeFilter           string
 	treeQuickFilter      string // all | online | pinned | prod
@@ -305,6 +326,10 @@ type sshWorkspaceState struct {
 	broadcastAll     bool
 	broadcastMembers map[string]bool
 	broadcastDraft   string
+
+	// 批量连接限流测试与回调钩子（生产态默认走 ws.pool.Acquire）
+	batchDialFn        func(ctx context.Context, h sshcore.HostProfile) (*sshcore.Lease, error)
+	onBatchConnectDone func(summary sshcore.BatchConnectSummary)
 
 	// SFTP 随动侧栏
 	sftpHostID       string
@@ -344,6 +369,25 @@ type sshWorkspaceState struct {
 	searchQuery   string
 	searchOpts    sshTermSearchOpts
 	searchErrText string
+	searchGen     atomic.Uint64
+
+	// 高亮规则版本与签名缓存（消除逐帧签名计算）
+	hlRulesRev         uint64
+	cachedHLSigProfile string
+	cachedHLSigRev     uint64
+	cachedHLSig        string
+
+	// 会话树与快捷命令 revision 缓存
+	treeRev             uint64
+	expandedRev         uint64
+	snippetsRev         uint64
+	snippetHasParamsRev uint64
+	snippetHasParams    []bool
+	treeCache           sshTreeViewModelCache
+
+	// 嵌入式 SFTP 文件列表 revision 缓存
+	sftpEntriesRev uint64
+	sftpListCache  sshSFTPListCache
 
 	// FTS5 SSH 历史日志检索缓存（用于命令面板）
 	logSearchHits  []sshLogSearchHit
@@ -353,12 +397,19 @@ type sshWorkspaceState struct {
 	hostModal            sshHostModalState
 	folderModal          sshFolderModalState
 	tunnelModal          sshTunnelModalState
+	importParseSeq       uint64
+	importCommitSeq      uint64
+	importCommitActive   atomic.Bool
+	importCommitWG       sync.WaitGroup
+	importCommitMu       sync.Mutex
+	importCommitCancel   context.CancelFunc
 	importModal          sshImportModalState
 	exportModal          sshExportModalState
 	snippetModal         sshSnippetModalState
 	settingsModalOpen    bool
 	keyVaultModal        sshKeyVaultModalState
 	authModalMu          sync.Mutex
+	credPromptModal      sshCredPromptModalState
 	challengeModal       sshChallengeModalState
 	hostKeyModal         sshHostKeyConfirmModalState
 	dangerModal          sshDangerGuardModalState
@@ -392,6 +443,7 @@ func (a *Module) initSSHWorkspace() {
 	ws := &sshWorkspaceState{
 		folderExpanded:    map[string]bool{},
 		selectedHostIDs:   map[string]bool{},
+		selectedFolderIDs: map[string]bool{},
 		treeQuickFilter:   "all",
 		treeSortMode:      sshcore.TreeSortMode(firstNonEmpty(a.sshCfg.TreeSortMode, "manual")),
 		favoritesExpanded: true,
@@ -468,18 +520,24 @@ func (a *Module) initSSHWorkspace() {
 					a.pushToast(i18n.T("t_ssh_toast_disconnected"), errMsg, "warning")
 				}
 			}
+			ws.treeRev++
+			a.syncTickAtomics()
 		})
 	})
 	ws.pool.SetChallengeHandler(a.handlePoolAuthChallenge)
+	ws.pool.SetCredentialPromptHandler(a.handlePoolCredentialPrompt)
+	ws.pool.SetCredentialSaveHandler(a.handlePoolCredentialSaved)
 	ws.pool.SetHostKeyConfirmHandler(a.sshCfg.ConfirmUnknownHostKey, a.handlePoolHostKeyConfirm)
 	ws.xferQueue.SetChangeHook(func() {
 		snap := ws.xferQueue.Snapshot()
 		a.updateUI(func() {
 			ws.sftpTransfers = snap
+			a.bumpSFTP()
 		})
 	})
 
 	a.reloadSSHStoreLocked()
+	a.syncTickAtomics()
 	// 后台轻量探测本机 ~/.ssh/config、团队共享清单与外部编辑器（零阻塞启动）
 	go func() {
 		editors := sftpDetectAvailableExternalEditors()
@@ -500,6 +558,7 @@ func (a *Module) initSSHWorkspace() {
 			ws.extSSHHosts = extHosts
 			ws.sharedCatalog = sharedCat
 			ws.serialPorts = ports
+			ws.treeRev++
 		})
 	}()
 }
@@ -522,13 +581,14 @@ func (a *Module) reloadSSHStoreLocked() {
 	if ws == nil || ws.store == nil {
 		return
 	}
-	if folders, err := ws.store.ListFolders(); err == nil {
+	// 全量刷新采用元数据只读接口（零 DPAPI LSASS RPC），明文凭据仅在建连/编辑/导出时按需解密
+	if folders, err := ws.store.ListFoldersMeta(); err == nil {
 		ws.folders = folders
 		for _, f := range folders {
 			ws.folderExpanded[f.ID] = f.Expanded
 		}
 	}
-	if hosts, err := ws.store.ListHosts(); err == nil {
+	if hosts, err := ws.store.ListHostsMeta(); err == nil {
 		ws.hosts = hosts
 		if ws.selectedHostID == "" && len(hosts) > 0 {
 			ws.selectedHostID = hosts[0].ID
@@ -540,7 +600,7 @@ func (a *Module) reloadSSHStoreLocked() {
 	if snips, err := ws.store.ListSnippets(); err == nil {
 		ws.snippets = snips
 	}
-	if keys, err := ws.store.ListKeys(); err == nil {
+	if keys, err := ws.store.ListKeysMeta(); err == nil {
 		ws.keys = keys
 	}
 	if hist, err := ws.store.ListCommandHistory(150); err == nil {
@@ -555,6 +615,203 @@ func (a *Module) reloadSSHStoreLocked() {
 	if hlRules, err := ws.store.ListHighlightRules(); err == nil {
 		ws.hlRules = hlRules
 	}
+	ws.treeRev++
+	ws.expandedRev++
+	ws.snippetsRev++
+	ws.hlRulesRev++
+}
+
+func (a *Module) reloadSSHHostsOnly() {
+	ws := a.sshWS
+	if ws == nil || ws.store == nil {
+		return
+	}
+	if hosts, err := ws.store.ListHostsMeta(); err == nil {
+		ws.hosts = hosts
+		if ws.selectedHostID == "" && len(hosts) > 0 {
+			ws.selectedHostID = hosts[0].ID
+		}
+		ws.treeRev++
+	}
+}
+
+func (a *Module) reloadSSHFoldersOnly() {
+	ws := a.sshWS
+	if ws == nil || ws.store == nil {
+		return
+	}
+	if folders, err := ws.store.ListFoldersMeta(); err == nil {
+		ws.folders = folders
+		for _, f := range folders {
+			ws.folderExpanded[f.ID] = f.Expanded
+		}
+		ws.treeRev++
+		ws.expandedRev++
+	}
+}
+
+func (a *Module) reloadSSHHostsAndFoldersOnly() {
+	ws := a.sshWS
+	if ws == nil || ws.store == nil {
+		return
+	}
+	if folders, err := ws.store.ListFoldersMeta(); err == nil {
+		ws.folders = folders
+		for _, f := range folders {
+			ws.folderExpanded[f.ID] = f.Expanded
+		}
+	}
+	if hosts, err := ws.store.ListHostsMeta(); err == nil {
+		ws.hosts = hosts
+		if ws.selectedHostID == "" && len(hosts) > 0 {
+			ws.selectedHostID = hosts[0].ID
+		}
+	}
+	ws.treeRev++
+	ws.expandedRev++
+}
+
+func (a *Module) reloadSSHTunnelsOnly() {
+	ws := a.sshWS
+	if ws == nil || ws.store == nil {
+		return
+	}
+	if rules, err := ws.store.ListTunnels(); err == nil {
+		ws.tunnelRules = rules
+	}
+}
+
+func (a *Module) reloadSSHSnippetsOnly() {
+	ws := a.sshWS
+	if ws == nil || ws.store == nil {
+		return
+	}
+	if snips, err := ws.store.ListSnippets(); err == nil {
+		ws.snippets = snips
+		ws.snippetsRev++
+	}
+}
+
+func (a *Module) reloadSSHKeysOnly() {
+	ws := a.sshWS
+	if ws == nil || ws.store == nil {
+		return
+	}
+	if keys, err := ws.store.ListKeysMeta(); err == nil {
+		ws.keys = keys
+	}
+}
+
+func (a *Module) reloadSSHMacrosOnly() {
+	ws := a.sshWS
+	if ws == nil || ws.store == nil {
+		return
+	}
+	if macros, err := ws.store.ListMacros(); err == nil {
+		ws.macros = macros
+	}
+}
+
+func (a *Module) reloadSSHSFTPBookmarksOnly() {
+	ws := a.sshWS
+	if ws == nil || ws.store == nil {
+		return
+	}
+	if bms, err := ws.store.ListSFTPBookmarks(""); err == nil {
+		ws.sftpBookmarks = bms
+	}
+}
+
+func (a *Module) reloadSSHHighlightRulesOnly() {
+	ws := a.sshWS
+	if ws == nil || ws.store == nil {
+		return
+	}
+	if hlRules, err := ws.store.ListHighlightRules(); err == nil {
+		ws.hlRules = hlRules
+		ws.hlRulesRev++
+	}
+}
+
+// hydrateHostOnly 按需从 SQLite 解密单台主机敏感字段，绝不回写明文到 ws.hosts 列表缓存。
+func (a *Module) hydrateHostOnly(h sshcore.HostProfile) sshcore.HostProfile {
+	if h.SecretsLoaded || a.isDemo() || a.sshWS == nil || a.sshWS.store == nil || strings.TrimSpace(h.ID) == "" {
+		return h
+	}
+	if !h.HasPassword && !h.HasKeyContent && !h.HasPassphrase && !h.HasTOTPSecret && !h.HasProxyPass {
+		h.SecretsLoaded = true
+		return h
+	}
+	if full, ok, err := a.sshWS.store.GetHostWithSecrets(h.ID); err == nil && ok {
+		if h.Password == "" {
+			h.Password = full.Password
+		}
+		if h.KeyContent == "" {
+			h.KeyContent = full.KeyContent
+		}
+		if h.Passphrase == "" {
+			h.Passphrase = full.Passphrase
+		}
+		if h.TOTPSecret == "" {
+			h.TOTPSecret = full.TOTPSecret
+		}
+		if h.ProxyPass == "" && h.InheritedProxyFolderID == "" {
+			h.ProxyPass = full.ProxyPass
+		}
+		h.SecretsLoaded = true
+	}
+	return h
+}
+
+// hydrateFolderOnly 按需从 SQLite 解密单个文件夹的默认代理口令，绝不回写明文到 ws.folders。
+func (a *Module) hydrateFolderOnly(f sshcore.Folder) sshcore.Folder {
+	if f.SecretsLoaded || !f.HasDefaultProxyPass || a.isDemo() || a.sshWS == nil || a.sshWS.store == nil || strings.TrimSpace(f.ID) == "" {
+		return f
+	}
+	if full, ok, err := a.sshWS.store.GetFolderWithSecrets(f.ID); err == nil && ok {
+		f.DefaultProxyPass = full.DefaultProxyPass
+		f.SecretsLoaded = true
+	}
+	return f
+}
+
+// resolveEffectiveHostWithSecrets 解析文件夹继承，且仅对当前主机与实际提供代理口令的祖先文件夹按需解密。
+func (a *Module) resolveEffectiveHostWithSecrets(h sshcore.HostProfile, folders []sshcore.Folder) (sshcore.HostProfile, sshcore.HostInheritanceInfo) {
+	h = a.hydrateHostOnly(h)
+	if h.InheritedProxyFolderID != "" && h.ProxyPass == "" && a.sshWS != nil && a.sshWS.store != nil {
+		if folder, ok, err := a.sshWS.store.GetFolderWithSecrets(h.InheritedProxyFolderID); err == nil && ok {
+			h.ProxyPass = folder.DefaultProxyPass
+		}
+	}
+	if !h.InheritFolderDefaults || strings.TrimSpace(h.FolderID) == "" || len(folders) == 0 {
+		return h, sshcore.HostInheritanceInfo{}
+	}
+	byID := make(map[string]sshcore.Folder, len(folders))
+	for _, f := range folders {
+		byID[f.ID] = f
+	}
+	if !a.isDemo() && a.sshWS != nil && a.sshWS.store != nil && (h.ProxyType == "" || h.ProxyType == sshcore.ProxyNone) {
+		seen := make(map[string]bool, 8)
+		curID := strings.TrimSpace(h.FolderID)
+		for hops := 0; curID != "" && hops <= len(byID); hops++ {
+			if seen[curID] {
+				break
+			}
+			seen[curID] = true
+			f, ok := byID[curID]
+			if !ok {
+				break
+			}
+			if f.DefaultProxyType != "" && f.DefaultProxyType != sshcore.ProxyNone {
+				if f.HasDefaultProxyPass && !f.SecretsLoaded {
+					byID[f.ID] = a.hydrateFolderOnly(f)
+				}
+				break
+			}
+			curID = strings.TrimSpace(f.ParentID)
+		}
+	}
+	return sshcore.ResolveEffectiveHostWithMap(h, byID)
 }
 
 func (a *Module) activeSSHHostCount() int {
@@ -591,6 +848,7 @@ func (a *Module) deleteSSHHost(hostID string) {
 		}
 		ws.hosts = next
 		delete(ws.activeHostIDs, hostID)
+		ws.treeRev++
 		if ws.selectedHostID == hostID {
 			ws.selectedHostID = ""
 		}
@@ -607,7 +865,8 @@ func (a *Module) deleteSSHHost(hostID string) {
 			return
 		}
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHHostsOnly()
+	a.reloadSSHTunnelsOnly()
 	a.pushToast(i18n.T("t_ssh_toast_host_deleted"), "", "info")
 }
 
@@ -619,6 +878,8 @@ func (a *Module) deleteSSHFolder(folderID string) {
 	if a.isDemo() {
 		ws.folders, ws.hosts = sshcore.DeleteFolderMemory(ws.folders, ws.hosts, folderID)
 		delete(ws.folderExpanded, folderID)
+		ws.treeRev++
+		ws.expandedRev++
 		a.pushToast(i18n.T("t_ssh_toast_folder_deleted_demo"), "", "info")
 		return
 	}
@@ -632,7 +893,7 @@ func (a *Module) deleteSSHFolder(folderID string) {
 			return
 		}
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHHostsAndFoldersOnly()
 	a.pushToast(i18n.T("t_ssh_toast_folder_deleted"), "", "info")
 }
 
@@ -666,7 +927,7 @@ func (a *Module) deleteSSHTunnel(ruleID string) {
 			return
 		}
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHTunnelsOnly()
 	a.pushToast(i18n.T("t_ssh_toast_tunnel_deleted"), "", "info")
 }
 
@@ -683,6 +944,7 @@ func (a *Module) deleteSSHSnippet(snippetID string) {
 			}
 		}
 		ws.snippets = next
+		ws.snippetsRev++
 		return
 	}
 	if ro := a.sshStorageReadOnlyErr(); ro != "" {
@@ -692,29 +954,7 @@ func (a *Module) deleteSSHSnippet(snippetID string) {
 	if ws.store != nil {
 		_ = ws.store.DeleteSnippet(snippetID)
 	}
-	a.reloadSSHStoreLocked()
-	// 后台轻量探测本机 ~/.ssh/config、团队共享清单与外部编辑器（零阻塞启动）
-	go func() {
-		editors := sftpDetectAvailableExternalEditors()
-		var extHosts []sshcore.ExternalSSHConfigHost
-		if a.sshCfg.WatchLocalSSHConfig && ws.sshCfgWatcher != nil {
-			extHosts, _, _ = ws.sshCfgWatcher.RefreshIfChanged()
-		}
-		var sharedCat *sshcore.SharedSessionCatalog
-		if sp := strings.TrimSpace(a.sshCfg.SharedSessionsPath); sp != "" {
-			sharedCat, _ = sshcore.LoadSharedSessionsFile(sp)
-		}
-		ports := sshcore.ListSerialPorts()
-		a.updateUI(func() {
-			if a.sshWS != ws {
-				return
-			}
-			ws.availExtEditors = editors
-			ws.extSSHHosts = extHosts
-			ws.sharedCatalog = sharedCat
-			ws.serialPorts = ports
-		})
-	}()
+	a.reloadSSHSnippetsOnly()
 }
 
 func (a *Module) isTunnelRunning(ruleID string) bool {
@@ -804,8 +1044,9 @@ func (a *Module) shutdownSSHWorkspace() {
 	if ws.pool != nil {
 		ws.pool.CloseAll()
 	}
-	if ws.store != nil {
-		_ = ws.store.Close()
+	if st := ws.store; st != nil {
+		ws.store = nil
+		_ = st.Close()
 	}
 }
 
@@ -818,6 +1059,11 @@ func (a *Module) findSSHHost(hostID string) (sshcore.HostProfile, bool) {
 	for _, h := range a.sshWS.hosts {
 		if h.ID == hostID {
 			return h, true
+		}
+	}
+	if a.sshWS.pool != nil {
+		if lease, ok := a.sshWS.pool.GetActiveLease(hostID); ok && lease.Profile.ConnectionID != "" {
+			return lease.Profile, true
 		}
 	}
 	return sshcore.HostProfile{}, false
@@ -871,8 +1117,16 @@ func (a *Module) focusTerminalWidget(tab *sshTerminalTab) {
 	if tab == nil || tab.widget == nil {
 		return
 	}
+	if a.hasSSHModalOpen() {
+		tab.widget.pendingFocus = true
+		return
+	}
+	if tab.widget.handle.Valid() {
+		tab.widget.pendingFocus = false
+		tab.widget.handle.Focus()
+		return
+	}
 	tab.widget.pendingFocus = true
-	tab.widget.handle.Focus()
 }
 
 func (a *Module) focusSSHTab(tabID string) {
@@ -943,17 +1197,29 @@ func (a *Module) ConnectSSHHost(target sshcore.HostProfile, splitDir sshSplitDir
 }
 
 func (a *Module) connectSSHHostReturningTabID(target sshcore.HostProfile, splitDir sshSplitDir, startupOverride string) string {
+	return a.connectSSHHostWithPreAcquiredLease(target, splitDir, startupOverride, nil)
+}
+
+func (a *Module) connectSSHHostWithPreAcquiredLease(target sshcore.HostProfile, splitDir sshSplitDir, startupOverride string, preLease *sshcore.Lease) string {
 	ws := a.sshWS
 	if ws == nil {
 		return ""
 	}
-	// 1. 解析文件夹级配置继承（就近祖先优先，主机显式配置优先）
-	effective, _ := sshcore.ResolveEffectiveHost(target, ws.folders)
-	// 2. 主密码锁屏守卫（锁定态禁止建立新连接，唤起解锁窗）
+	// 1. 主密码锁屏守卫（锁定态禁止建立新连接与解密凭据，唤起解锁窗）
 	if a.guardSSHVaultLocked() {
+		if preLease != nil && ws.pool != nil {
+			ws.pool.Release(preLease.HostID, true)
+		}
 		return ""
 	}
 	a.touchSSHVaultActivity()
+	// 2. 按需解密目标主机并解析文件夹级配置继承（就近祖先优先，主机显式配置优先）
+	effective := target
+	if preLease != nil {
+		effective = preLease.Profile
+	} else {
+		effective, _ = a.resolveEffectiveHostWithSecrets(target, ws.folders)
+	}
 
 	proto := effective.EffectiveProtocol()
 	// 3. RDP 协议走树内托管 + 原生 mstsc 唤起（零重型图形解码包袱）
@@ -1008,7 +1274,7 @@ func (a *Module) connectSSHHostReturningTabID(target sshcore.HostProfile, splitD
 		Kind:           kindStr,
 		Protocol:       proto,
 		Title:          firstNonEmpty(effective.Name, effective.Host),
-		HostID:         effective.ID,
+		HostID:         firstNonEmpty(effective.ConnectionID, effective.ID),
 		HostName:       effective.Host,
 		Profile:        &profCopy,
 		widget:         wState,
@@ -1016,6 +1282,9 @@ func (a *Module) connectSSHHostReturningTabID(target sshcore.HostProfile, splitD
 		StatusText:     i18n.Tf("t_ssh_status_connecting", i18n.Args{"endpoint": effective.EndpointLabel()}),
 		FollowSFTP:     effective.FollowSFTP && proto == sshcore.ProtocolSSH,
 		ShowTimestamps: a.sshCfg.ShowLineTimestamps,
+	}
+	if effective.ConnectionID != "" {
+		tab.Title += " · " + i18n.T("t_ssh_connection_temporary_jump")
 	}
 	ws.tabs[tabID] = tab
 	if !ws.broadcastEnabled || ws.broadcastAll {
@@ -1033,7 +1302,8 @@ func (a *Module) connectSSHHostReturningTabID(target sshcore.HostProfile, splitD
 		tab.Connected = true
 		tab.CWD = initialDir
 		tab.StatusText = i18n.T("t_ssh_status_connected_demo")
-		ws.activeHostIDs[effective.ID] = true
+		ws.activeHostIDs[tab.HostID] = true
+		ws.treeRev++
 		a.focusTerminalWidget(tab)
 		if proto == sshcore.ProtocolSSH && ws.sftpFollow && a.sshCfg.AutoFollowSFTP {
 			a.loadSFTPDirAsync(effective.ID, initialDir)
@@ -1050,16 +1320,48 @@ func (a *Module) connectSSHHostReturningTabID(target sshcore.HostProfile, splitD
 	autoFollowSFTP := a.sshCfg.AutoFollowSFTP
 	autoSyncAgents := a.sshCfg.AutoSyncRemoteAgents
 	bottomMonitor := a.sshCfg.BottomMonitorEnabled
-	dialTimeout := profCopy.EffectiveConnectTimeout() + 5*time.Second
+	shellTimeout := profCopy.EffectiveConnectTimeout() + 5*time.Second
 	tab.ConnectSeq++
 	connSeq := tab.ConnectSeq
-	dialCtx, dialCancel := context.WithTimeout(context.Background(), dialTimeout)
+	// 使用可取消上下文（随页签关闭/主密码锁屏/应用退出立即中止），单次拨号与握手超时由 Pool 逐次把控，
+	// 避免用户在交互式密码/口令弹窗输入期间被全局超时强行中断。
+	connCtx, connCancel := context.WithCancel(context.Background())
+	dialCtx, releasePermit := ws.vaultLock.ConnectionContext(connCtx)
+	stopWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-a.stopCh:
+			connCancel()
+		case <-stopWatch:
+		}
+	}()
+	var cancelOnce sync.Once
+	dialCancel := func() {
+		cancelOnce.Do(func() {
+			close(stopWatch)
+			connCancel()
+			releasePermit()
+		})
+	}
 	tab.ConnectCancel = dialCancel
 
 	go func() {
-		defer dialCancel()
+		deliveryPending := false
+		defer func() {
+			if !deliveryPending {
+				dialCancel()
+			}
+		}()
 
-		lease, err := ws.pool.Acquire(dialCtx, profCopy)
+		var (
+			lease *sshcore.Lease
+			err   error
+		)
+		if preLease != nil {
+			lease = preLease
+		} else {
+			lease, err = ws.pool.Acquire(dialCtx, profCopy)
+		}
 		if err != nil {
 			a.updateUI(func() {
 				if tab.UserClosed || ws.tabs[tab.ID] != tab || tab.ConnectSeq != connSeq {
@@ -1068,14 +1370,31 @@ func (a *Module) connectSSHHostReturningTabID(target sshcore.HostProfile, splitD
 				tab.ConnectCancel = nil
 				tab.Connecting = false
 				tab.Connected = false
-				tab.StatusText = i18n.Tf("t_ssh_status_connect_failed", i18n.Args{"err": i18n.FormatError(err)})
-				a.pushToast(i18n.T("t_ssh_toast_connect_failed"), target.Name+" · "+i18n.FormatError(err), "error")
+				if sshcore.IsAuthCanceledError(err) {
+					tab.StatusText = i18n.T("t_ssh_status_auth_canceled")
+				} else {
+					tab.StatusText = i18n.Tf("t_ssh_status_connect_failed", i18n.Args{"err": i18n.FormatError(err)})
+					a.pushToast(i18n.T("t_ssh_toast_connect_failed"), target.Name+" · "+i18n.FormatError(err), "error")
+				}
+				if ws.focusedTabID == tab.ID {
+					a.focusTerminalWidget(tab)
+				}
+				a.bumpTerm()
 			})
 			return
 		}
 
-		if dialCtx.Err() != nil {
-			ws.pool.Release(lease.HostID, false)
+		if err := dialCtx.Err(); err != nil {
+			ws.pool.Release(lease.HostID, true)
+			a.updateUI(func() {
+				if tab.UserClosed || ws.tabs[tab.ID] != tab || tab.ConnectSeq != connSeq {
+					return
+				}
+				tab.ConnectCancel = nil
+				tab.Connecting = false
+				tab.StatusText = i18n.Tf("t_ssh_status_connect_failed", i18n.Args{"err": i18n.FormatError(err)})
+				a.bumpTerm()
+			})
 			return
 		}
 
@@ -1083,7 +1402,8 @@ func (a *Module) connectSSHHostReturningTabID(target sshcore.HostProfile, splitD
 		if tab.widget.lastCols >= 20 && tab.widget.lastRows >= 8 {
 			cols, rows = tab.widget.lastCols, tab.widget.lastRows
 		}
-		stream, err := termemu.OpenSSHStreamWithOptions(dialCtx, lease, termemu.SSHStreamOptions{
+		shellCtx, shellCancel := context.WithTimeout(dialCtx, shellTimeout)
+		stream, err := termemu.OpenSSHStreamWithOptions(shellCtx, lease, termemu.SSHStreamOptions{
 			Cols:         cols,
 			Rows:         rows,
 			TermType:     profCopy.EffectiveTermType(),
@@ -1092,8 +1412,9 @@ func (a *Module) connectSSHHostReturningTabID(target sshcore.HostProfile, splitD
 			EnableX11:    profCopy.EnableX11,
 			EnvVars:      profCopy.EnvVars,
 		})
+		shellCancel()
 		if err != nil {
-			ws.pool.Release(lease.HostID, false)
+			ws.pool.Release(lease.HostID, true)
 			a.updateUI(func() {
 				if tab.UserClosed || ws.tabs[tab.ID] != tab || tab.ConnectSeq != connSeq {
 					return
@@ -1103,11 +1424,16 @@ func (a *Module) connectSSHHostReturningTabID(target sshcore.HostProfile, splitD
 				tab.Connected = false
 				tab.StatusText = i18n.Tf("t_ssh_status_shell_failed", i18n.Args{"err": i18n.FormatError(err)})
 				a.pushToast(i18n.T("t_ssh_toast_shell_failed"), i18n.FormatError(err), "error")
+				if ws.focusedTabID == tab.ID {
+					a.focusTerminalWidget(tab)
+				}
+				a.bumpTerm()
 			})
 			return
 		}
 
 		sess := a.newBoundTermSession(tab, stream)
+		stopPendingClose := context.AfterFunc(dialCtx, func() { _ = sess.Close() })
 		if a.sshCfg.AutoRecordLog {
 			a.startTabSessionLogQuiet(tab, sess)
 		}
@@ -1115,10 +1441,19 @@ func (a *Module) connectSSHHostReturningTabID(target sshcore.HostProfile, splitD
 			_ = ws.store.TouchHostUsed(target.ID, target.OSFamily)
 		}
 
+		deliveryPending = true
 		a.updateUI(func() {
-			if tab.UserClosed || ws.tabs[tab.ID] != tab || tab.ConnectSeq != connSeq {
+			defer dialCancel()
+			stillPending := stopPendingClose()
+			if !stillPending || dialCtx.Err() != nil || tab.UserClosed || ws.tabs[tab.ID] != tab || tab.ConnectSeq != connSeq || a.isSSHVaultLocked() {
 				_ = sess.Close()
-				ws.pool.Release(lease.HostID, false)
+				ws.pool.Release(lease.HostID, true)
+				if !tab.UserClosed && ws.tabs[tab.ID] == tab && tab.ConnectSeq == connSeq {
+					tab.ConnectCancel = nil
+					tab.Connecting = false
+					tab.Connected = false
+					tab.StatusText = i18n.Tf("t_ssh_status_connect_failed", i18n.Args{"err": i18n.FormatError(context.Canceled)})
+				}
 				return
 			}
 			tab.ConnectCancel = nil
@@ -1128,7 +1463,11 @@ func (a *Module) connectSSHHostReturningTabID(target sshcore.HostProfile, splitD
 			tab.Connected = true
 			tab.ReconnectAttempt = 0
 			tab.StatusText = i18n.Tf("t_ssh_status_connected_ms", i18n.Args{"ms": lease.LatencyMs})
-			ws.activeHostIDs[target.ID] = true
+			ws.activeHostIDs[tab.HostID] = true
+			ws.treeRev++
+			a.bumpTree()
+			a.bumpTerm()
+			a.syncTickAtomics()
 			a.syncTerminalVisibility()
 			a.focusTerminalWidget(tab)
 			a.scheduleSSHConnectedServices(tab, lease, connSeq, autoFollowSFTP, autoSyncAgents, bottomMonitor)
@@ -1167,7 +1506,7 @@ func (a *Module) scheduleSSHConnectedServices(tab *sshTerminalTab, lease *sshcor
 		})
 	}
 	after(600*time.Millisecond, func() {
-		if tab.Profile != nil {
+		if tab.Profile != nil && tab.Profile.ConnectionID == "" {
 			a.autoStartHostTunnels(*tab.Profile)
 			if ws.tunnels != nil && !a.isDemo() {
 				prof := *tab.Profile
@@ -1188,50 +1527,75 @@ func (a *Module) scheduleSSHConnectedServices(tab *sshTerminalTab, lease *sshcor
 	}
 }
 
-// QuickConnectSSH 解析 user@host:port 或 host 快速发起临时/持久化 SSH 连接
+// QuickConnectSSH 解析 user@host[:port]、ssh://、rdp://、telnet:// 以及 "ssh -p -l -i -J ..." 命令行快速发起连接
 func (a *Module) QuickConnectSSH(raw string) {
 	if a.guardSSHVaultLocked() {
 		return
 	}
 	a.touchSSHVaultActivity()
-	s := strings.TrimSpace(raw)
-	if s == "" {
+	parsed, err := termkit.ParseQuickConnect(raw)
+	if err != nil {
 		return
 	}
-	s = strings.TrimPrefix(s, "ssh://")
-	s = strings.TrimPrefix(s, "ssh ")
-	user := "root"
-	if at := strings.Index(s, "@"); at > 0 {
-		user = strings.TrimSpace(s[:at])
-		s = strings.TrimSpace(s[at+1:])
+	if parsed.StrippedPassword {
+		a.pushToast(i18n.T("t_ssh_quick_connect_label"), i18n.T("t_ssh_quick_connect_pass_stripped"), "warning")
 	}
-	host := s
-	port := 22
-	if colon := strings.LastIndex(s, ":"); colon > 0 {
-		if p, err := strconv.Atoi(strings.TrimSpace(s[colon+1:])); err == nil && p > 0 && p <= 65535 {
-			port = p
-			host = strings.TrimSpace(s[:colon])
+	user := parsed.User
+	if user == "" && parsed.Protocol == "ssh" {
+		user = "root"
+	}
+	proto := sshcore.ProtocolSSH
+	switch parsed.Protocol {
+	case "rdp":
+		proto = sshcore.ProtocolRDP
+	case "telnet":
+		proto = sshcore.ProtocolTelnet
+	}
+	jumpID := ""
+	proxyType := sshcore.ProxyNone
+	proxyCmd := ""
+	if proto == sshcore.ProtocolSSH && strings.TrimSpace(parsed.JumpHost) != "" {
+		jumpID, proxyType, proxyCmd = sshcore.ResolveProxyJump(parsed.JumpHost, a.sshWS.hosts)
+		if jumpID == "" && proxyCmd == "" {
+			a.pushToast(i18n.T("t_ssh_quick_connect_label"), i18n.T("t_ssh_quick_connect_jump_invalid"), "warning")
+			return
 		}
 	}
-	if host == "" {
-		return
-	}
-	// 若主机库中已有匹配记录直接连接，否则打开预填的新增连接弹窗（或直接用 agent 连接）
+	// 若主机库中已有匹配记录直接连接（显式指定 -J 跳板机时覆盖本次连接的跳板配置，不静默丢弃），否则打开预填的新增连接弹窗
 	for _, h := range a.sshWS.hosts {
-		if strings.EqualFold(h.Host, host) && h.EffectivePort() == port && (user == "" || strings.EqualFold(h.User, user)) {
+		if h.EffectiveProtocol() == proto && strings.EqualFold(h.Host, parsed.Host) && h.EffectivePort() == parsed.Port &&
+			(user == "" || proto != sshcore.ProtocolSSH || strings.EqualFold(h.User, user)) {
+			if jumpID != "" || proxyCmd != "" {
+				h, _ = a.resolveEffectiveHostWithSecrets(h, a.sshWS.folders)
+				h.ConnectionID = "ssh_temporary_" + uuid.NewString()
+				h.InheritFolderDefaults = false
+				h.InheritedProxyFolderID = ""
+				h.JumpHostID = jumpID
+				h.ProxyType = proxyType
+				h.ProxyCommand = proxyCmd
+			}
 			a.ConnectSSHHost(h, "", "")
 			return
 		}
 	}
+	authType := sshcore.AuthPassword
+	if parsed.IdentityFile != "" {
+		authType = sshcore.AuthKey
+	}
 	a.sshWS.hostModal = sshHostModalState{
-		Open:       true,
-		Name:       host,
-		Host:       host,
-		PortText:   strconv.Itoa(port),
-		User:       user,
-		AuthType:   sshcore.AuthPassword,
-		ProxyType:  sshcore.ProxyNone,
-		FollowSFTP: true,
+		Open:         true,
+		Protocol:     proto,
+		Name:         parsed.Host,
+		Host:         parsed.Host,
+		PortText:     strconv.Itoa(parsed.Port),
+		User:         user,
+		AuthType:     authType,
+		KeyPath:      parsed.IdentityFile,
+		JumpHostID:   jumpID,
+		ProxyType:    proxyType,
+		ProxyCommand: proxyCmd,
+		ShowAdvanced: jumpID != "" || proxyCmd != "",
+		FollowSFTP:   proto == sshcore.ProtocolSSH,
 	}
 }
 
@@ -1353,18 +1717,27 @@ func (a *Module) newBoundTermSession(tab *sshTerminalTab, stream termemu.Stream)
 	var sess *termemu.Session
 	sess = termemu.NewSession(tab.ID, stream, 100, 30, termemu.SessionHooks{
 		OnDirty: func() {
-			a.updateUI(func() {})
+			a.updateUI(func() {
+				uikit.MarkScopedUpdate()
+				if tab.widget != nil && tab.widget.handle.Valid() {
+					tab.widget.handle.Repaint()
+				}
+			})
 		},
 		OnTitle: func(title string) {
 			a.updateUI(func() {
 				if title != "" && tab.Kind != "ssh" {
 					tab.Title = uikit.TruncateText(title, 26)
+					a.bumpTerm()
+				} else {
+					uikit.MarkScopedUpdate()
 				}
 			})
 		},
 		OnCWD: func(cwd string) {
 			a.updateUI(func() {
 				tab.CWD = cwd
+				a.bumpTerm()
 				if tab.Kind == "ssh" && a.sshWS.sftpFollow && a.sshCfg.AutoFollowSFTP && a.sshWS.focusedTabID == tab.ID && cwd != "" {
 					a.loadSFTPDirAsync(tab.HostID, cwd)
 				}
@@ -1385,6 +1758,7 @@ func (a *Module) newBoundTermSession(tab *sshTerminalTab, stream termemu.Stream)
 				if tab.Kind == "ssh" && !tab.UserClosed && !a.isDemo() && a.sshCfg.AutoReconnect && termemu.IsUnexpectedDisconnect(err) {
 					a.scheduleSSHAutoReconnect(tab)
 				}
+				a.bumpTermAndChrome()
 			})
 		},
 	})
@@ -1405,6 +1779,7 @@ func (a *Module) attachTabToWorkspace(tab *sshTerminalTab, splitDir sshSplitDir)
 			}
 			if splitPaneNode(active.Root, target, splitDir, tab.ID) {
 				ws.focusedTabID = tab.ID
+				a.focusTerminalWidget(tab)
 				return
 			}
 		}
@@ -1420,6 +1795,7 @@ func (a *Module) attachTabToWorkspace(tab *sshTerminalTab, splitDir sshSplitDir)
 	ws.workspaces = append(ws.workspaces, w)
 	ws.activeWSID = w.ID
 	ws.focusedTabID = tab.ID
+	a.focusTerminalWidget(tab)
 }
 
 func splitPaneNode(node *sshPaneNode, targetTabID string, dir sshSplitDir, newTabID string) bool {
@@ -1657,7 +2033,7 @@ func (a *Module) reconnectTab(tab *sshTerminalTab, fromAuto bool) {
 				rawHost = latest
 			}
 		}
-		host, _ := sshcore.ResolveEffectiveHost(rawHost, a.sshWS.folders)
+		host, _ := a.resolveEffectiveHostWithSecrets(rawHost, a.sshWS.folders)
 		if host.KeepAliveSec == 0 {
 			if a.sshCfg.KeepAliveSec == 0 {
 				host.KeepAliveSec = -1
@@ -1686,11 +2062,41 @@ func (a *Module) reconnectTab(tab *sshTerminalTab, fromAuto bool) {
 			a.focusTerminalWidget(tab)
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), host.EffectiveConnectTimeout()+5*time.Second)
-		tab.ConnectCancel = cancel
+		var (
+			dialCtx    context.Context
+			dialCancel func()
+		)
+		shellTimeout := host.EffectiveConnectTimeout() + 5*time.Second
+		if fromAuto {
+			autoCtx, autoCancel := context.WithTimeout(sshcore.WithInteractiveAuth(context.Background(), false), shellTimeout)
+			var releasePermit func()
+			dialCtx, releasePermit = a.sshWS.vaultLock.ConnectionContext(autoCtx)
+			dialCancel = func() { autoCancel(); releasePermit() }
+		} else {
+			connCtx, connCancel := context.WithCancel(context.Background())
+			var releasePermit func()
+			dialCtx, releasePermit = a.sshWS.vaultLock.ConnectionContext(connCtx)
+			stopWatch := make(chan struct{})
+			go func() {
+				select {
+				case <-a.stopCh:
+					connCancel()
+				case <-stopWatch:
+				}
+			}()
+			var cancelOnce sync.Once
+			dialCancel = func() {
+				cancelOnce.Do(func() {
+					close(stopWatch)
+					connCancel()
+					releasePermit()
+				})
+			}
+		}
+		tab.ConnectCancel = dialCancel
 		go func() {
-			defer cancel()
-			lease, err := a.sshWS.pool.Acquire(ctx, host)
+			defer dialCancel()
+			lease, err := a.sshWS.pool.Acquire(dialCtx, host)
 			if err != nil {
 				a.updateUI(func() {
 					if tab.UserClosed || a.sshWS.tabs[tab.ID] != tab || tab.ConnectSeq != connSeq {
@@ -1698,18 +2104,27 @@ func (a *Module) reconnectTab(tab *sshTerminalTab, fromAuto bool) {
 					}
 					tab.ConnectCancel = nil
 					tab.Connecting = false
-					tab.StatusText = i18n.Tf("t_ssh_status_reconnect_failed", i18n.Args{"err": i18n.FormatError(err)})
-					if fromAuto && a.sshCfg.AutoReconnect {
+					if sshcore.IsAuthCanceledError(err) {
+						tab.StatusText = i18n.T("t_ssh_status_auth_canceled")
+					} else {
+						tab.StatusText = i18n.Tf("t_ssh_status_reconnect_failed", i18n.Args{"err": i18n.FormatError(err)})
+					}
+					if a.sshWS.focusedTabID == tab.ID {
+						a.focusTerminalWidget(tab)
+					}
+					a.bumpTerm()
+					if fromAuto && a.sshCfg.AutoReconnect && !sshcore.IsAuthCanceledError(err) {
 						a.scheduleSSHAutoReconnect(tab)
 					}
 				})
 				return
 			}
-			if ctx.Err() != nil {
+			if dialCtx.Err() != nil {
 				a.sshWS.pool.Release(lease.HostID, false)
 				return
 			}
-			stream, err := termemu.OpenSSHStreamWithOptions(ctx, lease, termemu.SSHStreamOptions{
+			shellCtx, shellCancel := context.WithTimeout(dialCtx, shellTimeout)
+			stream, err := termemu.OpenSSHStreamWithOptions(shellCtx, lease, termemu.SSHStreamOptions{
 				Cols:         max(80, tab.widget.lastCols),
 				Rows:         max(24, tab.widget.lastRows),
 				TermType:     host.EffectiveTermType(),
@@ -1718,6 +2133,7 @@ func (a *Module) reconnectTab(tab *sshTerminalTab, fromAuto bool) {
 				EnableX11:    host.EnableX11,
 				EnvVars:      host.EnvVars,
 			})
+			shellCancel()
 			if err != nil {
 				a.sshWS.pool.Release(lease.HostID, false)
 				a.updateUI(func() {
@@ -1727,6 +2143,7 @@ func (a *Module) reconnectTab(tab *sshTerminalTab, fromAuto bool) {
 					tab.ConnectCancel = nil
 					tab.Connecting = false
 					tab.StatusText = i18n.Tf("t_ssh_status_reconnect_shell_failed", i18n.Args{"err": i18n.FormatError(err)})
+					a.bumpTerm()
 					if fromAuto && a.sshCfg.AutoReconnect {
 						a.scheduleSSHAutoReconnect(tab)
 					}
@@ -1750,11 +2167,12 @@ func (a *Module) reconnectTab(tab *sshTerminalTab, fromAuto bool) {
 				tab.Connected = true
 				tab.ReconnectAttempt = 0
 				tab.StatusText = i18n.T("t_ssh_status_reconnected")
+				a.bumpTerm()
 				a.syncTerminalVisibility()
 				a.focusTerminalWidget(tab)
-				if a.sshWS.tunnels != nil && !a.isDemo() {
+				if host.ConnectionID == "" && a.sshWS.tunnels != nil && !a.isDemo() {
 					go func() {
-						rctx, rcancel := context.WithTimeout(context.Background(), 15*time.Second)
+						rctx, rcancel := context.WithTimeout(sshcore.WithInteractiveAuth(context.Background(), false), 15*time.Second)
 						defer rcancel()
 						_ = a.sshWS.tunnels.ResumeHostTunnels(rctx, host.ID, host)
 					}()
@@ -1770,7 +2188,7 @@ func (a *Module) reconnectTab(tab *sshTerminalTab, fromAuto bool) {
 				rawHost = latest
 			}
 		}
-		eff, _ := sshcore.ResolveEffectiveHost(rawHost, a.sshWS.folders)
+		eff, _ := a.resolveEffectiveHostWithSecrets(rawHost, a.sshWS.folders)
 		profCopy := eff
 		tab.Profile = &profCopy
 		tab.Connecting = true
@@ -1903,6 +2321,7 @@ func (a *Module) loadSFTPDirAsync(hostID, dir string) {
 	ws.sftpErr = ""
 	if a.isSSHVaultLocked() {
 		ws.sftpEntries = nil
+		ws.sftpEntriesRev++
 		ws.sftpLoading = false
 		ws.sftpErr = i18n.T("t_ssh_vault_locked_desc")
 		return
@@ -1918,12 +2337,14 @@ func (a *Module) loadSFTPDirAsync(hostID, dir string) {
 		} else {
 			ws.sftpEntries = ws.demoSFTPDirs["/home/deploy"]
 		}
+		ws.sftpEntriesRev++
 		return
 	}
 
 	lease, ok := ws.pool.GetActiveLease(hostID)
 	if !ok {
 		ws.sftpEntries = nil
+		ws.sftpEntriesRev++
 		ws.sftpErr = i18n.T("t_ssh_sftp_err_not_connected")
 		return
 	}
@@ -1945,6 +2366,7 @@ func (a *Module) loadSFTPDirAsync(hostID, dir string) {
 			ws.sftpPath = resolved
 			ws.sftpPathInput = resolved
 			ws.sftpEntries = entries
+			ws.sftpEntriesRev++
 			ws.sftpErr = ""
 		})
 	}()
@@ -2077,6 +2499,7 @@ func (a *Module) createSFTPDirAsync(name string) {
 	target := path.Join(firstNonEmpty(ws.sftpPath, "/"), name)
 	if a.isDemo() {
 		ws.sftpEntries = append([]sftpEntry{{Name: name, Path: target, IsDir: true, ModTime: time.Now()}}, ws.sftpEntries...)
+		ws.sftpEntriesRev++
 		ws.sftpNewDirName = ""
 		a.pushToast(i18n.T("t_ssh_toast_mkdir_demo"), target, "success")
 		return
@@ -2118,6 +2541,7 @@ func (a *Module) deleteSFTPEntryAsync(entry sftpEntry) {
 			}
 		}
 		ws.sftpEntries = kept
+		ws.sftpEntriesRev++
 		a.pushToast(i18n.T("t_ssh_toast_sftp_deleted_demo"), entry.Name, "info")
 		return
 	}
@@ -2147,7 +2571,7 @@ func (a *Module) autoStartHostTunnels(host sshcore.HostProfile) {
 	if ws == nil || ws.tunnels == nil || a.isSSHVaultLocked() {
 		return
 	}
-	effective, _ := sshcore.ResolveEffectiveHost(host, ws.folders)
+	effective, _ := a.resolveEffectiveHostWithSecrets(host, ws.folders)
 	var rules []sshcore.TunnelRule
 	for _, r := range ws.tunnelRules {
 		if r.HostID == effective.ID && r.AutoStart && !ws.tunnels.IsRunning(r.ID) {
@@ -2199,7 +2623,7 @@ func (a *Module) toggleTunnelAsync(rule sshcore.TunnelRule) {
 		a.pushToast(i18n.T("t_ssh_toast_tunnel_host_not_found"), "", "error")
 		return
 	}
-	effective, _ := sshcore.ResolveEffectiveHost(host, ws.folders)
+	effective, _ := a.resolveEffectiveHostWithSecrets(host, ws.folders)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -2317,6 +2741,7 @@ func (a *Module) refreshRemoteStatsAsync(hostID string, alsoSyncAgents bool) {
 					ws.statsByHost[hostID] = stats
 					a.recordSSHStatsSampleLocked(hostID, stats)
 				}
+				a.bumpTerm()
 			})
 			if alsoSyncAgents {
 				var stPtr *sshcore.RemoteStats
@@ -2461,6 +2886,7 @@ func (a *Module) openEditHostModal(h sshcore.HostProfile) {
 	}
 	a.touchSSHVaultActivity()
 	a.cancelHostModalTest()
+	h = a.hydrateHostOnly(h)
 	pPort := ""
 	if h.ProxyPort > 0 {
 		pPort = strconv.Itoa(h.ProxyPort)
@@ -2583,10 +3009,11 @@ func (a *Module) openNewFolderModal(parentID string) {
 }
 
 func (a *Module) openEditFolderModal(f sshcore.Folder) {
-	if f.DefaultProxyPass != "" && a.guardSSHVaultLocked() {
+	if (f.DefaultProxyPass != "" || f.HasDefaultProxyPass) && a.guardSSHVaultLocked() {
 		return
 	}
 	a.touchSSHVaultActivity()
+	f = a.hydrateFolderOnly(f)
 	pPort := ""
 	if f.DefaultProxyPort > 0 {
 		pPort = strconv.Itoa(f.DefaultProxyPort)
@@ -2719,6 +3146,12 @@ func (a *Module) buildHostProfileFromModal(m *sshHostModalState) sshcore.HostPro
 		KeyContent:            m.OrigKeyContent,
 		Passphrase:            passphrase,
 		TOTPSecret:            sshcore.NormalizeTOTPSecret(m.TOTPSecret),
+		HasPassword:           m.Password != "",
+		HasKeyContent:         m.OrigKeyContent != "",
+		HasPassphrase:         passphrase != "",
+		HasTOTPSecret:         strings.TrimSpace(m.TOTPSecret) != "",
+		HasProxyPass:          m.ProxyPass != "",
+		SecretsLoaded:         true,
 		EnvTier:               strings.TrimSpace(m.EnvTier),
 		Tags:                  parseSSHTagsText(m.TagsText),
 		TmuxSession:           strings.TrimSpace(m.TmuxSession),
@@ -2811,7 +3244,7 @@ func (a *Module) testHostModalConnectionAsync() {
 		}
 		return
 	}
-	effective, _ := sshcore.ResolveEffectiveHost(prof, a.sshWS.folders)
+	effective, _ := a.resolveEffectiveHostWithSecrets(prof, a.sshWS.folders)
 	m.ErrMsg = ""
 
 	if a.isDemo() {
@@ -2874,7 +3307,7 @@ func (a *Module) testSavedHostAsync(host sshcore.HostProfile) {
 		return
 	}
 	a.touchSSHVaultActivity()
-	effective, _ := sshcore.ResolveEffectiveHost(host, ws.folders)
+	effective, _ := a.resolveEffectiveHostWithSecrets(host, ws.folders)
 	if a.isDemo() {
 		res := a.buildDemoConnTestResult(effective)
 		res.HostID = host.ID
@@ -2923,10 +3356,14 @@ func (a *Module) testAllHostsAsync() {
 	a.touchSSHVaultActivity()
 	hostsCopy := append([]sshcore.HostProfile(nil), ws.hosts...)
 	foldersSnap := append([]sshcore.Folder(nil), ws.folders...)
+	folderByID := make(map[string]sshcore.Folder, len(foldersSnap))
+	for _, f := range foldersSnap {
+		folderByID[f.ID] = f
+	}
 	if a.isDemo() {
 		okCnt := 0
 		for _, h := range hostsCopy {
-			eff, _ := sshcore.ResolveEffectiveHost(h, foldersSnap)
+			eff, _ := sshcore.ResolveEffectiveHostWithMap(h, folderByID)
 			res := a.buildDemoConnTestResult(eff)
 			res.HostID = h.ID
 			ws.testResults[h.ID] = res
@@ -2954,7 +3391,7 @@ func (a *Module) testAllHostsAsync() {
 				defer func() { <-sem }()
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				eff, _ := sshcore.ResolveEffectiveHost(hc, foldersSnap)
+				eff, _ := sshcore.ResolveEffectiveHostWithMap(hc, folderByID)
 				res := pool.TestConnection(ctx, eff, false)
 				res.HostID = hc.ID
 				doneCh <- res
@@ -3056,6 +3493,7 @@ func (a *Module) commitHostModal() {
 				}
 			}
 		}
+		a.sshWS.treeRev++
 		m.Open = false
 		a.pushToast(i18n.T("t_ssh_toast_host_saved_demo"), prof.Name, "success")
 		return
@@ -3070,7 +3508,7 @@ func (a *Module) commitHostModal() {
 		m.ErrMsg = i18n.FormatError(serr)
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHHostsOnly()
 	a.sshWS.selectedHostID = saved.ID
 	m.Open = false
 	a.pushToast(i18n.T("t_ssh_toast_host_saved"), saved.Name+" (Windows DPAPI)", "success")
@@ -3122,6 +3560,8 @@ func (a *Module) commitFolderModal() {
 				}
 			}
 		}
+		a.sshWS.treeRev++
+		a.sshWS.expandedRev++
 		m.Open = false
 		a.pushToast(i18n.T("t_ssh_toast_folder_created_demo"), name, "success")
 		return
@@ -3135,9 +3575,10 @@ func (a *Module) commitFolderModal() {
 		m.ErrMsg = i18n.FormatError(err)
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHFoldersOnly()
 	if m.EditID == "" {
 		a.sshWS.folderExpanded[saved.ID] = true
+		a.sshWS.expandedRev++
 	}
 	m.Open = false
 	a.pushToast(i18n.T("t_ssh_toast_folder_saved"), saved.Name, "success")
@@ -3176,7 +3617,7 @@ func (a *Module) commitTunnelModal() {
 		m.ErrMsg = i18n.FormatError(err)
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHTunnelsOnly()
 	m.Open = false
 	a.pushToast(i18n.T("t_ssh_toast_tunnel_saved"), saved.Name, "success")
 }
@@ -3196,6 +3637,7 @@ func (a *Module) commitSnippetModal() {
 	if a.isDemo() {
 		sn.ID = "demo-snip-" + uuid.NewString()[:6]
 		a.sshWS.snippets = append(a.sshWS.snippets, sn)
+		a.sshWS.snippetsRev++
 		m.Open = false
 		return
 	}
@@ -3207,12 +3649,16 @@ func (a *Module) commitSnippetModal() {
 		m.ErrMsg = i18n.FormatError(err)
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHSnippetsOnly()
 	m.Open = false
 	a.pushToast(i18n.T("t_ssh_toast_snippet_saved"), sn.Name, "success")
 }
 
 func (a *Module) runTerminalSearch() {
+	a.runTerminalSearchDebounced(0)
+}
+
+func (a *Module) runTerminalSearchDebounced(debounce time.Duration) {
 	tab := a.focusedTerminalTab()
 	if tab == nil || tab.session == nil || tab.widget == nil {
 		return
@@ -3220,24 +3666,67 @@ func (a *Module) runTerminalSearch() {
 	a.touchSSHVaultActivity()
 	ws := a.sshWS
 	ws.searchErrText = ""
-	matches, err := tab.session.SearchWithOptions(termemu.SearchOptions{
-		Query:         ws.searchQuery,
+
+	gen := ws.searchGen.Add(1)
+	query := ws.searchQuery
+	if strings.TrimSpace(query) == "" {
+		tab.widget.searchMatches = nil
+		tab.widget.searchCurrent = 0
+		tab.widget.searchGen++
+		return
+	}
+	opts := termemu.SearchOptions{
+		Query:         query,
 		Regex:         ws.searchOpts.Regex,
 		CaseSensitive: ws.searchOpts.CaseSensitive,
 		WholeWord:     ws.searchOpts.WholeWord,
-	})
-	if err != nil {
-		ws.searchErrText = i18n.FormatError(err)
-		tab.widget.searchMatches = nil
-		tab.widget.searchCurrent = 0
-		return
 	}
-	tab.widget.searchMatches = matches
-	tab.widget.searchCurrent = 0
-	if len(matches) > 0 {
-		tab.session.ScrollToAbsLine(matches[len(matches)-1].AbsLine)
-		tab.widget.searchCurrent = len(matches) - 1
-	}
+	sess := tab.session
+	tabID := tab.ID
+	stopCh := a.stopCh
+
+	go func() {
+		if debounce > 0 {
+			timer := time.NewTimer(debounce)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-stopCh:
+				return
+			}
+			if ws.searchGen.Load() != gen {
+				return
+			}
+		}
+		matches, err := sess.SearchWithOptions(opts)
+		if ws.searchGen.Load() != gen {
+			return
+		}
+		a.updateUI(func() {
+			if a.sshWS != ws || ws.searchGen.Load() != gen {
+				return
+			}
+			curTab := ws.tabs[tabID]
+			if curTab == nil || curTab.session != sess || curTab.widget == nil {
+				return
+			}
+			if err != nil {
+				ws.searchErrText = i18n.FormatError(err)
+				curTab.widget.searchMatches = nil
+				curTab.widget.searchCurrent = 0
+				curTab.widget.searchGen++
+				return
+			}
+			ws.searchErrText = ""
+			curTab.widget.searchMatches = matches
+			curTab.widget.searchCurrent = 0
+			curTab.widget.searchGen++
+			if len(matches) > 0 {
+				sess.ScrollToAbsLine(matches[len(matches)-1].AbsLine)
+				curTab.widget.searchCurrent = len(matches) - 1
+			}
+		})
+	}()
 }
 
 func (a *Module) stepTerminalSearch(delta int) {
@@ -3365,6 +3854,11 @@ func (a *Module) loadDemoSSHWorkspace() {
 	ws.sftpPath = "/home/deploy"
 	ws.sftpPathInput = "/home/deploy"
 	ws.sftpEntries = ws.demoSFTPDirs["/home/deploy"]
+	ws.sftpEntriesRev++
+	ws.treeRev++
+	ws.expandedRev++
+	ws.snippetsRev++
+	ws.hlRulesRev++
 
 	// 预打开一个左右分屏演示工作区（左侧 prod-gpu-01 SSH + 右侧 prod-gpu-02 SSH，方便直观预览类 MobaXterm 分屏体验）
 	t1 := &sshTerminalTab{

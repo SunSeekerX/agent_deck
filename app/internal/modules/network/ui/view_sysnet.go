@@ -9,291 +9,642 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/drivers/sysnet"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/uistore"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 )
 
+func selectionFingerprint(sel *uistore.SelectionSet, visible []string) uint64 {
+	if sel == nil || sel.Count() == 0 {
+		return 0
+	}
+	h := uint64(sel.Count())*0x9e3779b97f4a7c15 ^ 0xcbf29ce484222325
+	for i, id := range visible {
+		if sel.Has(id) {
+			var x uint64 = 14695981039346656037
+			for j := 0; j < len(id); j++ {
+				x ^= uint64(id[j])
+				x *= 1099511628211
+			}
+			h ^= x + uint64(i+1)*0x517cc1b727220a95
+		}
+	}
+	return h
+}
+
+func devProcsFingerprint(list []sysnet.DevProcessStat) uint64 {
+	if len(list) == 0 {
+		return 0
+	}
+	limit := len(list)
+	if limit > 8 {
+		limit = 8
+	}
+	var h uint64 = uint64(limit)*0x9e3779b97f4a7c15 ^ 0xcbf29ce484222325
+	for i := 0; i < limit; i++ {
+		dp := list[i]
+		for j := 0; j < len(dp.Category); j++ {
+			h ^= uint64(dp.Category[j])
+			h *= 1099511628211
+		}
+		h ^= uint64(dp.Count)*0x517cc1b727220a95 ^ uint64(int(dp.MemoryMB/8))*0x94d049bb133111eb
+	}
+	return h
+}
+
+type sysNetPortsToolbarKey struct {
+	portsVer    uint64
+	portFilter  string
+	includeWSL  bool
+	scanning    bool
+	scannedAtNs int64
+	selHash     uint64
+	portSearch  string
+	query       string
+	locale      string
+}
+
+type sysNetPortsListKey struct {
+	portsVer     uint64
+	scanning     bool
+	portsLen     int
+	portFilter   string
+	portSearch   string
+	query        string
+	selHash      uint64
+	killBusyPID  int
+	batchKilling bool
+	locale       string
+}
+
+type sysNetPortsSelBarKey struct {
+	portsVer     uint64
+	selCount     int
+	selHash      uint64
+	batchKilling bool
+	portFilter   string
+	portSearch   string
+	query        string
+	locale       string
+}
+
+type sysNetHostsHeaderKey struct {
+	hostsVer      uint64
+	loading       bool
+	applying      bool
+	addingNew     bool
+	dirty         bool
+	conflictsLen  int
+	lastAppliedNs int64
+	hostsErr      string
+	hostsPath     string
+	locale        string
+}
+
+type sysNetHostsListKey struct {
+	hostsVer    uint64
+	selectedID  string
+	profilesLen int
+	baseLen     int
+	locale      string
+}
+
+type sysNetHostsRightHeaderKey struct {
+	hostsVer   uint64
+	selectedID string
+	dirty      bool
+	saving     bool
+	locale     string
+}
+
+type sysNetHostsParsedKey struct {
+	hostsVer     uint64
+	selectedID   string
+	conflictsLen int
+	locale       string
+}
+
+type sysNetProxyHeaderKey struct {
+	proxyVer  uint64
+	loaded    bool
+	loading   bool
+	saving    bool
+	supported bool
+	enabled   bool
+	server    string
+	locale    string
+}
+
+type sysNetAdaptersKey struct {
+	adaptersVer uint64
+	loading     bool
+	toggleBusy  bool
+	filter      string
+	selHash     uint64
+	locale      string
+}
+
 // --- Tab 2: 本机端口与开发进程管理器 ---
 
-func (m *Module) renderSysNetPortsTab(c *ui.Context, p uikit.Palette) {
+func (m *Module) renderSysNetPortsTab(p uikit.Palette) {
 	m.ensureSysNetPortsLoaded(false)
 	st := m.ensureSysNetUI()
 
-	// 聚合筛选计数
-	var cntAll, cntWin, cntWSL, cntPub int
-	for _, item := range st.Ports {
-		cntAll++
-		if item.Env == "wsl" {
-			cntWSL++
-		} else {
-			cntWin++
-		}
-		if item.ExposedPublic {
-			cntPub++
-		}
-	}
-
-	rawQ := strings.TrimSpace(st.PortSearch)
-	if rawQ == "" && m.host != nil && m.host.ActiveModule() == host.ModuleNetwork {
-		rawQ = strings.TrimSpace(m.host.Query())
-	}
-	q := strings.ToLower(rawQ)
-
-	filtered := make([]sysnet.ListeningPort, 0, len(st.Ports))
-	for _, item := range st.Ports {
-		switch st.PortFilter {
-		case "windows":
+	computePortsView := func() (cntAll, cntWin, cntWSL, cntPub int, filtered []sysnet.ListeningPort, selectablePortKeys []string) {
+		for _, item := range st.Ports {
+			cntAll++
 			if item.Env == "wsl" {
-				continue
+				cntWSL++
+			} else {
+				cntWin++
 			}
-		case "wsl":
-			if item.Env != "wsl" {
-				continue
-			}
-		case "public":
-			if !item.ExposedPublic {
-				continue
+			if item.ExposedPublic {
+				cntPub++
 			}
 		}
-		if q != "" {
-			hay := strings.ToLower(fmt.Sprintf("%d :%d %s %s %s %d %s %s %s",
-				item.Port, item.Port, item.Protocol, item.Address, item.ProcessName,
-				item.PID, item.ExePath, item.Env, item.Distro))
-			if !strings.Contains(hay, q) {
-				continue
+
+		rawQ := strings.TrimSpace(st.PortSearch)
+		if rawQ == "" && m.host != nil && m.host.ActiveModule() == host.ModuleNetwork {
+			rawQ = strings.TrimSpace(m.host.Query())
+		}
+		q := strings.ToLower(rawQ)
+
+		filtered = make([]sysnet.ListeningPort, 0, len(st.Ports))
+		selectablePortKeys = make([]string, 0, len(st.Ports))
+		for _, item := range st.Ports {
+			switch st.PortFilter {
+			case "windows":
+				if item.Env == "wsl" {
+					continue
+				}
+			case "wsl":
+				if item.Env != "wsl" {
+					continue
+				}
+			case "public":
+				if !item.ExposedPublic {
+					continue
+				}
+			}
+			if q != "" {
+				hay := strings.ToLower(fmt.Sprintf("%d :%d %s %s %s %d %s %s %s",
+					item.Port, item.Port, item.Protocol, item.Address, item.ProcessName,
+					item.PID, item.ExePath, item.Env, item.Distro))
+				if !strings.Contains(hay, q) {
+					continue
+				}
+			}
+			filtered = append(filtered, item)
+			if !item.Protected {
+				selectablePortKeys = append(selectablePortKeys, portSelectionKey(item))
 			}
 		}
-		filtered = append(filtered, item)
+		return cntAll, cntWin, cntWSL, cntPub, filtered, selectablePortKeys
 	}
 
-	ui.Column(c).Grow(1).MinHeight(0).Gap(9).Children(func() {
-		// 1. 本机性能与高占用开发进程概览条
-		m.renderSysNetPerfStrip(c, p, st)
+	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Gap(9)).Children(func() {
+		// 1. 本机性能与高占用开发进程概览条（零重建：CPU/内存/GPU 读数与进度条均纯函数绑定）
+		m.renderSysNetPerfStrip(p, st)
 
-		// 2. 搜索、筛选与操作控制条
-		ui.Column(c).Selectable().FillWidth().Padding(9, 13).Gap(8).Radius(11).
-			Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Shrink(0).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
+		// 2. 搜索、筛选与操作控制条（搜索输入框保持独立挂载，实时过滤不丢焦点）
+		ui.Column().Selectable().Style(s.Width(s.Fill), s.Padding(9, 13), s.Gap(8), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard}), s.NoShrink(true)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 				// 快速过滤搜索框
-				searchBox := ui.Row(c).Grow(1).MinWidth(220).MaxWidth(420).Height(29).Padding(0, 9).Gap(6).Radius(7).
-					Background(p.Input).Border(1, p.Border).AlignItems(ui.Center)
+				searchBox := ui.Row().Style(s.Grow(1), s.MinWidth(220), s.MaxWidth(420), s.Height(29), s.Padding(0, 9), s.Gap(6), s.Radius(7), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center))
 				searchBox.Children(func() {
-					ui.Icon(c, uikit.IconSearch).Size(13, 13).TextColor(p.TextMuted).Shrink(0)
-					ui.TextInputBase(c.Key("sn-port-search"), &st.PortSearch).
-						Grow(1).MinWidth(0).FontSize(p.FS(12)).TextColor(p.Text).
-						Placeholder(i18n.T("t_sysnet_ports_search_placeholder")).Label(i18n.T("t_sysnet_ports_search_a11y"))
-					if st.PortSearch != "" {
-						clr := ui.ButtonBase(c.Key("sn-port-search-clr")).Size(18, 18).Radius(99).Center().Cursor(ui.CursorPointer).Label(i18n.T("t_common_clear"))
-						if clr.Hovered() {
-							clr.Background(p.SurfaceSub)
-						}
+					ui.Icon(uikit.IconSearch).Style(uikit.SizeAttr(13, 13), s.TextColor(p.TextMuted), s.NoShrink(true))
+
+					searchSig := bindSyncedStringOn(&m.sysnetRev, &st.PortSearch, func(_ string) {
+						m.sysnetRev.Bump()
+					})
+					ui.TextInputBase(searchSig).
+						Placeholder(i18n.T("t_sysnet_ports_search_placeholder")).
+						Key("sn-port-search").
+						Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(12)), s.TextColor(p.Text)).
+						Label(i18n.T("t_sysnet_ports_search_a11y"))
+
+					ui.Show(func() bool {
+						m.sysnetRev.Track()
+						return st.PortSearch != ""
+					}, func() {
+						clr := ui.ButtonBase().Key("sn-port-search-clr").Style(
+							uikit.SizeAttr(18, 18), s.Radius(99), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
+							s.Hover(s.Background(p.SurfaceSub)),
+						).Label(i18n.T("t_common_clear"))
 						clr.Children(func() {
-							ui.Icon(c, uikit.IconClose).Size(10.5, 10.5).TextColor(p.TextMuted)
+							ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(10.5, 10.5), s.TextColor(p.TextMuted))
 						})
-						if clr.Clicked() {
+						clr.OnClick(uikit.Action(func() {
 							st.PortSearch = ""
-						}
-					}
+							m.sysnetRev.Bump()
+						}))
+					})
 				})
 
-				if uikit.RenderToggleChip(c, p, "sn-pf-all", i18n.Tf("t_sysnet_ports_filter_all", i18n.Args{"count": cntAll}), st.PortFilter == "all") {
-					st.PortFilter = "all"
-				}
-				if uikit.RenderToggleChip(c, p, "sn-pf-win", i18n.Tf("t_sysnet_ports_filter_win", i18n.Args{"count": cntWin}), st.PortFilter == "windows") {
-					st.PortFilter = "windows"
-				}
-				if uikit.RenderToggleChip(c, p, "sn-pf-wsl", i18n.Tf("t_sysnet_ports_filter_wsl", i18n.Args{"count": cntWSL}), st.PortFilter == "wsl") {
-					st.PortFilter = "wsl"
-				}
-				if uikit.RenderToggleChip(c, p, "sn-pf-pub", i18n.Tf("t_sysnet_ports_filter_public", i18n.Args{"count": cntPub}), st.PortFilter == "public") {
-					st.PortFilter = "public"
-				}
+				ui.DynamicOn(func() sysNetPortsToolbarKey {
+					m.sysnetRev.Track()
+					uikit.TrackQuery()
+					_, _, _, _, _, selectablePortKeys := computePortsView()
+					q := ""
+					if m.host != nil && m.host.ActiveModule() == host.ModuleNetwork {
+						q = strings.TrimSpace(m.host.Query())
+					}
+					return sysNetPortsToolbarKey{
+						portsVer:    st.PortsVer,
+						portFilter:  st.PortFilter,
+						includeWSL:  st.PortsIncludeWSL,
+						scanning:    st.PortsScanning,
+						scannedAtNs: st.PortsScannedAt.UnixNano(),
+						selHash:     selectionFingerprint(&st.SelectedPorts, selectablePortKeys),
+						portSearch:  st.PortSearch,
+						query:       q,
+						locale:      m.effectiveLocale(),
+					}
+				}, func(k sysNetPortsToolbarKey) {
+					cntAll, cntWin, cntWSL, cntPub, _, selectablePortKeys := computePortsView()
 
-				ui.Spacer(c)
+					uikit.RenderToggleChip(p, "sn-pf-all", i18n.Tf("t_sysnet_ports_filter_all", i18n.Args{"count": cntAll}), k.portFilter == "all", func() {
+						st.PortFilter = "all"
+						m.sysnetRev.Bump()
+					})
 
-				if uikit.RenderToggleChip(c, p, "sn-pf-inc-wsl", i18n.T("t_sysnet_ports_toggle_wsl"), st.PortsIncludeWSL) {
-					st.PortsIncludeWSL = !st.PortsIncludeWSL
-					m.ensureSysNetPortsLoaded(true)
-				}
-				if !st.PortsScannedAt.IsZero() && !st.PortsScanning {
-					uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextMuted, i18n.Tf("t_sysnet_updated_at", i18n.Args{"time": m.formatNetworkSnapshotTime(st.PortsScannedAt)}))
-				}
-				refLbl := i18n.T("t_sysnet_btn_refresh")
-				if st.PortsScanning {
-					refLbl = i18n.T("t_sysnet_btn_scanning")
-				}
-				if uikit.RenderPrimaryAction(c, p, "sn-ports-refresh", uikit.IconRefresh, refLbl) && !st.PortsScanning {
-					m.ensureSysNetPortsLoaded(true)
-				}
+					uikit.RenderToggleChip(p, "sn-pf-win", i18n.Tf("t_sysnet_ports_filter_win", i18n.Args{"count": cntWin}), k.portFilter == "windows", func() {
+						st.PortFilter = "windows"
+						m.sysnetRev.Bump()
+					})
+
+					uikit.RenderToggleChip(p, "sn-pf-wsl", i18n.Tf("t_sysnet_ports_filter_wsl", i18n.Args{"count": cntWSL}), k.portFilter == "wsl", func() {
+						st.PortFilter = "wsl"
+						m.sysnetRev.Bump()
+					})
+
+					uikit.RenderToggleChip(p, "sn-pf-pub", i18n.Tf("t_sysnet_ports_filter_public", i18n.Args{"count": cntPub}), k.portFilter == "public", func() {
+						st.PortFilter = "public"
+						m.sysnetRev.Bump()
+					})
+
+					ui.Spacer()
+
+					uikit.RenderSelectAllChip(p, "sn-ports-sel-all", &st.SelectedPorts, selectablePortKeys)
+					uikit.RenderToggleChip(p, "sn-pf-inc-wsl", i18n.T("t_sysnet_ports_toggle_wsl"), k.includeWSL, func() {
+						st.PortsIncludeWSL = !st.PortsIncludeWSL
+						m.ensureSysNetPortsLoaded(true)
+					})
+
+					if !st.PortsScannedAt.IsZero() && !k.scanning {
+						uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, i18n.Tf("t_sysnet_updated_at", i18n.Args{"time": m.formatNetworkSnapshotTime(st.PortsScannedAt)}))
+					}
+					refLbl := i18n.T("t_sysnet_btn_refresh")
+					if k.scanning {
+						refLbl = i18n.T("t_sysnet_btn_scanning")
+					}
+					uikit.RenderPrimaryAction(p, "sn-ports-refresh", uikit.IconRefresh, refLbl, func() {
+						if !st.PortsScanning {
+							m.ensureSysNetPortsLoaded(true)
+						} else {
+							uikit.MarkScopedUpdate()
+						}
+					})
+				})
 			})
 
-			if st.PortsErr != "" {
-				ui.Row(c).FillWidth().Padding(6, 10).Gap(7).Radius(7).Background(p.DangerSoft).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, uikit.IconAlert).Size(13.5, 13.5).TextColor(p.Danger).Shrink(0)
-					ui.Text(c, st.PortsErr).FontSize(p.FS(11.5)).TextColor(p.Danger).Grow(1)
+			ui.Show(func() bool {
+				m.sysnetRev.Track()
+				return st.PortsErr != ""
+			}, func() {
+				ui.Row().Style(s.Width(s.Fill), s.Padding(6, 10), s.Gap(7), s.Radius(7), s.Background(p.DangerSoft), s.Align(s.Center)).Children(func() {
+					ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(13.5, 13.5), s.TextColor(p.Danger), s.NoShrink(true))
+					ui.Text(func() string {
+						m.sysnetRev.Track()
+						return st.PortsErr
+					}).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger), s.Grow(1))
 				})
-			}
+			})
 		})
 
-		// 3. 监听端口高密度明细列表
-		if st.PortsScanning && len(st.Ports) == 0 {
-			ui.Column(c).Grow(1).Center().Gap(8).Children(func() {
-				ui.Icon(c, uikit.IconMonitor).Size(28, 28).TextColor(p.Accent)
-				ui.Text(c, i18n.T("t_sysnet_ports_scanning_empty")).FontSize(p.FS(13)).FontWeight(p.FW(600)).TextColor(p.Text)
-			})
-			return
-		}
-		if len(filtered) == 0 {
-			ui.Column(c).Grow(1).Center().Gap(8).Children(func() {
-				ui.Icon(c, uikit.IconMonitor).Size(28, 28).TextColor(p.TextMuted)
-				if len(st.Ports) == 0 {
-					ui.Text(c, i18n.T("t_sysnet_ports_empty")).FontSize(p.FS(13)).FontWeight(p.FW(600)).TextColor(p.Text)
-				} else {
-					ui.Text(c, i18n.T("t_sysnet_ports_empty_filtered")).FontSize(p.FS(13)).FontWeight(p.FW(600)).TextColor(p.Text)
-					if uikit.RenderPillButton(c, p, "sn-ports-reset-filter", uikit.IconRefresh, i18n.T("t_sysnet_ports_btn_reset_filter"), false) {
-						st.PortFilter = "all"
-						st.PortSearch = ""
-					}
+		// 3. 监听端口高密度明细列表（ScrollView 挂载在 DynamicOn 外部，永不因刷新或勾选项滚回顶部）
+		ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+			ui.DynamicOn(func() sysNetPortsListKey {
+				m.sysnetRev.Track()
+				uikit.TrackQuery()
+				_, _, _, _, _, selectablePortKeys := computePortsView()
+				q := ""
+				if m.host != nil && m.host.ActiveModule() == host.ModuleNetwork {
+					q = strings.TrimSpace(m.host.Query())
 				}
-			})
-			return
-		}
+				return sysNetPortsListKey{
+					portsVer:     st.PortsVer,
+					scanning:     st.PortsScanning,
+					portsLen:     len(st.Ports),
+					portFilter:   st.PortFilter,
+					portSearch:   st.PortSearch,
+					query:        q,
+					selHash:      selectionFingerprint(&st.SelectedPorts, selectablePortKeys),
+					killBusyPID:  st.KillBusyPID,
+					batchKilling: st.PortsBatchKilling,
+					locale:       m.effectiveLocale(),
+				}
+			}, func(k sysNetPortsListKey) {
+				_, _, _, _, filtered, _ := computePortsView()
 
-		ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-			ui.Column(c).Selectable().Gap(6).Padding(0, 2, 14, 0).Children(func() {
-				for idx, port := range filtered {
-					m.renderSysNetPortRow(c, p, st, idx, port)
+				if k.scanning && k.portsLen == 0 {
+					ui.Column().Style(s.Width(s.Fill), s.Padding(36, 0), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
+						ui.Icon(uikit.IconMonitor).Style(uikit.SizeAttr(28, 28), s.TextColor(p.Accent))
+						ui.Text(i18n.T("t_sysnet_ports_scanning_empty")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+					})
+					return
+				}
+
+				if len(filtered) == 0 {
+					ui.Column().Style(s.Width(s.Fill), s.Padding(36, 0), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
+						ui.Icon(uikit.IconMonitor).Style(uikit.SizeAttr(28, 28), s.TextColor(p.TextMuted))
+						if k.portsLen == 0 {
+							ui.Text(i18n.T("t_sysnet_ports_empty")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+						} else {
+							ui.Text(i18n.T("t_sysnet_ports_empty_filtered")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+							uikit.RenderPillButton(p, "sn-ports-reset-filter", uikit.IconRefresh, i18n.T("t_sysnet_ports_btn_reset_filter"), false, func() {
+								st.PortFilter = "all"
+								st.PortSearch = ""
+								m.sysnetRev.Bump()
+							})
+						}
+					})
+					return
+				}
+
+				ui.Column().Selectable().Style(s.Gap(6), s.Padding(0, 2, 14, 0)).Children(func() {
+					for idx, port := range filtered {
+						m.renderSysNetPortRow(p, st, idx, port)
+					}
+				})
+			})
+		})
+
+		// 批量操作条独立于 ScrollView 底部渲染
+		ui.DynamicOn(func() sysNetPortsSelBarKey {
+			m.sysnetRev.Track()
+			uikit.TrackQuery()
+			_, _, _, _, _, selectablePortKeys := computePortsView()
+			q := ""
+			if m.host != nil && m.host.ActiveModule() == host.ModuleNetwork {
+				q = strings.TrimSpace(m.host.Query())
+			}
+			return sysNetPortsSelBarKey{
+				portsVer:     st.PortsVer,
+				selCount:     st.SelectedPorts.Count(),
+				selHash:      selectionFingerprint(&st.SelectedPorts, selectablePortKeys),
+				batchKilling: st.PortsBatchKilling,
+				portFilter:   st.PortFilter,
+				portSearch:   st.PortSearch,
+				query:        q,
+				locale:       m.effectiveLocale(),
+			}
+		}, func(k sysNetPortsSelBarKey) {
+			if k.selCount == 0 {
+				return
+			}
+			_, _, _, _, _, selectablePortKeys := computePortsView()
+			selPorts := m.selectedPortsList(st)
+			uikit.RenderSelectionBar(p, "sn-ports-selbar", &st.SelectedPorts, selectablePortKeys, func() {
+				uikit.RenderPillButton(p, "sn-ports-b-copy", uikit.IconCopy, i18n.T("t_sysnet_ports_btn_batch_copy"), false, func() {
+					m.copySelectedPortAddrs()
+				})
+
+				if len(selPorts) > 0 {
+					uikit.RenderDangerAction(p, "sn-ports-b-kill", uikit.IconStop, i18n.Tf("t_sysnet_ports_btn_batch_kill_n", i18n.Args{"count": len(selPorts)}), func() {
+						if !st.PortsBatchKilling {
+							m.requestKillSelectedPorts()
+						} else {
+							uikit.MarkScopedUpdate()
+						}
+					})
 				}
 			})
 		})
 	})
 }
 
-func (m *Module) renderSysNetPerfStrip(c *ui.Context, p uikit.Palette, st *sysNetUIState) {
-	perf := st.Perf
-	ui.Column(c).Selectable().FillWidth().Padding(10, 13).Gap(8).Radius(11).
-		Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Shrink(0).Children(func() {
-		ui.Row(c).FillWidth().Gap(9).Wrap().Children(func() {
-			// 内存占用概览卡
-			memCol := p.Accent
-			if perf.MemPercent >= 85 {
-				memCol = p.Danger
-			} else if perf.MemPercent >= 70 {
-				memCol = p.Warning
-			}
-			memVal := "--"
-			memSub := i18n.T("t_sysnet_perf_collecting")
-			if st.PerfLoaded && perf.MemTotalMB > 0 {
-				memVal = fmt.Sprintf("%.0f%%", perf.MemPercent)
-				memSub = fmt.Sprintf("%s / %s", formatMemoryMB(perf.MemUsedMB), formatMemoryMB(perf.MemTotalMB))
-			}
-			m.renderSysNetPerfGaugeBox(c, p, i18n.T("t_sysnet_perf_mem_title"), memVal, memSub, float32(perf.MemPercent/100.0), memCol)
-
-			// CPU 与活跃进程概览卡
-			cpuVal := "--"
-			cpuSub := i18n.T("t_sysnet_perf_collecting")
-			if st.PerfLoaded {
-				cpuVal = fmt.Sprintf("%.1f%%", perf.CPUPercent)
-				cpuSub = i18n.Tf("t_sysnet_perf_cpu_sub", i18n.Args{
-					"cores": perf.CPUCores,
-					"procs": perf.TotalProcesses,
-				})
-			}
-			m.renderSysNetPerfGaugeBox(c, p, i18n.T("t_sysnet_perf_cpu_title"), cpuVal, cpuSub, float32(perf.CPUPercent/100.0), p.Cyan)
-
-			// 可选 NVIDIA GPU 显存概览卡
-			if st.PerfLoaded && perf.GPU.Available {
-				gpuPct := 0.0
-				if perf.GPU.TotalMB > 0 {
-					gpuPct = (perf.GPU.UsedMB / perf.GPU.TotalMB) * 100.0
+func (m *Module) renderSysNetPerfStrip(p uikit.Palette, st *sysNetUIState) {
+	ui.Column().Selectable().Style(s.Width(s.Fill), s.Padding(10, 13), s.Gap(8), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard}), s.NoShrink(true)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Gap(9), s.Wrap(true)).Children(func() {
+			// 内存占用概览卡（零重建）
+			memColFn := func() s.Color {
+				m.sysnetRev.Track()
+				if st.Perf.MemPercent >= 85 {
+					return p.Danger
 				}
-				gpuCol := p.Purple
-				if gpuPct >= 85 {
-					gpuCol = p.Danger
+				if st.Perf.MemPercent >= 70 {
+					return p.Warning
 				}
-				gpuVal := fmt.Sprintf("%s / %s", formatMemoryMB(perf.GPU.UsedMB), formatMemoryMB(perf.GPU.TotalMB))
-				gpuSub := fmt.Sprintf("%s · %.0f%% · %d°C", uikit.TruncateText(perf.GPU.Name, 22), perf.GPU.UtilPercent, perf.GPU.TempC)
-				m.renderSysNetPerfGaugeBox(c, p, i18n.T("t_sysnet_perf_gpu_title"), gpuVal, gpuSub, float32(gpuPct/100.0), gpuCol)
+				return p.Accent
 			}
+			m.renderReactiveSysNetPerfGaugeBox(p, i18n.T("t_sysnet_perf_mem_title"),
+				func() string {
+					m.sysnetRev.Track()
+					if st.PerfLoaded && st.Perf.MemTotalMB > 0 {
+						return fmt.Sprintf("%.0f%%", st.Perf.MemPercent)
+					}
+					return "--"
+				},
+				func() string {
+					m.sysnetRev.Track()
+					if st.PerfLoaded && st.Perf.MemTotalMB > 0 {
+						return fmt.Sprintf("%s / %s", formatMemoryMB(st.Perf.MemUsedMB), formatMemoryMB(st.Perf.MemTotalMB))
+					}
+					return i18n.T("t_sysnet_perf_collecting")
+				},
+				func() float32 {
+					m.sysnetRev.Track()
+					return float32(st.Perf.MemPercent / 100.0)
+				},
+				p.Accent, memColFn,
+			)
+
+			// CPU 与活跃进程概览卡（零重建）
+			m.renderReactiveSysNetPerfGaugeBox(p, i18n.T("t_sysnet_perf_cpu_title"),
+				func() string {
+					m.sysnetRev.Track()
+					if st.PerfLoaded {
+						return fmt.Sprintf("%.1f%%", st.Perf.CPUPercent)
+					}
+					return "--"
+				},
+				func() string {
+					m.sysnetRev.Track()
+					if st.PerfLoaded {
+						return i18n.Tf("t_sysnet_perf_cpu_sub", i18n.Args{
+							"cores": st.Perf.CPUCores,
+							"procs": st.Perf.TotalProcesses,
+						})
+					}
+					return i18n.T("t_sysnet_perf_collecting")
+				},
+				func() float32 {
+					m.sysnetRev.Track()
+					return float32(st.Perf.CPUPercent / 100.0)
+				},
+				p.Cyan, nil,
+			)
+
+			// 可选 NVIDIA GPU 显存概览卡（零重建）
+			ui.Show(func() bool {
+				m.sysnetRev.Track()
+				return st.PerfLoaded && st.Perf.GPU.Available
+			}, func() {
+				gpuColFn := func() s.Color {
+					m.sysnetRev.Track()
+					if st.Perf.GPU.TotalMB > 0 && (st.Perf.GPU.UsedMB/st.Perf.GPU.TotalMB)*100.0 >= 85 {
+						return p.Danger
+					}
+					return p.Purple
+				}
+				m.renderReactiveSysNetPerfGaugeBox(p, i18n.T("t_sysnet_perf_gpu_title"),
+					func() string {
+						m.sysnetRev.Track()
+						return fmt.Sprintf("%s / %s", formatMemoryMB(st.Perf.GPU.UsedMB), formatMemoryMB(st.Perf.GPU.TotalMB))
+					},
+					func() string {
+						m.sysnetRev.Track()
+						return fmt.Sprintf("%s · %.0f%% · %d°C", uikit.TruncateText(st.Perf.GPU.Name, 22), st.Perf.GPU.UtilPercent, st.Perf.GPU.TempC)
+					},
+					func() float32 {
+						m.sysnetRev.Track()
+						if st.Perf.GPU.TotalMB > 0 {
+							return float32(st.Perf.GPU.UsedMB / st.Perf.GPU.TotalMB)
+						}
+						return 0
+					},
+					p.Purple, gpuColFn,
+				)
+			})
 		})
 
-		// 高占用开发进程聚合标签栏（点击即快速过滤对应进程端口）
-		if len(perf.DevProcesses) > 0 {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-				ui.Text(c, i18n.T("t_sysnet_perf_dev_procs")).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextSecondary).Shrink(0)
-				limit := len(perf.DevProcesses)
+		// 高占用开发进程聚合标签栏（仅开发进程指纹或搜索词变化时重建）
+		ui.DynamicOn(func() struct {
+			hash   uint64
+			search string
+			locale string
+		} {
+			m.sysnetRev.Track()
+			return struct {
+				hash   uint64
+				search string
+				locale string
+			}{
+				hash:   devProcsFingerprint(st.Perf.DevProcesses),
+				search: strings.ToLower(strings.TrimSpace(st.PortSearch)),
+				locale: m.effectiveLocale(),
+			}
+		}, func(k struct {
+			hash   uint64
+			search string
+			locale string
+		}) {
+			if k.hash == 0 || len(st.Perf.DevProcesses) == 0 {
+				return
+			}
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+				ui.Text(i18n.T("t_sysnet_perf_dev_procs")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.NoShrink(true))
+				limit := len(st.Perf.DevProcesses)
 				if limit > 8 {
 					limit = 8
 				}
 				for i := 0; i < limit; i++ {
-					dp := perf.DevProcesses[i]
-					active := strings.EqualFold(strings.TrimSpace(st.PortSearch), dp.Category)
+					dp := st.Perf.DevProcesses[i]
+					active := strings.EqualFold(k.search, dp.Category)
 					chipLbl := fmt.Sprintf("%s ×%d · %s", dp.Name, dp.Count, formatMemoryMB(dp.MemoryMB))
-					if uikit.RenderToggleChip(c, p, "sn-dp-"+dp.Category, chipLbl, active) {
+					uikit.RenderToggleChip(p, "sn-dp-"+dp.Category, chipLbl, active, func() {
 						if active {
 							st.PortSearch = ""
 						} else {
 							st.PortSearch = dp.Category
 						}
-					}
+						m.sysnetRev.Bump()
+					})
 				}
 			})
-		}
+		})
 	})
 }
 
-func (m *Module) renderSysNetPerfGaugeBox(c *ui.Context, p uikit.Palette, title, value, sub string, ratio float32, accent ui.Color) {
-	ui.Column(c).Grow(1).MinWidth(190).Padding(8, 10).Gap(4).Radius(9).
-		Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-			ui.Text(c, title).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextSecondary).Grow(1).SingleLine()
-			ui.Text(c, value).FontSize(p.FS(13)).Font(p.Mono()).FontWeight(p.MonoFW(700)).FontFeatures("tnum").TextColor(accent).Direction(ui.LeftToRight).SingleLine()
-		})
-		pct := uikit.Clamp01Float32(ratio)
-		ui.Box(c).FillWidth().Height(4.5).Radius(99).Background(p.Card).Clip().Children(func() {
-			if pct > 0 {
-				ui.Box(c).WidthPercent(pct * 100).FillHeight().Radius(99).Background(accent)
+func (m *Module) renderReactiveSysNetPerfGaugeBox(p uikit.Palette, title string, valueFn, subFn func() string, ratioFn func() float32, staticAccent s.Color, accentFn func() s.Color) {
+	ui.Column().Style(s.Grow(1), s.MinWidth(190), s.Padding(8, 10), s.Gap(4), s.Radius(9), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+			ui.Text(title).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true))
+			textColAttr := s.TextColor(staticAccent)
+			if accentFn != nil {
+				textColAttr = s.TextColor(accentFn)
 			}
+			ui.Text(valueFn).Style(s.FontSize(p.FS(13)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(700))), s.FontFeatures("tnum"), textColAttr, s.SingleLine(true)).Direction(ui.LeftToRight)
 		})
-		ui.Text(c, sub).FontSize(p.FS(10.5)).FontFeatures("tnum").TextColor(p.TextMuted).Direction(ui.LeftToRight).SingleLine()
+
+		barBgAttr := s.Background(staticAccent)
+		if accentFn != nil {
+			barBgAttr = s.Background(accentFn)
+		}
+		ui.Box().Style(s.Width(s.Fill), s.Height(4.5), s.Radius(99), s.Background(p.Card), s.Overflow(s.Clip)).Children(func() {
+			ui.Box().Style(s.Width(func() s.Length {
+				return s.Percent(uikit.Clamp01Float32(ratioFn()) * 100)
+			}), s.Height(s.Fill), s.Radius(99), barBgAttr)
+		})
+
+		ui.Text(subFn).Style(s.FontSize(p.FS(10.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 	})
 }
 
-func (m *Module) renderSysNetPortRow(c *ui.Context, p uikit.Palette, st *sysNetUIState, idx int, port sysnet.ListeningPort) {
+func (m *Module) renderSysNetPortRow(p uikit.Palette, st *sysNetUIState, idx int, port sysnet.ListeningPort) {
 	rowKey := fmt.Sprintf("sn-port-%d-%s-%d-%d", idx, port.Env, port.Port, port.PID)
-	row := ui.Row(c.Key(rowKey)).FillWidth().Padding(8, 12).Gap(10).Radius(9).
-		AlignItems(ui.Center).Background(p.Card).Border(1, p.Border)
-	if row.Hovered() {
-		row.Background(p.CardHover).Border(1, p.BorderStrong)
+	selKey := portSelectionKey(port)
+	checked := !port.Protected && st.SelectedPorts.Has(selKey)
+
+	borderCol := p.Border
+	var hoverAttr s.Attr
+	if checked {
+		borderCol = p.AccentBorder
+	} else {
+		hoverAttr = s.Hover(s.Background(p.CardHover), s.BorderColor(p.BorderStrong))
 	}
+	row := ui.Row().Key(rowKey).Style(
+		s.Width(s.Fill), s.Padding(8, 12), s.Gap(10), s.Radius(9), s.Align(s.Center),
+		s.Background(p.Card), s.BorderWidth(1), s.BorderColor(borderCol), hoverAttr,
+	)
 	row.Children(func() {
+		uikit.RenderCheckbox(p, rowKey+"-chk", checked, port.Protected || st.PortsBatchKilling, fmt.Sprintf(":%d %s", port.Port, port.ProcessName), func() {
+			st.SelectedPorts.Toggle(selKey)
+			st.PortsVer++
+			m.sysnetRev.Bump()
+		})
+
 		// 端口徽标
 		portBg, portFg := p.AccentSoft, p.Accent
 		if port.ExposedPublic {
 			portBg, portFg = p.WarningSoft, p.Warning
 		}
-		ui.Box(c).MinWidth(68).Padding(4, 8).Radius(7).Background(portBg).Border(1, portFg.Alpha(0.28)).Center().Shrink(0).Direction(ui.LeftToRight).Children(func() {
-			ui.Text(c, fmt.Sprintf(":%d", port.Port)).FontSize(p.FS(12.5)).Font(p.Mono()).FontWeight(p.MonoFW(700)).FontFeatures("tnum").TextColor(portFg).SingleLine()
+
+		ui.Box().Style(s.MinWidth(68), s.Padding(4, 8), s.Radius(7), s.Background(portBg), s.BorderWidth(1), s.BorderColor(portFg.Alpha(0.28)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Direction(ui.LeftToRight).Children(func() {
+
+			ui.Textf(":%d", port.Port).Style(s.FontSize(p.FS(12.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(700))), s.FontFeatures("tnum"), s.TextColor(portFg), s.SingleLine(true))
 		})
 
 		// 协议 + 环境 + 暴露状态标签
-		ui.Column(c).Width(155).Shrink(0).Gap(3).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(5).Wrap().Children(func() {
-				uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextSecondary, strings.ToUpper(port.Protocol))
+		ui.Column().Style(s.Width(155), s.NoShrink(true), s.Gap(3)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(5), s.Wrap(true)).Children(func() {
+				uikit.RenderTinyTag(p, p.SurfaceSub, p.TextSecondary, strings.ToUpper(port.Protocol))
 				if port.Env == "wsl" {
 					envLbl := "WSL"
 					if port.Distro != "" {
 						envLbl = "WSL · " + uikit.TruncateText(port.Distro, 12)
 					}
-					uikit.RenderTinyTag(c, p, p.PurpleSoft, p.Purple, envLbl)
+					uikit.RenderTinyTag(p, p.PurpleSoft, p.Purple, envLbl)
 				} else {
-					uikit.RenderTinyTag(c, p, p.CyanSoft, p.Cyan, "Windows")
+					uikit.RenderTinyTag(p, p.CyanSoft, p.Cyan, "Windows")
 				}
 			})
 			if port.ExposedPublic {
-				uikit.RenderTinyTag(c, p, p.WarningSoft, p.Warning, i18n.T("t_sysnet_ports_badge_public"))
+				uikit.RenderTinyTag(p, p.WarningSoft, p.Warning, i18n.T("t_sysnet_ports_badge_public"))
 			} else {
-				uikit.RenderTinyTag(c, p, p.SuccessSoft, p.Success, i18n.T("t_sysnet_ports_badge_local"))
+				uikit.RenderTinyTag(p, p.SuccessSoft, p.Success, i18n.T("t_sysnet_ports_badge_local"))
 			}
 		})
 
@@ -302,49 +653,57 @@ func (m *Module) renderSysNetPortRow(c *ui.Context, p uikit.Palette, st *sysNetU
 		if strings.Contains(port.Address, ":") {
 			bindText = fmt.Sprintf("[%s]:%d", port.Address, port.Port)
 		}
-		ui.Column(c).Width(150).Shrink(0).Gap(1).Children(func() {
-			ui.Text(c, bindText).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).FontFeatures("tnum").TextColor(p.Text).Direction(ui.LeftToRight).SingleLine()
+		ui.Column().Style(s.Width(150), s.NoShrink(true), s.Gap(1)).Children(func() {
+
+			ui.Text(bindText).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.FontFeatures("tnum"), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
 			if port.State != "" {
-				ui.Text(c, port.State).FontSize(p.FS(10)).TextColor(p.TextMuted).Direction(ui.LeftToRight).SingleLine()
+
+				ui.Text(port.State).Style(s.FontSize(p.FS(10)), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 			}
 		})
 
 		// 进程名 + PID + 路径
 		procName := firstNonEmpty(port.ProcessName, i18n.T("t_sysnet_ports_unknown_proc"))
-		ui.Column(c).Grow(1).MinWidth(140).Gap(2).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Text(c, procName).FontSize(p.FS(12.5)).FontWeight(p.FW(600)).TextColor(p.Text).Direction(ui.LeftToRight).SingleLine()
-				ui.Box(c).Direction(ui.LeftToRight).Shrink(0).Children(func() {
-					uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextMuted, fmt.Sprintf("PID %d", port.PID))
+		ui.Column().Style(s.Grow(1), s.MinWidth(140), s.Gap(2)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+
+				ui.Text(procName).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
+				ui.Box().Direction(ui.LeftToRight).Style(s.NoShrink(true)).Children(func() {
+					uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, fmt.Sprintf("PID %d", port.PID))
 				})
 			})
 			if port.ExePath != "" {
-				ui.Text(c, port.ExePath).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextMuted).Direction(ui.LeftToRight).SingleLine()
+
+				ui.Text(port.ExePath).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 			}
 		})
 
 		// 操作按钮（全带文字标签）
-		ui.Row(c).Gap(6).Shrink(0).AlignItems(ui.Center).Children(func() {
+		ui.Row().Style(s.Gap(6), s.NoShrink(true), s.Align(s.Center)).Children(func() {
 			connectAddr := sysnet.BuildConnectAddr(port)
-			if uikit.RenderPillButton(c, p, rowKey+"-cp-addr", uikit.IconCopy, i18n.T("t_sysnet_ports_btn_copy_addr"), false) {
+			uikit.RenderPillButton(p, rowKey+"-cp-addr", uikit.IconCopy, i18n.T("t_sysnet_ports_btn_copy_addr"), false, func() {
 				m.copyTextToClipboard(i18n.T("t_sysnet_ports_copy_addr_label"), connectAddr)
-			}
+			})
+
 			killCmd := sysnet.BuildKillCommand(port)
 			if killCmd != "" {
-				if uikit.RenderPillButton(c, p, rowKey+"-cp-cmd", uikit.IconTerminal, i18n.T("t_sysnet_ports_btn_copy_cmd"), false) {
+				uikit.RenderPillButton(p, rowKey+"-cp-cmd", uikit.IconTerminal, i18n.T("t_sysnet_ports_btn_copy_cmd"), false, func() {
 					m.copyTextToClipboard(i18n.T("t_sysnet_ports_copy_cmd_label"), killCmd)
-				}
+				})
+
 			}
 			if port.Protected {
-				uikit.RenderBadge(c, p, p.SurfaceSub, p.TextMuted, i18n.T("t_sysnet_ports_badge_protected"))
+				uikit.RenderBadge(p, p.SurfaceSub, p.TextMuted, i18n.T("t_sysnet_ports_badge_protected"))
 			} else {
 				killLbl := i18n.T("t_sysnet_ports_btn_kill")
 				if st.KillBusyPID == port.PID {
 					killLbl = i18n.T("t_sysnet_ports_btn_killing")
 				}
-				if uikit.RenderDangerAction(c, p, rowKey+"-kill", uikit.IconStop, killLbl) && st.KillBusyPID == 0 {
-					m.requestKillListeningPort(port)
-				}
+				uikit.RenderDangerAction(p, rowKey+"-kill", uikit.IconStop, killLbl, func() {
+					if st.KillBusyPID == 0 && !st.PortsBatchKilling {
+						m.requestKillListeningPort(port)
+					}
+				})
 			}
 		})
 	})
@@ -352,326 +711,440 @@ func (m *Module) renderSysNetPortRow(c *ui.Context, p uikit.Palette, st *sysNetU
 
 // --- Tab 3: 可视化 Hosts 方案管理 ---
 
-func (m *Module) renderSysNetHostsTab(c *ui.Context, p uikit.Palette) {
+type hostsEditorMountKey struct {
+	isBase    bool
+	profileID string
+	editorPtr *editor.State
+}
+
+func (m *Module) renderSysNetHostsTab(p uikit.Palette) {
 	m.ensureSysNetHostsLoaded(false)
 	st := m.ensureSysNetUI()
-	st.syncHostsEditorBufferBack()
 
-	enabledCount := 0
-	for _, prof := range st.HostsProfiles {
-		if prof.Enabled {
-			enabledCount++
+	resolveHostsSelection := func() (bool, *sysnet.HostsProfile, []sysnet.HostsMapping, string) {
+		isBase := st.SelectedProfileID == sysNetHostsSystemBaseID
+		var activeProf *sysnet.HostsProfile
+		if !isBase {
+			if idx := st.findHostsProfileIndex(st.SelectedProfileID); idx >= 0 {
+				activeProf = &st.HostsProfiles[idx]
+			} else {
+				isBase = true
+			}
 		}
+		if isBase {
+			return true, nil, sysnet.ParseHostsLines(st.HostsSystemBase, "System Hosts", sysNetHostsSystemBaseID), i18n.T("t_sysnet_hosts_sys_base")
+		}
+		return false, activeProf, sysnet.ParseHostsLines(activeProf.Content, activeProf.Name, activeProf.ID), activeProf.Name
 	}
 
-	ui.Column(c).Grow(1).MinHeight(0).Gap(9).Children(func() {
-		// 1. 顶部 Hosts 控制台与一键应用工具栏
-		ui.Column(c).Selectable().FillWidth().Padding(9, 13).Gap(7).Radius(11).
-			Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Shrink(0).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-				ui.Icon(c, uikit.IconFile).Size(15, 15).TextColor(p.Accent).Shrink(0)
-				ui.Text(c, i18n.T("t_sysnet_hosts_title")).FontSize(p.FS(13.5)).FontWeight(p.FW(700)).TextColor(p.Text).Shrink(0)
-				if st.HostsPath != "" {
-					ui.Box(c).Direction(ui.LeftToRight).Shrink(0).Children(func() {
-						uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextSecondary, uikit.TruncateText(st.HostsPath, 44))
+	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Gap(9)).Children(func() {
+		// 1. 顶部 Hosts 控制台与一键应用工具栏 + 2. 重复域名冲突警示横幅
+		ui.DynamicOn(func() sysNetHostsHeaderKey {
+			m.sysnetRev.Track()
+			return sysNetHostsHeaderKey{
+				hostsVer:      st.HostsVer,
+				loading:       st.HostsLoading,
+				applying:      st.HostsApplying,
+				addingNew:     st.HostsAddingNew,
+				dirty:         st.HostsDirty,
+				conflictsLen:  len(st.HostsConflicts),
+				lastAppliedNs: st.HostsLastAppliedAt.UnixNano(),
+				hostsErr:      st.HostsErr,
+				hostsPath:     st.HostsPath,
+				locale:        m.effectiveLocale(),
+			}
+		}, func(k sysNetHostsHeaderKey) {
+			enabledCount := 0
+			for _, prof := range st.HostsProfiles {
+				if prof.Enabled {
+					enabledCount++
+				}
+			}
+
+			ui.Column().Selectable().Style(s.Width(s.Fill), s.Padding(9, 13), s.Gap(7), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard}), s.NoShrink(true)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+					ui.Icon(uikit.IconFile).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Accent), s.NoShrink(true))
+					ui.Text(i18n.T("t_sysnet_hosts_title")).Style(s.FontSize(p.FS(13.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.NoShrink(true))
+
+					if k.hostsPath != "" {
+						ui.Box().Direction(ui.LeftToRight).Style(s.NoShrink(true)).Children(func() {
+							uikit.RenderTinyTag(p, p.SurfaceSub, p.TextSecondary, uikit.TruncateText(k.hostsPath, 44))
+						})
+					}
+					uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_sysnet_hosts_badge_active", i18n.Args{"count": enabledCount}))
+					if k.dirty {
+						uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_sysnet_hosts_badge_dirty"))
+					}
+					if k.conflictsLen > 0 {
+						uikit.RenderBadge(p, p.DangerSoft, p.Danger, i18n.Tf("t_sysnet_hosts_badge_conflicts", i18n.Args{"count": k.conflictsLen}))
+					}
+					if !st.HostsLastAppliedAt.IsZero() {
+						uikit.RenderTinyTag(p, p.SuccessSoft, p.Success, i18n.Tf("t_sysnet_hosts_applied_at", i18n.Args{"time": m.formatNetworkSnapshotTime(st.HostsLastAppliedAt)}))
+					}
+
+					ui.Spacer()
+
+					uikit.RenderPillButton(p, "sn-hosts-reload", uikit.IconRefresh, i18n.T("t_sysnet_hosts_btn_reload"), false, func() {
+						if !st.HostsLoading {
+							m.ensureSysNetHostsLoaded(true)
+						} else {
+							uikit.MarkScopedUpdate()
+						}
 					})
-				}
-				uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.Tf("t_sysnet_hosts_badge_active", i18n.Args{"count": enabledCount}))
-				if st.HostsDirty {
-					uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.T("t_sysnet_hosts_badge_dirty"))
-				}
-				if len(st.HostsConflicts) > 0 {
-					uikit.RenderBadge(c, p, p.DangerSoft, p.Danger, i18n.Tf("t_sysnet_hosts_badge_conflicts", i18n.Args{"count": len(st.HostsConflicts)}))
-				}
-				if !st.HostsLastAppliedAt.IsZero() {
-					uikit.RenderTinyTag(c, p, p.SuccessSoft, p.Success, i18n.Tf("t_sysnet_hosts_applied_at", i18n.Args{"time": m.formatNetworkSnapshotTime(st.HostsLastAppliedAt)}))
-				}
 
-				ui.Spacer(c)
+					uikit.RenderPillButton(p, "sn-hosts-new", uikit.IconPlus, i18n.T("t_sysnet_hosts_btn_new"), k.addingNew, func() {
+						st.HostsAddingNew = !st.HostsAddingNew
+						m.sysnetRev.Bump()
+					})
 
-				if uikit.RenderPillButton(c, p, "sn-hosts-reload", uikit.IconRefresh, i18n.T("t_sysnet_hosts_btn_reload"), false) && !st.HostsLoading {
-					m.ensureSysNetHostsLoaded(true)
-				}
-				if uikit.RenderPillButton(c, p, "sn-hosts-new", uikit.IconPlus, i18n.T("t_sysnet_hosts_btn_new"), st.HostsAddingNew) {
-					st.HostsAddingNew = !st.HostsAddingNew
-				}
-				if uikit.RenderPillButton(c, p, "sn-hosts-flush", uikit.IconBolt, i18n.T("t_sysnet_hosts_btn_flush_dns"), false) {
-					m.flushSystemDNSAsync()
-				}
-				applyLbl := i18n.T("t_sysnet_hosts_btn_apply")
-				if st.HostsApplying {
-					applyLbl = i18n.T("t_sysnet_hosts_btn_applying")
-				}
-				if uikit.RenderPrimaryAction(c, p, "sn-hosts-apply", uikit.IconCheck, applyLbl) && !st.HostsApplying {
-					m.applyHostsToSystemAsync()
+					uikit.RenderPillButton(p, "sn-hosts-flush", uikit.IconBolt, i18n.T("t_sysnet_hosts_btn_flush_dns"), false, func() {
+						m.flushSystemDNSAsync()
+					})
+
+					applyLbl := i18n.T("t_sysnet_hosts_btn_apply")
+					if k.applying {
+						applyLbl = i18n.T("t_sysnet_hosts_btn_applying")
+					}
+					uikit.RenderPrimaryAction(p, "sn-hosts-apply", uikit.IconCheck, applyLbl, func() {
+						if !st.HostsApplying {
+							m.applyHostsToSystemAsync()
+						} else {
+							uikit.MarkScopedUpdate()
+						}
+					})
+				})
+
+				if k.hostsErr != "" {
+					ui.Row().Style(s.Width(s.Fill), s.Padding(6, 10), s.Gap(7), s.Radius(7), s.Background(p.DangerSoft), s.Align(s.Center)).Children(func() {
+						ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(13.5, 13.5), s.TextColor(p.Danger), s.NoShrink(true))
+						ui.Text(k.hostsErr).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger), s.Grow(1))
+					})
 				}
 			})
 
-			if st.HostsErr != "" {
-				ui.Row(c).FillWidth().Padding(6, 10).Gap(7).Radius(7).Background(p.DangerSoft).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, uikit.IconAlert).Size(13.5, 13.5).TextColor(p.Danger).Shrink(0)
-					ui.Text(c, st.HostsErr).FontSize(p.FS(11.5)).TextColor(p.Danger).Grow(1)
+			if len(st.HostsConflicts) > 0 {
+				ui.Column().Selectable().Style(s.Width(s.Fill), s.Padding(8, 12), s.Gap(5), s.Radius(10), s.Background(p.WarningSoft), s.BorderWidth(1), s.BorderColor(p.Warning.Alpha(0.38)), s.NoShrink(true)).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
+						ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(14, 14), s.TextColor(p.Warning), s.NoShrink(true))
+						ui.Text(i18n.Tf("t_sysnet_hosts_conflict_title", i18n.Args{"count": len(st.HostsConflicts)})).
+							Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Warning))
+					})
+					limit := len(st.HostsConflicts)
+					if limit > 4 {
+						limit = 4
+					}
+					for i := 0; i < limit; i++ {
+						cf := st.HostsConflicts[i]
+						ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Direction(ui.LeftToRight).Children(func() {
+							uikit.RenderTinyTag(p, p.Card, p.Danger, cf.Hostname)
+							ui.Text(strings.Join(cf.IPs, " / ")).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(600))), s.TextColor(p.Text))
+							ui.Text("("+strings.Join(cf.Sources, ", ")+")").Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextSecondary))
+						})
+					}
 				})
 			}
 		})
 
-		// 2. 重复域名冲突警示横幅
-		if len(st.HostsConflicts) > 0 {
-			ui.Column(c).Selectable().FillWidth().Padding(8, 12).Gap(5).Radius(10).
-				Background(p.WarningSoft).Border(1, p.Warning.Alpha(0.38)).Shrink(0).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
-					ui.Icon(c, uikit.IconAlert).Size(14, 14).TextColor(p.Warning).Shrink(0)
-					ui.Text(c, i18n.Tf("t_sysnet_hosts_conflict_title", i18n.Args{"count": len(st.HostsConflicts)})).
-						FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Warning)
-				})
-				limit := len(st.HostsConflicts)
-				if limit > 4 {
-					limit = 4
-				}
-				for i := 0; i < limit; i++ {
-					cf := st.HostsConflicts[i]
-					ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Direction(ui.LeftToRight).Children(func() {
-						uikit.RenderTinyTag(c, p, p.Card, p.Danger, cf.Hostname)
-						ui.Text(c, strings.Join(cf.IPs, " / ")).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoFW(600)).TextColor(p.Text)
-						ui.Text(c, "("+strings.Join(cf.Sources, ", ")+")").FontSize(p.FS(10.5)).TextColor(p.TextSecondary)
-					})
-				}
-			})
-		}
-
 		// 3. 左右双栏（左：系统基线 + 分组开关；右：原生源码编辑区 + 实时解析摘要）
-		ui.Row(c).Grow(1).MinHeight(0).FillWidth().Radius(11).Background(p.Card).Border(1, p.Border).
-			Shadow(0, 1, 3, 0, p.ShadowCard).Clip().AlignItems(ui.Stretch).Children(func() {
+		ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard}), s.Overflow(s.Clip), s.Align(s.Stretch)).Children(func() {
 			// 左侧分组列表
-			ui.Column(c).Width(280).Shrink(0).FillHeight().Background(p.Rail).
-				BorderEndWidth(1).BorderColor(p.Divider).Children(func() {
-				if st.HostsAddingNew {
-					ui.Column(c).FillWidth().Padding(9, 10).Gap(6).Background(p.SurfaceSub).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Shrink(0).Children(func() {
-						ui.Text(c, i18n.T("t_sysnet_hosts_new_title")).FontSize(p.FS(11.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-						box := ui.Row(c).FillWidth().Height(28).Padding(0, 8).Radius(6).Background(p.Input).Border(1, p.BorderAccent).AlignItems(ui.Center)
+			ui.Column().Style(s.Width(280), s.NoShrink(true), s.Height(s.Fill), s.Background(p.Rail), s.BorderColor(p.Divider), s.BorderWidth(s.Pad(0, 1, 0, 0).Logical())).Children(func() {
+				ui.Show(func() bool {
+					m.sysnetRev.Track()
+					return st.HostsAddingNew
+				}, func() {
+					ui.Column().Style(s.Width(s.Fill), s.Padding(9, 10), s.Gap(6), s.Background(p.SurfaceSub), s.BorderColor(p.Divider), s.NoShrink(true), s.BorderWidth(0, 0, 1, 0)).Children(func() {
+						ui.Text(i18n.T("t_sysnet_hosts_new_title")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+
+						box := ui.Row().Style(s.Width(s.Fill), s.Height(28), s.Padding(0, 8), s.Radius(6), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.BorderAccent), s.Align(s.Center))
 						box.Children(func() {
-							inp := ui.TextInputBase(c.Key("sn-hosts-new-name"), &st.HostsNewNameDraft).
-								Grow(1).MinWidth(0).FontSize(p.FS(12)).TextColor(p.Text).
-								Placeholder(i18n.T("t_sysnet_hosts_new_placeholder")).Label(i18n.T("t_sysnet_hosts_new_title"))
-							if inp.Shortcut(0, ui.KeyEnter) {
-								m.createNewHostsProfile()
-							}
+							draftSig := bindSyncedStringOn(&m.sysnetRev, &st.HostsNewNameDraft)
+							ui.TextInputBase(draftSig).
+								Placeholder(i18n.T("t_sysnet_hosts_new_placeholder")).
+								OnSubmit(uikit.Action(func() {
+									m.createNewHostsProfile()
+								})).
+								Key("sn-hosts-new-name").
+								Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(12)), s.TextColor(p.Text)).
+								Label(i18n.T("t_sysnet_hosts_new_title"))
 						})
-						ui.Row(c).Gap(6).Children(func() {
-							if uikit.RenderPrimaryAction(c, p, "sn-hosts-create-ok", uikit.IconCheck, i18n.T("t_sysnet_hosts_btn_create")) {
+						ui.Row().Style(s.Gap(6)).Children(func() {
+							uikit.RenderPrimaryAction(p, "sn-hosts-create-ok", uikit.IconCheck, i18n.T("t_sysnet_hosts_btn_create"), func() {
 								m.createNewHostsProfile()
-							}
-							if uikit.RenderPillButton(c, p, "sn-hosts-create-cancel", nil, i18n.T("t_sysnet_hosts_btn_cancel"), false) {
+							})
+
+							uikit.RenderPillButton(p, "sn-hosts-create-cancel", nil, i18n.T("t_sysnet_hosts_btn_cancel"), false, func() {
 								st.HostsAddingNew = false
 								st.HostsNewNameDraft = ""
-							}
+								m.sysnetRev.Bump()
+							})
 						})
 					})
-				}
+				})
 
-				ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-					ui.Column(c).Padding(9, 8).Gap(6).Children(func() {
-						// 系统基线只读项
-						baseMappings := sysnet.ParseHostsLines(st.HostsSystemBase, "System Hosts", sysNetHostsSystemBaseID)
-						baseSel := st.SelectedProfileID == sysNetHostsSystemBaseID
-						baseCard := ui.ButtonBase(c.Key("sn-hosts-sys-base")).FillWidth().Padding(9, 10).Radius(8).
-							Cursor(ui.CursorPointer).Label(i18n.T("t_sysnet_hosts_sys_base"))
-						if baseSel {
-							baseCard.Background(p.CardSelected).Border(1, p.BorderAccent)
-						} else if baseCard.Hovered() {
-							baseCard.Background(p.CardHover).Border(1, p.Border)
-						} else {
-							baseCard.Background(p.Card).Border(1, p.Border)
+				ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+					ui.DynamicOn(func() sysNetHostsListKey {
+						m.sysnetRev.Track()
+						return sysNetHostsListKey{
+							hostsVer:    st.HostsVer,
+							selectedID:  st.SelectedProfileID,
+							profilesLen: len(st.HostsProfiles),
+							baseLen:     len(st.HostsSystemBase),
+							locale:      m.effectiveLocale(),
 						}
-						baseCard.Children(func() {
-							ui.Column(c).FillWidth().Gap(4).Children(func() {
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-									ui.Icon(c, uikit.IconShield).Size(13, 13).TextColor(p.Cyan).Shrink(0)
-									ui.Text(c, i18n.T("t_sysnet_hosts_sys_base")).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-									uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextMuted, i18n.T("t_sysnet_hosts_readonly"))
-								})
-								ui.Text(c, i18n.Tf("t_sysnet_hosts_entries_count", i18n.Args{"count": len(baseMappings)})).
-									FontSize(p.FS(10.5)).TextColor(p.TextMuted).SingleLine()
-							})
-						})
-						if baseCard.Clicked() {
-							m.selectHostsProfile(sysNetHostsSystemBaseID)
-						}
-
-						// 分隔标题：自定义分组方案
-						ui.Row(c).FillWidth().Padding(6, 4, 2, 4).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, i18n.Tf("t_sysnet_hosts_profiles_section", i18n.Args{"count": len(st.HostsProfiles)})).
-								FontSize(p.FS(10.5)).FontWeight(p.FW(700)).TextColor(p.TextMuted)
-						})
-
-						if len(st.HostsProfiles) == 0 {
-							ui.Column(c).FillWidth().Padding(14, 10).Center().Gap(6).Children(func() {
-								ui.Text(c, i18n.T("t_sysnet_hosts_empty_profiles")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
-							})
-						}
-
-						for _, prof := range st.HostsProfiles {
-							profCopy := prof
-							sel := st.SelectedProfileID == profCopy.ID
-							maps := sysnet.ParseHostsLines(profCopy.Content, profCopy.Name, profCopy.ID)
-
-							card := ui.Column(c.Key("sn-hp-card-"+profCopy.ID)).FillWidth().Padding(8, 10).Gap(6).Radius(8)
-							if sel {
-								card.Background(p.CardSelected).Border(1, p.BorderAccent)
+					}, func(k sysNetHostsListKey) {
+						ui.Column().Style(s.Padding(9, 8), s.Gap(6)).Children(func() {
+							// 系统基线只读项
+							baseMappings := sysnet.ParseHostsLines(st.HostsSystemBase, "System Hosts", sysNetHostsSystemBaseID)
+							baseSel := k.selectedID == sysNetHostsSystemBaseID
+							baseBg, baseBorder := p.Card, p.Border
+							var baseHover s.Attr
+							if baseSel {
+								baseBg, baseBorder = p.CardSelected, p.BorderAccent
 							} else {
-								card.Background(p.Card).Border(1, p.Border)
+								baseHover = s.Hover(s.Background(p.CardHover))
 							}
-							card.Children(func() {
-								titleBtn := ui.ButtonBase(c.Key("sn-hp-sel-"+profCopy.ID)).FillWidth().Padding(1, 0).
-									Cursor(ui.CursorPointer).Label(profCopy.Name)
-								titleBtn.Children(func() {
-									ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-										dotCol := p.TextMuted
+							baseCard := ui.ButtonBase().Key("sn-hosts-sys-base").Style(
+								s.Width(s.Fill), s.Padding(9, 10), s.Radius(8), s.Cursor(s.CursorPointer),
+								s.Background(baseBg), s.BorderWidth(1), s.BorderColor(baseBorder), baseHover,
+							).Label(i18n.T("t_sysnet_hosts_sys_base"))
+							baseCard.Children(func() {
+								ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+										ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(13, 13), s.TextColor(p.Cyan), s.NoShrink(true))
+										ui.Text(i18n.T("t_sysnet_hosts_sys_base")).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+										uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, i18n.T("t_sysnet_hosts_readonly"))
+									})
+
+									ui.Text(i18n.Tf("t_sysnet_hosts_entries_count", i18n.Args{"count": len(baseMappings)})).
+										Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.SingleLine(true))
+								})
+							})
+							baseCard.OnClick(uikit.Action(func() {
+								m.selectHostsProfile(sysNetHostsSystemBaseID)
+							}))
+
+							// 分隔标题：自定义分组方案
+							ui.Row().Style(s.Width(s.Fill), s.Padding(6, 4, 2, 4), s.Align(s.Center)).Children(func() {
+								ui.Text(i18n.Tf("t_sysnet_hosts_profiles_section", i18n.Args{"count": len(st.HostsProfiles)})).
+									Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.TextMuted))
+							})
+
+							if len(st.HostsProfiles) == 0 {
+								ui.Column().Style(s.Width(s.Fill), s.Padding(14, 10), s.Align(s.Center), s.Justify(s.Center), s.Gap(6)).Children(func() {
+									ui.Text(i18n.T("t_sysnet_hosts_empty_profiles")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
+								})
+							}
+
+							for _, prof := range st.HostsProfiles {
+								profCopy := prof
+								sel := k.selectedID == profCopy.ID
+								maps := sysnet.ParseHostsLines(profCopy.Content, profCopy.Name, profCopy.ID)
+
+								cardBg, cardBorder := p.Card, p.Border
+								if sel {
+									cardBg, cardBorder = p.CardSelected, p.BorderAccent
+								}
+								card := ui.Column().Key("sn-hp-card-"+profCopy.ID).Style(
+									s.Width(s.Fill), s.Padding(8, 10), s.Gap(6), s.Radius(8),
+									s.Background(cardBg), s.BorderWidth(1), s.BorderColor(cardBorder),
+								)
+								card.Children(func() {
+									titleBtn := ui.ButtonBase().Key("sn-hp-sel-"+profCopy.ID).Style(s.Width(s.Fill), s.Padding(1, 0), s.Cursor(s.CursorPointer)).Label(profCopy.Name)
+									titleBtn.Children(func() {
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+											dotCol := p.TextMuted
+											if profCopy.Enabled {
+												dotCol = p.Success
+											}
+											ui.Box().Style(uikit.SizeAttr(7, 7), s.Radius(99), s.Background(dotCol), s.NoShrink(true))
+											ui.Text(profCopy.Name).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+											uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, i18n.Tf("t_sysnet_hosts_entries_count", i18n.Args{"count": len(maps)}))
+										})
+									})
+									titleBtn.OnClick(uikit.Action(func() {
+										m.selectHostsProfile(profCopy.ID)
+									}))
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+										toggleLbl := i18n.T("t_sysnet_hosts_state_off")
 										if profCopy.Enabled {
-											dotCol = p.Success
+											toggleLbl = i18n.T("t_sysnet_hosts_state_on")
 										}
-										ui.Box(c).Size(7, 7).Radius(99).Background(dotCol).Shrink(0)
-										ui.Text(c, profCopy.Name).FontSize(p.FS(12.5)).FontWeight(p.FW(600)).TextColor(p.Text).Grow(1).SingleLine()
-										uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextMuted, i18n.Tf("t_sysnet_hosts_entries_count", i18n.Args{"count": len(maps)}))
+										uikit.RenderToggleChip(p, "sn-hp-en-"+profCopy.ID, toggleLbl, profCopy.Enabled, func() {
+											m.toggleHostsProfileEnabled(profCopy.ID)
+										})
+
+										ui.Spacer()
+										uikit.RenderPillButton(p, "sn-hp-del-"+profCopy.ID, uikit.IconTrash, i18n.T("t_sysnet_hosts_btn_delete"), false, func() {
+											m.confirmDeleteHostsProfile(profCopy)
+										})
 									})
 								})
-								if titleBtn.Clicked() {
-									m.selectHostsProfile(profCopy.ID)
-								}
-
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-									toggleLbl := i18n.T("t_sysnet_hosts_state_off")
-									if profCopy.Enabled {
-										toggleLbl = i18n.T("t_sysnet_hosts_state_on")
-									}
-									if uikit.RenderToggleChip(c, p, "sn-hp-en-"+profCopy.ID, toggleLbl, profCopy.Enabled) {
-										m.toggleHostsProfileEnabled(profCopy.ID)
-									}
-									ui.Spacer(c)
-									if uikit.RenderPillButton(c, p, "sn-hp-del-"+profCopy.ID, uikit.IconTrash, i18n.T("t_sysnet_hosts_btn_delete"), false) {
-										m.confirmDeleteHostsProfile(profCopy)
-									}
-								})
-							})
-						}
+							}
+						})
 					})
 				})
 			})
 
 			// 右侧源码编辑区 / 系统基线预览区
-			ui.Column(c).Grow(1).MinWidth(0).MinHeight(0).Children(func() {
-				isBase := st.SelectedProfileID == sysNetHostsSystemBaseID
-				var activeProf *sysnet.HostsProfile
-				if !isBase {
-					if idx := st.findHostsProfileIndex(st.SelectedProfileID); idx >= 0 {
-						activeProf = &st.HostsProfiles[idx]
-					} else {
-						isBase = true
-					}
-				}
-
-				var parsed []sysnet.HostsMapping
-				headerTitle := i18n.T("t_sysnet_hosts_sys_base")
-				if isBase {
-					parsed = sysnet.ParseHostsLines(st.HostsSystemBase, "System Hosts", sysNetHostsSystemBaseID)
-				} else {
-					headerTitle = activeProf.Name
-					parsed = sysnet.ParseHostsLines(activeProf.Content, activeProf.Name, activeProf.ID)
-				}
-
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
 				// 右侧顶部操作头
-				ui.Row(c).Selectable().FillWidth().Padding(9, 13).Gap(8).AlignItems(ui.Center).Wrap().
-					Background(p.Card).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Shrink(0).Children(func() {
-					ui.Text(c, headerTitle).FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text).SingleLine()
-					if isBase {
-						uikit.RenderBadge(c, p, p.SurfaceSub, p.TextMuted, i18n.T("t_sysnet_hosts_readonly"))
-					} else if activeProf.Enabled {
-						uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_sysnet_hosts_state_on"))
-					} else {
-						uikit.RenderBadge(c, p, p.SurfaceSub, p.TextMuted, i18n.T("t_sysnet_hosts_state_off"))
+				ui.DynamicOn(func() sysNetHostsRightHeaderKey {
+					m.sysnetRev.Track()
+					return sysNetHostsRightHeaderKey{
+						hostsVer:   st.HostsVer,
+						selectedID: st.SelectedProfileID,
+						dirty:      st.HostsDirty,
+						saving:     st.HostsSaving,
+						locale:     m.effectiveLocale(),
 					}
-					uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_sysnet_hosts_entries_count", i18n.Args{"count": len(parsed)}))
+				}, func(k sysNetHostsRightHeaderKey) {
+					isBase, activeProf, parsed, headerTitle := resolveHostsSelection()
 
-					ui.Spacer(c)
+					ui.Row().Selectable().Style(s.Width(s.Fill), s.Padding(9, 13), s.Gap(8), s.Align(s.Center), s.Wrap(true), s.Background(p.Card), s.BorderColor(p.Divider), s.NoShrink(true), s.BorderWidth(0, 0, 1, 0)).Children(func() {
+						ui.Text(headerTitle).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
+						if isBase {
+							uikit.RenderBadge(p, p.SurfaceSub, p.TextMuted, i18n.T("t_sysnet_hosts_readonly"))
+						} else if activeProf.Enabled {
+							uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_sysnet_hosts_state_on"))
+						} else {
+							uikit.RenderBadge(p, p.SurfaceSub, p.TextMuted, i18n.T("t_sysnet_hosts_state_off"))
+						}
+						uikit.RenderTinyTag(p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_sysnet_hosts_entries_count", i18n.Args{"count": len(parsed)}))
 
-					if !isBase {
-						saveLbl := i18n.T("t_sysnet_hosts_btn_save_draft")
-						if st.HostsSaving {
-							saveLbl = i18n.T("t_sysnet_hosts_btn_saving")
+						ui.Spacer()
+
+						if !isBase {
+							saveLbl := i18n.T("t_sysnet_hosts_btn_save_draft")
+							if k.saving {
+								saveLbl = i18n.T("t_sysnet_hosts_btn_saving")
+							}
+							uikit.RenderPillButton(p, "sn-hosts-save-draft", uikit.IconCheck, saveLbl, k.dirty, func() {
+								if !st.HostsSaving {
+									m.saveHostsProfilesAsync(true)
+								} else {
+									uikit.MarkScopedUpdate()
+								}
+							})
 						}
-						if uikit.RenderPillButton(c, p, "sn-hosts-save-draft", uikit.IconCheck, saveLbl, st.HostsDirty) && !st.HostsSaving {
-							m.saveHostsProfilesAsync(true)
-						}
-					}
-					if uikit.RenderPillButton(c, p, "sn-hosts-copy-merged", uikit.IconCopy, i18n.T("t_sysnet_hosts_btn_copy_merged"), false) {
-						merged, _ := sysnet.MergeHostsContent(st.HostsSystemBase, st.HostsProfiles, runtime.GOOS == "windows")
-						m.copyTextToClipboard(i18n.T("t_sysnet_hosts_copy_merged_label"), merged)
-					}
+						uikit.RenderPillButton(p, "sn-hosts-copy-merged", uikit.IconCopy, i18n.T("t_sysnet_hosts_btn_copy_merged"), false, func() {
+							merged, _ := sysnet.MergeHostsContent(st.HostsSystemBase, st.HostsProfiles, runtime.GOOS == "windows")
+							m.copyTextToClipboard(i18n.T("t_sysnet_hosts_copy_merged_label"), merged)
+						})
+					})
 				})
 
-				// 编辑或只读正文区
-				if isBase {
-					ui.Row(c).FillWidth().Padding(7, 13).Gap(7).Background(p.SurfaceSub).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Icon(c, uikit.IconInfo).Size(13, 13).TextColor(p.Cyan).Shrink(0)
-						ui.Text(c, i18n.T("t_sysnet_hosts_sys_base_hint")).FontSize(p.FS(11)).TextColor(p.TextSecondary).Grow(1)
+				// 系统基线只读预览区（ScrollView 挂载在 DynamicOn 外部，纯函数 Text 绑定避免重建滚回顶部）
+				ui.Show(func() bool {
+					m.sysnetRev.Track()
+					isBase := st.SelectedProfileID == sysNetHostsSystemBaseID
+					if !isBase && st.findHostsProfileIndex(st.SelectedProfileID) < 0 {
+						isBase = true
+					}
+					return isBase
+				}, func() {
+					ui.Row().Style(s.Width(s.Fill), s.Padding(7, 13), s.Gap(7), s.Background(p.SurfaceSub), s.BorderColor(p.Divider), s.Align(s.Center), s.NoShrink(true), s.BorderWidth(0, 0, 1, 0)).Children(func() {
+						ui.Icon(uikit.IconInfo).Style(uikit.SizeAttr(13, 13), s.TextColor(p.Cyan), s.NoShrink(true))
+						ui.Text(i18n.T("t_sysnet_hosts_sys_base_hint")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary), s.Grow(1))
 					})
-					ui.Column(c).Grow(1).MinHeight(0).FillWidth().Background(p.CodeBg).Children(func() {
-						ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-							ui.Column(c).Selectable().FillWidth().Padding(12, 14).Direction(ui.LeftToRight).Children(func() {
-								baseContent := strings.TrimSpace(st.HostsSystemBase)
-								if baseContent == "" {
-									baseContent = i18n.T("t_sysnet_hosts_sys_base_empty")
-								}
-								ui.Text(c, baseContent).FontSize(p.FS(12)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text)
+
+					ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Background(p.CodeBg)).Children(func() {
+						ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+							ui.Column().Selectable().Style(s.Width(s.Fill), s.Padding(12, 14)).Direction(ui.LeftToRight).Children(func() {
+								ui.Text(func() string {
+									m.sysnetRev.Track()
+									baseContent := strings.TrimSpace(st.HostsSystemBase)
+									if baseContent == "" {
+										return i18n.T("t_sysnet_hosts_sys_base_empty")
+									}
+									return baseContent
+								}).Style(s.FontSize(p.FS(12)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text))
 							})
 						})
 					})
-				} else {
-					st.syncHostsEditorToSelected(false)
-					if st.HostsEditorState != nil {
-						st.HostsEditorState.Font = ui.Font{Family: p.Mono(), Size: p.FS(12.5), Weight: p.MonoWeight()}
-						ui.Column(c).Grow(1).FillWidth().MinHeight(0).Direction(ui.LeftToRight).Children(func() {
-							editor.View(c, st.HostsEditorState).Grow(1).FillWidth()
-						})
-					}
-				}
+				})
 
-				// 底部实时解析映射摘要条（高亮冲突域名）
-				if len(parsed) > 0 {
-					conflictSet := make(map[string]bool, len(st.HostsConflicts))
-					for _, cf := range st.HostsConflicts {
-						conflictSet[strings.ToLower(cf.Hostname)] = true
+				// 可编辑分组源码区：editor.View 仅在切换方案或重新创建 State 时挂载，避免编辑失焦
+				ui.DynamicOn(func() hostsEditorMountKey {
+					m.sysnetRev.Track()
+					isBase := st.SelectedProfileID == sysNetHostsSystemBaseID
+					if !isBase && st.findHostsProfileIndex(st.SelectedProfileID) < 0 {
+						isBase = true
 					}
-					ui.Row(c).Selectable().FillWidth().Padding(7, 12).Gap(6).Wrap().AlignItems(ui.Center).
-						Background(p.SurfaceSub).BorderWidth(1, 0, 0, 0).BorderColor(p.Divider).Shrink(0).Direction(ui.LeftToRight).Children(func() {
-						ui.Text(c, i18n.T("t_sysnet_hosts_parsed_label")).FontSize(p.FS(10.5)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Shrink(0)
-						limit := len(parsed)
-						if limit > 6 {
-							limit = 6
-						}
-						for i := 0; i < limit; i++ {
-							mp := parsed[i]
-							hasConflict := false
-							for _, h := range mp.Hostnames {
-								if conflictSet[strings.ToLower(h)] {
-									hasConflict = true
-									break
-								}
-							}
-							bg, fg := p.Card, p.TextSecondary
-							if hasConflict {
-								bg, fg = p.DangerSoft, p.Danger
-							}
-							label := fmt.Sprintf("%s -> %s", mp.IP, uikit.TruncateText(strings.Join(mp.Hostnames, ", "), 36))
-							uikit.RenderTinyTag(c, p, bg, fg, label)
-						}
-						if len(parsed) > limit {
-							uikit.RenderTinyTag(c, p, p.Card, p.TextMuted, fmt.Sprintf("+%d", len(parsed)-limit))
+					if !isBase {
+						st.syncHostsEditorToSelected(false)
+					}
+					return hostsEditorMountKey{
+						isBase:    isBase,
+						profileID: st.SelectedProfileID,
+						editorPtr: st.HostsEditorState,
+					}
+				}, func(k hostsEditorMountKey) {
+					if k.isBase || k.editorPtr == nil {
+						return
+					}
+
+					edState := k.editorPtr
+					edState.Font = editor.Font{Family: p.Mono(), Size: p.FS(12.5), Weight: p.MonoWeight()}
+					ui.Watch(edState.Version, func(_, _ uint64) {
+						prevConf := len(st.HostsConflicts)
+						st.syncHostsEditorBufferBack()
+						m.sysnetRev.Bump()
+						if len(st.HostsConflicts) != prevConf {
+							m.tabRev.Bump()
 						}
 					})
-				}
+					ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Direction(ui.LeftToRight).Children(func() {
+						editor.View(edState).Style(s.Grow(1), s.Width(s.Fill))
+					})
+				})
+
+				// 底部实时解析映射摘要条（高亮冲突域名）
+				ui.DynamicOn(func() sysNetHostsParsedKey {
+					m.sysnetRev.Track()
+					return sysNetHostsParsedKey{
+						hostsVer:     st.HostsVer,
+						selectedID:   st.SelectedProfileID,
+						conflictsLen: len(st.HostsConflicts),
+						locale:       m.effectiveLocale(),
+					}
+				}, func(_ sysNetHostsParsedKey) {
+					_, _, parsed, _ := resolveHostsSelection()
+					if len(parsed) > 0 {
+						conflictSet := make(map[string]bool, len(st.HostsConflicts))
+						for _, cf := range st.HostsConflicts {
+							conflictSet[strings.ToLower(cf.Hostname)] = true
+						}
+
+						ui.Row().Selectable().Style(s.Width(s.Fill), s.Padding(7, 12), s.Gap(6), s.Wrap(true), s.Align(s.Center), s.Background(p.SurfaceSub), s.BorderColor(p.Divider), s.NoShrink(true), s.BorderWidth(1, 0, 0, 0)).Direction(ui.LeftToRight).Children(func() {
+							ui.Text(i18n.T("t_sysnet_hosts_parsed_label")).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextMuted), s.NoShrink(true))
+							limit := len(parsed)
+							if limit > 6 {
+								limit = 6
+							}
+							for i := 0; i < limit; i++ {
+								mp := parsed[i]
+								hasConflict := false
+								for _, h := range mp.Hostnames {
+									if conflictSet[strings.ToLower(h)] {
+										hasConflict = true
+										break
+									}
+								}
+								bg, fg := p.Card, p.TextSecondary
+								if hasConflict {
+									bg, fg = p.DangerSoft, p.Danger
+								}
+								label := fmt.Sprintf("%s -> %s", mp.IP, uikit.TruncateText(strings.Join(mp.Hostnames, ", "), 36))
+								uikit.RenderTinyTag(p, bg, fg, label)
+							}
+							if len(parsed) > limit {
+								uikit.RenderTinyTag(p, p.Card, p.TextMuted, fmt.Sprintf("+%d", len(parsed)-limit))
+							}
+						})
+					}
+				})
 			})
 		})
 	})
@@ -679,596 +1152,898 @@ func (m *Module) renderSysNetHostsTab(c *ui.Context, p uikit.Palette) {
 
 // --- Tab 4: Windows WinINet 系统代理与高级网络工具箱 ---
 
-func (m *Module) renderSysNetToolsTab(c *ui.Context, p uikit.Palette) {
+func (m *Module) renderSysNetToolsTab(p uikit.Palette) {
 	m.ensureSysNetToolsLoaded(false)
 	st := m.ensureSysNetUI()
 
-	ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-		ui.Column(c).Selectable().FillWidth().Gap(10).Padding(0, 2, 16, 0).Children(func() {
+	ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Column().Selectable().Style(s.Width(s.Fill), s.Gap(10), s.Padding(0, 2, 16, 0)).Children(func() {
 			// 上半区：WinINet 系统代理实时读写面板
-			m.renderSysNetProxyCard(c, p, st)
+			m.renderSysNetProxyCard(p, st)
 
-			// 下半区：四合一高级网络工具箱（左右响应式分栏）
-			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Start).Wrap().Children(func() {
-				// 左栏：多 DNS 对比解析 + TLS 证书健康体检
-				ui.Column(c).Grow(1).MinWidth(380).Gap(10).Children(func() {
-					m.renderSysNetDNSCard(c, p, st)
-					m.renderSysNetTLSCard(c, p, st)
+			// 下半区：高级网络诊断工具箱（左右响应式分栏）
+			ui.Row().Style(s.Width(s.Fill), s.Gap(10), s.Align(s.Start), s.Wrap(true)).Children(func() {
+				// 左栏：多 DNS 对比 + TLS 证书体检 + ICMP Ping + 多端口检测 + CIDR 子网计算
+				ui.Column().Style(s.Grow(1), s.MinWidth(380), s.Gap(10)).Children(func() {
+					m.renderSysNetDNSCard(p, st)
+					m.renderSysNetTLSCard(p, st)
+					m.renderSysNetPingCard(p, st)
+					m.renderSysNetPortCheckCard(p, st)
+					m.renderSysNetSubnetCard(p, st)
 				})
 
-				// 右栏：连续 TCPing 采样 + 本机网卡与 TUN/WSL 虚拟适配器一览
-				ui.Column(c).Grow(1).MinWidth(380).Gap(10).Children(func() {
-					m.renderSysNetTCPingCard(c, p, st)
-					m.renderSysNetAdaptersCard(c, p, st)
+				// 右栏：连续 TCPing + 本机网卡一览 + 路由追踪 Traceroute + Wake-on-LAN 唤醒
+				ui.Column().Style(s.Grow(1), s.MinWidth(380), s.Gap(10)).Children(func() {
+					m.renderSysNetTCPingCard(p, st)
+					m.renderSysNetAdaptersCard(p, st)
+					m.renderSysNetTracerouteCard(p, st)
+					m.renderSysNetWoLCard(p, st)
 				})
 			})
 		})
 	})
 }
 
-func (m *Module) renderSysNetProxyCard(c *ui.Context, p uikit.Palette, st *sysNetUIState) {
-	ui.Column(c).FillWidth().Padding(11, 14).Gap(9).Radius(11).
-		Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-		// 标题栏 + 状态徽章 + 读写按钮
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-			ui.Icon(c, uikit.IconSliders).Size(15, 15).TextColor(p.Accent).Shrink(0)
-			ui.Text(c, i18n.T("t_sysnet_proxy_title")).FontSize(p.FS(13.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-			if !st.ProxySupported && st.ProxyLoaded {
-				uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.T("t_sysnet_proxy_badge_unsupported"))
-			} else if st.ProxyEnabled {
-				uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_sysnet_proxy_badge_on"))
-			} else {
-				uikit.RenderBadge(c, p, p.SurfaceSub, p.TextMuted, i18n.T("t_sysnet_proxy_badge_off"))
+func (m *Module) renderSysNetProxyCard(p uikit.Palette, st *sysNetUIState) {
+	ui.Column().Style(s.Width(s.Fill), s.Padding(11, 14), s.Gap(9), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+		// 标题栏 + 状态徽章 + 读写按钮 + 开关芯片与常见本地代理端口快填预设
+		ui.DynamicOn(func() sysNetProxyHeaderKey {
+			m.sysnetRev.Track()
+			return sysNetProxyHeaderKey{
+				proxyVer:  st.ProxyVer,
+				loaded:    st.ProxyLoaded,
+				loading:   st.ProxyLoading,
+				saving:    st.ProxySaving,
+				supported: st.ProxySupported,
+				enabled:   st.ProxyEnabled,
+				server:    strings.ToLower(strings.TrimSpace(st.ProxyServer)),
+				locale:    m.effectiveLocale(),
 			}
-			ui.Text(c, i18n.T("t_sysnet_proxy_instant_hint")).FontSize(p.FS(11)).TextColor(p.TextMuted)
-
-			ui.Spacer(c)
-
-			readLbl := i18n.T("t_sysnet_proxy_btn_read")
-			if st.ProxyLoading {
-				readLbl = i18n.T("t_sysnet_btn_scanning")
-			}
-			if uikit.RenderPillButton(c, p, "sn-proxy-read", uikit.IconRefresh, readLbl, false) && !st.ProxyLoading {
-				m.loadSystemProxyAsync()
-			}
-			applyLbl := i18n.T("t_sysnet_proxy_btn_apply")
-			if st.ProxySaving {
-				applyLbl = i18n.T("t_sysnet_proxy_btn_applying")
-			}
-			if uikit.RenderPrimaryAction(c, p, "sn-proxy-apply", uikit.IconCheck, applyLbl) && !st.ProxySaving {
-				m.applySystemProxyAsync()
-			}
-		})
-
-		// 开关芯片与常见本地代理端口快填预设
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-			if uikit.RenderToggleChip(c, p, "sn-proxy-on", i18n.T("t_sysnet_proxy_state_on"), st.ProxyEnabled) {
-				st.ProxyEnabled = true
-			}
-			if uikit.RenderToggleChip(c, p, "sn-proxy-off", i18n.T("t_sysnet_proxy_state_off"), !st.ProxyEnabled) {
-				st.ProxyEnabled = false
-			}
-
-			ui.Box(c).Width(1).Height(16).Background(p.Divider).Shrink(0)
-			ui.Text(c, i18n.T("t_sysnet_proxy_presets_label")).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextSecondary).Shrink(0)
-
-			presets := []struct {
-				id   string
-				addr string
-				name string
-			}{
-				{"clash", "127.0.0.1:7890", "Clash 7890"},
-				{"verge", "127.0.0.1:7897", "Verge 7897"},
-				{"v2ray", "127.0.0.1:10809", "v2rayN 10809"},
-				{"socks", "socks=127.0.0.1:10808", "SOCKS 10808"},
-			}
-			for _, pr := range presets {
-				if uikit.RenderToggleChip(c, p, "sn-pp-"+pr.id, pr.name, strings.EqualFold(strings.TrimSpace(st.ProxyServer), pr.addr)) {
-					st.ProxyServer = pr.addr
-					st.ProxyEnabled = true
-					if strings.TrimSpace(st.ProxyOverride) == "" {
-						st.ProxyOverride = sysnet.DefaultSystemProxyOverride
-					}
+		}, func(k sysNetProxyHeaderKey) {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+				ui.Icon(uikit.IconSliders).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Accent), s.NoShrink(true))
+				ui.Text(i18n.T("t_sysnet_proxy_title")).Style(s.FontSize(p.FS(13.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+				if !k.supported && k.loaded {
+					uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_sysnet_proxy_badge_unsupported"))
+				} else if k.enabled {
+					uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_sysnet_proxy_badge_on"))
+				} else {
+					uikit.RenderBadge(p, p.SurfaceSub, p.TextMuted, i18n.T("t_sysnet_proxy_badge_off"))
 				}
-			}
-			if uikit.RenderPillButton(c, p, "sn-pp-clear", nil, i18n.T("t_sysnet_proxy_preset_clear"), false) {
-				st.ProxyEnabled = false
-				st.ProxyServer = ""
-				st.ProxyPAC = ""
-			}
-		})
 
-		// 代理服务器与 PAC 地址输入行
-		ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
-			ui.Column(c).Grow(1).MinWidth(240).Gap(3).Children(func() {
-				ui.Text(c, i18n.T("t_sysnet_proxy_label_server")).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextSecondary)
-				box := ui.Row(c).FillWidth().Height(30).Padding(0, 9).Radius(7).Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Direction(ui.LeftToRight)
-				box.Children(func() {
-					ui.TextInputBase(c.Key("sn-proxy-server"), &st.ProxyServer).
-						Grow(1).MinWidth(0).FontSize(p.FS(12)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).
-						Placeholder("127.0.0.1:7890").Label(i18n.T("t_sysnet_proxy_label_server"))
+				ui.Text(i18n.T("t_sysnet_proxy_instant_hint")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted))
+				ui.Spacer()
+
+				readLbl := i18n.T("t_sysnet_proxy_btn_read")
+				if k.loading {
+					readLbl = i18n.T("t_sysnet_btn_scanning")
+				}
+				uikit.RenderPillButton(p, "sn-proxy-read", uikit.IconRefresh, readLbl, false, func() {
+					if !st.ProxyLoading {
+						m.loadSystemProxyAsync()
+					} else {
+						uikit.MarkScopedUpdate()
+					}
+				})
+
+				applyLbl := i18n.T("t_sysnet_proxy_btn_apply")
+				if k.saving {
+					applyLbl = i18n.T("t_sysnet_proxy_btn_applying")
+				}
+				uikit.RenderPrimaryAction(p, "sn-proxy-apply", uikit.IconCheck, applyLbl, func() {
+					if !st.ProxySaving {
+						m.applySystemProxyAsync()
+					} else {
+						uikit.MarkScopedUpdate()
+					}
 				})
 			})
-			ui.Column(c).Grow(1).MinWidth(240).Gap(3).Children(func() {
-				ui.Text(c, i18n.T("t_sysnet_proxy_label_pac")).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextSecondary)
-				box := ui.Row(c).FillWidth().Height(30).Padding(0, 9).Radius(7).Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Direction(ui.LeftToRight)
+
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+				uikit.RenderToggleChip(p, "sn-proxy-on", i18n.T("t_sysnet_proxy_state_on"), k.enabled, func() {
+					st.ProxyEnabled = true
+					st.ProxyVer++
+					m.sysnetRev.Bump()
+				})
+
+				uikit.RenderToggleChip(p, "sn-proxy-off", i18n.T("t_sysnet_proxy_state_off"), !k.enabled, func() {
+					st.ProxyEnabled = false
+					st.ProxyVer++
+					m.sysnetRev.Bump()
+				})
+
+				ui.Box().Style(s.Width(1), s.Height(16), s.Background(p.Divider), s.NoShrink(true))
+				ui.Text(i18n.T("t_sysnet_proxy_presets_label")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.NoShrink(true))
+
+				presets := []struct {
+					id   string
+					addr string
+					name string
+				}{
+					{"clash", "127.0.0.1:7890", "Clash 7890"},
+					{"verge", "127.0.0.1:7897", "Verge 7897"},
+					{"v2ray", "127.0.0.1:10809", "v2rayN 10809"},
+					{"socks", "socks=127.0.0.1:10808", "SOCKS 10808"},
+				}
+				for _, pr := range presets {
+					prItem := pr
+					uikit.RenderToggleChip(p, "sn-pp-"+prItem.id, prItem.name, strings.EqualFold(k.server, prItem.addr), func() {
+						st.ProxyServer = prItem.addr
+						st.ProxyEnabled = true
+						if strings.TrimSpace(st.ProxyOverride) == "" {
+							st.ProxyOverride = sysnet.DefaultSystemProxyOverride
+						}
+						st.ProxyVer++
+						m.sysnetRev.Bump()
+					})
+				}
+				uikit.RenderPillButton(p, "sn-pp-clear", nil, i18n.T("t_sysnet_proxy_preset_clear"), false, func() {
+					st.ProxyEnabled = false
+					st.ProxyServer = ""
+					st.ProxyPAC = ""
+					st.ProxyVer++
+					m.sysnetRev.Bump()
+				})
+			})
+		})
+
+		// 代理服务器与 PAC 地址输入行（独立挂载，输入不丢焦点）
+		ui.Row().Style(s.Width(s.Fill), s.Gap(10), s.Wrap(true)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(240), s.Gap(3)).Children(func() {
+				ui.Text(i18n.T("t_sysnet_proxy_label_server")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
+				box := ui.Row().Style(s.Width(s.Fill), s.Height(30), s.Padding(0, 9), s.Radius(7), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Direction(ui.LeftToRight)
 				box.Children(func() {
-					ui.TextInputBase(c.Key("sn-proxy-pac"), &st.ProxyPAC).
-						Grow(1).MinWidth(0).FontSize(p.FS(12)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).
-						Placeholder("http://127.0.0.1:7890/pac").Label(i18n.T("t_sysnet_proxy_label_pac"))
+					serverSig := bindSyncedStringOn(&m.sysnetRev, &st.ProxyServer, func(_ string) {
+						st.ProxyVer++
+						m.sysnetRev.Bump()
+					})
+					ui.TextInputBase(serverSig).
+						Placeholder("127.0.0.1:7890").
+						Key("sn-proxy-server").
+						Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(12)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
+						Label(i18n.T("t_sysnet_proxy_label_server"))
+				})
+			})
+			ui.Column().Style(s.Grow(1), s.MinWidth(240), s.Gap(3)).Children(func() {
+				ui.Text(i18n.T("t_sysnet_proxy_label_pac")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
+				box := ui.Row().Style(s.Width(s.Fill), s.Height(30), s.Padding(0, 9), s.Radius(7), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Direction(ui.LeftToRight)
+				box.Children(func() {
+					pacSig := bindSyncedStringOn(&m.sysnetRev, &st.ProxyPAC)
+					ui.TextInputBase(pacSig).
+						Placeholder("http://127.0.0.1:7890/pac").
+						Key("sn-proxy-pac").
+						Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(12)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
+						Label(i18n.T("t_sysnet_proxy_label_pac"))
 				})
 			})
 		})
 
 		// 绕过例外地址输入行
-		ui.Column(c).FillWidth().Gap(3).Children(func() {
-			ui.Text(c, i18n.T("t_sysnet_proxy_label_override")).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextSecondary)
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-				box := ui.Row(c).Grow(1).MinWidth(260).Height(30).Padding(0, 9).Radius(7).Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Direction(ui.LeftToRight)
+		ui.Column().Style(s.Width(s.Fill), s.Gap(3)).Children(func() {
+			ui.Text(i18n.T("t_sysnet_proxy_label_override")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
+			ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center), s.Wrap(true)).Children(func() {
+				box := ui.Row().Style(s.Grow(1), s.MinWidth(260), s.Height(30), s.Padding(0, 9), s.Radius(7), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Direction(ui.LeftToRight)
 				box.Children(func() {
-					ui.TextInputBase(c.Key("sn-proxy-override"), &st.ProxyOverride).
-						Grow(1).MinWidth(0).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).
-						Placeholder(sysnet.DefaultSystemProxyOverride).Label(i18n.T("t_sysnet_proxy_label_override"))
+					overrideSig := bindSyncedStringOn(&m.sysnetRev, &st.ProxyOverride)
+					ui.TextInputBase(overrideSig).
+						Placeholder(sysnet.DefaultSystemProxyOverride).
+						Key("sn-proxy-override").
+						Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
+						Label(i18n.T("t_sysnet_proxy_label_override"))
 				})
-				if uikit.RenderPillButton(c, p, "sn-proxy-def-bypass", nil, i18n.T("t_sysnet_proxy_btn_default_bypass"), false) {
+				uikit.RenderPillButton(p, "sn-proxy-def-bypass", nil, i18n.T("t_sysnet_proxy_btn_default_bypass"), false, func() {
 					st.ProxyOverride = sysnet.DefaultSystemProxyOverride
-				}
+					st.ProxyVer++
+					m.sysnetRev.Bump()
+				})
 			})
 		})
 
-		if st.ProxyErr != "" {
-			ui.Row(c).FillWidth().Padding(6, 10).Gap(7).Radius(7).Background(p.DangerSoft).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, uikit.IconAlert).Size(13.5, 13.5).TextColor(p.Danger).Shrink(0)
-				ui.Text(c, st.ProxyErr).FontSize(p.FS(11.5)).TextColor(p.Danger).Grow(1)
+		ui.Show(func() bool {
+			m.sysnetRev.Track()
+			return st.ProxyErr != ""
+		}, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Padding(6, 10), s.Gap(7), s.Radius(7), s.Background(p.DangerSoft), s.Align(s.Center)).Children(func() {
+				ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(13.5, 13.5), s.TextColor(p.Danger), s.NoShrink(true))
+				ui.Text(func() string {
+					m.sysnetRev.Track()
+					return st.ProxyErr
+				}).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger), s.Grow(1))
 			})
-		}
+		})
 	})
 }
 
-func (m *Module) renderSysNetDNSCard(c *ui.Context, p uikit.Palette, st *sysNetUIState) {
-	ui.Column(c).FillWidth().Padding(11, 14).Gap(8).Radius(11).
-		Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(7).Wrap().Children(func() {
-			ui.Icon(c, uikit.IconGlobe).Size(14.5, 14.5).TextColor(p.Cyan).Shrink(0)
-			ui.Text(c, i18n.T("t_sysnet_dns_title")).FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text)
-			ui.Text(c, i18n.T("t_sysnet_dns_hint")).FontSize(p.FS(10.5)).TextColor(p.TextMuted)
+func (m *Module) renderSysNetDNSCard(p uikit.Palette, st *sysNetUIState) {
+	ui.Column().Style(s.Width(s.Fill), s.Padding(11, 14), s.Gap(8), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7), s.Wrap(true)).Children(func() {
+			ui.Icon(uikit.IconGlobe).Style(uikit.SizeAttr(14.5, 14.5), s.TextColor(p.Cyan), s.NoShrink(true))
+			ui.Text(i18n.T("t_sysnet_dns_title")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+			ui.Text(i18n.T("t_sysnet_dns_hint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted))
 		})
 
-		ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {
-			box := ui.Row(c).Grow(1).MinWidth(0).Height(30).Padding(0, 9).Radius(7).Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Direction(ui.LeftToRight)
+		ui.Row().Style(s.Width(s.Fill), s.Gap(7), s.Align(s.Center)).Children(func() {
+			box := ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Height(30), s.Padding(0, 9), s.Radius(7), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Direction(ui.LeftToRight)
 			box.Children(func() {
-				inp := ui.TextInputBase(c.Key("sn-dns-domain"), &st.DNSDomain).
-					Grow(1).MinWidth(0).FontSize(p.FS(12)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).
-					Placeholder("github.com").Label(i18n.T("t_sysnet_dns_title"))
-				if inp.Shortcut(0, ui.KeyEnter) && !st.DNSRunning {
-					m.runDNSCompareAsync()
-				}
-			})
-			btnLbl := i18n.T("t_sysnet_dns_btn_run")
-			if st.DNSRunning {
-				btnLbl = i18n.T("t_sysnet_dns_btn_running")
-			}
-			if uikit.RenderPrimaryAction(c, p, "sn-dns-go", uikit.IconGlobe, btnLbl) && !st.DNSRunning {
-				m.runDNSCompareAsync()
-			}
-		})
-
-		// 快捷域名芯片
-		ui.Row(c).FillWidth().Gap(5).Wrap().Direction(ui.LeftToRight).Children(func() {
-			for _, dom := range []string{"github.com", "api.openai.com", "registry.npmjs.org", "claude.ai"} {
-				if uikit.RenderToggleChip(c, p, "sn-dns-q-"+dom, dom, strings.EqualFold(strings.TrimSpace(st.DNSDomain), dom)) {
-					st.DNSDomain = dom
-					m.runDNSCompareAsync()
-				}
-			}
-		})
-
-		if len(st.DNSResults) == 0 {
-			ui.Text(c, i18n.T("t_sysnet_dns_empty")).FontSize(p.FS(11.5)).TextColor(p.TextMuted).Padding(4, 0)
-			return
-		}
-
-		ui.Column(c).FillWidth().Gap(5).Children(func() {
-			for _, r := range st.DNSResults {
-				rCopy := r
-				serverLbl := rCopy.ServerName
-				if rCopy.ServerID == "system" {
-					serverLbl = i18n.T("t_sysnet_dns_server_system")
-				}
-				ui.Row(c.Key("sn-dns-r-"+rCopy.ServerID)).FillWidth().Padding(7, 10).Gap(8).Radius(8).
-					Background(p.SurfaceSub).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
-					ui.Column(c).Width(m.kvLabelWidth(118, 134)).Shrink(0).Gap(1).Children(func() {
-						ui.Text(c, serverLbl).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine()
-						if rCopy.ServerAddr != "" {
-							ui.Text(c, rCopy.ServerAddr).FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextMuted).Direction(ui.LeftToRight).SingleLine()
-						}
-					})
-
-					ui.Column(c).Grow(1).MinWidth(0).Gap(1).Direction(ui.LeftToRight).Children(func() {
-						if rCopy.Error != "" {
-							ui.Text(c, rCopy.Error).FontSize(p.FS(11)).TextColor(p.Danger).SingleLine()
-						} else if len(rCopy.IPs) == 0 {
-							ui.Text(c, "--").FontSize(p.FS(11)).TextColor(p.TextMuted).SingleLine()
+				domainSig := bindSyncedStringOn(&m.sysnetRev, &st.DNSDomain, func(_ string) {
+					m.sysnetRev.Bump()
+				})
+				ui.TextInputBase(domainSig).
+					Placeholder("github.com").
+					OnSubmit(uikit.Action(func() {
+						if !st.DNSRunning {
+							m.runDNSCompareAsync()
 						} else {
-							ui.Text(c, strings.Join(rCopy.IPs, ", ")).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).SingleLine()
+							uikit.MarkScopedUpdate()
 						}
-					})
-
-					ui.Box(c).Direction(ui.LeftToRight).Shrink(0).Children(func() {
-						uikit.RenderTinyTag(c, p, p.Card, p.TextSecondary, fmt.Sprintf("%d ms", rCopy.LatencyMs))
-					})
-
-					if rCopy.Error != "" {
-						uikit.RenderTinyTag(c, p, p.DangerSoft, p.Danger, i18n.T("t_sysnet_dns_badge_err"))
-					} else if rCopy.Suspicious {
-						uikit.RenderTinyTag(c, p, p.DangerSoft, p.Danger, i18n.T("t_sysnet_dns_badge_suspicious"))
-					} else if rCopy.Differs {
-						uikit.RenderTinyTag(c, p, p.WarningSoft, p.Warning, i18n.T("t_sysnet_dns_badge_diff"))
+					})).
+					Key("sn-dns-domain").
+					Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(12)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
+					Label(i18n.T("t_sysnet_dns_title"))
+			})
+			ui.DynamicOn(func() struct {
+				running bool
+				locale  string
+			} {
+				m.sysnetRev.Track()
+				return struct {
+					running bool
+					locale  string
+				}{running: st.DNSRunning, locale: m.effectiveLocale()}
+			}, func(k struct {
+				running bool
+				locale  string
+			}) {
+				btnLbl := i18n.T("t_sysnet_dns_btn_run")
+				if k.running {
+					btnLbl = i18n.T("t_sysnet_dns_btn_running")
+				}
+				uikit.RenderPrimaryAction(p, "sn-dns-go", uikit.IconGlobe, btnLbl, func() {
+					if !st.DNSRunning {
+						m.runDNSCompareAsync()
 					} else {
-						uikit.RenderTinyTag(c, p, p.SuccessSoft, p.Success, i18n.T("t_sysnet_dns_badge_ok"))
-					}
-
-					if len(rCopy.IPs) > 0 {
-						if uikit.RenderPillButton(c, p, "sn-dns-cp-"+rCopy.ServerID, uikit.IconCopy, i18n.T("t_sysnet_btn_copy"), false) {
-							m.copyTextToClipboard(serverLbl, strings.Join(rCopy.IPs, "\n"))
-						}
+						uikit.MarkScopedUpdate()
 					}
 				})
-			}
-		})
-	})
-}
-
-func (m *Module) renderSysNetTCPingCard(c *ui.Context, p uikit.Palette, st *sysNetUIState) {
-	ui.Column(c).FillWidth().Padding(11, 14).Gap(8).Radius(11).
-		Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(7).Wrap().Children(func() {
-			ui.Icon(c, uikit.IconBolt).Size(14.5, 14.5).TextColor(p.Accent).Shrink(0)
-			ui.Text(c, i18n.T("t_sysnet_tcping_title")).FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text)
-			ui.Text(c, i18n.T("t_sysnet_tcping_hint")).FontSize(p.FS(10.5)).TextColor(p.TextMuted)
+			})
 		})
 
-		ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
-			box := ui.Row(c).Grow(1).MinWidth(160).Height(30).Padding(0, 9).Radius(7).Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Direction(ui.LeftToRight)
-			box.Children(func() {
-				inp := ui.TextInputBase(c.Key("sn-tcping-target"), &st.TCPingTarget).
-					Grow(1).MinWidth(0).FontSize(p.FS(12)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).
-					Placeholder("1.1.1.1:443").Label(i18n.T("t_sysnet_tcping_title"))
-				if inp.Shortcut(0, ui.KeyEnter) && !st.TCPingRunning {
-					m.startTCPingAsync()
+		ui.DynamicOn(func() struct {
+			ver    uint64
+			domain string
+			locale string
+		} {
+			m.sysnetRev.Track()
+			return struct {
+				ver    uint64
+				domain string
+				locale string
+			}{ver: st.DNSVer, domain: strings.ToLower(strings.TrimSpace(st.DNSDomain)), locale: m.effectiveLocale()}
+		}, func(k struct {
+			ver    uint64
+			domain string
+			locale string
+		}) {
+			// 快捷域名芯片
+			ui.Row().Style(s.Width(s.Fill), s.Gap(5), s.Wrap(true)).Direction(ui.LeftToRight).Children(func() {
+				for _, dom := range []string{"github.com", "api.openai.com", "registry.npmjs.org", "claude.ai"} {
+					domVal := dom
+					uikit.RenderToggleChip(p, "sn-dns-q-"+domVal, domVal, strings.EqualFold(k.domain, domVal), func() {
+						st.DNSDomain = domVal
+						m.runDNSCompareAsync()
+					})
 				}
 			})
-			for _, rnd := range []int{4, 6, 10} {
-				if uikit.RenderToggleChip(c, p, fmt.Sprintf("sn-tcp-r-%d", rnd), i18n.Tf("t_sysnet_tcping_rounds", i18n.Args{"n": rnd}), st.TCPingRounds == rnd) && !st.TCPingRunning {
-					st.TCPingRounds = rnd
-				}
+
+			if len(st.DNSResults) == 0 {
+				ui.Text(i18n.T("t_sysnet_dns_empty")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted), s.Padding(4, 0))
+				return
 			}
-			if st.TCPingRunning {
-				if uikit.RenderDangerAction(c, p, "sn-tcping-stop", uikit.IconStop, i18n.T("t_sysnet_tcping_btn_stop")) {
-					m.stopTCPing()
-				}
-			} else {
-				if uikit.RenderPrimaryAction(c, p, "sn-tcping-start", uikit.IconPlay, i18n.T("t_sysnet_tcping_btn_start")) {
-					m.startTCPingAsync()
-				}
-			}
-		})
 
-		if st.TCPingSummary.Sent == 0 {
-			ui.Text(c, i18n.T("t_sysnet_tcping_empty")).FontSize(p.FS(11.5)).TextColor(p.TextMuted).Padding(4, 0)
-			return
-		}
+			ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+				for _, r := range st.DNSResults {
+					rCopy := r
+					serverLbl := rCopy.ServerName
+					if rCopy.ServerID == "system" {
+						serverLbl = i18n.T("t_sysnet_dns_server_system")
+					}
 
-		// 统计摘要条
-		sum := st.TCPingSummary
-		lossCol := p.Success
-		if sum.LossPct > 0 {
-			lossCol = p.Danger
-		}
-		ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
-			m.renderSysNetMiniStat(c, p, i18n.T("t_sysnet_tcping_stat_recv"), fmt.Sprintf("%d/%d", sum.Received, sum.Sent), p.Text)
-			m.renderSysNetMiniStat(c, p, i18n.T("t_sysnet_tcping_stat_loss"), fmt.Sprintf("%.0f%%", sum.LossPct), lossCol)
-			m.renderSysNetMiniStat(c, p, i18n.T("t_sysnet_tcping_stat_min"), fmt.Sprintf("%.1f ms", sum.MinMs), p.Success)
-			m.renderSysNetMiniStat(c, p, i18n.T("t_sysnet_tcping_stat_avg"), fmt.Sprintf("%.1f ms", sum.AvgMs), p.Accent)
-			m.renderSysNetMiniStat(c, p, i18n.T("t_sysnet_tcping_stat_max"), fmt.Sprintf("%.1f ms", sum.MaxMs), p.Warning)
-		})
-
-		// 逐轮采样延迟条
-		maxBarMs := sum.MaxMs
-		if maxBarMs < 30 {
-			maxBarMs = 30
-		}
-		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			for _, smp := range st.TCPingSamples {
-				ui.Row(c.Key(fmt.Sprintf("sn-tcping-s-%d", smp.Seq))).FillWidth().Padding(5, 9).Gap(8).Radius(7).
-					Background(p.SurfaceSub).AlignItems(ui.Center).Direction(ui.LeftToRight).Children(func() {
-					ui.Text(c, fmt.Sprintf("#%d", smp.Seq)).Width(26).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoFW(600)).TextColor(p.TextMuted).Shrink(0)
-					if smp.Reachable {
-						ratio := uikit.Clamp01Float32(float32(smp.LatencyMs / maxBarMs))
-						if ratio < 0.06 {
-							ratio = 0.06
-						}
-						barCol := p.Success
-						if smp.LatencyMs > 250 {
-							barCol = p.Danger
-						} else if smp.LatencyMs > 120 {
-							barCol = p.Warning
-						}
-						ui.Box(c).Grow(1).MinWidth(40).Height(7).Radius(99).Background(p.Card).Clip().Children(func() {
-							ui.Box(c).WidthPercent(ratio * 100).FillHeight().Radius(99).Background(barCol)
+					ui.Row().Key("sn-dns-r-"+rCopy.ServerID).Style(s.Width(s.Fill), s.Padding(7, 10), s.Gap(8), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Children(func() {
+						ui.Column().Style(s.Width(m.kvLabelWidth(118, 134)), s.NoShrink(true), s.Gap(1)).Children(func() {
+							ui.Text(serverLbl).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
+							if rCopy.ServerAddr != "" {
+								ui.Text(rCopy.ServerAddr).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+							}
 						})
-						ui.Text(c, fmt.Sprintf("%.1f ms", smp.LatencyMs)).Width(66).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoFW(700)).FontFeatures("tnum").TextColor(barCol).Shrink(0)
-					} else {
-						ui.Text(c, firstNonEmpty(smp.Error, "timeout")).FontSize(p.FS(11)).TextColor(p.Danger).Grow(1).SingleLine()
-						uikit.RenderTinyTag(c, p, p.DangerSoft, p.Danger, i18n.T("t_sysnet_tcping_fail"))
-					}
-				})
-			}
+
+						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Direction(ui.LeftToRight).Children(func() {
+							if rCopy.Error != "" {
+								ui.Text(rCopy.Error).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger), s.SingleLine(true))
+							} else if len(rCopy.IPs) == 0 {
+								ui.Text("--").Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted), s.SingleLine(true))
+							} else {
+								ui.Text(strings.Join(rCopy.IPs, ", ")).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text), s.SingleLine(true))
+							}
+						})
+
+						ui.Box().Direction(ui.LeftToRight).Style(s.NoShrink(true)).Children(func() {
+							uikit.RenderTinyTag(p, p.Card, p.TextSecondary, fmt.Sprintf("%d ms", rCopy.LatencyMs))
+						})
+
+						if rCopy.Error != "" {
+							uikit.RenderTinyTag(p, p.DangerSoft, p.Danger, i18n.T("t_sysnet_dns_badge_err"))
+						} else if rCopy.Suspicious {
+							uikit.RenderTinyTag(p, p.DangerSoft, p.Danger, i18n.T("t_sysnet_dns_badge_suspicious"))
+						} else if rCopy.Differs {
+							uikit.RenderTinyTag(p, p.WarningSoft, p.Warning, i18n.T("t_sysnet_dns_badge_diff"))
+						} else {
+							uikit.RenderTinyTag(p, p.SuccessSoft, p.Success, i18n.T("t_sysnet_dns_badge_ok"))
+						}
+
+						if len(rCopy.IPs) > 0 {
+							uikit.RenderPillButton(p, "sn-dns-cp-"+rCopy.ServerID, uikit.IconCopy, i18n.T("t_sysnet_btn_copy"), false, func() {
+								m.copyTextToClipboard(serverLbl, strings.Join(rCopy.IPs, "\n"))
+							})
+						}
+					})
+				}
+			})
 		})
 	})
 }
 
-func (m *Module) renderSysNetMiniStat(c *ui.Context, p uikit.Palette, label, value string, fg ui.Color) {
-	ui.Column(c).Grow(1).MinWidth(68).Padding(6, 8).Gap(1).Radius(7).Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-		ui.Text(c, label).FontSize(p.FS(10)).TextColor(p.TextMuted).SingleLine()
-		ui.Text(c, value).FontSize(p.FS(12)).Font(p.Mono()).FontWeight(p.MonoFW(700)).FontFeatures("tnum").TextColor(fg).Direction(ui.LeftToRight).SingleLine()
-	})
-}
-
-func (m *Module) renderSysNetTLSCard(c *ui.Context, p uikit.Palette, st *sysNetUIState) {
-	ui.Column(c).FillWidth().Padding(11, 14).Gap(8).Radius(11).
-		Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(7).Wrap().Children(func() {
-			ui.Icon(c, uikit.IconShield).Size(14.5, 14.5).TextColor(p.Success).Shrink(0)
-			ui.Text(c, i18n.T("t_sysnet_tls_title")).FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text)
-			ui.Text(c, i18n.T("t_sysnet_tls_hint")).FontSize(p.FS(10.5)).TextColor(p.TextMuted)
+func (m *Module) renderSysNetTCPingCard(p uikit.Palette, st *sysNetUIState) {
+	ui.Column().Style(s.Width(s.Fill), s.Padding(11, 14), s.Gap(8), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7), s.Wrap(true)).Children(func() {
+			ui.Icon(uikit.IconBolt).Style(uikit.SizeAttr(14.5, 14.5), s.TextColor(p.Accent), s.NoShrink(true))
+			ui.Text(i18n.T("t_sysnet_tcping_title")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+			ui.Text(i18n.T("t_sysnet_tcping_hint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted))
 		})
 
-		ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {
-			box := ui.Row(c).Grow(1).MinWidth(0).Height(30).Padding(0, 9).Radius(7).Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Direction(ui.LeftToRight)
+		ui.Row().Style(s.Width(s.Fill), s.Gap(7), s.Align(s.Center), s.Wrap(true)).Children(func() {
+			box := ui.Row().Style(s.Grow(1), s.MinWidth(160), s.Height(30), s.Padding(0, 9), s.Radius(7), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Direction(ui.LeftToRight)
 			box.Children(func() {
-				inp := ui.TextInputBase(c.Key("sn-tls-target"), &st.TLSTarget).
-					Grow(1).MinWidth(0).FontSize(p.FS(12)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).
-					Placeholder("api.openai.com:443").Label(i18n.T("t_sysnet_tls_title"))
-				if inp.Shortcut(0, ui.KeyEnter) && !st.TLSRunning {
-					m.inspectTLSCertAsync()
-				}
-			})
-			btnLbl := i18n.T("t_sysnet_tls_btn_run")
-			if st.TLSRunning {
-				btnLbl = i18n.T("t_sysnet_tls_btn_running")
-			}
-			if uikit.RenderPrimaryAction(c, p, "sn-tls-go", uikit.IconShield, btnLbl) && !st.TLSRunning {
-				m.inspectTLSCertAsync()
-			}
-		})
-
-		ui.Row(c).FillWidth().Gap(5).Wrap().Direction(ui.LeftToRight).Children(func() {
-			for _, tgt := range []string{"api.openai.com:443", "api.anthropic.com:443", "github.com:443"} {
-				if uikit.RenderToggleChip(c, p, "sn-tls-q-"+tgt, tgt, strings.EqualFold(strings.TrimSpace(st.TLSTarget), tgt)) {
-					st.TLSTarget = tgt
-					m.inspectTLSCertAsync()
-				}
-			}
-		})
-
-		if st.TLSErr != "" {
-			ui.Row(c).FillWidth().Padding(6, 10).Gap(7).Radius(7).Background(p.DangerSoft).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, uikit.IconAlert).Size(13.5, 13.5).TextColor(p.Danger).Shrink(0)
-				ui.Text(c, st.TLSErr).FontSize(p.FS(11.5)).TextColor(p.Danger).Grow(1)
-			})
-			return
-		}
-
-		info := st.TLSResult
-		if info == nil {
-			ui.Text(c, i18n.T("t_sysnet_tls_empty")).FontSize(p.FS(11.5)).TextColor(p.TextMuted).Padding(4, 0)
-			return
-		}
-
-		// 证书有效期与验证状态横幅
-		statusBg, statusFg := p.SuccessSoft, p.Success
-		daysLbl := i18n.Tf("t_sysnet_tls_days_ok", i18n.Args{"days": info.DaysRemaining})
-		if info.Expired {
-			statusBg, statusFg = p.DangerSoft, p.Danger
-			daysLbl = i18n.T("t_sysnet_tls_expired")
-		} else if info.ExpiringSoon {
-			statusBg, statusFg = p.WarningSoft, p.Warning
-			daysLbl = i18n.Tf("t_sysnet_tls_expiring_soon", i18n.Args{"days": info.DaysRemaining})
-		}
-
-		ui.Row(c).FillWidth().Padding(7, 10).Gap(7).Radius(8).Background(statusBg).Border(1, statusFg.Alpha(0.32)).AlignItems(ui.Center).Wrap().Children(func() {
-			uikit.RenderBadge(c, p, p.Card, statusFg, daysLbl)
-			if info.Verified {
-				uikit.RenderBadge(c, p, p.Card, p.Success, i18n.T("t_sysnet_tls_verified"))
-			} else {
-				uikit.RenderBadge(c, p, p.Card, p.Danger, i18n.T("t_sysnet_tls_unverified"))
-			}
-			ui.Box(c).Direction(ui.LeftToRight).Shrink(0).Children(func() {
-				uikit.RenderTinyTag(c, p, p.Card, p.TextSecondary, info.TLSVersion)
-			})
-			ui.Box(c).Direction(ui.LeftToRight).Shrink(0).Children(func() {
-				uikit.RenderTinyTag(c, p, p.Card, p.TextMuted, fmt.Sprintf("%d ms", info.HandshakeMs))
-			})
-		})
-
-		if !info.Verified && info.VerifyError != "" {
-			ui.Text(c, info.VerifyError).FontSize(p.FS(11)).TextColor(p.Danger)
-		}
-
-		// 证书核心字段详情
-		ui.Column(c).FillWidth().Padding(8, 10).Gap(5).Radius(8).Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-			m.renderSysNetTLSKVRow(c, p, i18n.T("t_sysnet_tls_field_subject"), info.Subject)
-			m.renderSysNetTLSKVRow(c, p, i18n.T("t_sysnet_tls_field_issuer"), info.Issuer)
-			validRange := fmt.Sprintf("%s  ->  %s", info.NotBefore.Format("2006-01-02"), info.NotAfter.Format("2006-01-02"))
-			m.renderSysNetTLSKVRow(c, p, i18n.T("t_sysnet_tls_field_validity"), validRange)
-			if info.CipherSuite != "" {
-				m.renderSysNetTLSKVRow(c, p, i18n.T("t_sysnet_tls_field_cipher"), info.CipherSuite)
-			}
-			if len(info.SANs) > 0 {
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Start).Children(func() {
-					ui.Text(c, i18n.T("t_sysnet_tls_field_sans")).Width(m.kvLabelWidth(82, 112)).FontSize(p.FS(11)).TextColor(p.TextMuted).Shrink(0)
-					ui.Row(c).Grow(1).MinWidth(0).Gap(4).Wrap().Direction(ui.LeftToRight).Children(func() {
-						limit := len(info.SANs)
-						if limit > 8 {
-							limit = 8
+				tcpingSig := bindSyncedStringOn(&m.sysnetRev, &st.TCPingTarget)
+				ui.TextInputBase(tcpingSig).
+					Placeholder("1.1.1.1:443").
+					OnSubmit(uikit.Action(func() {
+						if !st.TCPingRunning {
+							m.startTCPingAsync()
+						} else {
+							uikit.MarkScopedUpdate()
 						}
-						for i := 0; i < limit; i++ {
-							uikit.RenderTinyTag(c, p, p.Card, p.TextSecondary, info.SANs[i])
-						}
-						if len(info.SANs) > limit {
-							uikit.RenderTinyTag(c, p, p.Card, p.TextMuted, fmt.Sprintf("+%d", len(info.SANs)-limit))
+					})).
+					Key("sn-tcping-target").
+					Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(12)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
+					Label(i18n.T("t_sysnet_tcping_title"))
+			})
+			ui.DynamicOn(func() struct {
+				rounds  int
+				running bool
+				locale  string
+			} {
+				m.sysnetRev.Track()
+				return struct {
+					rounds  int
+					running bool
+					locale  string
+				}{rounds: st.TCPingRounds, running: st.TCPingRunning, locale: m.effectiveLocale()}
+			}, func(k struct {
+				rounds  int
+				running bool
+				locale  string
+			}) {
+				for _, rnd := range []int{4, 6, 10} {
+					rndVal := rnd
+					uikit.RenderToggleChip(p, fmt.Sprintf("sn-tcp-r-%d", rndVal), i18n.Tf("t_sysnet_tcping_rounds", i18n.Args{"n": rndVal}), k.rounds == rndVal, func() {
+						if !st.TCPingRunning {
+							st.TCPingRounds = rndVal
+							m.sysnetRev.Bump()
+						} else {
+							uikit.MarkScopedUpdate()
 						}
 					})
-				})
+				}
+				if k.running {
+					uikit.RenderDangerAction(p, "sn-tcping-stop", uikit.IconStop, i18n.T("t_sysnet_tcping_btn_stop"), func() {
+						m.stopTCPing()
+					})
+				} else {
+					uikit.RenderPrimaryAction(p, "sn-tcping-start", uikit.IconPlay, i18n.T("t_sysnet_tcping_btn_start"), func() {
+						m.startTCPingAsync()
+					})
+				}
+			})
+		})
+
+		ui.DynamicOn(func() struct {
+			ver    uint64
+			locale string
+		} {
+			m.sysnetRev.Track()
+			return struct {
+				ver    uint64
+				locale string
+			}{ver: st.TCPingVer, locale: m.effectiveLocale()}
+		}, func(_ struct {
+			ver    uint64
+			locale string
+		}) {
+			if st.TCPingSummary.Sent == 0 {
+				ui.Text(i18n.T("t_sysnet_tcping_empty")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted), s.Padding(4, 0))
+				return
 			}
-			if info.Fingerprint != "" {
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, i18n.T("t_sysnet_tls_field_sha256")).Width(m.kvLabelWidth(82, 112)).FontSize(p.FS(11)).TextColor(p.TextMuted).Shrink(0)
-					ui.Text(c, uikit.TruncateText(info.Fingerprint, 44)).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextSecondary).Direction(ui.LeftToRight).Grow(1).SingleLine()
-					if uikit.RenderPillButton(c, p, "sn-tls-cp-fp", uikit.IconCopy, i18n.T("t_sysnet_btn_copy"), false) {
-						m.copyTextToClipboard(i18n.T("t_sysnet_tls_field_sha256"), info.Fingerprint)
+
+			// 统计摘要条
+			sum := st.TCPingSummary
+			lossCol := p.Success
+			if sum.LossPct > 0 {
+				lossCol = p.Danger
+			}
+			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+				m.renderSysNetMiniStat(p, i18n.T("t_sysnet_tcping_stat_recv"), fmt.Sprintf("%d/%d", sum.Received, sum.Sent), p.Text)
+				m.renderSysNetMiniStat(p, i18n.T("t_sysnet_tcping_stat_loss"), fmt.Sprintf("%.0f%%", sum.LossPct), lossCol)
+				m.renderSysNetMiniStat(p, i18n.T("t_sysnet_tcping_stat_min"), fmt.Sprintf("%.1f ms", sum.MinMs), p.Success)
+				m.renderSysNetMiniStat(p, i18n.T("t_sysnet_tcping_stat_avg"), fmt.Sprintf("%.1f ms", sum.AvgMs), p.Accent)
+				m.renderSysNetMiniStat(p, i18n.T("t_sysnet_tcping_stat_max"), fmt.Sprintf("%.1f ms", sum.MaxMs), p.Warning)
+			})
+
+			// 逐轮采样延迟条
+			maxBarMs := sum.MaxMs
+			if maxBarMs < 30 {
+				maxBarMs = 30
+			}
+			ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+				for _, smp := range st.TCPingSamples {
+					ui.Row().Key(fmt.Sprintf("sn-tcping-s-%d", smp.Seq)).Style(s.Width(s.Fill), s.Padding(5, 9), s.Gap(8), s.Radius(7), s.Background(p.SurfaceSub), s.Align(s.Center)).Direction(ui.LeftToRight).Children(func() {
+						ui.Textf("#%d", smp.Seq).Style(s.Width(26), s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(600))), s.TextColor(p.TextMuted), s.NoShrink(true))
+						if smp.Reachable {
+							ratio := uikit.Clamp01Float32(float32(smp.LatencyMs / maxBarMs))
+							if ratio < 0.06 {
+								ratio = 0.06
+							}
+							barCol := p.Success
+							if smp.LatencyMs > 250 {
+								barCol = p.Danger
+							} else if smp.LatencyMs > 120 {
+								barCol = p.Warning
+							}
+
+							ui.Box().Style(s.Grow(1), s.MinWidth(40), s.Height(7), s.Radius(99), s.Background(p.Card), s.Overflow(s.Clip)).Children(func() {
+								ui.Box().Style(s.Width(s.Percent(ratio*100)), s.Height(s.Fill), s.Radius(99), s.Background(barCol))
+							})
+
+							ui.Textf("%.1f ms", smp.LatencyMs).Style(s.Width(66), s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(700))), s.FontFeatures("tnum"), s.TextColor(barCol), s.NoShrink(true))
+						} else {
+							ui.Text(firstNonEmpty(smp.Error, "timeout")).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger), s.Grow(1), s.SingleLine(true))
+							uikit.RenderTinyTag(p, p.DangerSoft, p.Danger, i18n.T("t_sysnet_tcping_fail"))
+						}
+					})
+				}
+			})
+		})
+	})
+}
+
+func (m *Module) renderSysNetMiniStat(p uikit.Palette, label, value string, fg s.Color) {
+	ui.Column().Style(s.Grow(1), s.MinWidth(68), s.Padding(6, 8), s.Gap(1), s.Radius(7), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+		ui.Text(label).Style(s.FontSize(p.FS(10)), s.TextColor(p.TextMuted), s.SingleLine(true))
+		ui.Text(value).Style(s.FontSize(p.FS(12)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(700))), s.FontFeatures("tnum"), s.TextColor(fg), s.SingleLine(true)).Direction(ui.LeftToRight)
+	})
+}
+
+func (m *Module) renderSysNetTLSCard(p uikit.Palette, st *sysNetUIState) {
+	ui.Column().Style(s.Width(s.Fill), s.Padding(11, 14), s.Gap(8), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7), s.Wrap(true)).Children(func() {
+			ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(14.5, 14.5), s.TextColor(p.Success), s.NoShrink(true))
+			ui.Text(i18n.T("t_sysnet_tls_title")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+			ui.Text(i18n.T("t_sysnet_tls_hint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted))
+		})
+
+		ui.Row().Style(s.Width(s.Fill), s.Gap(7), s.Align(s.Center)).Children(func() {
+			box := ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Height(30), s.Padding(0, 9), s.Radius(7), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Direction(ui.LeftToRight)
+			box.Children(func() {
+				tlsSig := bindSyncedStringOn(&m.sysnetRev, &st.TLSTarget, func(_ string) {
+					m.sysnetRev.Bump()
+				})
+				ui.TextInputBase(tlsSig).
+					Placeholder("api.openai.com:443").
+					OnSubmit(uikit.Action(func() {
+						if !st.TLSRunning {
+							m.inspectTLSCertAsync()
+						} else {
+							uikit.MarkScopedUpdate()
+						}
+					})).
+					Key("sn-tls-target").
+					Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(12)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
+					Label(i18n.T("t_sysnet_tls_title"))
+			})
+			ui.DynamicOn(func() struct {
+				running bool
+				locale  string
+			} {
+				m.sysnetRev.Track()
+				return struct {
+					running bool
+					locale  string
+				}{running: st.TLSRunning, locale: m.effectiveLocale()}
+			}, func(k struct {
+				running bool
+				locale  string
+			}) {
+				btnLbl := i18n.T("t_sysnet_tls_btn_run")
+				if k.running {
+					btnLbl = i18n.T("t_sysnet_tls_btn_running")
+				}
+				uikit.RenderPrimaryAction(p, "sn-tls-go", uikit.IconShield, btnLbl, func() {
+					if !st.TLSRunning {
+						m.inspectTLSCertAsync()
+					} else {
+						uikit.MarkScopedUpdate()
+					}
+				})
+			})
+		})
+
+		ui.DynamicOn(func() struct {
+			ver    uint64
+			target string
+			locale string
+		} {
+			m.sysnetRev.Track()
+			return struct {
+				ver    uint64
+				target string
+				locale string
+			}{ver: st.TLSVer, target: strings.ToLower(strings.TrimSpace(st.TLSTarget)), locale: m.effectiveLocale()}
+		}, func(k struct {
+			ver    uint64
+			target string
+			locale string
+		}) {
+			ui.Row().Style(s.Width(s.Fill), s.Gap(5), s.Wrap(true)).Direction(ui.LeftToRight).Children(func() {
+				for _, tgt := range []string{"api.openai.com:443", "api.anthropic.com:443", "github.com:443"} {
+					tgtVal := tgt
+					uikit.RenderToggleChip(p, "sn-tls-q-"+tgtVal, tgtVal, strings.EqualFold(k.target, tgtVal), func() {
+						st.TLSTarget = tgtVal
+						m.inspectTLSCertAsync()
+					})
+				}
+			})
+
+			if st.TLSErr != "" {
+				ui.Row().Style(s.Width(s.Fill), s.Padding(6, 10), s.Gap(7), s.Radius(7), s.Background(p.DangerSoft), s.Align(s.Center)).Children(func() {
+					ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(13.5, 13.5), s.TextColor(p.Danger), s.NoShrink(true))
+					ui.Text(st.TLSErr).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger), s.Grow(1))
+				})
+				return
+			}
+
+			info := st.TLSResult
+			if info == nil {
+				ui.Text(i18n.T("t_sysnet_tls_empty")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted), s.Padding(4, 0))
+				return
+			}
+
+			// 证书有效期与验证状态横幅
+			statusBg, statusFg := p.SuccessSoft, p.Success
+			daysLbl := i18n.Tf("t_sysnet_tls_days_ok", i18n.Args{"days": info.DaysRemaining})
+			if info.Expired {
+				statusBg, statusFg = p.DangerSoft, p.Danger
+				daysLbl = i18n.T("t_sysnet_tls_expired")
+			} else if info.ExpiringSoon {
+				statusBg, statusFg = p.WarningSoft, p.Warning
+				daysLbl = i18n.Tf("t_sysnet_tls_expiring_soon", i18n.Args{"days": info.DaysRemaining})
+			}
+
+			ui.Row().Style(s.Width(s.Fill), s.Padding(7, 10), s.Gap(7), s.Radius(8), s.Background(statusBg), s.BorderWidth(1), s.BorderColor(statusFg.Alpha(0.32)), s.Align(s.Center), s.Wrap(true)).Children(func() {
+				uikit.RenderBadge(p, p.Card, statusFg, daysLbl)
+				if info.Verified {
+					uikit.RenderBadge(p, p.Card, p.Success, i18n.T("t_sysnet_tls_verified"))
+				} else {
+					uikit.RenderBadge(p, p.Card, p.Danger, i18n.T("t_sysnet_tls_unverified"))
+				}
+				ui.Box().Direction(ui.LeftToRight).Style(s.NoShrink(true)).Children(func() {
+					uikit.RenderTinyTag(p, p.Card, p.TextSecondary, info.TLSVersion)
+				})
+				ui.Box().Direction(ui.LeftToRight).Style(s.NoShrink(true)).Children(func() {
+					uikit.RenderTinyTag(p, p.Card, p.TextMuted, fmt.Sprintf("%d ms", info.HandshakeMs))
+				})
+			})
+
+			if !info.Verified && info.VerifyError != "" {
+				ui.Text(info.VerifyError).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger))
+			}
+
+			// 证书核心字段详情
+			ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(5), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+				m.renderSysNetTLSKVRow(p, i18n.T("t_sysnet_tls_field_subject"), info.Subject)
+				m.renderSysNetTLSKVRow(p, i18n.T("t_sysnet_tls_field_issuer"), info.Issuer)
+				validRange := fmt.Sprintf("%s  ->  %s", info.NotBefore.Format("2006-01-02"), info.NotAfter.Format("2006-01-02"))
+				m.renderSysNetTLSKVRow(p, i18n.T("t_sysnet_tls_field_validity"), validRange)
+				if info.CipherSuite != "" {
+					m.renderSysNetTLSKVRow(p, i18n.T("t_sysnet_tls_field_cipher"), info.CipherSuite)
+				}
+
+				if len(info.SANs) > 0 {
+					ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Start)).Children(func() {
+						ui.Text(i18n.T("t_sysnet_tls_field_sans")).Style(s.Width(m.kvLabelWidth(82, 112)), s.FontSize(p.FS(11)), s.TextColor(p.TextMuted), s.NoShrink(true))
+						ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Gap(4), s.Wrap(true)).Direction(ui.LeftToRight).Children(func() {
+							limit := len(info.SANs)
+							if limit > 8 {
+								limit = 8
+							}
+							for i := 0; i < limit; i++ {
+								uikit.RenderTinyTag(p, p.Card, p.TextSecondary, info.SANs[i])
+							}
+							if len(info.SANs) > limit {
+								uikit.RenderTinyTag(p, p.Card, p.TextMuted, fmt.Sprintf("+%d", len(info.SANs)-limit))
+							}
+						})
+					})
+				}
+
+				if info.Fingerprint != "" {
+					ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
+						ui.Text(i18n.T("t_sysnet_tls_field_sha256")).Style(s.Width(m.kvLabelWidth(82, 112)), s.FontSize(p.FS(11)), s.TextColor(p.TextMuted), s.NoShrink(true))
+						ui.Text(uikit.TruncateText(info.Fingerprint, 44)).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+						uikit.RenderPillButton(p, "sn-tls-cp-fp", uikit.IconCopy, i18n.T("t_sysnet_btn_copy"), false, func() {
+							m.copyTextToClipboard(i18n.T("t_sysnet_tls_field_sha256"), info.Fingerprint)
+						})
+					})
+				}
+			})
+
+			// 证书链摘要
+			if len(info.Chain) > 0 {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+					ui.Text(i18n.Tf("t_sysnet_tls_chain_title", i18n.Args{"count": len(info.Chain)})).
+						Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
+					for idx, ce := range info.Chain {
+						ui.Row().Key(fmt.Sprintf("sn-tls-ch-%d", idx)).Style(s.Width(s.Fill), s.Padding(5, 9), s.Gap(7), s.Radius(7), s.Background(p.SurfaceSub), s.Align(s.Center)).Direction(ui.LeftToRight).Children(func() {
+							role := "Leaf"
+							bg, fg := p.AccentSoft, p.Accent
+							if ce.IsCA {
+								role = "CA"
+								bg, fg = p.SurfaceSub, p.TextSecondary
+							}
+							uikit.RenderTinyTag(p, bg, fg, fmt.Sprintf("#%d %s", idx+1, role))
+							ui.Text(ce.Subject).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(500))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+							ui.Text(ce.NotAfter.Format("2006-01-02")).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.TextColor(p.TextMuted), s.NoShrink(true))
+						})
 					}
 				})
 			}
 		})
+	})
+}
 
-		// 证书链摘要
-		if len(info.Chain) > 0 {
-			ui.Column(c).FillWidth().Gap(4).Children(func() {
-				ui.Text(c, i18n.Tf("t_sysnet_tls_chain_title", i18n.Args{"count": len(info.Chain)})).
-					FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextSecondary)
-				for idx, ce := range info.Chain {
-					ui.Row(c.Key(fmt.Sprintf("sn-tls-ch-%d", idx))).FillWidth().Padding(5, 9).Gap(7).Radius(7).
-						Background(p.SurfaceSub).AlignItems(ui.Center).Direction(ui.LeftToRight).Children(func() {
-						role := "Leaf"
-						bg, fg := p.AccentSoft, p.Accent
-						if ce.IsCA {
-							role = "CA"
-							bg, fg = p.SurfaceSub, p.TextSecondary
-						}
-						uikit.RenderTinyTag(c, p, bg, fg, fmt.Sprintf("#%d %s", idx+1, role))
-						ui.Text(c, ce.Subject).FontSize(p.FS(11)).FontWeight(p.FW(500)).TextColor(p.Text).Grow(1).SingleLine()
-						ui.Text(c, ce.NotAfter.Format("2006-01-02")).FontSize(p.FS(10.5)).Font(p.Mono()).TextColor(p.TextMuted).Shrink(0)
-					})
+func (m *Module) renderSysNetTLSKVRow(p uikit.Palette, label, value string) {
+	ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
+		ui.Text(label).Style(s.Width(m.kvLabelWidth(82, 112)), s.FontSize(p.FS(11)), s.TextColor(p.TextMuted), s.NoShrink(true), s.SingleLine(true))
+		ui.Text(value).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+	})
+}
+
+func (m *Module) renderSysNetAdaptersCard(p uikit.Palette, st *sysNetUIState) {
+	filterAdapters := func() ([]sysnet.LocalAdapterInfo, []string) {
+		filtered := make([]sysnet.LocalAdapterInfo, 0, len(st.Adapters))
+		toggleableNames := make([]string, 0, len(st.Adapters))
+		for _, ad := range st.Adapters {
+			switch st.AdapterFilter {
+			case "up":
+				if !ad.Up || ad.AdminDisabled {
+					continue
 				}
-			})
-		}
-	})
-}
-
-func (m *Module) renderSysNetTLSKVRow(c *ui.Context, p uikit.Palette, label, value string) {
-	ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, label).Width(m.kvLabelWidth(82, 112)).FontSize(p.FS(11)).TextColor(p.TextMuted).Shrink(0).SingleLine()
-		ui.Text(c, value).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).Direction(ui.LeftToRight).Grow(1).SingleLine()
-	})
-}
-
-func (m *Module) renderSysNetAdaptersCard(c *ui.Context, p uikit.Palette, st *sysNetUIState) {
-	filtered := make([]sysnet.LocalAdapterInfo, 0, len(st.Adapters))
-	for _, ad := range st.Adapters {
-		switch st.AdapterFilter {
-		case "up":
-			if !ad.Up {
-				continue
+			case "virtual":
+				if ad.Kind == sysnet.AdapterPhysical || ad.Kind == sysnet.AdapterLoopback {
+					continue
+				}
+			case "disabled":
+				if !ad.AdminDisabled {
+					continue
+				}
 			}
-		case "virtual":
-			if ad.Kind == sysnet.AdapterPhysical || ad.Kind == sysnet.AdapterLoopback {
-				continue
+			filtered = append(filtered, ad)
+			if ad.CanToggle {
+				toggleableNames = append(toggleableNames, ad.Name)
 			}
 		}
-		filtered = append(filtered, ad)
+		return filtered, toggleableNames
 	}
 
-	ui.Column(c).FillWidth().Padding(11, 14).Gap(8).Radius(11).
-		Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(7).Wrap().Children(func() {
-			ui.Icon(c, uikit.IconNetwork).Size(14.5, 14.5).TextColor(p.Purple).Shrink(0)
-			ui.Text(c, i18n.T("t_sysnet_adapters_title")).FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text)
-			uikit.RenderBadge(c, p, p.SurfaceSub, p.TextSecondary, fmt.Sprintf("%d", len(filtered)))
-			ui.Spacer(c)
-			refLbl := i18n.T("t_sysnet_btn_refresh")
-			if st.AdaptersLoading {
-				refLbl = i18n.T("t_sysnet_btn_scanning")
+	ui.Column().Style(s.Width(s.Fill), s.Padding(11, 14), s.Gap(8), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+		ui.DynamicOn(func() sysNetAdaptersKey {
+			m.sysnetRev.Track()
+			_, toggleableNames := filterAdapters()
+			return sysNetAdaptersKey{
+				adaptersVer: st.AdaptersVer,
+				loading:     st.AdaptersLoading,
+				toggleBusy:  st.AdapterToggleBusy,
+				filter:      st.AdapterFilter,
+				selHash:     selectionFingerprint(&st.SelectedAdapters, toggleableNames),
+				locale:      m.effectiveLocale(),
 			}
-			if uikit.RenderPillButton(c, p, "sn-ad-refresh", uikit.IconRefresh, refLbl, false) && !st.AdaptersLoading {
-				m.loadLocalAdaptersAsync()
-			}
-		})
+		}, func(k sysNetAdaptersKey) {
+			filtered, toggleableNames := filterAdapters()
 
-		ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
-			if uikit.RenderToggleChip(c, p, "sn-adf-all", i18n.T("t_sysnet_adapters_filter_all"), st.AdapterFilter == "all") {
-				st.AdapterFilter = "all"
-			}
-			if uikit.RenderToggleChip(c, p, "sn-adf-up", i18n.T("t_sysnet_adapters_filter_up"), st.AdapterFilter == "up") {
-				st.AdapterFilter = "up"
-			}
-			if uikit.RenderToggleChip(c, p, "sn-adf-virt", i18n.T("t_sysnet_adapters_filter_virtual"), st.AdapterFilter == "virtual") {
-				st.AdapterFilter = "virtual"
-			}
-		})
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7), s.Wrap(true)).Children(func() {
+				ui.Icon(uikit.IconNetwork).Style(uikit.SizeAttr(14.5, 14.5), s.TextColor(p.Purple), s.NoShrink(true))
+				ui.Text(i18n.T("t_sysnet_adapters_title")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+				uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, fmt.Sprintf("%d", len(filtered)))
+				ui.Spacer()
+				refLbl := i18n.T("t_sysnet_btn_refresh")
+				if k.loading {
+					refLbl = i18n.T("t_sysnet_btn_scanning")
+				}
+				uikit.RenderPillButton(p, "sn-ad-refresh", uikit.IconRefresh, refLbl, false, func() {
+					if !st.AdaptersLoading {
+						m.loadLocalAdaptersAsync()
+					} else {
+						uikit.MarkScopedUpdate()
+					}
+				})
+			})
 
-		if len(filtered) == 0 {
-			ui.Text(c, i18n.T("t_sysnet_adapters_empty")).FontSize(p.FS(11.5)).TextColor(p.TextMuted).Padding(4, 0)
-			return
-		}
+			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+				uikit.RenderToggleChip(p, "sn-adf-all", i18n.T("t_sysnet_adapters_filter_all"), k.filter == "all", func() {
+					st.AdapterFilter = "all"
+					m.sysnetRev.Bump()
+				})
 
-		ui.Column(c).FillWidth().Gap(6).Children(func() {
-			for idx, ad := range filtered {
-				adCopy := ad
-				kindBg, kindFg, kindLbl := adapterKindStyle(p, adCopy.Kind, adCopy.KindTag)
-				ui.Column(c.Key(fmt.Sprintf("sn-ad-%d-%d", adCopy.Index, idx))).FillWidth().Padding(8, 10).Gap(5).Radius(8).
-					Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(7).Children(func() {
-						dotCol := p.TextMuted
-						if adCopy.Up {
-							dotCol = p.Success
-						}
-						ui.Box(c).Size(7, 7).Radius(99).Background(dotCol).Shrink(0)
-						ui.Text(c, adCopy.Name).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Text).Direction(ui.LeftToRight).Grow(1).SingleLine()
-						uikit.RenderTinyTag(c, p, kindBg, kindFg, kindLbl)
-						if adCopy.Up {
-							uikit.RenderTinyTag(c, p, p.SuccessSoft, p.Success, "UP")
-						} else {
-							uikit.RenderTinyTag(c, p, p.Card, p.TextMuted, "DOWN")
-						}
-					})
+				uikit.RenderToggleChip(p, "sn-adf-up", i18n.T("t_sysnet_adapters_filter_up"), k.filter == "up", func() {
+					st.AdapterFilter = "up"
+					m.sysnetRev.Bump()
+				})
 
-					if len(adCopy.IPv4Addrs) > 0 || len(adCopy.IPv6Addrs) > 0 {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(5).Wrap().Direction(ui.LeftToRight).Children(func() {
-							for _, ip4 := range adCopy.IPv4Addrs {
-								uikit.RenderTinyTag(c, p, p.Card, p.Accent, ip4)
+				uikit.RenderToggleChip(p, "sn-adf-virt", i18n.T("t_sysnet_adapters_filter_virtual"), k.filter == "virtual", func() {
+					st.AdapterFilter = "virtual"
+					m.sysnetRev.Bump()
+				})
+
+				uikit.RenderToggleChip(p, "sn-adf-dis", i18n.T("t_sysnet_adapters_filter_disabled"), k.filter == "disabled", func() {
+					st.AdapterFilter = "disabled"
+					m.sysnetRev.Bump()
+				})
+
+				ui.Spacer()
+				uikit.RenderSelectAllChip(p, "sn-ad-sel-all", &st.SelectedAdapters, toggleableNames)
+			})
+
+			if st.SelectedAdapters.Count() > 0 {
+				enCnt, disCnt := 0, 0
+				for _, ad := range st.Adapters {
+					if !ad.CanToggle || !st.SelectedAdapters.Has(ad.Name) {
+						continue
+					}
+					if ad.AdminDisabled {
+						disCnt++
+					} else {
+						enCnt++
+					}
+				}
+				uikit.RenderSelectionBar(p, "sn-ad-selbar", &st.SelectedAdapters, toggleableNames, func() {
+					if disCnt > 0 {
+						uikit.RenderPrimaryAction(p, "sn-ad-b-en", uikit.IconPlay, i18n.Tf("t_sysnet_adapters_btn_batch_enable_n", i18n.Args{"count": disCnt}), func() {
+							if !st.AdapterToggleBusy {
+								m.requestToggleSelectedAdapters(true)
+							} else {
+								uikit.MarkScopedUpdate()
 							}
-							for _, ip6 := range adCopy.IPv6Addrs {
-								uikit.RenderTinyTag(c, p, p.Card, p.TextSecondary, uikit.TruncateText(ip6, 32))
+						})
+					}
+					if enCnt > 0 {
+						uikit.RenderDangerAction(p, "sn-ad-b-dis", uikit.IconStop, i18n.Tf("t_sysnet_adapters_btn_batch_disable_n", i18n.Args{"count": enCnt}), func() {
+							if !st.AdapterToggleBusy {
+								m.requestToggleSelectedAdapters(false)
+							} else {
+								uikit.MarkScopedUpdate()
 							}
-							ui.Spacer(c)
-							copyTarget := ""
-							if len(adCopy.IPv4Addrs) > 0 {
-								copyTarget = strings.Split(adCopy.IPv4Addrs[0], "/")[0]
-							} else if len(adCopy.IPv6Addrs) > 0 {
-								copyTarget = strings.Split(adCopy.IPv6Addrs[0], "/")[0]
+						})
+					}
+				})
+			}
+
+			if len(filtered) == 0 {
+				ui.Text(i18n.T("t_sysnet_adapters_empty")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted), s.Padding(4, 0))
+				return
+			}
+
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				for idx, ad := range filtered {
+					adCopy := ad
+					kindBg, kindFg, kindLbl := adapterKindStyle(p, adCopy.Kind, adCopy.KindTag)
+					checked := adCopy.CanToggle && st.SelectedAdapters.Has(adCopy.Name)
+					rowBorder := p.Border
+					if checked {
+						rowBorder = p.AccentBorder
+					}
+
+					ui.Column().Key(fmt.Sprintf("sn-ad-%d-%d", adCopy.Index, idx)).Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(5), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(rowBorder)).Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7)).Children(func() {
+							uikit.RenderCheckbox(p, fmt.Sprintf("sn-ad-chk-%d-%d", adCopy.Index, idx), checked, !adCopy.CanToggle || k.toggleBusy, adCopy.Name, func() {
+								st.SelectedAdapters.Toggle(adCopy.Name)
+								st.AdaptersVer++
+								m.sysnetRev.Bump()
+							})
+
+							dotCol := p.TextMuted
+							if adCopy.AdminDisabled {
+								dotCol = p.Danger
+							} else if adCopy.Up {
+								dotCol = p.Success
 							}
-							if copyTarget != "" {
-								if uikit.RenderPillButton(c, p, fmt.Sprintf("sn-ad-cp-%d-%d", adCopy.Index, idx), uikit.IconCopy, i18n.T("t_sysnet_adapters_btn_copy_ip"), false) {
-									m.copyTextToClipboard(adCopy.Name, copyTarget)
+
+							ui.Box().Style(uikit.SizeAttr(7, 7), s.Radius(99), s.Background(dotCol), s.NoShrink(true))
+
+							ui.Text(adCopy.Name).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+							uikit.RenderTinyTag(p, kindBg, kindFg, kindLbl)
+							if adCopy.AdminDisabled {
+								uikit.RenderTinyTag(p, p.DangerSoft, p.Danger, i18n.T("t_sysnet_adapters_badge_disabled"))
+							} else if adCopy.Up {
+								uikit.RenderTinyTag(p, p.SuccessSoft, p.Success, "UP")
+							} else {
+								uikit.RenderTinyTag(p, p.Card, p.TextMuted, "DOWN")
+							}
+							if adCopy.CanToggle {
+								if adCopy.AdminDisabled {
+									uikit.RenderPrimaryAction(p, fmt.Sprintf("sn-ad-en-%d-%d", adCopy.Index, idx), uikit.IconPlay, i18n.T("t_sysnet_adapters_btn_enable"), func() {
+										if !st.AdapterToggleBusy {
+											m.requestToggleAdapters([]string{adCopy.Name}, true)
+										}
+									})
+								} else {
+									uikit.RenderDangerAction(p, fmt.Sprintf("sn-ad-dis-%d-%d", adCopy.Index, idx), uikit.IconStop, i18n.T("t_sysnet_adapters_btn_disable"), func() {
+										if !st.AdapterToggleBusy {
+											m.requestToggleAdapters([]string{adCopy.Name}, false)
+										}
+									})
 								}
 							}
 						})
-					}
 
-					meta := fmt.Sprintf("MTU %d", adCopy.MTU)
-					if adCopy.MAC != "" {
-						meta = fmt.Sprintf("MAC %s · MTU %d", adCopy.MAC, adCopy.MTU)
-					}
-					ui.Text(c, meta).FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextMuted).Direction(ui.LeftToRight).SingleLine()
-				})
-			}
+						if adCopy.InterfaceDesc != "" {
+							ui.Text(adCopy.InterfaceDesc).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
+						}
+
+						if len(adCopy.IPv4Addrs) > 0 || len(adCopy.IPv6Addrs) > 0 {
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5), s.Wrap(true)).Direction(ui.LeftToRight).Children(func() {
+								for _, ip4 := range adCopy.IPv4Addrs {
+									uikit.RenderTinyTag(p, p.Card, p.Accent, ip4)
+								}
+								for _, ip6 := range adCopy.IPv6Addrs {
+									uikit.RenderTinyTag(p, p.Card, p.TextSecondary, uikit.TruncateText(ip6, 32))
+								}
+								ui.Spacer()
+								copyTarget := ""
+								if len(adCopy.IPv4Addrs) > 0 {
+									copyTarget = strings.Split(adCopy.IPv4Addrs[0], "/")[0]
+								} else if len(adCopy.IPv6Addrs) > 0 {
+									copyTarget = strings.Split(adCopy.IPv6Addrs[0], "/")[0]
+								}
+								if copyTarget != "" {
+									uikit.RenderPillButton(p, fmt.Sprintf("sn-ad-cp-%d-%d", adCopy.Index, idx), uikit.IconCopy, i18n.T("t_sysnet_adapters_btn_copy_ip"), false, func() {
+										m.copyTextToClipboard(adCopy.Name, copyTarget)
+									})
+								}
+							})
+						}
+
+						meta := fmt.Sprintf("MTU %d", adCopy.MTU)
+						if adCopy.MAC != "" {
+							meta = fmt.Sprintf("MAC %s · MTU %d", adCopy.MAC, adCopy.MTU)
+						}
+
+						ui.Text(meta).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+					})
+				}
+			})
 		})
 	})
 }
 
-func adapterKindStyle(p uikit.Palette, kind sysnet.AdapterKind, tag string) (ui.Color, ui.Color, string) {
+func adapterKindStyle(p uikit.Palette, kind sysnet.AdapterKind, tag string) (s.Color, s.Color, string) {
 	switch kind {
 	case sysnet.AdapterProxyTUN:
 		return p.PurpleSoft, p.Purple, firstNonEmpty(tag, i18n.T("t_sysnet_adapter_kind_tun"))

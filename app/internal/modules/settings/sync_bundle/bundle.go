@@ -1914,7 +1914,13 @@ func collectSSHHosts(coreDBPath string, existing *sshcore.Store, includeSecrets 
 			}
 		}()
 	}
-	hosts, err := store.ListHosts()
+	var hosts []sshcore.HostProfile
+	var err error
+	if includeSecrets {
+		hosts, err = store.ListHosts()
+	} else {
+		hosts, err = store.ListHostsMeta()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2060,7 +2066,14 @@ func sameSSHProxyTarget(a, b sshcore.HostProfile) bool {
 	}
 }
 
+type sshHostBatchSaver interface {
+	SaveHosts([]sshcore.HostProfile) error
+}
+
 func applySSHHosts(coreDBPath string, existing *sshcore.Store, items []BundleSSHHost, includeSecrets bool) (int, error) {
+	if len(items) == 0 {
+		return 0, nil
+	}
 	store := existing
 	if store == nil {
 		if strings.TrimSpace(coreDBPath) == "" {
@@ -2074,7 +2087,8 @@ func applySSHHosts(coreDBPath string, existing *sshcore.Store, items []BundleSSH
 		defer store.Close()
 	}
 
-	curHosts, err := store.ListHosts()
+	// Load metadata-only host inventory first to avoid upfront DPAPI decryption of all existing hosts.
+	curHosts, err := store.ListHostsMeta()
 	if err != nil {
 		return 0, fmt.Errorf("read existing ssh hosts: %w", err)
 	}
@@ -2085,12 +2099,30 @@ func applySSHHosts(coreDBPath string, existing *sshcore.Store, items []BundleSSH
 		}
 	}
 
-	applied := 0
+	prepared := make([]sshcore.HostProfile, 0, len(items))
 	for _, item := range items {
 		h := item.Host
 		prev, hasPrev := existingByID[h.ID]
 		allowHostSecrets := hasPrev && sameSSHHostTarget(prev, h)
 		allowProxySecret := hasPrev && sameSSHProxyTarget(prev, h)
+
+		needPrevHostSecrets := allowHostSecrets && (
+			(prev.HasPassword && (!includeSecrets || item.Password == "")) ||
+				(prev.HasKeyContent && (!includeSecrets || item.KeyContent == "")) ||
+				(prev.HasPassphrase && (!includeSecrets || item.Passphrase == "")) ||
+				(prev.HasTOTPSecret && (!includeSecrets || item.TOTPSecret == "")))
+		needPrevProxySecret := allowProxySecret && prev.HasProxyPass && (!includeSecrets || item.ProxyPass == "")
+
+		if needPrevHostSecrets || needPrevProxySecret {
+			full, ok, serr := store.GetHostWithSecrets(h.ID)
+			if serr != nil {
+				return 0, fmt.Errorf("read existing ssh host secrets: %w", serr)
+			}
+			if ok {
+				prev = full
+			}
+		}
+
 		if includeSecrets {
 			h.Password = item.Password
 			h.KeyContent = item.KeyContent
@@ -2132,6 +2164,18 @@ func applySSHHosts(coreDBPath string, existing *sshcore.Store, items []BundleSSH
 				h.ProxyPass = ""
 			}
 		}
+		prepared = append(prepared, h)
+	}
+
+	if batcher, ok := any(store).(sshHostBatchSaver); ok {
+		if err := batcher.SaveHosts(prepared); err != nil {
+			return 0, err
+		}
+		return len(prepared), nil
+	}
+
+	applied := 0
+	for _, h := range prepared {
 		if _, err := store.SaveHost(h); err != nil {
 			return applied, err
 		}

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -781,5 +782,221 @@ func TestAuditVHDXReclaimableSubdirNotInflated(t *testing.T) {
 	treeNoVol.Finalize()
 	if treeNoVol.VHDX.ReclaimableBytes != 0 {
 		t.Fatalf("subdir scan without volume stats must not fabricate ReclaimableBytes, got %d", treeNoVol.VHDX.ReclaimableBytes)
+	}
+}
+
+func TestFlattenVisibleSafetyFastPathRespectsRootIdx(t *testing.T) {
+	tgt := ScanTarget{ID: "drive:c:", Kind: TargetDrive, Path: `C:\`}
+	tree := NewScanTree(tgt, EngineWalk, 32)
+	dirA := tree.AddChild(0, "dirA", FlagDir, 100, 0, 0)
+	childA1 := tree.AddChild(dirA, "cacheA", FlagDir, 100, 0, 0)
+	tree.AddChild(childA1, "a1.tmp", 0, 100, 50<<20, 50<<20)
+	deletedA := tree.AddChild(dirA, "deletedCache", FlagDir, 100, 0, 0)
+	tree.AddChild(deletedA, "gone.tmp", 0, 100, 80<<20, 80<<20)
+
+	dirB := tree.AddChild(0, "dirB", FlagDir, 100, 0, 0)
+	childB1 := tree.AddChild(dirB, "cacheB", FlagDir, 100, 0, 0)
+	tree.AddChild(childB1, "b1.tmp", 0, 100, 90<<20, 90<<20)
+	tree.Finalize()
+
+	addAttr := func(idx uint32, safety SafetyLevel, name string) {
+		ai := int32(len(tree.Attributions))
+		tree.Attributions = append(tree.Attributions, Attribution{
+			AppID:   "app_" + name,
+			AppName: name,
+			Safety:  safety,
+		})
+		tree.Nodes[idx].AttrIdx = ai
+		tree.AttributedNodes = append(tree.AttributedNodes, idx)
+	}
+	// Mark dirA itself, its child, a deleted child, and sibling dirB's child all as SafetySafe
+	addAttr(dirA, SafetySafe, "DirASafe")
+	addAttr(childA1, SafetySafe, "ChildASafe")
+	addAttr(deletedA, SafetySafe, "DeletedASafe")
+	addAttr(childB1, SafetySafe, "SiblingBSafe")
+	tree.MarkDeleted(deletedA)
+
+	rows := tree.FlattenVisible(dirA, nil, "", FilterSafetySafe, 0, SortByAlloc, false, "en", 100)
+	if len(rows) != 1 || rows[0].NodeIdx != childA1 {
+		t.Fatalf("FlattenVisible(rootIdx=dirA, SafetySafe) leaked or missed nodes: got %+v, want only [%d]", rows, childA1)
+	}
+
+	// Root drill (rootIdx=0) should see dirA, childA1, and childB1 (but not deletedA)
+	allRows := tree.FlattenVisible(0, nil, "", FilterSafetySafe, 0, SortByAlloc, false, "en", 100)
+	if len(allRows) != 3 {
+		t.Fatalf("FlattenVisible(rootIdx=0, SafetySafe) got %d rows: %+v, want 3", len(allRows), allRows)
+	}
+	for _, r := range allRows {
+		if r.NodeIdx == deletedA {
+			t.Fatalf("deleted node %d leaked into FlattenVisible", deletedA)
+		}
+	}
+}
+
+func TestFlattenVisibleSearchFoldAncestorAndPathSep(t *testing.T) {
+	tgt := ScanTarget{ID: "drive:c:", Kind: TargetDrive, Path: `C:\`}
+	tree := NewScanTree(tgt, EngineWalk, 32)
+	alpha := tree.AddChild(0, "AlphaProject", FlagDir, 100, 0, 0)
+	nested := tree.AddChild(alpha, "NestedDir", FlagDir, 100, 0, 0)
+	leaf := tree.AddChild(nested, "Report.TXT", 0, 100, 4096, 4096)
+	beta := tree.AddChild(0, "BetaOther", FlagDir, 100, 0, 0)
+	tree.AddChild(beta, "other.bin", 0, 100, 8192, 8192)
+	tree.Finalize()
+
+	// Case-insensitive match on ancestor includes its descendants via ancestorMatched
+	rows := tree.FlattenVisible(0, nil, "alphaproj", FilterSafetyAll, 0, SortByAlloc, false, "en", 100)
+	found := map[uint32]bool{}
+	for _, r := range rows {
+		found[r.NodeIdx] = true
+	}
+	if !found[alpha] || !found[nested] || !found[leaf] || found[beta] {
+		t.Fatalf("ancestorMatched search unexpected rows: %+v", rows)
+	}
+
+	// Path separator query matches full path across segments
+	sepRows := tree.FlattenVisible(0, nil, `alphaproject\nesteddir`, FilterSafetyAll, 0, SortByAlloc, false, "en", 100)
+	foundSep := map[uint32]bool{}
+	for _, r := range sepRows {
+		foundSep[r.NodeIdx] = true
+	}
+	if !foundSep[nested] || !foundSep[leaf] || foundSep[alpha] || foundSep[beta] {
+		t.Fatalf("path-sep search unexpected rows: %+v", sepRows)
+	}
+
+	// Respects rootIdx boundary during filtered DFS
+	subRows := tree.FlattenVisible(beta, nil, "report", FilterSafetyAll, 0, SortByAlloc, false, "en", 100)
+	if len(subRows) != 0 {
+		t.Fatalf("expected 0 matches under beta for 'report', got %+v", subRows)
+	}
+}
+
+func TestComputeTopFilesInlineHeapOrderAndCap(t *testing.T) {
+	tgt := ScanTarget{ID: "drive:d:", Kind: TargetDrive, Path: `D:\`}
+	tree := NewScanTree(tgt, EngineWalk, 512)
+	dir := tree.AddChild(0, "bulk", FlagDir, 100, 0, 0)
+	for i := 1; i <= 500; i++ {
+		sz := int64((i * 37) % 500)
+		if sz == 0 {
+			sz = 500
+		}
+		tree.AddChild(dir, fmt.Sprintf("f_%03d.bin", i), 0, 100, sz*1024, sz*1024)
+	}
+	tree.Finalize()
+	top := tree.ComputeTopFiles(10)
+
+	if len(top) != 10 {
+		t.Fatalf("len(TopFiles) = %d, want 10", len(top))
+	}
+	for i := 0; i < len(top); i++ {
+		want := int64(500-i) * 1024
+		if top[i].AllocSize != want {
+			t.Fatalf("top[%d].AllocSize = %d, want %d", i, top[i].AllocSize, want)
+		}
+		if i > 0 && top[i-1].AllocSize < top[i].AllocSize {
+			t.Fatalf("top not sorted descending at %d", i)
+		}
+	}
+}
+
+func TestMarkDeletedBatchOverlappingAndHardlinks(t *testing.T) {
+	tgt := ScanTarget{ID: "drive:c:", Kind: TargetDrive, Path: `C:\`}
+	tree := NewScanTree(tgt, EngineMFT, 32)
+	dirA := tree.AddChild(0, "dirA", FlagDir, 100, 0, 0)
+	fA1 := tree.AddChild(dirA, "a1.bin", 0, 100, 500, 500)
+	fA2 := tree.AddChild(dirA, "a2.bin", 0, 100, 200, 200)
+	dirB := tree.AddChild(0, "dirB", FlagDir, 100, 0, 0)
+	hl1 := tree.AddChild(dirA, "hl_primary.bin", 0, 100, 1000, 1000)
+	hl2 := tree.AddChild(dirB, "hl_second.bin", FlagHardlink, 100, 1000, 0)
+	tree.RegisterHardlinkGroup([]uint32{hl1, hl2})
+	keep := tree.AddChild(dirB, "keep.bin", 0, 100, 300, 300)
+	tree.Finalize()
+
+	if tree.Nodes[0].AllocSize != 2000 {
+		t.Fatalf("initial alloc = %d, want 2000", tree.Nodes[0].AllocSize)
+	}
+
+	// Pass duplicate + overlapping ancestor/child indices in a single batch
+	tree.MarkDeletedBatch([]uint32{fA1, dirA, dirA, fA2, hl1})
+
+	// dirA (a1=500, a2=200) removed; hl1 transferred 1000 to surviving hl2 in dirB; keep=300 stays
+	if tree.Nodes[0].AllocSize != 1300 {
+		t.Fatalf("after MarkDeletedBatch root alloc = %d, want 1300", tree.Nodes[0].AllocSize)
+	}
+	if tree.Nodes[0].FileCount != 2 {
+		t.Fatalf("after MarkDeletedBatch root FileCount = %d, want 2", tree.Nodes[0].FileCount)
+	}
+	if tree.Nodes[hl2].AllocSize != 1000 || tree.Nodes[hl2].IsHardlink() {
+		t.Fatalf("hl2 should be promoted to primary 1000, got alloc=%d hardlink=%v", tree.Nodes[hl2].AllocSize, tree.Nodes[hl2].IsHardlink())
+	}
+	if len(tree.TopFiles) != 2 || tree.TopFiles[0].NodeIdx != hl2 || tree.TopFiles[1].NodeIdx != keep {
+		t.Fatalf("TopFiles after batch delete = %+v, want [hl2(%d), keep(%d)]", tree.TopFiles, hl2, keep)
+	}
+}
+
+func TestRenameNodePatchesTopFilesInPlace(t *testing.T) {
+	tgt := ScanTarget{ID: "drive:c:", Kind: TargetDrive, Path: `C:\`}
+	tree := NewScanTree(tgt, EngineWalk, 16)
+	dir := tree.AddChild(0, "OldDir", FlagDir, 100, 0, 0)
+	big := tree.AddChild(dir, "old_name.bin", 0, 100, 9000, 9000)
+	small := tree.AddChild(0, "root_file.bin", 0, 100, 1000, 1000)
+	tree.Finalize()
+
+	if !tree.RenameNode(big, "new_name.bin") {
+		t.Fatal("RenameNode(file) failed")
+	}
+	if tree.TopFiles[0].NodeIdx != big || tree.TopFiles[0].Name != "new_name.bin" || tree.TopFiles[0].Path != `C:\OldDir\new_name.bin` {
+		t.Fatalf("TopFiles[0] not patched after file rename: %+v", tree.TopFiles[0])
+	}
+
+	if !tree.RenameNode(dir, "NewDir") {
+		t.Fatal("RenameNode(dir) failed")
+	}
+	if tree.TopFiles[0].Path != `C:\NewDir\new_name.bin` {
+		t.Fatalf("TopFiles[0] Path not patched after parent dir rename: %+v", tree.TopFiles[0])
+	}
+	if tree.TopFiles[1].NodeIdx != small || tree.TopFiles[1].Path != `C:\root_file.bin` {
+		t.Fatalf("unrelated TopFiles[1] corrupted: %+v", tree.TopFiles[1])
+	}
+}
+
+func TestCachedAttributionEngineReuseAndInvalidation(t *testing.T) {
+	rm := NewRuleManager(t.TempDir())
+	ae1 := CachedAttributionEngine(rm, nil, "windows")
+	ae2 := CachedAttributionEngine(rm, nil, "windows")
+	if ae1 == nil || ae1 != ae2 {
+		t.Fatalf("expected identical cached AttributionEngine pointer for same version & osKind")
+	}
+	aeWSL := CachedAttributionEngine(rm, nil, "wsl")
+	if aeWSL == nil || aeWSL == ae1 {
+		t.Fatalf("expected distinct cached AttributionEngine for wsl vs windows")
+	}
+
+	// Mutating rules must bump version and invalidate cached engine
+	vBefore := rm.Version()
+	if err := rm.AddOrUpdateUserRule(UserRuleInput{
+		Path:    `C:\CustomCacheTest`,
+		OS:      "windows",
+		AppName: "CustomCacheApp",
+		Role:    RoleCache,
+		Safety:  SafetySafe,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rm.Version() <= vBefore {
+		t.Fatalf("expected RuleManager version bump, before=%d after=%d", vBefore, rm.Version())
+	}
+	ae3 := CachedAttributionEngine(rm, nil, "windows")
+	if ae3 == ae1 {
+		t.Fatalf("expected cached AttributionEngine invalidated after AddOrUpdateUserRule")
+	}
+	if got := ae3.MatchSinglePath(`C:\CustomCacheTest`, true, 0); got == nil || got.AppName != "CustomCacheApp" {
+		t.Fatalf("new cached engine missing newly added user rule: %+v", got)
+	}
+
+	// Distinct LocalAppIndex pointer must not alias nil cache entry
+	localIdx := &LocalAppIndex{}
+	aeWithApps := CachedAttributionEngine(rm, localIdx, "windows")
+	if aeWithApps == ae3 {
+		t.Fatalf("expected distinct engine for non-nil LocalAppIndex")
 	}
 }

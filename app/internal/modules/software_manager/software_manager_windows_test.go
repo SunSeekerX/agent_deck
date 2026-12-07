@@ -403,3 +403,151 @@ func TestCleanupRechecksOwnerAfterPreview(t *testing.T) {
 		t.Fatal("stale orphan key deletion accepted")
 	}
 }
+
+func TestAppXFullNameManifestAndFastLogoResolution(t *testing.T) {
+	parsed, ok := parseAppxFullName("Microsoft.WindowsTerminal_1.21.2911.0_x64__8wekyb3d8bbwe")
+	if !ok {
+		t.Fatal("parseAppxFullName failed on valid MSIX package full name")
+	}
+	if parsed.Name != "Microsoft.WindowsTerminal" || parsed.Version != "1.21.2911.0" ||
+		parsed.Arch != "x64" || parsed.ResourceID != "" ||
+		parsed.PackageFamilyName != "Microsoft.WindowsTerminal_8wekyb3d8bbwe" {
+		t.Fatalf("unexpected parseAppxFullName result: %+v", parsed)
+	}
+
+	withUnderscore, ok := parseAppxFullName("Vendor.My_App_2.3.4.5_arm64_split.scale-200_abc1234567890")
+	if !ok || withUnderscore.Name != "Vendor.My_App" || withUnderscore.ResourceID != "split.scale-200" ||
+		withUnderscore.PackageFamilyName != "Vendor.My_App_abc1234567890" {
+		t.Fatalf("parseAppxFullName failed with underscore in name: %+v ok=%v", withUnderscore, ok)
+	}
+
+	if _, bad := parseAppxFullName("invalid_pkg"); bad {
+		t.Fatal("parseAppxFullName must reject malformed full name")
+	}
+
+	manifestXML := `<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
+  <Identity Name="Acme.Studio" Publisher="CN=Acme Corp, O=Acme" Version="3.1.0.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Acme Studio</DisplayName>
+    <PublisherDisplayName>Acme Inc.</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <Framework>true</Framework>
+    <ResourcePackage>false</ResourcePackage>
+  </Properties>
+</Package>`
+	meta := parseAppxManifestBytes([]byte(manifestXML))
+	if meta.DisplayName != "Acme Studio" || meta.PublisherDisplayName != "Acme Inc." ||
+		meta.LogoRel != `Assets\StoreLogo.png` || !meta.IsFramework || meta.IsResourcePackage ||
+		meta.IdentityName != "Acme.Studio" || meta.IdentityVersion != "3.1.0.0" {
+		t.Fatalf("unexpected parseAppxManifestBytes: %+v", meta)
+	}
+
+	// Fast single-ReadDir logo resolution prioritizes scale-200 over scale-100 & contrast variants
+	pkgDir := t.TempDir()
+	assetsDir := filepath.Join(pkgDir, "Assets")
+	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, fn := range []string{
+		"StoreLogo.contrast-black_scale-200.png",
+		"StoreLogo.scale-100.png",
+		"StoreLogo.scale-200.png",
+	} {
+		if err := os.WriteFile(filepath.Join(assetsDir, fn), []byte("png"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotLogo := ResolveAppXLogo(pkgDir, `Assets\StoreLogo.png`)
+	wantLogo := filepath.Join(assetsDir, "StoreLogo.scale-200.png")
+	if !strings.EqualFold(gotLogo, wantLogo) {
+		t.Fatalf("ResolveAppXLogo = %q, want %q", gotLogo, wantLogo)
+	}
+}
+
+func TestSingleKeyCurrentOrphanBatchLeftoversAndAppXRegCheck(t *testing.T) {
+	wb := &windowsBackend{}
+	ctx := context.Background()
+
+	// 1. Direct AppX registry registration probe for nonexistent package must return (false, nil) without error
+	reg, err := wb.IsEntryStillRegistered(ctx, SoftwareEntry{
+		Source:          SourceAppX,
+		PackageFullName: "AgentDeck.NonExistentProbePkg_1.0.0.0_x64__8wekyb3d8bbwe",
+	})
+	if err != nil || reg {
+		t.Fatalf("nonexistent AppX probe = (%v, %v), want (false, nil)", reg, err)
+	}
+
+	// 2. Direct single-key currentOrphan verification without full Uninstall scan
+	tmp := t.TempDir()
+	missingDir := filepath.Join(tmp, "gone_app")
+	keyPath := `Software\Microsoft\Windows\CurrentVersion\Uninstall\AgentDeckSingleKeyOrphan` + strconv.FormatInt(time.Now().UnixNano(), 10)
+	k, _, kerr := winreg.CreateKey(winreg.CURRENT_USER, keyPath, winreg.SET_VALUE)
+	if kerr != nil {
+		t.Fatal(kerr)
+	}
+	_ = k.SetStringValue("DisplayName", "AgentDeckOrphanFixtureTool")
+	_ = k.SetStringValue("InstallLocation", missingDir)
+	_ = k.SetStringValue("UninstallString", `"`+filepath.Join(missingDir, "uninst.exe")+`"`)
+	_ = k.Close()
+	t.Cleanup(func() { _ = winreg.DeleteKey(winreg.CURRENT_USER, keyPath) })
+
+	orphanTarget := SoftwareEntry{
+		ID:              "reg:win32_user:orphan",
+		DisplayName:     "AgentDeckOrphanFixtureTool",
+		Source:          SourceWin32User,
+		RegistryRoot:    "HKCU",
+		RegistryKeyPath: keyPath,
+		InstallLocation: missingDir,
+		IsOrphaned:      true,
+	}
+	cur, cerr := wb.currentOrphan(ctx, orphanTarget)
+	if cerr != nil || cur == nil || !cur.IsOrphaned {
+		t.Fatalf("single-key currentOrphan expected valid orphan, got cur=%+v err=%v", cur, cerr)
+	}
+
+	// 3. Batch leftover scan shares one FS+registry snapshot across multiple targets
+	fakeLocal := t.TempDir()
+	alphaDir := filepath.Join(fakeLocal, "AgentDeckBatchAlpha991")
+	betaDir := filepath.Join(fakeLocal, "AgentDeckBatchBeta992")
+	_ = os.MkdirAll(alphaDir, 0o755)
+	_ = os.MkdirAll(betaDir, 0o755)
+	_ = os.WriteFile(filepath.Join(alphaDir, "a.dat"), []byte("1234"), 0o644)
+	_ = os.WriteFile(filepath.Join(betaDir, "b.dat"), []byte("123456"), 0o644)
+	t.Setenv("LOCALAPPDATA", fakeLocal)
+
+	batchTargets := []SoftwareEntry{
+		{
+			ID:              "batch-alpha",
+			DisplayName:     "AgentDeckBatchAlpha991",
+			Source:          SourceWin32User,
+			RegistryRoot:    "HKCU",
+			RegistryKeyPath: `Software\Microsoft\Windows\CurrentVersion\Uninstall\MissingBatchAlpha991`,
+		},
+		{
+			ID:              "batch-beta",
+			DisplayName:     "AgentDeckBatchBeta992",
+			Source:          SourceWin32User,
+			RegistryRoot:    "HKCU",
+			RegistryKeyPath: `Software\Microsoft\Windows\CurrentVersion\Uninstall\MissingBatchBeta992`,
+		},
+	}
+	batchRes := wb.ScanLeftoversBatch(ctx, batchTargets, nil)
+	if len(batchRes) != 2 {
+		t.Fatalf("ScanLeftoversBatch len = %d, want 2", len(batchRes))
+	}
+	foundAlpha, foundBeta := false, false
+	for _, it := range batchRes[0].Items {
+		if strings.EqualFold(it.Path, alphaDir) {
+			foundAlpha = true
+		}
+	}
+	for _, it := range batchRes[1].Items {
+		if strings.EqualFold(it.Path, betaDir) {
+			foundBeta = true
+		}
+	}
+	if !foundAlpha || !foundBeta {
+		t.Fatalf("ScanLeftoversBatch missed expected dirs: alpha=%v beta=%v res=%+v", foundAlpha, foundBeta, batchRes)
+	}
+}

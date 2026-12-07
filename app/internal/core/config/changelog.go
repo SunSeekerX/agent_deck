@@ -18,7 +18,7 @@ import (
 
 const (
 	maxChangeLogKeep = 500
-	maxDiffLines     = 60
+	maxDiffLines     = 240
 )
 
 // RollbackFileEntry 描述多文件变更（如多文件 OAuth 切号、SQLite 同步）中单个目标与备份快照的精确映射
@@ -648,6 +648,15 @@ func BuildCompactDiff(before, after string, maxLines int) (preview string, added
 	if maxLines <= 0 {
 		maxLines = maxDiffLines
 	}
+	return buildTextDiff(before, after, maxLines)
+}
+
+// BuildFullDiff 保留全部变化行；上下文折叠规则与摘要一致，但不设输出行数上限。
+func BuildFullDiff(before, after string) (text string, added, removed int) {
+	return buildTextDiff(before, after, 0)
+}
+
+func buildTextDiff(before, after string, maxLines int) (preview string, added, removed int) {
 	oldLines := splitNormLines(before)
 	newLines := splitNormLines(after)
 	if len(oldLines) == len(newLines) {
@@ -688,49 +697,16 @@ func BuildCompactDiff(before, after string, maxLines int) (preview string, added
 		ops = append(ops, diffOp{' ', oldLines[prefix-1]})
 	}
 
-	// 对中等变更块跑精确 LCS，超大差异直接输出替换块避免内存飙升
-	if len(midOld)*len(midNew) <= 160000 {
-		m, n := len(midOld), len(midNew)
-		dp := make([][]int, m+1)
-		for i := range dp {
-			dp[i] = make([]int, n+1)
-		}
-		for i := m - 1; i >= 0; i-- {
-			for j := n - 1; j >= 0; j-- {
-				if midOld[i] == midNew[j] {
-					dp[i][j] = dp[i+1][j+1] + 1
-				} else if dp[i+1][j] >= dp[i][j+1] {
-					dp[i][j] = dp[i+1][j]
-				} else {
-					dp[i][j] = dp[i][j+1]
-				}
-			}
-		}
-		i, j := 0, 0
-		for i < m && j < n {
-			if midOld[i] == midNew[j] {
-				ops = append(ops, diffOp{' ', midOld[i]})
-				i++
-				j++
-			} else if dp[i+1][j] >= dp[i][j+1] {
-				ops = append(ops, diffOp{'-', midOld[i]})
-				removed++
-				i++
-			} else {
-				ops = append(ops, diffOp{'+', midNew[j]})
+	// 使用有界 O(ND) Myers 差异算法，在数千行文件中修改少量行时仍能精准计算最小差异（避免退化为整块 +N -N）；
+	// 仅当真实编辑距离超过 maxMyersD 时才退回整块替换，防止极端大改写消耗过多内存。
+	if myersOps, ok := myersLineDiff(midOld, midNew, 800); ok {
+		for _, op := range myersOps {
+			ops = append(ops, diffOp{kind: op.kind, text: op.text})
+			if op.kind == '+' {
 				added++
-				j++
+			} else if op.kind == '-' {
+				removed++
 			}
-		}
-		for i < m {
-			ops = append(ops, diffOp{'-', midOld[i]})
-			removed++
-			i++
-		}
-		for j < n {
-			ops = append(ops, diffOp{'+', midNew[j]})
-			added++
-			j++
 		}
 	} else {
 		for _, l := range midOld {
@@ -772,12 +748,156 @@ func BuildCompactDiff(before, after string, maxLines int) (preview string, added
 		}
 		lastKept = i
 		out = append(out, fmt.Sprintf("%c %s", op.kind, op.text))
-		if len(out) >= maxLines {
+		if maxLines > 0 && len(out) >= maxLines {
 			out = append(out, fmt.Sprintf("  ...（其余差异已省略，共 +%d -%d 行）", added, removed))
 			break
 		}
 	}
 	return strings.Join(out, "\n"), added, removed
+}
+
+type compactDiffOp struct {
+	kind byte // ' ', '-', '+'
+	text string
+}
+
+// myersLineDiff 运行有界 O(ND) Myers 最小编辑脚本算法；当真实差异步数超过 maxD 时返回 false。
+func myersLineDiff(a, b []string, maxD int) ([]compactDiffOp, bool) {
+	n, m := len(a), len(b)
+	if n == 0 && m == 0 {
+		return nil, true
+	}
+	if n == 0 {
+		ops := make([]compactDiffOp, m)
+		for i, l := range b {
+			ops[i] = compactDiffOp{kind: '+', text: l}
+		}
+		return ops, true
+	}
+	if m == 0 {
+		ops := make([]compactDiffOp, n)
+		for i, l := range a {
+			ops[i] = compactDiffOp{kind: '-', text: l}
+		}
+		return ops, true
+	}
+	if maxD <= 0 {
+		maxD = 800
+	}
+	if n+m < maxD {
+		maxD = n + m
+	}
+
+	offset := maxD
+	v := make([]int, 2*maxD+1)
+	for i := range v {
+		v[i] = -1
+	}
+
+	// d == 0: 仅沿主对角线前进
+	x0, y0 := 0, 0
+	for x0 < n && y0 < m && a[x0] == b[y0] {
+		x0++
+		y0++
+	}
+	v[offset] = x0
+	if x0 == n && y0 == m {
+		ops := make([]compactDiffOp, n)
+		for i, l := range a {
+			ops[i] = compactDiffOp{kind: ' ', text: l}
+		}
+		return ops, true
+	}
+
+	choosePrev := func(prev []int, d, k int) (prevK int, x int, ok bool) {
+		downX := -1
+		if k < d {
+			if px := prev[k+1+d]; px >= 0 && px <= n && px-k >= 0 && px-k <= m {
+				downX = px
+			}
+		}
+		rightX := -1
+		if k > -d {
+			if px := prev[k-1+d]; px >= 0 && px+1 <= n && (px+1)-k >= 0 && (px+1)-k <= m {
+				rightX = px + 1
+			}
+		}
+		if downX < 0 && rightX < 0 {
+			return 0, -1, false
+		}
+		if rightX < 0 || (downX >= 0 && downX >= rightX) {
+			return k + 1, downX, true
+		}
+		return k - 1, rightX, true
+	}
+
+	trace := make([][]int, 0, 32)
+	foundD := -1
+	for d := 1; d <= maxD; d++ {
+		snap := make([]int, 2*d+1)
+		copy(snap, v[offset-d:offset+d+1])
+		trace = append(trace, snap)
+
+		for k := -d; k <= d; k += 2 {
+			_, x, ok := choosePrev(snap, d, k)
+			if !ok {
+				v[offset+k] = -1
+				continue
+			}
+			y := x - k
+			for x < n && y < m && a[x] == b[y] {
+				x++
+				y++
+			}
+			v[offset+k] = x
+			if x == n && y == m {
+				foundD = d
+				break
+			}
+		}
+		if foundD >= 0 {
+			break
+		}
+	}
+	if foundD < 0 {
+		return nil, false
+	}
+
+	rev := make([]compactDiffOp, 0, n+m)
+	x, y := n, m
+	for d := foundD; d >= 1; d-- {
+		snap := trace[d-1]
+		k := x - y
+		prevK, startX, ok := choosePrev(snap, d, k)
+		if !ok {
+			return nil, false
+		}
+		prevX := snap[prevK+d]
+		prevY := prevX - prevK
+		startY := startX - k
+		for x > startX && y > startY {
+			x--
+			y--
+			rev = append(rev, compactDiffOp{kind: ' ', text: a[x]})
+		}
+		if prevK == k+1 {
+			y--
+			rev = append(rev, compactDiffOp{kind: '+', text: b[y]})
+		} else {
+			x--
+			rev = append(rev, compactDiffOp{kind: '-', text: a[x]})
+		}
+		x, y = prevX, prevY
+	}
+	for x > 0 && y > 0 {
+		x--
+		y--
+		rev = append(rev, compactDiffOp{kind: ' ', text: a[x]})
+	}
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	return rev, true
 }
 
 func splitNormLines(s string) []string {

@@ -5,6 +5,11 @@ package termkit
 import (
 	"encoding/binary"
 	"math"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -15,6 +20,7 @@ const (
 	sndAsync     = 0x0001
 	sndNoDefault = 0x0002
 	sndMemory    = 0x0004
+	sndFilename  = 0x00020000
 )
 
 var (
@@ -108,4 +114,76 @@ func PlayGentleChime() {
 		ptr := uintptr(unsafe.Pointer(&gentleChimeWAVBytes[0]))
 		_, _, _ = procPlaySoundW.Call(ptr, 0, sndMemory|sndAsync|sndNoDefault)
 	}()
+}
+
+// PlayBellSound 从用户配置的自定义本地 WAV 音效数组中过滤出有效文件并随机异步播放一条；
+// 若数组为空或所有路径均不存在，则无缝回退至内置柔和风铃 PlayGentleChime（永不阻塞 UI 线程）。
+func PlayBellSound(customWAVs []string) {
+	valid := filterValidLocalWAVPaths(customWAVs, os.LookupEnv)
+	if len(valid) == 0 {
+		PlayGentleChime()
+		return
+	}
+	chosen := valid[rand.IntN(len(valid))]
+	go func(wavPath string) {
+		if procPlaySoundW.Find() != nil {
+			PlayGentleChime()
+			return
+		}
+		utf16Ptr, err := windows.UTF16PtrFromString(wavPath)
+		if err != nil {
+			PlayGentleChime()
+			return
+		}
+		r, _, _ := procPlaySoundW.Call(uintptr(unsafe.Pointer(utf16Ptr)), 0, sndFilename|sndAsync|sndNoDefault)
+		runtime.KeepAlive(utf16Ptr)
+		if r == 0 {
+			PlayGentleChime()
+		}
+	}(chosen)
+}
+
+func filterValidLocalWAVPaths(paths []string, lookupEnv func(string) (string, bool)) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+	valid := make([]string, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	for _, raw := range paths {
+		s := strings.TrimSpace(strings.Trim(raw, `"'`))
+		if s == "" {
+			continue
+		}
+		expanded := expandWindowsEnvVars(s, lookupEnv)
+		if strings.Contains(expanded, "$") {
+			expanded = os.Expand(expanded, func(k string) string {
+				if v, ok := lookupEnv(k); ok {
+					return v
+				}
+				return ""
+			})
+		}
+		expanded = strings.TrimSpace(expanded)
+		if expanded == "" || isUNCPath(expanded) {
+			continue
+		}
+		clean := filepath.Clean(expanded)
+		if !strings.EqualFold(filepath.Ext(clean), ".wav") {
+			continue
+		}
+		key := strings.ToLower(clean)
+		if seen[key] {
+			continue
+		}
+		info, err := os.Stat(clean)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		seen[key] = true
+		valid = append(valid, clean)
+	}
+	return valid
 }

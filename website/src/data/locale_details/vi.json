@@ -1,0 +1,290 @@
+{
+  "storage": {
+    "hot_cache": {
+      "analogy": "Tầng Redis trong tiến trình",
+      "desc": "Kết hợp bộ nhớ đệm đối tượng Otter v2 S3-FIFO không khóa với bộ đệm FastCache ngoài heap, không GC. Hỗ trợ lọc danh sách, đối chiếu dấu vân tay Agent và vẽ biểu tượng mượt ở 60/120 fps.",
+      "metric": "Truy cập mức nano giây · Không dừng vì GC"
+    },
+    "core_tx": {
+      "analogy": "Lõi giao dịch MVCC",
+      "desc": "Nạp Turso Rust qua purego để loại bỏ tranh chấp khóa của một luồng ghi. Lưu tập trung siêu dữ liệu phiên, cây máy chủ SSH, kho OAuth mã hóa DPAPI và nhật ký kiểm toán thay đổi cấu hình.",
+      "metric": "Ghi MVCC đồng thời · Mã hóa DPAPI"
+    },
+    "kv_lsm": {
+      "analogy": "Tầng KV bền vững thông lượng cao",
+      "desc": "Dùng nén Zstd để xử lý tải đọc ghi lớn: bộ nhớ đệm chi tiết hội thoại, các trang lịch sử cuộn của terminal và bộ đệm bắt gói gateway, vừa ghi nhanh vừa tiết kiệm dung lượng đĩa.",
+      "metric": "Nén Zstd tức thời · Ghi thông lượng cao"
+    },
+    "columnar": {
+      "analogy": "Phân tích ClickHouse nhúng",
+      "desc": "DuckDB 2.0 LTS liên kết tĩnh phân tích nhật ký gateway, độ trễ P50/P95, chi phí trong 5 giờ và 7 ngày, chỉ số SSH và lịch sử đo tốc độ, hỗ trợ lưu trữ lạnh bằng ZSTD Parquet.",
+      "metric": "Phân tích cột tức thời · Lưu trữ Parquet"
+    },
+    "hybrid_search": {
+      "analogy": "Tìm kiếm kết hợp vector và trigram",
+      "desc": "Dùng RRF kết hợp vector ngữ nghĩa Alibaba Zvec Proxima 128 chiều với chỉ mục SQLite FTS5 trigram gốc C, để tìm chính xác chuỗi con CJK và truy xuất ngữ nghĩa hội thoại giữa các Agent.",
+      "metric": "Ngữ nghĩa 128 chiều · Chuỗi con CJK chính xác"
+    }
+  },
+  "agents": {
+    "claude": "Vá cấu hình giữ chú thích, đồng bộ MCP, phiên JSONL và phát hiện nạp lại chỉ bổ sung",
+    "codex": "ChatGPT OAuth, khởi động lại dịch vụ được quản lý, hội thoại rollout và cập nhật chính thức",
+    "gemini": "Phát hiện Google OAuth và Code Assist, phát lại $rewindTo và đồng bộ MCP/GEMINI.md",
+    "grokbuild": "Nhận diện xAI OIDC, kiểm tra kênh cập nhật chính thức và chuyển đổi giao thức luồng",
+    "opencode": "Sửa JSONC giữ chú thích, chỉ mục hội thoại SQLite V1/V2 và chuyển hồ sơ nhà cung cấp",
+    "kiro": "Phát hiện cả IDE và CLI, xác thực Social/IdC, đồng bộ Steering và nhận biết nạp lại",
+    "cursor": "Phân tích ba dạng lưu hội thoại, đồng bộ Cursor Rules/MCP và kiểm tra API cập nhật chính thức",
+    "antigravity": "Nhận diện nhiều đường xác thực, tìm hội thoại brain và radar chú ý agy CLI",
+    "claude_desktop": "Cách ly tiến trình PE giao diện, quản lý MCP thống nhất và khôi phục địa chỉ chính thức bằng một lần bấm",
+    "copilot": "Kiểm tra GitHub OAuth, theo dõi phiên bản npm và phát hiện trong Windows lẫn WSL",
+    "cline": "Phát hiện cấu hình tiện ích VS Code và các bản phái sinh, đồng bộ MCP và hướng dẫn nạp lại",
+    "roo": "Quy tắc không gian làm việc, tổng hợp MCP và chuyển nhanh hồ sơ nhà cung cấp",
+    "hermes": "Quét tăng dần các phiên SQLite gốc và đồng bộ quy tắc giữa môi trường",
+    "pi": "Tự phát hiện cấu hình, kiểm tra phiên bản npm và lập chỉ mục hội thoại",
+    "omp": "Tự phát hiện đường dẫn cấu hình, hội thoại và kết nối gateway cục bộ bằng một lần bấm",
+    "kimi": "Cấu hình Kimi chính thức, vá TOML giữ chú thích và cập nhật một lần bấm",
+    "openclaw": "Quản lý cấu hình Agent, chuyển nhà cung cấp và theo dõi bản phát hành npm",
+    "workbuddy": "Phát hiện bản cài desktop, mở nhanh và khôi phục bản chụp",
+    "codebuddy": "Phát hiện CLI, kiểm tra cập nhật và sửa cấu hình trực quan",
+    "zcode": "Phát hiện ứng dụng desktop, kiểm tra GitHub Releases và mở nhanh",
+    "mcode": "Cấu hình MiniMax tích hợp, kết nối gateway và chụp cấu hình",
+    "dsh": "Cấu hình DeepSeek, vá .env giữ chú thích và kiểm tra tình trạng",
+    "aider": "Vá nguyên tử YAML/.env, kiểm tra bản PyPI và cập nhật qua uv hoặc pipx",
+    "goose": "Sửa cấu hình YAML, đồng bộ MCP và phát hiện cập nhật GitHub Releases",
+    "vscode_copilot": "Phát hiện tiện ích và MCP mà không cưỡng chế đóng cửa sổ VS Code đang chạy",
+    "continue": "Phân tích cấu hình mô hình YAML, nối gateway cục bộ và khôi phục theo khác biệt",
+    "kilocode": "Quản lý cấu hình tiện ích, chuyển trung gian và xác minh nạp lại",
+    "cody": "Tự phát hiện trạng thái, đường dẫn cấu hình tiện ích và bảo vệ bằng bản chụp thống nhất",
+    "windsurf": "Phát hiện dạng IDE, đồng bộ MCP/Rules và mở tức thì",
+    "amazon_q": "Nhận diện xác thực AWS và kiểm tra thống nhất tiện ích với CLI",
+    "zed": "Vá JSONC giữ chú thích, theo dõi GitHub Releases và quản lý địa chỉ mô hình"
+  },
+  "protocols": {
+    "anthropic": "Hỗ trợ suy nghĩ mở rộng, bộ nhớ đệm prompt, công cụ và truyền Fast-Path không mất dữ liệu",
+    "openai_responses": "Tương thích Codex CLI gốc: tóm tắt suy luận, công cụ apply_patch và ánh xạ chỉ dẫn",
+    "openai_chat": "Kết nối 22 dịch vụ trung gian cùng Ollama/vLLM cục bộ, chuẩn hóa tool_calls và usage",
+    "gemini": "Hỗ trợ systemInstruction, dấu vết suy nghĩ và nhiều đường xác thực Gemini/Antigravity",
+    "grok_responses": "Tương thích Grok Build CLI chính thức và OIDC, chuyển đổi luồng suy luận cùng lời gọi công cụ",
+    "kiro": "Phát hiện Social/IdC, kết nối Canonical IR hai chiều và giữ trường riêng qua RawExtras"
+  },
+  "architecture": {
+    "L0": {
+      "name": "Thành phần nền tảng không chứa nghiệp vụ",
+      "rule": "Không phụ thuộc tầng trên · Chỉ có nền tảng kỹ thuật",
+      "packages": [
+        "i18n (16 ngôn ngữ, O(1))",
+        "uistore (EventBus / Memo)",
+        "formats (JSONC/TOML/YAML/.env)",
+        "filelock (Restart Manager)",
+        "secret_vault (DPAPI/AES-GCM)",
+        "applog (ghi lỗi sập và che dữ liệu nhạy cảm)",
+        "winicon (trích xuất biểu tượng không CGO)",
+        "syspower / netproxy / devnet"
+      ]
+    },
+    "L1": {
+      "name": "Vi nhân nền tảng và hệ thống thiết kế",
+      "rule": "Chỉ phụ thuộc L0 · Hợp đồng dịch vụ hẹp và 17 chủ đề",
+      "packages": [
+        "host (hợp đồng Feature/Port)",
+        "uikit (thành phần GPU MyGo và chủ đề)",
+        "storage (năm tầng lưu trữ và chuyển đổi dữ liệu)",
+        "config (đăng ký cấu hình miền và bản chụp nguyên tử)",
+        "env (phát hiện thống nhất Windows, WSL và SSH)",
+        "updater (phiên bản số nguyên và cập nhật SHA256)",
+        "diagnostics / telemetry / model"
+      ]
+    },
+    "L2": {
+      "name": "Trình điều khiển thay thế được theo hai trục",
+      "rule": "Đăng ký giao thức và Agent · Không có trang nghiệp vụ",
+      "packages": [
+        "protocols/ir (Canonical IR + Fast-Path)",
+        "protocols/{anthropic,openai,gemini,grok,kiro}",
+        "agents/{claude,codex,gemini,grok,kiro,cursor,opencode,antigravity}",
+        "agents/declarative (23 Agent mở rộng)",
+        "terminal (ConPTY + Ghostty VT)",
+        "ssh / git (Worktree) / sysnet"
+      ]
+    },
+    "L3": {
+      "name": "20 mô-đun chức năng không nhập chéo",
+      "rule": "Xóa một thư mục và một dòng đăng ký là gỡ sạch chức năng mà vẫn biên dịch thành công",
+      "packages": [
+        "agents",
+        "accounts",
+        "sessions",
+        "mcp_sync",
+        "gateway",
+        "quickstart",
+        "terminal",
+        "code_workspace",
+        "chat",
+        "cmd_guide",
+        "cost_ledger",
+        "ssh",
+        "sftp",
+        "env_manager",
+        "network",
+        "disk_lens",
+        "software_manager",
+        "win_tweak",
+        "mcp_server",
+        "settings"
+      ]
+    },
+    "L4": {
+      "name": "Lớp vỏ làm việc mỏng (dưới 2.500 dòng)",
+      "rule": "Chỉ ghép cửa sổ, khay hệ thống, lớp phủ và bảng lệnh · Không chứa quy tắc nghiệp vụ",
+      "packages": [
+        "Bộ chủ cửa sổ và khay hệ thống",
+        "Thứ tự các lớp phủ",
+        "Bảng lệnh Ctrl+K",
+        "Thông báo toàn cục"
+      ]
+    }
+  },
+  "cli": {
+    "portable": "Chế độ di động: cách ly cấu hình, DB, cache và nhật ký trong .\\data\\ cùng thư mục",
+    "demo": "Mở bản trình diễn tối được cách ly, không đụng đến cấu hình Agent thật",
+    "module": "Mở thẳng trung tâm terminal; cũng hỗ trợ agents, gateway, sessions và disk",
+    "mcp_serve": "Máy chủ MCP cục bộ chỉ đọc qua stdio để tìm ký ức giữa các Agent"
+  },
+  "categories": {
+    "CLI": "CLI",
+    "IDE": "IDE",
+    "Desktop": "Ứng dụng desktop",
+    "Extension": "Tiện ích mở rộng",
+    "Agent": "Tác nhân"
+  },
+  "noAgentMatches": "Không có Agent phù hợp. Hãy thử xóa bộ lọc.",
+  "eyebrows": {
+    "previews": "ẢNH GPU GỐC · ĐỘ PHÂN GIẢI GẤP ĐÔI",
+    "bento": "MA TRẬN NĂNG LỰC · 20 MÔ-ĐUN ĐỘC LẬP",
+    "storage": "ĐỘNG CƠ DỮ LIỆU NHÚNG NĂM TẦNG",
+    "ecosystem": "31 TÁC NHÂN AI · WINDOWS + WSL + SSH",
+    "architecture": "NGUYÊN KHỐI MÔ-ĐUN · KIỂM TRA GO AST",
+    "download": "PHÁT HÀNH V1 · HAI ĐỊNH DẠNG · XÁC MINH SHA256"
+  },
+  "accessibility": {
+    "navigation": "Điều hướng chính",
+    "language": "Ngôn ngữ",
+    "menu": "Mở hoặc đóng menu",
+    "closeInspector": "Đóng chi tiết"
+  },
+  "distribution": {
+    "portable": "Bản di động",
+    "installer": "Bộ cài đặt",
+    "deployment": "Sẵn sàng cho Jenkins + Nginx"
+  },
+  "ui": {
+    "freezeLabel": "Dừng",
+    "allForms": "Mọi định dạng",
+    "tierCore": "Nhóm lõi Tier-1",
+    "pkgsUnit": "gói",
+    "astGuardBadge": "Bảo vệ bởi Go AST Guard",
+    "dagRule": "Phụ thuộc một chiều: L0 kit → L1 core → L2 drivers → L3 modules → L4 shell",
+    "loadingManifest": "Đang tải danh sách bản phát hành mới nhất và mã SHA256...",
+    "manifestErrorTitle": "Không thể tải bản phát hành đã xác thực",
+    "invalidManifestDesc": "Danh mục phát hành thiếu trường bắt buộc hoặc mã SHA256 hợp lệ gồm 64 ký tự thập lục phân. Tải trực tiếp đã tạm dừng.",
+    "networkErrorDesc": "Không thể truy cập kênh phát hành. Không dùng lại liên kết cũ. Hãy thử lại hoặc mở GitHub Releases.",
+    "retryLabel": "Thử lại",
+    "openGithubReleases": "Mở GitHub Releases",
+    "hotspots": {
+      "nexus_core": {
+        "label": "Lõi quang Nexus",
+        "title": "Lõi đan định tuyến hình sao",
+        "desc": "Kết nối sáu giao thức chính thức qua Canonical IR, truyền cùng giao thức không mất dữ liệu bằng Fast-Path và ghi chuyển dự phòng 429/5xx tự động vào DuckDB.",
+        "metrics": [
+          "Giao thức chính thức",
+          "Mất mát truyền dẫn",
+          "Chuyển dự phòng tự động"
+        ]
+      },
+      "storage_stack": {
+        "label": "Năm tầng dữ liệu gốc",
+        "title": "Nền lưu trữ cục bộ năm tầng",
+        "desc": "Tách tầng bằng thanh trượt: cache Otter v2, MVCC Turso Rust, KV Pebble v2 Zstd, phân tích DuckDB 2.0 LTS và tìm kiếm Alibaba Zvec/FTS5 kết hợp RRF.",
+        "metrics": [
+          "Quét NTFS MFT",
+          "Tốc độ quét WSL",
+          "Kho mã hóa"
+        ]
+      },
+      "agent_orbit": {
+        "label": "Tám Agent chủ lực trên quỹ đạo",
+        "title": "Quản lý thống nhất 31 Agent AI",
+        "desc": "Claude Code, Codex, Gemini, Grok Build, OpenCode, Kiro, Cursor và Antigravity tạo tám trình điều khiển chính. 23 bản mở rộng cung cấp phát hiện không chặn, giữ chú thích và nạp lại chính xác.",
+        "metrics": [
+          "Agent được hỗ trợ",
+          "Cấu hình nhà cung cấp",
+          "Lệnh chính thức"
+        ]
+      },
+      "gpu_display": {
+        "label": "Màn hình GPU gốc lơ lửng",
+        "title": "Bàn làm việc GPU gốc 60/120 fps",
+        "desc": "Go và MyGo dựng hình không cần Electron hay WebView2. Có terminal Ghostty VT, canvas vô hạn, 17 chủ đề và chuyển tức thì 16 ngôn ngữ, gồm tiếng Ả Rập RTL.",
+        "metrics": [
+          "Phụ thuộc WebView2",
+          "Chủ đề tích hợp",
+          "Ngôn ngữ không cần khởi động lại"
+        ]
+      }
+    },
+    "bento": {
+      "gatewayTag": "Cổng định tuyến đa giao thức cục bộ",
+      "fastPathBadge": "Fast-Path: truyền không mất dữ liệu",
+      "canonicalBadge": "Canonical IR: chuyển đổi luồng SSE",
+      "gatewayTitle": "Ma trận 6×6 giao thức chính thức · Tự chuyển dự phòng 429/5xx",
+      "gatewayDesc": "Chọn giao thức khách và nhà cung cấp đích để xem tuyến Canonical IR cùng cách giữ trường chính thức RawExtras.",
+      "inboundLabel": "Client đầu vào",
+      "targetLabel": "Upstream đích",
+      "patchTag": "Ghi nguyên tử giữ nguyên chú thích",
+      "diffBtn": "Khác biệt",
+      "rawBtn": "JSONC",
+      "patchTitle": "Kiểm tra → Sao lưu → Thay thế nguyên tử",
+      "patchComment": "// Giữ chú thích người dùng và hooks không liên quan",
+      "patchSnapshotOk": "✓ Bản chụp #20261205_1740 · Không xung đột khóa Restart Manager",
+      "neverKillsCli": "Không bao giờ ép đóng CLI đang chạy",
+      "terminalTag": "Tháp terminal đồng thời & Canvas vô hạn",
+      "terminalTitle": "ConPTY + Ghostty VT · Lưới giám sát 2×2",
+      "terminalDesc": "Mở nhiều Agent WSL trong Git Worktrees cách ly, kèm ngăn dịch vụ PowerShell và canvas vô hạn mượt mà.",
+      "terminalChips": [
+        "Alt+G Lưới 2×2",
+        "Alt+N Radar chú ý",
+        "Cách ly Git Worktree",
+        "Ctrl+nhấp sang VS Code"
+      ],
+      "diskTag": "Phân tích ổ đĩa NTFS $MFT & WSL",
+      "diskTitle": "Đọc thẳng QD4 $MFT · Cây Arena không GC",
+      "diskRows": [
+        "Windows C:\\ (3,17 triệu nút / 439 GB)",
+        "Ổ NTFS (1,85 triệu nút / 300 GB)",
+        "WSL Ubuntu (376 nghìn tệp, helper gốc)"
+      ],
+      "opsTag": "16 ngôn ngữ RTL · SSH/SFTP · Tối ưu Win",
+      "opsTitle": "Trạm vận hành toàn diện & UX bản địa toàn cầu",
+      "opsDesc": "Cây SSH, SFTP hai bảng với Zmodem và đồng bộ, 66 công cụ lập trình, quét phần mềm 18 ms và chuyển tức thì 16 ngôn ngữ có RTL."
+    }
+  },
+  "themes": {
+    "default": "Mặc định dịu mắt",
+    "liquid_glass": "Kính lỏng",
+    "macos": "macOS",
+    "azure": "Trời xanh",
+    "smartisan": "Smartisan",
+    "neon_hk": "Neon Hồng Kông",
+    "celadon": "Men ngọc",
+    "cinnabar": "Chu sa",
+    "jade": "Mặc ngọc",
+    "indigo": "Xanh chàm",
+    "amber": "Hổ phách",
+    "rouge": "Yên chi",
+    "slate": "Tím đá phiến",
+    "zinc": "Than chì tối giản",
+    "emerald": "Xanh ngọc thông",
+    "classic": "Xanh cổ điển",
+    "muted": "Đá ấm Morandi"
+  }
+}

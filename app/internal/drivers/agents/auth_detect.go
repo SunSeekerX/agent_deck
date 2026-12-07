@@ -31,16 +31,21 @@ func DetectEndpointAuth(agent DiscoveredAgent) EndpointAuthInfo {
 }
 
 var endpointAuthDetectors = map[string]func(DiscoveredAgent, func(string) string) EndpointAuthInfo{
-	"claude":         detectClaudeEndpointAuth,
-	"codex":          detectCodexEndpointAuth,
-	"gemini":         detectGeminiEndpointAuth,
-	"grokbuild":      detectGrokEndpointAuth,
-	"kiro":           func(a DiscoveredAgent, _ func(string) string) EndpointAuthInfo { return detectKiroEndpointAuth(a) },
-	"antigravity":    detectAntigravityEndpointAuth,
-	"cursor":         func(a DiscoveredAgent, _ func(string) string) EndpointAuthInfo { return detectCursorEndpointAuth(a) },
-	"opencode":       detectOpenCodeEndpointAuth,
-	"copilot":        detectCopilotEndpointAuth,
-	"vscode_copilot": detectCopilotEndpointAuth,
+	"claude":           detectClaudeEndpointAuth,
+	"codex":            detectCodexEndpointAuth,
+	"codex_desktop":    detectCodexEndpointAuth,
+	"gemini":           detectGeminiEndpointAuth,
+	"grokbuild":        detectGrokEndpointAuth,
+	"kiro":             func(a DiscoveredAgent, _ func(string) string) EndpointAuthInfo { return detectKiroEndpointAuth(a) },
+	"kiro_cli":         func(a DiscoveredAgent, _ func(string) string) EndpointAuthInfo { return detectKiroEndpointAuth(a) },
+	"antigravity":      detectAntigravityEndpointAuth,
+	"antigravity_cli":  detectAntigravityEndpointAuth,
+	"cursor":           func(a DiscoveredAgent, _ func(string) string) EndpointAuthInfo { return detectCursorEndpointAuth(a) },
+	"cursor_cli":       detectCursorCLIEndpointAuth,
+	"opencode":         detectOpenCodeEndpointAuth,
+	"opencode_desktop": detectOpenCodeEndpointAuth,
+	"copilot":          detectCopilotEndpointAuth,
+	"vscode_copilot":   detectCopilotEndpointAuth,
 }
 
 func detectEndpointAuthWithEnv(agent DiscoveredAgent, getenv func(string) string) EndpointAuthInfo {
@@ -58,7 +63,7 @@ func detectEndpointAuthWithEnv(agent DiscoveredAgent, getenv func(string) string
 	} else {
 		info = detectGenericEndpointAuth(agent, lookupEnv)
 	}
-	if agent.Spec.ID == "codex" && info.Kind == AuthKindRelay && isOfficialEndpointHost("codex", info.EffectiveEndpoint) {
+	if (agent.Spec.ID == "codex" || agent.Spec.ID == "codex_desktop") && info.Kind == AuthKindRelay && isOfficialEndpointHost("codex", info.EffectiveEndpoint) {
 		info.IsOfficial = true
 		switch info.MethodCode {
 		case "env_key":
@@ -85,7 +90,7 @@ func detectClaudeEndpointAuth(agent DiscoveredAgent, lookupEnv func(string) stri
 	settingsPath := resolveRolePath(agent, "settings")
 	var settingsObj map[string]any
 	var settingsEnv map[string]any
-	if raw, err := os.ReadFile(settingsPath); err == nil {
+	if raw, err := readCachedFile(settingsPath); err == nil {
 		if obj, perr := formats.ParseJSONObject(string(raw)); perr == nil {
 			settingsObj = obj
 			settingsEnv = mapField(obj, "env")
@@ -373,7 +378,7 @@ func detectCodexEndpointAuth(agent DiscoveredAgent, lookupEnv func(string) strin
 		chatgptBaseURL string
 		baseFromEnv    bool
 	)
-	if raw, err := os.ReadFile(configPath); err == nil {
+	if raw, err := readCachedFile(configPath); err == nil {
 		if doc, perr := formats.ParseTOML(string(raw)); perr == nil {
 			providerID = stringField(doc, "model_provider")
 			requiresAuth = providerID == "" || providerID == "openai"
@@ -411,7 +416,7 @@ func detectCodexEndpointAuth(agent DiscoveredAgent, lookupEnv func(string) strin
 		authAPIKey    string
 		hasAuthTokens bool
 	)
-	if raw, err := os.ReadFile(authPath); err == nil {
+	if raw, err := readCachedFile(authPath); err == nil {
 		if authObj, perr := formats.ParseJSONObject(string(raw)); perr == nil {
 			authMode = strings.ToLower(strings.TrimSpace(stringField(authObj, "auth_mode")))
 			authAPIKey = stringField(authObj, "OPENAI_API_KEY")
@@ -643,7 +648,7 @@ func detectGeminiEndpointAuth(agent DiscoveredAgent, lookupEnv func(string) stri
 
 	envPath := resolveRolePath(agent, "env")
 	var envMap map[string]string
-	if raw, err := os.ReadFile(envPath); err == nil {
+	if raw, err := readCachedFile(envPath); err == nil {
 		envMap = formats.ParseEnv(string(raw))
 	}
 	readVar := func(key string) (val, src string, fromEnv bool) {
@@ -676,7 +681,7 @@ func detectGeminiEndpointAuth(agent DiscoveredAgent, lookupEnv func(string) stri
 
 	selectedType := strings.ToLower(strings.TrimSpace(agent.Visual.AuthMode))
 	if settingsPath := resolveGeminiSettingsPath(agent, envPath); settingsPath != "" {
-		if raw, err := os.ReadFile(settingsPath); err == nil {
+		if raw, err := readCachedFile(settingsPath); err == nil {
 			if obj, perr := formats.ParseJSONObject(string(raw)); perr == nil {
 				if sec := mapField(obj, "security"); sec != nil {
 					if auth := mapField(sec, "auth"); auth != nil {
@@ -1005,7 +1010,11 @@ func detectKiroEndpointAuth(agent DiscoveredAgent) EndpointAuthInfo {
 		}
 		credSrc := filepath.Base(agent.OAuth.SourcePath)
 		if credSrc == "" || credSrc == "." {
-			credSrc = "kiro-auth-token.json"
+			if strings.EqualFold(agent.Spec.ID, "kiro_cli") {
+				credSrc = "data.sqlite3"
+			} else {
+				credSrc = "kiro-auth-token.json"
+			}
 		}
 		return EndpointAuthInfo{
 			Kind:              AuthKindOfficialOAuth,
@@ -1139,6 +1148,56 @@ func detectCursorEndpointAuth(agent DiscoveredAgent) EndpointAuthInfo {
 		ProviderLabel:     "Cursor",
 		MethodCode:        "none",
 		EffectiveEndpoint: officialEndpoint,
+		KeyPresent:        false,
+	}
+}
+
+func detectCursorCLIEndpointAuth(agent DiscoveredAgent, lookupEnv func(string) string) EndpointAuthInfo {
+	const officialEndpoint = "https://api2.cursor.sh"
+	ep := firstNonEmptyStr(lookupEnv("CURSOR_API_ENDPOINT"), strings.TrimSpace(agent.Visual.BaseURL))
+	apiKey := lookupEnv("CURSOR_API_KEY")
+	fromEnvKey := apiKey != ""
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(agent.Visual.APIKey)
+	}
+	if ep != "" && !isOfficialEndpointHost("cursor_cli", ep) {
+		return EndpointAuthInfo{
+			Kind:              AuthKindRelay,
+			IsOfficial:        false,
+			ProviderLabel:     extractHostLabel(ep),
+			MethodCode:        ternaryStr(fromEnvKey, "env_key", ternaryStr(apiKey != "", "api_key", "none")),
+			MethodDetail:      ternaryStr(fromEnvKey, "CURSOR_API_KEY", ""),
+			EffectiveEndpoint: ep,
+			CredentialSource:  ternaryStr(fromEnvKey, "ENV:CURSOR_API_KEY", "cli-config.json"),
+			MaskedCredential:  maskKeyHint(apiKey),
+			KeyPresent:        apiKey != "",
+			HasEnvOverride:    lookupEnv("CURSOR_API_ENDPOINT") != "" || fromEnvKey,
+		}
+	}
+	if apiKey != "" {
+		kind := AuthKindOfficialAPIKey
+		if fromEnvKey {
+			kind = AuthKindOfficialEnvKey
+		}
+		return EndpointAuthInfo{
+			Kind:              kind,
+			IsOfficial:        true,
+			ProviderLabel:     "Cursor CLI",
+			MethodCode:        ternaryStr(fromEnvKey, "env_key", "api_key"),
+			MethodDetail:      ternaryStr(fromEnvKey, "CURSOR_API_KEY", "cli-config.json"),
+			EffectiveEndpoint: firstNonEmptyStr(ep, officialEndpoint),
+			CredentialSource:  ternaryStr(fromEnvKey, "ENV:CURSOR_API_KEY", "cli-config.json"),
+			MaskedCredential:  maskKeyHint(apiKey),
+			KeyPresent:        true,
+			HasEnvOverride:    fromEnvKey,
+		}
+	}
+	return EndpointAuthInfo{
+		Kind:              AuthKindOfficialDefault,
+		IsOfficial:        true,
+		ProviderLabel:     "Cursor CLI",
+		MethodCode:        "app_managed",
+		EffectiveEndpoint: firstNonEmptyStr(ep, officialEndpoint),
 		KeyPresent:        false,
 	}
 }

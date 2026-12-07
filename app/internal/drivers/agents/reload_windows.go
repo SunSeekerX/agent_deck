@@ -3,7 +3,6 @@
 package registry
 
 import (
-	"debug/pe"
 	"fmt"
 	"os"
 	"os/exec"
@@ -89,6 +88,11 @@ func OpenURL(rawURL string) error {
 
 // OpenTerminal 按环境（Windows 本机或 WSL）与终端配置非阻塞启动交互式终端
 func OpenTerminal(workDir, command, terminalProfile string, env envscan.Environment) error {
+	return OpenTerminalWithEnv(workDir, command, terminalProfile, env, nil)
+}
+
+// OpenTerminalWithEnv 按环境与终端配置非阻塞启动交互式终端，并支持覆盖子进程环境变量（如脱敏启动）
+func OpenTerminalWithEnv(workDir, command, terminalProfile string, env envscan.Environment, processEnv []string) error {
 	workDir = strings.TrimSpace(workDir)
 	command = strings.TrimSpace(command)
 	profile := strings.ToLower(strings.TrimSpace(terminalProfile))
@@ -98,9 +102,9 @@ func OpenTerminal(workDir, command, terminalProfile string, env envscan.Environm
 
 	isWSL := env.Kind == envscan.KindWSL || envscan.IsWSLPath(workDir)
 	if isWSL {
-		return openWSLTerminal(workDir, command, profile, env)
+		return openWSLTerminal(workDir, command, profile, env, processEnv)
 	}
-	return openWindowsTerminal(workDir, command, profile, env)
+	return openWindowsTerminal(workDir, command, profile, env, processEnv)
 }
 
 // OpenInExternalWT 以增强参数联动启动外部 Windows Terminal（支持复用专属窗口、指定 Profile、分屏与 WSL 目录）
@@ -110,6 +114,9 @@ func OpenInExternalWT(opts ExternalWTOptions) error {
 		if len(opts.LaunchArgs) > 0 {
 			cmd := exec.Command(opts.LaunchArgs[0], opts.LaunchArgs[1:]...)
 			cmd.Dir = opts.LaunchDir
+			if len(opts.ProcessEnv) > 0 {
+				cmd.Env = opts.ProcessEnv
+			}
 			cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x00000010}
 			if err := cmd.Start(); err != nil {
 				return err
@@ -118,7 +125,7 @@ func OpenInExternalWT(opts ExternalWTOptions) error {
 			return nil
 		}
 		// 本机未安装 Windows Terminal 时优雅回退传统外部终端
-		return OpenTerminal(opts.WorkDir, opts.Command, "pwsh", opts.Env)
+		return OpenTerminalWithEnv(opts.WorkDir, opts.Command, "pwsh", opts.Env, opts.ProcessEnv)
 	}
 
 	args := make([]string, 0, 20)
@@ -144,8 +151,13 @@ func OpenInExternalWT(opts ExternalWTOptions) error {
 			args = append(args, "-d", opts.LaunchDir)
 		}
 		args = append(args, "--")
-		args = append(args, opts.LaunchArgs...)
+		for _, a := range opts.LaunchArgs {
+			args = append(args, escapeWTArg(a))
+		}
 		cmd := exec.Command(wtPath, args...)
+		if len(opts.ProcessEnv) > 0 {
+			cmd.Env = opts.ProcessEnv
+		}
 		if err := cmd.Start(); err != nil {
 			return err
 		}
@@ -187,8 +199,9 @@ func OpenInExternalWT(opts ExternalWTOptions) error {
 			wslArgs = append(wslArgs, "--cd", unixDir)
 		}
 		if command != "" {
-			shellCmd := command + `; exec "${SHELL:-/bin/bash}" -i`
-			wslArgs = append(wslArgs, "--", "bash", "-lic", shellCmd)
+			cleanCmd := strings.TrimRight(strings.TrimSpace(command), "; ")
+			shellCmd := cleanCmd + "; " + wslInteractiveExecForCommand(cleanCmd)
+			wslArgs = append(wslArgs, "--", "bash", "-lic", escapeWTArg(shellCmd))
 		}
 		args = append(args, "--", "wsl.exe")
 		args = append(args, wslArgs...)
@@ -201,18 +214,21 @@ func OpenInExternalWT(opts ExternalWTOptions) error {
 		}
 		if command != "" {
 			shell := preferredPowerShellPath()
-			args = append(args, "--", shell, "-NoLogo", "-NoExit", "-Command", command)
+			args = append(args, "--", shell, "-NoLogo", "-NoExit", "-Command", escapeWTArg(command))
 		}
 	}
 
 	cmd := exec.Command(wtPath, args...)
+	if len(opts.ProcessEnv) > 0 {
+		cmd.Env = opts.ProcessEnv
+	}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("联动启动 Windows Terminal 失败: %w", err)
 	}
 	return nil
 }
 
-func openWSLTerminal(workDir, command, profile string, env envscan.Environment) error {
+func openWSLTerminal(workDir, command, profile string, env envscan.Environment, processEnv []string) error {
 	distro := strings.TrimSpace(env.Distro)
 	unixDir := ""
 	if d, u, ok := envscan.ToWSLUnixPath(workDir); ok {
@@ -240,14 +256,22 @@ func openWSLTerminal(workDir, command, profile string, env envscan.Environment) 
 		wslArgs = append(wslArgs, "--cd", unixDir)
 	}
 	if command != "" {
-		shellCmd := command + `; exec "${SHELL:-/bin/bash}" -i`
+		cleanCmd := strings.TrimRight(strings.TrimSpace(command), "; ")
+		shellCmd := cleanCmd + "; " + wslInteractiveExecForCommand(cleanCmd)
 		wslArgs = append(wslArgs, "--", "bash", "-lic", shellCmd)
 	}
 
 	if shouldUseWindowsTerminal(profile) {
 		if wtPath, err := exec.LookPath("wt.exe"); err == nil {
-			args := append([]string{"new-tab", "--", "wsl.exe"}, wslArgs...)
+			wtWSLArgs := make([]string, 0, len(wslArgs))
+			for _, a := range wslArgs {
+				wtWSLArgs = append(wtWSLArgs, escapeWTArg(a))
+			}
+			args := append([]string{"new-tab", "--", "wsl.exe"}, wtWSLArgs...)
 			cmd := exec.Command(wtPath, args...)
+			if len(processEnv) > 0 {
+				cmd.Env = processEnv
+			}
 			if err := cmd.Start(); err != nil {
 				return fmt.Errorf("启动 Windows Terminal (WSL) 失败: %w", err)
 			}
@@ -256,6 +280,9 @@ func openWSLTerminal(workDir, command, profile string, env envscan.Environment) 
 	}
 
 	cmd := exec.Command("wsl.exe", wslArgs...)
+	if len(processEnv) > 0 {
+		cmd.Env = processEnv
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: windows.CREATE_NEW_CONSOLE,
 	}
@@ -284,7 +311,7 @@ func extractWSLUser(env envscan.Environment) string {
 	return ""
 }
 
-func openWindowsTerminal(workDir, command, profile string, env envscan.Environment) error {
+func openWindowsTerminal(workDir, command, profile string, env envscan.Environment, processEnv []string) error {
 	if workDir == "" {
 		workDir = strings.TrimSpace(env.HomeDir)
 	}
@@ -300,9 +327,12 @@ func openWindowsTerminal(workDir, command, profile string, env envscan.Environme
 			}
 			if command != "" {
 				shell := preferredPowerShellPath()
-				args = append(args, "--", shell, "-NoExit", "-Command", command)
+				args = append(args, "--", shell, "-NoExit", "-Command", escapeWTArg(command))
 			}
 			cmd := exec.Command(wtPath, args...)
+			if len(processEnv) > 0 {
+				cmd.Env = processEnv
+			}
 			if err := cmd.Start(); err != nil {
 				return fmt.Errorf("启动 Windows Terminal 失败: %w", err)
 			}
@@ -323,6 +353,9 @@ func openWindowsTerminal(workDir, command, profile string, env envscan.Environme
 			cmdLine = `cmd.exe /K`
 		}
 		cmd := exec.Command("cmd.exe")
+		if len(processEnv) > 0 {
+			cmd.Env = processEnv
+		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			CreationFlags: windows.CREATE_NEW_CONSOLE,
 			CmdLine:       cmdLine,
@@ -346,6 +379,9 @@ func openWindowsTerminal(workDir, command, profile string, env envscan.Environme
 		args = append(args, "-Command", strings.Join(scriptParts, "; "))
 	}
 	cmd := exec.Command(shell, args...)
+	if len(processEnv) > 0 {
+		cmd.Env = processEnv
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: windows.CREATE_NEW_CONSOLE,
 	}
@@ -357,6 +393,24 @@ func openWindowsTerminal(workDir, command, profile string, env envscan.Environme
 
 func shouldUseWindowsTerminal(profile string) bool {
 	return profile == "auto" || profile == "wt" || profile == ""
+}
+
+// escapeWTArg escapes EVERY semicolon (';' -> '\;') for Windows Terminal (wt.exe).
+// Microsoft's AppCommandlineArgs splits on (^;|[^\\];), and Commandline::AddArg unconditionally
+// replaces each '\;' with ';'. Unconditionally replacing ';' -> '\;' transforms \^k; into \^(k+1);,
+// which prevents splitting (k+1 >= 1) and round-trips through AddArg back to the exact original \^k;.
+func escapeWTArg(arg string) string {
+	if !strings.ContainsRune(arg, ';') {
+		return arg
+	}
+	return strings.ReplaceAll(arg, ";", `\;`)
+}
+
+func wslInteractiveExecForCommand(command string) string {
+	if strings.Contains(command, "AGENT_DECK_SANITIZED_ENV") {
+		return `unset BASH_ENV ENV ZDOTDIR; _ad_sh="${SHELL:-${BASH:-/bin/bash}}"; case "$_ad_sh" in *[bB][aA][sS][hH]|*[bB][aA][sS][hH].[eE][xX][eE]) exec "$_ad_sh" --norc -i ;; *[zZ][sS][hH]|*[zZ][sS][hH].[eE][xX][eE]) exec "$_ad_sh" -f -i ;; *) exec "${BASH:-/bin/bash}" --norc -i ;; esac`
+	}
+	return `exec "${SHELL:-/bin/bash}" -i`
 }
 
 func preferredPowerShellPath() string {
@@ -450,62 +504,78 @@ func queryWinProcessExePath(pid int) string {
 	return windows.UTF16ToString(buf[:size])
 }
 
-// isWindowsGUIExecutable 通过 PE 头 Subsystem 字段精确区分桌面 GUI 应用（2）与控制台 CLI（3），
+// isWindowsGUIExecutable 通过极简 ~160B PE 头 Subsystem 读取与 (path, mtime, size) 缓存精确区分桌面 GUI 应用（2）与控制台 CLI（3），
 // 彻底杜绝 Claude.exe (Desktop) 与 claude.exe (CLI) 大小写碰撞误杀。
 func isWindowsGUIExecutable(exePath string) (isGUI bool, known bool) {
-	if strings.TrimSpace(exePath) == "" {
-		return false, false
-	}
-	f, err := pe.Open(exePath)
-	if err != nil {
-		return false, false
-	}
-	defer f.Close()
-	switch oh := f.OptionalHeader.(type) {
-	case *pe.OptionalHeader64:
-		return oh.Subsystem == pe.IMAGE_SUBSYSTEM_WINDOWS_GUI, true
-	case *pe.OptionalHeader32:
-		return oh.Subsystem == pe.IMAGE_SUBSYSTEM_WINDOWS_GUI, true
-	default:
-		return false, false
-	}
+	return isPEWindowsGUIExecutableCached(exePath)
 }
 
 func isLikelyDesktopPath(exePath string) bool {
-	low := strings.ToLower(strings.ReplaceAll(exePath, `\`, "/"))
-	if strings.Contains(low, "/.local/bin/") || strings.Contains(low, "/node_modules/") ||
-		strings.Contains(low, "/npm/") || strings.Contains(low, "/cargo/bin/") || strings.Contains(low, "/scoop/shims/") {
+	if isCLIInstallPath(exePath) {
 		return false
 	}
 	if gui, ok := isWindowsGUIExecutable(exePath); ok {
 		return gui
 	}
+	low := strings.ToLower(strings.ReplaceAll(exePath, `\`, "/"))
 	return strings.Contains(low, "anthropicclaude") || strings.Contains(low, "windowsapps") || strings.Contains(low, "/programs/")
 }
 
-// matchRunningPIDsForSpec 按 Agent 类别精确过滤匹配进程（区分桌面 GUI 与 CLI 同名进程）
+func isConfirmedDesktopPath(exePath string) bool {
+	gui, known := isWindowsGUIExecutable(exePath)
+	return isConfirmedDesktopProcess(ProcessRecord{ExePath: exePath, GUIKnown: known, IsGUI: gui})
+}
+
+// matchRunningPIDsForSpec 按 Agent 类别精确过滤匹配进程（区分桌面 GUI 与 CLI 同名进程，并兼容 Cursor CLI 的内嵌 node.exe 运行态）
 func matchRunningPIDsForSpec(byName map[string][]int, spec AgentSpec) []int {
+	id := strings.ToLower(strings.TrimSpace(spec.ID))
 	raw := matchRunningPIDs(byName, spec.ProcessNames)
-	if len(raw) == 0 {
-		return nil
-	}
-	needDesktop := strings.EqualFold(spec.ID, "claude_desktop") || strings.EqualFold(spec.Category, "Desktop")
-	needCLI := strings.EqualFold(spec.ID, "claude")
-	if !needDesktop && !needCLI {
-		return raw
-	}
+	seen := make(map[int]bool, len(raw))
+	needDesktop := isDesktopOrIDECategory(spec.Category)
+	needCLI := strings.EqualFold(spec.Category, "CLI")
+	strictUnknown := isSharedExeNameAgent(id)
 	filtered := make([]int, 0, len(raw))
+	addPID := func(pid int) {
+		if !seen[pid] {
+			seen[pid] = true
+			filtered = append(filtered, pid)
+		}
+	}
 	for _, pid := range raw {
+		if !needDesktop && !needCLI {
+			addPID(pid)
+			continue
+		}
 		exePath := queryWinProcessExePath(pid)
 		if exePath == "" {
+			if !strictUnknown {
+				addPID(pid)
+			}
 			continue
 		}
 		isDesktop := isLikelyDesktopPath(exePath)
-		if needDesktop && isDesktop {
-			filtered = append(filtered, pid)
-		} else if needCLI && !isDesktop {
-			filtered = append(filtered, pid)
+		if needDesktop && strictUnknown {
+			isDesktop = isConfirmedDesktopPath(exePath)
 		}
+		if needDesktop && isDesktop {
+			addPID(pid)
+		} else if needCLI && !isDesktop {
+			addPID(pid)
+		}
+	}
+	if id == "cursor_cli" {
+		// Windows 上 cursor-agent / agent 启动脚本实际执行 %LOCALAPPDATA%\cursor-agent\versions\<ver>\node.exe index.js
+		for _, pid := range matchRunningPIDs(byName, []string{"node.exe"}) {
+			if seen[pid] {
+				continue
+			}
+			if exePath := queryWinProcessExePath(pid); isCursorCLIExePath(exePath) {
+				addPID(pid)
+			}
+		}
+	}
+	if len(filtered) > 1 {
+		sort.Ints(filtered)
 	}
 	return filtered
 }
@@ -533,22 +603,22 @@ func GracefulRestartAgent(spec AgentSpec) error {
 
 // GracefulRestartApp 优雅关闭匹配桌面端进程并在需要时重新拉起（仅用于用户显式确认）
 func GracefulRestartApp(processNames []string, launchPath string) error {
-	// 若包含 Claude.exe（大写首字母桌面端名），自动过滤掉控制台 CLI 进程防止误杀 Claude Code
-	filterDesktopClaude := false
+	// 对桌面端与 CLI 共用同名可执行文件的应用，自动过滤控制台 CLI 进程，防止重启桌面端误杀交互式 CLI
+	filterDesktopGUI := false
 	for _, n := range processNames {
-		if strings.TrimSpace(n) == "Claude.exe" {
-			filterDesktopClaude = true
+		if isSharedExeNameAgent(strings.TrimSuffix(normalizeProcessName(n), ".exe")) {
+			filterDesktopGUI = true
 			break
 		}
 	}
 	detect := func() []int {
 		raw := DetectRunningProcesses(processNames)
-		if !filterDesktopClaude {
+		if !filterDesktopGUI {
 			return raw
 		}
 		out := make([]int, 0, len(raw))
 		for _, pid := range raw {
-			if exe := queryWinProcessExePath(pid); exe != "" && isLikelyDesktopPath(exe) {
+			if exe := queryWinProcessExePath(pid); isConfirmedDesktopPath(exe) {
 				out = append(out, pid)
 			}
 		}

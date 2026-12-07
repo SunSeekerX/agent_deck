@@ -23,7 +23,7 @@ func init() {
 }
 
 func (*Driver) ID() string          { return "opencode" }
-func (*Driver) DisplayName() string { return "OpenCode" }
+func (*Driver) DisplayName() string { return "OpenCode CLI" }
 func (*Driver) Tier() int           { return contract.TierCore }
 
 func (*Driver) DefaultOfficialAuthMode() string { return "" }

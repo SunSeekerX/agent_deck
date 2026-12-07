@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"agent_deck/assets"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -207,6 +208,8 @@ func ResolveFileIconID(name string) string {
 		return "docker_compose"
 	case "makefile", "gnumakefile":
 		return "makefile"
+	case "jenkinsfile":
+		return "makefile"
 	case "cmakelists.txt":
 		return "cmake"
 	case "cargo.toml", "cargo.lock":
@@ -246,6 +249,8 @@ func ResolveFileIconID(name string) string {
 		return "env"
 	case strings.HasPrefix(base, "dockerfile."):
 		return "docker"
+	case strings.HasPrefix(base, "jenkinsfile.") || strings.HasPrefix(base, "jenkinsfile_") || strings.HasPrefix(base, "jenkinsfile-") || strings.HasSuffix(base, ".jenkinsfile"):
+		return "makefile"
 	case strings.HasPrefix(base, "docker-compose.") || strings.HasPrefix(base, "compose."):
 		return "docker_compose"
 	case strings.HasPrefix(base, "tsconfig.") && strings.HasSuffix(base, ".json"):
@@ -306,7 +311,7 @@ func ResolveFileIconID(name string) string {
 		return "python"
 	case ".rs":
 		return "rust"
-	case ".java":
+	case ".java", ".groovy", ".gvy", ".gy", ".gsh", ".gradle":
 		return "java"
 	case ".kt", ".kts":
 		return "kotlin"
@@ -383,7 +388,7 @@ func ResolveFileIconID(name string) string {
 }
 
 // RenderFolderIcon 在原生 GPU 画布上渲染彩色语义文件夹图标（自动跟随 Material / Catppuccin 与日夜模式）
-func RenderFolderIcon(c *ui.Context, p Palette, pack FileIconPackID, name string, isRoot, open bool, size float32) {
+func RenderFolderIcon(p Palette, pack FileIconPackID, name string, isRoot, open bool, size float32) {
 	iconID := ResolveFolderIconID(name, isRoot, open)
 	if pack == FileIconPackMaterial {
 		if iconID == "folder_root" {
@@ -401,24 +406,24 @@ func RenderFolderIcon(c *ui.Context, p Palette, pack FileIconPackID, name string
 		svg = LoadEmbeddedFileIconSVG(pack, p.Dark, fallbackID)
 	}
 	if svg != nil {
-		ui.Image(c, svg).Size(size, size).Shrink(0)
+		ui.Image(svg).Style(s.Width(size), s.Height(size), s.NoShrink(true))
 		return
 	}
-	ui.Icon(c, IconFolder).Size(size, size).TextColor(p.Accent).Shrink(0)
+	ui.Icon(IconFolder).Style(s.Width(size), s.Height(size), s.TextColor(p.Accent), s.NoShrink(true))
 }
 
 // RenderFileIcon 在原生 GPU 画布上渲染彩色语言/格式文件图标（自动跟随 Material / Catppuccin 与日夜模式）
-func RenderFileIcon(c *ui.Context, p Palette, pack FileIconPackID, name string, size float32) {
+func RenderFileIcon(p Palette, pack FileIconPackID, name string, size float32) {
 	iconID := ResolveFileIconID(name)
 	svg := LoadEmbeddedFileIconSVG(pack, p.Dark, iconID)
 	if svg == nil {
 		svg = LoadEmbeddedFileIconSVG(pack, p.Dark, "file")
 	}
 	if svg != nil {
-		ui.Image(c, svg).Size(size, size).Shrink(0)
+		ui.Image(svg).Style(s.Width(size), s.Height(size), s.NoShrink(true))
 		return
 	}
-	ui.Icon(c, IconFile).Size(size, size).TextColor(p.TextMuted).Shrink(0)
+	ui.Icon(IconFile).Style(s.Width(size), s.Height(size), s.TextColor(p.TextMuted), s.NoShrink(true))
 }
 
 // ValidateAllEmbeddedFileIcons 遍历并解析全部内嵌的 MIT SVG，供单测确保零损坏或零解析错误

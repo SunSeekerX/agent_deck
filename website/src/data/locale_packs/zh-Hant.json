@@ -1,0 +1,221 @@
+{
+  "brandSub": "原生 GPU 智能體控制台",
+  "nav": {
+    "stage": "3D 展台",
+    "previews": "實機介面",
+    "features": "核心能力",
+    "storage": "五層引擎",
+    "ecosystem": "31 款生態",
+    "architecture": "積木架構",
+    "download": "下載 v1"
+  },
+  "actions": {
+    "downloadNow": "下載 Windows v1",
+    "enterExplode": "一鍵 3D 爆炸拆解",
+    "enterPureMode": "純享 3D 全螢幕",
+    "exitPureMode": "退出純享 (Esc)",
+    "browserFullscreen": "瀏覽器全螢幕",
+    "exitBrowserFullscreen": "退出瀏覽器全螢幕",
+    "hideHud": "隱藏介面 (H)",
+    "showHud": "顯示操控 (H)",
+    "exportSnapshot": "匯出高畫質截圖",
+    "snapshotSaved": "已儲存截圖",
+    "speedLabel": "流光流速",
+    "resetCamera": "重設視角",
+    "autoRotateOn": "停止自轉",
+    "autoRotateOff": "開啟自轉",
+    "hotspotsOn": "隱藏標註",
+    "hotspotsOff": "顯示標註",
+    "themeToLight": "切冷霧白",
+    "themeToDark": "切曜石夜",
+    "langSwitch": "EN",
+    "copy": "複製",
+    "copied": "已複製",
+    "inspectIn3d": "在 3D 展台聚焦此層",
+    "zoomIn": "放大",
+    "zoomOut": "縮小"
+  },
+  "appearancePanel": {
+    "buttonLabel": "外觀主題",
+    "menuLabel": "選單",
+    "system": "跟隨系統",
+    "dark": "曜石夜色",
+    "light": "冷霧紙白",
+    "modern": "現代質感",
+    "guofeng": "國風雅韻",
+    "classic": "管理端經典",
+    "autoLang": "跟隨系統語言",
+    "syncHint": "17 套主題與日夜偏好自動持久儲存，並即時同步驅動 3D 展台光影色板。"
+  },
+  "hero": {
+    "eyebrow": "GO 1.27 · MYGO NATIVE GPU UI · 零 WEBVIEW2 相依 · RELEASE V1",
+    "titleLine1": "多 AI 程式智能體的",
+    "titleLine2": "次世代 GPU 指揮中樞",
+    "subtitle": "拒絕 Electron 與 WebView2 記憶體臃腫。純 Go 原生渲染，統一納管 Windows、WSL 與 SSH 下的 31 款 AI 程式 Agent，內建五層本地資料底座、6 大官方協議星型路由閘道與 Ghostty 並發終端指揮塔。",
+    "dragHint": "拖曳 360° 旋轉 · 按 F 進入網頁全螢幕純享模式 · 點擊空間標註聚焦部件",
+    "pureStudioTitle": "AgentDeck Nexus Rig · 純享 3D 工坊",
+    "pureStudioHint": "左鍵 360° 旋轉 · 滾輪無級縮放 · 右鍵平移 · 雙擊重設 · H 隱藏介面 · Esc 退出",
+    "kpiStrip": [
+      {
+        "value": "31 款",
+        "label": "AI Agent 全生態納管"
+      },
+      {
+        "value": "20 塊",
+        "label": "零互引垂直業務積木"
+      },
+      {
+        "value": "5 層",
+        "label": "本地重砲資料引擎"
+      },
+      {
+        "value": "0 MB",
+        "label": "WebView2 / Electron 相依"
+      },
+      {
+        "value": "2.35s",
+        "label": "NTFS MFT 掃 317 萬檔案"
+      },
+      {
+        "value": "16 語",
+        "label": "原生熱切含阿語 RTL"
+      }
+    ]
+  },
+  "controls": {
+    "cameraGroup": "運鏡視角",
+    "materialGroup": "材質著色器",
+    "explodeLabel": "物理爆炸拆解",
+    "displayGroup": "3D 螢幕顯示",
+    "presets": {
+      "overview": "核心總覽",
+      "storage": "五層引擎",
+      "gateway": "星型協議",
+      "workstation": "GPU 工作台",
+      "blueprint": "頂視拓撲"
+    },
+    "materials": {
+      "obsidian": "精密曜石",
+      "ceramic": "陶瓷銀白",
+      "wireframe": "工程線框",
+      "hologram": "全息透視"
+    },
+    "screens": {
+      "agents_dark": "Agent 設定",
+      "terminal_dark": "並發終端塔",
+      "gateway_dark": "協議閘道",
+      "software_dark": "軟體管理",
+      "agents_light": "冷霧日間",
+      "canvas_light": "無限畫布"
+    }
+  },
+  "previews": {
+    "eyebrow": "REAL 2X NATIVE GPU CAPTURE",
+    "title": "零濾鏡實機介面 · 每一幀都是原生 GPU 直出",
+    "subtitle": "以下畫面全部採自 AgentDeck 真實 2560×1600 原生 GPU 渲染幀，涵蓋護眼日夜雙模式、無限畫布程式碼工作台、並發終端指揮塔、本地協議閘道、專業軟體解除安裝與 16 語言 RTL 鏡像。",
+    "nativeResLabel": "原始渲染解析度",
+    "pipelineLabel": "圖形管線",
+    "inspectOn3d": "投射至上方 3D 懸浮螢幕檢視",
+    "items": [
+      {
+        "id": "agents_dark",
+        "tab": "Agent 設定中心",
+        "badge": "曜石夜色 · 快捷切換上游",
+        "title": "31 款智能體一鍵辨識與多檔案上游秒切",
+        "desc": "精準辨識桌面端 / IDE / CLI / 外掛形態、真實 OAuth/API 認證方式與生效端點，列表正下方一鍵原子切換上游方案並追蹤官方最新版本。",
+        "src": "./previews/agents_dark.webp"
+      },
+      {
+        "id": "terminal_dark",
+        "tab": "並發終端指揮塔",
+        "badge": "ConPTY + Ghostty VT",
+        "title": "WSL Agent 並發對話 × 底部 Win 服務抽屜",
+        "desc": "面向拆需求並發多條 WSL Agent 與並行跑多條 Win PowerShell 常駐服務的真實研發流，內建 2×2 監工網格、狀態提醒雷達與 VS Code 精確行號跳轉。",
+        "src": "./previews/terminal_dark.webp"
+      },
+      {
+        "id": "canvas_light",
+        "tab": "無限畫布工作台",
+        "badge": "冷霧紙白 · Space 抓手平移",
+        "title": "固定原始碼編輯區 + 視口裁剪無限終端畫布",
+        "desc": "原始碼閱讀與編輯固定不縮放；無限畫布支援桌面錯開、垂直疊放、一鍵平鋪與小地圖總覽，非頂層疊放終端自動降級為 34px 狀態列確保 120fps 絲滑。",
+        "src": "./previews/canvas_light.webp"
+      },
+      {
+        "id": "gateway_dark",
+        "tab": "本地協議閘道",
+        "badge": "6 協議星型互轉 · DuckDB 遙測",
+        "title": "官方協議對齊的路由、彙整與故障轉移閘道",
+        "desc": "支援 Direct / Routing / Aggregation 三模式，嚴格對齊 Claude Messages / OpenAI Responses / Chat / Gemini / Grok / Kiro 串流 SSE 序列與 429/5xx 優先級熔斷。",
+        "src": "./previews/gateway_dark.webp"
+      },
+      {
+        "id": "sessions_light",
+        "tab": "統一對話紀錄",
+        "badge": "Zvec + FTS5 毫秒混合檢索",
+        "title": "跨 Windows 與 WSL 的全 Agent 記憶檢索中樞",
+        "desc": "原生 GPU Markdown 渲染、可折疊思考鏈、工具呼叫與檔案 Diff 統計、Turn 輪次大綱，隨時一鍵在內建原生終端恢復續聊。",
+        "src": "./previews/sessions_light.webp"
+      },
+      {
+        "id": "software_dark",
+        "tab": "專業軟體管理",
+        "badge": "18ms 首屏盤點 · 深度殘留清理",
+        "title": "毫秒級 Win32 / Store 盤點與信心分級殘留掃描",
+        "desc": "精準辨識 MSI / Inno / NSIS / WiX / Squirrel / AppX 框架，支援靜默批次解除安裝、資源回收筒安全清理、登錄檔快照與 filelock 行程佔用解鎖。",
+        "src": "./previews/software_dark.webp"
+      },
+      {
+        "id": "about_rtl_ar",
+        "tab": "16 語原生 RTL",
+        "badge": "阿拉伯語完整邏輯鏡像",
+        "title": "16 種開發語言零重啟熱切換與圓潤字體堆疊",
+        "desc": "單語言扁平 JSON 無鎖 O(1) 查表，阿拉伯語完整邏輯邊鏡像排版，同時鎖定程式碼、終端、路徑與 API Key 為嚴格 LTR 閱讀方向。",
+        "src": "./previews/about_rtl_ar.webp"
+      }
+    ]
+  },
+  "bento": {
+    "eyebrow": "CAPABILITY MATRIX · 20 VERTICAL MODULES",
+    "title": "從 AI 設定到系統維運，全鏈路硬核閉環",
+    "subtitle": "不是套殼面板，每一項核心功能均以原生系統 API 與官方用戶端原始碼規範為基準精雕細琢。"
+  },
+  "storage": {
+    "eyebrow": "FIVE-TIER EMBEDDED DATA ENGINE",
+    "title": "把 Redis、MySQL、LSM、ClickHouse 與向量檢索裝進單機桌面",
+    "subtitle": "零外部服務相依、可攜版全部落盤於 .\\data\\。點擊任一層卡片即可連動上方 3D 展台自動爆炸拆解並飛鏡聚焦對應晶圓板。"
+  },
+  "ecosystem": {
+    "eyebrow": "31 AI AGENTS · WINDOWS + WSL + SSH",
+    "title": "全部主流 AI 程式智能體，一座控制台統一駕馭",
+    "subtitle": "8 大第一梯隊深度適配驅動 + 23 款第二梯隊宣告式驅動，全部圖示取自 AgentDeck 真實內建資源庫，支援依梯隊與執行形態即時篩選。",
+    "filterAll": "全部 31 款",
+    "filterCore": "8 大主力深度適配",
+    "filterExtended": "23 款二梯隊覆蓋",
+    "searchPlaceholder": "搜尋 Agent 名稱、設定格式或協議…"
+  },
+  "architecture": {
+    "eyebrow": "CLEAN SLATE MODULAR MONOLITH · GO AST GUARDED",
+    "title": "四層同心圓 + 20 塊零互引業務積木",
+    "subtitle": "由 app/arch_guard_test.go Go AST 自動化門禁持續守衛：L0 → L4 嚴格單向相依，同層業務模組禁止互相 import，黃金檢驗「刪 1 個模組目錄 + 刪 1 行註冊 = 乾淨移除功能且全倉編譯全綠」。"
+  },
+  "download": {
+    "eyebrow": "RELEASE V1 · DUAL DISTRIBUTION · VERIFIED SHA256",
+    "title": "開箱即用的雙形態分發與靜默可回滾升級",
+    "subtitle": "採用單整數遞增版本號（v1 / v2 / v3），所有產物自動校驗 SHA256 並在升級前建立全量快照備份。Nginx 託管 /releases/update-windows-amd64.json 即可驅動官網與用戶端雙端自動更新。",
+    "portableTitle": "免安裝可攜版 (Portable ZIP)",
+    "portableDesc": "解壓即用，內建 portable.flag、ghostty-vt.dll 與 zvec_c_api.dll；全部設定、資料庫、快照、快取與日誌嚴格隔離於同目錄 .\\data\\，零污染系統目錄。",
+    "portableCta": "下載可攜版 ZIP",
+    "installerTitle": "Windows 安裝精靈 (NSIS Setup)",
+    "installerDesc": "免 UAC 安裝至 %LOCALAPPDATA%\\Programs\\agent_deck，支援 16 種語言自動對應系統介面、覆蓋保留資料平滑升級與解除安裝可選保留使用者資料。",
+    "installerCta": "下載安裝套件 EXE",
+    "shaLabel": "SHA256 校驗碼",
+    "cliTitle": "常用 CLI 啟動與自動化入口",
+    "deployHintTitle": "Jenkins + Nginx 靜態託管就緒",
+    "deployHintDesc": "已內建 website/Jenkinsfile 與 nginx_site.conf；後續發版僅需將新包與 update-windows-amd64.json 上傳至 /releases/，官網版本與校驗碼將自動同步。"
+  },
+  "footer": {
+    "tagline": "面向多 AI 程式智能體的次世代原生 GPU 桌面控制台 · 純 Go 1.27 + MyGo + 五層本地資料引擎",
+    "builtWith": "3D 展台由自研純 Three.js PBR/GLSL 引擎驅動 · 零外網相依 · 支援離線靜態部署"
+  }
+}

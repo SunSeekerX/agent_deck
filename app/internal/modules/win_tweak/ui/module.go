@@ -11,14 +11,43 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/ui"
 )
 
 // Module 是 Windows 调优与系统运维（WinTweak / Defender 开发者排除 / 开机启动项）的独立垂直业务积木。
 type Module struct {
-	host   host.HostContext
-	wtWS   winTweakState
-	sysOps *sysOpsUIState
+	host        host.HostContext
+	wtWS        winTweakState
+	sysOps      *sysOpsUIState
+	headerRev   uikit.Rev
+	tabRev      uikit.Rev
+	bodyRev     uikit.Rev
+	defenderRev uikit.Rev
+	startupRev  uikit.Rev
+}
+
+func (m *Module) bumpHeader() {
+	m.headerRev.Bump()
+	uikit.BumpChrome()
+}
+
+func (m *Module) bumpBody() {
+	m.bodyRev.Bump()
+}
+
+func (m *Module) bumpAll() {
+	m.headerRev.Bump()
+	m.bodyRev.Bump()
+	uikit.BumpChrome()
+}
+
+func (m *Module) bumpDefender() {
+	m.defenderRev.Bump()
+	uikit.BumpChrome()
+}
+
+func (m *Module) bumpStartup() {
+	m.startupRev.Bump()
+	uikit.BumpChrome()
 }
 
 var (
@@ -90,8 +119,8 @@ func (m *Module) Init(h host.HostContext) error {
 }
 
 // Render 渲染 Windows 调优、Defender 开发者排除与开机启动项管理主视图。
-func (m *Module) Render(c *ui.Context, p uikit.Palette) {
-	m.renderWinTweakModule(c, p)
+func (m *Module) Render(p uikit.Palette) {
+	m.renderWinTweakModule(p)
 }
 
 // OnEnter 在切入模块时按需触发系统态势扫描与当前子页签数据加载。
@@ -151,6 +180,7 @@ func (m *Module) OnNavigate(payload any) {
 			m.ensureStartupItemsLoaded()
 		}
 	}
+	m.tabRev.Bump()
 }
 
 // LoadDemoData 加载演示模式下的 WinTweak、Defender 与开机启动项数据。
@@ -161,11 +191,18 @@ func (m *Module) LoadDemoData() {
 	st.StartupLoaded = false
 	m.ensureDefenderExclusionsLoaded()
 	m.ensureStartupItemsLoaded()
+	m.bumpAll()
+	m.defenderRev.Bump()
+	m.startupRev.Bump()
 }
 
 // RefreshDemoLocalizedData 在语言热切换时重新本地化演示数据。
 func (m *Module) RefreshDemoLocalizedData() {
 	m.refreshDemoWinTweakLocalized()
+	m.bumpAll()
+	m.tabRev.Bump()
+	m.defenderRev.Bump()
+	m.startupRev.Bump()
 }
 
 // Commands 向全局命令面板贡献 Windows 调优与系统运维快捷动作。
@@ -182,7 +219,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "wintweak windows scan refresh tweak optimize ucpd",
 			Icon:     uikit.IconSliders,
 			Priority: 76,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleWinTweak, nil)
 				}
@@ -198,7 +235,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "explorer restart taskbar shell windows wintweak",
 			Icon:     uikit.IconRefresh,
 			Priority: 74,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.RequestRestartExplorer()
 			},
 		},
@@ -211,7 +248,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "dns flush cache ipconfig network windows wintweak",
 			Icon:     uikit.IconNetwork,
 			Priority: 72,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.RunFlushDNSAsync()
 			},
 		},
@@ -224,8 +261,21 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "icon cache rebuild refresh windows wintweak",
 			Icon:     uikit.IconRefresh,
 			Priority: 70,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.RunRefreshIconCacheAsync()
+			},
+		},
+		{
+			ID:       "wintweak.create_restore_point",
+			Category: catAction,
+			Title:    i18n.T("t_wintweak_ui_btn_restore_point"),
+			Subtitle: i18n.T("t_wintweak_msg_rp_title"),
+			Badge:    badgeAction,
+			Keywords: "restore point checkpoint backup windows recovery wintweak",
+			Icon:     uikit.IconShield,
+			Priority: 73,
+			Execute: func() {
+				m.RequestCreateRestorePoint()
 			},
 		},
 		{
@@ -237,7 +287,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "defender exclusion antivirus dev speed cargo gradle gobuild windows",
 			Icon:     uikit.IconShield,
 			Priority: 75,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.wtWS.Tab = winTweakTabDefender
 				if m.host != nil {
 					m.host.Navigate(host.ModuleWinTweak, "defender")
@@ -254,7 +304,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "startup autorun boot registry run hkcu hklm windows",
 			Icon:     uikit.IconPlay,
 			Priority: 74,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.wtWS.Tab = winTweakTabStartup
 				if m.host != nil {
 					m.host.Navigate(host.ModuleWinTweak, "startup")

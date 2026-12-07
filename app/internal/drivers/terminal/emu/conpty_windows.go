@@ -8,11 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 
 	"agent_deck/internal/core/env"
+	termkit "agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/i18n"
-	"github.com/charmbracelet/x/conpty"
 	"golang.org/x/sys/windows"
 )
 
@@ -26,13 +25,16 @@ type LocalShellOptions struct {
 	Rows    int
 }
 
-// ConPTYStream 使用纯 Go Windows ConPTY（零 CGO）承载本地 PowerShell / CMD / WSL 终端
+// ConPTYStream 使用纯 Go Windows ConPTY（零 CGO，优先加载现代 conpty.dll + OpenConsole.exe）
+// 承载本地 PowerShell / CMD / WSL 终端。
 type ConPTYStream struct {
-	cpty   *conpty.ConPty
-	proc   windows.Handle
-	pid    int
-	mu     sync.Mutex
-	closed bool
+	cpty         *termkit.ConPTY
+	proc         windows.Handle
+	pid          int
+	outFilter    termkit.ConPTYOutputFilter
+	readOverflow []byte
+	mu           sync.Mutex
+	closed       bool
 }
 
 // OpenLocalStream 启动本地 Windows 或 WSL ConPTY 会话
@@ -45,19 +47,14 @@ func OpenLocalStream(opts LocalShellOptions) (*ConPTYStream, error) {
 		rows = 30
 	}
 
-	cp, err := conpty.New(cols, rows, 0)
+	cp, err := termkit.OpenConPTY(cols, rows)
 	if err != nil {
 		return nil, i18n.NewError("t_err_term_conpty_create_failed", "Failed to create Windows ConPTY", nil, err)
 	}
 
 	exePath, args, dir := buildLocalShellCommand(opts)
 	env := append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
-	attr := &syscall.ProcAttr{
-		Dir: dir,
-		Env: env,
-	}
-
-	pid, handle, err := cp.Spawn(exePath, args, attr)
+	pid, handle, err := cp.Spawn(exePath, args, dir, env)
 	if err != nil {
 		_ = cp.Close()
 		return nil, i18n.NewError("t_err_term_spawn_local_failed", "Failed to start local terminal process {exe}", i18n.Args{"exe": exePath}, err)
@@ -65,7 +62,7 @@ func OpenLocalStream(opts LocalShellOptions) (*ConPTYStream, error) {
 
 	return &ConPTYStream{
 		cpty: cp,
-		proc: windows.Handle(handle),
+		proc: handle,
 		pid:  pid,
 	}, nil
 }
@@ -155,7 +152,29 @@ func buildLocalShellCommand(opts LocalShellOptions) (exePath string, args []stri
 }
 
 func (c *ConPTYStream) Read(p []byte) (int, error) {
-	return c.cpty.Read(p)
+	if len(c.readOverflow) > 0 {
+		n := copy(p, c.readOverflow)
+		c.readOverflow = c.readOverflow[n:]
+		return n, nil
+	}
+	for {
+		n, err := c.cpty.Read(p)
+		if n > 0 {
+			filtered := c.outFilter.Filter(p[:n])
+			if len(filtered) == 0 {
+				if err != nil {
+					return 0, err
+				}
+				continue
+			}
+			copied := copy(p, filtered)
+			if copied < len(filtered) {
+				c.readOverflow = append(c.readOverflow[:0], filtered[copied:]...)
+			}
+			return copied, err
+		}
+		return 0, err
+	}
 }
 
 func (c *ConPTYStream) Write(p []byte) (int, error) {

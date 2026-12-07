@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -72,21 +73,21 @@ func NetTargetFaviconHost(id, rawURL string) string {
 // 2) 已有官方商标的内置站点零延迟直出内置 SVG/PNG；
 // 3) 其余站点通过 lookupFavicon 走异步 favicon 拉取 + 本地磁盘缓存；
 // 4) 拉取中或离线时回退克制彩色双字母徽标（空域名回退地球图标）。
-func RenderNetTargetIcon(c *ui.Context, p Palette, spec NetTargetIconSpec, boxSize float32, lookupFavicon func(SiteFaviconRequest) (ui.ImageSource, bool)) {
+func RenderNetTargetIcon(p Palette, spec NetTargetIconSpec, boxSize float32, lookupFavicon func(SiteFaviconRequest) (ui.ImageSource, bool)) {
 	if spec.AgentID != "" {
-		RenderAgentIcon(c, p, spec.AgentID, boxSize)
+		RenderAgentIcon(p, spec.AgentID, boxSize)
 		return
 	}
 	id := strings.ToLower(strings.TrimSpace(spec.ID))
 	radius := max(float32(5), boxSize*0.25)
 
 	if brandID, ok := NetBuiltinBrandMap[id]; ok {
-		RenderAgentIcon(c, p, brandID, boxSize)
+		RenderAgentIcon(p, brandID, boxSize)
 		return
 	}
 	if relayID, ok := NetBuiltinRelayMap[id]; ok {
 		if img, ok := LookupRelayEmbeddedIcon(relayID); ok {
-			RenderRelayBitmapTile(c, p, img, boxSize, radius)
+			RenderRelayBitmapTile(p, img, boxSize, radius)
 			return
 		}
 	}
@@ -99,20 +100,19 @@ func RenderNetTargetIcon(c *ui.Context, p Palette, spec NetTargetIconSpec, boxSi
 				req = SiteFaviconRequest{Origin: FaviconOrigin("https://" + host), AllowThirdParty: true}
 			}
 			if img, ok := lookupFavicon(req); ok {
-				RenderRelayBitmapTile(c, p, img, boxSize, radius)
+				RenderRelayBitmapTile(p, img, boxSize, radius)
 				return
 			}
 		}
 		bg, fg := RelayMonogramColors(p, host)
 		mono := RelayMonogramText(spec.Name, host)
 		fontSz := max(float32(9), boxSize*0.38)
-		ui.Box(c).Size(boxSize, boxSize).Radius(radius).Background(bg).Center().Shrink(0).Children(func() {
-			ui.Text(c, mono).FontSize(fontSz).FontWeight(p.FW(700)).TextColor(fg).SingleLine()
+		ui.Box().Style(s.Width(boxSize), s.Height(boxSize), s.Radius(radius), s.Background(bg), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+			ui.Text(mono).Style(s.FontSize(fontSz), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(fg), s.SingleLine(true))
 		})
 		return
 	}
-
-	ui.Box(c).Size(boxSize, boxSize).Radius(radius).Background(p.SurfaceSub).Center().Shrink(0).Children(func() {
-		ui.Icon(c, IconGlobe).Size(boxSize*0.54, boxSize*0.54).TextColor(p.TextMuted)
+	ui.Box().Style(s.Width(boxSize), s.Height(boxSize), s.Radius(radius), s.Background(p.SurfaceSub), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+		ui.Icon(IconGlobe).Style(s.Width(boxSize*0.54), s.Height(boxSize*0.54), s.TextColor(p.TextMuted))
 	})
 }

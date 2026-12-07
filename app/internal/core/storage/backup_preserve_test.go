@@ -11,6 +11,7 @@ import (
 )
 
 func TestCreateBackupPreservingKeepsSelectedTargetAtMaxBackupsLimit(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	layout, err := appcfg.ResolveLayout(appcfg.LayoutOptions{DataDir: root})
 	if err != nil {

@@ -144,13 +144,15 @@ type RotatingWriter struct {
 	writeErrors     atomic.Uint64
 	rotations       atomic.Uint64
 	lastErrVal      atomic.Value // string
-	stopCh          chan struct{}
-	flushDone       chan struct{}
+	flushTimer      *time.Timer
+	compressQueue   []string
+	compressRunning bool
+	compressDone    chan struct{}
 	nowFn           func() time.Time
 	openFileFn      func(path string) (logSink, error)
 }
 
-// NewRotatingWriter 创建并打开轮转日志写入器，立即启动后台定期刷盘并执行一次存量归档清理
+// NewRotatingWriter 创建并打开轮转日志写入器，执行一次存量归档清理并按需启用惰性定时刷盘
 func NewRotatingWriter(cfg RotatorConfig) (*RotatingWriter, error) {
 	cfg.normalize()
 	dir := strings.TrimSpace(cfg.Dir)
@@ -179,8 +181,6 @@ func NewRotatingWriter(cfg RotatorConfig) (*RotatingWriter, error) {
 		prunePrefix: prunePrefix,
 		archiveRe:   regexp.MustCompile(rePattern),
 		ext:         ext,
-		stopCh:      make(chan struct{}),
-		flushDone:   make(chan struct{}),
 		nowFn:       time.Now,
 		openFileFn: func(p string) (logSink, error) {
 			return os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -190,7 +190,6 @@ func NewRotatingWriter(cfg RotatorConfig) (*RotatingWriter, error) {
 		return nil, err
 	}
 	w.pruneArchivesLocked()
-	go w.flushLoop()
 	return w, nil
 }
 
@@ -218,6 +217,7 @@ func (w *RotatingWriter) UpdatePolicy(maxSizeMB, maxFiles, maxAgeDays int, compr
 	if w == nil {
 		return
 	}
+	w.waitCompressDone()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.cfg.MaxSizeMB = maxSizeMB
@@ -253,6 +253,10 @@ func (w *RotatingWriter) recoverWriteErrorLocked(err error) {
 // WriteRecord queues one complete record. A failed flush preserves all unwritten
 // bytes for the next write or timer retry; an exhausted queue rejects new records.
 func (w *RotatingWriter) WriteRecord(line []byte, immediateSync bool) error {
+	return w.writeRecord(line, immediateSync, immediateSync)
+}
+
+func (w *RotatingWriter) writeRecord(line []byte, flushOS, fsync bool) error {
 	if w == nil || len(line) == 0 {
 		return nil
 	}
@@ -286,12 +290,19 @@ func (w *RotatingWriter) WriteRecord(line []byte, immediateSync bool) error {
 	w.size += int64(len(line))
 	w.activeSize.Store(w.size)
 	w.dirty = true
-	if immediateSync {
-		return w.syncLocked()
+	if fsync {
+		err := w.syncLocked()
+		if err != nil {
+			w.armFlushTimerLocked()
+		}
+		return err
 	}
-	if len(w.pending) >= defaultRotateBufBytes {
-		return w.flushPendingLocked()
+	if flushOS || len(w.pending) >= defaultRotateBufBytes {
+		err := w.flushPendingLocked()
+		w.armFlushTimerLocked()
+		return err
 	}
+	w.armFlushTimerLocked()
 	return nil
 }
 
@@ -313,6 +324,7 @@ func (w *RotatingWriter) PruneNow() (removed int, freedBytes int64) {
 	if w == nil {
 		return 0, 0
 	}
+	w.waitCompressDone()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.pruneArchivesLocked()
@@ -323,6 +335,7 @@ func (w *RotatingWriter) ClearArchives() (removed int, freedBytes int64) {
 	if w == nil {
 		return 0, 0
 	}
+	w.waitCompressDone()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	archives := w.listArchivesLocked()
@@ -353,6 +366,7 @@ func (w *RotatingWriter) DiskStats() (activeBytes int64, archiveCount int, archi
 	if w == nil {
 		return 0, 0, 0, 0, 0, ""
 	}
+	w.waitCompressDone()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.dirty {
@@ -375,7 +389,7 @@ func (w *RotatingWriter) DiskStats() (activeBytes int64, archiveCount int, archi
 	return activeBytes, archiveCount, archiveBytes, w.rotations.Load(), w.writeErrors.Load(), lastErr
 }
 
-// Close 停止后台定时刷盘、执行最终刷盘与 Sync 并释放 OS 文件句柄
+// Close 停止惰性刷盘定时器、等待异步归档压缩收尾、执行最终刷盘与 Sync 并释放 OS 文件句柄
 func (w *RotatingWriter) Close() error {
 	if w == nil {
 		return nil
@@ -386,10 +400,13 @@ func (w *RotatingWriter) Close() error {
 		return nil
 	}
 	w.closed = true
-	close(w.stopCh)
+	if w.flushTimer != nil {
+		w.flushTimer.Stop()
+		w.flushTimer = nil
+	}
 	w.mu.Unlock()
 
-	<-w.flushDone
+	w.waitCompressDone()
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -406,21 +423,75 @@ func (w *RotatingWriter) Close() error {
 	return firstErr
 }
 
-func (w *RotatingWriter) flushLoop() {
-	defer close(w.flushDone)
-	ticker := time.NewTicker(w.cfg.FlushInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-w.stopCh:
-			return
-		case <-ticker.C:
-			w.mu.Lock()
-			if !w.closed && w.dirty {
-				_ = w.syncLocked()
-			}
-			w.mu.Unlock()
+func (w *RotatingWriter) armFlushTimerLocked() {
+	if w.closed || !w.dirty || w.flushTimer != nil {
+		return
+	}
+	w.flushTimer = time.AfterFunc(w.cfg.FlushInterval, w.onFlushTimer)
+}
+
+func (w *RotatingWriter) onFlushTimer() {
+	w.mu.Lock()
+	w.flushTimer = nil
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	if w.dirty {
+		_ = w.syncLocked()
+		if w.dirty && !w.closed {
+			w.armFlushTimerLocked()
 		}
+	}
+	w.mu.Unlock()
+}
+
+func (w *RotatingWriter) enqueueCompressLocked(dst string) {
+	w.compressQueue = append(w.compressQueue, dst)
+	if !w.compressRunning {
+		w.compressRunning = true
+		done := make(chan struct{})
+		w.compressDone = done
+		go w.runCompressQueue(done)
+	}
+}
+
+func (w *RotatingWriter) runCompressQueue(done chan struct{}) {
+	defer close(done)
+	for {
+		w.mu.Lock()
+		if len(w.compressQueue) == 0 {
+			if !w.closed {
+				w.pruneArchivesLocked()
+			}
+			w.compressRunning = false
+			w.compressDone = nil
+			w.mu.Unlock()
+			return
+		}
+		dst := w.compressQueue[0]
+		w.compressQueue[0] = ""
+		w.compressQueue = w.compressQueue[1:]
+		if len(w.compressQueue) == 0 {
+			w.compressQueue = w.compressQueue[:0]
+		}
+		w.mu.Unlock()
+
+		if err := compressFileGzip(dst, dst+".gz"); err == nil {
+			_ = os.Remove(dst)
+		}
+	}
+}
+
+func (w *RotatingWriter) waitCompressDone() {
+	for {
+		w.mu.Lock()
+		ch := w.compressDone
+		w.mu.Unlock()
+		if ch == nil {
+			return
+		}
+		<-ch
 	}
 }
 
@@ -491,6 +562,10 @@ func (w *RotatingWriter) syncLocked() error {
 	}
 	w.dirty = false
 	w.lastWriteFailed = false
+	if w.flushTimer != nil {
+		w.flushTimer.Stop()
+		w.flushTimer = nil
+	}
 	return nil
 }
 
@@ -528,11 +603,10 @@ func (w *RotatingWriter) rotateLocked() error {
 	if renameErr == nil {
 		w.rotations.Add(1)
 		if w.cfg.Compress {
-			if err := compressFileGzip(dst, dst+".gz"); err == nil {
-				_ = os.Remove(dst)
-			}
+			w.enqueueCompressLocked(dst)
+		} else {
+			w.pruneArchivesLocked()
 		}
-		w.pruneArchivesLocked()
 	}
 
 	if err := w.openLocked(); err != nil {

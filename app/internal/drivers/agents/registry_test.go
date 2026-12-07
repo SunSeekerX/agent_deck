@@ -12,9 +12,10 @@ import (
 )
 
 func TestCatalogAndPresetsIntegrity(t *testing.T) {
+	t.Parallel()
 	specs := Catalog()
-	if len(specs) != 31 {
-		t.Fatalf("期望内置 31 个 Agent，实际 %d", len(specs))
+	if len(specs) != 39 {
+		t.Fatalf("期望内置 39 个 Agent，实际 %d", len(specs))
 	}
 
 	coreCount := 0
@@ -37,8 +38,8 @@ func TestCatalogAndPresetsIntegrity(t *testing.T) {
 			t.Fatalf("Agent %s 梯队值异常: %d", s.ID, s.Tier)
 		}
 	}
-	if coreCount != 8 || extCount != 23 {
-		t.Fatalf("期望 8 个核心 + 23 个扩展（含 VS Code/IDE 插件），实际 core=%d ext=%d", coreCount, extCount)
+	if coreCount != 11 || extCount != 28 {
+		t.Fatalf("期望 11 个核心 + 28 个扩展（含独立桌面端与 IDE 插件），实际 core=%d ext=%d", coreCount, extCount)
 	}
 
 	if claude, ok := FindSpec("CLAUDE"); !ok || claude.ID != "claude" {
@@ -72,6 +73,7 @@ func TestCatalogAndPresetsIntegrity(t *testing.T) {
 }
 
 func TestClaudeVisualRoundTripPreservesUnrelatedFields(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	snapDir := filepath.Join(t.TempDir(), "snaps")
 	settingsPath := filepath.Join(home, ".claude", "settings.json")
@@ -143,6 +145,7 @@ func TestClaudeVisualRoundTripPreservesUnrelatedFields(t *testing.T) {
 }
 
 func TestCodexVisualRoundTripPreservesCommentsAndAuthTokens(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	snapDir := filepath.Join(t.TempDir(), "snaps")
 	configPath := filepath.Join(home, ".codex", "config.toml")
@@ -203,6 +206,7 @@ args = ["-y", "@modelcontextprotocol/server-filesystem"]
 }
 
 func TestGeminiVisualRoundTripPreservesCommentsAndSettings(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	snapDir := filepath.Join(t.TempDir(), "snaps")
 	envPath := filepath.Join(home, ".gemini", ".env")
@@ -259,6 +263,7 @@ CUSTOM_KEEP_VAR=stay-here
 }
 
 func TestGrokVisualRoundTripPreservesCommentsAndMCP(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	snapDir := filepath.Join(t.TempDir(), "snaps")
 	configPath := filepath.Join(home, ".grok", "config.toml")
@@ -307,6 +312,7 @@ command = "echo"
 }
 
 func TestOpenCodeVisualRoundTripPreservesJSONCCommentsAndPlugins(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	snapDir := filepath.Join(t.TempDir(), "snaps")
 	configPath := filepath.Join(home, ".config", "opencode", "opencode.jsonc")
@@ -371,6 +377,7 @@ func TestOpenCodeVisualRoundTripPreservesJSONCCommentsAndPlugins(t *testing.T) {
 }
 
 func TestSaveRawConfigValidationAndSnapshot(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	snapDir := filepath.Join(dir, "snaps")
 	target := filepath.Join(dir, "settings.json")
@@ -410,6 +417,7 @@ func TestSaveRawConfigValidationAndSnapshot(t *testing.T) {
 }
 
 func TestConfigureGatewayRouteSwitchAndRevert(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	snapDir := filepath.Join(t.TempDir(), "snaps")
 
@@ -535,8 +543,8 @@ func TestDiscoverAllTempDirAndCustomEntries(t *testing.T) {
 	}
 
 	discovered := DiscoverAll(envs, customEntries, overrides)
-	if len(discovered) != 32 {
-		t.Fatalf("期望扫描出 31 个内置 + 1 个自定义共 32 项，实际 %d", len(discovered))
+	if len(discovered) != 40 {
+		t.Fatalf("期望扫描出 39 个内置 + 1 个自定义共 40 项，实际 %d", len(discovered))
 	}
 
 	byID := map[string]DiscoveredAgent{}
@@ -549,8 +557,9 @@ func TestDiscoverAllTempDirAndCustomEntries(t *testing.T) {
 		t.Fatalf("Claude 扫描结果异常: installed=%v visual=%+v", claude.Installed, claude.Visual)
 	}
 
+	// OpenCode 的 opencode.json 为 CLI/Desktop 共享配置：无 CLI 可执行文件与显式覆写时不误判已安装，但仍正常识别 AltRelPaths 与可视化配置
 	opencode := byID["opencode"]
-	if !opencode.Installed || !strings.HasSuffix(opencode.PrimaryConfigPath, "opencode.json") || opencode.Visual.Model != "openai/gpt-5.4" {
+	if opencode.Installed || !strings.HasSuffix(opencode.PrimaryConfigPath, "opencode.json") || opencode.Visual.Model != "openai/gpt-5.4" {
 		t.Fatalf("OpenCode 备选文件探测异常: installed=%v primary=%s visual=%+v", opencode.Installed, opencode.PrimaryConfigPath, opencode.Visual)
 	}
 
@@ -566,6 +575,7 @@ func TestDiscoverAllTempDirAndCustomEntries(t *testing.T) {
 }
 
 func TestEvaluateReloadAndProcessDetection(t *testing.T) {
+	t.Parallel()
 	codexSpec, _ := FindSpec("codex")
 	resIdle := EvaluateReload(DiscoveredAgent{Spec: codexSpec, Running: false})
 	if resIdle.Kind != ReloadCLIRestart || resIdle.NeedsConfirm || resIdle.Command != "codex" {

@@ -25,11 +25,13 @@ func ImportOpenSSHConfig(store *Store, configPath string) (ImportResult, error) 
 	if err != nil {
 		return res, i18n.NewError("t_err_ssh_import_config_read", "Failed to read SSH config", nil, err)
 	}
-	return ImportOpenSSHConfigText(store, string(raw), configPath)
+	decoded, _ := DecodeImportBytes(raw)
+	return ImportOpenSSHConfigText(store, decoded, configPath)
 }
 
 // ImportOpenSSHConfigText 解析 OpenSSH config 文本并写入 Store（支持按别名去重与 ProxyJump 关联）
 func ImportOpenSSHConfigText(store *Store, content, source string) (ImportResult, error) {
+	content, _ = DecodeImportString(content)
 	res := ImportResult{Source: source}
 	type parsedBlock struct {
 		aliases      []string
@@ -192,157 +194,317 @@ func ImportMobaXtermFile(store *Store, path string) (ImportResult, error) {
 	if err != nil {
 		return res, i18n.NewError("t_err_ssh_import_mobaxterm_read", "Failed to read MobaXterm session file", nil, err)
 	}
-	return ImportMobaXtermText(store, string(raw), path)
+	decoded, _ := DecodeImportBytes(raw)
+	return ImportMobaXtermText(store, decoded, path)
 }
 
 // ImportMobaXtermText 解析 MobaXterm 书签文本内容（[Bookmarks] / [Bookmarks_N] + SubRep=A\B）
 func ImportMobaXtermText(store *Store, content, source string) (ImportResult, error) {
-	res := ImportResult{Source: source}
-	type mobaSec struct {
-		name    string
-		subRep  string
-		entries [][2]string
+	content, _ = DecodeImportString(content)
+	prev := parseMobaXtermToPreview(content, source)
+	if store == nil {
+		return ImportResult{Source: source}, i18n.NewError("t_err_ssh_store_conn_nil", "SQLite connection cannot be nil", nil, nil)
 	}
-	var sections []*mobaSec
-	var cur *mobaSec
-	for _, rawLine := range strings.Split(content, "\n") {
-		line := strings.TrimSpace(strings.TrimSuffix(rawLine, "\r"))
-		if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			secName := strings.TrimSpace(line[1 : len(line)-1])
-			cur = &mobaSec{name: secName}
-			sections = append(sections, cur)
-			continue
-		}
-		if cur == nil {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		if strings.EqualFold(k, "SubRep") {
-			cur.subRep = v
-			continue
-		}
-		if strings.EqualFold(k, "ImgNum") {
-			continue
-		}
-		cur.entries = append(cur.entries, [2]string{k, v})
-	}
-
-	existing, err := store.ListHosts()
+	existing, err := store.ListHostsMeta()
 	if err != nil {
-		return res, err
+		return ImportResult{Source: source}, err
 	}
-	existingByKey := make(map[string]bool, len(existing))
-	for _, h := range existing {
-		existingByKey[strings.ToLower(h.Name+"|"+h.Host+":"+strconv.Itoa(h.EffectivePort()))] = true
-	}
+	annotateDuplicatesAndFolders(&prev, existing)
+	return ApplyImportPreview(store, prev, DuplicateSkip)
+}
 
-	for _, sec := range sections {
-		if !strings.HasPrefix(strings.ToLower(sec.name), "bookmarks") {
-			continue
+// unescapeMobaXtermText 还原 MobaXterm .mxtsessions 键名与路径中的常见转义占位符
+func unescapeMobaXtermText(s string) string {
+	if !strings.Contains(s, "__") {
+		return s
+	}
+	return strings.NewReplacer(
+		"__PIPE__", "|",
+		"__DBLQUOTE__", `"`,
+		"__PERCENT__", "%",
+		"__HASH__", "#",
+		"__EQ__", "=",
+	).Replace(s)
+}
+
+func cleanMobaXtermUser(raw string) string {
+	u := strings.TrimSpace(raw)
+	// MobaXterm 凭据引用形如 [mycred] 或 user[mycred]，去除方括号引用保留登录名
+	if idx := strings.Index(u, "["); idx >= 0 {
+		u = strings.TrimSpace(u[:idx])
+	}
+	return u
+}
+
+// parseMobaXtermEntry 解析 MobaXterm 书签条目，支持 SSH(0)、Telnet(1)、RDP(4) 与 Serial(8) 四种原生协议。
+func parseMobaXtermEntry(sessName, spec string) (HostProfile, bool) {
+	if !strings.HasPrefix(spec, "#") {
+		return HostProfile{}, false
+	}
+	parts := strings.SplitN(spec[1:], "#", 3)
+	if len(parts) < 2 {
+		return HostProfile{}, false
+	}
+	fields := strings.Split(parts[1], "%")
+	if len(fields) < 2 {
+		return HostProfile{}, false
+	}
+	name := strings.TrimSpace(unescapeMobaXtermText(sessName))
+	protoCode := strings.TrimSpace(fields[0])
+	switch protoCode {
+	case "0": // SSH
+		if len(fields) < 4 {
+			return HostProfile{}, false
 		}
-		var pathParts []string
-		if sec.subRep != "" {
-			for _, part := range strings.Split(sec.subRep, `\`) {
-				part = strings.TrimSpace(part)
-				if part != "" {
-					pathParts = append(pathParts, part)
-				}
+		host := strings.TrimSpace(fields[1])
+		if host == "" {
+			return HostProfile{}, false
+		}
+		port := 22
+		if p, err := strconv.Atoi(strings.TrimSpace(fields[2])); err == nil && p > 0 && p <= 65535 {
+			port = p
+		}
+		user := cleanMobaXtermUser(fields[3])
+		keyPath := ""
+		if len(fields) > 14 {
+			kp := strings.TrimSpace(fields[14])
+			if kp != "" && kp != "-1" && kp != "0" {
+				keyPath = kp
 			}
 		}
-		var folderID string
-		if len(pathParts) > 0 {
-			fid, created, ferr := ensureFolderPath(store, pathParts)
-			if ferr != nil {
-				return res, ferr
-			}
-			folderID = fid
-			res.FoldersCreated += created
+		authType := AuthPassword
+		if keyPath != "" {
+			authType = AuthKey
 		}
-		for _, kv := range sec.entries {
-			sessName, spec := kv[0], kv[1]
-			// MobaXterm SSH 会话典型格式: #109#0%host%port%user%...#...
-			host, port, user, keyPath, ok := parseMobaXtermSSHValue(spec)
-			if !ok {
-				continue
+		if name == "" {
+			name = host
+		}
+		return HostProfile{
+			Name:       name,
+			Protocol:   ProtocolSSH,
+			Host:       host,
+			Port:       port,
+			User:       user,
+			AuthType:   authType,
+			KeyPath:    keyPath,
+			FollowSFTP: true,
+			Tags:       []string{"mobaxterm"},
+		}, true
+
+	case "1": // Telnet
+		if len(fields) < 3 {
+			return HostProfile{}, false
+		}
+		host := strings.TrimSpace(fields[1])
+		if host == "" {
+			return HostProfile{}, false
+		}
+		port := 23
+		if p, err := strconv.Atoi(strings.TrimSpace(fields[2])); err == nil && p > 0 && p <= 65535 {
+			port = p
+		}
+		user := ""
+		if len(fields) > 3 {
+			user = cleanMobaXtermUser(fields[3])
+		}
+		if name == "" {
+			name = host
+		}
+		return HostProfile{
+			Name:       name,
+			Protocol:   ProtocolTelnet,
+			Host:       host,
+			Port:       port,
+			User:       user,
+			AuthType:   AuthPassword,
+			FollowSFTP: false,
+			Tags:       []string{"mobaxterm"},
+		}, true
+
+	case "4": // RDP
+		if len(fields) < 3 {
+			return HostProfile{}, false
+		}
+		host := strings.TrimSpace(fields[1])
+		if host == "" {
+			return HostProfile{}, false
+		}
+		port := 3389
+		if p, err := strconv.Atoi(strings.TrimSpace(fields[2])); err == nil && p > 0 && p <= 65535 {
+			port = p
+		}
+		user := ""
+		rdpDomain := ""
+		if len(fields) > 3 {
+			user = cleanMobaXtermUser(fields[3])
+			if dom, u, ok := strings.Cut(user, `\`); ok && strings.TrimSpace(u) != "" {
+				rdpDomain = strings.TrimSpace(dom)
+				user = strings.TrimSpace(u)
 			}
-			dedupKey := strings.ToLower(sessName + "|" + host + ":" + strconv.Itoa(port))
-			if existingByKey[dedupKey] {
-				res.HostsSkipped++
-				continue
+		}
+		if name == "" {
+			name = host
+		}
+		return HostProfile{
+			Name:       name,
+			Protocol:   ProtocolRDP,
+			Host:       host,
+			Port:       port,
+			User:       user,
+			AuthType:   AuthPassword,
+			FollowSFTP: false,
+			ProtocolCfg: ProtocolConfig{
+				RDP: &RDPConfig{
+					Domain:            rdpDomain,
+					ClipboardRedirect: true,
+				},
+			},
+			Tags: []string{"mobaxterm"},
+		}, true
+
+	case "8": // Serial
+		portName := extractMobaXtermSerialPort(fields)
+		if portName == "" {
+			return HostProfile{}, false
+		}
+		baud := 115200
+		if len(fields) > 2 {
+			if b, err := strconv.Atoi(strings.TrimSpace(fields[2])); err == nil && b > 0 {
+				baud = b
 			}
-			authType := AuthPassword
-			if keyPath != "" {
-				authType = AuthKey
+		}
+		dataBits := 8
+		if len(fields) > 3 {
+			switch strings.TrimSpace(fields[3]) {
+			case "0":
+				dataBits = 5
+			case "1":
+				dataBits = 6
+			case "2":
+				dataBits = 7
+			case "3":
+				dataBits = 8
 			}
-			if _, serr := store.SaveHost(HostProfile{
-				FolderID:   folderID,
-				Name:       sessName,
-				Host:       host,
-				Port:       port,
-				User:       user,
-				AuthType:   authType,
-				KeyPath:    keyPath,
-				FollowSFTP: true,
-				Tags:       []string{"mobaxterm"},
-			}); serr != nil {
-				res.Warnings = append(res.Warnings, i18n.Tf("t_err_ssh_import_mobaxterm_entry_failed", i18n.Args{"name": sessName, "err": i18n.FormatError(serr)}))
-				continue
+		}
+		stopBits := 1
+		if len(fields) > 4 && strings.TrimSpace(fields[4]) == "2" {
+			stopBits = 2
+		}
+		parity := "none"
+		if len(fields) > 5 {
+			switch strings.TrimSpace(fields[5]) {
+			case "1":
+				parity = "odd"
+			case "2":
+				parity = "even"
 			}
-			existingByKey[dedupKey] = true
-			res.HostsImported++
+		}
+		flowControl := "none"
+		if len(fields) > 6 {
+			switch strings.TrimSpace(fields[6]) {
+			case "1":
+				flowControl = "xonxoff"
+			case "2":
+				flowControl = "rtscts"
+			}
+		}
+		if name == "" {
+			name = portName
+		}
+		return HostProfile{
+			Name:       name,
+			Protocol:   ProtocolSerial,
+			Host:       portName,
+			FollowSFTP: false,
+			ProtocolCfg: ProtocolConfig{
+				Serial: &SerialConfig{
+					PortName:    portName,
+					BaudRate:    baud,
+					DataBits:    dataBits,
+					StopBits:    stopBits,
+					Parity:      parity,
+					FlowControl: flowControl,
+				},
+			},
+			Tags: []string{"mobaxterm"},
+		}, true
+	}
+	return HostProfile{}, false
+}
+
+// parseSerialPortToken 从 MobaXterm 串口字段中识别并规范化 COMx 或 POSIX 串口设备路径。
+func parseSerialPortToken(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	trimmed := strings.TrimPrefix(s, `\\.\`)
+	upper := strings.ToUpper(trimmed)
+	if strings.HasPrefix(upper, "COM") && len(upper) > 3 {
+		end := 3
+		for end < len(upper) && upper[end] >= '0' && upper[end] <= '9' {
+			end++
+		}
+		if end > 3 && (end == len(upper) || upper[end] == ' ' || upper[end] == '(' || upper[end] == '\t' || upper[end] == ':' || upper[end] == '-') {
+			return upper[:end], true
 		}
 	}
-	return res, nil
+	if strings.HasPrefix(s, "/dev/tty") || strings.HasPrefix(s, "/dev/cu.") || strings.HasPrefix(s, "/dev/serial/") {
+		if tok := strings.Fields(s); len(tok) > 0 {
+			return tok[0], true
+		}
+	}
+	return "", false
+}
+
+// extractMobaXtermSerialPort 兼容 MobaXterm v23.1+（fields[1] 为序号、fields[8] 为真实 COM 设备名）
+// 以及旧版/导出格式（fields[1] 直接存放 COMx 或纯串口序号）。
+func extractMobaXtermSerialPort(fields []string) string {
+	// 1. 优先检查 MobaXterm v20-v24 标准设备名字段 fields[8]
+	if len(fields) > 8 {
+		if tok, ok := parseSerialPortToken(fields[8]); ok {
+			return tok
+		}
+		if raw8 := strings.TrimSpace(fields[8]); raw8 != "" {
+			if _, err := strconv.Atoi(raw8); err != nil {
+				return raw8
+			}
+		}
+	}
+	// 2. 扫描其余字段中显式出现的 COMx 或 /dev/tty* 设备名（兼容 fields[1]=COM5 等布局）
+	for i := 1; i < len(fields); i++ {
+		if tok, ok := parseSerialPortToken(fields[i]); ok {
+			return tok
+		}
+	}
+	// 3. 回退到 fields[1]：纯正整数串口号映射为 COM<n>，否则保留自定义设备名
+	if len(fields) > 1 {
+		f1 := strings.TrimSpace(fields[1])
+		if f1 == "" || f1 == "0" || f1 == "-1" {
+			return ""
+		}
+		if n, err := strconv.Atoi(f1); err == nil {
+			if n >= 1 && n <= 256 {
+				return "COM" + strconv.Itoa(n)
+			}
+			return ""
+		}
+		return f1
+	}
+	return ""
 }
 
 // parseMobaXtermSSHValue 解析 MobaXterm 书签值中的 SSH 协议段落
 func parseMobaXtermSSHValue(spec string) (host string, port int, user string, keyPath string, ok bool) {
-	// 典型格式: #109#0%10.0.0.10%22%root%%-1%-1%%%%%0%0%0%keypath%%-1%0%0%0%%1080%%0%0%1#MobaFont...
-	if !strings.HasPrefix(spec, "#") {
+	prof, parsed := parseMobaXtermEntry("", spec)
+	if !parsed || prof.Protocol != ProtocolSSH {
 		return "", 0, "", "", false
 	}
-	parts := strings.SplitN(spec[1:], "#", 3)
-	if len(parts) < 2 {
-		return "", 0, "", "", false
-	}
-	protoBody := parts[1]
-	fields := strings.Split(protoBody, "%")
-	// 0 表示 SSH 协议
-	if len(fields) < 4 || strings.TrimSpace(fields[0]) != "0" {
-		return "", 0, "", "", false
-	}
-	host = strings.TrimSpace(fields[1])
-	if host == "" {
-		return "", 0, "", "", false
-	}
-	port = 22
-	if p, err := strconv.Atoi(strings.TrimSpace(fields[2])); err == nil && p > 0 && p <= 65535 {
-		port = p
-	}
-	user = strings.TrimSpace(fields[3])
-	// MobaXterm 凭据引用形如 [mycred] 或 user[mycred]，去除方括号引用保留登录名
-	if idx := strings.Index(user, "["); idx >= 0 {
-		user = strings.TrimSpace(user[:idx])
-	}
-	if len(fields) > 14 {
-		kp := strings.TrimSpace(fields[14])
-		if kp != "" && kp != "-1" && kp != "0" {
-			keyPath = kp
-		}
-	}
-	return host, port, user, keyPath, true
+	return prof.Host, prof.Port, prof.User, prof.KeyPath, true
 }
 
 func ensureFolderPath(store *Store, parts []string) (string, int, error) {
-	folders, err := store.ListFolders()
+	folders, err := store.ListFoldersMeta()
 	if err != nil {
 		return "", 0, err
 	}
@@ -360,10 +522,10 @@ func ensureFolderPath(store *Store, parts []string) (string, int, error) {
 			parentID = foundID
 			continue
 		}
-		nf, serr := store.SaveFolder(Folder{
+		nf, serr := store.saveFolder(Folder{
 			ParentID: parentID,
 			Name:     name,
-		})
+		}, false)
 		if serr != nil {
 			return "", created, serr
 		}

@@ -98,9 +98,194 @@ func DeleteTarget(ctx context.Context, target ScanTarget, fullPath string, perma
 	return nil
 }
 
-// moveToWindowsRecycleBin 优先使用 Win8+ COM IFileOperation + FOFX_RECYCLEONDELETE，
-// 在网络盘、禁用回收站或超大容量等场景下明确报错拒绝，彻底杜绝静默永久删除；老系统回退时强制带 FOF_WANTNUKEWARNING。
-func moveToWindowsRecycleBin(cleanPath string) error {
+// DeleteTargetsBatch 批量安全删除多个路径，返回与 fullPaths 等长的逐项错误切片：
+// - Windows 回收站：单次 COM IFileOperation 批量事务（降级单次双空终止 SHFileOperationW），部分失败时仅对仍存在的项降级逐项重试；
+// - WSL：单次分块 wsl.exe -d <distro> -e rm -rf -- <paths...> 批量删除，避免 N 次进程冷启。
+func DeleteTargetsBatch(ctx context.Context, target ScanTarget, fullPaths []string, permanent bool) []error {
+	if len(fullPaths) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	errs := make([]error, len(fullPaths))
+	if len(fullPaths) == 1 {
+		errs[0] = DeleteTarget(ctx, target, fullPaths[0], permanent)
+		return errs
+	}
+
+	if target.Kind == TargetWSL {
+		deleteWSLTargetsBatch(ctx, target, fullPaths, errs)
+		return errs
+	}
+
+	if permanent {
+		for i, p := range fullPaths {
+			if err := ctx.Err(); err != nil {
+				for j := i; j < len(fullPaths); j++ {
+					errs[j] = err
+				}
+				break
+			}
+			errs[i] = DeleteTarget(ctx, target, p, true)
+		}
+		return errs
+	}
+
+	deleteWindowsRecycleBinBatch(ctx, target, fullPaths, errs)
+	return errs
+}
+
+func deleteWSLTargetsBatch(ctx context.Context, target ScanTarget, fullPaths []string, errs []error) {
+	distro := strings.TrimSpace(target.Distro)
+	var validIdx []int
+	for i, p := range fullPaths {
+		if IsProtectedPath(p, true) {
+			errs[i] = ErrProtectedSystemPath
+			continue
+		}
+		if distro == "" {
+			errs[i] = errors.New("missing WSL distro name")
+			continue
+		}
+		if !strings.HasPrefix(p, "/") {
+			errs[i] = fmt.Errorf("invalid WSL path: %s", p)
+			continue
+		}
+		validIdx = append(validIdx, i)
+	}
+	if len(validIdx) == 0 {
+		return
+	}
+
+	const (
+		maxChunkArgs  = 256
+		maxChunkChars = 16384
+	)
+	for start := 0; start < len(validIdx); {
+		if err := ctx.Err(); err != nil {
+			for _, idx := range validIdx[start:] {
+				errs[idx] = err
+			}
+			return
+		}
+		end := start
+		chars := 0
+		for end < len(validIdx) && (end-start) < maxChunkArgs {
+			pLen := len(fullPaths[validIdx[end]]) + 3
+			if end > start && chars+pLen > maxChunkChars {
+				break
+			}
+			chars += pLen
+			end++
+		}
+		chunk := validIdx[start:end]
+		args := make([]string, 0, 6+len(chunk))
+		args = append(args, "-d", target.Distro, "-e", "rm", "-rf", "--")
+		for _, idx := range chunk {
+			args = append(args, fullPaths[idx])
+		}
+		cmd := exec.CommandContext(ctx, "wsl.exe", args...)
+		hideWinConsole(cmd)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			if ctx.Err() != nil {
+				for _, idx := range validIdx[start:] {
+					errs[idx] = ctx.Err()
+				}
+				return
+			}
+			// 批量删除部分失败时，逐项重试以精准归因（rm -rf 对已删路径幂等返回 0）
+			for _, idx := range chunk {
+				if ctx.Err() != nil {
+					errs[idx] = ctx.Err()
+					continue
+				}
+				errs[idx] = DeleteTarget(ctx, target, fullPaths[idx], true)
+			}
+		}
+		start = end
+	}
+}
+
+func deleteWindowsRecycleBinBatch(ctx context.Context, target ScanTarget, fullPaths []string, errs []error) {
+	type batchItem struct {
+		origIdx int
+		clean   string
+	}
+	items := make([]batchItem, 0, len(fullPaths))
+	for i, p := range fullPaths {
+		if IsProtectedPath(p, false) {
+			errs[i] = ErrProtectedSystemPath
+			continue
+		}
+		clean := filepath.Clean(p)
+		if err := validateWindowsRecycleBinPath(clean); err != nil {
+			errs[i] = fmt.Errorf("move to Recycle Bin failed: %w", err)
+			continue
+		}
+		items = append(items, batchItem{origIdx: i, clean: clean})
+	}
+	if len(items) == 0 {
+		return
+	}
+	if err := ctx.Err(); err != nil {
+		for _, it := range items {
+			errs[it.origIdx] = err
+		}
+		return
+	}
+
+	cleanPaths := make([]string, len(items))
+	for i, it := range items {
+		cleanPaths[i] = it.clean
+	}
+
+	handled, prepErrs, perfErr := moveBatchToRecycleBinViaIFileOperation(cleanPaths)
+	if handled {
+		if perfErr == nil {
+			for i, it := range items {
+				if prepErrs[i] != nil {
+					errs[it.origIdx] = fmt.Errorf("move to Recycle Bin failed: %w", prepErrs[i])
+				}
+			}
+			return
+		}
+		// 批量事务被中断或部分失败：已移除项标记成功，仅对仍存在的项回退逐项删除获取精确错误
+		for i, it := range items {
+			if prepErrs[i] != nil {
+				errs[it.origIdx] = fmt.Errorf("move to Recycle Bin failed: %w", prepErrs[i])
+				continue
+			}
+			if _, statErr := os.Lstat(it.clean); os.IsNotExist(statErr) {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				errs[it.origIdx] = err
+				continue
+			}
+			errs[it.origIdx] = DeleteTarget(ctx, target, it.clean, false)
+		}
+		return
+	}
+
+	// COM 不可用时降级到单次双空终止列表 SHFileOperationW
+	if err := moveBatchToRecycleBinViaSHFileOp(cleanPaths); err != nil {
+		for _, it := range items {
+			if _, statErr := os.Lstat(it.clean); os.IsNotExist(statErr) {
+				continue
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				errs[it.origIdx] = ctxErr
+				continue
+			}
+			errs[it.origIdx] = DeleteTarget(ctx, target, it.clean, false)
+		}
+	}
+}
+
+func validateWindowsRecycleBinPath(cleanPath string) error {
 	if strings.HasPrefix(cleanPath, `\\`) {
 		return errors.New("network UNC path does not support Windows Recycle Bin; use permanent delete if intended")
 	}
@@ -110,15 +295,34 @@ func moveToWindowsRecycleBin(cleanPath string) error {
 			return errors.New("network drive does not support Windows Recycle Bin; use permanent delete if intended")
 		}
 	}
+	return nil
+}
+
+// moveToWindowsRecycleBin 优先使用 Win8+ COM IFileOperation + FOFX_RECYCLEONDELETE，
+// 在网络盘、禁用回收站或超大容量等场景下明确报错拒绝，彻底杜绝静默永久删除；老系统回退时强制带 FOF_WANTNUKEWARNING。
+func moveToWindowsRecycleBin(cleanPath string) error {
+	if err := validateWindowsRecycleBinPath(cleanPath); err != nil {
+		return err
+	}
 
 	if handled, err := moveToRecycleBinViaIFileOperation(cleanPath); handled {
 		return err
 	}
 
-	// 仅在 COM 不可用时降级到 SHFileOperationW，且强制带 FOF_WANTNUKEWARNING（严禁静默永久抹除）
-	u16, err := windows.UTF16FromString(cleanPath)
-	if err != nil {
-		return err
+	return moveBatchToRecycleBinViaSHFileOp([]string{cleanPath})
+}
+
+func moveBatchToRecycleBinViaSHFileOp(cleanPaths []string) error {
+	if len(cleanPaths) == 0 {
+		return nil
+	}
+	u16 := make([]uint16, 0, len(cleanPaths)*64+2)
+	for _, p := range cleanPaths {
+		seg, err := windows.UTF16FromString(p)
+		if err != nil {
+			return err
+		}
+		u16 = append(u16, seg...)
 	}
 	u16 = append(u16, 0)
 	op := shFileOpStructW{
@@ -137,6 +341,20 @@ func moveToWindowsRecycleBin(cleanPath string) error {
 }
 
 func moveToRecycleBinViaIFileOperation(cleanPath string) (handled bool, err error) {
+	handled, prepErrs, perfErr := moveBatchToRecycleBinViaIFileOperation([]string{cleanPath})
+	if !handled {
+		return false, nil
+	}
+	if len(prepErrs) > 0 && prepErrs[0] != nil {
+		return true, prepErrs[0]
+	}
+	return true, perfErr
+}
+
+func moveBatchToRecycleBinViaIFileOperation(cleanPaths []string) (handled bool, prepErrs []error, perfErr error) {
+	if len(cleanPaths) == 0 {
+		return true, nil, nil
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -154,49 +372,59 @@ func moveToRecycleBinViaIFileOperation(cleanPath string) (handled bool, err erro
 		uintptr(unsafe.Pointer(&fileOp)),
 	)
 	if int32(hrCreate) < 0 || fileOp == nil {
-		return false, nil
+		return false, nil, nil
 	}
 	defer fileOp.release()
 
+	prepErrs = make([]error, len(cleanPaths))
 	// FOFX_RECYCLEONDELETE 明确要求移入回收站，无法回收时直接失败而不是静默永久删除
 	flags := uintptr(fofAllowUndo | fofSilent | fofNoConfirmation | fofNoErrorUI | fofWantNukeWarning | fofxRecycleOnDel)
 	hrFlags, _, _ := syscall.SyscallN(fileOp.vtbl[5], fileOp.ptr(), flags) // SetOperationFlags
 	if int32(hrFlags) < 0 {
-		return true, fmt.Errorf("IFileOperation.SetOperationFlags failed: 0x%08X", uint32(hrFlags))
+		return true, prepErrs, fmt.Errorf("IFileOperation.SetOperationFlags failed: 0x%08X", uint32(hrFlags))
 	}
 
-	u16, uerr := windows.UTF16PtrFromString(cleanPath)
-	if uerr != nil {
-		return true, uerr
+	queued := 0
+	for i, cleanPath := range cleanPaths {
+		u16, uerr := windows.UTF16PtrFromString(cleanPath)
+		if uerr != nil {
+			prepErrs[i] = uerr
+			continue
+		}
+		var shellItem *comObj
+		hrItem, _, _ := procSHCreateItemFromParsingNm.Call(
+			uintptr(unsafe.Pointer(u16)),
+			0,
+			uintptr(unsafe.Pointer(&iidIShellItem)),
+			uintptr(unsafe.Pointer(&shellItem)),
+		)
+		if int32(hrItem) < 0 || shellItem == nil {
+			prepErrs[i] = fmt.Errorf("SHCreateItemFromParsingName failed: 0x%08X", uint32(hrItem))
+			continue
+		}
+		hrDel, _, _ := syscall.SyscallN(fileOp.vtbl[18], fileOp.ptr(), shellItem.ptr(), 0) // DeleteItem
+		shellItem.release()
+		if int32(hrDel) < 0 {
+			prepErrs[i] = fmt.Errorf("IFileOperation.DeleteItem failed: 0x%08X", uint32(hrDel))
+			continue
+		}
+		queued++
 	}
-	var shellItem *comObj
-	hrItem, _, _ := procSHCreateItemFromParsingNm.Call(
-		uintptr(unsafe.Pointer(u16)),
-		0,
-		uintptr(unsafe.Pointer(&iidIShellItem)),
-		uintptr(unsafe.Pointer(&shellItem)),
-	)
-	if int32(hrItem) < 0 || shellItem == nil {
-		return true, fmt.Errorf("SHCreateItemFromParsingName failed: 0x%08X", uint32(hrItem))
-	}
-	defer shellItem.release()
-
-	hrDel, _, _ := syscall.SyscallN(fileOp.vtbl[18], fileOp.ptr(), shellItem.ptr(), 0) // DeleteItem
-	if int32(hrDel) < 0 {
-		return true, fmt.Errorf("IFileOperation.DeleteItem failed: 0x%08X", uint32(hrDel))
+	if queued == 0 {
+		return true, prepErrs, nil
 	}
 
 	hrPerf, _, _ := syscall.SyscallN(fileOp.vtbl[21], fileOp.ptr()) // PerformOperations
 	if int32(hrPerf) < 0 {
-		return true, fmt.Errorf("cannot move to Recycle Bin (0x%08X; Recycle Bin may be disabled or file too large)", uint32(hrPerf))
+		return true, prepErrs, fmt.Errorf("cannot move to Recycle Bin (0x%08X; Recycle Bin may be disabled or file too large)", uint32(hrPerf))
 	}
 
 	var aborted int32
 	_, _, _ = syscall.SyscallN(fileOp.vtbl[22], fileOp.ptr(), uintptr(unsafe.Pointer(&aborted))) // GetAnyOperationsAborted
 	if aborted != 0 {
-		return true, errors.New("recycle bin operation aborted")
+		return true, prepErrs, errors.New("recycle bin operation aborted")
 	}
-	return true, nil
+	return true, prepErrs, nil
 }
 
 func clearReadOnlyRecursive(root string) {

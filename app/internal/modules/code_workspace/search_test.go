@@ -209,3 +209,136 @@ func TestCollectAndFilterCachedWorkspaceFiles(t *testing.T) {
 		t.Fatalf("expected 2 hits for empty query, got %d", len(allHits))
 	}
 }
+
+func TestSearchWorkspaceContent_LineAnchoredRegexAndNonASCII(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "doc.txt"), []byte("header\nstart_token middle\nend_token\n中文_Hello_测试\n"))
+
+	folders := []WorkspaceFolder{{ID: "f1", Name: "doc", Path: dir}}
+
+	resAnchor, err := SearchWorkspaceContent(context.Background(), folders, ContentSearchOptions{
+		Query:    `^start_token`,
+		UseRegex: true,
+	})
+	if err != nil {
+		t.Fatalf("anchored regex error: %v", err)
+	}
+	if len(resAnchor.Hits) != 1 || resAnchor.Hits[0].Line != 2 || resAnchor.Hits[0].Col != 1 {
+		t.Fatalf("expected 1 line-2 anchored hit, got %+v", resAnchor.Hits)
+	}
+
+	resEnd, err := SearchWorkspaceContent(context.Background(), folders, ContentSearchOptions{
+		Query:    `end_token$`,
+		UseRegex: true,
+	})
+	if err != nil {
+		t.Fatalf("end-anchored regex error: %v", err)
+	}
+	if len(resEnd.Hits) != 1 || resEnd.Hits[0].Line != 3 {
+		t.Fatalf("expected 1 line-3 end-anchored hit, got %+v", resEnd.Hits)
+	}
+
+	resCJK, err := SearchWorkspaceContent(context.Background(), folders, ContentSearchOptions{
+		Query:         "中文_hello",
+		CaseSensitive: false,
+	})
+	if err != nil {
+		t.Fatalf("non-ASCII case-insensitive search error: %v", err)
+	}
+	if len(resCJK.Hits) != 1 || resCJK.Hits[0].Line != 4 {
+		t.Fatalf("expected 1 non-ASCII hit on line 4, got %+v", resCJK.Hits)
+	}
+}
+
+func TestParseWSLContentSearchStreamAndFileCollector(t *testing.T) {
+	folder := WorkspaceFolder{ID: "f1", Name: "wsl_repo", Path: `\\wsl.localhost\Ubuntu\home\ssx\repo`}
+	extFilter := parseContentSearchExtFilter(".go,.ts")
+
+	// rg --vimgrep format: header + path:line:col:text
+	rgOut := "__AD_TOOL__:rg\n" +
+		"src/app.go:12:5:\tfmt.Println(\"needle\")\n" +
+		"node_modules/pkg/a.ts:1:1:needle\n" +
+		"src/ignore.md:3:1:needle\n" +
+		"src/web.ts:7:10:const x = 'needle'\n"
+	hits, filesScanned, truncated, sawHeader := parseWSLContentSearchStream(strings.NewReader(rgOut), 0, folder, nil, extFilter, 10, nil)
+	if !sawHeader || truncated || len(hits) != 2 || filesScanned != 2 {
+		t.Fatalf("expected 2 filtered rg hits, got sawHeader=%v truncated=%v files=%d hits=%+v", sawHeader, truncated, filesScanned, hits)
+	}
+	if hits[0].hit.RelPath != "src/app.go" || hits[0].hit.Line != 12 || hits[0].hit.Col != 5 {
+		t.Fatalf("unexpected first rg hit: %+v", hits[0])
+	}
+	if hits[1].hit.RelPath != "src/web.ts" || hits[1].hit.Line != 7 || hits[1].hit.Col != 10 {
+		t.Fatalf("unexpected second rg hit: %+v", hits[1])
+	}
+
+	// git grep / grep format: header + path:line:text
+	matcher, err := compileContentLineMatcher(ContentSearchOptions{Query: "needle", CaseSensitive: false})
+	if err != nil {
+		t.Fatalf("compileContentLineMatcher: %v", err)
+	}
+	grepOut := "__AD_TOOL__:git\nsrc/app.go:4:alpha NEEDLE beta\n"
+	grepHits, _, truncated, sawHeader := parseWSLContentSearchStream(strings.NewReader(grepOut), 0, folder, matcher, extFilter, 10, nil)
+	if !sawHeader || truncated || len(grepHits) != 1 || grepHits[0].hit.Col != 7 {
+		t.Fatalf("expected 1 grep hit at col 7, got sawHeader=%v truncated=%v hits=%+v", sawHeader, truncated, grepHits)
+	}
+
+	// WSL file list stream parser (newline-delimited)
+	filesRaw := "./src/main.go\nnode_modules/a.js\n.git/config\nsrc/app.ts\n"
+	collected, hitCap := parseWSLCollectedFilesStream(strings.NewReader(filesRaw), folder, 10, nil)
+	if hitCap || len(collected) != 2 || collected[0].RelPath != "src/main.go" || collected[1].RelPath != "src/app.ts" {
+		t.Fatalf("unexpected WSL collected files: hitCap=%v items=%+v", hitCap, collected)
+	}
+}
+
+func TestFilterCachedWorkspaceFiles_TopKBoundedAndUnicode(t *testing.T) {
+	items := make([]FileSearchHit, 0, 200)
+	for i := 0; i < 190; i++ {
+		rel := fmt.Sprintf("pkg/sub_%03d/other_file_%03d.go", i, i)
+		items = append(items, FileSearchHit{
+			FolderID:   "f1",
+			FolderName: "repo",
+			RelPath:    rel,
+			FileName:   filepath.Base(rel),
+		})
+	}
+	items = append(items,
+		FileSearchHit{FolderID: "f1", FolderName: "repo", RelPath: "core/target.go", FileName: "target.go"},
+		FileSearchHit{FolderID: "f1", FolderName: "repo", RelPath: "core/target_service.go", FileName: "target_service.go"},
+		FileSearchHit{FolderID: "f1", FolderName: "repo", RelPath: "docs/设计_target.md", FileName: "设计_target.md"},
+	)
+
+	top := FilterCachedWorkspaceFiles(items, "target", 2)
+	if len(top) != 2 {
+		t.Fatalf("expected Top-2 results, got %d: %+v", len(top), top)
+	}
+	if top[0].FileName != "target.go" || top[1].FileName != "target_service.go" {
+		t.Fatalf("unexpected Top-2 ordering: %+v", top)
+	}
+
+	cjk := FilterCachedWorkspaceFiles(items, "设计", 5)
+	if len(cjk) != 1 || cjk[0].FileName != "设计_target.md" {
+		t.Fatalf("expected Unicode file match, got %+v", cjk)
+	}
+}
+
+func TestNaturalLess_EdgeCases(t *testing.T) {
+	cases := [][2]string{
+		{"file2.go", "file10.go"},
+		{"file1.go", "file01.go"},
+		{"Alpha", "alpha"},
+		{"a", "b"},
+		{"v1.2.3", "v1.10.0"},
+		{"中文2", "中文10"},
+	}
+	for _, tc := range cases {
+		if !NaturalLess(tc[0], tc[1]) {
+			t.Errorf("expected NaturalLess(%q, %q) == true", tc[0], tc[1])
+		}
+		if NaturalLess(tc[1], tc[0]) {
+			t.Errorf("expected NaturalLess(%q, %q) == false", tc[1], tc[0])
+		}
+	}
+	if NaturalLess("same", "same") {
+		t.Errorf("expected NaturalLess(same, same) == false")
+	}
+}

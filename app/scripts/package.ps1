@@ -46,12 +46,15 @@ function Copy-FastFile([string]$Src, [string]$Dst) {
     }
 }
 
-function Copy-FastDir([string]$SrcDir, [string]$DstDir) {
+function Copy-FastDir([string]$SrcDir, [string]$DstDir, [string[]]$ExcludeNames = @()) {
     New-Item -ItemType Directory -Path $DstDir -Force | Out-Null
     foreach ($item in (Get-ChildItem -LiteralPath $SrcDir -Force -ErrorAction SilentlyContinue)) {
+        if ($ExcludeNames -and ($ExcludeNames -contains $item.Name)) {
+            continue
+        }
         $target = Join-Path $DstDir $item.Name
         if ($item.PSIsContainer) {
-            Copy-FastDir $item.FullName $target
+            Copy-FastDir $item.FullName $target $ExcludeNames
         } else {
             Copy-FastFile $item.FullName $target
         }
@@ -88,14 +91,22 @@ try {
     $resSrc = Join-Path $appDir 'resources'
 
     # 2. 零拷贝 NTFS 硬链接组装双暂存目录（<10ms，避免重复拷贝 320MB+）
+    #    严格排除仅开发/测试用的 duckdb_dev/ 与任何 DuckDB 动态库，确保正式产物 100% 静态单文件
+    $releaseLibExcludes = @('duckdb_dev', 'duckdb.dll', 'duckdb.lib', 'libduckdb.dll', 'libduckdb.dll.a')
     foreach ($dst in @($stageInstall, $stagePortable)) {
         Copy-FastFile $exeSrc (Join-Path $dst 'agent_deck.exe')
         New-Item -ItemType Directory -Path (Join-Path $dst 'lib'), (Join-Path $dst 'resources') -Force | Out-Null
         if (Test-Path -LiteralPath $libSrc) {
-            Copy-FastDir $libSrc (Join-Path $dst 'lib')
+            Copy-FastDir $libSrc (Join-Path $dst 'lib') $releaseLibExcludes
         }
         if (Test-Path -LiteralPath $resSrc) {
             Copy-FastDir $resSrc (Join-Path $dst 'resources')
+        }
+        $leakedDuck = Get-ChildItem -LiteralPath (Join-Path $dst 'lib') -Recurse -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ieq 'duckdb_dev' -or $_.Name -ieq 'duckdb.dll' -or $_.Name -ieq 'duckdb.lib' } |
+            Select-Object -First 1
+        if ($leakedDuck) {
+            throw "发布暂存目录意外包含开发态 DuckDB 文件 ($($leakedDuck.FullName))，已中止打包"
         }
     }
 

@@ -12,6 +12,7 @@ import (
 )
 
 func TestExtractAndCompareVersion(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		raw  string
 		want string
@@ -44,6 +45,7 @@ func TestExtractAndCompareVersion(t *testing.T) {
 }
 
 func TestParseWindowsProxyAndScripts(t *testing.T) {
+	t.Parallel()
 	pref, m := ParseWindowsProxyServer("127.0.0.1:7897")
 	if pref != "http://127.0.0.1:7897" || m["https"] != "http://127.0.0.1:7897" {
 		t.Fatalf("unexpected simple proxy parse: %q %v", pref, m)
@@ -84,6 +86,7 @@ func TestParseWindowsProxyAndScripts(t *testing.T) {
 }
 
 func TestPreflightOfficialContractsKimiPiOpenClawCopilot(t *testing.T) {
+	t.Parallel()
 	// #5 SemVer 复合区间验证（OpenClaw: >=24.16.0 <25 || >=26.1.0）
 	openclawRange := ">=24.16.0 <25 || >=26.1.0"
 	rangeCases := []struct {
@@ -178,6 +181,7 @@ func TestPreflightOfficialContractsKimiPiOpenClawCopilot(t *testing.T) {
 }
 
 func TestWSLScriptRealPathAndIncompleteScan(t *testing.T) {
+	t.Parallel()
 	// #6 确认 WSL 脚本保留真实 $ORIG_PATH、不强选 nvm 最高版本，且带 META|DONE|1 结束标记
 	script := buildWSLProbeScript(registry.Catalog())
 	if !strings.Contains(script, `ORIG_PATH="$PATH"`) || !strings.Contains(script, `printf 'META|PATH|%s\n' "$ORIG_PATH"`) {
@@ -248,6 +252,7 @@ func TestWSLScriptRealPathAndIncompleteScan(t *testing.T) {
 }
 
 func TestEvaluateCodexAndClaudePreflightOnWindows(t *testing.T) {
+	t.Parallel()
 	winEnv := envscan.Environment{
 		ID:      "windows",
 		Kind:    envscan.KindWindows,
@@ -311,6 +316,7 @@ func TestEvaluateCodexAndClaudePreflightOnWindows(t *testing.T) {
 }
 
 func TestParseWSLProbeOutput(t *testing.T) {
+	t.Parallel()
 	wslEnv := envscan.Environment{
 		ID:     "wsl:ubuntu:ssx",
 		Kind:   envscan.KindWSL,

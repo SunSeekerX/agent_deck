@@ -34,6 +34,8 @@ func ScanEnvironment(ctx context.Context, env envscan.Environment) EnvReport {
 
 // ScanEnvironmentWithOptions 在非 Windows 环境下探测本机工具链、多版本、环境变量与镜像源
 func ScanEnvironmentWithOptions(ctx context.Context, env envscan.Environment, opts ScanOptions) EnvReport {
+	InvalidateToolVersionCache()
+	ctx = withToolVersionCache(ctx)
 	start := time.Now()
 	winEnv := ReadWinEnvState()
 	report := EnvReport{
@@ -72,9 +74,13 @@ func ScanEnvironmentWithOptions(ctx context.Context, env envscan.Environment, op
 				ti.Path = p
 				ti.Status = ToolStatusOK
 				ti.Command = c
-				if out, err := runCmd(ctx, 2*time.Second, p, ts.VersionArgs...); err == nil || strings.TrimSpace(out) != "" {
+				if out, ver, err := probeBinaryVersionCached(ctx, 2*time.Second, p, ts.VersionArgs...); err == nil || strings.TrimSpace(out) != "" {
 					ti.RawVersion = strings.TrimSpace(out)
-					ti.Version = ExtractVersion(out)
+					if ver != "" {
+						ti.Version = ver
+					} else {
+						ti.Version = ExtractVersion(out)
+					}
 				}
 				break
 			}
@@ -101,18 +107,26 @@ func ScanEnvironmentWithOptions(ctx context.Context, env envscan.Environment, op
 			ti.InPath = true
 			ti.Path = p
 			ti.Status = ToolStatusOK
-			if out, err := runCmd(ctx, 2*time.Second, p, "--version"); err == nil || strings.TrimSpace(out) != "" {
+			if out, ver, err := probeBinaryVersionCached(ctx, 2*time.Second, p, "--version"); err == nil || strings.TrimSpace(out) != "" {
 				ti.RawVersion = strings.TrimSpace(out)
-				ti.Version = ExtractVersion(out)
+				if ver != "" {
+					ti.Version = ver
+				} else {
+					ti.Version = ExtractVersion(out)
+				}
 			}
 		}
 		report.AgentCLIs = append(report.AgentCLIs, ti)
 	}
 
-	if out, err := runCmd(ctx, 2*time.Second, "npm", "config", "get", "registry"); err == nil {
-		line := strings.TrimSpace(out)
-		if strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://") {
-			report.NpmRegistry = line
+	if _, err := exec.LookPath("npm"); err == nil {
+		if reg := readNpmRegistryFast(env); reg != "" {
+			report.NpmRegistry = reg
+		} else if out, err := runCmd(ctx, 2*time.Second, "npm", "config", "get", "registry"); err == nil {
+			line := strings.TrimSpace(out)
+			if strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://") {
+				report.NpmRegistry = line
+			}
 		}
 	}
 	report.RuntimeGroups = DiscoverRuntimeGroups(ctx, env, winEnv, opts.ExtraScanDirs)

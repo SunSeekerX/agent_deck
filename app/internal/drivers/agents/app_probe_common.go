@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"agent_deck/internal/core/env"
 )
@@ -20,39 +22,67 @@ type installProbeResult struct {
 }
 
 // editorLauncherOnlyAgents 标识主命令仅用于唤起桌面编辑器窗口（而非独立交互式终端 Agent）的 IDE，
-// 避免仅因为 PATH 中存在 cursor.cmd / zed.exe 就把纯 IDE 误标为「软件 + CLI」。
+// 避免仅因为 PATH 中存在启动器命令就把纯 IDE 误标为 CLI。
 var editorLauncherOnlyAgents = map[string]bool{
 	"cursor":   true,
 	"zed":      true,
 	"windsurf": true,
 }
 
+func isDesktopOrIDECategory(category string) bool {
+	cat := strings.ToLower(strings.TrimSpace(category))
+	return cat == "ide" || cat == "desktop"
+}
+
+func specCLICommands(spec AgentSpec) []string {
+	cmds := make([]string, 0, 1+len(spec.CLICommandAliases))
+	seen := make(map[string]bool, 1+len(spec.CLICommandAliases))
+	add := func(raw string) {
+		c := strings.TrimSpace(raw)
+		if c == "" {
+			return
+		}
+		k := strings.ToLower(c)
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		cmds = append(cmds, c)
+	}
+	add(spec.CLICommand)
+	for _, alias := range spec.CLICommandAliases {
+		add(alias)
+	}
+	return cmds
+}
+
 func classifyInstallKind(spec AgentSpec, hasDesktop, hasCLI bool) InstallKind {
 	cat := strings.ToLower(strings.TrimSpace(spec.Category))
-	if cat == "extension" {
+	switch cat {
+	case "extension":
 		return InstallKindExtension
+	case "ide":
+		return InstallKindIDE
+	case "desktop":
+		return InstallKindDesktop
+	case "cli":
+		return InstallKindCLI
+	case "agent":
+		if strings.TrimSpace(spec.CLICommand) != "" {
+			return InstallKindCLI
+		}
+		return InstallKindDesktop
 	}
 	if hasDesktop && hasCLI {
 		return InstallKindHybrid
 	}
 	if hasDesktop {
-		if cat == "ide" {
-			return InstallKindIDE
-		}
 		return InstallKindDesktop
 	}
 	if hasCLI {
 		return InstallKindCLI
 	}
 	switch cat {
-	case "cli":
-		return InstallKindCLI
-	case "ide":
-		return InstallKindIDE
-	case "desktop":
-		return InstallKindDesktop
-	case "extension":
-		return InstallKindExtension
 	case "agent":
 		if strings.TrimSpace(spec.CLICommand) != "" {
 			return InstallKindCLI
@@ -71,12 +101,195 @@ func classifyInstallKind(spec AgentSpec, hasDesktop, hasCLI bool) InstallKind {
 	}
 }
 
-// probeWSLCLIPath 纯 Go 通过 WSL UNC 路径探测常见用户/系统 bin 目录中的 CLI 二进制（零子进程开销）
+type wslCLICandidate struct {
+	path      string
+	needsStat bool
+}
+
+type wslCLIDirIndex struct {
+	byName    map[string][]wslCLICandidate
+	fetchedAt time.Time
+}
+
+type wslCLIIndexFlight struct {
+	done chan struct{}
+	idx  *wslCLIDirIndex
+}
+
+var (
+	wslCLIIndexMu       sync.RWMutex
+	wslCLIIndexCache    = map[string]*wslCLIDirIndex{}
+	wslCLIIndexInFlight = map[string]*wslCLIIndexFlight{}
+)
+
+func invalidateWSLCLIIndexCache() {
+	wslCLIIndexMu.Lock()
+	wslCLIIndexCache = map[string]*wslCLIDirIndex{}
+	wslCLIIndexInFlight = map[string]*wslCLIIndexFlight{}
+	wslCLIIndexMu.Unlock()
+}
+
+func getOrBuildWSLCLIIndex(env envscan.Environment) *wslCLIDirIndex {
+	var pathEnv string
+	if root := wslUNCRootFromHome(env.HomeDir); root != "" {
+		if lookup := buildWSLEnvLookup(env); lookup != nil {
+			pathEnv = lookup("PATH")
+		}
+	}
+	key := env.ID + "|" + filepath.Clean(env.HomeDir) + "|" + strings.TrimSpace(env.Distro) + "|" + pathEnv
+
+	wslCLIIndexMu.RLock()
+	cached, ok := wslCLIIndexCache[key]
+	wslCLIIndexMu.RUnlock()
+	if ok && cached != nil && time.Since(cached.fetchedAt) <= wslEnvCacheTTL {
+		return cached
+	}
+
+	wslCLIIndexMu.Lock()
+	if cached, ok := wslCLIIndexCache[key]; ok && cached != nil && time.Since(cached.fetchedAt) <= wslEnvCacheTTL {
+		wslCLIIndexMu.Unlock()
+		return cached
+	}
+	if fl, running := wslCLIIndexInFlight[key]; running {
+		wslCLIIndexMu.Unlock()
+		<-fl.done
+		return fl.idx
+	}
+	fl := &wslCLIIndexFlight{done: make(chan struct{})}
+	wslCLIIndexInFlight[key] = fl
+	wslCLIIndexMu.Unlock()
+
+	defer func() {
+		wslCLIIndexMu.Lock()
+		if wslCLIIndexInFlight[key] == fl {
+			delete(wslCLIIndexInFlight, key)
+		}
+		wslCLIIndexMu.Unlock()
+		close(fl.done)
+	}()
+
+	idx := buildWSLCLIDirIndex(env, pathEnv)
+	fl.idx = idx
+	wslCLIIndexMu.Lock()
+	if wslCLIIndexInFlight[key] == fl {
+		wslCLIIndexCache[key] = idx
+	}
+	wslCLIIndexMu.Unlock()
+	return idx
+}
+
+func buildWSLCLIDirIndex(env envscan.Environment, pathEnv string) *wslCLIDirIndex {
+	dirs := make([]string, 0, 24)
+	seenDirs := make(map[string]bool, 24)
+	addDir := func(d string) {
+		trimmed := strings.TrimSpace(d)
+		if trimmed == "" {
+			return
+		}
+		cleaned := filepath.Clean(trimmed)
+		norm := strings.ToLower(cleaned)
+		if seenDirs[norm] {
+			return
+		}
+		seenDirs[norm] = true
+		dirs = append(dirs, cleaned)
+	}
+
+	if root := wslUNCRootFromHome(env.HomeDir); root != "" && pathEnv != "" {
+		for _, dir := range strings.Split(pathEnv, ":") {
+			if !strings.HasPrefix(dir, "/") {
+				continue
+			}
+			addDir(filepath.Join(root, filepath.FromSlash(dir)))
+		}
+	}
+	if nodeBin := preferredWSLNodeBin(env); nodeBin != "" {
+		addDir(nodeBin)
+	}
+	for _, rel := range [][]string{
+		{".gemini", "antigravity-cli", "bin"},
+		{".local", "bin"},
+		{".grok", "bin"},
+		{".opencode", "bin"},
+		{".npm-global", "bin"},
+		{".local", "share", "pnpm"},
+		{".volta", "bin"},
+		{".bun", "bin"},
+		{".cargo", "bin"},
+		{"go", "bin"},
+	} {
+		addDir(env.JoinHome(rel...))
+	}
+	if distro := strings.TrimSpace(env.Distro); distro != "" {
+		root := `\\wsl.localhost\` + distro
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(env.HomeDir)), `\\wsl$\`) {
+			root = `\\wsl$\` + distro
+		}
+		addDir(filepath.Join(root, "usr", "local", "bin"))
+		addDir(filepath.Join(root, "usr", "bin"))
+	}
+
+	byName := make(map[string][]wslCLICandidate, 256)
+	confirmed := make(map[string]bool, 256)
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if confirmed[name] {
+				continue
+			}
+			typ := entry.Type()
+			full := filepath.Join(dir, name)
+			if typ.IsRegular() {
+				byName[name] = append(byName[name], wslCLICandidate{path: full, needsStat: false})
+				confirmed[name] = true
+				continue
+			}
+			// Symlink 或未知类型：按优先级入列，命中目标命令名时再惰性 os.Stat 验证非目录
+			byName[name] = append(byName[name], wslCLICandidate{path: full, needsStat: true})
+		}
+	}
+	return &wslCLIDirIndex{
+		byName:    byName,
+		fetchedAt: time.Now(),
+	}
+}
+
+func probeWSLCLIPathForSpec(env envscan.Environment, spec AgentSpec) string {
+	for _, cmd := range specCLICommands(spec) {
+		if p := probeWSLCLIPath(env, cmd); p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+// probeWSLCLIPath 纯 Go 通过每个 WSL 环境单次 os.ReadDir 目录索引探测 CLI 二进制，
+// 替代按 Agent × 目录重复发起数百次 9P os.Stat（零子进程开销，保持原 PATH > Node > Home > /usr/local/bin > /usr/bin 优先级）
 func probeWSLCLIPath(env envscan.Environment, cliCmd string) string {
 	cmd := strings.TrimSpace(cliCmd)
 	if cmd == "" || env.Kind != envscan.KindWSL {
 		return ""
 	}
+	if !strings.ContainsAny(cmd, `/\`) {
+		idx := getOrBuildWSLCLIIndex(env)
+		if idx == nil {
+			return ""
+		}
+		for _, cand := range idx.byName[cmd] {
+			if !cand.needsStat || isRegularFile(cand.path) {
+				return cand.path
+			}
+		}
+		return ""
+	}
+	// 含路径分隔符的罕见命令回退直接探测
 	if root := wslUNCRootFromHome(env.HomeDir); root != "" {
 		if lookup := buildWSLEnvLookup(env); lookup != nil {
 			for _, dir := range strings.Split(lookup("PATH"), ":") {

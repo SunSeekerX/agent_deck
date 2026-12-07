@@ -295,11 +295,27 @@ func readDoctorRegEnvAll(root winreg.Key, subPath string) (map[string]string, ma
 	return vals, types
 }
 
-func scanDoctorWinEnvConflicts(targetID string) []envConflictItem {
-	target := strings.ToLower(strings.TrimSpace(targetID))
-	isAdmin := doctorIsWindowsAdmin()
+func loadDoctorWinEnvSnapshot() doctorWinEnvSnapshot {
 	userVals, _ := readDoctorRegEnvAll(winreg.CURRENT_USER, doctorWinUserEnvPath)
 	machineVals, _ := readDoctorRegEnvAll(winreg.LOCAL_MACHINE, doctorWinMachineEnvPath)
+	return doctorWinEnvSnapshot{
+		userVals:    userVals,
+		machineVals: machineVals,
+		isAdmin:     doctorIsWindowsAdmin(),
+		loaded:      true,
+	}
+}
+
+func scanDoctorWinEnvConflicts(targetID string) []envConflictItem {
+	return scanDoctorWinEnvConflictsFromSnapshot(targetID, loadDoctorWinEnvSnapshot())
+}
+
+func scanDoctorWinEnvConflictsFromSnapshot(targetID string, snap doctorWinEnvSnapshot) []envConflictItem {
+	if !snap.loaded {
+		snap = loadDoctorWinEnvSnapshot()
+	}
+	target := strings.ToLower(strings.TrimSpace(targetID))
+	isAdmin := snap.isAdmin
 
 	var out []envConflictItem
 	scanMap := func(scope doctorEnvScope, m map[string]string) {
@@ -327,21 +343,26 @@ func scanDoctorWinEnvConflicts(targetID string) []envConflictItem {
 			})
 		}
 	}
-	scanMap(doctorScopeUser, userVals)
-	scanMap(doctorScopeMachine, machineVals)
+	scanMap(doctorScopeUser, snap.userVals)
+	scanMap(doctorScopeMachine, snap.machineVals)
 	sortDoctorConflicts(out)
 	return out
 }
 
 func readDoctorWinEnvVar(name string) string {
-	userVals, _ := readDoctorRegEnvAll(winreg.CURRENT_USER, doctorWinUserEnvPath)
-	for k, v := range userVals {
+	return readDoctorWinEnvVarFromSnapshot(name, loadDoctorWinEnvSnapshot())
+}
+
+func readDoctorWinEnvVarFromSnapshot(name string, snap doctorWinEnvSnapshot) string {
+	if !snap.loaded {
+		snap = loadDoctorWinEnvSnapshot()
+	}
+	for k, v := range snap.userVals {
 		if strings.EqualFold(k, name) {
 			return strings.TrimSpace(v)
 		}
 	}
-	machineVals, _ := readDoctorRegEnvAll(winreg.LOCAL_MACHINE, doctorWinMachineEnvPath)
-	for k, v := range machineVals {
+	for k, v := range snap.machineVals {
 		if strings.EqualFold(k, name) {
 			return strings.TrimSpace(v)
 		}
@@ -376,15 +397,20 @@ func locateDoctorGitBash(env envscan.Environment) string {
 }
 
 func detectDoctorMissingUserPathDirs(env envscan.Environment) []doctorMissingPathDir {
-	userVals, _ := readDoctorRegEnvAll(winreg.CURRENT_USER, doctorWinUserEnvPath)
-	machineVals, _ := readDoctorRegEnvAll(winreg.LOCAL_MACHINE, doctorWinMachineEnvPath)
+	return detectDoctorMissingUserPathDirsFromSnapshot(env, loadDoctorWinEnvSnapshot())
+}
+
+func detectDoctorMissingUserPathDirsFromSnapshot(env envscan.Environment, snap doctorWinEnvSnapshot) []doctorMissingPathDir {
+	if !snap.loaded {
+		snap = loadDoctorWinEnvSnapshot()
+	}
 	var rawPath string
-	for k, v := range machineVals {
+	for k, v := range snap.machineVals {
 		if strings.EqualFold(k, "Path") {
 			rawPath += ";" + v
 		}
 	}
-	for k, v := range userVals {
+	for k, v := range snap.userVals {
 		if strings.EqualFold(k, "Path") {
 			rawPath += ";" + v
 		}

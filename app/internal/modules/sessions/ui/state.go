@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	appcfg "agent_deck/internal/core/config"
@@ -100,6 +101,13 @@ func (r *sessionReaderAdapter) Search(q model.SearchQuery) ([]model.SearchResult
 	return out, nil
 }
 
+func (r *sessionReaderAdapter) FindSession(key string) (model.SessionMeta, bool) {
+	if r == nil || r.m == nil {
+		return model.SessionMeta{}, false
+	}
+	return r.m.FindSession(key)
+}
+
 func (r *sessionReaderAdapter) LoadDetail(meta model.SessionMeta) (*model.SessionDetail, error) {
 	if r == nil || r.m == nil {
 		return nil, nil
@@ -169,6 +177,9 @@ func (m *Module) subscribeHostEvents() {
 				}
 				m.applyRemoteHostSync(evCopy)
 			})
+		}),
+		uistore.Subscribe(bus, func(_ host.SessionAnnotationsChangedEvent) {
+			m.annotRev.Add(1)
 		}),
 	}
 	m.eventUnsubsMu.Lock()
@@ -241,7 +252,7 @@ func (m *Module) RefreshSessionsAsync(envs []envscan.Environment) {
 				snapSessions = snap.Sessions
 			}
 			remote := m.collectRemoteSessionsLocked("", snapSessions)
-			m.allSessions = mergeAndSortSessions(localSessions, remote)
+			m.setAllSessionsLocked(mergeAndSortSessions(localSessions, remote))
 			m.bodyIndexStats = bodyProg
 			m.scanning = false
 			m.applySessionFilterLocked()
@@ -360,7 +371,7 @@ func (m *Module) applyRemoteHostSync(ev host.RemoteHostSyncEvent) {
 	}
 
 	remote := m.collectRemoteSessionsLocked(envKey, snapSessions)
-	m.allSessions = mergeAndSortSessions(base, remote)
+	m.setAllSessionsLocked(mergeAndSortSessions(base, remote))
 	m.applySessionFilterLocked()
 	m.publishSessionsRefreshed(len(m.allSessions))
 }
@@ -494,9 +505,30 @@ func mergeAndSortSessions(base, overlay []sessions.SessionMeta) []sessions.Sessi
 	return out
 }
 
+func (m *Module) setAllSessionsLocked(list []sessions.SessionMeta) {
+	m.allSessions = list
+	byKey := make(map[string]model.SessionMeta, len(list))
+	byID := make(map[string]model.SessionMeta, len(list))
+	for _, s := range list {
+		if s.Key != "" {
+			byKey[s.Key] = s
+		}
+		if s.SessionID != "" {
+			if _, exists := byID[s.SessionID]; !exists {
+				byID[s.SessionID] = s
+			}
+		}
+	}
+	m.sessionByKeyMu.Lock()
+	m.sessionByKey = byKey
+	m.sessionByID = byID
+	m.sessionByKeyMu.Unlock()
+	m.sessionsRev.Add(1)
+}
+
 // SetSessions replaces the in-memory session list, re-applies filters, and notifies subscribers.
 func (m *Module) SetSessions(list []sessions.SessionMeta) {
-	m.allSessions = append([]sessions.SessionMeta(nil), list...)
+	m.setAllSessionsLocked(append([]sessions.SessionMeta(nil), list...))
 	m.applySessionFilterLocked()
 	m.publishSessionsRefreshed(len(m.allSessions))
 }
@@ -518,55 +550,44 @@ func (m *Module) FilteredSessions() []sessions.SessionMeta {
 	return m.filteredDisplaySessions(m.projectFilter)
 }
 
+func containsLowerFold(s, lowerNeedle string) bool {
+	if s == "" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(s), lowerNeedle)
+}
+
+func sessionMetaMatchesQuery(s sessions.SessionMeta, lowerQ string) bool {
+	if lowerQ == "" {
+		return true
+	}
+	return containsLowerFold(s.Title, lowerQ) ||
+		containsLowerFold(s.Summary, lowerQ) ||
+		containsLowerFold(s.ProjectDir, lowerQ) ||
+		containsLowerFold(s.AgentName, lowerQ) ||
+		containsLowerFold(s.Model, lowerQ) ||
+		containsLowerFold(s.SessionID, lowerQ) ||
+		containsLowerFold(s.EnvLabel, lowerQ) ||
+		containsLowerFold(s.EnvID, lowerQ)
+}
+
 func (m *Module) applySessionFilterLocked() {
+	m.applySessionFilterCoreLocked(true)
+}
+
+func (m *Module) applySessionFilterCoreLocked(bump bool) {
+	rawQ := ""
 	q := ""
 	if m.host != nil && m.host.ActiveModule() == host.ModuleSessions {
-		q = strings.ToLower(strings.TrimSpace(m.host.Query()))
+		rawQ = strings.TrimSpace(m.host.Query())
+		q = strings.ToLower(rawQ)
 	}
 	if !m.isDemo() && m.store != nil && q != "" {
-		rawQ := ""
-		if m.host != nil {
-			rawQ = strings.TrimSpace(m.host.Query())
-		}
-		sq := sessions.SearchQuery{
-			Text:    rawQ,
-			AgentID: filterValue(m.sessionAgentFilter),
-			Limit:   200,
-		}
-		switch m.sessionEnvFilter {
-		case "", "all":
-		case "wsl":
-			sq.EnvPrefix = "wsl:"
-		case "ssh":
-			sq.EnvPrefix = "ssh:"
-		default:
-			sq.EnvID = m.sessionEnvFilter
-		}
-		res, err := m.store.Search(sq)
-		if err == nil && len(res) > 0 {
-			seen := make(map[string]bool, len(res))
-			for _, s := range res {
-				seen[s.Key] = true
-			}
-			for _, s := range m.allSessions {
-				if seen[s.Key] || !isSSHEnvID(s.EnvID) {
-					continue
-				}
-				if !matchesSessionAgentFilter(s.AgentID, m.sessionAgentFilter) || !matchesEnvFilter(s.EnvID, m.sessionEnvFilter) {
-					continue
-				}
-				hay := strings.ToLower(s.Title + " " + s.Summary + " " + s.ProjectDir + " " + s.AgentName + " " + s.Model + " " + s.SessionID + " " + s.EnvLabel + " " + s.EnvID)
-				if strings.Contains(hay, q) {
-					res = append(res, s)
-					seen[s.Key] = true
-				}
-			}
-			m.sessions = res
-			m.reconcileSelectedSessionLocked()
-			return
-		}
+		m.scheduleAsyncSearchLocked(rawQ, q)
+		return
 	}
 
+	m.searchRunner.Cancel()
 	out := make([]sessions.SessionMeta, 0, len(m.allSessions))
 	for _, s := range m.allSessions {
 		if !matchesSessionAgentFilter(s.AgentID, m.sessionAgentFilter) {
@@ -575,19 +596,105 @@ func (m *Module) applySessionFilterLocked() {
 		if !matchesEnvFilter(s.EnvID, m.sessionEnvFilter) {
 			continue
 		}
-		if q != "" {
-			hay := strings.ToLower(s.Title + " " + s.Summary + " " + s.ProjectDir + " " + s.AgentName + " " + s.Model + " " + s.SessionID + " " + s.EnvLabel + " " + s.EnvID)
-			if !strings.Contains(hay, q) {
-				continue
-			}
+		if q != "" && !sessionMetaMatchesQuery(s, q) {
+			continue
 		}
 		out = append(out, s)
 	}
 	m.sessions = out
-	m.reconcileSelectedSessionLocked()
+	m.searchResultsRev++
+	m.reconcileSelectedSessionCoreLocked(bump)
+	if bump {
+		m.filterRev.Bump()
+		m.listRev.Bump()
+	}
+}
+
+func (m *Module) scheduleAsyncSearchLocked(rawQ, lowerQ string) {
+	st := m.store
+	if st == nil {
+		return
+	}
+	agentFilter := m.sessionAgentFilter
+	envFilter := m.sessionEnvFilter
+	sq := sessions.SearchQuery{
+		Text:    rawQ,
+		AgentID: filterValue(agentFilter),
+		Limit:   200,
+	}
+	switch envFilter {
+	case "", "all":
+	case "wsl":
+		sq.EnvPrefix = "wsl:"
+	case "ssh":
+		sq.EnvPrefix = "ssh:"
+	default:
+		sq.EnvID = envFilter
+	}
+	allSnap := m.allSessions
+	debounce := m.searchDebounce
+	if debounce <= 0 {
+		debounce = 90 * time.Millisecond
+	}
+	uistore.RunLatest(&m.searchRunner, context.Background(), m.updateUI, func(ctx context.Context) []sessions.SessionMeta {
+		timer := time.NewTimer(debounce)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-m.stopCh:
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+		if ctx.Err() != nil || m.isStopped() {
+			return nil
+		}
+		res, err := st.Search(sq)
+		if err == nil && len(res) > 0 {
+			seen := make(map[string]bool, len(res))
+			for _, s := range res {
+				seen[s.Key] = true
+			}
+			for _, s := range allSnap {
+				if seen[s.Key] || !isSSHEnvID(s.EnvID) {
+					continue
+				}
+				if !matchesSessionAgentFilter(s.AgentID, agentFilter) || !matchesEnvFilter(s.EnvID, envFilter) {
+					continue
+				}
+				if sessionMetaMatchesQuery(s, lowerQ) {
+					res = append(res, s)
+					seen[s.Key] = true
+				}
+			}
+			return res
+		}
+		out := make([]sessions.SessionMeta, 0, 32)
+		for _, s := range allSnap {
+			if !matchesSessionAgentFilter(s.AgentID, agentFilter) || !matchesEnvFilter(s.EnvID, envFilter) {
+				continue
+			}
+			if sessionMetaMatchesQuery(s, lowerQ) {
+				out = append(out, s)
+			}
+		}
+		return out
+	}, func(res []sessions.SessionMeta) {
+		if m.isStopped() {
+			return
+		}
+		m.sessions = res
+		m.searchResultsRev++
+		m.reconcileSelectedSessionLocked()
+	})
 }
 
 func (m *Module) reconcileSelectedSessionLocked() {
+	m.reconcileSelectedSessionCoreLocked(true)
+}
+
+func (m *Module) reconcileSelectedSessionCoreLocked(bump bool) {
 	if len(m.sessions) == 0 {
 		m.selectedSessionKey = ""
 		m.sessionDetail = nil
@@ -599,11 +706,18 @@ func (m *Module) reconcileSelectedSessionLocked() {
 			return
 		}
 	}
-	m.SelectSession(m.sessions[0])
+	m.selectSessionCore(m.sessions[0], bump)
 }
 
 // SelectSession selects a session and loads its structured messages asynchronously (or immediately in demo mode).
 func (m *Module) SelectSession(meta sessions.SessionMeta) {
+	m.selectSessionCore(meta, true)
+}
+
+func (m *Module) selectSessionCore(meta sessions.SessionMeta, bump bool) {
+	if m.selectedSessionKey != meta.Key {
+		m.activeTurnIdx = 0
+	}
 	m.selectedSessionKey = meta.Key
 	if m.isDemo() {
 		if d, ok := m.demoDetails[meta.Key]; ok {
@@ -613,10 +727,18 @@ func (m *Module) SelectSession(meta sessions.SessionMeta) {
 			m.sessionDetail = &sessions.SessionDetail{Meta: meta}
 		}
 		m.sessionLoading = false
+		if bump {
+			m.listRev.Bump()
+			m.detailRev.Bump()
+		}
 		return
 	}
 	m.sessionLoading = true
 	m.sessionDetail = nil
+	if bump {
+		m.listRev.Bump()
+		m.detailRev.Bump()
+	}
 	st := m.store
 	enableCache := m.cfg().Storage.EnableDetailCache
 	go func() {
@@ -730,14 +852,9 @@ func (m *Module) StartFullBodyIndexingAsync() {
 	if !m.bodyIndexRunning.CompareAndSwap(false, true) {
 		return
 	}
+	// Manual full backfill runs unthrottled (respecting explicit test overrides if set).
 	itemDelay := m.bodyIndexItemDelay
-	if itemDelay <= 0 {
-		itemDelay = 40 * time.Millisecond
-	}
 	batchPause := m.bodyIndexBatchPause
-	if batchPause <= 0 {
-		batchPause = 800 * time.Millisecond
-	}
 	ctx := m.resetBodyIndexCtx()
 	m.updateUI(func() {
 		m.bodyIndexScope = "full"
@@ -813,8 +930,13 @@ func (m *Module) runBodyIndexPassWithOptions(ctx context.Context, itemDelay, bat
 		ctx = context.Background()
 	}
 	const maxReadyBytes = 4 * 1024 * 1024
-	const maxReadyItems = 32
 	requireComplete := sinceUnixMs <= 0
+	maxReadyItems := 32
+	defaultBatchSize := 10
+	if requireComplete {
+		maxReadyItems = 64
+		defaultBatchSize = 64
+	}
 	extractBody := sessions.ExtractSessionBodyForIndex
 	if requireComplete {
 		extractBody = sessions.ExtractCompleteSessionBodyForIndex
@@ -843,7 +965,7 @@ func (m *Module) runBodyIndexPassWithOptions(ctx context.Context, itemDelay, bat
 		if st == nil {
 			return indexed, failed
 		}
-		batchSize := 10
+		batchSize := defaultBatchSize
 		if maxItems > 0 && maxItems-attempted < batchSize {
 			batchSize = maxItems - attempted
 		}
@@ -868,6 +990,110 @@ func (m *Module) runBodyIndexPassWithOptions(ctx context.Context, itemDelay, bat
 			ready = nil
 			readyBytes = 0
 			flushProgress(st)
+		}
+		if requireComplete && len(batch) > 1 {
+			workers := 6
+			if len(batch) < workers {
+				workers = len(batch)
+			}
+			type extractOutcome struct {
+				meta      sessions.SessionMeta
+				outMeta   sessions.SessionMeta
+				plainText string
+				sampled   bool
+				err       error
+			}
+			jobs := make(chan sessions.SessionMeta)
+			resCh := make(chan extractOutcome, workers*2)
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for meta := range jobs {
+						select {
+						case <-m.stopCh:
+							return
+						case <-ctx.Done():
+							return
+						default:
+						}
+						outMeta, plainText, sampled, derr := extractBody(meta)
+						out := extractOutcome{
+							meta:      meta,
+							outMeta:   outMeta,
+							plainText: plainText,
+							sampled:   sampled,
+							err:       derr,
+						}
+						select {
+						case resCh <- out:
+						case <-m.stopCh:
+							return
+						case <-ctx.Done():
+							return
+						}
+					}
+				}()
+			}
+			var feedWG sync.WaitGroup
+			feedWG.Add(1)
+			go func() {
+				defer feedWG.Done()
+				defer close(jobs)
+				for _, meta := range batch {
+					select {
+					case <-m.stopCh:
+						return
+					case <-ctx.Done():
+						return
+					case jobs <- meta:
+					}
+				}
+			}()
+			go func() {
+				wg.Wait()
+				close(resCh)
+			}()
+
+			canceled := false
+			for outcome := range resCh {
+				attempted++
+				if outcome.err != nil {
+					failedKeys[outcome.meta.Key] = true
+					failed++
+				} else {
+					if readyBytes+len(outcome.plainText) > maxReadyBytes || len(ready) >= maxReadyItems {
+						flushReady()
+					}
+					ready = append(ready, sessions.BodyIndexItem{
+						Meta:      outcome.outMeta,
+						PlainText: outcome.plainText,
+						Sampled:   outcome.sampled,
+					})
+					readyBytes += len(outcome.plainText)
+					if readyBytes >= maxReadyBytes || len(ready) >= maxReadyItems {
+						flushReady()
+					}
+				}
+				select {
+				case <-m.stopCh:
+					canceled = true
+				case <-ctx.Done():
+					canceled = true
+				default:
+				}
+				if canceled {
+					break
+				}
+			}
+			feedWG.Wait()
+			wg.Wait()
+			flushReady()
+			if canceled {
+				return indexed, failed
+			}
+			continue
 		}
 		for _, meta := range batch {
 			select {
@@ -971,6 +1197,9 @@ func (m *Module) TogglePinSession(key string) {
 		return
 	}
 	pinned := m.annotStore().TogglePin(key)
+	m.annotRev.Add(1)
+	m.listRev.Bump()
+	m.detailRev.Bump()
 	if pinned {
 		m.toast(i18n.T("t_sessions_toast_pinned"), "", "success")
 	} else {
@@ -981,17 +1210,22 @@ func (m *Module) TogglePinSession(key string) {
 func (m *Module) openSessionNoteEditor(key string) {
 	if m.noteEditingKey == key {
 		m.noteEditingKey = ""
+		m.detailRev.Bump()
 		return
 	}
 	ann := m.sessionAnnotationFor(key)
 	m.noteEditingKey = key
 	m.noteDraft = ann.Note
 	m.tagsDraft = strings.Join(ann.Tags, ", ")
+	m.detailRev.Bump()
 }
 
 func (m *Module) commitSessionNoteEditor(key string) {
 	m.annotStore().SetNote(key, m.noteDraft, parseSessionTags(m.tagsDraft))
+	m.annotRev.Add(1)
 	m.noteEditingKey = ""
+	m.listRev.Bump()
+	m.detailRev.Bump()
 	m.toast(i18n.T("t_sessions_toast_note_saved"), "", "success")
 }
 
@@ -1123,7 +1357,7 @@ func (m *Module) executeOldSessionCleanupAsync(candidates []sessions.SessionMeta
 				next = append(next, s)
 			}
 		}
-		m.allSessions = next
+		m.setAllSessionsLocked(next)
 		m.applySessionFilterLocked()
 		m.publishSessionsRefreshed(len(m.allSessions))
 		m.toast(
@@ -1135,8 +1369,10 @@ func (m *Module) executeOldSessionCleanupAsync(candidates []sessions.SessionMeta
 	}
 
 	m.cleanupBusy = true
+	st := m.store
 	go func() {
 		deletedKeys := make(map[string]bool, len(candidates))
+		deletedList := make([]string, 0, len(candidates))
 		failed := 0
 		for _, meta := range candidates {
 			if err := sessions.DeleteSession(meta); err != nil {
@@ -1144,22 +1380,32 @@ func (m *Module) executeOldSessionCleanupAsync(candidates []sessions.SessionMeta
 				continue
 			}
 			deletedKeys[meta.Key] = true
+			deletedList = append(deletedList, meta.Key)
+		}
+		var (
+			bodyProg    sessions.BodyIndexProgress
+			hasBodyProg bool
+		)
+		if len(deletedList) > 0 && st != nil {
+			_ = st.DeleteIndexedSessionsBatch(deletedList)
+			if prog, perr := st.BodyIndexStats(); perr == nil {
+				bodyProg = prog
+				hasBodyProg = true
+			}
 		}
 		m.updateUI(func() {
 			m.cleanupBusy = false
 			if len(deletedKeys) > 0 {
-				if m.store != nil {
-					for k := range deletedKeys {
-						_ = m.store.DeleteIndexedSession(k)
-					}
-				}
 				next := make([]sessions.SessionMeta, 0, len(m.allSessions))
 				for _, s := range m.allSessions {
 					if !deletedKeys[s.Key] {
 						next = append(next, s)
 					}
 				}
-				m.allSessions = next
+				m.setAllSessionsLocked(next)
+				if hasBodyProg {
+					m.bodyIndexStats = bodyProg
+				}
 				if deletedKeys[m.selectedSessionKey] {
 					m.selectedSessionKey = ""
 					m.sessionDetail = nil
@@ -1301,7 +1547,7 @@ func (m *Module) deleteSessionAsync(meta sessions.SessionMeta) {
 				next = append(next, s)
 			}
 		}
-		m.allSessions = next
+		m.setAllSessionsLocked(next)
 		m.applySessionFilterLocked()
 		m.sessionDetail = nil
 		m.selectedSessionKey = ""
@@ -1310,10 +1556,22 @@ func (m *Module) deleteSessionAsync(meta sessions.SessionMeta) {
 		return
 	}
 	opLabel := i18n.T("t_sessions_op_delete_session")
+	st := m.store
 	go func() {
 		err := sessions.DeleteSession(meta)
 		if err != nil {
 			err = filelock.WrapIfLocked(meta.SourcePath, opLabel, err)
+		}
+		var (
+			bodyProg    sessions.BodyIndexProgress
+			hasBodyProg bool
+		)
+		if err == nil && st != nil {
+			_ = st.DeleteIndexedSession(meta.Key)
+			if prog, perr := st.BodyIndexStats(); perr == nil {
+				bodyProg = prog
+				hasBodyProg = true
+			}
 		}
 		m.updateUI(func() {
 			if err != nil {
@@ -1322,16 +1580,16 @@ func (m *Module) deleteSessionAsync(meta sessions.SessionMeta) {
 				})
 				return
 			}
-			if m.store != nil {
-				_ = m.store.DeleteIndexedSession(meta.Key)
-			}
 			next := make([]sessions.SessionMeta, 0, len(m.allSessions))
 			for _, s := range m.allSessions {
 				if s.Key != meta.Key {
 					next = append(next, s)
 				}
 			}
-			m.allSessions = next
+			m.setAllSessionsLocked(next)
+			if hasBodyProg {
+				m.bodyIndexStats = bodyProg
+			}
 			m.applySessionFilterLocked()
 			if m.selectedSessionKey == meta.Key {
 				m.selectedSessionKey = ""

@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,10 +23,14 @@ import (
 	"agent_deck/internal/core/uikit"
 	sshcore "agent_deck/internal/drivers/ssh"
 	termemu "agent_deck/internal/drivers/terminal/emu"
+	"agent_deck/internal/kit/applog"
+	"agent_deck/internal/kit/i18n"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/vt"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 type hubStubSSHHost struct {
@@ -814,9 +819,9 @@ func TestSSHVaultActivityTouchResetsIdleLock(t *testing.T) {
 	m.sendSSHCommand(tab, "echo ok", false, false)
 	m.toggleSSHFolderExpanded("fld-prod")
 	m.loadSFTPDirAsync("ssh-gpu-01", "/home/deploy")
-	m.handleTerminalInput(tab, ui.InputEvent{Kind: ui.InputPointerDown, Button: 0, X: 12, Y: 12, Time: time.Now()})
-	m.handleTerminalInput(tab, ui.InputEvent{Kind: ui.InputScroll, DY: -24, Time: time.Now()})
-	m.handleTerminalInput(tab, ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyUp, Time: time.Now()})
+	m.handleTerminalPointer(tab, ui.PointerEvent{Kind: ui.PointerPress, Button: 0, X: 12, Y: 12})
+	m.handleTerminalScroll(tab, ui.ScrollEvent{DY: -24})
+	m.handleTerminalKey(tab, ui.KeyEvent{Key: ui.KeyUp})
 
 	afterDiscrete := m.vaultActivityTouches.Load()
 	if afterDiscrete <= start+8 {
@@ -824,9 +829,9 @@ func TestSSHVaultActivityTouchResetsIdleLock(t *testing.T) {
 	}
 
 	// PointerMove (60fps hover) must NOT touch vault activity
-	m.handleTerminalInput(tab, ui.InputEvent{Kind: ui.InputPointerMove, X: 20, Y: 20, Time: time.Now()})
+	m.handleTerminalPointerHover(tab, 20, 20)
 	if m.vaultActivityTouches.Load() != afterDiscrete {
-		t.Fatalf("InputPointerMove must not touch vault activity, before=%d after=%d", afterDiscrete, m.vaultActivityTouches.Load())
+		t.Fatalf("PointerMove hover must not touch vault activity, before=%d after=%d", afterDiscrete, m.vaultActivityTouches.Load())
 	}
 
 	// While locked, touchSSHVaultActivity must be a no-op and vault remains locked
@@ -1003,9 +1008,9 @@ func TestSSHEmptyFoldersAndMetadataExportImport(t *testing.T) {
 	buf := editor.NewBuffer(jsonRes.Content)
 	mDst.sshWS.importModal = sshImportModalState{
 		Open:            true,
-		SourceTab:       0,
 		PasteBuf:        buf,
 		PasteEditor:     &editor.State{Buffer: buf},
+		ShowPasteEditor: true,
 		DuplicatePolicy: sshcore.DuplicateSkip,
 	}
 	mDst.refreshSSHImportPreview()
@@ -1080,10 +1085,10 @@ func TestSSHDeepFolderTreeBeyondDepth32AndCycleGuard(t *testing.T) {
 	var visibleIDs []string
 	var anyDragging bool
 	var hoverFold string
-	tt := ui.NewTester(func(c *ui.Context) {
+	tt := ui.NewTester(func() {
 		visibleIDs = visibleIDs[:0]
-		ui.Column(c).Fill().Children(func() {
-			m.renderSSHFolderBranchV2(c, p, "", 0, map[string]bool{}, "", "", "all", &visibleIDs, &anyDragging, &hoverFold)
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			m.renderSSHFolderBranchV2(p, "", 0, map[string]bool{}, "", "", "all", &visibleIDs, &anyDragging, &hoverFold)
 		})
 	}, 400, 1200)
 	tt.Frame()
@@ -1108,12 +1113,12 @@ func TestSSHDeepFolderTreeBeyondDepth32AndCycleGuard(t *testing.T) {
 	m.sshWS.folderExpanded["cyc-b"] = true
 	_ = m.countHostsInFolderRecursiveV2("cyc-a", "", "", "all", nil)
 
-	ttCycle := ui.NewTester(func(c *ui.Context) {
+	ttCycle := ui.NewTester(func() {
 		var ids []string
 		var drag bool
 		var hover string
-		ui.Column(c).Fill().Children(func() {
-			m.renderSSHFolderBranchV2(c, p, "cyc-a", 0, map[string]bool{}, "", "", "all", &ids, &drag, &hover)
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			m.renderSSHFolderBranchV2(p, "cyc-a", 0, map[string]bool{}, "", "", "all", &ids, &drag, &hover)
 		})
 	}, 400, 600)
 	ttCycle.Frame()
@@ -1186,11 +1191,11 @@ func TestSSHExternalConfigAndDemoReverseProxyHooks(t *testing.T) {
 }
 
 type mockSidebarReplacer struct {
-	files        map[string]string
-	failPosix    bool
+	files         map[string]string
+	failPosix     bool
 	failOverwrite bool
-	failStep     int
-	renameCalls  int
+	failStep      int
+	renameCalls   int
 }
 
 func (m *mockSidebarReplacer) PosixRename(oldname, newname string) error {
@@ -1294,15 +1299,12 @@ func TestSSHSidebarSFTPSafeReplaceTarDefensePrefixVerifyAndExtEditPreserve(t *te
 
 	// 4. Issue #6: SSH sidebar sftpExternalEditManager.StopSessionPreserved keeps unsynced local changes
 	mgr := sftpNewExternalEditManager()
-	mgr.baseTempDir = t.TempDir()
-	mgr.pollInterval = time.Hour
-	mgr.launchFn = func(string, string) error { return nil }
-	mgr.opsFactory = func(*sftpManager, *sshcore.Lease) remoteFileOps {
-		return remoteFileOps{
-			resolvePath: func(_ context.Context, p string) (string, error) { return p, nil },
-			readFile:    func(context.Context, string) ([]byte, time.Time, error) { return []byte("orig"), time.Now(), nil },
+	mgr.SetTestHooks(t.TempDir(), time.Hour, func(string, string) error { return nil }, func(*sftpManager, *sshcore.Lease) sftpRemoteFileOps {
+		return sftpRemoteFileOps{
+			ResolvePath: func(_ context.Context, p string) (string, error) { return p, nil },
+			ReadFile:    func(context.Context, string) ([]byte, time.Time, error) { return []byte("orig"), time.Now(), nil },
 		}
-	}
+	})
 	sess, err := mgr.OpenForExternalEdit(context.Background(), nil, nil, "h1", "/etc/demo.conf", "code", nil, nil)
 	if err != nil {
 		t.Fatalf("OpenForExternalEdit failed: %v", err)
@@ -1316,5 +1318,688 @@ func TestSSHSidebarSFTPSafeReplaceTarDefensePrefixVerifyAndExtEditPreserve(t *te
 	}
 	if data, rerr := os.ReadFile(sess.LocalPath); rerr != nil || string(data) != "unsynced sidebar edit" {
 		t.Fatalf("expected unsynced local file intact, data=%q err=%v", string(data), rerr)
+	}
+}
+
+func TestLiveBatchConnectInheritedProdQuickConnectJumpAndSemanticHighlight(t *testing.T) {
+	// 1. Issue #6 & #5: 文件夹继承 PROD 的主机必须被生产保护排除；批量连接走 RunBatchConnect 限流与首次认证失败熔断
+	h := newStubSSHHost(false)
+	h.dataDir = t.TempDir()
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("Init live failed: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Shutdown(context.Background()) })
+
+	prodFolder, err := m.sshWS.store.SaveFolder(sshcore.Folder{
+		Name:           "Prod Cluster",
+		DefaultEnvTier: "prod",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 子主机未显式设置 EnvTier，完全继承自父文件夹的 prod
+	if _, err := m.sshWS.store.SaveHost(sshcore.HostProfile{
+		FolderID:              prodFolder.ID,
+		Name:                  "inherited-prod-node",
+		Host:                  "10.99.0.1",
+		Port:                  22,
+		User:                  "ops",
+		InheritFolderDefaults: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m.reloadSSHStoreLocked()
+
+	m.connectSSHFolderAll(prodFolder.ID, "tabs", false)
+	if len(h.confirms) != 1 || !h.confirms[0].Danger {
+		t.Fatalf("expected inherited-PROD folder connect to trigger danger confirm dialog, got confirms=%+v", h.confirms)
+	}
+
+	// 验证真实模式 executeFolderBatchConnect 经由 RunBatchConnect 限流并在首次认证失败后熔断跳过后续主机
+	devFolder, err := m.sshWS.store.SaveFolder(sshcore.Folder{
+		Name:           "Dev Pool",
+		DefaultEnvTier: "dev",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 8; i++ {
+		if _, err := m.sshWS.store.SaveHost(sshcore.HostProfile{
+			FolderID:              devFolder.ID,
+			Name:                  fmt.Sprintf("dev-%02d", i),
+			Host:                  fmt.Sprintf("10.88.0.%d", i),
+			Port:                  22,
+			User:                  "dev",
+			InheritFolderDefaults: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.reloadSSHStoreLocked()
+
+	var (
+		inFlight atomic.Int32
+		maxConc  atomic.Int32
+		doneCh   = make(chan sshcore.BatchConnectSummary, 1)
+	)
+	m.sshWS.batchDialFn = func(ctx context.Context, hp sshcore.HostProfile) (*sshcore.Lease, error) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxConc.Load()
+			if cur <= prev || maxConc.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+		if hp.Name == "dev-01" {
+			return nil, errors.New("permission denied (publickey)")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+			return nil, errors.New("dial timeout")
+		}
+	}
+	m.sshWS.onBatchConnectDone = func(sum sshcore.BatchConnectSummary) {
+		doneCh <- sum
+	}
+
+	m.connectSSHFolderAll(devFolder.ID, "tabs", false)
+	select {
+	case sum := <-doneCh:
+		if !sum.PausedOnAuthError {
+			t.Fatalf("expected live batch connect to trip auth pause breaker, got %+v", sum)
+		}
+		if sum.SkippedCount == 0 {
+			t.Fatalf("expected skipped hosts after auth failure pause, got %+v", sum)
+		}
+		if maxConc.Load() > sshcore.MaxBatchConnectConcurrency {
+			t.Fatalf("live batch connect exceeded concurrency limit: got %d > %d", maxConc.Load(), sshcore.MaxBatchConnectConcurrency)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for live executeFolderBatchConnect summary")
+	}
+
+	// 2. Issue #20: QuickConnectSSH 必须保留 -J 跳板机配置（命中托管跳板机绑 JumpHostID，外部跳板机构造安全 ProxyCommand）
+	bastion, err := m.sshWS.store.SaveHost(sshcore.HostProfile{
+		Name: "bastion-main",
+		Host: "jump.internal",
+		Port: 2222,
+		User: "jump",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.reloadSSHStoreLocked()
+
+	m.QuickConnectSSH("ssh -J bastion-main ops@10.77.0.5")
+	if !m.sshWS.hostModal.Open || m.sshWS.hostModal.JumpHostID != bastion.ID || !m.sshWS.hostModal.ShowAdvanced {
+		t.Fatalf("expected QuickConnectSSH -J known host to wire JumpHostID=%q, got modal=%+v", bastion.ID, m.sshWS.hostModal)
+	}
+	m.QuickConnectSSH("ssh -J admin@ext-jump.corp:2200 ops@10.77.0.6")
+	if !m.sshWS.hostModal.Open || m.sshWS.hostModal.ProxyType != sshcore.ProxyCommand ||
+		m.sshWS.hostModal.ProxyCommand != "ssh -p 2200 -W %h:%p admin@ext-jump.corp" {
+		t.Fatalf("expected QuickConnectSSH -J external host to build ProxyCommand, got modal=%+v", m.sshWS.hostModal)
+	}
+
+	// 3. Issue #19: 生产终端渲染层语义高亮已接入 termkit.HighlightEngine（0 input errors 静音防误报红，%LINK 设施码高亮）
+	tp := terminalPaletteFor(true, "obsidian")
+	makeCells := func(s string) []termemu.SnapshotCell {
+		out := make([]termemu.SnapshotCell, 0, len(s))
+		for _, r := range s {
+			out = append(out, termemu.SnapshotCell{
+				Text:  string(r),
+				Width: 1,
+				Fg:    termemu.CellColor{Default: true},
+				Bg:    termemu.CellColor{Default: true},
+			})
+		}
+		return out
+	}
+	zeroErrLine := "0 input errors, 0 CRC, 0 frame"
+	hlZero := computeLineCustomHighlightsWithSig(makeCells(zeroErrLine), "network", "network", nil, tp)
+	if len(hlZero) == 0 {
+		t.Fatalf("expected semantic highlight spans for %q", zeroErrLine)
+	}
+	errIdx := strings.Index(zeroErrLine, "errors")
+	if !hlZero[errIdx].hasFg || hlZero[errIdx].fg != tp.Ansi16[8] {
+		t.Fatalf("expected '0 input errors' muted (Ansi16[8]), got hasFg=%v fg=%v (red=%v)",
+			hlZero[errIdx].hasFg, hlZero[errIdx].fg, tp.Ansi16[9])
+	}
+	netLine := "%LINK-3-UPDOWN: Interface GigabitEthernet0/1 changed state to down"
+	hlNet := computeLineCustomHighlightsWithSig(makeCells(netLine), "network", "network", nil, tp)
+	if len(hlNet) == 0 || !hlNet[0].hasFg || hlNet[0].fg != tp.Ansi16[3] {
+		t.Fatalf("expected network facility code highlighted as warning (Ansi16[3]), got %+v", hlNet)
+	}
+}
+
+func TestSSHSingleDialogImportGBKMobaXtermAndProtocolFilter(t *testing.T) {
+	h := newStubSSHHost(false)
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("Init live failed: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Shutdown(context.Background()) })
+
+	mobaUTF8 := strings.Join([]string{
+		"[Bookmarks]",
+		"SubRep=",
+		"ImgNum=42",
+		"",
+		"[Bookmarks_1]",
+		`SubRep=核心机房\Linux集群`,
+		"ImgNum=41",
+		"生产节点=#109#0%10.10.1.11%22%deploy%%-1%-1%%%%%0%0%0%%%-1%0%0%0%%1080%%0%0%1#MobaFont#0# #-1",
+		"",
+		"[Bookmarks_2]",
+		`SubRep=办公桌面\Windows集群`,
+		"ImgNum=41",
+		"研发桌面=#91#4%10.20.2.22%63333%Administrator%-1%0%0%0%-1%-1%0%-1#MobaFont#0# #-1",
+	}, "\r\n")
+	gbkBytes, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte(mobaUTF8))
+	if err != nil {
+		t.Fatalf("encode GB18030: %v", err)
+	}
+	mxtPath := filepath.Join(t.TempDir(), "MobaXterm Sessions.mxtsessions")
+	if err := os.WriteFile(mxtPath, gbkBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 直接打开统一导入弹窗并把文件路径粘贴进文本框 -> 自动识别为本地文件、收起文本框、GB18030 转码并展示多协议预览
+	m.openSSHImportModal("paste")
+	if !m.sshWS.importModal.Open || !m.sshWS.importModal.ShowPasteEditor {
+		t.Fatalf("expected unified import modal open with paste editor visible initially")
+	}
+	m.sshWS.importModal.PasteBuf.Set(`"` + mxtPath + `"`)
+	m.refreshSSHImportPreview()
+
+	im := &m.sshWS.importModal
+	if im.ErrMsg != "" || im.Preview == nil {
+		t.Fatalf("expected GBK MobaXterm parse success, err=%q prev=%v", im.ErrMsg, im.Preview)
+	}
+	if im.ShowPasteEditor {
+		t.Fatalf("expected paste editor auto-collapsed after loading file")
+	}
+	if im.FilePath != mxtPath || im.Preview.DetectedEncoding != "GB18030" {
+		t.Fatalf("unexpected file/encoding: path=%q enc=%q", im.FilePath, im.Preview.DetectedEncoding)
+	}
+	if im.ProtoCounts[sshcore.ProtocolSSH] != 1 || im.ProtoCounts[sshcore.ProtocolRDP] != 1 {
+		t.Fatalf("expected 1 SSH + 1 RDP, got %+v", im.ProtoCounts)
+	}
+
+	// 2. 全部取消勾选协议时拒绝提交且保留弹窗供修正
+	im.EnabledProtocols = map[sshcore.HostProtocol]bool{
+		sshcore.ProtocolSSH: false,
+		sshcore.ProtocolRDP: false,
+	}
+	m.rebuildEffectiveImportPreview()
+	m.commitImportModal()
+	if !im.Open || im.ErrMsg == "" {
+		t.Fatalf("expected empty protocol selection to block commit, open=%v err=%q", im.Open, im.ErrMsg)
+	}
+
+	// 3. 勾选「仅 SSH」提交 -> 仅导入 SSH 节点与对应分组，跳过纯 RDP 分组
+	im.ErrMsg = ""
+	im.EnabledProtocols = map[sshcore.HostProtocol]bool{
+		sshcore.ProtocolSSH: true,
+		sshcore.ProtocolRDP: false,
+	}
+	m.rebuildEffectiveImportPreview()
+	m.commitImportModal()
+	if im.ErrMsg != "" || im.Open {
+		t.Fatalf("commit SSH-only failed: err=%q open=%v", im.ErrMsg, im.Open)
+	}
+	if len(m.sshWS.hosts) != 1 || m.sshWS.hosts[0].Name != "生产节点" || m.sshWS.hosts[0].Protocol != sshcore.ProtocolSSH {
+		t.Fatalf("unexpected imported hosts: %+v", m.sshWS.hosts)
+	}
+	for _, f := range m.sshWS.folders {
+		if strings.Contains(f.Name, "办公桌面") || strings.Contains(f.Name, "Windows集群") {
+			t.Fatalf("unexpected RDP-only folder created: %+v", m.sshWS.folders)
+		}
+		if f.Expanded || m.sshWS.folderExpanded[f.ID] {
+			t.Fatalf("expected imported MobaXterm folder %q to default collapsed, folder.Expanded=%v map=%v", f.Name, f.Expanded, m.sshWS.folderExpanded[f.ID])
+		}
+	}
+}
+
+func TestSSHImportSingleQuoteInputDoesNotPanic(t *testing.T) {
+	for _, sample := range []string{"'", `"`, "  '  ", `  "  `} {
+		if got, ok := detectLocalFilePathInput(sample); ok || got != "" {
+			t.Fatalf("unexpected path detection for %q: got=%q ok=%v", sample, got, ok)
+		}
+	}
+	m := New()
+	m.sshWS = &sshWorkspaceState{}
+	m.openSSHImportModal("paste")
+	m.sshWS.importModal.PasteBuf.Set("'")
+	m.refreshSSHImportPreview()
+	m.sshWS.importModal.PasteBuf.Set(`"`)
+	m.refreshSSHImportPreview()
+}
+
+func TestSSHImportMonotonicParseSeqRejectsStaleResults(t *testing.T) {
+	m := New()
+	m.sshWS = &sshWorkspaceState{}
+
+	// 1. 打开并解析 A -> 关闭弹窗再重新打开并解析 B -> A 的迟到回调不得覆盖 B
+	m.openSSHImportModal("paste")
+	m.sshWS.importModal.PasteBuf.Set("ssh://root@192.0.2.1#old")
+	m.refreshSSHImportPreview()
+	oldSeq := m.sshWS.importModal.ParseSeq
+	oldPrev := *m.sshWS.importModal.Preview
+
+	if !m.closeSSHImportModal() {
+		t.Fatalf("expected closeSSHImportModal to succeed when idle")
+	}
+	m.openSSHImportModal("paste")
+	m.sshWS.importModal.PasteBuf.Set("ssh://root@192.0.2.2#new")
+	m.refreshSSHImportPreview()
+	newSeq := m.sshWS.importModal.ParseSeq
+	if newSeq <= oldSeq {
+		t.Fatalf("expected ParseSeq to stay strictly monotonic across reopen: old=%d new=%d", oldSeq, newSeq)
+	}
+
+	m.applySSHImportParsedResult(oldSeq, "file", "old.mxtsessions", oldPrev, nil, time.Millisecond)
+	if m.sshWS.importModal.Preview == nil || len(m.sshWS.importModal.Preview.Items) != 1 || m.sshWS.importModal.Preview.Items[0].Profile.Host != "192.0.2.2" {
+		t.Fatalf("stale parse result overwrote reopened preview: %+v", m.sshWS.importModal.Preview)
+	}
+
+	// 2. 在途解析期间清空文本框重新解析，空输入分支必须作废旧序号并清除 Parsing
+	prevBeforeEmpty := *m.sshWS.importModal.Preview
+	pendingSeq := m.sshWS.importModal.ParseSeq
+	m.sshWS.importModal.Parsing = true
+	m.sshWS.importModal.PasteBuf.Set("")
+	m.refreshSSHImportPreview()
+	if m.sshWS.importModal.Parsing {
+		t.Fatalf("expected empty reparse to clear Parsing state")
+	}
+	m.applySSHImportParsedResult(pendingSeq, "paste", "paste", prevBeforeEmpty, nil, time.Millisecond)
+	if m.sshWS.importModal.Preview != nil {
+		t.Fatalf("empty reparse allowed stale parse result to restore preview: %+v", m.sshWS.importModal.Preview)
+	}
+}
+
+func TestSSHImportWarningsNeverLogPlaintextPasswords(t *testing.T) {
+	if _, err := applog.Init(applog.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	defer applog.Close()
+
+	h := newStubSSHHost(false)
+	h.dataDir = t.TempDir()
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Shutdown(context.Background()) }()
+
+	m.openSSHImportModal("paste")
+	const secret = "ExamplePositionalSecret987"
+	m.sshWS.importModal.PasteBuf.Set("ssh://root@192.0.2.7\nserver 192.0.2.8 INVALID admin " + secret)
+	m.refreshSSHImportPreview()
+	if m.sshWS.importModal.Preview == nil || len(m.sshWS.importModal.Preview.Warnings) != 1 {
+		t.Fatalf("expected 1 parse warning for invalid shorthand row, got %+v", m.sshWS.importModal.Preview)
+	}
+	m.commitImportModal()
+	for _, entry := range applog.Recent(applog.EntryFilter{Component: "ssh.import"}) {
+		if strings.Contains(entry.FormatLine(nil), secret) {
+			t.Fatalf("plaintext positional password leaked into ssh.import log: %s", entry.FormatLine(nil))
+		}
+		for k, v := range entry.Attrs {
+			if strings.Contains(fmt.Sprint(v), secret) {
+				t.Fatalf("plaintext positional password leaked into ssh.import attr %q: %v", k, v)
+			}
+		}
+	}
+}
+
+func TestSSHImportPreviewVirtualizedRenderAndSelection(t *testing.T) {
+	m := New()
+	m.sshWS = &sshWorkspaceState{}
+	m.openSSHImportModal("paste")
+
+	prev := sshcore.ImportPreview{}
+	for i := 0; i < 884; i++ {
+		prev.Items = append(prev.Items, sshcore.ParsedHostItem{
+			Profile: sshcore.HostProfile{
+				Name: fmt.Sprintf("imported_host_%d", i),
+				Host: fmt.Sprintf("host%d.example.test", i),
+			},
+		})
+	}
+	m.sshWS.importModal.ShowPasteEditor = false
+	m.sshWS.importModal.Preview = &prev
+	m.rebuildEffectiveImportPreview()
+
+	tt := ui.NewTester(func() {
+		m.renderSSHImportModal(uikit.PaletteFor(true))
+	}, 1280, 820)
+	tt.Frame()
+	beg := time.Now()
+	for i := 0; i < 5; i++ {
+		tt.Frame()
+	}
+	avgFrame := time.Since(beg) / 5
+
+	rendered := 0
+	for _, s := range tt.Texts() {
+		if strings.HasPrefix(s, "imported_host_") {
+			rendered++
+		}
+	}
+	t.Logf("virtualized 884 rows: avgFrame=%s, mountedHostRows=%d", avgFrame, rendered)
+	if rendered == 0 || rendered > 40 {
+		t.Fatalf("expected virtualized ui.List to mount only visible rows (1..40), got %d", rendered)
+	}
+
+	// 普通预览行文本仍支持右键选中复制菜单
+	if err := tt.RightClick("imported_host_0"); err != nil {
+		t.Fatalf("RightClick on virtualized preview host failed: %v", err)
+	}
+	if len(tt.Menu()) == 0 {
+		t.Fatalf("expected text selection context menu on virtualized preview host text")
+	}
+
+	// 搜索过滤应命中目标并刷新虚拟列表
+	m.sshWS.importModal.FilterQuery = "imported_host_777"
+	uikit.BumpUI()
+	tt.Frame()
+	found777 := false
+	for _, s := range tt.Texts() {
+		if s == "imported_host_777" {
+			found777 = true
+			break
+		}
+	}
+	if !found777 {
+		t.Fatalf("expected filtered virtualized list to display imported_host_777")
+	}
+}
+
+func TestSSHImportAsyncCommitQuitProtectionAndShutdownWait(t *testing.T) {
+	h := newStubSSHHost(false)
+	h.dataDir = t.TempDir()
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 提交态下 BeforeQuit(false) 必须返回 WaitOnly 阻塞且拒绝 Esc 关闭弹窗
+	m.sshWS.importModal.Open = true
+	m.sshWS.importModal.Committing = true
+	if m.closeSSHImportModal() || !m.sshWS.importModal.Open {
+		t.Fatalf("expected closeSSHImportModal blocked while committing")
+	}
+	blk := m.BeforeQuit(false)
+	if blk == nil || !blk.WaitOnly || blk.ModuleID != host.ModuleSSH || blk.Reason == "" {
+		t.Fatalf("expected WaitOnly QuitBlocker during SSH import commit, got %+v", blk)
+	}
+	if blk.RetrySave == nil || blk.RetrySave() == nil {
+		t.Fatalf("expected RetrySave to keep blocking while import is still committing")
+	}
+
+	// 2. 模拟活跃后台导入任务：BeforeStorageRestore 与 Shutdown 必须等待其完成后才释放 store
+	m.sshWS.importCommitActive.Store(true)
+	m.sshWS.importCommitWG.Add(1)
+
+	restoreDone := make(chan error, 1)
+	go func() {
+		restoreDone <- m.BeforeStorageRestore(context.Background())
+	}()
+	select {
+	case err := <-restoreDone:
+		t.Fatalf("BeforeStorageRestore returned before in-flight import finished: err=%v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// 释放导入任务，BeforeStorageRestore 应立即完成并关闭 store
+	m.sshWS.importCommitActive.Store(false)
+	m.sshWS.importModal.Committing = false
+	m.sshWS.importCommitWG.Done()
+
+	select {
+	case err := <-restoreDone:
+		if err != nil {
+			t.Fatalf("BeforeStorageRestore failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("BeforeStorageRestore did not unblock after import finished")
+	}
+
+	if blkAfter := m.BeforeQuit(false); blkAfter != nil {
+		t.Fatalf("expected nil QuitBlocker after import finished, got %+v", blkAfter)
+	}
+
+	// 3. Shutdown 同样会等待在途导入结束后再返回
+	m.sshWS.importCommitActive.Store(true)
+	m.sshWS.importCommitWG.Add(1)
+	shutDone := make(chan error, 1)
+	go func() {
+		shutDone <- m.Shutdown(context.Background())
+	}()
+	select {
+	case err := <-shutDone:
+		t.Fatalf("Shutdown returned before in-flight import finished: err=%v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+	m.sshWS.importCommitActive.Store(false)
+	m.sshWS.importCommitWG.Done()
+	select {
+	case err := <-shutDone:
+		if err != nil {
+			t.Fatalf("Shutdown failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Shutdown did not unblock after import finished")
+	}
+}
+
+func TestSSHImportShutdownCancelsAndDrainsBeforeStoreClose(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		name := "owned_store"
+		if shared {
+			name = "shared_hub"
+		}
+		t.Run(name, func(t *testing.T) {
+			base := newStubSSHHost(false)
+			base.dataDir = t.TempDir()
+			var h host.HostContext = base
+			var hub *storage.Hub
+			if shared {
+				core, err := storage.OpenCoreDB(filepath.Join(t.TempDir(), "shared_core.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				hub = &storage.Hub{Core: core}
+				defer hub.Close()
+				h = &hubStubSSHHost{stubSSHHost: base, hub: hub}
+			}
+			m := New()
+			if err := m.Init(h); err != nil {
+				t.Fatal(err)
+			}
+			st := m.sshWS.store
+			if shared {
+				marker, err := st.SaveHost(sshcore.HostProfile{Name: "shared_store_marker", Host: "192.0.2.99"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var count int
+				if err := hub.Core.DB().QueryRow(`SELECT COUNT(*) FROM ssh_hosts WHERE id = ?`, marker.ID).Scan(&count); err != nil || count != 1 {
+					t.Fatalf("SSH store is not attached to shared Hub: count=%d err=%v", count, err)
+				}
+			}
+			taskCtx, cancelTask := context.WithCancel(context.Background())
+			m.sshWS.importCommitMu.Lock()
+			m.sshWS.importCommitCancel = cancelTask
+			m.sshWS.importCommitMu.Unlock()
+			m.sshWS.importCommitActive.Store(true)
+			m.sshWS.importCommitWG.Add(1)
+			canceled := make(chan struct{})
+			allowDrain := make(chan struct{})
+			workerDone := make(chan error, 1)
+			workerExited := make(chan struct{})
+			go func() {
+				defer close(workerExited)
+				<-taskCtx.Done()
+				close(canceled)
+				<-allowDrain
+				_, err := st.ListHostsMeta()
+				workerDone <- err
+				m.sshWS.importCommitActive.Store(false)
+				m.sshWS.importCommitWG.Done()
+			}()
+			var release sync.Once
+			defer func() {
+				cancelTask()
+				release.Do(func() { close(allowDrain) })
+				select {
+				case <-workerExited:
+				case <-time.After(2 * time.Second):
+					t.Error("import worker did not exit")
+				}
+			}()
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			shutdownDone := make(chan error, 1)
+			go func() { shutdownDone <- m.Shutdown(ctx) }()
+			select {
+			case <-canceled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("shutdown did not cancel active import")
+			}
+			select {
+			case err := <-shutdownDone:
+				t.Fatalf("shutdown returned before import rollback completed: %v", err)
+			case <-time.After(30 * time.Millisecond):
+			}
+			release.Do(func() { close(allowDrain) })
+			if err := <-workerDone; err != nil {
+				t.Fatalf("store closed before import cleanup: %v", err)
+			}
+			select {
+			case err := <-shutdownDone:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("expected shutdown cancellation: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("shutdown did not finish after import cleanup")
+			}
+			if shared {
+				if err := hub.Core.DB().Ping(); err != nil {
+					t.Fatalf("module closed shared database: %v", err)
+				}
+				if err := hub.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := st.ListHostsMeta(); err == nil {
+				t.Fatal("store remained open after owner cleanup")
+			}
+		})
+	}
+}
+
+func TestSSHImportCommitFailureStaysOpenWithReasonInDialogAndLog(t *testing.T) {
+	if _, err := applog.Init(applog.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	defer applog.Close()
+
+	h := newStubSSHHost(false)
+	h.dataDir = t.TempDir()
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Shutdown(context.Background()) }()
+
+	m.openSSHImportModal("paste")
+	m.sshWS.importModal.PasteBuf.Set(`[{"name":"bad_host","host":"\u0000"}]`)
+	m.refreshSSHImportPreview()
+	if m.sshWS.importModal.Preview == nil || len(m.sshWS.importModal.Preview.Items) != 1 {
+		t.Fatalf("expected 1 parsed item before commit, got %+v", m.sshWS.importModal.Preview)
+	}
+
+	m.commitImportModal()
+	reason := i18n.T("t_err_ssh_host_empty")
+	if !m.sshWS.importModal.Open {
+		t.Fatalf("expected import dialog to stay open when commit failures occur")
+	}
+	if !strings.Contains(m.sshWS.importModal.ErrMsg, reason) {
+		t.Fatalf("expected ErrMsg to retain commit failure reason %q, got %q", reason, m.sshWS.importModal.ErrMsg)
+	}
+	foundInLog := false
+	for _, entry := range applog.Recent(applog.EntryFilter{Component: "ssh.import"}) {
+		if strings.Contains(entry.FormatLine(nil), reason) {
+			foundInLog = true
+			break
+		}
+	}
+	if !foundInLog {
+		t.Fatalf("expected commit failure reason %q recorded in ssh.import log", reason)
+	}
+}
+
+func TestSSHImportPartialResultRequiresRepreviewBeforeResubmitting(t *testing.T) {
+	h := newStubSSHHost(false)
+	h.dataDir = t.TempDir()
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Shutdown(context.Background())
+	m.openSSHImportModal("paste")
+	im := &m.sshWS.importModal
+	im.PasteBuf.Set(`[{"name":"valid","host":"192.0.2.44"},{"name":"invalid","host":"\u0000"}]`)
+	m.refreshSSHImportPreview()
+	im.DuplicatePolicy = sshcore.DuplicateKeepBoth
+	m.commitImportModal()
+	if !im.Open || im.Result == nil || im.Result.HostsImported != 1 || len(im.Result.CommitWarnings) != 1 || im.StatusMsg == "" {
+		t.Fatalf("partial result missing from dialog: %+v", im.Result)
+	}
+	if len(im.Preview.Warnings) != 0 {
+		t.Fatal("commit warnings must not accumulate in source preview")
+	}
+	m.commitImportModal()
+	if im.Result != nil || im.Preview == nil || im.Preview.DuplicateCount != 1 {
+		t.Fatal("second action must refresh preview against saved hosts")
+	}
+	hosts, err := m.sshWS.store.ListHostsMeta()
+	if err != nil || len(hosts) != 1 {
+		t.Fatalf("repreview repeated successful writes: hosts=%d err=%v", len(hosts), err)
+	}
+}
+
+func TestSSHImportOnlyCleanSuccessClosesDialog(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		stayOpen    bool
+	}{
+		{"clean", "ssh://root@192.0.2.45", false},
+		{"parse_warning", "ssh://root@192.0.2.45\nserver 192.0.2.8 INVALID admin ExamplePositionalSecret987", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newStubSSHHost(false)
+			h.dataDir = t.TempDir()
+			m := New()
+			if err := m.Init(h); err != nil {
+				t.Fatal(err)
+			}
+			defer m.Shutdown(context.Background())
+			m.openSSHImportModal("paste")
+			m.sshWS.importModal.PasteBuf.Set(tc.input)
+			m.refreshSSHImportPreview()
+			m.commitImportModal()
+			im := &m.sshWS.importModal
+			if im.Open != tc.stayOpen || im.Result == nil || im.Result.HostsImported != 1 {
+				t.Fatalf("unexpected result state: open=%v result=%+v", im.Open, im.Result)
+			}
+			if tc.stayOpen && len(im.Result.Warnings) != 1 {
+				t.Fatal("parse warning not retained in result")
+			}
+		})
 	}
 }

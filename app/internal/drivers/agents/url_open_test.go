@@ -3,6 +3,7 @@ package registry
 import "testing"
 
 func TestValidateExternalURLAllowsAmpersandQueryParams(t *testing.T) {
+	t.Parallel()
 	// 回归 #23：合法的含 & 多查询参数 HTTPS/HTTP 链接必须允许打开
 	validURLs := []string{
 		"https://grafana.prod.internal:3000/d/gpu?orgId=1&from=now-6h&to=now#panel-2",

@@ -2,6 +2,8 @@ package ui
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"agent_deck/internal/core/config"
@@ -20,6 +23,7 @@ import (
 	"agent_deck/internal/drivers/agents"
 	"agent_deck/internal/drivers/sysnet"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/uistore"
 	mcpserver "agent_deck/internal/modules/mcp_server"
 )
 
@@ -28,20 +32,46 @@ const (
 	snippetsFileName       = "command_snippets.json"
 )
 
+type clientJSONCacheKey struct {
+	mode      string
+	addr      string
+	enabled   bool
+	dataDir   string
+	authToken string
+	demo      bool
+}
+
 // mcpServerUIState holds runtime state, draft loopback address, and memory indexing status for the local MCP server.
 type mcpServerUIState struct {
-	srv             *mcpserver.Server
-	running         bool
-	boundAddr       string
-	lastErr         string
-	listenAddrDraft string
-	addrInited      bool
-	indexing        bool
-	lastIndexCount  int
-	lastIndexAt     time.Time
+	srv               *mcpserver.Server
+	running           bool
+	boundAddr         string
+	lastErr           string
+	listenAddrDraft   string
+	authTokenDraft    string
+	addrInited        bool
+	indexing          bool
+	lastIndexCount    int
+	lastIndexAt       time.Time
 	lastIndexErr      string
 	snippetMode       string // stdio | http
 	restoreWasRunning bool
+	clientJSONMemo    uistore.Memo[clientJSONCacheKey, string]
+}
+
+var (
+	cachedExeOnce sync.Once
+	cachedExePath string
+)
+
+func resolveExecutablePathCached() string {
+	cachedExeOnce.Do(func() {
+		cachedExePath = "agent_deck.exe"
+		if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+			cachedExePath = filepath.Clean(exe)
+		}
+	})
+	return cachedExePath
 }
 
 type indexedSnippetPayload struct {
@@ -62,12 +92,14 @@ func (m *Module) ensureState() *mcpServerUIState {
 	if m.state == nil {
 		m.state = &mcpServerUIState{
 			listenAddrDraft: m.cfg().EffectiveMCPServerAddr(),
+			authTokenDraft:  strings.TrimSpace(m.cfg().MCPServerAuthToken),
 			addrInited:      true,
 			snippetMode:     "stdio",
 		}
 	}
 	if !m.state.addrInited {
 		m.state.listenAddrDraft = m.cfg().EffectiveMCPServerAddr()
+		m.state.authTokenDraft = strings.TrimSpace(m.cfg().MCPServerAuthToken)
 		m.state.addrInited = true
 	}
 	if m.state.snippetMode != "http" {
@@ -190,6 +222,17 @@ func (r *portSessionReader) Search(q model.SearchQuery) ([]model.SearchResult, e
 	return out, nil
 }
 
+func (r *portSessionReader) FindSession(key string) (model.SessionMeta, bool) {
+	sp := r.port()
+	if sp == nil {
+		return model.SessionMeta{}, false
+	}
+	if lp, ok := sp.(host.SessionLookupProvider); ok {
+		return lp.FindSession(key)
+	}
+	return model.SessionMeta{}, false
+}
+
 func (r *portSessionReader) LoadDetail(meta model.SessionMeta) (*model.SessionDetail, error) {
 	sp := r.port()
 	if sp == nil {
@@ -241,6 +284,7 @@ func (m *Module) buildLocalMCPServerWithHub(hub *storage.Hub) *mcpserver.Server 
 		DataDir:       dataDir,
 		Sessions:      m.resolveSessionReader(),
 		ServerVersion: updater.DisplayVersion(),
+		AuthToken:     strings.TrimSpace(m.cfg().MCPServerAuthToken),
 		NotifyDesktop: func(_ context.Context, in mcpserver.NotifyInput) error {
 			m.updateUI(func() {
 				if m.host == nil {
@@ -303,17 +347,21 @@ func (m *Module) startWithHub(hub *storage.Hub) error {
 		st.running = false
 		st.boundAddr = ""
 		st.lastErr = i18n.Tf("t_mcpsrv_err_non_loopback", i18n.Args{"addr": addr})
+		m.statusRev.Bump()
 		return err
 	}
 	if m.isDemo() {
 		st.running = true
 		st.boundAddr = normAddr
 		st.lastErr = ""
+		m.statusRev.Bump()
+		m.snippetRev.Bump()
 		return nil
 	}
 	if st.srv != nil && st.srv.Running() && strings.EqualFold(st.boundAddr, normAddr) {
 		st.running = true
 		st.lastErr = ""
+		m.statusRev.Bump()
 		return nil
 	}
 	_ = m.Stop()
@@ -324,12 +372,15 @@ func (m *Module) startWithHub(hub *storage.Hub) error {
 		st.running = false
 		st.boundAddr = ""
 		st.lastErr = err.Error()
+		m.statusRev.Bump()
 		return err
 	}
 	st.srv = srv
 	st.running = true
 	st.boundAddr = firstNonEmpty(srv.Addr(), normAddr)
 	st.lastErr = ""
+	m.statusRev.Bump()
+	m.snippetRev.Bump()
 	return nil
 }
 
@@ -358,6 +409,8 @@ func (m *Module) stopWithContext(ctx context.Context) error {
 	}
 	st.running = false
 	st.boundAddr = ""
+	m.statusRev.Bump()
+	m.snippetRev.Bump()
 	return err
 }
 
@@ -401,6 +454,8 @@ func (m *Module) SetEnabled(enabled bool) {
 		}
 		_ = m.Stop()
 		st.lastErr = ""
+		m.statusRev.Bump()
+		m.snippetRev.Bump()
 		if m.host != nil {
 			m.host.SaveConfigAsync()
 		}
@@ -421,6 +476,7 @@ func (m *Module) SetEnabled(enabled bool) {
 			})
 		}
 		st.lastErr = i18n.Tf("t_mcpsrv_err_non_loopback", i18n.Args{"addr": candidate})
+		m.statusRev.Bump()
 		m.toast(i18n.T("t_mcpsrv_toast_start_failed"), st.lastErr, "error")
 		return
 	}
@@ -437,9 +493,12 @@ func (m *Module) SetEnabled(enabled bool) {
 				c.MCPServerEnabled = false
 			})
 		}
+		m.statusRev.Bump()
 		m.toast(i18n.T("t_mcpsrv_toast_start_failed"), st.lastErr, "error")
 		return
 	}
+	m.statusRev.Bump()
+	m.snippetRev.Bump()
 	if m.host != nil {
 		m.host.SaveConfigAsync()
 	}
@@ -456,6 +515,7 @@ func (m *Module) ApplyListenAddr() {
 	normAddr, err := mcpserver.ValidateLoopbackAddr(candidate)
 	if err != nil {
 		st.lastErr = i18n.Tf("t_mcpsrv_err_non_loopback", i18n.Args{"addr": candidate})
+		m.statusRev.Bump()
 		m.toast(i18n.T("t_mcpsrv_toast_start_failed"), st.lastErr, "error")
 		return
 	}
@@ -466,6 +526,8 @@ func (m *Module) ApplyListenAddr() {
 	}
 	st.listenAddrDraft = normAddr
 	st.lastErr = ""
+	m.statusRev.Bump()
+	m.snippetRev.Bump()
 	if m.host != nil {
 		m.host.SaveConfigAsync()
 	}
@@ -479,6 +541,39 @@ func (m *Module) ApplyListenAddr() {
 		return
 	}
 	m.toast(i18n.T("t_mcpsrv_toast_addr_saved"), normAddr, "success")
+}
+
+// ApplyAuthToken saves the optional local Bearer token and updates the running server in place.
+func (m *Module) ApplyAuthToken(tok string) {
+	st := m.ensureState()
+	clean := strings.TrimSpace(tok)
+	st.authTokenDraft = clean
+	if m.host != nil {
+		m.host.UpdateConfig(func(c *appcfg.Config) {
+			c.MCPServerAuthToken = clean
+		})
+		m.host.SaveConfigAsync()
+	}
+	if st.srv != nil {
+		st.srv.SetAuthToken(clean)
+	}
+	m.statusRev.Bump()
+	m.snippetRev.Bump()
+	if clean != "" {
+		m.toast(i18n.T("t_mcpsrv_toast_token_saved"), i18n.T("t_mcpsrv_toast_token_enabled_desc"), "success")
+	} else {
+		m.toast(i18n.T("t_mcpsrv_toast_token_cleared"), "", "info")
+	}
+}
+
+// GenerateAuthToken creates a cryptographically random 24-byte local Bearer token and activates it.
+func (m *Module) GenerateAuthToken() {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return
+	}
+	tok := "adk_mcp_" + hex.EncodeToString(buf)
+	m.ApplyAuthToken(tok)
 }
 
 // IndexRulesAndSkillsToSearchAsync indexes global Rules, Skills, and personal command snippets
@@ -511,6 +606,7 @@ func (m *Module) IndexRulesAndSkillsToSearchAsync() {
 		st.lastIndexCount = total
 		st.lastIndexAt = time.Now()
 		st.lastIndexErr = ""
+		m.indexRev.Bump()
 		m.toast(
 			i18n.T("t_mcpsrv_toast_index_done"),
 			i18n.Tf("t_mcpsrv_toast_index_done_desc", i18n.Args{
@@ -532,6 +628,7 @@ func (m *Module) IndexRulesAndSkillsToSearchAsync() {
 	searchEng := h.Search
 	st.indexing = true
 	st.lastIndexErr = ""
+	m.indexRev.Bump()
 
 	go func() {
 		snippetsSnap := loadPersistedSnippets(cfgPath, dataDir)
@@ -609,12 +706,14 @@ func (m *Module) IndexRulesAndSkillsToSearchAsync() {
 			cur.indexing = false
 			if err != nil {
 				cur.lastIndexErr = err.Error()
+				m.indexRev.Bump()
 				m.toast(i18n.T("t_mcpsrv_toast_index_failed"), err.Error(), "error")
 				return
 			}
 			cur.lastIndexCount = len(docs)
 			cur.lastIndexAt = time.Now()
 			cur.lastIndexErr = ""
+			m.indexRev.Bump()
 			m.toast(
 				i18n.T("t_mcpsrv_toast_index_done"),
 				i18n.Tf("t_mcpsrv_toast_index_done_desc", i18n.Args{
@@ -732,38 +831,60 @@ func parseOpenFileSpec(raw string) (path string, line int, col int) {
 
 // BuildClientJSON generates the copyable MCP client configuration snippet for "stdio" or "http" mode.
 func (m *Module) BuildClientJSON(mode string) string {
-	if mode == "http" {
-		addr := m.cfg().EffectiveMCPServerAddr()
-		if m.state != nil && strings.TrimSpace(m.state.boundAddr) != "" {
-			addr = m.state.boundAddr
+	st := m.ensureState()
+	cfg := m.cfg()
+	addr := cfg.EffectiveMCPServerAddr()
+	if strings.TrimSpace(st.boundAddr) != "" {
+		addr = st.boundAddr
+	}
+	dataDir := ""
+	if m.host != nil {
+		dataDir = strings.TrimSpace(m.host.DataDir())
+	}
+	tok := strings.TrimSpace(cfg.MCPServerAuthToken)
+	demo := m.isDemo()
+	key := clientJSONCacheKey{
+		mode:      mode,
+		addr:      addr,
+		enabled:   cfg.MCPServerEnabled,
+		dataDir:   dataDir,
+		authToken: tok,
+		demo:      demo,
+	}
+	return st.clientJSONMemo.Get(key, func() string {
+		if mode == "http" {
+			entry := map[string]any{
+				"url": "http://" + addr + "/mcp",
+			}
+			if tok != "" {
+				entry["headers"] = map[string]string{
+					"Authorization": "Bearer " + tok,
+				}
+			}
+			doc := map[string]any{
+				"mcpServers": map[string]any{
+					"agent_deck": entry,
+				},
+			}
+			raw, _ := json.MarshalIndent(doc, "", "  ")
+			return string(raw)
+		}
+
+		exePath := "agent_deck.exe"
+		if !demo {
+			exePath = resolveExecutablePathCached()
 		}
 		doc := map[string]any{
 			"mcpServers": map[string]any{
 				"agent_deck": map[string]any{
-					"url": "http://" + addr + "/mcp",
+					"command": exePath,
+					"args":    []string{"mcp-serve"},
 				},
 			},
 		}
 		raw, _ := json.MarshalIndent(doc, "", "  ")
 		return string(raw)
-	}
-
-	exePath := "agent_deck.exe"
-	if !m.isDemo() {
-		if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
-			exePath = filepath.Clean(exe)
-		}
-	}
-	doc := map[string]any{
-		"mcpServers": map[string]any{
-			"agent_deck": map[string]any{
-				"command": exePath,
-				"args":    []string{"mcp-serve"},
-			},
-		},
-	}
-	raw, _ := json.MarshalIndent(doc, "", "  ")
-	return string(raw)
+	})
 }
 
 func mcpServerToolDescKey(toolName string) string {

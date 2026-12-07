@@ -1,0 +1,16 @@
+Third-Party Hardware ID Database Notices
+========================================
+
+1. pci.ids (pci.ids.gz)
+   Source: The PCI ID Repository (https://pci-ids.ucw.cz/ / https://github.com/pciutils/pciids)
+   License: Dual-licensed under BSD-3-Clause OR GPL-2.0-or-later.
+   AgentDeck redistributes and uses this dataset under the 3-Clause BSD License.
+
+2. usb.ids (usb.ids.gz)
+   Source: The USB ID Repository (http://www.linux-usb.org/usb-ids.html / https://github.com/vcrhonek/hwdata)
+   License: Dual-licensed under XFree86-1.0 OR GPL-2.0-or-later.
+   AgentDeck redistributes and uses this dataset under the XFree86-1.0 License.
+
+3. pnp.ids (pnp.ids.gz)
+   Source: UEFI Forum PNP ID Registry export (https://uefi.org/uefi-pnp-export / https://github.com/vcrhonek/hwdata)
+   Publicly distributed PNP/ACPI 3-letter vendor ID registry.

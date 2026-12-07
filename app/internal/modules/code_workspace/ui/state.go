@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -56,6 +57,18 @@ type codeEditorTab struct {
 	AutoReloadedAt      time.Time
 	PendingJumpLine     int
 	PendingJumpCol      int
+
+	cachedDirtyValid bool
+	cachedDirty      bool
+	cachedEditBuf    *editor.Buffer
+	cachedEditVer    uint64
+	cachedOrigBuf    *editor.Buffer
+	cachedOrigVer    uint64
+
+	cachedMarkdownValid bool
+	cachedMarkdownBuf   *editor.Buffer
+	cachedMarkdownVer   uint64
+	cachedMarkdownText  string
 }
 
 func (t *codeEditorTab) isMarkdown() bool {
@@ -66,6 +79,31 @@ func (t *codeEditorTab) isMarkdown() bool {
 	return ext == ".md" || ext == ".markdown" || ext == ".mdx"
 }
 
+func (t *codeEditorTab) invalidateCachedText() {
+	if t == nil {
+		return
+	}
+	t.cachedDirtyValid = false
+	t.cachedMarkdownValid = false
+	t.cachedMarkdownText = ""
+}
+
+func (t *codeEditorTab) markdownText() string {
+	if t == nil || t.EditBuf == nil {
+		return ""
+	}
+	ver := t.EditBuf.Version()
+	if t.cachedMarkdownValid && t.cachedMarkdownBuf == t.EditBuf && t.cachedMarkdownVer == ver {
+		return t.cachedMarkdownText
+	}
+	txt := t.EditBuf.String()
+	t.cachedMarkdownValid = true
+	t.cachedMarkdownBuf = t.EditBuf
+	t.cachedMarkdownVer = ver
+	t.cachedMarkdownText = txt
+	return txt
+}
+
 func (t *codeEditorTab) modified() bool {
 	if t == nil || t.EditBuf == nil {
 		return false
@@ -73,10 +111,37 @@ func (t *codeEditorTab) modified() bool {
 	if t.EditBuf.Modified() {
 		return true
 	}
-	if t.OrigBuf != nil && t.EditBuf.String() != t.OrigBuf.String() {
-		return true
+	editVer := t.EditBuf.Version()
+	var origVer uint64
+	if t.OrigBuf != nil {
+		origVer = t.OrigBuf.Version()
 	}
-	return false
+	if t.cachedDirtyValid &&
+		t.cachedEditBuf == t.EditBuf &&
+		t.cachedOrigBuf == t.OrigBuf &&
+		t.cachedEditVer == editVer &&
+		t.cachedOrigVer == origVer {
+		return t.cachedDirty
+	}
+	dirty := false
+	if t.OrigBuf != nil {
+		if el, okE := any(t.EditBuf).(interface{ Len() int }); okE {
+			if ol, okO := any(t.OrigBuf).(interface{ Len() int }); okO && el.Len() != ol.Len() {
+				dirty = true
+			} else {
+				dirty = t.EditBuf.String() != t.OrigBuf.String()
+			}
+		} else {
+			dirty = t.EditBuf.String() != t.OrigBuf.String()
+		}
+	}
+	t.cachedDirtyValid = true
+	t.cachedDirty = dirty
+	t.cachedEditBuf = t.EditBuf
+	t.cachedEditVer = editVer
+	t.cachedOrigBuf = t.OrigBuf
+	t.cachedOrigVer = origVer
+	return dirty
 }
 
 // quickOpenModalState holds Ctrl+P Quick Open modal state.
@@ -85,7 +150,7 @@ type quickOpenModalState struct {
 	Query       string
 	LastQuery   string
 	SelectedIdx int
-	Input       ui.Handle
+	Input       *ui.TextInputElement
 	Hits        []codews.FileSearchHit
 	Searching   bool
 }
@@ -97,6 +162,29 @@ type dockTopStack struct {
 	ActiveID string
 }
 
+// dockBottomZone represents one VS Code-style bottom terminal group (区),
+// holding either a single terminal or multiple side-by-side split terminals.
+type dockBottomZone struct {
+	ID           string
+	ActivePaneID string
+	PaneIDs      []string
+}
+
+// dockWorkspaceRuntime stashes a workspace's live Dock layout so switching workspaces
+// isolates terminals per workspace while keeping background terminal processes alive.
+type dockWorkspaceRuntime struct {
+	TopStacks             []*dockTopStack
+	FocusedStackID        string
+	TopActiveByFolder     map[string]string
+	BottomZones           []*dockBottomZone
+	ActiveBottomZoneID    string
+	BottomActiveZoneByDir map[string]string
+	ActiveSideByFolder    map[string]string
+	FocusedBottomID       string
+	BottomVisible         map[string]bool
+	ActiveTermID          string
+}
+
 // termCardTabGroup represents horizontal sub-tabs hosted inside a single stacked terminal card.
 type termCardTabGroup struct {
 	HostID   string
@@ -104,89 +192,171 @@ type termCardTabGroup struct {
 	ActiveID string
 }
 
+type sortedFoldersCache struct {
+	valid       bool
+	fingerprint uint64
+	sortMode    codews.FolderSortMode
+	filter      string
+	result      []codews.WorkspaceFolder
+}
+
+const codeWorkspaceDragSaveDebounce = 350 * time.Millisecond
+
 // codeWorkspaceUIState holds all runtime state for the Code Workspace module.
 type codeWorkspaceUIState struct {
-	StatePath            string
-	Data                 codews.CodeWorkspaceState
-	TreeFilter           string
-	DirCache             map[string][]codews.DirEntry
-	DirErrors            map[string]string
-	DirLoading           map[string]bool
-	DirDisplayLimit      map[string]int
-	DirCacheGen          uint64
-	QuickCmdCache        map[string][]codews.ProjectQuickCommand
-	QuickCmdLoading      map[string]bool
-	Tabs                 []*codeEditorTab
-	ActiveTabPath        string
-	ActiveTermID         string
-	ActiveWSLTermID      string
-	ActiveWinTermID      string
-	StageTarget          string // "code" | "term:<sessionID>"
-	StagePeekTermID      string
-	MatrixCodeDrawerOpen bool
-	StripFocusKey        string // "code" | "<sessionID>"
-	StripScrollIntoKey   string
-	CanvasViewportW      float32
-	CanvasViewportH      float32
-	CanvasLastMouseX     float32
-	CanvasLastMouseY     float32
-	CanvasHasLastMouse   bool
-	CanvasFocusedWinID   string
-	CanvasFocusedStack   string
-	CanvasMidDragActive  bool
-	CanvasMidLastX       float32
-	CanvasMidLastY       float32
-	CanvasPanHandle      ui.Handle
-	CanvasInputFocused   bool
-	CanvasDirty          bool
-	CanvasSaveDue        time.Time
-	DockCascadeW         float32
-	DockCascadeH         float32
-	DockPlacement        map[string]string
-	DockTopStacks        []*dockTopStack
-	DockFocusedStackID   string
-	DockStackSeq         int
-	DockBottomVisible    map[string]bool
-	DockFocusedBottomID  string
-	DockDemoSeeded       bool
-	CardTabGroups        map[string]*termCardTabGroup
-	QuickOpen            quickOpenModalState
-	ManagedWorkspaces    []codews.WorkspaceSummary
-	ImportModal          workspaceImportModalState
-	CreateModal          workspaceCreateModalState
-	RenameModal          workspaceRenameModalState
-	WSFileQueue          *codeWSSaveQueue
-	ActiveFileCorrupt    bool
-	ActiveFileLoadErr    string
-	ActiveCorruptPath    string
-	WorkspaceFileDirty   bool
-	WorkspaceSwitching   bool
-	WorkspaceSwitchGen   uint64
-	WorkspaceRevision    uint64
-	WorkspaceEpoch       uint64
-	Operation            *workspaceOperation
-	DemoVirtualFile      map[string]string
+	StatePath                    string
+	Data                         codews.CodeWorkspaceState
+	TreeFilter                   string
+	TermFilter                   string
+	ExpandedFolderTerms          map[string]bool
+	ExpandedDirTerms             map[string]bool
+	StackOverflowExpanded        map[string]bool
+	RenamingTermID               string
+	RenameTermLocation           string
+	RenameTermDraft              string
+	RenameTermInput              *ui.TextInputElement
+	RenameTermFocusPending       bool
+	DirCache                     map[string][]codews.DirEntry
+	DirMetaCache                 map[string]codews.DirMeta
+	DirMetaFailed                map[string]bool
+	DirMetaLoading               map[string]bool
+	DirErrors                    map[string]string
+	DirLoading                   map[string]bool
+	DirDisplayLimit              map[string]int
+	DirCacheGen                  uint64
+	TreeRevision                 uint64
+	TreeScroll                   *ui.ScrollState
+	TreeStickyCache              []sidebarStickyItem
+	treeRowsCache                sidebarTreeRowsCache
+	recentSortAnchorOrder        []string
+	recentSortAnchorFP           uint64
+	QuickCmdCache                map[string][]codews.ProjectQuickCommand
+	QuickCmdLoading              map[string]bool
+	Tabs                         []*codeEditorTab
+	ActiveTabPath                string
+	ActiveTermID                 string
+	ActiveWSLTermID              string
+	ActiveWinTermID              string
+	StageTarget                  string // "code" | "term:<sessionID>"
+	StagePeekTermID              string
+	MatrixCodeDrawerOpen         bool
+	StripFocusKey                string // "code" | "<sessionID>"
+	StripScrollIntoKey           string
+	CanvasViewportW              float32
+	CanvasViewportH              float32
+	CanvasLastMouseX             float32
+	CanvasLastMouseY             float32
+	CanvasHasLastMouse           bool
+	CanvasFocusedWinID           string
+	CanvasFocusedStack           string
+	CanvasMidDragActive          bool
+	CanvasMidLastX               float32
+	CanvasMidLastY               float32
+	CanvasPanHandle              ui.Element
+	CanvasInputFocused           bool
+	CanvasPoseRev                *ui.Signal[uint64]
+	CanvasDirty                  bool
+	CanvasSaveDue                time.Time
+	DockCascadeW                 float32
+	DockCascadeH                 float32
+	DockPlacement                map[string]string
+	DockTopStacks                []*dockTopStack
+	DockFocusedStackID           string
+	DockTopActiveByFolder        map[string]string
+	DockStackSeq                 int
+	DockBottomVisible            map[string]bool
+	DockFocusedBottomID          string
+	DockBottomZones              []*dockBottomZone
+	DockActiveBottomZoneID       string
+	DockBottomActiveZoneByFolder map[string]string
+	DockActiveSideByFolder       map[string]string
+	DockBottomZoneSeq            int
+	DockWorkspaceStates          map[string]*dockWorkspaceRuntime
+	DockActiveWSKey              string
+	DockDemoSeeded               bool
+	CardTabGroups                map[string]*termCardTabGroup
+	QuickOpen                    quickOpenModalState
+	ManagedWorkspaces            []codews.WorkspaceSummary
+	ImportModal                  workspaceImportModalState
+	CreateModal                  workspaceCreateModalState
+	RenameModal                  workspaceRenameModalState
+	WSFileQueue                  *codeWSSaveQueue
+	ActiveFileCorrupt            bool
+	ActiveFileLoadErr            string
+	ActiveCorruptPath            string
+	WorkspaceFileDirty           bool
+	WorkspaceSwitching           bool
+	WorkspaceSwitchGen           uint64
+	WorkspaceRevision            uint64
+	WorkspaceEpoch               uint64
+	Operation                    *workspaceOperation
+	DemoVirtualFile              map[string]string
 
-	wsSaveQueue *uistore.SerialSaveQueue[codeWorkspaceSaveSnap]
-	wsSaveFn    func(string, codews.CodeWorkspaceState) error
+	TopBarW                 float32
+	TopBarWinW              float32
+	folderIdx               *workspaceFolderIndex
+	wsSaveQueue             *uistore.SerialSaveQueue[codeWorkspaceSaveSnap]
+	wsSaveFn                func(string, codews.CodeWorkspaceState) error
+	sortedFoldersCache      sortedFoldersCache
+	PendingStartupOpenFiles []string
+
+	inRenderFrame    bool
+	frameRenderSeq   uint64
+	dockSyncedFrame  uint64
+	sessionByID      map[string]*embeddedTermSession
+	sessionByIDFrame uint64
+	sessionByIDLen   int
+	sessionByIDFirst *embeddedTermSession
+	sessionByIDLast  *embeddedTermSession
+	scopeCacheValid  bool
+	scopeCacheKey    activeDockScopeCacheKey
+	scopeCacheVal    dockScopeTarget
+}
+
+type dirMetaBatchItem struct {
+	key  string
+	gen  uint64
+	meta codews.DirMeta
+	err  error
+}
+
+type activeDockScopeCacheKey struct {
+	uiRev          uint64
+	treeRev        uint64
+	dirGen         uint64
+	folderID       string
+	subDir         string
+	scoped         bool
+	sessCount      int
+	activeTermID   string
+	containerLen   int
+	dirMetaLen     int
+	dirMetaFailLen int
+	scopedDirsLen  int
+	folderCount    int
 }
 
 func (m *Module) initCodeWorkspaceState() {
 	m.codeWS = codeWorkspaceUIState{
-		Data:              codews.DefaultState(),
-		DirCache:          map[string][]codews.DirEntry{},
-		DirErrors:         map[string]string{},
-		DirLoading:        map[string]bool{},
-		DirDisplayLimit:   map[string]int{},
-		QuickCmdCache:     map[string][]codews.ProjectQuickCommand{},
-		QuickCmdLoading:   map[string]bool{},
-		DockPlacement:     map[string]string{},
-		DockBottomVisible: map[string]bool{},
-		CardTabGroups:     map[string]*termCardTabGroup{},
-		WSFileQueue:       newCodeWSSaveQueue(),
-		StageTarget:       "code",
-		StripFocusKey:     "code",
-		DemoVirtualFile:   map[string]string{},
+		Data:                codews.DefaultState(),
+		DirCache:            map[string][]codews.DirEntry{},
+		DirMetaCache:        map[string]codews.DirMeta{},
+		DirMetaFailed:       map[string]bool{},
+		DirMetaLoading:      map[string]bool{},
+		DirErrors:           map[string]string{},
+		DirLoading:          map[string]bool{},
+		DirDisplayLimit:     map[string]int{},
+		ExpandedDirTerms:    map[string]bool{},
+		QuickCmdCache:       map[string][]codews.ProjectQuickCommand{},
+		QuickCmdLoading:     map[string]bool{},
+		DockPlacement:       map[string]string{},
+		DockBottomVisible:   map[string]bool{},
+		DockWorkspaceStates: map[string]*dockWorkspaceRuntime{},
+		CardTabGroups:       map[string]*termCardTabGroup{},
+		WSFileQueue:         newCodeWSSaveQueue(),
+		StageTarget:         "code",
+		StripFocusKey:       "code",
+		DemoVirtualFile:     map[string]string{},
 	}
 }
 
@@ -236,6 +406,8 @@ func (m *Module) loadCodeWorkspaceData() {
 		m.codeWS.Data = st
 	}
 	m.codeWS.Data.Normalize()
+	m.codeWS.Data.Dock.BottomTileAll = false
+	m.codeWS.DockActiveWSKey = m.activeWorkspaceScopeKey()
 	if curWS := strings.TrimSpace(m.codeWS.Data.ActiveWorkspaceFile); curWS != "" && codews.IsAgentDeckWorkspaceFile(curWS) {
 		doc, folders, lerr := codews.LoadWorkspaceFile(curWS)
 		if lerr == nil {
@@ -279,16 +451,50 @@ func (m *Module) loadCodeWorkspaceData() {
 		m.codeWS.Data.ActiveFolderID = m.codeWS.Data.Folders[0].ID
 	}
 	m.restoreSourceDrafts(m.codeWS.Data.SourceDrafts)
-	validOpen := make([]string, 0, len(m.codeWS.Data.OpenFiles))
+	startupOpen := make([]string, 0, min(len(m.codeWS.Data.OpenFiles), 12))
+	seenStartup := make(map[string]bool, len(m.codeWS.Data.OpenFiles))
 	for _, p := range m.codeWS.Data.OpenFiles {
-		if info, serr := os.Stat(p); serr == nil && !info.IsDir() {
-			if len(validOpen) < 12 {
-				validOpen = append(validOpen, p)
-				m.openWorkspaceFileInternal(p, false)
-			}
+		clean := filepath.Clean(strings.TrimSpace(p))
+		if clean == "" || clean == "." {
+			continue
+		}
+		key := strings.ToLower(clean)
+		if seenStartup[key] {
+			continue
+		}
+		seenStartup[key] = true
+		startupOpen = append(startupOpen, clean)
+		if len(startupOpen) >= 12 {
+			break
 		}
 	}
-	m.codeWS.Data.OpenFiles = validOpen
+	if m.shouldRunWorkspaceIOAsync() {
+		m.codeWS.Data.OpenFiles = startupOpen
+		for _, p := range startupOpen {
+			m.openWorkspaceFileInternalOpts(p, false, true)
+		}
+	} else if !m.disableDesktop() {
+		// Defer startup open-file probing off the Init UI thread so cold WSL/UNC paths never stall window creation.
+		m.codeWS.Data.OpenFiles = startupOpen
+		pending := make([]string, 0, len(startupOpen))
+		for _, p := range startupOpen {
+			if m.findWorkspaceCodeTab(p) == nil {
+				pending = append(pending, p)
+			}
+		}
+		m.codeWS.PendingStartupOpenFiles = pending
+	} else {
+		for _, p := range startupOpen {
+			m.openWorkspaceFileInternalOpts(p, false, true)
+		}
+		validOpen := make([]string, 0, len(m.codeWS.Tabs))
+		for _, t := range m.codeWS.Tabs {
+			if t != nil && len(validOpen) < 12 {
+				validOpen = append(validOpen, t.Path)
+			}
+		}
+		m.codeWS.Data.OpenFiles = validOpen
+	}
 	if m.codeWS.Data.ActiveFilePath != "" {
 		for _, t := range m.codeWS.Tabs {
 			if equalPath(t.Path, m.codeWS.Data.ActiveFilePath) {
@@ -301,6 +507,34 @@ func (m *Module) loadCodeWorkspaceData() {
 		m.codeWS.ActiveTabPath = m.codeWS.Tabs[0].Path
 	}
 	m.syncWorkspaceFoldersToTerminalProjects()
+	m.restoreSavedWorkspaceTerminals()
+	m.syncTickNeedFlags()
+}
+
+func (m *Module) flushPendingStartupOpenFiles() {
+	if len(m.codeWS.PendingStartupOpenFiles) == 0 {
+		return
+	}
+	if !m.shouldRunWorkspaceIOAsync() && !m.disableDesktop() {
+		return
+	}
+	pending := m.codeWS.PendingStartupOpenFiles
+	m.codeWS.PendingStartupOpenFiles = nil
+	for _, p := range pending {
+		m.openWorkspaceFileInternalOpts(p, false, true)
+	}
+	if m.codeWS.Data.ActiveFilePath != "" {
+		for _, t := range m.codeWS.Tabs {
+			if equalPath(t.Path, m.codeWS.Data.ActiveFilePath) {
+				m.codeWS.ActiveTabPath = t.Path
+				break
+			}
+		}
+	}
+	if m.codeWS.ActiveTabPath == "" && len(m.codeWS.Tabs) > 0 {
+		m.codeWS.ActiveTabPath = m.codeWS.Tabs[0].Path
+	}
+	m.syncTickNeedFlags()
 }
 
 func (m *Module) seedDemoCodeWorkspace() {
@@ -338,6 +572,8 @@ func (m *Module) seedDemoCodeWorkspace() {
 		TerminalTarget:         "wsl:Ubuntu-24.04",
 	}
 	m.codeWS.Data.Normalize()
+	m.codeWS.Data.Dock.BottomTileAll = false
+	m.codeWS.DockActiveWSKey = m.activeWorkspaceScopeKey()
 	m.codeWS.ManagedWorkspaces = []codews.WorkspaceSummary{
 		{Path: `D:\code\agent_deck.deck_ws.json`, Name: "AgentDeck", FolderCount: 3, Managed: true, Exists: true},
 		{Path: `D:\code\ai_labs.deck_ws.json`, Name: "AI Labs", FolderCount: 8, Managed: true, Exists: true},
@@ -447,12 +683,28 @@ func (m *Module) ensureStateSaveQueue() *uistore.SerialSaveQueue[codeWorkspaceSa
 }
 
 func (m *Module) snapshotCodeWorkspaceForSave() codews.CodeWorkspaceState {
-	openFiles := make([]string, 0, len(m.codeWS.Tabs))
+	openFiles := make([]string, 0, len(m.codeWS.Tabs)+len(m.codeWS.PendingStartupOpenFiles))
 	for _, t := range m.codeWS.Tabs {
 		openFiles = append(openFiles, t.Path)
 	}
+	for _, p := range m.codeWS.PendingStartupOpenFiles {
+		dup := false
+		for _, existing := range openFiles {
+			if equalPath(existing, p) {
+				dup = true
+				break
+			}
+		}
+		if !dup && len(openFiles) < 12 {
+			openFiles = append(openFiles, p)
+		}
+	}
 	m.codeWS.Data.OpenFiles = openFiles
-	m.codeWS.Data.ActiveFilePath = m.codeWS.ActiveTabPath
+	if m.codeWS.ActiveTabPath != "" {
+		m.codeWS.Data.ActiveFilePath = m.codeWS.ActiveTabPath
+	} else if len(m.codeWS.PendingStartupOpenFiles) == 0 {
+		m.codeWS.Data.ActiveFilePath = ""
+	}
 
 	snap := m.codeWS.Data
 	snap.Folders = append([]codews.WorkspaceFolder(nil), m.codeWS.Data.Folders...)
@@ -463,6 +715,24 @@ func (m *Module) snapshotCodeWorkspaceForSave() codews.CodeWorkspaceState {
 		if v {
 			snap.ExpandedDirs[k] = true
 		}
+	}
+	if len(m.codeWS.Data.ContainerFolders) > 0 {
+		snap.ContainerFolders = make(map[string]bool, len(m.codeWS.Data.ContainerFolders))
+		for k, v := range m.codeWS.Data.ContainerFolders {
+			snap.ContainerFolders[k] = v
+		}
+	} else {
+		snap.ContainerFolders = nil
+	}
+	if len(m.codeWS.Data.ScopedSubDirs) > 0 {
+		snap.ScopedSubDirs = make(map[string]bool, len(m.codeWS.Data.ScopedSubDirs))
+		for k, v := range m.codeWS.Data.ScopedSubDirs {
+			if v {
+				snap.ScopedSubDirs[k] = true
+			}
+		}
+	} else {
+		snap.ScopedSubDirs = nil
 	}
 	snap.StripWidths = make(map[string]string, len(m.codeWS.Data.StripWidths))
 	for k, v := range m.codeWS.Data.StripWidths {
@@ -486,11 +756,100 @@ func (m *Module) snapshotCodeWorkspaceForSave() codews.CodeWorkspaceState {
 	} else {
 		snap.ScenePresets = nil
 	}
+	if len(m.codeWS.Data.FolderTemplates) > 0 {
+		tpls := make([]codews.FolderTermTemplate, len(m.codeWS.Data.FolderTemplates))
+		for i, tpl := range m.codeWS.Data.FolderTemplates {
+			cp := tpl
+			cp.Items = append([]codews.FolderTermTemplateItem(nil), tpl.Items...)
+			tpls[i] = cp
+		}
+		snap.FolderTemplates = tpls
+	} else {
+		snap.FolderTemplates = nil
+	}
+	snap.SavedTerminals = m.captureSavedWorkspaceTerminals()
 	snap.SourceDrafts = m.snapshotSourceDrafts()
 	return snap
 }
 
+func (m *Module) cancelDebouncedCodeWorkspaceSave() {
+	m.wsSaveMu.Lock()
+	m.wsSaveDebounceGen++
+	if m.wsSaveDebounceTimer != nil {
+		m.wsSaveDebounceTimer.Stop()
+		m.wsSaveDebounceTimer = nil
+	}
+	m.wsSaveDueNano.Store(0)
+	m.wsSaveMu.Unlock()
+}
+
+func (m *Module) scheduleCodeWorkspaceSaveDebounced(delay time.Duration) {
+	if !m.writable() || m.isDemo() {
+		return
+	}
+	if delay <= 0 {
+		m.saveCodeWorkspaceAsync()
+		return
+	}
+	due := time.Now().Add(delay)
+	m.wsSaveMu.Lock()
+	m.wsSaveDebounceGen++
+	gen := m.wsSaveDebounceGen
+	if m.wsSaveDebounceTimer != nil {
+		m.wsSaveDebounceTimer.Stop()
+		m.wsSaveDebounceTimer = nil
+	}
+	m.wsSaveDueNano.Store(due.UnixNano())
+	if m.shouldRunWorkspaceIOAsync() {
+		m.wsSaveDebounceTimer = time.AfterFunc(delay, func() {
+			m.updateUI(func() {
+				m.fireDebouncedCodeWorkspaceSave(gen)
+			})
+		})
+	}
+	m.wsSaveMu.Unlock()
+}
+
+func (m *Module) fireDebouncedCodeWorkspaceSave(gen uint64) {
+	m.wsSaveMu.Lock()
+	if m.wsSaveDebounceGen != gen || m.wsSaveDueNano.Load() == 0 {
+		m.wsSaveMu.Unlock()
+		return
+	}
+	m.wsSaveDebounceTimer = nil
+	m.wsSaveDueNano.Store(0)
+	m.wsSaveMu.Unlock()
+	m.saveCodeWorkspaceAsync()
+}
+
+func (m *Module) flushDebouncedCodeWorkspaceSave(now time.Time) {
+	due := m.wsSaveDueNano.Load()
+	if due == 0 || now.UnixNano() < due {
+		return
+	}
+	m.wsSaveMu.Lock()
+	due = m.wsSaveDueNano.Load()
+	if due == 0 || now.UnixNano() < due {
+		m.wsSaveMu.Unlock()
+		return
+	}
+	m.wsSaveDebounceGen++
+	if m.wsSaveDebounceTimer != nil {
+		m.wsSaveDebounceTimer.Stop()
+		m.wsSaveDebounceTimer = nil
+	}
+	m.wsSaveDueNano.Store(0)
+	m.wsSaveMu.Unlock()
+	m.saveCodeWorkspaceAsync()
+}
+
 func (m *Module) saveCodeWorkspaceAsync() {
+	m.cancelDebouncedCodeWorkspaceSave()
+	if m.codeWS.CanvasDirty {
+		m.codeWS.CanvasDirty = false
+		m.codeWS.CanvasSaveDue = time.Time{}
+		m.canvasSaveDueNano.Store(0)
+	}
 	if !m.writable() || m.isDemo() {
 		return
 	}
@@ -518,6 +877,12 @@ func (m *Module) prepareCodeWorkspaceFlush() func() error {
 	}
 	if m.isDemo() {
 		return func() error { return nil }
+	}
+	m.cancelDebouncedCodeWorkspaceSave()
+	if m.codeWS.CanvasDirty {
+		m.codeWS.CanvasDirty = false
+		m.codeWS.CanvasSaveDue = time.Time{}
+		m.canvasSaveDueNano.Store(0)
 	}
 	if !m.writable() {
 		for _, tab := range m.codeWS.Tabs {
@@ -555,6 +920,12 @@ func (m *Module) retryLatestCodeWorkspaceSave() error {
 }
 
 func (m *Module) discardPendingCodeWorkspaceSave() {
+	m.cancelDebouncedCodeWorkspaceSave()
+	if m.codeWS.CanvasDirty {
+		m.codeWS.CanvasDirty = false
+		m.codeWS.CanvasSaveDue = time.Time{}
+		m.canvasSaveDueNano.Store(0)
+	}
 	if m.stateSavePart != nil {
 		m.stateSavePart.Discard()
 	} else if m.codeWS.wsSaveQueue != nil {
@@ -580,16 +951,544 @@ func (m *Module) activeCodeFolder() *codews.WorkspaceFolder {
 	return nil
 }
 
+// activeWorkingDir 返回当前工作区生效的工作目录：若用户选中了活跃根目录下的子目录则返回该子目录，否则回退根目录路径。
+func (m *Module) activeWorkingDir() string {
+	af := m.activeCodeFolder()
+	if af == nil {
+		return ""
+	}
+	sub := strings.TrimSpace(m.codeWS.Data.ActiveSubDir)
+	if sub != "" && pathWithinDir(sub, af.Path) {
+		return filepath.Clean(sub)
+	}
+	return af.Path
+}
+
+// activeWorkingDirRel 返回当前选中子目录相对活跃根目录的斜杠分隔相对路径；位于根目录时返回空串。
+func (m *Module) activeWorkingDirRel() string {
+	af := m.activeCodeFolder()
+	if af == nil {
+		return ""
+	}
+	cur := m.activeWorkingDir()
+	if cur == "" || equalPath(cur, af.Path) {
+		return ""
+	}
+	if _, uRoot, okR := envscan.ToWSLUnixPath(af.Path); okR {
+		if _, uCur, okC := envscan.ToWSLUnixPath(cur); okC {
+			uRootClean := strings.TrimRight(path.Clean(uRoot), "/")
+			uCurClean := strings.TrimRight(path.Clean(uCur), "/")
+			if strings.HasPrefix(uCurClean, uRootClean+"/") {
+				return strings.TrimPrefix(uCurClean, uRootClean+"/")
+			}
+		}
+	}
+	if rel, err := filepath.Rel(af.Path, cur); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+		return filepath.ToSlash(rel)
+	}
+	return ""
+}
+
+// setActiveSubDir 选中活跃根目录下的任意子目录作为当前工作目录（新建终端、快捷命令、Git 工具与上下终端坞作用域自动联动）。
+func (m *Module) setActiveSubDir(folderID, dirPath string) {
+	if folderID != "" {
+		m.codeWS.Data.ActiveFolderID = folderID
+	}
+	af := m.activeCodeFolder()
+	clean := filepath.Clean(strings.TrimSpace(dirPath))
+	if af == nil || clean == "" || equalPath(clean, af.Path) || !pathWithinDir(clean, af.Path) {
+		m.codeWS.Data.ActiveSubDir = ""
+		if af != nil {
+			m.ensureDirMetaLoaded(af.Path)
+			m.ensureQuickCmdsLoaded(af.Path)
+		}
+	} else {
+		m.codeWS.Data.ActiveSubDir = clean
+		m.ensureDirMetaLoaded(af.Path)
+		m.ensureDirMetaLoaded(clean)
+		// 异步预热链路上的父子目录元数据，使智能项目感知无需在渲染帧同步读盘
+		for _, step := range codews.DirChainBetween(af.Path, clean) {
+			m.ensureDirMetaLoaded(step)
+		}
+		m.ensureQuickCmdsLoaded(clean)
+	}
+	m.syncDockActiveTargetForCurrentFolder()
+	m.codeWS.TreeRevision++
+	m.saveCodeWorkspaceAsync()
+	m.bumpFolderSelection()
+}
+
+// clearActiveSubDir 清除子目录聚焦并回到当前工作区根目录。
+func (m *Module) clearActiveSubDir() {
+	if m.codeWS.Data.ActiveSubDir == "" {
+		return
+	}
+	m.codeWS.Data.ActiveSubDir = ""
+	if af := m.activeCodeFolder(); af != nil {
+		m.ensureQuickCmdsLoaded(af.Path)
+	}
+	m.syncDockActiveTargetForCurrentFolder()
+	m.codeWS.TreeRevision++
+	m.saveCodeWorkspaceAsync()
+	m.bumpFolderSelection()
+}
+
+// --- 智能子项目感知与项目集合目录管理 ---
+
+const scopedExpandedDirPrefix = "dir::"
+
+func scopedExpandedDirKey(folderID, rootPath, dirPath string) string {
+	clean := filepath.Clean(strings.TrimSpace(dirPath))
+	if folderID == "" || equalPath(clean, rootPath) {
+		return clean
+	}
+	return scopedExpandedDirPrefix + folderID + "::" + clean
+}
+
+func splitExpandedDirKey(rawKey string) (folderID, dirPath string) {
+	if strings.HasPrefix(rawKey, scopedExpandedDirPrefix) {
+		rest := rawKey[len(scopedExpandedDirPrefix):]
+		if idx := strings.Index(rest, "::"); idx > 0 {
+			return rest[:idx], rest[idx+2:]
+		}
+	}
+	return "", rawKey
+}
+
+func (m *Module) isOtherRootFolderPath(folderID, dirPath string) bool {
+	for _, f := range m.codeWS.Data.Folders {
+		if f.ID != folderID && equalPath(f.Path, dirPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Module) isWorkspaceDirExpanded(folderID, rootPath, dirPath string) bool {
+	if m.codeWS.Data.ExpandedDirs == nil {
+		return false
+	}
+	clean := filepath.Clean(strings.TrimSpace(dirPath))
+	if folderID == "" || equalPath(clean, rootPath) {
+		return m.codeWS.Data.ExpandedDirs[clean] || m.codeWS.Data.ExpandedDirs[dirPath]
+	}
+	scoped := scopedExpandedDirKey(folderID, rootPath, clean)
+	if m.codeWS.Data.ExpandedDirs[scoped] {
+		return true
+	}
+	// 向下兼容旧版配置文件中以裸路径保存的非冲突子目录展开态（绝不与另一独立根文件夹串位展开）
+	if (m.codeWS.Data.ExpandedDirs[clean] || m.codeWS.Data.ExpandedDirs[dirPath]) && !m.isOtherRootFolderPath(folderID, clean) {
+		return true
+	}
+	return false
+}
+
+func (m *Module) setWorkspaceDirExpanded(folderID, rootPath, dirPath string, expanded bool) {
+	if m.codeWS.Data.ExpandedDirs == nil {
+		m.codeWS.Data.ExpandedDirs = map[string]bool{}
+	}
+	clean := filepath.Clean(strings.TrimSpace(dirPath))
+	key := scopedExpandedDirKey(folderID, rootPath, clean)
+	if expanded {
+		m.codeWS.Data.ExpandedDirs[key] = true
+		m.ensureDirLoaded(clean)
+	} else {
+		delete(m.codeWS.Data.ExpandedDirs, key)
+		if key != clean && !m.isOtherRootFolderPath(folderID, clean) {
+			delete(m.codeWS.Data.ExpandedDirs, clean)
+			delete(m.codeWS.Data.ExpandedDirs, dirPath)
+		}
+	}
+	m.codeWS.TreeRevision++
+	m.saveCodeWorkspaceAsync()
+	m.sidebarRev.Bump()
+}
+
+func (m *Module) toggleWorkspaceDirExpandedInFolder(folderID, rootPath, dirPath string) bool {
+	next := !m.isWorkspaceDirExpanded(folderID, rootPath, dirPath)
+	m.setWorkspaceDirExpanded(folderID, rootPath, dirPath, next)
+	return next
+}
+
+// CollapseAllWorkspaceDirs 一键折叠当前工作区所有已展开的根目录、子目录与侧栏终端子列表（对齐 VS Code Collapse Folders）。
+func (m *Module) CollapseAllWorkspaceDirs() {
+	m.codeWS.Data.ExpandedDirs = map[string]bool{}
+	m.codeWS.ExpandedFolderTerms = map[string]bool{}
+	m.codeWS.ExpandedDirTerms = map[string]bool{}
+	m.codeWS.TreeRevision++
+	m.saveCodeWorkspaceAsync()
+	m.sidebarRev.Bump()
+	m.trackFeature(telemetry.CategoryClick, "workspace.tree.collapse_all", "workspace", nil)
+}
+
+func (m *Module) ensureDirMetaLoaded(dirPath string) {
+	clean := filepath.Clean(strings.TrimSpace(dirPath))
+	if clean == "" || clean == "." || m.isDemo() {
+		return
+	}
+	key := codews.PathKey(clean)
+	if key == "" {
+		return
+	}
+	if m.codeWS.DirMetaCache == nil {
+		m.codeWS.DirMetaCache = map[string]codews.DirMeta{}
+	}
+	if _, ok := m.codeWS.DirMetaCache[key]; ok {
+		return
+	}
+	if m.codeWS.DirMetaFailed != nil && m.codeWS.DirMetaFailed[key] {
+		return
+	}
+	if m.codeWS.DirMetaLoading == nil {
+		m.codeWS.DirMetaLoading = map[string]bool{}
+	}
+	if m.codeWS.DirMetaLoading[key] {
+		return
+	}
+	gen := m.codeWS.DirCacheGen
+	if !m.shouldRunWorkspaceIOAsync() {
+		if meta, err := codews.DetectDirMeta(clean); err == nil {
+			m.codeWS.DirMetaCache[key] = meta
+			m.codeWS.TreeRevision++
+			m.codeWS.scopeCacheValid = false
+		} else {
+			if m.codeWS.DirMetaFailed == nil {
+				m.codeWS.DirMetaFailed = map[string]bool{}
+			}
+			m.codeWS.DirMetaFailed[key] = true
+		}
+		return
+	}
+	m.codeWS.DirMetaLoading[key] = true
+	go func() {
+		meta, err := codews.DetectDirMeta(clean)
+		if m.uiUpdateHook != nil {
+			m.updateUI(func() {
+				m.applyDirMetaBatch([]dirMetaBatchItem{{key: key, gen: gen, meta: meta, err: err}})
+			})
+			return
+		}
+		m.enqueueDirMetaResult(dirMetaBatchItem{key: key, gen: gen, meta: meta, err: err})
+	}()
+}
+
+func (m *Module) enqueueDirMetaResult(item dirMetaBatchItem) {
+	m.dirMetaBatchMu.Lock()
+	m.dirMetaPending = append(m.dirMetaPending, item)
+	shouldSchedule := !m.dirMetaFlushScheduled
+	if shouldSchedule {
+		m.dirMetaFlushScheduled = true
+	}
+	m.dirMetaBatchMu.Unlock()
+	if !shouldSchedule {
+		return
+	}
+	time.AfterFunc(24*time.Millisecond, func() {
+		m.dirMetaBatchMu.Lock()
+		batch := m.dirMetaPending
+		m.dirMetaPending = nil
+		m.dirMetaFlushScheduled = false
+		m.dirMetaBatchMu.Unlock()
+		if len(batch) == 0 || m.quittingAtomic.Load() {
+			return
+		}
+		m.updateUI(func() {
+			m.applyDirMetaBatch(batch)
+		})
+	})
+}
+
+func (m *Module) applyDirMetaBatch(batch []dirMetaBatchItem) {
+	anyOK := false
+	for _, item := range batch {
+		if m.codeWS.DirCacheGen != item.gen {
+			continue
+		}
+		delete(m.codeWS.DirMetaLoading, item.key)
+		if item.err != nil {
+			if m.codeWS.DirMetaFailed == nil {
+				m.codeWS.DirMetaFailed = map[string]bool{}
+			}
+			m.codeWS.DirMetaFailed[item.key] = true
+			continue
+		}
+		delete(m.codeWS.DirMetaFailed, item.key)
+		if m.codeWS.DirMetaCache == nil {
+			m.codeWS.DirMetaCache = map[string]codews.DirMeta{}
+		}
+		m.codeWS.DirMetaCache[item.key] = item.meta
+		anyOK = true
+	}
+	if anyOK {
+		m.codeWS.TreeRevision++
+		m.codeWS.scopeCacheValid = false
+		m.syncDockActiveTargetForCurrentFolder()
+		m.bumpFromAsync(&m.sidebarRev, &m.dockRev)
+	} else {
+		m.bumpFromAsync()
+	}
+}
+
+// isDirProjectContainer 判断目录是否为「项目集合目录」（如 D:\code\ssx）：
+// 优先采用用户手动标记（ContainerFolders），未手动覆盖时自动读取已缓存目录特征（无 .git/项目清单即视为集合目录）。
+func (m *Module) isDirProjectContainer(dirPath string) bool {
+	key := codews.PathKey(dirPath)
+	if key == "" {
+		return false
+	}
+	if m.codeWS.Data.ContainerFolders != nil {
+		if explicit, ok := m.codeWS.Data.ContainerFolders[key]; ok {
+			return explicit
+		}
+	}
+	if m.codeWS.DirMetaCache != nil {
+		if meta, ok := m.codeWS.DirMetaCache[key]; ok {
+			return !meta.HasProjectMarker
+		}
+	}
+	if m.codeWS.DirMetaFailed != nil && m.codeWS.DirMetaFailed[key] {
+		return false
+	}
+	// 若目录条目已在 DirCache 中且不含项目标识，在未收到 DetectDirMeta 结果前暂视为集合候选并异步补探（含 .git）
+	if entries, ok := m.codeWS.DirCache[filepath.Clean(strings.TrimSpace(dirPath))]; ok {
+		hasMarker := false
+		for _, ent := range entries {
+			if codews.IsProjectMarkerName(ent.Name) {
+				hasMarker = true
+				break
+			}
+		}
+		if !hasMarker {
+			m.ensureDirMetaLoaded(dirPath)
+			return true
+		}
+		return false
+	}
+	// 若目录尚未进入 DirMetaCache 与 DirCache（如冷启动首帧），触发一次后台异步探测（绝不阻塞渲染帧）
+	m.ensureDirMetaLoaded(dirPath)
+	return false
+}
+
+// isDirOwnProjectSubdir 判断子目录本身是否为独立嵌套项目（如独立 .git 子仓库）。
+func (m *Module) isDirOwnProjectSubdir(dirPath string) bool {
+	key := codews.PathKey(dirPath)
+	if key == "" || m.codeWS.DirMetaCache == nil {
+		return false
+	}
+	meta, ok := m.codeWS.DirMetaCache[key]
+	return ok && meta.HasGit
+}
+
+func (m *Module) isDirExplicitTerminalScope(dirPath string) bool {
+	key := codews.PathKey(dirPath)
+	if key == "" || m.codeWS.Data.ScopedSubDirs == nil {
+		return false
+	}
+	return m.codeWS.Data.ScopedSubDirs[key]
+}
+
+// ToggleContainerFolder 切换指定目录的「项目集合目录」标记（右键菜单直达，覆盖自动检测结果并持久化）。
+func (m *Module) ToggleContainerFolder(dirPath string) {
+	key := codews.PathKey(dirPath)
+	if key == "" {
+		return
+	}
+	if m.codeWS.Data.ContainerFolders == nil {
+		m.codeWS.Data.ContainerFolders = map[string]bool{}
+	}
+	next := !m.isDirProjectContainer(dirPath)
+	m.codeWS.Data.ContainerFolders[key] = next
+	m.codeWS.TreeRevision++
+	m.syncDockActiveTargetForCurrentFolder()
+	m.saveCodeWorkspaceAsync()
+	name := filepath.Base(strings.TrimRight(strings.TrimSpace(dirPath), `/\`))
+	if next {
+		m.toast(i18n.T("t_codews_menu_mark_container"), i18n.Tf("t_codews_toast_container_marked", i18n.Args{"name": name}), "success")
+	} else {
+		m.toast(i18n.T("t_codews_menu_unmark_container"), i18n.Tf("t_codews_toast_container_unmarked", i18n.Args{"name": name}), "info")
+	}
+	m.trackFeature(telemetry.CategorySwitch, "workspace.folder.container_toggle", "workspace", map[string]string{"enabled": fmt.Sprintf("%t", next)})
+}
+
+// FocusSubDirTerminalScope 显式聚焦某子目录的独立终端作用域（即使位于普通单项目内部也能按该子目录独立切换/新建终端）。
+func (m *Module) FocusSubDirTerminalScope(folderID, dirPath string) {
+	clean := filepath.Clean(strings.TrimSpace(dirPath))
+	if clean == "" || clean == "." {
+		return
+	}
+	if m.codeWS.Data.ScopedSubDirs == nil {
+		m.codeWS.Data.ScopedSubDirs = map[string]bool{}
+	}
+	if key := codews.PathKey(clean); key != "" {
+		m.codeWS.Data.ScopedSubDirs[key] = true
+	}
+	m.setActiveSubDir(folderID, clean)
+}
+
+// ClearSubDirTerminalScope 取消某子目录的显式终端聚焦标记。
+func (m *Module) ClearSubDirTerminalScope(dirPath string) {
+	key := codews.PathKey(dirPath)
+	if key == "" || m.codeWS.Data.ScopedSubDirs == nil {
+		return
+	}
+	delete(m.codeWS.Data.ScopedSubDirs, key)
+	m.syncDockActiveTargetForCurrentFolder()
+	m.codeWS.TreeRevision++
+	m.saveCodeWorkspaceAsync()
+	m.sidebarRev.Bump()
+}
+
+// activeQuickCommands 优先加载选中子目录的快捷开发命令，无项目配置时自动回退到工作区根目录。
+func (m *Module) activeQuickCommands() []codews.ProjectQuickCommand {
+	af := m.activeCodeFolder()
+	if af == nil {
+		return nil
+	}
+	wd := m.activeWorkingDir()
+	if wd != "" && !equalPath(wd, af.Path) {
+		if cmds := m.ensureQuickCmdsLoaded(wd); len(cmds) > 0 {
+			return cmds
+		}
+	}
+	return m.ensureQuickCmdsLoaded(af.Path)
+}
+
+func (m *Module) computeSortedFoldersFingerprint() uint64 {
+	const offset64 = 14695981039346656037
+	const prime64 = 1099511628211
+	h := uint64(offset64)
+	mixStr := func(s string) {
+		for i := 0; i < len(s); i++ {
+			h ^= uint64(s[i])
+			h *= prime64
+		}
+		h ^= 0xff
+		h *= prime64
+	}
+	folders := m.codeWS.Data.Folders
+	h ^= uint64(len(folders))
+	h *= prime64
+	for i := range folders {
+		f := &folders[i]
+		mixStr(f.ID)
+		mixStr(f.Name)
+		mixStr(f.Path)
+		mixStr(f.LastOpenedAt)
+		if f.Pinned {
+			h ^= 1
+		} else {
+			h ^= 2
+		}
+		h *= prime64
+	}
+	return h
+}
+
+func folderMatchesTreeFilter(f codews.WorkspaceFolder, qLower string) bool {
+	if qLower == "" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(f.Name), qLower) || strings.Contains(strings.ToLower(f.Path), qLower) {
+		return true
+	}
+	if strings.ContainsRune(qLower, ' ') {
+		return strings.Contains(strings.ToLower(f.Name+" "+f.Path), qLower)
+	}
+	return false
+}
+
+func (m *Module) computeFolderStructureFingerprint() uint64 {
+	const offset64 = 14695981039346656037
+	const prime64 = 1099511628211
+	h := uint64(offset64)
+	mixStr := func(s string) {
+		for i := 0; i < len(s); i++ {
+			h ^= uint64(s[i])
+			h *= prime64
+		}
+		h ^= 0xff
+		h *= prime64
+	}
+	folders := m.codeWS.Data.Folders
+	h ^= uint64(len(folders))
+	h *= prime64
+	for i := range folders {
+		f := &folders[i]
+		mixStr(f.ID)
+		mixStr(f.Name)
+		mixStr(f.Path)
+		if f.Pinned {
+			h ^= 1
+		} else {
+			h ^= 2
+		}
+		h *= prime64
+	}
+	return h
+}
+
 func (m *Module) sortedCodeFolders() []codews.WorkspaceFolder {
 	q := strings.ToLower(strings.TrimSpace(m.codeWS.TreeFilter))
+	mode := m.codeWS.Data.FolderSortMode
+	structFP := m.computeFolderStructureFingerprint()
+	fp := m.computeSortedFoldersFingerprint()
+	if mode == codews.FolderSortRecent && len(m.codeWS.recentSortAnchorOrder) > 0 && m.codeWS.recentSortAnchorFP == structFP {
+		fp = structFP
+	}
+	cache := &m.codeWS.sortedFoldersCache
+	if cache.valid && cache.fingerprint == fp && cache.sortMode == mode && cache.filter == q {
+		return cache.result
+	}
 	out := make([]codews.WorkspaceFolder, 0, len(m.codeWS.Data.Folders))
 	for _, f := range m.codeWS.Data.Folders {
-		if q != "" && !strings.Contains(strings.ToLower(f.Name+" "+f.Path), q) {
+		if !folderMatchesTreeFilter(f, q) {
 			continue
 		}
 		out = append(out, f)
 	}
-	return codews.SortWorkspaceFolders(out, m.codeWS.Data.FolderSortMode)
+	var sorted []codews.WorkspaceFolder
+	if mode == codews.FolderSortRecent && len(m.codeWS.recentSortAnchorOrder) > 0 && m.codeWS.recentSortAnchorFP == structFP {
+		// 保持最近打开模式在当前浏览会话中的行位稳定，避免点击展开某文件夹时当前行瞬间飞到顶部
+		rank := make(map[string]int, len(m.codeWS.recentSortAnchorOrder))
+		for i, id := range m.codeWS.recentSortAnchorOrder {
+			rank[id] = i
+		}
+		sorted = append([]codews.WorkspaceFolder(nil), out...)
+		sort.SliceStable(sorted, func(i, j int) bool {
+			if sorted[i].Pinned != sorted[j].Pinned {
+				return sorted[i].Pinned
+			}
+			ri, oki := rank[sorted[i].ID]
+			rj, okj := rank[sorted[j].ID]
+			if oki && okj {
+				return ri < rj
+			}
+			if oki != okj {
+				return oki
+			}
+			return sorted[i].LastOpenedAt > sorted[j].LastOpenedAt
+		})
+	} else {
+		sorted = codews.SortWorkspaceFolders(out, mode)
+		if mode == codews.FolderSortRecent && q == "" {
+			order := make([]string, len(sorted))
+			for i, f := range sorted {
+				order[i] = f.ID
+			}
+			m.codeWS.recentSortAnchorOrder = order
+			m.codeWS.recentSortAnchorFP = structFP
+			fp = structFP
+		} else if mode != codews.FolderSortRecent {
+			m.codeWS.recentSortAnchorOrder = nil
+			m.codeWS.recentSortAnchorFP = 0
+		}
+	}
+	cache.valid = true
+	cache.fingerprint = fp
+	cache.sortMode = mode
+	cache.filter = q
+	cache.result = sorted
+	return sorted
 }
 
 func (m *Module) AddWorkspaceFolder(dirPath string) {
@@ -737,6 +1636,7 @@ func (m *Module) RemoveWorkspaceFolder(folderID string) {
 	}
 	m.codeWS.Data.Folders = out
 	if m.codeWS.Data.ActiveFolderID == folderID {
+		m.codeWS.Data.ActiveSubDir = ""
 		if len(out) > 0 {
 			m.codeWS.Data.ActiveFolderID = out[0].ID
 		} else {
@@ -760,6 +1660,8 @@ func (m *Module) TogglePinWorkspaceFolder(folderID string) {
 		}
 	}
 	m.codeWS.Data.Folders = codews.SortWorkspaceFolders(m.codeWS.Data.Folders, codews.FolderSortManual)
+	m.codeWS.recentSortAnchorOrder = nil
+	m.codeWS.TreeRevision++
 	m.markWorkspaceFoldersChanged()
 	m.saveCodeWorkspaceAsync()
 	m.syncActiveWorkspaceFileAsync()
@@ -783,34 +1685,55 @@ func (m *Module) ensureDirLoaded(dirPath string) {
 	if m.codeWS.DirLoading[dirPath] {
 		return
 	}
-	showHidden := m.codeWS.Data.ShowHiddenFiles
+	includeGit := m.codeWS.Data.ShowHiddenFiles && m.codeWS.Data.ShowGitDir
 	gen := m.codeWS.DirCacheGen
+	metaKey := codews.PathKey(dirPath)
 	if !m.shouldRunWorkspaceIOAsync() {
-		entries, err := codews.ListDirEntries(dirPath, showHidden)
+		entries, meta, err := codews.ListDirEntriesWithMeta(dirPath, includeGit)
 		if err != nil {
 			m.codeWS.DirErrors[dirPath] = err.Error()
 			m.codeWS.DirCache[dirPath] = nil
+			m.codeWS.TreeRevision++
 			return
 		}
 		delete(m.codeWS.DirErrors, dirPath)
 		m.codeWS.DirCache[dirPath] = entries
+		if metaKey != "" {
+			delete(m.codeWS.DirMetaFailed, metaKey)
+			if m.codeWS.DirMetaCache == nil {
+				m.codeWS.DirMetaCache = map[string]codews.DirMeta{}
+			}
+			m.codeWS.DirMetaCache[metaKey] = meta
+		}
+		m.codeWS.TreeRevision++
 		return
 	}
 	m.codeWS.DirLoading[dirPath] = true
 	go func() {
-		entries, err := codews.ListDirEntries(dirPath, showHidden)
+		entries, meta, err := codews.ListDirEntriesWithMeta(dirPath, includeGit)
 		m.updateUI(func() {
 			if m.codeWS.DirCacheGen != gen {
+				uikit.MarkScopedUpdate()
 				return
 			}
 			delete(m.codeWS.DirLoading, dirPath)
 			if err != nil {
 				m.codeWS.DirErrors[dirPath] = err.Error()
 				m.codeWS.DirCache[dirPath] = nil
+				m.codeWS.TreeRevision++
+				m.sidebarRev.Bump()
 				return
 			}
 			delete(m.codeWS.DirErrors, dirPath)
 			m.codeWS.DirCache[dirPath] = entries
+			if metaKey != "" {
+				if m.codeWS.DirMetaCache == nil {
+					m.codeWS.DirMetaCache = map[string]codews.DirMeta{}
+				}
+				m.codeWS.DirMetaCache[metaKey] = meta
+			}
+			m.codeWS.TreeRevision++
+			m.sidebarRev.Bump()
 		})
 	}()
 }
@@ -839,10 +1762,13 @@ func (m *Module) ensureQuickCmdsLoaded(dirPath string) []codews.ProjectQuickComm
 		cmds := codews.DetectProjectQuickCommands(dirPath)
 		m.updateUI(func() {
 			if m.codeWS.DirCacheGen != gen {
+				uikit.MarkScopedUpdate()
 				return
 			}
 			delete(m.codeWS.QuickCmdLoading, dirPath)
 			m.codeWS.QuickCmdCache[dirPath] = cmds
+			m.dockRev.Bump()
+			m.termRev.Bump()
 		})
 	}()
 	return nil
@@ -856,7 +1782,9 @@ func (m *Module) toggleWorkspaceDirExpanded(dirPath string) {
 	} else {
 		delete(m.codeWS.Data.ExpandedDirs, dirPath)
 	}
+	m.codeWS.TreeRevision++
 	m.saveCodeWorkspaceAsync()
+	m.sidebarRev.Bump()
 }
 
 // --- Source Tabs: open / edit / save / jump ---
@@ -938,13 +1866,59 @@ func (m *Module) openWorkspaceFile(absPath string) {
 }
 
 func (m *Module) openWorkspaceFileInternal(absPath string, focus bool) {
+	m.openWorkspaceFileInternalOpts(absPath, focus, false)
+}
+
+func (m *Module) removePrunedStartupTab(target *codeEditorTab) {
+	if target == nil {
+		return
+	}
+	idx := -1
+	for i, t := range m.codeWS.Tabs {
+		if t == target {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		m.codeWS.Tabs = append(m.codeWS.Tabs[:idx], m.codeWS.Tabs[idx+1:]...)
+	}
+	if equalPath(m.codeWS.ActiveTabPath, target.Path) {
+		if len(m.codeWS.Tabs) == 0 {
+			m.codeWS.ActiveTabPath = ""
+		} else {
+			if idx >= len(m.codeWS.Tabs) {
+				idx = len(m.codeWS.Tabs) - 1
+			}
+			if idx < 0 {
+				idx = 0
+			}
+			m.codeWS.ActiveTabPath = m.codeWS.Tabs[idx].Path
+		}
+	}
+	if len(m.codeWS.Data.OpenFiles) > 0 {
+		filtered := m.codeWS.Data.OpenFiles[:0]
+		for _, p := range m.codeWS.Data.OpenFiles {
+			if !equalPath(p, target.Path) {
+				filtered = append(filtered, p)
+			}
+		}
+		m.codeWS.Data.OpenFiles = filtered
+	}
+	m.syncTickNeedFlags()
+}
+
+func (m *Module) openWorkspaceFileInternalOpts(absPath string, focus bool, pruneIfMissing bool) {
 	clean := filepath.Clean(strings.TrimSpace(absPath))
 	if clean == "" || clean == "." {
 		return
 	}
 	for _, t := range m.codeWS.Tabs {
 		if equalPath(t.Path, clean) {
-			m.codeWS.ActiveTabPath = t.Path
+			if focus || m.codeWS.ActiveTabPath == "" {
+				m.codeWS.ActiveTabPath = t.Path
+				m.bumpEditorTabChange()
+			}
 			return
 		}
 	}
@@ -969,6 +1943,7 @@ func (m *Module) openWorkspaceFileInternal(absPath string, focus bool) {
 	if focus || m.codeWS.ActiveTabPath == "" {
 		m.codeWS.ActiveTabPath = tab.Path
 	}
+	m.syncTickNeedFlags()
 
 	if m.isDemo() {
 		var content string
@@ -983,6 +1958,7 @@ func (m *Module) openWorkspaceFileInternal(absPath string, focus bool) {
 			ModTime: time.Now().UTC(),
 		}, nil)
 		m.tryApplyPendingWorkspaceJump()
+		m.bumpEditorTabChange()
 		return
 	}
 
@@ -990,19 +1966,33 @@ func (m *Module) openWorkspaceFileInternal(absPath string, focus bool) {
 	gen := tab.LoadGen
 	if !m.shouldRunWorkspaceIOAsync() {
 		res, err := codews.ReadEditableTextFile(clean, codews.DefaultMaxEditableFileBytes)
+		if err != nil && pruneIfMissing {
+			m.removePrunedStartupTab(tab)
+			m.bumpEditorTabChange()
+			return
+		}
 		applyLoadedCodeTabResult(tab, res, err)
 		m.tryApplyPendingWorkspaceJump()
+		m.bumpEditorTabChange()
 		return
 	}
 	tab.Loading = true
+	m.bumpEditorTabChange()
 	go func() {
 		res, err := codews.ReadEditableTextFile(clean, codews.DefaultMaxEditableFileBytes)
 		m.updateUI(func() {
 			if tab.LoadGen != gen {
+				uikit.MarkScopedUpdate()
+				return
+			}
+			if err != nil && pruneIfMissing {
+				m.removePrunedStartupTab(tab)
+				m.bumpEditorTabChange()
 				return
 			}
 			applyLoadedCodeTabResult(tab, res, err)
 			m.tryApplyPendingWorkspaceJump()
+			m.editorRev.Bump()
 		})
 	}()
 }
@@ -1012,6 +2002,7 @@ func applyLoadedCodeTabResult(tab *codeEditorTab, res codews.TextFileReadResult,
 		return
 	}
 	tab.Loading = false
+	tab.invalidateCachedText()
 	if err != nil {
 		tab.LoadErr = err.Error()
 		return
@@ -1030,7 +2021,7 @@ func applyLoadedCodeTabResult(tab *codeEditorTab, res codews.TextFileReadResult,
 		tab.DiskLoaded = true
 		origBuf := editor.NewBuffer(res.Content)
 		editBuf := editor.NewBuffer(res.Content)
-		lang := editor.LanguageForText(tab.Name, res.Content)
+		lang := resolveEditorLanguage(tab.Name, res.Content)
 		origBuf.SetLanguage(lang)
 		editBuf.SetLanguage(lang)
 		tab.OrigBuf = origBuf
@@ -1084,8 +2075,10 @@ func (m *Module) reloadCodeTabForce(tab *codeEditorTab) {
 			tab.OrigBuf.Set(raw)
 			tab.EditBuf.Set(raw)
 			tab.EditBuf.MarkSaved()
+			tab.invalidateCachedText()
 		}
 		m.toast(i18n.T("t_codews_toast_reloaded"), tab.Name, "info")
+		m.editorRev.Bump()
 		return
 	}
 	tab.LoadGen++
@@ -1093,6 +2086,7 @@ func (m *Module) reloadCodeTabForce(tab *codeEditorTab) {
 	if !m.shouldRunWorkspaceIOAsync() {
 		res, err := codews.ReadEditableTextFile(tab.Path, codews.DefaultMaxEditableFileBytes)
 		applyLoadedCodeTabResult(tab, res, err)
+		m.editorRev.Bump()
 		if err != nil {
 			m.toast(i18n.T("t_codews_toast_reload_failed"), err.Error(), "error")
 			return
@@ -1101,14 +2095,17 @@ func (m *Module) reloadCodeTabForce(tab *codeEditorTab) {
 		return
 	}
 	tab.Loading = true
+	m.editorRev.Bump()
 	filePath := tab.Path
 	go func() {
 		res, err := codews.ReadEditableTextFile(filePath, codews.DefaultMaxEditableFileBytes)
 		m.updateUI(func() {
 			if tab.LoadGen != gen {
+				uikit.MarkScopedUpdate()
 				return
 			}
 			applyLoadedCodeTabResult(tab, res, err)
+			m.editorRev.Bump()
 			if err != nil {
 				m.toast(i18n.T("t_codews_toast_reload_failed"), err.Error(), "error")
 				return
@@ -1169,6 +2166,7 @@ func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
 			tab.OrigBuf.Set(content)
 		}
 		tab.EditBuf.MarkSaved()
+		tab.invalidateCachedText()
 		tab.DiskContent = content
 		tab.DiskLoaded = true
 		tab.Size = int64(len(content))
@@ -1177,7 +2175,16 @@ func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
 		tab.ExternalDiskContent = ""
 		tab.ExternalModTime = time.Time{}
 		tab.ExternalSize = 0
+		if strings.EqualFold(tab.Name, ".gitignore") || strings.EqualFold(tab.Name, "exclude") {
+			m.invalidateGitIgnoreCache()
+			m.codeWS.TreeRevision++
+		}
+		if af := m.activeCodeFolder(); af != nil {
+			gitRoot := m.effectiveGitRootForPath(af.Path, tab.Path)
+			m.refreshGitStatusAsyncOpts(gitRoot, true, true)
+		}
 		m.trackFeature(telemetry.CategoryWorkspace, "workspace.file.save", "workspace", nil)
+		m.editorRev.Bump()
 		m.toast(i18n.T("t_codews_toast_saved"), tab.Name, "success")
 		return
 	}
@@ -1190,6 +2197,7 @@ func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
 		if tab.EditBuf != nil && tab.EditBuf.String() == content {
 			tab.EditBuf.MarkSaved()
 		}
+		tab.invalidateCachedText()
 		tab.DiskContent = content
 		tab.DiskLoaded = true
 		tab.Size = int64(len(content))
@@ -1198,12 +2206,23 @@ func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
 		tab.ExternalDiskContent = ""
 		tab.ExternalModTime = time.Time{}
 		tab.ExternalSize = 0
+		if strings.EqualFold(tab.Name, ".gitignore") || strings.EqualFold(tab.Name, "exclude") {
+			m.invalidateGitIgnoreCache()
+			m.codeWS.TreeRevision++
+			m.sidebarRev.Bump()
+		}
+		if af := m.activeCodeFolder(); af != nil {
+			gitRoot := m.effectiveGitRootForPath(af.Path, tab.Path)
+			m.refreshGitStatusAsyncOpts(gitRoot, true, true)
+		}
 		m.trackFeature(telemetry.CategoryWorkspace, "workspace.file.save", "workspace", nil)
+		m.editorRev.Bump()
 		m.toast(i18n.T("t_codews_toast_saved"), tab.Name, "success")
 	}
 
 	openConflictModal := func(deleted bool) {
 		tab.Saving = false
+		m.editorRev.Bump()
 		msgKey := "t_codews_save_conflict_msg"
 		if deleted {
 			msgKey = "t_codews_save_conflict_deleted_msg"
@@ -1333,7 +2352,9 @@ func (m *Module) closeCodeTabForce(p string) {
 			m.codeWS.ActiveTabPath = m.codeWS.Tabs[idx].Path
 		}
 	}
+	m.syncTickNeedFlags()
 	m.saveCodeWorkspaceAsync()
+	m.bumpEditorTabChange()
 }
 
 func (m *Module) closeOtherCodeTabs(keepPath string) {
@@ -1368,7 +2389,9 @@ func (m *Module) closeOtherCodeTabsForce(keepPath string) {
 	}
 	m.codeWS.Tabs = kept
 	m.codeWS.ActiveTabPath = keepPath
+	m.syncTickNeedFlags()
 	m.saveCodeWorkspaceAsync()
+	m.bumpEditorTabChange()
 }
 
 func (m *Module) closeAllCodeTabs() {
@@ -1396,7 +2419,9 @@ func (m *Module) closeAllCodeTabs() {
 func (m *Module) closeAllCodeTabsForce() {
 	m.codeWS.Tabs = nil
 	m.codeWS.ActiveTabPath = ""
+	m.syncTickNeedFlags()
 	m.saveCodeWorkspaceAsync()
+	m.bumpEditorTabChange()
 }
 
 // --- Quick Open (Ctrl+P) ---
@@ -1407,7 +2432,11 @@ func (m *Module) OpenQuickOpenModal() {
 	m.codeWS.QuickOpen.LastQuery = "__init__"
 	m.codeWS.QuickOpen.SelectedIdx = 0
 	m.refreshQuickOpenHits("")
-	m.codeWS.QuickOpen.Input.SelectAll()
+	if m.codeWS.QuickOpen.Input != nil && m.codeWS.QuickOpen.Input.Valid() {
+		m.codeWS.QuickOpen.Input.Focus()
+		m.codeWS.QuickOpen.Input.SetTextSelection(0, math.MaxInt)
+	}
+	m.bumpOverlayVisibility()
 	m.trackFeature(telemetry.CategoryShortcut, "workspace.quick_open", "workspace", nil)
 }
 
@@ -1597,7 +2626,7 @@ func (m *Module) LaunchWorkspaceTerminal(agentID, customCmd, titleOverride, targ
 }
 
 func (m *Module) launchWorkspaceTerminalWithSlot(agentID, customCmd, titleOverride, targetOverride string, forceExternal bool, dockSlot string) *embeddedTermSession {
-	return m.launchWorkspaceTerminalCustom(m.activeCodeFolder(), "", agentID, customCmd, titleOverride, targetOverride, forceExternal, dockSlot)
+	return m.launchWorkspaceTerminalCustom(m.activeCodeFolder(), m.activeWorkingDir(), agentID, customCmd, titleOverride, targetOverride, forceExternal, dockSlot)
 }
 
 func (m *Module) launchWorkspaceTerminalCustom(folder *codews.WorkspaceFolder, dirOverride, agentID, customCmd, titleOverride, targetOverride string, forceExternal bool, dockSlot string) *embeddedTermSession {
@@ -1616,6 +2645,10 @@ func (m *Module) launchWorkspaceTerminalCustom(folder *codews.WorkspaceFolder, d
 		projName = folder.Name
 		if baseDir == "" {
 			baseDir = folder.Path
+		} else if !equalPath(baseDir, folder.Path) {
+			if subBase := strings.TrimSpace(filepath.Base(baseDir)); subBase != "" && subBase != "." && subBase != string(filepath.Separator) {
+				projName = subBase
+			}
 		}
 	} else if baseDir != "" {
 		projID = m.matchWorkspaceFolderProjectID(baseDir)
@@ -1666,6 +2699,7 @@ func (m *Module) launchWorkspaceTerminalCustom(folder *codews.WorkspaceFolder, d
 			title = fmt.Sprintf("[%s] %s", envTag, base)
 		}
 	}
+	title = m.dedupeWorkspaceTermTitle(title)
 
 	req := host.TerminalLaunchRequest{
 		Title:             title,
@@ -1684,6 +2718,10 @@ func (m *Module) launchWorkspaceTerminalCustom(folder *codews.WorkspaceFolder, d
 		metricKey = "workspace.launch.ext_wt"
 	}
 	m.trackFeature(telemetry.CategoryLaunch, metricKey, "workspace", map[string]string{"env": strings.ToLower(envTag)})
+
+	if m.maybeGuardWorkspaceAgentLaunch(baseDir, req, isWSL, dockSlot) {
+		return nil
+	}
 
 	if forceExternal {
 		if err := m.launchExternalTerminal(req); err != nil {
@@ -1734,34 +2772,32 @@ func (m *Module) finishWorkspaceTerminalLaunch(sess *embeddedTermSession, isWSL 
 }
 
 func (m *Module) workspaceFilteredTerminals() []*embeddedTermSession {
-	if m.codeWS.Data.ShowAllTerminals {
-		return m.term.Sessions
+	if m.codeWS.Data.LayoutMode == codews.LayoutDock {
+		if !m.codeWS.Data.Dock.BottomScopeProject {
+			return m.activeWorkspaceSessions()
+		}
+	} else if m.codeWS.Data.ShowAllTerminals {
+		return m.activeWorkspaceSessions()
 	}
 	af := m.activeCodeFolder()
+	wsList := m.activeWorkspaceSessions()
 	if af == nil {
-		return m.term.Sessions
+		return wsList
 	}
-	wslPath, _ := termkit.WindowsToWSLPath(af.Path)
-	_, unixFromUNC, hasUNC := envscan.ToWSLUnixPath(af.Path)
-	syncedProjID := m.matchWorkspaceFolderProjectID(af.Path)
-
-	out := make([]*embeddedTermSession, 0, len(m.term.Sessions))
-	for _, s := range m.term.Sessions {
-		if s.ProjectID == af.ID || (syncedProjID != "" && s.ProjectID == syncedProjID) {
+	out := make([]*embeddedTermSession, 0, len(wsList))
+	idx := m.ensureFolderIndex()
+	for _, s := range wsList {
+		if m.sessionMatchesFolderWithIndex(idx, s, af) {
 			out = append(out, s)
-			continue
-		}
-		if ap := s.activePane(); ap != nil {
-			d := strings.TrimSpace(ap.currentDir())
-			if d != "" && (pathWithinDir(d, af.Path) || (wslPath != "" && pathWithinDir(d, wslPath)) || (hasUNC && pathWithinDir(d, unixFromUNC))) {
-				out = append(out, s)
-			}
 		}
 	}
 	return out
 }
 
 func (m *Module) workspaceActiveTerminalSession() *embeddedTermSession {
+	if m.codeWS.Data.LayoutMode == codews.LayoutDock {
+		return m.dockVisibleActiveSession()
+	}
 	list := m.workspaceFilteredTerminals()
 	for _, s := range list {
 		if s.ID == m.codeWS.ActiveTermID {
@@ -1782,23 +2818,13 @@ func (m *Module) workspaceActiveTerminalSession() *embeddedTermSession {
 }
 
 func (m *Module) runningTermCountForFolder(f codews.WorkspaceFolder) int {
-	wslPath, _ := termkit.WindowsToWSLPath(f.Path)
-	_, unixFromUNC, hasUNC := envscan.ToWSLUnixPath(f.Path)
-	syncedProjID := m.matchWorkspaceFolderProjectID(f.Path)
 	n := 0
 	for _, s := range m.term.Sessions {
-		if !s.hasRunningPane() {
+		if s == nil || !m.sessionBelongsToActiveWorkspace(s) || !s.hasRunningPane() {
 			continue
 		}
-		if s.ProjectID == f.ID || (syncedProjID != "" && s.ProjectID == syncedProjID) {
+		if m.sessionMatchesFolderDirect(s, &f) {
 			n++
-			continue
-		}
-		if ap := s.activePane(); ap != nil {
-			d := strings.TrimSpace(ap.currentDir())
-			if d != "" && (pathWithinDir(d, f.Path) || (wslPath != "" && pathWithinDir(d, wslPath)) || (hasUNC && pathWithinDir(d, unixFromUNC))) {
-				n++
-			}
 		}
 	}
 	return n
@@ -1814,6 +2840,7 @@ func (m *Module) setWorkspaceLayoutMode(mode codews.LayoutMode) {
 	}
 	m.saveCodeWorkspaceAsync()
 	m.trackFeature(telemetry.CategorySwitch, "workspace.layout.switch", "workspace", map[string]string{"layout": string(mode)})
+	m.bumpWorkspaceAll()
 }
 
 func isSessionWSL(s *embeddedTermSession) bool {
@@ -1905,11 +2932,71 @@ func (m *Module) toggleStageQuickPeek(sessID string) {
 	m.trackFeature(telemetry.CategoryClick, "workspace.stage.peek", "workspace", nil)
 }
 
+func (m *Module) beginCodeWorkspaceFrame() bool {
+	if m.codeWS.inRenderFrame {
+		return false
+	}
+	m.codeWS.inRenderFrame = true
+	m.codeWS.frameRenderSeq++
+	if m.codeWS.frameRenderSeq == 0 {
+		m.codeWS.frameRenderSeq = 1
+	}
+	return true
+}
+
+func (m *Module) endCodeWorkspaceFrame(owned bool) {
+	if !owned {
+		return
+	}
+	m.codeWS.inRenderFrame = false
+	m.codeWS.sessionByIDFrame = 0
+	m.codeWS.dockSyncedFrame = 0
+}
+
+func (m *Module) invalidateSessionByIDCache() {
+	m.codeWS.sessionByIDFrame = 0
+}
+
+func (m *Module) invalidateDockSync() {
+	m.codeWS.dockSyncedFrame = 0
+	m.codeWS.scopeCacheValid = false
+}
+
 func (m *Module) workspaceFindSessionByID(id string) *embeddedTermSession {
 	if id == "" {
 		return nil
 	}
-	for _, s := range m.term.Sessions {
+	sessions := m.term.Sessions
+	if len(sessions) == 0 {
+		return nil
+	}
+	if m.codeWS.inRenderFrame {
+		first := sessions[0]
+		last := sessions[len(sessions)-1]
+		if m.codeWS.sessionByIDFrame != m.codeWS.frameRenderSeq ||
+			m.codeWS.sessionByIDLen != len(sessions) ||
+			m.codeWS.sessionByIDFirst != first ||
+			m.codeWS.sessionByIDLast != last {
+			if m.codeWS.sessionByID == nil {
+				m.codeWS.sessionByID = make(map[string]*embeddedTermSession, len(sessions))
+			} else {
+				clear(m.codeWS.sessionByID)
+			}
+			for _, s := range sessions {
+				if s != nil && s.ID != "" {
+					if _, exists := m.codeWS.sessionByID[s.ID]; !exists {
+						m.codeWS.sessionByID[s.ID] = s
+					}
+				}
+			}
+			m.codeWS.sessionByIDFrame = m.codeWS.frameRenderSeq
+			m.codeWS.sessionByIDLen = len(sessions)
+			m.codeWS.sessionByIDFirst = first
+			m.codeWS.sessionByIDLast = last
+		}
+		return m.codeWS.sessionByID[id]
+	}
+	for _, s := range sessions {
 		if s != nil && s.ID == id {
 			return s
 		}
@@ -1950,7 +3037,7 @@ func terminalTailPreviewLines(s *embeddedTermSession, maxLines int) []string {
 		cleaned, _ := termkit.CleanTerminalTranscript(raw, 24, 4096)
 		rawLines := strings.Split(cleaned, "\n")
 		for _, l := range rawLines {
-			t := strings.TrimSpace(l)
+			t := termkit.FormatPreviewLine(l)
 			if t != "" {
 				nonEmpty = append(nonEmpty, uikit.TruncateText(t, 44))
 			}
@@ -2013,7 +3100,7 @@ func (m *Module) setStripColumnWidthPreset(key, preset string) {
 func (m *Module) workspaceMatrixSessions() []*embeddedTermSession {
 	src := m.workspaceFilteredTerminals()
 	if len(src) == 0 && !m.codeWS.Data.ShowAllTerminals {
-		src = m.term.Sessions
+		src = m.activeWorkspaceSessions()
 	}
 	var attn, running, others []*embeddedTermSession
 	for _, s := range src {
@@ -2092,6 +3179,21 @@ func pathWithinDir(target, base string) bool {
 		return true
 	}
 	return strings.HasPrefix(ct, cb+"/")
+}
+
+func joinWorkspaceSubPath(base, seg string) string {
+	b := strings.TrimSpace(base)
+	s := strings.TrimSpace(seg)
+	if b == "" {
+		return s
+	}
+	if s == "" {
+		return b
+	}
+	if strings.HasPrefix(b, "/") {
+		return path.Join(b, s)
+	}
+	return filepath.Join(b, s)
 }
 
 func unixPathWithinDir(target, base string) bool {

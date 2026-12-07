@@ -11,6 +11,7 @@ import (
 )
 
 func TestApplyQuickstartClaudeWithVSCodePluginSync(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	snapDir := filepath.Join(t.TempDir(), "snaps")
 	env := envscan.Environment{
@@ -61,6 +62,7 @@ func TestApplyQuickstartClaudeWithVSCodePluginSync(t *testing.T) {
 }
 
 func TestApplyQuickstartCodexBestPracticesAndRemoteCompactionName(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	snapDir := filepath.Join(t.TempDir(), "snaps")
 	env := envscan.Environment{
@@ -99,7 +101,7 @@ func TestApplyQuickstartCodexBestPracticesAndRemoteCompactionName(t *testing.T) 
 		`supports_websockets = false`,
 		`api_key_model_discovery = true`,
 		`untrusted_as_tool_output = false`,
-		`sandbox = "elevated"`,
+		`sandbox = "unelevated"`,
 	} {
 		if !strings.Contains(tomlRaw, want) {
 			t.Fatalf("Codex config.toml 缺少最佳实践字段 %s:\n%s", want, tomlRaw)
@@ -112,7 +114,70 @@ func TestApplyQuickstartCodexBestPracticesAndRemoteCompactionName(t *testing.T) 
 	}
 }
 
+func TestApplyQuickstartCodexWindowsSandboxSelection(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	snapDir := filepath.Join(t.TempDir(), "snaps")
+	env := envscan.Environment{
+		ID:      "windows:local",
+		Kind:    envscan.KindWindows,
+		HomeDir: home,
+	}
+
+	// 1. 显式选择 elevated 时写入 elevated
+	_, err := ApplyQuickstartConfig(QuickstartApplyRequest{
+		TargetID:            "codex",
+		Env:                 env,
+		ProviderID:          "nexus_llysc",
+		BaseURL:             "https://nexus.itssx.com/api/common/v1",
+		APIKey:              "sk-codex-1",
+		Model:               "gpt-5.4",
+		CodexWindowsSandbox: "elevated",
+	}, snapDir, 10)
+	if err != nil {
+		t.Fatalf("ApplyQuickstartConfig(elevated) 失败: %v", err)
+	}
+	cfgPath := filepath.Join(home, ".codex", "config.toml")
+	if got := mustReadFile(t, cfgPath); !strings.Contains(got, `sandbox = "elevated"`) {
+		t.Fatalf("期望写入 sandbox = \"elevated\"，实际:\n%s", got)
+	}
+
+	// 2. 留空时保留已有 [windows].sandbox
+	_, err = ApplyQuickstartConfig(QuickstartApplyRequest{
+		TargetID:   "codex",
+		Env:        env,
+		ProviderID: "nexus_llysc",
+		BaseURL:    "https://nexus.itssx.com/api/common/v1",
+		APIKey:     "sk-codex-2",
+		Model:      "gpt-5.4",
+	}, snapDir, 10)
+	if err != nil {
+		t.Fatalf("ApplyQuickstartConfig(preserve) 失败: %v", err)
+	}
+	if got := mustReadFile(t, cfgPath); !strings.Contains(got, `sandbox = "elevated"`) {
+		t.Fatalf("留空 CodexWindowsSandbox 应保留已有配置，实际:\n%s", got)
+	}
+
+	// 3. 显式切回 unelevated 时覆盖写回 unelevated
+	_, err = ApplyQuickstartConfig(QuickstartApplyRequest{
+		TargetID:            "codex",
+		Env:                 env,
+		ProviderID:          "nexus_llysc",
+		BaseURL:             "https://nexus.itssx.com/api/common/v1",
+		APIKey:              "sk-codex-3",
+		Model:               "gpt-5.4",
+		CodexWindowsSandbox: "unelevated",
+	}, snapDir, 10)
+	if err != nil {
+		t.Fatalf("ApplyQuickstartConfig(unelevated) 失败: %v", err)
+	}
+	if got := mustReadFile(t, cfgPath); !strings.Contains(got, `sandbox = "unelevated"`) {
+		t.Fatalf("期望写入 sandbox = \"unelevated\"，实际:\n%s", got)
+	}
+}
+
 func TestClaudeDesktop3PApplyMigrationAndRestore1P(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	localApp := filepath.Join(root, "LocalAppData")
 	roamingApp := filepath.Join(root, "RoamingAppData")
@@ -179,6 +244,7 @@ func TestClaudeDesktop3PApplyMigrationAndRestore1P(t *testing.T) {
 }
 
 func TestApplyQuickstartUniversalMultiClient(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	snapDir := filepath.Join(t.TempDir(), "snaps")
 	env := envscan.Environment{
@@ -220,6 +286,7 @@ func TestApplyQuickstartUniversalMultiClient(t *testing.T) {
 }
 
 func TestApplyQuickstartExtendedEcosystemTargets(t *testing.T) {
+	t.Parallel()
 	fileTargets := []struct {
 		id       string
 		baseURL  string
@@ -302,6 +369,7 @@ func TestApplyQuickstartExtendedEcosystemTargets(t *testing.T) {
 }
 
 func TestQuickstartManualAndHybridGuides(t *testing.T) {
+	t.Parallel()
 	env := envscan.Environment{ID: "windows:local", Kind: envscan.KindWindows, HomeDir: t.TempDir()}
 	for _, id := range []string{"copilot", "cursor", "trae_cn", "qoder", "jetbrains", "warp", "dyad"} {
 		if !IsQuickstartManualTarget(id) {
@@ -336,6 +404,7 @@ func TestQuickstartManualAndHybridGuides(t *testing.T) {
 }
 
 func TestQuickstartReviewRegressionsSecurityAtomicityAndSchemas(t *testing.T) {
+	t.Parallel()
 	// 1. [Issue #2] 单引号安全转义杜绝 PowerShell/Bash 命令注入
 	for _, kind := range []envscan.Kind{envscan.KindWindows, envscan.KindLinux} {
 		g := BuildQuickstartManualGuide(QuickstartApplyRequest{

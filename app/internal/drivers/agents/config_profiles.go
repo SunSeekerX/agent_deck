@@ -239,8 +239,8 @@ func RefreshAgentConfigFingerprint(agent *DiscoveredAgent) {
 }
 
 func computeAgentConfigFingerprints(agent DiscoveredAgent) (string, map[string]string) {
-	oauthSwitchMu.Lock()
-	defer oauthSwitchMu.Unlock()
+	oauthSwitchMu.RLock()
+	defer oauthSwitchMu.RUnlock()
 	targets, resolveErr := resolvedProfileTargets(agent, nil)
 	if resolveErr != nil {
 		return "", nil
@@ -330,6 +330,9 @@ func listConfigProfilesLocked(dataDir string) ([]ConfigProfile, error) {
 	if err := json.Unmarshal([]byte(plain), &disk); err != nil {
 		return nil, i18n.NewError("t_err_profiles_parse_vault", "Failed to parse config profiles vault", nil, err)
 	}
+	for i := range disk.Profiles {
+		populateConfigProfileFileHashes(&disk.Profiles[i])
+	}
 	sortConfigProfiles(disk.Profiles)
 	return disk.Profiles, nil
 }
@@ -351,7 +354,11 @@ func saveConfigProfilesLocked(dataDir string, list []ConfigProfile) error {
 	if err != nil {
 		return i18n.NewError("t_err_profiles_encrypt_vault", "Failed to encrypt config profiles vault", nil, err)
 	}
-	return appcfg.AtomicWriteFile(vp, []byte(enc), 0o600)
+	if err := appcfg.AtomicWriteFile(vp, []byte(enc), 0o600); err != nil {
+		return err
+	}
+	InvalidateAgentFileCache(vp)
+	return nil
 }
 
 func sortConfigProfiles(list []ConfigProfile) {
@@ -668,6 +675,7 @@ func CreateUpstreamConfigProfile(dataDir string, agent DiscoveredAgent, input Up
 		LastUsedAt:  now,
 		Files:       bundle,
 	}
+	populateConfigProfileFileHashes(&prof)
 
 	configProfilesMu.Lock()
 	defer configProfilesMu.Unlock()
@@ -712,6 +720,7 @@ func CaptureCurrentConfigProfile(dataDir string, agent DiscoveredAgent, name, no
 		LastUsedAt:  now,
 		Files:       bundle,
 	}
+	populateConfigProfileFileHashes(&prof)
 
 	configProfilesMu.Lock()
 	defer configProfilesMu.Unlock()
@@ -759,6 +768,7 @@ func UpdateConfigProfileFromCurrent(dataDir, profileID string, agent DiscoveredA
 		list[i].AuthSummary = authSummary
 		list[i].Fingerprint = ComputeConfigFilesFingerprint(bundle)
 		list[i].Files = bundle
+		populateConfigProfileFileHashes(&list[i])
 		list[i].UpdatedAt = now
 		list[i].LastUsedAt = now
 		updated := list[i]
@@ -831,7 +841,7 @@ func MatchActiveConfigProfile(agent DiscoveredAgent, profiles []ConfigProfile) *
 		p := profiles[i]
 		if strings.EqualFold(p.EnvID, agent.Env.ID) &&
 			strings.EqualFold(p.AgentID, agent.Spec.ID) &&
-			(p.Fingerprint == fp || profileMatchesFileHashes(p.Files, agent.ConfigFileFingerprints)) {
+			(p.Fingerprint == fp || profileMatchesPrecomputedFileHashes(p, agent.ConfigFileFingerprints)) {
 			matched := p
 			return &matched
 		}
@@ -849,6 +859,9 @@ func SwitchToConfigProfile(
 	profile ConfigProfile,
 	agent DiscoveredAgent,
 ) (SwitchConfigProfileResult, error) {
+	if agent.configDraft != nil {
+		return agent.configDraft.applyProfile(profile)
+	}
 	oauthSwitchMu.Lock()
 	defer oauthSwitchMu.Unlock()
 
@@ -883,6 +896,10 @@ func SwitchToConfigProfile(
 		)
 	}
 
+	return applyConfigProfileFiles(dataDir, snapDir, maxKeep, profile, agent, targets)
+}
+
+func applyConfigProfileFiles(dataDir, snapDir string, maxKeep int, profile ConfigProfile, agent DiscoveredAgent, targets []DiscoveredFile) (SwitchConfigProfileResult, error) {
 	type plannedFileOp struct {
 		pf         ConfigProfileFile
 		targetPath string
@@ -1104,6 +1121,13 @@ func SwitchToConfigProfile(
 		}
 	}
 
+	if len(writtenPaths) > 0 {
+		InvalidateAgentFileCache(writtenPaths...)
+	}
+	if len(removedPaths) > 0 {
+		InvalidateAgentFileCache(removedPaths...)
+	}
+
 	// 更新最近使用时间（非关键元数据，忽略临时不存在）
 	touchProfileLastUsed(dataDir, profile.ID, time.Now().UTC())
 
@@ -1142,8 +1166,8 @@ func touchProfileLastUsed(dataDir, profileID string, at time.Time) {
 }
 
 func captureLiveAgentBundle(agent DiscoveredAgent) ([]ConfigProfileFile, VisualConfig, string, string, error) {
-	oauthSwitchMu.Lock()
-	defer oauthSwitchMu.Unlock()
+	oauthSwitchMu.RLock()
+	defer oauthSwitchMu.RUnlock()
 	targets, targetErr := resolvedProfileTargets(agent, nil)
 	if targetErr != nil {
 		return nil, VisualConfig{}, "", "", targetErr

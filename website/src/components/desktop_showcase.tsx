@@ -1,5 +1,5 @@
 import { ArrowUpRight, Monitor, Sparkles } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { AppLocaleCode, SiteCopyShape } from '../data/locales_16'
 import type { DisplayScreenId } from '../scene/types'
 
@@ -21,19 +21,49 @@ const VALID_3D_SCREENS = new Set<string>([
 export function DesktopShowcase({ copy, onOpenIn3DDisplay }: DesktopShowcaseProps) {
   const t = copy.previews
   const [activeIndex, setActiveIndex] = useState(0)
-  const [tilt, setTilt] = useState({ rx: 0, ry: 0 })
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const frameRef = useRef<HTMLDivElement | null>(null)
+  const rafRef = useRef<number>(0)
+  const pointerPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 })
 
   const active = t.items[activeIndex] || t.items[0]
 
-  const handleMouseMove = (ev: React.MouseEvent<HTMLDivElement>) => {
-    const rect = ev.currentTarget.getBoundingClientRect()
-    const nx = (ev.clientX - rect.left) / rect.width - 0.5
-    const ny = (ev.clientY - rect.top) / rect.height - 0.5
-    setTilt({ rx: -ny * 6.5, ry: nx * 8.0 })
+  useEffect(() => {
+    return () => {
+      if (rafRef.current) {
+        window.cancelAnimationFrame(rafRef.current)
+        rafRef.current = 0
+      }
+    }
+  }, [])
+
+  const handlePointerMove = (ev: React.PointerEvent<HTMLDivElement>) => {
+    pointerPosRef.current.x = ev.clientX
+    pointerPosRef.current.y = ev.clientY
+    if (rafRef.current !== 0) return
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = 0
+      const frame = frameRef.current
+      const host = containerRef.current
+      if (!frame || !host) return
+      const rect = host.getBoundingClientRect()
+      if (rect.width <= 0 || rect.height <= 0) return
+      const nx = (pointerPosRef.current.x - rect.left) / rect.width - 0.5
+      const ny = (pointerPosRef.current.y - rect.top) / rect.height - 0.5
+      const rx = (-ny * 6.5).toFixed(2)
+      const ry = (nx * 8.0).toFixed(2)
+      frame.style.transform = `rotateX(${rx}deg) rotateY(${ry}deg)`
+    })
   }
 
-  const handleMouseLeave = () => {
-    setTilt({ rx: 0, ry: 0 })
+  const handlePointerLeave = () => {
+    if (rafRef.current !== 0) {
+      window.cancelAnimationFrame(rafRef.current)
+      rafRef.current = 0
+    }
+    if (frameRef.current) {
+      frameRef.current.style.transform = 'rotateX(0deg) rotateY(0deg)'
+    }
   }
 
   return (
@@ -76,15 +106,16 @@ export function DesktopShowcase({ copy, onOpenIn3DDisplay }: DesktopShowcaseProp
         {/* 3D Perspective Bezel Showcase Frame */}
         <div className="mt-6 grid items-center gap-6 lg:grid-cols-12">
           <div
+            ref={containerRef}
             className="min-w-0 lg:col-span-8"
             style={{ perspective: '1600px' }}
-            onMouseMove={handleMouseMove}
-            onMouseLeave={handleMouseLeave}
+            onPointerMove={handlePointerMove}
+            onPointerLeave={handlePointerLeave}
           >
             <div
-              className="relative overflow-hidden rounded-2xl border border-[var(--border-hover)] bg-[#0b101b] p-2 shadow-2xl transition-transform duration-200 ease-out"
+              ref={frameRef}
+              className="relative overflow-hidden rounded-2xl border border-[var(--border-hover)] bg-[#0b101b] p-2 shadow-2xl transition-transform duration-200 ease-out will-change-transform"
               style={{
-                transform: `rotateX(${tilt.rx}deg) rotateY(${tilt.ry}deg)`,
                 transformStyle: 'preserve-3d',
               }}
             >

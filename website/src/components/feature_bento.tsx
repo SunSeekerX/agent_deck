@@ -10,7 +10,8 @@ import {
 } from 'lucide-react'
 import { useState } from 'react'
 import { OFFICIAL_PROTOCOLS, SUPPORTED_LANGUAGES } from '../data/architecture_data'
-import { pickZhOrEn, type AppLocaleCode, type SiteCopyShape } from '../data/locales_16'
+import type { AppLocaleCode, SiteCopyShape } from '../data/locales_16'
+import { getLocaleDetails } from '../data/locale_details'
 import { getSectionUiExtras } from '../data/locale_ui_extras'
 
 interface FeatureBentoProps {
@@ -20,6 +21,7 @@ interface FeatureBentoProps {
 
 export function FeatureBento({ localeCode, copy }: FeatureBentoProps) {
   const b = getSectionUiExtras(localeCode).bento
+  const details = getLocaleDetails(localeCode)
   const t = copy.bento
   const [srcProto, setSrcProto] = useState(0)
   const [dstProto, setDstProto] = useState(1)
@@ -135,7 +137,7 @@ export function FeatureBento({ localeCode, copy }: FeatureBentoProps) {
                 <span style={{ color: targetItem.accentHex }}>{targetItem.name}</span>
               </div>
               <div className="text-[11.5px] text-[var(--text-secondary)]">
-                {pickZhOrEn(localeCode, targetItem.featuresZh, targetItem.featuresEn)}
+                {details.protocols[targetItem.id]}
               </div>
             </div>
           </div>

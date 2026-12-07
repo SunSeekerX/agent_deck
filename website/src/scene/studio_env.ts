@@ -1,18 +1,10 @@
 import * as THREE from 'three'
 import type { SiteTheme } from './types'
 
-/**
- * Generates an offline, high-contrast procedural Studio Softbox PMREM environment map
- * so brushed titanium, machined bevels, and sapphire crystal glass exhibit realistic
- * specular highlights without downloading any external .hdr files.
- */
-export function buildStudioEnvironment(
-  renderer: THREE.WebGLRenderer,
+function buildStudioEnvironmentWithPmrem(
+  pmrem: THREE.PMREMGenerator,
   theme: SiteTheme
 ): THREE.WebGLRenderTarget {
-  const pmrem = new THREE.PMREMGenerator(renderer)
-  pmrem.compileEquirectangularShader()
-
   const envScene = new THREE.Scene()
   const isLight = theme === 'light'
 
@@ -59,7 +51,6 @@ export function buildStudioEnvironment(
   }
 
   const renderTarget = pmrem.fromScene(envScene, 0.035)
-  pmrem.dispose()
 
   envScene.traverse((obj) => {
     if (obj instanceof THREE.Mesh) {
@@ -73,4 +64,70 @@ export function buildStudioEnvironment(
   })
 
   return renderTarget
+}
+
+/**
+ * Generates an offline, high-contrast procedural Studio Softbox PMREM environment map
+ * so brushed titanium, machined bevels, and sapphire crystal glass exhibit realistic
+ * specular highlights without downloading any external .hdr files.
+ */
+export function buildStudioEnvironment(
+  renderer: THREE.WebGLRenderer,
+  theme: SiteTheme
+): THREE.WebGLRenderTarget {
+  const pmrem = new THREE.PMREMGenerator(renderer)
+  const renderTarget = buildStudioEnvironmentWithPmrem(pmrem, theme)
+  pmrem.dispose()
+  return renderTarget
+}
+
+export interface StudioEnvironmentCache {
+  get: (theme: SiteTheme) => THREE.Texture
+  warm: (theme: SiteTheme) => void
+  dispose: () => void
+}
+
+/**
+ * Dual-theme PMREM cache: bakes the active theme synchronously on Frame 0, reuses the same
+ * PMREMGenerator to bake the opposite theme lazily (or during idle), then disposes the
+ * generator immediately. All subsequent dark <-> light switches are O(1) texture swaps.
+ */
+export function createStudioEnvironmentCache(
+  renderer: THREE.WebGLRenderer
+): StudioEnvironmentCache {
+  const targets: Partial<Record<SiteTheme, THREE.WebGLRenderTarget>> = {}
+  let pmrem: THREE.PMREMGenerator | null = null
+  let disposed = false
+
+  const ensure = (theme: SiteTheme): THREE.WebGLRenderTarget => {
+    const existing = targets[theme]
+    if (existing) return existing
+    if (!pmrem) {
+      pmrem = new THREE.PMREMGenerator(renderer)
+    }
+    const target = buildStudioEnvironmentWithPmrem(pmrem, theme)
+    targets[theme] = target
+    if (targets.dark && targets.light && pmrem) {
+      pmrem.dispose()
+      pmrem = null
+    }
+    return target
+  }
+
+  return {
+    get: (theme: SiteTheme) => ensure(theme).texture,
+    warm: (theme: SiteTheme) => {
+      if (disposed || targets[theme]) return
+      ensure(theme)
+    },
+    dispose: () => {
+      disposed = true
+      pmrem?.dispose()
+      pmrem = null
+      targets.dark?.dispose()
+      targets.light?.dispose()
+      targets.dark = undefined
+      targets.light = undefined
+    },
+  }
 }

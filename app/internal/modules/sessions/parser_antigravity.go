@@ -29,20 +29,12 @@ func scanAntigravity(env envscan.Environment) []SessionMeta {
 
 func scanAntigravityCached(env envscan.Environment, cache *scanCache) []SessionMeta {
 	roots := discoverAntigravityRoots(env)
-	type agyCand struct {
-		id         string
-		sourcePath string // 完整详情优先使用 transcript_full.jsonl
-		metaPath   string // 元数据快速扫描优先使用紧凑版 transcript.jsonl，避免扫描期读取超大全文
-		resumable  bool
-		size       int64
-		mtimeMs    int64
+	type agyDirCand struct {
+		id        string
+		logsDir   string
+		resumable bool
 	}
-	var (
-		results []SessionMeta
-		misses  []agyCand
-		seen    = make(map[string]bool)
-	)
-
+	var dirCands []agyDirCand
 	for _, spec := range roots {
 		entries, err := os.ReadDir(spec.brainDir)
 		if err != nil {
@@ -53,60 +45,118 @@ func scanAntigravityCached(env envscan.Environment, cache *scanCache) []SessionM
 				continue
 			}
 			id := entry.Name()
-			if !isValidAntigravityID(id) || seen[id] {
+			if !isValidAntigravityID(id) {
 				continue
 			}
-			logsDir := filepath.Join(spec.brainDir, id, ".system_generated", "logs")
-			sourcePath, metaPath, size, mtimeMs := pickAntigravityTranscriptFiles(logsDir)
-			if sourcePath == "" {
-				continue
-			}
-			seen[id] = true
-			if cached, ok := cache.hit(env, sourcePath, size, mtimeMs); ok {
-				results = append(results, cached)
-				continue
-			}
-			misses = append(misses, agyCand{
-				id:         id,
-				sourcePath: sourcePath,
-				metaPath:   metaPath,
-				resumable:  spec.resumable,
-				size:       size,
-				mtimeMs:    mtimeMs,
+			dirCands = append(dirCands, agyDirCand{
+				id:        id,
+				logsDir:   filepath.Join(spec.brainDir, id, ".system_generated", "logs"),
+				resumable: spec.resumable,
 			})
 		}
+	}
+	if len(dirCands) == 0 {
+		return nil
+	}
+
+	type agyCand struct {
+		id         string
+		sourcePath string // 完整详情优先使用 transcript_full.jsonl
+		metaPath   string // 元数据快速扫描优先使用紧凑版 transcript.jsonl，避免扫描期读取超大全文
+		resumable  bool
+		size       int64
+		mtimeMs    int64
+	}
+	probed := make([]agyCand, len(dirCands))
+	if len(dirCands) == 1 {
+		dc := dirCands[0]
+		src, mp, sz, mt := pickAntigravityTranscriptFiles(dc.logsDir)
+		probed[0] = agyCand{id: dc.id, sourcePath: src, metaPath: mp, resumable: dc.resumable, size: sz, mtimeMs: mt}
+	} else {
+		statWorkers := 8
+		if len(dirCands) < statWorkers {
+			statWorkers = len(dirCands)
+		}
+		statJobs := make(chan int, len(dirCands))
+		var statWG sync.WaitGroup
+		for w := 0; w < statWorkers; w++ {
+			statWG.Add(1)
+			go func() {
+				defer statWG.Done()
+				for idx := range statJobs {
+					dc := dirCands[idx]
+					src, mp, sz, mt := pickAntigravityTranscriptFiles(dc.logsDir)
+					probed[idx] = agyCand{
+						id:         dc.id,
+						sourcePath: src,
+						metaPath:   mp,
+						resumable:  dc.resumable,
+						size:       sz,
+						mtimeMs:    mt,
+					}
+				}
+			}()
+		}
+		for i := range dirCands {
+			statJobs <- i
+		}
+		close(statJobs)
+		statWG.Wait()
+	}
+
+	var (
+		results []SessionMeta
+		misses  []agyCand
+		seen    = make(map[string]bool, len(probed))
+	)
+	for _, cand := range probed {
+		if cand.sourcePath == "" || seen[cand.id] {
+			continue
+		}
+		seen[cand.id] = true
+		if cached, ok := cache.hit(env, cand.sourcePath, cand.size, cand.mtimeMs); ok {
+			results = append(results, cached)
+			continue
+		}
+		misses = append(misses, cand)
 	}
 	if len(misses) == 0 {
 		return results
 	}
 
-	workers := 8
-	if len(misses) < workers {
-		workers = len(misses)
-	}
-	jobs := make(chan agyCand, len(misses))
-	var (
-		wg sync.WaitGroup
-		mu sync.Mutex
-	)
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for cand := range jobs {
-				if meta, ok := parseAntigravityMetaFast(env, cand.id, cand.sourcePath, cand.metaPath, cand.resumable, cand.size, cand.mtimeMs); ok {
-					mu.Lock()
-					results = append(results, meta)
-					mu.Unlock()
+	missMetas := make([]SessionMeta, len(misses))
+	missOK := make([]bool, len(misses))
+	if len(misses) == 1 {
+		cand := misses[0]
+		missMetas[0], missOK[0] = parseAntigravityMetaFast(env, cand.id, cand.sourcePath, cand.metaPath, cand.resumable, cand.size, cand.mtimeMs)
+	} else {
+		workers := 8
+		if len(misses) < workers {
+			workers = len(misses)
+		}
+		jobs := make(chan int, len(misses))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					cand := misses[idx]
+					missMetas[idx], missOK[idx] = parseAntigravityMetaFast(env, cand.id, cand.sourcePath, cand.metaPath, cand.resumable, cand.size, cand.mtimeMs)
 				}
-			}
-		}()
+			}()
+		}
+		for i := range misses {
+			jobs <- i
+		}
+		close(jobs)
+		wg.Wait()
 	}
-	for _, cand := range misses {
-		jobs <- cand
+	for i, ok := range missOK {
+		if ok {
+			results = append(results, missMetas[i])
+		}
 	}
-	close(jobs)
-	wg.Wait()
 	return results
 }
 

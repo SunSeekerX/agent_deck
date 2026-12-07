@@ -590,6 +590,74 @@ func TestP2ClaudeHooksPermissionsAndCodexSecurityWithRollback(t *testing.T) {
 	}
 }
 
+func TestCodexSecurityWindowsSandboxRoundTripAndValidation(t *testing.T) {
+	snapDir := filepath.Join(t.TempDir(), "snapshots")
+	codexPath := filepath.Join(t.TempDir(), ".codex", "config.toml")
+	orig := strings.Join([]string{
+		`# keep comment`,
+		`approval_policy = "on-request"`,
+		`sandbox_mode = "workspace-write"`,
+		``,
+		`[windows]`,
+		`sandbox = "elevated"`,
+		``,
+		`[mcp_servers.fs]`,
+		`command = "npx"`,
+		``,
+	}, "\n")
+	p2MustWriteFile(t, codexPath, orig)
+
+	loaded, err := LoadCodexSecurityConfig(codexPath)
+	if err != nil {
+		t.Fatalf("LoadCodexSecurityConfig failed: %v", err)
+	}
+	if loaded.WindowsSandbox != "elevated" {
+		t.Fatalf("expected WindowsSandbox=elevated, got %q", loaded.WindowsSandbox)
+	}
+
+	// 1. 切换为 unelevated 保留注释与其余节
+	loaded.WindowsSandbox = "unelevated"
+	rep, err := SaveCodexSecurityConfig(codexPath, loaded, snapDir, 10)
+	if err != nil || !rep.Success {
+		t.Fatalf("SaveCodexSecurityConfig(unelevated) failed: rep=%+v err=%v", rep, err)
+	}
+	saved := p2MustReadFile(t, codexPath)
+	if !strings.Contains(saved, "# keep comment") ||
+		!strings.Contains(saved, "[mcp_servers.fs]") ||
+		!strings.Contains(saved, `sandbox = "unelevated"`) {
+		t.Fatalf("unexpected saved config:\n%s", saved)
+	}
+
+	// 2. 兼容官方企业托管值 mxc
+	loaded.WindowsSandbox = "mxc"
+	if rep, err := SaveCodexSecurityConfig(codexPath, loaded, snapDir, 10); err != nil || !rep.Success {
+		t.Fatalf("SaveCodexSecurityConfig(mxc) failed: rep=%+v err=%v", rep, err)
+	}
+
+	// 3. 置空删除 [windows].sandbox
+	loaded.WindowsSandbox = ""
+	if rep, err := SaveCodexSecurityConfig(codexPath, loaded, snapDir, 10); err != nil || !rep.Success {
+		t.Fatalf("SaveCodexSecurityConfig(default) failed: rep=%+v err=%v", rep, err)
+	}
+	reloaded, err := LoadCodexSecurityConfig(codexPath)
+	if err != nil {
+		t.Fatalf("reload failed: %v", err)
+	}
+	if reloaded.WindowsSandbox != "" {
+		t.Fatalf("expected cleared WindowsSandbox, got %q", reloaded.WindowsSandbox)
+	}
+
+	// 4. 非法值直接拒绝且不覆写文件
+	beforeInvalid := p2MustReadFile(t, codexPath)
+	reloaded.WindowsSandbox = "invalid-mode"
+	if _, err := SaveCodexSecurityConfig(codexPath, reloaded, snapDir, 10); err == nil {
+		t.Fatalf("expected invalid [windows].sandbox to fail validation")
+	}
+	if after := p2MustReadFile(t, codexPath); after != beforeInvalid {
+		t.Fatalf("invalid save should not modify file")
+	}
+}
+
 func TestClaudeSecuritySavePreservesAllHookTypesAndExtraFields(t *testing.T) {
 	snapDir := filepath.Join(t.TempDir(), "snapshots")
 	claudePath := filepath.Join(t.TempDir(), ".claude", "settings.json")

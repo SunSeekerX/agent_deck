@@ -2,14 +2,19 @@ package modelfetch
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"agent_deck/internal/core/config"
@@ -66,18 +71,35 @@ func FetchModels(ctx context.Context, req FetchRequest) (FetchResult, error) {
 	client := safeAPIClient(req.Client, timeout)
 
 	authStyles := authStylesForProtocol(req.Protocol, apiKey)
+	deadHosts := make(map[string]bool, 2)
 	var lastErr error
 
 	for _, candidateURL := range candidates {
+		if ctx.Err() != nil {
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break
+		}
+		hostKey := candidateHostKey(candidateURL)
+		if hostKey != "" && deadHosts[hostKey] {
+			continue
+		}
 		for _, authStyle := range authStyles {
 			start := time.Now()
-			res, status, ferr := fetchModelsFromURL(ctx, client, candidateURL, req.Protocol, apiKey, authStyle, req.CustomHeaders, req.IncludeNonChat)
+			res, status, deadHost, ferr := fetchModelsFromURL(ctx, client, candidateURL, req.Protocol, apiKey, authStyle, req.CustomHeaders, req.IncludeNonChat)
 			if ferr == nil {
 				res.UsedURL = candidateURL
 				res.LatencyMs = int(time.Since(start).Milliseconds())
 				return res, nil
 			}
 			lastErr = ferr
+			if deadHost {
+				if hostKey != "" {
+					deadHosts[hostKey] = true
+				}
+				break
+			}
 			// 仅当 401/403 且当前协议允许切换鉴权头（如 Anthropic Bearer <-> x-api-key）时继续试下一种 authStyle
 			if status == http.StatusUnauthorized || status == http.StatusForbidden {
 				continue
@@ -95,6 +117,73 @@ func FetchModels(ctx context.Context, req FetchRequest) (FetchResult, error) {
 		lastErr = errors.New("failed to fetch models from all candidate endpoints")
 	}
 	return FetchResult{}, lastErr
+}
+
+func candidateHostKey(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return strings.ToLower(u.Host)
+}
+
+// isTransportDeadHostError reports whether err represents a host-level unreachability
+// failure (DNS lookup, TCP dial failure / connection refused / unreachable route, or TLS
+// handshake/certificate failure) indicating the host itself cannot be reached.
+// Per-endpoint HTTP response/header timeouts (Client.Timeout, context.DeadlineExceeded,
+// read timeouts after TCP connect) MUST return false so healthy sibling endpoints on the
+// same host can still be attempted.
+func isTransportDeadHostError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		if opErr.Op == "dial" {
+			return true
+		}
+		if opErr.Err != nil {
+			lowOp := strings.ToLower(opErr.Err.Error())
+			if strings.Contains(lowOp, "connection refused") ||
+				strings.Contains(lowOp, "actively refused") ||
+				strings.Contains(lowOp, "no route to host") ||
+				strings.Contains(lowOp, "network is unreachable") ||
+				strings.Contains(lowOp, "host is unreachable") ||
+				strings.Contains(lowOp, "no such host") {
+				return true
+			}
+		}
+	}
+	var tlsRecErr tls.RecordHeaderError
+	if errors.As(err, &tlsRecErr) {
+		return true
+	}
+	var unknownAuthErr x509.UnknownAuthorityError
+	if errors.As(err, &unknownAuthErr) {
+		return true
+	}
+	var hostErr x509.HostnameError
+	if errors.As(err, &hostErr) {
+		return true
+	}
+	var certInvalidErr x509.CertificateInvalidError
+	if errors.As(err, &certInvalidErr) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "no such host") ||
+		strings.Contains(low, "connection refused") ||
+		strings.Contains(low, "actively refused") ||
+		strings.Contains(low, "no route to host") ||
+		strings.Contains(low, "network is unreachable") ||
+		strings.Contains(low, "host is unreachable") ||
+		strings.Contains(low, "dial tcp") ||
+		strings.Contains(low, "tls:") ||
+		strings.Contains(low, "x509:")
 }
 
 // BuildModelsURLCandidates 根据 BaseURL 与协议生成去重后的候选模型发现端点列表
@@ -215,7 +304,7 @@ func fetchModelsFromURL(
 	authStyle authHeaderStyle,
 	customHeaders map[string]string,
 	includeNonChat bool,
-) (FetchResult, int, error) {
+) (FetchResult, int, bool, error) {
 	byID := map[string]ModelInfo{}
 	seenCursors := map[string]bool{}
 	nextCursor := ""
@@ -225,11 +314,22 @@ func fetchModelsFromURL(
 	for page := 0; page < maxModelPages; page++ {
 		pageURL, err := appendCursorParam(firstURL, proto, nextCursor)
 		if err != nil {
-			return FetchResult{}, 0, err
+			return FetchResult{}, 0, false, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
+		var tcpConnected atomic.Bool
+		traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			ConnectDone: func(_, _ string, cerr error) {
+				if cerr == nil {
+					tcpConnected.Store(true)
+				}
+			},
+			GotConn: func(_ httptrace.GotConnInfo) {
+				tcpConnected.Store(true)
+			},
+		})
+		req, err := http.NewRequestWithContext(traceCtx, http.MethodGet, pageURL, nil)
 		if err != nil {
-			return FetchResult{}, 0, err
+			return FetchResult{}, 0, false, err
 		}
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", "AgentDeck-ModelFetch/1.0")
@@ -252,22 +352,23 @@ func fetchModelsFromURL(
 
 		resp, err := client.Do(req)
 		if err != nil {
-			return FetchResult{}, 0, fmt.Errorf("request failed: %s", redactSecret(err.Error(), apiKey))
+			deadHost := !tcpConnected.Load() && isTransportDeadHostError(err)
+			return FetchResult{}, 0, deadHost, fmt.Errorf("request failed: %s", redactSecret(err.Error(), apiKey))
 		}
 		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
 		_ = resp.Body.Close()
 		if rerr != nil {
-			return FetchResult{}, resp.StatusCode, fmt.Errorf("read response failed: %w", rerr)
+			return FetchResult{}, resp.StatusCode, false, fmt.Errorf("read response failed: %w", rerr)
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			snippet := truncateSnippet(redactSecret(string(body), apiKey), maxErrorBodyLen)
-			return FetchResult{}, resp.StatusCode, fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet)
+			return FetchResult{}, resp.StatusCode, false, fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet)
 		}
 
 		parsed, perr := parseModelsPage(body, proto, includeNonChat)
 		if perr != nil {
-			return FetchResult{}, resp.StatusCode, perr
+			return FetchResult{}, resp.StatusCode, false, perr
 		}
 		filteredNonChat += parsed.filteredNonChat
 		if parsed.scoped {
@@ -308,7 +409,7 @@ func fetchModelsFromURL(
 		Models:          models,
 		FilteredNonChat: filteredNonChat,
 		ProtocolScoped:  protocolScoped,
-	}, http.StatusOK, nil
+	}, http.StatusOK, false, nil
 }
 
 type parsedModelPage struct {

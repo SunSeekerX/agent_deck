@@ -86,6 +86,7 @@ func (m *Module) relocateRenamedDiskRoots(target disklens.ScanTarget, oldPath, n
 	if !ok {
 		return
 	}
+	m.stopDiskFlatSearchLocked()
 	newPath := disklens.JoinTargetPath(target, parent, newName)
 	rebase := func(p string) (string, bool) {
 		rel, contained := disklens.RelativeTargetPath(target, oldPath, p)

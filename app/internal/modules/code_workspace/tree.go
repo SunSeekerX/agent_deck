@@ -41,43 +41,8 @@ var searchSkipDirs = map[string]bool{
 
 // ListDirEntries 按需读取单层目录内容（目录置前、字母排序，绝不递归扫全盘）
 func ListDirEntries(dirPath string, showHidden bool) ([]DirEntry, error) {
-	clean := filepath.Clean(strings.TrimSpace(dirPath))
-	if clean == "" || clean == "." {
-		return nil, fmt.Errorf("directory path is empty")
-	}
-	rawEntries, err := os.ReadDir(clean)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]DirEntry, 0, len(rawEntries))
-	for _, de := range rawEntries {
-		name := de.Name()
-		hidden := strings.HasPrefix(name, ".")
-		if !showHidden && name == ".git" {
-			continue
-		}
-		var size int64
-		if !de.IsDir() {
-			if info, ierr := de.Info(); ierr == nil {
-				size = info.Size()
-			}
-		}
-		out = append(out, DirEntry{
-			Name:   name,
-			Path:   filepath.Join(clean, name),
-			IsDir:  de.IsDir(),
-			Size:   size,
-			Ext:    strings.ToLower(filepath.Ext(name)),
-			Hidden: hidden,
-		})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].IsDir != out[j].IsDir {
-			return out[i].IsDir
-		}
-		return NaturalLess(out[i].Name, out[j].Name)
-	})
-	return out, nil
+	entries, _, err := ListDirEntriesWithMeta(dirPath, showHidden)
+	return entries, err
 }
 
 // SearchWorkspaceFiles 在给定项目列表中有界检索匹配文件（自动跳过 node_modules / .git / target 等重目录）

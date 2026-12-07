@@ -44,11 +44,22 @@ type Module struct {
 	ruleFiles      []model.RuleFile
 	skills         []model.SkillEntry
 
+	// 配置方案按 (envID, agentID) 预构建索引，避免 View() 中 O(A × P) 线性遍历
+	configProfilesByAgent    map[string][]registry.ConfigProfile
+	configProfilesIndexLen   int
+	configProfilesIndexFirst *registry.ConfigProfile
+
 	// 扫描状态
 	scanning   bool
 	scanStage  string
 	scanSeq    uint64
 	discoverFn func([]envscan.Environment, []appcfg.CustomConfigEntry, map[string]string) []registry.DiscoveredAgent
+
+	// 后台重启与 0Hz Tick 需求判定原子快照
+	restartingAgentCount atomic.Int32
+	gracefulRestartFn    func(registry.AgentSpec) error
+	tickDemo             atomic.Bool
+	tickWatchIntervalSec atomic.Int32
 
 	// 版本探测与更新追踪状态
 	agentVersionGen         uint64
@@ -83,19 +94,25 @@ type Module struct {
 	editorWatchClosed  bool
 
 	// 模态弹窗与内联端点工具状态
-	profileModal       configProfileModalState
-	agentUpdateModal   agentUpdateModalState
-	customCfgModal     customConfigModalState
+	profileModal        configProfileModalState
+	agentUpdateModal    agentUpdateModalState
+	customCfgModal      customConfigModalState
 	clientReloadModal   clientReloadModalState
 	clientReloadPlanSeq uint64
 	pendingReloadPlan   *registry.ClientReloadPlan
 	clientReloadEvalFn  func(registry.ClientReloadRequest) registry.ClientReloadPlan
 	clientReloadExecFn  func(registry.AffectedRunningClient, registry.ClientActionMode, envscan.Environment) registry.ClientReloadActionResult
-	editorTools        endpointToolState
-	profileTools       endpointToolState
+	editorTools         endpointToolState
+	profileTools        endpointToolState
 
 	// 演示模式内存态文件映射
 	demoFiles map[string]string
+
+	// 按子域拆分的细粒度响应式版本号（彻底替代粗粒度全局 UIRev 串扰）
+	listRev    uikit.Rev
+	editorRev  uikit.Rev
+	modalRev   uikit.Rev
+	versionRev uikit.Rev
 
 	// 事件总线退订句柄
 	unsubLocale     func()
@@ -105,14 +122,34 @@ type Module struct {
 	unsubRemoteSync func()
 }
 
+func (m *Module) bumpList() {
+	m.listRev.Bump()
+	uikit.BumpChrome()
+}
+
+func (m *Module) bumpEditor() {
+	m.syncEditorBasicDraft()
+	m.editorRev.Bump()
+}
+
+func (m *Module) bumpModal() {
+	m.modalRev.Bump()
+}
+
+func (m *Module) bumpVersions() {
+	m.versionRev.Bump()
+	m.listRev.Bump()
+}
+
 var (
-	_ host.Feature            = (*Module)(nil)
-	_ host.OverlayProvider    = (*Module)(nil)
-	_ host.LifecycleHook      = (*Module)(nil)
-	_ host.BackgroundTicker   = (*Module)(nil)
-	_ host.CommandProvider    = (*Module)(nil)
-	_ host.RouteReceiver      = (*Module)(nil)
-	_ host.DemoLoader         = (*Module)(nil)
+	_ host.Feature              = (*Module)(nil)
+	_ host.OverlayProvider      = (*Module)(nil)
+	_ host.LifecycleHook        = (*Module)(nil)
+	_ host.BackgroundTicker     = (*Module)(nil)
+	_ host.TickNeedChecker      = (*Module)(nil)
+	_ host.CommandProvider      = (*Module)(nil)
+	_ host.RouteReceiver        = (*Module)(nil)
+	_ host.DemoLoader           = (*Module)(nil)
 	_ registry.AgentRuntimePort = (*Module)(nil)
 	_ registry.ClientReloadPort = (*Module)(nil)
 	_ host.EditorPort           = (*Module)(nil)
@@ -211,20 +248,30 @@ func (m *Module) Init(h host.HostContext) error {
 	host.ProvideService[registry.ClientReloadPort](h, m)
 	m.registerRemoteFileRollback()
 	m.mcpServers = append([]appcfg.MCPServerConfig(nil), h.Config().MCPServers...)
+	m.syncTickConfigAtoms()
 
 	if bus := h.Events(); bus != nil {
 		m.unsubLocale = uistore.Subscribe(bus, func(_ host.LocaleChangedEvent) {
 			if m.isDemo() {
 				m.RefreshDemoLocalizedData()
 			}
+			m.listRev.Bump()
+			m.editorRev.Bump()
+			m.modalRev.Bump()
 		})
 		m.unsubConfig = uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
 			if m.host != nil {
 				m.mcpServers = append([]appcfg.MCPServerConfig(nil), m.host.Config().MCPServers...)
 			}
+			m.syncTickConfigAtoms()
+			m.listRev.Bump()
+			m.editorRev.Bump()
+			m.modalRev.Bump()
 		})
 		m.unsubGateway = uistore.Subscribe(bus, func(_ host.GatewayStateChangedEvent) {
 			// 网关启停时保持界面立即响应，无需同步阻塞扫描
+			m.listRev.Bump()
+			m.editorRev.Bump()
 		})
 		m.unsubRefresh = uistore.Subscribe(bus, func(ev host.RefreshRequestedEvent) {
 			if m.isDemo() {
@@ -248,6 +295,7 @@ func (m *Module) Init(h host.HostContext) error {
 	if dataDir := m.dataDir(); dataDir != "" {
 		if profs, err := registry.ListConfigProfiles(dataDir); err == nil {
 			m.configProfiles = profs
+			m.rebuildConfigProfilesIndexLocked()
 		}
 		if accs, err := registry.ListSavedAccounts(dataDir); err == nil {
 			m.savedAccounts = accs
@@ -257,12 +305,11 @@ func (m *Module) Init(h host.HostContext) error {
 }
 
 // Render 渲染「Agent 配置管理」主页面视图。
-func (m *Module) Render(c *ui.Context, p uikit.Palette) {
-	m.syncEditorWatchSnapshot()
-	m.renderAgentsModule(c, p)
+func (m *Module) Render(p uikit.Palette) {
+	m.renderAgentsModule(p)
 }
 
-// RegisterOverlays 向宿主统一浮层栈注册编辑抽屉、配置方案弹窗、官方更新弹窗与自定义配置纳管弹窗。
+// RegisterOverlays 向宿主统一浮层栈注册编辑弹窗、配置方案弹窗、官方更新弹窗与自定义配置纳管弹窗。
 func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 	if stack == nil {
 		return
@@ -278,8 +325,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if !m.editorDrawer.Open {
 				return false
 			}
-			m.editorDrawer.Open = false
-			m.syncEditorWatchSnapshot()
+			m.CloseEditorDrawer()
 			return true
 		},
 		Render: m.renderEditorDrawer,
@@ -296,6 +342,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 				return false
 			}
 			m.profileModal.Open = false
+			m.bumpModal()
 			return true
 		},
 		Render: m.renderConfigProfileModal,
@@ -312,6 +359,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 				return false
 			}
 			m.agentUpdateModal.Open = false
+			m.bumpModal()
 			return true
 		},
 		Render: m.renderAgentUpdateModal,
@@ -328,6 +376,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 				return false
 			}
 			m.customCfgModal.Open = false
+			m.bumpModal()
 			return true
 		},
 		Render: m.renderCustomConfigModal,
@@ -389,6 +438,49 @@ func (m *Module) Shutdown(_ context.Context) error {
 	return nil
 }
 
+func (m *Module) syncTickConfigAtoms() {
+	m.tickDemo.Store(m.isDemo())
+	interval := m.cfg().WatchIntervalSec
+	if interval < 2 {
+		interval = 4
+	} else if interval > 60 {
+		interval = 60
+	}
+	m.tickWatchIntervalSec.Store(int32(interval))
+}
+
+func (m *Module) hasActiveEditorWatch() bool {
+	m.editorWatchMu.Lock()
+	active := !m.editorWatchClosed && m.editorWatchOpen && !m.editorWatchRem &&
+		m.editorWatchPath != "" && !m.editorWatchMtime.IsZero()
+	m.editorWatchMu.Unlock()
+	return active
+}
+
+// NeedsUITick 实现 host.TickNeedChecker：空闲状态返回 false（0Hz 零唤醒），
+// 仅在编辑抽屉监听本地文件到期、存在待复检官方更新或存在后台优雅重启任务时才允许唤醒 OnTick。
+func (m *Module) NeedsUITick(_ time.Time, tick uint64) bool {
+	if m == nil || m.tickDemo.Load() {
+		return false
+	}
+	if m.restartingAgentCount.Load() > 0 {
+		return true
+	}
+	if tick > 0 && tick%5 == 0 && m.pendingAgentUpdateCount.Load() > 0 {
+		return true
+	}
+	watchInterval := int(m.tickWatchIntervalSec.Load())
+	if watchInterval < 2 {
+		watchInterval = 4
+	} else if watchInterval > 60 {
+		watchInterval = 60
+	}
+	if tick > 0 && tick%uint64(watchInterval) == 0 && m.hasActiveEditorWatch() {
+		return true
+	}
+	return false
+}
+
 // OnTick 响应宿主低频后台节拍：按 WatchIntervalSec 检测编辑抽屉文件外部改动，并定期复检待追踪的官方更新。
 func (m *Module) OnTick(_ time.Time, tickCount int) {
 	if m.host == nil || m.isDemo() {
@@ -424,6 +516,8 @@ func (m *Module) OnNavigate(payload any) {
 				m.loadEditorFileAt(v.FileIndex)
 			}
 		}
+		m.bumpList()
+		m.bumpEditor()
 	case *RoutePayload:
 		if v != nil {
 			m.OnNavigate(*v)
@@ -442,13 +536,16 @@ func (m *Module) OnNavigate(payload any) {
 		switch strings.ToLower(trimmed) {
 		case "custom_config", "custom_configs":
 			m.OpenCustomConfigModal(-1)
+			m.bumpModal()
 			return
 		case "all", "windows", "wsl", "ssh":
 			m.agentEnvFilter = strings.ToLower(trimmed)
+			m.bumpList()
 			return
 		}
 		if _, _, ok := m.findAgentByKey(trimmed); ok {
 			m.OpenAgentEditor(trimmed, 0)
+			m.bumpEditor()
 		}
 	}
 }
@@ -467,7 +564,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "agents config claude codex gemini grok kiro cursor opencode antigravity",
 			Icon:     uikit.IconAgents,
 			Priority: 78,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleAgents, nil)
 				}
@@ -482,11 +579,12 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "agent version check update upgrade official cli",
 			Icon:     uikit.IconRefresh,
 			Priority: 72,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleAgents, nil)
 				}
 				m.checkAgentVersionsAsync(true, false)
+				m.bumpVersions()
 			},
 		},
 		{
@@ -498,11 +596,12 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "custom config file json toml yaml dotenv manage",
 			Icon:     uikit.IconSliders,
 			Priority: 66,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleAgents, nil)
 				}
 				m.OpenCustomConfigModal(-1)
+				m.bumpModal()
 			},
 		},
 		{
@@ -514,7 +613,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "supported agents catalog cli ide extension install",
 			Icon:     uikit.IconLayers,
 			Priority: 64,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleSupported, nil)
 				}
@@ -539,11 +638,12 @@ func (m *Module) Commands() []host.CommandAction {
 			Icon:       uikit.IconEdit,
 			AgentBrand: agCopy.Spec.ID,
 			Priority:   58,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleAgents, nil)
 				}
 				m.OpenAgentEditor(agCopy.Key, 0)
+				m.bumpEditor()
 			},
 		})
 	}
@@ -552,7 +652,7 @@ func (m *Module) Commands() []host.CommandAction {
 
 // --- host.EditorPort 实现（供壳层将 HostContext.Editor() 委派至编辑抽屉） ---
 
-// OpenAgentConfig 打开指定 Agent 的配置编辑抽屉并定位到目标配置文件索引。
+// OpenAgentConfig 打开指定 Agent 的配置编辑弹窗并定位到目标配置文件索引。
 func (m *Module) OpenAgentConfig(agentKey string, fileIndex int) error {
 	if _, _, ok := m.findAgentByKey(agentKey); !ok {
 		return fmt.Errorf("agent not found: %s", agentKey)
@@ -561,16 +661,25 @@ func (m *Module) OpenAgentConfig(agentKey string, fileIndex int) error {
 	if fileIndex > 0 {
 		m.loadEditorFileAt(fileIndex)
 	}
+	m.bumpEditor()
 	return nil
 }
 
 // OpenFile 按 EditorOpenRequest 打开匹配的 Agent 配置文件（优先远端 SFTP 文件，其次按 AgentKey，最后按绝对路径匹配）。
 func (m *Module) OpenFile(req host.EditorOpenRequest) error {
 	if rh, rp := strings.TrimSpace(req.RemoteHost), strings.TrimSpace(req.RemotePath); rh != "" && rp != "" {
-		return m.OpenRemoteFileInEditor(rh, req.Title, rp, req.SubTab)
+		err := m.OpenRemoteFileInEditor(rh, req.Title, rp, req.SubTab)
+		if err == nil {
+			m.bumpEditor()
+		}
+		return err
 	}
 	if rh, rp, isRemote := parseRemoteURI(strings.TrimSpace(req.Path)); isRemote {
-		return m.OpenRemoteFileInEditor(rh, req.Title, rp, req.SubTab)
+		err := m.OpenRemoteFileInEditor(rh, req.Title, rp, req.SubTab)
+		if err == nil {
+			m.bumpEditor()
+		}
+		return err
 	}
 	if key := strings.TrimSpace(req.AgentKey); key != "" {
 		if _, _, ok := m.findAgentByKey(key); ok {
@@ -578,6 +687,7 @@ func (m *Module) OpenFile(req host.EditorOpenRequest) error {
 			if req.FileIndex > 0 {
 				m.loadEditorFileAt(req.FileIndex)
 			}
+			m.bumpEditor()
 			return nil
 		}
 	}
@@ -589,6 +699,7 @@ func (m *Module) OpenFile(req host.EditorOpenRequest) error {
 					if idx != 0 {
 						m.loadEditorFileAt(idx)
 					}
+					m.bumpEditor()
 					return nil
 				}
 			}
@@ -686,6 +797,8 @@ func (m *Module) RefreshProfiles() {
 			m.configProfiles = list
 			m.syncAgentActiveProfilesLocked()
 			m.publishAgentsRefreshed()
+			m.bumpList()
+			m.bumpEditor()
 		})
 	}
 	if m.disableDesktop() {
@@ -713,6 +826,8 @@ func (m *Module) RefreshAccounts() {
 		m.updateUI(func() {
 			m.savedAccounts = list
 			m.publishAgentsRefreshed()
+			m.bumpList()
+			m.bumpEditor()
 		})
 	}
 	if m.disableDesktop() {
@@ -724,11 +839,13 @@ func (m *Module) RefreshAccounts() {
 
 // --- 供壳层或单测注入/同步外部扫描结果的受控辅助方法 ---
 
-// SetAgents 同步已发现的 Agent 列表并刷新方案指纹与事件通知。
+// SetAgents 同步已发现的 Agent 列表并刷新方案指纹、预计算协议元数据与事件通知。
 func (m *Module) SetAgents(list []registry.DiscoveredAgent) {
 	m.agents = append([]registry.DiscoveredAgent(nil), list...)
+	populateAgentsProtocolNoIO(m.agents)
 	m.syncAgentActiveProfilesLocked()
 	m.publishAgentsRefreshed()
+	m.bumpList()
 }
 
 // SetMCPServers 同步 MCP 服务器只读快照（供 AgentRuntimePort 暴露）。
@@ -749,12 +866,17 @@ func (m *Module) SetSkills(list []model.SkillEntry) {
 // SetConfigProfiles 设置配置方案快照并同步命中状态。
 func (m *Module) SetConfigProfiles(list []registry.ConfigProfile) {
 	m.configProfiles = append([]registry.ConfigProfile(nil), list...)
+	m.rebuildConfigProfilesIndexLocked()
 	m.syncAgentActiveProfilesLocked()
+	m.bumpList()
+	m.bumpEditor()
 }
 
 // SetSavedAccounts 设置已收藏账号快照。
 func (m *Module) SetSavedAccounts(list []registry.SavedOAuthAccount) {
 	m.savedAccounts = append([]registry.SavedOAuthAccount(nil), list...)
+	m.bumpList()
+	m.bumpEditor()
 }
 
 // SetVersionCheckFunc 注入自定义版本探测函数（便于离线单元测试）。
@@ -802,7 +924,7 @@ func (f *SupportedFeature) Meta() host.ModuleMeta {
 		ShortcutKey:  ui.Key7,
 		ShortcutHint: "Ctrl+7",
 		Badge: func() string {
-			return fmt.Sprintf("%d", len(registry.Catalog()))
+			return fmt.Sprintf("%d", registry.CatalogCount())
 		},
 	}
 }
@@ -816,11 +938,11 @@ func (f *SupportedFeature) Init(h host.HostContext) error {
 }
 
 // Render 渲染「支持的 Agent」生态矩阵卡片流。
-func (f *SupportedFeature) Render(c *ui.Context, p uikit.Palette) {
+func (f *SupportedFeature) Render(p uikit.Palette) {
 	if f.owner == nil {
 		return
 	}
-	f.owner.renderSupportedAgentsModule(c, p)
+	f.owner.renderSupportedAgentsModule(p)
 }
 
 // OnEnter 切入生态目录页时通知网络诊断端口按需探测 Agent 官网可达性。
@@ -851,6 +973,7 @@ func (f *SupportedFeature) OnNavigate(payload any) {
 		switch strings.ToLower(strings.TrimSpace(s)) {
 		case "all", "core", "extended", "installed", "opensource", "cli", "ide", "desktop", "extension", "net_fail":
 			f.owner.supportedFilter = strings.ToLower(strings.TrimSpace(s))
+			f.owner.bumpList()
 		}
 	}
 }
@@ -869,7 +992,7 @@ func (f *SupportedFeature) Commands() []host.CommandAction {
 			Keywords: "supported agents catalog official docs install cli ide",
 			Icon:     uikit.IconLayers,
 			Priority: 60,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if f.owner != nil && f.owner.host != nil {
 					f.owner.host.Navigate(host.ModuleSupported, "all")
 				}
@@ -931,6 +1054,8 @@ func (m *Module) newVersionCheckContext(timeout time.Duration) (context.Context,
 }
 
 func (m *Module) publishAgentsRefreshed() {
+	m.bumpList()
+	m.bumpEditor()
 	if m.host == nil || m.host.Events() == nil {
 		return
 	}
@@ -1113,16 +1238,32 @@ func (m *Module) copyTextToClipboard(label, value string) {
 	m.toast(title, preview, "success")
 }
 
-func (m *Module) coreModalWidth(c *ui.Context, cjkW, nonCJKDelta float32) float32 {
+func (m *Module) coreModalWidth(cjkW, nonCJKDelta float32) float32 {
+	c := ui.Current()
 	w := cjkW
 	if !m.isCJK() {
 		w += nonCJKDelta
 	}
-	winW, _ := c.Size()
+	winW := c.Size().Peek().Width
 	if winW > 0 && winW-32 < w {
 		w = max(float32(300), winW-32)
 	}
 	return w
+}
+
+func (m *Module) coreModalWidthFunc(cjkW, nonCJKDelta float32) func() float32 {
+	winSize := ui.Current().Size()
+	return func() float32 {
+		w := cjkW
+		if !m.isCJK() {
+			w += nonCJKDelta
+		}
+		winW := winSize.Get().Width
+		if winW > 0 && winW-32 < w {
+			w = max(float32(300), winW-32)
+		}
+		return w
+	}
 }
 
 func (m *Module) resolveEnvOSFamily(envID, envLabel string) string {

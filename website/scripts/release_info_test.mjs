@@ -1,34 +1,8 @@
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
 import test from 'node:test'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-import ts from '../node_modules/typescript/lib/typescript.js'
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const RELEASE_INFO_TS = path.resolve(__dirname, '..', 'src', 'data', 'release_info.ts')
-
-async function loadReleaseInfoModule() {
-  const src = fs.readFileSync(RELEASE_INFO_TS, 'utf8')
-  const transpiled = ts.transpileModule(src, {
-    compilerOptions: {
-      module: ts.ModuleKind.ESNext,
-      target: ts.ScriptTarget.ES2022,
-    },
-  })
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent_deck_web_rel_test_'))
-  const outPath = path.join(tmpDir, 'release_info.mjs')
-  fs.writeFileSync(outPath, transpiled.outputText, 'utf8')
-  try {
-    return await import(`${pathToFileURL(outPath).href}?t=${Date.now()}`)
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true })
-  }
-}
+import * as mod from '../src/data/release_info.ts'
 
 test('[#9] network outage or HTTP 500 returns error state without falling back to stale v1 links', async () => {
-  const mod = await loadReleaseInfoModule()
   const customBase = 'https://download.example.invalid/custom'
 
   const netRes = await mod.fetchLatestReleaseManifest(undefined, {
@@ -52,7 +26,6 @@ test('[#9] network outage or HTTP 500 returns error state without falling back t
 })
 
 test('[#9] manifest missing or invalid SHA256 is rejected instead of mixing v1 checksums or sizes', async () => {
-  const mod = await loadReleaseInfoModule()
   const validSha = 'a'.repeat(64)
 
   // 缺 portableSha256
@@ -86,7 +59,6 @@ test('[#9] manifest missing or invalid SHA256 is rejected instead of mixing v1 c
 })
 
 test('[#9] valid manifest without size omits size cleanly instead of showing stale v1 size', async () => {
-  const mod = await loadReleaseInfoModule()
   const shaP = '1'.repeat(64)
   const shaI = '2'.repeat(64)
   const customBase = 'https://dl.custom.test/agent_deck'

@@ -2,7 +2,7 @@ package antigravity
 
 import "agent_deck/internal/drivers/agents/contract"
 
-// Driver implements the tier-1 capability driver for Google Antigravity IDE and agy CLI.
+// Driver implements the tier-1 capability driver for Google Antigravity IDE.
 type Driver struct{}
 
 var (
@@ -23,7 +23,7 @@ func init() {
 }
 
 func (*Driver) ID() string          { return "antigravity" }
-func (*Driver) DisplayName() string { return "Antigravity" }
+func (*Driver) DisplayName() string { return "Antigravity IDE" }
 func (*Driver) Tier() int           { return contract.TierCore }
 
 func (*Driver) DefaultOfficialAuthMode() string { return "" }
@@ -43,41 +43,12 @@ func (*Driver) AuthHintKeys() []string {
 
 func (*Driver) ReleaseChannel() contract.ReleaseChannelSpec {
 	return contract.ReleaseChannelSpec{
-		DefaultCLIChannel: "native",
 		SkipDesktopRemote: true,
-		Sources: []contract.ReleaseSourceSpec{
-			{
-				Kind:         contract.ReleaseProbeJSONField,
-				URL:          "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/windows_amd64.json",
-				LinuxURL:     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json",
-				JSONField:    "version",
-				OverrideKey:  "agy_win",
-				LinuxOverKey: "agy_linux",
-				SourceLabel:  "Google Official",
-				ReleaseURL:   "https://antigravity.google",
-			},
-		},
 		UpdateOptions: []contract.UpdateCommandSpec{
 			{
-				Channel:     "native",
-				Label:       "Antigravity CLI (Linux)",
-				Command:     "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-				DownloadURL: "https://antigravity.google",
-				Platform:    "wsl",
-				CLIOnly:     true,
-			},
-			{
 				Channel:     "download",
-				Label:       "Antigravity Official Download",
+				Label:       "Antigravity IDE Official Download",
 				DownloadURL: "https://antigravity.google",
-				Platform:    "windows",
-				CLIOnly:     true,
-			},
-			{
-				Channel:     "download",
-				Label:       "Antigravity Official Download",
-				DownloadURL: "https://antigravity.google",
-				DesktopOnly: true,
 			},
 		},
 	}
@@ -102,9 +73,6 @@ func (*Driver) WireProtocol() contract.WireProtocolDescriptor {
 
 func (*Driver) OAuthCredentialFiles() []string {
 	return []string{
-		".gemini/antigravity-cli/antigravity-oauth-token",
-		".gemini/antigravity/antigravity-oauth-token",
-		".gemini/antigravity-cli/google_accounts.json",
 		"Antigravity/User/globalStorage/state.vscdb",
 	}
 }

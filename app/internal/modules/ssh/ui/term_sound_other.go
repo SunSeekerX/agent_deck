@@ -2,5 +2,13 @@
 
 package ui
 
-// playGentleTerminalChime 在非 Windows 平台静默空实现
-func playGentleTerminalChime() {}
+import termkit "agent_deck/internal/drivers/terminal/kit"
+
+// playGentleTerminalChime delegates bell playback to the shared termkit driver (no-op on non-Windows).
+func playGentleTerminalChime(customWAVs ...string) {
+	if len(customWAVs) > 0 {
+		termkit.PlayBellSound(customWAVs)
+		return
+	}
+	termkit.PlayGentleChime()
+}

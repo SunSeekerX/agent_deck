@@ -34,6 +34,12 @@ func resolveGitTarget(dir string) gitTarget {
 	}
 }
 
+func canRunWSLBatch() bool { return false }
+
+func runWSLScript(_ context.Context, _, _, _ string, _ ...string) (execResult, error) {
+	return execResult{exitCode: -1}, fmt.Errorf("wsl batch execution is only supported on windows")
+}
+
 func runGit(ctx context.Context, target gitTarget, gitArgs ...string) (execResult, error) {
 	if ctx == nil {
 		var cancel context.CancelFunc

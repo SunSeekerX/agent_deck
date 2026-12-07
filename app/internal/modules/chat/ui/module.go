@@ -8,7 +8,7 @@ import (
 	"agent_deck/internal/core/model"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
-	"github.com/egoist/mygo/ui"
+	"agent_deck/internal/kit/uistore"
 )
 
 const (
@@ -44,6 +44,13 @@ type Module struct {
 	host          host.HostContext
 	state         *chatUIState
 	annotFallback *host.SessionAnnotationStore
+	unsubs        []func()
+
+	tabRev      uikit.Rev
+	composerRev uikit.Rev
+	msgRev      uikit.Rev
+	sidebarRev  uikit.Rev
+	handoffRev  uikit.Rev
 }
 
 // New constructs a new Chat Arena & Session Handoff UI module.
@@ -72,19 +79,59 @@ func (m *Module) Meta() host.ModuleMeta {
 func (m *Module) Init(h host.HostContext) error {
 	m.host = h
 	m.ensureState()
+	m.subscribeEvents()
 	_ = m.annotStore()
 	m.EnsureSessionAnnotationsLoaded()
 	return nil
 }
 
+func (m *Module) subscribeEvents() {
+	m.unsubscribeEvents()
+	if m.host == nil || m.host.Events() == nil {
+		return
+	}
+	bus := m.host.Events()
+	m.unsubs = append(m.unsubs,
+		uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
+			m.invalidateArenaSourcesCache()
+		}),
+		uistore.Subscribe(bus, func(_ host.AgentsRefreshedEvent) {
+			m.invalidateArenaSourcesCache()
+		}),
+		uistore.Subscribe(bus, func(_ host.GatewayStateChangedEvent) {
+			m.invalidateArenaSourcesCache()
+		}),
+		uistore.Subscribe(bus, func(_ host.RefreshRequestedEvent) {
+			m.invalidateArenaSourcesCache()
+		}),
+		uistore.Subscribe(bus, func(_ host.SessionsRefreshedEvent) {
+			m.invalidateHandoffSessionsCache()
+		}),
+		uistore.Subscribe(bus, func(_ host.RemoteHostSyncEvent) {
+			m.invalidateHandoffSessionsCache()
+		}),
+	)
+}
+
+func (m *Module) unsubscribeEvents() {
+	for _, fn := range m.unsubs {
+		if fn != nil {
+			fn()
+		}
+	}
+	m.unsubs = nil
+}
+
 // Render draws the Chat Arena & Cross-Agent Handoff workspace.
-func (m *Module) Render(c *ui.Context, p uikit.Palette) {
-	m.renderChatModule(c, p)
+func (m *Module) Render(p uikit.Palette) {
+	m.renderChatModule(p)
 }
 
 // OnEnter refreshes lazy state when the user navigates into Chat Arena.
 func (m *Module) OnEnter() {
 	m.ensureState()
+	m.invalidateArenaSourcesCache()
+	m.invalidateHandoffSessionsCache()
 	m.EnsureSessionAnnotationsLoaded()
 }
 
@@ -123,6 +170,7 @@ func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
 
 // Shutdown cancels in-flight arena streams and async handoff tasks, then flushes pending annotations.
 func (m *Module) Shutdown(_ context.Context) error {
+	m.unsubscribeEvents()
 	if m.state != nil {
 		m.stopArenaComparison()
 		m.state.HandoffLoadRunner.Cancel()
@@ -154,10 +202,12 @@ func (m *Module) OnNavigate(payload any) {
 		}
 	case model.SessionMeta:
 		st.SubTab = SubTabHandoff
+		m.tabRev.Bump()
 		m.loadSessionForHandoffWithKind(v, DraftKindHandoff)
 	case *model.SessionMeta:
 		if v != nil {
 			st.SubTab = SubTabHandoff
+			m.tabRev.Bump()
 			m.loadSessionForHandoffWithKind(*v, DraftKindHandoff)
 		}
 	case map[string]any:
@@ -169,13 +219,16 @@ func (m *Module) OnNavigate(payload any) {
 			return
 		case "arena":
 			st.SubTab = SubTabArena
+			m.tabRev.Bump()
 		case "handoff":
 			st.SubTab = SubTabHandoff
+			m.tabRev.Bump()
 		default:
 			if sp, ok := m.sessionPort(); ok {
 				for _, meta := range sp.AllSessions() {
 					if meta.Key == raw || meta.SessionID == raw {
 						st.SubTab = SubTabHandoff
+						m.tabRev.Bump()
 						m.loadSessionForHandoffWithKind(meta, DraftKindHandoff)
 						return
 					}
@@ -193,10 +246,12 @@ func (m *Module) applyHandoffRoutePayload(p HandoffRoutePayload) {
 	}
 	if p.Meta != nil {
 		st.SubTab = SubTabHandoff
+		m.tabRev.Bump()
 		m.loadSessionForHandoffWithKind(*p.Meta, p.InitialKind)
 		return
 	}
 	st.SubTab = SubTabHandoff
+	m.tabRev.Bump()
 }
 
 func (m *Module) applyHandoffRouteMap(mp map[string]any) {
@@ -211,9 +266,11 @@ func (m *Module) applyHandoffRouteMap(mp map[string]any) {
 		switch strings.ToLower(strings.TrimSpace(rawTab)) {
 		case "arena":
 			st.SubTab = SubTabArena
+			m.tabRev.Bump()
 			return
 		case "handoff":
 			st.SubTab = SubTabHandoff
+			m.tabRev.Bump()
 		}
 	}
 	switch d := mp["detail"].(type) {
@@ -229,11 +286,13 @@ func (m *Module) applyHandoffRouteMap(mp map[string]any) {
 	switch meta := mp["meta"].(type) {
 	case model.SessionMeta:
 		st.SubTab = SubTabHandoff
+		m.tabRev.Bump()
 		m.loadSessionForHandoffWithKind(meta, kind)
 		return
 	case *model.SessionMeta:
 		if meta != nil {
 			st.SubTab = SubTabHandoff
+			m.tabRev.Bump()
 			m.loadSessionForHandoffWithKind(*meta, kind)
 			return
 		}
@@ -252,9 +311,10 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "chat arena multi model compare stream",
 			Icon:     uikit.IconSparkle,
 			Priority: 74,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				st := m.ensureState()
 				st.SubTab = SubTabArena
+				m.tabRev.Bump()
 				if m.host != nil {
 					m.host.Navigate(host.ModuleChat, nil)
 				}
@@ -269,9 +329,10 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "chat handoff distill rule skill session",
 			Icon:     uikit.IconSwitch,
 			Priority: 72,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				st := m.ensureState()
 				st.SubTab = SubTabHandoff
+				m.tabRev.Bump()
 				if m.host != nil {
 					m.host.Navigate(host.ModuleChat, nil)
 				}
@@ -286,7 +347,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "chat arena clear reset conversation",
 			Icon:     uikit.IconTrash,
 			Priority: 52,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.clearArenaConversation()
 			},
 		},

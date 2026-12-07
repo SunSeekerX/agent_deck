@@ -14,6 +14,7 @@ import (
 
 // TestGatewayProtocolRegistryDispatchKiroAndGrok 验证网关经协议驱动注册表自动调度 Kiro EventStream 与 Grok Fast-Path。
 func TestGatewayProtocolRegistryDispatchKiroAndGrok(t *testing.T) {
+	t.Parallel()
 	// 1. 模拟 Kiro AWS EventStream 上游（校验 URL、头与 conversationState，返回标准 CRC32 二进制帧）
 	var kiroGotPath, kiroGotAuth, kiroGotBody string
 	kiroUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -171,6 +172,7 @@ func TestGatewayProtocolRegistryDispatchKiroAndGrok(t *testing.T) {
 // TestGatewayKiroCrossProtocolStreaming 验证 Kiro 上游跨协议流式请求（Anthropic / OpenAI Chat / Responses / Gemini）
 // 均可正确流式输出 SSE 且无空 200；不支持的流式协议组合必须在提交 200 前返回 502 错误。
 func TestGatewayKiroCrossProtocolStreaming(t *testing.T) {
+	t.Parallel()
 	kiroUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		kc := kiro.New()
 		binResp, err := kc.EncodeResponse(&ir.CanonicalResponse{

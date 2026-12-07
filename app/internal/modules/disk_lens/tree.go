@@ -2,7 +2,7 @@ package disklens
 
 import (
 	"bytes"
-	"container/heap"
+	"context"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -517,6 +517,12 @@ func (t *ScanTree) RefreshAttributionDerived() {
 	if t == nil || len(t.Nodes) == 0 {
 		return
 	}
+	for i := range t.TopFiles {
+		idx := t.TopFiles[i].NodeIdx
+		if int(idx) < len(t.Nodes) {
+			t.TopFiles[i].AttrIdx = t.Nodes[idx].AttrIdx
+		}
+	}
 	t.AppAggregates = t.ComputeAppAggregates()
 	t.Leftovers = t.ComputeLeftovers()
 	t.SafeReclaimableBytes = t.ComputeSafeReclaimableBytes()
@@ -607,7 +613,7 @@ func (t *ScanTree) ChildrenOf(dirIdx uint32, sortCol SortColumn, sortAsc bool) [
 		case SortByModTime:
 			cmp = cmpInt64(a.ModTime, b.ModTime)
 		case SortByName:
-			cmp = strings.Compare(strings.ToLower(t.NodeName(out[i])), strings.ToLower(t.NodeName(out[j])))
+			cmp = compareBytesFoldASCII(t.NodeNameBytes(out[i]), t.NodeNameBytes(out[j]))
 		default:
 			cmp = cmpInt64(a.AllocSize, b.AllocSize)
 			if cmp == 0 {
@@ -637,14 +643,34 @@ func (t *ScanTree) FlattenVisible(
 	locale string,
 	maxRows int,
 ) []FlatRow {
+	return t.FlattenVisibleContext(context.Background(), rootIdx, expanded, query, safetyFilter, minBytes, sortCol, sortAsc, locale, maxRows)
+}
+
+// FlattenVisibleContext 是支持取消的 FlattenVisible 实现（供 UI 异步搜索随时中断百万节点遍历）。
+func (t *ScanTree) FlattenVisibleContext(
+	ctx context.Context,
+	rootIdx uint32,
+	expanded map[uint32]bool,
+	query string,
+	safetyFilter SafetyFilter,
+	minBytes int64,
+	sortCol SortColumn,
+	sortAsc bool,
+	locale string,
+	maxRows int,
+) []FlatRow {
 	if t == nil || len(t.Nodes) == 0 || int(rootIdx) >= len(t.Nodes) {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
 		return nil
 	}
 	if maxRows <= 0 {
 		maxRows = 50000
 	}
 	q := strings.ToLower(strings.TrimSpace(query))
-	hasFilter := q != "" || (safetyFilter != "" && safetyFilter != FilterSafetyAll) || minBytes > 0
+	hasSafety := safetyFilter != "" && safetyFilter != FilterSafetyAll
+	hasFilter := q != "" || hasSafety || minBytes > 0
 
 	rootTotal := t.effectiveSize(rootIdx)
 	if !hasFilter {
@@ -681,30 +707,16 @@ func (t *ScanTree) FlattenVisible(
 		return rows
 	}
 
-	matched := make([]uint32, 0, 256)
-	stack := []uint32{rootIdx}
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		for ch := t.Nodes[cur].FirstChild; ch != 0; ch = t.Nodes[ch].NextSibling {
-			nd := t.Nodes[ch]
-			if nd.IsDeleted() {
-				continue
-			}
-			chSize := t.effectiveSize(ch)
-			if minBytes > 0 && chSize < minBytes {
-				continue
-			}
-			if t.matchesFilter(ch, q, safetyFilter, locale) {
-				matched = append(matched, ch)
-			}
-			if nd.IsDir() && nd.FirstChild != 0 {
-				stack = append(stack, ch)
-			}
-		}
+	if hasSafety && len(t.Attributions) == 0 {
+		return nil
 	}
-	sort.Slice(matched, func(i, j int) bool {
-		a, b := t.Nodes[matched[i]], t.Nodes[matched[j]]
+
+	qBytes := []byte(q)
+	qIsASCII := isASCIIBytes(qBytes)
+
+	// 排序比较器：isBetter(a, b) 返回 true 表示节点 a 应排在节点 b 前面
+	isBetter := func(aIdx, bIdx uint32) bool {
+		a, b := &t.Nodes[aIdx], &t.Nodes[bIdx]
 		var cmp int
 		switch sortCol {
 		case SortByLogical:
@@ -714,7 +726,7 @@ func (t *ScanTree) FlattenVisible(
 		case SortByModTime:
 			cmp = cmpInt64(a.ModTime, b.ModTime)
 		case SortByName:
-			cmp = strings.Compare(strings.ToLower(t.NodeName(matched[i])), strings.ToLower(t.NodeName(matched[j])))
+			cmp = compareBytesFoldASCII(t.NodeNameBytes(aIdx), t.NodeNameBytes(bIdx))
 		default:
 			cmp = cmpInt64(a.AllocSize, b.AllocSize)
 			if cmp == 0 {
@@ -725,10 +737,166 @@ func (t *ScanTree) FlattenVisible(
 			return cmp < 0
 		}
 		return cmp > 0
-	})
-	if len(matched) > maxRows {
-		matched = matched[:maxRows]
 	}
+
+	// 有界 Top-K 收集器：命中超过 maxRows 时原地转为“最差元素在堆顶”的固定容量堆，杜绝海量匹配分配与全量排序
+	matched := make([]uint32, 0, min(256, maxRows))
+	heapified := false
+	siftDownWorst := func(i, n int) {
+		for {
+			left := 2*i + 1
+			if left >= n {
+				break
+			}
+			worst := left
+			if right := left + 1; right < n && isBetter(matched[worst], matched[right]) {
+				worst = right
+			}
+			if !isBetter(matched[i], matched[worst]) {
+				break
+			}
+			matched[i], matched[worst] = matched[worst], matched[i]
+			i = worst
+		}
+	}
+	pushMatch := func(idx uint32) {
+		if len(matched) < maxRows {
+			matched = append(matched, idx)
+			return
+		}
+		if !heapified {
+			for i := len(matched)/2 - 1; i >= 0; i-- {
+				siftDownWorst(i, len(matched))
+			}
+			heapified = true
+		}
+		if isBetter(idx, matched[0]) {
+			matched[0] = idx
+			siftDownWorst(0, len(matched))
+		}
+	}
+
+	// 快路径：启用安全等级过滤且存在 AttributedNodes 索引时，仅遍历 ~9000 个归属节点而非全盘 300 万节点。
+	// 当 rootIdx != 0 时严格沿 Parent 链校验祖先隶属关系，绝不泄漏子树外节点。
+	if hasSafety && len(t.AttributedNodes) > 0 {
+		for i, idx := range t.AttributedNodes {
+			if i&0xFFF == 0 && ctx != nil && ctx.Err() != nil {
+				return nil
+			}
+			if idx == 0 || idx == rootIdx || int(idx) >= len(t.Nodes) {
+				continue
+			}
+			nd := &t.Nodes[idx]
+			if nd.IsDeleted() {
+				continue
+			}
+			if minBytes > 0 && nd.AllocSize < minBytes {
+				continue
+			}
+			if !t.matchesSafety(idx, safetyFilter) {
+				continue
+			}
+			if rootIdx != 0 && !t.isDescendantOf(idx, rootIdx) {
+				continue
+			}
+			if q == "" ||
+				containsFoldBytes(t.NodeNameBytes(idx), qBytes, qIsASCII) ||
+				t.matchesAttrQuery(idx, q, qIsASCII, locale) ||
+				containsFoldString(t.FullPath(idx), q, qIsASCII) {
+				pushMatch(idx)
+			}
+		}
+	} else {
+		// 通用 DFS 路径：零分配 ASCII 大小写不敏感匹配 + ancestorMatched 祖先命中透传（避免子树重复拼接 FullPath）
+		hasSep := strings.IndexByte(q, '\\') >= 0 || strings.IndexByte(q, '/') >= 0
+		var pathBuf []byte
+		rootAncMatched := false
+		if q != "" {
+			rootPath := t.FullPath(rootIdx)
+			if hasSep {
+				pathBuf = make([]byte, 0, len(rootPath)+256)
+				pathBuf = append(pathBuf, rootPath...)
+				rootAncMatched = containsFoldBytes(pathBuf, qBytes, qIsASCII)
+			} else {
+				rootAncMatched = containsFoldString(rootPath, q, qIsASCII)
+			}
+		}
+
+		type dfsFrame struct {
+			nextChild  uint32
+			pathLen    int
+			ancMatched bool
+		}
+		frames := make([]dfsFrame, 0, 64)
+		frames = append(frames, dfsFrame{
+			nextChild:  t.Nodes[rootIdx].FirstChild,
+			pathLen:    len(pathBuf),
+			ancMatched: rootAncMatched,
+		})
+		visited := 0
+		for len(frames) > 0 {
+			f := &frames[len(frames)-1]
+			ch := f.nextChild
+			if ch == 0 {
+				frames = frames[:len(frames)-1]
+				if hasSep && len(frames) > 0 {
+					pathBuf = pathBuf[:frames[len(frames)-1].pathLen]
+				}
+				continue
+			}
+			f.nextChild = t.Nodes[ch].NextSibling
+
+			visited++
+			if visited&0xFFF == 0 && ctx != nil && ctx.Err() != nil {
+				return nil
+			}
+			nd := &t.Nodes[ch]
+			if nd.IsDeleted() {
+				continue
+			}
+			if minBytes > 0 && nd.AllocSize < minBytes {
+				continue
+			}
+
+			pathMatch := f.ancMatched
+			if q != "" {
+				if hasSep {
+					if len(pathBuf) > 0 && pathBuf[len(pathBuf)-1] != t.PathSep {
+						pathBuf = append(pathBuf, t.PathSep)
+					}
+					pathBuf = append(pathBuf, t.NodeNameBytes(ch)...)
+					if !pathMatch {
+						pathMatch = containsFoldBytes(pathBuf, qBytes, qIsASCII)
+					}
+				} else if !pathMatch {
+					pathMatch = containsFoldBytes(t.NodeNameBytes(ch), qBytes, qIsASCII)
+				}
+			}
+
+			if !hasSafety || t.matchesSafety(ch, safetyFilter) {
+				if q == "" || pathMatch || t.matchesAttrQuery(ch, q, qIsASCII, locale) {
+					pushMatch(ch)
+				}
+			}
+
+			if nd.IsDir() && nd.FirstChild != 0 {
+				frames = append(frames, dfsFrame{
+					nextChild:  nd.FirstChild,
+					pathLen:    len(pathBuf),
+					ancMatched: pathMatch,
+				})
+			} else if hasSep {
+				pathBuf = pathBuf[:f.pathLen]
+			}
+		}
+	}
+
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		return isBetter(matched[i], matched[j])
+	})
 	rows := make([]FlatRow, 0, len(matched))
 	for _, idx := range matched {
 		nd := t.Nodes[idx]
@@ -746,43 +914,198 @@ func (t *ScanTree) FlattenVisible(
 	return rows
 }
 
-func (t *ScanTree) matchesFilter(idx uint32, qLower string, safety SafetyFilter, locale string) bool {
-	attr := t.NodeAttr(idx)
-	if safety != "" && safety != FilterSafetyAll {
-		if attr == nil {
+func (t *ScanTree) isDescendantOf(idx, rootIdx uint32) bool {
+	if idx == 0 || idx == rootIdx || int(idx) >= len(t.Nodes) {
+		return false
+	}
+	if rootIdx == 0 {
+		return !t.Nodes[idx].IsDeleted()
+	}
+	cur := t.Nodes[idx].Parent
+	for guard := 0; guard < 256; guard++ {
+		if cur == rootIdx {
+			return true
+		}
+		if cur == 0 || int(cur) >= len(t.Nodes) || t.Nodes[cur].IsDeleted() {
 			return false
 		}
-		switch safety {
-		case FilterSafetySafe:
-			if attr.Safety != SafetySafe {
-				return false
-			}
-		case FilterSafetyReauth:
-			if attr.Safety != SafetyReauth {
-				return false
-			}
-		case FilterSafetyCaution:
-			if attr.Safety != SafetyCaution {
-				return false
-			}
+		p := t.Nodes[cur].Parent
+		if p == cur {
+			return false
 		}
+		cur = p
+	}
+	return false
+}
+
+func (t *ScanTree) matchesSafety(idx uint32, safety SafetyFilter) bool {
+	if safety == "" || safety == FilterSafetyAll {
+		return true
+	}
+	attr := t.NodeAttr(idx)
+	if attr == nil {
+		return false
+	}
+	switch safety {
+	case FilterSafetySafe:
+		return attr.Safety == SafetySafe
+	case FilterSafetyReauth:
+		return attr.Safety == SafetyReauth
+	case FilterSafetyCaution:
+		return attr.Safety == SafetyCaution
+	default:
+		return true
+	}
+}
+
+func (t *ScanTree) matchesAttrQuery(idx uint32, qLower string, qIsASCII bool, locale string) bool {
+	attr := t.NodeAttr(idx)
+	if attr == nil {
+		return false
+	}
+	return containsFoldString(attr.LocalizedName(locale), qLower, qIsASCII) ||
+		containsFoldString(attr.AppName, qLower, qIsASCII) ||
+		containsFoldString(attr.Vendor, qLower, qIsASCII) ||
+		containsFoldString(attr.Category, qLower, qIsASCII) ||
+		containsFoldString(attr.LocalizedNote(locale), qLower, qIsASCII)
+}
+
+func (t *ScanTree) matchesFilter(idx uint32, qLower string, safety SafetyFilter, locale string) bool {
+	if !t.matchesSafety(idx, safety) {
+		return false
 	}
 	if qLower == "" {
 		return true
 	}
-	if strings.Contains(strings.ToLower(t.NodeName(idx)), qLower) {
+	qBytes := []byte(qLower)
+	qIsASCII := isASCIIBytes(qBytes)
+	if containsFoldBytes(t.NodeNameBytes(idx), qBytes, qIsASCII) {
 		return true
 	}
-	if attr != nil {
-		if strings.Contains(strings.ToLower(attr.LocalizedName(locale)), qLower) ||
-			strings.Contains(strings.ToLower(attr.AppName), qLower) ||
-			strings.Contains(strings.ToLower(attr.Vendor), qLower) ||
-			strings.Contains(strings.ToLower(attr.Category), qLower) ||
-			strings.Contains(strings.ToLower(attr.LocalizedNote(locale)), qLower) {
+	if t.matchesAttrQuery(idx, qLower, qIsASCII, locale) {
+		return true
+	}
+	return containsFoldString(t.FullPath(idx), qLower, qIsASCII)
+}
+
+func isASCIIBytes(b []byte) bool {
+	for _, c := range b {
+		if c >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func toLowerASCIIByte(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+// containsFoldBytes 零分配 ASCII 大小写不敏感字节切片子串匹配（非 ASCII 查询自动回退标准 Unicode ToLower）。
+func containsFoldBytes(haystack, needleLower []byte, needleIsASCII bool) bool {
+	n := len(needleLower)
+	if n == 0 {
+		return true
+	}
+	m := len(haystack)
+	if n > m {
+		return false
+	}
+	if !needleIsASCII {
+		return strings.Contains(strings.ToLower(string(haystack)), string(needleLower))
+	}
+	first := needleLower[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	limit := m - n
+	for i := 0; i <= limit; i++ {
+		c := haystack[i]
+		if c != first && c != firstUpper {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			if toLowerASCIIByte(haystack[i+j]) != needleLower[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
 			return true
 		}
 	}
-	return strings.Contains(strings.ToLower(t.FullPath(idx)), qLower)
+	return false
+}
+
+// containsFoldString 零分配 ASCII 大小写不敏感字符串子串匹配（非 ASCII 查询自动回退标准 Unicode ToLower）。
+func containsFoldString(haystack, needleLower string, needleIsASCII bool) bool {
+	n := len(needleLower)
+	if n == 0 {
+		return true
+	}
+	m := len(haystack)
+	if n > m {
+		return false
+	}
+	if !needleIsASCII {
+		return strings.Contains(strings.ToLower(haystack), needleLower)
+	}
+	first := needleLower[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	limit := m - n
+	for i := 0; i <= limit; i++ {
+		c := haystack[i]
+		if c != first && c != firstUpper {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			if toLowerASCIIByte(haystack[i+j]) != needleLower[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+// compareBytesFoldASCII 零分配 ASCII 大小写不敏感名称字典序比较（遇非 ASCII 字节时平滑回退标准 Unicode 比较）。
+func compareBytesFoldASCII(a, b []byte) int {
+	minLen := len(a)
+	if len(b) < minLen {
+		minLen = len(b)
+	}
+	for i := 0; i < minLen; i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 0x80 || cb >= 0x80 {
+			return strings.Compare(strings.ToLower(string(a)), strings.ToLower(string(b)))
+		}
+		la, lb := toLowerASCIIByte(ca), toLowerASCIIByte(cb)
+		if la != lb {
+			if la < lb {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(a) < len(b) {
+		return -1
+	}
+	if len(a) > len(b) {
+		return 1
+	}
+	return 0
 }
 
 func (t *ScanTree) effectiveSize(idx uint32) int64 {
@@ -793,19 +1116,48 @@ func (t *ScanTree) effectiveSize(idx uint32) int64 {
 	return t.Nodes[idx].AllocSize
 }
 
-// ComputeTopFiles 使用 O(N log K) 最小堆提取全盘物理占用最大的前 limit 个文件（严格按 AllocSize 降序，平局再比 LogicalSize）
+// ComputeTopFiles 使用 O(N log K) 零装箱内联最小堆提取全盘物理占用最大的前 limit 个文件（严格按 AllocSize 降序，平局再比 LogicalSize）
 func (t *ScanTree) ComputeTopFiles(limit int) []TopFileEntry {
 	if t == nil || len(t.Nodes) == 0 || limit <= 0 {
 		return nil
 	}
 	nodes := t.Nodes
-	h := make(topFileMinHeap, 0, limit+1)
+	h := make([]topFileCand, 0, limit)
+
 	better := func(a, b topFileCand) bool {
 		if a.alloc != b.alloc {
 			return a.alloc > b.alloc
 		}
 		return a.logic > b.logic
 	}
+	siftUpMin := func(i int) {
+		for i > 0 {
+			p := (i - 1) / 2
+			if !better(h[p], h[i]) {
+				break
+			}
+			h[p], h[i] = h[i], h[p]
+			i = p
+		}
+	}
+	siftDownMin := func(i, n int) {
+		for {
+			left := 2*i + 1
+			if left >= n {
+				break
+			}
+			smallest := left
+			if right := left + 1; right < n && better(h[smallest], h[right]) {
+				smallest = right
+			}
+			if !better(h[i], h[smallest]) {
+				break
+			}
+			h[i], h[smallest] = h[smallest], h[i]
+			i = smallest
+		}
+	}
+
 	for i := uint32(1); int(i) < len(nodes); i++ {
 		f := nodes[i].Flags
 		if f&(FlagDir|FlagDeleted|FlagHardlink) != 0 {
@@ -818,10 +1170,11 @@ func (t *ScanTree) ComputeTopFiles(limit int) []TopFileEntry {
 		}
 		cand := topFileCand{idx: i, alloc: al, logic: lg}
 		if len(h) < limit {
-			heap.Push(&h, cand)
+			h = append(h, cand)
+			siftUpMin(len(h) - 1)
 		} else if better(cand, h[0]) {
 			h[0] = cand
-			heap.Fix(&h, 0)
+			siftDownMin(0, len(h))
 		}
 	}
 	sort.Slice(h, func(i, j int) bool {
@@ -1059,69 +1412,130 @@ func (t *ScanTree) resortParentChildren(dirIdx uint32) {
 // MarkDeleted 删除成功后原地标记子树为已删除并沿祖先链即时扣减占用；
 // 若被删硬链接为主计费路径且尚存在存活硬链接，自动将物理占用无损过户给尚存链接，并重排受影响父目录保持默认降序。
 func (t *ScanTree) MarkDeleted(idx uint32) {
-	if t == nil || idx == 0 || int(idx) >= len(t.Nodes) {
+	if t == nil || idx == 0 {
 		return
 	}
-	target := &t.Nodes[idx]
-	if target.IsDeleted() {
+	t.MarkDeletedBatch([]uint32{idx})
+}
+
+// MarkDeletedBatch 批量标记多个已删除子树，合并祖先扣减、硬链接过户、父目录重排与派生缓存刷新，
+// 避免批量删除 N 项时重复 N 次百万节点 TopFiles 扫描与全量重排。
+func (t *ScanTree) MarkDeletedBatch(indices []uint32) {
+	if t == nil || len(t.Nodes) == 0 || len(indices) == 0 {
 		return
 	}
-	t.Revision++
-	deltaAlloc := target.AllocSize
-	deltaLogic := target.LogicalSize
-	deltaFiles := target.FileCount
-	deltaDirs := target.DirCount
-	if target.IsDir() {
-		deltaDirs++
-	} else {
-		deltaFiles++
+	targetSet := make(map[uint32]bool, len(indices))
+	for _, idx := range indices {
+		if idx == 0 || int(idx) >= len(t.Nodes) || t.Nodes[idx].IsDeleted() {
+			continue
+		}
+		targetSet[idx] = true
+	}
+	if len(targetSet) == 0 {
+		return
 	}
 
-	deletedNodes := make([]uint32, 0, 8)
-	stack := []uint32{idx}
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		t.Nodes[cur].Flags |= FlagDeleted
-		deletedNodes = append(deletedNodes, cur)
-		for ch := t.Nodes[cur].FirstChild; ch != 0; ch = t.Nodes[ch].NextSibling {
-			if !t.Nodes[ch].IsDeleted() {
-				stack = append(stack, ch)
+	// 祖先去重：若父目录与子项同在本批删除列表中，仅以最顶层待删目录为单位扣减，杜绝重复扣减占用
+	roots := make([]uint32, 0, len(targetSet))
+	for _, idx := range indices {
+		if !targetSet[idx] {
+			continue
+		}
+		delete(targetSet, idx) // 保序且去重，先暂时移除后再查祖先需要保留原始集合，改为单独 visited
+		roots = append(roots, idx)
+	}
+	fullSet := make(map[uint32]bool, len(roots))
+	for _, idx := range roots {
+		fullSet[idx] = true
+	}
+	disjointRoots := roots[:0]
+	for _, idx := range roots {
+		covered := false
+		cur := t.Nodes[idx].Parent
+		for guard := 0; cur != 0 && guard < 256; guard++ {
+			if fullSet[cur] {
+				covered = true
+				break
+			}
+			p := t.Nodes[cur].Parent
+			if p == cur || int(p) >= len(t.Nodes) {
+				break
+			}
+			cur = p
+		}
+		if !covered {
+			disjointRoots = append(disjointRoots, idx)
+		}
+	}
+	if len(disjointRoots) == 0 {
+		return
+	}
+
+	t.Revision++
+	deletedNodes := make([]uint32, 0, len(disjointRoots)*4)
+	affectedParents := make(map[uint32]bool, 16)
+	stack := make([]uint32, 0, 32)
+
+	for _, idx := range disjointRoots {
+		target := &t.Nodes[idx]
+		if target.IsDeleted() {
+			continue
+		}
+		deltaAlloc := target.AllocSize
+		deltaLogic := target.LogicalSize
+		deltaFiles := target.FileCount
+		deltaDirs := target.DirCount
+		if target.IsDir() {
+			deltaDirs++
+		} else {
+			deltaFiles++
+		}
+
+		stack = append(stack[:0], idx)
+		for len(stack) > 0 {
+			cur := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			t.Nodes[cur].Flags |= FlagDeleted
+			deletedNodes = append(deletedNodes, cur)
+			for ch := t.Nodes[cur].FirstChild; ch != 0; ch = t.Nodes[ch].NextSibling {
+				if !t.Nodes[ch].IsDeleted() {
+					stack = append(stack, ch)
+				}
 			}
 		}
-	}
 
-	affectedParents := make(map[uint32]bool, 16)
-	cur := target.Parent
-	for guard := 0; guard < 256; guard++ {
-		if int(cur) >= len(t.Nodes) {
-			break
+		cur := target.Parent
+		for guard := 0; guard < 256; guard++ {
+			if int(cur) >= len(t.Nodes) {
+				break
+			}
+			par := &t.Nodes[cur]
+			par.AllocSize = maxInt64(0, par.AllocSize-deltaAlloc)
+			par.LogicalSize = maxInt64(0, par.LogicalSize-deltaLogic)
+			if par.FileCount >= deltaFiles {
+				par.FileCount -= deltaFiles
+			} else {
+				par.FileCount = 0
+			}
+			if par.DirCount >= deltaDirs {
+				par.DirCount -= deltaDirs
+			} else {
+				par.DirCount = 0
+			}
+			affectedParents[cur] = true
+			if cur == 0 {
+				break
+			}
+			p := par.Parent
+			if p == cur {
+				break
+			}
+			cur = p
 		}
-		par := &t.Nodes[cur]
-		par.AllocSize = maxInt64(0, par.AllocSize-deltaAlloc)
-		par.LogicalSize = maxInt64(0, par.LogicalSize-deltaLogic)
-		if par.FileCount >= deltaFiles {
-			par.FileCount -= deltaFiles
-		} else {
-			par.FileCount = 0
-		}
-		if par.DirCount >= deltaDirs {
-			par.DirCount -= deltaDirs
-		} else {
-			par.DirCount = 0
-		}
-		affectedParents[cur] = true
-		if cur == 0 {
-			break
-		}
-		p := par.Parent
-		if p == cur {
-			break
-		}
-		cur = p
 	}
 
 	// 若被删节点包含硬链接主计费路径，且同组尚有存活链接，将物理占用转移给首个存活链接并回加其祖先链
+	hardlinkPromoted := false
 	if len(t.HardlinkGroups) > 0 {
 		for _, dIdx := range deletedNodes {
 			dNode := t.Nodes[dIdx]
@@ -1142,6 +1556,7 @@ func (t *ScanTree) MarkDeleted(idx uint32) {
 			if survivor == 0 {
 				continue
 			}
+			hardlinkPromoted = true
 			transfer := dNode.AllocSize
 			t.Nodes[survivor].Flags &^= FlagHardlink
 			t.Nodes[survivor].AllocSize += transfer
@@ -1169,7 +1584,29 @@ func (t *ScanTree) MarkDeleted(idx uint32) {
 		t.resortParentChildren(pIdx)
 	}
 
-	t.RefreshDerived(200)
+	// TopFiles 增量判定：若无 TopFile 成员被删且无次级硬链接晋升为主计费文件，仅需 O(K) 刷新占比，跳过 300 万节点重扫
+	needTopRecompute := hardlinkPromoted
+	if !needTopRecompute {
+		for _, tf := range t.TopFiles {
+			if int(tf.NodeIdx) >= len(t.Nodes) || t.Nodes[tf.NodeIdx].IsDeleted() {
+				needTopRecompute = true
+				break
+			}
+		}
+	}
+	if needTopRecompute {
+		limit := len(t.TopFiles)
+		if limit < 200 {
+			limit = 200
+		}
+		t.TopFiles = t.ComputeTopFiles(limit)
+	} else {
+		rootTotal := t.effectiveSize(0)
+		for i := range t.TopFiles {
+			t.TopFiles[i].RootPercent = safeRatio(t.TopFiles[i].AllocSize, rootTotal)
+		}
+	}
+	t.RefreshAttributionDerived()
 }
 
 // ReplaceSubtree 使用单目录局部重扫结果无痛替换目标子树并更新祖先统计
@@ -1277,7 +1714,8 @@ func (t *ScanTree) ReplaceSubtree(idx uint32, sub *ScanTree) {
 	t.RefreshDerived(200)
 }
 
-// RenameNode 原地更新已分析树中某个节点的名称（支持扫描根目录直接子项 parent==0），无需整盘重扫即可保持分析缓存同步。
+// RenameNode 原地更新已分析树中某个节点的名称（支持扫描根目录直接子项 parent==0），
+// 并仅原地修补 TopFiles 中受影响条目的 Name/Path（O(K)），无需整盘重扫即可保持分析缓存同步。
 func (t *ScanTree) RenameNode(idx uint32, newName string) bool {
 	if t == nil || idx == 0 || int(idx) >= len(t.Nodes) || t.Nodes[idx].IsDeleted() || newName == "" {
 		return false
@@ -1292,7 +1730,18 @@ func (t *ScanTree) RenameNode(idx uint32, newName string) bool {
 	t.Nodes[idx].NameOff = nameOff
 	t.Nodes[idx].NameLen = uint16(nameLen)
 	t.resortParentChildren(t.Nodes[idx].Parent)
-	t.RefreshDerived(200)
+
+	isDir := t.Nodes[idx].IsDir()
+	for i := range t.TopFiles {
+		tf := &t.TopFiles[i]
+		if tf.NodeIdx == idx {
+			tf.Name = t.NodeName(idx)
+			tf.Path = t.FullPath(idx)
+		} else if isDir && t.isDescendantOf(tf.NodeIdx, idx) {
+			tf.Path = t.FullPath(tf.NodeIdx)
+		}
+	}
+	t.RefreshAttributionDerived()
 	return true
 }
 
@@ -1306,7 +1755,10 @@ func (t *ScanTree) RelocateRoot(newPath string) {
 	t.Nodes[0].NameLen = uint16(len(t.RootPrefix))
 	t.NameBuf = append(t.NameBuf, t.RootPrefix...)
 	t.Revision++
-	t.RefreshDerived(200)
+	for i := range t.TopFiles {
+		t.TopFiles[i].Path = t.FullPath(t.TopFiles[i].NodeIdx)
+	}
+	t.RefreshAttributionDerived()
 }
 
 // AddDirChild 在已分析树指定目录节点下原地追加一个空子目录（兼容 parentIdx==0），并同步祖先 DirCount。
@@ -1339,25 +1791,6 @@ type topFileCand struct {
 	idx   uint32
 	alloc int64
 	logic int64
-}
-
-type topFileMinHeap []topFileCand
-
-func (h topFileMinHeap) Len() int { return len(h) }
-func (h topFileMinHeap) Less(i, j int) bool {
-	if h[i].alloc != h[j].alloc {
-		return h[i].alloc < h[j].alloc
-	}
-	return h[i].logic < h[j].logic
-}
-func (h topFileMinHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *topFileMinHeap) Push(x any)   { *h = append(*h, x.(topFileCand)) }
-func (h *topFileMinHeap) Pop() any {
-	old := *h
-	n := len(old)
-	item := old[n-1]
-	*h = old[:n-1]
-	return item
 }
 
 func safeRatio(part, total int64) float64 {

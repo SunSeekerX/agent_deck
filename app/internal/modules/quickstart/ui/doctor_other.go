@@ -20,11 +20,23 @@ func fixDoctorPSExecutionPolicyWithBackup(_ context.Context, _ string) (appcfg.R
 	return appcfg.RollbackFileEntry{}, nil
 }
 
+func loadDoctorWinEnvSnapshot() doctorWinEnvSnapshot {
+	return doctorWinEnvSnapshot{loaded: true}
+}
+
 func scanDoctorWinEnvConflicts(_ string) []envConflictItem {
 	return nil
 }
 
+func scanDoctorWinEnvConflictsFromSnapshot(_ string, _ doctorWinEnvSnapshot) []envConflictItem {
+	return nil
+}
+
 func readDoctorWinEnvVar(_ string) string {
+	return ""
+}
+
+func readDoctorWinEnvVarFromSnapshot(_ string, _ doctorWinEnvSnapshot) string {
 	return ""
 }
 
@@ -33,6 +45,10 @@ func locateDoctorGitBash(_ envscan.Environment) string {
 }
 
 func detectDoctorMissingUserPathDirs(_ envscan.Environment) []doctorMissingPathDir {
+	return nil
+}
+
+func detectDoctorMissingUserPathDirsFromSnapshot(_ envscan.Environment, _ doctorWinEnvSnapshot) []doctorMissingPathDir {
 	return nil
 }
 

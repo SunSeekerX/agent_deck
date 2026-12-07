@@ -28,6 +28,27 @@ type SerialPortInfo struct {
 	Device string `json:"device"`
 }
 
+// SerialPreset 定义常见网络设备与嵌入式硬件的一键串口参数预设
+type SerialPreset struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	BaudRate    int    `json:"baudRate"`
+	DataBits    int    `json:"dataBits"`
+	StopBits    int    `json:"stopBits"`
+	Parity      string `json:"parity"`
+	FlowControl string `json:"flowControl"`
+}
+
+// BuiltinSerialPresets 返回常用交换机/路由器与 Linux 嵌入式串口预设
+func BuiltinSerialPresets() []SerialPreset {
+	return []SerialPreset{
+		{ID: "network_console", Label: "Network Console (9600 8N1)", BaudRate: 9600, DataBits: 8, StopBits: 1, Parity: "none", FlowControl: "none"},
+		{ID: "linux_embedded", Label: "Linux / MCU (115200 8N1)", BaudRate: 115200, DataBits: 8, StopBits: 1, Parity: "none", FlowControl: "none"},
+		{ID: "industrial", Label: "Industrial (38400 8N1)", BaudRate: 38400, DataBits: 8, StopBits: 1, Parity: "none", FlowControl: "none"},
+		{ID: "highspeed", Label: "High-Speed (921600 8N1 RTS/CTS)", BaudRate: 921600, DataBits: 8, StopBits: 1, Parity: "none", FlowControl: "rtscts"},
+	}
+}
+
 func sortSerialPorts(ports []SerialPortInfo) {
 	sort.Slice(ports, func(i, j int) bool {
 		pi, ni, oki := splitTrailingNumber(ports[i].Name)

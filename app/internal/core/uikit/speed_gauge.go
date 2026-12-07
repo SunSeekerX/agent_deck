@@ -3,9 +3,9 @@ package uikit
 import (
 	"fmt"
 	"math"
-	"time"
 
 	"agent_deck/internal/kit/i18n"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -92,7 +92,7 @@ func buildArcPath(cx, cy, radius, startDeg, sweepDeg float64, steps int) *ui.Pat
 }
 
 // RenderSpeedometerGauge 绘制原生 GPU 次世代科技圆弧测速仪表盘（三层霓虹光弧 + 弹簧物理指针 + 雷达光晕 + GO/STOP 交互）
-func RenderSpeedometerGauge(c *ui.Context, p Palette, displayMbps float64, phase SpeedPhase, running bool, onStart, onCancel func()) {
+func RenderSpeedometerGauge(p Palette, displayMbps float64, phase SpeedPhase, running bool, onStart, onCancel func()) {
 	targetNorm := SpeedMbpsToGaugeNorm(displayMbps)
 	if running && phase == SpeedPhasePing {
 		targetNorm = 0.04
@@ -110,18 +110,18 @@ func RenderSpeedometerGauge(c *ui.Context, p Palette, displayMbps float64, phase
 		phaseTag = "PING"
 		phaseTagBg, phaseTagFg = p.AccentSoft, p.Accent
 	case SpeedPhaseDownload:
-		arcFrom, arcMid, arcTo = ui.Hex("#0EA5E9"), ui.Hex("#06B6D4"), ui.Hex("#10B981")
-		glowColor = ui.Hex("#06B6D4")
+		arcFrom, arcMid, arcTo = style.Hex("#0EA5E9"), style.Hex("#06B6D4"), style.Hex("#10B981")
+		glowColor = style.Hex("#06B6D4")
 		phaseTag = "DOWNLOAD"
 		phaseTagBg, phaseTagFg = p.SuccessSoft, p.Success
 	case SpeedPhaseUpload:
-		arcFrom, arcMid, arcTo = ui.Hex("#6366F1"), ui.Hex("#A855F7"), ui.Hex("#EC4899")
-		glowColor = ui.Hex("#A855F7")
+		arcFrom, arcMid, arcTo = style.Hex("#6366F1"), style.Hex("#A855F7"), style.Hex("#EC4899")
+		glowColor = style.Hex("#A855F7")
 		phaseTag = "UPLOAD"
 		phaseTagBg, phaseTagFg = p.PurpleSoft, p.Purple
 	case SpeedPhaseDone:
-		arcFrom, arcMid, arcTo = ui.Hex("#0EA5E9"), ui.Hex("#06B6D4"), ui.Hex("#10B981")
-		glowColor = ui.Hex("#0EA5E9")
+		arcFrom, arcMid, arcTo = style.Hex("#0EA5E9"), style.Hex("#06B6D4"), style.Hex("#10B981")
+		glowColor = style.Hex("#0EA5E9")
 		phaseTag = "COMPLETED"
 		phaseTagBg, phaseTagFg = p.SuccessSoft, p.Success
 	case SpeedPhaseError:
@@ -134,16 +134,9 @@ func RenderSpeedometerGauge(c *ui.Context, p Palette, displayMbps float64, phase
 		phaseTagBg, phaseTagFg = p.WarningSoft, p.Warning
 	}
 
-	gaugeBox := ui.Column(c.Key("speed-gauge-shell")).Width(308).Height(274).Shrink(0).
-		AlignItems(ui.Center).Justify(ui.End).Padding(0, 0, 6, 0)
+	gaugeBox := ui.Column().Key("speed-gauge-shell").Style(style.Width(308), style.Height(274), style.NoShrink(true), style.Align(style.Center), style.Justify(style.End), style.Padding(0, 0, 6, 0))
 
-	needleNorm := gaugeBox.AnimateTo("speed-needle", targetNorm, ui.Smooth)
-	if needleNorm < 0 {
-		needleNorm = 0
-	}
-	if needleNorm > 1 {
-		needleNorm = 1
-	}
+	needleNorm := Clamp01Float32(targetNorm)
 
 	gaugeBox.Draw(func(pt *ui.Painter, r ui.Rect) {
 		cx := float64(r.X + r.W/2)
@@ -176,7 +169,7 @@ func RenderSpeedometerGauge(c *ui.Context, p Palette, displayMbps float64, phase
 				Stops: []ui.GradientStop{
 					{Color: glowColor.Alpha(glowAlpha), At: 0},
 					{Color: glowColor.Alpha(glowAlpha * 0.36), At: 0.54},
-					{Color: ui.Transparent, At: 1},
+					{Color: style.Transparent, At: 1},
 				},
 			},
 			118,
@@ -201,9 +194,9 @@ func RenderSpeedometerGauge(c *ui.Context, p Palette, displayMbps float64, phase
 		}
 
 		trackPath := buildArcPath(cx, cy, outerR, gaugeStartDeg, gaugeSweepDeg, 64)
-		trackCol := ui.Hex("#DCE4F0")
+		trackCol := style.Hex("#DCE4F0")
 		if p.Dark {
-			trackCol = ui.Hex("#1B2436")
+			trackCol = style.Hex("#1B2436")
 		}
 		pt.StrokePath(trackPath, 12, trackCol)
 		pt.StrokePath(trackPath, 1.0, p.Border.Alpha(0.65))
@@ -223,7 +216,7 @@ func RenderSpeedometerGauge(c *ui.Context, p Palette, displayMbps float64, phase
 			}
 			pt.StrokePath(activeArc, 20, glowColor.Alpha(0.18))
 			pt.StrokePathGradient(activeArc, 11.5, grad)
-			pt.StrokePath(activeArc, 2.2, ui.Hex("#FFFFFF").Alpha(0.42))
+			pt.StrokePath(activeArc, 2.2, style.Hex("#FFFFFF").Alpha(0.42))
 		}
 
 		totalTicks := (len(speedGaugeTicks) - 1) * 4
@@ -270,8 +263,8 @@ func RenderSpeedometerGauge(c *ui.Context, p Palette, displayMbps float64, phase
 			if lit {
 				col = p.Text
 			}
-			tw := float32(len(tk.label)) * 5.6
-			pt.Text(lx-tw/2, ly-5.5, tk.label, 10, col)
+			tl := pt.ShapeText(tk.label, style.FontSize(10), 60)
+			pt.Text(tl, lx-tl.Width/2, ly-5.5, col)
 		}
 
 		needleDeg := gaugeStartDeg + gaugeSweepDeg*float64(needleNorm)
@@ -307,7 +300,7 @@ func RenderSpeedometerGauge(c *ui.Context, p Palette, displayMbps float64, phase
 
 		tipDot := &ui.Path{}
 		tipDot.Circle(tipX, tipY, 2.4)
-		pt.FillPath(tipDot, ui.Hex("#FFFFFF").Alpha(0.92))
+		pt.FillPath(tipDot, style.Hex("#FFFFFF").Alpha(0.92))
 
 		hubOuter := &ui.Path{}
 		hubOuter.Circle(float32(cx), float32(cy), 9.5)
@@ -320,8 +313,8 @@ func RenderSpeedometerGauge(c *ui.Context, p Palette, displayMbps float64, phase
 	})
 
 	gaugeBox.Children(func() {
-		ui.Column(c).AlignItems(ui.Center).Gap(2).Children(func() {
-			RenderTinyTag(c, p, phaseTagBg, phaseTagFg, phaseTag)
+		ui.Column().Style(style.Align(style.Center), style.Gap(2)).Children(func() {
+			RenderTinyTag(p, phaseTagBg, phaseTagFg, phaseTag)
 
 			valStr := "0.0"
 			if displayMbps >= 1000 {
@@ -329,9 +322,9 @@ func RenderSpeedometerGauge(c *ui.Context, p Palette, displayMbps float64, phase
 			} else if displayMbps > 0 {
 				valStr = fmt.Sprintf("%.1f", displayMbps)
 			}
-			ui.Row(c).AlignItems(ui.End).Gap(4).Children(func() {
-				ui.Text(c, valStr).FontSize(p.FS(26)).FontWeight(p.MonoFW(700)).Font(p.Mono()).FontFeatures("tnum").TextColor(p.Text).SingleLine()
-				ui.Text(c, "Mbps").FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Padding(0, 0, 4, 0).SingleLine()
+			ui.Row().Style(style.Align(style.End), style.Gap(4)).Children(func() {
+				ui.Text(valStr).Style(style.FontSize(p.FS(26)), style.FontWeight(style.Weight(p.MonoFW(700))), style.Font(p.Mono()), style.FontFeatures("tnum"), style.TextColor(p.Text), style.SingleLine(true))
+				ui.Text("Mbps").Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.Padding(0, 0, 4, 0), style.SingleLine(true))
 			})
 
 			subStr := i18n.T("t_speedtest_gauge_ready_hint")
@@ -340,35 +333,33 @@ func RenderSpeedometerGauge(c *ui.Context, p Palette, displayMbps float64, phase
 			} else if running {
 				subStr = i18n.T("t_speedtest_gauge_handshaking")
 			}
-			ui.Text(c, subStr).FontSize(p.FS(10.5)).FontFeatures("tnum").TextColor(p.TextSecondary).SingleLine()
+			ui.Text(subStr).Style(style.FontSize(p.FS(10.5)), style.FontFeatures("tnum"), style.TextColor(p.TextSecondary), style.SingleLine(true))
 
-			ui.Box(c).Height(3)
+			ui.Box().Style(style.Height(3))
 			if running {
-				btn := ui.ButtonBase(c.Key("gauge-stop-btn")).Height(30).Padding(0, 20).Radius(99).
-					AlignItems(ui.Center).Gap(6).Cursor(ui.CursorPointer).Label(i18n.T("t_speedtest_btn_stop")).
-					Background(p.Danger).Shadow(0, 2, 10, 0, p.Danger.Alpha(0.38))
+				btn := ui.ButtonBase().Key("gauge-stop-btn").Style(style.Height(30), style.Padding(0, 20), style.Radius(99), style.Align(style.Center), style.Gap(6), style.Cursor(style.CursorPointer), style.Background(p.Danger), style.Shadow(style.BoxShadow{X: 0, Y: 2, Blur: 10, Spread: 0, Color: p.Danger.Alpha(0.38)})).Label(i18n.T("t_speedtest_btn_stop"))
+
 				btn.Children(func() {
-					ui.Icon(c, IconStop).Size(11, 11).TextColor(p.AccentText)
-					ui.Text(c, i18n.T("t_speedtest_gauge_stop_cta")).FontSize(p.FS(11.5)).FontWeight(p.FW(700)).LetterSpacing(0.6).TextColor(p.AccentText).SingleLine()
+					ui.Icon(IconStop).Style(style.Width(11), style.Height(11), style.TextColor(p.AccentText))
+					ui.Text(i18n.T("t_speedtest_gauge_stop_cta")).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(700))), style.LetterSpacing(0.6), style.TextColor(p.AccentText), style.SingleLine(true))
 				})
-				if btn.Clicked() && onCancel != nil {
-					onCancel()
+				if onCancel != nil {
+					btn.OnClick(Action(onCancel))
 				}
 			} else {
-				btn := ui.ButtonBase(c.Key("gauge-go-btn")).Height(30).Padding(0, 24).Radius(99).
-					AlignItems(ui.Center).Gap(6).Cursor(ui.CursorPointer).Label(i18n.T("t_speedtest_gauge_go_cta")).
-					LinearGradient(ui.LinearGradient{
-						Angle: 90,
-						Oklab: true,
-						From:  p.Accent,
-						To:    p.Cyan,
-					}).Shadow(0, 3, 12, 0, p.Accent.Alpha(0.35))
+				btn := ui.ButtonBase().Key("gauge-go-btn").Style(style.Height(30), style.Padding(0, 24), style.Radius(99), style.Align(style.Center), style.Gap(6), style.Cursor(style.CursorPointer), ui.GradientFill(ui.LinearGradient{
+					Angle: 90,
+					Oklab: true,
+					From:  p.Accent,
+					To:    p.Cyan,
+				}), style.Shadow(style.BoxShadow{X: 0, Y: 3, Blur: 12, Spread: 0, Color: p.Accent.Alpha(0.35)})).Label(i18n.T("t_speedtest_gauge_go_cta"))
+
 				btn.Children(func() {
-					ui.Icon(c, IconBolt).Size(12.5, 12.5).TextColor(p.AccentText)
-					ui.Text(c, i18n.T("t_speedtest_gauge_go_cta")).FontSize(p.FS(12)).FontWeight(p.FW(700)).LetterSpacing(0.6).TextColor(p.AccentText).SingleLine()
+					ui.Icon(IconBolt).Style(style.Width(12.5), style.Height(12.5), style.TextColor(p.AccentText))
+					ui.Text(i18n.T("t_speedtest_gauge_go_cta")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.LetterSpacing(0.6), style.TextColor(p.AccentText), style.SingleLine(true))
 				})
-				if btn.Clicked() && onStart != nil {
-					onStart()
+				if onStart != nil {
+					btn.OnClick(Action(onStart))
 				}
 			}
 		})
@@ -376,7 +367,7 @@ func RenderSpeedometerGauge(c *ui.Context, p Palette, displayMbps float64, phase
 }
 
 // RenderSpeedAreaChart 使用原生 GPU Painter 绘制平滑霓虹渐变面积折线实时遥测曲线（区分下行青绿与上行星云紫）
-func RenderSpeedAreaChart(c *ui.Context, p Palette, samples []SpeedSample, running bool) {
+func RenderSpeedAreaChart(p Palette, samples []SpeedSample, running bool) {
 	const maxPoints = 40
 	visible := samples
 	if len(visible) > maxPoints {
@@ -390,8 +381,7 @@ func RenderSpeedAreaChart(c *ui.Context, p Palette, samples []SpeedSample, runni
 	}
 	niceMax := NiceChartMax(maxMbps)
 
-	chart := ui.Box(c.Key("speed-area-chart")).FillWidth().Height(120).Radius(9).
-		Background(p.SurfaceSub).Border(1, p.Border).Clip()
+	chart := ui.Box().Key("speed-area-chart").Style(style.Width(style.Fill), style.Height(120), style.Radius(9), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border), style.Overflow(style.Clip))
 
 	chart.Draw(func(pt *ui.Painter, r ui.Rect) {
 		padL := float32(36)
@@ -417,8 +407,8 @@ func RenderSpeedAreaChart(c *ui.Context, p Palette, samples []SpeedSample, runni
 			}
 			pt.StrokePath(gridPath, 1, p.Border.Alpha(0.6))
 			lbl := fmt.Sprintf("%.0f", niceMax*float64(frac))
-			tw := float32(len(lbl)) * 5.2
-			pt.Text(plotX-tw-6, gy-5, lbl, 9, p.TextMuted.Alpha(0.85))
+			ll := pt.ShapeText(lbl, style.FontSize(9), 48)
+			pt.Text(ll, plotX-ll.Width-6, gy-5, p.TextMuted.Alpha(0.85))
 		}
 
 		if len(visible) == 0 {
@@ -447,7 +437,7 @@ func RenderSpeedAreaChart(c *ui.Context, p Palette, samples []SpeedSample, runni
 			pts[i] = ptXY{x: x, y: y, phase: s.Phase}
 		}
 
-		drawSegment := func(seg []ptXY, strokeCol ui.Color) {
+		drawSegment := func(seg []ptXY, strokeCol style.Color) {
 			if len(seg) < 2 {
 				return
 			}
@@ -491,9 +481,9 @@ func RenderSpeedAreaChart(c *ui.Context, p Palette, samples []SpeedSample, runni
 		for i := 1; i <= len(pts); i++ {
 			if i == len(pts) || pts[i].phase != curPhase {
 				seg := pts[segStart:i]
-				col := ui.Hex("#10B981")
+				col := style.Hex("#10B981")
 				if curPhase == SpeedPhaseUpload {
-					col = ui.Hex("#A855F7")
+					col = style.Hex("#A855F7")
 				}
 				drawSegment(seg, col)
 				if i < len(pts) {
@@ -503,8 +493,8 @@ func RenderSpeedAreaChart(c *ui.Context, p Palette, samples []SpeedSample, runni
 					divPath.LineTo(splitX, plotY+plotH)
 					divPath.Dash(0, 3, 3)
 					pt.StrokePath(divPath, 1.0, p.BorderStrong.Alpha(0.7))
-					pt.Text(plotX+4, plotY+2, "↓ DL", 8.5, ui.Hex("#10B981").Alpha(0.82))
-					pt.Text(splitX+5, plotY+2, "↑ UL", 8.5, ui.Hex("#A855F7").Alpha(0.85))
+					pt.Text(pt.ShapeText("↓ DL", style.FontSize(8.5), 40), plotX+4, plotY+2, style.Hex("#10B981").Alpha(0.82))
+					pt.Text(pt.ShapeText("↑ UL", style.FontSize(8.5), 40), splitX+5, plotY+2, style.Hex("#A855F7").Alpha(0.85))
 					segStart = i
 					curPhase = pts[i].phase
 				}
@@ -512,9 +502,9 @@ func RenderSpeedAreaChart(c *ui.Context, p Palette, samples []SpeedSample, runni
 		}
 
 		last := pts[len(pts)-1]
-		dotCol := ui.Hex("#10B981")
+		dotCol := style.Hex("#10B981")
 		if last.phase == SpeedPhaseUpload {
-			dotCol = ui.Hex("#A855F7")
+			dotCol = style.Hex("#A855F7")
 		}
 		if running {
 			pt.AnimationFrame()
@@ -533,9 +523,9 @@ func RenderSpeedAreaChart(c *ui.Context, p Palette, samples []SpeedSample, runni
 
 	if len(visible) == 0 {
 		chart.Children(func() {
-			ui.Column(c).Fill().Center().Children(func() {
-				ui.Text(c, i18n.T("t_speedtest_chart_empty_hint")).
-					FontSize(p.FS(11.5)).TextColor(p.TextMuted)
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
+				ui.Text(i18n.T("t_speedtest_chart_empty_hint")).
+					Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextMuted))
 			})
 		})
 	}
@@ -553,21 +543,20 @@ func NiceChartMax(v float64) float64 {
 }
 
 // RenderCompactSpeedProgress 渲染驾驶舱底部紧凑渐变进度条
-func RenderCompactSpeedProgress(c *ui.Context, p Palette, progress float32) {
+func RenderCompactSpeedProgress(p Palette, progress float32) {
 	const trackW = float32(150)
-	bar := ui.Box(c.Key("sp-cockpit-prog")).Width(trackW).Height(6).Radius(99).
-		Background(p.SurfaceSub).Border(1, p.AccentBorder).Clip().Shrink(0)
-	anim := bar.Animate("sp-cockpit-anim", Clamp01Float32(progress), 180*time.Millisecond)
+	bar := ui.Box().Key("sp-cockpit-prog").Style(style.Width(trackW), style.Height(6), style.Radius(99), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.AccentBorder), style.Overflow(style.Clip), style.NoShrink(true))
+	anim := Clamp01Float32(progress)
 	bar.Children(func() {
-		w := trackW * Clamp01Float32(anim)
+		w := trackW * anim
 		if w < 10 {
 			w = 10
 		}
-		ui.Box(c).Width(w).FillHeight().Radius(99).LinearGradient(ui.LinearGradient{
+		ui.Box().Style(style.Width(w), style.Height(style.Fill), style.Radius(99), ui.GradientFill(ui.LinearGradient{
 			Angle: 90,
 			Oklab: true,
 			From:  p.Accent,
 			To:    p.Cyan,
-		})
+		}))
 	})
 }

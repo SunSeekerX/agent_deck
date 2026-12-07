@@ -14,26 +14,29 @@ import (
 	"agent_deck/internal/kit/uistore"
 	envmgr "agent_deck/internal/modules/env_manager"
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 // wslGovernorState 承载 WSL2 全生命周期治理中心子页签状态
 type wslGovernorState struct {
-	Loaded        bool
-	Loading       bool
-	Saving        bool
-	Config        envmgr.WSLConfig
-	MemoryDraft   string
-	ProcDraft     string
-	SwapDraft     string
-	NetDraft      string
-	ReclaimDraft  string
-	SparseDraft   string
-	DNSDraft      string
-	LastSnapPath  string
-	Distros       []envmgr.WSLDistroRuntime
+	Loaded       bool
+	Loading      bool
+	Saving       bool
+	Config       envmgr.WSLConfig
+	MemoryDraft  string
+	ProcDraft    string
+	SwapDraft    string
+	NetDraft     string
+	ReclaimDraft string
+	SparseDraft  string
+	DNSDraft     string
+	LastSnapPath string
+	Distros      []envmgr.WSLDistroRuntime
 	TargetDir     string
 	Err           string
+	DraftSyncSeq  uint64
+	TargetPickSeq uint64
 	Runner        uistore.LatestRunner
 }
 
@@ -65,6 +68,7 @@ func (m *Module) syncWSL2DraftsFromConfig(cfg envmgr.WSLConfig) {
 	m.wsl.ReclaimDraft = cfg.AutoMemoryReclaim
 	m.wsl.SparseDraft = cfg.SparseVHD
 	m.wsl.DNSDraft = cfg.DNSTunneling
+	m.wsl.DraftSyncSeq++
 }
 
 // RefreshWSL2GovernorAsync 异步加载 .wslconfig 与 WSL2 发行版 VHDX 运行态
@@ -326,6 +330,7 @@ func (m *Module) PickWSLTargetDir() {
 		}
 		m.updateUI(func() {
 			m.wsl.TargetDir = picked
+			m.wsl.TargetPickSeq++
 		})
 	}()
 }
@@ -415,194 +420,244 @@ type wslChoice struct {
 	label string
 }
 
-func (m *Module) renderEnvWSL2GovernorSubTab(c *ui.Context, p uikit.Palette, _ envscan.Environment) {
+type wslGovViewKey struct {
+	rev          uint64
+	loading      bool
+	saving       bool
+	errText      string
+	lastSnap     string
+	netDraft     string
+	reclaimDraft string
+	sparseDraft  string
+	dnsDraft     string
+	distroCnt    int
+	locale       string
+}
+
+func (m *Module) renderEnvWSL2GovernorSubTab(p uikit.Palette, _ envscan.Environment) {
 	m.ensureWSL2GovernorLoaded()
 
-	ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-		ui.Column(c).Selectable().Gap(11).Padding(0, 2, 16, 0).Children(func() {
-			// 顶部态势与安全关机条
-			ui.Row(c).FillWidth().Padding(11, 15).Gap(12).Radius(11).AlignItems(ui.Center).Wrap().
-				Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-				ui.Icon(c, uikit.IconTerminal).Size(18, 18).TextColor(p.Accent).Shrink(0)
-				ui.Column(c).Grow(1).MinWidth(220).Gap(2).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-						ui.Text(c, i18n.T("t_sysops_wsl_title")).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text)
-						if m.wsl.Loading {
-							uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.T("t_env_badge_scanning_short"))
-						}
+	wslKey := func() wslGovViewKey {
+		m.bodyRev.Track()
+		return wslGovViewKey{
+			rev:          m.bodyRev.Peek(),
+			loading:      m.wsl.Loading,
+			saving:       m.wsl.Saving,
+			errText:      m.wsl.Err,
+			lastSnap:     m.wsl.LastSnapPath,
+			netDraft:     m.wsl.NetDraft,
+			reclaimDraft: m.wsl.ReclaimDraft,
+			sparseDraft:  m.wsl.SparseDraft,
+			dnsDraft:     m.wsl.DNSDraft,
+			distroCnt:    len(m.wsl.Distros),
+			locale:       i18n.Active(),
+		}
+	}
+
+	ui.ScrollView().Key("env-wsl-scroll").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Column().Selectable().Style(s.Gap(11), s.Padding(0, 2, 16, 0)).Children(func() {
+			// 顶部态势与安全关机条 + 错误提示
+			ui.DynamicOn(wslKey, func(wk wslGovViewKey) {
+				ui.Row().Style(s.Width(s.Fill), s.Padding(11, 15), s.Gap(12), s.Radius(11), s.Align(s.Center), s.Wrap(true), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+					ui.Icon(uikit.IconTerminal).Style(uikit.SizeAttr(18, 18), s.TextColor(p.Accent), s.NoShrink(true))
+					ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(2)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+							ui.Text(i18n.T("t_sysops_wsl_title")).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+							if wk.loading {
+								uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.T("t_env_badge_scanning_short"))
+							}
+						})
+						ui.Text(i18n.T("t_sysops_wsl_desc")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 					})
-					ui.Text(c, i18n.T("t_sysops_wsl_desc")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
+					ui.Row().Style(s.Gap(6), s.NoShrink(true), s.Align(s.Center), s.Wrap(true)).Children(func() {
+						uikit.RenderPillButton(p, "wslgov-refresh", uikit.IconRefresh, i18n.T("t_sysops_wsl_btn_refresh"), wk.loading, func() {
+							m.RefreshWSL2GovernorAsync(true)
+						})
+						uikit.RenderDangerAction(p, "wslgov-shutdown", uikit.IconStop, i18n.T("t_sysops_wsl_btn_shutdown"), func() {
+							m.RequestWSLShutdown()
+						})
+					})
 				})
-				ui.Row(c).Gap(6).Shrink(0).AlignItems(ui.Center).Wrap().Children(func() {
-					if uikit.RenderPillButton(c, p, "wslgov-refresh", uikit.IconRefresh, i18n.T("t_sysops_wsl_btn_refresh"), m.wsl.Loading) {
-						m.RefreshWSL2GovernorAsync(true)
-					}
-					if uikit.RenderDangerAction(c, p, "wslgov-shutdown", uikit.IconStop, i18n.T("t_sysops_wsl_btn_shutdown")) {
-						m.RequestWSLShutdown()
-					}
-				})
+
+				if wk.errText != "" {
+					ui.Row().Style(s.Width(s.Fill), s.Padding(8, 12), s.Gap(8), s.Radius(8), s.Background(p.WarningSoft), s.BorderWidth(1), s.BorderColor(p.Warning.Alpha(0.35)), s.Align(s.Center)).Children(func() {
+						ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(14, 14), s.TextColor(p.Warning), s.NoShrink(true))
+						ui.Text(wk.errText).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Warning), s.Grow(1))
+					})
+				}
 			})
 
-			if m.wsl.Err != "" {
-				ui.Row(c).FillWidth().Padding(8, 12).Gap(8).Radius(8).
-					Background(p.WarningSoft).Border(1, p.Warning.Alpha(0.35)).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, uikit.IconAlert).Size(14, 14).TextColor(p.Warning).Shrink(0)
-					ui.Text(c, m.wsl.Err).FontSize(p.FS(11.5)).TextColor(p.Warning).Grow(1)
-				})
-			}
-
 			// 卡片 1：.wslconfig 保注释可视化配置编辑器
-			ui.Column(c).FillWidth().Padding(12, 15).Gap(9).Radius(11).
-				Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-					ui.Icon(c, uikit.IconSliders).Size(15, 15).TextColor(p.Accent).Shrink(0)
-					ui.Text(c, i18n.T("t_sysops_wsl_cfg_title")).FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-					if m.wsl.LastSnapPath != "" {
-						if uikit.RenderPillButton(c, p, "wslgov-rollback", uikit.IconHistory, i18n.T("t_sysops_wsl_btn_rollback"), false) {
-							m.RequestRollbackWSLConfig()
+			ui.Column().Style(s.Width(s.Fill), s.Padding(12, 15), s.Gap(9), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+				ui.DynamicOn(wslKey, func(wk wslGovViewKey) {
+					ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+						ui.Icon(uikit.IconSliders).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Accent), s.NoShrink(true))
+						ui.Text(i18n.T("t_sysops_wsl_cfg_title")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
+						if wk.lastSnap != "" {
+							uikit.RenderPillButton(p, "wslgov-rollback", uikit.IconHistory, i18n.T("t_sysops_wsl_btn_rollback"), false, func() {
+								m.RequestRollbackWSLConfig()
+							})
 						}
-					}
-					saveLbl := i18n.T("t_sysops_wsl_btn_save")
-					if m.wsl.Saving {
-						saveLbl = i18n.T("t_sysops_wsl_btn_saving")
-					}
-					if uikit.RenderPrimaryAction(c, p, "wslgov-save", uikit.IconCheck, saveLbl) {
-						m.RequestSaveWSLConfig()
-					}
+						saveLbl := i18n.T("t_sysops_wsl_btn_save")
+						if wk.saving {
+							saveLbl = i18n.T("t_sysops_wsl_btn_saving")
+						}
+						uikit.RenderPrimaryAction(p, "wslgov-save", uikit.IconCheck, saveLbl, func() {
+							m.RequestSaveWSLConfig()
+						})
+					})
+					cfgPath := firstNonEmpty(m.wsl.Config.ConfigPath, envmgr.DefaultWSLConfigPath())
+					ui.Text(i18n.Tf("t_sysops_wsl_cfg_desc", i18n.Args{"path": cfgPath})).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 				})
 
-				cfgPath := firstNonEmpty(m.wsl.Config.ConfigPath, envmgr.DefaultWSLConfigPath())
-				ui.Text(c, i18n.Tf("t_sysops_wsl_cfg_desc", i18n.Args{"path": cfgPath})).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
-
-				ui.Row(c).Gap(10).Wrap().FillWidth().Children(func() {
-					m.renderWSLCompactInput(c, p, "wsl-mem", i18n.T("t_sysops_wsl_cfg_memory"), &m.wsl.MemoryDraft, "8GB")
-					m.renderWSLCompactInput(c, p, "wsl-proc", i18n.T("t_sysops_wsl_cfg_processors"), &m.wsl.ProcDraft, "6")
-					m.renderWSLCompactInput(c, p, "wsl-swap", i18n.T("t_sysops_wsl_cfg_swap"), &m.wsl.SwapDraft, "4GB")
+				// 输入框仅在后端加载/回滚重同步时刷新，点击选项芯片绝不重建
+				ui.DynamicOn(func() uint64 {
+					m.bodyRev.Track()
+					return m.wsl.DraftSyncSeq
+				}, func(_ uint64) {
+					ui.Row().Style(s.Gap(10), s.Wrap(true), s.Width(s.Fill)).Children(func() {
+						m.renderWSLCompactInput(p, "wsl-mem", i18n.T("t_sysops_wsl_cfg_memory"), &m.wsl.MemoryDraft, "8GB")
+						m.renderWSLCompactInput(p, "wsl-proc", i18n.T("t_sysops_wsl_cfg_processors"), &m.wsl.ProcDraft, "6")
+						m.renderWSLCompactInput(p, "wsl-swap", i18n.T("t_sysops_wsl_cfg_swap"), &m.wsl.SwapDraft, "4GB")
+					})
 				})
 
-				m.renderWSLOptionRow(c, p, "wsl-net", i18n.T("t_sysops_wsl_cfg_networking"), &m.wsl.NetDraft, []wslChoice{
-					{"", i18n.T("t_sysops_wsl_opt_default")},
-					{"nat", "nat"},
-					{"mirrored", "mirrored"},
-				})
-				m.renderWSLOptionRow(c, p, "wsl-reclaim", i18n.T("t_sysops_wsl_cfg_reclaim"), &m.wsl.ReclaimDraft, []wslChoice{
-					{"", i18n.T("t_sysops_wsl_opt_default")},
-					{"gradual", "gradual"},
-					{"dropcache", "dropcache"},
-					{"disabled", "disabled"},
-				})
-				m.renderWSLOptionRow(c, p, "wsl-sparse", i18n.T("t_sysops_wsl_cfg_sparse"), &m.wsl.SparseDraft, []wslChoice{
-					{"", i18n.T("t_sysops_wsl_opt_default")},
-					{"true", i18n.T("t_sysops_wsl_opt_enabled")},
-					{"false", i18n.T("t_sysops_wsl_opt_disabled")},
-				})
-				m.renderWSLOptionRow(c, p, "wsl-dns", i18n.T("t_sysops_wsl_cfg_dns"), &m.wsl.DNSDraft, []wslChoice{
-					{"", i18n.T("t_sysops_wsl_opt_default")},
-					{"true", i18n.T("t_sysops_wsl_opt_enabled")},
-					{"false", i18n.T("t_sysops_wsl_opt_disabled")},
+				ui.DynamicOn(wslKey, func(_ wslGovViewKey) {
+					m.renderWSLOptionRow(p, "wsl-net", i18n.T("t_sysops_wsl_cfg_networking"), &m.wsl.NetDraft, []wslChoice{
+						{"", i18n.T("t_sysops_wsl_opt_default")},
+						{"nat", "nat"},
+						{"mirrored", "mirrored"},
+					})
+					m.renderWSLOptionRow(p, "wsl-reclaim", i18n.T("t_sysops_wsl_cfg_reclaim"), &m.wsl.ReclaimDraft, []wslChoice{
+						{"", i18n.T("t_sysops_wsl_opt_default")},
+						{"gradual", "gradual"},
+						{"dropcache", "dropcache"},
+						{"disabled", "disabled"},
+					})
+					m.renderWSLOptionRow(p, "wsl-sparse", i18n.T("t_sysops_wsl_cfg_sparse"), &m.wsl.SparseDraft, []wslChoice{
+						{"", i18n.T("t_sysops_wsl_opt_default")},
+						{"true", i18n.T("t_sysops_wsl_opt_enabled")},
+						{"false", i18n.T("t_sysops_wsl_opt_disabled")},
+					})
+					m.renderWSLOptionRow(p, "wsl-dns", i18n.T("t_sysops_wsl_cfg_dns"), &m.wsl.DNSDraft, []wslChoice{
+						{"", i18n.T("t_sysops_wsl_opt_default")},
+						{"true", i18n.T("t_sysops_wsl_opt_enabled")},
+						{"false", i18n.T("t_sysops_wsl_opt_disabled")},
+					})
 				})
 			})
 
 			// 卡片 2：发行版实时运行态、VHDX 体积与安全导出 / 迁移引导
-			ui.Column(c).FillWidth().Padding(12, 15).Gap(9).Radius(11).
-				Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-					ui.Icon(c, uikit.IconDisk).Size(15, 15).TextColor(p.Cyan).Shrink(0)
-					ui.Text(c, i18n.T("t_sysops_wsl_distros_title")).FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-					uikit.RenderBadge(c, p, p.SurfaceSub, p.TextSecondary, formatCountBadge(len(m.wsl.Distros)))
-				})
-
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-					ui.Text(c, i18n.T("t_sysops_wsl_target_dir_label")).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.TextSecondary).Shrink(0)
-					box := ui.Row(c).Grow(1).MinWidth(220).Height(30).Padding(0, 9).Radius(7).
-						Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Direction(ui.LeftToRight)
-					box.Children(func() {
-						ui.TextInputBase(c.Key("wslgov-target-dir"), &m.wsl.TargetDir).
-							Grow(1).MinWidth(0).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).
-							Placeholder(i18n.T("t_sysops_wsl_target_dir_ph")).Label(i18n.T("t_sysops_wsl_target_dir_label"))
+			ui.Column().Style(s.Width(s.Fill), s.Padding(12, 15), s.Gap(9), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+				ui.DynamicOn(wslKey, func(wk wslGovViewKey) {
+					ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+						ui.Icon(uikit.IconDisk).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Cyan), s.NoShrink(true))
+						ui.Text(i18n.T("t_sysops_wsl_distros_title")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
+						uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, formatCountBadge(wk.distroCnt))
 					})
-					if uikit.RenderPillButton(c, p, "wslgov-pick-dir", uikit.IconFolder, i18n.T("t_sysops_wsl_btn_pick_dir"), false) {
-						m.PickWSLTargetDir()
-					}
 				})
 
-				if len(m.wsl.Distros) == 0 {
-					ui.Text(c, i18n.T("t_sysops_wsl_distros_empty")).FontSize(p.FS(12)).TextColor(p.TextMuted)
-				} else {
-					for idx, d := range m.wsl.Distros {
-						distro := d
-						rk := fmt.Sprintf("wsld-%d-%s", idx, distro.Name)
-						isRunning := strings.EqualFold(distro.State, "Running")
-						stBg, stFg, stTxt := p.SurfaceSub, p.TextMuted, i18n.T("t_sysops_wsl_badge_stopped")
-						if isRunning {
-							stBg, stFg, stTxt = p.SuccessSoft, p.Success, i18n.T("t_sysops_wsl_badge_running")
-						}
+				ui.DynamicOn(func() uint64 {
+					m.bodyRev.Track()
+					return m.wsl.TargetPickSeq
+				}, func(_ uint64) {
+					ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Wrap(true)).Children(func() {
+						ui.Text(i18n.T("t_sysops_wsl_target_dir_label")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.NoShrink(true))
+						box := ui.Row().Style(s.Grow(1), s.MinWidth(220), s.Height(30), s.Padding(0, 9), s.Radius(7), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Direction(ui.LeftToRight)
+						box.Children(func() {
+							ui.TextInputBase(uikit.BindString(&m.wsl.TargetDir)).
+								Placeholder(i18n.T("t_sysops_wsl_target_dir_ph")).Key("wslgov-target-dir").
+								Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
+								Label(i18n.T("t_sysops_wsl_target_dir_label"))
+						})
+						uikit.RenderPillButton(p, "wslgov-pick-dir", uikit.IconFolder, i18n.T("t_sysops_wsl_btn_pick_dir"), false, func() {
+							m.PickWSLTargetDir()
+						})
+					})
+				})
 
-						ui.Row(c.Key(rk)).FillWidth().Padding(9, 12).Gap(10).Radius(9).AlignItems(ui.Center).Wrap().
-							Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-							ui.Column(c).Grow(1).MinWidth(220).Gap(3).Children(func() {
-								ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-									ui.Text(c, distro.Name).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-									uikit.RenderBadge(c, p, stBg, stFg, stTxt)
-									uikit.RenderTinyTag(c, p, p.Card, p.TextSecondary, fmt.Sprintf("WSL%d", distro.Version))
-									if distro.IsDefault {
-										uikit.RenderTinyTag(c, p, p.AccentSoft, p.Accent, i18n.T("t_sysops_wsl_badge_default"))
-									}
-									if distro.VHDXExists && distro.VHDXSizeBytes > 0 {
-										vhdxCol := p.Accent
-										if distro.VHDXSizeBytes >= 20<<30 {
-											vhdxCol = p.Warning
+				ui.DynamicOn(wslKey, func(_ wslGovViewKey) {
+					if len(m.wsl.Distros) == 0 {
+						ui.Text(i18n.T("t_sysops_wsl_distros_empty")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextMuted))
+					} else {
+						for idx, d := range m.wsl.Distros {
+							distro := d
+							rk := fmt.Sprintf("wsld-%d-%s", idx, distro.Name)
+							isRunning := strings.EqualFold(distro.State, "Running")
+							stBg, stFg, stTxt := p.SurfaceSub, p.TextMuted, i18n.T("t_sysops_wsl_badge_stopped")
+							if isRunning {
+								stBg, stFg, stTxt = p.SuccessSoft, p.Success, i18n.T("t_sysops_wsl_badge_running")
+							}
+							ui.Row().Key(rk).Style(s.Width(s.Fill), s.Padding(9, 12), s.Gap(10), s.Radius(9), s.Align(s.Center), s.Wrap(true), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+								ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(3)).Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+										ui.Text(distro.Name).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+										uikit.RenderBadge(p, stBg, stFg, stTxt)
+										uikit.RenderTinyTag(p, p.Card, p.TextSecondary, fmt.Sprintf("WSL%d", distro.Version))
+										if distro.IsDefault {
+											uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.T("t_sysops_wsl_badge_default"))
 										}
-										ui.Text(c, envmgr.FormatByteSize(distro.VHDXSizeBytes)).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoFW(700)).FontFeatures("tnum").TextColor(vhdxCol).Direction(ui.LeftToRight)
+										if distro.VHDXExists && distro.VHDXSizeBytes > 0 {
+											vhdxCol := p.Accent
+											if distro.VHDXSizeBytes >= 20<<30 {
+												vhdxCol = p.Warning
+											}
+											ui.Text(envmgr.FormatByteSize(distro.VHDXSizeBytes)).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(700))), s.FontFeatures("tnum"), s.TextColor(vhdxCol)).Direction(ui.LeftToRight)
+										}
+									})
+									if distro.VHDXPath != "" {
+										ui.Text(distro.VHDXPath).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 									}
 								})
-								if distro.VHDXPath != "" {
-									ui.Text(c, distro.VHDXPath).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextMuted).Direction(ui.LeftToRight).SingleLine()
-								}
-							})
 
-							ui.Row(c).Gap(6).Shrink(0).AlignItems(ui.Center).Wrap().Children(func() {
-								if distro.BasePath != "" {
-									if uikit.RenderPillButton(c, p, rk+"-open", uikit.IconFolder, i18n.T("t_env_btn_open_folder"), false) {
-										m.openLocalPathInExplorer(distro.BasePath)
+								ui.Row().Style(s.Gap(6), s.NoShrink(true), s.Align(s.Center), s.Wrap(true)).Children(func() {
+									if distro.BasePath != "" {
+										uikit.RenderPillButton(p, rk+"-open", uikit.IconFolder, i18n.T("t_env_btn_open_folder"), false, func() {
+											m.openLocalPathInExplorer(distro.BasePath)
+										})
 									}
-								}
-								if uikit.RenderPillButton(c, p, rk+"-exp", uikit.IconDownload, i18n.T("t_sysops_wsl_btn_export"), false) {
-									m.RequestWSLExportDistro(distro.Name)
-								}
-								if uikit.RenderPrimaryAction(c, p, rk+"-mig", uikit.IconExternalLink, i18n.T("t_sysops_wsl_btn_migrate")) {
-									m.RequestWSLMigrateDistro(distro.Name)
-								}
+									uikit.RenderPillButton(p, rk+"-exp", uikit.IconDownload, i18n.T("t_sysops_wsl_btn_export"), false, func() {
+										m.RequestWSLExportDistro(distro.Name)
+									})
+									uikit.RenderPrimaryAction(p, rk+"-mig", uikit.IconExternalLink, i18n.T("t_sysops_wsl_btn_migrate"), func() {
+										m.RequestWSLMigrateDistro(distro.Name)
+									})
+								})
 							})
-						})
+						}
 					}
-				}
+				})
 			})
 		})
 	})
 }
 
-func (m *Module) renderWSLCompactInput(c *ui.Context, p uikit.Palette, key, label string, draft *string, ph string) {
-	ui.Column(c.Key(key)).Grow(1).MinWidth(160).Gap(4).Children(func() {
-		ui.Text(c, label).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextSecondary)
-		box := ui.Row(c).FillWidth().Height(30).Padding(0, 9).Radius(7).
-			Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Direction(ui.LeftToRight)
+func (m *Module) renderWSLCompactInput(p uikit.Palette, key, label string, draft *string, ph string) {
+	ui.Column().Key(key).Style(s.Grow(1), s.MinWidth(160), s.Gap(4)).Children(func() {
+
+		ui.Text(label).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
+
+		box := ui.Row().Style(s.Width(s.Fill), s.Height(30), s.Padding(0, 9), s.Radius(7), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Direction(ui.LeftToRight)
 		box.Children(func() {
-			ui.TextInputBase(c.Key(key+"-in"), draft).
-				Grow(1).MinWidth(0).FontSize(p.FS(12)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).
-				Placeholder(ph).Label(label)
+			ui.TextInputBase(uikit.BindString(draft)).
+				Placeholder(ph).Key(key+"-in").
+				Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(12)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
+				Label(label)
 		})
 	})
 }
 
-func (m *Module) renderWSLOptionRow(c *ui.Context, p uikit.Palette, key, label string, current *string, choices []wslChoice) {
-	ui.Row(c.Key(key)).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-		ui.Text(c, label).Width(176).Shrink(0).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.TextSecondary)
+func (m *Module) renderWSLOptionRow(p uikit.Palette, key, label string, current *string, choices []wslChoice) {
+	ui.Row().Key(key).Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+
+		ui.Text(label).Style(s.Width(176), s.NoShrink(true), s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
 		for _, ch := range choices {
-			active := strings.EqualFold(strings.TrimSpace(*current), ch.val)
-			if uikit.RenderToggleChip(c, p, key+"-"+firstNonEmpty(ch.val, "def"), ch.label, active) {
-				*current = ch.val
-			}
+			val := ch.val
+			active := strings.EqualFold(strings.TrimSpace(*current), val)
+			uikit.RenderToggleChip(p, key+"-"+firstNonEmpty(val, "def"), ch.label, active, func() {
+				*current = val
+				m.bodyRev.Bump()
+			})
 		}
 	})
 }

@@ -92,6 +92,7 @@ type SoftwareEntry struct {
 	InstallerKind        InstallerKind  `json:"installer_kind"`
 	InstallLocation      string         `json:"install_location,omitempty"`
 	DisplayIcon          string         `json:"display_icon,omitempty"`
+	AppXLogoRel          string         `json:"appx_logo_rel,omitempty"`
 	ExePath              string         `json:"exe_path,omitempty"`
 	UninstallString      string         `json:"uninstall_string,omitempty"`
 	QuietUninstallString string         `json:"quiet_uninstall_string,omitempty"`

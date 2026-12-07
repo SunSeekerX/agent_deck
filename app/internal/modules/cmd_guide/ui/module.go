@@ -6,10 +6,12 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/uikit"
+	termkit "agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
 	"agent_deck/internal/modules/cmd_guide"
@@ -22,9 +24,18 @@ const paletteHotCommandsCap = 24
 // Module 是「命令与教程」全功能垂直业务积木，提供主视图、右侧伴随命令速查抽屉、
 // 个人命令模板库与占位符参数填充弹窗，并向外提供 host.CommandGuidePort 服务端口。
 type Module struct {
-	host        host.HostContext
-	state       cmdGuideUIState
-	unsubDrawer func()
+	host                      host.HostContext
+	state                     cmdGuideUIState
+	unsubDrawer               func()
+	unsubAgents               func()
+	unsubRemote               func()
+	discoverProjectSnippetsFn func(string) []termkit.ProjectSnippet
+	viewRefs                  atomic.Int32
+
+	tabRev    uikit.Rev
+	bodyRev   uikit.Rev
+	drawerRev uikit.Rev
+	modalRev  uikit.Rev
 }
 
 var (
@@ -69,7 +80,17 @@ func (m *Module) Init(h host.HostContext) error {
 		m.unsubDrawer()
 		m.unsubDrawer = nil
 	}
+	if m.unsubAgents != nil {
+		m.unsubAgents()
+		m.unsubAgents = nil
+	}
+	if m.unsubRemote != nil {
+		m.unsubRemote()
+		m.unsubRemote = nil
+	}
 	m.host = h
+	m.state.agentsEventRev++
+	m.state.installedAgentsMemo.Invalidate()
 	if h != nil {
 		host.ProvideService[host.CommandGuidePort](h, m)
 		if bus := h.Events(); bus != nil {
@@ -78,6 +99,19 @@ func (m *Module) Init(h host.HostContext) error {
 				if ev.Tab >= 0 && ev.Tab <= 2 {
 					m.state.DrawerTab = ev.Tab
 				}
+				m.drawerRev.Bump()
+			})
+			m.unsubAgents = uistore.Subscribe(bus, func(_ host.AgentsRefreshedEvent) {
+				m.state.agentsEventRev++
+				m.state.installedAgentsMemo.Invalidate()
+				m.bodyRev.Bump()
+				m.drawerRev.Bump()
+			})
+			m.unsubRemote = uistore.Subscribe(bus, func(_ host.RemoteHostSyncEvent) {
+				m.state.agentsEventRev++
+				m.state.installedAgentsMemo.Invalidate()
+				m.bodyRev.Bump()
+				m.drawerRev.Bump()
 			})
 		}
 	}
@@ -86,7 +120,7 @@ func (m *Module) Init(h host.HostContext) error {
 }
 
 // RegisterOverlays 向宿主统一浮层栈注册右侧伴随速查抽屉、新建/编辑模板弹窗与占位符参数填充弹窗。
-func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit.Palette]) {
+func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 	if stack == nil {
 		return
 	}
@@ -94,14 +128,13 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit
 		ID:    "cmdguide-drawer",
 		Kind:  uistore.OverlayDrawer,
 		Order: 26,
-		IsOpen: func() bool {
-			return m.state.DrawerOpen
-		},
+		IsOpen: func() bool { return m.state.DrawerOpen },
 		OnEscape: func() bool {
 			if !m.state.DrawerOpen {
 				return false
 			}
 			m.state.DrawerOpen = false
+			m.drawerRev.Bump()
 			return true
 		},
 		Render: m.renderCommandGuideDrawer,
@@ -110,9 +143,7 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit
 		ID:    "cmdguide-snippet-modal",
 		Kind:  uistore.OverlayModal,
 		Order: 36,
-		IsOpen: func() bool {
-			return m.state.SnippetModalOpen
-		},
+		IsOpen: func() bool { return m.state.SnippetModalOpen },
 		OnEscape: func() bool {
 			if !m.state.SnippetModalOpen {
 				return false
@@ -126,14 +157,13 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit
 		ID:    "cmdguide-fill-modal",
 		Kind:  uistore.OverlayModal,
 		Order: 37,
-		IsOpen: func() bool {
-			return m.state.FillModalOpen
-		},
+		IsOpen: func() bool { return m.state.FillModalOpen },
 		OnEscape: func() bool {
 			if !m.state.FillModalOpen {
 				return false
 			}
 			m.state.FillModalOpen = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderPlaceholderFillModal,
@@ -141,28 +171,30 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit
 }
 
 // Render 渲染「命令与教程」全功能工作台主视图。
-func (m *Module) Render(c *ui.Context, p uikit.Palette) {
-	m.renderCommandsModule(c, p)
+func (m *Module) Render(p uikit.Palette) {
+	m.renderCommandsModule(p)
 }
 
 // OnEnter 在切入模块时确保状态与个人常用模板已完成初始化。
 func (m *Module) OnEnter() {
 	m.initState()
+	m.state.agentsEventRev++
+	m.state.installedAgentsMemo.Invalidate()
 }
 
 // OnLeave 在切出模块时保留当前筛选与已选手册上下文。
 func (m *Module) OnLeave() {}
 
-// HandleShortcut 响应全局「命令与教程」快捷键（Ctrl+Shift+G），切回控制台并直达命令速查模块。
-func (m *Module) HandleShortcut(c *ui.Context) bool {
+// HandleShortcut 注册全局「命令与教程」快捷键（Ctrl+Shift+G），切回控制台并直达命令速查模块。
+func (m *Module) HandleShortcut() bool {
+	c := ui.Current()
 	if c == nil || m.host == nil {
 		return false
 	}
-	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyG) {
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyG, uikit.Action(func() {
 		m.host.SetSidebarMode("console")
 		m.host.Navigate(host.ModuleCommands, nil)
-		return true
-	}
+	}))
 	return false
 }
 
@@ -195,9 +227,18 @@ func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
 
 // Shutdown 释放事件总线订阅闭包，防止退出后残留引用。
 func (m *Module) Shutdown(_ context.Context) error {
+	m.state.projectSnippetsGen++
 	if m.unsubDrawer != nil {
 		m.unsubDrawer()
 		m.unsubDrawer = nil
+	}
+	if m.unsubAgents != nil {
+		m.unsubAgents()
+		m.unsubAgents = nil
+	}
+	if m.unsubRemote != nil {
+		m.unsubRemote()
+		m.unsubRemote = nil
 	}
 	return nil
 }
@@ -223,6 +264,7 @@ func (m *Module) OnNavigate(payload any) {
 			m.state.DrawerTab = v.Tab
 		}
 	}
+	m.bumpUI()
 }
 
 // LoadDemoData 在演示模式下加载预置演示模板。
@@ -233,6 +275,7 @@ func (m *Module) LoadDemoData() {
 	m.state.SnippetsDirty = false
 	m.state.PendingFailedSnippets = nil
 	m.ensureCmdSnippetsLoaded()
+	m.bumpUI()
 }
 
 // RefreshDemoLocalizedData 响应语言热切换（命令目录与教程均在渲染期实时查表，无需重构建）。
@@ -252,7 +295,7 @@ func (m *Module) Commands() []host.CommandAction {
 		Keywords: "command guide drawer cheat sheet slash cli snippet shortcut",
 		Icon:     uikit.IconBook,
 		Priority: 85,
-		Execute: func(_ *ui.Context) {
+		Execute: func() {
 			m.ToggleDrawer()
 		},
 	})
@@ -272,8 +315,8 @@ func (m *Module) Commands() []host.CommandAction {
 			Icon:       uikit.IconTerminal,
 			AgentBrand: snCopy.AgentID,
 			Priority:   72,
-			Execute: func(ctx *ui.Context) {
-				m.TriggerCommandActionWithKind(ctx, "paste", snCopy.Title, snCopy.Content, snCopy.AgentID, snCopy.ID, snCopy.Kind)
+			Execute: func() {
+				m.TriggerCommandActionWithKind("paste", snCopy.Title, snCopy.Content, snCopy.AgentID, snCopy.ID, snCopy.Kind)
 			},
 		})
 	}
@@ -310,12 +353,12 @@ func (m *Module) Commands() []host.CommandAction {
 			Icon:       uikit.IconTerminal,
 			AgentBrand: gCopy.BrandIconID,
 			Priority:   60,
-			Execute: func(ctx *ui.Context) {
+			Execute: func() {
 				actionCmd := cmdCopy.Command
 				if cmdCopy.Example != "" && strings.Contains(cmdCopy.Example, "{{") {
 					actionCmd = cmdCopy.Example
 				}
-				m.TriggerCommandActionWithKind(ctx, "paste", cmdCopy.Command, actionCmd, gCopy.ID, "", cmdCopy.Kind)
+				m.TriggerCommandActionWithKind("paste", cmdCopy.Command, actionCmd, gCopy.ID, "", cmdCopy.Kind)
 			},
 		})
 	}
@@ -412,6 +455,31 @@ func (m *Module) disableDesktop() bool {
 	return m.host != nil && m.host.DisableDesktop()
 }
 
+func (m *Module) trackMountedView() {
+	m.viewRefs.Add(1)
+	ui.OnCleanup(func() {
+		m.viewRefs.Add(-1)
+	})
+}
+
+func (m *Module) bumpUI() {
+	m.tabRev.Bump()
+	m.bodyRev.Bump()
+	m.drawerRev.Bump()
+	m.modalRev.Bump()
+}
+
+func (m *Module) updateUI(fn func()) {
+	if fn == nil {
+		return
+	}
+	if m.host != nil {
+		m.host.UpdateUI(fn)
+		return
+	}
+	fn()
+}
+
 func (m *Module) toast(title, desc, kind string) {
 	if m.host != nil {
 		m.host.Toast(host.ToastSpec{
@@ -428,14 +496,13 @@ func (m *Module) trackFeature(cat, action, target string, props map[string]any) 
 	}
 }
 
-func (m *Module) copyToClipboard(c *ui.Context, text string) {
-	if c != nil {
-		c.WriteClipboard(text)
-	} else if !m.disableDesktop() {
-		mygo.Clipboard.WriteText(text)
-	}
+func (m *Module) copyToClipboard(text string) {
 	if m.host != nil {
 		m.host.CopyToClipboard(text)
+		return
+	}
+	if !m.disableDesktop() {
+		mygo.Clipboard.WriteText(text)
 	}
 }
 

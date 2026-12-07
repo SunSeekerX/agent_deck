@@ -10,6 +10,7 @@ import (
 )
 
 func TestGatewayStoreNilSafeAndAnalyticsRoundTrip(t *testing.T) {
+	t.Parallel()
 	// Nil store must remain safe across all operations.
 	var nilStore *Store
 	if OpenStore(nil) != nil {
@@ -103,5 +104,54 @@ func TestGatewayStoreNilSafeAndAnalyticsRoundTrip(t *testing.T) {
 	buckets, err := st.HourlyBuckets(24)
 	if err != nil || len(buckets) == 0 {
 		t.Fatalf("HourlyBuckets = (%+v, %v)", buckets, err)
+	}
+
+	// Nil-safe and empty-slice safe AppendLogsBatch, plus batch round-trip.
+	if err := nilStore.AppendLogsBatch(entries); err != nil {
+		t.Fatalf("nilStore.AppendLogsBatch error: %v", err)
+	}
+	if err := st.AppendLogsBatch(nil); err != nil {
+		t.Fatalf("st.AppendLogsBatch(nil) error: %v", err)
+	}
+	batch := []model.GatewayLogRow{
+		{
+			Timestamp:      now + 1000,
+			AgentID:        "claude",
+			RouteMode:      "routing",
+			SourceProtocol: "anthropic_messages",
+			TargetProtocol: "anthropic_messages",
+			UpstreamName:   "Anthropic",
+			RequestModel:   "claude-sonnet-4-5",
+			UpstreamModel:  "claude-sonnet-4-5",
+			StatusCode:     200,
+			LatencyMs:      90,
+			InputTokens:    500,
+			OutputTokens:   200,
+		},
+		{
+			Timestamp:      now + 2000,
+			AgentID:        "codex",
+			RouteMode:      "routing",
+			SourceProtocol: "openai_responses",
+			TargetProtocol: "openai_responses",
+			UpstreamName:   "OpenAI",
+			RequestModel:   "gpt-5.4",
+			UpstreamModel:  "gpt-5.4",
+			StatusCode:     200,
+			LatencyMs:      110,
+			InputTokens:    300,
+			OutputTokens:   100,
+		},
+	}
+	if err := st.AppendLogsBatch(batch); err != nil {
+		t.Fatalf("AppendLogsBatch failed: %v", err)
+	}
+	afterBatch, err := st.RecentLogs(10)
+	if err != nil || len(afterBatch) != 4 {
+		t.Fatalf("RecentLogs after AppendLogsBatch = (%d, %v), want 4", len(afterBatch), err)
+	}
+	statsAfter, err := st.Stats()
+	if err != nil || statsAfter.TotalRequests != 4 || statsAfter.SuccessRequests != 3 || statsAfter.TotalInputTokens != 1800 {
+		t.Fatalf("unexpected stats after AppendLogsBatch: %+v err=%v", statsAfter, err)
 	}
 }

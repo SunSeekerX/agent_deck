@@ -2,6 +2,7 @@ package shell
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -9,9 +10,12 @@ import (
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/telemetry"
 	"agent_deck/internal/core/uikit"
+	"agent_deck/internal/core/updater"
 	"agent_deck/internal/kit/applog"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/uistore"
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -21,169 +25,252 @@ const (
 	statusBarH   = 26
 )
 
-func onClick(ok bool, fn func()) {
-	if ok {
-		fn()
-	}
-}
-
-// View renders the declarative GPU shell, active vertical module, and unified overlay stack.
-func (a *App) View(c *ui.Context) {
-	a.hidden.Store(c.WindowHidden())
-	c.SetZoom(a.cfg.EffectiveUIScaleFactor())
-	p := uikit.PaletteForOptions(a.cfg.NormalizedThemePreset(), a.EffectiveDark(c.Theme().Dark), a.cfg.EffectiveThemeBrightness())
+func onClick(ok bool, fn func()) { if ok { fn() } }
+func (a *App) currentPalette(c *ui.Context) uikit.Palette {
+	sysDark := c != nil && c.Theme() != nil && c.Theme().Dark
+	p := uikit.PaletteForOptions(a.cfg.NormalizedThemePreset(), a.EffectiveDark(sysDark), a.cfg.EffectiveThemeBrightness())
 	p.FontScale, p.FontWeight = a.cfg.EffectiveFontScale(), a.cfg.EffectiveFontWeight()
 	p.MonoFont, p.MonoFontWeight = uikit.EffectiveMonoFontFamily(a.cfg.MonoFontFamily), a.cfg.EffectiveMonoFontWeight()
+	return p
+}
+func (a *App) paletteKey() string { return fmt.Sprintf("%s|%s|%d|%d|%.2f|%d|%s|%d|%s", a.cfg.NormalizedThemePreset(), a.effectiveAppearanceMode(), a.cfg.EffectiveThemeBrightness(), a.cfg.EffectiveFontSize(), a.cfg.EffectiveFontScale(), a.cfg.EffectiveFontWeight(), a.cfg.NormalizedFontStyle(), a.cfg.EffectiveMonoFontWeight(), a.EffectiveLocale()) }
+
+func (a *App) syncWindowTheme(c *ui.Context, bump bool) {
+	zoom, palKey, rtl := a.cfg.EffectiveUIScaleFactor(), a.paletteKey(), a.IsRTL()
+	key := fmt.Sprintf("%.3f|%s|%v", zoom, palKey, rtl)
+	if key == a.lastSyncKey { return }
+	a.lastSyncKey = key
+	c.SetZoom(zoom)
+	p := a.currentPalette(c)
 	c.SetTheme(a.themeFor(p))
 	c.SetMenuPresentation(ui.PopoverMenus)
 	a.applyWindowButtonsTheme(pick(p.Dark, mygo.ThemeDark, mygo.ThemeLight))
+	c.Root().Lang(a.EffectiveLocale()).Direction(pick(rtl, ui.RightToLeft, ui.LeftToRight))
+	if bump && a.themeRev != nil { a.themeRev.Set(a.themeRev.Peek() + 1) }
+}
+func (a *App) flushPendingToasts(c *ui.Context) {
+	if len(a.pendingToasts) == 0 { return }
 	for _, t := range a.pendingToasts {
 		c.AddToast(ui.Toast{ID: t.ID, Title: t.Title, Description: t.Description, Type: t.Kind, Timeout: pick(t.Timeout > 0, t.Timeout, 3400*time.Millisecond), Action: t.Action, OnAction: t.OnAction})
 	}
 	a.pendingToasts = nil
-	c.Root().Lang(a.EffectiveLocale()).Direction(pick(a.IsRTL(), ui.RightToLeft, ui.LeftToRight)).Background(p.Canvas).TextColor(p.Text).FontWeight(p.FW(400))
-	if c.Shortcut(0, ui.KeyEscape) && !a.overlays.HandleEscape() && !a.closeDevNetworkOnEscape() && !a.isTerminalFocused(c) && a.query != "" {
-		a.query = ""
-	}
-	if !a.overlays.HasBlockingModal() {
-		a.handleGlobalShortcuts(c)
-	}
+}
+
+// View renders the declarative GPU shell, active vertical module, and unified overlay stack.
+func (a *App) View() {
+	c := ui.Current()
+	a.setVisible(!c.WindowHidden().Peek())
+	ui.Watch(c.WindowHidden().Get, func(hidden, _ bool) { a.setVisible(!hidden) })
+	a.syncWindowTheme(c, false)
+	if len(a.pendingToasts) > 0 { c.After(0, func() { a.flushPendingToasts(c) }) }
+	ui.Watch(uikit.UIRev().Get, func(_, _ uint64) { a.syncWindowTheme(c, true); a.flushPendingToasts(c) })
+	c.Root().Style(
+		s.Background(func() s.Color { _ = a.themeRev.Get(); return a.currentPalette(c).Canvas }),
+		s.TextColor(func() s.Color { _ = a.themeRev.Get(); return a.currentPalette(c).Text }),
+		s.FontWeight(func() s.Weight { _ = a.themeRev.Get(); return s.Weight(a.currentPalette(c).FW(400)) }),
+	)
+	a.registerGlobalShortcuts()
+
 	mainCol := func(sideW float32) {
-		ui.Column(c).Grow(1).MinWidth(0).MinHeight(0).Children(func() {
-			a.renderTopBar(c, p, sideW)
-			if a.loadErr != "" {
-				renderStripBanner(c, p, "err-banner", p.WarningSoft, p.Warning.Alpha(0.35), p.Warning, uikit.IconAlert, i18n.Tf("t_nav_banner_readonly", i18n.Args{"err": a.loadErr}))
-			}
-			if a.scanning {
-				renderStripBanner(c, p, "scan-banner", p.AccentSoft, p.AccentBorder, p.Text, nil, firstNonEmpty(a.scanStage, i18n.T("t_nav_scan_default_stage")))
-			}
-			a.renderMainContentWithDevNetwork(c, p)
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
+			a.renderTopBar(sideW)
+			ui.DynamicOn(func() string {
+				_ = uikit.UIRev().Get()
+				if a.loadErr == "" && !a.scanning { return "" }
+				return fmt.Sprintf("%s|%v|%s|%s", a.loadErr, a.scanning, a.scanStage, a.paletteKey())
+			}, func(k string) {
+				if k == "" { return }
+				p := a.currentPalette(ui.Current())
+				if a.loadErr != "" { renderStripBanner(p, "err-banner", p.WarningSoft, p.Warning.Alpha(0.35), p.Warning, uikit.IconAlert, i18n.Tf("t_nav_banner_readonly", i18n.Args{"err": a.loadErr})) }
+				if a.scanning { renderStripBanner(p, "scan-banner", p.AccentSoft, p.AccentBorder, p.Text, nil, firstNonEmpty(a.scanStage, i18n.T("t_nav_scan_default_stage"))) }
+			})
+			a.renderMainContentWithDevNetwork()
 		})
 	}
-	ui.Column(c).Fill().Children(func() {
-		body := ui.Row(c).Grow(1).MinHeight(0).AlignItems(ui.Stretch).Draw(func(pt *ui.Painter, r ui.Rect) { uikit.PaintCanvasAtmosphere(pt, r, p) })
-		railW := pick(!a.IsCJK() || a.cfg.EffectiveFontSize() >= 15, float32(224), float32(railWidth))
-		prog := body.Animate("rail", uikit.BoolToFloat(!a.cfg.SidebarCollapsed), 180*time.Millisecond)
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		body := ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Align(s.Stretch)).Draw(func(pt *ui.Painter, r ui.Rect) { uikit.PaintCanvasAtmosphere(pt, r, a.currentPalette(c)) })
 		body.Children(func() {
-			if a.isWorkspaceMode() {
-				if cw, ok := host.LookupService[host.CodeWorkspacePort](a.services); ok && !a.cfg.SidebarCollapsed {
-					sw := cw.SidebarWidth()
-					onClick(ui.Split(c.Key("cws-sidebar-split"), &sw, func() { uikit.StyleNavSidebar(ui.Column(c).Fill(), p).Children(func() { cw.RenderSidebar(c, p) }) }, func() { mainCol(sw + 1) }).SplitLimits(ui.SplitLimits{FirstMin: 210, FirstMax: 440, SecondMin: 560}).SplitReset(260).Grow(1).MinHeight(0).Changed(), func() { cw.SetSidebarWidth(sw) })
+			ui.DynamicOn(func() string {
+				_ = uikit.UIRev().Get()
+				_, hasCW := host.LookupService[host.CodeWorkspacePort](a.services)
+				return fmt.Sprintf("%v|%v|%v|%s", a.isWorkspaceMode(), hasCW, a.cfg.SidebarCollapsed, a.paletteKey())
+			}, func(_ string) {
+				p := a.currentPalette(ui.Current())
+				railW := pick(!a.IsCJK() || a.cfg.EffectiveFontSize() >= 15, float32(224), float32(railWidth))
+				if a.isWorkspaceMode() {
+					if cw, ok := host.LookupService[host.CodeWorkspacePort](a.services); ok && !a.cfg.SidebarCollapsed {
+						sw := cw.SidebarWidth()
+						sp := ui.Split(uikit.BindFloat32(&sw, func(v float32) { cw.SetSidebarWidth(v) }), func() {
+							uikit.StyleNavSidebar(ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)), p).Children(func() { cw.RenderSidebar(p) })
+						}, func() { mainCol(sw + 1) }).Limits(ui.SplitLimits{FirstMin: 210, FirstMax: 440, SecondMin: 560}).Reset(260)
+						sp.Key("cws-sidebar-split").Style(s.Grow(1), s.MinHeight(0))
+						return
+					}
+				} else if !a.cfg.SidebarCollapsed {
+					ui.Row().Style(s.Width(railW), s.NoShrink(true), s.Align(s.Stretch), s.Overflow(s.Clip), s.BorderColor(p.NavDivider), s.BorderWidth(0, 1, 0, 0)).Children(func() {
+						uikit.StyleNavSidebar(ui.Column().Style(s.Width(railW), s.NoShrink(true)), p).Children(a.renderSidebar)
+					})
+					mainCol(railW + 1)
 					return
 				}
-			} else if w := railW * prog; w > 0.5 {
-				ui.Row(c).Width(w).Shrink(0).AlignItems(ui.Stretch).Clip().BorderWidth(0, 1, 0, 0).BorderColor(p.NavDivider).Children(func() {
-					uikit.StyleNavSidebar(ui.Column(c).Width(railW).Shrink(0).MarginStart(w-railW), p).Children(func() { a.renderSidebar(c, p) })
-				})
-				mainCol(w + 1)
-				return
-			}
-			mainCol(0)
+				mainCol(0)
+			})
 		})
-		a.renderStatusBar(c, p)
+		a.renderStatusBar()
 	})
-	func() { defer applog.Recover("shell.ui", "render_overlays", nil); a.overlays.RenderAll(c, p) }()
+	a.renderUnifiedOverlays()
 }
 
-func renderStripBanner(c *ui.Context, p uikit.Palette, key string, bg, bd, fg ui.Color, icon *ui.SVG, text string) {
-	ui.Row(c.Key(key)).Selectable().FillWidth().Padding(5, 14).Gap(8).Background(bg).BorderWidth(0, 0, 1, 0).BorderColor(bd).AlignItems(ui.Center).Children(func() {
-		pick(icon != nil, func() { ui.Icon(c, icon).Size(14, 14).TextColor(fg).Shrink(0) }, func() { ui.Box(c).Size(6, 6).Radius(99).Background(p.Accent).Shrink(0) })()
-		ui.Text(c, text).FontSize(p.FS(11.5)).TextColor(fg).Grow(1).SingleLine()
+func (a *App) renderUnifiedOverlays() {
+	ui.DynamicOn(func() int { _ = uikit.UIRev().Get(); return a.overlays.Len() }, func(_ int) {
+		a.overlays.Each(func(spec host.OverlaySpec) {
+			if spec.Render == nil { return }
+			sp := spec
+			run := func() { defer applog.Recover("shell.ui", "render_overlay_"+sp.ID, nil); sp.Render(a.currentPalette(ui.Current())) }
+			if sp.Kind == uistore.OverlayPassive {
+				run()
+			} else if sp.IsOpen != nil {
+				ui.Show(func() bool { _ = uikit.OverlayWakeRev().Get(); return sp.IsOpen() }, func() {
+					ui.DynamicOn(func() string { _ = uikit.UIRev().Get(); return a.paletteKey() }, func(_ string) { run() })
+				})
+			} else {
+				ui.DynamicOn(func() string { uikit.TrackChrome(); return a.paletteKey() }, func(_ string) { run() })
+			}
+		})
 	})
 }
 
-func (a *App) renderSidebar(c *ui.Context, p uikit.Palette) {
-	bar := c.TitleBar()
-	rtlInset := a.IsRTL() && bar.Right > 0
-	ui.Row(c).Unselectable().Height(effectiveTopBarHeight(bar)).Shrink(0).PaddingLeft(pick(rtlInset, float32(10), float32(12))).PaddingRight(pick(rtlInset, bar.Right+8, float32(12))).Gap(9).AlignItems(ui.Center).Clip().DragWindow().BorderWidth(0, 0, 1, 0).BorderColor(p.NavDivider).Children(func() {
-		ui.Image(c, uikit.IconBrand).Size(26, 26).Shrink(0)
-		if !rtlInset {
-			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-				ui.Text(c, "AGENTDECK").FontSize(p.FS(12.5)).FontWeight(p.FW(700)).LetterSpacing(1.1).TextColor(p.NavText).SingleLine()
-				if a.opts.Demo || a.opts.DevMode {
-					ui.Text(c, i18n.T(pick(a.opts.Demo, "t_nav_demo_badge", pick(a.opts.UseRealData, "t_nav_dev_real_badge", "t_nav_dev_badge")))).FontSize(p.FS(9)).FontWeight(p.FW(700)).TextColor(pick(a.opts.Demo, p.NavTextMuted, pick(a.opts.UseRealData, p.Warning, p.Cyan))).SingleLine()
+func renderStripBanner(p uikit.Palette, key string, bg, bd, fg s.Color, icon *ui.SVG, text string) {
+	ui.Row().Key(key).Selectable().Style(s.Width(s.Fill), s.Padding(5, 14), s.Gap(8), s.Background(bg), s.BorderColor(bd), s.Align(s.Center), s.BorderWidth(0, 0, 1, 0)).Children(func() {
+		pick(icon != nil, func() { ui.Icon(icon).Style(uikit.SizeAttr(14, 14), s.TextColor(fg), s.NoShrink(true)) }, func() { ui.Box().Style(uikit.SizeAttr(6, 6), s.Radius(99), s.Background(p.Accent), s.NoShrink(true)) })()
+		ui.Text(text).Style(s.FontSize(p.FS(11.5)), s.TextColor(fg), s.Grow(1), s.SingleLine(true))
+	})
+}
+
+func (a *App) sidebarSig() string {
+	uikit.TrackChrome()
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s|%s|%v|%d", a.paletteKey(), a.activeModule, a.isWorkspaceMode(), a.registry.Version())
+	for _, f := range a.registry.All() {
+		m := f.Meta()
+		if m.Hidden { continue }
+		badge := ""; if m.Badge != nil { badge = m.Badge() }
+		fmt.Fprintf(&b, "|%s:%v:%v:%s", m.ID, m.Loading != nil && m.Loading(), m.AccentDot != nil && m.AccentDot(), badge)
+	}
+	return b.String()
+}
+func (a *App) renderSidebar() {
+	ui.DynamicOn(a.sidebarSig, func(_ string) {
+		c := ui.Current()
+		p, bar := a.currentPalette(c), c.TitleBar().Peek()
+		rtlInset := a.IsRTL() && bar.Right > 0
+		ui.Row().Unselectable().Style(s.Height(effectiveTopBarHeight(bar)), s.NoShrink(true), s.Padding(0, pick(rtlInset, bar.Right+8, float32(12)), 0, pick(rtlInset, float32(10), float32(12))), s.Gap(9), s.Align(s.Center), s.Overflow(s.Clip), s.BorderColor(p.NavDivider), s.BorderWidth(0, 0, 1, 0)).DragWindow().Children(func() {
+			ui.Image(uikit.IconBrand).Style(uikit.SizeAttr(26, 26), s.NoShrink(true))
+			if !rtlInset {
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Row().Style(s.Gap(5), s.Align(s.Center)).Children(func() {
+						ui.Text("AGENTDECK").Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.LetterSpacing(1.1), s.TextColor(p.NavText), s.SingleLine(true))
+						uikit.RenderTinyTag(p, p.NavActiveBg, p.NavActiveAccent, updater.DisplayVersion())
+					})
+					if a.opts.Demo || a.opts.DevMode {
+						ui.Text(i18n.T(pick(a.opts.Demo, "t_nav_demo_badge", pick(a.opts.UseRealData, "t_nav_dev_real_badge", "t_nav_dev_badge")))).Style(s.FontSize(p.FS(9)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(pick(a.opts.Demo, p.NavTextMuted, pick(a.opts.UseRealData, p.Warning, p.Cyan))), s.SingleLine(true))
+					}
+				})
+			}
+		})
+		ui.ScrollView().Unselectable().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+			ui.Column().Style(s.Padding(8, 8), s.Gap(9)).Children(func() {
+				for _, g := range []struct{ id host.ModuleGroup; key string }{{host.GroupAgents, "t_nav_group_agents"}, {host.GroupTools, "t_nav_group_tools"}, {host.GroupConnect, "t_nav_group_connect"}} {
+					if feats := a.registry.VisibleByGroup(g.id); len(feats) > 0 {
+						ui.Column().Style(s.Gap(2)).Children(func() {
+							ui.Text(i18n.T(g.key)).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.LetterSpacing(0.6), s.TextColor(p.NavTextMuted), s.Padding(2, 8, 4, 8))
+							for _, f := range feats {
+								m, badge := f.Meta(), ""
+								if m.Badge != nil { badge = m.Badge() }
+								modID := m.ID
+								renderNavItem(p, "mod-"+string(modID), m.DisplayLabel(), m.Icon, a.activeModule == modID, m.Loading != nil && m.Loading(), m.AccentDot != nil && m.AccentDot(), badge, func() { a.SetActiveModule(modID) })
+							}
+						})
+					}
 				}
 			})
-		}
-	})
-	ui.Scroll(c).Unselectable().Grow(1).MinHeight(0).Children(func() {
-		ui.Column(c).Padding(8, 8).Gap(9).Children(func() {
-			for _, g := range []struct {
-				id  host.ModuleGroup
-				key string
-			}{{host.GroupAgents, "t_nav_group_agents"}, {host.GroupTools, "t_nav_group_tools"}, {host.GroupConnect, "t_nav_group_connect"}} {
-				if feats := a.registry.VisibleByGroup(g.id); len(feats) > 0 {
-					ui.Column(c).Gap(2).Children(func() {
-						ui.Text(c, i18n.T(g.key)).FontSize(p.FS(10.5)).FontWeight(p.FW(600)).LetterSpacing(0.6).TextColor(p.NavTextMuted).Padding(2, 8, 4, 8)
-						for _, f := range feats {
-							m, badge := f.Meta(), ""
-							if m.Badge != nil {
-								badge = m.Badge()
-							}
-							onClick(renderNavItem(c, p, "mod-"+string(m.ID), m.DisplayLabel(), m.Icon, a.activeModule == m.ID, m.Loading != nil && m.Loading(), m.AccentDot != nil && m.AccentDot(), badge), func() { a.SetActiveModule(m.ID) })
-						}
-					})
-				}
-			}
+		})
+		ui.Column().Style(s.Padding(6, 8), s.Gap(2), s.NoShrink(true), s.BorderColor(p.NavDivider), s.BorderWidth(1, 0, 0, 0)).Children(func() {
+			renderNavItem(p, "side-settings", i18n.T("t_nav_action_settings"), uikit.IconSettings, !a.isWorkspaceMode() && a.activeModule == host.ModuleSettings, false, false, "", func() { a.Navigate(host.ModuleSettings, "general") })
 		})
 	})
-	ui.Column(c).Padding(6, 8).Gap(2).Shrink(0).BorderWidth(1, 0, 0, 0).BorderColor(p.NavDivider).Children(func() {
-		onClick(renderNavItem(c, p, "side-settings", i18n.T("t_nav_action_settings"), uikit.IconSettings, !a.isWorkspaceMode() && a.activeModule == host.ModuleSettings, false, false, ""), func() { a.Navigate(host.ModuleSettings, "general") })
-	})
 }
 
-func renderNavItem(c *ui.Context, p uikit.Palette, key, label string, icon *ui.SVG, active, loading, dot bool, badge string) bool {
-	btn := ui.ButtonBase(c.Key(key)).FillWidth().Height(30).Padding(0, 8).Radius(p.ControlRadius).Justify(ui.Start).AlignItems(ui.Center).Gap(8).Cursor(ui.CursorPointer).Label(label)
-	if active {
-		btn.Background(p.NavActiveBg).Border(1, p.NavActiveBorder)
-	} else if btn.Hovered() {
-		btn.Background(p.NavHoverBg)
-	}
+func renderNavItem(p uikit.Palette, key, label string, icon *ui.SVG, active, loading, dot bool, badge string, onTap func()) ui.Element {
+	attrs := []s.Attr{s.Width(s.Fill), s.Height(30), s.Padding(0, 8), s.Radius(p.ControlRadius), s.Justify(s.Start), s.Align(s.Center), s.Gap(8), s.Cursor(s.CursorPointer), s.BorderWidth(1), uikit.ControlMotion}
+	if active { attrs = append(attrs, s.Background(p.NavActiveBg), s.BorderColor(p.NavActiveBorder)) } else { attrs = append(attrs, s.BorderColor(s.Transparent), s.Hover(s.Background(p.NavHoverBg))) }
+	btn := ui.ButtonBase().Key(key).Style(attrs...).Label(label)
 	btn.Children(func() {
-		ui.Box(c).Size(2.5, 14).Radius(2).Background(pick(active, p.NavActiveAccent, ui.Transparent)).Shrink(0)
-		ui.Icon(c, pick(icon != nil, icon, uikit.IconLayers)).Size(14, 14).TextColor(pick(active, p.NavActiveAccent, p.NavTextMuted)).Shrink(0)
-		ui.Text(c, label).FontSize(p.FS(12.5)).FontWeight(p.FW(pick(active, 600, 500))).TextColor(pick(active, p.NavActiveText, p.NavTextSecondary)).Grow(1).SingleLine()
-		if loading {
-			uikit.RenderLoadingDots(c, "ld-"+key, p.Accent, 3)
-		} else if dot {
-			ui.Box(c).Size(6, 6).Radius(99).Background(p.Success).Shrink(0)
-		}
-		if !loading && badge != "" {
-			uikit.RenderBadge(c, p, pick(active, p.AccentSoft, p.NavBadgeBg), pick(active, p.Accent, p.NavBadgeFg), badge)
-		}
+		if active { ui.Box().Style(uikit.SizeAttr(2.5, 14), s.Radius(2), s.Background(p.NavActiveAccent), s.NoShrink(true), uikit.NavIndicatorMotion) } else { ui.Box().Style(uikit.SizeAttr(2.5, 14), s.NoShrink(true)) }
+		ui.Icon(pick(icon != nil, icon, uikit.IconLayers)).Style(uikit.SizeAttr(14, 14), s.TextColor(pick(active, p.NavActiveAccent, p.NavTextMuted)), s.NoShrink(true))
+		ui.Text(label).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(pick(active, 600, 500)))), s.TextColor(pick(active, p.NavActiveText, p.NavTextSecondary)), s.Grow(1), s.SingleLine(true))
+		if loading { uikit.RenderLoadingDots("ld-"+key, p.Accent, 3) } else if dot { ui.Box().Style(uikit.SizeAttr(6, 6), s.Radius(99), s.Background(p.Success), s.NoShrink(true)) }
+		if !loading && badge != "" { uikit.RenderBadge(p, pick(active, p.AccentSoft, p.NavBadgeBg), pick(active, p.Accent, p.NavBadgeFg), badge) }
 	})
-	return btn.Clicked()
+	if onTap != nil { btn.OnClick(uikit.Action(onTap)) }
+	return btn
 }
 
-func (a *App) renderTopBar(c *ui.Context, p uikit.Palette, sideW float32) {
-	bar, ws := c.TitleBar(), a.isWorkspaceMode()
+func (a *App) renderTopBar(sideW float32) {
+	c := ui.Current()
+	p0, bar := a.currentPalette(c), c.TitleBar().Peek()
 	rightPad := max(float32(12), pick(a.IsRTL() && sideW > 0.5, bar.Right+10-sideW, bar.Right+10))
 	leftPad := pick(a.IsRTL() || sideW <= 0.5, max(float32(10), bar.Left+10), float32(10))
-	uikit.StyleTopBar(ui.Row(c).Unselectable().Height(effectiveTopBarHeight(bar)).Shrink(0).PaddingLeft(leftPad).PaddingRight(rightPad).Gap(7).AlignItems(ui.Center).Clip().DragWindow().BorderWidth(0, 0, 1, 0).BorderColor(p.Divider), p).Children(func() {
-		onClick(uikit.RenderIconButton(c, p, "toggle-rail", uikit.IconSidebar, i18n.T(pick(a.cfg.SidebarCollapsed, "t_nav_topbar_expand_sidebar", "t_nav_topbar_collapse_sidebar")), false), a.ToggleSidebar)
-		onClick(uikit.RenderPillButton(c, p, "topbar-mode", pick(ws, uikit.IconSliders, uikit.IconCode), i18n.T(pick(ws, "t_codews_mode_console", "t_codews_mode_workbench")), ws), func() { a.SetSidebarMode(pick(ws, "console", "workspace")) })
-		focused := a.searchInput.Focused(c)
-		uikit.StyleInputBox(ui.Row(c).Grow(1).Shrink(1).MinWidth(120).MaxWidth(440).Height(30).Padding(0, 8).Gap(6).AlignItems(ui.Center).Clip(), p, focused).Children(func() {
-			ui.Icon(c, uikit.IconSearch).Size(13.5, 13.5).TextColor(pick(focused, p.Accent, p.TextMuted)).Shrink(0)
-			ui.TextInputBase(c.Key("global-search"), &a.query).Bind(&a.searchInput).Grow(1).MinWidth(0).FontSize(p.FS(12.5)).TextColor(p.Text).Placeholder(searchPlaceholderForModule(a.activeModule, ws)).Label(i18n.T("t_nav_topbar_global_search"))
-			onClick(a.query != "" && uikit.RenderIconButton(c, p, "clear-search", uikit.IconClose, i18n.T("t_nav_topbar_clear_search"), false), func() { a.query = "" })
+	if a.querySig == nil { a.querySig = ui.NewSignal(a.query) } else if a.querySig.Peek() != a.query { a.querySig.Set(a.query) }
+
+	uikit.StyleTopBar(ui.Row().Unselectable().Style(s.Height(effectiveTopBarHeight(bar)), s.NoShrink(true), s.Padding(0, rightPad, 0, leftPad), s.Gap(7), s.Align(s.Center), s.Overflow(s.Clip), s.BorderColor(p0.Divider), s.BorderWidth(0, 0, 1, 0)).DragWindow(), p0).Children(func() {
+		ui.DynamicOn(func() string { _ = uikit.UIRev().Get(); return fmt.Sprintf("%v|%v|%s", a.cfg.SidebarCollapsed, a.isWorkspaceMode(), a.paletteKey()) }, func(_ string) {
+			p, ws := a.currentPalette(ui.Current()), a.isWorkspaceMode()
+			uikit.RenderIconButton(p, "toggle-rail", uikit.IconSidebar, i18n.T(pick(a.cfg.SidebarCollapsed, "t_nav_topbar_expand_sidebar", "t_nav_topbar_collapse_sidebar")), false, a.ToggleSidebar)
+			if a.cfg.SidebarCollapsed { uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, updater.DisplayVersion()) }
+			uikit.RenderPillButton(p, "topbar-mode", pick(ws, uikit.IconSliders, uikit.IconCode), i18n.T(pick(ws, "t_codews_mode_console", "t_codews_mode_workbench")), ws, func() { a.SetSidebarMode(pick(ws, "console", "workspace")) })
 		})
-		ui.Spacer(c)
-		a.renderTopBarDevNetworkPill(c, p)
-		a.renderTopBarAwakeAndNotifyPills(c, p)
-		onClick(uikit.RenderIconButton(c, p, "topbar-lang", uikit.IconGlobe, i18n.InfoFor(a.EffectiveLocale()).NativeName, a.hubUI.LangPopoverOpen), func() { a.togglePopover(&a.hubUI.LangPopoverOpen) })
-		mode := a.effectiveAppearanceMode()
-		onClick(uikit.RenderIconButton(c, p, "cycle-theme", pick(mode == appcfg.AppearanceLight, uikit.IconSun, pick(mode == appcfg.AppearanceDark, uikit.IconMoon, uikit.IconThemeAuto)), i18n.T(pick(mode == appcfg.AppearanceLight, "t_nav_topbar_appearance_light", pick(mode == appcfg.AppearanceDark, "t_nav_topbar_appearance_dark", "t_nav_topbar_appearance_system"))), false), func() {
-			a.CycleAppearance()
-			a.TrackFeature(string(telemetry.CategorySwitch), "topbar.appearance.cycle", string(a.activeModule), nil)
+		uikit.StyleInputBox(ui.Row().Style(s.Grow(1), s.Shrink(1), s.MinWidth(120), s.MaxWidth(440), s.Height(30), s.Padding(0, 8), s.Gap(6), s.Align(s.Center), s.Overflow(s.Clip)), p0, false).Children(func() {
+			ui.Icon(uikit.IconSearch).Style(uikit.SizeAttr(13.5, 13.5), s.TextColor(p0.TextMuted), s.NoShrink(true))
+			inp := ui.TextInputBase(a.querySig).Placeholder(func() string { uikit.TrackChrome(); return searchPlaceholderForModule(a.activeModule, a.isWorkspaceMode()) }).OnChange(func() { a.query = a.querySig.Peek(); uikit.BumpQuery() })
+			inp.Key("global-search").Style(s.Grow(1), s.MinWidth(0), s.FontSize(p0.FS(12.5)), s.TextColor(p0.Text)).Label(i18n.T("t_nav_topbar_global_search"))
+			a.searchInput = inp
+			ui.Show(func() bool { return a.querySig.Get() != "" }, func() {
+				uikit.RenderIconButton(a.currentPalette(ui.Current()), "clear-search", uikit.IconClose, i18n.T("t_nav_topbar_clear_search"), false, func() { a.SetQuery("") })
+			})
 		})
-		onClick(uikit.RenderPillButton(c, p, "topbar-settings", uikit.IconSettings, i18n.T("t_nav_action_settings"), a.activeModule == host.ModuleSettings && !ws), func() { a.Navigate(host.ModuleSettings, "general") })
+		ui.Spacer()
+		a.renderTopBarDevNetworkPill()
+		ui.DynamicOn(func() string {
+			_ = uikit.UIRev().Get()
+			remSec := int(max(time.Until(a.hubUI.AwakeTimerUntil), 0) / time.Second)
+			return fmt.Sprintf("%s|%v|%s|%v|%v|%d|%v|%v|%d|%s", a.activeModule, a.isWorkspaceMode(), a.effectiveAppearanceMode(), a.hubUI.LangPopoverOpen, a.hubUI.NotifyOpen, a.hubUI.UnreadCount, a.hubUI.AwakeActive, a.hubUI.AwakePopoverOpen, remSec, a.paletteKey())
+		}, func(_ string) {
+			p, ws := a.currentPalette(ui.Current()), a.isWorkspaceMode()
+			a.renderTopBarAwakeAndNotifyPills(p)
+			uikit.RenderIconButton(p, "topbar-lang", uikit.IconGlobe, i18n.InfoFor(a.EffectiveLocale()).NativeName, a.hubUI.LangPopoverOpen, func() { a.togglePopover(&a.hubUI.LangPopoverOpen) })
+			mode := a.effectiveAppearanceMode()
+			uikit.RenderIconButton(p, "cycle-theme", pick(mode == appcfg.AppearanceLight, uikit.IconSun, pick(mode == appcfg.AppearanceDark, uikit.IconMoon, uikit.IconThemeAuto)), i18n.T(pick(mode == appcfg.AppearanceLight, "t_nav_topbar_appearance_light", pick(mode == appcfg.AppearanceDark, "t_nav_topbar_appearance_dark", "t_nav_topbar_appearance_system"))), false, func() {
+				a.CycleAppearance()
+				a.TrackFeature(string(telemetry.CategorySwitch), "topbar.appearance.cycle", string(a.activeModule), nil)
+			})
+			uikit.RenderPillButton(p, "topbar-settings", uikit.IconSettings, i18n.T("t_nav_action_settings"), a.activeModule == host.ModuleSettings && !ws, func() { a.Navigate(host.ModuleSettings, "general") })
+		})
 	})
 }
 
-func (a *App) renderActiveModule(c *ui.Context, p uikit.Palette) {
+func (a *App) renderActiveModuleSlot() {
+	ui.DynamicOn(func() string {
+		_ = uikit.UIRev().Get()
+		return fmt.Sprintf("%v|%s|%s|%s|%d", a.isWorkspaceMode(), a.activeModule, a.renderCrashMsg, a.paletteKey(), a.registry.Len())
+	}, func(_ string) {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0), uikit.PageEnterMotion).Children(func() { a.renderActiveModule(a.currentPalette(ui.Current())) })
+	})
+}
+
+func (a *App) renderActiveModule(p uikit.Palette) {
 	if a.renderCrashMsg != "" {
-		uikit.RenderModuleCrashBoundary(c, p, a.renderCrashMsg, a.renderCrashFile, func() { a.renderCrashMsg, a.renderCrashFile = "", "" }, func() { a.Navigate(host.ModuleSettings, "logs") })
+		uikit.RenderModuleCrashBoundary(p, a.renderCrashMsg, a.renderCrashFile, uikit.Action(func() { a.renderCrashMsg, a.renderCrashFile = "", "" }), uikit.Action(func() { a.Navigate(host.ModuleSettings, "logs") }))
 		return
 	}
 	var target host.Feature
@@ -192,7 +279,9 @@ func (a *App) renderActiveModule(c *ui.Context, p uikit.Palette) {
 		if f, ok := a.registry.Get(a.activeModule); ok { target = f } else if all := a.registry.All(); len(all) > 0 { target = all[0] }
 	}
 	if target == nil {
-		ui.Column(c).Fill().Center().Padding(24).Children(func() { ui.Text(c, "AgentDeck").FontSize(p.FS(16)).FontWeight(p.FW(700)).TextColor(p.TextSecondary) })
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Padding(24)).Children(func() {
+			ui.Text("AgentDeck").Style(s.FontSize(p.FS(16)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.TextSecondary))
+		})
 		return
 	}
 	defer func() {
@@ -201,83 +290,79 @@ func (a *App) renderActiveModule(c *ui.Context, p uikit.Palette) {
 			a.renderCrashMsg, a.renderCrashFile = rep.Summary, rep.FileName
 		}
 	}()
-	target.Render(c, p)
+	target.Render(p)
 }
 
-func (a *App) renderStatusBar(c *ui.Context, p uikit.Palette) {
-	ui.Row(c).Selectable().Height(max(float32(statusBarH), p.FS(statusBarH))).Shrink(0).Padding(0, 12).Gap(12).AlignItems(ui.Center).Background(p.StatusBar).BorderWidth(1, 0, 0, 0).BorderColor(p.Divider).Children(func() {
-		if a.opts.DevMode && !a.opts.Demo {
-			uikit.RenderBadge(c, p, pick(a.opts.UseRealData, p.WarningSoft, p.CyanSoft), pick(a.opts.UseRealData, p.Warning, p.Cyan), pick(a.opts.UseRealData, "DEV · REAL", "DEV"))
-		}
-		ui.Text(c, i18n.Tf("t_nav_status_envs", i18n.Args{"count": len(a.Environments())})).FontSize(p.FS(11)).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-		if gw, ok := host.LookupService[host.GatewayRuntimePort](a.services); ok {
-			on := gw.Running()
-			lbl, col := pick(on, i18n.Tf("t_nav_topbar_gateway_on", i18n.Args{"addr": firstNonEmpty(gw.Addr(), a.cfg.EffectiveGatewayAddr())}), i18n.T("t_nav_topbar_gateway_off")), pick(on, p.Success, p.TextMuted)
-			onClick(renderBarPill(c, p, true, "sb-gw", lbl, lbl, col, ui.Transparent, ui.Transparent, col, nil, ""), func() { a.SetActiveModule(host.ModuleGateway) })
-		}
-		if netPort, ok := host.LookupService[host.NetworkProbePort](a.services); ok {
-			tot, pend, fail := netPort.Summary()
-			lbl, col := pick(pend > 0, i18n.Tf("t_network_statusbar_checking", i18n.Args{"done": tot - pend, "total": tot}), pick(fail > 0, i18n.Tf("t_network_statusbar_fail", i18n.Args{"count": fail}), pick(tot > 0, i18n.Tf("t_network_statusbar_ok", i18n.Args{"ok": tot, "total": tot}), i18n.T("t_network_statusbar_not_checked")))), pick(pend > 0, p.Accent, pick(fail > 0, p.Warning, pick(tot > 0, p.Success, p.TextMuted)))
-			onClick(renderBarPill(c, p, true, "sb-net", lbl, i18n.T("t_network_statusbar_switch_a11y"), col, ui.Transparent, ui.Transparent, col, nil, ""), func() { a.SetActiveModule(host.ModuleNetwork) })
-		}
-		ui.Spacer(c)
-		if !a.scanning && !a.lastScanAt.IsZero() {
-			ts := uikit.FormatDateTimeWithTZ(a.lastScanAt, a.cfg.EffectiveLocation(), a.cfg.NormalizedTimeZone())
-			ui.Text(c, pick(a.lastScanElap > 0, i18n.Tf("t_nav_status_last_scan_elapsed", i18n.Args{"time": ts, "sec": fmt.Sprintf("%.2f", a.lastScanElap.Seconds())}), i18n.Tf("t_nav_status_last_scan", i18n.Args{"time": ts}))).FontSize(p.FS(11)).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-		}
-		refLbl := i18n.T(pick(a.scanning, "t_nav_action_scanning", "t_nav_action_refresh"))
-		onClick(renderBarPill(c, p, true, "sb-refresh", refLbl, refLbl, ui.Transparent, ui.Transparent, ui.Transparent, pick(a.scanning, p.Accent, p.TextSecondary), uikit.IconRefresh, "") && !a.scanning, a.RefreshAll)
+func (a *App) statusBarSig() string {
+	uikit.TrackChrome()
+	gwRun, gwAddr, netTot, netPend, netFail := false, "", 0, 0, 0
+	if gw, ok := host.LookupService[host.GatewayRuntimePort](a.services); ok { gwRun, gwAddr = gw.Running(), gw.Addr() }
+	if np, ok := host.LookupService[host.NetworkProbePort](a.services); ok { netTot, netPend, netFail = np.Summary() }
+	return fmt.Sprintf("%s|%d|%v|%s|%d:%d:%d|%v|%d|%d", a.paletteKey(), a.EnvironmentCount(), gwRun, gwAddr, netTot, netPend, netFail, a.scanning, a.lastScanAt.UnixNano(), a.lastScanElap.Milliseconds())
+}
+func (a *App) renderStatusBar() {
+	ui.DynamicOn(a.statusBarSig, func(_ string) {
+		p := a.currentPalette(ui.Current())
+		ui.Row().Selectable().Style(s.Height(max(float32(statusBarH), p.FS(statusBarH))), s.NoShrink(true), s.Padding(0, 12), s.Gap(12), s.Align(s.Center), s.Background(p.StatusBar), s.BorderColor(p.Divider), s.BorderWidth(1, 0, 0, 0)).Children(func() {
+			if a.opts.DevMode && !a.opts.Demo { uikit.RenderBadge(p, pick(a.opts.UseRealData, p.WarningSoft, p.CyanSoft), pick(a.opts.UseRealData, p.Warning, p.Cyan), pick(a.opts.UseRealData, "DEV · REAL", "DEV")) }
+			ui.Text(i18n.Tf("t_nav_status_envs", i18n.Args{"count": a.EnvironmentCount()})).Style(s.FontSize(p.FS(11)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
+			if gw, ok := host.LookupService[host.GatewayRuntimePort](a.services); ok {
+				lbl, col := i18n.T("t_nav_topbar_gateway_off"), p.TextMuted
+				if gw.Running() { lbl, col = i18n.Tf("t_nav_topbar_gateway_on", i18n.Args{"addr": firstNonEmpty(gw.Addr(), a.cfg.EffectiveGatewayAddr())}), p.Success }
+				renderBarPill(p, true, "sb-gw", lbl, lbl, col, s.Transparent, s.Transparent, col, nil, "", func() { a.SetActiveModule(host.ModuleGateway) })
+			}
+			if netPort, ok := host.LookupService[host.NetworkProbePort](a.services); ok {
+				tot, pend, fail := netPort.Summary()
+				lbl, col := i18n.T("t_network_statusbar_not_checked"), p.TextMuted
+				if pend > 0 { lbl, col = i18n.Tf("t_network_statusbar_checking", i18n.Args{"done": tot - pend, "total": tot}), p.Accent } else if fail > 0 { lbl, col = i18n.Tf("t_network_statusbar_fail", i18n.Args{"count": fail}), p.Warning } else if tot > 0 { lbl, col = i18n.Tf("t_network_statusbar_ok", i18n.Args{"ok": tot, "total": tot}), p.Success }
+				renderBarPill(p, true, "sb-net", lbl, i18n.T("t_network_statusbar_switch_a11y"), col, s.Transparent, s.Transparent, col, nil, "", func() { a.SetActiveModule(host.ModuleNetwork) })
+			}
+			ui.Spacer()
+			if !a.scanning && !a.lastScanAt.IsZero() {
+				ts := uikit.FormatDateTimeWithTZ(a.lastScanAt, a.cfg.EffectiveLocation(), a.cfg.NormalizedTimeZone())
+				scanTxt := i18n.Tf("t_nav_status_last_scan", i18n.Args{"time": ts})
+				if a.lastScanElap > 0 { scanTxt = i18n.Tf("t_nav_status_last_scan_elapsed", i18n.Args{"time": ts, "sec": fmt.Sprintf("%.2f", a.lastScanElap.Seconds())}) }
+				ui.Text(scanTxt).Style(s.FontSize(p.FS(11)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
+			}
+			refLbl := i18n.T(pick(a.scanning, "t_nav_action_scanning", "t_nav_action_refresh"))
+			renderBarPill(p, true, "sb-refresh", refLbl, refLbl, s.Transparent, s.Transparent, s.Transparent, pick(a.scanning, p.Accent, p.TextSecondary), uikit.IconRefresh, "", func() { if !a.scanning { a.RefreshAll() } })
+		})
 	})
 }
 
-func renderBarPill(c *ui.Context, p uikit.Palette, compact bool, key, label, tip string, dot, bg, bd, fg ui.Color, icon *ui.SVG, badge string) bool {
-	btn := ui.ButtonBase(c.Key(key)).Height(pick(compact, float32(18), float32(28))).Padding(0, pick(compact, float32(6), float32(9))).Radius(99).AlignItems(ui.Center).Gap(pick(compact, float32(4), float32(5))).Cursor(ui.CursorPointer).Label(tip).Shrink(0)
-	if compact {
-		onClick(btn.Hovered(), func() { btn.Background(p.AccentSoft) })
-	} else {
-		btn.Background(pick(bg.A > 0, bg, pick(btn.Hovered(), p.SurfaceSub, p.Card))).Border(1, pick(bg.A > 0, bd, pick(btn.Hovered(), p.BorderStrong, p.Border)))
-	}
+func renderBarPill(p uikit.Palette, compact bool, key, label, tip string, dot, bg, bd, fg s.Color, icon *ui.SVG, badge string, onTap func()) ui.Element {
+	attrs := []s.Attr{s.Height(pick(compact, float32(18), float32(28))), s.Padding(0, pick(compact, float32(6), float32(9))), s.Radius(99), s.Align(s.Center), s.Gap(pick(compact, float32(4), float32(5))), s.Cursor(s.CursorPointer), s.NoShrink(true), uikit.ControlMotion}
+	if compact { attrs = append(attrs, s.Hover(s.Background(p.AccentSoft))) } else { attrs = append(attrs, s.Background(pick(bg.A > 0, bg, p.Card)), s.BorderWidth(1), s.BorderColor(pick(bg.A > 0, bd, p.Border)), s.Hover(s.Background(pick(bg.A > 0, bg, p.SurfaceSub)), s.BorderColor(pick(bg.A > 0, bd, p.BorderStrong)))) }
+	btn := ui.ButtonBase().Key(key).Style(attrs...).Label(tip)
 	btn.Children(func() {
-		onClick(dot.A > 0, func() {
-			ui.Box(c).Size(pick(compact, float32(5.5), float32(6)), pick(compact, float32(5.5), float32(6))).Radius(99).Background(dot).Shrink(0)
-		})
-		onClick(icon != nil, func() {
-			ui.Icon(c, icon).Size(pick(compact, float32(11), float32(12.5)), pick(compact, float32(11), float32(12.5))).TextColor(fg).Shrink(0)
-		})
-		ui.Text(c, label).FontSize(p.FS(pick(compact, float32(10.5), float32(11.5)))).FontWeight(p.FW(600)).FontFeatures("tnum").TextColor(fg).SingleLine()
-		onClick(badge != "", func() {
-			ui.Box(c).MinWidth(16).Height(16).Padding(0, 4).Radius(99).Background(p.Danger).Center().Shrink(0).Children(func() {
-				ui.Text(c, badge).FontSize(p.FS(9.5)).FontWeight(p.FW(700)).FontFeatures("tnum").TextColor(ui.Hex("#FFFFFF")).SingleLine()
+		if dot.A > 0 { ui.Box().Style(uikit.SizeAttr(pick(compact, float32(5.5), float32(6)), pick(compact, float32(5.5), float32(6))), s.Radius(99), s.Background(dot), s.NoShrink(true)) }
+		if icon != nil { ui.Icon(icon).Style(uikit.SizeAttr(pick(compact, float32(11), float32(12.5)), pick(compact, float32(11), float32(12.5))), s.TextColor(fg), s.NoShrink(true)) }
+		ui.Text(label).Style(s.FontSize(p.FS(pick(compact, float32(10.5), float32(11.5)))), s.FontWeight(s.Weight(p.FW(600))), s.FontFeatures("tnum"), s.TextColor(fg), s.SingleLine(true))
+		if badge != "" {
+			ui.Box().Style(s.MinWidth(16), s.Height(16), s.Padding(0, 4), s.Radius(99), s.Background(p.Danger), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+				ui.Text(badge).Style(s.FontSize(p.FS(9.5)), s.FontWeight(s.Weight(p.FW(700))), s.FontFeatures("tnum"), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
 			})
-		})
-	})
-	return btn.Clicked()
-}
-
-func (a *App) isTerminalFocused(c *ui.Context) bool {
-	if tc, ok := host.LookupService[host.TerminalControlPort](a.services); ok && tc.HasFocusedTerminal(c) {
-		return true
-	}
-	cw, ok := host.LookupService[host.CodeWorkspacePort](a.services)
-	return a.isWorkspaceMode() && ok && cw.IsTerminalOnlyLayout()
-}
-
-func (a *App) handleGlobalShortcuts(c *ui.Context) {
-	a.handleDevNetworkShortcut(c)
-	onClick(c.Shortcut(ui.Cmd|ui.Shift, ui.KeyD), a.CycleAppearance)
-	onClick(c.Shortcut(ui.Cmd, ui.KeyComma), func() {
-		inSet := a.activeModule == host.ModuleSettings && !a.isWorkspaceMode()
-		a.Navigate(pick(inSet, a.fallbackConsoleModule(), host.ModuleSettings), pick(inSet, any(nil), any("general")))
-	})
-	onClick(c.Shortcut(ui.Cmd|ui.Shift, ui.KeySlash), func() {
-		if cg, ok := host.LookupService[host.CommandGuidePort](a.services); ok {
-			cg.ToggleDrawer()
 		}
 	})
-	if a.registry.DispatchShortcut(c) || a.isTerminalFocused(c) {
-		return
-	}
+	if onTap != nil { btn.OnClick(uikit.Action(onTap)) }
+	return btn
+}
+
+func (a *App) isTerminalFocused() bool {
+	if tc, ok := host.LookupService[host.TerminalControlPort](a.services); ok && tc.HasFocusedTerminal() { return true }
+	cw, ok := host.LookupService[host.CodeWorkspacePort](a.services)
+	if a.isWorkspaceMode() && ok { if ft, ok := cw.(interface{ HasFocusedTerminal() bool }); ok && ft.HasFocusedTerminal() { return true }; return cw.IsTerminalOnlyLayout() }
+	return false
+}
+func (a *App) focusGlobalSearch() { if a.searchInput != nil { a.searchInput.Focus(); a.searchInput.SetTextSelection(0, math.MaxInt) } }
+func (a *App) registerGlobalShortcuts() {
+	a.registerDevNetworkShortcuts()
+	ui.Shortcut(0, ui.KeyEscape, uikit.Action(func() { if !a.overlays.HandleEscape() && !a.closeDevNetworkOnEscape() && !a.isTerminalFocused() && a.query != "" { a.SetQuery("") } }))
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyD, uikit.Action(func() { if !a.overlays.HasBlockingModal() { a.CycleAppearance() } }))
+	ui.Shortcut(ui.Cmd, ui.KeyComma, uikit.Action(func() { if a.overlays.HasBlockingModal() { return }; inSet := a.activeModule == host.ModuleSettings && !a.isWorkspaceMode(); a.Navigate(pick(inSet, a.fallbackConsoleModule(), host.ModuleSettings), pick(inSet, any(nil), any("general"))) }))
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeySlash, uikit.Action(func() { if !a.overlays.HasBlockingModal() { if cg, ok := host.LookupService[host.CommandGuidePort](a.services); ok { cg.ToggleDrawer() } } }))
 	step := func(d int) {
+		if a.overlays.HasBlockingModal() || a.isTerminalFocused() { return }
 		if next := min(appcfg.MaxUIScale, max(appcfg.MinUIScale, a.cfg.EffectiveUIScale()+d)); next != a.cfg.EffectiveUIScale() {
 			a.cfg.UIScale = next
 			a.syncWindowMinimumSize()
@@ -285,31 +370,27 @@ func (a *App) handleGlobalShortcuts(c *ui.Context) {
 			a.pushToast(i18n.T(pick(d == 0, "t_settings_scale_reset_title", "t_settings_scale_adjusted_title")), i18n.Tf("t_settings_scale_current_desc", i18n.Args{"scale": next}), "info")
 		}
 	}
-	onClick(c.Shortcut(ui.Cmd, ui.KeyK), a.OpenCommandPalette)
-	onClick(c.Shortcut(ui.Cmd, ui.KeyF) || (!c.FocusTakesText() && c.Shortcut(0, ui.KeySlash)), func() { a.searchInput.SelectAll() })
-	onClick(c.Shortcut(ui.Cmd, ui.KeySlash) || (!c.FocusTakesText() && c.Shortcut(ui.Shift, ui.KeySlash)), a.OpenShortcutsModal)
-	onClick(c.Shortcut(ui.Cmd, ui.KeyR), a.RefreshAll)
-	onClick(c.Shortcut(ui.Cmd, ui.KeyEqual), func() { step(5) })
-	onClick(c.Shortcut(ui.Cmd, ui.KeyMinus), func() { step(-5) })
-	onClick(c.Shortcut(ui.Cmd, ui.Key0), func() { step(appcfg.DefaultUIScale - a.cfg.EffectiveUIScale()) })
+	guard := func(fn func()) func() { return uikit.Action(func() { if !a.overlays.HasBlockingModal() && !a.isTerminalFocused() { fn() } }) }
+	ui.Shortcut(ui.Cmd, ui.KeyK, guard(a.OpenCommandPalette))
+	ui.Shortcut(ui.Cmd, ui.KeyF, guard(a.focusGlobalSearch))
+	ui.Shortcut(0, ui.KeySlash, func() { if !ui.Current().FocusTakesText() && !a.overlays.HasBlockingModal() && !a.isTerminalFocused() { a.focusGlobalSearch() } })
+	ui.Shortcut(ui.Cmd, ui.KeySlash, guard(a.OpenShortcutsModal))
+	ui.Shortcut(ui.Shift, ui.KeySlash, func() { if !ui.Current().FocusTakesText() && !a.overlays.HasBlockingModal() && !a.isTerminalFocused() { a.OpenShortcutsModal() } })
+	ui.Shortcut(ui.Cmd, ui.KeyR, guard(a.RefreshAll))
+	ui.Shortcut(ui.Cmd, ui.KeyEqual, uikit.Action(func() { step(5) }))
+	ui.Shortcut(ui.Cmd, ui.KeyMinus, uikit.Action(func() { step(-5) }))
+	ui.Shortcut(ui.Cmd, ui.Key0, uikit.Action(func() { step(appcfg.DefaultUIScale - a.cfg.EffectiveUIScale()) }))
 	for _, f := range a.registry.All() {
-		if m := f.Meta(); m.ShortcutKey != 0 && c.Shortcut(ui.Cmd, m.ShortcutKey) {
-			a.SetActiveModule(m.ID)
-			break
-		}
+		if m := f.Meta(); m.ShortcutKey != 0 { modID := m.ID; ui.Shortcut(ui.Cmd, m.ShortcutKey, guard(func() { a.SetActiveModule(modID) })) }
 	}
 }
 
-func effectiveTopBarHeight(bar ui.TitleBar) float32 {
-	return max(float32(topBarHeight), max(bar.Height, bar.Bottom))
-}
-func (a *App) isWorkspaceMode() bool { return a.cfg.NormalizedSidebarMode() == "workspace" }
+func effectiveTopBarHeight(bar ui.TitleBar) float32 { return max(float32(topBarHeight), max(bar.Height, bar.Bottom)) }
+func (a *App) isWorkspaceMode() bool               { return a.cfg.NormalizedSidebarMode() == "workspace" }
 func (a *App) effectiveAppearanceMode() appcfg.AppearanceMode {
 	return pick(a.opts.AppearanceOverride != "", a.opts.AppearanceOverride, a.cfg.Appearance())
 }
-func (a *App) drawerTransition() ui.ElementTransition {
-	return pick(a.IsRTL(), uikit.DrawerMotionRTL, uikit.DrawerMotion)
-}
+func (a *App) drawerTransition() s.Attr { return pick(a.IsRTL(), uikit.DrawerMotionRTL, uikit.DrawerMotion) }
 func searchPlaceholderForModule(m host.ModuleID, ws bool) string {
 	return pick(ws, i18n.T("t_codews_topbar_search_placeholder"), i18n.Lookup("t_nav_search_"+strings.ToLower(string(m)), i18n.T("t_nav_search_agents")))
 }
@@ -325,10 +406,8 @@ func (a *App) themeFor(p uikit.Palette) *ui.Theme {
 	}
 	return a.theme.theme
 }
-func (a *App) modalWidth(c *ui.Context, cjkW, nonCJKDelta float32) float32 {
+func (a *App) modalWidth(cjkW, nonCJKDelta float32) float32 {
 	w := cjkW + pick(!a.IsCJK(), nonCJKDelta, float32(0))
-	if winW, _ := c.Size(); winW > 0 && winW-32 < w {
-		return max(float32(300), winW-32)
-	}
+	if sz := ui.Current().Size().Peek(); sz.Width > 0 && sz.Width-32 < w { return max(float32(300), sz.Width-32) }
 	return w
 }

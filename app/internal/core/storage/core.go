@@ -1,13 +1,17 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"agent_deck/internal/core/config"
@@ -21,9 +25,120 @@ import (
 var ErrCoreDBLockedByMVCC = errors.New("core database is locked by active Turso MVCC writer")
 
 const (
-	CoreSchemaVersion = 3
+	CoreSchemaVersion = 4
 	oauthVaultDomain  = "agent_deck.oauth.v1"
 )
+
+var (
+	tursoDriverOnce sync.Once
+	tursoDriver     driver.Driver
+	tursoDriverErr  error
+)
+
+func getTursoDriver() (driver.Driver, error) {
+	tursoDriverOnce.Do(func() {
+		db, err := sql.Open("turso", ":memory:")
+		if err != nil {
+			tursoDriverErr = err
+			return
+		}
+		tursoDriver = db.Driver()
+		_ = db.Close()
+	})
+	return tursoDriver, tursoDriverErr
+}
+
+type pragmaConnector struct {
+	drv    driver.Driver
+	inner  driver.Connector
+	dsn    string
+	pragma string
+}
+
+func (c *pragmaConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	var (
+		conn driver.Conn
+		err  error
+	)
+	if c.inner != nil {
+		conn, err = c.inner.Connect(ctx)
+	} else {
+		conn, err = c.drv.Open(c.dsn)
+	}
+	if err != nil {
+		return nil, err
+	}
+	execInitPragma(ctx, conn, c.pragma)
+	return conn, nil
+}
+
+func (c *pragmaConnector) Driver() driver.Driver {
+	return c.drv
+}
+
+func (c *pragmaConnector) Close() error {
+	if closer, ok := c.inner.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
+func execInitPragma(ctx context.Context, conn driver.Conn, pragma string) {
+	if pragma == "" {
+		return
+	}
+	if execer, ok := conn.(driver.ExecerContext); ok {
+		if _, err := execer.ExecContext(ctx, pragma, nil); err == nil || !errors.Is(err, driver.ErrSkip) {
+			return
+		}
+	}
+	if execer, ok := conn.(driver.Execer); ok { //nolint:staticcheck
+		if _, err := execer.Exec(pragma, nil); err == nil || !errors.Is(err, driver.ErrSkip) {
+			return
+		}
+	}
+	if prepCtx, ok := conn.(driver.ConnPrepareContext); ok {
+		if stmt, err := prepCtx.PrepareContext(ctx, pragma); err == nil {
+			if stmtExec, ok := stmt.(driver.StmtExecContext); ok {
+				_, _ = stmtExec.ExecContext(ctx, nil)
+			} else {
+				_, _ = stmt.Exec(nil) //nolint:staticcheck
+			}
+			_ = stmt.Close()
+			return
+		}
+	}
+	if stmt, err := conn.Prepare(pragma); err == nil {
+		_, _ = stmt.Exec(nil) //nolint:staticcheck
+		_ = stmt.Close()
+	}
+}
+
+// openTursoDB 通过 driver.Connector 包装在连接池中每条新建连接上自动应用 PRAGMA busy_timeout，
+// 避免多连接并发读写时仅首条连接生效 busy_timeout。
+func openTursoDB(dbPath string, busyTimeoutMs int) (*sql.DB, error) {
+	drv, err := getTursoDriver()
+	if err != nil {
+		return nil, err
+	}
+	var inner driver.Connector
+	if dc, ok := drv.(driver.DriverContext); ok {
+		inner, err = dc.OpenConnector(dbPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	pragma := ""
+	if busyTimeoutMs > 0 {
+		pragma = fmt.Sprintf("PRAGMA busy_timeout = %d;", busyTimeoutMs)
+	}
+	return sql.OpenDB(&pragmaConnector{
+		drv:    drv,
+		inner:  inner,
+		dsn:    dbPath,
+		pragma: pragma,
+	}), nil
+}
 
 // OAuthAccountRow 描述核心库中持久化存储的一条多账号收藏记录（凭据文件包经 DPAPI 加密）
 type OAuthAccountRow struct {
@@ -65,7 +180,7 @@ func OpenCoreDB(dbPath string) (*CoreDB, error) {
 		}
 	}
 
-	db, err := sql.Open("turso", dbPath)
+	db, err := openTursoDB(dbPath, 5000)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open Turso core database: %w", err)
 	}
@@ -80,7 +195,6 @@ func OpenCoreDB(dbPath string) (*CoreDB, error) {
 			mvccEnabled = true
 		}
 	}
-	_, _ = db.Exec(`PRAGMA busy_timeout = 5000;`)
 
 	c := &CoreDB{
 		path:     dbPath,
@@ -131,10 +245,9 @@ func OpenCoreDBReadOnly(dbPath string) (*CoreDB, error) {
 	// 若跨进程存在文件锁竞争，仅在不存在未 checkpoint 的非空 Turso MVCC 日志（-log）时，
 	// 才允许回退到原生 C SQLite mode=ro&_query_only=1 共享只读，绝不静默返回过时数据。
 	var tursoErr error
-	if db, err := sql.Open("turso", cleanPath); err == nil {
+	if db, err := openTursoDB(cleanPath, 4000); err == nil {
 		db.SetMaxOpenConns(4)
 		db.SetMaxIdleConns(2)
-		_, _ = db.Exec(`PRAGMA busy_timeout = 4000;`)
 		var schemaCount int
 		if qErr := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master`).Scan(&schemaCount); qErr == nil {
 			return &CoreDB{
@@ -417,10 +530,47 @@ func (c *CoreDB) migrate() error {
 			}
 		}
 	}
+	if ver < 4 {
+		hasSessionID, err := tableHasColumn(c.db, "sessions_meta", "session_id")
+		if err != nil {
+			return err
+		}
+		if hasSessionID {
+			if _, err := c.db.Exec(`CREATE INDEX IF NOT EXISTS idx_sessions_meta_session_id ON sessions_meta(session_id);`); err != nil {
+				return fmt.Errorf("create sessions_meta session_id index: %w", err)
+			}
+		}
+	}
 	if _, err := c.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, CoreSchemaVersion)); err != nil {
 		return err
 	}
 	return ApplyRegisteredCoreMigrations(c.db)
+}
+
+func tableHasColumn(db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, err
+	}
+	found := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, kind string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &kind, &notNull, &defaultValue, &pk); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		if name == column {
+			found = true
+		}
+	}
+	readErr := rows.Err()
+	_ = rows.Close()
+	if readErr != nil {
+		return false, readErr
+	}
+	return found, nil
 }
 
 // --- appcfg.ChangeLogBackend 实现 ---

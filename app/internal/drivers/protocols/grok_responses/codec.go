@@ -1,9 +1,11 @@
 package grokresponses
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"agent_deck/internal/drivers/protocols/ir"
 	openairesponses "agent_deck/internal/drivers/protocols/openai_responses"
@@ -50,10 +52,49 @@ func (c *Codec) ApplyUpstreamHeaders(req *http.Request, incoming http.Header, sp
 	c.base.ApplyUpstreamHeaders(req, incoming, spec, sameProto, isStream)
 }
 
+var (
+	grokKeyPromptCacheRetention = []byte("prompt_cache_retention")
+	grokKeySafetyIdentifier     = []byte("safety_identifier")
+	grokKeyPresencePenalty      = []byte("presence_penalty")
+	grokKeyFrequencyPenalty     = []byte("frequency_penalty")
+	grokKeyStop                 = []byte(`"stop"`)
+	grokValOutputEncrypted      = []byte("output.encrypted_content")
+	grokKeyExternalWebAccess    = []byte("external_web_access")
+	grokTypeReasoning           = []byte(`"reasoning"`)
+	grokNullLiteral             = []byte("null")
+)
+
+func needsGrokSanitization(body []byte, model string) bool {
+	if bytes.Contains(body, grokKeyPromptCacheRetention) ||
+		bytes.Contains(body, grokKeySafetyIdentifier) ||
+		bytes.Contains(body, grokValOutputEncrypted) ||
+		bytes.Contains(body, grokKeyExternalWebAccess) {
+		return true
+	}
+	if model == "" || strings.HasPrefix(ir.BaseModelName(model), "grok-4.5") {
+		if bytes.Contains(body, grokKeyPresencePenalty) ||
+			bytes.Contains(body, grokKeyFrequencyPenalty) ||
+			bytes.Contains(body, grokKeyStop) {
+			return true
+		}
+	}
+	if bytes.Contains(body, grokTypeReasoning) && bytes.Contains(body, grokNullLiteral) {
+		return true
+	}
+	return false
+}
+
 // PatchSameProtocolBody 在同协议透传时强制执行 Grok 官方字段清理，并按需替换目标模型名。
-func (c *Codec) PatchSameProtocolBody(body []byte, _, targetModel string) []byte {
+func (c *Codec) PatchSameProtocolBody(body []byte, reqModel, targetModel string) []byte {
 	if len(body) == 0 {
 		return body
+	}
+	effectiveModel := targetModel
+	if effectiveModel == "" {
+		effectiveModel = reqModel
+	}
+	if !needsGrokSanitization(body, effectiveModel) {
+		return ir.PatchModelInBody(body, reqModel, targetModel)
 	}
 	m, err := ir.DecodeJSONMap(body)
 	if err != nil {

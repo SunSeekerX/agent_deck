@@ -18,12 +18,17 @@ func TestDefaultRegistryRegistersAllTier1AndTier2Drivers(t *testing.T) {
 		"grokbuild",
 		"gemini",
 		"kiro",
+		"kiro_cli",
 		"cursor",
+		"cursor_cli",
 		"opencode",
 		"antigravity",
+		"antigravity_cli",
 	}
 	tier2IDs := []string{
 		"claude_desktop",
+		"codex_desktop",
+		"opencode_desktop",
 		"copilot",
 		"vscode_copilot",
 		"cline",
@@ -33,13 +38,16 @@ func TestDefaultRegistryRegistersAllTier1AndTier2Drivers(t *testing.T) {
 		"omp",
 		"kimi",
 		"openclaw",
+		"openclaw_desktop",
 		"workbuddy",
 		"codebuddy",
 		"zcode",
+		"zcode_cli",
 		"mcode",
 		"dsh",
 		"aider",
 		"goose",
+		"goose_desktop",
 		"continue",
 		"kilocode",
 		"cody",
@@ -144,10 +152,22 @@ func TestTier1DriversExposeExpectedOfficialMetadata(t *testing.T) {
 			oauthProvider: "AWS Kiro", hasRemoteCLI: true, hasRemoteDesk: true, hasQuickstart: false,
 		},
 		{
+			id: "kiro_cli", officialAuth: "", apiKeyAuth: "api_key",
+			primaryEndpoint: "AWS Kiro / CodeWhisperer", primaryProto: "kiro",
+			gatewayPrefix: "/proxy/kiro", mcpFormat: "json", mcpTopKey: "mcpServers",
+			oauthProvider: "AWS Kiro CLI", hasRemoteCLI: true, hasRemoteDesk: true, hasQuickstart: false,
+		},
+		{
 			id: "cursor", officialAuth: "", apiKeyAuth: "api_key",
 			primaryEndpoint: "https://api2.cursor.sh", primaryProto: "cursor",
 			gatewayPrefix: "/proxy/cursor", mcpFormat: "json", mcpTopKey: "mcpServers",
 			oauthProvider: "Cursor Account", hasRemoteCLI: true, hasRemoteDesk: true, hasQuickstart: true,
+		},
+		{
+			id: "cursor_cli", officialAuth: "", apiKeyAuth: "api_key",
+			primaryEndpoint: "https://api2.cursor.sh", primaryProto: "cursor",
+			gatewayPrefix: "/proxy/cursor", mcpFormat: "json", mcpTopKey: "mcpServers",
+			oauthProvider: "", hasRemoteCLI: false, hasRemoteDesk: false, hasQuickstart: false,
 		},
 		{
 			id: "opencode", officialAuth: "", apiKeyAuth: "api_key",
@@ -159,7 +179,13 @@ func TestTier1DriversExposeExpectedOfficialMetadata(t *testing.T) {
 			id: "antigravity", officialAuth: "", apiKeyAuth: "api_key",
 			primaryEndpoint: "Google Antigravity", primaryProto: "gemini",
 			gatewayPrefix: "/proxy/antigravity", mcpFormat: "json", mcpTopKey: "mcpServers",
-			oauthProvider: "Google (Antigravity)", hasRemoteCLI: true, hasRemoteDesk: false, hasQuickstart: true,
+			oauthProvider: "Google (Antigravity)", hasRemoteCLI: false, hasRemoteDesk: false, hasQuickstart: true,
+		},
+		{
+			id: "antigravity_cli", officialAuth: "", apiKeyAuth: "api_key",
+			primaryEndpoint: "Google Antigravity", primaryProto: "gemini",
+			gatewayPrefix: "/proxy/antigravity", mcpFormat: "json", mcpTopKey: "mcpServers",
+			oauthProvider: "Google (Antigravity CLI)", hasRemoteCLI: true, hasRemoteDesk: true, hasQuickstart: true,
 		},
 	}
 
@@ -200,15 +226,19 @@ func TestTier1DriversExposeExpectedOfficialMetadata(t *testing.T) {
 			t.Errorf("%s: mcp=(%q,%q) want (%q,%q)", tc.id, mcp.MCPConfigFormat(), mcp.MCPTopKey(), tc.mcpFormat, tc.mcpTopKey)
 		}
 
-		oauth, ok := reg.LookupOAuthAccount(tc.id)
-		if !ok {
-			t.Fatalf("%s: expected OAuthAccountDriver", tc.id)
-		}
-		if oauth.OAuthProviderLabel() != tc.oauthProvider {
-			t.Errorf("%s: oauthProvider=%q want %q", tc.id, oauth.OAuthProviderLabel(), tc.oauthProvider)
-		}
-		if len(oauth.OAuthCredentialFiles()) == 0 {
-			t.Errorf("%s: expected non-empty OAuthCredentialFiles", tc.id)
+		if tc.oauthProvider != "" {
+			oauth, ok := reg.LookupOAuthAccount(tc.id)
+			if !ok {
+				t.Fatalf("%s: expected OAuthAccountDriver", tc.id)
+			}
+			if oauth.OAuthProviderLabel() != tc.oauthProvider {
+				t.Errorf("%s: oauthProvider=%q want %q", tc.id, oauth.OAuthProviderLabel(), tc.oauthProvider)
+			}
+			if len(oauth.OAuthCredentialFiles()) == 0 {
+				t.Errorf("%s: expected non-empty OAuthCredentialFiles", tc.id)
+			}
+		} else if _, ok := reg.LookupOAuthAccount(tc.id); ok {
+			t.Errorf("%s: unexpected OAuthAccountDriver", tc.id)
 		}
 
 		ver, ok := reg.LookupVersionSource(tc.id)

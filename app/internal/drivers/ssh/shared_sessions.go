@@ -66,7 +66,8 @@ func LoadSharedSessionsFile(filePath string) (*SharedSessionCatalog, error) {
 
 // ParseSharedSessionsBytes 解析 JSON 或 YAML 字节流为只读脱敏的 SharedSessionCatalog
 func ParseSharedSessionsBytes(data []byte, fallbackName string) (*SharedSessionCatalog, error) {
-	trimmed := strings.TrimSpace(strings.TrimPrefix(string(data), "\uFEFF"))
+	decoded, _ := DecodeImportBytes(data)
+	trimmed := strings.TrimSpace(decoded)
 	if trimmed == "" {
 		return nil, i18n.NewError("t_err_ssh_shared_empty", "Shared session catalog is empty", nil, nil)
 	}

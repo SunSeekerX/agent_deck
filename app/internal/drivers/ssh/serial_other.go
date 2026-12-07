@@ -5,6 +5,7 @@ package sshcore
 import (
 	"io"
 	"path/filepath"
+	"time"
 
 	"agent_deck/internal/kit/i18n"
 )
@@ -44,6 +45,11 @@ func OpenSerialStream(_ SerialConfig) (*SerialStream, error) {
 
 // SetHexView 占位实现以保持跨平台方法集一致
 func (s *SerialStream) SetHexView(_ bool) {}
+
+// SendBreak 在非 Windows 平台返回不支持提示
+func (s *SerialStream) SendBreak(_ time.Duration) error {
+	return i18n.NewError("t_err_ssh_serial_unsupported", "Serial port sessions are currently supported on Windows only", nil, nil)
+}
 
 func (s *SerialStream) Read(_ []byte) (int, error)  { return 0, io.EOF }
 func (s *SerialStream) Write(_ []byte) (int, error) { return 0, io.ErrClosedPipe }

@@ -6,6 +6,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"agent_deck/internal/kit/i18n"
 )
@@ -36,16 +38,89 @@ type ProxyScriptSet struct {
 	BashUnset       string
 }
 
+const proxyDetectCacheTTL = 3 * time.Second
+
+type proxyEnvFingerprint struct {
+	httpProxy  string
+	httpsProxy string
+	allProxy   string
+	noProxy    string
+	locale     string
+}
+
+type systemProxySnapshot struct {
+	enabled    bool
+	server     string
+	override   string
+	autoConfig string
+}
+
+var proxyDetectCache struct {
+	mu          sync.RWMutex
+	sysAt       time.Time
+	sys         systemProxySnapshot
+	hasResolved bool
+	resolvedKey proxyEnvFingerprint
+	resolved    ProxyConfig
+}
+
 // DetectProxyConfig reads process proxy environment variables and OS system proxy settings.
+// OS registry proxy state is cached for 3s while process env vars and active locale immediately bust the resolved entry.
 func DetectProxyConfig() ProxyConfig {
-	cfg := ProxyConfig{
-		EnvHTTPProxy:  firstNonEmpty(os.Getenv("HTTP_PROXY"), os.Getenv("http_proxy")),
-		EnvHTTPSProxy: firstNonEmpty(os.Getenv("HTTPS_PROXY"), os.Getenv("https_proxy")),
-		EnvAllProxy:   firstNonEmpty(os.Getenv("ALL_PROXY"), os.Getenv("all_proxy")),
-		EnvNoProxy:    firstNonEmpty(os.Getenv("NO_PROXY"), os.Getenv("no_proxy")),
+	key := proxyEnvFingerprint{
+		httpProxy:  firstNonEmpty(os.Getenv("HTTP_PROXY"), os.Getenv("http_proxy")),
+		httpsProxy: firstNonEmpty(os.Getenv("HTTPS_PROXY"), os.Getenv("https_proxy")),
+		allProxy:   firstNonEmpty(os.Getenv("ALL_PROXY"), os.Getenv("all_proxy")),
+		noProxy:    firstNonEmpty(os.Getenv("NO_PROXY"), os.Getenv("no_proxy")),
+		locale:     i18n.Active(),
 	}
-	readSystemProxy(&cfg)
-	return ResolveProxyConfig(cfg)
+	now := time.Now()
+
+	proxyDetectCache.mu.RLock()
+	if !proxyDetectCache.sysAt.IsZero() &&
+		now.Sub(proxyDetectCache.sysAt) < proxyDetectCacheTTL &&
+		proxyDetectCache.hasResolved &&
+		proxyDetectCache.resolvedKey == key {
+		cached := proxyDetectCache.resolved
+		proxyDetectCache.mu.RUnlock()
+		return cached
+	}
+	proxyDetectCache.mu.RUnlock()
+
+	proxyDetectCache.mu.Lock()
+	defer proxyDetectCache.mu.Unlock()
+	if !proxyDetectCache.sysAt.IsZero() &&
+		now.Sub(proxyDetectCache.sysAt) < proxyDetectCacheTTL &&
+		proxyDetectCache.hasResolved &&
+		proxyDetectCache.resolvedKey == key {
+		return proxyDetectCache.resolved
+	}
+	if proxyDetectCache.sysAt.IsZero() || now.Sub(proxyDetectCache.sysAt) >= proxyDetectCacheTTL {
+		var sysCfg ProxyConfig
+		readSystemProxy(&sysCfg)
+		proxyDetectCache.sys = systemProxySnapshot{
+			enabled:    sysCfg.SysProxyEnabled,
+			server:     sysCfg.SysProxyServer,
+			override:   sysCfg.SysProxyOverride,
+			autoConfig: sysCfg.SysAutoConfigURL,
+		}
+		proxyDetectCache.sysAt = now
+	}
+	cfg := ProxyConfig{
+		EnvHTTPProxy:     key.httpProxy,
+		EnvHTTPSProxy:    key.httpsProxy,
+		EnvAllProxy:      key.allProxy,
+		EnvNoProxy:       key.noProxy,
+		SysProxyEnabled:  proxyDetectCache.sys.enabled,
+		SysProxyServer:   proxyDetectCache.sys.server,
+		SysProxyOverride: proxyDetectCache.sys.override,
+		SysAutoConfigURL: proxyDetectCache.sys.autoConfig,
+	}
+	resolved := ResolveProxyConfig(cfg)
+	proxyDetectCache.resolvedKey = key
+	proxyDetectCache.resolved = resolved
+	proxyDetectCache.hasResolved = true
+	return resolved
 }
 
 // ParseWindowsProxyServer parses Windows registry ProxyServer strings (single address or semicolon-separated scheme map).

@@ -50,6 +50,66 @@ func resolveGitTarget(dir string) gitTarget {
 	}
 }
 
+func canRunWSLBatch() bool { return true }
+
+func runWSLScript(ctx context.Context, distro, unixDir, script string, posArgs ...string) (execResult, error) {
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), DefaultCommandTimeout)
+		defer cancel()
+	} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultCommandTimeout)
+		defer cancel()
+	}
+	if unixDir == "" || strings.ContainsAny(unixDir, "\x00\r\n") {
+		return execResult{}, fmt.Errorf("invalid WSL repository path")
+	}
+	if distro != "" && !isSafeDistroName(distro) {
+		return execResult{}, fmt.Errorf("invalid WSL distribution name: %q", distro)
+	}
+	for _, a := range posArgs {
+		if strings.ContainsAny(a, "\x00\r\n") {
+			return execResult{}, fmt.Errorf("invalid WSL argument")
+		}
+	}
+
+	args := make([]string, 0, len(posArgs)+12)
+	if distro != "" {
+		args = append(args, "-d", distro)
+	}
+	args = append(args, "--cd", unixDir, "--", "env", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "sh", "-c", script, "_")
+	args = append(args, posArgs...)
+
+	cmd := exec.CommandContext(ctx, "wsl.exe", args...)
+	cmd.Stdin = nil
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NO_WINDOW,
+	}
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	res := execResult{
+		stdout: stdout.String(),
+		stderr: stderr.String(),
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			res.exitCode = exitErr.ExitCode()
+		} else {
+			res.exitCode = -1
+		}
+		return res, err
+	}
+	return res, nil
+}
+
 func runGit(ctx context.Context, target gitTarget, gitArgs ...string) (execResult, error) {
 	if ctx == nil {
 		var cancel context.CancelFunc

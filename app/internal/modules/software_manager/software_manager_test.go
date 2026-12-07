@@ -2,6 +2,7 @@ package softwaremgr
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -407,5 +408,50 @@ func TestFormatInstallDate(t *testing.T) {
 		if got := FormatInstallDate(in); got != want {
 			t.Errorf("FormatInstallDate(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+type stubLeftoverBackend struct {
+	Backend
+	singleCalls int
+}
+
+func (s *stubLeftoverBackend) ScanLeftovers(_ context.Context, target SoftwareEntry, _ []SoftwareEntry) LeftoverScanResult {
+	s.singleCalls++
+	return LeftoverScanResult{AppID: target.ID, AppName: target.DisplayName}
+}
+
+type stubBatchLeftoverBackend struct {
+	stubLeftoverBackend
+	batchCalls int
+}
+
+func (s *stubBatchLeftoverBackend) ScanLeftoversBatch(_ context.Context, targets []SoftwareEntry, _ []SoftwareEntry) []LeftoverScanResult {
+	s.batchCalls++
+	out := make([]LeftoverScanResult, len(targets))
+	for i, t := range targets {
+		out[i] = LeftoverScanResult{AppID: t.ID, AppName: t.DisplayName}
+	}
+	return out
+}
+
+func TestServiceScanLeftoversBatchDelegationAndFallback(t *testing.T) {
+	targets := []SoftwareEntry{
+		{ID: "app-1", DisplayName: "Alpha"},
+		{ID: "app-2", DisplayName: "Beta"},
+	}
+
+	bBatch := &stubBatchLeftoverBackend{}
+	svcBatch := NewService(bBatch, "")
+	resBatch := svcBatch.ScanLeftoversBatch(context.Background(), targets, nil)
+	if bBatch.batchCalls != 1 || bBatch.singleCalls != 0 || len(resBatch) != 2 {
+		t.Fatalf("expected BatchLeftoverScanner delegation: batchCalls=%d singleCalls=%d len=%d", bBatch.batchCalls, bBatch.singleCalls, len(resBatch))
+	}
+
+	bSingle := &stubLeftoverBackend{}
+	svcSingle := NewService(bSingle, "")
+	resSingle := svcSingle.ScanLeftoversBatch(context.Background(), targets, nil)
+	if bSingle.singleCalls != 2 || len(resSingle) != 2 {
+		t.Fatalf("expected single fallback loop: singleCalls=%d len=%d", bSingle.singleCalls, len(resSingle))
 	}
 }

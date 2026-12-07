@@ -11,6 +11,7 @@ import (
 	termkit "agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/i18n"
 	codews "agent_deck/internal/modules/code_workspace"
+	mygostyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -72,10 +73,14 @@ func (m *Module) setStackStyle(style codews.StackStyle) {
 		m.relayoutCanvasZonesKeepingWindows()
 	}
 	m.saveCodeWorkspaceAsync()
+	uikit.BatchUI(func() {
+		m.dockRev.Bump()
+		m.canvasRev.Bump()
+	})
 	m.trackFeature(telemetry.CategorySwitch, "workspace.stack.style", "workspace", map[string]string{"style": string(style)})
 }
 
-func (m *Module) renderStackStyleSwitcher(c *ui.Context, p uikit.Palette, keyPrefix string) {
+func (m *Module) renderStackStyleSwitcher(p uikit.Palette, keyPrefix string) {
 	cur := m.effectiveStackStyle()
 	opts := []struct {
 		style    codews.StackStyle
@@ -85,18 +90,23 @@ func (m *Module) renderStackStyleSwitcher(c *ui.Context, p uikit.Palette, keyPre
 		{codews.StackStyleVertical, "t_codews_stack_style_vertical"},
 		{codews.StackStyleSpine, "t_codews_stack_style_spine"},
 	}
-	ui.Row(c.Key(keyPrefix+"-ss-grp")).Gap(3).Padding(2, 3).Radius(7).
-		Background(p.SurfaceSub).Border(1, p.Border).AlignItems(ui.Center).Shrink(0).Children(func() {
+
+	ui.Row().Key(keyPrefix+"-ss-grp").Style(mygostyle.Gap(3), mygostyle.Padding(2, 3), mygostyle.Radius(7), mygostyle.Background(p.SurfaceSub), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.Border), mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
 		for _, opt := range opts {
-			active := cur == opt.style
-			lbl := i18n.T(opt.labelKey)
-			btn := ui.ButtonBase(c.Key(keyPrefix+"-ss-"+string(opt.style))).Height(20).Padding(0, 7).Radius(5).
-				Center().Cursor(ui.CursorPointer).Label(lbl).Shrink(0)
-			if active {
-				btn.Background(p.Card).Border(1, p.AccentBorder)
-			} else if btn.Hovered() {
-				btn.Background(p.CardHover)
+			optCopy := opt
+			active := cur == optCopy.style
+			lbl := i18n.T(optCopy.labelKey)
+			btnStyle := []mygostyle.Attr{
+				mygostyle.Height(20), mygostyle.Padding(0, 7), mygostyle.Radius(5),
+				mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center),
+				mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
 			}
+			if active {
+				btnStyle = append(btnStyle, mygostyle.Background(p.Card), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.AccentBorder))
+			} else {
+				btnStyle = append(btnStyle, mygostyle.Hover(mygostyle.Background(p.CardHover)))
+			}
+			btn := ui.ButtonBase().Key(keyPrefix + "-ss-" + string(optCopy.style)).Style(btnStyle...).Label(lbl)
 			btn.Children(func() {
 				fg := p.TextSecondary
 				fw := 500
@@ -104,11 +114,12 @@ func (m *Module) renderStackStyleSwitcher(c *ui.Context, p uikit.Palette, keyPre
 					fg = p.Accent
 					fw = 600
 				}
-				ui.Text(c, lbl).FontSize(p.FS(10.5)).FontWeight(p.FW(fw)).TextColor(fg).SingleLine()
+
+				ui.Text(lbl).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(fw))), mygostyle.TextColor(fg), mygostyle.SingleLine(true))
 			})
-			if btn.Clicked() {
-				m.setStackStyle(opt.style)
-			}
+			btn.OnClick(uikit.Action(func() {
+				m.setStackStyle(optCopy.style)
+			}))
 		}
 	})
 }
@@ -168,9 +179,9 @@ func (m *Module) cardHasExplicitAlert(hostSess *embeddedTermSession) bool {
 	return false
 }
 
-func (m *Module) renderStackSpineStrip(c *ui.Context, p uikit.Palette, key string, sess *embeddedTermSession, layerNum int, allowClose bool) (clicked, closed bool) {
+func (m *Module) renderStackSpineStrip(p uikit.Palette, key string, sess *embeddedTermSession, layerNum int, allowClose bool, onClick, onClose func()) {
 	if sess == nil {
-		return false, false
+		return
 	}
 	tabs, _, dispSess := m.cardTabSessions(sess)
 	if dispSess == nil {
@@ -191,61 +202,66 @@ func (m *Module) renderStackSpineStrip(c *ui.Context, p uikit.Palette, key strin
 		borderCol = p.Warning.Alpha(0.55)
 	}
 
-	spine := ui.ButtonBase(c.Key(key)).Width(stackSpineWidth).Shrink(0).FillHeight().Radius(8).
-		Background(bg).Border(1.2, borderCol).Clip().Cursor(ui.CursorPointer).Label(dispSess.displayTitle())
-	if spine.Hovered() {
-		spine.Background(p.CardHover).Border(1.2, p.AccentBorder)
-	}
+	spine := ui.ButtonBase().Key(key).Style(
+		mygostyle.Width(stackSpineWidth), mygostyle.NoShrink(true), mygostyle.Height(mygostyle.Fill), mygostyle.Radius(8),
+		mygostyle.Background(bg), mygostyle.BorderWidth(1.2), mygostyle.BorderColor(borderCol),
+		mygostyle.Hover(mygostyle.Background(p.CardHover), mygostyle.BorderColor(p.AccentBorder)),
+		mygostyle.Overflow(mygostyle.Clip), mygostyle.Cursor(mygostyle.CursorPointer),
+	).Label(dispSess.displayTitle())
 
-	closeHit := false
 	spine.Children(func() {
-		ui.Column(c).Fill().Padding(0).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).FillWidth().Height(3).Background(accentBar).Shrink(0)
-			ui.Column(c).Grow(1).FillWidth().Padding(7, 4, 6, 4).Gap(5).AlignItems(ui.Center).Children(func() {
-				ui.Row(c).Gap(3).AlignItems(ui.Center).Children(func() {
-					ui.Box(c).Size(6.5, 6.5).Radius(99).Background(m.workspaceTerminalStatusDot(p, dispSess)).Shrink(0)
-					ui.Text(c, fmt.Sprintf("#%d", layerNum)).FontSize(p.FS(9.5)).FontWeight(p.FW(700)).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+		ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.Padding(0), mygostyle.Align(mygostyle.Center)).Children(func() {
+
+			ui.Box().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(3), mygostyle.Background(accentBar), mygostyle.NoShrink(true))
+			ui.Column().Style(mygostyle.Grow(1), mygostyle.Width(mygostyle.Fill), mygostyle.Padding(7, 4, 6, 4), mygostyle.Gap(5), mygostyle.Align(mygostyle.Center)).Children(func() {
+				ui.Row().Style(mygostyle.Gap(3), mygostyle.Align(mygostyle.Center)).Children(func() {
+
+					ui.Box().Style(uikit.SizeAttr(6.5, 6.5), mygostyle.Radius(99), mygostyle.Background(m.workspaceTerminalStatusDot(p, dispSess)), mygostyle.NoShrink(true))
+
+					ui.Textf("#%d", layerNum).Style(mygostyle.FontSize(p.FS(9.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true))
 				})
-				uikit.RenderTinyTag(c, p, envBg, envFg, envTag)
+				uikit.RenderTinyTag(p, envBg, envFg, envTag)
 				if len(tabs) > 1 {
-					uikit.RenderTinyTag(c, p, p.SurfaceSub, p.Accent, i18n.Tf("t_codews_card_tab_count", i18n.Args{"count": len(tabs)}))
+					uikit.RenderTinyTag(p, p.SurfaceSub, p.Accent, i18n.Tf("t_codews_card_tab_count", i18n.Args{"count": len(tabs)}))
 				}
+
 				if hasAlert {
-					ui.Box(c).Size(18, 18).Radius(99).Background(p.WarningSoft).Border(1, p.Warning.Alpha(0.45)).Center().Shrink(0).Children(func() {
-						ui.Icon(c, uikit.IconBell).Size(10, 10).TextColor(p.Warning)
+
+					ui.Box().Style(uikit.SizeAttr(18, 18), mygostyle.Radius(99), mygostyle.Background(p.WarningSoft), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.Warning.Alpha(0.45)), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
+
+						ui.Icon(uikit.IconBell).Style(uikit.SizeAttr(10, 10), mygostyle.TextColor(p.Warning))
 					})
 				}
-				ui.Text(c, formatSpineVerticalTitle(dispSess.displayTitle(), 8)).
-					FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.Text).TextAlign(ui.Center)
-				ui.Spacer(c)
+
+				ui.Text(formatSpineVerticalTitle(dispSess.displayTitle(), 8)).
+					Style(mygostyle.FontSize(p.FS(11)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.Text), mygostyle.TextAlign(mygostyle.Center))
+				ui.Spacer()
 				if allowClose {
-					cls := ui.ButtonBase(c.Key(key+"-cls")).Size(20, 20).Radius(4).Center().Cursor(ui.CursorPointer).Label(i18n.T("t_common_close"))
-					if cls.Hovered() {
-						cls.Background(p.DangerSoft)
-					}
+					cls := ui.ButtonBase().Key(key+"-cls").Style(
+						uikit.SizeAttr(20, 20), mygostyle.Radius(4),
+						mygostyle.Hover(mygostyle.Background(p.DangerSoft)),
+						mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer),
+					).Label(i18n.T("t_common_close"))
 					cls.Children(func() {
-						ui.Icon(c, uikit.IconClose).Size(9.5, 9.5).TextColor(p.TextMuted)
+
+						ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(9.5, 9.5), mygostyle.TextColor(p.TextMuted))
 					})
-					if cls.Clicked() {
-						closeHit = true
+					if onClose != nil {
+						cls.OnClick(uikit.Action(onClose))
 					}
 				}
 			})
 		})
 	})
 
-	if closeHit {
-		return false, true
+	if onClick != nil {
+		spine.OnClick(uikit.Action(onClick))
 	}
-	if spine.Clicked() {
-		return true, false
-	}
-	return false, false
 }
 
-func (m *Module) renderStackCascadeOccludedContent(c *ui.Context, p uikit.Palette, key string, sess *embeddedTermSession, layerNum int, titleAtBottom bool, shell ui.Element) (clicked, closed bool) {
+func (m *Module) renderStackCascadeOccludedContent(p uikit.Palette, key string, sess *embeddedTermSession, layerNum int, titleAtBottom bool, shell ui.Element, onClick, onClose func()) {
 	if sess == nil {
-		return false, false
+		return
 	}
 	tabs, _, dispSess := m.cardTabSessions(sess)
 	if dispSess == nil {
@@ -267,66 +283,78 @@ func (m *Module) renderStackCascadeOccludedContent(c *ui.Context, p uikit.Palett
 		borderCol = p.Warning.Alpha(0.55)
 	}
 
-	shell.Radius(10).Background(bg).Border(1.2, borderCol).
-		Shadow(0, 6, 18, 0, p.ShadowCard).Clip().Cursor(ui.CursorPointer).Label(dispSess.displayTitle())
-	if shell.Hovered() {
-		shell.Border(1.4, p.AccentBorder)
-	}
+	shell.Style(
+		mygostyle.Radius(10), mygostyle.Background(bg), mygostyle.BorderWidth(1.2), mygostyle.BorderColor(borderCol),
+		mygostyle.Hover(mygostyle.BorderColor(p.AccentBorder)),
+		mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 6, Blur: 18, Spread: 0, Color: p.ShadowCard}),
+		mygostyle.Overflow(mygostyle.Clip), mygostyle.Cursor(mygostyle.CursorPointer),
+	).Label(dispSess.displayTitle())
 
-	closeHit := false
 	renderBar := func() {
 		bwTop, bwBot := float32(0), float32(1)
 		if titleAtBottom {
 			bwTop, bwBot = 1, 0
 		}
-		ui.Row(c).Unselectable().Height(stackCascadeStepY).Shrink(0).Padding(0, 10).Gap(6).
-			AlignItems(ui.Center).Background(headBg).BorderWidth(bwTop, 0, bwBot, 0).BorderColor(p.Divider).Children(func() {
-			ui.Box(c).Size(6.5, 6.5).Radius(99).Background(m.workspaceTerminalStatusDot(p, dispSess)).Shrink(0)
-			ui.Text(c, fmt.Sprintf("#%d", layerNum)).FontSize(p.FS(10)).FontWeight(p.FW(700)).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-			uikit.RenderTinyTag(c, p, envBg, envFg, envTag)
+
+		ui.Row().Unselectable().Style(mygostyle.Height(stackCascadeStepY), mygostyle.NoShrink(true), mygostyle.Padding(0, 10), mygostyle.Gap(6), mygostyle.Align(mygostyle.Center), mygostyle.Background(headBg), mygostyle.BorderColor(p.Divider), mygostyle.BorderWidth(bwTop, 0, bwBot, 0)).Children(func() {
+
+			ui.Box().Style(uikit.SizeAttr(6.5, 6.5), mygostyle.Radius(99), mygostyle.Background(m.workspaceTerminalStatusDot(p, dispSess)), mygostyle.NoShrink(true))
+
+			ui.Textf("#%d", layerNum).Style(mygostyle.FontSize(p.FS(10)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true))
+			uikit.RenderTinyTag(p, envBg, envFg, envTag)
 			if len(tabs) > 1 {
-				uikit.RenderTinyTag(c, p, p.AccentSoft, p.Accent, i18n.Tf("t_codews_card_tab_count", i18n.Args{"count": len(tabs)}))
+				uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.Tf("t_codews_card_tab_count", i18n.Args{"count": len(tabs)}))
 			}
-			ui.Text(c, dispSess.displayTitle()).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.TextSecondary).SingleLine()
+
+			ui.Text(dispSess.displayTitle()).Style(mygostyle.FontSize(p.FS(11.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.TextSecondary), mygostyle.MaxWidth(240), mygostyle.SingleLine(true))
 			if tail := terminalTailPreviewLines(dispSess, 1); len(tail) > 0 {
-				ui.Text(c, tail[0]).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextMuted).
-					Direction(ui.LeftToRight).Grow(1).SingleLine()
+
+				ui.Text("·").Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.TextColor(p.TextMuted), mygostyle.NoShrink(true))
+
+				ui.Text(tail[0]).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.Font(p.Mono()), mygostyle.FontWeight(mygostyle.Weight(p.MonoWeight())), mygostyle.TextColor(p.TextMuted), mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.SingleLine(true)).Direction(ui.LeftToRight)
 			} else {
-				ui.Spacer(c)
+				ui.Spacer()
 			}
 			if hasAlert {
-				m.renderGentleAlertTag(c, p)
+				m.renderGentleAlertTag(p)
 			}
-			ui.Text(c, i18n.T("t_codews_canvas_stack_bring_front")).FontSize(p.FS(10)).TextColor(p.Accent).SingleLine()
-			cls := ui.ButtonBase(c.Key(key+"-cls")).Size(18, 18).Radius(4).Center().Cursor(ui.CursorPointer).Label(i18n.T("t_common_close"))
-			if cls.Hovered() {
-				cls.Background(p.DangerSoft)
-			}
+			cls := ui.ButtonBase().Key(key+"-cls").Style(
+				uikit.SizeAttr(18, 18), mygostyle.Radius(4),
+				mygostyle.Hover(mygostyle.Background(p.DangerSoft)),
+				mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer),
+			).Label(i18n.T("t_common_close"))
 			cls.Children(func() {
-				ui.Icon(c, uikit.IconClose).Size(9.5, 9.5).TextColor(p.TextMuted)
+
+				ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(9.5, 9.5), mygostyle.TextColor(p.TextMuted))
 			})
-			if cls.Clicked() {
-				closeHit = true
+			if onClose != nil {
+				cls.OnClick(uikit.Action(onClose))
 			}
 		})
 	}
 
 	renderBody := func() {
-		ui.Row(c).Grow(1).FillWidth().AlignItems(ui.Stretch).Children(func() {
+		ui.Row().Style(mygostyle.Grow(1), mygostyle.Width(mygostyle.Fill), mygostyle.Align(mygostyle.Stretch)).Children(func() {
 			if titleAtBottom {
-				ui.Box(c).Grow(1).FillHeight().Background(p.Canvas.Alpha(0.35))
-				ui.Box(c).Width(stackCascadeStepX - 3).FillHeight().Background(sideCol.Alpha(0.06)).Shrink(0)
-				ui.Box(c).Width(3).FillHeight().Background(sideCol.Alpha(0.75)).Shrink(0)
+
+				ui.Box().Style(mygostyle.Grow(1), mygostyle.Height(mygostyle.Fill), mygostyle.Background(p.Canvas.Alpha(0.35)))
+
+				ui.Box().Style(mygostyle.Width(stackCascadeStepX-3), mygostyle.Height(mygostyle.Fill), mygostyle.Background(sideCol.Alpha(0.06)), mygostyle.NoShrink(true))
+
+				ui.Box().Style(mygostyle.Width(3), mygostyle.Height(mygostyle.Fill), mygostyle.Background(sideCol.Alpha(0.75)), mygostyle.NoShrink(true))
 			} else {
-				ui.Box(c).Width(3).FillHeight().Background(sideCol.Alpha(0.75)).Shrink(0)
-				ui.Box(c).Width(stackCascadeStepX - 3).FillHeight().Background(sideCol.Alpha(0.06)).Shrink(0)
-				ui.Box(c).Grow(1).FillHeight().Background(p.Canvas.Alpha(0.35))
+
+				ui.Box().Style(mygostyle.Width(3), mygostyle.Height(mygostyle.Fill), mygostyle.Background(sideCol.Alpha(0.75)), mygostyle.NoShrink(true))
+
+				ui.Box().Style(mygostyle.Width(stackCascadeStepX-3), mygostyle.Height(mygostyle.Fill), mygostyle.Background(sideCol.Alpha(0.06)), mygostyle.NoShrink(true))
+
+				ui.Box().Style(mygostyle.Grow(1), mygostyle.Height(mygostyle.Fill), mygostyle.Background(p.Canvas.Alpha(0.35)))
 			}
 		})
 	}
 
 	shell.Children(func() {
-		ui.Column(c).Fill().MinWidth(0).MinHeight(0).Children(func() {
+		ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.MinHeight(0)).Children(func() {
 			if titleAtBottom {
 				renderBody()
 				renderBar()
@@ -337,13 +365,9 @@ func (m *Module) renderStackCascadeOccludedContent(c *ui.Context, p uikit.Palett
 		})
 	})
 
-	if closeHit {
-		return false, true
+	if onClick != nil {
+		shell.OnClick(uikit.Action(onClick))
 	}
-	if shell.Clicked() {
-		return true, false
-	}
-	return false, false
 }
 
 // --- Per-Card Horizontal Sub-Tabs ---
@@ -446,6 +470,19 @@ func (m *Module) syncCardTabGroups() {
 					if m.codeWS.DockFocusedBottomID == rk.oldHost {
 						m.codeWS.DockFocusedBottomID = rk.newHost
 					}
+					for _, z := range m.codeWS.DockBottomZones {
+						if z == nil {
+							continue
+						}
+						for i, id := range z.PaneIDs {
+							if id == rk.oldHost {
+								z.PaneIDs[i] = rk.newHost
+							}
+						}
+						if z.ActivePaneID == rk.oldHost {
+							z.ActivePaneID = rk.newHost
+						}
+					}
 				}
 			}
 		}
@@ -490,6 +527,17 @@ func (m *Module) findCardHostForSession(sessID string) string {
 		}
 	}
 	return sessID
+}
+
+func (m *Module) workspaceCardHostSession(sess *embeddedTermSession) *embeddedTermSession {
+	if sess != nil {
+		if hostID := m.findCardHostForSession(sess.ID); hostID != sess.ID {
+			if host := m.workspaceFindSessionByID(hostID); host != nil {
+				return host
+			}
+		}
+	}
+	return sess
 }
 
 func (m *Module) cardTabSessions(hostSess *embeddedTermSession) (tabs []*embeddedTermSession, activeIdx int, activeSess *embeddedTermSession) {
@@ -592,6 +640,7 @@ func (m *Module) selectCardTab(hostID, tabSessID string) {
 				}
 			}
 			m.trackFeature(telemetry.CategorySwitch, "workspace.card.switch_tab", "workspace", map[string]string{"via": "click"})
+			m.bumpTerminalLayout()
 			return
 		}
 	}
@@ -682,6 +731,63 @@ func (m *Module) cycleFocusedWorkspaceCardTab(delta int) {
 	}
 }
 
+func (m *Module) cardGroupCloseStats(hostID string) (title string, tabCount, runningCount int) {
+	if hostID == "" {
+		return "", 0, 0
+	}
+	hostID = m.findCardHostForSession(hostID)
+	ids := []string{hostID}
+	if g := m.codeWS.CardTabGroups[hostID]; g != nil && len(g.Tabs) > 0 {
+		ids = append([]string(nil), g.Tabs...)
+	}
+	for _, id := range ids {
+		s := m.workspaceFindSessionByID(id)
+		if s == nil {
+			continue
+		}
+		if title == "" {
+			title = s.displayTitle()
+		}
+		tabCount++
+		if s.hasRunningPane() {
+			runningCount++
+		}
+	}
+	if tabCount == 0 {
+		tabCount = len(ids)
+	}
+	return title, tabCount, runningCount
+}
+
+// requestCloseCardGroupSessions 在叠放层包含多个标签页（>=2）或仍有运行中终端时弹出二次确认，防止误关整层会话。
+func (m *Module) requestCloseCardGroupSessions(hostID string) {
+	if hostID == "" {
+		return
+	}
+	hostID = m.findCardHostForSession(hostID)
+	title, tabCount, runningCount := m.cardGroupCloseStats(hostID)
+	if tabCount < 2 && runningCount == 0 {
+		m.closeCardGroupSessions(hostID)
+		return
+	}
+	if title == "" {
+		title = hostID
+	}
+	m.confirm(host.ConfirmSpec{
+		Title: i18n.T("t_codews_stack_close_layer_confirm_title"),
+		Message: i18n.Tf("t_codews_stack_close_layer_confirm_msg", i18n.Args{
+			"title":   title,
+			"tabs":    tabCount,
+			"running": runningCount,
+		}),
+		ConfirmLabel: i18n.T("t_codews_stack_close_layer_confirm_btn"),
+		Danger:       true,
+		OnConfirm: func() {
+			m.closeCardGroupSessions(hostID)
+		},
+	})
+}
+
 func (m *Module) closeCardGroupSessions(hostID string) {
 	if hostID == "" {
 		return
@@ -706,10 +812,18 @@ func (m *Module) launchCardSubTab(hostSess *embeddedTermSession, targetOverride,
 		curSess = hostSess
 	}
 
+	dockDefault := m.codeWS.Data.Dock.TopDefault
+	if m.codeWS.Data.LayoutMode == codews.LayoutDock {
+		hostID := m.findCardHostForSession(hostSess.ID)
+		if m.codeWS.DockPlacement[hostID] == "bottom" {
+			dockDefault = m.codeWS.Data.Dock.BottomDefault
+		}
+	}
+
 	target := strings.TrimSpace(targetOverride)
 	if target == "" {
-		if m.codeWS.Data.LayoutMode == codews.LayoutDock && strings.TrimSpace(m.codeWS.Data.Dock.TopDefault.Target) != "" {
-			target = m.codeWS.Data.Dock.TopDefault.Target
+		if m.codeWS.Data.LayoutMode == codews.LayoutDock && strings.TrimSpace(dockDefault.Target) != "" {
+			target = dockDefault.Target
 		} else if isSessionWSL(curSess) {
 			if curSess.Profile.Distro != "" {
 				target = "wsl:" + curSess.Profile.Distro
@@ -722,8 +836,8 @@ func (m *Module) launchCardSubTab(hostSess *embeddedTermSession, targetOverride,
 	}
 	agent := strings.TrimSpace(agentID)
 	if agent == "" {
-		if m.codeWS.Data.LayoutMode == codews.LayoutDock && strings.TrimSpace(m.codeWS.Data.Dock.TopDefault.AgentID) != "" {
-			agent = m.codeWS.Data.Dock.TopDefault.AgentID
+		if m.codeWS.Data.LayoutMode == codews.LayoutDock && strings.TrimSpace(dockDefault.AgentID) != "" {
+			agent = dockDefault.AgentID
 		} else {
 			agent = "shell"
 		}
@@ -770,6 +884,12 @@ func (m *Module) launchCardSubTab(hostSess *embeddedTermSession, targetOverride,
 					}
 				} else {
 					workDir = resolveSafeWindowsWorkDir(f.Path, env)
+				}
+			} else if !equalPath(workDir, f.Path) {
+				if wslRoot, ok := termkit.WindowsToWSLPath(f.Path); !ok || !strings.EqualFold(strings.TrimRight(workDir, "/"), strings.TrimRight(wslRoot, "/")) {
+					if base := filepath.Base(strings.TrimRight(workDir, `/\`)); base != "" && base != "." {
+						projName = base
+					}
 				}
 			}
 			break
@@ -848,6 +968,9 @@ func (m *Module) launchCardSubTab(hostSess *embeddedTermSession, targetOverride,
 		return nil
 	}
 	if sess != nil {
+		if hostSess != nil && hostSess.WorkspaceKey != "" {
+			sess.WorkspaceKey = hostSess.WorkspaceKey
+		}
 		m.attachSessionAsCardTab(hostSess.ID, sess.ID)
 		m.trackFeature(telemetry.CategoryLaunch, "workspace.card.new_tab", "workspace", map[string]string{
 			"env":   strings.ToLower(envTag),
@@ -862,227 +985,384 @@ func (m *Module) buildTerminalEnvAgentMenu(menu *ui.Menu, onPick func(target, ag
 	wslProfs := m.workspaceAvailableWSLProfiles()
 	menu.Submenu("Windows", func(sm *ui.Menu) {
 		if len(winProfs) == 0 {
-			if sm.Item(i18n.T("t_codews_dock_env_win")).Chosen() {
+			sm.Item(i18n.T("t_codews_dock_env_win")).Icon(uikit.MenuIconForTool("powershell")).OnClick(uikit.Action(func() {
 				onPick("win", "shell")
-			}
+			}))
 		} else {
 			for _, wp := range winProfs {
 				wpCopy := wp
-				if sm.Item(wpCopy.Name).Chosen() {
+				ico := uikit.MenuIconForShellProfile(wpCopy.Kind, wpCopy.Name, wpCopy.Program, wpCopy.OSFamily)
+				sm.Item(wpCopy.Name).Icon(ico).OnClick(uikit.Action(func() {
 					onPick("profile:"+wpCopy.ID, "shell")
-				}
+				}))
 			}
 		}
 		sm.Separator()
 		for _, ap := range termkit.BuiltinAgentPresets() {
-			apCopy := ap
-			if sm.Item(apCopy.ShortLabel).Chosen() {
-				onPick("win", apCopy.ID)
+			if strings.EqualFold(ap.ID, "shell") {
+				continue
 			}
+			apCopy := ap
+			ico := uikit.MenuIconForAgent(firstNonEmpty(apCopy.BrandIconID, apCopy.ID))
+			sm.Item(apCopy.ShortLabel).Icon(ico).OnClick(uikit.Action(func() {
+				onPick("win", apCopy.ID)
+			}))
 		}
-	})
+	}).Icon(uikit.MenuIconForOS("windows11"))
 	for _, wslp := range wslProfs {
 		wslCopy := wslp
+		osFam := firstNonEmpty(wslCopy.OSFamily, uikit.ResolveOSFamilyFromName(wslCopy.Distro))
 		menu.Submenu("WSL · "+wslCopy.Distro, func(sm *ui.Menu) {
 			target := "wsl:" + wslCopy.Distro
-			if sm.Item(i18n.T("t_codews_dock_tool_shell")).Chosen() {
+			sm.Item(i18n.T("t_codews_dock_tool_shell")).Icon(uikit.MenuIconForTool("shell")).OnClick(uikit.Action(func() {
 				onPick(target, "shell")
-			}
+			}))
 			sm.Separator()
 			for _, ap := range termkit.BuiltinAgentPresets() {
-				apCopy := ap
-				if sm.Item(apCopy.ShortLabel).Chosen() {
-					onPick(target, apCopy.ID)
+				if strings.EqualFold(ap.ID, "shell") {
+					continue
 				}
+				apCopy := ap
+				ico := uikit.MenuIconForAgent(firstNonEmpty(apCopy.BrandIconID, apCopy.ID))
+				sm.Item(apCopy.ShortLabel).Icon(ico).OnClick(uikit.Action(func() {
+					onPick(target, apCopy.ID)
+				}))
 			}
-		})
+		}).Icon(uikit.MenuIconForOS(osFam))
 	}
 }
 
-func (m *Module) renderCardHeaderTabArea(c *ui.Context, p uikit.Palette, keyPrefix string, hostSess *embeddedTermSession) (closeTabID string) {
-	tabs, _, activeSess := m.cardTabSessions(hostSess)
-	if activeSess == nil {
-		return ""
+func (m *Module) isCardGroupRenaming(hostSess *embeddedTermSession) bool {
+	if hostSess == nil || m.codeWS.RenamingTermID == "" {
+		return false
 	}
-	multi := len(tabs) > 1
-
-	if !multi {
-		if isSessionWSL(activeSess) {
-			uikit.RenderTinyTag(c, p, p.CyanSoft, p.Cyan, "WSL")
-		} else {
-			uikit.RenderTinyTag(c, p, p.AccentSoft, p.Accent, "Win")
+	if m.codeWS.RenamingTermID == hostSess.ID {
+		return true
+	}
+	tabs, _, _ := m.cardTabSessions(hostSess)
+	for _, ts := range tabs {
+		if ts != nil && ts.ID == m.codeWS.RenamingTermID {
+			return true
 		}
-		ui.Text(c, activeSess.displayTitle()).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-	} else {
-		ui.ScrollHorizontal(c).Grow(1).MinWidth(0).Children(func() {
-			ui.Row(c).Height(26).Gap(4).AlignItems(ui.Center).Children(func() {
-				for _, ts := range tabs {
-					tsCopy := ts
-					isCur := tsCopy.ID == activeSess.ID
-					hasAlert := m.hasVisibleTerminalAlert(tsCopy)
-					tabBtn := ui.ButtonBase(c.Key(keyPrefix+"-ctab-"+tsCopy.ID)).Height(23).Padding(0, 6, 0, 8).Radius(6).
-						AlignItems(ui.Center).Gap(4).Cursor(ui.CursorPointer).Label(tsCopy.displayTitle()).Shrink(0)
-					if isCur {
-						tabBtn.Background(p.Accent).Border(1, p.Accent).Shadow(0, 1, 4, 0, p.Accent.Alpha(0.24))
-					} else if tabBtn.Hovered() {
-						tabBtn.Background(p.CardHover).Border(1, p.BorderStrong)
-					} else if hasAlert {
-						tabBtn.Background(p.Card).Border(1, p.Warning.Alpha(0.5))
-					} else {
-						tabBtn.Background(p.SurfaceSub).Border(1, p.Border.Alpha(0.65))
-					}
+	}
+	return false
+}
 
-					clsHit := false
-					tabBtn.Children(func() {
-						if hasAlert && !isCur {
-							ui.Icon(c, uikit.IconBell).Size(9.5, 9.5).TextColor(p.Warning).Shrink(0)
-						} else {
-							dotCol := m.workspaceTerminalStatusDot(p, tsCopy)
-							if isCur {
-								dotCol = p.AccentText
-								if !tsCopy.hasRunningPane() {
-									dotCol = p.AccentText.Alpha(0.55)
-								}
-							}
-							ui.Box(c).Size(6, 6).Radius(99).Background(dotCol).Shrink(0)
-						}
-						envLabel := "Win"
-						envCol := p.Accent
-						if isSessionWSL(tsCopy) {
-							envLabel = "WSL"
-							envCol = p.Cyan
-						}
-						if isCur {
-							envCol = p.AccentText.Alpha(0.85)
-						}
-						ui.Text(c, envLabel).FontSize(p.FS(9)).FontWeight(p.FW(700)).TextColor(envCol).SingleLine()
+func (m *Module) renderCardHeaderTabArea(p uikit.Palette, keyPrefix string, hostSess *embeddedTermSession, onClose func(tabID string)) {
+	if hostSess == nil {
+		return
+	}
+	hostID := hostSess.ID
 
-						fg := p.TextSecondary
-						fw := 500
-						if isCur {
-							fg = p.AccentText
-							fw = 700
-						} else if hasAlert {
-							fg = p.Text
-							fw = 600
-						}
-						ui.Text(c, tsCopy.displayTitle()).FontSize(p.FS(11)).FontWeight(p.FW(fw)).TextColor(fg).MaxWidth(170).SingleLine()
-
-						tCls := ui.ButtonBase(c.Key(keyPrefix+"-ctab-cls-"+tsCopy.ID)).Size(15, 15).Radius(4).
-							Center().Cursor(ui.CursorPointer).Label(i18n.T("t_codews_card_close_tab")).Shrink(0)
-						if tCls.Hovered() {
-							if isCur {
-								tCls.Background(p.AccentText.Alpha(0.22))
-							} else {
-								tCls.Background(p.DangerSoft)
-							}
-						}
-						clsIcoCol := p.TextMuted
-						if isCur {
-							clsIcoCol = p.AccentText.Alpha(0.8)
-						}
-						tCls.Children(func() {
-							ui.Icon(c, uikit.IconClose).Size(8.5, 8.5).TextColor(clsIcoCol)
-						})
-						if tCls.Clicked() {
-							clsHit = true
-							closeTabID = tsCopy.ID
-						}
+	ui.DynamicOn(func() bool {
+		m.termRev.Track()
+		_ = m.dockRev.Get()
+		_ = m.canvasRev.Get()
+		curHost := m.workspaceFindSessionByID(hostID)
+		if curHost == nil {
+			return false
+		}
+		tabs, _, _ := m.cardTabSessions(curHost)
+		return len(tabs) > 1
+	}, func(multi bool) {
+		if !multi {
+			type singleCardTabKey struct {
+				sessID   string
+				title    string
+				isWSL    bool
+				renaming bool
+				locale   string
+			}
+			ui.DynamicOn(func() singleCardTabKey {
+				m.termRev.Track()
+				_ = m.dockRev.Get()
+				_ = m.canvasRev.Get()
+				curHost := m.workspaceFindSessionByID(hostID)
+				if curHost == nil {
+					return singleCardTabKey{}
+				}
+				_, _, activeSess := m.cardTabSessions(curHost)
+				if activeSess == nil {
+					activeSess = curHost
+				}
+				return singleCardTabKey{
+					sessID:   activeSess.ID,
+					title:    activeSess.displayTitle(),
+					isWSL:    isSessionWSL(activeSess),
+					renaming: m.renamingWorkspaceTermAt(activeSess.ID, termRenameCard),
+					locale:   i18n.Active(),
+				}
+			}, func(sk singleCardTabKey) {
+				if sk.sessID == "" {
+					return
+				}
+				activeSess := m.workspaceFindSessionByID(sk.sessID)
+				if activeSess == nil {
+					return
+				}
+				if sk.isWSL {
+					uikit.RenderTinyTag(p, p.CyanSoft, p.Cyan, "WSL")
+				} else {
+					uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, "Win")
+				}
+				if sk.renaming {
+					ui.Row().Key(keyPrefix+"-rn-box-"+activeSess.ID).Style(mygostyle.Grow(1), mygostyle.MinWidth(90), mygostyle.Height(22), mygostyle.Padding(0, 6), mygostyle.Radius(5), mygostyle.Background(p.Input), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.AccentBorder), mygostyle.Align(mygostyle.Center)).Children(func() {
+						m.renderInlineRenameTermInput(p, keyPrefix+"-rn-"+activeSess.ID, activeSess, p.FS(11.5))
 					})
-					if tabBtn.Clicked() && !clsHit {
-						m.selectCardTab(hostSess.ID, tsCopy.ID)
-					}
+				} else {
+					ui.Text(sk.title).Style(mygostyle.FontSize(p.FS(12)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.TextColor(p.Text), mygostyle.Grow(1), mygostyle.SingleLine(true))
 				}
 			})
-		})
-
-		prevBtn := ui.ButtonBase(c.Key(keyPrefix+"-cprev-"+hostSess.ID)).Height(22).Padding(0, 6).Radius(5).
-			AlignItems(ui.Center).Gap(2).Cursor(ui.CursorPointer).Label(i18n.T("t_codews_card_tab_prev")).Shrink(0)
-		if prevBtn.Hovered() {
-			prevBtn.Background(p.SurfaceSub).Border(1, p.BorderStrong)
-		} else {
-			prevBtn.Background(p.Canvas).Border(1, p.Border)
-		}
-		prevBtn.Children(func() {
-			ui.Icon(c, uikit.IconChevronLeft).Size(10, 10).TextColor(p.TextSecondary).Shrink(0)
-			ui.Text(c, i18n.T("t_codews_card_tab_prev")).FontSize(p.FS(10)).FontWeight(p.FW(600)).TextColor(p.TextSecondary).SingleLine()
-		})
-		if prevBtn.Clicked() {
-			m.cycleCardTab(hostSess.ID, -1)
+			return
 		}
 
-		nextBtn := ui.ButtonBase(c.Key(keyPrefix+"-cnext-"+hostSess.ID)).Height(22).Padding(0, 6).Radius(5).
-			AlignItems(ui.Center).Gap(2).Cursor(ui.CursorPointer).Label(i18n.T("t_codews_card_tab_next")).Shrink(0)
-		if nextBtn.Hovered() {
-			nextBtn.Background(p.SurfaceSub).Border(1, p.BorderStrong)
-		} else {
-			nextBtn.Background(p.Canvas).Border(1, p.Border)
-		}
-		nextBtn.Children(func() {
-			ui.Text(c, i18n.T("t_codews_card_tab_next")).FontSize(p.FS(10)).FontWeight(p.FW(600)).TextColor(p.TextSecondary).SingleLine()
-			ui.Icon(c, uikit.IconChevronRight).Size(10, 10).TextColor(p.TextSecondary).Shrink(0)
-		})
-		if nextBtn.Clicked() {
-			m.cycleCardTab(hostSess.ID, 1)
-		}
-	}
+		ui.ScrollView().Style(mygostyle.Direction(mygostyle.Horizontal), mygostyle.Overflow(mygostyle.ScrollX), mygostyle.Grow(1), mygostyle.MinWidth(0)).Children(func() {
+			type multiCardTabsKey struct {
+				hash   uint64
+				locale string
+			}
+			ui.DynamicOn(func() multiCardTabsKey {
+				m.termRev.Track()
+				_ = m.dockRev.Get()
+				_ = m.canvasRev.Get()
+				curHost := m.workspaceFindSessionByID(hostID)
+				return multiCardTabsKey{
+					hash:   m.hashCardHeaderTabs(curHost),
+					locale: i18n.Active(),
+				}
+			}, func(_ multiCardTabsKey) {
+				curHost := m.workspaceFindSessionByID(hostID)
+				if curHost == nil {
+					return
+				}
+				tabs, _, activeSess := m.cardTabSessions(curHost)
+				if activeSess == nil {
+					return
+				}
+				ui.Row().Style(mygostyle.Height(26), mygostyle.Gap(4), mygostyle.Align(mygostyle.Center)).Children(func() {
+					for _, ts := range tabs {
+						tsCopy := ts
+						isCur := tsCopy.ID == activeSess.ID
+						if m.renamingWorkspaceTermAt(tsCopy.ID, termRenameCard) {
+							ui.Row().Key(keyPrefix+"-ctab-rn-box-"+tsCopy.ID).Style(mygostyle.Width(150), mygostyle.Height(23), mygostyle.Padding(0, 6), mygostyle.Radius(6), mygostyle.Background(p.Input), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.AccentBorder), mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
+								m.renderInlineRenameTermInput(p, keyPrefix+"-ctab-rn-"+tsCopy.ID, tsCopy, p.FS(11))
+							})
+							continue
+						}
+						hasAlert := m.hasVisibleTerminalAlert(tsCopy)
+						tabStyle := []mygostyle.Attr{
+							mygostyle.Height(23), mygostyle.Padding(0, 6, 0, 8), mygostyle.Radius(6),
+							mygostyle.Align(mygostyle.Center), mygostyle.Gap(4),
+							mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
+						}
+						if isCur {
+							tabStyle = append(tabStyle,
+								mygostyle.Background(p.Accent), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.Accent),
+								mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 1, Blur: 4, Spread: 0, Color: p.Accent.Alpha(0.24)}),
+							)
+						} else if hasAlert {
+							tabStyle = append(tabStyle,
+								mygostyle.Background(p.Card), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.Warning.Alpha(0.5)),
+								mygostyle.Hover(mygostyle.Background(p.CardHover), mygostyle.BorderColor(p.BorderStrong)),
+							)
+						} else {
+							tabStyle = append(tabStyle,
+								mygostyle.Background(p.SurfaceSub), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.Border.Alpha(0.65)),
+								mygostyle.Hover(mygostyle.Background(p.CardHover), mygostyle.BorderColor(p.BorderStrong)),
+							)
+						}
+						tabBtn := ui.ButtonBase().Key(keyPrefix + "-ctab-" + tsCopy.ID).Style(tabStyle...).Label(tsCopy.displayTitle())
 
-	addBtn := ui.ButtonBase(c.Key(keyPrefix+"-cadd-"+hostSess.ID)).Height(22).Padding(0, 7).Radius(5).
-		AlignItems(ui.Center).Gap(3).Cursor(ui.CursorPointer).Label(i18n.T("t_codews_dock_stack_new_term")).Shrink(0)
-	if addBtn.Hovered() {
-		addBtn.Background(p.AccentSoft).Border(1, p.AccentBorder)
-	} else {
-		addBtn.Background(p.Canvas).Border(1, p.Border)
-	}
-	addBtn.Children(func() {
-		ui.Icon(c, uikit.IconPlus).Size(10, 10).TextColor(p.Accent).Shrink(0)
-		ui.Text(c, i18n.T("t_codews_dock_stack_new_term")).FontSize(p.FS(10)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine()
+						tabBtn.Children(func() {
+							if hasAlert && !isCur {
+								ui.Icon(uikit.IconBell).Style(uikit.SizeAttr(9.5, 9.5), mygostyle.TextColor(p.Warning), mygostyle.NoShrink(true))
+							} else {
+								dotCol := m.workspaceTerminalStatusDot(p, tsCopy)
+								if isCur {
+									dotCol = p.AccentText
+									if !tsCopy.hasRunningPane() {
+										dotCol = p.AccentText.Alpha(0.55)
+									}
+								}
+								ui.Box().Style(uikit.SizeAttr(6, 6), mygostyle.Radius(99), mygostyle.Background(dotCol), mygostyle.NoShrink(true))
+							}
+							envLabel := "Win"
+							envCol := p.Accent
+							if isSessionWSL(tsCopy) {
+								envLabel = "WSL"
+								envCol = p.Cyan
+							}
+							if isCur {
+								envCol = p.AccentText.Alpha(0.85)
+							}
+							ui.Text(envLabel).Style(mygostyle.FontSize(p.FS(9)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.TextColor(envCol), mygostyle.SingleLine(true))
+
+							fg := p.TextSecondary
+							fw := 500
+							if isCur {
+								fg = p.AccentText
+								fw = 700
+							} else if hasAlert {
+								fg = p.Text
+								fw = 600
+							}
+							ui.Text(tsCopy.displayTitle()).Style(mygostyle.FontSize(p.FS(11)), mygostyle.FontWeight(mygostyle.Weight(p.FW(fw))), mygostyle.TextColor(fg), mygostyle.MaxWidth(170), mygostyle.SingleLine(true))
+
+							clsHoverBg := p.DangerSoft
+							if isCur {
+								clsHoverBg = p.AccentText.Alpha(0.22)
+							}
+							tCls := ui.ButtonBase().Key(keyPrefix+"-ctab-cls-"+tsCopy.ID).Style(
+								uikit.SizeAttr(15, 15), mygostyle.Radius(4),
+								mygostyle.Hover(mygostyle.Background(clsHoverBg)),
+								mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center),
+								mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
+							).Label(i18n.T("t_codews_card_close_tab"))
+							clsIcoCol := p.TextMuted
+							if isCur {
+								clsIcoCol = p.AccentText.Alpha(0.8)
+							}
+							tCls.Children(func() {
+								ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(8.5, 8.5), mygostyle.TextColor(clsIcoCol))
+							})
+							if onClose != nil {
+								tCls.OnClick(uikit.Action(func() {
+									onClose(tsCopy.ID)
+								}))
+							}
+						})
+						tabBtn.OnClick(uikit.Action(func() {
+							m.selectCardTab(hostID, tsCopy.ID)
+						}))
+					}
+				})
+			})
+		})
 	})
-	if addBtn.Clicked() {
-		m.launchCardSubTab(hostSess, "", "", "", "")
-	}
 
-	pickLbl := i18n.T("t_codews_dock_stack_pick_agent")
-	pickBtn := ui.ButtonBase(c.Key(keyPrefix+"-cpick-"+hostSess.ID)).Height(22).Padding(0, 7).Radius(5).
-		AlignItems(ui.Center).Gap(3).Cursor(ui.CursorPointer).Label(pickLbl).Shrink(0)
-	if pickBtn.Hovered() {
-		pickBtn.Background(p.SurfaceSub).Border(1, p.BorderStrong)
-	} else {
-		pickBtn.Background(p.Canvas).Border(1, p.Border)
-	}
-	pickBtn.Children(func() {
-		ui.Icon(c, uikit.IconBolt).Size(10, 10).TextColor(p.Cyan).Shrink(0)
-		ui.Text(c, pickLbl).FontSize(p.FS(10)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine()
-		ui.Icon(c, uikit.IconChevronDown).Size(8.5, 8.5).TextColor(p.TextMuted).Shrink(0)
-	})
-	pickBtn.Menu(func(menu *ui.Menu) {
-		m.buildTerminalEnvAgentMenu(menu, func(target, agentID string) {
-			m.launchCardSubTab(hostSess, target, agentID, "", "")
-		})
-	})
+	m.renderCardAddSubTabButton(p, keyPrefix, hostSess)
 
-	if !multi {
-		cls := ui.ButtonBase(c.Key(keyPrefix+"-ccls-"+hostSess.ID)).Size(20, 20).Radius(4).Center().
-			Cursor(ui.CursorPointer).Label(i18n.T("t_common_close")).Shrink(0)
-		if cls.Hovered() {
-			cls.Background(p.DangerSoft)
+	ui.Show(func() bool {
+		m.termRev.Track()
+		_ = m.dockRev.Get()
+		_ = m.canvasRev.Get()
+		curHost := m.workspaceFindSessionByID(hostID)
+		if curHost == nil {
+			return false
 		}
+		tabs, _, _ := m.cardTabSessions(curHost)
+		return len(tabs) <= 1
+	}, func() {
+		cls := ui.ButtonBase().Key(keyPrefix+"-ccls-"+hostID).Style(
+			uikit.SizeAttr(18, 18), mygostyle.Radius(4),
+			mygostyle.Hover(mygostyle.Background(p.DangerSoft)),
+			mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center),
+			mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
+		).Label(i18n.T("t_common_close"))
 		cls.Children(func() {
-			ui.Icon(c, uikit.IconClose).Size(10, 10).TextColor(p.TextMuted)
+			ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(9.5, 9.5), mygostyle.TextColor(p.TextMuted))
 		})
-		if cls.Clicked() {
-			closeTabID = activeSess.ID
+		if onClose != nil {
+			cls.OnClick(uikit.Action(func() {
+				curHost := m.workspaceFindSessionByID(hostID)
+				if curHost == nil {
+					return
+				}
+				_, _, activeSess := m.cardTabSessions(curHost)
+				if activeSess == nil {
+					activeSess = curHost
+				}
+				onClose(activeSess.ID)
+			}))
 		}
-	}
-
-	return closeTabID
+	})
 }
 
-func (m *Module) renderGentleAlertTag(c *ui.Context, p uikit.Palette) {
-	ui.Row(c).Height(18).Padding(0, 6).Gap(3).Radius(99).
-		Background(p.WarningSoft.Alpha(0.78)).Border(1, p.Warning.Alpha(0.38)).
-		AlignItems(ui.Center).Shrink(0).Children(func() {
-		ui.Icon(c, uikit.IconBell).Size(9.5, 9.5).TextColor(p.Warning).Shrink(0)
-		ui.Text(c, i18n.T("t_term_alert_badge_short")).FontSize(p.FS(9.5)).FontWeight(p.FW(600)).TextColor(p.Warning).SingleLine()
+// renderCardAddSubTabButton 在叠放卡片/底部卡片/画布卡片标题栏提供清晰紧凑的「+ 标签 | ▾」同层新增子标签组合按钮：
+// 单击主按钮即按当前区域默认预设在本层卡片内新建子标签并自动切过去，点右侧箭头可选任意 Windows/WSL/Agent。
+func (m *Module) renderCardAddSubTabButton(p uikit.Palette, keyPrefix string, hostSess *embeddedTermSession) {
+	if hostSess == nil {
+		return
+	}
+	hostID := hostSess.ID
+	resolveDefPreset := func() codews.TerminalLaunchPreset {
+		defPreset := m.codeWS.Data.Dock.TopDefault
+		if m.codeWS.Data.LayoutMode == codews.LayoutDock {
+			hid := m.findCardHostForSession(hostID)
+			if m.codeWS.DockPlacement[hid] == "bottom" {
+				defPreset = m.codeWS.Data.Dock.BottomDefault
+			}
+		}
+		return defPreset
+	}
+	lbl := i18n.T("t_codews_card_add_tab_short")
+
+	ui.Row().Key(keyPrefix+"-addtab-grp-"+hostID).Style(mygostyle.Height(20), mygostyle.Radius(5), mygostyle.Background(p.SurfaceSub), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.Border), mygostyle.Align(mygostyle.Center), mygostyle.Overflow(mygostyle.Clip), mygostyle.NoShrink(true)).Children(func() {
+		addHovered := ui.NewSignal(false)
+		addBtn := ui.ButtonBase().Key(keyPrefix+"-addtab-"+hostID).Style(
+			mygostyle.Height(18), mygostyle.Padding(0, 5, 0, 5),
+			mygostyle.Hover(mygostyle.Background(p.AccentSoft)),
+			mygostyle.Align(mygostyle.Center), mygostyle.Gap(3),
+			mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
+		).Label(i18n.T("t_codews_dock_card_add_subtab"))
+		addBtn.OnHover(func(in bool) { addHovered.Set(in) })
+		addBtn.Children(func() {
+			fgFn := func() mygostyle.Color {
+				if addHovered.Get() {
+					return p.Accent
+				}
+				return p.TextSecondary
+			}
+
+			ui.Icon(uikit.IconPlus).Style(uikit.SizeAttr(9.5, 9.5), mygostyle.TextColor(fgFn), mygostyle.NoShrink(true))
+
+			ui.Text(lbl).Style(mygostyle.FontSize(p.FS(10)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(fgFn), mygostyle.SingleLine(true))
+		})
+		addBtn.OnClick(uikit.Action(func() {
+			curHost := m.workspaceFindSessionByID(hostID)
+			if curHost == nil {
+				return
+			}
+			defPreset := resolveDefPreset()
+			m.launchCardSubTab(curHost, defPreset.Target, defPreset.AgentID, "", "")
+		}))
+
+		ui.Box().Style(mygostyle.Width(1), mygostyle.Height(11), mygostyle.Background(p.Divider), mygostyle.NoShrink(true))
+
+		dropBtn := ui.ButtonBase().Key(keyPrefix+"-addtab-menu-"+hostID).Style(
+			mygostyle.Height(18), mygostyle.Padding(0, 4),
+			mygostyle.Hover(mygostyle.Background(p.AccentSoft)),
+			mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center),
+			mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
+		).Label(i18n.T("t_codews_dock_launch_menu_aria"))
+		dropBtn.Children(func() {
+
+			ui.Icon(uikit.IconChevronDown).Style(uikit.SizeAttr(8.5, 8.5), mygostyle.TextColor(p.TextMuted))
+		})
+		dropBtn.Menu(func(menu *ui.Menu) {
+			curHost := m.workspaceFindSessionByID(hostID)
+			if curHost == nil {
+				return
+			}
+			defPreset := resolveDefPreset()
+			defLbl := i18n.Tf("t_codews_menu_open_default_fmt", i18n.Args{"preset": m.dockPresetSummary(defPreset)})
+			menu.Item(defLbl).Icon(uikit.MenuIconForSVG(uikit.IconPlus)).OnClick(uikit.Action(func() {
+				m.launchCardSubTab(curHost, defPreset.Target, defPreset.AgentID, "", "")
+			}))
+			menu.Separator()
+			m.buildTerminalEnvAgentMenu(menu, func(target, agentID string) {
+				m.launchCardSubTab(curHost, target, agentID, "", "")
+			})
+		})
+	})
+}
+
+func (m *Module) renderGentleAlertTag(p uikit.Palette) {
+
+	ui.Row().Style(mygostyle.Height(18), mygostyle.Padding(0, 6), mygostyle.Gap(3), mygostyle.Radius(99), mygostyle.Background(p.WarningSoft.Alpha(0.78)), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.Warning.Alpha(0.38)), mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
+
+		ui.Icon(uikit.IconBell).Style(uikit.SizeAttr(9.5, 9.5), mygostyle.TextColor(p.Warning), mygostyle.NoShrink(true))
+
+		ui.Text(i18n.T("t_term_alert_badge_short")).Style(mygostyle.FontSize(p.FS(9.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.Warning), mygostyle.SingleLine(true))
 	})
 }

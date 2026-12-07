@@ -6,6 +6,7 @@ import (
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/storage"
 	"agent_deck/internal/core/uikit"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -20,8 +21,11 @@ var (
 
 // Module manages the built-in loopback local MCP Server lifecycle, memory indexing, and embeddable UI card.
 type Module struct {
-	host  host.HostContext
-	state *mcpServerUIState
+	host       host.HostContext
+	state      *mcpServerUIState
+	statusRev  uikit.Rev
+	indexRev   uikit.Rev
+	snippetRev uikit.Rev
 }
 
 // New constructs a new built-in MCP Server UI module.
@@ -58,17 +62,17 @@ func (m *Module) Init(h host.HostContext) error {
 }
 
 // Render renders the local MCP Server control panel inside a standalone scrollable container.
-func (m *Module) Render(c *ui.Context, p uikit.Palette) {
-	ui.Scroll(c.Key("mcpsrv-page-scroll")).Grow(1).MinHeight(0).FillWidth().Children(func() {
-		ui.Column(c).FillWidth().Padding(16, 20).Gap(12).Children(func() {
-			m.RenderPanel(c, p)
+func (m *Module) Render(p uikit.Palette) {
+	ui.ScrollView().Key("mcpsrv-page-scroll").Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Padding(16, 20), s.Gap(12)).Children(func() {
+			m.RenderPanel(p)
 		})
 	})
 }
 
 // RenderPanel renders the embeddable built-in local MCP Server control card for Settings / MCP views.
-func (m *Module) RenderPanel(c *ui.Context, p uikit.Palette) {
-	m.renderPanelCard(c, p)
+func (m *Module) RenderPanel(p uikit.Palette) {
+	m.renderPanelCard(p)
 }
 
 // OnEnter refreshes the address draft from host config if not yet initialized.

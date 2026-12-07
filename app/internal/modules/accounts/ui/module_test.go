@@ -21,6 +21,7 @@ import (
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/uistore"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -60,10 +61,10 @@ func newStubAccountsHost(demo bool) *stubAccountsHost {
 
 var _ host.HostContext = (*stubAccountsHost)(nil)
 
-func (h *stubAccountsHost) ActiveModule() host.ModuleID   { return h.activeMod }
+func (h *stubAccountsHost) ActiveModule() host.ModuleID      { return h.activeMod }
 func (h *stubAccountsHost) Navigate(id host.ModuleID, _ any) { h.activeMod = id }
-func (h *stubAccountsHost) SetSidebarMode(_ string)       {}
-func (h *stubAccountsHost) Confirm(spec host.ConfirmSpec) { h.confirms = append(h.confirms, spec) }
+func (h *stubAccountsHost) SetSidebarMode(_ string)          {}
+func (h *stubAccountsHost) Confirm(spec host.ConfirmSpec)    { h.confirms = append(h.confirms, spec) }
 func (h *stubAccountsHost) OpenFileLock(_ host.FileLockSpec) {
 }
 func (h *stubAccountsHost) Toast(spec host.ToastSpec) { h.toasts = append(h.toasts, spec) }
@@ -81,32 +82,32 @@ func (h *stubAccountsHost) UpdateConfig(fn func(*appcfg.Config)) {
 		fn(&h.cfg)
 	}
 }
-func (h *stubAccountsHost) SaveConfigAsync()                { h.saveCfgCalled++ }
-func (h *stubAccountsHost) Layout() appcfg.DataLayout       { return appcfg.DataLayout{} }
-func (h *stubAccountsHost) DataDir() string                 { return "" }
-func (h *stubAccountsHost) SnapDir() string                 { return "" }
-func (h *stubAccountsHost) ConfigPath() string              { return "" }
-func (h *stubAccountsHost) Hub() *storage.Hub               { return nil }
-func (h *stubAccountsHost) Writable() bool                  { return true }
-func (h *stubAccountsHost) IsDemo() bool                    { return h.demo }
-func (h *stubAccountsHost) IsDev() bool                     { return false }
-func (h *stubAccountsHost) DisableDesktop() bool            { return true }
-func (h *stubAccountsHost) IsRTL() bool                     { return false }
-func (h *stubAccountsHost) IsCJK() bool                     { return false }
-func (h *stubAccountsHost) EffectiveLocale() string         { return "en" }
-func (h *stubAccountsHost) StartedAt() time.Time            { return time.Now() }
-func (h *stubAccountsHost) Query() string                   { return h.query }
-func (h *stubAccountsHost) SetQuery(q string)               { h.query = q }
-func (h *stubAccountsHost) Window() *mygo.Window            { return nil }
-func (h *stubAccountsHost) Overlays() *host.OverlayStack    { return h.overlays }
-func (h *stubAccountsHost) Events() *uistore.EventBus       { return h.events }
-func (h *stubAccountsHost) Services() *host.ServiceStore    { return h.services }
-func (h *stubAccountsHost) SaveQueues() *host.SaveCoordinator { return h.saveCoord }
-func (h *stubAccountsHost) Terminal() host.TerminalPort     { return nil }
-func (h *stubAccountsHost) Editor() host.EditorPort         { return nil }
-func (h *stubAccountsHost) CopyToClipboard(text string)     { h.copiedTexts = append(h.copiedTexts, text) }
+func (h *stubAccountsHost) SaveConfigAsync()                    { h.saveCfgCalled++ }
+func (h *stubAccountsHost) Layout() appcfg.DataLayout           { return appcfg.DataLayout{} }
+func (h *stubAccountsHost) DataDir() string                     { return "" }
+func (h *stubAccountsHost) SnapDir() string                     { return "" }
+func (h *stubAccountsHost) ConfigPath() string                  { return "" }
+func (h *stubAccountsHost) Hub() *storage.Hub                   { return nil }
+func (h *stubAccountsHost) Writable() bool                      { return true }
+func (h *stubAccountsHost) IsDemo() bool                        { return h.demo }
+func (h *stubAccountsHost) IsDev() bool                         { return false }
+func (h *stubAccountsHost) DisableDesktop() bool                { return true }
+func (h *stubAccountsHost) IsRTL() bool                         { return false }
+func (h *stubAccountsHost) IsCJK() bool                         { return false }
+func (h *stubAccountsHost) EffectiveLocale() string             { return "en" }
+func (h *stubAccountsHost) StartedAt() time.Time                { return time.Now() }
+func (h *stubAccountsHost) Query() string                       { return h.query }
+func (h *stubAccountsHost) SetQuery(q string)                   { h.query = q }
+func (h *stubAccountsHost) Window() *mygo.Window                { return nil }
+func (h *stubAccountsHost) Overlays() *host.OverlayStack        { return h.overlays }
+func (h *stubAccountsHost) Events() *uistore.EventBus           { return h.events }
+func (h *stubAccountsHost) Services() *host.ServiceStore        { return h.services }
+func (h *stubAccountsHost) SaveQueues() *host.SaveCoordinator   { return h.saveCoord }
+func (h *stubAccountsHost) Terminal() host.TerminalPort         { return nil }
+func (h *stubAccountsHost) Editor() host.EditorPort             { return nil }
+func (h *stubAccountsHost) CopyToClipboard(text string)         { h.copiedTexts = append(h.copiedTexts, text) }
 func (h *stubAccountsHost) Environments() []envscan.Environment { return h.envs }
-func (h *stubAccountsHost) RefreshAll()                     { h.refreshCalled++ }
+func (h *stubAccountsHost) RefreshAll()                         { h.refreshCalled++ }
 func (h *stubAccountsHost) RecordChange(rec appcfg.ChangeRecord) {
 	h.changes = append(h.changes, rec)
 }
@@ -368,11 +369,11 @@ func TestHeadlessRenderAccountsAndModals(t *testing.T) {
 
 	for _, dark := range []bool{false, true} {
 		p := uikit.PaletteFor(dark)
-		tt := ui.NewTester(func(c *ui.Context) {
-			ui.Column(c).Fill().Children(func() {
-				m.Render(c, p)
+		tt := ui.NewTester(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				m.Render(p)
 			})
-			h.Overlays().RenderAll(c, p)
+			h.Overlays().RenderAll(p)
 		}, 1200, 760)
 		tt.Frame()
 	}
@@ -382,11 +383,11 @@ func TestHeadlessRenderAccountsAndModals(t *testing.T) {
 	m.OpenAccountSwitchGuardModal(fx.savedAccounts[1])
 	m.OpenVaultCryptoModal(1)
 	p := uikit.PaletteFor(false)
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() {
-			m.Render(c, p)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			m.Render(p)
 		})
-		h.Overlays().RenderAll(c, p)
+		h.Overlays().RenderAll(p)
 	}, 1200, 760)
 	tt.Frame()
 
@@ -394,12 +395,95 @@ func TestHeadlessRenderAccountsAndModals(t *testing.T) {
 	hEmpty := newStubAccountsHost(true)
 	mEmpty := New()
 	_ = mEmpty.Init(hEmpty)
-	ttEmpty := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() {
-			mEmpty.Render(c, p)
+	ttEmpty := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			mEmpty.Render(p)
 		})
 	}, 1200, 760)
 	ttEmpty.Frame()
+}
+
+type stubSnapshotSetterAgents struct {
+	*stubRuntimeAgents
+	setSavedCalled int
+}
+
+func (s *stubSnapshotSetterAgents) SetSavedAccounts(list []registry.SavedOAuthAccount) {
+	s.setSavedCalled++
+	s.savedAccounts = append([]registry.SavedOAuthAccount(nil), list...)
+}
+
+func TestAccountsFrameIndexParityAndSnapshotPushNoDoubleReload(t *testing.T) {
+	h := newStubAccountsHost(false)
+	fx := sampleAccountsFixture(h.envs)
+	portWithSetter := &stubSnapshotSetterAgents{stubRuntimeAgents: fx}
+	host.ProvideService[registry.AgentRuntimePort](h, portWithSetter)
+
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = m.Shutdown(context.Background()) }()
+
+	// 1. Verify single-pass accountsFrameIndex matches reference helpers exactly.
+	idx := m.buildAccountsFrameIndex()
+	if idx.activeOAuthCnt != m.activeOAuthCount() {
+		t.Fatalf("activeOAuthCnt mismatch: got %d want %d", idx.activeOAuthCnt, m.activeOAuthCount())
+	}
+	for _, f := range []string{"all", "windows", "wsl", "wsl:ubuntu-24.04:demo", "ssh"} {
+		if got, want := idx.envCount(f), m.oauthAccountCountInEnv(f); got != want {
+			t.Fatalf("envCount(%q) = %d, want %d", f, got, want)
+		}
+	}
+	for _, ag := range fx.agents {
+		if got, want := idx.isAgentSaved(ag), m.isAgentOAuthSaved(ag); got != want {
+			t.Fatalf("isAgentSaved(%s) = %v, want %v", ag.Key, got, want)
+		}
+	}
+	for _, acc := range fx.savedAccounts {
+		if got, want := idx.isSavedActive(acc), m.isSavedAccountCurrentlyActive(acc); got != want {
+			t.Fatalf("isSavedActive(%s) = %v, want %v", acc.ID, got, want)
+		}
+	}
+
+	// 2. applyFreshSavedAccounts pushes directly via SetSavedAccounts without calling RefreshAccounts() again.
+	evCount := 0
+	unsub := uistore.Subscribe(h.Events(), func(_ host.AgentsRefreshedEvent) {
+		evCount++
+	})
+	defer unsub()
+
+	updated := append([]registry.SavedOAuthAccount(nil), fx.savedAccounts...)
+	updated[0].Note = "Synced Directly"
+	m.applyFreshSavedAccounts(updated, nil)
+	if portWithSetter.setSavedCalled != 1 {
+		t.Fatalf("expected SetSavedAccounts called once, got %d", portWithSetter.setSavedCalled)
+	}
+	if portWithSetter.refreshed != 0 {
+		t.Fatalf("expected RefreshAccounts NOT called when SetSavedAccounts succeeded, got %d", portWithSetter.refreshed)
+	}
+	if evCount != 1 {
+		t.Fatalf("expected AgentsRefreshedEvent published once, got %d", evCount)
+	}
+	if m.hasAccountOverride {
+		t.Fatal("expected local accountOverride cleared after pushing directly to port")
+	}
+	if got := m.savedAccounts(); len(got) != len(updated) || got[0].Note != "Synced Directly" {
+		t.Fatalf("unexpected savedAccounts after push: %+v", got)
+	}
+
+	// 3. Fallback port without SetSavedAccounts still invokes RefreshAccounts().
+	h2 := newStubAccountsHost(false)
+	fx2 := sampleAccountsFixture(h2.envs)
+	host.ProvideService[registry.AgentRuntimePort](h2, fx2)
+	m2 := New()
+	if err := m2.Init(h2); err != nil {
+		t.Fatalf("Init m2 failed: %v", err)
+	}
+	m2.applyFreshSavedAccounts(updated, nil)
+	if fx2.refreshed != 1 || !m2.hasAccountOverride {
+		t.Fatalf("expected fallback RefreshAccounts + override on plain port, refreshed=%d override=%v", fx2.refreshed, m2.hasAccountOverride)
+	}
 }
 
 func TestAccountsUIBoundaryAndNoHardcodedCJK(t *testing.T) {

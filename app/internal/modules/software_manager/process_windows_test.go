@@ -343,6 +343,9 @@ func TestScannerErrorsPreserveUnknownState(t *testing.T) {
 		t.Fatal("failed WinGet command reported success")
 	}
 	installFakeScanner(t, "powershell.exe")
+	origRegProbe := appXRegistryProbeFn
+	appXRegistryProbeFn = func(string) (bool, bool) { return false, false }
+	t.Cleanup(func() { appXRegistryProbeFn = origRegProbe })
 	entry := SoftwareEntry{ID: "appx-fixture", Source: SourceAppX, PackageFullName: "Example.App_1_x64__fixture", InstallLocation: t.TempDir()}
 	if _, err := NewPlatformBackend().IsEntryStillRegistered(context.Background(), entry); err == nil {
 		t.Fatal("failed registration query reported absence")

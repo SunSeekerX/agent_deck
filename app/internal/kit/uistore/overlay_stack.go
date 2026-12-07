@@ -14,29 +14,29 @@ const (
 
 // OverlaySpec 声明一个受统一浮层栈托管的抽屉或模态弹窗。
 // 一处注册即可同时驱动 z-order 渲染、阻塞态判定与 Esc 逆序关闭，避免多处清单遗漏漂移。
-type OverlaySpec[C any, P any] struct {
+type OverlaySpec[P any] struct {
 	ID                   string
 	Kind                 OverlayKind
 	Order                int
 	SkipRenderWhenClosed bool
 	IsOpen               func() bool
 	OnEscape             func() bool
-	Render               func(ctx C, pal P)
+	Render               func(pal P)
 }
 
-type registeredOverlay[C any, P any] struct {
-	spec  OverlaySpec[C, P]
+type registeredOverlay[P any] struct {
+	spec  OverlaySpec[P]
 	regNo uint64
 }
 
 // OverlayStack 统一维护浮层注册表、渲染顺序、模态阻塞状态与 Esc 关闭链。
-type OverlayStack[C any, P any] struct {
+type OverlayStack[P any] struct {
 	nextReg uint64
-	layers  []registeredOverlay[C, P]
+	layers  []registeredOverlay[P]
 }
 
 // Register 注册或按 ID 替换一个浮层，并按 (Kind, Order, 注册顺序) 稳定排序。
-func (s *OverlayStack[C, P]) Register(spec OverlaySpec[C, P]) {
+func (s *OverlayStack[P]) Register(spec OverlaySpec[P]) {
 	if s == nil || spec.ID == "" {
 		return
 	}
@@ -48,7 +48,7 @@ func (s *OverlayStack[C, P]) Register(spec OverlaySpec[C, P]) {
 		}
 	}
 	s.nextReg++
-	s.layers = append(s.layers, registeredOverlay[C, P]{
+	s.layers = append(s.layers, registeredOverlay[P]{
 		spec:  spec,
 		regNo: s.nextReg,
 	})
@@ -56,14 +56,14 @@ func (s *OverlayStack[C, P]) Register(spec OverlaySpec[C, P]) {
 }
 
 // Unregister 按 ID 注销浮层。
-func (s *OverlayStack[C, P]) Unregister(id string) bool {
+func (s *OverlayStack[P]) Unregister(id string) bool {
 	if s == nil || id == "" {
 		return false
 	}
 	for i := range s.layers {
 		if s.layers[i].spec.ID == id {
 			copy(s.layers[i:], s.layers[i+1:])
-			var zero registeredOverlay[C, P]
+			var zero registeredOverlay[P]
 			s.layers[len(s.layers)-1] = zero
 			s.layers = s.layers[:len(s.layers)-1]
 			return true
@@ -73,7 +73,7 @@ func (s *OverlayStack[C, P]) Unregister(id string) bool {
 }
 
 // HasBlockingModal 判断当前是否存在任一打开的阻塞模态层（OverlayModal 及以上）。
-func (s *OverlayStack[C, P]) HasBlockingModal() bool {
+func (s *OverlayStack[P]) HasBlockingModal() bool {
 	if s == nil {
 		return false
 	}
@@ -90,7 +90,7 @@ func (s *OverlayStack[C, P]) HasBlockingModal() bool {
 }
 
 // HasOpenDrawer 判断当前是否存在打开的抽屉层。
-func (s *OverlayStack[C, P]) HasOpenDrawer() bool {
+func (s *OverlayStack[P]) HasOpenDrawer() bool {
 	if s == nil {
 		return false
 	}
@@ -104,7 +104,7 @@ func (s *OverlayStack[C, P]) HasOpenDrawer() bool {
 }
 
 // TopOpenID 返回当前最顶层打开的浮层 ID（不含 OverlayPassive），无则返回空串。
-func (s *OverlayStack[C, P]) TopOpenID() string {
+func (s *OverlayStack[P]) TopOpenID() string {
 	if s == nil {
 		return ""
 	}
@@ -122,7 +122,7 @@ func (s *OverlayStack[C, P]) TopOpenID() string {
 
 // HandleEscape 按 z-order 逆序将 Escape 事件交给最顶层打开的浮层处理。
 // 若最顶层为阻塞模态框但未提供 OnEscape（或拒绝关闭），也会拦截事件避免穿透到底层。
-func (s *OverlayStack[C, P]) HandleEscape() bool {
+func (s *OverlayStack[P]) HandleEscape() bool {
 	if s == nil {
 		return false
 	}
@@ -143,7 +143,7 @@ func (s *OverlayStack[C, P]) HandleEscape() bool {
 
 // RenderAll 按 z-order 从底到顶依次渲染全部浮层。
 // 默认即使关闭态也调用 Render 以保留 MyGo Transition 离场动画；若指定 SkipRenderWhenClosed 则跳过。
-func (s *OverlayStack[C, P]) RenderAll(ctx C, pal P) {
+func (s *OverlayStack[P]) RenderAll(pal P) {
 	if s == nil {
 		return
 	}
@@ -155,19 +155,29 @@ func (s *OverlayStack[C, P]) RenderAll(ctx C, pal P) {
 		if sp.SkipRenderWhenClosed && (sp.IsOpen == nil || !sp.IsOpen()) {
 			continue
 		}
-		sp.Render(ctx, pal)
+		sp.Render(pal)
+	}
+}
+
+// Each 按 z-order 从底到顶遍历已注册浮层规范。
+func (s *OverlayStack[P]) Each(fn func(OverlaySpec[P])) {
+	if s == nil || fn == nil {
+		return
+	}
+	for i := range s.layers {
+		fn(s.layers[i].spec)
 	}
 }
 
 // Len 返回已注册浮层数量。
-func (s *OverlayStack[C, P]) Len() int {
+func (s *OverlayStack[P]) Len() int {
 	if s == nil {
 		return 0
 	}
 	return len(s.layers)
 }
 
-func (s *OverlayStack[C, P]) sortLayers() {
+func (s *OverlayStack[P]) sortLayers() {
 	sort.SliceStable(s.layers, func(i, j int) bool {
 		a, b := s.layers[i], s.layers[j]
 		if a.spec.Kind != b.spec.Kind {

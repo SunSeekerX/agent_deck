@@ -34,8 +34,10 @@ type sysOpsUIState struct {
 	StartupLoaded       bool
 	StartupLoading      bool
 	StartupBusyID       string
+	StartupBatchBusy    bool
 	StartupScopeFilter  string // all | user | machine
 	StartupItems        []wintweak.StartupItem
+	SelectedStartups    uistore.SelectionSet
 	StartupErr          string
 	StartupLastSnapPath string
 	StartupDemoUndoID   string
@@ -123,6 +125,7 @@ func (m *Module) RefreshDefenderExclusionsAsync(notify bool) {
 				}
 			}
 			st.DefenderLoaded = true
+			m.bumpDefender()
 		}
 		if notify {
 			m.toast(i18n.T("t_sysops_def_title"), i18n.T("t_nav_demo_badge"), "info")
@@ -131,6 +134,7 @@ func (m *Module) RefreshDefenderExclusionsAsync(notify bool) {
 	}
 
 	st.DefenderLoading = true
+	m.bumpDefender()
 	folders := m.collectWorkspaceFoldersForDefender()
 	uistore.RunLatest(
 		&st.DefenderRunner,
@@ -154,6 +158,7 @@ func (m *Module) RefreshDefenderExclusionsAsync(notify bool) {
 					st.DefenderChecked[r.Path] = true
 				}
 			}
+			m.bumpDefender()
 			if notify {
 				m.toast(i18n.T("t_sysops_def_title"), i18n.T("t_sysops_def_btn_refresh"), "info")
 			}
@@ -187,6 +192,7 @@ func (m *Module) PickDefenderCustomDir() {
 		}
 		m.updateUI(func() {
 			st.DefenderCustomDraft = picked
+			m.defenderRev.Bump()
 		})
 	}()
 }
@@ -203,6 +209,7 @@ func (m *Module) AddCustomDefenderCandidate() {
 		if strings.EqualFold(r.Path, p) {
 			st.DefenderChecked[r.Path] = true
 			st.DefenderCustomDraft = ""
+			m.defenderRev.Bump()
 			return
 		}
 	}
@@ -221,6 +228,7 @@ func (m *Module) AddCustomDefenderCandidate() {
 	st.DefenderRecs = wintweak.MarkRecommendedExclusionStatus(st.DefenderRecs, st.DefenderState.Exclusions)
 	st.DefenderChecked[p] = true
 	st.DefenderCustomDraft = ""
+	m.defenderRev.Bump()
 }
 
 func (m *Module) selectedDefenderAddPaths() []string {
@@ -306,6 +314,7 @@ func (m *Module) applyDefenderExclusionsAsync(addPaths, removePaths []string) {
 		st.DefenderState.Exclusions = next
 		st.DefenderRecs = wintweak.MarkRecommendedExclusionStatus(st.DefenderRecs, next)
 		st.DefenderLastSnapPath = "demo://defender/prev"
+		m.bumpDefender()
 		if len(addPaths) > 0 {
 			m.toast(i18n.T("t_sysops_def_title"), i18n.Tf("t_sysops_def_toast_applied", i18n.Args{"count": len(addPaths)}), "success")
 		} else if len(removePaths) > 0 {
@@ -315,6 +324,7 @@ func (m *Module) applyDefenderExclusionsAsync(addPaths, removePaths []string) {
 	}
 
 	st.DefenderBusy = true
+	m.bumpDefender()
 	snapDir := m.snapDir()
 	dataDir := m.dataDir()
 	adds := append([]string(nil), addPaths...)
@@ -348,6 +358,7 @@ func (m *Module) applyDefenderExclusionsAsync(addPaths, removePaths []string) {
 				m.host.RefreshChangeLogs()
 			}
 			if err != nil {
+				m.bumpDefender()
 				m.toast(i18n.T("t_sysops_def_toast_failed"), i18n.FormatError(err), "error")
 				return
 			}
@@ -357,6 +368,7 @@ func (m *Module) applyDefenderExclusionsAsync(addPaths, removePaths []string) {
 			for _, add := range adds {
 				delete(st.DefenderChecked, add)
 			}
+			m.bumpDefender()
 			if len(adds) > 0 {
 				m.toast(i18n.T("t_sysops_def_title"), i18n.Tf("t_sysops_def_toast_applied", i18n.Args{"count": len(adds)}), "success")
 			} else if len(rems) > 0 {
@@ -392,10 +404,12 @@ func (m *Module) rollbackDefenderExclusionsAsync() {
 			st.DefenderRecs = wintweak.MarkRecommendedExclusionStatus(st.DefenderRecs, st.DefenderState.Exclusions)
 		}
 		st.DefenderLastSnapPath = ""
+		m.bumpDefender()
 		m.toast(i18n.T("t_sysops_def_title"), i18n.T("t_sysops_def_toast_rollback"), "success")
 		return
 	}
 	st.DefenderBusy = true
+	m.bumpDefender()
 	snapPath := st.DefenderLastSnapPath
 	snapDir := m.snapDir()
 	go func() {
@@ -405,10 +419,12 @@ func (m *Module) rollbackDefenderExclusionsAsync() {
 		m.updateUI(func() {
 			st.DefenderBusy = false
 			if err != nil {
+				m.bumpDefender()
 				m.toast(i18n.T("t_sysops_def_toast_failed"), i18n.FormatError(err), "error")
 				return
 			}
 			st.DefenderLastSnapPath = ""
+			m.bumpDefender()
 			m.toast(i18n.T("t_sysops_def_title"), i18n.T("t_sysops_def_toast_rollback"), "success")
 			m.RefreshDefenderExclusionsAsync(false)
 		})
@@ -478,6 +494,7 @@ func (m *Module) RefreshStartupItemsAsync(notify bool) {
 				},
 			}
 			st.StartupLoaded = true
+			m.bumpStartup()
 		}
 		if notify {
 			m.toast(i18n.T("t_sysops_start_title"), i18n.T("t_nav_demo_badge"), "info")
@@ -487,6 +504,7 @@ func (m *Module) RefreshStartupItemsAsync(notify bool) {
 
 	st.StartupLoading = true
 	st.StartupErr = ""
+	m.bumpStartup()
 	uistore.RunLatest(
 		&st.StartupRunner,
 		context.Background(),
@@ -502,6 +520,7 @@ func (m *Module) RefreshStartupItemsAsync(notify bool) {
 			if res.err != nil {
 				st.StartupErr = res.err.Error()
 			}
+			m.bumpStartup()
 			if notify && res.err == nil {
 				m.toast(i18n.T("t_sysops_start_title"), i18n.T("t_sysops_start_btn_refresh"), "info")
 			}
@@ -560,6 +579,7 @@ func (m *Module) toggleStartupItemAsync(item wintweak.StartupItem, targetEnabled
 				break
 			}
 		}
+		m.bumpStartup()
 		m.toast(
 			i18n.T("t_sysops_start_title"),
 			i18n.Tf("t_sysops_start_toast_toggled", i18n.Args{"name": item.Name, "state": stateLbl}),
@@ -569,6 +589,7 @@ func (m *Module) toggleStartupItemAsync(item wintweak.StartupItem, targetEnabled
 	}
 
 	st.StartupBusyID = item.ID
+	m.bumpStartup()
 	snapDir := m.snapDir()
 	dataDir := m.dataDir()
 	go func() {
@@ -600,12 +621,14 @@ func (m *Module) toggleStartupItemAsync(item wintweak.StartupItem, targetEnabled
 				m.host.RefreshChangeLogs()
 			}
 			if err != nil {
+				m.bumpStartup()
 				m.toast(i18n.T("t_sysops_start_toast_failed"), i18n.FormatError(err), "error")
 				return
 			}
 			if meta.SnapPath != "" {
 				st.StartupLastSnapPath = meta.SnapPath
 			}
+			m.bumpStartup()
 			m.toast(
 				i18n.T("t_sysops_start_title"),
 				i18n.Tf("t_sysops_start_toast_toggled", i18n.Args{"name": item.Name, "state": stateLbl}),
@@ -630,10 +653,12 @@ func (m *Module) UndoLastStartupToggleAsync() {
 			}
 		}
 		st.StartupLastSnapPath = ""
+		m.bumpStartup()
 		m.toast(i18n.T("t_sysops_start_title"), i18n.T("t_sysops_start_toast_undone"), "success")
 		return
 	}
 	st.StartupBusyID = "__undo__"
+	m.bumpStartup()
 	snapPath := st.StartupLastSnapPath
 	snapDir := m.snapDir()
 	go func() {
@@ -643,10 +668,12 @@ func (m *Module) UndoLastStartupToggleAsync() {
 		m.updateUI(func() {
 			st.StartupBusyID = ""
 			if err != nil {
+				m.bumpStartup()
 				m.toast(i18n.T("t_sysops_start_toast_failed"), i18n.FormatError(err), "error")
 				return
 			}
 			st.StartupLastSnapPath = ""
+			m.bumpStartup()
 			m.toast(i18n.T("t_sysops_start_title"), i18n.T("t_sysops_start_toast_undone"), "success")
 			m.RefreshStartupItemsAsync(false)
 		})

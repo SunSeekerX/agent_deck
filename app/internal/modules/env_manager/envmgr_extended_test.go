@@ -15,6 +15,7 @@ import (
 )
 
 func TestWindowsEnvHelpersAndPathOperations(t *testing.T) {
+	t.Parallel()
 	envMap := map[string]string{
 		"USERPROFILE": `C:\Users\ssx`,
 		"JAVA_HOME":   `C:\Program Files\Java\jdk-17`,
@@ -99,6 +100,7 @@ func TestWindowsEnvHelpersAndPathOperations(t *testing.T) {
 }
 
 func TestEnvSnapshotSaveAndList(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	p1, err := SaveEnvSnapshot(tmp, EnvSnapshotPayload{
 		Timestamp: time.Date(2026, 12, 4, 1, 0, 0, 0, time.UTC),
@@ -129,6 +131,7 @@ func TestEnvSnapshotSaveAndList(t *testing.T) {
 }
 
 func TestPipIniReadWriteIsolated(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	env := envscan.Environment{
 		HomeDir:    tmp,
@@ -216,6 +219,7 @@ func TestExtractZipSafeAndDownloadLocalServer(t *testing.T) {
 }
 
 func TestNativeManagerOutputParsers(t *testing.T) {
+	t.Parallel()
 	nvmLsRaw := `
   * 26.13.1 (Currently using 64-bit executable)
     24.22.1
@@ -253,6 +257,7 @@ pypy-3.11.13-windows-x86_64-none                     <download available>
 }
 
 func TestProjectVersionPinsInspectAndSafeWrite(t *testing.T) {
+	t.Parallel()
 	projDir := t.TempDir()
 	snapDir := filepath.Join(t.TempDir(), "snaps")
 
@@ -331,6 +336,7 @@ func TestProjectVersionPinsInspectAndSafeWrite(t *testing.T) {
 }
 
 func TestCacheMeasureAndSafeCargoClean(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	cargoReg := filepath.Join(tmp, ".cargo", "registry")
 	cacheDir := filepath.Join(cargoReg, "cache")
@@ -347,7 +353,7 @@ func TestCacheMeasureAndSafeCargoClean(t *testing.T) {
 	if sz != 2048 || cnt != 1 || trunc {
 		t.Fatalf("unexpected measureDirSizeBounded: sz=%d cnt=%d trunc=%v", sz, cnt, trunc)
 	}
-	if err := safeCleanCargoRegistrySubdirs(cargoReg); err != nil {
+	if err := safeCleanCargoRegistrySubdirs(context.Background(), cargoReg); err != nil {
 		t.Fatalf("safeCleanCargoRegistrySubdirs failed: %v", err)
 	}
 	if dirExistsCross(cacheDir) || dirExistsCross(srcDir) {
@@ -357,12 +363,13 @@ func TestCacheMeasureAndSafeCargoClean(t *testing.T) {
 		t.Fatalf("expected cargo/bin untouched: %v", err)
 	}
 	// 非法路径应被安全拒绝
-	if err := safeCleanCargoRegistrySubdirs(tmp); err == nil {
+	if err := safeCleanCargoRegistrySubdirs(context.Background(), tmp); err == nil {
 		t.Fatalf("expected non-cargo path rejected")
 	}
 }
 
 func TestParseWSLMultiVersionOutput(t *testing.T) {
+	t.Parallel()
 	wslEnv := envscan.Environment{ID: "wsl:ubuntu-24.04:root", Kind: envscan.KindWSL, Distro: "Ubuntu-24.04"}
 	raw := strings.Join([]string{
 		"META|ARCH|x86_64",
@@ -468,6 +475,7 @@ func TestReadOnlyRealMachineExtendedEnvScan(t *testing.T) {
 }
 
 func TestGlobalPackagesParsersAndBatchCommands(t *testing.T) {
+	t.Parallel()
 	npmJSON := `{"dependencies":{"@openai/codex":{"version":"0.172.0"},"pnpm":{"version":"12.23.0"}}}`
 	pkgs := ParseNpmGlobalListJSON(npmJSON, "npm")
 	if len(pkgs) != 2 || pkgs[0].Name != "@openai/codex" || pkgs[1].Name != "pnpm" {
@@ -518,6 +526,7 @@ func TestGlobalPackagesParsersAndBatchCommands(t *testing.T) {
 }
 
 func TestDevStoreCatalogBundlesAndUpgradeParsers(t *testing.T) {
+	t.Parallel()
 	items := DevStoreCatalog()
 	if len(items) < 60 {
 		t.Fatalf("expected >= 60 curated dev store items, got %d", len(items))
@@ -581,6 +590,7 @@ Microsoft Visual Studio Code Microsoft.VisualStudioCode 1.97.0 1.98.2 winget
 }
 
 func TestGlobalPackageOutdatedResilientParsingAndSemver(t *testing.T) {
+	t.Parallel()
 	// 1. 合并 stdout+stderr 中夹杂前后 npm warn / npm notice 时仍能准确解析 JSON
 	noisyOutdated := `npm warn config invalid {key} ignored
 {
@@ -628,4 +638,20 @@ npm notice New version of npm available!
 	}
 
 	// Native registry/auth behavior is covered by isolated CLI fixtures.
+}
+
+func TestCancelledEcoCacheLeavesFilesUntouched(t *testing.T) {
+	t.Parallel()
+	root := filepath.Join(t.TempDir(), ".cargo", "registry")
+	target := filepath.Join(root, "src", "keep.rs")
+	_ = os.MkdirAll(filepath.Dir(target), 0700)
+	_ = os.WriteFile(target, []byte("keep"), 0600)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := safeCleanCargoRegistrySubdirs(ctx, root); err != context.Canceled {
+		t.Fatalf("cancelled cache operation returned %v", err)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatal("cancelled operation modified cache")
+	}
 }

@@ -12,6 +12,9 @@ type unsupportedBackend struct{}
 
 func HandleInternal([]string) (bool, int) { return false, 0 }
 
+// ResolveAppXLogo 非 Windows 平台占位实现。
+func ResolveAppXLogo(_, _ string) string { return "" }
+
 // NewPlatformBackend 在非 Windows 平台返回安全空实现后端。
 func NewPlatformBackend() Backend {
 	return &unsupportedBackend{}

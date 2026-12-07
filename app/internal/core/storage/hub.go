@@ -60,13 +60,15 @@ type HubStats struct {
 	IndexedDocs    int64
 	SnapshotsBytes int64
 	BackupsBytes   int64
+	LogsBytes      int64
+	OtherBytes     int64
 	BackupCount    int
 	Cache          CacheStats
 }
 
 // TotalDiskBytes 返回各存储层总磁盘占用
 func (s HubStats) TotalDiskBytes() int64 {
-	return s.CoreBytes + s.KVBytes + s.AnalyticsBytes + s.SearchBytes + s.SnapshotsBytes + s.BackupsBytes
+	return s.CoreBytes + s.KVBytes + s.AnalyticsBytes + s.SearchBytes + s.SnapshotsBytes + s.BackupsBytes + s.LogsBytes + s.OtherBytes
 }
 
 // Hub 是 AgentDeck 统一五层高性能本地数据中枢：
@@ -85,8 +87,20 @@ type Hub struct {
 	maxBackups          int
 	upgradedFromVersion string
 	preUpgradeBackupID  string
-	readOnly            bool
-	backupMu            sync.Mutex
+	readOnly             bool
+	backupMu             sync.Mutex
+	searchRebuildMu      sync.RWMutex
+	beforeBackfillHookFn func()
+}
+
+// AcquireSearchWriteLock 供后台会话正文增量索引获取读锁，与 RebuildSearchIndex 互斥，
+// 防止瘦身重建与后台正文写回交错导致正文被擦除或完成标记不一致。
+func (h *Hub) AcquireSearchWriteLock() func() {
+	if h == nil {
+		return func() {}
+	}
+	h.searchRebuildMu.RLock()
+	return h.searchRebuildMu.RUnlock
 }
 
 // OpenHub 初始化全新 v1 规范数据目录树，若检测到版本升级则自动执行升级前全量备份，随后启动全部五层引擎
@@ -99,10 +113,6 @@ func OpenHub(layout appcfg.DataLayout, opts HubOptions) (*Hub, error) {
 	if maxBackups <= 0 {
 		maxBackups = 10
 	}
-	cacheMB := opts.HotCacheMB
-	if cacheMB < 16 {
-		cacheMB = 64
-	}
 
 	if opts.SharedReadOnly {
 		var meta MetaManifest
@@ -111,7 +121,12 @@ func OpenHub(layout appcfg.DataLayout, opts HubOptions) (*Hub, error) {
 				meta = existing
 			}
 		}
-		cache, err := NewHotCache(1024, cacheMB)
+		roCacheMB := opts.HotCacheMB
+		if roCacheMB < 16 {
+			// 共享只读伴随进程（如 mcp-serve）默认跳过 64MB 堆外 FastCache，仅保留轻量 Otter v2 对象缓存
+			roCacheMB = 0
+		}
+		cache, err := NewHotCache(1024, roCacheMB)
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize hot cache layer: %w", err)
 		}
@@ -207,66 +222,97 @@ func OpenHub(layout appcfg.DataLayout, opts HubOptions) (*Hub, error) {
 		meta.CreatedAt = time.Now().UTC()
 	}
 
+	openStarted := time.Now()
+	cacheMB := opts.HotCacheMB
+	if cacheMB < 16 {
+		cacheMB = 64
+	}
 	cache, err := NewHotCache(4096, cacheMB)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize hot cache layer: %w", err)
 	}
 
 	corePath := layout.CoreDBPath
-	if opts.InMemory {
-		corePath = ":memory:"
-	}
-	coreDB, err := OpenCoreDB(corePath)
-	if err != nil {
-		applog.L("storage.hub").Error("open core db failed", "path", corePath, "error", err)
-		cache.Close()
-		return nil, err
-	}
-
-	var kvStore *KVStore
-	if !opts.InMemory {
-		kvStore, err = OpenKV(layout.KVDir)
-		if err != nil {
-			applog.L("storage.hub").Error("open pebble kv failed", "dir", layout.KVDir, "error", err)
-			_ = coreDB.Close()
-			cache.Close()
-			return nil, err
-		}
-	}
-
 	analyticsPath := layout.AnalyticsDBPath
 	archiveDir := layout.ArchiveDir
-	if opts.InMemory {
-		analyticsPath = ":memory:"
-		archiveDir = ""
-	}
-	analyticsDB, err := OpenAnalyticsDB(analyticsPath, archiveDir)
-	if err != nil {
-		applog.L("storage.hub").Error("open analytics db failed", "path", analyticsPath, "error", err)
-		if kvStore != nil {
-			_ = kvStore.Close()
-		}
-		_ = coreDB.Close()
-		cache.Close()
-		return nil, err
-	}
-
 	ftsPath := layout.FallbackFTSPath
 	zvecDir := layout.ZvecDir
 	if opts.InMemory {
+		corePath = ":memory:"
+		analyticsPath = ":memory:"
+		archiveDir = ""
 		ftsPath = ":memory:"
 		zvecDir = ""
 	}
-	searchEng, err := OpenSearchEngine(zvecDir, ftsPath, opts.EnableZvec && !opts.InMemory)
-	if err != nil {
-		applog.L("storage.hub").Error("open search engine failed", "fts_path", ftsPath, "error", err)
-		_ = analyticsDB.Close()
+
+	// 四大存储引擎目录彼此完全隔离，启动期并发打开以将串行耗时压缩为最慢单个引擎耗时
+	var (
+		coreDB      *CoreDB
+		coreErr     error
+		kvStore     *KVStore
+		kvErr       error
+		analyticsDB *AnalyticsDB
+		anaErr      error
+		searchEng   *SearchEngine
+		searchErr   error
+		openWG      sync.WaitGroup
+	)
+	openWG.Add(3)
+	go func() {
+		defer openWG.Done()
+		coreDB, coreErr = OpenCoreDB(corePath)
+	}()
+	go func() {
+		defer openWG.Done()
+		analyticsDB, anaErr = OpenAnalyticsDB(analyticsPath, archiveDir)
+	}()
+	go func() {
+		defer openWG.Done()
+		searchEng, searchErr = OpenSearchEngine(zvecDir, ftsPath, opts.EnableZvec && !opts.InMemory)
+	}()
+	if !opts.InMemory {
+		openWG.Add(1)
+		go func() {
+			defer openWG.Done()
+			kvStore, kvErr = OpenKV(layout.KVDir)
+		}()
+	}
+	openWG.Wait()
+
+	closeOpened := func() {
+		if searchEng != nil {
+			_ = searchEng.Close()
+		}
+		if analyticsDB != nil {
+			_ = analyticsDB.Close()
+		}
 		if kvStore != nil {
 			_ = kvStore.Close()
 		}
-		_ = coreDB.Close()
+		if coreDB != nil {
+			_ = coreDB.Close()
+		}
 		cache.Close()
-		return nil, err
+	}
+	if coreErr != nil {
+		applog.L("storage.hub").Error("open core db failed", "path", corePath, "error", coreErr)
+		closeOpened()
+		return nil, coreErr
+	}
+	if kvErr != nil {
+		applog.L("storage.hub").Error("open pebble kv failed", "dir", layout.KVDir, "error", kvErr)
+		closeOpened()
+		return nil, kvErr
+	}
+	if anaErr != nil {
+		applog.L("storage.hub").Error("open analytics db failed", "path", analyticsPath, "error", anaErr)
+		closeOpened()
+		return nil, anaErr
+	}
+	if searchErr != nil {
+		applog.L("storage.hub").Error("open search engine failed", "fts_path", ftsPath, "error", searchErr)
+		closeOpened()
+		return nil, searchErr
 	}
 
 	meta.LayoutVersion = appcfg.LayoutVersion
@@ -289,6 +335,7 @@ func OpenHub(layout appcfg.DataLayout, opts HubOptions) (*Hub, error) {
 			"analytics", meta.AnalyticsEngine,
 			"search", meta.SearchEngine,
 			"zvec_active", searchEng.ZvecActive(),
+			"elapsed_ms", time.Since(openStarted).Milliseconds(),
 		)
 	}
 
@@ -373,6 +420,72 @@ func (h *Hub) CompactAll() error {
 	return firstErr
 }
 
+// RebuildSearchIndex 重建紧凑版搜索索引（释放历史 trigram 膨胀体积、自动保留 ssh_log 等非会话文档），
+// 重置会话正文索引标记，并以 PreserveBody 模式从 CoreDB 回填全部会话元数据与只读镜像表以保持即时检索与跨进程 MCP 可用。
+func (h *Hub) RebuildSearchIndex() (beforeBytes, afterBytes int64, err error) {
+	if h == nil || h.readOnly || h.Search == nil {
+		return 0, 0, fmt.Errorf("search engine unavailable")
+	}
+	h.searchRebuildMu.Lock()
+	defer h.searchRebuildMu.Unlock()
+
+	beforeBytes, _, err = h.Search.RebuildCompact()
+	if err != nil {
+		return beforeBytes, h.Search.DiskBytes(), err
+	}
+	if h.Core != nil && h.Core.DB() != nil {
+		db := h.Core.DB()
+		_, _ = db.Exec(`UPDATE sessions_meta SET body_indexed_mtime = 0, body_index_kind = '' WHERE body_indexed_mtime <> 0 OR body_index_kind <> ''`)
+		rows, qerr := db.Query(`
+			SELECT
+				session_key, agent_id, agent_name, env_id, env_label, session_id,
+				title, summary, project_dir, model, created_at, last_active_at,
+				message_count, total_input_tokens, total_output_tokens,
+				source_path, source_size, source_mtime, resume_command, format
+			FROM sessions_meta
+			ORDER BY last_active_at DESC`)
+		if qerr == nil {
+			var docs []SearchDoc
+			var mirrors []SessionMirrorRow
+			for rows.Next() {
+				var r SessionMirrorRow
+				if rows.Scan(
+					&r.Key, &r.AgentID, &r.AgentName, &r.EnvID, &r.EnvLabel, &r.SessionID,
+					&r.Title, &r.Summary, &r.ProjectDir, &r.Model, &r.CreatedAt, &r.LastActiveAt,
+					&r.MessageCount, &r.TotalInputTokens, &r.TotalOutputTokens,
+					&r.SourcePath, &r.SourceSize, &r.SourceMtime, &r.ResumeCommand, &r.Format,
+				) != nil {
+					continue
+				}
+				mirrors = append(mirrors, r)
+				docs = append(docs, SearchDoc{
+					Key:          r.Key,
+					DocType:      "session",
+					AgentID:      r.AgentID,
+					EnvID:        r.EnvID,
+					Title:        r.Title,
+					Summary:      r.Summary,
+					ProjectDir:   r.ProjectDir,
+					PreserveBody: true,
+				})
+			}
+			_ = rows.Close()
+			if h.beforeBackfillHookFn != nil {
+				h.beforeBackfillHookFn()
+			}
+			if len(mirrors) > 0 {
+				_ = h.Search.PublishSessionsMirror(mirrors, nil, true)
+			}
+			if len(docs) > 0 {
+				_ = h.Search.UpsertDocsBatch(docs)
+			}
+		}
+	}
+	_ = h.Search.Optimize()
+	afterBytes = h.Search.DiskBytes()
+	return beforeBytes, afterBytes, nil
+}
+
 // Stats 采集五层数据引擎实时运行状态与磁盘占用
 func (h *Hub) Stats() HubStats {
 	if h == nil {
@@ -383,6 +496,12 @@ func (h *Hub) Stats() HubStats {
 	if h.KV == nil && h.readOnly {
 		kvEngine = "disabled (read-only)"
 	}
+	otherBytes := dirSizeBytes(h.Layout.ConfigDir) +
+		dirSizeBytes(h.Layout.RulesDir) +
+		dirSizeBytes(h.Layout.WorkspacesDir) +
+		dirSizeBytes(h.Layout.CacheDir) +
+		dirSizeBytes(h.Layout.TempDir) +
+		dirSizeBytes(h.Layout.RuntimesDir)
 	st := HubStats{
 		DataRoot:       h.Layout.Root,
 		Mode:           h.Layout.Mode,
@@ -390,6 +509,8 @@ func (h *Hub) Stats() HubStats {
 		KVEngine:       kvEngine,
 		SnapshotsBytes: dirSizeBytes(h.Layout.SnapshotsDir),
 		BackupsBytes:   dirSizeBytes(h.Layout.BackupsDir),
+		LogsBytes:      dirSizeBytes(h.Layout.LogsDir),
+		OtherBytes:     otherBytes,
 		BackupCount:    len(backups),
 	}
 	if h.Cache != nil {

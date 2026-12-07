@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"agent_deck/internal/core/config"
+	"agent_deck/internal/drivers/protocols/ir"
 )
 
 const (
@@ -107,13 +109,22 @@ func (ids *toolCallIDs) restore(id string) (string, error) {
 
 // rewriteToolCallDocument 只遍历协议定义的容器，避免更改工具参数或工具结果正文中的同名字段。
 func rewriteToolCallDocument(doc map[string]any, protocol appcfg.Protocol, rewrite func(string) (string, error)) error {
+	_, err := rewriteToolCallDocumentTracked(doc, protocol, rewrite)
+	return err
+}
+
+func rewriteToolCallDocumentTracked(doc map[string]any, protocol appcfg.Protocol, rewrite func(string) (string, error)) (bool, error) {
+	mutated := false
 	field := func(m map[string]any, key string) error {
 		if id, ok := m[key].(string); ok && id != "" {
 			next, err := rewrite(id)
 			if err != nil {
 				return err
 			}
-			m[key] = next
+			if next != id {
+				m[key] = next
+				mutated = true
+			}
 		}
 		return nil
 	}
@@ -124,8 +135,14 @@ func rewriteToolCallDocument(doc map[string]any, protocol appcfg.Protocol, rewri
 				return err
 			}
 			if strings.HasPrefix(asString(block["id"]), toolCallIDPrefix) {
-				delete(block, "thought_signature")
-				delete(block, "thoughtSignature")
+				if _, exists := block["thought_signature"]; exists {
+					delete(block, "thought_signature")
+					mutated = true
+				}
+				if _, exists := block["thoughtSignature"]; exists {
+					delete(block, "thoughtSignature")
+					mutated = true
+				}
 			}
 		case "tool_result":
 			return field(block, "tool_use_id")
@@ -163,68 +180,255 @@ func rewriteToolCallDocument(doc map[string]any, protocol appcfg.Protocol, rewri
 	switch protocol {
 	case appcfg.ProtocolAnthropicMessages:
 		if err := anthropicMessage(doc); err != nil {
-			return err
+			return mutated, err
 		}
 		for _, raw := range asSlice(doc["messages"]) {
 			if err := anthropicMessage(asMap(raw)); err != nil {
-				return err
+				return mutated, err
 			}
 		}
 		if err := anthropicMessage(asMap(doc["message"])); err != nil {
-			return err
+			return mutated, err
 		}
-		return anthropicBlock(asMap(doc["content_block"]))
+		if err := anthropicBlock(asMap(doc["content_block"])); err != nil {
+			return mutated, err
+		}
 	case appcfg.ProtocolOpenAIResponses, appcfg.ProtocolGrokResponses:
 		for _, key := range []string{"input", "output"} {
 			for _, raw := range asSlice(doc[key]) {
 				if err := responseItem(asMap(raw)); err != nil {
-					return err
+					return mutated, err
 				}
 			}
 		}
 		if err := responseItem(asMap(doc["item"])); err != nil {
-			return err
+			return mutated, err
 		}
 		if response := asMap(doc["response"]); response != nil {
 			for _, raw := range asSlice(response["output"]) {
 				if err := responseItem(asMap(raw)); err != nil {
-					return err
+					return mutated, err
 				}
 			}
 		}
 	case appcfg.ProtocolOpenAIChat:
 		for _, raw := range asSlice(doc["messages"]) {
 			if err := chatMessage(asMap(raw)); err != nil {
-				return err
+				return mutated, err
 			}
 		}
 		for _, raw := range asSlice(doc["choices"]) {
 			choice := asMap(raw)
 			for _, key := range []string{"message", "delta"} {
 				if err := chatMessage(asMap(choice[key])); err != nil {
-					return err
+					return mutated, err
 				}
 			}
 		}
 	}
-	return nil
+	return mutated, nil
+}
+
+var (
+	tcMarkerToolUse          = []byte("tool_use")
+	tcMarkerToolResult       = []byte("tool_result")
+	tcMarkerFunctionCall     = []byte("function_call")
+	tcMarkerCustomToolCall   = []byte("custom_tool_call")
+	tcMarkerToolCalls        = []byte("tool_calls")
+	tcMarkerToolCallID       = []byte("tool_call_id")
+	tcMarkerGeminiThoughtSig = []byte(geminiThoughtSigIDMarker)
+	tcMarkerShortPrefix      = []byte(toolCallIDPrefix)
+	tcMarkerThoughtSigSnake  = []byte("thought_signature")
+	tcMarkerThoughtSigCamel  = []byte("thoughtSignature")
+
+	tcKeyID         = []byte(`"id"`)
+	tcKeyToolUseID  = []byte(`"tool_use_id"`)
+	tcKeyCallID     = []byte(`"call_id"`)
+	tcKeyToolCallID = []byte(`"tool_call_id"`)
+)
+
+func protocolSupportsToolCallRewrite(protocol appcfg.Protocol) bool {
+	switch protocol {
+	case appcfg.ProtocolAnthropicMessages,
+		appcfg.ProtocolOpenAIResponses,
+		appcfg.ProtocolGrokResponses,
+		appcfg.ProtocolOpenAIChat:
+		return true
+	default:
+		return false
+	}
+}
+
+func bodyMayContainProtocolToolCalls(body []byte, protocol appcfg.Protocol) bool {
+	if !protocolSupportsToolCallRewrite(protocol) {
+		return false
+	}
+	if ir.ContainsJSONEscapedIdent(body) {
+		return true
+	}
+	switch protocol {
+	case appcfg.ProtocolAnthropicMessages:
+		return bytes.Contains(body, tcMarkerToolUse) || bytes.Contains(body, tcMarkerToolResult)
+	case appcfg.ProtocolOpenAIResponses, appcfg.ProtocolGrokResponses:
+		return bytes.Contains(body, tcMarkerFunctionCall) || bytes.Contains(body, tcMarkerCustomToolCall)
+	case appcfg.ProtocolOpenAIChat:
+		return bytes.Contains(body, tcMarkerToolCalls) || bytes.Contains(body, tcMarkerToolCallID)
+	default:
+		return false
+	}
+}
+
+func isValidToolCallIDByte(c byte) bool {
+	return c == '_' || c == '-' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+// allFieldValuesAreValidToolCallIDs scans occurrences of JSON object key token `keyTok` (e.g. `"call_id"`)
+// and verifies every string value assigned to it is already a valid unescaped tool-call ID (<= 64 bytes, [A-Za-z0-9_-]).
+// Returns false on any invalid, escaped, overlong, or ambiguous value so the caller safely falls back to full JSON decode.
+func allFieldValuesAreValidToolCallIDs(body []byte, keyTok []byte) bool {
+	off := 0
+	for off < len(body) {
+		rel := bytes.Index(body[off:], keyTok)
+		if rel < 0 {
+			return true
+		}
+		pos := off + rel
+		afterKey := pos + len(keyTok)
+		off = afterKey
+		// A JSON object key's opening quote is never escaped by a preceding backslash.
+		if pos > 0 && body[pos-1] == '\\' {
+			continue
+		}
+		j := afterKey
+		for j < len(body) && (body[j] == ' ' || body[j] == '\t' || body[j] == '\r' || body[j] == '\n') {
+			j++
+		}
+		if j >= len(body) || body[j] != ':' {
+			continue
+		}
+		j++
+		for j < len(body) && (body[j] == ' ' || body[j] == '\t' || body[j] == '\r' || body[j] == '\n') {
+			j++
+		}
+		if j >= len(body) {
+			return false
+		}
+		if body[j] != '"' {
+			// Non-string JSON literals (null/bool/number/object/array) are never rewritten by field().
+			switch body[j] {
+			case 'n', 't', 'f', '-', '{', '[':
+				continue
+			default:
+				if body[j] >= '0' && body[j] <= '9' {
+					continue
+				}
+				return false
+			}
+		}
+		// Inspect the JSON string value byte-by-byte up to maxToolCallIDLength.
+		valStart := j + 1
+		end := valStart
+		for end < len(body) {
+			c := body[end]
+			if c == '"' {
+				break
+			}
+			if end-valStart >= maxToolCallIDLength || !isValidToolCallIDByte(c) {
+				return false
+			}
+			end++
+		}
+		if end >= len(body) {
+			return false
+		}
+		off = end + 1
+	}
+	return true
+}
+
+func canSkipShortenRewrite(body []byte, protocol appcfg.Protocol) bool {
+	if !protocolSupportsToolCallRewrite(protocol) {
+		return true
+	}
+	if ir.ContainsJSONEscapedIdent(body) {
+		return false
+	}
+	if !bodyMayContainProtocolToolCalls(body, protocol) {
+		return true
+	}
+	// Any legacy Gemini thought-sig marker requires full decode + shortening.
+	if bytes.Contains(body, tcMarkerGeminiThoughtSig) {
+		return false
+	}
+	// Anthropic tool_use blocks carrying adk_tc_ IDs must strip thought_signature / thoughtSignature.
+	if protocol == appcfg.ProtocolAnthropicMessages &&
+		bytes.Contains(body, tcMarkerShortPrefix) &&
+		(bytes.Contains(body, tcMarkerThoughtSigSnake) || bytes.Contains(body, tcMarkerThoughtSigCamel)) {
+		return false
+	}
+	switch protocol {
+	case appcfg.ProtocolAnthropicMessages:
+		return allFieldValuesAreValidToolCallIDs(body, tcKeyID) &&
+			allFieldValuesAreValidToolCallIDs(body, tcKeyToolUseID)
+	case appcfg.ProtocolOpenAIResponses, appcfg.ProtocolGrokResponses:
+		return allFieldValuesAreValidToolCallIDs(body, tcKeyCallID)
+	case appcfg.ProtocolOpenAIChat:
+		return allFieldValuesAreValidToolCallIDs(body, tcKeyID) &&
+			allFieldValuesAreValidToolCallIDs(body, tcKeyToolCallID)
+	default:
+		return true
+	}
+}
+
+func canSkipRestoreRewrite(body []byte, protocol appcfg.Protocol) bool {
+	if !protocolSupportsToolCallRewrite(protocol) {
+		return true
+	}
+	if ir.ContainsJSONEscapedIdent(body) {
+		return false
+	}
+	if !bytes.Contains(body, tcMarkerShortPrefix) {
+		return true
+	}
+	return !bodyMayContainProtocolToolCalls(body, protocol)
 }
 
 func rewriteToolCallBody(body []byte, protocol appcfg.Protocol, rewrite func(string) (string, error)) ([]byte, error) {
+	if len(body) == 0 || !protocolSupportsToolCallRewrite(protocol) || !bodyMayContainProtocolToolCalls(body, protocol) {
+		return body, nil
+	}
 	doc, err := decodeJSONMap(body)
 	if err != nil {
 		return nil, err
 	}
-	if err := rewriteToolCallDocument(doc, protocol, rewrite); err != nil {
+	mutated, err := rewriteToolCallDocumentTracked(doc, protocol, rewrite)
+	if err != nil {
 		return nil, err
 	}
+	if !mutated {
+		return body, nil
+	}
 	return json.Marshal(doc)
+}
+
+func rewriteToolCallBodyShorten(body []byte, protocol appcfg.Protocol, shorten func(string) (string, error)) ([]byte, error) {
+	if len(body) == 0 || canSkipShortenRewrite(body, protocol) {
+		return body, nil
+	}
+	return rewriteToolCallBody(body, protocol, shorten)
+}
+
+func rewriteToolCallBodyRestore(body []byte, protocol appcfg.Protocol, restore func(string) (string, error)) ([]byte, error) {
+	if len(body) == 0 || canSkipRestoreRewrite(body, protocol) {
+		return body, nil
+	}
+	return rewriteToolCallBody(body, protocol, restore)
 }
 
 func (ids *toolCallIDs) prepareOutboundBody(sourceProto, targetProto appcfg.Protocol, body []byte, reqModel, targetModel string, isStream, isCountTokens bool) ([]byte, bool, error) {
 	var err error
 	if targetProto == appcfg.ProtocolGemini && sourceProto != appcfg.ProtocolGemini {
-		body, err = rewriteToolCallBody(body, sourceProto, ids.restore)
+		body, err = rewriteToolCallBodyRestore(body, sourceProto, ids.restore)
 		if err != nil {
 			return nil, false, err
 		}
@@ -233,7 +437,7 @@ func (ids *toolCallIDs) prepareOutboundBody(sourceProto, targetProto appcfg.Prot
 	if err != nil || targetProto == appcfg.ProtocolGemini {
 		return out, sameProto, err
 	}
-	out, err = rewriteToolCallBody(out, targetProto, ids.shorten)
+	out, err = rewriteToolCallBodyShorten(out, targetProto, ids.shorten)
 	return out, sameProto, err
 }
 

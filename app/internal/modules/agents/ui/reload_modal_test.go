@@ -12,6 +12,7 @@ import (
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/filelock"
 	"agent_deck/internal/kit/i18n"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -227,11 +228,11 @@ func TestClientReloadModalAndBannerRenderSmokeAcrossLocales(t *testing.T) {
 
 		for _, dark := range []bool{false, true} {
 			p := uikit.PaletteFor(dark)
-			tt := ui.NewTester(func(c *ui.Context) {
-				ui.Column(c).Fill().Children(func() {
-					m.renderPendingReloadBanner(c, p)
+			tt := ui.NewTester(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+					m.renderPendingReloadBanner(p)
 				})
-				h.Overlays().RenderAll(c, p)
+				h.Overlays().RenderAll(p)
 			}, 1280, 800)
 			tt.Frame()
 		}
@@ -254,10 +255,10 @@ func TestClientReloadUnknownAndConfirmedViewsAcrossAllLocales(t *testing.T) {
 		m.PromptClientReload(registry.ClientReloadPlan{AgentID: request.AgentID, Env: request.Env, ChangedAt: request.ChangedAt, SourceRequests: []registry.ClientReloadRequest{request}, ProbeErrors: []registry.ClientReloadProbeError{issue}})
 		for _, dark := range []bool{false, true} {
 			palette := uikit.PaletteFor(dark)
-			ui.NewTester(func(c *ui.Context) { h.Overlays().RenderAll(c, palette) }, 1080, 680).Frame()
+			ui.NewTester(func() { h.Overlays().RenderAll(palette) }, 1080, 680).Frame()
 		}
 		m.acknowledgeReloadProbe(issue)
-		ui.NewTester(func(c *ui.Context) { h.Overlays().RenderAll(c, uikit.PaletteFor(false)) }, 1080, 680).Frame()
+		ui.NewTester(func() { h.Overlays().RenderAll(uikit.PaletteFor(false)) }, 1080, 680).Frame()
 		if !m.allRequiredClientsResolvedInModal() || m.pendingReloadPlan != nil {
 			t.Fatalf("[%s] explicit confirmation not reflected in UI state", locale)
 		}

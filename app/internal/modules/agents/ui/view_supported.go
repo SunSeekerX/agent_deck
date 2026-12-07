@@ -10,35 +10,49 @@ import (
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func (m *Module) renderSupportedAgentsModule(c *ui.Context, p uikit.Palette) {
-	catalog := registry.Catalog()
+type supportedViewKey struct {
+	listRev    uint64
+	filter     string
+	query      string
+	agentCount int
+	probeTotal int
+	probePend  int
+	probeDone  int
+	cols       int
+}
 
-	installedByID := make(map[string][]registry.DiscoveredAgent, len(m.agents))
+func (m *Module) computeSupportedViewData() (
+	catalog []registry.AgentSpec,
+	installedByID map[string][]registry.DiscoveredAgent,
+	probeMap map[string]host.NetProbeInfo,
+	probeTotal, probePending int,
+	targetPlat string,
+	coreCount, extCount, openSourceCount, detectedSpecCount int,
+	siteChecked, siteReachable, siteFailed int,
+	filtered []registry.AgentSpec,
+) {
+	catalog = registry.Catalog()
+	installedByID = make(map[string][]registry.DiscoveredAgent, len(m.agents))
 	for _, ag := range m.agents {
 		if ag.Installed {
 			installedByID[ag.Spec.ID] = append(installedByID[ag.Spec.ID], ag)
 		}
 	}
-
-	var probeMap map[string]host.NetProbeInfo
-	var probeTotal, probePending int
 	if np, ok := m.networkProbe(); ok && np != nil {
 		probeMap = np.AgentProbeResults()
 		probeTotal, probePending, _ = np.Summary()
 	}
-
-	targetPlat := m.preferredInstallPlatform()
+	targetPlat = m.preferredInstallPlatform()
 
 	q := strings.ToLower(strings.TrimSpace(m.query()))
 	if m.host != nil && m.host.ActiveModule() != host.ModuleSupported {
 		q = ""
 	}
 
-	coreCount, extCount, openSourceCount, detectedSpecCount := 0, 0, 0, 0
-	siteChecked, siteReachable, siteFailed := 0, 0, 0
 	for _, spec := range catalog {
 		if spec.Tier == registry.TierCore {
 			coreCount++
@@ -61,7 +75,7 @@ func (m *Module) renderSupportedAgentsModule(c *ui.Context, p uikit.Palette) {
 		}
 	}
 
-	filtered := make([]registry.AgentSpec, 0, len(catalog))
+	filtered = make([]registry.AgentSpec, 0, len(catalog))
 	for _, spec := range catalog {
 		switch m.supportedFilter {
 		case "core":
@@ -128,107 +142,164 @@ func (m *Module) renderSupportedAgentsModule(c *ui.Context, p uikit.Palette) {
 		}
 		filtered = append(filtered, spec)
 	}
+	return
+}
 
-	ui.Column(c).Grow(1).MinHeight(0).Padding(12, 16).Gap(12).Children(func() {
-		ui.Row(c).Selectable().FillWidth().Padding(11, 14).Gap(12).Radius(11).AlignItems(ui.Center).Wrap().
-			Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-			ui.Column(c).Grow(1).MinWidth(240).Gap(3).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(7).Wrap().Children(func() {
-					ui.Text(c, i18n.T("t_supported_header_title")).FontSize(p.FS(14.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-					uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.Tf("t_supported_badge_builtin", i18n.Args{"count": len(catalog)}))
-					uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.Tf("t_supported_badge_detected", i18n.Args{"count": detectedSpecCount}))
-					uikit.RenderBadge(c, p, p.CyanSoft, p.Cyan, i18n.Tf("t_supported_badge_opensource", i18n.Args{"count": openSourceCount}))
-					if siteChecked > 0 {
-						if siteFailed == 0 {
-							uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.Tf("t_supported_badge_sites_ok", i18n.Args{"ok": siteReachable, "total": siteChecked}))
-						} else {
-							uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.Tf("t_supported_badge_sites_warn", i18n.Args{"ok": siteReachable, "total": siteChecked, "fail": siteFailed}))
-						}
-					} else if probePending > 0 && probeTotal > 0 {
-						done := max(0, probeTotal-probePending)
-						uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.Tf("t_supported_badge_sites_probing", i18n.Args{"done": done, "total": probeTotal}))
-					}
+func (m *Module) renderSupportedAgentsModule(p uikit.Palette) {
+	winSize := ui.Current().Size()
+	probeSigKey := func() (int, int, int) {
+		if np, ok := m.networkProbe(); ok && np != nil {
+			total, pend, fail := np.Summary()
+			return total, pend, fail
+		}
+		return 0, 0, 0
+	}
+
+	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Padding(12, 16), s.Gap(12)).Children(func() {
+		ui.DynamicOn(func() supportedViewKey {
+			m.listRev.Track()
+			uikit.TrackQuery()
+			pt, pp, pf := probeSigKey()
+			return supportedViewKey{
+				listRev:    m.listRev.Peek(),
+				filter:     m.supportedFilter,
+				query:      m.query(),
+				agentCount: len(m.agents),
+				probeTotal: pt,
+				probePend:  pp,
+				probeDone:  pf,
+			}
+		}, func(_ supportedViewKey) {
+			catalog, _, _, probeTotal, probePending, _, coreCount, extCount, openSourceCount, detectedSpecCount, siteChecked, siteReachable, siteFailed, filtered := m.computeSupportedViewData()
+
+			ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.NoShrink(true)).Children(func() {
+				ui.Row().Selectable().Style(s.Width(s.Fill), s.Padding(11, 14), s.Gap(12), s.Radius(11), s.Align(s.Center), s.Wrap(true), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+					ui.Column().Style(s.Grow(1), s.MinWidth(240), s.Gap(3)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(7), s.Wrap(true)).Children(func() {
+							ui.Text(i18n.T("t_supported_header_title")).Style(s.FontSize(p.FS(14.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+							uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_supported_badge_builtin", i18n.Args{"count": len(catalog)}))
+							uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_supported_badge_detected", i18n.Args{"count": detectedSpecCount}))
+							uikit.RenderBadge(p, p.CyanSoft, p.Cyan, i18n.Tf("t_supported_badge_opensource", i18n.Args{"count": openSourceCount}))
+							if siteChecked > 0 {
+								if siteFailed == 0 {
+									uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_supported_badge_sites_ok", i18n.Args{"ok": siteReachable, "total": siteChecked}))
+								} else {
+									uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.Tf("t_supported_badge_sites_warn", i18n.Args{"ok": siteReachable, "total": siteChecked, "fail": siteFailed}))
+								}
+							} else if probePending > 0 && probeTotal > 0 {
+								done := max(0, probeTotal-probePending)
+								uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_supported_badge_sites_probing", i18n.Args{"done": done, "total": probeTotal}))
+							}
+						})
+						ui.Text(i18n.T("t_supported_header_subtitle")).
+							Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary), s.SingleLine(true))
+					})
+					ui.Row().Style(s.Gap(6), s.NoShrink(true), s.Align(s.Center), s.Wrap(true)).Children(func() {
+						uikit.RenderPillButton(p, "sup-goto-env", uikit.IconEnv, i18n.T("t_supported_btn_env_check"), false, func() {
+							if m.host != nil {
+								m.host.Navigate(host.ModuleEnv, nil)
+							}
+							uikit.MarkScopedUpdate()
+						})
+						uikit.RenderPillButton(p, "sup-goto-net", uikit.IconNetwork, i18n.T("t_supported_btn_net_diag"), false, func() {
+							if m.host != nil {
+								m.host.Navigate(host.ModuleNetwork, 0)
+							}
+							uikit.MarkScopedUpdate()
+						})
+						uikit.RenderPillButton(p, "sup-back-agents", uikit.IconAgents, i18n.T("t_supported_btn_detected_configs"), false, func() {
+							if m.host != nil {
+								m.host.Navigate(host.ModuleAgents, nil)
+							}
+							uikit.MarkScopedUpdate()
+						})
+					})
 				})
-				ui.Text(c, i18n.T("t_supported_header_subtitle")).
-					FontSize(p.FS(11.5)).TextColor(p.TextSecondary).SingleLine()
-			})
-			ui.Row(c).Gap(6).Shrink(0).AlignItems(ui.Center).Wrap().Children(func() {
-				if uikit.RenderPillButton(c, p, "sup-goto-env", uikit.IconEnv, i18n.T("t_supported_btn_env_check"), false) {
-					if m.host != nil {
-						m.host.Navigate(host.ModuleEnv, nil)
+
+				ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+					filters := []struct {
+						id    string
+						label string
+					}{
+						{"all", i18n.Tf("t_supported_filter_all", i18n.Args{"count": len(catalog)})},
+						{"core", i18n.Tf("t_supported_filter_core", i18n.Args{"count": coreCount})},
+						{"extended", i18n.Tf("t_supported_filter_extended", i18n.Args{"count": extCount})},
+						{"installed", i18n.Tf("t_supported_filter_installed", i18n.Args{"count": detectedSpecCount})},
+						{"opensource", i18n.Tf("t_supported_filter_opensource", i18n.Args{"count": openSourceCount})},
+						{"cli", i18n.T("t_supported_filter_cli")},
+						{"ide", i18n.T("t_supported_filter_ide")},
+						{"desktop", i18n.T("t_supported_filter_desktop")},
+						{"extension", i18n.T("t_supported_filter_extension")},
 					}
-				}
-				if uikit.RenderPillButton(c, p, "sup-goto-net", uikit.IconNetwork, i18n.T("t_supported_btn_net_diag"), false) {
-					if m.host != nil {
-						m.host.Navigate(host.ModuleNetwork, 0)
+					if siteFailed > 0 {
+						filters = append(filters, struct {
+							id    string
+							label string
+						}{"net_fail", i18n.Tf("t_supported_filter_net_fail", i18n.Args{"count": siteFailed})})
 					}
-				}
-				if uikit.RenderPillButton(c, p, "sup-back-agents", uikit.IconAgents, i18n.T("t_supported_btn_detected_configs"), false) {
-					if m.host != nil {
-						m.host.Navigate(host.ModuleAgents, nil)
+					for _, f := range filters {
+						fCopy := f
+						uikit.RenderToggleChip(p, "supf-"+fCopy.id, fCopy.label, m.supportedFilter == fCopy.id, func() {
+							m.supportedFilter = fCopy.id
+							m.bumpList()
+						})
 					}
-				}
+					ui.Spacer()
+					ui.Text(i18n.Tf("t_supported_count_filtered", i18n.Args{"count": len(filtered)})).Style(s.FontSize(p.FS(11.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
+				})
 			})
 		})
 
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-			filters := []struct {
-				id    string
-				label string
-			}{
-				{"all", i18n.Tf("t_supported_filter_all", i18n.Args{"count": len(catalog)})},
-				{"core", i18n.Tf("t_supported_filter_core", i18n.Args{"count": coreCount})},
-				{"extended", i18n.Tf("t_supported_filter_extended", i18n.Args{"count": extCount})},
-				{"installed", i18n.Tf("t_supported_filter_installed", i18n.Args{"count": detectedSpecCount})},
-				{"opensource", i18n.Tf("t_supported_filter_opensource", i18n.Args{"count": openSourceCount})},
-				{"cli", i18n.T("t_supported_filter_cli")},
-				{"ide", i18n.T("t_supported_filter_ide")},
-				{"desktop", i18n.T("t_supported_filter_desktop")},
-				{"extension", i18n.T("t_supported_filter_extension")},
-			}
-			if siteFailed > 0 {
-				filters = append(filters, struct {
-					id    string
-					label string
-				}{"net_fail", i18n.Tf("t_supported_filter_net_fail", i18n.Args{"count": siteFailed})})
-			}
-			for _, f := range filters {
-				if uikit.RenderToggleChip(c, p, "supf-"+f.id, f.label, m.supportedFilter == f.id) {
-					m.supportedFilter = f.id
-				}
-			}
-			ui.Spacer(c)
-			ui.Text(c, i18n.Tf("t_supported_count_filtered", i18n.Args{"count": len(filtered)})).FontSize(p.FS(11.5)).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-		})
-
-		if len(filtered) == 0 {
-			ui.Column(c).Grow(1).Center().Gap(8).Children(func() {
-				ui.Icon(c, uikit.IconLayers).Size(28, 28).TextColor(p.TextMuted)
-				ui.Text(c, i18n.T("t_supported_empty_title")).FontSize(p.FS(13.5)).FontWeight(p.FW(600)).TextColor(p.Text)
-				if uikit.RenderPillButton(c, p, "sup-reset", uikit.IconRefresh, i18n.Tf("t_supported_btn_show_all", i18n.Args{"count": len(catalog)}), false) {
+		ui.Show(func() bool {
+			m.listRev.Track()
+			uikit.TrackQuery()
+			_, _, _, _, _, _, _, _, _, _, _, _, _, filtered := m.computeSupportedViewData()
+			return len(filtered) == 0
+		}, func() {
+			ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
+				ui.Icon(uikit.IconLayers).Style(uikit.SizeAttr(28, 28), s.TextColor(p.TextMuted))
+				ui.Text(i18n.T("t_supported_empty_title")).Style(s.FontSize(p.FS(13.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+				uikit.RenderPillButton(p, "sup-reset", uikit.IconRefresh, i18n.Tf("t_supported_btn_show_all", i18n.Args{"count": registry.CatalogCount()}), false, func() {
 					m.supportedFilter = "all"
 					m.setQuery("")
-				}
+					m.bumpList()
+				})
 			})
-			return
-		}
-
-		ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-			cols := masonryColumnCount(m.mainContentWidth(c), 400, 10, 3)
-			buckets := distributeMasonry(len(filtered), cols, func(i int) int {
-				return estimateSupportedCardHeight(filtered[i], targetPlat)
-			})
-			ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(10).Padding(0, 2, 14, 0).Children(func() {
-				for colIdx := 0; colIdx < cols; colIdx++ {
-					idxs := buckets[colIdx]
-					ui.Column(c.Key(fmt.Sprintf("sup-mcol-%d", colIdx))).Grow(1).MinWidth(0).Gap(10).Children(func() {
-						for _, i := range idxs {
-							spec := filtered[i]
-							probeRes, hasProbe := probeMap[spec.ID]
-							m.renderSupportedAgentCard(c, p, spec, installedByID[spec.ID], targetPlat, probeRes, hasProbe)
+		}, func() {
+			// ScrollView 放在 DynamicOn 外部只挂载一次，滚距永不回顶
+			ui.ScrollView().Key("supported-main-scroll").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+				ui.DynamicOn(func() supportedViewKey {
+					m.listRev.Track()
+					uikit.TrackQuery()
+					pt, pp, pf := probeSigKey()
+					return supportedViewKey{
+						listRev:    m.listRev.Peek(),
+						filter:     m.supportedFilter,
+						query:      m.query(),
+						agentCount: len(m.agents),
+						probeTotal: pt,
+						probePend:  pp,
+						probeDone:  pf,
+						cols:       masonryColumnCount(m.mainContentWidthFor(winSize.Get().Width), 400, 10, 3),
+					}
+				}, func(vk supportedViewKey) {
+					_, installedByID, probeMap, _, _, targetPlat, _, _, _, _, _, _, _, filtered := m.computeSupportedViewData()
+					buckets := distributeMasonry(len(filtered), vk.cols, func(i int) int {
+						return estimateSupportedCardHeight(filtered[i], targetPlat)
+					})
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(10), s.Padding(0, 2, 14, 0)).Children(func() {
+						for colIdx := 0; colIdx < vk.cols; colIdx++ {
+							idxs := buckets[colIdx]
+							ui.Column().Key(fmt.Sprintf("sup-mcol-%d", colIdx)).Style(s.Grow(1), s.MinWidth(0), s.Gap(10)).Children(func() {
+								for _, i := range idxs {
+									spec := filtered[i]
+									probeRes, hasProbe := probeMap[spec.ID]
+									m.renderSupportedAgentCard(p, spec, installedByID[spec.ID], targetPlat, probeRes, hasProbe)
+								}
+							})
 						}
 					})
-				}
+				})
 			})
 		})
 	})
@@ -255,154 +326,164 @@ func estimateSupportedCardHeight(spec registry.AgentSpec, targetPlat string) int
 	return h
 }
 
-func (m *Module) renderSupportedAgentCard(c *ui.Context, p uikit.Palette, spec registry.AgentSpec, detected []registry.DiscoveredAgent, targetPlat string, probeRes host.NetProbeInfo, hasProbe bool) {
-	card := ui.Column(c.Key("supcard-"+spec.ID)).Selectable().FillWidth().MinWidth(0).Padding(12, 14).Gap(8).Radius(11).
-		Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard)
-	if card.Hovered() {
-		card.Background(p.CardHover).Border(1, p.BorderStrong)
-	}
+func (m *Module) renderSupportedAgentCard(p uikit.Palette, spec registry.AgentSpec, detected []registry.DiscoveredAgent, targetPlat string, probeRes host.NetProbeInfo, hasProbe bool) {
+	card := ui.Column().Key("supcard-"+spec.ID).Selectable().Style(
+		s.Width(s.Fill), s.MinWidth(0), s.Padding(12, 14), s.Gap(8), s.Radius(11),
+		s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border),
+		s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard}),
+		s.Hover(s.Background(p.CardHover), s.BorderColor(p.BorderStrong)),
+	)
 
 	card.Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(9).Children(func() {
-			uikit.RenderAgentIcon(c, p, spec.ID, 34)
-			ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-					ui.Text(c, spec.Name).FontSize(p.FS(13.5)).FontWeight(p.FW(700)).TextColor(p.Text).SingleLine()
+		ui.Row().Style(s.Align(s.Center), s.Gap(9)).Children(func() {
+			uikit.RenderAgentIcon(p, spec.ID, 34)
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+
+					ui.Text(spec.Name).Style(s.FontSize(p.FS(13.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
 				})
-				ui.Text(c, spec.Vendor+" · "+spec.Category).FontSize(p.FS(11)).TextColor(p.TextMuted).SingleLine()
+
+				ui.Text(spec.Vendor+" · "+spec.Category).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted), s.SingleLine(true))
 			})
 			if hasProbe {
-				m.renderAgentNetBadge(c, p, spec.ID, probeRes)
+				m.renderAgentNetBadge(p, spec.ID, probeRes)
 			}
 			if len(detected) > 1 {
-				uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.Tf("t_supported_badge_detected_multi", i18n.Args{"count": len(detected)}))
+				uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_supported_badge_detected_multi", i18n.Args{"count": len(detected)}))
 			} else if len(detected) == 1 {
-				uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_supported_badge_detected_one"))
+				uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_supported_badge_detected_one"))
 			} else if spec.RepoURL != "" {
-				uikit.RenderBadge(c, p, p.CyanSoft, p.Cyan, i18n.T("t_supported_badge_open_source"))
+				uikit.RenderBadge(p, p.CyanSoft, p.Cyan, i18n.T("t_supported_badge_open_source"))
 			} else {
-				uikit.RenderBadge(c, p, p.SurfaceSub, p.TextMuted, i18n.T("t_supported_badge_official"))
+				uikit.RenderBadge(p, p.SurfaceSub, p.TextMuted, i18n.T("t_supported_badge_official"))
 			}
 		})
 
-		ui.Text(c, localizedAgentDesc(spec)).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
+		ui.Text(localizedAgentDesc(spec)).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 
-		ui.Column(c).Gap(4).Padding(7, 10).Radius(8).Background(p.SurfaceSub).Children(func() {
+		ui.Column().Style(s.Gap(4), s.Padding(7, 10), s.Radius(8), s.Background(p.SurfaceSub)).Children(func() {
 			if spec.Homepage != "" {
-				m.renderExplicitURLRow(c, p, "sup-url-home-"+spec.ID, i18n.T("t_supported_url_homepage"), spec.Homepage, i18n.Tf("t_supported_url_homepage_title", i18n.Args{"name": spec.Name}))
+				m.renderExplicitURLRow(p, "sup-url-home-"+spec.ID, i18n.T("t_supported_url_homepage"), spec.Homepage, i18n.Tf("t_supported_url_homepage_title", i18n.Args{"name": spec.Name}))
 			}
 			if spec.RepoURL != "" && !strings.EqualFold(strings.TrimRight(spec.RepoURL, "/"), strings.TrimRight(spec.Homepage, "/")) {
-				m.renderExplicitURLRow(c, p, "sup-url-repo-"+spec.ID, i18n.T("t_supported_url_repo"), spec.RepoURL, i18n.Tf("t_supported_url_repo_title", i18n.Args{"name": spec.Name}))
+				m.renderExplicitURLRow(p, "sup-url-repo-"+spec.ID, i18n.T("t_supported_url_repo"), spec.RepoURL, i18n.Tf("t_supported_url_repo_title", i18n.Args{"name": spec.Name}))
 			}
 			if spec.DocsURL != "" &&
 				!strings.EqualFold(strings.TrimRight(spec.DocsURL, "/"), strings.TrimRight(spec.Homepage, "/")) &&
 				!strings.EqualFold(strings.TrimRight(spec.DocsURL, "/"), strings.TrimRight(spec.RepoURL, "/")) {
-				m.renderExplicitURLRow(c, p, "sup-url-docs-"+spec.ID, i18n.T("t_supported_url_docs"), spec.DocsURL, i18n.Tf("t_supported_url_docs_title", i18n.Args{"name": spec.Name}))
+				m.renderExplicitURLRow(p, "sup-url-docs-"+spec.ID, i18n.T("t_supported_url_docs"), spec.DocsURL, i18n.Tf("t_supported_url_docs_title", i18n.Args{"name": spec.Name}))
 			}
 		})
 
-		ui.Column(c).Gap(5).Padding(7, 10).Radius(8).Background(p.SurfaceSub).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Text(c, i18n.T("t_supported_card_protocol")).FontSize(p.FS(10.5)).TextColor(p.TextMuted).Shrink(0)
-				ui.Text(c, protocolDisplayLabel(spec.Protocol)).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.Text).Grow(1).SingleLine()
-				ui.Text(c, localizedReloadKindShort(spec.ReloadKind)).FontSize(p.FS(10)).TextColor(p.TextMuted).Shrink(0).SingleLine()
+		ui.Column().Style(s.Gap(5), s.Padding(7, 10), s.Radius(8), s.Background(p.SurfaceSub)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+
+				ui.Text(i18n.T("t_supported_card_protocol")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.NoShrink(true))
+
+				ui.Text(protocolDisplayLabel(spec.Protocol)).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+
+				ui.Text(localizedReloadKindShort(spec.ReloadKind)).Style(s.FontSize(p.FS(10)), s.TextColor(p.TextMuted), s.NoShrink(true), s.SingleLine(true))
 			})
 			cfgPath := primaryRelPath(spec)
 			if len(spec.ConfigFiles) > 1 {
 				cfgPath += fmt.Sprintf(" (+%d)", len(spec.ConfigFiles)-1)
 			}
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Text(c, i18n.T("t_supported_card_config")).FontSize(p.FS(10.5)).TextColor(p.TextMuted).Shrink(0)
-				ui.Text(c, cfgPath).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextSecondary).Direction(ui.LeftToRight).Grow(1).SingleLine()
-				uikit.RenderCopyIconButton(c, p, "sup-cfg-"+spec.ID, i18n.T("t_supported_copy_config_path"), cfgPath, m.copyTextToClipboard)
+			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+
+				ui.Text(i18n.T("t_supported_card_config")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.NoShrink(true))
+
+				ui.Text(cfgPath).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+				uikit.RenderCopyIconButton(p, "sup-cfg-"+spec.ID, i18n.T("t_supported_copy_config_path"), cfgPath, m.copyTextToClipboard)
 			})
 			if recMethod, ok := registry.RecommendedInstallMethod(spec, targetPlat); ok && strings.TrimSpace(recMethod.Command) != "" {
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-					ui.Text(c, i18n.T("t_supported_card_install")).FontSize(p.FS(10.5)).TextColor(p.TextMuted).Shrink(0)
-					ui.Box(c).Grow(1).MinWidth(0).Padding(2, 6).Radius(5).Background(p.CodeBg).Border(1, p.Border).Direction(ui.LeftToRight).Children(func() {
-						ui.Text(c, recMethod.Command).FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).SingleLine()
+				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+
+					ui.Text(i18n.T("t_supported_card_install")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.NoShrink(true))
+
+					ui.Box().Style(s.Grow(1), s.MinWidth(0), s.Padding(2, 6), s.Radius(5), s.Background(p.CodeBg), s.BorderWidth(1), s.BorderColor(p.Border)).Direction(ui.LeftToRight).Children(func() {
+
+						ui.Text(recMethod.Command).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text), s.SingleLine(true))
 					})
-					uikit.RenderCopyIconButton(c, p, "sup-inst-"+spec.ID, i18n.Tf("t_supported_copy_install_cmd", i18n.Args{"name": spec.Name}), recMethod.Command, m.copyTextToClipboard)
+					uikit.RenderCopyIconButton(p, "sup-inst-"+spec.ID, i18n.Tf("t_supported_copy_install_cmd", i18n.Args{"name": spec.Name}), recMethod.Command, m.copyTextToClipboard)
 				})
 			}
-			ui.Row(c).Gap(4).Wrap().AlignItems(ui.Center).Children(func() {
+			ui.Row().Style(s.Gap(4), s.Wrap(true), s.Align(s.Center)).Children(func() {
 				if spec.Tier == registry.TierCore {
-					uikit.RenderTinyTag(c, p, p.AccentSoft, p.Accent, i18n.T("t_supported_cap_core"))
+					uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.T("t_supported_cap_core"))
 				}
 				if spec.MCPTarget {
-					uikit.RenderTinyTag(c, p, p.CyanSoft, p.Cyan, i18n.T("t_supported_cap_mcp"))
+					uikit.RenderTinyTag(p, p.CyanSoft, p.Cyan, i18n.T("t_supported_cap_mcp"))
 				}
 				if spec.RulesPath != "" {
-					uikit.RenderTinyTag(c, p, p.Card, p.TextSecondary, i18n.T("t_supported_cap_rules"))
+					uikit.RenderTinyTag(p, p.Card, p.TextSecondary, i18n.T("t_supported_cap_rules"))
 				}
 				if spec.SkillsRelPath != "" {
-					uikit.RenderTinyTag(c, p, p.Card, p.TextSecondary, i18n.T("t_supported_cap_skills"))
+					uikit.RenderTinyTag(p, p.Card, p.TextSecondary, i18n.T("t_supported_cap_skills"))
 				}
 				if spec.ResumeTemplate != "" {
-					uikit.RenderTinyTag(c, p, p.Card, p.TextSecondary, i18n.T("t_supported_cap_resume"))
+					uikit.RenderTinyTag(p, p.Card, p.TextSecondary, i18n.T("t_supported_cap_resume"))
 				}
 			})
 		})
 
-		ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+		ui.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
 			if spec.Homepage != "" {
-				if renderLinkButton(c, p, "sup-home-"+spec.ID, uikit.IconGlobe, i18n.T("t_supported_btn_homepage"), spec.Homepage) {
+				renderLinkButton(p, "sup-home-"+spec.ID, uikit.IconGlobe, i18n.T("t_supported_btn_homepage"), spec.Homepage, func() {
 					m.openExternalURL(i18n.Tf("t_supported_url_homepage_title", i18n.Args{"name": spec.Name}), spec.Homepage)
-				}
+				})
 			}
 			if spec.RepoURL != "" && !strings.EqualFold(strings.TrimRight(spec.RepoURL, "/"), strings.TrimRight(spec.Homepage, "/")) {
-				if renderLinkButton(c, p, "sup-repo-"+spec.ID, uikit.IconCode, i18n.T("t_supported_btn_repo"), spec.RepoURL) {
+				renderLinkButton(p, "sup-repo-"+spec.ID, uikit.IconCode, i18n.T("t_supported_btn_repo"), spec.RepoURL, func() {
 					m.openExternalURL(i18n.Tf("t_supported_url_repo_title", i18n.Args{"name": spec.Name}), spec.RepoURL)
-				}
+				})
 			}
-			ui.Spacer(c)
+			ui.Spacer()
 			if hasBuiltinCommandGuide(spec.ID) {
-				if uikit.RenderPillButton(c, p, "sup-cmd-"+spec.ID, uikit.IconBook, i18n.T("t_cmdguide_btn_drawer_short"), false) {
+				uikit.RenderPillButton(p, "sup-cmd-"+spec.ID, uikit.IconBook, i18n.T("t_cmdguide_btn_drawer_short"), false, func() {
 					m.openCommandGuideForAgent(spec.ID)
-				}
+				})
+
 			}
 			if spec.Install != nil && len(spec.Install.Methods) > 0 {
-				if uikit.RenderPillButton(c, p, "sup-check-"+spec.ID, uikit.IconEnv, i18n.T("t_supported_btn_install_check"), false) {
+				uikit.RenderPillButton(p, "sup-check-"+spec.ID, uikit.IconEnv, i18n.T("t_supported_btn_install_check"), false, func() {
 					m.openEnvPreflightForAgent(spec.ID)
-				}
+				})
+
 			}
 			if len(detected) > 0 {
-				if uikit.RenderPillButton(c, p, "sup-open-"+spec.ID, uikit.IconEdit, i18n.T("t_supported_btn_configure"), true) {
+				uikit.RenderPillButton(p, "sup-open-"+spec.ID, uikit.IconEdit, i18n.T("t_supported_btn_configure"), true, func() {
 					if m.host != nil {
 						m.host.Navigate(host.ModuleAgents, nil)
 					}
 					m.OpenAgentEditor(detected[0].Key, 0)
-				}
+				})
+
 			}
 		})
 	})
 }
 
-func (m *Module) renderExplicitURLRow(c *ui.Context, p uikit.Palette, key, badgeLabel, rawURL, toastTitle string) {
-	ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-		ui.Text(c, badgeLabel).FontSize(p.FS(10.5)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Shrink(0)
-		linkBtn := ui.ButtonBase(c.Key(key)).Grow(1).MinWidth(0).Height(21).Padding(0, 4).Radius(5).
-			Justify(ui.Start).AlignItems(ui.Center).Gap(4).Cursor(ui.CursorPointer).
-			Label(i18n.Tf("t_supported_url_open_a11y", i18n.Args{"title": toastTitle, "url": rawURL}))
-		if linkBtn.Hovered() {
-			linkBtn.Background(p.AccentSoft)
-		}
-		fg := p.Accent
-		if linkBtn.Hovered() {
-			fg = p.AccentHover
-		}
+func (m *Module) renderExplicitURLRow(p uikit.Palette, key, badgeLabel, rawURL, toastTitle string) {
+	ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+		ui.Text(badgeLabel).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextMuted), s.NoShrink(true))
+		linkBtn := ui.ButtonBase().Key(key).Style(
+			s.Grow(1), s.MinWidth(0), s.Height(21), s.Padding(0, 4), s.Radius(5),
+			s.Justify(s.Start), s.Align(s.Center), s.Gap(4), s.Cursor(s.CursorPointer),
+			s.TextColor(p.Accent),
+			s.Hover(s.Background(p.AccentSoft), s.TextColor(p.AccentHover)),
+		).Label(i18n.Tf("t_supported_url_open_a11y", i18n.Args{"title": toastTitle, "url": rawURL}))
 		linkBtn.Children(func() {
-			ui.Text(c, rawURL).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(fg).Direction(ui.LeftToRight).Grow(1).SingleLine()
-			ui.Icon(c, uikit.IconExternalLink).Size(9.5, 9.5).TextColor(fg).Shrink(0)
+			ui.Text(rawURL).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+			ui.Icon(uikit.IconExternalLink).Style(uikit.SizeAttr(9.5, 9.5), s.NoShrink(true))
 		})
-		if linkBtn.Clicked() {
+		linkBtn.OnClick(uikit.Action(func() {
 			m.openExternalURL(toastTitle, rawURL)
-		}
-		uikit.RenderCopyIconButton(c, p, key+"-cp", i18n.Tf("t_supported_copy_link_label", i18n.Args{"title": toastTitle}), rawURL, m.copyTextToClipboard)
+		}))
+		uikit.RenderCopyIconButton(p, key+"-cp", i18n.Tf("t_supported_copy_link_label", i18n.Args{"title": toastTitle}), rawURL, m.copyTextToClipboard)
 	})
 }
 
-func (m *Module) renderAgentNetBadge(c *ui.Context, p uikit.Palette, agentID string, pr host.NetProbeInfo) {
+func (m *Module) renderAgentNetBadge(p uikit.Palette, agentID string, pr host.NetProbeInfo) {
 	bg, fg, label := p.SuccessSoft, p.Success, fmt.Sprintf("%dms", pr.LatencyMs)
 	if pr.OK {
 		if pr.Status == 401 || pr.Status == 403 {
@@ -415,15 +496,17 @@ func (m *Module) renderAgentNetBadge(c *ui.Context, p uikit.Palette, agentID str
 		bg, fg = p.DangerSoft, p.Danger
 		label = firstNonEmpty(pr.ErrorCode, i18n.T("t_supported_net_unreachable"))
 	}
-	btn := ui.ButtonBase(c.Key("sup-netb-"+agentID)).Padding(2, 6).Radius(99).Background(bg).
-		AlignItems(ui.Center).Gap(4).Cursor(ui.CursorPointer).Direction(ui.LeftToRight).Label(i18n.T("t_supported_net_badge_a11y")).Shrink(0)
+
+	btn := ui.ButtonBase().Key("sup-netb-"+agentID).Style(s.Padding(2, 6), s.Radius(99), s.Background(bg), s.Align(s.Center), s.Gap(4), s.Cursor(s.CursorPointer), s.NoShrink(true)).Direction(ui.LeftToRight).Label(i18n.T("t_supported_net_badge_a11y"))
 	btn.Children(func() {
-		ui.Box(c).Size(5.5, 5.5).Radius(99).Background(fg).Shrink(0)
-		ui.Text(c, label).FontSize(p.FS(10)).FontWeight(p.FW(600)).FontFeatures("tnum").TextColor(fg).SingleLine()
+		ui.Box().Style(uikit.SizeAttr(5.5, 5.5), s.Radius(99), s.Background(fg), s.NoShrink(true))
+		ui.Text(label).Style(s.FontSize(p.FS(10)), s.FontWeight(s.Weight(p.FW(600))), s.FontFeatures("tnum"), s.TextColor(fg), s.SingleLine(true))
 	})
-	if btn.Clicked() && m.host != nil {
-		m.host.Navigate(host.ModuleNetwork, 0)
-	}
+	btn.OnClick(uikit.Action(func() {
+		if m.host != nil {
+			m.host.Navigate(host.ModuleNetwork, 0)
+		}
+	}))
 }
 
 func (m *Module) preferredInstallPlatform() string {
@@ -435,26 +518,24 @@ func (m *Module) preferredInstallPlatform() string {
 	return "windows"
 }
 
-func renderLinkButton(c *ui.Context, p uikit.Palette, key string, icon *ui.SVG, label, rawURL string) bool {
-	btn := ui.ButtonBase(c.Key("lnk-"+key)).Height(26).Padding(0, 8).Radius(7).
-		AlignItems(ui.Center).Gap(4).Cursor(ui.CursorPointer).Label(label + " " + rawURL).Shrink(0)
-	if btn.Hovered() {
-		btn.Background(p.AccentSoft).Border(1, p.AccentBorder)
-	} else {
-		btn.Background(p.Card).Border(1, p.Border)
-	}
-	fg := p.TextSecondary
-	if btn.Hovered() {
-		fg = p.Accent
-	}
+func renderLinkButton(p uikit.Palette, key string, icon *ui.SVG, label, rawURL string, onClick func()) {
+	btn := ui.ButtonBase().Key("lnk-"+key).Style(
+		s.Height(26), s.Padding(0, 8), s.Radius(7), s.Align(s.Center), s.Gap(4),
+		s.Cursor(s.CursorPointer), s.NoShrink(true),
+		s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border),
+		s.TextColor(p.TextSecondary),
+		s.Hover(s.Background(p.AccentSoft), s.BorderColor(p.AccentBorder), s.TextColor(p.Accent)),
+	).Label(label + " " + rawURL)
 	btn.Children(func() {
 		if icon != nil {
-			ui.Icon(c, icon).Size(12, 12).TextColor(fg).Shrink(0)
+			ui.Icon(icon).Style(uikit.SizeAttr(12, 12), s.NoShrink(true))
 		}
-		ui.Text(c, label).FontSize(p.FS(11.5)).FontWeight(p.FW(500)).TextColor(fg).SingleLine()
-		ui.Icon(c, uikit.IconExternalLink).Size(10, 10).TextColor(p.TextMuted).Shrink(0)
+		ui.Text(label).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(500))), s.SingleLine(true))
+		ui.Icon(uikit.IconExternalLink).Style(uikit.SizeAttr(10, 10), s.TextColor(p.TextMuted), s.NoShrink(true))
 	})
-	return btn.Clicked()
+	if onClick != nil {
+		btn.OnClick(uikit.Action(onClick))
+	}
 }
 
 func (m *Module) openExternalURL(title, rawURL string) {

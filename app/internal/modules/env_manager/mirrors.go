@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"agent_deck/internal/core/env"
@@ -66,32 +65,12 @@ func ProbeEcoMirrors(ctx context.Context, env envscan.Environment, winEnv WinEnv
 	_, errRust := exec.LookPath("rustup")
 	rustAvail = errRust == nil
 
-	var wg sync.WaitGroup
 	if goAvail {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if out, err := runCmdHiddenCross(ctx, 2*time.Second, "go", "env", "GOPROXY"); err == nil {
-				goProxy = strings.TrimSpace(firstLineCross(out))
-			}
-		}()
+		goProxy = readGoProxyFast(env, winEnv)
 	}
 	if pipAvail {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			pipIndex = readPipIniIndexURL(env)
-			if pipIndex == "" {
-				if out, err := runCmdHiddenCross(ctx, 2*time.Second, "pip", "config", "get", "global.index-url"); err == nil {
-					line := strings.TrimSpace(firstLineCross(out))
-					if strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://") {
-						pipIndex = line
-					}
-				}
-			}
-		}()
+		pipIndex = readPipIndexURLFast(env, winEnv)
 	}
-	wg.Wait()
 
 	uvIndex := lookupVarFromWinEnv(winEnv, "UV_DEFAULT_INDEX")
 	rustDist := lookupVarFromWinEnv(winEnv, "RUSTUP_DIST_SERVER")

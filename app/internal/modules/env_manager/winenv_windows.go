@@ -87,6 +87,7 @@ func ReadWinEnvState() WinEnvState {
 
 	var machinePathRaw, userPathRaw string
 	vars := make([]EnvVarEntry, 0, len(machineRawMap)+len(userRawMap))
+	pathLikeCandidates := make([]string, 0, 32)
 
 	appendVars := func(scope EnvVarScope, rawMap map[string]string, typeMap map[string]uint32) {
 		for name, val := range rawMap {
@@ -100,11 +101,8 @@ func ReadWinEnvState() WinEnvState {
 			}
 			exp := ExpandWindowsEnvString(val, expandMap)
 			pathLike := IsPathLikeValue(exp)
-			pathExists := false
 			if pathLike {
-				if _, err := os.Stat(exp); err == nil {
-					pathExists = true
-				}
+				pathLikeCandidates = append(pathLikeCandidates, exp)
 			}
 			regType := "REG_SZ"
 			if typeMap[name] == winreg.EXPAND_SZ {
@@ -118,7 +116,6 @@ func ReadWinEnvState() WinEnvState {
 				Scope:            scope,
 				RegType:          regType,
 				IsPathLike:       pathLike,
-				PathExists:       pathExists,
 				OverriddenByUser: overridden,
 				IsSecret:         IsSensitiveEnvName(name),
 			})
@@ -127,6 +124,14 @@ func ReadWinEnvState() WinEnvState {
 
 	appendVars(ScopeUser, userRawMap, userTypes)
 	appendVars(ScopeMachine, machineRawMap, machineTypes)
+
+	// 批量并发探测环境变量路径与 PATH 目录存在性（带超时保护，避免不可达 UNC/慢盘阻塞主链路）
+	varPathExists := probePathsExistenceParallel(pathLikeCandidates, false, 350*time.Millisecond)
+	for i := range vars {
+		if vars[i].IsPathLike {
+			vars[i].PathExists = varPathExists[vars[i].Expanded]
+		}
+	}
 
 	sort.Slice(vars, func(i, j int) bool {
 		ni := strings.ToLower(vars[i].Name)
@@ -137,7 +142,11 @@ func ReadWinEnvState() WinEnvState {
 		return vars[i].Scope == ScopeUser && vars[j].Scope != ScopeUser
 	})
 
-	pathItems, invalidCnt, dupCnt := BuildPathItems(machinePathRaw, userPathRaw, expandMap, nil)
+	allPathExpanded := collectExpandedPathCandidates(machinePathRaw, userPathRaw, expandMap)
+	pathDirExists := probePathsExistenceParallel(allPathExpanded, true, 350*time.Millisecond)
+	pathItems, invalidCnt, dupCnt := BuildPathItems(machinePathRaw, userPathRaw, expandMap, func(p string) bool {
+		return pathDirExists[p]
+	})
 	psSync, cmdHint := BuildEnvRefreshScripts()
 
 	return WinEnvState{
@@ -153,6 +162,137 @@ func ReadWinEnvState() WinEnvState {
 		PowerShellSync: psSync,
 		CMDSyncHint:    cmdHint,
 	}
+}
+
+func collectExpandedPathCandidates(machineRaw, userRaw string, expandMap map[string]string) []string {
+	mSegs := SplitRawPathEntries(machineRaw)
+	uSegs := SplitRawPathEntries(userRaw)
+	out := make([]string, 0, len(mSegs)+len(uSegs))
+	for _, seg := range mSegs {
+		out = append(out, ExpandWindowsEnvString(seg, expandMap))
+	}
+	for _, seg := range uSegs {
+		out = append(out, ExpandWindowsEnvString(seg, expandMap))
+	}
+	return out
+}
+
+type pathProbeState uint8
+
+const (
+	probeUnknown pathProbeState = iota
+	probeExists
+	probeMissing
+)
+
+var statPathFn = os.Stat
+
+// isConfirmedPathMissingError 仅对操作系统明确确认“本地路径不存在”的错误返回 true；
+// 注意 Go 标准库中 os.ErrNotExist 还会匹配 ERROR_BAD_NETPATH（网络路径暂时不可达），因此存在具体
+// Windows syscall.Errno 时严格仅放行 ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND / ERROR_DIRECTORY，
+// 设备未就绪（ERROR_NOT_READY）、共享/锁冲突（ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION）及
+// 离线网络共享（ERROR_BAD_NETPATH）等暂时性错误一律返回 false，防止 PATH 清理误删有效目录。
+func isConfirmedPathMissingError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case syscall.ERROR_FILE_NOT_FOUND,
+			syscall.ERROR_PATH_NOT_FOUND,
+			windows.ERROR_DIRECTORY:
+			return true
+		default:
+			return false
+		}
+	}
+	return errors.Is(err, os.ErrNotExist)
+}
+
+// probePathsExistenceDetailed 并发批量探测本地/网络路径存在性，并返回明确的三态结果（存在/确认不存在/超时或暂时异常未知）。
+// 超时未完成或遇到暂时不可访问错误（如设备未就绪、共享冲突）的路径一律保留为 probeUnknown，调用方不得将其误判为失效路径或删除。
+func probePathsExistenceDetailed(paths []string, requireDir bool, maxWait time.Duration) map[string]pathProbeState {
+	uniq := make([]string, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		uniq = append(uniq, p)
+	}
+	res := make(map[string]pathProbeState, len(uniq))
+	if len(uniq) == 0 {
+		return res
+	}
+	statFn := statPathFn
+	if statFn == nil {
+		statFn = os.Stat
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	done := make(chan struct{})
+	for _, cand := range uniq {
+		p := cand
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			info, err := statFn(p)
+			state := probeUnknown
+			if err == nil {
+				if !requireDir || info.IsDir() {
+					state = probeExists
+				} else {
+					state = probeMissing
+				}
+			} else if isConfirmedPathMissingError(err) {
+				state = probeMissing
+			} else if errors.Is(err, os.ErrPermission) {
+				// 无权读取属性不代表目录不存在，保守视为存在以免误删受保护系统目录
+				state = probeExists
+			}
+			mu.Lock()
+			res[p] = state
+			mu.Unlock()
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	if maxWait <= 0 {
+		maxWait = 350 * time.Millisecond
+	}
+	select {
+	case <-done:
+	case <-time.After(maxWait):
+	}
+	mu.Lock()
+	out := make(map[string]pathProbeState, len(uniq))
+	for _, p := range uniq {
+		if st, ok := res[p]; ok {
+			out[p] = st
+		} else {
+			out[p] = probeUnknown
+		}
+	}
+	mu.Unlock()
+	return out
+}
+
+// probePathsExistenceParallel 并发批量探测本地/网络路径是否存在，并限制慢速 UNC 路径的最长等待，防止卡死。
+// 超时未完成探测的路径默认保守返回 true（视为有效），避免慢盘或网络目录被误标为失效或误删。
+func probePathsExistenceParallel(paths []string, requireDir bool, maxWait time.Duration) map[string]bool {
+	states := probePathsExistenceDetailed(paths, requireDir, maxWait)
+	out := make(map[string]bool, len(states))
+	for p, st := range states {
+		out[p] = st != probeMissing
+	}
+	return out
 }
 
 func readRegEnvAll(root winreg.Key, subPath string) (map[string]string, map[string]uint32) {
@@ -207,6 +347,7 @@ func buildExpansionEnvMap(machineMap, userMap map[string]string) map[string]stri
 
 // RefreshWindowsEnvironment 向系统广播 WM_SETTINGCHANGE 并热同步当前 AgentDeck 进程的环境变量块（含合并 PATH）
 func RefreshWindowsEnvironment() (syncedCount int) {
+	InvalidateToolVersionCache()
 	broadcastEnvironmentChange()
 
 	machineMap, _ := readRegEnvAll(winreg.LOCAL_MACHINE, winMachineEnvRegPath)
@@ -590,22 +731,47 @@ func RemovePathTargetsWithBackup(targets []PathRemovalTarget, summary, snapDir s
 
 // CleanupPathWithBackup 对指定作用域 PATH 执行去重与失效路径清理
 func CleanupPathWithBackup(scope EnvVarScope, removeInvalid, removeDups bool, snapDir string) (PathCleanupPlan, EnvMutationResult, error) {
-	state := ReadWinEnvState()
 	machineMap, _ := readRegEnvAll(winreg.LOCAL_MACHINE, winMachineEnvRegPath)
 	userMap, _ := readRegEnvAll(winreg.CURRENT_USER, winUserEnvRegPath)
 	expandMap := buildExpansionEnvMap(machineMap, userMap)
 
-	raw := state.UserPathRaw
+	raw := ""
+	srcMap := userMap
 	if scope == ScopeMachine {
-		raw = state.MachinePathRaw
+		srcMap = machineMap
 	}
-	plan := PlanPathCleanup(scope, raw, expandMap, nil, removeInvalid, removeDups)
+	for k, v := range srcMap {
+		if strings.EqualFold(k, "Path") {
+			raw = v
+			break
+		}
+	}
+	plan := planPathCleanupWithProbeTimeout(scope, raw, expandMap, removeInvalid, removeDups, 1500*time.Millisecond)
 	if len(plan.RemovedInvalid) == 0 && len(plan.RemovedDups) == 0 {
 		return plan, EnvMutationResult{Changed: false}, nil
 	}
 	summary := fmt.Sprintf("Clean %s PATH (-%d invalid, -%d duplicate)", scope, len(plan.RemovedInvalid), len(plan.RemovedDups))
 	res, err := UpdatePathEntriesWithBackup(scope, plan.AfterEntries, summary, snapDir)
 	return plan, res, err
+}
+
+func planPathCleanupWithProbeTimeout(scope EnvVarScope, raw string, expandMap map[string]string, removeInvalid, removeDups bool, maxWait time.Duration) PathCleanupPlan {
+	segs := SplitRawPathEntries(raw)
+	expandedList := make([]string, 0, len(segs))
+	for _, seg := range segs {
+		expandedList = append(expandedList, ExpandWindowsEnvString(seg, expandMap))
+	}
+	states := probePathsExistenceDetailed(expandedList, true, maxWait)
+	return PlanPathCleanup(scope, raw, expandMap, func(p string) bool {
+		if strings.TrimSpace(p) == "" {
+			return false
+		}
+		st, ok := states[p]
+		if !ok {
+			return true
+		}
+		return st != probeMissing
+	}, removeInvalid, removeDups)
 }
 
 // RestoreEnvSnapshot 从指定的 .envsnap.json 快照文件精确恢复环境变量与 PATH，并自动先保存恢复前备份
@@ -822,7 +988,7 @@ func runElevatedHidden(exe, params string, timeout time.Duration) error {
 	return nil
 }
 
-// ScanCommandShadows 纯 Go 扫描常用开发命令在合并 PATH 中的全部命中位置，快速发现多版本遮蔽冲突
+// ScanCommandShadows 通过单趟共享并发 os.ReadDir 目录索引扫描常用开发命令在合并 PATH 中的全部命中位置，快速发现多版本遮蔽冲突
 func ScanCommandShadows(state WinEnvState) []CommandShadow {
 	watched := []string{
 		"node", "npm", "pnpm", "bun",
@@ -836,60 +1002,8 @@ func ScanCommandShadows(state WinEnvState) []CommandShadow {
 		"git", "docker", "uv",
 	}
 	exts := []string{".exe", ".cmd", ".bat"}
-	// 去重合并按 Windows 优先级排列的目录（Machine -> User）
-	dirs := make([]string, 0, len(state.PathItems))
-	seenDir := map[string]bool{}
-	for _, it := range state.PathItems {
-		if !it.Exists {
-			continue
-		}
-		norm := NormalizePathKey(it.Expanded)
-		if norm == "" || seenDir[norm] {
-			continue
-		}
-		seenDir[norm] = true
-		dirs = append(dirs, it.Expanded)
-	}
-
-	out := make([]CommandShadow, 0, len(watched))
-	for _, cmd := range watched {
-		var hits []string
-		seenHit := map[string]bool{}
-		for _, dir := range dirs {
-			for _, ext := range exts {
-				cand := filepath.Join(dir, cmd+ext)
-				info, err := os.Stat(cand)
-				if err != nil || info.IsDir() {
-					continue
-				}
-				// 跳过 WindowsApps 的 Python 空占位符
-				if (cmd == "python" || cmd == "python3") && isWindowsStoreAlias(cand) {
-					continue
-				}
-				norm := NormalizePathKey(cand)
-				if !seenHit[norm] {
-					seenHit[norm] = true
-					hits = append(hits, cand)
-				}
-				break // 同一目录仅取优先级最高的扩展名
-			}
-		}
-		if len(hits) == 0 {
-			continue
-		}
-		out = append(out, CommandShadow{
-			Command:     cmd,
-			ActivePath:  hits[0],
-			Candidates:  hits,
-			HasConflict: len(hits) > 1,
-		})
-	}
-	// 将存在多版本遮蔽冲突的命令排在前面，便于优先排查
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].HasConflict != out[j].HasConflict {
-			return out[i].HasConflict
-		}
-		return false
-	})
-	return out
+	return scanCommandShadowsIndexed(state, watched, exts, true, func(cmd, cand string) bool {
+		// 跳过 WindowsApps 的 Python 空占位符
+		return (cmd == "python" || cmd == "python3") && isWindowsStoreAlias(cand)
+	}, true)
 }

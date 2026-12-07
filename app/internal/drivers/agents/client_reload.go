@@ -393,11 +393,17 @@ func EvaluateClientReloadWithEnv(req ClientReloadRequest, probeEnv ClientReloadE
 		plan.Clients = detectClaudeDesktopAffectedClients(req, changedAt, procs, probeEnv)
 	case "antigravity":
 		plan.Clients = detectAntigravityAffectedClients(req, changedAt, procs)
+	case "antigravity_cli":
+		plan.Clients = detectAntigravityCLIAffectedClients(req, changedAt, procs)
 	case "kiro":
 		plan.Clients = detectKiroAffectedClients(req, changedAt, procs)
+	case "kiro_cli":
+		plan.Clients = detectKiroCLIAffectedClients(req, changedAt, procs)
+	case "cursor_cli":
+		plan.Clients = detectCursorCLIAffectedClients(req, changedAt, procs)
 	case "cursor", "windsurf", "zed":
 		plan.Clients = detectIDECoreAffectedClients(agentID, spec, req, changedAt, procs)
-	case "opencode", "goose", "zcode", "openclaw", "dsh", "workbuddy":
+	case "opencode", "opencode_desktop", "goose", "goose_desktop", "zcode", "zcode_cli", "openclaw", "openclaw_desktop", "dsh", "workbuddy":
 		plan.Clients = detectHybridOrDesktopAgentClients(agentID, spec, req, changedAt, procs)
 	case "cline", "roo", "kilocode", "vscode_copilot", "continue", "cody", "amazon_q":
 		plan.Clients = detectExtensionHostAffectedClients(agentID, spec, req, changedAt, procs, probeEnv)
@@ -1237,6 +1243,74 @@ func detectAntigravityAffectedClients(req ClientReloadRequest, changedAt time.Ti
 	return out
 }
 
+func detectAntigravityCLIAffectedClients(req ClientReloadRequest, changedAt time.Time, procs []ProcessRecord) []AffectedRunningClient {
+	if req.Env.Kind == envscan.KindWSL {
+		return nil
+	}
+	var cliProcs []ProcessRecord
+	for _, pr := range procs {
+		if pr.Name == "agy.exe" || pr.Name == "agy" {
+			cliProcs = append(cliProcs, pr)
+		}
+	}
+	if len(cliProcs) == 0 {
+		return nil
+	}
+	started, pids, startMap, ftMap := summarizeProcessGroup(cliProcs)
+	return []AffectedRunningClient{{
+		ID:            "antigravity_cli",
+		AgentID:       "antigravity_cli",
+		Kind:          ClientKindCLISession,
+		DisplayName:   "Antigravity CLI (agy)",
+		ProcessName:   primaryProcessName(cliProcs, "agy.exe"),
+		PIDs:          pids,
+		PIDStartTimes: startMap,
+		PIDFiletimes:  ftMap,
+		StartedAt:     started,
+		Stale:         anyProcessStale(cliProcs, changedAt),
+		Required:      false,
+		ActionMode:    ActionNewCLISession,
+		CLICommand:    "agy",
+		ReasonKey:     "t_client_reload_reason_cli_session",
+		ReasonArgs:    i18n.Args{"count": len(pids), "name": "agy"},
+		ReasonText:    i18n.Tf("t_client_reload_reason_cli_session", i18n.Args{"count": len(pids), "name": "agy"}),
+	}}
+}
+
+func detectKiroCLIAffectedClients(req ClientReloadRequest, changedAt time.Time, procs []ProcessRecord) []AffectedRunningClient {
+	if req.Env.Kind == envscan.KindWSL {
+		return nil
+	}
+	var cliProcs []ProcessRecord
+	for _, pr := range procs {
+		if pr.Name == "kiro-cli.exe" || pr.Name == "kiro-cli" {
+			cliProcs = append(cliProcs, pr)
+		}
+	}
+	if len(cliProcs) == 0 {
+		return nil
+	}
+	started, pids, startMap, ftMap := summarizeProcessGroup(cliProcs)
+	return []AffectedRunningClient{{
+		ID:            "kiro_cli",
+		AgentID:       "kiro_cli",
+		Kind:          ClientKindCLISession,
+		DisplayName:   "Kiro CLI",
+		ProcessName:   primaryProcessName(cliProcs, "kiro-cli.exe"),
+		PIDs:          pids,
+		PIDStartTimes: startMap,
+		PIDFiletimes:  ftMap,
+		StartedAt:     started,
+		Stale:         anyProcessStale(cliProcs, changedAt),
+		Required:      false,
+		ActionMode:    ActionNewCLISession,
+		CLICommand:    "kiro-cli",
+		ReasonKey:     "t_client_reload_reason_cli_session",
+		ReasonArgs:    i18n.Args{"count": len(pids), "name": "kiro-cli"},
+		ReasonText:    i18n.Tf("t_client_reload_reason_cli_session", i18n.Args{"count": len(pids), "name": "kiro-cli"}),
+	}}
+}
+
 func detectKiroAffectedClients(req ClientReloadRequest, changedAt time.Time, procs []ProcessRecord) []AffectedRunningClient {
 	var out []AffectedRunningClient
 	var ideProcs, cliProcs []ProcessRecord
@@ -1338,6 +1412,40 @@ func detectIDECoreAffectedClients(agentID string, spec AgentSpec, req ClientRelo
 	}}
 }
 
+func detectCursorCLIAffectedClients(req ClientReloadRequest, changedAt time.Time, procs []ProcessRecord) []AffectedRunningClient {
+	if req.Env.Kind == envscan.KindWSL {
+		return nil
+	}
+	var cliProcs []ProcessRecord
+	for _, pr := range procs {
+		if isCursorCLIProcessRecord(pr) {
+			cliProcs = append(cliProcs, pr)
+		}
+	}
+	if len(cliProcs) == 0 {
+		return nil
+	}
+	started, pids, startMap, ftMap := summarizeProcessGroup(cliProcs)
+	return []AffectedRunningClient{{
+		ID:            "cursor_cli",
+		AgentID:       "cursor_cli",
+		Kind:          ClientKindCLISession,
+		DisplayName:   "Cursor CLI",
+		ProcessName:   primaryProcessName(cliProcs, "cursor-agent"),
+		PIDs:          pids,
+		PIDStartTimes: startMap,
+		PIDFiletimes:  ftMap,
+		StartedAt:     started,
+		Stale:         anyProcessStale(cliProcs, changedAt),
+		Required:      false,
+		ActionMode:    ActionNewCLISession,
+		CLICommand:    "cursor-agent",
+		ReasonKey:     "t_client_reload_reason_cli_session",
+		ReasonArgs:    i18n.Args{"count": len(pids), "name": "cursor-agent"},
+		ReasonText:    i18n.Tf("t_client_reload_reason_cli_session", i18n.Args{"count": len(pids), "name": "cursor-agent"}),
+	}}
+}
+
 func detectHybridOrDesktopAgentClients(agentID string, spec AgentSpec, req ClientReloadRequest, changedAt time.Time, procs []ProcessRecord) []AffectedRunningClient {
 	if req.Env.Kind == envscan.KindWSL {
 		return nil
@@ -1350,9 +1458,28 @@ func detectHybridOrDesktopAgentClients(agentID string, spec AgentSpec, req Clien
 	if len(matched) == 0 {
 		return nil
 	}
+	isShared := isSharedExeNameAgent(agentID)
+	isDeskSpec := isDesktopOrIDECategory(spec.Category)
 	var deskProcs, cliProcs []ProcessRecord
 	for _, pr := range matched {
-		if isProcessGUI(pr) || spec.ReloadKind == ReloadAppRestart || spec.Category == "Desktop" {
+		if isProcessDefinitelyConsole(pr) {
+			// 已明确识别为控制台 CLI 进程时，严禁归入可终止的桌面重启列表，避免桌面版重启误杀同名交互式 CLI 会话
+			if !isDeskSpec {
+				cliProcs = append(cliProcs, pr)
+			}
+			continue
+		}
+		if isShared && !isConfirmedDesktopProcess(pr) {
+			if !isDeskSpec {
+				cliProcs = append(cliProcs, pr)
+			}
+			continue
+		}
+		if isProcessGUI(pr) {
+			deskProcs = append(deskProcs, pr)
+			continue
+		}
+		if spec.ReloadKind == ReloadAppRestart || spec.Category == "Desktop" {
 			deskProcs = append(deskProcs, pr)
 		} else {
 			cliProcs = append(cliProcs, pr)
@@ -1494,19 +1621,33 @@ func detectGenericAgentClients(spec AgentSpec, req ClientReloadRequest, changedA
 		return nil
 	}
 	if spec.ReloadKind == ReloadAppRestart {
-		launchPath, pfn := pickDesktopLaunchInfo(matched, spec.ProcessNames)
-		started, pids, startMap, ftMap := summarizeProcessGroup(matched)
+		isShared := isSharedExeNameAgent(spec.ID)
+		deskMatched := make([]ProcessRecord, 0, len(matched))
+		for _, pr := range matched {
+			if isProcessDefinitelyConsole(pr) {
+				continue
+			}
+			if isShared && !isConfirmedDesktopProcess(pr) {
+				continue
+			}
+			deskMatched = append(deskMatched, pr)
+		}
+		if len(deskMatched) == 0 {
+			return nil
+		}
+		launchPath, pfn := pickDesktopLaunchInfo(deskMatched, spec.ProcessNames)
+		started, pids, startMap, ftMap := summarizeProcessGroup(deskMatched)
 		return []AffectedRunningClient{{
 			ID:                spec.ID + "_app",
 			AgentID:           spec.ID,
 			Kind:              ClientKindDesktopApp,
 			DisplayName:       spec.Name,
-			ProcessName:       primaryProcessName(matched, spec.Name),
+			ProcessName:       primaryProcessName(deskMatched, spec.Name),
 			PIDs:              pids,
 			PIDStartTimes:     startMap,
 			PIDFiletimes:      ftMap,
 			StartedAt:         started,
-			Stale:             anyProcessStale(matched, changedAt),
+			Stale:             anyProcessStale(deskMatched, changedAt),
 			Required:          true,
 			ActionMode:        ActionRestartApp,
 			CanRestartApp:     launchPath != "" || pfn != "",
@@ -1564,15 +1705,89 @@ func isClaudeBinaryName(name string) bool {
 	return n == "claude.exe" || n == "claude"
 }
 
+// sharedExeNameAgents 标识桌面 GUI 与 CLI 共用同名可执行文件（仅大小写或路径不同）的 Agent 集合，
+// 进程匹配与桌面重启判定时必须校验 PE Subsystem / 路径以严格隔离桌面进程与终端进程。
+var sharedExeNameAgents = map[string]bool{
+	"claude":           true,
+	"claude_desktop":   true,
+	"codex":            true,
+	"codex_desktop":    true,
+	"opencode":         true,
+	"opencode_desktop": true,
+	"goose":            true,
+	"goose_desktop":    true,
+	"zcode":            true,
+	"zcode_cli":        true,
+	"openclaw":         true,
+	"openclaw_desktop": true,
+}
+
+func isSharedExeNameAgent(agentID string) bool {
+	return sharedExeNameAgents[strings.ToLower(strings.TrimSpace(agentID))]
+}
+
+func isCLIInstallPath(exePath string) bool {
+	low := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(exePath), `\`, "/"))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "/.local/bin/") ||
+		strings.Contains(low, "/node_modules/") ||
+		strings.Contains(low, "/npm/") ||
+		strings.Contains(low, "/cargo/bin/") ||
+		strings.Contains(low, "/scoop/shims/") ||
+		strings.Contains(low, "/kiro-cli/") ||
+		strings.Contains(low, "/cursor-agent/") ||
+		strings.Contains(low, "/.gemini/antigravity-cli/") ||
+		strings.Contains(low, "/.opencode/bin/") ||
+		strings.Contains(low, "/.grok/bin/")
+}
+
+func isProcessDefinitelyConsole(pr ProcessRecord) bool {
+	if pr.GUIKnown && !pr.IsGUI {
+		return true
+	}
+	return isCLIInstallPath(pr.ExePath)
+}
+
+func isConfirmedDesktopProcess(pr ProcessRecord) bool {
+	return pr.GUIKnown && pr.IsGUI && !isCLIInstallPath(pr.ExePath)
+}
+
+func isCursorCLIExePath(exePath string) bool {
+	low := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(exePath), `\`, "/"))
+	if low == "" || !strings.Contains(low, "/cursor-agent/") {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(low))
+	return base == "node.exe" || base == "node" || base == "cursor-agent.exe" || base == "cursor-agent" || base == "agent.exe" || base == "agent"
+}
+
+func isCursorCLIProcessRecord(pr ProcessRecord) bool {
+	name := normalizeProcessName(pr.Name)
+	if name == "cursor-agent.exe" || name == "cursor-agent" {
+		return true
+	}
+	if name == "node.exe" || name == "node" {
+		if isCursorCLIExePath(pr.ExePath) {
+			return true
+		}
+		lowCmd := strings.ToLower(strings.ReplaceAll(pr.CmdLine, `\`, "/"))
+		if strings.Contains(lowCmd, "/cursor-agent/") {
+			return true
+		}
+	}
+	return false
+}
+
 func isProcessGUI(pr ProcessRecord) bool {
 	if pr.GUIKnown {
 		return pr.IsGUI
 	}
-	low := strings.ToLower(strings.ReplaceAll(pr.ExePath, `\`, "/"))
-	if strings.Contains(low, "/.local/bin/") || strings.Contains(low, "/node_modules/") ||
-		strings.Contains(low, "/npm/") || strings.Contains(low, "/cargo/bin/") || strings.Contains(low, "/scoop/shims/") {
+	if isCLIInstallPath(pr.ExePath) {
 		return false
 	}
+	low := strings.ToLower(strings.ReplaceAll(pr.ExePath, `\`, "/"))
 	return strings.Contains(low, "/windowsapps/") || strings.Contains(low, "anthropicclaude") || strings.Contains(low, "/programs/")
 }
 
@@ -1706,6 +1921,9 @@ func isClaudeDesktopProcess(pr ProcessRecord) bool {
 		return true
 	}
 	if name != "claude.exe" && name != "claude" {
+		return false
+	}
+	if !isConfirmedDesktopProcess(pr) {
 		return false
 	}
 	pfn := strings.ToLower(strings.TrimSpace(pr.PackageFamilyName))

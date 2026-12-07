@@ -12,6 +12,7 @@ import (
 )
 
 func TestBuildUpstreamURL_ExplicitAPIVersionPaths(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name          string
 		upstream      appcfg.GatewayUpstream
@@ -104,6 +105,7 @@ func TestBuildUpstreamURL_ExplicitAPIVersionPaths(t *testing.T) {
 }
 
 func TestApplyUpstreamHeaders_AnthropicBearerAuth(t *testing.T) {
+	t.Parallel()
 	t.Run("explicit_authorization_header_skips_x_api_key", func(t *testing.T) {
 		req, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", nil)
 		upstream := appcfg.GatewayUpstream{
@@ -164,6 +166,7 @@ func TestApplyUpstreamHeaders_AnthropicBearerAuth(t *testing.T) {
 }
 
 func TestRouterAndServer_CircuitBreakerConfigAndReset(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	cfg := appcfg.GatewayConfig{
 		BreakerThreshold:   2,
@@ -241,6 +244,7 @@ func TestRouterAndServer_CircuitBreakerConfigAndReset(t *testing.T) {
 }
 
 func TestGatewayPreservesCacheAndReasoningTokens(t *testing.T) {
+	t.Parallel()
 	anthUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer sk-ant-tok" || r.Header.Get("x-api-key") != "" || r.Header.Get("X-Anthropic-Auth") != "" {
 			w.WriteHeader(http.StatusUnauthorized)

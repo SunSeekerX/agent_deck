@@ -1,0 +1,290 @@
+{
+  "storage": {
+    "hot_cache": {
+      "analogy": "Lapisan Redis di dalam proses",
+      "desc": "Menggabungkan cache objek Otter v2 S3-FIFO tanpa kunci dengan buffer FastCache di luar heap tanpa GC. Mendukung penyaringan daftar, pencocokan sidik jari agen, dan penggambaran ikon yang responsif pada 60/120 fps.",
+      "metric": "Hit dalam nanodetik · Tanpa jeda GC"
+    },
+    "core_tx": {
+      "analogy": "Inti transaksi MVCC",
+      "desc": "Memuat Turso Rust melalui purego untuk menghilangkan perebutan kunci penulis tunggal. Menyimpan metadata sesi, host SSH, brankas OAuth terenkripsi DPAPI, dan audit perubahan konfigurasi secara terpusat.",
+      "metric": "Penulisan MVCC serentak · Enkripsi DPAPI"
+    },
+    "kv_lsm": {
+      "analogy": "Lapisan KV persisten berkapasitas tinggi",
+      "desc": "Menangani beban baca-tulis intensif dengan kompresi Zstd untuk cache detail percakapan, halaman riwayat gulir terminal, dan buffer tangkapan gateway, sekaligus menjaga kecepatan tulis dan efisiensi disk.",
+      "metric": "Kompresi Zstd langsung · Penulisan cepat"
+    },
+    "columnar": {
+      "analogy": "Analitik ClickHouse tertanam",
+      "desc": "DuckDB 2.0 LTS yang ditautkan statis menganalisis log gateway, latensi P50/P95, biaya 5 jam dan 7 hari, metrik SSH, serta riwayat uji kecepatan, dengan arsip dingin ZSTD Parquet.",
+      "metric": "Analitik kolom langsung · Arsip Parquet"
+    },
+    "hybrid_search": {
+      "analogy": "Pencarian gabungan vektor dan trigram",
+      "desc": "Menggabungkan vektor semantik Alibaba Zvec Proxima 128 dimensi dengan indeks SQLite FTS5 trigram native C melalui RRF, untuk pencarian substring CJK yang tepat dan pencarian makna percakapan lintas agen.",
+      "metric": "Semantik 128 dimensi · Substring CJK tepat"
+    }
+  },
+  "agents": {
+    "claude": "Patch konfigurasi yang mempertahankan komentar, sinkronisasi MCP, sesi JSONL, dan deteksi muat ulang yang hanya menambah",
+    "codex": "ChatGPT OAuth, mulai ulang daemon terkelola, percakapan rollout, dan pembaruan resmi",
+    "gemini": "Deteksi Google OAuth dan Code Assist, pemutaran $rewindTo, serta sinkronisasi MCP/GEMINI.md",
+    "grokbuild": "Pengenalan xAI OIDC, pemeriksaan kanal resmi, dan konversi protokol streaming",
+    "opencode": "Penyuntingan JSONC dengan komentar tetap utuh, indeks SQLite V1/V2, dan pergantian profil penyedia",
+    "kiro": "Deteksi IDE dan CLI, autentikasi Social/IdC, sinkronisasi Steering, dan deteksi muat ulang",
+    "cursor": "Penguraian tiga format percakapan, sinkronisasi Cursor Rules/MCP, dan pemeriksaan API pembaruan resmi",
+    "antigravity": "Pengenalan beberapa jalur autentikasi, pencarian percakapan brain, dan radar perhatian agy CLI",
+    "claude_desktop": "Isolasi proses PE grafis, pengelolaan MCP terpadu, dan pemulihan endpoint resmi sekali klik",
+    "copilot": "Pemeriksaan GitHub OAuth, pelacakan versi npm, dan penemuan di Windows maupun WSL",
+    "cline": "Menemukan pengaturan ekstensi VS Code dan turunannya, menyinkronkan MCP, dan memberi panduan muat ulang",
+    "roo": "Aturan ruang kerja ekstensi, agregasi MCP, dan pergantian profil penyedia dengan cepat",
+    "hermes": "Pemindaian bertahap beberapa sesi SQLite native dan sinkronisasi aturan lintas lingkungan",
+    "pi": "Penemuan konfigurasi otomatis, pemeriksaan npm, dan pengindeksan percakapan",
+    "omp": "Menemukan jalur konfigurasi dan percakapan serta menghubungkan gateway lokal sekali klik",
+    "kimi": "Preset Kimi resmi, patch TOML yang mempertahankan komentar, dan pembaruan sekali klik",
+    "openclaw": "Pengelolaan konfigurasi agen, pergantian penyedia, dan pelacakan rilis npm",
+    "workbuddy": "Deteksi pemasangan desktop, peluncuran cepat, dan pemulihan snapshot",
+    "codebuddy": "Deteksi CLI, pemeriksaan pembaruan, dan penyuntingan konfigurasi visual",
+    "zcode": "Penemuan aplikasi desktop, pemeriksaan GitHub Releases, dan peluncuran cepat",
+    "mcode": "Preset MiniMax bawaan, penghubung gateway, dan snapshot konfigurasi",
+    "dsh": "Preset DeepSeek, patch .env yang mempertahankan komentar, dan pemeriksaan kesehatan",
+    "aider": "Patch atomik YAML/.env, pemeriksaan rilis PyPI, dan pembaruan melalui uv atau pipx",
+    "goose": "Penyuntingan konfigurasi YAML, sinkronisasi MCP, dan deteksi pembaruan GitHub Releases",
+    "vscode_copilot": "Menemukan ekstensi dan MCP tanpa menutup paksa jendela VS Code yang aktif",
+    "continue": "Penguraian konfigurasi model YAML, koneksi gateway lokal, dan pemulihan berdasarkan perbedaan",
+    "kilocode": "Pengelolaan konfigurasi ekstensi, pergantian relay, dan verifikasi muat ulang",
+    "cody": "Menemukan status dan konfigurasi ekstensi dengan perlindungan snapshot terpadu",
+    "windsurf": "Deteksi bentuk IDE, sinkronisasi MCP/Rules, dan peluncuran langsung",
+    "amazon_q": "Pengenalan autentikasi AWS serta pemeriksaan terpadu ekstensi dan CLI",
+    "zed": "Patch JSONC yang mempertahankan komentar, pelacakan GitHub Releases, dan pengelolaan endpoint model"
+  },
+  "protocols": {
+    "anthropic": "Penalaran diperluas, cache prompt, penggunaan alat, dan penerusan Fast-Path tanpa kehilangan data",
+    "openai_responses": "Kompatibilitas native Codex CLI: ringkasan penalaran, alat apply_patch, dan pemetaan instruksi",
+    "openai_chat": "Menghubungkan 22 relay serta Ollama/vLLM lokal dan menormalkan tool_calls serta usage",
+    "gemini": "Mendukung systemInstruction, jejak pemikiran, dan beberapa jalur autentikasi Gemini/Antigravity",
+    "grok_responses": "Kompatibilitas resmi Grok Build CLI dan OIDC dengan konversi aliran penalaran serta panggilan alat",
+    "kiro": "Deteksi Social/IdC, koneksi Canonical IR dua arah, dan pelestarian kolom khusus melalui RawExtras"
+  },
+  "architecture": {
+    "L0": {
+      "name": "Komponen dasar tanpa logika bisnis",
+      "rule": "Tanpa dependensi ke lapisan atas · Hanya dasar teknis",
+      "packages": [
+        "i18n (16 bahasa, O(1))",
+        "uistore (EventBus / Memo)",
+        "formats (JSONC/TOML/YAML/.env)",
+        "filelock (Restart Manager)",
+        "secret_vault (DPAPI/AES-GCM)",
+        "applog (laporan crash dan penghapusan data sensitif)",
+        "winicon (ekstraksi ikon tanpa CGO)",
+        "syspower / netproxy / devnet"
+      ]
+    },
+    "L1": {
+      "name": "Mikrokernel platform dan sistem desain",
+      "rule": "Hanya bergantung pada L0 · Kontrak layanan terbatas dan 17 tema",
+      "packages": [
+        "host (kontrak Feature/Port)",
+        "uikit (komponen GPU MyGo dan tema)",
+        "storage (lima lapisan penyimpanan dan migrasi)",
+        "config (registrasi konfigurasi domain dan snapshot atomik)",
+        "env (penemuan terpadu Windows, WSL, dan SSH)",
+        "updater (versi bilangan bulat dan pembaruan SHA256)",
+        "diagnostics / telemetry / model"
+      ]
+    },
+    "L2": {
+      "name": "Driver yang dapat diganti pada dua sumbu",
+      "rule": "Registri protokol dan agen · Tanpa halaman bisnis",
+      "packages": [
+        "protocols/ir (Canonical IR + Fast-Path)",
+        "protocols/{anthropic,openai,gemini,grok,kiro}",
+        "agents/{claude,codex,gemini,grok,kiro,cursor,opencode,antigravity}",
+        "agents/declarative (23 agen tambahan)",
+        "terminal (ConPTY + Ghostty VT)",
+        "ssh / git (Worktree) / sysnet"
+      ]
+    },
+    "L3": {
+      "name": "20 modul fungsi tanpa impor silang",
+      "rule": "Menghapus satu folder dan satu baris registrasi menghapus fitur tanpa merusak build",
+      "packages": [
+        "agents",
+        "accounts",
+        "sessions",
+        "mcp_sync",
+        "gateway",
+        "quickstart",
+        "terminal",
+        "code_workspace",
+        "chat",
+        "cmd_guide",
+        "cost_ledger",
+        "ssh",
+        "sftp",
+        "env_manager",
+        "network",
+        "disk_lens",
+        "software_manager",
+        "win_tweak",
+        "mcp_server",
+        "settings"
+      ]
+    },
+    "L4": {
+      "name": "Cangkang kerja tipis (di bawah 2.500 baris)",
+      "rule": "Hanya jendela, baki sistem, lapisan, dan palet perintah · Tanpa aturan bisnis",
+      "packages": [
+        "Host jendela dan baki sistem",
+        "Urutan lapisan antarmuka",
+        "Palet perintah Ctrl+K",
+        "Notifikasi global"
+      ]
+    }
+  },
+  "cli": {
+    "portable": "Mode portabel: konfigurasi, DB, cache, dan log diisolasi dalam .\\data\\ di lokasi yang sama",
+    "demo": "Memulai demo gelap terisolasi tanpa menyentuh konfigurasi agen yang sebenarnya",
+    "module": "Membuka pusat terminal; juga mendukung agents, gateway, sessions, dan disk",
+    "mcp_serve": "Server MCP lokal hanya baca melalui stdio untuk pencarian memori lintas agen"
+  },
+  "categories": {
+    "CLI": "CLI",
+    "IDE": "IDE",
+    "Desktop": "Aplikasi desktop",
+    "Extension": "Ekstensi",
+    "Agent": "Agen"
+  },
+  "noAgentMatches": "Tidak ada agen yang cocok. Coba hapus filter.",
+  "eyebrows": {
+    "previews": "TANGKAPAN GPU NATIVE · RESOLUSI GANDA",
+    "bento": "MATRIKS KEMAMPUAN · 20 MODUL MANDIRI",
+    "storage": "MESIN DATA TERTANAM LIMA LAPISAN",
+    "ecosystem": "31 AGEN AI · WINDOWS + WSL + SSH",
+    "architecture": "MONOLIT MODULAR · PEMERIKSAAN GO AST",
+    "download": "RILIS V1 · DUA FORMAT · SHA256 TERVERIFIKASI"
+  },
+  "accessibility": {
+    "navigation": "Navigasi utama",
+    "language": "Bahasa",
+    "menu": "Buka atau tutup menu",
+    "closeInspector": "Tutup detail"
+  },
+  "distribution": {
+    "portable": "Versi portabel",
+    "installer": "Pemasang",
+    "deployment": "Siap untuk Jenkins + Nginx"
+  },
+  "ui": {
+    "freezeLabel": "Jeda",
+    "allForms": "Semua Bentuk",
+    "tierCore": "Inti Tier-1",
+    "pkgsUnit": "paket",
+    "astGuardBadge": "Dijaga oleh Go AST Guard",
+    "dagRule": "Dependensi satu arah: L0 kit → L1 core → L2 drivers → L3 modules → L4 shell",
+    "loadingManifest": "Mengambil manifes rilis terbaru dan checksum SHA256...",
+    "manifestErrorTitle": "Gagal Memuat Manifes Rilis Terverifikasi",
+    "invalidManifestDesc": "Manifest tidak memiliki kolom wajib lengkap atau SHA256 valid sepanjang 64 digit heksadesimal. Unduhan langsung dihentikan sementara.",
+    "networkErrorDesc": "Kanal rilis tidak dapat diakses. Tautan lama tidak digunakan kembali. Coba lagi atau buka GitHub Releases.",
+    "retryLabel": "Coba Lagi",
+    "openGithubReleases": "Buka GitHub Releases",
+    "hotspots": {
+      "nexus_core": {
+        "label": "Inti optik Nexus",
+        "title": "Inti teranyam untuk perutean bintang",
+        "desc": "Menghubungkan enam protokol resmi melalui Canonical IR, meneruskan protokol yang sama tanpa kehilangan data lewat Fast-Path, dan mencatat perpindahan otomatis 429/5xx ke DuckDB.",
+        "metrics": [
+          "Protokol resmi",
+          "Kehilangan transmisi",
+          "Perpindahan otomatis"
+        ]
+      },
+      "storage_stack": {
+        "label": "Lima lapisan data native",
+        "title": "Dasar penyimpanan lokal lima lapisan",
+        "desc": "Pisahkan lapisan dengan penggeser: cache Otter v2, MVCC Turso Rust, KV Pebble v2 Zstd, analitik DuckDB 2.0 LTS, dan pencarian Alibaba Zvec/FTS5 dengan RRF.",
+        "metrics": [
+          "Pemindaian NTFS MFT",
+          "Kecepatan pemindaian WSL",
+          "Brankas terenkripsi"
+        ]
+      },
+      "agent_orbit": {
+        "label": "Delapan agen utama di orbit",
+        "title": "Kelola 31 agen AI secara terpadu",
+        "desc": "Claude Code, Codex, Gemini, Grok Build, OpenCode, Kiro, Cursor, dan Antigravity membentuk delapan driver utama. Tambahan 23 driver menyediakan deteksi tanpa blokir, komentar tetap utuh, dan muat ulang tepat sasaran.",
+        "metrics": [
+          "Agen yang didukung",
+          "Preset penyedia",
+          "Perintah resmi"
+        ]
+      },
+      "gpu_display": {
+        "label": "Layar GPU native melayang",
+        "title": "Ruang kerja GPU native 60/120 fps",
+        "desc": "Go dan MyGo merender tanpa Electron atau WebView2. Mencakup terminal Ghostty VT, kanvas tak terbatas, 17 tema, dan pergantian langsung 16 bahasa termasuk Arab RTL.",
+        "metrics": [
+          "Dependensi WebView2",
+          "Tema bawaan",
+          "Bahasa tanpa mulai ulang"
+        ]
+      }
+    },
+    "bento": {
+      "gatewayTag": "Gateway Multi-Protokol Lokal",
+      "fastPathBadge": "Fast-Path: penerusan tanpa kehilangan data",
+      "canonicalBadge": "Canonical IR: konversi aliran SSE",
+      "gatewayTitle": "Matriks Protokol Resmi 6×6 · Failover Otomatis 429/5xx",
+      "gatewayDesc": "Pilih protokol klien dan penyedia tujuan untuk melihat rute Canonical IR serta pelestarian kolom resmi RawExtras.",
+      "inboundLabel": "Klien Masuk",
+      "targetLabel": "Upstream Tujuan",
+      "patchTag": "Tulis Atomik Aman Komentar",
+      "diffBtn": "Perbedaan",
+      "rawBtn": "JSONC",
+      "patchTitle": "Validasi → Snapshot → Tukar Atomik",
+      "patchComment": "// Mempertahankan komentar pengguna dan hook yang tidak terkait",
+      "patchSnapshotOk": "✓ Snapshot #20261205_1740 · Tanpa konflik kunci Restart Manager",
+      "neverKillsCli": "Tidak Pernah Mematikan CLI Aktif",
+      "terminalTag": "Komandan Terminal & Kanvas Tak Terbatas",
+      "terminalTitle": "ConPTY + Ghostty VT · Kisi pengawasan 2×2",
+      "terminalDesc": "Menjalankan beberapa agen WSL dalam Git Worktrees terisolasi, dengan panel layanan PowerShell dan kanvas tak terbatas yang lancar.",
+      "terminalChips": [
+        "Alt+G Kisi 2×2",
+        "Alt+N Radar perhatian",
+        "Isolasi Git Worktree",
+        "Ctrl+klik ke VS Code"
+      ],
+      "diskTag": "Analisis Disk NTFS $MFT & WSL",
+      "diskTitle": "Baca langsung QD4 $MFT · Pohon Arena tanpa GC",
+      "diskRows": [
+        "Windows C:\\ (3,17 juta simpul / 439 GB)",
+        "Volume NTFS (1,85 juta simpul / 300 GB)",
+        "WSL Ubuntu (376 ribu berkas, pembantu native)"
+      ],
+      "opsTag": "16 Bahasa RTL · SSH/SFTP · Optimasi Win",
+      "opsTitle": "Workstation Ops Lengkap & UX Native Global",
+      "opsDesc": "Pohon SSH, SFTP dua panel dengan Zmodem dan sinkronisasi, 66 alat pengembang, pemindaian perangkat lunak 18 ms, serta pergantian langsung 16 bahasa dengan RTL."
+    }
+  },
+  "themes": {
+    "default": "Default Nyaman Mata",
+    "liquid_glass": "Kaca Cair",
+    "macos": "macOS",
+    "azure": "Langit Biru",
+    "smartisan": "Smartisan",
+    "neon_hk": "Neon HK",
+    "celadon": "Seladon",
+    "cinnabar": "Sinabar",
+    "jade": "Giok Gelap",
+    "indigo": "Indigo",
+    "amber": "Amber",
+    "rouge": "Merah Mawar",
+    "slate": "Batu Tulis Ungu",
+    "zinc": "Seng Minimalis",
+    "emerald": "Zamrud Pinus",
+    "classic": "Biru Klasik",
+    "muted": "Morandi Hangat"
+  }
+}

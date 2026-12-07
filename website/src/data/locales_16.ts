@@ -1,6 +1,4 @@
-import { LOCALE_PACKS_CJK_RTL } from './locale_packs_cjk_rtl'
-import { LOCALE_PACKS_EURO } from './locale_packs_euro'
-import { LOCALE_PACKS_MORE } from './locale_packs_more'
+import { getLocaleDetails, loadLocaleDetails } from './locale_details'
 import { SITE_COPY } from './site_content'
 
 export type AppLocaleCode =
@@ -259,292 +257,67 @@ const BASE_EN: SiteCopyShape = {
   },
 }
 
-const ALL_LOCALE_PACKS: Record<AppLocaleCode, SiteCopyShape> = {
-  'zh-Hans': BASE_ZH_HANS,
-  en: BASE_EN,
-  ...LOCALE_PACKS_CJK_RTL,
-  ...LOCALE_PACKS_EURO,
-  ...LOCALE_PACKS_MORE,
+const packLoaders: Partial<Record<AppLocaleCode, () => Promise<{ default: SiteCopyShape }>>> = {
+  'zh-Hant': () => import('./locale_packs/zh-Hant.json'),
+  ja: () => import('./locale_packs/ja.json'),
+  ko: () => import('./locale_packs/ko.json'),
+  de: () => import('./locale_packs/de.json'),
+  fr: () => import('./locale_packs/fr.json'),
+  es: () => import('./locale_packs/es.json'),
+  'pt-BR': () => import('./locale_packs/pt-BR.json'),
+  ru: () => import('./locale_packs/ru.json'),
+  it: () => import('./locale_packs/it.json'),
+  pl: () => import('./locale_packs/pl.json'),
+  vi: () => import('./locale_packs/vi.json'),
+  id: () => import('./locale_packs/id.json'),
+  tr: () => import('./locale_packs/tr.json'),
+  ar: () => import('./locale_packs/ar.json'),
+}
+
+const loadedPacks = new Map<AppLocaleCode, SiteCopyShape>([
+  ['zh-Hans', BASE_ZH_HANS],
+  ['en', BASE_EN],
+])
+const pendingPacks = new Map<AppLocaleCode, Promise<SiteCopyShape>>()
+
+export function loadLocalePack(code: AppLocaleCode): Promise<SiteCopyShape> {
+  const cached = loadedPacks.get(code)
+  if (cached) return Promise.resolve(cached)
+  const inflight = pendingPacks.get(code)
+  if (inflight) return inflight
+  const loader = packLoaders[code]
+  if (!loader) {
+    return Promise.resolve(BASE_EN)
+  }
+  const next = loader()
+    .then((mod) => {
+      loadedPacks.set(code, mod.default)
+      return mod.default
+    })
+    .finally(() => {
+      pendingPacks.delete(code)
+    })
+  pendingPacks.set(code, next)
+  return next
+}
+
+export async function loadLocaleResources(code: AppLocaleCode): Promise<void> {
+  await Promise.all([loadLocaleDetails(code), loadLocalePack(code)])
 }
 
 export function getLocalizedCopy(code: AppLocaleCode): SiteCopyShape {
-  return ALL_LOCALE_PACKS[code] ?? BASE_EN
-}
-
-// 简体中文 -> 繁体中文（完整覆盖全站数据表与交互卡片中的简体用字与常用术语，消除繁体模式下的简体残留）
-const ZH_HANT_PHRASES: ReadonlyArray<readonly [string, string]> = [
-  ['配置文件', '設定檔'],
-  ['配置', '設定'],
-  ['默认', '預設'],
-  ['软件', '軟體'],
-  ['内存', '記憶體'],
-  ['数据', '資料'],
-  ['网络', '網路'],
-  ['文件', '檔案'],
-  ['恢复', '恢復'],
-  ['复位', '復位'],
-  ['复制', '複製'],
-  ['干净', '乾淨'],
-  ['联系', '聯繫'],
-  ['关系', '關係'],
-  ['系统', '系統'],
-  ['网关', '閘道'],
-  ['屏幕', '螢幕'],
-  ['悬浮屏', '懸浮螢幕'],
-  ['便携', '可攜'],
-  ['卸载', '解除安裝'],
-  ['进程', '處理程序'],
-  ['线程', '執行緒'],
-  ['日志', '日誌'],
-  ['注释', '註解'],
-  ['窗口', '視窗'],
-  ['菜单', '選單'],
-  ['滚轮', '滾輪'],
-  ['拖拽', '拖曳'],
-  ['拉起', '啟動'],
-]
-
-const ZH_HANT_CHAR_MAP: Record<string, string> = {
-  万: '萬',
-  与: '與',
-  专: '專',
-  业: '業',
-  严: '嚴',
-  个: '個',
-  为: '為',
-  义: '義',
-  争: '爭',
-  于: '於',
-  仅: '僅',
-  仓: '倉',
-  优: '優',
-  会: '會',
-  传: '傳',
-  体: '體',
-  储: '儲',
-  关: '關',
-  册: '冊',
-  写: '寫',
-  冲: '衝',
-  净: '淨',
-  准: '準',
-  几: '幾',
-  凭: '憑',
-  击: '擊',
-  删: '刪',
-  别: '別',
-  务: '務',
-  动: '動',
-  区: '區',
-  协: '協',
-  单: '單',
-  卫: '衛',
-  历: '歷',
-  压: '壓',
-  双: '雙',
-  发: '發',
-  变: '變',
-  号: '號',
-  后: '後',
-  启: '啟',
-  响: '響',
-  国: '國',
-  图: '圖',
-  圆: '圓',
-  块: '塊',
-  声: '聲',
-  壳: '殼',
-  处: '處',
-  备: '備',
-  复: '複',
-  头: '頭',
-  实: '實',
-  审: '審',
-  对: '對',
-  层: '層',
-  屉: '屜',
-  并: '並',
-  库: '庫',
-  应: '應',
-  开: '開',
-  弃: '棄',
-  归: '歸',
-  录: '錄',
-  彻: '徹',
-  径: '徑',
-  忆: '憶',
-  态: '態',
-  总: '總',
-  悬: '懸',
-  户: '戶',
-  扩: '擴',
-  扫: '掃',
-  护: '護',
-  拟: '擬',
-  挥: '揮',
-  损: '損',
-  换: '換',
-  据: '據',
-  携: '攜',
-  数: '數',
-  无: '無',
-  旧: '舊',
-  时: '時',
-  暂: '暫',
-  机: '機',
-  杀: '殺',
-  条: '條',
-  极: '極',
-  构: '構',
-  标: '標',
-  栈: '棧',
-  栏: '欄',
-  树: '樹',
-  档: '檔',
-  桥: '橋',
-  检: '檢',
-  测: '測',
-  滚: '滾',
-  灭: '滅',
-  点: '點',
-  热: '熱',
-  独: '獨',
-  环: '環',
-  现: '現',
-  画: '畫',
-  监: '監',
-  盖: '蓋',
-  盘: '盤',
-  码: '碼',
-  础: '礎',
-  确: '確',
-  离: '離',
-  种: '種',
-  积: '積',
-  窑: '窯',
-  竞: '競',
-  笔: '筆',
-  筛: '篩',
-  简: '簡',
-  类: '類',
-  约: '約',
-  级: '級',
-  纯: '純',
-  纳: '納',
-  纹: '紋',
-  线: '線',
-  织: '織',
-  终: '終',
-  经: '經',
-  绘: '繪',
-  绝: '絕',
-  统: '統',
-  续: '續',
-  维: '維',
-  绿: '綠',
-  缓: '緩',
-  编: '編',
-  缝: '縫',
-  缩: '縮',
-  网: '網',
-  联: '聯',
-  胀: '脹',
-  脱: '脫',
-  节: '節',
-  获: '獲',
-  蓝: '藍',
-  补: '補',
-  装: '裝',
-  观: '觀',
-  规: '規',
-  视: '視',
-  触: '觸',
-  计: '計',
-  认: '認',
-  议: '議',
-  记: '記',
-  设: '設',
-  证: '證',
-  识: '識',
-  译: '譯',
-  试: '試',
-  话: '話',
-  详: '詳',
-  语: '語',
-  误: '誤',
-  请: '請',
-  读: '讀',
-  调: '調',
-  负: '負',
-  败: '敗',
-  账: '帳',
-  质: '質',
-  费: '費',
-  赖: '賴',
-  踪: '蹤',
-  轨: '軌',
-  转: '轉',
-  轮: '輪',
-  软: '軟',
-  轴: '軸',
-  载: '載',
-  辑: '輯',
-  输: '輸',
-  达: '達',
-  过: '過',
-  运: '運',
-  进: '進',
-  远: '遠',
-  连: '連',
-  迟: '遲',
-  选: '選',
-  释: '釋',
-  钛: '鈦',
-  铁: '鐵',
-  链: '鏈',
-  锁: '鎖',
-  锤: '錘',
-  键: '鍵',
-  长: '長',
-  闭: '閉',
-  间: '間',
-  队: '隊',
-  阵: '陣',
-  际: '際',
-  险: '險',
-  隐: '隱',
-  韵: '韻',
-  页: '頁',
-  项: '項',
-  顺: '順',
-  顾: '顧',
-  顿: '頓',
-  预: '預',
-  题: '題',
-  风: '風',
-  驱: '驅',
-  驻: '駐',
-  验: '驗',
-  齐: '齊',
-}
-
-export function toZhHant(text: string): string {
-  let out = text
-  for (const [src, dst] of ZH_HANT_PHRASES) {
-    if (out.includes(src)) {
-      out = out.split(src).join(dst)
-    }
+  const base = loadedPacks.get(code)
+  if (!base) {
+    throw new Error(`Locale pack ${code} has not finished loading`)
   }
-  let res = ''
-  for (let i = 0; i < out.length; i++) {
-    const ch = out[i]
-    res += ZH_HANT_CHAR_MAP[ch] ?? ch
+  const { eyebrows } = getLocaleDetails(code)
+  return {
+    ...base,
+    previews: { ...base.previews, eyebrow: eyebrows.previews },
+    bento: { ...base.bento, eyebrow: eyebrows.bento },
+    storage: { ...base.storage, eyebrow: eyebrows.storage },
+    ecosystem: { ...base.ecosystem, eyebrow: eyebrows.ecosystem },
+    architecture: { ...base.architecture, eyebrow: eyebrows.architecture },
+    download: { ...base.download, eyebrow: eyebrows.download },
   }
-  return res
-}
-
-export function pickZhOrEn(localeCode: AppLocaleCode, zh: string, en: string): string {
-  if (localeCode === 'zh-Hans') return zh
-  if (localeCode === 'zh-Hant') return toZhHant(zh)
-  return en
 }

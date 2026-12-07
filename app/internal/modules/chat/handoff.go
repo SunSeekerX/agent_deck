@@ -326,12 +326,17 @@ func RefineHandoffWithGateway(
 //   - kind == "rule": an appendable CLAUDE.md / AGENTS.md rule section;
 //   - kind == "skill": a complete SKILL.md draft with valid YAML frontmatter.
 func BuildRuleOrSkillDraftFromSession(detail model.SessionDetail, kind string) (filename, content string) {
-	pkg := BuildDeterministicHandoff(detail)
+	return BuildRuleOrSkillDraftFromPackage(BuildDeterministicHandoff(detail), detail.Meta.Summary, kind)
+}
+
+// BuildRuleOrSkillDraftFromPackage formats a rule or skill draft directly from a pre-built HandoffPackage,
+// avoiding redundant session scanning when BuildDeterministicHandoff has already been computed.
+func BuildRuleOrSkillDraftFromPackage(pkg HandoffPackage, sessionSummary, kind string) (filename, content string) {
 	slug := sanitizeUnderscoreSlug(firstNonEmptyStr(pkg.Title, pkg.SessionID, "session_workflow"))
 
 	if strings.EqualFold(strings.TrimSpace(kind), "skill") {
 		filename = slug + "/SKILL.md"
-		desc := compactSingleLine(firstNonEmptyStr(detail.Meta.Summary, pkg.Title, "Reusable workflow distilled from an Agent session."), 140)
+		desc := compactSingleLine(firstNonEmptyStr(sessionSummary, pkg.Title, "Reusable workflow distilled from an Agent session."), 140)
 		desc = strings.ReplaceAll(desc, `"`, `'`)
 
 		var b strings.Builder

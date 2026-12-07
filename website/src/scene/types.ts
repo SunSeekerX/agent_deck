@@ -2,9 +2,10 @@ export type CameraPresetId = 'overview' | 'storage' | 'gateway' | 'workstation' 
 export type MaterialModeId = 'obsidian' | 'ceramic' | 'wireframe' | 'hologram'
 export type DisplayScreenId = 'agents_dark' | 'terminal_dark' | 'gateway_dark' | 'software_dark' | 'agents_light' | 'canvas_light'
 export type SiteTheme = 'dark' | 'light'
+export type HotspotId = 'nexus_core' | 'storage_stack' | 'agent_orbit' | 'gpu_display'
 
 export interface HotspotDefinition {
-  id: string
+  id: HotspotId
   preset: CameraPresetId
   waferIndex?: number
   labelZh: string

@@ -8,22 +8,30 @@ import (
 	"agent_deck/assets"
 	"agent_deck/internal/core/config"
 	"agent_deck/internal/kit/i18n"
+	mygostyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-var registerBuiltinFontsOnce sync.Once
+var (
+	registerNunitoFontOnce sync.Once
+	registerRubikFontOnce  sync.Once
+)
 
-// ensureBuiltinRoundedFonts 注册随应用打包的开源 OFL 圆润可变字体（Nunito 覆盖全拉丁/越/俄，Rubik 覆盖阿文圆润连写），
-// 使 12 种非 CJK 语言在任意纯净 Windows 上开箱即享圆润无衬线渲染。
-func ensureBuiltinRoundedFonts() {
-	registerBuiltinFontsOnce.Do(func() {
+// ensureBuiltinRoundedFonts 注册随应用打包的开源 OFL 圆润可变字体：
+// Nunito 覆盖拉丁/越/俄，Rubik 仅在阿拉伯语/RTL 激活时惰性注册，降低启动开销。
+func ensureBuiltinRoundedFonts(locale string) {
+	registerNunitoFontOnce.Do(func() {
 		if len(assets.FontNunitoTTF) > 0 {
 			_ = ui.RegisterFont(assets.FontNunitoTTF, i18n.BuiltinFontNunito)
 		}
-		if len(assets.FontRubikTTF) > 0 {
-			_ = ui.RegisterFont(assets.FontRubikTTF, i18n.BuiltinFontRubik)
-		}
 	})
+	if i18n.IsRTL(locale) || strings.HasPrefix(strings.ToLower(strings.TrimSpace(locale)), "ar") {
+		registerRubikFontOnce.Do(func() {
+			if len(assets.FontRubikTTF) > 0 {
+				_ = ui.RegisterFont(assets.FontRubikTTF, i18n.BuiltinFontRubik)
+			}
+		})
+	}
 }
 
 // MonoFontFamily 优先使用圆润编程等宽字体，自动回退系统等宽字体
@@ -31,7 +39,7 @@ const MonoFontFamily = "Maple Mono NF CN, Cascadia Code, Consolas, monospace"
 
 // FontFamilyForLocale 按字体偏好与当前界面语言返回 DirectWrite 字体栈（保留 CJK 防缺字回退）
 func FontFamilyForLocale(style appcfg.FontStyle, locale string) string {
-	ensureBuiltinRoundedFonts()
+	ensureBuiltinRoundedFonts(locale)
 	switch style {
 	case appcfg.FontGenSen:
 		return "源泉圓體月 M, GenSenRounded2 JP M, 源泉圓體月 R, 圆体-简, 幼圆, Microsoft YaHei UI"
@@ -150,35 +158,35 @@ type ThemePresetMeta struct {
 	GroupID       string
 	Group         string
 	StyleHint     string
-	PreviewBg     ui.Color
-	PreviewCard   ui.Color
-	PreviewAccent ui.Color
+	PreviewBg     mygostyle.Color
+	PreviewCard   mygostyle.Color
+	PreviewAccent mygostyle.Color
 }
 
 // AllThemePresets 保存内置全部 17 套主题的静态元数据基线
 var AllThemePresets = []ThemePresetMeta{
 	// 现代质感
-	{ID: "default", GroupID: "modern", PreviewBg: ui.Hex("#ECEFF4"), PreviewCard: ui.Hex("#F5F7FA"), PreviewAccent: ui.Hex("#2563EB")},
-	{ID: "liquid_glass", GroupID: "modern", PreviewBg: ui.Hex("#DCE9F8"), PreviewCard: ui.Hex("#FFFFFF"), PreviewAccent: ui.Hex("#007AFF")},
-	{ID: "macos", GroupID: "modern", PreviewBg: ui.Hex("#F5F5F7"), PreviewCard: ui.Hex("#FFFFFF"), PreviewAccent: ui.Hex("#007AFF")},
-	{ID: "azure", GroupID: "modern", PreviewBg: ui.Hex("#DFF1FE"), PreviewCard: ui.Hex("#F8FCFF"), PreviewAccent: ui.Hex("#2563EB")},
-	{ID: "smartisan", GroupID: "modern", PreviewBg: ui.Hex("#3C3028"), PreviewCard: ui.Hex("#F5F0EB"), PreviewAccent: ui.Hex("#C0392B")},
-	{ID: "neon_hk", GroupID: "modern", PreviewBg: ui.Hex("#110D1E"), PreviewCard: ui.Hex("#1E1530"), PreviewAccent: ui.Hex("#E63950")},
+	{ID: "default", GroupID: "modern", PreviewBg: mygostyle.Hex("#ECEFF4"), PreviewCard: mygostyle.Hex("#F5F7FA"), PreviewAccent: mygostyle.Hex("#2563EB")},
+	{ID: "liquid_glass", GroupID: "modern", PreviewBg: mygostyle.Hex("#DCE9F8"), PreviewCard: mygostyle.Hex("#FFFFFF"), PreviewAccent: mygostyle.Hex("#007AFF")},
+	{ID: "macos", GroupID: "modern", PreviewBg: mygostyle.Hex("#F5F5F7"), PreviewCard: mygostyle.Hex("#FFFFFF"), PreviewAccent: mygostyle.Hex("#007AFF")},
+	{ID: "azure", GroupID: "modern", PreviewBg: mygostyle.Hex("#DFF1FE"), PreviewCard: mygostyle.Hex("#F8FCFF"), PreviewAccent: mygostyle.Hex("#2563EB")},
+	{ID: "smartisan", GroupID: "modern", PreviewBg: mygostyle.Hex("#3C3028"), PreviewCard: mygostyle.Hex("#F5F0EB"), PreviewAccent: mygostyle.Hex("#C0392B")},
+	{ID: "neon_hk", GroupID: "modern", PreviewBg: mygostyle.Hex("#110D1E"), PreviewCard: mygostyle.Hex("#1E1530"), PreviewAccent: mygostyle.Hex("#E63950")},
 
 	// 国风雅韵
-	{ID: "celadon", GroupID: "guofeng", PreviewBg: ui.Hex("#D4EAEC"), PreviewCard: ui.Hex("#F6FBFC"), PreviewAccent: ui.Hex("#52858A")},
-	{ID: "cinnabar", GroupID: "guofeng", PreviewBg: ui.Hex("#E8DBD5"), PreviewCard: ui.Hex("#F8F0EB"), PreviewAccent: ui.Hex("#B84A4A")},
-	{ID: "jade", GroupID: "guofeng", PreviewBg: ui.Hex("#1F4A30"), PreviewCard: ui.Hex("#356649"), PreviewAccent: ui.Hex("#7EB08C")},
-	{ID: "indigo", GroupID: "guofeng", PreviewBg: ui.Hex("#F0ECE4"), PreviewCard: ui.Hex("#FFFDF8"), PreviewAccent: ui.Hex("#3A5A8C")},
-	{ID: "amber", GroupID: "guofeng", PreviewBg: ui.Hex("#F0E4CC"), PreviewCard: ui.Hex("#FFFAEB"), PreviewAccent: ui.Hex("#C49A3A")},
-	{ID: "rouge", GroupID: "guofeng", PreviewBg: ui.Hex("#FCE8EC"), PreviewCard: ui.Hex("#FFFCFE"), PreviewAccent: ui.Hex("#B85A6A")},
+	{ID: "celadon", GroupID: "guofeng", PreviewBg: mygostyle.Hex("#D4EAEC"), PreviewCard: mygostyle.Hex("#F6FBFC"), PreviewAccent: mygostyle.Hex("#52858A")},
+	{ID: "cinnabar", GroupID: "guofeng", PreviewBg: mygostyle.Hex("#E8DBD5"), PreviewCard: mygostyle.Hex("#F8F0EB"), PreviewAccent: mygostyle.Hex("#B84A4A")},
+	{ID: "jade", GroupID: "guofeng", PreviewBg: mygostyle.Hex("#1F4A30"), PreviewCard: mygostyle.Hex("#356649"), PreviewAccent: mygostyle.Hex("#7EB08C")},
+	{ID: "indigo", GroupID: "guofeng", PreviewBg: mygostyle.Hex("#F0ECE4"), PreviewCard: mygostyle.Hex("#FFFDF8"), PreviewAccent: mygostyle.Hex("#3A5A8C")},
+	{ID: "amber", GroupID: "guofeng", PreviewBg: mygostyle.Hex("#F0E4CC"), PreviewCard: mygostyle.Hex("#FFFAEB"), PreviewAccent: mygostyle.Hex("#C49A3A")},
+	{ID: "rouge", GroupID: "guofeng", PreviewBg: mygostyle.Hex("#FCE8EC"), PreviewCard: mygostyle.Hex("#FFFCFE"), PreviewAccent: mygostyle.Hex("#B85A6A")},
 
 	// 管理端经典
-	{ID: "slate", GroupID: "classic", PreviewBg: ui.Hex("#1E293B"), PreviewCard: ui.Hex("#F6F7F9"), PreviewAccent: ui.Hex("#585CE5")},
-	{ID: "zinc", GroupID: "classic", PreviewBg: ui.Hex("#E2E3E7"), PreviewCard: ui.Hex("#F2F2F4"), PreviewAccent: ui.Hex("#32353E")},
-	{ID: "emerald", GroupID: "classic", PreviewBg: ui.Hex("#192D24"), PreviewCard: ui.Hex("#EEF4F0"), PreviewAccent: ui.Hex("#167554")},
-	{ID: "classic", GroupID: "classic", PreviewBg: ui.Hex("#283647"), PreviewCard: ui.Hex("#F2F4F7"), PreviewAccent: ui.Hex("#1F64BA")},
-	{ID: "muted", GroupID: "classic", PreviewBg: ui.Hex("#282522"), PreviewCard: ui.Hex("#F3F0EA"), PreviewAccent: ui.Hex("#675E56")},
+	{ID: "slate", GroupID: "classic", PreviewBg: mygostyle.Hex("#1E293B"), PreviewCard: mygostyle.Hex("#F6F7F9"), PreviewAccent: mygostyle.Hex("#585CE5")},
+	{ID: "zinc", GroupID: "classic", PreviewBg: mygostyle.Hex("#E2E3E7"), PreviewCard: mygostyle.Hex("#F2F2F4"), PreviewAccent: mygostyle.Hex("#32353E")},
+	{ID: "emerald", GroupID: "classic", PreviewBg: mygostyle.Hex("#192D24"), PreviewCard: mygostyle.Hex("#EEF4F0"), PreviewAccent: mygostyle.Hex("#167554")},
+	{ID: "classic", GroupID: "classic", PreviewBg: mygostyle.Hex("#283647"), PreviewCard: mygostyle.Hex("#F2F4F7"), PreviewAccent: mygostyle.Hex("#1F64BA")},
+	{ID: "muted", GroupID: "classic", PreviewBg: mygostyle.Hex("#282522"), PreviewCard: mygostyle.Hex("#F3F0EA"), PreviewAccent: mygostyle.Hex("#675E56")},
 }
 
 // ThemePresetGroups 返回稳定主题分组 ID 顺序，用于设置抽屉井然展示全部主题
@@ -263,94 +271,95 @@ type Palette struct {
 	CardShadowBlur float32
 
 	// 背景层级：避免日间大面积刺眼纯白与夜间高反差死黑
-	Canvas       ui.Color
-	Rail         ui.Color
-	TopBar       ui.Color
-	Card         ui.Color
-	CardHover    ui.Color
-	CardSelected ui.Color
-	SurfaceSub   ui.Color
-	Input        ui.Color
-	InputFocus   ui.Color
-	Drawer       ui.Color
-	StatusBar    ui.Color
-	CodeBg       ui.Color
+	Canvas       mygostyle.Color
+	Rail         mygostyle.Color
+	TopBar       mygostyle.Color
+	Card         mygostyle.Color
+	CardHover    mygostyle.Color
+	CardSelected mygostyle.Color
+	SurfaceSub   mygostyle.Color
+	Input        mygostyle.Color
+	InputFocus   mygostyle.Color
+	Drawer       mygostyle.Color
+	StatusBar    mygostyle.Color
+	CodeBg       mygostyle.Color
 
 	// 主侧边栏独立视觉体系（锤子胡桃木、岩灰紫/松烟绿/经典蓝/莫兰迪深色对比侧栏）
 	NavDark          bool
-	NavBg            ui.Color
-	NavGradFrom      ui.Color
-	NavGradTo        ui.Color
-	NavText          ui.Color
-	NavTextSecondary ui.Color
-	NavTextMuted     ui.Color
-	NavActiveBg      ui.Color
-	NavActiveBorder  ui.Color
-	NavActiveText    ui.Color
-	NavActiveAccent  ui.Color
-	NavHoverBg       ui.Color
-	NavDivider       ui.Color
-	NavBadgeBg       ui.Color
-	NavBadgeFg       ui.Color
+	NavBg            mygostyle.Color
+	NavGradFrom      mygostyle.Color
+	NavGradTo        mygostyle.Color
+	NavText          mygostyle.Color
+	NavTextSecondary mygostyle.Color
+	NavTextMuted     mygostyle.Color
+	NavActiveBg      mygostyle.Color
+	NavActiveBorder  mygostyle.Color
+	NavActiveText    mygostyle.Color
+	NavActiveAccent  mygostyle.Color
+	NavHoverBg       mygostyle.Color
+	NavDivider       mygostyle.Color
+	NavBadgeBg       mygostyle.Color
+	NavBadgeFg       mygostyle.Color
 
 	// 原生 GPU 材质、光晕与纹饰令牌
 	CardDecor        string
-	CanvasGradFrom   ui.Color
-	CanvasGradTo     ui.Color
-	Orb1             ui.Color
-	Orb2             ui.Color
-	Orb3             ui.Color
-	CardGradTop      ui.Color
-	CardGradBottom   ui.Color
-	CardBorderGrad   ui.Color
+	CanvasGradFrom   mygostyle.Color
+	CanvasGradTo     mygostyle.Color
+	Orb1             mygostyle.Color
+	Orb2             mygostyle.Color
+	Orb3             mygostyle.Color
+	CardGradTop      mygostyle.Color
+	CardGradBottom   mygostyle.Color
+	CardBorderGrad   mygostyle.Color
 	CardDashedBorder bool
 	CardBlurRadius   float32
 	DrawerBlurRadius float32
 	UseLiquidGlass   bool
-	InputInsetShadow ui.Color
-	PrimaryGradTop   ui.Color
-	PrimaryBorder    ui.Color
-	OrnamentColor    ui.Color
-	OrnamentAltColor ui.Color
+	InputInsetShadow mygostyle.Color
+	PrimaryGradTop   mygostyle.Color
+	PrimaryBorder    mygostyle.Color
+	OrnamentColor    mygostyle.Color
+	OrnamentAltColor mygostyle.Color
 
 	// 描边与分隔线
-	Border       ui.Color
-	BorderStrong ui.Color
-	BorderAccent ui.Color
-	InnerGlow    ui.Color
-	Divider      ui.Color
+	Border       mygostyle.Color
+	BorderStrong mygostyle.Color
+	BorderAccent mygostyle.Color
+	InnerGlow    mygostyle.Color
+	Divider      mygostyle.Color
 
 	// 文字层级
-	Text          ui.Color
-	TextSecondary ui.Color
-	TextMuted     ui.Color
+	Text          mygostyle.Color
+	TextSecondary mygostyle.Color
+	TextMuted     mygostyle.Color
 
 	// 次世代科技强调色
-	Accent        ui.Color
-	AccentHover   ui.Color
-	AccentPressed ui.Color
-	AccentSoft    ui.Color
-	AccentBorder  ui.Color
-	AccentText    ui.Color
-	AccentGradEnd ui.Color
+	Accent         mygostyle.Color
+	AccentHover    mygostyle.Color
+	AccentPressed  mygostyle.Color
+	AccentSoft     mygostyle.Color
+	AccentBorder   mygostyle.Color
+	AccentText     mygostyle.Color
+	AccentGradEnd  mygostyle.Color
+	AccentActiveFG mygostyle.Color
 
 	// 语义色（金额/健康绿、数量/信息蓝、耗时青、警告琥珀、错误红、思考紫）
-	Cyan        ui.Color
-	CyanSoft    ui.Color
-	Success     ui.Color
-	SuccessSoft ui.Color
-	Warning     ui.Color
-	WarningSoft ui.Color
-	Danger      ui.Color
-	DangerSoft  ui.Color
-	Purple      ui.Color
-	PurpleSoft  ui.Color
+	Cyan        mygostyle.Color
+	CyanSoft    mygostyle.Color
+	Success     mygostyle.Color
+	SuccessSoft mygostyle.Color
+	Warning     mygostyle.Color
+	WarningSoft mygostyle.Color
+	Danger      mygostyle.Color
+	DangerSoft  mygostyle.Color
+	Purple      mygostyle.Color
+	PurpleSoft  mygostyle.Color
 
 	// 遮罩与阴影
-	ShadowCard   ui.Color
-	ShadowHover  ui.Color
-	ShadowDrawer ui.Color
-	Backdrop     ui.Color
+	ShadowCard   mygostyle.Color
+	ShadowHover  mygostyle.Color
+	ShadowDrawer mygostyle.Color
+	Backdrop     mygostyle.Color
 }
 
 // FS 将基准字号按当前用户配置的界面字号比例缩放（默认 14px 时原样返回）
@@ -415,56 +424,56 @@ func SoftLightPalette() Palette {
 		FontScale: 1,
 		MonoFont:  MonoFontFamily,
 
-		Canvas:       ui.Hex("#ECEFF4"),
-		Rail:         ui.Hex("#E4E8F0"),
-		TopBar:       ui.Hex("#ECEFF4"),
-		Card:         ui.Hex("#F5F7FA"),
-		CardHover:    ui.Hex("#FAFBFD"),
-		CardSelected: ui.Hex("#EDF3FC"),
-		SurfaceSub:   ui.Hex("#E7ECF3"),
-		Input:        ui.Hex("#E5E9F1"),
-		InputFocus:   ui.Hex("#F7F9FC"),
-		Drawer:       ui.Hex("#F2F4F8"),
-		StatusBar:    ui.Hex("#E5E9F0"),
-		CodeBg:       ui.Hex("#EAEFF6"),
+		Canvas:       mygostyle.Hex("#ECEFF4"),
+		Rail:         mygostyle.Hex("#E4E8F0"),
+		TopBar:       mygostyle.Hex("#ECEFF4"),
+		Card:         mygostyle.Hex("#F5F7FA"),
+		CardHover:    mygostyle.Hex("#FAFBFD"),
+		CardSelected: mygostyle.Hex("#EDF3FC"),
+		SurfaceSub:   mygostyle.Hex("#E7ECF3"),
+		Input:        mygostyle.Hex("#E5E9F1"),
+		InputFocus:   mygostyle.Hex("#F7F9FC"),
+		Drawer:       mygostyle.Hex("#F2F4F8"),
+		StatusBar:    mygostyle.Hex("#E5E9F0"),
+		CodeBg:       mygostyle.Hex("#EAEFF6"),
 
-		Border:       ui.Hex("#D5DCE7"),
-		BorderStrong: ui.Hex("#C1CCDC"),
-		BorderAccent: ui.RGBA(37, 99, 235, 0.45),
-		InnerGlow:    ui.RGBA(255, 255, 255, 0.72),
-		Divider:      ui.Hex("#D8DFEA"),
+		Border:       mygostyle.Hex("#D5DCE7"),
+		BorderStrong: mygostyle.Hex("#C1CCDC"),
+		BorderAccent: mygostyle.RGBA(37, 99, 235, 0.45),
+		InnerGlow:    mygostyle.RGBA(255, 255, 255, 0.72),
+		Divider:      mygostyle.Hex("#D8DFEA"),
 
-		Text:          ui.Hex("#1B2230"),
-		TextSecondary: ui.Hex("#4D596E"),
-		TextMuted:     ui.Hex("#748096"),
+		Text:          mygostyle.Hex("#1B2230"),
+		TextSecondary: mygostyle.Hex("#4D596E"),
+		TextMuted:     mygostyle.Hex("#748096"),
 
-		Accent:        ui.Hex("#2563EB"),
-		AccentHover:   ui.Hex("#1D4ED8"),
-		AccentPressed: ui.Hex("#1E40AF"),
-		AccentSoft:    ui.RGBA(37, 99, 235, 0.10),
-		AccentBorder:  ui.RGBA(37, 99, 235, 0.28),
-		AccentText:    ui.Hex("#F8FAFC"),
-		AccentGradEnd: ui.Hex("#0284C7"),
+		Accent:        mygostyle.Hex("#2563EB"),
+		AccentHover:   mygostyle.Hex("#1D4ED8"),
+		AccentPressed: mygostyle.Hex("#1E40AF"),
+		AccentSoft:    mygostyle.RGBA(37, 99, 235, 0.10),
+		AccentBorder:  mygostyle.RGBA(37, 99, 235, 0.28),
+		AccentText:    mygostyle.Hex("#F8FAFC"),
+		AccentGradEnd: mygostyle.Hex("#0284C7"),
 
-		Cyan:        ui.Hex("#0369A1"),
-		CyanSoft:    ui.RGBA(2, 132, 199, 0.11),
-		Success:     ui.Hex("#0E8A5D"),
-		SuccessSoft: ui.RGBA(14, 138, 93, 0.12),
-		Warning:     ui.Hex("#B45309"),
-		WarningSoft: ui.RGBA(217, 119, 6, 0.13),
-		Danger:      ui.Hex("#C81E1E"),
-		DangerSoft:  ui.RGBA(220, 38, 38, 0.11),
-		Purple:      ui.Hex("#6D28D9"),
-		PurpleSoft:  ui.RGBA(109, 40, 217, 0.10),
+		Cyan:        mygostyle.Hex("#0369A1"),
+		CyanSoft:    mygostyle.RGBA(2, 132, 199, 0.11),
+		Success:     mygostyle.Hex("#0E8A5D"),
+		SuccessSoft: mygostyle.RGBA(14, 138, 93, 0.12),
+		Warning:     mygostyle.Hex("#B45309"),
+		WarningSoft: mygostyle.RGBA(217, 119, 6, 0.13),
+		Danger:      mygostyle.Hex("#C81E1E"),
+		DangerSoft:  mygostyle.RGBA(220, 38, 38, 0.11),
+		Purple:      mygostyle.Hex("#6D28D9"),
+		PurpleSoft:  mygostyle.RGBA(109, 40, 217, 0.10),
 
-		ShadowCard:   ui.RGBA(15, 23, 42, 0.045),
-		ShadowHover:  ui.RGBA(37, 99, 235, 0.10),
-		ShadowDrawer: ui.RGBA(15, 23, 42, 0.14),
-		Backdrop:     ui.RGBA(15, 23, 42, 0.24),
+		ShadowCard:   mygostyle.RGBA(15, 23, 42, 0.045),
+		ShadowHover:  mygostyle.RGBA(37, 99, 235, 0.10),
+		ShadowDrawer: mygostyle.RGBA(15, 23, 42, 0.14),
+		Backdrop:     mygostyle.RGBA(15, 23, 42, 0.24),
 	}, "default")
 }
 
-// ObsidianDarkPalette 返回深邃曜石蓝灰护眼夜间色板
+// ObsidianDarkPalette 返回深邃曜石蓝灰护眼夜间色板（全层级 WCAG AA 高对比可读）
 func ObsidianDarkPalette() Palette {
 	return finalizeThemeMorphology(Palette{
 		PresetID:  "default",
@@ -473,64 +482,83 @@ func ObsidianDarkPalette() Palette {
 		FontScale: 1,
 		MonoFont:  MonoFontFamily,
 
-		Canvas:       ui.Hex("#0E121A"),
-		Rail:         ui.Hex("#0A0D14"),
-		TopBar:       ui.Hex("#0E121A"),
-		Card:         ui.Hex("#151B27"),
-		CardHover:    ui.Hex("#1B2333"),
-		CardSelected: ui.Hex("#172336"),
-		SurfaceSub:   ui.Hex("#1A2232"),
-		Input:        ui.Hex("#111722"),
-		InputFocus:   ui.Hex("#161E2D"),
-		Drawer:       ui.Hex("#121824"),
-		StatusBar:    ui.Hex("#0A0E16"),
-		CodeBg:       ui.Hex("#101622"),
+		Canvas:       mygostyle.Hex("#141925"),
+		Rail:         mygostyle.Hex("#111622"),
+		TopBar:       mygostyle.Hex("#141925"),
+		Card:         mygostyle.Hex("#1C2333"),
+		CardHover:    mygostyle.Hex("#263147"),
+		CardSelected: mygostyle.Hex("#1F3352"),
+		SurfaceSub:   mygostyle.Hex("#222B3E"),
+		Input:        mygostyle.Hex("#0F141F"),
+		InputFocus:   mygostyle.Hex("#172033"),
+		Drawer:       mygostyle.Hex("#192030"),
+		StatusBar:    mygostyle.Hex("#111622"),
+		CodeBg:       mygostyle.Hex("#121824"),
 
-		Border:       ui.Hex("#232C3E"),
-		BorderStrong: ui.Hex("#323F58"),
-		BorderAccent: ui.RGBA(56, 189, 248, 0.45),
-		InnerGlow:    ui.RGBA(255, 255, 255, 0.065),
-		Divider:      ui.Hex("#1E2636"),
+		Border:       mygostyle.Hex("#34415A"),
+		BorderStrong: mygostyle.Hex("#495B7D"),
+		BorderAccent: mygostyle.RGBA(96, 165, 250, 0.58),
+		InnerGlow:    mygostyle.RGBA(255, 255, 255, 0.085),
+		Divider:      mygostyle.Hex("#2B354B"),
 
-		Text:          ui.Hex("#E2E8F2"),
-		TextSecondary: ui.Hex("#95A2B8"),
-		TextMuted:     ui.Hex("#66748D"),
+		Text:          mygostyle.Hex("#EEF3FA"),
+		TextSecondary: mygostyle.Hex("#C2CEE0"),
+		TextMuted:     mygostyle.Hex("#96A7C2"),
 
-		Accent:        ui.Hex("#3B82F6"),
-		AccentHover:   ui.Hex("#60A5FA"),
-		AccentPressed: ui.Hex("#2563EB"),
-		AccentSoft:    ui.RGBA(56, 189, 248, 0.13),
-		AccentBorder:  ui.RGBA(56, 189, 248, 0.30),
-		AccentText:    ui.Hex("#F8FAFC"),
-		AccentGradEnd: ui.Hex("#0EA5E9"),
+		Accent:        mygostyle.Hex("#3B82F6"),
+		AccentHover:   mygostyle.Hex("#73B3FF"),
+		AccentPressed: mygostyle.Hex("#2563EB"),
+		AccentSoft:    mygostyle.RGBA(96, 165, 250, 0.18),
+		AccentBorder:  mygostyle.RGBA(96, 165, 250, 0.48),
+		AccentText:    mygostyle.Hex("#FFFFFF"),
+		AccentGradEnd: mygostyle.Hex("#2563EB"),
 
-		Cyan:        ui.Hex("#38BDF8"),
-		CyanSoft:    ui.RGBA(56, 189, 248, 0.13),
-		Success:     ui.Hex("#34D399"),
-		SuccessSoft: ui.RGBA(52, 211, 153, 0.14),
-		Warning:     ui.Hex("#FBBF24"),
-		WarningSoft: ui.RGBA(251, 191, 36, 0.14),
-		Danger:      ui.Hex("#F87171"),
-		DangerSoft:  ui.RGBA(248, 113, 113, 0.14),
-		Purple:      ui.Hex("#C084FC"),
-		PurpleSoft:  ui.RGBA(192, 132, 252, 0.14),
+		Cyan:        mygostyle.Hex("#56CCF2"),
+		CyanSoft:    mygostyle.RGBA(86, 204, 242, 0.17),
+		Success:     mygostyle.Hex("#4ADE80"),
+		SuccessSoft: mygostyle.RGBA(74, 222, 128, 0.17),
+		Warning:     mygostyle.Hex("#FCD34D"),
+		WarningSoft: mygostyle.RGBA(252, 211, 77, 0.17),
+		Danger:      mygostyle.Hex("#FB7185"),
+		DangerSoft:  mygostyle.RGBA(251, 113, 133, 0.18),
+		Purple:      mygostyle.Hex("#C4B5FD"),
+		PurpleSoft:  mygostyle.RGBA(196, 181, 253, 0.17),
 
-		ShadowCard:   ui.RGBA(0, 0, 0, 0.24),
-		ShadowHover:  ui.RGBA(56, 189, 248, 0.14),
-		ShadowDrawer: ui.RGBA(0, 0, 0, 0.48),
-		Backdrop:     ui.RGBA(2, 6, 15, 0.54),
+		ShadowCard:   mygostyle.RGBA(0, 0, 0, 0.28),
+		ShadowHover:  mygostyle.RGBA(96, 165, 250, 0.18),
+		ShadowDrawer: mygostyle.RGBA(0, 0, 0, 0.52),
+		Backdrop:     mygostyle.RGBA(2, 6, 15, 0.58),
 	}, "default")
 }
+
+type paletteCacheKey struct {
+	id         string
+	dark       bool
+	brightness int
+}
+
+var (
+	paletteCacheMu sync.RWMutex
+	paletteCache   = map[paletteCacheKey]Palette{}
+)
 
 // PaletteFor 按明暗状态返回默认护眼色板（保持向后兼容）
 func PaletteFor(dark bool) Palette {
 	return PaletteForOptions("default", dark, appcfg.DefaultThemeBrightness)
 }
 
-// PaletteForOptions 按主题预设、日夜模式与亮度百分比生成完整原生 GPU 色板与材质令牌
+// PaletteForOptions 按主题预设、日夜模式与亮度百分比生成完整原生 GPU 色板与材质令牌（按值键缓存并返回副本）
 func PaletteForOptions(preset string, dark bool, brightness int) Palette {
 	id := normalizePresetKey(preset)
 	brightness = appcfg.ClampThemeBrightness(brightness)
+	key := paletteCacheKey{id: id, dark: dark, brightness: brightness}
+
+	paletteCacheMu.RLock()
+	if cached, ok := paletteCache[key]; ok {
+		paletteCacheMu.RUnlock()
+		return cached
+	}
+	paletteCacheMu.RUnlock()
 
 	var p Palette
 	if id == "default" {
@@ -539,44 +567,38 @@ func PaletteForOptions(preset string, dark bool, brightness int) Palette {
 		} else {
 			p = SoftLightPalette()
 		}
-		p.PresetID = "default"
-		p = finalizeThemeMorphology(p, "default")
-		return applyBrightness(p, brightness)
+		p = applyBrightness(p, brightness)
+	} else if spec, ok := lookupThemeSpec(id, dark); !ok {
+		return PaletteForOptions("default", dark, brightness)
+	} else {
+		p = buildPaletteFromSpec(spec)
+		p.PresetID = id
+		p = finalizeThemeMorphology(p, id)
+		p = applyBrightness(p, brightness)
 	}
 
-	spec, ok := lookupThemeSpec(id, dark)
-	if !ok {
-		if dark {
-			p = ObsidianDarkPalette()
-		} else {
-			p = SoftLightPalette()
-		}
-		p.PresetID = "default"
-		p = finalizeThemeMorphology(p, "default")
-		return applyBrightness(p, brightness)
-	}
-	p = buildPaletteFromSpec(spec)
-	p.PresetID = id
-	p = finalizeThemeMorphology(p, id)
-	return applyBrightness(p, brightness)
+	paletteCacheMu.Lock()
+	paletteCache[key] = p
+	paletteCacheMu.Unlock()
+	return p
 }
 
 type themeColorSpec struct {
 	Dark          bool
 	Radius        float32
-	Canvas        ui.Color
-	Rail          ui.Color
-	Card          ui.Color
-	Border        ui.Color
-	Text          ui.Color
-	TextSecondary ui.Color
-	Accent        ui.Color
-	AccentHover   ui.Color
-	AccentGradEnd ui.Color
-	InnerGlow     ui.Color
-	Success       ui.Color
-	Warning       ui.Color
-	Danger        ui.Color
+	Canvas        mygostyle.Color
+	Rail          mygostyle.Color
+	Card          mygostyle.Color
+	Border        mygostyle.Color
+	Text          mygostyle.Color
+	TextSecondary mygostyle.Color
+	Accent        mygostyle.Color
+	AccentHover   mygostyle.Color
+	AccentGradEnd mygostyle.Color
+	InnerGlow     mygostyle.Color
+	Success       mygostyle.Color
+	Warning       mygostyle.Color
+	Danger        mygostyle.Color
 }
 
 func lookupThemeSpec(id string, dark bool) (themeColorSpec, bool) {
@@ -584,383 +606,383 @@ func lookupThemeSpec(id string, dark bool) (themeColorSpec, bool) {
 	// 现代质感主题
 	case "liquid_glass":
 		if !dark {
-			canvas := ui.Hex("#ECF1F6")
-			card := ui.RGBA(255, 255, 255, 0.78).Over(canvas)
+			canvas := mygostyle.Hex("#ECF1F6")
+			card := mygostyle.RGBA(255, 255, 255, 0.78).Over(canvas)
 			return themeColorSpec{
 				Dark:          false,
 				Radius:        10,
 				Canvas:        canvas,
-				Rail:          ui.Hex("#E3EAF2"),
+				Rail:          mygostyle.Hex("#E3EAF2"),
 				Card:          card,
-				Border:        ui.RGBA(148, 168, 192, 0.44).Over(card),
-				Text:          ui.Hex("#0A1628"),
-				TextSecondary: ui.Hex("#3A4A66"),
-				Accent:        ui.Hex("#007AFF"),
-				AccentHover:   ui.Hex("#0066D6"),
-				AccentGradEnd: ui.Hex("#0EA5E9"),
-				InnerGlow:     ui.RGBA(255, 255, 255, 0.88),
+				Border:        mygostyle.RGBA(148, 168, 192, 0.44).Over(card),
+				Text:          mygostyle.Hex("#0A1628"),
+				TextSecondary: mygostyle.Hex("#3A4A66"),
+				Accent:        mygostyle.Hex("#007AFF"),
+				AccentHover:   mygostyle.Hex("#0066D6"),
+				AccentGradEnd: mygostyle.Hex("#0EA5E9"),
+				InnerGlow:     mygostyle.RGBA(255, 255, 255, 0.88),
 			}, true
 		}
-		canvas := ui.Hex("#0C1218")
-		card := ui.RGBA(22, 32, 48, 0.84).Over(canvas)
+		canvas := mygostyle.Hex("#0C1218")
+		card := mygostyle.RGBA(22, 32, 48, 0.84).Over(canvas)
 		return themeColorSpec{
 			Dark:          true,
 			Radius:        10,
 			Canvas:        canvas,
-			Rail:          ui.Hex("#090E14"),
+			Rail:          mygostyle.Hex("#090E14"),
 			Card:          card,
-			Border:        ui.RGBA(180, 210, 255, 0.26).Over(card),
-			Text:          ui.Hex("#F5F9FF"),
-			TextSecondary: ui.Hex("#B8C9E2"),
-			Accent:        ui.Hex("#0A84FF"),
-			AccentHover:   ui.Hex("#409CFF"),
-			AccentGradEnd: ui.Hex("#38BDF8"),
-			InnerGlow:     ui.RGBA(200, 230, 255, 0.16),
+			Border:        mygostyle.RGBA(180, 210, 255, 0.26).Over(card),
+			Text:          mygostyle.Hex("#F5F9FF"),
+			TextSecondary: mygostyle.Hex("#B8C9E2"),
+			Accent:        mygostyle.Hex("#0A84FF"),
+			AccentHover:   mygostyle.Hex("#409CFF"),
+			AccentGradEnd: mygostyle.Hex("#38BDF8"),
+			InnerGlow:     mygostyle.RGBA(200, 230, 255, 0.16),
 		}, true
 
 	case "macos":
 		if !dark {
-			canvas := ui.Hex("#EFEFF2")
-			card := ui.Hex("#F9F9FB")
+			canvas := mygostyle.Hex("#EFEFF2")
+			card := mygostyle.Hex("#F9F9FB")
 			return themeColorSpec{
 				Dark:          false,
 				Radius:        9,
 				Canvas:        canvas,
-				Rail:          ui.Hex("#E6E6EB"),
+				Rail:          mygostyle.Hex("#E6E6EB"),
 				Card:          card,
-				Border:        ui.Hex("#D4D4DA"),
-				Text:          ui.Hex("#1D1D1F"),
-				TextSecondary: ui.Hex("#636369"),
-				Accent:        ui.Hex("#007AFF"),
-				AccentHover:   ui.Hex("#0066D6"),
-				AccentGradEnd: ui.Hex("#3B82F6"),
+				Border:        mygostyle.Hex("#D4D4DA"),
+				Text:          mygostyle.Hex("#1D1D1F"),
+				TextSecondary: mygostyle.Hex("#636369"),
+				Accent:        mygostyle.Hex("#007AFF"),
+				AccentHover:   mygostyle.Hex("#0066D6"),
+				AccentGradEnd: mygostyle.Hex("#3B82F6"),
 			}, true
 		}
 		return themeColorSpec{
 			Dark:          true,
 			Radius:        9,
-			Canvas:        ui.Hex("#161618"),
-			Rail:          ui.Hex("#111113"),
-			Card:          ui.Hex("#1E1E21"),
-			Border:        ui.Hex("#323237"),
-			Text:          ui.Hex("#F5F5F7"),
-			TextSecondary: ui.Hex("#98989D"),
-			Accent:        ui.Hex("#0A84FF"),
-			AccentHover:   ui.Hex("#409CFF"),
-			AccentGradEnd: ui.Hex("#60A5FA"),
+			Canvas:        mygostyle.Hex("#161618"),
+			Rail:          mygostyle.Hex("#111113"),
+			Card:          mygostyle.Hex("#1E1E21"),
+			Border:        mygostyle.Hex("#323237"),
+			Text:          mygostyle.Hex("#F5F5F7"),
+			TextSecondary: mygostyle.Hex("#98989D"),
+			Accent:        mygostyle.Hex("#0A84FF"),
+			AccentHover:   mygostyle.Hex("#409CFF"),
+			AccentGradEnd: mygostyle.Hex("#60A5FA"),
 		}, true
 
 	case "azure":
 		if !dark {
-			canvas := ui.Hex("#E8F4FE")
-			card := ui.RGBA(255, 255, 255, 0.85).Over(canvas)
+			canvas := mygostyle.Hex("#E8F4FE")
+			card := mygostyle.RGBA(255, 255, 255, 0.85).Over(canvas)
 			return themeColorSpec{
 				Dark:          false,
 				Radius:        9,
 				Canvas:        canvas,
-				Rail:          ui.Hex("#DCEEFB"),
+				Rail:          mygostyle.Hex("#DCEEFB"),
 				Card:          card,
-				Border:        ui.RGBA(37, 99, 235, 0.22).Over(card),
-				Text:          ui.Hex("#1E3A5F"),
-				TextSecondary: ui.Hex("#556E8A"),
-				Accent:        ui.Hex("#2563EB"),
-				AccentHover:   ui.Hex("#1D4ED8"),
-				AccentGradEnd: ui.Hex("#3B82F6"),
+				Border:        mygostyle.RGBA(37, 99, 235, 0.22).Over(card),
+				Text:          mygostyle.Hex("#1E3A5F"),
+				TextSecondary: mygostyle.Hex("#556E8A"),
+				Accent:        mygostyle.Hex("#2563EB"),
+				AccentHover:   mygostyle.Hex("#1D4ED8"),
+				AccentGradEnd: mygostyle.Hex("#3B82F6"),
 			}, true
 		}
-		canvas := ui.Hex("#141B30")
-		card := ui.RGBA(30, 38, 60, 0.82).Over(canvas)
+		canvas := mygostyle.Hex("#141B30")
+		card := mygostyle.RGBA(30, 38, 60, 0.82).Over(canvas)
 		return themeColorSpec{
 			Dark:          true,
 			Radius:        9,
 			Canvas:        canvas,
-			Rail:          ui.Hex("#0F1526"),
+			Rail:          mygostyle.Hex("#0F1526"),
 			Card:          card,
-			Border:        ui.Hex("#2B3858"),
-			Text:          ui.Hex("#F2F6FC"),
-			TextSecondary: ui.Hex("#9FB2CE"),
-			Accent:        ui.Hex("#3B82F6"),
-			AccentHover:   ui.Hex("#60A5FA"),
-			AccentGradEnd: ui.Hex("#2563EB"),
+			Border:        mygostyle.Hex("#2B3858"),
+			Text:          mygostyle.Hex("#F2F6FC"),
+			TextSecondary: mygostyle.Hex("#9FB2CE"),
+			Accent:        mygostyle.Hex("#3B82F6"),
+			AccentHover:   mygostyle.Hex("#60A5FA"),
+			AccentGradEnd: mygostyle.Hex("#2563EB"),
 		}, true
 
 	case "smartisan":
 		if !dark {
-			canvas := ui.Hex("#E8E0D8")
-			card := ui.RGBA(245, 240, 235, 0.90).Over(canvas)
+			canvas := mygostyle.Hex("#E8E0D8")
+			card := mygostyle.RGBA(245, 240, 235, 0.90).Over(canvas)
 			return themeColorSpec{
 				Dark:          false,
 				Radius:        5,
 				Canvas:        canvas,
-				Rail:          ui.Hex("#DDD3C8"),
+				Rail:          mygostyle.Hex("#DDD3C8"),
 				Card:          card,
-				Border:        ui.Hex("#C4B9AE"),
-				Text:          ui.Hex("#2C2016"),
-				TextSecondary: ui.Hex("#6B5B4F"),
-				Accent:        ui.Hex("#C0392B"),
-				AccentHover:   ui.Hex("#A93226"),
-				AccentGradEnd: ui.Hex("#E74C3C"),
-				Success:       ui.Hex("#22884D"),
-				Warning:       ui.Hex("#B8740A"),
-				Danger:        ui.Hex("#C0392B"),
+				Border:        mygostyle.Hex("#C4B9AE"),
+				Text:          mygostyle.Hex("#2C2016"),
+				TextSecondary: mygostyle.Hex("#6B5B4F"),
+				Accent:        mygostyle.Hex("#C0392B"),
+				AccentHover:   mygostyle.Hex("#A93226"),
+				AccentGradEnd: mygostyle.Hex("#E74C3C"),
+				Success:       mygostyle.Hex("#22884D"),
+				Warning:       mygostyle.Hex("#B8740A"),
+				Danger:        mygostyle.Hex("#C0392B"),
 			}, true
 		}
-		canvas := ui.Hex("#18120E")
-		card := ui.RGBA(44, 32, 22, 0.86).Over(canvas)
+		canvas := mygostyle.Hex("#18120E")
+		card := mygostyle.RGBA(44, 32, 22, 0.86).Over(canvas)
 		return themeColorSpec{
 			Dark:          true,
 			Radius:        5,
 			Canvas:        canvas,
-			Rail:          ui.Hex("#110C08"),
+			Rail:          mygostyle.Hex("#110C08"),
 			Card:          card,
-			Border:        ui.Hex("#443828"),
-			Text:          ui.Hex("#DDD3C8"),
-			TextSecondary: ui.Hex("#A5968A"),
-			Accent:        ui.Hex("#E74C3C"),
-			AccentHover:   ui.Hex("#F06A5E"),
-			AccentGradEnd: ui.Hex("#FF6B6B"),
-			Success:       ui.Hex("#2ECC71"),
-			Warning:       ui.Hex("#F1C40F"),
-			Danger:        ui.Hex("#F06A5E"),
+			Border:        mygostyle.Hex("#443828"),
+			Text:          mygostyle.Hex("#DDD3C8"),
+			TextSecondary: mygostyle.Hex("#A5968A"),
+			Accent:        mygostyle.Hex("#E74C3C"),
+			AccentHover:   mygostyle.Hex("#F06A5E"),
+			AccentGradEnd: mygostyle.Hex("#FF6B6B"),
+			Success:       mygostyle.Hex("#2ECC71"),
+			Warning:       mygostyle.Hex("#F1C40F"),
+			Danger:        mygostyle.Hex("#F06A5E"),
 		}, true
 
 	case "neon_hk":
 		if !dark {
-			canvas := ui.Hex("#FCECEF")
-			card := ui.RGBA(255, 255, 255, 0.88).Over(canvas)
+			canvas := mygostyle.Hex("#FCECEF")
+			card := mygostyle.RGBA(255, 255, 255, 0.88).Over(canvas)
 			return themeColorSpec{
 				Dark:          false,
 				Radius:        9,
 				Canvas:        canvas,
-				Rail:          ui.Hex("#F8DFE5"),
+				Rail:          mygostyle.Hex("#F8DFE5"),
 				Card:          card,
-				Border:        ui.RGBA(200, 56, 90, 0.24).Over(card),
-				Text:          ui.Hex("#3A0D1A"),
-				TextSecondary: ui.Hex("#8B5060"),
-				Accent:        ui.Hex("#C8385A"),
-				AccentHover:   ui.Hex("#A62343"),
-				AccentGradEnd: ui.Hex("#E8637A"),
+				Border:        mygostyle.RGBA(200, 56, 90, 0.24).Over(card),
+				Text:          mygostyle.Hex("#3A0D1A"),
+				TextSecondary: mygostyle.Hex("#8B5060"),
+				Accent:        mygostyle.Hex("#C8385A"),
+				AccentHover:   mygostyle.Hex("#A62343"),
+				AccentGradEnd: mygostyle.Hex("#E8637A"),
 			}, true
 		}
-		canvas := ui.Hex("#0B0814")
-		card := ui.RGBA(22, 14, 38, 0.88).Over(canvas)
+		canvas := mygostyle.Hex("#0B0814")
+		card := mygostyle.RGBA(22, 14, 38, 0.88).Over(canvas)
 		return themeColorSpec{
 			Dark:          true,
 			Radius:        9,
 			Canvas:        canvas,
-			Rail:          ui.Hex("#08060F"),
+			Rail:          mygostyle.Hex("#08060F"),
 			Card:          card,
-			Border:        ui.RGBA(230, 57, 80, 0.30).Over(card),
-			Text:          ui.Hex("#FFF0F4"),
-			TextSecondary: ui.Hex("#D49AA8"),
-			Accent:        ui.Hex("#E63950"),
-			AccentHover:   ui.Hex("#FF6B81"),
-			AccentGradEnd: ui.Hex("#FF6B81"),
+			Border:        mygostyle.RGBA(230, 57, 80, 0.30).Over(card),
+			Text:          mygostyle.Hex("#FFF0F4"),
+			TextSecondary: mygostyle.Hex("#D49AA8"),
+			Accent:        mygostyle.Hex("#E63950"),
+			AccentHover:   mygostyle.Hex("#FF6B81"),
+			AccentGradEnd: mygostyle.Hex("#FF6B81"),
 		}, true
 
 	// 国风雅韵主题
 	case "celadon":
 		if !dark {
-			canvas := ui.Hex("#E2F0F1")
-			card := ui.RGBA(255, 255, 255, 0.85).Over(canvas)
+			canvas := mygostyle.Hex("#E2F0F1")
+			card := mygostyle.RGBA(255, 255, 255, 0.85).Over(canvas)
 			return themeColorSpec{
 				Dark:          false,
 				Radius:        10,
 				Canvas:        canvas,
-				Rail:          ui.Hex("#D5E9EB"),
+				Rail:          mygostyle.Hex("#D5E9EB"),
 				Card:          card,
-				Border:        ui.RGBA(127, 170, 175, 0.34).Over(card),
-				Text:          ui.Hex("#1A3A3C"),
-				TextSecondary: ui.Hex("#4B787D"),
-				Accent:        ui.Hex("#52858A"),
-				AccentHover:   ui.Hex("#416E73"),
-				AccentGradEnd: ui.Hex("#7FAAAF"),
+				Border:        mygostyle.RGBA(127, 170, 175, 0.34).Over(card),
+				Text:          mygostyle.Hex("#1A3A3C"),
+				TextSecondary: mygostyle.Hex("#4B787D"),
+				Accent:        mygostyle.Hex("#52858A"),
+				AccentHover:   mygostyle.Hex("#416E73"),
+				AccentGradEnd: mygostyle.Hex("#7FAAAF"),
 			}, true
 		}
-		canvas := ui.Hex("#0E1E20")
-		card := ui.RGBA(20, 50, 55, 0.80).Over(canvas)
+		canvas := mygostyle.Hex("#0E1E20")
+		card := mygostyle.RGBA(20, 50, 55, 0.80).Over(canvas)
 		return themeColorSpec{
 			Dark:          true,
 			Radius:        10,
 			Canvas:        canvas,
-			Rail:          ui.Hex("#0A1618"),
+			Rail:          mygostyle.Hex("#0A1618"),
 			Card:          card,
-			Border:        ui.RGBA(159, 202, 205, 0.25).Over(card),
-			Text:          ui.Hex("#DCF5F8"),
-			TextSecondary: ui.Hex("#9CC8CD"),
-			Accent:        ui.Hex("#9FCACD"),
-			AccentHover:   ui.Hex("#B8E0E3"),
-			AccentGradEnd: ui.Hex("#7DAAAE"),
+			Border:        mygostyle.RGBA(159, 202, 205, 0.25).Over(card),
+			Text:          mygostyle.Hex("#DCF5F8"),
+			TextSecondary: mygostyle.Hex("#9CC8CD"),
+			Accent:        mygostyle.Hex("#9FCACD"),
+			AccentHover:   mygostyle.Hex("#B8E0E3"),
+			AccentGradEnd: mygostyle.Hex("#7DAAAE"),
 		}, true
 
 	case "cinnabar":
 		if !dark {
-			canvas := ui.Hex("#EFE4DF")
-			card := ui.RGBA(248, 240, 235, 0.92).Over(canvas)
+			canvas := mygostyle.Hex("#EFE4DF")
+			card := mygostyle.RGBA(248, 240, 235, 0.92).Over(canvas)
 			return themeColorSpec{
 				Dark:          false,
 				Radius:        7,
 				Canvas:        canvas,
-				Rail:          ui.Hex("#E6D7D0"),
+				Rail:          mygostyle.Hex("#E6D7D0"),
 				Card:          card,
-				Border:        ui.RGBA(120, 40, 40, 0.28).Over(card),
-				Text:          ui.Hex("#3A1515"),
-				TextSecondary: ui.Hex("#825042"),
-				Accent:        ui.Hex("#B84A4A"),
-				AccentHover:   ui.Hex("#963737"),
-				AccentGradEnd: ui.Hex("#D97878"),
+				Border:        mygostyle.RGBA(120, 40, 40, 0.28).Over(card),
+				Text:          mygostyle.Hex("#3A1515"),
+				TextSecondary: mygostyle.Hex("#825042"),
+				Accent:        mygostyle.Hex("#B84A4A"),
+				AccentHover:   mygostyle.Hex("#963737"),
+				AccentGradEnd: mygostyle.Hex("#D97878"),
 			}, true
 		}
-		canvas := ui.Hex("#180907")
-		card := ui.RGBA(45, 20, 18, 0.88).Over(canvas)
+		canvas := mygostyle.Hex("#180907")
+		card := mygostyle.RGBA(45, 20, 18, 0.88).Over(canvas)
 		return themeColorSpec{
 			Dark:          true,
 			Radius:        7,
 			Canvas:        canvas,
-			Rail:          ui.Hex("#100505"),
+			Rail:          mygostyle.Hex("#100505"),
 			Card:          card,
-			Border:        ui.RGBA(180, 80, 60, 0.36).Over(card),
-			Text:          ui.Hex("#F0DCD2"),
-			TextSecondary: ui.Hex("#C29A87"),
-			Accent:        ui.Hex("#E47A7A"),
-			AccentHover:   ui.Hex("#F09898"),
-			AccentGradEnd: ui.Hex("#AB5A5A"),
+			Border:        mygostyle.RGBA(180, 80, 60, 0.36).Over(card),
+			Text:          mygostyle.Hex("#F0DCD2"),
+			TextSecondary: mygostyle.Hex("#C29A87"),
+			Accent:        mygostyle.Hex("#E47A7A"),
+			AccentHover:   mygostyle.Hex("#F09898"),
+			AccentGradEnd: mygostyle.Hex("#AB5A5A"),
 		}, true
 
 	case "jade":
 		if !dark {
-			canvas := ui.Hex("#234C32")
-			card := ui.RGBA(240, 255, 245, 0.14).Over(canvas)
+			canvas := mygostyle.Hex("#234C32")
+			card := mygostyle.RGBA(240, 255, 245, 0.14).Over(canvas)
 			return themeColorSpec{
 				Dark:          true,
 				Radius:        8,
 				Canvas:        canvas,
-				Rail:          ui.Hex("#1B3F28"),
+				Rail:          mygostyle.Hex("#1B3F28"),
 				Card:          card,
-				Border:        ui.RGBA(185, 235, 200, 0.22).Over(card),
-				Text:          ui.Hex("#F4FFF8"),
-				TextSecondary: ui.Hex("#BFE5CD"),
-				Accent:        ui.Hex("#6FB082"),
-				AccentHover:   ui.Hex("#88C79A"),
-				AccentGradEnd: ui.Hex("#4A7C59"),
+				Border:        mygostyle.RGBA(185, 235, 200, 0.22).Over(card),
+				Text:          mygostyle.Hex("#F4FFF8"),
+				TextSecondary: mygostyle.Hex("#BFE5CD"),
+				Accent:        mygostyle.Hex("#6FB082"),
+				AccentHover:   mygostyle.Hex("#88C79A"),
+				AccentGradEnd: mygostyle.Hex("#4A7C59"),
 			}, true
 		}
-		canvas := ui.Hex("#0A1A0E")
-		card := ui.RGBA(18, 46, 28, 0.82).Over(canvas)
+		canvas := mygostyle.Hex("#0A1A0E")
+		card := mygostyle.RGBA(18, 46, 28, 0.82).Over(canvas)
 		return themeColorSpec{
 			Dark:          true,
 			Radius:        8,
 			Canvas:        canvas,
-			Rail:          ui.Hex("#071208"),
+			Rail:          mygostyle.Hex("#071208"),
 			Card:          card,
-			Border:        ui.RGBA(106, 156, 121, 0.28).Over(card),
-			Text:          ui.Hex("#EEFFF4"),
-			TextSecondary: ui.Hex("#9CC8AC"),
-			Accent:        ui.Hex("#6A9C79"),
-			AccentHover:   ui.Hex("#86B995"),
-			AccentGradEnd: ui.Hex("#9ED0AC"),
+			Border:        mygostyle.RGBA(106, 156, 121, 0.28).Over(card),
+			Text:          mygostyle.Hex("#EEFFF4"),
+			TextSecondary: mygostyle.Hex("#9CC8AC"),
+			Accent:        mygostyle.Hex("#6A9C79"),
+			AccentHover:   mygostyle.Hex("#86B995"),
+			AccentGradEnd: mygostyle.Hex("#9ED0AC"),
 		}, true
 
 	case "indigo":
 		if !dark {
-			canvas := ui.Hex("#F4F0E9")
-			card := ui.RGBA(255, 253, 248, 0.90).Over(canvas)
+			canvas := mygostyle.Hex("#F4F0E9")
+			card := mygostyle.RGBA(255, 253, 248, 0.90).Over(canvas)
 			return themeColorSpec{
 				Dark:          false,
 				Radius:        9,
 				Canvas:        canvas,
-				Rail:          ui.Hex("#ECE6DC"),
+				Rail:          mygostyle.Hex("#ECE6DC"),
 				Card:          card,
-				Border:        ui.RGBA(60, 90, 140, 0.24).Over(card),
-				Text:          ui.Hex("#1A2A44"),
-				TextSecondary: ui.Hex("#526384"),
-				Accent:        ui.Hex("#3A5A8C"),
-				AccentHover:   ui.Hex("#2A4066"),
-				AccentGradEnd: ui.Hex("#6A8AB8"),
+				Border:        mygostyle.RGBA(60, 90, 140, 0.24).Over(card),
+				Text:          mygostyle.Hex("#1A2A44"),
+				TextSecondary: mygostyle.Hex("#526384"),
+				Accent:        mygostyle.Hex("#3A5A8C"),
+				AccentHover:   mygostyle.Hex("#2A4066"),
+				AccentGradEnd: mygostyle.Hex("#6A8AB8"),
 			}, true
 		}
-		canvas := ui.Hex("#0A0A1A")
-		card := ui.RGBA(22, 24, 52, 0.86).Over(canvas)
+		canvas := mygostyle.Hex("#0A0A1A")
+		card := mygostyle.RGBA(22, 24, 52, 0.86).Over(canvas)
 		return themeColorSpec{
 			Dark:          true,
 			Radius:        9,
 			Canvas:        canvas,
-			Rail:          ui.Hex("#070714"),
+			Rail:          mygostyle.Hex("#070714"),
 			Card:          card,
-			Border:        ui.RGBA(90, 122, 172, 0.30).Over(card),
-			Text:          ui.Hex("#EDF2FF"),
-			TextSecondary: ui.Hex("#A2B6DC"),
-			Accent:        ui.Hex("#6A8EC4"),
-			AccentHover:   ui.Hex("#89A9D8"),
-			AccentGradEnd: ui.Hex("#4A6086"),
+			Border:        mygostyle.RGBA(90, 122, 172, 0.30).Over(card),
+			Text:          mygostyle.Hex("#EDF2FF"),
+			TextSecondary: mygostyle.Hex("#A2B6DC"),
+			Accent:        mygostyle.Hex("#6A8EC4"),
+			AccentHover:   mygostyle.Hex("#89A9D8"),
+			AccentGradEnd: mygostyle.Hex("#4A6086"),
 		}, true
 
 	case "amber":
 		if !dark {
-			canvas := ui.Hex("#F4EBD7")
-			card := ui.RGBA(255, 250, 235, 0.88).Over(canvas)
+			canvas := mygostyle.Hex("#F4EBD7")
+			card := mygostyle.RGBA(255, 250, 235, 0.88).Over(canvas)
 			return themeColorSpec{
 				Dark:          false,
 				Radius:        9,
 				Canvas:        canvas,
-				Rail:          ui.Hex("#ECE0C7"),
+				Rail:          mygostyle.Hex("#ECE0C7"),
 				Card:          card,
-				Border:        ui.RGBA(180, 140, 40, 0.30).Over(card),
-				Text:          ui.Hex("#3A2A08"),
-				TextSecondary: ui.Hex("#7B6124"),
-				Accent:        ui.Hex("#B38620"),
-				AccentHover:   ui.Hex("#8B6914"),
-				AccentGradEnd: ui.Hex("#D9AE4E"),
+				Border:        mygostyle.RGBA(180, 140, 40, 0.30).Over(card),
+				Text:          mygostyle.Hex("#3A2A08"),
+				TextSecondary: mygostyle.Hex("#7B6124"),
+				Accent:        mygostyle.Hex("#B38620"),
+				AccentHover:   mygostyle.Hex("#8B6914"),
+				AccentGradEnd: mygostyle.Hex("#D9AE4E"),
 			}, true
 		}
-		canvas := ui.Hex("#171307")
-		card := ui.RGBA(42, 36, 16, 0.86).Over(canvas)
+		canvas := mygostyle.Hex("#171307")
+		card := mygostyle.RGBA(42, 36, 16, 0.86).Over(canvas)
 		return themeColorSpec{
 			Dark:          true,
 			Radius:        9,
 			Canvas:        canvas,
-			Rail:          ui.Hex("#100D04"),
+			Rail:          mygostyle.Hex("#100D04"),
 			Card:          card,
-			Border:        ui.RGBA(200, 160, 50, 0.30).Over(card),
-			Text:          ui.Hex("#FFF5D4"),
-			TextSecondary: ui.Hex("#CEB172"),
-			Accent:        ui.Hex("#E4BA5A"),
-			AccentHover:   ui.Hex("#F2CF78"),
-			AccentGradEnd: ui.Hex("#AB8934"),
+			Border:        mygostyle.RGBA(200, 160, 50, 0.30).Over(card),
+			Text:          mygostyle.Hex("#FFF5D4"),
+			TextSecondary: mygostyle.Hex("#CEB172"),
+			Accent:        mygostyle.Hex("#E4BA5A"),
+			AccentHover:   mygostyle.Hex("#F2CF78"),
+			AccentGradEnd: mygostyle.Hex("#AB8934"),
 		}, true
 
 	case "rouge":
 		if !dark {
-			canvas := ui.Hex("#FCEBF0")
-			card := ui.RGBA(255, 252, 254, 0.82).Over(canvas)
+			canvas := mygostyle.Hex("#FCEBF0")
+			card := mygostyle.RGBA(255, 252, 254, 0.82).Over(canvas)
 			return themeColorSpec{
 				Dark:          false,
 				Radius:        10,
 				Canvas:        canvas,
-				Rail:          ui.Hex("#F7DFE6"),
+				Rail:          mygostyle.Hex("#F7DFE6"),
 				Card:          card,
-				Border:        ui.RGBA(200, 145, 162, 0.35).Over(card),
-				Text:          ui.Hex("#4A2030"),
-				TextSecondary: ui.Hex("#8B5B6B"),
-				Accent:        ui.Hex("#B85A6A"),
-				AccentHover:   ui.Hex("#943E4E"),
-				AccentGradEnd: ui.Hex("#D88292"),
+				Border:        mygostyle.RGBA(200, 145, 162, 0.35).Over(card),
+				Text:          mygostyle.Hex("#4A2030"),
+				TextSecondary: mygostyle.Hex("#8B5B6B"),
+				Accent:        mygostyle.Hex("#B85A6A"),
+				AccentHover:   mygostyle.Hex("#943E4E"),
+				AccentGradEnd: mygostyle.Hex("#D88292"),
 			}, true
 		}
-		canvas := ui.Hex("#190D13")
-		card := ui.RGBA(40, 21, 30, 0.84).Over(canvas)
+		canvas := mygostyle.Hex("#190D13")
+		card := mygostyle.RGBA(40, 21, 30, 0.84).Over(canvas)
 		return themeColorSpec{
 			Dark:          true,
 			Radius:        10,
 			Canvas:        canvas,
-			Rail:          ui.Hex("#12080E"),
+			Rail:          mygostyle.Hex("#12080E"),
 			Card:          card,
-			Border:        ui.RGBA(200, 140, 160, 0.26).Over(card),
-			Text:          ui.Hex("#FFF0F5"),
-			TextSecondary: ui.Hex("#CCA0B2"),
-			Accent:        ui.Hex("#D87A8A"),
-			AccentHover:   ui.Hex("#E896A4"),
-			AccentGradEnd: ui.Hex("#AA5A6A"),
+			Border:        mygostyle.RGBA(200, 140, 160, 0.26).Over(card),
+			Text:          mygostyle.Hex("#FFF0F5"),
+			TextSecondary: mygostyle.Hex("#CCA0B2"),
+			Accent:        mygostyle.Hex("#D87A8A"),
+			AccentHover:   mygostyle.Hex("#E896A4"),
+			AccentGradEnd: mygostyle.Hex("#AA5A6A"),
 		}, true
 
 	// 管理端经典主题
@@ -969,35 +991,35 @@ func lookupThemeSpec(id string, dark bool) (themeColorSpec, bool) {
 			return themeColorSpec{
 				Dark:          false,
 				Radius:        7,
-				Canvas:        ui.Hex("#E7ECF2"),
-				Rail:          ui.Hex("#DCE3EC"),
-				Card:          ui.Hex("#F6F7F9"),
-				Border:        ui.Hex("#D1DAE5"),
-				Text:          ui.Hex("#1A2230"),
-				TextSecondary: ui.Hex("#465366"),
-				Accent:        ui.Hex("#585CE5"),
-				AccentHover:   ui.Hex("#484BD1"),
-				AccentGradEnd: ui.Hex("#7679EE"),
-				Success:       ui.Hex("#1B8A4B"),
-				Warning:       ui.Hex("#B36B09"),
-				Danger:        ui.Hex("#CF3D3D"),
+				Canvas:        mygostyle.Hex("#E7ECF2"),
+				Rail:          mygostyle.Hex("#DCE3EC"),
+				Card:          mygostyle.Hex("#F6F7F9"),
+				Border:        mygostyle.Hex("#D1DAE5"),
+				Text:          mygostyle.Hex("#1A2230"),
+				TextSecondary: mygostyle.Hex("#465366"),
+				Accent:        mygostyle.Hex("#585CE5"),
+				AccentHover:   mygostyle.Hex("#484BD1"),
+				AccentGradEnd: mygostyle.Hex("#7679EE"),
+				Success:       mygostyle.Hex("#1B8A4B"),
+				Warning:       mygostyle.Hex("#B36B09"),
+				Danger:        mygostyle.Hex("#CF3D3D"),
 			}, true
 		}
 		return themeColorSpec{
 			Dark:          true,
 			Radius:        7,
-			Canvas:        ui.Hex("#0F172A"),
-			Rail:          ui.Hex("#0B1120"),
-			Card:          ui.Hex("#1E293B"),
-			Border:        ui.Hex("#334155"),
-			Text:          ui.Hex("#E2E8F0"),
-			TextSecondary: ui.Hex("#94A3B8"),
-			Accent:        ui.Hex("#818CF8"),
-			AccentHover:   ui.Hex("#A5B4FC"),
-			AccentGradEnd: ui.Hex("#6366F1"),
-			Success:       ui.Hex("#4ADE80"),
-			Warning:       ui.Hex("#FBBF24"),
-			Danger:        ui.Hex("#F87171"),
+			Canvas:        mygostyle.Hex("#0F172A"),
+			Rail:          mygostyle.Hex("#0B1120"),
+			Card:          mygostyle.Hex("#1E293B"),
+			Border:        mygostyle.Hex("#334155"),
+			Text:          mygostyle.Hex("#E2E8F0"),
+			TextSecondary: mygostyle.Hex("#94A3B8"),
+			Accent:        mygostyle.Hex("#818CF8"),
+			AccentHover:   mygostyle.Hex("#A5B4FC"),
+			AccentGradEnd: mygostyle.Hex("#6366F1"),
+			Success:       mygostyle.Hex("#4ADE80"),
+			Warning:       mygostyle.Hex("#FBBF24"),
+			Danger:        mygostyle.Hex("#F87171"),
 		}, true
 
 	case "zinc":
@@ -1005,35 +1027,35 @@ func lookupThemeSpec(id string, dark bool) (themeColorSpec, bool) {
 			return themeColorSpec{
 				Dark:          false,
 				Radius:        7,
-				Canvas:        ui.Hex("#E2E3E7"),
-				Rail:          ui.Hex("#D9DBE0"),
-				Card:          ui.Hex("#F2F2F4"),
-				Border:        ui.Hex("#C9CBD3"),
-				Text:          ui.Hex("#1C1D22"),
-				TextSecondary: ui.Hex("#464852"),
-				Accent:        ui.Hex("#32353E"),
-				AccentHover:   ui.Hex("#454956"),
-				AccentGradEnd: ui.Hex("#525665"),
-				Success:       ui.Hex("#1A7F46"),
-				Warning:       ui.Hex("#A4650C"),
-				Danger:        ui.Hex("#C53636"),
+				Canvas:        mygostyle.Hex("#E2E3E7"),
+				Rail:          mygostyle.Hex("#D9DBE0"),
+				Card:          mygostyle.Hex("#F2F2F4"),
+				Border:        mygostyle.Hex("#C9CBD3"),
+				Text:          mygostyle.Hex("#1C1D22"),
+				TextSecondary: mygostyle.Hex("#464852"),
+				Accent:        mygostyle.Hex("#32353E"),
+				AccentHover:   mygostyle.Hex("#454956"),
+				AccentGradEnd: mygostyle.Hex("#525665"),
+				Success:       mygostyle.Hex("#1A7F46"),
+				Warning:       mygostyle.Hex("#A4650C"),
+				Danger:        mygostyle.Hex("#C53636"),
 			}, true
 		}
 		return themeColorSpec{
 			Dark:          true,
 			Radius:        7,
-			Canvas:        ui.Hex("#14151A"),
-			Rail:          ui.Hex("#101116"),
-			Card:          ui.Hex("#1E2026"),
-			Border:        ui.Hex("#3C404D"),
-			Text:          ui.Hex("#E3E4E8"),
-			TextSecondary: ui.Hex("#A9ACB8"),
-			Accent:        ui.Hex("#828CA0"),
-			AccentHover:   ui.Hex("#9AA4B8"),
-			AccentGradEnd: ui.Hex("#6A7387"),
-			Success:       ui.Hex("#2CA868"),
-			Warning:       ui.Hex("#C98E20"),
-			Danger:        ui.Hex("#E05E5E"),
+			Canvas:        mygostyle.Hex("#14151A"),
+			Rail:          mygostyle.Hex("#101116"),
+			Card:          mygostyle.Hex("#1E2026"),
+			Border:        mygostyle.Hex("#3C404D"),
+			Text:          mygostyle.Hex("#E3E4E8"),
+			TextSecondary: mygostyle.Hex("#A9ACB8"),
+			Accent:        mygostyle.Hex("#828CA0"),
+			AccentHover:   mygostyle.Hex("#9AA4B8"),
+			AccentGradEnd: mygostyle.Hex("#6A7387"),
+			Success:       mygostyle.Hex("#2CA868"),
+			Warning:       mygostyle.Hex("#C98E20"),
+			Danger:        mygostyle.Hex("#E05E5E"),
 		}, true
 
 	case "emerald":
@@ -1041,35 +1063,35 @@ func lookupThemeSpec(id string, dark bool) (themeColorSpec, bool) {
 			return themeColorSpec{
 				Dark:          false,
 				Radius:        7,
-				Canvas:        ui.Hex("#DDE7E1"),
-				Rail:          ui.Hex("#D1DFD7"),
-				Card:          ui.Hex("#EEF4F0"),
-				Border:        ui.Hex("#BFD1C6"),
-				Text:          ui.Hex("#182820"),
-				TextSecondary: ui.Hex("#40564B"),
-				Accent:        ui.Hex("#167554"),
-				AccentHover:   ui.Hex("#115D42"),
-				AccentGradEnd: ui.Hex("#249C71"),
-				Success:       ui.Hex("#1A7F4B"),
-				Warning:       ui.Hex("#A5650C"),
-				Danger:        ui.Hex("#C53A3A"),
+				Canvas:        mygostyle.Hex("#DDE7E1"),
+				Rail:          mygostyle.Hex("#D1DFD7"),
+				Card:          mygostyle.Hex("#EEF4F0"),
+				Border:        mygostyle.Hex("#BFD1C6"),
+				Text:          mygostyle.Hex("#182820"),
+				TextSecondary: mygostyle.Hex("#40564B"),
+				Accent:        mygostyle.Hex("#167554"),
+				AccentHover:   mygostyle.Hex("#115D42"),
+				AccentGradEnd: mygostyle.Hex("#249C71"),
+				Success:       mygostyle.Hex("#1A7F4B"),
+				Warning:       mygostyle.Hex("#A5650C"),
+				Danger:        mygostyle.Hex("#C53A3A"),
 			}, true
 		}
 		return themeColorSpec{
 			Dark:          true,
 			Radius:        7,
-			Canvas:        ui.Hex("#0F1714"),
-			Rail:          ui.Hex("#0B110F"),
-			Card:          ui.Hex("#17231E"),
-			Border:        ui.Hex("#2F453B"),
-			Text:          ui.Hex("#DCE8E1"),
-			TextSecondary: ui.Hex("#A2B9AD"),
-			Accent:        ui.Hex("#249C71"),
-			AccentHover:   ui.Hex("#35B486"),
-			AccentGradEnd: ui.Hex("#34D399"),
-			Success:       ui.Hex("#2CA868"),
-			Warning:       ui.Hex("#C98C20"),
-			Danger:        ui.Hex("#DF5C5C"),
+			Canvas:        mygostyle.Hex("#0F1714"),
+			Rail:          mygostyle.Hex("#0B110F"),
+			Card:          mygostyle.Hex("#17231E"),
+			Border:        mygostyle.Hex("#2F453B"),
+			Text:          mygostyle.Hex("#DCE8E1"),
+			TextSecondary: mygostyle.Hex("#A2B9AD"),
+			Accent:        mygostyle.Hex("#249C71"),
+			AccentHover:   mygostyle.Hex("#35B486"),
+			AccentGradEnd: mygostyle.Hex("#34D399"),
+			Success:       mygostyle.Hex("#2CA868"),
+			Warning:       mygostyle.Hex("#C98C20"),
+			Danger:        mygostyle.Hex("#DF5C5C"),
 		}, true
 
 	case "classic":
@@ -1077,35 +1099,35 @@ func lookupThemeSpec(id string, dark bool) (themeColorSpec, bool) {
 			return themeColorSpec{
 				Dark:          false,
 				Radius:        5,
-				Canvas:        ui.Hex("#E1E5EC"),
-				Rail:          ui.Hex("#D5DCE6"),
-				Card:          ui.Hex("#F2F4F7"),
-				Border:        ui.Hex("#C7CFD9"),
-				Text:          ui.Hex("#202630"),
-				TextSecondary: ui.Hex("#4B5563"),
-				Accent:        ui.Hex("#1F64BA"),
-				AccentHover:   ui.Hex("#195299"),
-				AccentGradEnd: ui.Hex("#3B82D6"),
-				Success:       ui.Hex("#227C40"),
-				Warning:       ui.Hex("#A5630B"),
-				Danger:        ui.Hex("#C73A3A"),
+				Canvas:        mygostyle.Hex("#E1E5EC"),
+				Rail:          mygostyle.Hex("#D5DCE6"),
+				Card:          mygostyle.Hex("#F2F4F7"),
+				Border:        mygostyle.Hex("#C7CFD9"),
+				Text:          mygostyle.Hex("#202630"),
+				TextSecondary: mygostyle.Hex("#4B5563"),
+				Accent:        mygostyle.Hex("#1F64BA"),
+				AccentHover:   mygostyle.Hex("#195299"),
+				AccentGradEnd: mygostyle.Hex("#3B82D6"),
+				Success:       mygostyle.Hex("#227C40"),
+				Warning:       mygostyle.Hex("#A5630B"),
+				Danger:        mygostyle.Hex("#C73A3A"),
 			}, true
 		}
 		return themeColorSpec{
 			Dark:          true,
 			Radius:        5,
-			Canvas:        ui.Hex("#14171D"),
-			Rail:          ui.Hex("#101318"),
-			Card:          ui.Hex("#1D222B"),
-			Border:        ui.Hex("#374050"),
-			Text:          ui.Hex("#E0E6EF"),
-			TextSecondary: ui.Hex("#A4AEBD"),
-			Accent:        ui.Hex("#4B90EF"),
-			AccentHover:   ui.Hex("#68A4F5"),
-			AccentGradEnd: ui.Hex("#2F78DB"),
-			Success:       ui.Hex("#30A65A"),
-			Warning:       ui.Hex("#C98A1E"),
-			Danger:        ui.Hex("#E05D5D"),
+			Canvas:        mygostyle.Hex("#14171D"),
+			Rail:          mygostyle.Hex("#101318"),
+			Card:          mygostyle.Hex("#1D222B"),
+			Border:        mygostyle.Hex("#374050"),
+			Text:          mygostyle.Hex("#E0E6EF"),
+			TextSecondary: mygostyle.Hex("#A4AEBD"),
+			Accent:        mygostyle.Hex("#4B90EF"),
+			AccentHover:   mygostyle.Hex("#68A4F5"),
+			AccentGradEnd: mygostyle.Hex("#2F78DB"),
+			Success:       mygostyle.Hex("#30A65A"),
+			Warning:       mygostyle.Hex("#C98A1E"),
+			Danger:        mygostyle.Hex("#E05D5D"),
 		}, true
 
 	case "muted":
@@ -1113,35 +1135,35 @@ func lookupThemeSpec(id string, dark bool) (themeColorSpec, bool) {
 			return themeColorSpec{
 				Dark:          false,
 				Radius:        5,
-				Canvas:        ui.Hex("#E5E1DB"),
-				Rail:          ui.Hex("#DAD4CC"),
-				Card:          ui.Hex("#F3F0EA"),
-				Border:        ui.Hex("#CAC4BB"),
-				Text:          ui.Hex("#292522"),
-				TextSecondary: ui.Hex("#544E49"),
-				Accent:        ui.Hex("#675E56"),
-				AccentHover:   ui.Hex("#514A43"),
-				AccentGradEnd: ui.Hex("#857A70"),
-				Success:       ui.Hex("#307650"),
-				Warning:       ui.Hex("#9E6514"),
-				Danger:        ui.Hex("#B4423D"),
+				Canvas:        mygostyle.Hex("#E5E1DB"),
+				Rail:          mygostyle.Hex("#DAD4CC"),
+				Card:          mygostyle.Hex("#F3F0EA"),
+				Border:        mygostyle.Hex("#CAC4BB"),
+				Text:          mygostyle.Hex("#292522"),
+				TextSecondary: mygostyle.Hex("#544E49"),
+				Accent:        mygostyle.Hex("#675E56"),
+				AccentHover:   mygostyle.Hex("#514A43"),
+				AccentGradEnd: mygostyle.Hex("#857A70"),
+				Success:       mygostyle.Hex("#307650"),
+				Warning:       mygostyle.Hex("#9E6514"),
+				Danger:        mygostyle.Hex("#B4423D"),
 			}, true
 		}
 		return themeColorSpec{
 			Dark:          true,
 			Radius:        5,
-			Canvas:        ui.Hex("#171514"),
-			Rail:          ui.Hex("#12100F"),
-			Card:          ui.Hex("#221F1D"),
-			Border:        ui.Hex("#433E39"),
-			Text:          ui.Hex("#E0DCD6"),
-			TextSecondary: ui.Hex("#AEA79F"),
-			Accent:        ui.Hex("#978C80"),
-			AccentHover:   ui.Hex("#ADA296"),
-			AccentGradEnd: ui.Hex("#7C7268"),
-			Success:       ui.Hex("#3CA16B"),
-			Warning:       ui.Hex("#C48D2B"),
-			Danger:        ui.Hex("#D86661"),
+			Canvas:        mygostyle.Hex("#171514"),
+			Rail:          mygostyle.Hex("#12100F"),
+			Card:          mygostyle.Hex("#221F1D"),
+			Border:        mygostyle.Hex("#433E39"),
+			Text:          mygostyle.Hex("#E0DCD6"),
+			TextSecondary: mygostyle.Hex("#AEA79F"),
+			Accent:        mygostyle.Hex("#978C80"),
+			AccentHover:   mygostyle.Hex("#ADA296"),
+			AccentGradEnd: mygostyle.Hex("#7C7268"),
+			Success:       mygostyle.Hex("#3CA16B"),
+			Warning:       mygostyle.Hex("#C48D2B"),
+			Danger:        mygostyle.Hex("#D86661"),
 		}, true
 	}
 
@@ -1159,30 +1181,30 @@ func buildPaletteFromSpec(s themeColorSpec) Palette {
 		rad = 8
 	}
 
-	white := ui.RGB(255, 255, 255)
-	black := ui.RGB(0, 0, 0)
+	white := mygostyle.RGB(255, 255, 255)
+	black := mygostyle.RGB(0, 0, 0)
 
 	var (
-		cardHover    ui.Color
-		cardSelected ui.Color
-		surfaceSub   ui.Color
-		inputBg      ui.Color
-		inputFocus   ui.Color
-		drawerBg     ui.Color
-		codeBg       ui.Color
-		borderStrong ui.Color
-		divider      ui.Color
-		textMuted    ui.Color
-		accentHover  ui.Color
-		accentPress  ui.Color
-		accentSoft   ui.Color
-		accentBorder ui.Color
-		borderAccent ui.Color
-		innerGlow    ui.Color
-		shadowCard   ui.Color
-		shadowHover  ui.Color
-		shadowDrawer ui.Color
-		backdrop     ui.Color
+		cardHover    mygostyle.Color
+		cardSelected mygostyle.Color
+		surfaceSub   mygostyle.Color
+		inputBg      mygostyle.Color
+		inputFocus   mygostyle.Color
+		drawerBg     mygostyle.Color
+		codeBg       mygostyle.Color
+		borderStrong mygostyle.Color
+		divider      mygostyle.Color
+		textMuted    mygostyle.Color
+		accentHover  mygostyle.Color
+		accentPress  mygostyle.Color
+		accentSoft   mygostyle.Color
+		accentBorder mygostyle.Color
+		borderAccent mygostyle.Color
+		innerGlow    mygostyle.Color
+		shadowCard   mygostyle.Color
+		shadowHover  mygostyle.Color
+		shadowDrawer mygostyle.Color
+		backdrop     mygostyle.Color
 	)
 
 	if !s.Dark {
@@ -1206,7 +1228,7 @@ func buildPaletteFromSpec(s themeColorSpec) Palette {
 		borderAccent = s.Accent.Alpha(0.46)
 		innerGlow = s.InnerGlow
 		if innerGlow.A == 0 {
-			innerGlow = ui.RGBA(255, 255, 255, 0.72)
+			innerGlow = mygostyle.RGBA(255, 255, 255, 0.72)
 		}
 		shadowCard = s.Text.Alpha(0.05)
 		shadowHover = s.Accent.Alpha(0.11)
@@ -1220,9 +1242,9 @@ func buildPaletteFromSpec(s themeColorSpec) Palette {
 		inputFocus = s.Card.Mix(s.Accent, 0.08)
 		drawerBg = s.Card.Mix(s.Canvas, 0.28)
 		codeBg = s.Canvas.Mix(s.Card, 0.38)
-		borderStrong = s.Border.Mix(s.Text, 0.16)
-		divider = s.Border.Mix(s.Canvas, 0.30)
-		textMuted = s.TextSecondary.Mix(s.Canvas, 0.28)
+		borderStrong = s.Border.Mix(s.Text, 0.22)
+		divider = s.Border.Mix(s.Canvas, 0.20)
+		textMuted = s.TextSecondary.Mix(s.Canvas, 0.16)
 		accentHover = s.AccentHover
 		if accentHover.A == 0 {
 			accentHover = s.Accent.Mix(white, 0.15)
@@ -1233,12 +1255,12 @@ func buildPaletteFromSpec(s themeColorSpec) Palette {
 		borderAccent = s.Accent.Alpha(0.48)
 		innerGlow = s.InnerGlow
 		if innerGlow.A == 0 {
-			innerGlow = ui.RGBA(255, 255, 255, 0.07)
+			innerGlow = mygostyle.RGBA(255, 255, 255, 0.07)
 		}
-		shadowCard = ui.RGBA(0, 0, 0, 0.26)
+		shadowCard = mygostyle.RGBA(0, 0, 0, 0.26)
 		shadowHover = s.Accent.Alpha(0.16)
-		shadowDrawer = ui.RGBA(0, 0, 0, 0.50)
-		backdrop = ui.RGBA(2, 6, 15, 0.56)
+		shadowDrawer = mygostyle.RGBA(0, 0, 0, 0.50)
+		backdrop = mygostyle.RGBA(2, 6, 15, 0.56)
 	}
 
 	accentGradEnd := s.AccentGradEnd
@@ -1327,10 +1349,10 @@ func applyBrightness(p Palette, brightness int) Palette {
 	}
 
 	delta := float32(brightness-100) / 100.0
-	white := ui.RGB(255, 255, 255)
-	deepBlack := ui.RGB(3, 4, 7)
+	white := mygostyle.RGB(255, 255, 255)
+	deepBlack := mygostyle.RGB(3, 4, 7)
 
-	shift := func(c, target ui.Color, t float32) ui.Color {
+	shift := func(c, target mygostyle.Color, t float32) mygostyle.Color {
 		if c.A == 0 || t <= 0 {
 			return c
 		}
@@ -1348,7 +1370,7 @@ func applyBrightness(p Palette, brightness int) Palette {
 	if !p.Dark {
 		if delta < 0 {
 			mag := -delta
-			dimTarget := ui.RGB(22, 26, 36).Mix(p.Text, 0.22)
+			dimTarget := mygostyle.RGB(22, 26, 36).Mix(p.Text, 0.22)
 			surfT := mag * 0.85
 			borderT := mag * 0.96
 
@@ -1422,7 +1444,7 @@ func applyBrightness(p Palette, brightness int) Palette {
 			p.Divider = shift(p.Divider, white, borderT)
 
 			if contrastingNav {
-				liftNav := ui.RGB(185, 195, 210)
+				liftNav := mygostyle.RGB(185, 195, 210)
 				p.NavBg = shift(p.NavBg, liftNav, mag*0.28)
 				p.NavGradFrom = shift(p.NavGradFrom, liftNav, mag*0.28)
 				p.NavGradTo = shift(p.NavGradTo, liftNav, mag*0.28)
@@ -1437,13 +1459,14 @@ func applyBrightness(p Palette, brightness int) Palette {
 				p.NavBadgeBg = p.SurfaceSub
 			}
 		}
+		p.AccentActiveFG = computeActiveAccentFG(p)
 		return p
 	}
 
 	if delta < 0 {
 		mag := -delta
-		surfT := mag * 1.90
-		borderT := mag * 1.45
+		surfT := mag * 1.65
+		borderT := mag * 0.85
 
 		p.Canvas = shift(p.Canvas, deepBlack, surfT)
 		p.CanvasGradFrom = shift(p.CanvasGradFrom, deepBlack, surfT)
@@ -1474,7 +1497,7 @@ func applyBrightness(p Palette, brightness int) Palette {
 		p.NavText = shift(p.NavText, p.NavTextSecondary, mag*0.25)
 	} else {
 		mag := delta
-		liftTarget := ui.RGB(190, 200, 215).Mix(p.Text, 0.32)
+		liftTarget := mygostyle.RGB(190, 200, 215).Mix(p.Text, 0.32)
 		surfT := mag * 0.50
 		borderT := mag * 0.62
 
@@ -1508,11 +1531,19 @@ func applyBrightness(p Palette, brightness int) Palette {
 		p.TextMuted = shift(p.TextMuted, white, mag*0.50)
 		p.NavText = shift(p.NavText, white, mag*0.28)
 	}
+	p.AccentActiveFG = computeActiveAccentFG(p)
 	return p
 }
 
+func computeActiveAccentFG(p Palette) mygostyle.Color {
+	if p.Dark && p.AccentHover.A > 0 && ContrastRatio(p.Card, p.AccentHover) > ContrastRatio(p.Card, p.Accent) {
+		return p.AccentHover
+	}
+	return p.Accent
+}
+
 // RelativeLuminance 计算 sRGB 相对亮度 [0, 1]（WCAG 2.1 标准）
-func RelativeLuminance(c ui.Color) float64 {
+func RelativeLuminance(c mygostyle.Color) float64 {
 	lin := func(u uint8) float64 {
 		v := float64(u) / 255.0
 		if v <= 0.03928 {
@@ -1524,7 +1555,7 @@ func RelativeLuminance(c ui.Color) float64 {
 }
 
 // ContrastRatio 计算两个颜色之间的 WCAG 对比度（1.0 ~ 21.0）
-func ContrastRatio(a, b ui.Color) float64 {
+func ContrastRatio(a, b mygostyle.Color) float64 {
 	la := RelativeLuminance(a)
 	lb := RelativeLuminance(b)
 	if la < lb {
@@ -1533,9 +1564,9 @@ func ContrastRatio(a, b ui.Color) float64 {
 	return (la + 0.05) / (lb + 0.05)
 }
 
-func contrastTextFor(bg ui.Color) ui.Color {
-	lightText := ui.Hex("#F8FAFC")
-	darkText := ui.Hex("#141922")
+func contrastTextFor(bg mygostyle.Color) mygostyle.Color {
+	lightText := mygostyle.Hex("#F8FAFC")
+	darkText := mygostyle.Hex("#141922")
 	if ContrastRatio(bg, darkText) > ContrastRatio(bg, lightText) {
 		return darkText
 	}
@@ -1549,13 +1580,13 @@ func BuildUITheme(p Palette, fontStyle appcfg.FontStyle) *ui.Theme {
 
 // BuildUIThemeWithOptions 按自定义显示字体栈与基准字号构建 MyGo 原生 ui.Theme
 func BuildUIThemeWithOptions(p Palette, fontFamily string, fontSize float32) *ui.Theme {
-	scrollThumb := ui.RGBA(15, 23, 42, 0.22)
-	scrollHover := ui.RGBA(15, 23, 42, 0.36)
-	inverseBg := ui.Hex("#1E2534")
-	inverseText := ui.Hex("#F1F5F9")
+	scrollThumb := mygostyle.RGBA(15, 23, 42, 0.22)
+	scrollHover := mygostyle.RGBA(15, 23, 42, 0.36)
+	inverseBg := mygostyle.Hex("#1E2534")
+	inverseText := mygostyle.Hex("#F1F5F9")
 	if p.Dark {
-		scrollThumb = ui.RGBA(226, 232, 242, 0.22)
-		scrollHover = ui.RGBA(226, 232, 242, 0.38)
+		scrollThumb = mygostyle.RGBA(226, 232, 242, 0.34)
+		scrollHover = mygostyle.RGBA(226, 232, 242, 0.52)
 		inverseBg = p.CardHover
 		inverseText = p.Text
 	}
@@ -1609,48 +1640,48 @@ func BuildUIThemeWithOptions(p Palette, fontFamily string, fontSize float32) *ui
 }
 
 // AgentTint 为各主流 AI Agent 返回克制的低饱和品牌色与简写标识
-func (p Palette) AgentTint(agentID string) (bg, fg ui.Color, monogram string) {
+func (p Palette) AgentTint(agentID string) (bg, fg mygostyle.Color, monogram string) {
 	switch strings.ToLower(strings.TrimSpace(agentID)) {
 	case "claude", "claude_desktop":
 		if p.Dark {
-			return ui.RGBA(251, 146, 60, 0.16), ui.Hex("#FDBA74"), "CC"
+			return mygostyle.RGBA(251, 146, 60, 0.16), mygostyle.Hex("#FDBA74"), "CC"
 		}
-		return ui.RGBA(217, 119, 6, 0.12), ui.Hex("#B45309"), "CC"
-	case "codex":
+		return mygostyle.RGBA(217, 119, 6, 0.12), mygostyle.Hex("#B45309"), "CC"
+	case "codex", "codex_desktop":
 		if p.Dark {
-			return ui.RGBA(52, 211, 153, 0.16), ui.Hex("#34D399"), "CX"
+			return mygostyle.RGBA(52, 211, 153, 0.16), mygostyle.Hex("#34D399"), "CX"
 		}
-		return ui.RGBA(14, 138, 93, 0.12), ui.Hex("#0E8A5D"), "CX"
+		return mygostyle.RGBA(14, 138, 93, 0.12), mygostyle.Hex("#0E8A5D"), "CX"
 	case "gemini":
 		if p.Dark {
-			return ui.RGBA(56, 189, 248, 0.16), ui.Hex("#38BDF8"), "GM"
+			return mygostyle.RGBA(56, 189, 248, 0.16), mygostyle.Hex("#38BDF8"), "GM"
 		}
-		return ui.RGBA(2, 132, 199, 0.12), ui.Hex("#0369A1"), "GM"
+		return mygostyle.RGBA(2, 132, 199, 0.12), mygostyle.Hex("#0369A1"), "GM"
 	case "grokbuild":
 		if p.Dark {
-			return ui.RGBA(226, 232, 242, 0.14), ui.Hex("#E2E8F2"), "GK"
+			return mygostyle.RGBA(226, 232, 242, 0.14), mygostyle.Hex("#E2E8F2"), "GK"
 		}
-		return ui.RGBA(30, 41, 59, 0.11), ui.Hex("#1E293B"), "GK"
-	case "opencode":
+		return mygostyle.RGBA(30, 41, 59, 0.11), mygostyle.Hex("#1E293B"), "GK"
+	case "opencode", "opencode_desktop":
 		if p.Dark {
-			return ui.RGBA(96, 165, 250, 0.16), ui.Hex("#60A5FA"), "OC"
+			return mygostyle.RGBA(96, 165, 250, 0.16), mygostyle.Hex("#60A5FA"), "OC"
 		}
-		return ui.RGBA(37, 99, 235, 0.12), ui.Hex("#1D4ED8"), "OC"
-	case "kiro":
+		return mygostyle.RGBA(37, 99, 235, 0.12), mygostyle.Hex("#1D4ED8"), "OC"
+	case "kiro", "kiro_cli":
 		if p.Dark {
-			return ui.RGBA(192, 132, 252, 0.16), ui.Hex("#C084FC"), "KR"
+			return mygostyle.RGBA(192, 132, 252, 0.16), mygostyle.Hex("#C084FC"), "KR"
 		}
-		return ui.RGBA(109, 40, 217, 0.11), ui.Hex("#6D28D9"), "KR"
-	case "cursor":
+		return mygostyle.RGBA(109, 40, 217, 0.11), mygostyle.Hex("#6D28D9"), "KR"
+	case "cursor", "cursor_cli":
 		if p.Dark {
-			return ui.RGBA(45, 212, 191, 0.16), ui.Hex("#2DD4BF"), "CR"
+			return mygostyle.RGBA(45, 212, 191, 0.16), mygostyle.Hex("#2DD4BF"), "CR"
 		}
-		return ui.RGBA(13, 148, 136, 0.11), ui.Hex("#0F766E"), "CR"
-	case "antigravity":
+		return mygostyle.RGBA(13, 148, 136, 0.11), mygostyle.Hex("#0F766E"), "CR"
+	case "antigravity", "antigravity_cli":
 		if p.Dark {
-			return ui.RGBA(129, 140, 248, 0.18), ui.Hex("#A5B4FC"), "AG"
+			return mygostyle.RGBA(129, 140, 248, 0.18), mygostyle.Hex("#A5B4FC"), "AG"
 		}
-		return ui.RGBA(79, 70, 229, 0.11), ui.Hex("#4338CA"), "AG"
+		return mygostyle.RGBA(79, 70, 229, 0.11), mygostyle.Hex("#4338CA"), "AG"
 	default:
 		label := strings.ToUpper(strings.TrimSpace(agentID))
 		if len(label) > 2 {
@@ -1660,8 +1691,8 @@ func (p Palette) AgentTint(agentID string) (bg, fg ui.Color, monogram string) {
 			label = "AI"
 		}
 		if p.Dark {
-			return ui.RGBA(148, 163, 184, 0.16), ui.Hex("#CBD5E1"), label
+			return mygostyle.RGBA(148, 163, 184, 0.16), mygostyle.Hex("#CBD5E1"), label
 		}
-		return ui.RGBA(71, 85, 105, 0.11), ui.Hex("#334155"), label
+		return mygostyle.RGBA(71, 85, 105, 0.11), mygostyle.Hex("#334155"), label
 	}
 }

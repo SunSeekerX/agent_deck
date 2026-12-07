@@ -259,6 +259,45 @@ func (s *SessionAnnotationStore) TogglePin(key string) bool {
 	return cur.Pinned
 }
 
+// SetPinnedBatch 在单次加锁与单次快照保存中批量设置多条会话的置顶状态（O(N) 避免逐条深拷）。
+func (s *SessionAnnotationStore) SetPinnedBatch(keys []string, pinned bool) int {
+	if s == nil || len(keys) == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	s.loadSyncLocked()
+	now := time.Now().UnixMilli()
+	changed := 0
+	seen := make(map[string]bool, len(keys))
+	for _, rawKey := range keys {
+		key := strings.TrimSpace(rawKey)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		cur := s.items[key]
+		if cur.Pinned == pinned {
+			continue
+		}
+		cur.Pinned = pinned
+		cur.UpdatedAt = now
+		if !cur.Pinned && strings.TrimSpace(cur.Note) == "" && len(cur.Tags) == 0 {
+			delete(s.items, key)
+		} else {
+			s.items[key] = cloneSessionAnnotation(cur)
+		}
+		changed++
+	}
+	if changed == 0 {
+		s.mu.Unlock()
+		return 0
+	}
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+	s.enqueueSave(snap, "batch_pin")
+	return changed
+}
+
 // SetNote 更新指定会话的备注与标签并排队持久化。
 func (s *SessionAnnotationStore) SetNote(key, note string, tags []string) {
 	if s == nil || strings.TrimSpace(key) == "" {

@@ -97,7 +97,7 @@ func buildDemoDiskTree(target disklens.ScanTarget, rm *disklens.RuleManager) *di
 			WSLFreeBytes:  target.FreeBytes,
 		}
 		tree.Finalize()
-		ae := disklens.NewAttributionEngine(rm, nil, "wsl")
+		ae := disklens.CachedAttributionEngine(rm, nil, "wsl")
 		ae.ApplyToTree(tree)
 		return tree
 	}
@@ -221,7 +221,7 @@ func buildDemoBrowseEntries(target disklens.ScanTarget, dirPath string, rm *disk
 			}
 			ae = disklens.NewAttributionEngineWithEnv(rm, nil, "windows", demoEnv)
 		} else {
-			ae = disklens.NewAttributionEngine(rm, nil, "wsl")
+			ae = disklens.CachedAttributionEngine(rm, nil, "wsl")
 		}
 	}
 

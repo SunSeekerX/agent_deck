@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"agent_deck/internal/core/env"
 )
@@ -333,7 +334,318 @@ func isASCIIWordByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-// CleanTerminalTranscript 提取终端文本末尾可读内容与单行摘要，用于轻量归档存储
+// trimLeadingOrphanVTFragment 清理滚动环形缓冲区在任意字节截断时遗留在最开头的残缺 CSI/OSC 片段
+// （例如丢失了前导 ESC 的 "38;2;148;163;184m"、"?2026h"、"133;D;0\x07"、"7;file://host/path\x07"）。
+func trimLeadingOrphanVTFragment(s string) string {
+	for len(s) > 0 {
+		// 1. 若首行内出现孤立 BEL (\x07) 且位于首个 ESC 之前，说明前导是截断的 OSC 尾部
+		nl := strings.IndexByte(s, '\n')
+		firstLine := s
+		if nl >= 0 {
+			firstLine = s[:nl]
+		}
+		escIdx := strings.IndexByte(firstLine, 0x1b)
+		belIdx := strings.IndexByte(firstLine, 0x07)
+		if belIdx >= 0 && (escIdx < 0 || belIdx < escIdx) {
+			s = s[belIdx+1:]
+			continue
+		}
+		// 2. 缺失 ESC 的 CSI: "[..."（例如 "[38;2;...m"、"[?2004h"）
+		if s[0] == '[' && len(s) >= 2 && (s[1] == '?' || s[1] == '>' || s[1] == '<' || (s[1] >= '0' && s[1] <= '9')) {
+			i := 1
+			for i < len(s) && s[i] >= 0x30 && s[i] <= 0x3f {
+				i++
+			}
+			for i < len(s) && s[i] >= 0x20 && s[i] <= 0x2f {
+				i++
+			}
+			if i < len(s) && s[i] >= 0x40 && s[i] <= 0x7e {
+				s = s[i+1:]
+				continue
+			}
+		}
+		// 3. 缺失 "ESC [" 的残缺 DEC 私有模式或 SGR 参数（例如 "?2026h"、"38;2;148;163;184m"、"1;32m"）
+		if s[0] == '?' && len(s) >= 3 && s[1] >= '0' && s[1] <= '9' {
+			i := 1
+			for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || s[i] == ';') {
+				i++
+			}
+			if i < len(s) && (s[i] == 'h' || s[i] == 'l') {
+				s = s[i+1:]
+				continue
+			}
+		}
+		if s[0] >= '0' && s[0] <= '9' {
+			i := 0
+			hasSemi := false
+			for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || s[i] == ';' || s[i] == ':') {
+				if s[i] == ';' || s[i] == ':' {
+					hasSemi = true
+				}
+				i++
+			}
+			if hasSemi && i < len(s) && (s[i] == 'm' || s[i] == 'H' || s[i] == 'f' || s[i] == 'r' || s[i] == 'K' || s[i] == 'J' || s[i] == 'c' || s[i] == 't') {
+				s = s[i+1:]
+				continue
+			}
+		}
+		break
+	}
+	return s
+}
+
+// StripVTSequences 单遍 O(n) 剥离原始 PTY 字节流中的全部 ANSI/CSI/OSC/DCS/ESC 控制序列、
+// 环形缓冲截断残片、独立 \r 进度覆盖与 \b 退格，输出纯净可读纯文本。
+func StripVTSequences(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	s := trimLeadingOrphanVTFragment(raw)
+	n := len(s)
+
+	var lines []string
+	var cur []rune
+	crPending := false // 遇到独立 \r 后等待下一可读字符覆盖当前行（空覆盖则保留原行）
+
+	flushLine := func() {
+		lines = append(lines, string(cur))
+		cur = cur[:0]
+		crPending = false
+	}
+	appendRune := func(r rune) {
+		if crPending {
+			cur = cur[:0]
+			crPending = false
+		}
+		cur = append(cur, r)
+	}
+
+	i := 0
+	for i < n {
+		b := s[i]
+		// 7-bit ESC 序列
+		if b == 0x1b {
+			if i+1 >= n {
+				break // 尾部截断的孤立 ESC
+			}
+			next := s[i+1]
+			switch next {
+			case '[': // CSI: ESC [ params intermediates final
+				j := i + 2
+				for j < n && s[j] >= 0x30 && s[j] <= 0x3f {
+					j++
+				}
+				for j < n && s[j] >= 0x20 && s[j] <= 0x2f {
+					j++
+				}
+				if j >= n {
+					i = n
+					continue
+				}
+				final := s[j]
+				i = j + 1
+				switch final {
+				case 'H', 'f', 'E', 'F', 'A', 'B', 'J':
+					if len(cur) > 0 {
+						flushLine()
+					}
+				case 'C':
+					if len(cur) > 0 && cur[len(cur)-1] != ' ' {
+						appendRune(' ')
+					}
+				}
+				continue
+			case ']': // OSC: ESC ] ... (BEL | ST)
+				j := i + 2
+				for j < n {
+					if s[j] == 0x07 {
+						j++
+						break
+					}
+					if s[j] == 0x1b && j+1 < n && s[j+1] == '\\' {
+						j += 2
+						break
+					}
+					j++
+				}
+				i = j
+				continue
+			case 'P', 'X', '^', '_': // DCS / SOS / PM / APC: ... ST
+				j := i + 2
+				for j < n {
+					if s[j] == 0x07 {
+						j++
+						break
+					}
+					if s[j] == 0x1b && j+1 < n && s[j+1] == '\\' {
+						j += 2
+						break
+					}
+					j++
+				}
+				i = j
+				continue
+			default:
+				// 2/3-byte ESC (如 ESC ( B, ESC =, ESC >, ESC M, ESC 7, ESC 8)
+				j := i + 1
+				for j < n && s[j] >= 0x20 && s[j] <= 0x2f {
+					j++
+				}
+				if j < n {
+					j++
+				}
+				i = j
+				continue
+			}
+		}
+
+		// 8-bit C1 控制字符 (UTF-8 编码 0xC2 0x80..0x9F)
+		if b == 0xc2 && i+1 < n && s[i+1] >= 0x80 && s[i+1] <= 0x9f {
+			c1 := s[i+1]
+			i += 2
+			switch c1 {
+			case 0x9b: // C1 CSI
+				for i < n && s[i] >= 0x30 && s[i] <= 0x3f {
+					i++
+				}
+				for i < n && s[i] >= 0x20 && s[i] <= 0x2f {
+					i++
+				}
+				if i < n {
+					i++
+				}
+			case 0x9d, 0x90, 0x98, 0x9e, 0x9f: // C1 OSC/DCS/SOS/PM/APC
+				for i < n {
+					if s[i] == 0x07 {
+						i++
+						break
+					}
+					if s[i] == 0x1b && i+1 < n && s[i+1] == '\\' {
+						i += 2
+						break
+					}
+					if s[i] == 0xc2 && i+1 < n && s[i+1] == 0x9c {
+						i += 2
+						break
+					}
+					i++
+				}
+			}
+			continue
+		}
+
+		switch b {
+		case '\r':
+			if i+1 < n && s[i+1] == '\n' {
+				flushLine()
+				i += 2
+			} else {
+				crPending = true
+				i++
+			}
+			continue
+		case '\n':
+			flushLine()
+			i++
+			continue
+		case '\b':
+			if !crPending && len(cur) > 0 {
+				cur = cur[:len(cur)-1]
+			}
+			i++
+			continue
+		case '\t':
+			appendRune(' ')
+			i++
+			continue
+		}
+		if b < 0x20 || b == 0x7f {
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		i += sz
+		if r == utf8.RuneError && sz == 1 {
+			continue
+		}
+		if unicode.IsControl(r) {
+			continue
+		}
+		appendRune(r)
+	}
+	if len(cur) > 0 {
+		lines = append(lines, string(cur))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// SanitizeTerminalTitle 清理来自 Shell / TUI 的 OSC 窗口标题，移除任何残留 VT 序列、控制字符与异常换行。
+func SanitizeTerminalTitle(raw string) string {
+	cleaned := StripVTSequences(raw)
+	var b strings.Builder
+	b.Grow(len(cleaned))
+	prevSpace := false
+	for _, r := range cleaned {
+		if r == '\n' || r == '\r' || r == '\t' || unicode.IsSpace(r) {
+			if !prevSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if unicode.IsControl(r) || r == utf8.RuneError || isPrivateUseRune(r) {
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func isPrivateUseRune(r rune) bool {
+	return (r >= 0xE000 && r <= 0xF8FF) || (r >= 0xF0000 && r <= 0xFFFFD) || (r >= 0x100000 && r <= 0x10FFFD)
+}
+
+func isDecorativePreviewRune(r rune) bool {
+	// Box drawing (U+2500..257F), Block elements (U+2580..259F), Braille spinners (U+2800..28FF)
+	return (r >= 0x2500 && r <= 0x259F) || (r >= 0x2800 && r <= 0x28FF)
+}
+
+// FormatPreviewLine 将单行终端输出提炼为适合叠放标题栏展示的干净摘要：
+// 移除 NerdFont PUA 私有区符号、压缩多余空格，并过滤仅含边框/旋转动画/符号的 TUI 噪音行。
+func FormatPreviewLine(line string) string {
+	var b strings.Builder
+	b.Grow(len(line))
+	prevSpace := false
+	meaningful := 0
+	for _, r := range line {
+		if isPrivateUseRune(r) || isDecorativePreviewRune(r) || unicode.IsControl(r) || r == utf8.RuneError {
+			if !prevSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if !prevSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			meaningful++
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	if meaningful == 0 {
+		return ""
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// CleanTerminalTranscript 提取终端文本末尾可读内容与单行摘要，自动剥离全部 ANSI/VT 控制序列与噪音。
 func CleanTerminalTranscript(raw string, maxLines, maxBytes int) (transcript string, summary string) {
 	if maxLines <= 0 {
 		maxLines = 220
@@ -341,9 +653,8 @@ func CleanTerminalTranscript(raw string, maxLines, maxBytes int) (transcript str
 	if maxBytes <= 0 {
 		maxBytes = 16 * 1024
 	}
-	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
-	normalized = strings.ReplaceAll(normalized, "\r", "\n")
-	rawLines := strings.Split(normalized, "\n")
+	stripped := StripVTSequences(raw)
+	rawLines := strings.Split(stripped, "\n")
 
 	cleaned := make([]string, 0, len(rawLines))
 	for _, ln := range rawLines {
@@ -357,10 +668,13 @@ func CleanTerminalTranscript(raw string, maxLines, maxBytes int) (transcript str
 	if len(cleaned) > maxLines {
 		cleaned = cleaned[len(cleaned)-maxLines:]
 	}
-	// 提取最后一条有意义的非空摘要行
+	// 提取最后一条有意义的非空摘要行（跳过纯边框/旋转字符噪音行）
 	for i := len(cleaned) - 1; i >= 0; i-- {
 		s := strings.TrimSpace(cleaned[i])
 		if s == "" || s == "[Process exited]" {
+			continue
+		}
+		if FormatPreviewLine(s) == "" {
 			continue
 		}
 		summary = s

@@ -230,7 +230,8 @@ var extendedQuickstartAppliers = map[string]quickstartTargetApplier{
 		sub.TargetID = "vscode_claude"
 		return sub, err
 	},
-	"antigravity": applyQuickstartAntigravity,
+	"antigravity":     applyQuickstartAntigravity,
+	"antigravity_cli": applyQuickstartAntigravity,
 	"droid":       applyQuickstartDroid,
 	"pi":          applyQuickstartPi,
 	"omp":         applyQuickstartOMP,
@@ -238,7 +239,8 @@ var extendedQuickstartAppliers = map[string]quickstartTargetApplier{
 	"qwen_code":   applyQuickstartQwenCode,
 	"codebuddy":   applyQuickstartCodeBuddy,
 	"crush":       applyQuickstartCrush,
-	"goose":       applyQuickstartGoose,
+	"goose":            applyQuickstartGoose,
+	"goose_desktop":    applyQuickstartGoose,
 	"aider":       applyQuickstartAider,
 	"forge":       applyQuickstartForge,
 	"kode":        applyQuickstartKode,
@@ -247,9 +249,11 @@ var extendedQuickstartAppliers = map[string]quickstartTargetApplier{
 	},
 	"openhands":       applyQuickstartOpenHands,
 	"openinterpreter": applyQuickstartOpenInterpreter,
-	"openclaw":        applyQuickstartOpenClaw,
-	"workbuddy":       applyQuickstartWorkBuddy,
-	"zcode":           applyQuickstartZCode,
+	"openclaw":         applyQuickstartOpenClaw,
+	"openclaw_desktop": applyQuickstartOpenClaw,
+	"workbuddy":        applyQuickstartWorkBuddy,
+	"zcode":            applyQuickstartZCode,
+	"zcode_cli":        applyQuickstartZCode,
 	"dsh":             applyQuickstartDSH,
 	"hermes":          applyQuickstartHermes,
 	"zed":             applyQuickstartZed,
@@ -276,7 +280,9 @@ func applyExtendedQuickstartConfig(target string, req QuickstartApplyRequest, sn
 // --- 各生态客户端精确原子落盘适配器（严格遵循官方配置文件路径与字段） ---
 
 func applyQuickstartAntigravity(req QuickstartApplyRequest, snapDir string, maxSnaps int) (QuickstartApplyResult, error) {
-	res := QuickstartApplyResult{TargetID: "antigravity"}
+	// Antigravity Quickstart 实际写入 Antigravity CLI（agy）配置，TargetID 与重载提示统一归属 antigravity_cli
+	target := "antigravity_cli"
+	res := QuickstartApplyResult{TargetID: target}
 	settingsPath := req.Env.JoinHome(".gemini", "antigravity-cli", "settings.json")
 	envPath := req.Env.JoinHome(".gemini", ".env")
 	model := strings.TrimPrefix(firstNonEmpty(strings.TrimSpace(req.Model), "gemini-2.5-pro"), "models/")
@@ -304,7 +310,7 @@ func applyQuickstartAntigravity(req QuickstartApplyRequest, snapDir string, maxS
 	if err != nil {
 		return res, err
 	}
-	if err := writeQuickstartFile(&res, "antigravity", settingsPath, formats.FormatJSON, out, snapDir, maxSnaps); err != nil {
+	if err := writeQuickstartFile(&res, target, settingsPath, formats.FormatJSON, out, snapDir, maxSnaps); err != nil {
 		return res, err
 	}
 
@@ -317,10 +323,10 @@ func applyQuickstartAntigravity(req QuickstartApplyRequest, snapDir string, maxS
 		updates["GEMINI_API_KEY"] = k
 	}
 	patchedEnv := formats.PatchEnv(envSrc, updates, nil)
-	if err := writeQuickstartFile(&res, "antigravity", envPath, formats.FormatEnv, patchedEnv, snapDir, maxSnaps); err != nil {
+	if err := writeQuickstartFile(&res, target, envPath, formats.FormatEnv, patchedEnv, snapDir, maxSnaps); err != nil {
 		return res, err
 	}
-	if sp, ok := FindSpec("antigravity"); ok {
+	if sp, ok := FindSpec(target); ok {
 		res.ReloadHint = localizedReloadHint(sp)
 	}
 	return res, nil
@@ -760,7 +766,11 @@ func resolveGoosePaths(env envscan.Environment) (configPath, secretsPath string)
 }
 
 func applyQuickstartGoose(req QuickstartApplyRequest, snapDir string, maxSnaps int) (QuickstartApplyResult, error) {
-	res := QuickstartApplyResult{TargetID: "goose"}
+	target := "goose"
+	if normalizeQuickstartTarget(req.TargetID) == "goose_desktop" {
+		target = "goose_desktop"
+	}
+	res := QuickstartApplyResult{TargetID: target}
 	cfgPath, secPath := resolveGoosePaths(req.Env)
 	model := firstNonEmpty(strings.TrimSpace(req.Model), "claude-sonnet-4-5")
 
@@ -813,15 +823,15 @@ func applyQuickstartGoose(req QuickstartApplyRequest, snapDir string, maxSnaps i
 	if err != nil {
 		return res, err
 	}
-	if err := writeQuickstartFile(&res, "goose", cfgPath, formats.FormatYAML, cfgOut, snapDir, maxSnaps); err != nil {
+	if err := writeQuickstartFile(&res, target, cfgPath, formats.FormatYAML, cfgOut, snapDir, maxSnaps); err != nil {
 		return res, err
 	}
 	if apiKey != "" {
-		if err := writeQuickstartFile(&res, "goose", secPath, formats.FormatYAML, secOut, snapDir, maxSnaps); err != nil {
+		if err := writeQuickstartFile(&res, target, secPath, formats.FormatYAML, secOut, snapDir, maxSnaps); err != nil {
 			return res, err
 		}
 	}
-	if sp, ok := FindSpec("goose"); ok {
+	if sp, ok := FindSpec(target); ok {
 		res.ReloadHint = localizedReloadHint(sp)
 	}
 	return res, nil
@@ -1069,7 +1079,11 @@ func applyQuickstartOpenInterpreter(req QuickstartApplyRequest, snapDir string, 
 }
 
 func applyQuickstartOpenClaw(req QuickstartApplyRequest, snapDir string, maxSnaps int) (QuickstartApplyResult, error) {
-	res := QuickstartApplyResult{TargetID: "openclaw"}
+	target := "openclaw"
+	if normalizeQuickstartTarget(req.TargetID) == "openclaw_desktop" {
+		target = "openclaw_desktop"
+	}
+	res := QuickstartApplyResult{TargetID: target}
 	path := req.Env.JoinHome(".openclaw", "openclaw.json")
 	model := firstNonEmpty(strings.TrimSpace(req.Model), "claude-sonnet-4-5")
 	provID := sanitizeCodexProviderID(req.ProviderID)
@@ -1128,10 +1142,10 @@ func applyQuickstartOpenClaw(req QuickstartApplyRequest, snapDir string, maxSnap
 	if err != nil {
 		return res, err
 	}
-	if err := writeQuickstartFile(&res, "openclaw", path, formats.FormatJSON, out, snapDir, maxSnaps); err != nil {
+	if err := writeQuickstartFile(&res, target, path, formats.FormatJSON, out, snapDir, maxSnaps); err != nil {
 		return res, err
 	}
-	if sp, ok := FindSpec("openclaw"); ok {
+	if sp, ok := FindSpec(target); ok {
 		res.ReloadHint = localizedReloadHint(sp)
 	}
 	return res, nil
@@ -1180,7 +1194,11 @@ func applyQuickstartWorkBuddy(req QuickstartApplyRequest, snapDir string, maxSna
 }
 
 func applyQuickstartZCode(req QuickstartApplyRequest, snapDir string, maxSnaps int) (QuickstartApplyResult, error) {
-	res := QuickstartApplyResult{TargetID: "zcode"}
+	target := "zcode"
+	if normalizeQuickstartTarget(req.TargetID) == "zcode_cli" {
+		target = "zcode_cli"
+	}
+	res := QuickstartApplyResult{TargetID: target}
 	path := req.Env.JoinHome(".zcode", "v2", "provider_config.json")
 	model := firstNonEmpty(strings.TrimSpace(req.Model), "claude-sonnet-4-5")
 	provID := sanitizeCodexProviderID(req.ProviderID)
@@ -1321,10 +1339,10 @@ func applyQuickstartZCode(req QuickstartApplyRequest, snapDir string, maxSnaps i
 	if err != nil {
 		return res, err
 	}
-	if err := writeQuickstartFile(&res, "zcode", path, formats.FormatJSON, out, snapDir, maxSnaps); err != nil {
+	if err := writeQuickstartFile(&res, target, path, formats.FormatJSON, out, snapDir, maxSnaps); err != nil {
 		return res, err
 	}
-	if sp, ok := FindSpec("zcode"); ok {
+	if sp, ok := FindSpec(target); ok {
 		res.ReloadHint = localizedReloadHint(sp)
 	}
 	return res, nil

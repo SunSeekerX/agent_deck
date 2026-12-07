@@ -22,6 +22,7 @@ import (
 	"agent_deck/internal/kit/uistore"
 	disklens "agent_deck/internal/modules/disk_lens"
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -76,7 +77,7 @@ func (h *stubDiskHost) Toast(spec host.ToastSpec) {
 	h.toasts = append(h.toasts, spec)
 	h.mu.Unlock()
 }
-func (h *stubDiskHost) Notify(host.NotificationSpec)                {}
+func (h *stubDiskHost) Notify(host.NotificationSpec)                  {}
 func (h *stubDiskHost) TrackFeature(_, _, _ string, _ map[string]any) {}
 func (h *stubDiskHost) UpdateUI(fn func()) {
 	if h.updateHook != nil {
@@ -155,15 +156,31 @@ func newDemoDiskTester(t *testing.T, dark bool, w, h int) (*Module, *stubDiskHos
 
 	pal := uikit.PaletteFor(dark)
 	theme := uikit.BuildUITheme(pal, appcfg.FontSystem)
-	tt := ui.NewTesterWith(func(c *ui.Context) {
+	var uiCtx *ui.Context
+	tt := ui.NewTesterWith(func() {
+		c := ui.Current()
+		uiCtx = c
 		c.SetTheme(theme)
-		ui.Box(c).FillWidth().FillHeight().Background(pal.Canvas).Children(func() {
-			mod.Render(c, pal)
+
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(pal.Canvas)).Children(func() {
+			mod.Render(pal)
 		})
-		stHost.Overlays().RenderAll(c, pal)
-	}, w, h, ui.TesterOptions{Dark: dark})
+		stHost.Overlays().RenderAll(pal)
+	}, float32(w), float32(h), ui.TesterOptions{Dark: dark})
+	stHost.updateHook = func(fn func()) {
+		if uiCtx != nil {
+			uiCtx.Post(fn)
+			return
+		}
+		fn()
+	}
 	tt.Frame()
 	return mod, stHost, tt
+}
+
+func bumpAndFrame(tt *ui.Tester) {
+	uikit.BumpUI()
+	tt.Frame()
 }
 
 func TestDiskModuleViewsModalsOverlaysAndDemoFlow(t *testing.T) {
@@ -202,19 +219,20 @@ func TestDiskModuleViewsModalsOverlaysAndDemoFlow(t *testing.T) {
 		t.Fatal("expected at least one attributed row in demo tree")
 	}
 	mod.diskWS.SelectedNode = targetIdx
-	tt.Frame()
+	bumpAndFrame(tt)
 	if !tt.HasText(i18n.T("t_disk_action_tag")) || !tt.HasText(i18n.T("t_disk_action_copy_path")) {
 		t.Fatal("expected selected row inspector bar with labeled buttons")
 	}
 
 	mod.OpenTagModal(targetIdx)
-	tt.Frame()
+	bumpAndFrame(tt)
 	if !stHost.Overlays().HasBlockingModal() || !tt.HasText(i18n.T("t_disk_tag_modal_title")) {
 		t.Fatal("expected tag modal rendered via OverlayStack")
 	}
 	if !stHost.Overlays().HandleEscape() || mod.diskWS.TagModal.Open {
 		t.Fatal("expected OverlayStack.HandleEscape to close tag modal")
 	}
+	tt.Frame()
 
 	// 3. 验证多选、Shift 区间多选、祖先去重、右键保持选区与批量删除弹窗
 	visibleIDs := mod.diskVisibleOrderIDs(mod.diskWS.ActiveTree)
@@ -266,16 +284,17 @@ func TestDiskModuleViewsModalsOverlaysAndDemoFlow(t *testing.T) {
 			mod.toggleDiskNodeSelection(delCandidates[2])
 		}
 		if len(mod.diskEffectiveSelection(mod.diskWS.ActiveTree).All) >= 2 {
-			tt.Frame()
+			bumpAndFrame(tt)
 			if !tt.HasText(i18n.T("t_disk_multi_btn_copy_paths")) || !tt.HasText(i18n.T("t_disk_multi_btn_clear")) {
 				t.Fatal("expected bottom multi-select batch bar rendered")
 			}
 			mod.OpenDeleteSelectedModal(false)
-			tt.Frame()
+			bumpAndFrame(tt)
 			if !mod.diskWS.DeleteModal.Open || len(mod.diskWS.DeleteModal.Items) < 2 {
 				t.Fatal("expected batch delete modal open with >= 2 items")
 			}
 			stHost.Overlays().HandleEscape()
+			tt.Frame()
 		}
 	}
 	mod.clearDiskSelection()
@@ -283,7 +302,7 @@ func TestDiskModuleViewsModalsOverlaysAndDemoFlow(t *testing.T) {
 	// 4. 遍历全部 7 个分析子页签（含重复大文件 / 扩展名聚合 / 空间增长 Diff）
 	for _, tab := range []int{1, 2, 3, 4, 5, 6} {
 		mod.diskWS.SubTab = tab
-		tt.Frame()
+		bumpAndFrame(tt)
 	}
 	if !tt.HasText(i18n.T("t_sysops_disk_growth_badge_new")) {
 		t.Fatal("expected growth diff tab rendered with demo growth entries")
@@ -291,7 +310,7 @@ func TestDiskModuleViewsModalsOverlaysAndDemoFlow(t *testing.T) {
 
 	// 5. 主动查锁条与 host.OpenFileLock 联动验证
 	mod.TriggerLockInspect(mod.diskWS.ActiveTree, false)
-	tt.Frame()
+	bumpAndFrame(tt)
 	if !mod.analytics.DiskLockPanelOpen || !tt.HasText(i18n.T("t_sysops_disk_lock_btn_inspect")) {
 		t.Fatal("expected quick lock bar rendered")
 	}
@@ -308,41 +327,44 @@ func TestDiskModuleViewsModalsOverlaysAndDemoFlow(t *testing.T) {
 			break
 		}
 	}
-	tt.Frame()
+	bumpAndFrame(tt)
 	if mod.diskWS.ActiveTree == nil || mod.diskWS.ActiveTree.VHDX == nil || mod.diskWS.ActiveTree.VHDX.ReclaimableBytes <= 0 {
 		t.Fatal("expected WSL demo tree with VHDX reclaimable bytes")
 	}
 	mod.openDiskVHDXCompactModal()
-	tt.Frame()
+	bumpAndFrame(tt)
 	if !tt.HasText(i18n.T("t_disk_vhdx_modal_title")) {
 		t.Fatal("expected VHDX compact modal visible")
 	}
 	mod.runDiskVHDXCompactInTerminal()
+	bumpAndFrame(tt)
 	if len(stHost.termReqs) == 0 || mod.diskWS.VHDXModal.Open {
 		t.Fatal("expected VHDX compact to launch via host.Terminal().Open and close modal")
 	}
 
 	// 7. 规则库管理弹窗 + 本地化刷新
 	mod.OpenRulesModal()
-	tt.Frame()
+	bumpAndFrame(tt)
 	if !tt.HasText(i18n.T("t_disk_rules_modal_title")) {
 		t.Fatal("expected rules manager modal visible")
 	}
 	stHost.Overlays().HandleEscape()
+	tt.Frame()
 
 	i18n.SetActive("en")
 	mod.RefreshDemoLocalizedData()
-	tt.Frame()
+	bumpAndFrame(tt)
 	if !tt.HasText(i18n.T("t_disk_title")) {
 		t.Fatal("expected localized disk title after RefreshDemoLocalizedData")
 	}
 	i18n.SetActive("zh-Hans")
 	mod.RefreshDemoLocalizedData()
+	bumpAndFrame(tt)
 
 	// 8. 未分析盘符秒开实时文件管理模式（新建文件夹 + 切回已分析缓存）
 	unscanned := mod.diskWS.Targets[1]
 	mod.selectDiskSidebarTarget(unscanned)
-	tt.Frame()
+	bumpAndFrame(tt)
 	if !mod.diskWS.BrowseMode || len(mod.diskWS.BrowseEntries) == 0 {
 		t.Fatalf("expected unscanned target %s to open live file manager immediately", unscanned.Label)
 	}
@@ -352,7 +374,7 @@ func TestDiskModuleViewsModalsOverlaysAndDemoFlow(t *testing.T) {
 	mod.OpenNewFolderModal()
 	mod.diskWS.NewFolderModal.NameDraft = "test_folder_demo"
 	mod.confirmDiskNewFolderAsync()
-	tt.Frame()
+	bumpAndFrame(tt)
 	foundNew := false
 	for _, e := range mod.diskWS.BrowseEntries {
 		if e.Name == "test_folder_demo" {
@@ -364,9 +386,88 @@ func TestDiskModuleViewsModalsOverlaysAndDemoFlow(t *testing.T) {
 		t.Fatal("expected newly created folder visible in browse entries")
 	}
 	mod.selectDiskSidebarTarget(mod.diskWS.Targets[0])
-	tt.Frame()
+	bumpAndFrame(tt)
 	if mod.diskWS.BrowseMode || mod.diskWS.ActiveTree == nil {
 		t.Fatal("expected analyzed target C:\\ restored instantly from cache")
+	}
+
+	// 9. 校验 MyGo 1.0 响应式交互：真实按钮点击、双击展开、快捷键（Cmd+A / Esc / F2 / Enter）及零未追踪读/作用域内写
+	if err := tt.Click(i18n.T("t_sysops_disk_tab_exts")); err != nil {
+		t.Fatalf("click extensions tab failed: %v", err)
+	}
+	if mod.diskWS.SubTab != 5 {
+		t.Fatalf("expected SubTab=5 after clicking extensions tab, got %d", mod.diskWS.SubTab)
+	}
+	if err := tt.Click(i18n.T("t_disk_tab_tree")); err != nil {
+		t.Fatalf("click tree tab failed: %v", err)
+	}
+	if mod.diskWS.SubTab != 0 {
+		t.Fatalf("expected SubTab=0 after clicking tree tab, got %d", mod.diskWS.SubTab)
+	}
+	var dirIdx uint32
+	var dirName string
+	for _, r := range mod.diskWS.FlatRows {
+		if mod.diskWS.ActiveTree.Nodes[r.NodeIdx].IsDir() && r.HasChildren {
+			dirIdx = r.NodeIdx
+			dirName = mod.diskWS.ActiveTree.NodeName(r.NodeIdx)
+			break
+		}
+	}
+	if dirIdx != 0 {
+		wasExpanded := mod.diskWS.Expanded[dirIdx]
+		if err := tt.Click(dirName); err != nil {
+			t.Fatalf("first click on tree dir %q failed: %v", dirName, err)
+		}
+		if !mod.isDiskNodeSelected(dirIdx) {
+			t.Fatalf("expected tree dir %q selected after click", dirName)
+		}
+		if err := tt.Click(dirName); err != nil {
+			t.Fatalf("second click (double-click) on tree dir %q failed: %v", dirName, err)
+		}
+		if mod.diskWS.Expanded[dirIdx] == wasExpanded {
+			t.Fatalf("expected double-click on tree dir %q to toggle expanded state", dirName)
+		}
+	}
+	tt.KeyPress(ui.Cmd, ui.KeyA)
+	if mod.diskSelectedCount() == 0 {
+		t.Fatal("expected Cmd+A shortcut to select all visible disk rows")
+	}
+	tt.KeyPress(0, ui.KeyEscape)
+	if mod.diskSelectedCount() != 0 {
+		t.Fatalf("expected Escape shortcut to clear disk selection, got %d", mod.diskSelectedCount())
+	}
+	// 单选非系统保护项后按 F2 打开重命名弹窗，按 Esc 关闭
+	for _, r := range mod.diskWS.FlatRows {
+		if _, _, err := disklens.CheckDeleteSafety(mod.diskWS.ActiveTree, r.NodeIdx); err == nil {
+			mod.selectSingleDiskNode(r.NodeIdx)
+			bumpAndFrame(tt)
+			tt.KeyPress(0, ui.KeyF2)
+			if !mod.diskWS.RenameModal.Open {
+				t.Fatal("expected F2 shortcut to open rename modal")
+			}
+			stHost.Overlays().HandleEscape()
+			tt.Frame()
+			if mod.diskWS.RenameModal.Open {
+				t.Fatal("expected Escape to close rename modal")
+			}
+			break
+		}
+	}
+	// 点击侧栏未分析盘符切至实时浏览模式
+	if err := tt.Click(unscanned.Label); err != nil {
+		t.Fatalf("click sidebar target %q failed: %v", unscanned.Label, err)
+	}
+	if !mod.diskWS.BrowseMode || mod.diskWS.SelectedTargetID != unscanned.ID {
+		t.Fatalf("expected clicking sidebar %q to switch into browse mode", unscanned.Label)
+	}
+	if untracked := tt.Untracked(); len(untracked) > 0 {
+		t.Fatalf("unexpected untracked signal reads in disk_lens UI: %v", untracked)
+	}
+	if owned := tt.OwnedWrites(); len(owned) > 0 {
+		t.Fatalf("unexpected writes in owned scope in disk_lens UI: %v", owned)
+	}
+	if static := tt.StaticEffects(); len(static) > 0 {
+		t.Fatalf("unexpected static effects in disk_lens UI: %v", static)
 	}
 }
 
@@ -604,5 +705,93 @@ func TestDiskLensUILayerBoundaryAndNoHardcodedCJK(t *testing.T) {
 			}
 			return true
 		})
+	}
+}
+
+func TestDiskLensAsyncSearchLatestWinsAndCancel(t *testing.T) {
+	stHost := newStubDiskHost(t.TempDir(), true)
+	appliedCh := make(chan func(), 16)
+	stHost.updateHook = func(fn func()) {
+		appliedCh <- fn
+	}
+
+	mod := New()
+	if err := mod.Init(stHost); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	// Rapidly change query twice -> latest-wins should deliver only the final "kb5048667" search
+	stHost.SetQuery("docker")
+	mod.ensureDiskFlatRows()
+	stHost.SetQuery("kb5048667")
+	mod.ensureDiskFlatRows()
+
+	deadline := time.After(3 * time.Second)
+	for mod.diskWS.FlatSearching {
+		select {
+		case fn := <-appliedCh:
+			fn()
+		case <-deadline:
+			t.Fatal("timed out waiting for async latest-wins flat search")
+		}
+	}
+	if len(mod.diskWS.FlatRows) != 1 {
+		t.Fatalf("expected async search for 'kb5048667' to produce 1 match, got %d", len(mod.diskWS.FlatRows))
+	}
+	for _, r := range mod.diskWS.FlatRows {
+		name := strings.ToLower(mod.diskWS.ActiveTree.FullPath(r.NodeIdx))
+		if !strings.Contains(name, "kb5048667") {
+			t.Fatalf("unexpected non-kb5048667 row %q in latest-wins result", name)
+		}
+	}
+
+	// Clearing query reverts to synchronous unfiltered tree flatten immediately
+	stHost.SetQuery("")
+	rows := mod.ensureDiskFlatRows()
+	if mod.diskWS.FlatSearching || len(rows) == 0 {
+		t.Fatalf("expected immediate synchronous unfiltered rows after clearing query, searching=%v len=%d", mod.diskWS.FlatSearching, len(rows))
+	}
+
+	if err := mod.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+}
+
+func TestDiskLensModalEnterExitGPUAnimation(t *testing.T) {
+	prev := i18n.Active()
+	defer i18n.SetActive(prev)
+	i18n.SetActive("zh-Hans")
+
+	mod, stHost, tt := newDemoDiskTester(t, false, 1280, 800)
+	tt.Advance(2 * time.Second)
+	if tt.Animating() {
+		t.Fatal("expected idle state with Animating() == false before opening modal")
+	}
+
+	// Open Rules modal -> direct ui.Overlay children (backdrop + wrap) must start GPU Enter animation.
+	mod.OpenRulesModal()
+	tt.Frame()
+	if !tt.Animating() {
+		t.Fatal("expected Animating() == true when opening disk rules modal (Enter animation)")
+	}
+	tt.Advance(2 * time.Second)
+	if tt.Animating() {
+		t.Fatal("expected Enter animation to settle after 2s")
+	}
+
+	// Close Rules modal -> leaveLayer must start GPU Exit animation on direct ui.Overlay children.
+	if !stHost.Overlays().HandleEscape() || mod.diskWS.RulesModal.Open {
+		t.Fatal("expected Escape to close disk rules modal")
+	}
+	tt.Frame()
+	if !tt.Animating() {
+		t.Fatal("expected Animating() == true when closing disk rules modal (Exit animation)")
+	}
+	tt.Advance(2 * time.Second)
+	if tt.Animating() {
+		t.Fatal("expected Exit animation to settle after 2s")
+	}
+	if tt.HasText(i18n.T("t_disk_rules_modal_title")) {
+		t.Fatal("expected rules modal fully removed after Exit animation settles")
 	}
 }

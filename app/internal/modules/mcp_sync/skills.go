@@ -1,6 +1,7 @@
 package syncmgr
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"io/fs"
@@ -9,10 +10,12 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
 
+	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/env"
 	"agent_deck/internal/core/model"
 	"agent_deck/internal/kit/i18n"
@@ -31,17 +34,71 @@ type skillFrontmatter struct {
 	Description string `yaml:"description"`
 }
 
-// DiscoverSkills 扫描全部环境下各 Agent 的 skills 目录并解析 SKILL.md
+const discoverSkillsMaxWorkers = 6
+
+type skillRootJob struct {
+	env      envscan.Environment
+	envLabel string
+	root     skillRootSpec
+}
+
+// DiscoverSkills 扫描全部环境下各 Agent 的 skills 目录并解析 SKILL.md（按目录受限并发扫描并稳定排序）
 func DiscoverSkills(envs []envscan.Environment) []SkillEntry {
-	out := make([]SkillEntry, 0)
+	if len(envs) == 0 {
+		return make([]SkillEntry, 0)
+	}
+	jobsList := make([]skillRootJob, 0, len(envs)*8)
 	for _, env := range envs {
 		envLabel := envDisplayLabel(env)
 		for _, root := range envSkillRoots(env) {
-			if !dirExists(root.dirPath) {
-				continue
-			}
-			out = append(out, scanSkillsDir(env, envLabel, root.agentID, root.dirPath, false)...)
+			jobsList = append(jobsList, skillRootJob{
+				env:      env,
+				envLabel: envLabel,
+				root:     root,
+			})
 		}
+	}
+	if len(jobsList) == 0 {
+		return make([]SkillEntry, 0)
+	}
+
+	results := make([][]SkillEntry, len(jobsList))
+	workers := len(jobsList)
+	if workers > discoverSkillsMaxWorkers {
+		workers = discoverSkillsMaxWorkers
+	}
+	if workers <= 1 {
+		for i, job := range jobsList {
+			results[i] = scanSkillsDir(job.env, job.envLabel, job.root.agentID, job.root.dirPath, false)
+		}
+	} else {
+		jobs := make(chan int, len(jobsList))
+		for i := range jobsList {
+			jobs <- i
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					job := jobsList[idx]
+					results[idx] = scanSkillsDir(job.env, job.envLabel, job.root.agentID, job.root.dirPath, false)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	total := 0
+	for _, chunk := range results {
+		total += len(chunk)
+	}
+	out := make([]SkillEntry, 0, total)
+	for _, chunk := range results {
+		out = append(out, chunk...)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].EnvID != out[j].EnvID {
@@ -60,9 +117,138 @@ func DiscoverSkills(envs []envscan.Environment) []SkillEntry {
 	return out
 }
 
+// StagedSkillSnapshot captures an immutable temporary copy of a Skill directory before
+// security inspection, binding the security report to the exact files that will be distributed.
+type StagedSkillSnapshot struct {
+	cleanupOnce sync.Once
+	StageDir    string
+	SkillName   string
+	DirName     string
+	SourceEnvID string
+	SourceDir   string
+	DiskHash    string
+	CacheFP     string
+	Report      ContentSecurityReport
+}
+
+// Cleanup removes the temporary staging directory if it has not been cleaned up yet.
+func (s *StagedSkillSnapshot) Cleanup() {
+	if s == nil {
+		return
+	}
+	s.cleanupOnce.Do(func() {
+		if s.StageDir != "" {
+			_ = os.RemoveAll(s.StageDir)
+			s.StageDir = ""
+		}
+	})
+}
+
+// StageAndScanSkillForDistribution snapshots skill.DirPath into an isolated temporary directory first,
+// then runs static security scanning strictly against that snapshot so subsequent mutations to the
+// live source directory cannot smuggle uninspected content into target Agents.
+func StageAndScanSkillForDistribution(skill SkillEntry) (*StagedSkillSnapshot, error) {
+	return StageAndScanSkillForDistributionContext(context.Background(), skill)
+}
+
+func StageAndScanSkillForDistributionContext(ctx context.Context, skill SkillEntry) (*StagedSkillSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	srcRaw := strings.TrimSpace(skill.DirPath)
+	if srcRaw == "" {
+		return nil, i18n.NewError("t_err_sync_skill_src_empty", "Source skill directory cannot be empty", nil, nil)
+	}
+	srcAbs, err := filepath.Abs(filepath.Clean(srcRaw))
+	if err != nil {
+		return nil, i18n.NewError("t_err_sync_skill_src_resolve", "Failed to resolve source skill path", nil, err)
+	}
+	srcInfo, err := os.Stat(srcAbs)
+	if err != nil {
+		return nil, i18n.NewError("t_err_sync_skill_src_read", "Failed to read source skill directory", nil, err)
+	}
+	if !srcInfo.IsDir() {
+		return nil, i18n.NewError("t_err_sync_skill_src_not_dir", "Source skill path is not a directory: {path}", i18n.Args{"path": srcAbs}, nil)
+	}
+	if err := validateNoPathTraversalToken(skill.Name); err != nil {
+		return nil, i18n.NewError("t_err_sync_skill_invalid_name", "Invalid skill name", nil, err)
+	}
+	dirName := strings.TrimSpace(filepath.Base(srcAbs))
+	if err := validateSingleDirSegment(dirName); err != nil {
+		return nil, i18n.NewError("t_err_sync_skill_invalid_dir_name", "Invalid source skill directory name", nil, err)
+	}
+
+	stageDir, err := os.MkdirTemp(appcfg.TempDir(), "agent_deck_skill_stage_*")
+	if err != nil {
+		return nil, i18n.NewError("t_err_sync_skill_mkdir_stage", "Failed to create skill staging directory", nil, err)
+	}
+	srcCanonical, err := filepath.EvalSymlinks(srcAbs)
+	if err != nil {
+		_ = os.RemoveAll(stageDir)
+		return nil, err
+	}
+	if err := copyDirSafeContext(ctx, srcCanonical, srcCanonical, stageDir); err != nil {
+		_ = os.RemoveAll(stageDir)
+		return nil, err
+	}
+
+	stagedMD, _, hasMD := findSkillMD(stageDir)
+	if !hasMD {
+		_ = os.RemoveAll(stageDir)
+		return nil, fmt.Errorf("skill snapshot is missing SKILL.md")
+	}
+	stagedEntry := skill
+	stagedEntry.DirPath = stageDir
+	stagedEntry.SkillMDPath = stagedMD
+	if hasMD {
+		// Force ScanSkillEntry to inspect the actual staged SKILL.md on disk, not stale in-memory text.
+		stagedEntry.Content = ""
+	}
+	rep := ScanSkillEntryContext(ctx, stagedEntry)
+	diskHash, err := computeSkillDiskFingerprintContext(ctx, stageDir)
+	if err != nil {
+		_ = os.RemoveAll(stageDir)
+		return nil, err
+	}
+
+	// Only record the UI cache key when the live source directory still matches the scanned snapshot.
+	cacheFP := ""
+	if sourceHash, hashErr := computeSkillDiskFingerprintContext(ctx, srcCanonical); hashErr == nil && sourceHash == diskHash {
+		cacheFP = ComputeSkillSecurityFingerprint(skill)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = os.RemoveAll(stageDir)
+		return nil, err
+	}
+
+	return &StagedSkillSnapshot{
+		StageDir:    stageDir,
+		SkillName:   skill.Name,
+		DirName:     dirName,
+		SourceEnvID: skill.EnvID,
+		SourceDir:   srcAbs,
+		DiskHash:    diskHash,
+		CacheFP:     cacheFP,
+		Report:      rep,
+	}, nil
+}
+
 // CopySkillToAgent 将指定 Skill 目录安全复制同步到目标 Agent 的 skills 目录
 func CopySkillToAgent(skill SkillEntry, targetAgentID string, env envscan.Environment) (string, error) {
 	srcRaw := strings.TrimSpace(skill.DirPath)
+	if srcRaw == "" {
+		return "", i18n.NewError("t_err_sync_skill_src_empty", "Source skill directory cannot be empty", nil, nil)
+	}
+	srcAbs, err := filepath.Abs(filepath.Clean(srcRaw))
+	if err != nil {
+		return "", i18n.NewError("t_err_sync_skill_src_resolve", "Failed to resolve source skill path", nil, err)
+	}
+	dirName := strings.TrimSpace(filepath.Base(srcAbs))
+	return copySkillDirToAgent(srcAbs, dirName, skill.Name, srcAbs, targetAgentID, env)
+}
+
+func copySkillDirToAgent(srcDir, dirName, skillName, conflictOriginDir, targetAgentID string, env envscan.Environment) (string, error) {
+	srcRaw := strings.TrimSpace(srcDir)
 	if srcRaw == "" {
 		return "", i18n.NewError("t_err_sync_skill_src_empty", "Source skill directory cannot be empty", nil, nil)
 	}
@@ -88,11 +274,11 @@ func CopySkillToAgent(skill SkillEntry, targetAgentID string, env envscan.Enviro
 	}
 
 	// 若调用方传入了显式 Skill 名称且含路径穿越字符，立即拒绝
-	if err := validateNoPathTraversalToken(skill.Name); err != nil {
+	if err := validateNoPathTraversalToken(skillName); err != nil {
 		return "", i18n.NewError("t_err_sync_skill_invalid_name", "Invalid skill name", nil, err)
 	}
 
-	dirName := strings.TrimSpace(filepath.Base(srcAbs))
+	dirName = strings.TrimSpace(dirName)
 	if err := validateSingleDirSegment(dirName); err != nil {
 		return "", i18n.NewError("t_err_sync_skill_invalid_dir_name", "Invalid source skill directory name", nil, err)
 	}
@@ -106,6 +292,12 @@ func CopySkillToAgent(skill SkillEntry, targetAgentID string, env envscan.Enviro
 	dstCanonical := canonicalPath(dstDir)
 	if isSameOrNestedPath(srcCanonical, dstCanonical) {
 		return "", i18n.NewError("t_err_sync_skill_self_or_nested", "Cannot copy skill onto itself or into a nested subdirectory: {src} -> {dst}", i18n.Args{"src": srcAbs, "dst": dstDir}, nil)
+	}
+	if strings.TrimSpace(conflictOriginDir) != "" {
+		originCanonical := canonicalPath(conflictOriginDir)
+		if isSameOrNestedPath(originCanonical, dstCanonical) {
+			return "", i18n.NewError("t_err_sync_skill_self_or_nested", "Cannot copy skill onto itself or into a nested subdirectory: {src} -> {dst}", i18n.Args{"src": conflictOriginDir, "dst": dstDir}, nil)
+		}
 	}
 
 	if err := os.MkdirAll(targetRootAbs, 0o755); err != nil {
@@ -329,7 +521,14 @@ func fallbackParseFrontmatter(lines []string) skillFrontmatter {
 }
 
 func copyDirSafe(srcAbs, srcCanonical, dstStage string) error {
+	return copyDirSafeContext(context.Background(), srcAbs, srcCanonical, dstStage)
+}
+
+func copyDirSafeContext(ctx context.Context, srcAbs, srcCanonical, dstStage string) error {
 	return filepath.WalkDir(srcAbs, func(curPath string, d fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if walkErr != nil {
 			return walkErr
 		}
@@ -369,7 +568,7 @@ func copyDirSafe(srcAbs, srcCanonical, dstStage string) error {
 			if info.IsDir() {
 				return i18n.NewError("t_err_sync_skill_symlink_dir", "Nested directory symlinks are not supported: {path}", i18n.Args{"path": rel}, nil)
 			}
-			return copySingleFile(resolvedAbs, dstPath, info.Mode().Perm())
+			return copySingleFileContext(ctx, resolvedAbs, dstPath, info.Mode().Perm())
 		}
 
 		if d.IsDir() {
@@ -382,11 +581,27 @@ func copyDirSafe(srcAbs, srcCanonical, dstStage string) error {
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		return copySingleFile(curPath, dstPath, info.Mode().Perm())
+		return copySingleFileContext(ctx, curPath, dstPath, info.Mode().Perm())
 	})
 }
 
 func copySingleFile(srcPath, dstPath string, perm os.FileMode) error {
+	return copySingleFileContext(context.Background(), srcPath, dstPath, perm)
+}
+
+type skillContextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r skillContextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+func copySingleFileContext(ctx context.Context, srcPath, dstPath string, perm os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 		return err
 	}
@@ -403,7 +618,7 @@ func copySingleFile(srcPath, dstPath string, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	if _, err := io.Copy(out, skillContextReader{ctx: ctx, r: in}); err != nil {
 		_ = out.Close()
 		return err
 	}

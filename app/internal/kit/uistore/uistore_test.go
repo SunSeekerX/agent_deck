@@ -718,7 +718,7 @@ func TestSerialSaveQueueDiscardPreservesActualSavedSeq(t *testing.T) {
 }
 
 func TestOverlayStackPriorityBlockingAndEscape(t *testing.T) {
-	var stack OverlayStack[string, int]
+	var stack OverlayStack[int]
 
 	toastOpen := true
 	drawerOpen := true
@@ -726,7 +726,7 @@ func TestOverlayStackPriorityBlockingAndEscape(t *testing.T) {
 	criticalOpen := true
 	var rendered []string
 
-	stack.Register(OverlaySpec[string, int]{
+	stack.Register(OverlaySpec[int]{
 		ID:     "confirm_modal",
 		Kind:   OverlayModal,
 		Order:  10,
@@ -735,16 +735,16 @@ func TestOverlayStackPriorityBlockingAndEscape(t *testing.T) {
 			modalOpen = false
 			return true
 		},
-		Render: func(c string, p int) { rendered = append(rendered, "modal") },
+		Render: func(p int) { rendered = append(rendered, "modal") },
 	})
-	stack.Register(OverlaySpec[string, int]{
+	stack.Register(OverlaySpec[int]{
 		ID:     "toast",
 		Kind:   OverlayPassive,
 		Order:  0,
 		IsOpen: func() bool { return toastOpen },
-		Render: func(c string, p int) { rendered = append(rendered, "toast") },
+		Render: func(p int) { rendered = append(rendered, "toast") },
 	})
-	stack.Register(OverlaySpec[string, int]{
+	stack.Register(OverlaySpec[int]{
 		ID:     "editor_drawer",
 		Kind:   OverlayDrawer,
 		Order:  5,
@@ -753,18 +753,18 @@ func TestOverlayStackPriorityBlockingAndEscape(t *testing.T) {
 			drawerOpen = false
 			return true
 		},
-		Render: func(c string, p int) { rendered = append(rendered, "drawer") },
+		Render: func(p int) { rendered = append(rendered, "drawer") },
 	})
-	stack.Register(OverlaySpec[string, int]{
+	stack.Register(OverlaySpec[int]{
 		ID:     "quit_guard",
 		Kind:   OverlayCritical,
 		Order:  0,
 		IsOpen: func() bool { return criticalOpen },
 		// 故意不提供 OnEscape：阻塞态关键弹窗不得让 Esc 穿透到底层
-		Render: func(c string, p int) { rendered = append(rendered, "critical") },
+		Render: func(p int) { rendered = append(rendered, "critical") },
 	})
 
-	stack.RenderAll("ctx", 1)
+	stack.RenderAll(1)
 	if !reflect.DeepEqual(rendered, []string{"toast", "drawer", "modal", "critical"}) {
 		t.Fatalf("unexpected z-order render sequence: %v", rendered)
 	}
@@ -798,15 +798,15 @@ func TestOverlayStackPriorityBlockingAndEscape(t *testing.T) {
 
 	// 校验 SkipRenderWhenClosed
 	rendered = nil
-	stack.Register(OverlaySpec[string, int]{
+	stack.Register(OverlaySpec[int]{
 		ID:                   "lazy_modal",
 		Kind:                 OverlayModal,
 		Order:                20,
 		SkipRenderWhenClosed: true,
 		IsOpen:               func() bool { return false },
-		Render:               func(c string, p int) { rendered = append(rendered, "lazy") },
+		Render:               func(p int) { rendered = append(rendered, "lazy") },
 	})
-	stack.RenderAll("ctx", 1)
+	stack.RenderAll(1)
 	for _, r := range rendered {
 		if r == "lazy" {
 			t.Fatal("expected SkipRenderWhenClosed layer skipped when closed")

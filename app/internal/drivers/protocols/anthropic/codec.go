@@ -1,6 +1,7 @@
 package anthropic
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -111,7 +112,52 @@ func (c *Codec) PatchSameProtocolBody(body []byte, reqModel, targetModel string)
 	return ir.PatchModelInBody(body, reqModel, targetModel)
 }
 
+var usageKeyBytes = []byte(`"usage"`)
+
+type anthropicUsageWire struct {
+	InputTokens              int64 `json:"input_tokens"`
+	OutputTokens             int64 `json:"output_tokens"`
+	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+}
+
+func (u anthropicUsageWire) toIR() ir.Usage {
+	return ir.Usage{
+		InputTokens:      u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens,
+		OutputTokens:     u.OutputTokens,
+		CacheReadTokens:  u.CacheReadInputTokens,
+		CacheWriteTokens: u.CacheCreationInputTokens,
+	}
+}
+
+func extractUsageRaw(raw json.RawMessage) ir.Usage {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '{' {
+		return ir.Usage{}
+	}
+	var w anthropicUsageWire
+	if err := json.Unmarshal(b, &w); err == nil {
+		return w.toIR()
+	}
+	if m, err := ir.DecodeJSONMap(b); err == nil {
+		return extractUsageMap(m)
+	}
+	return ir.Usage{}
+}
+
 func (c *Codec) ExtractUsage(body []byte) ir.Usage {
+	if !ir.ContainsJSONMarkerOrEscapedIdent(body, usageKeyBytes) {
+		return ir.Usage{}
+	}
+	var doc struct {
+		Usage *anthropicUsageWire `json:"usage"`
+	}
+	if err := json.Unmarshal(body, &doc); err == nil {
+		if doc.Usage == nil {
+			return ir.Usage{}
+		}
+		return doc.Usage.toIR()
+	}
 	m, err := ir.DecodeJSONMap(body)
 	if err != nil {
 		return ir.Usage{}
@@ -121,7 +167,41 @@ func (c *Codec) ExtractUsage(body []byte) ir.Usage {
 
 // MergeStreamUsage 从同协议 Anthropic SSE 事件载荷中增量合并 Token 统计。
 func (c *Codec) MergeStreamUsage(data []byte, dst *ir.Usage) {
-	if dst == nil {
+	if dst == nil || !ir.ContainsJSONMarkerOrEscapedIdent(data, usageKeyBytes) {
+		return
+	}
+	var doc struct {
+		Message *struct {
+			Usage *anthropicUsageWire `json:"usage"`
+		} `json:"message"`
+		Usage *anthropicUsageWire `json:"usage"`
+	}
+	if err := json.Unmarshal(data, &doc); err == nil {
+		if doc.Message != nil && doc.Message.Usage != nil {
+			u := doc.Message.Usage.toIR()
+			if u.InputTokens > 0 {
+				dst.InputTokens = u.InputTokens
+				dst.CacheReadTokens = u.CacheReadTokens
+				dst.CacheWriteTokens = u.CacheWriteTokens
+			}
+			if u.OutputTokens > 0 {
+				dst.OutputTokens = u.OutputTokens
+			}
+		}
+		if doc.Usage != nil {
+			if doc.Usage.CacheReadInputTokens > 0 {
+				dst.CacheReadTokens = doc.Usage.CacheReadInputTokens
+			}
+			if doc.Usage.CacheCreationInputTokens > 0 {
+				dst.CacheWriteTokens = doc.Usage.CacheCreationInputTokens
+			}
+			if doc.Usage.OutputTokens > 0 {
+				dst.OutputTokens = doc.Usage.OutputTokens
+			}
+			if doc.Usage.InputTokens > 0 {
+				dst.InputTokens = doc.Usage.InputTokens + dst.CacheReadTokens + dst.CacheWriteTokens
+			}
+		}
 		return
 	}
 	m, err := ir.DecodeJSONMap(data)
@@ -170,16 +250,12 @@ func extractUsageMap(raw any) ir.Usage {
 }
 
 func (c *Codec) DecodeRequest(body []byte, model string, isStream bool) (*ir.CanonicalRequest, error) {
-	reqMap, err := ir.DecodeJSONMap(body)
+	rawTop, err := ir.DecodeRawMap(body)
 	if err != nil {
 		return nil, fmt.Errorf("decode anthropic request: %w", err)
 	}
-	rawTop, err := ir.DecodeRawMap(body)
-	if err != nil {
-		return nil, fmt.Errorf("decode anthropic raw fields: %w", err)
-	}
 
-	resolvedModel := strings.TrimSpace(ir.AsString(reqMap["model"]))
+	resolvedModel := strings.TrimSpace(ir.RawString(rawTop["model"]))
 	if resolvedModel == "" {
 		resolvedModel = strings.TrimSpace(model)
 	}
@@ -187,44 +263,36 @@ func (c *Codec) DecodeRequest(body []byte, model string, isStream bool) (*ir.Can
 	out := &ir.CanonicalRequest{
 		SourceProtocol: ir.ProtocolAnthropicMessages,
 		Model:          resolvedModel,
-		Stream:         isStream || ir.AsBool(reqMap["stream"]),
+		Stream:         isStream || ir.RawBool(rawTop["stream"]),
 	}
 
 	if rawSys, ok := rawTop["system"]; ok && len(rawSys) > 0 {
 		out.SystemBlocks = decodeSystemBlocks(rawSys)
 	}
 
-	if rawMsgs, ok := rawTop["messages"]; ok && len(rawMsgs) > 0 {
-		var msgList []json.RawMessage
-		if err := json.Unmarshal(rawMsgs, &msgList); err == nil {
-			out.Messages = make([]ir.CanonicalMessage, 0, len(msgList))
-			for _, rawMsg := range msgList {
-				if cm, ok := decodeMessage(rawMsg); ok {
-					out.Messages = append(out.Messages, cm)
-				}
+	if msgList := ir.RawSlice(rawTop["messages"]); len(msgList) > 0 {
+		out.Messages = make([]ir.CanonicalMessage, 0, len(msgList))
+		for _, rawMsg := range msgList {
+			if cm, ok := decodeMessage(rawMsg); ok {
+				out.Messages = append(out.Messages, cm)
 			}
 		}
 	}
 
-	if maxTokens, ok := ir.AsInt64(reqMap["max_tokens"]); ok && maxTokens > 0 {
+	if maxTokens, ok := ir.RawInt64(rawTop["max_tokens"]); ok && maxTokens > 0 {
 		out.MaxTokens = maxTokens
 	}
-	if temp, ok := ir.AsFloat64(reqMap["temperature"]); ok {
+	if temp, ok := ir.RawFloat64(rawTop["temperature"]); ok {
 		out.Temperature = &temp
 	}
-	if topP, ok := ir.AsFloat64(reqMap["top_p"]); ok {
+	if topP, ok := ir.RawFloat64(rawTop["top_p"]); ok {
 		out.TopP = &topP
 	}
-	if topK, ok := ir.AsInt64(reqMap["top_k"]); ok {
+	if topK, ok := ir.RawInt64(rawTop["top_k"]); ok {
 		out.TopK = &topK
 	}
-	if stops := ir.AsSlice(reqMap["stop_sequences"]); len(stops) > 0 {
-		out.StopSequences = make([]string, 0, len(stops))
-		for _, item := range stops {
-			if s := ir.AsString(item); s != "" {
-				out.StopSequences = append(out.StopSequences, s)
-			}
-		}
+	if stops := ir.RawStringSlice(rawTop["stop_sequences"]); len(stops) > 0 {
+		out.StopSequences = stops
 	}
 
 	if rawTools, ok := rawTop["tools"]; ok && len(rawTools) > 0 {
@@ -233,7 +301,7 @@ func (c *Codec) DecodeRequest(body []byte, model string, isStream bool) (*ir.Can
 	if rawTC, ok := rawTop["tool_choice"]; ok && len(rawTC) > 0 {
 		out.ToolChoice = decodeToolChoice(rawTC)
 	}
-	out.Reasoning = decodeReasoning(rawTop["thinking"], reqMap["output_config"])
+	out.Reasoning = decodeReasoning(rawTop["thinking"], rawTop["output_config"])
 
 	out.RawExtras = ir.ExtractRawExtras(
 		rawTop,
@@ -321,21 +389,20 @@ func (c *Codec) EncodeRequest(req *ir.CanonicalRequest, targetModel string) ([]b
 }
 
 func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalResponse, error) {
-	respMap, err := ir.DecodeJSONMap(body)
+	rawTop, err := ir.DecodeRawMap(body)
 	if err != nil {
 		return nil, fmt.Errorf("decode anthropic response: %w", err)
 	}
-	rawTop, _ := ir.DecodeRawMap(body)
 
 	model := strings.TrimSpace(reqModel)
 	if model == "" {
-		model = strings.TrimSpace(ir.AsString(respMap["model"]))
+		model = strings.TrimSpace(ir.RawString(rawTop["model"]))
 	}
-	id := ir.AsString(respMap["id"])
+	id := ir.RawString(rawTop["id"])
 	if id == "" {
 		id = ir.NextSynthID("msg")
 	}
-	role := ir.AsString(respMap["role"])
+	role := ir.RawString(rawTop["role"])
 	if role == "" {
 		role = "assistant"
 	}
@@ -350,8 +417,8 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 		Model:      model,
 		Role:       role,
 		Blocks:     blocks,
-		StopReason: ir.AsString(respMap["stop_reason"]),
-		Usage:      extractUsageMap(respMap["usage"]),
+		StopReason: ir.RawString(rawTop["stop_reason"]),
+		Usage:      extractUsageRaw(rawTop["usage"]),
 		RawExtras:  ir.ExtractRawExtras(rawTop, "id", "type", "role", "content", "model", "stop_reason", "stop_sequence", "usage"),
 	}, nil
 }
@@ -419,27 +486,33 @@ func (c *Codec) EncodeResponse(resp *ir.CanonicalResponse, reqModel string) ([]b
 }
 
 func decodeSystemBlocks(raw json.RawMessage) []ir.SystemBlock {
-	var str string
-	if err := json.Unmarshal(raw, &str); err == nil {
-		if str == "" {
-			return nil
-		}
-		return []ir.SystemBlock{{Text: str}}
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
+		return nil
 	}
-	var items []json.RawMessage
-	if err := json.Unmarshal(raw, &items); err != nil {
+	if b[0] == '"' {
+		var str string
+		if err := json.Unmarshal(b, &str); err == nil {
+			if str == "" {
+				return nil
+			}
+			return []ir.SystemBlock{{Text: str}}
+		}
+		return nil
+	}
+	items := ir.RawSlice(b)
+	if len(items) == 0 {
 		return nil
 	}
 	out := make([]ir.SystemBlock, 0, len(items))
 	for _, item := range items {
-		m, err := ir.DecodeJSONMap(item)
+		rawItem, err := ir.DecodeRawMap(item)
 		if err != nil {
 			continue
 		}
-		rawItem, _ := ir.DecodeRawMap(item)
 		sb := ir.SystemBlock{
-			Text:         ir.AsString(m["text"]),
-			CacheControl: ir.AsMap(m["cache_control"]),
+			Text:         ir.RawString(rawItem["text"]),
+			CacheControl: ir.RawMap(rawItem["cache_control"]),
 			RawExtras:    ir.ExtractRawExtras(rawItem, "type", "text", "cache_control"),
 		}
 		out = append(out, sb)
@@ -478,14 +551,32 @@ func encodeSystemBlocks(blocks []ir.SystemBlock, sameSource bool) any {
 	return arr
 }
 
+type anthropicMediaSourceWire struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+	URL       string `json:"url"`
+}
+
+func decodeMediaSource(raw json.RawMessage) (anthropicMediaSourceWire, bool) {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '{' {
+		return anthropicMediaSourceWire{}, false
+	}
+	var src anthropicMediaSourceWire
+	if err := json.Unmarshal(b, &src); err != nil {
+		return anthropicMediaSourceWire{}, false
+	}
+	return src, true
+}
+
 func decodeMessage(raw json.RawMessage) (ir.CanonicalMessage, bool) {
-	m, err := ir.DecodeJSONMap(raw)
+	rawMsg, err := ir.DecodeRawMap(raw)
 	if err != nil {
 		return ir.CanonicalMessage{}, false
 	}
-	rawMsg, _ := ir.DecodeRawMap(raw)
 	cm := ir.CanonicalMessage{
-		Role:      ir.AsString(m["role"]),
+		Role:      ir.RawString(rawMsg["role"]),
 		RawExtras: ir.ExtractRawExtras(rawMsg, "role", "content"),
 	}
 	if rawContent, ok := rawMsg["content"]; ok {
@@ -495,84 +586,90 @@ func decodeMessage(raw json.RawMessage) (ir.CanonicalMessage, bool) {
 }
 
 func decodeContentBlocks(raw json.RawMessage) []ir.ContentBlock {
-	var str string
-	if err := json.Unmarshal(raw, &str); err == nil {
-		if str == "" {
-			return nil
-		}
-		return []ir.ContentBlock{{Kind: ir.BlockText, Text: str}}
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
+		return nil
 	}
-	var items []json.RawMessage
-	if err := json.Unmarshal(raw, &items); err != nil {
+	if b[0] == '"' {
+		var str string
+		if err := json.Unmarshal(b, &str); err == nil {
+			if str == "" {
+				return nil
+			}
+			return []ir.ContentBlock{{Kind: ir.BlockText, Text: str}}
+		}
+		return nil
+	}
+	items := ir.RawSlice(b)
+	if len(items) == 0 {
 		return nil
 	}
 	blocks := make([]ir.ContentBlock, 0, len(items))
 	for _, item := range items {
-		m, err := ir.DecodeJSONMap(item)
+		rawItem, err := ir.DecodeRawMap(item)
 		if err != nil {
 			continue
 		}
-		rawItem, _ := ir.DecodeRawMap(item)
-		cc := ir.AsMap(m["cache_control"])
-		switch ir.AsString(m["type"]) {
+		cc := ir.RawMap(rawItem["cache_control"])
+		switch ir.RawString(rawItem["type"]) {
 		case "text":
 			blocks = append(blocks, ir.ContentBlock{
 				Kind:         ir.BlockText,
-				Text:         ir.AsString(m["text"]),
+				Text:         ir.RawString(rawItem["text"]),
 				CacheControl: cc,
 				RawExtras:    ir.ExtractRawExtras(rawItem, "type", "text", "cache_control"),
 			})
 		case "thinking":
 			blocks = append(blocks, ir.ContentBlock{
 				Kind:             ir.BlockThinking,
-				Thinking:         ir.AsString(m["thinking"]),
-				ThoughtSignature: ir.AsString(m["signature"]),
+				Thinking:         ir.RawString(rawItem["thinking"]),
+				ThoughtSignature: ir.RawString(rawItem["signature"]),
 				CacheControl:     cc,
 				RawExtras:        ir.ExtractRawExtras(rawItem, "type", "thinking", "signature", "cache_control"),
 			})
 		case "image":
-			src := ir.AsMap(m["source"])
-			if src == nil {
+			src, ok := decodeMediaSource(rawItem["source"])
+			if !ok {
 				continue
 			}
 			blocks = append(blocks, ir.ContentBlock{
 				Kind:         ir.BlockImage,
-				SourceType:   ir.AsString(src["type"]),
-				MediaType:    ir.AsString(src["media_type"]),
-				Data:         ir.AsString(src["data"]),
-				URL:          ir.AsString(src["url"]),
+				SourceType:   src.Type,
+				MediaType:    src.MediaType,
+				Data:         src.Data,
+				URL:          src.URL,
 				CacheControl: cc,
 				RawExtras:    ir.ExtractRawExtras(rawItem, "type", "source", "cache_control"),
 			})
 		case "document":
-			src := ir.AsMap(m["source"])
-			if src == nil {
+			src, ok := decodeMediaSource(rawItem["source"])
+			if !ok {
 				continue
 			}
-			fname := ir.AsString(m["title"])
+			fname := ir.RawString(rawItem["title"])
 			if fname == "" {
-				fname = ir.AsString(m["filename"])
+				fname = ir.RawString(rawItem["filename"])
 			}
 			blocks = append(blocks, ir.ContentBlock{
 				Kind:         ir.BlockDocument,
-				SourceType:   ir.AsString(src["type"]),
-				MediaType:    ir.AsString(src["media_type"]),
-				Data:         ir.AsString(src["data"]),
-				URL:          ir.AsString(src["url"]),
+				SourceType:   src.Type,
+				MediaType:    src.MediaType,
+				Data:         src.Data,
+				URL:          src.URL,
 				Filename:     fname,
 				CacheControl: cc,
 				RawExtras:    ir.ExtractRawExtras(rawItem, "type", "source", "title", "filename", "cache_control"),
 			})
 		case "tool_use":
-			sig := strings.TrimSpace(ir.AsString(m["thought_signature"]))
+			sig := strings.TrimSpace(ir.RawString(rawItem["thought_signature"]))
 			if sig == "" {
-				sig = strings.TrimSpace(ir.AsString(m["thoughtSignature"]))
+				sig = strings.TrimSpace(ir.RawString(rawItem["thoughtSignature"]))
 			}
 			blocks = append(blocks, ir.ContentBlock{
 				Kind:             ir.BlockToolUse,
-				ToolCallID:       ir.AsString(m["id"]),
-				ToolName:         ir.AsString(m["name"]),
-				ToolInput:        ir.AsMapOrEmpty(m["input"]),
+				ToolCallID:       ir.RawString(rawItem["id"]),
+				ToolName:         ir.RawString(rawItem["name"]),
+				ToolInput:        ir.RawMapOrEmpty(rawItem["input"]),
 				ThoughtSignature: sig,
 				CacheControl:     cc,
 				RawExtras:        ir.ExtractRawExtras(rawItem, "type", "id", "name", "input", "thought_signature", "thoughtSignature", "cache_control"),
@@ -580,9 +677,9 @@ func decodeContentBlocks(raw json.RawMessage) []ir.ContentBlock {
 		case "tool_result":
 			blocks = append(blocks, ir.ContentBlock{
 				Kind:         ir.BlockToolResult,
-				ToolCallID:   ir.AsString(m["tool_use_id"]),
-				ToolOutput:   ir.ExtractToolResultText(m["content"]),
-				IsError:      ir.AsBool(m["is_error"]),
+				ToolCallID:   ir.RawString(rawItem["tool_use_id"]),
+				ToolOutput:   ir.RawExtractToolResultText(rawItem["content"]),
+				IsError:      ir.RawBool(rawItem["is_error"]),
 				CacheControl: cc,
 				RawExtras:    ir.ExtractRawExtras(rawItem, "type", "tool_use_id", "content", "is_error", "cache_control"),
 			})
@@ -812,27 +909,26 @@ func encodeContentBlock(b ir.ContentBlock, sameSource bool) any {
 }
 
 func decodeTools(raw json.RawMessage) []ir.ToolDef {
-	var items []json.RawMessage
-	if err := json.Unmarshal(raw, &items); err != nil {
+	items := ir.RawSlice(raw)
+	if len(items) == 0 {
 		return nil
 	}
 	out := make([]ir.ToolDef, 0, len(items))
 	for _, item := range items {
-		m, err := ir.DecodeJSONMap(item)
+		rawItem, err := ir.DecodeRawMap(item)
 		if err != nil {
 			continue
 		}
-		rawItem, _ := ir.DecodeRawMap(item)
-		kind := ir.AsString(m["type"])
+		kind := ir.RawString(rawItem["type"])
 		if kind == "" {
 			kind = "function"
 		}
 		out = append(out, ir.ToolDef{
 			Kind:         kind,
-			Name:         ir.AsString(m["name"]),
-			Description:  ir.AsString(m["description"]),
-			InputSchema:  ir.AsMap(m["input_schema"]),
-			CacheControl: ir.AsMap(m["cache_control"]),
+			Name:         ir.RawString(rawItem["name"]),
+			Description:  ir.RawString(rawItem["description"]),
+			InputSchema:  ir.RawMap(rawItem["input_schema"]),
+			CacheControl: ir.RawMap(rawItem["cache_control"]),
 			RawExtras:    ir.ExtractRawExtras(rawItem, "type", "name", "description", "input_schema", "cache_control"),
 		})
 	}
@@ -883,18 +979,17 @@ func encodeTools(tools []ir.ToolDef, sameSource bool) []any {
 }
 
 func decodeToolChoice(raw json.RawMessage) *ir.ToolChoice {
-	m, err := ir.DecodeJSONMap(raw)
+	rawMap, err := ir.DecodeRawMap(raw)
 	if err != nil {
 		return nil
 	}
-	rawMap, _ := ir.DecodeRawMap(raw)
-	mode := ir.AsString(m["type"])
+	mode := ir.RawString(rawMap["type"])
 	if mode == "" {
 		return nil
 	}
 	return &ir.ToolChoice{
 		Mode:      mode,
-		ToolName:  ir.AsString(m["name"]),
+		ToolName:  ir.RawString(rawMap["name"]),
 		RawExtras: ir.ExtractRawExtras(rawMap, "type", "name"),
 	}
 }
@@ -931,7 +1026,7 @@ func encodeToolChoice(tc *ir.ToolChoice, sameSource bool) any {
 	return out
 }
 
-func decodeReasoning(rawThinking json.RawMessage, rawOutputConfig any) *ir.ReasoningConfig {
+func decodeReasoning(rawThinking json.RawMessage, rawOutputConfig json.RawMessage) *ir.ReasoningConfig {
 	var cfg *ir.ReasoningConfig
 	ensure := func() *ir.ReasoningConfig {
 		if cfg == nil {
@@ -941,10 +1036,9 @@ func decodeReasoning(rawThinking json.RawMessage, rawOutputConfig any) *ir.Reaso
 	}
 
 	if len(rawThinking) > 0 {
-		if m, err := ir.DecodeJSONMap(rawThinking); err == nil {
-			rawMap, _ := ir.DecodeRawMap(rawThinking)
+		if rawMap, err := ir.DecodeRawMap(rawThinking); err == nil {
 			c := ensure()
-			switch ir.AsString(m["type"]) {
+			switch ir.RawString(rawMap["type"]) {
 			case "enabled":
 				t := true
 				c.Enabled = &t
@@ -958,17 +1052,22 @@ func decodeReasoning(rawThinking json.RawMessage, rawOutputConfig any) *ir.Reaso
 				c.Adaptive = true
 				c.IncludeThoughts = true
 			}
-			if b, ok := ir.AsInt64(m["budget_tokens"]); ok && b > 0 {
+			if b, ok := ir.RawInt64(rawMap["budget_tokens"]); ok && b > 0 {
 				c.BudgetTokens = b
 			}
 			c.RawExtras = ir.ExtractRawExtras(rawMap, "type", "budget_tokens")
 		}
 	}
 
-	if outCfg := ir.AsMap(rawOutputConfig); outCfg != nil {
-		if effort := strings.ToLower(strings.TrimSpace(ir.AsString(outCfg["effort"]))); effort != "" {
-			c := ensure()
-			c.Effort = effort
+	if outRaw := bytes.TrimSpace(rawOutputConfig); len(outRaw) > 0 && outRaw[0] == '{' {
+		var outCfg struct {
+			Effort string `json:"effort"`
+		}
+		if json.Unmarshal(outRaw, &outCfg) == nil {
+			if effort := strings.ToLower(strings.TrimSpace(outCfg.Effort)); effort != "" {
+				c := ensure()
+				c.Effort = effort
+			}
 		}
 	}
 	return cfg

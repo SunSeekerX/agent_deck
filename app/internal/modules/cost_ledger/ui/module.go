@@ -9,14 +9,17 @@ import (
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
 	costledger "agent_deck/internal/modules/cost_ledger"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 // Module 是 AI 效能账本与配额雷达的独立垂直业务 UI 积木，可单独渲染或嵌入热力/网关页面复用。
 type Module struct {
-	host   host.HostContext
-	state  *costLedgerUIState
-	unsubs []func()
+	host       host.HostContext
+	state      *costLedgerUIState
+	unsubs     []func()
+	summaryRev uikit.Rev
+	pricingRev uikit.Rev
 }
 
 var (
@@ -83,72 +86,119 @@ func (m *Module) Init(h host.HostContext) error {
 }
 
 // Render 渲染独立完整的 AI 效能账本滚动页面（含顶栏操作按钮与全部账本卡片）。
-func (m *Module) Render(c *ui.Context, p uikit.Palette) {
+func (m *Module) Render(p uikit.Palette) {
 	st := m.ensureState()
 	m.EnsureFresh(false)
 
-	ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-		ui.Column(c).Selectable().Padding(14, 18, 22, 18).Gap(12).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
-				ui.Column(c).Grow(1).MinWidth(240).Gap(2).Children(func() {
-					ui.Text(c, i18n.T("t_cost_tab_ledger")).FontSize(p.FS(16)).FontWeight(p.FW(700)).TextColor(p.Text)
-					ui.Text(c, i18n.T("t_cost_header_desc")).FontSize(p.FS(12)).TextColor(p.TextSecondary)
+	ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Column().Selectable().Style(s.Padding(14, 18, 22, 18), s.Gap(12)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
+				ui.Column().Style(s.Grow(1), s.MinWidth(240), s.Gap(2)).Children(func() {
+
+					ui.Text(i18n.T("t_cost_tab_ledger")).Style(s.FontSize(p.FS(16)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+
+					ui.Text(i18n.T("t_cost_header_desc")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextSecondary))
 				})
-				m.RenderStatusBadges(c, p)
-				m.RenderToolbarActions(c, p)
+				m.RenderStatusBadges(p)
+				m.RenderToolbarActions(p)
 			})
 			_ = st
-			m.renderCostLedgerTab(c, p, st)
+			m.renderCostLedgerTab(p, st)
 		})
 	})
 }
 
 // RenderEmbedded 以无外层滚动容器的方式渲染完整账本卡片，便于嵌入热力中心或网关分析页签。
-func (m *Module) RenderEmbedded(c *ui.Context, p uikit.Palette) {
+func (m *Module) RenderEmbedded(p uikit.Palette) {
 	st := m.ensureState()
 	m.EnsureFresh(false)
-	m.renderCostLedgerTab(c, p, st)
+	m.renderCostLedgerTab(p, st)
+}
+
+type costToolbarKey struct {
+	loading  bool
+	expanded bool
+	locale   string
+}
+
+type costStatusBadgeKey struct {
+	hasSummary bool
+	alert      bool
+	warn       bool
+	savedCents int64
+	locale     string
 }
 
 // RenderToolbarActions 渲染账本刷新与单价表开关按钮，供宿主容器顶栏组合复用。
-func (m *Module) RenderToolbarActions(c *ui.Context, p uikit.Palette) {
-	st := m.ensureState()
-	refLbl := i18n.T("t_cost_btn_refresh")
-	if st.Loading {
-		refLbl = i18n.T("t_cost_btn_refreshing")
-	}
-	if uikit.RenderPrimaryAction(c, p, "cost-refresh-top", uikit.IconRefresh, refLbl) && !st.Loading {
-		m.EnsureFresh(true)
-	}
-	priceLbl := i18n.T("t_cost_btn_pricing_open")
-	if st.PricingExpanded {
-		priceLbl = i18n.T("t_cost_btn_pricing_close")
-	}
-	if uikit.RenderPillButton(c, p, "cost-pricing-top", uikit.IconSliders, priceLbl, st.PricingExpanded) {
-		st.PricingExpanded = !st.PricingExpanded
-	}
+func (m *Module) RenderToolbarActions(p uikit.Palette) {
+	ui.DynamicOn(func() costToolbarKey {
+		m.summaryRev.Track()
+		m.pricingRev.Track()
+		st := m.ensureState()
+		return costToolbarKey{
+			loading:  st.Loading,
+			expanded: st.PricingExpanded,
+			locale:   i18n.Active(),
+		}
+	}, func(tk costToolbarKey) {
+		st := m.ensureState()
+		refLbl := i18n.T("t_cost_btn_refresh")
+		if tk.loading {
+			refLbl = i18n.T("t_cost_btn_refreshing")
+		}
+		uikit.RenderPrimaryAction(p, "cost-refresh-top", uikit.IconRefresh, refLbl, func() {
+			if !st.Loading {
+				m.EnsureFresh(true)
+			}
+		})
+
+		priceLbl := i18n.T("t_cost_btn_pricing_open")
+		if tk.expanded {
+			priceLbl = i18n.T("t_cost_btn_pricing_close")
+		}
+		uikit.RenderPillButton(p, "cost-pricing-top", uikit.IconSliders, priceLbl, tk.expanded, func() {
+			st.PricingExpanded = !st.PricingExpanded
+			m.pricingRev.Bump()
+		})
+	})
 }
 
 // RenderStatusBadges 渲染预算超额/接近告警与缓存节省金额状态徽章，供宿主切换条组合复用。
-func (m *Module) RenderStatusBadges(c *ui.Context, p uikit.Palette) {
-	st := m.ensureState()
-	if !st.HasSummary {
-		return
-	}
-	budget := st.Summary.GatewayTotals
-	if budget == nil {
-		return
-	}
-	if budget.DailyBudgetAlert || budget.MonthlyBudgetAlert {
-		uikit.RenderBadge(c, p, p.DangerSoft, p.Danger, i18n.T("t_cost_budget_badge_alert"))
-	} else if budget.DailyBudgetWarn || budget.MonthlyBudgetWarn {
-		uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.T("t_cost_budget_badge_warn"))
-	}
-	if budget.CacheSavedUSD > 0 {
-		uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.Tf("t_cost_rank_cache_saved", i18n.Args{
-			"saved": formatUSD(budget.CacheSavedUSD),
-		}))
-	}
+func (m *Module) RenderStatusBadges(p uikit.Palette) {
+	ui.DynamicOn(func() costStatusBadgeKey {
+		m.summaryRev.Track()
+		st := m.ensureState()
+		if !st.HasSummary || st.Summary.GatewayTotals == nil {
+			return costStatusBadgeKey{locale: i18n.Active()}
+		}
+		b := st.Summary.GatewayTotals
+		return costStatusBadgeKey{
+			hasSummary: true,
+			alert:      b.DailyBudgetAlert || b.MonthlyBudgetAlert,
+			warn:       b.DailyBudgetWarn || b.MonthlyBudgetWarn,
+			savedCents: int64(b.CacheSavedUSD * 10000),
+			locale:     i18n.Active(),
+		}
+	}, func(bk costStatusBadgeKey) {
+		if !bk.hasSummary {
+			return
+		}
+		st := m.ensureState()
+		budget := st.Summary.GatewayTotals
+		if budget == nil {
+			return
+		}
+		if bk.alert {
+			uikit.RenderBadge(p, p.DangerSoft, p.Danger, i18n.T("t_cost_budget_badge_alert"))
+		} else if bk.warn {
+			uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_cost_budget_badge_warn"))
+		}
+		if budget.CacheSavedUSD > 0 {
+			uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_cost_rank_cache_saved", i18n.Args{
+				"saved": formatUSD(budget.CacheSavedUSD),
+			}))
+		}
+	})
 }
 
 // EnsureFresh 按需刷新账本计算缓存；force=true 时忽略节流立即重算。
@@ -178,6 +228,7 @@ func (m *Module) PricingExpanded() bool {
 // SetPricingExpanded 控制模型单价折叠面板展开状态。
 func (m *Module) SetPricingExpanded(expanded bool) {
 	m.ensureState().PricingExpanded = expanded
+	m.pricingRev.Bump()
 }
 
 // OnEnter 在进入模块时确保预算草稿同步并按需刷新账本。
@@ -233,7 +284,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "cost ledger budget token pricing quota cache spend usd",
 			Icon:     uikit.IconMonitor,
 			Priority: 74,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleHeatmap, nil)
 				}
@@ -248,8 +299,9 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "cost ledger refresh recompute token spend",
 			Icon:     uikit.IconRefresh,
 			Priority: 64,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.EnsureFresh(true)
+				m.summaryRev.Bump()
 			},
 		},
 	}
@@ -293,11 +345,17 @@ func (m *Module) updateUI(fn func()) {
 	if fn == nil {
 		return
 	}
+	wrapped := func() {
+		fn()
+		m.summaryRev.Bump()
+		m.pricingRev.Bump()
+		uikit.BumpChrome()
+	}
 	if m.host != nil {
-		m.host.UpdateUI(fn)
+		m.host.UpdateUI(wrapped)
 		return
 	}
-	fn()
+	wrapped()
 }
 
 func (m *Module) toast(title, desc, kind string) {

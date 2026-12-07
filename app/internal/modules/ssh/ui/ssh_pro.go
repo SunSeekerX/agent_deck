@@ -11,6 +11,7 @@ import (
 	"time"
 
 	appcfg "agent_deck/internal/core/config"
+	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/drivers/ssh"
 	"agent_deck/internal/drivers/terminal/emu"
 	"agent_deck/internal/kit/i18n"
@@ -23,20 +24,26 @@ import (
 // --- 专业运维扩展模态与抽屉状态结构体 ---
 
 type sshKeyVaultModalState struct {
-	Open         bool
-	Tab          int // 0=密钥列表, 1=生成新密钥, 2=导入私钥
-	NewName      string
-	NewType      string // ed25519 | rsa
-	NewPass      string
-	ImportName   string
-	ImportPath   string
-	ImportPass   string
-	DeployKeyID  string
-	DeployHostID string
-	Busy         bool
-	Deploying    bool
-	ErrMsg       string
-	StatusMsg    string
+	Open                 bool
+	Tab                  int // 0=密钥列表, 1=生成新密钥, 2=导入私钥, 3=已知主机(known_hosts)
+	NewName              string
+	NewType              string // ed25519 | rsa
+	NewPass              string
+	ImportName           string
+	ImportPath           string
+	ImportPass           string
+	DeployKeyID          string
+	DeployHostID         string
+	KnownHosts           []sshcore.LocalKnownHostRecord
+	KnownHostsLoaded     bool
+	KnownHostsMalformed  int
+	KnownHostFilter      string
+	KnownHostRemoveLine  int
+	KnownHostConfirmTail string
+	Busy                 bool
+	Deploying            bool
+	ErrMsg               string
+	StatusMsg            string
 }
 
 type sshChallengeResponse struct {
@@ -67,6 +74,29 @@ type sshHostKeyConfirmModalState struct {
 	Req    sshcore.HostKeyConfirmRequest
 	RespCh chan bool
 	Queue  []pendingSSHHostKey
+}
+
+type sshCredPromptResult struct {
+	Resp sshcore.CredentialPromptResponse
+	Err  error
+}
+
+type pendingSSHCredPrompt struct {
+	Req    sshcore.CredentialPromptRequest
+	RespCh chan sshCredPromptResult
+}
+
+type sshCredPromptModalState struct {
+	Open       bool
+	Req        sshcore.CredentialPromptRequest
+	Username   string
+	Secret     string
+	ShowSecret bool
+	Save       bool
+	ErrMsg     string
+	Seq        uint64
+	RespCh     chan sshCredPromptResult
+	Queue      []pendingSSHCredPrompt
 }
 
 type sshDangerGuardModalState struct {
@@ -408,6 +438,7 @@ func (a *Module) handlePoolAuthChallenge(ctx context.Context, req sshcore.AuthCh
 		} else {
 			m.Queue = append(m.Queue, pendingSSHChallenge{Req: req, RespCh: respCh})
 		}
+		a.bumpModal()
 	})
 	select {
 	case <-ctx.Done():
@@ -417,6 +448,7 @@ func (a *Module) handlePoolAuthChallenge(ctx context.Context, req sshcore.AuthCh
 			m := &a.sshWS.challengeModal
 			if m.RespCh == respCh {
 				a.advanceChallengeModalLocked(m)
+				a.bumpModal()
 				return
 			}
 			for i := range m.Queue {
@@ -460,7 +492,14 @@ func (a *Module) submitChallengeModal(canceled bool) {
 	ch := m.RespCh
 	ans := append([]string(nil), m.Answers...)
 	a.advanceChallengeModalLocked(m)
+	stillOpen := m.Open
 	a.sshWS.authModalMu.Unlock()
+	if !stillOpen {
+		if ft := a.focusedTerminalTab(); ft != nil && ft.widget != nil {
+			ft.widget.pendingFocus = true
+		}
+	}
+	a.bumpModal()
 	if ch == nil {
 		return
 	}
@@ -469,6 +508,198 @@ func (a *Module) submitChallengeModal(canceled bool) {
 		return
 	}
 	ch <- sshChallengeResponse{Answers: ans}
+}
+
+func (a *Module) handlePoolCredentialPrompt(ctx context.Context, req sshcore.CredentialPromptRequest) (sshcore.CredentialPromptResponse, error) {
+	if a.sshWS == nil {
+		return sshcore.CredentialPromptResponse{}, sshcore.NewAuthCanceledError()
+	}
+	respCh := make(chan sshCredPromptResult, 1)
+	a.updateUI(func() {
+		a.sshWS.authModalMu.Lock()
+		defer a.sshWS.authModalMu.Unlock()
+		m := &a.sshWS.credPromptModal
+		if !m.Open {
+			a.applyCredPromptRequestLocked(m, req, respCh)
+		} else {
+			m.Queue = append(m.Queue, pendingSSHCredPrompt{Req: req, RespCh: respCh})
+		}
+		a.bumpModal()
+	})
+	select {
+	case <-ctx.Done():
+		a.updateUI(func() {
+			a.sshWS.authModalMu.Lock()
+			defer a.sshWS.authModalMu.Unlock()
+			m := &a.sshWS.credPromptModal
+			if m.RespCh == respCh {
+				a.advanceCredPromptModalLocked(m)
+				a.bumpModal()
+				return
+			}
+			for i := range m.Queue {
+				if m.Queue[i].RespCh == respCh {
+					m.Queue = append(m.Queue[:i], m.Queue[i+1:]...)
+					break
+				}
+			}
+		})
+		return sshcore.CredentialPromptResponse{}, ctx.Err()
+	case r := <-respCh:
+		return r.Resp, r.Err
+	}
+}
+
+func (a *Module) applyCredPromptRequestLocked(m *sshCredPromptModalState, req sshcore.CredentialPromptRequest, respCh chan sshCredPromptResult) {
+	m.Open = true
+	m.Req = req
+	m.Username = req.User
+	m.Secret = ""
+	m.ShowSecret = false
+	m.Save = false
+	m.ErrMsg = req.Reason
+	m.Seq++
+	m.RespCh = respCh
+}
+
+func (a *Module) advanceCredPromptModalLocked(m *sshCredPromptModalState) {
+	if len(m.Queue) > 0 {
+		next := m.Queue[0]
+		m.Queue = m.Queue[1:]
+		a.applyCredPromptRequestLocked(m, next.Req, next.RespCh)
+		return
+	}
+	m.Open = false
+	m.Secret = ""
+	m.ShowSecret = false
+	m.Save = false
+	m.ErrMsg = ""
+	m.RespCh = nil
+}
+
+func (a *Module) submitCredentialPromptModal(canceled bool) {
+	if a.sshWS == nil {
+		return
+	}
+	a.sshWS.authModalMu.Lock()
+	m := &a.sshWS.credPromptModal
+	if !m.Open {
+		a.sshWS.authModalMu.Unlock()
+		return
+	}
+	if !canceled && m.Secret == "" {
+		if m.Req.Kind == sshcore.CredentialPromptPassphrase {
+			m.ErrMsg = i18n.T("t_ssh_cred_err_empty_passphrase")
+		} else {
+			m.ErrMsg = i18n.T("t_ssh_cred_err_empty_password")
+		}
+		a.sshWS.authModalMu.Unlock()
+		a.bumpModal()
+		return
+	}
+	ch := m.RespCh
+	canSave := m.Req.CanSave && !a.isDemo() && a.isWritable()
+	resp := sshcore.CredentialPromptResponse{
+		Secret:   m.Secret,
+		Username: strings.TrimSpace(m.Username),
+		Save:     m.Save && canSave,
+	}
+	a.advanceCredPromptModalLocked(m)
+	stillOpen := m.Open
+	a.sshWS.authModalMu.Unlock()
+	if !stillOpen {
+		if ft := a.focusedTerminalTab(); ft != nil && ft.widget != nil {
+			ft.widget.pendingFocus = true
+		}
+	}
+	a.bumpModal()
+	if ch == nil {
+		return
+	}
+	if canceled {
+		ch <- sshCredPromptResult{Err: sshcore.NewAuthCanceledError()}
+		return
+	}
+	ch <- sshCredPromptResult{Resp: resp}
+}
+
+func (a *Module) handlePoolCredentialSaved(profile sshcore.HostProfile, kind sshcore.CredentialPromptKind, secret, username string) {
+	ws := a.sshWS
+	if ws == nil || ws.store == nil || a.isDemo() || !a.isWritable() || a.isSSHVaultLocked() || secret == "" {
+		return
+	}
+	switch kind {
+	case sshcore.CredentialPromptPassphrase:
+		if strings.TrimSpace(profile.KeyID) != "" {
+			rec, ok, err := ws.store.GetKey(profile.KeyID)
+			if err != nil || !ok {
+				return
+			}
+			rec.Passphrase = secret
+			if _, err := ws.store.SaveKey(rec); err != nil {
+				return
+			}
+			a.updateUI(func() {
+				if keys, err := ws.store.ListKeys(); err == nil {
+					ws.keys = keys
+				}
+				a.bumpTree()
+				a.pushToast(i18n.T("t_ssh_cred_saved_title"), i18n.Tf("t_ssh_cred_saved_passphrase_desc", i18n.Args{"name": firstNonEmpty(rec.Name, profile.Name, profile.Host)}), "success")
+			})
+			return
+		}
+		if strings.TrimSpace(profile.ID) == "" || strings.TrimSpace(profile.ConnectionID) != "" {
+			return
+		}
+		stored, ok, err := ws.store.GetHostWithSecrets(profile.ID)
+		if err != nil || !ok {
+			return
+		}
+		stored.Passphrase = secret
+		saved, err := ws.store.SaveHost(stored)
+		if err != nil {
+			return
+		}
+		a.updateUI(func() {
+			for i := range ws.hosts {
+				if ws.hosts[i].ID == saved.ID {
+					ws.hosts[i].HasPassphrase = true
+					break
+				}
+			}
+			ws.treeRev++
+			a.bumpTree()
+			a.pushToast(i18n.T("t_ssh_cred_saved_title"), i18n.Tf("t_ssh_cred_saved_passphrase_desc", i18n.Args{"name": firstNonEmpty(saved.Name, saved.Host)}), "success")
+		})
+	default:
+		if strings.TrimSpace(profile.ID) == "" || strings.TrimSpace(profile.ConnectionID) != "" {
+			return
+		}
+		stored, ok, err := ws.store.GetHostWithSecrets(profile.ID)
+		if err != nil || !ok {
+			return
+		}
+		stored.Password = secret
+		if u := strings.TrimSpace(username); u != "" {
+			stored.User = u
+		}
+		saved, err := ws.store.SaveHost(stored)
+		if err != nil {
+			return
+		}
+		a.updateUI(func() {
+			for i := range ws.hosts {
+				if ws.hosts[i].ID == saved.ID {
+					ws.hosts[i].HasPassword = true
+					ws.hosts[i].User = saved.User
+					break
+				}
+			}
+			ws.treeRev++
+			a.bumpTree()
+			a.pushToast(i18n.T("t_ssh_cred_saved_title"), i18n.Tf("t_ssh_cred_saved_password_desc", i18n.Args{"name": firstNonEmpty(saved.Name, saved.Host)}), "success")
+		})
+	}
 }
 
 func (a *Module) handlePoolHostKeyConfirm(ctx context.Context, req sshcore.HostKeyConfirmRequest) (bool, error) {
@@ -487,6 +718,7 @@ func (a *Module) handlePoolHostKeyConfirm(ctx context.Context, req sshcore.HostK
 		} else {
 			m.Queue = append(m.Queue, pendingSSHHostKey{Req: req, RespCh: respCh})
 		}
+		a.bumpModal()
 	})
 	select {
 	case <-ctx.Done():
@@ -496,6 +728,7 @@ func (a *Module) handlePoolHostKeyConfirm(ctx context.Context, req sshcore.HostK
 			m := &a.sshWS.hostKeyModal
 			if m.RespCh == respCh {
 				a.advanceHostKeyModalLocked(m)
+				a.bumpModal()
 				return
 			}
 			for i := range m.Queue {
@@ -536,7 +769,14 @@ func (a *Module) submitHostKeyConfirmModal(approved bool) {
 	}
 	ch := m.RespCh
 	a.advanceHostKeyModalLocked(m)
+	stillOpen := m.Open
 	a.sshWS.authModalMu.Unlock()
+	if !stillOpen {
+		if ft := a.focusedTerminalTab(); ft != nil && ft.widget != nil {
+			ft.widget.pendingFocus = true
+		}
+	}
+	a.bumpModal()
 	if ch != nil {
 		ch <- approved
 	}
@@ -619,7 +859,7 @@ func (a *Module) generateVaultKey() {
 				rec.CreatedAt = time.Now().UnixMilli()
 				ws.keys = append([]sshcore.SSHKeyRecord{rec}, ws.keys...)
 			} else {
-				a.reloadSSHStoreLocked()
+				a.reloadSSHKeysOnly()
 			}
 			m.NewName = ""
 			m.NewPass = ""
@@ -683,7 +923,7 @@ func (a *Module) importVaultKey() {
 				rec.CreatedAt = time.Now().UnixMilli()
 				ws.keys = append([]sshcore.SSHKeyRecord{rec}, ws.keys...)
 			} else {
-				a.reloadSSHStoreLocked()
+				a.reloadSSHKeysOnly()
 			}
 			m.ImportName = ""
 			m.ImportPath = ""
@@ -721,7 +961,8 @@ func (a *Module) deleteVaultKey(id string) {
 		ws.keyVaultModal.ErrMsg = i18n.FormatError(err)
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHKeysOnly()
+	a.reloadSSHHostsOnly()
 }
 
 func (a *Module) findVaultKey(id string) (sshcore.SSHKeyRecord, bool) {
@@ -734,6 +975,69 @@ func (a *Module) findVaultKey(id string) (sshcore.SSHKeyRecord, bool) {
 		}
 	}
 	return sshcore.SSHKeyRecord{}, false
+}
+
+func (a *Module) loadLocalKnownHosts() {
+	ws := a.sshWS
+	if ws == nil {
+		return
+	}
+	m := &ws.keyVaultModal
+	if a.isDemo() {
+		m.KnownHosts = []sshcore.LocalKnownHostRecord{
+			{LineNumber: 1, HostDisplay: "prod-api-01.internal", KeyType: "ssh-ed25519", Fingerprint: "SHA256:9xK2pL7vQ4mR8wT1yN6bC3fH5jD0sA2eG7kP4qW8zX9", FingerprintLast6: "P4qW8zX9"[2:]},
+			{LineNumber: 2, HostDisplay: "github.com", KeyType: "ssh-ed25519", Fingerprint: "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU", FingerprintLast6: "vCOqU"},
+		}
+		m.KnownHosts[0].FingerprintLast6 = "4qW8zX"
+		m.KnownHosts[1].FingerprintLast6 = "UvCOqU"
+		m.KnownHostsLoaded = true
+		m.KnownHostsMalformed = 0
+		return
+	}
+	recs, bad, err := sshcore.ParseKnownHostsFile("")
+	if err != nil {
+		m.ErrMsg = err.Error()
+		return
+	}
+	m.KnownHosts = recs
+	m.KnownHostsMalformed = bad
+	m.KnownHostsLoaded = true
+}
+
+func (a *Module) confirmRemoveLocalKnownHost(rec sshcore.LocalKnownHostRecord) {
+	ws := a.sshWS
+	if ws == nil {
+		return
+	}
+	m := &ws.keyVaultModal
+	m.ErrMsg = ""
+	m.StatusMsg = ""
+	tail := strings.TrimSpace(m.KnownHostConfirmTail)
+	if !strings.EqualFold(tail, rec.FingerprintLast6) {
+		m.ErrMsg = i18n.T("t_ssh_known_hosts_tail6_mismatch")
+		return
+	}
+	if a.isDemo() {
+		out := make([]sshcore.LocalKnownHostRecord, 0, len(m.KnownHosts))
+		for _, r := range m.KnownHosts {
+			if r.LineNumber != rec.LineNumber {
+				out = append(out, r)
+			}
+		}
+		m.KnownHosts = out
+		m.KnownHostRemoveLine = 0
+		m.KnownHostConfirmTail = ""
+		m.StatusMsg = i18n.Tf("t_ssh_known_hosts_removed_ok", i18n.Args{"host": rec.HostDisplay})
+		return
+	}
+	if err := sshcore.RemoveKnownHostLineVerified("", rec.LineNumber, tail); err != nil {
+		m.ErrMsg = i18n.FormatError(err)
+		return
+	}
+	m.KnownHostRemoveLine = 0
+	m.KnownHostConfirmTail = ""
+	m.StatusMsg = i18n.Tf("t_ssh_known_hosts_removed_ok", i18n.Args{"host": rec.HostDisplay})
+	a.loadLocalKnownHosts()
 }
 
 func (a *Module) deployVaultKeyToHostAsync(keyID, hostID string) {
@@ -753,7 +1057,7 @@ func (a *Module) deployVaultKeyToHostAsync(keyID, hostID string) {
 	if !ok {
 		return
 	}
-	effective, _ := sshcore.ResolveEffectiveHost(host, ws.folders)
+	effective, _ := a.resolveEffectiveHostWithSecrets(host, ws.folders)
 	m := &ws.keyVaultModal
 	m.ErrMsg = ""
 	m.StatusMsg = ""
@@ -763,23 +1067,41 @@ func (a *Module) deployVaultKeyToHostAsync(keyID, hostID string) {
 	}
 	m.Deploying = true
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
+		baseCtx, baseCancel := context.WithCancel(context.Background())
+		dialCtx, releasePermit := ws.vaultLock.ConnectionContext(baseCtx)
+		stopWatch := make(chan struct{})
+		go func() {
+			select {
+			case <-a.stopCh:
+				baseCancel()
+			case <-stopWatch:
+			}
+		}()
+		defer func() {
+			close(stopWatch)
+			baseCancel()
+			releasePermit()
+		}()
 		lease, acquired := ws.pool.GetActiveLease(host.ID)
 		needRelease := false
 		if !acquired {
 			var err error
-			lease, err = ws.pool.Acquire(ctx, effective)
+			lease, err = ws.pool.Acquire(dialCtx, effective)
 			if err != nil {
 				a.updateUI(func() {
 					ws.keyVaultModal.Deploying = false
-					ws.keyVaultModal.ErrMsg = i18n.FormatError(err)
+					if !sshcore.IsAuthCanceledError(err) {
+						ws.keyVaultModal.ErrMsg = i18n.FormatError(err)
+					}
+					a.bumpModal()
 				})
 				return
 			}
 			needRelease = true
 		}
-		already, derr := sshcore.DeployPublicKey(ctx, lease, keyRec.PublicKey)
+		deployCtx, deployCancel := context.WithTimeout(dialCtx, 20*time.Second)
+		defer deployCancel()
+		already, derr := sshcore.DeployPublicKey(deployCtx, lease, keyRec.PublicKey)
 		if needRelease {
 			ws.pool.Release(lease.HostID, true)
 		}
@@ -787,6 +1109,7 @@ func (a *Module) deployVaultKeyToHostAsync(keyID, hostID string) {
 			ws.keyVaultModal.Deploying = false
 			if derr != nil {
 				ws.keyVaultModal.ErrMsg = i18n.FormatError(derr)
+				a.bumpModal()
 				return
 			}
 			if already {
@@ -794,6 +1117,7 @@ func (a *Module) deployVaultKeyToHostAsync(keyID, hostID string) {
 			} else {
 				ws.keyVaultModal.StatusMsg = i18n.Tf("t_ssh_keyvault_deployed_ok", i18n.Args{"key": keyRec.Name, "host": host.Name})
 			}
+			a.bumpModal()
 		})
 	}()
 }
@@ -995,6 +1319,7 @@ func (a *Module) commitSFTPOpModal() {
 					ws.sftpEntries[i].Path = newPath
 				}
 			}
+			ws.sftpEntriesRev++
 			m.Open = false
 			return
 		}
@@ -1030,6 +1355,7 @@ func (a *Module) commitSFTPOpModal() {
 					ws.sftpEntries[i].Mode = mode
 				}
 			}
+			ws.sftpEntriesRev++
 			m.Open = false
 			a.pushToast("chmod "+m.ModeOctal, m.CurrentName, "success")
 			return
@@ -1064,6 +1390,7 @@ func (a *Module) commitSFTPOpModal() {
 		target := path.Join(m.TargetPath, name)
 		if a.isDemo() {
 			ws.sftpEntries = append(ws.sftpEntries, sftpEntry{Name: name, Path: target, Size: 0, Mode: 0o644, ModTime: time.Now()})
+			ws.sftpEntriesRev++
 			ws.demoSFTPFiles[target] = ""
 			m.Open = false
 			return
@@ -1140,39 +1467,99 @@ func (a *Module) syncTerminalCDToSFTP(dir string) {
 	a.sendCommandToTerminal(fmt.Sprintf("cd '%s'", safe), true, false)
 }
 
-func (a *Module) filteredSortedSFTPEntries() []sftpEntry {
+// sshSFTPCachedRow 缓存嵌入式 SFTP 列表行的预计算小写名与格式化体积，消除逐帧排序与分配。
+type sshSFTPCachedRow struct {
+	Entry     sftpEntry
+	LowerName string
+	SizeTxt   string
+}
+
+type sshSFTPListCache struct {
+	valid      bool
+	entriesRev uint64
+	rawLen     int
+	filter     string
+	showHidden bool
+	sortBy     string
+	rows       []sshSFTPCachedRow
+	entries    []sftpEntry
+}
+
+func (a *Module) cachedSortedSFTPEntries() []sshSFTPCachedRow {
 	ws := a.sshWS
 	if ws == nil || len(ws.sftpEntries) == 0 {
 		return nil
 	}
+	c := &ws.sftpListCache
+	if c.valid &&
+		c.entriesRev == ws.sftpEntriesRev &&
+		c.rawLen == len(ws.sftpEntries) &&
+		c.filter == ws.sftpFilter &&
+		c.showHidden == ws.sftpShowHidden &&
+		c.sortBy == ws.sftpSortBy {
+		return c.rows
+	}
+
 	q := strings.ToLower(strings.TrimSpace(ws.sftpFilter))
-	out := make([]sftpEntry, 0, len(ws.sftpEntries))
+	rows := make([]sshSFTPCachedRow, 0, len(ws.sftpEntries))
 	for _, e := range ws.sftpEntries {
 		if !ws.sftpShowHidden && strings.HasPrefix(e.Name, ".") {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(e.Name), q) {
+		lower := strings.ToLower(e.Name)
+		if q != "" && !strings.Contains(lower, q) {
 			continue
 		}
-		out = append(out, e)
+		sizeTxt := ""
+		if !e.IsDir {
+			sizeTxt = uikit.FormatBytes(e.Size)
+		}
+		rows = append(rows, sshSFTPCachedRow{
+			Entry:     e,
+			LowerName: lower,
+			SizeTxt:   sizeTxt,
+		})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].IsDir != out[j].IsDir {
-			return out[i].IsDir
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Entry.IsDir != rows[j].Entry.IsDir {
+			return rows[i].Entry.IsDir
 		}
 		switch ws.sftpSortBy {
 		case "size":
-			if out[i].Size != out[j].Size {
-				return out[i].Size > out[j].Size
+			if rows[i].Entry.Size != rows[j].Entry.Size {
+				return rows[i].Entry.Size > rows[j].Entry.Size
 			}
 		case "mtime":
-			if !out[i].ModTime.Equal(out[j].ModTime) {
-				return out[i].ModTime.After(out[j].ModTime)
+			if !rows[i].Entry.ModTime.Equal(rows[j].Entry.ModTime) {
+				return rows[i].Entry.ModTime.After(rows[j].Entry.ModTime)
 			}
 		}
-		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+		return rows[i].LowerName < rows[j].LowerName
 	})
-	return out
+
+	entries := make([]sftpEntry, len(rows))
+	for i := range rows {
+		entries[i] = rows[i].Entry
+	}
+	*c = sshSFTPListCache{
+		valid:      true,
+		entriesRev: ws.sftpEntriesRev,
+		rawLen:     len(ws.sftpEntries),
+		filter:     ws.sftpFilter,
+		showHidden: ws.sftpShowHidden,
+		sortBy:     ws.sftpSortBy,
+		rows:       rows,
+		entries:    entries,
+	}
+	return rows
+}
+
+func (a *Module) filteredSortedSFTPEntries() []sftpEntry {
+	if a.sshWS == nil || len(a.sshWS.sftpEntries) == 0 {
+		return nil
+	}
+	_ = a.cachedSortedSFTPEntries()
+	return a.sshWS.sftpListCache.entries
 }
 
 // --- 8. 底部动态监控栏深度下钻浮层（进程 / 端口转隧道 / Docker / 多盘多卡） ---
@@ -1340,7 +1727,7 @@ func (a *Module) quickForwardRemotePort(hostID string, lp sshcore.RemoteListenin
 		a.pushToast(i18n.T("t_ssh_toast_tunnel_start_failed"), i18n.FormatError(err), "error")
 		return
 	}
-	a.reloadSSHStoreLocked()
+	a.reloadSSHTunnelsOnly()
 	a.toggleTunnelAsync(saved)
 }
 

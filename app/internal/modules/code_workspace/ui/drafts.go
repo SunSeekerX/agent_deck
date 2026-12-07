@@ -38,6 +38,8 @@ func (m *Module) restoreSourceDrafts(drafts []codews.SourceDraft) {
 		applyLoadedCodeTabResult(tab, codews.TextFileReadResult{Content: draft.BaseContent, ModTime: draft.ModTime, Size: draft.Size}, nil)
 		tab.DiskLoaded = draft.DiskLoaded
 		tab.EditBuf.Set(draft.Content)
+		tab.invalidateCachedText()
 		m.codeWS.Tabs = append(m.codeWS.Tabs, tab)
 	}
+	m.syncTickNeedFlags()
 }

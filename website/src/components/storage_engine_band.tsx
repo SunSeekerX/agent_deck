@@ -1,6 +1,7 @@
 import { Database, Layers } from 'lucide-react'
 import { STORAGE_LAYERS } from '../data/architecture_data'
-import { pickZhOrEn, type AppLocaleCode, type SiteCopyShape } from '../data/locales_16'
+import type { AppLocaleCode, SiteCopyShape } from '../data/locales_16'
+import { getLocaleDetails } from '../data/locale_details'
 
 interface StorageEngineBandProps {
   localeCode: AppLocaleCode
@@ -10,6 +11,7 @@ interface StorageEngineBandProps {
 
 export function StorageEngineBand({ localeCode, copy, onInspectWaferIn3D }: StorageEngineBandProps) {
   const t = copy
+  const details = getLocaleDetails(localeCode)
 
   return (
     <section id="storage" className="relative py-20 sm:py-24">
@@ -51,19 +53,19 @@ export function StorageEngineBand({ localeCode, copy, onInspectWaferIn3D }: Stor
                     {layer.tierCode}
                   </span>
                   <span className="text-[11px] font-semibold text-[var(--text-muted)]">
-                    {pickZhOrEn(localeCode, layer.analogyZh, layer.analogyEn)}
+                    {details.storage[layer.id].analogy}
                   </span>
                 </div>
 
                 <h3 className="mt-3.5 text-[17px] font-extrabold text-[var(--text-primary)]">
                   {layer.engineName}
                 </h3>
-                <div className="font-mono-tech mt-1 text-[11px] font-semibold text-[var(--text-muted)]">
+                <div dir="ltr" className="font-mono-tech mt-1 text-[11px] font-semibold text-[var(--text-muted)]">
                   {layer.pathLabel}
                 </div>
 
                 <p className="mt-3 text-[13px] leading-relaxed text-[var(--text-secondary)]">
-                  {pickZhOrEn(localeCode, layer.descZh, layer.descEn)}
+                  {details.storage[layer.id].desc}
                 </p>
               </div>
 
@@ -72,7 +74,7 @@ export function StorageEngineBand({ localeCode, copy, onInspectWaferIn3D }: Stor
                   className="font-mono-tech text-[11.5px] font-bold"
                   style={{ color: layer.accentHex }}
                 >
-                  {pickZhOrEn(localeCode, layer.metricZh, layer.metricEn)}
+                  {details.storage[layer.id].metric}
                 </div>
 
                 <button

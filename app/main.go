@@ -23,13 +23,18 @@ import (
 	"agent_deck/internal/core/instance"
 	"agent_deck/internal/core/model"
 	"agent_deck/internal/core/storage"
+	_ "agent_deck/internal/core/storage/duckdbdriver"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/core/updater"
 	"agent_deck/internal/drivers/sysnet"
+	termkit "agent_deck/internal/drivers/terminal/kit"
+	_ "agent_deck/internal/drivers/winclean"
+	_ "agent_deck/internal/drivers/windrv"
 	"agent_deck/internal/kit/applog"
 	"agent_deck/internal/kit/devnet"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
+	"agent_deck/internal/kit/winelev"
 	"agent_deck/internal/modules/chat"
 	"agent_deck/internal/modules/disk_lens"
 	"agent_deck/internal/modules/mcp_server"
@@ -45,8 +50,19 @@ import (
 )
 
 func main() {
+	termkit.EnsureConsoleCtrlCEnabled()
 	if handled, code := softwaremgr.HandleInternal(os.Args[1:]); handled {
 		os.Exit(code)
+	}
+	if handled, code := winelev.HandleInternal(os.Args[1:]); handled {
+		os.Exit(code)
+	}
+	if spec, ok := termkit.ParseElevatedTerminalArgs(os.Args[1:]); ok {
+		if err := runElevatedTerminalApp(spec); err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			os.Exit(1)
+		}
+		return
 	}
 	var (
 		demoMode         bool
@@ -65,9 +81,10 @@ func main() {
 		mftTarget        string
 		mftPipe          string
 		initialImportURI string
+		initialTermChain string
 	)
 
-	// 在 flag.Parse() 之前优先识别增强 CLI 子命令（mcp-serve / notify / open），兼容前置或后置 --data-dir/--portable
+	// 在 flag.Parse() 之前优先识别增强 CLI 子命令（mcp-serve / notify / open / term），兼容前置或后置 --data-dir/--portable
 	if subcmd, preGlobal, subArgs := splitCLISubcommand(os.Args[1:]); subcmd != "" {
 		combined := append(append([]string(nil), preGlobal...), subArgs...)
 		switch subcmd {
@@ -104,6 +121,22 @@ func main() {
 				openFileArg = strings.TrimSpace(fs.Arg(0))
 			}
 			initialImportURI = relaydir.FindImportURIInArgs(fs.Args())
+		case "term":
+			fs := flag.NewFlagSet("term", flag.ContinueOnError)
+			fs.BoolVar(&demoMode, "demo", false, "")
+			fs.BoolVar(&portableMode, "portable", false, "")
+			fs.BoolVar(&useRealData, "real-data", false, "")
+			fs.StringVar(&dataDir, "data-dir", "", "")
+			fs.StringVar(&configPath, "config", "", "")
+			fs.StringVar(&themeArg, "theme", "", "")
+			fs.StringVar(&langArg, "lang", "", "")
+			fs.StringVar(&logLevelArg, "log-level", "", "")
+			_ = fs.Parse(preGlobal)
+			cwd, _ := os.Getwd()
+			initialTermChain = formatTerminalChainArgv(subArgs, cwd)
+			if initialTermChain == "" {
+				initialTermChain = "new-tab"
+			}
 		}
 	} else {
 		flag.BoolVar(&demoMode, "demo", false, "演示模式：使用隔离示例数据，不读写真实 Agent 配置")
@@ -114,7 +147,7 @@ func main() {
 		flag.StringVar(&themeArg, "theme", "", "临时覆盖外观模式：system / light / dark")
 		flag.StringVar(&langArg, "lang", "", "临时覆盖界面语言（如 zh-Hans / en / ja / ar / auto）")
 		flag.StringVar(&logLevelArg, "log-level", "", "临时覆盖日志级别：debug / info / warn / error")
-		flag.StringVar(&moduleArg, "module", "", "启动时默认打开的模块：quickstart / agents / accounts / sessions / mcp / rules / gateway / supported / env / network / wintweak / disk / software / history / heatmap / settings / about / terminal / workspace / commands / chat / ssh / sftp")
+		flag.StringVar(&moduleArg, "module", "", "启动时默认打开的模块：quickstart / agents / accounts / sessions / mcp / rules / gateway / supported / env / network / wintweak / disk / software / drivers / cleaner / history / heatmap / settings / about / terminal / workspace / commands / chat / ssh / sftp")
 		flag.StringVar(&openFileArg, "open-file", "", "启动时在代码工作台打开指定文件（支持 path / path:line / path:line:col）")
 		flag.BoolVar(&showVersion, "version", false, "显示应用版本并退出")
 		flag.BoolVar(&relaunchWait, "relaunch-wait", false, "管理员提权重启时退避等待旧实例释放单实例锁（内部参数）")
@@ -181,6 +214,9 @@ func main() {
 	mygo.App.SetName(appName)
 
 	var resolvedLayout appcfg.DataLayout
+	var initialLayout *appcfg.DataLayout
+	var initialConfig *appcfg.Config
+	var initialConfigErr error
 	// 将进程全局活跃布局与 MyGo 全部运行路径（UserData/Cache/Logs/Temp）严格隔离到解析后的数据根目录，
 	// 开发态业务数据收敛于仓库根 dev_data/，便携版收敛于 .\data\；MyGo GPU 着色器缓存按用户选择保留系统目录。
 	if !demoMode {
@@ -192,6 +228,8 @@ func main() {
 			UseRealData:   useRealData,
 		}); err == nil && strings.TrimSpace(layout.Root) != "" {
 			resolvedLayout = layout
+			layoutCopy := layout
+			initialLayout = &layoutCopy
 			appcfg.SetActiveLayout(layout)
 			_ = os.MkdirAll(layout.Root, 0o755)
 			_ = os.MkdirAll(layout.CacheDir, 0o755)
@@ -249,8 +287,12 @@ func main() {
 	// 赢得单实例锁后立即初始化结构化日志落盘、debug.SetCrashOutput 崩溃捕获、无控制台 stderr 捕获与上次异常退出哨兵
 	logCfg := appcfg.DefaultLoggingConfig()
 	if !demoMode && strings.TrimSpace(resolvedLayout.ConfigFile) != "" {
-		if res, lerr := appcfg.Load(resolvedLayout.ConfigFile); lerr == nil {
-			res.Config.Normalize()
+		res, lerr := appcfg.Load(resolvedLayout.ConfigFile)
+		res.Config.Normalize()
+		cfgCopy := res.Config
+		initialConfig = &cfgCopy
+		initialConfigErr = lerr
+		if lerr == nil {
 			logCfg = res.Config.Logging
 		}
 	}
@@ -338,6 +380,9 @@ func main() {
 		LogLevelOverride:     strings.TrimSpace(logLevelArg),
 		InitialModule:        host.ModuleID(strings.TrimSpace(moduleArg)),
 		InitialImportURI:     initialImportURI,
+		InitialLayout:        initialLayout,
+		InitialConfig:        initialConfig,
+		InitialConfigErr:     initialConfigErr,
 		DisableTrayAndHotKey: demoMode,
 	}
 	attachStorageHooks(&shellOpts)
@@ -345,6 +390,11 @@ func main() {
 
 	mygo.App.OnLocaleChanged(deckApp.HandleHostLocaleChanged)
 	handleSecondLaunch := func(argv []string, workingDir string) {
+		if termChain := parseTermChainFromArgs(argv, workingDir); termChain != "" {
+			deckApp.HandleTerminalCLIArgs(termChain)
+			deckApp.ShowAndFocus()
+			return
+		}
 		if uri := relaydir.FindImportURIInArgs(argv); uri != "" {
 			deckApp.HandleImportURI(uri)
 		}
@@ -419,11 +469,21 @@ func main() {
 			TitleBarStyle:   mygo.TitleBarHiddenInset,
 			TitleBarHeight:  46,
 			BackgroundColor: bgExpr,
+			Vibrancy:        toWindowVibrancy(cfg.Terminal.NormalizedWindowVibrancy()),
 			Content:         ui.View(deckApp.View),
 		})
+		if op := cfg.Terminal.EffectiveBackgroundOpacity(); op < 100 {
+			win.SetOpacity(float64(op) / 100.0)
+		}
 		_ = win.SetIcon(appIcon)
 		win.OnClose(deckApp.HandleWindowClose)
-		win.OnReadyToShow(deckApp.RevealInitialWindow)
+		win.OnReadyToShow(func() {
+			deckApp.RevealInitialWindow()
+			if chain := strings.TrimSpace(initialTermChain); chain != "" {
+				initialTermChain = ""
+				deckApp.HandleTerminalCLIArgs(chain)
+			}
+		})
 		deckApp.AttachWindow(win)
 		if launchBroker != nil {
 			launchBroker.SetHandler(func(launch instance.Launch) {
@@ -494,6 +554,19 @@ func toThemeSource(mode appcfg.AppearanceMode) mygo.ThemeSource {
 		return mygo.ThemeDark
 	default:
 		return mygo.ThemeSystem
+	}
+}
+
+func toWindowVibrancy(raw string) mygo.Vibrancy {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "mica":
+		return mygo.VibrancyMica
+	case "acrylic":
+		return mygo.VibrancyAcrylic
+	case "tabbed":
+		return mygo.VibrancyTabbed
+	default:
+		return mygo.VibrancyNone
 	}
 }
 
@@ -578,7 +651,7 @@ func parseOpenFileFromArgs(argv []string) string {
 	return positional
 }
 
-// splitCLISubcommand 在 flag.Parse() 之前识别首个非 flag 子命令（mcp-serve / notify / open）并保留前置全局存储参数
+// splitCLISubcommand 在 flag.Parse() 之前识别首个非 flag 子命令（mcp-serve / notify / open / term）并保留前置全局存储参数
 func splitCLISubcommand(args []string) (subcmd string, preGlobal []string, subArgs []string) {
 	for i := 0; i < len(args); i++ {
 		arg := strings.TrimSpace(args[i])
@@ -588,7 +661,7 @@ func splitCLISubcommand(args []string) (subcmd string, preGlobal []string, subAr
 		if !strings.HasPrefix(arg, "-") {
 			low := strings.ToLower(arg)
 			switch low {
-			case "mcp-serve", "notify", "open":
+			case "mcp-serve", "notify", "open", "term":
 				return low, preGlobal, args[i+1:]
 			default:
 				return "", nil, nil
@@ -615,6 +688,110 @@ func splitCLISubcommand(args []string) (subcmd string, preGlobal []string, subAr
 		}
 	}
 	return "", nil, nil
+}
+
+// parseTermChainFromArgs 从二次拉起或命令行参数中解析 `term <...>` 复合终端指令链。
+func parseTermChainFromArgs(argv []string, workingDir string) string {
+	for i := 0; i < len(argv); i++ {
+		arg := strings.TrimSpace(argv[i])
+		if arg == "" {
+			continue
+		}
+		if !strings.HasPrefix(arg, "-") {
+			if !strings.EqualFold(arg, "term") {
+				return ""
+			}
+			chain := formatTerminalChainArgv(argv[i+1:], workingDir)
+			if chain == "" {
+				return "new-tab"
+			}
+			return chain
+		}
+		low := strings.ToLower(arg)
+		switch {
+		case low == "--portable" || low == "-portable" ||
+			low == "--real-data" || low == "-real-data" ||
+			low == "--demo" || low == "-demo" ||
+			strings.Contains(arg, "="):
+			continue
+		case low == "--data-dir" || low == "-data-dir" ||
+			low == "--config" || low == "-config" ||
+			low == "--theme" || low == "-theme" ||
+			low == "--lang" || low == "-lang" ||
+			low == "--log-level" || low == "-log-level":
+			i++
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+// formatTerminalChainArgv 将 OS 拆解后的 `term` 子命令参数安全重组为供 termkit.SplitTerminalChainString 解析的字符串，
+// 保留含空格/分号/反斜杠的 Windows 路径与参数，并将相对 `-d` 路径按拉起进程的工作目录归一化。
+func formatTerminalChainArgv(args []string, workingDir string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	if len(args) == 1 {
+		return strings.TrimSpace(args[0])
+	}
+	parts := make([]string, 0, len(args))
+	expectDir := false
+	for _, raw := range args {
+		tok := raw
+		if expectDir {
+			tok = normalizeCLITermDir(tok, workingDir)
+			expectDir = false
+		} else if tok == "-d" || strings.EqualFold(tok, "--dir") ||
+			strings.EqualFold(tok, "--startingdirectory") || strings.EqualFold(tok, "--starting-directory") {
+			expectDir = true
+		} else if eq := strings.IndexByte(tok, '='); eq > 2 && strings.HasPrefix(tok, "--") {
+			key := strings.ToLower(tok[:eq])
+			if key == "--dir" || key == "--startingdirectory" || key == "--starting-directory" {
+				tok = tok[:eq+1] + normalizeCLITermDir(tok[eq+1:], workingDir)
+			}
+		}
+		parts = append(parts, quoteTerminalChainToken(tok))
+	}
+	return strings.TrimSpace(strings.Join(parts, " "))
+}
+
+func normalizeCLITermDir(raw, workingDir string) string {
+	s := strings.TrimSpace(raw)
+	// Windows 资源管理器右键磁盘根目录（如 C:\）时，注册表 "%V" 会展开为 "C:\"，导致尾部 \" 被转义成 C:"
+	if len(s) == 3 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' && s[2] == '"' {
+		s = s[:2] + `\`
+	}
+	s = strings.Trim(s, `"`)
+	if s == "" {
+		return ""
+	}
+	if workingDir != "" && !filepath.IsAbs(s) && !strings.HasPrefix(s, "~") &&
+		!strings.HasPrefix(s, "/") && !strings.HasPrefix(s, `\`) && !(len(s) >= 2 && s[1] == ':') {
+		return filepath.Join(workingDir, s)
+	}
+	return s
+}
+
+func quoteTerminalChainToken(tok string) string {
+	if tok == ";" {
+		return ";"
+	}
+	if tok == "" {
+		return `""`
+	}
+	if !strings.ContainsAny(tok, " \t\r\n'\";") && !strings.HasSuffix(tok, `\`) {
+		return tok
+	}
+	if !strings.ContainsRune(tok, '\'') {
+		return "'" + tok + "'"
+	}
+	esc := strings.ReplaceAll(tok, `"`, `\"`)
+	if strings.HasSuffix(esc, `\`) {
+		esc += `\`
+	}
+	return `"` + esc + `"`
 }
 
 // runMCPServeCLI 无 GUI 运行本地 Stdio JSON-RPC 2.0 MCP Server，供 Claude Code / Codex / Cursor / Antigravity 直接拉起
@@ -716,7 +893,7 @@ func runMCPServeCLIWithIO(args []string, r io.Reader, w io.Writer) error {
 		guiOnline := mcpserver.ProbeHTTPHealthForDataDir(probeCtx, mcpAddr, expectedDataDir)
 		probeCancel()
 		if guiOnline {
-			return mcpserver.ServeStdioProxy(ctx, r, w, mcpAddr)
+			return mcpserver.ServeStdioProxyWithToken(ctx, r, w, mcpAddr, cfg.MCPServerAuthToken)
 		}
 	}
 
@@ -724,7 +901,7 @@ func runMCPServeCLIWithIO(args []string, r io.Reader, w io.Writer) error {
 	// 即使桌面 GUI 正在运行（未开启 HTTP MCP）或并发拉起多个 mcp-serve 实例也能无锁共享同一数据目录。
 	hub, err := storage.OpenHub(layout, storage.HubOptions{
 		AppVersion:          updater.BuildVersion,
-		HotCacheMB:          8,
+		HotCacheMB:          0,
 		MaxBackups:          cfg.Storage.MaxBackups,
 		EnableZvec:          false,
 		BackupBeforeUpgrade: false,
@@ -761,7 +938,7 @@ func runMCPServeCLIWithIO(args []string, r io.Reader, w io.Writer) error {
 			if !matched {
 				return nil
 			}
-			_ = postLocalNotify(ctx, mcpAddr, in.Title, in.Body, in.Level)
+			_ = postLocalNotify(ctx, mcpAddr, cfg.MCPServerAuthToken, in.Title, in.Body, in.Level)
 			return nil
 		},
 		OpenWorkspaceFile: func(_ context.Context, in mcpserver.OpenFileInput) error {
@@ -1031,32 +1208,34 @@ func runNotifyCLIWithStdin(args []string, stdin io.Reader, stdinIsTerminal bool)
 	}
 
 	targetAddr := strings.TrimSpace(addr)
-	if targetAddr == "" {
-		isDev := detectDevMode()
-		if !useRealData && strings.TrimSpace(os.Getenv("AGENT_DECK_USE_REAL_DATA")) == "1" {
-			useRealData = true
-		}
-		if layout, err := appcfg.ResolveLayout(appcfg.LayoutOptions{
-			DataDir:       strings.TrimSpace(dataDir),
-			ConfigPath:    strings.TrimSpace(configPath),
-			ForcePortable: portableMode,
-			DevMode:       isDev,
-			UseRealData:   useRealData,
-		}); err == nil {
-			appcfg.SetActiveLayout(layout)
-			cfgRes, _ := appcfg.Load(layout.ConfigFile)
+	var authToken string
+	isDev := detectDevMode()
+	if !useRealData && strings.TrimSpace(os.Getenv("AGENT_DECK_USE_REAL_DATA")) == "1" {
+		useRealData = true
+	}
+	if layout, err := appcfg.ResolveLayout(appcfg.LayoutOptions{
+		DataDir:       strings.TrimSpace(dataDir),
+		ConfigPath:    strings.TrimSpace(configPath),
+		ForcePortable: portableMode,
+		DevMode:       isDev,
+		UseRealData:   useRealData,
+	}); err == nil {
+		appcfg.SetActiveLayout(layout)
+		cfgRes, _ := appcfg.Load(layout.ConfigFile)
+		if targetAddr == "" {
 			targetAddr = cfgRes.Config.EffectiveMCPServerAddr()
 		}
+		authToken = strings.TrimSpace(cfgRes.Config.MCPServerAuthToken)
 	}
 	if targetAddr == "" {
 		targetAddr = appcfg.DefaultMCPServerListenAddr
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	return postLocalNotify(ctx, targetAddr, title, body, level)
+	return postLocalNotify(ctx, targetAddr, authToken, title, body, level)
 }
 
-func postLocalNotify(ctx context.Context, addr, title, body, level string) error {
+func postLocalNotify(ctx context.Context, addr, authToken, title, body, level string) error {
 	normAddr, err := mcpserver.ValidateLoopbackAddr(addr)
 	if err != nil {
 		return err
@@ -1074,6 +1253,9 @@ func postLocalNotify(ctx context.Context, addr, title, body, level string) error
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if tok := strings.TrimSpace(authToken); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 	client := &http.Client{
 		Timeout: 2 * time.Second,
 		Transport: &http.Transport{

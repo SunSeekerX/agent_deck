@@ -1,0 +1,290 @@
+{
+  "storage": {
+    "hot_cache": {
+      "analogy": "プロセス内 Redis 層",
+      "desc": "ロックフリーの Otter v2 S3-FIFO オブジェクトキャッシュと、GC を発生させない FastCache のオフヒープバッファを併用。リストの絞り込み、Agent の識別情報照合、アイコン描画を 60/120fps で支えます。",
+      "metric": "ナノ秒単位のヒット · GC 停止なし"
+    },
+    "core_tx": {
+      "analogy": "MVCC 中核トランザクション DB",
+      "desc": "purego で Turso Rust を読み込み、単一ライターのロック競合を解消。セッション情報、SSH ホスト構成、DPAPI 暗号化 OAuth 保管庫、設定変更監査を一元保存します。",
+      "metric": "MVCC 並行書き込み · DPAPI 暗号化"
+    },
+    "kv_lsm": {
+      "analogy": "高スループット永続 KV 層",
+      "desc": "Zstd 圧縮で大量の読み書きを処理し、Agent 間の会話詳細キャッシュ、端末スクロールバックのページ、ゲートウェイのキャプチャバッファを保存。書き込み性能とディスク効率を両立します。",
+      "metric": "リアルタイム Zstd 圧縮 · 高速書き込み"
+    },
+    "columnar": {
+      "analogy": "組み込み ClickHouse 分析層",
+      "desc": "静的リンクした DuckDB 2.0 LTS がゲートウェイ記録、P50/P95 遅延、5 時間／7 日の費用台帳、SSH 監視、速度測定履歴を分析し、ZSTD Parquet 形式の低頻度データ保管に対応します。",
+      "metric": "即時カラム分析 · Parquet 保管"
+    },
+    "hybrid_search": {
+      "analogy": "ベクトルとトライグラムの複合検索",
+      "desc": "Alibaba Zvec Proxima の 128 次元意味ベクトルと、ネイティブ C SQLite FTS5 trigram 索引を RRF で統合。CJK 部分文字列の完全一致と Agent 横断の意味検索を高速に行います。",
+      "metric": "128 次元意味検索 · CJK 部分文字列"
+    }
+  },
+  "agents": {
+    "claude": "コメントを保持した設定更新、MCP 同期、JSONL 会話と追加のみのホットリロード検出",
+    "codex": "ChatGPT OAuth、管理デーモンの再起動、rollout 会話履歴と公式更新",
+    "gemini": "Google OAuth／Code Assist 検出、$rewindTo 再生と MCP／GEMINI.md 同期",
+    "grokbuild": "xAI OIDC 認証の識別、公式更新元の検出とストリームプロトコル変換",
+    "opencode": "コメントを保持する JSONC 編集、SQLite V1/V2 会話索引と接続先設定の切替",
+    "kiro": "IDE／CLI 両形態の検出、Social／IdC 認証、Steering 同期と再読み込み検出",
+    "cursor": "3 種の保存形式の会話解析、Cursor Rules／MCP 同期と公式更新 API の確認",
+    "antigravity": "複数の認証経路の識別、brain 会話検索と agy CLI の要対応レーダー",
+    "claude_desktop": "PE GUI プロセスの分離、MCP の一元管理と公式接続先へのワンクリック復元",
+    "copilot": "GitHub OAuth 検出、npm バージョン追跡と Windows／WSL の両環境探索",
+    "cline": "VS Code と派生エディターの拡張設定の検出、MCP 同期と再読み込み案内",
+    "roo": "拡張機能のワークスペースルール、MCP 集約と接続先設定の高速切替",
+    "hermes": "ネイティブ SQLite の複数セッション差分走査と環境間ルール同期",
+    "pi": "設定の自動検出、npm 更新確認と会話検索索引の統合",
+    "omp": "設定と会話パスを自動検出し、ローカルゲートウェイへワンクリック接続",
+    "kimi": "公式 Kimi プリセット、コメントを保持した TOML 更新とワンクリック更新",
+    "openclaw": "Agent 設定の管理、接続先プロファイル切替と npm リリース追跡",
+    "workbuddy": "デスクトップ版の検出、クイック起動とスナップショット復元",
+    "codebuddy": "CLI 検出、バージョン更新確認と設定のビジュアル編集",
+    "zcode": "デスクトップ版の探索、GitHub Releases 更新確認とクイック起動",
+    "mcode": "MiniMax プリセット、ゲートウェイ連携と設定スナップショット",
+    "dsh": "DeepSeek プリセット、コメントを保持した .env 更新と健全性確認",
+    "aider": "YAML／.env のアトミック更新、PyPI リリース確認と uv／pipx 経由の更新",
+    "goose": "YAML 設定編集、MCP 同期と GitHub Releases の更新検出",
+    "vscode_copilot": "拡張機能と MCP を検出し、稼働中の VS Code ウィンドウは強制終了しません",
+    "continue": "YAML モデル設定の解析、ローカルゲートウェイ接続と差分ロールバック",
+    "kilocode": "拡張設定の管理、中継先切替と再読み込み状態の検証",
+    "cody": "拡張状態と設定の場所を自動検出し、統一スナップショットで保護",
+    "windsurf": "IDE 形態の検出、MCP／Rules 同期と即時起動",
+    "amazon_q": "AWS 認証の識別と拡張機能・CLI 環境の統合確認",
+    "zed": "コメント保持の JSONC 更新、GitHub Releases 追跡とモデル接続先管理"
+  },
+  "protocols": {
+    "anthropic": "拡張思考、プロンプトキャッシュ、ツール利用と無損失 Fast-Path 透過に対応",
+    "openai_responses": "Codex CLI に準拠：推論要約、apply_patch ツールと指示の対応付け",
+    "openai_chat": "22 の中継先とローカル Ollama／vLLM を接続し、tool_calls と usage を統一",
+    "gemini": "systemInstruction、思考トレースと Gemini／Antigravity の複数認証経路に対応",
+    "grok_responses": "公式 Grok Build CLI と OIDC に準拠し、推論とツール呼び出しのストリームを変換",
+    "kiro": "Social／IdC 認証を検出し、Canonical IR の双方向連携と RawExtras の独自フィールド保持に対応"
+  },
+  "architecture": {
+    "L0": {
+      "name": "業務に依存しない基礎部品",
+      "rule": "上位層への依存なし · 純粋な技術基盤のみ",
+      "packages": [
+        "i18n (16 言語、O(1))",
+        "uistore (EventBus / Memo)",
+        "formats (JSONC/TOML/YAML/.env)",
+        "filelock (Restart Manager)",
+        "secret_vault (DPAPI/AES-GCM)",
+        "applog (クラッシュ記録と機密情報の除去)",
+        "winicon (CGO 不要のアイコン抽出)",
+        "syspower / netproxy / devnet"
+      ]
+    },
+    "L1": {
+      "name": "プラットフォームのマイクロカーネルと設計体系",
+      "rule": "L0 のみに依存 · 小さなサービス契約と 17 テーマ",
+      "packages": [
+        "host (Feature／Port の契約)",
+        "uikit (MyGo GPU 部品とテーマ)",
+        "storage (5 層ストレージと移行)",
+        "config (領域別設定の登録とアトミックスナップショット)",
+        "env (Windows・WSL・SSH の統合探索)",
+        "updater (整数バージョンと SHA256 更新)",
+        "diagnostics / telemetry / model"
+      ]
+    },
+    "L2": {
+      "name": "二軸の交換可能なドライバー",
+      "rule": "プロトコルと Agent の登録機構 · 業務ページを含まない",
+      "packages": [
+        "protocols/ir (Canonical IR + Fast-Path)",
+        "protocols/{anthropic,openai,gemini,grok,kiro}",
+        "agents/{claude,codex,gemini,grok,kiro,cursor,opencode,antigravity}",
+        "agents/declarative (23 の拡張 Agent)",
+        "terminal (ConPTY + Ghostty VT)",
+        "ssh / git (Worktree) / sysnet"
+      ]
+    },
+    "L3": {
+      "name": "相互インポートのない 20 の機能モジュール",
+      "rule": "1 ディレクトリと登録 1 行の削除だけで機能を除去し、ビルド成功を維持",
+      "packages": [
+        "agents",
+        "accounts",
+        "sessions",
+        "mcp_sync",
+        "gateway",
+        "quickstart",
+        "terminal",
+        "code_workspace",
+        "chat",
+        "cmd_guide",
+        "cost_ledger",
+        "ssh",
+        "sftp",
+        "env_manager",
+        "network",
+        "disk_lens",
+        "software_manager",
+        "win_tweak",
+        "mcp_server",
+        "settings"
+      ]
+    },
+    "L4": {
+      "name": "薄いワークベンチ外殻（2,500 行未満）",
+      "rule": "ウィンドウ、トレイ、重ね合わせ、コマンドパレットのみ · 業務ルールなし",
+      "packages": [
+        "ウィンドウとトレイのホスト",
+        "重ね合わせの表示順",
+        "Ctrl+K コマンドパレット",
+        "全体通知"
+      ]
+    }
+  },
+  "cli": {
+    "portable": "ポータブルモード：設定、DB、キャッシュ、ログを同じ場所の .\\data\\ に隔離",
+    "demo": "実際の Agent 設定に触れず、ダークテーマの隔離デモを起動",
+    "module": "端末司令塔を直接起動。agents／gateway／sessions／disk にも対応",
+    "mcp_serve": "stdio の読み取り専用ローカル MCP サーバーで Agent 横断の記憶検索を提供"
+  },
+  "categories": {
+    "CLI": "CLI",
+    "IDE": "IDE",
+    "Desktop": "デスクトップ",
+    "Extension": "拡張機能",
+    "Agent": "エージェント"
+  },
+  "noAgentMatches": "一致する Agent がありません。絞り込み条件を解除してください。",
+  "eyebrows": {
+    "previews": "ネイティブ GPU の実機画面 · 2 倍解像度",
+    "bento": "機能マトリクス · 20 の独立モジュール",
+    "storage": "5 層の組み込みデータエンジン",
+    "ecosystem": "31 の AI AGENT · WINDOWS + WSL + SSH",
+    "architecture": "モジュール型モノリス · GO AST 検証",
+    "download": "リリース V1 · 2 種類の配布形式 · SHA256 検証"
+  },
+  "accessibility": {
+    "navigation": "メインナビゲーション",
+    "language": "言語",
+    "menu": "メニューの開閉",
+    "closeInspector": "詳細を閉じる"
+  },
+  "distribution": {
+    "portable": "ポータブル版",
+    "installer": "インストーラー",
+    "deployment": "Jenkins + Nginx 配信対応"
+  },
+  "themes": {
+    "default": "アイケア標準",
+    "liquid_glass": "Liquid Glass",
+    "macos": "macOS",
+    "azure": "アジュール",
+    "smartisan": "Smartisan",
+    "neon_hk": "ネオン香港",
+    "celadon": "青磁",
+    "cinnabar": "朱砂",
+    "jade": "墨翡翠",
+    "indigo": "藍染",
+    "amber": "琥珀",
+    "rouge": "ルージュ",
+    "slate": "スレートバイオレット",
+    "zinc": "ミニマルジンク",
+    "emerald": "松緑",
+    "classic": "クラシックブルー",
+    "muted": "モランディウォーム"
+  },
+  "ui": {
+    "freezeLabel": "停止",
+    "allForms": "すべての形態",
+    "tierCore": "主力ドライバー",
+    "pkgsUnit": "パッケージ",
+    "astGuardBadge": "Go AST アーキテクチャ自動検証",
+    "dagRule": "単方向依存ルール：L0 kit → L1 core → L2 drivers → L3 modules → L4 shell",
+    "loadingManifest": "最新リリース情報と SHA256 チェックサムを取得中...",
+    "manifestErrorTitle": "最新の検証済みリリース情報を取得できません",
+    "invalidManifestDesc": "リモートマニフェストに必須項目または有効な 64 桁 SHA256 が不足しているため、安全のため直リンクを一時停止しています。",
+    "networkErrorDesc": "リリースフィードへの接続に失敗しました（古いリンクへのフォールバックは無効化済み）。再試行するか GitHub Releases をご利用ください。",
+    "retryLabel": "再試行",
+    "openGithubReleases": "GitHub Releases を開く",
+    "hotspots": {
+      "nexus_core": {
+        "label": "Nexus 光ルーティング核",
+        "title": "スター型マルチプロトコル中核",
+        "desc": "6 大公式プロトコルを Canonical IR で相互変換し、同一プロトコルは Fast-Path で無損失透過。429/5xx 自動フェイルオーバーと DuckDB リアルタイム記録を備えます。",
+        "metrics": [
+          "公式プロトコル",
+          "透過ロス",
+          "自動切替"
+        ]
+      },
+      "storage_stack": {
+        "label": "5 層ネイティブデータ層",
+        "title": "5 層組み込みローカルデータ基盤",
+        "desc": "分解スライダーで 5 枚のウェハーを確認できます：Otter v2 キャッシュ、Turso Rust MVCC、Pebble v2 KV、DuckDB 2.0 OLAP、Alibaba Zvec + FTS5 ハイブリッド検索。",
+        "metrics": [
+          "NTFS MFT 走査",
+          "WSL 走査速度",
+          "暗号化基盤"
+        ]
+      },
+      "agent_orbit": {
+        "label": "主力 8 Agent 衛星軌道",
+        "title": "31 種の AI Agent を一元統合管理",
+        "desc": "Claude Code・Codex・Gemini・Grok Build・OpenCode・Kiro・Cursor・Antigravity の 8 主力と 23 拡張ドライバーで、コメント保持の原子更新を実現。",
+        "metrics": [
+          "対応 Agent 数",
+          "内蔵中継プリセット",
+          "公式コマンド"
+        ]
+      },
+      "gpu_display": {
+        "label": "ネイティブ GPU 浮遊画面",
+        "title": "60/120fps ネイティブ GPU ワークベンチ",
+        "desc": "Electron / WebView2 を排除した純 Go + MyGo GPU 描画。Ghostty VT 並列ターミナル、無限キャンバス、17 テーマ、アラビア語 RTL 含む 16 言語即時切替を搭載。",
+        "metrics": [
+          "WebView2 依存",
+          "内蔵テーマ",
+          "即時言語切替"
+        ]
+      }
+    },
+    "bento": {
+      "gatewayTag": "ローカル・プロトコルゲートウェイ",
+      "fastPathBadge": "Fast-Path 同一プロトコル無損失透過",
+      "canonicalBadge": "Canonical IR ストリーム SSE 変換",
+      "gatewayTitle": "6 大公式プロトコル双方向変換 · 429/5xx 自動フェイルオーバー",
+      "gatewayDesc": "クライアント形式と上流プロバイダーを選択して、Canonical IR 変換ルートと RawExtras 保持動作を確認できます。",
+      "inboundLabel": "受信クライアント",
+      "targetLabel": "接続先上流",
+      "patchTag": "コメント保持の原子書込 & ロック解除",
+      "diffBtn": "差分 Diff",
+      "rawBtn": "JSONC 原文",
+      "patchTitle": "構文検証 → スナップショット → 原子置換",
+      "patchComment": "// 手書きコメントと無関係な hooks を厳密に保持",
+      "patchSnapshotOk": "✓ Snapshot #20261205_1740 · ロック競合なし",
+      "neverKillsCli": "稼働中 CLI を強制終了しない",
+      "terminalTag": "並列ターミナル指揮塔",
+      "terminalTitle": "ConPTY + Ghostty VT · 2×2 監視グリッド",
+      "terminalDesc": "独立した Git Worktree 内で複数の WSL Agent を一括起動し、下部の PowerShell サービストレイと無限キャンバスで自在に操作。",
+      "terminalChips": [
+        "Alt+G 2×2 グリッド",
+        "Alt+N 要対応レーダー",
+        "Git Worktree 分離",
+        "Ctrl+クリック VS Code"
+      ],
+      "diskTag": "NTFS $MFT + WSL 容量解析",
+      "diskTitle": "QD4 直接 $MFT 読取 · ゼロ GC Arena ツリー",
+      "diskRows": [
+        "Windows C:\\ (317 万ノード / 439 GB)",
+        "NTFS データ巻 (185 万ノード / 300 GB)",
+        "WSL Ubuntu (37.6 万ファイル高速解析)"
+      ],
+      "opsTag": "16 言語 RTL · SSH/SFTP · システム最適化",
+      "opsTitle": "フルスタック運用ワークステーション",
+      "opsDesc": "無限階層 SSH、2 ペイン SFTP、66 種開発ツールストア、18ms ソフトウェア管理、16 言語（アラビア語 RTL 含む）無再起動切替を統合。"
+    }
+  }
+}

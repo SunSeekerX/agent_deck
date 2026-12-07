@@ -291,8 +291,12 @@ func BuildLedger(input LedgerInput) LedgerSummary {
 		if remainingIn > 0 || remainingOut > 0 || len(points) == 0 {
 			start, end := normalizeUnixTime(s.CreatedAt), normalizeUnixTime(s.LastActiveAt, s.CreatedAt, s.SourceMtime)
 			at := time.Time{}
-			if !start.IsZero() && !end.IsZero() && start.In(loc).Format("2006-01-02") == end.In(loc).Format("2006-01-02") {
-				at = end
+			if !start.IsZero() && !end.IsZero() {
+				sy, sm, sd := start.In(loc).Date()
+				ey, em, ed := end.In(loc).Date()
+				if sy == ey && sm == em && sd == ed {
+					at = end
+				}
 			}
 			unlinkedSessions = append(unlinkedSessions, ledgerEvent{at: at, start: start, agent: normalizeAgentID(s.AgentID), model: s.Model, project: cleanProjectPath(s.ProjectDir), session: s.Key, u: normalizeUsageBreakdown(remainingIn, remainingOut, 0, 0, 0)})
 		}
@@ -339,17 +343,17 @@ func BuildLedger(input LedgerInput) LedgerSummary {
 			}
 		}
 	}
-	out := buildLedgerEvents(input, linked)
-	sess := buildLedgerEvents(input, unlinkedSessions)
-	gw := buildLedgerEvents(input, unlinkedGateway)
-	allGW := buildLedgerEvents(input, fullGateway)
-	allSession := buildLedgerEvents(input, append(append([]ledgerEvent(nil), linked...), unlinkedSessions...))
+	resolver := NewPriceResolver(input.CustomPrices)
+	out := buildLedgerEvents(input, linked, resolver)
+	sess := buildLedgerEvents(input, unlinkedSessions, resolver)
+	gw := buildLedgerEvents(input, unlinkedGateway, resolver)
+	allGW := buildLedgerEvents(input, fullGateway, resolver)
+	allSession := buildLedgerEvents(input, append(append([]ledgerEvent(nil), linked...), unlinkedSessions...), resolver)
 	if input.GatewayWindows != nil {
-		allGW.Quotas = buildExactGatewayQuotas(input)
+		allGW.Quotas = buildExactGatewayQuotas(input, resolver)
 		allGW.TodayUSD, allGW.Last7DaysUSD, allGW.Last30DaysUSD = 0, 0, 0
-		prices := NewPriceResolver(input.CustomPrices)
 		for _, w := range input.GatewayWindows {
-			cost, _ := ComputeTokenCost(prices.Lookup(w.Model), w.InputTokens, w.OutputTokens, w.CacheReadTokens, w.CacheWriteTokens, w.ReasoningTokens)
+			cost, _ := ComputeTokenCost(resolver.Lookup(w.Model), w.InputTokens, w.OutputTokens, w.CacheReadTokens, w.CacheWriteTokens, w.ReasoningTokens)
 			switch w.Kind {
 			case "today":
 				allGW.TodayUSD += cost
@@ -368,24 +372,35 @@ func BuildLedger(input LedgerInput) LedgerSummary {
 	return out
 }
 
-func buildLedgerEvents(input LedgerInput, entries []ledgerEvent) LedgerSummary {
+func buildLedgerEvents(input LedgerInput, entries []ledgerEvent, resolver *PriceResolver) LedgerSummary {
 	now, loc := input.Now, input.Location
 	local := now.In(loc)
 	today := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc)
+	todayY, todayM, todayD := today.Date()
+	todayYMD := todayY*10000 + int(todayM)*100 + todayD
+	weekStart := today.AddDate(0, 0, -6)
+	monthStart := today.AddDate(0, 0, -29)
 	startCal := today.AddDate(0, 0, -364)
 	out := LedgerSummary{GeneratedAt: now, Calendar: make([]CalendarDay, calendarDaysCount), BudgetDailyUSD: input.BudgetDailyUSD, BudgetMonthlyUSD: input.BudgetMonthlyUSD}
-	dayIndexes := map[string]int{}
+	dayIndexByYMD := make(map[int]int, calendarDaysCount)
+	startWeekday := int(startCal.Weekday())
 	for i := range out.Calendar {
 		d := startCal.AddDate(0, 0, i)
-		key := d.Format("2006-01-02")
-		dayIndexes[key] = i
-		out.Calendar[i] = CalendarDay{Date: key, Weekday: int(d.Weekday()), WeekIndex: (i + int(startCal.Weekday())) / 7}
+		dy, dm, dd := d.Date()
+		dayIndexByYMD[dy*10000+int(dm)*100+dd] = i
+		out.Calendar[i] = CalendarDay{Date: d.Format("2006-01-02"), Weekday: int(d.Weekday()), WeekIndex: (i + startWeekday) / 7}
 	}
 	agents, models, projects := map[string]*CostBreakdown{}, map[string]*CostBreakdown{}, map[string]*CostBreakdown{}
 	sessions := map[string]int{}
-	daySessions := map[string]bool{}
+	type daySessionKey struct {
+		dayIdx  int
+		session string
+	}
+	daySessions := map[daySessionKey]bool{}
 	var events []usageEvent
-	resolver := NewPriceResolver(input.CustomPrices)
+	if resolver == nil {
+		resolver = NewPriceResolver(input.CustomPrices)
+	}
 	for _, e := range entries {
 		p := resolver.Lookup(e.model)
 		cost, saved := ComputeTokenCost(p, e.u.TotalInput, e.u.TotalOutput, e.u.CacheRead, e.u.CacheWrite, e.u.Reasoning)
@@ -405,17 +420,18 @@ func buildLedgerEvents(input LedgerInput, entries []ledgerEvent) LedgerSummary {
 		}
 		if !e.at.IsZero() {
 			at := e.at.In(loc)
-			key := at.Format("2006-01-02")
-			if key == today.Format("2006-01-02") {
+			ay, am, ad := at.Date()
+			ymd := ay*10000 + int(am)*100 + ad
+			if ymd == todayYMD {
 				out.TodayUSD += cost
 			}
-			if !at.Before(today.AddDate(0, 0, -6)) && !at.After(now) {
+			if !at.Before(weekStart) && !at.After(now) {
 				out.Last7DaysUSD += cost
 			}
-			if !at.Before(today.AddDate(0, 0, -29)) && !at.After(now) {
+			if !at.Before(monthStart) && !at.After(now) {
 				out.Last30DaysUSD += cost
 			}
-			if idx, ok := dayIndexes[key]; ok {
+			if idx, ok := dayIndexByYMD[ymd]; ok {
 				d := &out.Calendar[idx]
 				d.CostUSD += cost
 				d.InputTokens += e.u.TotalInput
@@ -423,9 +439,12 @@ func buildLedgerEvents(input LedgerInput, entries []ledgerEvent) LedgerSummary {
 				d.CacheTokens += e.u.CacheRead + e.u.CacheWrite
 				d.TotalTokens += e.u.TotalTokens
 				d.GatewayCalls += e.calls
-				if e.session != "" && !daySessions[key+"\x00"+e.session] {
-					d.Sessions++
-					daySessions[key+"\x00"+e.session] = true
+				if e.session != "" {
+					dk := daySessionKey{dayIdx: idx, session: e.session}
+					if !daySessions[dk] {
+						d.Sessions++
+						daySessions[dk] = true
+					}
 				}
 			}
 		} else {
@@ -467,7 +486,10 @@ func applyLedgerBudgets(out *LedgerSummary) {
 	}
 }
 
-func buildExactGatewayQuotas(input LedgerInput) []QuotaWindowStatus {
+func buildExactGatewayQuotas(input LedgerInput, resolver *PriceResolver) []QuotaWindowStatus {
+	if resolver == nil {
+		resolver = NewPriceResolver(input.CustomPrices)
+	}
 	var result []QuotaWindowStatus
 	for _, kind := range []string{"5h", "7d"} {
 		var events []usageEvent
@@ -475,7 +497,7 @@ func buildExactGatewayQuotas(input LedgerInput) []QuotaWindowStatus {
 			if b.Kind != kind {
 				continue
 			}
-			cost, _ := ComputeTokenCost(NewPriceResolver(input.CustomPrices).Lookup(b.Model), b.InputTokens, b.OutputTokens, b.CacheReadTokens, b.CacheWriteTokens, b.ReasoningTokens)
+			cost, _ := ComputeTokenCost(resolver.Lookup(b.Model), b.InputTokens, b.OutputTokens, b.CacheReadTokens, b.CacheWriteTokens, b.ReasoningTokens)
 			events = append(events, usageEvent{At: normalizeUnixTime(b.EarliestMs), Provider: quotaProviderForAgent(normalizeAgentID(b.AgentID)), CallCount: int(b.Calls), InputTokens: b.InputTokens, OutputTokens: b.OutputTokens, CacheReadTokens: b.CacheReadTokens, CacheWriteTokens: b.CacheWriteTokens, ReasoningTokens: b.ReasoningTokens, CostUSD: cost})
 		}
 		for _, q := range buildQuotaWindows(input.Now, events, input.ActiveAgents, input.AccountPlans) {

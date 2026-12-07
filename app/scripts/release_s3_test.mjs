@@ -18,11 +18,14 @@ import {
   normalizeS3Endpoint,
   parseEnvFile,
   parseListObjectsV2Xml,
+  parseSha256Sums,
   planVersionPrune,
+  resolveDistArtifacts,
   runCommandBounded,
   S3Client,
   signAwsV4,
 } from './release_s3.mjs'
+import { reuseImmutableFile, reuseImmutableText } from './release_store.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT_DIR = path.resolve(__dirname, '..', '..')
@@ -123,6 +126,22 @@ function createMockS3(options = {}) {
         }
 
         // Object-level operations
+        if (req.method === 'HEAD') {
+          const entry = objects.get(key)
+          if (!entry) {
+            res.writeHead(404)
+            res.end()
+            return
+          }
+          res.writeHead(200, {
+            'content-type': entry.contentType || 'application/octet-stream',
+            'content-length': String(entry.body.length),
+            etag: entry.etag,
+            ...(entry.meta || {}),
+          })
+          res.end()
+          return
+        }
         if (req.method === 'GET') {
           const entry = objects.get(key)
           if (!entry) {
@@ -130,7 +149,12 @@ function createMockS3(options = {}) {
             res.end('NoSuchKey')
             return
           }
-          res.writeHead(200, { 'content-type': entry.contentType || 'application/octet-stream', etag: entry.etag })
+          res.writeHead(200, {
+            'content-type': entry.contentType || 'application/octet-stream',
+            'content-length': String(entry.body.length),
+            etag: entry.etag,
+            ...(entry.meta || {}),
+          })
           res.end(entry.body)
           return
         }
@@ -145,11 +169,16 @@ function createMockS3(options = {}) {
             res.end('PreconditionFailed')
             return
           }
+          const meta = {}
+          for (const [hk, hv] of Object.entries(req.headers)) {
+            if (hk.startsWith('x-amz-meta-')) meta[hk] = hv
+          }
           objects.set(key, {
             body,
             contentType: req.headers['content-type'] || 'application/octet-stream',
             cacheControl: req.headers['cache-control'] || '',
             etag: `"${sha256(body).slice(0, 16)}"`,
+            meta,
           })
           res.writeHead(200, { etag: objects.get(key).etag })
           res.end()
@@ -722,7 +751,16 @@ function recordOwner(record) {
 }
 
 function storeRecord(objects, record) {
-  objects.set(record.key, { body: record.body, contentType: record.headers['content-type'], etag: `"${sha256(record.body).slice(0, 16)}"` })
+  const meta = {}
+  for (const [hk, hv] of Object.entries(record.headers || {})) {
+    if (hk.startsWith('x-amz-meta-')) meta[hk] = hv
+  }
+  objects.set(record.key, {
+    body: record.body,
+    contentType: record.headers['content-type'],
+    etag: `"${sha256(record.body).slice(0, 16)}"`,
+    meta,
+  })
 }
 
 test('publication lock admits only one writer when both initially read the same empty state', { timeout: 20000 }, async () => {
@@ -1019,4 +1057,324 @@ test('retry repairs the checksum mirror after the authoritative root manifest ha
     assert.deepEqual(mock.objects.get('agent_deck/update-windows-amd64.json').body, committed)
     assert.deepEqual(mock.objects.get('agent_deck/SHA256SUMS.txt').body, mock.objects.get('agent_deck/v1/SHA256SUMS.txt').body)
   } finally { ws.cleanup(); await mock.close() }
+})
+
+// --- 性能优化专项回归测试（HEAD x-amz-meta-sha256、单次哈希复用、并发上传与并发清理顺序不变式） ---
+
+test('reuseImmutableFile/Text verify via HEAD x-amz-meta-sha256 fast-path and fall back to GET when metadata or HEAD is absent', async () => {
+  const mock = await createMockS3()
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent_deck_head_test_'))
+  const filePath = path.join(tmpDir, 'artifact.zip')
+  const fileBuf = Buffer.from('IMMUTABLE-ARTIFACT-BYTES')
+  fs.writeFileSync(filePath, fileBuf)
+  const fileSha = sha256(fileBuf)
+  const client = new S3Client({
+    endpoint: mock.endpoint,
+    bucket: 'releases',
+    accessKey: 'testak',
+    secretKey: 'testsk',
+    retryDelayMs: 0,
+  })
+  try {
+    const key = 'agent_deck/v1/artifact.zip'
+    const fileDesc = { path: filePath, sizeBytes: fileBuf.length, sha256: fileSha }
+
+    // 1. 首次上传：HEAD 404 -> PUT 写入 x-amz-meta-sha256
+    await reuseImmutableFile(client, key, fileDesc, 'application/zip')
+    assert.equal(mock.objects.get(key).meta['x-amz-meta-sha256'], fileSha)
+
+    // 2. 二次校验命中 HEAD 快路径：零 GET、零 PUT
+    const beforeFastPath = mock.requests.length
+    await reuseImmutableFile(client, key, fileDesc, 'application/zip')
+    const fastReqs = mock.requests.slice(beforeFastPath)
+    assert.deepEqual(fastReqs.map((r) => r.method), ['HEAD'])
+
+    // 3. 同长度但不同哈希：HEAD 阶段立即拒绝，零 GET、零 PUT
+    const beforeMismatch = mock.requests.length
+    await assert.rejects(
+      reuseImmutableFile(client, key, { ...fileDesc, sha256: '0'.repeat(64) }, 'application/zip'),
+      /禁止覆盖/
+    )
+    assert.deepEqual(mock.requests.slice(beforeMismatch).map((r) => r.method), ['HEAD'])
+
+    // 4. 远端老对象无 x-amz-meta-sha256：自动回退 GET 流式校验，正确放行同内容并拒绝异内容
+    const legacyKey = 'agent_deck/v1/legacy.zip'
+    mock.objects.set(legacyKey, { body: fileBuf, contentType: 'application/zip', etag: '"legacy"' })
+    const beforeLegacy = mock.requests.length
+    await reuseImmutableFile(client, legacyKey, fileDesc, 'application/zip')
+    assert.deepEqual(mock.requests.slice(beforeLegacy).map((r) => r.method), ['HEAD', 'GET'])
+
+    // 5. 文本对象同样支持 HEAD x-amz-meta-sha256 快路径
+    const textKey = 'agent_deck/v1/SHA256SUMS.txt'
+    const sumsText = `${fileSha}  artifact.zip\n`
+    await reuseImmutableText(client, textKey, sumsText, 'text/plain; charset=utf-8')
+    assert.equal(mock.objects.get(textKey).meta['x-amz-meta-sha256'], sha256(Buffer.from(sumsText)))
+    const beforeTextFast = mock.requests.length
+    await reuseImmutableText(client, textKey, sumsText, 'text/plain; charset=utf-8')
+    assert.deepEqual(mock.requests.slice(beforeTextFast).map((r) => r.method), ['HEAD'])
+
+    // 6. 兼容未实现 headObject 的 mock 客户端：直接回退 getObjectDigest
+    let digestCalls = 0
+    const compatClient = {
+      async getObjectDigest(k) {
+        digestCalls++
+        assert.equal(k, key)
+        return { status: 200, sha256: fileSha, sizeBytes: fileBuf.length }
+      },
+      async putFile() {
+        throw new Error('should not upload when digest matches')
+      },
+    }
+    await reuseImmutableFile(compatClient, key, fileDesc, 'application/zip')
+    assert.equal(digestCalls, 1)
+  } finally {
+    client.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+    await mock.close()
+  }
+})
+
+test('resolveDistArtifacts reuses verified SHA256SUMS once and S3Client.putFile detects mid-upload mutation with keep-alive agents', async () => {
+  const mock = await createMockS3()
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent_deck_sha_reuse_'))
+  const portableName = 'agent_deck_v7_windows_amd64_portable.zip'
+  const installerName = 'agent_deck_v7_windows_amd64_setup.exe'
+  const pBuf = Buffer.from('PORTABLE-V7-DATA')
+  const iBuf = Buffer.from('INSTALLER-V7-DATA')
+  fs.writeFileSync(path.join(tmpDir, portableName), pBuf)
+  fs.writeFileSync(path.join(tmpDir, installerName), iBuf)
+  const pSha = sha256(pBuf)
+  const iSha = sha256(iBuf)
+  const buildStartedAtMs = Date.now() - 100
+  fs.writeFileSync(path.join(tmpDir, 'SHA256SUMS.txt'), `${pSha}  ${portableName}\n${iSha}  ${installerName}\n`)
+  const parsedSums = parseSha256Sums(`${pSha}  ${portableName}\n${iSha}  ${installerName}\n`)
+  assert.equal(parsedSums.get(portableName), pSha)
+  assert.equal(parsedSums.get(installerName), iSha)
+
+  const rawManifest = {
+    portableSha256: pSha,
+    portableSizeBytes: pBuf.length,
+    installerSha256: iSha,
+    installerSizeBytes: iBuf.length,
+  }
+
+  const client = new S3Client({
+    endpoint: mock.endpoint,
+    bucket: 'releases',
+    accessKey: 'testak',
+    secretKey: 'testsk',
+    retryDelayMs: 0,
+  })
+  try {
+    assert.equal(client.httpAgent.keepAlive, true)
+    assert.equal(client.httpsAgent.keepAlive, true)
+
+    // 1. 刚打包完毕（skipBuild=false）且 SHA256SUMS + 清单一致：零额外读盘哈希
+    let hashCalls = 0
+    const countHash = async (p) => {
+      hashCalls++
+      return sha256(fs.readFileSync(p))
+    }
+    const reused = await resolveDistArtifacts({
+      distDir: tmpDir,
+      version: '7',
+      rawManifest,
+      skipBuild: false,
+      buildStartedAtMs,
+      hashFile: countHash,
+    })
+    assert.equal(reused.reusedSums, true)
+    assert.equal(hashCalls, 0)
+    assert.equal(reused.portableFile.sha256, pSha)
+    assert.equal(reused.installerFile.sha256, iSha)
+
+    // 2. --skip-build 模式：每个文件仅计算一次哈希（并行）
+    const skipped = await resolveDistArtifacts({
+      distDir: tmpDir,
+      version: '7',
+      rawManifest,
+      skipBuild: true,
+      buildStartedAtMs,
+      hashFile: countHash,
+    })
+    assert.equal(skipped.reusedSums, false)
+    assert.equal(hashCalls, 2)
+
+    // 3. putFile 使用 expectedSha256 单趟流式校验并拒绝同尺寸篡改
+    await client.putFile('agent_deck/v7/ok.zip', path.join(tmpDir, portableName), {
+      contentType: 'application/zip',
+      cacheControl: 'public, max-age=31536000, immutable',
+      expectedSha256: pSha,
+      expectedSizeBytes: pBuf.length,
+      quietProgress: true,
+    })
+    assert.equal(mock.objects.get('agent_deck/v7/ok.zip').meta['x-amz-meta-sha256'], pSha)
+
+    const wrongSha = sha256(Buffer.from('X'.repeat(pBuf.length)))
+    await assert.rejects(
+      client.putFile('agent_deck/v7/bad.zip', path.join(tmpDir, portableName), {
+        contentType: 'application/zip',
+        cacheControl: 'public, max-age=31536000, immutable',
+        expectedSha256: wrongSha,
+        expectedSizeBytes: pBuf.length,
+        quietProgress: true,
+      }),
+      /发生变化/
+    )
+  } finally {
+    client.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+    await mock.close()
+  }
+})
+
+test('version artifacts upload concurrently while strictly publishing root manifest only after all version objects complete', { timeout: 20000 }, async () => {
+  const held = []
+  let concurrentObserved = false
+  let rootPutSawIncompleteVersion = false
+  const completedVersionKeys = new Set()
+  let fallbackTimer = null
+
+  const flushHeld = () => {
+    while (held.length > 0) {
+      const fn = held.shift()
+      fn()
+    }
+  }
+
+  const mock = await createMockS3({
+    hook(record, _req, _res, { continueRequest }) {
+      if (record.method === 'PUT' && record.key === 'agent_deck/update-windows-amd64.json') {
+        const required = makeCompleteVersionObjects('agent_deck', 1).map((o) => o.key)
+        if (!required.every((k) => completedVersionKeys.has(k))) {
+          rootPutSawIncompleteVersion = true
+        }
+        return false
+      }
+      if (record.method === 'PUT' && record.key.startsWith('agent_deck/v1/')) {
+        const finishPut = () => {
+          completedVersionKeys.add(record.key)
+          continueRequest()
+        }
+        if (record.key.endsWith('_portable.zip') || record.key.endsWith('_setup.exe')) {
+          held.push(finishPut)
+          if (held.length >= 2) {
+            concurrentObserved = true
+            clearTimeout(fallbackTimer)
+            flushHeld()
+          } else if (!fallbackTimer) {
+            fallbackTimer = setTimeout(flushHeld, 4000)
+          }
+          return true
+        }
+        finishPut()
+        return true
+      }
+      return false
+    },
+  })
+  const ws = makeTempReleaseWorkspace(1)
+  try {
+    const res = await runNodeScript(ws.scriptPath, ['--skip-build'], releaseEnv(mock))
+    assert.equal(res.status, 0, res.stderr || res.stdout)
+    assert.equal(concurrentObserved, true, 'expected portable.zip and setup.exe to upload concurrently')
+    assert.equal(rootPutSawIncompleteVersion, false, 'root manifest must not be published before all version artifacts finish')
+  } finally {
+    clearTimeout(fallbackTimer)
+    flushHeld()
+    ws.cleanup()
+    await mock.close()
+  }
+})
+
+test('resumePrune deletes obsolete version objects concurrently while preserving pendingPrune transaction semantics', { timeout: 20000 }, async () => {
+  const held = []
+  let concurrentDeletesObserved = false
+  let pendingPersistedBeforeDelete = true
+  let fallbackTimer = null
+
+  const flushHeld = () => {
+    while (held.length > 0) {
+      const fn = held.shift()
+      fn()
+    }
+  }
+
+  const mock = await createMockS3({
+    hook(record, _req, _res, { objects, continueRequest }) {
+      if (record.method === 'DELETE' && record.key.startsWith('agent_deck/v1/')) {
+        const stateEntry = objects.get('agent_deck/.release/state.json')
+        const state = stateEntry ? JSON.parse(stateEntry.body.toString()) : null
+        if (!state?.pendingPrune || !state.pendingPrune.versions.includes(1)) {
+          pendingPersistedBeforeDelete = false
+        }
+        if (!concurrentDeletesObserved) {
+          held.push(continueRequest)
+          if (held.length >= 2) {
+            concurrentDeletesObserved = true
+            clearTimeout(fallbackTimer)
+            flushHeld()
+          } else if (!fallbackTimer) {
+            fallbackTimer = setTimeout(flushHeld, 4000)
+          }
+          return true
+        }
+      }
+      return false
+    },
+  })
+  const ws = makeTempReleaseWorkspace(4)
+  try {
+    for (const version of [1, 2, 3]) seedRemoteVersion(mock.objects, 'agent_deck', version, `${mock.endpoint}/releases`)
+    seedLive(mock, 4)
+    const res = await runNodeScript(ws.scriptPath, ['--prune-only'], releaseEnv(mock))
+    assert.equal(res.status, 0, res.stderr || res.stdout)
+    assert.equal(concurrentDeletesObserved, true, 'expected multiple DELETE calls to run concurrently during prune')
+    assert.equal(pendingPersistedBeforeDelete, true, 'pendingPrune must be persisted before any DELETE runs')
+    for (const obj of makeCompleteVersionObjects('agent_deck', 1)) {
+      assert.equal(mock.objects.has(obj.key), false)
+    }
+    const finalState = JSON.parse(mock.objects.get('agent_deck/.release/state.json').body.toString())
+    assert.equal(finalState.owner, null)
+    assert.equal(finalState.pendingPrune, null)
+    assert.equal(finalState.retiredThrough, 1)
+  } finally {
+    clearTimeout(fallbackTimer)
+    flushHeld()
+    ws.cleanup()
+    await mock.close()
+  }
+})
+
+test('--rollback verifies retained version integrity and switches root manifest without rebuilding', { timeout: 20000 }, async () => {
+  const mock = await createMockS3()
+  const ws = makeTempReleaseWorkspace(3)
+  try {
+    seedRemoteVersion(mock.objects, 'agent_deck', 2, `${mock.endpoint}/releases`)
+    seedLive(mock, 3)
+    const res = await runNodeScript(ws.scriptPath, ['--rollback', '2'], releaseEnv(mock))
+    assert.equal(res.status, 0, res.stderr || res.stdout)
+    const live = JSON.parse(mock.objects.get('agent_deck/update-windows-amd64.json').body.toString())
+    assert.equal(live.version, '2')
+
+    // 残缺或不存在版本必须拒绝回滚
+    const missing = await runNodeScript(ws.scriptPath, ['--rollback', '99'], releaseEnv(mock))
+    assert.notEqual(missing.status, 0)
+    const stillLive = JSON.parse(mock.objects.get('agent_deck/update-windows-amd64.json').body.toString())
+    assert.equal(stillLive.version, '2')
+  } finally {
+    ws.cleanup()
+    await mock.close()
+  }
+})
+
+test('agent_deck Jenkinsfiles enforce manual UserIdCause deploy gate and pnpm frozen-lockfile', () => {
+  for (const relPath of ['website/Jenkinsfile', 'website/deploy/jenkins_pipeline.groovy']) {
+    const content = fs.readFileSync(path.join(ROOT_DIR, relPath), 'utf8')
+    assert.match(content, /hudson\.model\.Cause\$UserIdCause/)
+    assert.match(content, /AGENTDECK_AUTO_DEPLOY/)
+    assert.match(content, /when\s*\{\s*expression\s*\{\s*env\.DEPLOY_REQUESTED == 'true'\s*\}\s*\}/)
+    assert.match(content, /pnpm install --frozen-lockfile/)
+    assert.match(content, /buildDiscarder\(logRotator\(numToKeepStr: '10', artifactNumToKeepStr: '10'\)\)/)
+  }
 })

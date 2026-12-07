@@ -1,6 +1,8 @@
 package assets
 
 import (
+	"bytes"
+	"image/png"
 	"path"
 	"strings"
 	"testing"
@@ -59,6 +61,13 @@ func TestEmbeddedBrandAndRelayAssetsDecodeCleanly(t *testing.T) {
 		}
 		if _, err := ui.DecodeImage(raw); err != nil {
 			t.Fatalf("decode relay png %s failed: %v", name, err)
+		}
+		cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("decode relay png config %s failed: %v", name, err)
+		}
+		if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 128 || cfg.Height > 128 {
+			t.Fatalf("relay png %s dimensions %dx%d exceed 128x128 limit", name, cfg.Width, cfg.Height)
 		}
 	}
 }

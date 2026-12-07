@@ -62,8 +62,8 @@ type SerialConfig struct {
 	PortName    string `json:"portName,omitempty"`
 	BaudRate    int    `json:"baudRate,omitempty"`
 	DataBits    int    `json:"dataBits,omitempty"`
-	StopBits    int    `json:"stopBits,omitempty"` // 1 | 2
-	Parity      string `json:"parity,omitempty"`   // none | odd | even
+	StopBits    int    `json:"stopBits,omitempty"`    // 1 | 2
+	Parity      string `json:"parity,omitempty"`      // none | odd | even
 	FlowControl string `json:"flowControl,omitempty"` // none | rtscts | xonxoff
 	HexView     bool   `json:"hexView,omitempty"`
 }
@@ -113,6 +113,8 @@ type Folder struct {
 	DefaultProxyUser    string    `json:"defaultProxyUser,omitempty"`
 	DefaultProxyPass    string    `json:"-"`
 	DefaultProxyCommand string    `json:"defaultProxyCommand,omitempty"`
+	HasDefaultProxyPass bool      `json:"-"`
+	SecretsLoaded       bool      `json:"-"`
 	Expanded            bool      `json:"expanded"`
 	SortOrder           int       `json:"sortOrder"`
 	CreatedAt           int64     `json:"createdAt"`
@@ -128,49 +130,57 @@ func (f Folder) HasInheritedDefaults() bool {
 // HostProfile 定义一台受管主机或协议会话的完整连接与安全元信息
 // 敏感字段（Password/KeyContent/Passphrase/ProxyPass）仅在内存中保持明文，持久化时经 Windows DPAPI 加密
 type HostProfile struct {
-	ID                    string         `json:"id"`
-	FolderID              string         `json:"folderId,omitempty"`
-	Name                  string         `json:"name"`
-	Protocol              HostProtocol   `json:"protocol,omitempty"` // ssh(默认) | serial | telnet | rdp | docker | k8s
-	Host                  string         `json:"host"`
-	Port                  int            `json:"port"`
-	User                  string         `json:"user"`
-	AuthType              AuthType       `json:"authType"`
-	Password              string         `json:"-"`
-	KeyID                 string         `json:"keyId,omitempty"`
-	KeyPath               string         `json:"keyPath,omitempty"`
-	KeyContent            string         `json:"-"`
-	Passphrase            string         `json:"-"`
-	TOTPSecret            string         `json:"-"`
-	EnvTier               string         `json:"envTier,omitempty"` // "" | prod | staging | dev
-	TmuxSession           string         `json:"tmuxSession,omitempty"`
-	JumpHostID            string         `json:"jumpHostId,omitempty"`
-	ProxyType             ProxyType      `json:"proxyType,omitempty"`
-	ProxyHost             string         `json:"proxyHost,omitempty"`
-	ProxyPort             int            `json:"proxyPort,omitempty"`
-	ProxyUser             string         `json:"proxyUser,omitempty"`
-	ProxyPass             string         `json:"-"`
-	ProxyCommand          string         `json:"proxyCommand,omitempty"`
-	KeepAliveSec          int            `json:"keepAliveSec"`
-	ConnectTimeoutSec     int            `json:"connectTimeoutSec,omitempty"`
-	TermType              string         `json:"termType,omitempty"`
-	ForwardAgent          bool           `json:"forwardAgent,omitempty"`
-	EnableX11             bool           `json:"enableX11,omitempty"`
-	EnvVars               string         `json:"envVars,omitempty"`
-	StartupCmd            string         `json:"startupCmd,omitempty"`
-	AutoMacroID           string         `json:"autoMacroId,omitempty"`
-	FollowSFTP            bool           `json:"followSftp"`
-	Pinned                bool           `json:"pinned,omitempty"`
-	InheritFolderDefaults bool           `json:"inheritFolderDefaults"`
-	Color                 string         `json:"color,omitempty"`
-	ProtocolCfg           ProtocolConfig `json:"protocolCfg,omitempty"`
-	Tags                  []string       `json:"tags,omitempty"`
-	Notes                 string         `json:"notes,omitempty"`
-	OSFamily              string         `json:"osFamily,omitempty"`
-	SortOrder             int            `json:"sortOrder"`
-	LastUsedAt            int64          `json:"lastUsedAt"`
-	CreatedAt             int64          `json:"createdAt"`
-	UpdatedAt             int64          `json:"updatedAt"`
+	ConnectionID           string         `json:"-"`
+	InheritedProxyFolderID string         `json:"-"`
+	ID                     string         `json:"id"`
+	FolderID               string         `json:"folderId,omitempty"`
+	Name                   string         `json:"name"`
+	Protocol               HostProtocol   `json:"protocol,omitempty"` // ssh(默认) | serial | telnet | rdp | docker | k8s
+	Host                   string         `json:"host"`
+	Port                   int            `json:"port"`
+	User                   string         `json:"user"`
+	AuthType               AuthType       `json:"authType"`
+	Password               string         `json:"-"`
+	KeyID                  string         `json:"keyId,omitempty"`
+	KeyPath                string         `json:"keyPath,omitempty"`
+	KeyContent             string         `json:"-"`
+	Passphrase             string         `json:"-"`
+	TOTPSecret             string         `json:"-"`
+	HasPassword            bool           `json:"-"`
+	HasKeyContent          bool           `json:"-"`
+	HasPassphrase          bool           `json:"-"`
+	HasTOTPSecret          bool           `json:"-"`
+	HasProxyPass           bool           `json:"-"`
+	SecretsLoaded          bool           `json:"-"`
+	EnvTier                string         `json:"envTier,omitempty"` // "" | prod | staging | dev
+	TmuxSession            string         `json:"tmuxSession,omitempty"`
+	JumpHostID             string         `json:"jumpHostId,omitempty"`
+	ProxyType              ProxyType      `json:"proxyType,omitempty"`
+	ProxyHost              string         `json:"proxyHost,omitempty"`
+	ProxyPort              int            `json:"proxyPort,omitempty"`
+	ProxyUser              string         `json:"proxyUser,omitempty"`
+	ProxyPass              string         `json:"-"`
+	ProxyCommand           string         `json:"proxyCommand,omitempty"`
+	KeepAliveSec           int            `json:"keepAliveSec"`
+	ConnectTimeoutSec      int            `json:"connectTimeoutSec,omitempty"`
+	TermType               string         `json:"termType,omitempty"`
+	ForwardAgent           bool           `json:"forwardAgent,omitempty"`
+	EnableX11              bool           `json:"enableX11,omitempty"`
+	EnvVars                string         `json:"envVars,omitempty"`
+	StartupCmd             string         `json:"startupCmd,omitempty"`
+	AutoMacroID            string         `json:"autoMacroId,omitempty"`
+	FollowSFTP             bool           `json:"followSftp"`
+	Pinned                 bool           `json:"pinned,omitempty"`
+	InheritFolderDefaults  bool           `json:"inheritFolderDefaults"`
+	Color                  string         `json:"color,omitempty"`
+	ProtocolCfg            ProtocolConfig `json:"protocolCfg,omitempty"`
+	Tags                   []string       `json:"tags,omitempty"`
+	Notes                  string         `json:"notes,omitempty"`
+	OSFamily               string         `json:"osFamily,omitempty"`
+	SortOrder              int            `json:"sortOrder"`
+	LastUsedAt             int64          `json:"lastUsedAt"`
+	CreatedAt              int64          `json:"createdAt"`
+	UpdatedAt              int64          `json:"updatedAt"`
 }
 
 // EffectiveProtocol 返回规范化协议类型（默认 ssh）
@@ -325,16 +335,19 @@ type QuickSnippet struct {
 
 // SSHKeyRecord 表示由密钥库统一托管的 SSH 密钥对（私钥与口令经 Windows DPAPI 加密持久化）
 type SSHKeyRecord struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	KeyType     string `json:"keyType"` // ed25519 | rsa
-	Fingerprint string `json:"fingerprint"`
-	PublicKey   string `json:"publicKey"`
-	PrivateKey  string `json:"-"`
-	Passphrase  string `json:"-"`
-	Notes       string `json:"notes,omitempty"`
-	CreatedAt   int64  `json:"createdAt"`
-	UpdatedAt   int64  `json:"updatedAt"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	KeyType       string `json:"keyType"` // ed25519 | rsa
+	Fingerprint   string `json:"fingerprint"`
+	PublicKey     string `json:"publicKey"`
+	PrivateKey    string `json:"-"`
+	Passphrase    string `json:"-"`
+	HasPrivateKey bool   `json:"-"`
+	HasPassphrase bool   `json:"-"`
+	SecretsLoaded bool   `json:"-"`
+	Notes         string `json:"notes,omitempty"`
+	CreatedAt     int64  `json:"createdAt"`
+	UpdatedAt     int64  `json:"updatedAt"`
 }
 
 // CommandHistoryEntry 记录跨主机复用的终端命令历史
@@ -423,16 +436,46 @@ type HostKeyConfirmRequest struct {
 	PublicKey   string
 }
 
+// CredentialPromptKind 标识交互式凭据弹窗的输入类型（SSH 登录密码或加密私钥口令）
+type CredentialPromptKind string
+
+const (
+	CredentialPromptPassword   CredentialPromptKind = "password"
+	CredentialPromptPassphrase CredentialPromptKind = "passphrase"
+)
+
+// CredentialPromptRequest 描述连接时缺少凭据或认证失败后向用户发起的交互式密码/口令请求
+type CredentialPromptRequest struct {
+	Kind           CredentialPromptKind
+	HostID         string
+	HostName       string
+	Endpoint       string
+	User           string
+	KeyLabel       string
+	Attempt        int
+	Reason         string
+	CanSave        bool
+	HadSavedSecret bool
+	IsJumpHost     bool
+}
+
+// CredentialPromptResponse 描述用户在交互式密码/口令弹窗中提交的结果
+type CredentialPromptResponse struct {
+	Secret   string
+	Username string
+	Save     bool
+}
+
 // RemoteStats 表示免 Agent 采集的远端主机实时监控快照
 type RemoteStats struct {
-	HostID      string    `json:"hostId"`
-	Hostname    string    `json:"hostname"`
-	OSPretty    string    `json:"osPretty"`
-	OSFamily    string    `json:"osFamily"`
-	OSVersion   string    `json:"osVersion"`
-	HomeDir     string    `json:"homeDir"`
-	Kernel      string    `json:"kernel"`
-	UptimeSec   int64     `json:"uptimeSec"`
+	HostID        string    `json:"hostId"`
+	Hostname      string    `json:"hostname"`
+	OSPretty      string    `json:"osPretty"`
+	OSFamily      string    `json:"osFamily"`
+	OSVersion     string    `json:"osVersion"`
+	HomeDir       string    `json:"homeDir"`
+	Kernel        string    `json:"kernel"`
+	UptimeSec     int64     `json:"uptimeSec"`
 	CPUPercent    float64   `json:"cpuPercent"`
 	CPUCores      int       `json:"cpuCores"`
 	CPURawTotal   uint64    `json:"-"`
@@ -472,6 +515,8 @@ type ImportResult struct {
 	SnippetsImported int      `json:"snippetsImported,omitempty"`
 	KeysImported     int      `json:"keysImported,omitempty"`
 	Warnings         []string `json:"warnings,omitempty"`
+	CommitWarnings   []string `json:"commitWarnings,omitempty"`
+	CommitErrors     []error  `json:"-"`
 }
 
 func itoa(v int) string {

@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -58,19 +60,41 @@ type Server struct {
 	deps  Dependencies
 	store SessionStore
 
-	mu       sync.Mutex
-	httpSrv  *http.Server
-	listener net.Listener
-	bound    string
-	running  bool
+	mu        sync.Mutex
+	httpSrv   *http.Server
+	listener  net.Listener
+	bound     string
+	running   bool
+	authToken string
 }
 
 // New 构造内置本地 MCP Server 实例
 func New(deps Dependencies) *Server {
 	return &Server{
-		deps:  deps,
-		store: deps.Store,
+		deps:      deps,
+		store:     deps.Store,
+		authToken: strings.TrimSpace(deps.AuthToken),
 	}
+}
+
+// SetAuthToken updates the optional local Bearer token enforced on /mcp and /notify.
+func (s *Server) SetAuthToken(token string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.authToken = strings.TrimSpace(token)
+	s.mu.Unlock()
+}
+
+func (s *Server) currentAuthToken() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	tok := s.authToken
+	s.mu.Unlock()
+	return tok
 }
 
 func (s *Server) effectiveStore() SessionStore {
@@ -220,13 +244,28 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 	}
 }
 
-func newLoopbackHTTPClient(timeout time.Duration) *http.Client {
-	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Proxy: nil, // 严格直连本机环回，防止系统代理劫持 127.0.0.1
-		},
+var (
+	probeLoopbackTransport = &http.Transport{
+		Proxy:             nil, // 严格直连本机环回，防止系统代理劫持 127.0.0.1
+		DisableKeepAlives: true,
 	}
+	probeLoopbackClient = &http.Client{
+		Timeout:   500 * time.Millisecond,
+		Transport: probeLoopbackTransport,
+	}
+)
+
+func newLoopbackHTTPClient(timeout time.Duration) (*http.Client, *http.Transport) {
+	tr := &http.Transport{
+		Proxy:               nil, // 严格直连本机环回，防止系统代理劫持 127.0.0.1
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+	}, tr
 }
 
 func normalizeLoopbackMCPEndpoint(raw string) (string, error) {
@@ -289,8 +328,7 @@ func ProbeHTTPHealthForDataDir(ctx context.Context, addr, expectedDataDir string
 	if err != nil {
 		return false
 	}
-	client := newLoopbackHTTPClient(500 * time.Millisecond)
-	resp, err := client.Do(req)
+	resp, err := probeLoopbackClient.Do(req)
 	if err != nil {
 		return false
 	}
@@ -323,6 +361,12 @@ func ProbeHTTPHealthForDataDir(ctx context.Context, addr, expectedDataDir string
 // ServeStdioProxy 将换行分隔的 Stdio JSON-RPC 2.0 请求透明代理至本机环回 HTTP /mcp 端点。
 // 当桌面 GUI 实例在线并启用 HTTP MCP 时，伴随 CLI 子进程无需打开任何本地存储锁即可共享实时语义检索与桌面通知。
 func ServeStdioProxy(ctx context.Context, r io.Reader, w io.Writer, httpEndpoint string) error {
+	return ServeStdioProxyWithToken(ctx, r, w, httpEndpoint, "")
+}
+
+// ServeStdioProxyWithToken proxies newline-delimited Stdio JSON-RPC 2.0 requests to a loopback HTTP /mcp endpoint
+// with an optional local Bearer authentication token.
+func ServeStdioProxyWithToken(ctx context.Context, r io.Reader, w io.Writer, httpEndpoint, authToken string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -333,9 +377,11 @@ func ServeStdioProxy(ctx context.Context, r io.Reader, w io.Writer, httpEndpoint
 	if err != nil {
 		return err
 	}
-	client := newLoopbackHTTPClient(30 * time.Second)
+	client, tr := newLoopbackHTTPClient(30 * time.Second)
+	defer tr.CloseIdleConnections()
 	br := bufio.NewReaderSize(r, 64*1024)
 	var writeMu sync.Mutex
+	token := strings.TrimSpace(authToken)
 
 	for {
 		select {
@@ -346,7 +392,7 @@ func ServeStdioProxy(ctx context.Context, r io.Reader, w io.Writer, httpEndpoint
 		line, readErr := br.ReadBytes('\n')
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
-			respBytes, hasResp, perr := forwardRPCOverHTTP(ctx, client, endpoint, trimmed)
+			respBytes, hasResp, perr := forwardRPCOverHTTP(ctx, client, endpoint, token, trimmed)
 			if perr != nil {
 				if ctx.Err() != nil {
 					return nil
@@ -371,13 +417,16 @@ func ServeStdioProxy(ctx context.Context, r io.Reader, w io.Writer, httpEndpoint
 	}
 }
 
-func forwardRPCOverHTTP(ctx context.Context, client *http.Client, endpoint string, rawPayload []byte) ([]byte, bool, error) {
+func forwardRPCOverHTTP(ctx context.Context, client *http.Client, endpoint, authToken string, rawPayload []byte) ([]byte, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawPayload))
 	if err != nil {
 		return nil, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if authToken != "" {
+		req.Header.Set("Authorization", "Bearer "+authToken)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, false, fmt.Errorf("proxy MCP request to %s failed: %w", endpoint, err)
@@ -430,6 +479,15 @@ func (s *Server) Handler() http.Handler {
 			http.Error(w, "forbidden: loopback host required", http.StatusForbidden)
 			return
 		}
+		if !isAllowedHTTPOriginHeader(r.Header.Get("Origin")) {
+			http.Error(w, "forbidden: loopback origin required", http.StatusForbidden)
+			return
+		}
+		if r.URL.Path != "/health" && !s.authorizeHTTPRequest(r) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="AgentDeck MCP"`)
+			http.Error(w, "unauthorized: valid local MCP bearer token required", http.StatusUnauthorized)
+			return
+		}
 		mux.ServeHTTP(w, r)
 	})
 }
@@ -437,7 +495,7 @@ func (s *Server) Handler() http.Handler {
 func isAllowedHTTPHostHeader(rawHost string) bool {
 	h := strings.TrimSpace(rawHost)
 	if h == "" {
-		return true
+		return false
 	}
 	if host, _, err := net.SplitHostPort(h); err == nil {
 		h = host
@@ -445,6 +503,52 @@ func isAllowedHTTPHostHeader(rawHost string) bool {
 	h = strings.TrimPrefix(h, "[")
 	h = strings.TrimSuffix(h, "]")
 	return isLoopbackHost(h)
+}
+
+func isAllowedHTTPOriginHeader(rawOrigin string) bool {
+	origin := strings.TrimSpace(rawOrigin)
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	return isLoopbackHost(u.Hostname())
+}
+
+func isJSONContentType(rawCT string) bool {
+	ct := strings.TrimSpace(rawCT)
+	if ct == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(mediaType, "application/json")
+}
+
+func (s *Server) authorizeHTTPRequest(r *http.Request) bool {
+	want := s.currentAuthToken()
+	if want == "" {
+		return true
+	}
+	var cand string
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+		if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+			cand = strings.TrimSpace(auth[7:])
+		} else {
+			cand = auth
+		}
+	}
+	if cand == "" {
+		cand = strings.TrimSpace(r.Header.Get("X-AgentDeck-Token"))
+	}
+	return len(cand) == len(want) && subtle.ConstantTimeCompare([]byte(cand), []byte(want)) == 1
 }
 
 // StartHTTP 启动严格限定于本机环回地址的 HTTP MCP + Hook 通知服务
@@ -554,7 +658,7 @@ func (s *Server) handleHTTPHealth(w http.ResponseWriter, r *http.Request) {
 		"status":   "ok",
 		"name":     "agent_deck",
 		"version":  s.serverVersion(),
-		"tools":    len(ToolSpecs()),
+		"tools":    len(cachedToolSpecs),
 		"data_dir": canonicalDataDirPath(s.effectiveDataDir()),
 	})
 }
@@ -562,6 +666,10 @@ func (s *Server) handleHTTPHealth(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleHTTPMCP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		http.Error(w, "unsupported media type: application/json required", http.StatusUnsupportedMediaType)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 2*1024*1024)
@@ -584,6 +692,10 @@ func (s *Server) handleHTTPMCP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleHTTPNotify(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		http.Error(w, "unsupported media type: application/json required", http.StatusUnsupportedMediaType)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)

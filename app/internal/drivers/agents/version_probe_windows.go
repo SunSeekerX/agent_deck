@@ -96,8 +96,8 @@ func probeLocalAgentVersions(ctx context.Context, agents []DiscoveredAgent) map[
 			continue
 		}
 
-		// 纯桌面端 / GUI 启动器直接复用零子进程探测到的 AppVersion，并显式标记 FromDesktop
-		if !ag.HasCLI || editorLauncherOnlyAgents[strings.ToLower(strings.TrimSpace(ag.Spec.ID))] {
+		// 纯桌面端 / IDE 轨道直接复用零子进程探测到的 AppVersion，并显式标记 FromDesktop
+		if isDesktopOrIDECategory(ag.Spec.Category) || !ag.HasCLI {
 			if strings.TrimSpace(ag.AppVersion) != "" {
 				mu.Lock()
 				out[ag.Key] = localAgentVersionProbe{
@@ -134,34 +134,47 @@ func probeLocalAgentVersions(ctx context.Context, agents []DiscoveredAgent) map[
 			if exe == "" {
 				return
 			}
-			var (
-				raw string
-				err error
-			)
-			if strings.HasSuffix(strings.ToLower(exe), ".ps1") {
-				raw, err = runHiddenCmdInJob(ctx, 4*time.Second, "", "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", exe, "--version")
-			} else {
-				raw, err = runHiddenCmdInJob(ctx, 4*time.Second, "", exe, "--version")
-			}
-			ver := ExtractAgentSemVer(raw)
-			first := firstNonEmptyLine(raw)
 			ch := DetectInstallChannel(agentCopy)
-			errMsg := ""
-			if err != nil {
-				ver = ""
-				errMsg = err.Error()
-			} else if ver == "" {
-				errMsg = "version output empty"
+			if ver, rawVer, cacheKey, cacheable, hit := lookupLocalCLIVersionCache(exe); hit {
+				mu.Lock()
+				out[agentCopy.Key] = localAgentVersionProbe{
+					Version:        ver,
+					RawVersion:     rawVer,
+					InstallChannel: ch,
+				}
+				mu.Unlock()
+				return
+			} else {
+				var (
+					raw string
+					err error
+				)
+				if strings.HasSuffix(strings.ToLower(exe), ".ps1") {
+					raw, err = runHiddenCmdInJob(ctx, 4*time.Second, "", "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", exe, "--version")
+				} else {
+					raw, err = runHiddenCmdInJob(ctx, 4*time.Second, "", exe, "--version")
+				}
+				ver = ExtractAgentSemVer(raw)
+				first := firstNonEmptyLine(raw)
+				errMsg := ""
+				if err != nil {
+					ver = ""
+					errMsg = err.Error()
+				} else if ver == "" {
+					errMsg = "version output empty"
+				} else if cacheable {
+					storeLocalCLIVersionCache(cacheKey, ver, first)
+				}
+				// 严禁在 HasCLI 探测失败时静默回退到桌面端 AppVersion，避免与 CLI 发布源混比
+				mu.Lock()
+				out[agentCopy.Key] = localAgentVersionProbe{
+					Version:        ver,
+					RawVersion:     first,
+					InstallChannel: ch,
+					Error:          errMsg,
+				}
+				mu.Unlock()
 			}
-			// 严禁在 HasCLI 探测失败时静默回退到桌面端 AppVersion，避免与 CLI 发布源混比
-			mu.Lock()
-			out[agentCopy.Key] = localAgentVersionProbe{
-				Version:        ver,
-				RawVersion:     first,
-				InstallChannel: ch,
-				Error:          errMsg,
-			}
-			mu.Unlock()
 		}()
 	}
 
@@ -243,15 +256,21 @@ func buildWSLVersionBatchScriptWithPath(agents []DiscoveredAgent, runtimePath st
 	sb.WriteString("trap 'rm -rf \"$td\"' EXIT\n")
 
 	for idx, ag := range agents {
-		cmdName := strings.TrimSpace(ag.Spec.CLICommand)
+		cmds := specCLICommands(ag.Spec)
 		explicitPath := wslUnixCLIPath(ag.CLIPath)
-		if explicitPath == "" && (cmdName == "" || strings.ContainsAny(cmdName, " ;&|`$(){}[]'\"\\")) {
+		validCmds := make([]string, 0, len(cmds))
+		for _, c := range cmds {
+			if c != "" && !strings.ContainsAny(c, " ;&|`$(){}[]'\"\\\r\n") {
+				validCmds = append(validCmds, c)
+			}
+		}
+		if explicitPath == "" && len(validCmds) == 0 {
 			continue
 		}
 		sb.WriteString("(\n")
 		sb.WriteString("  p=\"\"\n")
-		if cmdName != "" && !strings.ContainsAny(cmdName, " ;&|`$(){}[]'\"\\\r\n") {
-			sb.WriteString("  p=$(command -v " + shSingleQuote(cmdName) + " 2>/dev/null || true)\n")
+		for _, cmdName := range validCmds {
+			sb.WriteString("  if [ -z \"$p\" ]; then p=$(command -v " + shSingleQuote(cmdName) + " 2>/dev/null || true); fi\n")
 		}
 		if explicitPath != "" {
 			sb.WriteString("  ep=" + shSingleQuote(explicitPath) + "\n")
@@ -285,18 +304,38 @@ func probeWSLAgentVersionsBatch(ctx context.Context, distro, user string, agents
 	if distro == "" || len(agents) == 0 {
 		return out
 	}
+	pending := make([]DiscoveredAgent, 0, len(agents))
+	cacheKeys := make(map[string]localCLIVersionCacheKey, len(agents))
+	for _, ag := range agents {
+		if strings.TrimSpace(ag.CLIPath) != "" {
+			if ver, rawVer, ck, cacheable, hit := lookupLocalCLIVersionCache(ag.CLIPath); hit {
+				out[ag.Key] = localAgentVersionProbe{
+					Version:        ver,
+					RawVersion:     rawVer,
+					InstallChannel: DetectInstallChannel(ag),
+				}
+				continue
+			} else if cacheable {
+				cacheKeys[ag.Key] = ck
+			}
+		}
+		pending = append(pending, ag)
+	}
+	if len(pending) == 0 {
+		return out
+	}
 	runtimePath := ""
-	if lookup := buildWSLEnvLookup(agents[0].Env); lookup != nil {
+	if lookup := buildWSLEnvLookup(pending[0].Env); lookup != nil {
 		runtimePath = lookup("PATH")
 	}
-	script := buildWSLVersionBatchScriptWithPath(agents, runtimePath)
+	script := buildWSLVersionBatchScriptWithPath(pending, runtimePath)
 	wslArgs := []string{"-d", distro}
 	if user != "" {
 		wslArgs = append(wslArgs, "-u", user)
 	}
 	wslArgs = append(wslArgs, "-e", "/bin/sh", "-s")
 
-	budget := 10*time.Second + time.Duration(len(agents))*time.Second
+	budget := 10*time.Second + time.Duration(len(pending))*time.Second
 	if budget < 12*time.Second {
 		budget = 12 * time.Second
 	}
@@ -305,8 +344,8 @@ func probeWSLAgentVersionsBatch(ctx context.Context, distro, user string, agents
 	}
 	raw, runErr := runHiddenCmdInJob(ctx, budget, script, "wsl.exe", wslArgs...)
 
-	byKey := make(map[string]DiscoveredAgent, len(agents))
-	for _, ag := range agents {
+	byKey := make(map[string]DiscoveredAgent, len(pending))
+	for _, ag := range pending {
 		byKey[ag.Key] = ag
 	}
 
@@ -341,6 +380,8 @@ func probeWSLAgentVersionsBatch(ctx context.Context, distro, user string, agents
 		}
 		if errMsg != "" {
 			ver = ""
+		} else if ck, ok := cacheKeys[key]; ok {
+			storeLocalCLIVersionCache(ck, ver, rawVer)
 		}
 		out[key] = localAgentVersionProbe{
 			Version:        ver,
@@ -351,7 +392,7 @@ func probeWSLAgentVersionsBatch(ctx context.Context, distro, user string, agents
 	}
 
 	// 若整体批次超时或中止，给尚未产出的 Agent 明确标注失败原因，避免静默丢失
-	for _, ag := range agents {
+	for _, ag := range pending {
 		if _, seen := out[ag.Key]; !seen {
 			errMsg := "wsl batch probe incomplete"
 			if errors.Is(runErr, context.DeadlineExceeded) {

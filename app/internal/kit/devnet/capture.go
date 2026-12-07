@@ -23,18 +23,22 @@ type captureIDSlot struct {
 }
 
 type store struct {
-	mu          sync.RWMutex
-	entries     []Entry
-	index       map[uint64]int
-	maxEntries  int
-	nextID      atomic.Uint64
-	enabled     atomic.Bool
-	recording   atomic.Bool
-	defaultOnce sync.Once
-	subMu       sync.Mutex
-	nextSubID   uint64
-	subscribers map[uint64]func()
-	notifyTimer *time.Timer
+	mu           sync.RWMutex
+	entries      []Entry
+	index        map[uint64]int
+	maxEntries   int
+	nextID       atomic.Uint64
+	version      atomic.Uint64
+	totalCount   atomic.Int64
+	pendingCount atomic.Int64
+	errorCount   atomic.Int64
+	enabled      atomic.Bool
+	recording    atomic.Bool
+	defaultOnce  sync.Once
+	subMu        sync.Mutex
+	nextSubID    uint64
+	subscribers  map[uint64]func()
+	notifyTimer  *time.Timer
 }
 
 var defaultStore = newStore(DefaultMaxEntries)
@@ -136,9 +140,14 @@ func Get(id uint64) (Entry, bool) {
 	return defaultStore.get(id)
 }
 
-// StatsSummary 返回当前录制状态与实时请求数/异常数统计
+// StatsSummary 返回当前录制状态与实时请求数/异常数统计（O(1) 无锁原子读取）
 func StatsSummary() Stats {
 	return defaultStore.stats()
+}
+
+// Version 返回捕获缓冲区的单调递增版本号（每次新增、更新或清空时递增），供 UI 缓存按需失效
+func Version() uint64 {
+	return defaultStore.version.Load()
 }
 
 // Clear 清空当前缓冲区内全部已捕获请求
@@ -192,13 +201,36 @@ func (s *store) add(e Entry) uint64 {
 	e.Seq = id
 	s.mu.Lock()
 	if len(s.entries) >= s.maxEntries {
-		// 裁剪最旧的 1/5 条目以摊薄重建索引成本
+		// 裁剪最旧的 1/5 条目以摊薄重建索引成本，同步扣除被淘汰条目的原子计数
 		drop := max(1, s.maxEntries/5)
+		var dropPending, dropErrors int64
+		for i := 0; i < drop; i++ {
+			if s.entries[i].Pending {
+				dropPending++
+			}
+			if s.entries[i].IsError() {
+				dropErrors++
+			}
+		}
+		if dropPending > 0 {
+			s.pendingCount.Add(-dropPending)
+		}
+		if dropErrors > 0 {
+			s.errorCount.Add(-dropErrors)
+		}
 		s.entries = append(s.entries[:0], s.entries[drop:]...)
 		s.rebuildIndexLocked()
 	}
 	s.index[id] = len(s.entries)
 	s.entries = append(s.entries, e)
+	if e.Pending {
+		s.pendingCount.Add(1)
+	}
+	if e.IsError() {
+		s.errorCount.Add(1)
+	}
+	s.totalCount.Store(int64(len(s.entries)))
+	s.version.Add(1)
 	s.mu.Unlock()
 	s.scheduleNotify()
 	return id
@@ -208,7 +240,26 @@ func (s *store) update(id uint64, fn func(e *Entry)) {
 	s.mu.Lock()
 	idx, ok := s.index[id]
 	if ok && idx >= 0 && idx < len(s.entries) && s.entries[idx].ID == id {
+		wasPending := s.entries[idx].Pending
+		wasError := s.entries[idx].IsError()
 		fn(&s.entries[idx])
+		nowPending := s.entries[idx].Pending
+		nowError := s.entries[idx].IsError()
+		if wasPending != nowPending {
+			if nowPending {
+				s.pendingCount.Add(1)
+			} else {
+				s.pendingCount.Add(-1)
+			}
+		}
+		if wasError != nowError {
+			if nowError {
+				s.errorCount.Add(1)
+			} else {
+				s.errorCount.Add(-1)
+			}
+		}
+		s.version.Add(1)
 	}
 	s.mu.Unlock()
 	s.scheduleNotify()
@@ -243,28 +294,23 @@ func (s *store) get(id uint64) (Entry, bool) {
 }
 
 func (s *store) stats() Stats {
-	s.mu.RLock()
-	st := Stats{
-		Total:     len(s.entries),
+	return Stats{
+		Total:     int(s.totalCount.Load()),
+		Pending:   int(s.pendingCount.Load()),
+		Errors:    int(s.errorCount.Load()),
 		Recording: s.recording.Load(),
 		Enabled:   s.enabled.Load(),
 	}
-	for i := range s.entries {
-		if s.entries[i].Pending {
-			st.Pending++
-		}
-		if s.entries[i].IsError() {
-			st.Errors++
-		}
-	}
-	s.mu.RUnlock()
-	return st
 }
 
 func (s *store) clear() {
 	s.mu.Lock()
 	s.entries = s.entries[:0]
 	clear(s.index)
+	s.totalCount.Store(0)
+	s.pendingCount.Store(0)
+	s.errorCount.Store(0)
+	s.version.Add(1)
 	s.mu.Unlock()
 	s.scheduleNotify()
 }

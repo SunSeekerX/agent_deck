@@ -42,12 +42,18 @@ type Module struct {
 	proxyDraft      string
 	npmRegDraft     string
 
-	reports  map[string]envmgr.EnvReport
-	scanning map[string]bool
+	reports       map[string]envmgr.EnvReport
+	scanning      map[string]bool
+	envRefreshGen map[string]uint64
 
 	ws     envMgrUIState
 	doctor envDoctorState
 	wsl    wslGovernorState
+
+	headerRev uikit.Rev
+	tabRev    uikit.Rev
+	bodyRev   uikit.Rev
+	modalRev  uikit.Rev
 
 	unsubLocale func()
 }
@@ -60,6 +66,7 @@ var (
 	_ host.CommandProvider = (*Module)(nil)
 	_ host.DemoLoader      = (*Module)(nil)
 	_ host.EnvDoctorPort   = (*Module)(nil)
+	_ host.EcoCachePort    = (*Module)(nil)
 )
 
 // New 创建独立的开发环境管理垂直积木实例
@@ -71,6 +78,7 @@ func New() *Module {
 		toolFilter:      "all",
 		reports:         map[string]envmgr.EnvReport{},
 		scanning:        map[string]bool{},
+		envRefreshGen:   map[string]uint64{},
 		ws:              newEnvMgrUIState(),
 		wsl:             newWSLGovernorState(),
 	}
@@ -100,6 +108,7 @@ func (m *Module) Init(h host.HostContext) error {
 		return nil
 	}
 	host.ProvideService[host.EnvDoctorPort](h, m)
+	host.ProvideService[host.EcoCachePort](h, m)
 	if h.IsDemo() {
 		m.LoadDemoData()
 	}
@@ -122,14 +131,13 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		ID:    "env_var_modal",
 		Kind:  uistore.OverlayModal,
 		Order: 32,
-		IsOpen: func() bool {
-			return m.ws.VarModal.Open
-		},
+		IsOpen: func() bool { return m.ws.VarModal.Open },
 		OnEscape: func() bool {
 			if !m.ws.VarModal.Open {
 				return false
 			}
 			m.ws.VarModal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderEnvVarModal,
@@ -246,13 +254,15 @@ func (m *Module) OnNavigate(payload any) {
 			m.OpenAgentDoctor(raw)
 		}
 	}
+	m.tabRev.Bump()
+	m.bodyRev.Bump()
 }
 
 // Commands 向全局命令面板贡献环境管理快捷命令
 func (m *Module) Commands() []host.CommandAction {
 	cat := i18n.T("t_nav_module_env")
-	navTo := func(tab int, sub int) func(*ui.Context) {
-		return func(_ *ui.Context) {
+	navTo := func(tab int, sub int) func() {
+		return uikit.Action(func() {
 			m.activeTab = tab
 			if tab == 5 && sub >= 0 {
 				m.ws.CacheProjectSubTab = sub
@@ -260,7 +270,7 @@ func (m *Module) Commands() []host.CommandAction {
 			if m.host != nil {
 				m.host.Navigate(host.ModuleEnv, nil)
 			}
-		}
+		})
 	}
 	return []host.CommandAction{
 		{
@@ -331,12 +341,12 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "env rescan scan refresh runtime",
 			Icon:     uikit.IconRefresh,
 			Priority: 48,
-			Execute: func(_ *ui.Context) {
+			Execute: uikit.Action(func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleEnv, nil)
 				}
 				m.ScanSelectedEnvAsync(true)
-			},
+			}),
 		},
 		{
 			ID:       "env.refresh_windows_env",
@@ -346,9 +356,9 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "windows env refresh broadcast path settingchange",
 			Icon:     uikit.IconBroadcast,
 			Priority: 46,
-			Execute: func(_ *ui.Context) {
+			Execute: uikit.Action(func() {
 				m.RefreshWindowsEnvNowAsync()
-			},
+			}),
 		},
 	}
 }
@@ -363,6 +373,8 @@ func (m *Module) OpenAgentDoctor(agentID string) {
 		m.host.Navigate(host.ModuleEnv, nil)
 	}
 	m.ensureSelectedEnvScanned()
+	m.tabRev.Bump()
+	m.bodyRev.Bump()
 }
 
 // OpenVersionsForRuntime 实现 host.EnvDoctorPort：跳转至「多版本与 SDK 管理」并选中指定语言运行时
@@ -376,6 +388,8 @@ func (m *Module) OpenVersionsForRuntime(runtimeID string) {
 		m.host.Navigate(host.ModuleEnv, nil)
 	}
 	m.ensureSelectedEnvScanned()
+	m.tabRev.Bump()
+	m.bodyRev.Bump()
 }
 
 // ActiveTab 返回当前激活子页签索引（便于测试与外部状态核验）
@@ -385,6 +399,7 @@ func (m *Module) ActiveTab() int { return m.activeTab }
 func (m *Module) SetActiveTab(tab int) {
 	if tab >= 0 && tab <= 6 {
 		m.activeTab = tab
+		m.tabRev.Bump()
 	}
 }
 
@@ -429,11 +444,17 @@ func (m *Module) updateUI(fn func()) {
 	if fn == nil {
 		return
 	}
+	wrapped := func() {
+		fn()
+		m.headerRev.Bump()
+		m.bodyRev.Bump()
+		uikit.BumpChrome()
+	}
 	if m.host != nil {
-		m.host.UpdateUI(fn)
+		m.host.UpdateUI(wrapped)
 		return
 	}
-	fn()
+	wrapped()
 }
 
 func (m *Module) toast(title, desc, kind string) {
@@ -474,14 +495,16 @@ func (m *Module) kvLabelWidth(cjkW, nonCJKW float32) float32 {
 	return uikit.KVLabelWidth(m.effectiveLocale(), cjkW, nonCJKW)
 }
 
-func (m *Module) coreModalWidth(c *ui.Context, cjkW, nonCJKDelta float32) float32 {
+func (m *Module) coreModalWidth(cjkW, nonCJKDelta float32) float32 {
 	w := cjkW
 	if !m.isCJK() {
 		w += nonCJKDelta
 	}
-	winW, _ := c.Size()
-	if winW > 0 && winW-32 < w {
-		w = max(float32(300), winW-32)
+	if c := ui.Current(); c != nil {
+		winW := c.Size().Get().Width
+		if winW > 0 && winW-32 < w {
+			w = max(float32(300), winW-32)
+		}
 	}
 	return w
 }
@@ -592,8 +615,8 @@ func (m *Module) lookupOrQueueSiteFavicon(request uikit.SiteFaviconRequest) (ui.
 	})
 }
 
-func (m *Module) renderEnvToolIcon(c *ui.Context, p uikit.Palette, id, name, agentID, homepage, exePath string, boxSize float32) {
-	uikit.RenderEnvToolIcon(c, p, id, name, agentID, homepage, exePath, boxSize, uikit.EnvToolIconCallbacks{
+func (m *Module) renderEnvToolIcon(p uikit.Palette, id, name, agentID, homepage, exePath string, boxSize float32) {
+	uikit.RenderEnvToolIcon(p, id, name, agentID, homepage, exePath, boxSize, uikit.EnvToolIconCallbacks{
 		LookupFavicon: m.lookupOrQueueSiteFavicon,
 	})
 }
@@ -683,4 +706,44 @@ func envStoreStatusExePath(st envmgr.DevStoreStatus) string {
 
 func formatCountBadge(n int) string {
 	return fmt.Sprintf("%d", n)
+}
+
+// ScanWindowsEcoCaches 实现 host.EcoCachePort，向垃圾清理等模块暴露零水平依赖的开发生态缓存摘要。
+func (m *Module) ScanWindowsEcoCaches(parent context.Context) []host.EcoCacheItemSummary {
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
+	defer cancel()
+	rep := envmgr.ScanEcoCaches(ctx, m.windowsHostEnv())
+	out := make([]host.EcoCacheItemSummary, 0, len(rep.Entries))
+	for _, e := range rep.Entries {
+		if !e.Exists || e.SizeBytes <= 0 {
+			continue
+		}
+		out = append(out, host.EcoCacheItemSummary{
+			ID:             e.ID,
+			Name:           e.Name,
+			Ecosystem:      e.Ecosystem,
+			Path:           e.Path,
+			SizeBytes:      e.SizeBytes,
+			FileCount:      e.FileCount,
+			CleanCmd:       e.CleanCmd,
+			Caution:        e.Caution,
+			CanDirectClean: e.CanDirectClean,
+		})
+	}
+	return out
+}
+
+// CleanWindowsEcoCache 实现 host.EcoCachePort，委托原生开发生态清理命令或安全缓存清理。
+func (m *Module) CleanWindowsEcoCache(parent context.Context, id string) (int64, error) {
+	ctx, cancel := context.WithTimeout(parent, 90*time.Second)
+	defer cancel()
+	winEnv := m.windowsHostEnv()
+	rep := envmgr.ScanEcoCaches(ctx, winEnv)
+	for _, e := range rep.Entries {
+		if e.ID == id {
+			res, err := envmgr.CleanEcoCache(ctx, winEnv, e)
+			return res.FreedBytes, err
+		}
+	}
+	return 0, fmt.Errorf("eco cache entry not found: %s", id)
 }

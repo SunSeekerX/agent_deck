@@ -13,6 +13,7 @@ import (
 	"agent_deck/internal/kit/uistore"
 	disklens "agent_deck/internal/modules/disk_lens"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -61,6 +62,11 @@ func (m *Module) ensureDiskExtComputed(tree *disklens.ScanTree) {
 	}
 	st.DiskExtTreeID = tree.Target.ID
 	st.DiskExtTreeRev = tree.Revision
+	if m.isDemo() {
+		st.DiskExtComputing = false
+		st.DiskExtItems = disklens.AggregateByExtension(tree, 30)
+		return
+	}
 	st.DiskExtComputing = true
 	treeRef := tree
 	uistore.RunLatest(
@@ -365,311 +371,452 @@ func (m *Module) PickLockTarget(directory bool) {
 
 // --- 进阶视图渲染：主动查锁条 / 重复大文件 / 扩展名聚合 / 空间增长 Diff ---
 
-func (m *Module) renderDiskQuickLockBar(c *ui.Context, p uikit.Palette) {
+func (m *Module) renderDiskQuickLockBar(p uikit.Palette) {
 	st := m.ensureAnalytics()
-	ui.Row(c).FillWidth().Padding(7, 11).Gap(7).Radius(9).AlignItems(ui.Center).Wrap().
-		Background(p.SurfaceSub).Border(1, p.AccentBorder).Shrink(0).Children(func() {
-		ui.Icon(c, uikit.IconKey).Size(14, 14).TextColor(p.Accent).Shrink(0)
-		box := ui.Row(c).Grow(1).MinWidth(220).Height(29).Padding(0, 9).Radius(7).
-			Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Direction(ui.LeftToRight)
+	lockSig := ui.NewSignal(st.DiskLockPathDraft)
+	ui.Watch(lockSig.Get, func(v, _ string) {
+		if st.DiskLockPathDraft != v {
+			st.DiskLockPathDraft = v
+		}
+	})
+	ui.Watch(func() uint64 {
+		m.headerRev.Track()
+		return m.headerRev.Peek() ^ uikit.UIRev().Peek()
+	}, func(_, _ uint64) {
+		if lockSig.Peek() != st.DiskLockPathDraft {
+			lockSig.Set(st.DiskLockPathDraft)
+		}
+	})
+
+	ui.Row().Style(style.Width(style.Fill), style.Padding(7, 11), style.Gap(7), style.Radius(9), style.Align(style.Center), style.Wrap(true), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.AccentBorder), style.NoShrink(true)).Children(func() {
+		ui.Icon(uikit.IconKey).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Accent), style.NoShrink(true))
+
+		box := ui.Row().Style(style.Grow(1), style.MinWidth(220), style.Height(29), style.Padding(0, 9), style.Radius(7), style.Background(p.Input), style.BorderWidth(1), style.BorderColor(p.Border), style.Align(style.Center)).Direction(ui.LeftToRight)
 		box.Children(func() {
-			ui.TextInputBase(c.Key("disk-lock-path-in"), &st.DiskLockPathDraft).
-				Grow(1).MinWidth(0).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).
-				Placeholder(i18n.T("t_sysops_disk_lock_bar_ph")).Label(i18n.T("t_sysops_disk_btn_check_lock"))
+			ui.TextInputBase(lockSig).
+				Placeholder(i18n.T("t_sysops_disk_lock_bar_ph")).
+				OnSubmit(uikit.Action(func() {
+					if target := strings.TrimSpace(st.DiskLockPathDraft); target != "" {
+						m.openFileLock(host.FileLockSpec{Path: target, Operation: "inspect"})
+					}
+					uikit.MarkScopedUpdate()
+				})).
+				Key("disk-lock-path-in").
+				Style(style.Grow(1), style.MinWidth(0), style.FontSize(p.FS(11.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.Text)).
+				Label(i18n.T("t_sysops_disk_btn_check_lock"))
 		})
-		if uikit.RenderPillButton(c, p, "dlock-pick-file", uikit.IconFile, i18n.T("t_sysops_disk_lock_btn_pick_file"), false) {
+		uikit.RenderPillButton(p, "dlock-pick-file", uikit.IconFile, i18n.T("t_sysops_disk_lock_btn_pick_file"), false, func() {
 			m.PickLockTarget(false)
-		}
-		if uikit.RenderPillButton(c, p, "dlock-pick-dir", uikit.IconFolder, i18n.T("t_sysops_disk_lock_btn_pick_dir"), false) {
+			m.headerRev.Bump()
+		})
+		uikit.RenderPillButton(p, "dlock-pick-dir", uikit.IconFolder, i18n.T("t_sysops_disk_lock_btn_pick_dir"), false, func() {
 			m.PickLockTarget(true)
-		}
-		if uikit.RenderPrimaryAction(c, p, "dlock-go", uikit.IconSearch, i18n.T("t_sysops_disk_lock_btn_inspect")) {
+			m.headerRev.Bump()
+		})
+		uikit.RenderPrimaryAction(p, "dlock-go", uikit.IconSearch, i18n.T("t_sysops_disk_lock_btn_inspect"), func() {
 			if target := strings.TrimSpace(st.DiskLockPathDraft); target != "" {
 				m.openFileLock(host.FileLockSpec{Path: target, Operation: "inspect"})
 			}
-		}
-		if uikit.RenderPillButton(c, p, "dlock-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) {
+			uikit.MarkScopedUpdate()
+		})
+		uikit.RenderPillButton(p, "dlock-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
 			st.DiskLockPanelOpen = false
-		}
+			m.headerRev.Bump()
+		})
 	})
 }
 
-func (m *Module) renderDiskDuplicatesTab(c *ui.Context, p uikit.Palette, tree *disklens.ScanTree) {
-	m.ensureDiskDuplicatesLoaded(tree)
+func (m *Module) renderDiskDuplicatesTab(p uikit.Palette) {
+	if tree := m.diskWS.ActiveTree; tree != nil {
+		m.ensureDiskDuplicatesLoaded(tree)
+	}
 	st := m.ensureAnalytics()
 
-	var totalWasted int64
-	for _, g := range st.DiskDupGroups {
-		totalWasted += g.WastedBytes
+	type dupHeaderKey struct {
+		scanning   bool
+		groupCount int
+		minBytes   int64
+		dupErr     string
+		treeRev    uint64
+		locale     string
+	}
+	readDupKey := func() dupHeaderKey {
+		m.analyticsRev.Track()
+		m.contentRev.Track()
+		var rev uint64
+		if m.diskWS.ActiveTree != nil {
+			rev = m.diskWS.ActiveTree.Revision
+		}
+		return dupHeaderKey{
+			scanning:   st.DiskDupScanning,
+			groupCount: len(st.DiskDupGroups),
+			minBytes:   st.DiskDupMinBytes,
+			dupErr:     st.DiskDupErr,
+			treeRev:    rev,
+			locale:     m.effectiveLocale(),
+		}
 	}
 
-	ui.Column(c).Grow(1).MinHeight(0).Children(func() {
-		ui.Row(c).FillWidth().Padding(8, 12).Gap(8).AlignItems(ui.Center).Wrap().
-			Background(p.Rail).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Shrink(0).Children(func() {
-			ui.Text(c, i18n.T("t_sysops_disk_dup_title")).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-			if st.DiskDupScanning {
-				uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.T("t_sysops_disk_dup_scanning"))
-			} else if len(st.DiskDupGroups) > 0 {
-				uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.Tf("t_sysops_disk_dup_summary", i18n.Args{
-					"groups": len(st.DiskDupGroups),
-					"size":   disklens.FormatBytes(totalWasted),
-				}))
+	ui.Column().Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+		ui.DynamicOn(readDupKey, func(dk dupHeaderKey) {
+			tree := m.diskWS.ActiveTree
+			if tree != nil {
+				m.ensureDiskDuplicatesLoaded(tree)
 			}
-
-			ui.Spacer(c)
-
-			thresholds := []struct {
-				bytes int64
-				label string
-			}{
-				{1 << 20, ">= 1 MB"},
-				{10 << 20, ">= 10 MB"},
-				{100 << 20, ">= 100 MB"},
+			var totalWasted int64
+			for _, g := range st.DiskDupGroups {
+				totalWasted += g.WastedBytes
 			}
-			for _, th := range thresholds {
-				active := st.DiskDupMinBytes == th.bytes
-				if uikit.RenderToggleChip(c, p, fmt.Sprintf("ddup-th-%d", th.bytes), th.label, active) {
-					st.DiskDupMinBytes = th.bytes
-					m.RunDuplicateScanAsync(tree)
-				}
-			}
-
-			if st.DiskDupScanning {
-				if uikit.RenderDangerAction(c, p, "ddup-stop", uikit.IconStop, i18n.T("t_sysops_disk_dup_btn_stop")) {
-					m.StopDuplicateScan()
-				}
-			} else {
-				if uikit.RenderPrimaryAction(c, p, "ddup-scan", uikit.IconRefresh, i18n.T("t_sysops_disk_dup_btn_scan")) {
-					m.RunDuplicateScanAsync(tree)
-				}
-			}
-		})
-
-		if st.DiskDupErr != "" {
-			ui.Row(c).FillWidth().Padding(8, 12).Gap(8).Background(p.DangerSoft).AlignItems(ui.Center).Shrink(0).Children(func() {
-				ui.Icon(c, uikit.IconAlert).Size(14, 14).TextColor(p.Danger).Shrink(0)
-				ui.Text(c, st.DiskDupErr).FontSize(p.FS(11.5)).TextColor(p.Danger).Grow(1)
-			})
-		}
-
-		if st.DiskDupScanning && len(st.DiskDupGroups) == 0 {
-			ui.Column(c).Grow(1).Center().Padding(28).Gap(8).Children(func() {
-				ui.Icon(c, uikit.IconRefresh).Size(24, 24).TextColor(p.Accent)
-				ui.Text(c, i18n.T("t_sysops_disk_dup_scanning")).FontSize(p.FS(13)).FontWeight(p.FW(600)).TextColor(p.Text)
-				ui.Text(c, i18n.T("t_sysops_disk_dup_desc")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
-			})
-			return
-		}
-
-		if len(st.DiskDupGroups) == 0 {
-			ui.Column(c).Grow(1).Center().Padding(28).Gap(8).Children(func() {
-				ui.Icon(c, uikit.IconCheck).Size(24, 24).TextColor(p.Success)
-				ui.Text(c, i18n.T("t_sysops_disk_dup_empty")).FontSize(p.FS(13)).FontWeight(p.FW(600)).TextColor(p.Text)
-			})
-			return
-		}
-
-		ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-			ui.Column(c).Selectable().Gap(8).Padding(10, 12).Children(func() {
-				for gIdx, grp := range st.DiskDupGroups {
-					g := grp
-					gk := fmt.Sprintf("ddupg-%d", gIdx)
-					shortHash := g.Hash
-					if len(shortHash) > 12 {
-						shortHash = shortHash[:12]
+			ui.Column().Style(style.Width(style.Fill), style.NoShrink(true)).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Padding(8, 12), style.Gap(8), style.Align(style.Center), style.Wrap(true), style.Background(p.Rail), style.BorderColor(p.Divider), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+					ui.Text(i18n.T("t_sysops_disk_dup_title")).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+					if dk.scanning {
+						uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.T("t_sysops_disk_dup_scanning"))
+					} else if len(st.DiskDupGroups) > 0 {
+						uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.Tf("t_sysops_disk_dup_summary", i18n.Args{
+							"groups": len(st.DiskDupGroups),
+							"size":   disklens.FormatBytes(totalWasted),
+						}))
 					}
-					ui.Column(c.Key(gk)).FillWidth().Padding(9, 12).Gap(6).Radius(9).
-						Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-						ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-							uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.Tf("t_sysops_disk_dup_group_badge", i18n.Args{
-								"count":  len(g.Files),
-								"size":   disklens.FormatBytes(g.SizeBytes),
-								"wasted": disklens.FormatBytes(g.WastedBytes),
-							}))
-							ui.Text(c, "SHA-256: "+shortHash).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextMuted).Direction(ui.LeftToRight)
+
+					ui.Spacer()
+
+					thresholds := []struct {
+						bytes int64
+						label string
+					}{
+						{1 << 20, ">= 1 MB"},
+						{10 << 20, ">= 10 MB"},
+						{100 << 20, ">= 100 MB"},
+					}
+					for _, th := range thresholds {
+						thCopy := th
+						active := dk.minBytes == thCopy.bytes
+						uikit.RenderToggleChip(p, fmt.Sprintf("ddup-th-%d", thCopy.bytes), thCopy.label, active, func() {
+							st.DiskDupMinBytes = thCopy.bytes
+							m.RunDuplicateScanAsync(m.diskWS.ActiveTree)
+							m.analyticsRev.Bump()
 						})
-
-						for fIdx, f := range g.Files {
-							fileItem := f
-							fk := fmt.Sprintf("%s-f-%d", gk, fIdx)
-							ui.Row(c.Key(fk)).FillWidth().Padding(5, 8).Gap(8).Radius(7).AlignItems(ui.Center).
-								Background(p.Card).Border(1, p.Divider).Children(func() {
-								ui.Icon(c, uikit.IconFile).Size(13, 13).TextColor(p.TextSecondary).Shrink(0)
-								ui.Text(c, fileItem.Path).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).Direction(ui.LeftToRight).Grow(1).SingleLine()
-								if fileItem.NodeIdx > 0 && int(fileItem.NodeIdx) < len(tree.Nodes) {
-									if uikit.RenderPillButton(c, p, fk+"-loc", uikit.IconSearch, i18n.T("t_disk_action_locate_tree"), false) {
-										m.LocateNodeInTree(fileItem.NodeIdx)
-									}
-									if uikit.RenderPillButton(c, p, fk+"-lock", uikit.IconKey, i18n.T("t_sysops_disk_btn_check_lock"), false) {
-										lockPath := fileItem.Path
-										if tree.Target.Kind == disklens.TargetWSL && tree.Target.Distro != "" {
-											lockPath = disklens.WSLPathToUNC(tree.Target.Distro, lockPath)
-										}
-										m.openFileLock(host.FileLockSpec{Path: lockPath, Operation: "inspect"})
-									}
-									if tree.Target.Kind != disklens.TargetWSL {
-										if uikit.RenderDangerAction(c, p, fk+"-del", uikit.IconTrash, i18n.T("t_disk_action_recycle")) {
-											m.OpenDeleteModal(fileItem.NodeIdx, false)
-										}
-									}
-								}
-							})
-						}
-					})
-				}
-			})
-		})
-	})
-}
-
-func (m *Module) renderDiskExtensionsTab(c *ui.Context, p uikit.Palette, tree *disklens.ScanTree) {
-	m.ensureDiskExtComputed(tree)
-	st := m.ensureAnalytics()
-
-	ui.Column(c).Grow(1).MinHeight(0).Children(func() {
-		ui.Row(c).FillWidth().Height(30).Padding(0, 12).Gap(8).AlignItems(ui.Center).
-			Background(p.Rail).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Shrink(0).Children(func() {
-			ui.Text(c, i18n.T("t_sysops_disk_ext_col_ext")).Width(110).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Shrink(0).SingleLine()
-			ui.Text(c, i18n.T("t_sysops_disk_ext_col_pct")).Grow(1).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextMuted).SingleLine()
-			ui.Text(c, i18n.T("t_sysops_disk_ext_col_files")).Width(74).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Shrink(0).SingleLine()
-			ui.Text(c, i18n.T("t_sysops_disk_ext_col_alloc")).Width(92).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Shrink(0).SingleLine()
-			ui.Text(c, i18n.T("t_sysops_disk_ext_col_logic")).Width(92).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Shrink(0).SingleLine()
-		})
-
-		if st.DiskExtComputing && len(st.DiskExtItems) == 0 {
-			ui.Column(c).Grow(1).Center().Padding(24).Gap(6).Children(func() {
-				ui.Text(c, i18n.T("t_sysops_disk_ext_computing")).FontSize(p.FS(12.5)).TextColor(p.TextMuted)
-			})
-			return
-		}
-		if len(st.DiskExtItems) == 0 {
-			ui.Column(c).Grow(1).Center().Padding(24).Gap(6).Children(func() {
-				ui.Text(c, i18n.T("t_sysops_disk_ext_empty")).FontSize(p.FS(12.5)).TextColor(p.TextMuted)
-			})
-			return
-		}
-
-		ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-			ui.Column(c).Selectable().Children(func() {
-				for idx, ext := range st.DiskExtItems {
-					e := ext
-					pct := float32(e.Percent * 100.0)
-					if pct < 1 && e.TotalAlloc > 0 {
-						pct = 1
 					}
-					if pct > 100 {
-						pct = 100
-					}
-					barCol := p.Accent
-					if e.Percent >= 0.25 {
-						barCol = p.Warning
-					}
-					ui.Row(c.Key(fmt.Sprintf("dext-%d-%s", idx, e.Ext))).FillWidth().Height(34).Padding(0, 12).Gap(8).AlignItems(ui.Center).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.Divider.Alpha(0.55)).Children(func() {
-						ui.Text(c, e.Ext).Width(110).Shrink(0).FontSize(p.FS(12)).Font(p.Mono()).FontWeight(p.MonoFW(700)).TextColor(p.Text).Direction(ui.LeftToRight).SingleLine()
-						ui.Row(c).Grow(1).MinWidth(120).AlignItems(ui.Center).Gap(8).Children(func() {
-							ui.Box(c).Grow(1).Height(6).Radius(99).Background(p.SurfaceSub).Clip().Children(func() {
-								ui.Box(c).WidthPercent(pct).Height(6).Radius(99).Background(barCol)
-							})
-							ui.Text(c, fmt.Sprintf("%.1f%%", e.Percent*100)).Width(46).Shrink(0).FontSize(p.FS(11)).FontFeatures("tnum").TextColor(p.TextSecondary).Direction(ui.LeftToRight).SingleLine()
+
+					if dk.scanning {
+						uikit.RenderDangerAction(p, "ddup-stop", uikit.IconStop, i18n.T("t_sysops_disk_dup_btn_stop"), func() {
+							m.StopDuplicateScan()
+							m.analyticsRev.Bump()
 						})
-						ui.Text(c, disklens.FormatCount(e.FileCount)).Width(74).Shrink(0).FontSize(p.FS(11.5)).FontFeatures("tnum").TextColor(p.TextSecondary).Direction(ui.LeftToRight).SingleLine()
-						ui.Text(c, disklens.FormatBytes(e.TotalAlloc)).Width(92).Shrink(0).FontSize(p.FS(12)).FontWeight(p.FW(700)).FontFeatures("tnum").TextColor(p.Text).Direction(ui.LeftToRight).SingleLine()
-						ui.Text(c, disklens.FormatBytes(e.TotalLogic)).Width(92).Shrink(0).FontSize(p.FS(11.5)).FontFeatures("tnum").TextColor(p.TextMuted).Direction(ui.LeftToRight).SingleLine()
-					})
-				}
-			})
-		})
-	})
-}
-
-func (m *Module) renderDiskGrowthDiffTab(c *ui.Context, p uikit.Palette, tree *disklens.ScanTree) {
-	m.ensureDiskGrowthTracked(tree)
-	st := m.ensureAnalytics()
-	rep := st.DiskGrowthReport
-
-	ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-		ui.Column(c).Selectable().Gap(10).Padding(10, 12).Children(func() {
-			if !rep.HasPrevious {
-				ui.Column(c).Center().Padding(32).Gap(8).Children(func() {
-					ui.Icon(c, uikit.IconDiff).Size(26, 26).TextColor(p.Accent)
-					ui.Text(c, i18n.T("t_sysops_disk_growth_no_prev")).FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text)
-					ui.Text(c, i18n.T("t_sysops_disk_growth_baseline_saved")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
+					} else {
+						uikit.RenderPrimaryAction(p, "ddup-scan", uikit.IconRefresh, i18n.T("t_sysops_disk_dup_btn_scan"), func() {
+							m.RunDuplicateScanAsync(m.diskWS.ActiveTree)
+							m.analyticsRev.Bump()
+						})
+					}
 				})
-				return
-			}
 
-			deltaPrefix := "+"
-			deltaBg, deltaFg := p.WarningSoft, p.Warning
-			if rep.RootDeltaBytes < 0 {
-				deltaPrefix = "-"
-				deltaBg, deltaFg = p.SuccessSoft, p.Success
-			}
-			absRootDelta := rep.RootDeltaBytes
-			if absRootDelta < 0 {
-				absRootDelta = -absRootDelta
-			}
-			ui.Row(c).FillWidth().Padding(10, 13).Gap(10).Radius(9).AlignItems(ui.Center).Wrap().
-				Background(deltaBg).Border(1, deltaFg.Alpha(0.32)).Children(func() {
-				ui.Icon(c, uikit.IconDiff).Size(16, 16).TextColor(deltaFg).Shrink(0)
-				ui.Text(c, i18n.Tf("t_sysops_disk_growth_root_delta", i18n.Args{
-					"prev":  disklens.FormatBytes(rep.RootPrevBytes),
-					"curr":  disklens.FormatBytes(rep.RootCurrBytes),
-					"delta": deltaPrefix + disklens.FormatBytes(absRootDelta),
-				})).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).FontFeatures("tnum").TextColor(p.Text).Grow(1)
+				if dk.dupErr != "" {
+					ui.Row().Style(style.Width(style.Fill), style.Padding(8, 12), style.Gap(8), style.Background(p.DangerSoft), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+						ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Danger), style.NoShrink(true))
+						ui.Text(dk.dupErr).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Danger), style.Grow(1))
+					})
+				}
 			})
+		})
 
-			if len(rep.TopGrown) == 0 && len(rep.TopShrunk) == 0 {
-				ui.Text(c, i18n.T("t_sysops_disk_growth_no_changes")).FontSize(p.FS(12)).TextColor(p.TextMuted)
-				return
-			}
+		// ScrollView 外置，避免扫描更新或点击操作重置滚动位置
+		ui.ScrollView().Key("disk-dup-scroll").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+			ui.Column().Selectable().Style(style.Width(style.Fill), style.Gap(8), style.Padding(10, 12)).Children(func() {
+				ui.DynamicOn(readDupKey, func(dk dupHeaderKey) {
+					tree := m.diskWS.ActiveTree
+					if dk.scanning && len(st.DiskDupGroups) == 0 {
+						ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.Center), style.Padding(28), style.Gap(8)).Children(func() {
+							ui.Icon(uikit.IconRefresh).Style(uikit.SizeAttr(24, 24), style.TextColor(p.Accent))
+							ui.Text(i18n.T("t_sysops_disk_dup_scanning")).Style(style.FontSize(p.FS(13)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
+							ui.Text(i18n.T("t_sysops_disk_dup_desc")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextMuted))
+						})
+						return
+					}
 
-			if len(rep.TopGrown) > 0 {
-				ui.Text(c, i18n.Tf("t_sysops_disk_growth_section_grown", i18n.Args{"count": len(rep.TopGrown)})).
-					FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Warning)
-				for idx, g := range rep.TopGrown {
-					item := g
-					rk := fmt.Sprintf("dgrown-%d", idx)
-					ui.Row(c.Key(rk)).FillWidth().Padding(8, 11).Gap(8).Radius(8).AlignItems(ui.Center).
-						Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-							ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-								ui.Text(c, item.Path).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoFW(600)).TextColor(p.Text).Direction(ui.LeftToRight).SingleLine()
-								if item.IsNew {
-									uikit.RenderTinyTag(c, p, p.AccentSoft, p.Accent, i18n.T("t_sysops_disk_growth_badge_new"))
+					if len(st.DiskDupGroups) == 0 {
+						ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.Center), style.Padding(28), style.Gap(8)).Children(func() {
+							ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(24, 24), style.TextColor(p.Success))
+							ui.Text(i18n.T("t_sysops_disk_dup_empty")).Style(style.FontSize(p.FS(13)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
+						})
+						return
+					}
+
+					ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+						for gIdx, grp := range st.DiskDupGroups {
+							g := grp
+							gk := fmt.Sprintf("ddupg-%d", gIdx)
+							shortHash := g.Hash
+							if len(shortHash) > 12 {
+								shortHash = shortHash[:12]
+							}
+
+							ui.Column().Key(gk).Style(style.Width(style.Fill), style.Padding(9, 12), style.Gap(6), style.Radius(9), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+								ui.Row().Style(style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+									uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.Tf("t_sysops_disk_dup_group_badge", i18n.Args{
+										"count":  len(g.Files),
+										"size":   disklens.FormatBytes(g.SizeBytes),
+										"wasted": disklens.FormatBytes(g.WastedBytes),
+									}))
+									ui.Text("SHA-256: "+shortHash).Style(style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted)).Direction(ui.LeftToRight)
+								})
+
+								for fIdx, f := range g.Files {
+									fileItem := f
+									fk := fmt.Sprintf("%s-f-%d", gk, fIdx)
+
+									ui.Row().Key(fk).Style(style.Width(style.Fill), style.Padding(5, 8), style.Gap(8), style.Radius(7), style.Align(style.Center), style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Divider)).Children(func() {
+										ui.Icon(uikit.IconFile).Style(uikit.SizeAttr(13, 13), style.TextColor(p.TextSecondary), style.NoShrink(true))
+										ui.Text(fileItem.Path).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
+										if tree != nil && fileItem.NodeIdx > 0 && int(fileItem.NodeIdx) < len(tree.Nodes) {
+											uikit.RenderPillButton(p, fk+"-loc", uikit.IconSearch, i18n.T("t_disk_action_locate_tree"), false, func() {
+												m.LocateNodeInTree(fileItem.NodeIdx)
+												m.headerRev.Bump()
+												m.contentRev.Bump()
+											})
+											uikit.RenderPillButton(p, fk+"-lock", uikit.IconKey, i18n.T("t_sysops_disk_btn_check_lock"), false, func() {
+												lockPath := fileItem.Path
+												if tree.Target.Kind == disklens.TargetWSL && tree.Target.Distro != "" {
+													lockPath = disklens.WSLPathToUNC(tree.Target.Distro, lockPath)
+												}
+												m.openFileLock(host.FileLockSpec{Path: lockPath, Operation: "inspect"})
+											})
+											if tree.Target.Kind != disklens.TargetWSL {
+												uikit.RenderDangerAction(p, fk+"-del", uikit.IconTrash, i18n.T("t_disk_action_recycle"), func() {
+													m.OpenDeleteModal(fileItem.NodeIdx, false)
+													m.modalRev.Bump()
+												})
+											}
+										}
+									})
 								}
 							})
-							ui.Text(c, fmt.Sprintf("%s -> %s", disklens.FormatBytes(item.PrevBytes), disklens.FormatBytes(item.CurrBytes))).
-								FontSize(p.FS(10.5)).FontFeatures("tnum").TextColor(p.TextMuted).Direction(ui.LeftToRight)
-						})
-						ui.Text(c, "+"+disklens.FormatBytes(item.DeltaBytes)).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).FontFeatures("tnum").TextColor(p.Danger).Direction(ui.LeftToRight).Shrink(0)
-						if nodeIdx, ok := tree.FindNodeByPath(item.Path); ok && nodeIdx > 0 {
-							if uikit.RenderPillButton(c, p, rk+"-loc", uikit.IconSearch, i18n.T("t_disk_action_locate_tree"), false) {
-								m.LocateNodeInTree(nodeIdx)
-							}
 						}
 					})
-				}
-			}
+				})
+			})
+		})
+	})
+}
 
-			if len(rep.TopShrunk) > 0 {
-				ui.Text(c, i18n.Tf("t_sysops_disk_growth_section_shrunk", i18n.Args{"count": len(rep.TopShrunk)})).
-					FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Success)
-				for idx, s := range rep.TopShrunk {
-					item := s
-					absD := -item.DeltaBytes
-					rk := fmt.Sprintf("dshrunk-%d", idx)
-					ui.Row(c.Key(rk)).FillWidth().Padding(8, 11).Gap(8).Radius(8).AlignItems(ui.Center).
-						Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-							ui.Text(c, item.Path).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).Direction(ui.LeftToRight).SingleLine()
-							ui.Text(c, fmt.Sprintf("%s -> %s", disklens.FormatBytes(item.PrevBytes), disklens.FormatBytes(item.CurrBytes))).
-								FontSize(p.FS(10.5)).FontFeatures("tnum").TextColor(p.TextMuted).Direction(ui.LeftToRight)
+func (m *Module) renderDiskExtensionsTab(p uikit.Palette) {
+	if tree := m.diskWS.ActiveTree; tree != nil {
+		m.ensureDiskExtComputed(tree)
+	}
+	st := m.ensureAnalytics()
+
+	ui.Column().Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Height(30), style.Padding(0, 12), style.Gap(8), style.Align(style.Center), style.Background(p.Rail), style.BorderColor(p.Divider), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+			ui.Text(i18n.T("t_sysops_disk_ext_col_ext")).Style(style.Width(110), style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.NoShrink(true), style.SingleLine(true))
+			ui.Text(i18n.T("t_sysops_disk_ext_col_pct")).Style(style.Grow(1), style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.SingleLine(true))
+			ui.Text(i18n.T("t_sysops_disk_ext_col_files")).Style(style.Width(74), style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.NoShrink(true), style.SingleLine(true))
+			ui.Text(i18n.T("t_sysops_disk_ext_col_alloc")).Style(style.Width(92), style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.NoShrink(true), style.SingleLine(true))
+			ui.Text(i18n.T("t_sysops_disk_ext_col_logic")).Style(style.Width(92), style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.NoShrink(true), style.SingleLine(true))
+		})
+
+		type extBodyKey struct {
+			computing bool
+			count     int
+			treeID    string
+			treeRev   uint64
+			locale    string
+		}
+		// ScrollView 外置，避免异步计算完成或刷新时重置滚动位置
+		ui.ScrollView().Key("disk-ext-scroll").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+			ui.Column().Selectable().Style(style.Width(style.Fill)).Children(func() {
+				ui.DynamicOn(func() extBodyKey {
+					m.analyticsRev.Track()
+					m.contentRev.Track()
+					var id string
+					var rev uint64
+					if m.diskWS.ActiveTree != nil {
+						id = m.diskWS.ActiveTree.Target.ID
+						rev = m.diskWS.ActiveTree.Revision
+					}
+					return extBodyKey{
+						computing: st.DiskExtComputing,
+						count:     len(st.DiskExtItems),
+						treeID:    id,
+						treeRev:   rev,
+						locale:    m.effectiveLocale(),
+					}
+				}, func(ek extBodyKey) {
+					if m.diskWS.ActiveTree != nil {
+						m.ensureDiskExtComputed(m.diskWS.ActiveTree)
+					}
+					if ek.computing && len(st.DiskExtItems) == 0 {
+						ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.Center), style.Padding(24), style.Gap(6)).Children(func() {
+							ui.Text(i18n.T("t_sysops_disk_ext_computing")).Style(style.FontSize(p.FS(12.5)), style.TextColor(p.TextMuted))
 						})
-						ui.Text(c, "-"+disklens.FormatBytes(absD)).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).FontFeatures("tnum").TextColor(p.Success).Direction(ui.LeftToRight).Shrink(0)
+						return
+					}
+					if len(st.DiskExtItems) == 0 {
+						ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.Center), style.Padding(24), style.Gap(6)).Children(func() {
+							ui.Text(i18n.T("t_sysops_disk_ext_empty")).Style(style.FontSize(p.FS(12.5)), style.TextColor(p.TextMuted))
+						})
+						return
+					}
+					ui.Column().Style(style.Width(style.Fill)).Children(func() {
+						for idx, ext := range st.DiskExtItems {
+							e := ext
+							pct := float32(e.Percent * 100.0)
+							if pct < 1 && e.TotalAlloc > 0 {
+								pct = 1
+							}
+							if pct > 100 {
+								pct = 100
+							}
+							barCol := p.Accent
+							if e.Percent >= 0.25 {
+								barCol = p.Warning
+							}
+
+							ui.Row().Key(fmt.Sprintf("dext-%d-%s", idx, e.Ext)).Style(style.Width(style.Fill), style.Height(34), style.Padding(0, 12), style.Gap(8), style.Align(style.Center), style.BorderColor(p.Divider.Alpha(0.55)), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+								ui.Text(e.Ext).Style(style.Width(110), style.NoShrink(true), style.FontSize(p.FS(12)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoFW(700))), style.TextColor(p.Text), style.SingleLine(true)).Direction(ui.LeftToRight)
+								ui.Row().Style(style.Grow(1), style.MinWidth(120), style.Align(style.Center), style.Gap(8)).Children(func() {
+									ui.Box().Style(style.Grow(1), style.Height(6), style.Radius(99), style.Background(p.SurfaceSub), style.Overflow(style.Clip)).Children(func() {
+										ui.Box().Style(style.Width(style.Percent(pct)), style.Height(6), style.Radius(99), style.Background(barCol))
+									})
+									ui.Textf("%.1f%%", e.Percent*100).Style(style.Width(46), style.NoShrink(true), style.FontSize(p.FS(11)), style.FontFeatures("tnum"), style.TextColor(p.TextSecondary), style.SingleLine(true)).Direction(ui.LeftToRight)
+								})
+								ui.Text(disklens.FormatCount(e.FileCount)).Style(style.Width(74), style.NoShrink(true), style.FontSize(p.FS(11.5)), style.FontFeatures("tnum"), style.TextColor(p.TextSecondary), style.SingleLine(true)).Direction(ui.LeftToRight)
+								ui.Text(disklens.FormatBytes(e.TotalAlloc)).Style(style.Width(92), style.NoShrink(true), style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.FontFeatures("tnum"), style.TextColor(p.Text), style.SingleLine(true)).Direction(ui.LeftToRight)
+								ui.Text(disklens.FormatBytes(e.TotalLogic)).Style(style.Width(92), style.NoShrink(true), style.FontSize(p.FS(11.5)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted), style.SingleLine(true)).Direction(ui.LeftToRight)
+							})
+						}
 					})
+				})
+			})
+		})
+	})
+}
+
+func (m *Module) renderDiskGrowthDiffTab(p uikit.Palette) {
+	if tree := m.diskWS.ActiveTree; tree != nil {
+		m.ensureDiskGrowthTracked(tree)
+	}
+	st := m.ensureAnalytics()
+
+	type growthBodyKey struct {
+		trackedKey  string
+		loading     bool
+		hasPrevious bool
+		rootDelta   int64
+		grownCount  int
+		shrunkCount int
+		locale      string
+	}
+	// ScrollView 外置，避免加载或点击定位时重置滚动位置
+	ui.ScrollView().Key("disk-growth-scroll").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+		ui.Column().Selectable().Style(style.Width(style.Fill), style.Gap(10), style.Padding(10, 12)).Children(func() {
+			ui.DynamicOn(func() growthBodyKey {
+				m.analyticsRev.Track()
+				m.contentRev.Track()
+				rep := st.DiskGrowthReport
+				return growthBodyKey{
+					trackedKey:  st.DiskGrowthTrackedKey,
+					loading:     st.DiskGrowthLoading,
+					hasPrevious: rep.HasPrevious,
+					rootDelta:   rep.RootDeltaBytes,
+					grownCount:  len(rep.TopGrown),
+					shrunkCount: len(rep.TopShrunk),
+					locale:      m.effectiveLocale(),
 				}
-			}
+			}, func(_ growthBodyKey) {
+				tree := m.diskWS.ActiveTree
+				if tree != nil {
+					m.ensureDiskGrowthTracked(tree)
+				}
+				rep := st.DiskGrowthReport
+
+				ui.Column().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
+					if !rep.HasPrevious {
+						ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.Center), style.Padding(32), style.Gap(8)).Children(func() {
+							ui.Icon(uikit.IconDiff).Style(uikit.SizeAttr(26, 26), style.TextColor(p.Accent))
+							ui.Text(i18n.T("t_sysops_disk_growth_no_prev")).Style(style.FontSize(p.FS(13)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+							ui.Text(i18n.T("t_sysops_disk_growth_baseline_saved")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary))
+						})
+						return
+					}
+
+					deltaPrefix := "+"
+					deltaBg, deltaFg := p.WarningSoft, p.Warning
+					if rep.RootDeltaBytes < 0 {
+						deltaPrefix = "-"
+						deltaBg, deltaFg = p.SuccessSoft, p.Success
+					}
+					absRootDelta := rep.RootDeltaBytes
+					if absRootDelta < 0 {
+						absRootDelta = -absRootDelta
+					}
+
+					ui.Row().Style(style.Width(style.Fill), style.Padding(10, 13), style.Gap(10), style.Radius(9), style.Align(style.Center), style.Wrap(true), style.Background(deltaBg), style.BorderWidth(1), style.BorderColor(deltaFg.Alpha(0.32))).Children(func() {
+						ui.Icon(uikit.IconDiff).Style(uikit.SizeAttr(16, 16), style.TextColor(deltaFg), style.NoShrink(true))
+						ui.Text(i18n.Tf("t_sysops_disk_growth_root_delta", i18n.Args{
+							"prev":  disklens.FormatBytes(rep.RootPrevBytes),
+							"curr":  disklens.FormatBytes(rep.RootCurrBytes),
+							"delta": deltaPrefix + disklens.FormatBytes(absRootDelta),
+						})).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(700))), style.FontFeatures("tnum"), style.TextColor(p.Text), style.Grow(1))
+					})
+
+					if len(rep.TopGrown) == 0 && len(rep.TopShrunk) == 0 {
+						ui.Text(i18n.T("t_sysops_disk_growth_no_changes")).Style(style.FontSize(p.FS(12)), style.TextColor(p.TextMuted))
+						return
+					}
+
+					if len(rep.TopGrown) > 0 {
+						ui.Text(i18n.Tf("t_sysops_disk_growth_section_grown", i18n.Args{"count": len(rep.TopGrown)})).
+							Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Warning))
+						for idx, g := range rep.TopGrown {
+							item := g
+							rk := fmt.Sprintf("dgrown-%d", idx)
+
+							ui.Row().Key(rk).Style(style.Width(style.Fill), style.Padding(8, 11), style.Gap(8), style.Radius(8), style.Align(style.Center), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+								ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+									ui.Row().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+										ui.Text(item.Path).Style(style.FontSize(p.FS(11.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoFW(600))), style.TextColor(p.Text), style.SingleLine(true)).Direction(ui.LeftToRight)
+										if item.IsNew {
+											uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.T("t_sysops_disk_growth_badge_new"))
+										}
+									})
+									ui.Textf("%s -> %s", disklens.FormatBytes(item.PrevBytes), disklens.FormatBytes(item.CurrBytes)).
+										Style(style.FontSize(p.FS(10.5)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted)).Direction(ui.LeftToRight)
+								})
+								ui.Text("+"+disklens.FormatBytes(item.DeltaBytes)).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(700))), style.FontFeatures("tnum"), style.TextColor(p.Danger), style.NoShrink(true)).Direction(ui.LeftToRight)
+								if tree != nil {
+									if nodeIdx, ok := tree.FindNodeByPath(item.Path); ok && nodeIdx > 0 {
+										uikit.RenderPillButton(p, rk+"-loc", uikit.IconSearch, i18n.T("t_disk_action_locate_tree"), false, func() {
+											m.LocateNodeInTree(nodeIdx)
+											m.headerRev.Bump()
+											m.contentRev.Bump()
+										})
+									}
+								}
+							})
+						}
+					}
+
+					if len(rep.TopShrunk) > 0 {
+						ui.Text(i18n.Tf("t_sysops_disk_growth_section_shrunk", i18n.Args{"count": len(rep.TopShrunk)})).
+							Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Success))
+						for idx, s := range rep.TopShrunk {
+							item := s
+							absD := -item.DeltaBytes
+							rk := fmt.Sprintf("dshrunk-%d", idx)
+
+							ui.Row().Key(rk).Style(style.Width(style.Fill), style.Padding(8, 11), style.Gap(8), style.Radius(8), style.Align(style.Center), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+								ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+									ui.Text(item.Path).Style(style.FontSize(p.FS(11.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.Text), style.SingleLine(true)).Direction(ui.LeftToRight)
+									ui.Textf("%s -> %s", disklens.FormatBytes(item.PrevBytes), disklens.FormatBytes(item.CurrBytes)).
+										Style(style.FontSize(p.FS(10.5)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted)).Direction(ui.LeftToRight)
+								})
+								ui.Text("-"+disklens.FormatBytes(absD)).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(700))), style.FontFeatures("tnum"), style.TextColor(p.Success), style.NoShrink(true)).Direction(ui.LeftToRight)
+							})
+						}
+					}
+				})
+			})
 		})
 	})
 }

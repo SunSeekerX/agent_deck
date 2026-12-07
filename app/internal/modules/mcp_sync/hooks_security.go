@@ -23,6 +23,12 @@ var CodexApprovalPolicies = []string{"", "untrusted", "on-failure", "on-request"
 // CodexSandboxModes 列出 Codex CLI 官方支持的沙箱权限模式选项（空字符串表示继承默认值）
 var CodexSandboxModes = []string{"", "read-only", "workspace-write", "danger-full-access"}
 
+// CodexWindowsSandboxModes 列出 Codex CLI 在 Windows 上供界面切换的 [windows].sandbox 模式选项（空字符串表示继承默认值）
+var CodexWindowsSandboxModes = []string{"", "unelevated", "elevated"}
+
+// codexAllowedWindowsSandboxModes 覆盖官方 codex-rs 支持的全部 [windows].sandbox 枚举值（含企业托管 mxc）
+var codexAllowedWindowsSandboxModes = []string{"", "unelevated", "elevated", "mxc"}
+
 // ClaudePermissions 对应 Claude Code settings.json 中的 permissions 权限控制列表
 type ClaudePermissions struct {
 	Allow []string `json:"allow,omitempty"`
@@ -58,12 +64,13 @@ type ClaudeSecurityConfig struct {
 	loadedHooks map[string][]ClaudeHookMatcher
 }
 
-// CodexSecurityConfig 汇总 Codex CLI config.toml 中的审批策略与沙箱模式视图
+// CodexSecurityConfig 汇总 Codex CLI config.toml 中的审批策略、沙箱模式与 Windows 沙箱实现视图
 type CodexSecurityConfig struct {
 	Path           string `json:"path"`
 	Exists         bool   `json:"exists"`
 	ApprovalPolicy string `json:"approvalPolicy"`
 	SandboxMode    string `json:"sandboxMode"`
+	WindowsSandbox string `json:"windowsSandbox,omitempty"`
 }
 
 // SecurityPreset 描述一条开箱即用的 Agent 安全与联动预设
@@ -341,11 +348,14 @@ func LoadCodexSecurityConfig(path string) (CodexSecurityConfig, error) {
 	}
 	cfg.ApprovalPolicy = strings.TrimSpace(asString(parsed["approval_policy"]))
 	cfg.SandboxMode = strings.TrimSpace(asString(parsed["sandbox_mode"]))
+	if winTbl, ok := parsed["windows"].(map[string]any); ok {
+		cfg.WindowsSandbox = strings.TrimSpace(asString(winTbl["sandbox"]))
+	}
 	return cfg, nil
 }
 
 // SaveCodexSecurityConfig 使用 formats.PatchTOMLKey / DeleteTOMLKey 定点更新 Codex config.toml 的
-// approval_policy 与 sandbox_mode，完整保留注释、空行与全部其他节表，并执行「校验 -> 快照 -> 原子写」。
+// approval_policy、sandbox_mode 与 [windows].sandbox，完整保留注释、空行与全部其他节表，并执行「校验 -> 快照 -> 原子写」。
 func SaveCodexSecurityConfig(path string, cfg CodexSecurityConfig, snapDir string, maxSnaps int) (SyncReport, error) {
 	cleanPath := strings.TrimSpace(path)
 	report := SyncReport{
@@ -360,6 +370,7 @@ func SaveCodexSecurityConfig(path string, cfg CodexSecurityConfig, snapDir strin
 	}
 	approval := strings.TrimSpace(cfg.ApprovalPolicy)
 	sandbox := strings.TrimSpace(cfg.SandboxMode)
+	winSandbox := strings.TrimSpace(cfg.WindowsSandbox)
 	if !isAllowedStringOption(approval, CodexApprovalPolicies) {
 		err := i18n.NewError("t_err_sync_p2_codex_invalid_policy", "Unsupported Codex approval_policy value: {value}", i18n.Args{"value": approval}, nil)
 		report.Error = i18n.FormatError(err)
@@ -367,6 +378,11 @@ func SaveCodexSecurityConfig(path string, cfg CodexSecurityConfig, snapDir strin
 	}
 	if !isAllowedStringOption(sandbox, CodexSandboxModes) {
 		err := i18n.NewError("t_err_sync_p2_codex_invalid_sandbox", "Unsupported Codex sandbox_mode value: {value}", i18n.Args{"value": sandbox}, nil)
+		report.Error = i18n.FormatError(err)
+		return report, err
+	}
+	if !isAllowedStringOption(winSandbox, codexAllowedWindowsSandboxModes) {
+		err := i18n.NewError("t_err_sync_p2_codex_invalid_win_sandbox", "Unsupported Codex [windows].sandbox value: {value}", i18n.Args{"value": winSandbox}, nil)
 		report.Error = i18n.FormatError(err)
 		return report, err
 	}
@@ -405,6 +421,16 @@ func SaveCodexSecurityConfig(path string, cfg CodexSecurityConfig, snapDir strin
 		cur, err = formats.PatchTOMLKey(cur, "", "sandbox_mode", sandbox)
 	} else if existed {
 		cur, err = formats.DeleteTOMLKey(cur, "", "sandbox_mode")
+	}
+	if err != nil {
+		report.Error = i18n.FormatError(err)
+		return report, err
+	}
+
+	if winSandbox != "" {
+		cur, err = formats.PatchTOMLKey(cur, "windows", "sandbox", winSandbox)
+	} else if existed {
+		cur, err = formats.DeleteTOMLKey(cur, "windows", "sandbox")
 	}
 	if err != nil {
 		report.Error = i18n.FormatError(err)
@@ -455,6 +481,28 @@ func BuiltinSecurityPresets() []SecurityPreset {
 				"Bash(DROP DATABASE*)",
 				"Bash(mkfs*)",
 				"Bash(dd if=*)",
+			},
+		},
+		{
+			ID:           "credential_exfil_guard",
+			Target:       "claude",
+			Category:     "permissions",
+			TitleKey:     "t_sec_preset_cred_exfil_title",
+			DefaultTitle: "Credential & Sensitive Path Exfiltration Guard",
+			DescKey:      "t_sec_preset_cred_exfil_desc",
+			DefaultDesc:  "Block reading .env, SSH/AWS/Kube keys and piping remote scripts to shell or PowerShell",
+			ClaudeDeny: []string{
+				"Read(.env)",
+				"Read(.env.*)",
+				"Read(~/.ssh/*)",
+				"Read(~/.aws/*)",
+				"Read(~/.kube/*)",
+				"Bash(curl *|*)",
+				"Bash(wget *|*)",
+				"Bash(irm *|*)",
+				"Bash(iwr *|*)",
+				"Bash(powershell *-enc*)",
+				"Bash(pwsh *-enc*)",
 			},
 		},
 		{

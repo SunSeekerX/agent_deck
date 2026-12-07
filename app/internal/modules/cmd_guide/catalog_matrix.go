@@ -3,6 +3,8 @@ package cmdguide
 import (
 	"sort"
 	"strings"
+
+	"agent_deck/internal/kit/fuzzy"
 )
 
 var builtinMatrix []MatrixRow
@@ -27,10 +29,29 @@ func Matrix() []MatrixRow {
 	return out
 }
 
-// FilterMatrix 按高频精选、分类与搜索关键词过滤跨 Agent 对照行
+// FilterMatrix 按高频精选、分类与模糊搜索关键词过滤跨 Agent 对照行；
+// 查询为空时保持原高频排序，有查询词时按 fuzzy.Match 得分降序稳定排列。
 func FilterMatrix(rows []MatrixRow, hotOnly bool, cat CommandCategory, query string, resolveText func(string) string) []MatrixRow {
-	q := strings.ToLower(strings.TrimSpace(query))
-	out := make([]MatrixRow, 0, len(rows))
+	q := strings.TrimSpace(query)
+	if q == "" {
+		out := make([]MatrixRow, 0, len(rows))
+		for _, r := range rows {
+			if hotOnly && !r.Hot {
+				continue
+			}
+			if cat != "" && r.Category != cat {
+				continue
+			}
+			out = append(out, r)
+		}
+		return out
+	}
+
+	type scoredRow struct {
+		row   MatrixRow
+		score int
+	}
+	scored := make([]scoredRow, 0, len(rows))
 	for _, r := range rows {
 		if hotOnly && !r.Hot {
 			continue
@@ -38,32 +59,84 @@ func FilterMatrix(rows []MatrixRow, hotOnly bool, cat CommandCategory, query str
 		if cat != "" && r.Category != cat {
 			continue
 		}
-		if q != "" && !matrixRowMatches(r, q, resolveText) {
+		score, ok := matrixRowFuzzyScore(r, q, resolveText)
+		if !ok {
 			continue
 		}
-		out = append(out, r)
+		scored = append(scored, scoredRow{row: r, score: score})
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		return scored[i].score > scored[j].score
+	})
+	out := make([]MatrixRow, len(scored))
+	for i, s := range scored {
+		out[i] = s.row
 	}
 	return out
 }
 
-func matrixRowMatches(r MatrixRow, q string, resolveText func(string) string) bool {
+func matrixRowFuzzyScore(r MatrixRow, q string, resolveText func(string) string) (int, bool) {
+	matched := false
+	best := 0
+	consider := func(text string, bonus int) {
+		if strings.TrimSpace(text) == "" {
+			return
+		}
+		if res, ok := fuzzy.Match(q, text); ok {
+			sc := res.Score + bonus
+			if !matched || sc > best {
+				best = sc
+				matched = true
+			}
+		}
+	}
+
+	var sb strings.Builder
+	if resolveText != nil {
+		intent := resolveText(r.IntentKey)
+		desc := resolveText(r.DescKey)
+		consider(intent, 15)
+		consider(desc, 0)
+		sb.WriteString(intent)
+		sb.WriteByte(' ')
+		sb.WriteString(desc)
+	}
 	for _, kw := range r.Keywords {
-		if strings.Contains(strings.ToLower(kw), q) {
-			return true
+		consider(kw, 10)
+		sb.WriteByte(' ')
+		sb.WriteString(kw)
+	}
+	seen := make(map[string]bool, len(CoreAgentIDs))
+	for _, agID := range CoreAgentIDs {
+		seen[agID] = true
+		cell, ok := r.Cells[agID]
+		if !ok {
+			continue
+		}
+		consider(cell.Command, 20)
+		consider(agID, 0)
+		if cell.Command != "" {
+			sb.WriteByte(' ')
+			sb.WriteString(agID)
+			sb.WriteByte(' ')
+			sb.WriteString(cell.Command)
 		}
 	}
 	for agID, cell := range r.Cells {
-		if strings.Contains(strings.ToLower(cell.Command), q) || strings.Contains(agID, q) {
-			return true
+		if seen[agID] {
+			continue
+		}
+		consider(cell.Command, 20)
+		consider(agID, 0)
+		if cell.Command != "" {
+			sb.WriteByte(' ')
+			sb.WriteString(agID)
+			sb.WriteByte(' ')
+			sb.WriteString(cell.Command)
 		}
 	}
-	if resolveText != nil {
-		if strings.Contains(strings.ToLower(resolveText(r.IntentKey)), q) ||
-			strings.Contains(strings.ToLower(resolveText(r.DescKey)), q) {
-			return true
-		}
-	}
-	return false
+	consider(sb.String(), -4)
+	return best, matched
 }
 
 func buildBuiltinMatrix() []MatrixRow {

@@ -2,51 +2,107 @@ package ui
 
 import (
 	"agent_deck/internal/core/uikit"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"agent_deck/internal/drivers/ssh"
+	"agent_deck/internal/kit/applog"
 	"agent_deck/internal/kit/i18n"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/google/uuid"
 )
 
+var sshImportProtocolOrder = []sshcore.HostProtocol{
+	sshcore.ProtocolSSH,
+	sshcore.ProtocolRDP,
+	sshcore.ProtocolTelnet,
+	sshcore.ProtocolSerial,
+	sshcore.ProtocolDocker,
+	sshcore.ProtocolK8s,
+}
+
 // --- 万能智能导入与多格式导出状态控制 ---
+
+func (a *Module) nextSSHImportParseSeq() uint64 {
+	if a.sshWS == nil {
+		return 0
+	}
+	a.sshWS.importParseSeq++
+	a.sshWS.importModal.ParseSeq = a.sshWS.importParseSeq
+	return a.sshWS.importParseSeq
+}
+
+func (a *Module) nextSSHImportCommitSeq() uint64 {
+	if a.sshWS == nil {
+		return 0
+	}
+	a.sshWS.importCommitSeq++
+	a.sshWS.importModal.CommitSeq = a.sshWS.importCommitSeq
+	return a.sshWS.importCommitSeq
+}
+
+func (a *Module) closeSSHImportModal() bool {
+	if a.sshWS == nil {
+		return true
+	}
+	m := &a.sshWS.importModal
+	if m.Committing || a.sshWS.importCommitActive.Load() {
+		return false
+	}
+	a.nextSSHImportParseSeq()
+	m.Parsing = false
+	m.Open = false
+	return true
+}
 
 func (a *Module) openSSHImportModal(kind string) {
 	if a.sshWS == nil {
 		return
 	}
-	srcTab := 0
+	// 若后台导入仍在落库，仅重新展示当前导入弹窗，严禁清空或重置状态
+	if a.sshWS.importModal.Committing || a.sshWS.importCommitActive.Load() {
+		a.sshWS.importModal.Open = true
+		return
+	}
 	defaultPath := ""
+	showPaste := true
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "ssh_config", "openssh":
-		srcTab = 1
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			defaultPath = filepath.Join(home, ".ssh", "config")
+			cand := filepath.Join(home, ".ssh", "config")
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				defaultPath = cand
+				showPaste = false
+			}
 		}
 	case "mobaxterm", "file":
-		srcTab = 1
+		showPaste = false
 	}
 
+	// 递增工作区级单调序号，确保上次关闭弹窗后滞留的后台解析结果绝不能覆盖新预览
+	a.sshWS.importParseSeq++
 	buf := editor.NewBuffer("")
 	a.sshWS.importModal = sshImportModalState{
 		Open:            true,
-		SourceTab:       srcTab,
 		FormatHint:      sshcore.ImportFormatAuto,
 		FilePath:        defaultPath,
 		PasteBuf:        buf,
 		PasteEditor:     &editor.State{Buffer: buf, SoftWrap: true},
+		ShowPasteEditor: showPaste,
 		DuplicatePolicy: sshcore.DuplicateSkip,
+		ParseSeq:        a.sshWS.importParseSeq,
+		CommitSeq:       a.sshWS.importCommitSeq,
 	}
-	if srcTab == 1 && defaultPath != "" {
-		if _, err := os.Stat(defaultPath); err == nil {
-			a.refreshSSHImportPreview()
-		}
+	if defaultPath != "" {
+		a.refreshSSHImportPreview()
 	}
 }
 
@@ -116,54 +172,312 @@ func (a *Module) openSSHExportModal(format sshcore.ExportFormat) {
 	a.refreshSSHExportPreview()
 }
 
+// detectLocalFilePathInput 识别用户在剪贴板或文本框中直接粘贴的单行本地配置文件路径，免去手动切换文件选择器。
+func detectLocalFilePathInput(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, "\r\n") {
+		return "", false
+	}
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if s == "" {
+		return "", false
+	}
+	if s == "~" || strings.HasPrefix(s, "~/") || strings.HasPrefix(s, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			s = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(s[1:], "/"), `\`))
+		}
+	}
+	info, err := os.Stat(s)
+	if err != nil || info.IsDir() {
+		return "", false
+	}
+	return s, true
+}
+
+func (a *Module) clearSSHImportModal() {
+	if a.sshWS == nil {
+		return
+	}
+	m := &a.sshWS.importModal
+	a.nextSSHImportParseSeq()
+	m.Parsing = false
+	m.FilePath = ""
+	if m.PasteBuf != nil {
+		m.PasteBuf.Set("")
+	}
+	m.Passphrase = ""
+	m.Preview = nil
+	m.EffectivePreview = nil
+	m.Result = nil
+	m.EnabledProtocols = nil
+	m.ProtoCounts = nil
+	m.FilterQuery = ""
+	m.PreviewRev++
+	m.cachedPrevPtr = nil
+	m.cachedPrevLen = 0
+	m.cachedMatchedIdx = nil
+	m.ErrMsg = ""
+	m.StatusMsg = ""
+	m.ShowPasteEditor = true
+}
+
+func (a *Module) loadSSHImportFile(fp string) {
+	if a.sshWS == nil {
+		return
+	}
+	fp = strings.TrimSpace(fp)
+	if fp == "" {
+		return
+	}
+	m := &a.sshWS.importModal
+	m.FilePath = fp
+	if m.PasteBuf != nil && m.PasteBuf.Len() > 0 {
+		m.PasteBuf.Set("")
+	}
+	m.ShowPasteEditor = false
+	m.Passphrase = ""
+	m.ErrMsg = ""
+	a.refreshSSHImportPreview()
+}
+
+func (a *Module) handleSSHImportDroppedFiles(paths []string) {
+	if a.sshWS == nil || a.sshWS.importModal.Committing {
+		return
+	}
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			a.loadSSHImportFile(p)
+			return
+		}
+	}
+}
+
+func (a *Module) rebuildEffectiveImportPreview() {
+	if a.sshWS == nil {
+		return
+	}
+	m := &a.sshWS.importModal
+	m.Result = nil
+	m.StatusMsg = ""
+	m.PreviewRev++
+	m.cachedPrevPtr = nil
+	m.cachedPrevLen = 0
+	m.cachedMatchedIdx = nil
+	if m.Preview == nil {
+		m.EffectivePreview = nil
+		return
+	}
+	if len(m.ProtoCounts) <= 1 || m.EnabledProtocols == nil {
+		pCopy := *m.Preview
+		m.EffectivePreview = &pCopy
+		return
+	}
+	filtered := sshcore.FilterImportPreviewByProtocols(*m.Preview, m.EnabledProtocols)
+	m.EffectivePreview = &filtered
+}
+
+func filteredImportPreviewIndices(m *sshImportModalState, prev *sshcore.ImportPreview) []int {
+	if m == nil || prev == nil || len(prev.Items) == 0 {
+		return nil
+	}
+	if m.cachedPrevPtr == prev && m.cachedPrevLen == len(prev.Items) &&
+		m.cachedFilterRev == m.PreviewRev && m.cachedFilterQuery == m.FilterQuery {
+		return m.cachedMatchedIdx
+	}
+	q := strings.ToLower(strings.TrimSpace(m.FilterQuery))
+	matched := make([]int, 0, len(prev.Items))
+	if q == "" {
+		for idx := range prev.Items {
+			matched = append(matched, idx)
+		}
+	} else {
+		for idx := range prev.Items {
+			it := &prev.Items[idx]
+			if !strings.Contains(strings.ToLower(it.Profile.Name), q) &&
+				!strings.Contains(strings.ToLower(it.Profile.EndpointLabel()), q) &&
+				!strings.Contains(strings.ToLower(it.FolderPath), q) &&
+				!strings.Contains(strings.ToLower(string(it.Profile.EffectiveProtocol())), q) {
+				continue
+			}
+			matched = append(matched, idx)
+		}
+	}
+	m.cachedPrevPtr = prev
+	m.cachedPrevLen = len(prev.Items)
+	m.cachedFilterRev = m.PreviewRev
+	m.cachedFilterQuery = m.FilterQuery
+	m.cachedMatchedIdx = matched
+	return matched
+}
+
+func (a *Module) activeImportPreview() *sshcore.ImportPreview {
+	if a.sshWS == nil {
+		return nil
+	}
+	m := &a.sshWS.importModal
+	if m.EffectivePreview != nil {
+		return m.EffectivePreview
+	}
+	return m.Preview
+}
+
+func (a *Module) applySSHImportParsedResult(seq uint64, sourceKind, sourceLabel string, prev sshcore.ImportPreview, err error, elapsed time.Duration) {
+	if a.sshWS == nil {
+		return
+	}
+	m := &a.sshWS.importModal
+	if !m.Open || seq != m.ParseSeq || seq != a.sshWS.importParseSeq {
+		return
+	}
+	m.Parsing = false
+	if err != nil {
+		applog.L("ssh.import").Warn("ssh import parse failed",
+			"source_kind", sourceKind,
+			"source", sourceLabel,
+			"format", string(prev.DetectedFormat),
+			"encoding", prev.DetectedEncoding,
+			"elapsed_ms", elapsed.Milliseconds(),
+			"error", err,
+		)
+		// 即使解密口令错，也保留 NeedsPassphrase / EncryptedMeta 方便继续重试口令
+		if prev.DetectedFormat == sshcore.ImportFormatAgentDeckEncrypted {
+			prev.NeedsPassphrase = true
+			pCopy := prev
+			m.Preview = &pCopy
+			m.EffectivePreview = &pCopy
+		}
+		m.ErrMsg = i18n.FormatError(err)
+		return
+	}
+
+	pCopy := prev
+	m.Preview = &pCopy
+	m.ProtoCounts = sshcore.ImportPreviewProtocolCounts(pCopy)
+	if len(m.ProtoCounts) > 0 {
+		m.EnabledProtocols = make(map[sshcore.HostProtocol]bool, len(m.ProtoCounts))
+		for proto := range m.ProtoCounts {
+			m.EnabledProtocols[proto] = true
+		}
+	} else {
+		m.EnabledProtocols = nil
+	}
+	m.FilterQuery = ""
+	a.rebuildEffectiveImportPreview()
+
+	applog.L("ssh.import").Info("ssh import preview parsed",
+		"source_kind", sourceKind,
+		"source", sourceLabel,
+		"format", string(pCopy.DetectedFormat),
+		"encoding", pCopy.DetectedEncoding,
+		"items", len(pCopy.Items),
+		"folders", len(pCopy.Folders),
+		"duplicates", pCopy.DuplicateCount,
+		"warnings", len(pCopy.Warnings),
+		"elapsed_ms", elapsed.Milliseconds(),
+	)
+
+	if !pCopy.NeedsPassphrase && !hasImportablePreviewData(&pCopy) {
+		m.ErrMsg = i18n.T("t_ssh_portability_err_no_hosts")
+	}
+}
+
 func (a *Module) refreshSSHImportPreview() {
 	ws := a.sshWS
 	if ws == nil {
 		return
 	}
 	m := &ws.importModal
+	// 无论后续是否因空输入提前返回，先递增单调序号并结束旧解析态，防止在途旧任务回写过时预览
+	seq := a.nextSSHImportParseSeq()
+	m.Parsing = false
 	m.ErrMsg = ""
+	m.StatusMsg = ""
+	m.Result = nil
 	m.Preview = nil
+	m.EffectivePreview = nil
+	m.ProtoCounts = nil
+	m.EnabledProtocols = nil
+	m.PreviewRev++
+	m.cachedPrevPtr = nil
+	m.cachedPrevLen = 0
+	m.cachedMatchedIdx = nil
 
-	var (
-		prev sshcore.ImportPreview
-		err  error
-	)
-	if m.SourceTab == 0 {
-		raw := ""
-		if m.PasteBuf != nil {
-			raw = m.PasteBuf.String()
-		}
-		if strings.TrimSpace(raw) == "" {
-			m.ErrMsg = i18n.T("t_ssh_portability_err_empty_input")
-			return
-		}
-		prev, err = sshcore.ParseUniversalImport(ws.hosts, raw, "paste", sshcore.ImportFormatAuto, m.Passphrase)
-	} else {
-		fp := strings.TrimSpace(m.FilePath)
-		if fp == "" {
-			m.ErrMsg = i18n.T("t_ssh_portability_err_empty_input")
-			return
-		}
-		prev, err = sshcore.ParseUniversalImportFile(ws.hosts, fp, sshcore.ImportFormatAuto, m.Passphrase)
+	fp := strings.TrimSpace(m.FilePath)
+	raw := ""
+	if m.PasteBuf != nil {
+		raw = m.PasteBuf.String()
 	}
 
-	if err != nil {
-		// 即使解密口令错，也保留 NeedsPassphrase / EncryptedMeta 方便继续重试口令
-		if prev.DetectedFormat == sshcore.ImportFormatAgentDeckEncrypted {
-			prev.NeedsPassphrase = true
-			pCopy := prev
-			m.Preview = &pCopy
+	sourceKind := "paste"
+	sourceLabel := "paste"
+	usePaste := m.ShowPasteEditor && strings.TrimSpace(raw) != ""
+	if fp != "" && !usePaste {
+		sourceKind = "file"
+		sourceLabel = filepath.Base(fp)
+	} else {
+		if strings.TrimSpace(raw) == "" {
+			if fp != "" {
+				sourceKind = "file"
+				sourceLabel = filepath.Base(fp)
+			} else {
+				m.ErrMsg = i18n.T("t_ssh_portability_err_empty_input")
+				return
+			}
+		} else {
+			// 若用户把本地文件路径直接贴进文本框，自动识别并转为本地文件读取
+			if detectedPath, ok := detectLocalFilePathInput(raw); ok {
+				fp = detectedPath
+				m.FilePath = detectedPath
+				if m.PasteBuf != nil {
+					m.PasteBuf.Set("")
+				}
+				m.ShowPasteEditor = false
+				sourceKind = "file"
+				sourceLabel = filepath.Base(fp)
+			} else {
+				m.FilePath = ""
+			}
 		}
-		m.ErrMsg = err.Error()
+	}
+
+	existingSnap := append([]sshcore.HostProfile(nil), ws.hosts...)
+	passphrase := m.Passphrase
+
+	runParse := func() (sshcore.ImportPreview, error, time.Duration) {
+		t0 := time.Now()
+		var (
+			prev sshcore.ImportPreview
+			err  error
+		)
+		if sourceKind == "file" {
+			prev, err = sshcore.ParseUniversalImportFile(existingSnap, fp, sshcore.ImportFormatAuto, passphrase)
+		} else {
+			prev, err = sshcore.ParseUniversalImport(existingSnap, raw, "paste", sshcore.ImportFormatAuto, passphrase)
+		}
+		return prev, err, time.Since(t0)
+	}
+
+	// 真实窗口下异步读盘与解析，避免大文件阻塞 UI 主线程；无头测试直接同步执行确保确定性
+	if a.win() != nil && (sourceKind == "file" || len(raw) > 4096) {
+		m.Parsing = true
+		go func() {
+			defer applog.Recover("ssh.import", "parse_preview", nil)
+			prev, err, elapsed := runParse()
+			a.updateUI(func() {
+				a.applySSHImportParsedResult(seq, sourceKind, sourceLabel, prev, err, elapsed)
+			})
+		}()
 		return
 	}
 
-	pCopy := prev
-	m.Preview = &pCopy
-	if !prev.NeedsPassphrase && !hasImportablePreviewData(&prev) {
-		m.ErrMsg = i18n.T("t_ssh_portability_err_no_hosts")
-	}
+	prev, err, elapsed := runParse()
+	a.applySSHImportParsedResult(seq, sourceKind, sourceLabel, prev, err, elapsed)
 }
 
 func (a *Module) commitImportModal() {
@@ -173,8 +487,18 @@ func (a *Module) commitImportModal() {
 	}
 	a.touchSSHVaultActivity()
 	m := &ws.importModal
+	if m.Committing || m.Parsing {
+		return
+	}
+	if m.Result != nil {
+		a.refreshSSHImportPreview()
+		return
+	}
 	if m.Preview == nil {
 		a.refreshSSHImportPreview()
+		if m.Parsing {
+			return
+		}
 	}
 	if m.Preview == nil {
 		return
@@ -185,11 +509,21 @@ func (a *Module) commitImportModal() {
 			return
 		}
 		a.refreshSSHImportPreview()
-		if m.Preview == nil || m.Preview.NeedsPassphrase || m.ErrMsg != "" {
+		if m.Parsing || m.Preview == nil || m.Preview.NeedsPassphrase || m.ErrMsg != "" {
 			return
 		}
 	}
-	if !hasImportablePreviewData(m.Preview) {
+
+	effPrev := a.activeImportPreview()
+	if effPrev == nil {
+		m.ErrMsg = i18n.T("t_ssh_portability_err_no_hosts")
+		return
+	}
+	if len(m.Preview.Items) > 0 && len(effPrev.Items) == 0 && len(m.ProtoCounts) > 1 {
+		m.ErrMsg = i18n.T("t_ssh_portability_err_no_proto_selected")
+		return
+	}
+	if !hasImportablePreviewData(effPrev) {
 		m.ErrMsg = i18n.T("t_ssh_portability_err_no_hosts")
 		return
 	}
@@ -200,7 +534,7 @@ func (a *Module) commitImportModal() {
 	}
 
 	if a.isDemo() {
-		res := a.applyDemoImportPreview(*m.Preview, policy)
+		res := a.applyDemoImportPreview(*effPrev, policy)
 		m.Open = false
 		a.pushToast(
 			i18n.T("t_ssh_portability_import_done_demo"),
@@ -215,23 +549,138 @@ func (a *Module) commitImportModal() {
 		return
 	}
 
-	res, err := sshcore.ApplyImportPreview(ws.store, *m.Preview, policy)
-	if err != nil {
-		m.ErrMsg = i18n.FormatError(err)
-		return
-	}
-	a.reloadSSHStoreLocked()
-	m.Open = false
-	a.pushToast(
-		i18n.T("t_ssh_portability_import_done_title"),
-		i18n.Tf("t_ssh_portability_import_done_desc", i18n.Args{
+	prevCopy := *effPrev
+	store := ws.store
+	m.ErrMsg = ""
+	seq := a.nextSSHImportCommitSeq()
+
+	finishCommit := func(res sshcore.ImportResult, err error, elapsed time.Duration) {
+		if a.sshWS == nil || a.sshWS.importModal.CommitSeq != seq || a.sshWS.importCommitSeq != seq {
+			return
+		}
+		im := &a.sshWS.importModal
+		im.Committing = false
+		im.Result = &res
+		im.StatusMsg = i18n.Tf("t_ssh_portability_import_done_desc", i18n.Args{
+			"added": res.HostsImported, "updated": res.HostsUpdated,
+			"skipped": res.HostsSkipped, "folders": res.FoldersCreated,
+		})
+		a.reloadSSHStoreLocked()
+		if err != nil {
+			applog.L("ssh.import").Error("ssh import commit failed",
+				"format", string(prevCopy.DetectedFormat),
+				"encoding", prevCopy.DetectedEncoding,
+				"policy", string(policy),
+				"items", len(prevCopy.Items),
+				"folders", len(prevCopy.Folders),
+				"elapsed_ms", elapsed.Milliseconds(),
+				"error", err,
+			)
+			im.ErrMsg = i18n.FormatError(err)
+			return
+		}
+		applog.L("ssh.import").Info("ssh import committed",
+			"format", res.DetectedFormat,
+			"encoding", prevCopy.DetectedEncoding,
+			"policy", string(policy),
+			"added", res.HostsImported,
+			"updated", res.HostsUpdated,
+			"skipped", res.HostsSkipped,
+			"folders", res.FoldersCreated,
+			"warnings", len(res.Warnings),
+			"elapsed_ms", elapsed.Milliseconds(),
+		)
+		if len(res.CommitWarnings) > 0 {
+			// 仅记录落库提交阶段生成的结构化失败原因（不含解析期可能夹带位置式明文密码的原始文本行）
+			sampleN := min(len(res.CommitErrors), 5)
+			applog.L("ssh.import").Warn("ssh import completed with commit failures",
+				"format", res.DetectedFormat,
+				"count", len(res.CommitWarnings),
+				"added", res.HostsImported,
+				"updated", res.HostsUpdated,
+				"skipped", res.HostsSkipped,
+				"errors", res.CommitErrors[:sampleN],
+			)
+		} else if len(res.Warnings) > 0 {
+			// 仅解析期警告：绝不输出可能包含简写行位置式密码的原始警告文本
+			applog.L("ssh.import").Warn("ssh import completed with warnings",
+				"format", res.DetectedFormat,
+				"count", len(res.Warnings),
+				"added", res.HostsImported,
+				"updated", res.HostsUpdated,
+				"skipped", res.HostsSkipped,
+			)
+		}
+		desc := i18n.Tf("t_ssh_portability_import_done_desc", i18n.Args{
 			"added":   res.HostsImported,
 			"updated": res.HostsUpdated,
 			"skipped": res.HostsSkipped,
 			"folders": res.FoldersCreated,
-		}),
-		"success",
-	)
+		})
+		if len(res.CommitWarnings) > 0 {
+			// 落库阶段存在真实保存失败：保留弹窗并把具体原因写入可划选可一键复制的错误横幅与告警区
+			errN := min(len(res.CommitWarnings), 6)
+			im.ErrMsg = strings.Join(res.CommitWarnings[:errN], "\n")
+			desc += i18n.Tf("t_ssh_portability_import_done_warn_suffix", i18n.Args{"warnings": len(res.CommitWarnings)})
+			a.pushToast(i18n.T("t_ssh_portability_import_result_title"), desc, "warning")
+			return
+		}
+		if len(res.Warnings) > 0 {
+			a.pushToast(i18n.T("t_ssh_portability_import_result_title"), desc, "warning")
+			return
+		}
+		a.nextSSHImportParseSeq()
+		im.Parsing = false
+		im.Open = false
+		a.pushToast(i18n.T("t_ssh_portability_import_done_title"), desc, "success")
+	}
+
+	if a.win() != nil {
+		m.Committing = true
+		commitCtx, cancelCommit := context.WithCancel(context.Background())
+		ws.importCommitMu.Lock()
+		ws.importCommitCancel = cancelCommit
+		ws.importCommitMu.Unlock()
+		ws.importCommitActive.Store(true)
+		ws.importCommitWG.Add(1)
+		go func() {
+			defer applog.Recover("ssh.import", "commit_import", nil)
+			var (
+				res     sshcore.ImportResult
+				err     error
+				elapsed time.Duration
+			)
+			func() {
+				defer func() {
+					cancelCommit()
+					ws.importCommitMu.Lock()
+					ws.importCommitCancel = nil
+					ws.importCommitMu.Unlock()
+					ws.importCommitActive.Store(false)
+					ws.importCommitWG.Done()
+				}()
+				t0 := time.Now()
+				res, err = sshcore.ApplyImportPreviewContext(commitCtx, store, prevCopy, policy)
+				elapsed = time.Since(t0)
+			}()
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				applog.L("ssh.import").Warn("ssh import stopped before completion",
+					"added", res.HostsImported, "updated", res.HostsUpdated,
+					"folders", res.FoldersCreated, "error", err)
+			}
+			if a.isStopped() {
+				return
+			}
+			a.updateUI(func() {
+				finishCommit(res, err, elapsed)
+			})
+		}()
+		return
+	}
+
+	t0 := time.Now()
+	res, err := sshcore.ApplyImportPreview(store, prevCopy, policy)
+	finishCommit(res, err, time.Since(t0))
 }
 
 func (a *Module) applyDemoImportPreview(prev sshcore.ImportPreview, policy sshcore.DuplicatePolicy) sshcore.ImportResult {
@@ -266,9 +715,10 @@ func (a *Module) applyDemoImportPreview(prev sshcore.ImportPreview, policy sshco
 				ID:       "demo-fld-" + uuid.NewString()[:6],
 				ParentID: parentID,
 				Name:     part,
+				Expanded: false,
 			}
 			ws.folders = append(ws.folders, nf)
-			ws.folderExpanded[nf.ID] = true
+			ws.folderExpanded[nf.ID] = false
 			parentID = nf.ID
 			res.FoldersCreated++
 		}
@@ -401,6 +851,10 @@ func (a *Module) applyDemoImportPreview(prev sshcore.ImportPreview, policy sshco
 			seenHL[key] = true
 		}
 	}
+	ws.treeRev++
+	ws.expandedRev++
+	ws.snippetsRev++
+	ws.hlRulesRev++
 	return res
 }
 
@@ -458,10 +912,19 @@ func (a *Module) refreshSSHExportPreview() {
 		return
 	}
 
-	res, err := sshcore.ExportDatasetContent(a.currentExportDataset(), sshcore.ExportOptions{
+	var (
+		res sshcore.ExportResult
+		err error
+	)
+	opts := sshcore.ExportOptions{
 		Format:         m.Format,
 		IncludeSecrets: m.IncludeSecrets,
-	})
+	}
+	if m.IncludeSecrets && !a.isDemo() && ws.store != nil {
+		res, err = sshcore.ExportFromStore(ws.store, opts)
+	} else {
+		res, err = sshcore.ExportDatasetContent(a.currentExportDataset(), opts)
+	}
 	if err != nil {
 		m.ErrMsg = err.Error()
 		return
@@ -568,7 +1031,7 @@ func (a *Module) saveSSHExportToFile() {
 	}()
 }
 
-// --- 万能导入预览弹窗 & 多格式导出弹窗 UI ---
+// --- 万能导入预览弹窗（零 Tab 单页流 + 整窗拖放 + 全文可复制） & 多格式导出弹窗 UI ---
 
 func importFormatLabel(f sshcore.ImportFormat) string {
 	switch f {
@@ -605,300 +1068,734 @@ func importFormatLabel(f sshcore.ImportFormat) string {
 	}
 }
 
-func (a *Module) renderSSHImportModal(c *ui.Context, p uikit.Palette) {
+func importProtocolShortLabel(proto sshcore.HostProtocol) string {
+	switch proto {
+	case sshcore.ProtocolRDP:
+		return "RDP"
+	case sshcore.ProtocolTelnet:
+		return "Telnet"
+	case sshcore.ProtocolSerial:
+		return "Serial"
+	case sshcore.ProtocolDocker:
+		return "Docker"
+	case sshcore.ProtocolK8s:
+		return "K8s"
+	default:
+		return "SSH"
+	}
+}
+
+func (a *Module) browseSSHImportFileAsync() {
+	if a.isDemo() || a.sshWS == nil || a.sshWS.importModal.Committing {
+		return
+	}
+	pickTitle := i18n.T("t_ssh_dialog_pick_import_file")
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent: a.win(),
+			Title:  pickTitle,
+		})
+		if err == nil && len(paths) > 0 {
+			a.updateUI(func() {
+				a.loadSSHImportFile(paths[0])
+			})
+		}
+	}()
+}
+
+type importPreviewRowItem struct {
+	idx            int
+	item           sshcore.ParsedHostItem
+	showProtoBadge bool
+}
+
+func (a *Module) renderSSHImportModal(p uikit.Palette) {
+	c := ui.Current()
 	m := &a.sshWS.importModal
-	panelW := a.sshModalWidth(c, 680, 720)
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("ssh-imp-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(32).Children(func() {
-			if !m.Open {
-				return
-			}
-			back := ui.Box(c.Key("sshi-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(backdropMotion)
-			if back.Clicked() {
-				m.Open = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				title := i18n.T("t_ssh_portability_import_title")
-				panel := ui.Column(c.Key("sshi-panel")).Width(panelW).MaxHeight(720).Radius(13).Background(p.Drawer).
-					Border(1, p.BorderStrong).Shadow(0, 14, 38, 0, p.ShadowDrawer).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(modalMotion)
+	panelW := a.sshModalWidth(710, 750)
+	winH := c.Size().Peek().Height
+	maxH := float32(740)
+	if winH > 0 && winH-40 < maxH {
+		maxH = max(float32(380), winH-40)
+	}
+	modalDragOver := ui.NewSignal(false)
+	filterRev := ui.NewSignal[uint64](0)
+
+	if !m.Open {
+		return
+	}
+	ui.Overlay(func() {
+		back := ui.Box().Key("sshi-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(32), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			a.closeSSHImportModal()
+		}))
+		ui.Column().Key("sshi-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
+			title := i18n.T("t_ssh_portability_import_title")
+
+			panel := ui.Column().Key("sshi-panel").Selectable().Style(style.Width(panelW), style.MaxHeight(maxH), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), style.Overflow(style.Clip)).
+				Modal().Role(ui.RoleDialog).Label(title)
+
+				panel.OnFileDragOver(func(over bool) {
+					modalDragOver.Set(over)
+				})
+				panel.OnFileDrop(func(files []string) {
+					modalDragOver.Set(false)
+					if len(files) > 0 {
+						a.handleSSHImportDroppedFiles(files)
+						a.bumpPort()
+						a.bumpModal()
+					}
+				})
+
 				panel.Children(func() {
 					// 顶栏
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconDownload).Size(15, 15).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if m.Preview != nil {
-							uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.Tf("t_ssh_portability_format_detected", i18n.Args{
-								"format": importFormatLabel(m.Preview.DetectedFormat),
-							}))
-						} else {
-							uikit.RenderBadge(c, p, p.SurfaceSub, p.TextSecondary, i18n.T("t_ssh_portability_format_auto"))
-						}
-						if uikit.RenderIconButton(c, p, "sshi-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false) {
-							m.Open = false
-						}
-					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-
-					// 主体内容（可滚动，确保小窗口绝不裁切）
-					ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-						ui.Column(c).Padding(12, 16).Gap(10).Children(func() {
-							// 输入方式切换（多行粘贴 vs 本地文件）
-							prevTab := m.SourceTab
-							ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-								ui.Segmented(c.Key("sshi-srctab"), &m.SourceTab,
-									i18n.T("t_ssh_portability_tab_paste"),
-									i18n.T("t_ssh_portability_tab_file"),
-								)
-								ui.Spacer(c)
-								if m.SourceTab == 0 {
-									if a.renderSSHTinyBtn(c, p, "sshi-clip", uikit.IconCopy, i18n.T("t_ssh_portability_btn_paste_clip"), false) && !a.isDemo() {
-										if txt := mygo.Clipboard.ReadText(); strings.TrimSpace(txt) != "" && m.PasteBuf != nil {
-											m.PasteBuf.Set(txt)
-											a.refreshSSHImportPreview()
-										}
-									}
-									if a.renderSSHTinyBtn(c, p, "sshi-sample", uikit.IconSparkle, i18n.T("t_ssh_portability_btn_fill_sample"), false) && m.PasteBuf != nil {
-										m.PasteBuf.Set(i18n.T("t_ssh_portability_sample_text"))
-										a.refreshSSHImportPreview()
-									}
-									if a.renderSSHTinyBtn(c, p, "sshi-clr", uikit.IconTrash, i18n.T("t_ssh_portability_btn_clear"), false) && m.PasteBuf != nil {
-										m.PasteBuf.Set("")
-										m.Preview = nil
-										m.ErrMsg = ""
-									}
-								} else {
-									if a.renderSSHTinyBtn(c, p, "sshi-load-sshcfg", uikit.IconKey, i18n.T("t_ssh_portability_quick_ssh_cfg"), false) {
-										if home, err := os.UserHomeDir(); err == nil && home != "" {
-											m.FilePath = filepath.Join(home, ".ssh", "config")
-											a.refreshSSHImportPreview()
-										}
-									}
-								}
-							})
-							if m.SourceTab != prevTab {
-								m.ErrMsg = ""
-								m.Preview = nil
+					ui.Row().Unselectable().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+						ui.Icon(uikit.IconDownload).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent), style.NoShrink(true))
+						ui.Text(title).Style(style.FontSize(p.FS(14)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+						ui.DynamicOn(func() [3]string {
+							a.portRev.Track()
+							a.modalRev.Track()
+							if m.Preview == nil {
+								return [3]string{}
 							}
-
-							if m.ErrMsg != "" {
-								ui.Row(c).Padding(7, 10).Gap(6).Radius(7).Background(p.DangerSoft).AlignItems(ui.Center).Children(func() {
-									ui.Icon(c, uikit.IconAlert).Size(13.5, 13.5).TextColor(p.Danger).Shrink(0)
-									ui.Text(c, m.ErrMsg).FontSize(p.FS(11.5)).TextColor(p.Danger).Grow(1)
-								})
-							}
-
-							// 输入区
-							if m.SourceTab == 0 {
-								uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_portability_paste_label"), i18n.T("t_ssh_portability_paste_hint"))
-								if m.PasteBuf == nil {
-									m.PasteBuf = editor.NewBuffer("")
-									m.PasteEditor = &editor.State{Buffer: m.PasteBuf, SoftWrap: true}
+							return [3]string{"1", string(m.Preview.DetectedFormat), strings.TrimSpace(m.Preview.DetectedEncoding)}
+						}, func(k [3]string) {
+							if k[0] == "1" && m.Preview != nil {
+								uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_ssh_portability_format_detected", i18n.Args{
+									"format": importFormatLabel(m.Preview.DetectedFormat),
+								}))
+								if enc := k[2]; enc != "" && enc != "UTF-8" {
+									uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_ssh_portability_encoding_converted", i18n.Args{
+										"encoding": enc,
+									}))
 								}
-								m.PasteEditor.Font = ui.Font{Family: p.Mono(), Size: p.FS(12), Weight: p.MonoWeight()}
-								ui.Box(c).FillWidth().Height(148).Radius(8).Background(p.Input).Border(1, p.Border).Clip().Children(func() {
-									editor.View(c, m.PasteEditor).Fill()
-								})
 							} else {
-								uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_modal_import_path_label"), "")
-								ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-									ui.Box(c).Grow(1).MinWidth(0).Children(func() {
-										a.renderSSHLTRInput(c, p, "sshi-path", &m.FilePath, `C:\Users\name\.ssh\config`, i18n.T("t_ssh_modal_import_path_a11y"), false)
-									})
-									if uikit.RenderPillButton(c, p, "sshi-pick", uikit.IconFolder, i18n.T("t_ssh_modal_import_pick_file"), false) && !a.isDemo() {
-										pickTitle := i18n.T("t_ssh_dialog_pick_import_file")
-										go func() {
-											paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-												Parent: a.win(),
-												Title:  pickTitle,
-											})
-											if err == nil && len(paths) > 0 {
-												a.updateUI(func() {
-													m.FilePath = paths[0]
-													a.refreshSSHImportPreview()
-												})
-											}
-										}()
-									}
-								})
-								ui.Text(c, i18n.T("t_ssh_portability_file_hint")).FontSize(p.FS(11)).TextColor(p.TextMuted)
+								uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.T("t_ssh_portability_format_auto"))
 							}
-
-							// 加密备份包口令解锁区
-							if m.Preview != nil && m.Preview.NeedsPassphrase {
-								ui.Column(c).Padding(10, 12).Gap(7).Radius(9).Background(p.AccentSoft).Border(1, p.AccentBorder).Children(func() {
-									ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-										ui.Icon(c, uikit.IconShield).Size(14, 14).TextColor(p.Accent).Shrink(0)
-										ui.Text(c, i18n.T("t_ssh_portability_enc_detected")).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Accent)
-									})
-									if meta := m.Preview.EncryptedMeta; meta != nil {
-										ui.Text(c, i18n.Tf("t_ssh_portability_enc_meta", i18n.Args{
-											"hosts":    meta.HostCount,
-											"folders":  meta.FolderCount,
-											"tunnels":  meta.TunnelCount,
-											"snippets": meta.SnippetCount,
-										})).FontSize(p.FS(11)).TextColor(p.TextSecondary)
-									}
-									uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_portability_enc_pass_label"), "")
-									ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-										ui.Box(c).Grow(1).MinWidth(0).Children(func() {
-											a.renderSSHLTRInput(c, p, "sshi-enc-pass", &m.Passphrase, i18n.T("t_ssh_portability_enc_pass_placeholder"), i18n.T("t_ssh_portability_enc_pass_label"), true)
-										})
-										if uikit.RenderPrimaryAction(c, p, "sshi-unlock", uikit.IconKey, i18n.T("t_ssh_portability_enc_unlock")) {
-											a.refreshSSHImportPreview()
-										}
-									})
-								})
-							}
-
-							// 重复主机合并策略三态选择（跳过 / 覆盖更新 / 保留副本）
-							ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-								ui.Text(c, i18n.T("t_ssh_portability_dup_policy_label")+":").FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.Text)
-								for _, opt := range []struct {
-									val   sshcore.DuplicatePolicy
-									label string
-								}{
-									{sshcore.DuplicateSkip, i18n.T("t_ssh_portability_dup_skip")},
-									{sshcore.DuplicateOverwrite, i18n.T("t_ssh_portability_dup_overwrite")},
-									{sshcore.DuplicateKeepBoth, i18n.T("t_ssh_portability_dup_keep_both")},
-								} {
-									if uikit.RenderToggleChip(c, p, "sshi-dup-"+string(opt.val), opt.label, m.DuplicatePolicy == opt.val) {
-										m.DuplicatePolicy = opt.val
-									}
-								}
-								ui.Spacer(c)
-								if uikit.RenderPillButton(c, p, "sshi-parse", uikit.IconSparkle, i18n.T("t_ssh_portability_btn_parse"), false) {
-									a.refreshSSHImportPreview()
-								}
-							})
-
-							// 解析预览表格
-							if m.Preview != nil && !m.Preview.NeedsPassphrase {
-								prev := m.Preview
-								ui.Column(c).Padding(9, 11).Gap(6).Radius(9).Background(p.Card).Border(1, p.Border).Children(func() {
-									ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-										ui.Text(c, i18n.Tf("t_ssh_portability_preview_header", i18n.Args{
-											"total":   len(prev.Items),
-											"folders": len(prev.Folders),
-											"dups":    prev.DuplicateCount,
-										})).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-										if len(prev.Tunnels) > 0 || len(prev.Snippets) > 0 {
-											uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.Tf("t_ssh_portability_preview_extra", i18n.Args{
-												"tunnels":  len(prev.Tunnels),
-												"snippets": len(prev.Snippets),
-											}))
-										}
-									})
-
-									if len(prev.Items) > 0 {
-										ui.Scroll(c).MaxHeight(180).Children(func() {
-											ui.Column(c).Gap(4).Children(func() {
-												limit := min(len(prev.Items), 80)
-												for idx := 0; idx < limit; idx++ {
-													it := prev.Items[idx]
-													ui.Row(c.Key(fmt.Sprintf("imp-prev-%d", idx))).FillWidth().Padding(5, 8).Gap(6).Radius(6).
-														Background(p.SurfaceSub).AlignItems(ui.Center).Children(func() {
-														if it.Duplicate {
-															uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.T("t_ssh_portability_badge_dup"))
-														} else {
-															uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_ssh_portability_badge_new"))
-														}
-														ui.Text(c, it.Profile.Name).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine().Shrink(0)
-														ui.Text(c, it.Profile.EndpointLabel()).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.TextSecondary).Grow(1).SingleLine()
-														if it.FolderPath != "" {
-															uikit.RenderBadge(c, p, p.Card, p.TextMuted, uikit.TruncateText(it.FolderPath, 18))
-														}
-														if it.Profile.Password != "" || it.Profile.KeyPath != "" {
-															uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.T("t_ssh_portability_badge_has_secret"))
-														}
-													})
-												}
-											})
-										})
-									}
-
-									if len(prev.Warnings) > 0 {
-										ui.Column(c).Padding(6, 8).Gap(2).Radius(6).Background(p.WarningSoft).Children(func() {
-											ui.Text(c, i18n.Tf("t_ssh_portability_warn_count", i18n.Args{"count": len(prev.Warnings)})).
-												FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.Warning)
-											warnLim := min(len(prev.Warnings), 4)
-											for wi := 0; wi < warnLim; wi++ {
-												ui.Text(c, prev.Warnings[wi]).FontSize(p.FS(10.5)).TextColor(p.TextSecondary).SingleLine()
-											}
-										})
-									}
-								})
-							} else if m.Preview == nil {
-								ui.Row(c).Padding(10, 12).Radius(8).Background(p.SurfaceSub).Children(func() {
-									ui.Text(c, i18n.T("t_ssh_portability_preview_empty")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
-								})
-							}
+						})
+						uikit.RenderIconButton(p, "sshi-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
+							a.closeSSHImportModal()
+							a.bumpModal()
 						})
 					})
 
-					// 底部操作栏
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "sshi-cancel", nil, i18n.T("t_ssh_action_cancel"), false) {
-							m.Open = false
-						}
-						submitLabel := i18n.T("t_ssh_modal_import_submit")
-						if m.Preview != nil && !m.Preview.NeedsPassphrase && len(m.Preview.Items) > 0 {
-							effCount := len(m.Preview.Items)
-							if m.DuplicatePolicy == sshcore.DuplicateSkip {
-								effCount = max(0, effCount-m.Preview.DuplicateCount)
+					ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
+
+					// 主体内容（可滚动、全文可选中复制，零 Tab 单页操作流；ScrollView 稳定挂载在外层）
+					ui.ScrollView().Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+						ui.Column().Disabled(func() bool {
+							a.portRev.Track()
+							a.modalRev.Track()
+							return m.Committing
+						}).Style(style.Padding(12, 16), style.Gap(10)).Children(func() {
+							// 上半区：来源区 + 错误横幅 + 解锁区 + 重复策略 + 协议筛选（按语义快照键细粒度更新）
+							ui.DynamicOn(func() uint64 {
+								a.portRev.Track()
+								a.modalRev.Track()
+								h := newSSHHash64()
+								h.writeString(strings.TrimSpace(m.FilePath))
+								h.writeBool(m.ShowPasteEditor)
+								if m.PasteBuf != nil {
+									h.writeBool(m.PasteBuf.Len() > 0)
+								}
+								h.writeString(m.StatusMsg)
+								h.writeString(m.ErrMsg)
+								h.writeBool(m.Parsing)
+								h.writeString(string(m.DuplicatePolicy))
+								h.writeBool(m.Result != nil)
+								if m.Preview != nil {
+									h.writeBool(true)
+									h.writeBool(m.Preview.NeedsPassphrase)
+									h.writeString(string(m.Preview.DetectedFormat))
+									if meta := m.Preview.EncryptedMeta; meta != nil {
+										h.writeInt(meta.HostCount)
+										h.writeInt(meta.FolderCount)
+										h.writeInt(meta.TunnelCount)
+										h.writeInt(meta.SnippetCount)
+									}
+								}
+								h.writeInt(len(m.ProtoCounts))
+								for _, proto := range sshImportProtocolOrder {
+									h.writeInt(m.ProtoCounts[proto])
+									h.writeBool(m.EnabledProtocols[proto])
+								}
+								return h.sum()
+							}, func(_ uint64) {
+								hasAnyInput := strings.TrimSpace(m.FilePath) != "" || m.Preview != nil || (m.PasteBuf != nil && m.PasteBuf.Len() > 0)
+
+								ui.Column().Key("sshi-src-card").Style(
+									style.Width(style.Fill), style.Padding(10, 12), style.Gap(8), style.Radius(9),
+									style.BorderWidth(1.5),
+									style.Background(func() style.Color {
+										if modalDragOver.Get() {
+											return p.AccentSoft
+										}
+										return p.SurfaceSub
+									}),
+									style.BorderColor(func() style.Color {
+										if modalDragOver.Get() {
+											return p.Accent
+										}
+										return p.Border
+									}),
+								).Children(func() {
+									ui.Row().Unselectable().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+										if strings.TrimSpace(m.FilePath) == "" && m.Preview == nil {
+											uikit.RenderPrimaryAction(p, "sshi-pick-top", uikit.IconFolder, i18n.T("t_ssh_modal_import_pick_file"), func() {
+												a.browseSSHImportFileAsync()
+											})
+										} else {
+											uikit.RenderPillButton(p, "sshi-pick-top", uikit.IconFolder, i18n.T("t_ssh_portability_btn_change_file"), false, func() {
+												a.browseSSHImportFileAsync()
+											})
+										}
+										uikit.RenderPillButton(p, "sshi-load-sshcfg", uikit.IconKey, i18n.T("t_ssh_portability_quick_ssh_cfg"), false, func() {
+											if home, err := os.UserHomeDir(); err == nil && home != "" {
+												a.loadSSHImportFile(filepath.Join(home, ".ssh", "config"))
+												a.bumpPort()
+											}
+										})
+										uikit.RenderPillButton(p, "sshi-clip", uikit.IconCopy, i18n.T("t_ssh_portability_btn_paste_clip"), false, func() {
+											if !a.isDemo() {
+												if txt := mygo.Clipboard.ReadText(); strings.TrimSpace(txt) != "" {
+													if detectedPath, ok := detectLocalFilePathInput(txt); ok {
+														a.loadSSHImportFile(detectedPath)
+													} else if m.PasteBuf != nil {
+														m.FilePath = ""
+														m.PasteBuf.Set(txt)
+														m.ShowPasteEditor = true
+														a.refreshSSHImportPreview()
+													}
+													a.bumpPort()
+												}
+											}
+										})
+										uikit.RenderToggleChip(p, "sshi-paste-tgl", i18n.T("t_ssh_portability_btn_paste_toggle"), m.ShowPasteEditor, func() {
+											m.ShowPasteEditor = !m.ShowPasteEditor
+											a.bumpPort()
+										})
+										ui.Spacer()
+										if hasAnyInput {
+											uikit.RenderPillButton(p, "sshi-clr", uikit.IconTrash, i18n.T("t_ssh_portability_btn_clear"), false, func() {
+												a.clearSSHImportModal()
+												a.bumpPort()
+											})
+										}
+									})
+
+									ui.Show(modalDragOver.Get, func() {
+										ui.Text(i18n.T("t_ssh_portability_drop_active")).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Accent))
+									}, func() {
+										ui.Text(i18n.T("t_ssh_portability_drop_hint")).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted))
+									})
+
+									if strings.TrimSpace(m.FilePath) != "" {
+										ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+											ui.Icon(uikit.IconFile).Style(uikit.SizeAttr(13, 13), style.TextColor(p.Accent), style.NoShrink(true))
+											ui.Box().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
+												a.renderSSHLTRInput(p, "sshi-path", &m.FilePath, `C:\Users\name\.ssh\config`, i18n.T("t_ssh_modal_import_path_a11y"), false)
+											})
+											uikit.RenderPillButton(p, "sshi-reparse-file", uikit.IconRefresh, i18n.T("t_ssh_portability_btn_reparse"), false, func() {
+												a.refreshSSHImportPreview()
+												a.bumpPort()
+											})
+										})
+									}
+
+									if m.ShowPasteEditor {
+										ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
+											ui.Row().Unselectable().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+												ui.Text(i18n.T("t_ssh_portability_paste_label")).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.Grow(1))
+												a.renderSSHTinyBtn(p, "sshi-sample", uikit.IconSparkle, i18n.T("t_ssh_portability_btn_fill_sample"), false, func() {
+													if m.PasteBuf != nil {
+														m.FilePath = ""
+														m.PasteBuf.Set(i18n.T("t_ssh_portability_sample_text"))
+														a.refreshSSHImportPreview()
+														a.bumpPort()
+													}
+												})
+												a.renderSSHTinyBtn(p, "sshi-parse-paste", uikit.IconRefresh, i18n.T("t_ssh_portability_btn_parse"), false, func() {
+													m.FilePath = ""
+													a.refreshSSHImportPreview()
+													a.bumpPort()
+												})
+											})
+											if m.PasteBuf == nil {
+												m.PasteBuf = editor.NewBuffer("")
+												m.PasteEditor = &editor.State{Buffer: m.PasteBuf, SoftWrap: true}
+											}
+											m.PasteEditor.Font = editor.Font{Family: p.Mono(), Size: p.FS(12), Weight: p.MonoWeight()}
+											ui.Box().Style(style.Width(style.Fill), style.Height(112), style.Radius(8), style.Background(p.Input), style.BorderWidth(1), style.BorderColor(p.Border), style.Overflow(style.Clip)).Children(func() {
+												editor.View(m.PasteEditor).Style(style.Width(style.Fill), style.Height(style.Fill))
+											})
+										})
+									}
+								})
+
+								if m.StatusMsg != "" {
+									ui.Text(m.StatusMsg).Selectable().Key("sshi-result-summary").Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary))
+								}
+								if m.ErrMsg != "" {
+									ui.Row().Style(style.Width(style.Fill), style.Padding(8, 10), style.Gap(8), style.Radius(7), style.Background(p.DangerSoft), style.BorderWidth(1), style.BorderColor(p.Danger.Alpha(0.35)), style.Align(style.Center)).Children(func() {
+										ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Danger), style.NoShrink(true))
+										ui.Text(m.ErrMsg).Selectable().Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Danger), style.Grow(1), style.MinWidth(0))
+										ui.Box().Unselectable().Style(style.NoShrink(true)).Children(func() {
+											uikit.RenderPillButton(p, "sshi-copy-err", uikit.IconCopy, i18n.T("t_ssh_portability_btn_copy_error"), false, func() {
+												copyError := m.ErrMsg
+												if m.Result != nil && len(m.Result.CommitWarnings) > 0 {
+													copyError = strings.Join(m.Result.CommitWarnings, "\n")
+												}
+												a.copyTextToClipboard(i18n.T("t_ssh_portability_error_copied_label"), copyError)
+											})
+										})
+									})
+								}
+
+								if m.Parsing {
+									ui.Row().Style(style.Width(style.Fill), style.Padding(7, 10), style.Gap(6), style.Radius(7), style.Background(p.AccentSoft), style.Align(style.Center)).Children(func() {
+										ui.Icon(uikit.IconRefresh).Style(uikit.SizeAttr(13, 13), style.TextColor(p.Accent), style.NoShrink(true))
+										ui.Text(i18n.T("t_ssh_portability_parsing_busy")).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Accent), style.Grow(1))
+									})
+								}
+
+								if m.Preview != nil && m.Preview.NeedsPassphrase {
+									ui.Column().Style(style.Padding(10, 12), style.Gap(7), style.Radius(9), style.Background(p.AccentSoft), style.BorderWidth(1), style.BorderColor(p.AccentBorder)).Children(func() {
+										ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+											ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Accent), style.NoShrink(true))
+											ui.Text(i18n.T("t_ssh_portability_enc_detected")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Accent))
+										})
+										if meta := m.Preview.EncryptedMeta; meta != nil {
+											ui.Text(i18n.Tf("t_ssh_portability_enc_meta", i18n.Args{
+												"hosts":    meta.HostCount,
+												"folders":  meta.FolderCount,
+												"tunnels":  meta.TunnelCount,
+												"snippets": meta.SnippetCount,
+											})).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary))
+										}
+										uikit.RenderFieldLabel(p, i18n.T("t_ssh_portability_enc_pass_label"), "")
+										ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+											ui.Box().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
+												a.renderSSHLTRInput(p, "sshi-enc-pass", &m.Passphrase, i18n.T("t_ssh_portability_enc_pass_placeholder"), i18n.T("t_ssh_portability_enc_pass_label"), true)
+											})
+											uikit.RenderPrimaryAction(p, "sshi-unlock", uikit.IconKey, i18n.T("t_ssh_portability_enc_unlock"), func() {
+												a.refreshSSHImportPreview()
+												a.bumpPort()
+											})
+										})
+									})
+								}
+
+								ui.Row().Unselectable().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
+									ui.Text(i18n.T("t_ssh_portability_dup_policy_label")+":").Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
+									for _, opt := range []struct {
+										val   sshcore.DuplicatePolicy
+										label string
+									}{
+										{sshcore.DuplicateSkip, i18n.T("t_ssh_portability_dup_skip")},
+										{sshcore.DuplicateOverwrite, i18n.T("t_ssh_portability_dup_overwrite")},
+										{sshcore.DuplicateKeepBoth, i18n.T("t_ssh_portability_dup_keep_both")},
+									} {
+										optCopy := opt
+										uikit.RenderToggleChip(p, "sshi-dup-"+string(optCopy.val), optCopy.label, m.DuplicatePolicy == optCopy.val, func() {
+											m.DuplicatePolicy = optCopy.val
+											a.bumpPort()
+										})
+									}
+								})
+
+								if m.Preview != nil && !m.Preview.NeedsPassphrase && m.Preview.DetectedFormat == sshcore.ImportFormatMobaXterm {
+									ui.Row().Style(style.Width(style.Fill), style.Padding(7, 10), style.Gap(7), style.Radius(7), style.Background(p.AccentSoft), style.BorderWidth(1), style.BorderColor(p.AccentBorder), style.Align(style.Center)).Children(func() {
+										ui.Icon(uikit.IconInfo).Style(uikit.SizeAttr(13, 13), style.TextColor(p.Accent), style.NoShrink(true))
+										ui.Text(i18n.T("t_ssh_portability_mobaxterm_no_passwords_hint")).Selectable().Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary), style.Grow(1), style.MinWidth(0))
+									})
+								}
+
+								if m.Preview != nil && !m.Preview.NeedsPassphrase && len(m.ProtoCounts) > 1 {
+									allSelected := true
+									for proto := range m.ProtoCounts {
+										if !m.EnabledProtocols[proto] {
+											allSelected = false
+											break
+										}
+									}
+									onlySSHSelected := m.ProtoCounts[sshcore.ProtocolSSH] > 0 && m.EnabledProtocols[sshcore.ProtocolSSH]
+									if onlySSHSelected {
+										for proto := range m.ProtoCounts {
+											if proto != sshcore.ProtocolSSH && m.EnabledProtocols[proto] {
+												onlySSHSelected = false
+												break
+											}
+										}
+									}
+
+									ui.Row().Unselectable().Style(style.Width(style.Fill), style.Padding(7, 10), style.Gap(6), style.Radius(8), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border), style.Align(style.Center), style.Wrap(true)).Children(func() {
+										ui.Text(i18n.T("t_ssh_portability_proto_filter_label")+":").Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
+										for _, proto := range sshImportProtocolOrder {
+											protoCopy := proto
+											cnt := m.ProtoCounts[protoCopy]
+											if cnt == 0 {
+												continue
+											}
+											lbl := fmt.Sprintf("%s (%d)", importProtocolShortLabel(protoCopy), cnt)
+											uikit.RenderToggleChip(p, "sshi-proto-"+string(protoCopy), lbl, m.EnabledProtocols[protoCopy], func() {
+												if m.EnabledProtocols == nil {
+													m.EnabledProtocols = make(map[sshcore.HostProtocol]bool)
+												}
+												m.EnabledProtocols[protoCopy] = !m.EnabledProtocols[protoCopy]
+												a.rebuildEffectiveImportPreview()
+												a.bumpPort()
+											})
+										}
+										ui.Spacer()
+										if m.ProtoCounts[sshcore.ProtocolSSH] > 0 && !onlySSHSelected {
+											a.renderSSHTinyBtn(p, "sshi-proto-only-ssh", nil, i18n.T("t_ssh_portability_proto_only_ssh"), false, func() {
+												m.EnabledProtocols = map[sshcore.HostProtocol]bool{sshcore.ProtocolSSH: true}
+												a.rebuildEffectiveImportPreview()
+												a.bumpPort()
+											})
+										}
+										if !allSelected {
+											a.renderSSHTinyBtn(p, "sshi-proto-all", nil, i18n.T("t_ssh_portability_proto_select_all"), false, func() {
+												m.EnabledProtocols = make(map[sshcore.HostProtocol]bool, len(m.ProtoCounts))
+												for proto := range m.ProtoCounts {
+													m.EnabledProtocols[proto] = true
+												}
+												a.rebuildEffectiveImportPreview()
+												a.bumpPort()
+											})
+										}
+									})
+								}
+							})
+
+							// 解析预览卡片（搜索框稳定驻留，虚拟化 ui.List 细粒度响应过滤）
+							ui.Show(func() bool {
+								a.portRev.Track()
+								a.modalRev.Track()
+								effPrev := a.activeImportPreview()
+								return effPrev != nil && !effPrev.NeedsPassphrase
+							}, func() {
+								ui.Column().Style(style.Padding(9, 11), style.Gap(6), style.Radius(9), style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+									ui.Row().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+										ui.Text(func() string {
+											a.portRev.Track()
+											a.modalRev.Track()
+											prev := a.activeImportPreview()
+											if prev == nil {
+												return ""
+											}
+											return i18n.Tf("t_ssh_portability_preview_header", i18n.Args{
+												"total":   len(prev.Items),
+												"folders": len(prev.Folders),
+												"dups":    prev.DuplicateCount,
+											})
+										}).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
+										ui.Show(func() bool {
+											a.portRev.Track()
+											a.modalRev.Track()
+											prev := a.activeImportPreview()
+											return prev != nil && (len(prev.Tunnels) > 0 || len(prev.Snippets) > 0)
+										}, func() {
+											renderSSHBadgeReactive(p, p.AccentSoft, p.Accent, func() string {
+												a.portRev.Track()
+												a.modalRev.Track()
+												prev := a.activeImportPreview()
+												if prev == nil {
+													return ""
+												}
+												return i18n.Tf("t_ssh_portability_preview_extra", i18n.Args{
+													"tunnels":  len(prev.Tunnels),
+													"snippets": len(prev.Snippets),
+												})
+											})
+										})
+									})
+
+									ui.Show(func() bool {
+										a.portRev.Track()
+										a.modalRev.Track()
+										prev := a.activeImportPreview()
+										return prev != nil && len(prev.Items) > 12
+									}, func() {
+										ui.Row().Style(style.Width(style.Fill), style.Height(27), style.Padding(0, 8), style.Gap(5), style.Radius(7), style.Background(p.Input), style.BorderWidth(1), style.BorderColor(p.Border), style.Align(style.Center)).Children(func() {
+											ui.Icon(uikit.IconSearch).Style(uikit.SizeAttr(12, 12), style.TextColor(p.TextMuted), style.NoShrink(true))
+											filterSig := uikit.BindString(&m.FilterQuery, func(_ string) {
+												filterRev.Set(filterRev.Peek() + 1)
+											})
+											ui.Watch(func() string {
+												a.portRev.Track()
+												a.modalRev.Track()
+												return m.FilterQuery
+											}, func(next, _ string) {
+												if filterSig.Peek() != next {
+													filterSig.Set(next)
+												}
+											})
+											ui.TextInputBase(filterSig).
+												Placeholder(i18n.T("t_ssh_portability_preview_filter_placeholder")).
+												Key("sshi-filter").
+												Style(style.Grow(1), style.MinWidth(0), style.FontSize(p.FS(11.5)), style.TextColor(p.Text)).
+												Label(i18n.T("t_ssh_portability_preview_filter_placeholder"))
+										})
+									})
+
+									const importPreviewRowH = float32(28)
+									const importPreviewRowGap = float32(4)
+									ui.Show(func() bool {
+										a.portRev.Track()
+										a.modalRev.Track()
+										filterRev.Get()
+										prev := a.activeImportPreview()
+										return prev != nil && len(filteredImportPreviewIndices(m, prev)) > 0
+									}, func() {
+										itemsFn := func() []importPreviewRowItem {
+											a.portRev.Track()
+											a.modalRev.Track()
+											filterRev.Get()
+											prev := a.activeImportPreview()
+											if prev == nil {
+												return nil
+											}
+											matchedIdx := filteredImportPreviewIndices(m, prev)
+											showProtoBadge := len(m.ProtoCounts) > 1
+											rows := make([]importPreviewRowItem, 0, len(matchedIdx))
+											for _, idx := range matchedIdx {
+												if idx >= 0 && idx < len(prev.Items) {
+													rows = append(rows, importPreviewRowItem{
+														idx:            idx,
+														item:           prev.Items[idx],
+														showProtoBadge: showProtoBadge,
+													})
+												}
+											}
+											return rows
+										}
+										ui.List(itemsFn, func(row importPreviewRowItem) int {
+											return row.idx
+										}, func(row importPreviewRowItem, _ ui.ListRow) {
+											it := row.item
+											proto := it.Profile.EffectiveProtocol()
+											ui.Row().Key(fmt.Sprintf("imp-prev-%d", row.idx)).Style(style.Width(style.Fill), style.Height(importPreviewRowH), style.Padding(0, 8), style.Gap(6), style.Radius(6), style.Background(p.SurfaceSub), style.Align(style.Center)).Children(func() {
+												if it.Duplicate {
+													uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_ssh_portability_badge_dup"))
+												} else {
+													uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_ssh_portability_badge_new"))
+												}
+												if row.showProtoBadge || proto != sshcore.ProtocolSSH {
+													protoBg := p.Card
+													protoFg := p.TextSecondary
+													if proto != sshcore.ProtocolSSH {
+														protoBg = p.AccentSoft
+														protoFg = p.Accent
+													}
+													uikit.RenderBadge(p, protoBg, protoFg, importProtocolShortLabel(proto))
+												}
+												ui.Text(it.Profile.Name).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.SingleLine(true), style.NoShrink(true))
+												ui.Text(it.Profile.EndpointLabel()).Style(style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextSecondary), style.Grow(1), style.MinWidth(0), style.SingleLine(true)).Direction(ui.LeftToRight)
+												if it.FolderPath != "" {
+													uikit.RenderBadge(p, p.Card, p.TextMuted, uikit.TruncateText(it.FolderPath, 20))
+												}
+												if it.Profile.Password != "" || it.Profile.KeyPath != "" {
+													uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.T("t_ssh_portability_badge_has_secret"))
+												}
+											})
+										}).RowHeight(importPreviewRowH + importPreviewRowGap).Key("sshi-prev-list").
+											Style(
+												style.Width(style.Fill),
+												style.Height(func() style.Length {
+													a.portRev.Track()
+													a.modalRev.Track()
+													filterRev.Get()
+													prev := a.activeImportPreview()
+													n := len(filteredImportPreviewIndices(m, prev))
+													return style.Px(min(float32(208), float32(n)*(importPreviewRowH+importPreviewRowGap)))
+												}),
+												style.Gap(importPreviewRowGap),
+											)
+									})
+
+									ui.DynamicOn(func() uint64 {
+										a.portRev.Track()
+										a.modalRev.Track()
+										prev := a.activeImportPreview()
+										if prev == nil {
+											return 0
+										}
+										warnings := prev.Warnings
+										if m.Result != nil {
+											warnings = m.Result.Warnings
+										}
+										h := newSSHHash64()
+										h.writeInt(len(warnings))
+										for _, w := range warnings[:min(len(warnings), 6)] {
+											h.writeString(w)
+										}
+										return h.sum()
+									}, func(_ uint64) {
+										prev := a.activeImportPreview()
+										if prev == nil {
+											return
+										}
+										warnings := prev.Warnings
+										if m.Result != nil {
+											warnings = m.Result.Warnings
+										}
+										if len(warnings) > 0 {
+											ui.Column().Style(style.Padding(7, 9), style.Gap(4), style.Radius(6), style.Background(p.WarningSoft)).Children(func() {
+												ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+													ui.Text(i18n.Tf("t_ssh_portability_warn_count", i18n.Args{"count": len(warnings)})).
+														Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Warning), style.Grow(1))
+													ui.Box().Unselectable().Style(style.NoShrink(true)).Children(func() {
+														a.renderSSHTinyBtn(p, "sshi-copy-warns", uikit.IconCopy, i18n.T("t_ssh_portability_btn_copy_warnings"), false, func() {
+															a.copyTextToClipboard(i18n.T("t_ssh_portability_warnings_copied_label"), strings.Join(warnings, "\n"))
+														})
+													})
+												})
+												warnLim := min(len(warnings), 6)
+												for wi := 0; wi < warnLim; wi++ {
+													ui.Text(warnings[wi]).Selectable().Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextSecondary))
+												}
+											})
+										}
+									})
+								})
+							}, func() {
+								ui.Show(func() bool {
+									a.portRev.Track()
+									a.modalRev.Track()
+									return m.Preview == nil && !m.Parsing
+								}, func() {
+									ui.Row().Style(style.Padding(10, 12), style.Radius(8), style.Background(p.SurfaceSub)).Children(func() {
+										ui.Text(i18n.T("t_ssh_portability_preview_empty")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextMuted))
+									})
+								})
+							})
+						})
+					})
+
+					// 底部操作栏（稳定挂载，仅响应式更新文案与禁用态）
+					ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
+					ui.Row().Unselectable().Style(style.Padding(10, 16), style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+						ui.Show(func() bool {
+							a.portRev.Track()
+							a.modalRev.Track()
+							return m.Committing
+						}, func() {
+							ui.Icon(uikit.IconRefresh).Style(uikit.SizeAttr(13, 13), style.TextColor(p.Accent), style.NoShrink(true))
+							ui.Text(i18n.T("t_ssh_portability_importing_busy")).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Accent))
+						})
+						ui.Spacer()
+						renderSSHPillButtonReactive(p, "sshi-cancel", nil, func() string {
+							a.portRev.Track()
+							a.modalRev.Track()
+							if m.Result != nil {
+								return i18n.T("t_ssh_action_close")
 							}
-							submitLabel = i18n.Tf("t_ssh_portability_confirm_import", i18n.Args{"count": effCount})
+							return i18n.T("t_ssh_action_cancel")
+						}, func() {
+							a.closeSSHImportModal()
+							a.bumpModal()
+						})
+
+						submitLabelFn := func() string {
+							a.portRev.Track()
+							a.modalRev.Track()
+							effPrev := a.activeImportPreview()
+							if m.Committing {
+								return i18n.T("t_ssh_portability_importing_busy")
+							}
+							if m.Result != nil {
+								return i18n.T("t_ssh_portability_btn_reparse")
+							}
+							if effPrev != nil && !effPrev.NeedsPassphrase && len(effPrev.Items) > 0 {
+								effCount := len(effPrev.Items)
+								if m.DuplicatePolicy == sshcore.DuplicateSkip {
+									effCount = max(0, effCount-effPrev.DuplicateCount)
+								}
+								return i18n.Tf("t_ssh_portability_confirm_import", i18n.Args{"count": effCount})
+							}
+							return i18n.T("t_ssh_modal_import_submit")
 						}
-						if uikit.RenderPrimaryAction(c, p, "sshi-go", uikit.IconDownload, submitLabel) {
+						subBtn := ui.ButtonBase().Key("pa-sshi-go").Disabled(func() bool {
+							a.portRev.Track()
+							a.modalRev.Track()
+							return m.Committing || m.Parsing
+						}).Style(
+							style.MinHeight(29), style.Padding(5, 13), style.Radius(p.ControlRadius),
+							style.Align(style.Center), style.Justify(style.Center), style.Gap(5),
+							style.Cursor(style.CursorPointer), style.NoShrink(true),
+							style.Background(p.Accent), uikit.ControlMotion,
+							style.Hover(style.Background(p.AccentHover)),
+						).Label(submitLabelFn)
+						subBtn.Children(func() {
+							ui.Icon(uikit.IconDownload).Style(style.Width(13), style.Height(13), style.TextColor(p.AccentText), style.NoShrink(true))
+							ui.Text(submitLabelFn).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.AccentText), style.SingleLine(true))
+						})
+						subBtn.OnClick(uikit.Action(func() {
 							a.commitImportModal()
-						}
+							a.bumpPort()
+							a.bumpTreeAndChrome()
+						}))
 					})
 				})
 			})
-		})
 	})
 }
 
-func (a *Module) renderSSHExportModal(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHExportModal(p uikit.Palette) {
 	m := &a.sshWS.exportModal
-	panelW := a.sshModalWidth(c, 620, 660)
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("ssh-exp-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(32).Children(func() {
-			if !m.Open {
-				return
-			}
-			back := ui.Box(c.Key("sshe-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(backdropMotion)
-			if back.Clicked() {
-				m.Open = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				title := i18n.T("t_ssh_portability_export_title")
-				panel := ui.Column(c.Key("sshe-panel")).Width(panelW).MaxHeight(680).Radius(13).Background(p.Drawer).
-					Border(1, p.BorderStrong).Shadow(0, 14, 38, 0, p.ShadowDrawer).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(modalMotion)
+	if !m.Open {
+		return
+	}
+	panelW := a.sshModalWidth(620, 660)
+	ui.Overlay(func() {
+		back := ui.Box().Key("sshe-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(32), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			m.Open = false
+		}))
+		ui.Column().Key("sshe-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
+			title := i18n.T("t_ssh_portability_export_title")
+
+			panel := ui.Column().Key("sshe-panel").Selectable().Style(style.Width(panelW), style.MaxHeight(680), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), style.Overflow(style.Clip)).
+				Modal().Role(ui.RoleDialog).Label(title)
 				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconUpload).Size(15, 15).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if uikit.RenderIconButton(c, p, "sshe-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false) {
+					ui.Row().Unselectable().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
+
+						ui.Icon(uikit.IconUpload).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent), style.NoShrink(true))
+
+						ui.Text(title).Style(style.FontSize(p.FS(14)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
+						uikit.RenderIconButton(p, "sshe-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
 							m.Open = false
-						}
+						})
+
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
 
-					ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-						ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-							if m.ErrMsg != "" {
-								ui.Row(c).Padding(7, 10).Gap(6).Radius(7).Background(p.DangerSoft).AlignItems(ui.Center).Children(func() {
-									ui.Icon(c, uikit.IconAlert).Size(13.5, 13.5).TextColor(p.Danger).Shrink(0)
-									ui.Text(c, m.ErrMsg).FontSize(p.FS(11.5)).TextColor(p.Danger).Grow(1)
+					ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
+
+					ui.ScrollView().Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+						ui.Column().Style(style.Padding(14, 16), style.Gap(10)).Children(func() {
+							ui.Show(func() bool {
+								a.portRev.Track()
+								a.modalRev.Track()
+								return m.ErrMsg != ""
+							}, func() {
+								ui.Row().Style(style.Padding(8, 10), style.Gap(8), style.Radius(7), style.Background(p.DangerSoft), style.BorderWidth(1), style.BorderColor(p.Danger.Alpha(0.35)), style.Align(style.Center)).Children(func() {
+									ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Danger), style.NoShrink(true))
+									ui.Text(func() string {
+										a.portRev.Track()
+										a.modalRev.Track()
+										return m.ErrMsg
+									}).Selectable().Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Danger), style.Grow(1), style.MinWidth(0))
+									ui.Box().Unselectable().Style(style.NoShrink(true)).Children(func() {
+										uikit.RenderPillButton(p, "sshe-copy-err", uikit.IconCopy, i18n.T("t_ssh_portability_btn_copy_error"), false, func() {
+											a.copyTextToClipboard(i18n.T("t_ssh_portability_error_copied_label"), m.ErrMsg)
+										})
+									})
 								})
-							}
+							})
 
-							uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_portability_export_format_label"), "")
-							ui.Row(c).Gap(6).Wrap().Children(func() {
+							uikit.RenderFieldLabel(p, i18n.T("t_ssh_portability_export_format_label"), "")
+							ui.Row().Unselectable().Style(style.Gap(6), style.Wrap(true)).Children(func() {
 								for _, opt := range []struct {
 									fmt   sshcore.ExportFormat
 									label string
@@ -909,102 +1806,181 @@ func (a *Module) renderSSHExportModal(c *ui.Context, p uikit.Palette) {
 									{sshcore.ExportFormatURI, i18n.T("t_ssh_portability_export_fmt_uri")},
 									{sshcore.ExportFormatAgentDeckEncrypted, i18n.T("t_ssh_portability_export_fmt_enc")},
 								} {
-									if uikit.RenderToggleChip(c, p, "exp-fmt-"+string(opt.fmt), opt.label, m.Format == opt.fmt) {
-										if opt.fmt == sshcore.ExportFormatAgentDeckEncrypted && a.guardSSHVaultLocked() {
-											m.ErrMsg = i18n.T("t_ssh_vault_locked_desc")
-										} else {
-											m.Format = opt.fmt
-											a.refreshSSHExportPreview()
-										}
-									}
+									optCopy := opt
+									renderSSHToggleChipReactive(p, "exp-fmt-"+string(optCopy.fmt),
+										func() string { return optCopy.label },
+										func() bool {
+											a.portRev.Track()
+											a.modalRev.Track()
+											return m.Format == optCopy.fmt
+										},
+										func() {
+											if optCopy.fmt == sshcore.ExportFormatAgentDeckEncrypted && a.guardSSHVaultLocked() {
+												m.ErrMsg = i18n.T("t_ssh_vault_locked_desc")
+											} else {
+												m.Format = optCopy.fmt
+												a.refreshSSHExportPreview()
+											}
+											a.bumpPort()
+											a.bumpModal()
+										})
 								}
 							})
 
-							descKey := "t_ssh_portability_export_desc_uri"
-							switch m.Format {
-							case sshcore.ExportFormatOpenSSH:
-								descKey = "t_ssh_portability_export_desc_openssh"
-							case sshcore.ExportFormatMobaXterm:
-								descKey = "t_ssh_portability_export_desc_mobaxterm"
-							case sshcore.ExportFormatCSV:
-								descKey = "t_ssh_portability_export_desc_csv"
-							case sshcore.ExportFormatAgentDeckEncrypted:
-								descKey = "t_ssh_portability_export_desc_enc"
-							}
-							ui.Text(c, i18n.T(descKey)).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
+							ui.Text(func() string {
+								a.portRev.Track()
+								a.modalRev.Track()
+								descKey := "t_ssh_portability_export_desc_uri"
+								switch m.Format {
+								case sshcore.ExportFormatOpenSSH:
+									descKey = "t_ssh_portability_export_desc_openssh"
+								case sshcore.ExportFormatMobaXterm:
+									descKey = "t_ssh_portability_export_desc_mobaxterm"
+								case sshcore.ExportFormatCSV:
+									descKey = "t_ssh_portability_export_desc_csv"
+								case sshcore.ExportFormatAgentDeckEncrypted:
+									descKey = "t_ssh_portability_export_desc_enc"
+								}
+								return i18n.T(descKey)
+							}).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary))
 
 							// 纯文本格式（CSV / URI）可选包含明文凭据开关（默认脱敏关闭）
-							if m.Format == sshcore.ExportFormatCSV || m.Format == sshcore.ExportFormatURI {
-								ui.Column(c).Gap(6).Padding(9, 11).Radius(8).Background(p.SurfaceSub).Children(func() {
-									ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-										if uikit.RenderToggleChip(c, p, "exp-inc-sec", i18n.T("t_ssh_portability_export_include_secrets"), m.IncludeSecrets) {
-											if !m.IncludeSecrets && a.guardSSHVaultLocked() {
-												m.IncludeSecrets = false
-												m.ErrMsg = i18n.T("t_ssh_vault_locked_desc")
-											} else {
-												m.IncludeSecrets = !m.IncludeSecrets
-												a.refreshSSHExportPreview()
-											}
+							ui.Show(func() bool {
+								a.portRev.Track()
+								a.modalRev.Track()
+								return m.Format == sshcore.ExportFormatCSV || m.Format == sshcore.ExportFormatURI
+							}, func() {
+								ui.Column().Style(style.Gap(6), style.Padding(9, 11), style.Radius(8), style.Background(p.SurfaceSub)).Children(func() {
+									ui.Row().Unselectable().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
+										renderSSHToggleChipReactive(p, "exp-inc-sec",
+											func() string { return i18n.T("t_ssh_portability_export_include_secrets") },
+											func() bool {
+												a.portRev.Track()
+												a.modalRev.Track()
+												return m.IncludeSecrets
+											},
+											func() {
+												if !m.IncludeSecrets && a.guardSSHVaultLocked() {
+													m.IncludeSecrets = false
+													m.ErrMsg = i18n.T("t_ssh_vault_locked_desc")
+												} else {
+													m.IncludeSecrets = !m.IncludeSecrets
+													a.refreshSSHExportPreview()
+												}
+												a.bumpPort()
+												a.bumpModal()
+											})
+									})
+									ui.Text(func() string {
+										a.portRev.Track()
+										a.modalRev.Track()
+										if m.IncludeSecrets {
+											return i18n.T("t_ssh_portability_export_secrets_warn")
 										}
-									})
-									if m.IncludeSecrets {
-										ui.Text(c, i18n.T("t_ssh_portability_export_secrets_warn")).FontSize(p.FS(11)).TextColor(p.Warning)
-									} else {
-										ui.Text(c, i18n.T("t_ssh_portability_export_secrets_safe")).FontSize(p.FS(11)).TextColor(p.Success)
-									}
-								})
-							}
-
-							// 口令加密备份包：输入并确认迁移口令
-							if m.Format == sshcore.ExportFormatAgentDeckEncrypted {
-								ui.Column(c).Gap(8).Padding(11, 13).Radius(9).Background(p.AccentSoft).Border(1, p.AccentBorder).Children(func() {
-									if r := m.PreviewResult; r != nil {
-										ui.Text(c, i18n.Tf("t_ssh_portability_export_summary_full", i18n.Args{
-											"hosts":    r.HostCount,
-											"folders":  r.FolderCount,
-											"tunnels":  r.TunnelCount,
-											"snippets": r.SnippetCount,
-										})).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Accent)
-									}
-									uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_portability_export_pass_label"), i18n.T("t_ssh_portability_export_pass_hint"))
-									a.renderSSHLTRInput(c, p, "sshe-pass", &m.Passphrase, i18n.T("t_ssh_portability_export_pass_placeholder"), i18n.T("t_ssh_portability_export_pass_label"), true)
-									uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_portability_export_confirm_label"), "")
-									a.renderSSHLTRInput(c, p, "sshe-pass2", &m.ConfirmPass, i18n.T("t_ssh_portability_export_confirm_placeholder"), i18n.T("t_ssh_portability_export_confirm_label"), true)
-								})
-							} else {
-								// 实时纯文本预览区
-								if r := m.PreviewResult; r != nil {
-									uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_portability_export_preview_label"), i18n.Tf("t_ssh_portability_export_summary", i18n.Args{
-										"hosts":   r.HostCount,
-										"folders": r.FolderCount,
+										return i18n.T("t_ssh_portability_export_secrets_safe")
+									}).Style(style.FontSize(p.FS(11)), style.TextColor(func() style.Color {
+										a.portRev.Track()
+										a.modalRev.Track()
+										if m.IncludeSecrets {
+											return p.Warning
+										}
+										return p.Success
 									}))
-								}
-								ui.Scroll(c).MaxHeight(220).Radius(8).Background(p.Input).Border(1, p.Border).Children(func() {
-									ui.Column(c).Selectable().Padding(10, 12).Direction(ui.LeftToRight).Children(func() {
-										ui.Text(c, m.PreviewText).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.Text)
+								})
+							})
+
+							// 口令加密备份包 vs 实时纯文本预览区
+							ui.Show(func() bool {
+								a.portRev.Track()
+								a.modalRev.Track()
+								return m.Format == sshcore.ExportFormatAgentDeckEncrypted
+							}, func() {
+								ui.Column().Style(style.Gap(8), style.Padding(11, 13), style.Radius(9), style.Background(p.AccentSoft), style.BorderWidth(1), style.BorderColor(p.AccentBorder)).Children(func() {
+									ui.Show(func() bool {
+										a.portRev.Track()
+										a.modalRev.Track()
+										return m.PreviewResult != nil
+									}, func() {
+										ui.Text(func() string {
+											a.portRev.Track()
+											a.modalRev.Track()
+											r := m.PreviewResult
+											if r == nil {
+												return ""
+											}
+											return i18n.Tf("t_ssh_portability_export_summary_full", i18n.Args{
+												"hosts":    r.HostCount,
+												"folders":  r.FolderCount,
+												"tunnels":  r.TunnelCount,
+												"snippets": r.SnippetCount,
+											})
+										}).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Accent))
+									})
+									uikit.RenderFieldLabel(p, i18n.T("t_ssh_portability_export_pass_label"), i18n.T("t_ssh_portability_export_pass_hint"))
+									a.renderSSHLTRInput(p, "sshe-pass", &m.Passphrase, i18n.T("t_ssh_portability_export_pass_placeholder"), i18n.T("t_ssh_portability_export_pass_label"), true)
+									uikit.RenderFieldLabel(p, i18n.T("t_ssh_portability_export_confirm_label"), "")
+									a.renderSSHLTRInput(p, "sshe-pass2", &m.ConfirmPass, i18n.T("t_ssh_portability_export_confirm_placeholder"), i18n.T("t_ssh_portability_export_confirm_label"), true)
+								})
+							}, func() {
+								ui.Show(func() bool {
+									a.portRev.Track()
+									a.modalRev.Track()
+									return m.PreviewResult != nil
+								}, func() {
+									ui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
+										ui.Text(i18n.T("t_ssh_portability_export_preview_label")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
+										ui.Text(func() string {
+											a.portRev.Track()
+											a.modalRev.Track()
+											r := m.PreviewResult
+											if r == nil {
+												return ""
+											}
+											return i18n.Tf("t_ssh_portability_export_summary", i18n.Args{
+												"hosts":   r.HostCount,
+												"folders": r.FolderCount,
+											})
+										}).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted))
 									})
 								})
-							}
+
+								ui.ScrollView().Style(style.MaxHeight(220), style.Radius(8), style.Background(p.Input), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+									ui.Column().Selectable().Style(style.Padding(10, 12)).Direction(ui.LeftToRight).Children(func() {
+										ui.Text(func() string {
+											a.portRev.Track()
+											a.modalRev.Track()
+											return m.PreviewText
+										}).Style(style.FontSize(p.FS(11.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.Text)).Direction(ui.LeftToRight)
+									})
+								})
+							})
 						})
 					})
 
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-						if m.Format != sshcore.ExportFormatAgentDeckEncrypted {
-							if uikit.RenderPillButton(c, p, "sshe-copy", uikit.IconCopy, i18n.T("t_ssh_portability_export_copy"), false) {
+					ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
+					ui.Row().Unselectable().Style(style.Padding(10, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
+						ui.Show(func() bool {
+							a.portRev.Track()
+							a.modalRev.Track()
+							return m.Format != sshcore.ExportFormatAgentDeckEncrypted
+						}, func() {
+							uikit.RenderPillButton(p, "sshe-copy", uikit.IconCopy, i18n.T("t_ssh_portability_export_copy"), false, func() {
 								a.copySSHExportToClipboard()
-							}
-						}
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "sshe-cancel", nil, i18n.T("t_ssh_action_cancel"), false) {
+							})
+						})
+						ui.Spacer()
+						uikit.RenderPillButton(p, "sshe-cancel", nil, i18n.T("t_ssh_action_cancel"), false, func() {
 							m.Open = false
-						}
-						if uikit.RenderPrimaryAction(c, p, "sshe-save", uikit.IconUpload, i18n.T("t_ssh_portability_export_save")) {
+							a.bumpModal()
+						})
+
+						uikit.RenderPrimaryAction(p, "sshe-save", uikit.IconUpload, i18n.T("t_ssh_portability_export_save"), func() {
 							a.saveSSHExportToFile()
-						}
+							a.bumpPort()
+							a.bumpModal()
+						})
 					})
 				})
 			})
-		})
 	})
 }

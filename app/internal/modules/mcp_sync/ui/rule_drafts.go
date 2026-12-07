@@ -12,6 +12,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
 	syncmgr "agent_deck/internal/modules/mcp_sync"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 )
@@ -126,6 +127,7 @@ func (ctrl *Controller) HasUnsavedDrafts() bool {
 func (ctrl *Controller) OpenRuleDraftQuitModal() {
 	ctrl.rulesQuitOpen = true
 	ctrl.rulesQuitError = ""
+	ctrl.modalRev.Bump()
 }
 
 func (ctrl *Controller) beforeQuitRules(sessionEnding bool) *host.QuitBlocker {
@@ -138,6 +140,7 @@ func (ctrl *Controller) beforeQuitRules(sessionEnding bool) *host.QuitBlocker {
 	}
 	if !sessionEnding {
 		ctrl.rulesQuitOpen = true
+		ctrl.modalRev.Bump()
 	}
 	return &host.QuitBlocker{
 		ModuleID:   host.ModuleRules,
@@ -164,6 +167,8 @@ func (ctrl *Controller) discardAllRuleDrafts() {
 	ctrl.rulesQuitOpen = false
 	ctrl.rulesQuitBypass = true
 	ctrl.rulesQuitError = ""
+	ctrl.modalRev.Bump()
+	ctrl.rulesRev.Bump()
 }
 
 func (ctrl *Controller) saveAllRuleDraftsSync() error {
@@ -190,6 +195,8 @@ func (ctrl *Controller) saveAllRuleDraftsSync() error {
 	ctrl.rulesQuitOpen = false
 	ctrl.rulesQuitBusy = false
 	ctrl.rulesQuitError = ""
+	ctrl.modalRev.Bump()
+	ctrl.rulesRev.Bump()
 	return nil
 }
 
@@ -330,6 +337,7 @@ func (ctrl *Controller) returnToRuleDrafts() {
 	ctrl.rulesQuitOpen, ctrl.rulesQuitBypass = false, false
 	drafts := ctrl.unsavedRuleDrafts()
 	if len(drafts) == 0 {
+		ctrl.modalRev.Bump()
 		return
 	}
 	if ctrl.host != nil {
@@ -339,61 +347,111 @@ func (ctrl *Controller) returnToRuleDrafts() {
 	ctrl.rulesTab = 0
 	ctrl.rulesEnvFilter = drafts[0].File.EnvID
 	ctrl.selectRuleFile(drafts[0].File)
+	ctrl.modalRev.Bump()
+	ctrl.rulesRev.Bump()
 }
 
-func (ctrl *Controller) renderRuleDraftQuitModal(c *ui.Context, p uikit.Palette) {
-	if !ctrl.rulesQuitOpen {
-		return
-	}
-	drafts := ctrl.unsavedRuleDrafts()
-	if len(drafts) == 0 && !ctrl.rulesQuitBusy {
-		ctrl.rulesQuitOpen = false
-		return
-	}
-	saving := false
-	for _, draft := range drafts {
-		saving = saving || draft.Saving.Load()
-	}
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("rules-quit-layer")).Absolute().Left(0).Right(0).Top(0).Bottom(0).ZIndex(49).Background(p.Backdrop).Center().Children(func() {
-			panel := ui.Column(c).Width(ctrl.coreModalWidth(c, 560, 60)).Padding(20).Gap(12).Modal().Role(ui.RoleDialog).Label(i18n.T("t_rules_quit_title"))
-			uikit.StyleFloatingPanel(panel, p, 13, false)
-			panel.Children(func() {
-				ui.Text(c, i18n.T("t_rules_quit_title")).FontSize(p.FS(16)).FontWeight(p.FW(700)).TextColor(p.Text)
-				ui.Text(c, i18n.Tf("t_rules_quit_message", i18n.Args{"count": len(drafts)})).FontSize(p.FS(13)).TextColor(p.TextSecondary)
-				ui.Scroll(c).MaxHeight(220).Children(func() {
-					ui.Column(c).Gap(6).Children(func() {
-						for _, d := range drafts {
-							ui.Column(c).Gap(2).Children(func() {
-								ui.Text(c, d.File.EnvLabel+" · "+d.File.Title).FontSize(p.FS(12)).TextColor(p.Text)
-								ui.Text(c, d.File.Path).Font(p.Mono()).FontWeight(p.MonoWeight()).FontSize(p.FS(10.5)).TextColor(p.TextMuted).Direction(ui.LeftToRight).SingleLine()
+func (ctrl *Controller) renderRuleDraftQuitModal(p uikit.Palette) {
+	ui.Show(func() bool {
+		ctrl.modalRev.Track()
+		if !ctrl.rulesQuitOpen {
+			return false
+		}
+		return len(ctrl.unsavedRuleDrafts()) > 0 || ctrl.rulesQuitBusy
+	}, func() {
+		ui.Overlay(func() {
+			ui.Box().Key("rules-quit-back").Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0), s.Bottom(0), s.ZIndex(49), s.Background(p.Backdrop), uikit.BackdropMotion)
+			ui.Column().Key("rules-quit-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0), s.Bottom(0), s.ZIndex(50), s.Align(s.Center), s.Justify(s.Center), uikit.ModalMotion).PassThrough(true).Children(func() {
+				panel := ui.Column().Selectable().Style(s.Width(ctrl.coreModalWidth(560, 60)), s.Padding(20), s.Gap(12)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_rules_quit_title"))
+				uikit.StyleFloatingPanel(panel, p, 13, false)
+				panel.Children(func() {
+					ui.Text(i18n.T("t_rules_quit_title")).Style(s.FontSize(p.FS(16)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+
+					ui.Text(func() string {
+						ctrl.modalRev.Track()
+						ctrl.rulesRev.Track()
+						return i18n.Tf("t_rules_quit_message", i18n.Args{"count": len(ctrl.unsavedRuleDrafts())})
+					}).Style(s.FontSize(p.FS(13)), s.TextColor(p.TextSecondary))
+
+					ui.ScrollView().Key("rules-quit-scroll").Style(s.MaxHeight(220)).Children(func() {
+						ui.DynamicOn(func() struct {
+							count  int
+							locale string
+						} {
+							ctrl.modalRev.Track()
+							ctrl.rulesRev.Track()
+							return struct {
+								count  int
+								locale string
+							}{len(ctrl.unsavedRuleDrafts()), i18n.Active()}
+						}, func(_ struct {
+							count  int
+							locale string
+						}) {
+							drafts := ctrl.unsavedRuleDrafts()
+							ui.Column().Style(s.Gap(6)).Children(func() {
+								for _, d := range drafts {
+									ui.Column().Key("rqd-" + d.File.ID).Style(s.Gap(2)).Children(func() {
+										ui.Text(d.File.EnvLabel+" · "+d.File.Title).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text))
+										ui.Text(d.File.Path).Style(s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+									})
+								}
 							})
-						}
+						})
 					})
-				})
-				if ctrl.rulesQuitBusy || saving {
-					ui.Text(c, i18n.T("t_config_exit_busy")).FontSize(p.FS(13)).TextColor(p.TextSecondary)
-					if !ctrl.rulesQuitBusy && uikit.RenderPillButton(c, p, "rules-quit-cancel", nil, i18n.T("t_rules_quit_cancel"), false) {
-						ctrl.returnToRuleDrafts()
+
+					type quitFootKey struct {
+						busy   bool
+						saving bool
+						errMsg string
+						locale string
 					}
-					return
-				}
-				if ctrl.rulesQuitError != "" {
-					ui.Text(c, ctrl.rulesQuitError).TextColor(p.Danger)
-				}
-				ui.Row(c).Gap(8).Wrap().Children(func() {
-					if uikit.RenderPrimaryAction(c, p, "rules-quit-save", uikit.IconCheck, i18n.T("t_rules_quit_save")) {
-						ctrl.saveRuleDraftsAndQuit()
-					}
-					if uikit.RenderPillButton(c, p, "rules-quit-cancel", nil, i18n.T("t_rules_quit_cancel"), false) {
-						ctrl.returnToRuleDrafts()
-					}
-					if uikit.RenderDangerAction(c, p, "rules-quit-discard", uikit.IconClose, i18n.T("t_rules_quit_discard")) {
-						ctrl.discardAllRuleDrafts()
-						if ctrl.host != nil {
-							ctrl.host.RequestQuitForRelaunch()
+					ui.DynamicOn(func() quitFootKey {
+						ctrl.modalRev.Track()
+						ctrl.rulesRev.Track()
+						saving := false
+						for _, draft := range ctrl.unsavedRuleDrafts() {
+							if draft.Saving.Load() {
+								saving = true
+								break
+							}
 						}
-					}
+						return quitFootKey{
+							busy:   ctrl.rulesQuitBusy,
+							saving: saving,
+							errMsg: ctrl.rulesQuitError,
+							locale: i18n.Active(),
+						}
+					}, func(fk quitFootKey) {
+						if fk.busy || fk.saving {
+							ui.Text(i18n.T("t_config_exit_busy")).Style(s.FontSize(p.FS(13)), s.TextColor(p.TextSecondary))
+							if !fk.busy {
+								uikit.RenderPillButton(p, "rules-quit-cancel", nil, i18n.T("t_rules_quit_cancel"), false, func() {
+									ctrl.returnToRuleDrafts()
+								})
+							}
+							return
+						}
+
+						if fk.errMsg != "" {
+							ui.Text(fk.errMsg).Style(s.TextColor(p.Danger))
+						}
+						ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
+							uikit.RenderPrimaryAction(p, "rules-quit-save", uikit.IconCheck, i18n.T("t_rules_quit_save"), func() {
+								ctrl.saveRuleDraftsAndQuit()
+								ctrl.modalRev.Bump()
+							})
+							uikit.RenderPillButton(p, "rules-quit-cancel", nil, i18n.T("t_rules_quit_cancel"), false, func() {
+								ctrl.returnToRuleDrafts()
+							})
+							uikit.RenderDangerAction(p, "rules-quit-discard", uikit.IconClose, i18n.T("t_rules_quit_discard"), func() {
+								ctrl.discardAllRuleDrafts()
+								if ctrl.host != nil {
+									ctrl.host.RequestQuitForRelaunch()
+								}
+							})
+						})
+					})
 				})
 			})
 		})

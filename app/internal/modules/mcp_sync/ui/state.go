@@ -41,13 +41,32 @@ type mcpSecurityUIState struct {
 	MCPTargetEnvID string
 	ExpandedAgents map[string]bool
 
-	AuditResults map[string]syncmgr.MCPAuditResult
-	AuditBusy    map[string]bool
-	AuditAllBusy bool
+	AuditResults  map[string]syncmgr.MCPAuditResult
+	AuditBusy     map[string]bool
+	AuditAllBusy  bool
+	SkillSecCache map[string]syncmgr.ContentSecurityReport
+
+	RuleSecRuleID  string
+	RuleSecBufPtr  any
+	RuleSecVersion uint64
+	RuleSecContent string
+	RuleSecReport  syncmgr.ContentSecurityReport
+
+	SkillRenderID            string
+	SkillRenderContent       string
+	SkillRenderCheckedAt     time.Time
+	SkillRenderScanning      bool
+	SkillRenderGen           uint64
+	SkillRenderReportSkillID string
+	SkillRenderReport        syncmgr.ContentSecurityReport
+	SkillDistributeBusy      bool
+	PendingSkillSnapshot     *syncmgr.StagedSkillSnapshot
 
 	ModalRevealSecrets bool
 	ModalHydratedOpen  bool
 	ModalHydratedIdx   int
+	ModalEnvCache      mcpModalPreviewCache
+	ModalHeadersCache  mcpModalPreviewCache
 
 	PasteModalOpen    bool
 	PasteRawText      string
@@ -86,6 +105,45 @@ type mcpSecurityUIState struct {
 	HookMatcherInput string
 	HookCommandInput string
 	HookTimeoutInput string
+}
+
+// mcpModalPreviewCache memoizes sensitive-key detection and masked secret previews
+// for the MCP Add/Edit modal keyed by (editIdx, rawText) to avoid per-frame parsing and DPAPI calls.
+type mcpModalPreviewCache struct {
+	valid        bool
+	editIdx      int
+	raw          string
+	hasSensitive bool
+	maskedValid  bool
+	masked       string
+}
+
+func (c *mcpModalPreviewCache) hasSensitiveKV(editIdx int, raw string, isHeaders bool) bool {
+	if c.valid && c.editIdx == editIdx && c.raw == raw {
+		return c.hasSensitive
+	}
+	c.valid = true
+	c.editIdx = editIdx
+	c.raw = raw
+	c.hasSensitive = hasSensitiveMCPKVText(raw, isHeaders)
+	c.maskedValid = false
+	c.masked = ""
+	return c.hasSensitive
+}
+
+func (c *mcpModalPreviewCache) maskedPreview(editIdx int, raw string, isHeaders bool) string {
+	if c.valid && c.editIdx == editIdx && c.raw == raw && c.maskedValid {
+		return c.masked
+	}
+	if !c.valid || c.editIdx != editIdx || c.raw != raw {
+		c.valid = true
+		c.editIdx = editIdx
+		c.raw = raw
+		c.hasSensitive = hasSensitiveMCPKVText(raw, isHeaders)
+	}
+	c.masked = maskedMCPPreviewText(raw, isHeaders)
+	c.maskedValid = true
+	return c.masked
 }
 
 func (ctrl *Controller) ensureMCPSecUI() *mcpSecurityUIState {
@@ -152,6 +210,9 @@ func (ctrl *Controller) ReloadAssets() {
 // SetProjectFolders sets workspace project roots shown in Project Assets and Security Scope.
 func (ctrl *Controller) SetProjectFolders(folders []ProjectFolder) {
 	ctrl.folders = append([]ProjectFolder(nil), folders...)
+	ctrl.assetsRev.Bump()
+	ctrl.rulesRev.Bump()
+	ctrl.secRev.Bump()
 }
 
 // OpenAddMCPModal opens the Add MCP Server modal.
@@ -161,11 +222,13 @@ func (ctrl *Controller) OpenAddMCPModal() {
 	st.ModalHydratedOpen = true
 	st.ModalHydratedIdx = -1
 	ctrl.mcpModal = mcpModalState{Open: true, EditIndex: -1, Transport: "stdio"}
+	ctrl.modalRev.Bump()
 }
 
 // OpenEditMCPModal opens the Edit MCP Server modal for the server at idx.
 func (ctrl *Controller) OpenEditMCPModal(idx int) {
 	ctrl.openMCPEditor(idx)
+	ctrl.modalRev.Bump()
 }
 
 // OpenPasteMCPModal opens the Paste JSON MCP import modal.
@@ -173,23 +236,27 @@ func (ctrl *Controller) OpenPasteMCPModal() {
 	st := ctrl.ensureMCPSecUI()
 	st.PasteModalOpen = true
 	st.PasteErrMsg = ""
+	ctrl.modalRev.Bump()
 }
 
 // OpenTemplateMCPModal opens the Official MCP Templates library modal.
 func (ctrl *Controller) OpenTemplateMCPModal() {
 	st := ctrl.ensureMCPSecUI()
 	st.TemplateModalOpen = true
+	ctrl.modalRev.Bump()
 }
 
 // OpenHooksSecurityModal opens the Hooks & Permissions Security overlay modal.
 func (ctrl *Controller) OpenHooksSecurityModal() {
 	ctrl.ensureSecurityConfigLoaded(false)
 	ctrl.secModal = true
+	ctrl.modalRev.Bump()
 }
 
 // OpenNewSkillModal opens the Create New Skill modal.
 func (ctrl *Controller) OpenNewSkillModal() {
 	ctrl.openNewSkillModal()
+	ctrl.modalRev.Bump()
 }
 
 // --- Sync from HostConfig / AgentRuntimePort / local disk discovery ---
@@ -397,13 +464,17 @@ func (ctrl *Controller) refreshLocalDiscoveryForEnvsAsync(explicitEnvs []envscan
 	ctrl.scanSeq++
 	seq := ctrl.scanSeq
 	ctrl.scanning = true
+	shouldImportMCP := len(ctrl.mcpServers) == 0
 	run := func() {
 		rules := syncmgr.DiscoverRuleFiles(localEnvs)
 		skills := syncmgr.DiscoverSkills(localEnvs)
-		importedMCP, _ := syncmgr.ImportAllMCPServers(localEnvs)
-		for i := range importedMCP {
-			importedMCP[i].Env = protectMCPMap(importedMCP[i].Env)
-			importedMCP[i].Headers = protectMCPMap(importedMCP[i].Headers)
+		var importedMCP []appcfg.MCPServerConfig
+		if shouldImportMCP {
+			importedMCP, _ = syncmgr.ImportAllMCPServers(localEnvs)
+			for i := range importedMCP {
+				importedMCP[i].Env = protectMCPMap(importedMCP[i].Env)
+				importedMCP[i].Headers = protectMCPMap(importedMCP[i].Headers)
+			}
 		}
 		var remoteSnap registry.RemoteDiscoverySnapshot
 		hasRemote := false
@@ -861,12 +932,14 @@ func (ctrl *Controller) openMCPEditor(idx int) {
 	st.ModalHydratedOpen = true
 	st.ModalHydratedIdx = idx
 	st.ModalRevealSecrets = !hasSensitiveMCPMap(srv.Env) && !hasSensitiveMCPMap(srv.Headers)
+	ctrl.modalRev.Bump()
 }
 
 func (ctrl *Controller) commitMCPModal() {
 	name := strings.TrimSpace(ctrl.mcpModal.Name)
 	if name == "" {
 		ctrl.mcpModal.ErrMsg = i18n.T("t_modals_mcp_err_name_required")
+		ctrl.modalRev.Bump()
 		return
 	}
 	st := ctrl.ensureMCPSecUI()
@@ -897,6 +970,9 @@ func (ctrl *Controller) commitMCPModal() {
 		st.ModalHydratedOpen = false
 		st.ModalHydratedIdx = -2
 		ctrl.saveMCPServersToConfig()
+		ctrl.modalRev.Bump()
+		ctrl.mcpRev.Bump()
+		uikit.BumpChrome()
 		ctrl.toast(i18n.T("t_modals_mcp_toast_saved"), existing.Name, "success")
 		return
 	}
@@ -916,6 +992,9 @@ func (ctrl *Controller) commitMCPModal() {
 	st.ModalHydratedOpen = false
 	st.ModalHydratedIdx = -2
 	ctrl.saveMCPServersToConfig()
+	ctrl.modalRev.Bump()
+	ctrl.mcpRev.Bump()
+	uikit.BumpChrome()
 	ctrl.toast(i18n.T("t_modals_mcp_toast_saved"), srv.Name, "success")
 }
 
@@ -1078,7 +1157,7 @@ func (ctrl *Controller) syncAllMCPAsync() {
 				}
 			}
 		}
-		var reloadPlans []registry.ClientReloadPlan
+		var subReqs []registry.ClientReloadRequest
 		checkedReloadAgents := map[string]bool{}
 		now := time.Now()
 		if ctrl.host == nil || !ctrl.host.DisableDesktop() {
@@ -1087,19 +1166,26 @@ func (ctrl *Controller) syncAllMCPAsync() {
 					continue
 				}
 				checkedReloadAgents[r.AgentID] = true
-				reloadPlans = append(reloadPlans, registry.EvaluateClientReload(registry.ClientReloadRequest{
+				subReqs = append(subReqs, registry.ClientReloadRequest{
 					AgentID:      r.AgentID,
 					AgentName:    shortAgentName(r.AgentID),
 					Env:          env,
 					ChangeKind:   registry.ChangeKindMCP,
 					ChangedAt:    now,
 					WrittenPaths: []string{r.TargetPath},
-				}))
+				})
 			}
 		}
 		var mergedReload *registry.ClientReloadPlan
-		if len(reloadPlans) > 0 {
-			m := registry.MergeClientReloadPlans("MCP", env, registry.ChangeKindMCP, now, reloadPlans...)
+		if len(subReqs) > 0 {
+			m := registry.EvaluateClientReload(registry.ClientReloadRequest{
+				AgentID:     "mcp_sync_all",
+				AgentName:   "MCP",
+				Env:         env,
+				ChangeKind:  registry.ChangeKindMCP,
+				ChangedAt:   now,
+				SubRequests: subReqs,
+			})
 			if m.ShouldPromptModal() {
 				mergedReload = &m
 			}
@@ -1149,29 +1235,47 @@ func (ctrl *Controller) auditSingleMCPAsync(srv appcfg.MCPServerConfig) {
 	}
 	st.AuditBusy[key] = true
 	srvCopy := deepCloneMCPServer(srv)
+	fpPath := ctrl.mcpFingerprintsPath()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
 		res := syncmgr.AuditMCPServer(ctx, srvCopy)
+		_ = syncmgr.EvaluateAndRecordMCPFingerprint(fpPath, &res)
 		ctrl.updateUI(func() {
 			cur := ctrl.ensureMCPSecUI()
 			delete(cur.AuditBusy, key)
+			if prev, hadPrev := cur.AuditResults[key]; hadPrev {
+				preserveUnresolvedAuditRisks(prev, &res)
+			}
 			cur.AuditResults[key] = res
 			if res.Reachable {
 				kind := "success"
-				if res.HighContextWarning {
+				if syncmgr.HasHighMCPAuditSecurityRisks(res) {
+					kind = "error"
+				} else if res.HighContextWarning || len(res.SecurityFindings) > 0 {
 					kind = "warning"
 				}
-				ctrl.toast(
-					i18n.T("t_mcp_audit_toast_single_done"),
-					i18n.Tf("t_mcp_audit_toast_single_desc", i18n.Args{
-						"name":    srvCopy.Name,
-						"latency": res.LatencyMs,
-						"tools":   res.ToolCount,
-						"tokens":  res.EstimatedContextTokens,
-					}),
-					kind,
-				)
+				if res.RugPullDetected {
+					ctrl.toast(
+						i18n.T("t_mcp_sec_rug_pull_toast_title"),
+						i18n.Tf("t_mcp_sec_rug_pull_toast_desc", i18n.Args{
+							"name": srvCopy.Name,
+							"diff": strings.Join(res.RugPullDiff[:min(len(res.RugPullDiff), 3)], "; "),
+						}),
+						"error",
+					)
+				} else {
+					ctrl.toast(
+						i18n.T("t_mcp_audit_toast_single_done"),
+						i18n.Tf("t_mcp_audit_toast_single_desc", i18n.Args{
+							"name":    srvCopy.Name,
+							"latency": res.LatencyMs,
+							"tools":   res.ToolCount,
+							"tokens":  res.EstimatedContextTokens,
+						}),
+						kind,
+					)
+				}
 			} else {
 				ctrl.toast(i18n.T("t_mcp_audit_toast_single_fail"), srvCopy.Name+": "+res.Error, "error")
 			}
@@ -1208,15 +1312,20 @@ func (ctrl *Controller) auditAllMCPAsync() {
 	for _, s := range ctrl.mcpServers {
 		servers = append(servers, deepCloneMCPServer(s))
 	}
+	fpPath := ctrl.mcpFingerprintsPath()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		results := syncmgr.AuditAllMCPServers(ctx, servers)
+		_ = syncmgr.EvaluateAndRecordMCPFingerprintsBatch(fpPath, results)
 		ctrl.updateUI(func() {
 			cur := ctrl.ensureMCPSecUI()
 			cur.AuditAllBusy = false
-			okCnt, warnCnt := 0, 0
+			okCnt, warnCnt, secCnt := 0, 0, 0
 			for k, r := range results {
+				if prev, hadPrev := cur.AuditResults[k]; hadPrev {
+					preserveUnresolvedAuditRisks(prev, &r)
+				}
 				cur.AuditResults[k] = r
 				if r.Reachable {
 					okCnt++
@@ -1224,14 +1333,19 @@ func (ctrl *Controller) auditAllMCPAsync() {
 				if r.HighContextWarning {
 					warnCnt++
 				}
+				if syncmgr.HasHighMCPAuditSecurityRisks(r) {
+					secCnt++
+				}
 			}
 			kind := "success"
-			if warnCnt > 0 || okCnt < len(servers) {
+			if secCnt > 0 {
+				kind = "error"
+			} else if warnCnt > 0 || okCnt < len(servers) {
 				kind = "warning"
 			}
 			ctrl.toast(
 				i18n.T("t_mcp_audit_toast_all_done"),
-				i18n.Tf("t_mcp_audit_toast_all_desc", i18n.Args{"ok": okCnt, "total": len(servers), "warn": warnCnt}),
+				i18n.Tf("t_mcp_audit_toast_all_desc", i18n.Args{"ok": okCnt, "total": len(servers), "warn": warnCnt + secCnt}),
 				kind,
 			)
 		})
@@ -1391,6 +1505,8 @@ func (ctrl *Controller) confirmDeleteMCPServer(idx int) {
 			}
 			ctrl.saveMCPServersToConfig()
 			ctrl.syncMCPServerAcrossEnabledAsync(removed, false, true)
+			ctrl.mcpRev.Bump()
+			uikit.BumpChrome()
 		},
 	})
 }
@@ -1400,6 +1516,7 @@ func (ctrl *Controller) commitMCPPasteModal() {
 	parsed, err := syncmgr.ParseMCPJSONSnippet(st.PasteRawText)
 	if err != nil {
 		st.PasteErrMsg = i18n.FormatError(err)
+		ctrl.modalRev.Bump()
 		return
 	}
 	for i := range parsed {
@@ -1412,6 +1529,9 @@ func (ctrl *Controller) commitMCPPasteModal() {
 	st.PasteModalOpen = false
 	st.PasteRawText = ""
 	st.PasteErrMsg = ""
+	ctrl.modalRev.Bump()
+	ctrl.mcpRev.Bump()
+	uikit.BumpChrome()
 	ctrl.toast(
 		i18n.T("t_mcp_paste_toast_done"),
 		i18n.Tf("t_mcp_paste_toast_desc", i18n.Args{"added": added, "updated": updated}),
@@ -1425,6 +1545,7 @@ func (ctrl *Controller) addMCPFromTemplate(tpl syncmgr.MCPTemplate) {
 		if strings.EqualFold(existing.ID, tpl.Server.ID) || strings.EqualFold(existing.Name, tpl.Server.Name) {
 			st.TemplateModalOpen = false
 			ctrl.openMCPEditor(i)
+			ctrl.modalRev.Bump()
 			ctrl.toast(i18n.T("t_mcp_tpl_toast_exists"), tpl.Name, "info")
 			return
 		}
@@ -1447,9 +1568,13 @@ func (ctrl *Controller) addMCPFromTemplate(tpl syncmgr.MCPTemplate) {
 	newIdx := len(ctrl.mcpServers) - 1
 	ctrl.saveMCPServersToConfig()
 	st.TemplateModalOpen = false
+	ctrl.modalRev.Bump()
+	ctrl.mcpRev.Bump()
+	uikit.BumpChrome()
 	ctrl.toast(i18n.T("t_mcp_tpl_toast_added"), tpl.Name, "success")
 	if len(tpl.RequiredEnv) > 0 {
 		ctrl.openMCPEditor(newIdx)
+		ctrl.modalRev.Bump()
 	}
 }
 
@@ -1469,6 +1594,7 @@ func (ctrl *Controller) openNewSkillModal() {
 	st.NewSkillDesc = ""
 	st.NewSkillBody = ""
 	st.NewSkillErr = ""
+	ctrl.modalRev.Bump()
 }
 
 func (ctrl *Controller) commitNewSkillModal() {
@@ -1476,6 +1602,7 @@ func (ctrl *Controller) commitNewSkillModal() {
 	dirName := strings.TrimSpace(st.NewSkillDirName)
 	if dirName == "" {
 		st.NewSkillErr = i18n.T("t_rules_skill_err_dir_required")
+		ctrl.modalRev.Bump()
 		return
 	}
 	env := ctrl.targetEnvByID(st.NewSkillEnvID)
@@ -1501,11 +1628,16 @@ func (ctrl *Controller) commitNewSkillModal() {
 		ctrl.skills = append([]syncmgr.SkillEntry{newSk}, ctrl.skills...)
 		ctrl.selectedSkillID = newSk.ID
 		st.NewSkillOpen = false
+		ctrl.modalRev.Bump()
+		ctrl.skillsRev.Bump()
+		ctrl.rulesRev.Bump()
+		uikit.BumpChrome()
 		ctrl.toast(i18n.T("t_rules_skill_toast_created"), displayName, "success")
 		return
 	}
 
 	st.NewSkillOpen = false
+	ctrl.modalRev.Bump()
 	go func() {
 		createdPath, err := syncmgr.CreateSkillFile(agentID, env, dirName, displayName, desc, body)
 		ctrl.updateUI(func() {
@@ -1539,6 +1671,9 @@ func (ctrl *Controller) confirmDeleteSkill(sk syncmgr.SkillEntry) {
 				ctrl.skills = next
 				ctrl.reconcileRulesSelection()
 				ctrl.toast(i18n.T("t_rules_skill_toast_deleted"), sk.Name, "info")
+				ctrl.skillsRev.Bump()
+				ctrl.rulesRev.Bump()
+				uikit.BumpChrome()
 				return
 			}
 			env := ctrl.targetEnvByID(sk.EnvID)
@@ -1555,6 +1690,36 @@ func (ctrl *Controller) confirmDeleteSkill(sk syncmgr.SkillEntry) {
 			}()
 		},
 	})
+}
+
+func (ctrl *Controller) distributeStagedSkillAsync(snap *syncmgr.StagedSkillSnapshot, sk syncmgr.SkillEntry, targetAgent string, targetEnv envscan.Environment, preferLink bool) {
+	if ctrl.isDemo() || snap == nil {
+		if snap != nil {
+			snap.Cleanup()
+		}
+		ctrl.distributeSkillAsync(sk, targetAgent, targetEnv, preferLink)
+		return
+	}
+	go func() {
+		defer snap.Cleanup()
+		dst, mode, err := syncmgr.DistributeStagedSkill(snap, targetAgent, targetEnv, preferLink)
+		ctrl.updateUI(func() {
+			if err != nil {
+				ctrl.toast(i18n.T("t_rules_toast_copy_skill_failed"), i18n.FormatError(err), "error")
+				return
+			}
+			modeLabel := i18n.T("t_rules_skill_mode_copy")
+			if mode == "symlink" {
+				modeLabel = i18n.T("t_rules_skill_mode_link")
+			}
+			ctrl.toast(
+				i18n.T("t_rules_toast_copy_skill_done"),
+				fmt.Sprintf("[%s] %s", modeLabel, dst),
+				"success",
+			)
+			ctrl.refreshLocalDiscoveryAsync()
+		})
+	}()
 }
 
 func (ctrl *Controller) distributeSkillAsync(sk syncmgr.SkillEntry, targetAgent string, targetEnv envscan.Environment, preferLink bool) {
@@ -1744,6 +1909,7 @@ func (ctrl *Controller) ensureSecurityConfigLoaded(force bool) {
 			Exists:         true,
 			ApprovalPolicy: "on-request",
 			SandboxMode:    "workspace-write",
+			WindowsSandbox: "unelevated",
 		}
 		st.ClaudeDirty = false
 		st.CodexDirty = false
@@ -1905,6 +2071,7 @@ func (ctrl *Controller) applySecurityPreset(preset syncmgr.SecurityPreset) {
 		st.CodexSec = next
 		if changed {
 			st.CodexDirty = true
+			ctrl.secRev.Bump()
 			ctrl.saveCodexSecurityAsync()
 		} else {
 			ctrl.toast(i18n.T("t_sec_preset_already_applied"), title, "info")
@@ -1915,6 +2082,7 @@ func (ctrl *Controller) applySecurityPreset(preset syncmgr.SecurityPreset) {
 	st.ClaudeSec = next
 	if changed {
 		st.ClaudeDirty = true
+		ctrl.secRev.Bump()
 		ctrl.saveClaudeSecurityAsync()
 	} else {
 		ctrl.toast(i18n.T("t_sec_preset_already_applied"), title, "info")

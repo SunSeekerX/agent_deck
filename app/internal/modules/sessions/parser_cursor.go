@@ -1,6 +1,8 @@
 package sessions
 
 import (
+	"bytes"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -270,7 +272,7 @@ func scanCursorVSCDB(env envscan.Environment, dbPath string, cache *scanCache) [
 		return nil
 	}
 
-	rows, err := db.Query("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%' LIMIT 500")
+	rows, err := db.Query("SELECT key, value FROM cursorDiskKV WHERE key >= 'composerData:' AND key < 'composerData;' LIMIT 500")
 	if err != nil {
 		return cache.fallbackMulti(env, cursorAgentID, dbPath)
 	}
@@ -507,8 +509,14 @@ func loadCursorVSCDB(meta SessionMeta, dbPath, composerID string) (SessionDetail
 	}
 
 	var messages []SessionMessage
-	// 优先按 fullConversationHeadersOnly 的顺序读取 bubbleId:<composerId>:<bubbleId>
+	// 优先按 fullConversationHeadersOnly 的顺序批量读取 bubbleId:<composerId>:<bubbleId>
 	if headers := asSlice(doc["fullConversationHeadersOnly"]); len(headers) > 0 {
+		type bubbleRef struct {
+			id  string
+			key string
+		}
+		refs := make([]bubbleRef, 0, len(headers))
+		keys := make([]string, 0, len(headers))
 		for _, rawHdr := range headers {
 			hdr := asMap(rawHdr)
 			if hdr == nil {
@@ -518,17 +526,23 @@ func loadCursorVSCDB(meta SessionMeta, dbPath, composerID string) (SessionDetail
 			if bubbleID == "" {
 				continue
 			}
-			var rawBubble []byte
 			key := "bubbleId:" + composerID + ":" + bubbleID
-			if err := db.QueryRow("SELECT value FROM cursorDiskKV WHERE key = ?", key).Scan(&rawBubble); err != nil {
-				continue
-			}
-			var bubble map[string]any
-			if json.Unmarshal(rawBubble, &bubble) != nil {
-				continue
-			}
-			if msg, ok := parseCursorBubble(bubbleID, bubble); ok {
-				messages = append(messages, msg)
+			refs = append(refs, bubbleRef{id: bubbleID, key: key})
+			keys = append(keys, key)
+		}
+		if byKey, qerr := loadCursorKVBatch(db, keys); qerr == nil {
+			for _, ref := range refs {
+				rawBubble, ok := byKey[ref.key]
+				if !ok {
+					continue
+				}
+				var bubble map[string]any
+				if json.Unmarshal(rawBubble, &bubble) != nil {
+					continue
+				}
+				if msg, ok := parseCursorBubble(ref.id, bubble); ok {
+					messages = append(messages, msg)
+				}
 			}
 		}
 	} else if conv := asSlice(doc["conversation"]); len(conv) > 0 {
@@ -540,8 +554,10 @@ func loadCursorVSCDB(meta SessionMeta, dbPath, composerID string) (SessionDetail
 			}
 		}
 	} else {
-		// 兜底：直接按前缀读取 bubbleId:<composerId>:%
-		rows, err := db.Query("SELECT key, value FROM cursorDiskKV WHERE key LIKE ?", "bubbleId:"+composerID+":%")
+		// 兜底：利用 B-Tree 前缀范围读取 bubbleId:<composerId>:*
+		prefix := "bubbleId:" + composerID + ":"
+		upperBound := prefix[:len(prefix)-1] + ";"
+		rows, err := db.Query("SELECT key, value FROM cursorDiskKV WHERE key >= ? AND key < ?", prefix, upperBound)
 		if err == nil {
 			type bItem struct {
 				ts  int64
@@ -619,4 +635,53 @@ func parseCursorBubble(bubbleID string, bubble map[string]any) (SessionMessage, 
 		Timestamp: ts,
 		Blocks:    blocks,
 	}, true
+}
+
+// loadCursorKVBatch 按每批至多 500 个键通过 IN 查询批量读取 cursorDiskKV，消除 N+1 逐条查询。
+func loadCursorKVBatch(db *sql.DB, keys []string) (map[string][]byte, error) {
+	result := make(map[string][]byte, len(keys))
+	if db == nil || len(keys) == 0 {
+		return result, nil
+	}
+	unique := make([]string, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		unique = append(unique, k)
+	}
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		end := start + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		args := make([]any, len(chunk))
+		for i, k := range chunk {
+			args[i] = k
+		}
+		query := "SELECT key, value FROM cursorDiskKV WHERE key IN (" + strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",") + ")"
+		rows, err := db.Query(query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var k string
+			var v []byte
+			if err := rows.Scan(&k, &v); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			result[k] = bytes.Clone(v)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return result, nil
 }

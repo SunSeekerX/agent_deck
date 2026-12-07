@@ -16,7 +16,7 @@ export interface AgentItem {
   wslSupport: boolean
 }
 
-export const SUPPORTED_AGENTS: AgentItem[] = [
+export const SUPPORTED_AGENTS = [
   // 8 Core Flagship Agents (Tier 1 Deep Integration)
   {
     id: 'claude',
@@ -454,4 +454,4 @@ export const SUPPORTED_AGENTS: AgentItem[] = [
     winSupport: true,
     wslSupport: true,
   },
-]
+] as const satisfies readonly AgentItem[]

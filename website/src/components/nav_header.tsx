@@ -15,12 +15,13 @@ import { useEffect, useRef, useState } from 'react'
 import {
   APP_LOCALES,
   APP_LOCALE_MAP,
-  pickZhOrEn,
   type AppLocaleCode,
   type LanguagePreference,
   type SiteCopyShape,
 } from '../data/locales_16'
 import { applyVersionText } from '../data/release_info'
+import { getLocaleDetails } from '../data/locale_details'
+import { LOCALE_LOAD_LABELS } from '../data/locale_load_labels'
 import {
   getThemePreset,
   THEME_PRESETS,
@@ -38,7 +39,9 @@ interface NavHeaderProps {
   version: string | null
   onChangeAppearance: (mode: AppearanceMode) => void
   onChangePreset: (preset: ThemePresetId) => void
-  onChangeLanguage: (lang: LanguagePreference) => void
+  onChangeLanguage: (lang: LanguagePreference) => Promise<boolean>
+  languageLoading: boolean
+  languageLoadFailed: boolean
   onEnterPure3D: () => void
 }
 
@@ -54,6 +57,8 @@ export function NavHeader({
   onChangeAppearance,
   onChangePreset,
   onChangeLanguage,
+  languageLoading,
+  languageLoadFailed,
   onEnterPure3D,
 }: NavHeaderProps) {
   const [mobileOpen, setMobileOpen] = useState(false)
@@ -62,6 +67,7 @@ export function NavHeader({
 
   const activePresetSpec = getThemePreset(themePreset)
   const activeLocaleMeta = APP_LOCALE_MAP[localeCode]
+  const details = getLocaleDetails(localeCode)
 
   useEffect(() => {
     const onPointerDown = (ev: MouseEvent) => {
@@ -121,7 +127,7 @@ export function NavHeader({
           </a>
 
           {/* Desktop links */}
-          <nav className="hidden items-center gap-1 xl:flex" aria-label="Primary navigation">
+          <nav className="hidden items-center gap-1 xl:flex" aria-label={details.accessibility.navigation}>
             {navItems.map((item) => (
               <a
                 key={item.href}
@@ -158,7 +164,7 @@ export function NavHeader({
             >
               <Palette className="h-3.5 w-3.5 shrink-0 text-[var(--accent-cyan)]" />
               <span className="hidden sm:inline">
-                {pickZhOrEn(localeCode, activePresetSpec.nameZh, activePresetSpec.nameEn)}
+                {details.themes[activePresetSpec.id]}
               </span>
               <span
                 className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/30"
@@ -172,7 +178,9 @@ export function NavHeader({
               type="button"
               onClick={() => setOpenMenu((m) => (m === 'lang' ? 'none' : 'lang'))}
               aria-expanded={openMenu === 'lang'}
-              aria-label="Language"
+              aria-label={details.accessibility.language}
+              data-action="language"
+              aria-busy={languageLoading}
               className={`inline-flex h-9 shrink-0 items-center gap-1 rounded-xl border px-2 text-[12px] font-semibold transition-colors sm:gap-1.5 sm:px-2.5 ${
                 openMenu === 'lang'
                   ? 'border-[var(--border-active)] bg-[var(--bg-elevated)] text-[var(--accent-cyan)]'
@@ -198,7 +206,8 @@ export function NavHeader({
                 setOpenMenu('none')
                 setMobileOpen((prev) => !prev)
               }}
-              aria-label="Toggle menu"
+              aria-label={details.accessibility.menu}
+              data-action="menu"
               className="inline-flex h-9 shrink-0 items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-pill)] px-2 text-[12px] font-semibold text-[var(--text-primary)] sm:px-2.5 xl:hidden"
             >
               {mobileOpen ? <X className="h-4 w-4 shrink-0" /> : <Menu className="h-4 w-4 shrink-0" />}
@@ -274,7 +283,7 @@ export function NavHeader({
                                 />
                               </span>
                               <span className="truncate text-[12px] font-bold text-[var(--text-primary)]">
-                                {pickZhOrEn(localeCode, p.nameZh, p.nameEn)}
+                                {details.themes[p.id]}
                               </span>
                             </div>
                             {active && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-cyan)]" />}
@@ -296,11 +305,18 @@ export function NavHeader({
         {/* 16-Language Native Picker Popover */}
         {openMenu === 'lang' && (
           <div className="glass-panel-strong absolute end-0 mt-2 w-[calc(100vw-1.5rem)] max-w-[390px] rounded-2xl border border-[var(--border-hover)] p-3.5 shadow-2xl">
+            {languageLoadFailed && (
+              <div role="alert" className="mb-3 text-sm text-[var(--text-primary)]">
+                <p>{LOCALE_LOAD_LABELS[localeCode].error}</p>
+                <button type="button" className="btn-brand mt-2 rounded-lg px-3 py-2" onClick={() => window.location.reload()}>
+                  {LOCALE_LOAD_LABELS[localeCode].reload}
+                </button>
+              </div>
+            )}
             <button
               type="button"
-              onClick={() => {
-                onChangeLanguage('auto')
-                setOpenMenu('none')
+              onClick={async () => {
+                if (await onChangeLanguage('auto')) setOpenMenu('none')
               }}
               className={`mb-2.5 flex w-full items-center justify-between rounded-xl border px-3 py-2 text-[12.5px] font-bold transition-colors ${
                 languagePref === 'auto'
@@ -319,9 +335,8 @@ export function NavHeader({
                   <button
                     key={loc.code}
                     type="button"
-                    onClick={() => {
-                      onChangeLanguage(loc.code)
-                      setOpenMenu('none')
+                    onClick={async () => {
+                      if (await onChangeLanguage(loc.code)) setOpenMenu('none')
                     }}
                     className={`flex items-center justify-between rounded-xl border px-2.5 py-2 text-left transition-all ${
                       active

@@ -3,7 +3,6 @@ package registry
 import (
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -89,24 +88,32 @@ func discoverSingleAgent(
 	override := resolveAgentOverride(env, spec.ID, pathOverrides)
 	files := make([]DiscoveredFile, 0, len(spec.ConfigFiles))
 	primaryPath := ""
+	primaryShared := false
 	anyExists := false
+	anyOwnFileExists := false
 
 	for _, cf := range spec.ConfigFiles {
 		df := probeConfigFile(env, cf, override)
 		if df.Exists {
 			anyExists = true
+			if !cf.SharedWithSibling {
+				anyOwnFileExists = true
+			}
 		}
 		if cf.Primary && primaryPath == "" {
 			primaryPath = df.AbsPath
+			primaryShared = cf.SharedWithSibling
 		}
 		files = append(files, df)
 	}
 	if primaryPath == "" && len(files) > 0 {
 		primaryPath = files[0].AbsPath
+		primaryShared = files[0].Spec.SharedWithSibling
 	}
 
 	isHostEnv := isHostEnvironment(env, realHomeClean)
 	isExtension := strings.EqualFold(strings.TrimSpace(spec.Category), "Extension")
+	isDeskOrIDE := isDesktopOrIDECategory(spec.Category)
 	var runningPIDs []int
 	if isHostEnv && len(spec.ProcessNames) > 0 {
 		runningPIDs = matchRunningPIDsForSpec(procSnapshot, spec)
@@ -114,16 +121,28 @@ func discoverSingleAgent(
 
 	probe := probeAgentInstallRuntime(env, spec, files, primaryPath, runningPIDs, isHostEnv, procSnapshot, appSnapshot)
 
-	// 插件类 Agent（如 Cline / Roo / Continue）共用宿主编辑器进程（Code.exe），绝不能把宿主运行或安装当成插件已安装证据
-	installed := anyExists
-	if !installed && probe.HasCLI {
-		installed = true
-	}
-	if !installed && !isExtension {
-		installed = len(runningPIDs) > 0 || probe.HasDesktopApp
-	}
-	if !installed {
-		installed = detectInstalledByDirsOrCLI(env, spec, primaryPath, isHostEnv)
+	// 严格单形态安装判定：
+	// 1) IDE/Desktop 在非宿主环境（如 WSL/SSH）绝不因为兄弟 CLI 的共享配置被误判已安装（除非用户显式路径覆盖且自有文件存在）；
+	// 2) IDE/Desktop 在宿主环境仅凭自身专属配置、真实桌面程序或运行中桌面进程判定，绝不受兄弟 CLI 共享配置污染；
+	// 3) 插件类 Agent（如 Cline / Roo / Continue）共用宿主编辑器进程（Code.exe），绝不能把宿主运行或安装当成插件已安装证据。
+	var installed bool
+	if isDeskOrIDE {
+		if !isHostEnv {
+			installed = override != "" && anyOwnFileExists
+		} else {
+			installed = anyOwnFileExists || probe.HasDesktopApp || len(runningPIDs) > 0
+		}
+	} else {
+		installed = anyOwnFileExists || (override != "" && anyExists)
+		if !installed && probe.HasCLI {
+			installed = true
+		}
+		if !installed && !isExtension {
+			installed = len(runningPIDs) > 0 || probe.HasDesktopApp
+		}
+		if !installed {
+			installed = detectInstalledByDirsOrCLI(env, spec, primaryPath, primaryShared, isHostEnv)
+		}
 	}
 	if !installed {
 		runningPIDs = nil
@@ -341,21 +360,26 @@ func joinSpecPath(env envscan.Environment, baseDir, relPath string) string {
 	}
 }
 
-func detectInstalledByDirsOrCLI(env envscan.Environment, spec AgentSpec, primaryPath string, isHostEnv bool) bool {
-	if spec.ID == "antigravity" {
-		if isExistingDir(env.JoinHome(".gemini", "antigravity-cli")) || isExistingDir(env.JoinHome(".gemini", "antigravity")) {
-			return true
-		}
-	} else if spec.ID != "gemini" && primaryPath != "" {
-		parent := filepath.Dir(primaryPath)
-		if isDedicatedAgentDir(parent, env) && isExistingDir(parent) {
-			return true
-		}
+func detectInstalledByDirsOrCLI(env envscan.Environment, spec AgentSpec, primaryPath string, primaryShared bool, _ bool) bool {
+	if isDesktopOrIDECategory(spec.Category) {
+		return false
 	}
-
-	if isHostEnv && strings.TrimSpace(spec.CLICommand) != "" {
-		if _, err := exec.LookPath(spec.CLICommand); err == nil {
-			return true
+	switch spec.ID {
+	case "antigravity_cli":
+		// ~/.gemini/antigravity 由 Antigravity IDE 使用，绝不能作为 CLI 已安装依据
+		return isExistingDir(env.JoinHome(".gemini", "antigravity-cli"))
+	case "kiro_cli":
+		return kiroCLIDBPath(env) != ""
+	case "gemini", "cursor_cli", "zcode_cli":
+		// 这些 CLI 与兄弟 IDE/桌面端共享父目录（如 ~/.gemini、~/.cursor、~/.zcode），
+		// 绝不能凭父目录存在误判 CLI 已安装，必须依赖专属配置文件或真实 CLI 可执行文件探测。
+		return false
+	default:
+		if !primaryShared && primaryPath != "" {
+			parent := filepath.Dir(primaryPath)
+			if isDedicatedAgentDir(parent, env) && isExistingDir(parent) {
+				return true
+			}
 		}
 	}
 	return false
@@ -448,13 +472,65 @@ func isExistingDir(p string) bool {
 }
 
 func cleanComparePath(p string) string {
+	return cleanComparePathForOS(p, runtime.GOOS == "windows")
+}
+
+func cleanComparePathForOS(p string, isWindows bool) string {
 	trimmed := strings.TrimSpace(p)
 	if trimmed == "" {
 		return ""
 	}
-	clean := filepath.Clean(trimmed)
-	if runtime.GOOS == "windows" {
-		return strings.ToLower(clean)
+	if isWindows {
+		// WSL UNC 路径（\\wsl.localhost\<distro>\...、\\wsl$\<distro>\... 或 \\?\UNC\wsl...）
+		// 映射到区分大小写的 Linux ext4 文件系统：仅对 UNC 主机名与发行版名小写归一，
+		// 严格保留 Linux 路径尾段大小写，避免 /home/Alice 与 /home/alice 共享缓存键或被错误去重。
+		if wslKey, ok := normalizeWSLUNCComparePath(trimmed); ok {
+			return wslKey
+		}
+		// POSIX 绝对路径（如 /home/Alice/...）保持原样大小写。
+		if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") {
+			return filepath.Clean(trimmed)
+		}
+		return strings.ToLower(filepath.Clean(trimmed))
 	}
-	return clean
+	return filepath.Clean(trimmed)
+}
+
+func normalizeWSLUNCComparePath(raw string) (string, bool) {
+	norm := strings.ReplaceAll(strings.TrimSpace(raw), "/", `\`)
+	low := strings.ToLower(norm)
+	var host, rest string
+	switch {
+	case strings.HasPrefix(low, `\\?\unc\wsl.localhost\`):
+		host = `\\wsl.localhost\`
+		rest = norm[len(`\\?\unc\wsl.localhost\`):]
+	case strings.HasPrefix(low, `\\?\unc\wsl$\`):
+		host = `\\wsl$\`
+		rest = norm[len(`\\?\unc\wsl$\`):]
+	case strings.HasPrefix(low, `\\wsl.localhost\`):
+		host = `\\wsl.localhost\`
+		rest = norm[len(`\\wsl.localhost\`):]
+	case strings.HasPrefix(low, `\\wsl$\`):
+		host = `\\wsl$\`
+		rest = norm[len(`\\wsl$\`):]
+	default:
+		return "", false
+	}
+	rest = strings.TrimLeft(rest, `\`)
+	if rest == "" {
+		return strings.TrimRight(host, `\`), true
+	}
+	sep := strings.IndexByte(rest, '\\')
+	if sep < 0 {
+		return host + strings.ToLower(rest), true
+	}
+	distro := strings.ToLower(rest[:sep])
+	tail := rest[sep+1:]
+	// 规范化 Linux 尾段中的 "." / ".." 与多余分隔符，同时保持所有路径段大小写不变。
+	cleanTail := strings.ReplaceAll(filepath.Clean("/"+strings.ReplaceAll(tail, `\`, "/")), "/", `\`)
+	cleanTail = strings.TrimLeft(cleanTail, `\`)
+	if cleanTail == "" {
+		return host + distro, true
+	}
+	return host + distro + `\` + cleanTail, true
 }

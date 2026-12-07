@@ -11,6 +11,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
 	envmgr "agent_deck/internal/modules/env_manager"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -219,7 +220,7 @@ func (m *Module) ignoreDoctorEnvVar(name string) {
 }
 
 // renderEnvDoctorCard 在环境管理工具链与安装体检页签中嵌入「安装医生」卡片，检查并修复 PowerShell 执行策略与冲突 Agent 环境变量
-func (m *Module) renderEnvDoctorCard(c *ui.Context, p uikit.Palette, curEnv envscan.Environment, targetID string, rep *envmgr.EnvReport) {
+func (m *Module) renderEnvDoctorCard(p uikit.Palette, curEnv envscan.Environment, targetID string, rep *envmgr.EnvReport) {
 	m.ensureEnvDoctorScanned(curEnv, targetID, rep)
 	dr := m.doctor.Report
 
@@ -242,37 +243,42 @@ func (m *Module) renderEnvDoctorCard(c *ui.Context, p uikit.Palette, curEnv envs
 		}
 	}
 
-	ui.Column(c.Key("env-doctor-card-"+curEnv.ID)).Padding(10, 14).Gap(7).Radius(11).
-		Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-			ui.Icon(c, uikit.IconShield).Size(15, 15).TextColor(p.Accent).Shrink(0)
-			ui.Text(c, i18n.T("t_env_doctor_title")).FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text)
+	ui.Column().Key("env-doctor-card-"+curEnv.ID).Style(s.Padding(10, 14), s.Gap(7), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+
+			ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Accent), s.NoShrink(true))
+
+			ui.Text(i18n.T("t_env_doctor_title")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
 			if m.doctor.Busy {
-				uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.T("t_env_doctor_checking"))
+				uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.T("t_env_doctor_checking"))
 			} else if !m.doctor.Scanned {
-				uikit.RenderBadge(c, p, p.SurfaceSub, p.TextMuted, i18n.T("t_env_doctor_pending"))
+				uikit.RenderBadge(p, p.SurfaceSub, p.TextMuted, i18n.T("t_env_doctor_pending"))
 			} else if issueCount == 0 && len(dr.Conflicts) == 0 {
-				uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_env_doctor_healthy"))
+				uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_env_doctor_healthy"))
 			} else {
 				totalIssues := issueCount
 				if totalIssues == 0 {
 					totalIssues = len(dr.Conflicts)
 				}
-				uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.Tf("t_env_doctor_issues_badge", i18n.Args{"count": totalIssues}))
+				uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.Tf("t_env_doctor_issues_badge", i18n.Args{"count": totalIssues}))
 			}
-			ui.Spacer(c)
-			if uikit.RenderPillButton(c, p, "env-doc-recheck", uikit.IconRefresh, i18n.T("t_env_doctor_btn_recheck"), false) && !m.doctor.Busy {
-				m.runEnvDoctorAsync(curEnv, targetID, rep)
-			}
+			ui.Spacer()
+			uikit.RenderPillButton(p, "env-doc-recheck", uikit.IconRefresh, i18n.T("t_env_doctor_btn_recheck"), false, func() {
+				if !m.doctor.Busy {
+					m.runEnvDoctorAsync(curEnv, targetID, rep)
+				}
+			})
+
 		})
 
-		ui.Text(c, i18n.T("t_env_doctor_desc")).FontSize(p.FS(11)).TextColor(p.TextSecondary)
+		ui.Text(i18n.T("t_env_doctor_desc")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary))
 
 		if m.doctor.Busy && !m.doctor.Scanned {
 			return
 		}
 
 		// 1. PowerShell 执行策略检查与一键修复（仅 Windows 环境展示）
+
 		if curEnv.Kind == envscan.KindWindows && (psCheck != nil || dr.PSExecutionPolicy != "") {
 			psOK := psCheck == nil || psCheck.Severity == envmgr.DoctorOK
 			psBg, psFg := p.SuccessSoft, p.Success
@@ -283,45 +289,57 @@ func (m *Module) renderEnvDoctorCard(c *ui.Context, p uikit.Palette, curEnv envs
 			if psCheck != nil && psCheck.Detail != "" {
 				psDetail = psCheck.Detail
 			}
-			ui.Row(c).FillWidth().Padding(7, 10).Gap(8).Radius(8).AlignItems(ui.Center).Wrap().
-				Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-				ui.Box(c).Size(7, 7).Radius(99).Background(psFg).Shrink(0)
-				ui.Column(c).Grow(1).MinWidth(180).Gap(2).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-						ui.Text(c, i18n.T("t_doctor_ps_policy_title")).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Text)
+
+			ui.Row().Style(s.Width(s.Fill), s.Padding(7, 10), s.Gap(8), s.Radius(8), s.Align(s.Center), s.Wrap(true), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+
+				ui.Box().Style(uikit.SizeAttr(7, 7), s.Radius(99), s.Background(psFg), s.NoShrink(true))
+				ui.Column().Style(s.Grow(1), s.MinWidth(180), s.Gap(2)).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+
+						ui.Text(i18n.T("t_doctor_ps_policy_title")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
 						if dr.PSExecutionPolicy != "" {
-							uikit.RenderTinyTag(c, p, psBg, psFg, dr.PSExecutionPolicy)
+							uikit.RenderTinyTag(p, psBg, psFg, dr.PSExecutionPolicy)
 						}
 					})
-					ui.Text(c, psDetail).FontSize(p.FS(11)).TextColor(p.TextSecondary)
+
+					ui.Text(psDetail).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary))
 				})
 				if !psOK {
 					fixLbl := i18n.T("t_env_doctor_btn_fix_ps")
 					if m.doctor.Fixing {
 						fixLbl = i18n.T("t_env_doctor_fixing")
 					}
-					if uikit.RenderPrimaryAction(c, p, "env-doc-fix-ps", uikit.IconBolt, fixLbl) && !m.doctor.Fixing {
-						m.fixEnvDoctorPSPolicyAsync(curEnv, targetID)
-					}
+					uikit.RenderPrimaryAction(p, "env-doc-fix-ps", uikit.IconBolt, fixLbl, func() {
+						if !m.doctor.Fixing {
+							m.fixEnvDoctorPSPolicyAsync(curEnv, targetID)
+						}
+					})
+
 				}
 			})
 		}
 
 		// 2. 冲突 Agent 环境变量检查与带备份清理
+
 		if len(dr.Conflicts) == 0 {
-			ui.Row(c).FillWidth().Padding(7, 10).Gap(8).Radius(8).AlignItems(ui.Center).
-				Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-				ui.Box(c).Size(7, 7).Radius(99).Background(p.Success).Shrink(0)
-				ui.Text(c, i18n.T("t_doctor_env_conflicts_title")).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Text)
-				ui.Text(c, i18n.T("t_doctor_env_conflicts_ok")).FontSize(p.FS(11)).TextColor(p.TextSecondary).Grow(1)
+
+			ui.Row().Style(s.Width(s.Fill), s.Padding(7, 10), s.Gap(8), s.Radius(8), s.Align(s.Center), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+
+				ui.Box().Style(uikit.SizeAttr(7, 7), s.Radius(99), s.Background(p.Success), s.NoShrink(true))
+
+				ui.Text(i18n.T("t_doctor_env_conflicts_title")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+
+				ui.Text(i18n.T("t_doctor_env_conflicts_ok")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary), s.Grow(1))
 			})
 		} else {
-			ui.Column(c).FillWidth().Padding(8, 10).Gap(6).Radius(8).
-				Background(p.WarningSoft).Border(1, p.Warning.Alpha(0.35)).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-					ui.Icon(c, uikit.IconAlert).Size(14, 14).TextColor(p.Warning).Shrink(0)
-					ui.Text(c, i18n.Tf("t_env_doctor_conflicts_header", i18n.Args{"count": len(dr.Conflicts)})).
-						FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
+
+			ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(6), s.Radius(8), s.Background(p.WarningSoft), s.BorderWidth(1), s.BorderColor(p.Warning.Alpha(0.35))).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+
+					ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(14, 14), s.TextColor(p.Warning), s.NoShrink(true))
+
+					ui.Text(i18n.Tf("t_env_doctor_conflicts_header", i18n.Args{"count": len(dr.Conflicts)})).
+						Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
 					toClean := cleanableConflicts
 					if len(toClean) == 0 {
 						toClean = dr.Conflicts
@@ -331,26 +349,32 @@ func (m *Module) renderEnvDoctorCard(c *ui.Context, p uikit.Palette, curEnv envs
 						if m.doctor.Fixing {
 							cleanLbl = i18n.T("t_env_doctor_fixing")
 						}
-						if uikit.RenderPrimaryAction(c, p, "env-doc-clean-env", uikit.IconTrash, cleanLbl) && !m.doctor.Fixing {
-							m.cleanEnvDoctorConflictsAsync(curEnv, targetID, toClean)
-						}
+						uikit.RenderPrimaryAction(p, "env-doc-clean-env", uikit.IconTrash, cleanLbl, func() {
+							if !m.doctor.Fixing {
+								m.cleanEnvDoctorConflictsAsync(curEnv, targetID, toClean)
+							}
+						})
+
 					}
 				})
 				for idx, cf := range dr.Conflicts {
 					cfCopy := cf
-					ui.Row(c.Key(fmt.Sprintf("env-doc-cf-%d-%s", idx, cfCopy.Name))).FillWidth().Padding(5, 8).Gap(6).Radius(6).
-						AlignItems(ui.Center).Background(p.Card).Border(1, p.Border).Wrap().Children(func() {
-						ui.Text(c, cfCopy.Name).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoFW(600)).TextColor(p.Text).Direction(ui.LeftToRight)
-						uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextMuted, string(cfCopy.Scope))
+
+					ui.Row().Key(fmt.Sprintf("env-doc-cf-%d-%s", idx, cfCopy.Name)).Style(s.Width(s.Fill), s.Padding(5, 8), s.Gap(6), s.Radius(6), s.Align(s.Center), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Wrap(true)).Children(func() {
+
+						ui.Text(cfCopy.Name).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(600))), s.TextColor(p.Text)).Direction(ui.LeftToRight)
+						uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, string(cfCopy.Scope))
 						if cfCopy.MaskedValue != "" {
-							ui.Text(c, cfCopy.MaskedValue).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextSecondary).Direction(ui.LeftToRight).Grow(1).SingleLine()
+
+							ui.Text(cfCopy.MaskedValue).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
 						} else {
-							ui.Spacer(c)
+							ui.Spacer()
 						}
-						if uikit.RenderPillButton(c, p, fmt.Sprintf("env-doc-ign-%d", idx), nil, i18n.T("t_env_doctor_btn_ignore"), false) {
+						uikit.RenderPillButton(p, fmt.Sprintf("env-doc-ign-%d", idx), nil, i18n.T("t_env_doctor_btn_ignore"), false, func() {
 							m.ignoreDoctorEnvVar(cfCopy.Name)
 							m.runEnvDoctorAsync(curEnv, targetID, rep)
-						}
+						})
+
 					})
 				}
 			})

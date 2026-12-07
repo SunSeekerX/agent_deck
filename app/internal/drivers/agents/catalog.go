@@ -2,15 +2,18 @@ package registry
 
 import (
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"agent_deck/internal/core/config"
+	"agent_deck/internal/drivers/agents/contract"
 	"agent_deck/internal/kit/formats"
 	"agent_deck/internal/kit/i18n"
 )
 
-// builtinCatalog 维护 31 个主流 AI Agent（含 CLI / IDE / 桌面端 / VS Code 等编辑器插件）的官方配置规格
+// builtinCatalog 维护 39 个主流 AI Agent（严格区分单形态 CLI / IDE / 桌面端 / 编辑器插件）的官方配置规格
 var builtinCatalog = []AgentSpec{
-	// 第一梯队：8 个核心主力 Agent
+	// 第一梯队：11 个核心主力 Agent（IDE 与 CLI 各自独立成项，杜绝混合形态）
 	{
 		ID:             "claude",
 		Name:           "Claude Code",
@@ -68,8 +71,8 @@ var builtinCatalog = []AgentSpec{
 		Tier:           TierCore,
 		Protocol:       appcfg.ProtocolOpenAIResponses,
 		ReloadKind:     ReloadCLIRestart,
-		ReloadHint:     "配置已保存，下次启动 Codex CLI 会话时加载最新 config.toml 与 auth.json；若正在运行 ChatGPT Desktop、Codex 后台守护进程或 VS Code 插件，需重启后生效",
-		ProcessNames:   []string{"codex.exe", "codex", "ChatGPT.exe", "Codex.exe"},
+		ReloadHint:     "配置已保存，下次启动 Codex CLI 会话时加载最新 config.toml 与 auth.json；若同时运行 Codex Desktop 或 VS Code 插件，需重载后生效",
+		ProcessNames:   []string{"codex.exe", "codex"},
 		CLICommand:     "codex",
 		ResumeTemplate: "codex resume {{session_id}}",
 		Description:    "OpenAI 官方开源 Rust 终端编程智能体，原生对齐 OpenAI Responses 协议、沙箱执行与多供应商路由。",
@@ -77,32 +80,35 @@ var builtinCatalog = []AgentSpec{
 		RepoURL:        "https://github.com/openai/codex",
 		ConfigFiles: []ConfigFileSpec{
 			{
-				Role:            "config",
-				Label:           "主配置 (config.toml)",
-				RelPath:         ".codex/config.toml",
-				BaseDir:         "home",
-				Format:          formats.FormatTOML,
-				Editable:        true,
-				ContainsSecrets: false,
-				Primary:         true,
+				Role:              "config",
+				Label:             "主配置 (config.toml)",
+				RelPath:           ".codex/config.toml",
+				BaseDir:           "home",
+				Format:            formats.FormatTOML,
+				Editable:          true,
+				ContainsSecrets:   false,
+				Primary:           true,
+				SharedWithSibling: true,
 			},
 			{
-				Role:            "auth",
-				Label:           "认证凭据 (auth.json)",
-				RelPath:         ".codex/auth.json",
-				BaseDir:         "home",
-				Format:          formats.FormatJSON,
-				Editable:        true,
-				ContainsSecrets: true,
+				Role:              "auth",
+				Label:             "认证凭据 (auth.json)",
+				RelPath:           ".codex/auth.json",
+				BaseDir:           "home",
+				Format:            formats.FormatJSON,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
 			},
 			{
-				Role:            "rules",
-				Label:           "全局指令 (AGENTS.md)",
-				RelPath:         ".codex/AGENTS.md",
-				BaseDir:         "home",
-				Format:          formats.FormatMarkdown,
-				Editable:        true,
-				ContainsSecrets: false,
+				Role:              "rules",
+				Label:             "全局指令 (AGENTS.md)",
+				RelPath:           ".codex/AGENTS.md",
+				BaseDir:           "home",
+				Format:            formats.FormatMarkdown,
+				Editable:          true,
+				ContainsSecrets:   false,
+				SharedWithSibling: true,
 			},
 		},
 		RulesPath:     ".codex/AGENTS.md",
@@ -200,48 +206,51 @@ var builtinCatalog = []AgentSpec{
 	},
 	{
 		ID:             "opencode",
-		Name:           "OpenCode",
+		Name:           "OpenCode CLI",
 		Vendor:         "Anomaly",
 		Category:       "CLI",
 		Tier:           TierCore,
 		Protocol:       appcfg.ProtocolOpenAIChat,
 		ReloadKind:     ReloadCLIRestart,
-		ReloadHint:     "配置已保存，重新启动 OpenCode 会话后加载更新后的 opencode.json[c]",
+		ReloadHint:     "配置已保存，重新启动 OpenCode CLI 会话后加载更新后的 opencode.json[c]",
 		ProcessNames:   []string{"opencode.exe", "opencode"},
 		CLICommand:     "opencode",
 		ResumeTemplate: "opencode -s {{session_id}}",
-		Description:    "开源多模型终端编程智能体，支持 75+ 模型供应商、LSP 集成、JSONC 注释配置与 SQLite 本地会话库。",
+		Description:    "开源多模型终端编程智能体（CLI），支持 75+ 模型供应商、LSP 集成、JSONC 注释配置与 SQLite 本地会话库。",
 		Homepage:       "https://opencode.ai",
 		RepoURL:        "https://github.com/anomalyco/opencode",
 		ConfigFiles: []ConfigFileSpec{
 			{
-				Role:            "config",
-				Label:           "主配置 (opencode.jsonc)",
-				RelPath:         "opencode/opencode.jsonc",
-				BaseDir:         "xdg_config",
-				AltRelPaths:     []string{"opencode/opencode.json", "opencode/config.json"},
-				Format:          formats.FormatJSONC,
-				Editable:        true,
-				ContainsSecrets: true,
-				Primary:         true,
+				Role:              "config",
+				Label:             "主配置 (opencode.jsonc)",
+				RelPath:           "opencode/opencode.jsonc",
+				BaseDir:           "xdg_config",
+				AltRelPaths:       []string{"opencode/opencode.json", "opencode/config.json"},
+				Format:            formats.FormatJSONC,
+				Editable:          true,
+				ContainsSecrets:   true,
+				Primary:           true,
+				SharedWithSibling: true,
 			},
 			{
-				Role:            "auth",
-				Label:           "凭据缓存 (auth.json)",
-				RelPath:         "opencode/auth.json",
-				BaseDir:         "xdg_data",
-				Format:          formats.FormatJSON,
-				Editable:        true,
-				ContainsSecrets: true,
+				Role:              "auth",
+				Label:             "凭据缓存 (auth.json)",
+				RelPath:           "opencode/auth.json",
+				BaseDir:           "xdg_data",
+				Format:            formats.FormatJSON,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
 			},
 			{
-				Role:            "rules",
-				Label:           "全局指令 (AGENTS.md)",
-				RelPath:         "opencode/AGENTS.md",
-				BaseDir:         "xdg_config",
-				Format:          formats.FormatMarkdown,
-				Editable:        true,
-				ContainsSecrets: false,
+				Role:              "rules",
+				Label:             "全局指令 (AGENTS.md)",
+				RelPath:           "opencode/AGENTS.md",
+				BaseDir:           "xdg_config",
+				Format:            formats.FormatMarkdown,
+				Editable:          true,
+				ContainsSecrets:   false,
+				SharedWithSibling: true,
 			},
 		},
 		RulesPath:     ".config/opencode/AGENTS.md",
@@ -250,18 +259,68 @@ var builtinCatalog = []AgentSpec{
 	},
 	{
 		ID:             "kiro",
-		Name:           "Kiro",
+		Name:           "Kiro IDE",
 		Vendor:         "AWS",
 		Category:       "IDE",
 		Tier:           TierCore,
 		Protocol:       appcfg.ProtocolAnthropicMessages,
 		ReloadKind:     ReloadHot,
-		ReloadHint:     "Kiro 自动监听 settings 与 mcp.json 变更，无需重启客户端",
-		ProcessNames:   []string{"Kiro.exe", "kiro.exe", "kiro", "kiro-cli.exe", "kiro-cli"},
+		ReloadHint:     "Kiro IDE 自动热加载 settings.json 与 mcp.json；切换 OAuth 账号后建议重启 Kiro IDE",
+		ProcessNames:   []string{"Kiro.exe", "kiro.exe"},
+		CLICommand:     "",
+		ResumeTemplate: "",
+		Description:    "AWS 推出的规范驱动（Spec-Driven）桌面 AI IDE，支持 Steering 引导规则、Hooks、MCP 热加载与独立 OAuth 登录态。",
+		Homepage:       "https://kiro.dev",
+		ConfigFiles: []ConfigFileSpec{
+			{
+				Role:            "ide_settings",
+				Label:           "IDE 用户设置 (settings.json)",
+				RelPath:         "Kiro/User/settings.json",
+				BaseDir:         "appdata",
+				Format:          formats.FormatJSONC,
+				Editable:        true,
+				ContainsSecrets: false,
+				Primary:         true,
+			},
+			{
+				Role:              "mcp",
+				Label:             "MCP 配置 (mcp.json)",
+				RelPath:           ".kiro/settings/mcp.json",
+				BaseDir:           "home",
+				Format:            formats.FormatJSON,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
+			},
+			{
+				Role:              "rules",
+				Label:             "引导规则 (steering)",
+				RelPath:           ".kiro/steering/global.md",
+				BaseDir:           "home",
+				Format:            formats.FormatMarkdown,
+				Editable:          true,
+				ContainsSecrets:   false,
+				SharedWithSibling: true,
+			},
+		},
+		RulesPath:     ".kiro/steering",
+		SkillsRelPath: ".kiro/skills",
+		MCPTarget:     true,
+	},
+	{
+		ID:             "kiro_cli",
+		Name:           "Kiro CLI",
+		Vendor:         "AWS",
+		Category:       "CLI",
+		Tier:           TierCore,
+		Protocol:       appcfg.ProtocolAnthropicMessages,
+		ReloadKind:     ReloadCLIRestart,
+		ReloadHint:     "配置已保存，重新启动 kiro-cli 会话后加载最新 cli.json 与认证状态",
+		ProcessNames:   []string{"kiro-cli.exe", "kiro-cli"},
 		CLICommand:     "kiro-cli",
 		ResumeTemplate: "kiro-cli chat --resume-id {{session_id}}",
-		Description:    "AWS 推出的规范驱动（Spec-Driven）AI IDE 与 CLI 工具，支持 Steering 引导规则、Hooks 与 MCP 热加载。",
-		Homepage:       "https://kiro.dev",
+		Description:    "AWS 官方终端编程智能体（kiro-cli），独立维护 CLI 版本通道与 SQLite 登录态，与 Kiro IDE 共享 MCP 与 Steering 规则。",
+		Homepage:       "https://kiro.dev/cli",
 		ConfigFiles: []ConfigFileSpec{
 			{
 				Role:            "settings",
@@ -275,31 +334,24 @@ var builtinCatalog = []AgentSpec{
 				Primary:         true,
 			},
 			{
-				Role:            "mcp",
-				Label:           "MCP 配置 (mcp.json)",
-				RelPath:         ".kiro/settings/mcp.json",
-				BaseDir:         "home",
-				Format:          formats.FormatJSON,
-				Editable:        true,
-				ContainsSecrets: true,
+				Role:              "mcp",
+				Label:             "MCP 配置 (mcp.json)",
+				RelPath:           ".kiro/settings/mcp.json",
+				BaseDir:           "home",
+				Format:            formats.FormatJSON,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
 			},
 			{
-				Role:            "ide_settings",
-				Label:           "IDE 用户设置 (settings.json)",
-				RelPath:         "Kiro/User/settings.json",
-				BaseDir:         "appdata",
-				Format:          formats.FormatJSONC,
-				Editable:        true,
-				ContainsSecrets: false,
-			},
-			{
-				Role:            "rules",
-				Label:           "引导规则 (steering)",
-				RelPath:         ".kiro/steering/global.md",
-				BaseDir:         "home",
-				Format:          formats.FormatMarkdown,
-				Editable:        true,
-				ContainsSecrets: false,
+				Role:              "rules",
+				Label:             "引导规则 (steering)",
+				RelPath:           ".kiro/steering/global.md",
+				BaseDir:           "home",
+				Format:            formats.FormatMarkdown,
+				Editable:          true,
+				ContainsSecrets:   false,
+				SharedWithSibling: true,
 			},
 		},
 		RulesPath:     ".kiro/steering",
@@ -308,17 +360,17 @@ var builtinCatalog = []AgentSpec{
 	},
 	{
 		ID:             "cursor",
-		Name:           "Cursor",
+		Name:           "Cursor IDE",
 		Vendor:         "Anysphere",
 		Category:       "IDE",
 		Tier:           TierCore,
 		Protocol:       appcfg.ProtocolOpenAIChat,
 		ReloadKind:     ReloadHot,
-		ReloadHint:     "Cursor 自动热加载 settings.json 与 mcp.json，部分插件设置需重载窗口",
+		ReloadHint:     "Cursor IDE 自动热加载 settings.json 与 mcp.json，部分扩展设置需重载窗口",
 		ProcessNames:   []string{"Cursor.exe", "cursor"},
-		CLICommand:     "cursor",
-		ResumeTemplate: "cursor .",
-		Description:    "Anysphere 打造的 AI 原生代码编辑器与 CLI 智能体，支持多模型 Composer、规则目录与 MCP 扩展。",
+		CLICommand:     "",
+		ResumeTemplate: "",
+		Description:    "Anysphere 打造的 AI 原生桌面代码编辑器，支持多模型 Composer、规则目录与 MCP 扩展。",
 		Homepage:       "https://www.cursor.com",
 		ConfigFiles: []ConfigFileSpec{
 			{
@@ -332,14 +384,36 @@ var builtinCatalog = []AgentSpec{
 				Primary:         true,
 			},
 			{
-				Role:            "mcp",
-				Label:           "MCP 配置 (mcp.json)",
-				RelPath:         ".cursor/mcp.json",
-				BaseDir:         "home",
-				Format:          formats.FormatJSON,
-				Editable:        true,
-				ContainsSecrets: true,
+				Role:              "mcp",
+				Label:             "MCP 配置 (mcp.json)",
+				RelPath:           ".cursor/mcp.json",
+				BaseDir:           "home",
+				Format:            formats.FormatJSON,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
 			},
+		},
+		RulesPath:     ".cursor/rules",
+		SkillsRelPath: ".cursor/skills",
+		MCPTarget:     true,
+	},
+	{
+		ID:                "cursor_cli",
+		Name:              "Cursor CLI",
+		Vendor:            "Anysphere",
+		Category:          "CLI",
+		Tier:              TierCore,
+		Protocol:          appcfg.ProtocolOpenAIChat,
+		ReloadKind:        ReloadCLIRestart,
+		ReloadHint:        "配置已保存，下次启动 cursor-agent 会话后加载最新 cli-config.json 与环境变量",
+		ProcessNames:      []string{"cursor-agent.exe", "cursor-agent"},
+		CLICommand:        "cursor-agent",
+		CLICommandAliases: []string{"agent"},
+		ResumeTemplate:    "cursor-agent --resume {{session_id}}",
+		Description:       "Anysphere 官方终端编程智能体（cursor-agent / agent），独立支持自更新、会话续接与共享 ~/.cursor/mcp.json。",
+		Homepage:          "https://docs.cursor.com/en/cli/overview",
+		ConfigFiles: []ConfigFileSpec{
 			{
 				Role:            "cli_config",
 				Label:           "CLI 配置 (cli-config.json)",
@@ -348,6 +422,17 @@ var builtinCatalog = []AgentSpec{
 				Format:          formats.FormatJSON,
 				Editable:        true,
 				ContainsSecrets: true,
+				Primary:         true,
+			},
+			{
+				Role:              "mcp",
+				Label:             "MCP 配置 (mcp.json)",
+				RelPath:           ".cursor/mcp.json",
+				BaseDir:           "home",
+				Format:            formats.FormatJSON,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
 			},
 		},
 		RulesPath:     ".cursor/rules",
@@ -356,30 +441,82 @@ var builtinCatalog = []AgentSpec{
 	},
 	{
 		ID:             "antigravity",
-		Name:           "Antigravity",
+		Name:           "Antigravity IDE",
 		Vendor:         "Google",
 		Category:       "IDE",
 		Tier:           TierCore,
 		Protocol:       appcfg.ProtocolGemini,
-		ReloadKind:     ReloadCLIRestart,
-		ReloadHint:     "agy CLI 下次启动生效；桌面端修改 config.json 后建议重启 Antigravity",
-		ProcessNames:   []string{"Antigravity.exe", "antigravity.exe", "antigravity", "agy.exe", "agy"},
-		CLICommand:     "agy",
-		ResumeTemplate: "agy --resume {{session_id}}",
-		Description:    "Google 推出的多智能体协同 IDE 与 agy 终端工作台，支持子代理编排、Skills 技能与 MCP 生态。",
+		ReloadKind:     ReloadAppRestart,
+		ReloadHint:     "修改配置后建议重启 Antigravity IDE 使最新设置生效",
+		ProcessNames:   []string{"Antigravity.exe", "antigravity.exe"},
+		CLICommand:     "",
+		ResumeTemplate: "",
+		Description:    "Google 推出的多智能体协同桌面 IDE，支持独立 IDE 版本追踪、子代理编排、Skills 技能与 MCP 生态。",
 		Homepage:       "https://antigravity.google",
 		ConfigFiles: []ConfigFileSpec{
 			{
-				Role:            "gateway",
-				Label:           "网关配置 (config.json)",
-				RelPath:         ".gemini/config/config.json",
-				BaseDir:         "home",
-				AltRelPaths:     []string{".gemini/antigravity/config.json"},
-				Format:          formats.FormatJSON,
+				Role:            "ide_settings",
+				Label:           "IDE 用户设置 (settings.json)",
+				RelPath:         "Antigravity/User/settings.json",
+				BaseDir:         "appdata",
+				Format:          formats.FormatJSONC,
 				Editable:        true,
-				ContainsSecrets: true,
+				ContainsSecrets: false,
 				Primary:         true,
 			},
+			{
+				Role:              "gateway",
+				Label:             "网关配置 (config.json)",
+				RelPath:           ".gemini/config/config.json",
+				BaseDir:           "home",
+				AltRelPaths:       []string{".gemini/antigravity/config.json"},
+				Format:            formats.FormatJSON,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
+			},
+			{
+				Role:              "mcp",
+				Label:             "MCP 配置 (mcp_config.json)",
+				RelPath:           ".gemini/config/mcp_config.json",
+				BaseDir:           "home",
+				AltRelPaths:       []string{".gemini/antigravity/mcp_config.json"},
+				Format:            formats.FormatJSON,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
+			},
+			{
+				Role:              "rules",
+				Label:             "全局指令 (AGENTS.md)",
+				RelPath:           ".gemini/config/AGENTS.md",
+				BaseDir:           "home",
+				AltRelPaths:       []string{".gemini/config/rules/AGENTS.md", ".gemini/antigravity/RULES.md"},
+				Format:            formats.FormatMarkdown,
+				Editable:          true,
+				ContainsSecrets:   false,
+				SharedWithSibling: true,
+			},
+		},
+		RulesPath:     ".gemini/config/AGENTS.md",
+		SkillsRelPath: ".gemini/config/skills",
+		MCPTarget:     true,
+	},
+	{
+		ID:             "antigravity_cli",
+		Name:           "Antigravity CLI",
+		Vendor:         "Google",
+		Category:       "CLI",
+		Tier:           TierCore,
+		Protocol:       appcfg.ProtocolGemini,
+		ReloadKind:     ReloadCLIRestart,
+		ReloadHint:     "配置已保存，下次启动 agy 会话后加载最新 settings.json 与 OAuth 令牌",
+		ProcessNames:   []string{"agy.exe", "agy"},
+		CLICommand:     "agy",
+		ResumeTemplate: "agy -r {{session_id}}",
+		Description:    "Google 官方 agy 终端工作台（CLI），支持独立版本更新、OAuth 多账号切换、子代理编排与共享 Skills/MCP 配置。",
+		Homepage:       "https://antigravity.google",
+		ConfigFiles: []ConfigFileSpec{
 			{
 				Role:            "settings",
 				Label:           "CLI 设置 (settings.json)",
@@ -389,26 +526,40 @@ var builtinCatalog = []AgentSpec{
 				Format:          formats.FormatJSON,
 				Editable:        true,
 				ContainsSecrets: false,
+				Primary:         true,
 			},
 			{
-				Role:            "mcp",
-				Label:           "MCP 配置 (mcp_config.json)",
-				RelPath:         ".gemini/config/mcp_config.json",
-				BaseDir:         "home",
-				AltRelPaths:     []string{".gemini/antigravity/mcp_config.json"},
-				Format:          formats.FormatJSON,
-				Editable:        true,
-				ContainsSecrets: true,
+				Role:              "gateway",
+				Label:             "网关配置 (config.json)",
+				RelPath:           ".gemini/config/config.json",
+				BaseDir:           "home",
+				AltRelPaths:       []string{".gemini/antigravity/config.json"},
+				Format:            formats.FormatJSON,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
 			},
 			{
-				Role:            "rules",
-				Label:           "全局指令 (AGENTS.md)",
-				RelPath:         ".gemini/config/AGENTS.md",
-				BaseDir:         "home",
-				AltRelPaths:     []string{".gemini/config/rules/AGENTS.md", ".gemini/antigravity/RULES.md"},
-				Format:          formats.FormatMarkdown,
-				Editable:        true,
-				ContainsSecrets: false,
+				Role:              "mcp",
+				Label:             "MCP 配置 (mcp_config.json)",
+				RelPath:           ".gemini/config/mcp_config.json",
+				BaseDir:           "home",
+				AltRelPaths:       []string{".gemini/antigravity/mcp_config.json"},
+				Format:            formats.FormatJSON,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
+			},
+			{
+				Role:              "rules",
+				Label:             "全局指令 (AGENTS.md)",
+				RelPath:           ".gemini/config/AGENTS.md",
+				BaseDir:           "home",
+				AltRelPaths:       []string{".gemini/config/rules/AGENTS.md", ".gemini/antigravity/RULES.md"},
+				Format:            formats.FormatMarkdown,
+				Editable:          true,
+				ContainsSecrets:   false,
+				SharedWithSibling: true,
 			},
 		},
 		RulesPath:     ".gemini/config/AGENTS.md",
@@ -416,7 +567,7 @@ var builtinCatalog = []AgentSpec{
 		MCPTarget:     true,
 	},
 
-	// 第二梯队：16 个扩展生态 Agent
+	// 第二梯队：28 个扩展生态 Agent（含独立桌面端/CLI 与 IDE 插件）
 	{
 		ID:             "claude_desktop",
 		Name:           "Claude Desktop",
@@ -465,6 +616,110 @@ var builtinCatalog = []AgentSpec{
 			},
 		},
 		MCPTarget: true,
+	},
+	{
+		ID:             "codex_desktop",
+		Name:           "Codex Desktop",
+		Vendor:         "OpenAI",
+		Category:       "Desktop",
+		Tier:           TierExtended,
+		Protocol:       appcfg.ProtocolOpenAIResponses,
+		ReloadKind:     ReloadAppRestart,
+		ReloadHint:     "修改 config.toml 或 auth.json 后需完全退出并重启 Codex / ChatGPT 桌面端生效",
+		ProcessNames:   []string{"ChatGPT.exe", "Codex.exe"},
+		CLICommand:     "",
+		ResumeTemplate: "",
+		Description:    "OpenAI 官方桌面客户端（Codex / ChatGPT Desktop），与 Codex CLI 共享 ~/.codex/config.toml 与 auth.json。",
+		Homepage:       "https://developers.openai.com/codex/app",
+		ConfigFiles: []ConfigFileSpec{
+			{
+				Role:              "config",
+				Label:             "主配置 (config.toml)",
+				RelPath:           ".codex/config.toml",
+				BaseDir:           "home",
+				Format:            formats.FormatTOML,
+				Editable:          true,
+				ContainsSecrets:   false,
+				Primary:           true,
+				SharedWithSibling: true,
+			},
+			{
+				Role:              "auth",
+				Label:             "认证凭据 (auth.json)",
+				RelPath:           ".codex/auth.json",
+				BaseDir:           "home",
+				Format:            formats.FormatJSON,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
+			},
+			{
+				Role:              "rules",
+				Label:             "全局指令 (AGENTS.md)",
+				RelPath:           ".codex/AGENTS.md",
+				BaseDir:           "home",
+				Format:            formats.FormatMarkdown,
+				Editable:          true,
+				ContainsSecrets:   false,
+				SharedWithSibling: true,
+			},
+		},
+		RulesPath:     ".codex/AGENTS.md",
+		SkillsRelPath: ".codex/skills",
+		MCPTarget:     true,
+	},
+	{
+		ID:             "opencode_desktop",
+		Name:           "OpenCode Desktop",
+		Vendor:         "Anomaly",
+		Category:       "Desktop",
+		Tier:           TierExtended,
+		Protocol:       appcfg.ProtocolOpenAIChat,
+		ReloadKind:     ReloadAppRestart,
+		ReloadHint:     "修改 opencode.json[c] 后需重启 OpenCode Desktop 桌面客户端生效",
+		ProcessNames:   []string{"OpenCode.exe"},
+		CLICommand:     "",
+		ResumeTemplate: "",
+		Description:    "OpenCode 官方桌面客户端，与 OpenCode CLI 共享 opencode.json[c]、auth.json 与 AGENTS.md。",
+		Homepage:       "https://opencode.ai",
+		RepoURL:        "https://github.com/anomalyco/opencode",
+		ConfigFiles: []ConfigFileSpec{
+			{
+				Role:              "config",
+				Label:             "主配置 (opencode.jsonc)",
+				RelPath:           "opencode/opencode.jsonc",
+				BaseDir:           "xdg_config",
+				AltRelPaths:       []string{"opencode/opencode.json", "opencode/config.json"},
+				Format:            formats.FormatJSONC,
+				Editable:          true,
+				ContainsSecrets:   true,
+				Primary:           true,
+				SharedWithSibling: true,
+			},
+			{
+				Role:              "auth",
+				Label:             "凭据缓存 (auth.json)",
+				RelPath:           "opencode/auth.json",
+				BaseDir:           "xdg_data",
+				Format:            formats.FormatJSON,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
+			},
+			{
+				Role:              "rules",
+				Label:             "全局指令 (AGENTS.md)",
+				RelPath:           "opencode/AGENTS.md",
+				BaseDir:           "xdg_config",
+				Format:            formats.FormatMarkdown,
+				Editable:          true,
+				ContainsSecrets:   false,
+				SharedWithSibling: true,
+			},
+		},
+		RulesPath:     ".config/opencode/AGENTS.md",
+		SkillsRelPath: ".config/opencode/skills",
+		MCPTarget:     true,
 	},
 	{
 		ID:             "copilot",
@@ -805,29 +1060,62 @@ var builtinCatalog = []AgentSpec{
 	},
 	{
 		ID:             "openclaw",
-		Name:           "OpenClaw",
+		Name:           "OpenClaw CLI",
 		Vendor:         "OpenClaw",
-		Category:       "Agent",
+		Category:       "CLI",
 		Tier:           TierExtended,
 		Protocol:       appcfg.ProtocolOpenAIChat,
-		ReloadKind:     ReloadAppRestart,
-		ReloadHint:     "修改 ~/.openclaw/openclaw.json 后需重启 OpenClaw 服务或客户端",
+		ReloadKind:     ReloadCLIRestart,
+		ReloadHint:     "修改 ~/.openclaw/openclaw.json 后重新启动 openclaw CLI / 服务生效",
 		ProcessNames:   []string{"openclaw.exe", "openclaw"},
 		CLICommand:     "openclaw",
 		ResumeTemplate: "openclaw",
-		Description:    "开源自主多渠道个人 AI 智能体平台，支持自定义模型供应商、JSONC 配置、技能扩展与多端接入。",
+		Description:    "开源自主多渠道个人 AI 智能体终端（CLI），支持自定义模型供应商、JSONC 配置与技能扩展。",
 		Homepage:       "https://github.com/OpenClaw/OpenClaw",
 		RepoURL:        "https://github.com/OpenClaw/OpenClaw",
 		ConfigFiles: []ConfigFileSpec{
 			{
-				Role:            "config",
-				Label:           "主配置 (openclaw.json)",
-				RelPath:         ".openclaw/openclaw.json",
-				BaseDir:         "home",
-				Format:          formats.FormatJSONC,
-				Editable:        true,
-				ContainsSecrets: true,
-				Primary:         true,
+				Role:              "config",
+				Label:             "主配置 (openclaw.json)",
+				RelPath:           ".openclaw/openclaw.json",
+				BaseDir:           "home",
+				Format:            formats.FormatJSONC,
+				Editable:          true,
+				ContainsSecrets:   true,
+				Primary:           true,
+				SharedWithSibling: true,
+			},
+		},
+		RulesPath:     ".openclaw/AGENTS.md",
+		SkillsRelPath: ".openclaw/skills",
+		MCPTarget:     true,
+	},
+	{
+		ID:             "openclaw_desktop",
+		Name:           "OpenClaw Desktop",
+		Vendor:         "OpenClaw",
+		Category:       "Desktop",
+		Tier:           TierExtended,
+		Protocol:       appcfg.ProtocolOpenAIChat,
+		ReloadKind:     ReloadAppRestart,
+		ReloadHint:     "修改 ~/.openclaw/openclaw.json 后需重启 OpenClaw 桌面客户端生效",
+		ProcessNames:   []string{"OpenClaw.exe"},
+		CLICommand:     "",
+		ResumeTemplate: "",
+		Description:    "OpenClaw 桌面客户端，与 OpenClaw CLI 共享 ~/.openclaw/openclaw.json 与技能目录。",
+		Homepage:       "https://github.com/OpenClaw/OpenClaw",
+		RepoURL:        "https://github.com/OpenClaw/OpenClaw",
+		ConfigFiles: []ConfigFileSpec{
+			{
+				Role:              "config",
+				Label:             "主配置 (openclaw.json)",
+				RelPath:           ".openclaw/openclaw.json",
+				BaseDir:           "home",
+				Format:            formats.FormatJSONC,
+				Editable:          true,
+				ContainsSecrets:   true,
+				Primary:           true,
+				SharedWithSibling: true,
 			},
 		},
 		RulesPath:     ".openclaw/AGENTS.md",
@@ -914,24 +1202,56 @@ var builtinCatalog = []AgentSpec{
 	},
 	{
 		ID:             "zcode",
-		Name:           "ZCode",
+		Name:           "ZCode Desktop",
 		Vendor:         "Zhipu AI",
 		Category:       "Desktop",
 		Tier:           TierExtended,
 		Protocol:       appcfg.ProtocolOpenAIChat,
 		ReloadKind:     ReloadAppRestart,
 		ReloadHint:     "更新 ~/.zcode/v2/provider_config.json 后建议重启 ZCode 桌面端生效",
-		ProcessNames:   []string{"ZCode.exe", "zcode.exe", "zcode"},
-		CLICommand:     "zcode",
-		ResumeTemplate: "zcode",
-		Description:    "智谱 AI 开源 AI 编程工作台，涵盖桌面端、浏览器界面与终端 Agent，原生支持多供应商切换与 MCP。",
+		ProcessNames:   []string{"ZCode.exe"},
+		CLICommand:     "",
+		ResumeTemplate: "",
+		Description:    "智谱 AI 开源 AI 编程桌面工作台，原生支持多供应商切换与共享 ~/.zcode 配置。",
 		Homepage:       "https://zcode.z.ai",
 		RepoURL:        "https://github.com/zai-org/ZCode",
 		ConfigFiles: []ConfigFileSpec{
 			{
-				Role:            "providers",
-				Label:           "供应商配置 (provider_config.json)",
-				RelPath:         ".zcode/v2/provider_config.json",
+				Role:              "providers",
+				Label:             "供应商配置 (provider_config.json)",
+				RelPath:           ".zcode/v2/provider_config.json",
+				BaseDir:           "home",
+				Format:            formats.FormatJSON,
+				Editable:          true,
+				ContainsSecrets:   true,
+				Primary:           true,
+				SharedWithSibling: true,
+			},
+		},
+		RulesPath:     ".zcode/AGENTS.md",
+		SkillsRelPath: ".zcode/skills",
+		MCPTarget:     true,
+	},
+	{
+		ID:             "zcode_cli",
+		Name:           "ZCode CLI",
+		Vendor:         "Zhipu AI",
+		Category:       "CLI",
+		Tier:           TierExtended,
+		Protocol:       appcfg.ProtocolOpenAIChat,
+		ReloadKind:     ReloadCLIRestart,
+		ReloadHint:     "更新配置后下次启动 zcode CLI 会话生效",
+		ProcessNames:   []string{"zcode.exe", "zcode"},
+		CLICommand:     "zcode",
+		ResumeTemplate: "zcode",
+		Description:    "智谱 AI 开源终端编程智能体（zcode CLI），独立维护 cli/config.json 并与 ZCode Desktop 共享供应商配置。",
+		Homepage:       "https://zcode.z.ai",
+		RepoURL:        "https://github.com/zai-org/ZCode",
+		ConfigFiles: []ConfigFileSpec{
+			{
+				Role:            "mcp",
+				Label:           "CLI 与 MCP 配置 (cli/config.json)",
+				RelPath:         ".zcode/cli/config.json",
 				BaseDir:         "home",
 				Format:          formats.FormatJSON,
 				Editable:        true,
@@ -939,13 +1259,14 @@ var builtinCatalog = []AgentSpec{
 				Primary:         true,
 			},
 			{
-				Role:            "mcp",
-				Label:           "MCP 配置 (cli/config.json)",
-				RelPath:         ".zcode/cli/config.json",
-				BaseDir:         "home",
-				Format:          formats.FormatJSON,
-				Editable:        true,
-				ContainsSecrets: true,
+				Role:              "providers",
+				Label:             "供应商配置 (provider_config.json)",
+				RelPath:           ".zcode/v2/provider_config.json",
+				BaseDir:           "home",
+				Format:            formats.FormatJSON,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
 			},
 		},
 		RulesPath:     ".zcode/AGENTS.md",
@@ -1065,58 +1386,126 @@ var builtinCatalog = []AgentSpec{
 	},
 	{
 		ID:             "goose",
-		Name:           "Goose",
+		Name:           "Goose CLI",
 		Vendor:         "Block",
 		Category:       "CLI",
 		Tier:           TierExtended,
 		Protocol:       appcfg.ProtocolOpenAIChat,
 		ReloadKind:     ReloadCLIRestart,
-		ReloadHint:     "重新启动 goose 会话后加载最新 config.yaml 与 secrets.yaml",
+		ReloadHint:     "重新启动 goose CLI 会话后加载最新 config.yaml 与 secrets.yaml",
 		ProcessNames:   []string{"goose.exe", "goose"},
 		CLICommand:     "goose",
 		ResumeTemplate: "goose session --resume",
-		Description:    "Block 发起的开源可扩展本地 AI 工程智能体，支持任意大模型供应商、MCP 插件与桌面/CLI 双端。",
+		Description:    "Block 发起的开源可扩展本地 AI 工程终端智能体（CLI），支持任意大模型供应商与 MCP 扩展。",
 		Homepage:       "https://block.github.io/goose",
 		RepoURL:        "https://github.com/aaif-goose/goose",
 		ConfigFiles: []ConfigFileSpec{
 			{
-				Role:            "config",
-				Label:           "主配置 (config.yaml)",
-				RelPath:         "goose/config.yaml",
-				BaseDir:         "xdg_config",
-				AltRelPaths:     []string{"goose/config.yml"},
-				Format:          formats.FormatYAML,
-				Editable:        true,
-				ContainsSecrets: false,
-				Primary:         true,
+				Role:              "config",
+				Label:             "主配置 (config.yaml)",
+				RelPath:           "goose/config.yaml",
+				BaseDir:           "xdg_config",
+				AltRelPaths:       []string{"goose/config.yml"},
+				Format:            formats.FormatYAML,
+				Editable:          true,
+				ContainsSecrets:   false,
+				Primary:           true,
+				SharedWithSibling: true,
 			},
 			{
-				Role:            "secrets",
-				Label:           "密钥配置 (secrets.yaml)",
-				RelPath:         "goose/secrets.yaml",
-				BaseDir:         "xdg_config",
-				Format:          formats.FormatYAML,
-				Editable:        true,
-				ContainsSecrets: true,
+				Role:              "secrets",
+				Label:             "密钥配置 (secrets.yaml)",
+				RelPath:           "goose/secrets.yaml",
+				BaseDir:           "xdg_config",
+				Format:            formats.FormatYAML,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
 			},
 			{
-				Role:            "win_config",
-				Label:           "Windows 主配置 (Block/goose/config.yaml)",
-				RelPath:         "Block/goose/config/config.yaml",
-				BaseDir:         "appdata",
-				AltRelPaths:     []string{"Block/goose/config/config.yml"},
-				Format:          formats.FormatYAML,
-				Editable:        true,
-				ContainsSecrets: false,
+				Role:              "win_config",
+				Label:             "Windows 主配置 (Block/goose/config.yaml)",
+				RelPath:           "Block/goose/config/config.yaml",
+				BaseDir:           "appdata",
+				AltRelPaths:       []string{"Block/goose/config/config.yml"},
+				Format:            formats.FormatYAML,
+				Editable:          true,
+				ContainsSecrets:   false,
+				SharedWithSibling: true,
 			},
 			{
-				Role:            "win_secrets",
-				Label:           "Windows 密钥配置 (Block/goose/secrets.yaml)",
-				RelPath:         "Block/goose/config/secrets.yaml",
-				BaseDir:         "appdata",
-				Format:          formats.FormatYAML,
-				Editable:        true,
-				ContainsSecrets: true,
+				Role:              "win_secrets",
+				Label:             "Windows 密钥配置 (Block/goose/secrets.yaml)",
+				RelPath:           "Block/goose/config/secrets.yaml",
+				BaseDir:           "appdata",
+				Format:            formats.FormatYAML,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
+			},
+		},
+		RulesPath:     ".config/goose/.goosehints",
+		SkillsRelPath: ".config/goose/skills",
+		MCPTarget:     true,
+	},
+	{
+		ID:             "goose_desktop",
+		Name:           "Goose Desktop",
+		Vendor:         "Block",
+		Category:       "Desktop",
+		Tier:           TierExtended,
+		Protocol:       appcfg.ProtocolOpenAIChat,
+		ReloadKind:     ReloadAppRestart,
+		ReloadHint:     "修改 config.yaml 或 secrets.yaml 后需重启 Goose Desktop 生效",
+		ProcessNames:   []string{"Goose.exe"},
+		CLICommand:     "",
+		ResumeTemplate: "",
+		Description:    "Block 推出的 Goose 官方桌面客户端，与 Goose CLI 共享 config.yaml、secrets.yaml 与 MCP 扩展配置。",
+		Homepage:       "https://block.github.io/goose",
+		RepoURL:        "https://github.com/aaif-goose/goose",
+		ConfigFiles: []ConfigFileSpec{
+			{
+				Role:              "win_config",
+				Label:             "Windows 主配置 (Block/goose/config.yaml)",
+				RelPath:           "Block/goose/config/config.yaml",
+				BaseDir:           "appdata",
+				AltRelPaths:       []string{"Block/goose/config/config.yml"},
+				Format:            formats.FormatYAML,
+				Editable:          true,
+				ContainsSecrets:   false,
+				Primary:           true,
+				SharedWithSibling: true,
+			},
+			{
+				Role:              "win_secrets",
+				Label:             "Windows 密钥配置 (Block/goose/secrets.yaml)",
+				RelPath:           "Block/goose/config/secrets.yaml",
+				BaseDir:           "appdata",
+				Format:            formats.FormatYAML,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
+			},
+			{
+				Role:              "config",
+				Label:             "主配置 (config.yaml)",
+				RelPath:           "goose/config.yaml",
+				BaseDir:           "xdg_config",
+				AltRelPaths:       []string{"goose/config.yml"},
+				Format:            formats.FormatYAML,
+				Editable:          true,
+				ContainsSecrets:   false,
+				SharedWithSibling: true,
+			},
+			{
+				Role:              "secrets",
+				Label:             "密钥配置 (secrets.yaml)",
+				RelPath:           "goose/secrets.yaml",
+				BaseDir:           "xdg_config",
+				Format:            formats.FormatYAML,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
 			},
 		},
 		RulesPath:     ".config/goose/.goosehints",
@@ -1377,7 +1766,7 @@ var builtinCatalog = []AgentSpec{
 		ReloadKind:     ReloadHot,
 		ReloadHint:     "Zed 实时监听 settings.json 变更并立即热重载模型与 MCP 配置",
 		ProcessNames:   []string{"Zed.exe", "zed"},
-		CLICommand:     "zed",
+		CLICommand:     "",
 		Description:    "高性能 Rust 原生开源代码编辑器，内置多模型 AI 助手、ACP 代理协议与 MCP 上下文服务器支持。",
 		Homepage:       "https://zed.dev",
 		RepoURL:        "https://github.com/zed-industries/zed",
@@ -1406,13 +1795,54 @@ var builtinCatalog = []AgentSpec{
 	},
 }
 
-// Catalog 返回全部内置 31 个主流 Agent 规格的当前语言本地化副本
-func Catalog() []AgentSpec {
-	out := make([]AgentSpec, len(builtinCatalog))
-	for i, spec := range builtinCatalog {
-		out[i] = cloneAgentSpec(spec)
+type catalogSnapshot struct {
+	locale     string
+	regVersion uint64
+	specs      []AgentSpec
+	byID       map[string]AgentSpec
+}
+
+var (
+	catalogCacheMu sync.Mutex
+	catalogCache   atomic.Pointer[catalogSnapshot]
+)
+
+func cachedCatalogSnapshot() *catalogSnapshot {
+	locale := i18n.Active()
+	regVer := contract.DefaultRegistry.Version()
+	if snap := catalogCache.Load(); snap != nil && snap.locale == locale && snap.regVersion == regVer {
+		return snap
 	}
-	return out
+	catalogCacheMu.Lock()
+	defer catalogCacheMu.Unlock()
+	if snap := catalogCache.Load(); snap != nil && snap.locale == locale && snap.regVersion == regVer {
+		return snap
+	}
+	specs := make([]AgentSpec, len(builtinCatalog))
+	byID := make(map[string]AgentSpec, len(builtinCatalog))
+	for i, spec := range builtinCatalog {
+		cloned := cloneAgentSpec(spec)
+		specs[i] = cloned
+		byID[strings.ToLower(strings.TrimSpace(cloned.ID))] = cloned
+	}
+	snap := &catalogSnapshot{
+		locale:     locale,
+		regVersion: regVer,
+		specs:      specs,
+		byID:       byID,
+	}
+	catalogCache.Store(snap)
+	return snap
+}
+
+// CatalogCount 返回内置 Agent 规格总数（零拷贝、零分配，适合渲染帧中仅需计数的徽标与文案）
+func CatalogCount() int {
+	return len(builtinCatalog)
+}
+
+// Catalog 返回全部内置 39 个主流 Agent 规格的当前语言本地化只读快照（按活跃语言与驱动注册版本自动失效缓存）
+func Catalog() []AgentSpec {
+	return cachedCatalogSnapshot().specs
 }
 
 // FindSpec 按 ID 查找内置 Agent 规格（忽略首尾空白与大小写），返回当前语言本地化副本
@@ -1421,12 +1851,32 @@ func FindSpec(id string) (AgentSpec, bool) {
 	if key == "" {
 		return AgentSpec{}, false
 	}
-	for _, spec := range builtinCatalog {
-		if strings.EqualFold(spec.ID, key) {
-			return cloneAgentSpec(spec), true
+	snap := cachedCatalogSnapshot()
+	spec, ok := snap.byID[key]
+	if !ok {
+		return AgentSpec{}, false
+	}
+	return copyAgentSpecSlices(spec), true
+}
+
+func copyAgentSpecSlices(src AgentSpec) AgentSpec {
+	dst := src
+	if len(src.ProcessNames) > 0 {
+		dst.ProcessNames = append([]string(nil), src.ProcessNames...)
+	}
+	if len(src.CLICommandAliases) > 0 {
+		dst.CLICommandAliases = append([]string(nil), src.CLICommandAliases...)
+	}
+	if len(src.ConfigFiles) > 0 {
+		dst.ConfigFiles = make([]ConfigFileSpec, len(src.ConfigFiles))
+		for i, cf := range src.ConfigFiles {
+			dst.ConfigFiles[i] = cf
+			if len(cf.AltRelPaths) > 0 {
+				dst.ConfigFiles[i].AltRelPaths = append([]string(nil), cf.AltRelPaths...)
+			}
 		}
 	}
-	return AgentSpec{}, false
+	return dst
 }
 
 // LocalizeSpec 按当前全局活跃语言返回 AgentSpec（含 ConfigFiles 与 Install 规格）的本地化副本，
@@ -1435,6 +1885,9 @@ func LocalizeSpec(src AgentSpec) AgentSpec {
 	dst := src
 	if len(src.ProcessNames) > 0 {
 		dst.ProcessNames = append([]string(nil), src.ProcessNames...)
+	}
+	if len(src.CLICommandAliases) > 0 {
+		dst.CLICommandAliases = append([]string(nil), src.CLICommandAliases...)
 	}
 	if len(src.ConfigFiles) > 0 {
 		dst.ConfigFiles = make([]ConfigFileSpec, len(src.ConfigFiles))
@@ -1486,6 +1939,9 @@ func cloneAgentSpec(src AgentSpec) AgentSpec {
 	}
 	if len(src.ProcessNames) > 0 {
 		dst.ProcessNames = append([]string(nil), src.ProcessNames...)
+	}
+	if len(src.CLICommandAliases) > 0 {
+		dst.CLICommandAliases = append([]string(nil), src.CLICommandAliases...)
 	}
 	if len(src.ConfigFiles) > 0 {
 		dst.ConfigFiles = make([]ConfigFileSpec, len(src.ConfigFiles))

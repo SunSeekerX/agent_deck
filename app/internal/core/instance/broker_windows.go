@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -191,22 +192,59 @@ func awaitIO(ctx context.Context, h windows.Handle, ov *windows.Overlapped, init
 	if initial != windows.ERROR_IO_PENDING {
 		return initial
 	}
-	for {
-		if err := ctx.Err(); err != nil {
-			_ = windows.CancelIoEx(h, ov)
-			_ = windows.GetOverlappedResult(h, ov, n, true)
-			return err
-		}
-		state, err := windows.WaitForSingleObject(ov.HEvent, 25)
-		if err != nil {
-			_ = windows.CancelIoEx(h, ov)
-			_ = windows.GetOverlappedResult(h, ov, n, true)
-			return err
-		}
-		if state == windows.WAIT_OBJECT_0 {
-			return windows.GetOverlappedResult(h, ov, n, false)
-		}
+	if err := ctx.Err(); err != nil {
+		_ = windows.CancelIoEx(h, ov)
+		_ = windows.GetOverlappedResult(h, ov, n, true)
+		return err
 	}
+	stopEvent, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		_ = windows.CancelIoEx(h, ov)
+		_ = windows.GetOverlappedResult(h, ov, n, true)
+		return err
+	}
+
+	var cancelMu sync.Mutex
+	cancelClosed := false
+	stop := context.AfterFunc(ctx, func() {
+		cancelMu.Lock()
+		if !cancelClosed {
+			_ = windows.SetEvent(stopEvent)
+			_ = windows.CancelIoEx(h, ov)
+		}
+		cancelMu.Unlock()
+	})
+	defer func() {
+		if !stop() {
+			cancelMu.Lock()
+			cancelClosed = true
+			cancelMu.Unlock()
+		}
+		_ = windows.CloseHandle(stopEvent)
+	}()
+
+	handles := []windows.Handle{ov.HEvent, stopEvent}
+	state, werr := windows.WaitForMultipleObjects(handles, false, windows.INFINITE)
+	if werr != nil {
+		_ = windows.CancelIoEx(h, ov)
+		_ = windows.GetOverlappedResult(h, ov, n, true)
+		return werr
+	}
+	if state == windows.WAIT_OBJECT_0 {
+		resErr := windows.GetOverlappedResult(h, ov, n, false)
+		if resErr != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
+		}
+		return resErr
+	}
+	_ = windows.CancelIoEx(h, ov)
+	_ = windows.GetOverlappedResult(h, ov, n, true)
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	return context.Canceled
 }
 
 func transfer(ctx context.Context, pipe windows.Handle, data []byte, write bool) error {

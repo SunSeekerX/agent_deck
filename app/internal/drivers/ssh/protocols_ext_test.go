@@ -38,6 +38,7 @@ var (
 )
 
 func TestTelnetIACNegotiationNAWSAndFiltering(t *testing.T) {
+	t.Parallel()
 	clientConn, serverConn := net.Pipe()
 	defer serverConn.Close()
 
@@ -140,6 +141,7 @@ func TestTelnetIACNegotiationNAWSAndFiltering(t *testing.T) {
 }
 
 func TestBuildRDPFileContent(t *testing.T) {
+	t.Parallel()
 	prof := HostProfile{
 		Protocol: ProtocolRDP,
 		Host:     "10.20.30.40\r\nmalicious:i:1",
@@ -200,6 +202,7 @@ func TestBuildRDPFileContent(t *testing.T) {
 }
 
 func TestBuildLocalAndRemoteExecCommands(t *testing.T) {
+	t.Parallel()
 	cmd, args, err := BuildLocalExecArgs(ExecTargetConfig{
 		Container: "web-api",
 		Shell:     "/bin/bash",
@@ -247,6 +250,7 @@ func TestBuildLocalAndRemoteExecCommands(t *testing.T) {
 }
 
 func TestSerialSortAndHexFormatter(t *testing.T) {
+	t.Parallel()
 	ports := []SerialPortInfo{
 		{Name: "COM10", Device: `\Device\USBSER002`},
 		{Name: "COM2", Device: `\Device\Serial0`},
@@ -487,6 +491,7 @@ func TestTunnelPresetsPortAvailabilityAndSelfHeal(t *testing.T) {
 }
 
 func TestHTTPShareServerSecurityDownloadExtendAndExpiry(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	sampleFile := filepath.Join(tmpDir, "deploy_bundle.txt")
 	wantBody := []byte("agentdeck-http-share-payload-2026")
@@ -576,6 +581,7 @@ func TestHTTPShareServerSecurityDownloadExtendAndExpiry(t *testing.T) {
 }
 
 func TestInspectSystemdCrontabAndActionWhitelist(t *testing.T) {
+	t.Parallel()
 	raw := strings.Join([]string{
 		"---SYSTEMD---",
 		"__SYSTEMD_OK__",
@@ -653,6 +659,7 @@ func TestInspectSystemdCrontabAndActionWhitelist(t *testing.T) {
 }
 
 func TestVaultLockManagerLifecycleAndIdleLock(t *testing.T) {
+	t.Parallel()
 	store, err := OpenStore(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -753,6 +760,7 @@ func TestVaultLockManagerLifecycleAndIdleLock(t *testing.T) {
 }
 
 func TestClusterRunnerAndMarkdownReport(t *testing.T) {
+	t.Parallel()
 	sshAddr, _, cleanup := startExtMockSSHServer(t, func(cmd string) (string, string, int) {
 		if strings.Contains(cmd, "fail") {
 			return "", "permission denied\n", 2

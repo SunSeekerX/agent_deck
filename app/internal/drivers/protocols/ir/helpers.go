@@ -79,14 +79,30 @@ func ExtractRawExtras(rawMap map[string]json.RawMessage, known ...string) map[st
 	if len(rawMap) == 0 {
 		return nil
 	}
-	knownSet := make(map[string]struct{}, len(known))
-	for _, k := range known {
-		knownSet[k] = struct{}{}
+	var knownSet map[string]struct{}
+	if len(known) > 16 {
+		knownSet = make(map[string]struct{}, len(known))
+		for _, k := range known {
+			knownSet[k] = struct{}{}
+		}
 	}
 	var extras map[string]json.RawMessage
 	for k, v := range rawMap {
-		if _, ok := knownSet[k]; ok {
-			continue
+		if knownSet != nil {
+			if _, ok := knownSet[k]; ok {
+				continue
+			}
+		} else {
+			found := false
+			for _, kn := range known {
+				if k == kn {
+					found = true
+					break
+				}
+			}
+			if found {
+				continue
+			}
 		}
 		if extras == nil {
 			extras = make(map[string]json.RawMessage)
@@ -96,6 +112,185 @@ func ExtractRawExtras(rawMap map[string]json.RawMessage, known ...string) map[st
 		extras[k] = copied
 	}
 	return extras
+}
+
+// RawString extracts a JSON string value from raw JSON bytes without decoding surrounding fields.
+func RawString(raw json.RawMessage) string {
+	b := bytes.TrimSpace(raw)
+	if len(b) < 2 || b[0] != '"' {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		return s
+	}
+	return ""
+}
+
+// RawBool extracts a JSON boolean value from raw JSON bytes.
+func RawBool(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
+		return false
+	}
+	if bytes.Equal(b, []byte("true")) {
+		return true
+	}
+	return false
+}
+
+// RawInt64 extracts an int64 value from a raw JSON number or numeric string.
+func RawInt64(raw json.RawMessage) (int64, bool) {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		return 0, false
+	}
+	var n int64
+	if json.Unmarshal(b, &n) == nil {
+		return n, true
+	}
+	var f float64
+	if json.Unmarshal(b, &f) == nil {
+		return int64(f), true
+	}
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		if i, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// RawFloat64 extracts a float64 value from a raw JSON number or numeric string.
+func RawFloat64(raw json.RawMessage) (float64, bool) {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		return 0, false
+	}
+	var f float64
+	if json.Unmarshal(b, &f) == nil {
+		return f, true
+	}
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		if v, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+// RawMap decodes a raw JSON object into map[string]any using json.Number (nil if absent or not an object).
+func RawMap(raw json.RawMessage) map[string]any {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '{' {
+		return nil
+	}
+	m, err := DecodeJSONMap(b)
+	if err != nil {
+		return nil
+	}
+	return m
+}
+
+// RawMapOrEmpty decodes a raw JSON object into map[string]any, returning an empty map if absent or non-object.
+func RawMapOrEmpty(raw json.RawMessage) map[string]any {
+	if m := RawMap(raw); m != nil {
+		return m
+	}
+	return map[string]any{}
+}
+
+// RawSlice splits a raw JSON array into element RawMessage slices.
+func RawSlice(raw json.RawMessage) []json.RawMessage {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '[' {
+		return nil
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(b, &items) != nil {
+		return nil
+	}
+	return items
+}
+
+// RawStringSlice decodes a raw JSON array of strings, skipping empty or non-string entries.
+func RawStringSlice(raw json.RawMessage) []string {
+	items := RawSlice(raw)
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		if s := RawString(it); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// RawExtractToolResultText flattens a raw JSON tool-result content field into plain text in a single pass.
+func RawExtractToolResultText(raw json.RawMessage) string {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		return ""
+	}
+	if b[0] == '"' {
+		var s string
+		if json.Unmarshal(b, &s) == nil {
+			return s
+		}
+		return ""
+	}
+	if b[0] == '[' {
+		var items []json.RawMessage
+		if json.Unmarshal(b, &items) != nil {
+			return ""
+		}
+		parts := make([]string, 0, len(items))
+		for _, item := range items {
+			ib := bytes.TrimSpace(item)
+			if len(ib) == 0 {
+				continue
+			}
+			if ib[0] == '"' {
+				var s string
+				if json.Unmarshal(ib, &s) == nil && s != "" {
+					parts = append(parts, s)
+				}
+				continue
+			}
+			if ib[0] == '{' {
+				var blk struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				}
+				if json.Unmarshal(ib, &blk) == nil {
+					switch blk.Type {
+					case "text", "input_text", "output_text":
+						if blk.Text != "" {
+							parts = append(parts, blk.Text)
+						}
+						continue
+					}
+				}
+				if m, err := DecodeJSONMap(ib); err == nil {
+					if compact, merr := json.Marshal(m); merr == nil {
+						parts = append(parts, string(compact))
+					}
+				}
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var anyVal any
+	if dec.Decode(&anyVal) == nil {
+		return ExtractToolResultText(anyVal)
+	}
+	return ""
 }
 
 // MergeRawExtras 将保留的未知字段合并到目标 JSON 对象，跳过由编码器显式接管的键。
@@ -520,4 +715,72 @@ func removeFieldRecursive(v any, key string) {
 			removeFieldRecursive(child, key)
 		}
 	}
+}
+
+var jsonUnicodeEscapePrefix = []byte(`\u`)
+
+func hexNibbleValue(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+// ContainsJSONEscapedIdent reports whether b contains any JSON \uXXXX escape sequence
+// that decodes to an ASCII identifier byte ([A-Za-z0-9_-]) or a malformed \u escape.
+// Standard HTML escapes emitted by encoding/json (\u003c, \u003e, \u0026) and non-ASCII
+// code points (\u4e2d, etc.) return false so clean payloads remain on the zero-alloc fast path.
+func ContainsJSONEscapedIdent(b []byte) bool {
+	off := 0
+	for off < len(b) {
+		rel := bytes.Index(b[off:], jsonUnicodeEscapePrefix)
+		if rel < 0 {
+			return false
+		}
+		pos := off + rel
+		if pos+6 > len(b) {
+			return true
+		}
+		if b[pos+2] == '0' && b[pos+3] == '0' {
+			hi, ok1 := hexNibbleValue(b[pos+4])
+			lo, ok2 := hexNibbleValue(b[pos+5])
+			if !ok1 || !ok2 {
+				return true
+			}
+			ch := (hi << 4) | lo
+			if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' {
+				return true
+			}
+		} else {
+			if _, ok1 := hexNibbleValue(b[pos+2]); !ok1 {
+				return true
+			}
+			if _, ok2 := hexNibbleValue(b[pos+3]); !ok2 {
+				return true
+			}
+			if _, ok3 := hexNibbleValue(b[pos+4]); !ok3 {
+				return true
+			}
+			if _, ok4 := hexNibbleValue(b[pos+5]); !ok4 {
+				return true
+			}
+		}
+		off = pos + 6
+	}
+	return false
+}
+
+// ContainsJSONMarkerOrEscapedIdent returns true if b contains literal marker bytes
+// or any JSON \uXXXX escape capable of spelling an ASCII identifier key/value.
+func ContainsJSONMarkerOrEscapedIdent(b, marker []byte) bool {
+	if len(marker) == 0 || bytes.Contains(b, marker) {
+		return true
+	}
+	return ContainsJSONEscapedIdent(b)
 }

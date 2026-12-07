@@ -14,6 +14,7 @@ import (
 
 	"agent_deck/internal/core/config"
 	"agent_deck/internal/kit/i18n"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -62,6 +63,24 @@ func TestPaletteLightDarkAllPresetsAndContrast(t *testing.T) {
 				}
 			}
 		}
+	}
+
+	// 验证默认暗色主题全层级可读性与 WCAG AA 对比度（防次级/辅助文字及描边过暗看不清）
+	darkDef := PaletteForOptions("default", true, 100)
+	if cr := ContrastRatio(darkDef.Card, darkDef.TextMuted); cr < 4.5 {
+		t.Errorf("default dark Card/TextMuted contrast %.2f < 4.5", cr)
+	}
+	if cr := ContrastRatio(darkDef.SurfaceSub, darkDef.TextMuted); cr < 4.5 {
+		t.Errorf("default dark SurfaceSub/TextMuted contrast %.2f < 4.5", cr)
+	}
+	if cr := ContrastRatio(darkDef.Card, darkDef.TextSecondary); cr < 7.0 {
+		t.Errorf("default dark Card/TextSecondary contrast %.2f < 7.0", cr)
+	}
+	if cr := ContrastRatio(darkDef.Card, darkDef.Border); cr < 1.4 {
+		t.Errorf("default dark Card/Border contrast %.2f < 1.4", cr)
+	}
+	if cr := ContrastRatio(darkDef.Card, darkDef.AccentHover); cr < 5.0 {
+		t.Errorf("default dark Card/AccentHover contrast %.2f < 5.0", cr)
 	}
 
 	// 验证别名归一化与默认回退
@@ -244,24 +263,24 @@ func TestICODecoderAndFormatters(t *testing.T) {
 	// 无头渲染基础控件验证零 panic
 	p := PaletteFor(false)
 	val := "hello"
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Gap(6).Children(func() {
-			RenderSectionHeader(c, p, "Header", "Sub")
-			RenderPillButton(c, p, "b1", IconSearch, "Search", false)
-			RenderPrimaryAction(c, p, "b2", IconPlus, "Add")
-			RenderDangerAction(c, p, "b3", IconTrash, "Delete")
-			RenderBadge(c, p, p.AccentSoft, p.Accent, "OK")
-			RenderTinyTag(c, p, p.SuccessSoft, p.Success, "LIVE")
-			RenderStyledInput(c, p, "in1", &val, "hint", "input", false)
-			RenderToggleChip(c, p, "ch1", "Filter", true)
-			RenderMetricTile(c, p, "Latency", "12ms", "ok", p.Success)
-			RenderAgentIcon(c, p, "claude", 28)
-			RenderAgentChip(c, p, "ac1", "codex", "Codex", true)
-			RenderOSIcon(c, p, "ubuntu", 14, p.Text)
-			RenderFileIcon(c, p, FileIconPackMaterial, "main.go", 14)
-			RenderFolderIcon(c, p, FileIconPackMaterial, "src", false, true, 14)
-			RenderSpeedometerGauge(c, p, 120, SpeedPhaseDownload, false, nil, nil)
-			RenderSpeedAreaChart(c, p, []SpeedSample{{Mbps: 50, Phase: SpeedPhaseDownload}, {Mbps: 120, Phase: SpeedPhaseDownload}}, false)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(6)).Children(func() {
+			RenderSectionHeader(p, "Header", "Sub")
+			RenderPillButton(p, "b1", IconSearch, "Search", false)
+			RenderPrimaryAction(p, "b2", IconPlus, "Add")
+			RenderDangerAction(p, "b3", IconTrash, "Delete")
+			RenderBadge(p, p.AccentSoft, p.Accent, "OK")
+			RenderTinyTag(p, p.SuccessSoft, p.Success, "LIVE")
+			RenderStyledInput(p, "in1", &val, "hint", "input", false)
+			RenderToggleChip(p, "ch1", "Filter", true)
+			RenderMetricTile(p, "Latency", "12ms", "ok", p.Success)
+			RenderAgentIcon(p, "claude", 28)
+			RenderAgentChip(p, "ac1", "codex", "Codex", true)
+			RenderOSIcon(p, "ubuntu", 14, p.Text)
+			RenderFileIcon(p, FileIconPackMaterial, "main.go", 14)
+			RenderFolderIcon(p, FileIconPackMaterial, "src", false, true, 14)
+			RenderSpeedometerGauge(p, 120, SpeedPhaseDownload, false, nil, nil)
+			RenderSpeedAreaChart(p, []SpeedSample{{Mbps: 50, Phase: SpeedPhaseDownload}, {Mbps: 120, Phase: SpeedPhaseDownload}}, false)
 		})
 	}, 800, 600)
 	tt.Frame()
@@ -316,5 +335,91 @@ func TestUIKitNoHardcodedCJKAndLayerBoundary(t *testing.T) {
 			}
 			return true
 		})
+	}
+}
+
+func TestPaletteCacheAccentActiveFGAndLazySVGs(t *testing.T) {
+	// 1. PaletteForOptions returns concurrency-safe value copies (caller mutation cannot poison cache)
+	p1 := PaletteForOptions("default", true, 100)
+	if p1.AccentActiveFG.A == 0 || activeAccentFG(p1) != p1.AccentActiveFG {
+		t.Fatalf("expected precomputed AccentActiveFG, got %+v vs activeAccentFG=%+v", p1.AccentActiveFG, activeAccentFG(p1))
+	}
+	p1.FontScale = 2.5
+	p1.AccentActiveFG = s.Hex("#000000")
+	p2 := PaletteForOptions("default", true, 100)
+	if p2.FontScale != 1 || p2.AccentActiveFG == s.Hex("#000000") {
+		t.Fatalf("PaletteForOptions cache was mutated by caller: fontScale=%v accentFG=%+v", p2.FontScale, p2.AccentActiveFG)
+	}
+
+	// 2. Hand-constructed palette with zero AccentActiveFG falls back to runtime WCAG comparison
+	manual := Palette{Dark: true, Card: s.Hex("#1C2333"), Accent: s.Hex("#3B82F6"), AccentHover: s.Hex("#73B3FF")}
+	if got := activeAccentFG(manual); got != manual.AccentHover {
+		t.Fatalf("manual palette activeAccentFG fallback = %+v, want AccentHover %+v", got, manual.AccentHover)
+	}
+
+	// 3. Lazy env & disk SVG caches return stable non-nil pointers and deduplicate identical SVGIcon paths
+	if IconAgents != IconGrid {
+		t.Fatalf("expected identical SVGIcon paths to share cached *ui.SVG pointer")
+	}
+	for _, id := range []string{"nodejs", "bun", "android", "github", "winpkg"} {
+		a, b := LoadEnvCustomSVG(id), LoadEnvCustomSVG(id)
+		if a == nil || a != b {
+			t.Fatalf("LoadEnvCustomSVG(%q) failed or did not cache: a=%p b=%p", id, a, b)
+		}
+	}
+	if LoadEnvCustomSVG("nonexistent_env_svg") != nil {
+		t.Fatalf("expected nil for unknown env SVG")
+	}
+	for _, id := range []string{"game", "cloud", "media", "office", "linux", "docker"} {
+		a, b := LoadDiskSVG(id), LoadDiskSVG(id)
+		if a == nil || a != b {
+			t.Fatalf("LoadDiskSVG(%q) failed or did not cache: a=%p b=%p", id, a, b)
+		}
+	}
+}
+
+func TestRenderFloatingFindOverlayLightDarkAndReactiveStatus(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, dark := range []bool{false, true} {
+		p := PaletteFor(dark)
+		q := ui.NewSignal("needle")
+		status := ui.NewSignal("1 / 4")
+		empty := ui.NewSignal(false)
+		var inp *ui.TextInputElement
+		nextHits, prevHits, closeHits := 0, 0, 0
+
+		tt := ui.NewTester(func() {
+			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				RenderFloatingFindOverlay(p, FloatingFindBarProps{
+					Key:           "test",
+					Query:         q,
+					InputRef:      &inp,
+					Placeholder:   "Find...",
+					AriaLabel:     "Find in terminal",
+					StatusText:    status.Get,
+					StatusIsEmpty: empty.Get,
+					PrevLabel:     "Prev",
+					NextLabel:     "Next",
+					CloseTip:      "Close",
+					OnPrev:        func() { prevHits++ },
+					OnNext:        func() { nextHits++ },
+					OnClose:       func() { closeHits++ },
+				})
+			})
+		}, 640, 360)
+		tt.Frame()
+		if inp == nil {
+			t.Fatalf("dark=%v: expected InputRef to be populated", dark)
+		}
+		// Update status reactively to no-match state and verify re-render cleanly.
+		status.Set("No match")
+		empty.Set(true)
+		tt.Frame()
+		tt.KeyPress(0, ui.KeyEnter)
+		tt.KeyPress(ui.Shift, ui.KeyEnter)
+		tt.KeyPress(0, ui.KeyEscape)
+		if nextHits != 1 || prevHits != 1 || closeHits != 1 {
+			t.Fatalf("dark=%v: unexpected key handler counts next=%d prev=%d close=%d", dark, nextHits, prevHits, closeHits)
+		}
 	}
 }

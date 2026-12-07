@@ -339,3 +339,41 @@ func TestClaudeCodexGrokOAuthPoolExtraction(t *testing.T) {
 		t.Fatalf("unexpected grok creds: %+v", grokCreds)
 	}
 }
+
+func TestOAuthPoolSnapshotCachePreservesDynamicFreshBeforeStaleOrdering(t *testing.T) {
+	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	accounts := []registry.SavedOAuthAccount{
+		{
+			ID:        "acc-soon",
+			AgentID:   "claude",
+			Note:      "Soon Expiring",
+			ExpiresAt: t0.Add(10 * time.Minute),
+			Files: []registry.SavedOAuthFile{
+				{RelKey: "claude_credentials", Content: `{"claudeAiOauth":{"accessToken":"tok-soon"}}`},
+			},
+		},
+		{
+			ID:        "acc-long",
+			AgentID:   "claude",
+			Note:      "Long Lived",
+			ExpiresAt: t0.Add(2 * time.Hour),
+			Files: []registry.SavedOAuthFile{
+				{RelKey: "claude_credentials", Content: `{"claudeAiOauth":{"accessToken":"tok-long"}}`},
+			},
+		},
+	}
+
+	snap := buildOAuthPoolCacheMap(accounts)
+
+	// At t0, both accounts are fresh -> original order preserved (acc-soon, acc-long).
+	atT0 := lookupCachedOAuthPoolCreds(&snap, "claude", t0)
+	if len(atT0) != 2 || atT0[0].AccountID != "acc-soon" || atT0[1].AccountID != "acc-long" {
+		t.Fatalf("unexpected ordering at t0: %+v", atT0)
+	}
+
+	// At t0+30m, acc-soon is stale while acc-long is fresh -> fresh-before-stale without rebuilding snapshot!
+	atT30 := lookupCachedOAuthPoolCreds(&snap, "windows:claude", t0.Add(30*time.Minute))
+	if len(atT30) != 2 || atT30[0].AccountID != "acc-long" || atT30[1].AccountID != "acc-soon" {
+		t.Fatalf("expected fresh-before-stale dynamic reordering at t0+30m, got %+v", atT30)
+	}
+}

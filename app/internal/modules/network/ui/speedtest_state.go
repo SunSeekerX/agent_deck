@@ -9,6 +9,7 @@ import (
 
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/storage"
+	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/modules/network"
 )
@@ -29,10 +30,37 @@ type speedTestState struct {
 	LastResult  *netcheck.SpeedResult
 	DualResult  *netcheck.DualSpeedComparison
 	History     []netcheck.SpeedResult
+	HistoryVer  uint64
 	RunSeq      uint64
 	Cancel      context.CancelFunc
 	CancelSeq   uint64
 	CancelMu    sync.Mutex
+
+	chartSamplesCache     []uikit.SpeedSample
+	chartSamplesCacheLen  int
+	chartSamplesLastMbps  float64
+	chartSamplesLastPhase netcheck.SpeedPhase
+}
+
+func (sw *speedTestState) convertedChartSamples(samples []netcheck.SpeedSample) []uikit.SpeedSample {
+	n := len(samples)
+	if n == 0 {
+		return nil
+	}
+	last := samples[n-1]
+	if len(sw.chartSamplesCache) == n && sw.chartSamplesCacheLen == n &&
+		sw.chartSamplesLastMbps == last.Mbps && sw.chartSamplesLastPhase == last.Phase {
+		return sw.chartSamplesCache
+	}
+	conv := make([]uikit.SpeedSample, n)
+	for i, s := range samples {
+		conv[i] = uikit.SpeedSample{Mbps: s.Mbps, Phase: uikit.SpeedPhase(s.Phase)}
+	}
+	sw.chartSamplesCache = conv
+	sw.chartSamplesCacheLen = n
+	sw.chartSamplesLastMbps = last.Mbps
+	sw.chartSamplesLastPhase = last.Phase
+	return conv
 }
 
 func defaultSpeedTestState() speedTestState {
@@ -51,6 +79,7 @@ func (m *Module) CancelSpeedTest() {
 	m.speedWS.CancelMu.Unlock()
 	if cancel != nil {
 		cancel()
+		uikit.MarkScopedUpdate()
 	}
 }
 
@@ -71,6 +100,7 @@ func (m *Module) StartSpeedTestAsync() {
 	node, err := m.resolveSelectedSpeedNode()
 	if err != nil {
 		m.toast(i18n.T("t_speedtest_toast_invalid_node"), i18n.FormatError(err), "warning")
+		uikit.MarkScopedUpdate()
 		return
 	}
 
@@ -95,12 +125,16 @@ func (m *Module) StartSpeedTestAsync() {
 
 	m.speedWS.Running = true
 	m.speedWS.DualMode = false
+	m.syncTickNeedFlags()
 	m.speedWS.DualRound = 0
 	m.speedWS.Phase = netcheck.PhasePing
 	m.speedWS.StageLabel = i18n.T("t_speedtest_stage_init")
 	m.speedWS.Progress = 0.04
 	m.speedWS.CurrentMbps = 0
 	m.speedWS.Live = netcheck.SpeedProgress{Phase: netcheck.PhasePing}
+	m.speedRev.Bump()
+	m.tabRev.Bump()
+	uikit.BumpChrome()
 
 	go func() {
 		defer func() {
@@ -120,6 +154,7 @@ func (m *Module) StartSpeedTestAsync() {
 		}, func(p netcheck.SpeedProgress) {
 			m.updateUI(func() {
 				if m.speedWS.RunSeq != mySeq {
+					uikit.MarkScopedUpdate()
 					return
 				}
 				m.speedWS.Phase = p.Phase
@@ -127,6 +162,7 @@ func (m *Module) StartSpeedTestAsync() {
 				m.speedWS.Progress = p.Progress
 				m.speedWS.CurrentMbps = p.CurrentMbps
 				m.speedWS.Live = p
+				m.speedRev.Bump()
 			})
 		})
 
@@ -140,10 +176,12 @@ func (m *Module) StartSpeedTestAsync() {
 
 		m.updateUI(func() {
 			if m.speedWS.RunSeq != mySeq {
+				uikit.MarkScopedUpdate()
 				return
 			}
 			m.speedWS.Running = false
 			m.speedWS.Phase = res.Phase
+			m.syncTickNeedFlags()
 			m.speedWS.Progress = 1
 			cp := res
 			m.speedWS.LastResult = &cp
@@ -154,6 +192,7 @@ func (m *Module) StartSpeedTestAsync() {
 				if len(m.speedWS.History) > 80 {
 					m.speedWS.History = m.speedWS.History[:80]
 				}
+				m.speedWS.HistoryVer++
 				msg := i18n.Tf("t_speedtest_toast_done_desc", i18n.Args{
 					"ping": fmt.Sprintf("%.1f", res.PingMs),
 					"down": fmt.Sprintf("%.1f", res.DownloadMbps),
@@ -173,6 +212,9 @@ func (m *Module) StartSpeedTestAsync() {
 				m.speedWS.StageLabel = firstNonEmpty(res.ErrorMsg, i18n.T("t_speedtest_stage_failed"))
 				m.toast(i18n.T("t_speedtest_toast_failed_title"), firstNonEmpty(res.ErrorMsg, i18n.T("t_speedtest_toast_failed_fallback")), "error")
 			}
+			m.speedRev.Bump()
+			m.tabRev.Bump()
+			uikit.BumpChrome()
 		})
 	}()
 }
@@ -182,6 +224,7 @@ func (m *Module) StartDualSpeedTestAsync() {
 	node, err := m.resolveSelectedSpeedNode()
 	if err != nil {
 		m.toast(i18n.T("t_speedtest_toast_invalid_node"), i18n.FormatError(err), "warning")
+		uikit.MarkScopedUpdate()
 		return
 	}
 
@@ -198,10 +241,12 @@ func (m *Module) StartDualSpeedTestAsync() {
 	proxyURL, _, perr := netcheck.ResolveEffectiveProxy(targetProxyMode, strings.TrimSpace(m.netCustomProxy))
 	if perr != nil {
 		m.toast(i18n.T("t_speedtest_toast_dual_cannot_start"), i18n.FormatError(perr), "warning")
+		uikit.MarkScopedUpdate()
 		return
 	}
 	if proxyURL == "" {
 		m.toast(i18n.T("t_speedtest_toast_no_proxy_title"), i18n.T("t_speedtest_toast_no_proxy_desc"), "warning")
+		uikit.MarkScopedUpdate()
 		return
 	}
 
@@ -220,12 +265,16 @@ func (m *Module) StartDualSpeedTestAsync() {
 
 	m.speedWS.Running = true
 	m.speedWS.DualMode = true
+	m.syncTickNeedFlags()
 	m.speedWS.DualRound = 1
 	m.speedWS.Phase = netcheck.PhasePing
 	m.speedWS.StageLabel = i18n.T("t_speedtest_stage_dual_init")
 	m.speedWS.Progress = 0.03
 	m.speedWS.CurrentMbps = 0
 	m.speedWS.Live = netcheck.SpeedProgress{Phase: netcheck.PhasePing}
+	m.speedRev.Bump()
+	m.tabRev.Bump()
+	uikit.BumpChrome()
 
 	go func() {
 		defer func() {
@@ -240,6 +289,7 @@ func (m *Module) StartDualSpeedTestAsync() {
 		comp, derr := netcheck.RunDualSpeedTest(ctx, node, preset, targetProxyMode, customProxy, func(round int, p netcheck.SpeedProgress) {
 			m.updateUI(func() {
 				if m.speedWS.RunSeq != mySeq {
+					uikit.MarkScopedUpdate()
 					return
 				}
 				m.speedWS.DualRound = round
@@ -248,6 +298,7 @@ func (m *Module) StartDualSpeedTestAsync() {
 				m.speedWS.Progress = p.Progress
 				m.speedWS.CurrentMbps = p.CurrentMbps
 				m.speedWS.Live = p
+				m.speedRev.Bump()
 			})
 		})
 
@@ -266,6 +317,7 @@ func (m *Module) StartDualSpeedTestAsync() {
 
 		m.updateUI(func() {
 			if m.speedWS.RunSeq != mySeq {
+				uikit.MarkScopedUpdate()
 				return
 			}
 			m.applyDualSpeedCompletion(comp, derr)
@@ -275,9 +327,15 @@ func (m *Module) StartDualSpeedTestAsync() {
 
 // applyDualSpeedCompletion 统一处理双测结束状态（两轮均失败明确报失败，单轮成功按有效通道落结果并给出提醒）
 func (m *Module) applyDualSpeedCompletion(comp netcheck.DualSpeedComparison, derr error) {
+	defer func() {
+		m.speedRev.Bump()
+		m.tabRev.Bump()
+		uikit.BumpChrome()
+	}()
 	m.speedWS.Running = false
 	m.speedWS.DualMode = false
 	m.speedWS.Progress = 1
+	m.syncTickNeedFlags()
 
 	directOK := comp.Direct.Phase == netcheck.PhaseDone
 	proxyOK := comp.Proxy.Phase == netcheck.PhaseDone
@@ -324,9 +382,11 @@ func (m *Module) applyDualSpeedCompletion(comp netcheck.DualSpeedComparison, der
 	})
 	if directOK {
 		m.speedWS.History = append([]netcheck.SpeedResult{comp.Direct}, m.speedWS.History...)
+		m.speedWS.HistoryVer++
 	}
 	if proxyOK {
 		m.speedWS.History = append([]netcheck.SpeedResult{comp.Proxy}, m.speedWS.History...)
+		m.speedWS.HistoryVer++
 	}
 	if len(m.speedWS.History) > 80 {
 		m.speedWS.History = m.speedWS.History[:80]
@@ -353,10 +413,13 @@ func (m *Module) loadSpeedHistoryFromHub() {
 		list = append(list, storageRecordToSpeedResult(r))
 	}
 	m.speedWS.History = list
+	m.speedWS.HistoryVer++
 	if len(list) > 0 && m.speedWS.LastResult == nil {
 		cp := list[0]
 		m.speedWS.LastResult = &cp
 	}
+	m.speedRev.Bump()
+	m.tabRev.Bump()
 }
 
 // DeleteSpeedRecordAsync 删除单条持久化测速历史记录
@@ -364,13 +427,19 @@ func (m *Module) DeleteSpeedRecordAsync(id int64, index int) {
 	if m.isDemo() {
 		if index >= 0 && index < len(m.speedWS.History) {
 			m.speedWS.History = append(m.speedWS.History[:index], m.speedWS.History[index+1:]...)
+			m.speedWS.HistoryVer++
 		}
+		m.speedRev.Bump()
+		m.tabRev.Bump()
 		m.toast(i18n.T("t_speedtest_toast_demo_mode"), i18n.T("t_speedtest_toast_demo_deleted"), "info")
 		return
 	}
 	if index >= 0 && index < len(m.speedWS.History) {
 		m.speedWS.History = append(m.speedWS.History[:index], m.speedWS.History[index+1:]...)
+		m.speedWS.HistoryVer++
 	}
+	m.speedRev.Bump()
+	m.tabRev.Bump()
 	if h := m.hub(); id > 0 && h != nil && h.Analytics != nil {
 		analytics := h.Analytics
 		go func() {
@@ -382,8 +451,10 @@ func (m *Module) DeleteSpeedRecordAsync(id int64, index int) {
 // RequestClearSpeedHistory 弹出确认框清空全部历史测速记录
 func (m *Module) RequestClearSpeedHistory() {
 	if len(m.speedWS.History) == 0 {
+		uikit.MarkScopedUpdate()
 		return
 	}
+	uikit.MarkScopedUpdate()
 	m.confirm(host.ConfirmSpec{
 		Title:        i18n.T("t_speedtest_confirm_clear_title"),
 		Message:      i18n.Tf("t_speedtest_confirm_clear_msg", i18n.Args{"count": len(m.speedWS.History)}),
@@ -392,6 +463,9 @@ func (m *Module) RequestClearSpeedHistory() {
 		OnConfirm: func() {
 			m.speedWS.History = nil
 			m.speedWS.DualResult = nil
+			m.speedWS.HistoryVer++
+			m.speedRev.Bump()
+			m.tabRev.Bump()
 			if h := m.hub(); !m.isDemo() && h != nil && h.Analytics != nil {
 				analytics := h.Analytics
 				go func() {
@@ -592,6 +666,7 @@ func (m *Module) seedDemoSpeedTest() {
 		CreatedAt: now.Add(-8 * time.Minute),
 	}
 	m.speedWS.History = []netcheck.SpeedResult{proxyRec, directRec, tencentRec}
+	m.speedWS.HistoryVer++
 }
 
 func (m *Module) runDemoSingleSpeedTest(node netcheck.SpeedNode) {
@@ -643,6 +718,9 @@ func (m *Module) runDemoSingleSpeedTest(node netcheck.SpeedNode) {
 		"mbps": fmt.Sprintf("%.1f", down),
 	})
 	m.speedWS.History = append([]netcheck.SpeedResult{rec}, m.speedWS.History...)
+	m.speedWS.HistoryVer++
+	m.speedRev.Bump()
+	m.tabRev.Bump()
 	m.toast(i18n.T("t_speedtest_toast_demo_single_done"), i18n.Tf("t_speedtest_toast_demo_single_done_desc", i18n.Args{
 		"node": nodeName,
 		"ping": fmt.Sprintf("%.1f", ping),
@@ -703,6 +781,9 @@ func (m *Module) runDemoDualSpeedTest(node netcheck.SpeedNode) {
 	}
 	m.speedWS.LastResult = &pr
 	m.speedWS.History = append([]netcheck.SpeedResult{pr, d}, m.speedWS.History...)
+	m.speedWS.HistoryVer++
+	m.speedRev.Bump()
+	m.tabRev.Bump()
 	m.toast(i18n.T("t_speedtest_toast_demo_dual_done"), i18n.Tf("t_speedtest_toast_demo_dual_done_desc", i18n.Args{
 		"direct": fmt.Sprintf("%.1f", d.DownloadMbps),
 		"proxy":  fmt.Sprintf("%.1f", pr.DownloadMbps),

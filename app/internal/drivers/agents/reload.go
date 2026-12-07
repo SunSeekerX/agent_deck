@@ -22,6 +22,7 @@ type ExternalWTOptions struct {
 	Env         envscan.Environment
 	LaunchArgs  []string
 	LaunchDir   string
+	ProcessEnv  []string // 非空时覆盖外部终端子进程环境（用于脱敏环境启动）
 }
 
 // EvaluateReload 结合 Agent 规格与实时进程运行态，评估配置变更后的生效方式与界面引导

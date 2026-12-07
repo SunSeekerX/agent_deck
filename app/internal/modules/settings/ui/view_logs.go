@@ -9,6 +9,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/applog"
 	"agent_deck/internal/kit/i18n"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -16,316 +17,511 @@ import (
 // 1. 运行日志级别热切换、滚动轮转/保留策略、磁盘健康与一键导出脱敏诊断包 (.zip)
 // 2. 历史崩溃与异常退出报告（含 Go runtime / Panic / 原生 stderr / 上次异常退出）原地预览与复制
 // 3. 进程内实时运行日志流查看器（级别筛选、搜索、暂停跟踪、复制与清空视图）
-func (m *Controller) renderSettingsSectionLogs(c *ui.Context, p uikit.Palette, secRad float32, secBg ui.Color) {
+func (m *Controller) renderSettingsSectionLogs(p uikit.Palette, secRad float32, secBg s.Color) {
 	m.syncLogsWatchState(true)
 	m.ensureLogsLoaded()
-	cfg := m.cfg()
-	lg := cfg.Logging
-	lg.Normalize()
-	h := m.logs.Health
-	liveStats := applog.LiveMemoryStats()
 
 	// 卡片 1：运行日志落盘策略与诊断包导出
-	ui.Column(c).Gap(9).Padding(11, 13).Radius(secRad).Background(secBg).Border(1, p.Border).Children(func() {
-		uikit.RenderFieldLabel(c, p, i18n.T("t_logs_policy_card_title"), i18n.T("t_logs_policy_card_hint"))
+	type logPolicyKey struct {
+		level        string
+		maxSizeMB    int
+		maxFiles     int
+		maxAgeDays   int
+		keepCrashes  int
+		compress     bool
+		diskBytes    int64
+		archives     int
+		warns        uint64
+		errors       uint64
+		captureOn    bool
+		activePath   string
+		lastWriteErr string
+		exportBusy   bool
+		exportDesc   string
+		exportErr    string
+		locale       string
+	}
+	ui.DynamicOn(func() logPolicyKey {
+		m.logsRev.Track()
+		lg := m.cfg().Logging
+		lg.Normalize()
+		h := m.logs.Health
+		ls := applog.LiveMemoryStats()
+		return logPolicyKey{
+			level:        ls.Level.String(),
+			maxSizeMB:    lg.MaxSizeMB,
+			maxFiles:     lg.MaxFiles,
+			maxAgeDays:   lg.MaxAgeDays,
+			keepCrashes:  lg.KeepCrashReports,
+			compress:     lg.Compress,
+			diskBytes:    h.TotalDiskBytes,
+			archives:     h.ArchiveCount,
+			warns:        ls.WarnCount,
+			errors:       ls.ErrorCount,
+			captureOn:    ls.CrashCaptureOn,
+			activePath:   h.ActiveLogPath,
+			lastWriteErr: strings.TrimSpace(ls.LastWriteError),
+			exportBusy:   m.logs.ExportBusy,
+			exportDesc:   m.logs.ExportLastDesc,
+			exportErr:    m.logs.ExportErr,
+			locale:       i18n.Active(),
+		}
+	}, func(_ logPolicyKey) {
+		cfg := m.cfg()
+		lg := cfg.Logging
+		lg.Normalize()
+		h := m.logs.Health
+		liveStats := applog.LiveMemoryStats()
 
-		ui.Row(c).Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
-			if liveStats.CrashCaptureOn {
-				uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_logs_badge_capture_on"))
-			} else {
-				uikit.RenderBadge(c, p, p.SurfaceSub, p.TextMuted, i18n.T("t_logs_badge_capture_off"))
-			}
-			uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.Tf("t_logs_badge_disk", i18n.Args{"size": formatByteSize(h.TotalDiskBytes)}))
-			uikit.RenderBadge(c, p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_logs_badge_archives", i18n.Args{"count": h.ArchiveCount}))
-			weBg, weFg := p.SurfaceSub, p.TextMuted
-			if liveStats.ErrorCount > 0 {
-				weBg, weFg = p.DangerSoft, p.Danger
-			} else if liveStats.WarnCount > 0 {
-				weBg, weFg = p.WarningSoft, p.Warning
-			}
-			uikit.RenderBadge(c, p, weBg, weFg, i18n.Tf("t_logs_badge_warn_err", i18n.Args{"warns": liveStats.WarnCount, "errors": liveStats.ErrorCount}))
-		})
+		ui.Column().Style(s.Gap(9), s.Padding(11, 13), s.Radius(secRad), s.Background(secBg), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+			uikit.RenderFieldLabel(p, i18n.T("t_logs_policy_card_title"), i18n.T("t_logs_policy_card_hint"))
 
-		// 日志级别实时热切换
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-			ui.Text(c, i18n.T("t_logs_level_label")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
-			for _, lvl := range []struct {
-				id  string
-				key string
-			}{
-				{"debug", "t_logs_level_debug"},
-				{"info", "t_logs_level_info"},
-				{"warn", "t_logs_level_warn"},
-				{"error", "t_logs_level_error"},
-			} {
-				lvlID := lvl.id
-				if uikit.RenderToggleChip(c, p, "set-log-lvl-"+lvlID, i18n.T(lvl.key), liveStats.Level.String() == lvlID) {
-					m.chooseLoggingLevel(lvlID)
+			ui.Row().Style(s.Gap(5), s.Wrap(true), s.Align(s.Center)).Children(func() {
+				if liveStats.CrashCaptureOn {
+					uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_logs_badge_capture_on"))
+				} else {
+					uikit.RenderBadge(p, p.SurfaceSub, p.TextMuted, i18n.T("t_logs_badge_capture_off"))
 				}
-			}
-		})
-
-		// 单文件大小上限（MB）与归档份数
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-			ui.Text(c, i18n.T("t_logs_max_size_label")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
-			for _, mb := range []int{5, 10, 20, 50} {
-				val := mb
-				if uikit.RenderToggleChip(c, p, fmt.Sprintf("set-log-mb-%d", val), fmt.Sprintf("%d MB", val), lg.MaxSizeMB == val) {
-					m.updateLoggingConfig(func(l *appcfg.LoggingConfig) { l.MaxSizeMB = val })
+				uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_logs_badge_disk", i18n.Args{"size": formatByteSize(h.TotalDiskBytes)}))
+				uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_logs_badge_archives", i18n.Args{"count": h.ArchiveCount}))
+				weBg, weFg := p.SurfaceSub, p.TextMuted
+				if liveStats.ErrorCount > 0 {
+					weBg, weFg = p.DangerSoft, p.Danger
+				} else if liveStats.WarnCount > 0 {
+					weBg, weFg = p.WarningSoft, p.Warning
 				}
-			}
-		})
-
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-			ui.Text(c, i18n.T("t_logs_max_files_label")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
-			for _, n := range []int{5, 10, 20, 30} {
-				val := n
-				if uikit.RenderToggleChip(c, p, fmt.Sprintf("set-log-files-%d", val), fmt.Sprintf("%d", val), lg.MaxFiles == val) {
-					m.updateLoggingConfig(func(l *appcfg.LoggingConfig) { l.MaxFiles = val })
-				}
-			}
-			ui.Text(c, i18n.T("t_logs_max_age_label")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary).Padding(0, 0, 0, 8)
-			for _, d := range []int{7, 14, 30, 90} {
-				val := d
-				if uikit.RenderToggleChip(c, p, fmt.Sprintf("set-log-days-%d", val), i18n.Tf("t_settings_storage_days_unit", i18n.Args{"days": val}), lg.MaxAgeDays == val) {
-					m.updateLoggingConfig(func(l *appcfg.LoggingConfig) { l.MaxAgeDays = val })
-				}
-			}
-		})
-
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-			ui.Text(c, i18n.T("t_logs_keep_crashes_label")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
-			for _, k := range []int{10, 30, 50, 100} {
-				val := k
-				if uikit.RenderToggleChip(c, p, fmt.Sprintf("set-log-keepc-%d", val), fmt.Sprintf("%d", val), lg.KeepCrashReports == val) {
-					m.updateLoggingConfig(func(l *appcfg.LoggingConfig) { l.KeepCrashReports = val })
-				}
-			}
-		})
-
-		compressVal := lg.Compress
-		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).Gap(1).Children(func() {
-				ui.Text(c, i18n.T("t_logs_compress_label")).FontSize(p.FS(11.5)).TextColor(p.Text)
-				ui.Text(c, i18n.T("t_logs_compress_hint")).FontSize(p.FS(10.5)).TextColor(p.TextMuted)
+				uikit.RenderBadge(p, weBg, weFg, i18n.Tf("t_logs_badge_warn_err", i18n.Args{"warns": liveStats.WarnCount, "errors": liveStats.ErrorCount}))
 			})
-			if ui.Switch(c.Key("set-log-gzip"), &compressVal).Label(i18n.T("t_logs_compress_label")).Changed() {
-				val := compressVal
-				m.updateLoggingConfig(func(l *appcfg.LoggingConfig) { l.Compress = val })
-			}
-		})
 
-		if h.ActiveLogPath != "" {
-			ui.Text(c, h.ActiveLogPath).FontSize(p.FS(10.5)).Font(p.Mono()).Direction(ui.LeftToRight).TextColor(p.TextMuted).SingleLine()
-		}
-		if errText := strings.TrimSpace(liveStats.LastWriteError); errText != "" {
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Padding(7, 9).Radius(6).Background(p.DangerSoft).Border(1, p.Danger).Children(func() {
-				ui.Icon(c, uikit.IconAlert).Size(13, 13).TextColor(p.Danger).Shrink(0)
-				ui.Text(c, i18n.T("t_logs_init_failed_title")+": "+errText).FontSize(p.FS(10.5)).Font(p.Mono()).Direction(ui.LeftToRight).TextColor(p.Danger).Grow(1)
+			// 日志级别实时热切换
+			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+				ui.Text(i18n.T("t_logs_level_label")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
+				for _, lvl := range []struct {
+					id  string
+					key string
+				}{
+					{"debug", "t_logs_level_debug"},
+					{"info", "t_logs_level_info"},
+					{"warn", "t_logs_level_warn"},
+					{"error", "t_logs_level_error"},
+				} {
+					lvlID := lvl.id
+					uikit.RenderToggleChip(p, "set-log-lvl-"+lvlID, i18n.T(lvl.key), liveStats.Level.String() == lvlID, func() {
+						m.chooseLoggingLevel(lvlID)
+					})
+				}
 			})
-		}
 
-		ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-			expLbl := i18n.T("t_logs_btn_export_bundle")
-			if m.logs.ExportBusy {
-				expLbl = i18n.T("t_logs_btn_exporting")
+			// 单文件大小上限（MB）与归档份数
+			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+				ui.Text(i18n.T("t_logs_max_size_label")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
+				for _, mb := range []int{5, 10, 20, 50} {
+					val := mb
+					uikit.RenderToggleChip(p, fmt.Sprintf("set-log-mb-%d", val), fmt.Sprintf("%d MB", val), lg.MaxSizeMB == val, func() {
+						m.updateLoggingConfig(func(l *appcfg.LoggingConfig) { l.MaxSizeMB = val })
+					})
+				}
+			})
+
+			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+				ui.Text(i18n.T("t_logs_max_files_label")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
+				for _, n := range []int{5, 10, 20, 30} {
+					val := n
+					uikit.RenderToggleChip(p, fmt.Sprintf("set-log-files-%d", val), fmt.Sprintf("%d", val), lg.MaxFiles == val, func() {
+						m.updateLoggingConfig(func(l *appcfg.LoggingConfig) { l.MaxFiles = val })
+					})
+				}
+
+				ui.Text(i18n.T("t_logs_max_age_label")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary), s.Padding(0, 0, 0, 8))
+				for _, d := range []int{7, 14, 30, 90} {
+					val := d
+					uikit.RenderToggleChip(p, fmt.Sprintf("set-log-days-%d", val), i18n.Tf("t_settings_storage_days_unit", i18n.Args{"days": val}), lg.MaxAgeDays == val, func() {
+						m.updateLoggingConfig(func(l *appcfg.LoggingConfig) { l.MaxAgeDays = val })
+					})
+				}
+			})
+
+			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+				ui.Text(i18n.T("t_logs_keep_crashes_label")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
+				for _, k := range []int{10, 30, 50, 100} {
+					val := k
+					uikit.RenderToggleChip(p, fmt.Sprintf("set-log-keepc-%d", val), fmt.Sprintf("%d", val), lg.KeepCrashReports == val, func() {
+						m.updateLoggingConfig(func(l *appcfg.LoggingConfig) { l.KeepCrashReports = val })
+					})
+				}
+			})
+
+			compressVal := lg.Compress
+			ui.Row().Style(s.Align(s.Center)).Children(func() {
+				ui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
+					ui.Text(i18n.T("t_logs_compress_label")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Text))
+					ui.Text(i18n.T("t_logs_compress_hint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted))
+				})
+				compressSig := uikit.BindBool(&compressVal, func(val bool) {
+					m.updateLoggingConfig(func(l *appcfg.LoggingConfig) { l.Compress = val })
+				})
+				ui.Switch(compressSig, "").Key("set-log-gzip").Label(i18n.T("t_logs_compress_label"))
+			})
+
+			if h.ActiveLogPath != "" {
+				ui.Text(h.ActiveLogPath).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 			}
-			if uikit.RenderPrimaryAction(c, p, "set-log-export", uikit.IconDownload, expLbl) && !m.logs.ExportBusy {
-				m.exportDiagnosticBundleAsync()
+			if errText := strings.TrimSpace(liveStats.LastWriteError); errText != "" {
+				ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Padding(7, 9), s.Radius(6), s.Background(p.DangerSoft), s.BorderWidth(1), s.BorderColor(p.Danger)).Children(func() {
+					ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(13, 13), s.TextColor(p.Danger), s.NoShrink(true))
+					ui.Text(i18n.T("t_logs_init_failed_title")+": "+errText).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.TextColor(p.Danger), s.Grow(1)).Direction(ui.LeftToRight)
+				})
 			}
-			if uikit.RenderPillButton(c, p, "set-log-open-dir", uikit.IconFolder, i18n.T("t_logs_btn_open_dir"), false) {
-				m.openAppLogsFolder()
+
+			ui.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+				expLbl := i18n.T("t_logs_btn_export_bundle")
+				if m.logs.ExportBusy {
+					expLbl = i18n.T("t_logs_btn_exporting")
+				}
+				uikit.RenderPrimaryAction(p, "set-log-export", uikit.IconDownload, expLbl, func() {
+					if !m.logs.ExportBusy {
+						m.exportDiagnosticBundleAsync()
+						m.logsRev.Bump()
+					}
+				})
+
+				uikit.RenderPillButton(p, "set-log-open-dir", uikit.IconFolder, i18n.T("t_logs_btn_open_dir"), false, func() {
+					m.openAppLogsFolder()
+					uikit.MarkScopedUpdate()
+				})
+
+				uikit.RenderPillButton(p, "set-log-open-active", uikit.IconFile, i18n.T("t_logs_btn_open_active"), false, func() {
+					m.openActiveLogFileInExplorer()
+					uikit.MarkScopedUpdate()
+				})
+
+				uikit.RenderPillButton(p, "set-log-clear-arch", uikit.IconTrash, i18n.T("t_logs_btn_clear_archives"), false, func() {
+					m.clearOldLogArchivesAsync()
+					uikit.MarkScopedUpdate()
+				})
+
+				uikit.RenderPillButton(p, "set-log-refresh", uikit.IconRefresh, i18n.T("t_logs_btn_refresh"), false, func() {
+					m.refreshLogsAndCrashesAsync()
+					m.logsRev.Bump()
+				})
+			})
+
+			if m.logs.ExportLastDesc != "" {
+				ui.Text(m.logs.ExportLastDesc).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.TextColor(p.Success)).Direction(ui.LeftToRight)
 			}
-			if uikit.RenderPillButton(c, p, "set-log-open-active", uikit.IconFile, i18n.T("t_logs_btn_open_active"), false) {
-				m.openActiveLogFileInExplorer()
-			}
-			if uikit.RenderPillButton(c, p, "set-log-clear-arch", uikit.IconTrash, i18n.T("t_logs_btn_clear_archives"), false) {
-				m.clearOldLogArchivesAsync()
-			}
-			if uikit.RenderPillButton(c, p, "set-log-refresh", uikit.IconRefresh, i18n.T("t_logs_btn_refresh"), false) {
-				m.refreshLogsAndCrashesAsync()
+
+			if m.logs.ExportErr != "" {
+				ui.Text(m.logs.ExportErr).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.Danger))
 			}
 		})
-
-		if m.logs.ExportLastDesc != "" {
-			ui.Text(c, m.logs.ExportLastDesc).FontSize(p.FS(10.5)).Font(p.Mono()).Direction(ui.LeftToRight).TextColor(p.Success)
-		}
-		if m.logs.ExportErr != "" {
-			ui.Text(c, m.logs.ExportErr).FontSize(p.FS(10.5)).TextColor(p.Danger)
-		}
 	})
 
-	// 卡片 2：崩溃与异常退出报告
-	ui.Column(c).Gap(8).Padding(11, 13).Radius(secRad).Background(secBg).Border(1, p.Border).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(7).Wrap().Children(func() {
-			ui.Icon(c, uikit.IconAlert).Size(14, 14).TextColor(crashHeaderColor(p, len(m.logs.Crashes))).Shrink(0)
-			ui.Text(c, i18n.T("t_logs_crashes_card_title")).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-			cntBg, cntFg := p.SuccessSoft, p.Success
-			if len(m.logs.Crashes) > 0 {
-				cntBg, cntFg = p.DangerSoft, p.Danger
-			}
-			uikit.RenderBadge(c, p, cntBg, cntFg, fmt.Sprintf("%d", len(m.logs.Crashes)))
-			ui.Spacer(c)
-			if uikit.RenderPillButton(c, p, "set-crash-ref", uikit.IconRefresh, i18n.T("t_logs_btn_refresh"), false) {
-				m.refreshLogsAndCrashesAsync()
-			}
-			if len(m.logs.Crashes) > 0 {
-				if uikit.RenderDangerAction(c, p, "set-crash-clr", uikit.IconTrash, i18n.T("t_logs_crashes_btn_clear_all")) {
-					m.requestClearAllCrashReports()
+	// 卡片 2：崩溃与异常退出报告（ScrollView 固定挂载在 DynamicOn 外部，点击切换选中不滚回顶部）
+	type crashListKey struct {
+		count     int
+		firstFile string
+		lastFile  string
+		locale    string
+	}
+	ui.Column().Style(s.Gap(8), s.Padding(11, 13), s.Radius(secRad), s.Background(secBg), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+		ui.DynamicOn(func() struct {
+			count  int
+			locale string
+		} {
+			m.logsRev.Track()
+			return struct {
+				count  int
+				locale string
+			}{len(m.logs.Crashes), i18n.Active()}
+		}, func(_ struct {
+			count  int
+			locale string
+		}) {
+			ui.Row().Style(s.Align(s.Center), s.Gap(7), s.Wrap(true)).Children(func() {
+				ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(14, 14), s.TextColor(crashHeaderColor(p, len(m.logs.Crashes))), s.NoShrink(true))
+				ui.Text(i18n.T("t_logs_crashes_card_title")).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+				cntBg, cntFg := p.SuccessSoft, p.Success
+				if len(m.logs.Crashes) > 0 {
+					cntBg, cntFg = p.DangerSoft, p.Danger
 				}
-			}
-		})
-		ui.Text(c, i18n.T("t_logs_crashes_card_hint")).FontSize(p.FS(11)).TextColor(p.TextSecondary)
-
-		if m.logs.CrashesLoading && len(m.logs.Crashes) == 0 {
-			ui.Text(c, i18n.T("t_logs_crashes_loading")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
-		} else if len(m.logs.Crashes) == 0 {
-			ui.Row(c).Padding(9, 11).Radius(8).Gap(7).AlignItems(ui.Center).Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-				ui.Icon(c, uikit.IconShield).Size(14, 14).TextColor(p.Success).Shrink(0)
-				ui.Text(c, i18n.T("t_logs_crashes_empty")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
+				uikit.RenderBadge(p, cntBg, cntFg, fmt.Sprintf("%d", len(m.logs.Crashes)))
+				ui.Spacer()
+				uikit.RenderPillButton(p, "set-crash-ref", uikit.IconRefresh, i18n.T("t_logs_btn_refresh"), false, func() {
+					m.refreshLogsAndCrashesAsync()
+					m.logsRev.Bump()
+				})
+				if len(m.logs.Crashes) > 0 {
+					uikit.RenderDangerAction(p, "set-crash-clr", uikit.IconTrash, i18n.T("t_logs_crashes_btn_clear_all"), func() {
+						m.requestClearAllCrashReports()
+						uikit.MarkScopedUpdate()
+					})
+				}
 			})
-		} else {
-			ui.Scroll(c).MaxHeight(200).FillWidth().Children(func() {
-				ui.Column(c).FillWidth().Gap(5).Children(func() {
-					for idx, rep := range m.logs.Crashes {
-						repCopy := rep
-						selected := m.logs.SelectedCrashFile == repCopy.FileName
-						row := ui.ButtonBase(c.Key(fmt.Sprintf("crash-row-%d-%s", idx, repCopy.FileName))).
-							FillWidth().Padding(8, 10).Radius(8).Justify(ui.Start).AlignItems(ui.Center).Gap(8).
-							Cursor(ui.CursorPointer).Label(repCopy.FileName)
-						if selected {
-							row.Background(p.AccentSoft).Border(1, p.AccentBorder)
-						} else if row.Hovered() {
-							row.Background(p.CardHover).Border(1, p.BorderStrong)
-						} else {
-							row.Background(p.SurfaceSub).Border(1, p.Border)
-						}
-						row.Children(func() {
-							ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-								ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-									kBg, kFg := crashKindBadgeColors(p, repCopy.Kind)
-									uikit.RenderTinyTag(c, p, kBg, kFg, i18n.T(crashKindLabelKey(repCopy.Kind)))
-									ui.Text(c, m.formatDateTimeWithTZ(repCopy.OccurredAt)).FontSize(p.FS(11)).FontWeight(p.FW(600)).FontFeatures("tnum").TextColor(p.Text).SingleLine()
-									if repCopy.Component != "" {
-										uikit.RenderTinyTag(c, p, p.Card, p.TextSecondary, repCopy.Component)
-									}
-									uikit.RenderTinyTag(c, p, p.Card, p.TextMuted, formatByteSize(repCopy.SizeBytes))
-								})
-								summary := firstNonEmpty(repCopy.Summary, repCopy.FileName)
-								ui.Text(c, summary).FontSize(p.FS(11)).Font(p.Mono()).Direction(ui.LeftToRight).TextColor(p.TextSecondary).SingleLine()
-							})
-						})
-						if row.Clicked() {
-							m.selectCrashReportAsync(repCopy)
-						}
-					}
+		})
+
+		ui.Text(i18n.T("t_logs_crashes_card_hint")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary))
+
+		ui.Show(func() bool {
+			m.logsRev.Track()
+			return len(m.logs.Crashes) == 0
+		}, func() {
+			ui.DynamicOn(func() struct {
+				loading bool
+				locale  string
+			} {
+				m.logsRev.Track()
+				return struct {
+					loading bool
+					locale  string
+				}{m.logs.CrashesLoading, i18n.Active()}
+			}, func(_ struct {
+				loading bool
+				locale  string
+			}) {
+				if m.logs.CrashesLoading {
+					ui.Text(i18n.T("t_logs_crashes_loading")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
+					return
+				}
+				ui.Row().Style(s.Padding(9, 11), s.Radius(8), s.Gap(7), s.Align(s.Center), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+					ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(14, 14), s.TextColor(p.Success), s.NoShrink(true))
+					ui.Text(i18n.T("t_logs_crashes_empty")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 				})
 			})
+		})
 
-			if m.logs.SelectedCrashFile != "" {
-				ui.Column(c).FillWidth().Padding(10, 11).Gap(7).Radius(8).Background(p.Canvas).Border(1, p.Border).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-						ui.Text(c, m.logs.SelectedCrashFile).FontSize(p.FS(11.5)).FontWeight(p.FW(700)).Font(p.Mono()).Direction(ui.LeftToRight).TextColor(p.Text).Grow(1).SingleLine()
-						if uikit.RenderPillButton(c, p, "crash-copy-sel", uikit.IconCopy, i18n.T("t_logs_crashes_btn_copy"), false) {
-							m.copySelectedCrashReport()
-						}
-						if uikit.RenderPillButton(c, p, "crash-reveal-sel", uikit.IconFolder, i18n.T("t_logs_crashes_btn_reveal"), false) {
-							m.openCrashFileInExplorer(m.logs.SelectedCrashPath)
-						}
-						if uikit.RenderDangerAction(c, p, "crash-del-sel", uikit.IconTrash, i18n.T("t_logs_crashes_btn_delete")) {
-							m.deleteCrashReportAsync(m.logs.SelectedCrashFile)
+		ui.Show(func() bool {
+			m.logsRev.Track()
+			return len(m.logs.Crashes) > 0
+		}, func() {
+			ui.ScrollView().Key("set-crashes-scroll").Style(s.MaxHeight(200), s.Width(s.Fill)).Children(func() {
+				ui.DynamicOn(func() crashListKey {
+					m.logsRev.Track()
+					n := len(m.logs.Crashes)
+					var first, last string
+					if n > 0 {
+						first = m.logs.Crashes[0].FileName
+						last = m.logs.Crashes[n-1].FileName
+					}
+					return crashListKey{count: n, firstFile: first, lastFile: last, locale: i18n.Active()}
+				}, func(_ crashListKey) {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+						for idx, rep := range m.logs.Crashes {
+							repCopy := rep
+							row := ui.ButtonBase().Key(fmt.Sprintf("crash-row-%d-%s", idx, repCopy.FileName)).
+								Style(
+									s.Width(s.Fill), s.Padding(8, 10), s.Radius(8),
+									s.Justify(s.Start), s.Align(s.Center), s.Gap(8), s.Cursor(s.CursorPointer),
+									s.BorderWidth(1),
+									s.Background(func() s.Color {
+										m.logsRev.Track()
+										if m.logs.SelectedCrashFile == repCopy.FileName {
+											return p.AccentSoft
+										}
+										return p.SurfaceSub
+									}),
+									s.BorderColor(func() s.Color {
+										m.logsRev.Track()
+										if m.logs.SelectedCrashFile == repCopy.FileName {
+											return p.AccentBorder
+										}
+										return p.Border
+									}),
+									s.Hover(s.Background(p.CardHover), s.BorderColor(p.BorderStrong)),
+								).Label(repCopy.FileName)
+							row.Children(func() {
+								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+										kBg, kFg := crashKindBadgeColors(p, repCopy.Kind)
+										uikit.RenderTinyTag(p, kBg, kFg, i18n.T(crashKindLabelKey(repCopy.Kind)))
+										ui.Text(m.formatDateTimeWithTZ(repCopy.OccurredAt)).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.FontFeatures("tnum"), s.TextColor(p.Text), s.SingleLine(true))
+										if repCopy.Component != "" {
+											uikit.RenderTinyTag(p, p.Card, p.TextSecondary, repCopy.Component)
+										}
+										uikit.RenderTinyTag(p, p.Card, p.TextMuted, formatByteSize(repCopy.SizeBytes))
+									})
+									summary := firstNonEmpty(repCopy.Summary, repCopy.FileName)
+									ui.Text(summary).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
+								})
+							})
+							row.OnClick(uikit.Action(func() {
+								m.selectCrashReportAsync(repCopy)
+							}))
 						}
 					})
-					if m.logs.SelectedCrashTruncated {
-						ui.Text(c, i18n.T("t_logs_crashes_truncated_note")).FontSize(p.FS(10.5)).TextColor(p.Warning)
-					}
-					if m.logs.SelectedCrashLoading {
-						ui.Text(c, i18n.T("t_logs_crashes_loading")).FontSize(p.FS(11)).TextColor(p.TextMuted)
-					} else if m.logs.SelectedCrashErr != "" {
-						ui.Text(c, m.logs.SelectedCrashErr).FontSize(p.FS(11)).TextColor(p.Danger)
-					} else {
-						ui.Scroll(c).MaxHeight(260).FillWidth().Children(func() {
-							ui.Text(c, m.logs.SelectedCrashContent).Selectable().FontSize(p.FS(10.5)).Font(p.Mono()).Direction(ui.LeftToRight).TextColor(p.TextSecondary)
-						})
-					}
 				})
-			}
-		}
+			})
+
+			ui.Show(func() bool {
+				m.logsRev.Track()
+				return m.logs.SelectedCrashFile != ""
+			}, func() {
+				ui.Column().Style(s.Width(s.Fill), s.Padding(10, 11), s.Gap(7), s.Radius(8), s.Background(p.Canvas), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+						ui.Text(func() string {
+							m.logsRev.Track()
+							return m.logs.SelectedCrashFile
+						}).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(700))), s.Font(p.Mono()), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+						uikit.RenderPillButton(p, "crash-copy-sel", uikit.IconCopy, i18n.T("t_logs_crashes_btn_copy"), false, func() {
+							m.copySelectedCrashReport()
+							uikit.MarkScopedUpdate()
+						})
+						uikit.RenderPillButton(p, "crash-reveal-sel", uikit.IconFolder, i18n.T("t_logs_crashes_btn_reveal"), false, func() {
+							m.openCrashFileInExplorer(m.logs.SelectedCrashPath)
+							uikit.MarkScopedUpdate()
+						})
+						uikit.RenderDangerAction(p, "crash-del-sel", uikit.IconTrash, i18n.T("t_logs_crashes_btn_delete"), func() {
+							m.deleteCrashReportAsync(m.logs.SelectedCrashFile)
+							uikit.MarkScopedUpdate()
+						})
+					})
+					ui.Show(func() bool {
+						m.logsRev.Track()
+						return m.logs.SelectedCrashTruncated
+					}, func() {
+						ui.Text(i18n.T("t_logs_crashes_truncated_note")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.Warning))
+					})
+					ui.Show(func() bool {
+						m.logsRev.Track()
+						return m.logs.SelectedCrashLoading
+					}, func() {
+						ui.Text(i18n.T("t_logs_crashes_loading")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted))
+					})
+					ui.Show(func() bool {
+						m.logsRev.Track()
+						return !m.logs.SelectedCrashLoading && m.logs.SelectedCrashErr != ""
+					}, func() {
+						ui.Text(func() string {
+							m.logsRev.Track()
+							return m.logs.SelectedCrashErr
+						}).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger))
+					})
+					ui.Show(func() bool {
+						m.logsRev.Track()
+						return !m.logs.SelectedCrashLoading && m.logs.SelectedCrashErr == ""
+					}, func() {
+						ui.ScrollView().Key("set-crash-content-scroll").Style(s.MaxHeight(260), s.Width(s.Fill)).Children(func() {
+							ui.Text(func() string {
+								m.logsRev.Track()
+								return m.logs.SelectedCrashContent
+							}).Selectable().Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
+						})
+					})
+				})
+			})
+		})
 	})
 
 	// 卡片 3：实时运行日志浏览器（内存环形缓冲，零磁盘阻塞）
-	entries := m.filteredLiveLogs()
-	ui.Column(c).Gap(8).Padding(11, 13).Radius(secRad).Background(secBg).Border(1, p.Border).Children(func() {
-		uikit.RenderFieldLabel(c, p, i18n.T("t_logs_live_card_title"), i18n.Tf("t_logs_live_card_hint", i18n.Args{
-			"shown": len(entries),
-			"total": liveStats.BufferedEntries,
-		}))
+	liveTick := m.liveLogTick()
 
-		ui.Row(c).Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
-			for _, lf := range []struct {
-				id  string
-				key string
-			}{
-				{"all", "t_logs_level_all"},
-				{"debug", "t_logs_level_debug"},
-				{"info", "t_logs_level_info"},
-				{"warn", "t_logs_level_warn"},
-				{"error", "t_logs_level_error"},
-			} {
-				id := lf.id
-				if uikit.RenderToggleChip(c, p, "live-log-lvl-"+id, i18n.T(lf.key), m.logs.LevelFilter == id) {
-					m.logs.LevelFilter = id
-				}
-			}
-			ui.Column(c).Grow(1).MinWidth(150).Children(func() {
-				uikit.RenderStyledInput(c, p, "live-log-search", &m.logs.SearchQuery, i18n.T("t_logs_live_search_placeholder"), i18n.T("t_logs_live_search_a11y"), false)
-			})
-			pauseIcon, pauseKey := uikit.IconStop, "t_logs_live_btn_pause"
-			if m.logs.Paused {
-				pauseIcon, pauseKey = uikit.IconPlay, "t_logs_live_btn_resume"
-			}
-			if uikit.RenderPillButton(c, p, "live-log-pause", pauseIcon, i18n.T(pauseKey), m.logs.Paused) {
-				m.toggleLiveLogPause()
-			}
-			if uikit.RenderPillButton(c, p, "live-log-copy", uikit.IconCopy, i18n.T("t_logs_live_btn_copy"), false) {
-				m.copyFilteredLogs()
-			}
-			if uikit.RenderPillButton(c, p, "live-log-clear", uikit.IconTrash, i18n.T("t_logs_live_btn_clear_view"), false) {
-				applog.ClearRing()
-				m.logs.PausedSnapshot = nil
-			}
+	ui.Column().Style(s.Gap(8), s.Padding(11, 13), s.Radius(secRad), s.Background(secBg), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+		ui.DynamicOn(liveTick.Get, func(_ uint64) {
+			entries, _ := m.filteredLiveLogsWithLines()
+			curStats := applog.LiveMemoryStats()
+			uikit.RenderFieldLabel(p, i18n.T("t_logs_live_card_title"), i18n.Tf("t_logs_live_card_hint", i18n.Args{
+				"shown": len(entries),
+				"total": curStats.BufferedEntries,
+			}))
 		})
 
-		if len(entries) == 0 {
-			ui.Text(c, i18n.T("t_logs_live_empty")).Padding(12, 4).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
-		} else {
-			loc := cfg.EffectiveLocation()
-			ui.Scroll(c).MaxHeight(340).FillWidth().Padding(8, 10).Radius(8).Background(p.Canvas).Border(1, p.Border).Children(func() {
-				ui.Column(c).FillWidth().Gap(4).Direction(ui.LeftToRight).Children(func() {
-					for _, e := range entries {
-						lBg, lFg := logLevelColors(p, e.Level)
-						tsStr := e.Time.In(loc).Format("15:04:05.000")
-						attrStr := formatCompactLogAttrs(e.Attrs)
-						ui.Row(c.Key(fmt.Sprintf("log-ent-%d", e.Seq))).FillWidth().AlignItems(ui.Start).Gap(6).Children(func() {
-							ui.Text(c, tsStr).FontSize(p.FS(10.5)).Font(p.Mono()).FontFeatures("tnum").TextColor(p.TextMuted).Shrink(0).SingleLine()
-							uikit.RenderTinyTag(c, p, lBg, lFg, strings.ToUpper(e.Level.String()))
-							if e.Component != "" {
-								uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextSecondary, e.Component)
-							}
-							line := e.Message
-							if attrStr != "" {
-								line += "  " + attrStr
-							}
-							ui.Text(c, line).Selectable().FontSize(p.FS(10.5)).Font(p.Mono()).TextColor(p.Text).Grow(1).MinWidth(0)
-						})
-					}
+		ui.Row().Style(s.Gap(5), s.Wrap(true), s.Align(s.Center)).Children(func() {
+			ui.DynamicOn(func() struct {
+				filter string
+				locale string
+			} {
+				m.logsRev.Track()
+				return struct {
+					filter string
+					locale string
+				}{m.logs.LevelFilter, i18n.Active()}
+			}, func(_ struct {
+				filter string
+				locale string
+			}) {
+				for _, lf := range []struct {
+					id  string
+					key string
+				}{
+					{"all", "t_logs_level_all"},
+					{"debug", "t_logs_level_debug"},
+					{"info", "t_logs_level_info"},
+					{"warn", "t_logs_level_warn"},
+					{"error", "t_logs_level_error"},
+				} {
+					id := lf.id
+					uikit.RenderToggleChip(p, "live-log-lvl-"+id, i18n.T(lf.key), m.logs.LevelFilter == id, func() {
+						m.logs.LevelFilter = id
+						m.logsRev.Bump()
+						m.bumpLiveLogs()
+					})
+				}
+			})
+			ui.Column().Style(s.Grow(1), s.MinWidth(150)).Children(func() {
+				renderBoundInput(p, "live-log-search", &m.logs.SearchQuery, i18n.T("t_logs_live_search_placeholder"), i18n.T("t_logs_live_search_a11y"), false, func(string) {
+					m.bumpLiveLogs()
 				})
 			})
-		}
+			ui.DynamicOn(func() struct {
+				paused bool
+				locale string
+			} {
+				m.logsRev.Track()
+				return struct {
+					paused bool
+					locale string
+				}{m.logs.Paused, i18n.Active()}
+			}, func(_ struct {
+				paused bool
+				locale string
+			}) {
+				pauseIcon, pauseKey := uikit.IconStop, "t_logs_live_btn_pause"
+				if m.logs.Paused {
+					pauseIcon, pauseKey = uikit.IconPlay, "t_logs_live_btn_resume"
+				}
+				uikit.RenderPillButton(p, "live-log-pause", pauseIcon, i18n.T(pauseKey), m.logs.Paused, func() {
+					m.toggleLiveLogPause()
+				})
+			})
+
+			uikit.RenderPillButton(p, "live-log-copy", uikit.IconCopy, i18n.T("t_logs_live_btn_copy"), false, func() {
+				m.copyFilteredLogs()
+				uikit.MarkScopedUpdate()
+			})
+
+			uikit.RenderPillButton(p, "live-log-clear", uikit.IconTrash, i18n.T("t_logs_live_btn_clear_view"), false, func() {
+				m.clearLiveLogView()
+			})
+		})
+
+		ui.DynamicOn(liveTick.Get, func(_ uint64) {
+			rows := m.filteredLiveLogRows()
+			if len(rows) == 0 {
+				ui.Text(i18n.T("t_logs_live_empty")).Style(s.Padding(12, 4), s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
+				return
+			}
+			loc := m.cfg().EffectiveLocation()
+
+			ui.Box().Style(s.Width(s.Fill), s.Height(340), s.Radius(8), s.Background(p.Canvas), s.BorderWidth(1), s.BorderColor(p.Border), s.Overflow(s.Clip)).Direction(ui.LeftToRight).Children(func() {
+				ui.List(rows, func(row liveLogRow) uint64 { return row.entry.Seq }, func(row liveLogRow, _ ui.ListRow) {
+					e := row.entry
+					lBg, lFg := logLevelColors(p, e.Level)
+					tsStr := e.Time.In(loc).Format("15:04:05.000")
+					ui.Row().Key(fmt.Sprintf("log-ent-%d", e.Seq)).Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(6)).Children(func() {
+						ui.Text(tsStr).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.NoShrink(true), s.SingleLine(true))
+						uikit.RenderTinyTag(p, lBg, lFg, strings.ToUpper(e.Level.String()))
+						if e.Component != "" {
+							uikit.RenderTinyTag(p, p.SurfaceSub, p.TextSecondary, e.Component)
+						}
+						ui.Text(row.line).Selectable().Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.TextColor(p.Text), s.Grow(1), s.MinWidth(0))
+					})
+				}).Key("live-logs-list").
+					Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(8, 10), s.Gap(4))
+			})
+		})
 	})
 }
 
-func crashHeaderColor(p uikit.Palette, count int) ui.Color {
+func crashHeaderColor(p uikit.Palette, count int) s.Color {
 	if count > 0 {
 		return p.Danger
 	}
@@ -347,7 +543,7 @@ func crashKindLabelKey(kind applog.CrashKind) string {
 	}
 }
 
-func crashKindBadgeColors(p uikit.Palette, kind applog.CrashKind) (ui.Color, ui.Color) {
+func crashKindBadgeColors(p uikit.Palette, kind applog.CrashKind) (s.Color, s.Color) {
 	switch kind {
 	case applog.CrashKindRuntime, applog.CrashKindFatalError:
 		return p.DangerSoft, p.Danger
@@ -358,7 +554,7 @@ func crashKindBadgeColors(p uikit.Palette, kind applog.CrashKind) (ui.Color, ui.
 	}
 }
 
-func logLevelColors(p uikit.Palette, lvl applog.Level) (ui.Color, ui.Color) {
+func logLevelColors(p uikit.Palette, lvl applog.Level) (s.Color, s.Color) {
 	switch lvl {
 	case applog.LevelError:
 		return p.DangerSoft, p.Danger

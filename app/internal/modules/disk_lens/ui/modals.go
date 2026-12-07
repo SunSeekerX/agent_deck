@@ -4,471 +4,611 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
 	disklens "agent_deck/internal/modules/disk_lens"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func (m *Module) renderDiskDeleteModal(c *ui.Context, p uikit.Palette) {
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("disk-del-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(36).Children(func() {
-			dm := &m.diskWS.DeleteModal
-			if !dm.Open {
-				return
-			}
-			back := ui.Box(c.Key("ddel-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
-				Background(p.Backdrop).ZIndex(1).Transition(uikit.BackdropMotion)
-			if back.Clicked() && !dm.Busy {
-				dm.Open = false
-			}
-
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				panel := ui.Column(c.Key("ddel-panel")).Selectable().Width(m.modalWidth(c, 520, 40)).
-					Clip().Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_del_title_perm")).Transition(uikit.ModalMotion)
-				uikit.StyleFloatingPanel(panel, p, 13, false)
-
-				panel.Children(func() {
-					hdrBg := p.WarningSoft
-					hdrCol := p.Warning
-					title := i18n.T("t_disk_del_title_recycle")
-					if dm.Permanent {
-						hdrBg = p.DangerSoft
-						hdrCol = p.Danger
-						title = i18n.T("t_disk_del_title_perm")
+func (m *Module) renderDiskDeleteModal(p uikit.Palette) {
+	dm := &m.diskWS.DeleteModal
+	ui.Show(func() bool {
+		m.modalRev.Track()
+		return dm.Open
+	}, func() {
+		ui.Overlay(func() {
+			ui.Box().Key("ddel-back").
+				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion).
+				OnClick(uikit.Action(func() {
+					if !dm.Busy {
+						dm.Open = false
+						m.modalRev.Bump()
 					}
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Background(hdrBg).
-						BorderWidth(0, 0, 1, 0).BorderColor(hdrCol.Alpha(0.30)).Children(func() {
-						ui.Icon(c, uikit.IconTrash).Size(16, 16).TextColor(hdrCol).Shrink(0)
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if uikit.RenderIconButton(c, p, "ddel-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) && !dm.Busy {
-							dm.Open = false
-						}
-					})
+				}))
 
-					ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-						if len(dm.Items) == 1 {
-							it := dm.Items[0]
-							ui.Box(c).FillWidth().Padding(8, 10).Radius(8).Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-								ui.Text(c, it.Path).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).Direction(ui.LeftToRight)
-							})
-							ui.Text(c, i18n.Tf("t_disk_del_target_size", i18n.Args{
-								"size":  disklens.FormatBytes(it.SizeBytes),
-								"files": disklens.FormatCount(uint64(it.FileCount)),
-							})).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).FontFeatures("tnum").TextColor(p.Text)
-							if it.Attr != nil {
-								ui.Row(c).AlignItems(ui.Center).Gap(7).Wrap().Children(func() {
-									bg, fg := diskSafetyColors(p, it.Attr.Safety, it.Attr.IsLeftover)
-									uikit.RenderBadge(c, p, bg, fg, it.Attr.LocalizedName(m.effectiveLocale()))
-									uikit.RenderBadge(c, p, bg, fg, diskSafetyLabel(it.Attr.Safety))
-								})
-								if note := it.Attr.LocalizedNote(m.effectiveLocale()); note != "" {
-									ui.Text(c, note).FontSize(p.FS(12)).TextColor(p.TextSecondary)
+			ui.Column().Key("ddel-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+				panel := ui.Column().Key("ddel-panel").Selectable().Style(style.Width(m.modalWidth(520, 40)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_del_title_perm"))
+					uikit.StyleFloatingPanel(panel, p, 13, false)
+
+					panel.Children(func() {
+						hdrBg := p.WarningSoft
+						hdrCol := p.Warning
+						title := i18n.T("t_disk_del_title_recycle")
+						if dm.Permanent {
+							hdrBg = p.DangerSoft
+							hdrCol = p.Danger
+							title = i18n.T("t_disk_del_title_perm")
+						}
+
+						ui.Row().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center), style.Background(hdrBg), style.BorderColor(hdrCol.Alpha(0.30)), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+							ui.Icon(uikit.IconTrash).Style(uikit.SizeAttr(16, 16), style.TextColor(hdrCol), style.NoShrink(true))
+							ui.Text(title).Style(style.FontSize(p.FS(14)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
+							uikit.RenderIconButton(p, "ddel-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
+								if !dm.Busy {
+									dm.Open = false
+									m.modalRev.Bump()
 								}
-							}
-						} else {
-							ui.Text(c, i18n.Tf("t_disk_del_batch_summary", i18n.Args{
-								"count": len(dm.Items),
-								"size":  disklens.FormatBytes(dm.TotalBytes),
-							})).FontSize(p.FS(13)).FontWeight(p.FW(700)).FontFeatures("tnum").TextColor(p.Text)
-							if dm.ProtectedSkip > 0 {
-								uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.Tf("t_disk_multi_protected_skipped", i18n.Args{"count": dm.ProtectedSkip}))
-							}
-							ui.Scroll(c).MaxHeight(200).Children(func() {
-								ui.Column(c).Gap(4).Children(func() {
-									limit := len(dm.Items)
-									if limit > 25 {
-										limit = 25
+							})
+						})
+
+						ui.Column().Style(style.Padding(14, 16), style.Gap(10)).Children(func() {
+							if len(dm.Items) == 1 {
+								it := dm.Items[0]
+								ui.Box().Style(style.Width(style.Fill), style.Padding(8, 10), style.Radius(8), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+									ui.Text(it.Path).Style(style.FontSize(p.FS(11.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.Text)).Direction(ui.LeftToRight)
+								})
+								ui.Text(i18n.Tf("t_disk_del_target_size", i18n.Args{
+									"size":  disklens.FormatBytes(it.SizeBytes),
+									"files": disklens.FormatCount(uint64(it.FileCount)),
+								})).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(700))), style.FontFeatures("tnum"), style.TextColor(p.Text))
+								if it.Attr != nil {
+									ui.Row().Style(style.Align(style.Center), style.Gap(7), style.Wrap(true)).Children(func() {
+										bg, fg := diskSafetyColors(p, it.Attr.Safety, it.Attr.IsLeftover)
+										uikit.RenderBadge(p, bg, fg, it.Attr.LocalizedName(m.effectiveLocale()))
+										uikit.RenderBadge(p, bg, fg, diskSafetyLabel(it.Attr.Safety))
+									})
+									if note := it.Attr.LocalizedNote(m.effectiveLocale()); note != "" {
+										ui.Text(note).Style(style.FontSize(p.FS(12)), style.TextColor(p.TextSecondary))
 									}
-									for i := 0; i < limit; i++ {
-										it := dm.Items[i]
-										ui.Row(c).FillWidth().Padding(5, 8).Radius(6).Gap(8).AlignItems(ui.Center).
-											Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-											ui.Text(c, it.Path).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).Direction(ui.LeftToRight).Grow(1).SingleLine()
-											ui.Text(c, disklens.FormatBytes(it.SizeBytes)).FontSize(p.FS(11)).FontFeatures("tnum").FontWeight(p.FW(600)).TextColor(p.TextSecondary).Direction(ui.LeftToRight).Shrink(0).SingleLine()
+								}
+							} else {
+								ui.Text(i18n.Tf("t_disk_del_batch_summary", i18n.Args{
+									"count": len(dm.Items),
+									"size":  disklens.FormatBytes(dm.TotalBytes),
+								})).Style(style.FontSize(p.FS(13)), style.FontWeight(style.Weight(p.FW(700))), style.FontFeatures("tnum"), style.TextColor(p.Text))
+								if dm.ProtectedSkip > 0 {
+									uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.Tf("t_disk_multi_protected_skipped", i18n.Args{"count": dm.ProtectedSkip}))
+								}
+								ui.ScrollView().Key("ddel-items-scroll").Style(style.MaxHeight(200)).Children(func() {
+									ui.Column().Style(style.Gap(4)).Children(func() {
+										limit := len(dm.Items)
+										if limit > 25 {
+											limit = 25
+										}
+										for i := 0; i < limit; i++ {
+											it := dm.Items[i]
+											ui.Row().Style(style.Width(style.Fill), style.Padding(5, 8), style.Radius(6), style.Gap(8), style.Align(style.Center), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+												ui.Text(it.Path).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
+												ui.Text(disklens.FormatBytes(it.SizeBytes)).Style(style.FontSize(p.FS(11)), style.FontFeatures("tnum"), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextSecondary), style.NoShrink(true), style.SingleLine(true)).Direction(ui.LeftToRight)
+											})
+										}
+										if len(dm.Items) > limit {
+											ui.Text(i18n.Tf("t_disk_del_batch_more", i18n.Args{"count": len(dm.Items) - limit})).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted))
+										}
+									})
+								})
+							}
+
+							if dm.IsWSL {
+								ui.Text(i18n.T("t_disk_del_warning_wsl")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Warning))
+							} else if dm.Permanent {
+								ui.Text(i18n.T("t_disk_del_warning_perm")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Danger))
+							}
+
+							ui.DynamicOn(func() string {
+								m.modalRev.Track()
+								return dm.ErrMsg
+							}, func(errText string) {
+								if errText != "" {
+									ui.Text(errText).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Danger))
+								}
+							})
+						})
+
+						ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
+
+						ui.Row().Style(style.Padding(10, 16), style.Gap(8), style.Align(style.Center), style.Background(p.Card)).Children(func() {
+							ui.Spacer()
+							uikit.RenderPillButton(p, "ddel-cancel", nil, i18n.T("t_accounts_action_cancel"), false, func() {
+								if !dm.Busy {
+									dm.Open = false
+									m.modalRev.Bump()
+								}
+							})
+
+							if dm.Permanent {
+								uikit.RenderDangerAction(p, "ddel-ok", uikit.IconTrash, i18n.T("t_disk_del_confirm_perm"), func() {
+									if !dm.Busy {
+										m.confirmDiskDeleteAsync()
+									}
+								})
+							} else {
+								uikit.RenderPrimaryAction(p, "ddel-ok", uikit.IconTrash, i18n.T("t_disk_del_confirm_recycle"), func() {
+									if !dm.Busy {
+										m.confirmDiskDeleteAsync()
+									}
+								})
+							}
+						})
+					})
+				})
+		})
+	})
+}
+
+func (m *Module) renderDiskTagModal(p uikit.Palette) {
+	tm := &m.diskWS.TagModal
+	ui.Show(func() bool {
+		m.modalRev.Track()
+		return tm.Open
+	}, func() {
+		ui.Overlay(func() {
+			ui.Box().Key("dtag-back").
+				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion).
+				OnClick(uikit.Action(func() {
+					tm.Open = false
+					m.modalRev.Bump()
+				}))
+
+			ui.Column().Key("dtag-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+				panel := ui.Column().Key("dtag-panel").Selectable().Style(style.Width(m.modalWidth(520, 40)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_tag_modal_title"))
+					uikit.StyleFloatingPanel(panel, p, 13, false)
+
+					panel.Children(func() {
+						ui.Row().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center), style.Background(p.Rail), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+							ui.Icon(uikit.IconTag).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent), style.NoShrink(true))
+							ui.Text(i18n.T("t_disk_tag_modal_title")).Style(style.FontSize(p.FS(14)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
+							uikit.RenderIconButton(p, "dtag-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
+								tm.Open = false
+								m.modalRev.Bump()
+							})
+						})
+
+						ui.Column().Style(style.Padding(14, 16), style.Gap(10)).Children(func() {
+							ui.Box().Style(style.Width(style.Fill), style.Padding(6, 10), style.Radius(7), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+								ui.Text(tm.Path).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
+							})
+
+							uikit.RenderFieldLabel(p, i18n.T("t_disk_tag_field_app"), "")
+							uikit.RenderStyledInput(p, "dtag-app", &tm.AppName, i18n.T("t_disk_tag_field_app_ph"), i18n.T("t_disk_tag_field_app"), false)
+
+							uikit.RenderFieldLabel(p, i18n.T("t_disk_tag_field_role"), "")
+							roles := []disklens.FolderRole{
+								disklens.RoleCache, disklens.RoleTemp, disklens.RoleBuild, disklens.RoleModels,
+								disklens.RoleUserData, disklens.RoleProgram, disklens.RoleLogs, disklens.RoleOther,
+							}
+							ui.DynamicOn(func() disklens.FolderRole {
+								m.modalRev.Track()
+								return tm.Role
+							}, func(activeRole disklens.FolderRole) {
+								ui.Row().Style(style.Gap(5), style.Wrap(true)).Children(func() {
+									for _, r := range roles {
+										rCopy := r
+										uikit.RenderToggleChip(p, "dtr-"+string(rCopy), diskRoleLabel(rCopy), activeRole == rCopy, func() {
+											tm.Role = rCopy
+											m.modalRev.Bump()
 										})
 									}
-									if len(dm.Items) > limit {
-										ui.Text(c, i18n.Tf("t_disk_del_batch_more", i18n.Args{"count": len(dm.Items) - limit})).FontSize(p.FS(11)).TextColor(p.TextMuted)
+								})
+							})
+
+							uikit.RenderFieldLabel(p, i18n.T("t_disk_tag_field_safety"), "")
+							safeties := []disklens.SafetyLevel{
+								disklens.SafetySafe, disklens.SafetyReauth, disklens.SafetyCaution,
+							}
+							ui.DynamicOn(func() disklens.SafetyLevel {
+								m.modalRev.Track()
+								return tm.Safety
+							}, func(activeSafety disklens.SafetyLevel) {
+								ui.Row().Style(style.Gap(5), style.Wrap(true)).Children(func() {
+									for _, s := range safeties {
+										sCopy := s
+										uikit.RenderToggleChip(p, "dts-"+string(sCopy), diskSafetyLabel(sCopy), activeSafety == sCopy, func() {
+											tm.Safety = sCopy
+											m.modalRev.Bump()
+										})
 									}
 								})
 							})
-						}
 
-						if dm.IsWSL {
-							ui.Text(c, i18n.T("t_disk_del_warning_wsl")).FontSize(p.FS(11.5)).TextColor(p.Warning)
-						} else if dm.Permanent {
-							ui.Text(c, i18n.T("t_disk_del_warning_perm")).FontSize(p.FS(11.5)).TextColor(p.Danger)
-						}
+							uikit.RenderFieldLabel(p, i18n.T("t_disk_tag_field_note"), "")
+							uikit.RenderStyledInput(p, "dtag-note", &tm.Note, i18n.T("t_disk_tag_field_note_ph"), i18n.T("t_disk_tag_field_note"), false)
 
-						if dm.ErrMsg != "" {
-							ui.Text(c, dm.ErrMsg).FontSize(p.FS(11.5)).TextColor(p.Danger)
-						}
-					})
-
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).AlignItems(ui.Center).Background(p.Card).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "ddel-cancel", nil, i18n.T("t_accounts_action_cancel"), false) && !dm.Busy {
-							dm.Open = false
-						}
-						if dm.Permanent {
-							if uikit.RenderDangerAction(c, p, "ddel-ok", uikit.IconTrash, i18n.T("t_disk_del_confirm_perm")) && !dm.Busy {
-								m.confirmDiskDeleteAsync()
-							}
-						} else {
-							if uikit.RenderPrimaryAction(c, p, "ddel-ok", uikit.IconTrash, i18n.T("t_disk_del_confirm_recycle")) && !dm.Busy {
-								m.confirmDiskDeleteAsync()
-							}
-						}
-					})
-				})
-			})
-		})
-	})
-}
-
-func (m *Module) renderDiskTagModal(c *ui.Context, p uikit.Palette) {
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("disk-tag-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(36).Children(func() {
-			tm := &m.diskWS.TagModal
-			if !tm.Open {
-				return
-			}
-			back := ui.Box(c.Key("dtag-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
-				Background(p.Backdrop).ZIndex(1).Transition(uikit.BackdropMotion)
-			if back.Clicked() {
-				tm.Open = false
-			}
-
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				panel := ui.Column(c.Key("dtag-panel")).Selectable().Width(m.modalWidth(c, 520, 40)).
-					Clip().Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_tag_modal_title")).Transition(uikit.ModalMotion)
-				uikit.StyleFloatingPanel(panel, p, 13, false)
-
-				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Background(p.Rail).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
-						ui.Icon(c, uikit.IconTag).Size(15, 15).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, i18n.T("t_disk_tag_modal_title")).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if uikit.RenderIconButton(c, p, "dtag-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) {
-							tm.Open = false
-						}
-					})
-
-					ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-						ui.Box(c).FillWidth().Padding(6, 10).Radius(7).Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-							ui.Text(c, tm.Path).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextSecondary).Direction(ui.LeftToRight)
-						})
-
-						uikit.RenderFieldLabel(c, p, i18n.T("t_disk_tag_field_app"), "")
-						uikit.RenderStyledInput(c, p, "dtag-app", &tm.AppName, i18n.T("t_disk_tag_field_app_ph"), i18n.T("t_disk_tag_field_app"), false)
-
-						uikit.RenderFieldLabel(c, p, i18n.T("t_disk_tag_field_role"), "")
-						roles := []disklens.FolderRole{
-							disklens.RoleCache, disklens.RoleTemp, disklens.RoleBuild, disklens.RoleModels,
-							disklens.RoleUserData, disklens.RoleProgram, disklens.RoleLogs, disklens.RoleOther,
-						}
-						ui.Row(c).Gap(5).Wrap().Children(func() {
-							for _, r := range roles {
-								if uikit.RenderToggleChip(c, p, "dtr-"+string(r), diskRoleLabel(r), tm.Role == r) {
-									tm.Role = r
+							ui.DynamicOn(func() string {
+								m.modalRev.Track()
+								return tm.ErrMsg
+							}, func(errText string) {
+								if errText != "" {
+									ui.Text(errText).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Danger))
 								}
-							}
+							})
 						})
 
-						uikit.RenderFieldLabel(c, p, i18n.T("t_disk_tag_field_safety"), "")
-						safeties := []disklens.SafetyLevel{
-							disklens.SafetySafe, disklens.SafetyReauth, disklens.SafetyCaution,
-						}
-						ui.Row(c).Gap(5).Wrap().Children(func() {
-							for _, s := range safeties {
-								if uikit.RenderToggleChip(c, p, "dts-"+string(s), diskSafetyLabel(s), tm.Safety == s) {
-									tm.Safety = s
+						ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
+
+						ui.Row().Style(style.Padding(10, 16), style.Gap(8), style.Align(style.Center), style.Background(p.Card)).Children(func() {
+							ui.Spacer()
+							uikit.RenderPillButton(p, "dtag-cancel", nil, i18n.T("t_accounts_action_cancel"), false, func() {
+								tm.Open = false
+								m.modalRev.Bump()
+							})
+							uikit.RenderPrimaryAction(p, "dtag-save", uikit.IconCheck, i18n.T("t_disk_tag_btn_save"), func() {
+								m.saveDiskCustomTag()
+							})
+						})
+					})
+				})
+		})
+	})
+}
+
+func (m *Module) renderDiskRulesModal(p uikit.Palette) {
+	rm := &m.diskWS.RulesModal
+	ui.Show(func() bool {
+		m.modalRev.Track()
+		return rm.Open
+	}, func() {
+		ui.Overlay(func() {
+			ui.Box().Key("drules-back").
+				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion).
+				OnClick(uikit.Action(func() {
+					if !rm.Syncing {
+						rm.Open = false
+						m.modalRev.Bump()
+					}
+				}))
+
+			ui.Column().Key("drules-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+				panel := ui.Column().Key("drules-panel").Selectable().Style(style.Width(m.modalWidth(580, 48)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_rules_modal_title"))
+					uikit.StyleFloatingPanel(panel, p, 13, false)
+
+					panel.Children(func() {
+						ui.Row().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center), style.Background(p.Rail), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+							ui.Icon(uikit.IconGlobe).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent), style.NoShrink(true))
+							ui.Text(i18n.T("t_disk_rules_modal_title")).Style(style.FontSize(p.FS(14)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
+							uikit.RenderIconButton(p, "drules-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
+								if !rm.Syncing {
+									rm.Open = false
+									m.modalRev.Bump()
 								}
+							})
+						})
+
+						ui.Column().Style(style.Padding(14, 16), style.Gap(10)).Children(func() {
+							type rulesStatKey struct {
+								builtinVer   string
+								builtinApps  int
+								builtinRules int
+								onlineVer    string
+								onlineRules  int
+								userRules    int
+								locale       string
 							}
-						})
+							ui.DynamicOn(func() rulesStatKey {
+								m.modalRev.Track()
+								st := m.diskWS.RuleMgr.Status(m.config().DiskLens.RulesFeedURL)
+								return rulesStatKey{
+									builtinVer:   st.BuiltinVersion,
+									builtinApps:  st.BuiltinApps,
+									builtinRules: st.BuiltinRules,
+									onlineVer:    st.OnlineVersion,
+									onlineRules:  st.OnlineRules,
+									userRules:    st.UserRules,
+									locale:       i18n.Active(),
+								}
+							}, func(sk rulesStatKey) {
+								ui.Column().Style(style.Width(style.Fill), style.Padding(10, 12), style.Gap(5), style.Radius(9), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+									ui.Text(i18n.Tf("t_disk_rules_builtin_stat", i18n.Args{
+										"ver":   sk.builtinVer,
+										"apps":  sk.builtinApps,
+										"rules": sk.builtinRules,
+									})).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
 
-						uikit.RenderFieldLabel(c, p, i18n.T("t_disk_tag_field_note"), "")
-						uikit.RenderStyledInput(c, p, "dtag-note", &tm.Note, i18n.T("t_disk_tag_field_note_ph"), i18n.T("t_disk_tag_field_note"), false)
+									if sk.onlineRules > 0 {
+										ui.Text(i18n.Tf("t_disk_rules_online_stat", i18n.Args{
+											"ver":   sk.onlineVer,
+											"rules": sk.onlineRules,
+										})).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Success))
+									} else {
+										ui.Text(i18n.T("t_disk_rules_online_none")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary))
+									}
 
-						if tm.ErrMsg != "" {
-							ui.Text(c, tm.ErrMsg).FontSize(p.FS(11.5)).TextColor(p.Danger)
-						}
-					})
+									ui.Text(i18n.Tf("t_disk_rules_user_stat", i18n.Args{"count": sk.userRules})).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Accent))
+								})
+							})
 
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).AlignItems(ui.Center).Background(p.Card).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "dtag-cancel", nil, i18n.T("t_accounts_action_cancel"), false) {
-							tm.Open = false
-						}
-						if uikit.RenderPrimaryAction(c, p, "dtag-save", uikit.IconCheck, i18n.T("t_disk_tag_btn_save")) {
-							m.saveDiskCustomTag()
-						}
-					})
-				})
-			})
-		})
-	})
-}
+							uikit.RenderFieldLabel(p, i18n.T("t_disk_rules_feed_label"), "")
+							uikit.RenderStyledInput(p, "drules-url", &rm.FeedURLDraft, i18n.T("t_disk_rules_feed_ph"), i18n.T("t_disk_rules_feed_label"), false)
 
-func (m *Module) renderDiskRulesModal(c *ui.Context, p uikit.Palette) {
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("disk-rules-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(36).Children(func() {
-			rm := &m.diskWS.RulesModal
-			if !rm.Open {
-				return
-			}
-			back := ui.Box(c.Key("drules-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
-				Background(p.Backdrop).ZIndex(1).Transition(uikit.BackdropMotion)
-			if back.Clicked() && !rm.Syncing {
-				rm.Open = false
-			}
-
-			st := m.diskWS.RuleMgr.Status(m.config().DiskLens.RulesFeedURL)
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				panel := ui.Column(c.Key("drules-panel")).Selectable().Width(m.modalWidth(c, 580, 48)).
-					Clip().Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_rules_modal_title")).Transition(uikit.ModalMotion)
-				uikit.StyleFloatingPanel(panel, p, 13, false)
-
-				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Background(p.Rail).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
-						ui.Icon(c, uikit.IconGlobe).Size(15, 15).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, i18n.T("t_disk_rules_modal_title")).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if uikit.RenderIconButton(c, p, "drules-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) && !rm.Syncing {
-							rm.Open = false
-						}
-					})
-
-					ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-						ui.Column(c).FillWidth().Padding(10, 12).Gap(5).Radius(9).Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-							ui.Text(c, i18n.Tf("t_disk_rules_builtin_stat", i18n.Args{
-								"ver":   st.BuiltinVersion,
-								"apps":  st.BuiltinApps,
-								"rules": st.BuiltinRules,
-							})).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Text)
-
-							if st.OnlineRules > 0 {
-								ui.Text(c, i18n.Tf("t_disk_rules_online_stat", i18n.Args{
-									"ver":   st.OnlineVersion,
-									"rules": st.OnlineRules,
-								})).FontSize(p.FS(11.5)).TextColor(p.Success)
-							} else {
-								ui.Text(c, i18n.T("t_disk_rules_online_none")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
+							type rulesMsgKey struct {
+								status string
+								errMsg string
 							}
-
-							ui.Text(c, i18n.Tf("t_disk_rules_user_stat", i18n.Args{"count": st.UserRules})).FontSize(p.FS(11.5)).TextColor(p.Accent)
+							ui.DynamicOn(func() rulesMsgKey {
+								m.modalRev.Track()
+								return rulesMsgKey{status: rm.StatusMsg, errMsg: rm.ErrMsg}
+							}, func(mk rulesMsgKey) {
+								if mk.status != "" || mk.errMsg != "" {
+									ui.Column().Style(style.Gap(4)).Children(func() {
+										if mk.status != "" {
+											ui.Text(mk.status).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Success))
+										}
+										if mk.errMsg != "" {
+											ui.Text(mk.errMsg).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Danger))
+										}
+									})
+								}
+							})
 						})
 
-						uikit.RenderFieldLabel(c, p, i18n.T("t_disk_rules_feed_label"), "")
-						uikit.RenderStyledInput(c, p, "drules-url", &rm.FeedURLDraft, i18n.T("t_disk_rules_feed_ph"), i18n.T("t_disk_rules_feed_label"), false)
+						ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
 
-						if rm.StatusMsg != "" {
-							ui.Text(c, rm.StatusMsg).FontSize(p.FS(11.5)).TextColor(p.Success)
+						type rulesFooterKey struct {
+							hasOnline bool
+							syncing   bool
+							locale    string
 						}
-						if rm.ErrMsg != "" {
-							ui.Text(c, rm.ErrMsg).FontSize(p.FS(11.5)).TextColor(p.Danger)
-						}
-					})
-
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(7).AlignItems(ui.Center).Background(p.Card).Wrap().Children(func() {
-						if uikit.RenderPillButton(c, p, "drules-import", uikit.IconUpload, i18n.T("t_disk_rules_btn_import"), false) {
-							m.importDiskRulesFileAsync()
-						}
-						if uikit.RenderPillButton(c, p, "drules-export", uikit.IconDownload, i18n.T("t_disk_rules_btn_export"), false) {
-							m.exportDiskUserRulesFileAsync()
-						}
-						if st.OnlineRules > 0 {
-							if uikit.RenderPillButton(c, p, "drules-clear", uikit.IconTrash, i18n.T("t_disk_rules_btn_clear_online"), false) {
-								_ = m.diskWS.RuleMgr.ClearOnlineRules()
-								m.reattributeActiveDiskTree()
+						ui.DynamicOn(func() rulesFooterKey {
+							m.modalRev.Track()
+							st := m.diskWS.RuleMgr.Status(m.config().DiskLens.RulesFeedURL)
+							return rulesFooterKey{
+								hasOnline: st.OnlineRules > 0,
+								syncing:   rm.Syncing,
+								locale:    i18n.Active(),
 							}
-						}
-						ui.Spacer(c)
-						syncLbl := i18n.T("t_disk_rules_btn_sync")
-						if rm.Syncing {
-							syncLbl = i18n.T("t_disk_rules_btn_syncing")
-						}
-						if uikit.RenderPrimaryAction(c, p, "drules-sync", uikit.IconRefresh, syncLbl) && !rm.Syncing {
-							m.syncDiskOnlineRulesAsync()
-						}
+						}, func(fk rulesFooterKey) {
+							ui.Row().Style(style.Padding(10, 16), style.Gap(7), style.Align(style.Center), style.Background(p.Card), style.Wrap(true)).Children(func() {
+								uikit.RenderPillButton(p, "drules-import", uikit.IconUpload, i18n.T("t_disk_rules_btn_import"), false, func() {
+									m.importDiskRulesFileAsync()
+								})
+								uikit.RenderPillButton(p, "drules-export", uikit.IconDownload, i18n.T("t_disk_rules_btn_export"), false, func() {
+									m.exportDiskUserRulesFileAsync()
+								})
+								if fk.hasOnline {
+									uikit.RenderPillButton(p, "drules-clear", uikit.IconTrash, i18n.T("t_disk_rules_btn_clear_online"), false, func() {
+										_ = m.diskWS.RuleMgr.ClearOnlineRules()
+										m.reattributeActiveDiskTree()
+										m.headerRev.Bump()
+										m.contentRev.Bump()
+										m.modalRev.Bump()
+									})
+								}
+								ui.Spacer()
+								syncLbl := i18n.T("t_disk_rules_btn_sync")
+								if fk.syncing {
+									syncLbl = i18n.T("t_disk_rules_btn_syncing")
+								}
+								uikit.RenderPrimaryAction(p, "drules-sync", uikit.IconRefresh, syncLbl, func() {
+									if !rm.Syncing {
+										m.syncDiskOnlineRulesAsync()
+									}
+								})
+							})
+						})
 					})
 				})
-			})
 		})
 	})
 }
 
-func (m *Module) renderDiskVHDXModal(c *ui.Context, p uikit.Palette) {
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("disk-vhdx-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(36).Children(func() {
-			vm := &m.diskWS.VHDXModal
-			if !vm.Open || vm.Summary == nil {
-				return
-			}
-			back := ui.Box(c.Key("dvhdx-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
-				Background(p.Backdrop).ZIndex(1).Transition(uikit.BackdropMotion)
-			if back.Clicked() {
-				vm.Open = false
-			}
+func (m *Module) renderDiskVHDXModal(p uikit.Palette) {
+	vm := &m.diskWS.VHDXModal
+	ui.Show(func() bool {
+		m.modalRev.Track()
+		return vm.Open && vm.Summary != nil
+	}, func() {
+		ui.Overlay(func() {
+			ui.Box().Key("dvhdx-back").
+				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion).
+				OnClick(uikit.Action(func() {
+					vm.Open = false
+					m.modalRev.Bump()
+				}))
 
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				panel := ui.Column(c.Key("dvhdx-panel")).Selectable().Width(m.modalWidth(c, 580, 48)).
-					Clip().Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_vhdx_modal_title")).Transition(uikit.ModalMotion)
-				uikit.StyleFloatingPanel(panel, p, 13, false)
+			ui.Column().Key("dvhdx-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+				panel := ui.Column().Key("dvhdx-panel").Selectable().Style(style.Width(m.modalWidth(580, 48)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_vhdx_modal_title"))
+					uikit.StyleFloatingPanel(panel, p, 13, false)
 
-				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Background(p.WarningSoft).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.Warning.Alpha(0.30)).Children(func() {
-						ui.Icon(c, uikit.IconDisk).Size(16, 16).TextColor(p.Warning).Shrink(0)
-						ui.Text(c, i18n.T("t_disk_vhdx_modal_title")).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if uikit.RenderIconButton(c, p, "dvhdx-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) {
-							vm.Open = false
-						}
-					})
+					panel.Children(func() {
+						ui.Row().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center), style.Background(p.WarningSoft), style.BorderColor(p.Warning.Alpha(0.30)), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+							ui.Icon(uikit.IconDisk).Style(uikit.SizeAttr(16, 16), style.TextColor(p.Warning), style.NoShrink(true))
+							ui.Text(i18n.T("t_disk_vhdx_modal_title")).Style(style.FontSize(p.FS(14)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
+							uikit.RenderIconButton(p, "dvhdx-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
+								vm.Open = false
+								m.modalRev.Bump()
+							})
+						})
 
-					ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-						ui.Text(c, i18n.Tf("t_disk_vhdx_banner_desc", i18n.Args{
-							"physical": disklens.FormatBytes(vm.Summary.PhysicalBytes),
-							"used":     disklens.FormatBytes(vm.Summary.LogicalUsedBytes),
-						})).FontSize(p.FS(12.5)).TextColor(p.Text)
+						ui.Column().Style(style.Padding(14, 16), style.Gap(10)).Children(func() {
+							ui.Text(i18n.Tf("t_disk_vhdx_banner_desc", i18n.Args{
+								"physical": disklens.FormatBytes(vm.Summary.PhysicalBytes),
+								"used":     disklens.FormatBytes(vm.Summary.LogicalUsedBytes),
+							})).Style(style.FontSize(p.FS(12.5)), style.TextColor(p.Text))
+							ui.Text(i18n.T("t_disk_vhdx_modal_warn")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Warning))
+							ui.Box().Style(style.Width(style.Fill), style.Padding(8, 10), style.Radius(8), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+								ui.Text(vm.Plan.FullPowerShell).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.Text)).Direction(ui.LeftToRight)
+							})
+						})
 
-						ui.Text(c, i18n.T("t_disk_vhdx_modal_warn")).FontSize(p.FS(11.5)).TextColor(p.Warning)
+						ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
 
-						ui.Box(c).FillWidth().Padding(8, 10).Radius(8).Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-							ui.Text(c, vm.Plan.FullPowerShell).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).Direction(ui.LeftToRight)
+						ui.Row().Style(style.Padding(10, 16), style.Gap(8), style.Align(style.Center), style.Background(p.Card)).Children(func() {
+							uikit.RenderPillButton(p, "dvhdx-copy", uikit.IconCopy, i18n.T("t_disk_vhdx_btn_copy_ps"), false, func() {
+								m.copyText(i18n.T("t_disk_vhdx_btn_copy_ps"), vm.Plan.FullPowerShell)
+							})
+							ui.Spacer()
+							uikit.RenderPillButton(p, "dvhdx-cancel", nil, i18n.T("t_modals_action_close"), false, func() {
+								vm.Open = false
+								m.modalRev.Bump()
+							})
+							uikit.RenderPrimaryAction(p, "dvhdx-run", uikit.IconTerminal, i18n.T("t_disk_vhdx_btn_run_term"), func() {
+								m.runDiskVHDXCompactInTerminal()
+							})
 						})
 					})
-
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).AlignItems(ui.Center).Background(p.Card).Children(func() {
-						if uikit.RenderPillButton(c, p, "dvhdx-copy", uikit.IconCopy, i18n.T("t_disk_vhdx_btn_copy_ps"), false) {
-							m.copyText(i18n.T("t_disk_vhdx_btn_copy_ps"), vm.Plan.FullPowerShell)
-						}
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "dvhdx-cancel", nil, i18n.T("t_modals_action_close"), false) {
-							vm.Open = false
-						}
-						if uikit.RenderPrimaryAction(c, p, "dvhdx-run", uikit.IconTerminal, i18n.T("t_disk_vhdx_btn_run_term")) {
-							m.runDiskVHDXCompactInTerminal()
-						}
-					})
 				})
-			})
 		})
 	})
 }
 
-func (m *Module) renderDiskNewFolderModal(c *ui.Context, p uikit.Palette) {
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("disk-newdir-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(36).Children(func() {
-			nm := &m.diskWS.NewFolderModal
-			if !nm.Open {
-				return
-			}
-			back := ui.Box(c.Key("dnewdir-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
-				Background(p.Backdrop).ZIndex(1).Transition(uikit.BackdropMotion)
-			if back.Clicked() && !nm.Busy {
-				nm.Open = false
-			}
+func (m *Module) renderDiskNewFolderModal(p uikit.Palette) {
+	nm := &m.diskWS.NewFolderModal
+	ui.Show(func() bool {
+		m.modalRev.Track()
+		return nm.Open
+	}, func() {
+		ui.Overlay(func() {
+			ui.Box().Key("dnewdir-back").
+				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion).
+				OnClick(uikit.Action(func() {
+					if !nm.Busy {
+						nm.Open = false
+						m.modalRev.Bump()
+					}
+				}))
 
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				panel := ui.Column(c.Key("dnewdir-panel")).Selectable().Width(m.modalWidth(c, 440, 40)).
-					Clip().Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_modal_new_folder_title")).Transition(uikit.ModalMotion)
-				uikit.StyleFloatingPanel(panel, p, 13, false)
+			ui.Column().Key("dnewdir-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+				panel := ui.Column().Key("dnewdir-panel").Selectable().Style(style.Width(m.modalWidth(440, 40)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_modal_new_folder_title"))
+					uikit.StyleFloatingPanel(panel, p, 13, false)
 
-				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Background(p.Rail).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
-						ui.Icon(c, uikit.IconFolder).Size(15, 15).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, i18n.T("t_disk_modal_new_folder_title")).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if uikit.RenderIconButton(c, p, "dnewdir-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) && !nm.Busy {
-							nm.Open = false
-						}
-					})
-
-					ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-						ui.Box(c).FillWidth().Padding(6, 10).Radius(7).Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-							ui.Text(c, nm.ParentDir).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextSecondary).Direction(ui.LeftToRight).SingleLine()
+					panel.Children(func() {
+						ui.Row().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center), style.Background(p.Rail), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+							ui.Icon(uikit.IconFolder).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent), style.NoShrink(true))
+							ui.Text(i18n.T("t_disk_modal_new_folder_title")).Style(style.FontSize(p.FS(14)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
+							uikit.RenderIconButton(p, "dnewdir-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
+								if !nm.Busy {
+									nm.Open = false
+									m.modalRev.Bump()
+								}
+							})
 						})
-						uikit.RenderStyledInput(c, p, "dnewdir-name", &nm.NameDraft, i18n.T("t_disk_modal_new_folder_ph"), i18n.T("t_disk_modal_new_folder_title"), false)
-						if c.Shortcut(0, ui.KeyEnter) && !nm.Busy {
-							m.confirmDiskNewFolderAsync()
-						}
-						if nm.ErrMsg != "" {
-							ui.Text(c, nm.ErrMsg).FontSize(p.FS(11.5)).TextColor(p.Danger)
-						}
-					})
 
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).AlignItems(ui.Center).Background(p.Card).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "dnewdir-cancel", nil, i18n.T("t_accounts_action_cancel"), false) && !nm.Busy {
-							nm.Open = false
-						}
-						if uikit.RenderPrimaryAction(c, p, "dnewdir-ok", uikit.IconCheck, i18n.T("t_disk_browse_btn_new_folder")) && !nm.Busy {
-							m.confirmDiskNewFolderAsync()
-						}
+						ui.Column().Style(style.Padding(14, 16), style.Gap(10)).Children(func() {
+							ui.Box().Style(style.Width(style.Fill), style.Padding(6, 10), style.Radius(7), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+								ui.Text(nm.ParentDir).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextSecondary), style.SingleLine(true)).Direction(ui.LeftToRight)
+							})
+							submit := uikit.Action(func() {
+								if !nm.Busy {
+									m.confirmDiskNewFolderAsync()
+								}
+							})
+							uikit.RenderStyledInput(p, "dnewdir-name", &nm.NameDraft, i18n.T("t_disk_modal_new_folder_ph"), i18n.T("t_disk_modal_new_folder_title"), false).
+								OnSubmit(submit)
+							ui.Shortcut(0, ui.KeyEnter, submit)
+
+							ui.DynamicOn(func() string {
+								m.modalRev.Track()
+								return nm.ErrMsg
+							}, func(errText string) {
+								if errText != "" {
+									ui.Text(errText).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Danger))
+								}
+							})
+						})
+
+						ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
+
+						ui.Row().Style(style.Padding(10, 16), style.Gap(8), style.Align(style.Center), style.Background(p.Card)).Children(func() {
+							ui.Spacer()
+							uikit.RenderPillButton(p, "dnewdir-cancel", nil, i18n.T("t_accounts_action_cancel"), false, func() {
+								if !nm.Busy {
+									nm.Open = false
+									m.modalRev.Bump()
+								}
+							})
+							uikit.RenderPrimaryAction(p, "dnewdir-ok", uikit.IconCheck, i18n.T("t_disk_browse_btn_new_folder"), func() {
+								if !nm.Busy {
+									m.confirmDiskNewFolderAsync()
+								}
+							})
+						})
 					})
 				})
-			})
 		})
 	})
 }
 
-func (m *Module) renderDiskRenameModal(c *ui.Context, p uikit.Palette) {
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("disk-rename-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(36).Children(func() {
-			rm := &m.diskWS.RenameModal
-			if !rm.Open {
-				return
-			}
-			back := ui.Box(c.Key("dren-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
-				Background(p.Backdrop).ZIndex(1).Transition(uikit.BackdropMotion)
-			if back.Clicked() && !rm.Busy {
-				rm.Open = false
-			}
+func (m *Module) renderDiskRenameModal(p uikit.Palette) {
+	rm := &m.diskWS.RenameModal
+	ui.Show(func() bool {
+		m.modalRev.Track()
+		return rm.Open
+	}, func() {
+		ui.Overlay(func() {
+			ui.Box().Key("dren-back").
+				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion).
+				OnClick(uikit.Action(func() {
+					if !rm.Busy {
+						rm.Open = false
+						m.modalRev.Bump()
+					}
+				}))
 
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				panel := ui.Column(c.Key("dren-panel")).Selectable().Width(m.modalWidth(c, 460, 40)).
-					Clip().Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_modal_rename_title")).Transition(uikit.ModalMotion)
-				uikit.StyleFloatingPanel(panel, p, 13, false)
+			ui.Column().Key("dren-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+				panel := ui.Column().Key("dren-panel").Selectable().Style(style.Width(m.modalWidth(460, 40)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_modal_rename_title"))
+					uikit.StyleFloatingPanel(panel, p, 13, false)
 
-				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Background(p.Rail).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
-						ui.Icon(c, uikit.IconEdit).Size(15, 15).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, i18n.T("t_disk_modal_rename_title")).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if uikit.RenderIconButton(c, p, "dren-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) && !rm.Busy {
-							rm.Open = false
-						}
-					})
-
-					ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-						ui.Box(c).FillWidth().Padding(6, 10).Radius(7).Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-							ui.Text(c, rm.TargetPath).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextSecondary).Direction(ui.LeftToRight).SingleLine()
+					panel.Children(func() {
+						ui.Row().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center), style.Background(p.Rail), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+							ui.Icon(uikit.IconEdit).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent), style.NoShrink(true))
+							ui.Text(i18n.T("t_disk_modal_rename_title")).Style(style.FontSize(p.FS(14)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
+							uikit.RenderIconButton(p, "dren-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
+								if !rm.Busy {
+									rm.Open = false
+									m.modalRev.Bump()
+								}
+							})
 						})
-						uikit.RenderStyledInput(c, p, "dren-name", &rm.NameDraft, i18n.T("t_disk_modal_rename_ph"), i18n.T("t_disk_modal_rename_title"), false)
-						if c.Shortcut(0, ui.KeyEnter) && !rm.Busy {
-							m.confirmDiskRenameAsync()
-						}
-						if rm.ErrMsg != "" {
-							ui.Text(c, rm.ErrMsg).FontSize(p.FS(11.5)).TextColor(p.Danger)
-						}
-					})
 
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).AlignItems(ui.Center).Background(p.Card).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "dren-cancel", nil, i18n.T("t_accounts_action_cancel"), false) && !rm.Busy {
-							rm.Open = false
-						}
-						if uikit.RenderPrimaryAction(c, p, "dren-ok", uikit.IconCheck, i18n.T("t_disk_browse_btn_rename")) && !rm.Busy {
-							m.confirmDiskRenameAsync()
-						}
+						ui.Column().Style(style.Padding(14, 16), style.Gap(10)).Children(func() {
+							ui.Box().Style(style.Width(style.Fill), style.Padding(6, 10), style.Radius(7), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+								ui.Text(rm.TargetPath).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextSecondary), style.SingleLine(true)).Direction(ui.LeftToRight)
+							})
+							submit := uikit.Action(func() {
+								if !rm.Busy {
+									m.confirmDiskRenameAsync()
+								}
+							})
+							uikit.RenderStyledInput(p, "dren-name", &rm.NameDraft, i18n.T("t_disk_modal_rename_ph"), i18n.T("t_disk_modal_rename_title"), false).
+								OnSubmit(submit)
+							ui.Shortcut(0, ui.KeyEnter, submit)
+
+							ui.DynamicOn(func() string {
+								m.modalRev.Track()
+								return rm.ErrMsg
+							}, func(errText string) {
+								if errText != "" {
+									ui.Text(errText).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Danger))
+								}
+							})
+						})
+
+						ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
+
+						ui.Row().Style(style.Padding(10, 16), style.Gap(8), style.Align(style.Center), style.Background(p.Card)).Children(func() {
+							ui.Spacer()
+							uikit.RenderPillButton(p, "dren-cancel", nil, i18n.T("t_accounts_action_cancel"), false, func() {
+								if !rm.Busy {
+									rm.Open = false
+									m.modalRev.Bump()
+								}
+							})
+							uikit.RenderPrimaryAction(p, "dren-ok", uikit.IconCheck, i18n.T("t_disk_browse_btn_rename"), func() {
+								if !rm.Busy {
+									m.confirmDiskRenameAsync()
+								}
+							})
+						})
 					})
 				})
-			})
 		})
 	})
 }

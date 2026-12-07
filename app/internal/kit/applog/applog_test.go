@@ -734,3 +734,57 @@ func TestConcurrentCrashReportsAndInitFailureAndFatalSentinel(t *testing.T) {
 		t.Fatalf("expected PID-reused stale sentinel to be detected as unclean exit, got %+v", prevReuse)
 	}
 }
+
+func TestRedactStringGatingCoverageAndLoggerCache(t *testing.T) {
+	// Verify every regex branch still redacts after keyword/byte gating.
+	cases := []struct {
+		name   string
+		input  string
+		secret string
+	}{
+		{"pem_trunc", "-----BEGIN EC PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234567890", "MIIEowIBAAKCAQEA1234567890"},
+		{"auth_header_upper", "PROXY-AUTHORIZATION: BASIC dXNlcjpwYXNzMTIzNA==", "dXNlcjpwYXNzMTIzNA=="},
+		{"inline_basic", "header Basic dXNlcjpwYXNzMTIzNA==", "dXNlcjpwYXNzMTIzNA=="},
+		{"gsk_key", "key gsk_1234567890abcdef", "gsk_1234567890abcdef"},
+		{"xai_key", "key xai-1234567890abcdef", "xai-1234567890abcdef"},
+		{"gh_pat", "pat github_pat_1234567890abcdef", "github_pat_1234567890abcdef"},
+		{"aiza", "google AIzaSyA1234567890abcd", "AIzaSyA1234567890abcd"},
+		{"xoxb", "slack xoxb-1234567890-abcdef", "xoxb-1234567890-abcdef"},
+		{"glpat", "gitlab glpat-1234567890abcd", "glpat-1234567890abcd"},
+		{"hf_tok", "hf hf_1234567890abcdef12", "hf_1234567890abcdef12"},
+		{"json_cookie", `{"cookie":"session_val_987654"}`, "session_val_987654"},
+		{"eq_cred", "my_credential=superSecretCred99", "superSecretCred99"},
+		{"colon_cookie", "set-cookie: sid=cookieSecret777", "cookieSecret777"},
+		{"cli_secret", "tool --api-key myCliApiSecret888", "myCliApiSecret888"},
+		{"curl_user_upper", "CURL -U bob:myUpperCurlPass99 https://example.com", "myUpperCurlPass99"},
+		{"unicode_fold", "api_\u212aey=unicodeFoldSecret123", "unicodeFoldSecret123"},
+	}
+	for _, tc := range cases {
+		out := RedactString(tc.input)
+		if strings.Contains(out, tc.secret) {
+			t.Errorf("[%s] secret %q leaked in %q", tc.name, tc.secret, out)
+		}
+	}
+
+	// Clean strings must pass through untouched.
+	clean := "gateway listening on 127.0.0.1:8080 (status=ok, latency=12ms)"
+	if got := RedactString(clean); got != clean {
+		t.Fatalf("clean log altered: got %q want %q", got, clean)
+	}
+
+	// Component loggers must be cached per active system and reset across Init.
+	l1 := L("cache_probe")
+	l2 := L("cache_probe")
+	if l1 != l2 {
+		t.Fatalf("expected L(component) to return cached *slog.Logger pointer")
+	}
+	_, err := Init(Options{Level: LevelInfo})
+	if err != nil {
+		t.Fatalf("Init memory system: %v", err)
+	}
+	defer Close()
+	l3 := L("cache_probe")
+	if l3 == l1 {
+		t.Fatalf("expected Init to reset component logger cache")
+	}
+}

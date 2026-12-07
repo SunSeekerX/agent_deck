@@ -136,19 +136,19 @@ func NormalizeAgentID(raw string) string {
 	switch s {
 	case "claude", "claude-code", "claude_code", "cc":
 		return "claude"
-	case "codex", "codex-cli", "cx":
+	case "codex", "codex-cli", "codex_desktop", "cx":
 		return "codex"
-	case "antigravity", "agy":
+	case "antigravity", "antigravity_cli", "agy":
 		return "antigravity"
 	case "gemini", "gemini-cli":
 		return "gemini"
 	case "grok", "grokbuild", "grok-build":
 		return "grokbuild"
-	case "opencode":
+	case "opencode", "opencode_desktop":
 		return "opencode"
-	case "kiro", "kiro-cli", "q":
+	case "kiro", "kiro_cli", "kiro-cli", "q":
 		return "kiro"
-	case "cursor", "cursor-agent", "agent":
+	case "cursor", "cursor_cli", "cursor-agent", "agent":
 		return "cursor"
 	default:
 		return s

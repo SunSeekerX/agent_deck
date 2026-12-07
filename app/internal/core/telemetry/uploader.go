@@ -155,6 +155,7 @@ func (c *Collector) UploadPendingBatch(ctx context.Context, cfg UploadConfig, cl
 	}
 	c.mu.Lock()
 	c.pendingCount = len(remaining)
+	c.version.Add(1)
 	c.mu.Unlock()
 	c.pendingMu.Unlock()
 	c.recordUploadOutcome(len(events), "")
@@ -207,5 +208,6 @@ func (c *Collector) recordUploadOutcome(count int, errMsg string) {
 	if errMsg == "" {
 		c.lastUploadCount = count
 	}
+	c.version.Add(1)
 	c.mu.Unlock()
 }

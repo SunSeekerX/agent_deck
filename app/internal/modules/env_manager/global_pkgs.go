@@ -172,55 +172,70 @@ func ListGlobalPackages(ctx context.Context, env envscan.Environment, managerID 
 		rep.ListCmd = "npm list -g --depth=0 --json"
 		if isWSL {
 			out, err = runWSLCommandCross(ctx, 12*time.Second, env, wslInitManagersPrefix+"npm list -g --depth=0 --json --no-update-notifier --loglevel=error")
+			rep.Packages = ParseNpmGlobalListJSON(out, "npm")
+		} else if fastPkgs, ok := listNpmGlobalPackagesFast(env); ok {
+			rep.Packages = fastPkgs
 		} else if exe, lerr := exec.LookPath("npm"); lerr == nil {
 			out, err = runCmdHiddenCross(ctx, 12*time.Second, exe, "list", "-g", "--depth=0", "--json", "--no-update-notifier", "--loglevel=error")
+			rep.Packages = ParseNpmGlobalListJSON(out, "npm")
 		} else {
 			err = lerr
 		}
-		rep.Packages = ParseNpmGlobalListJSON(out, "npm")
 	case "pnpm":
 		rep.ListCmd = "pnpm list -g --depth=0 --json"
 		if isWSL {
 			out, err = runWSLCommandCross(ctx, 10*time.Second, env, wslInitManagersPrefix+rep.ListCmd)
+			rep.Packages = ParsePnpmGlobalListJSON(out)
+		} else if fastPkgs, ok := listPnpmGlobalPackagesFast(env); ok {
+			rep.Packages = fastPkgs
 		} else if exe, lerr := exec.LookPath("pnpm"); lerr == nil {
 			out, err = runCmdHiddenCross(ctx, 10*time.Second, exe, "list", "-g", "--depth=0", "--json")
+			rep.Packages = ParsePnpmGlobalListJSON(out)
 		} else {
 			err = lerr
 		}
-		rep.Packages = ParsePnpmGlobalListJSON(out)
 	case "pip":
 		if isWSL {
 			rep.ListCmd = "python3 -m pip list --format=json"
 			out, err = runWSLCommandCross(ctx, 10*time.Second, env, wslInitManagersPrefix+rep.ListCmd)
+			rep.Packages = ParsePipListJSON(out)
 		} else {
 			rep.ListCmd = "python -m pip list --format=json"
-			if exe, lerr := exec.LookPath("python"); lerr == nil {
+			if fastPkgs, ok := listPipGlobalPackagesFast(env); ok {
+				rep.Packages = fastPkgs
+			} else if exe, lerr := exec.LookPath("python"); lerr == nil {
 				out, err = runCmdHiddenCross(ctx, 10*time.Second, exe, "-m", "pip", "list", "--format=json")
+				rep.Packages = ParsePipListJSON(out)
 			} else {
 				err = lerr
 			}
 		}
-		rep.Packages = ParsePipListJSON(out)
 	case "uv_tool":
 		rep.ListCmd = "uv tool list"
 		if isWSL {
 			out, err = runWSLCommandCross(ctx, 10*time.Second, env, wslInitManagersPrefix+rep.ListCmd)
+			rep.Packages = ParseUVToolList(out)
+		} else if fastPkgs, ok := listUVToolGlobalPackagesFast(env); ok {
+			rep.Packages = fastPkgs
 		} else if exe, lerr := exec.LookPath("uv"); lerr == nil {
 			out, err = runCmdHiddenCross(ctx, 10*time.Second, exe, "tool", "list")
+			rep.Packages = ParseUVToolList(out)
 		} else {
 			err = lerr
 		}
-		rep.Packages = ParseUVToolList(out)
 	case "cargo":
 		rep.ListCmd = "cargo install --list"
 		if isWSL {
 			out, err = runWSLCommandCross(ctx, 10*time.Second, env, wslInitManagersPrefix+rep.ListCmd)
+			rep.Packages = ParseCargoInstallList(out)
+		} else if fastPkgs, ok := listCargoGlobalPackagesFast(env); ok {
+			rep.Packages = fastPkgs
 		} else if exe, lerr := exec.LookPath("cargo"); lerr == nil {
 			out, err = runCmdHiddenCross(ctx, 10*time.Second, exe, "install", "--list")
+			rep.Packages = ParseCargoInstallList(out)
 		} else {
 			err = lerr
 		}
-		rep.Packages = ParseCargoInstallList(out)
 	}
 
 	if err != nil && len(rep.Packages) == 0 {
@@ -564,24 +579,56 @@ func GlobalPackagesUpdateCommand(managerID string) string {
 
 func checkNpmPackagesLatest(ctx context.Context, env envscan.Environment, managerID string, pkgs []GlobalPackage) map[string]string {
 	res := map[string]string{}
+	if len(pkgs) == 0 || ctx.Err() != nil {
+		return res
+	}
+
+	useDirectHTTP := env.Kind != envscan.KindWSL
+	var cfg npmrcConfig
+	var client *http.Client
+	if useDirectHTTP {
+		cfg = loadNpmrcConfig(env, managerID)
+		client = buildNpmRegistryHTTPClient(cfg, 8*time.Second)
+		defer client.CloseIdleConnections()
+	}
+
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 4)
+	httpSem := make(chan struct{}, 8)
+	cliSem := make(chan struct{}, 4)
+
 	for _, pkg := range pkgs {
 		wg.Add(1)
 		go func(pkg GlobalPackage) {
 			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				return
+			var version string
+			needCLI := !useDirectHTTP
+
+			if useDirectHTTP {
+				select {
+				case httpSem <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				v, fallback := fetchNpmPackageLatestHTTP(ctx, client, cfg, pkg.Name)
+				<-httpSem
+				version = v
+				needCLI = fallback && version == ""
 			}
-			defer func() { <-sem }()
-			out, err := runNpmView(ctx, env, managerID, pkg.Name, "dist-tags.latest")
-			if err != nil {
-				return
+
+			if needCLI && ctx.Err() == nil {
+				select {
+				case cliSem <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				out, err := runNpmView(ctx, env, managerID, pkg.Name, "dist-tags.latest")
+				<-cliSem
+				if err == nil {
+					version = parseNpmLatestVersion(out)
+				}
 			}
-			version := parseNpmLatestVersion(out)
+
 			if version == "" {
 				return
 			}

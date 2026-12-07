@@ -81,8 +81,10 @@ func Validate(format Format, content string) error {
 		if trimmed == "" {
 			return i18n.NewError("t_err_formats_json_empty", "JSON content cannot be empty", nil, nil)
 		}
-		var v any
-		if err := json.Unmarshal([]byte(content), &v); err != nil {
+		raw := []byte(content)
+		if !json.Valid(raw) {
+			var v any
+			err := json.Unmarshal(raw, &v)
 			return i18n.NewError("t_err_formats_json_syntax", "JSON syntax error", nil, err)
 		}
 		return nil
@@ -90,9 +92,10 @@ func Validate(format Format, content string) error {
 		if trimmed == "" {
 			return i18n.NewError("t_err_formats_jsonc_empty", "JSONC content cannot be empty", nil, nil)
 		}
-		cleaned := StripJSONCComments(content)
-		var v any
-		if err := json.Unmarshal([]byte(cleaned), &v); err != nil {
+		cleaned := []byte(StripJSONCComments(content))
+		if !json.Valid(cleaned) {
+			var v any
+			err := json.Unmarshal(cleaned, &v)
 			return i18n.NewError("t_err_formats_jsonc_syntax", "JSONC syntax error", nil, err)
 		}
 		return nil

@@ -21,6 +21,7 @@ import (
 	"agent_deck/internal/kit/uistore"
 	"agent_deck/internal/modules/win_tweak"
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -95,26 +96,26 @@ func (h *stubHostContext) UpdateConfig(fn func(*appcfg.Config)) {
 		fn(&h.cfg)
 	}
 }
-func (h *stubHostContext) SaveConfigAsync()            {}
-func (h *stubHostContext) Layout() appcfg.DataLayout   { return appcfg.DataLayout{} }
-func (h *stubHostContext) DataDir() string             { return h.dataDir }
-func (h *stubHostContext) SnapDir() string             { return h.snapDir }
-func (h *stubHostContext) ConfigPath() string          { return h.cfgPath }
-func (h *stubHostContext) Hub() *storage.Hub           { return nil }
-func (h *stubHostContext) Writable() bool              { return true }
-func (h *stubHostContext) IsDemo() bool                { return h.demo }
-func (h *stubHostContext) IsDev() bool                 { return false }
-func (h *stubHostContext) DisableDesktop() bool        { return h.disableDesk }
-func (h *stubHostContext) IsRTL() bool                 { return i18n.IsRTL(h.locale) }
-func (h *stubHostContext) IsCJK() bool                 { return i18n.IsCJK(h.locale) }
-func (h *stubHostContext) EffectiveLocale() string     { return h.locale }
-func (h *stubHostContext) StartedAt() time.Time        { return time.Unix(0, 0) }
-func (h *stubHostContext) Query() string               { return h.query }
-func (h *stubHostContext) SetQuery(q string)           { h.query = q }
-func (h *stubHostContext) Window() *mygo.Window        { return nil }
-func (h *stubHostContext) Overlays() *host.OverlayStack { return h.overlays }
-func (h *stubHostContext) Events() *uistore.EventBus   { return h.events }
-func (h *stubHostContext) Services() *host.ServiceStore { return h.services }
+func (h *stubHostContext) SaveConfigAsync()                  {}
+func (h *stubHostContext) Layout() appcfg.DataLayout         { return appcfg.DataLayout{} }
+func (h *stubHostContext) DataDir() string                   { return h.dataDir }
+func (h *stubHostContext) SnapDir() string                   { return h.snapDir }
+func (h *stubHostContext) ConfigPath() string                { return h.cfgPath }
+func (h *stubHostContext) Hub() *storage.Hub                 { return nil }
+func (h *stubHostContext) Writable() bool                    { return true }
+func (h *stubHostContext) IsDemo() bool                      { return h.demo }
+func (h *stubHostContext) IsDev() bool                       { return false }
+func (h *stubHostContext) DisableDesktop() bool              { return h.disableDesk }
+func (h *stubHostContext) IsRTL() bool                       { return i18n.IsRTL(h.locale) }
+func (h *stubHostContext) IsCJK() bool                       { return i18n.IsCJK(h.locale) }
+func (h *stubHostContext) EffectiveLocale() string           { return h.locale }
+func (h *stubHostContext) StartedAt() time.Time              { return time.Unix(0, 0) }
+func (h *stubHostContext) Query() string                     { return h.query }
+func (h *stubHostContext) SetQuery(q string)                 { h.query = q }
+func (h *stubHostContext) Window() *mygo.Window              { return nil }
+func (h *stubHostContext) Overlays() *host.OverlayStack      { return h.overlays }
+func (h *stubHostContext) Events() *uistore.EventBus         { return h.events }
+func (h *stubHostContext) Services() *host.ServiceStore      { return h.services }
 func (h *stubHostContext) SaveQueues() *host.SaveCoordinator { return h.saveCoord }
 func (h *stubHostContext) Terminal() host.TerminalPort {
 	return host.TerminalPortFunc(func(req host.TerminalLaunchRequest) error {
@@ -166,30 +167,34 @@ func TestWinTweakModuleContractAndHeadlessRender(t *testing.T) {
 	// Render all 8 sub-tabs in Light and Dark mode without panic
 	for _, dark := range []bool{false, true} {
 		pal := uikit.PaletteFor(dark)
-		tt := ui.NewTester(func(c *ui.Context) {
-			ui.Column(c).Fill().Background(pal.Canvas).Children(func() {
-				mod.Render(c, pal)
+		tt := ui.NewTester(func() {
+
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(pal.Canvas)).Children(func() {
+				mod.Render(pal)
 			})
 		}, 1280, 800)
 		tt.SetLocale("zh-Hans")
 
 		for tab := winTweakTabOverview; tab <= winTweakTabStartup; tab++ {
 			mod.wtWS.Tab = tab
+			uikit.BumpUI()
 			tt.Frame()
 		}
 	}
 
 	// Verify global search + expanded card inspect
 	pal := uikit.PaletteFor(false)
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Background(pal.Canvas).Children(func() {
-			mod.Render(c, pal)
+	tt := ui.NewTester(func() {
+
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(pal.Canvas)).Children(func() {
+			mod.Render(pal)
 		})
 	}, 1280, 800)
 	tt.SetLocale("zh-Hans")
 	mod.wtWS.Tab = winTweakTabOverview
 	h.SetQuery("UCPD")
 	mod.wtWS.Expanded["disable_ucpd"] = true
+	uikit.BumpUI()
 	tt.Frame()
 	if !tt.HasText("UCPD") {
 		t.Fatalf("expected UCPD search result in headless render")
@@ -259,6 +264,7 @@ func TestWinTweakModuleContractAndHeadlessRender(t *testing.T) {
 	tt.SetLocale("en")
 	tt.SetDirection(ui.LeftToRight)
 	mod.wtWS.Tab = winTweakTabOverview
+	uikit.BumpUI()
 	tt.Frame()
 
 	i18n.SetActive("ar")
@@ -266,6 +272,7 @@ func TestWinTweakModuleContractAndHeadlessRender(t *testing.T) {
 	tt.SetLocale("ar")
 	tt.SetDirection(ui.RightToLeft)
 	mod.wtWS.Tab = winTweakTabDefender
+	uikit.BumpUI()
 	tt.Frame()
 
 	mod.OnLeave()

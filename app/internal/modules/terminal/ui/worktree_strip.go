@@ -9,6 +9,7 @@ import (
 	"agent_deck/internal/drivers/agents"
 	"agent_deck/internal/drivers/git"
 	"agent_deck/internal/kit/i18n"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -83,28 +84,30 @@ func (m *Module) activeTerminalCountForWorktree(wt gitops.WorktreeInfo) int {
 }
 
 // renderTerminalSessionWorktreeStrip 渲染单条会话绑定的隔离 Worktree 分支、分配端口与 Review/Merge 快捷动作。
-func (m *Module) renderTerminalSessionWorktreeStrip(c *ui.Context, p uikit.Palette, sess *terminalSession) {
+func (m *Module) renderTerminalSessionWorktreeStrip(p uikit.Palette, sess *terminalSession) {
 	wt, ok := m.sessionWorktreeInfo(sess)
 	if !ok {
 		return
 	}
-	ui.Row(c.Key("twt-strip-"+sess.ID)).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-		ui.Row(c).Padding(1, 6).Radius(99).Background(p.PurpleSoft).Border(1, p.Purple.Alpha(0.32)).
-			Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-			ui.Icon(c, uikit.IconLayers).Size(9.5, 9.5).TextColor(p.Purple).Shrink(0)
-			ui.Text(c, wt.WorktreeBranch).FontSize(p.FS(9.5)).Font(p.Mono()).FontWeight(p.MonoFW(600)).
-				TextColor(p.Purple).Direction(ui.LeftToRight).MaxWidth(110).SingleLine()
+	ui.Row().Key("twt-strip-"+sess.ID).Style(style.Gap(4), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+
+		ui.Row().Style(style.Padding(1, 6), style.Radius(99), style.Background(p.PurpleSoft), style.BorderWidth(1), style.BorderColor(p.Purple.Alpha(0.32)), style.Gap(4), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+
+			ui.Icon(uikit.IconLayers).Style(uikit.SizeAttr(9.5, 9.5), style.TextColor(p.Purple), style.NoShrink(true))
+
+			ui.Text(wt.WorktreeBranch).Style(style.FontSize(p.FS(9.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoFW(600))), style.TextColor(p.Purple), style.MaxWidth(110), style.SingleLine(true)).Direction(ui.LeftToRight)
+
 			if wt.AssignedPort > 0 {
-				ui.Textf(c, ":%d", wt.AssignedPort).FontSize(p.FS(9)).Font(p.Mono()).
-					FontFeatures("tnum").TextColor(p.Cyan).Direction(ui.LeftToRight).Shrink(0).SingleLine()
+
+				ui.Textf(":%d", wt.AssignedPort).Style(style.FontSize(p.FS(9)), style.Font(p.Mono()), style.FontFeatures("tnum"), style.TextColor(p.Cyan), style.NoShrink(true), style.SingleLine(true)).Direction(ui.LeftToRight)
 			}
 		})
-		if m.renderCompactGitActionBtn(c, p, "twt-rev-"+sess.ID, uikit.IconDiff, i18n.T("t_termcmd_wt_btn_review"), p.Accent) {
+		m.renderCompactGitActionBtn(p, "twt-rev-"+sess.ID, uikit.IconDiff, i18n.T("t_termcmd_wt_btn_review"), p.Accent, func() {
 			m.openWorktreeAction("review", wt)
-		}
-		if m.renderCompactGitActionBtn(c, p, "twt-mrg-"+sess.ID, uikit.IconSwitch, i18n.T("t_termcmd_wt_btn_merge"), p.Success) {
+		})
+		m.renderCompactGitActionBtn(p, "twt-mrg-"+sess.ID, uikit.IconSwitch, i18n.T("t_termcmd_wt_btn_merge"), p.Success, func() {
 			m.openWorktreeAction("merge", wt)
-		}
+		})
 	})
 }
 
@@ -131,19 +134,21 @@ func (m *Module) openWorktreeAction(action string, wt sessionWorktreeBinding) {
 	})
 }
 
-func (m *Module) renderCompactGitActionBtn(c *ui.Context, p uikit.Palette, key string, icon *ui.SVG, label string, fg ui.Color) bool {
-	btn := ui.ButtonBase(c.Key("cgab-"+key)).Height(20).Padding(0, 6).Radius(5).
-		AlignItems(ui.Center).Gap(3).Cursor(ui.CursorPointer).Label(label).Shrink(0)
-	if btn.Hovered() {
-		btn.Background(fg.Alpha(0.16)).Border(1, fg.Alpha(0.45))
-	} else {
-		btn.Background(p.SurfaceSub).Border(1, p.Border)
-	}
+func (m *Module) renderCompactGitActionBtn(p uikit.Palette, key string, icon *ui.SVG, label string, fg style.Color, onClick ...func()) ui.Element {
+	btn := ui.ButtonBase().Key("cgab-"+key).Style(
+		style.Height(20), style.Padding(0, 6), style.Radius(5), style.Align(style.Center),
+		style.Gap(3), style.Cursor(style.CursorPointer), style.NoShrink(true),
+		style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border),
+		style.Hover(style.Background(fg.Alpha(0.16)), style.BorderColor(fg.Alpha(0.45))),
+	).Label(label)
 	btn.Children(func() {
 		if icon != nil {
-			ui.Icon(c, icon).Size(9.5, 9.5).TextColor(fg).Shrink(0)
+			ui.Icon(icon).Style(uikit.SizeAttr(9.5, 9.5), style.TextColor(fg), style.NoShrink(true))
 		}
-		ui.Text(c, label).FontSize(p.FS(10)).FontWeight(p.FW(600)).TextColor(fg).SingleLine()
+		ui.Text(label).Style(style.FontSize(p.FS(10)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(fg), style.SingleLine(true))
 	})
-	return btn.Clicked()
+	if len(onClick) > 0 && onClick[0] != nil {
+		btn.OnClick(uikit.Action(onClick[0]))
+	}
+	return btn
 }

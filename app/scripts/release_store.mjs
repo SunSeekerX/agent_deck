@@ -2,7 +2,31 @@ import crypto from 'node:crypto'
 
 const NO_CACHE = 'no-cache, no-store, must-revalidate'
 const IMMUTABLE_CACHE = 'public, max-age=31536000, immutable'
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/
+const DEFAULT_PRUNE_CONCURRENCY = 6
 const digest = (text) => crypto.createHash('sha256').update(text).digest('hex')
+
+export async function runWithConcurrency(items, concurrency, worker) {
+  if (!items.length) return
+  const limit = Math.max(1, Math.min(Number(concurrency) || 1, items.length))
+  let nextIndex = 0
+  let firstError = null
+  const runWorker = async () => {
+    for (;;) {
+      if (firstError) return
+      const idx = nextIndex++
+      if (idx >= items.length) return
+      try {
+        await worker(items[idx], idx)
+      } catch (err) {
+        if (!firstError) firstError = err
+        return
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: limit }, () => runWorker()))
+  if (firstError) throw firstError
+}
 
 function checkedStatus(res, action) {
   if (res.status < 200 || res.status >= 300) throw new Error(`${action}: HTTP ${res.status}`)
@@ -30,7 +54,7 @@ function parseState(res) {
 
 // 所有发布、续传、清理共享同一把远端锁。锁不按时间抢占，避免旧请求在锁过期后继续删除新版本。
 export class ReleaseStore {
-  constructor(client, prefix) {
+  constructor(client, prefix, options = {}) {
     this.client = client
     this.prefix = prefix ? `${prefix}/` : ''
     this.key = `${this.prefix}.release/state.json`
@@ -38,6 +62,7 @@ export class ReleaseStore {
     this.state = null
     this.etag = null
     this.owned = false
+    this.pruneConcurrency = Math.max(1, Number(options.pruneConcurrency) || DEFAULT_PRUNE_CONCURRENCY)
   }
 
   async load() {
@@ -134,7 +159,7 @@ export class ReleaseStore {
       throw new Error('待恢复的清理记录包含越界对象，已停止删除')
     }
     await this.assertOwned()
-    for (const key of pending.keys) await this.client.deleteObject(key)
+    await runWithConcurrency(pending.keys, this.pruneConcurrency, (key) => this.client.deleteObject(key))
     await this.replace({
       ...this.state, pendingPrune: null,
       retiredThrough: Math.max(this.state.retiredThrough, ...versions),
@@ -142,21 +167,56 @@ export class ReleaseStore {
   }
 }
 
-export async function reuseImmutableFile(client, key, file, contentType) {
-  const verify = async () => {
-    const res = await client.getObjectDigest(key)
-    if (res.status === 404) return false
-    checkedStatus(res, `读取已上传文件失败 ${key}`)
-    if (res.sha256 !== file.sha256 || res.sizeBytes !== file.sizeBytes) {
-      throw new Error(`同版本文件内容不同，禁止覆盖，请递增版本号: ${key}`)
+async function verifyImmutableObject(client, key, { sha256, sizeBytes, readAction, mismatchMessage }) {
+  if (typeof client.headObject === 'function') {
+    const head = await client.headObject(key)
+    if (head.status === 404) return false
+    if (head.status !== 405 && head.status !== 501) {
+      checkedStatus(head, readAction)
+      const rawLen = head.headers?.['content-length']
+      const headSize =
+        rawLen !== undefined && /^\d+$/.test(String(rawLen).trim())
+          ? Number.parseInt(String(rawLen).trim(), 10)
+          : null
+      const headSha = String(head.headers?.['x-amz-meta-sha256'] || '').trim().toLowerCase()
+      if (headSize !== null && headSize !== sizeBytes) {
+        throw new Error(mismatchMessage)
+      }
+      if (SHA256_HEX_RE.test(headSha)) {
+        if (headSha !== sha256) {
+          throw new Error(mismatchMessage)
+        }
+        if (headSize === sizeBytes) {
+          return true
+        }
+      }
     }
-    return true
   }
+  const res = await client.getObjectDigest(key)
+  if (res.status === 404) return false
+  checkedStatus(res, readAction)
+  if (res.sha256 !== sha256 || res.sizeBytes !== sizeBytes) {
+    throw new Error(mismatchMessage)
+  }
+  return true
+}
+
+export async function reuseImmutableFile(client, key, file, contentType, options = {}) {
+  const verify = () =>
+    verifyImmutableObject(client, key, {
+      sha256: file.sha256,
+      sizeBytes: file.sizeBytes,
+      readAction: `读取已上传文件失败 ${key}`,
+      mismatchMessage: `同版本文件内容不同，禁止覆盖，请递增版本号: ${key}`,
+    })
   if (await verify()) return
   try {
     await client.putFile(key, file.path, {
       contentType, cacheControl: IMMUTABLE_CACHE,
-      expectedSha256: file.sha256, extraHeaders: { 'if-none-match': '*' },
+      expectedSha256: file.sha256,
+      expectedSizeBytes: file.sizeBytes,
+      extraHeaders: { 'if-none-match': '*', 'x-amz-meta-sha256': file.sha256 },
+      quietProgress: Boolean(options.quietProgress),
     })
   } catch (err) {
     if (!await verify()) throw err
@@ -165,18 +225,20 @@ export async function reuseImmutableFile(client, key, file, contentType) {
 
 export async function reuseImmutableText(client, key, text, contentType) {
   const expected = digest(text)
-  const verify = async () => {
-    const res = await client.getObjectDigest(key)
-    if (res.status === 404) return false
-    checkedStatus(res, `读取已上传清单失败 ${key}`)
-    if (res.sha256 !== expected || res.sizeBytes !== Buffer.byteLength(text)) {
-      throw new Error(`同版本清单内容不同，禁止覆盖，请递增版本号: ${key}`)
-    }
-    return true
-  }
+  const expectedSize = Buffer.byteLength(text)
+  const verify = () =>
+    verifyImmutableObject(client, key, {
+      sha256: expected,
+      sizeBytes: expectedSize,
+      readAction: `读取已上传清单失败 ${key}`,
+      mismatchMessage: `同版本清单内容不同，禁止覆盖，请递增版本号: ${key}`,
+    })
   if (await verify()) return
   try {
-    await client.putText(key, text, { contentType, cacheControl: IMMUTABLE_CACHE, extraHeaders: { 'if-none-match': '*' } })
+    await client.putText(key, text, {
+      contentType, cacheControl: IMMUTABLE_CACHE,
+      extraHeaders: { 'if-none-match': '*', 'x-amz-meta-sha256': expected },
+    })
   } catch (err) {
     if (!await verify()) throw err
   }

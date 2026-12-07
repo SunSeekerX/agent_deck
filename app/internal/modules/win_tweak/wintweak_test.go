@@ -273,3 +273,104 @@ func TestReadOnlyRealWindowsProbeSmoke(t *testing.T) {
 		t.Fatalf("expected valid Windows build number on real Windows host, got %+v", rep.System)
 	}
 }
+
+type probeCountingBackend struct {
+	*MemoryBackend
+	probeSystemCalls int
+}
+
+func (c *probeCountingBackend) ProbeSystem(ctx context.Context) (SystemOverview, []AppXApp, []CuratedSoftware, error) {
+	c.probeSystemCalls++
+	return c.MemoryBackend.ProbeSystem(ctx)
+}
+
+func TestServiceProbeSpecsAndRollbackAvoidsFullScan(t *testing.T) {
+	snapDir := t.TempDir()
+	dataDir := t.TempDir()
+	cb := &probeCountingBackend{MemoryBackend: NewDemoBackend()}
+	svc := NewService(cb, snapDir, dataDir, 10)
+
+	rep := svc.Scan(context.Background())
+	if cb.probeSystemCalls != 1 {
+		t.Fatalf("expected 1 ProbeSystem call on initial Scan, got %d", cb.probeSystemCalls)
+	}
+
+	// Flip show_file_ext from its current demo state ("enabled" -> "disabled") so ApplySingle is non-NoOp
+	origVal := rep.States["show_file_ext"].CurrentValue
+	targetVal := "disabled"
+	if origVal == "disabled" {
+		targetVal = "enabled"
+	}
+	res, err := svc.ApplySingle(context.Background(), rep.System, rep.States, "show_file_ext", targetVal)
+	if err != nil {
+		t.Fatalf("ApplySingle: %v", err)
+	}
+	if res.AppliedCount != 1 || res.SnapshotPath == "" {
+		t.Fatalf("expected AppliedCount=1 with snapshot, got %+v", res)
+	}
+	inc := svc.ProbeSpecs(context.Background(), rep.System, []string{"show_file_ext", "show_file_ext"})
+	if cb.probeSystemCalls != 1 {
+		t.Fatalf("ProbeSpecs must not call ProbeSystem, got %d", cb.probeSystemCalls)
+	}
+	if len(inc) != 1 || inc["show_file_ext"].CurrentValue != targetVal {
+		t.Fatalf("unexpected incremental ProbeSpecs result: %+v (want %q)", inc, targetVal)
+	}
+
+	// RollbackFromSnapshot must also avoid calling full Scan / ProbeSystem
+	rbRes, err := svc.RollbackFromSnapshot(context.Background(), rep.System, res.SnapshotPath)
+	if err != nil {
+		t.Fatalf("RollbackFromSnapshot: %v", err)
+	}
+	if cb.probeSystemCalls != 1 {
+		t.Fatalf("RollbackFromSnapshot must not invoke full Scan/ProbeSystem, got %d calls", cb.probeSystemCalls)
+	}
+	if rbRes.AppliedCount != 1 {
+		t.Fatalf("expected 1 rolled-back change, got %d", rbRes.AppliedCount)
+	}
+	after := svc.ProbeSpecs(context.Background(), rep.System, []string{"show_file_ext"})
+	if after["show_file_ext"].CurrentValue != origVal {
+		t.Fatalf("expected show_file_ext restored to %q, got %+v", origVal, after["show_file_ext"])
+	}
+}
+
+func TestWinTweakNativeProbeParsers(t *testing.T) {
+	name, ver, ok := parseWinTweakAppxSubkey("Microsoft.DesktopAppInstaller_1.24.25200.0_x64__8wekyb3d8bbwe")
+	if !ok || name != "Microsoft.DesktopAppInstaller" || ver != "1.24.25200.0" {
+		t.Fatalf("parseWinTweakAppxSubkey unexpected: name=%q ver=%q ok=%v", name, ver, ok)
+	}
+	if _, _, bad := parseWinTweakAppxSubkey("not_a_package"); bad {
+		t.Fatal("parseWinTweakAppxSubkey must reject invalid package string")
+	}
+
+	// UTF-8 Task XML with disabled trigger but enabled Settings must report enabled (disabled=false)
+	enabledXML := `<Task><Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers><Settings><Enabled>true</Enabled></Settings></Task>`
+	if dis, parsed := parseTaskXMLDisabled([]byte(enabledXML)); !parsed || dis {
+		t.Fatalf("expected enabled task XML -> (false, true), got (%v, %v)", dis, parsed)
+	}
+
+	// UTF-16LE with BOM Task XML with <Settings><Enabled>false</Enabled></Settings>
+	utf8Disabled := `<?xml version="1.0" encoding="UTF-16"?><Task><Settings><Enabled>false</Enabled></Settings></Task>`
+	utf16 := make([]byte, 2+len(utf8Disabled)*2)
+	utf16[0], utf16[1] = 0xFF, 0xFE
+	for i := 0; i < len(utf8Disabled); i++ {
+		utf16[2+i*2] = utf8Disabled[i]
+		utf16[2+i*2+1] = 0
+	}
+	if dis, parsed := parseTaskXMLDisabled(utf16); !parsed || !dis {
+		t.Fatalf("expected UTF-16LE disabled task XML -> (true, true), got (%v, %v)", dis, parsed)
+	}
+
+	// Ultimate power scheme matching by GUID and localized friendly names
+	if !isUltimatePowerSchemeName("e9a42b02-d5df-448d-aa00-03f14749eb61", "") {
+		t.Fatal("expected official Ultimate GUID matched")
+	}
+	if !isUltimatePowerSchemeName("11111111-2222-3333-4444-555555555555", "Ultimate Performance") {
+		t.Fatal("expected duplicated Ultimate Performance scheme matched by friendly name")
+	}
+	if !isUltimatePowerSchemeName("11111111-2222-3333-4444-555555555555", "卓越性能") {
+		t.Fatal("expected Chinese Ultimate Performance scheme matched")
+	}
+	if isUltimatePowerSchemeName("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced") {
+		t.Fatal("Balanced scheme must not match ultimate")
+	}
+}

@@ -748,3 +748,86 @@ func mustParseURL(t *testing.T, raw string) *url.URL {
 	}
 	return u
 }
+
+func TestAtomicStatsEvictionVersionAndPanelCache(t *testing.T) {
+	// 1. Standalone small store eviction and atomic counter consistency
+	s := newStore(5)
+	id1 := s.add(Entry{Source: SourceGateway, Method: http.MethodGet, URL: "https://a.example/1", Pending: true})
+	id2 := s.add(Entry{Source: SourceGateway, Method: http.MethodPost, URL: "https://a.example/2", Pending: true})
+	st := s.stats()
+	if st.Total != 2 || st.Pending != 2 || st.Errors != 0 {
+		t.Fatalf("unexpected initial stats: %+v", st)
+	}
+	s.update(id1, func(e *Entry) {
+		e.Pending = false
+		e.StatusCode = 500
+	})
+	s.update(id2, func(e *Entry) {
+		e.Pending = false
+		e.StatusCode = 200
+	})
+	st = s.stats()
+	if st.Total != 2 || st.Pending != 0 || st.Errors != 1 {
+		t.Fatalf("unexpected post-update stats: %+v", st)
+	}
+	// Fill past maxEntries=5 to trigger eviction of id1 (which was an error)
+	for i := 0; i < 4; i++ {
+		s.add(Entry{Source: SourceHTTP, Method: http.MethodGet, URL: fmt.Sprintf("https://a.example/%d", i+3), StatusCode: 200})
+	}
+	st = s.stats()
+	if st.Total != 5 || st.Pending != 0 || st.Errors != 0 {
+		t.Fatalf("expected evicted error decremented from atomic counters, got %+v", st)
+	}
+	s.clear()
+	st = s.stats()
+	if st.Total != 0 || st.Pending != 0 || st.Errors != 0 {
+		t.Fatalf("expected zeroed counters after clear, got %+v", st)
+	}
+
+	// 2. Global Version() + PanelCache caching and invalidation
+	Clear()
+	t.Cleanup(Clear)
+	v0 := Version()
+	addedID := defaultStore.add(Entry{
+		Source:          SourceGateway,
+		Method:          http.MethodPost,
+		URL:             "https://api.example.com/v1/test?api_key=secret12345",
+		StatusCode:      200,
+		RespContentType: "application/json",
+		RespBody:        `{"ok":true,"token":"tok_secret_999"}`,
+		Timing:          Timing{TotalMs: 42.5},
+	})
+	v1 := Version()
+	if v1 <= v0 {
+		t.Fatalf("expected Version() to advance on add: v0=%d v1=%d", v0, v1)
+	}
+
+	var cache PanelCache
+	view1 := cache.Sync("", false, false, 0)
+	if view1.Total != 1 || len(view1.Rows) != 1 || view1.Selected == nil || view1.SelectedID != addedID {
+		t.Fatalf("unexpected PanelView: %+v", view1)
+	}
+	if strings.Contains(view1.Rows[0].DisplayURL, "secret12345") {
+		t.Fatalf("PanelCache DisplayURL leaked secret: %q", view1.Rows[0].DisplayURL)
+	}
+	// Repeat Sync with identical parameters should reuse cached rows slice.
+	view2 := cache.Sync("", false, false, addedID)
+	if len(view2.Rows) != 1 || &view2.Rows[0] != &view1.Rows[0] {
+		t.Fatalf("expected unchanged Sync to reuse cached PanelRow slice")
+	}
+	// Reveal toggle invalidates list cache and exposes secret URL.
+	viewReveal := cache.Sync("", false, true, addedID)
+	if !strings.Contains(viewReveal.Rows[0].DisplayURL, "secret12345") {
+		t.Fatalf("expected revealed DisplayURL to contain original query, got %q", viewReveal.Rows[0].DisplayURL)
+	}
+	// DetailText caches masked/revealed output and refreshes on version bump.
+	dMasked := cache.DetailText(*view1.Selected, 2, false, "<empty>")
+	if strings.Contains(dMasked, "tok_secret_999") {
+		t.Fatalf("masked DetailText leaked secret: %s", dMasked)
+	}
+	dRevealed := cache.DetailText(*view1.Selected, 2, true, "<empty>")
+	if !strings.Contains(dRevealed, "tok_secret_999") {
+		t.Fatalf("revealed DetailText missing expected token: %s", dRevealed)
+	}
+	cache.Reset()
+}

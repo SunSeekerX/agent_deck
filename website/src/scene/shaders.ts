@@ -18,9 +18,15 @@ export function createHologramMaterial(accentHex = '#38DCFA'): THREE.ShaderMater
       varying vec3 vWorldPos;
 
       void main() {
-        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vec4 localPos = vec4(position, 1.0);
+        vec3 localNormal = normal;
+        #ifdef USE_INSTANCING
+          localPos = instanceMatrix * localPos;
+          localNormal = mat3(instanceMatrix) * localNormal;
+        #endif
+        vec4 worldPos = modelMatrix * localPos;
         vWorldPos = worldPos.xyz;
-        vNormalWorld = normalize(mat3(modelMatrix) * normal);
+        vNormalWorld = normalize(mat3(modelMatrix) * localNormal);
         vViewDir = normalize(cameraPosition - worldPos.xyz);
         gl_Position = projectionMatrix * viewMatrix * worldPos;
       }

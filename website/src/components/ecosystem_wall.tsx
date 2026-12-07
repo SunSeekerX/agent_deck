@@ -1,7 +1,8 @@
 import { Cpu, Search } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { SUPPORTED_AGENTS, type AgentCategory, type AgentTier } from '../data/agents_catalog'
-import { pickZhOrEn, type AppLocaleCode, type SiteCopyShape } from '../data/locales_16'
+import type { AppLocaleCode, SiteCopyShape } from '../data/locales_16'
+import { getLocaleDetails } from '../data/locale_details'
 import { getSectionUiExtras } from '../data/locale_ui_extras'
 
 interface EcosystemWallProps {
@@ -29,6 +30,7 @@ const LIGHT_TILE_SVGS = new Set([
 
 export function EcosystemWall({ localeCode, copy }: EcosystemWallProps) {
   const extras = getSectionUiExtras(localeCode)
+  const details = getLocaleDetails(localeCode)
   const t = copy.ecosystem
   const [tierFilter, setTierFilter] = useState<'all' | AgentTier>('all')
   const [categoryFilter, setCategoryFilter] = useState<'ALL' | AgentCategory>('ALL')
@@ -40,12 +42,12 @@ export function EcosystemWall({ localeCode, copy }: EcosystemWallProps) {
       if (tierFilter !== 'all' && agent.tier !== tierFilter) return false
       if (categoryFilter !== 'ALL' && agent.category !== categoryFilter) return false
       if (q) {
-        const hay = `${agent.name} ${agent.id} ${agent.configFormat} ${agent.protocol} ${agent.summaryZh} ${agent.summaryEn}`.toLowerCase()
+        const hay = `${agent.name} ${agent.id} ${agent.configFormat} ${agent.protocol} ${agent.summaryZh} ${agent.summaryEn} ${details.agents[agent.id]} ${details.categories[agent.category]}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
     })
-  }, [tierFilter, categoryFilter, query])
+  }, [tierFilter, categoryFilter, query, details])
 
   return (
     <section id="ecosystem" className="relative py-20 sm:py-24">
@@ -114,7 +116,7 @@ export function EcosystemWall({ localeCode, copy }: EcosystemWallProps) {
                     : 'bg-[var(--bg-pill)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                {cat === 'ALL' ? extras.allForms : cat}
+                {cat === 'ALL' ? extras.allForms : details.categories[cat]}
               </button>
             ))}
           </div>
@@ -153,7 +155,7 @@ export function EcosystemWall({ localeCode, copy }: EcosystemWallProps) {
                       </div>
                       <div className="mt-0.5 flex items-center gap-1.5">
                         <span className="font-mono-tech rounded bg-[var(--bg-pill)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--text-secondary)]">
-                          {agent.category}
+                          {details.categories[agent.category]}
                         </span>
                         {agent.tier === 'core' && (
                           <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-bold text-[var(--accent-cyan)]">
@@ -166,12 +168,12 @@ export function EcosystemWall({ localeCode, copy }: EcosystemWallProps) {
                 </div>
 
                 <p className="mt-3 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                  {pickZhOrEn(localeCode, agent.summaryZh, agent.summaryEn)}
+                  {details.agents[agent.id]}
                 </p>
               </div>
 
               <div className="mt-3.5 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5">
-                <span className="font-mono-tech truncate text-[10.5px] text-[var(--text-muted)]">
+                <span dir="ltr" className="font-mono-tech truncate text-[10.5px] text-[var(--text-muted)]">
                   {agent.configFormat}
                 </span>
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -201,11 +203,7 @@ export function EcosystemWall({ localeCode, copy }: EcosystemWallProps) {
 
         {filtered.length === 0 && (
           <div className="mt-8 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] py-10 text-center text-[14px] text-[var(--text-secondary)]">
-            {pickZhOrEn(
-              localeCode,
-              '没有匹配的 Agent，试试清空搜索条件',
-              'No matching agents found. Try clearing your filter.'
-            )}
+            {details.noAgentMatches}
           </div>
         )}
       </div>

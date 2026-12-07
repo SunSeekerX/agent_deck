@@ -17,6 +17,7 @@ import (
 )
 
 func TestSaveHostPreservesEmptyUserForFolderInheritance(t *testing.T) {
+	t.Parallel()
 	store, err := OpenStore(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -177,6 +178,7 @@ func startStrictAuthSSHServer(t *testing.T, wantUser string, wantPubKey ssh.Publ
 }
 
 func TestPoolDialChainAndProbeResolveFolderDefaultsForTargetAndJump(t *testing.T) {
+	t.Parallel()
 	store, err := OpenStore(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -299,6 +301,7 @@ func TestPoolDialChainAndProbeResolveFolderDefaultsForTargetAndJump(t *testing.T
 }
 
 func TestBackupRestoreRemapsExecSSHHostIDAndEmptyHostFolders(t *testing.T) {
+	t.Parallel()
 	src, err := OpenStore(":memory:")
 	if err != nil {
 		t.Fatal(err)

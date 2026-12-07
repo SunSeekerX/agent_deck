@@ -125,19 +125,28 @@ func IsFolderCycle(srcFolderID, targetParentID string, folders []Folder) bool {
 
 // ResolveEffectiveHost 沿祖先文件夹链解析主机最终生效配置及字段继承来源
 func ResolveEffectiveHost(h HostProfile, folders []Folder) (HostProfile, HostInheritanceInfo) {
-	eff := h
-	var info HostInheritanceInfo
 	if !h.InheritFolderDefaults || strings.TrimSpace(h.FolderID) == "" || len(folders) == 0 {
-		return eff, info
+		return h, HostInheritanceInfo{}
 	}
 	byID := make(map[string]Folder, len(folders))
 	for _, f := range folders {
 		byID[f.ID] = f
 	}
+	return ResolveEffectiveHostWithMap(h, byID)
+}
+
+// ResolveEffectiveHostWithMap 使用调用方预构建的 folderID->Folder 索引沿祖先链解析主机生效配置，
+// 避免列表遍历/渲染热路径中每台主机重复分配文件夹索引 map。
+func ResolveEffectiveHostWithMap(h HostProfile, byID map[string]Folder) (HostProfile, HostInheritanceInfo) {
+	eff := h
+	var info HostInheritanceInfo
+	if !h.InheritFolderDefaults || strings.TrimSpace(h.FolderID) == "" || len(byID) == 0 {
+		return eff, info
+	}
 
 	seen := make(map[string]bool, 8)
 	curID := strings.TrimSpace(h.FolderID)
-	maxHops := len(folders) + 1
+	maxHops := len(byID) + 1
 	for hops := 0; curID != "" && hops < maxHops; hops++ {
 		if seen[curID] {
 			break
@@ -160,10 +169,10 @@ func ResolveEffectiveHost(h HostProfile, folders []Folder) (HostProfile, HostInh
 			eff.JumpHostID = strings.TrimSpace(f.DefaultJumpHostID)
 			info.JumpHostFrom = srcName
 		}
-		if strings.TrimSpace(eff.KeyID) == "" && strings.TrimSpace(eff.KeyPath) == "" && strings.TrimSpace(eff.KeyContent) == "" && strings.TrimSpace(f.DefaultKeyID) != "" {
+		if strings.TrimSpace(eff.KeyID) == "" && strings.TrimSpace(eff.KeyPath) == "" && !eff.HasKeyContent && strings.TrimSpace(eff.KeyContent) == "" && strings.TrimSpace(f.DefaultKeyID) != "" {
 			eff.KeyID = strings.TrimSpace(f.DefaultKeyID)
 			info.KeyFrom = srcName
-			if eff.AuthType == "" || (eff.AuthType == AuthPassword && eff.Password == "") {
+			if eff.AuthType == "" || (eff.AuthType == AuthPassword && eff.Password == "" && !eff.HasPassword) {
 				eff.AuthType = AuthKey
 			}
 		}
@@ -173,6 +182,8 @@ func ResolveEffectiveHost(h HostProfile, folders []Folder) (HostProfile, HostInh
 			eff.ProxyPort = f.DefaultProxyPort
 			eff.ProxyUser = f.DefaultProxyUser
 			eff.ProxyPass = f.DefaultProxyPass
+			eff.InheritedProxyFolderID = f.ID
+			eff.HasProxyPass = f.HasDefaultProxyPass || f.DefaultProxyPass != ""
 			eff.ProxyCommand = f.DefaultProxyCommand
 			info.ProxyFrom = srcName
 		}
@@ -1062,6 +1073,189 @@ func DeleteFolderMemory(folders []Folder, hosts []HostProfile, folderID string) 
 		newHosts[i] = h
 	}
 	return newFolders, newHosts
+}
+
+// CollectFoldersAndHostsForDelete 递归展开待删除分组及其全部子分组，并收集其下所有主机及显式选中的主机（防环且去重）。
+func CollectFoldersAndHostsForDelete(folders []Folder, hosts []HostProfile, folderIDs, hostIDs []string) (allFolderIDs []string, allHostIDs []string) {
+	if len(folderIDs) == 0 && len(hostIDs) == 0 {
+		return nil, nil
+	}
+	folderExists := make(map[string]bool, len(folders))
+	children := make(map[string][]string, len(folders))
+	for _, f := range folders {
+		if f.ID == "" {
+			continue
+		}
+		folderExists[f.ID] = true
+		if f.ParentID != "" {
+			children[f.ParentID] = append(children[f.ParentID], f.ID)
+		}
+	}
+
+	folderSet := make(map[string]bool, len(folderIDs))
+	queue := make([]string, 0, len(folderIDs))
+	for _, rawID := range folderIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" || !folderExists[id] || folderSet[id] {
+			continue
+		}
+		folderSet[id] = true
+		allFolderIDs = append(allFolderIDs, id)
+		queue = append(queue, id)
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, childID := range children[cur] {
+			if !folderSet[childID] {
+				folderSet[childID] = true
+				allFolderIDs = append(allFolderIDs, childID)
+				queue = append(queue, childID)
+			}
+		}
+	}
+
+	explicitHostSet := make(map[string]bool, len(hostIDs))
+	for _, rawID := range hostIDs {
+		if id := strings.TrimSpace(rawID); id != "" {
+			explicitHostSet[id] = true
+		}
+	}
+	hostAdded := make(map[string]bool, len(explicitHostSet))
+	for _, h := range hosts {
+		if h.ID == "" || hostAdded[h.ID] {
+			continue
+		}
+		if folderSet[h.FolderID] || explicitHostSet[h.ID] {
+			hostAdded[h.ID] = true
+			allHostIDs = append(allHostIDs, h.ID)
+		}
+	}
+	return allFolderIDs, allHostIDs
+}
+
+// DeleteFoldersAndHostsMemory 在内存中批量删除指定分组（含全部子分组与主机）及显式主机，并清理悬空跳板机引用。
+func DeleteFoldersAndHostsMemory(folders []Folder, hosts []HostProfile, folderIDs, hostIDs []string) (nextFolders []Folder, nextHosts []HostProfile, deletedFolders int, deletedHosts int) {
+	delFolderIDs, delHostIDs := CollectFoldersAndHostsForDelete(folders, hosts, folderIDs, hostIDs)
+	if len(delFolderIDs) == 0 && len(delHostIDs) == 0 {
+		return append([]Folder(nil), folders...), append([]HostProfile(nil), hosts...), 0, 0
+	}
+	delF := make(map[string]bool, len(delFolderIDs))
+	for _, id := range delFolderIDs {
+		delF[id] = true
+	}
+	delH := make(map[string]bool, len(delHostIDs))
+	for _, id := range delHostIDs {
+		delH[id] = true
+	}
+	nextFolders = make([]Folder, 0, len(folders)-len(delF))
+	for _, f := range folders {
+		if delF[f.ID] {
+			continue
+		}
+		if delH[f.DefaultJumpHostID] {
+			f.DefaultJumpHostID = ""
+		}
+		nextFolders = append(nextFolders, f)
+	}
+	nextHosts = make([]HostProfile, 0, len(hosts)-len(delH))
+	for _, h := range hosts {
+		if delH[h.ID] {
+			continue
+		}
+		if delH[h.JumpHostID] {
+			h.JumpHostID = ""
+		}
+		nextHosts = append(nextHosts, h)
+	}
+	return nextFolders, nextHosts, len(delFolderIDs), len(delHostIDs)
+}
+
+// DeleteFoldersAndHosts 在单事务内批量删除指定分组（递归含全部子分组及其下主机）与显式选中的主机，
+// 并一并清理关联的端口转发规则、SFTP 书签和跳板机引用。
+func (s *Store) DeleteFoldersAndHosts(folderIDs, hostIDs []string) (deletedFolders int, deletedHosts int, err error) {
+	if s == nil || s.db == nil {
+		return 0, 0, i18n.NewError("t_err_ssh_store_conn_nil", "SQLite connection cannot be nil", nil, nil)
+	}
+	if len(folderIDs) == 0 && len(hostIDs) == 0 {
+		return 0, 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	allFolders, err := queryFolderTreeMetaTx(tx)
+	if err != nil {
+		return 0, 0, err
+	}
+	allHosts, err := queryAllHostTreeMetaTx(tx)
+	if err != nil {
+		return 0, 0, err
+	}
+	delFolderIDs, delHostIDs := CollectFoldersAndHostsForDelete(allFolders, allHosts, folderIDs, hostIDs)
+	if len(delFolderIDs) == 0 && len(delHostIDs) == 0 {
+		return 0, 0, nil
+	}
+
+	if len(delHostIDs) > 0 {
+		if err := execSQLInChunks(tx, `UPDATE ssh_hosts SET jump_host_id = '' WHERE jump_host_id IN `, delHostIDs); err != nil {
+			return 0, 0, err
+		}
+		if err := execSQLInChunks(tx, `UPDATE ssh_folders SET default_jump_host_id = '' WHERE default_jump_host_id IN `, delHostIDs); err != nil {
+			return 0, 0, err
+		}
+		if err := execSQLInChunks(tx, `DELETE FROM ssh_tunnels WHERE host_id IN `, delHostIDs); err != nil {
+			return 0, 0, err
+		}
+		if err := execSQLInChunks(tx, `DELETE FROM ssh_sftp_bookmarks WHERE host_id IN `, delHostIDs); err != nil {
+			return 0, 0, err
+		}
+		if err := execSQLInChunks(tx, `DELETE FROM ssh_hosts WHERE id IN `, delHostIDs); err != nil {
+			return 0, 0, err
+		}
+	}
+	if len(delFolderIDs) > 0 {
+		if err := execSQLInChunks(tx, `DELETE FROM ssh_folders WHERE id IN `, delFolderIDs); err != nil {
+			return 0, 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return len(delFolderIDs), len(delHostIDs), nil
+}
+
+func execSQLInChunks(tx *sql.Tx, prefix string, ids []string) error {
+	const chunkSize = 400
+	for start := 0; start < len(ids); start += chunkSize {
+		end := start + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		args := make([]any, len(chunk))
+		var sb strings.Builder
+		sb.Grow(len(prefix) + len(chunk)*2 + 2)
+		sb.WriteString(prefix)
+		sb.WriteByte('(')
+		for i, id := range chunk {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteByte('?')
+			args[i] = id
+		}
+		sb.WriteByte(')')
+		if _, err := tx.Exec(sb.String(), args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // --- 内部辅助函数 ---

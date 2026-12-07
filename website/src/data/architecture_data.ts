@@ -15,7 +15,7 @@ export interface StorageLayerSpec {
   metricEn: string
 }
 
-export const STORAGE_LAYERS: StorageLayerSpec[] = [
+export const STORAGE_LAYERS = [
   {
     id: 'hot_cache',
     waferIndex: 0,
@@ -106,7 +106,7 @@ export const STORAGE_LAYERS: StorageLayerSpec[] = [
     metricZh: '128 维语义 + 精确中文子串',
     metricEn: '128-d Semantic + CJK Substring',
   },
-]
+] as const satisfies readonly StorageLayerSpec[]
 
 export interface ProtocolSpec {
   id: string
@@ -119,7 +119,7 @@ export interface ProtocolSpec {
   featuresEn: string
 }
 
-export const OFFICIAL_PROTOCOLS: ProtocolSpec[] = [
+export const OFFICIAL_PROTOCOLS = [
   {
     id: 'anthropic',
     name: 'Anthropic Messages',
@@ -180,7 +180,7 @@ export const OFFICIAL_PROTOCOLS: ProtocolSpec[] = [
     featuresZh: '支持 Social / IdC 认证识别与 Canonical IR 双向桥接，RawExtras 保留官方专有字段',
     featuresEn: 'Social / IdC auth detection with Canonical IR bridging and RawExtras preservation',
   },
-]
+] as const satisfies readonly ProtocolSpec[]
 
 export interface ArchLayerRing {
   code: string
@@ -190,10 +190,10 @@ export interface ArchLayerRing {
   nameEn: string
   ruleZh: string
   ruleEn: string
-  packages: string[]
+  packages: readonly string[]
 }
 
-export const CONCENTRIC_LAYERS: ArchLayerRing[] = [
+export const CONCENTRIC_LAYERS = [
   {
     code: 'L0',
     path: 'internal/kit/',
@@ -289,7 +289,7 @@ export const CONCENTRIC_LAYERS: ArchLayerRing[] = [
     ruleEn: 'Window, tray, overlay stack & command palette only · zero domain rules',
     packages: ['Window & Tray Host', 'OverlayStack Z-Order', 'Ctrl+K Command Palette', 'Global Notifications'],
   },
-]
+] as const satisfies readonly ArchLayerRing[]
 
 export const SUPPORTED_LANGUAGES = [
   { code: 'zh-Hans', native: '简体中文' },

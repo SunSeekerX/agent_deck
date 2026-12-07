@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 )
 
@@ -26,57 +25,229 @@ func (w *completeBodyWriter) text(text string) {
 	w.WriteString(text)
 }
 
-func (w *completeBodyWriter) value(value any, binaryContext bool) {
-	switch v := value.(type) {
+func isBinaryTypeName(s string) bool {
+	switch strings.ToLower(s) {
+	case "base64", "image", "input_image", "image_url", "audio", "input_audio", "video", "input_video":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBinaryMediaType(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.HasPrefix(lower, "image/") || strings.HasPrefix(lower, "audio/") || strings.HasPrefix(lower, "video/")
+}
+
+func isBinaryDataURI(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.HasPrefix(lower, "data:image/") || strings.HasPrefix(lower, "data:audio/") || strings.HasPrefix(lower, "data:video/")
+}
+
+func isAlwaysSkippedKey(lower string) bool {
+	switch lower {
+	case "signature", "encrypted_content", "b64_json", "image_base64", "audio_base64", "audio_data":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBinaryContextSkippedKey(lower string) bool {
+	return lower == "data" || lower == "url" || lower == "image_url"
+}
+
+func skipJSONValue(dec *json.Decoder, firstTok json.Token) error {
+	delim, ok := firstTok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if _, ok := keyTok.(string); !ok {
+				return fmt.Errorf("expected JSON object key string")
+			}
+			valTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if err := skipJSONValue(dec, valTok); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if endTok != json.Delim('}') {
+			return fmt.Errorf("expected closing '}' in JSON object")
+		}
+		return nil
+	case '[':
+		for dec.More() {
+			elemTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if err := skipJSONValue(dec, elemTok); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if endTok != json.Delim(']') {
+			return fmt.Errorf("expected closing ']' in JSON array")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
+}
+
+// streamJSONValue 严格按 RFC 8259 流式遍历 JSON Token，零 map[string]any/[]any DOM 分配与零排序，
+// 同时跟踪二进制上下文（含对象内 data/url 先于 type/media_type 出现的延迟丢弃）以跳过 base64/媒体载荷。
+func streamJSONValue(dec *json.Decoder, firstTok json.Token, out, deferred *completeBodyWriter, binaryContext bool) error {
+	switch tok := firstTok.(type) {
 	case string:
-		w.text(v)
-	case []any:
-		for _, item := range v {
-			w.value(item, binaryContext)
-		}
-	case map[string]any:
-		typeName := strings.ToLower(asString(v["type"]))
-		switch typeName {
-		case "base64", "image", "input_image", "image_url", "audio", "input_audio", "video", "input_video":
-			binaryContext = true
-		}
-		for _, key := range []string{"media_type", "mediaType", "mimeType", "mime_type"} {
-			mediaType := strings.ToLower(asString(v[key]))
-			if strings.HasPrefix(mediaType, "image/") || strings.HasPrefix(mediaType, "audio/") || strings.HasPrefix(mediaType, "video/") {
-				binaryContext = true
-			}
-		}
-		keys := make([]string, 0, len(v))
-		for key := range v {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
-			lower := strings.ToLower(key)
-			switch lower {
-			case "signature", "encrypted_content", "b64_json", "image_base64", "audio_base64", "audio_data":
-				continue
-			}
-			if binaryContext && (lower == "data" || lower == "url" || lower == "image_url") {
-				continue
-			}
-			if lower == "url" || lower == "image_url" {
-				url := strings.ToLower(asString(v[key]))
-				if strings.HasPrefix(url, "data:image/") || strings.HasPrefix(url, "data:audio/") || strings.HasPrefix(url, "data:video/") {
-					continue
+		out.text(tok)
+		return nil
+	case json.Delim:
+		switch tok {
+		case '[':
+			for dec.More() {
+				elemTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				if err := streamJSONValue(dec, elemTok, out, deferred, binaryContext); err != nil {
+					return err
 				}
 			}
-			w.value(v[key], binaryContext)
+			endTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if endTok != json.Delim(']') {
+				return fmt.Errorf("expected closing ']' in JSON array")
+			}
+			return nil
+		case '{':
+			objBinary := binaryContext
+			var objDeferred completeBodyWriter
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				key, ok := keyTok.(string)
+				if !ok {
+					return fmt.Errorf("expected JSON object key string")
+				}
+				valTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				lower := strings.ToLower(key)
+				if isAlwaysSkippedKey(lower) {
+					if err := skipJSONValue(dec, valTok); err != nil {
+						return err
+					}
+					continue
+				}
+				if key == "type" {
+					if s, ok := valTok.(string); ok {
+						if isBinaryTypeName(s) {
+							objBinary = true
+							objDeferred.Reset()
+						}
+						out.text(s)
+						continue
+					}
+				} else if key == "media_type" || key == "mediaType" || key == "mimeType" || key == "mime_type" {
+					if s, ok := valTok.(string); ok {
+						if isBinaryMediaType(s) {
+							objBinary = true
+							objDeferred.Reset()
+						}
+						out.text(s)
+						continue
+					}
+				}
+				if isBinaryContextSkippedKey(lower) {
+					if objBinary {
+						if err := skipJSONValue(dec, valTok); err != nil {
+							return err
+						}
+						continue
+					}
+					if lower == "url" || lower == "image_url" {
+						if s, ok := valTok.(string); ok {
+							if isBinaryDataURI(s) {
+								continue
+							}
+							objDeferred.text(s)
+							continue
+						}
+					}
+					if err := streamJSONValue(dec, valTok, &objDeferred, &objDeferred, false); err != nil {
+						return err
+					}
+					continue
+				}
+				childDeferred := deferred
+				if !objBinary {
+					childDeferred = &objDeferred
+				}
+				if err := streamJSONValue(dec, valTok, out, childDeferred, objBinary); err != nil {
+					return err
+				}
+			}
+			endTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if endTok != json.Delim('}') {
+				return fmt.Errorf("expected closing '}' in JSON object")
+			}
+			if !objBinary && objDeferred.Len() > 0 {
+				if deferred != nil {
+					deferred.text(objDeferred.String())
+				} else {
+					out.text(objDeferred.String())
+				}
+			}
+			return nil
+		default:
+			return fmt.Errorf("unexpected JSON delimiter %q", tok)
 		}
+	default:
+		return nil
 	}
 }
 
 func (w *completeBodyWriter) jsonBytes(raw []byte) error {
-	var value any
-	if err := json.Unmarshal(raw, &value); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
 		return err
 	}
-	w.value(value, false)
+	if err := streamJSONValue(dec, tok, w, nil, false); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("unexpected trailing JSON token")
+	}
 	return nil
 }
 
@@ -86,12 +257,13 @@ func (w *completeBodyWriter) jsonFile(path string, multiple bool) error {
 		return err
 	}
 	defer f.Close()
-	decoder := json.NewDecoder(f)
+	br := acquireBufioReader(f)
+	defer releaseBufioReader(br)
+	decoder := json.NewDecoder(br)
 	decoder.UseNumber()
 	count := 0
 	for {
-		var value any
-		err := decoder.Decode(&value)
+		tok, err := decoder.Token()
 		if errors.Is(err, io.EOF) {
 			if count == 0 {
 				return fmt.Errorf("empty JSON session source: %s", path)
@@ -104,7 +276,9 @@ func (w *completeBodyWriter) jsonFile(path string, multiple bool) error {
 		if !multiple && count > 0 {
 			return fmt.Errorf("multiple JSON documents in %s", path)
 		}
-		w.value(value, false)
+		if err := streamJSONValue(decoder, tok, w, nil, false); err != nil {
+			return fmt.Errorf("parse complete session source %s: %w", path, err)
+		}
 		count++
 	}
 }
@@ -282,13 +456,17 @@ func (w *completeBodyWriter) cursorStoreSQLite(path string) error {
 		if len(trimmed) == 0 || trimmed[0] != '{' {
 			continue
 		}
-		var record map[string]any
-		if err := json.Unmarshal(trimmed, &record); err != nil {
+		var roleCheck struct {
+			Role string `json:"role"`
+		}
+		if err := json.Unmarshal(trimmed, &roleCheck); err != nil {
 			return err
 		}
-		switch asString(record["role"]) {
+		switch roleCheck.Role {
 		case "user", "assistant", "tool", "system":
-			w.value(record, false)
+			if err := w.jsonBytes(trimmed); err != nil {
+				return err
+			}
 		}
 	}
 	return rows.Err()
@@ -304,30 +482,48 @@ func (w *completeBodyWriter) cursorSQLite(path, sessionID string) error {
 	if err := db.QueryRow(`SELECT value FROM cursorDiskKV WHERE key=?`, "composerData:"+sessionID).Scan(&raw); err != nil {
 		return err
 	}
-	var composer map[string]any
+	var composer struct {
+		Headers      json.RawMessage `json:"fullConversationHeadersOnly"`
+		Conversation json.RawMessage `json:"conversation"`
+	}
 	if err := json.Unmarshal(raw, &composer); err != nil {
 		return err
 	}
-	if headers := asSlice(composer["fullConversationHeadersOnly"]); len(headers) > 0 {
+	var headers []json.RawMessage
+	if len(composer.Headers) > 0 && json.Unmarshal(composer.Headers, &headers) == nil && len(headers) > 0 {
+		keys := make([]string, 0, len(headers))
 		for _, item := range headers {
-			id := asString(asMap(item)["bubbleId"])
-			if id == "" {
+			var hdr struct {
+				BubbleID string `json:"bubbleId"`
+			}
+			_ = json.Unmarshal(item, &hdr)
+			if hdr.BubbleID == "" {
 				return fmt.Errorf("Cursor conversation header has no bubbleId")
 			}
-			if err := db.QueryRow(`SELECT value FROM cursorDiskKV WHERE key=?`, "bubbleId:"+sessionID+":"+id).Scan(&raw); err != nil {
-				return err
+			keys = append(keys, "bubbleId:"+sessionID+":"+hdr.BubbleID)
+		}
+		byKey, err := loadCursorKVBatch(db, keys)
+		if err != nil {
+			return err
+		}
+		for _, key := range keys {
+			rawBubble, ok := byKey[key]
+			if !ok {
+				return sql.ErrNoRows
 			}
-			if err := w.jsonBytes(raw); err != nil {
+			if err := w.jsonBytes(rawBubble); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	if conversation := asSlice(composer["conversation"]); len(conversation) > 0 {
-		w.value(conversation, false)
-		return nil
+	var conversation []json.RawMessage
+	if len(composer.Conversation) > 0 && json.Unmarshal(composer.Conversation, &conversation) == nil && len(conversation) > 0 {
+		return w.jsonBytes(composer.Conversation)
 	}
-	return w.jsonRows(db, `SELECT value FROM cursorDiskKV WHERE key LIKE ? ESCAPE '\' ORDER BY key`, escapeSQLLike("bubbleId:"+sessionID+":")+"%")
+	prefix := "bubbleId:" + sessionID + ":"
+	upperBound := prefix[:len(prefix)-1] + ";"
+	return w.jsonRows(db, `SELECT value FROM cursorDiskKV WHERE key >= ? AND key < ? ORDER BY key`, prefix, upperBound)
 }
 
 func (w *completeBodyWriter) openCodeFiles(meta SessionMeta) error {
@@ -347,15 +543,19 @@ func (w *completeBodyWriter) openCodeFiles(meta SessionMeta) error {
 		if err != nil {
 			return err
 		}
-		var message map[string]any
+		var message struct {
+			ID string `json:"id"`
+		}
 		if err := json.Unmarshal(raw, &message); err != nil {
 			return err
 		}
-		id := asString(message["id"])
+		id := message.ID
 		if id == "" || id == "." || id == ".." || strings.ContainsAny(id, `/\`) {
 			return fmt.Errorf("invalid OpenCode message id")
 		}
-		w.value(message, false)
+		if err := w.jsonBytes(raw); err != nil {
+			return err
+		}
 		partDir := filepath.Join(root, "part", id)
 		parts, err := os.ReadDir(partDir)
 		if errors.Is(err, os.ErrNotExist) {

@@ -57,13 +57,34 @@ type Module struct {
 	gwStatusSyncing  atomic.Bool
 	gwStatusWG       sync.WaitGroup
 
-	// 异步网关日志落盘队列（退出前先停网关再彻底排空，绝不丢失流水）
-	gwLogMu           sync.Mutex
-	gwLogCh           chan model.GatewayLogRow
-	gwLogDone         chan struct{}
-	gwLogClosed       bool
-	gwLogOverflowWG   sync.WaitGroup
-	restoreWasRunning bool
+	// 跨模块统计版本号与空闲节拍守卫（均采用原子变量，供壳层后台节拍线程并发安全读取）
+	gwStatsRev           atomic.Uint64
+	demoMode             atomic.Bool
+	gwLastSyncedReqCount atomic.Int64
+	gwHasActiveCooldown  atomic.Bool
+
+	// 无锁 OAuth 账号池凭据快照缓存（在账号/配置变更时立即刷新，避免热路径重复查库与 DPAPI 解密）
+	oauthPoolCache    atomic.Pointer[map[string][]cachedOAuthCred]
+	oauthPoolCacheRev atomic.Uint64
+
+	// 异步网关日志微批落盘队列（退出前先停网关再彻底排空，积压时无损弹性溢出绝不丢账本）
+	gwLogMu               sync.Mutex
+	gwLogCh               chan model.GatewayLogRow
+	gwLogWake             chan struct{}
+	gwLogDone             chan struct{}
+	gwLogClosed           bool
+	gwLogOverflow         []model.GatewayLogRow
+	gwLogOverflowHead     int
+	gwLogDrainingOverflow bool
+	gwLogOverflowWG       sync.WaitGroup
+	restoreWasRunning     bool
+
+	// 高频请求流水 UI 合并刷新缓冲（流量活跃时最高每 100ms 刷新一次 UI）
+	gwLogUIMu        sync.Mutex
+	gwLogUIPending   []model.GatewayLogRow
+	gwLogUIFlushArm  bool
+	gwLogUILastFlush time.Time
+	gwLogUITimer     *time.Timer
 
 	// 视图状态与高级治理草稿
 	gatewayTab         int // 0=上游与健康, 1=Agent路由矩阵, 2=实时请求流水
@@ -81,8 +102,17 @@ type Module struct {
 	upstreamModal        upstreamModalState
 	upstreamModalWasOpen bool
 	upstreamModalEditIdx int
+	upstreamModalOpenSeq uint64
 	oauthPoolModal       oauthPoolModalState
 	modelTestModal       modelTestModalState
+	modelTestSyncSeq     uint64
+	routeDraftClearSeq   uint64
+
+	// 细粒度子域响应式版本号
+	statusRev uikit.Rev
+	tabRev    uikit.Rev
+	listRev   uikit.Rev
+	modalRev  uikit.Rev
 
 	// 可选测试 HTTP 客户端覆盖（用于模型连通性探测单测）
 	probeHTTPClient *http.Client
@@ -94,15 +124,17 @@ type Module struct {
 }
 
 var (
-	_ host.Feature              = (*Module)(nil)
-	_ host.OverlayProvider      = (*Module)(nil)
-	_ host.LifecycleHook        = (*Module)(nil)
-	_ host.StorageLifecycleHook = (*Module)(nil)
-	_ host.BackgroundTicker     = (*Module)(nil)
-	_ host.CommandProvider    = (*Module)(nil)
-	_ host.RouteReceiver      = (*Module)(nil)
-	_ host.DemoLoader         = (*Module)(nil)
-	_ host.GatewayRuntimePort = (*Module)(nil)
+	_ host.Feature                 = (*Module)(nil)
+	_ host.OverlayProvider         = (*Module)(nil)
+	_ host.LifecycleHook           = (*Module)(nil)
+	_ host.StorageLifecycleHook    = (*Module)(nil)
+	_ host.BackgroundTicker        = (*Module)(nil)
+	_ host.TickNeedChecker         = (*Module)(nil)
+	_ host.CommandProvider         = (*Module)(nil)
+	_ host.RouteReceiver           = (*Module)(nil)
+	_ host.DemoLoader              = (*Module)(nil)
+	_ host.GatewayRuntimePort      = (*Module)(nil)
+	_ host.GatewayRevisionProvider = (*Module)(nil)
 )
 
 // New 创建独立的本地协议网关垂直业务积木实例。
@@ -181,6 +213,7 @@ func (m *Module) Init(h host.HostContext) error {
 	if h == nil {
 		return nil
 	}
+	m.demoMode.Store(h.IsDemo())
 
 	m.setStore(gateway.OpenStore(h.Hub()), false)
 	host.ProvideService[host.GatewayRuntimePort](h, m)
@@ -200,9 +233,11 @@ func (m *Module) Init(h host.HostContext) error {
 		m.unsubConfig = uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
 			if m.gw != nil && !m.isDemo() {
 				m.gw.ReloadConfig(m.cfg().Gateway)
+				m.syncGatewayOAuthPoolProvider()
 				m.updateUI(func() {
 					if m.gw != nil && !m.isDemo() {
-						m.gwHealth = m.gw.HealthSnapshot()
+						m.setGatewayHealthUI(m.gw.HealthSnapshot())
+						m.gwStatsRev.Add(1)
 					}
 				})
 			}
@@ -212,8 +247,8 @@ func (m *Module) Init(h host.HostContext) error {
 }
 
 // Render 绘制本地协议网关主页面。
-func (m *Module) Render(c *ui.Context, p uikit.Palette) {
-	m.renderGatewayModule(c, p)
+func (m *Module) Render(p uikit.Palette) {
+	m.renderGatewayModule(p)
 }
 
 // RegisterOverlays 向宿主统一浮层栈注册上游配置弹窗、OAuth 账号池检视弹窗与模型连通性测试弹窗。
@@ -225,9 +260,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		ID:    "gateway_upstream_modal",
 		Kind:  uistore.OverlayModal,
 		Order: 30,
-		IsOpen: func() bool {
-			return m.upstreamModal.Open
-		},
+		IsOpen: func() bool { return m.upstreamModal.Open },
 		OnEscape: func() bool {
 			if !m.upstreamModal.Open {
 				return false
@@ -235,6 +268,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			m.upstreamModal.Open = false
 			m.upstreamModalWasOpen = false
 			m.upstreamModalEditIdx = -2
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderUpstreamModal,
@@ -243,14 +277,13 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		ID:    "gateway_oauth_pool_modal",
 		Kind:  uistore.OverlayModal,
 		Order: 31,
-		IsOpen: func() bool {
-			return m.oauthPoolModal.Open
-		},
+		IsOpen: func() bool { return m.oauthPoolModal.Open },
 		OnEscape: func() bool {
 			if !m.oauthPoolModal.Open {
 				return false
 			}
 			m.oauthPoolModal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderOAuthPoolModal,
@@ -259,9 +292,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		ID:    "gateway_model_test_modal",
 		Kind:  uistore.OverlayModal,
 		Order: 32,
-		IsOpen: func() bool {
-			return m.modelTestModal.Open
-		},
+		IsOpen: func() bool { return m.modelTestModal.Open },
 		OnEscape: func() bool {
 			if !m.modelTestModal.Open {
 				return false
@@ -269,6 +300,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			m.modelTestModal.Open = false
 			m.modelTestModal.Seq++
 			m.modelTestModal.Busy = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderModelTestModal,
@@ -312,6 +344,7 @@ func (m *Module) Shutdown(ctx context.Context) error {
 	}
 
 	// 必须在网关 HTTP 生产者彻底停止后再关闭日志通道并等待全部缓冲与溢出写入落库，确保零流水丢失。
+	m.stopCoalescedLogUITimer()
 	m.stopAndDrainGatewayLogWorker()
 	// 在 storeMu 写锁下暂停后续异步读登记（保留 m.store 供关停后诊断/测试查验），再安全等待在途任务退出。
 	m.pauseStoreReads()
@@ -345,6 +378,7 @@ func (m *Module) BeforeStorageRestore(ctx context.Context) error {
 		m.publishGatewayState()
 	}
 
+	m.stopCoalescedLogUITimer()
 	m.stopAndDrainGatewayLogWorker()
 	m.setStore(nil, true)
 	m.gwStatusWG.Wait()
@@ -388,6 +422,7 @@ func (m *Module) AfterStorageRestore(hub *storage.Hub) {
 	}
 	m.gwHourlySeq.Add(1)
 	m.gwStatusSeq.Add(1)
+	m.syncGatewayOAuthPoolProvider()
 	m.updateUI(func() {
 		m.gatewayLogs = gwLogs
 		m.gatewayStats = gwStats
@@ -395,6 +430,7 @@ func (m *Module) AfterStorageRestore(hub *storage.Hub) {
 		m.gwByModel = byModel
 		m.gwHourly = nil
 		m.gwHourlyLoadedAt = time.Time{}
+		m.gwStatsRev.Add(1)
 	})
 
 	if wasRunning && m.gw != nil {
@@ -402,12 +438,38 @@ func (m *Module) AfterStorageRestore(hub *storage.Hub) {
 		if err := m.gw.Start(m.cfg().Gateway); err == nil {
 			m.updateUI(func() {
 				if m.gw != nil {
-					m.gwHealth = m.gw.HealthSnapshot()
+					m.setGatewayHealthUI(m.gw.HealthSnapshot())
+					m.gwStatsRev.Add(1)
 				}
 			})
 			m.publishGatewayState()
 		}
 	}
+}
+
+// NeedsUITick reports whether the gateway module needs a UI-thread OnTick at (now, tick).
+// Concurrency-safe for the shell background timer goroutine; returns false during static idle
+// to avoid unnecessary 1Hz GPU repaints.
+func (m *Module) NeedsUITick(_ time.Time, tick uint64) bool {
+	if m == nil || m.demoMode.Load() || m.gw == nil {
+		return false
+	}
+	if tick == 0 || tick%3 != 0 || !m.gw.Running() {
+		return false
+	}
+	if m.gwHasActiveCooldown.Load() {
+		return true
+	}
+	return m.gw.RequestCount() != m.gwLastSyncedReqCount.Load()
+}
+
+// GatewayStatsRevision returns a monotonic revision counter incremented whenever gateway
+// stats, recent logs, health, or running state change.
+func (m *Module) GatewayStatsRevision() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.gwStatsRev.Load()
 }
 
 // OnTick 响应宿主低频后台节拍：定期同步网关健康快照与持久化聚合统计。
@@ -457,6 +519,8 @@ func (m *Module) OnNavigate(payload any) {
 			m.OpenModelTestModal("")
 		}
 	}
+	m.tabRev.Bump()
+	m.listRev.Bump()
 }
 
 // Commands 向全局命令面板贡献网关开关、新增上游、OAuth 账号池与模型连通性测试指令。
@@ -479,7 +543,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "gateway proxy route failover upstream anthropic openai gemini grok",
 			Icon:     uikit.IconGateway,
 			Priority: 74,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleGateway, nil)
 				}
@@ -494,7 +558,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "gateway start stop toggle proxy server",
 			Icon:     toggleIcon,
 			Priority: 72,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.ToggleGateway()
 			},
 		},
@@ -507,7 +571,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "gateway add upstream channel api key model map",
 			Icon:     uikit.IconPlus,
 			Priority: 70,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleGateway, RoutePayload{Tab: 0, OpenAddUpstream: true})
 				} else {
@@ -524,7 +588,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "gateway oauth pool multi account rotate cooldown",
 			Icon:     uikit.IconShield,
 			Priority: 68,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleGateway, RoutePayload{Tab: 0, OpenOAuthPool: true})
 				} else {
@@ -541,7 +605,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "gateway upstream test model connectivity probe",
 			Icon:     uikit.IconBolt,
 			Priority: 66,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleGateway, RoutePayload{Tab: 0, OpenModelTest: true})
 				} else {
@@ -615,11 +679,17 @@ func (m *Module) updateUI(fn func()) {
 	if fn == nil {
 		return
 	}
+	wrapped := func() {
+		fn()
+		m.statusRev.Bump()
+		m.listRev.Bump()
+		m.modalRev.Bump()
+	}
 	if m.host != nil {
-		m.host.UpdateUI(fn)
+		m.host.UpdateUI(wrapped)
 		return
 	}
-	fn()
+	wrapped()
 }
 
 func (m *Module) toast(title, desc, kind string) {
@@ -670,12 +740,13 @@ func (m *Module) kvLabelWidth(cjkW, nonCJKW float32) float32 {
 	return uikit.KVLabelWidth(locale, cjkW, nonCJKW)
 }
 
-func (m *Module) modalWidth(c *ui.Context, cjkW, nonCJKDelta float32) float32 {
+func (m *Module) modalWidth(cjkW, nonCJKDelta float32) float32 {
+	c := ui.Current()
 	w := cjkW
 	if m.host != nil && !m.host.IsCJK() {
 		w += nonCJKDelta
 	}
-	winW, _ := c.Size()
+	winW := c.Size().Get().Width
 	if winW > 0 && winW-32 < w {
 		w = max(float32(300), winW-32)
 	}

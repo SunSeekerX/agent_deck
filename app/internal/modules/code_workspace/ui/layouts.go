@@ -8,90 +8,128 @@ import (
 	termkit "agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/i18n"
 	codews "agent_deck/internal/modules/code_workspace"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func (m *Module) renderWorkspaceBentoLayout(c *ui.Context, p uikit.Palette) {
-	if m.codeWS.Data.BentoRightSplitPercent < 20 || m.codeWS.Data.BentoRightSplitPercent > 80 {
+func (m *Module) renderWorkspaceBentoLayout(p uikit.Palette) {
+	if m.codeWS.Data.BentoRightSplitPercent <= 0 {
 		m.codeWS.Data.BentoRightSplitPercent = 50
+	} else if m.codeWS.Data.BentoRightSplitPercent < 15 {
+		m.codeWS.Data.BentoRightSplitPercent = 15
+	} else if m.codeWS.Data.BentoRightSplitPercent > 85 {
+		m.codeWS.Data.BentoRightSplitPercent = 85
 	}
-	wslList, winList, activeWSL, activeWin := m.workspaceBentoSlots()
 
-	sp := ui.SplitPercent(
-		c.Key("cws-bento-h"),
-		&m.codeWS.Data.SplitPercent,
+	ui.SplitPercent(
+		uikit.BindFloat32(&m.codeWS.Data.SplitPercent, func(float32) {
+			m.scheduleCodeWorkspaceSaveDebounced(codeWorkspaceDragSaveDebounce)
+		}),
 		func() {
-			m.renderCodeWorkspaceEditorPane(c, p)
+			m.renderCodeWorkspaceEditorPane(p)
 		},
 		func() {
-			vsp := ui.SplitVerticalPercent(
-				c.Key("cws-bento-v"),
-				&m.codeWS.Data.BentoRightSplitPercent,
+			ui.SplitVerticalPercent(
+				uikit.BindFloat32(&m.codeWS.Data.BentoRightSplitPercent, func(float32) {
+					m.scheduleCodeWorkspaceSaveDebounced(codeWorkspaceDragSaveDebounce)
+				}),
 				func() {
-					m.renderBentoTerminalSlot(c, p, true, wslList, activeWSL)
+					m.renderBentoTerminalSlot(p, true)
 				},
 				func() {
-					m.renderBentoTerminalSlot(c, p, false, winList, activeWin)
+					m.renderBentoTerminalSlot(p, false)
 				},
-			).SplitLimits(ui.SplitLimits{FirstMin: 150, SecondMin: 150}).SplitReset(50).Fill()
-			if vsp.Changed() {
-				m.saveCodeWorkspaceAsync()
-			}
+			).Limits(ui.SplitLimits{FirstMin: 150, SecondMin: 150}).Reset(50).
+				Key("cws-bento-v").Style(style.Width(style.Fill), style.Height(style.Fill))
 		},
-	).SplitLimits(ui.SplitLimits{FirstMin: 280, SecondMin: 320}).SplitReset(50).Grow(1).MinHeight(0).FillWidth()
-	if sp.Changed() {
-		m.saveCodeWorkspaceAsync()
-	}
+	).Limits(ui.SplitLimits{FirstMin: 280, SecondMin: 320}).Reset(50).
+		Key("cws-bento-h").Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill))
 }
 
-func (m *Module) renderBentoTerminalSlot(c *ui.Context, p uikit.Palette, isWSL bool, list []*embeddedTermSession, active *embeddedTermSession) {
-	af := m.activeCodeFolder()
-	wslProfs := m.workspaceAvailableWSLProfiles()
+func (m *Module) renderBentoTerminalSlot(p uikit.Palette, isWSL bool) {
 	slotKey := "win"
 	slotTitle := i18n.T("t_codews_bento_win_slot")
 	badgeBg, badgeFg := p.AccentSoft, p.Accent
-	wslTarget := ""
-	if len(wslProfs) > 0 {
-		wslTarget = "wsl:" + wslProfs[0].Distro
-	}
 	if isWSL {
 		slotKey = "wsl"
 		slotTitle = i18n.T("t_codews_bento_wsl_slot")
 		badgeBg, badgeFg = p.CyanSoft, p.Cyan
 	}
 
-	var quickCmds []codews.ProjectQuickCommand
-	if !isWSL && af != nil {
-		quickCmds = m.ensureQuickCmdsLoaded(af.Path)
-	}
+	ui.Column().Key("bento-slot-"+slotKey).Style(style.Width(style.Fill), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0), style.Background(p.Canvas)).Children(func() {
+		type bentoSlotBarKey struct {
+			activeID  string
+			wslTarget string
+			sessHash  uint64
+			qcHash    uint64
+			locale    string
+		}
+		ui.DynamicOn(func() bentoSlotBarKey {
+			m.termRev.Track()
+			_ = m.dockRev.Get()
+			_ = m.sidebarRev.Get()
+			wslList, winList, activeWSL, activeWin := m.workspaceBentoSlots()
+			list, active := winList, activeWin
+			if isWSL {
+				list, active = wslList, activeWSL
+			}
+			activeID := ""
+			if active != nil {
+				activeID = active.ID
+			}
+			var qcHash uint64
+			if !isWSL {
+				qcHash = hashQuickCmds(m.activeQuickCommands())
+			}
+			return bentoSlotBarKey{
+				activeID:  activeID,
+				wslTarget: firstWSLDistroTarget(m.workspaceAvailableWSLProfiles()),
+				sessHash:  m.hashSessionList(list, activeID),
+				qcHash:    qcHash,
+				locale:    i18n.Active(),
+			}
+		}, func(_ bentoSlotBarKey) {
+			wslList, winList, activeWSL, activeWin := m.workspaceBentoSlots()
+			list, active := winList, activeWin
+			if isWSL {
+				list, active = wslList, activeWSL
+			}
+			wslProfs := m.workspaceAvailableWSLProfiles()
+			wslTarget := firstWSLDistroTarget(wslProfs)
+			var quickCmds []codews.ProjectQuickCommand
+			if !isWSL {
+				quickCmds = m.activeQuickCommands()
+			}
 
-	ui.Column(c.Key("bento-slot-" + slotKey)).Fill().MinWidth(0).MinHeight(0).Background(p.Canvas).Children(func() {
-		ui.Row(c).Unselectable().Padding(5, 8).Gap(5).AlignItems(ui.Center).Wrap().
-			Background(p.Card).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Shrink(0).Children(func() {
-			uikit.RenderTinyTag(c, p, badgeBg, badgeFg, slotTitle)
+			ui.Row().Unselectable().Style(style.Padding(5, 8), style.Gap(5), style.Align(style.Center), style.Wrap(true), style.Background(p.Card), style.BorderColor(p.Divider), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+				uikit.RenderTinyTag(p, badgeBg, badgeFg, slotTitle)
 
-			if len(list) > 0 {
-				var closeID string
 				for _, s := range list {
 					sCopy := s
 					isCur := active != nil && sCopy.ID == active.ID
 					hasAlert := m.hasVisibleTerminalAlert(sCopy)
 					dotCol := m.workspaceTerminalStatusDot(p, sCopy)
-					tbtn := ui.ButtonBase(c.Key("bento-t-"+slotKey+"-"+sCopy.ID)).Height(23).Padding(0, 7).Radius(6).
-						AlignItems(ui.Center).Gap(4).Cursor(ui.CursorPointer).Label(sCopy.displayTitle()).Shrink(0)
+
+					bgCol := p.SurfaceSub.Alpha(0.6)
+					borderCol := p.Border.Alpha(0.6)
+					hoverAttr := style.Hover(style.Background(p.SurfaceSub), style.BorderColor(p.BorderStrong))
 					if isCur {
-						tbtn.Background(p.Accent).Border(1, p.Accent)
-					} else if tbtn.Hovered() {
-						tbtn.Background(p.SurfaceSub).Border(1, p.BorderStrong)
+						bgCol = p.Accent
+						borderCol = p.Accent
+						hoverAttr = style.Hover(style.Background(p.Accent), style.BorderColor(p.Accent))
 					} else if hasAlert {
-						tbtn.Background(p.Card).Border(1, p.Warning.Alpha(0.5))
-					} else {
-						tbtn.Background(p.SurfaceSub.Alpha(0.6)).Border(1, p.Border.Alpha(0.6))
+						bgCol = p.Card
+						borderCol = p.Warning.Alpha(0.5)
 					}
-					clsHit := false
+
+					tbtn := ui.ButtonBase().Key("bento-t-"+slotKey+"-"+sCopy.ID).Style(
+						style.Height(23), style.Padding(0, 7), style.Radius(6),
+						style.Align(style.Center), style.Gap(4), style.Cursor(style.CursorPointer), style.NoShrink(true),
+						style.Background(bgCol), style.BorderWidth(1), style.BorderColor(borderCol), hoverAttr,
+					).Label(sCopy.displayTitle())
 					tbtn.Children(func() {
 						if hasAlert && !isCur {
-							ui.Icon(c, uikit.IconBell).Size(9.5, 9.5).TextColor(p.Warning).Shrink(0)
+							ui.Icon(uikit.IconBell).Style(uikit.SizeAttr(9.5, 9.5), style.TextColor(p.Warning), style.NoShrink(true))
 						} else {
 							dc := dotCol
 							if isCur {
@@ -100,7 +138,7 @@ func (m *Module) renderBentoTerminalSlot(c *ui.Context, p uikit.Palette, isWSL b
 									dc = p.AccentText.Alpha(0.55)
 								}
 							}
-							ui.Box(c).Size(5.5, 5.5).Radius(99).Background(dc).Shrink(0)
+							ui.Box().Style(uikit.SizeAttr(5.5, 5.5), style.Radius(99), style.Background(dc), style.NoShrink(true))
 						}
 						txtCol := p.TextSecondary
 						fw := 500
@@ -111,28 +149,27 @@ func (m *Module) renderBentoTerminalSlot(c *ui.Context, p uikit.Palette, isWSL b
 							txtCol = p.Text
 							fw = 600
 						}
-						ui.Text(c, uikit.TruncateText(sCopy.displayTitle(), 18)).FontSize(p.FS(10.5)).FontWeight(p.FW(fw)).TextColor(txtCol).SingleLine()
-						cls := ui.ButtonBase(c.Key("bento-tc-"+slotKey+"-"+sCopy.ID)).Size(14, 14).Radius(4).Center().Cursor(ui.CursorPointer).Label(i18n.T("t_common_close"))
-						if cls.Hovered() {
-							if isCur {
-								cls.Background(p.AccentText.Alpha(0.22))
-							} else {
-								cls.Background(p.DangerSoft)
-							}
-						}
+						ui.Text(uikit.TruncateText(sCopy.displayTitle(), 18)).Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(fw))), style.TextColor(txtCol), style.SingleLine(true))
+
+						clsHoverBg := p.DangerSoft
 						clsCol := p.TextMuted
 						if isCur {
+							clsHoverBg = p.AccentText.Alpha(0.22)
 							clsCol = p.AccentText.Alpha(0.8)
 						}
+						cls := ui.ButtonBase().Key("bento-tc-"+slotKey+"-"+sCopy.ID).Style(
+							uikit.SizeAttr(14, 14), style.Radius(4), style.Align(style.Center),
+							style.Justify(style.Center), style.Cursor(style.CursorPointer),
+							style.Hover(style.Background(clsHoverBg)),
+						).Label(i18n.T("t_common_close"))
 						cls.Children(func() {
-							ui.Icon(c, uikit.IconClose).Size(8.5, 8.5).TextColor(clsCol)
+							ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(8.5, 8.5), style.TextColor(clsCol))
 						})
-						if cls.Clicked() {
-							clsHit = true
-							closeID = sCopy.ID
-						}
+						cls.OnClick(uikit.Action(func() {
+							m.closeTerminalSession(sCopy.ID)
+						}))
 					})
-					if tbtn.Clicked() && !clsHit {
+					tbtn.OnClick(uikit.Action(func() {
 						if isWSL {
 							m.codeWS.ActiveWSLTermID = sCopy.ID
 						} else {
@@ -140,309 +177,477 @@ func (m *Module) renderBentoTerminalSlot(c *ui.Context, p uikit.Palette, isWSL b
 						}
 						m.codeWS.ActiveTermID = sCopy.ID
 						m.selectTerminalSession(sCopy.ID)
-					}
+					}))
 				}
-				if closeID != "" {
-					m.closeTerminalSession(closeID)
-				}
-			}
 
-			ui.Spacer(c)
+				ui.Spacer()
 
-			if isWSL {
-				if len(wslProfs) > 0 {
-					addBtn := ui.ButtonBase(c.Key("bento-wsl-add")).Height(23).Padding(0, 7).Radius(6).
-						Background(p.SurfaceSub).Border(1, p.Border).AlignItems(ui.Center).Gap(4).Cursor(ui.CursorPointer).Label("+ WSL")
-					addBtn.Children(func() {
-						ui.Icon(c, uikit.IconPlus).Size(10.5, 10.5).TextColor(p.Cyan).Shrink(0)
-						ui.Text(c, "+ Agent").FontSize(p.FS(10.5)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine()
-					})
-					addBtn.Menu(func(menu *ui.Menu) {
-						for _, preset := range termkit.BuiltinAgentPresets() {
-							pCopy := preset
-							if menu.Item("+ " + pCopy.ShortLabel + " (WSL)").Chosen() {
-								m.LaunchWorkspaceTerminal(pCopy.ID, "", "", wslTarget, false)
-							}
-						}
-					})
-				}
-			} else {
-				if len(quickCmds) > 0 {
-					scBtn := ui.ButtonBase(c.Key("bento-win-scripts")).Height(23).Padding(0, 7).Radius(6).
-						Background(p.AccentSoft).Border(1, p.AccentBorder).AlignItems(ui.Center).Gap(4).Cursor(ui.CursorPointer).Label(i18n.T("t_codews_btn_scripts"))
-					scBtn.Children(func() {
-						ui.Icon(c, uikit.IconPlay).Size(9.5, 9.5).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, i18n.Tf("t_codews_btn_scripts_count", i18n.Args{"count": len(quickCmds)})).
-							FontSize(p.FS(10.5)).FontWeight(p.FW(600)).TextColor(p.Accent).SingleLine()
-					})
-					scBtn.Menu(func(menu *ui.Menu) {
-						for _, qc := range quickCmds {
-							qcCopy := qc
-							if menu.Item(qcCopy.Label + " (" + qcCopy.Source + ")").Chosen() {
-								m.LaunchWorkspaceTerminal("shell", qcCopy.Command, qcCopy.Label, "win", false)
-							}
-						}
-					})
-				}
-				if uikit.RenderPillButton(c, p, "bento-win-new", uikit.IconPlus, "+ Win", false) {
-					m.LaunchWorkspaceTerminal("shell", "", "", "win", false)
-				}
-			}
-		})
-
-		if active == nil {
-			ui.Column(c).Selectable().Grow(1).Center().Gap(8).Padding(16).Children(func() {
-				ui.Icon(c, uikit.IconTerminal).Size(22, 22).TextColor(badgeFg)
 				if isWSL {
-					ui.Text(c, i18n.T("t_codews_bento_wsl_empty_title")).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-					ui.Text(c, i18n.T("t_codews_bento_wsl_empty_desc")).FontSize(p.FS(11)).TextColor(p.TextMuted)
-					ui.Row(c).Gap(6).Wrap().Children(func() {
-						tgt := wslTarget
-						if uikit.RenderPrimaryAction(c, p, "bento-e-claude", uikit.IconSparkle, "+ Claude") {
-							m.LaunchWorkspaceTerminal("claude", "", "", tgt, false)
-						}
-						if uikit.RenderPillButton(c, p, "bento-e-codex", uikit.IconTerminal, "+ Codex", false) {
-							m.LaunchWorkspaceTerminal("codex", "", "", tgt, false)
-						}
-						if uikit.RenderPillButton(c, p, "bento-e-agy", uikit.IconTerminal, "+ agy", false) {
-							m.LaunchWorkspaceTerminal("agy", "", "", tgt, false)
-						}
-					})
+					if len(wslProfs) > 0 {
+						addBtn := ui.ButtonBase().Key("bento-wsl-add").Style(style.Height(23), style.Padding(0, 7), style.Radius(6), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border), style.Align(style.Center), style.Gap(4), style.Cursor(style.CursorPointer)).Label("+ WSL")
+						addBtn.Children(func() {
+							ui.Icon(uikit.IconPlus).Style(uikit.SizeAttr(10.5, 10.5), style.TextColor(p.Cyan), style.NoShrink(true))
+							ui.Text("+ Agent").Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.SingleLine(true))
+						})
+						addBtn.Menu(func(menu *ui.Menu) {
+							for _, preset := range termkit.BuiltinAgentPresets() {
+								pCopy := preset
+								ico := uikit.MenuIconForAgent(firstNonEmpty(pCopy.BrandIconID, pCopy.ID))
+								menu.Item("+ " + pCopy.ShortLabel + " (WSL)").Icon(ico).OnClick(uikit.Action(func() {
+									m.LaunchWorkspaceTerminal(pCopy.ID, "", "", wslTarget, false)
+								}))
+							}
+						})
+					}
 				} else {
-					ui.Text(c, i18n.T("t_codews_bento_win_empty_title")).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-					ui.Text(c, i18n.T("t_codews_bento_win_empty_desc")).FontSize(p.FS(11)).TextColor(p.TextMuted)
-					ui.Row(c).Gap(6).Wrap().Children(func() {
-						if uikit.RenderPrimaryAction(c, p, "bento-e-win", uikit.IconTerminal, i18n.T("t_codews_btn_start_win_dev")) {
-							m.LaunchWorkspaceTerminal("shell", "", "", "win", false)
-						}
-						for i, qc := range quickCmds {
-							if i >= 2 {
-								break
+					if len(quickCmds) > 0 {
+						scBtn := ui.ButtonBase().Key("bento-win-scripts").Style(style.Height(23), style.Padding(0, 7), style.Radius(6), style.Background(p.AccentSoft), style.BorderWidth(1), style.BorderColor(p.AccentBorder), style.Align(style.Center), style.Gap(4), style.Cursor(style.CursorPointer)).Label(i18n.T("t_codews_btn_scripts"))
+						scBtn.Children(func() {
+							ui.Icon(uikit.IconPlay).Style(uikit.SizeAttr(9.5, 9.5), style.TextColor(p.Accent), style.NoShrink(true))
+							ui.Text(i18n.Tf("t_codews_btn_scripts_count", i18n.Args{"count": len(quickCmds)})).
+								Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Accent), style.SingleLine(true))
+						})
+						scBtn.Menu(func(menu *ui.Menu) {
+							for _, qc := range quickCmds {
+								qcCopy := qc
+								menu.Item(qcCopy.Label + " (" + qcCopy.Source + ")").Icon(uikit.MenuIconForSVG(uikit.IconPlay)).IconColor(p.Accent).OnClick(uikit.Action(func() {
+									m.LaunchWorkspaceTerminal("shell", qcCopy.Command, qcCopy.Label, "win", false)
+								}))
 							}
-							qcCopy := qc
-							if uikit.RenderPillButton(c, p, fmt.Sprintf("bento-e-qc-%d", i), uikit.IconPlay, qcCopy.Label, false) {
-								m.LaunchWorkspaceTerminal("shell", qcCopy.Command, qcCopy.Label, "win", false)
-							}
-						}
+						})
+					}
+					renderWorkspaceOSQuickBtn(p, "bento-win-new", "windows11", "+ Win", false, func() {
+						m.LaunchWorkspaceTerminal("shell", "", "", "win", false)
 					})
 				}
 			})
-			return
-		}
+		})
 
-		ui.Column(c).Grow(1).MinWidth(0).MinHeight(0).Children(func() {
-			if active.Root != nil {
-				m.renderTerminalSplitNode(c, p, active, active.Root)
+		ui.DynamicOn(func() string {
+			m.termRev.Track()
+			_ = m.dockRev.Get()
+			_ = m.sidebarRev.Get()
+			_, _, activeWSL, activeWin := m.workspaceBentoSlots()
+			active := activeWin
+			if isWSL {
+				active = activeWSL
 			}
+			if active == nil {
+				return ""
+			}
+			return active.ID
+		}, func(activeID string) {
+			if activeID == "" {
+				type bentoEmptyKey struct {
+					wslTarget string
+					qcHash    uint64
+					locale    string
+				}
+				ui.DynamicOn(func() bentoEmptyKey {
+					m.termRev.Track()
+					_ = m.sidebarRev.Get()
+					var qcHash uint64
+					if !isWSL {
+						qcHash = hashQuickCmds(m.activeQuickCommands())
+					}
+					return bentoEmptyKey{
+						wslTarget: firstWSLDistroTarget(m.workspaceAvailableWSLProfiles()),
+						qcHash:    qcHash,
+						locale:    i18n.Active(),
+					}
+				}, func(ek bentoEmptyKey) {
+					wslTarget := ek.wslTarget
+					var quickCmds []codews.ProjectQuickCommand
+					if !isWSL {
+						quickCmds = m.activeQuickCommands()
+					}
+					ui.Column().Selectable().Style(style.Grow(1), style.Align(style.Center), style.Justify(style.Center), style.Gap(8), style.Padding(16)).Children(func() {
+						ui.Icon(uikit.IconTerminal).Style(uikit.SizeAttr(22, 22), style.TextColor(badgeFg))
+						if isWSL {
+							ui.Text(i18n.T("t_codews_bento_wsl_empty_title")).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+							ui.Text(i18n.T("t_codews_bento_wsl_empty_desc")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted))
+							ui.Row().Style(style.Gap(6), style.Wrap(true)).Children(func() {
+								tgt := wslTarget
+								renderWorkspaceAgentQuickBtn(p, "bento-e-claude", "claude", "+ Claude", true, func() {
+									m.LaunchWorkspaceTerminal("claude", "", "", tgt, false)
+								})
+								renderWorkspaceAgentQuickBtn(p, "bento-e-codex", "codex", "+ Codex", false, func() {
+									m.LaunchWorkspaceTerminal("codex", "", "", tgt, false)
+								})
+								renderWorkspaceAgentQuickBtn(p, "bento-e-agy", "agy", "+ agy", false, func() {
+									m.LaunchWorkspaceTerminal("agy", "", "", tgt, false)
+								})
+							})
+						} else {
+							ui.Text(i18n.T("t_codews_bento_win_empty_title")).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+							ui.Text(i18n.T("t_codews_bento_win_empty_desc")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted))
+							ui.Row().Style(style.Gap(6), style.Wrap(true)).Children(func() {
+								renderWorkspaceOSQuickBtn(p, "bento-e-win", "windows11", i18n.T("t_codews_btn_start_win_dev"), true, func() {
+									m.LaunchWorkspaceTerminal("shell", "", "", "win", false)
+								})
+								for i, qc := range quickCmds {
+									if i >= 2 {
+										break
+									}
+									qcCopy := qc
+									uikit.RenderPillButton(p, fmt.Sprintf("bento-e-qc-%d", i), uikit.IconPlay, qcCopy.Label, false, func() {
+										m.LaunchWorkspaceTerminal("shell", qcCopy.Command, qcCopy.Label, "win", false)
+									})
+								}
+							})
+						}
+					})
+				})
+				return
+			}
+			active := m.workspaceFindSessionByID(activeID)
+			if active == nil {
+				return
+			}
+			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+				m.renderTerminalSplitNode(p, active, active.Root)
+			})
 		})
 	})
 }
 
-func (m *Module) renderWorkspaceStripLayout(c *ui.Context, p uikit.Palette) {
+func (m *Module) stripVisibleSessions() []*embeddedTermSession {
 	sessions := m.workspaceFilteredTerminals()
 	if len(sessions) == 0 && !m.codeWS.Data.ShowAllTerminals {
-		sessions = m.term.Sessions
+		sessions = m.activeWorkspaceSessions()
 	}
-	wslProfs := m.workspaceAvailableWSLProfiles()
-	wslTarget := ""
-	if len(wslProfs) > 0 {
-		wslTarget = "wsl:" + wslProfs[0].Distro
-	}
+	return sessions
+}
 
-	ui.Column(c.Key("cws-strip-root")).Grow(1).MinWidth(0).MinHeight(0).Background(p.SurfaceSub).Children(func() {
-		ui.Row(c).Unselectable().Padding(6, 10).Gap(6).AlignItems(ui.Center).Wrap().
-			Background(p.Card).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Shrink(0).Children(func() {
-			ui.Text(c, i18n.T("t_codews_strip_rail_label")).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Shrink(0)
-
-			codeLbl := i18n.T("t_codews_strip_code_col")
-			if tab := m.activeCodeTab(); tab != nil {
-				codeLbl = codeLbl + " · " + tab.Name
+func (m *Module) renderWorkspaceStripLayout(p uikit.Palette) {
+	ui.Column().Key("cws-strip-root").Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0), style.Background(p.SurfaceSub)).Children(func() {
+		type stripRailKey struct {
+			focusKey      string
+			activeTabName string
+			showAll       bool
+			filtCnt       int
+			allCnt        int
+			sessHash      uint64
+			locale        string
+		}
+		ui.DynamicOn(func() stripRailKey {
+			m.dockRev.Track()
+			_ = m.termRev.Get()
+			_ = m.editorRev.Get()
+			_ = m.sidebarRev.Get()
+			sessions := m.stripVisibleSessions()
+			return stripRailKey{
+				focusKey:      m.codeWS.StripFocusKey,
+				activeTabName: m.activeTabDisplayName(),
+				showAll:       m.codeWS.Data.ShowAllTerminals,
+				filtCnt:       len(m.workspaceFilteredTerminals()),
+				allCnt:        len(m.activeWorkspaceSessions()),
+				sessHash:      m.hashSessionList(sessions, m.codeWS.StripFocusKey),
+				locale:        i18n.Active(),
 			}
-			if uikit.RenderToggleChip(c, p, "strip-nav-code", codeLbl, m.codeWS.StripFocusKey == "" || m.codeWS.StripFocusKey == "code") {
-				m.codeWS.StripFocusKey = "code"
-				m.codeWS.StripScrollIntoKey = "code"
-			}
+		}, func(_ stripRailKey) {
+			sessions := m.stripVisibleSessions()
 
-			for _, s := range sessions {
-				sCopy := s
-				focused := m.codeWS.StripFocusKey == sCopy.ID
-				hasAlert := m.hasVisibleTerminalAlert(sCopy)
-				dot := m.workspaceTerminalStatusDot(p, sCopy)
-				chip := ui.ButtonBase(c.Key("strip-nav-"+sCopy.ID)).Height(25).Padding(0, 8).Radius(99).
-					AlignItems(ui.Center).Gap(5).Cursor(ui.CursorPointer).Label(sCopy.displayTitle()).Shrink(0)
-				if focused {
-					chip.Background(p.Accent).Border(1, p.Accent)
-				} else if chip.Hovered() {
-					chip.Background(p.SurfaceSub).Border(1, p.BorderStrong)
-				} else if hasAlert {
-					chip.Background(p.Card).Border(1, p.Warning.Alpha(0.5))
-				} else {
-					chip.Background(p.Canvas).Border(1, p.Border)
-				}
-				chip.Children(func() {
-					if hasAlert && !focused {
-						ui.Icon(c, uikit.IconBell).Size(9.5, 9.5).TextColor(p.Warning).Shrink(0)
-					} else {
-						dc := dot
-						if focused {
-							dc = p.AccentText
-						}
-						ui.Box(c).Size(6, 6).Radius(99).Background(dc).Shrink(0)
-					}
-					fg := p.TextSecondary
-					fw := 500
-					if focused {
-						fg = p.AccentText
-						fw = 700
-					} else if hasAlert {
-						fg = p.Text
-						fw = 600
-					}
-					ui.Text(c, uikit.TruncateText(sCopy.displayTitle(), 20)).FontSize(p.FS(11)).FontWeight(p.FW(fw)).TextColor(fg).SingleLine()
-				})
-				if chip.Clicked() {
-					m.codeWS.StripFocusKey = sCopy.ID
-					m.codeWS.StripScrollIntoKey = sCopy.ID
-					m.codeWS.ActiveTermID = sCopy.ID
-					m.selectTerminalSession(sCopy.ID)
-				}
-			}
+			ui.Row().Unselectable().Style(style.Padding(6, 10), style.Gap(6), style.Align(style.Center), style.Wrap(true), style.Background(p.Card), style.BorderColor(p.Divider), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+				ui.Text(i18n.T("t_codews_strip_rail_label")).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.NoShrink(true))
 
-			ui.Spacer(c)
-
-			scopeLbl := i18n.Tf("t_codews_term_scope_proj", i18n.Args{"count": len(m.workspaceFilteredTerminals())})
-			if m.codeWS.Data.ShowAllTerminals {
-				scopeLbl = i18n.Tf("t_codews_term_scope_all", i18n.Args{"count": len(m.term.Sessions)})
-			}
-			if uikit.RenderToggleChip(c, p, "strip-scope", scopeLbl, m.codeWS.Data.ShowAllTerminals) {
-				m.codeWS.Data.ShowAllTerminals = !m.codeWS.Data.ShowAllTerminals
-				m.saveCodeWorkspaceAsync()
-			}
-
-			addColBtn := ui.ButtonBase(c.Key("strip-add-col")).Height(26).Padding(0, 9).Radius(6).
-				Background(p.Accent).AlignItems(ui.Center).Gap(5).Cursor(ui.CursorPointer).Label(i18n.T("t_codews_strip_add_col"))
-			addColBtn.Children(func() {
-				ui.Icon(c, uikit.IconPlus).Size(11, 11).TextColor(ui.Hex("#FFFFFF")).Shrink(0)
-				ui.Text(c, i18n.T("t_codews_strip_add_col")).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(ui.Hex("#FFFFFF")).SingleLine()
-			})
-			addColBtn.Menu(func(menu *ui.Menu) {
-				if menu.Item("+ Windows Shell").Chosen() {
-					m.LaunchWorkspaceTerminal("shell", "", "", "win", false)
+				codeLbl := i18n.T("t_codews_strip_code_col")
+				if tab := m.activeCodeTab(); tab != nil {
+					codeLbl = codeLbl + " · " + tab.Name
 				}
-				if wslTarget != "" {
-					for _, preset := range termkit.BuiltinAgentPresets() {
-						pCopy := preset
-						if menu.Item("+ WSL " + pCopy.ShortLabel).Chosen() {
-							m.LaunchWorkspaceTerminal(pCopy.ID, "", "", wslTarget, false)
-						}
-					}
-				}
-			})
-		})
-
-		ui.ScrollHorizontal(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
-			ui.Row(c).FillHeight().Padding(10).Gap(10).AlignItems(ui.Stretch).Children(func() {
-				codeFocused := m.codeWS.StripFocusKey == "" || m.codeWS.StripFocusKey == "code"
-				codeW := m.stripColumnWidthPx("code")
-				codeCard := ui.Column(c.Key("strip-col-code")).Width(codeW).Shrink(0).FillHeight().Radius(10).
-					Background(p.Canvas).Clip()
-				if codeFocused {
-					codeCard.Border(1.5, p.Accent)
-				} else {
-					codeCard.Border(1, p.Border)
-				}
-				if m.codeWS.StripScrollIntoKey == "code" {
-					codeCard.ScrollIntoView(ui.ScrollIntoViewOptions{Inline: ui.ScrollCenter, Animation: &ui.Smooth})
-					m.codeWS.StripScrollIntoKey = ""
-				}
-				codeCard.Children(func() {
-					m.renderStripColumnHeader(c, p, "code", i18n.T("t_codews_strip_code_col"), "", codeFocused, false, func() {
-						m.focusWorkspaceStage("code")
-					}, nil)
-					m.renderCodeWorkspaceEditorPane(c, p)
+				uikit.RenderToggleChip(p, "strip-nav-code", codeLbl, m.codeWS.StripFocusKey == "" || m.codeWS.StripFocusKey == "code", func() {
+					m.codeWS.StripFocusKey = "code"
+					m.codeWS.StripScrollIntoKey = "code"
+					m.dockRev.Bump()
 				})
 
-				var closeID string
 				for _, s := range sessions {
 					sCopy := s
 					focused := m.codeWS.StripFocusKey == sCopy.ID
-					w := m.stripColumnWidthPx(sCopy.ID)
-					envTag := "Win"
-					if isSessionWSL(sCopy) {
-						envTag = "WSL"
-					}
-					card := ui.Column(c.Key("strip-col-" + sCopy.ID)).Width(w).Shrink(0).FillHeight().Radius(10).
-						Background(p.Canvas).Clip()
 					hasAlert := m.hasVisibleTerminalAlert(sCopy)
+					dot := m.workspaceTerminalStatusDot(p, sCopy)
+
+					bgCol := p.Canvas
+					borderCol := p.Border
+					hoverAttr := style.Hover(style.Background(p.SurfaceSub), style.BorderColor(p.BorderStrong))
 					if focused {
-						card.Border(1.5, p.Accent)
+						bgCol = p.Accent
+						borderCol = p.Accent
+						hoverAttr = style.Hover(style.Background(p.Accent), style.BorderColor(p.Accent))
 					} else if hasAlert {
-						card.Border(1.4, p.Warning.Alpha(0.55))
-					} else {
-						card.Border(1, p.Border)
+						bgCol = p.Card
+						borderCol = p.Warning.Alpha(0.5)
 					}
-					if m.codeWS.StripScrollIntoKey == sCopy.ID {
-						card.ScrollIntoView(ui.ScrollIntoViewOptions{Inline: ui.ScrollCenter, Animation: &ui.Smooth})
-						m.codeWS.StripScrollIntoKey = ""
-					}
-					card.Children(func() {
-						m.renderStripColumnHeader(c, p, sCopy.ID, sCopy.displayTitle(), envTag, focused, hasAlert, func() {
-							m.focusWorkspaceStage("term:" + sCopy.ID)
-						}, func() {
-							closeID = sCopy.ID
-						})
-						ui.Column(c).Grow(1).MinWidth(0).MinHeight(0).Children(func() {
-							if sCopy.Root != nil {
-								m.renderTerminalSplitNode(c, p, sCopy, sCopy.Root)
+
+					chip := ui.ButtonBase().Key("strip-nav-"+sCopy.ID).Style(
+						style.Height(25), style.Padding(0, 8), style.Radius(99),
+						style.Align(style.Center), style.Gap(5), style.Cursor(style.CursorPointer), style.NoShrink(true),
+						style.Background(bgCol), style.BorderWidth(1), style.BorderColor(borderCol), hoverAttr,
+					).Label(sCopy.displayTitle())
+					chip.Children(func() {
+						if hasAlert && !focused {
+							ui.Icon(uikit.IconBell).Style(uikit.SizeAttr(9.5, 9.5), style.TextColor(p.Warning), style.NoShrink(true))
+						} else {
+							dc := dot
+							if focused {
+								dc = p.AccentText
 							}
-						})
+							ui.Box().Style(uikit.SizeAttr(6, 6), style.Radius(99), style.Background(dc), style.NoShrink(true))
+						}
+						fg := p.TextSecondary
+						fw := 500
+						if focused {
+							fg = p.AccentText
+							fw = 700
+						} else if hasAlert {
+							fg = p.Text
+							fw = 600
+						}
+						ui.Text(uikit.TruncateText(sCopy.displayTitle(), 20)).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(fw))), style.TextColor(fg), style.SingleLine(true))
 					})
-				}
-				if closeID != "" {
-					m.closeTerminalSession(closeID)
+					chip.OnClick(uikit.Action(func() {
+						m.codeWS.StripFocusKey = sCopy.ID
+						m.codeWS.StripScrollIntoKey = sCopy.ID
+						m.codeWS.ActiveTermID = sCopy.ID
+						m.selectTerminalSession(sCopy.ID)
+						m.dockRev.Bump()
+					}))
 				}
 
-				ui.Column(c.Key("strip-col-new")).Width(220).Shrink(0).FillHeight().Radius(10).
-					Background(p.Card).Border(1, p.Border).Padding(14).Center().Gap(8).Children(func() {
-					ui.Icon(c, uikit.IconPlus).Size(22, 22).TextColor(p.Accent)
-					ui.Text(c, i18n.T("t_codews_strip_add_col")).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-					ui.Text(c, i18n.T("t_codews_strip_add_col_desc")).FontSize(p.FS(11)).TextColor(p.TextMuted)
-					if uikit.RenderPrimaryAction(c, p, "strip-tail-win", uikit.IconTerminal, i18n.T("t_codews_btn_start_win_dev")) {
-						m.LaunchWorkspaceTerminal("shell", "", "", "win", false)
-					}
-					if wslTarget != "" {
-						if uikit.RenderPillButton(c, p, "strip-tail-claude", uikit.IconSparkle, "+ WSL Claude", true) {
-							m.LaunchWorkspaceTerminal("claude", "", "", wslTarget, false)
+				ui.Spacer()
+
+				scopeLbl := i18n.Tf("t_codews_term_scope_proj", i18n.Args{"count": len(m.workspaceFilteredTerminals())})
+				if m.codeWS.Data.ShowAllTerminals {
+					scopeLbl = i18n.Tf("t_codews_term_scope_all", i18n.Args{"count": len(m.activeWorkspaceSessions())})
+				}
+				uikit.RenderToggleChip(p, "strip-scope", scopeLbl, m.codeWS.Data.ShowAllTerminals, func() {
+					m.codeWS.Data.ShowAllTerminals = !m.codeWS.Data.ShowAllTerminals
+					m.saveCodeWorkspaceAsync()
+					m.dockRev.Bump()
+				})
+
+				addColBtn := ui.ButtonBase().Key("strip-add-col").Style(style.Height(26), style.Padding(0, 9), style.Radius(6), style.Background(p.Accent), style.Align(style.Center), style.Gap(5), style.Cursor(style.CursorPointer)).Label(i18n.T("t_codews_strip_add_col"))
+				addColBtn.Children(func() {
+					ui.Icon(uikit.IconPlus).Style(uikit.SizeAttr(11, 11), style.TextColor(style.Hex("#FFFFFF")), style.NoShrink(true))
+					ui.Text(i18n.T("t_codews_strip_add_col")).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(style.Hex("#FFFFFF")), style.SingleLine(true))
+				})
+				addColBtn.Menu(func(menu *ui.Menu) {
+					m.buildTerminalEnvAgentMenu(menu, func(target, agentID string) {
+						m.LaunchWorkspaceTerminal(agentID, "", "", target, false)
+					})
+				})
+			})
+		})
+
+		ui.ScrollView().Style(style.Direction(style.Horizontal), style.Overflow(style.ScrollX), style.Grow(1), style.Width(style.Fill), style.MinHeight(0)).Children(func() {
+			ui.Row().Style(style.Height(style.Fill), style.Padding(10), style.Gap(10), style.Align(style.Stretch)).Children(func() {
+				codeCard := ui.Column().Key("strip-col-code").Style(
+					style.Width(func() float32 {
+						m.dockRev.Track()
+						return m.stripColumnWidthPx("code")
+					}),
+					style.NoShrink(true), style.Height(style.Fill), style.Radius(10),
+					style.Background(p.Canvas), style.Overflow(style.Clip),
+					style.BorderWidth(func() float32 {
+						m.dockRev.Track()
+						if m.codeWS.StripFocusKey == "" || m.codeWS.StripFocusKey == "code" {
+							return 1.5
 						}
-						if uikit.RenderPillButton(c, p, "strip-tail-codex", uikit.IconTerminal, "+ WSL Codex", false) {
-							m.LaunchWorkspaceTerminal("codex", "", "", wslTarget, false)
+						return 1
+					}),
+					style.BorderColor(func() style.Color {
+						m.dockRev.Track()
+						if m.codeWS.StripFocusKey == "" || m.codeWS.StripFocusKey == "code" {
+							return p.Accent
+						}
+						return p.Border
+					}),
+				)
+				ui.Effect(func() {
+					m.dockRev.Track()
+					if m.codeWS.StripScrollIntoKey == "code" {
+						m.codeWS.StripScrollIntoKey = ""
+						codeCard.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Center, Animation: &ui.Smooth})
+					}
+				})
+				codeCard.Children(func() {
+					type stripCodeHdrKey struct {
+						focused       bool
+						widthPreset   string
+						activeTabName string
+						iconPack      uikit.FileIconPackID
+						locale        string
+					}
+					ui.DynamicOn(func() stripCodeHdrKey {
+						m.dockRev.Track()
+						_ = m.editorRev.Get()
+						return stripCodeHdrKey{
+							focused:       m.codeWS.StripFocusKey == "" || m.codeWS.StripFocusKey == "code",
+							widthPreset:   m.stripColumnWidthPreset("code"),
+							activeTabName: m.activeTabDisplayName(),
+							iconPack:      m.effectiveFileIconPack(),
+							locale:        i18n.Active(),
+						}
+					}, func(hk stripCodeHdrKey) {
+						m.renderStripColumnHeader(p, "code", i18n.T("t_codews_strip_code_col"), "", hk.focused, false, func() {
+							m.focusWorkspaceStage("code")
+						}, nil)
+					})
+					m.renderCodeWorkspaceEditorPane(p)
+				})
+
+				ui.For(func() []string {
+					m.termRev.Track()
+					_ = m.dockRev.Get()
+					_ = m.sidebarRev.Get()
+					sessions := m.stripVisibleSessions()
+					ids := make([]string, 0, len(sessions))
+					for _, s := range sessions {
+						if s != nil {
+							ids = append(ids, s.ID)
 						}
 					}
+					return ids
+				}, func(id string) string { return id }, func(sid string) {
+					sCopy := m.workspaceFindSessionByID(sid)
+					if sCopy == nil {
+						return
+					}
+					card := ui.Column().Key("strip-col-"+sCopy.ID).Style(
+						style.Width(func() float32 {
+							m.dockRev.Track()
+							return m.stripColumnWidthPx(sCopy.ID)
+						}),
+						style.NoShrink(true), style.Height(style.Fill), style.Radius(10),
+						style.Background(p.Canvas), style.Overflow(style.Clip),
+						style.BorderWidth(func() float32 {
+							m.dockRev.Track()
+							_ = m.termRev.Get()
+							if m.codeWS.StripFocusKey == sCopy.ID {
+								return 1.5
+							}
+							if m.hasVisibleTerminalAlert(sCopy) {
+								return 1.4
+							}
+							return 1
+						}),
+						style.BorderColor(func() style.Color {
+							m.dockRev.Track()
+							_ = m.termRev.Get()
+							if m.codeWS.StripFocusKey == sCopy.ID {
+								return p.Accent
+							}
+							if m.hasVisibleTerminalAlert(sCopy) {
+								return p.Warning.Alpha(0.55)
+							}
+							return p.Border
+						}),
+					)
+					ui.Effect(func() {
+						m.dockRev.Track()
+						if m.codeWS.StripScrollIntoKey == sCopy.ID {
+							m.codeWS.StripScrollIntoKey = ""
+							card.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Center, Animation: &ui.Smooth})
+						}
+					})
+					card.Children(func() {
+						type stripTermHdrKey struct {
+							focused     bool
+							hasAlert    bool
+							isWSL       bool
+							widthPreset string
+							title       string
+							badgesHash  uint64
+							locale      string
+						}
+						ui.DynamicOn(func() stripTermHdrKey {
+							m.dockRev.Track()
+							_ = m.termRev.Get()
+							return stripTermHdrKey{
+								focused:     m.codeWS.StripFocusKey == sCopy.ID,
+								hasAlert:    m.hasVisibleTerminalAlert(sCopy),
+								isWSL:       isSessionWSL(sCopy),
+								widthPreset: m.stripColumnWidthPreset(sCopy.ID),
+								title:       sCopy.displayTitle(),
+								badgesHash:  m.hashSessionBadges(sCopy),
+								locale:      i18n.Active(),
+							}
+						}, func(hk stripTermHdrKey) {
+							envTag := "Win"
+							if hk.isWSL {
+								envTag = "WSL"
+							}
+							m.renderStripColumnHeader(p, sCopy.ID, hk.title, envTag, hk.focused, hk.hasAlert, func() {
+								m.focusWorkspaceStage("term:" + sCopy.ID)
+							}, func() {
+								m.closeTerminalSession(sCopy.ID)
+							})
+						})
+						ui.Column().Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+							m.renderTerminalSplitNode(p, sCopy, sCopy.Root)
+						})
+					})
+				})
+
+				type stripTailKey struct {
+					wslTarget string
+					locale    string
+				}
+				ui.DynamicOn(func() stripTailKey {
+					m.termRev.Track()
+					return stripTailKey{
+						wslTarget: firstWSLDistroTarget(m.workspaceAvailableWSLProfiles()),
+						locale:    i18n.Active(),
+					}
+				}, func(tk stripTailKey) {
+					wslTarget := tk.wslTarget
+					ui.Column().Key("strip-col-new").Style(style.Width(220), style.NoShrink(true), style.Height(style.Fill), style.Radius(10), style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Border), style.Padding(14), style.Align(style.Center), style.Justify(style.Center), style.Gap(8)).Children(func() {
+						ui.Icon(uikit.IconPlus).Style(uikit.SizeAttr(22, 22), style.TextColor(p.Accent))
+						ui.Text(i18n.T("t_codews_strip_add_col")).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+						ui.Text(i18n.T("t_codews_strip_add_col_desc")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted))
+						renderWorkspaceOSQuickBtn(p, "strip-tail-win", "windows11", i18n.T("t_codews_btn_start_win_dev"), true, func() {
+							m.LaunchWorkspaceTerminal("shell", "", "", "win", false)
+						})
+						if wslTarget != "" {
+							renderWorkspaceAgentQuickBtn(p, "strip-tail-claude", "claude", "+ WSL Claude", true, func() {
+								m.LaunchWorkspaceTerminal("claude", "", "", wslTarget, false)
+							})
+							renderWorkspaceAgentQuickBtn(p, "strip-tail-codex", "codex", "+ WSL Codex", false, func() {
+								m.LaunchWorkspaceTerminal("codex", "", "", wslTarget, false)
+							})
+						}
+					})
 				})
 			})
 		})
 	})
 }
 
-func (m *Module) renderStripColumnHeader(c *ui.Context, p uikit.Palette, key, title, envTag string, focused, attention bool, onStage func(), onClose func()) {
+func (m *Module) renderStripColumnHeader(p uikit.Palette, key, title, envTag string, focused, attention bool, onStage func(), onClose func()) {
 	bg := p.Card
 	curPreset := m.stripColumnWidthPreset(key)
-	ui.Row(c).Unselectable().Height(32).Shrink(0).Padding(0, 8).Gap(5).AlignItems(ui.Center).
-		Background(bg).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
+
+	ui.Row().Unselectable().Style(style.Height(32), style.NoShrink(true), style.Padding(0, 8), style.Gap(5), style.Align(style.Center), style.Background(bg), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
 		if envTag == "WSL" {
-			uikit.RenderTinyTag(c, p, p.CyanSoft, p.Cyan, "WSL")
+			uikit.RenderTinyTag(p, p.CyanSoft, p.Cyan, "WSL")
 		} else if envTag == "Win" {
-			uikit.RenderTinyTag(c, p, p.AccentSoft, p.Accent, "Win")
+			uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, "Win")
 		} else {
 			if tab := m.activeCodeTab(); tab != nil {
-				m.renderFileIcon(c, p, tab.Name, 14)
+				m.renderFileIcon(p, tab.Name, 14)
 			} else {
-				ui.Icon(c, uikit.IconCode).Size(13, 13).TextColor(p.Accent).Shrink(0)
+				ui.Icon(uikit.IconCode).Style(uikit.SizeAttr(13, 13), style.TextColor(p.Accent), style.NoShrink(true))
 			}
 		}
-		ui.Text(c, title).FontSize(p.FS(11.5)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
+
+		ui.Text(title).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+		if key != "code" {
+			if stSess := m.workspaceFindSessionByID(key); stSess != nil {
+				m.renderSessionStatusBadges(p, stSess)
+			}
+		}
 		if attention && !focused {
-			m.renderGentleAlertTag(c, p)
+			m.renderGentleAlertTag(p)
 		}
 
 		for _, wp := range []struct{ id, lblKey string }{
@@ -450,44 +655,35 @@ func (m *Module) renderStripColumnHeader(c *ui.Context, p uikit.Palette, key, ti
 			{"normal", "t_codews_strip_w_normal"},
 			{"wide", "t_codews_strip_w_wide"},
 		} {
-			if uikit.RenderToggleChip(c, p, "sw-"+key+"-"+wp.id, i18n.T(wp.lblKey), curPreset == wp.id) {
+			wpID := wp.id
+			uikit.RenderToggleChip(p, "sw-"+key+"-"+wpID, i18n.T(wp.lblKey), curPreset == wpID, func() {
 				m.codeWS.StripFocusKey = key
-				m.setStripColumnWidthPreset(key, wp.id)
-			}
+				m.setStripColumnWidthPreset(key, wpID)
+				m.dockRev.Bump()
+			})
 		}
 
 		if onStage != nil {
-			if uikit.RenderPillButton(c, p, "sfocus-"+key, uikit.IconMaximize, i18n.T("t_codews_layout_stage"), false) {
+			uikit.RenderPillButton(p, "sfocus-"+key, uikit.IconMaximize, i18n.T("t_codews_layout_stage"), false, func() {
 				onStage()
-			}
-		}
-		if onClose != nil {
-			cls := ui.ButtonBase(c.Key("scls-"+key)).Size(20, 20).Radius(4).Center().Cursor(ui.CursorPointer).Label(i18n.T("t_common_close"))
-			if cls.Hovered() {
-				cls.Background(p.DangerSoft)
-			}
-			cls.Children(func() {
-				ui.Icon(c, uikit.IconClose).Size(10, 10).TextColor(p.TextMuted)
 			})
-			if cls.Clicked() {
-				onClose()
-			}
+		}
+
+		if onClose != nil {
+			cls := ui.ButtonBase().Key("scls-"+key).Style(
+				uikit.SizeAttr(20, 20), style.Radius(4), style.Align(style.Center),
+				style.Justify(style.Center), style.Cursor(style.CursorPointer),
+				style.Hover(style.Background(p.DangerSoft)),
+			).Label(i18n.T("t_common_close"))
+			cls.Children(func() {
+				ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(10, 10), style.TextColor(p.TextMuted))
+			})
+			cls.OnClick(uikit.Action(onClose))
 		}
 	})
 }
 
-func (m *Module) renderWorkspaceStageLayout(c *ui.Context, p uikit.Palette) {
-	sessions := m.workspaceFilteredTerminals()
-	if len(sessions) == 0 && !m.codeWS.Data.ShowAllTerminals {
-		sessions = m.term.Sessions
-	}
-	wslProfs := m.workspaceAvailableWSLProfiles()
-	wslTarget := ""
-	if len(wslProfs) > 0 {
-		wslTarget = "wsl:" + wslProfs[0].Distro
-	}
-
-	var mainStageSess *embeddedTermSession
+func (m *Module) resolveStageTargets() (mainStageSess *embeddedTermSession, peekSess *embeddedTermSession) {
 	if strings.HasPrefix(m.codeWS.StageTarget, "term:") {
 		tid := strings.TrimPrefix(m.codeWS.StageTarget, "term:")
 		mainStageSess = m.workspaceFindSessionByID(tid)
@@ -495,8 +691,6 @@ func (m *Module) renderWorkspaceStageLayout(c *ui.Context, p uikit.Palette) {
 			m.codeWS.StageTarget = "code"
 		}
 	}
-
-	var peekSess *embeddedTermSession
 	if m.codeWS.StagePeekTermID != "" {
 		cand := m.workspaceFindSessionByID(m.codeWS.StagePeekTermID)
 		if cand != nil && (mainStageSess == nil || cand.ID != mainStageSess.ID) {
@@ -505,362 +699,582 @@ func (m *Module) renderWorkspaceStageLayout(c *ui.Context, p uikit.Palette) {
 			m.codeWS.StagePeekTermID = ""
 		}
 	}
+	return mainStageSess, peekSess
+}
 
-	ui.Box(c.Key("cws-stage-box")).Grow(1).MinWidth(0).MinHeight(0).Children(func() {
-		ui.Row(c).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
-			ui.Column(c).Grow(1).MinWidth(0).MinHeight(0).Background(p.Canvas).Children(func() {
-				if mainStageSess == nil {
-					m.renderCodeWorkspaceEditorPane(c, p)
-				} else {
-					envTag := "Win"
-					envBg, envFg := p.AccentSoft, p.Accent
-					if isSessionWSL(mainStageSess) {
-						envTag = "WSL"
-						envBg, envFg = p.CyanSoft, p.Cyan
+func (m *Module) renderWorkspaceStageLayout(p uikit.Palette) {
+	ui.Box().Key("cws-stage-box").Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0), style.Align(style.Stretch)).Children(func() {
+			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0), style.Background(p.Canvas)).Children(func() {
+				ui.DynamicOn(func() string {
+					m.dockRev.Track()
+					_ = m.termRev.Get()
+					mainStageSess, _ := m.resolveStageTargets()
+					if mainStageSess == nil {
+						return "code"
 					}
-					ui.Row(c).Unselectable().Height(36).Shrink(0).Padding(0, 12).Gap(8).AlignItems(ui.Center).
-						Background(p.Card).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
-						uikit.RenderTinyTag(c, p, envBg, envFg, envTag)
-						ui.Box(c).Size(6.5, 6.5).Radius(99).Background(m.workspaceTerminalStatusDot(p, mainStageSess)).Shrink(0)
-						ui.Text(c, mainStageSess.displayTitle()).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-						if uikit.RenderPillButton(c, p, "stage-back-code", uikit.IconCode, i18n.T("t_codews_btn_back_to_code"), true) {
-							m.focusWorkspaceStage("code")
+					return "term:" + mainStageSess.ID
+				}, func(stageKey string) {
+					if stageKey == "code" {
+						m.renderCodeWorkspaceEditorPane(p)
+						return
+					}
+					sid := strings.TrimPrefix(stageKey, "term:")
+					mainStageSess := m.workspaceFindSessionByID(sid)
+					if mainStageSess == nil {
+						m.renderCodeWorkspaceEditorPane(p)
+						return
+					}
+					type stageTermHdrKey struct {
+						isWSL      bool
+						running    bool
+						hasAlert   bool
+						title      string
+						badgesHash uint64
+						locale     string
+					}
+					ui.DynamicOn(func() stageTermHdrKey {
+						m.termRev.Track()
+						_ = m.dockRev.Get()
+						return stageTermHdrKey{
+							isWSL:      isSessionWSL(mainStageSess),
+							running:    mainStageSess.hasRunningPane(),
+							hasAlert:   m.hasVisibleTerminalAlert(mainStageSess),
+							title:      mainStageSess.displayTitle(),
+							badgesHash: m.hashSessionBadges(mainStageSess),
+							locale:     i18n.Active(),
 						}
-						if uikit.RenderDangerAction(c, p, "stage-close-term", uikit.IconClose, i18n.T("t_common_close")) {
-							id := mainStageSess.ID
-							m.codeWS.StageTarget = "code"
-							m.closeTerminalSession(id)
+					}, func(hk stageTermHdrKey) {
+						envTag := "Win"
+						envBg, envFg := p.AccentSoft, p.Accent
+						if hk.isWSL {
+							envTag = "WSL"
+							envBg, envFg = p.CyanSoft, p.Cyan
 						}
+						ui.Row().Unselectable().Style(style.Height(36), style.NoShrink(true), style.Padding(0, 12), style.Gap(8), style.Align(style.Center), style.Background(p.Card), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+							uikit.RenderTinyTag(p, envBg, envFg, envTag)
+							ui.Box().Style(uikit.SizeAttr(6.5, 6.5), style.Radius(99), style.Background(m.workspaceTerminalStatusDot(p, mainStageSess)), style.NoShrink(true))
+							ui.Text(hk.title).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+							m.renderSessionStatusBadges(p, mainStageSess)
+							uikit.RenderPillButton(p, "stage-back-code", uikit.IconCode, i18n.T("t_codews_btn_back_to_code"), true, func() {
+								m.focusWorkspaceStage("code")
+							})
+							uikit.RenderDangerAction(p, "stage-close-term", uikit.IconClose, i18n.T("t_common_close"), func() {
+								id := mainStageSess.ID
+								m.codeWS.StageTarget = "code"
+								m.closeTerminalSession(id)
+							})
+						})
 					})
-					ui.Column(c).Grow(1).MinWidth(0).MinHeight(0).Children(func() {
-						if mainStageSess.Root != nil {
-							m.renderTerminalSplitNode(c, p, mainStageSess, mainStageSess.Root)
-						}
+					ui.Column().Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+						m.renderTerminalSplitNode(p, mainStageSess, mainStageSess.Root)
 					})
-				}
+				})
 			})
 
-			if !m.codeWS.Data.StageDockCollapsed {
-				ui.Box(c).Width(1).FillHeight().Background(p.Divider)
-				ui.Column(c.Key("cws-stage-dock")).Width(268).Shrink(0).FillHeight().Background(p.Rail).Children(func() {
-					ui.Row(c).Unselectable().Height(34).Shrink(0).Padding(0, 10).Gap(6).AlignItems(ui.Center).
-						Background(p.Card).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
-						ui.Icon(c, uikit.IconBroadcast).Size(13, 13).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, i18n.T("t_codews_stage_dock_title")).FontSize(p.FS(11.5)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-						ui.Textf(c, "%d", len(sessions)).FontSize(p.FS(10.5)).FontFeatures("tnum").TextColor(p.TextMuted)
+			ui.Show(func() bool {
+				m.dockRev.Track()
+				return !m.codeWS.Data.StageDockCollapsed
+			}, func() {
+				ui.Box().Style(style.Width(1), style.Height(style.Fill), style.Background(p.Divider))
+
+				ui.Column().Key("cws-stage-dock").Style(style.Width(268), style.NoShrink(true), style.Height(style.Fill), style.Background(p.Rail)).Children(func() {
+					ui.Row().Unselectable().Style(style.Height(34), style.NoShrink(true), style.Padding(0, 10), style.Gap(6), style.Align(style.Center), style.Background(p.Card), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+						ui.Icon(uikit.IconBroadcast).Style(uikit.SizeAttr(13, 13), style.TextColor(p.Accent), style.NoShrink(true))
+						ui.Text(i18n.T("t_codews_stage_dock_title")).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+						ui.Text(func() string {
+							m.termRev.Track()
+							_ = m.dockRev.Get()
+							_ = m.sidebarRev.Get()
+							return fmt.Sprintf("%d", len(m.stripVisibleSessions()))
+						}).Style(style.FontSize(p.FS(10.5)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted))
 					})
 
-					ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-						ui.Column(c).Padding(8).Gap(8).Children(func() {
-							onCode := mainStageSess == nil
-							codeCard := ui.Column(c.Key("dock-code-card")).FillWidth().Padding(9, 10).Gap(5).Radius(8).Background(p.Card)
-							if onCode {
-								codeCard.Border(1.5, p.Accent)
-							} else {
-								codeCard.Border(1, p.Border)
+					ui.ScrollView().Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+						type stageDockListKey struct {
+							mainID        string
+							peekID        string
+							activeTabName string
+							tabCount      int
+							listHash      uint64
+							iconPack      uikit.FileIconPackID
+							locale        string
+						}
+						ui.DynamicOn(func() stageDockListKey {
+							m.dockRev.Track()
+							_ = m.termRev.Get()
+							_ = m.editorRev.Get()
+							_ = m.sidebarRev.Get()
+							sessions := m.stripVisibleSessions()
+							mainStageSess, peekSess := m.resolveStageTargets()
+							mainID, peekID := "", ""
+							if mainStageSess != nil {
+								mainID = mainStageSess.ID
 							}
-							codeCard.Children(func() {
-								ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-									if tab := m.activeCodeTab(); tab != nil {
-										m.renderFileIcon(c, p, tab.Name, 15)
-										ui.Text(c, tab.Name).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-									} else {
-										ui.Icon(c, uikit.IconCode).Size(14, 14).TextColor(p.Accent).Shrink(0)
-										ui.Text(c, i18n.T("t_codews_stage_code_card")).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-									}
-									if onCode {
-										uikit.RenderTinyTag(c, p, p.AccentSoft, p.Accent, i18n.T("t_codews_stage_on_stage"))
+							if peekSess != nil {
+								peekID = peekSess.ID
+							}
+							h := m.hashSessionList(sessions, mainID)
+							h = fnvMixStr(h, peekID)
+							for _, s := range sessions {
+								if s != nil {
+									h = fnvMixStr(h, strings.Join(terminalTailPreviewLines(s, 3), "\n"))
+								}
+							}
+							return stageDockListKey{
+								mainID:        mainID,
+								peekID:        peekID,
+								activeTabName: m.activeTabDisplayName(),
+								tabCount:      len(m.codeWS.Tabs),
+								listHash:      h,
+								iconPack:      m.effectiveFileIconPack(),
+								locale:        i18n.Active(),
+							}
+						}, func(_ stageDockListKey) {
+							sessions := m.stripVisibleSessions()
+							mainStageSess, peekSess := m.resolveStageTargets()
+							ui.Column().Style(style.Padding(8), style.Gap(8)).Children(func() {
+								onCode := mainStageSess == nil
+								codeBorderW := float32(1)
+								codeBorderCol := p.Border
+								if onCode {
+									codeBorderW = 1.5
+									codeBorderCol = p.Accent
+								}
+								ui.Column().Key("dock-code-card").Style(
+									style.Width(style.Fill), style.Padding(9, 10), style.Gap(5),
+									style.Radius(8), style.Background(p.Card),
+									style.BorderWidth(codeBorderW), style.BorderColor(codeBorderCol),
+								).Children(func() {
+									ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+										if tab := m.activeCodeTab(); tab != nil {
+											m.renderFileIcon(p, tab.Name, 15)
+											ui.Text(tab.Name).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+										} else {
+											ui.Icon(uikit.IconCode).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Accent), style.NoShrink(true))
+											ui.Text(i18n.T("t_codews_stage_code_card")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+										}
+										if onCode {
+											uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.T("t_codews_stage_on_stage"))
+										}
+									})
+									ui.Text(i18n.Tf("t_codews_stage_tabs_count", i18n.Args{"count": len(m.codeWS.Tabs)})).
+										Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted))
+									if !onCode {
+										uikit.RenderPillButton(p, "dock-swap-code", uikit.IconSwitch, i18n.T("t_codews_btn_swap_stage"), true, func() {
+											m.focusWorkspaceStage("code")
+										})
 									}
 								})
-								ui.Text(c, i18n.Tf("t_codews_stage_tabs_count", i18n.Args{"count": len(m.codeWS.Tabs)})).
-									FontSize(p.FS(10.5)).TextColor(p.TextMuted)
-								if !onCode {
-									if uikit.RenderPillButton(c, p, "dock-swap-code", uikit.IconSwitch, i18n.T("t_codews_btn_swap_stage"), true) {
-										m.focusWorkspaceStage("code")
+
+								for _, s := range sessions {
+									sCopy := s
+									isMain := mainStageSess != nil && mainStageSess.ID == sCopy.ID
+									isPeek := peekSess != nil && peekSess.ID == sCopy.ID
+									dot := m.workspaceTerminalStatusDot(p, sCopy)
+									envTag := "Win"
+									envBg, envFg := p.AccentSoft, p.Accent
+									if isSessionWSL(sCopy) {
+										envTag = "WSL"
+										envBg, envFg = p.CyanSoft, p.Cyan
 									}
+									hasAlert := m.hasVisibleTerminalAlert(sCopy)
+									borderW := float32(1)
+									borderCol := p.Border
+									if isMain {
+										borderW = 1.5
+										borderCol = p.Accent
+									} else if isPeek {
+										borderW = 1.5
+										borderCol = p.Cyan
+									} else if hasAlert {
+										borderW = 1.4
+										borderCol = p.Warning.Alpha(0.55)
+									}
+									ui.Column().Key("dock-term-"+sCopy.ID).Style(
+										style.Width(style.Fill), style.Padding(9, 10), style.Gap(6),
+										style.Radius(8), style.Background(p.Card),
+										style.BorderWidth(borderW), style.BorderColor(borderCol),
+									).Children(func() {
+										ui.Row().Style(style.Align(style.Center), style.Gap(5)).Children(func() {
+											ui.Box().Style(uikit.SizeAttr(6, 6), style.Radius(99), style.Background(dot), style.NoShrink(true))
+											uikit.RenderTinyTag(p, envBg, envFg, envTag)
+											ui.Text(uikit.TruncateText(sCopy.displayTitle(), 18)).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+										})
+
+										lines := terminalTailPreviewLines(sCopy, 3)
+										ui.Column().Style(style.Width(style.Fill), style.Padding(6, 7), style.Gap(2), style.Radius(6), style.Background(p.Canvas), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+											if len(lines) == 0 {
+												ui.Text(i18n.T("t_codews_stage_no_output")).Style(style.FontSize(p.FS(10)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.SingleLine(true))
+											} else {
+												for idx, ln := range lines {
+													col := p.TextSecondary
+													if idx == len(lines)-1 {
+														col = p.Text
+													}
+													ui.Text(ln).Style(style.FontSize(p.FS(10)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(col), style.SingleLine(true)).Direction(ui.LeftToRight)
+												}
+											}
+										})
+
+										ui.Row().Style(style.Gap(5), style.Wrap(true), style.Align(style.Center)).Children(func() {
+											if isMain {
+												uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.T("t_codews_stage_on_stage"))
+												uikit.RenderPillButton(p, "dock-ret-"+sCopy.ID, uikit.IconCode, i18n.T("t_codews_btn_back_to_code"), false, func() {
+													m.focusWorkspaceStage("code")
+												})
+											} else {
+												uikit.RenderPillButton(p, "dock-sw-"+sCopy.ID, uikit.IconSwitch, i18n.T("t_codews_btn_swap_stage"), false, func() {
+													m.focusWorkspaceStage("term:" + sCopy.ID)
+												})
+												peekLbl := i18n.T("t_codews_btn_quick_peek")
+												if isPeek {
+													peekLbl = i18n.T("t_codews_btn_hide_peek")
+												}
+												uikit.RenderPillButton(p, "dock-pk-"+sCopy.ID, uikit.IconEye, peekLbl, isPeek, func() {
+													m.toggleStageQuickPeek(sCopy.ID)
+												})
+											}
+										})
+									})
 								}
 							})
+						})
+					})
 
-							for _, s := range sessions {
-								sCopy := s
-								isMain := mainStageSess != nil && mainStageSess.ID == sCopy.ID
-								isPeek := peekSess != nil && peekSess.ID == sCopy.ID
-								dot := m.workspaceTerminalStatusDot(p, sCopy)
-								envTag := "Win"
-								envBg, envFg := p.AccentSoft, p.Accent
-								if isSessionWSL(sCopy) {
-									envTag = "WSL"
-									envBg, envFg = p.CyanSoft, p.Cyan
-								}
+					ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
 
-								tCard := ui.Column(c.Key("dock-term-"+sCopy.ID)).FillWidth().Padding(9, 10).Gap(6).Radius(8).Background(p.Card)
-								hasAlert := m.hasVisibleTerminalAlert(sCopy)
-								if isMain {
-									tCard.Border(1.5, p.Accent)
-								} else if isPeek {
-									tCard.Border(1.5, p.Cyan)
-								} else if hasAlert {
-									tCard.Border(1.4, p.Warning.Alpha(0.55))
-								} else {
-									tCard.Border(1, p.Border)
-								}
-								tCard.Children(func() {
-									ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
-										ui.Box(c).Size(6, 6).Radius(99).Background(dot).Shrink(0)
-										uikit.RenderTinyTag(c, p, envBg, envFg, envTag)
-										ui.Text(c, uikit.TruncateText(sCopy.displayTitle(), 18)).FontSize(p.FS(11.5)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-									})
-
-									lines := terminalTailPreviewLines(sCopy, 3)
-									ui.Column(c).FillWidth().Padding(6, 7).Gap(2).Radius(6).Background(p.Canvas).Border(1, p.Border).Children(func() {
-										if len(lines) == 0 {
-											ui.Text(c, i18n.T("t_codews_stage_no_output")).FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextMuted).SingleLine()
-										} else {
-											for idx, ln := range lines {
-												col := p.TextSecondary
-												if idx == len(lines)-1 {
-													col = p.Text
-												}
-												ui.Text(c, ln).FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(col).Direction(ui.LeftToRight).SingleLine()
-											}
-										}
-									})
-
-									ui.Row(c).Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
-										if isMain {
-											uikit.RenderTinyTag(c, p, p.AccentSoft, p.Accent, i18n.T("t_codews_stage_on_stage"))
-											if uikit.RenderPillButton(c, p, "dock-ret-"+sCopy.ID, uikit.IconCode, i18n.T("t_codews_btn_back_to_code"), false) {
-												m.focusWorkspaceStage("code")
-											}
-										} else {
-											if uikit.RenderPillButton(c, p, "dock-sw-"+sCopy.ID, uikit.IconSwitch, i18n.T("t_codews_btn_swap_stage"), false) {
-												m.focusWorkspaceStage("term:" + sCopy.ID)
-											}
-											peekLbl := i18n.T("t_codews_btn_quick_peek")
-											if isPeek {
-												peekLbl = i18n.T("t_codews_btn_hide_peek")
-											}
-											if uikit.RenderPillButton(c, p, "dock-pk-"+sCopy.ID, uikit.IconEye, peekLbl, isPeek) {
-												m.toggleStageQuickPeek(sCopy.ID)
-											}
-										}
-									})
+					type stageDockFooterKey struct {
+						wslTarget string
+						locale    string
+					}
+					ui.DynamicOn(func() stageDockFooterKey {
+						m.termRev.Track()
+						return stageDockFooterKey{
+							wslTarget: firstWSLDistroTarget(m.workspaceAvailableWSLProfiles()),
+							locale:    i18n.Active(),
+						}
+					}, func(fk stageDockFooterKey) {
+						wslTarget := fk.wslTarget
+						ui.Row().Style(style.Padding(7, 8), style.Gap(5), style.Wrap(true), style.Background(p.Card), style.NoShrink(true)).Children(func() {
+							renderWorkspaceOSQuickBtn(p, "dock-new-win", "windows11", "+ Win", false, func() {
+								m.LaunchWorkspaceTerminal("shell", "", "", "win", false)
+							})
+							if wslTarget != "" {
+								renderWorkspaceAgentQuickBtn(p, "dock-new-claude", "claude", "+ Claude", true, func() {
+									m.LaunchWorkspaceTerminal("claude", "", "", wslTarget, false)
+								})
+								renderWorkspaceAgentQuickBtn(p, "dock-new-codex", "codex", "+ Codex", false, func() {
+									m.LaunchWorkspaceTerminal("codex", "", "", wslTarget, false)
 								})
 							}
 						})
 					})
-
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(7, 8).Gap(5).Wrap().Background(p.Card).Shrink(0).Children(func() {
-						if uikit.RenderPillButton(c, p, "dock-new-win", uikit.IconTerminal, "+ Win", false) {
-							m.LaunchWorkspaceTerminal("shell", "", "", "win", false)
-						}
-						if wslTarget != "" {
-							if uikit.RenderPillButton(c, p, "dock-new-claude", uikit.IconSparkle, "+ Claude", true) {
-								m.LaunchWorkspaceTerminal("claude", "", "", wslTarget, false)
-							}
-							if uikit.RenderPillButton(c, p, "dock-new-codex", uikit.IconTerminal, "+ Codex", false) {
-								m.LaunchWorkspaceTerminal("codex", "", "", wslTarget, false)
-							}
-						}
-					})
-				})
-			}
-		})
-
-		if peekSess != nil {
-			rightOffset := float32(12)
-			if !m.codeWS.Data.StageDockCollapsed {
-				rightOffset = 280
-			}
-			drawer := ui.Column(c.Key("cws-stage-peek")).Absolute().Top(12).Bottom(12).End(rightOffset).Width(540).
-				Clip().ZIndex(12)
-			uikit.StyleFloatingPanel(drawer, p, 12, true)
-			drawer.Children(func() {
-				ui.Row(c).Unselectable().Height(36).Shrink(0).Padding(0, 10).Gap(6).AlignItems(ui.Center).
-					Background(p.Card).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
-					uikit.RenderTinyTag(c, p, p.CyanSoft, p.Cyan, i18n.T("t_codews_stage_peek_title"))
-					ui.Text(c, peekSess.displayTitle()).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-					if uikit.RenderPillButton(c, p, "peek-promote", uikit.IconMaximize, i18n.T("t_codews_btn_promote_stage"), true) {
-						m.focusWorkspaceStage("term:" + peekSess.ID)
-					}
-					if uikit.RenderPillButton(c, p, "peek-close", uikit.IconClose, i18n.T("t_codews_btn_hide_peek"), false) {
-						m.codeWS.StagePeekTermID = ""
-					}
-				})
-				ui.Column(c).Grow(1).MinWidth(0).MinHeight(0).Children(func() {
-					if peekSess.Root != nil {
-						m.renderTerminalSplitNode(c, p, peekSess, peekSess.Root)
-					}
 				})
 			})
-		}
+		})
+
+		ui.DynamicOn(func() string {
+			m.dockRev.Track()
+			_ = m.termRev.Get()
+			_, peekSess := m.resolveStageTargets()
+			if peekSess == nil {
+				return ""
+			}
+			return peekSess.ID
+		}, func(peekID string) {
+			if peekID == "" {
+				return
+			}
+			peekSess := m.workspaceFindSessionByID(peekID)
+			if peekSess == nil {
+				return
+			}
+			drawer := ui.Column().Key("cws-stage-peek").Style(
+				style.Position(style.Absolute), style.Top(12), style.Bottom(12),
+				style.InsetEnd(func() float32 {
+					m.dockRev.Track()
+					if !m.codeWS.Data.StageDockCollapsed {
+						return 280
+					}
+					return 12
+				}),
+				style.Width(540), style.Overflow(style.Clip), style.ZIndex(12),
+			)
+			uikit.StyleFloatingPanel(drawer, p, 12, true)
+			drawer.Children(func() {
+				type stagePeekHdrKey struct {
+					title      string
+					badgesHash uint64
+					locale     string
+				}
+				ui.DynamicOn(func() stagePeekHdrKey {
+					m.termRev.Track()
+					_ = m.dockRev.Get()
+					return stagePeekHdrKey{
+						title:      peekSess.displayTitle(),
+						badgesHash: m.hashSessionBadges(peekSess),
+						locale:     i18n.Active(),
+					}
+				}, func(pk stagePeekHdrKey) {
+					ui.Row().Unselectable().Style(style.Height(36), style.NoShrink(true), style.Padding(0, 10), style.Gap(6), style.Align(style.Center), style.Background(p.Card), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+						uikit.RenderTinyTag(p, p.CyanSoft, p.Cyan, i18n.T("t_codews_stage_peek_title"))
+						ui.Text(pk.title).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+						m.renderSessionStatusBadges(p, peekSess)
+						uikit.RenderPillButton(p, "peek-promote", uikit.IconMaximize, i18n.T("t_codews_btn_promote_stage"), true, func() {
+							m.focusWorkspaceStage("term:" + peekSess.ID)
+						})
+						uikit.RenderPillButton(p, "peek-close", uikit.IconClose, i18n.T("t_codews_btn_hide_peek"), false, func() {
+							m.codeWS.StagePeekTermID = ""
+							m.dockRev.Bump()
+						})
+					})
+				})
+				ui.Column().Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+					m.renderTerminalSplitNode(p, peekSess, peekSess.Root)
+				})
+			})
+		})
 	})
 }
 
-func (m *Module) renderWorkspaceMatrixLayout(c *ui.Context, p uikit.Palette) {
-	cells := m.workspaceMatrixSessions()
-	wslProfs := m.workspaceAvailableWSLProfiles()
-	wslTarget := ""
-	if len(wslProfs) > 0 {
-		wslTarget = "wsl:" + wslProfs[0].Distro
-	}
-
-	runningCnt, attnCnt := 0, 0
-	for _, s := range cells {
-		if m.hasVisibleTerminalAlert(s) {
-			attnCnt++
-		}
-		if s.hasRunningPane() {
-			runningCnt++
-		}
-	}
-
-	ui.Box(c.Key("cws-matrix-box")).Grow(1).MinWidth(0).MinHeight(0).Children(func() {
-		ui.Column(c).Fill().MinWidth(0).MinHeight(0).Background(p.SurfaceSub).Children(func() {
-			ui.Row(c).Unselectable().Padding(6, 12).Gap(7).AlignItems(ui.Center).Wrap().
-				Background(p.Card).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Shrink(0).Children(func() {
-				ui.Icon(c, uikit.IconGrid).Size(13.5, 13.5).TextColor(p.Accent).Shrink(0)
-				ui.Text(c, i18n.T("t_codews_matrix_title")).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Text).SingleLine()
-				uikit.RenderBadge(c, p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_codews_matrix_summary", i18n.Args{
-					"running":   runningCnt,
-					"attention": attnCnt,
-				}))
-				mScopeLbl := i18n.Tf("t_codews_term_scope_proj", i18n.Args{"count": len(m.workspaceFilteredTerminals())})
-				if m.codeWS.Data.ShowAllTerminals {
-					mScopeLbl = i18n.Tf("t_codews_term_scope_all", i18n.Args{"count": len(m.term.Sessions)})
-				}
-				if uikit.RenderToggleChip(c, p, "mat-scope", mScopeLbl, m.codeWS.Data.ShowAllTerminals) {
-					m.codeWS.Data.ShowAllTerminals = !m.codeWS.Data.ShowAllTerminals
-					m.saveCodeWorkspaceAsync()
-				}
-				ui.Spacer(c)
-
-				if uikit.RenderToggleChip(c, p, "mat-code-peek", i18n.T("t_codews_matrix_code_peek"), m.codeWS.MatrixCodeDrawerOpen) {
-					m.codeWS.MatrixCodeDrawerOpen = !m.codeWS.MatrixCodeDrawerOpen
-				}
-				if wslTarget != "" {
-					if uikit.RenderPillButton(c, p, "mat-add-claude", uikit.IconSparkle, "+ WSL Claude", true) {
-						m.LaunchWorkspaceTerminal("claude", "", "", wslTarget, false)
+func (m *Module) renderWorkspaceMatrixLayout(p uikit.Palette) {
+	ui.Box().Key("cws-matrix-box").Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0), style.Background(p.SurfaceSub)).Children(func() {
+			type matrixBarKey struct {
+				runningCnt     int
+				attnCnt        int
+				filtCnt        int
+				allCnt         int
+				showAll        bool
+				codeDrawerOpen bool
+				wslTarget      string
+				locale         string
+			}
+			ui.DynamicOn(func() matrixBarKey {
+				m.dockRev.Track()
+				_ = m.termRev.Get()
+				_ = m.sidebarRev.Get()
+				cells := m.workspaceMatrixSessions()
+				runningCnt, attnCnt := 0, 0
+				for _, s := range cells {
+					if m.hasVisibleTerminalAlert(s) {
+						attnCnt++
 					}
-					if uikit.RenderPillButton(c, p, "mat-add-codex", uikit.IconTerminal, "+ WSL Codex", false) {
-						m.LaunchWorkspaceTerminal("codex", "", "", wslTarget, false)
+					if s.hasRunningPane() {
+						runningCnt++
 					}
 				}
-				if uikit.RenderPillButton(c, p, "mat-add-win", uikit.IconTerminal, "+ Win Shell", false) {
-					m.LaunchWorkspaceTerminal("shell", "", "", "win", false)
+				return matrixBarKey{
+					runningCnt:     runningCnt,
+					attnCnt:        attnCnt,
+					filtCnt:        len(m.workspaceFilteredTerminals()),
+					allCnt:         len(m.activeWorkspaceSessions()),
+					showAll:        m.codeWS.Data.ShowAllTerminals,
+					codeDrawerOpen: m.codeWS.MatrixCodeDrawerOpen,
+					wslTarget:      firstWSLDistroTarget(m.workspaceAvailableWSLProfiles()),
+					locale:         i18n.Active(),
 				}
+			}, func(mk matrixBarKey) {
+				wslTarget := mk.wslTarget
+				ui.Row().Unselectable().Style(style.Padding(6, 12), style.Gap(7), style.Align(style.Center), style.Wrap(true), style.Background(p.Card), style.BorderColor(p.Divider), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+					ui.Icon(uikit.IconGrid).Style(uikit.SizeAttr(13.5, 13.5), style.TextColor(p.Accent), style.NoShrink(true))
+					ui.Text(i18n.T("t_codews_matrix_title")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.SingleLine(true))
+					uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_codews_matrix_summary", i18n.Args{
+						"running":   mk.runningCnt,
+						"attention": mk.attnCnt,
+					}))
+					mScopeLbl := i18n.Tf("t_codews_term_scope_proj", i18n.Args{"count": mk.filtCnt})
+					if mk.showAll {
+						mScopeLbl = i18n.Tf("t_codews_term_scope_all", i18n.Args{"count": mk.allCnt})
+					}
+					uikit.RenderToggleChip(p, "mat-scope", mScopeLbl, mk.showAll, func() {
+						m.codeWS.Data.ShowAllTerminals = !m.codeWS.Data.ShowAllTerminals
+						m.saveCodeWorkspaceAsync()
+						m.dockRev.Bump()
+					})
+
+					ui.Spacer()
+
+					uikit.RenderToggleChip(p, "mat-code-peek", i18n.T("t_codews_matrix_code_peek"), mk.codeDrawerOpen, func() {
+						m.codeWS.MatrixCodeDrawerOpen = !m.codeWS.MatrixCodeDrawerOpen
+						m.dockRev.Bump()
+					})
+
+					if wslTarget != "" {
+						renderWorkspaceAgentQuickBtn(p, "mat-add-claude", "claude", "+ WSL Claude", true, func() {
+							m.LaunchWorkspaceTerminal("claude", "", "", wslTarget, false)
+						})
+						renderWorkspaceAgentQuickBtn(p, "mat-add-codex", "codex", "+ WSL Codex", false, func() {
+							m.LaunchWorkspaceTerminal("codex", "", "", wslTarget, false)
+						})
+					}
+					renderWorkspaceOSQuickBtn(p, "mat-add-win", "windows11", "+ Win Shell", false, func() {
+						m.LaunchWorkspaceTerminal("shell", "", "", "win", false)
+					})
+				})
 			})
 
-			var closeID string
 			renderCell := func(slotIdx int) {
-				var sess *embeddedTermSession
-				if slotIdx < len(cells) {
-					sess = cells[slotIdx]
-				}
-				if sess == nil {
-					ui.Column(c.Key(fmt.Sprintf("mat-empty-%d", slotIdx))).Grow(1).MinWidth(0).MinHeight(0).
-						Radius(9).Background(p.Card).Border(1, p.Border).Padding(14).Center().Gap(7).Children(func() {
-						ui.Icon(c, uikit.IconTerminal).Size(20, 20).TextColor(p.TextMuted)
-						ui.Text(c, i18n.T("t_codews_matrix_empty_slot")).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Text)
-						ui.Text(c, i18n.T("t_codews_matrix_empty_desc")).FontSize(p.FS(10.5)).TextColor(p.TextMuted)
-						ui.Row(c).Gap(6).Wrap().Children(func() {
-							if wslTarget != "" {
-								if uikit.RenderPillButton(c, p, fmt.Sprintf("mat-ec-%d", slotIdx), uikit.IconSparkle, "+ WSL Claude", true) {
-									m.LaunchWorkspaceTerminal("claude", "", "", wslTarget, false)
+				ui.Column().Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+					ui.DynamicOn(func() string {
+						m.termRev.Track()
+						_ = m.dockRev.Get()
+						_ = m.sidebarRev.Get()
+						cells := m.workspaceMatrixSessions()
+						if slotIdx < len(cells) && cells[slotIdx] != nil {
+							return cells[slotIdx].ID
+						}
+						return ""
+					}, func(sessID string) {
+						if sessID == "" {
+							type matEmptyKey struct {
+								wslTarget string
+								locale    string
+							}
+							ui.DynamicOn(func() matEmptyKey {
+								m.termRev.Track()
+								return matEmptyKey{
+									wslTarget: firstWSLDistroTarget(m.workspaceAvailableWSLProfiles()),
+									locale:    i18n.Active(),
 								}
-							}
-							if uikit.RenderPillButton(c, p, fmt.Sprintf("mat-ew-%d", slotIdx), uikit.IconTerminal, "+ Win", false) {
-								m.LaunchWorkspaceTerminal("shell", "", "", "win", false)
-							}
-						})
-					})
-					return
-				}
+							}, func(ek matEmptyKey) {
+								wslTarget := ek.wslTarget
+								ui.Column().Key(fmt.Sprintf("mat-empty-%d", slotIdx)).Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0), style.Radius(9), style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Border), style.Padding(14), style.Align(style.Center), style.Justify(style.Center), style.Gap(7)).Children(func() {
+									ui.Icon(uikit.IconTerminal).Style(uikit.SizeAttr(20, 20), style.TextColor(p.TextMuted))
+									ui.Text(i18n.T("t_codews_matrix_empty_slot")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
+									ui.Text(i18n.T("t_codews_matrix_empty_desc")).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted))
+									ui.Row().Style(style.Gap(6), style.Wrap(true)).Children(func() {
+										if wslTarget != "" {
+											renderWorkspaceAgentQuickBtn(p, fmt.Sprintf("mat-ec-%d", slotIdx), "claude", "+ WSL Claude", true, func() {
+												m.LaunchWorkspaceTerminal("claude", "", "", wslTarget, false)
+											})
+										}
+										renderWorkspaceOSQuickBtn(p, fmt.Sprintf("mat-ew-%d", slotIdx), "windows11", "+ Win", false, func() {
+											m.LaunchWorkspaceTerminal("shell", "", "", "win", false)
+										})
+									})
+								})
+							})
+							return
+						}
 
-				sCopy := sess
-				envTag := "Win"
-				envBg, envFg := p.AccentSoft, p.Accent
-				if isSessionWSL(sCopy) {
-					envTag = "WSL"
-					envBg, envFg = p.CyanSoft, p.Cyan
-				}
-				headBg := p.Card
-				borderCol := p.Border
-				borderW := float32(1)
-				hasAlert := m.hasVisibleTerminalAlert(sCopy)
-				if hasAlert {
-					borderCol = p.Warning.Alpha(0.55)
-					borderW = 1.4
-				}
+						sCopy := m.workspaceFindSessionByID(sessID)
+						if sCopy == nil {
+							return
+						}
+						ui.Column().Key("mat-cell-"+sCopy.ID).Style(
+							style.Grow(1), style.MinWidth(0), style.MinHeight(0), style.Radius(9),
+							style.Background(p.Canvas), style.Overflow(style.Clip),
+							style.BorderWidth(func() float32 {
+								m.termRev.Track()
+								if m.hasVisibleTerminalAlert(sCopy) {
+									return 1.4
+								}
+								return 1
+							}),
+							style.BorderColor(func() style.Color {
+								m.termRev.Track()
+								if m.hasVisibleTerminalAlert(sCopy) {
+									return p.Warning.Alpha(0.55)
+								}
+								return p.Border
+							}),
+						).Children(func() {
+							type matCellHdrKey struct {
+								isWSL      bool
+								running    bool
+								hasAlert   bool
+								title      string
+								badgesHash uint64
+								locale     string
+							}
+							ui.DynamicOn(func() matCellHdrKey {
+								m.termRev.Track()
+								_ = m.dockRev.Get()
+								return matCellHdrKey{
+									isWSL:      isSessionWSL(sCopy),
+									running:    sCopy.hasRunningPane(),
+									hasAlert:   m.hasVisibleTerminalAlert(sCopy),
+									title:      sCopy.displayTitle(),
+									badgesHash: m.hashSessionBadges(sCopy),
+									locale:     i18n.Active(),
+								}
+							}, func(hk matCellHdrKey) {
+								envTag := "Win"
+								envBg, envFg := p.AccentSoft, p.Accent
+								if hk.isWSL {
+									envTag = "WSL"
+									envBg, envFg = p.CyanSoft, p.Cyan
+								}
+								hasAlert := hk.hasAlert
+								ui.Row().Unselectable().Style(style.Height(30), style.NoShrink(true), style.Padding(0, 8), style.Gap(5), style.Align(style.Center), style.Background(p.Card), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+									ui.Box().Style(uikit.SizeAttr(6, 6), style.Radius(99), style.Background(m.workspaceTerminalStatusDot(p, sCopy)), style.NoShrink(true))
+									uikit.RenderTinyTag(p, envBg, envFg, envTag)
+									ui.Text(hk.title).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+									m.renderSessionStatusBadges(p, sCopy)
+									if hasAlert {
+										m.renderGentleAlertTag(p)
+									}
+									uikit.RenderPillButton(p, "mat-foc-"+sCopy.ID, uikit.IconMaximize, i18n.T("t_codews_matrix_focus_btn"), hasAlert, func() {
+										m.focusWorkspaceStage("term:" + sCopy.ID)
+									})
 
-				ui.Column(c.Key("mat-cell-"+sCopy.ID)).Grow(1).MinWidth(0).MinHeight(0).Radius(9).
-					Background(p.Canvas).Border(borderW, borderCol).Clip().Children(func() {
-					ui.Row(c).Unselectable().Height(30).Shrink(0).Padding(0, 8).Gap(5).AlignItems(ui.Center).
-						Background(headBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
-						ui.Box(c).Size(6, 6).Radius(99).Background(m.workspaceTerminalStatusDot(p, sCopy)).Shrink(0)
-						uikit.RenderTinyTag(c, p, envBg, envFg, envTag)
-						ui.Text(c, sCopy.displayTitle()).FontSize(p.FS(11.5)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-						if hasAlert {
-							m.renderGentleAlertTag(c, p)
-						}
-						if uikit.RenderPillButton(c, p, "mat-foc-"+sCopy.ID, uikit.IconMaximize, i18n.T("t_codews_matrix_focus_btn"), hasAlert) {
-							m.focusWorkspaceStage("term:" + sCopy.ID)
-						}
-						cls := ui.ButtonBase(c.Key("mat-cls-"+sCopy.ID)).Size(18, 18).Radius(4).Center().Cursor(ui.CursorPointer).Label(i18n.T("t_common_close"))
-						if cls.Hovered() {
-							cls.Background(p.DangerSoft)
-						}
-						cls.Children(func() {
-							ui.Icon(c, uikit.IconClose).Size(9.5, 9.5).TextColor(p.TextMuted)
+									cls := ui.ButtonBase().Key("mat-cls-"+sCopy.ID).Style(
+										uikit.SizeAttr(18, 18), style.Radius(4), style.Align(style.Center),
+										style.Justify(style.Center), style.Cursor(style.CursorPointer),
+										style.Hover(style.Background(p.DangerSoft)),
+									).Label(i18n.T("t_common_close"))
+									cls.Children(func() {
+										ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(9.5, 9.5), style.TextColor(p.TextMuted))
+									})
+									cls.OnClick(uikit.Action(func() {
+										m.closeTerminalSession(sCopy.ID)
+									}))
+								})
+							})
+							ui.Column().Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+								m.renderTerminalSplitNode(p, sCopy, sCopy.Root)
+							})
 						})
-						if cls.Clicked() {
-							closeID = sCopy.ID
-						}
-					})
-					ui.Column(c).Grow(1).MinWidth(0).MinHeight(0).Children(func() {
-						if sCopy.Root != nil {
-							m.renderTerminalSplitNode(c, p, sCopy, sCopy.Root)
-						}
 					})
 				})
 			}
 
-			ui.Column(c).Grow(1).MinHeight(0).Padding(8).Gap(8).Children(func() {
-				ui.Row(c).Grow(1).MinHeight(0).Gap(8).AlignItems(ui.Stretch).Children(func() {
+			ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Padding(8), style.Gap(8)).Children(func() {
+				ui.Row().Style(style.Grow(1), style.MinHeight(0), style.Gap(8), style.Align(style.Stretch)).Children(func() {
 					renderCell(0)
 					renderCell(1)
 				})
-				ui.Row(c).Grow(1).MinHeight(0).Gap(8).AlignItems(ui.Stretch).Children(func() {
+				ui.Row().Style(style.Grow(1), style.MinHeight(0), style.Gap(8), style.Align(style.Stretch)).Children(func() {
 					renderCell(2)
 					renderCell(3)
 				})
 			})
-			if closeID != "" {
-				m.closeTerminalSession(closeID)
-			}
 		})
 
-		if m.codeWS.MatrixCodeDrawerOpen {
-			drawer := ui.Column(c.Key("cws-mat-code-drawer")).Absolute().Top(44).Bottom(10).End(10).Width(560).
-				Clip().ZIndex(12)
+		ui.Show(func() bool {
+			m.dockRev.Track()
+			return m.codeWS.MatrixCodeDrawerOpen
+		}, func() {
+			drawer := ui.Column().Key("cws-mat-code-drawer").Style(style.Position(style.Absolute), style.Top(44), style.Bottom(10), style.InsetEnd(10), style.Width(560), style.Overflow(style.Clip), style.ZIndex(12))
 			uikit.StyleFloatingPanel(drawer, p, 12, true)
 			drawer.Children(func() {
-				ui.Row(c).Unselectable().Height(34).Shrink(0).Padding(0, 10).Gap(6).AlignItems(ui.Center).
-					Background(p.Card).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
-					ui.Icon(c, uikit.IconCode).Size(13, 13).TextColor(p.Accent).Shrink(0)
-					ui.Text(c, i18n.T("t_codews_matrix_code_peek")).FontSize(p.FS(12)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-					if uikit.RenderPillButton(c, p, "mat-code-close", uikit.IconClose, i18n.T("t_codews_btn_hide_peek"), false) {
+				ui.Row().Unselectable().Style(style.Height(34), style.NoShrink(true), style.Padding(0, 10), style.Gap(6), style.Align(style.Center), style.Background(p.Card), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+					ui.Icon(uikit.IconCode).Style(uikit.SizeAttr(13, 13), style.TextColor(p.Accent), style.NoShrink(true))
+					ui.Text(i18n.T("t_codews_matrix_code_peek")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
+					uikit.RenderPillButton(p, "mat-code-close", uikit.IconClose, i18n.T("t_codews_btn_hide_peek"), false, func() {
 						m.codeWS.MatrixCodeDrawerOpen = false
-					}
+						m.dockRev.Bump()
+					})
 				})
-				m.renderCodeWorkspaceEditorPane(c, p)
+				m.renderCodeWorkspaceEditorPane(p)
 			})
-		}
+		})
 	})
 }
 
-func (m *Module) workspaceTerminalStatusDot(p uikit.Palette, s *embeddedTermSession) ui.Color {
+func (m *Module) workspaceTerminalStatusDot(p uikit.Palette, s *embeddedTermSession) style.Color {
 	if s == nil {
 		return p.TextMuted
 	}
@@ -871,4 +1285,64 @@ func (m *Module) workspaceTerminalStatusDot(p uikit.Palette, s *embeddedTermSess
 		return p.Success
 	}
 	return p.TextMuted
+}
+
+func renderWorkspaceOSQuickBtn(p uikit.Palette, key, osFamily, label string, active bool, onClick ...func()) ui.Element {
+	bgCol := p.Card
+	borderCol := p.Border
+	hoverAttr := style.Hover(style.Background(p.SurfaceSub), style.BorderColor(p.BorderStrong))
+	if active {
+		bgCol = p.AccentSoft
+		borderCol = p.AccentBorder
+		hoverAttr = style.Hover(style.Background(p.AccentSoft), style.BorderColor(p.AccentBorder))
+	}
+	btn := ui.ButtonBase().Key("ws-osbtn-"+key).Style(
+		style.Height(25), style.Padding(0, 9), style.Radius(6),
+		style.Align(style.Center), style.Gap(5), style.Cursor(style.CursorPointer), style.NoShrink(true),
+		style.Background(bgCol), style.BorderWidth(1), style.BorderColor(borderCol), hoverAttr,
+	).Label(label)
+	fg := p.TextSecondary
+	fw := 500
+	if active {
+		fg = p.Accent
+		fw = 600
+	}
+	btn.Children(func() {
+		uikit.RenderOSIcon(p, osFamily, 12.5, fg)
+		ui.Text(label).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(fw))), style.TextColor(fg), style.SingleLine(true))
+	})
+	if len(onClick) > 0 && onClick[0] != nil {
+		btn.OnClick(uikit.Action(onClick[0]))
+	}
+	return btn
+}
+
+func renderWorkspaceAgentQuickBtn(p uikit.Palette, key, agentID, label string, active bool, onClick ...func()) ui.Element {
+	bgCol := p.Card
+	borderCol := p.Border
+	hoverAttr := style.Hover(style.Background(p.SurfaceSub), style.BorderColor(p.BorderStrong))
+	if active {
+		bgCol = p.AccentSoft
+		borderCol = p.AccentBorder
+		hoverAttr = style.Hover(style.Background(p.AccentSoft), style.BorderColor(p.AccentBorder))
+	}
+	btn := ui.ButtonBase().Key("ws-agbtn-"+key).Style(
+		style.Height(25), style.Padding(0, 9), style.Radius(6),
+		style.Align(style.Center), style.Gap(5), style.Cursor(style.CursorPointer), style.NoShrink(true),
+		style.Background(bgCol), style.BorderWidth(1), style.BorderColor(borderCol), hoverAttr,
+	).Label(label)
+	fg := p.TextSecondary
+	fw := 500
+	if active {
+		fg = p.Accent
+		fw = 600
+	}
+	btn.Children(func() {
+		uikit.RenderAgentPresetGlyph(p, agentID, "", 12.5, fg)
+		ui.Text(label).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(fw))), style.TextColor(fg), style.SingleLine(true))
+	})
+	if len(onClick) > 0 && onClick[0] != nil {
+		btn.OnClick(uikit.Action(onClick[0]))
+	}
+	return btn
 }

@@ -43,12 +43,13 @@ func TestPartialLeftoverScanKeepsCleanupPreviewVisible(t *testing.T) {
 	m := New()
 	m.host = newStubHost(true)
 	m.ws.LeftoverModal = leftoverModalState{Open: true, ScanResult: softwaremgr.LeftoverScanResult{Error: "one app could not be verified", Items: []softwaremgr.LeftoverItem{{ID: "safe", Kind: softwaremgr.LeftoverFile, Path: `D:\OwnedFixture\safe.txt`, Selected: true}}}}
-	tt := ui.NewTester(func(c *ui.Context) { m.renderLeftoverModal(c, uikit.PaletteFor(false)) }, 1080, 680)
+	tt := ui.NewTester(func() { m.renderLeftoverModal(uikit.PaletteFor(false)) }, 1080, 680)
 	tt.Frame()
 	if !tt.HasText(`D:\OwnedFixture\safe.txt`) || !tt.HasText("one app could not be verified") {
 		t.Fatal("partial scan hides either the warning or selected cleanup targets")
 	}
 	m.ws.LeftoverModal.ScanResult.Error = strings.Repeat("Some selected software could not be verified.\n", 50)
+	uikit.BumpUI()
 	tt.Frame()
 	label := i18n.Tf("t_software_leftover_btn_clean", i18n.Args{"count": 1})
 	if rect, ok := tt.Find(label); !ok || rect.Y < 0 || rect.Y+rect.H > 680 {

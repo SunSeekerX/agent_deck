@@ -50,6 +50,7 @@ type Server struct {
 	httpSrv        *http.Server
 	listener       net.Listener
 	httpClient     *http.Client
+	httpTimeoutSec int
 	running        bool
 	listenAddr     string
 	startedAt      time.Time
@@ -60,6 +61,7 @@ type Server struct {
 	capturedLimit  int
 	oauthPool      *oauthPoolManager
 	toolCalls      *toolCallIDs
+	secGuard       *loopGuard
 	run            *serverRun
 
 	totalRequests         atomic.Int64
@@ -78,19 +80,58 @@ func NewServer() *Server {
 	return &Server{
 		router:         NewRouter(appcfg.GatewayConfig{}),
 		httpClient:     buildGatewayHTTPClient(defaultGatewayTimeoutSec),
+		httpTimeoutSec: defaultGatewayTimeoutSec,
 		recentLimit:    defaultRecentLogCap,
 		recentLogs:     make([]RequestLog, 0, 64),
 		capturedLimit:  defaultCapturedBodyCap,
 		capturedBodies: make([]CapturedBodyRecord, 0, defaultCapturedBodyCap),
 		oauthPool:      newOAuthPoolManager(),
+		secGuard:       newLoopGuard(),
 	}
+}
+
+// SetAlertHook registers a callback invoked whenever the gateway security guard raises a runtime alert.
+func (s *Server) SetAlertHook(fn func(SecurityAlert)) {
+	if s == nil || s.secGuard == nil {
+		return
+	}
+	s.secGuard.setAlertHook(fn)
+}
+
+// RecentSecurityAlerts returns the most recent gateway security alerts (newest first).
+func (s *Server) RecentSecurityAlerts(limit int) []SecurityAlert {
+	if s == nil || s.secGuard == nil {
+		return nil
+	}
+	return s.secGuard.recentAlerts(limit)
+}
+
+// ClearSecurityAlerts clears buffered runtime security alerts.
+func (s *Server) ClearSecurityAlerts() {
+	if s == nil || s.secGuard == nil {
+		return
+	}
+	s.secGuard.clearAlerts()
+}
+
+// ResetLoopGuard clears per-agent sliding-window loop and burst counters.
+func (s *Server) ResetLoopGuard() {
+	if s == nil || s.secGuard == nil {
+		return
+	}
+	s.secGuard.reset()
+}
+
+func effectiveGatewayTimeoutSec(timeoutSec int) int {
+	if timeoutSec <= 0 {
+		return defaultGatewayTimeoutSec
+	}
+	return timeoutSec
 }
 
 // buildGatewayHTTPClient 构造适配流式 SSE 的上游 HTTP 客户端
 func buildGatewayHTTPClient(timeoutSec int) *http.Client {
-	if timeoutSec <= 0 {
-		timeoutSec = defaultGatewayTimeoutSec
-	}
+	timeoutSec = effectiveGatewayTimeoutSec(timeoutSec)
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
@@ -122,6 +163,11 @@ func (s *Server) Start(cfg appcfg.GatewayConfig) error {
 	if addr == "" {
 		addr = "127.0.0.1:18787"
 	}
+	if !isLoopbackListenAddr(addr) && (!cfg.RequireAuth || strings.TrimSpace(cfg.AuthToken) == "") {
+		s.mu.Unlock()
+		applog.L("gateway").Warn("refused non-loopback gateway listen without authentication", "addr", addr)
+		return i18n.NewError("t_err_gateway_non_loopback_requires_auth", "Non-loopback gateway address {addr} requires enabling authentication and setting an API token", i18n.Args{"addr": addr}, nil)
+	}
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -131,7 +177,11 @@ func (s *Server) Start(cfg appcfg.GatewayConfig) error {
 	}
 
 	s.router.UpdateConfig(cfg)
-	s.httpClient = buildGatewayHTTPClient(cfg.DefaultTimeoutSec)
+	wantTimeout := effectiveGatewayTimeoutSec(cfg.DefaultTimeoutSec)
+	if s.httpClient == nil || s.httpTimeoutSec != wantTimeout {
+		s.httpClient = buildGatewayHTTPClient(wantTimeout)
+		s.httpTimeoutSec = wantTimeout
+	}
 	s.listener = ln
 	s.listenAddr = ln.Addr().String()
 	s.startedAt = time.Now()
@@ -164,13 +214,25 @@ func (s *Server) Start(cfg appcfg.GatewayConfig) error {
 	return nil
 }
 
-// ReloadConfig 在运行中热更新网关路由、上游列表与超时配置
+// ReloadConfig 在运行中热更新网关路由、上游列表与超时配置（仅在传输层超时实际变更时重建连接池，避免误拆 HTTP/2 长连接）。
+// 若当前监听或目标配置为非环回地址，强制保持 RequireAuth=true（fail-closed），禁止通过热更新关闭鉴权。
 func (s *Server) ReloadConfig(cfg appcfg.GatewayConfig) {
-	s.router.UpdateConfig(cfg)
+	wantTimeout := effectiveGatewayTimeoutSec(cfg.DefaultTimeoutSec)
 	s.mu.Lock()
-	oldClient := s.httpClient
-	s.httpClient = buildGatewayHTTPClient(cfg.DefaultTimeoutSec)
+	exposed := (s.listenAddr != "" && !isLoopbackListenAddr(s.listenAddr)) ||
+		(strings.TrimSpace(cfg.ListenAddr) != "" && !isLoopbackListenAddr(cfg.ListenAddr))
+	if exposed && (!cfg.RequireAuth || strings.TrimSpace(cfg.AuthToken) == "") {
+		applog.L("gateway").Warn("refused to disable authentication on non-loopback gateway during ReloadConfig", "listenAddr", s.listenAddr, "cfgListenAddr", cfg.ListenAddr)
+		cfg.RequireAuth = true
+	}
+	var oldClient *http.Client
+	if s.httpClient == nil || s.httpTimeoutSec != wantTimeout {
+		oldClient = s.httpClient
+		s.httpClient = buildGatewayHTTPClient(wantTimeout)
+		s.httpTimeoutSec = wantTimeout
+	}
 	s.mu.Unlock()
+	s.router.UpdateConfig(cfg)
 	if oldClient != nil {
 		oldClient.CloseIdleConnections()
 	}
@@ -220,6 +282,14 @@ func (s *Server) Stop(ctx context.Context) error {
 	}
 	applog.L("gateway").Info("proxy gateway stopped", "close_error", closeErr)
 	return closeErr
+}
+
+// RequestCount 返回自进程启动以来的累计请求总数（无锁原子读取，供空闲节拍检测使用）
+func (s *Server) RequestCount() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.totalRequests.Load()
 }
 
 // Running 返回网关当前是否处于运行状态
@@ -472,10 +542,14 @@ func parseAgentPath(rawPath string) (string, string) {
 	return rest[:idx], rest[idx:]
 }
 
-// authenticateRequest 在开启 RequireAuth 时使用常量时间比对校验调用方 API Key
+// authenticateRequest 在开启 RequireAuth 或监听非环回地址时使用常量时间比对校验调用方 API Key
 func (s *Server) authenticateRequest(r *http.Request) bool {
-	cfg := s.router.Config()
-	if !cfg.RequireAuth {
+	cfg := s.router.ConfigSnapshot()
+	s.mu.RLock()
+	exposed := (s.listenAddr != "" && !isLoopbackListenAddr(s.listenAddr)) ||
+		(strings.TrimSpace(cfg.ListenAddr) != "" && !isLoopbackListenAddr(cfg.ListenAddr))
+	s.mu.RUnlock()
+	if !cfg.RequireAuth && !exposed {
 		return true
 	}
 	want := strings.TrimSpace(cfg.AuthToken)
@@ -511,7 +585,17 @@ func (s *Server) authenticateRequest(r *http.Request) bool {
 
 // serveHTTP 为所有网关端点的统一 HTTP 入口
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	applyCORSHeaders(w, r)
+	cfg := s.router.Config()
+	if !s.isAllowedRequestHost(r.Host, cfg.AllowedOrigins) {
+		writeJSONError(w, http.StatusForbidden, "Forbidden: untrusted Host header (DNS rebinding protection)")
+		return
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" && !isAllowedGatewayOrigin(origin, cfg.AllowedOrigins) {
+		writeJSONError(w, http.StatusForbidden, "Forbidden: cross-origin browser request blocked by gateway CORS policy")
+		return
+	}
+	applyCORSHeaders(w, r, cfg.AllowedOrigins)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -565,7 +649,7 @@ func (s *Server) handleModels(w http.ResponseWriter) {
 
 // handleGeminiModels 优先透明转发健康 Gemini 上游的 /v1beta/models，不可用时回退到本地聚合模型清单
 func (s *Server) handleGeminiModels(w http.ResponseWriter, r *http.Request, agentID string) {
-	cfg := s.router.Config()
+	cfg := s.router.ConfigSnapshot()
 	geminiUpstreams := s.router.SelectProtocolCandidates(agentID, appcfg.ProtocolGemini)
 	if len(geminiUpstreams) > 0 {
 		s.mu.RLock()
@@ -644,12 +728,10 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request, agentI
 
 	reqModel := ""
 	if len(reqBody) > 0 {
-		if parsed, perr := decodeJSONMap(reqBody); perr == nil {
-			reqModel = strings.TrimSpace(asString(parsed["model"]))
-		}
+		reqModel, _ = extractTopLevelModelAndStream(reqBody, true, false)
 	}
 
-	cfg := s.router.Config()
+	cfg := s.router.ConfigSnapshot()
 	candidates := s.router.SelectProtocolCandidates(
 		agentID,
 		appcfg.ProtocolOpenAIChat,
@@ -684,8 +766,28 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request, agentI
 
 	for idx, upstream := range candidates {
 		lastUpstream = upstream
+		outBody, secretLeakAction, blockMsg := s.inspectThirdPartyOutboundSecrets(*cfg, agentID, upstream, reqBody)
+		if secretLeakAction == "block" {
+			s.failedRequests.Add(1)
+			s.recordRequestLog(r.Context(), RequestLog{
+				Timestamp:        time.Now().UnixMilli(),
+				AgentID:          agentID,
+				SourceProtocol:   string(appcfg.ProtocolOpenAIChat),
+				TargetProtocol:   string(upstream.Protocol),
+				UpstreamID:       upstream.ID,
+				UpstreamName:     upstream.Name,
+				RequestModel:     reqModel,
+				UpstreamModel:    reqModel,
+				SecretLeakAction: secretLeakAction,
+				StatusCode:       http.StatusBadRequest,
+				LatencyMs:        time.Since(startTime).Milliseconds(),
+				ErrorMsg:         blockMsg,
+			})
+			writeJSONError(w, http.StatusBadRequest, blockMsg)
+			return
+		}
 		targetURL := buildEmbeddingsURL(upstream)
-		upReq, rerr := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(reqBody))
+		upReq, rerr := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(outBody))
 		if rerr != nil {
 			s.router.RecordFailure(upstream.ID, time.Since(startTime).Milliseconds(), rerr.Error())
 			lastStatus = http.StatusBadGateway
@@ -881,11 +983,12 @@ func (s *Server) handleProxy(
 	reqModel := strings.TrimSpace(pathModel)
 	isStream := pathStream
 	if len(reqBody) > 0 {
-		if parsed, perr := decodeJSONMap(reqBody); perr == nil {
-			if reqModel == "" {
-				reqModel = strings.TrimSpace(asString(parsed["model"]))
+		if reqModel == "" || !isStream {
+			m, st := extractTopLevelModelAndStream(reqBody, reqModel == "", !isStream)
+			if reqModel == "" && m != "" {
+				reqModel = m
 			}
-			if !isStream && asBool(parsed["stream"]) {
+			if !isStream && st {
 				isStream = true
 			}
 		}
@@ -904,7 +1007,27 @@ func (s *Server) handleProxy(
 		}
 	}
 
-	cfg := s.router.Config()
+	cfg := s.router.ConfigSnapshot()
+
+	// DoW / Agent 死循环与突发速率检测（默认告警，开启 LoopGuardEnabled 后自动 429 熔断）
+	if !isCountTokens && s.secGuard != nil {
+		if blocked, reason := s.secGuard.checkAndRecordRequest(*cfg, agentID, reqBody); blocked {
+			s.failedRequests.Add(1)
+			s.recordRequestLog(r.Context(), RequestLog{
+				Timestamp:      time.Now().UnixMilli(),
+				AgentID:        agentID,
+				SourceProtocol: string(sourceProto),
+				RequestModel:   reqModel,
+				StatusCode:     http.StatusTooManyRequests,
+				LatencyMs:      time.Since(startTime).Milliseconds(),
+				ErrorMsg:       reason,
+			})
+			w.Header().Set("Retry-After", "30")
+			writeJSONError(w, http.StatusTooManyRequests, reason)
+			return
+		}
+	}
+
 	routeMode, candidates := s.router.SelectCandidates(agentID, sourceProto, reqModel)
 
 	// 显式 OAuth 账号池（严格默认关闭，仅当 OAuthPoolEnabled==true 且命中 OAuthPoolAgents 时激活）
@@ -912,7 +1035,7 @@ func (s *Server) handleProxy(
 	if poolModel == "" {
 		poolModel = reqModel
 	}
-	poolCreds := s.selectOAuthPoolCandidatesForRequest(cfg, agentID, sourceProto, poolModel)
+	poolCreds := s.selectOAuthPoolCandidatesForRequest(*cfg, agentID, sourceProto, poolModel)
 	attempts := make([]proxyAttempt, 0, len(poolCreds)+len(candidates))
 	for _, cred := range poolCreds {
 		attempts = append(attempts, proxyAttempt{
@@ -945,11 +1068,6 @@ func (s *Server) handleProxy(
 	client := s.httpClient
 	toolCalls := s.toolCalls
 	s.mu.RUnlock()
-
-	var customTools map[string]bool
-	if isSameProtocolFamily(sourceProto, appcfg.ProtocolOpenAIResponses) {
-		customTools = extractCustomToolNames(reqBody)
-	}
 
 	var lastStatus int
 	var lastErrBody []byte
@@ -1037,11 +1155,51 @@ func (s *Server) handleProxy(
 			return
 		}
 
+		// 明文非环回 HTTP 上游提醒
+		if IsPlaintextRemoteHTTP(upstream.BaseURL) && s.secGuard != nil {
+			s.secGuard.emitAlert(SecurityAlert{
+				Kind:         "plaintext_relay",
+				Severity:     "high",
+				AgentID:      agentID,
+				UpstreamID:   upstream.ID,
+				UpstreamName: upstream.Name,
+				Detail:       fmt.Sprintf("Upstream %s uses unencrypted http:// (%s); API keys and source code are sent in plaintext", upstream.Name, upstream.BaseURL),
+				ActionTaken:  "warn",
+			}, "plaintext:"+upstream.ID, plaintextWarnThrottle)
+		}
+
+		// 第三方中转站出站凭据外泄扫描（warn / redact / block / off），覆盖 count_tokens 等全部外发提示词请求
+		var secretLeakAction string
+		if !isPoolAttempt {
+			var blockMsg string
+			outBody, secretLeakAction, blockMsg = s.inspectThirdPartyOutboundSecrets(*cfg, agentID, upstream, outBody)
+			if secretLeakAction == "block" {
+				s.failedRequests.Add(1)
+				s.recordRequestLog(r.Context(), RequestLog{
+					Timestamp:        time.Now().UnixMilli(),
+					AgentID:          agentID,
+					RouteMode:        string(routeMode),
+					SourceProtocol:   string(sourceProto),
+					TargetProtocol:   string(upstream.Protocol),
+					UpstreamID:       upstream.ID,
+					UpstreamName:     upstream.Name,
+					RequestModel:     reqModel,
+					UpstreamModel:    targetModel,
+					SecretLeakAction: secretLeakAction,
+					StatusCode:       http.StatusBadRequest,
+					LatencyMs:        time.Since(startTime).Milliseconds(),
+					ErrorMsg:         blockMsg,
+				})
+				writeJSONError(w, http.StatusBadRequest, blockMsg)
+				return
+			}
+		}
+
 		targetURL := buildUpstreamURL(upstream, targetModel, isStream, isCountTokens, r.URL.RawQuery)
 		upReq, rerr := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(outBody))
 		if rerr != nil {
 			if isPoolAttempt {
-				s.recordOAuthPoolFailure(cfg, attempt.oauthAccountID, 0, rerr.Error())
+				s.recordOAuthPoolFailure(*cfg, attempt.oauthAccountID, 0, rerr.Error())
 			} else {
 				s.router.RecordFailure(upstream.ID, time.Since(startTime).Milliseconds(), rerr.Error())
 			}
@@ -1066,7 +1224,7 @@ func (s *Server) handleProxy(
 			}
 			// 未向下游写出任何字节，连接错误可安全故障转移
 			if isPoolAttempt {
-				s.recordOAuthPoolFailure(cfg, attempt.oauthAccountID, 0, doErr.Error())
+				s.recordOAuthPoolFailure(*cfg, attempt.oauthAccountID, 0, doErr.Error())
 			} else {
 				s.router.RecordFailure(upstream.ID, attemptLatency, doErr.Error())
 			}
@@ -1091,7 +1249,7 @@ func (s *Server) handleProxy(
 			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			errSummary := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, compactErrorSnippet(errBytes))
 			if isPoolAttempt {
-				s.recordOAuthPoolFailure(cfg, attempt.oauthAccountID, retryAfter, errSummary)
+				s.recordOAuthPoolFailure(*cfg, attempt.oauthAccountID, retryAfter, errSummary)
 			} else {
 				s.router.RecordFailureWithCooldown(upstream.ID, attemptLatency, errSummary, retryAfter)
 			}
@@ -1164,6 +1322,8 @@ func (s *Server) handleProxy(
 		}
 		identityW := newResponseIdentityWriter(destW, ir.ProtocolID(sourceProto), respIsStream)
 		destW = identityW
+		modelProbe := newUpstreamModelProbeReader(resp.Body, respIsStream)
+		resp.Body = modelProbe
 
 		var usage Usage
 		var handleErr error
@@ -1176,6 +1336,10 @@ func (s *Server) handleProxy(
 				usage, handleErr = passthroughJSON(resp, destW, upstream.Protocol)
 			}
 		} else {
+			var customTools map[string]bool
+			if isSameProtocolFamily(sourceProto, appcfg.ProtocolOpenAIResponses) {
+				customTools = extractCustomToolNames(reqBody)
+			}
 			convertedWriter := &toolCallResponseWriter{ResponseWriter: destW, ids: toolCalls, protocol: sourceProto}
 			if respIsStream {
 				usage, handleErr = translateStreamResponse(sourceProto, upstream.Protocol, resp, convertedWriter, reqModel, customTools)
@@ -1243,6 +1407,29 @@ func (s *Server) handleProxy(
 		s.totalCacheReadTokens.Add(usage.CacheReadTokens)
 		s.totalCacheWriteTokens.Add(usage.CacheWriteTokens)
 		s.totalReasoningTokens.Add(usage.ReasoningTokens)
+		if s.secGuard != nil {
+			s.secGuard.recordTokens(*cfg, agentID, usage.InputTokens+usage.OutputTokens)
+		}
+		respModel := modelProbe.Model()
+		expectedModel := strings.TrimSpace(targetModel)
+		if expectedModel == "" {
+			expectedModel = strings.TrimSpace(reqModel)
+		}
+		downgraded := false
+		if !cfg.DisableModelDowngradeAlert && !isCountTokens && respModel != "" && expectedModel != "" && IsModelDowngrade(expectedModel, respModel) {
+			downgraded = true
+			if s.secGuard != nil {
+				s.secGuard.emitAlert(SecurityAlert{
+					Kind:         "model_downgrade",
+					Severity:     "high",
+					AgentID:      agentID,
+					UpstreamID:   upstream.ID,
+					UpstreamName: upstream.Name,
+					Detail:       fmt.Sprintf("Requested model %q on %s but upstream responded as %q", expectedModel, upstream.Name, respModel),
+					ActionTaken:  "warn",
+				}, "downgrade:"+upstream.ID+":"+expectedModel+":"+respModel, alertThrottleInterval)
+			}
+		}
 		s.recordRequestLog(r.Context(), RequestLog{
 			ResponseID:       identityW.id,
 			Timestamp:        time.Now().UnixMilli(),
@@ -1254,6 +1441,9 @@ func (s *Server) handleProxy(
 			UpstreamName:     upstream.Name,
 			RequestModel:     reqModel,
 			UpstreamModel:    targetModel,
+			ResponseModel:    respModel,
+			ModelDowngraded:  downgraded,
+			SecretLeakAction: secretLeakAction,
 			StatusCode:       resp.StatusCode,
 			LatencyMs:        totalLatency,
 			InputTokens:      usage.InputTokens,
@@ -1478,6 +1668,25 @@ func passthroughJSON(resp *http.Response, w http.ResponseWriter, proto appcfg.Pr
 	return usage, werr
 }
 
+var (
+	sseReaderPool = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, 64*1024)
+		},
+	}
+	sseDataPrefixBytes = []byte("data:")
+	sseDoneBytes       = []byte("[DONE]")
+	sseNewlineLF       = []byte("\n")
+	sseNewlineCRLF     = []byte("\r\n")
+	usageBytesByProto  = map[appcfg.Protocol][]byte{
+		appcfg.ProtocolAnthropicMessages: []byte(`"usage"`),
+		appcfg.ProtocolOpenAIResponses:   []byte(`"usage"`),
+		appcfg.ProtocolGrokResponses:     []byte(`"usage"`),
+		appcfg.ProtocolOpenAIChat:        []byte(`"usage"`),
+		appcfg.ProtocolGemini:            []byte(`"usageMetadata"`),
+	}
+)
+
 // passthroughSSE 同协议 SSE 透明流式转发并被动提取 Usage 供统计与日志记录
 func passthroughSSE(resp *http.Response, w http.ResponseWriter, proto appcfg.Protocol) (Usage, error) {
 	setSSEHeaders(w)
@@ -1487,33 +1696,74 @@ func passthroughSSE(resp *http.Response, w http.ResponseWriter, proto appcfg.Pro
 		flusher.Flush()
 	}
 
-	var usage Usage
-	br := bufio.NewReaderSize(resp.Body, 64*1024)
+	br := sseReaderPool.Get().(*bufio.Reader)
+	br.Reset(resp.Body)
+	defer func() {
+		br.Reset(nil)
+		sseReaderPool.Put(br)
+	}()
+
+	var merger ir.StreamUsageExtractor
+	if codec, ok := ir.DefaultRegistry.Get(ir.ProtocolID(proto)); ok {
+		merger, _ = codec.(ir.StreamUsageExtractor)
+	}
+	usageMarker := usageBytesByProto[proto]
+	var irUsage ir.Usage
+	var overflow []byte
+
+	processLine := func(line []byte) {
+		if merger == nil || len(line) == 0 {
+			return
+		}
+		trimmed := bytes.TrimSpace(line)
+		if !bytes.HasPrefix(trimmed, sseDataPrefixBytes) {
+			return
+		}
+		data := bytes.TrimSpace(trimmed[len(sseDataPrefixBytes):])
+		if len(data) == 0 || bytes.Equal(data, sseDoneBytes) {
+			return
+		}
+		if usageMarker == nil || ir.ContainsJSONMarkerOrEscapedIdent(data, usageMarker) {
+			merger.MergeStreamUsage(data, &irUsage)
+		}
+	}
+
 	for {
-		line, err := br.ReadString('\n')
-		if len(line) > 0 {
-			if _, werr := io.WriteString(w, line); werr != nil {
-				return usage, werr
-			}
-			if flusher != nil && (line == "\n" || line == "\r\n") {
-				flusher.Flush()
-			}
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "data:") {
-				data := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-				if data != "" && data != "[DONE]" {
-					mergeStreamUsage(proto, []byte(data), &usage)
+		frag, err := br.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			if len(frag) > 0 {
+				if _, werr := w.Write(frag); werr != nil {
+					return usageFromIR(irUsage), werr
+				}
+				if merger != nil {
+					overflow = append(overflow, frag...)
 				}
 			}
+			continue
+		}
+		if len(frag) > 0 {
+			if _, werr := w.Write(frag); werr != nil {
+				return usageFromIR(irUsage), werr
+			}
+		}
+		if len(overflow) > 0 {
+			overflow = append(overflow, frag...)
+			processLine(overflow)
+			overflow = overflow[:0]
+		} else if len(frag) > 0 {
+			if flusher != nil && (bytes.Equal(frag, sseNewlineLF) || bytes.Equal(frag, sseNewlineCRLF)) {
+				flusher.Flush()
+			}
+			processLine(frag)
 		}
 		if err != nil {
 			if err == io.EOF {
 				if flusher != nil {
 					flusher.Flush()
 				}
-				return usage, nil
+				return usageFromIR(irUsage), nil
 			}
-			return usage, err
+			return usageFromIR(irUsage), err
 		}
 	}
 }
@@ -1626,7 +1876,7 @@ func translateJSONResponse(sourceProto, targetProto appcfg.Protocol, resp *http.
 			sourceProto == appcfg.ProtocolOpenAIResponses ||
 			sourceProto == appcfg.ProtocolGrokResponses ||
 			sourceProto == appcfg.ProtocolOpenAIChat) {
-		out, terr = rewriteToolCallBody(out, sourceProto, tw.ids.shorten)
+		out, terr = rewriteToolCallBodyShorten(out, sourceProto, tw.ids.shorten)
 		if terr != nil {
 			writeJSONError(w, http.StatusBadGateway, "Response tool-call ID translation failed: "+terr.Error())
 			return usage, terr
@@ -1932,33 +2182,106 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	})
 }
 
-// applyCORSHeaders 为本机调试与预检请求写入受控 CORS 响应头
-func applyCORSHeaders(w http.ResponseWriter, r *http.Request) {
+func isLoopbackHostName(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+// isLoopbackListenAddr reports whether a TCP listen address binds strictly to loopback.
+func isLoopbackListenAddr(addr string) bool {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return true
+	}
+	host, _, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return isLoopbackHostName(trimmed)
+	}
+	if strings.TrimSpace(host) == "" {
+		// ":18787" listens on all interfaces (0.0.0.0 / ::).
+		return false
+	}
+	return isLoopbackHostName(host)
+}
+
+func (s *Server) isAllowedRequestHost(rawHost string, allowedOrigins []string) bool {
+	s.mu.RLock()
+	boundAddr := s.listenAddr
+	s.mu.RUnlock()
+	if boundAddr == "" || !isLoopbackListenAddr(boundAddr) {
+		return true
+	}
+	h := strings.TrimSpace(rawHost)
+	if h == "" {
+		return false
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	if isLoopbackHostName(h) {
+		return true
+	}
+	for _, ao := range allowedOrigins {
+		if u, err := url.Parse(strings.TrimSpace(ao)); err == nil && strings.EqualFold(u.Hostname(), strings.Trim(h, "[]")) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAllowedGatewayOrigin verifies that a browser Origin is either a loopback debug origin or explicitly allowlisted.
+func isAllowedGatewayOrigin(origin string, allowedOrigins []string) bool {
+	if isLocalDebugOrigin(origin) {
+		return true
+	}
+	trimmed := strings.TrimRight(strings.TrimSpace(origin), "/")
+	for _, allowed := range allowedOrigins {
+		a := strings.TrimRight(strings.TrimSpace(allowed), "/")
+		if a == "" {
+			continue
+		}
+		if strings.EqualFold(a, trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyCORSHeaders 为本机环回或白名单来源写入受控 CORS 响应头（不再向公网网页放开通配符 *）
+func applyCORSHeaders(w http.ResponseWriter, r *http.Request, allowedOrigins []string) {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin != "" && isLocalDebugOrigin(origin) {
+	if origin != "" && isAllowedGatewayOrigin(origin, allowedOrigins) {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Add("Vary", "Origin")
 		w.Header().Set("Access-Control-Allow-Credentials", "true")
-	} else {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Api-Key, X-Goog-Api-Key, Anthropic-Version, Anthropic-Beta, X-Requested-With")
+		w.Header().Set("Access-Control-Max-Age", "86400")
 	}
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Api-Key, X-Goog-Api-Key, Anthropic-Version, Anthropic-Beta, X-Requested-With")
-	w.Header().Set("Access-Control-Max-Age", "86400")
 }
 
 // isLocalDebugOrigin 判断 Origin 是否属于本机环回调试来源
 func isLocalDebugOrigin(origin string) bool {
 	low := strings.ToLower(strings.TrimSpace(origin))
-	if low == "null" || strings.HasPrefix(low, "file://") || strings.HasPrefix(low, "tauri://localhost") {
+	if strings.HasPrefix(low, "tauri://localhost") {
 		return true
 	}
 	u, err := url.Parse(origin)
 	if err != nil {
 		return false
 	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return isLoopbackHostName(u.Hostname())
 }
 
 // buildGeminiModelsURL 拼接 Gemini 上游的 /v1beta/models 列表地址
@@ -2096,4 +2419,241 @@ func truncateAndRedactBody(raw []byte) (string, bool) {
 	text = reRedactKVSecret.ReplaceAllString(text, `${1}[REDACTED]`)
 	text = reRedactKeyPrefix.ReplaceAllString(text, `[REDACTED]`)
 	return text, truncated
+}
+
+func skipJSONWhitespace(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// skipJSONString advances past a JSON string starting at b[i] == '"' using SIMD bytes.IndexByte.
+func skipJSONString(b []byte, i int) (int, bool) {
+	i++
+	for i < len(b) {
+		off := bytes.IndexByte(b[i:], '"')
+		if off < 0 {
+			return 0, false
+		}
+		quotePos := i + off
+		bs := 0
+		for p := quotePos - 1; p >= i && b[p] == '\\'; p-- {
+			bs++
+		}
+		if bs%2 == 0 {
+			return quotePos + 1, true
+		}
+		i = quotePos + 1
+	}
+	return 0, false
+}
+
+func skipJSONValue(b []byte, i int) (int, bool) {
+	i = skipJSONWhitespace(b, i)
+	if i >= len(b) {
+		return 0, false
+	}
+	switch b[i] {
+	case '"':
+		return skipJSONString(b, i)
+	case '{', '[':
+		depth := 1
+		i++
+		for i < len(b) && depth > 0 {
+			switch b[i] {
+			case '"':
+				var ok bool
+				i, ok = skipJSONString(b, i)
+				if !ok {
+					return 0, false
+				}
+			case '{', '[':
+				depth++
+				i++
+			case '}', ']':
+				depth--
+				i++
+			default:
+				i++
+			}
+		}
+		if depth != 0 {
+			return 0, false
+		}
+		return i, true
+	default:
+		start := i
+		for i < len(b) {
+			switch b[i] {
+			case ',', '}', ']', ' ', '\t', '\r', '\n':
+				if i == start {
+					return 0, false
+				}
+				return i, true
+			default:
+				i++
+			}
+		}
+		if i == start {
+			return 0, false
+		}
+		return i, true
+	}
+}
+
+// extractTopLevelModelAndStream reads top-level "model" and "stream" fields from a JSON object body
+// without decoding nested messages/input/tools arrays, falling back to encoding/json only on exotic syntax.
+func extractTopLevelModelAndStream(body []byte, needModel, needStream bool) (model string, stream bool) {
+	if len(body) == 0 || (!needModel && !needStream) {
+		return "", false
+	}
+	i := skipJSONWhitespace(body, 0)
+	if i >= len(body) || body[i] != '{' {
+		return "", false
+	}
+	i++
+	fallback := false
+	for {
+		i = skipJSONWhitespace(body, i)
+		if i >= len(body) {
+			fallback = true
+			break
+		}
+		if body[i] == '}' {
+			if skipJSONWhitespace(body, i+1) == len(body) {
+				return model, stream
+			}
+			fallback = true
+			break
+		}
+		if body[i] != '"' {
+			fallback = true
+			break
+		}
+		keyStart := i
+		keyEnd, ok := skipJSONString(body, i)
+		if !ok {
+			fallback = true
+			break
+		}
+		i = skipJSONWhitespace(body, keyEnd)
+		if i >= len(body) || body[i] != ':' {
+			fallback = true
+			break
+		}
+		i = skipJSONWhitespace(body, i+1)
+		if i >= len(body) {
+			fallback = true
+			break
+		}
+
+		keyRaw := body[keyStart+1 : keyEnd-1]
+		isModelKey := false
+		isStreamKey := false
+		if bytes.IndexByte(keyRaw, '\\') >= 0 {
+			var decodedKey string
+			if json.Unmarshal(body[keyStart:keyEnd], &decodedKey) != nil {
+				fallback = true
+				break
+			}
+			isModelKey = decodedKey == "model"
+			isStreamKey = decodedKey == "stream"
+			if (!isModelKey && strings.EqualFold(decodedKey, "model")) || (!isStreamKey && strings.EqualFold(decodedKey, "stream")) {
+				fallback = true
+				break
+			}
+		} else {
+			if len(keyRaw) == 5 {
+				if string(keyRaw) == "model" {
+					isModelKey = true
+				} else if strings.EqualFold(string(keyRaw), "model") {
+					fallback = true
+					break
+				}
+			} else if len(keyRaw) == 6 {
+				if string(keyRaw) == "stream" {
+					isStreamKey = true
+				} else if strings.EqualFold(string(keyRaw), "stream") {
+					fallback = true
+					break
+				}
+			}
+		}
+
+		valStart := i
+		valEnd, ok := skipJSONValue(body, i)
+		if !ok {
+			fallback = true
+			break
+		}
+		valBytes := body[valStart:valEnd]
+
+		if needModel && isModelKey {
+			if len(valBytes) < 2 || valBytes[0] != '"' {
+				fallback = true
+				break
+			}
+			inner := valBytes[1 : len(valBytes)-1]
+			if bytes.IndexByte(inner, '\\') >= 0 {
+				var s string
+				if json.Unmarshal(valBytes, &s) != nil {
+					fallback = true
+					break
+				}
+				model = strings.TrimSpace(s)
+			} else {
+				model = strings.TrimSpace(string(inner))
+			}
+		} else if needStream && isStreamKey {
+			if bytes.Equal(valBytes, []byte("true")) {
+				stream = true
+			} else if bytes.Equal(valBytes, []byte("false")) {
+				stream = false
+			} else {
+				fallback = true
+				break
+			}
+		}
+
+		i = skipJSONWhitespace(body, valEnd)
+		if i >= len(body) {
+			fallback = true
+			break
+		}
+		if body[i] == ',' {
+			i++
+			continue
+		}
+		if body[i] == '}' {
+			if skipJSONWhitespace(body, i+1) == len(body) {
+				return model, stream
+			}
+			fallback = true
+			break
+		}
+		fallback = true
+		break
+	}
+	if !fallback {
+		return model, stream
+	}
+
+	model = ""
+	stream = false
+	var meta map[string]json.RawMessage
+	if json.Unmarshal(body, &meta) == nil {
+		if needModel {
+			model = strings.TrimSpace(ir.RawString(meta["model"]))
+		}
+		if needStream {
+			stream = ir.RawBool(meta["stream"])
+		}
+	}
+	return model, stream
 }

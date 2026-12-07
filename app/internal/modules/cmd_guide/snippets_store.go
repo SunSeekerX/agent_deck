@@ -13,6 +13,7 @@ import (
 
 	"agent_deck/internal/core/config"
 	shellcmd "agent_deck/internal/drivers/terminal/command"
+	"agent_deck/internal/kit/fuzzy"
 )
 
 const snippetsFileName = "command_snippets.json"
@@ -281,4 +282,75 @@ func ExtractPlaceholders(template string) []string {
 // FillPlaceholders returns readable parameter text; shell execution uses the bound command driver.
 func FillPlaceholders(template string, values map[string]string) string {
 	return shellcmd.Preview(template, values)
+}
+
+// FilterSnippets filters user snippets by optional group and ranks fuzzy matches by descending score.
+func FilterSnippets(items []Snippet, groupFilter, query string) []Snippet {
+	grpFilter := strings.TrimSpace(groupFilter)
+	q := strings.TrimSpace(query)
+	if q == "" {
+		out := make([]Snippet, 0, len(items))
+		for _, s := range items {
+			g := strings.TrimSpace(s.Group)
+			if g == "" {
+				g = "custom"
+			}
+			if grpFilter != "" && grpFilter != "all" && g != grpFilter {
+				continue
+			}
+			out = append(out, s)
+		}
+		return out
+	}
+
+	type scoredSnippet struct {
+		item  Snippet
+		score int
+	}
+	scored := make([]scoredSnippet, 0, len(items))
+	for _, s := range items {
+		g := strings.TrimSpace(s.Group)
+		if g == "" {
+			g = "custom"
+		}
+		if grpFilter != "" && grpFilter != "all" && g != grpFilter {
+			continue
+		}
+		score, ok := snippetFuzzyScore(s, g, q)
+		if !ok {
+			continue
+		}
+		scored = append(scored, scoredSnippet{item: s, score: score})
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		return scored[i].score > scored[j].score
+	})
+	out := make([]Snippet, len(scored))
+	for i, s := range scored {
+		out[i] = s.item
+	}
+	return out
+}
+
+func snippetFuzzyScore(s Snippet, group, q string) (int, bool) {
+	matched := false
+	best := 0
+	consider := func(text string, bonus int) {
+		if strings.TrimSpace(text) == "" {
+			return
+		}
+		if res, ok := fuzzy.Match(q, text); ok {
+			sc := res.Score + bonus
+			if !matched || sc > best {
+				best = sc
+				matched = true
+			}
+		}
+	}
+	consider(s.Content, 20)
+	consider(s.Title, 15)
+	consider(s.AgentID, 5)
+	consider(group, 5)
+	consider(s.Title+" "+s.Content+" "+s.AgentID+" "+group, -4)
+	return best, matched
 }

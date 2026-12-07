@@ -193,17 +193,27 @@ const (
 
 // LocalAdapterInfo 描述枚举到的本机网络接口与虚拟适配器分类
 type LocalAdapterInfo struct {
-	Index     int         `json:"index"`
-	Name      string      `json:"name"`
-	Kind      AdapterKind `json:"kind"`
-	KindTag   string      `json:"kindTag"`
-	MAC       string      `json:"mac,omitempty"`
-	MTU       int         `json:"mtu"`
-	Up        bool        `json:"up"`
-	Running   bool        `json:"running"`
-	IPv4Addrs []string    `json:"ipv4Addrs,omitempty"`
-	IPv6Addrs []string    `json:"ipv6Addrs,omitempty"`
-	FlagsText string      `json:"flagsText,omitempty"`
+	Index         int         `json:"index"`
+	Name          string      `json:"name"`
+	InterfaceDesc string      `json:"interfaceDesc,omitempty"`
+	Kind          AdapterKind `json:"kind"`
+	KindTag       string      `json:"kindTag"`
+	MAC           string      `json:"mac,omitempty"`
+	MTU           int         `json:"mtu"`
+	Up            bool        `json:"up"`
+	Running       bool        `json:"running"`
+	AdminDisabled bool        `json:"adminDisabled,omitempty"`
+	CanToggle     bool        `json:"canToggle,omitempty"`
+	IPv4Addrs     []string    `json:"ipv4Addrs,omitempty"`
+	IPv6Addrs     []string    `json:"ipv6Addrs,omitempty"`
+	FlagsText     string      `json:"flagsText,omitempty"`
+}
+
+// AdapterToggleResult 汇总单张或多张网卡批量启用/禁用的执行结果
+type AdapterToggleResult struct {
+	Succeeded []string `json:"succeeded"`
+	Failed    []string `json:"failed,omitempty"`
+	Error     string   `json:"error,omitempty"`
 }
 
 var protectedSystemProcesses = map[string]bool{

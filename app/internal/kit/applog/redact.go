@@ -23,62 +23,271 @@ var (
 	reJSONSecret  = regexp.MustCompile(`(?i)("[a-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|apikey|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|session[_-]?token|upload[_-]?token|private[_-]?key|client[_-]?secret|authorization|proxy-authorization|cookie|set-cookie|credential|token)"\s*:\s*)"([^"\r\n]*)"`)
 	reEqSecret    = regexp.MustCompile(`(?i)(\b[a-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|apikey|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|session[_-]?token|upload[_-]?token|private[_-]?key|client[_-]?secret|credential)\b\s*=\s*)(\[REDACTED\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&|"')\]}]+)`)
 	reColonSecret = regexp.MustCompile(`(?i)((?:^|[\s,{\[])(?:x-api-key|x-goog-api-key|x-auth-token|x-access-token|x-session-token|anthropic-api-key|openai-api-key|api[_-]?key|access[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|id[_-]?token|token|cookie|set-cookie|password|passwd|passphrase|secret|private[_-]?key|credential)\s*:\s*)(\[REDACTED\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&|"')\]}]+)`)
-	reCLISecret   = regexp.MustCompile(`(?i)(\b--?(?:password|passwd|passphrase|secret|api-key|apikey|token)\s+)('[^']*'|"[^"]*"|[^\s;|&'"]+)`)
+	reCLISecret   = regexp.MustCompile(`(?i)((?:^|[\s;|&])--?(?:password|passwd|passphrase|secret|api-key|apikey|token)\s+)('[^']*'|"[^"]*"|[^\s;|&'"]+)`)
 	reCurlUser    = regexp.MustCompile(`(?i)\b(curl\b[^\r\n;|&]*?\s+(?:-u|--user)\s+['"]?[^:\s'"]+:)([^'\s"|;&]+)`)
 )
+
+type redactHints struct {
+	hasQuote       bool
+	hasColon       bool
+	hasEq          bool
+	hasDash        bool
+	hasUnderscore  bool
+	hasDot         bool
+	hasAt          bool
+	hasSpace       bool
+	hasUpperA      bool
+	hasUnicodeFold bool
+}
+
+func scanRedactHints(s string) redactHints {
+	var h redactHints
+	maybeUnicodeFold := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			h.hasQuote = true
+		case ':':
+			h.hasColon = true
+		case '=':
+			h.hasEq = true
+		case '-':
+			h.hasDash = true
+		case '_':
+			h.hasUnderscore = true
+		case '.':
+			h.hasDot = true
+		case '@':
+			h.hasAt = true
+		case ' ', '\t', '\n', '\r', '\f', '\v':
+			h.hasSpace = true
+		case 'A':
+			h.hasUpperA = true
+		case 0xC5, 0xE2:
+			// U+017F (ſ -> s/S) 与 U+212A (K -> k/K) 是 Go RE2 (?i) 下仅有的折叠到 ASCII 字母的非 ASCII 码点
+			maybeUnicodeFold = true
+		}
+	}
+	if maybeUnicodeFold {
+		h.hasUnicodeFold = strings.Contains(s, "\u017f") || strings.Contains(s, "\u212a")
+	}
+	return h
+}
+
+// containsFoldASCII 零分配判断 s 是否包含全小写 ASCII 关键字 lowerNeedle（忽略 ASCII 大小写）。
+func containsFoldASCII(s, lowerNeedle string) bool {
+	m := len(lowerNeedle)
+	if m == 0 {
+		return true
+	}
+	n := len(s)
+	if m > n {
+		return false
+	}
+	first := lowerNeedle[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	limit := n - m
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c != first && c != firstUpper {
+			continue
+		}
+		matched := true
+		for j := 1; j < m; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func hasKnownAPIKeyCandidate(s string, h redactHints) bool {
+	if len(s) < 11 {
+		return false
+	}
+	if h.hasDash {
+		if strings.Contains(s, "sk-") || strings.Contains(s, "xai-") || strings.Contains(s, "glpat-") || strings.Contains(s, "xox") {
+			return true
+		}
+	}
+	if h.hasUnderscore {
+		if strings.Contains(s, "gsk_") || strings.Contains(s, "hf_") || strings.Contains(s, "github_pat_") {
+			return true
+		}
+		if strings.Contains(s, "gh") &&
+			(strings.Contains(s, "ghp_") || strings.Contains(s, "gho_") || strings.Contains(s, "ghu_") || strings.Contains(s, "ghs_") || strings.Contains(s, "ghr_")) {
+			return true
+		}
+	}
+	if h.hasDot {
+		if strings.Contains(s, "eyJ") || strings.Contains(s, "ya29.") {
+			return true
+		}
+	}
+	if h.hasUpperA {
+		if strings.Contains(s, "AIza") || strings.Contains(s, "AKIA") || strings.Contains(s, "ASIA") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCLISecretKeyword(s string) bool {
+	return containsFoldASCII(s, "pass") ||
+		containsFoldASCII(s, "secret") ||
+		containsFoldASCII(s, "key") ||
+		containsFoldASCII(s, "token")
+}
+
+func hasEqSecretKeyword(s string) bool {
+	return hasCLISecretKeyword(s) || containsFoldASCII(s, "cred")
+}
+
+func hasColonSecretKeyword(s string) bool {
+	return hasEqSecretKeyword(s) || containsFoldASCII(s, "cookie")
+}
+
+func hasJSONSecretKeyword(s string) bool {
+	return hasColonSecretKeyword(s) || containsFoldASCII(s, "auth")
+}
 
 // RedactString 彻底脱敏日志消息、堆栈或配置文本中的私钥、API Key、Bearer/JWT、URL 密码与敏感键值
 func RedactString(raw string) string {
 	if raw == "" {
 		return ""
 	}
+	h := scanRedactHints(raw)
 	s := raw
-	if strings.Contains(s, "PRIVATE KEY-----") {
+	if h.hasDash && strings.Contains(s, "PRIVATE KEY-----") {
 		s = rePEMBlock.ReplaceAllString(s, RedactedToken)
 		s = rePEMTrunc.ReplaceAllString(s, RedactedToken)
 	}
-	if strings.Contains(s, "://") && strings.Contains(s, "@") {
+	if h.hasColon && h.hasAt && strings.Contains(s, "://") {
 		s = reURLCreds.ReplaceAllString(s, "${1}"+RedactedToken+"${3}")
 	}
-	s = replaceGroup2(reAuthHeader, s)
-	s = replaceGroup2(reInlineAuth, s)
-	s = reKnownAPIKey.ReplaceAllString(s, RedactedToken)
-	s = reJSONSecret.ReplaceAllStringFunc(s, func(m string) string {
-		sub := reJSONSecret.FindStringSubmatch(m)
-		if len(sub) < 3 || strings.TrimSpace(sub[2]) == "" || strings.TrimSpace(sub[2]) == RedactedToken {
-			return m
-		}
-		keyName := strings.Trim(strings.SplitN(sub[1], ":", 2)[0], " \t\"")
-		if !IsSensitiveKey(keyName) {
-			return m
-		}
-		return sub[1] + `"` + RedactedToken + `"`
-	})
-	s = replaceGroup2(reEqSecret, s)
-	s = replaceGroup2(reColonSecret, s)
-	s = replaceGroup2(reCLISecret, s)
-	s = replaceGroup2(reCurlUser, s)
+	if (h.hasColon || h.hasEq) && (h.hasUnicodeFold || containsFoldASCII(s, "authorization")) {
+		s = replaceGroup2(reAuthHeader, s)
+	}
+	if len(s) >= 14 && h.hasSpace && (h.hasUnicodeFold || containsFoldASCII(s, "bearer") || containsFoldASCII(s, "basic")) {
+		s = replaceGroup2(reInlineAuth, s)
+	}
+	if hasKnownAPIKeyCandidate(s, h) {
+		s = reKnownAPIKey.ReplaceAllString(s, RedactedToken)
+	}
+	if h.hasQuote && h.hasColon && (h.hasUnicodeFold || hasJSONSecretKeyword(s)) {
+		s = replaceJSONSecret(s)
+	}
+	if h.hasEq && (h.hasUnicodeFold || hasEqSecretKeyword(s)) {
+		s = replaceGroup2(reEqSecret, s)
+	}
+	if h.hasColon && (h.hasUnicodeFold || hasColonSecretKeyword(s)) {
+		s = replaceGroup2(reColonSecret, s)
+	}
+	if h.hasDash && h.hasSpace && (h.hasUnicodeFold || hasCLISecretKeyword(s)) {
+		s = replaceGroup2(reCLISecret, s)
+	}
+	if h.hasDash && h.hasColon && h.hasSpace && (h.hasUnicodeFold || containsFoldASCII(s, "curl")) {
+		s = replaceGroup2(reCurlUser, s)
+	}
 	return s
 }
 
+func replaceJSONSecret(src string) string {
+	idxs := reJSONSecret.FindAllStringSubmatchIndex(src, -1)
+	if len(idxs) == 0 {
+		return src
+	}
+	var b strings.Builder
+	last := 0
+	modified := false
+	for _, loc := range idxs {
+		if len(loc) < 6 || loc[2] < 0 || loc[4] < 0 {
+			continue
+		}
+		g2 := strings.TrimSpace(src[loc[4]:loc[5]])
+		if g2 == "" || g2 == RedactedToken {
+			continue
+		}
+		g1 := src[loc[2]:loc[3]]
+		keyPart := g1
+		if colon := strings.IndexByte(g1, ':'); colon >= 0 {
+			keyPart = g1[:colon]
+		}
+		keyName := strings.Trim(keyPart, " \t\"")
+		if !IsSensitiveKey(keyName) {
+			continue
+		}
+		if !modified {
+			b.Grow(len(src))
+			modified = true
+		}
+		b.WriteString(src[last:loc[0]])
+		b.WriteString(g1)
+		b.WriteByte('"')
+		b.WriteString(RedactedToken)
+		b.WriteByte('"')
+		last = loc[1]
+	}
+	if !modified {
+		return src
+	}
+	b.WriteString(src[last:])
+	return b.String()
+}
+
 func replaceGroup2(re *regexp.Regexp, src string) string {
-	return re.ReplaceAllStringFunc(src, func(m string) string {
-		sub := re.FindStringSubmatch(m)
-		if len(sub) < 3 {
-			return m
+	idxs := re.FindAllStringSubmatchIndex(src, -1)
+	if len(idxs) == 0 {
+		return src
+	}
+	var b strings.Builder
+	last := 0
+	modified := false
+	for _, loc := range idxs {
+		if len(loc) < 6 || loc[2] < 0 || loc[4] < 0 {
+			continue
 		}
-		val := strings.Trim(strings.TrimSpace(sub[2]), `"'`)
+		g2 := src[loc[4]:loc[5]]
+		val := strings.Trim(strings.TrimSpace(g2), `"'`)
 		if val == "" || val == RedactedToken {
-			return m
+			continue
 		}
-		if strings.HasPrefix(sub[2], `"`) && strings.HasSuffix(sub[2], `"`) {
-			return sub[1] + `"` + RedactedToken + `"`
+		if !modified {
+			b.Grow(len(src))
+			modified = true
 		}
-		if strings.HasPrefix(sub[2], `'`) && strings.HasSuffix(sub[2], `'`) {
-			return sub[1] + `'` + RedactedToken + `'`
+		b.WriteString(src[last:loc[0]])
+		b.WriteString(src[loc[2]:loc[3]])
+		if strings.HasPrefix(g2, `"`) && strings.HasSuffix(g2, `"`) {
+			b.WriteByte('"')
+			b.WriteString(RedactedToken)
+			b.WriteByte('"')
+		} else if strings.HasPrefix(g2, `'`) && strings.HasSuffix(g2, `'`) {
+			b.WriteByte('\'')
+			b.WriteString(RedactedToken)
+			b.WriteByte('\'')
+		} else {
+			b.WriteString(RedactedToken)
 		}
-		return sub[1] + RedactedToken
-	})
+		last = loc[1]
+	}
+	if !modified {
+		return src
+	}
+	b.WriteString(src[last:])
+	return b.String()
 }
 
 // IsSensitiveKey 判断结构化日志属性键名是否代表凭据或密钥，同时放行 Token 计数字段（如 input_tokens）

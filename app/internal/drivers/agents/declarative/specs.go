@@ -2,7 +2,7 @@ package declarative
 
 import "agent_deck/internal/drivers/agents/contract"
 
-// builtinTier2Specs declares the 23 extended-tier ecosystem agent drivers.
+// builtinTier2Specs declares the 28 extended-tier ecosystem agent drivers.
 var builtinTier2Specs = []Spec{
 	{
 		ID:            "claude_desktop",
@@ -32,6 +32,130 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "json",
 		MCPTopKey: "mcpServers",
+	},
+	{
+		ID:           "codex_desktop",
+		DisplayName:  "Codex Desktop",
+		OfficialAuth: "chatgpt",
+		APIKeyAuth:   "api_key",
+		Endpoints: []string{
+			"https://api.openai.com/v1",
+			"https://chatgpt.com/backend-api/codex",
+		},
+		EnvKeys: []string{"OPENAI_API_KEY"},
+		AuthHints: []string{
+			"model_provider",
+			"openai_base_url",
+			"chatgpt_base_url",
+			"OPENAI_BASE_URL",
+			"OPENAI_API_KEY",
+			"auth_mode",
+		},
+		PrimaryProto:  "openai_responses",
+		SupportProtos: []string{"openai_responses", "openai_chat"},
+		GatewayPrefix: "/proxy/codex",
+		WireProto: contract.WireProtocolDescriptor{
+			Code:              "openai_responses",
+			Label:             "OpenAI Responses",
+			WirePath:          "/v1/responses",
+			AllowVendorRefine: true,
+			AllowChatFallback: true,
+		},
+		Release: contract.ReleaseChannelSpec{
+			SkipDesktopRemote: true,
+			UpdateOptions: []contract.UpdateCommandSpec{
+				{
+					Channel:     "desktop",
+					Label:       "Microsoft Store (Codex Desktop)",
+					Command:     "winget upgrade 9PLM9XGG6VKS --source msstore",
+					DownloadURL: "ms-windows-store://pdp/?ProductId=9PLM9XGG6VKS",
+					Platform:    "windows",
+				},
+			},
+		},
+		OAuthFiles:    []string{".codex/auth.json"},
+		OAuthProvider: "OpenAI ChatGPT",
+		ProfileOAuth: []contract.OAuthProfileSlot{
+			{
+				Role:    "auth",
+				Label:   "Codex Auth (auth.json)",
+				RelPath: ".codex/auth.json",
+				BaseDir: "home",
+				Path:    ".codex/auth.json",
+				Format:  "json",
+			},
+		},
+		Quickstart: contract.QuickstartCapability{
+			Supported:     true,
+			DefaultModel:  "gpt-5.4",
+			ProtocolRule:  contract.QSProtocolFixed,
+			FixedProtocol: "openai_responses",
+			PreviewPaths: []contract.QuickstartPathSpec{
+				{BaseDir: "home", RelPath: ".codex/config.toml"},
+				{BaseDir: "home", RelPath: ".codex/auth.json"},
+			},
+		},
+		MCPFormat: "toml",
+		MCPTopKey: "mcp_servers",
+	},
+	{
+		ID:            "opencode_desktop",
+		DisplayName:   "OpenCode Desktop",
+		APIKeyAuth:    "api_key",
+		EnvKeys:       []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY"},
+		PrimaryProto:  "openai_chat",
+		SupportProtos: []string{"openai_chat", "openai_responses", "anthropic_messages", "gemini", "grok_responses"},
+		GatewayPrefix: "/proxy/opencode",
+		WireProto: contract.WireProtocolDescriptor{
+			DetectFromConfig: true,
+		},
+		Release: contract.ReleaseChannelSpec{
+			UnavailableMessage: "opencode desktop latest version unavailable",
+			DesktopSources: []contract.ReleaseSourceSpec{
+				{
+					Kind:        contract.ReleaseProbeGitHub,
+					URL:         "https://api.github.com/repos/anomalyco/opencode/releases/latest",
+					TagPrefix:   "v",
+					OverrideKey: "opencode_github",
+					SourceLabel: "GitHub Releases",
+					ReleaseURL:  "https://github.com/anomalyco/opencode/releases",
+				},
+			},
+			Sources: []contract.ReleaseSourceSpec{
+				{
+					Kind:        contract.ReleaseProbeGitHub,
+					URL:         "https://api.github.com/repos/anomalyco/opencode/releases/latest",
+					TagPrefix:   "v",
+					OverrideKey: "opencode_github",
+					SourceLabel: "GitHub Releases",
+					ReleaseURL:  "https://github.com/anomalyco/opencode/releases",
+				},
+			},
+			UpdateOptions: []contract.UpdateCommandSpec{
+				{Channel: "download", Label: "OpenCode Desktop Download", DownloadURL: "https://opencode.ai/download"},
+			},
+		},
+		OAuthFiles:    []string{"opencode/auth.json"},
+		OAuthProvider: "OpenCode OAuth",
+		ProfileOAuth: []contract.OAuthProfileSlot{
+			{
+				Role:    "oauth_credentials",
+				Label:   "OpenCode Auth (auth.json)",
+				RelPath: "opencode/auth.json",
+				BaseDir: "xdg_data",
+				Path:    "opencode/auth.json",
+				Format:  "json",
+			},
+		},
+		Quickstart: contract.QuickstartCapability{
+			Supported:    true,
+			DefaultModel: "claude-sonnet-4-5",
+			PreviewPaths: []contract.QuickstartPathSpec{
+				{BaseDir: "xdg_config", RelPath: "opencode/opencode.json"},
+			},
+		},
+		MCPFormat: "jsonc",
+		MCPTopKey: "mcp",
 	},
 	{
 		ID:          "copilot",
@@ -290,7 +414,7 @@ var builtinTier2Specs = []Spec{
 	},
 	{
 		ID:            "openclaw",
-		DisplayName:   "OpenClaw",
+		DisplayName:   "OpenClaw CLI",
 		APIKeyAuth:    "api_key",
 		EnvKeys:       []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"},
 		PrimaryProto:  "openai_chat",
@@ -307,6 +431,29 @@ var builtinTier2Specs = []Spec{
 			},
 			UpdateOptions: []contract.UpdateCommandSpec{
 				{Channel: "npm", Label: "npm (openclaw)", Command: "npm install -g openclaw@latest"},
+			},
+		},
+		Quickstart: contract.QuickstartCapability{
+			Supported:    true,
+			DefaultModel: "claude-sonnet-4-5",
+			PreviewPaths: []contract.QuickstartPathSpec{
+				{BaseDir: "home", RelPath: ".openclaw/openclaw.json"},
+			},
+		},
+		MCPFormat: "jsonc",
+		MCPTopKey: "mcpServers",
+	},
+	{
+		ID:            "openclaw_desktop",
+		DisplayName:   "OpenClaw Desktop",
+		APIKeyAuth:    "api_key",
+		EnvKeys:       []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"},
+		PrimaryProto:  "openai_chat",
+		SupportProtos: []string{"openai_chat", "anthropic_messages"},
+		GatewayPrefix: "/proxy/openclaw",
+		Release: contract.ReleaseChannelSpec{
+			UpdateOptions: []contract.UpdateCommandSpec{
+				{Channel: "download", Label: "OpenClaw Desktop Releases", DownloadURL: "https://github.com/OpenClaw/OpenClaw/releases"},
 			},
 		},
 		Quickstart: contract.QuickstartCapability{
@@ -370,13 +517,23 @@ var builtinTier2Specs = []Spec{
 	},
 	{
 		ID:            "zcode",
-		DisplayName:   "ZCode",
+		DisplayName:   "ZCode Desktop",
 		APIKeyAuth:    "api_key",
 		Endpoints:     []string{"https://open.bigmodel.cn", "https://api.z.ai"},
 		EnvKeys:       []string{"ZHIPU_API_KEY", "BIGMODEL_API_KEY"},
 		PrimaryProto:  "openai_chat",
 		SupportProtos: []string{"openai_chat", "openai_responses", "anthropic_messages"},
 		Release: contract.ReleaseChannelSpec{
+			DesktopSources: []contract.ReleaseSourceSpec{
+				{
+					Kind:        contract.ReleaseProbeGitHub,
+					URL:         "https://api.github.com/repos/zai-org/ZCode/releases/latest",
+					TagPrefix:   "v",
+					OverrideKey: "zcode_github",
+					SourceLabel: "GitHub Releases",
+					ReleaseURL:  "https://zcode.z.ai",
+				},
+			},
 			Sources: []contract.ReleaseSourceSpec{
 				{
 					Kind:        contract.ReleaseProbeGitHub,
@@ -386,6 +543,45 @@ var builtinTier2Specs = []Spec{
 					SourceLabel: "GitHub Releases",
 					ReleaseURL:  "https://zcode.z.ai",
 				},
+			},
+			UpdateOptions: []contract.UpdateCommandSpec{
+				{Channel: "download", Label: "ZCode Desktop Download", DownloadURL: "https://zcode.z.ai"},
+			},
+		},
+		Quickstart: contract.QuickstartCapability{
+			Supported:    true,
+			DefaultModel: "claude-sonnet-4-5",
+			ProtocolRule: contract.QSProtocolAnthropicOrCodex,
+			PreviewPaths: []contract.QuickstartPathSpec{
+				{BaseDir: "home", RelPath: ".zcode/v2/provider_config.json"},
+			},
+		},
+		MCPFormat: "json",
+		MCPTopKey: "mcpServers",
+	},
+	{
+		ID:            "zcode_cli",
+		DisplayName:   "ZCode CLI",
+		APIKeyAuth:    "api_key",
+		Endpoints:     []string{"https://open.bigmodel.cn", "https://api.z.ai"},
+		EnvKeys:       []string{"ZHIPU_API_KEY", "BIGMODEL_API_KEY"},
+		PrimaryProto:  "openai_chat",
+		SupportProtos: []string{"openai_chat", "openai_responses", "anthropic_messages"},
+		GatewayPrefix: "/proxy/zcode",
+		Release: contract.ReleaseChannelSpec{
+			DefaultCLIChannel: "native",
+			Sources: []contract.ReleaseSourceSpec{
+				{
+					Kind:        contract.ReleaseProbeGitHub,
+					URL:         "https://api.github.com/repos/zai-org/ZCode/releases/latest",
+					TagPrefix:   "v",
+					OverrideKey: "zcode_github",
+					SourceLabel: "GitHub Releases",
+					ReleaseURL:  "https://github.com/zai-org/ZCode/releases",
+				},
+			},
+			UpdateOptions: []contract.UpdateCommandSpec{
+				{Channel: "download", Label: "ZCode CLI Releases", DownloadURL: "https://github.com/zai-org/ZCode/releases"},
 			},
 		},
 		Quickstart: contract.QuickstartCapability{
@@ -475,7 +671,7 @@ var builtinTier2Specs = []Spec{
 	},
 	{
 		ID:            "goose",
-		DisplayName:   "Goose",
+		DisplayName:   "Goose CLI",
 		APIKeyAuth:    "api_key",
 		EnvKeys:       []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY"},
 		PrimaryProto:  "openai_chat",
@@ -495,6 +691,47 @@ var builtinTier2Specs = []Spec{
 			UpdateOptions: []contract.UpdateCommandSpec{
 				{Channel: "native", Label: "Official Shell Installer", Command: "curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash", Platform: "wsl"},
 				{Channel: "download", Label: "GitHub Releases", DownloadURL: "https://github.com/aaif-goose/goose/releases"},
+			},
+		},
+		Quickstart: contract.QuickstartCapability{
+			Supported:    true,
+			DefaultModel: "claude-sonnet-4-5",
+			ProtocolRule: contract.QSProtocolAnthropicNoV1,
+		},
+		MCPFormat: "yaml",
+		MCPTopKey: "extensions",
+	},
+	{
+		ID:            "goose_desktop",
+		DisplayName:   "Goose Desktop",
+		APIKeyAuth:    "api_key",
+		EnvKeys:       []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY"},
+		PrimaryProto:  "openai_chat",
+		SupportProtos: []string{"openai_chat", "anthropic_messages"},
+		GatewayPrefix: "/proxy/goose",
+		Release: contract.ReleaseChannelSpec{
+			DesktopSources: []contract.ReleaseSourceSpec{
+				{
+					Kind:        contract.ReleaseProbeGitHub,
+					URL:         "https://api.github.com/repos/aaif-goose/goose/releases/latest",
+					TagPrefix:   "v",
+					OverrideKey: "goose_github",
+					SourceLabel: "GitHub Releases",
+					ReleaseURL:  "https://github.com/aaif-goose/goose/releases",
+				},
+			},
+			Sources: []contract.ReleaseSourceSpec{
+				{
+					Kind:        contract.ReleaseProbeGitHub,
+					URL:         "https://api.github.com/repos/aaif-goose/goose/releases/latest",
+					TagPrefix:   "v",
+					OverrideKey: "goose_github",
+					SourceLabel: "GitHub Releases",
+					ReleaseURL:  "https://github.com/aaif-goose/goose/releases",
+				},
+			},
+			UpdateOptions: []contract.UpdateCommandSpec{
+				{Channel: "download", Label: "Goose Desktop Releases", DownloadURL: "https://github.com/aaif-goose/goose/releases"},
 			},
 		},
 		Quickstart: contract.QuickstartCapability{

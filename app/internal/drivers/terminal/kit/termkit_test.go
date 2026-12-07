@@ -670,3 +670,29 @@ func TestOSC99SnifferShared(t *testing.T) {
 		t.Fatalf("OSC99Sniffer parsed %+v, want [[Agent All done]]", got)
 	}
 }
+
+func TestStripVTSequencesAndCleanPreviewNoGarbledEscapeText(t *testing.T) {
+	// 模拟真实 ConPTY 4096 字节环形缓冲截断 + OSC 133/7 + CSI 24-bit 色码 + DEC 私有模式 + TUI 边框/旋转符号
+	raw := "38;2;148;163;184m?2026h7;file://DESKTOP/mnt/d/code\x07" +
+		"\x1b[?2004h\x1b]133;A\x07\x1b[1;32mssx@dev\x1b[0m \ue0b0 \x1b[34m~/proj\x1b[0m\x1b]133;B\x07\r\n" +
+		"compiling 10%\rcompiling 50%\r\x1b[32mbuild succeeded\x1b[0m\r\n" +
+		"\x1b[38;2;99;102;241m╭────────────────────╮\x1b[0m\r\n" +
+		"\x1b[2K⠋\r\n" +
+		"\x1b]133;D;0" // 尾部截断的未闭合 OSC
+
+	tr, sum := CleanTerminalTranscript(raw, 20, 4096)
+	for _, forbidden := range []string{"133;", "2026h", "2004h", "38;2;", "file://DESKTOP", "\x1b", "\x07", "compiling 10%"} {
+		if strings.Contains(tr, forbidden) || strings.Contains(sum, forbidden) {
+			t.Fatalf("garbled VT sequence %q leaked into transcript=%q summary=%q", forbidden, tr, sum)
+		}
+	}
+	if sum != "build succeeded" {
+		t.Fatalf("expected clean meaningful summary %q (skipping box border & spinner), got %q (tr=%q)", "build succeeded", sum, tr)
+	}
+	if got := FormatPreviewLine("╭────────╮ ⠋ \ue0b0"); got != "" {
+		t.Fatalf("expected decorative-only preview line skipped, got %q", got)
+	}
+	if got := SanitizeTerminalTitle("\x1b]0;bad\x07 \ue0b0  claude · agent_deck \r\n\t"); got != "claude · agent_deck" {
+		t.Fatalf("SanitizeTerminalTitle unexpected: %q", got)
+	}
+}

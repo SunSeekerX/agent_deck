@@ -39,6 +39,24 @@
 5. **反熵增与 Clean Slate 命名纪律**：代码按稳定业务域概念归位，严禁新增 `p0_*`、`fix*`、`audit*`、`recheck*` 等按迭代/修补轮次命名的生产或测试文件，严禁拼盘式跨城状态结构体；共享基础设施（如泛型串行防抖落盘队列 `kit/uistore.SerialSaveQueue`、统一浮层栈 `kit/uistore.OverlayStack`）统一复用，不重复手写。
 6. **16 语国际化规范保持**：维持 `internal/kit/i18n/catalogs/<lang>.json` 的 16 份单语言扁平 JSON（`t_` 前缀小写下划线键 + 无锁 O(1) 运行时查表 + Go AST 无裸中文守卫）。
 
+## 极致性能量化红线与反模式防复发铁律
+
+面向 60/120fps 原生 GPU 体验与低功耗常驻，新增与改动代码必须守住以下 8 条量化红线（严禁重犯历史高频性能反模式）：
+
+1. **UI 主线程帧预算（`< 1ms` 视图构建、0 系统调用、0 全量深拷）**：`View()`/`Render()` 内严禁调用文件/注册表/SQLite/DPAPI/子进程/`exec.LookPath`/正则编译，严禁每帧深拷贝大切片（`Catalog()`、`AllSessions()`、`Environments()`、`EditBuf.String()`）或急切求值 `pick(cond, i18n.Tf(...), ...)`；列表过滤/排序/聚合/徽标/脏态判定一律基于单调版本号 + `kit/uistore.Memo` 做到命中 `O(1)` 零分配；超过 **60 行** 的滚动列表/大纲/文件树必须虚拟化（`ui.List` 或固定行高视口裁切）。
+2. **流式渲染节流与拖拽防抖**：AI 流式输出/终端预览严禁逐 token 触发 `win.Update` 与 `+=` 字符串拼接，须走 `strings.Builder` + `≥33ms`（≤30Hz）合并刷帧 + 增量块级渲染；分割条/窗口/画布高频拖拽落盘必须延迟快照防抖（`≥300ms`），严禁 `delay=0` 每像素触发 `AtomicWriteFile`/`FlushFileBuffers`；终端雷达/预览严禁周期全量导出 `term.Text()`（一律复用有界环形缓冲 `OutputPreview`）。
+3. **静置与托盘零唤醒（0 FPS / 0 Hz 轮询）**：严禁常驻短间隔轮询（如 `WaitForSingleObject(25ms)` 40Hz 唤醒、无条件 1Hz `win.Update()` GPU 重绘、空队列常驻 `time.Ticker`）；阻塞等待一律事件驱动（`WaitForMultipleObjects(INFINITE)` + 取消事件），定时刷新须实现 `host.TickNeedChecker` 按需唤醒 UI，窗口隐藏至托盘后后台低频维护走 `mygo.RunOnMain` 不触发 GPU 重绘。
+4. **零无谓子进程与 WSL 9P 节流**：纯 Win32 API / 注册表 / 确定性本地元数据可完成的探测（内存/电源/启动项/Defender 排除项、AppX `AppModel\Repository\Packages`、`GetExtendedTcpTable/UdpTable`、`nvml.dll`、`DnsFlushResolverCache`、`npm/cargo/pip` 包元数据、`.cmd` shim 指向 `package.json`）严禁冷启 `powershell.exe`/`reg.exe`/`netstat`/`ipconfig`/`nvidia-smi`/`cmd.exe`；必要子进程须批量合并（禁止循环内逐项 `exec.Command`）、并发加 `singleflight` 防惊群；`\\wsl.localhost` 9P 路径优先单次 `os.ReadDir` 或 WSL 侧单进程批处理（`rg`/`git grep`/单脚本），禁止循环百次串行 9P `os.Stat`/`ReadFile`。
+5. **DPAPI / 凭据边界与锁粒度**：Windows `CryptUnprotectData` 为跨进程 LSASS RPC（~0.5–1.5ms/次），严禁出现在 UI 渲染帧、列表刷新、网关每请求热路径或批量去重循环中；列表/去重仅查未加密元数据列，高频只读凭据在业务层以 `atomic.Pointer` 缓存并在变更时失效，严禁在 L0 `secret_vault` 做绕过 `VaultLockManager` 锁屏清零边界的全局明文缓存。
+6. **存储索引与零拷贝协议热路径**：
+   - **DuckDB**：禁止循环逐行 `INSERT`/`ON CONFLICT DO UPDATE`（~15ms/行）；批量写入须在 Go 内存预聚合小时桶/槽位 + 显式列名多行 SQL `INSERT`（异步微批刷盘，退出 5s 宽限期同步落盘），维持 `SetMaxOpenConns(1)` 防死锁；0 Parquet 归档直查热表跳过 `UNION ALL`/`QUALIFY`，有归档先谓词下推再合并去重。
+   - **SQLite / FTS5 / 算法**：前缀查询禁用 `LIKE 'prefix:%'`（默认大小写不敏感失效 B-Tree 索引），改用 `>= 'prefix:' AND < 'prefix;'`；禁 N+1 点查与冷启干净状态全删重建镜像；FTS5 CJK 1–2 字词元禁加 `*` 通配，词元化/向量化在锁外零分配预计算；热路径禁 $O(N^2)$（如循环 `utf8.Valid`、倒置 `S×A` 重复原子写盘）。
+   - **网关与日志**：日志脱敏/SSE 用量解析先做逐正则字节/关键词门控再进正则或 JSON；同协议透传无变更直接零拷贝返回原 `[]byte`（严禁无条件 `Unmarshal+Marshal` 破坏 Prompt Cache 键序，须守住 `thought_signature` 与非法 ID 检查）；协议解码走单趟 `map[string]json.RawMessage` 杜绝 4–6 遍重复解析；无关配置变更禁调用 `CloseIdleConnections()`，不可达主机按传输层错误短路同 `Host` 候选 URL。
+7. **SFTP 流水线与启动/编译/资源红线**：
+   - SFTP 统一收口 `L2 internal/drivers/sftp`（禁止跨模块拷贝漂移），默认开启并发读写流水线（`UseConcurrentReads/Writes` + `ReadFrom/WriteTo`）、禁持全局锁发网络 RTT、续传优先远端 `head -c | sha256sum`（平滑回退）。
+   - **包 `init()` 零重计算**：严禁 `init()` 解析多 MB JSON/全量 SVG/扫盘（`i18n` 按语种 `sync.Once` 懒加载并守住 `errcode` 仅查已加载语种；图标/字体按需解码，内置小图标限幅 `≤128×128`）；`SharedReadOnly` 子进程不分配 64 MB 字节缓存；重型 CGO 驱动（如 `duckdb-go/v2`）走独立驱动包按需注册、开发/测试启用动态链接、独立 `t.TempDir()` 单测加 `t.Parallel()`，核心热路径配套 `Benchmark*` 回归守卫。
+8. **3D 官网（`website/`）渲染与首包红线**：3D 热点投影/鼠标倾斜严禁 `setState` 触发 React 重渲染（直写 DOM `ref.style.transform`）；禁用触发全屏二次渲染的 `transmission` 材质（改用 PBR `clearcoat` 反射玻璃），重复网格合批/实例化，暗/亮 `PMREM` 双缓存复用，离屏/隐藏/定格收敛即停 `requestAnimationFrame`；`vite.config.ts` 显式拆分 `react-dom/client`+`scheduler`，3D 引擎与 16 语种词表全部动态按需懒加载，字体子集 WOFF2，位图严格 WebP+SVG。
+
 ## 源码草稿与跨环境终端
 
 - 退出时自动保留未保存源码的本地草稿，下次启动恢复；不自动覆盖项目源码。草稿/工作区落盘失败时保留应用，允许重试、完整导出或明确放弃退出。

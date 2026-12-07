@@ -82,6 +82,11 @@ type TerminalPasteRequestEvent struct {
 	Text string
 }
 
+// DriverStoreChangedEvent 在驱动管理或垃圾清理删除/恢复/安装驱动包后发布，驱动双方同步刷新仓库状态。
+type DriverStoreChangedEvent struct {
+	Source string
+}
+
 // DataStoreSnapshot 描述跨模块共享的只读应用目录与启动元数据。
 type DataStoreSnapshot struct {
 	DataDir        string

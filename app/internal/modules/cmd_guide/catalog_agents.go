@@ -3,6 +3,8 @@ package cmdguide
 import (
 	"sort"
 	"strings"
+
+	"agent_deck/internal/kit/fuzzy"
 )
 
 // CoreAgentIDs 返回官方命令手册覆盖的 8 大主力 Agent 顺序（按真实使用频次排前）
@@ -81,10 +83,32 @@ func TotalCommandCount() int {
 	return n
 }
 
-// FilterCommands 按高频精选、形态、分类与搜索关键词过滤命令条目（结果已按真实高频降序排列）
+// FilterCommands 按高频精选、形态、分类与模糊搜索关键词过滤命令条目；
+// 查询为空时保持真实高频降序，有查询词时按 fuzzy.Match 得分降序稳定排列。
 func FilterCommands(entries []CommandEntry, hotOnly bool, kind CommandKind, cat CommandCategory, query string, resolveText func(key string) string) []CommandEntry {
-	q := strings.ToLower(strings.TrimSpace(query))
-	out := make([]CommandEntry, 0, len(entries))
+	q := strings.TrimSpace(query)
+	if q == "" {
+		out := make([]CommandEntry, 0, len(entries))
+		for _, e := range entries {
+			if hotOnly && !e.Hot {
+				continue
+			}
+			if kind != "" && e.Kind != kind {
+				continue
+			}
+			if cat != "" && e.Category != cat {
+				continue
+			}
+			out = append(out, e)
+		}
+		return out
+	}
+
+	type scoredEntry struct {
+		entry CommandEntry
+		score int
+	}
+	scored := make([]scoredEntry, 0, len(entries))
 	for _, e := range entries {
 		if hotOnly && !e.Hot {
 			continue
@@ -95,34 +119,77 @@ func FilterCommands(entries []CommandEntry, hotOnly bool, kind CommandKind, cat 
 		if cat != "" && e.Category != cat {
 			continue
 		}
-		if q != "" && !commandMatchesQuery(e, q, resolveText) {
+		score, ok := commandFuzzyScore(e, q, resolveText)
+		if !ok {
 			continue
 		}
-		out = append(out, e)
+		scored = append(scored, scoredEntry{entry: e, score: score})
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		return scored[i].score > scored[j].score
+	})
+	out := make([]CommandEntry, len(scored))
+	for i, s := range scored {
+		out[i] = s.entry
 	}
 	return out
 }
 
-func commandMatchesQuery(e CommandEntry, q string, resolveText func(string) string) bool {
-	if strings.Contains(strings.ToLower(e.Command), q) ||
-		strings.Contains(strings.ToLower(e.Example), q) ||
-		strings.Contains(strings.ToLower(e.AgentID), q) {
-		return true
+func commandFuzzyScore(e CommandEntry, q string, resolveText func(string) string) (int, bool) {
+	matched := false
+	best := 0
+	consider := func(text string, bonus int) {
+		if strings.TrimSpace(text) == "" {
+			return
+		}
+		if res, ok := fuzzy.Match(q, text); ok {
+			sc := res.Score + bonus
+			if !matched || sc > best {
+				best = sc
+				matched = true
+			}
+		}
+	}
+
+	consider(e.Command, 20)
+	consider(e.Example, 10)
+	consider(e.AgentID, 0)
+	for _, kw := range e.Keywords {
+		consider(kw, 5)
+	}
+	var desc, note string
+	if resolveText != nil {
+		desc = resolveText(e.DescKey)
+		consider(desc, 0)
+		if e.NoteKey != "" {
+			note = resolveText(e.NoteKey)
+			consider(note, 0)
+		}
+	}
+
+	// Cross-field fallback so multi-token queries (e.g. "claude resume") can span AgentID + Command/Keywords.
+	var sb strings.Builder
+	sb.WriteString(e.AgentID)
+	sb.WriteByte(' ')
+	sb.WriteString(e.Command)
+	if e.Example != "" {
+		sb.WriteByte(' ')
+		sb.WriteString(e.Example)
 	}
 	for _, kw := range e.Keywords {
-		if strings.Contains(strings.ToLower(kw), q) {
-			return true
-		}
+		sb.WriteByte(' ')
+		sb.WriteString(kw)
 	}
-	if resolveText != nil {
-		if strings.Contains(strings.ToLower(resolveText(e.DescKey)), q) {
-			return true
-		}
-		if e.NoteKey != "" && strings.Contains(strings.ToLower(resolveText(e.NoteKey)), q) {
-			return true
-		}
+	if desc != "" {
+		sb.WriteByte(' ')
+		sb.WriteString(desc)
 	}
-	return false
+	if note != "" {
+		sb.WriteByte(' ')
+		sb.WriteString(note)
+	}
+	consider(sb.String(), -4)
+	return best, matched
 }
 
 func buildBuiltinGuides() []AgentGuide {

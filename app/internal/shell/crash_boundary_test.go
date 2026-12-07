@@ -18,11 +18,11 @@ type panickingFeature struct {
 	shouldPanic bool
 }
 
-func (f *panickingFeature) Render(c *ui.Context, p uikit.Palette) {
+func (f *panickingFeature) Render(p uikit.Palette) {
 	if f.shouldPanic {
 		panic("simulated module view crash with sk-panicleak999999")
 	}
-	f.fakeFeature.Render(c, p)
+	f.fakeFeature.Render(p)
 }
 
 func TestShellRenderErrorBoundaryAndLiveLoggingConfigReload(t *testing.T) {
@@ -48,7 +48,7 @@ func TestShellRenderErrorBoundaryAndLiveLoggingConfigReload(t *testing.T) {
 	defer func() { _ = a.Shutdown() }()
 
 	// 1. 首帧触发模块 panic：壳层渲染错误边界必须捕获、记录脱敏崩溃报告、不崩进程
-	ui.NewTester(func(c *ui.Context) { a.View(c) }, 1280, 800).Frame()
+	ui.NewTester(func() { a.View() }, 1280, 800).Frame()
 	if a.renderCrashMsg == "" || a.renderCrashFile == "" {
 		t.Fatalf("expected error boundary to capture crash msg and file, got msg=%q file=%q", a.renderCrashMsg, a.renderCrashFile)
 	}
@@ -62,7 +62,7 @@ func TestShellRenderErrorBoundaryAndLiveLoggingConfigReload(t *testing.T) {
 	}
 
 	// 2. 下一帧应稳定渲染降级恢复卡片（不再次崩溃）
-	ui.NewTester(func(c *ui.Context) { a.View(c) }, 1280, 800).Frame()
+	ui.NewTester(func() { a.View() }, 1280, 800).Frame()
 
 	// 3. 切换模块自动清除错误边界状态
 	a.Navigate(host.ModuleSettings, "logs")

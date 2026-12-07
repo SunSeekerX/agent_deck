@@ -21,39 +21,42 @@ import (
 	"agent_deck/internal/core/storage"
 	"agent_deck/internal/core/uikit"
 	gitops "agent_deck/internal/drivers/git"
+	termkit "agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
 	codews "agent_deck/internal/modules/code_workspace"
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 )
 
 type stubCodeWSHost struct {
-	mu          sync.Mutex
-	cfg         appcfg.Config
-	layout      appcfg.DataLayout
-	dataDir     string
-	cfgPath     string
-	demo        bool
-	writable    bool
-	sidebarMode string
-	activeMod   host.ModuleID
-	query       string
-	overlays    *host.OverlayStack
-	events      *uistore.EventBus
-	services    *host.ServiceStore
-	saveCoord   *host.SaveCoordinator
-	toasts      []host.ToastSpec
-	notifs      []host.NotificationSpec
-	confirms    []host.ConfirmSpec
-	lockSpecs   []host.FileLockSpec
-	termReqs    []host.TerminalLaunchRequest
-	copiedTexts []string
-	navHistory  []host.ModuleID
-	saveCalls   int
-	updateHook  func(func())
-	envs        []envscan.Environment
+	mu           sync.Mutex
+	cfg          appcfg.Config
+	layout       appcfg.DataLayout
+	dataDir      string
+	cfgPath      string
+	demo         bool
+	allowDesktop bool
+	writable     bool
+	sidebarMode  string
+	activeMod    host.ModuleID
+	query        string
+	overlays     *host.OverlayStack
+	events       *uistore.EventBus
+	services     *host.ServiceStore
+	saveCoord    *host.SaveCoordinator
+	toasts       []host.ToastSpec
+	notifs       []host.NotificationSpec
+	confirms     []host.ConfirmSpec
+	lockSpecs    []host.FileLockSpec
+	termReqs     []host.TerminalLaunchRequest
+	copiedTexts  []string
+	navHistory   []host.ModuleID
+	saveCalls    int
+	updateHook   func(func())
+	envs         []envscan.Environment
 }
 
 func newStubCodeWSHost(dataDir string, demo bool) *stubCodeWSHost {
@@ -154,7 +157,7 @@ func (h *stubCodeWSHost) Hub() *storage.Hub                 { return nil }
 func (h *stubCodeWSHost) Writable() bool                    { return h.writable }
 func (h *stubCodeWSHost) IsDemo() bool                      { return h.demo }
 func (h *stubCodeWSHost) IsDev() bool                       { return false }
-func (h *stubCodeWSHost) DisableDesktop() bool              { return true }
+func (h *stubCodeWSHost) DisableDesktop() bool              { return !h.allowDesktop }
 func (h *stubCodeWSHost) IsRTL() bool                       { return false }
 func (h *stubCodeWSHost) IsCJK() bool                       { return i18n.IsCJK(i18n.Active()) }
 func (h *stubCodeWSHost) EffectiveLocale() string           { return i18n.Active() }
@@ -257,7 +260,7 @@ func TestCodeWorkspaceModuleContractsAndServices(t *testing.T) {
 	if len(cmds) < 7 {
 		t.Fatalf("expected >= 7 commands, got %d", len(cmds))
 	}
-	cmds[0].Execute(nil)
+	cmds[0].Execute()
 	if !mod.codeWS.QuickOpen.Open {
 		t.Fatal("expected executing quick_open command to open QuickOpen modal")
 	}
@@ -288,8 +291,8 @@ func TestCodeWorkspaceOverlayProviderAndEscapeGuards(t *testing.T) {
 	mod, h := newTestCodeWSModule(t, true)
 	stack := h.Overlays()
 
-	if stack.Len() != 10 {
-		t.Fatalf("expected 10 overlays registered, got %d", stack.Len())
+	if stack.Len() != 14 {
+		t.Fatalf("expected 14 overlays registered, got %d", stack.Len())
 	}
 	if stack.HasBlockingModal() {
 		t.Fatal("expected no blocking modal initially")
@@ -386,6 +389,33 @@ func TestCodeWorkspaceOverlayProviderAndEscapeGuards(t *testing.T) {
 	mod.gitUI.Worktree.Busy = false
 	if !stack.HandleEscape() || mod.gitUI.Worktree.Open {
 		t.Fatal("expected idle GitWorktree modal to close on Escape")
+	}
+
+	// 11. Terminal Paste Confirm modal (must clear sensitive preview memory on Escape)
+	mod.openPasteConfirmModal("ts-1", "tp-1", termkit.EvaluatePasteSafety("secret-line-1\nsecret-line-2", false, termkit.DefaultPastePolicy()))
+	if !stack.HasBlockingModal() || !mod.term.PasteConfirm.Open || mod.term.PasteConfirm.PendingText == "" {
+		t.Fatal("PasteConfirm modal did not open with pending content")
+	}
+	if !stack.HandleEscape() || mod.term.PasteConfirm.Open || mod.term.PasteConfirm.PendingText != "" || mod.term.PasteConfirm.Preview != "" {
+		t.Fatal("PasteConfirm modal did not close and clear preview memory on Escape")
+	}
+
+	// 12. Terminal Link Confirm modal
+	mod.openLinkConfirmModal(nil, termkit.ValidateTerminalLink(`C:\tools\setup.exe`, nil, ""))
+	if !stack.HasBlockingModal() || !mod.term.LinkConfirm.Open {
+		t.Fatal("LinkConfirm modal did not open")
+	}
+	if !stack.HandleEscape() || mod.term.LinkConfirm.Open || mod.term.LinkConfirm.Normalized != "" {
+		t.Fatal("LinkConfirm modal did not close and clear state on Escape")
+	}
+
+	mod.repoSec.InspectOpen = true
+	if !stack.HasBlockingModal() || !stack.HandleEscape() || mod.repoSec.InspectOpen {
+		t.Fatal("repository inspection modal open/escape mismatch")
+	}
+	mod.repoSec.LaunchConfirmOpen = true
+	if !stack.HasBlockingModal() || !stack.HandleEscape() || mod.repoSec.LaunchConfirmOpen {
+		t.Fatal("repository launch confirmation open/escape mismatch")
 	}
 }
 
@@ -645,7 +675,7 @@ func TestCodeWorkspaceGitAndPowerFeatures(t *testing.T) {
 	// 1. Git status cache + file badge
 	mod.refreshGitStatusAsync(folder, true)
 	code, col := mod.workspaceFileGitBadge(folder, "app/internal/modules/code_workspace/ui/canvas.go")
-	if code != "M" || col == ui.Transparent {
+	if code != "M" || col == s.Transparent {
 		t.Fatalf("expected git badge M with color, got code=%q col=%v", code, col)
 	}
 
@@ -760,17 +790,20 @@ func TestCodeWorkspaceHeadlessRenderLightAndDarkAllLayoutsAndModals(t *testing.T
 			pal := uikit.PaletteFor(dark)
 			theme := uikit.BuildUITheme(pal, appcfg.FontSystem)
 
-			tt := ui.NewTesterWith(func(c *ui.Context) {
+			tt := ui.NewTesterWith(func() {
+				c := ui.Current()
 				c.SetTheme(theme)
-				ui.Row(c).FillWidth().FillHeight().Background(pal.Canvas).Children(func() {
-					ui.Box(c).Width(mod.SidebarWidth()).FillHeight().Background(pal.Rail).Children(func() {
-						mod.RenderSidebar(c, pal)
+
+				ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(pal.Canvas)).Children(func() {
+
+					ui.Box().Style(s.Width(mod.SidebarWidth()), s.Height(s.Fill), s.Background(pal.Rail)).Children(func() {
+						mod.RenderSidebar(pal)
 					})
-					ui.Box(c).Grow(1).MinWidth(0).FillHeight().Children(func() {
-						mod.Render(c, pal)
+					ui.Box().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
+						mod.Render(pal)
 					})
 				})
-				h.Overlays().RenderAll(c, pal)
+				h.Overlays().RenderAll(pal)
 			}, 1440, 860, ui.TesterOptions{Dark: dark})
 
 			// Render across every supported layout mode
@@ -1306,5 +1339,195 @@ func TestCodeWorkspaceActiveTerminalTargetContract(t *testing.T) {
 	}
 	if err := target.PasteToActiveTerminal("/diff"); err == nil {
 		t.Fatalf("expected PasteToActiveTerminal error when workspace has no active terminal")
+	}
+}
+
+func TestCodeEditorTabModifiedCacheAndMarkdownText(t *testing.T) {
+	tab := &codeEditorTab{
+		Path:    "README.md",
+		Name:    "README.md",
+		OrigBuf: editor.NewBuffer("hello\n"),
+		EditBuf: editor.NewBuffer("hello\n"),
+	}
+	if tab.modified() {
+		t.Fatal("expected clean tab to report modified=false")
+	}
+	if !tab.cachedDirtyValid || tab.cachedDirty {
+		t.Fatal("expected cachedDirtyValid=true and cachedDirty=false after first check")
+	}
+	if tab.markdownText() != "hello\n" || !tab.cachedMarkdownValid {
+		t.Fatal("expected markdownText cache populated")
+	}
+
+	// Simulate restored draft via Set (EditBuf.Modified() stays false, version bumps).
+	tab.EditBuf.Set("hello draft\n")
+	if !tab.modified() {
+		t.Fatal("expected modified=true after EditBuf.Set differs from OrigBuf")
+	}
+	if tab.markdownText() != "hello draft\n" {
+		t.Fatalf("expected updated markdownText, got %q", tab.markdownText())
+	}
+
+	// Simulate Reset back to clean text.
+	tab.EditBuf.Reset("hello\n")
+	if tab.modified() {
+		t.Fatal("expected modified=false after EditBuf.Reset matches OrigBuf")
+	}
+	// Simulate Reset to dirty text (mirrors draft test flow).
+	tab.EditBuf.Reset("changed via reset\n")
+	if !tab.modified() {
+		t.Fatal("expected modified=true after EditBuf.Reset differs from OrigBuf")
+	}
+}
+
+func TestCodeWorkspaceDebouncedSaveAndQuitFlush(t *testing.T) {
+	dataDir := t.TempDir()
+	h := newStubCodeWSHost(dataDir, false)
+	mod := New()
+	if err := mod.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = mod.Shutdown(context.Background()) }()
+
+	var mu sync.Mutex
+	saveCount := 0
+	var lastSavedWidth float32
+	mod.codeWS.wsSaveFn = func(p string, st codews.CodeWorkspaceState) error {
+		mu.Lock()
+		saveCount++
+		lastSavedWidth = st.SidebarWidth
+		mu.Unlock()
+		return codews.SaveStateAtomic(p, st)
+	}
+
+	// Continuous sidebar drag updates should debounce and NOT enqueue immediate saves.
+	mod.SetSidebarWidth(280)
+	mod.SetSidebarWidth(300)
+	mod.SetSidebarWidth(320)
+	if mod.wsSaveDueNano.Load() == 0 {
+		t.Fatal("expected pending debounced workspace save deadline after SetSidebarWidth")
+	}
+	mu.Lock()
+	beforeFlush := saveCount
+	mu.Unlock()
+	if beforeFlush != 0 {
+		t.Fatalf("expected 0 immediate disk saves during drag debounce, got %d", beforeFlush)
+	}
+
+	// BeforeQuit must cancel the pending debounce timer and flush the latest width synchronously.
+	if b := mod.BeforeQuit(false); b != nil {
+		t.Fatalf("unexpected QuitBlocker: %+v", b)
+	}
+	if mod.wsSaveDueNano.Load() != 0 {
+		t.Fatal("expected debounced workspace save deadline cleared after BeforeQuit flush")
+	}
+	mu.Lock()
+	gotCount := saveCount
+	gotWidth := lastSavedWidth
+	mu.Unlock()
+	if gotCount == 0 || gotWidth != 320 {
+		t.Fatalf("expected synced save with SidebarWidth=320, got count=%d width=%v", gotCount, gotWidth)
+	}
+}
+
+func TestCodeWorkspaceSortedFoldersCacheAndNeedsUITick(t *testing.T) {
+	dataDir := t.TempDir()
+	h := newStubCodeWSHost(dataDir, false)
+	mod := New()
+	if err := mod.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = mod.Shutdown(context.Background()) }()
+
+	mod.codeWS.Data.Folders = []codews.WorkspaceFolder{
+		{ID: "f2", Name: "proj10", Path: filepath.Join(dataDir, "proj10")},
+		{ID: "f1", Name: "proj2", Path: filepath.Join(dataDir, "proj2")},
+	}
+	mod.codeWS.Data.FolderSortMode = codews.FolderSortNameAsc
+
+	first := mod.sortedCodeFolders()
+	if len(first) != 2 || first[0].ID != "f1" || first[1].ID != "f2" {
+		t.Fatalf("unexpected initial sorted folders: %+v", first)
+	}
+	// Direct mutation without bumping WorkspaceRevision must still invalidate cache via fingerprint.
+	mod.codeWS.Data.Folders[0].Pinned = true
+	second := mod.sortedCodeFolders()
+	if len(second) != 2 || second[0].ID != "f2" {
+		t.Fatalf("expected pinned folder f2 promoted after direct mutation, got %+v", second)
+	}
+
+	// TickNeedChecker: idle module without open tabs, radar terminals, or due saves returns false.
+	var checker host.TickNeedChecker = mod
+	now := time.Now()
+	if checker.NeedsUITick(now, 0) || checker.NeedsUITick(now, 3) {
+		t.Fatal("expected idle Code Workspace module to report NeedsUITick=false")
+	}
+	// Debounced workspace save becomes due -> returns true.
+	mod.wsSaveDueNano.Store(now.Add(-time.Millisecond).UnixNano())
+	if !checker.NeedsUITick(now, 1) {
+		t.Fatal("expected NeedsUITick=true when debounced workspace save is due")
+	}
+	mod.wsSaveDueNano.Store(0)
+
+	// Open tab enables tick%3 == 0 disk poll check only.
+	mod.codeWS.Tabs = []*codeEditorTab{{Path: filepath.Join(dataDir, "a.go"), Name: "a.go"}}
+	mod.syncTickNeedFlags()
+	if checker.NeedsUITick(now, 1) {
+		t.Fatal("expected NeedsUITick=false on tick%3!=0 with only open tabs")
+	}
+	if !checker.NeedsUITick(now, 3) {
+		t.Fatal("expected NeedsUITick=true on tick%3==0 with open tabs")
+	}
+}
+
+func TestFindAllBufferByteMatches_ASCIIFastPathAndUnicode(t *testing.T) {
+	got := findAllBufferByteMatches("Hello hello HELLO hElLo", "hello", false)
+	if len(got) != 4 {
+		t.Fatalf("expected 4 case-insensitive ASCII matches, got %+v", got)
+	}
+	if got[0] != [2]int{0, 5} || got[1] != [2]int{6, 11} || got[2] != [2]int{12, 17} || got[3] != [2]int{18, 23} {
+		t.Fatalf("unexpected byte ranges: %+v", got)
+	}
+
+	// Non-overlapping leftmost-first semantics.
+	nonOverlap := findAllBufferByteMatches("AAAA", "aa", false)
+	if len(nonOverlap) != 2 || nonOverlap[0] != [2]int{0, 2} || nonOverlap[1] != [2]int{2, 4} {
+		t.Fatalf("unexpected non-overlapping matches: %+v", nonOverlap)
+	}
+
+	// Non-ASCII fallback.
+	uni := findAllBufferByteMatches("alpha 咖啡Beta 咖啡beta", "咖啡beta", false)
+	if len(uni) != 2 {
+		t.Fatalf("expected 2 Unicode case-insensitive matches, got %+v", uni)
+	}
+}
+
+func TestGitFolderCachePrecomputedAndDerivedReviewLists(t *testing.T) {
+	mod, _ := newTestCodeWSModule(t, true)
+	st := gitops.RepoStatus{
+		IsRepo:   true,
+		RepoRoot: `D:\code\repo`,
+		Changes: []gitops.FileChange{
+			{RelPath: "src/app.go", Code: "M", Staged: true, AddedLines: 10, RemovedLines: 2},
+			{RelPath: "src/app.go", Code: "M", Staged: false, AddedLines: 3, RemovedLines: 1},
+			{RelPath: "README.md", Code: "U", Staged: false, AddedLines: 5, RemovedLines: 0},
+		},
+	}
+	entry := newGitFolderCacheEntry(`D:\code\repo`, st, time.Now())
+	if entry.ChangedCount != 2 {
+		t.Fatalf("expected ChangedCount=2 unique files, got %d", entry.ChangedCount)
+	}
+	if code, _ := mod.workspaceFileGitBadgeWithEntry(entry, "src/app.go"); code != "M" {
+		t.Fatalf("expected M badge for src/app.go, got %q", code)
+	}
+	if code, _ := mod.workspaceFileGitBadgeWithEntry(entry, "SRC/APP.GO"); code != "M" {
+		t.Fatalf("expected case-insensitive M badge for Windows repo, got %q", code)
+	}
+
+	rm := &gitReviewModalState{Status: st}
+	rebuildGitReviewDerivedLists(rm)
+	if len(rm.CachedStaged) != 1 || len(rm.CachedUnstaged) != 2 || rm.CachedTotalAdd != 18 || rm.CachedTotalDel != 3 {
+		t.Fatalf("unexpected derived review lists: staged=%d unstaged=%d +%d -%d",
+			len(rm.CachedStaged), len(rm.CachedUnstaged), rm.CachedTotalAdd, rm.CachedTotalDel)
 	}
 }

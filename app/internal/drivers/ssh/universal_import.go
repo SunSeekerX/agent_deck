@@ -1,6 +1,7 @@
 package sshcore
 
 import (
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/google/uuid"
 	"gopkg.in/yaml.v3"
 )
 
@@ -69,6 +71,7 @@ type ImportPreview struct {
 	IncludesSecrets  bool                 `json:"includesSecrets,omitempty"`
 	Source           string               `json:"source"`
 	DetectedFormat   ImportFormat         `json:"detectedFormat"`
+	DetectedEncoding string               `json:"detectedEncoding,omitempty"`
 	NeedsPassphrase  bool                 `json:"needsPassphrase"`
 	EncryptedMeta    *BackupEnvelopeMeta  `json:"encryptedMeta,omitempty"`
 	Items            []ParsedHostItem     `json:"items"`
@@ -167,26 +170,32 @@ func DetectImportFormat(content string) ImportFormat {
 	return ImportFormatLines
 }
 
-// ParseUniversalImportFile 读取本地文件并执行万能格式自动嗅探与预解析
+// ParseUniversalImportFile 读取本地文件并执行万能编码识别、格式自动嗅探与预解析
 func ParseUniversalImportFile(existing []HostProfile, filePath string, formatHint ImportFormat, passphrase string) (ImportPreview, error) {
 	raw, err := os.ReadFile(filePath)
 	if err != nil {
 		return ImportPreview{Source: filePath}, fmt.Errorf("读取待导入文件失败: %w", err)
 	}
-	return ParseUniversalImport(existing, string(raw), filePath, formatHint, passphrase)
+	decoded, encName := DecodeImportBytes(raw)
+	prev, err := ParseUniversalImport(existing, decoded, filePath, formatHint, passphrase)
+	if prev.DetectedEncoding == "" || prev.DetectedEncoding == "UTF-8" {
+		prev.DetectedEncoding = encName
+	}
+	return prev, err
 }
 
 // ParseUniversalImport 对任意粘贴文本或文件内容执行万能嗅探解析，返回带冲突标注的预览结果
 func ParseUniversalImport(existing []HostProfile, content, source string, formatHint ImportFormat, passphrase string) (ImportPreview, error) {
-	clean := strings.TrimPrefix(content, "\uFEFF")
+	clean, encName := DecodeImportString(content)
 	fmtDetected := formatHint
 	if fmtDetected == "" || fmtDetected == ImportFormatAuto {
 		fmtDetected = DetectImportFormat(clean)
 	}
 
 	prev := ImportPreview{
-		Source:         source,
-		DetectedFormat: fmtDetected,
+		Source:           source,
+		DetectedFormat:   fmtDetected,
+		DetectedEncoding: encName,
 	}
 	if strings.TrimSpace(clean) == "" {
 		return prev, fmt.Errorf("待导入内容为空")
@@ -223,6 +232,7 @@ func ParseUniversalImport(existing []HostProfile, content, source string, format
 	default:
 		prev = parseUniversalLinesToPreview(clean, source)
 	}
+	prev.DetectedEncoding = encName
 	if err != nil {
 		return prev, err
 	}
@@ -234,12 +244,104 @@ func ParseUniversalImport(existing []HostProfile, content, source string, format
 	return prev, nil
 }
 
+// ImportPreviewProtocolCounts 统计预览清单中各协议主机数量。
+func ImportPreviewProtocolCounts(prev ImportPreview) map[HostProtocol]int {
+	counts := make(map[HostProtocol]int)
+	for _, it := range prev.Items {
+		p := it.Profile.EffectiveProtocol()
+		counts[p]++
+	}
+	return counts
+}
+
+// FilterImportPreviewByProtocols 按勾选协议集合过滤预览条目，并自动移除仅属于未选协议的空分组。
+// 当 enabled 为 nil 时原样返回。
+func FilterImportPreviewByProtocols(prev ImportPreview, enabled map[HostProtocol]bool) ImportPreview {
+	if enabled == nil {
+		return prev
+	}
+	out := prev
+	out.Items = make([]ParsedHostItem, 0, len(prev.Items))
+	out.DuplicateCount = 0
+
+	allItemFolders := make(map[string]bool)
+	deselectedFolders := make(map[string]bool)
+	keptItemFolders := make(map[string]bool)
+
+	markWithAncestors := func(dst map[string]bool, fp string) {
+		parts := splitFolderPath(fp)
+		for i := 1; i <= len(parts); i++ {
+			dst[strings.Join(parts[:i], "/")] = true
+		}
+	}
+
+	for _, it := range prev.Items {
+		fp := normalizeFolderPath(it.FolderPath)
+		if fp != "" {
+			markWithAncestors(allItemFolders, fp)
+		}
+		if enabled[it.Profile.EffectiveProtocol()] {
+			out.Items = append(out.Items, it)
+			if it.Duplicate {
+				out.DuplicateCount++
+			}
+			if fp != "" {
+				markWithAncestors(keptItemFolders, fp)
+			}
+		} else if fp != "" {
+			markWithAncestors(deselectedFolders, fp)
+		}
+	}
+
+	keptFolderSet := make(map[string]bool, len(keptItemFolders))
+	for fp := range keptItemFolders {
+		keptFolderSet[fp] = true
+	}
+	for _, fp := range prev.Folders {
+		n := normalizeFolderPath(fp)
+		if n == "" {
+			continue
+		}
+		// 若该分组归属于保留条目则保留；若是原文件中真正为空的分组（不承载任何被取消勾选的条目）亦保留
+		if keptItemFolders[n] || (!allItemFolders[n] && !deselectedFolders[n]) {
+			keptFolderSet[n] = true
+		}
+	}
+	out.Folders = make([]string, 0, len(keptFolderSet))
+	for fp := range keptFolderSet {
+		out.Folders = append(out.Folders, fp)
+	}
+	sort.Strings(out.Folders)
+
+	if len(prev.FolderConfigs) > 0 {
+		out.FolderConfigs = make([]BackupFolder, 0, len(prev.FolderConfigs))
+		for _, bf := range prev.FolderConfigs {
+			fp := normalizeFolderPath(firstNonEmptyStr(bf.Path, bf.Name))
+			if fp != "" && keptFolderSet[fp] {
+				out.FolderConfigs = append(out.FolderConfigs, bf)
+			}
+		}
+	}
+	return out
+}
+
 // ApplyImportPreview 按所选合并策略将预览结果安全落库（支持文件夹树、跳板机二次关联、隧道与快捷命令）
 func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePolicy) (ImportResult, error) {
+	return ApplyImportPreviewContext(context.Background(), store, preview, policy)
+}
+
+// ApplyImportPreviewContext 取消时停止后续写入，主机批次未提交的事务全部回滚。
+func ApplyImportPreviewContext(ctx context.Context, store *Store, preview ImportPreview, policy DuplicatePolicy) (ImportResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	res := ImportResult{
 		Source:         preview.Source,
 		DetectedFormat: string(preview.DetectedFormat),
 		Warnings:       append([]string(nil), preview.Warnings...),
+	}
+	if err := ctx.Err(); err != nil {
+		return res, err
 	}
 	if store == nil {
 		return res, fmt.Errorf("SSH 主机存储未初始化")
@@ -248,24 +350,43 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 		policy = DuplicateSkip
 	}
 
-	existing, err := store.ListHosts()
+	addCommitWarn := func(msg string, err error) {
+		res.Warnings = append(res.Warnings, msg)
+		res.CommitWarnings = append(res.CommitWarnings, msg)
+		res.CommitErrors = append(res.CommitErrors, err)
+	}
+
+	existing, err := store.ListHostsMeta()
 	if err != nil {
 		return res, err
 	}
 	byName := make(map[string]HostProfile, len(existing))
 	byEndpoint := make(map[string]HostProfile, len(existing))
 	usedNames := make(map[string]bool, len(existing))
+	usedIDs := make(map[string]bool, len(existing))
+	existingInDB := make(map[string]bool, len(existing))
+	maxOrderByFolder := make(map[string]int)
 	for _, h := range existing {
-		ln := strings.ToLower(strings.TrimSpace(h.Name))
+		usedIDs[h.ID] = true
+		existingInDB[h.ID] = true
+		if h.SortOrder > maxOrderByFolder[h.FolderID] {
+			maxOrderByFolder[h.FolderID] = h.SortOrder
+		}
+		ln := strings.ToLower(strings.TrimSpace(sanitizeDBText(h.Name)))
 		if ln != "" {
 			byName[ln] = h
 			usedNames[ln] = true
 		}
 		byEndpoint[hostEndpointDedupKey(h)] = h
 	}
+	allocSortOrder := func(folderID string) int {
+		next := maxOrderByFolder[folderID] + 10
+		maxOrderByFolder[folderID] = next
+		return next
+	}
 
 	// 优先恢复备份包中的密钥库托管密钥并建立跨设备 KeyID / 指纹 / 名称映射表
-	existingKeys, _ := store.ListKeys()
+	existingKeys, _ := store.ListKeysMeta()
 	keyIDMap := make(map[string]string, len(existingKeys)+len(preview.Keys))
 	keyByFP := make(map[string]string, len(existingKeys)+len(preview.Keys))
 	keyByName := make(map[string]string, len(existingKeys)+len(preview.Keys))
@@ -279,6 +400,9 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 		}
 	}
 	for _, bk := range preview.Keys {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
 		if strings.TrimSpace(bk.Name) == "" {
 			continue
 		}
@@ -293,7 +417,9 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 					if curK, found, _ := store.GetKey(existID); found && strings.TrimSpace(curK.PrivateKey) == "" {
 						curK.PrivateKey = bk.PrivateKey
 						curK.Passphrase = bk.Passphrase
-						_, _ = store.SaveKey(curK)
+						if _, err := store.SaveKey(curK); err != nil {
+							addCommitWarn(fmt.Sprintf("%s: %v", bk.Name, err), err)
+						}
 					}
 				}
 				continue
@@ -312,7 +438,7 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 			Notes:       bk.Notes,
 		})
 		if kerr != nil {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("恢复托管密钥 %s 失败: %v", bk.Name, kerr))
+			addCommitWarn(fmt.Sprintf("恢复托管密钥 %s 失败: %v", bk.Name, kerr), kerr)
 			continue
 		}
 		res.KeysImported++
@@ -346,9 +472,22 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 		return origID
 	}
 
-	// 预先创建备份包内声明的文件夹结构与完整元数据（含空文件夹与默认继承属性）
+	// 预先创建备份包内声明的文件夹结构与完整元数据（单次 ListFoldersMeta 内存索引，避免重复全表扫描与 DPAPI 解密）
+	existingFolders, ferr := store.ListFoldersMeta()
+	if ferr != nil {
+		return res, ferr
+	}
+	folderByID := make(map[string]Folder, len(existingFolders))
+	folderByParentName := make(map[string]string, len(existingFolders))
+	for _, f := range existingFolders {
+		folderByID[f.ID] = f
+		folderByParentName[f.ParentID+"\x00"+strings.ToLower(strings.TrimSpace(f.Name))] = f.ID
+	}
 	folderCache := map[string]string{}
 	ensureCachedFolder := func(fp string) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		fp = normalizeFolderPath(fp)
 		if fp == "" {
 			return "", nil
@@ -360,13 +499,32 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 		if len(parts) == 0 {
 			return "", nil
 		}
-		id, created, ferr := ensureFolderPath(store, parts)
-		if ferr != nil {
-			return "", ferr
+		parentID := ""
+		for _, part := range parts {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			key := parentID + "\x00" + strings.ToLower(strings.TrimSpace(part))
+			if foundID, ok := folderByParentName[key]; ok {
+				parentID = foundID
+				continue
+			}
+			// 导入新建的分组默认收起，避免大批量会话（如 MobaXterm 多层目录）瞬间撑爆左侧树；
+			// 若备份包带 FolderConfigs 则在下方按原始 Expanded 状态精确恢复。
+			nf, serr := store.saveFolder(Folder{
+				ParentID: parentID,
+				Name:     part,
+			}, false)
+			if serr != nil {
+				return "", serr
+			}
+			folderByID[nf.ID] = nf
+			folderByParentName[key] = nf.ID
+			parentID = nf.ID
+			res.FoldersCreated++
 		}
-		res.FoldersCreated += created
-		folderCache[fp] = id
-		return id, nil
+		folderCache[fp] = parentID
+		return parentID, nil
 	}
 
 	type pendingFolderJump struct {
@@ -376,6 +534,9 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 	var pendingFolderJumps []pendingFolderJump
 	if len(preview.FolderConfigs) > 0 {
 		for _, bf := range preview.FolderConfigs {
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
 			fp := normalizeFolderPath(firstNonEmptyStr(bf.Path, bf.Name))
 			if fp == "" {
 				continue
@@ -384,10 +545,11 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 			if ferr != nil {
 				return res, ferr
 			}
-			curFolders, _ := store.ListFolders()
-			for _, cur := range curFolders {
-				if cur.ID != fid {
-					continue
+			if cur, ok := folderByID[fid]; ok {
+				if !preview.IncludesSecrets && cur.HasDefaultProxyPass && !cur.SecretsLoaded {
+					if fullF, found, gerr := store.GetFolderWithSecrets(fid); gerr == nil && found {
+						cur = fullF
+					}
 				}
 				cur.Color = bf.Color
 				cur.Icon = bf.Icon
@@ -406,9 +568,14 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 					cur.SortOrder = bf.SortOrder
 				}
 				cur.Expanded = bf.Expanded
-				_, _ = store.SaveFolder(cur)
-				_ = store.SetFolderExpanded(cur.ID, bf.Expanded)
-				break
+				if savedF, serr := store.SaveFolder(cur); serr == nil {
+					folderByID[fid] = savedF
+				} else {
+					addCommitWarn(fmt.Sprintf("%s: %v", fp, serr), serr)
+				}
+				if err := store.SetFolderExpanded(cur.ID, bf.Expanded); err != nil {
+					addCommitWarn(fmt.Sprintf("%s: %v", fp, err), err)
+				}
 			}
 			if jn := strings.TrimSpace(bf.DefaultJumpHostName); jn != "" {
 				pendingFolderJumps = append(pendingFolderJumps, pendingFolderJump{folderID: fid, jumpName: jn})
@@ -433,6 +600,9 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 			}
 		}
 		for _, m := range preview.Macros {
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
 			nm := strings.ToLower(strings.TrimSpace(m.Name))
 			if nm == "" {
 				continue
@@ -455,6 +625,8 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 					macroIDMap[m.ID] = savedM.ID
 				}
 				macroByName[nm] = savedM.ID
+			} else {
+				addCommitWarn(fmt.Sprintf("%s: %v", m.Name, merr), merr)
 			}
 		}
 	}
@@ -472,34 +644,77 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 	}
 	var pendingExecHosts []pendingExecHost
 	oldHostIDMap := make(map[string]string, len(preview.Items))
+	previewSourceMap := buildPreviewHostIDMap(preview.Items, byName, byEndpoint)
+
+	type plannedHostWrite struct {
+		prepared          preparedHostWrite
+		item              ParsedHostItem
+		isUpdate          bool
+		nameKey           string
+		epKey             string
+		origExecSSHHostID string
+	}
+	planned := make([]plannedHostWrite, 0, len(preview.Items))
+
+	allocHostID := func() string {
+		for {
+			cand := "ssh-" + uuid.NewString()[:8]
+			if !usedIDs[cand] {
+				usedIDs[cand] = true
+				return cand
+			}
+		}
+	}
 
 	for _, item := range preview.Items {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
 		prof := item.Profile
-		if strings.TrimSpace(prof.Host) == "" {
+		rawHost := strings.TrimSpace(prof.Host)
+		if rawHost == "" {
 			switch prof.EffectiveProtocol() {
 			case ProtocolSerial:
 				if prof.ProtocolCfg.Serial != nil {
-					prof.Host = strings.TrimSpace(prof.ProtocolCfg.Serial.PortName)
+					rawHost = strings.TrimSpace(prof.ProtocolCfg.Serial.PortName)
 				}
 			case ProtocolDocker:
 				if prof.ProtocolCfg.Exec != nil {
-					prof.Host = strings.TrimSpace(prof.ProtocolCfg.Exec.Container)
+					rawHost = strings.TrimSpace(prof.ProtocolCfg.Exec.Container)
 				}
 			case ProtocolK8s:
 				if prof.ProtocolCfg.Exec != nil {
-					prof.Host = strings.TrimSpace(prof.ProtocolCfg.Exec.Pod)
+					rawHost = strings.TrimSpace(prof.ProtocolCfg.Exec.Pod)
 				}
 			}
 		}
-		if strings.TrimSpace(prof.Host) == "" {
+		if rawHost == "" {
 			continue
 		}
-		if strings.TrimSpace(prof.Name) == "" {
-			prof.Name = prof.Host
+
+		// 在查重与登记去重索引前先完成完整清洗、默认字段规范化与合法性校验，
+		// 避免如空用户名与显式 root 误判不同连接，或非法记录提前占位导致后续有效记录被误跳过。
+		folderPath := normalizeFolderPath(item.FolderPath)
+		hasFolder := strings.TrimSpace(sanitizeDBText(prof.FolderID)) != "" || folderPath != ""
+		normalized, nerr := normalizeHostProfile(prof, hasFolder)
+		if nerr != nil {
+			addCommitWarn(fmt.Sprintf("保存主机 %s 失败: %v", strings.TrimSpace(sanitizeDBText(prof.Name)), nerr), nerr)
+			continue
 		}
-		if prof.Port <= 0 || prof.Port > 65535 {
-			prof.Port = prof.EffectivePort()
+		prof = normalized
+
+		// Docker / K8s 在跨设备导入查重前先尝试将宿主机 SSHHostID 映射到目标库真实 ID，
+		// 防止本地重命名容器后再导入同一份备份时因旧宿主机 ID 不匹配而被重复创建。
+		origExecSSHHostID := ""
+		if (prof.Protocol == ProtocolDocker || prof.Protocol == ProtocolK8s) && prof.ProtocolCfg.Exec != nil {
+			origExecSSHHostID = strings.TrimSpace(prof.ProtocolCfg.Exec.SSHHostID)
+			if resolved := resolveExecSSHHostIDForDedup(prof, item, oldHostIDMap, previewSourceMap, byName, existingInDB); resolved != "" {
+				ec := *prof.ProtocolCfg.Exec
+				ec.SSHHostID = resolved
+				prof.ProtocolCfg.Exec = &ec
+			}
 		}
+
 		// 跨设备映射托管密钥 ID 与自动宏 ID
 		prof.KeyID = resolveKeyID(prof.KeyID, item.KeyFingerprint, item.KeyName)
 		if prof.AutoMacroID != "" {
@@ -520,15 +735,17 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 			prof.AuthType = inferAuthType(prof)
 		}
 
-		// 检查是否与已有记录重复（同名或同 user@host:port）
+		// 检查是否与已有记录重复（同名或规范化后同协议连接键）
 		var dupHost HostProfile
 		hasDup := false
-		if h, ok := byName[strings.ToLower(strings.TrimSpace(prof.Name))]; ok {
+		if h, ok := byName[strings.ToLower(prof.Name)]; ok {
 			dupHost, hasDup = h, true
-		} else if h, ok := byEndpoint[hostEndpointDedupKey(prof)]; ok {
+		} else if h, ok := byEndpoint[hostEndpointDedupKeyWithFolder(prof, hasFolder)]; ok {
 			dupHost, hasDup = h, true
 		}
 
+		isNew := true
+		isUpdate := false
 		if hasDup {
 			switch policy {
 			case DuplicateSkip:
@@ -538,7 +755,24 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 				res.HostsSkipped++
 				continue
 			case DuplicateOverwrite:
+				// 仅在需要保留旧加密凭据时按需解密单台原主机，避免全量 DPAPI RPC
+				needsOldSecrets := (!preview.CompleteProfiles || !preview.IncludesSecrets) &&
+					!dupHost.SecretsLoaded && existingInDB[dupHost.ID] &&
+					(dupHost.HasPassword || dupHost.HasKeyContent || dupHost.HasPassphrase || dupHost.HasTOTPSecret || dupHost.HasProxyPass)
+				if needsOldSecrets {
+					if full, found, gerr := store.GetHost(dupHost.ID); gerr == nil && found {
+						dupHost = full
+					}
+				}
 				prof.ID = dupHost.ID
+				if prof.CreatedAt == 0 {
+					prof.CreatedAt = dupHost.CreatedAt
+				}
+				if prof.SortOrder == 0 {
+					prof.SortOrder = dupHost.SortOrder
+				}
+				isNew = false
+				isUpdate = true
 				if preview.CompleteProfiles {
 					if !preview.IncludesSecrets {
 						prof.Password = dupHost.Password
@@ -611,72 +845,128 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 					prof.FolderID = dupHost.FolderID
 				}
 			case DuplicateKeepBoth:
-				prof.ID = ""
+				prof.ID = allocHostID()
 				prof.Name = allocateUniqueHostName(prof.Name, usedNames)
 			}
 		} else {
-			prof.ID = ""
+			prof.ID = allocHostID()
 		}
 
-		if item.FolderPath != "" {
-			fid, ferr := ensureCachedFolder(item.FolderPath)
+		if folderPath != "" {
+			fid, ferr := ensureCachedFolder(folderPath)
 			if ferr != nil {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("创建分组 %s 失败: %v", item.FolderPath, ferr))
+				addCommitWarn(fmt.Sprintf("创建分组 %s 失败: %v", folderPath, ferr), ferr)
 			} else {
 				prof.FolderID = fid
 			}
 		}
 
-		saved, serr := store.SaveHost(prof)
-		if serr != nil {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("保存主机 %s 失败: %v", prof.Name, serr))
+		// 规划阶段即为新增记录分配 SortOrder，避免同批后续覆盖记录继承到 SortOrder=0 将顺序清零。
+		if isNew {
+			if prof.SortOrder == 0 {
+				prof.SortOrder = allocSortOrder(prof.FolderID)
+			} else if prof.SortOrder > maxOrderByFolder[prof.FolderID] {
+				maxOrderByFolder[prof.FolderID] = prof.SortOrder
+			}
+		} else if prof.SortOrder > maxOrderByFolder[prof.FolderID] {
+			maxOrderByFolder[prof.FolderID] = prof.SortOrder
+		}
+
+		// 完整执行落库前校验与加密准备；只有确认可落库后才登记到去重索引中。
+		pw, perr := prepareHostForSave(prof)
+		if perr != nil {
+			addCommitWarn(fmt.Sprintf("保存主机 %s 失败: %v", prof.Name, perr), perr)
 			continue
 		}
+		if isNew {
+			pw.isNew = true
+			if pw.host.CreatedAt == 0 {
+				pw.host.CreatedAt = pw.host.UpdatedAt
+			}
+		}
 
-		ln := strings.ToLower(strings.TrimSpace(saved.Name))
-		byName[ln] = saved
+		ln := strings.ToLower(strings.TrimSpace(pw.host.Name))
+		epk := hostEndpointDedupKey(pw.host)
+		byName[ln] = pw.host
 		usedNames[ln] = true
-		byEndpoint[hostEndpointDedupKey(saved)] = saved
+		byEndpoint[epk] = pw.host
 		if sid := strings.TrimSpace(item.SourceID); sid != "" {
-			oldHostIDMap[sid] = saved.ID
+			oldHostIDMap[sid] = pw.host.ID
 		}
+		planned = append(planned, plannedHostWrite{
+			prepared:          pw,
+			item:              item,
+			isUpdate:          isUpdate,
+			nameKey:           ln,
+			epKey:             epk,
+			origExecSSHHostID: origExecSSHHostID,
+		})
+	}
 
-		if hasDup && policy == DuplicateOverwrite {
-			res.HostsUpdated++
-		} else {
-			res.HostsImported++
+	// 单事务批量写入主机，兼顾百/千台大规模 MobaXterm 导入性能
+	if len(planned) > 0 {
+		preparedBatch := make([]preparedHostWrite, len(planned))
+		for i, pl := range planned {
+			preparedBatch[i] = pl.prepared
 		}
-
-		if jn := strings.TrimSpace(item.JumpHostName); jn != "" {
-			pendingJumps = append(pendingJumps, pendingJump{hostID: saved.ID, jumpName: jn})
-		}
-		if saved.ProtocolCfg.Exec != nil {
-			oldExecID := strings.TrimSpace(saved.ProtocolCfg.Exec.SSHHostID)
-			execName := strings.TrimSpace(item.ExecSSHHostName)
-			if oldExecID != "" || execName != "" {
-				pendingExecHosts = append(pendingExecHosts, pendingExecHost{
-					hostID:       saved.ID,
-					oldSSHHostID: oldExecID,
-					execHostName: execName,
-				})
+		savedHosts, batchErrs := store.savePreparedHostsBatchTxContext(ctx, preparedBatch)
+		for i, pl := range planned {
+			if batchErrs[i] != nil {
+				addCommitWarn(fmt.Sprintf("保存主机 %s 失败: %v", pl.prepared.host.Name, batchErrs[i]), batchErrs[i])
+				continue
+			}
+			saved := savedHosts[i]
+			byName[pl.nameKey] = saved
+			byEndpoint[pl.epKey] = saved
+			if sid := strings.TrimSpace(pl.item.SourceID); sid != "" {
+				oldHostIDMap[sid] = saved.ID
+			}
+			if pl.isUpdate {
+				res.HostsUpdated++
+			} else {
+				res.HostsImported++
+			}
+			if jn := strings.TrimSpace(pl.item.JumpHostName); jn != "" {
+				pendingJumps = append(pendingJumps, pendingJump{hostID: saved.ID, jumpName: jn})
+			}
+			if saved.ProtocolCfg.Exec != nil {
+				oldExecID := firstNonEmptyStr(pl.origExecSSHHostID, strings.TrimSpace(saved.ProtocolCfg.Exec.SSHHostID))
+				execName := strings.TrimSpace(pl.item.ExecSSHHostName)
+				if oldExecID != "" || execName != "" {
+					pendingExecHosts = append(pendingExecHosts, pendingExecHost{
+						hostID:       saved.ID,
+						oldSSHHostID: oldExecID,
+						execHostName: execName,
+					})
+				}
 			}
 		}
 	}
 
 	// 二次关联跳板机 JumpHostID
 	for _, pj := range pendingJumps {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
 		target, ok := byName[strings.ToLower(pj.jumpName)]
 		if !ok || target.ID == pj.hostID {
 			continue
 		}
 		if cur, found, gerr := store.GetHost(pj.hostID); gerr == nil && found {
 			cur.JumpHostID = target.ID
-			_, _ = store.SaveHost(cur)
+			if _, err := store.SaveHost(cur); err != nil {
+				addCommitWarn(fmt.Sprintf("%s: %v", cur.Name, err), err)
+			}
+		} else if gerr != nil {
+			addCommitWarn(gerr.Error(), gerr)
 		}
 	}
 
 	// 二次重映射 Docker/K8s Exec 宿主机 ProtocolCfg.Exec.SSHHostID
 	for _, pe := range pendingExecHosts {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
 		resolvedID := ""
 		if pe.oldSSHHostID != "" {
 			if mapped, ok := oldHostIDMap[pe.oldSSHHostID]; ok {
@@ -694,8 +984,12 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 		if cur, found, gerr := store.GetHost(pe.hostID); gerr == nil && found && cur.ProtocolCfg.Exec != nil {
 			if cur.ProtocolCfg.Exec.SSHHostID != resolvedID {
 				cur.ProtocolCfg.Exec.SSHHostID = resolvedID
-				_, _ = store.SaveHost(cur)
+				if _, err := store.SaveHost(cur); err != nil {
+					addCommitWarn(fmt.Sprintf("%s: %v", cur.Name, err), err)
+				}
 			}
+		} else if gerr != nil {
+			addCommitWarn(gerr.Error(), gerr)
 		}
 	}
 
@@ -707,13 +1001,18 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 			folderByID[f.ID] = f
 		}
 		for _, pfj := range pendingFolderJumps {
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
 			target, ok := byName[strings.ToLower(pfj.jumpName)]
 			if !ok {
 				continue
 			}
 			if f, ok := folderByID[pfj.folderID]; ok {
 				f.DefaultJumpHostID = target.ID
-				_, _ = store.SaveFolder(f)
+				if _, err := store.SaveFolder(f); err != nil {
+					addCommitWarn(fmt.Sprintf("%s: %v", f.Name, err), err)
+				}
 			}
 		}
 	}
@@ -726,6 +1025,9 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 			tunSeen[fmt.Sprintf("%s|%s|%s:%d", t.HostID, t.Mode, t.BindHost, t.ListenPort)] = true
 		}
 		for _, et := range preview.Tunnels {
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
 			h, ok := byName[strings.ToLower(strings.TrimSpace(et.HostName))]
 			if !ok {
 				continue
@@ -746,6 +1048,8 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 			}); serr == nil {
 				tunSeen[key] = true
 				res.TunnelsImported++
+			} else {
+				addCommitWarn(fmt.Sprintf("%s: %v", et.Name, serr), serr)
 			}
 		}
 	}
@@ -758,6 +1062,9 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 			snipSeen[strings.ToLower(strings.TrimSpace(s.Name)+"|"+strings.TrimSpace(s.Command))] = true
 		}
 		for _, sn := range preview.Snippets {
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
 			key := strings.ToLower(strings.TrimSpace(sn.Name) + "|" + strings.TrimSpace(sn.Command))
 			if strings.TrimSpace(sn.Name) == "" || strings.TrimSpace(sn.Command) == "" || snipSeen[key] {
 				continue
@@ -771,6 +1078,8 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 			}); serr == nil {
 				snipSeen[key] = true
 				res.SnippetsImported++
+			} else {
+				addCommitWarn(fmt.Sprintf("%s: %v", sn.Name, serr), serr)
 			}
 		}
 	}
@@ -783,6 +1092,9 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 			bmSeen[b.HostID+"|"+strings.TrimSpace(b.RemotePath)] = true
 		}
 		for _, bm := range preview.SFTPBookmarks {
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
 			h, ok := byName[strings.ToLower(strings.TrimSpace(bm.HostName))]
 			if !ok || strings.TrimSpace(bm.RemotePath) == "" {
 				continue
@@ -798,6 +1110,8 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 				SortOrder:  bm.SortOrder,
 			}); serr == nil {
 				bmSeen[key] = true
+			} else {
+				addCommitWarn(fmt.Sprintf("%s: %v", bm.Name, serr), serr)
 			}
 		}
 	}
@@ -810,6 +1124,9 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 			hrSeen[strings.ToLower(r.ProfileName+"|"+r.Name+"|"+r.Pattern)] = true
 		}
 		for _, r := range preview.HighlightRules {
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
 			key := strings.ToLower(r.ProfileName + "|" + r.Name + "|" + r.Pattern)
 			if strings.TrimSpace(r.Name) == "" || strings.TrimSpace(r.Pattern) == "" || hrSeen[key] {
 				continue
@@ -825,11 +1142,13 @@ func ApplyImportPreview(store *Store, preview ImportPreview, policy DuplicatePol
 				SortOrder:   r.SortOrder,
 			}); serr == nil {
 				hrSeen[key] = true
+			} else {
+				addCommitWarn(fmt.Sprintf("%s: %v", r.Name, serr), serr)
 			}
 		}
 	}
 
-	return res, nil
+	return res, ctx.Err()
 }
 
 // --- 格式嗅探辅助判定 ---
@@ -1351,6 +1670,18 @@ func parseMobaXtermToPreview(content, source string) ImportPreview {
 	prev := ImportPreview{Source: source, DetectedFormat: ImportFormatMobaXterm}
 	curSection := ""
 	curFolder := ""
+	secTotalEntries := 0
+	secParsedEntries := 0
+
+	flushSectionFolder := func() {
+		if curFolder == "" {
+			return
+		}
+		// 保留含已解析主机的分组以及原文件中真正为空的分组；若分组内仅包含未支持协议则不生成多余空分组
+		if secParsedEntries > 0 || secTotalEntries == 0 {
+			prev.Folders = append(prev.Folders, curFolder)
+		}
+	}
 
 	for idx, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
@@ -1358,8 +1689,11 @@ func parseMobaXtermToPreview(content, source string) ImportPreview {
 			continue
 		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			flushSectionFolder()
 			curSection = strings.TrimSpace(line[1 : len(line)-1])
 			curFolder = ""
+			secTotalEntries = 0
+			secParsedEntries = 0
 			continue
 		}
 		if !strings.HasPrefix(strings.ToLower(curSection), "bookmarks") {
@@ -1372,38 +1706,25 @@ func parseMobaXtermToPreview(content, source string) ImportPreview {
 		k = strings.TrimSpace(k)
 		v = strings.TrimSpace(v)
 		if strings.EqualFold(k, "SubRep") {
-			curFolder = normalizeFolderPath(v)
-			if curFolder != "" {
-				prev.Folders = append(prev.Folders, curFolder)
-			}
+			curFolder = normalizeFolderPath(unescapeMobaXtermText(v))
 			continue
 		}
 		if strings.EqualFold(k, "ImgNum") {
 			continue
 		}
-		host, port, user, keyPath, ok := parseMobaXtermSSHValue(v)
-		if !ok {
+		secTotalEntries++
+		prof, parsed := parseMobaXtermEntry(k, v)
+		if !parsed {
 			continue
 		}
-		authType := AuthPassword
-		if keyPath != "" {
-			authType = AuthKey
-		}
+		secParsedEntries++
 		prev.Items = append(prev.Items, ParsedHostItem{
 			LineNo:     idx + 1,
 			FolderPath: curFolder,
-			Profile: HostProfile{
-				Name:       k,
-				Host:       host,
-				Port:       port,
-				User:       user,
-				AuthType:   authType,
-				KeyPath:    keyPath,
-				FollowSFTP: true,
-				Tags:       []string{"mobaxterm"},
-			},
+			Profile:    prof,
 		})
 	}
+	flushSectionFolder()
 	return prev
 }
 
@@ -1543,15 +1864,15 @@ func parseXshellToPreview(content, source string) ImportPreview {
 			name = blk.host
 		}
 		prof := HostProfile{
-			Name:         name,
-			Protocol:     blk.protocol,
-			Host:         blk.host,
-			Port:         blk.port,
-			User:         blk.user,
-			KeyPath:      blk.keyPath,
-			ForwardAgent: blk.fwdAgent,
-			EnableX11:    blk.enableX11,
-			StartupCmd:   blk.startupCmd,
+			Name:                  name,
+			Protocol:              blk.protocol,
+			Host:                  blk.host,
+			Port:                  blk.port,
+			User:                  blk.user,
+			KeyPath:               blk.keyPath,
+			ForwardAgent:          blk.fwdAgent,
+			EnableX11:             blk.enableX11,
+			StartupCmd:            blk.startupCmd,
 			Notes:                 blk.notes,
 			FollowSFTP:            blk.protocol == ProtocolSSH,
 			InheritFolderDefaults: true,
@@ -1582,24 +1903,24 @@ func parsePuTTYToPreview(content, source string) ImportPreview {
 	cleaned := stripUTF16Nul(content)
 
 	type puttySession struct {
-		lineNo       int
-		rawName      string
-		hostName     string
-		port         int
-		userName     string
-		protocol     string
-		keyPath      string
-		fwdAgent     bool
-		x11          bool
-		pingSec      int
-		proxyMethod  int
-		proxyHost    string
-		proxyPort    int
-		proxyUser    string
-		proxyCmd     string
-		remoteCmd    string
-		serialLine   string
-		serialSpeed  int
+		lineNo      int
+		rawName     string
+		hostName    string
+		port        int
+		userName    string
+		protocol    string
+		keyPath     string
+		fwdAgent    bool
+		x11         bool
+		pingSec     int
+		proxyMethod int
+		proxyHost   string
+		proxyPort   int
+		proxyUser   string
+		proxyCmd    string
+		remoteCmd   string
+		serialLine  string
+		serialSpeed int
 	}
 
 	var sessions []*puttySession
@@ -1794,21 +2115,21 @@ func parsePuTTYToPreview(content, source string) ImportPreview {
 		}
 
 		prof := HostProfile{
-			Name:         name,
-			Protocol:     proto,
-			Host:         host,
-			Port:         s.port,
-			User:         user,
-			KeyPath:      s.keyPath,
-			ProxyType:    proxyType,
-			ProxyHost:    s.proxyHost,
-			ProxyPort:    s.proxyPort,
-			ProxyUser:    s.proxyUser,
-			ProxyCommand: proxyCmd,
-			KeepAliveSec: s.pingSec,
-			ForwardAgent: s.fwdAgent,
-			EnableX11:    s.x11,
-			StartupCmd:   s.remoteCmd,
+			Name:                  name,
+			Protocol:              proto,
+			Host:                  host,
+			Port:                  s.port,
+			User:                  user,
+			KeyPath:               s.keyPath,
+			ProxyType:             proxyType,
+			ProxyHost:             s.proxyHost,
+			ProxyPort:             s.proxyPort,
+			ProxyUser:             s.proxyUser,
+			ProxyCommand:          proxyCmd,
+			KeepAliveSec:          s.pingSec,
+			ForwardAgent:          s.fwdAgent,
+			EnableX11:             s.x11,
+			StartupCmd:            s.remoteCmd,
 			ProtocolCfg:           protoCfg,
 			FollowSFTP:            proto == ProtocolSSH,
 			InheritFolderDefaults: true,
@@ -1935,18 +2256,18 @@ func parseTabbyToPreview(content, source string) (ImportPreview, error) {
 		}
 
 		prof := HostProfile{
-			Name:         name,
-			Protocol:     proto,
-			Host:         host,
-			Port:         port,
-			User:         user,
-			Password:     pass,
-			KeyPath:      keyPath,
-			ProxyType:    proxyType,
-			ProxyCommand: proxyCmd,
-			KeepAliveSec: keepAlive,
-			ForwardAgent: anyToBool(opt["agentForward"]),
-			EnableX11:    anyToBool(opt["x11"]),
+			Name:                  name,
+			Protocol:              proto,
+			Host:                  host,
+			Port:                  port,
+			User:                  user,
+			Password:              pass,
+			KeyPath:               keyPath,
+			ProxyType:             proxyType,
+			ProxyCommand:          proxyCmd,
+			KeepAliveSec:          keepAlive,
+			ForwardAgent:          anyToBool(opt["agentForward"]),
+			EnableX11:             anyToBool(opt["x11"]),
 			ProtocolCfg:           protoCfg,
 			FollowSFTP:            proto == ProtocolSSH,
 			InheritFolderDefaults: true,
@@ -2106,14 +2427,14 @@ func parseFinalShellToPreview(content, source string) (ImportPreview, error) {
 		}
 
 		prof := HostProfile{
-			Name:       name,
-			Protocol:   proto,
-			Host:       host,
-			Port:       port,
-			User:       user,
-			Password:   pass,
-			KeyPath:    keyPath,
-			StartupCmd: anyToStr(n["exec_command"]),
+			Name:                  name,
+			Protocol:              proto,
+			Host:                  host,
+			Port:                  port,
+			User:                  user,
+			Password:              pass,
+			KeyPath:               keyPath,
+			StartupCmd:            anyToStr(n["exec_command"]),
 			Notes:                 firstNonEmptyStr(anyToStr(n["description"]), anyToStr(n["notes"])),
 			FollowSFTP:            proto == ProtocolSSH,
 			InheritFolderDefaults: true,
@@ -2278,14 +2599,14 @@ func parseSecureCRTToPreview(content, source string) ImportPreview {
 			name = s.host
 		}
 		prof := HostProfile{
-			Name:         name,
-			Protocol:     s.protocol,
-			Host:         s.host,
-			Port:         s.port,
-			User:         s.user,
-			KeyPath:      s.keyPath,
-			ForwardAgent: s.fwdAgent,
-			EnableX11:    s.enableX11,
+			Name:                  name,
+			Protocol:              s.protocol,
+			Host:                  s.host,
+			Port:                  s.port,
+			User:                  s.user,
+			KeyPath:               s.keyPath,
+			ForwardAgent:          s.fwdAgent,
+			EnableX11:             s.enableX11,
 			Notes:                 strings.Join(s.descLines, "\n"),
 			FollowSFTP:            s.protocol == ProtocolSSH,
 			InheritFolderDefaults: true,
@@ -2395,17 +2716,17 @@ func parseWindTermToPreview(content, source string) (ImportPreview, error) {
 		}
 
 		prof := HostProfile{
-			Name:         name,
-			Protocol:     proto,
-			Host:         host,
-			Port:         port,
-			User:         user,
-			Password:     firstNonEmptyStr(anyToStr(m["ssh.password"]), anyToStr(m["password"])),
-			KeyPath:      keyPath,
-			ForwardAgent: anyToBool(m["ssh.forwardAgent"]) || anyToBool(m["session.forwardAgent"]),
-			EnableX11:    anyToBool(m["ssh.x11Forwarding"]) || anyToBool(m["ssh.forwardX11"]),
-			StartupCmd:   firstNonEmptyStr(anyToStr(m["ssh.command"]), anyToStr(m["session.command"])),
-			Notes:        firstNonEmptyStr(anyToStr(m["session.description"]), anyToStr(m["description"])),
+			Name:                  name,
+			Protocol:              proto,
+			Host:                  host,
+			Port:                  port,
+			User:                  user,
+			Password:              firstNonEmptyStr(anyToStr(m["ssh.password"]), anyToStr(m["password"])),
+			KeyPath:               keyPath,
+			ForwardAgent:          anyToBool(m["ssh.forwardAgent"]) || anyToBool(m["session.forwardAgent"]),
+			EnableX11:             anyToBool(m["ssh.x11Forwarding"]) || anyToBool(m["ssh.forwardX11"]),
+			StartupCmd:            firstNonEmptyStr(anyToStr(m["ssh.command"]), anyToStr(m["session.command"])),
+			Notes:                 firstNonEmptyStr(anyToStr(m["session.description"]), anyToStr(m["description"])),
 			ProtocolCfg:           protoCfg,
 			FollowSFTP:            proto == ProtocolSSH,
 			InheritFolderDefaults: true,
@@ -3256,15 +3577,76 @@ func parseShorthandLine(line string, lineNo int, defaultFolder string) (ParsedHo
 
 // --- 辅助工具 ---
 
+func buildPreviewHostIDMap(items []ParsedHostItem, byName map[string]HostProfile, byEndpoint map[string]HostProfile) map[string]string {
+	out := make(map[string]string)
+	for _, it := range items {
+		sid := strings.TrimSpace(it.SourceID)
+		if sid == "" {
+			continue
+		}
+		proto := it.Profile.EffectiveProtocol()
+		if proto == ProtocolDocker || proto == ProtocolK8s {
+			continue
+		}
+		hasFolder := strings.TrimSpace(sanitizeDBText(it.Profile.FolderID)) != "" || normalizeFolderPath(it.FolderPath) != ""
+		nameKey := strings.ToLower(strings.TrimSpace(sanitizeDBText(it.Profile.Name)))
+		if nameKey == "" {
+			nameKey = strings.ToLower(strings.TrimSpace(sanitizeDBText(it.Profile.Host)))
+		}
+		if h, ok := byName[nameKey]; ok && h.ID != "" {
+			out[sid] = h.ID
+			continue
+		}
+		if h, ok := byEndpoint[hostEndpointDedupKeyWithFolder(it.Profile, hasFolder)]; ok && h.ID != "" {
+			out[sid] = h.ID
+		}
+	}
+	return out
+}
+
+func resolveExecSSHHostIDForDedup(
+	prof HostProfile,
+	item ParsedHostItem,
+	oldHostIDMap map[string]string,
+	previewSourceMap map[string]string,
+	byName map[string]HostProfile,
+	existingInDB map[string]bool,
+) string {
+	if prof.ProtocolCfg.Exec == nil {
+		return ""
+	}
+	oldExecID := strings.TrimSpace(sanitizeDBText(prof.ProtocolCfg.Exec.SSHHostID))
+	if oldExecID != "" {
+		if mapped, ok := oldHostIDMap[oldExecID]; ok && mapped != "" {
+			return mapped
+		}
+		if mapped, ok := previewSourceMap[oldExecID]; ok && mapped != "" {
+			return mapped
+		}
+	}
+	if execName := strings.TrimSpace(sanitizeDBText(item.ExecSSHHostName)); execName != "" {
+		if target, ok := byName[strings.ToLower(execName)]; ok && target.ID != "" {
+			return target.ID
+		}
+	}
+	if oldExecID != "" && existingInDB[oldExecID] {
+		return oldExecID
+	}
+	return oldExecID
+}
+
 func annotateDuplicatesAndFolders(prev *ImportPreview, existing []HostProfile) {
 	byName := make(map[string]HostProfile, len(existing))
 	byEndpoint := make(map[string]HostProfile, len(existing))
+	existingInDB := make(map[string]bool, len(existing))
 	for _, h := range existing {
-		if ln := strings.ToLower(strings.TrimSpace(h.Name)); ln != "" {
+		existingInDB[h.ID] = true
+		if ln := strings.ToLower(strings.TrimSpace(sanitizeDBText(h.Name))); ln != "" {
 			byName[ln] = h
 		}
 		byEndpoint[hostEndpointDedupKey(h)] = h
 	}
+	previewSourceMap := buildPreviewHostIDMap(prev.Items, byName, byEndpoint)
 	folderSet := map[string]bool{}
 	for _, fp := range prev.Folders {
 		if n := normalizeFolderPath(fp); n != "" {
@@ -3278,12 +3660,25 @@ func annotateDuplicatesAndFolders(prev *ImportPreview, existing []HostProfile) {
 		if it.FolderPath != "" {
 			folderSet[it.FolderPath] = true
 		}
-		if h, ok := byName[strings.ToLower(strings.TrimSpace(it.Profile.Name))]; ok {
+		hasFolder := strings.TrimSpace(sanitizeDBText(it.Profile.FolderID)) != "" || it.FolderPath != ""
+		nameKey := strings.ToLower(strings.TrimSpace(sanitizeDBText(it.Profile.Name)))
+		if nameKey == "" {
+			nameKey = strings.ToLower(strings.TrimSpace(sanitizeDBText(it.Profile.Host)))
+		}
+		epProf := it.Profile
+		if (epProf.EffectiveProtocol() == ProtocolDocker || epProf.EffectiveProtocol() == ProtocolK8s) && epProf.ProtocolCfg.Exec != nil {
+			if resolved := resolveExecSSHHostIDForDedup(epProf, *it, nil, previewSourceMap, byName, existingInDB); resolved != "" {
+				ec := *epProf.ProtocolCfg.Exec
+				ec.SSHHostID = resolved
+				epProf.ProtocolCfg.Exec = &ec
+			}
+		}
+		if h, ok := byName[nameKey]; ok {
 			it.Duplicate = true
 			it.DuplicateHostID = h.ID
 			it.DuplicateReason = "同名主机已存在"
 			dupCount++
-		} else if h, ok := byEndpoint[hostEndpointDedupKey(it.Profile)]; ok {
+		} else if h, ok := byEndpoint[hostEndpointDedupKeyWithFolder(epProf, hasFolder)]; ok {
 			it.Duplicate = true
 			it.DuplicateHostID = h.ID
 			it.DuplicateReason = "相同连接地址已存在"
@@ -3300,7 +3695,65 @@ func annotateDuplicatesAndFolders(prev *ImportPreview, existing []HostProfile) {
 }
 
 func hostEndpointDedupKey(h HostProfile) string {
-	return strings.ToLower(strings.TrimSpace(h.User) + "@" + strings.TrimSpace(h.Host) + ":" + strconv.Itoa(h.EffectivePort()))
+	return hostEndpointDedupKeyWithFolder(h, strings.TrimSpace(sanitizeDBText(h.FolderID)) != "")
+}
+
+func hostEndpointDedupKeyWithFolder(h HostProfile, hasFolder bool) string {
+	proto := h.EffectiveProtocol()
+	host := strings.TrimSpace(sanitizeDBText(h.Host))
+	user := strings.TrimSpace(sanitizeDBText(h.User))
+	switch proto {
+	case ProtocolSSH:
+		if user == "" && !(h.InheritFolderDefaults && hasFolder) {
+			user = "root"
+		}
+		return strings.ToLower(string(proto) + "|" + user + "@" + host + ":" + strconv.Itoa(h.EffectivePort()))
+	case ProtocolRDP:
+		domain := ""
+		if h.ProtocolCfg.RDP != nil {
+			domain = strings.TrimSpace(sanitizeDBText(h.ProtocolCfg.RDP.Domain))
+		}
+		identity := user
+		if domain != "" {
+			identity = domain + `\` + user
+		}
+		return strings.ToLower(string(proto) + "|" + identity + "@" + host + ":" + strconv.Itoa(h.EffectivePort()))
+	case ProtocolSerial:
+		portName := host
+		baud := 0
+		if h.ProtocolCfg.Serial != nil {
+			if p := strings.TrimSpace(sanitizeDBText(h.ProtocolCfg.Serial.PortName)); p != "" {
+				portName = p
+			}
+			baud = h.ProtocolCfg.Serial.BaudRate
+		}
+		if baud <= 0 {
+			baud = 115200
+		}
+		return strings.ToLower(string(proto) + "|" + portName + "@" + strconv.Itoa(baud))
+	case ProtocolDocker:
+		sshID, container := "", host
+		if h.ProtocolCfg.Exec != nil {
+			sshID = strings.TrimSpace(sanitizeDBText(h.ProtocolCfg.Exec.SSHHostID))
+			if c := strings.TrimSpace(sanitizeDBText(h.ProtocolCfg.Exec.Container)); c != "" {
+				container = c
+			}
+		}
+		return strings.ToLower(string(proto) + "|" + sshID + "/" + container)
+	case ProtocolK8s:
+		sshID, ns, pod, kubeCtx := "", "", host, ""
+		if h.ProtocolCfg.Exec != nil {
+			sshID = strings.TrimSpace(sanitizeDBText(h.ProtocolCfg.Exec.SSHHostID))
+			ns = strings.TrimSpace(sanitizeDBText(h.ProtocolCfg.Exec.Namespace))
+			if p := strings.TrimSpace(sanitizeDBText(h.ProtocolCfg.Exec.Pod)); p != "" {
+				pod = p
+			}
+			kubeCtx = strings.TrimSpace(sanitizeDBText(h.ProtocolCfg.Exec.KubeContext))
+		}
+		return strings.ToLower(string(proto) + "|" + sshID + "/" + kubeCtx + "/" + ns + "/" + pod)
+	default:
+		return strings.ToLower(string(proto) + "|" + user + "@" + host + ":" + strconv.Itoa(h.EffectivePort()))
+	}
 }
 
 func allocateUniqueHostName(base string, used map[string]bool) string {

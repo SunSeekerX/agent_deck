@@ -18,6 +18,7 @@ import (
 
 	envscan "agent_deck/internal/core/env"
 	"agent_deck/internal/core/host"
+	"agent_deck/internal/core/uikit"
 	sshcore "agent_deck/internal/drivers/ssh"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
@@ -34,6 +35,29 @@ type sftpDualBookmark struct {
 	CreatedAt  int64  `json:"createdAt"`
 }
 
+// sftpDualCachedRow stores precomputed display and sort keys for a single dual-pane SFTP entry.
+type sftpDualCachedRow struct {
+	Entry     sftpfs.Entry
+	DispName  string
+	LowerName string
+	SizeTxt   string
+	PermTxt   string
+	MtimeTxt  string
+}
+
+// sftpDualListCache caches filtered/sorted/formatted dual-pane rows by monotonic EntriesRev and view params.
+type sftpDualListCache struct {
+	valid      bool
+	entriesRev uint64
+	rawLen     int
+	filter     string
+	showHidden bool
+	sortBy     string
+	sortDesc   bool
+	rows       []sftpDualCachedRow
+	entries    []sftpfs.Entry
+}
+
 // sftpDualPaneState holds state for either the left or right pane (supporting Local Disk or any SSH host).
 type sftpDualPaneState struct {
 	Side          string // "left" | "right"
@@ -43,6 +67,8 @@ type sftpDualPaneState struct {
 	PathInput     string
 	EditingPath   bool
 	Entries       []sftpfs.Entry
+	EntriesRev    uint64
+	listCache     sftpDualListCache
 	Selected      map[string]bool
 	Filter        string
 	ShowHidden    bool
@@ -102,9 +128,11 @@ type sftpDualUIState struct {
 	ConflictPolicy sftpfs.ConflictPolicy
 	ResumeEnabled  bool
 	PackSmallFiles bool
+	VerifySHA256   bool
 	DemoTransfers  []sftpfs.TransferItem
 
 	Bookmarks       []sftpDualBookmark
+	BookmarksRev    uint64
 	BookmarksLoaded bool
 	BookmarksOpen   string // "" | "left" | "right"
 
@@ -112,6 +140,7 @@ type sftpDualUIState struct {
 	RemoteConflictModal  remoteSaveConflictModalState
 	ExtEditConflictModal extEditConflictModalState
 	ExtEditSessions      []sftpfs.ExternalEditSession
+	ExtEditRev           uint64
 
 	demoHosts     []sshcore.HostProfile
 	demoSFTPDirs  map[string][]sftpfs.Entry
@@ -176,6 +205,7 @@ func (m *Module) ensureState() *sftpDualUIState {
 		ConflictPolicy: opts.Conflict,
 		ResumeEnabled:  opts.Resume,
 		PackSmallFiles: opts.PackSmallFiles,
+		VerifySHA256:   opts.VerifySHA256,
 		demoSFTPDirs:   map[string][]sftpfs.Entry{},
 		demoSFTPFiles:  map[string]string{},
 	}
@@ -281,6 +311,7 @@ func (m *Module) seedDemoData() {
 		{ID: "demo-bm-claude", Name: ".claude", SourceType: "ssh", HostID: "ssh-gpu-01", Path: "/home/deploy/.claude", CreatedAt: now.UnixMilli()},
 		{ID: "demo-bm-proj", Name: "projects", SourceType: "ssh", HostID: "ssh-gpu-01", Path: "/home/deploy/projects", CreatedAt: now.UnixMilli()},
 	}
+	d.BookmarksRev++
 	d.BookmarksLoaded = true
 
 	localDir := `C:\Users\demo\workspace`
@@ -290,6 +321,7 @@ func (m *Module) seedDemoData() {
 		Path:        localDir,
 		PathInput:   localDir,
 		Entries:     demoLocalSFTPEntries(localDir),
+		EntriesRev:  1,
 		Selected:    map[string]bool{},
 		SortBy:      "name",
 		Initialized: true,
@@ -304,6 +336,7 @@ func (m *Module) seedDemoData() {
 		Path:        "/home/deploy",
 		PathInput:   "/home/deploy",
 		Entries:     rightEntries,
+		EntriesRev:  1,
 		Selected:    map[string]bool{},
 		SortBy:      "name",
 		Initialized: true,
@@ -408,6 +441,7 @@ func (m *Module) applyRoutePayload(rp RoutePayload) {
 	} else {
 		m.connectDualSFTPHostAsync(pane, hostID)
 	}
+	m.paneRev(pane).Bump()
 }
 
 func (m *Module) refreshSFTPDualPanesForHost(hostID string) {
@@ -428,6 +462,14 @@ func (m *Module) ensureDualPaneInitialized(pane *sftpDualPaneState) {
 	}
 	pane.Initialized = true
 	m.loadDualSFTPPaneAsync(pane, pane.Path)
+}
+
+func (m *Module) initDualPaneSilent(pane *sftpDualPaneState) {
+	if pane == nil || pane.Initialized || pane.Loading {
+		return
+	}
+	pane.Initialized = true
+	m.loadDualSFTPPane(pane, pane.Path, false)
 }
 
 func (m *Module) switchDualPaneSource(pane *sftpDualPaneState, srcType, hostID string) {
@@ -463,6 +505,7 @@ func (m *Module) switchDualPaneSource(pane *sftpDualPaneState, srcType, hostID s
 	} else {
 		m.connectDualSFTPHostAsync(pane, hostID)
 	}
+	m.paneRev(pane).Bump()
 }
 
 func (m *Module) swapDualPanes() {
@@ -470,6 +513,8 @@ func (m *Module) swapDualPanes() {
 	d.Left, d.Right = d.Right, d.Left
 	d.Left.Side = "left"
 	d.Right.Side = "right"
+	m.localRev.Bump()
+	m.remoteRev.Bump()
 }
 
 func (m *Module) connectDualSFTPHostAsync(pane *sftpDualPaneState, hostID string) {
@@ -483,17 +528,21 @@ func (m *Module) connectDualSFTPHostAsync(pane *sftpDualPaneState, hostID string
 	pool := m.sshPool()
 	if pool == nil {
 		pane.ErrMsg = i18n.T("t_ssh_sftp_err_not_connected")
+		m.paneRev(pane).Bump()
 		return
 	}
 	prof, ok := m.findSSHHost(hostID)
 	if !ok {
 		pane.ErrMsg = i18n.T("t_ssh_sftp_err_not_connected")
+		m.paneRev(pane).Bump()
 		return
 	}
 	pane.LoadSeq++
 	seq := pane.LoadSeq
 	pane.Connecting = true
 	pane.ErrMsg = ""
+	m.paneRev(pane).Bump()
+	uikit.BumpChrome()
 	baseCtx := m.baseContext()
 	go func() {
 		ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
@@ -504,11 +553,14 @@ func (m *Module) connectDualSFTPHostAsync(pane *sftpDualPaneState, hostID string
 		}
 		m.updateUI(func() {
 			if pane.LoadSeq != seq || pane.SourceType != "ssh" || pane.HostID != hostID {
+				uikit.MarkScopedUpdate()
 				return
 			}
 			pane.Connecting = false
+			uikit.BumpChrome()
 			if err != nil {
 				pane.ErrMsg = i18n.FormatError(err)
+				m.paneRev(pane).Bump()
 				m.toast(i18n.T("t_sftp_toast_connect_failed"), i18n.FormatError(err), "error")
 				return
 			}
@@ -518,8 +570,21 @@ func (m *Module) connectDualSFTPHostAsync(pane *sftpDualPaneState, hostID string
 }
 
 func (m *Module) loadDualSFTPPaneAsync(pane *sftpDualPaneState, targetPath string) {
+	m.loadDualSFTPPane(pane, targetPath, true)
+}
+
+func (m *Module) loadDualSFTPPane(pane *sftpDualPaneState, targetPath string, bumpSync bool) {
 	if pane == nil {
 		return
+	}
+	notifySync := func(chrome bool) {
+		if !bumpSync {
+			return
+		}
+		m.paneRev(pane).Bump()
+		if chrome {
+			uikit.BumpChrome()
+		}
 	}
 	pane.LoadSeq++
 	seq := pane.LoadSeq
@@ -536,9 +601,12 @@ func (m *Module) loadDualSFTPPaneAsync(pane *sftpDualPaneState, targetPath strin
 			pane.Path = dir
 			pane.PathInput = dir
 			pane.Entries = demoLocalSFTPEntries(dir)
+			pane.EntriesRev++
+			notifySync(false)
 			return
 		}
 		pane.Loading = true
+		notifySync(true)
 		baseCtx := m.baseContext()
 		go func() {
 			if baseCtx.Err() != nil {
@@ -569,17 +637,22 @@ func (m *Module) loadDualSFTPPaneAsync(pane *sftpDualPaneState, targetPath strin
 			}
 			m.updateUI(func() {
 				if pane.LoadSeq != seq || pane.SourceType != "local" {
+					uikit.MarkScopedUpdate()
 					return
 				}
 				pane.Loading = false
+				uikit.BumpChrome()
 				if err != nil {
 					pane.ErrMsg = i18n.FormatError(err)
+					m.paneRev(pane).Bump()
 					return
 				}
 				pane.Path = clean
 				pane.PathInput = clean
 				pane.Entries = entries
+				pane.EntriesRev++
 				pane.ErrMsg = ""
+				m.paneRev(pane).Bump()
 			})
 		}()
 		return
@@ -589,7 +662,9 @@ func (m *Module) loadDualSFTPPaneAsync(pane *sftpDualPaneState, targetPath strin
 	hostID := pane.HostID
 	if hostID == "" {
 		pane.Entries = nil
+		pane.EntriesRev++
 		pane.ErrMsg = i18n.T("t_ssh_sftp_err_not_connected")
+		notifySync(false)
 		return
 	}
 	if m.isDemo() {
@@ -608,6 +683,8 @@ func (m *Module) loadDualSFTPPaneAsync(pane *sftpDualPaneState, targetPath strin
 			copy(copied, base)
 			pane.Entries = copied
 		}
+		pane.EntriesRev++
+		notifySync(false)
 		return
 	}
 
@@ -615,17 +692,22 @@ func (m *Module) loadDualSFTPPaneAsync(pane *sftpDualPaneState, targetPath strin
 	if pool == nil || m.sftpMgr == nil {
 		pane.Loading = false
 		pane.Entries = nil
+		pane.EntriesRev++
 		pane.ErrMsg = i18n.T("t_ssh_sftp_err_not_connected")
+		notifySync(false)
 		return
 	}
 	lease, ok := pool.GetActiveLease(hostID)
 	if !ok {
 		pane.Loading = false
 		pane.Entries = nil
+		pane.EntriesRev++
 		pane.ErrMsg = i18n.T("t_ssh_sftp_err_not_connected")
+		notifySync(false)
 		return
 	}
 	pane.Loading = true
+	notifySync(true)
 	sftpMgr := m.sftpMgr
 	baseCtx := m.baseContext()
 	go func() {
@@ -637,17 +719,22 @@ func (m *Module) loadDualSFTPPaneAsync(pane *sftpDualPaneState, targetPath strin
 		}
 		m.updateUI(func() {
 			if pane.LoadSeq != seq || pane.SourceType != "ssh" || pane.HostID != hostID {
+				uikit.MarkScopedUpdate()
 				return
 			}
 			pane.Loading = false
+			uikit.BumpChrome()
 			if err != nil {
 				pane.ErrMsg = i18n.FormatError(err)
+				m.paneRev(pane).Bump()
 				return
 			}
 			pane.Path = resolved
 			pane.PathInput = resolved
 			pane.Entries = entries
+			pane.EntriesRev++
 			pane.ErrMsg = ""
+			m.paneRev(pane).Bump()
 		})
 	}()
 }
@@ -673,7 +760,15 @@ func (m *Module) dualPaneParentPath(pane *sftpDualPaneState) string {
 		return ""
 	}
 	if pane.SourceType == "local" {
-		parent := filepath.Dir(strings.TrimRight(pane.Path, `/\`))
+		clean := filepath.Clean(strings.TrimSpace(pane.Path))
+		if clean == "" || clean == "." {
+			return pane.Path
+		}
+		// 保留 Windows 盘符根目录（如 C:\）尾部反斜杠，避免 TrimRight 后 filepath.Dir("C:") 退化成 "C:."
+		if len(clean) == 2 && clean[1] == ':' {
+			return clean + `\`
+		}
+		parent := filepath.Dir(clean)
 		if parent == "" || parent == "." {
 			return pane.Path
 		}
@@ -688,6 +783,36 @@ func (m *Module) dualPaneParentPath(pane *sftpDualPaneState) string {
 		return "/"
 	}
 	return parent
+}
+
+// decodeWSLPUADisplay 将 Windows NTFS 中由 WSL/DrvFS 映射的私用区字符（U+F000 + ASCII，
+// 如 U+F03A→':'、U+F05C→'\'、U+F02A→'*'、U+F03F→'?' 等）还原为可读字符，仅用于界面展示与检索，
+// 绝不修改底层实际文件系统路径，确保打开、进入和删除目录时仍准确命中真实 NTFS 条目。
+func decodeWSLPUADisplay(raw string) string {
+	hasPUA := false
+	for _, r := range raw {
+		if r >= 0xF001 && r <= 0xF07F {
+			hasPUA = true
+			break
+		}
+	}
+	if !hasPUA {
+		return raw
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if r >= 0xF001 && r <= 0xF07F {
+			mapped := rune(r - 0xF000)
+			switch mapped {
+			case ':', '\\', '*', '?', '"', '<', '>', '|', ' ', '.':
+				b.WriteRune(mapped)
+				continue
+			}
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func dualPaneBreadcrumbs(pane *sftpDualPaneState) []dualBreadcrumb {
@@ -722,7 +847,7 @@ func dualPaneBreadcrumbs(pane *sftpDualPaneState) []dualBreadcrumb {
 				continue
 			}
 			cur += "/" + seg
-			crumbs = append(crumbs, dualBreadcrumb{Label: seg, Path: cur})
+			crumbs = append(crumbs, dualBreadcrumb{Label: decodeWSLPUADisplay(seg), Path: cur})
 		}
 		return crumbs
 	}
@@ -735,57 +860,132 @@ func dualPaneBreadcrumbs(pane *sftpDualPaneState) []dualBreadcrumb {
 		}
 		if i == 0 {
 			cur = seg + `\`
-			crumbs = append(crumbs, dualBreadcrumb{Label: seg, Path: cur})
+			crumbs = append(crumbs, dualBreadcrumb{Label: decodeWSLPUADisplay(seg), Path: cur})
 		} else {
 			cur = filepath.Join(cur, seg)
-			crumbs = append(crumbs, dualBreadcrumb{Label: seg, Path: cur})
+			crumbs = append(crumbs, dualBreadcrumb{Label: decodeWSLPUADisplay(seg), Path: cur})
 		}
 	}
 	return crumbs
+}
+
+func cachedDualPaneRows(pane *sftpDualPaneState) []sftpDualCachedRow {
+	if pane == nil || len(pane.Entries) == 0 {
+		if pane != nil {
+			pane.listCache = sftpDualListCache{
+				valid:      true,
+				entriesRev: pane.EntriesRev,
+				rawLen:     0,
+				filter:     pane.Filter,
+				showHidden: pane.ShowHidden,
+				sortBy:     pane.SortBy,
+				sortDesc:   pane.SortDesc,
+			}
+		}
+		return nil
+	}
+	c := &pane.listCache
+	if c.valid &&
+		c.entriesRev == pane.EntriesRev &&
+		c.rawLen == len(pane.Entries) &&
+		c.filter == pane.Filter &&
+		c.showHidden == pane.ShowHidden &&
+		c.sortBy == pane.SortBy &&
+		c.sortDesc == pane.SortDesc {
+		return c.rows
+	}
+
+	q := strings.ToLower(strings.TrimSpace(pane.Filter))
+	rows := make([]sftpDualCachedRow, 0, len(pane.Entries))
+	for _, ent := range pane.Entries {
+		if !pane.ShowHidden && strings.HasPrefix(ent.Name, ".") {
+			continue
+		}
+		disp := decodeWSLPUADisplay(ent.Name)
+		lowerName := strings.ToLower(ent.Name)
+		if q != "" {
+			if !strings.Contains(lowerName, q) && (disp == ent.Name || !strings.Contains(strings.ToLower(disp), q)) {
+				continue
+			}
+		}
+		sizeTxt := "-"
+		if !ent.IsDir {
+			sizeTxt = formatCompactBytes(ent.Size)
+		}
+		permTxt := "-"
+		if ent.Mode != 0 {
+			permTxt = sftpfs.FormatPOSIXOctalMode(ent.Mode)
+		}
+		mtimeTxt := "-"
+		if !ent.ModTime.IsZero() {
+			mtimeTxt = ent.ModTime.Format("01-02 15:04")
+		}
+		rows = append(rows, sftpDualCachedRow{
+			Entry:     ent,
+			DispName:  disp,
+			LowerName: lowerName,
+			SizeTxt:   sizeTxt,
+			PermTxt:   permTxt,
+			MtimeTxt:  mtimeTxt,
+		})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Entry.IsDir != rows[j].Entry.IsDir {
+			return rows[i].Entry.IsDir
+		}
+		var cmp int
+		switch pane.SortBy {
+		case "size":
+			switch {
+			case rows[i].Entry.Size < rows[j].Entry.Size:
+				cmp = -1
+			case rows[i].Entry.Size > rows[j].Entry.Size:
+				cmp = 1
+			default:
+				cmp = strings.Compare(rows[i].LowerName, rows[j].LowerName)
+			}
+		case "mtime":
+			switch {
+			case rows[i].Entry.ModTime.Before(rows[j].Entry.ModTime):
+				cmp = -1
+			case rows[i].Entry.ModTime.After(rows[j].Entry.ModTime):
+				cmp = 1
+			default:
+				cmp = strings.Compare(rows[i].LowerName, rows[j].LowerName)
+			}
+		default:
+			cmp = strings.Compare(rows[i].LowerName, rows[j].LowerName)
+		}
+		if pane.SortDesc {
+			return cmp > 0
+		}
+		return cmp < 0
+	})
+
+	entries := make([]sftpfs.Entry, len(rows))
+	for i := range rows {
+		entries[i] = rows[i].Entry
+	}
+	*c = sftpDualListCache{
+		valid:      true,
+		entriesRev: pane.EntriesRev,
+		rawLen:     len(pane.Entries),
+		filter:     pane.Filter,
+		showHidden: pane.ShowHidden,
+		sortBy:     pane.SortBy,
+		sortDesc:   pane.SortDesc,
+		rows:       rows,
+		entries:    entries,
+	}
+	return rows
 }
 
 func filteredDualPaneEntries(pane *sftpDualPaneState) []sftpfs.Entry {
 	if pane == nil || len(pane.Entries) == 0 {
 		return nil
 	}
-	q := strings.ToLower(strings.TrimSpace(pane.Filter))
-	out := make([]sftpfs.Entry, 0, len(pane.Entries))
-	for _, ent := range pane.Entries {
-		if !pane.ShowHidden && strings.HasPrefix(ent.Name, ".") {
-			continue
-		}
-		if q != "" && !strings.Contains(strings.ToLower(ent.Name), q) {
-			continue
-		}
-		out = append(out, ent)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].IsDir != out[j].IsDir {
-			return out[i].IsDir
-		}
-		var less bool
-		switch pane.SortBy {
-		case "size":
-			if out[i].Size != out[j].Size {
-				less = out[i].Size < out[j].Size
-			} else {
-				less = strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
-			}
-		case "mtime":
-			if !out[i].ModTime.Equal(out[j].ModTime) {
-				less = out[i].ModTime.Before(out[j].ModTime)
-			} else {
-				less = strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
-			}
-		default:
-			less = strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
-		}
-		if pane.SortDesc {
-			return !less
-		}
-		return less
-	})
-	return out
+	_ = cachedDualPaneRows(pane)
+	return pane.listCache.entries
 }
 
 func selectedDualEntries(pane *sftpDualPaneState) []sftpfs.Entry {
@@ -836,6 +1036,7 @@ func (m *Module) registerBookmarkSaveParticipant() {
 					return
 				}
 				m.updateUI(func() {
+					uikit.MarkScopedUpdate()
 					if !q.IsLatestError(seq) {
 						return
 					}
@@ -893,7 +1094,9 @@ func (m *Module) ensureDualBookmarksLoaded() {
 		m.updateUI(func() {
 			if m.dual != nil {
 				m.dual.Bookmarks = list
+				m.dual.BookmarksRev++
 			}
+			m.modalRev.Bump()
 		})
 	}()
 }
@@ -946,6 +1149,8 @@ func (m *Module) addDualBookmarkFromPane(pane *sftpDualPaneState, customName str
 		bm := &d.Bookmarks[i]
 		if bm.SourceType == pane.SourceType && bm.HostID == pane.HostID && bm.Path == pane.Path {
 			bm.Name = name
+			d.BookmarksRev++
+			m.modalRev.Bump()
 			m.saveDualBookmarksAsync()
 			m.toast(i18n.T("t_sftp_toast_bookmark_saved"), name, "success")
 			return
@@ -959,6 +1164,8 @@ func (m *Module) addDualBookmarkFromPane(pane *sftpDualPaneState, customName str
 		Path:       pane.Path,
 		CreatedAt:  time.Now().UnixMilli(),
 	})
+	d.BookmarksRev++
+	m.modalRev.Bump()
 	m.saveDualBookmarksAsync()
 	m.toast(i18n.T("t_sftp_toast_bookmark_saved"), name, "success")
 }
@@ -972,6 +1179,8 @@ func (m *Module) deleteDualBookmark(id string) {
 		}
 	}
 	d.Bookmarks = kept
+	d.BookmarksRev++
+	m.modalRev.Bump()
 	m.saveDualBookmarksAsync()
 	m.toast(i18n.T("t_sftp_toast_bookmark_deleted"), "", "info")
 }
@@ -982,6 +1191,7 @@ func (m *Module) openDualBookmark(pane *sftpDualPaneState, bm sftpDualBookmark) 
 	}
 	d := m.ensureState()
 	d.BookmarksOpen = ""
+	m.modalRev.Bump()
 	if pane.SourceType != bm.SourceType || pane.HostID != bm.HostID {
 		pane.SourceType = bm.SourceType
 		pane.HostID = bm.HostID
@@ -1020,6 +1230,8 @@ func (m *Module) onTransferQueueChanged() {
 		for _, it := range newlyCompleted {
 			m.refreshPanesAfterTransfer(it)
 		}
+		m.transferRev.Bump()
+		uikit.BumpChrome()
 	})
 }
 
@@ -1048,10 +1260,12 @@ func (m *Module) refreshPanesAfterTransfer(it sftpfs.TransferItem) {
 func (m *Module) currentDualTransferOptions() sftpfs.TransferOptions {
 	d := m.ensureState()
 	opts := sftpfs.TransferOptions{
-		Conflict:       d.ConflictPolicy,
-		Resume:         d.ResumeEnabled,
-		PackSmallFiles: d.PackSmallFiles,
-		PackThreshold:  sftpfs.DefaultPackThreshold,
+		Conflict:         d.ConflictPolicy,
+		Resume:           d.ResumeEnabled,
+		PackSmallFiles:   d.PackSmallFiles,
+		PackThreshold:    sftpfs.DefaultPackThreshold,
+		VerifySHA256:     d.VerifySHA256,
+		AllowSCPFallback: true,
 	}
 	if m.xferQueue != nil {
 		m.xferQueue.SetDefaultOptions(opts)
@@ -1091,6 +1305,8 @@ func (m *Module) cancelDualTransfer(id string) {
 				(d.DemoTransfers[i].State == sftpfs.StateQueued || d.DemoTransfers[i].State == sftpfs.StateRunning) {
 				d.DemoTransfers[i].State = sftpfs.StateCanceled
 				d.DemoTransfers[i].FinishedAt = time.Now()
+				m.transferRev.Bump()
+				uikit.BumpChrome()
 				return
 			}
 		}
@@ -1110,6 +1326,8 @@ func (m *Module) cancelAllActiveTransfers() {
 				m.dual.DemoTransfers[i].FinishedAt = time.Now()
 			}
 		}
+		m.transferRev.Bump()
+		uikit.BumpChrome()
 	}
 	if m.xferQueue == nil {
 		return
@@ -1129,6 +1347,8 @@ func (m *Module) retryDualTransfer(id string) {
 				d.DemoTransfers[i].State = sftpfs.StateCompleted
 				d.DemoTransfers[i].DoneBytes = d.DemoTransfers[i].TotalBytes
 				d.DemoTransfers[i].Error = ""
+				m.transferRev.Bump()
+				uikit.BumpChrome()
 				m.toast(i18n.T("t_sftp_toast_retry_queued"), d.DemoTransfers[i].FileName, "success")
 				return
 			}
@@ -1158,6 +1378,8 @@ func (m *Module) retryAllFailedDualTransfers() {
 				retried++
 			}
 		}
+		m.transferRev.Bump()
+		uikit.BumpChrome()
 		m.toast(i18n.T("t_sftp_toast_retry_all_done"), i18n.Tf("t_sftp_toast_retry_all_count", i18n.Args{"count": retried}), "info")
 		return
 	}
@@ -1178,6 +1400,8 @@ func (m *Module) clearFinishedDualTransfers() {
 			}
 		}
 		d.DemoTransfers = kept
+		m.transferRev.Bump()
+		uikit.BumpChrome()
 		return
 	}
 	if m.xferQueue != nil {
@@ -1228,6 +1452,8 @@ func (m *Module) uploadDroppedFilesToSSH(hostID, remoteDir string, localPaths []
 			return
 		}
 		m.updateUI(func() {
+			m.transferRev.Bump()
+			uikit.BumpChrome()
 			if enqueued > 0 {
 				m.toast(i18n.T("t_ssh_toast_upload_enqueued"), i18n.Tn("t_ssh_toast_upload_enqueued_desc", enqueued, i18n.Args{"dir": displayDir}), "info")
 			} else if firstErr != nil {
@@ -1272,6 +1498,9 @@ func (m *Module) transferDualPaneSelection(src, dst *sftpDualPaneState, entries 
 			}}, d.DemoTransfers...)
 		}
 		src.Selected = map[string]bool{}
+		m.paneRev(src).Bump()
+		m.transferRev.Bump()
+		uikit.BumpChrome()
 		m.toast(i18n.T("t_sftp_toast_transfer_queued"), i18n.Tf("t_sftp_toast_transfer_count", i18n.Args{"count": len(entries)}), "success")
 		return
 	}
@@ -1325,6 +1554,8 @@ func (m *Module) transferDualPaneSelection(src, dst *sftpDualPaneState, entries 
 			})
 		}()
 		src.Selected = map[string]bool{}
+		m.paneRev(src).Bump()
+		m.transferRev.Bump()
 		return
 	}
 
@@ -1375,6 +1606,9 @@ func (m *Module) transferDualPaneSelection(src, dst *sftpDualPaneState, entries 
 	}
 
 	src.Selected = map[string]bool{}
+	m.paneRev(src).Bump()
+	m.transferRev.Bump()
+	uikit.BumpChrome()
 	if queued > 0 {
 		m.toast(i18n.T("t_sftp_toast_transfer_queued"), i18n.Tf("t_sftp_toast_transfer_count", i18n.Args{"count": queued}), "success")
 	}
@@ -1619,7 +1853,9 @@ func (m *Module) execDeleteDualEntriesAsync(pane *sftpDualPaneState, entries []s
 			}
 		}
 		pane.Entries = kept
+		pane.EntriesRev++
 		pane.Selected = map[string]bool{}
+		m.paneRev(pane).Bump()
 		m.toast(i18n.T("t_sftp_toast_delete_done"), i18n.Tf("t_sftp_toast_transfer_count", i18n.Args{"count": len(entries)}), "info")
 		return
 	}
@@ -1695,6 +1931,7 @@ func (m *Module) openDualModal(pane *sftpDualPaneState, kind string, targets []s
 		Value:       defaultVal,
 		Format:      "tar.gz",
 	}
+	m.modalRev.Bump()
 }
 
 func (m *Module) commitDualModal() {
@@ -1712,34 +1949,41 @@ func (m *Module) commitDualModal() {
 	case "bookmark":
 		m.addDualBookmarkFromPane(pane, val)
 		modal.Open = false
+		m.modalRev.Bump()
 
 	case "chmod":
 		if pane.SourceType != "ssh" {
 			modal.Open = false
+			m.modalRev.Bump()
 			return
 		}
 		mode, err := sftpfs.ParsePOSIXOctalMode(val)
 		if err != nil {
 			modal.ErrMsg = i18n.FormatError(err)
+			m.modalRev.Bump()
 			return
 		}
 		if m.isDemo() {
 			modal.Open = false
+			m.modalRev.Bump()
 			m.toast(i18n.T("t_sftp_toast_chmod_done"), val, "success")
 			return
 		}
 		pool := m.sshPool()
 		if pool == nil || m.sftpMgr == nil {
 			modal.ErrMsg = i18n.T("t_ssh_sftp_err_not_connected")
+			m.modalRev.Bump()
 			return
 		}
 		lease, ok := pool.GetActiveLease(pane.HostID)
 		if !ok {
 			modal.ErrMsg = i18n.T("t_ssh_sftp_err_not_connected")
+			m.modalRev.Bump()
 			return
 		}
 		targets := append([]string(nil), modal.TargetPaths...)
 		modal.Busy = true
+		m.modalRev.Bump()
 		sftpMgr := m.sftpMgr
 		go func() {
 			ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
@@ -1757,9 +2001,11 @@ func (m *Module) commitDualModal() {
 				modal.Busy = false
 				if firstErr != nil {
 					modal.ErrMsg = i18n.FormatError(firstErr)
+					m.modalRev.Bump()
 					return
 				}
 				modal.Open = false
+				m.modalRev.Bump()
 				m.toast(i18n.T("t_sftp_toast_chmod_done"), val, "success")
 				m.loadDualSFTPPaneAsync(pane, pane.Path)
 			})
@@ -1768,10 +2014,12 @@ func (m *Module) commitDualModal() {
 	case "compress":
 		if pane.SourceType != "ssh" {
 			modal.Open = false
+			m.modalRev.Bump()
 			return
 		}
 		if val == "" {
 			modal.ErrMsg = i18n.T("t_sftp_err_name_required")
+			m.modalRev.Bump()
 			return
 		}
 		archivePath := val
@@ -1780,22 +2028,26 @@ func (m *Module) commitDualModal() {
 		}
 		if m.isDemo() {
 			modal.Open = false
+			m.modalRev.Bump()
 			m.toast(i18n.T("t_sftp_toast_compress_done"), path.Base(archivePath), "success")
 			return
 		}
 		pool := m.sshPool()
 		if pool == nil {
 			modal.ErrMsg = i18n.T("t_ssh_sftp_err_not_connected")
+			m.modalRev.Bump()
 			return
 		}
 		lease, ok := pool.GetActiveLease(pane.HostID)
 		if !ok {
 			modal.ErrMsg = i18n.T("t_ssh_sftp_err_not_connected")
+			m.modalRev.Bump()
 			return
 		}
 		targets := append([]string(nil), modal.TargetPaths...)
 		format := modal.Format
 		modal.Busy = true
+		m.modalRev.Bump()
 		go func() {
 			ctx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
 			defer cancel()
@@ -1807,9 +2059,11 @@ func (m *Module) commitDualModal() {
 				modal.Busy = false
 				if err != nil {
 					modal.ErrMsg = i18n.FormatError(err)
+					m.modalRev.Bump()
 					return
 				}
 				modal.Open = false
+				m.modalRev.Bump()
 				m.toast(i18n.T("t_sftp_toast_compress_done"), path.Base(archivePath), "success")
 				m.loadDualSFTPPaneAsync(pane, pane.Path)
 			})
@@ -1818,6 +2072,7 @@ func (m *Module) commitDualModal() {
 	case "mkdir", "newfile":
 		if val == "" || strings.ContainsAny(val, `/\`) {
 			modal.ErrMsg = i18n.T("t_sftp_err_name_required")
+			m.modalRev.Bump()
 			return
 		}
 		if m.isDemo() {
@@ -1832,7 +2087,10 @@ func (m *Module) commitDualModal() {
 				Mode:    0o755,
 				ModTime: time.Now(),
 			})
+			pane.EntriesRev++
 			modal.Open = false
+			m.paneRev(pane).Bump()
+			m.modalRev.Bump()
 			m.toast(i18n.T("t_sftp_toast_created"), val, "success")
 			return
 		}
@@ -1840,6 +2098,7 @@ func (m *Module) commitDualModal() {
 		if pane.SourceType == "local" {
 			target := filepath.Join(pane.Path, val)
 			modal.Busy = true
+			m.modalRev.Bump()
 			go func() {
 				var err error
 				if kind == "mkdir" {
@@ -1858,9 +2117,11 @@ func (m *Module) commitDualModal() {
 					modal.Busy = false
 					if err != nil {
 						modal.ErrMsg = i18n.FormatError(err)
+						m.modalRev.Bump()
 						return
 					}
 					modal.Open = false
+					m.modalRev.Bump()
 					m.toast(i18n.T("t_sftp_toast_created"), val, "success")
 					m.loadDualSFTPPaneAsync(pane, pane.Path)
 				})
@@ -1870,15 +2131,18 @@ func (m *Module) commitDualModal() {
 		pool := m.sshPool()
 		if pool == nil || m.sftpMgr == nil {
 			modal.ErrMsg = i18n.T("t_ssh_sftp_err_not_connected")
+			m.modalRev.Bump()
 			return
 		}
 		lease, ok := pool.GetActiveLease(pane.HostID)
 		if !ok {
 			modal.ErrMsg = i18n.T("t_ssh_sftp_err_not_connected")
+			m.modalRev.Bump()
 			return
 		}
 		target := path.Join(pane.Path, val)
 		modal.Busy = true
+		m.modalRev.Bump()
 		sftpMgr := m.sftpMgr
 		go func() {
 			ctx, cancel := context.WithTimeout(baseCtx, 12*time.Second)
@@ -1896,9 +2160,11 @@ func (m *Module) commitDualModal() {
 				modal.Busy = false
 				if err != nil {
 					modal.ErrMsg = i18n.FormatError(err)
+					m.modalRev.Bump()
 					return
 				}
 				modal.Open = false
+				m.modalRev.Bump()
 				m.toast(i18n.T("t_sftp_toast_created"), val, "success")
 				m.loadDualSFTPPaneAsync(pane, pane.Path)
 			})
@@ -1907,6 +2173,7 @@ func (m *Module) commitDualModal() {
 	case "rename":
 		if val == "" || len(modal.TargetPaths) == 0 || strings.ContainsAny(val, `/\`) {
 			modal.ErrMsg = i18n.T("t_sftp_err_name_required")
+			m.modalRev.Bump()
 			return
 		}
 		oldPath := modal.TargetPaths[0]
@@ -1922,13 +2189,17 @@ func (m *Module) commitDualModal() {
 					break
 				}
 			}
+			pane.EntriesRev++
 			modal.Open = false
+			m.paneRev(pane).Bump()
+			m.modalRev.Bump()
 			m.toast(i18n.T("t_sftp_toast_renamed"), val, "success")
 			return
 		}
 		if pane.SourceType == "local" {
 			newPath := filepath.Join(filepath.Dir(oldPath), val)
 			modal.Busy = true
+			m.modalRev.Bump()
 			go func() {
 				err := os.Rename(oldPath, newPath)
 				if baseCtx.Err() != nil {
@@ -1938,9 +2209,11 @@ func (m *Module) commitDualModal() {
 					modal.Busy = false
 					if err != nil {
 						modal.ErrMsg = i18n.FormatError(err)
+						m.modalRev.Bump()
 						return
 					}
 					modal.Open = false
+					m.modalRev.Bump()
 					m.toast(i18n.T("t_sftp_toast_renamed"), val, "success")
 					m.loadDualSFTPPaneAsync(pane, pane.Path)
 				})
@@ -1950,15 +2223,18 @@ func (m *Module) commitDualModal() {
 		pool := m.sshPool()
 		if pool == nil || m.sftpMgr == nil {
 			modal.ErrMsg = i18n.T("t_ssh_sftp_err_not_connected")
+			m.modalRev.Bump()
 			return
 		}
 		lease, ok := pool.GetActiveLease(pane.HostID)
 		if !ok {
 			modal.ErrMsg = i18n.T("t_ssh_sftp_err_not_connected")
+			m.modalRev.Bump()
 			return
 		}
 		newPath := path.Join(path.Dir(oldPath), val)
 		modal.Busy = true
+		m.modalRev.Bump()
 		sftpMgr := m.sftpMgr
 		go func() {
 			ctx, cancel := context.WithTimeout(baseCtx, 12*time.Second)
@@ -1971,9 +2247,11 @@ func (m *Module) commitDualModal() {
 				modal.Busy = false
 				if err != nil {
 					modal.ErrMsg = i18n.FormatError(err)
+					m.modalRev.Bump()
 					return
 				}
 				modal.Open = false
+				m.modalRev.Bump()
 				m.toast(i18n.T("t_sftp_toast_renamed"), val, "success")
 				m.loadDualSFTPPaneAsync(pane, pane.Path)
 			})
@@ -2012,6 +2290,7 @@ func (m *Module) extractDualRemoteArchiveAsync(pane *sftpDualPaneState, ent sftp
 		}
 		m.updateUI(func() {
 			if err != nil {
+				uikit.MarkScopedUpdate()
 				m.toast(i18n.T("t_sftp_toast_op_failed"), i18n.FormatError(err), "error")
 				return
 			}
@@ -2029,6 +2308,7 @@ func (m *Module) runDualRemoteSearchAsync(pane *sftpDualPaneState) {
 	if q == "" {
 		pane.SearchHits = nil
 		pane.SearchErr = ""
+		m.paneRev(pane).Bump()
 		return
 	}
 	pane.SearchSeq++
@@ -2064,20 +2344,24 @@ func (m *Module) runDualRemoteSearchAsync(pane *sftpDualPaneState) {
 			return hits[i].Line < hits[j].Line
 		})
 		pane.SearchHits = hits
+		m.paneRev(pane).Bump()
 		return
 	}
 
 	pool := m.sshPool()
 	if pool == nil {
 		pane.SearchErr = i18n.T("t_ssh_sftp_err_not_connected")
+		m.paneRev(pane).Bump()
 		return
 	}
 	lease, ok := pool.GetActiveLease(pane.HostID)
 	if !ok {
 		pane.SearchErr = i18n.T("t_ssh_sftp_err_not_connected")
+		m.paneRev(pane).Bump()
 		return
 	}
 	pane.SearchLoading = true
+	m.paneRev(pane).Bump()
 	rootDir := pane.Path
 	byContent := pane.SearchContent
 	baseCtx := m.baseContext()
@@ -2090,14 +2374,17 @@ func (m *Module) runDualRemoteSearchAsync(pane *sftpDualPaneState) {
 		}
 		m.updateUI(func() {
 			if pane.SearchSeq != seq {
+				uikit.MarkScopedUpdate()
 				return
 			}
 			pane.SearchLoading = false
 			if err != nil {
 				pane.SearchErr = i18n.FormatError(err)
+				m.paneRev(pane).Bump()
 				return
 			}
 			pane.SearchHits = hits
+			m.paneRev(pane).Bump()
 		})
 	}()
 }
@@ -2170,6 +2457,7 @@ func (m *Module) mountDualPaneToWorkbench(pane *sftpDualPaneState) {
 				return
 			}
 			m.updateUI(func() {
+				uikit.MarkScopedUpdate()
 				m.toast(i18n.T("t_sftp_toast_op_failed"), i18n.FormatError(err), "error")
 			})
 			return
@@ -2206,6 +2494,7 @@ func (m *Module) OpenRemoteSaveConflictModal(
 		CloseAfter:  closeAfter,
 		OnForceSave: onForceSave,
 	}
+	m.modalRev.Bump()
 }
 
 // --- External editor hot-sync watchers ---
@@ -2228,6 +2517,8 @@ func (m *Module) OpenRemoteFileExternalEditor(hostID, remotePath, editorCmd stri
 			if d.ExtEditSessions[i].HostID == hostID && d.ExtEditSessions[i].RemotePath == remotePath {
 				d.ExtEditSessions[i].SyncCount++
 				d.ExtEditSessions[i].LastSyncAt = now
+				d.ExtEditRev++
+				m.transferRev.Bump()
 				m.toast(i18n.T("t_ssh_extedit_opened_title"), fileName, "success")
 				return
 			}
@@ -2243,6 +2534,8 @@ func (m *Module) OpenRemoteFileExternalEditor(hostID, remotePath, editorCmd stri
 			SyncCount:   1,
 			Active:      true,
 		}}, d.ExtEditSessions...)
+		d.ExtEditRev++
+		m.transferRev.Bump()
 		m.toast(i18n.T("t_ssh_extedit_opened_title"), i18n.Tf("t_ssh_extedit_opened_desc", i18n.Args{"file": fileName}), "success")
 		return
 	}
@@ -2267,7 +2560,9 @@ func (m *Module) OpenRemoteFileExternalEditor(hostID, remotePath, editorCmd stri
 		m.updateUI(func() {
 			if m.dual != nil {
 				m.dual.ExtEditSessions = snap
+				m.dual.ExtEditRev++
 			}
+			m.transferRev.Bump()
 			if err != nil {
 				m.toast(i18n.T("t_ssh_extedit_sync_failed"), path.Base(sess.RemotePath)+" · "+i18n.FormatError(err), "error")
 				return
@@ -2285,11 +2580,14 @@ func (m *Module) OpenRemoteFileExternalEditor(hostID, remotePath, editorCmd stri
 		m.updateUI(func() {
 			if m.dual != nil {
 				m.dual.ExtEditSessions = snap
+				m.dual.ExtEditRev++
 				m.dual.ExtEditConflictModal = extEditConflictModalState{
 					Open:     true,
 					Conflict: conflict,
 				}
 			}
+			m.transferRev.Bump()
+			m.modalRev.Bump()
 		})
 	}
 
@@ -2304,7 +2602,9 @@ func (m *Module) OpenRemoteFileExternalEditor(hostID, remotePath, editorCmd stri
 		m.updateUI(func() {
 			if m.dual != nil {
 				m.dual.ExtEditSessions = snap
+				m.dual.ExtEditRev++
 			}
+			m.transferRev.Bump()
 			if err != nil {
 				m.toast(i18n.T("t_ssh_extedit_open_failed"), i18n.FormatError(err), "error")
 				return
@@ -2333,6 +2633,7 @@ func (m *Module) resolveExtEditConflict(action string) {
 		modal.Open = false
 		modal.Busy = false
 		modal.ErrMsg = ""
+		m.modalRev.Bump()
 		m.stopExtEditSessionAsync(sessID)
 		m.toast(i18n.T("t_ssh_extedit_stopped_title"), fileName, "info")
 
@@ -2340,16 +2641,19 @@ func (m *Module) resolveExtEditConflict(action string) {
 		if m.isDemo() {
 			modal.Open = false
 			modal.ErrMsg = ""
+			m.modalRev.Bump()
 			m.toast(i18n.T("t_ssh_extedit_force_pushed"), fileName, "success")
 			return
 		}
 		if m.extEditMgr == nil || sessID == "" {
 			modal.Open = false
+			m.modalRev.Bump()
 			return
 		}
 		mgr := m.extEditMgr
 		modal.Busy = true
 		modal.ErrMsg = ""
+		m.modalRev.Bump()
 		go func() {
 			ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
 			defer cancel()
@@ -2360,13 +2664,17 @@ func (m *Module) resolveExtEditConflict(action string) {
 			}
 			m.updateUI(func() {
 				d.ExtEditSessions = snap
+				d.ExtEditRev++
 				modal.Busy = false
+				m.transferRev.Bump()
 				if err != nil {
 					modal.ErrMsg = i18n.FormatError(err)
+					m.modalRev.Bump()
 					return
 				}
 				modal.Open = false
 				modal.ErrMsg = ""
+				m.modalRev.Bump()
 				m.toast(i18n.T("t_ssh_extedit_force_pushed"), fileName, "success")
 			})
 		}()
@@ -2375,16 +2683,19 @@ func (m *Module) resolveExtEditConflict(action string) {
 		if m.isDemo() {
 			modal.Open = false
 			modal.ErrMsg = ""
+			m.modalRev.Bump()
 			m.toast(i18n.T("t_ssh_extedit_pulled_remote"), fileName, "info")
 			return
 		}
 		if m.extEditMgr == nil || sessID == "" {
 			modal.Open = false
+			m.modalRev.Bump()
 			return
 		}
 		mgr := m.extEditMgr
 		modal.Busy = true
 		modal.ErrMsg = ""
+		m.modalRev.Bump()
 		go func() {
 			ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
 			defer cancel()
@@ -2395,13 +2706,17 @@ func (m *Module) resolveExtEditConflict(action string) {
 			}
 			m.updateUI(func() {
 				d.ExtEditSessions = snap
+				d.ExtEditRev++
 				modal.Busy = false
+				m.transferRev.Bump()
 				if err != nil {
 					modal.ErrMsg = i18n.FormatError(err)
+					m.modalRev.Bump()
 					return
 				}
 				modal.Open = false
 				modal.ErrMsg = ""
+				m.modalRev.Bump()
 				m.toast(i18n.T("t_ssh_extedit_pulled_remote"), fileName, "success")
 			})
 		}()
@@ -2421,6 +2736,8 @@ func (m *Module) stopExtEditSessionAsync(sessionID string) {
 			}
 		}
 		d.ExtEditSessions = kept
+		d.ExtEditRev++
+		m.transferRev.Bump()
 		return
 	}
 	if m.extEditMgr == nil {
@@ -2437,7 +2754,9 @@ func (m *Module) stopExtEditSessionAsync(sessionID string) {
 		m.updateUI(func() {
 			if m.dual != nil {
 				m.dual.ExtEditSessions = snap
+				m.dual.ExtEditRev++
 			}
+			m.transferRev.Bump()
 			if preserved {
 				m.toast(i18n.T("t_ssh_extedit_stopped_preserved_title"), i18n.Tf("t_ssh_extedit_stopped_preserved_desc", i18n.Args{"path": preservedPath}), "warning")
 			}
@@ -2451,9 +2770,12 @@ func (m *Module) stopAllExternalEdits() {
 	}
 	if m.dual != nil {
 		m.dual.ExtEditSessions = nil
+		m.dual.ExtEditRev++
 		m.dual.ExtEditConflictModal.Open = false
 		m.dual.ExtEditConflictModal.Busy = false
 	}
+	m.transferRev.Bump()
+	m.modalRev.Bump()
 }
 
 // --- Pure utility helpers ---

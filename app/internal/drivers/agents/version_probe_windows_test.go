@@ -16,6 +16,7 @@ import (
 
 // TestRunHiddenCmdInJobKillsGrandchildHoldingPipeWithinTimeout 验证超时能立刻终止整棵子进程树并关闭管道，绝不拖延卡死
 func TestRunHiddenCmdInJobKillsGrandchildHoldingPipeWithinTimeout(t *testing.T) {
+	t.Parallel()
 	// 1. .cmd 包装脚本同步派生休眠 15 秒并继承 stdout 管道的孙进程 powershell.exe（模拟 npm .cmd -> node.exe 卡死）
 	wrapper := filepath.Join(t.TempDir(), "slow_cli.cmd")
 	script := "@echo off\r\npowershell.exe -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 15\"\r\n"
@@ -54,6 +55,7 @@ func TestRunHiddenCmdInJobKillsGrandchildHoldingPipeWithinTimeout(t *testing.T) 
 // 2. 不将全量 nvm/fnm 目录盲目插在用户默认 PATH 最前面
 // 3. 并行执行各 Agent 探测并上报明确状态码（ok/timeout/missing/error）
 func TestBuildWSLVersionBatchScriptUsesExplicitCLIPathAndParallelExecution(t *testing.T) {
+	t.Parallel()
 	env := envscan.Environment{
 		ID:      "wsl:ubuntu:ssx",
 		Kind:    envscan.KindWSL,

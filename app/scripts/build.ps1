@@ -25,14 +25,20 @@ $goVer = (& go version) -join ''
 Write-Host "[agent_deck] 目标: windows/amd64 v$appVersion (MyGo GPU UI + Turso/DuckDB 2.0/Pebble/Zvec)"
 Write-Host "[agent_deck] 工具链: $goVer"
 
-# 0. 确保 app/lib 下原生动态库就绪
-& (Join-Path $PSScriptRoot 'fetch_native_libs.ps1')
+# 0. 确保 app/lib 下正式运行所需原生动态库就绪（跳过仅开发态使用的 DuckDB 共享库，Release 强制静态链接）
+& (Join-Path $PSScriptRoot 'fetch_native_libs.ps1') -SkipDuckDBDev
 & (Join-Path $PSScriptRoot 'build_command_runner.ps1')
 
 $sysoFile = Join-Path $appDir 'rsrc_windows_amd64.syso'
+$prevGoFlags = $env:GOFLAGS
+$prevCgoLdflags = $env:CGO_LDFLAGS
 Push-Location $appDir
 try {
     $env:CGO_ENABLED = '1'
+    $env:GOFLAGS = ''
+    if ($env:CGO_LDFLAGS -and ($env:CGO_LDFLAGS -match 'duckdb_dev')) {
+        $env:CGO_LDFLAGS = ''
+    }
     $env:ZVEC_LIBRARY_PATH = Join-Path $appDir 'lib'
     $testTags = 'purego,sqlite_fts5'
 
@@ -67,15 +73,47 @@ try {
     New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
     $genIconExe = Join-Path $cacheDir 'genicon.exe'
     $genIconSrc = Join-Path $appDir 'cmd\genicon\main.go'
-    $needGenBuild = (-not (Test-Path -LiteralPath $genIconExe)) -or ((Get-Item -LiteralPath $genIconSrc).LastWriteTimeUtc -gt (Get-Item -LiteralPath $genIconExe).LastWriteTimeUtc)
+    $appIconSrc = Join-Path $appDir 'internal\kit\appicon\icon.go'
+    $iconAsset = if ($Debug) { Join-Path $appDir 'assets\icon-dev.png' } else { Join-Path $appDir 'assets\icon.png' }
+
+    $getMtimeTicks = {
+        param([string]$p)
+        if (Test-Path -LiteralPath $p) { return (Get-Item -LiteralPath $p).LastWriteTimeUtc.Ticks }
+        return 0
+    }
+
+    $genIconExeTicks = & $getMtimeTicks $genIconExe
+    $genIconSrcTicks = & $getMtimeTicks $genIconSrc
+    $appIconSrcTicks = & $getMtimeTicks $appIconSrc
+    $iconAssetTicks = & $getMtimeTicks $iconAsset
+
+    $needGenBuild = (-not (Test-Path -LiteralPath $genIconExe)) -or ($genIconSrcTicks -gt $genIconExeTicks) -or ($appIconSrcTicks -gt $genIconExeTicks)
     if ($needGenBuild) {
         & go build -buildvcs=false -o $genIconExe ./cmd/genicon
         if ($LASTEXITCODE -ne 0) { throw "编译 genicon 工具失败" }
+        $genIconExeTicks = & $getMtimeTicks $genIconExe
     }
-    $genArgs = @('-syso', '-syso-only', '-version', $appVersion)
-    if ($Debug) { $genArgs += '-dev-syso' }
-    & $genIconExe @genArgs
-    if ($LASTEXITCODE -ne 0) { throw "生成临时 Windows 资源 .syso 失败" }
+
+    $sysoProfile = if ($Debug) { 'dev' } else { 'release' }
+    $sysoCacheKey = "v=$appVersion|profile=$sysoProfile|icon=$iconAssetTicks|appicon=$appIconSrcTicks|genicon_src=$genIconSrcTicks|genicon_exe=$genIconExeTicks"
+    $cachedSyso = Join-Path $cacheDir "rsrc_windows_amd64_${sysoProfile}.syso"
+    $cachedSysoKeyFile = Join-Path $cacheDir "rsrc_windows_amd64_${sysoProfile}.key"
+    $sysoCacheHit = (Test-Path -LiteralPath $cachedSyso) -and
+        ((Get-Item -LiteralPath $cachedSyso).Length -gt 0) -and
+        (Test-Path -LiteralPath $cachedSysoKeyFile) -and
+        (([System.IO.File]::ReadAllText($cachedSysoKeyFile)).Trim() -eq $sysoCacheKey)
+
+    if ($sysoCacheHit) {
+        Copy-Item -LiteralPath $cachedSyso -Destination $sysoFile -Force
+        Write-Host "      [cache] 复用缓存 Windows 资源 .syso ($sysoProfile v$appVersion)"
+    } else {
+        $genArgs = @('-syso', '-syso-only', '-version', $appVersion)
+        if ($Debug) { $genArgs += '-dev-syso' }
+        & $genIconExe @genArgs
+        if ($LASTEXITCODE -ne 0) { throw "生成临时 Windows 资源 .syso 失败" }
+        Copy-Item -LiteralPath $sysoFile -Destination $cachedSyso -Force
+        [System.IO.File]::WriteAllText($cachedSysoKeyFile, $sysoCacheKey, [Text.UTF8Encoding]::new($false))
+    }
 
     $buildProfile = if ($Debug) { 'debug' } else { 'release' }
     $buildTags = if ($Debug) { 'mygo_nowebview,purego,sqlite_fts5' } else { 'mygo_nowebview,mygo_noinspector,purego,sqlite_fts5' }
@@ -140,12 +178,12 @@ try {
     }
     if ($VerboseLog -and $buildOut) { $buildOut | ForEach-Object { Write-Host $_ } }
 
-    # 校验静态链接纯净度：绝不意外引入 MinGW 外部运行库 DLL
+    # 校验静态链接纯净度：绝不意外引入 MinGW 外部运行库 DLL 或开发态 duckdb.dll
     if (Get-Command objdump -ErrorAction SilentlyContinue) {
         $imports = (& objdump -p $outputExe | Select-String 'DLL Name:') -join "`n"
-        foreach ($forbidden in @('libstdc++', 'libgcc_s', 'libwinpthread')) {
+        foreach ($forbidden in @('libstdc++', 'libgcc_s', 'libwinpthread', 'duckdb.dll')) {
             if ($imports -match [regex]::Escape($forbidden)) {
-                throw "检测到未静态链接的 MinGW 运行库依赖 ($forbidden)，请在无 MinGW 机器发布前修复链接参数"
+                throw "检测到未静态链接的外部运行库依赖 ($forbidden)，请在无 MinGW 机器发布前修复链接参数"
             }
         }
     }
@@ -165,5 +203,7 @@ try {
 } finally {
     # 始终清理构建期临时 .syso，确保 mygo dev 自动使用 mygo.json 与 icon-dev.png 生成 AgentDeck Dev 资源
     Remove-Item -LiteralPath $sysoFile -Force -ErrorAction SilentlyContinue
+    $env:GOFLAGS = $prevGoFlags
+    $env:CGO_LDFLAGS = $prevCgoLdflags
     Pop-Location
 }

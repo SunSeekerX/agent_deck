@@ -32,7 +32,11 @@ func TestFullBootstrapAll23FeaturesDemoRender(t *testing.T) {
 		t.Fatalf("expected >= 20 registered features, got %d", got)
 	}
 
-	tt := ui.NewTester(app.View, 1280, 800)
+	mounted := ui.NewSignal(true)
+	defer mounted.Set(false)
+	tt := ui.NewTester(func() {
+		ui.Show(mounted.Get, app.View)
+	}, 1280, 800)
 
 	// 逐个切换到全部可见模块并完成无头 GPU 渲染帧，验证零 panic
 	for _, f := range app.Features().All() {
@@ -52,12 +56,8 @@ func TestFullBootstrapAll23FeaturesDemoRender(t *testing.T) {
 
 	// 验证英文与阿拉伯语 RTL 热切换
 	app.SetLanguage("en")
-	tt.SetLocale("en")
-	tt.SetDirection(ui.LeftToRight)
 	tt.Frame()
 
 	app.SetLanguage("ar")
-	tt.SetLocale("ar")
-	tt.SetDirection(ui.RightToLeft)
 	tt.Frame()
 }

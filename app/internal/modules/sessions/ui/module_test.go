@@ -25,28 +25,29 @@ import (
 	"agent_deck/internal/kit/uistore"
 	"agent_deck/internal/modules/sessions"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 type stubSessionsHost struct {
 	uiMu         sync.Mutex
 	cfg          appcfg.Config
-	dataDir       string
-	activeMod     host.ModuleID
-	navTarget     host.ModuleID
-	navPayload    any
-	query         string
-	demo          bool
-	dev           bool
-	envs          []envscan.Environment
-	overlays      *host.OverlayStack
-	events        *uistore.EventBus
-	services      *host.ServiceStore
-	saveCoord     *host.SaveCoordinator
-	toasts        []host.ToastSpec
-	confirms      []host.ConfirmSpec
-	copiedTexts   []string
-	termRequests  []host.TerminalLaunchRequest
+	dataDir      string
+	activeMod    host.ModuleID
+	navTarget    host.ModuleID
+	navPayload   any
+	query        string
+	demo         bool
+	dev          bool
+	envs         []envscan.Environment
+	overlays     *host.OverlayStack
+	events       *uistore.EventBus
+	services     *host.ServiceStore
+	saveCoord    *host.SaveCoordinator
+	toasts       []host.ToastSpec
+	confirms     []host.ConfirmSpec
+	copiedTexts  []string
+	termRequests []host.TerminalLaunchRequest
 }
 
 func newStubSessionsHost(demo bool) *stubSessionsHost {
@@ -94,26 +95,26 @@ func (h *stubSessionsHost) UpdateConfig(fn func(*appcfg.Config)) {
 		fn(&h.cfg)
 	}
 }
-func (h *stubSessionsHost) SaveConfigAsync()                {}
-func (h *stubSessionsHost) Layout() appcfg.DataLayout       { return appcfg.DataLayout{Root: h.dataDir} }
-func (h *stubSessionsHost) DataDir() string                 { return h.dataDir }
-func (h *stubSessionsHost) SnapDir() string                 { return "" }
-func (h *stubSessionsHost) ConfigPath() string              { return "" }
-func (h *stubSessionsHost) Hub() *storage.Hub               { return nil }
-func (h *stubSessionsHost) Writable() bool                  { return true }
-func (h *stubSessionsHost) IsDemo() bool                    { return h.demo }
-func (h *stubSessionsHost) IsDev() bool                     { return h.dev }
-func (h *stubSessionsHost) DisableDesktop() bool            { return true }
-func (h *stubSessionsHost) IsRTL() bool                     { return false }
-func (h *stubSessionsHost) IsCJK() bool                     { return false }
-func (h *stubSessionsHost) EffectiveLocale() string         { return "en" }
-func (h *stubSessionsHost) StartedAt() time.Time            { return time.Now() }
-func (h *stubSessionsHost) Query() string                   { return h.query }
-func (h *stubSessionsHost) SetQuery(q string)               { h.query = q }
-func (h *stubSessionsHost) Window() *mygo.Window            { return nil }
-func (h *stubSessionsHost) Overlays() *host.OverlayStack    { return h.overlays }
-func (h *stubSessionsHost) Events() *uistore.EventBus       { return h.events }
-func (h *stubSessionsHost) Services() *host.ServiceStore    { return h.services }
+func (h *stubSessionsHost) SaveConfigAsync()                  {}
+func (h *stubSessionsHost) Layout() appcfg.DataLayout         { return appcfg.DataLayout{Root: h.dataDir} }
+func (h *stubSessionsHost) DataDir() string                   { return h.dataDir }
+func (h *stubSessionsHost) SnapDir() string                   { return "" }
+func (h *stubSessionsHost) ConfigPath() string                { return "" }
+func (h *stubSessionsHost) Hub() *storage.Hub                 { return nil }
+func (h *stubSessionsHost) Writable() bool                    { return true }
+func (h *stubSessionsHost) IsDemo() bool                      { return h.demo }
+func (h *stubSessionsHost) IsDev() bool                       { return h.dev }
+func (h *stubSessionsHost) DisableDesktop() bool              { return true }
+func (h *stubSessionsHost) IsRTL() bool                       { return false }
+func (h *stubSessionsHost) IsCJK() bool                       { return false }
+func (h *stubSessionsHost) EffectiveLocale() string           { return "en" }
+func (h *stubSessionsHost) StartedAt() time.Time              { return time.Now() }
+func (h *stubSessionsHost) Query() string                     { return h.query }
+func (h *stubSessionsHost) SetQuery(q string)                 { h.query = q }
+func (h *stubSessionsHost) Window() *mygo.Window              { return nil }
+func (h *stubSessionsHost) Overlays() *host.OverlayStack      { return h.overlays }
+func (h *stubSessionsHost) Events() *uistore.EventBus         { return h.events }
+func (h *stubSessionsHost) Services() *host.ServiceStore      { return h.services }
 func (h *stubSessionsHost) SaveQueues() *host.SaveCoordinator { return h.saveCoord }
 func (h *stubSessionsHost) Terminal() host.TerminalPort {
 	return host.TerminalPortFunc(func(req host.TerminalLaunchRequest) error {
@@ -121,14 +122,14 @@ func (h *stubSessionsHost) Terminal() host.TerminalPort {
 		return nil
 	})
 }
-func (h *stubSessionsHost) Editor() host.EditorPort                { return nil }
-func (h *stubSessionsHost) CopyToClipboard(text string)            { h.copiedTexts = append(h.copiedTexts, text) }
-func (h *stubSessionsHost) Environments() []envscan.Environment    { return h.envs }
-func (h *stubSessionsHost) RefreshAll()                            {}
-func (h *stubSessionsHost) RecordChange(_ appcfg.ChangeRecord)     {}
-func (h *stubSessionsHost) RefreshChangeLogs()                     {}
-func (h *stubSessionsHost) ShowAndFocus()                          {}
-func (h *stubSessionsHost) RequestQuitForRelaunch()                {}
+func (h *stubSessionsHost) Editor() host.EditorPort             { return nil }
+func (h *stubSessionsHost) CopyToClipboard(text string)         { h.copiedTexts = append(h.copiedTexts, text) }
+func (h *stubSessionsHost) Environments() []envscan.Environment { return h.envs }
+func (h *stubSessionsHost) RefreshAll()                         {}
+func (h *stubSessionsHost) RecordChange(_ appcfg.ChangeRecord)  {}
+func (h *stubSessionsHost) RefreshChangeLogs()                  {}
+func (h *stubSessionsHost) ShowAndFocus()                       {}
+func (h *stubSessionsHost) RequestQuitForRelaunch()             {}
 
 func TestSessionsFeaturePortAndEvents(t *testing.T) {
 	h := newStubSessionsHost(true)
@@ -619,9 +620,9 @@ func TestHeadlessRenderSessionsLightDarkAndStates(t *testing.T) {
 
 	for _, dark := range []bool{false, true} {
 		p := uikit.PaletteFor(dark)
-		tt := ui.NewTester(func(c *ui.Context) {
-			ui.Column(c).Fill().Children(func() {
-				m.Render(c, p)
+		tt := ui.NewTester(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				m.Render(p)
 			})
 		}, 1280, 800)
 		tt.Frame()
@@ -633,9 +634,9 @@ func TestHeadlessRenderSessionsLightDarkAndStates(t *testing.T) {
 	_ = mEmpty.Init(hEmpty)
 	mEmpty.bodyIndexStats = sessions.BodyIndexProgress{Total: 12, Indexed: 4, Pending: 8, Sampled: 1}
 	p := uikit.PaletteFor(false)
-	ttEmpty := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() {
-			mEmpty.Render(c, p)
+	ttEmpty := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			mEmpty.Render(p)
 		})
 	}, 1280, 800)
 	ttEmpty.Frame()
@@ -684,5 +685,65 @@ func TestSessionsUIBoundaryAndNoHardcodedCJK(t *testing.T) {
 			}
 			return true
 		})
+	}
+}
+
+type stubSessionsDispatchPort struct {
+	pasted  []string
+	ran     []string
+	pasteOK bool
+	runOK   bool
+}
+
+func (s *stubSessionsDispatchPort) DispatchTerminalCommandLine(string) error { return nil }
+func (s *stubSessionsDispatchPort) ValidateTerminalCommandLine(string) (string, error) {
+	return "", nil
+}
+func (s *stubSessionsDispatchPort) ToggleQuakeTerminal() {}
+func (s *stubSessionsDispatchPort) PasteIntoActiveTerminal(text string) bool {
+	s.pasted = append(s.pasted, text)
+	return s.pasteOK
+}
+func (s *stubSessionsDispatchPort) RunInNewTerminal(command string) bool {
+	s.ran = append(s.ran, command)
+	return s.runOK
+}
+func (s *stubSessionsDispatchPort) ActiveTerminalCWD() string { return "" }
+
+func TestSessionsMarkdownCodeTerminalActions(t *testing.T) {
+	h := newStubSessionsHost(true)
+	var pasteEvents []string
+	uistore.Subscribe(h.Events(), func(ev host.TerminalPasteRequestEvent) {
+		pasteEvents = append(pasteEvents, ev.Text)
+	})
+
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	defer func() { _ = m.Shutdown(context.Background()) }()
+
+	if opts := m.markdownOptions(uikit.PaletteFor(true)); opts == nil || opts.CodeBlock == nil {
+		t.Fatal("expected markdownOptions with custom CodeBlock renderer")
+	}
+
+	m.pasteMarkdownCodeToTerminal("ls -la\n")
+	if len(pasteEvents) != 1 || pasteEvents[0] != "ls -la" {
+		t.Fatalf("expected fallback paste event 'ls -la', got %#v", pasteEvents)
+	}
+	m.runMarkdownCodeInTerminal("pwd\r\n")
+	if len(h.termRequests) != 1 || h.termRequests[0].Command != "pwd" {
+		t.Fatalf("expected fallback TerminalPort command 'pwd', got %+v", h.termRequests)
+	}
+
+	dp := &stubSessionsDispatchPort{pasteOK: true, runOK: true}
+	host.ProvideService[host.TerminalCommandDispatchPort](h, dp)
+	m.pasteMarkdownCodeToTerminal("git diff\r\n")
+	m.runMarkdownCodeInTerminal("git log -1\n")
+	if len(dp.pasted) != 1 || dp.pasted[0] != "git diff" {
+		t.Fatalf("expected dispatch paste 'git diff', got %#v", dp.pasted)
+	}
+	if len(dp.ran) != 1 || dp.ran[0] != "git log -1" {
+		t.Fatalf("expected dispatch run 'git log -1', got %#v", dp.ran)
 	}
 }

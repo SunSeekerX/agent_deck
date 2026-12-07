@@ -4,6 +4,7 @@ app/agent_deck.exe
 app/ghostty-vt.dll
 app/zvec_c_api.dll
 app/lib/
+app/lib/duckdb_dev/
 app/native_libs/
 app/dist/
 app/rsrc_windows_amd64.syso
@@ -34,6 +35,7 @@ credentials/
 
 # Local dev data, temp & verification artifacts
 dev_data/
+ref/
 .agent_tmp/
 .tmp.*
 *.tmp

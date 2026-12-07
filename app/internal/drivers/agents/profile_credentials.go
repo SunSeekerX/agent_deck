@@ -10,6 +10,32 @@ import (
 	"agent_deck/internal/kit/formats"
 )
 
+func populateConfigProfileFileHashes(p *ConfigProfile) {
+	if p == nil || len(p.Files) == 0 {
+		return
+	}
+	hashes := make(map[string]string, len(p.Files))
+	for _, f := range p.Files {
+		hashes[profileFileStableKey(f)] = ComputeConfigFilesFingerprint([]ConfigProfileFile{f})
+	}
+	p.FileHashes = hashes
+}
+
+func profileMatchesPrecomputedFileHashes(p ConfigProfile, hashes map[string]string) bool {
+	if len(p.Files) == 0 || len(hashes) == 0 {
+		return false
+	}
+	if len(p.FileHashes) > 0 {
+		for k, want := range p.FileHashes {
+			if hashes[k] != want {
+				return false
+			}
+		}
+		return true
+	}
+	return profileMatchesFileHashes(p.Files, hashes)
+}
+
 func profileMatchesFileHashes(files []ConfigProfileFile, hashes map[string]string) bool {
 	if len(files) == 0 || len(hashes) == 0 {
 		return false
@@ -25,13 +51,22 @@ func profileMatchesFileHashes(files []ConfigProfileFile, hashes map[string]strin
 // 只在后台捕获、指纹扫描或切换事务中解析动态凭据；UI 使用无 I/O 的 ProfileTargetFiles。
 func resolvedProfileTargets(agent DiscoveredAgent, saved []ConfigProfileFile) ([]DiscoveredFile, error) {
 	targets := ProfileTargetFiles(agent)
+	add := func(role, rel, path string) {
+		targets = append(targets, DiscoveredFile{Spec: ConfigFileSpec{Role: role, RelPath: rel, Editable: true, ContainsSecrets: true, Format: formats.FormatJSON}, AbsPath: path, Format: formats.FormatJSON})
+	}
+	if agent.Spec.ID == "kiro_cli" {
+		if path := kiroCLIDBPath(agent.Env); path != "" {
+			add("kiro_cli_sqlite", "kiro-cli/data.sqlite3#auth", path)
+		}
+		return targets, nil
+	}
 	if agent.Spec.ID != "kiro" {
 		return targets, nil
 	}
 	var token []byte
 	if saved == nil {
 		var err error
-		token, err = os.ReadFile(agent.Env.JoinHome(".aws", "sso", "cache", "kiro-auth-token.json"))
+		token, err = readCachedFile(agent.Env.JoinHome(".aws", "sso", "cache", "kiro-auth-token.json"))
 		if err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
@@ -42,9 +77,6 @@ func resolvedProfileTargets(agent DiscoveredAgent, saved []ConfigProfileFile) ([
 				break
 			}
 		}
-	}
-	add := func(role, rel, path string) {
-		targets = append(targets, DiscoveredFile{Spec: ConfigFileSpec{Role: role, RelPath: rel, Editable: true, ContainsSecrets: true, Format: formats.FormatJSON}, AbsPath: path, Format: formats.FormatJSON})
 	}
 	if len(token) > 0 {
 		var doc struct {
@@ -76,15 +108,21 @@ func resolvedProfileTargets(agent DiscoveredAgent, saved []ConfigProfileFile) ([
 			}
 		}
 	}
-	if path := kiroCLIDBPath(agent.Env); path != "" {
-		add("kiro_cli_sqlite", "kiro-cli/data.sqlite3#auth", path)
+	// 仅在加载历史旧方案（明确含 kiro_cli_sqlite 槽位）时兼容保留回写目标；Kiro IDE 新方案与 Kiro CLI 解耦
+	for _, f := range saved {
+		if f.Role == "kiro_cli_sqlite" {
+			if path := kiroCLIDBPath(agent.Env); path != "" {
+				add("kiro_cli_sqlite", "kiro-cli/data.sqlite3#auth", path)
+			}
+			break
+		}
 	}
 	return targets, nil
 }
 
 func readProfileTarget(f DiscoveredFile) ([]byte, error) {
 	if f.Spec.Role != "kiro_cli_sqlite" {
-		return os.ReadFile(f.AbsPath)
+		return readCachedFile(f.AbsPath)
 	}
 	if _, err := os.Stat(f.AbsPath); err != nil {
 		return nil, err

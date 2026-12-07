@@ -1,7 +1,6 @@
 package registry
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -24,16 +23,20 @@ import (
 )
 
 var oauthAccountDetectors = map[string]func(envscan.Environment) *OAuthAccount{
-	"claude":         detectClaudeOAuth,
-	"codex":          detectCodexOAuth,
-	"gemini":         detectGeminiOAuth,
-	"kiro":           detectKiroOAuth,
-	"grokbuild":      detectGrokOAuth,
-	"opencode":       detectOpenCodeOAuth,
-	"copilot":        detectCopilotOAuth,
-	"vscode_copilot": detectCopilotOAuth,
-	"cursor":         detectCursorOAuth,
-	"antigravity":    detectAntigravityOAuth,
+	"claude":           detectClaudeOAuth,
+	"codex":            detectCodexOAuth,
+	"codex_desktop":    detectCodexOAuth,
+	"gemini":           detectGeminiOAuth,
+	"kiro":             detectKiroIDEOAuth,
+	"kiro_cli":         detectKiroCLIOAuth,
+	"grokbuild":        detectGrokOAuth,
+	"opencode":         detectOpenCodeOAuth,
+	"opencode_desktop": detectOpenCodeOAuth,
+	"copilot":          detectCopilotOAuth,
+	"vscode_copilot":   detectCopilotOAuth,
+	"cursor":           detectCursorOAuth,
+	"antigravity":      detectAntigravityIDEOAuth,
+	"antigravity_cli":  detectAntigravityCLIOAuth,
 }
 
 // DetectOAuthAccount 读取目标环境中指定 Agent 的本机 OAuth 登录账号元信息（严格只读、绝不输出明文令牌）
@@ -71,14 +74,7 @@ func MaskAccountPrivacy(raw string) string {
 }
 
 func readFileTrimBOM(path string) ([]byte, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, os.ErrNotExist
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}), nil
+	return readCachedFileTrimBOM(path)
 }
 
 func computeFingerprint(parts ...string) string {
@@ -557,10 +553,48 @@ func kiroCLIDBPath(env envscan.Environment) string {
 	return ""
 }
 
-func detectKiroOAuth(env envscan.Environment) *OAuthAccount {
+func detectKiroIDEOAuth(env envscan.Environment) *OAuthAccount {
 	tokenPath := env.JoinHome(".aws", "sso", "cache", "kiro-auth-token.json")
-	cliDB := kiroCLIDBPath(env)
+	raw, err := readFileTrimBOM(tokenPath)
+	if err != nil {
+		return nil
+	}
+	var doc struct {
+		AccessToken  string `json:"accessToken"`
+		RefreshToken string `json:"refreshToken"`
+		ProfileArn   string `json:"profileArn"`
+		ExpiresAt    string `json:"expiresAt"`
+		AuthMethod   string `json:"authMethod"`
+		Provider     string `json:"provider"`
+		Region       string `json:"region"`
+	}
+	if json.Unmarshal(raw, &doc) != nil || (doc.AccessToken == "" && doc.RefreshToken == "") {
+		return nil
+	}
+	return buildKiroOAuthAccount(
+		"kiro",
+		"IDE",
+		tokenPath,
+		strings.TrimSpace(doc.Provider),
+		strings.TrimSpace(doc.AuthMethod),
+		strings.TrimSpace(doc.ProfileArn),
+		strings.TrimSpace(doc.Region),
+		parseFlexibleTime(doc.ExpiresAt),
+		doc.AccessToken,
+		doc.RefreshToken,
+		i18n.T("t_err_oauth_kiro_switch_hint"),
+	)
+}
 
+func detectKiroCLIOAuth(env envscan.Environment) *OAuthAccount {
+	cliDB := kiroCLIDBPath(env)
+	if cliDB == "" {
+		return nil
+	}
+	snap, err := readKiroCLISnapshot(cliDB)
+	if err != nil || len(snap.AuthKV) == 0 {
+		return nil
+	}
 	var (
 		provider     string
 		authMethod   string
@@ -569,81 +603,63 @@ func detectKiroOAuth(env envscan.Environment) *OAuthAccount {
 		expiresAt    time.Time
 		accessToken  string
 		refreshToken string
-		sourcePath   string
-		hasIDE       bool
-		hasCLI       bool
 	)
-
-	if raw, err := readFileTrimBOM(tokenPath); err == nil {
-		var doc struct {
-			AccessToken  string `json:"accessToken"`
-			RefreshToken string `json:"refreshToken"`
-			ProfileArn   string `json:"profileArn"`
-			ExpiresAt    string `json:"expiresAt"`
-			AuthMethod   string `json:"authMethod"`
+	if rawTok := snap.AuthKV["kirocli:social:token"]; rawTok != "" {
+		var st struct {
+			AccessToken  string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+			ExpiresAt    string `json:"expires_at"`
+			ProfileArn   string `json:"profile_arn"`
 			Provider     string `json:"provider"`
+			AuthMethod   string `json:"auth_method"`
+		}
+		if json.Unmarshal([]byte(rawTok), &st) == nil {
+			provider = strings.TrimSpace(st.Provider)
+			authMethod = firstNonEmptyStr(st.AuthMethod, "social")
+			profileArn = strings.TrimSpace(st.ProfileArn)
+			expiresAt = parseFlexibleTime(st.ExpiresAt)
+			accessToken = st.AccessToken
+			refreshToken = st.RefreshToken
+		}
+	} else if rawTok := snap.AuthKV["kirocli:odic:token"]; rawTok != "" {
+		var ot struct {
+			AccessToken  string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+			ExpiresAt    string `json:"expires_at"`
 			Region       string `json:"region"`
 		}
-		if json.Unmarshal(raw, &doc) == nil && (doc.AccessToken != "" || doc.RefreshToken != "") {
-			hasIDE = true
-			sourcePath = tokenPath
-			provider = strings.TrimSpace(doc.Provider)
-			authMethod = strings.TrimSpace(doc.AuthMethod)
-			profileArn = strings.TrimSpace(doc.ProfileArn)
-			region = strings.TrimSpace(doc.Region)
-			expiresAt = parseFlexibleTime(doc.ExpiresAt)
-			accessToken = doc.AccessToken
-			refreshToken = doc.RefreshToken
+		if json.Unmarshal([]byte(rawTok), &ot) == nil {
+			provider = "BuilderId"
+			authMethod = "IdC"
+			region = strings.TrimSpace(ot.Region)
+			expiresAt = parseFlexibleTime(ot.ExpiresAt)
+			accessToken = ot.AccessToken
+			refreshToken = ot.RefreshToken
 		}
 	}
-
-	// 兼容仅登录了 Kiro CLI（kiro-cli/data.sqlite3）的场景
-	if cliDB != "" {
-		if snap, err := readKiroCLISnapshot(cliDB); err == nil && len(snap.AuthKV) > 0 {
-			hasCLI = true
-			if !hasIDE {
-				sourcePath = cliDB
-				if rawTok := snap.AuthKV["kirocli:social:token"]; rawTok != "" {
-					var st struct {
-						AccessToken  string `json:"access_token"`
-						RefreshToken string `json:"refresh_token"`
-						ExpiresAt    string `json:"expires_at"`
-						ProfileArn   string `json:"profile_arn"`
-						Provider     string `json:"provider"`
-						AuthMethod   string `json:"auth_method"`
-					}
-					if json.Unmarshal([]byte(rawTok), &st) == nil {
-						provider = strings.TrimSpace(st.Provider)
-						authMethod = firstNonEmptyStr(st.AuthMethod, "social")
-						profileArn = strings.TrimSpace(st.ProfileArn)
-						expiresAt = parseFlexibleTime(st.ExpiresAt)
-						accessToken = st.AccessToken
-						refreshToken = st.RefreshToken
-					}
-				} else if rawTok := snap.AuthKV["kirocli:odic:token"]; rawTok != "" {
-					var ot struct {
-						AccessToken  string `json:"access_token"`
-						RefreshToken string `json:"refresh_token"`
-						ExpiresAt    string `json:"expires_at"`
-						Region       string `json:"region"`
-					}
-					if json.Unmarshal([]byte(rawTok), &ot) == nil {
-						provider = "BuilderId"
-						authMethod = "IdC"
-						region = strings.TrimSpace(ot.Region)
-						expiresAt = parseFlexibleTime(ot.ExpiresAt)
-						accessToken = ot.AccessToken
-						refreshToken = ot.RefreshToken
-					}
-				}
-			}
-		}
-	}
-
-	if !hasIDE && !hasCLI {
+	if accessToken == "" && refreshToken == "" {
 		return nil
 	}
+	return buildKiroOAuthAccount(
+		"kiro_cli",
+		"CLI",
+		cliDB,
+		provider,
+		authMethod,
+		profileArn,
+		region,
+		expiresAt,
+		accessToken,
+		refreshToken,
+		i18n.T("t_err_oauth_kiro_switch_hint_cli"),
+	)
+}
 
+func buildKiroOAuthAccount(
+	fpPrefix, scopeTag, sourcePath, provider, authMethod, profileArn, region string,
+	expiresAt time.Time,
+	accessToken, refreshToken, switchHint string,
+) *OAuthAccount {
 	email := ""
 	if claims := decodeJWTPayload(accessToken); claims != nil {
 		email = claimString(claims, "email")
@@ -661,14 +677,7 @@ func detectKiroOAuth(env envscan.Environment) *OAuthAccount {
 		}
 	}
 
-	scopeTags := make([]string, 0, 2)
-	if hasIDE {
-		scopeTags = append(scopeTags, "IDE")
-	}
-	if hasCLI {
-		scopeTags = append(scopeTags, "CLI")
-	}
-	plan := strings.Join(scopeTags, " + ")
+	plan := scopeTag
 	if authMethod != "" {
 		if plan != "" {
 			plan = authMethod + " · " + plan
@@ -678,11 +687,6 @@ func detectKiroOAuth(env envscan.Environment) *OAuthAccount {
 	}
 
 	expired := !expiresAt.IsZero() && time.Now().UTC().After(expiresAt)
-	switchHint := i18n.T("t_err_oauth_kiro_switch_hint")
-	if hasCLI {
-		switchHint = i18n.T("t_err_oauth_kiro_switch_hint_cli")
-	}
-
 	return &OAuthAccount{
 		Provider:        "Kiro (" + provLabel + ")",
 		Account:         account,
@@ -693,7 +697,7 @@ func detectKiroOAuth(env envscan.Environment) *OAuthAccount {
 		HasRefreshToken: strings.TrimSpace(refreshToken) != "",
 		Active:          true,
 		SourcePath:      sourcePath,
-		Fingerprint:     computeFingerprint("kiro", provLabel, profileArn, firstNonEmptyStr(refreshToken, accessToken)),
+		Fingerprint:     computeFingerprint(fpPrefix, provLabel, profileArn, firstNonEmptyStr(refreshToken, accessToken)),
 		CanSwitch:       true,
 		SwitchHint:      switchHint,
 	}
@@ -957,7 +961,7 @@ func detectCursorOAuth(env envscan.Environment) *OAuthAccount {
 	}
 }
 
-func detectAntigravityOAuth(env envscan.Environment) *OAuthAccount {
+func detectAntigravityCLIOAuth(env envscan.Environment) *OAuthAccount {
 	// 1. 优先读取官方 Antigravity CLI OAuth 令牌文件（~/.gemini/antigravity-cli/antigravity-oauth-token）
 	for _, tokPath := range []string{
 		env.JoinHome(".gemini", "antigravity-cli", "antigravity-oauth-token"),
@@ -1062,8 +1066,11 @@ func detectAntigravityOAuth(env envscan.Environment) *OAuthAccount {
 			}
 		}
 	}
+	return nil
+}
 
-	// 3. 读取 Antigravity IDE state.vscdb（只读快速查询）
+func detectAntigravityIDEOAuth(env envscan.Environment) *OAuthAccount {
+	// 仅读取 Antigravity IDE state.vscdb（严格与 agy CLI OAuth 令牌分离）
 	dbPath := env.JoinAppData("Antigravity", "User", "globalStorage", "state.vscdb")
 	info, err := os.Stat(dbPath)
 	if err != nil || info.IsDir() {

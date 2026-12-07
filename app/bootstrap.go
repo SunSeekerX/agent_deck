@@ -12,8 +12,10 @@ import (
 	codewsui "agent_deck/internal/modules/code_workspace/ui"
 	costledgerui "agent_deck/internal/modules/cost_ledger/ui"
 	disklensui "agent_deck/internal/modules/disk_lens/ui"
+	drivermgrui "agent_deck/internal/modules/driver_manager/ui"
 	envmgrui "agent_deck/internal/modules/env_manager/ui"
 	gatewayui "agent_deck/internal/modules/gateway/ui"
+	junkcleanerui "agent_deck/internal/modules/junk_cleaner/ui"
 	mcpserverui "agent_deck/internal/modules/mcp_server/ui"
 	mcpsyncui "agent_deck/internal/modules/mcp_sync/ui"
 	networkui "agent_deck/internal/modules/network/ui"
@@ -55,6 +57,8 @@ func defaultFeatures() []host.Feature {
 		wintweakui.New(),
 		disklensui.New(),
 		softwareui.New(),
+		drivermgrui.New(),
+		junkcleanerui.New(),
 		heatmapFeat,
 		settingsFeat,
 

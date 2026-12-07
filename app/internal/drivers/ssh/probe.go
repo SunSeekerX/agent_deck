@@ -49,7 +49,7 @@ func (p *Pool) ResetKnownHost(host string, port int) error {
 func (p *Pool) TestConnection(ctx context.Context, profile HostProfile, checkSFTP bool) ConnectionTestResult {
 	started := time.Now()
 	folders := p.loadFolders()
-	profile = resolveProfileFolders(profile, folders)
+	profile = p.resolveProfileFolders(profile, folders)
 	res := ConnectionTestResult{
 		HostID:   profile.ID,
 		Endpoint: profile.EndpointLabel(),
@@ -74,7 +74,7 @@ func (p *Pool) TestConnection(ctx context.Context, profile HostProfile, checkSFT
 	}
 
 	// 阶段 1：校验并构建认证配置
-	cfg, closers, err := p.buildClientConfig(ctx, profile, addr)
+	cfg, closers, err := p.buildClientConfig(ctx, profile, addr, false, false, "", nil, nil)
 	if err != nil {
 		res.Stage = "auth_config"
 		res.TotalMs = time.Since(started).Milliseconds()
@@ -181,7 +181,7 @@ func (p *Pool) TestConnection(ctx context.Context, profile HostProfile, checkSFT
 		if profile.ID != "" {
 			visited[profile.ID] = true
 		}
-		jumpClient, prevJumps, jumpClosers, derr := p.dialChain(ctx, jumpProfile, visited, folders)
+		jumpClient, prevJumps, jumpClosers, _, derr := p.dialChain(ctx, jumpProfile, visited, folders)
 		if derr != nil {
 			res.Stage = "jump"
 			res.TCPMs = time.Since(tcpStart).Milliseconds()

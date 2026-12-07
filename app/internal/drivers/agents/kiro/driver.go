@@ -2,7 +2,7 @@ package kiro
 
 import "agent_deck/internal/drivers/agents/contract"
 
-// Driver implements the tier-1 capability driver for AWS Kiro IDE and CLI.
+// Driver implements the tier-1 capability driver for AWS Kiro IDE.
 type Driver struct{}
 
 var (
@@ -22,7 +22,7 @@ func init() {
 }
 
 func (*Driver) ID() string          { return "kiro" }
-func (*Driver) DisplayName() string { return "Kiro" }
+func (*Driver) DisplayName() string { return "Kiro IDE" }
 func (*Driver) Tier() int           { return contract.TierCore }
 
 func (*Driver) DefaultOfficialAuthMode() string { return "" }
@@ -39,32 +39,20 @@ func (*Driver) AuthHintKeys() []string {
 }
 
 func (*Driver) ReleaseChannel() contract.ReleaseChannelSpec {
+	ideSource := contract.ReleaseSourceSpec{
+		Kind:        contract.ReleaseProbeJSONField,
+		URL:         "https://prod.download.desktop.kiro.dev/stable/metadata-win32-x64-user-stable.json",
+		JSONField:   "currentRelease",
+		OverrideKey: "kiro_ide",
+		SourceLabel: "Kiro IDE Official",
+		ReleaseURL:  "https://kiro.dev/downloads/",
+	}
 	return contract.ReleaseChannelSpec{
-		DefaultCLIChannel:  "native",
-		UnavailableMessage: "kiro latest version unavailable",
-		DesktopSources: []contract.ReleaseSourceSpec{
-			{
-				Kind:        contract.ReleaseProbeJSONField,
-				URL:         "https://prod.download.desktop.kiro.dev/stable/metadata-win32-x64-user-stable.json",
-				JSONField:   "currentRelease",
-				OverrideKey: "kiro_ide",
-				SourceLabel: "Kiro Official",
-				ReleaseURL:  "https://kiro.dev/downloads/",
-			},
-		},
-		Sources: []contract.ReleaseSourceSpec{
-			{
-				Kind:        contract.ReleaseProbeJSONField,
-				URL:         "https://prod.download.cli.kiro.dev/stable/latest/manifest.json",
-				JSONField:   "version",
-				OverrideKey: "kiro_cli",
-				SourceLabel: "Kiro CLI Official",
-				ReleaseURL:  "https://kiro.dev/downloads/",
-			},
-		},
+		UnavailableMessage: "kiro ide latest version unavailable",
+		DesktopSources:     []contract.ReleaseSourceSpec{ideSource},
+		Sources:            []contract.ReleaseSourceSpec{ideSource},
 		UpdateOptions: []contract.UpdateCommandSpec{
-			{Channel: "native", Label: "Kiro CLI (kiro-cli update)", Command: "kiro-cli update", CLIOnly: true},
-			{Channel: "download", Label: "Kiro Official Download", DownloadURL: "https://kiro.dev/downloads/"},
+			{Channel: "download", Label: "Kiro IDE Official Download", DownloadURL: "https://kiro.dev/downloads/"},
 		},
 	}
 }
@@ -83,7 +71,7 @@ func (*Driver) WireProtocol() contract.WireProtocolDescriptor {
 }
 
 func (*Driver) OAuthCredentialFiles() []string {
-	return []string{".aws/sso/cache/kiro-auth-token.json", "kiro-cli/data.sqlite3"}
+	return []string{".aws/sso/cache/kiro-auth-token.json"}
 }
 
 func (*Driver) OAuthProviderLabel() string { return "AWS Kiro" }

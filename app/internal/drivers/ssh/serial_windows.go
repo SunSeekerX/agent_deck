@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"agent_deck/internal/kit/i18n"
@@ -23,6 +24,8 @@ var (
 	procSetCommState        = kernel32SerialDLL.NewProc("SetCommState")
 	procSetCommTimeouts     = kernel32SerialDLL.NewProc("SetCommTimeouts")
 	procPurgeComm           = kernel32SerialDLL.NewProc("PurgeComm")
+	procSetCommBreak        = kernel32SerialDLL.NewProc("SetCommBreak")
+	procClearCommBreak      = kernel32SerialDLL.NewProc("ClearCommBreak")
 	procGetOverlappedResult = kernel32SerialDLL.NewProc("GetOverlappedResult")
 )
 
@@ -261,6 +264,35 @@ func (s *SerialStream) SetHexView(enabled bool) {
 	if s != nil {
 		s.hexView.Store(enabled)
 	}
+}
+
+// SendBreak 向串口线路发送标准 BREAK 中断脉冲（默认 250ms，范围 50ms..5000ms），常用于路由器/嵌入式 Bootloader 恢复
+func (s *SerialStream) SendBreak(duration time.Duration) error {
+	if s == nil || s.closed.Load() {
+		return io.ErrClosedPipe
+	}
+	if duration <= 0 {
+		duration = 250 * time.Millisecond
+	}
+	if duration < 50*time.Millisecond {
+		duration = 50 * time.Millisecond
+	}
+	if duration > 5*time.Second {
+		duration = 5 * time.Second
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.closed.Load() {
+		return io.ErrClosedPipe
+	}
+	if r, _, err := procSetCommBreak.Call(uintptr(s.handle)); r == 0 {
+		return fmt.Errorf("SetCommBreak: %w", err)
+	}
+	time.Sleep(duration)
+	if r, _, err := procClearCommBreak.Call(uintptr(s.handle)); r == 0 {
+		return fmt.Errorf("ClearCommBreak: %w", err)
+	}
+	return nil
 }
 
 func (s *SerialStream) readLoop() {

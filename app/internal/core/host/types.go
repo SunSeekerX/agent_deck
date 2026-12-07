@@ -36,6 +36,8 @@ const (
 	ModuleWinTweak      ModuleID = "wintweak"
 	ModuleDisk          ModuleID = "disk"
 	ModuleSoftware      ModuleID = "software"
+	ModuleDrivers       ModuleID = "drivers"
+	ModuleCleaner       ModuleID = "cleaner"
 	ModuleHeatmap       ModuleID = "heatmap"
 	ModuleSettings      ModuleID = "settings"
 	ModuleTerminal      ModuleID = "terminal"
@@ -100,6 +102,7 @@ type TerminalLaunchRequest struct {
 	StayInCurrentView bool
 	StrictWorkDir     bool
 	ExactProfile      bool
+	SanitizeEnv       bool
 }
 
 // EditorOpenRequest 描述跨模块请求打开配置或源码文件的参数
@@ -124,6 +127,7 @@ type ConfirmSpec struct {
 	ConfirmLabel string
 	Danger       bool
 	OnConfirm    func()
+	OnCancel     func()
 }
 
 // ToastSpec 描述轻提示通知规格
@@ -162,16 +166,19 @@ type FileLockSpec struct {
 
 // CommandAction 描述模块向全局命令面板暴露的一条可检索快捷指令
 type CommandAction struct {
-	ID         string
-	Category   string
-	Title      string
-	Subtitle   string
-	Badge      string
-	Keywords   string
-	Icon       *ui.SVG
-	AgentBrand string
-	Priority   int
-	Execute    func(c *ui.Context)
+	ID                  string
+	Category            string
+	Title               string
+	Subtitle            string
+	Badge               string
+	Keywords            string
+	LanguageNeutralName string
+	Icon                *ui.SVG
+	AgentBrand          string
+	Priority            int
+	Execute             func()
+	OnPreview           func()
+	OnCancelPreview     func()
 }
 
 // QuitBlocker 描述模块在应用退出前声明的未落盘/未保存阻塞项及恢复回调
@@ -179,9 +186,19 @@ type QuitBlocker struct {
 	ModuleID   ModuleID
 	Reason     string
 	HasUnsaved bool
+	WaitOnly   bool // 执行中的任务必须完成；不可通过重试保存或放弃退出绕过。
 	RetrySave  func() error
 	Discard    func()
 	Export     func() error
+}
+
+func HasWaitOnlyBlocker(blockers []QuitBlocker) bool {
+	for _, blocker := range blockers {
+		if blocker.WaitOnly {
+			return true
+		}
+	}
+	return false
 }
 
 // WorkspaceRoutePayload 描述跨模块导航到代码工作台时的结构化意图（文件跳转、Git 审查/合并、终端聚焦等）。

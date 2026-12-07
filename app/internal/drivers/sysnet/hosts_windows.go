@@ -28,8 +28,10 @@ const (
 )
 
 var (
-	shell32SysNetDLL       = windows.NewLazySystemDLL("shell32.dll")
-	procShellExecuteExWSys = shell32SysNetDLL.NewProc("ShellExecuteExW")
+	shell32SysNetDLL          = windows.NewLazySystemDLL("shell32.dll")
+	procShellExecuteExWSys    = shell32SysNetDLL.NewProc("ShellExecuteExW")
+	dnsapiSysNetDLL           = windows.NewLazySystemDLL("dnsapi.dll")
+	procDnsFlushResolverCache = dnsapiSysNetDLL.NewProc("DnsFlushResolverCache")
 )
 
 type sysNetShellExecuteInfoW struct {
@@ -61,8 +63,16 @@ func IsWindowsAdmin() bool {
 	return windows.GetCurrentProcessToken().IsElevated()
 }
 
-// FlushDNS 执行 Windows DNS 客户端缓存刷新（隐藏窗口、有界超时）
+// FlushDNS 执行 Windows DNS 客户端缓存刷新（优先直调 dnsapi.dll!DnsFlushResolverCache 零子进程，失败时回退 ipconfig /flushdns）
 func FlushDNS(parent context.Context) error {
+	if parent != nil && parent.Err() != nil {
+		return parent.Err()
+	}
+	if err := procDnsFlushResolverCache.Find(); err == nil {
+		if r, _, _ := procDnsFlushResolverCache.Call(); r != 0 {
+			return nil
+		}
+	}
 	if parent == nil {
 		parent = context.Background()
 	}

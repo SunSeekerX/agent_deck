@@ -36,6 +36,7 @@ type QuickstartApplyRequest struct {
 	CodexReasoningEffort string // "" | "low" | "medium" | "high"
 	CodexSandboxMode     string // "" | "workspace-write" | "danger-full-access" | "read-only"
 	CodexApprovalPolicy  string // "" | "on-request" | "untrusted" | "never"
+	CodexWindowsSandbox  string // "" | "unelevated" | "elevated" | "mxc"（Windows 留空且未配置时默认写入 "unelevated"）
 	WireAPI              string // 默认 "responses"
 }
 
@@ -59,6 +60,11 @@ var quickstartDynamicPreviewers = map[string]func(req QuickstartApplyRequest, ad
 		}
 	},
 	"goose": func(req QuickstartApplyRequest, add func(string)) {
+		cfg, sec := resolveGoosePaths(req.Env)
+		add(cfg)
+		add(sec)
+	},
+	"goose_desktop": func(req QuickstartApplyRequest, add func(string)) {
 		cfg, sec := resolveGoosePaths(req.Env)
 		add(cfg)
 		add(sec)
@@ -138,6 +144,9 @@ var coreQuickstartAppliers = map[string]quickstartTargetApplier{
 	},
 	"opencode": func(req QuickstartApplyRequest, snapDir string, maxSnaps int) (QuickstartApplyResult, error) {
 		return applyQuickstartViaVisual("opencode", req, snapDir, maxSnaps)
+	},
+	"opencode_desktop": func(req QuickstartApplyRequest, snapDir string, maxSnaps int) (QuickstartApplyResult, error) {
+		return applyQuickstartViaVisual("opencode_desktop", req, snapDir, maxSnaps)
 	},
 	"universal": applyQuickstartUniversal,
 }
@@ -477,14 +486,21 @@ func applyQuickstartCodex(req QuickstartApplyRequest, snapDir string, maxSnaps i
 	}
 
 	if req.Env.Kind == envscan.KindWindows {
-		// 仅在尚未配置 [windows].sandbox 时设置推荐的 elevated 沙箱
-		hasWinSandbox := false
-		if winTbl := mapField(parsed, "windows"); winTbl != nil && stringField(winTbl, "sandbox") != "" {
-			hasWinSandbox = true
-		}
-		if !hasWinSandbox {
-			if err := patch("windows", "sandbox", "elevated"); err != nil {
+		winSandbox := strings.TrimSpace(req.CodexWindowsSandbox)
+		if winSandbox != "" {
+			if err := patch("windows", "sandbox", winSandbox); err != nil {
 				return res, err
+			}
+		} else {
+			// 仅在尚未配置 [windows].sandbox 时设置默认的 unelevated 沙箱，避免从 ~ 启动时 elevated 递归重写 NTFS ACL 引发卡顿
+			hasWinSandbox := false
+			if winTbl := mapField(parsed, "windows"); winTbl != nil && stringField(winTbl, "sandbox") != "" {
+				hasWinSandbox = true
+			}
+			if !hasWinSandbox {
+				if err := patch("windows", "sandbox", "unelevated"); err != nil {
+					return res, err
+				}
 			}
 		}
 	}
@@ -511,7 +527,7 @@ func applyQuickstartCodex(req QuickstartApplyRequest, snapDir string, maxSnaps i
 		res.RollbackFiles = append(res.RollbackFiles, rb2)
 	}
 
-	if sp, ok := FindSpec("codex"); ok {
+	if sp, ok := FindSpec(res.TargetID); ok {
 		res.ReloadHint = localizedReloadHint(sp)
 	}
 	return res, nil

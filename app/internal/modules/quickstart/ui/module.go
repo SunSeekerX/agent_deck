@@ -26,7 +26,18 @@ type Module struct {
 	host        host.HostContext
 	relayDir    *relaydir.Manager
 	state       quickstartUIState
+	stepRev     uikit.Rev
+	modalRev    uikit.Rev
 	unsubLocale func()
+}
+
+func (m *Module) bumpStep() {
+	m.stepRev.Bump()
+	uikit.BumpChrome()
+}
+
+func (m *Module) bumpModal() {
+	m.modalRev.Bump()
 }
 
 var (
@@ -72,14 +83,16 @@ func (m *Module) Init(h host.HostContext) error {
 			if m.isDemo() {
 				m.RefreshDemoLocalizedData()
 			}
+			m.bumpStep()
+			m.bumpModal()
 		})
 	}
 	return nil
 }
 
 // Render 渲染 5 步新手快速引导主视图。
-func (m *Module) Render(c *ui.Context, p uikit.Palette) {
-	m.renderQuickstartModule(c, p)
+func (m *Module) Render(p uikit.Palette) {
+	m.renderQuickstartModule(p)
 }
 
 // RegisterOverlays 向宿主统一浮层栈注册中转目录同步弹窗与深度链接导入弹窗。
@@ -87,6 +100,22 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 	if stack == nil {
 		return
 	}
+	stack.Register(host.OverlaySpec{
+		ID:    "quickstart-model-picker",
+		Kind:  uistore.OverlayModal,
+		Order: 36,
+		IsOpen: func() bool {
+			return m.state.ModelPicker.Open
+		},
+		OnEscape: func() bool {
+			m.state.ModelPicker.Open = false
+			m.bumpModal()
+			return true
+		},
+		Render: func(p uikit.Palette) {
+			m.renderQuickstartModelPickerModal(p)
+		},
+	})
 	stack.Register(host.OverlaySpec{
 		ID:    "quickstart-sync-modal",
 		Kind:  uistore.OverlayModal,
@@ -99,10 +128,11 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 				return true
 			}
 			m.state.SyncModal.Open = false
+			m.bumpModal()
 			return true
 		},
-		Render: func(c *ui.Context, p uikit.Palette) {
-			m.renderQuickstartSyncModal(c, p)
+		Render: func(p uikit.Palette) {
+			m.renderQuickstartSyncModal(p)
 		},
 	})
 	stack.Register(host.OverlaySpec{
@@ -114,10 +144,11 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		},
 		OnEscape: func() bool {
 			m.state.ImportModal.Open = false
+			m.bumpModal()
 			return true
 		},
-		Render: func(c *ui.Context, p uikit.Palette) {
-			m.renderQuickstartImportModal(c, p)
+		Render: func(p uikit.Palette) {
+			m.renderQuickstartImportModal(p)
 		},
 	})
 }
@@ -141,10 +172,12 @@ func (m *Module) Shutdown(_ context.Context) error {
 	m.state.LineSeq++
 	m.state.FetchSeq++
 	m.state.ProbeSeq++
+	m.state.lookPathProbeSeq++
 	m.state.DoctorBusy = false
 	m.state.LineProbing = false
 	m.state.FetchingModels = false
 	m.state.Probing = false
+	m.state.lookPathProbeInFlight = false
 	if m.unsubLocale != nil {
 		m.unsubLocale()
 		m.unsubLocale = nil
@@ -184,6 +217,8 @@ func (m *Module) OnNavigate(payload any) {
 			m.setQuickstartTarget(target)
 		}
 	}
+	m.bumpStep()
+	m.bumpModal()
 }
 
 // Commands 向全局命令面板贡献快速引导、深度链接导入、中转目录同步与环境体检命令。
@@ -200,11 +235,12 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "quickstart import uri deeplink agentdeck ccswitch api key",
 			Icon:     uikit.IconLink,
 			Priority: 72,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.initQuickstartWorkspace()
 				m.navigateSelf()
 				m.state.ImportModal.Open = true
 				m.state.ImportModal.ErrMsg = ""
+				m.bumpModal()
 			},
 		},
 		{
@@ -216,7 +252,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "quickstart relay directory sync custom provider",
 			Icon:     uikit.IconGlobe,
 			Priority: 68,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.initQuickstartWorkspace()
 				m.navigateSelf()
 				m.state.SyncModal.Open = true
@@ -224,6 +260,7 @@ func (m *Module) Commands() []host.CommandAction {
 				if m.state.SyncModal.FeedURLDraft == "" {
 					m.state.SyncModal.FeedURLDraft = strings.TrimSpace(m.cfg().RelayDir.FeedURL)
 				}
+				m.bumpModal()
 			},
 		},
 		{
@@ -235,11 +272,12 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "quickstart doctor environment preflight powershell path git node",
 			Icon:     uikit.IconShield,
 			Priority: 66,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.initQuickstartWorkspace()
 				m.state.Step = 2
 				m.navigateSelf()
 				m.runQuickstartDoctorAsync(true)
+				m.bumpStep()
 			},
 		},
 	}
@@ -253,7 +291,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "env doctor preflight runtime toolchain",
 			Icon:     uikit.IconEnv,
 			Priority: 60,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				envDoc.OpenAgentDoctor(m.state.TargetID)
 			},
 		})
@@ -341,11 +379,16 @@ func (m *Module) updateUI(fn func()) {
 	if fn == nil {
 		return
 	}
+	wrapped := func() {
+		fn()
+		m.bumpStep()
+		m.bumpModal()
+	}
 	if m.host != nil {
-		m.host.UpdateUI(fn)
+		m.host.UpdateUI(wrapped)
 		return
 	}
-	fn()
+	wrapped()
 }
 
 func (m *Module) toast(title, desc, kind string) {
@@ -397,12 +440,13 @@ func (m *Module) openExternalURL(title, rawURL string) {
 	}
 }
 
-func (m *Module) coreModalWidth(c *ui.Context, cjkW, nonCJKDelta float32) float32 {
+func (m *Module) coreModalWidth(cjkW, nonCJKDelta float32) float32 {
+	c := ui.Current()
 	w := cjkW
 	if !m.isCJK() {
 		w += nonCJKDelta
 	}
-	winW, _ := c.Size()
+	winW := c.Size().Peek().Width
 	if winW > 0 && winW-32 < w {
 		w = max(float32(300), winW-32)
 	}
@@ -446,10 +490,20 @@ func (m *Module) resolveEnvOSFamily(envID, envLabel string) string {
 
 func (m *Module) lookupOrQueueRuntimeRelayIcon(hostName string) (ui.ImageSource, bool) {
 	req := uikit.SiteFaviconRequest{Origin: uikit.FaviconOrigin("https://" + hostName)}
+	if req.Origin == "" {
+		return nil, false
+	}
+	// Fast path: check in-memory favicon cache before touching proxy detection or hashing.
+	if img, ok := uikit.LookupOrQueueSiteFavicon(req, uikit.SiteFaviconLookupOptions{Disabled: true}); ok {
+		return img, true
+	}
+	if m.isDemo() || m.disableDesktop() {
+		return nil, false
+	}
 	proxyCfg := netproxy.DetectProxyConfig()
 	proxyKey := fmt.Sprintf("auto|%x", sha256.Sum256([]byte(proxyCfg.EffectiveProxy)))
 	return uikit.LookupOrQueueSiteFavicon(req, uikit.SiteFaviconLookupOptions{
-		Disabled:      m.isDemo() || m.disableDesktop(),
+		Disabled:      false,
 		DataDir:       m.dataDir(),
 		ProxyCacheKey: proxyKey,
 		BuildClient: func() (*http.Client, error) {
@@ -467,7 +521,7 @@ func (m *Module) lookupOrQueueRuntimeRelayIcon(hostName string) (ui.ImageSource,
 	})
 }
 
-func (m *Module) renderRelayIcon(c *ui.Context, p uikit.Palette, entry relaydir.RelayEntry, boxSize float32) {
+func (m *Module) renderRelayIcon(p uikit.Palette, entry relaydir.RelayEntry, boxSize float32) {
 	endpoints := make([]string, 0, len(entry.Endpoints))
 	for _, ep := range entry.Endpoints {
 		endpoints = append(endpoints, ep)
@@ -479,7 +533,7 @@ func (m *Module) renderRelayIcon(c *ui.Context, p uikit.Palette, entry relaydir.
 		APIKeyURL: entry.APIKeyURL,
 		Endpoints: endpoints,
 	}
-	uikit.RenderRelayIcon(c, p, spec, boxSize, m.lookupOrQueueRuntimeRelayIcon)
+	uikit.RenderRelayIcon(p, spec, boxSize, m.lookupOrQueueRuntimeRelayIcon)
 }
 
 func firstNonEmpty(values ...string) string {

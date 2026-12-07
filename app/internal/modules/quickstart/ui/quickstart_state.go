@@ -47,8 +47,8 @@ var quickstartTargets = []quickstartTargetMeta{
 	{ID: "grokbuild", TitleKey: "t_quickstart_target_grokbuild", DescKey: "t_quickstart_target_grokbuild_desc", Category: "cli", Protocol: appcfg.ProtocolGrokResponses, CLICommand: "grok", Featured: true, Keywords: "xai grok build cli"},
 	{ID: "universal", TitleKey: "t_quickstart_target_universal", DescKey: "t_quickstart_target_universal_desc", Category: "cli", Protocol: appcfg.ProtocolAnthropicMessages, Featured: true, Keywords: "universal all in one claude codex gemini"},
 
-	// 终端 CLI 编程智能体（18 款）
-	{ID: "antigravity", TitleKey: "t_quickstart_target_antigravity", DescKey: "t_quickstart_target_antigravity_desc", Category: "cli", Protocol: appcfg.ProtocolGemini, CLICommand: "agy", Keywords: "google antigravity agy cli ide"},
+	// 终端 CLI 编程智能体（20 款）
+	{ID: "antigravity_cli", TitleKey: "t_quickstart_target_antigravity", DescKey: "t_quickstart_target_antigravity_desc", Category: "cli", Protocol: appcfg.ProtocolGemini, CLICommand: "agy", Keywords: "google antigravity agy cli"},
 	{ID: "droid", TitleKey: "t_quickstart_target_droid", DescKey: "t_quickstart_target_droid_desc", Category: "cli", Protocol: appcfg.ProtocolOpenAIChat, CLICommand: "droid", Keywords: "factory droid cli"},
 	{ID: "pi", TitleKey: "t_quickstart_target_pi", DescKey: "t_quickstart_target_pi_desc", Category: "cli", Protocol: appcfg.ProtocolOpenAIChat, CLICommand: "pi", Keywords: "pi coding agent badlogic"},
 	{ID: "omp", TitleKey: "t_quickstart_target_omp", DescKey: "t_quickstart_target_omp_desc", Category: "cli", Protocol: appcfg.ProtocolOpenAIChat, CLICommand: "omp", Keywords: "oh my pi omp cli"},
@@ -58,6 +58,8 @@ var quickstartTargets = []quickstartTargetMeta{
 	{ID: "codebuddy", TitleKey: "t_quickstart_target_codebuddy", DescKey: "t_quickstart_target_codebuddy_desc", Category: "cli", Protocol: appcfg.ProtocolOpenAIChat, CLICommand: "codebuddy", Keywords: "tencent codebuddy cli"},
 	{ID: "crush", TitleKey: "t_quickstart_target_crush", DescKey: "t_quickstart_target_crush_desc", Category: "cli", Protocol: appcfg.ProtocolOpenAIChat, CLICommand: "crush", Keywords: "charm crush cli"},
 	{ID: "goose", TitleKey: "t_quickstart_target_goose", DescKey: "t_quickstart_target_goose_desc", Category: "cli", Protocol: appcfg.ProtocolOpenAIChat, CLICommand: "goose", Keywords: "block goose cli"},
+	{ID: "openclaw", TitleKey: "t_quickstart_target_openclaw", DescKey: "t_quickstart_target_openclaw_desc", Category: "cli", Protocol: appcfg.ProtocolOpenAIChat, CLICommand: "openclaw", Keywords: "openclaw agent cli"},
+	{ID: "zcode_cli", TitleKey: "t_quickstart_target_zcode_cli", DescKey: "t_quickstart_target_zcode_cli_desc", Category: "cli", Protocol: appcfg.ProtocolOpenAIChat, CLICommand: "zcode", Keywords: "zhipu zcode cli"},
 	{ID: "aider", TitleKey: "t_quickstart_target_aider", DescKey: "t_quickstart_target_aider_desc", Category: "cli", Protocol: appcfg.ProtocolOpenAIChat, CLICommand: "aider", Keywords: "aider git pair programming cli"},
 	{ID: "forge", TitleKey: "t_quickstart_target_forge", DescKey: "t_quickstart_target_forge_desc", Category: "cli", Protocol: appcfg.ProtocolOpenAIChat, CLICommand: "forge", Keywords: "forgecode forge cli"},
 	{ID: "kode", TitleKey: "t_quickstart_target_kode", DescKey: "t_quickstart_target_kode_desc", Category: "cli", Protocol: appcfg.ProtocolOpenAIChat, CLICommand: "kode", Keywords: "shareai kode cli"},
@@ -67,8 +69,10 @@ var quickstartTargets = []quickstartTargetMeta{
 	{ID: "hermes", TitleKey: "t_quickstart_target_hermes", DescKey: "t_quickstart_target_hermes_desc", Category: "cli", Protocol: appcfg.ProtocolOpenAIChat, CLICommand: "hermes", Keywords: "nous hermes agent cli"},
 	{ID: "dsh", TitleKey: "t_quickstart_target_dsh", DescKey: "t_quickstart_target_dsh_desc", Category: "cli", Protocol: appcfg.ProtocolOpenAIChat, CLICommand: "dsh web", Keywords: "deepseek harness dsh web"},
 
-	// 桌面端与多通道智能体（5 款 + 上方 2 款精选 = 7 款）
-	{ID: "openclaw", TitleKey: "t_quickstart_target_openclaw", DescKey: "t_quickstart_target_openclaw_desc", Category: "desktop", BadgeKind: "desktop", Protocol: appcfg.ProtocolOpenAIChat, CLICommand: "openclaw", Keywords: "openclaw agent platform"},
+	// 桌面端与多通道智能体（7 款 + 上方 2 款精选 = 9 款）
+	{ID: "opencode_desktop", TitleKey: "t_quickstart_target_opencode_desktop", DescKey: "t_quickstart_target_opencode_desktop_desc", Category: "desktop", BadgeKind: "desktop", Protocol: appcfg.ProtocolOpenAIChat, IsDesktop: true, Keywords: "opencode desktop app anomaly"},
+	{ID: "goose_desktop", TitleKey: "t_quickstart_target_goose_desktop", DescKey: "t_quickstart_target_goose_desktop_desc", Category: "desktop", BadgeKind: "desktop", Protocol: appcfg.ProtocolOpenAIChat, IsDesktop: true, Keywords: "block goose desktop app"},
+	{ID: "openclaw_desktop", TitleKey: "t_quickstart_target_openclaw_desktop", DescKey: "t_quickstart_target_openclaw_desktop_desc", Category: "desktop", BadgeKind: "desktop", Protocol: appcfg.ProtocolOpenAIChat, IsDesktop: true, Keywords: "openclaw desktop app agent platform"},
 	{ID: "workbuddy", TitleKey: "t_quickstart_target_workbuddy", DescKey: "t_quickstart_target_workbuddy_desc", Category: "desktop", BadgeKind: "desktop", Protocol: appcfg.ProtocolOpenAIChat, IsDesktop: true, Keywords: "tencent workbuddy desktop"},
 	{ID: "zcode", TitleKey: "t_quickstart_target_zcode", DescKey: "t_quickstart_target_zcode_desc", Category: "desktop", BadgeKind: "desktop", Protocol: appcfg.ProtocolOpenAIChat, IsDesktop: true, Keywords: "zhipu zcode desktop"},
 	{ID: "warp", TitleKey: "t_quickstart_target_warp", DescKey: "t_quickstart_target_warp_desc", Category: "desktop", BadgeKind: "manual", Protocol: appcfg.ProtocolOpenAIChat, IsDesktop: true, ManualOnly: true, Keywords: "warp terminal ai"},
@@ -109,6 +113,48 @@ type quickstartImportModalState struct {
 	ErrMsg string
 }
 
+// quickstartModelPickerState 控制第 4 步可搜索模型下拉选择面板状态
+type quickstartModelPickerState struct {
+	Open   bool
+	Field  string // model | fast | codex | gemini
+	Search string
+}
+
+type quickstartLookPathCacheKey struct {
+	targetID  string
+	envID     string
+	cmd       string
+	checkedAt int64
+}
+
+type quickstartRelayFilterCacheKey struct {
+	relayDirPtr *relaydir.Manager
+	relayRev    uint64
+	targetID    string
+	tierFilter  string
+	search      string
+	preferCN    bool
+}
+
+type quickstartModelOptsCacheKey struct {
+	fetchSeq       uint64
+	targetID       string
+	field          string
+	query          string
+	includeNonChat bool
+	proto          appcfg.Protocol
+	resPtr         *modelfetch.FetchResult
+	resLen         int
+	hasLive        bool
+}
+
+// quickstartModelOption 描述模型下拉选择面板中的单条候选项
+type quickstartModelOption struct {
+	ID          string
+	OwnedBy     string
+	Recommended bool
+}
+
 // quickstartUIState 持有 5 步新手快速引导模块的全部可交互与异步状态
 type quickstartUIState struct {
 	Initialized bool
@@ -137,46 +183,64 @@ type quickstartUIState struct {
 	InstallCheckedAt  time.Time
 
 	// Step 4: 中转站目录 + API Key + 实时拉取模型
-	RelaySearch       string
-	RelayTierFilter   string // "" | featured_ecosystem | relay_verified | cn_cloud | official | self_hosted | community
-	SelectedRelayID   string
-	SelectedRelayName string
-	SelectedAdapter   relaydir.AdapterKind
-	SelectedLineURL   string
-	LineProbing       bool
-	LineSeq           uint64
-	LineResults       []relaydir.LineProbeResult
+	Step4SplitRatio            float32
+	Step4SplitTouched          bool
+	Step4CompactRelaysExpanded bool
+	Step4RenderedBodyH         float32
+	Step4RenderedCompact       bool
+	LayoutRootH                float32
+	LayoutHeaderH              float32
+	LayoutDockH                float32
+	RelaySearch                string
+	RelayTierFilter            string // "" | featured_ecosystem | relay_verified | cn_cloud | official | self_hosted | community
+	SelectedRelayID            string
+	SelectedRelayName          string
+	SelectedAdapter            relaydir.AdapterKind
+	SelectedLineURL            string
+	LineProbing                bool
+	LineSeq                    uint64
+	LineResults                []relaydir.LineProbeResult
 
-	BaseURL         string
-	LastBaseURL     string
-	ClaudeBaseURL   string
-	CodexBaseURL    string
-	GeminiBaseURL   string
-	APIKey          string
-	LastAPIKey      string
-	LastModel       string
-	ShowAPIKey      bool
-	Model           string
-	FastModel       string
-	CodexModel      string
-	GeminiModel     string
-	ModelSearch     string
-	ShowAdvanced    bool
-	ClaudeAuthMode  string // auth_token | api_key
-	DisableClaude1M bool
-	CodexReasoning  string // high | medium | low
-	CodexSandbox    string // workspace-write | danger-full-access | read-only
-	CodexApproval   string // on-request | untrusted | never
+	BaseURL             string
+	LastBaseURL         string
+	ClaudeBaseURL       string
+	CodexBaseURL        string
+	GeminiBaseURL       string
+	APIKey              string
+	LastAPIKey          string
+	LastModel           string
+	LastFastModel       string
+	LastCodexModel      string
+	LastGeminiModel     string
+	ModelUserRev        uint64
+	FastModelUserRev    uint64
+	CodexModelUserRev   uint64
+	GeminiModelUserRev  uint64
+	ShowAPIKey          bool
+	Model               string
+	FastModel           string
+	CodexModel          string
+	GeminiModel         string
+	ModelSearch         string
+	ShowAdvanced        bool
+	ClaudeAuthMode      string // auth_token | api_key
+	DisableClaude1M     bool
+	CodexReasoning      string // high | medium | low
+	CodexSandbox        string // workspace-write | danger-full-access | read-only
+	CodexApproval       string // on-request | untrusted | never
+	CodexWindowsSandbox string // ""（保留已有；缺失时默认写入 unelevated）| unelevated | elevated
 
-	FetchingModels bool
-	FetchSeq       uint64
-	FetchResult    *modelfetch.FetchResult
-	FetchErr       string
-	IncludeNonChat bool
-	ModelsExpanded bool
-	InspectResult  *modelfetch.KeyInspectResult
-	SelectedGroup  string // llysc 分组标识（"" 或 "common" 表示统一路由）
-	UseAccRoute    bool   // 是否优先使用中转站返回的国内加速专线地址
+	FetchingModels      bool
+	FetchSeq            uint64
+	FetchResult         *modelfetch.FetchResult
+	FetchErr            string
+	FetchResultsByProto map[appcfg.Protocol]*modelfetch.FetchResult
+	FetchErrByProto     map[appcfg.Protocol]string
+	IncludeNonChat      bool
+	ModelsExpanded      bool
+	InspectResult       *modelfetch.KeyInspectResult
+	SelectedGroup       string // llysc 分组标识（"" 或 "common" 表示统一路由）
+	UseAccRoute         bool   // 是否优先使用中转站返回的国内加速专线地址
 
 	// Step 5: 写前预览 + 原子落盘 + 探活 + 启动
 	Saving        bool
@@ -191,6 +255,24 @@ type quickstartUIState struct {
 	// 弹窗
 	SyncModal   quickstartSyncModalState
 	ImportModal quickstartImportModalState
+	ModelPicker quickstartModelPickerState
+
+	// 渲染热路径缓存（零帧内 exec.LookPath / 零帧内深拷贝排序 / 零帧内全量模型过滤）
+	lookPathCacheValid       bool
+	lookPathCacheKey         quickstartLookPathCacheKey
+	lookPathCacheFound       bool
+	lookPathCachePath        string
+	lookPathProbeSeq         uint64
+	lookPathProbeInFlight    bool
+	lookPathProbeKey         quickstartLookPathCacheKey
+	relayFilterCacheValid    bool
+	relayFilterCacheKey      quickstartRelayFilterCacheKey
+	relayFilterCache         []relaydir.RelayEntry
+	modelOptsCacheValid      bool
+	modelOptsCacheKey        quickstartModelOptsCacheKey
+	modelOptsCache           []quickstartModelOption
+	modelOptsCacheLive       bool
+	modelOptsCacheExactMatch bool
 }
 
 func (m *Module) initQuickstartWorkspace() {
@@ -214,10 +296,12 @@ func (m *Module) initQuickstartWorkspace() {
 	qs.CodexReasoning = "high"
 	qs.CodexSandbox = "workspace-write"
 	qs.CodexApproval = "on-request"
+	qs.CodexWindowsSandbox = ""
 	qs.Model = "claude-sonnet-4-5-20250929"
 	qs.FastModel = "claude-haiku-4-5-20251001"
 	qs.CodexModel = "gpt-5.4"
 	qs.GeminiModel = "gemini-2.5-pro"
+	m.syncQuickstartModelEditTrackers()
 	qs.ProtocolRegDone = relaydir.IsAgentDeckProtocolRegistered()
 	qs.SyncModal.FeedURLDraft = strings.TrimSpace(m.cfg().RelayDir.FeedURL)
 	qs.SyncModal.AddProtocol = "all"
@@ -327,14 +411,25 @@ func (m *Module) setQuickstartEnv(env envscan.Environment) {
 	qs.ReloadPlan = nil
 	qs.SaveErr = ""
 	qs.ProbeResult = nil
+	qs.lookPathCacheValid = false
 	if !m.isDemo() {
-		m.runQuickstartDoctorAsync(false)
+		m.refreshQuickstartLookPathAsync()
+		m.runQuickstartDoctorAsync(qs.Step == 2)
 	}
 }
 
+func normalizeQuickstartUITargetID(id string) string {
+	s := strings.ToLower(strings.TrimSpace(id))
+	if s == "antigravity" {
+		return "antigravity_cli"
+	}
+	return s
+}
+
 func (m *Module) quickstartTargetMetaByID(id string) quickstartTargetMeta {
+	norm := normalizeQuickstartUITargetID(id)
 	for _, t := range quickstartTargets {
-		if strings.EqualFold(t.ID, id) {
+		if strings.EqualFold(t.ID, norm) {
 			return t
 		}
 	}
@@ -342,8 +437,9 @@ func (m *Module) quickstartTargetMetaByID(id string) quickstartTargetMeta {
 }
 
 func (m *Module) hasQuickstartTarget(id string) bool {
+	norm := normalizeQuickstartUITargetID(id)
 	for _, t := range quickstartTargets {
-		if strings.EqualFold(t.ID, id) {
+		if strings.EqualFold(t.ID, norm) {
 			return true
 		}
 	}
@@ -408,6 +504,8 @@ func (m *Module) invalidateQuickstartModelAndInspectState(clearLines bool) {
 	qs.FetchingModels = false
 	qs.FetchResult = nil
 	qs.FetchErr = ""
+	qs.FetchResultsByProto = nil
+	qs.FetchErrByProto = nil
 	qs.ModelsExpanded = false
 	qs.InspectResult = nil
 	qs.SelectedGroup = ""
@@ -446,7 +544,7 @@ func (m *Module) syncQuickstartDerivedBaseURLs(rawURL string) {
 		qs.ClaudeBaseURL = norm
 	case "codex", "codex_desktop":
 		qs.CodexBaseURL = formatBaseURLForQuickstartTarget(qs.TargetID, norm)
-	case "gemini", "antigravity":
+	case "gemini", "antigravity", "antigravity_cli":
 		qs.GeminiBaseURL = norm
 	case "universal":
 		qs.ClaudeBaseURL = norm
@@ -637,7 +735,7 @@ func (m *Module) reconcileQuickstartEndpointEdits() {
 			qs.ClaudeBaseURL = curURL
 		case "codex", "codex_desktop":
 			qs.CodexBaseURL = formatBaseURLForQuickstartTarget(qs.TargetID, curURL)
-		case "gemini", "antigravity":
+		case "gemini", "antigravity", "antigravity_cli":
 			qs.GeminiBaseURL = curURL
 		case "universal":
 			qs.ClaudeBaseURL = curURL
@@ -674,14 +772,56 @@ func (m *Module) reconcileQuickstartEndpointEdits() {
 		qs.LastAPIKey = curKey
 		m.invalidateQuickstartModelAndInspectState(false)
 	}
+	m.reconcileQuickstartModelEdits(true)
+}
+
+func (m *Module) reconcileQuickstartModelEdits(userEdit bool) {
+	qs := &m.state
+	changed := false
 	if curModel := strings.TrimSpace(qs.Model); curModel != qs.LastModel {
 		qs.LastModel = curModel
+		if userEdit {
+			qs.ModelUserRev++
+		}
+		changed = true
 		qs.ProbeSeq++
 		qs.Probing = false
 		qs.ProbeResult = nil
+	}
+	if curFast := strings.TrimSpace(qs.FastModel); curFast != qs.LastFastModel {
+		qs.LastFastModel = curFast
+		if userEdit {
+			qs.FastModelUserRev++
+		}
+		changed = true
+	}
+	if curCodex := strings.TrimSpace(qs.CodexModel); curCodex != qs.LastCodexModel {
+		qs.LastCodexModel = curCodex
+		if userEdit {
+			qs.CodexModelUserRev++
+		}
+		changed = true
+	}
+	if curGemini := strings.TrimSpace(qs.GeminiModel); curGemini != qs.LastGeminiModel {
+		qs.LastGeminiModel = curGemini
+		if userEdit {
+			qs.GeminiModelUserRev++
+		}
+		changed = true
+	}
+	if changed {
 		qs.SaveResult = nil
+		qs.ReloadPlan = nil
 		qs.SaveErr = ""
 	}
+}
+
+func (m *Module) syncQuickstartModelEditTrackers() {
+	qs := &m.state
+	qs.LastModel = strings.TrimSpace(qs.Model)
+	qs.LastFastModel = strings.TrimSpace(qs.FastModel)
+	qs.LastCodexModel = strings.TrimSpace(qs.CodexModel)
+	qs.LastGeminiModel = strings.TrimSpace(qs.GeminiModel)
 }
 
 func (m *Module) setQuickstartTarget(targetID string) {
@@ -700,7 +840,7 @@ func (m *Module) setQuickstartTarget(targetID string) {
 		if lowModel == "" || strings.HasPrefix(lowModel, "claude-") || strings.HasPrefix(lowModel, "gemini-") || strings.HasPrefix(lowModel, "grok-") {
 			qs.Model = "gpt-5.4"
 		}
-	case "gemini", "antigravity":
+	case "gemini", "antigravity", "antigravity_cli":
 		if lowModel == "" || !strings.Contains(lowModel, "gemini") {
 			qs.Model = "gemini-2.5-pro"
 		}
@@ -730,7 +870,10 @@ func (m *Module) setQuickstartTarget(targetID string) {
 			m.applyRelayURLsForTarget(entry)
 		}
 	}
+	m.syncQuickstartModelEditTrackers()
+	qs.lookPathCacheValid = false
 	if !m.isDemo() {
+		m.refreshQuickstartLookPathAsync()
 		m.runQuickstartDoctorAsync(false)
 	}
 }
@@ -780,6 +923,15 @@ func (m *Module) selectQuickstartRelay(entry relaydir.RelayEntry) {
 	} else if strings.EqualFold(entry.ClaudeAPIKeyField, "ANTHROPIC_AUTH_TOKEN") {
 		qs.ClaudeAuthMode = "auth_token"
 	}
+	if qs.TargetID == "universal" {
+		if cm := strings.TrimSpace(entry.DefaultModels[appcfg.ProtocolOpenAIResponses]); cm != "" {
+			qs.CodexModel = cm
+		}
+		if gm := strings.TrimSpace(entry.DefaultModels[appcfg.ProtocolGemini]); gm != "" {
+			qs.GeminiModel = gm
+		}
+	}
+	m.syncQuickstartModelEditTrackers()
 }
 
 func (m *Module) applyRelayURLsForTarget(entry relaydir.RelayEntry) {
@@ -807,7 +959,7 @@ func (m *Module) applyRelayURLsForTarget(entry relaydir.RelayEntry) {
 		qs.BaseURL = qs.ClaudeBaseURL
 	case "codex", "codex_desktop":
 		qs.BaseURL = qs.CodexBaseURL
-	case "gemini", "antigravity":
+	case "gemini", "antigravity", "antigravity_cli":
 		qs.BaseURL = qs.GeminiBaseURL
 	case "grokbuild":
 		qs.BaseURL = pick(appcfg.ProtocolGrokResponses, appcfg.ProtocolOpenAIResponses, appcfg.ProtocolOpenAIChat)
@@ -826,13 +978,26 @@ func (m *Module) quickstartFilteredRelays() []relaydir.RelayEntry {
 	if m.relayDir == nil {
 		return nil
 	}
+	preferCN := i18n.PreferChineseRegion(m.effectiveLocale())
+	key := quickstartRelayFilterCacheKey{
+		relayDirPtr: m.relayDir,
+		relayRev:    m.relayDir.Revision(),
+		targetID:    m.state.TargetID,
+		tierFilter:  m.state.RelayTierFilter,
+		search:      m.state.RelaySearch,
+		preferCN:    preferCN,
+	}
+	if m.state.relayFilterCacheValid && m.state.relayFilterCacheKey == key {
+		return m.state.relayFilterCache
+	}
+
 	var proto appcfg.Protocol
 	switch m.state.TargetID {
 	case "claude", "claude_desktop", "vscode_claude":
 		proto = appcfg.ProtocolAnthropicMessages
 	case "codex", "codex_desktop":
 		proto = appcfg.ProtocolOpenAIResponses
-	case "gemini", "antigravity":
+	case "gemini", "antigravity", "antigravity_cli":
 		proto = appcfg.ProtocolGemini
 	case "grokbuild":
 		proto = appcfg.ProtocolGrokResponses
@@ -851,19 +1016,23 @@ func (m *Module) quickstartFilteredRelays() []relaydir.RelayEntry {
 		Tier:         tier,
 		Protocol:     proto,
 		Query:        m.state.RelaySearch,
-		PreferCN:     i18n.PreferChineseRegion(m.effectiveLocale()),
+		PreferCN:     preferCN,
 		TemplatesTop: onlyTemplates,
 	})
-	if !onlyTemplates {
-		return list
-	}
-	var filtered []relaydir.RelayEntry
-	for _, e := range list {
-		if e.IsTemplate {
-			filtered = append(filtered, e)
+	result := list
+	if onlyTemplates {
+		var filtered []relaydir.RelayEntry
+		for _, e := range list {
+			if e.IsTemplate {
+				filtered = append(filtered, e)
+			}
 		}
+		result = filtered
 	}
-	return filtered
+	m.state.relayFilterCacheValid = true
+	m.state.relayFilterCacheKey = key
+	m.state.relayFilterCache = result
+	return result
 }
 
 func (m *Module) runQuickstartDoctorAsync(probeNetwork bool) {
@@ -896,6 +1065,7 @@ func (m *Module) runQuickstartDoctorAsync(probeNetwork bool) {
 			m.state.DoctorBusy = false
 			m.state.DoctorScanned = true
 			m.state.InstallCheckedAt = time.Now()
+			m.refreshQuickstartLookPathAsync()
 			if probeNetwork && !m.state.MirrorTouched {
 				m.state.PreferChinaMirror = dr.RecommendChinaMirror
 			}
@@ -1335,6 +1505,15 @@ func (m *Module) runQuickstartTerminalCommandWithEnv(title, cmd string, extraEnv
 	}
 }
 
+func findQuickstartAgent(agents []registry.DiscoveredAgent, envID, agentID string) (registry.DiscoveredAgent, bool) {
+	for _, ag := range agents {
+		if ag.Env.ID == envID && strings.EqualFold(ag.Spec.ID, agentID) {
+			return ag, true
+		}
+	}
+	return registry.DiscoveredAgent{}, false
+}
+
 func (m *Module) quickstartTargetInstallStatus() (installed bool, version, location string) {
 	qs := &m.state
 	env := m.quickstartActiveEnv()
@@ -1342,8 +1521,6 @@ func (m *Module) quickstartTargetInstallStatus() (installed bool, version, locat
 
 	lookupID := target
 	switch target {
-	case "codex_desktop":
-		lookupID = "codex"
 	case "vscode_claude":
 		lookupID = "claude"
 	}
@@ -1374,29 +1551,27 @@ func (m *Module) quickstartTargetInstallStatus() (installed bool, version, locat
 				return len(found) == 3, strings.Join(found, " / "), ""
 			}
 		}
-		for _, ag := range agents {
-			if ag.Env.ID == env.ID && strings.EqualFold(ag.Spec.ID, lookupID) {
-				if isDedicatedDesktop {
-					if ag.HasDesktopApp {
-						ver := ag.AppVersion
-						if ver == "" {
-							if vi, exists := versions[ag.Key]; exists {
-								ver = vi.InstalledVersion
-							}
+		if ag, found := findQuickstartAgent(agents, env.ID, lookupID); found {
+			if isDedicatedDesktop {
+				if ag.HasDesktopApp {
+					ver := ag.AppVersion
+					if ver == "" {
+						if vi, exists := versions[ag.Key]; exists {
+							ver = vi.InstalledVersion
 						}
-						return true, ver, ag.AppExePath
 					}
-				} else if ag.HasCLI || ag.HasDesktopApp || ag.Installed {
-					installed = true
-					location = ag.CLIPath
-					if location == "" {
-						location = ag.AppExePath
-					}
-					if vi, exists := versions[ag.Key]; exists && vi.InstalledVersion != "" {
-						version = vi.InstalledVersion
-					} else if ag.AppVersion != "" {
-						version = ag.AppVersion
-					}
+					return true, ver, ag.AppExePath
+				}
+			} else if ag.HasCLI || ag.HasDesktopApp || ag.Installed {
+				installed = true
+				location = ag.CLIPath
+				if location == "" {
+					location = ag.AppExePath
+				}
+				if vi, exists := versions[ag.Key]; exists && vi.InstalledVersion != "" {
+					version = vi.InstalledVersion
+				} else if ag.AppVersion != "" {
+					version = ag.AppVersion
 				}
 			}
 		}
@@ -1409,12 +1584,89 @@ func (m *Module) quickstartTargetInstallStatus() (installed bool, version, locat
 	if !installed && env.Kind != envscan.KindWSL {
 		meta := m.quickstartTargetMetaByID(target)
 		if cmdName := strings.Fields(meta.CLICommand); len(cmdName) > 0 {
-			if p, err := exec.LookPath(cmdName[0]); err == nil && strings.TrimSpace(p) != "" {
-				return true, "", p
+			key := quickstartLookPathCacheKey{
+				targetID:  target,
+				envID:     env.ID,
+				cmd:       cmdName[0],
+				checkedAt: qs.InstallCheckedAt.UnixNano(),
+			}
+			if qs.lookPathCacheValid && qs.lookPathCacheKey == key {
+				if qs.lookPathCacheFound && qs.lookPathCachePath != "" {
+					return true, "", qs.lookPathCachePath
+				}
+				return false, "", ""
+			}
+			if !m.isDemo() && (!qs.lookPathProbeInFlight || qs.lookPathProbeKey != key) {
+				m.probeQuickstartLookPathAsync(key)
 			}
 		}
 	}
 	return installed, version, location
+}
+
+func (m *Module) recheckQuickstartInstallAsync() {
+	m.state.InstallCheckedAt = time.Now()
+	m.state.lookPathCacheValid = false
+	m.refreshQuickstartLookPathAsync()
+	m.runQuickstartDoctorAsync(false)
+	if agentPort, ok := m.agentRuntime(); ok {
+		agentPort.RefreshAgents()
+	} else if m.host != nil {
+		m.host.RefreshAll()
+	}
+}
+
+func (m *Module) refreshQuickstartLookPathAsync() {
+	if m.isDemo() {
+		return
+	}
+	qs := &m.state
+	env := m.quickstartActiveEnv()
+	target := qs.TargetID
+	if target == "codex_desktop" || target == "claude_desktop" || env.Kind == envscan.KindWSL {
+		return
+	}
+	meta := m.quickstartTargetMetaByID(target)
+	cmdName := strings.Fields(meta.CLICommand)
+	if len(cmdName) == 0 {
+		return
+	}
+	key := quickstartLookPathCacheKey{
+		targetID:  target,
+		envID:     env.ID,
+		cmd:       cmdName[0],
+		checkedAt: qs.InstallCheckedAt.UnixNano(),
+	}
+	if qs.lookPathCacheValid && qs.lookPathCacheKey == key {
+		return
+	}
+	if qs.lookPathProbeInFlight && qs.lookPathProbeKey == key {
+		return
+	}
+	m.probeQuickstartLookPathAsync(key)
+}
+
+func (m *Module) probeQuickstartLookPathAsync(key quickstartLookPathCacheKey) {
+	qs := &m.state
+	qs.lookPathProbeSeq++
+	seq := qs.lookPathProbeSeq
+	qs.lookPathProbeInFlight = true
+	qs.lookPathProbeKey = key
+	go func() {
+		p, err := exec.LookPath(key.cmd)
+		found := err == nil && strings.TrimSpace(p) != ""
+		resolved := strings.TrimSpace(p)
+		m.updateUI(func() {
+			if m.state.lookPathProbeSeq != seq {
+				return
+			}
+			m.state.lookPathProbeInFlight = false
+			m.state.lookPathCacheValid = true
+			m.state.lookPathCacheKey = key
+			m.state.lookPathCacheFound = found
+			m.state.lookPathCachePath = resolved
+		})
+	}()
 }
 
 func quickstartTargetProtocol(targetID string) appcfg.Protocol {
@@ -1423,7 +1675,7 @@ func quickstartTargetProtocol(targetID string) appcfg.Protocol {
 		return appcfg.ProtocolAnthropicMessages
 	case "codex", "codex_desktop":
 		return appcfg.ProtocolOpenAIResponses
-	case "gemini", "antigravity":
+	case "gemini", "antigravity", "antigravity_cli":
 		return appcfg.ProtocolGemini
 	case "grokbuild":
 		return appcfg.ProtocolGrokResponses
@@ -1536,6 +1788,26 @@ func (m *Module) probeQuickstartRelayLinesAsync() {
 	}()
 }
 
+type quickstartProtoFetchTarget struct {
+	Proto   appcfg.Protocol
+	BaseURL string
+}
+
+func (m *Module) quickstartFetchTargets(baseURL string) []quickstartProtoFetchTarget {
+	qs := &m.state
+	req := m.buildQuickstartApplyRequest()
+	if qs.TargetID == "universal" {
+		return []quickstartProtoFetchTarget{
+			{Proto: appcfg.ProtocolAnthropicMessages, BaseURL: firstNonEmpty(req.ClaudeBaseURL, baseURL)},
+			{Proto: appcfg.ProtocolOpenAIResponses, BaseURL: firstNonEmpty(req.CodexBaseURL, formatBaseURLForQuickstartTarget("codex", baseURL))},
+			{Proto: appcfg.ProtocolGemini, BaseURL: firstNonEmpty(req.GeminiBaseURL, baseURL)},
+		}
+	}
+	return []quickstartProtoFetchTarget{
+		{Proto: registry.QuickstartProtocol(req), BaseURL: baseURL},
+	}
+}
+
 func (m *Module) fetchQuickstartModelsAndInspectAsync() {
 	m.reconcileQuickstartEndpointEdits()
 	baseURL := strings.TrimSpace(m.state.BaseURL)
@@ -1549,7 +1821,8 @@ func (m *Module) fetchQuickstartModelsAndInspectAsync() {
 		return
 	}
 
-	proto := registry.QuickstartProtocol(m.buildQuickstartApplyRequest())
+	targets := m.quickstartFetchTargets(baseURL)
+	mainProto := targets[0].Proto
 	// 始终基于当前 BaseURL 核对适配器归属，杜绝把自定义站点 Key 发往旧站点固定余额接口
 	adapter := relaydir.AdapterGeneric
 	if m.relayDir != nil {
@@ -1560,11 +1833,42 @@ func (m *Module) fetchQuickstartModelsAndInspectAsync() {
 
 	if m.isDemo() {
 		m.state.FetchErr = ""
-		m.state.FetchResult = &modelfetch.FetchResult{
+		m.state.FetchErrByProto = map[appcfg.Protocol]string{}
+		if m.state.TargetID == "universal" {
+			claudeRes := &modelfetch.FetchResult{
+				Models:         []modelfetch.ModelInfo{{ID: "claude-opus-4-6", OwnedBy: "anthropic"}, {ID: "claude-sonnet-4-5-20250929", OwnedBy: "anthropic"}, {ID: "claude-haiku-4-5-20251001", OwnedBy: "anthropic"}},
+				LatencyMs:      136,
+				UsedURL:        targets[0].BaseURL,
+				ProtocolScoped: true,
+			}
+			codexRes := &modelfetch.FetchResult{
+				Models:         []modelfetch.ModelInfo{{ID: "gpt-5.4", OwnedBy: "openai"}, {ID: "gpt-5.3-codex", OwnedBy: "openai"}, {ID: "gpt-5.1-codex-mini", OwnedBy: "openai"}},
+				LatencyMs:      142,
+				UsedURL:        targets[1].BaseURL,
+				ProtocolScoped: true,
+			}
+			geminiRes := &modelfetch.FetchResult{
+				Models:         []modelfetch.ModelInfo{{ID: "gemini-2.5-pro", OwnedBy: "google"}, {ID: "gemini-2.5-flash", OwnedBy: "google"}},
+				LatencyMs:      148,
+				UsedURL:        targets[2].BaseURL,
+				ProtocolScoped: true,
+			}
+			m.state.FetchResultsByProto = map[appcfg.Protocol]*modelfetch.FetchResult{
+				appcfg.ProtocolAnthropicMessages: claudeRes,
+				appcfg.ProtocolOpenAIResponses:   codexRes,
+				appcfg.ProtocolGemini:            geminiRes,
+			}
+			m.state.FetchResult = claudeRes
+			m.toast(i18n.T("t_quickstart_models_fetched_title"), i18n.Tf("t_quickstart_models_fetched_desc", i18n.Args{"count": 8}), "success")
+			return
+		}
+		demoRes := &modelfetch.FetchResult{
 			Models:    []modelfetch.ModelInfo{{ID: "claude-opus-4-6"}, {ID: "claude-sonnet-4-5-20250929"}, {ID: "claude-haiku-4-5-20251001"}, {ID: "gpt-5.4"}, {ID: "gemini-2.5-pro"}},
 			LatencyMs: 142,
 			UsedURL:   baseURL,
 		}
+		m.state.FetchResult = demoRes
+		m.state.FetchResultsByProto = map[appcfg.Protocol]*modelfetch.FetchResult{mainProto: demoRes}
 		m.toast(i18n.T("t_quickstart_models_fetched_title"), i18n.Tf("t_quickstart_models_fetched_desc", i18n.Args{"count": 5}), "success")
 		return
 	}
@@ -1573,28 +1877,47 @@ func (m *Module) fetchQuickstartModelsAndInspectAsync() {
 	seq := m.state.FetchSeq
 	targetID := m.state.TargetID
 	includeNonChat := m.state.IncludeNonChat
+	// 记录刷新发起时刻的各模型修订号与快照，避免迟到回调覆盖用户在刷新期间主动确认或编辑的模型
+	snapModelRev := m.state.ModelUserRev
+	snapFastRev := m.state.FastModelUserRev
+	snapCodexRev := m.state.CodexModelUserRev
+	snapGeminiRev := m.state.GeminiModelUserRev
+	snapModel := strings.TrimSpace(m.state.Model)
+	snapFast := strings.TrimSpace(m.state.FastModel)
+	snapCodex := strings.TrimSpace(m.state.CodexModel)
+	snapGemini := strings.TrimSpace(m.state.GeminiModel)
+
 	m.state.FetchingModels = true
 	m.state.FetchErr = ""
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		type protoOutcome struct {
+			proto appcfg.Protocol
+			res   modelfetch.FetchResult
+			err   error
+		}
+		outcomes := make([]protoOutcome, len(targets))
 		var (
-			wg       sync.WaitGroup
-			fetchRes modelfetch.FetchResult
-			fetchErr error
-			inspect  modelfetch.KeyInspectResult
+			wg      sync.WaitGroup
+			inspect modelfetch.KeyInspectResult
 		)
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			fetchRes, fetchErr = modelfetch.FetchModels(ctx, modelfetch.FetchRequest{
-				Protocol:       proto,
-				BaseURL:        baseURL,
-				APIKey:         apiKey,
-				IncludeNonChat: includeNonChat,
-				Timeout:        12 * time.Second,
-			})
-		}()
+		for idx, tgt := range targets {
+			iCopy, tCopy := idx, tgt
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				res, err := modelfetch.FetchModels(ctx, modelfetch.FetchRequest{
+					Protocol:       tCopy.Proto,
+					BaseURL:        tCopy.BaseURL,
+					APIKey:         apiKey,
+					IncludeNonChat: includeNonChat,
+					Timeout:        12 * time.Second,
+				})
+				outcomes[iCopy] = protoOutcome{proto: tCopy.Proto, res: res, err: err}
+			}()
+		}
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			inspect = modelfetch.InspectKey(ctx, baseURL, apiKey, adapter, nil)
@@ -1609,33 +1932,95 @@ func (m *Module) fetchQuickstartModelsAndInspectAsync() {
 				return
 			}
 			m.state.FetchingModels = false
-			fr := fetchRes
-			m.state.FetchResult = &fr
 			m.state.ModelsExpanded = false
-			if fetchErr != nil {
-				m.state.FetchErr = fetchErr.Error()
+
+			byProto := make(map[appcfg.Protocol]*modelfetch.FetchResult, len(outcomes))
+			errByProto := make(map[appcfg.Protocol]string, len(outcomes))
+			uniqueModels := make(map[string]struct{})
+			anySuccess := false
+			var firstErr string
+			for _, oc := range outcomes {
+				frCopy := oc.res
+				if oc.err != nil {
+					errStr := oc.err.Error()
+					errByProto[oc.proto] = errStr
+					if firstErr == "" {
+						firstErr = errStr
+					}
+					// 拉取失败且无任何模型时，不写入空目录结果以免误判为成功的空目录
+					if len(frCopy.Models) > 0 {
+						byProto[oc.proto] = &frCopy
+						anySuccess = true
+					}
+				} else {
+					byProto[oc.proto] = &frCopy
+					anySuccess = true
+				}
+				for _, modInfo := range frCopy.Models {
+					uniqueModels[modInfo.ID] = struct{}{}
+				}
 			}
+			m.state.FetchResultsByProto = byProto
+			m.state.FetchErrByProto = errByProto
+			m.state.FetchResult = byProto[mainProto]
+			if mainErr := errByProto[mainProto]; mainErr != "" {
+				m.state.FetchErr = mainErr
+			} else if !anySuccess {
+				m.state.FetchErr = firstErr
+			} else {
+				m.state.FetchErr = ""
+			}
+
 			if inspect.Balance.Supported || len(inspect.Groups) > 0 || quickstartInspectHasAccRoute(&inspect) {
 				ir := inspect
 				m.state.InspectResult = &ir
 			} else {
 				m.state.InspectResult = nil
 			}
-			if len(fr.Models) > 0 {
-				primary, fast := modelfetch.RecommendModels(fr.Models, proto)
-				if primary != "" {
-					m.state.Model = primary
-				} else {
-					m.state.Model = fr.Models[0].ID
+
+			// 仅当用户在刷新期间未手动选择/编辑某模型字段时，才自动填充推荐模型
+			m.reconcileQuickstartModelEdits(true)
+			if mainRes := byProto[mainProto]; mainRes != nil && len(mainRes.Models) > 0 {
+				primary, fast := modelfetch.RecommendModels(mainRes.Models, mainProto)
+				if m.state.ModelUserRev == snapModelRev && strings.TrimSpace(m.state.Model) == snapModel {
+					if primary != "" {
+						m.state.Model = primary
+					} else {
+						m.state.Model = mainRes.Models[0].ID
+					}
 				}
-				if fast != "" && (m.state.TargetID == "claude" || m.state.TargetID == "vscode_claude" || m.state.TargetID == "crush" || m.state.TargetID == "kilocode" || m.state.TargetID == "universal") {
+				if fast != "" &&
+					(m.state.TargetID == "claude" || m.state.TargetID == "vscode_claude" || m.state.TargetID == "crush" || m.state.TargetID == "kilocode" || m.state.TargetID == "universal") &&
+					m.state.FastModelUserRev == snapFastRev && strings.TrimSpace(m.state.FastModel) == snapFast {
 					m.state.FastModel = fast
 				}
 			}
-			if fetchErr != nil && len(fr.Models) == 0 {
-				m.toast(i18n.T("t_quickstart_models_fetch_failed"), fetchErr.Error(), "warning")
+			if targetID == "universal" {
+				if codexRes := byProto[appcfg.ProtocolOpenAIResponses]; codexRes != nil && len(codexRes.Models) > 0 &&
+					m.state.CodexModelUserRev == snapCodexRev && strings.TrimSpace(m.state.CodexModel) == snapCodex {
+					primary, _ := modelfetch.RecommendModels(codexRes.Models, appcfg.ProtocolOpenAIResponses)
+					if primary != "" {
+						m.state.CodexModel = primary
+					} else {
+						m.state.CodexModel = codexRes.Models[0].ID
+					}
+				}
+				if geminiRes := byProto[appcfg.ProtocolGemini]; geminiRes != nil && len(geminiRes.Models) > 0 &&
+					m.state.GeminiModelUserRev == snapGeminiRev && strings.TrimSpace(m.state.GeminiModel) == snapGemini {
+					primary, _ := modelfetch.RecommendModels(geminiRes.Models, appcfg.ProtocolGemini)
+					if primary != "" {
+						m.state.GeminiModel = primary
+					} else {
+						m.state.GeminiModel = geminiRes.Models[0].ID
+					}
+				}
+			}
+
+			m.reconcileQuickstartModelEdits(false)
+			if !anySuccess && len(uniqueModels) == 0 && firstErr != "" {
+				m.toast(i18n.T("t_quickstart_models_fetch_failed"), firstErr, "warning")
 			} else {
-				m.toast(i18n.T("t_quickstart_models_fetched_title"), i18n.Tf("t_quickstart_models_fetched_desc", i18n.Args{"count": len(fr.Models)}), "success")
+				m.toast(i18n.T("t_quickstart_models_fetched_title"), i18n.Tf("t_quickstart_models_fetched_desc", i18n.Args{"count": len(uniqueModels)}), "success")
 			}
 		})
 	}()
@@ -1679,6 +2064,7 @@ func (m *Module) buildQuickstartApplyRequest() registry.QuickstartApplyRequest {
 		CodexReasoningEffort: qs.CodexReasoning,
 		CodexSandboxMode:     qs.CodexSandbox,
 		CodexApprovalPolicy:  qs.CodexApproval,
+		CodexWindowsSandbox:  qs.CodexWindowsSandbox,
 		WireAPI:              "responses",
 	}
 }
@@ -1723,8 +2109,9 @@ func (m *Module) applyQuickstartConfigAsync() {
 		var savedRec *appcfg.ChangeRecord
 		var reloadPlan *registry.ClientReloadPlan
 		if err == nil && (m.host == nil || !m.host.DisableDesktop()) {
+			reloadAgentID := firstNonEmpty(res.TargetID, req.TargetID)
 			pl := registry.EvaluateClientReload(registry.ClientReloadRequest{
-				AgentID:          req.TargetID,
+				AgentID:          reloadAgentID,
 				AgentName:        targetLabel,
 				Env:              req.Env,
 				ChangeKind:       registry.ChangeKindConfig,
@@ -1955,20 +2342,14 @@ func (m *Module) launchQuickstartTarget() {
 		m.runQuickstartTerminalCommandWithEnv(i18n.T("t_quickstart_target_claude"), "claude", runtimeEnv)
 		return
 	}
-	lookupID := qs.TargetID
-	if qs.TargetID == "codex_desktop" {
-		lookupID = "codex"
-	}
 	if agentPort, ok := m.agentRuntime(); ok {
-		for _, ag := range agentPort.Agents() {
-			if ag.Env.ID == env.ID && strings.EqualFold(ag.Spec.ID, lookupID) && ag.CanLaunchApp() {
-				if err := registry.LaunchDesktopAppWithEnv(ag.AppExePath, qs.LaunchWorkDir, runtimeEnv); err != nil {
-					m.toast(i18n.T("t_quickstart_launch_failed"), i18n.FormatError(err), "error")
-				} else {
-					m.toast(i18n.T("t_quickstart_launch_ok"), ag.AppDisplayName, "success")
-				}
-				return
+		if ag, found := findQuickstartAgent(agentPort.Agents(), env.ID, qs.TargetID); found && ag.CanLaunchApp() {
+			if err := registry.LaunchDesktopAppWithEnv(ag.AppExePath, qs.LaunchWorkDir, runtimeEnv); err != nil {
+				m.toast(i18n.T("t_quickstart_launch_failed"), i18n.FormatError(err), "error")
+			} else {
+				m.toast(i18n.T("t_quickstart_launch_ok"), ag.AppDisplayName, "success")
 			}
+			return
 		}
 	}
 	plan := buildRecommendedInstallPlan(qs.TargetID, env, qs.PreferChinaMirror)
@@ -2025,6 +2406,7 @@ func (m *Module) applyImportPayloadInUI(payload relaydir.ImportPayload, switchTo
 	} else if payload.FastModel != "" {
 		qs.FastModel = payload.FastModel
 	}
+	m.syncQuickstartModelEditTrackers()
 	if payload.Group != "" {
 		qs.SelectedGroup = payload.Group
 	}
@@ -2265,5 +2647,405 @@ func (m *Module) addCustomUserRelayEntry() {
 	} else {
 		sm.StatusMsg = i18n.T("t_relaydir_custom_added")
 		m.toast(i18n.T("t_relaydir_custom_added"), name, "success")
+	}
+}
+
+func (m *Module) quickstartStep4DefaultSplitRatio(bodyH float32) float32 {
+	qs := &m.state
+	if bodyH <= 0 {
+		return 70
+	}
+	if bodyH < 390 {
+		return 54
+	}
+	wantBottom := float32(194)
+	if qs.FetchErr != "" {
+		wantBottom += 52
+	}
+	if qs.InspectResult != nil && (qs.InspectResult.Balance.Supported || len(qs.InspectResult.Groups) > 0 || quickstartInspectHasAccRoute(qs.InspectResult)) {
+		wantBottom += 58
+	}
+	if qs.ShowAdvanced {
+		wantBottom += 60
+	}
+	if qs.TargetID == "universal" {
+		wantBottom += 24
+	}
+	ratio := float32(100) * (bodyH - wantBottom) / bodyH
+	if ratio < 50 {
+		ratio = 50
+	}
+	if ratio > 76 {
+		ratio = 76
+	}
+	return ratio
+}
+
+func (m *Module) quickstartProtocolForField(field string) appcfg.Protocol {
+	qs := &m.state
+	if qs.TargetID == "universal" {
+		switch field {
+		case "codex":
+			return appcfg.ProtocolOpenAIResponses
+		case "gemini":
+			return appcfg.ProtocolGemini
+		default:
+			return appcfg.ProtocolAnthropicMessages
+		}
+	}
+	return registry.QuickstartProtocol(m.buildQuickstartApplyRequest())
+}
+
+func (m *Module) quickstartFetchStateForField(field string) (res *modelfetch.FetchResult, errMsg string, hasLive bool) {
+	qs := &m.state
+	proto := m.quickstartProtocolForField(field)
+	mainProto := registry.QuickstartProtocol(m.buildQuickstartApplyRequest())
+
+	if len(qs.FetchResultsByProto) > 0 || len(qs.FetchErrByProto) > 0 {
+		if r, ok := qs.FetchResultsByProto[proto]; ok {
+			res = r
+		}
+		if e, ok := qs.FetchErrByProto[proto]; ok {
+			errMsg = e
+		}
+		// 若调用方直接替换了主 FetchResult（与分槽指针不同），主协议字段以最新 FetchResult 为准
+		if proto == mainProto && qs.FetchResult != nil && qs.FetchResult != res {
+			res = qs.FetchResult
+			errMsg = qs.FetchErr
+		}
+	} else if qs.FetchResult != nil {
+		// 兼容直接设置 qs.FetchResult 的旧调用方：全套模式下仅在未按协议过滤或协议一致时复用
+		if proto == mainProto || !qs.FetchResult.ProtocolScoped {
+			res = qs.FetchResult
+			errMsg = qs.FetchErr
+		}
+	}
+
+	if res != nil && (len(res.Models) > 0 || strings.TrimSpace(errMsg) == "") {
+		hasLive = true
+	}
+	return res, errMsg, hasLive
+}
+
+func (m *Module) openQuickstartModelPicker(field string) {
+	if field == "" {
+		field = "model"
+	}
+	m.state.ModelPicker.Open = true
+	m.state.ModelPicker.Field = field
+	m.state.ModelPicker.Search = ""
+	m.bumpModal()
+}
+
+func (m *Module) quickstartModelFieldLabel(field string) string {
+	switch field {
+	case "fast":
+		return i18n.T("t_quickstart_field_fast_model")
+	case "codex":
+		return i18n.T("t_quickstart_field_codex_model")
+	case "gemini":
+		return i18n.T("t_quickstart_field_gemini_model")
+	default:
+		return i18n.T("t_quickstart_field_model")
+	}
+}
+
+func (m *Module) quickstartModelFieldValue(field string) string {
+	switch field {
+	case "fast":
+		return m.state.FastModel
+	case "codex":
+		return m.state.CodexModel
+	case "gemini":
+		return m.state.GeminiModel
+	default:
+		return m.state.Model
+	}
+}
+
+func (m *Module) applyQuickstartModelSelection(field, modelID string) {
+	id := strings.TrimSpace(modelID)
+	if id == "" {
+		return
+	}
+	qs := &m.state
+	switch field {
+	case "fast":
+		qs.FastModel = id
+		qs.FastModelUserRev++
+	case "codex":
+		qs.CodexModel = id
+		qs.CodexModelUserRev++
+	case "gemini":
+		qs.GeminiModel = id
+		qs.GeminiModelUserRev++
+	default:
+		qs.Model = id
+		qs.ModelUserRev++
+	}
+	m.reconcileQuickstartModelEdits(false)
+	qs.ModelPicker.Open = false
+	m.reconcileQuickstartEndpointEdits()
+	m.bumpModal()
+	m.bumpStep()
+}
+
+func (m *Module) quickstartLiveModelCount() int {
+	qs := &m.state
+	if len(qs.FetchResultsByProto) > 0 {
+		seen := make(map[string]struct{})
+		for _, res := range qs.FetchResultsByProto {
+			if res == nil {
+				continue
+			}
+			for _, item := range res.Models {
+				seen[item.ID] = struct{}{}
+			}
+		}
+		return len(seen)
+	}
+	if qs.FetchResult == nil {
+		return 0
+	}
+	return len(qs.FetchResult.Models)
+}
+
+func (m *Module) quickstartLiveModelCountForField(field string) (count int, hasLive bool) {
+	res, _, live := m.quickstartFetchStateForField(field)
+	if !live || res == nil {
+		return 0, false
+	}
+	return len(res.Models), true
+}
+
+func (m *Module) quickstartModelOptionsForField(field, query string) ([]quickstartModelOption, bool) {
+	opts, isLive, _ := m.quickstartModelOptionsAndExactMatch(field, query)
+	return opts, isLive
+}
+
+func (m *Module) quickstartModelOptionsAndExactMatch(field, query string) ([]quickstartModelOption, bool, bool) {
+	qs := &m.state
+	q := strings.ToLower(strings.TrimSpace(query))
+	res, _, hasLive := m.quickstartFetchStateForField(field)
+	proto := m.quickstartProtocolForField(field)
+	resLen := 0
+	if res != nil {
+		resLen = len(res.Models)
+	}
+	key := quickstartModelOptsCacheKey{
+		fetchSeq:       qs.FetchSeq,
+		targetID:       qs.TargetID,
+		field:          field,
+		query:          q,
+		includeNonChat: qs.IncludeNonChat,
+		proto:          proto,
+		resPtr:         res,
+		resLen:         resLen,
+		hasLive:        hasLive,
+	}
+	if qs.modelOptsCacheValid && qs.modelOptsCacheKey == key {
+		return qs.modelOptsCache, qs.modelOptsCacheLive, qs.modelOptsCacheExactMatch
+	}
+
+	matches := func(id, ownedBy string) bool {
+		if q == "" {
+			return true
+		}
+		if strings.Contains(strings.ToLower(id), q) {
+			return true
+		}
+		return ownedBy != "" && strings.Contains(strings.ToLower(ownedBy), q)
+	}
+
+	var (
+		out          []quickstartModelOption
+		exactMatched bool
+	)
+	if hasLive {
+		if res == nil || len(res.Models) == 0 {
+			// 接口已成功返回空目录或全部被非对话规则过滤，严禁悄然混入内置预设模型
+			qs.modelOptsCacheValid = true
+			qs.modelOptsCacheKey = key
+			qs.modelOptsCache = nil
+			qs.modelOptsCacheLive = true
+			qs.modelOptsCacheExactMatch = false
+			return nil, true, false
+		}
+		recPrimary, recFast := modelfetch.RecommendModels(res.Models, proto)
+		bucket0 := make([]quickstartModelOption, 0, 4)
+		bucket1 := make([]quickstartModelOption, 0, 16)
+		bucket2 := make([]quickstartModelOption, 0, len(res.Models))
+		for _, item := range res.Models {
+			if !matches(item.ID, item.OwnedBy) {
+				continue
+			}
+			if q != "" && strings.EqualFold(item.ID, q) {
+				exactMatched = true
+			}
+			opt := quickstartModelOption{
+				ID:      item.ID,
+				OwnedBy: strings.TrimSpace(item.OwnedBy),
+			}
+			isRec := (field == "model" && recPrimary != "" && item.ID == recPrimary) ||
+				(field == "fast" && recFast != "" && item.ID == recFast) ||
+				((field == "codex" || field == "gemini") && recPrimary != "" && item.ID == recPrimary)
+			if isRec {
+				opt.Recommended = true
+				bucket0 = append(bucket0, opt)
+				continue
+			}
+			if quickstartModelPreferredForField(field, qs.TargetID, item.ID) {
+				bucket1 = append(bucket1, opt)
+			} else {
+				bucket2 = append(bucket2, opt)
+			}
+		}
+		out = make([]quickstartModelOption, 0, len(bucket0)+len(bucket1)+len(bucket2))
+		out = append(out, bucket0...)
+		out = append(out, bucket1...)
+		out = append(out, bucket2...)
+	} else {
+		presets := quickstartPresetModelsForField(field, qs.TargetID)
+		out = make([]quickstartModelOption, 0, len(presets))
+		for _, opt := range presets {
+			if matches(opt.ID, opt.OwnedBy) {
+				if q != "" && strings.EqualFold(opt.ID, q) {
+					exactMatched = true
+				}
+				out = append(out, opt)
+			}
+		}
+	}
+
+	qs.modelOptsCacheValid = true
+	qs.modelOptsCacheKey = key
+	qs.modelOptsCache = out
+	qs.modelOptsCacheLive = hasLive
+	qs.modelOptsCacheExactMatch = exactMatched
+	return out, hasLive, exactMatched
+}
+
+func quickstartModelPreferredForField(field, targetID, modelID string) bool {
+	low := strings.ToLower(modelID)
+	switch field {
+	case "fast":
+		return strings.Contains(low, "haiku") ||
+			strings.Contains(low, "mini") ||
+			strings.Contains(low, "flash") ||
+			strings.Contains(low, "fast") ||
+			strings.Contains(low, "lite")
+	case "codex":
+		return strings.Contains(low, "codex") ||
+			strings.Contains(low, "gpt-5") ||
+			strings.Contains(low, "gpt-4") ||
+			strings.HasPrefix(low, "o3") ||
+			strings.HasPrefix(low, "o4")
+	case "gemini":
+		return strings.Contains(low, "gemini")
+	default:
+		switch targetID {
+		case "claude", "claude_desktop", "vscode_claude", "universal":
+			return strings.Contains(low, "claude")
+		case "codex", "codex_desktop":
+			return strings.Contains(low, "codex") || strings.Contains(low, "gpt-5") || strings.Contains(low, "gpt-4")
+		case "gemini", "antigravity", "antigravity_cli":
+			return strings.Contains(low, "gemini")
+		case "grokbuild":
+			return strings.Contains(low, "grok")
+		case "kimi":
+			return strings.Contains(low, "kimi") || strings.Contains(low, "moonshot")
+		case "dsh":
+			return strings.Contains(low, "deepseek")
+		default:
+			return strings.Contains(low, "claude") || strings.Contains(low, "gpt-5") || strings.Contains(low, "gemini")
+		}
+	}
+}
+
+func quickstartPresetModelsForField(field, targetID string) []quickstartModelOption {
+	switch field {
+	case "fast":
+		return []quickstartModelOption{
+			{ID: "claude-haiku-4-5-20251001", OwnedBy: "anthropic", Recommended: true},
+			{ID: "claude-3-5-haiku-20241022", OwnedBy: "anthropic"},
+			{ID: "claude-sonnet-4-5-20250929", OwnedBy: "anthropic"},
+			{ID: "gpt-5.1-codex-mini", OwnedBy: "openai"},
+			{ID: "gemini-2.5-flash", OwnedBy: "google"},
+		}
+	case "codex":
+		return []quickstartModelOption{
+			{ID: "gpt-5.4", OwnedBy: "openai", Recommended: true},
+			{ID: "gpt-5.3-codex", OwnedBy: "openai"},
+			{ID: "gpt-5.2-codex", OwnedBy: "openai"},
+			{ID: "gpt-5.1-codex-mini", OwnedBy: "openai"},
+			{ID: "gpt-5", OwnedBy: "openai"},
+			{ID: "gpt-4.1", OwnedBy: "openai"},
+			{ID: "o3", OwnedBy: "openai"},
+			{ID: "o4-mini", OwnedBy: "openai"},
+		}
+	case "gemini":
+		return []quickstartModelOption{
+			{ID: "gemini-2.5-pro", OwnedBy: "google", Recommended: true},
+			{ID: "gemini-2.5-flash", OwnedBy: "google"},
+			{ID: "gemini-3-pro-preview", OwnedBy: "google"},
+			{ID: "gemini-2.0-flash", OwnedBy: "google"},
+		}
+	}
+
+	switch targetID {
+	case "codex", "codex_desktop", "pi", "omp", "qwen_code", "hermes":
+		return []quickstartModelOption{
+			{ID: "gpt-5.4", OwnedBy: "openai", Recommended: true},
+			{ID: "gpt-5.3-codex", OwnedBy: "openai"},
+			{ID: "gpt-5.2-codex", OwnedBy: "openai"},
+			{ID: "gpt-5.1-codex-mini", OwnedBy: "openai"},
+			{ID: "gpt-5", OwnedBy: "openai"},
+			{ID: "claude-sonnet-4-5-20250929", OwnedBy: "anthropic"},
+			{ID: "gemini-2.5-pro", OwnedBy: "google"},
+			{ID: "deepseek-chat", OwnedBy: "deepseek"},
+		}
+	case "gemini", "antigravity", "antigravity_cli":
+		return []quickstartModelOption{
+			{ID: "gemini-2.5-pro", OwnedBy: "google", Recommended: true},
+			{ID: "gemini-2.5-flash", OwnedBy: "google"},
+			{ID: "gemini-3-pro-preview", OwnedBy: "google"},
+			{ID: "gemini-2.0-flash", OwnedBy: "google"},
+		}
+	case "grokbuild":
+		return []quickstartModelOption{
+			{ID: "grok-code-fast-1", OwnedBy: "xai", Recommended: true},
+			{ID: "grok-4", OwnedBy: "xai"},
+			{ID: "grok-3", OwnedBy: "xai"},
+			{ID: "grok-3-mini", OwnedBy: "xai"},
+		}
+	case "kimi":
+		return []quickstartModelOption{
+			{ID: "kimi-k2.5", OwnedBy: "moonshot", Recommended: true},
+			{ID: "kimi-k2-thinking", OwnedBy: "moonshot"},
+			{ID: "moonshot-v1-128k", OwnedBy: "moonshot"},
+		}
+	case "dsh":
+		return []quickstartModelOption{
+			{ID: "deepseek-chat", OwnedBy: "deepseek", Recommended: true},
+			{ID: "deepseek-reasoner", OwnedBy: "deepseek"},
+		}
+	case "claude", "claude_desktop", "vscode_claude":
+		return []quickstartModelOption{
+			{ID: "claude-sonnet-4-5-20250929", OwnedBy: "anthropic", Recommended: true},
+			{ID: "claude-opus-4-6", OwnedBy: "anthropic"},
+			{ID: "claude-opus-4-5-20251101", OwnedBy: "anthropic"},
+			{ID: "claude-sonnet-4-20250514", OwnedBy: "anthropic"},
+			{ID: "claude-haiku-4-5-20251001", OwnedBy: "anthropic"},
+		}
+	default:
+		return []quickstartModelOption{
+			{ID: "claude-sonnet-4-5-20250929", OwnedBy: "anthropic", Recommended: true},
+			{ID: "claude-opus-4-6", OwnedBy: "anthropic"},
+			{ID: "gpt-5.4", OwnedBy: "openai"},
+			{ID: "gpt-5.3-codex", OwnedBy: "openai"},
+			{ID: "gemini-2.5-pro", OwnedBy: "google"},
+			{ID: "deepseek-chat", OwnedBy: "deepseek"},
+			{ID: "kimi-k2.5", OwnedBy: "moonshot"},
+		}
 	}
 }

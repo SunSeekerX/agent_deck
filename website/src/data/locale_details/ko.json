@@ -1,0 +1,290 @@
+{
+  "storage": {
+    "hot_cache": {
+      "analogy": "프로세스 내부 Redis 계층",
+      "desc": "잠금 없는 Otter v2 S3-FIFO 객체 캐시와 GC가 없는 FastCache 오프힙 버퍼를 함께 사용합니다. 목록 필터링, Agent 지문 비교, 아이콘 렌더링을 60/120fps로 지원합니다.",
+      "metric": "나노초 캐시 적중 · GC 중단 없음"
+    },
+    "core_tx": {
+      "analogy": "MVCC 핵심 트랜잭션 DB",
+      "desc": "purego로 Turso Rust를 불러와 단일 쓰기 작업자의 잠금 경합을 없앱니다. 세션 메타데이터, SSH 호스트 구성, DPAPI로 암호화한 OAuth 보관함과 설정 변경 감사를 통합 저장합니다.",
+      "metric": "MVCC 동시 쓰기 · DPAPI 암호화"
+    },
+    "kv_lsm": {
+      "analogy": "고처리량 영구 KV 계층",
+      "desc": "Zstd 압축으로 많은 읽기·쓰기를 처리하며 Agent 간 대화 상세 캐시, 터미널 스크롤백 페이지, 게이트웨이 패킷 캡처 버퍼를 저장합니다. 쓰기 처리량과 디스크 효율을 함께 높입니다.",
+      "metric": "실시간 Zstd 압축 · 높은 쓰기 처리량"
+    },
+    "columnar": {
+      "analogy": "내장 ClickHouse 분석 계층",
+      "desc": "정적으로 연결된 DuckDB 2.0 LTS가 게이트웨이 기록, P50/P95 지연, 5시간·7일 비용 원장, SSH 지표와 속도 측정 이력을 분석하며 ZSTD Parquet 장기 보관을 지원합니다.",
+      "metric": "즉시 열 기반 분석 · Parquet 보관"
+    },
+    "hybrid_search": {
+      "analogy": "벡터·트라이그램 혼합 검색",
+      "desc": "Alibaba Zvec Proxima의 128차원 의미 벡터와 네이티브 C SQLite FTS5 trigram 색인을 RRF로 결합합니다. 정확한 CJK 부분 문자열 검색과 Agent 간 대화 의미 검색을 빠르게 수행합니다.",
+      "metric": "128차원 의미 검색 · CJK 부분 문자열"
+    }
+  },
+  "agents": {
+    "claude": "주석을 보존하는 설정 패치, MCP 동기화, JSONL 세션 및 추가 전용 핫 리로드 감지",
+    "codex": "ChatGPT OAuth, 관리 데몬 재시작, rollout 대화 기록과 공식 업데이트",
+    "gemini": "Google OAuth·Code Assist 감지, $rewindTo 재생 및 MCP·GEMINI.md 동기화",
+    "grokbuild": "xAI OIDC 인증 식별, 공식 업데이트 채널 확인과 스트리밍 프로토콜 변환",
+    "opencode": "주석 보존 JSONC 편집, SQLite V1/V2 대화 색인과 업스트림 설정 전환",
+    "kiro": "IDE·CLI 형태 감지, Social·IdC 인증, Steering 규칙 동기화와 리로드 감지",
+    "cursor": "세 가지 저장 형식의 대화 파싱, Cursor Rules·MCP 동기화와 공식 업데이트 API 확인",
+    "antigravity": "다중 인증 경로 식별, brain 대화 검색과 agy CLI 주의 항목 레이더",
+    "claude_desktop": "PE GUI 프로세스 격리, 통합 MCP 관리와 공식 엔드포인트 원클릭 복원",
+    "copilot": "GitHub OAuth 확인, npm 버전 추적과 Windows·WSL 환경 탐색",
+    "cline": "VS Code 및 파생 편집기의 확장 설정 탐색, MCP 동기화와 리로드 안내",
+    "roo": "확장 작업 공간 규칙, MCP 통합과 빠른 업스트림 프로필 전환",
+    "hermes": "네이티브 SQLite 다중 세션 증분 검색과 환경 간 규칙 동기화",
+    "pi": "설정 자동 탐색, npm 버전 확인과 대화 검색 색인 통합",
+    "omp": "설정과 대화 경로를 자동 탐색하고 로컬 게이트웨이에 원클릭 연결",
+    "kimi": "공식 Kimi 프리셋, 주석 보존 TOML 패치와 원클릭 업데이트",
+    "openclaw": "Agent 설정 관리, 업스트림 프로필 전환과 npm 릴리스 추적",
+    "workbuddy": "데스크톱 설치 형태 감지, 빠른 실행과 스냅샷 복원",
+    "codebuddy": "CLI 감지, 버전 업데이트 확인과 시각적 설정 편집",
+    "zcode": "데스크톱 설치 탐색, GitHub Releases 확인과 빠른 실행",
+    "mcode": "내장 MiniMax 프리셋, 게이트웨이 연결과 설정 스냅샷",
+    "dsh": "DeepSeek 프리셋, 주석을 보존하는 .env 패치와 상태 확인",
+    "aider": "YAML·.env 원자적 패치, PyPI 릴리스 확인과 uv·pipx 채널 업데이트",
+    "goose": "YAML 설정 편집, MCP 동기화와 GitHub Releases 업데이트 감지",
+    "vscode_copilot": "확장과 MCP를 탐색하며 실행 중인 VS Code 창을 강제로 종료하지 않음",
+    "continue": "YAML 모델 설정 파싱, 로컬 게이트웨이 연결과 변경분 롤백",
+    "kilocode": "확장 설정 관리, 릴레이 전환과 리로드 상태 검증",
+    "cody": "확장 상태와 설정 위치를 자동 식별하고 통합 스냅샷으로 보호",
+    "windsurf": "IDE 형태 확인, MCP·Rules 동기화와 즉시 실행",
+    "amazon_q": "AWS 인증 식별 및 확장·CLI 환경 통합 확인",
+    "zed": "주석 보존 JSONC 패치, GitHub Releases 추적과 모델 엔드포인트 관리"
+  },
+  "protocols": {
+    "anthropic": "확장 사고, 프롬프트 캐시, 도구 사용 및 무손실 Fast-Path 전달 지원",
+    "openai_responses": "Codex CLI 규격에 맞춘 추론 요약, apply_patch 도구와 지시 매핑",
+    "openai_chat": "22개 릴레이 및 로컬 Ollama·vLLM 연결, tool_calls와 usage 정규화",
+    "gemini": "systemInstruction, 사고 추적 및 Gemini·Antigravity 다중 인증 경로 지원",
+    "grok_responses": "공식 Grok Build CLI·OIDC 규격에 맞춘 스트리밍 추론·도구 호출 변환",
+    "kiro": "Social·IdC 인증 식별, Canonical IR 양방향 연결과 RawExtras 전용 필드 보존"
+  },
+  "architecture": {
+    "L0": {
+      "name": "업무 의미가 없는 기초 구성 요소",
+      "rule": "상위 계층 의존 없음 · 순수 기술 기반만 포함",
+      "packages": [
+        "i18n (16개 언어, O(1))",
+        "uistore (EventBus / Memo)",
+        "formats (JSONC/TOML/YAML/.env)",
+        "filelock (Restart Manager)",
+        "secret_vault (DPAPI/AES-GCM)",
+        "applog (충돌 기록과 민감 정보 제거)",
+        "winicon (CGO 없는 아이콘 추출)",
+        "syspower / netproxy / devnet"
+      ]
+    },
+    "L1": {
+      "name": "플랫폼 마이크로커널과 디자인 시스템",
+      "rule": "L0에만 의존 · 작은 서비스 계약과 17개 테마",
+      "packages": [
+        "host (Feature·Port 계약)",
+        "uikit (MyGo GPU 구성 요소와 테마)",
+        "storage (5계층 저장소와 마이그레이션)",
+        "config (도메인 설정 등록과 원자적 스냅샷)",
+        "env (Windows·WSL·SSH 통합 탐색)",
+        "updater (정수 버전과 SHA256 업데이트)",
+        "diagnostics / telemetry / model"
+      ]
+    },
+    "L2": {
+      "name": "두 축의 교체 가능한 드라이버",
+      "rule": "프로토콜·Agent 등록 체계 · 업무 화면 없음",
+      "packages": [
+        "protocols/ir (Canonical IR + Fast-Path)",
+        "protocols/{anthropic,openai,gemini,grok,kiro}",
+        "agents/{claude,codex,gemini,grok,kiro,cursor,opencode,antigravity}",
+        "agents/declarative (23개 확장 Agent)",
+        "terminal (ConPTY + Ghostty VT)",
+        "ssh / git (Worktree) / sysnet"
+      ]
+    },
+    "L3": {
+      "name": "상호 가져오기 없는 20개 기능 모듈",
+      "rule": "디렉터리 하나와 등록 한 줄을 지우면 빌드를 유지하며 기능 제거",
+      "packages": [
+        "agents",
+        "accounts",
+        "sessions",
+        "mcp_sync",
+        "gateway",
+        "quickstart",
+        "terminal",
+        "code_workspace",
+        "chat",
+        "cmd_guide",
+        "cost_ledger",
+        "ssh",
+        "sftp",
+        "env_manager",
+        "network",
+        "disk_lens",
+        "software_manager",
+        "win_tweak",
+        "mcp_server",
+        "settings"
+      ]
+    },
+    "L4": {
+      "name": "얇은 워크벤치 셸 (2,500줄 미만)",
+      "rule": "창·트레이·오버레이·명령 팔레트만 조립 · 업무 규칙 없음",
+      "packages": [
+        "창·트레이 호스트",
+        "오버레이 겹침 순서",
+        "Ctrl+K 명령 팔레트",
+        "전역 알림"
+      ]
+    }
+  },
+  "cli": {
+    "portable": "포터블 모드: 설정·DB·캐시·로그를 같은 폴더의 .\\data\\에 격리",
+    "demo": "실제 Agent 설정에 접근하지 않고 어두운 테마의 격리 데모 실행",
+    "module": "터미널 지휘탑으로 바로 실행하며 agents·gateway·sessions·disk도 지원",
+    "mcp_serve": "stdio 읽기 전용 로컬 MCP 서버로 Agent 간 기억 검색 제공"
+  },
+  "categories": {
+    "CLI": "CLI",
+    "IDE": "IDE",
+    "Desktop": "데스크톱",
+    "Extension": "확장",
+    "Agent": "에이전트"
+  },
+  "noAgentMatches": "일치하는 Agent가 없습니다. 필터를 해제해 보세요.",
+  "eyebrows": {
+    "previews": "네이티브 GPU 실기 화면 · 2배 해상도",
+    "bento": "기능 매트릭스 · 20개 독립 모듈",
+    "storage": "5계층 내장 데이터 엔진",
+    "ecosystem": "31개 AI AGENT · WINDOWS + WSL + SSH",
+    "architecture": "모듈형 모놀리스 · GO AST 검증",
+    "download": "릴리스 V1 · 두 가지 배포 형식 · SHA256 검증"
+  },
+  "accessibility": {
+    "navigation": "주 탐색",
+    "language": "언어",
+    "menu": "메뉴 열기·닫기",
+    "closeInspector": "상세 정보 닫기"
+  },
+  "distribution": {
+    "portable": "포터블",
+    "installer": "설치 프로그램",
+    "deployment": "Jenkins + Nginx 배포 지원"
+  },
+  "themes": {
+    "default": "눈 보호 기본",
+    "liquid_glass": "리퀴드 글래스",
+    "macos": "macOS",
+    "azure": "맑은 하늘",
+    "smartisan": "Smartisan",
+    "neon_hk": "네온 홍콩",
+    "celadon": "청자",
+    "cinnabar": "주사",
+    "jade": "묵옥",
+    "indigo": "인디고",
+    "amber": "앰버",
+    "rouge": "연지",
+    "slate": "슬레이트 바이올렛",
+    "zinc": "미니멀 징크",
+    "emerald": "파인 에메랄드",
+    "classic": "클래식 블루",
+    "muted": "웜 모란디"
+  },
+  "ui": {
+    "freezeLabel": "정지",
+    "allForms": "모든 형태",
+    "tierCore": "핵심 1티어",
+    "pkgsUnit": "패키지",
+    "astGuardBadge": "Go AST 아키텍처 가드 검증",
+    "dagRule": "단방향 의존 규칙: L0 kit → L1 core → L2 drivers → L3 modules → L4 shell",
+    "loadingManifest": "최신 릴리스 매니페스트 및 SHA256 체크섬을 불러오는 중...",
+    "manifestErrorTitle": "검증된 최신 릴리스 매니페스트를 불러올 수 없습니다",
+    "invalidManifestDesc": "원격 매니페스트에 필수 필드나 유효한 64자리 SHA256이 누락되어 안전을 위해 직접 다운로드를 일시 중지했습니다.",
+    "networkErrorDesc": "릴리스 피드에 연결하지 못했습니다. 다시 시도하거나 GitHub Releases에서 다운로드하세요.",
+    "retryLabel": "다시 시도",
+    "openGithubReleases": "GitHub Releases 열기",
+    "hotspots": {
+      "nexus_core": {
+        "label": "Nexus 광 라우팅 코어",
+        "title": "스타 토폴로지 멀티 프로토콜 코어",
+        "desc": "6대 공식 프로토콜을 Canonical IR로 양방향 변환하고 동일 프로토콜은 Fast-Path 무손실 패스스루와 429/5xx 자동 페일오버를 수행합니다.",
+        "metrics": [
+          "공식 프로토콜",
+          "패스스루 손실",
+          "자동 페일오버"
+        ]
+      },
+      "storage_stack": {
+        "label": "5계층 네이티브 데이터 웨이퍼",
+        "title": "5계층 임베디드 로컬 데이터 엔진",
+        "desc": "분해 슬라이더로 Otter v2 캐시, Turso Rust MVCC, Pebble v2 KV, DuckDB 2.0 OLAP, Zvec + FTS5 하이브리드 검색 5개 계층을 확인하세요.",
+        "metrics": [
+          "NTFS MFT 스캔",
+          "WSL 스캔 속도",
+          "자격증명 암호화"
+        ]
+      },
+      "agent_orbit": {
+        "label": "8대 주력 Agent 궤도",
+        "title": "31개 AI 에이전트 단일 콘솔 통합",
+        "desc": "Claude Code, Codex, Gemini, Grok Build, OpenCode, Kiro, Cursor, Antigravity 8대 핵심과 23개 확장 드라이버를 주석 보존 원자 패치로 관리합니다.",
+        "metrics": [
+          "지원 에이전트",
+          "내장 프리셋",
+          "공식 명령어"
+        ]
+      },
+      "gpu_display": {
+        "label": "네이티브 GPU 플로팅 디스플레이",
+        "title": "60/120fps 네이티브 GPU 워크벤치",
+        "desc": "Electron과 WebView2 없이 순수 Go + MyGo GPU 렌더링으로 Ghostty VT 병렬 터미널, 무한 캔버스, 17개 테마, 16개 언어(RTL 포함)를 제공합니다.",
+        "metrics": [
+          "WebView2 의존성",
+          "내장 테마",
+          "실시간 언어 전환"
+        ]
+      }
+    },
+    "bento": {
+      "gatewayTag": "로컬 멀티 프로토콜 게이트웨이",
+      "fastPathBadge": "Fast-Path 동일 프로토콜 무손실 통과",
+      "canonicalBadge": "Canonical IR 실시간 SSE 변환",
+      "gatewayTitle": "6×6 공식 프로토콜 매트릭스 · 429/5xx 자동 장애 조치",
+      "gatewayDesc": "아래 클라이언트와 업스트림 프로토콜을 선택해 Canonical IR 변환 경로와 Fast-Path 라우팅을 확인하세요.",
+      "inboundLabel": "수신 클라이언트",
+      "targetLabel": "대상 업스트림",
+      "patchTag": "주석 보존 원자 쓰기 & 잠금 해제",
+      "diffBtn": "변경 Diff",
+      "rawBtn": "JSONC 원본",
+      "patchTitle": "구문 검증 → 스냅샷 백업 → 원자 교체",
+      "patchComment": "// 사용자 주석과 관련 없는 hooks를 그대로 보존",
+      "patchSnapshotOk": "✓ Snapshot #20261205_1740 · 파일 잠금 충돌 없음",
+      "neverKillsCli": "실행 중인 CLI 강제 종료 없음",
+      "terminalTag": "병렬 터미널 커맨더 & 캔버스",
+      "terminalTitle": "ConPTY + Ghostty VT · 2×2 관제 그리드",
+      "terminalDesc": "독립된 Git Worktree에서 여러 WSL 에이전트를 일괄 실행하고 하단 PowerShell 서비스 드로어와 무한 캔버스를 함께 제어합니다.",
+      "terminalChips": [
+        "Alt+G 2×2 그리드",
+        "Alt+N 알림 레이더",
+        "Git Worktree 격리",
+        "Ctrl+클릭 VS Code"
+      ],
+      "diskTag": "NTFS $MFT + WSL 디스크 분석",
+      "diskTitle": "QD4 직접 $MFT 스캔 · 제로 GC Arena 트리",
+      "diskRows": [
+        "Windows C:\\ (317만 노드 / 439 GB)",
+        "NTFS 데이터 볼륨 (185만 노드 / 300 GB)",
+        "WSL Ubuntu (37.6만 파일 네이티브 헬퍼)"
+      ],
+      "opsTag": "16개 언어 RTL · SSH/SFTP · 시스템 최적화",
+      "opsTitle": "올인원 운영 워크스테이션 & 글로벌 UX",
+      "opsDesc": "무한 트리 SSH, 듀얼 SFTP, 66개 개발 도구 스토어, 18ms 소프트웨어 관리, 아랍어 RTL 포함 16개 언어 무중단 전환을 내장합니다."
+    }
+  }
+}

@@ -16,6 +16,7 @@ import (
 	"agent_deck/internal/drivers/git"
 	"agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/i18n"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/terminal"
 )
@@ -34,6 +35,7 @@ type terminalTaskModalState struct {
 	UseWorktree        bool
 	WorktreeCopyEnv    bool
 	WorktreePortOffset bool
+	SanitizeEnv        bool
 	Launching          bool
 	ErrMsg             string
 }
@@ -244,12 +246,14 @@ func (m *Module) seedDemoTerminalCommander() {
 		},
 	}
 
+	m.bumpArchivesRev()
 	for _, s := range m.ws.Sessions {
 		if s.displayTitle() == "Claude Code · agent_deck" {
 			m.ws.ActiveSessionID = s.ID
 			break
 		}
 	}
+	m.syncTickHints()
 }
 
 func (m *Module) refreshDemoTerminalCommanderLocalized() {
@@ -280,6 +284,7 @@ func (m *Module) refreshDemoTerminalCommanderLocalized() {
 			m.ws.Archives[i].Transcript = i18n.T("t_termcmd_demo_arc2_transcript")
 		}
 	}
+	m.bumpArchivesRev()
 }
 
 // --- Profile 与项目路径辅助 ---
@@ -751,6 +756,7 @@ func (m *Module) OpenNewTaskModal(projectID string, batchMode bool) {
 		AutoGrid:           batchMode,
 		WorktreeCopyEnv:    cfg.WorktreeCopyEnv,
 		WorktreePortOffset: batchMode || cfg.WorktreePortOffset,
+		SanitizeEnv:        cfg.Terminal.DefaultSanitizedEnv,
 	}
 }
 
@@ -785,7 +791,57 @@ func worktreeWorkDirForProfile(res gitops.CreateWorktreeResult, prof termkit.Pro
 	return res.WorktreePath
 }
 
-func (m *Module) launchAgentTaskDetailed(projectID, agentID, profileID, title, prompt, workDirOverride string, extraEnv map[string]string) (*terminalSession, error) {
+func (m *Module) resolveScanDirForTask(projectID, profileID string, useWorktree bool) string {
+	if len(m.ws.Profiles) == 0 {
+		m.refreshTerminalProfiles()
+	}
+	var proj termkit.ProjectWorkspace
+	hasProj := false
+	if p, _ := m.findProjectWorkspace(projectID); p != nil {
+		proj = *p
+		hasProj = true
+	}
+	var prof termkit.Profile
+	if profileID != "" {
+		if found, ok := m.findTerminalProfile(profileID); ok {
+			prof = found
+		}
+	}
+	if prof.ID == "" {
+		prof = m.defaultAgentProfileForProject(proj)
+	}
+
+	var dir string
+	isWSL := isWSLTermProfile(prof)
+	distro := firstNonEmpty(prof.Distro, proj.WSLDistro)
+	if useWorktree {
+		dir = m.resolveRepoDirForTask(proj, hasProj, prof)
+	} else if hasProj {
+		dir, isWSL, distro = termkit.ResolveProjectDir(proj, prof, "")
+	} else {
+		dir = strings.TrimSpace(prof.StartingDir)
+	}
+	dir = strings.TrimSpace(dir)
+	if dir == "" || dir == "~" {
+		return ""
+	}
+	if isWSL || strings.HasPrefix(dir, "/") {
+		if winPath, ok := termkit.WSLToWindowsPath(dir); ok {
+			return winPath
+		}
+		if strings.HasPrefix(dir, "/") {
+			if distro == "" {
+				distro = strings.TrimSpace(m.findEnvForProfile(prof, "").Distro)
+			}
+			if distro != "" {
+				return termkit.WSLUnixToUNCPath(distro, dir)
+			}
+		}
+	}
+	return dir
+}
+
+func (m *Module) launchAgentTaskDetailed(projectID, agentID, profileID, title, prompt, workDirOverride string, extraEnv map[string]string, sanitizeEnv bool) (*terminalSession, error) {
 	if len(m.ws.Profiles) == 0 {
 		m.refreshTerminalProfiles()
 	}
@@ -838,14 +894,15 @@ func (m *Module) launchAgentTaskDetailed(projectID, agentID, profileID, title, p
 	}
 
 	sess, err := m.OpenEmbeddedTerminal(host.TerminalLaunchRequest{
-		Title:     displayTitle,
-		WorkDir:   workDir,
-		Command:   launchCmd,
-		Env:       env,
-		ExtraEnv:  extraEnv,
-		ProfileID: prof.ID,
-		ProjectID: proj.ID,
-		AgentID:   preset.ID,
+		Title:       displayTitle,
+		WorkDir:     workDir,
+		Command:     launchCmd,
+		Env:         env,
+		ExtraEnv:    extraEnv,
+		ProfileID:   prof.ID,
+		ProjectID:   proj.ID,
+		AgentID:     preset.ID,
+		SanitizeEnv: sanitizeEnv,
 	})
 	if err != nil {
 		return nil, err
@@ -860,11 +917,15 @@ func (m *Module) launchAgentTaskDetailed(projectID, agentID, profileID, title, p
 
 // LaunchAgentTask 在指定项目目录下快速启动一条次抛 Agent 对话（自动选 WSL/Win 目录与启动命令）
 func (m *Module) LaunchAgentTask(projectID, agentID, profileID, title string) (*terminalSession, error) {
-	return m.launchAgentTaskDetailed(projectID, agentID, profileID, title, "", "", nil)
+	return m.launchAgentTaskDetailed(projectID, agentID, profileID, title, "", "", nil, m.ws.TaskModal.SanitizeEnv)
 }
 
 // LaunchBatchAgentTasks 一键把拆分好的多条子需求并发启动为多个独立 Agent 会话
 func (m *Module) LaunchBatchAgentTasks(projectID, agentID, profileID string, titles []string, autoGrid bool) ([]*terminalSession, error) {
+	return m.launchBatchAgentTasksWithSanitize(projectID, agentID, profileID, titles, autoGrid, m.ws.TaskModal.SanitizeEnv)
+}
+
+func (m *Module) launchBatchAgentTasksWithSanitize(projectID, agentID, profileID string, titles []string, autoGrid, sanitizeEnv bool) ([]*terminalSession, error) {
 	cleaned := make([]string, 0, len(titles))
 	for _, t := range titles {
 		if s := strings.TrimSpace(t); s != "" {
@@ -877,7 +938,7 @@ func (m *Module) LaunchBatchAgentTasks(projectID, agentID, profileID string, tit
 
 	launched := make([]*terminalSession, 0, len(cleaned))
 	for _, title := range cleaned {
-		sess, err := m.launchAgentTaskDetailed(projectID, agentID, profileID, title, title, "", nil)
+		sess, err := m.launchAgentTaskDetailed(projectID, agentID, profileID, title, title, "", nil, sanitizeEnv)
 		if err != nil {
 			if len(launched) == 0 {
 				return nil, err
@@ -913,7 +974,7 @@ type worktreeTaskPrepared struct {
 	err        error
 }
 
-func (m *Module) launchSingleTaskWithWorktreeAsync(projectID, agentID, profileID, title, prompt string, copyEnv, portOffset bool) error {
+func (m *Module) launchSingleTaskWithWorktreeAsync(projectID, agentID, profileID, title, prompt string, copyEnv, portOffset, sanitizeEnv bool) error {
 	if len(m.ws.Profiles) == 0 {
 		m.refreshTerminalProfiles()
 	}
@@ -960,7 +1021,7 @@ func (m *Module) launchSingleTaskWithWorktreeAsync(projectID, agentID, profileID
 			res.ExtraEnv = map[string]string{"PORT": strconv.Itoa(res.AssignedPort)}
 		}
 		wd := worktreeWorkDirForProfile(res, prof)
-		sess, lerr := m.launchAgentTaskDetailed(projectID, agentID, profileID, title, prompt, wd, res.ExtraEnv)
+		sess, lerr := m.launchAgentTaskDetailed(projectID, agentID, profileID, title, prompt, wd, res.ExtraEnv, sanitizeEnv)
 		if lerr != nil {
 			return lerr
 		}
@@ -991,7 +1052,7 @@ func (m *Module) launchSingleTaskWithWorktreeAsync(projectID, agentID, profileID
 				return
 			}
 			wd := worktreeWorkDirForProfile(res, prof)
-			sess, lerr := m.launchAgentTaskDetailed(projectID, agentID, profileID, title, prompt, wd, res.ExtraEnv)
+			sess, lerr := m.launchAgentTaskDetailed(projectID, agentID, profileID, title, prompt, wd, res.ExtraEnv, sanitizeEnv)
 			if lerr != nil {
 				m.ws.TaskModal.ErrMsg = i18n.FormatError(lerr)
 				m.toast(i18n.T("t_termcmd_wt_toast_failed"), i18n.FormatError(lerr), "error")
@@ -1009,6 +1070,10 @@ func (m *Module) launchSingleTaskWithWorktreeAsync(projectID, agentID, profileID
 
 // LaunchBatchAgentTasksWithWorktreeAsync 为批量拆解的多条子需求在后台依次创建隔离 Worktree 并启动独立 Agent 终端。
 func (m *Module) LaunchBatchAgentTasksWithWorktreeAsync(projectID, agentID, profileID string, titles []string, autoGrid, copyEnv, portOffset bool) error {
+	return m.launchBatchAgentTasksWithWorktreeAsync(projectID, agentID, profileID, titles, autoGrid, copyEnv, portOffset, m.ws.TaskModal.SanitizeEnv)
+}
+
+func (m *Module) launchBatchAgentTasksWithWorktreeAsync(projectID, agentID, profileID string, titles []string, autoGrid, copyEnv, portOffset, sanitizeEnv bool) error {
 	cleaned := make([]string, 0, len(titles))
 	for _, t := range titles {
 		if s := strings.TrimSpace(t); s != "" {
@@ -1064,7 +1129,7 @@ func (m *Module) LaunchBatchAgentTasksWithWorktreeAsync(projectID, agentID, prof
 				res.ExtraEnv = map[string]string{"PORT": strconv.Itoa(res.AssignedPort)}
 			}
 			wd := worktreeWorkDirForProfile(res, prof)
-			sess, lerr := m.launchAgentTaskDetailed(projectID, agentID, profileID, title, title, wd, res.ExtraEnv)
+			sess, lerr := m.launchAgentTaskDetailed(projectID, agentID, profileID, title, title, wd, res.ExtraEnv, sanitizeEnv)
 			if lerr != nil {
 				continue
 			}
@@ -1126,7 +1191,7 @@ func (m *Module) LaunchBatchAgentTasksWithWorktreeAsync(projectID, agentID, prof
 					continue
 				}
 				wd := worktreeWorkDirForProfile(item.result, prof)
-				sess, lerr := m.launchAgentTaskDetailed(projectID, agentID, profileID, item.title, item.prompt, wd, item.result.ExtraEnv)
+				sess, lerr := m.launchAgentTaskDetailed(projectID, agentID, profileID, item.title, item.prompt, wd, item.result.ExtraEnv, sanitizeEnv)
 				if lerr != nil {
 					if firstErr == nil {
 						firstErr = lerr
@@ -1166,8 +1231,32 @@ func (m *Module) LaunchBatchAgentTasksWithWorktreeAsync(projectID, agentID, prof
 	return nil
 }
 
-// SubmitTaskModal 提交新建任务或批量拆需求弹窗
+// SubmitTaskModal 提交新建任务或批量拆需求弹窗（启动 AI Agent 前自动检查未信任高危仓库配置）
 func (m *Module) SubmitTaskModal() error {
+	tm := &m.ws.TaskModal
+	if tm.Launching {
+		return nil
+	}
+	tm.ErrMsg = ""
+	submitted := *tm
+	scanDir := m.resolveScanDirForTask(tm.ProjectID, tm.ProfileID, tm.UseWorktree)
+	if scanDir != "" && m.maybePromptUntrustedRepoBeforeAgentLaunch(scanDir, tm.AgentID, tm.SanitizeEnv, func(sanitize bool) {
+		current := m.ws.TaskModal
+		current.Launching, current.ErrMsg = submitted.Launching, submitted.ErrMsg
+		if m.quitting || current != submitted || m.resolveScanDirForTask(submitted.ProjectID, submitted.ProfileID, submitted.UseWorktree) != scanDir {
+			if !m.quitting {
+				m.ws.TaskModal.ErrMsg = i18n.T("t_termcmd_task_changed_retry")
+			}
+			return
+		}
+		_ = m.executeTaskModalSubmit(submitted.SanitizeEnv || sanitize)
+	}) {
+		return nil
+	}
+	return m.executeTaskModalSubmit(tm.SanitizeEnv)
+}
+
+func (m *Module) executeTaskModalSubmit(sanitizeEnv bool) error {
 	tm := &m.ws.TaskModal
 	if tm.Launching {
 		return nil
@@ -1180,13 +1269,13 @@ func (m *Module) SubmitTaskModal() error {
 			return fmt.Errorf("%s", tm.ErrMsg)
 		}
 		if tm.UseWorktree {
-			if err := m.LaunchBatchAgentTasksWithWorktreeAsync(tm.ProjectID, tm.AgentID, tm.ProfileID, titles, tm.AutoGrid, tm.WorktreeCopyEnv, tm.WorktreePortOffset); err != nil {
+			if err := m.launchBatchAgentTasksWithWorktreeAsync(tm.ProjectID, tm.AgentID, tm.ProfileID, titles, tm.AutoGrid, tm.WorktreeCopyEnv, tm.WorktreePortOffset, sanitizeEnv); err != nil {
 				tm.ErrMsg = i18n.FormatError(err)
 				return err
 			}
 			return nil
 		}
-		if _, err := m.LaunchBatchAgentTasks(tm.ProjectID, tm.AgentID, tm.ProfileID, titles, tm.AutoGrid); err != nil {
+		if _, err := m.launchBatchAgentTasksWithSanitize(tm.ProjectID, tm.AgentID, tm.ProfileID, titles, tm.AutoGrid, sanitizeEnv); err != nil {
 			tm.ErrMsg = i18n.FormatError(err)
 			return err
 		}
@@ -1195,13 +1284,13 @@ func (m *Module) SubmitTaskModal() error {
 		return nil
 	}
 	if tm.UseWorktree {
-		if err := m.launchSingleTaskWithWorktreeAsync(tm.ProjectID, tm.AgentID, tm.ProfileID, tm.Title, tm.TaskPrompt, tm.WorktreeCopyEnv, tm.WorktreePortOffset); err != nil {
+		if err := m.launchSingleTaskWithWorktreeAsync(tm.ProjectID, tm.AgentID, tm.ProfileID, tm.Title, tm.TaskPrompt, tm.WorktreeCopyEnv, tm.WorktreePortOffset, sanitizeEnv); err != nil {
 			tm.ErrMsg = i18n.FormatError(err)
 			return err
 		}
 		return nil
 	}
-	if _, err := m.launchAgentTaskDetailed(tm.ProjectID, tm.AgentID, tm.ProfileID, tm.Title, tm.TaskPrompt, "", nil); err != nil {
+	if _, err := m.launchAgentTaskDetailed(tm.ProjectID, tm.AgentID, tm.ProfileID, tm.Title, tm.TaskPrompt, "", nil, sanitizeEnv); err != nil {
 		tm.ErrMsg = i18n.FormatError(err)
 		return err
 	}
@@ -1467,6 +1556,7 @@ func (m *Module) onTerminalPaneTitle(sessID, title string) {
 		sess.AttentionReason = ""
 		sess.AttentionKind = ""
 		sess.LastOutputAt = now
+		m.syncTickHints()
 		return
 	}
 	if state == "attention" {
@@ -1474,6 +1564,7 @@ func (m *Module) onTerminalPaneTitle(sessID, title string) {
 		if kind == "ready" {
 			if prev != "working" && !sess.WorkCyclePending {
 				sess.Activity = "idle"
+				m.syncTickHints()
 				return
 			}
 			sess.WorkCyclePending = false
@@ -1496,6 +1587,7 @@ func (m *Module) onTerminalPaneTitle(sessID, title string) {
 				m.emitTerminalGentleReminder(sess, kind, "", reason, true)
 			}
 		}
+		m.syncTickHints()
 	}
 }
 
@@ -1521,6 +1613,7 @@ func (m *Module) onTerminalPaneBell(sessID, reason string) {
 		sess.Activity = "idle"
 	}
 	m.emitTerminalGentleReminder(sess, "bell", "", msg, focusedNow)
+	m.syncTickHints()
 }
 
 func (m *Module) onTerminalPaneNotify(sessID, title, body string) {
@@ -1547,6 +1640,126 @@ func (m *Module) onTerminalPaneNotify(sessID, title, body string) {
 		sess.Activity = "idle"
 	}
 	m.emitTerminalGentleReminder(sess, "notify", t, b, focusedNow)
+	m.syncTickHints()
+}
+
+func (m *Module) onTerminalPaneProgramStatus(sessID string, pane *terminalPane, rep termkit.ProgramStatusReport) {
+	sess := m.findTerminalSession(sessID)
+	if sess == nil || sess.IsService {
+		return
+	}
+	if pane == nil {
+		pane = sess.activePane()
+	}
+	sess.RadarRevision++
+	now := time.Now()
+	switch rep.State {
+	case termkit.ProgramStatusWorking:
+		if pane != nil {
+			pane.ActivityHint = "working"
+			if rep.HasProgress {
+				pane.Progress = termkit.ProgressReport{State: termkit.ProgressNormal, Percent: rep.Progress}
+				m.syncTaskbarProgress()
+			}
+		}
+		sess.Activity = "working"
+		sess.EverWorked = true
+		sess.WorkCyclePending = true
+		sess.NeedsAttention = false
+		sess.AttentionReason = ""
+		sess.AttentionKind = ""
+		sess.LastOutputAt = now
+		m.syncTickHints()
+
+	case termkit.ProgramStatusWaiting:
+		if pane != nil {
+			pane.ActivityHint = "attention"
+		}
+		sess.WorkCyclePending = false
+		focusedNow := m.isSessionDirectlyFocused(sess.ID)
+		reason := firstNonEmpty(rep.Summary(), i18n.T("t_termcmd_radar_waiting_reason"))
+		if !focusedNow {
+			sess.Activity = "attention"
+			sess.NeedsAttention = true
+			sess.AttentionKind = "action_required"
+			sess.AttentionReason = reason
+			sess.AttentionAt = now
+			m.emitTerminalGentleReminder(sess, "action_required", rep.Title, rep.Message, false)
+		} else {
+			sess.Activity = "idle"
+			m.emitTerminalGentleReminder(sess, "action_required", rep.Title, rep.Message, true)
+		}
+		m.syncTickHints()
+
+	case termkit.ProgramStatusDone:
+		if pane != nil {
+			pane.ActivityHint = "attention"
+			if pane.Progress.State != termkit.ProgressCleared {
+				pane.Progress = termkit.ProgressReport{}
+				m.syncTaskbarProgress()
+			}
+		}
+		prev := sess.Activity
+		if prev != "working" && !sess.WorkCyclePending {
+			sess.Activity = "idle"
+			m.syncTickHints()
+			return
+		}
+		sess.WorkCyclePending = false
+		focusedNow := m.isSessionDirectlyFocused(sess.ID)
+		reason := firstNonEmpty(rep.Summary(), i18n.T("t_termcmd_radar_ready_reason"))
+		if !focusedNow {
+			sess.Activity = "attention"
+			sess.NeedsAttention = true
+			sess.AttentionKind = "ready"
+			sess.AttentionReason = reason
+			sess.AttentionAt = now
+			m.emitTerminalGentleReminder(sess, "ready", rep.Title, rep.Message, false)
+		} else {
+			sess.Activity = "idle"
+			if prev == "working" {
+				m.emitTerminalGentleReminder(sess, "ready", rep.Title, rep.Message, true)
+			}
+		}
+		m.syncTickHints()
+
+	case termkit.ProgramStatusError:
+		if pane != nil {
+			pane.ActivityHint = "attention"
+			if pane.Progress.State != termkit.ProgressCleared {
+				pane.Progress = termkit.ProgressReport{State: termkit.ProgressError, Percent: max(pane.Progress.Percent, 10)}
+				m.syncTaskbarProgress()
+			}
+		}
+		sess.WorkCyclePending = false
+		focusedNow := m.isSessionDirectlyFocused(sess.ID)
+		reason := firstNonEmpty(rep.Summary(), i18n.T("t_term_alert_desc_exit"))
+		if !focusedNow {
+			sess.Activity = "attention"
+			sess.NeedsAttention = true
+			sess.AttentionKind = "exit_error"
+			sess.AttentionReason = reason
+			sess.AttentionAt = now
+			m.emitTerminalGentleReminder(sess, "exit_error", rep.Title, rep.Message, false)
+		} else {
+			sess.Activity = "idle"
+			m.emitTerminalGentleReminder(sess, "exit_error", rep.Title, rep.Message, true)
+		}
+		m.syncTickHints()
+
+	case termkit.ProgramStatusIdle, termkit.ProgramStatusClear:
+		if pane != nil {
+			pane.ActivityHint = ""
+			if rep.State == termkit.ProgramStatusClear && pane.Progress.State != termkit.ProgressCleared {
+				pane.Progress = termkit.ProgressReport{}
+				m.syncTaskbarProgress()
+			}
+		}
+		if !hasExplicitTerminalAlert(sess) && sess.Activity == "working" {
+			sess.Activity = "idle"
+		}
+		m.syncTickHints()
+	}
 }
 
 func (m *Module) onTerminalPaneExit(sessID string, code int) {
@@ -1573,6 +1786,7 @@ func (m *Module) onTerminalPaneExit(sessID string, code int) {
 		sess.AttentionReason = i18n.Tf("t_termcmd_radar_exited_error", i18n.Args{"code": code})
 		sess.AttentionAt = time.Now()
 		m.emitTerminalGentleReminder(sess, "exit_error", "", sess.AttentionReason, focusedNow)
+		m.syncTickHints()
 		return
 	}
 	if !focusedNow && prevWorked {
@@ -1582,6 +1796,7 @@ func (m *Module) onTerminalPaneExit(sessID string, code int) {
 		sess.AttentionAt = time.Now()
 		m.emitTerminalGentleReminder(sess, "exit_ok", "", sess.AttentionReason, false)
 	}
+	m.syncTickHints()
 }
 
 func (m *Module) isSessionDirectlyFocused(sessID string) bool {
@@ -1607,6 +1822,7 @@ func (m *Module) MarkSessionSeen(sess *terminalSession) {
 	if sess.Activity == "attention" {
 		sess.Activity = "idle"
 	}
+	m.syncTickHints()
 }
 
 // AttentionTerminalCount 返回当前等待用户处理的并发 Agent 会话数（默认仅统计明确未读提醒；开启静默兼容模式时包含 idle）
@@ -1644,22 +1860,30 @@ func (m *Module) JumpToNextAttentionTerminal() bool {
 }
 
 type radarTarget struct {
-	sess     *terminalSession
-	pane     *terminalPane
-	revision uint64
-	sessID   string
-	term     *terminal.Terminal
-	textFn   func() string
+	sess       *terminalSession
+	pane       *terminalPane
+	revision   uint64
+	sessID     string
+	term       *terminal.Terminal
+	preview    *terminalOutputPreview
+	previewSeq uint64
+	unchanged  bool
+	lastHash   uint64
+	lastLen    int
+	textFn     func() string
 }
 
 type radarSample struct {
-	sess     *terminalSession
-	pane     *terminalPane
-	term     *terminal.Terminal
-	revision uint64
-	sessID   string
-	hash     uint64
-	length   int
+	sess       *terminalSession
+	pane       *terminalPane
+	term       *terminal.Terminal
+	preview    *terminalOutputPreview
+	previewSeq uint64
+	hasPreview bool
+	revision   uint64
+	sessID     string
+	hash       uint64
+	length     int
 }
 
 func (m *Module) dispatchTerminalRadarUI(fn func()) {
@@ -1677,7 +1901,36 @@ func (m *Module) collectTerminalRadarTargetsLocked() []radarTarget {
 		if ap == nil || !ap.Running || ap.Exited {
 			continue
 		}
-		if ap.Term != nil {
+		if ap.OutputPreview != nil {
+			curSeq := ap.OutputPreview.Seq()
+			if s.RadarPane == ap && s.RadarHasPreviewSeq && curSeq == s.LastPreviewSeq {
+				if s.Activity != "working" {
+					// Output sequence unchanged and not waiting for 4s silence transition: skip completely (0 B/op, 0 C-FFI).
+					continue
+				}
+				snap = append(snap, radarTarget{
+					sessID:     s.ID,
+					sess:       s,
+					pane:       ap,
+					revision:   s.RadarRevision,
+					term:       ap.Term,
+					preview:    ap.OutputPreview,
+					previewSeq: curSeq,
+					unchanged:  true,
+					lastHash:   s.LastTextHash,
+					lastLen:    s.LastTextLen,
+				})
+				continue
+			}
+			snap = append(snap, radarTarget{
+				sessID:   s.ID,
+				sess:     s,
+				pane:     ap,
+				revision: s.RadarRevision,
+				term:     ap.Term,
+				preview:  ap.OutputPreview,
+			})
+		} else if ap.Term != nil {
 			term := ap.Term
 			snap = append(snap, radarTarget{sessID: s.ID, sess: s, pane: ap, revision: s.RadarRevision, term: term, textFn: term.Text})
 		} else if m.ws.RadarUpdateUI != nil && len(ap.DemoLines) > 0 {
@@ -1699,6 +1952,38 @@ func (m *Module) sampleTerminalRadarTargets(targets []radarTarget) []radarSample
 	samples := make([]radarSample, 0, len(targets))
 	strictIdle := m.ws.ForceStrictIdleMode
 	for _, t := range targets {
+		if t.unchanged {
+			samples = append(samples, radarSample{
+				sess:       t.sess,
+				pane:       t.pane,
+				term:       t.term,
+				preview:    t.preview,
+				previewSeq: t.previewSeq,
+				hasPreview: t.preview != nil,
+				revision:   t.revision,
+				sessID:     t.sessID,
+				hash:       t.lastHash,
+				length:     t.lastLen,
+			})
+			continue
+		}
+		if t.preview != nil {
+			txt, seq := t.preview.Snapshot()
+			h, normLen := fnv64aNormalizedTail(ansi.Strip(txt), 2048)
+			samples = append(samples, radarSample{
+				sess:       t.sess,
+				pane:       t.pane,
+				term:       t.term,
+				preview:    t.preview,
+				previewSeq: seq,
+				hasPreview: true,
+				revision:   t.revision,
+				sessID:     t.sessID,
+				hash:       h,
+				length:     normLen,
+			})
+			continue
+		}
 		if t.textFn == nil {
 			continue
 		}
@@ -1769,7 +2054,7 @@ func (m *Module) applyTerminalRadarSamples(samples []radarSample, now time.Time)
 			continue
 		}
 		ap := sess.activePane()
-		if ap == nil || ap != sm.pane || ap.Term != sm.term || !ap.Running || ap.Exited {
+		if ap == nil || ap != sm.pane || ap.Term != sm.term || ap.OutputPreview != sm.preview || !ap.Running || ap.Exited {
 			continue
 		}
 		sess.RadarRevision++
@@ -1777,6 +2062,12 @@ func (m *Module) applyTerminalRadarSamples(samples []radarSample, now time.Time)
 			sess.RadarPane = ap
 			sess.LastTextHash = 0
 			sess.LastTextLen = 0
+			sess.LastPreviewSeq = 0
+			sess.RadarHasPreviewSeq = false
+		}
+		if sm.hasPreview {
+			sess.LastPreviewSeq = sm.previewSeq
+			sess.RadarHasPreviewSeq = true
 		}
 		if sess.LastTextHash == 0 && sess.LastTextLen == 0 {
 			sess.LastTextHash = sm.hash
@@ -1830,6 +2121,7 @@ func (m *Module) applyTerminalRadarSamples(samples []radarSample, now time.Time)
 			}
 		}
 	}
+	m.syncTickHints()
 }
 
 func fnv64aTail(s string, maxTail int) uint64 {
@@ -2054,6 +2346,7 @@ func (m *Module) prependArchiveRecord(rec termkit.ArchivedConversation) {
 	if len(m.ws.Archives) > 200 {
 		m.ws.Archives = m.ws.Archives[:200]
 	}
+	m.bumpArchivesRev()
 	m.saveTerminalArchivesAsync()
 }
 
@@ -2099,6 +2392,7 @@ func (m *Module) DeleteArchivedConversation(arcID string) {
 		}
 	}
 	m.ws.Archives = kept
+	m.bumpArchivesRev()
 	if m.ws.ArchiveViewModal.Open && m.ws.ArchiveViewModal.Item.ID == arcID {
 		m.ws.ArchiveViewModal.Open = false
 	}
@@ -2112,6 +2406,7 @@ func (m *Module) ClearArchivedConversations() {
 		}
 	}
 	m.ws.Archives = nil
+	m.bumpArchivesRev()
 	m.ws.ArchiveViewModal.Open = false
 	m.saveTerminalArchivesAsync()
 	m.toast(i18n.T("t_termcmd_toast_archive_cleared"), "", "info")

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/url"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -56,20 +55,26 @@ var codexReservedProviders = map[string]bool{
 
 var (
 	visualConfigReaders = map[string]func(DiscoveredAgent) VisualConfig{
-		"claude":      readClaudeVisual,
-		"codex":       readCodexVisual,
-		"gemini":      readGeminiVisual,
-		"grokbuild":   readGrokVisual,
-		"opencode":    readOpenCodeVisual,
-		"antigravity": readAntigravityVisual,
+		"claude":           readClaudeVisual,
+		"codex":            readCodexVisual,
+		"codex_desktop":    readCodexVisual,
+		"gemini":           readGeminiVisual,
+		"grokbuild":        readGrokVisual,
+		"opencode":         readOpenCodeVisual,
+		"opencode_desktop": readOpenCodeVisual,
+		"antigravity":      readAntigravityVisual,
+		"antigravity_cli":  readAntigravityVisual,
 	}
 	visualConfigWriters = map[string]func(DiscoveredAgent, VisualConfig, string, int) error{
-		"claude":      applyClaudeVisual,
-		"codex":       applyCodexVisual,
-		"gemini":      applyGeminiVisual,
-		"grokbuild":   applyGrokVisual,
-		"opencode":    applyOpenCodeVisual,
-		"antigravity": applyAntigravityVisual,
+		"claude":           applyClaudeVisual,
+		"codex":            applyCodexVisual,
+		"codex_desktop":    applyCodexVisual,
+		"gemini":           applyGeminiVisual,
+		"grokbuild":        applyGrokVisual,
+		"opencode":         applyOpenCodeVisual,
+		"opencode_desktop": applyOpenCodeVisual,
+		"antigravity":      applyAntigravityVisual,
+		"antigravity_cli":  applyAntigravityVisual,
 	}
 )
 
@@ -140,6 +145,7 @@ func SaveRawConfig(agentID, path string, format formats.Format, content string, 
 	if err := appcfg.AtomicWriteFile(cleanPath, []byte(content), 0o600); err != nil {
 		return i18n.NewError("t_err_mapper_write_failed", "Failed to write configuration file", nil, err)
 	}
+	InvalidateAgentFileCache(cleanPath)
 	return nil
 }
 
@@ -218,7 +224,7 @@ func LooksLikeLocalGatewayEndpoint(baseURL, apiKey, gatewayURL, gatewayKey strin
 
 func readClaudeVisual(agent DiscoveredAgent) VisualConfig {
 	path := resolveRolePath(agent, "settings")
-	raw, err := os.ReadFile(path)
+	raw, err := readAgentConfigFile(agent, path)
 	if err != nil {
 		return VisualConfig{}
 	}
@@ -283,7 +289,7 @@ func applyClaudeVisual(agent DiscoveredAgent, visual VisualConfig, snapDir strin
 	if path == "" {
 		return i18n.NewError("t_err_mapper_claude_path_not_found", "Claude Code configuration file path not found", nil, nil)
 	}
-	src := readFileOrDefault(path, "{}\n")
+	src := readAgentConfigOrDefault(agent, path, "{}\n")
 	obj, err := formats.ParseJSONObject(src)
 	if err != nil {
 		return i18n.NewError("t_err_mapper_claude_parse_failed", "Failed to parse Claude settings.json", nil, err)
@@ -371,7 +377,7 @@ func applyClaudeVisual(agent DiscoveredAgent, visual VisualConfig, snapDir strin
 	if err != nil {
 		return err
 	}
-	return SaveRawConfig(agent.Spec.ID, path, formats.FormatJSON, out, snapDir, maxSnaps)
+	return saveAgentConfigFile(agent, path, formats.FormatJSON, out, snapDir, maxSnaps)
 }
 
 // --- Codex CLI 读写映射 ---
@@ -381,7 +387,7 @@ func readCodexVisual(agent DiscoveredAgent) VisualConfig {
 	configPath := resolveRolePath(agent, "config")
 	var provider map[string]any
 	providerID := ""
-	if raw, err := os.ReadFile(configPath); err == nil {
+	if raw, err := readAgentConfigFile(agent, configPath); err == nil {
 		if doc, err := formats.ParseTOML(string(raw)); err == nil {
 			v.Model = stringField(doc, "model")
 			providerID = stringField(doc, "model_provider")
@@ -408,7 +414,7 @@ func readCodexVisual(agent DiscoveredAgent) VisualConfig {
 		v.AuthMode = "none"
 		return v
 	}
-	if raw, err := os.ReadFile(resolveCodexAuthPath(agent, configPath)); err == nil {
+	if raw, err := readAgentConfigFile(agent, resolveCodexAuthPath(agent, configPath)); err == nil {
 		if obj, err := formats.ParseJSONObject(string(raw)); err == nil {
 			v.APIKey = stringField(obj, "OPENAI_API_KEY")
 			v.AuthMode = stringField(obj, "auth_mode")
@@ -429,7 +435,7 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 	if configPath == "" {
 		return i18n.NewError("t_err_mapper_codex_path_not_found", "Codex config.toml path not found", nil, nil)
 	}
-	tomlSrc := readFileOrDefault(configPath, "")
+	tomlSrc := readAgentConfigOrDefault(agent, configPath, "")
 	parsed, err := formats.ParseTOML(tomlSrc)
 	if err != nil {
 		return i18n.NewError("t_err_mapper_codex_parse_failed", "Failed to parse Codex config.toml", nil, err)
@@ -470,7 +476,7 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 				return err
 			}
 		}
-		return SaveRawConfig(agent.Spec.ID, configPath, formats.FormatTOML, tomlSrc, snapDir, maxSnaps)
+		return saveAgentConfigFile(agent, configPath, formats.FormatTOML, tomlSrc, snapDir, maxSnaps)
 	}
 
 	if baseURL != "" {
@@ -501,6 +507,14 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 		tomlSrc, err = formats.PatchTOMLKey(tomlSrc, tablePath, "base_url", baseURL)
 		if err != nil {
 			return err
+		}
+		// 切换自定义 base_url 时同步更新已有的 model_catalog_url，避免模型目录仍指向旧分组或旧中转地址
+		if endpointChanged && existingTable != nil && stringField(existingTable, "model_catalog_url") != "" {
+			catalogURL := strings.TrimRight(baseURL, "/") + "/models"
+			tomlSrc, err = formats.PatchTOMLKey(tomlSrc, tablePath, "model_catalog_url", catalogURL)
+			if err != nil {
+				return err
+			}
 		}
 		// 写入自定义 model_provider 时移除遗留顶层 openai_base_url，避免冲突
 		if stringField(parsed, "openai_base_url") != "" {
@@ -555,7 +569,7 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 	files := []ConfigProfileFile{{Role: "config", Format: formats.FormatTOML, Exists: true, Content: tomlSrc}}
 	if replaceAuth && (baseURL == "" || authMode != "none") {
 		authPath := resolveCodexAuthPath(agent, configPath)
-		authSrc := readFileOrDefault(authPath, "{}\n")
+		authSrc := readAgentConfigOrDefault(agent, authPath, "{}\n")
 		authObj, aerr := formats.ParseJSONObject(authSrc)
 		if aerr != nil {
 			return i18n.NewError("t_err_mapper_codex_auth_parse_failed", "Failed to parse Codex auth.json", nil, aerr)
@@ -595,7 +609,7 @@ func resolveCodexAuthPath(agent DiscoveredAgent, configPath string) string {
 func readGeminiVisual(agent DiscoveredAgent) VisualConfig {
 	var v VisualConfig
 	envPath := resolveRolePath(agent, "env")
-	if raw, err := os.ReadFile(envPath); err == nil {
+	if raw, err := readAgentConfigFile(agent, envPath); err == nil {
 		envMap := formats.ParseEnv(string(raw))
 		v.APIKey = envMap["GEMINI_API_KEY"]
 		if v.APIKey == "" {
@@ -617,7 +631,7 @@ func readGeminiVisual(agent DiscoveredAgent) VisualConfig {
 	}
 
 	settingsPath := resolveGeminiSettingsPath(agent, envPath)
-	if raw, err := os.ReadFile(settingsPath); err == nil {
+	if raw, err := readAgentConfigFile(agent, settingsPath); err == nil {
 		if obj, perr := formats.ParseJSONObject(string(raw)); perr == nil {
 			if sec := mapField(obj, "security"); sec != nil {
 				if auth := mapField(sec, "auth"); auth != nil {
@@ -648,7 +662,7 @@ func applyGeminiVisual(agent DiscoveredAgent, visual VisualConfig, snapDir strin
 	if envPath == "" {
 		return i18n.NewError("t_err_mapper_gemini_env_not_found", "Gemini .env path not found", nil, nil)
 	}
-	envSrc := readFileOrDefault(envPath, "")
+	envSrc := readAgentConfigOrDefault(agent, envPath, "")
 	updates := map[string]string{}
 	var deletes []string
 
@@ -677,13 +691,13 @@ func applyGeminiVisual(agent DiscoveredAgent, visual VisualConfig, snapDir strin
 	}
 
 	patchedEnv := formats.PatchEnv(envSrc, updates, deletes)
-	if err := SaveRawConfig(agent.Spec.ID, envPath, formats.FormatEnv, patchedEnv, snapDir, maxSnaps); err != nil {
+	if err := saveAgentConfigFile(agent, envPath, formats.FormatEnv, patchedEnv, snapDir, maxSnaps); err != nil {
 		return err
 	}
 
 	settingsPath := resolveGeminiSettingsPath(agent, envPath)
 	if settingsPath != "" {
-		settingsSrc := readFileOrDefault(settingsPath, "{}\n")
+		settingsSrc := readAgentConfigOrDefault(agent, settingsPath, "{}\n")
 		obj, err := formats.ParseJSONObject(settingsSrc)
 		if err != nil {
 			return i18n.NewError("t_err_mapper_gemini_settings_parse_failed", "Failed to parse Gemini settings.json", nil, err)
@@ -718,7 +732,7 @@ func applyGeminiVisual(agent DiscoveredAgent, visual VisualConfig, snapDir strin
 		if merr != nil {
 			return merr
 		}
-		if err := SaveRawConfig(agent.Spec.ID, settingsPath, formats.FormatJSON, out, snapDir, maxSnaps); err != nil {
+		if err := saveAgentConfigFile(agent, settingsPath, formats.FormatJSON, out, snapDir, maxSnaps); err != nil {
 			return err
 		}
 	}
@@ -739,7 +753,7 @@ func resolveGeminiSettingsPath(agent DiscoveredAgent, envPath string) string {
 
 func readGrokVisual(agent DiscoveredAgent) VisualConfig {
 	path := resolveRolePath(agent, "config")
-	raw, err := os.ReadFile(path)
+	raw, err := readAgentConfigFile(agent, path)
 	if err != nil {
 		return VisualConfig{AuthMode: "oauth"}
 	}
@@ -801,7 +815,7 @@ func applyGrokVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string,
 	if path == "" {
 		return i18n.NewError("t_err_mapper_grok_path_not_found", "Grok Build config.toml path not found", nil, nil)
 	}
-	tomlSrc := readFileOrDefault(path, "")
+	tomlSrc := readAgentConfigOrDefault(agent, path, "")
 	parsed, err := formats.ParseTOML(tomlSrc)
 	if err != nil {
 		return i18n.NewError("t_err_mapper_grok_parse_failed", "Failed to parse Grok Build config.toml", nil, err)
@@ -828,7 +842,7 @@ func applyGrokVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string,
 		if err != nil {
 			return err
 		}
-		return SaveRawConfig(agent.Spec.ID, path, formats.FormatTOML, tomlSrc, snapDir, maxSnaps)
+		return saveAgentConfigFile(agent, path, formats.FormatTOML, tomlSrc, snapDir, maxSnaps)
 	}
 
 	profileName := existingProfile
@@ -898,14 +912,14 @@ func applyGrokVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string,
 		}
 	}
 
-	return SaveRawConfig(agent.Spec.ID, path, formats.FormatTOML, tomlSrc, snapDir, maxSnaps)
+	return saveAgentConfigFile(agent, path, formats.FormatTOML, tomlSrc, snapDir, maxSnaps)
 }
 
 // --- OpenCode 读写映射 ---
 
 func readOpenCodeVisual(agent DiscoveredAgent) VisualConfig {
 	path := resolveRolePath(agent, "config")
-	raw, err := os.ReadFile(path)
+	raw, err := readAgentConfigFile(agent, path)
 	if err != nil {
 		return VisualConfig{}
 	}
@@ -997,7 +1011,7 @@ func readOpenCodeVisual(agent DiscoveredAgent) VisualConfig {
 	// 若主配置未内联密钥，回退检查 ~/.local/share/opencode/auth.json
 	if v.APIKey == "" && providerID != "" {
 		if authFile, ok := agent.FileByRole("auth"); ok && authFile.AbsPath != "" {
-			if authRaw, aerr := os.ReadFile(authFile.AbsPath); aerr == nil {
+			if authRaw, aerr := readAgentConfigFile(agent, authFile.AbsPath); aerr == nil {
 				if authObj, perr := formats.ParseJSONObject(string(authRaw)); perr == nil {
 					if pAuth := mapField(authObj, providerID); pAuth != nil {
 						v.APIKey = firstNonEmpty(
@@ -1018,7 +1032,7 @@ func applyOpenCodeVisual(agent DiscoveredAgent, visual VisualConfig, snapDir str
 	if path == "" {
 		return i18n.NewError("t_err_mapper_opencode_path_not_found", "OpenCode configuration file path not found", nil, nil)
 	}
-	src := readFileOrDefault(path, "{\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n")
+	src := readAgentConfigOrDefault(agent, path, "{\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n")
 	obj, err := formats.ParseJSONObject(src)
 	if err != nil {
 		return i18n.NewError("t_err_mapper_opencode_parse_failed", "Failed to parse OpenCode configuration", nil, err)
@@ -1146,7 +1160,7 @@ func applyOpenCodeVisual(agent DiscoveredAgent, visual VisualConfig, snapDir str
 	if strings.HasSuffix(strings.ToLower(path), ".jsonc") || formats.HasJSONCComments(cur) {
 		saveFmt = formats.FormatJSONC
 	}
-	return SaveRawConfig(agent.Spec.ID, path, saveFmt, cur, snapDir, maxSnaps)
+	return saveAgentConfigFile(agent, path, saveFmt, cur, snapDir, maxSnaps)
 }
 
 func deleteJSONPathIfPresent(src string, path []string) (string, error) {
@@ -1232,7 +1246,7 @@ func firstOpenCodeProviderID(v2Providers, v1Providers map[string]any) string {
 func readAntigravityVisual(agent DiscoveredAgent) VisualConfig {
 	var v VisualConfig
 	gwPath := resolveRolePath(agent, "gateway")
-	if raw, err := os.ReadFile(gwPath); err == nil {
+	if raw, err := readAgentConfigFile(agent, gwPath); err == nil {
 		if obj, perr := formats.ParseJSONObject(string(raw)); perr == nil {
 			if gw := mapField(obj, "gateway"); gw != nil {
 				v.BaseURL = stringField(gw, "url")
@@ -1249,7 +1263,7 @@ func readAntigravityVisual(agent DiscoveredAgent) VisualConfig {
 	}
 	if v.Model == "" {
 		if settingsFile, ok := agent.FileByRole("settings"); ok && settingsFile.AbsPath != "" {
-			if raw, err := os.ReadFile(settingsFile.AbsPath); err == nil {
+			if raw, err := readAgentConfigFile(agent, settingsFile.AbsPath); err == nil {
 				if obj, perr := formats.ParseJSONObject(string(raw)); perr == nil {
 					v.Model = stringField(obj, "model")
 				}
@@ -1264,7 +1278,7 @@ func applyAntigravityVisual(agent DiscoveredAgent, visual VisualConfig, snapDir 
 	if gwPath == "" {
 		return i18n.NewError("t_err_mapper_antigravity_path_not_found", "Antigravity config.json path not found", nil, nil)
 	}
-	src := readFileOrDefault(gwPath, "{}\n")
+	src := readAgentConfigOrDefault(agent, gwPath, "{}\n")
 	obj, err := formats.ParseJSONObject(src)
 	if err != nil {
 		return i18n.NewError("t_err_mapper_antigravity_parse_failed", "Failed to parse Antigravity config.json", nil, err)
@@ -1306,7 +1320,7 @@ func applyAntigravityVisual(agent DiscoveredAgent, visual VisualConfig, snapDir 
 	if err != nil {
 		return err
 	}
-	return SaveRawConfig(agent.Spec.ID, gwPath, formats.FormatJSON, out, snapDir, maxSnaps)
+	return saveAgentConfigFile(agent, gwPath, formats.FormatJSON, out, snapDir, maxSnaps)
 }
 
 // --- 通用 JSON/JSONC/TOML/YAML/.env 回退读写 ---
@@ -1316,7 +1330,7 @@ func readGenericVisual(agent DiscoveredAgent) VisualConfig {
 	if !ok || pf.AbsPath == "" {
 		return VisualConfig{}
 	}
-	raw, err := os.ReadFile(pf.AbsPath)
+	raw, err := readAgentConfigFile(agent, pf.AbsPath)
 	if err != nil {
 		return VisualConfig{}
 	}
@@ -1366,7 +1380,7 @@ func applyGenericVisual(agent DiscoveredAgent, visual VisualConfig, snapDir stri
 	if fmtType == "" {
 		fmtType = formats.Detect(pf.AbsPath)
 	}
-	src := readFileOrDefault(pf.AbsPath, "")
+	src := readAgentConfigOrDefault(agent, pf.AbsPath, "")
 
 	switch fmtType {
 	case formats.FormatJSON, formats.FormatJSONC:
@@ -1396,7 +1410,7 @@ func applyGenericVisual(agent DiscoveredAgent, visual VisualConfig, snapDir stri
 				return err
 			}
 		}
-		return SaveRawConfig(agent.Spec.ID, pf.AbsPath, fmtType, cur, snapDir, maxSnaps)
+		return saveAgentConfigFile(agent, pf.AbsPath, fmtType, cur, snapDir, maxSnaps)
 
 	case formats.FormatTOML:
 		cur := src
@@ -1419,14 +1433,14 @@ func applyGenericVisual(agent DiscoveredAgent, visual VisualConfig, snapDir stri
 				return err
 			}
 		}
-		return SaveRawConfig(agent.Spec.ID, pf.AbsPath, formats.FormatTOML, cur, snapDir, maxSnaps)
+		return saveAgentConfigFile(agent, pf.AbsPath, formats.FormatTOML, cur, snapDir, maxSnaps)
 
 	case formats.FormatYAML:
 		patched, err := patchYAMLVisualForAgent(agent.Spec.ID, src, visual)
 		if err != nil {
 			return err
 		}
-		return SaveRawConfig(agent.Spec.ID, pf.AbsPath, formats.FormatYAML, patched, snapDir, maxSnaps)
+		return saveAgentConfigFile(agent, pf.AbsPath, formats.FormatYAML, patched, snapDir, maxSnaps)
 
 	case formats.FormatEnv:
 		updates := map[string]string{}
@@ -1445,7 +1459,7 @@ func applyGenericVisual(agent DiscoveredAgent, visual VisualConfig, snapDir stri
 			}
 		}
 		patched := formats.PatchEnv(src, updates, nil)
-		return SaveRawConfig(agent.Spec.ID, pf.AbsPath, formats.FormatEnv, patched, snapDir, maxSnaps)
+		return saveAgentConfigFile(agent, pf.AbsPath, formats.FormatEnv, patched, snapDir, maxSnaps)
 
 	default:
 		return i18n.NewError("t_err_mapper_visual_write_unsupported", "Format {format} does not support visual form write-back; please save raw text instead", i18n.Args{"format": fmtType}, nil)
@@ -1588,7 +1602,7 @@ func applyContinueJSONVisual(agent DiscoveredAgent, path string, fmtType formats
 	if merr != nil {
 		return merr
 	}
-	return SaveRawConfig(agent.Spec.ID, path, formats.FormatJSON, out, snapDir, maxSnaps)
+	return saveAgentConfigFile(agent, path, formats.FormatJSON, out, snapDir, maxSnaps)
 }
 
 func patchYAMLVisualForAgent(agentID, src string, visual VisualConfig) (string, error) {
@@ -2193,7 +2207,7 @@ func resolveRolePath(agent DiscoveredAgent, role string) string {
 }
 
 func readFileOrDefault(path, fallback string) string {
-	raw, err := os.ReadFile(path)
+	raw, err := readCachedFile(path)
 	if err != nil {
 		return fallback
 	}

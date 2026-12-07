@@ -1,13 +1,16 @@
 package registry
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"agent_deck/internal/core/storage"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/secret_vault"
 )
 
 // AttachCoreDBVault 将统一存储中枢的 Turso DPAPI 加密表挂载为指定数据目录的 OAuth 账号保险库后端。
@@ -67,6 +70,96 @@ func (ad *coreDBVaultAdapter) ListSavedAccounts() ([]SavedOAuthAccount, error) {
 	return out, nil
 }
 
+// ListSavedAccountMetas 直接查询 oauth_accounts 元数据列（跳过 files_enc），零 DPAPI 解密 RPC。
+func (ad *coreDBVaultAdapter) ListSavedAccountMetas() ([]SavedOAuthAccount, error) {
+	if ad == nil || ad.core == nil || ad.core.DB() == nil {
+		return nil, nil
+	}
+	rows, err := ad.core.DB().Query(`
+		SELECT
+			id, agent_id, agent_name, env_id, env_label, provider, account,
+			display_name, plan, auth_method, note, expires_at_ms, fingerprint,
+			saved_at_ms, last_used_at_ms
+		FROM oauth_accounts
+		ORDER BY agent_id ASC, last_used_at_ms DESC, saved_at_ms DESC, account ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []SavedOAuthAccount
+	for rows.Next() {
+		var (
+			acc                    SavedOAuthAccount
+			expMs, savedMs, usedMs int64
+		)
+		if err := rows.Scan(
+			&acc.ID, &acc.AgentID, &acc.AgentName, &acc.EnvID, &acc.EnvLabel, &acc.Provider, &acc.Account,
+			&acc.DisplayName, &acc.Plan, &acc.AuthMethod, &acc.Note, &expMs, &acc.Fingerprint,
+			&savedMs, &usedMs,
+		); err != nil {
+			return nil, err
+		}
+		if expMs > 0 {
+			acc.ExpiresAt = time.UnixMilli(expMs).UTC()
+		}
+		if savedMs > 0 {
+			acc.SavedAt = time.UnixMilli(savedMs).UTC()
+		}
+		if usedMs > 0 {
+			acc.LastUsedAt = time.UnixMilli(usedMs).UTC()
+		}
+		out = append(out, acc)
+	}
+	return out, rows.Err()
+}
+
+// GetSavedAccount 按 ID 仅解密单条账号的 files_enc，避免全表 DPAPI 解密。
+func (ad *coreDBVaultAdapter) GetSavedAccount(id string) (SavedOAuthAccount, bool, error) {
+	if ad == nil || ad.core == nil || ad.core.DB() == nil {
+		return SavedOAuthAccount{}, false, nil
+	}
+	var (
+		acc                    SavedOAuthAccount
+		expMs, savedMs, usedMs int64
+		filesEnc               string
+	)
+	err := ad.core.DB().QueryRow(`
+		SELECT
+			id, agent_id, agent_name, env_id, env_label, provider, account,
+			display_name, plan, auth_method, note, expires_at_ms, fingerprint,
+			saved_at_ms, last_used_at_ms, files_enc
+		FROM oauth_accounts
+		WHERE id = ?
+	`, id).Scan(
+		&acc.ID, &acc.AgentID, &acc.AgentName, &acc.EnvID, &acc.EnvLabel, &acc.Provider, &acc.Account,
+		&acc.DisplayName, &acc.Plan, &acc.AuthMethod, &acc.Note, &expMs, &acc.Fingerprint,
+		&savedMs, &usedMs, &filesEnc,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SavedOAuthAccount{}, false, nil
+	}
+	if err != nil {
+		return SavedOAuthAccount{}, false, err
+	}
+	if expMs > 0 {
+		acc.ExpiresAt = time.UnixMilli(expMs).UTC()
+	}
+	if savedMs > 0 {
+		acc.SavedAt = time.UnixMilli(savedMs).UTC()
+	}
+	if usedMs > 0 {
+		acc.LastUsedAt = time.UnixMilli(usedMs).UTC()
+	}
+	if filesEnc != "" {
+		if plain, derr := secretvault.UnprotectWithDomain(filesEnc, oauthVaultDomain); derr == nil && strings.TrimSpace(plain) != "" {
+			_ = json.Unmarshal([]byte(plain), &acc.Files)
+		}
+	}
+	return acc, true, nil
+}
+
 func (ad *coreDBVaultAdapter) SaveSavedAccount(acc SavedOAuthAccount) error {
 	if ad == nil || ad.core == nil {
 		return fmt.Errorf("%s", i18n.T("t_settings_storage_core_uninit"))
@@ -122,6 +215,12 @@ type unavailableVaultBackend struct {
 
 func (b *unavailableVaultBackend) ListSavedAccounts() ([]SavedOAuthAccount, error) {
 	return nil, fmt.Errorf("storage hub unavailable: %w", b.err)
+}
+func (b *unavailableVaultBackend) ListSavedAccountMetas() ([]SavedOAuthAccount, error) {
+	return nil, fmt.Errorf("storage hub unavailable: %w", b.err)
+}
+func (b *unavailableVaultBackend) GetSavedAccount(string) (SavedOAuthAccount, bool, error) {
+	return SavedOAuthAccount{}, false, fmt.Errorf("storage hub unavailable: %w", b.err)
 }
 func (b *unavailableVaultBackend) SaveSavedAccount(SavedOAuthAccount) error {
 	return fmt.Errorf("storage hub unavailable (account save blocked): %w", b.err)

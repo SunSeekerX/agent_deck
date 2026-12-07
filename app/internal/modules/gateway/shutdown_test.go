@@ -15,6 +15,7 @@ import (
 )
 
 func TestStopCancelsRequestsAndWaitsForLogHook(t *testing.T) {
+	t.Parallel()
 	for _, stream := range []bool{false, true} {
 		name := "json"
 		if stream {
@@ -130,6 +131,7 @@ func nameBool(value bool) string {
 }
 
 func TestStopLogsCanceledRequestBodyRead(t *testing.T) {
+	t.Parallel()
 	s := NewServer()
 	if err := s.Start(appcfg.GatewayConfig{ListenAddr: "127.0.0.1:0"}); err != nil {
 		t.Fatal(err)

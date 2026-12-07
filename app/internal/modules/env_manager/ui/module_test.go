@@ -19,9 +19,11 @@ import (
 	"agent_deck/internal/core/storage"
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
+	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
 	envmgr "agent_deck/internal/modules/env_manager"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -314,9 +316,9 @@ func TestHeadlessRenderAllTabsAndOverlayWithNetworkPort(t *testing.T) {
 			if tab == 3 {
 				for _, sub := range []int{0, 1, 2, 3} {
 					m.ws.VersionsSubTab = sub
-					tt := ui.NewTester(func(c *ui.Context) {
-						ui.Column(c).Fill().Children(func() {
-							m.Render(c, p)
+					tt := ui.NewTester(func() {
+						ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+							m.Render(p)
 						})
 					}, 1200, 760)
 					tt.Frame()
@@ -327,11 +329,11 @@ func TestHeadlessRenderAllTabsAndOverlayWithNetworkPort(t *testing.T) {
 				for _, sub := range []int{0, 1, 2, 3} {
 					m.ws.VarSubTab = sub
 					m.OpenNewEnvVarModal(envmgr.ScopeUser)
-					tt := ui.NewTester(func(c *ui.Context) {
-						ui.Column(c).Fill().Children(func() {
-							m.Render(c, p)
+					tt := ui.NewTester(func() {
+						ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+							m.Render(p)
 						})
-						h.Overlays().RenderAll(c, p)
+						h.Overlays().RenderAll(p)
 					}, 1200, 760)
 					tt.Frame()
 				}
@@ -341,18 +343,18 @@ func TestHeadlessRenderAllTabsAndOverlayWithNetworkPort(t *testing.T) {
 			if tab == 5 {
 				for _, sub := range []int{0, 1, 2} {
 					m.ws.CacheProjectSubTab = sub
-					tt := ui.NewTester(func(c *ui.Context) {
-						ui.Column(c).Fill().Children(func() {
-							m.Render(c, p)
+					tt := ui.NewTester(func() {
+						ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+							m.Render(p)
 						})
 					}, 1200, 760)
 					tt.Frame()
 				}
 				continue
 			}
-			tt := ui.NewTester(func(c *ui.Context) {
-				ui.Column(c).Fill().Children(func() {
-					m.Render(c, p)
+			tt := ui.NewTester(func() {
+				ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+					m.Render(p)
 				})
 			}, 1200, 760)
 			tt.Frame()
@@ -445,8 +447,8 @@ func TestBatchDeletePathEnvVarsAndGlobalPackages(t *testing.T) {
 	p := uikit.PaletteFor(false)
 	m.SetActiveTab(4)
 	m.ws.VarSubTab = 0
-	ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { m.Render(c, p) })
+	ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() { m.Render(p) })
 	}, 1200, 760).Frame()
 
 	confirmsBefore := len(h.confirms)
@@ -509,8 +511,8 @@ func TestBatchDeletePathEnvVarsAndGlobalPackages(t *testing.T) {
 	origVarCount := len(repVars.WinEnv.Vars)
 	m.SelectEnvVars(targets)
 	m.ws.VarSubTab = 1
-	ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { m.Render(c, p) })
+	ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() { m.Render(p) })
 	}, 1200, 760).Frame()
 
 	cBefore := len(h.confirms)
@@ -546,8 +548,8 @@ func TestBatchDeletePathEnvVarsAndGlobalPackages(t *testing.T) {
 	m.SetActiveTab(3)
 	m.ws.VersionsSubTab = 3
 	m.ws.GlobalPkgMgrByRT[m.ws.SelectedRuntimeID] = "npm"
-	ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { m.Render(c, p) })
+	ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() { m.Render(p) })
 	}, 1200, 760).Frame()
 
 	cBefore = len(h.confirms)
@@ -869,5 +871,200 @@ func TestEnvVarConfirmationConflictPreservesNewValue(t *testing.T) {
 				t.Fatal("missing conflict notification")
 			}
 		})
+	}
+}
+
+func TestRetainedReactivityInteractions(t *testing.T) {
+	h := newStubEnvHost(true)
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	m.RegisterOverlays(h.Overlays())
+
+	p := uikit.PaletteFor(false)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			m.Render(p)
+		})
+		h.Overlays().RenderAll(p)
+	}, 1280, 820)
+	tt.Frame()
+
+	// 1. Runtime cards: click Java (JDK) and verify reactive update in the retained tree
+	if err := tt.Click("Java (JDK)"); err != nil {
+		t.Fatalf("click Java runtime card: %v", err)
+	}
+	tt.Frame()
+	if m.SelectedRuntimeID() != "java" {
+		t.Fatalf("SelectedRuntimeID = %q, want java", m.SelectedRuntimeID())
+	}
+	if _, ok := tt.Find("JDK 17.0.16 · Oracle"); !ok {
+		t.Fatal("expected JDK 17.0.16 row rendered after selecting Java runtime")
+	}
+
+	// 2. Store tab: click Store tab and category card
+	if err := tt.Click(i18n.T("t_env_tab_store")); err != nil {
+		t.Fatalf("click store tab: %v", err)
+	}
+	tt.Frame()
+	if m.ActiveTab() != 6 {
+		t.Fatalf("ActiveTab = %d, want 6", m.ActiveTab())
+	}
+	cats := envmgr.DevStoreCategories()
+	if len(cats) > 0 {
+		if err := tt.Click(i18n.T(cats[0].LabelKey)); err != nil {
+			t.Fatalf("click store category %s: %v", cats[0].ID, err)
+		}
+		tt.Frame()
+		if m.ws.StoreCategory != cats[0].ID {
+			t.Fatalf("StoreCategory = %q, want %q", m.ws.StoreCategory, cats[0].ID)
+		}
+	}
+
+	// 3. Env Vars & PATH tab: toggle PATH checkbox, open EnvVar modal, type, switch scope without losing input, save
+	if err := tt.Click(i18n.T("t_env_tab_env_vars")); err != nil {
+		t.Fatalf("click env vars tab: %v", err)
+	}
+	tt.Frame()
+	if m.ActiveTab() != 4 {
+		t.Fatalf("ActiveTab = %d, want 4", m.ActiveTab())
+	}
+	rep, _ := m.currentEnvReport()
+	if len(rep.WinEnv.PathItems) > 0 {
+		firstPathRaw := rep.WinEnv.PathItems[0].Raw
+		if err := tt.Click(firstPathRaw); err != nil {
+			t.Fatalf("click PATH item checkbox %q: %v", firstPathRaw, err)
+		}
+		tt.Frame()
+		if got := len(m.SelectedPathItems(rep.WinEnv)); got != 1 {
+			t.Fatalf("selected PATH items after checkbox click = %d, want 1", got)
+		}
+	}
+	if err := tt.Click(i18n.T("t_env_vars_btn_add_var")); err != nil {
+		t.Fatalf("click add env var button: %v", err)
+	}
+	tt.Frame()
+	if !m.ws.VarModal.Open {
+		t.Fatal("expected env var modal to open after clicking add button")
+	}
+	nameLblRect, ok := tt.Find(i18n.T("t_env_modal_name"))
+	if !ok {
+		t.Fatal("expected modal name field label")
+	}
+	tt.ClickAt(ui.Point{X: nameLblRect.X + 40, Y: nameLblRect.Y + nameLblRect.H + 18})
+	if active, _ := tt.TextInputActive(); !active {
+		t.Fatal("expected name text input active after clicking input box")
+	}
+	tt.Type("MYGO_TEST_VAR")
+	valLblRect, ok := tt.Find(i18n.T("t_env_modal_value"))
+	if !ok {
+		t.Fatal("expected modal value field label")
+	}
+	tt.ClickAt(ui.Point{X: valLblRect.X + 40, Y: valLblRect.Y + valLblRect.H + 18})
+	if active, _ := tt.TextInputActive(); !active {
+		t.Fatal("expected value text input active after clicking input box")
+	}
+	tt.Type("hello-1.0")
+	// Resize window while modal is open to verify reactive coreModalWidth
+	tt.Resize(960, 760)
+	tt.Frame()
+	// Switch RegType inside modal and verify typed inputs remain intact
+	if err := tt.Click("REG_EXPAND_SZ"); err != nil {
+		t.Fatalf("click REG_EXPAND_SZ chip: %v", err)
+	}
+	tt.Frame()
+	if m.ws.VarModal.Name != "MYGO_TEST_VAR" || m.ws.VarModal.Value != "hello-1.0" {
+		t.Fatalf("modal inputs lost after chip click: name=%q val=%q", m.ws.VarModal.Name, m.ws.VarModal.Value)
+	}
+	if err := tt.Click(i18n.T("t_env_modal_btn_save")); err != nil {
+		t.Fatalf("click modal save: %v", err)
+	}
+	tt.Frame()
+	if m.ws.VarModal.Open {
+		t.Fatal("expected env var modal closed after save")
+	}
+	rep, _ = m.currentEnvReport()
+	foundSaved := false
+	for _, v := range rep.WinEnv.Vars {
+		if v.Name == "MYGO_TEST_VAR" && v.Value == "hello-1.0" && v.RegType == "REG_EXPAND_SZ" {
+			foundSaved = true
+		}
+	}
+	if !foundSaved {
+		t.Fatal("expected MYGO_TEST_VAR saved from modal interaction")
+	}
+
+	// 4. Snapshots sub-tab: switch to Snapshots and trigger restore confirmation
+	snapSubLbl := i18n.Tf("t_env_vars_sub_snapshots", i18n.Args{"count": len(m.ws.Snapshots)})
+	if err := tt.Click(snapSubLbl); err != nil {
+		t.Fatalf("click snapshots sub-tab: %v", err)
+	}
+	tt.Frame()
+	if m.ws.VarSubTab != 3 {
+		t.Fatalf("VarSubTab = %d, want 3", m.ws.VarSubTab)
+	}
+	confirmsBefore := len(h.confirms)
+	if err := tt.Click(i18n.T("t_env_snapshots_btn_restore")); err != nil {
+		t.Fatalf("click snapshot restore: %v", err)
+	}
+	tt.Frame()
+	if len(h.confirms) != confirmsBefore+1 {
+		t.Fatalf("expected snapshot restore confirm modal, confirms=%d", len(h.confirms))
+	}
+
+	// 5. Project Pins tab: verify typing into map-backed PinVerDrafts updates map reactively
+	tt.Resize(1280, 1400)
+	tt.Frame()
+	if err := tt.Click(i18n.T("t_env_tab_cache_project")); err != nil {
+		t.Fatalf("click cache/project tab: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click(i18n.T("t_env_proj_sub_tab")); err != nil {
+		t.Fatalf("click project pins sub-tab: %v", err)
+	}
+	tt.Frame()
+	if m.ws.CacheProjectSubTab != 1 {
+		t.Fatalf("CacheProjectSubTab = %d, want 1", m.ws.CacheProjectSubTab)
+	}
+	dotnetLbl, ok := tt.Find(".NET SDK")
+	if !ok {
+		t.Fatal("expected .NET SDK pin draft label")
+	}
+	tt.ClickAt(ui.Point{X: dotnetLbl.X + 140, Y: dotnetLbl.Y + dotnetLbl.H/2})
+	if active, _ := tt.TextInputActive(); !active {
+		t.Fatal("expected .NET SDK pin draft input active")
+	}
+	tt.Type("9.0.304")
+	if m.ws.PinVerDrafts["dotnet"] != "9.0.304" {
+		t.Fatalf("PinVerDrafts[dotnet] = %q, want 9.0.304", m.ws.PinVerDrafts["dotnet"])
+	}
+
+	// 6. Mirrors & Proxy tab: verify typing into proxy draft updates live script rows without losing focus
+	if err := tt.Click(i18n.T("t_env_tab_mirror_path")); err != nil {
+		t.Fatalf("click mirror/path tab: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click(i18n.T("t_env_proxy_input_a11y")); err != nil {
+		t.Fatalf("click proxy draft input: %v", err)
+	}
+	prevProxy := m.proxyDraft
+	tt.Type("/test")
+	if m.proxyDraft != prevProxy+"/test" {
+		t.Fatalf("proxyDraft = %q, want %q", m.proxyDraft, prevProxy+"/test")
+	}
+	if active, _ := tt.TextInputActive(); !active {
+		t.Fatal("expected proxy draft input to keep focus while live proxy scripts update")
+	}
+
+	// 7. Verify zero MyGo 1.0 reactive warnings across entire interactive session
+	if got := tt.Untracked(); len(got) > 0 {
+		t.Errorf("unexpected untracked signal reads: %v", got)
+	}
+	if got := tt.OwnedWrites(); len(got) > 0 {
+		t.Errorf("unexpected owned signal writes: %v", got)
+	}
+	if got := tt.StaticEffects(); len(got) > 0 {
+		t.Errorf("unexpected static effects: %v", got)
 	}
 }

@@ -13,7 +13,9 @@ import (
 	"agent_deck/internal/core/config"
 	envscan "agent_deck/internal/core/env"
 	"agent_deck/internal/core/host"
+	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/uistore"
 	disklens "agent_deck/internal/modules/disk_lens"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -114,7 +116,6 @@ type diskWorkspaceState struct {
 	BrowseSelected   map[string]bool
 	BrowseActivePath string
 	BrowseAnchorPath string
-	BrowseListState  ui.ListState
 
 	RuleMgr   *disklens.RuleManager
 	LocalApps *disklens.LocalAppIndex
@@ -149,16 +150,27 @@ type diskWorkspaceState struct {
 	SafetyFilter         disklens.SafetyFilter
 	MinSize100MB         bool
 
-	FlatRows   []disklens.FlatRow
-	FlatDirty  bool
-	LastTree   *disklens.ScanTree
-	LastQuery  string
-	LastLocale string
+	FlatRows         []disklens.FlatRow
+	FlatDirty        bool
+	FlatSearching    bool
+	FlatSearchRunner uistore.LatestRunner
+	flatSearchWG     sync.WaitGroup
+	LastTree         *disklens.ScanTree
+	LastTreeRev      uint64
+	LastQuery        string
+	LastLocale       string
 
-	TreeListState     ui.ListState
-	TopListState      ui.ListState
-	AppListState      ui.ListState
-	LeftoverListState ui.ListState
+	SidebarScroll  *ui.ScrollState
+	BrowseScroll   *ui.ScrollState
+	TreeScroll     *ui.ScrollState
+	TopScroll      *ui.ScrollState
+	AppScroll      *ui.ScrollState
+	LeftoverScroll *ui.ScrollState
+
+	lastTreeClickNode   uint32
+	lastTreeClickAt     time.Time
+	lastBrowseClickPath string
+	lastBrowseClickAt   time.Time
 
 	DeleteModal    diskDeleteModalState
 	TagModal       diskTagModalState
@@ -182,6 +194,12 @@ func (m *Module) initDiskWorkspace(rulesDir string) {
 		SortCol:        disklens.SortByAlloc,
 		SafetyFilter:   disklens.FilterSafetyAll,
 		FlatDirty:      true,
+		SidebarScroll:  ui.NewScrollState(),
+		BrowseScroll:   ui.NewScrollState(),
+		TreeScroll:     ui.NewScrollState(),
+		TopScroll:      ui.NewScrollState(),
+		AppScroll:      ui.NewScrollState(),
+		LeftoverScroll: ui.NewScrollState(),
 	}
 	m.analytics = diskAnalyticsState{
 		DiskDupMinBytes: 1 << 20, // 默认 1 MB
@@ -452,6 +470,9 @@ func (m *Module) startDiskScanInternal(target disklens.ScanTarget, preferMFT, al
 	} else if preferMFT {
 		m.diskWS.Progress.Engine = disklens.EngineMFT
 	}
+	m.headerRev.Bump()
+	m.sidebarRev.Bump()
+	uikit.BumpChrome()
 
 	excludeMnt := m.config().DiskLens.ExcludeWSLMnt
 	rm := m.diskWS.RuleMgr
@@ -537,7 +558,7 @@ func (m *Module) startDiskScanInternal(target disklens.ScanTarget, preferMFT, al
 		if target.Kind == disklens.TargetWSL {
 			osKind = "wsl"
 		}
-		ae := disklens.NewAttributionEngine(rm, localIdx, osKind)
+		ae := disklens.CachedAttributionEngine(rm, localIdx, osKind)
 		ae.ApplyToTree(tree)
 
 		m.updateUI(func() {
@@ -582,6 +603,8 @@ func (m *Module) StopDiskScan() {
 		m.diskWS.ScanCancel = nil
 	}
 	m.diskWS.Scanning = false
+	m.headerRev.Bump()
+	uikit.BumpChrome()
 }
 
 // PickFolderAndScan 唤起原生系统目录选择器并立即分析所选目录。
@@ -641,40 +664,109 @@ func (m *Module) expandTopDiskChildrenLocked() {
 	}
 }
 
+type diskFlatSearchResult struct {
+	rows      []disklens.FlatRow
+	cancelled bool
+}
+
+func (m *Module) stopDiskFlatSearchLocked() {
+	m.diskWS.FlatSearchRunner.Cancel()
+	m.diskWS.flatSearchWG.Wait()
+	m.diskWS.FlatSearching = false
+}
+
 func (m *Module) ensureDiskFlatRows() []disklens.FlatRow {
 	curQ := m.activeQuery()
 	loc := m.effectiveLocale()
-	if m.diskWS.FlatDirty || m.diskWS.LastTree != m.diskWS.ActiveTree || m.diskWS.LastQuery != curQ || m.diskWS.LastLocale != loc {
-		m.diskWS.LastTree = m.diskWS.ActiveTree
+	t := m.diskWS.ActiveTree
+	var rev uint64
+	if t != nil {
+		rev = t.Revision
+	}
+	if m.diskWS.FlatDirty || m.diskWS.LastTree != t || m.diskWS.LastTreeRev != rev || m.diskWS.LastQuery != curQ || m.diskWS.LastLocale != loc {
+		treeChanged := m.diskWS.LastTree != t || m.diskWS.LastTreeRev != rev
+		m.diskWS.LastTree = t
+		m.diskWS.LastTreeRev = rev
 		m.diskWS.LastQuery = curQ
 		m.diskWS.LastLocale = loc
+		if treeChanged {
+			m.diskWS.FlatRows = nil
+		}
 		m.rebuildDiskFlatRowsLocked()
 	}
 	return m.diskWS.FlatRows
 }
 
 func (m *Module) rebuildDiskFlatRowsLocked() {
-	m.diskWS.FlatRowsSeq++
 	m.diskWS.FlatDirty = false
 	t := m.diskWS.ActiveTree
 	if t == nil || len(t.Nodes) == 0 {
+		m.diskWS.FlatSearchRunner.Cancel()
+		m.diskWS.FlatSearching = false
+		m.diskWS.LastTree = t
+		m.diskWS.LastTreeRev = 0
 		m.diskWS.FlatRows = nil
+		m.diskWS.FlatRowsSeq++
 		return
 	}
+	m.diskWS.LastTree = t
+	m.diskWS.LastTreeRev = t.Revision
 	var minBytes int64
 	if m.diskWS.MinSize100MB {
 		minBytes = 100 << 20
 	}
-	m.diskWS.FlatRows = t.FlattenVisible(
-		m.diskWS.DrillRoot,
-		m.diskWS.Expanded,
-		m.diskWS.LastQuery,
-		m.diskWS.SafetyFilter,
-		minBytes,
-		m.diskWS.SortCol,
-		m.diskWS.SortAsc,
-		m.diskWS.LastLocale,
-		30000,
+	query := m.diskWS.LastQuery
+	safety := m.diskWS.SafetyFilter
+	hasFilter := strings.TrimSpace(query) != "" || safety != disklens.FilterSafetyAll || minBytes > 0
+	if !hasFilter {
+		m.diskWS.FlatSearchRunner.Cancel()
+		m.diskWS.FlatSearching = false
+		m.diskWS.FlatRows = t.FlattenVisible(
+			m.diskWS.DrillRoot,
+			m.diskWS.Expanded,
+			"",
+			disklens.FilterSafetyAll,
+			0,
+			m.diskWS.SortCol,
+			m.diskWS.SortAsc,
+			m.diskWS.LastLocale,
+			30000,
+		)
+		m.diskWS.FlatRowsSeq++
+		return
+	}
+
+	drillRoot := m.diskWS.DrillRoot
+	sortCol := m.diskWS.SortCol
+	sortAsc := m.diskWS.SortAsc
+	loc := m.diskWS.LastLocale
+	rev := t.Revision
+
+	m.diskWS.FlatSearching = true
+	m.diskWS.flatSearchWG.Add(1)
+	uistore.RunLatest(
+		&m.diskWS.FlatSearchRunner,
+		context.Background(),
+		m.updateUI,
+		func(ctx context.Context) diskFlatSearchResult {
+			defer m.diskWS.flatSearchWG.Done()
+			rows := t.FlattenVisibleContext(ctx, drillRoot, nil, query, safety, minBytes, sortCol, sortAsc, loc, 30000)
+			if ctx.Err() != nil {
+				return diskFlatSearchResult{cancelled: true}
+			}
+			return diskFlatSearchResult{rows: rows}
+		},
+		func(res diskFlatSearchResult) {
+			m.diskWS.FlatSearching = false
+			if res.cancelled {
+				return
+			}
+			if m.diskWS.ActiveTree != t || t.Revision != rev {
+				return
+			}
+			m.diskWS.FlatRows = res.rows
+			m.diskWS.FlatRowsSeq++
+		},
 	)
 }
 
@@ -706,6 +798,11 @@ func (m *Module) drillIntoDiskNode(idx uint32) {
 		return
 	}
 	m.diskWS.DrillRoot = idx
+	m.diskWS.lastTreeClickNode = 0
+	m.diskWS.lastTreeClickAt = time.Time{}
+	if m.diskWS.TreeScroll != nil {
+		m.diskWS.TreeScroll.ScrollTo(0, 0)
+	}
 	m.clearDiskSelection()
 	m.diskWS.FlatDirty = true
 }
@@ -716,6 +813,11 @@ func (m *Module) drillUpDiskNode() {
 		return
 	}
 	m.diskWS.DrillRoot = t.Nodes[m.diskWS.DrillRoot].Parent
+	m.diskWS.lastTreeClickNode = 0
+	m.diskWS.lastTreeClickAt = time.Time{}
+	if m.diskWS.TreeScroll != nil {
+		m.diskWS.TreeScroll.ScrollTo(0, 0)
+	}
 	m.clearDiskSelection()
 	m.diskWS.FlatDirty = true
 }
@@ -1147,18 +1249,26 @@ func (m *Module) confirmDiskDeleteAsync() {
 			m.clearDiskBrowseSelection()
 			m.syncAnalyzedCacheAfterDeleteLocked(dm.Target, delPaths)
 		} else {
+			m.stopDiskFlatSearchLocked()
+			delPaths := make([]string, 0, len(dm.Items))
 			for _, it := range dm.Items {
-				markDeletedDiskTreePath(srcTree, it.Path)
+				delPaths = append(delPaths, it.Path)
 				if m.diskWS.ActiveTree == srcTree {
 					delete(m.diskWS.SelectedSet, it.NodeIdx)
 				}
 			}
+			markDeletedDiskTreePaths(srcTree, delPaths)
 			if m.diskWS.ActiveTree == srcTree {
 				m.clearDiskSelection()
 				m.diskWS.FlatDirty = true
 			}
 		}
 		m.diskWS.DeleteModal.Open = false
+		m.modalRev.Bump()
+		m.contentRev.Bump()
+		m.headerRev.Bump()
+		m.sidebarRev.Bump()
+		uikit.BumpChrome()
 		if len(dm.Items) == 1 {
 			m.toast(i18n.T("t_disk_title"), i18n.Tf("t_disk_del_success", i18n.Args{"size": disklens.FormatBytes(dm.TotalBytes)}), "success")
 		} else {
@@ -1172,6 +1282,7 @@ func (m *Module) confirmDiskDeleteAsync() {
 
 	m.diskWS.DeleteModal.Busy = true
 	m.diskWS.DeleteModal.ErrMsg = ""
+	m.modalRev.Bump()
 	target := dm.Target
 	isBrowse := dm.IsBrowse
 	items := append([]diskDeleteItem(nil), dm.Items...)
@@ -1185,8 +1296,13 @@ func (m *Module) confirmDiskDeleteAsync() {
 			firstErr   error
 			firstFail  diskDeleteItem
 		)
-		for _, it := range items {
-			if err := disklens.DeleteTarget(context.Background(), target, it.Path, permanent); err != nil {
+		paths := make([]string, len(items))
+		for i, it := range items {
+			paths[i] = it.Path
+		}
+		batchErrs := disklens.DeleteTargetsBatch(context.Background(), target, paths, permanent)
+		for i, it := range items {
+			if err := batchErrs[i]; err != nil {
 				failCount++
 				if firstErr == nil {
 					firstErr = err
@@ -1210,16 +1326,15 @@ func (m *Module) confirmDiskDeleteAsync() {
 					m.refreshDiskBrowseDir()
 					m.syncAnalyzedCacheAfterDeleteLocked(target, delPaths)
 				} else if srcTree != nil {
-					for _, it := range succeeded {
-						markDeletedDiskTreePath(srcTree, it.Path)
-						if m.diskWS.ActiveTree == srcTree {
+					m.stopDiskFlatSearchLocked()
+					markDeletedDiskTreePaths(srcTree, delPaths)
+					if m.diskWS.ActiveTree == srcTree {
+						for _, it := range succeeded {
 							delete(m.diskWS.SelectedSet, it.NodeIdx)
 							if m.diskWS.SelectedNode == it.NodeIdx {
 								m.diskWS.SelectedNode = 0
 							}
 						}
-					}
-					if m.diskWS.ActiveTree == srcTree {
 						m.diskWS.FlatDirty = true
 					}
 					m.syncAnalyzedCacheAfterDeleteExceptLocked(target, delPaths, srcTree)
@@ -1274,6 +1389,7 @@ func (m *Module) confirmDiskDeleteAsync() {
 									m.refreshDiskBrowseDir()
 									m.syncAnalyzedCacheAfterDeleteLocked(target, []string{failPath})
 								} else if srcTree != nil {
+									m.stopDiskFlatSearchLocked()
 									markDeletedDiskTreePath(srcTree, failPath)
 									if m.diskWS.ActiveTree == srcTree {
 										delete(m.diskWS.SelectedSet, failNode)
@@ -1313,25 +1429,20 @@ func (m *Module) syncAnalyzedCacheAfterDeleteExceptLocked(target disklens.ScanTa
 	if len(deletedPaths) == 0 || len(m.diskWS.AnalyzedTrees) == 0 {
 		return
 	}
+	m.stopDiskFlatSearchLocked()
 	m.invalidateDeletedDiskRoots(target, deletedPaths)
 	for _, cached := range m.diskWS.AnalyzedTrees {
 		if cached == nil || cached == skip || !diskTargetSameScope(cached.Target, target) {
 			continue
 		}
-		changed := false
-		for _, p := range deletedPaths {
-			if idx, ok := cached.FindNodeByPath(p); ok && idx > 0 {
-				cached.MarkDeleted(idx)
-				if m.diskWS.ActiveTree == cached {
-					delete(m.diskWS.SelectedSet, idx)
-					if m.diskWS.SelectedNode == idx {
-						m.diskWS.SelectedNode = 0
-					}
+		deletedIdx := markDeletedDiskTreePaths(cached, deletedPaths)
+		if len(deletedIdx) > 0 && m.diskWS.ActiveTree == cached {
+			for _, idx := range deletedIdx {
+				delete(m.diskWS.SelectedSet, idx)
+				if m.diskWS.SelectedNode == idx {
+					m.diskWS.SelectedNode = 0
 				}
-				changed = true
 			}
-		}
-		if changed && m.diskWS.ActiveTree == cached {
 			m.diskWS.FlatDirty = true
 		}
 	}
@@ -1341,6 +1452,7 @@ func (m *Module) syncAnalyzedCacheAfterRenameLocked(target disklens.ScanTarget, 
 	if oldPath == "" || newName == "" || len(m.diskWS.AnalyzedTrees) == 0 {
 		return
 	}
+	m.stopDiskFlatSearchLocked()
 	m.relocateRenamedDiskRoots(target, oldPath, newName)
 	for _, cached := range m.diskWS.AnalyzedTrees {
 		if cached == nil || !diskTargetSameScope(cached.Target, target) {
@@ -1361,6 +1473,7 @@ func (m *Module) syncAnalyzedCacheAfterNewFolderLocked(target disklens.ScanTarge
 	if parentDir == "" || folderName == "" || len(m.diskWS.AnalyzedTrees) == 0 {
 		return
 	}
+	m.stopDiskFlatSearchLocked()
 	now := time.Now().Unix()
 	for _, cached := range m.diskWS.AnalyzedTrees {
 		if cached == nil || !diskTargetSameScope(cached.Target, target) {
@@ -1381,11 +1494,12 @@ func (m *Module) reattributeDiskTreeLocked(t *disklens.ScanTree) {
 	if t == nil || m.diskWS.RuleMgr == nil {
 		return
 	}
+	m.stopDiskFlatSearchLocked()
 	osKind := "windows"
 	if t.Target.Kind == disklens.TargetWSL {
 		osKind = "wsl"
 	}
-	ae := disklens.NewAttributionEngine(m.diskWS.RuleMgr, m.diskWS.LocalApps, osKind)
+	ae := disklens.CachedAttributionEngine(m.diskWS.RuleMgr, m.diskWS.LocalApps, osKind)
 	ae.ApplyToTree(t)
 }
 
@@ -1437,7 +1551,7 @@ func (m *Module) refreshDiskTreeNodeAsync(t *disklens.ScanTree, idx uint32, show
 			if target.Kind == disklens.TargetWSL {
 				osKind = "wsl"
 			}
-			ae := disklens.NewAttributionEngine(rm, localIdx, osKind)
+			ae := disklens.CachedAttributionEngine(rm, localIdx, osKind)
 			ae.ApplyToTree(t)
 			if m.diskWS.ActiveTree == t {
 				m.diskWS.FlatDirty = true
@@ -1451,6 +1565,7 @@ func (m *Module) refreshDiskTreeNodeAsync(t *disklens.ScanTree, idx uint32, show
 }
 
 func (m *Module) replaceDiskSubtreeLocked(t *disklens.ScanTree, idx uint32, sub *disklens.ScanTree) {
+	m.stopDiskFlatSearchLocked()
 	drillPath := ""
 	if m.diskWS.ActiveTree == t && int(m.diskWS.DrillRoot) < len(t.Nodes) {
 		drillPath = t.FullPath(m.diskWS.DrillRoot)
@@ -1500,19 +1615,22 @@ func (m *Module) syncDiskTreeAfterRootChildNativeOpAsync(t *disklens.ScanTree, a
 				return
 			}
 			var gone []string
+			var goneIdx []uint32
 			for _, p := range paths {
 				idx, found := t.FindNodeByPath(p)
 				if !found || idx == 0 {
 					continue
 				}
 				if entry, exists := byPath[key(p)]; !exists {
-					markDeletedDiskTreePath(t, p)
 					gone = append(gone, p)
+					goneIdx = append(goneIdx, idx)
 				} else if entry.IsDir && entry.Flags&disklens.FlagReparse == 0 {
 					m.refreshDiskTreeNodeAsync(t, idx, false)
 				}
 			}
-			if len(gone) > 0 {
+			if len(goneIdx) > 0 {
+				m.stopDiskFlatSearchLocked()
+				t.MarkDeletedBatch(goneIdx)
 				m.syncAnalyzedCacheAfterDeleteExceptLocked(target, gone, t)
 				if m.diskWS.ActiveTree == t {
 					m.clearDiskSelection()
@@ -1561,6 +1679,7 @@ func (m *Module) saveDiskCustomTag() {
 	tm := m.diskWS.TagModal
 	if strings.TrimSpace(tm.AppName) == "" {
 		m.diskWS.TagModal.ErrMsg = i18n.T("t_disk_tag_field_app")
+		m.modalRev.Bump()
 		return
 	}
 	if err := m.diskWS.RuleMgr.AddOrUpdateUserRule(disklens.UserRuleInput{
@@ -1572,6 +1691,7 @@ func (m *Module) saveDiskCustomTag() {
 		Note:    strings.TrimSpace(tm.Note),
 	}); err != nil {
 		m.diskWS.TagModal.ErrMsg = err.Error()
+		m.modalRev.Bump()
 		return
 	}
 	m.reattributeActiveDiskTree()
@@ -1579,6 +1699,9 @@ func (m *Module) saveDiskCustomTag() {
 		m.reattributeDiskBrowseEntriesLocked()
 	}
 	m.diskWS.TagModal.Open = false
+	m.modalRev.Bump()
+	m.headerRev.Bump()
+	m.contentRev.Bump()
 	m.toast(i18n.T("t_disk_title"), i18n.T("t_disk_tag_saved"), "success")
 }
 
@@ -1587,11 +1710,12 @@ func (m *Module) reattributeActiveDiskTree() {
 	if t == nil || m.diskWS.RuleMgr == nil {
 		return
 	}
+	m.stopDiskFlatSearchLocked()
 	osKind := "windows"
 	if t.Target.Kind == disklens.TargetWSL {
 		osKind = "wsl"
 	}
-	ae := disklens.NewAttributionEngine(m.diskWS.RuleMgr, m.diskWS.LocalApps, osKind)
+	ae := disklens.CachedAttributionEngine(m.diskWS.RuleMgr, m.diskWS.LocalApps, osKind)
 	ae.ApplyToTree(t)
 	m.diskWS.FlatDirty = true
 }
@@ -1602,6 +1726,7 @@ func (m *Module) OpenRulesModal() {
 		Open:         true,
 		FeedURLDraft: m.config().DiskLens.RulesFeedURL,
 	}
+	m.modalRev.Bump()
 }
 
 func (m *Module) syncDiskOnlineRulesAsync() {
@@ -1614,11 +1739,13 @@ func (m *Module) syncDiskOnlineRulesAsync() {
 	}
 	if url == "" {
 		m.diskWS.RulesModal.ErrMsg = i18n.T("t_disk_rules_feed_label")
+		m.modalRev.Bump()
 		return
 	}
 	m.diskWS.RulesModal.Syncing = true
 	m.diskWS.RulesModal.ErrMsg = ""
 	m.diskWS.RulesModal.StatusMsg = ""
+	m.modalRev.Bump()
 	rm := m.diskWS.RuleMgr
 
 	go func() {
@@ -1689,6 +1816,7 @@ func (m *Module) exportDiskUserRulesFileAsync() {
 	raw, err := m.diskWS.RuleMgr.ExportUserRulesJSON()
 	if err != nil {
 		m.diskWS.RulesModal.ErrMsg = err.Error()
+		m.modalRev.Bump()
 		return
 	}
 	parent := m.window()
@@ -1767,6 +1895,7 @@ func (m *Module) runDiskVHDXCompactInTerminal() {
 		return
 	}
 	m.diskWS.VHDXModal.Open = false
+	m.modalRev.Bump()
 	m.openTerminal(host.TerminalLaunchRequest{
 		Title:   "Compact VHDX · " + plan.Distro,
 		Command: plan.FullPowerShell,
@@ -1788,4 +1917,20 @@ func markDeletedDiskTreePath(tree *disklens.ScanTree, fullPath string) {
 	if idx, ok := tree.FindNodeByPath(fullPath); ok && idx > 0 {
 		tree.MarkDeleted(idx)
 	}
+}
+
+func markDeletedDiskTreePaths(tree *disklens.ScanTree, fullPaths []string) []uint32 {
+	if tree == nil || len(fullPaths) == 0 {
+		return nil
+	}
+	indices := make([]uint32, 0, len(fullPaths))
+	for _, p := range fullPaths {
+		if idx, ok := tree.FindNodeByPath(p); ok && idx > 0 {
+			indices = append(indices, idx)
+		}
+	}
+	if len(indices) > 0 {
+		tree.MarkDeletedBatch(indices)
+	}
+	return indices
 }

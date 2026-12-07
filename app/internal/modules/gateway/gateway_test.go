@@ -60,6 +60,7 @@ func mustDoJSON(t *testing.T, url string, headers map[string]string, payload any
 
 // TestPassthroughAnthropicResponsesGemini 验证 Anthropic、Responses、Gemini 同协议透传与模型/认证头替换
 func TestPassthroughAnthropicResponsesGemini(t *testing.T) {
+	t.Parallel()
 	// 1. 模拟 Anthropic 上游（含 /v1/messages 非流式、流式与 /v1/messages/count_tokens）
 	var anthGotKey, anthGotVer, anthGotModel, anthGotSystem string
 	anthUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -264,6 +265,7 @@ func TestPassthroughAnthropicResponsesGemini(t *testing.T) {
 
 // TestAnthropicOpenAIChatTranslation 验证 Anthropic <-> OpenAI Chat 非流式与 SSE 流式双向转换（含 thinking 与 tool_calls）
 func TestAnthropicOpenAIChatTranslation(t *testing.T) {
+	t.Parallel()
 	var capturedReq map[string]any
 	openaiUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
@@ -472,6 +474,7 @@ func TestAnthropicOpenAIChatTranslation(t *testing.T) {
 
 // TestAnthropicOpenAIResponsesTranslation 验证 Anthropic <-> OpenAI/Grok Responses 非流式与 SSE 流式转换（含 max_output_tokens >= 16）
 func TestAnthropicOpenAIResponsesTranslation(t *testing.T) {
+	t.Parallel()
 	var capturedReq map[string]any
 	respUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/responses" {
@@ -661,6 +664,7 @@ func TestAnthropicOpenAIResponsesTranslation(t *testing.T) {
 
 // TestAnthropicGeminiTranslation 验证 Anthropic <-> Gemini 非流式与 SSE 流式转换（含 thought 与 functionCall）
 func TestAnthropicGeminiTranslation(t *testing.T) {
+	t.Parallel()
 	var capturedReq map[string]any
 	var capturedKey, capturedPath string
 
@@ -844,6 +848,7 @@ func TestAnthropicGeminiTranslation(t *testing.T) {
 
 // TestResponsesToAnthropicAndChatTranslation 验证 Responses <-> Anthropic 与 Responses <-> OpenAI Chat 非流式与 SSE 流式转换
 func TestResponsesToAnthropicAndChatTranslation(t *testing.T) {
+	t.Parallel()
 	// 1. 模拟 Anthropic 上游（服务 Responses 下游）
 	var anthReq map[string]any
 	anthUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1087,6 +1092,7 @@ func verifyResponsesSSE(t *testing.T, events []sseEvent, wantReason, wantText, w
 
 // TestAggregationModelsAndRouting 验证 Aggregation 模式 /v1/models 聚合与按模型名精确路由
 func TestAggregationModelsAndRouting(t *testing.T) {
+	t.Parallel()
 	var hitClaude, hitOpenAI, hitGemini atomic.Int32
 
 	upClaude := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1223,6 +1229,7 @@ func TestAggregationModelsAndRouting(t *testing.T) {
 
 // TestFailoverCircuitBreakerAndServerLifecycle 验证优先级故障转移、熔断器打开/半开恢复与服务启停统计
 func TestFailoverCircuitBreakerAndServerLifecycle(t *testing.T) {
+	t.Parallel()
 	var primaryHits, backupHits atomic.Int32
 	var primaryHealthy atomic.Bool
 
@@ -1440,6 +1447,7 @@ func TestFailoverOn5xxAndConnectionError(t *testing.T) {
 }
 
 func TestRouterResolveAgentModelOverride(t *testing.T) {
+	t.Parallel()
 	r := NewRouter(appcfg.GatewayConfig{
 		Enabled: true,
 		AgentModelMaps: map[string]map[string]string{

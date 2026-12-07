@@ -1,6 +1,7 @@
 package sshcore
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -38,13 +39,15 @@ type scryptHashRecord struct {
 
 // VaultLockManager 管理 SSH 凭据保险库的可选主密码锁屏与空闲自动锁定策略
 type VaultLockManager struct {
-	mu           sync.Mutex
-	enabled      bool
-	locked       bool
-	rec          scryptHashRecord
-	idleMins     int
-	lastActivity time.Time
-	nowFn        func() time.Time
+	mu            sync.Mutex
+	enabled       bool
+	locked        bool
+	rec           scryptHashRecord
+	idleMins      int
+	lastActivity  time.Time
+	nowFn         func() time.Time
+	connectionSeq uint64
+	connections   map[uint64]context.CancelFunc
 }
 
 // NewVaultLockManager 从 Store 加载主密码哈希与空闲锁屏配置（默认未启用且未锁定）
@@ -194,6 +197,7 @@ func (m *VaultLockManager) Lock() {
 	defer m.mu.Unlock()
 	if m.enabled {
 		m.locked = true
+		m.cancelConnectionsLocked()
 	}
 }
 
@@ -243,9 +247,44 @@ func (m *VaultLockManager) CheckIdleLock() bool {
 	}
 	if m.now().Sub(m.lastActivity) >= time.Duration(m.idleMins)*time.Minute {
 		m.locked = true
+		m.cancelConnectionsLocked()
 		return true
 	}
 	return false
+}
+
+// ConnectionContext cancels pending connection work synchronously when the vault locks.
+func (m *VaultLockManager) ConnectionContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	if m == nil {
+		return ctx, cancel
+	}
+	m.mu.Lock()
+	if m.enabled && m.locked {
+		m.mu.Unlock()
+		cancel()
+		return ctx, cancel
+	}
+	if m.connections == nil {
+		m.connections = make(map[uint64]context.CancelFunc)
+	}
+	m.connectionSeq++
+	id := m.connectionSeq
+	m.connections[id] = cancel
+	m.mu.Unlock()
+	return ctx, func() {
+		cancel()
+		m.mu.Lock()
+		delete(m.connections, id)
+		m.mu.Unlock()
+	}
+}
+
+func (m *VaultLockManager) cancelConnectionsLocked() {
+	for _, cancel := range m.connections {
+		cancel()
+	}
+	clear(m.connections)
 }
 
 // IdleMinutes 返回当前配置的空闲自动锁屏分钟数（0 表示不自动锁屏）

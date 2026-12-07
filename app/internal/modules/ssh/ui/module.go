@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -18,9 +19,13 @@ import (
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
 	sshcore "agent_deck/internal/drivers/ssh"
+	termkit "agent_deck/internal/drivers/terminal/kit"
+	termtheme "agent_deck/internal/drivers/terminal/theme"
+	"agent_deck/internal/kit/applog"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -54,8 +59,19 @@ type Module struct {
 	vaultActivityTouches     atomic.Int64
 	lastFrameTerminalFocused bool
 	lastSSHMonAt             time.Time
+	tickDemo                 atomic.Bool
+	tickActiveModuleSSH      atomic.Bool
+	tickMonitorEnabled       atomic.Bool
+	tickMonitorIntervalSec   atomic.Int64
+	tickHasConnectedSSHTab   atomic.Bool
+	tickLastMonUnixNano      atomic.Int64
+	tickWatchSSHConfig       atomic.Bool
+	tickVaultLock            atomic.Pointer[sshcore.VaultLockManager]
 	syncingConfig            bool
 	unsubConfig              func()
+	customTermSchemes        []termkit.ColorScheme
+	customTermSchemesRev     uint64
+	termThemeCache           termtheme.Cache
 
 	// DuckDB historical host telemetry cache (migrated from workbench/p0_view_state.go)
 	sshHistHostID   string
@@ -88,6 +104,13 @@ type Module struct {
 	remoteRules    map[string][]model.RuleFile
 	remoteSessions map[string][]model.SessionMeta
 	remoteMCP      map[string][]sftpRemoteMCPServer
+
+	// Fine-grained subdomain reactivity revisions (avoiding global UIRev crosstalk)
+	treeRev  uikit.Rev
+	termRev  uikit.Rev
+	sftpRev  uikit.Rev
+	modalRev uikit.Rev
+	portRev  uikit.Rev
 }
 
 var (
@@ -96,6 +119,7 @@ var (
 	_ host.LifecycleHook               = (*Module)(nil)
 	_ host.StorageLifecycleHook        = (*Module)(nil)
 	_ host.BackgroundTicker            = (*Module)(nil)
+	_ host.TickNeedChecker             = (*Module)(nil)
 	_ host.RouteReceiver               = (*Module)(nil)
 	_ host.CommandProvider             = (*Module)(nil)
 	_ host.DemoLoader                  = (*Module)(nil)
@@ -164,15 +188,19 @@ func (m *Module) Init(h host.HostContext) error {
 		m.sshCfg.Normalize()
 	}
 	m.initSSHWorkspace()
+	m.loadCustomTerminalSchemes()
 	if h != nil {
 		host.ProvideService[sshcore.WorkspacePort](h, m)
 		host.ProvideService[sshcore.RemoteFilePort](h, m)
 		host.ProvideService[sshcore.RemoteFileReaderPort](h, m)
 		host.ProvideService[registry.RemoteDiscoveryProvider](h, m)
 		if bus := h.Events(); bus != nil {
-			m.unsubConfig = uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
+			m.unsubConfig = uistore.Subscribe(bus, func(ev host.ConfigChangedEvent) {
 				if m.syncingConfig || m.host == nil {
 					return
+				}
+				if ev.Reason == "terminal_themes" {
+					m.loadCustomTerminalSchemes()
 				}
 				if m.sshWS != nil && m.sshWS.settingsModalOpen {
 					return
@@ -180,19 +208,49 @@ func (m *Module) Init(h host.HostContext) error {
 				m.sshCfg = m.host.Config().SSH
 				m.sshCfg.Normalize()
 				m.applySSHSettingsRuntimeOnly()
+				m.syncTickAtomics()
+				m.bumpTerm()
+				m.bumpModal()
 			})
 		}
 	}
+	m.syncTickAtomics()
 	return nil
 }
 
-// Render draws the SSH multi-pane workspace and updates terminal focus telemetry.
-func (m *Module) Render(c *ui.Context, p uikit.Palette) {
-	if c != nil {
-		m.windowHidden.Store(c.WindowHidden())
+func (m *Module) loadCustomTerminalSchemes() {
+	if m.host == nil || m.host.IsDemo() {
+		return
 	}
-	m.renderSSHModule(c, p)
-	m.lastFrameTerminalFocused = m.HasFocusedTerminalInContext(c)
+	p := ""
+	if cp := strings.TrimSpace(m.host.ConfigPath()); cp != "" {
+		p = filepath.Join(filepath.Dir(cp), "terminal_themes.json")
+	} else if dd := strings.TrimSpace(m.host.DataDir()); dd != "" {
+		p = filepath.Join(dd, "config", "terminal_themes.json")
+	}
+	if p == "" {
+		return
+	}
+	if schemes, err := termkit.LoadCustomSchemes(p); err == nil {
+		m.customTermSchemes = schemes
+		m.customTermSchemesRev++
+		m.termThemeCache.Invalidate()
+	}
+}
+
+// Render draws the SSH multi-pane workspace and updates terminal focus telemetry.
+func (m *Module) Render(p uikit.Palette) {
+	c := ui.Current()
+	if c != nil {
+		hidden := c.WindowHidden()
+		m.windowHidden.Store(hidden.Peek())
+		ui.Effect(func() {
+			m.windowHidden.Store(hidden.Get())
+		})
+	}
+	m.renderSSHModule(p)
+	m.lastFrameTerminalFocused = m.HasFocusedTerminalInContext()
+	m.syncTickAtomics()
 }
 
 // RegisterOverlays registers all SSH workspace modals onto the host's unified OverlayStack.
@@ -200,28 +258,36 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 	if stack == nil {
 		return
 	}
-	reg := func(id string, order int, isOpen func() bool, onEscape func() bool, render func(*ui.Context, uikit.Palette)) {
+	reg := func(id string, order int, isOpen func() bool, onEscape func() bool, render func(uikit.Palette)) {
 		stack.Register(host.OverlaySpec{
 			ID:    id,
 			Kind:  uistore.OverlayModal,
 			Order: order,
 			IsOpen: func() bool {
+				_ = m.modalRev.Get()
 				return m.sshWS != nil && isOpen()
 			},
 			OnEscape: func() bool {
 				if m.sshWS == nil || !isOpen() {
 					return false
 				}
-				return onEscape()
-			},
-			Render: func(c *ui.Context, p uikit.Palette) {
-				if m.sshWS == nil {
-					return
+				handled := onEscape()
+				if handled {
+					m.bumpModal()
 				}
-				render(c, p)
+				return handled
+			},
+			Render: func(p uikit.Palette) {
+				ui.Show(func() bool {
+					m.modalRev.Track()
+					return m.sshWS != nil && isOpen()
+				}, func() {
+					render(p)
+				})
 			},
 		})
 	}
+	regStable := reg
 
 	reg("ssh_host_modal", 40,
 		func() bool { return m.sshWS.hostModal.Open },
@@ -235,9 +301,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		func() bool { return m.sshWS.tunnelModal.Open },
 		func() bool { m.sshWS.tunnelModal.Open = false; return true },
 		m.renderSSHTunnelModal)
-	reg("ssh_import_modal", 43,
+	regStable("ssh_import_modal", 43,
 		func() bool { return m.sshWS.importModal.Open },
-		func() bool { m.sshWS.importModal.Open = false; return true },
+		func() bool {
+			_ = m.closeSSHImportModal()
+			return true
+		},
 		m.renderSSHImportModal)
 	reg("ssh_export_modal", 44,
 		func() bool { return m.sshWS.exportModal.Open },
@@ -271,7 +340,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		func() bool { return m.sshWS.snippetParamModal.Open },
 		func() bool { m.sshWS.snippetParamModal.Open = false; return true },
 		m.renderSSHSnippetParamModal)
-	reg("ssh_command_palette_modal", 52,
+	regStable("ssh_command_palette_modal", 52,
 		func() bool { return m.sshWS.paletteModal.Open },
 		func() bool { m.sshWS.paletteModal.Open = false; return true },
 		m.renderSSHCommandPaletteModal)
@@ -356,6 +425,10 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			return true
 		},
 		m.renderSSHAICopilotModal)
+	reg("ssh_cred_prompt_modal", 70,
+		func() bool { return m.sshWS.credPromptModal.Open },
+		func() bool { m.submitCredentialPromptModal(true); return true },
+		m.renderSSHCredPromptModal)
 }
 
 // --- host.LifecycleHook ---
@@ -367,34 +440,111 @@ func (m *Module) OnEnter() {
 		m.sshCfg.Normalize()
 	}
 	m.syncTerminalVisibility()
+	m.syncTickAtomics()
 }
 
 // OnLeave marks SSH terminal tabs invisible so PTY redraws pause while off-screen.
 func (m *Module) OnLeave() {
 	m.syncTerminalVisibility()
+	m.syncTickAtomics()
 }
 
-// BeforeQuit reports no blocking unsaved drafts for the SSH module.
-func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
-	return nil
+func (m *Module) isSSHImportCommitting() bool {
+	return m != nil && m.sshWS != nil && (m.sshWS.importModal.Committing || m.sshWS.importCommitActive.Load())
+}
+
+func (m *Module) waitSSHImportCommit(ctx context.Context) error {
+	if m == nil || m.sshWS == nil {
+		return nil
+	}
+	ws := m.sshWS
+	done := make(chan struct{})
+	go func() {
+		ws.importCommitWG.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *Module) cancelSSHImportCommit() {
+	if m == nil || m.sshWS == nil {
+		return
+	}
+	ws := m.sshWS
+	ws.importCommitMu.Lock()
+	cancel := ws.importCommitCancel
+	ws.importCommitMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (m *Module) finishSSHImportBeforeShutdown(ctx context.Context) error {
+	err := m.waitSSHImportCommit(ctx)
+	if err != nil {
+		m.cancelSSHImportCommit()
+		// Shutdown 返回后宿主会关闭共享 Hub，必须等取消和事务回滚真正结束。
+		_ = m.waitSSHImportCommit(context.Background())
+	}
+	return err
+}
+
+// BeforeQuit blocks normal quit while an asynchronous SSH import transaction is committing to storage.
+func (m *Module) BeforeQuit(sessionEnding bool) *host.QuitBlocker {
+	if !m.isSSHImportCommitting() {
+		return nil
+	}
+	if sessionEnding {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := m.finishSSHImportBeforeShutdown(ctx); err != nil {
+			applog.L("ssh.import").Warn("ssh import canceled and drained during session ending", "error", err)
+		}
+		return nil
+	}
+	reason := i18n.T("t_ssh_portability_quit_busy")
+	return &host.QuitBlocker{
+		ModuleID: host.ModuleSSH,
+		Reason:   reason,
+		WaitOnly: true,
+		RetrySave: func() error {
+			if m.BeforeQuit(false) != nil {
+				return fmt.Errorf("%s", reason)
+			}
+			return nil
+		},
+	}
 }
 
 // Shutdown cleanly tears down background watchers, active sessions, tunnels, proxies, SFTP clients, and stores.
-func (m *Module) Shutdown(_ context.Context) error {
+func (m *Module) Shutdown(ctx context.Context) error {
 	if m.unsubConfig != nil {
 		m.unsubConfig()
 		m.unsubConfig = nil
 	}
 	m.closeStopCh()
+	waitErr := m.finishSSHImportBeforeShutdown(ctx)
 	m.shutdownSSHWorkspace()
-	return nil
+	return waitErr
 }
 
 // BeforeStorageRestore releases cached sshcore.Store handles before backup restore without terminating live SSH sessions.
-func (m *Module) BeforeStorageRestore(_ context.Context) error {
+func (m *Module) BeforeStorageRestore(ctx context.Context) error {
 	m.sshHistSeq++
 	if m.sshWS == nil || m.isDemo() {
 		return nil
+	}
+	if err := m.waitSSHImportCommit(ctx); err != nil {
+		return err
 	}
 	if m.sshWS.store != nil {
 		_ = m.sshWS.store.Close()
@@ -427,10 +577,69 @@ func (m *Module) AfterStorageRestore(hub *storage.Hub) {
 		m.sshHistLoadedAt = time.Time{}
 		m.sshHistErr = ""
 		m.reloadSSHStoreLocked()
+		m.syncTickAtomics()
+		m.bumpAllSSH()
 	})
 }
 
-// --- host.BackgroundTicker ---
+// --- host.BackgroundTicker & host.TickNeedChecker ---
+
+func (m *Module) syncTickAtomics() {
+	if m == nil {
+		return
+	}
+	m.tickDemo.Store(m.isDemo())
+	m.tickActiveModuleSSH.Store(m.activeModule() == host.ModuleSSH)
+	m.tickMonitorEnabled.Store(m.sshCfg.BottomMonitorEnabled)
+	intervalSec := int64(m.sshCfg.MonitorIntervalSec)
+	if intervalSec < 2 {
+		intervalSec = 2
+	}
+	m.tickMonitorIntervalSec.Store(intervalSec)
+	hasSSH := false
+	var vl *sshcore.VaultLockManager
+	watchCfg := false
+	if m.sshWS != nil {
+		vl = m.sshWS.vaultLock
+		watchCfg = m.sshCfg.WatchLocalSSHConfig && m.sshWS.sshCfgWatcher != nil
+		if ft := m.focusedTerminalTab(); ft != nil && ft.Kind == "ssh" && ft.Connected {
+			hasSSH = true
+		}
+	}
+	m.tickHasConnectedSSHTab.Store(hasSSH)
+	m.tickWatchSSHConfig.Store(watchCfg)
+	m.tickVaultLock.Store(vl)
+	if !m.lastSSHMonAt.IsZero() {
+		m.tickLastMonUnixNano.Store(m.lastSSHMonAt.UnixNano())
+	}
+}
+
+// NeedsUITick implements host.TickNeedChecker so static idle and hidden-to-tray states avoid 1Hz GPU wakeups
+// while keeping the 10-second vault idle lock enforcement and configured telemetry polling exact.
+func (m *Module) NeedsUITick(now time.Time, tick uint64) bool {
+	if m == nil || m.tickDemo.Load() {
+		return false
+	}
+	if m.tickMonitorEnabled.Load() && m.tickActiveModuleSSH.Load() && m.tickHasConnectedSSHTab.Load() {
+		intervalSec := m.tickMonitorIntervalSec.Load()
+		if intervalSec < 2 {
+			intervalSec = 2
+		}
+		lastNano := m.tickLastMonUnixNano.Load()
+		if lastNano == 0 || now.Sub(time.Unix(0, lastNano)) >= time.Duration(intervalSec)*time.Second {
+			return true
+		}
+	}
+	if tick > 0 && tick%10 == 0 {
+		if vl := m.tickVaultLock.Load(); vl != nil && vl.IsEnabled() && !vl.IsLocked() && vl.IdleMinutes() > 0 {
+			return true
+		}
+		if m.tickWatchSSHConfig.Load() && m.tickActiveModuleSSH.Load() {
+			return true
+		}
+	}
+	return false
+}
 
 // OnTick performs periodic SSH host telemetry sampling, vault idle lock enforcement, and ~/.ssh/config watching.
 // Host dispatches OnTick on the UI thread, so avoid re-enqueueing an unconditional UpdateUI repaint every second.
@@ -442,6 +651,7 @@ func (m *Module) OnTick(now time.Time, tickCount int) {
 		interval := time.Duration(max(2, m.sshCfg.MonitorIntervalSec)) * time.Second
 		if ft := m.focusedTerminalTab(); ft != nil && ft.Kind == "ssh" && ft.Connected && now.Sub(m.lastSSHMonAt) >= interval {
 			m.lastSSHMonAt = now
+			m.tickLastMonUnixNano.Store(now.UnixNano())
 			m.refreshRemoteStatsAsync(ft.HostID, false)
 		}
 	}
@@ -455,12 +665,15 @@ func (m *Module) OnTick(now time.Time, tickCount int) {
 					m.updateUI(func() {
 						if m.sshWS == ws {
 							m.sshWS.extSSHHosts = hosts
+							m.sshWS.treeRev++
+							m.bumpTree()
 						}
 					})
 				}
 			}()
 		}
 	}
+	m.syncTickAtomics()
 }
 
 // --- host.RouteReceiver ---
@@ -513,18 +726,22 @@ func (m *Module) OnNavigate(payload any) {
 		case "sessions", "hosts":
 			m.sshWS.leftCollapsed = false
 			m.sshWS.leftPanelTab = 0
+			m.bumpTree()
 			return
 		case "sftp":
 			m.sshWS.leftCollapsed = false
 			m.sshWS.leftPanelTab = 1
+			m.bumpTree()
 			return
 		case "tunnels":
 			m.sshWS.leftCollapsed = false
 			m.sshWS.leftPanelTab = 2
+			m.bumpTree()
 			return
 		case "monitor":
 			m.sshWS.leftCollapsed = false
 			m.sshWS.leftPanelTab = 3
+			m.bumpTree()
 			return
 		}
 		if strings.HasPrefix(raw, sftpRemotePathPrefix) {
@@ -548,6 +765,7 @@ func (m *Module) applyRoutePayload(rp RoutePayload) {
 	if rp.LeftPanelTab >= 0 && rp.LeftPanelTab <= 3 {
 		m.sshWS.leftCollapsed = false
 		m.sshWS.leftPanelTab = rp.LeftPanelTab
+		m.bumpTree()
 	}
 	if rp.OpenSFTP {
 		m.OpenRemoteFileInSFTP(rp.HostID, rp.RemotePath)
@@ -578,7 +796,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "ssh sftp tunnel remote server terminal",
 			Icon:     uikit.IconSSH,
 			Priority: 70,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.navigate(host.ModuleSSH)
 			},
 		},
@@ -590,7 +808,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "ssh add new host server connection",
 			Icon:     uikit.IconPlus,
 			Priority: 68,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.navigate(host.ModuleSSH)
 				m.openNewHostModal("")
 			},
@@ -603,7 +821,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "ssh quick palette connect snippet tunnel",
 			Icon:     uikit.IconSearch,
 			Priority: 66,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.navigate(host.ModuleSSH)
 				m.openSSHCommandPalette()
 			},
@@ -616,7 +834,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Keywords: "ssh ai copilot diagnose command generate ops",
 			Icon:     uikit.IconSparkle,
 			Priority: 64,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				m.navigate(host.ModuleSSH)
 				m.openSSHAICommandGenModal(m.focusedTerminalTab(), "")
 			},
@@ -646,7 +864,7 @@ func (m *Module) Commands() []host.CommandAction {
 				Keywords: strings.Join(hCopy.Tags, " ") + " " + hCopy.Host + " " + hCopy.User + " " + hCopy.EnvTier + " " + proto + " ssh sftp",
 				Icon:     uikit.IconSSH,
 				Priority: prio,
-				Execute: func(_ *ui.Context) {
+				Execute: func() {
 					m.navigate(host.ModuleSSH)
 					m.ConnectSSHHost(hCopy, "", "")
 				},
@@ -709,6 +927,8 @@ func (m *Module) RefreshDemoLocalizedData() {
 			ws.snippets[i].Name = i18n.T("t_ssh_demo_snip_logs_name")
 		}
 	}
+	ws.treeRev++
+	ws.snippetsRev++
 }
 
 // --- sshcore.WorkspacePort implementation ---
@@ -784,18 +1004,39 @@ func (m *Module) OpenRemoteFileInSFTP(hostID, remotePath string) {
 	m.loadSFTPDirAsync(hid, targetDir)
 }
 
-// HasFocusedTerminal reports whether an embedded SSH terminal pane held focus on the most recent UI frame.
+// HasFocusedTerminal reports whether an embedded SSH terminal pane currently holds keyboard focus.
 func (m *Module) HasFocusedTerminal() bool {
+	if m.sshWS != nil {
+		for _, tab := range m.sshWS.tabs {
+			if tab != nil && tab.widget != nil && tab.widget.focused {
+				return true
+			}
+		}
+	}
 	return m.lastFrameTerminalFocused
 }
 
+func (m *Module) refreshFocusedTerminalFlag() {
+	focused := false
+	if m.sshWS != nil {
+		for _, tab := range m.sshWS.tabs {
+			if tab != nil && tab.widget != nil && tab.widget.focused {
+				focused = true
+				break
+			}
+		}
+	}
+	m.lastFrameTerminalFocused = focused
+}
+
 // HasFocusedTerminalInContext reports whether any SSH terminal pane currently has keyboard focus in c.
-func (m *Module) HasFocusedTerminalInContext(c *ui.Context) bool {
+func (m *Module) HasFocusedTerminalInContext() bool {
+	c := ui.Current()
 	if c == nil || m.sshWS == nil {
 		return false
 	}
 	for _, tab := range m.sshWS.tabs {
-		if tab != nil && tab.widget != nil && (tab.widget.handle.Focused(c) || tab.widget.handle.FocusWithin(c)) {
+		if tab != nil && tab.widget != nil && (tab.widget.focused || (tab.widget.handle.Valid() && (tab.widget.handle.Focused() || tab.widget.handle.FocusWithin()))) {
 			return true
 		}
 	}
@@ -860,7 +1101,7 @@ func (m *Module) acquireRemoteFileLease(ctx context.Context, hostID string) (*ss
 	if ws.vaultLock != nil && ws.vaultLock.IsLocked() {
 		return nil, false, i18n.NewError("t_ssh_vault_locked_desc", "SSH credential vault is locked", nil, nil)
 	}
-	effective, _ := sshcore.ResolveEffectiveHost(prof, ws.folders)
+	effective, _ := m.resolveEffectiveHostWithSecrets(prof, ws.folders)
 	if effective.EffectiveProtocol() != sshcore.ProtocolSSH {
 		return nil, false, fmt.Errorf("host %s does not support SFTP file operations", hostID)
 	}
@@ -1103,6 +1344,13 @@ func (m *Module) closeStopCh() {
 		m.stopped = true
 	}
 	m.stopMu.Unlock()
+}
+
+func (m *Module) isStopped() bool {
+	m.stopMu.Lock()
+	stopped := m.stopped
+	m.stopMu.Unlock()
+	return stopped
 }
 
 func (m *Module) ensureRemoteMaps() {
@@ -1360,22 +1608,32 @@ func (m *Module) remoteAgentsForEnv(envID string) []registry.DiscoveredAgent {
 	return out
 }
 
-func (m *Module) renderCompactIconBtn(c *ui.Context, p uikit.Palette, key string, icon *ui.SVG, tip string, active bool) bool {
-	btn := ui.ButtonBase(c.Key("cib-"+key)).Size(26, 26).Radius(6).Center().
-		Cursor(ui.CursorPointer).Label(tip)
-	if active {
-		btn.Background(p.AccentSoft).Border(1, p.AccentBorder)
-	} else if btn.Hovered() {
-		btn.Background(p.SurfaceSub)
+func (m *Module) renderCompactIconBtn(p uikit.Palette, key string, icon *ui.SVG, tip string, active bool, onClick ...func()) ui.Element {
+	attrs := []style.Attr{
+		uikit.SizeAttr(26, 26),
+		style.Radius(6),
+		style.Align(style.Center),
+		style.Justify(style.Center),
+		style.Cursor(style.CursorPointer),
+		style.NoShrink(true),
 	}
+	if active {
+		attrs = append(attrs, style.Background(p.AccentSoft), style.BorderWidth(1), style.BorderColor(p.AccentBorder))
+	} else {
+		attrs = append(attrs, style.Hover(style.Background(p.SurfaceSub)))
+	}
+	btn := ui.ButtonBase().Key("cib-"+key).Style(attrs...).Label(tip)
 	col := p.TextSecondary
 	if active {
 		col = p.Accent
 	}
 	btn.Children(func() {
-		ui.Icon(c, icon).Size(13.5, 13.5).TextColor(col)
+		ui.Icon(icon).Style(uikit.SizeAttr(13.5, 13.5), style.TextColor(col))
 	})
-	return btn.Clicked()
+	if len(onClick) > 0 && onClick[0] != nil {
+		btn.OnClick(uikit.Action(onClick[0]))
+	}
+	return btn
 }
 
 func firstNonEmpty(values ...string) string {

@@ -24,6 +24,7 @@ import (
 	"agent_deck/internal/kit/uistore"
 	costledger "agent_deck/internal/modules/cost_ledger"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -374,9 +375,10 @@ func TestCostLedgerHeadlessRenderStandaloneAndEmbedded(t *testing.T) {
 	for _, dark := range []bool{false, true} {
 		pal := uikit.PaletteFor(dark)
 		theme := uikit.BuildUITheme(pal, appcfg.FontSystem)
-		tt := ui.NewTesterWith(func(c *ui.Context) {
+		tt := ui.NewTesterWith(func() {
+			c := ui.Current()
 			c.SetTheme(theme)
-			mod.Render(c, pal)
+			mod.Render(pal)
 		}, 1280, 900, ui.TesterOptions{Dark: dark})
 
 		tt.Frame()
@@ -405,11 +407,12 @@ func TestCostLedgerHeadlessRenderStandaloneAndEmbedded(t *testing.T) {
 	// 验证 RenderEmbedded 在外部容器内独立挂载渲染正常
 	pal := uikit.PaletteFor(false)
 	embTheme := uikit.BuildUITheme(pal, appcfg.FontSystem)
-	ttEmb := ui.NewTesterWith(func(c *ui.Context) {
+	ttEmb := ui.NewTesterWith(func() {
+		c := ui.Current()
 		c.SetTheme(embTheme)
-		ui.Scroll(c).Grow(1).Children(func() {
-			ui.Column(c).Padding(12).Gap(10).Children(func() {
-				mod.RenderEmbedded(c, pal)
+		ui.ScrollView().Style(style.Grow(1)).Children(func() {
+			ui.Column().Style(style.Padding(12), style.Gap(10)).Children(func() {
+				mod.RenderEmbedded(pal)
 			})
 		})
 	}, 1200, 820, ui.TesterOptions{Dark: false})
@@ -616,7 +619,6 @@ func TestCostLedgerUIReceiptLinkingIndependentOfCurrentRoute(t *testing.T) {
 }
 
 func TestCostLedgerUIExactQuotaEndToEnd(t *testing.T) {
-
 	adb, err := storage.OpenAnalyticsDB(":memory:", t.TempDir())
 	if err != nil {
 		t.Fatalf("OpenAnalyticsDB failed: %v", err)

@@ -20,6 +20,7 @@ import (
 // DuckDB 保持打开（Windows 独占文件锁）时调用 hub.CreateBackup("pre_update") 不再报错，
 // 备份后 Hub 可继续正常读写 DuckDB，且备份包可完整还原。
 func TestAudit20_01_OnlineBackupWhileDuckDBOpen(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	layout, err := appcfg.ResolveLayout(appcfg.LayoutOptions{DataDir: root})
 	if err != nil {
@@ -159,6 +160,7 @@ func TestHelperAudit20CrashAfterCommit(t *testing.T) {
 // 崩溃留下未 checkpoint 的 Turso/DuckDB 恢复日志后，新版本启动生成的升级前备份必须完整纳入恢复日志，
 // 还原到全新目录打开后 Turso 与 DuckDB 的已提交记录均保持为 1（绝不归零）。
 func TestAudit20_02_CrashRecoveryPreUpgradeBackupPreservesCommittedData(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	exe, err := os.Executable()
 	if err != nil {
@@ -236,6 +238,7 @@ func TestAudit20_02_CrashRecoveryPreUpgradeBackupPreservesCommittedData(t *testi
 // 全量备份必须包含配置方案库、配置快照、Rules、Parquet 归档及外部 --config 文件，
 // 同时排除可重建缓存（kv/、search/）与日志（logs/），并能完整还原。
 func TestAudit20_03_FullBackupIncludesUserDataAndExternalConfig(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	externalCfgDir := t.TempDir()
 	externalCfg := filepath.Join(externalCfgDir, "custom_agent_deck.toml")
@@ -342,6 +345,7 @@ func TestAudit20_03_FullBackupIncludesUserDataAndExternalConfig(t *testing.T) {
 // TestAudit20_04_PreUpgradeBackupFailureAbortsMigrationAndMetaUpdate 验证问题 #4：
 // 升级前备份失败时，OpenHub 必须立即中止并返回错误，绝不迁移数据库或将 meta.json 改写为新版本。
 func TestAudit20_04_PreUpgradeBackupFailureAbortsMigrationAndMetaUpdate(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	layout, err := appcfg.ResolveLayout(appcfg.LayoutOptions{DataDir: root})
 	if err != nil {
@@ -392,6 +396,7 @@ func TestAudit20_04_PreUpgradeBackupFailureAbortsMigrationAndMetaUpdate(t *testi
 
 // TestAudit20_14_KVDeletePrefix 验证问题 #14（Pebble 持久层前缀清理）。
 func TestAudit20_14_KVDeletePrefix(t *testing.T) {
+	t.Parallel()
 	kv, err := OpenKV(filepath.Join(t.TempDir(), "kv"))
 	if err != nil {
 		t.Fatalf("OpenKVStore failed: %v", err)
@@ -426,6 +431,7 @@ func TestAudit20_14_KVDeletePrefix(t *testing.T) {
 // TestAudit20_15_HotCacheLargeByteValuesHitL2 验证问题 #15：
 // 超过 FastCache 普通 64 KiB 上限的大会话字节（如 128 KiB / 512 KiB）必须经 SetBig/GetBig 正常命中 L2 缓存。
 func TestAudit20_15_HotCacheLargeByteValuesHitL2(t *testing.T) {
+	t.Parallel()
 	hc, err := NewHotCache(256, 16)
 	if err != nil {
 		t.Fatalf("NewHotCache failed: %v", err)
@@ -457,6 +463,7 @@ func TestAudit20_15_HotCacheLargeByteValuesHitL2(t *testing.T) {
 // TestAudit20_18_AnalyticsGatewayStatsPreAggAndBoundedQuantiles 验证问题 #18（分析层）：
 // GatewayStats 利用小时预聚合表 + 有界最近窗口分位数，GatewayStatsCached 在有效窗口内复用内存缓存。
 func TestAudit20_18_AnalyticsGatewayStatsPreAggAndBoundedQuantiles(t *testing.T) {
+	t.Parallel()
 	an, err := OpenAnalyticsDB(":memory:", "")
 	if err != nil {
 		t.Fatalf("OpenAnalyticsDB failed: %v", err)
@@ -513,6 +520,7 @@ func TestAudit20_18_AnalyticsGatewayStatsPreAggAndBoundedQuantiles(t *testing.T)
 // 在线热备份期间存在持续并发写入 Turso 核心库与检查点时，核心库通过 VACUUM INTO 生成事务级一致单文件快照
 // （不包含易跨代撕裂的 -wal/-log），还原后同事务写入的成对记录严格保持原子一致性。
 func TestAudit15_02_OnlineBackupConsistentUnderConcurrentCoreWrites(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	layout, err := appcfg.ResolveLayout(appcfg.LayoutOptions{DataDir: root})
 	if err != nil {
@@ -665,6 +673,7 @@ func TestAudit15_07_DotDataDirIncludesAllDatabases(t *testing.T) {
 // 大量历史流水下，gateway_recent_latencies 槽表行数严格 <= 2000，
 // 重启冷查询与运行期分位计算均绝不扫描全表 gateway_request_logs。
 func TestAudit15_10_AnalyticsQuantilesBoundedWithoutFullSeqScan(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "metrics.duckdb")
 	an, err := OpenAnalyticsDB(dbPath, filepath.Join(dir, "archive"))
@@ -734,6 +743,7 @@ func TestAudit15_10_AnalyticsQuantilesBoundedWithoutFullSeqScan(t *testing.T) {
 // 使用 --config <root>/custom.toml（位于数据根目录内）创建的备份，还原到目标 Layout 时，
 // 必须准确映射写入目标 layout.ConfigFile（即使备份中还存在未使用的默认 config/config.toml）。
 func TestAudit15_15_InRootCustomConfigMapsToTargetConfigFile(t *testing.T) {
+	t.Parallel()
 	srcRoot := t.TempDir()
 	customCfgPath := filepath.Join(srcRoot, "a_custom.toml")
 	customBody := "# active custom config inside root\ntheme = \"ocean\"\n"

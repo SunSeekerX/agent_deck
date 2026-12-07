@@ -1112,9 +1112,103 @@ func readPackageJSONName(pkgPath string) string {
 	return ""
 }
 
+type compiledGlobPattern struct {
+	raw                string
+	clean              string
+	segments           []string
+	hasGlobMeta        []bool
+	literalPrefix      string
+	trailingDoubleStar bool
+}
+
+func compileWorkspaceGlobPattern(rawPat, cleanPat string) compiledGlobPattern {
+	cp := compiledGlobPattern{
+		raw:   rawPat,
+		clean: cleanPat,
+	}
+	trimmed := strings.Trim(cleanPat, "/")
+	if trimmed == "" {
+		cp.segments = []string{""}
+		cp.hasGlobMeta = []bool{false}
+		return cp
+	}
+	rawSegs := strings.Split(trimmed, "/")
+	segs := make([]string, 0, len(rawSegs))
+	hasMeta := make([]bool, 0, len(rawSegs))
+	prefixParts := make([]string, 0, len(rawSegs))
+	collectingPrefix := !strings.HasPrefix(cleanPat, "/")
+
+	for _, seg := range rawSegs {
+		if seg == "**" {
+			collectingPrefix = false
+			if len(segs) > 0 && segs[len(segs)-1] == "**" {
+				continue
+			}
+			segs = append(segs, "**")
+			hasMeta = append(hasMeta, false)
+			continue
+		}
+		meta := strings.ContainsAny(seg, "*?[")
+		if collectingPrefix {
+			if meta || seg == "" || seg == "." || seg == ".." {
+				collectingPrefix = false
+			} else {
+				prefixParts = append(prefixParts, seg)
+			}
+		}
+		segs = append(segs, strings.ToLower(seg))
+		hasMeta = append(hasMeta, meta)
+	}
+	cp.segments = segs
+	cp.hasGlobMeta = hasMeta
+	cp.literalPrefix = strings.Join(prefixParts, "/")
+	cp.trailingDoubleStar = len(segs) > 0 && segs[len(segs)-1] == "**"
+	return cp
+}
+
+func compileWorkspaceGlobPatterns(patterns []string) []compiledGlobPattern {
+	if len(patterns) == 0 {
+		return nil
+	}
+	out := make([]compiledGlobPattern, 0, len(patterns))
+	for _, p := range patterns {
+		clean := normalizeWorkspacePattern(p)
+		if clean == "" {
+			continue
+		}
+		out = append(out, compileWorkspaceGlobPattern(p, clean))
+	}
+	return out
+}
+
+func (cp compiledGlobPattern) matchLowerSegments(tgtLower []string) bool {
+	return matchSegmentsLower(cp.segments, tgtLower, cp.hasGlobMeta)
+}
+
+func splitLowerSlashSegments(slashPath string) []string {
+	trimmed := strings.Trim(slashPath, "/")
+	if trimmed == "" {
+		return []string{""}
+	}
+	return strings.Split(strings.ToLower(trimmed), "/")
+}
+
+func matchCompiledExcludes(compiledNeg []compiledGlobPattern, tgtLower []string) (excluded bool, pruneSubtree bool) {
+	for i := range compiledNeg {
+		if compiledNeg[i].matchLowerSegments(tgtLower) {
+			excluded = true
+			if compiledNeg[i].trailingDoubleStar {
+				return true, true
+			}
+		}
+	}
+	return excluded, false
+}
+
 // expandWorkspacePatterns 展开 pnpm / npm / Cargo / uv 的 glob 模式并过滤排除规则（深层 ** 匹配 + 清单文件识别 + 截断告警）
 func expandWorkspacePatterns(baseDir string, includePatterns, excludePatterns []string, manifestFile string) ([]string, []string) {
 	pos, neg := splitWorkspacePatterns(includePatterns, excludePatterns)
+	compiledNeg := compileWorkspaceGlobPatterns(neg)
 
 	var dirs []string
 	var warns []string
@@ -1126,13 +1220,14 @@ func expandWorkspacePatterns(baseDir string, includePatterns, excludePatterns []
 		if key == "" || seen[key] {
 			return
 		}
-		if isExcludedByPatterns(baseDir, norm, neg) {
+		if isExcludedByCompiledPatterns(baseDir, norm, compiledNeg) {
 			return
 		}
 		seen[key] = true
 		dirs = append(dirs, norm)
 	}
 
+	var deepPatterns []compiledGlobPattern
 	for _, pat := range pos {
 		cleanPat := normalizeWorkspacePattern(pat)
 		if cleanPat == "" || cleanPat == "." {
@@ -1149,103 +1244,86 @@ func expandWorkspacePatterns(baseDir string, includePatterns, excludePatterns []
 			warns = append(warns, fmt.Sprintf("skipped glob without base directory: %s", pat))
 			continue
 		}
-		matched, globWarns := matchWorkspaceGlobDirs(baseDir, cleanPat, neg, manifestFile)
-		if len(globWarns) > 0 {
-			warns = append(warns, globWarns...)
-		}
-		if len(matched) == 0 {
-			warns = append(warns, fmt.Sprintf("pattern matched no folders: %s", pat))
+		if !strings.Contains(cleanPat, "**") {
+			matched := matchSingleLevelGlobDirs(baseDir, cleanPat, compiledNeg, manifestFile)
+			if len(matched) == 0 {
+				warns = append(warns, fmt.Sprintf("pattern matched no folders: %s", pat))
+				continue
+			}
+			for _, m := range matched {
+				addDir(m)
+			}
 			continue
 		}
-		for _, m := range matched {
-			addDir(m)
+		deepPatterns = append(deepPatterns, compileWorkspaceGlobPattern(pat, cleanPat))
+	}
+
+	if len(deepPatterns) > 0 {
+		matchedPerPat, deepWarns := matchWorkspaceDoubleStarPatterns(baseDir, deepPatterns, compiledNeg, manifestFile)
+		if len(deepWarns) > 0 {
+			warns = append(warns, deepWarns...)
+		}
+		for i, cp := range deepPatterns {
+			matched := matchedPerPat[i]
+			if len(matched) == 0 {
+				warns = append(warns, fmt.Sprintf("pattern matched no folders: %s", cp.raw))
+				continue
+			}
+			for _, m := range matched {
+				addDir(m)
+			}
 		}
 	}
+
 	sort.Slice(dirs, func(i, j int) bool { return NaturalLess(dirs[i], dirs[j]) })
 	return dirs, warns
 }
 
+func matchSingleLevelGlobDirs(baseDir, slashPattern string, compiledNeg []compiledGlobPattern, manifestFile string) []string {
+	matches, err := filepath.Glob(filepath.Join(baseDir, filepath.FromSlash(slashPattern)))
+	if err != nil {
+		return nil
+	}
+	rawDirs := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if info, serr := os.Stat(m); serr == nil && info.IsDir() {
+			if !isExcludedByCompiledPatterns(baseDir, m, compiledNeg) {
+				rawDirs = append(rawDirs, m)
+			}
+		}
+	}
+	if manifestFile != "" && len(rawDirs) > 0 {
+		var withManifest []string
+		for _, d := range rawDirs {
+			if hasManifestFile(d, manifestFile) {
+				withManifest = append(withManifest, d)
+			}
+		}
+		if len(withManifest) > 0 {
+			return withManifest
+		}
+	}
+	return rawDirs
+}
+
 func matchWorkspaceGlobDirs(baseDir, slashPattern string, negPatterns []string, manifestFile string) ([]string, []string) {
+	compiledNeg := compileWorkspaceGlobPatterns(negPatterns)
 	// 简单单层 glob（如 packages/*）直接使用 filepath.Glob 极速匹配
 	if !strings.Contains(slashPattern, "**") {
-		matches, err := filepath.Glob(filepath.Join(baseDir, filepath.FromSlash(slashPattern)))
-		if err != nil {
-			return nil, nil
-		}
-		rawDirs := make([]string, 0, len(matches))
-		for _, m := range matches {
-			if info, serr := os.Stat(m); serr == nil && info.IsDir() {
-				if !isExcludedByPatterns(baseDir, m, negPatterns) {
-					rawDirs = append(rawDirs, m)
-				}
-			}
-		}
-		if manifestFile != "" && len(rawDirs) > 0 {
-			var withManifest []string
-			for _, d := range rawDirs {
-				if hasManifestFile(d, manifestFile) {
-					withManifest = append(withManifest, d)
-				}
-			}
-			if len(withManifest) > 0 {
-				return withManifest, nil
-			}
-		}
-		return rawDirs, nil
+		return matchSingleLevelGlobDirs(baseDir, slashPattern, compiledNeg, manifestFile), nil
 	}
-
-	// 含 ** 的深层 glob 遍历（支持最多 16 层、有界访问上限并在截断时显式告警）
-	const maxDepth = 16
-	const maxVisitedDirs = 12000
-	var matched []string
-	parentsWithChildren := make(map[string]bool)
-	var warns []string
-	visited := 0
-	depthTruncated := false
-	countTruncated := false
-
-	rootClean := filepath.Clean(baseDir)
-	_ = filepath.WalkDir(rootClean, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || !d.IsDir() {
-			return nil
-		}
-		if p == rootClean {
-			return nil
-		}
-		parentsWithChildren[canonicalPathKey(filepath.Dir(p))] = true
-		if searchSkipDirs[strings.ToLower(d.Name())] {
-			return filepath.SkipDir
-		}
-		visited++
-		if visited > maxVisitedDirs {
-			countTruncated = true
-			return fs.SkipAll
-		}
-		rel, rerr := filepath.Rel(rootClean, p)
-		if rerr != nil {
-			return nil
-		}
-		relSlash := filepath.ToSlash(rel)
-		depth := strings.Count(relSlash, "/") + 1
-		if globMatchDoubleStar(slashPattern, relSlash) && !isExcludedByPatterns(rootClean, p, negPatterns) {
-			matched = append(matched, p)
-		}
-		if depth >= maxDepth {
-			depthTruncated = true
-			return filepath.SkipDir
-		}
-		return nil
-	})
-	if depthTruncated {
-		warns = append(warns, fmt.Sprintf("glob %q reached max depth (%d); deeper folders may be omitted", slashPattern, maxDepth))
-	}
-	if countTruncated {
-		warns = append(warns, fmt.Sprintf("glob %q reached scan limit (%d dirs); results may be truncated", slashPattern, maxVisitedDirs))
-	}
-	if len(matched) == 0 {
+	cp := compileWorkspaceGlobPattern(slashPattern, slashPattern)
+	matchedPerPat, warns := matchWorkspaceDoubleStarPatterns(baseDir, []compiledGlobPattern{cp}, compiledNeg, manifestFile)
+	if len(matchedPerPat) == 0 {
 		return nil, warns
 	}
+	return matchedPerPat[0], warns
+}
 
+func filterDoubleStarMatchedDirs(matched []string, parentsWithChildren map[string]bool, manifestFile string) []string {
+	if len(matched) == 0 {
+		return nil
+	}
 	// 对于 pnpm/npm/Cargo/uv 的 ** 通配符：优先只返回真实包含清单文件的项目目录，避免把中间容器目录误当成项目
 	if manifestFile != "" {
 		var withManifest []string
@@ -1255,7 +1333,7 @@ func matchWorkspaceGlobDirs(baseDir, slashPattern string, negPatterns []string, 
 			}
 		}
 		if len(withManifest) > 0 {
-			return withManifest, warns
+			return withManifest
 		}
 		// 若整个匹配集均不含清单文件（例如纯空目录结构），仅保留叶子目录过滤中间容器目录
 		var leaves []string
@@ -1264,30 +1342,146 @@ func matchWorkspaceGlobDirs(baseDir, slashPattern string, negPatterns []string, 
 				leaves = append(leaves, dir)
 			}
 		}
-		return leaves, warns
+		return leaves
 	}
-	return matched, warns
+	return matched
 }
 
-func isExcludedByPatterns(baseDir, absDir string, negPatterns []string) bool {
-	if len(negPatterns) == 0 || baseDir == "" {
+func matchWorkspaceDoubleStarPatterns(baseDir string, patterns []compiledGlobPattern, compiledNeg []compiledGlobPattern, manifestFile string) ([][]string, []string) {
+	// 含 ** 的深层 glob 遍历：按静态字面目录前缀收窄并合并共享遍历根，排除子树直接 SkipDir 剪枝
+	const maxDepth = 16
+	const maxVisitedDirs = 12000
+
+	type indexedPattern struct {
+		idx int
+		cp  compiledGlobPattern
+	}
+	type walkGroup struct {
+		prefix   string
+		patterns []indexedPattern
+	}
+
+	sorted := make([]indexedPattern, len(patterns))
+	for i, cp := range patterns {
+		sorted[i] = indexedPattern{idx: i, cp: cp}
+	}
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return len(sorted[i].cp.literalPrefix) < len(sorted[j].cp.literalPrefix)
+	})
+
+	var groups []walkGroup
+	for _, item := range sorted {
+		merged := false
+		for gi := range groups {
+			gp := groups[gi].prefix
+			if gp == "" || gp == item.cp.literalPrefix || strings.HasPrefix(item.cp.literalPrefix, gp+"/") {
+				groups[gi].patterns = append(groups[gi].patterns, item)
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			groups = append(groups, walkGroup{
+				prefix:   item.cp.literalPrefix,
+				patterns: []indexedPattern{item},
+			})
+		}
+	}
+
+	rootClean := filepath.Clean(baseDir)
+	results := make([][]string, len(patterns))
+	var warns []string
+
+	for _, g := range groups {
+		walkRoot := rootClean
+		if g.prefix != "" {
+			walkRoot = filepath.Join(rootClean, filepath.FromSlash(g.prefix))
+			info, err := os.Stat(walkRoot)
+			if err != nil || !info.IsDir() {
+				continue
+			}
+		}
+
+		groupMatches := make([][]string, len(g.patterns))
+		parentsWithChildren := make(map[string]bool)
+		visited := 0
+		depthTruncated := false
+		countTruncated := false
+
+		_ = filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || !d.IsDir() {
+				return nil
+			}
+			if p == rootClean {
+				return nil
+			}
+			parentsWithChildren[canonicalPathKey(filepath.Dir(p))] = true
+			if searchSkipDirs[strings.ToLower(d.Name())] {
+				return filepath.SkipDir
+			}
+			visited++
+			if visited > maxVisitedDirs {
+				countTruncated = true
+				return fs.SkipAll
+			}
+			rel, rerr := filepath.Rel(rootClean, p)
+			if rerr != nil {
+				return nil
+			}
+			relSlash := filepath.ToSlash(rel)
+			depth := strings.Count(relSlash, "/") + 1
+			tgtLower := splitLowerSlashSegments(relSlash)
+
+			excluded, pruneSubtree := matchCompiledExcludes(compiledNeg, tgtLower)
+			if pruneSubtree {
+				return filepath.SkipDir
+			}
+			if !excluded {
+				for pi := range g.patterns {
+					if g.patterns[pi].cp.matchLowerSegments(tgtLower) {
+						groupMatches[pi] = append(groupMatches[pi], p)
+					}
+				}
+			}
+			if depth >= maxDepth {
+				depthTruncated = true
+				return filepath.SkipDir
+			}
+			return nil
+		})
+
+		for pi, item := range g.patterns {
+			if depthTruncated {
+				warns = append(warns, fmt.Sprintf("glob %q reached max depth (%d); deeper folders may be omitted", item.cp.clean, maxDepth))
+			}
+			if countTruncated {
+				warns = append(warns, fmt.Sprintf("glob %q reached scan limit (%d dirs); results may be truncated", item.cp.clean, maxVisitedDirs))
+			}
+			results[item.idx] = filterDoubleStarMatchedDirs(groupMatches[pi], parentsWithChildren, manifestFile)
+		}
+	}
+
+	return results, warns
+}
+
+func isExcludedByCompiledPatterns(baseDir, absDir string, compiledNeg []compiledGlobPattern) bool {
+	if len(compiledNeg) == 0 || baseDir == "" {
 		return false
 	}
 	rel, err := filepath.Rel(baseDir, absDir)
 	if err != nil {
 		return false
 	}
-	relSlash := filepath.ToSlash(rel)
-	for _, np := range negPatterns {
-		cleanNP := normalizeWorkspacePattern(np)
-		if cleanNP == "" {
-			continue
-		}
-		if globMatchDoubleStar(cleanNP, relSlash) {
-			return true
-		}
+	tgtLower := splitLowerSlashSegments(filepath.ToSlash(rel))
+	excluded, _ := matchCompiledExcludes(compiledNeg, tgtLower)
+	return excluded
+}
+
+func isExcludedByPatterns(baseDir, absDir string, negPatterns []string) bool {
+	if len(negPatterns) == 0 || baseDir == "" {
+		return false
 	}
-	return false
+	return isExcludedByCompiledPatterns(baseDir, absDir, compileWorkspaceGlobPatterns(negPatterns))
 }
 
 func normalizeWorkspacePattern(pattern string) string {
@@ -1299,32 +1493,80 @@ func normalizeWorkspacePattern(pattern string) string {
 }
 
 func globMatchDoubleStar(pattern, target string) bool {
-	patParts := strings.Split(strings.Trim(pattern, "/"), "/")
-	tgtParts := strings.Split(strings.Trim(target, "/"), "/")
-	return matchSegments(patParts, tgtParts)
+	cp := compileWorkspaceGlobPattern(pattern, pattern)
+	return cp.matchLowerSegments(splitLowerSlashSegments(target))
 }
 
 func matchSegments(pat, tgt []string) bool {
-	if len(pat) == 0 {
-		return len(tgt) == 0
-	}
-	if pat[0] == "**" {
-		if matchSegments(pat[1:], tgt) {
-			return true
+	pi, ti := 0, 0
+	starPi := -1
+	starTi := 0
+	for ti < len(tgt) {
+		if pi < len(pat) && pat[pi] == "**" {
+			starPi = pi
+			starTi = ti
+			pi++
+			continue
 		}
-		if len(tgt) > 0 {
-			return matchSegments(pat, tgt[1:])
+		if pi < len(pat) {
+			pLow := strings.ToLower(pat[pi])
+			tLow := strings.ToLower(tgt[ti])
+			if matchSingleSegmentLower(pLow, tLow, strings.ContainsAny(pLow, "*?[")) {
+				pi++
+				ti++
+				continue
+			}
+		}
+		if starPi != -1 {
+			starTi++
+			ti = starTi
+			pi = starPi + 1
+			continue
 		}
 		return false
 	}
-	if len(tgt) == 0 {
+	for pi < len(pat) && pat[pi] == "**" {
+		pi++
+	}
+	return pi == len(pat)
+}
+
+func matchSegmentsLower(pat, tgt []string, hasMeta []bool) bool {
+	pi, ti := 0, 0
+	starPi := -1
+	starTi := 0
+	for ti < len(tgt) {
+		if pi < len(pat) && pat[pi] == "**" {
+			starPi = pi
+			starTi = ti
+			pi++
+			continue
+		}
+		if pi < len(pat) && matchSingleSegmentLower(pat[pi], tgt[ti], hasMeta != nil && hasMeta[pi]) {
+			pi++
+			ti++
+			continue
+		}
+		if starPi != -1 {
+			starTi++
+			ti = starTi
+			pi = starPi + 1
+			continue
+		}
 		return false
 	}
-	ok, err := path.Match(strings.ToLower(pat[0]), strings.ToLower(tgt[0]))
-	if err != nil || !ok {
-		return false
+	for pi < len(pat) && pat[pi] == "**" {
+		pi++
 	}
-	return matchSegments(pat[1:], tgt[1:])
+	return pi == len(pat)
+}
+
+func matchSingleSegmentLower(patSeg, tgtSeg string, hasMeta bool) bool {
+	if !hasMeta {
+		return patSeg == tgtSeg
+	}
+	ok, err := path.Match(patSeg, tgtSeg)
+	return err == nil && ok
 }
 
 func projectFileToDir(absPath string) string {

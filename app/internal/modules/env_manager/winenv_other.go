@@ -137,33 +137,8 @@ func RestoreEnvSnapshot(_, _ string) (EnvMutationResult, error) {
 	return EnvMutationResult{}, errWinOnly()
 }
 
-// ScanCommandShadows 在非 Windows 平台扫描 PATH 多命中
+// ScanCommandShadows 在非 Windows 平台通过单趟共享并发 os.ReadDir 目录索引扫描 PATH 多命中
 func ScanCommandShadows(state WinEnvState) []CommandShadow {
 	watched := []string{"node", "npm", "python3", "python", "java", "go", "rustc", "php", "dotnet", "git", "bun", "uv"}
-	var out []CommandShadow
-	for _, cmd := range watched {
-		var hits []string
-		seen := map[string]bool{}
-		for _, it := range state.PathItems {
-			if !it.Exists {
-				continue
-			}
-			cand := filepath.Join(it.Expanded, cmd)
-			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-				if !seen[cand] {
-					seen[cand] = true
-					hits = append(hits, cand)
-				}
-			}
-		}
-		if len(hits) > 0 {
-			out = append(out, CommandShadow{
-				Command:     cmd,
-				ActivePath:  hits[0],
-				Candidates:  hits,
-				HasConflict: len(hits) > 1,
-			})
-		}
-	}
-	return out
+	return scanCommandShadowsIndexed(state, watched, []string{""}, false, nil, false)
 }

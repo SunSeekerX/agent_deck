@@ -1,0 +1,221 @@
+{
+  "brandSub": "Trung tâm GPU thuần bản địa cho AI Coding Agent",
+  "nav": {
+    "stage": "Sân khấu 3D",
+    "previews": "Giao diện",
+    "features": "Tính năng",
+    "storage": "5 Tầng DL",
+    "ecosystem": "31 Agent",
+    "architecture": "Kiến trúc",
+    "download": "Tải v1"
+  },
+  "actions": {
+    "downloadNow": "Tải Windows v1",
+    "enterExplode": "Tách lớp 3D",
+    "enterPureMode": "Chế độ 3D Toàn màn hình",
+    "exitPureMode": "Thoát studio (Esc)",
+    "browserFullscreen": "Toàn màn hình",
+    "exitBrowserFullscreen": "Thoát toàn màn hình",
+    "hideHud": "Ẩn HUD (H)",
+    "showHud": "Hiện điều khiển (H)",
+    "exportSnapshot": "Lưu ảnh nét cao",
+    "snapshotSaved": "Đã lưu PNG",
+    "speedLabel": "Tốc độ luồng",
+    "resetCamera": "Đặt lại góc nhìn",
+    "autoRotateOn": "Dừng xoay",
+    "autoRotateOff": "Tự động xoay",
+    "hotspotsOn": "Ẩn chú thích",
+    "hotspotsOff": "Hiện chú thích",
+    "themeToLight": "Chế độ Sáng",
+    "themeToDark": "Chế độ Tối",
+    "langSwitch": "EN",
+    "copy": "Sao chép",
+    "copied": "Đã chép",
+    "inspectIn3d": "Phóng to tầng này trong 3D",
+    "zoomIn": "Phóng to",
+    "zoomOut": "Thu nhỏ"
+  },
+  "appearancePanel": {
+    "buttonLabel": "Giao diện",
+    "menuLabel": "Menu",
+    "system": "Hệ thống",
+    "dark": "Tối",
+    "light": "Sáng",
+    "modern": "Hiện đại",
+    "guofeng": "Cổ phong",
+    "classic": "Cổ điển",
+    "autoLang": "Theo ngôn ngữ hệ thống",
+    "syncHint": "Cả 17 chủ đề và chế độ sáng/tối đều tự lưu và đồng bộ trực tiếp ánh sáng sân khấu 3D."
+  },
+  "hero": {
+    "eyebrow": "GO 1.27 · MYGO NATIVE GPU UI · KHÔNG WEBVIEW2 · BẢN V1",
+    "titleLine1": "Trung tâm GPU thuần bản địa",
+    "titleLine2": "cho mọi AI Coding Agent",
+    "subtitle": "Không còn nặng nề vì Electron hay WebView2. Ứng dụng Go GPU thuần bản địa quản lý 31 AI Agent trên Windows, WSL và SSH — kèm động cơ dữ liệu 5 tầng, cổng 6 giao thức và tháp terminal Ghostty.",
+    "dragHint": "Kéo 360° để xoay · Nhấn F mở Studio 3D toàn màn hình · Bấm vào ghim để xem chi tiết",
+    "pureStudioTitle": "AgentDeck Nexus Rig · Studio 3D Thuần Khiết",
+    "pureStudioHint": "Kéo trái xoay · Lăn chuột zoom · Kéo phải di chuyển · Nhấp đúp đặt lại · H ẩn HUD · Esc thoát",
+    "kpiStrip": [
+      {
+        "value": "31",
+        "label": "AI Coding Agent quản lý"
+      },
+      {
+        "value": "20",
+        "label": "Mô-đun nghiệp vụ độc lập"
+      },
+      {
+        "value": "5 Tầng",
+        "label": "Động cơ dữ liệu nội bộ"
+      },
+      {
+        "value": "0 MB",
+        "label": "Không WebView2 / Electron"
+      },
+      {
+        "value": "2.35s",
+        "label": "Quét NTFS MFT (3,17M tệp)"
+      },
+      {
+        "value": "16 Ngôn ngữ",
+        "label": "Đổi nóng + hỗ trợ RTL"
+      }
+    ]
+  },
+  "controls": {
+    "cameraGroup": "Góc máy quay",
+    "materialGroup": "Chất liệu Shader",
+    "explodeLabel": "Tách lớp 3D",
+    "displayGroup": "Màn hình 3D",
+    "presets": {
+      "overview": "Tổng quan",
+      "storage": "Tháp 5 tầng",
+      "gateway": "Cổng giao thức",
+      "workstation": "Màn hình GPU",
+      "blueprint": "Nhìn từ trên"
+    },
+    "materials": {
+      "obsidian": "Kim loại Đen",
+      "ceramic": "Gốm Sáng",
+      "wireframe": "Khung dây CAD",
+      "hologram": "Toàn ảnh X-Ray"
+    },
+    "screens": {
+      "agents_dark": "Cấu hình Agent",
+      "terminal_dark": "Tháp Terminal",
+      "gateway_dark": "Cổng Giao thức",
+      "software_dark": "Phần mềm",
+      "agents_light": "Giao diện Sáng",
+      "canvas_light": "Canvas Vô hạn"
+    }
+  },
+  "previews": {
+    "eyebrow": "REAL 2X NATIVE GPU CAPTURE",
+    "title": "Ảnh chụp thật không bộ lọc · Xuất trực tiếp từ GPU",
+    "subtitle": "Chụp trực tiếp từ trình kết xuất GPU 2560×1600 của AgentDeck: chế độ tối/sáng, canvas vô hạn, tháp terminal song song, cổng giao thức, quản lý phần mềm và RTL 16 ngôn ngữ.",
+    "nativeResLabel": "Độ phân giải gốc",
+    "pipelineLabel": "Đường ống đồ họa",
+    "inspectOn3d": "Chiếu lên màn hình nổi 3D phía trên",
+    "items": [
+      {
+        "id": "agents_dark",
+        "tab": "Trung tâm Agent",
+        "badge": "Chế độ Tối · Đổi nguồn 1 chạm",
+        "title": "Tự nhận diện 31 Agent và chuyển hồ sơ nguyên tử",
+        "desc": "Phát hiện ứng dụng Desktop, IDE, CLI, tiện ích mở rộng cùng xác thực OAuth/API thực và theo dõi bản cập nhật chính thức.",
+        "src": "./previews/agents_dark.webp"
+      },
+      {
+        "id": "terminal_dark",
+        "tab": "Tháp Terminal",
+        "badge": "ConPTY + Ghostty VT",
+        "title": "Phiên WSL Agent song song × Ngăn dịch vụ Windows",
+        "desc": "Tối ưu chạy nhiều WSL Agent cùng máy chủ PowerShell với lưới giám sát 2×2, radar cảnh báo và nhảy dòng VS Code.",
+        "src": "./previews/terminal_dark.webp"
+      },
+      {
+        "id": "canvas_light",
+        "tab": "Canvas Vô hạn",
+        "badge": "Chế độ Sáng · Giữ Space để kéo",
+        "title": "Trình sửa mã cố định + Canvas terminal không gian 120fps",
+        "desc": "Khung đọc mã luôn sắc nét không bị phóng thu; các terminal bị che tự thu gọn thành thanh 34px giữ mượt 120fps.",
+        "src": "./previews/canvas_light.webp"
+      },
+      {
+        "id": "gateway_dark",
+        "tab": "Cổng Giao thức",
+        "badge": "6 giao thức · Đo đạc DuckDB",
+        "title": "Định tuyến, tổng hợp và chuyển dự phòng chuẩn đặc tả",
+        "desc": "Hỗ trợ Direct, Routing và Aggregation với chuyển đổi SSE cho Claude, OpenAI, Gemini, Grok, Kiro và ngắt mạch 429/5xx.",
+        "src": "./previews/gateway_dark.webp"
+      },
+      {
+        "id": "sessions_light",
+        "tab": "Lịch sử Hội thoại",
+        "badge": "Tìm kiếm lai Zvec + FTS5",
+        "title": "Tìm kiếm ký ức toàn bộ Agent giữa Windows và WSL",
+        "desc": "Hiển thị Markdown bằng GPU, gập chuỗi suy luận, thống kê diff và khôi phục phiên ngay trong terminal tích hợp.",
+        "src": "./previews/sessions_light.webp"
+      },
+      {
+        "id": "software_dark",
+        "tab": "Quản lý Phần mềm",
+        "badge": "Quét 18ms · Dọn sạch tàn dư",
+        "title": "Kiểm kê Win32/Store siêu tốc và quét tệp sót theo độ tin cậy",
+        "desc": "Phân loại MSI, Inno, NSIS, WiX, Squirrel, AppX với gỡ cài đặt hàng loạt, bảo vệ Thùng rác và sao lưu Registry.",
+        "src": "./previews/software_dark.webp"
+      },
+      {
+        "id": "about_rtl_ar",
+        "tab": "16 Ngôn ngữ & RTL",
+        "badge": "Đảo chiều logic tiếng Ả Rập",
+        "title": "Chuyển nóng 16 ngôn ngữ không cần khởi động lại",
+        "desc": "Từ điển JSON phẳng O(1) không khóa và bố cục RTL hoàn chỉnh nhưng vẫn khóa mã nguồn, đường dẫn và API Key theo chiều LTR.",
+        "src": "./previews/about_rtl_ar.webp"
+      }
+    ]
+  },
+  "bento": {
+    "eyebrow": "CAPABILITY MATRIX · 20 VERTICAL MODULES",
+    "title": "Chiều sâu kỹ thuật từ cấu hình AI tới vận hành hệ thống",
+    "subtitle": "Không phải vỏ web mỏng — mọi phân hệ đều bám sát API gốc của hệ điều hành và chuẩn CLI chính thức."
+  },
+  "storage": {
+    "eyebrow": "FIVE-TIER EMBEDDED DATA ENGINE",
+    "title": "Redis, SQL, LSM, ClickHouse và tìm kiếm vector trong một tệp duy nhất",
+    "subtitle": "Không cần dịch vụ ngoài; bản di động cô lập toàn bộ dữ liệu trong .\\data\\. Bấm vào từng tầng để phóng to đĩa 3D tương ứng."
+  },
+  "ecosystem": {
+    "eyebrow": "31 AI AGENTS · WINDOWS + WSL + SSH",
+    "title": "31 AI Coding Agent hàng đầu hội tụ trong một bảng điều khiển",
+    "subtitle": "8 trình điều khiển chuyên sâu cấp 1 + 23 trình điều khiển khai báo kèm biểu tượng chính hãng và bộ lọc tức thì.",
+    "filterAll": "Tất cả 31 Agent",
+    "filterCore": "8 Chủ lực",
+    "filterExtended": "23 Mở rộng",
+    "searchPlaceholder": "Tìm tên Agent, định dạng cấu hình hoặc giao thức…"
+  },
+  "architecture": {
+    "eyebrow": "CLEAN SLATE MODULAR MONOLITH · GO AST GUARDED",
+    "title": "Bốn vòng đồng tâm + 20 khối nghiệp vụ không phụ thuộc chéo",
+    "subtitle": "Được bảo vệ liên tục bằng Go AST trong app/arch_guard_test.go: phụ thuộc một chiều L0→L4, xóa 1 thư mục là gỡ sạch tính năng."
+  },
+  "download": {
+    "eyebrow": "RELEASE V1 · DUAL DISTRIBUTION · VERIFIED SHA256",
+    "title": "Phân phối hai dạng kiểm chứng SHA256 và nâng cấp có sao lưu",
+    "subtitle": "Đánh số phiên bản nguyên (v1 / v2 / v3), tự động tạo bản sao lưu trước nâng cấp qua /releases/update-windows-amd64.json.",
+    "portableTitle": "Bản Di động không cần cài (Portable ZIP)",
+    "portableDesc": "Giải nén chạy ngay kèm portable.flag, ghostty-vt.dll và zvec_c_api.dll; toàn bộ dữ liệu nằm gọn trong .\\data\\.",
+    "portableCta": "Tải bản Portable ZIP",
+    "installerTitle": "Trình cài đặt Windows (NSIS EXE)",
+    "installerDesc": "Cài đặt không cần UAC vào %LOCALAPPDATA%\\Programs\\agent_deck với giao diện 16 ngôn ngữ và giữ nguyên dữ liệu.",
+    "installerCta": "Tải bộ cài EXE",
+    "shaLabel": "Mã kiểm tra SHA256",
+    "cliTitle": "Khởi chạy nhanh CLI và cờ tự động hóa",
+    "deployHintTitle": "Sẵn sàng triển khai tĩnh Jenkins + Nginx",
+    "deployHintDesc": "Đã có sẵn website/Jenkinsfile và nginx_site.conf. Chỉ cần tải gói mới cùng update-windows-amd64.json lên /releases/."
+  },
+  "footer": {
+    "tagline": "Trung tâm desktop GPU thế hệ mới cho kỹ thuật đa Agent · Go 1.27 + MyGo + Lưu trữ 5 tầng",
+    "builtWith": "Sân khấu 3D dùng engine Three.js PBR/GLSL tự xây · Không CDN ngoài · Sẵn sàng Nginx tĩnh"
+  }
+}

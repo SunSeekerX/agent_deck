@@ -13,7 +13,10 @@ import (
 	"agent_deck/internal/core/storage"
 )
 
-const detailKVNamespace = "sdet"
+const (
+	detailKVNamespace          = "sdet"
+	resumeCommandRepairVersion = "resume_repair_v1"
+)
 
 // Store 封装基于统一五层存储中枢（Turso MVCC + Otter/FastCache + Pebble zstd + DuckDB 2.0 + Zvec/FTS5）
 // 的会话元数据索引、多级详情缓存、混合全文语义检索与网关分析存储
@@ -32,8 +35,8 @@ func OpenStoreWithHub(hub *storage.Hub) *Store {
 		hub:     hub,
 		ownsHub: false,
 	}
-	st.repairLegacyResumeCommands()
-	st.syncRebuiltSearchState()
+	repaired := st.repairLegacyResumeCommands()
+	st.syncRebuiltSearchState(repaired)
 	return st
 }
 
@@ -53,8 +56,8 @@ func OpenStore(dbPath string) (*Store, error) {
 			return nil, err
 		}
 		st := &Store{hub: hub, ownsHub: true}
-		st.repairLegacyResumeCommands()
-		st.syncRebuiltSearchState()
+		repaired := st.repairLegacyResumeCommands()
+		st.syncRebuiltSearchState(repaired)
 		return st, nil
 	}
 	root := filepath.Dir(dbPath)
@@ -71,48 +74,52 @@ func OpenStore(dbPath string) (*Store, error) {
 		return nil, err
 	}
 	st := &Store{hub: hub, ownsHub: true}
-	st.repairLegacyResumeCommands()
-	st.syncRebuiltSearchState()
+	repaired := st.repairLegacyResumeCommands()
+	st.syncRebuiltSearchState(repaired)
 	return st, nil
 }
 
 // syncRebuiltSearchState 当搜索引擎重建或搜索库丢失变成空库（核心库仍有会话而搜索文档为 0）时：
 // 1. 重置 sessions_meta 正文完成标记，恢复自动与手动正文索引重建入口；
-// 2. 立即批量回填全部既有会话的标题/摘要/路径元数据到搜索引擎，确保未变化会话立即可搜索。
-func (s *Store) syncRebuiltSearchState() {
-	if s == nil || s.hub == nil || s.hub.Search == nil {
+// 2. 立即批量回填全部既有会话的标题/摘要/路径元数据到搜索引擎，确保未变化会话立即可搜索；
+// 3. 仅在重建、修复改写、镜像未就绪或与核心库签名不一致时重建跨进程 SQLite WAL 镜像，消除稳态冷启动整表擦写。
+func (s *Store) syncRebuiltSearchState(repaired bool) {
+	if s == nil || s.hub == nil || s.hub.Search == nil || s.hub.Search.ReadOnly() {
 		return
 	}
 	db := s.DB()
 	if db == nil {
 		return
 	}
-	defer func() { _ = s.rebuildSessionMirrorLocked() }()
+	var coreCnt int64
+	coreCntErr := db.QueryRow(`SELECT COUNT(*) FROM sessions_meta`).Scan(&coreCnt)
+
 	needsSync := s.hub.Search.WasRebuilt()
-	if !needsSync && s.hub.Search.DocCount() == 0 {
-		var coreCnt int64
-		if db.QueryRow(`SELECT COUNT(*) FROM sessions_meta`).Scan(&coreCnt) == nil && coreCnt > 0 {
-			needsSync = true
+	if !needsSync && s.hub.Search.DocCount() == 0 && coreCntErr == nil && coreCnt > 0 {
+		needsSync = true
+	}
+	if needsSync {
+		_, _ = db.Exec(`UPDATE sessions_meta SET body_indexed_mtime = 0, body_index_kind = '' WHERE body_indexed_mtime <> 0 OR body_index_kind <> ''`)
+		if all, err := s.LoadAllSessions(); err == nil && len(all) > 0 {
+			docs := make([]storage.SearchDoc, 0, len(all))
+			for _, m := range all {
+				docs = append(docs, storage.SearchDoc{
+					Key:        m.Key,
+					DocType:    "session",
+					AgentID:    m.AgentID,
+					EnvID:      m.EnvID,
+					Title:      m.Title,
+					Summary:    m.Summary,
+					ProjectDir: m.ProjectDir,
+				})
+			}
+			_ = s.hub.Search.UpsertDocsBatch(docs)
 		}
 	}
-	if !needsSync {
-		return
-	}
-	_, _ = db.Exec(`UPDATE sessions_meta SET body_indexed_mtime = 0, body_index_kind = '' WHERE body_indexed_mtime <> 0 OR body_index_kind <> ''`)
-	if all, err := s.LoadAllSessions(); err == nil && len(all) > 0 {
-		docs := make([]storage.SearchDoc, 0, len(all))
-		for _, m := range all {
-			docs = append(docs, storage.SearchDoc{
-				Key:        m.Key,
-				DocType:    "session",
-				AgentID:    m.AgentID,
-				EnvID:      m.EnvID,
-				Title:      m.Title,
-				Summary:    m.Summary,
-				ProjectDir: m.ProjectDir,
-			})
-		}
-		_ = s.hub.Search.UpsertDocsBatch(docs)
+
+	needsMirror := needsSync || repaired || s.hub.Search.SessionsMirrorReady() != nil || !s.sessionMirrorMatchesCoreLocked(db)
+	if needsMirror {
+		_ = s.rebuildSessionMirrorLocked()
 	}
 }
 
@@ -145,11 +152,21 @@ func sessionMetasToMirrorRows(metas []SessionMeta) []storage.SessionMirrorRow {
 	return rows
 }
 
-// repairLegacyResumeCommands 在打开索引库时自动升级历史残留的不安全/过时恢复命令（如旧 Kiro --resume、未转义参数、WSL UNC 路径）
-func (s *Store) repairLegacyResumeCommands() {
+// repairLegacyResumeCommands 在打开索引库时按版本标记一次性升级历史残留的不安全/过时恢复命令（如旧 Kiro --resume、未转义参数、WSL UNC 路径）。
+func (s *Store) repairLegacyResumeCommands() bool {
+	if s == nil || s.hub == nil || s.hub.Core == nil || s.hub.Core.ReadOnly() {
+		return false
+	}
 	db := s.DB()
 	if db == nil {
-		return
+		return false
+	}
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS sessions_store_meta (key TEXT PRIMARY KEY, val TEXT NOT NULL)`); err != nil {
+		return false
+	}
+	var marker string
+	if db.QueryRow(`SELECT val FROM sessions_store_meta WHERE key = 'resume_command_repair'`).Scan(&marker) == nil && marker == resumeCommandRepairVersion {
+		return false
 	}
 	type pendingFix struct {
 		key     string
@@ -157,7 +174,7 @@ func (s *Store) repairLegacyResumeCommands() {
 	}
 	rows, err := db.Query(`SELECT session_key, agent_id, env_id, env_label, session_id, source_path, resume_command, format FROM sessions_meta`)
 	if err != nil {
-		return
+		return false
 	}
 	var fixes []pendingFix
 	for rows.Next() {
@@ -172,24 +189,38 @@ func (s *Store) repairLegacyResumeCommands() {
 			fixes = append(fixes, pendingFix{key: m.Key, safeCmd: safeCmd})
 		}
 	}
+	rowsErr := rows.Err()
 	_ = rows.Close()
-	if len(fixes) == 0 {
-		return
+	if rowsErr != nil {
+		return false
 	}
 	tx, err := db.Begin()
 	if err != nil {
-		return
+		return false
 	}
-	stmt, err := tx.Prepare(`UPDATE sessions_meta SET resume_command = ? WHERE session_key = ?`)
-	if err != nil {
+	if len(fixes) > 0 {
+		stmt, err := tx.Prepare(`UPDATE sessions_meta SET resume_command = ? WHERE session_key = ?`)
+		if err != nil {
+			_ = tx.Rollback()
+			return false
+		}
+		for _, f := range fixes {
+			if _, err := stmt.Exec(f.safeCmd, f.key); err != nil {
+				_ = stmt.Close()
+				_ = tx.Rollback()
+				return false
+			}
+		}
+		_ = stmt.Close()
+	}
+	if _, err := tx.Exec(`INSERT INTO sessions_store_meta(key, val) VALUES('resume_command_repair', ?) ON CONFLICT(key) DO UPDATE SET val = excluded.val`, resumeCommandRepairVersion); err != nil {
 		_ = tx.Rollback()
-		return
+		return false
 	}
-	for _, f := range fixes {
-		_, _ = stmt.Exec(f.safeCmd, f.key)
+	if err := tx.Commit(); err != nil {
+		return false
 	}
-	_ = stmt.Close()
-	_ = tx.Commit()
+	return len(fixes) > 0
 }
 
 // Hub 返回底层五层统一存储中枢
@@ -278,6 +309,10 @@ func (s *Store) SyncSessionsIncremental(metas []SessionMeta) (upserted int, dele
 func (s *Store) SyncSessionsIncrementalScoped(metas []SessionMeta, scannedEnvIDs, preserveEnvIDs map[string]bool) (upserted int, deleted int, err error) {
 	s.mutationMu.Lock()
 	defer s.mutationMu.Unlock()
+	if s.hub != nil {
+		unlockSearch := s.hub.AcquireSearchWriteLock()
+		defer unlockSearch()
+	}
 	db := s.DB()
 	if db == nil {
 		return 0, 0, nil
@@ -518,14 +553,15 @@ func (s *Store) IndexSessionBodiesBatch(items []BodyIndexItem) (int, error) {
 	}
 	s.mutationMu.Lock()
 	defer s.mutationMu.Unlock()
+	if s.hub != nil {
+		unlockSearch := s.hub.AcquireSearchWriteLock()
+		defer unlockSearch()
+	}
 	db := s.DB()
 	if db == nil || s.hub.Search == nil {
 		return 0, fmt.Errorf("会话索引存储不可用")
 	}
 	if err := s.ensureSessionMirrorLocked(); err != nil {
-		return 0, err
-	}
-	if err := s.hub.Search.InvalidateSessionsMirror(); err != nil {
 		return 0, err
 	}
 
@@ -535,7 +571,7 @@ func (s *Store) IndexSessionBodiesBatch(items []BodyIndexItem) (int, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	selStmt, err := tx.Prepare(`SELECT title, summary, project_dir, agent_id, env_id, body_index_kind, body_indexed_mtime
+	selStmt, err := tx.Prepare(`SELECT title, summary, project_dir, agent_id, env_id, model, message_count, total_input_tokens, total_output_tokens, body_index_kind, body_indexed_mtime
 		FROM sessions_meta WHERE session_key = ? AND source_path = ? AND source_mtime = ? AND source_size = ?`)
 	if err != nil {
 		return 0, err
@@ -551,16 +587,24 @@ func (s *Store) IndexSessionBodiesBatch(items []BodyIndexItem) (int, error) {
 	defer updStmt.Close()
 
 	docs := make([]storage.SearchDoc, 0, len(items))
+	var mirrorDirtyKeys []string
 	for _, item := range items {
 		m := item.Meta
 		if m.Key == "" {
 			m.Key = makeSessionKey(m.EnvID, m.AgentID, m.SessionID)
 		}
 		doc := storage.SearchDoc{Key: m.Key, DocType: "session", Body: item.PlainText}
-		var currentKind string
-		var currentIndexedMtime int64
+		var (
+			curModel            string
+			curMsgCount         int
+			curInTokens         int64
+			curOutTokens        int64
+			currentKind         string
+			currentIndexedMtime int64
+		)
 		err := selStmt.QueryRow(m.Key, m.SourcePath, m.SourceMtime, m.SourceSize).Scan(
-			&doc.Title, &doc.Summary, &doc.ProjectDir, &doc.AgentID, &doc.EnvID, &currentKind, &currentIndexedMtime)
+			&doc.Title, &doc.Summary, &doc.ProjectDir, &doc.AgentID, &doc.EnvID,
+			&curModel, &curMsgCount, &curInTokens, &curOutTokens, &currentKind, &currentIndexedMtime)
 		if err == sql.ErrNoRows {
 			continue
 		}
@@ -582,25 +626,35 @@ func (s *Store) IndexSessionBodiesBatch(items []BodyIndexItem) (int, error) {
 			indexedMtime, coverage, m.Key, m.SourcePath, m.SourceMtime, m.SourceSize); err != nil {
 			return 0, err
 		}
+		effectiveModel := curModel
+		if m.Model != "" {
+			effectiveModel = m.Model
+		}
+		if effectiveModel != curModel || m.MessageCount != curMsgCount || m.TotalInputTokens != curInTokens || m.TotalOutputTokens != curOutTokens {
+			mirrorDirtyKeys = append(mirrorDirtyKeys, m.Key)
+		}
 		docs = append(docs, doc)
 	}
 	if len(docs) == 0 {
 		_ = tx.Rollback()
-		return 0, s.rebuildSessionMirrorLocked()
+		return 0, nil
 	}
 	// 尚未提交核心库事务。搜索失败会回滚完成标记，下一轮仍能重试。
 	if err := s.hub.Search.UpsertDocsBatch(docs); err != nil {
 		return 0, err
 	}
+	if len(mirrorDirtyKeys) > 0 {
+		if err := s.hub.Search.InvalidateSessionsMirror(); err != nil {
+			return 0, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
-	keys := make([]string, 0, len(docs))
-	for _, doc := range docs {
-		keys = append(keys, doc.Key)
-	}
-	if err := s.publishSessionMirrorLocked(keys, nil); err != nil {
-		return len(docs), err
+	if len(mirrorDirtyKeys) > 0 {
+		if err := s.publishSessionMirrorLocked(mirrorDirtyKeys, nil); err != nil {
+			return len(docs), err
+		}
 	}
 	return len(docs), nil
 }
@@ -1042,8 +1096,39 @@ func escapeSQLLike(s string) string {
 
 // DeleteIndexedSession 从 Turso 主库、Zvec/FTS5 检索索引及缓存中彻底移除指定会话
 func (s *Store) DeleteIndexedSession(key string) error {
+	if strings.TrimSpace(key) == "" {
+		return nil
+	}
+	return s.DeleteIndexedSessionsBatch([]string{key})
+}
+
+// DeleteIndexedSessionsBatch 在单事务内批量删除 Turso 主库、WAL 镜像、检索索引与三级详情缓存中的会话记录。
+func (s *Store) DeleteIndexedSessionsBatch(keys []string) error {
+	if s == nil || len(keys) == 0 {
+		return nil
+	}
+	cleanKeys := make([]string, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		cleanKeys = append(cleanKeys, k)
+	}
+	if len(cleanKeys) == 0 {
+		return nil
+	}
 	s.mutationMu.Lock()
 	defer s.mutationMu.Unlock()
+	if s.hub != nil {
+		unlockSearch := s.hub.AcquireSearchWriteLock()
+		defer unlockSearch()
+	}
 	db := s.DB()
 	if db == nil {
 		return nil
@@ -1054,14 +1139,32 @@ func (s *Store) DeleteIndexedSession(key string) error {
 	if err := s.hub.Search.InvalidateSessionsMirror(); err != nil {
 		return err
 	}
-	if _, err := db.Exec(`DELETE FROM sessions_meta WHERE session_key = ?`, key); err != nil {
+	tx, err := db.Begin()
+	if err != nil {
 		return err
 	}
-	mirrorErr := s.publishSessionMirrorLocked([]string{}, []string{key})
-	if s.hub.Search != nil {
-		_ = s.hub.Search.DeleteDoc(key)
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare(`DELETE FROM sessions_meta WHERE session_key = ?`)
+	if err != nil {
+		return err
 	}
-	s.evictDetailCache(key)
+	for _, k := range cleanKeys {
+		if _, err := stmt.Exec(k); err != nil {
+			_ = stmt.Close()
+			return err
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	mirrorErr := s.publishSessionMirrorLocked(nil, cleanKeys)
+	if s.hub.Search != nil {
+		_ = s.hub.Search.DeleteDocsBatch(cleanKeys)
+	}
+	for _, k := range cleanKeys {
+		s.evictDetailCache(k)
+	}
 	return mirrorErr
 }
 

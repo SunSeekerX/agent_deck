@@ -7,13 +7,12 @@ import (
 	"agent_deck/internal/core/storage"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/uistore"
-	"github.com/egoist/mygo/ui"
 )
 
 // OverlayStack 与 OverlaySpec 为 MyGo GPU 视图层提供强类型浮层栈别名
 type (
-	OverlayStack = uistore.OverlayStack[*ui.Context, uikit.Palette]
-	OverlaySpec  = uistore.OverlaySpec[*ui.Context, uikit.Palette]
+	OverlayStack = uistore.OverlayStack[uikit.Palette]
+	OverlaySpec  = uistore.OverlaySpec[uikit.Palette]
 )
 
 // Feature 是所有垂直业务积木（internal/modules/<domain>/ui）唯一必须实现的最小微内核契约。
@@ -22,12 +21,12 @@ type Feature interface {
 	ID() ModuleID
 	Meta() ModuleMeta
 	Init(h HostContext) error
-	Render(c *ui.Context, p uikit.Palette)
+	Render(p uikit.Palette)
 }
 
 // OverlayProvider 可选能力接口：向宿主统一浮层栈注册模块自有抽屉或模态弹窗
 type OverlayProvider interface {
-	RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit.Palette])
+	RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette])
 }
 
 // LifecycleHook 可选能力接口：感知模块切入/切出、退出前未保存保护与有序关停
@@ -44,6 +43,14 @@ type BackgroundTicker interface {
 	OnTick(now time.Time, tickCount int)
 }
 
+// TickNeedChecker is an optional capability interface for BackgroundTicker features.
+// NeedsUITick may be invoked from the shell background timer goroutine (not the UI thread),
+// so implementations must be concurrency-safe and return true whenever OnTick needs a UI-thread
+// tick at (now, tick).
+type TickNeedChecker interface {
+	NeedsUITick(now time.Time, tick uint64) bool
+}
+
 // CommandProvider 可选能力接口：向全局命令面板贡献模块专属可搜索命令
 type CommandProvider interface {
 	Commands() []CommandAction
@@ -51,7 +58,7 @@ type CommandProvider interface {
 
 // ShortcutProvider 可选能力接口：响应当前活跃视图下的键盘快捷键（返回 true 表示已消费）
 type ShortcutProvider interface {
-	HandleShortcut(c *ui.Context) bool
+	HandleShortcut() bool
 }
 
 // RouteReceiver 可选能力接口：接收来自 HostContext.Navigate(id, payload) 的路由参数

@@ -13,6 +13,7 @@
 //   node app/scripts/release_s3.mjs --overwrite-incomplete # 兼容旧命令，仅进行同内容续传，不再删除或覆盖文件
 //   node app/scripts/release_s3.mjs --init-bucket-only     # 仅检查建桶 + 配置公开只读策略与 CORS
 //   node app/scripts/release_s3.mjs --prune-only           # 仅按保留策略清理旧版本目录（自动保护根清单引用的生效版本）
+//   node app/scripts/release_s3.mjs --rollback 2           # 校验完整保留的远端 v2 后回滚切换，不依赖本地构建产物
 //   node app/scripts/release_s3.mjs --dry-run              # 安全演练模式，不执行任何远端写操作
 
 import crypto from 'node:crypto'
@@ -22,7 +23,7 @@ import https from 'node:https'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { ReleaseStore, reuseImmutableFile, reuseImmutableText } from './release_store.mjs'
+import { ReleaseStore, reuseImmutableFile, reuseImmutableText, runWithConcurrency } from './release_store.mjs'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -441,6 +442,9 @@ export function buildCorsXml(originsRaw) {
   ].join('\n')
 }
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
+const UPLOAD_CONCURRENCY = 4
+
 async function computeFileSha256(filePath) {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256')
@@ -449,6 +453,96 @@ async function computeFileSha256(filePath) {
     stream.on('error', reject)
     stream.on('end', () => resolve(hash.digest('hex')))
   })
+}
+
+export function parseSha256Sums(content) {
+  const map = new Map()
+  for (const rawLine of String(content || '').split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const m = /^([0-9a-f]{64})\s+\*?(.+)$/i.exec(line)
+    if (m) {
+      map.set(m[2].trim(), m[1].toLowerCase())
+    }
+  }
+  return map
+}
+
+export async function resolveDistArtifacts({
+  distDir,
+  version,
+  rawManifest = {},
+  skipBuild = false,
+  buildStartedAtMs = 0,
+  hashFile = computeFileSha256,
+}) {
+  const portableName = `agent_deck_v${version}_windows_amd64_portable.zip`
+  const installerName = `agent_deck_v${version}_windows_amd64_setup.exe`
+  const portablePath = path.join(distDir, portableName)
+  const installerPath = path.join(distDir, installerName)
+
+  for (const p of [portablePath, installerPath]) {
+    if (!fs.existsSync(p)) {
+      throw new Error(`找不到发布产物: ${p}（请去掉 --skip-build 或先执行 npm run pkg:small）`)
+    }
+  }
+
+  const portableStat = fs.statSync(portablePath)
+  const installerStat = fs.statSync(installerPath)
+
+  // 仅当本次流水线刚完成本地打包，且 SHA256SUMS.txt 与清单中的哈希、体积、修改时间均一致时复用，跳过重复读盘哈希。
+  let reusedSums = false
+  let portableSha = ''
+  let installerSha = ''
+  const sumsPath = path.join(distDir, 'SHA256SUMS.txt')
+  if (!skipBuild && fs.existsSync(sumsPath)) {
+    const sumsStat = fs.statSync(sumsPath)
+    const sumsFresh =
+      sumsStat.mtimeMs >= buildStartedAtMs - 2000 &&
+      portableStat.mtimeMs <= sumsStat.mtimeMs + 2000 &&
+      installerStat.mtimeMs <= sumsStat.mtimeMs + 2000
+    if (sumsFresh) {
+      const sumsMap = parseSha256Sums(fs.readFileSync(sumsPath, 'utf8').replace(/^\uFEFF/, ''))
+      const sumP = sumsMap.get(portableName) || ''
+      const sumI = sumsMap.get(installerName) || ''
+      const manifestP = typeof rawManifest?.portableSha256 === 'string' ? rawManifest.portableSha256.trim().toLowerCase() : ''
+      const manifestI = typeof rawManifest?.installerSha256 === 'string' ? rawManifest.installerSha256.trim().toLowerCase() : ''
+      const sizesMatch =
+        Number(rawManifest?.portableSizeBytes) === portableStat.size &&
+        Number(rawManifest?.installerSizeBytes) === installerStat.size
+      if (
+        SHA256_HEX_RE.test(sumP) &&
+        SHA256_HEX_RE.test(sumI) &&
+        sumP === manifestP &&
+        sumI === manifestI &&
+        sizesMatch
+      ) {
+        portableSha = sumP
+        installerSha = sumI
+        reusedSums = true
+      }
+    }
+  }
+
+  if (!reusedSums) {
+    ;[portableSha, installerSha] = await Promise.all([hashFile(portablePath), hashFile(installerPath)])
+  }
+
+  return {
+    portableFile: {
+      name: portableName,
+      path: portablePath,
+      sizeBytes: portableStat.size,
+      sha256: portableSha,
+    },
+    installerFile: {
+      name: installerName,
+      path: installerPath,
+      sizeBytes: installerStat.size,
+      sha256: installerSha,
+    },
+    reusedSums,
+  }
 }
 
 function formatMB(bytes) {
@@ -465,6 +559,13 @@ export class S3Client {
     this.secretKey = cfg.secretKey
     this.retryDelayMs = typeof cfg.retryDelayMs === 'number' ? cfg.retryDelayMs : 1500
     this.requestTimeoutMs = typeof cfg.requestTimeoutMs === 'number' ? cfg.requestTimeoutMs : 10 * 60 * 1000
+    this.httpAgent = new http.Agent({ keepAlive: true, maxSockets: 8, keepAliveMsecs: 30_000 })
+    this.httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 8, keepAliveMsecs: 30_000 })
+  }
+
+  close() {
+    this.httpAgent?.destroy()
+    this.httpsAgent?.destroy()
   }
 
   buildTarget(objectKey = '') {
@@ -496,20 +597,37 @@ export class S3Client {
     return this.buildTarget(objectKey).url
   }
 
-  async request({ method, objectKey = '', query = {}, headers = {}, body = null, bodyFilePath = null, onProgress = null, expectedSha256 = '', digestResponse = false }) {
+  async request({
+    method,
+    objectKey = '',
+    query = {},
+    headers = {},
+    body = null,
+    bodyFilePath = null,
+    onProgress = null,
+    expectedSha256 = '',
+    expectedSizeBytes = null,
+    attachSha256Meta = false,
+    digestResponse = false,
+  }) {
     const { url: targetUrl, rawPathname } = this.buildTarget(objectKey)
     const parsed = new URL(targetUrl)
-    const transport = parsed.protocol === 'https:' ? https : http
+    const isHttps = parsed.protocol === 'https:'
+    const transport = isHttps ? https : http
+    const agent = isHttps ? this.httpsAgent : this.httpAgent
 
     let payloadHash = sha256Hex('')
     let contentLength = 0
+    const hasExpectedFileSha = Boolean(bodyFilePath && expectedSha256 && SHA256_HEX_RE.test(expectedSha256))
     if (bodyFilePath) {
       const st = fs.statSync(bodyFilePath)
       contentLength = st.size
-      payloadHash = await computeFileSha256(bodyFilePath)
-      if (expectedSha256 && payloadHash !== expectedSha256) {
-        throw new Error(`发布产物在校验后发生变化，已中止上传: ${objectKey}`)
+      if (expectedSizeBytes !== null && expectedSizeBytes !== undefined && contentLength !== expectedSizeBytes) {
+        const err = new Error(`发布产物在校验后发生变化，已中止上传: ${objectKey}`)
+        err.noRetry = true
+        throw err
       }
+      payloadHash = hasExpectedFileSha ? expectedSha256.toLowerCase() : await computeFileSha256(bodyFilePath)
     } else if (body !== null && body !== undefined) {
       const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8')
       body = buf
@@ -520,6 +638,12 @@ export class S3Client {
     const reqHeaders = { ...headers }
     if (bodyFilePath || (body !== null && body !== undefined)) {
       reqHeaders['content-length'] = String(contentLength)
+      if (attachSha256Meta) {
+        const hasMetaSha = Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'x-amz-meta-sha256')
+        if (!hasMetaSha) {
+          reqHeaders['x-amz-meta-sha256'] = payloadHash
+        }
+      }
     }
 
     const signed = signAwsV4({
@@ -538,6 +662,9 @@ export class S3Client {
       let settled = false
       let gotResponse = false
       let rs = null
+      let streamSent = 0
+      let streamDigestHex = ''
+      let uploadHash = null
 
       const finish = (err, val) => {
         if (settled) return
@@ -555,6 +682,25 @@ export class S3Client {
         }
       }
 
+      const verifyUploadedStream = () => {
+        if (!hasExpectedFileSha) return null
+        if (streamSent !== contentLength) {
+          const err = new Error(`发布产物在校验后发生变化，已中止上传: ${objectKey}`)
+          err.noRetry = true
+          return err
+        }
+        if (uploadHash) {
+          streamDigestHex = uploadHash.digest('hex')
+          uploadHash = null
+        }
+        if (streamDigestHex !== payloadHash) {
+          const err = new Error(`发布产物在校验后发生变化，已中止上传: ${objectKey}`)
+          err.noRetry = true
+          return err
+        }
+        return null
+      }
+
       const req = transport.request(
         {
           protocol: parsed.protocol,
@@ -563,6 +709,7 @@ export class S3Client {
           method,
           path: signed.pathWithQuery,
           headers: signed.headers,
+          agent,
         },
         (res) => {
           gotResponse = true
@@ -593,8 +740,16 @@ export class S3Client {
               finish(new Error(`S3 响应流被截断 (${method} ${objectKey})`))
               return
             }
+            const status = res.statusCode || 0
+            if (bodyFilePath && hasExpectedFileSha && status >= 200 && status < 300) {
+              const mismatchErr = verifyUploadedStream()
+              if (mismatchErr) {
+                finish(mismatchErr)
+                return
+              }
+            }
             finish(null, {
-              status: res.statusCode || 0,
+              status,
               headers: res.headers,
               body: Buffer.concat(chunks).toString('utf8'),
               sha256: hash ? hash.digest('hex') : '',
@@ -618,15 +773,32 @@ export class S3Client {
 
       if (bodyFilePath) {
         rs = fs.createReadStream(bodyFilePath, { highWaterMark: 256 * 1024 })
-        let sent = 0
+        uploadHash = hasExpectedFileSha ? crypto.createHash('sha256') : null
         const startedAt = Date.now()
         let lastLogAt = 0
         rs.on('data', (chunk) => {
-          sent += chunk.length
+          streamSent += chunk.length
+          if (uploadHash) {
+            uploadHash.update(chunk)
+            if (streamSent > contentLength) {
+              const err = new Error(`发布产物在校验后发生变化，已中止上传: ${objectKey}`)
+              err.noRetry = true
+              req.destroy(err)
+              finish(err)
+              return
+            }
+          }
           const nowMs = Date.now()
-          if (onProgress && (nowMs - lastLogAt >= 250 || sent >= contentLength)) {
+          if (onProgress && (nowMs - lastLogAt >= 250 || streamSent >= contentLength)) {
             lastLogAt = nowMs
-            onProgress(sent, contentLength, (nowMs - startedAt) / 1000)
+            onProgress(streamSent, contentLength, (nowMs - startedAt) / 1000)
+          }
+        })
+        rs.on('end', () => {
+          const mismatchErr = verifyUploadedStream()
+          if (mismatchErr) {
+            req.destroy(mismatchErr)
+            finish(mismatchErr)
           }
         })
         rs.on('error', (err) => {
@@ -657,6 +829,7 @@ export class S3Client {
         return res
       } catch (err) {
         lastErr = err
+        if (err?.noRetry) throw err
         if (attempt < maxAttempts) {
           console.warn(`  [重试 ${attempt}/${maxAttempts - 1}] ${err.message}`)
           if (this.retryDelayMs > 0) {
@@ -670,6 +843,10 @@ export class S3Client {
 
   async headBucket() {
     return this.requestWithRetry({ method: 'HEAD' })
+  }
+
+  async headObject(objectKey) {
+    return this.requestWithRetry({ method: 'HEAD', objectKey, headers: { 'cache-control': 'no-cache' } })
   }
 
   async createBucket() {
@@ -710,8 +887,14 @@ export class S3Client {
     })
   }
 
-  async putFile(objectKey, filePath, { contentType, cacheControl, extraHeaders = {}, expectedSha256 = '' }) {
+  async putFile(
+    objectKey,
+    filePath,
+    { contentType, cacheControl, extraHeaders = {}, expectedSha256 = '', expectedSizeBytes = null, quietProgress = false }
+  ) {
     const fileName = path.basename(filePath)
+    let lastTotal = expectedSizeBytes || 0
+    const startedAt = Date.now()
     let res
     try {
       res = await this.requestWithRetry({
@@ -724,17 +907,31 @@ export class S3Client {
         },
         bodyFilePath: filePath,
         expectedSha256,
-        onProgress: (sent, total, elapsedSec) => {
-          const pct = total > 0 ? Math.min(100, (sent / total) * 100).toFixed(1) : '100.0'
-          const speed = elapsedSec > 0.05 ? `${(sent / (1024 * 1024) / elapsedSec).toFixed(1)} MB/s` : '-- MB/s'
-          process.stdout.write(`\r  ↑ ${fileName}  ${pct}% (${formatMB(sent)} / ${formatMB(total)})  ${speed}   `)
-        },
+        expectedSizeBytes,
+        attachSha256Meta: true,
+        onProgress: quietProgress
+          ? (sent, total) => {
+              lastTotal = total || sent
+            }
+          : (sent, total, elapsedSec) => {
+              lastTotal = total || sent
+              const pct = total > 0 ? Math.min(100, (sent / total) * 100).toFixed(1) : '100.0'
+              const speed = elapsedSec > 0.05 ? `${(sent / (1024 * 1024) / elapsedSec).toFixed(1)} MB/s` : '-- MB/s'
+              process.stdout.write(`\r  ↑ ${fileName}  ${pct}% (${formatMB(sent)} / ${formatMB(total)})  ${speed}   `)
+            },
       })
     } finally {
-      process.stdout.write('\n')
+      if (!quietProgress) {
+        process.stdout.write('\n')
+      }
     }
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`上传 ${objectKey} 失败: HTTP ${res.status} ${res.body.slice(0, 300)}`)
+    }
+    if (quietProgress) {
+      const elapsedSec = (Date.now() - startedAt) / 1000
+      const speed = elapsedSec > 0.05 ? `${(lastTotal / (1024 * 1024) / elapsedSec).toFixed(1)} MB/s` : '-- MB/s'
+      console.log(`  ↑ ${fileName}  完成 (${formatMB(lastTotal)}, ${speed})`)
     }
   }
 
@@ -748,6 +945,7 @@ export class S3Client {
         ...extraHeaders,
       },
       body: Buffer.from(text, 'utf8'),
+      attachSha256Meta: true,
     })
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`上传 ${objectKey} 失败: HTTP ${res.status} ${res.body.slice(0, 300)}`)
@@ -897,6 +1095,7 @@ function parseCliArgs(argv) {
     timeoutSec: null,
     notes: '',
     unlock: '',
+    rollback: null,
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -932,6 +1131,13 @@ function parseCliArgs(argv) {
         opts.unlock = argv[++i] || ''
         if (!opts.unlock) throw new Error('--unlock 必须提供远端锁的标识')
         break
+      case '--rollback': {
+        const rawVer = argv[++i] || ''
+        const ver = parseStrictPositiveVersion(rawVer)
+        if (ver === null) throw new Error('--rollback 必须提供正整数版本号')
+        opts.rollback = ver
+        break
+      }
       case '--keep':
         opts.keep = Number.parseInt(argv[++i] || '', 10)
         break
@@ -971,6 +1177,7 @@ AgentDeck S3 / RustFS 一键发布脚本
   --skip-bucket-config     跳过自动设置 Bucket Policy/CORS（仅当管理员已在外部配好时显式使用）
   --overwrite-incomplete   兼容旧命令，仅同内容续传，不再清空目录或覆盖文件
   --unlock <标识>         仅在原任务已确认停止后，解除异常中断留下的执行权（不发布、不删除产物）
+  --rollback <版本号>      校验完整保留的远端 v<版本号> 产物后回滚根清单（禁止回滚已退役或残缺版本）
   --init-bucket-only       仅初始化 releases 桶（建桶 + 公开只读策略 + CORS）
   --prune-only             仅清理超出保留数的老版本目录（自动保护根清单当前生效版本）
   --dry-run                演练模式：打印完整计划，不执行任何远端写入/删除
@@ -1224,6 +1431,70 @@ async function pruneOldVersions(client, cfg, protectVersion, dryRun, store) {
   console.log(`  ✓ 旧版本清理完成，释放约 ${formatMB(plan.deleteBytes)}`)
 }
 
+async function rollbackRetainedVersion(client, cfg, targetVersion, dryRun, store) {
+  const versionStr = String(targetVersion)
+  const versionPrefix = cfg.prefix ? `${cfg.prefix}/v${versionStr}` : `v${versionStr}`
+  const rootPrefix = cfg.prefix ? `${cfg.prefix}` : ''
+  const keyOf = (base, name) => (base ? `${base}/${name}` : name)
+  console.log(`[回滚] 目标版本 v${versionStr} (${versionPrefix})`)
+  if (dryRun) {
+    console.log(`  [dry-run] 将校验远端 ${versionPrefix}/ 全部 4 件套完整性后切换根清单，未执行远端修改`)
+    return
+  }
+  const liveState = await fetchRemoteLiveManifest(client, cfg)
+  if (store.state.pendingPrune && !liveState.exists) {
+    throw new Error('最新清单缺失，无法安全恢复历史清理')
+  }
+  if (liveState.exists) {
+    await store.resumePrune(liveState.referencedVersions)
+  }
+  if (targetVersion <= store.state.retiredThrough && targetVersion !== liveState.versionNum) {
+    throw new Error(`版本 v${versionStr} 已被历史清理退役，禁止回滚复用`)
+  }
+  const manifestKey = keyOf(versionPrefix, 'update-windows-amd64.json')
+  const manifestRes = await client.getObjectText(manifestKey)
+  if (manifestRes.status !== 200) {
+    throw new Error(`回滚版本 v${versionStr} 清单不存在或不可读 (HTTP ${manifestRes.status})`)
+  }
+  let manifest
+  try {
+    manifest = JSON.parse(manifestRes.body.replace(/^\uFEFF/, ''))
+  } catch {
+    throw new Error(`回滚版本 v${versionStr} 清单 JSON 损坏`)
+  }
+  if (parseStrictPositiveVersion(manifest?.version) !== targetVersion) {
+    throw new Error(`回滚版本 v${versionStr} 清单版本号不匹配`)
+  }
+  const portableName = `agent_deck_v${versionStr}_windows_amd64_portable.zip`
+  const installerName = `agent_deck_v${versionStr}_windows_amd64_setup.exe`
+  for (const [name, sha, size] of [
+    [portableName, String(manifest.portableSha256 || '').toLowerCase(), Number(manifest.portableSizeBytes)],
+    [installerName, String(manifest.installerSha256 || '').toLowerCase(), Number(manifest.installerSizeBytes)],
+  ]) {
+    if (!SHA256_HEX_RE.test(sha) || !Number.isSafeInteger(size) || size <= 0) {
+      throw new Error(`回滚版本 v${versionStr} 清单缺少有效的 ${name} 摘要或大小`)
+    }
+    const objKey = keyOf(versionPrefix, name)
+    const digestRes = await client.getObjectDigest(objKey)
+    if (digestRes.status !== 200 || digestRes.sha256 !== sha || digestRes.sizeBytes !== size) {
+      throw new Error(`回滚版本 v${versionStr} 产物 ${name} 缺失或校验不一致，拒绝回滚`)
+    }
+  }
+  const sumsText = `${String(manifest.portableSha256).toLowerCase()}  ${portableName}\n${String(manifest.installerSha256).toLowerCase()}  ${installerName}\n`
+  const sumsRes = await client.getObjectText(keyOf(versionPrefix, 'SHA256SUMS.txt'))
+  if (sumsRes.status !== 200 || sumsRes.body.replace(/\r\n/g, '\n').trim() !== sumsText.trim()) {
+    throw new Error(`回滚版本 v${versionStr} 缺少有效 SHA256SUMS.txt，拒绝回滚`)
+  }
+  await store.assertOwned()
+  await publishLatest(client, cfg, manifestRes.body, liveState)
+  await client.putText(keyOf(rootPrefix, 'SHA256SUMS.txt'), sumsText, {
+    contentType: 'text/plain; charset=utf-8',
+    cacheControl: 'no-cache, no-store, must-revalidate',
+  })
+  await pruneOldVersions(client, cfg, versionStr, false, store)
+  console.log(`  ✓ 已验证并回滚根更新清单至 v${versionStr}`)
+}
+
 async function main() {
   const cliOpts = parseCliArgs(process.argv.slice(2))
   const cfg = loadConfig(cliOpts)
@@ -1247,165 +1518,175 @@ async function main() {
   const client = new S3Client(cfg)
 
   const store = new ReleaseStore(client, cfg.prefix)
-  if (cliOpts.unlock) {
-    if (cliOpts.bump || cliOpts.pruneOnly || cliOpts.initBucketOnly) throw new Error('--unlock 不能与发布或清理操作组合')
-    if (!cliOpts.dryRun) await store.unlock(cliOpts.unlock)
-    console.log(cliOpts.dryRun ? '[dry-run] 将解除指定的异常执行权；未修改远端' : '异常执行权恢复完成；未发布或删除任何版本文件')
-    return
-  }
-  if (!cliOpts.pruneOnly && !cliOpts.dryRun) await ensureBucketReady(client, cfg, false, false)
-  if (!cliOpts.dryRun) await store.acquire()
   try {
-    if (cliOpts.pruneOnly) {
-      await pruneOldVersions(client, cfg, null, cliOpts.dryRun, store)
+    if (cliOpts.unlock) {
+      if (cliOpts.bump || cliOpts.pruneOnly || cliOpts.initBucketOnly || cliOpts.rollback !== null) throw new Error('--unlock 不能与发布、清理或回滚操作组合')
+      if (!cliOpts.dryRun) await store.unlock(cliOpts.unlock)
+      console.log(cliOpts.dryRun ? '[dry-run] 将解除指定的异常执行权；未修改远端' : '异常执行权恢复完成；未发布或删除任何版本文件')
       return
     }
-    await ensureBucketReady(client, cfg, cliOpts.dryRun)
-    if (cliOpts.initBucketOnly) return
-    if (cliOpts.overwriteIncomplete) console.log('同版本自动校验续传已启用；不会清空目录或覆盖不同内容的对象')
-
-    if (cliOpts.bump) {
-      if (cliOpts.dryRun) {
-        console.log('[dry-run] 将递增 package.json 版本号')
+    if (cliOpts.rollback !== null) {
+      if (cliOpts.bump || cliOpts.skipBuild || cliOpts.withTest || cliOpts.pruneOnly || cliOpts.initBucketOnly) {
+        throw new Error('--rollback 必须单独执行，不能与构建、递增或清理参数组合')
+      }
+      if (!cliOpts.dryRun) {
+        await store.acquire()
+        try {
+          await rollbackRetainedVersion(client, cfg, cliOpts.rollback, false, store)
+        } finally {
+          await store.release()
+        }
       } else {
-        await runCommandBounded(
-          process.execPath,
-          [path.join(ROOT_DIR, 'app', 'scripts', 'version.mjs')],
-          '递增应用版本号',
-          { timeoutSec: 30 }
-        )
+        await rollbackRetainedVersion(client, cfg, cliOpts.rollback, true, store)
       }
+      return
     }
+    if (!cliOpts.pruneOnly && !cliOpts.dryRun) await ensureBucketReady(client, cfg, false, false)
+    if (!cliOpts.dryRun) await store.acquire()
+    try {
+      if (cliOpts.pruneOnly) {
+        await pruneOldVersions(client, cfg, null, cliOpts.dryRun, store)
+        return
+      }
+      await ensureBucketReady(client, cfg, cliOpts.dryRun)
+      if (cliOpts.initBucketOnly) return
+      if (cliOpts.overwriteIncomplete) console.log('同版本自动校验续传已启用；不会清空目录或覆盖不同内容的对象')
 
-    const version = readAppVersion()
-    const versionNum = parseStrictPositiveVersion(version)
-    const publicVersionBase = joinEncodedUrl(publicPrefixBase, `v${version}`)
+      if (cliOpts.bump) {
+        if (cliOpts.dryRun) {
+          console.log('[dry-run] 将递增 package.json 版本号')
+        } else {
+          await runCommandBounded(
+            process.execPath,
+            [path.join(ROOT_DIR, 'app', 'scripts', 'version.mjs')],
+            '递增应用版本号',
+            { timeoutSec: 30 }
+          )
+        }
+      }
 
-    const preLive = cliOpts.dryRun ? null : await fetchRemoteLiveManifest(client, cfg)
-    if (!cliOpts.dryRun) {
-      assertVersionReleaseAllowed(versionNum, preLive, store)
-      if (store.state.pendingPrune && !preLive.exists) throw new Error('最新清单缺失，无法安全恢复历史清理')
-      await store.resumePrune(preLive.referencedVersions)
-      assertVersionReleaseAllowed(versionNum, preLive, store)
-    }
+      const version = readAppVersion()
+      const versionNum = parseStrictPositiveVersion(version)
+      const publicVersionBase = joinEncodedUrl(publicPrefixBase, `v${version}`)
 
-    // Step 2: 本地打包（受 Windows Job Object 与总超时托管）
-    if (!cliOpts.skipBuild) {
-      console.log(`[2/4] 打包 AgentDeck v${version} 双产物...`)
-      if (cliOpts.dryRun) {
-        console.log(
-          `  [dry-run] 将调用 app/scripts/package.ps1 -BaseDownloadURL "${publicVersionBase}"${cliOpts.fast ? '' : ' -Ultra'}${cliOpts.withTest ? ' -WithTest' : ''} (总超时 ${cfg.buildTimeoutSec}s)`
-        )
+      const preLive = cliOpts.dryRun ? null : await fetchRemoteLiveManifest(client, cfg)
+      if (!cliOpts.dryRun) {
+        assertVersionReleaseAllowed(versionNum, preLive, store)
+        if (store.state.pendingPrune && !preLive.exists) throw new Error('最新清单缺失，无法安全恢复历史清理')
+        await store.resumePrune(preLive.referencedVersions)
+        assertVersionReleaseAllowed(versionNum, preLive, store)
+      }
+
+      // Step 2: 本地打包（受 Windows Job Object 与总超时托管）
+      const buildStartedAtMs = Date.now()
+      if (!cliOpts.skipBuild) {
+        console.log(`[2/4] 打包 AgentDeck v${version} 双产物...`)
+        if (cliOpts.dryRun) {
+          console.log(
+            `  [dry-run] 将调用 app/scripts/package.ps1 -BaseDownloadURL "${publicVersionBase}"${cliOpts.fast ? '' : ' -Ultra'}${cliOpts.withTest ? ' -WithTest' : ''} (总超时 ${cfg.buildTimeoutSec}s)`
+          )
+        } else {
+          const psArgs = [
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-File',
+            path.join(ROOT_DIR, 'app', 'scripts', 'package.ps1'),
+            '-BaseDownloadURL',
+            publicVersionBase,
+          ]
+          if (!cliOpts.fast) psArgs.push('-Ultra')
+          if (cliOpts.withTest) psArgs.push('-WithTest')
+          if (cliOpts.notes) psArgs.push('-Notes', cliOpts.notes)
+          await runCommandBounded('powershell.exe', psArgs, `Windows 双产物打包 v${version}`, {
+            timeoutSec: cfg.buildTimeoutSec,
+          })
+        }
       } else {
-        const psArgs = [
-          '-NoProfile',
-          '-NonInteractive',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-File',
-          path.join(ROOT_DIR, 'app', 'scripts', 'package.ps1'),
-          '-BaseDownloadURL',
-          publicVersionBase,
-        ]
-        if (!cliOpts.fast) psArgs.push('-Ultra')
-        if (cliOpts.withTest) psArgs.push('-WithTest')
-        if (cliOpts.notes) psArgs.push('-Notes', cliOpts.notes)
-        await runCommandBounded('powershell.exe', psArgs, `Windows 双产物打包 v${version}`, {
-          timeoutSec: cfg.buildTimeoutSec,
-        })
+        console.log(`[2/4] 跳过构建（--skip-build），直接检查本地 dist/ v${version} 产物...`)
       }
-    } else {
-      console.log(`[2/4] 跳过构建（--skip-build），直接检查本地 dist/ v${version} 产物...`)
-    }
 
-    // Step 3: 核验 dist/ 文件并生成规范化清单
-    const distDir = path.join(ROOT_DIR, 'dist')
-    const portableName = `agent_deck_v${version}_windows_amd64_portable.zip`
-    const installerName = `agent_deck_v${version}_windows_amd64_setup.exe`
-    const portablePath = path.join(distDir, portableName)
-    const installerPath = path.join(distDir, installerName)
-    const manifestPath = path.join(distDir, 'update-windows-amd64.json')
-
-    for (const p of [portablePath, installerPath]) {
-      if (!fs.existsSync(p)) {
-        throw new Error(`找不到发布产物: ${p}（请去掉 --skip-build 或先执行 npm run pkg:small）`)
+      // Step 3: 核验 dist/ 文件并生成规范化清单（单次哈希复用，避免重复读盘 3 次）
+      const distDir = path.join(ROOT_DIR, 'dist')
+      const manifestPath = path.join(distDir, 'update-windows-amd64.json')
+      const rawManifest = fs.existsSync(manifestPath)
+        ? JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''))
+        : {}
+      if (cliOpts.notes) {
+        rawManifest.notes = cliOpts.notes.trim()
       }
-    }
 
-    const rawManifest = fs.existsSync(manifestPath)
-      ? JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''))
-      : {}
-    if (cliOpts.notes) {
-      rawManifest.notes = cliOpts.notes.trim()
-    }
-
-    const portableFile = {
-      name: portableName,
-      path: portablePath,
-      sizeBytes: fs.statSync(portablePath).size,
-      sha256: await computeFileSha256(portablePath),
-    }
-    const installerFile = {
-      name: installerName,
-      path: installerPath,
-      sizeBytes: fs.statSync(installerPath).size,
-      sha256: await computeFileSha256(installerPath),
-    }
-
-    const normalizedManifest = buildNormalizedManifest(rawManifest, {
-      version,
-      publicVersionBaseUrl: publicVersionBase,
-      portableFile,
-      installerFile,
-    })
-    let manifestText = `${JSON.stringify(normalizedManifest, null, 2)}\n`
-    const sumsText = `${portableFile.sha256}  ${portableFile.name}\n${installerFile.sha256}  ${installerFile.name}\n`
-
-    const versionPrefix = cfg.prefix ? `${cfg.prefix}/v${version}` : `v${version}`
-    const rootPrefix = cfg.prefix ? `${cfg.prefix}` : ''
-    const keyOf = (base, name) => (base ? `${base}/${name}` : name)
-
-    const noCache = 'no-cache, no-store, must-revalidate'
-
-    console.log(`[3/4] 上传 v${version} 产物到对象存储（不可变条件写 + 并发复核后切换根清单）...`)
-    if (cliOpts.dryRun) {
-      console.log(`  [dry-run] 1) ${keyOf(versionPrefix, portableName)} (${formatMB(portableFile.sizeBytes)}) [If-None-Match: *]`)
-      console.log(`  [dry-run] 2) ${keyOf(versionPrefix, installerName)} (${formatMB(installerFile.sizeBytes)}) [If-None-Match: *]`)
-      console.log(`  [dry-run] 3) ${keyOf(versionPrefix, 'SHA256SUMS.txt')} [If-None-Match: *]`)
-      console.log(`  [dry-run] 4) ${keyOf(versionPrefix, 'update-windows-amd64.json')} [If-None-Match: *]`)
-      console.log(`  [dry-run] 5) ${keyOf(rootPrefix, 'update-windows-amd64.json')} [ETag 条件提交, no-cache]`)
-      console.log(`  [dry-run] 6) ${keyOf(rootPrefix, 'SHA256SUMS.txt')} [no-cache]`)
-      console.log('  [dry-run] 将发布的清单内容:')
-      console.log(manifestText.trim().split('\n').map((l) => `    ${l}`).join('\n'))
-    } else {
-      await store.assertOwned()
-      manifestText = await selectImmutableManifest(client, keyOf(versionPrefix, 'update-windows-amd64.json'), normalizedManifest, preLive, cliOpts.notes)
-      if (preLive.exists && preLive.versionNum === versionNum) assertManifestMatches(preLive.manifest, normalizedManifest, cliOpts.notes)
-      await reuseImmutableFile(client, keyOf(versionPrefix, portableName), portableFile, 'application/zip')
-      await reuseImmutableFile(client, keyOf(versionPrefix, installerName), installerFile, 'application/vnd.microsoft.portable-executable')
-      await reuseImmutableText(client, keyOf(versionPrefix, 'SHA256SUMS.txt'), sumsText, 'text/plain; charset=utf-8')
-      await reuseImmutableText(client, keyOf(versionPrefix, 'update-windows-amd64.json'), manifestText, 'application/json; charset=utf-8')
-
-      await store.assertOwned()
-      // 根清单是发布提交点，ETag 条件写阻止旧快照覆盖外部更新；响应丢失时校验读回内容。
-      await publishLatest(client, cfg, manifestText, preLive)
-      await client.putText(keyOf(rootPrefix, 'SHA256SUMS.txt'), sumsText, {
-        contentType: 'text/plain; charset=utf-8', cacheControl: noCache,
+      const { portableFile, installerFile } = await resolveDistArtifacts({
+        distDir,
+        version,
+        rawManifest,
+        skipBuild: cliOpts.skipBuild,
+        buildStartedAtMs,
       })
-      console.log('  ✓ 全部产物与根更新清单上传完成')
+      const portableName = portableFile.name
+      const installerName = installerFile.name
+
+      const normalizedManifest = buildNormalizedManifest(rawManifest, {
+        version,
+        publicVersionBaseUrl: publicVersionBase,
+        portableFile,
+        installerFile,
+      })
+      let manifestText = `${JSON.stringify(normalizedManifest, null, 2)}\n`
+      const sumsText = `${portableFile.sha256}  ${portableFile.name}\n${installerFile.sha256}  ${installerFile.name}\n`
+
+      const versionPrefix = cfg.prefix ? `${cfg.prefix}/v${version}` : `v${version}`
+      const rootPrefix = cfg.prefix ? `${cfg.prefix}` : ''
+      const keyOf = (base, name) => (base ? `${base}/${name}` : name)
+
+      const noCache = 'no-cache, no-store, must-revalidate'
+
+      console.log(`[3/4] 上传 v${version} 产物到对象存储（并发不可变条件写 + 复核后切换根清单）...`)
+      if (cliOpts.dryRun) {
+        console.log(`  [dry-run] 1) ${keyOf(versionPrefix, portableName)} (${formatMB(portableFile.sizeBytes)}) [If-None-Match: *]`)
+        console.log(`  [dry-run] 2) ${keyOf(versionPrefix, installerName)} (${formatMB(installerFile.sizeBytes)}) [If-None-Match: *]`)
+        console.log(`  [dry-run] 3) ${keyOf(versionPrefix, 'SHA256SUMS.txt')} [If-None-Match: *]`)
+        console.log(`  [dry-run] 4) ${keyOf(versionPrefix, 'update-windows-amd64.json')} [If-None-Match: *]`)
+        console.log(`  [dry-run] 5) ${keyOf(rootPrefix, 'update-windows-amd64.json')} [ETag 条件提交, no-cache]`)
+        console.log(`  [dry-run] 6) ${keyOf(rootPrefix, 'SHA256SUMS.txt')} [no-cache]`)
+        console.log('  [dry-run] 将发布的清单内容:')
+        console.log(manifestText.trim().split('\n').map((l) => `    ${l}`).join('\n'))
+      } else {
+        await store.assertOwned()
+        manifestText = await selectImmutableManifest(client, keyOf(versionPrefix, 'update-windows-amd64.json'), normalizedManifest, preLive, cliOpts.notes)
+        if (preLive.exists && preLive.versionNum === versionNum) assertManifestMatches(preLive.manifest, normalizedManifest, cliOpts.notes)
+        const versionUploadTasks = [
+          () => reuseImmutableFile(client, keyOf(versionPrefix, portableName), portableFile, 'application/zip', { quietProgress: true }),
+          () => reuseImmutableFile(client, keyOf(versionPrefix, installerName), installerFile, 'application/vnd.microsoft.portable-executable', { quietProgress: true }),
+          () => reuseImmutableText(client, keyOf(versionPrefix, 'SHA256SUMS.txt'), sumsText, 'text/plain; charset=utf-8'),
+          () => reuseImmutableText(client, keyOf(versionPrefix, 'update-windows-amd64.json'), manifestText, 'application/json; charset=utf-8'),
+        ]
+        await runWithConcurrency(versionUploadTasks, UPLOAD_CONCURRENCY, (task) => task())
+
+        await store.assertOwned()
+        // 根清单是发布提交点，严格在全部版本产物提交完成后再以 ETag 条件写切换；响应丢失时校验读回内容。
+        await publishLatest(client, cfg, manifestText, preLive)
+        await client.putText(keyOf(rootPrefix, 'SHA256SUMS.txt'), sumsText, {
+          contentType: 'text/plain; charset=utf-8', cacheControl: noCache,
+        })
+        console.log('  ✓ 全部产物与根更新清单上传完成')
+      }
+
+      // Step 4: 清理旧版本，只保留最近 N 个完整版本（自动保护根清单生效版本）
+      await pruneOldVersions(client, cfg, version, cliOpts.dryRun, store)
+
+      console.log('\n[完成] 发布摘要:')
+      console.log(`  版本     : v${version}`)
+      console.log(`  更新清单 : ${publicPrefixBase}/update-windows-amd64.json`)
+      console.log(`  便携版   : ${normalizedManifest.portableUrl} (${formatMB(portableFile.sizeBytes)})`)
+      console.log(`  安装包   : ${normalizedManifest.installerUrl} (${formatMB(installerFile.sizeBytes)})`)
+      console.log('  官网验证 : https://agentdeck.itssx.com（无需重发官网，刷新即自动更新版本与体积）')
+    } finally {
+      if (!cliOpts.dryRun) await store.release()
     }
-
-    // Step 4: 清理旧版本，只保留最近 N 个完整版本（自动保护根清单生效版本）
-    await pruneOldVersions(client, cfg, version, cliOpts.dryRun, store)
-
-    console.log('\n[完成] 发布摘要:')
-    console.log(`  版本     : v${version}`)
-    console.log(`  更新清单 : ${publicPrefixBase}/update-windows-amd64.json`)
-    console.log(`  便携版   : ${normalizedManifest.portableUrl} (${formatMB(portableFile.sizeBytes)})`)
-    console.log(`  安装包   : ${normalizedManifest.installerUrl} (${formatMB(installerFile.sizeBytes)})`)
-    console.log('  官网验证 : https://agentdeck.itssx.com（无需重发官网，刷新即自动更新版本与体积）')
   } finally {
-    if (!cliOpts.dryRun) await store.release()
+    client.close()
   }
 }
 

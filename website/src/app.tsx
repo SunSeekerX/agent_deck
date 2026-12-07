@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArchitectureRings } from './components/architecture_rings'
 import { DesktopShowcase } from './components/desktop_showcase'
 import { DownloadSection } from './components/download_section'
@@ -11,7 +11,9 @@ import { StorageEngineBand } from './components/storage_engine_band'
 import {
   APP_LOCALE_MAP,
   getLocalizedCopy,
+  loadLocaleResources,
   resolveLanguageCode,
+  type AppLocaleCode,
   type LanguagePreference,
 } from './data/locales_16'
 import {
@@ -20,29 +22,38 @@ import {
 } from './data/release_info'
 import {
   applyThemeTokensToDocument,
-  loadSavedPreferences,
   resolveAppearance,
   savePreferences,
   type AppearanceMode,
   type ResolvedTheme,
   type ThemePresetId,
+  type WebPreferences,
 } from './data/theme_presets'
 import type { DisplayScreenId } from './scene/types'
 
-export function App() {
-  const initialPrefs = useMemo(() => loadSavedPreferences(), [])
+interface AppProps {
+  initialPreferences: WebPreferences
+  initialLocale: AppLocaleCode
+}
+
+export function App({ initialPreferences: initialPrefs, initialLocale }: AppProps) {
   const [appearance, setAppearance] = useState<AppearanceMode>(initialPrefs.appearance)
   const [themePreset, setThemePreset] = useState<ThemePresetId>(initialPrefs.preset)
   const [languagePref, setLanguagePref] = useState<LanguagePreference>(
     initialPrefs.language as LanguagePreference
   )
+  const [resolvedLocale, setResolvedLocale] = useState<AppLocaleCode>(initialLocale)
   const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(() => resolveAppearance('system'))
   const [releaseState, setReleaseState] = useState<ReleaseFeedState>({ status: 'loading' })
   const [reloadNonce, setReloadNonce] = useState(0)
   const stageCommandRef = useRef<StageCommandHandle | null>(null)
+  const languageRequestRef = useRef(0)
+  const [languageLoading, setLanguageLoading] = useState(false)
+  const [languageLoadFailed, setLanguageLoadFailed] = useState(false)
 
   const resolvedTheme: ResolvedTheme = appearance === 'system' ? systemTheme : appearance
-  const resolvedLocale = useMemo(() => resolveLanguageCode(languagePref), [languagePref])
+  const resolvedThemeRef = useRef<ResolvedTheme>(resolvedTheme)
+  resolvedThemeRef.current = resolvedTheme
   const copy = useMemo(() => getLocalizedCopy(resolvedLocale), [resolvedLocale])
   const displayVersion = releaseState.status === 'ready' ? releaseState.manifest.version : null
 
@@ -94,13 +105,44 @@ export function App() {
     document.title = displayVersion ? `AgentDeck v${displayVersion} — ${suffix}` : `AgentDeck — ${suffix}`
   }, [displayVersion, copy.brandSub])
 
-  const handleOpenIn3DDisplay = (screenId: DisplayScreenId) => {
+  const handleOpenIn3DDisplay = useCallback((screenId: DisplayScreenId) => {
     stageCommandRef.current?.showDisplayScreen(screenId)
-  }
+  }, [])
 
-  const handleQuickToggleLightDark = () => {
-    setAppearance(resolvedTheme === 'dark' ? 'light' : 'dark')
-  }
+  const handleQuickToggleLightDark = useCallback(() => {
+    setAppearance(resolvedThemeRef.current === 'dark' ? 'light' : 'dark')
+  }, [])
+
+  const handleEnterPure3D = useCallback(() => {
+    stageCommandRef.current?.enterPureMode()
+  }, [])
+
+  const handleInspectWaferIn3D = useCallback((waferIdx: number) => {
+    stageCommandRef.current?.focusStorageWafer(waferIdx)
+  }, [])
+
+  const handleRetryManifest = useCallback(() => {
+    setReloadNonce((n) => n + 1)
+  }, [])
+
+  const handleChangeLanguage = useCallback(async (next: LanguagePreference): Promise<boolean> => {
+    const request = ++languageRequestRef.current
+    const nextLocale = resolveLanguageCode(next)
+    setLanguageLoading(true)
+    setLanguageLoadFailed(false)
+    try {
+      await loadLocaleResources(nextLocale)
+      if (request !== languageRequestRef.current) return false
+      setResolvedLocale(nextLocale)
+      setLanguagePref(next)
+      return true
+    } catch {
+      if (request === languageRequestRef.current) setLanguageLoadFailed(true)
+      return false
+    } finally {
+      if (request === languageRequestRef.current) setLanguageLoading(false)
+    }
+  }, [])
 
   return (
     <div className="min-h-screen overflow-x-clip bg-[var(--bg-void)] text-[var(--text-primary)]">
@@ -113,8 +155,10 @@ export function App() {
         version={displayVersion}
         onChangeAppearance={setAppearance}
         onChangePreset={setThemePreset}
-        onChangeLanguage={setLanguagePref}
-        onEnterPure3D={() => stageCommandRef.current?.enterPureMode()}
+        onChangeLanguage={handleChangeLanguage}
+        languageLoading={languageLoading}
+        languageLoadFailed={languageLoadFailed}
+        onEnterPure3D={handleEnterPure3D}
       />
 
       <main>
@@ -139,7 +183,7 @@ export function App() {
         <StorageEngineBand
           localeCode={resolvedLocale}
           copy={copy}
-          onInspectWaferIn3D={(waferIdx) => stageCommandRef.current?.focusStorageWafer(waferIdx)}
+          onInspectWaferIn3D={handleInspectWaferIn3D}
         />
 
         <EcosystemWall localeCode={resolvedLocale} copy={copy} />
@@ -150,7 +194,7 @@ export function App() {
           localeCode={resolvedLocale}
           copy={copy}
           releaseState={releaseState}
-          onRetryManifest={() => setReloadNonce((n) => n + 1)}
+          onRetryManifest={handleRetryManifest}
         />
       </main>
 

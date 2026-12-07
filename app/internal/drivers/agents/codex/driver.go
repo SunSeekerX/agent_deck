@@ -79,14 +79,6 @@ func (*Driver) ReleaseChannel() contract.ReleaseChannelSpec {
 			{Channel: "pnpm", Label: "pnpm (@openai/codex)", Command: "pnpm add -g @openai/codex@latest"},
 			{Channel: "bun", Label: "bun (@openai/codex)", Command: "bun install -g @openai/codex@latest"},
 			{Channel: "winget", Label: "WinGet (OpenAI.Codex)", Command: "winget upgrade --id OpenAI.Codex -e", Platform: "windows"},
-			{
-				Channel:        "desktop",
-				Label:          "Microsoft Store (Codex Desktop)",
-				Command:        "winget upgrade 9PLM9XGG6VKS --source msstore",
-				DownloadURL:    "ms-windows-store://pdp/?ProductId=9PLM9XGG6VKS",
-				Platform:       "windows",
-				RequireDesktop: true,
-			},
 		},
 	}
 }

@@ -1,6 +1,7 @@
 package wintweak
 
 import (
+	"encoding/base64"
 	"fmt"
 	"strings"
 
@@ -20,6 +21,10 @@ func psRegDrivePath(root, path string) string {
 		return `Registry::HKEY_CURRENT_USER\` + p
 	case "HKLM", "HKEY_LOCAL_MACHINE":
 		return `Registry::HKEY_LOCAL_MACHINE\` + p
+	case "HKCR", "HKEY_CLASSES_ROOT":
+		return `Registry::HKEY_CLASSES_ROOT\` + p
+	case "HKU", "HKEY_USERS":
+		return `Registry::HKEY_USERS\` + p
 	default:
 		return `Registry::` + r + `\` + p
 	}
@@ -29,6 +34,12 @@ func psRegDrivePath(root, path string) string {
 func BuildElevatedScript(regOps []RegOp, restoreSnaps []RegSnapshotValue, specials []SpecialApplyItem, sys SystemOverview, resultJSONPath string) string {
 	var b strings.Builder
 	b.WriteString("$ErrorActionPreference = 'Stop'\n")
+	for _, op := range regOps {
+		if op.Kind == RegRaw {
+			b.WriteString("Add-Type -TypeDefinition @'\nusing System; using System.Runtime.InteropServices;\npublic static class AgentDeckRegistryBytes { [DllImport(\"advapi32.dll\", EntryPoint=\"RegSetValueExW\", CharSet=CharSet.Unicode)] public static extern int Set(Microsoft.Win32.SafeHandles.SafeRegistryHandle key, string name, int reserved, uint type, byte[] data, int length); }\n'@\n")
+			break
+		}
+	}
 	b.WriteString("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n")
 	b.WriteString("$errors = @()\n")
 	b.WriteString("try {\n")
@@ -61,6 +72,18 @@ func writePSRegOp(b *strings.Builder, op RegOp) {
 	}
 
 	switch op.Kind {
+	case RegRaw:
+		hive := "LocalMachine"
+		switch strings.ToUpper(op.Root) {
+		case "HKCU", "HKEY_CURRENT_USER":
+			hive = "CurrentUser"
+		case "HKCR", "HKEY_CLASSES_ROOT":
+			hive = "ClassesRoot"
+		case "HKU", "HKEY_USERS":
+			hive = "Users"
+		}
+		b.WriteString(fmt.Sprintf("  $rawData = [Convert]::FromBase64String(%s)\n  $rawBase = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::%s, [Microsoft.Win32.RegistryView]::Default)\n", psQuote(base64.StdEncoding.EncodeToString(op.BinaryValue)), hive))
+		b.WriteString(fmt.Sprintf("  try { $rawKey = $rawBase.CreateSubKey(%s); try { $rawResult = [AgentDeckRegistryBytes]::Set($rawKey.Handle, %s, 0, %d, $rawData, $rawData.Length); if ($rawResult -ne 0) { throw ('Registry restore failed: ' + $rawResult) } } finally { if ($null -ne $rawKey) { $rawKey.Close() } } } finally { $rawBase.Close() }\n", psQuote(op.Path), psQuote(op.Name), op.RawType))
 	case RegDeleteKey:
 		b.WriteString(fmt.Sprintf("  if (Test-Path -LiteralPath %s) { Remove-Item -LiteralPath %s -Recurse -Force }\n", psQuote(psPath), psQuote(psPath)))
 	case RegDeleteValue:
@@ -196,12 +219,56 @@ func writePSSpecialOp(b *strings.Builder, sp SpecialApplyItem, sys SystemOvervie
 		writePSServiceToggle(b, "SysMain", "auto", sp.Value == "enabled")
 	case "service_wsearch":
 		writePSServiceToggle(b, "WSearch", "delayed-auto", sp.Value == "enabled")
+	case "service_diagtrack":
+		writePSServiceToggle(b, "DiagTrack", "auto", sp.Value == "enabled")
+	case "service_wsaifabric":
+		if sp.Value == "manual" {
+			b.WriteString("  & sc.exe config WSAIFabricSvc start= demand 2>&1 | Out-Null\n")
+			writePSRegOp(b, RegOp{Root: "HKLM", Path: `SYSTEM\CurrentControlSet\Services\WSAIFabricSvc`, Name: "Start", Kind: RegDWORD, DWORDValue: 3})
+		} else {
+			b.WriteString("  & sc.exe config WSAIFabricSvc start= auto 2>&1 | Out-Null\n")
+			writePSRegOp(b, RegOp{Root: "HKLM", Path: `SYSTEM\CurrentControlSet\Services\WSAIFabricSvc`, Name: "Start", Kind: RegDWORD, DWORDValue: 2})
+		}
+	case "opt_sandbox":
+		if sp.Value == "enabled" {
+			b.WriteString("  Enable-WindowsOptionalFeature -Online -FeatureName 'Containers-DisposableClientVM' -All -NoRestart | Out-Null\n")
+		} else {
+			b.WriteString("  Disable-WindowsOptionalFeature -Online -FeatureName 'Containers-DisposableClientVM' -NoRestart | Out-Null\n")
+		}
+	case "opt_wsl":
+		switch sp.Value {
+		case "enabled":
+			b.WriteString("  Enable-WindowsOptionalFeature -Online -FeatureName 'VirtualMachinePlatform' -All -NoRestart | Out-Null\n")
+			b.WriteString("  Enable-WindowsOptionalFeature -Online -FeatureName 'Microsoft-Windows-Subsystem-Linux' -All -NoRestart | Out-Null\n")
+		case "wsl1_only":
+			b.WriteString("  Enable-WindowsOptionalFeature -Online -FeatureName 'Microsoft-Windows-Subsystem-Linux' -All -NoRestart | Out-Null\n")
+			b.WriteString("  Disable-WindowsOptionalFeature -Online -FeatureName 'VirtualMachinePlatform' -NoRestart | Out-Null\n")
+		case "vmp_only":
+			b.WriteString("  Disable-WindowsOptionalFeature -Online -FeatureName 'Microsoft-Windows-Subsystem-Linux' -NoRestart | Out-Null\n")
+			b.WriteString("  Enable-WindowsOptionalFeature -Online -FeatureName 'VirtualMachinePlatform' -All -NoRestart | Out-Null\n")
+		default:
+			b.WriteString("  Disable-WindowsOptionalFeature -Online -FeatureName 'Microsoft-Windows-Subsystem-Linux' -NoRestart | Out-Null\n")
+			b.WriteString("  Disable-WindowsOptionalFeature -Online -FeatureName 'VirtualMachinePlatform' -NoRestart | Out-Null\n")
+		}
+	case "create_restore_point":
+		desc := strings.TrimSpace(sp.Value)
+		if desc == "" {
+			desc = "AgentDeck System Tweak Restore Point"
+		}
+		b.WriteString("  $rpKey = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SystemRestore'\n")
+		b.WriteString("  $srEnabled = (Get-ItemProperty -Path $rpKey -Name 'RPSessionInterval' -ErrorAction SilentlyContinue).RPSessionInterval\n")
+		b.WriteString("  if (-not $srEnabled -or $srEnabled -eq 0) { Enable-ComputerRestore -Drive $env:SystemDrive }\n")
+		b.WriteString(fmt.Sprintf("  Checkpoint-Computer -Description %s -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop\n", psQuote(desc)))
 	case "telemetry_tasks":
 		tasks := []string{
 			`\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser`,
+			`\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser Exp`,
 			`\Microsoft\Windows\Application Experience\ProgramDataUpdater`,
+			`\Microsoft\Windows\Application Experience\StartupAppTask`,
 			`\Microsoft\Windows\Customer Experience Improvement Program\Consolidator`,
 			`\Microsoft\Windows\Customer Experience Improvement Program\UsbCeip`,
+			`\Microsoft\Windows\DiskDiagnostic\Microsoft-Windows-DiskDiagnosticDataCollector`,
+			`\Microsoft\Windows\Autochk\Proxy`,
 			`\Microsoft\Windows\Windows Error Reporting\QueueReporting`,
 		}
 		flag := "/Enable"

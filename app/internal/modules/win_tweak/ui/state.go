@@ -3,6 +3,8 @@ package ui
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -10,7 +12,9 @@ import (
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/uistore"
 	"agent_deck/internal/modules/win_tweak"
+	"github.com/egoist/mygo"
 )
 
 const (
@@ -38,16 +42,23 @@ type winTweakState struct {
 	BusyToolID      string
 	Tab             int
 	RiskFilter      string
+	AppXCatFilter   string
 	Expanded        map[string]bool
 	AppXIncludeProv bool
 	PendingEffect   wintweak.EffectTiming
 	DemoSnapshotSeq int
 	DemoSnapStore   map[string]map[string]string
+
+	// 多选批量操作选区状态
+	SelectedTweaks   uistore.SelectionSet
+	SelectedAppX     uistore.SelectionSet
+	SelectedSoftware uistore.SelectionSet
 }
 
 func defaultWinTweakState() winTweakState {
 	return winTweakState{
 		RiskFilter:    "all",
+		AppXCatFilter: "all",
 		Expanded:      map[string]bool{},
 		DemoSnapStore: map[string]map[string]string{},
 	}
@@ -58,7 +69,7 @@ func (m *Module) IsLoading() bool {
 	if m.wtWS.Scanning || m.wtWS.Busy {
 		return true
 	}
-	if m.sysOps != nil && (m.sysOps.DefenderLoading || m.sysOps.DefenderBusy || m.sysOps.StartupLoading || m.sysOps.StartupBusyID != "") {
+	if m.sysOps != nil && (m.sysOps.DefenderLoading || m.sysOps.DefenderBusy || m.sysOps.StartupLoading || m.sysOps.StartupBusyID != "" || m.sysOps.StartupBatchBusy) {
 		return true
 	}
 	return false
@@ -181,6 +192,7 @@ func (m *Module) ScanWinTweakAsync(notify bool) {
 		} else {
 			m.wtWS.Report = m.wtWS.Svc.Scan(context.Background())
 		}
+		m.bumpAll()
 		if notify {
 			m.toast(i18n.T("t_nav_demo_badge"), i18n.Tf("t_wintweak_ui_scanned_ms", i18n.Args{"ms": m.wtWS.Report.ElapsedMs}), "info")
 		}
@@ -193,6 +205,7 @@ func (m *Module) ScanWinTweakAsync(notify bool) {
 		m.initWinTweakReal()
 	}
 	m.wtWS.Scanning = true
+	m.bumpHeader()
 	svc := m.wtWS.Svc
 	snapDir := m.snapDir()
 
@@ -205,6 +218,7 @@ func (m *Module) ScanWinTweakAsync(notify bool) {
 			m.wtWS.Scanning = false
 			m.wtWS.Report = rep
 			m.wtWS.Snapshots = snaps
+			m.bumpAll()
 			if notify {
 				if rep.ScanError != "" {
 					m.toast(i18n.T("t_nav_module_wintweak"), rep.ScanError, "warning")
@@ -344,7 +358,8 @@ func (m *Module) applyWinTweakBatchAsync(title string, items []wintweak.PresetIt
 			m.toast(i18n.T("t_wintweak_msg_demo_apply_failed"), i18n.FormatError(err), "error")
 			return
 		}
-		m.wtWS.Report = m.wtWS.Svc.Scan(context.Background())
+		demoSpecIDs := collectAffectedSpecIDs(items, res.AppliedChanges)
+		m.mergeIncrementalTweakStatesLocked(m.wtWS.Svc.ProbeSpecs(context.Background(), m.wtWS.Report.System, demoSpecIDs))
 		if res.AppliedCount > 0 {
 			m.wtWS.DemoSnapshotSeq++
 			snapKey := fmt.Sprintf("demo://wintweak/snap_%d", m.wtWS.DemoSnapshotSeq)
@@ -386,6 +401,7 @@ func (m *Module) applyWinTweakBatchAsync(title string, items []wintweak.PresetIt
 				})
 			}
 			m.updatePendingEffectFromResult(res)
+			m.bumpAll()
 			m.toast(
 				i18n.T("t_wintweak_msg_demo_applied_title"),
 				i18n.Tf("t_wintweak_msg_demo_applied_desc", i18n.Args{"title": title, "count": res.AppliedCount}),
@@ -399,29 +415,36 @@ func (m *Module) applyWinTweakBatchAsync(title string, items []wintweak.PresetIt
 	m.wtWS.BusySpecID = specID
 	m.wtWS.BusyPresetID = presetID
 	m.wtWS.BusyLabel = i18n.Tf("t_wintweak_ui_busy_applying", i18n.Args{"title": title})
+	m.bumpAll()
 	svc := m.wtWS.Svc
 	sys := m.wtWS.Report.System
-	states := m.wtWS.Report.States
+	statesCopy := make(map[string]wintweak.TweakState, len(m.wtWS.Report.States))
+	for k, v := range m.wtWS.Report.States {
+		statesCopy[k] = v
+	}
 	snapDir := m.snapDir()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		res, err := svc.ApplyBatch(ctx, sys, states, title, items)
-		rep := svc.Scan(ctx)
+		res, err := svc.ApplyBatch(ctx, sys, statesCopy, title, items)
+		affectedIDs := collectAffectedSpecIDs(items, res.AppliedChanges)
+		updatedStates := svc.ProbeSpecs(ctx, sys, affectedIDs)
 		snaps := wintweak.ListTweakSnapshots(snapDir)
 		m.updateUI(func() {
 			m.clearWinTweakBusy()
-			m.wtWS.Report = rep
+			m.mergeIncrementalTweakStatesLocked(updatedStates)
 			m.wtWS.Snapshots = snaps
 			if m.host != nil {
 				m.host.RefreshChangeLogs()
 			}
 			if err != nil {
+				m.bumpAll()
 				m.toast(i18n.T("t_wintweak_msg_apply_failed"), i18n.FormatError(err), "error")
 				return
 			}
 			m.updatePendingEffectFromResult(res)
+			m.bumpAll()
 			descKey := "t_wintweak_msg_applied_desc"
 			if res.BaselineCreated {
 				descKey = "t_wintweak_msg_applied_desc_baseline"
@@ -429,6 +452,45 @@ func (m *Module) applyWinTweakBatchAsync(title string, items []wintweak.PresetIt
 			m.toast(title, i18n.Tf(descKey, i18n.Args{"count": res.AppliedCount}), "success")
 		})
 	}()
+}
+
+func collectAffectedSpecIDs(items []wintweak.PresetItem, changes []wintweak.SnapshotChange) []string {
+	ids := make([]string, 0, len(items)+len(changes))
+	seen := make(map[string]bool, len(items)+len(changes))
+	for _, it := range items {
+		if it.SpecID != "" && !seen[it.SpecID] {
+			seen[it.SpecID] = true
+			ids = append(ids, it.SpecID)
+		}
+	}
+	for _, ch := range changes {
+		if ch.SpecID != "" && !seen[ch.SpecID] {
+			seen[ch.SpecID] = true
+			ids = append(ids, ch.SpecID)
+		}
+	}
+	return ids
+}
+
+func (m *Module) mergeIncrementalTweakStatesLocked(updated map[string]wintweak.TweakState) {
+	if len(updated) == 0 {
+		return
+	}
+	if m.wtWS.Report.States == nil {
+		m.wtWS.Report.States = make(map[string]wintweak.TweakState, len(updated))
+	}
+	for id, st := range updated {
+		m.wtWS.Report.States[id] = st
+	}
+	if st, ok := updated["disable_ucpd"]; ok && st.Supported {
+		m.wtWS.Report.System.UCPDServiceDisabled = st.CurrentValue == "disabled"
+		if m.wtWS.Report.System.UCPDServiceDisabled {
+			m.wtWS.Report.System.UCPDStatusLabel = i18n.T("t_wintweak_status_ucpd_disabled_reg")
+		} else {
+			m.wtWS.Report.System.UCPDStatusLabel = i18n.T("t_wintweak_status_ucpd_enabled_default")
+		}
+	}
+	m.wtWS.Report.ScannedAt = time.Now()
 }
 
 func (m *Module) updatePendingEffectFromResult(res wintweak.ApplyResult) {
@@ -469,9 +531,11 @@ func (m *Module) rollbackWinTweakSnapshotAsync(entry wintweak.SnapshotEntry) {
 				items = append(items, wintweak.PresetItem{SpecID: id, Value: val})
 			}
 			rbTitle := i18n.Tf("t_wintweak_rollback_action_title", i18n.Args{"title": entry.ActionTitle})
-			_, _ = m.wtWS.Svc.ApplyBatch(context.Background(), m.wtWS.Report.System, m.wtWS.Report.States, rbTitle, items)
-			m.wtWS.Report = m.wtWS.Svc.Scan(context.Background())
+			res, _ := m.wtWS.Svc.ApplyBatch(context.Background(), m.wtWS.Report.System, m.wtWS.Report.States, rbTitle, items)
+			demoSpecIDs := collectAffectedSpecIDs(items, res.AppliedChanges)
+			m.mergeIncrementalTweakStatesLocked(m.wtWS.Svc.ProbeSpecs(context.Background(), m.wtWS.Report.System, demoSpecIDs))
 		}
+		m.bumpAll()
 		m.toast(
 			i18n.T("t_wintweak_msg_demo_rb_title"),
 			i18n.Tf("t_wintweak_msg_demo_rb_desc", i18n.Args{"title": entry.ActionTitle}),
@@ -483,6 +547,7 @@ func (m *Module) rollbackWinTweakSnapshotAsync(entry wintweak.SnapshotEntry) {
 	m.wtWS.Busy = true
 	m.wtWS.BusySnapID = entry.Meta.ID
 	m.wtWS.BusyLabel = i18n.Tf("t_wintweak_ui_busy_rollback", i18n.Args{"title": entry.ActionTitle})
+	m.bumpAll()
 	svc := m.wtWS.Svc
 	sys := m.wtWS.Report.System
 	snapDir := m.snapDir()
@@ -490,20 +555,34 @@ func (m *Module) rollbackWinTweakSnapshotAsync(entry wintweak.SnapshotEntry) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		res, err := svc.RollbackFromSnapshot(ctx, sys, entry.Meta.SnapPath)
-		rep := svc.Scan(ctx)
+		affectedIDs := collectAffectedSpecIDs(nil, res.AppliedChanges)
+		var updatedStates map[string]wintweak.TweakState
+		var fullRep *wintweak.ScanReport
+		if len(affectedIDs) > 0 {
+			updatedStates = svc.ProbeSpecs(ctx, sys, affectedIDs)
+		} else {
+			rep := svc.Scan(ctx)
+			fullRep = &rep
+		}
 		snaps := wintweak.ListTweakSnapshots(snapDir)
 		m.updateUI(func() {
 			m.clearWinTweakBusy()
-			m.wtWS.Report = rep
+			if fullRep != nil {
+				m.wtWS.Report = *fullRep
+			} else {
+				m.mergeIncrementalTweakStatesLocked(updatedStates)
+			}
 			m.wtWS.Snapshots = snaps
 			if m.host != nil {
 				m.host.RefreshChangeLogs()
 			}
 			if err != nil {
+				m.bumpAll()
 				m.toast(i18n.T("t_wintweak_msg_rb_failed"), i18n.FormatError(err), "error")
 				return
 			}
 			m.updatePendingEffectFromResult(res)
+			m.bumpAll()
 			m.toast(
 				i18n.T("t_wintweak_msg_rb_ok_title"),
 				i18n.Tf("t_wintweak_msg_rb_ok_desc", i18n.Args{"count": res.AppliedCount}),
@@ -525,6 +604,7 @@ func (m *Module) RequestRestartExplorer() {
 		OnConfirm: func() {
 			if m.isDemo() {
 				m.wtWS.PendingEffect = ""
+				m.bumpHeader()
 				m.toast(i18n.T("t_nav_demo_badge"), i18n.T("t_wintweak_msg_exp_demo"), "success")
 				return
 			}
@@ -534,6 +614,7 @@ func (m *Module) RequestRestartExplorer() {
 			m.wtWS.Busy = true
 			m.wtWS.BusyToolID = "restart_explorer"
 			m.wtWS.BusyLabel = i18n.Tf("t_wintweak_ui_busy_applying", i18n.Args{"title": i18n.T("t_wintweak_ui_btn_restart_explorer")})
+			m.bumpHeader()
 			svc := m.wtWS.Svc
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -542,12 +623,14 @@ func (m *Module) RequestRestartExplorer() {
 				m.updateUI(func() {
 					m.clearWinTweakBusy()
 					if err != nil {
+						m.bumpHeader()
 						m.toast(i18n.T("t_wintweak_msg_exp_failed"), i18n.FormatError(err), "error")
 						return
 					}
 					if m.wtWS.PendingEffect == wintweak.EffectExplorer {
 						m.wtWS.PendingEffect = ""
 					}
+					m.bumpHeader()
 					m.toast(i18n.T("t_wintweak_msg_exp_ok_title"), i18n.T("t_wintweak_msg_exp_ok_desc"), "success")
 				})
 			}()
@@ -570,6 +653,7 @@ func (m *Module) RunFlushDNSAsync() {
 	m.wtWS.Busy = true
 	m.wtWS.BusyToolID = "flush_dns"
 	m.wtWS.BusyLabel = i18n.Tf("t_wintweak_ui_busy_applying", i18n.Args{"title": i18n.T("t_wintweak_ui_btn_flush_dns")})
+	m.bumpAll()
 	svc := m.wtWS.Svc
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -577,6 +661,7 @@ func (m *Module) RunFlushDNSAsync() {
 		err := svc.Backend().FlushDNSCache(ctx)
 		m.updateUI(func() {
 			m.clearWinTweakBusy()
+			m.bumpAll()
 			if err != nil {
 				m.toast(i18n.T("t_wintweak_msg_dns_failed"), i18n.FormatError(err), "error")
 				return
@@ -601,6 +686,7 @@ func (m *Module) RunRefreshIconCacheAsync() {
 	m.wtWS.Busy = true
 	m.wtWS.BusyToolID = "refresh_icon"
 	m.wtWS.BusyLabel = i18n.Tf("t_wintweak_ui_busy_applying", i18n.Args{"title": i18n.T("t_wintweak_ui_btn_refresh_icon")})
+	m.bumpAll()
 	svc := m.wtWS.Svc
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -608,6 +694,7 @@ func (m *Module) RunRefreshIconCacheAsync() {
 		err := svc.Backend().RefreshIconCache(ctx)
 		m.updateUI(func() {
 			m.clearWinTweakBusy()
+			m.bumpAll()
 			if err != nil {
 				m.toast(i18n.T("t_wintweak_msg_icon_failed"), i18n.FormatError(err), "error")
 				return
@@ -651,6 +738,7 @@ func (m *Module) OpenWinHostsFile() {
 func (m *Module) RequestRelaunchAdmin() {
 	if m.isDemo() {
 		m.wtWS.Report.System.IsAdmin = true
+		m.bumpHeader()
 		m.toast(i18n.T("t_nav_demo_badge"), i18n.T("t_wintweak_msg_admin_demo"), "success")
 		return
 	}
@@ -728,6 +816,199 @@ func (m *Module) RunAppXActionInTerminal(app wintweak.AppXApp, install bool) {
 			m.runCommandInTerminal(i18n.Tf("t_wintweak_msg_term_uninstall", i18n.Args{"name": app.Name}), cmd, m.windowsHostEnv(), false)
 		},
 	})
+}
+
+// RunAppXPresetUninstallInTerminal 批量卸载命中指定预设的已安装非受保护预装应用（经透明确认与终端执行）。
+func (m *Module) RunAppXPresetUninstallInTerminal(preset wintweak.AppXPreset) {
+	appxList := m.wtWS.Report.AppX
+	if len(appxList) == 0 {
+		appxList = wintweak.AppXCatalog()
+	}
+	targets := wintweak.FilterInstalledAppXForPreset(appxList, preset)
+	if len(targets) == 0 {
+		m.toast(i18n.Lookup(preset.LabelKey, preset.Fallback), i18n.T("t_wintweak_msg_appx_preset_none"), "info")
+		return
+	}
+	cmd := wintweak.BatchAppXUninstallCommand(targets, m.wtWS.AppXIncludeProv)
+	if cmd == "" {
+		return
+	}
+	names := make([]string, 0, len(targets))
+	for i, a := range targets {
+		if i >= 8 {
+			names = append(names, fmt.Sprintf("... (+%d)", len(targets)-i))
+			break
+		}
+		names = append(names, a.Name)
+	}
+	presetTitle := i18n.Lookup(preset.LabelKey, preset.Fallback)
+	m.confirm(host.ConfirmSpec{
+		Title: i18n.Tf("t_wintweak_msg_appx_batch_title", i18n.Args{"name": presetTitle, "count": len(targets)}),
+		Message: i18n.Tf("t_wintweak_msg_appx_batch_msg", i18n.Args{
+			"list": strings.Join(names, ", "),
+			"cmd":  uikit.TruncateText(cmd, 360),
+		}),
+		ConfirmLabel: i18n.T("t_wintweak_msg_appx_rm_btn"),
+		Danger:       !preset.SafeOnly,
+		OnConfirm: func() {
+			m.runCommandInTerminal(presetTitle, cmd, m.windowsHostEnv(), false)
+		},
+	})
+}
+
+// RequestCreateRestorePoint 弹窗确认后创建 Windows 系统还原点（自动检查并启用系统还原，按需 UAC 提权）。
+func (m *Module) RequestCreateRestorePoint() {
+	if m.wtWS.Busy {
+		return
+	}
+	m.confirm(host.ConfirmSpec{
+		Title:        i18n.T("t_wintweak_msg_rp_title"),
+		Message:      i18n.T("t_wintweak_msg_rp_msg"),
+		ConfirmLabel: i18n.T("t_wintweak_msg_rp_btn"),
+		OnConfirm: func() {
+			if m.isDemo() {
+				m.toast(i18n.T("t_nav_demo_badge"), i18n.T("t_wintweak_msg_rp_ok"), "success")
+				return
+			}
+			if m.wtWS.Svc == nil {
+				m.initWinTweakReal()
+			}
+			m.wtWS.Busy = true
+			m.wtWS.BusyToolID = "restore_point"
+			m.wtWS.BusyLabel = i18n.Tf("t_wintweak_ui_busy_applying", i18n.Args{"title": i18n.T("t_wintweak_ui_btn_restore_point")})
+			m.bumpAll()
+			svc := m.wtWS.Svc
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
+				err := svc.CreateRestorePoint(ctx, "AgentDeck System Tweak Restore Point")
+				m.updateUI(func() {
+					m.clearWinTweakBusy()
+					m.bumpAll()
+					if err != nil {
+						m.toast(i18n.T("t_wintweak_msg_rp_failed"), i18n.FormatError(err), "error")
+						return
+					}
+					m.toast(i18n.T("t_wintweak_msg_rp_title"), i18n.T("t_wintweak_msg_rp_ok"), "success")
+				})
+			}()
+		},
+	})
+}
+
+// ExportTweakProfileAsync 将当前已调优项导出为可跨机迁移的 JSON 方案文件。
+func (m *Module) ExportTweakProfileAsync() {
+	raw, err := wintweak.ExportTweakProfile(m.wtWS.Report.System, m.wtWS.Report.States, false)
+	if err != nil {
+		m.toast(i18n.T("t_wintweak_ui_btn_export_profile"), err.Error(), "error")
+		return
+	}
+	if m.isDemo() || m.disableDesktop() {
+		m.copyText(i18n.T("t_wintweak_ui_btn_export_profile"), string(raw))
+		return
+	}
+	var parent *mygo.Window
+	if m.host != nil {
+		parent = m.host.Window()
+	}
+	title := i18n.T("t_wintweak_ui_btn_export_profile")
+	defName := fmt.Sprintf("agentdeck_wintweak_profile_%s.json", time.Now().Format("20060102"))
+	go func() {
+		dst, serr := mygo.Dialog.Save(mygo.SaveDialogOptions{
+			Parent:            parent,
+			Title:             title,
+			DefaultPath:       defName,
+			Filters:           []mygo.FileFilter{{Name: "JSON", Extensions: []string{"json"}}},
+			CreateDirectories: true,
+		})
+		if serr != nil || strings.TrimSpace(dst) == "" {
+			return
+		}
+		outPath := dst
+		if filepath.Ext(outPath) == "" {
+			outPath += ".json"
+		}
+		werr := os.WriteFile(outPath, raw, 0o644)
+		m.updateUI(func() {
+			if werr != nil {
+				m.toast(title, werr.Error(), "error")
+				return
+			}
+			m.toast(title, i18n.Tf("t_wintweak_msg_profile_exported", i18n.Args{"path": outPath}), "success")
+		})
+	}()
+}
+
+// ImportTweakProfileAsync 打开调优方案 JSON 文件，预演差异并经确认与快照备份后批量应用。
+func (m *Module) ImportTweakProfileAsync() {
+	if m.wtWS.Busy {
+		return
+	}
+	if m.isDemo() || m.disableDesktop() {
+		m.toast(i18n.T("t_nav_demo_badge"), i18n.T("t_wintweak_msg_profile_demo_hint"), "info")
+		return
+	}
+	var parent *mygo.Window
+	if m.host != nil {
+		parent = m.host.Window()
+	}
+	title := i18n.T("t_wintweak_ui_btn_import_profile")
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent: parent,
+			Title:  title,
+			Filters: []mygo.FileFilter{
+				{Name: "JSON", Extensions: []string{"json"}},
+				{Name: "All Files", Extensions: []string{"*"}},
+			},
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		raw, rerr := os.ReadFile(paths[0])
+		if rerr != nil {
+			m.updateUI(func() { m.toast(title, rerr.Error(), "error") })
+			return
+		}
+		items, skipped, perr := wintweak.ParseTweakProfile(raw)
+		m.updateUI(func() {
+			if perr != nil {
+				m.toast(title, i18n.FormatError(perr), "error")
+				return
+			}
+			plan := wintweak.PreviewPlan(m.wtWS.Report.States, items)
+			var diffLines []string
+			activeCnt := 0
+			for _, ch := range plan {
+				if ch.NoOp {
+					continue
+				}
+				activeCnt++
+				if len(diffLines) < 8 {
+					diffLines = append(diffLines, fmt.Sprintf("- %s: %s -> %s", ch.Spec.Title, ch.BeforeLabel, ch.AfterLabel))
+				}
+			}
+			if activeCnt == 0 {
+				m.toast(title, i18n.T("t_wintweak_diff_no_op"), "info")
+				return
+			}
+			if activeCnt > len(diffLines) {
+				diffLines = append(diffLines, fmt.Sprintf("... (+%d)", activeCnt-len(diffLines)))
+			}
+			m.confirm(host.ConfirmSpec{
+				Title: title,
+				Message: i18n.Tf("t_wintweak_msg_profile_import_confirm", i18n.Args{
+					"count":   activeCnt,
+					"skipped": len(skipped),
+					"diff":    strings.Join(diffLines, "\n"),
+				}),
+				ConfirmLabel: i18n.T("t_wintweak_msg_btn_backup_apply"),
+				OnConfirm: func() {
+					m.applyWinTweakBatchAsync(title, items, "", "")
+				},
+			})
+		})
+	}()
 }
 
 // RunSoftwareActionInTerminal 通过 WinGet 安装或卸载精选软件。

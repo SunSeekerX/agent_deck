@@ -16,6 +16,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/devnet"
 	"agent_deck/internal/kit/i18n"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -65,6 +66,8 @@ func (m *Module) OpenUpstreamModal(editIndex int) {
 		}
 		m.upstreamModalWasOpen = true
 		m.upstreamModalEditIdx = editIndex
+		m.upstreamModalOpenSeq++
+		m.modalRev.Bump()
 		return
 	}
 	m.upstreamModal = upstreamModalState{
@@ -76,6 +79,8 @@ func (m *Module) OpenUpstreamModal(editIndex int) {
 	}
 	m.upstreamModalWasOpen = true
 	m.upstreamModalEditIdx = -1
+	m.upstreamModalOpenSeq++
+	m.modalRev.Bump()
 }
 
 // syncUpstreamModalOnOpen 兼容直接赋值打开弹窗的路径：首次打开时自动回填扩展字段与默认权重。
@@ -181,132 +186,190 @@ func cloneStringMap(src map[string]string) map[string]string {
 	return dst
 }
 
-func (m *Module) renderUpstreamModal(c *ui.Context, p uikit.Palette) {
-	m.syncUpstreamModalOnOpen()
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("up-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(30).Children(func() {
-			if !m.upstreamModal.Open {
-				return
-			}
-			back := ui.Box(c.Key("up-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(uikit.BackdropMotion)
-			if back.Clicked() {
-				m.upstreamModal.Open = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
+type upstreamModalKey struct {
+	open    bool
+	editIdx int
+	seq     uint64
+	locale  string
+}
+
+type upstreamModalOptsKey struct {
+	errMsg   string
+	protocol appcfg.Protocol
+	scope    string
+	locale   string
+}
+
+func (m *Module) renderUpstreamModal(p uikit.Palette) {
+	ui.DynamicOn(func() upstreamModalKey {
+		m.modalRev.Track()
+		if !m.upstreamModal.Open {
+			return upstreamModalKey{}
+		}
+		return upstreamModalKey{
+			open:    true,
+			editIdx: m.upstreamModal.EditIndex,
+			seq:     m.upstreamModalOpenSeq,
+			locale:  i18n.Active(),
+		}
+	}, func(mk upstreamModalKey) {
+		if !mk.open {
+			return
+		}
+		m.syncUpstreamModalOnOpen()
+		closeModal := func() {
+			m.upstreamModal.Open = false
+			m.upstreamModalWasOpen = false
+			m.upstreamModalEditIdx = -2
+			m.modalRev.Bump()
+		}
+		ui.Overlay(func() {
+			back := ui.Box().Key("up-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(30)).Style(uikit.BackdropMotion)
+			back.OnClick(closeModal)
+			ui.Column().Key("up-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(31), uikit.ModalMotion).PassThrough(true).Children(func() {
 				title := i18n.T("t_modals_upstream_title_add")
-				if m.upstreamModal.EditIndex >= 0 {
+				if mk.editIdx >= 0 {
 					title = i18n.T("t_modals_upstream_title_edit")
 				}
-				panel := ui.Column(c.Key("up-panel")).Width(m.modalWidth(c, 540, 48)).MaxHeight(680).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(uikit.ModalMotion)
-				uikit.StyleFloatingPanel(panel, p, 13, false)
-				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if uikit.RenderIconButton(c, p, "upm-close", uikit.IconClose, i18n.T("t_modals_action_close"), false) {
-							m.upstreamModal.Open = false
-						}
-					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-						ui.Column(c).Padding(14, 16).Gap(9).Children(func() {
-							if m.upstreamModal.ErrMsg != "" {
-								ui.Text(c, m.upstreamModal.ErrMsg).FontSize(p.FS(12)).TextColor(p.Danger)
-							}
-							uikit.RenderFieldLabel(c, p, i18n.T("t_modals_upstream_name"), "")
-							uikit.RenderStyledInput(c, p, "upm-name", &m.upstreamModal.Name, i18n.T("t_modals_upstream_name_placeholder"), i18n.T("t_modals_upstream_name_aria"), false)
 
-							ui.Row(c).Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
-								ui.Text(c, i18n.T("t_modals_upstream_protocol")).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Text)
-								for _, proto := range []appcfg.Protocol{
-									appcfg.ProtocolAnthropicMessages,
-									appcfg.ProtocolOpenAIResponses,
-									appcfg.ProtocolOpenAIChat,
-									appcfg.ProtocolGemini,
-									appcfg.ProtocolGrokResponses,
-								} {
-									if uikit.RenderToggleChip(c, p, "upp-"+string(proto), protocolLabel(proto), m.upstreamModal.Protocol == proto) {
-										m.upstreamModal.Protocol = proto
-									}
-								}
-							})
+				panel := ui.Column().Key("up-panel").Selectable().Style(s.Width(func() float32 { return m.modalWidth(540, 48) }), s.MaxHeight(680), s.Overflow(s.Clip)).
+					Modal().Role(ui.RoleDialog).Label(title)
+					uikit.StyleFloatingPanel(panel, p, 13, false)
+					panel.Children(func() {
+						ui.Row().Style(s.Padding(12, 16), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+							ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
+							uikit.RenderIconButton(p, "upm-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, closeModal)
+						})
 
-							uikit.RenderFieldLabel(c, p, i18n.T("t_modals_upstream_base_url"), "")
-							ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-								uikit.RenderStyledInput(c, p, "upm-url", &m.upstreamModal.BaseURL, "https://api.openai.com/v1", i18n.T("t_modals_upstream_base_url"), false)
-							})
-							uikit.RenderFieldLabel(c, p, i18n.T("t_modals_upstream_api_key"), "")
-							ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-								uikit.RenderStyledInput(c, p, "upm-key", &m.upstreamModal.APIKey, "sk-...", i18n.T("t_modals_upstream_api_key"), true)
-							})
-							ui.Row(c).Gap(8).Children(func() {
-								ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-									uikit.RenderFieldLabel(c, p, i18n.T("t_modals_upstream_default_model"), "")
-									ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-										uikit.RenderStyledInput(c, p, "upm-model", &m.upstreamModal.DefaultModel, "gpt-5.4", i18n.T("t_modals_upstream_default_model"), false)
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+						// ScrollView 与所有表单输入框永久挂载在细粒度 DynamicOn 外部
+						ui.ScrollView().Key("gw-upm-scroll").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+							ui.Column().Style(s.Padding(14, 16), s.Gap(9)).Children(func() {
+								ui.Show(func() bool {
+									m.modalRev.Track()
+									return m.upstreamModal.ErrMsg != ""
+								}, func() {
+									ui.Text(func() string {
+										m.modalRev.Track()
+										return m.upstreamModal.ErrMsg
+									}).Style(s.FontSize(p.FS(12)), s.TextColor(p.Danger))
+								})
+
+								uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_name"), "")
+								uikit.RenderStyledInput(p, "upm-name", &m.upstreamModal.Name, i18n.T("t_modals_upstream_name_placeholder"), i18n.T("t_modals_upstream_name_aria"), false)
+
+								ui.DynamicOn(func() upstreamModalOptsKey {
+									m.modalRev.Track()
+									return upstreamModalOptsKey{protocol: m.upstreamModal.Protocol, locale: i18n.Active()}
+								}, func(ok upstreamModalOptsKey) {
+									ui.Row().Style(s.Gap(5), s.Wrap(true), s.Align(s.Center)).Children(func() {
+										ui.Text(i18n.T("t_modals_upstream_protocol")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+										for _, proto := range []appcfg.Protocol{
+											appcfg.ProtocolAnthropicMessages,
+											appcfg.ProtocolOpenAIResponses,
+											appcfg.ProtocolOpenAIChat,
+											appcfg.ProtocolGemini,
+											appcfg.ProtocolGrokResponses,
+										} {
+											pr := proto
+											uikit.RenderToggleChip(p, "upp-"+string(pr), protocolLabel(pr), ok.protocol == pr, func() {
+												m.upstreamModal.Protocol = pr
+												m.modalRev.Bump()
+											})
+										}
 									})
 								})
-								ui.Column(c).Width(m.kvLabelWidth(84, 110)).Shrink(0).Gap(4).Children(func() {
-									uikit.RenderFieldLabel(c, p, i18n.T("t_modals_upstream_priority"), i18n.T("t_modals_upstream_priority_hint"))
-									ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-										uikit.RenderStyledInput(c, p, "upm-prio", &m.upstreamModal.PriorityText, "1", i18n.T("t_modals_upstream_priority"), false)
+
+								uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_base_url"), "")
+								ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+									uikit.RenderStyledInput(p, "upm-url", &m.upstreamModal.BaseURL, "https://api.openai.com/v1", i18n.T("t_modals_upstream_base_url"), false)
+								})
+								uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_api_key"), "")
+								ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+									uikit.RenderStyledInput(p, "upm-key", &m.upstreamModal.APIKey, "sk-...", i18n.T("t_modals_upstream_api_key"), true)
+								})
+								ui.Row().Style(s.Gap(8)).Children(func() {
+									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+										uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_default_model"), "")
+										ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+											uikit.RenderStyledInput(p, "upm-model", &m.upstreamModal.DefaultModel, "gpt-5.4", i18n.T("t_modals_upstream_default_model"), false)
+										})
+									})
+									ui.Column().Style(s.Width(m.kvLabelWidth(84, 110)), s.NoShrink(true), s.Gap(4)).Children(func() {
+										uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_priority"), i18n.T("t_modals_upstream_priority_hint"))
+										ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+											uikit.RenderStyledInput(p, "upm-prio", &m.upstreamModal.PriorityText, "1", i18n.T("t_modals_upstream_priority"), false)
+										})
+									})
+									ui.Column().Style(s.Width(m.kvLabelWidth(84, 110)), s.NoShrink(true), s.Gap(4)).Children(func() {
+										uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_weight"), i18n.T("t_modals_upstream_weight_hint"))
+										ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+											uikit.RenderStyledInput(p, "upm-weight", &m.upstreamModal.WeightText, "1", i18n.T("t_modals_upstream_weight"), false)
+										})
 									})
 								})
-								ui.Column(c).Width(m.kvLabelWidth(84, 110)).Shrink(0).Gap(4).Children(func() {
-									uikit.RenderFieldLabel(c, p, i18n.T("t_modals_upstream_weight"), i18n.T("t_modals_upstream_weight_hint"))
-									ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-										uikit.RenderStyledInput(c, p, "upm-weight", &m.upstreamModal.WeightText, "1", i18n.T("t_modals_upstream_weight"), false)
+								uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_models"), i18n.T("t_modals_upstream_models_hint"))
+								ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+									uikit.RenderStyledInput(p, "upm-models", &m.upstreamModal.ModelsText, "gpt-5.4, gpt-5-codex, o4-mini", i18n.T("t_modals_upstream_models_aria"), false)
+								})
+
+								uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_agent_scope"), i18n.T("t_modals_upstream_agent_scope_hint"))
+								scopeSig := uikit.BindString(&m.upstreamModal.AgentScope)
+								ui.DynamicOn(func() upstreamModalOptsKey {
+									m.modalRev.Track()
+									return upstreamModalOptsKey{scope: strings.TrimSpace(scopeSig.Get()), locale: i18n.Active()}
+								}, func(ok upstreamModalOptsKey) {
+									ui.Row().Style(s.Gap(5), s.Wrap(true), s.Align(s.Center)).Children(func() {
+										scopes := []struct{ id, label string }{
+											{"", i18n.T("t_modals_upstream_scope_all")},
+											{"claude", "Claude"},
+											{"codex", "Codex"},
+											{"gemini", "Gemini"},
+											{"grokbuild", "Grok"},
+											{"opencode", "OpenCode"},
+										}
+										for _, sc := range scopes {
+											scID := sc.id
+											uikit.RenderToggleChip(p, "upscope-"+scID, sc.label, strings.EqualFold(ok.scope, scID), func() {
+												m.upstreamModal.AgentScope = scID
+												scopeSig.Set(scID)
+												m.modalRev.Bump()
+											})
+										}
 									})
 								})
-							})
-							uikit.RenderFieldLabel(c, p, i18n.T("t_modals_upstream_models"), i18n.T("t_modals_upstream_models_hint"))
-							ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-								uikit.RenderStyledInput(c, p, "upm-models", &m.upstreamModal.ModelsText, "gpt-5.4, gpt-5-codex, o4-mini", i18n.T("t_modals_upstream_models_aria"), false)
-							})
+								ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+									box := ui.Row().Style(s.Width(s.Fill), s.Height(30), s.Padding(0, 9), s.Radius(p.ControlRadius), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center))
+									box.Children(func() {
+										ui.TextInputBase(scopeSig).
+											Placeholder(i18n.T("t_modals_upstream_agent_scope_ph")).Key("upm-scope").
+											Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(12)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
+											Label(i18n.T("t_modals_upstream_agent_scope"))
+									})
+								})
 
-							uikit.RenderFieldLabel(c, p, i18n.T("t_modals_upstream_agent_scope"), i18n.T("t_modals_upstream_agent_scope_hint"))
-							ui.Row(c).Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
-								scopes := []struct{ id, label string }{
-									{"", i18n.T("t_modals_upstream_scope_all")},
-									{"claude", "Claude"},
-									{"codex", "Codex"},
-									{"gemini", "Gemini"},
-									{"grokbuild", "Grok"},
-									{"opencode", "OpenCode"},
-								}
-								for _, sc := range scopes {
-									if uikit.RenderToggleChip(c, p, "upscope-"+sc.id, sc.label, strings.EqualFold(strings.TrimSpace(m.upstreamModal.AgentScope), sc.id)) {
-										m.upstreamModal.AgentScope = sc.id
-									}
-								}
-							})
-							ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-								uikit.RenderStyledInput(c, p, "upm-scope", &m.upstreamModal.AgentScope, i18n.T("t_modals_upstream_agent_scope_ph"), i18n.T("t_modals_upstream_agent_scope"), false)
-							})
+								uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_model_map"), i18n.T("t_modals_upstream_model_map_hint"))
+								ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+									uikit.RenderStyledInput(p, "upm-modelmap", &m.upstreamModal.ModelMapText, "claude-sonnet-4-5=anthropic/claude-sonnet-4.5", i18n.T("t_modals_upstream_model_map"), false)
+								})
 
-							uikit.RenderFieldLabel(c, p, i18n.T("t_modals_upstream_model_map"), i18n.T("t_modals_upstream_model_map_hint"))
-							ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-								uikit.RenderStyledInput(c, p, "upm-modelmap", &m.upstreamModal.ModelMapText, "claude-sonnet-4-5=anthropic/claude-sonnet-4.5", i18n.T("t_modals_upstream_model_map"), false)
+								uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_extra_headers"), i18n.T("t_modals_upstream_extra_headers_hint"))
+								ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+									uikit.RenderStyledInput(p, "upm-headers", &m.upstreamModal.ExtraHeadersText, "X-Title=AgentDeck; HTTP-Referer=https://agentdeck.app", i18n.T("t_modals_upstream_extra_headers"), false)
+								})
 							})
+						})
 
-							uikit.RenderFieldLabel(c, p, i18n.T("t_modals_upstream_extra_headers"), i18n.T("t_modals_upstream_extra_headers_hint"))
-							ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-								uikit.RenderStyledInput(c, p, "upm-headers", &m.upstreamModal.ExtraHeadersText, "X-Title=AgentDeck; HTTP-Referer=https://agentdeck.app", i18n.T("t_modals_upstream_extra_headers"), false)
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+						ui.Row().Style(s.Padding(10, 16), s.Gap(8), s.Wrap(true), s.NoShrink(true)).Children(func() {
+							ui.Spacer()
+							uikit.RenderPillButton(p, "upm-cancel", nil, i18n.T("t_modals_action_cancel"), false, closeModal)
+							uikit.RenderPrimaryAction(p, "upm-save", uikit.IconCheck, i18n.T("t_modals_upstream_save"), func() {
+								m.commitUpstreamModal()
 							})
 						})
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).Wrap().Shrink(0).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "upm-cancel", nil, i18n.T("t_modals_action_cancel"), false) {
-							m.upstreamModal.Open = false
-						}
-						if uikit.RenderPrimaryAction(c, p, "upm-save", uikit.IconCheck, i18n.T("t_modals_upstream_save")) {
-							m.commitUpstreamModal()
-						}
-					})
 				})
-			})
 		})
 	})
 }
@@ -316,6 +379,7 @@ func (m *Module) commitUpstreamModal() {
 	baseURL := strings.TrimSpace(m.upstreamModal.BaseURL)
 	if name == "" || baseURL == "" {
 		m.upstreamModal.ErrMsg = i18n.T("t_modals_upstream_err_required")
+		m.modalRev.Bump()
 		return
 	}
 	curUpstreams := m.cfg().Gateway.Upstreams
@@ -386,6 +450,8 @@ func (m *Module) commitUpstreamModal() {
 	m.upstreamModalEditIdx = -2
 	m.Reload()
 	m.saveConfigAsync()
+	m.modalRev.Bump()
+	m.listRev.Bump()
 	m.toast(i18n.T("t_modals_upstream_toast_saved"), up.Name, "success")
 }
 
@@ -396,6 +462,15 @@ type oauthPoolModalState struct {
 	AgentFilter string // "" or "all" or specific agentID
 }
 
+type oauthPoolModalKey struct {
+	rev         uint64
+	poolEnabled bool
+	agentCnt    int
+	filter      string
+	cacheRev    uint64
+	locale      string
+}
+
 // OpenOAuthPoolModal 打开显式 OAuth 账号池检视弹窗，展示各 Agent 可用池凭据并支持快速启停与冷却重置。
 func (m *Module) OpenOAuthPoolModal() {
 	m.ensureGatewayOAuthPoolWired()
@@ -404,150 +479,179 @@ func (m *Module) OpenOAuthPoolModal() {
 		Open:        true,
 		AgentFilter: "all",
 	}
+	m.modalRev.Bump()
 }
 
-func (m *Module) renderOAuthPoolModal(c *ui.Context, p uikit.Palette) {
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("gw-pool-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(31).Children(func() {
-			if !m.oauthPoolModal.Open {
-				return
+func (m *Module) renderOAuthPoolModal(p uikit.Palette) {
+	ui.Show(func() bool {
+		m.modalRev.Track()
+		return m.oauthPoolModal.Open
+	}, func() {
+		poolKey := func() oauthPoolModalKey {
+			m.modalRev.Track()
+			m.listRev.Track()
+			cfg := m.cfg()
+			return oauthPoolModalKey{
+				rev:         m.modalRev.Peek(),
+				poolEnabled: cfg.Gateway.OAuthPoolEnabled,
+				agentCnt:    len(cfg.Gateway.OAuthPoolAgents),
+				filter:      m.oauthPoolModal.AgentFilter,
+				cacheRev:    m.oauthPoolCacheRev.Load(),
+				locale:      i18n.Active(),
 			}
-			back := ui.Box(c.Key("gw-pool-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(uikit.BackdropMotion)
-			if back.Clicked() {
-				m.oauthPoolModal.Open = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
+		}
+		closePool := func() {
+			m.oauthPoolModal.Open = false
+			m.modalRev.Bump()
+		}
+
+		ui.Overlay(func() {
+			back := ui.Box().Key("gw-pool-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(31)).Style(uikit.BackdropMotion)
+			back.OnClick(closePool)
+			ui.Column().Key("gw-pool-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(32), uikit.ModalMotion).PassThrough(true).Children(func() {
 				title := i18n.T("t_gateway_pro_oauth_pool_title")
-				panel := ui.Column(c.Key("gw-pool-panel")).Width(m.modalWidth(c, 580, 48)).MaxHeight(640).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(uikit.ModalMotion)
-				uikit.StyleFloatingPanel(panel, p, 13, false)
-				panel.Children(func() {
-					cfg := m.cfg()
-					poolEnabled := cfg.Gateway.OAuthPoolEnabled
-					enabledSet := make(map[string]bool, len(cfg.Gateway.OAuthPoolAgents))
-					for _, id := range cfg.Gateway.OAuthPoolAgents {
-						enabledSet[strings.ToLower(strings.TrimSpace(id))] = true
-					}
-					saved := m.savedAccounts()
 
-					ui.Row(c).Padding(12, 16).AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
-						ui.Icon(c, uikit.IconShield).Size(15, 15).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if poolEnabled {
-							uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_gateway_pro_oauth_pool_on"))
-						} else {
-							uikit.RenderBadge(c, p, p.SurfaceSub, p.TextMuted, i18n.T("t_gateway_pro_oauth_pool_off"))
-						}
-						if uikit.RenderIconButton(c, p, "gw-pool-close", uikit.IconClose, i18n.T("t_common_close"), false) {
-							m.oauthPoolModal.Open = false
-						}
-					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-
-					ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-						ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-							ui.Text(c, i18n.T("t_gateway_pro_oauth_pool_desc")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
-
-							// 主开关与冷却重置行
-							ui.Row(c).FillWidth().Padding(8, 12).Gap(8).Radius(8).
-								Background(p.SurfaceSub).AlignItems(ui.Center).Wrap().Children(func() {
-								ui.Text(c, i18n.T("t_gateway_pro_oauth_pool_switch_a11y")).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Text).Grow(1)
-								swVal := poolEnabled
-								if ui.Switch(c.Key("gw-pool-modal-master"), &swVal).
-									Label(i18n.T("t_gateway_pro_oauth_pool_switch_a11y")).Changed() {
-									m.updateConfig(func(cf *appcfg.Config) {
-										cf.Gateway.OAuthPoolEnabled = swVal
-									})
-									m.syncGatewayOAuthPoolProvider()
-									m.Reload()
-									m.saveConfigAsync()
-								}
-								if uikit.RenderPillButton(c, p, "gw-pool-modal-rst", uikit.IconRefresh, i18n.T("t_gateway_pro_btn_reset_pool_cooldown"), false) {
-									if m.gw != nil {
-										m.gw.ResetOAuthPoolCooldowns()
-									}
-									m.toast(i18n.T("t_gateway_pro_pool_cooldown_reset"), "", "success")
+				panel := ui.Column().Key("gw-pool-panel").Selectable().Style(s.Width(func() float32 { return m.modalWidth(580, 48) }), s.MaxHeight(640), s.Overflow(s.Clip)).
+					Modal().Role(ui.RoleDialog).Label(title)
+					uikit.StyleFloatingPanel(panel, p, 13, false)
+					panel.Children(func() {
+						ui.Row().Style(s.Padding(12, 16), s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+							ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Accent), s.NoShrink(true))
+							ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
+							ui.DynamicOn(poolKey, func(pk oauthPoolModalKey) {
+								if pk.poolEnabled {
+									uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_gateway_pro_oauth_pool_on"))
+								} else {
+									uikit.RenderBadge(p, p.SurfaceSub, p.TextMuted, i18n.T("t_gateway_pro_oauth_pool_off"))
 								}
 							})
+							uikit.RenderIconButton(p, "gw-pool-close", uikit.IconClose, i18n.T("t_common_close"), false, closePool)
+						})
 
-							// 勾选参与轮转的 Agent 芯片行
-							ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-								ui.Text(c, i18n.T("t_gateway_pro_oauth_pool_agents_label")).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Shrink(0)
-								for _, ag := range oauthPoolSupportedAgents {
-									agID := ag.ID
-									active := enabledSet[agID]
-									if uikit.RenderToggleChip(c, p, "gw-pool-m-ag-"+agID, ag.Label, active) {
-										m.toggleOAuthPoolAgent(agID)
-									}
-								}
-							})
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
 
-							// 凭据池预览（按筛选展示可提取凭据）
-							ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-								if uikit.RenderToggleChip(c, p, "gw-pool-f-all", i18n.T("t_accounts_filter_all_agents"), m.oauthPoolModal.AgentFilter == "" || m.oauthPoolModal.AgentFilter == "all") {
-									m.oauthPoolModal.AgentFilter = "all"
-								}
-								for _, ag := range oauthPoolSupportedAgents {
-									agID := ag.ID
-									if uikit.RenderToggleChip(c, p, "gw-pool-f-"+agID, ag.Label, m.oauthPoolModal.AgentFilter == agID) {
-										m.oauthPoolModal.AgentFilter = agID
+						// ScrollView 永久挂载在 DynamicOn 外部
+						ui.ScrollView().Key("gw-pool-scroll").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+							ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+								ui.DynamicOn(poolKey, func(pk oauthPoolModalKey) {
+									cfg := m.cfg()
+									poolEnabled := cfg.Gateway.OAuthPoolEnabled
+									enabledSet := make(map[string]bool, len(cfg.Gateway.OAuthPoolAgents))
+									for _, id := range cfg.Gateway.OAuthPoolAgents {
+										enabledSet[strings.ToLower(strings.TrimSpace(id))] = true
 									}
-								}
-							})
+									cachedPool := m.oauthPoolCache.Load()
+									if cachedPool == nil {
+										cachedPool = m.refreshOAuthPoolCache()
+									}
 
-							shown := 0
-							now := time.Now().UTC()
-							for _, ag := range oauthPoolSupportedAgents {
-								if m.oauthPoolModal.AgentFilter != "" && m.oauthPoolModal.AgentFilter != "all" && m.oauthPoolModal.AgentFilter != ag.ID {
-									continue
-								}
-								creds := extractOAuthPoolCredsFromAccounts(saved, ag.ID)
-								for _, cr := range creds {
-									shown++
-									expired := false
-									for _, sa := range saved {
-										if sa.ID == cr.AccountID && !sa.ExpiresAt.IsZero() && now.After(sa.ExpiresAt) {
-											expired = true
-											break
-										}
-									}
-									ui.Row(c.Key("gw-pool-cr-"+cr.AccountID)).FillWidth().Padding(8, 10).Gap(8).Radius(7).
-										Background(p.SurfaceSub).Border(1, p.Border).AlignItems(ui.Center).Wrap().Children(func() {
-										uikit.RenderAgentIcon(c, p, ag.ID, 22)
-										ui.Column(c).Grow(1).MinWidth(160).Gap(2).Children(func() {
-											ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-												ui.Text(c, cr.Label).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Text)
-												uikit.RenderTinyTag(c, p, p.AccentSoft, p.Accent, protocolLabel(cr.Protocol))
-												if expired {
-													uikit.RenderTinyTag(c, p, p.DangerSoft, p.Danger, i18n.T("t_accounts_status_expired"))
-												} else {
-													uikit.RenderTinyTag(c, p, p.SuccessSoft, p.Success, i18n.T("t_accounts_status_active"))
-												}
+									ui.Text(i18n.T("t_gateway_pro_oauth_pool_desc")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
+
+									ui.Row().Style(s.Width(s.Fill), s.Padding(8, 12), s.Gap(8), s.Radius(8), s.Background(p.SurfaceSub), s.Align(s.Center), s.Wrap(true)).Children(func() {
+										ui.Text(i18n.T("t_gateway_pro_oauth_pool_switch_a11y")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1))
+										swVal := poolEnabled
+										swSig := uikit.BindBool(&swVal, func(v bool) {
+											m.updateConfig(func(cf *appcfg.Config) {
+												cf.Gateway.OAuthPoolEnabled = v
 											})
-											ui.Text(c, cr.BaseURL+" · "+uikit.MaskSecret(cr.Token)).
-												FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).
-												TextColor(p.TextMuted).Direction(ui.LeftToRight).SingleLine()
+											m.syncGatewayOAuthPoolProvider()
+											m.Reload()
+											m.saveConfigAsync()
+											m.modalRev.Bump()
+											m.listRev.Bump()
+										})
+										ui.Switch(swSig, "").Key("gw-pool-modal-master").
+											Label(i18n.T("t_gateway_pro_oauth_pool_switch_a11y"))
+										uikit.RenderPillButton(p, "gw-pool-modal-rst", uikit.IconRefresh, i18n.T("t_gateway_pro_btn_reset_pool_cooldown"), false, func() {
+											if m.gw != nil {
+												m.gw.ResetOAuthPoolCooldowns()
+											}
+											m.toast(i18n.T("t_gateway_pro_pool_cooldown_reset"), "", "success")
 										})
 									})
-								}
-							}
-							if shown == 0 {
-								ui.Box(c).FillWidth().Padding(14, 12).Radius(8).Background(p.SurfaceSub).Children(func() {
-									ui.Text(c, i18n.T("t_accounts_live_empty")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
+
+									ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+										ui.Text(i18n.T("t_gateway_pro_oauth_pool_agents_label")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextMuted), s.NoShrink(true))
+										for _, ag := range oauthPoolSupportedAgents {
+											agID := ag.ID
+											active := enabledSet[agID]
+											uikit.RenderToggleChip(p, "gw-pool-m-ag-"+agID, ag.Label, active, func() {
+												m.toggleOAuthPoolAgent(agID)
+											})
+										}
+									})
+
+									ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+										uikit.RenderToggleChip(p, "gw-pool-f-all", i18n.T("t_accounts_filter_all_agents"), pk.filter == "" || pk.filter == "all", func() {
+											m.oauthPoolModal.AgentFilter = "all"
+											m.modalRev.Bump()
+										})
+										for _, ag := range oauthPoolSupportedAgents {
+											agID := ag.ID
+											uikit.RenderToggleChip(p, "gw-pool-f-"+agID, ag.Label, pk.filter == agID, func() {
+												m.oauthPoolModal.AgentFilter = agID
+												m.modalRev.Bump()
+											})
+										}
+									})
+
+									shown := 0
+									now := time.Now().UTC()
+									renderPoolEntry := func(agentID string, entry cachedOAuthCred, expired bool) {
+										cr := entry.cred
+										shown++
+										ui.Row().Key("gw-pool-cr-"+cr.AccountID).Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(8), s.Radius(7), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center), s.Wrap(true)).Children(func() {
+											uikit.RenderAgentIcon(p, agentID, 22)
+											ui.Column().Style(s.Grow(1), s.MinWidth(160), s.Gap(2)).Children(func() {
+												ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
+													ui.Text(cr.Label).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+													uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, protocolLabel(cr.Protocol))
+													if expired {
+														uikit.RenderTinyTag(p, p.DangerSoft, p.Danger, i18n.T("t_accounts_status_expired"))
+													} else {
+														uikit.RenderTinyTag(p, p.SuccessSoft, p.Success, i18n.T("t_accounts_status_active"))
+													}
+												})
+												ui.Text(cr.BaseURL+" · "+uikit.MaskSecret(cr.Token)).
+													Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+											})
+										})
+									}
+									for _, ag := range oauthPoolSupportedAgents {
+										if pk.filter != "" && pk.filter != "all" && pk.filter != ag.ID {
+											continue
+										}
+										var entries []cachedOAuthCred
+										if cachedPool != nil {
+											entries = (*cachedPool)[ag.ID]
+										}
+										for _, entry := range entries {
+											if entry.expiresAt.IsZero() || !now.After(entry.expiresAt) {
+												renderPoolEntry(ag.ID, entry, false)
+											}
+										}
+										for _, entry := range entries {
+											if !entry.expiresAt.IsZero() && now.After(entry.expiresAt) {
+												renderPoolEntry(ag.ID, entry, true)
+											}
+										}
+									}
+									if shown == 0 {
+										ui.Box().Style(s.Width(s.Fill), s.Padding(14, 12), s.Radius(8), s.Background(p.SurfaceSub)).Children(func() {
+											ui.Text(i18n.T("t_accounts_live_empty")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
+										})
+									}
 								})
-							}
+							})
+						})
+
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+						ui.Row().Style(s.Padding(10, 16), s.Gap(8), s.NoShrink(true)).Children(func() {
+							ui.Spacer()
+							uikit.RenderPillButton(p, "gw-pool-done", nil, i18n.T("t_common_close"), false, closePool)
 						})
 					})
-
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).Shrink(0).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "gw-pool-done", nil, i18n.T("t_common_close"), false) {
-							m.oauthPoolModal.Open = false
-						}
-					})
 				})
-			})
 		})
 	})
 }
@@ -593,6 +697,8 @@ func (m *Module) OpenModelTestModal(upstreamID string) {
 		st.APIKey = picked.APIKey
 	}
 	m.modelTestModal = st
+	m.modelTestSyncSeq++
+	m.modalRev.Bump()
 }
 
 func (m *Module) runModelTestAsync() {
@@ -600,6 +706,7 @@ func (m *Module) runModelTestAsync() {
 	if baseURL == "" {
 		m.modelTestModal.DiagOK = false
 		m.modelTestModal.DiagMsg = i18n.T("t_modals_upstream_err_required")
+		m.modalRev.Bump()
 		return
 	}
 	if m.isDemo() {
@@ -609,6 +716,7 @@ func (m *Module) runModelTestAsync() {
 		m.modelTestModal.DiagOK = true
 		m.modelTestModal.DiagMsg = i18n.Tf("t_quickstart_probe_diag_ok", i18n.Args{"status": 200, "ms": 128})
 		m.modelTestModal.Models = []string{"claude-sonnet-4-5-20250929", "gpt-5.4", "gemini-2.5-pro", "grok-4.7"}
+		m.modalRev.Bump()
 		return
 	}
 
@@ -617,6 +725,7 @@ func (m *Module) runModelTestAsync() {
 	m.modelTestModal.Busy = true
 	m.modelTestModal.DiagMsg = ""
 	m.modelTestModal.Models = nil
+	m.modalRev.Bump()
 
 	proto := m.modelTestModal.Protocol
 	apiKey := strings.TrimSpace(m.modelTestModal.APIKey)
@@ -762,120 +871,175 @@ func diagnoseProbeHTTPStatus(status int, latMs int64) string {
 	}
 }
 
-func (m *Module) renderModelTestModal(c *ui.Context, p uikit.Palette) {
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("gw-mtest-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(32).Children(func() {
-			if !m.modelTestModal.Open {
-				return
-			}
-			back := ui.Box(c.Key("gw-mtest-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(uikit.BackdropMotion)
-			if back.Clicked() {
-				m.modelTestModal.Open = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
+type modelTestOptsKey struct {
+	upstreamID  string
+	protocol    appcfg.Protocol
+	upstreamCnt int
+	locale      string
+}
+
+type modelTestResKey struct {
+	rev      uint64
+	busy     bool
+	status   int
+	diagOK   bool
+	diagMsg  string
+	modelCnt int
+	locale   string
+}
+
+func (m *Module) renderModelTestModal(p uikit.Palette) {
+	ui.Show(func() bool {
+		m.modalRev.Track()
+		return m.modelTestModal.Open
+	}, func() {
+		closeTest := func() {
+			m.modelTestModal.Open = false
+			m.modalRev.Bump()
+		}
+		ui.Overlay(func() {
+			back := ui.Box().Key("gw-mtest-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(32)).Style(uikit.BackdropMotion)
+			back.OnClick(closeTest)
+			ui.Column().Key("gw-mtest-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
 				title := i18n.T("t_quickstart_btn_fetch_models")
-				panel := ui.Column(c.Key("gw-mtest-panel")).Width(m.modalWidth(c, 560, 48)).MaxHeight(640).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(uikit.ModalMotion)
-				uikit.StyleFloatingPanel(panel, p, 13, false)
-				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
-						ui.Icon(c, uikit.IconBolt).Size(15, 15).TextColor(p.Cyan).Shrink(0)
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if uikit.RenderIconButton(c, p, "gw-mtest-close", uikit.IconClose, i18n.T("t_common_close"), false) {
-							m.modelTestModal.Open = false
-						}
-					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
 
-					ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-						ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-							upstreams := m.cfg().Gateway.Upstreams
-							if len(upstreams) > 0 {
-								ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-									for _, u := range upstreams {
-										uCopy := u
-										if uikit.RenderToggleChip(c, p, "gw-mtest-up-"+uCopy.ID, firstNonEmpty(uCopy.Name, uCopy.ID), m.modelTestModal.UpstreamID == uCopy.ID) {
-											m.modelTestModal.UpstreamID = uCopy.ID
-											m.modelTestModal.Protocol = uCopy.Protocol
-											m.modelTestModal.BaseURL = uCopy.BaseURL
-											m.modelTestModal.APIKey = uCopy.APIKey
-											m.modelTestModal.DiagMsg = ""
-											m.modelTestModal.Models = nil
+				panel := ui.Column().Key("gw-mtest-panel").Selectable().Style(s.Width(func() float32 { return m.modalWidth(560, 48) }), s.MaxHeight(640), s.Overflow(s.Clip)).
+					Modal().Role(ui.RoleDialog).Label(title)
+					uikit.StyleFloatingPanel(panel, p, 13, false)
+					panel.Children(func() {
+						ui.Row().Style(s.Padding(12, 16), s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+							ui.Icon(uikit.IconBolt).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Cyan), s.NoShrink(true))
+							ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
+							uikit.RenderIconButton(p, "gw-mtest-close", uikit.IconClose, i18n.T("t_common_close"), false, closeTest)
+						})
+
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+
+						// ScrollView 永久挂载在 DynamicOn 外部
+						ui.ScrollView().Key("gw-mtest-scroll").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+							ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+								ui.DynamicOn(func() modelTestOptsKey {
+									m.modalRev.Track()
+									m.listRev.Track()
+									return modelTestOptsKey{
+										upstreamID:  m.modelTestModal.UpstreamID,
+										protocol:    m.modelTestModal.Protocol,
+										upstreamCnt: len(m.cfg().Gateway.Upstreams),
+										locale:      i18n.Active(),
+									}
+								}, func(ok modelTestOptsKey) {
+									upstreams := m.cfg().Gateway.Upstreams
+									if len(upstreams) > 0 {
+										ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+											for _, u := range upstreams {
+												uCopy := u
+												uikit.RenderToggleChip(p, "gw-mtest-up-"+uCopy.ID, firstNonEmpty(uCopy.Name, uCopy.ID), ok.upstreamID == uCopy.ID, func() {
+													m.modelTestModal.UpstreamID = uCopy.ID
+													m.modelTestModal.Protocol = uCopy.Protocol
+													m.modelTestModal.BaseURL = uCopy.BaseURL
+													m.modelTestModal.APIKey = uCopy.APIKey
+													m.modelTestModal.DiagMsg = ""
+													m.modelTestModal.Models = nil
+													m.modelTestSyncSeq++
+													m.modalRev.Bump()
+												})
+											}
+										})
+									}
+
+									ui.Row().Style(s.Gap(5), s.Wrap(true), s.Align(s.Center)).Children(func() {
+										ui.Text(i18n.T("t_modals_upstream_protocol")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+										for _, proto := range []appcfg.Protocol{
+											appcfg.ProtocolAnthropicMessages,
+											appcfg.ProtocolOpenAIResponses,
+											appcfg.ProtocolOpenAIChat,
+											appcfg.ProtocolGemini,
+											appcfg.ProtocolGrokResponses,
+										} {
+											pr := proto
+											uikit.RenderToggleChip(p, "gw-mtest-pr-"+string(pr), protocolLabel(pr), ok.protocol == pr, func() {
+												m.modelTestModal.Protocol = pr
+												m.modalRev.Bump()
+											})
 										}
-									}
+									})
 								})
-							}
 
-							ui.Row(c).Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
-								ui.Text(c, i18n.T("t_modals_upstream_protocol")).FontSize(p.FS(12)).FontWeight(p.FW(600)).TextColor(p.Text)
-								for _, proto := range []appcfg.Protocol{
-									appcfg.ProtocolAnthropicMessages,
-									appcfg.ProtocolOpenAIResponses,
-									appcfg.ProtocolOpenAIChat,
-									appcfg.ProtocolGemini,
-									appcfg.ProtocolGrokResponses,
-								} {
-									if uikit.RenderToggleChip(c, p, "gw-mtest-pr-"+string(proto), protocolLabel(proto), m.modelTestModal.Protocol == proto) {
-										m.modelTestModal.Protocol = proto
-									}
-								}
-							})
+								// URL/Key 输入框仅在切换预设上游时重同步，点击协议或运行探测绝不失焦
+								ui.DynamicOn(func() uint64 {
+									m.modalRev.Track()
+									return m.modelTestSyncSeq
+								}, func(_ uint64) {
+									uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_base_url"), "")
+									ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+										uikit.RenderStyledInput(p, "gw-mtest-url", &m.modelTestModal.BaseURL, "https://api.openai.com/v1", i18n.T("t_modals_upstream_base_url"), false)
+									})
 
-							uikit.RenderFieldLabel(c, p, i18n.T("t_modals_upstream_base_url"), "")
-							ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-								uikit.RenderStyledInput(c, p, "gw-mtest-url", &m.modelTestModal.BaseURL, "https://api.openai.com/v1", i18n.T("t_modals_upstream_base_url"), false)
-							})
-
-							uikit.RenderFieldLabel(c, p, i18n.T("t_modals_upstream_api_key"), "")
-							ui.Box(c).FillWidth().Direction(ui.LeftToRight).Children(func() {
-								uikit.RenderStyledInput(c, p, "gw-mtest-key", &m.modelTestModal.APIKey, "sk-...", i18n.T("t_modals_upstream_api_key"), true)
-							})
-
-							if m.modelTestModal.DiagMsg != "" {
-								bg, fg := p.DangerSoft, p.Danger
-								if m.modelTestModal.DiagOK {
-									bg, fg = p.SuccessSoft, p.Success
-								}
-								ui.Row(c).FillWidth().Padding(8, 10).Gap(8).Radius(7).Background(bg).AlignItems(ui.Center).Children(func() {
-									if m.modelTestModal.StatusCode > 0 {
-										uikit.RenderBadge(c, p, fg, p.AccentText, fmt.Sprintf("HTTP %d", m.modelTestModal.StatusCode))
-									}
-									ui.Text(c, m.modelTestModal.DiagMsg).FontSize(p.FS(11.5)).TextColor(fg).Grow(1)
+									uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_api_key"), "")
+									ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+										uikit.RenderStyledInput(p, "gw-mtest-key", &m.modelTestModal.APIKey, "sk-...", i18n.T("t_modals_upstream_api_key"), true)
+									})
 								})
-							}
 
-							if len(m.modelTestModal.Models) > 0 {
-								uikit.RenderFieldLabel(c, p, i18n.T("t_modals_upstream_models"), fmt.Sprintf("%d", len(m.modelTestModal.Models)))
-								ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
-									limit := len(m.modelTestModal.Models)
-									if limit > 30 {
-										limit = 30
+								ui.DynamicOn(func() modelTestResKey {
+									m.modalRev.Track()
+									return modelTestResKey{
+										rev:      m.modalRev.Peek(),
+										busy:     m.modelTestModal.Busy,
+										status:   m.modelTestModal.StatusCode,
+										diagOK:   m.modelTestModal.DiagOK,
+										diagMsg:  m.modelTestModal.DiagMsg,
+										modelCnt: len(m.modelTestModal.Models),
+										locale:   i18n.Active(),
 									}
-									for _, mdl := range m.modelTestModal.Models[:limit] {
-										mCopy := mdl
-										if uikit.RenderPillButton(c, p, "gw-mtest-mdl-"+mCopy, uikit.IconCopy, mCopy, false) {
-											m.copyToClipboard(i18n.T("t_gateway_logs_detail_model"), mCopy)
+								}, func(rk modelTestResKey) {
+									if rk.diagMsg != "" {
+										bg, fg := p.DangerSoft, p.Danger
+										if rk.diagOK {
+											bg, fg = p.SuccessSoft, p.Success
 										}
+										ui.Row().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(8), s.Radius(7), s.Background(bg), s.Align(s.Center)).Children(func() {
+											if rk.status > 0 {
+												uikit.RenderBadge(p, fg, p.AccentText, fmt.Sprintf("HTTP %d", rk.status))
+											}
+											ui.Text(rk.diagMsg).Style(s.FontSize(p.FS(11.5)), s.TextColor(fg), s.Grow(1))
+										})
+									}
+
+									if len(m.modelTestModal.Models) > 0 {
+										uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_models"), fmt.Sprintf("%d", len(m.modelTestModal.Models)))
+										ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+											limit := len(m.modelTestModal.Models)
+											if limit > 30 {
+												limit = 30
+											}
+											for _, mdl := range m.modelTestModal.Models[:limit] {
+												mCopy := mdl
+												uikit.RenderPillButton(p, "gw-mtest-mdl-"+mCopy, uikit.IconCopy, mCopy, false, func() {
+													m.copyToClipboard(i18n.T("t_gateway_logs_detail_model"), mCopy)
+												})
+											}
+										})
 									}
 								})
-							}
+							})
+						})
+
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+						ui.Row().Style(s.Padding(10, 16), s.Gap(8), s.Wrap(true), s.NoShrink(true)).Children(func() {
+							ui.Spacer()
+							uikit.RenderPillButton(p, "gw-mtest-cancel", nil, i18n.T("t_common_close"), false, closeTest)
+							ui.Show(func() bool {
+								m.modalRev.Track()
+								return !m.modelTestModal.Busy
+							}, func() {
+								uikit.RenderPrimaryAction(p, "gw-mtest-run", uikit.IconBolt, i18n.T("t_quickstart_btn_fetch_models"), func() {
+									m.runModelTestAsync()
+								})
+							})
 						})
 					})
-
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).Wrap().Shrink(0).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "gw-mtest-cancel", nil, i18n.T("t_common_close"), false) {
-							m.modelTestModal.Open = false
-						}
-						if !m.modelTestModal.Busy {
-							if uikit.RenderPrimaryAction(c, p, "gw-mtest-run", uikit.IconBolt, i18n.T("t_quickstart_btn_fetch_models")) {
-								m.runModelTestAsync()
-							}
-						}
-					})
 				})
-			})
 		})
 	})
 }

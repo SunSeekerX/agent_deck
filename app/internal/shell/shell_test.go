@@ -26,6 +26,7 @@ import (
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -69,18 +70,21 @@ func (f *fakeFeature) Meta() host.ModuleMeta {
 	return m
 }
 func (f *fakeFeature) Init(h host.HostContext) error { f.h, f.initCalled = h, true; return nil }
-func (f *fakeFeature) Render(c *ui.Context, p uikit.Palette) {
+func (f *fakeFeature) Render(p uikit.Palette) {
 	f.renderCount++
-	ui.Column(c.Key("fake-" + string(f.id))).Fill().Children(func() { ui.Text(c, string(f.id)).TextColor(p.Text) })
+	ui.Column().Key("fake-"+string(f.id)).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+
+		ui.Text(string(f.id)).Style(s.TextColor(p.Text))
+	})
 }
 func (f *fakeFeature) RegisterOverlays(stack *host.OverlayStack) {
 	stack.Register(host.OverlaySpec{
 		ID: "fake_ov_" + string(f.id), Kind: uistore.OverlayModal, Order: 30, SkipRenderWhenClosed: true,
 		IsOpen:   func() bool { return f.overlayOpen },
 		OnEscape: func() bool { f.overlayOpen = false; return true },
-		Render: func(c *ui.Context, p uikit.Palette) {
+		Render: func(p uikit.Palette) {
 			f.overlayRendered++
-			ui.Box(c.Key("fake-ov-box-"+string(f.id))).Size(10, 10)
+			ui.Box().Key("fake-ov-box-" + string(f.id)).Style(uikit.SizeAttr(10, 10))
 		},
 	})
 }
@@ -131,9 +135,10 @@ func (w *fakeWorkspacePort) JumpToLocation(p string, l, c int) {
 	w.jumpedPath, w.jumpedLine, w.jumpedCol = p, l, c
 }
 func (w *fakeWorkspacePort) OpenQuickOpen() {}
-func (w *fakeWorkspacePort) RenderSidebar(c *ui.Context, p uikit.Palette) {
+func (w *fakeWorkspacePort) RenderSidebar(p uikit.Palette) {
 	w.sidebarRenders++
-	ui.Text(c, "workspace-tree").TextColor(p.NavText)
+
+	ui.Text("workspace-tree").Style(s.TextColor(p.NavText))
 }
 func (w *fakeWorkspacePort) SidebarWidth() float32            { return w.width }
 func (w *fakeWorkspacePort) SetSidebarWidth(v float32)        { w.width = v }
@@ -169,9 +174,9 @@ func (t *fakeTerminalPort) Open(req host.TerminalLaunchRequest) error {
 	t.opened = append(t.opened, req)
 	return nil
 }
-func (t *fakeTerminalPort) ActiveAgentID() string               { return "claude" }
-func (t *fakeTerminalPort) PasteToActive(string) error          { return nil }
-func (t *fakeTerminalPort) HasFocusedTerminal(*ui.Context) bool { return t.focused }
+func (t *fakeTerminalPort) ActiveAgentID() string      { return "claude" }
+func (t *fakeTerminalPort) PasteToActive(string) error { return nil }
+func (t *fakeTerminalPort) HasFocusedTerminal() bool   { return t.focused }
 func (t *fakeTerminalPort) OpenLocalTerminalTab(req host.TerminalLaunchRequest, _ string) error {
 	t.opened = append(t.opened, req)
 	return nil
@@ -561,7 +566,7 @@ func TestSixteenLanguagesHotSwitchAndHeadlessRender(t *testing.T) {
 
 	// Headless GPU rendering across Light / Dark / RTL / Workspace / Overlays / DevPanel
 	renderFrame := func() {
-		ui.NewTester(func(c *ui.Context) { a.View(c) }, 1280, 800).Frame()
+		ui.NewTester(func() { a.View() }, 1280, 800).Frame()
 	}
 
 	a.SetLanguage("zh-Hans")
@@ -1208,8 +1213,8 @@ func TestRenderSheetCentersConfirmAndPaletteModals(t *testing.T) {
 	defer func() { _ = a.Shutdown() }()
 
 	const winW, winH = 1280, 800
-	tt := ui.NewTester(func(c *ui.Context) {
-		a.View(c)
+	tt := ui.NewTester(func() {
+		a.View()
 	}, winW, winH)
 
 	// 1. 确认弹窗（mode=0）必须水平垂直居中于窗口正中，不得停留在左上角 (0,0)
@@ -1230,11 +1235,11 @@ func TestRenderSheetCentersConfirmAndPaletteModals(t *testing.T) {
 		t.Fatalf("expected confirm modal title centered in 1280x800 viewport, got rect=%+v", rect)
 	}
 	// 点击窗口正中应命中模态框内部（不关闭），点击左上角背景蒙层应关闭模态框
-	tt.ClickAt(winW/2, winH/2)
+	tt.ClickAt(ui.Point{X: winW / 2, Y: winH / 2})
 	if !a.confirmModal.Open {
 		t.Fatalf("clicking viewport center (%d,%d) unexpectedly closed centered confirm modal (title rect=%+v)", winW/2, winH/2, rect)
 	}
-	tt.ClickAt(20, 20)
+	tt.ClickAt(ui.Point{X: 20, Y: 20})
 	if a.confirmModal.Open {
 		t.Fatalf("clicking top-left backdrop (20,20) did not close confirm modal; panel may be stuck at top-left (title rect=%+v)", rect)
 	}
@@ -1242,12 +1247,518 @@ func TestRenderSheetCentersConfirmAndPaletteModals(t *testing.T) {
 	// 2. 全局命令面板（mode=1）必须水平居中于顶部偏移处（Top=54）
 	a.OpenCommandPalette()
 	tt.Frame()
-	tt.ClickAt(winW/2, 90)
+	tt.ClickAt(ui.Point{X: winW / 2, Y: 90})
 	if !a.hubUI.PaletteOpen {
 		t.Fatal("clicking top-center of viewport unexpectedly closed command palette")
 	}
-	tt.ClickAt(20, 20)
+	tt.ClickAt(ui.Point{X: 20, Y: 20})
 	if a.hubUI.PaletteOpen {
 		t.Fatal("clicking top-left backdrop did not close command palette")
+	}
+}
+
+type fakeTermDispatchPort struct {
+	dispatched   []string
+	validated    []string
+	quakeToggled int
+	valSummary   string
+	valErr       error
+}
+
+func (f *fakeTermDispatchPort) DispatchTerminalCommandLine(raw string) error {
+	f.dispatched = append(f.dispatched, raw)
+	return nil
+}
+func (f *fakeTermDispatchPort) ValidateTerminalCommandLine(raw string) (string, error) {
+	f.validated = append(f.validated, raw)
+	return f.valSummary, f.valErr
+}
+func (f *fakeTermDispatchPort) ToggleQuakeTerminal()                { f.quakeToggled++ }
+func (f *fakeTermDispatchPort) PasteIntoActiveTerminal(string) bool { return true }
+func (f *fakeTermDispatchPort) RunInNewTerminal(string) bool        { return true }
+func (f *fakeTermDispatchPort) ActiveTerminalCWD() string           { return "" }
+
+func TestWindowControlPortPaletteLivePreviewAndCLIMode(t *testing.T) {
+	var previewed, cancelled, executed int
+	fTerm := &fakeFeature{
+		id:   host.ModuleTerminal,
+		meta: host.ModuleMeta{Group: host.GroupConnect, Label: "Terminal"},
+		commands: []host.CommandAction{
+			{
+				ID:                  "theme:preview_demo",
+				Category:            "action",
+				Title:               "Preview Nord Theme",
+				LanguageNeutralName: "Preview Nord Theme",
+				Priority:            999,
+				OnPreview:           func() { previewed++ },
+				OnCancelPreview:     func() { cancelled++ },
+				Execute:             func() { executed++ },
+			},
+		},
+	}
+	a := New(Options{Demo: true, DisableDesktop: true, DisableTrayAndHotKey: true, LanguageOverride: "en"}, fTerm)
+	defer func() { _ = a.Shutdown() }()
+
+	// 1. WindowControlPort registration & bounds clamping
+	wc, ok := host.LookupService[host.WindowControlPort](a.Services())
+	if !ok || wc == nil {
+		t.Fatal("expected shell App to register host.WindowControlPort")
+	}
+	wc.SetTaskbarProgress(host.TaskbarProgressNormal, 50)
+	wc.SetAlwaysOnTop(true)
+	if !wc.IsAlwaysOnTop() {
+		t.Fatal("expected IsAlwaysOnTop=true")
+	}
+	wc.ToggleFullScreen()
+	if !wc.IsFullScreen() {
+		t.Fatal("expected IsFullScreen=true")
+	}
+	wc.SetWindowOpacity(0.1)
+	if wc.WindowOpacity() != 0.3 {
+		t.Fatalf("expected opacity clamped to 0.3, got %v", wc.WindowOpacity())
+	}
+	wc.SetWindowOpacity(1.5)
+	if wc.WindowOpacity() != 1.0 {
+		t.Fatalf("expected opacity clamped to 1.0, got %v", wc.WindowOpacity())
+	}
+	if err := wc.UpdateJumpList([]host.JumpListTaskItem{{Title: "New Tab", Args: `term new-tab -p "PowerShell 7"`}}); err != nil {
+		t.Fatalf("UpdateJumpList failed: %v", err)
+	}
+	if got := splitJumpArgs(`term new-tab -p "PowerShell 7"`); !slices.Equal(got, []string{"term", "new-tab", "-p", "PowerShell 7"}) {
+		t.Fatalf("splitJumpArgs unexpected: %#v", got)
+	}
+	if wc.NativeWindowHandle() != 0 {
+		t.Fatalf("expected 0 native handle in headless mode, got %d", wc.NativeWindowHandle())
+	}
+
+	// 2. HandleTerminalCLIArgs + new global commands
+	td := &fakeTermDispatchPort{valSummary: "new-tab(dir=D:\\code) -> split-pane(V)"}
+	host.RegisterService[host.TerminalCommandDispatchPort](a.Services(), td)
+	a.HandleTerminalCLIArgs(`nt -d D:\code ; sp -V`)
+	if len(td.dispatched) != 1 || td.dispatched[0] != `nt -d D:\code ; sp -V` {
+		t.Fatalf("HandleTerminalCLIArgs did not dispatch: %#v", td.dispatched)
+	}
+	all := a.CollectCommandPaletteItems()
+	var ids []string
+	for _, it := range all {
+		ids = append(ids, it.ID)
+	}
+	for _, need := range []string{"act:always_on_top", "act:fullscreen", "act:quake", "act:restore_closed"} {
+		if !slices.Contains(ids, need) {
+			t.Fatalf("missing palette action %q in %v", need, ids)
+		}
+	}
+
+	// 3. Action Live Preview & Escape rollback
+	tt := ui.NewTester(func() { a.View() }, 1280, 800)
+	a.OpenCommandPalette()
+	a.SetPaletteQuery("Preview Nord Theme")
+	tt.Frame()
+	if previewed != 1 || cancelled != 0 {
+		t.Fatalf("expected live preview triggered once, got previewed=%d cancelled=%d", previewed, cancelled)
+	}
+	if !a.Overlays().HandleEscape() || a.hubUI.PaletteOpen {
+		t.Fatal("expected Escape to close command palette")
+	}
+	if cancelled != 1 {
+		t.Fatalf("expected Escape rollback to call OnCancelPreview once, got %d", cancelled)
+	}
+
+	// 4. Executing previewed item keeps changes without rollback
+	a.OpenCommandPalette()
+	a.SetPaletteQuery("Preview Nord Theme")
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if executed != 1 || cancelled != 1 {
+		t.Fatalf("expected Execute without extra cancel, got executed=%d cancelled=%d", executed, cancelled)
+	}
+
+	// 5. ">" inline terminal CLI mode validation & dispatch
+	a.OpenCommandPalette()
+	a.SetPaletteQuery(`> nt -d D:\code ; sp -V`)
+	tt.Frame()
+	if len(td.validated) == 0 || td.validated[len(td.validated)-1] != `nt -d D:\code ; sp -V` {
+		t.Fatalf("expected CLI validation in '>' mode, got %#v", td.validated)
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if len(td.dispatched) != 2 || td.dispatched[1] != `nt -d D:\code ; sp -V` {
+		t.Fatalf("expected Enter in '>' mode to dispatch CLI command, got %#v", td.dispatched)
+	}
+}
+
+type smartIdleFeature struct {
+	fakeFeature
+	needTick bool
+}
+
+func (f *smartIdleFeature) NeedsUITick(_ time.Time, _ uint64) bool { return f.needTick }
+
+type countingCommandFeature struct {
+	fakeFeature
+	cmdCalls int
+}
+
+func (f *countingCommandFeature) Commands() []host.CommandAction {
+	f.cmdCalls++
+	return f.fakeFeature.Commands()
+}
+
+func TestZeroWakeupIdleTrayTicksPreloadedConfigAndPaletteCache(t *testing.T) {
+	// 1. Pre-loaded InitialLayout + InitialConfig reuse skips redundant disk config load
+	dir := t.TempDir()
+	layout, err := appcfg.ResolveLayout(appcfg.LayoutOptions{DataDir: dir})
+	if err != nil {
+		t.Fatalf("ResolveLayout: %v", err)
+	}
+	preCfg := appcfg.DefaultConfig()
+	preCfg.ThemePreset = "celadon"
+	preCfg.IncludeWSL = false
+	aPre := New(Options{
+		DataDir:              dir,
+		DisableDesktop:       true,
+		DisableTrayAndHotKey: true,
+		InitialLayout:        &layout,
+		InitialConfig:        &preCfg,
+	})
+	defer func() { _ = aPre.Shutdown() }()
+	if aPre.Config().ThemePreset != "celadon" || aPre.Layout().Root != layout.Root || !aPre.Writable() {
+		t.Fatalf("expected InitialLayout/InitialConfig reused: preset=%q root=%q writable=%v", aPre.Config().ThemePreset, aPre.Layout().Root, aPre.Writable())
+	}
+
+	// 2. Zero-wakeup idle / tray background ticks
+	sf := &smartIdleFeature{
+		fakeFeature: fakeFeature{id: host.ModuleAgents, meta: host.ModuleMeta{Group: host.GroupAgents}},
+	}
+	a := New(Options{Demo: true, DisableDesktop: true, DisableTrayAndHotKey: true, LanguageOverride: "en"}, sf)
+	defer func() { _ = a.Shutdown() }()
+	if a.EnvironmentCount() != len(a.Environments()) || a.EnvironmentCount() == 0 {
+		t.Fatalf("EnvironmentCount=%d vs len(Environments)=%d", a.EnvironmentCount(), len(a.Environments()))
+	}
+
+	uiCalls := 0
+	a.uiUpdateHook = func(fn func()) { uiCalls++; fn() }
+	now := time.Now()
+
+	// Visible + idle: ticks 1..9 trigger 0 UpdateUI calls and 0 OnTick calls
+	a.setVisible(true)
+	for tick := 1; tick <= 9; tick++ {
+		a.handleBackgroundTick(now, tick)
+	}
+	if uiCalls != 0 || sf.tickCount != 0 {
+		t.Fatalf("visible idle ticks 1..9 expected 0 uiCalls / 0 ticks, got uiCalls=%d ticks=%d", uiCalls, sf.tickCount)
+	}
+	// Tick 10 runs silent awake check without UpdateUI repaint
+	a.handleBackgroundTick(now, 10)
+	if uiCalls != 0 || sf.tickCount != 0 {
+		t.Fatalf("visible idle tick 10 expected 0 uiCalls, got uiCalls=%d ticks=%d", uiCalls, sf.tickCount)
+	}
+
+	// Hidden in tray with active needTick: runs OnTick silently WITHOUT calling UpdateUI (0 GPU repaints!)
+	sf.needTick = true
+	a.setVisible(false)
+	a.handleBackgroundTick(now, 11)
+	if uiCalls != 0 || sf.tickCount != 1 {
+		t.Fatalf("hidden tray active tick expected 0 uiCalls and 1 silent OnTick, got uiCalls=%d ticks=%d", uiCalls, sf.tickCount)
+	}
+
+	// Visible with active needTick: invokes UpdateUI + OnTick
+	a.setVisible(true)
+	a.handleBackgroundTick(now, 12)
+	if uiCalls != 1 || sf.tickCount != 2 {
+		t.Fatalf("visible active tick expected 1 uiCall and 2 total ticks, got uiCalls=%d ticks=%d", uiCalls, sf.tickCount)
+	}
+
+	// 3. CommandPaletteCache avoids re-collecting commands across repeated frames
+	cf := &countingCommandFeature{
+		fakeFeature: fakeFeature{
+			id:       host.ModuleGateway,
+			meta:     host.ModuleMeta{Group: host.GroupAgents, Label: "Gateway"},
+			commands: []host.CommandAction{{ID: "gw:test", Category: "action", Title: "Gateway Action", Priority: 50}},
+		},
+	}
+	_ = a.RegisterFeature(cf)
+	tt := ui.NewTester(func() { a.View() }, 1280, 800)
+	a.OpenCommandPalette()
+	tt.Frame()
+	tt.Frame()
+	tt.Frame()
+	if cf.cmdCalls != 1 {
+		t.Fatalf("expected CommandPaletteCache to collect commands once across 3 identical frames, got %d", cf.cmdCalls)
+	}
+	a.OpenCommandPalette()
+	tt.Frame()
+	if cf.cmdCalls != 2 {
+		t.Fatalf("expected reopening palette to invalidate cache and re-collect once, got %d", cf.cmdCalls)
+	}
+}
+
+func TestActiveWorkCannotBypassQuitViaRetryOrDiscard(t *testing.T) {
+	feature := &fakeFeature{id: host.ModuleCleaner, meta: host.ModuleMeta{Group: host.GroupTools}, quitBlocker: &host.QuitBlocker{WaitOnly: true, Reason: "busy"}}
+	app := New(Options{DataDir: t.TempDir(), DisableDesktop: true, DisableTrayAndHotKey: true}, feature)
+	defer app.Shutdown()
+	quit := make(chan struct{}, 1)
+	app.quitRequestFn = func() { quit <- struct{}{} }
+	app.uiUpdateHook = func(fn func()) { fn() }
+	app.quitBlockersBypass = true
+	app.requestSavedQuit(true)
+	if app.quitApproved || !app.quitModal.Open || !host.HasWaitOnlyBlocker(app.quitModal.Blockers) {
+		t.Fatal("retry bypassed active work")
+	}
+	app.discardAndQuit()
+	if app.quitApproved || app.quitDiscard {
+		t.Fatal("discard bypassed active work")
+	}
+	select {
+	case <-quit:
+		t.Fatal("quit requested during active work")
+	default:
+	}
+	feature.quitBlocker = nil
+	app.requestSavedQuit(true)
+	select {
+	case <-quit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("quit should succeed after work completes")
+	}
+}
+
+func TestClosedOverlaysAndBatchUIAndChromeZeroRebuild(t *testing.T) {
+	f := &fakeFeature{id: host.ModuleAgents, meta: host.ModuleMeta{Group: host.GroupAgents, Label: "Agents"}}
+	a := New(Options{Demo: true, DisableDesktop: true, DisableTrayAndHotKey: true, LanguageOverride: "en"}, f)
+	defer func() { _ = a.Shutdown() }()
+
+	// Register a closed overlay with SkipRenderWhenClosed == false (matches all 71 module overlays).
+	closedOpen := false
+	closedRenderCount := 0
+	a.Overlays().Register(host.OverlaySpec{
+		ID:     "test_closed_module_overlay",
+		Kind:   uistore.OverlayModal,
+		Order:  35,
+		IsOpen: func() bool { return closedOpen },
+		Render: func(p uikit.Palette) {
+			closedRenderCount++
+			ui.Box().Key("test-closed-ov").Style(uikit.SizeAttr(10, 10))
+		},
+	})
+
+	// Queue a toast before initial View() mount to verify zero signal-write-in-body warnings.
+	a.Toast(host.ToastSpec{ID: "pre-mount-toast", Title: "Ready", Kind: "info"})
+
+	tt := ui.NewTester(func() { a.View() }, 1280, 800)
+	tt.Frame()
+	if closedRenderCount != 0 {
+		t.Fatalf("closed overlay with SkipRenderWhenClosed=false must not render when closed; got %d", closedRenderCount)
+	}
+
+	// Multiple BumpUI calls while closed must keep closed overlay render count at 0.
+	uikit.BumpUI()
+	tt.Frame()
+	uikit.BumpUI()
+	tt.Frame()
+	if closedRenderCount != 0 {
+		t.Fatalf("closed overlay must stay at 0 renders across BumpUI; got %d", closedRenderCount)
+	}
+
+	// Opening the overlay renders it once; subsequent unrelated BumpUI must NOT remount it.
+	closedOpen = true
+	uikit.BumpUI()
+	tt.Frame()
+	if closedRenderCount != 1 {
+		t.Fatalf("expected 1 render when opened, got %d", closedRenderCount)
+	}
+	uikit.BumpUI()
+	tt.Frame()
+	if closedRenderCount != 1 {
+		t.Fatalf("open overlay shell must not remount on unrelated BumpUI; got %d", closedRenderCount)
+	}
+
+	// BatchUI coalesces nested BumpUI calls into a single UIRev increment.
+	before := uikit.UIRev().Peek()
+	uikit.BatchUI(func() {
+		uikit.BumpUI()
+		uikit.BumpUI()
+		uikit.BatchUI(func() {
+			uikit.BumpUI()
+		})
+	})
+	if got := uikit.UIRev().Peek() - before; got != 1 {
+		t.Fatalf("expected BatchUI to coalesce 3 nested BumpUI calls into 1 increment, got %d", got)
+	}
+}
+
+func TestTopBarButtonsClickableWithToastViewportMounted(t *testing.T) {
+	fAgents := &fakeFeature{id: host.ModuleAgents, meta: host.ModuleMeta{Group: host.GroupAgents, Label: "Agents"}}
+	fSettings := &fakeFeature{id: host.ModuleSettings, meta: host.ModuleMeta{Group: host.GroupTools, Label: "Settings", Hidden: true}}
+	fWS := &fakeFeature{id: host.ModuleCodeWorkspace, meta: host.ModuleMeta{Group: host.GroupTools, Label: "Workspace", Hidden: true}}
+	a := New(Options{Demo: true, DisableDesktop: true, DisableTrayAndHotKey: true, LanguageOverride: "en"}, fAgents, fSettings, fWS)
+	defer func() { _ = a.Shutdown() }()
+
+	wsPort := &fakeWorkspacePort{width: 260}
+	host.RegisterService[host.CodeWorkspacePort](a.Services(), wsPort)
+	a.SetSidebarMode("workspace")
+	a.cfg.SidebarCollapsed = false
+
+	mounted := ui.NewSignal(true)
+	defer mounted.Set(false)
+	tt := ui.NewTester(func() { ui.Show(mounted.Get, a.View) }, 1280, 800)
+	tt.Frame()
+
+	// Helper to locate a button by its visible text and click its center.
+	clickText := func(label string) {
+		t.Helper()
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("could not find %q in top bar", label)
+		}
+		tt.ClickAt(ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2})
+		tt.Frame()
+	}
+
+	// 1) In workspace mode with shell_toasts mounted (0 active toasts), clicking Console switches mode.
+	clickText(i18n.T("t_codews_mode_console"))
+	if a.cfg.SidebarMode != "console" {
+		t.Fatalf("clicking Console button in workspace mode did not switch mode: got %q (likely blocked by top layer)", a.cfg.SidebarMode)
+	}
+
+	// 2) Even while a toast is actively displayed at bottom-right, TopBar buttons remain clickable.
+	a.Toast(host.ToastSpec{ID: "topbar-toast-check", Title: "Notice", Description: "Bottom-right toast", Kind: "info"})
+	tt.Frame()
+
+	clickText(i18n.T("t_nav_action_settings"))
+	if a.ActiveModule() != host.ModuleSettings {
+		t.Fatalf("clicking Settings button with active toast failed: active=%q", a.ActiveModule())
+	}
+
+	// 3) Clicking Workspace switches back from console mode.
+	clickText(i18n.T("t_codews_mode_workbench"))
+	if a.cfg.SidebarMode != "workspace" {
+		t.Fatalf("clicking Workspace button in console mode did not switch mode: got %q", a.cfg.SidebarMode)
+	}
+
+	// 4) Sidebar toggle button in TopBar is clickable.
+	wasCollapsed := a.cfg.SidebarCollapsed
+	clickText(i18n.T("t_nav_topbar_collapse_sidebar"))
+	if a.cfg.SidebarCollapsed == wasCollapsed {
+		t.Fatalf("clicking sidebar collapse button in TopBar did not toggle collapsed state")
+	}
+}
+
+func TestShellDialogPlaysEnterAndExitAnimations(t *testing.T) {
+	fAgents := &fakeFeature{id: host.ModuleAgents, meta: host.ModuleMeta{Group: host.GroupAgents, Label: "Agents"}}
+	a := New(Options{Demo: true, DisableDesktop: true, DisableTrayAndHotKey: true, LanguageOverride: "en"}, fAgents)
+	defer func() { _ = a.Shutdown() }()
+
+	mounted := ui.NewSignal(true)
+	defer mounted.Set(false)
+	tt := ui.NewTester(func() { ui.Show(mounted.Get, a.View) }, 1280, 800)
+	tt.Frame()
+	for tt.Animating() {
+		tt.Advance(50 * time.Millisecond)
+	}
+
+	// 1) Opening Confirm dialog triggers GPU Enter animation (BackdropMotion + ModalMotion).
+	a.Confirm(host.ConfirmSpec{
+		Title:        "Confirm Motion Check",
+		Message:      "Verify dialog enter and exit animations",
+		ConfirmLabel: "Confirm",
+	})
+	tt.Frame()
+	if !tt.Animating() {
+		t.Fatal("expected shell confirm dialog to animate on enter (tt.Animating() == false)")
+	}
+	for tt.Animating() {
+		tt.Advance(50 * time.Millisecond)
+	}
+
+	// 2) Closing Confirm dialog triggers GPU Exit animation before layer removal.
+	a.finishConfirmation(false)
+	tt.Frame()
+	if !tt.Animating() {
+		t.Fatal("expected shell confirm dialog to animate on exit (tt.Animating() == false)")
+	}
+	for tt.Animating() {
+		tt.Advance(50 * time.Millisecond)
+	}
+}
+
+func TestScopedModuleOverlayOpensInstantlyWithAnimationsAndZeroCrosstalk(t *testing.T) {
+	fAgents := &fakeFeature{id: host.ModuleAgents, meta: host.ModuleMeta{Group: host.GroupAgents, Label: "Agents"}}
+	a := New(Options{Demo: true, DisableDesktop: true, DisableTrayAndHotKey: true, LanguageOverride: "en"}, fAgents)
+	defer func() { _ = a.Shutdown() }()
+
+	var modRev, unrelatedRev uikit.Rev
+	open := false
+	renderCalls := 0
+	a.Overlays().Register(host.OverlaySpec{
+		ID:     "test_scoped_mod_dialog",
+		Kind:   uistore.OverlayModal,
+		Order:  30,
+		IsOpen: func() bool { return open },
+		Render: func(p uikit.Palette) {
+			renderCalls++
+			ui.Show(func() bool {
+				modRev.Track()
+				return open
+			}, func() {
+				ui.Overlay(func() {
+					ui.Box().Key("scoped-mod-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(30), uikit.BackdropMotion)
+					ui.Column().Key("scoped-mod-panel").Selectable().Style(s.Position(s.Absolute), s.Left(100), s.Top(80), s.Width(400), s.Height(240), s.ZIndex(31), uikit.ModalMotion).Modal().Role(ui.RoleDialog).Label("Scoped Dialog").Children(func() {
+						ui.Text("Scoped Dialog Title")
+					})
+				})
+			})
+		},
+	})
+
+	mounted := ui.NewSignal(true)
+	defer mounted.Set(false)
+	tt := ui.NewTester(func() { ui.Show(mounted.Get, a.View) }, 1280, 800)
+	tt.Frame()
+	for tt.Animating() {
+		tt.Advance(50 * time.Millisecond)
+	}
+	if renderCalls != 0 {
+		t.Fatalf("closed scoped overlay must not render; got %d", renderCalls)
+	}
+
+	// Unrelated scoped Rev bump while closed must not mount overlay or rebuild nodes.
+	beforeUIRev := uikit.UIRev().Peek()
+	beforeMade := tt.Stats().Made
+	unrelatedRev.Bump()
+	tt.Frame()
+	if renderCalls != 0 || tt.Stats().Made != beforeMade {
+		t.Fatalf("unrelated scoped Rev caused crosstalk: renderCalls=%d deltaMade=%d", renderCalls, tt.Stats().Made-beforeMade)
+	}
+
+	// Opening via ONLY modRev.Action (simulating agents.OpenAgentEditor) must open on the VERY FIRST frame
+	// WITHOUT bumping global UIRev, and must immediately play GPU Enter animation.
+	modRev.Action(func() { open = true })()
+	if uikit.UIRev().Peek() != beforeUIRev {
+		t.Fatalf("scoped modal open unexpectedly bumped global UIRev")
+	}
+	tt.Frame()
+	if _, ok := tt.Find("Scoped Dialog Title"); !ok {
+		t.Fatal("scoped module dialog failed to open on the first frame after scoped Rev bump")
+	}
+	if !tt.Animating() {
+		t.Fatal("scoped module dialog failed to start GPU Enter animation on open")
+	}
+	for tt.Animating() {
+		tt.Advance(50 * time.Millisecond)
+	}
+
+	// Closing via ONLY modRev.Action must immediately start GPU Exit animation and cleanly unmount.
+	modRev.Action(func() { open = false })()
+	tt.Frame()
+	if !tt.Animating() {
+		t.Fatal("scoped module dialog failed to start GPU Exit animation on close")
+	}
+	for tt.Animating() {
+		tt.Advance(50 * time.Millisecond)
+	}
+	if _, ok := tt.Find("Scoped Dialog Title"); ok {
+		t.Fatal("scoped module dialog remained mounted after exit animation finished")
 	}
 }

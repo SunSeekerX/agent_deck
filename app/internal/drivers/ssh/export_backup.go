@@ -933,20 +933,59 @@ func formatMobaXtermBookmarkValue(h HostProfile) string {
 		fields := []string{"1", cleanVal(h.Host), strconv.Itoa(h.EffectivePort()), cleanVal(h.User), "", "-1", "-1"}
 		return "#98#" + strings.Join(fields, "%") + termTail
 	case ProtocolRDP:
-		fields := []string{"4", cleanVal(h.Host), strconv.Itoa(h.EffectivePort()), cleanVal(h.User), "", "0", "0", "0", "0", "-1", "0", "-1", "0", "0", "0"}
+		rdpUser := cleanVal(h.User)
+		if h.ProtocolCfg.RDP != nil {
+			if dom := cleanVal(h.ProtocolCfg.RDP.Domain); dom != "" && rdpUser != "" {
+				rdpUser = dom + `\` + rdpUser
+			}
+		}
+		fields := []string{"4", cleanVal(h.Host), strconv.Itoa(h.EffectivePort()), rdpUser, "", "0", "0", "0", "0", "-1", "0", "-1", "0", "0", "0"}
 		return "#91#" + strings.Join(fields, "%") + termTail
 	case ProtocolSerial:
-		portName := h.Host
+		portName := cleanVal(h.Host)
 		baud := 115200
+		dataBitsCode := "3"
+		stopBitsCode := "0"
+		parityCode := "0"
+		flowCode := "0"
 		if h.ProtocolCfg.Serial != nil {
 			if h.ProtocolCfg.Serial.PortName != "" {
-				portName = h.ProtocolCfg.Serial.PortName
+				portName = cleanVal(h.ProtocolCfg.Serial.PortName)
 			}
 			if h.ProtocolCfg.Serial.BaudRate > 0 {
 				baud = h.ProtocolCfg.Serial.BaudRate
 			}
+			switch h.ProtocolCfg.Serial.DataBits {
+			case 5:
+				dataBitsCode = "0"
+			case 6:
+				dataBitsCode = "1"
+			case 7:
+				dataBitsCode = "2"
+			}
+			if h.ProtocolCfg.Serial.StopBits == 2 {
+				stopBitsCode = "2"
+			}
+			switch strings.ToLower(strings.TrimSpace(h.ProtocolCfg.Serial.Parity)) {
+			case "odd":
+				parityCode = "1"
+			case "even":
+				parityCode = "2"
+			}
+			switch strings.ToLower(strings.TrimSpace(h.ProtocolCfg.Serial.FlowControl)) {
+			case "xonxoff":
+				flowCode = "1"
+			case "rtscts":
+				flowCode = "2"
+			}
 		}
-		fields := []string{"8", cleanVal(portName), strconv.Itoa(baud), "3", "0", "0", "1", "2"}
+		portIdx := "1"
+		if upper := strings.ToUpper(strings.TrimPrefix(portName, `\\.\`)); strings.HasPrefix(upper, "COM") {
+			if n, err := strconv.Atoi(strings.TrimPrefix(upper, "COM")); err == nil && n > 0 {
+				portIdx = strconv.Itoa(n)
+			}
+		}
+		fields := []string{"8", portIdx, strconv.Itoa(baud), dataBitsCode, stopBitsCode, parityCode, flowCode, "2", portName, "0"}
 		return "#131#" + strings.Join(fields, "%") + termTail
 	default:
 		// MobaXterm SSH 协议段：0%host%port%user%%-1%-1%%%%%0%0%0%keyPath%%-1%0%0%0%%1080%%0%0%1

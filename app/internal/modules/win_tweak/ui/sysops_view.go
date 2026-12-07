@@ -7,149 +7,212 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/modules/win_tweak"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func renderCheckbox(c *ui.Context, p uikit.Palette, key string, checked bool, label string) bool {
-	box := ui.ButtonBase(c.Key(key)).Size(16, 16).Radius(4).Center().Cursor(ui.CursorPointer).Shrink(0).Label(label)
-	if checked {
-		box.Background(p.Accent).Border(1, p.Accent)
-	} else if box.Hovered() {
-		box.Background(p.Card).Border(1.5, p.Accent)
-	} else {
-		box.Background(p.Card).Border(1.5, p.BorderStrong)
+func renderCheckbox(p uikit.Palette, key string, checked bool, label string, onClick func()) {
+	attrs := []s.Attr{
+		uikit.SizeAttr(16, 16),
+		s.Radius(4),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.Cursor(s.CursorPointer),
+		s.NoShrink(true),
 	}
+	if checked {
+		attrs = append(attrs, s.Background(p.Accent), s.BorderWidth(1), s.BorderColor(p.Accent))
+	} else {
+		attrs = append(attrs, s.Background(p.Card), s.BorderWidth(1.5), s.BorderColor(p.BorderStrong), s.Hover(s.BorderColor(p.Accent)))
+	}
+	box := ui.ButtonBase().Key(key).Style(attrs...).Label(label)
 	box.Children(func() {
 		if checked {
-			ui.Icon(c, uikit.IconCheck).Size(10, 10).TextColor(ui.Hex("#FFFFFF"))
+			ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(10, 10), s.TextColor(s.Hex("#FFFFFF")))
 		}
 	})
-	return box.Clicked()
+	if onClick != nil {
+		box.OnClick(uikit.Action(onClick))
+	}
+}
+
+type wtDefenderKey struct {
+	rev        uint64
+	loading    bool
+	busy       bool
+	needsAdmin bool
+	snapPath   string
+	recCount   int
+	exCount    int
+	checkedSig uint64
+	locale     string
+}
+
+type wtStartupKey struct {
+	rev         uint64
+	query       string
+	loading     bool
+	busyID      string
+	batchBusy   bool
+	scopeFilter string
+	itemCount   int
+	selSig      uint64
+	errMsg      string
+	snapPath    string
+	locale      string
 }
 
 // --- 1. Windows 调优 -> Defender 开发者排除加速子页签 ---
 
-func (m *Module) renderWinTweakDefenderTab(c *ui.Context, p uikit.Palette) {
-	m.ensureDefenderExclusionsLoaded()
+func (m *Module) renderWinTweakDefenderTab(p uikit.Palette) {
 	st := m.ensureSysOpsUI()
-	selectedAdd := m.selectedDefenderAddPaths()
+	if !st.DefenderLoaded && !st.DefenderLoading {
+		ui.Current().After(0, m.ensureDefenderExclusionsLoaded)
+	}
+	defKey := func() wtDefenderKey {
+		m.defenderRev.Track()
+		return wtDefenderKey{
+			rev:        m.defenderRev.Peek(),
+			loading:    st.DefenderLoading,
+			busy:       st.DefenderBusy,
+			needsAdmin: st.DefenderState.NeedsAdmin,
+			snapPath:   st.DefenderLastSnapPath,
+			recCount:   len(st.DefenderRecs),
+			exCount:    len(st.DefenderState.Exclusions),
+			checkedSig: wtBoolMapSig(st.DefenderChecked),
+			locale:     i18n.Active(),
+		}
+	}
 
-	ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-		ui.Column(c).Selectable().Gap(11).Padding(0, 2, 16, 0).Children(func() {
-			// 头部说明与核心操作栏
-			ui.Row(c).FillWidth().Padding(11, 15).Gap(10).Radius(11).AlignItems(ui.Center).Wrap().
-				Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-				ui.Icon(c, uikit.IconShield).Size(18, 18).TextColor(p.Success).Shrink(0)
-				ui.Column(c).Grow(1).MinWidth(220).Gap(2).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(7).Wrap().Children(func() {
-						ui.Text(c, i18n.T("t_sysops_def_title")).FontSize(p.FS(13.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-						if st.DefenderLoading || st.DefenderBusy {
-							uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.T("t_wintweak_ui_busy"))
-						}
-					})
-					ui.Text(c, i18n.T("t_sysops_def_desc")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
-				})
-				ui.Row(c).Gap(6).Shrink(0).AlignItems(ui.Center).Wrap().Children(func() {
-					if st.DefenderLastSnapPath != "" {
-						if uikit.RenderPillButton(c, p, "def-rollback", uikit.IconHistory, i18n.T("t_sysops_def_btn_rollback"), st.DefenderBusy) {
-							m.RequestRollbackDefenderExclusions()
-						}
-					}
-					if uikit.RenderPillButton(c, p, "def-refresh", uikit.IconRefresh, i18n.T("t_sysops_def_btn_refresh"), st.DefenderLoading) {
-						m.RefreshDefenderExclusionsAsync(true)
-					}
-					if uikit.RenderPrimaryAction(c, p, "def-apply-checked", uikit.IconCheck, i18n.Tf("t_sysops_def_btn_apply_checked", i18n.Args{"count": len(selectedAdd)})) {
-						m.RequestApplyCheckedDefenderExclusions()
-					}
-				})
-			})
-
-			if st.DefenderState.NeedsAdmin {
-				ui.Row(c).FillWidth().Padding(8, 12).Gap(8).Radius(8).
-					Background(p.WarningSoft).Border(1, p.Warning.Alpha(0.35)).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, uikit.IconAlert).Size(14, 14).TextColor(p.Warning).Shrink(0)
-					ui.Text(c, i18n.T("t_sysops_def_needs_admin_banner")).FontSize(p.FS(11.5)).TextColor(p.Warning).Grow(1)
-				})
-			}
-
-			// 卡片 1：推荐开发者排除目录（勾选 + 自定义添加）
-			ui.Column(c).FillWidth().Padding(12, 15).Gap(8).Radius(11).
-				Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
-					ui.Icon(c, uikit.IconSparkle).Size(14, 14).TextColor(p.Accent).Shrink(0)
-					ui.Text(c, i18n.T("t_sysops_def_rec_title")).FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-				})
-				ui.Text(c, i18n.T("t_sysops_def_rec_desc")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
-
-				// 手动输入/选择自定义目录行
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-					box := ui.Row(c).Grow(1).MinWidth(220).Height(30).Padding(0, 9).Radius(7).
-						Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Direction(ui.LeftToRight)
-					box.Children(func() {
-						ui.TextInputBase(c.Key("def-custom-in"), &st.DefenderCustomDraft).
-							Grow(1).MinWidth(0).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).
-							Placeholder(i18n.T("t_sysops_def_custom_ph")).Label(i18n.T("t_sysops_def_custom_ph"))
-					})
-					if uikit.RenderPillButton(c, p, "def-pick-dir", uikit.IconFolder, i18n.T("t_sysops_def_btn_pick_dir"), false) {
-						m.PickDefenderCustomDir()
-					}
-					if uikit.RenderPillButton(c, p, "def-add-custom", uikit.IconPlus, i18n.T("t_sysops_def_btn_add_custom"), false) {
-						m.AddCustomDefenderCandidate()
-					}
-				})
-
-				for idx, rec := range st.DefenderRecs {
-					item := rec
-					rk := fmt.Sprintf("defrec-%d", idx)
-					checked := st.DefenderChecked[item.Path]
-					ui.Row(c.Key(rk)).FillWidth().Padding(8, 11).Gap(9).Radius(8).AlignItems(ui.Center).
-						Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-						if !item.AlreadyExcluded {
-							if renderCheckbox(c, p, rk+"-chk", checked, item.Path) {
-								st.DefenderChecked[item.Path] = !checked
+	ui.ScrollView().Key("wt-scroll-defender").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Column().Selectable().Style(s.Gap(11), s.Padding(0, 2, 16, 0)).Children(func() {
+			// 头部说明与核心操作栏 + NeedsAdmin 提示
+			ui.DynamicOn(defKey, func(_ wtDefenderKey) {
+				selectedAdd := m.selectedDefenderAddPaths()
+				ui.Row().Style(s.Width(s.Fill), s.Padding(11, 15), s.Gap(10), s.Radius(11), s.Align(s.Center), s.Wrap(true), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+					ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(18, 18), s.TextColor(p.Success), s.NoShrink(true))
+					ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(2)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(7), s.Wrap(true)).Children(func() {
+							ui.Text(i18n.T("t_sysops_def_title")).Style(s.FontSize(p.FS(13.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+							if st.DefenderLoading || st.DefenderBusy {
+								uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_wintweak_ui_busy"))
 							}
-						} else {
-							ui.Icon(c, uikit.IconCheck).Size(15, 15).TextColor(p.Success).Shrink(0)
-						}
-						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-							ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-								ui.Text(c, item.Path).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoFW(600)).TextColor(p.Text).Direction(ui.LeftToRight).SingleLine()
-								if item.AlreadyExcluded {
-									uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_sysops_def_badge_excluded"))
-								} else if !item.Exists {
-									uikit.RenderTinyTag(c, p, p.Card, p.TextMuted, i18n.T("t_sysops_def_badge_missing"))
-								}
+						})
+						ui.Text(i18n.T("t_sysops_def_desc")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
+					})
+					ui.Row().Style(s.Gap(6), s.NoShrink(true), s.Align(s.Center), s.Wrap(true)).Children(func() {
+						if st.DefenderLastSnapPath != "" {
+							uikit.RenderPillButton(p, "def-rollback", uikit.IconHistory, i18n.T("t_sysops_def_btn_rollback"), st.DefenderBusy, func() {
+								m.RequestRollbackDefenderExclusions()
 							})
-							ui.Text(c, i18n.T(item.ReasonKey)).FontSize(p.FS(11)).TextColor(p.TextSecondary)
+						}
+						uikit.RenderPillButton(p, "def-refresh", uikit.IconRefresh, i18n.T("t_sysops_def_btn_refresh"), st.DefenderLoading, func() {
+							m.RefreshDefenderExclusionsAsync(true)
 						})
+						uikit.RenderPrimaryAction(p, "def-apply-checked", uikit.IconCheck, i18n.Tf("t_sysops_def_btn_apply_checked", i18n.Args{"count": len(selectedAdd)}), func() {
+							m.RequestApplyCheckedDefenderExclusions()
+						})
+					})
+				})
+
+				if st.DefenderState.NeedsAdmin {
+					ui.Row().Style(s.Width(s.Fill), s.Padding(8, 12), s.Gap(8), s.Radius(8), s.Background(p.WarningSoft), s.BorderWidth(1), s.BorderColor(p.Warning.Alpha(0.35)), s.Align(s.Center)).Children(func() {
+						ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(14, 14), s.TextColor(p.Warning), s.NoShrink(true))
+						ui.Text(i18n.T("t_sysops_def_needs_admin_banner")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Warning), s.Grow(1))
 					})
 				}
 			})
 
-			// 卡片 2：当前已生效 Defender 排除目录列表（支持单项确认移除）
-			ui.Column(c).FillWidth().Padding(12, 15).Gap(8).Radius(11).
-				Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
-					ui.Icon(c, uikit.IconList).Size(14, 14).TextColor(p.Cyan).Shrink(0)
-					ui.Text(c, i18n.Tf("t_sysops_def_current_title", i18n.Args{"count": len(st.DefenderState.Exclusions)})).
-						FontSize(p.FS(13)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
+			// 卡片 1：推荐开发者排除目录（自定义输入框持久挂载，不随勾选/刷新失焦）
+			ui.Column().Style(s.Width(s.Fill), s.Padding(12, 15), s.Gap(8), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
+					ui.Icon(uikit.IconSparkle).Style(uikit.SizeAttr(14, 14), s.TextColor(p.Accent), s.NoShrink(true))
+					ui.Text(i18n.T("t_sysops_def_rec_title")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
 				})
-				if len(st.DefenderState.Exclusions) == 0 {
-					ui.Text(c, i18n.T("t_sysops_def_current_empty")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
-				} else {
-					for idx, exPath := range st.DefenderState.Exclusions {
-						ep := exPath
-						rk := fmt.Sprintf("defcur-%d", idx)
-						ui.Row(c.Key(rk)).FillWidth().Padding(7, 10).Gap(8).Radius(8).AlignItems(ui.Center).
-							Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-							ui.Text(c, ep).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).Direction(ui.LeftToRight).Grow(1).SingleLine()
-							uikit.RenderCopyPillButton(c, p, rk+"-cp", i18n.T("t_env_btn_copy"), ep, ep, m.copyText)
-							if uikit.RenderDangerAction(c, p, rk+"-rm", uikit.IconTrash, i18n.T("t_sysops_def_btn_remove")) {
-								m.RequestRemoveDefenderExclusion(ep)
+				ui.Text(i18n.T("t_sysops_def_rec_desc")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
+
+				// 手动输入/选择自定义目录行（位于 DynamicOn 外部以持久保持焦点）
+				draftSig := uikit.BindString(&st.DefenderCustomDraft)
+				ui.Watch(func() string {
+					m.defenderRev.Track()
+					return st.DefenderCustomDraft
+				}, func(want, _ string) {
+					if draftSig.Peek() != want {
+						draftSig.Set(want)
+					}
+				})
+				ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
+					box := ui.Row().Style(s.Grow(1), s.MinWidth(220), s.Height(30), s.Padding(0, 9), s.Radius(7), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Direction(ui.LeftToRight)
+					box.Children(func() {
+						ui.TextInputBase(draftSig).
+							Placeholder(i18n.T("t_sysops_def_custom_ph")).Key("def-custom-in").
+							Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
+							Label(i18n.T("t_sysops_def_custom_ph"))
+					})
+					uikit.RenderPillButton(p, "def-pick-dir", uikit.IconFolder, i18n.T("t_sysops_def_btn_pick_dir"), false, func() {
+						m.PickDefenderCustomDir()
+					})
+					uikit.RenderPillButton(p, "def-add-custom", uikit.IconPlus, i18n.T("t_sysops_def_btn_add_custom"), false, func() {
+						m.AddCustomDefenderCandidate()
+					})
+				})
+
+				ui.DynamicOn(defKey, func(_ wtDefenderKey) {
+					for idx, rec := range st.DefenderRecs {
+						item := rec
+						rk := fmt.Sprintf("defrec-%d", idx)
+						checked := st.DefenderChecked[item.Path]
+
+						ui.Row().Key(rk).Style(s.Width(s.Fill), s.Padding(8, 11), s.Gap(9), s.Radius(8), s.Align(s.Center), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+							if !item.AlreadyExcluded {
+								renderCheckbox(p, rk+"-chk", checked, item.Path, func() {
+									st.DefenderChecked[item.Path] = !checked
+									m.defenderRev.Bump()
+								})
+							} else {
+								ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Success), s.NoShrink(true))
 							}
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+									ui.Text(item.Path).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(600))), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
+									if item.AlreadyExcluded {
+										uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_sysops_def_badge_excluded"))
+									} else if !item.Exists {
+										uikit.RenderTinyTag(p, p.Card, p.TextMuted, i18n.T("t_sysops_def_badge_missing"))
+									}
+								})
+								ui.Text(i18n.T(item.ReasonKey)).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary))
+							})
 						})
 					}
-				}
+				})
+			})
+
+			// 卡片 2：当前已生效 Defender 排除目录列表
+			ui.DynamicOn(defKey, func(_ wtDefenderKey) {
+				ui.Column().Style(s.Width(s.Fill), s.Padding(12, 15), s.Gap(8), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
+						ui.Icon(uikit.IconList).Style(uikit.SizeAttr(14, 14), s.TextColor(p.Cyan), s.NoShrink(true))
+						ui.Text(i18n.Tf("t_sysops_def_current_title", i18n.Args{"count": len(st.DefenderState.Exclusions)})).
+							Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
+					})
+
+					if len(st.DefenderState.Exclusions) == 0 {
+						ui.Text(i18n.T("t_sysops_def_current_empty")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
+					} else {
+						for idx, exPath := range st.DefenderState.Exclusions {
+							ep := exPath
+							rk := fmt.Sprintf("defcur-%d", idx)
+							ui.Row().Key(rk).Style(s.Width(s.Fill), s.Padding(7, 10), s.Gap(8), s.Radius(8), s.Align(s.Center), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+								ui.Text(ep).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+								uikit.RenderCopyPillButton(p, rk+"-cp", i18n.T("t_env_btn_copy"), ep, ep, m.copyText)
+								uikit.RenderDangerAction(p, rk+"-rm", uikit.IconTrash, i18n.T("t_sysops_def_btn_remove"), func() {
+									m.RequestRemoveDefenderExclusion(ep)
+								})
+							})
+						}
+					}
+				})
 			})
 		})
 	})
@@ -157,134 +220,198 @@ func (m *Module) renderWinTweakDefenderTab(c *ui.Context, p uikit.Palette) {
 
 // --- 2. Windows 调优 -> 开机启动项治理子页签 ---
 
-func (m *Module) renderWinTweakStartupTab(c *ui.Context, p uikit.Palette, q string) {
-	m.ensureStartupItemsLoaded()
+func (m *Module) renderWinTweakStartupTab(p uikit.Palette) {
 	st := m.ensureSysOpsUI()
-	lq := strings.ToLower(strings.TrimSpace(q))
-
-	userCnt, machineCnt := 0, 0
-	for _, it := range st.StartupItems {
-		if it.Scope == wintweak.StartupScopeMachine {
-			machineCnt++
-		} else {
-			userCnt++
-		}
+	if !st.StartupLoaded && !st.StartupLoading {
+		ui.Current().After(0, m.ensureStartupItemsLoaded)
 	}
 
-	var filtered []wintweak.StartupItem
-	for _, it := range st.StartupItems {
-		if st.StartupScopeFilter == "user" && it.Scope != wintweak.StartupScopeUser {
-			continue
-		}
-		if st.StartupScopeFilter == "machine" && it.Scope != wintweak.StartupScopeMachine {
-			continue
-		}
-		if lq != "" {
-			hay := strings.ToLower(it.Name + " " + it.Command + " " + it.Location)
-			if !strings.Contains(hay, lq) {
-				continue
-			}
-		}
-		filtered = append(filtered, it)
-	}
-
-	ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-		ui.Column(c).Selectable().Gap(10).Padding(0, 2, 16, 0).Children(func() {
-			// 头部控制条与作用域筛选
-			ui.Column(c).FillWidth().Padding(11, 15).Gap(8).Radius(11).
-				Background(p.Card).Border(1, p.Border).Shadow(0, 1, 3, 0, p.ShadowCard).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
-					ui.Icon(c, uikit.IconPlay).Size(16, 16).TextColor(p.Accent).Shrink(0)
-					ui.Column(c).Grow(1).MinWidth(200).Gap(2).Children(func() {
-						ui.Text(c, i18n.T("t_sysops_start_title")).FontSize(p.FS(13.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-						ui.Text(c, i18n.T("t_sysops_start_desc")).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
-					})
-					ui.Row(c).Gap(6).Shrink(0).AlignItems(ui.Center).Wrap().Children(func() {
-						if st.StartupLastSnapPath != "" {
-							if uikit.RenderPillButton(c, p, "st-undo", uikit.IconHistory, i18n.T("t_sysops_start_btn_undo"), st.StartupBusyID != "") {
-								m.UndoLastStartupToggleAsync()
-							}
-						}
-						if uikit.RenderPillButton(c, p, "st-refresh", uikit.IconRefresh, i18n.T("t_sysops_start_btn_refresh"), st.StartupLoading) {
-							m.RefreshStartupItemsAsync(true)
-						}
-					})
-				})
-
-				ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-					filters := []struct{ id, label string }{
-						{"all", i18n.Tf("t_sysops_start_filter_all", i18n.Args{"count": len(st.StartupItems)})},
-						{"user", i18n.Tf("t_sysops_start_filter_user", i18n.Args{"count": userCnt})},
-						{"machine", i18n.Tf("t_sysops_start_filter_machine", i18n.Args{"count": machineCnt})},
+	ui.ScrollView().Key("wt-scroll-startup").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Column().Selectable().Style(s.Gap(10), s.Padding(0, 2, 16, 0)).Children(func() {
+			ui.DynamicOn(func() wtStartupKey {
+				m.startupRev.Track()
+				uikit.TrackQuery()
+				return wtStartupKey{
+					rev:         m.startupRev.Peek(),
+					query:       m.currentWinTweakQuery(),
+					loading:     st.StartupLoading,
+					busyID:      st.StartupBusyID,
+					batchBusy:   st.StartupBatchBusy,
+					scopeFilter: st.StartupScopeFilter,
+					itemCount:   len(st.StartupItems),
+					selSig:      wtSelectionSig(&st.SelectedStartups),
+					errMsg:      st.StartupErr,
+					snapPath:    st.StartupLastSnapPath,
+					locale:      i18n.Active(),
+				}
+			}, func(k wtStartupKey) {
+				lq := strings.ToLower(k.query)
+				userCnt, machineCnt := 0, 0
+				for _, it := range st.StartupItems {
+					if it.Scope == wintweak.StartupScopeMachine {
+						machineCnt++
+					} else {
+						userCnt++
 					}
-					for _, flt := range filters {
-						if uikit.RenderToggleChip(c, p, "stf-"+flt.id, flt.label, st.StartupScopeFilter == flt.id) {
-							st.StartupScopeFilter = flt.id
+				}
+
+				var filtered []wintweak.StartupItem
+				var visibleIDs []string
+				for _, it := range st.StartupItems {
+					if st.StartupScopeFilter == "user" && it.Scope != wintweak.StartupScopeUser {
+						continue
+					}
+					if st.StartupScopeFilter == "machine" && it.Scope != wintweak.StartupScopeMachine {
+						continue
+					}
+					if lq != "" {
+						hay := strings.ToLower(it.Name + " " + it.Command + " " + it.Location)
+						if !strings.Contains(hay, lq) {
+							continue
 						}
 					}
-				})
-			})
-
-			if st.StartupErr != "" {
-				ui.Row(c).FillWidth().Padding(8, 12).Gap(8).Radius(8).
-					Background(p.WarningSoft).Border(1, p.Warning.Alpha(0.35)).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, uikit.IconAlert).Size(14, 14).TextColor(p.Warning).Shrink(0)
-					ui.Text(c, st.StartupErr).FontSize(p.FS(11.5)).TextColor(p.Warning).Grow(1)
-				})
-			}
-
-			if len(filtered) == 0 {
-				ui.Column(c).Center().Padding(32).Gap(6).Children(func() {
-					ui.Text(c, i18n.T("t_sysops_start_empty")).FontSize(p.FS(12.5)).TextColor(p.TextMuted)
-				})
-				return
-			}
-
-			for idx, it := range filtered {
-				item := it
-				rk := fmt.Sprintf("stitem-%d-%s", idx, item.ID)
-				busy := st.StartupBusyID == item.ID
-				scopeBg, scopeFg, scopeLbl := p.AccentSoft, p.Accent, i18n.T("t_sysops_start_scope_user")
-				if item.Scope == wintweak.StartupScopeMachine {
-					scopeBg, scopeFg, scopeLbl = p.WarningSoft, p.Warning, i18n.T("t_sysops_start_scope_machine")
-				}
-				srcLbl := i18n.T("t_sysops_start_src_reg")
-				if item.Source == wintweak.StartupSourceStartupFolder {
-					srcLbl = i18n.T("t_sysops_start_src_folder")
-				}
-				statusBg, statusFg, statusLbl := p.SuccessSoft, p.Success, i18n.T("t_sysops_start_status_enabled")
-				if !item.Enabled {
-					statusBg, statusFg, statusLbl = p.SurfaceSub, p.TextMuted, i18n.T("t_sysops_start_status_disabled")
+					filtered = append(filtered, it)
+					visibleIDs = append(visibleIDs, it.ID)
 				}
 
-				ui.Row(c.Key(rk)).FillWidth().Padding(9, 13).Gap(10).Radius(10).AlignItems(ui.Center).Wrap().
-					Background(p.Card).Border(1, p.Border).Children(func() {
-					ui.Column(c).Grow(1).MinWidth(240).Gap(3).Children(func() {
-						ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-							ui.Text(c, item.Name).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text)
-							uikit.RenderBadge(c, p, statusBg, statusFg, statusLbl)
-							uikit.RenderTinyTag(c, p, scopeBg, scopeFg, scopeLbl)
-							uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextSecondary, srcLbl)
+				// 头部控制条与作用域筛选
+				ui.Column().Style(s.Width(s.Fill), s.Padding(11, 15), s.Gap(8), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
+						ui.Icon(uikit.IconPlay).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Accent), s.NoShrink(true))
+						ui.Column().Style(s.Grow(1), s.MinWidth(200), s.Gap(2)).Children(func() {
+							ui.Text(i18n.T("t_sysops_start_title")).Style(s.FontSize(p.FS(13.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+							ui.Text(i18n.T("t_sysops_start_desc")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 						})
-						ui.Text(c, item.Command).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextSecondary).Direction(ui.LeftToRight).SingleLine()
-						ui.Text(c, item.Location).FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextMuted).Direction(ui.LeftToRight).SingleLine()
+						ui.Row().Style(s.Gap(6), s.NoShrink(true), s.Align(s.Center), s.Wrap(true)).Children(func() {
+							if st.StartupLastSnapPath != "" {
+								uikit.RenderPillButton(p, "st-undo", uikit.IconHistory, i18n.T("t_sysops_start_btn_undo"), st.StartupBusyID != "", func() {
+									m.UndoLastStartupToggleAsync()
+								})
+							}
+							uikit.RenderPillButton(p, "st-refresh", uikit.IconRefresh, i18n.T("t_sysops_start_btn_refresh"), st.StartupLoading, func() {
+								m.RefreshStartupItemsAsync(true)
+							})
+						})
 					})
 
-					ui.Row(c).Gap(6).Shrink(0).AlignItems(ui.Center).Children(func() {
-						if busy {
-							uikit.RenderBadge(c, p, p.WarningSoft, p.Warning, i18n.T("t_wintweak_ui_btn_applying"))
-						} else if item.Enabled {
-							if uikit.RenderDangerAction(c, p, rk+"-dis", uikit.IconStop, i18n.T("t_sysops_start_btn_disable")) {
-								m.RequestToggleStartupItem(item, false)
-							}
-						} else {
-							if uikit.RenderPrimaryAction(c, p, rk+"-en", uikit.IconPlay, i18n.T("t_sysops_start_btn_enable")) {
-								m.RequestToggleStartupItem(item, true)
-							}
+					ui.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+						filters := []struct{ id, label string }{
+							{"all", i18n.Tf("t_sysops_start_filter_all", i18n.Args{"count": len(st.StartupItems)})},
+							{"user", i18n.Tf("t_sysops_start_filter_user", i18n.Args{"count": userCnt})},
+							{"machine", i18n.Tf("t_sysops_start_filter_machine", i18n.Args{"count": machineCnt})},
 						}
+						for _, flt := range filters {
+							fid := flt.id
+							uikit.RenderToggleChip(p, "stf-"+fid, flt.label, st.StartupScopeFilter == fid, func() {
+								st.StartupScopeFilter = fid
+								m.startupRev.Bump()
+							})
+						}
+						ui.Spacer()
+						uikit.RenderSelectAllChip(p, "st-sel-all", &st.SelectedStartups, visibleIDs)
 					})
 				})
-			}
+
+				if st.SelectedStartups.Count() > 0 {
+					enCnt, disCnt := 0, 0
+					for _, it := range st.StartupItems {
+						if !st.SelectedStartups.Has(it.ID) {
+							continue
+						}
+						if it.Enabled {
+							enCnt++
+						} else {
+							disCnt++
+						}
+					}
+					uikit.RenderSelectionBar(p, "st-selbar", &st.SelectedStartups, visibleIDs, func() {
+						if enCnt > 0 {
+							uikit.RenderDangerAction(p, "st-batch-dis", uikit.IconStop, i18n.Tf("t_sysops_start_btn_batch_disable_n", i18n.Args{"count": enCnt}), func() {
+								if !st.StartupBatchBusy {
+									m.RequestToggleSelectedStartupItems(false)
+								}
+							})
+						}
+						if disCnt > 0 {
+							uikit.RenderPrimaryAction(p, "st-batch-en", uikit.IconPlay, i18n.Tf("t_sysops_start_btn_batch_enable_n", i18n.Args{"count": disCnt}), func() {
+								if !st.StartupBatchBusy {
+									m.RequestToggleSelectedStartupItems(true)
+								}
+							})
+						}
+					})
+				}
+
+				if st.StartupErr != "" {
+					ui.Row().Style(s.Width(s.Fill), s.Padding(8, 12), s.Gap(8), s.Radius(8), s.Background(p.WarningSoft), s.BorderWidth(1), s.BorderColor(p.Warning.Alpha(0.35)), s.Align(s.Center)).Children(func() {
+						ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(14, 14), s.TextColor(p.Warning), s.NoShrink(true))
+						ui.Text(st.StartupErr).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Warning), s.Grow(1))
+					})
+				}
+
+				if len(filtered) == 0 {
+					ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Padding(32), s.Gap(6)).Children(func() {
+						ui.Text(i18n.T("t_sysops_start_empty")).Style(s.FontSize(p.FS(12.5)), s.TextColor(p.TextMuted))
+					})
+					return
+				}
+
+				for idx, it := range filtered {
+					item := it
+					rk := fmt.Sprintf("stitem-%d-%s", idx, item.ID)
+					busy := st.StartupBusyID == item.ID
+					scopeBg, scopeFg, scopeLbl := p.AccentSoft, p.Accent, i18n.T("t_sysops_start_scope_user")
+					if item.Scope == wintweak.StartupScopeMachine {
+						scopeBg, scopeFg, scopeLbl = p.WarningSoft, p.Warning, i18n.T("t_sysops_start_scope_machine")
+					}
+					srcLbl := i18n.T("t_sysops_start_src_reg")
+					if item.Source == wintweak.StartupSourceStartupFolder {
+						srcLbl = i18n.T("t_sysops_start_src_folder")
+					}
+					statusBg, statusFg, statusLbl := p.SuccessSoft, p.Success, i18n.T("t_sysops_start_status_enabled")
+					if !item.Enabled {
+						statusBg, statusFg, statusLbl = p.SurfaceSub, p.TextMuted, i18n.T("t_sysops_start_status_disabled")
+					}
+
+					checked := st.SelectedStartups.Has(item.ID)
+					rowBorder := p.Border
+					if checked {
+						rowBorder = p.AccentBorder
+					}
+
+					ui.Row().Key(rk).Style(s.Width(s.Fill), s.Padding(9, 13), s.Gap(10), s.Radius(10), s.Align(s.Center), s.Wrap(true), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(rowBorder)).Children(func() {
+						uikit.RenderCheckbox(p, rk+"-chk", checked, st.StartupBatchBusy, item.Name, func() {
+							st.SelectedStartups.Toggle(item.ID)
+							m.startupRev.Bump()
+						})
+
+						ui.Column().Style(s.Grow(1), s.MinWidth(240), s.Gap(3)).Children(func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+								ui.Text(item.Name).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+								uikit.RenderBadge(p, statusBg, statusFg, statusLbl)
+								uikit.RenderTinyTag(p, scopeBg, scopeFg, scopeLbl)
+								uikit.RenderTinyTag(p, p.SurfaceSub, p.TextSecondary, srcLbl)
+							})
+							ui.Text(item.Command).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
+							ui.Text(item.Location).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+						})
+
+						ui.Row().Style(s.Gap(6), s.NoShrink(true), s.Align(s.Center)).Children(func() {
+							if busy {
+								uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_wintweak_ui_btn_applying"))
+							} else if item.Enabled {
+								uikit.RenderDangerAction(p, rk+"-dis", uikit.IconStop, i18n.T("t_sysops_start_btn_disable"), func() {
+									m.RequestToggleStartupItem(item, false)
+								})
+							} else {
+								uikit.RenderPrimaryAction(p, rk+"-en", uikit.IconPlay, i18n.T("t_sysops_start_btn_enable"), func() {
+									m.RequestToggleStartupItem(item, true)
+								})
+							}
+						})
+					})
+				}
+			})
 		})
 	})
 }

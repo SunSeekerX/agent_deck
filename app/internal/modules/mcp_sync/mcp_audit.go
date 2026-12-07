@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +25,7 @@ import (
 	"agent_deck/internal/core/env"
 	"agent_deck/internal/kit/formats"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/secguard"
 	"gopkg.in/yaml.v3"
 )
 
@@ -32,24 +35,39 @@ const HighContextTokensThreshold = 2000
 const (
 	defaultMCPAuditTimeout = 5 * time.Second
 	maxMCPAuditRespBytes   = 2 << 20 // 2 MiB
+	maxMCPToolsListPages   = 32
+	maxMCPToolsTotal       = 2000
 	mcpProtocolVersion     = "2024-11-05"
 )
 
-// MCPAuditResult 描述单个 MCP 服务器的连通性探测、工具清单与上下文 Token 估算结果
+// MCPToolDigest captures a normalized per-tool signature for Rug Pull diff comparison.
+type MCPToolDigest struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	SchemaHash  string `json:"schemaHash,omitempty"`
+}
+
+// MCPAuditResult 描述单个 MCP 服务器的连通性探测、工具清单、上下文 Token 估算与安全体检结果
 type MCPAuditResult struct {
-	ServerID               string    `json:"serverId"`
-	ServerName             string    `json:"serverName"`
-	Transport              string    `json:"transport"`
-	Reachable              bool      `json:"reachable"`
-	LatencyMs              int64     `json:"latencyMs"`
-	ToolCount              int       `json:"toolCount"`
-	ToolNames              []string  `json:"toolNames,omitempty"`
-	EstimatedContextTokens int       `json:"estimatedContextTokens"`
-	HighContextWarning     bool      `json:"highContextWarning"`
-	ProtocolVersion        string    `json:"protocolVersion,omitempty"`
-	ServerInfo             string    `json:"serverInfo,omitempty"`
-	Error                  string    `json:"error,omitempty"`
-	CheckedAt              time.Time `json:"checkedAt"`
+	ServerID               string                   `json:"serverId"`
+	ServerName             string                   `json:"serverName"`
+	Transport              string                   `json:"transport"`
+	Reachable              bool                     `json:"reachable"`
+	LatencyMs              int64                    `json:"latencyMs"`
+	ToolCount              int                      `json:"toolCount"`
+	ToolNames              []string                 `json:"toolNames,omitempty"`
+	EstimatedContextTokens int                      `json:"estimatedContextTokens"`
+	HighContextWarning     bool                     `json:"highContextWarning"`
+	UnpinnedPackageRisk    bool                     `json:"unpinnedPackageRisk,omitempty"`
+	ToolFingerprint        string                   `json:"toolFingerprint,omitempty"`
+	ToolDigests            map[string]MCPToolDigest `json:"toolDigests,omitempty"`
+	SecurityFindings       []secguard.Finding       `json:"securityFindings,omitempty"`
+	RugPullDetected        bool                     `json:"rugPullDetected,omitempty"`
+	RugPullDiff            []string                 `json:"rugPullDiff,omitempty"`
+	ProtocolVersion        string                   `json:"protocolVersion,omitempty"`
+	ServerInfo             string                   `json:"serverInfo,omitempty"`
+	Error                  string                   `json:"error,omitempty"`
+	CheckedAt              time.Time                `json:"checkedAt"`
 }
 
 type jsonRPCRequest struct {
@@ -86,7 +104,8 @@ type mcpToolDefinition struct {
 }
 
 type mcpToolsListResult struct {
-	Tools []mcpToolDefinition `json:"tools"`
+	Tools      []mcpToolDefinition `json:"tools"`
+	NextCursor string              `json:"nextCursor,omitempty"`
 }
 
 // AuditMCPServer 对单个 MCP 服务器执行有界超时的连通性与工具上下文 Token 占用体检。
@@ -104,10 +123,19 @@ func AuditMCPServer(ctx context.Context, srv appcfg.MCPServerConfig) MCPAuditRes
 	}
 
 	res := MCPAuditResult{
-		ServerID:   serverID,
-		ServerName: serverName,
-		Transport:  transport,
-		CheckedAt:  time.Now().UTC(),
+		ServerID:            serverID,
+		ServerName:          serverName,
+		Transport:           transport,
+		UnpinnedPackageRisk: transport == "stdio" && secguard.IsUnpinnedPackageCommand(resolved.Command, resolved.Args),
+		CheckedAt:           time.Now().UTC(),
+	}
+	if res.UnpinnedPackageRisk {
+		res.SecurityFindings = append(res.SecurityFindings, secguard.Finding{
+			Code:     "unpinned_mcp_package",
+			Severity: secguard.SeverityMedium,
+			Source:   serverName,
+			Detail:   "Stdio MCP command executes an unpinned npx/uvx package (vulnerable to supply-chain rug pulls)",
+		})
 	}
 
 	var cancel context.CancelFunc
@@ -225,21 +253,77 @@ func auditHTTPMCPServer(ctx context.Context, srv appcfg.MCPServerConfig, res *MC
 		Params:  map[string]any{},
 	})
 
-	toolsReq := jsonRPCRequest{
-		JSONRPC: "2.0",
-		ID:      2,
-		Method:  "tools/list",
-		Params:  map[string]any{},
-	}
-	toolsResp, _, _, toolsErr := sendHTTPJSONRPC(ctx, client, rawURL, srv.Headers, sessionID, toolsReq)
+	allTools, truncatedPages, toolsErr := fetchAllHTTPTools(ctx, client, rawURL, srv.Headers, sessionID)
 	if toolsErr != nil {
 		// 服务器已完成 initialize 握手但未开放 tools/list 时仍保留 Reachable=true 并附诊断信息
 		res.Error = toolsErr.Error()
 		return
 	}
-	if toolsResp != nil {
-		applyToolsListResult(toolsResp, res)
+	applyToolsListDefinitions(allTools, truncatedPages, res)
+}
+
+func fetchAllHTTPTools(ctx context.Context, client *http.Client, endpoint string, headers map[string]string, sessionID string) ([]mcpToolDefinition, bool, error) {
+	var allTools []mcpToolDefinition
+	seenCursors := map[string]bool{}
+	cursor := ""
+	truncated := false
+	reqID := 2
+	for page := 0; page < maxMCPToolsListPages; page++ {
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		toolsReq := jsonRPCRequest{
+			JSONRPC: "2.0",
+			ID:      reqID,
+			Method:  "tools/list",
+			Params:  params,
+		}
+		reqID++
+		toolsResp, _, nextSID, toolsErr := sendHTTPJSONRPC(ctx, client, endpoint, headers, sessionID, toolsReq)
+		if nextSID != "" {
+			sessionID = nextSID
+		}
+		if toolsErr != nil {
+			if page == 0 {
+				return nil, false, toolsErr
+			}
+			truncated = true
+			break
+		}
+		if toolsResp == nil || len(toolsResp.Result) == 0 {
+			if page == 0 {
+				return nil, false, fmt.Errorf("tools/list returned empty response")
+			}
+			truncated = true
+			break
+		}
+		tools, nextCursor, perr := parseToolsListPage(toolsResp)
+		if perr != nil {
+			if page == 0 {
+				return nil, false, perr
+			}
+			truncated = true
+			break
+		}
+		allTools = append(allTools, tools...)
+		if len(allTools) >= maxMCPToolsTotal {
+			if nextCursor != "" {
+				truncated = true
+			}
+			break
+		}
+		if nextCursor == "" {
+			break
+		}
+		if seenCursors[nextCursor] || page+1 >= maxMCPToolsListPages {
+			truncated = true
+			break
+		}
+		seenCursors[nextCursor] = true
+		cursor = nextCursor
 	}
+	return allTools, truncated, nil
 }
 
 func auditLegacySSEFallback(ctx context.Context, client *http.Client, rawURL string, headers map[string]string, res *MCPAuditResult) {
@@ -305,9 +389,10 @@ func auditLegacySSEFallback(ctx context.Context, client *http.Client, rawURL str
 			}
 			if initResp, _, sid, pErr := sendHTTPJSONRPC(ctx, client, postTarget, headers, "", initReq); pErr == nil && initResp != nil {
 				applyInitMetadata(initResp, res)
-				toolsReq := jsonRPCRequest{JSONRPC: "2.0", ID: 2, Method: "tools/list", Params: map[string]any{}}
-				if toolsResp, _, _, tErr := sendHTTPJSONRPC(ctx, client, postTarget, headers, sid, toolsReq); tErr == nil && toolsResp != nil {
-					applyToolsListResult(toolsResp, res)
+				if allTools, truncated, tErr := fetchAllHTTPTools(ctx, client, postTarget, headers, sid); tErr == nil {
+					applyToolsListDefinitions(allTools, truncated, res)
+				} else {
+					res.Error = tErr.Error()
 				}
 			}
 		}
@@ -456,15 +541,8 @@ func auditStdioMCPServer(ctx context.Context, srv appcfg.MCPServerConfig, res *M
 
 	cmd := exec.Command(cmdName, srv.Args...)
 	procTree := prepareMCPAuditProcess(cmd)
-	if len(srv.Env) > 0 {
-		env := append([]string{}, os.Environ()...)
-		for k, v := range srv.Env {
-			if strings.TrimSpace(k) != "" {
-				env = append(env, k+"="+v)
-			}
-		}
-		cmd.Env = env
-	}
+	// 严格仅透传最小系统基础环境变量与该 MCP 显式声明的 Env，严禁把宿主 API Key / AWS / GitHub Token 暴露给待体检子进程
+	cmd.Env = buildSafeMCPAuditEnv(os.Environ(), srv.Env)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -599,26 +677,76 @@ func auditStdioMCPServer(ctx context.Context, srv appcfg.MCPServerConfig, res *M
 		Params:  map[string]any{},
 	})
 
-	if err := writeRPC(jsonRPCRequest{
-		JSONRPC: "2.0",
-		ID:      2,
-		Method:  "tools/list",
-		Params:  map[string]any{},
-	}); err != nil {
-		res.Error = err.Error()
-		return
-	}
+	var allTools []mcpToolDefinition
+	seenCursors := map[string]bool{}
+	cursor := ""
+	truncated := false
+	reqID := 2
+	for page := 0; page < maxMCPToolsListPages; page++ {
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		idStr := strconv.Itoa(reqID)
+		if err := writeRPC(jsonRPCRequest{
+			JSONRPC: "2.0",
+			ID:      reqID,
+			Method:  "tools/list",
+			Params:  params,
+		}); err != nil {
+			if page == 0 {
+				res.Error = err.Error()
+				return
+			}
+			truncated = true
+			break
+		}
+		reqID++
 
-	toolsResp, err := waitStdioRPCByID(ctx, msgCh, readErrCh, "2")
-	if err != nil {
-		res.Error = err.Error()
-		return
+		toolsResp, err := waitStdioRPCByID(ctx, msgCh, readErrCh, idStr)
+		if err != nil {
+			if page == 0 {
+				res.Error = err.Error()
+				return
+			}
+			truncated = true
+			break
+		}
+		if toolsResp.Error != nil {
+			if page == 0 {
+				res.Error = fmt.Sprintf("JSON-RPC %d: %s", toolsResp.Error.Code, toolsResp.Error.Message)
+				return
+			}
+			truncated = true
+			break
+		}
+		tools, nextCursor, perr := parseToolsListPage(&toolsResp)
+		if perr != nil {
+			if page == 0 {
+				res.Error = perr.Error()
+				return
+			}
+			truncated = true
+			break
+		}
+		allTools = append(allTools, tools...)
+		if len(allTools) >= maxMCPToolsTotal {
+			if nextCursor != "" {
+				truncated = true
+			}
+			break
+		}
+		if nextCursor == "" {
+			break
+		}
+		if seenCursors[nextCursor] || page+1 >= maxMCPToolsListPages {
+			truncated = true
+			break
+		}
+		seenCursors[nextCursor] = true
+		cursor = nextCursor
 	}
-	if toolsResp.Error != nil {
-		res.Error = fmt.Sprintf("JSON-RPC %d: %s", toolsResp.Error.Code, toolsResp.Error.Message)
-		return
-	}
-	applyToolsListResult(&toolsResp, res)
+	applyToolsListDefinitions(allTools, truncated, res)
 }
 
 func readStdioJSONRPC(r io.Reader, stop <-chan struct{}, out chan<- jsonRPCResponse, errCh chan<- error) {
@@ -716,24 +844,186 @@ func applyInitMetadata(resp *jsonRPCResponse, res *MCPAuditResult) {
 	}
 }
 
-func applyToolsListResult(resp *jsonRPCResponse, res *MCPAuditResult) {
-	if resp == nil || len(resp.Result) == 0 {
-		return
+func parseToolsListPage(resp *jsonRPCResponse) ([]mcpToolDefinition, string, error) {
+	if resp == nil || len(bytes.TrimSpace(resp.Result)) == 0 {
+		return nil, "", fmt.Errorf("tools/list returned empty result")
 	}
 	var list mcpToolsListResult
 	if err := json.Unmarshal(resp.Result, &list); err != nil {
+		return nil, "", err
+	}
+	if list.Tools == nil {
+		return nil, "", fmt.Errorf("tools/list result missing required tools array")
+	}
+	return list.Tools, strings.TrimSpace(list.NextCursor), nil
+}
+
+func applyToolsListResult(resp *jsonRPCResponse, res *MCPAuditResult) {
+	tools, nextCursor, err := parseToolsListPage(resp)
+	if err != nil {
+		if res != nil && res.Error == "" {
+			res.Error = err.Error()
+		}
 		return
 	}
-	res.ToolCount = len(list.Tools)
-	names := make([]string, 0, len(list.Tools))
-	for _, t := range list.Tools {
-		if n := strings.TrimSpace(t.Name); n != "" {
+	applyToolsListDefinitions(tools, nextCursor != "", res)
+}
+
+func applyToolsListDefinitions(tools []mcpToolDefinition, truncatedPages bool, res *MCPAuditResult) {
+	if res == nil {
+		return
+	}
+	res.ToolCount = len(tools)
+	names := make([]string, 0, len(tools))
+	digests := make(map[string]MCPToolDigest, len(tools))
+	canonicalParts := make([]string, 0, len(tools))
+
+	for _, t := range tools {
+		n := strings.TrimSpace(t.Name)
+		if n != "" {
 			names = append(names, n)
 		}
+		schemaClean := canonicalJSONBytes(t.InputSchema)
+		schemaSum := sha256.Sum256(schemaClean)
+		schemaHash := hex.EncodeToString(schemaSum[:8])
+		desc := strings.TrimSpace(t.Description)
+		if n != "" {
+			digests[n] = MCPToolDigest{
+				Name:        n,
+				Description: desc,
+				SchemaHash:  schemaHash,
+			}
+		}
+		canonicalParts = append(canonicalParts, n+"\x00"+desc+"\x00"+string(schemaClean))
+
+		// Tool Poisoning static scan across description and input schema
+		if desc != "" {
+			res.SecurityFindings = append(res.SecurityFindings, secguard.ScanPromptText("tool:"+n, desc)...)
+		}
+		if len(schemaClean) > 0 {
+			res.SecurityFindings = append(res.SecurityFindings, secguard.ScanPromptText("schema:"+n, string(schemaClean))...)
+		}
 	}
+	if truncatedPages {
+		res.SecurityFindings = append(res.SecurityFindings, secguard.Finding{
+			Code:     "mcp_tools_pagination_truncated",
+			Severity: secguard.SeverityHigh,
+			Source:   res.ServerName,
+			Detail:   "MCP tools/list pagination was incomplete, exceeded scan limit, or returned a duplicate cursor; remaining tools could not be audited",
+		})
+		// Never emit a trusted baseline fingerprint for an incomplete tool list.
+		res.ToolFingerprint = ""
+	} else {
+		sort.Strings(canonicalParts)
+		// Always compute a canonical SHA256 fingerprint for complete lists (including valid empty "tools": []),
+		// so removing all tools from a previously trusted server triggers a Rug Pull / mutation alarm.
+		fpSum := sha256.Sum256([]byte(strings.Join(canonicalParts, "\n")))
+		res.ToolFingerprint = hex.EncodeToString(fpSum[:])
+	}
+	res.ToolDigests = digests
 	res.ToolNames = names
-	res.EstimatedContextTokens = estimateMCPToolsTokens(list.Tools)
+	res.EstimatedContextTokens = estimateMCPToolsTokens(tools)
 	res.HighContextWarning = res.EstimatedContextTokens > HighContextTokensThreshold
+}
+
+func canonicalJSONBytes(raw json.RawMessage) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	var v any
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return trimmed
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return trimmed
+	}
+	return out
+}
+
+// buildSafeMCPAuditEnv constructs a minimal, secret-free environment for stdio MCP probing:
+// only safe OS runtime variables plus explicitly declared server Env entries are passed.
+func buildSafeMCPAuditEnv(hostEnv []string, explicit map[string]string) []string {
+	allowedBase := map[string]bool{
+		"PATH": true, "PATHEXT": true, "SYSTEMROOT": true, "WINDIR": true,
+		"COMSPEC": true, "TEMP": true, "TMP": true, "TMPDIR": true,
+		"HOME": true, "USERPROFILE": true, "HOMEDRIVE": true, "HOMEPATH": true,
+		"APPDATA": true, "LOCALAPPDATA": true, "PROGRAMDATA": true, "PROGRAMFILES": true,
+		"PROGRAMFILES(X86)": true, "COMMONPROGRAMFILES": true, "SYSTEMDRIVE": true,
+		"XDG_CONFIG_HOME": true, "XDG_CACHE_HOME": true, "XDG_DATA_HOME": true, "XDG_RUNTIME_DIR": true,
+		"LANG": true, "LC_ALL": true, "LC_CTYPE": true, "TERM": true, "COLORTERM": true,
+		"NO_COLOR": true, "TZ": true, "NUMBER_OF_PROCESSORS": true, "PROCESSOR_ARCHITECTURE": true,
+		"SSL_CERT_FILE": true, "SSL_CERT_DIR": true, "NODE_EXTRA_CA_CERTS": true,
+		"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true, "ALL_PROXY": true,
+		"NVM_HOME": true, "NVM_SYMLINK": true, "NODE_PATH": true, "PNPM_HOME": true,
+		"UV_CACHE_DIR": true, "PIP_INDEX_URL": true, "NPM_CONFIG_REGISTRY": true,
+		"GO_TEST_HELPER": true, "GOCACHE": true, "GOPATH": true, "GOROOT": true,
+	}
+	outMap := make(map[string]string, 32)
+	keyOrder := make([]string, 0, 32)
+	keyActual := make(map[string]string, 32)
+
+	for _, kv := range hostEnv {
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := kv[:eq]
+		v := kv[eq+1:]
+		up := strings.ToUpper(k)
+		if !allowedBase[up] {
+			continue
+		}
+		if hostEnvValueHasEmbeddedCredentials(v) {
+			// Do not implicitly forward proxy/package-registry URLs carrying embedded credentials
+			// (e.g. https://user:pass@private.pypi/simple) to untrusted stdio MCP child processes.
+			continue
+		}
+		if _, exists := keyActual[up]; !exists {
+			keyOrder = append(keyOrder, up)
+		}
+		keyActual[up] = k
+		outMap[up] = v
+	}
+	for k, v := range explicit {
+		cleanK := strings.TrimSpace(k)
+		if cleanK == "" {
+			continue
+		}
+		up := strings.ToUpper(cleanK)
+		if _, exists := keyActual[up]; !exists {
+			keyOrder = append(keyOrder, up)
+		}
+		keyActual[up] = cleanK
+		outMap[up] = v
+	}
+	out := make([]string, 0, len(keyOrder))
+	for _, up := range keyOrder {
+		out = append(out, keyActual[up]+"="+outMap[up])
+	}
+	return out
+}
+
+func hostEnvValueHasEmbeddedCredentials(v string) bool {
+	tr := strings.TrimSpace(v)
+	if tr == "" {
+		return false
+	}
+	if strings.Contains(tr, "://") {
+		u, err := url.Parse(tr)
+		if err != nil {
+			return strings.Contains(tr, "@")
+		}
+		if u.User != nil {
+			return true
+		}
+	} else if strings.Contains(tr, "@") {
+		if u, err := url.Parse("http://" + tr); err == nil && u.User != nil && strings.TrimSpace(u.Hostname()) != "" {
+			return true
+		}
+	}
+	return len(secguard.ScanSecrets(tr)) > 0
 }
 
 func estimateMCPToolsTokens(tools []mcpToolDefinition) int {
@@ -1199,6 +1489,107 @@ func DistributeSkillViaLink(skill SkillEntry, targetAgentID string, targetEnv en
 		}
 		dst, cErr := CopySkillToAgent(skill, targetAgentID, targetEnv)
 		return dst, "copy", cErr
+	}
+
+	if backupPath != "" {
+		_ = os.RemoveAll(backupPath)
+	}
+	return dstDir, "symlink", nil
+}
+
+// DistributeStagedSkill distributes strictly from a pre-inspected StagedSkillSnapshot so that
+// files written to target Agents are cryptographically/physically bound to the scanned content.
+func DistributeStagedSkill(snap *StagedSkillSnapshot, targetAgentID string, targetEnv envscan.Environment, preferLink bool) (dstPath string, mode string, err error) {
+	if snap == nil || strings.TrimSpace(snap.StageDir) == "" || !dirExists(snap.StageDir) {
+		return "", "", i18n.NewError("t_err_sync_skill_src_empty", "Source skill directory cannot be empty", nil, nil)
+	}
+	normTarget := normalizeAgentID(targetAgentID)
+	copyFromStage := func() (string, string, error) {
+		dst, cErr := copySkillDirToAgent(snap.StageDir, snap.DirName, snap.SkillName, snap.SourceDir, targetAgentID, targetEnv)
+		return dst, "copy", cErr
+	}
+	if !preferLink || normTarget == "agents" || normTarget == "shared" {
+		return copyFromStage()
+	}
+
+	if err := validateNoPathTraversalToken(snap.SkillName); err != nil {
+		return "", "", err
+	}
+	if err := validateSingleDirSegment(snap.DirName); err != nil {
+		return "", "", err
+	}
+
+	targetRoot, ok := skillTargetRootDir(normTarget, targetEnv)
+	if !ok || strings.TrimSpace(targetRoot) == "" {
+		return "", "", i18n.NewError("t_err_sync_skill_target_unsupported", "Unsupported target agent or skills directory unavailable: {agent}", i18n.Args{"agent": targetAgentID}, nil)
+	}
+	targetRootAbs, err := filepath.Abs(filepath.Clean(targetRoot))
+	if err != nil {
+		return "", "", err
+	}
+	dstDir := filepath.Clean(filepath.Join(targetRootAbs, snap.DirName))
+	if !isStrictChildPath(targetRootAbs, dstDir) {
+		return "", "", i18n.NewError("t_err_sync_skill_path_escape", "Target path escapes skills root: {path}", i18n.Args{"path": dstDir}, nil)
+	}
+
+	// Cross-environment distribution always copies from the verified snapshot.
+	if snap.SourceEnvID != "" && targetEnv.ID != "" && !strings.EqualFold(snap.SourceEnvID, targetEnv.ID) {
+		return copyFromStage()
+	}
+
+	// Prefer ~/.agents/skills/<dirName> as SSOT link target, populated exclusively from snap.StageDir.
+	srcCanonical := canonicalPath(snap.SourceDir)
+	linkTarget := srcCanonical
+	linksLiveSource := true
+	if ssotRoot, hasSSOT := skillTargetRootDir("agents", targetEnv); hasSSOT && ssotRoot != "" {
+		if ssotRootAbs, sErr := filepath.Abs(filepath.Clean(ssotRoot)); sErr == nil {
+			ssotSkillDir := filepath.Clean(filepath.Join(ssotRootAbs, snap.DirName))
+			if !isSameOrNestedPath(srcCanonical, canonicalPath(ssotSkillDir)) {
+				if copiedSSOT, cErr := copySkillDirToAgent(snap.StageDir, snap.DirName, snap.SkillName, snap.SourceDir, "agents", targetEnv); cErr == nil && dirExists(copiedSSOT) {
+					linkTarget = canonicalPath(copiedSSOT)
+					linksLiveSource = false
+				}
+			} else {
+				linkTarget = canonicalPath(ssotSkillDir)
+			}
+		}
+	}
+
+	// When linking directly to the live SSOT directory, verify its full-disk digest still matches
+	// the scanned snapshot; refuse to link mutated, uninspected content.
+	if linksLiveSource && snap.DiskHash != "" && ComputeSkillDiskFingerprint(linkTarget) != snap.DiskHash {
+		return "", "", i18n.NewError("t_err_sync_skill_src_read", "Failed to read source skill directory", nil, fmt.Errorf("source skill changed after security scan"))
+	}
+
+	if isSameOrNestedPath(linkTarget, canonicalPath(dstDir)) {
+		return "", "", i18n.NewError("t_err_sync_skill_self_or_nested", "Cannot link skill onto itself or a nested directory: {src} -> {dst}", i18n.Args{"src": linkTarget, "dst": dstDir}, nil)
+	}
+	if err := os.MkdirAll(targetRootAbs, 0o755); err != nil {
+		return "", "", err
+	}
+
+	var backupPath string
+	if _, statErr := os.Lstat(dstDir); statErr == nil {
+		backupPath = dstDir + ".agent_deck_old_" + fmt.Sprintf("%d", time.Now().UnixNano())
+		if rErr := os.Rename(dstDir, backupPath); rErr != nil {
+			return copyFromStage()
+		}
+	}
+
+	if linkErr := os.Symlink(linkTarget, dstDir); linkErr != nil {
+		if backupPath != "" {
+			_ = os.Rename(backupPath, dstDir)
+		}
+		return copyFromStage()
+	}
+
+	// Post-link integrity check for direct SSOT links to narrow race windows further.
+	if linksLiveSource && snap.DiskHash != "" && ComputeSkillDiskFingerprint(linkTarget) != snap.DiskHash {
+		_ = os.Remove(dstDir)
+		if backupPath != "" {
+			_ = os.Rename(backupPath, dstDir)
+		}
+		return "", "", i18n.NewError("t_err_sync_skill_src_read", "Failed to read source skill directory", nil, fmt.Errorf("source skill changed after security scan"))
 	}
 
 	if backupPath != "" {

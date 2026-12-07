@@ -21,6 +21,7 @@ import (
 )
 
 func TestVaultAndStoreEncryptionNoPlaintext(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "ssh_vault_test.db")
 	store, err := OpenStore(dbPath)
 	if err != nil {
@@ -90,6 +91,7 @@ func TestVaultAndStoreEncryptionNoPlaintext(t *testing.T) {
 }
 
 func TestFolderCycleDetectionAndCRUD(t *testing.T) {
+	t.Parallel()
 	store, err := OpenStore(":memory:")
 	if err != nil {
 		t.Fatalf("OpenStore memory failed: %v", err)
@@ -116,6 +118,7 @@ func TestFolderCycleDetectionAndCRUD(t *testing.T) {
 }
 
 func TestImportOpenSSHAndMobaXterm(t *testing.T) {
+	t.Parallel()
 	store, err := OpenStore(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -301,6 +304,7 @@ func handleTestSSHConn(raw net.Conn, cfg *ssh.ServerConfig) {
 }
 
 func TestPoolMultiplexingTOFUAndTunnels(t *testing.T) {
+	t.Parallel()
 	store, err := OpenStore(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -571,6 +575,7 @@ func TestConnectionProbeStagesAndKnownHostReset(t *testing.T) {
 }
 
 func TestHostProfileAdvancedFieldsPersistenceAndMigration(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "ssh_adv_migrate.db")
 	// 模拟老版本 ssh_hosts 表（不含 connect_timeout_sec/term_type/forward_agent/env_vars 列）
 	legacyDB, err := sql.Open("turso", dbPath)
@@ -647,6 +652,7 @@ func TestHostProfileAdvancedFieldsPersistenceAndMigration(t *testing.T) {
 }
 
 func TestMonitorZeroSleepDeltaAndGPUParsing(t *testing.T) {
+	t.Parallel()
 	t0 := time.Now().Add(-2 * time.Second)
 	t1 := t0.Add(2 * time.Second)
 
@@ -713,6 +719,7 @@ func TestMonitorZeroSleepDeltaAndGPUParsing(t *testing.T) {
 }
 
 func TestKeyVaultGenerateImportEncryptionAndHostRoundTrip(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "ssh_pro_vault.db")
 	store, err := OpenStore(dbPath)
 	if err != nil {
@@ -821,6 +828,7 @@ func TestKeyVaultGenerateImportEncryptionAndHostRoundTrip(t *testing.T) {
 }
 
 func TestTOTPAndPool2FAAndUnknownHostKeyConfirm(t *testing.T) {
+	t.Parallel()
 	// 1. 验证 RFC 6238 官方测试向量（Secret="12345678901234567890" -> Base32 "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"）
 	uri := "otpauth://totp/AgentDeck:prod?secret=gezd-gnbv-gy3t-qojq-gezd-gnbv-gy3t-qojq&issuer=AgentDeck"
 	norm := NormalizeTOTPSecret(uri)
@@ -964,6 +972,7 @@ func TestTOTPAndPool2FAAndUnknownHostKeyConfirm(t *testing.T) {
 }
 
 func TestDangerCommandDetectionAndParameterizedSnippets(t *testing.T) {
+	t.Parallel()
 	dangerous := []string{
 		"rm -rf /",
 		"sudo rm -rf /*",
@@ -1011,6 +1020,7 @@ func TestDangerCommandDetectionAndParameterizedSnippets(t *testing.T) {
 }
 
 func TestRemoteInspectOutputParsing(t *testing.T) {
+	t.Parallel()
 	raw := strings.Join([]string{
 		"---PROCS---",
 		"1420 deploy 92.4 18.2 12582912 python3 -m vllm.entrypoints.openai.api_server --port 8000",
@@ -1052,6 +1062,7 @@ func TestRemoteInspectOutputParsing(t *testing.T) {
 }
 
 func TestDangerCommandMultilineAndCommentBypass(t *testing.T) {
+	t.Parallel()
 	cases := []string{
 		"echo ready\nreboot",
 		"# maintenance\nrm -rf /",
@@ -1067,6 +1078,7 @@ func TestDangerCommandMultilineAndCommentBypass(t *testing.T) {
 }
 
 func TestProbeHonorsUnknownHostKeyConfirmAndFailsClosedOnDBError(t *testing.T) {
+	t.Parallel()
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -1169,6 +1181,7 @@ func TestProbeHonorsUnknownHostKeyConfirmAndFailsClosedOnDBError(t *testing.T) {
 }
 
 func TestEncryptedBackupAndOverwritePreserveKeysAndProFields(t *testing.T) {
+	t.Parallel()
 	storeA, err := OpenStore(filepath.Join(t.TempDir(), "vault_a.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -1265,6 +1278,7 @@ func TestEncryptedBackupAndOverwritePreserveKeysAndProFields(t *testing.T) {
 }
 
 func TestKeepaliveBlackholeTimeoutAndContextCancelAndManagedKeyPassphrase(t *testing.T) {
+	t.Parallel()
 	// 1. 构造支持托管公钥认证、黑洞心跳（丢弃 keepalive 不回包）及卡住 exec 的本地 SSH 服务器
 	genKey, err := GenerateSSHKeyPair("unencrypted-vault-key", "ed25519", "")
 	if err != nil {

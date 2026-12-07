@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -83,7 +84,12 @@ func scanCodexCached(env envscan.Environment, cache *scanCache) []SessionMeta {
 	// 仅存在未命中缓存的会话文件时才惰性读取 session_index.jsonl，全部命中缓存时零额外读盘
 	titles := loadCodexSessionIndexTitles(filepath.Join(codexDir, "session_index.jsonl"))
 
-	workers := 8
+	workers := runtime.NumCPU() / 2
+	if workers < 2 {
+		workers = 2
+	} else if workers > 4 {
+		workers = 4
+	}
 	if len(misses) < workers {
 		workers = len(misses)
 	}

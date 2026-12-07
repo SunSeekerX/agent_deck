@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -20,7 +22,22 @@ import (
 	"agent_deck/internal/kit/i18n"
 )
 
-const versionCacheTTL = 15 * time.Minute
+const (
+	versionCacheTTL             = 15 * time.Minute
+	localCLIVersionCacheMaxSize = 256
+)
+
+type localCLIVersionCacheKey struct {
+	path        string
+	modTimeNano int64
+	size        int64
+}
+
+type localCLIVersionCacheEntry struct {
+	key        localCLIVersionCacheKey
+	version    string
+	rawVersion string
+}
 
 type latestReleaseRecord struct {
 	Version    string
@@ -30,16 +47,20 @@ type latestReleaseRecord struct {
 }
 
 var (
-	latestVersionCacheMu sync.RWMutex
-	latestVersionCache   = map[string]latestReleaseRecord{}
-	agentSemverRe        = regexp.MustCompile(`(?i)(?:^|[^0-9.])v?(\d+)\.(\d+)(?:\.(\d+))?`)
+	latestVersionCacheMu   sync.RWMutex
+	latestVersionCache     = map[string]latestReleaseRecord{}
+	localCLIVersionCacheMu sync.RWMutex
+	localCLIVersionCache   = map[string]localCLIVersionCacheEntry{}
+	agentSemverRe          = regexp.MustCompile(`(?i)(?:^|[^0-9.])v?(\d+)\.(\d+)(?:\.(\d+))?`)
 )
 
 // VersionCheckOptions 控制本地版本探测与官方最新版本联网查询行为
 type VersionCheckOptions struct {
-	ForceRemote bool
-	LocalOnly   bool
-	HTTPClient  *http.Client
+	ForceRemote           bool
+	LocalOnly             bool
+	HTTPClient            *http.Client
+	SecurityAdvisoriesURL string
+	SecurityCachePath     string
 	// TestEndpoints 允许单元测试重定向各官方源地址到 httptest 服务
 	TestEndpoints map[string]string
 }
@@ -131,7 +152,8 @@ func DetectInstallChannel(ag DiscoveredAgent) string {
 			}
 		case strings.Contains(p, "/pipx/"):
 			return "pipx"
-		case strings.Contains(p, "/.local/bin/") || strings.Contains(p, "/.local/share/claude/") || strings.Contains(p, "/.grok/"):
+		case strings.Contains(p, "/.local/bin/") || strings.Contains(p, "/.local/share/claude/") || strings.Contains(p, "/.grok/") ||
+			strings.Contains(p, "/kiro-cli/") || strings.Contains(p, "/cursor-agent/") || strings.Contains(p, "/.gemini/antigravity-cli/"):
 			return "native"
 		}
 	}
@@ -181,7 +203,7 @@ func CheckAgentVersions(ctx context.Context, agents []DiscoveredAgent, opts Vers
 		if channel == "" {
 			channel = DetectInstallChannel(ag)
 		}
-		isDesktopTrack := !ag.HasCLI || editorLauncherOnlyAgents[strings.ToLower(strings.TrimSpace(ag.Spec.ID))] || loc.FromDesktop
+		isDesktopTrack := isDesktopOrIDECategory(ag.Spec.Category) || (!ag.HasCLI && ag.HasDesktopApp) || loc.FromDesktop
 		instVer := ExtractAgentSemVer(loc.Version)
 		// 仅在纯桌面端 / 启动器轨道才使用 AppVersion，严禁在 CLI 探测失败时拿桌面版本号与 CLI 发布源混比
 		if instVer == "" && isDesktopTrack && strings.TrimSpace(ag.AppVersion) != "" {
@@ -212,6 +234,21 @@ func CheckAgentVersions(ctx context.Context, agents []DiscoveredAgent, opts Vers
 					isWSL:         isWSL,
 				}
 			}
+		}
+	}
+
+	// 加载内置 + 可选远程 CVE 安全基线并即时核对本地已安装版本
+	advisories := BuiltinSecurityAdvisories()
+	if !opts.LocalOnly && strings.TrimSpace(opts.SecurityAdvisoriesURL) != "" {
+		advisories = LoadEffectiveSecurityAdvisories(ctx, opts.SecurityAdvisoriesURL, opts.SecurityCachePath, opts.HTTPClient)
+	}
+	for _, ag := range installed {
+		info := results[ag.Key]
+		if match := EvaluateSecurityAdvisory(ag.Spec.ID, info.InstalledVersion, advisories); match.Matched {
+			cp := match
+			info.SecurityAdvisory = &cp
+			info.HasUpdate = true
+			results[ag.Key] = info
 		}
 	}
 
@@ -292,11 +329,73 @@ func CheckAgentVersions(ctx context.Context, agents []DiscoveredAgent, opts Vers
 	return results
 }
 
-// ClearLatestVersionCache 清空内存版本缓存（用于单元测试或用户强制刷新）
+// ClearLatestVersionCache 清空内存版本缓存与本地 CLI --version 探测缓存（用于单元测试或用户强制刷新）
 func ClearLatestVersionCache() {
 	latestVersionCacheMu.Lock()
-	defer latestVersionCacheMu.Unlock()
 	latestVersionCache = map[string]latestReleaseRecord{}
+	latestVersionCacheMu.Unlock()
+	ClearLocalVersionProbeCache()
+}
+
+// ClearLocalVersionProbeCache 清空按 (CLIPath, ModTime, Size) 缓存的本地 CLI --version 探测结果。
+func ClearLocalVersionProbeCache() {
+	localCLIVersionCacheMu.Lock()
+	localCLIVersionCache = map[string]localCLIVersionCacheEntry{}
+	localCLIVersionCacheMu.Unlock()
+}
+
+func resolveLocalCLIVersionCacheKey(exe string) (localCLIVersionCacheKey, bool) {
+	resolved := strings.TrimSpace(exe)
+	if resolved == "" {
+		return localCLIVersionCacheKey{}, false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		if !strings.ContainsAny(resolved, `/\`) {
+			if lp, lerr := exec.LookPath(resolved); lerr == nil && strings.TrimSpace(lp) != "" {
+				resolved = lp
+				info, err = os.Stat(resolved)
+			}
+		}
+	}
+	if err != nil || info == nil || info.IsDir() {
+		return localCLIVersionCacheKey{}, false
+	}
+	return localCLIVersionCacheKey{
+		path:        cleanComparePath(resolved),
+		modTimeNano: info.ModTime().UnixNano(),
+		size:        info.Size(),
+	}, true
+}
+
+func lookupLocalCLIVersionCache(exe string) (version, rawVersion string, key localCLIVersionCacheKey, cacheable, hit bool) {
+	key, cacheable = resolveLocalCLIVersionCacheKey(exe)
+	if !cacheable {
+		return "", "", localCLIVersionCacheKey{}, false, false
+	}
+	localCLIVersionCacheMu.RLock()
+	entry, ok := localCLIVersionCache[key.path]
+	localCLIVersionCacheMu.RUnlock()
+	if ok && entry.key == key && entry.version != "" {
+		return entry.version, entry.rawVersion, key, true, true
+	}
+	return "", "", key, true, false
+}
+
+func storeLocalCLIVersionCache(key localCLIVersionCacheKey, version, rawVersion string) {
+	if key.path == "" || strings.TrimSpace(version) == "" {
+		return
+	}
+	localCLIVersionCacheMu.Lock()
+	if len(localCLIVersionCache) >= localCLIVersionCacheMaxSize {
+		clear(localCLIVersionCache)
+	}
+	localCLIVersionCache[key.path] = localCLIVersionCacheEntry{
+		key:        key,
+		version:    version,
+		rawVersion: rawVersion,
+	}
+	localCLIVersionCacheMu.Unlock()
 }
 
 func readCachedLatestVersion(key string) (latestReleaseRecord, bool) {
@@ -568,7 +667,7 @@ func fetchNpmLatestVersion(ctx context.Context, client *http.Client, pkgName str
 func BuildAgentUpdateOptions(ag DiscoveredAgent, detectedChannel string) []UpdateOption {
 	id := strings.ToLower(strings.TrimSpace(ag.Spec.ID))
 	isWSL := ag.Env.Kind == envscan.KindWSL
-	isDesktopOnly := ag.HasDesktopApp && !ag.HasCLI
+	isDesktopOnly := isDesktopOrIDECategory(ag.Spec.Category) || (ag.HasDesktopApp && !ag.HasCLI)
 	ch := strings.ToLower(strings.TrimSpace(detectedChannel))
 
 	var opts []UpdateOption

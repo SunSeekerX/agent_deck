@@ -181,3 +181,44 @@ func startReloadTestProcess(t *testing.T) *exec.Cmd {
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	return cmd
 }
+
+func TestEscapeWTArgPreservesExistingShellEscape(t *testing.T) {
+	// Microsoft Windows Terminal AppCommandlineArgs splits on unescaped ';' (^;|[^\\];),
+	// and Commandline::AddArg unconditionally replaces every '\;' with ';'.
+	orig := `printf '%s' safe\;touch ./unexpected_marker`
+	escaped := escapeWTArg(orig)
+	for i := 0; i < len(escaped); i++ {
+		if escaped[i] == ';' && (i == 0 || escaped[i-1] != '\\') {
+			t.Fatalf("escapeWTArg left unescaped WT command delimiter at index %d: %q", i, escaped)
+		}
+	}
+	// Simulate Microsoft's Commandline::AddArg unescape (`\;` -> `;`).
+	afterWT := strings.ReplaceAll(escaped, `\;`, `;`)
+	if afterWT != orig {
+		t.Fatalf("WT round-trip altered command semantics:\n before=%q\n after =%q", orig, afterWT)
+	}
+
+	// Verify with live Git Bash when available that the round-tripped string does not execute touch.
+	bashPath := ""
+	for _, cand := range []string{`C:\Program Files\Git\bin\bash.exe`, `C:\Program Files\Git\usr\bin\bash.exe`} {
+		if _, err := os.Stat(cand); err == nil {
+			bashPath = cand
+			break
+		}
+	}
+	if bashPath != "" {
+		workDir := t.TempDir()
+		cmd := exec.Command(bashPath, "--noprofile", "--norc", "-c", afterWT)
+		cmd.Dir = workDir
+		out, runErr := cmd.CombinedOutput()
+		if runErr != nil {
+			t.Fatalf("bash execution failed: %v (%s)", runErr, string(out))
+		}
+		if _, statErr := os.Stat(filepath.Join(workDir, "unexpected_marker")); statErr == nil {
+			t.Fatalf("escaped shell semicolon became a second command and created unexpected_marker")
+		}
+		if string(out) != "safe;touch./unexpected_marker" {
+			t.Fatalf("expected literal printf output 'safe;touch./unexpected_marker', got %q", string(out))
+		}
+	}
+}

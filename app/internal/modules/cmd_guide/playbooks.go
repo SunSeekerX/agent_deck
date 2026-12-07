@@ -1,5 +1,12 @@
 package cmdguide
 
+import (
+	"sort"
+	"strings"
+
+	"agent_deck/internal/kit/fuzzy"
+)
+
 var builtinPlaybooks []Playbook
 
 func init() {
@@ -21,6 +28,89 @@ func FindPlaybook(id string) (Playbook, bool) {
 		}
 	}
 	return Playbook{}, false
+}
+
+// FilterPlaybooks filters playbooks using fuzzy matching and orders hits by descending score.
+func FilterPlaybooks(items []Playbook, query string, resolveText func(string) string) []Playbook {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		out := make([]Playbook, len(items))
+		copy(out, items)
+		return out
+	}
+
+	type scoredPlaybook struct {
+		pb    Playbook
+		score int
+	}
+	scored := make([]scoredPlaybook, 0, len(items))
+	for _, pb := range items {
+		score, ok := playbookFuzzyScore(pb, q, resolveText)
+		if !ok {
+			continue
+		}
+		scored = append(scored, scoredPlaybook{pb: pb, score: score})
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		return scored[i].score > scored[j].score
+	})
+	out := make([]Playbook, len(scored))
+	for i, s := range scored {
+		out[i] = s.pb
+	}
+	return out
+}
+
+func playbookFuzzyScore(pb Playbook, q string, resolveText func(string) string) (int, bool) {
+	matched := false
+	best := 0
+	consider := func(text string, bonus int) {
+		if strings.TrimSpace(text) == "" {
+			return
+		}
+		if res, ok := fuzzy.Match(q, text); ok {
+			sc := res.Score + bonus
+			if !matched || sc > best {
+				best = sc
+				matched = true
+			}
+		}
+	}
+
+	var sb strings.Builder
+	if resolveText != nil {
+		title := resolveText(pb.TitleKey)
+		summary := resolveText(pb.SummaryKey)
+		consider(title, 15)
+		consider(summary, 5)
+		sb.WriteString(title)
+		sb.WriteByte(' ')
+		sb.WriteString(summary)
+	}
+	for _, ag := range pb.TargetAgents {
+		consider(ag, 0)
+		sb.WriteByte(' ')
+		sb.WriteString(ag)
+	}
+	for _, st := range pb.Steps {
+		consider(st.Command, 20)
+		if st.Command != "" {
+			sb.WriteByte(' ')
+			sb.WriteString(st.Command)
+		}
+		if resolveText != nil {
+			stTitle := resolveText(st.TitleKey)
+			stDesc := resolveText(st.DescKey)
+			consider(stTitle, 5)
+			consider(stDesc, 0)
+			sb.WriteByte(' ')
+			sb.WriteString(stTitle)
+			sb.WriteByte(' ')
+			sb.WriteString(stDesc)
+		}
+	}
+	consider(sb.String(), -4)
+	return best, matched
 }
 
 func buildBuiltinPlaybooks() []Playbook {

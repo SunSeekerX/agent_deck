@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	appcfg "agent_deck/internal/core/config"
 	envscan "agent_deck/internal/core/env"
@@ -41,9 +44,15 @@ type RulesRoutePayload struct {
 
 // Controller holds shared state for both MCPFeature (host.ModuleMCP) and RulesFeature (host.ModuleRules).
 type Controller struct {
-	host        host.HostContext
-	initialized bool
-	scanning    bool
+	securityClosed   atomic.Bool
+	skillStageRunner uistore.LatestRunner
+	skillStageMu     sync.Mutex
+	skillStageDone   chan struct{}
+	skillStageReady  *syncmgr.StagedSkillSnapshot
+	skillCleanupWG   sync.WaitGroup
+	host             host.HostContext
+	initialized      bool
+	scanning         bool
 
 	// Shared MCP / Rules / Skills data
 	mcpServers []appcfg.MCPServerConfig
@@ -86,6 +95,24 @@ type Controller struct {
 	unsubConfig     func()
 	unsubRefresh    func()
 	unsubRemoteSync func()
+
+	// 细粒度响应式版本修订号（按子域隔离，避免整树重建）
+	mcpRev    uikit.Rev
+	rulesRev  uikit.Rev
+	skillsRev uikit.Rev
+	assetsRev uikit.Rev
+	secRev    uikit.Rev
+	modalRev  uikit.Rev
+}
+
+func (ctrl *Controller) bumpAllScoped() {
+	ctrl.mcpRev.Bump()
+	ctrl.rulesRev.Bump()
+	ctrl.skillsRev.Bump()
+	ctrl.assetsRev.Bump()
+	ctrl.secRev.Bump()
+	ctrl.modalRev.Bump()
+	uikit.BumpChrome()
 }
 
 var _ host.RulesRuntimePort = (*Controller)(nil)
@@ -101,11 +128,12 @@ func NewController() *Controller {
 }
 
 func (ctrl *Controller) init(h host.HostContext) error {
-	if ctrl.initialized && ctrl.host == h {
+	if ctrl.initialized && ctrl.host == h && !ctrl.securityClosed.Load() {
 		return nil
 	}
 	ctrl.host = h
 	ctrl.initialized = true
+	ctrl.securityClosed.Store(false)
 	if ctrl.ruleDrafts == nil {
 		ctrl.ruleDrafts = make(map[string]*ruleDraftState)
 	}
@@ -141,6 +169,8 @@ func (ctrl *Controller) init(h host.HostContext) error {
 					cfgMCP := ctrl.host.Config().MCPServers
 					if len(cfgMCP) > 0 || len(ctrl.mcpServers) == 0 {
 						ctrl.mcpServers = append([]appcfg.MCPServerConfig(nil), cfgMCP...)
+						ctrl.mcpRev.Bump()
+						uikit.BumpChrome()
 					}
 				}
 			})
@@ -164,8 +194,20 @@ func (ctrl *Controller) init(h host.HostContext) error {
 }
 
 func (ctrl *Controller) shutdown() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = ctrl.shutdownContext(ctx)
+}
+
+func (ctrl *Controller) shutdownContext(ctx context.Context) error {
+	ctrl.securityClosed.Store(true)
+	stageErr := ctrl.stopSkillStaging(ctx)
 	ctrl.scanSeq++
 	ctrl.scanning = false
+	if ctrl.secUI != nil && ctrl.secUI.PendingSkillSnapshot != nil {
+		ctrl.secUI.PendingSkillSnapshot.Cleanup()
+		ctrl.secUI.PendingSkillSnapshot = nil
+	}
 	if ctrl.unsubAgents != nil {
 		ctrl.unsubAgents()
 		ctrl.unsubAgents = nil
@@ -182,6 +224,7 @@ func (ctrl *Controller) shutdown() {
 		ctrl.unsubRemoteSync()
 		ctrl.unsubRemoteSync = nil
 	}
+	return stageErr
 }
 
 func resolveSharedController(h host.HostContext, current *Controller) *Controller {
@@ -261,8 +304,8 @@ func (f *MCPFeature) Init(h host.HostContext) error {
 }
 
 // Render draws the MCP Servers + Hooks/Permissions Security view.
-func (f *MCPFeature) Render(c *ui.Context, p uikit.Palette) {
-	f.ctrl.renderMCPModule(c, p)
+func (f *MCPFeature) Render(p uikit.Palette) {
+	f.ctrl.renderMCPModule(p)
 }
 
 // RegisterOverlays registers MCP add/edit, JSON paste, official templates, and Hooks/Security modals.
@@ -282,10 +325,11 @@ func (f *MCPFeature) RegisterOverlays(stack *host.OverlayStack) {
 				return false
 			}
 			f.ctrl.mcpModal.Open = false
+			f.ctrl.modalRev.Bump()
 			return true
 		},
-		Render: func(c *ui.Context, p uikit.Palette) {
-			f.ctrl.renderMCPModal(c, p)
+		Render: func(p uikit.Palette) {
+			f.ctrl.renderMCPModal(p)
 		},
 	})
 	stack.Register(host.OverlaySpec{
@@ -300,10 +344,11 @@ func (f *MCPFeature) RegisterOverlays(stack *host.OverlayStack) {
 				return false
 			}
 			f.ctrl.secUI.PasteModalOpen = false
+			f.ctrl.modalRev.Bump()
 			return true
 		},
-		Render: func(c *ui.Context, p uikit.Palette) {
-			f.ctrl.renderMCPPasteModal(c, p, f.ctrl.ensureMCPSecUI())
+		Render: func(p uikit.Palette) {
+			f.ctrl.renderMCPPasteModal(p, f.ctrl.ensureMCPSecUI())
 		},
 	})
 	stack.Register(host.OverlaySpec{
@@ -318,10 +363,11 @@ func (f *MCPFeature) RegisterOverlays(stack *host.OverlayStack) {
 				return false
 			}
 			f.ctrl.secUI.TemplateModalOpen = false
+			f.ctrl.modalRev.Bump()
 			return true
 		},
-		Render: func(c *ui.Context, p uikit.Palette) {
-			f.ctrl.renderMCPTemplateModal(c, p, f.ctrl.ensureMCPSecUI())
+		Render: func(p uikit.Palette) {
+			f.ctrl.renderMCPTemplateModal(p, f.ctrl.ensureMCPSecUI())
 		},
 	})
 	stack.Register(host.OverlaySpec{
@@ -336,10 +382,11 @@ func (f *MCPFeature) RegisterOverlays(stack *host.OverlayStack) {
 				return false
 			}
 			f.ctrl.secModal = false
+			f.ctrl.modalRev.Bump()
 			return true
 		},
-		Render: func(c *ui.Context, p uikit.Palette) {
-			f.ctrl.renderHooksSecurityModal(c, p)
+		Render: func(p uikit.Palette) {
+			f.ctrl.renderHooksSecurityModal(p)
 		},
 	})
 }
@@ -358,9 +405,9 @@ func (f *MCPFeature) OnLeave() {}
 func (f *MCPFeature) BeforeQuit(_ bool) *host.QuitBlocker { return nil }
 
 // Shutdown cleans up subscriptions on the shared controller.
-func (f *MCPFeature) Shutdown(_ context.Context) error {
+func (f *MCPFeature) Shutdown(ctx context.Context) error {
 	if f.ctrl != nil {
-		f.ctrl.shutdown()
+		return f.ctrl.shutdownContext(ctx)
 	}
 	return nil
 }
@@ -407,6 +454,9 @@ func (f *MCPFeature) OnNavigate(payload any) {
 			f.ctrl.OpenTemplateMCPModal()
 		}
 	}
+	f.ctrl.mcpRev.Bump()
+	f.ctrl.secRev.Bump()
+	f.ctrl.modalRev.Bump()
 }
 
 // Commands exposes MCP quick actions to the command palette.
@@ -421,10 +471,11 @@ func (f *MCPFeature) Commands() []host.CommandAction {
 			Keywords: "mcp server sync stdio http sse claude codex cursor",
 			Icon:     uikit.IconMCP,
 			Priority: 74,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if f.ctrl != nil && f.ctrl.host != nil {
 					f.ctrl.mcpTab = 0
 					f.ctrl.host.Navigate(host.ModuleMCP, nil)
+					f.ctrl.mcpRev.Bump()
 				}
 			},
 		},
@@ -436,7 +487,7 @@ func (f *MCPFeature) Commands() []host.CommandAction {
 			Keywords: "mcp add new create server",
 			Icon:     uikit.IconPlus,
 			Priority: 66,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if f.ctrl != nil {
 					if f.ctrl.host != nil {
 						f.ctrl.host.Navigate(host.ModuleMCP, nil)
@@ -453,7 +504,7 @@ func (f *MCPFeature) Commands() []host.CommandAction {
 			Keywords: "mcp sync push all agents",
 			Icon:     uikit.IconRefresh,
 			Priority: 62,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if f.ctrl != nil {
 					if f.ctrl.host != nil {
 						f.ctrl.host.Navigate(host.ModuleMCP, nil)
@@ -470,13 +521,15 @@ func (f *MCPFeature) Commands() []host.CommandAction {
 			Keywords: "hooks permissions sandbox security claude codex",
 			Icon:     uikit.IconShield,
 			Priority: 60,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if f.ctrl != nil {
 					f.ctrl.mcpTab = 1
 					f.ctrl.ensureSecurityConfigLoaded(false)
 					if f.ctrl.host != nil {
 						f.ctrl.host.Navigate(host.ModuleMCP, nil)
 					}
+					f.ctrl.mcpRev.Bump()
+					f.ctrl.secRev.Bump()
 				}
 			},
 		},
@@ -560,8 +613,8 @@ func (f *RulesFeature) Init(h host.HostContext) error {
 }
 
 // Render draws the Rules Editor, Skills Library, Project Assets, and Hooks/Security tabs.
-func (f *RulesFeature) Render(c *ui.Context, p uikit.Palette) {
-	f.ctrl.renderRulesModule(c, p)
+func (f *RulesFeature) Render(p uikit.Palette) {
+	f.ctrl.renderRulesModule(p)
 }
 
 // RegisterOverlays registers the New Skill modal and Rule Draft Quit Guard modal.
@@ -581,10 +634,11 @@ func (f *RulesFeature) RegisterOverlays(stack *host.OverlayStack) {
 				return false
 			}
 			f.ctrl.secUI.NewSkillOpen = false
+			f.ctrl.modalRev.Bump()
 			return true
 		},
-		Render: func(c *ui.Context, p uikit.Palette) {
-			f.ctrl.renderNewSkillModal(c, p)
+		Render: func(p uikit.Palette) {
+			f.ctrl.renderNewSkillModal(p)
 		},
 	})
 	stack.Register(host.OverlaySpec{
@@ -601,8 +655,8 @@ func (f *RulesFeature) RegisterOverlays(stack *host.OverlayStack) {
 			f.ctrl.returnToRuleDrafts()
 			return true
 		},
-		Render: func(c *ui.Context, p uikit.Palette) {
-			f.ctrl.renderRuleDraftQuitModal(c, p)
+		Render: func(p uikit.Palette) {
+			f.ctrl.renderRuleDraftQuitModal(p)
 		},
 	})
 }
@@ -636,9 +690,9 @@ func (f *RulesFeature) BeforeQuit(sessionEnding bool) *host.QuitBlocker {
 }
 
 // Shutdown cleans up subscriptions on the shared controller.
-func (f *RulesFeature) Shutdown(_ context.Context) error {
+func (f *RulesFeature) Shutdown(ctx context.Context) error {
 	if f.ctrl != nil {
-		f.ctrl.shutdown()
+		return f.ctrl.shutdownContext(ctx)
 	}
 	return nil
 }
@@ -690,6 +744,10 @@ func (f *RulesFeature) OnNavigate(payload any) {
 			f.ctrl.ensureSecurityConfigLoaded(false)
 		}
 	}
+	f.ctrl.rulesRev.Bump()
+	f.ctrl.skillsRev.Bump()
+	f.ctrl.assetsRev.Bump()
+	f.ctrl.secRev.Bump()
 }
 
 // Commands exposes Rules & Skills actions to the command palette.
@@ -704,10 +762,11 @@ func (f *RulesFeature) Commands() []host.CommandAction {
 			Keywords: "rules claude.md agents.md gemini.md skills sync",
 			Icon:     uikit.IconRules,
 			Priority: 72,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if f.ctrl != nil && f.ctrl.host != nil {
 					f.ctrl.rulesTab = 0
 					f.ctrl.host.Navigate(host.ModuleRules, nil)
+					f.ctrl.rulesRev.Bump()
 				}
 			},
 		},
@@ -719,13 +778,15 @@ func (f *RulesFeature) Commands() []host.CommandAction {
 			Keywords: "skill create new ssot distribute symlink",
 			Icon:     uikit.IconPlus,
 			Priority: 60,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if f.ctrl != nil {
 					f.ctrl.rulesTab = 1
 					if f.ctrl.host != nil {
 						f.ctrl.host.Navigate(host.ModuleRules, nil)
 					}
 					f.ctrl.openNewSkillModal()
+					f.ctrl.rulesRev.Bump()
+					f.ctrl.modalRev.Bump()
 				}
 			},
 		},
@@ -737,13 +798,15 @@ func (f *RulesFeature) Commands() []host.CommandAction {
 			Keywords: "security hooks permissions sandbox claude codex",
 			Icon:     uikit.IconShield,
 			Priority: 58,
-			Execute: func(_ *ui.Context) {
+			Execute: func() {
 				if f.ctrl != nil {
 					f.ctrl.rulesTab = 3
 					f.ctrl.ensureSecurityConfigLoaded(false)
 					if f.ctrl.host != nil {
 						f.ctrl.host.Navigate(host.ModuleRules, nil)
 					}
+					f.ctrl.rulesRev.Bump()
+					f.ctrl.secRev.Bump()
 				}
 			},
 		},
@@ -809,10 +872,14 @@ func (ctrl *Controller) updateUI(fn func()) {
 		return
 	}
 	if ctrl.host != nil {
-		ctrl.host.UpdateUI(fn)
+		ctrl.host.UpdateUI(func() {
+			fn()
+			ctrl.bumpAllScoped()
+		})
 		return
 	}
 	fn()
+	ctrl.bumpAllScoped()
 }
 
 func (ctrl *Controller) toast(title, desc, kind string) {
@@ -877,12 +944,13 @@ func (ctrl *Controller) isCJK() bool {
 	return i18n.IsCJK(i18n.Active())
 }
 
-func (ctrl *Controller) coreModalWidth(c *ui.Context, cjkW, nonCJKDelta float32) float32 {
+func (ctrl *Controller) coreModalWidth(cjkW, nonCJKDelta float32) float32 {
+	c := ui.Current()
 	w := cjkW
 	if !ctrl.isCJK() {
 		w += nonCJKDelta
 	}
-	winW, _ := c.Size()
+	winW := c.Size().Peek().Width
 	if winW > 0 && winW-32 < w {
 		w = max(float32(300), winW-32)
 	}

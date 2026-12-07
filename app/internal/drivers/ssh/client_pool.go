@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -218,6 +219,8 @@ type Pool struct {
 	onState            func(hostID string, connected bool, errMsg string)
 	challengeFn        func(ctx context.Context, req AuthChallengeRequest) ([]string, error)
 	hostKeyConfirmFn   func(ctx context.Context, req HostKeyConfirmRequest) (bool, error)
+	credPromptFn       func(ctx context.Context, req CredentialPromptRequest) (CredentialPromptResponse, error)
+	credSaveFn         func(profile HostProfile, kind CredentialPromptKind, secret, username string)
 	confirmUnknownHost bool
 }
 
@@ -259,6 +262,20 @@ func (p *Pool) SetConfirmUnknownHostKey(confirm bool) {
 	p.mu.Unlock()
 }
 
+// SetCredentialPromptHandler 注册交互式 SSH 密码 / 加密私钥口令输入回调（无已存密码、认证失败或私钥需口令时触发）
+func (p *Pool) SetCredentialPromptHandler(fn func(ctx context.Context, req CredentialPromptRequest) (CredentialPromptResponse, error)) {
+	p.mu.Lock()
+	p.credPromptFn = fn
+	p.mu.Unlock()
+}
+
+// SetCredentialSaveHandler 注册交互认证成功后的凭据持久化回调（仅当用户勾选保存且握手真正成功后触发）
+func (p *Pool) SetCredentialSaveHandler(fn func(profile HostProfile, kind CredentialPromptKind, secret, username string)) {
+	p.mu.Lock()
+	p.credSaveFn = fn
+	p.mu.Unlock()
+}
+
 // GetActiveLease 查询已存在的活跃连接（不增加引用、不触发新建连）
 func (p *Pool) GetActiveLease(hostID string) (*Lease, bool) {
 	if p == nil {
@@ -291,11 +308,14 @@ func (p *Pool) ActiveHostIDs() []string {
 
 // Acquire 获取或建立目标主机的复用 SSH 连接租约，并递增引用计数
 func (p *Pool) Acquire(ctx context.Context, profile HostProfile) (*Lease, error) {
-	key := profile.ID
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key := firstNonEmptyStr(profile.ConnectionID, profile.ID)
 	var folders []Folder
 	if key == "" {
 		folders = p.loadFolders()
-		profile = resolveProfileFolders(profile, folders)
+		profile = p.resolveProfileFolders(profile, folders)
 		key = profile.EndpointLabel()
 	}
 
@@ -309,21 +329,25 @@ func (p *Pool) Acquire(ctx context.Context, profile HostProfile) (*Lease, error)
 
 	if folders == nil {
 		folders = p.loadFolders()
-		profile = resolveProfileFolders(profile, folders)
+		profile = p.resolveProfileFolders(profile, folders)
 	}
 
 	visited := map[string]bool{}
 	started := time.Now()
-	client, jumps, closers, err := p.dialChain(ctx, profile, visited, folders)
+	client, jumps, closers, effProfile, err := p.dialChain(ctx, profile, visited, folders)
 	if err != nil {
-		p.notifyState(key, false, err.Error())
+		if IsAuthCanceledError(err) {
+			p.notifyState(key, false, "")
+		} else {
+			p.notifyState(key, false, err.Error())
+		}
 		return nil, err
 	}
 	latency := time.Since(started).Milliseconds()
 
 	lease := &Lease{
 		HostID:       key,
-		Profile:      profile,
+		Profile:      effProfile,
 		Client:       client,
 		LatencyMs:    latency,
 		Connected:    time.Now(),
@@ -332,6 +356,10 @@ func (p *Pool) Acquire(ctx context.Context, profile HostProfile) (*Lease, error)
 		agentClosers: closers,
 		stopCh:       make(chan struct{}),
 		primaryReady: make(chan struct{}),
+	}
+	if err := ctx.Err(); err != nil {
+		lease.closeAll()
+		return nil, err
 	}
 
 	p.mu.Lock()
@@ -499,117 +527,464 @@ func (p *Pool) loadFolders() []Folder {
 	if p == nil || p.store == nil {
 		return []Folder{}
 	}
-	folders, err := p.store.ListFolders()
+	folders, err := p.store.ListFoldersMeta()
 	if err != nil || folders == nil {
 		return []Folder{}
 	}
 	return folders
 }
 
-func resolveProfileFolders(profile HostProfile, folders []Folder) HostProfile {
-	if len(folders) > 0 && profile.InheritFolderDefaults && strings.TrimSpace(profile.FolderID) != "" {
-		eff, _ := ResolveEffectiveHost(profile, folders)
-		return eff
+func (p *Pool) hydrateProfileSecrets(profile HostProfile) HostProfile {
+	if p == nil || p.store == nil || profile.SecretsLoaded || strings.TrimSpace(profile.ID) == "" {
+		return profile
 	}
+	if !profile.HasPassword && !profile.HasKeyContent && !profile.HasPassphrase && !profile.HasTOTPSecret && !profile.HasProxyPass {
+		return profile
+	}
+	stored, ok, err := p.store.GetHostWithSecrets(profile.ID)
+	if err != nil || !ok {
+		return profile
+	}
+	if profile.Password == "" {
+		profile.Password = stored.Password
+	}
+	if profile.KeyContent == "" {
+		profile.KeyContent = stored.KeyContent
+	}
+	if profile.Passphrase == "" {
+		profile.Passphrase = stored.Passphrase
+	}
+	if profile.TOTPSecret == "" {
+		profile.TOTPSecret = stored.TOTPSecret
+	}
+	if profile.ProxyPass == "" && profile.InheritedProxyFolderID == "" {
+		profile.ProxyPass = stored.ProxyPass
+	}
+	profile.SecretsLoaded = true
 	return profile
 }
 
-func (p *Pool) dialChain(ctx context.Context, profile HostProfile, visited map[string]bool, folders []Folder) (*ssh.Client, []*ssh.Client, []io.Closer, error) {
+func (p *Pool) resolveProfileFolders(profile HostProfile, folders []Folder) HostProfile {
+	profile = p.hydrateProfileSecrets(profile)
+	if profile.InheritedProxyFolderID != "" && profile.ProxyPass == "" && p.store != nil {
+		if folder, ok, err := p.store.GetFolderWithSecrets(profile.InheritedProxyFolderID); err == nil && ok {
+			profile.ProxyPass = folder.DefaultProxyPass
+		}
+	}
+	if len(folders) == 0 || !profile.InheritFolderDefaults || strings.TrimSpace(profile.FolderID) == "" {
+		return profile
+	}
+	byID := make(map[string]Folder, len(folders))
+	for _, f := range folders {
+		byID[f.ID] = f
+	}
+	// 仅对沿祖先链实际需要继承代理口令的文件夹按需解密，避免全量 DPAPI 解密。
+	if p != nil && p.store != nil && (profile.ProxyType == "" || profile.ProxyType == ProxyNone) {
+		seen := make(map[string]bool, 8)
+		curID := strings.TrimSpace(profile.FolderID)
+		for hops := 0; curID != "" && hops <= len(byID); hops++ {
+			if seen[curID] {
+				break
+			}
+			seen[curID] = true
+			f, ok := byID[curID]
+			if !ok {
+				break
+			}
+			if f.DefaultProxyType != "" && f.DefaultProxyType != ProxyNone {
+				if f.HasDefaultProxyPass && !f.SecretsLoaded {
+					if fullFld, found, err := p.store.GetFolderWithSecrets(f.ID); err == nil && found {
+						byID[f.ID] = fullFld
+					}
+				}
+				break
+			}
+			curID = strings.TrimSpace(f.ParentID)
+		}
+	}
+	eff, _ := ResolveEffectiveHostWithMap(profile, byID)
+	return eff
+}
+
+const (
+	authKindNone int32 = iota
+	authKindPassword
+	authKindKbdInteractive
+	authKindPublicKey
+	authKindAgent
+)
+
+type authAttemptTracker struct {
+	kbdWantedPassword   atomic.Bool
+	kbdSuppliedPassword atomic.Bool
+	passwordAccepted    atomic.Bool
+	lastAuthKind        atomic.Int32
+}
+
+// handshakeDeadline 控制单次 SSH 握手的网络超时，并在等待人工指纹核验或 2FA 输入时暂停计时。
+type handshakeDeadline struct {
+	mu      sync.Mutex
+	timeout time.Duration
+	timer   *time.Timer
+	paused  int
+	stopped bool
+	ch      chan struct{}
+}
+
+func newHandshakeDeadline(timeout time.Duration) *handshakeDeadline {
+	if timeout <= 0 {
+		timeout = defaultDialTimeout
+	}
+	d := &handshakeDeadline{
+		timeout: timeout,
+		ch:      make(chan struct{}, 1),
+	}
+	d.timer = time.AfterFunc(timeout, func() {
+		d.mu.Lock()
+		fire := !d.stopped && d.paused == 0
+		d.mu.Unlock()
+		if fire {
+			select {
+			case d.ch <- struct{}{}:
+			default:
+			}
+		}
+	})
+	return d
+}
+
+func (d *handshakeDeadline) C() <-chan struct{} {
+	if d == nil {
+		return nil
+	}
+	return d.ch
+}
+
+func (d *handshakeDeadline) Pause() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.paused++
+	if d.timer != nil {
+		d.timer.Stop()
+	}
+}
+
+func (d *handshakeDeadline) Resume() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.paused > 0 {
+		d.paused--
+	}
+	if d.paused == 0 && !d.stopped && d.timer != nil {
+		d.timer.Reset(d.timeout)
+	}
+}
+
+func (d *handshakeDeadline) Stop() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.stopped = true
+	if d.timer != nil {
+		d.timer.Stop()
+	}
+}
+
+func dialViaJumpWithTimeout(ctx context.Context, jump *ssh.Client, addr string, timeout time.Duration) (net.Conn, error) {
+	if timeout <= 0 {
+		timeout = defaultDialTimeout
+	}
+	type dialRes struct {
+		conn net.Conn
+		err  error
+	}
+	resCh := make(chan dialRes, 1)
+	go func() {
+		c, err := jump.Dial("tcp", addr)
+		resCh <- dialRes{c, err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case r := <-resCh:
+		return r.conn, r.err
+	case <-ctx.Done():
+		go func() {
+			if r := <-resCh; r.conn != nil {
+				_ = r.conn.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	case <-timer.C:
+		go func() {
+			if r := <-resCh; r.conn != nil {
+				_ = r.conn.Close()
+			}
+		}()
+		return nil, context.DeadlineExceeded
+	}
+}
+
+func (p *Pool) dialChain(ctx context.Context, profile HostProfile, visited map[string]bool, folders []Folder) (*ssh.Client, []*ssh.Client, []io.Closer, HostProfile, error) {
 	if folders == nil {
 		folders = p.loadFolders()
 	}
-	profile = resolveProfileFolders(profile, folders)
+	profile = p.resolveProfileFolders(profile, folders)
 
+	isJump := len(visited) > 0
 	visitKey := profile.ID
 	if visitKey == "" {
 		visitKey = profile.EndpointLabel()
 	}
 	if visited[visitKey] {
-		return nil, nil, nil, i18n.NewError("t_err_ssh_jump_cycle", "Circular jump host configuration detected: {name}", i18n.Args{"name": profile.Name}, nil)
+		return nil, nil, nil, profile, i18n.NewError("t_err_ssh_jump_cycle", "Circular jump host configuration detected: {name}", i18n.Args{"name": profile.Name}, nil)
 	}
 	visited[visitKey] = true
 
+	p.mu.Lock()
+	credFn := p.credPromptFn
+	saveFn := p.credSaveFn
+	p.mu.Unlock()
+	canPrompt := credFn != nil && InteractiveAuthEnabled(ctx)
+
+	hadSavedPassword := profile.Password != "" || profile.HasPassword
+	hadSavedPassphrase := profile.Passphrase != "" || profile.HasPassphrase
+
 	addr := net.JoinHostPort(profile.Host, strconv.Itoa(profile.EffectivePort()))
-	cfg, closers, err := p.buildClientConfig(ctx, profile, addr)
-	if err != nil {
-		return nil, nil, nil, err
-	}
 
 	var (
-		rawConn net.Conn
-		jumps   []*ssh.Client
+		jumps       []*ssh.Client
+		jumpClosers []io.Closer
+		jumpName    string
 	)
 
-	// 1. 若配置了跳板机，递归连上跳板机后经由 direct-tcpip 隧道拨号
+	// 1. 若配置了跳板机，先建立一次跳板机链路并跨目标主机认证重试复用，避免目标密码输错时重复输入跳板机密码
 	if strings.TrimSpace(profile.JumpHostID) != "" {
 		if p.store == nil {
-			closeAllClosers(closers)
-			return nil, nil, nil, i18n.NewError("t_err_ssh_jump_no_store", "Cannot resolve jump host {id} (host store not attached)", i18n.Args{"id": profile.JumpHostID}, nil)
+			return nil, nil, nil, profile, i18n.NewError("t_err_ssh_jump_no_store", "Cannot resolve jump host {id} (host store not attached)", i18n.Args{"id": profile.JumpHostID}, nil)
 		}
 		jumpProfile, ok, gerr := p.store.GetHost(profile.JumpHostID)
 		if gerr != nil || !ok {
-			closeAllClosers(closers)
-			return nil, nil, nil, i18n.NewError("t_err_ssh_jump_not_found", "Jump host configuration not found: {id}", i18n.Args{"id": profile.JumpHostID}, nil)
+			return nil, nil, nil, profile, i18n.NewError("t_err_ssh_jump_not_found", "Jump host configuration not found: {id}", i18n.Args{"id": profile.JumpHostID}, nil)
 		}
-		jumpClient, prevJumps, jumpClosers, derr := p.dialChain(ctx, jumpProfile, visited, folders)
+		jumpClient, prevJumps, jClosers, _, derr := p.dialChain(ctx, jumpProfile, visited, folders)
 		if derr != nil {
-			closeAllClosers(closers)
-			return nil, nil, nil, i18n.NewError("t_err_ssh_jump_connect_failed", "Failed to connect to jump host {name}", i18n.Args{"name": jumpProfile.Name}, derr)
+			if IsAuthCanceledError(derr) {
+				return nil, nil, nil, profile, derr
+			}
+			return nil, nil, nil, profile, i18n.NewError("t_err_ssh_jump_connect_failed", "Failed to connect to jump host {name}", i18n.Args{"name": jumpProfile.Name}, derr)
 		}
 		jumps = append(prevJumps, jumpClient)
-		closers = append(closers, jumpClosers...)
+		jumpClosers = append(jumpClosers, jClosers...)
+		jumpName = jumpProfile.Name
+	}
 
-		rawConn, err = jumpClient.Dial("tcp", addr)
+	const maxInteractiveAttempts = 5
+	var (
+		pwAttempts         int
+		ppAttempts         int
+		forcePasswordAuth  bool
+		overridePassphrase string
+		pendingSavePW      bool
+		pendingPW          string
+		pendingPWUser      string
+		pendingSavePP      bool
+		pendingPP          string
+	)
+
+	for {
+		var tracker authAttemptTracker
+		hsDeadline := newHandshakeDeadline(profile.EffectiveConnectTimeout())
+		hsDeadline.Pause() // 拨号与解析私钥前暂不开始握手计时
+		cfg, authClosers, err := p.buildClientConfig(ctx, profile, addr, canPrompt, forcePasswordAuth, overridePassphrase, &tracker, hsDeadline)
 		if err != nil {
+			hsDeadline.Stop()
+			if canPrompt && isSSHPassphraseError(err) && ppAttempts < maxInteractiveAttempts {
+				ppAttempts++
+				reason := ""
+				if ppAttempts > 1 || hadSavedPassphrase {
+					reason = i18n.T("t_ssh_cred_err_passphrase_retry")
+				}
+				keyLabel := strings.TrimSpace(profile.KeyID)
+				if keyLabel != "" && p.store != nil {
+					if rec, found, kerr := p.store.GetKey(keyLabel); kerr == nil && found && strings.TrimSpace(rec.Name) != "" {
+						keyLabel = rec.Name
+					}
+				}
+				if kp := strings.TrimSpace(profile.KeyPath); kp != "" {
+					keyLabel = filepath.Base(kp)
+				}
+				if keyLabel == "" {
+					keyLabel = firstNonEmptyStr(profile.Name, profile.Host)
+				}
+				effUser := firstNonEmptyStr(strings.TrimSpace(profile.User), "root")
+				canSaveKey := strings.TrimSpace(profile.ConnectionID) == "" &&
+					(strings.TrimSpace(profile.ID) != "" || strings.TrimSpace(profile.KeyID) != "")
+				resp, perr := credFn(ctx, CredentialPromptRequest{
+					Kind:           CredentialPromptPassphrase,
+					HostID:         profile.ID,
+					HostName:       firstNonEmptyStr(profile.Name, profile.Host),
+					Endpoint:       profile.EndpointLabel(),
+					User:           effUser,
+					KeyLabel:       keyLabel,
+					Attempt:        ppAttempts,
+					Reason:         reason,
+					CanSave:        canSaveKey,
+					HadSavedSecret: hadSavedPassphrase,
+					IsJumpHost:     isJump,
+				})
+				if perr != nil {
+					closeAllSSHClients(jumps)
+					closeAllClosers(jumpClosers)
+					return nil, nil, nil, profile, perr
+				}
+				overridePassphrase = resp.Secret
+				profile.Passphrase = resp.Secret
+				pendingSavePP = resp.Save
+				pendingPP = resp.Secret
+				continue
+			}
 			closeAllSSHClients(jumps)
-			closeAllClosers(closers)
-			return nil, nil, nil, i18n.NewError("t_err_ssh_jump_dial_target_failed", "Failed to connect to {addr} via jump host {name}", i18n.Args{"name": jumpProfile.Name, "addr": addr}, err)
+			closeAllClosers(jumpClosers)
+			return nil, nil, nil, profile, err
 		}
-	} else {
-		rawConn, err = dialTransport(ctx, profile, addr)
-		if err != nil {
-			closeAllClosers(closers)
-			return nil, nil, nil, err
+
+		var rawConn net.Conn
+		if len(jumps) > 0 {
+			rawConn, err = dialViaJumpWithTimeout(ctx, jumps[len(jumps)-1], addr, profile.EffectiveConnectTimeout())
+			if err != nil {
+				hsDeadline.Stop()
+				closeAllClosers(authClosers)
+				closeAllSSHClients(jumps)
+				closeAllClosers(jumpClosers)
+				return nil, nil, nil, profile, i18n.NewError("t_err_ssh_jump_dial_target_failed", "Failed to connect to {addr} via jump host {name}", i18n.Args{"name": jumpName, "addr": addr}, err)
+			}
+		} else {
+			dialCtx, dialCancel := context.WithTimeout(ctx, profile.EffectiveConnectTimeout())
+			rawConn, err = dialTransport(dialCtx, profile, addr)
+			dialCancel()
+			if err != nil {
+				hsDeadline.Stop()
+				closeAllClosers(authClosers)
+				return nil, nil, nil, profile, err
+			}
 		}
-	}
 
-	// 支持 ctx 取消中断握手
-	type handshakeRes struct {
-		c     ssh.Conn
-		chans <-chan ssh.NewChannel
-		reqs  <-chan *ssh.Request
-		err   error
-	}
-	resCh := make(chan handshakeRes, 1)
-	go func() {
-		c, chans, reqs, herr := ssh.NewClientConn(rawConn, addr, cfg)
-		resCh <- handshakeRes{c, chans, reqs, herr}
-	}()
+		// 启动单次 SSH 握手超时保护（ssh.NewClientConn 自身不执行 cfg.Timeout；遇到 TOFU/2FA 人工确认时自动暂停）
+		hsDeadline.Resume()
+		type handshakeRes struct {
+			c     ssh.Conn
+			chans <-chan ssh.NewChannel
+			reqs  <-chan *ssh.Request
+			err   error
+		}
+		resCh := make(chan handshakeRes, 1)
+		go func() {
+			c, chans, reqs, herr := ssh.NewClientConn(rawConn, addr, cfg)
+			resCh <- handshakeRes{c, chans, reqs, herr}
+		}()
 
-	var hs handshakeRes
-	select {
-	case <-ctx.Done():
+		var hs handshakeRes
+		select {
+		case <-ctx.Done():
+			hsDeadline.Stop()
+			_ = rawConn.Close()
+			closeAllClosers(authClosers)
+			closeAllSSHClients(jumps)
+			closeAllClosers(jumpClosers)
+			return nil, nil, nil, profile, i18n.NewError("t_err_ssh_handshake_timeout", "SSH handshake canceled or timed out", nil, ctx.Err())
+		case <-hsDeadline.C():
+			hsDeadline.Stop()
+			_ = rawConn.Close()
+			closeAllClosers(authClosers)
+			closeAllSSHClients(jumps)
+			closeAllClosers(jumpClosers)
+			return nil, nil, nil, profile, i18n.NewError("t_err_ssh_handshake_timeout", "SSH handshake canceled or timed out", nil, context.DeadlineExceeded)
+		case hs = <-resCh:
+			hsDeadline.Stop()
+		}
+
+		if hs.err == nil {
+			if saveFn != nil {
+				if pendingSavePP && pendingPP != "" {
+					saveFn(profile, CredentialPromptPassphrase, pendingPP, profile.User)
+				}
+				lastKind := tracker.lastAuthKind.Load()
+				passwordAccepted := tracker.passwordAccepted.Load() || lastKind == authKindPassword ||
+					(lastKind == authKindKbdInteractive && tracker.kbdSuppliedPassword.Load())
+				if pendingSavePW && pendingPW != "" && passwordAccepted {
+					saveFn(profile, CredentialPromptPassword, pendingPW, pendingPWUser)
+				}
+			}
+			allClosers := append(jumpClosers, authClosers...)
+			return ssh.NewClient(hs.c, hs.chans, hs.reqs), jumps, allClosers, profile, nil
+		}
+
 		_ = rawConn.Close()
-		closeAllSSHClients(jumps)
-		closeAllClosers(closers)
-		return nil, nil, nil, i18n.NewError("t_err_ssh_handshake_timeout", "SSH handshake canceled or timed out", nil, ctx.Err())
-	case hs = <-resCh:
-	}
+		closeAllClosers(authClosers)
 
-	if hs.err != nil {
-		_ = rawConn.Close()
+		triedPassword := strings.TrimSpace(profile.Password) != ""
+		if canPrompt && (tracker.kbdWantedPassword.Load() || isSSHAuthFailure(hs.err)) && pwAttempts < maxInteractiveAttempts {
+			if pwAttempts > 0 && !tracker.kbdWantedPassword.Load() && serverRejectedAllPasswordMethods(hs.err, triedPassword) {
+				closeAllSSHClients(jumps)
+				closeAllClosers(jumpClosers)
+				return nil, nil, nil, profile, i18n.NewError("t_err_ssh_password_auth_unsupported", "Server does not allow password authentication ({addr})", i18n.Args{"addr": addr}, hs.err)
+			}
+			pwAttempts++
+			reason := ""
+			if triedPassword || pwAttempts > 1 {
+				reason = i18n.T("t_ssh_cred_err_auth_retry")
+			}
+			effUser := firstNonEmptyStr(strings.TrimSpace(profile.User), "root")
+			canSaveHost := strings.TrimSpace(profile.ID) != "" && strings.TrimSpace(profile.ConnectionID) == ""
+			resp, perr := credFn(ctx, CredentialPromptRequest{
+				Kind:           CredentialPromptPassword,
+				HostID:         profile.ID,
+				HostName:       firstNonEmptyStr(profile.Name, profile.Host),
+				Endpoint:       profile.EndpointLabel(),
+				User:           effUser,
+				Attempt:        pwAttempts,
+				Reason:         reason,
+				CanSave:        canSaveHost,
+				HadSavedSecret: hadSavedPassword,
+				IsJumpHost:     isJump,
+			})
+			if perr != nil {
+				closeAllSSHClients(jumps)
+				closeAllClosers(jumpClosers)
+				return nil, nil, nil, profile, perr
+			}
+			if u := strings.TrimSpace(resp.Username); u != "" {
+				profile.User = u
+			}
+			profile.Password = resp.Secret
+			forcePasswordAuth = true
+			pendingSavePW = resp.Save
+			pendingPW = resp.Secret
+			pendingPWUser = profile.User
+			continue
+		}
+
 		closeAllSSHClients(jumps)
-		closeAllClosers(closers)
-		return nil, nil, nil, i18n.NewError("t_err_ssh_auth_handshake_failed", "SSH authentication or handshake failed ({addr})", i18n.Args{"addr": addr}, hs.err)
+		closeAllClosers(jumpClosers)
+		return nil, nil, nil, profile, i18n.NewError("t_err_ssh_auth_handshake_failed", "SSH authentication or handshake failed ({addr})", i18n.Args{"addr": addr}, hs.err)
 	}
-	return ssh.NewClient(hs.c, hs.chans, hs.reqs), jumps, closers, nil
 }
 
-func (p *Pool) buildClientConfig(ctx context.Context, profile HostProfile, hostAddr string) (*ssh.ClientConfig, []io.Closer, error) {
+func (p *Pool) buildClientConfig(ctx context.Context, profile HostProfile, hostAddr string, canPrompt, forcePasswordAuth bool, overridePassphrase string, tracker *authAttemptTracker, hsDeadline *handshakeDeadline) (*ssh.ClientConfig, []io.Closer, error) {
 	var (
 		auths   []ssh.AuthMethod
 		closers []io.Closer
 	)
+	interactive := InteractiveAuthEnabled(ctx)
 
 	addPrivateKey := func() error {
 		var keyBytes []byte
@@ -625,6 +1000,9 @@ func (p *Pool) buildClientConfig(ctx context.Context, profile HostProfile, hostA
 			}
 			keyBytes = []byte(rec.PrivateKey)
 			passphrase = rec.Passphrase
+		}
+		if overridePassphrase != "" {
+			passphrase = overridePassphrase
 		}
 		if len(keyBytes) == 0 && strings.TrimSpace(profile.KeyContent) != "" {
 			keyBytes = []byte(profile.KeyContent)
@@ -650,14 +1028,24 @@ func (p *Pool) buildClientConfig(ctx context.Context, profile HostProfile, hostA
 		if err != nil {
 			return i18n.NewError("t_err_ssh_parse_key_failed", "Failed to parse SSH private key", nil, err)
 		}
-		auths = append(auths, ssh.PublicKeys(signer))
+		auths = append(auths, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+			if tracker != nil {
+				tracker.lastAuthKind.Store(authKindPublicKey)
+			}
+			return []ssh.Signer{signer}, nil
+		}))
 		return nil
 	}
 
 	addAgent := func() {
 		if ag, closer, err := openSystemSSHAgent(); err == nil {
 			closers = append(closers, closer)
-			auths = append(auths, ssh.PublicKeysCallback(ag.Signers))
+			auths = append(auths, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+				if tracker != nil {
+					tracker.lastAuthKind.Store(authKindAgent)
+				}
+				return ag.Signers()
+			}))
 		}
 	}
 
@@ -671,15 +1059,38 @@ func (p *Pool) buildClientConfig(ctx context.Context, profile HostProfile, hostA
 		p.mu.Lock()
 		chFn := p.challengeFn
 		p.mu.Unlock()
-		if pw == "" && totpSec == "" && chFn == nil {
+		if !interactive {
+			chFn = nil
+		}
+		if pw == "" && totpSec == "" && chFn == nil && !canPrompt {
 			return
 		}
 		auths = append(auths, ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
+			if tracker != nil {
+				tracker.lastAuthKind.Store(authKindKbdInteractive)
+			}
 			if len(questions) == 0 {
 				return nil, nil
 			}
+			// 常规 PAM/keyboard-interactive 单行密码询问：若无已存密码或上次密码已被拒，交由外层专用密码弹窗处理（支持改用户名、记住密码、不受握手超时限制）
+			if canPrompt && len(questions) == 1 && IsPasswordChallengePrompt(questions[0]) && (pw == "" || usedSavedPassword) {
+				if tracker != nil {
+					tracker.kbdWantedPassword.Store(true)
+				}
+				return nil, errNeedPasswordPrompt
+			}
 			ans := make([]string, len(questions))
 			needPrompt := false
+			trackPasswordAnswer := func() {
+				if tracker == nil {
+					return
+				}
+				for i, q := range questions {
+					if IsPasswordChallengePrompt(q) {
+						tracker.kbdSuppliedPassword.Store(pw != "" && ans[i] == pw)
+					}
+				}
+			}
 			for i, q := range questions {
 				switch {
 				case IsOTPChallengePrompt(q) && totpSec != "" && !usedAutoTOTP:
@@ -700,17 +1111,24 @@ func (p *Pool) buildClientConfig(ctx context.Context, profile HostProfile, hostA
 				}
 			}
 			if !needPrompt {
+				trackPasswordAnswer()
 				return ans, nil
 			}
 			if chFn == nil {
+				if !interactive {
+					return nil, errors.New("interactive SSH challenge disabled in background context")
+				}
 				// 无交互处理器时对剩余问题回退密码（兼容无 UI 单测环境）
 				for i := range questions {
 					if ans[i] == "" {
 						ans[i] = pw
 					}
 				}
+				trackPasswordAnswer()
 				return ans, nil
 			}
+			hsDeadline.Pause()
+			defer hsDeadline.Resume()
 			prompted, perr := chFn(ctx, AuthChallengeRequest{
 				HostID:      profile.ID,
 				HostName:    profile.Name,
@@ -728,43 +1146,62 @@ func (p *Pool) buildClientConfig(ctx context.Context, profile HostProfile, hostA
 					ans[i] = prompted[i]
 				}
 			}
+			trackPasswordAnswer()
 			return ans, nil
 		}))
 	}
 
 	addPassword := func() {
 		if pw != "" {
-			auths = append(auths, ssh.Password(pw))
+			auths = append(auths, ssh.PasswordCallback(func() (string, error) {
+				if tracker != nil {
+					tracker.lastAuthKind.Store(authKindPassword)
+				}
+				return pw, nil
+			}))
 		}
 	}
 
-	switch profile.AuthType {
-	case AuthKey:
-		if err := addPrivateKey(); err != nil {
-			return nil, nil, err
-		}
-		addAgent()
-		addPassword()
-		addKeyboardInteractive()
-	case AuthAgent:
-		addAgent()
-		_ = addPrivateKey()
-		addPassword()
-		addKeyboardInteractive()
-	case AuthKeyAndPassword:
-		if err := addPrivateKey(); err != nil {
-			return nil, nil, err
-		}
-		addPassword()
-		addKeyboardInteractive()
-	default:
+	if forcePasswordAuth {
 		addPassword()
 		addKeyboardInteractive()
 		_ = addPrivateKey()
 		addAgent()
+	} else {
+		switch profile.AuthType {
+		case AuthKey:
+			if err := addPrivateKey(); err != nil {
+				return nil, nil, err
+			}
+			addAgent()
+			addPassword()
+			addKeyboardInteractive()
+		case AuthAgent:
+			addAgent()
+			_ = addPrivateKey()
+			addPassword()
+			addKeyboardInteractive()
+		case AuthKeyAndPassword:
+			if err := addPrivateKey(); err != nil {
+				return nil, nil, err
+			}
+			addPassword()
+			addKeyboardInteractive()
+		default:
+			if pw != "" {
+				addPassword()
+				addKeyboardInteractive()
+				_ = addPrivateKey()
+				addAgent()
+			} else {
+				_ = addPrivateKey()
+				addAgent()
+				addKeyboardInteractive()
+			}
+		}
 	}
 
-	if len(auths) == 0 {
+	if len(auths) == 0 && !canPrompt {
 		closeAllClosers(closers)
 		return nil, nil, i18n.NewError("t_err_ssh_no_auth_method", "No usable SSH authentication method provided (configure password, private key, or start ssh-agent)", nil, nil)
 	}
@@ -775,16 +1212,49 @@ func (p *Pool) buildClientConfig(ctx context.Context, profile HostProfile, hostA
 	}
 
 	cfg := &ssh.ClientConfig{
+		Config: ssh.Config{
+			KeyExchanges: PreferredSSHKeyExchanges(),
+		},
 		User:            user,
 		Auth:            auths,
-		HostKeyCallback: p.tofuHostKeyCallback(ctx, profile, hostAddr),
+		HostKeyCallback: p.tofuHostKeyCallback(ctx, profile, hostAddr, hsDeadline),
 		Timeout:         profile.EffectiveConnectTimeout(),
+	}
+	if tracker != nil {
+		partialCount := 0
+		cfg.AuthCallback = func(state *ssh.ClientAuthContext) (ssh.AuthMethod, error) {
+			for _, method := range state.PartialSuccessMethods[partialCount:] {
+				if method == "password" || (method == "keyboard-interactive" && tracker.kbdSuppliedPassword.Load()) {
+					tracker.passwordAccepted.Store(true)
+				}
+			}
+			partialCount = len(state.PartialSuccessMethods)
+			// 回调只在认证未完成时触发；下一方法成功不能证明本次失败的密码有效。
+			tracker.lastAuthKind.Store(authKindNone)
+			tracker.kbdSuppliedPassword.Store(false)
+			return nil, nil
+		}
 	}
 	return cfg, closers, nil
 }
 
+// PreferredSSHKeyExchanges 返回优先使用后量子混合密钥交换（ML-KEM-768 + X25519）与现代椭圆曲线/SHA-256 套件的默认顺序，
+// 剔除已淘汰的 SHA-1 密钥交换以提升抗降级安全性。
+func PreferredSSHKeyExchanges() []string {
+	return []string{
+		ssh.KeyExchangeMLKEM768X25519,
+		"curve25519-sha256",
+		"curve25519-sha256@libssh.org",
+		"ecdh-sha2-nistp256",
+		"ecdh-sha2-nistp384",
+		"ecdh-sha2-nistp521",
+		"diffie-hellman-group14-sha256",
+		"diffie-hellman-group-exchange-sha256",
+	}
+}
+
 // tofuHostKeyCallback 实现 TOFU（默认首次静默信任，开启 ConfirmUnknownHostKey 时弹窗核验 SHA256 指纹，指纹突变或存储异常一律拒连防 MITM）
-func (p *Pool) tofuHostKeyCallback(ctx context.Context, profile HostProfile, hostAddr string) ssh.HostKeyCallback {
+func (p *Pool) tofuHostKeyCallback(ctx context.Context, profile HostProfile, hostAddr string, hsDeadline *handshakeDeadline) ssh.HostKeyCallback {
 	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 		fp := ssh.FingerprintSHA256(key)
 		pubStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
@@ -797,9 +1267,11 @@ func (p *Pool) tofuHostKeyCallback(ctx context.Context, profile HostProfile, hos
 			if !confirmReq {
 				return nil
 			}
-			if confirmFn == nil {
+			if confirmFn == nil || !InteractiveAuthEnabled(ctx) {
 				return i18n.NewError("t_err_ssh_hostkey_rejected", "Connection rejected: untrusted host fingerprint for {host}", i18n.Args{"host": hostAddr}, nil)
 			}
+			hsDeadline.Pause()
+			defer hsDeadline.Resume()
 			approved, cerr := confirmFn(ctx, HostKeyConfirmRequest{
 				HostID:      profile.ID,
 				HostName:    profile.Name,

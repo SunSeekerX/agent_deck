@@ -2,14 +2,19 @@ package ui
 
 import (
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"agent_deck/internal/core/config"
 	"agent_deck/internal/drivers/terminal/kit"
+	termtheme "agent_deck/internal/drivers/terminal/theme"
 	"agent_deck/internal/kit/i18n"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/terminal"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -20,28 +25,173 @@ type terminalThemeCatalogItem struct {
 	Source     string // builtin | ghostty | wt | iterm2 | alacritty | wezterm | kitty | vscode | xresources | custom
 	Featured   bool
 	IsDark     bool
-	Background ui.Color
-	Foreground ui.Color
-	Cursor     ui.Color
-	Swatches   [8]ui.Color
+	Background style.Color
+	Foreground style.Color
+	Cursor     style.Color
+	Swatches   [8]style.Color
 	Custom     *termkit.ColorScheme
 }
 
 // terminalAppearanceState 持有右侧滑出式「终端外观与配色中心」抽屉及导入弹窗状态
 type terminalAppearanceState struct {
-	Open            bool
-	Tab             int    // 0=配色方案, 1=文字与字体, 2=光标与交互
-	ThemeSearch     string
-	ThemeFilter     string // all | featured | custom | dark | light
-	DualSlot        string // light | dark（日夜独立双配色模式下当前正在挑选的槽位）
-	FontSearch      string
-	FontOnlyMono    bool
-	ImportModalOpen bool
-	ImportNameDraft string
-	ImportTextDraft string
-	ImportErr       string
-	ThemeListState  ui.ListState
-	FontListState   ui.ListState
+	Open                  bool
+	Tab                   int // 0=配色方案, 1=文字与字体, 2=光标与交互
+	ThemeSearch           string
+	ThemeFilter           string // all | featured | custom | dark | light
+	DualSlot              string // light | dark（日夜独立双配色模式下当前正在挑选的槽位）
+	FontSearch            string
+	FontOnlyMono          bool
+	ScrollbackCustomDraft string
+	ImportModalOpen       bool
+	ImportNameDraft       string
+	ImportTextDraft       string
+	ImportErr             string
+
+	KeybindFormOpen    bool
+	KeybindEditID      string
+	KeybindKeysDraft   string
+	KeybindActionDraft string
+	KeybindInputDraft  string
+	KeybindLabelDraft  string
+	KeybindCapturing   bool
+	KeybindCaptureH    ui.Element
+	KeybindErr         string
+
+	PreviewTerm      *terminal.Terminal
+	PreviewConn      *appearancePreviewConn
+	PreviewScrollbar *termkit.ScrollbarTracker
+	PreviewFailed    bool
+}
+
+// appearancePreviewConn 是外观抽屉实时真终端预览用的只读内存 VT 流（零子进程、零磁盘开销）。
+type appearancePreviewConn struct {
+	mu      sync.Mutex
+	pending []byte
+	closed  chan struct{}
+	isDone  bool
+}
+
+func newAppearancePreviewConn(initial []byte) *appearancePreviewConn {
+	cp := make([]byte, len(initial))
+	copy(cp, initial)
+	return &appearancePreviewConn{
+		pending: cp,
+		closed:  make(chan struct{}),
+	}
+}
+
+func (c *appearancePreviewConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	if len(c.pending) > 0 {
+		n := copy(p, c.pending)
+		c.pending = c.pending[n:]
+		c.mu.Unlock()
+		return n, nil
+	}
+	done := c.closed
+	c.mu.Unlock()
+	<-done
+	return 0, io.EOF
+}
+
+func (c *appearancePreviewConn) Write(p []byte) (int, error) { return len(p), nil }
+func (c *appearancePreviewConn) Resize(_, _ int) error       { return nil }
+func (c *appearancePreviewConn) Close() error {
+	c.mu.Lock()
+	if !c.isDone {
+		c.isDone = true
+		close(c.closed)
+	}
+	c.mu.Unlock()
+	return nil
+}
+
+const appearanceLivePreviewSampleANSI = "" +
+	"\x1b[90m[03:18:01] Starting AgentDeck GPU VT preview (scrollback enabled)...\x1b[0m\r\n" +
+	"\x1b[36mINFO\x1b[0m  workspace loaded: \x1b[1mD:\\code\\ssx\\agent_deck\x1b[0m (52 projects)\r\n" +
+	"\x1b[36mINFO\x1b[0m  storage hub ready: Turso + Pebble v2 + DuckDB 2.0 + Zvec (87ms)\r\n" +
+	"\x1b[36mINFO\x1b[0m  conpty.dll loaded with grapheme width support\r\n" +
+	"\x1b[32mPASS\x1b[0m  TestArchGuardFourLayerDAG (0.04s)\r\n" +
+	"\x1b[32mPASS\x1b[0m  TestVirtualizedSidebarTreeZeroJump (0.12s)\r\n" +
+	"\x1b[32mPASS\x1b[0m  TestTerminalScrollbarConfigSync (0.05s)\r\n" +
+	"\x1b[33mWARN\x1b[0m  optional plugin cache warmed in background\r\n" +
+	"\x1b[90m──────────────────────────────────────────────────────────\x1b[0m\r\n" +
+	"\x1b[1;32mssx@win\x1b[0m \x1b[1;34m~/agent_deck\x1b[0m \x1b[35m(main)\x1b[0m $ git diff --stat\r\n" +
+	"\x1b[32m+ func HotSwapConPTY() error { return conn.Restart() }\x1b[0m\r\n" +
+	"\x1b[31m- // legacy 400ms polling recorder removed\x1b[0m\r\n" +
+	"\x1b[33mWARN\x1b[0m \x1b[31mERR\x1b[0m \x1b[36mINFO\x1b[0m \x1b[92m✓\x1b[0m \x1b[1mOSC 133 · GPU Live Preview\x1b[0m  " +
+	"\x1b[40m  \x1b[41m  \x1b[42m  \x1b[43m  \x1b[44m  \x1b[45m  \x1b[46m  \x1b[47m  \x1b[0m\r\n" +
+	"\x1b[35mPS>\x1b[0m "
+
+func (m *Module) ensureAppearancePreviewTerminal() *terminal.Terminal {
+	if m.disableDesktop() || m.isDemo() {
+		return nil
+	}
+	ap := &m.ws.Appearance
+	if ap.PreviewTerm != nil {
+		return ap.PreviewTerm
+	}
+	if ap.PreviewFailed {
+		return nil
+	}
+	conn := newAppearancePreviewConn([]byte(appearanceLivePreviewSampleANSI))
+	previewTracker := termkit.NewScrollbarTracker()
+	previewTracker.FeedBytes([]byte(appearanceLivePreviewSampleANSI))
+	lightTh, darkTh := m.resolveTerminalThemes()
+	cfg := m.cfg()
+	term, err := terminal.New(terminal.Options{
+		Conn:            conn,
+		NoExitMessage:   true,
+		Font:            m.resolveTerminalFont(),
+		Theme:           lightTh,
+		DarkTheme:       darkTh,
+		Cursor:          m.resolveTerminalCursorStyle(),
+		NoBlink:         cfg.Terminal.CursorNoBlink,
+		Scrollback:      64 << 10,
+		Padding:         terminal.Padding{X: 8, Y: 6},
+		PaddingColor:    terminal.PaddingExtend,
+		MinimumContrast: m.resolveTerminalContrast(),
+		OnScroll: func(rows int) bool {
+			previewTracker.ObserveWheelScroll(rows)
+			return false
+		},
+	})
+	if err != nil {
+		_ = conn.Close()
+		ap.PreviewFailed = true
+		return nil
+	}
+	ap.PreviewConn = conn
+	ap.PreviewScrollbar = previewTracker
+	ap.PreviewTerm = term
+	return term
+}
+
+func (m *Module) syncAppearancePreviewTerminal() {
+	term := m.ws.Appearance.PreviewTerm
+	if term == nil {
+		return
+	}
+	lightTh, darkTh := m.resolveTerminalThemes()
+	term.SetTheme(lightTh, darkTh)
+	term.SetFont(m.resolveTerminalFont())
+	term.SetMinimumContrast(m.resolveTerminalContrast())
+	sm := m.cfg().Terminal.EffectiveScrollMultiplier()
+	term.SetScrollMultiplier(terminal.ScrollMultiplier{Precision: sm, Discrete: sm})
+}
+
+func (m *Module) closeAppearancePreviewTerminal() {
+	ap := &m.ws.Appearance
+	if ap.PreviewTerm != nil {
+		_ = ap.PreviewTerm.Close()
+		ap.PreviewTerm = nil
+	}
+	if ap.PreviewConn != nil {
+		_ = ap.PreviewConn.Close()
+		ap.PreviewConn = nil
+	}
+	ap.PreviewScrollbar = nil
+	ap.PreviewFailed = false
 }
 
 var featuredGhosttyThemeNames = map[string]bool{
@@ -83,68 +233,16 @@ var featuredGhosttyThemeNames = map[string]bool{
 	"Flexoki Light":                  true,
 }
 
-func colorFromHexOr(hex string, fallback ui.Color) ui.Color {
-	if r, g, b, ok := termkit.ParseHexRGB(hex); ok {
-		return ui.RGB(r, g, b)
-	}
-	return fallback
-}
-
-func isDarkUIColor(c ui.Color) bool {
-	return 299*int(c.R)+587*int(c.G)+114*int(c.B) < 128000
+func isDarkUIColor(c style.Color) bool {
+	return termtheme.IsDarkColor(c)
 }
 
 func colorSchemeToTerminalTheme(s termkit.ColorScheme) *terminal.Theme {
-	base := agentDeckDarkTerminalTheme()
-	if !s.IsDark {
-		base = agentDeckLightTerminalTheme()
-	}
-	th := *base
-	th.Background = colorFromHexOr(s.Background, base.Background)
-	th.Foreground = colorFromHexOr(s.Foreground, base.Foreground)
-	if s.Cursor != "" {
-		th.Cursor = colorFromHexOr(s.Cursor, base.Cursor)
-	}
-	if s.CursorText != "" {
-		th.CursorText = colorFromHexOr(s.CursorText, base.CursorText)
-	}
-	if s.Selection != "" {
-		c := colorFromHexOr(s.Selection, base.Selection)
-		th.Selection = ui.RGBA(c.R, c.G, c.B, 0.32)
-	}
-	if s.SelectionText != "" {
-		th.SelectionText = colorFromHexOr(s.SelectionText, base.SelectionText)
-	}
-	for i := range 16 {
-		if s.Palette[i] != "" {
-			th.Palette[i] = colorFromHexOr(s.Palette[i], base.Palette[i])
-		}
-	}
-	return &th
+	return termtheme.ColorSchemeToTerminalTheme(s)
 }
 
 func terminalThemeToColorScheme(id, name, source string, th *terminal.Theme) termkit.ColorScheme {
-	toHex := func(c ui.Color) string {
-		if c.A == 0 {
-			return ""
-		}
-		return fmt.Sprintf("#%02X%02X%02X", c.R, c.G, c.B)
-	}
-	var s termkit.ColorScheme
-	s.ID = id
-	s.Name = name
-	s.Source = source
-	s.Background = toHex(th.Background)
-	s.Foreground = toHex(th.Foreground)
-	s.Cursor = toHex(th.Cursor)
-	s.CursorText = toHex(th.CursorText)
-	s.Selection = toHex(th.Selection)
-	s.SelectionText = toHex(th.SelectionText)
-	for i := range 16 {
-		s.Palette[i] = toHex(th.Palette[i])
-	}
-	s.IsDark = isDarkUIColor(th.Background)
-	return s
+	return termtheme.TerminalThemeToColorScheme(id, name, source, th)
 }
 
 func catalogItemFromTerminalTheme(id, name, source string, featured bool, th *terminal.Theme, custom *termkit.ColorScheme) terminalThemeCatalogItem {
@@ -152,7 +250,7 @@ func catalogItemFromTerminalTheme(id, name, source string, featured bool, th *te
 	if cursor.A == 0 {
 		cursor = th.Foreground
 	}
-	sw := [8]ui.Color{
+	sw := [8]style.Color{
 		th.Palette[1], th.Palette[2], th.Palette[3], th.Palette[4],
 		th.Palette[5], th.Palette[6], th.Palette[9], th.Palette[12],
 	}
@@ -216,8 +314,12 @@ func (m *Module) loadCustomTerminalSchemes() {
 	m.ws.ThemeCatalog = nil
 }
 
+var saveCustomSchemesAtomicFn = termkit.SaveCustomSchemesAtomic
+
 func (m *Module) saveCustomTerminalSchemesAsync() {
 	if !m.writable() || m.isDemo() {
+		// Demo 或只读模式无磁盘写入，直接广播通知
+		m.publishConfigChanged("terminal_themes")
 		return
 	}
 	path := m.ws.CustomSchemesPath
@@ -226,16 +328,16 @@ func (m *Module) saveCustomTerminalSchemesAsync() {
 		m.ws.CustomSchemesPath = path
 	}
 	if path == "" {
+		m.publishConfigChanged("terminal_themes")
+		return
+	}
+	m.registerSaveParticipants()
+	q := m.themesSavePart.Queue()
+	if q == nil {
 		return
 	}
 	copied := append([]termkit.ColorScheme(nil), m.ws.CustomSchemes...)
-	go func() {
-		if err := termkit.SaveCustomSchemesAtomic(path, copied); err != nil {
-			m.updateUI(func() {
-				m.toast(i18n.T("t_terminal_toast_save_custom_themes_failed"), i18n.FormatError(err), "error")
-			})
-		}
-	}()
+	q.Enqueue(customSchemesSavePayload{path: path, list: copied}, 0)
 }
 
 // ensureThemeCatalogBuilt 懒构建并缓存「内置护眼 + 自定义导入 + 全部 Ghostty 主题」完整色卡目录
@@ -246,7 +348,7 @@ func (m *Module) ensureThemeCatalogBuilt() []terminalThemeCatalogItem {
 	ghosttyNames := terminal.GhosttyThemes()
 	items := make([]terminalThemeCatalogItem, 0, len(ghosttyNames)+len(m.ws.CustomSchemes)+2)
 
-	items = append(items, catalogItemFromTerminalTheme("auto", "AgentDeck Eye-Care Dark", "builtin", true, agentDeckDarkTerminalTheme(), nil))
+	items = append(items, catalogItemFromTerminalTheme("auto:dark", "AgentDeck Eye-Care Dark", "builtin", true, agentDeckDarkTerminalTheme(), nil))
 	items = append(items, catalogItemFromTerminalTheme("auto:light", "AgentDeck Eye-Care Light", "builtin", true, agentDeckLightTerminalTheme(), nil))
 
 	for i := range m.ws.CustomSchemes {
@@ -300,6 +402,7 @@ func (m *Module) ensureSystemFontsLoaded(force bool) {
 			m.ws.SystemFonts = fonts
 			m.ws.FontsLoaded = true
 			m.ws.FontsLoading = false
+			m.bumpAppear()
 		})
 	}()
 }
@@ -330,126 +433,59 @@ func (m *Module) OpenTerminalAppearanceDrawer(tab int) {
 	m.ensureTerminalAppearanceReady()
 }
 
-func (m *Module) resolveSingleTerminalTheme(id string, fallbackDark bool) *terminal.Theme {
-	trimmed := strings.TrimSpace(id)
-	if trimmed == "" || strings.EqualFold(trimmed, "auto") {
-		if fallbackDark {
-			return agentDeckDarkTerminalTheme()
-		}
-		return agentDeckLightTerminalTheme()
-	}
-	if strings.EqualFold(trimmed, "auto:light") {
-		return agentDeckLightTerminalTheme()
-	}
-	if strings.EqualFold(trimmed, "auto:dark") {
-		return agentDeckDarkTerminalTheme()
-	}
-	for _, sc := range m.ws.CustomSchemes {
-		if strings.EqualFold(sc.ID, trimmed) || strings.EqualFold(sc.Name, trimmed) {
-			return colorSchemeToTerminalTheme(sc)
-		}
-	}
-	if gt, err := terminal.GhosttyTheme(trimmed); err == nil && gt != nil {
-		return gt
-	}
-	if fallbackDark {
-		return agentDeckDarkTerminalTheme()
-	}
-	return agentDeckLightTerminalTheme()
+// OpenAppearanceDrawer 实现 host.TerminalAppearancePort。
+func (m *Module) OpenAppearanceDrawer(tab int) {
+	m.OpenTerminalAppearanceDrawer(tab)
 }
 
-// applyBrightnessToTerminalTheme 按全局界面亮度百分比（70..130，100 为原样）同步调节终端配色明暗层次，
-// 始终克隆主题值，绝不修改 Ghostty 共享配色对象，确保日夜均保持清晰对比度。
-func applyBrightnessToTerminalTheme(src *terminal.Theme, brightness int) *terminal.Theme {
-	if src == nil {
-		return nil
-	}
-	brightness = appcfg.ClampThemeBrightness(brightness)
-	if brightness == appcfg.DefaultThemeBrightness {
-		return src
-	}
-
-	th := *src
-	delta := float32(brightness-100) / 100.0 // [-0.30, +0.30]
-	white := ui.RGB(255, 255, 255)
-	deepBlack := ui.RGB(3, 4, 7)
-	shift := func(c, target ui.Color, t float32) ui.Color {
-		if c.A == 0 || t <= 0 {
-			return c
-		}
-		if t > 0.92 {
-			t = 0.92
-		}
-		a := c.A
-		out := c.Mix(target, t)
-		out.A = a
-		return out
-	}
-
-	if isDarkUIColor(th.Background) {
-		if delta < 0 {
-			mag := -delta
-			th.Background = shift(th.Background, deepBlack, mag*1.90)
-			th.Foreground = shift(th.Foreground, th.Background, mag*0.26)
-			th.Cursor = shift(th.Cursor, deepBlack, mag*0.30)
-			th.CursorText = shift(th.CursorText, deepBlack, mag*0.40)
-			for i := range 16 {
-				th.Palette[i] = shift(th.Palette[i], deepBlack, mag*0.34)
-			}
-		} else {
-			mag := delta
-			liftTarget := ui.RGB(190, 200, 215).Mix(th.Foreground, 0.32)
-			th.Background = shift(th.Background, liftTarget, mag*0.50)
-			th.Foreground = shift(th.Foreground, white, mag*0.35)
-			th.Cursor = shift(th.Cursor, white, mag*0.28)
-			for i := range 16 {
-				th.Palette[i] = shift(th.Palette[i], white, mag*0.25)
-			}
-		}
-	} else {
-		if delta < 0 {
-			mag := -delta
-			dimTarget := ui.RGB(22, 26, 36).Mix(th.Foreground, 0.22)
-			th.Background = shift(th.Background, dimTarget, mag*0.85)
-			th.Foreground = shift(th.Foreground, deepBlack, mag*0.20)
-			th.Cursor = shift(th.Cursor, deepBlack, mag*0.22)
-			for i := range 16 {
-				th.Palette[i] = shift(th.Palette[i], deepBlack, mag*0.22)
-			}
-		} else {
-			mag := delta
-			th.Background = shift(th.Background, white, mag*1.95)
-		}
-	}
-	return &th
+func (m *Module) resolveSingleTerminalTheme(id string, fallbackDark bool) *terminal.Theme {
+	return termtheme.ResolveSingle(id, fallbackDark, m.ws.CustomSchemes)
 }
 
 func (m *Module) resolveTerminalThemes() (light, dark *terminal.Theme) {
+	return m.themeCache.Resolve(m.cfg(), m.ws.CustomSchemes, m.customSchemesRev)
+}
+
+func (m *Module) activeTerminalBackground(appDark bool) style.Color {
+	lightTh, darkTh := m.resolveTerminalThemes()
+	return termtheme.Active(lightTh, darkTh, appDark).Background
+}
+
+func (m *Module) activeTerminalForeground(appDark bool) style.Color {
+	lightTh, darkTh := m.resolveTerminalThemes()
+	return termtheme.Active(lightTh, darkTh, appDark).Foreground
+}
+
+func (m *Module) captureAppliedAppearanceFingerprints() {
 	cfg := m.cfg()
-	brightness := cfg.EffectiveThemeBrightness()
-	mode := strings.ToLower(strings.TrimSpace(cfg.Terminal.ThemeMode))
-	switch mode {
-	case "dual":
-		light = m.resolveSingleTerminalTheme(cfg.Terminal.LightThemePreset, false)
-		dark = m.resolveSingleTerminalTheme(cfg.Terminal.DarkThemePreset, true)
-	case "single":
-		id := strings.TrimSpace(cfg.Terminal.ThemePreset)
-		if id == "" || strings.EqualFold(id, "auto") {
-			light, dark = agentDeckLightTerminalTheme(), agentDeckDarkTerminalTheme()
-		} else {
-			th := m.resolveSingleTerminalTheme(id, true)
-			light, dark = th, th
-		}
-	default:
-		id := strings.TrimSpace(cfg.Terminal.ThemePreset)
-		if id != "" && !strings.EqualFold(id, "auto") {
-			th := m.resolveSingleTerminalTheme(id, true)
-			light, dark = th, th
-		} else {
-			light, dark = agentDeckLightTerminalTheme(), agentDeckDarkTerminalTheme()
-		}
+	m.lastThemeFP = cfg.Terminal.ThemeFingerprint(cfg.EffectiveThemeBrightness())
+	m.lastFontFP = cfg.Terminal.FontFingerprint()
+	m.lastCursorFP = cfg.Terminal.CursorFingerprint()
+	m.lastInterFP = cfg.Terminal.InteractionFingerprint()
+}
+
+func (m *Module) syncAppearanceOnConfigChange(reason string) {
+	cfg := m.cfg()
+	themeFP := cfg.Terminal.ThemeFingerprint(cfg.EffectiveThemeBrightness())
+	fontFP := cfg.Terminal.FontFingerprint()
+	cursorFP := cfg.Terminal.CursorFingerprint()
+	interFP := cfg.Terminal.InteractionFingerprint()
+
+	if reason == "terminal_themes" {
+		m.themeCache.Invalidate()
+		m.ApplyTerminalThemeToAll()
+	} else if themeFP != m.lastThemeFP {
+		m.ApplyTerminalThemeToAll()
 	}
-	return applyBrightnessToTerminalTheme(light, brightness), applyBrightnessToTerminalTheme(dark, brightness)
+	if fontFP != m.lastFontFP {
+		m.ApplyTerminalFontToAll()
+	}
+	if interFP != m.lastInterFP {
+		m.ApplyTerminalInteractionOnlyToAll()
+	}
+	if cursorFP != m.lastCursorFP {
+		m.ApplyTerminalCursorToAll()
+	}
 }
 
 func (m *Module) resolveTerminalFont() terminal.Font {
@@ -464,7 +500,7 @@ func (m *Module) resolveTerminalFont() terminal.Font {
 	}
 	sz := cfg.Terminal.FontSize
 	if sz < 10 || sz > 24 {
-		sz = 13.5
+		sz = appcfg.DefaultTerminalFontSize
 	}
 	weight := cfg.Terminal.FontWeight
 	if weight < 100 || weight > 900 {
@@ -553,6 +589,7 @@ func (m *Module) resolveTerminalContrast() float32 {
 
 // ApplyTerminalCursorToAll 通过标准 DECSCUSR 序列向运行中终端实时更新光标形状与闪烁状态
 func (m *Module) ApplyTerminalCursorToAll() {
+	m.lastCursorFP = m.cfg().Terminal.CursorFingerprint()
 	noBlink := m.cfg().Terminal.CursorNoBlink
 	var code byte
 	switch m.resolveTerminalCursorStyle() {
@@ -583,49 +620,68 @@ func (m *Module) ApplyTerminalCursorToAll() {
 			}
 		}
 	}
+	if m.ws.Appearance.PreviewTerm != nil {
+		m.ws.Appearance.PreviewTerm.Feed(seq)
+	}
 }
 
-// ApplyTerminalInteractionToAll 将对比度、选中即复制与光标样式实时同步到所有已打开终端
-func (m *Module) ApplyTerminalInteractionToAll() {
+// ApplyTerminalInteractionOnlyToAll 仅将对比度、滚轮倍率与选中即复制实时同步到所有已打开终端（不向 PTY 重复发送光标序列）。
+func (m *Module) ApplyTerminalInteractionOnlyToAll() {
+	m.lastInterFP = m.cfg().Terminal.InteractionFingerprint()
 	mc := m.resolveTerminalContrast()
 	cos := m.resolveTerminalCopyOnSelect()
+	sm := m.cfg().Terminal.EffectiveScrollMultiplier()
+	scrollMult := terminal.ScrollMultiplier{Precision: sm, Discrete: sm}
 	for _, s := range m.allManagedTerminalSessions() {
 		for _, p := range s.Panes {
 			if p != nil && p.Term != nil {
 				p.Term.SetMinimumContrast(mc)
 				p.Term.SetCopyOnSelect(cos)
+				p.Term.SetScrollMultiplier(scrollMult)
 			}
 		}
 	}
+	m.syncAppearancePreviewTerminal()
+}
+
+// ApplyTerminalInteractionToAll 将对比度、选中即复制与光标样式实时同步到所有已打开终端
+func (m *Module) ApplyTerminalInteractionToAll() {
+	m.ApplyTerminalInteractionOnlyToAll()
 	m.ApplyTerminalCursorToAll()
 }
 
-// ApplyTerminalThemeSelection 根据当前模式（auto/single/dual）应用选中的配色 ID
+// ApplyTerminalThemeSelection 根据当前模式（auto/dark/light/dual/single）应用选中的配色 ID。
+// 选中暗色配色自动切为始终暗色（dark），选中浅色配色自动切为始终浅色（light），日夜双配色模式则写入对应槽位。
 func (m *Module) ApplyTerminalThemeSelection(themeID string) {
 	dualSlot := m.ws.Appearance.DualSlot
+	resolved := m.resolveSingleTerminalTheme(themeID, true)
+	isDark := resolved != nil && termtheme.IsDarkColor(resolved.Background)
 	m.updateCfg(func(cfg *appcfg.Config) {
-		if strings.EqualFold(themeID, "auto") && cfg.Terminal.ThemeMode != "dual" {
-			cfg.Terminal.ThemeMode = "auto"
-			cfg.Terminal.ThemePreset = "auto"
-		} else if cfg.Terminal.ThemeMode == "dual" {
+		if cfg.Terminal.NormalizedThemeMode() == "dual" {
 			if dualSlot == "light" {
 				cfg.Terminal.LightThemePreset = themeID
 			} else {
 				cfg.Terminal.DarkThemePreset = themeID
 			}
+			return
+		}
+		cfg.Terminal.ThemePreset = themeID
+		if isDark {
+			cfg.Terminal.ThemeMode = "dark"
+			cfg.Terminal.DarkThemePreset = themeID
 		} else {
-			cfg.Terminal.ThemeMode = "single"
-			cfg.Terminal.ThemePreset = themeID
+			cfg.Terminal.ThemeMode = "light"
+			cfg.Terminal.LightThemePreset = themeID
 		}
 	})
 	m.ApplyTerminalThemeToAll()
-	m.saveConfigAsync()
+	m.saveTerminalConfigAndNotify("terminal_appearance")
 }
 
 // terminalThemeDisplayName 按当前语言返回配色方案展示名（保留 Ghostty 专业主题原名，本地化内置护眼方案）
 func terminalThemeDisplayName(it terminalThemeCatalogItem) string {
 	switch strings.ToLower(strings.TrimSpace(it.ID)) {
-	case "auto":
+	case "auto", "auto:dark":
 		return i18n.T("t_terminal_theme_builtin_dark")
 	case "auto:light":
 		return i18n.T("t_terminal_theme_builtin_light")
@@ -732,6 +788,8 @@ func (m *Module) ImportSchemesFromText(rawText, nameHint string) error {
 func (m *Module) commitImportedSchemes(incoming []termkit.ColorScheme, sourceDesc string, applyFirst bool) {
 	merged, added, updated := termkit.MergeColorSchemes(m.ws.CustomSchemes, incoming)
 	m.ws.CustomSchemes = merged
+	m.customSchemesRev++
+	m.themeCache.Invalidate()
 	m.ws.ThemeCatalog = nil
 	m.ensureThemeCatalogBuilt()
 	m.saveCustomTerminalSchemesAsync()
@@ -768,6 +826,8 @@ func (m *Module) DeleteCustomTerminalScheme(id string) {
 		return
 	}
 	m.ws.CustomSchemes = kept
+	m.customSchemesRev++
+	m.themeCache.Invalidate()
 	m.ws.ThemeCatalog = nil
 	m.ensureThemeCatalogBuilt()
 	m.updateCfg(func(cfg *appcfg.Config) {
@@ -776,21 +836,25 @@ func (m *Module) DeleteCustomTerminalScheme(id string) {
 			cfg.Terminal.ThemeMode = "auto"
 		}
 		if strings.EqualFold(cfg.Terminal.LightThemePreset, id) {
-			cfg.Terminal.LightThemePreset = "auto"
+			cfg.Terminal.LightThemePreset = "auto:light"
 		}
 		if strings.EqualFold(cfg.Terminal.DarkThemePreset, id) {
-			cfg.Terminal.DarkThemePreset = "auto"
+			cfg.Terminal.DarkThemePreset = "auto:dark"
 		}
 	})
 	m.ApplyTerminalThemeToAll()
-	m.saveConfigAsync()
+	m.saveTerminalConfigAndNotify("terminal_appearance")
 	m.saveCustomTerminalSchemesAsync()
 	m.toast(i18n.T("t_terminal_toast_custom_theme_deleted"), "", "info")
 }
 
 func (m *Module) currentThemeLabel() string {
 	cfg := m.cfg()
-	switch cfg.Terminal.ThemeMode {
+	switch cfg.Terminal.NormalizedThemeMode() {
+	case "dark":
+		return i18n.T("t_terminal_theme_mode_dark") + " · " + shortThemeName(cfg.Terminal.DarkThemePreset)
+	case "light":
+		return i18n.T("t_terminal_theme_mode_light") + " · " + shortThemeName(cfg.Terminal.LightThemePreset)
 	case "dual":
 		return i18n.Tf("t_terminal_theme_dual_summary", i18n.Args{
 			"light": shortThemeName(cfg.Terminal.LightThemePreset),
@@ -815,4 +879,257 @@ func shortThemeName(id string) string {
 		return i18n.T("t_terminal_theme_short_dark")
 	}
 	return strings.TrimPrefix(s, "custom:")
+}
+
+// --- 自定义终端快捷键 CRUD 与 Windows Terminal 导入 ---
+
+// OpenNewTerminalKeybindingForm 打开新增自定义终端快捷键内联表单。
+func (m *Module) OpenNewTerminalKeybindingForm() {
+	ap := &m.ws.Appearance
+	ap.KeybindFormOpen = true
+	ap.KeybindEditID = ""
+	ap.KeybindKeysDraft = ""
+	ap.KeybindActionDraft = termkit.KeyActionInsertNewline
+	ap.KeybindInputDraft = `\x1b\r`
+	ap.KeybindLabelDraft = ""
+	ap.KeybindCapturing = false
+	ap.KeybindErr = ""
+}
+
+// OpenEditTerminalKeybindingForm 载入指定快捷键规则到编辑草稿。
+func (m *Module) OpenEditTerminalKeybindingForm(kb appcfg.TerminalKeybinding) {
+	ap := &m.ws.Appearance
+	ap.KeybindFormOpen = true
+	ap.KeybindEditID = kb.ID
+	ap.KeybindKeysDraft = termkit.FormatKeyChordLabel(kb.Keys)
+	if ap.KeybindKeysDraft == "" {
+		ap.KeybindKeysDraft = kb.Keys
+	}
+	ap.KeybindActionDraft = kb.Action
+	if ap.KeybindActionDraft == "" {
+		ap.KeybindActionDraft = termkit.KeyActionSendInput
+	}
+	if ap.KeybindActionDraft == termkit.KeyActionMultipleActions {
+		ap.KeybindInputDraft = strings.Join(kb.Actions, ", ")
+	} else {
+		ap.KeybindInputDraft = termkit.EncodeSendInputDisplay(string(termkit.DecodeSendInput(kb.Input)))
+	}
+	ap.KeybindLabelDraft = kb.Label
+	ap.KeybindCapturing = false
+	ap.KeybindErr = ""
+}
+
+// ApplyTerminalKeybindingPreset 将常用模板快速填入表单草稿。
+func (m *Module) ApplyTerminalKeybindingPreset(keys, action, inputDisplay, label string) {
+	ap := &m.ws.Appearance
+	ap.KeybindFormOpen = true
+	ap.KeybindKeysDraft = keys
+	ap.KeybindActionDraft = action
+	ap.KeybindInputDraft = inputDisplay
+	ap.KeybindLabelDraft = label
+	ap.KeybindCapturing = false
+	ap.KeybindErr = ""
+}
+
+// SaveTerminalKeybindingDraft 校验快捷键冲突并保存当前新增/编辑中的终端快捷键规则。
+func (m *Module) SaveTerminalKeybindingDraft() bool {
+	return m.saveTerminalKeybindingDraftInternal(false)
+}
+
+func (m *Module) saveTerminalKeybindingDraftInternal(forceOverwrite bool) bool {
+	ap := &m.ws.Appearance
+	chord, ok := termkit.ParseKeyChord(ap.KeybindKeysDraft)
+	if !ok {
+		ap.KeybindErr = i18n.T("t_terminal_kb_err_invalid_keys")
+		return false
+	}
+	action := strings.ToLower(strings.TrimSpace(ap.KeybindActionDraft))
+	if !termkit.IsValidTerminalKeyAction(action) {
+		action = termkit.KeyActionSendInput
+	}
+	inputVal := ""
+	var subActions []string
+	if action == termkit.KeyActionSendInput {
+		decoded := termkit.DecodeSendInput(ap.KeybindInputDraft)
+		if len(decoded) == 0 {
+			ap.KeybindErr = i18n.T("t_terminal_kb_err_empty_input")
+			return false
+		}
+		inputVal = termkit.EncodeSendInputDisplay(string(decoded))
+	} else if action == termkit.KeyActionMultipleActions {
+		for _, part := range strings.Split(ap.KeybindInputDraft, ",") {
+			tok := strings.ToLower(strings.TrimSpace(part))
+			if tok != "" && termkit.IsValidTerminalKeyAction(tok) && tok != termkit.KeyActionMultipleActions {
+				subActions = append(subActions, tok)
+			}
+		}
+		if len(subActions) == 0 {
+			ap.KeybindErr = i18n.T("t_terminal_kb_err_empty_input")
+			return false
+		}
+	}
+	normKeys := chord.String()
+	editID := strings.TrimSpace(ap.KeybindEditID)
+	if !forceOverwrite {
+		if conflict, hasConflict := termkit.FindKeybindingConflict(m.cfg().Terminal.Keybindings, normKeys, editID); hasConflict {
+			m.ws.KeybindConflict = keybindConflictModalState{
+				Open:           true,
+				KeysLabel:      termkit.FormatKeyChordLabel(normKeys),
+				ExistingAction: terminalKeyActionLabel(conflict.Action),
+			}
+			return false
+		}
+	}
+	label := strings.TrimSpace(ap.KeybindLabelDraft)
+	if editID == "" {
+		editID = fmt.Sprintf("kb_%d", time.Now().UnixNano())
+	}
+
+	m.updateCfg(func(ac *appcfg.Config) {
+		ac.Terminal.KeybindingsInitialized = true
+		existing := append([]appcfg.TerminalKeybinding(nil), ac.Terminal.Keybindings...)
+		out := make([]appcfg.TerminalKeybinding, 0, len(existing)+1)
+		updated := false
+		for _, item := range existing {
+			if item.ID == editID {
+				item.Keys = normKeys
+				item.Action = action
+				item.Input = inputVal
+				item.Actions = subActions
+				item.Label = label
+				out = append(out, item)
+				updated = true
+				continue
+			}
+			// 避免同一按键组合出现两条重复规则
+			if c2, ok2 := termkit.ParseKeyChord(item.Keys); ok2 && c2.String() == normKeys {
+				if !updated {
+					item.Keys = normKeys
+					item.Action = action
+					item.Input = inputVal
+					item.Actions = subActions
+					if label != "" {
+						item.Label = label
+					}
+					item.Disabled = false
+					out = append(out, item)
+					updated = true
+				}
+				continue
+			}
+			out = append(out, item)
+		}
+		if !updated {
+			out = append(out, appcfg.TerminalKeybinding{
+				ID:       editID,
+				Keys:     normKeys,
+				Action:   action,
+				Input:    inputVal,
+				Actions:  subActions,
+				Label:    label,
+				Disabled: false,
+			})
+		}
+		ac.Terminal.Keybindings = out
+	})
+	m.saveTerminalConfigAndNotify("terminal_appearance")
+	ap.KeybindFormOpen = false
+	ap.KeybindCapturing = false
+	ap.KeybindErr = ""
+	m.toast(i18n.T("t_terminal_kb_toast_saved"), termkit.FormatKeyChordLabel(normKeys), "success")
+	return true
+}
+
+// ToggleTerminalKeybinding 切换单条终端快捷键的启用状态。
+func (m *Module) ToggleTerminalKeybinding(id string, enabled bool) {
+	m.updateCfg(func(ac *appcfg.Config) {
+		ac.Terminal.KeybindingsInitialized = true
+		list := append([]appcfg.TerminalKeybinding(nil), ac.Terminal.Keybindings...)
+		for i := range list {
+			if list[i].ID == id {
+				list[i].Disabled = !enabled
+				break
+			}
+		}
+		ac.Terminal.Keybindings = list
+	})
+	m.saveTerminalConfigAndNotify("terminal_appearance")
+}
+
+// DeleteTerminalKeybinding 删除一条自定义终端快捷键。
+func (m *Module) DeleteTerminalKeybinding(id string) {
+	m.updateCfg(func(ac *appcfg.Config) {
+		ac.Terminal.KeybindingsInitialized = true
+		kept := make([]appcfg.TerminalKeybinding, 0, len(ac.Terminal.Keybindings))
+		for _, item := range ac.Terminal.Keybindings {
+			if item.ID == id {
+				continue
+			}
+			kept = append(kept, item)
+		}
+		ac.Terminal.Keybindings = kept
+	})
+	if m.ws.Appearance.KeybindEditID == id {
+		m.ws.Appearance.KeybindFormOpen = false
+		m.ws.Appearance.KeybindEditID = ""
+		m.ws.Appearance.KeybindCapturing = false
+	}
+	m.saveTerminalConfigAndNotify("terminal_appearance")
+	m.toast(i18n.T("t_terminal_kb_toast_deleted"), "", "info")
+}
+
+// ResetDefaultTerminalKeybindings 恢复默认终端快捷键（内置 Shift+Enter 换行）。
+func (m *Module) ResetDefaultTerminalKeybindings() {
+	m.updateCfg(func(ac *appcfg.Config) {
+		ac.Terminal.KeybindingsInitialized = true
+		ac.Terminal.Keybindings = appcfg.DefaultTerminalKeybindings()
+	})
+	m.ws.Appearance.KeybindFormOpen = false
+	m.ws.Appearance.KeybindCapturing = false
+	m.ws.Appearance.KeybindErr = ""
+	m.saveTerminalConfigAndNotify("terminal_appearance")
+	m.toast(i18n.T("t_terminal_kb_toast_reset"), i18n.T("t_terminal_kb_toast_reset_desc"), "info")
+}
+
+// ImportKeybindingsFromLocalWT 从本机 Windows Terminal settings.json 一键扫描并合并自定义快捷键。
+func (m *Module) ImportKeybindingsFromLocalWT() {
+	if m.isDemo() {
+		demoIncoming := []appcfg.TerminalKeybinding{
+			{ID: "wt_demo_newline", Keys: "shift+enter", Action: termkit.KeyActionInsertNewline, Label: "Windows Terminal · Shift+Enter"},
+			{ID: "wt_demo_split", Keys: "alt+shift+d", Action: termkit.KeyActionSplitH, Label: "Windows Terminal · splitPane"},
+		}
+		var added, updated int
+		m.updateCfg(func(ac *appcfg.Config) {
+			ac.Terminal.KeybindingsInitialized = true
+			ac.Terminal.Keybindings, added, updated = termkit.MergeTerminalKeybindings(ac.Terminal.Keybindings, demoIncoming)
+		})
+		m.saveTerminalConfigAndNotify("terminal_appearance")
+		m.toast(
+			i18n.T("t_terminal_kb_toast_wt_import_ok"),
+			i18n.Tf("t_terminal_kb_toast_wt_import_desc", i18n.Args{"added": added, "updated": updated}),
+			"success",
+		)
+		return
+	}
+
+	kbs, _, err := termkit.DiscoverWindowsTerminalKeybindings()
+	if err != nil {
+		m.toast(i18n.T("t_terminal_kb_toast_wt_import_failed"), i18n.FormatError(err), "error")
+		return
+	}
+	if len(kbs) == 0 {
+		m.toast(i18n.T("t_terminal_kb_toast_wt_import_empty"), "", "info")
+		return
+	}
+	var added, updated int
+	m.updateCfg(func(ac *appcfg.Config) {
+		ac.Terminal.KeybindingsInitialized = true
+		ac.Terminal.Keybindings, added, updated = termkit.MergeTerminalKeybindings(ac.Terminal.Keybindings, kbs)
+	})
+	m.saveTerminalConfigAndNotify("terminal_appearance")
+	m.toast(
+		i18n.T("t_terminal_kb_toast_wt_import_ok"),
+		i18n.Tf("t_terminal_kb_toast_wt_import_desc", i18n.Args{"added": added, "updated": updated}),
+		"success",
+	)
 }

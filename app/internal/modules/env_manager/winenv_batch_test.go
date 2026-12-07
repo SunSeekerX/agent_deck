@@ -9,6 +9,7 @@ import (
 )
 
 func TestRemovePathEntriesByIndex(t *testing.T) {
+	t.Parallel()
 	raw := `C:\Tools;C:\Dup;D:\SDK\bin;C:\Dup;E:\Missing`
 	// 仅删除索引 1（第一个 C:\Dup）和索引 4（E:\Missing），保留索引 3 的 C:\Dup 与原有顺序
 	after, removed := RemovePathEntriesByIndex(raw, map[int]bool{1: true, 4: true, 99: true})
@@ -28,6 +29,7 @@ func TestRemovePathEntriesByIndex(t *testing.T) {
 }
 
 func TestRemovePathTargetsFromRawAndIdentities(t *testing.T) {
+	t.Parallel()
 	// 场景 1：仅删第二条重复目录（Occurrence=1），同时保留确认期间新插入的 FreshSDK
 	currentRaw := `C:\FreshSDK;C:\Dup;D:\SDK\bin;C:\Dup;E:\Keep`
 	after, removed, err := RemovePathTargetsFromRaw(currentRaw, []PathRemovalTarget{
@@ -73,6 +75,7 @@ func TestRemovePathTargetsFromRawAndIdentities(t *testing.T) {
 }
 
 func TestBuildGlobalPkgBatchUninstallCommand(t *testing.T) {
+	t.Parallel()
 	winEnv := envscan.Environment{ID: "windows", Kind: envscan.KindWindows}
 	wslEnv := envscan.Environment{ID: "wsl:Ubuntu", Kind: envscan.KindWSL}
 

@@ -144,6 +144,7 @@ type system struct {
 	stderrMu        sync.Mutex
 	baseHandler     *fanoutHandler
 	defaultLogger   *slog.Logger
+	compLoggers     sync.Map // map[string]*slog.Logger（每次 Init/Close 创建新 system 自动重置）
 	prevSlogDefault *slog.Logger
 	prevStdOut      io.Writer
 	prevStdFlags    int
@@ -391,13 +392,18 @@ func L(component string) *slog.Logger {
 		return Default()
 	}
 	s := currentSys()
+	if cached, ok := s.compLoggers.Load(comp); ok {
+		return cached.(*slog.Logger)
+	}
 	s.mu.RLock()
 	bh := s.baseHandler
 	s.mu.RUnlock()
 	if bh == nil {
 		return slog.Default().With("comp", comp)
 	}
-	return slog.New(bh.withComponent(comp))
+	l := slog.New(bh.withComponent(comp))
+	actual, _ := s.compLoggers.LoadOrStore(comp, l)
+	return actual.(*slog.Logger)
 }
 
 // Sync 强制将缓冲日志刷盘并 fsync
@@ -835,7 +841,8 @@ func (h *fanoutHandler) Handle(_ context.Context, r slog.Record) error {
 		enc := json.NewEncoder(&buf)
 		enc.SetEscapeHTML(false)
 		if err := enc.Encode(rec); err == nil {
-			_ = rot.WriteRecord(buf.Bytes(), lvl >= LevelWarn)
+			// Warn 立即刷新到 OS 页缓存（免 NTFS FlushFileBuffers 阻塞），Error 及以上强制 fsync
+			_ = rot.writeRecord(buf.Bytes(), lvl >= LevelWarn, lvl >= LevelError)
 		}
 	}
 

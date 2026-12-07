@@ -28,12 +28,8 @@ func (s *Store) Hub() *storage.Hub {
 	return s.hub
 }
 
-// AppendLog writes a single gateway request log entry into DuckDB analytics storage.
-func (s *Store) AppendLog(row model.GatewayLogRow) error {
-	if s == nil || s.hub == nil || s.hub.Analytics == nil {
-		return nil
-	}
-	return s.hub.Analytics.AppendGatewayLog(storage.GatewayLogRecord{
+func toGatewayLogRecord(row model.GatewayLogRow) storage.GatewayLogRecord {
+	return storage.GatewayLogRecord{
 		ResponseID:       row.ResponseID,
 		Timestamp:        row.Timestamp,
 		AgentID:          row.AgentID,
@@ -51,7 +47,27 @@ func (s *Store) AppendLog(row model.GatewayLogRow) error {
 		CacheWriteTokens: row.CacheWriteTokens,
 		ReasoningTokens:  row.ReasoningTokens,
 		ErrorMsg:         row.ErrorMsg,
-	})
+	}
+}
+
+// AppendLog writes a single gateway request log entry into DuckDB analytics storage.
+func (s *Store) AppendLog(row model.GatewayLogRow) error {
+	if s == nil || s.hub == nil || s.hub.Analytics == nil {
+		return nil
+	}
+	return s.hub.Analytics.AppendGatewayLog(toGatewayLogRecord(row))
+}
+
+// AppendLogsBatch writes a batch of gateway request log entries into DuckDB analytics storage in a single transaction.
+func (s *Store) AppendLogsBatch(rows []model.GatewayLogRow) error {
+	if s == nil || s.hub == nil || s.hub.Analytics == nil || len(rows) == 0 {
+		return nil
+	}
+	recs := make([]storage.GatewayLogRecord, len(rows))
+	for i, row := range rows {
+		recs[i] = toGatewayLogRecord(row)
+	}
+	return s.hub.Analytics.AppendGatewayLogsBatch(recs)
 }
 
 // RecentLogs returns up to limit recent gateway request logs in reverse chronological order.

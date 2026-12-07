@@ -11,59 +11,77 @@ import (
 	"agent_deck/internal/drivers/ssh"
 	"agent_deck/internal/kit/i18n"
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 // renderSSHEnvTierBadge 渲染主机环境等级色标（PROD 红 / STAGING 橙 / DEV 蓝）
-func (a *Module) renderSSHEnvTierBadge(c *ui.Context, p uikit.Palette, tier string) {
+func (a *Module) renderSSHEnvTierBadge(p uikit.Palette, tier string) {
 	switch strings.ToLower(strings.TrimSpace(tier)) {
 	case "prod":
-		ui.Box(c).Padding(0, 4).Radius(4).Background(p.DangerSoft).Border(1, p.Danger.Alpha(0.45)).Shrink(0).Children(func() {
-			ui.Text(c, "PROD").FontSize(p.FS(8.5)).FontWeight(p.FW(800)).Direction(ui.LeftToRight).TextColor(p.Danger).SingleLine()
+
+		ui.Box().Style(s.Padding(0, 4), s.Radius(4), s.Background(p.DangerSoft), s.BorderWidth(1), s.BorderColor(p.Danger.Alpha(0.45)), s.NoShrink(true)).Children(func() {
+
+			ui.Text("PROD").Style(s.FontSize(p.FS(8.5)), s.FontWeight(s.Weight(p.FW(800))), s.TextColor(p.Danger), s.SingleLine(true)).Direction(ui.LeftToRight)
 		})
 	case "staging":
-		ui.Box(c).Padding(0, 4).Radius(4).Background(p.WarningSoft).Border(1, p.Warning.Alpha(0.45)).Shrink(0).Children(func() {
-			ui.Text(c, "STG").FontSize(p.FS(8.5)).FontWeight(p.FW(800)).Direction(ui.LeftToRight).TextColor(p.Warning).SingleLine()
+
+		ui.Box().Style(s.Padding(0, 4), s.Radius(4), s.Background(p.WarningSoft), s.BorderWidth(1), s.BorderColor(p.Warning.Alpha(0.45)), s.NoShrink(true)).Children(func() {
+
+			ui.Text("STG").Style(s.FontSize(p.FS(8.5)), s.FontWeight(s.Weight(p.FW(800))), s.TextColor(p.Warning), s.SingleLine(true)).Direction(ui.LeftToRight)
 		})
 	case "dev":
-		ui.Box(c).Padding(0, 4).Radius(4).Background(p.AccentSoft).Border(1, p.AccentBorder).Shrink(0).Children(func() {
-			ui.Text(c, "DEV").FontSize(p.FS(8.5)).FontWeight(p.FW(700)).Direction(ui.LeftToRight).TextColor(p.Accent).SingleLine()
+
+		ui.Box().Style(s.Padding(0, 4), s.Radius(4), s.Background(p.AccentSoft), s.BorderWidth(1), s.BorderColor(p.AccentBorder), s.NoShrink(true)).Children(func() {
+
+			ui.Text("DEV").Style(s.FontSize(p.FS(8.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Accent), s.SingleLine(true)).Direction(ui.LeftToRight)
 		})
 	}
 }
 
 // renderSSHInspectFloatingPanel 渲染底部动态监控栏点击后展开的紧凑深度运维下钻抽屉（进程/端口转隧道/Docker/多盘多卡）
-func (a *Module) renderSSHInspectFloatingPanel(c *ui.Context, p uikit.Palette, tab *sshTerminalTab) {
+func (a *Module) renderSSHInspectFloatingPanel(p uikit.Palette) {
 	ws := a.sshWS
 	d := &ws.inspectDrawer
-	if !d.Open {
-		return
-	}
-	hostID := d.HostID
-	if hostID == "" && tab != nil {
-		hostID = tab.HostID
-	}
-	hostName := hostID
-	if h, ok := a.findSSHHost(hostID); ok {
-		hostName = h.Name
+	filterRev := ui.NewSignal[uint64](0)
+
+	resolveHost := func() (string, string) {
+		hostID := d.HostID
+		if hostID == "" {
+			if tab := a.focusedTerminalTab(); tab != nil {
+				hostID = tab.HostID
+			}
+		}
+		hostName := hostID
+		if h, ok := a.findSSHHost(hostID); ok {
+			hostName = h.Name
+		}
+		return hostID, hostName
 	}
 
-	if d.SubTab == 4 {
-		a.ensureSSHMetricsHistoryLoaded(hostID, false)
-	}
-
-	drawerH := float32(262)
-	if d.SubTab == 5 && a.journalOpen && a.journalHostID == hostID {
-		drawerH = 340
-	}
-
-	ui.Column(c.Key("ssh-inspect-drawer")).Height(drawerH).Shrink(0).FillWidth().
-		Background(p.Drawer).BorderWidth(1, 0, 0, 0).BorderColor(p.BorderStrong).Children(func() {
-		// 顶部标题与 7 子页签切换条（含 DuckDB 历史监控趋势、Systemd 服务与 Crontab）
-		ui.Row(c).Unselectable().Height(34).Shrink(0).Padding(0, 10).Gap(6).
-			Background(p.Card).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, uikit.IconMonitor).Size(13, 13).TextColor(p.Accent).Shrink(0)
-			ui.Text(c, hostName).FontSize(p.FS(11.5)).FontWeight(p.FW(700)).TextColor(p.Text).SingleLine().Shrink(0)
+	ui.Column().Key("ssh-inspect-drawer").Style(
+		s.Height(func() s.Length {
+			a.termRev.Track()
+			hostID, _ := resolveHost()
+			if d.SubTab == 5 && a.journalOpen && a.journalHostID == hostID {
+				return s.Px(340)
+			}
+			return s.Px(262)
+		}),
+		s.NoShrink(true),
+		s.Width(s.Fill),
+		s.Background(p.Drawer),
+		s.BorderColor(p.BorderStrong),
+		s.BorderWidth(1, 0, 0, 0),
+	).Children(func() {
+		// 顶部标题与 7 子页签切换条（搜索框与按钮稳定驻留防止输入失焦）
+		ui.Row().Unselectable().Style(s.Height(34), s.NoShrink(true), s.Padding(0, 10), s.Gap(6), s.Background(p.Card), s.BorderColor(p.Divider), s.Align(s.Center), s.BorderWidth(0, 0, 1, 0)).Children(func() {
+			ui.Icon(uikit.IconMonitor).Style(uikit.SizeAttr(13, 13), s.TextColor(p.Accent), s.NoShrink(true))
+			ui.Text(func() string {
+				a.termRev.Track()
+				_, hostName := resolveHost()
+				return hostName
+			}).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true), s.NoShrink(true))
 			subTabs := []struct {
 				idx   int
 				label string
@@ -77,29 +95,50 @@ func (a *Module) renderSSHInspectFloatingPanel(c *ui.Context, p uikit.Palette, t
 				{6, i18n.T("t_ssh_inspect_tab_cron")},
 			}
 			for _, st := range subTabs {
-				if uikit.RenderToggleChip(c, p, fmt.Sprintf("ins-tab-%d", st.idx), st.label, d.SubTab == st.idx) {
-					d.SubTab = st.idx
-					if st.idx == 4 {
-						a.ensureSSHMetricsHistoryLoaded(hostID, false)
-					} else if st.idx == 5 {
-						a.ensureSystemdUnitsLoaded(hostID)
-					}
-				}
+				stCopy := st
+				renderSSHToggleChipReactive(p, fmt.Sprintf("ins-tab-%d", stCopy.idx),
+					func() string { return stCopy.label },
+					func() bool { a.termRev.Track(); return d.SubTab == stCopy.idx },
+					func() {
+						hostID, _ := resolveHost()
+						d.SubTab = stCopy.idx
+						a.bumpTerm()
+						if stCopy.idx == 4 {
+							a.ensureSSHMetricsHistoryLoaded(hostID, false)
+						} else if stCopy.idx == 5 {
+							a.ensureSystemdUnitsLoaded(hostID)
+						}
+					})
 			}
-			ui.Spacer(c)
-			if d.SubTab == 0 {
-				ui.Row(c).Width(150).Height(22).Padding(0, 6).Radius(5).Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
-					ui.TextInputBase(c.Key("ins-proc-filter"), &d.ProcFilter).Grow(1).MinWidth(0).
-						FontSize(p.FS(10.5)).TextColor(p.Text).Placeholder(i18n.T("t_ssh_inspect_proc_filter")).Label(i18n.T("t_ssh_inspect_proc_filter"))
+			ui.Spacer()
+
+			ui.Show(func() bool { a.termRev.Track(); return d.SubTab == 0 }, func() {
+				ui.Row().Style(s.Width(150), s.Height(22), s.Padding(0, 6), s.Radius(5), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Children(func() {
+					sig := uikit.BindString(&d.ProcFilter, func(_ string) {
+						filterRev.Set(filterRev.Peek() + 1)
+					})
+					ui.TextInputBase(sig).
+						Placeholder(i18n.T("t_ssh_inspect_proc_filter")).
+						Key("ins-proc-filter").
+						Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(10.5)), s.TextColor(p.Text)).
+						Label(i18n.T("t_ssh_inspect_proc_filter"))
 				})
-			} else if d.SubTab == 5 {
-				ui.Row(c).Width(165).Height(22).Padding(0, 6).Radius(5).Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, uikit.IconSearch).Size(10.5, 10.5).TextColor(p.TextMuted).Shrink(0)
-					ui.TextInputBase(c.Key("ins-sv-filter"), &a.systemdFilter).Grow(1).MinWidth(0).
-						FontSize(p.FS(10.5)).TextColor(p.Text).Placeholder(i18n.T("t_sftp_systemd_filter_placeholder")).Label(i18n.T("t_sftp_systemd_filter_placeholder"))
+			})
+			ui.Show(func() bool { a.termRev.Track(); return d.SubTab == 5 }, func() {
+				ui.Row().Style(s.Width(165), s.Height(22), s.Padding(0, 6), s.Radius(5), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Children(func() {
+					ui.Icon(uikit.IconSearch).Style(uikit.SizeAttr(10.5, 10.5), s.TextColor(p.TextMuted), s.NoShrink(true))
+					sig := uikit.BindString(&a.systemdFilter, func(_ string) {
+						filterRev.Set(filterRev.Peek() + 1)
+					})
+					ui.TextInputBase(sig).
+						Placeholder(i18n.T("t_sftp_systemd_filter_placeholder")).
+						Key("ins-sv-filter").
+						Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(10.5)), s.TextColor(p.Text)).
+						Label(i18n.T("t_sftp_systemd_filter_placeholder"))
 				})
-			}
-			if a.renderSSHTinyBtn(c, p, "ins-refresh", uikit.IconRefresh, i18n.T("t_ssh_action_refresh"), false) {
+			})
+			a.renderSSHTinyBtn(p, "ins-refresh", uikit.IconRefresh, i18n.T("t_ssh_action_refresh"), false, func() {
+				hostID, _ := resolveHost()
 				if d.SubTab == 4 {
 					a.ensureSSHMetricsHistoryLoaded(hostID, true)
 				} else if d.SubTab == 5 {
@@ -108,355 +147,409 @@ func (a *Module) renderSSHInspectFloatingPanel(c *ui.Context, p uikit.Palette, t
 				} else {
 					a.refreshSSHInspectAsync(hostID)
 				}
-			}
-			if a.renderMiniActionBtn(c, p, "ins-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false) {
+				a.bumpTerm()
+			})
+			a.renderMiniActionBtn(p, "ins-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
 				d.Open = false
-			}
+				a.bumpTerm()
+			})
 		})
 
-		if d.ErrMsg != "" && d.SubTab != 4 {
-			ui.Row(c).Padding(8, 12).Gap(6).Background(p.DangerSoft).AlignItems(ui.Center).Shrink(0).Children(func() {
-				ui.Icon(c, uikit.IconAlert).Size(12.5, 12.5).TextColor(p.Danger).Shrink(0)
-				ui.Text(c, d.ErrMsg).FontSize(p.FS(11)).TextColor(p.Danger).Grow(1).SingleLine()
+		ui.Show(func() bool {
+			a.termRev.Track()
+			return d.ErrMsg != "" && d.SubTab != 4
+		}, func() {
+			ui.Row().Style(s.Padding(8, 12), s.Gap(6), s.Background(p.DangerSoft), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(12.5, 12.5), s.TextColor(p.Danger), s.NoShrink(true))
+				ui.Text(func() string {
+					a.termRev.Track()
+					return d.ErrMsg
+				}).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger), s.Grow(1), s.SingleLine(true))
 			})
-		}
+		})
 
-		ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-			if d.SubTab == 4 {
-				a.renderSSHMetricsHistoryTab(c, p, hostID)
-				return
-			}
-			// 严格校验快照 HostID 与当前抽屉绑定主机一致，防止旧主机数据渲染并触发跨主机误操作
-			snap := d.Snap
-			if snap != nil && snap.HostID != hostID {
-				snap = nil
-			}
-			if d.Loading && snap == nil {
-				ui.Column(c).FillWidth().Padding(24).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, i18n.T("t_ssh_monbar_sampling")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
-				})
-				return
-			}
-			if snap == nil {
-				ui.Column(c).FillWidth().Padding(24).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, i18n.T("t_ssh_monitor_no_data_hint")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
-				})
-				return
-			}
-			actionHostID := snap.HostID
+		// ScrollView 常驻外层，确保切换或后台刷新不会重置滚距
+		ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+			ui.DynamicOn(func() uint64 {
+				a.termRev.Track()
+				_ = filterRev.Get()
+				hostID, _ := resolveHost()
+				h := newSSHHash64()
+				h.writeString(hostID)
+				h.writeInt(d.SubTab)
+				h.writeBool(d.Loading)
+				h.writeString(d.ProcFilter)
+				if d.Snap != nil {
+					h.writeBool(true)
+					h.writeString(d.Snap.HostID)
+					h.writeInt64(d.Snap.SampledAt.UnixNano())
+					h.writeInt(len(d.Snap.Processes))
+					h.writeInt(len(d.Snap.Ports))
+					h.writeInt(len(d.Snap.Containers))
+					h.writeInt(len(d.Snap.Disks))
+					h.writeInt(len(d.Snap.GPUs))
+					h.writeInt(len(d.Snap.CronJobs))
+				}
+				if d.SubTab == 4 {
+					h.writeString(a.sshHistHostID)
+					h.writeBool(a.sshHistLoading)
+					h.writeInt(len(a.sshHistRecords))
+					h.writeString(a.sshHistErr)
+					h.writeInt64(a.sshHistLoadedAt.UnixNano())
+				} else if d.SubTab == 5 {
+					h.writeString(a.systemdHostID)
+					h.writeString(a.systemdFilter)
+					h.writeBool(a.systemdLoading)
+					h.writeInt(len(a.systemdUnits))
+					h.writeString(a.systemdErr)
+					h.writeBool(a.journalOpen)
+					h.writeString(a.journalHostID)
+					h.writeString(a.journalUnit)
+					h.writeBool(a.journalLoading)
+					h.writeString(a.journalErr)
+					h.writeInt(len(a.journalLogs))
+				}
+				return h.sum()
+			}, func(_ uint64) {
+				hostID, hostName := resolveHost()
+				if d.SubTab == 4 {
+					a.ensureSSHMetricsHistoryLoaded(hostID, false)
+					a.renderSSHMetricsHistoryTab(p, hostID)
+					return
+				}
+				// 严格校验快照 HostID 与当前抽屉绑定主机一致，防止旧主机数据渲染并触发跨主机误操作
+				snap := d.Snap
+				if snap != nil && snap.HostID != hostID {
+					snap = nil
+				}
 
-			ui.Column(c).FillWidth().Padding(8, 12).Gap(4).Children(func() {
-				switch d.SubTab {
-				case 0: // 进程 Top
-					q := strings.ToLower(strings.TrimSpace(d.ProcFilter))
-					ui.Row(c).Padding(2, 6).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, "PID").Width(52).FontSize(p.FS(10)).FontWeight(p.FW(700)).TextColor(p.TextMuted).SingleLine()
-						ui.Text(c, "USER").Width(68).FontSize(p.FS(10)).FontWeight(p.FW(700)).TextColor(p.TextMuted).SingleLine()
-						ui.Text(c, "CPU%").Width(48).FontSize(p.FS(10)).FontWeight(p.FW(700)).TextColor(p.TextMuted).SingleLine()
-						ui.Text(c, "MEM").Width(64).FontSize(p.FS(10)).FontWeight(p.FW(700)).TextColor(p.TextMuted).SingleLine()
-						ui.Text(c, "COMMAND").Grow(1).FontSize(p.FS(10)).FontWeight(p.FW(700)).TextColor(p.TextMuted).SingleLine()
+				if d.Loading && snap == nil {
+					ui.Column().Style(s.Width(s.Fill), s.Padding(24), s.Align(s.Center)).Children(func() {
+						ui.Text(i18n.T("t_ssh_monbar_sampling")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
 					})
-					for _, pr := range snap.Processes {
-						prCopy := pr
-						if q != "" && !strings.Contains(strings.ToLower(prCopy.Command+" "+prCopy.User+fmt.Sprintf(" %d", prCopy.PID)), q) {
-							continue
-						}
-						ui.Row(c.Key(fmt.Sprintf("ins-pr-%d", prCopy.PID))).FillWidth().Height(26).Padding(0, 6).Gap(8).
-							Radius(5).Background(p.Card).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
-							ui.Textf(c, "%d", prCopy.PID).Width(52).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).FontFeatures("tnum").Direction(ui.LeftToRight).TextColor(p.TextSecondary).SingleLine()
-							ui.Text(c, prCopy.User).Width(68).FontSize(p.FS(10.5)).Direction(ui.LeftToRight).TextColor(p.TextMuted).SingleLine()
-							ui.Textf(c, "%.1f%%", prCopy.CPUPct).Width(48).FontSize(p.FS(10.5)).FontWeight(p.FW(700)).FontFeatures("tnum").TextColor(sshMetricLevelColor(p, prCopy.CPUPct, p.Accent)).SingleLine()
-							ui.Textf(c, "%.0fM", prCopy.RSSMB).Width(64).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).FontFeatures("tnum").Direction(ui.LeftToRight).TextColor(p.TextSecondary).SingleLine()
-							ui.Text(c, prCopy.Command).Grow(1).MinWidth(0).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.Text).SingleLine()
-							if a.renderSSHTinyBtn(c, p, fmt.Sprintf("kill-%d", prCopy.PID), nil, "TERM", false) {
-								a.confirm(host.ConfirmSpec{Title: i18n.T("t_ssh_inspect_kill_confirm_title"),
-									Message:      fmt.Sprintf("[%s] %s", hostName, i18n.Tf("t_ssh_inspect_kill_confirm_msg", i18n.Args{"pid": prCopy.PID, "cmd": uikit.TruncateText(prCopy.Command, 60)})),
-									ConfirmLabel: "SIGTERM",
-									Danger:       true,
-									OnConfirm:    func() { a.killRemoteProcessAsync(actionHostID, prCopy.PID, false) },
-								})
-							}
-							if a.renderSSHTinyBtn(c, p, fmt.Sprintf("kill9-%d", prCopy.PID), nil, "KILL", false) {
-								a.confirm(host.ConfirmSpec{Title: i18n.T("t_ssh_inspect_kill_confirm_title"),
-									Message:      fmt.Sprintf("[%s] %s", hostName, i18n.Tf("t_ssh_inspect_kill_confirm_msg", i18n.Args{"pid": prCopy.PID, "cmd": uikit.TruncateText(prCopy.Command, 60)})),
-									ConfirmLabel: "SIGKILL -9",
-									Danger:       true,
-									OnConfirm:    func() { a.killRemoteProcessAsync(actionHostID, prCopy.PID, true) },
-								})
-							}
-						})
-					}
+					return
+				}
 
-				case 1: // 监听端口 + 一键转为本地 -L 转发隧道
-					if len(snap.Ports) == 0 {
-						ui.Text(c, i18n.T("t_ssh_inspect_no_ports")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
-						return
-					}
-					for idx, lp := range snap.Ports {
-						lpCopy := lp
-						ui.Row(c.Key(fmt.Sprintf("ins-pt-%d-%d", idx, lpCopy.Port))).FillWidth().Height(28).Padding(0, 8).Gap(8).
-							Radius(6).Background(p.Card).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
-							uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, strings.ToUpper(lpCopy.Proto))
-							ui.Textf(c, "%s:%d", lpCopy.BindAddr, lpCopy.Port).Width(150).FontSize(p.FS(11)).FontWeight(p.MonoFW(700)).Font(p.Mono()).Direction(ui.LeftToRight).TextColor(p.Text).SingleLine()
-							procTxt := lpCopy.ProcessName
-							if lpCopy.PID > 0 {
-								procTxt = fmt.Sprintf("%s (PID %d)", firstNonEmpty(lpCopy.ProcessName, "proc"), lpCopy.PID)
-							}
-							ui.Text(c, procTxt).Grow(1).MinWidth(0).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.TextSecondary).SingleLine()
-							if a.renderSSHTinyBtn(c, p, fmt.Sprintf("fwd-pt-%d-%d", idx, lpCopy.Port), uikit.IconTunnel, i18n.T("t_ssh_inspect_forward_port_btn"), true) {
-								a.quickForwardRemotePort(actionHostID, lpCopy)
-							}
-						})
-					}
-
-				case 2: // Docker 容器
-					if len(snap.Containers) == 0 {
-						ui.Text(c, i18n.T("t_ssh_inspect_no_docker")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
-						return
-					}
-					for _, ct := range snap.Containers {
-						ctCopy := ct
-						running := ctCopy.State == "running"
-						ui.Row(c.Key("ins-dk-"+ctCopy.ID)).FillWidth().Height(30).Padding(0, 8).Gap(8).
-							Radius(6).Background(p.Card).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
-							dotCol := p.TextMuted
-							if running {
-								dotCol = p.Success
-							}
-							ui.Box(c).Size(6.5, 6.5).Radius(99).Background(dotCol).Shrink(0)
-							ui.Text(c, ctCopy.Name).Width(130).FontSize(p.FS(11)).FontWeight(p.FW(700)).Direction(ui.LeftToRight).TextColor(p.Text).SingleLine()
-							ui.Text(c, ctCopy.Image).Width(170).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.TextMuted).SingleLine()
-							ui.Text(c, firstNonEmpty(ctCopy.Ports, ctCopy.Status)).Grow(1).MinWidth(0).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.TextSecondary).SingleLine()
-							if running {
-								if a.renderSSHTinyBtn(c, p, "dk-exec-"+ctCopy.ID, uikit.IconTerminal, "Exec", false) {
-									a.sendCommandToHostTerminal(actionHostID, fmt.Sprintf("docker exec -it %s sh -c 'command -v bash >/dev/null && exec bash || exec sh'", ctCopy.Name), true)
-								}
-								if a.renderSSHTinyBtn(c, p, "dk-log-"+ctCopy.ID, uikit.IconFile, i18n.T("t_ssh_inspect_docker_logs"), false) {
-									a.sendCommandToHostTerminal(actionHostID, fmt.Sprintf("docker logs -f --tail=120 %s", ctCopy.Name), true)
-								}
-								if a.renderSSHTinyBtn(c, p, "dk-rst-"+ctCopy.ID, uikit.IconRefresh, i18n.T("t_ssh_inspect_docker_restart"), false) {
-									a.runRemoteDockerActionAsync(actionHostID, ctCopy.ID, "restart")
-								}
-								if a.renderSSHTinyBtn(c, p, "dk-stp-"+ctCopy.ID, uikit.IconStop, i18n.T("t_ssh_tunnels_stop_btn"), false) {
-									a.runRemoteDockerActionAsync(actionHostID, ctCopy.ID, "stop")
-								}
-							} else {
-								if a.renderSSHTinyBtn(c, p, "dk-sta-"+ctCopy.ID, uikit.IconPlay, i18n.T("t_ssh_tunnels_start_btn"), true) {
-									a.runRemoteDockerActionAsync(actionHostID, ctCopy.ID, "start")
-								}
-							}
-						})
-					}
-
-				case 3: // 多盘挂载点 & 多卡 GPU
-					ui.Row(c).FillWidth().Gap(10).Children(func() {
-						ui.Column(c).Grow(1).MinWidth(0).Gap(5).Children(func() {
-							ui.Text(c, i18n.T("t_ssh_inspect_disks_heading")).FontSize(p.FS(11)).FontWeight(p.FW(700)).TextColor(p.TextSecondary)
-							for _, dk := range snap.Disks {
-								ui.Column(c.Key("ins-dkm-"+dk.Mount)).FillWidth().Padding(6, 8).Gap(3).Radius(6).Background(p.Card).Border(1, p.Border).Children(func() {
-									ui.Row(c).AlignItems(ui.Center).Gap(6).Direction(ui.LeftToRight).Children(func() {
-										ui.Text(c, dk.Mount).FontSize(p.FS(11)).FontWeight(p.MonoFW(700)).Font(p.Mono()).TextColor(p.Text).Grow(1).SingleLine()
-										ui.Textf(c, "%.0f/%.0f GB (%d%%)", dk.UsedGB, dk.TotalGB, dk.UsedPct).FontSize(p.FS(10)).FontFeatures("tnum").TextColor(p.TextSecondary).SingleLine()
-									})
-									ui.Box(c).FillWidth().Height(4).Radius(99).Background(p.SurfaceSub).Clip().Children(func() {
-										ui.Box(c).WidthPercent(float32(uikit.Clamp01(float64(dk.UsedPct)/100.0) * 100)).FillHeight().Radius(99).Background(sshMetricLevelColor(p, float64(dk.UsedPct), p.Accent))
-									})
-								})
-							}
-						})
-						ui.Column(c).Grow(1).MinWidth(0).Gap(5).Children(func() {
-							ui.Text(c, i18n.T("t_ssh_inspect_gpus_heading")).FontSize(p.FS(11)).FontWeight(p.FW(700)).TextColor(p.TextSecondary)
-							if len(snap.GPUs) == 0 {
-								ui.Text(c, i18n.T("t_ssh_inspect_no_gpus")).FontSize(p.FS(11)).TextColor(p.TextMuted)
-							}
-							for _, g := range snap.GPUs {
-								vramPct := 0.0
-								if g.MemTotalMB > 0 {
-									vramPct = float64(g.MemUsedMB) * 100.0 / float64(g.MemTotalMB)
-								}
-								ui.Column(c.Key(fmt.Sprintf("ins-gpu-%d", g.Index))).FillWidth().Padding(6, 8).Gap(3).Radius(6).Background(p.Card).Border(1, p.Border).Children(func() {
-									ui.Row(c).AlignItems(ui.Center).Gap(6).Direction(ui.LeftToRight).Children(func() {
-										ui.Textf(c, "GPU %d · %s", g.Index, g.Name).FontSize(p.FS(10.5)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-										ui.Textf(c, "%d%% · %d°C", g.UtilPct, g.TempC).FontSize(p.FS(10)).FontWeight(p.FW(700)).FontFeatures("tnum").TextColor(p.Accent).SingleLine()
-									})
-									ui.Row(c).AlignItems(ui.Center).Gap(6).Direction(ui.LeftToRight).Children(func() {
-										ui.Box(c).Grow(1).Height(4).Radius(99).Background(p.SurfaceSub).Clip().Children(func() {
-											ui.Box(c).WidthPercent(float32(uikit.Clamp01(vramPct/100.0) * 100)).FillHeight().Radius(99).Background(p.Cyan)
-										})
-										ui.Textf(c, "%d/%d MiB", g.MemUsedMB, g.MemTotalMB).FontSize(p.FS(9.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-									})
-								})
-							}
-						})
+				if snap == nil {
+					ui.Column().Style(s.Width(s.Fill), s.Padding(24), s.Align(s.Center)).Children(func() {
+						ui.Text(i18n.T("t_ssh_monitor_no_data_hint")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
 					})
+					return
+				}
+				actionHostID := snap.HostID
 
-				case 5: // Systemd 服务单元巡检、搜索过滤、二次确认启停与 journalctl 最近 100 行日志面板
-					units := a.systemdUnitsForHost(actionHostID)
-					if len(units) == 0 && snap != nil {
-						units = snap.Services
-					}
-					if a.systemdLoading && len(units) == 0 {
-						ui.Text(c, i18n.T("t_sftp_systemd_loading")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
-						return
-					}
-					if a.systemdErr != "" && a.systemdHostID == actionHostID {
-						ui.Row(c).FillWidth().Padding(6, 9).Gap(6).Radius(6).Background(p.DangerSoft).AlignItems(ui.Center).Children(func() {
-							ui.Icon(c, uikit.IconAlert).Size(12, 12).TextColor(p.Danger).Shrink(0)
-							ui.Text(c, a.systemdErr).FontSize(p.FS(10.5)).TextColor(p.Danger).Grow(1).SingleLine()
+				ui.Column().Style(s.Width(s.Fill), s.Padding(8, 12), s.Gap(4)).Children(func() {
+					switch d.SubTab {
+					case 0: // 进程 Top
+						q := strings.ToLower(strings.TrimSpace(d.ProcFilter))
+						ui.Row().Style(s.Padding(2, 6), s.Gap(8), s.Align(s.Center)).Children(func() {
+							ui.Text("PID").Style(s.Width(52), s.FontSize(p.FS(10)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.TextMuted), s.SingleLine(true))
+							ui.Text("USER").Style(s.Width(68), s.FontSize(p.FS(10)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.TextMuted), s.SingleLine(true))
+							ui.Text("CPU%").Style(s.Width(48), s.FontSize(p.FS(10)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.TextMuted), s.SingleLine(true))
+							ui.Text("MEM").Style(s.Width(64), s.FontSize(p.FS(10)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.TextMuted), s.SingleLine(true))
+							ui.Text("COMMAND").Style(s.Grow(1), s.FontSize(p.FS(10)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.TextMuted), s.SingleLine(true))
 						})
-					}
-					q := strings.ToLower(strings.TrimSpace(a.systemdFilter))
-					filtered := make([]sshcore.RemoteSystemdUnit, 0, len(units))
-					for _, sv := range units {
-						if q != "" {
-							hay := strings.ToLower(sv.Unit + " " + sv.Active + " " + sv.Sub + " " + sv.Description)
-							if !strings.Contains(hay, q) {
+						for _, pr := range snap.Processes {
+							prCopy := pr
+							if q != "" && !strings.Contains(strings.ToLower(prCopy.Command+" "+prCopy.User+fmt.Sprintf(" %d", prCopy.PID)), q) {
 								continue
 							}
-						}
-						filtered = append(filtered, sv)
-					}
-					if len(filtered) == 0 {
-						ui.Text(c, i18n.T("t_ssh_inspect_no_systemd")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
-					} else {
-						for _, sv := range filtered {
-							svCopy := sv
-							active := strings.EqualFold(svCopy.Active, "active")
-							selectedLog := a.journalOpen && a.journalHostID == actionHostID && a.journalUnit == svCopy.Unit
-							rowBorder := p.Border
-							rowBg := p.Card
-							if selectedLog {
-								rowBorder = p.AccentBorder
-								rowBg = p.AccentSoft.Alpha(0.35)
-							}
-							ui.Row(c.Key("ins-sv-"+svCopy.Unit)).FillWidth().Height(28).Padding(0, 8).Gap(7).
-								Radius(6).Background(rowBg).Border(1, rowBorder).AlignItems(ui.Center).Children(func() {
-								dotCol := p.TextMuted
-								if active {
-									dotCol = p.Success
-								} else if strings.EqualFold(svCopy.Active, "failed") {
-									dotCol = p.Danger
-								}
-								ui.Box(c).Size(6.5, 6.5).Radius(99).Background(dotCol).Shrink(0)
-								nameBtn := ui.ButtonBase(c.Key("sv-pick-" + svCopy.Unit)).Width(176).Height(24).
-									Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Label(svCopy.Unit).Shrink(0)
-								nameBtn.Children(func() {
-									ui.Text(c, svCopy.Unit).FontSize(p.FS(11)).FontWeight(p.FW(700)).Font(p.Mono()).Direction(ui.LeftToRight).TextColor(p.Text).SingleLine()
-								})
-								if nameBtn.Clicked() {
-									a.fetchSystemdJournalAsync(actionHostID, svCopy.Unit, 100)
-								}
-								uikit.RenderBadge(c, p, p.SurfaceSub, dotCol, svCopy.Active+"/"+svCopy.Sub)
-								ui.Text(c, svCopy.Description).Grow(1).MinWidth(0).FontSize(p.FS(10.5)).TextColor(p.TextSecondary).SingleLine()
-								if a.renderSSHTinyBtn(c, p, "sv-log-"+svCopy.Unit, uikit.IconFile, i18n.T("t_sftp_systemd_btn_logs"), selectedLog) {
-									a.fetchSystemdJournalAsync(actionHostID, svCopy.Unit, 100)
-								}
-								if active {
-									if a.renderSSHTinyBtn(c, p, "sv-rst-"+svCopy.Unit, uikit.IconRefresh, i18n.T("t_ssh_inspect_docker_restart"), false) {
-										a.confirmSystemdServiceAction(actionHostID, hostName, svCopy.Unit, "restart")
-									}
-									if a.renderSSHTinyBtn(c, p, "sv-stp-"+svCopy.Unit, uikit.IconStop, i18n.T("t_ssh_tunnels_stop_btn"), false) {
-										a.confirmSystemdServiceAction(actionHostID, hostName, svCopy.Unit, "stop")
-									}
-								} else {
-									if a.renderSSHTinyBtn(c, p, "sv-sta-"+svCopy.Unit, uikit.IconPlay, i18n.T("t_ssh_tunnels_start_btn"), true) {
-										a.confirmSystemdServiceAction(actionHostID, hostName, svCopy.Unit, "start")
-									}
-								}
-							})
-						}
-					}
-
-					// 内嵌 journalctl 最近 100 行日志查看面板
-					if a.journalOpen && a.journalHostID == actionHostID {
-						ui.Column(c.Key("ins-journal-panel")).FillWidth().Margin(6, 0, 0, 0).Radius(8).
-							Background(p.CodeBg).Border(1, p.BorderStrong).Clip().Children(func() {
-							ui.Row(c).Unselectable().Height(28).Padding(0, 10).Gap(6).Background(p.Card).
-								BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).AlignItems(ui.Center).Children(func() {
-								ui.Icon(c, uikit.IconFile).Size(12, 12).TextColor(p.Accent).Shrink(0)
-								ui.Text(c, i18n.Tf("t_sftp_systemd_journal_title", i18n.Args{"unit": a.journalUnit, "lines": 100})).
-									FontSize(p.FS(11)).FontWeight(p.FW(700)).TextColor(p.Text).Direction(ui.LeftToRight).SingleLine()
-								ui.Spacer(c)
-								if a.renderSSHTinyBtn(c, p, "jrn-ref", uikit.IconRefresh, i18n.T("t_ssh_action_refresh"), false) {
-									a.fetchSystemdJournalAsync(actionHostID, a.journalUnit, 100)
-								}
-								if a.renderSSHTinyBtn(c, p, "jrn-follow", uikit.IconTerminal, i18n.T("t_sftp_systemd_journal_follow"), false) {
-									a.sendCommandToHostTerminal(actionHostID, fmt.Sprintf("journalctl -u %s -n 100 -f", a.journalUnit), true)
-								}
-								if a.journalLogs != "" {
-									if a.renderSSHTinyBtn(c, p, "jrn-copy", uikit.IconCopy, i18n.T("t_ssh_action_copy_short"), false) {
-										a.copyTextToClipboard(a.journalUnit, a.journalLogs)
-									}
-								}
-								if a.renderMiniActionBtn(c, p, "jrn-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false) {
-									a.journalOpen = false
-								}
-							})
-							if a.journalLoading {
-								ui.Box(c).Padding(10, 12).Children(func() {
-									ui.Text(c, i18n.T("t_sftp_systemd_journal_loading")).FontSize(p.FS(11)).TextColor(p.TextMuted)
-								})
-							} else if a.journalErr != "" {
-								ui.Box(c).Padding(8, 12).Background(p.DangerSoft).Children(func() {
-									ui.Text(c, a.journalErr).FontSize(p.FS(10.5)).TextColor(p.Danger).Direction(ui.LeftToRight)
-								})
-							} else {
-								logText := strings.TrimSpace(a.journalLogs)
-								if logText == "" {
-									logText = i18n.T("t_sftp_systemd_journal_empty")
-								}
-								ui.Scroll(c.Key("jrn-scroll-" + a.journalUnit)).FillWidth().Height(138).Children(func() {
-									ui.Box(c).Selectable().Padding(8, 10).FillWidth().Direction(ui.LeftToRight).Children(func() {
-										ui.Text(c, logText).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).
-											TextColor(p.TextSecondary).Direction(ui.LeftToRight)
+							ui.Row().Key(fmt.Sprintf("ins-pr-%d", prCopy.PID)).Style(s.Width(s.Fill), s.Height(26), s.Padding(0, 6), s.Gap(8), s.Radius(5), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Children(func() {
+								ui.Textf("%d", prCopy.PID).Style(s.Width(52), s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.FontFeatures("tnum"), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
+								ui.Text(prCopy.User).Style(s.Width(68), s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+								ui.Textf("%.1f%%", prCopy.CPUPct).Style(s.Width(48), s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(700))), s.FontFeatures("tnum"), s.TextColor(sshMetricLevelColor(p, prCopy.CPUPct, p.Accent)), s.SingleLine(true))
+								ui.Textf("%.0fM", prCopy.RSSMB).Style(s.Width(64), s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.FontFeatures("tnum"), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
+								ui.Text(prCopy.Command).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
+								a.renderSSHTinyBtn(p, fmt.Sprintf("kill-%d", prCopy.PID), nil, "TERM", false, func() {
+									a.confirm(host.ConfirmSpec{Title: i18n.T("t_ssh_inspect_kill_confirm_title"),
+										Message:      fmt.Sprintf("[%s] %s", hostName, i18n.Tf("t_ssh_inspect_kill_confirm_msg", i18n.Args{"pid": prCopy.PID, "cmd": uikit.TruncateText(prCopy.Command, 60)})),
+										ConfirmLabel: "SIGTERM",
+										Danger:       true,
+										OnConfirm:    func() { a.killRemoteProcessAsync(actionHostID, prCopy.PID, false) },
 									})
 								})
-							}
-						})
-					}
+								a.renderSSHTinyBtn(p, fmt.Sprintf("kill9-%d", prCopy.PID), nil, "KILL", false, func() {
+									a.confirm(host.ConfirmSpec{Title: i18n.T("t_ssh_inspect_kill_confirm_title"),
+										Message:      fmt.Sprintf("[%s] %s", hostName, i18n.Tf("t_ssh_inspect_kill_confirm_msg", i18n.Args{"pid": prCopy.PID, "cmd": uikit.TruncateText(prCopy.Command, 60)})),
+										ConfirmLabel: "SIGKILL -9",
+										Danger:       true,
+										OnConfirm:    func() { a.killRemoteProcessAsync(actionHostID, prCopy.PID, true) },
+									})
+								})
+							})
+						}
 
-				case 6: // Crontab 定时任务巡检
-					if len(snap.CronJobs) == 0 {
-						ui.Text(c, i18n.T("t_ssh_inspect_no_cron")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
-						return
-					}
-					for idx, cj := range snap.CronJobs {
-						cjCopy := cj
-						ui.Row(c.Key(fmt.Sprintf("ins-cj-%d", idx))).FillWidth().Height(28).Padding(0, 8).Gap(8).
-							Radius(6).Background(p.Card).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
-							uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, cjCopy.Schedule)
-							ui.Text(c, cjCopy.Source).Width(110).FontSize(p.FS(10)).Direction(ui.LeftToRight).TextColor(p.TextMuted).SingleLine()
-							ui.Text(c, cjCopy.Command).Grow(1).MinWidth(0).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.Text).SingleLine()
-							if a.renderSSHTinyBtn(c, p, fmt.Sprintf("cj-cp-%d", idx), uikit.IconCopy, i18n.T("t_ssh_action_copy_short"), false) {
-								a.copyTextToClipboard("cron", cjCopy.Command)
-							}
+					case 1: // 监听端口 + 一键转为本地 -L 转发隧道
+						if len(snap.Ports) == 0 {
+							ui.Text(i18n.T("t_ssh_inspect_no_ports")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
+							return
+						}
+						for idx, lp := range snap.Ports {
+							lpCopy := lp
+							ui.Row().Key(fmt.Sprintf("ins-pt-%d-%d", idx, lpCopy.Port)).Style(s.Width(s.Fill), s.Height(28), s.Padding(0, 8), s.Gap(8), s.Radius(6), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Children(func() {
+								uikit.RenderBadge(p, p.AccentSoft, p.Accent, strings.ToUpper(lpCopy.Proto))
+								ui.Textf("%s:%d", lpCopy.BindAddr, lpCopy.Port).Style(s.Width(150), s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.MonoFW(700))), s.Font(p.Mono()), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
+								procTxt := lpCopy.ProcessName
+								if lpCopy.PID > 0 {
+									procTxt = fmt.Sprintf("%s (PID %d)", firstNonEmpty(lpCopy.ProcessName, "proc"), lpCopy.PID)
+								}
+								ui.Text(procTxt).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
+								a.renderSSHTinyBtn(p, fmt.Sprintf("fwd-pt-%d-%d", idx, lpCopy.Port), uikit.IconTunnel, i18n.T("t_ssh_inspect_forward_port_btn"), true, func() {
+									a.quickForwardRemotePort(actionHostID, lpCopy)
+								})
+							})
+						}
+
+					case 2: // Docker 容器
+						if len(snap.Containers) == 0 {
+							ui.Text(i18n.T("t_ssh_inspect_no_docker")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
+							return
+						}
+						for _, ct := range snap.Containers {
+							ctCopy := ct
+							running := ctCopy.State == "running"
+							ui.Row().Key("ins-dk-"+ctCopy.ID).Style(s.Width(s.Fill), s.Height(30), s.Padding(0, 8), s.Gap(8), s.Radius(6), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Children(func() {
+								dotCol := p.TextMuted
+								if running {
+									dotCol = p.Success
+								}
+								ui.Box().Style(uikit.SizeAttr(6.5, 6.5), s.Radius(99), s.Background(dotCol), s.NoShrink(true))
+								ui.Text(ctCopy.Name).Style(s.Width(130), s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
+								ui.Text(ctCopy.Image).Style(s.Width(170), s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+								ui.Text(firstNonEmpty(ctCopy.Ports, ctCopy.Status)).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
+								if running {
+									a.renderSSHTinyBtn(p, "dk-exec-"+ctCopy.ID, uikit.IconTerminal, "Exec", false, func() {
+										a.sendCommandToHostTerminal(actionHostID, fmt.Sprintf("docker exec -it %s sh -c 'command -v bash >/dev/null && exec bash || exec sh'", ctCopy.Name), true)
+									})
+									a.renderSSHTinyBtn(p, "dk-log-"+ctCopy.ID, uikit.IconFile, i18n.T("t_ssh_inspect_docker_logs"), false, func() {
+										a.sendCommandToHostTerminal(actionHostID, fmt.Sprintf("docker logs -f --tail=120 %s", ctCopy.Name), true)
+									})
+									a.renderSSHTinyBtn(p, "dk-rst-"+ctCopy.ID, uikit.IconRefresh, i18n.T("t_ssh_inspect_docker_restart"), false, func() {
+										a.runRemoteDockerActionAsync(actionHostID, ctCopy.ID, "restart")
+									})
+									a.renderSSHTinyBtn(p, "dk-stp-"+ctCopy.ID, uikit.IconStop, i18n.T("t_ssh_tunnels_stop_btn"), false, func() {
+										a.runRemoteDockerActionAsync(actionHostID, ctCopy.ID, "stop")
+									})
+								} else {
+									a.renderSSHTinyBtn(p, "dk-sta-"+ctCopy.ID, uikit.IconPlay, i18n.T("t_ssh_tunnels_start_btn"), true, func() {
+										a.runRemoteDockerActionAsync(actionHostID, ctCopy.ID, "start")
+									})
+								}
+							})
+						}
+
+					case 3: // 多盘挂载点 & 多卡 GPU
+						ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(5)).Children(func() {
+								ui.Text(i18n.T("t_ssh_inspect_disks_heading")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.TextSecondary))
+								for _, dk := range snap.Disks {
+									ui.Column().Key("ins-dkm-"+dk.Mount).Style(s.Width(s.Fill), s.Padding(6, 8), s.Gap(3), s.Radius(6), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+										ui.Row().Style(s.Align(s.Center), s.Gap(6)).Direction(ui.LeftToRight).Children(func() {
+											ui.Text(dk.Mount).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.MonoFW(700))), s.Font(p.Mono()), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+											ui.Textf("%.0f/%.0f GB (%d%%)", dk.UsedGB, dk.TotalGB, dk.UsedPct).Style(s.FontSize(p.FS(10)), s.FontFeatures("tnum"), s.TextColor(p.TextSecondary), s.SingleLine(true))
+										})
+										ui.Box().Style(s.Width(s.Fill), s.Height(4), s.Radius(99), s.Background(p.SurfaceSub), s.Overflow(s.Clip)).Children(func() {
+											ui.Box().Style(s.Width(s.Percent(float32(uikit.Clamp01(float64(dk.UsedPct)/100.0)*100))), s.Height(s.Fill), s.Radius(99), s.Background(sshMetricLevelColor(p, float64(dk.UsedPct), p.Accent)))
+										})
+									})
+								}
+							})
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(5)).Children(func() {
+								ui.Text(i18n.T("t_ssh_inspect_gpus_heading")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.TextSecondary))
+								if len(snap.GPUs) == 0 {
+									ui.Text(i18n.T("t_ssh_inspect_no_gpus")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted))
+								}
+								for _, g := range snap.GPUs {
+									vramPct := 0.0
+									if g.MemTotalMB > 0 {
+										vramPct = float64(g.MemUsedMB) * 100.0 / float64(g.MemTotalMB)
+									}
+									ui.Column().Key(fmt.Sprintf("ins-gpu-%d", g.Index)).Style(s.Width(s.Fill), s.Padding(6, 8), s.Gap(3), s.Radius(6), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+										ui.Row().Style(s.Align(s.Center), s.Gap(6)).Direction(ui.LeftToRight).Children(func() {
+											ui.Textf("GPU %d · %s", g.Index, g.Name).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+											ui.Textf("%d%% · %d°C", g.UtilPct, g.TempC).Style(s.FontSize(p.FS(10)), s.FontWeight(s.Weight(p.FW(700))), s.FontFeatures("tnum"), s.TextColor(p.Accent), s.SingleLine(true))
+										})
+										ui.Row().Style(s.Align(s.Center), s.Gap(6)).Direction(ui.LeftToRight).Children(func() {
+											ui.Box().Style(s.Grow(1), s.Height(4), s.Radius(99), s.Background(p.SurfaceSub), s.Overflow(s.Clip)).Children(func() {
+												ui.Box().Style(s.Width(s.Percent(float32(uikit.Clamp01(vramPct/100.0)*100))), s.Height(s.Fill), s.Radius(99), s.Background(p.Cyan))
+											})
+											ui.Textf("%d/%d MiB", g.MemUsedMB, g.MemTotalMB).Style(s.FontSize(p.FS(9.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
+										})
+									})
+								}
+							})
 						})
+
+					case 5: // Systemd 服务单元巡检、搜索过滤、二次确认启停与 journalctl 最近 100 行日志面板
+						units := a.systemdUnitsForHost(actionHostID)
+						if len(units) == 0 && snap != nil {
+							units = snap.Services
+						}
+						if a.systemdLoading && len(units) == 0 {
+							ui.Text(i18n.T("t_sftp_systemd_loading")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
+							return
+						}
+						if a.systemdErr != "" && a.systemdHostID == actionHostID {
+							ui.Row().Style(s.Width(s.Fill), s.Padding(6, 9), s.Gap(6), s.Radius(6), s.Background(p.DangerSoft), s.Align(s.Center)).Children(func() {
+								ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(12, 12), s.TextColor(p.Danger), s.NoShrink(true))
+								ui.Text(a.systemdErr).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.Danger), s.Grow(1), s.SingleLine(true))
+							})
+						}
+						q := strings.ToLower(strings.TrimSpace(a.systemdFilter))
+						filtered := make([]sshcore.RemoteSystemdUnit, 0, len(units))
+						for _, sv := range units {
+							if q != "" {
+								hay := strings.ToLower(sv.Unit + " " + sv.Active + " " + sv.Sub + " " + sv.Description)
+								if !strings.Contains(hay, q) {
+									continue
+								}
+							}
+							filtered = append(filtered, sv)
+						}
+						if len(filtered) == 0 {
+							ui.Text(i18n.T("t_ssh_inspect_no_systemd")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
+						} else {
+							for _, sv := range filtered {
+								svCopy := sv
+								active := strings.EqualFold(svCopy.Active, "active")
+								selectedLog := a.journalOpen && a.journalHostID == actionHostID && a.journalUnit == svCopy.Unit
+								rowBorder := p.Border
+								rowBg := p.Card
+								if selectedLog {
+									rowBorder = p.AccentBorder
+									rowBg = p.AccentSoft.Alpha(0.35)
+								}
+								ui.Row().Key("ins-sv-"+svCopy.Unit).Style(s.Width(s.Fill), s.Height(28), s.Padding(0, 8), s.Gap(7), s.Radius(6), s.Background(rowBg), s.BorderWidth(1), s.BorderColor(rowBorder), s.Align(s.Center)).Children(func() {
+									dotCol := p.TextMuted
+									if active {
+										dotCol = p.Success
+									} else if strings.EqualFold(svCopy.Active, "failed") {
+										dotCol = p.Danger
+									}
+									ui.Box().Style(uikit.SizeAttr(6.5, 6.5), s.Radius(99), s.Background(dotCol), s.NoShrink(true))
+									nameBtn := ui.ButtonBase().Key("sv-pick-"+svCopy.Unit).Style(s.Width(176), s.Height(24), s.Justify(s.Start), s.Align(s.Center), s.Cursor(s.CursorPointer), s.NoShrink(true)).Label(svCopy.Unit)
+									nameBtn.Children(func() {
+										ui.Text(svCopy.Unit).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(700))), s.Font(p.Mono()), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
+									})
+									nameBtn.OnClick(uikit.Action(func() {
+										a.fetchSystemdJournalAsync(actionHostID, svCopy.Unit, 100)
+									}))
+									uikit.RenderBadge(p, p.SurfaceSub, dotCol, svCopy.Active+"/"+svCopy.Sub)
+									ui.Text(svCopy.Description).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(10.5)), s.TextColor(p.TextSecondary), s.SingleLine(true))
+									a.renderSSHTinyBtn(p, "sv-log-"+svCopy.Unit, uikit.IconFile, i18n.T("t_sftp_systemd_btn_logs"), selectedLog, func() {
+										a.fetchSystemdJournalAsync(actionHostID, svCopy.Unit, 100)
+									})
+									if active {
+										a.renderSSHTinyBtn(p, "sv-rst-"+svCopy.Unit, uikit.IconRefresh, i18n.T("t_ssh_inspect_docker_restart"), false, func() {
+											a.confirmSystemdServiceAction(actionHostID, hostName, svCopy.Unit, "restart")
+										})
+										a.renderSSHTinyBtn(p, "sv-stp-"+svCopy.Unit, uikit.IconStop, i18n.T("t_ssh_tunnels_stop_btn"), false, func() {
+											a.confirmSystemdServiceAction(actionHostID, hostName, svCopy.Unit, "stop")
+										})
+									} else {
+										a.renderSSHTinyBtn(p, "sv-sta-"+svCopy.Unit, uikit.IconPlay, i18n.T("t_ssh_tunnels_start_btn"), true, func() {
+											a.confirmSystemdServiceAction(actionHostID, hostName, svCopy.Unit, "start")
+										})
+									}
+								})
+							}
+						}
+
+						// 内嵌 journalctl 最近 100 行日志查看面板
+						if a.journalOpen && a.journalHostID == actionHostID {
+							ui.Column().Key("ins-journal-panel").Style(s.Width(s.Fill), s.Margin(6, 0, 0, 0), s.Radius(8), s.Background(p.CodeBg), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Overflow(s.Clip)).Children(func() {
+								ui.Row().Unselectable().Style(s.Height(28), s.Padding(0, 10), s.Gap(6), s.Background(p.Card), s.BorderColor(p.Divider), s.Align(s.Center), s.BorderWidth(0, 0, 1, 0)).Children(func() {
+									ui.Icon(uikit.IconFile).Style(uikit.SizeAttr(12, 12), s.TextColor(p.Accent), s.NoShrink(true))
+									ui.Text(i18n.Tf("t_sftp_systemd_journal_title", i18n.Args{"unit": a.journalUnit, "lines": 100})).
+										Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
+									ui.Spacer()
+									a.renderSSHTinyBtn(p, "jrn-ref", uikit.IconRefresh, i18n.T("t_ssh_action_refresh"), false, func() {
+										a.fetchSystemdJournalAsync(actionHostID, a.journalUnit, 100)
+									})
+									a.renderSSHTinyBtn(p, "jrn-follow", uikit.IconTerminal, i18n.T("t_sftp_systemd_journal_follow"), false, func() {
+										a.sendCommandToHostTerminal(actionHostID, fmt.Sprintf("journalctl -u %s -n 100 -f", a.journalUnit), true)
+									})
+									if a.journalLogs != "" {
+										a.renderSSHTinyBtn(p, "jrn-copy", uikit.IconCopy, i18n.T("t_ssh_action_copy_short"), false, func() {
+											a.copyTextToClipboard(a.journalUnit, a.journalLogs)
+										})
+									}
+									a.renderMiniActionBtn(p, "jrn-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
+										a.journalOpen = false
+									})
+								})
+								if a.journalLoading {
+									ui.Box().Style(s.Padding(10, 12)).Children(func() {
+										ui.Text(i18n.T("t_sftp_systemd_journal_loading")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted))
+									})
+								} else if a.journalErr != "" {
+									ui.Box().Style(s.Padding(8, 12), s.Background(p.DangerSoft)).Children(func() {
+										ui.Text(a.journalErr).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.Danger)).Direction(ui.LeftToRight)
+									})
+								} else {
+									logText := strings.TrimSpace(a.journalLogs)
+									if logText == "" {
+										logText = i18n.T("t_sftp_systemd_journal_empty")
+									}
+									ui.ScrollView().Key("jrn-scroll-"+a.journalUnit).Style(s.Width(s.Fill), s.Height(138)).Children(func() {
+										ui.Box().Selectable().Style(s.Padding(8, 10), s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+											ui.Text(logText).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
+										})
+									})
+								}
+							})
+						}
+
+					case 6: // Crontab 定时任务巡检
+						if len(snap.CronJobs) == 0 {
+							ui.Text(i18n.T("t_ssh_inspect_no_cron")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
+							return
+						}
+						for idx, cj := range snap.CronJobs {
+							cjCopy := cj
+							ui.Row().Key(fmt.Sprintf("ins-cj-%d", idx)).Style(s.Width(s.Fill), s.Height(28), s.Padding(0, 8), s.Gap(8), s.Radius(6), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Children(func() {
+								uikit.RenderBadge(p, p.AccentSoft, p.Accent, cjCopy.Schedule)
+								ui.Text(cjCopy.Source).Style(s.Width(110), s.FontSize(p.FS(10)), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+								ui.Text(cjCopy.Command).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
+								a.renderSSHTinyBtn(p, fmt.Sprintf("cj-cp-%d", idx), uikit.IconCopy, i18n.T("t_ssh_action_copy_short"), false, func() {
+									a.copyTextToClipboard("cron", cjCopy.Command)
+								})
+							})
+						}
 					}
-				}
+				})
 			})
 		})
 	})
 }
 
 // renderSSHMetricsHistoryTab 渲染从 DuckDB ssh_host_metrics 加载的远端主机历史监控趋势（CPU / 内存 / 磁盘 / 负载均值与峰值）
-func (a *Module) renderSSHMetricsHistoryTab(c *ui.Context, p uikit.Palette, hostID string) {
+func (a *Module) renderSSHMetricsHistoryTab(p uikit.Palette, hostID string) {
+
 	if a.sshHistLoading && len(a.sshHistRecords) == 0 {
-		ui.Column(c).FillWidth().Padding(24).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, i18n.T("t_ssh_history_loading")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
+		ui.Column().Style(s.Width(s.Fill), s.Padding(24), s.Align(s.Center)).Children(func() {
+
+			ui.Text(i18n.T("t_ssh_history_loading")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
 		})
 		return
 	}
+
 	if a.sshHistErr != "" && len(a.sshHistRecords) == 0 {
-		ui.Row(c).FillWidth().Padding(10, 14).Gap(6).Background(p.DangerSoft).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, uikit.IconAlert).Size(12.5, 12.5).TextColor(p.Danger).Shrink(0)
-			ui.Text(c, a.sshHistErr).FontSize(p.FS(11)).TextColor(p.Danger).Grow(1)
+
+		ui.Row().Style(s.Width(s.Fill), s.Padding(10, 14), s.Gap(6), s.Background(p.DangerSoft), s.Align(s.Center)).Children(func() {
+
+			ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(12.5, 12.5), s.TextColor(p.Danger), s.NoShrink(true))
+
+			ui.Text(a.sshHistErr).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger), s.Grow(1))
 		})
 		return
 	}
 	recs := a.sshHistRecords
+
 	if len(recs) == 0 || a.sshHistHostID != hostID {
-		ui.Column(c).FillWidth().Padding(24).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, i18n.T("t_ssh_history_empty")).FontSize(p.FS(11.5)).TextColor(p.TextMuted)
+		ui.Column().Style(s.Width(s.Fill), s.Padding(24), s.Align(s.Center)).Children(func() {
+
+			ui.Text(i18n.T("t_ssh_history_empty")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
 		})
 		return
 	}
@@ -488,36 +581,38 @@ func (a *Module) renderSSHMetricsHistoryTab(c *ui.Context, p uikit.Palette, host
 		timeFmt = "01-02 15:04"
 	}
 
-	ui.Column(c).FillWidth().Padding(8, 12).Gap(8).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			ui.Text(c, i18n.Tf("t_ssh_history_samples_meta", i18n.Args{
+	ui.Column().Style(s.Width(s.Fill), s.Padding(8, 12), s.Gap(8)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+
+			ui.Text(i18n.Tf("t_ssh_history_samples_meta", i18n.Args{
 				"count": n,
 				"from":  fromT.Format(timeFmt),
 				"to":    toT.Format(timeFmt),
-			})).FontSize(p.FS(10.5)).FontFeatures("tnum").TextColor(p.TextMuted).Grow(1).SingleLine()
+			})).Style(s.FontSize(p.FS(10.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true))
+
 			if last := recs[n-1]; last.MemTotalMB > 0 {
-				ui.Textf(c, "RAM %.1f/%.0f GB", float64(last.MemUsedMB)/1024.0, float64(last.MemTotalMB)/1024.0).
-					FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoWeight()).FontFeatures("tnum").
-					Direction(ui.LeftToRight).TextColor(p.TextSecondary).SingleLine()
+
+				ui.Textf("RAM %.1f/%.0f GB", float64(last.MemUsedMB)/1024.0, float64(last.MemTotalMB)/1024.0).
+					Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.FontFeatures("tnum"), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
 			}
 		})
 
-		ui.Row(c).FillWidth().Gap(8).Children(func() {
-			a.renderSSHHistorySeriesCard(c, p, "cpu-"+hostID, i18n.T("t_ssh_history_metric_cpu"),
+		ui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+			a.renderSSHHistorySeriesCard(p, "cpu-"+hostID, i18n.T("t_ssh_history_metric_cpu"),
 				fmt.Sprintf("%.1f%%", cpuPts[n-1]),
 				fmt.Sprintf("%.1f%%", cpuAvg), fmt.Sprintf("%.1f%%", cpuPeak),
 				cpuPts, 100.0, sshMetricLevelColor(p, cpuPeak, p.Accent))
-			a.renderSSHHistorySeriesCard(c, p, "mem-"+hostID, i18n.T("t_ssh_history_metric_mem"),
+			a.renderSSHHistorySeriesCard(p, "mem-"+hostID, i18n.T("t_ssh_history_metric_mem"),
 				fmt.Sprintf("%.1f%%", memPts[n-1]),
 				fmt.Sprintf("%.1f%%", memAvg), fmt.Sprintf("%.1f%%", memPeak),
 				memPts, 100.0, sshMetricLevelColor(p, memPeak, p.Cyan))
 		})
-		ui.Row(c).FillWidth().Gap(8).Children(func() {
-			a.renderSSHHistorySeriesCard(c, p, "disk-"+hostID, i18n.T("t_ssh_history_metric_disk"),
+		ui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+			a.renderSSHHistorySeriesCard(p, "disk-"+hostID, i18n.T("t_ssh_history_metric_disk"),
 				fmt.Sprintf("%.0f%%", diskPts[n-1]),
 				fmt.Sprintf("%.1f%%", diskAvg), fmt.Sprintf("%.0f%%", diskPeak),
 				diskPts, 100.0, sshMetricLevelColor(p, diskPeak, p.Warning))
-			a.renderSSHHistorySeriesCard(c, p, "load-"+hostID, i18n.T("t_ssh_history_metric_load"),
+			a.renderSSHHistorySeriesCard(p, "load-"+hostID, i18n.T("t_ssh_history_metric_load"),
 				fmt.Sprintf("%.2f", loadPts[n-1]),
 				fmt.Sprintf("%.2f", loadAvg), fmt.Sprintf("%.2f", loadPeak),
 				loadPts, loadMax, p.Success)
@@ -540,32 +635,33 @@ func sshSeriesStats(vals []float64) (avg, peak float64) {
 	return sum / float64(len(vals)), peak
 }
 
-func (a *Module) renderSSHHistorySeriesCard(c *ui.Context, p uikit.Palette, key, title, latest, avgStr, peakStr string, vals []float64, maxVal float64, lineCol ui.Color) {
+func (a *Module) renderSSHHistorySeriesCard(p uikit.Palette, key, title, latest, avgStr, peakStr string, vals []float64, maxVal float64, lineCol s.Color) {
 	if maxVal <= 0 {
 		maxVal = 100
 	}
 	snap := append([]float64(nil), vals...)
 	bgCol := p.Canvas
 	if p.Dark {
-		bgCol = ui.RGBA(15, 23, 42, 0.65)
+		bgCol = s.RGBA(15, 23, 42, 0.65)
 	}
 	gridCol := p.Divider.Alpha(0.75)
 	fillCol := lineCol.Alpha(0.18)
 
-	ui.Column(c.Key("shist-card-"+key)).Grow(1).MinWidth(0).Padding(7, 9).Gap(5).Radius(7).
-		Background(p.Card).Border(1, p.Border).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-			ui.Text(c, title).FontSize(p.FS(10.5)).FontWeight(p.FW(700)).TextColor(p.Text).SingleLine()
-			ui.Spacer(c)
-			ui.Text(c, latest).FontSize(p.FS(11.5)).FontWeight(p.FW(700)).FontFeatures("tnum").
-				Direction(ui.LeftToRight).TextColor(lineCol).SingleLine()
-		})
-		ui.Text(c, i18n.Tf("t_ssh_history_avg_peak", i18n.Args{"avg": avgStr, "peak": peakStr})).
-			FontSize(p.FS(9.5)).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+	ui.Column().Key("shist-card-"+key).Style(s.Grow(1), s.MinWidth(0), s.Padding(7, 9), s.Gap(5), s.Radius(7), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 
-		ui.Box(c.Key("shist-plot-" + key)).FillWidth().Height(46).Radius(5).Direction(ui.LeftToRight).Draw(func(pt *ui.Painter, r ui.Rect) {
+			ui.Text(title).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
+			ui.Spacer()
+
+			ui.Text(latest).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(700))), s.FontFeatures("tnum"), s.TextColor(lineCol), s.SingleLine(true)).Direction(ui.LeftToRight)
+		})
+
+		ui.Text(i18n.Tf("t_ssh_history_avg_peak", i18n.Args{"avg": avgStr, "peak": peakStr})).
+			Style(s.FontSize(p.FS(9.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
+
+		ui.Box().Key("shist-plot-"+key).Style(s.Width(s.Fill), s.Height(46), s.Radius(5)).Direction(ui.LeftToRight).Draw(func(pt *ui.Painter, r ui.Rect) {
 			pt.Fill(r, bgCol, 5)
-			pt.Stroke(r, gridCol, 5, 0.8)
+			pt.Border(r, gridCol, 0.8, 5)
 			midY := r.Y + r.H*0.5
 			pt.Line(r.X+3, midY, r.X+r.W-3, midY, 0.65, gridCol)
 
@@ -629,179 +725,306 @@ func (a *Module) renderSSHHistorySeriesCard(c *ui.Context, p uikit.Palette, key,
 }
 
 // renderSSHKeyVaultModal 渲染 SSH 密钥库管理弹窗（列表/生成 Ed25519·RSA/导入本地私钥/一键 ssh-copy-id 推公钥）
-func (a *Module) renderSSHKeyVaultModal(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHKeyVaultModal(p uikit.Palette) {
 	ws := a.sshWS
 	m := &ws.keyVaultModal
-	panelW := a.sshModalWidth(c, 640, 680)
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("ssh-kv-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(34).Children(func() {
-			if !m.Open {
-				return
-			}
-			back := ui.Box(c.Key("sshkv-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(backdropMotion)
-			if back.Clicked() {
-				m.Open = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				title := i18n.T("t_ssh_keyvault_title")
-				panel := ui.Column(c.Key("sshkv-panel")).Width(panelW).MaxHeight(640).Radius(13).Background(p.Drawer).
-					Border(1, p.BorderStrong).Shadow(0, 14, 38, 0, p.ShadowDrawer).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(modalMotion)
-				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconKey).Size(16, 16).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_ssh_modal_host_dpapi_badge"))
-						if uikit.RenderIconButton(c, p, "sshkv-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false) {
-							m.Open = false
-						}
-					})
-					ui.Row(c).Padding(0, 16, 10, 16).Gap(6).Children(func() {
-						for _, t := range []struct {
-							idx   int
-							label string
-						}{
-							{0, i18n.Tf("t_ssh_keyvault_tab_list", i18n.Args{"count": len(ws.keys)})},
-							{1, i18n.T("t_ssh_keyvault_tab_generate")},
-							{2, i18n.T("t_ssh_keyvault_tab_import")},
-						} {
-							if uikit.RenderToggleChip(c, p, fmt.Sprintf("kv-t-%d", t.idx), t.label, m.Tab == t.idx) {
-								m.Tab = t.idx
-								m.ErrMsg = ""
-							}
-						}
-					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
+	if !m.Open {
+		return
+	}
+	panelW := a.sshModalWidth(640, 680)
+	ui.Overlay(func() {
+		back := ui.Box().Key("sshkv-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(34), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			m.Open = false
+		}))
+		ui.Column().Key("sshkv-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(35), uikit.ModalMotion).PassThrough(true).Children(func() {
+			title := i18n.T("t_ssh_keyvault_title")
 
-					ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-						ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
+			panel := ui.Column().Key("sshkv-panel").Selectable().Style(s.Width(panelW), s.MaxHeight(640), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
+				Modal().Role(ui.RoleDialog).Label(title)
+				panel.Children(func() {
+					ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+
+						ui.Icon(uikit.IconKey).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Accent), s.NoShrink(true))
+
+						ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
+						uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_ssh_modal_host_dpapi_badge"))
+						uikit.RenderIconButton(p, "sshkv-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
+							m.Open = false
+						})
+
+					})
+					ui.Row().Style(s.Padding(0, 16, 10, 16), s.Gap(6)).Children(func() {
+						for _, t := range []struct {
+							idx     int
+							labelFn func() string
+						}{
+							{0, func() string {
+								a.modalRev.Track()
+								return i18n.Tf("t_ssh_keyvault_tab_list", i18n.Args{"count": len(ws.keys)})
+							}},
+							{1, func() string { return i18n.T("t_ssh_keyvault_tab_generate") }},
+							{2, func() string { return i18n.T("t_ssh_keyvault_tab_import") }},
+							{3, func() string { return i18n.T("t_ssh_keyvault_tab_known_hosts") }},
+						} {
+							tc := t
+							renderSSHToggleChipReactive(p, fmt.Sprintf("kv-t-%d", tc.idx), tc.labelFn,
+								func() bool { a.modalRev.Track(); return m.Tab == tc.idx },
+								func() {
+									m.Tab = tc.idx
+									m.ErrMsg = ""
+									if tc.idx == 3 && !m.KnownHostsLoaded {
+										a.loadLocalKnownHosts()
+									}
+									a.bumpModal()
+								})
+						}
+					})
+
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+
+					ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+						ui.DynamicOn(func() uint64 {
+							a.modalRev.Track()
+							h := newSSHHash64()
+							h.writeInt(m.Tab)
+							h.writeString(m.ErrMsg)
+							h.writeString(m.StatusMsg)
+							h.writeInt(len(ws.keys))
+							h.writeString(m.DeployHostID)
+							h.writeBool(m.Deploying)
+							h.writeString(m.NewType)
+							h.writeBool(m.Busy)
+							h.writeBool(m.KnownHostsLoaded)
+							h.writeInt(len(m.KnownHosts))
+							h.writeInt(m.KnownHostRemoveLine)
+							h.writeString(m.KnownHostConfirmTail)
+							return h.sum()
+						}, func(_ uint64) {
+							ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+
 							if m.ErrMsg != "" {
-								ui.Text(c, m.ErrMsg).FontSize(p.FS(12)).TextColor(p.Danger)
+
+								ui.Text(m.ErrMsg).Style(s.FontSize(p.FS(12)), s.TextColor(p.Danger))
 							}
+
 							if m.StatusMsg != "" {
-								ui.Box(c).FillWidth().Padding(8, 10).Radius(7).Background(p.SuccessSoft).Children(func() {
-									ui.Text(c, m.StatusMsg).FontSize(p.FS(11.5)).TextColor(p.Success)
+
+								ui.Box().Style(s.Width(s.Fill), s.Padding(8, 10), s.Radius(7), s.Background(p.SuccessSoft)).Children(func() {
+
+									ui.Text(m.StatusMsg).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Success))
 								})
 							}
 
 							switch m.Tab {
 							case 0: // 密钥列表 + 一键 ssh-copy-id 部署公钥
 								if len(ws.keys) == 0 {
-									ui.Column(c).FillWidth().Padding(24).Gap(8).AlignItems(ui.Center).Children(func() {
-										ui.Icon(c, uikit.IconKey).Size(26, 26).TextColor(p.TextMuted)
-										ui.Text(c, i18n.T("t_ssh_keyvault_empty")).FontSize(p.FS(12)).TextColor(p.TextMuted)
+									ui.Column().Style(s.Width(s.Fill), s.Padding(24), s.Gap(8), s.Align(s.Center)).Children(func() {
+
+										ui.Icon(uikit.IconKey).Style(uikit.SizeAttr(26, 26), s.TextColor(p.TextMuted))
+
+										ui.Text(i18n.T("t_ssh_keyvault_empty")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextMuted))
 									})
 									return
 								}
 								if len(ws.hosts) > 0 {
-									ui.Column(c).FillWidth().Padding(8, 10).Gap(5).Radius(8).Background(p.SurfaceSub).Border(1, p.Border).Children(func() {
-										ui.Text(c, i18n.T("t_ssh_keyvault_deploy_target_label")).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextSecondary)
-										ui.Row(c).Gap(5).Wrap().Children(func() {
+
+									ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(5), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+
+										ui.Text(i18n.T("t_ssh_keyvault_deploy_target_label")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
+										ui.Row().Style(s.Gap(5), s.Wrap(true)).Children(func() {
 											for _, h := range ws.hosts {
 												hc := h
-												if uikit.RenderToggleChip(c, p, "kv-dh-"+hc.ID, hc.Name, m.DeployHostID == hc.ID) {
+												uikit.RenderToggleChip(p, "kv-dh-"+hc.ID, hc.Name, m.DeployHostID == hc.ID, func() {
 													m.DeployHostID = hc.ID
-												}
+												})
+
 											}
 										})
 									})
 								}
 								for _, k := range ws.keys {
 									kc := k
-									ui.Column(c.Key("kv-item-"+kc.ID)).FillWidth().Padding(10, 12).Gap(5).Radius(9).Background(p.Card).Border(1, p.Border).Children(func() {
-										ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-											ui.Icon(c, uikit.IconKey).Size(13, 13).TextColor(p.Accent).Shrink(0)
-											ui.Text(c, kc.Name).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1).SingleLine()
-											uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, strings.ToUpper(kc.KeyType))
+
+									ui.Column().Key("kv-item-"+kc.ID).Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(5), s.Radius(9), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+										ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+
+											ui.Icon(uikit.IconKey).Style(uikit.SizeAttr(13, 13), s.TextColor(p.Accent), s.NoShrink(true))
+
+											ui.Text(kc.Name).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+											uikit.RenderBadge(p, p.AccentSoft, p.Accent, strings.ToUpper(kc.KeyType))
 										})
-										ui.Text(c, kc.Fingerprint).FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.TextMuted).SingleLine()
-										ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-											if a.renderSSHTinyBtn(c, p, "kv-cp-"+kc.ID, uikit.IconCopy, i18n.T("t_ssh_keyvault_copy_pub"), false) {
+
+										ui.Text(kc.Fingerprint).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+										ui.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+											a.renderSSHTinyBtn(p, "kv-cp-"+kc.ID, uikit.IconCopy, i18n.T("t_ssh_keyvault_copy_pub"), false, func() {
 												a.copyTextToClipboard(kc.Name, kc.PublicKey)
-											}
+											})
 											if m.DeployHostID != "" {
 												depLbl := i18n.T("t_ssh_keyvault_deploy_btn")
 												if m.Deploying {
 													depLbl = i18n.T("t_ssh_keyvault_deploying")
 												}
-												if a.renderSSHTinyBtn(c, p, "kv-dep-"+kc.ID, uikit.IconUpload, depLbl, true) && !m.Deploying {
-													a.deployVaultKeyToHostAsync(kc.ID, m.DeployHostID)
-												}
+												a.renderSSHTinyBtn(p, "kv-dep-"+kc.ID, uikit.IconUpload, depLbl, true, func() {
+													if !m.Deploying {
+														a.deployVaultKeyToHostAsync(kc.ID, m.DeployHostID)
+													}
+												})
 											}
-											ui.Spacer(c)
-											if a.renderSSHTinyBtn(c, p, "kv-del-"+kc.ID, uikit.IconTrash, i18n.T("t_ssh_action_delete"), false) {
+											ui.Spacer()
+											a.renderSSHTinyBtn(p, "kv-del-"+kc.ID, uikit.IconTrash, i18n.T("t_ssh_action_delete"), false, func() {
 												a.deleteVaultKey(kc.ID)
-											}
+											})
 										})
 									})
 								}
 
 							case 1: // 纯 Go 生成新密钥对
-								uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_keyvault_name_label"), "")
-								uikit.RenderStyledInput(c, p, "kv-gen-name", &m.NewName, "prod-ed25519-2026", i18n.T("t_ssh_keyvault_name_label"), false)
-								uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_keyvault_algo_label"), "")
-								ui.Row(c).Gap(6).Children(func() {
-									if uikit.RenderToggleChip(c, p, "kv-alg-ed", "Ed25519 (Recommended)", m.NewType != "rsa") {
+								uikit.RenderFieldLabel(p, i18n.T("t_ssh_keyvault_name_label"), "")
+								uikit.RenderStyledInput(p, "kv-gen-name", &m.NewName, "prod-ed25519-2026", i18n.T("t_ssh_keyvault_name_label"), false)
+								uikit.RenderFieldLabel(p, i18n.T("t_ssh_keyvault_algo_label"), "")
+								ui.Row().Style(s.Gap(6)).Children(func() {
+									uikit.RenderToggleChip(p, "kv-alg-ed", "Ed25519 (Recommended)", m.NewType != "rsa", func() {
 										m.NewType = "ed25519"
-									}
-									if uikit.RenderToggleChip(c, p, "kv-alg-rsa", "RSA 3072", m.NewType == "rsa") {
+									})
+
+									uikit.RenderToggleChip(p, "kv-alg-rsa", "RSA 3072", m.NewType == "rsa", func() {
 										m.NewType = "rsa"
-									}
+									})
+
 								})
-								uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_modal_host_passphrase_label"), i18n.T("t_ssh_modal_host_passphrase_hint"))
-								uikit.RenderStyledInput(c, p, "kv-gen-pass", &m.NewPass, "", i18n.T("t_ssh_modal_host_passphrase_a11y"), true)
-								ui.Row(c).Children(func() {
-									if uikit.RenderPrimaryAction(c, p, "kv-gen-go", uikit.IconKey, i18n.T("t_ssh_keyvault_gen_submit")) && !m.Busy {
-										a.generateVaultKey()
-									}
+								uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_passphrase_label"), i18n.T("t_ssh_modal_host_passphrase_hint"))
+								uikit.RenderStyledInput(p, "kv-gen-pass", &m.NewPass, "", i18n.T("t_ssh_modal_host_passphrase_a11y"), true)
+								ui.Row().Children(func() {
+									uikit.RenderPrimaryAction(p, "kv-gen-go", uikit.IconKey, i18n.T("t_ssh_keyvault_gen_submit"), func() {
+										if !m.Busy {
+											a.generateVaultKey()
+										}
+									})
+
 								})
 
 							case 2: // 导入本地私钥文件
-								uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_keyvault_name_label"), "")
-								uikit.RenderStyledInput(c, p, "kv-imp-name", &m.ImportName, "company-ops-key", i18n.T("t_ssh_keyvault_name_label"), false)
-								uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_modal_host_key_label"), "")
-								ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-									ui.Box(c).Grow(1).MinWidth(0).Children(func() {
-										a.renderSSHLTRInput(c, p, "kv-imp-path", &m.ImportPath, `~/.ssh/id_ed25519`, i18n.T("t_ssh_modal_host_key_a11y"), false)
+								uikit.RenderFieldLabel(p, i18n.T("t_ssh_keyvault_name_label"), "")
+								uikit.RenderStyledInput(p, "kv-imp-name", &m.ImportName, "company-ops-key", i18n.T("t_ssh_keyvault_name_label"), false)
+								uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_key_label"), "")
+								ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+									ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+										a.renderSSHLTRInput(p, "kv-imp-path", &m.ImportPath, `~/.ssh/id_ed25519`, i18n.T("t_ssh_modal_host_key_a11y"), false)
 									})
-									if uikit.RenderPillButton(c, p, "kv-imp-pick", uikit.IconFolder, i18n.T("t_ssh_modal_host_key_pick"), false) && !a.isDemo() {
-										keyTitle := i18n.T("t_ssh_dialog_pick_key_file")
-										go func() {
-											paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: a.win(), Title: keyTitle})
-											if err == nil && len(paths) > 0 {
-												a.updateUI(func() { m.ImportPath = paths[0] })
-											}
-										}()
-									}
+									uikit.RenderPillButton(p, "kv-imp-pick", uikit.IconFolder, i18n.T("t_ssh_modal_host_key_pick"), false, func() {
+										if !a.isDemo() {
+											keyTitle := i18n.T("t_ssh_dialog_pick_key_file")
+											go func() {
+												paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: a.win(), Title: keyTitle})
+												if err == nil && len(paths) > 0 {
+													a.updateUI(func() { m.ImportPath = paths[0] })
+												}
+											}()
+										}
+									})
+
 								})
-								uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_modal_host_passphrase_label"), "")
-								uikit.RenderStyledInput(c, p, "kv-imp-pass", &m.ImportPass, "", i18n.T("t_ssh_modal_host_passphrase_a11y"), true)
-								ui.Row(c).Children(func() {
-									if uikit.RenderPrimaryAction(c, p, "kv-imp-go", uikit.IconDownload, i18n.T("t_ssh_keyvault_imp_submit")) && !m.Busy {
-										a.importVaultKey()
+								uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_passphrase_label"), "")
+								uikit.RenderStyledInput(p, "kv-imp-pass", &m.ImportPass, "", i18n.T("t_ssh_modal_host_passphrase_a11y"), true)
+								ui.Row().Children(func() {
+									uikit.RenderPrimaryAction(p, "kv-imp-go", uikit.IconDownload, i18n.T("t_ssh_keyvault_imp_submit"), func() {
+										if !m.Busy {
+											a.importVaultKey()
+										}
+									})
+
+								})
+
+							case 3: // 本地 ~/.ssh/known_hosts 指纹核查与末 6 位防误删移除
+								khFilterRev := ui.NewSignal[uint64](0)
+								ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+									ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+										a.renderSSHLTRInput(p, "kv-kh-filter", &m.KnownHostFilter, i18n.T("t_ssh_known_hosts_filter_placeholder"), i18n.T("t_ssh_known_hosts_filter_placeholder"), false, func(_ string) {
+											khFilterRev.Set(khFilterRev.Peek() + 1)
+										})
+									})
+									uikit.RenderPillButton(p, "kv-kh-ref", uikit.IconRefresh, i18n.T("t_ssh_action_refresh"), false, func() {
+										a.loadLocalKnownHosts()
+									})
+								})
+								ui.DynamicOn(khFilterRev.Get, func(_ uint64) {
+									if len(m.KnownHosts) == 0 {
+										ui.Column().Style(s.Width(s.Fill), s.Padding(20), s.Align(s.Center)).Children(func() {
+											ui.Text(i18n.T("t_ssh_known_hosts_empty")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextMuted))
+										})
+										return
+									}
+									fq := strings.ToLower(strings.TrimSpace(m.KnownHostFilter))
+									for _, kh := range m.KnownHosts {
+										kc := kh
+										if fq != "" && !strings.Contains(strings.ToLower(kc.HostDisplay+" "+kc.KeyType+" "+kc.Fingerprint), fq) {
+											continue
+										}
+										confirming := m.KnownHostRemoveLine == kc.LineNumber
+
+										ui.Column().Key(fmt.Sprintf("kv-kh-%d", kc.LineNumber)).Style(s.Width(s.Fill), s.Padding(9, 11), s.Gap(5), s.Radius(8), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+											ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+												ui.Text(kc.HostDisplay).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+												uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, kc.KeyType)
+												if kc.Hashed {
+													uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, "HASHED")
+												}
+												if kc.Marker != "" {
+													uikit.RenderTinyTag(p, p.WarningSoft, p.Warning, kc.Marker)
+												}
+											})
+
+											ui.Text(kc.Fingerprint).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+											ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+												a.renderSSHTinyBtn(p, fmt.Sprintf("kv-kh-cp-%d", kc.LineNumber), uikit.IconCopy, i18n.T("t_ssh_known_hosts_copy_fp"), false, func() {
+													a.copyTextToClipboard(kc.HostDisplay, kc.Fingerprint)
+												})
+												if !confirming {
+													a.renderSSHTinyBtn(p, fmt.Sprintf("kv-kh-rm-%d", kc.LineNumber), uikit.IconTrash, i18n.T("t_ssh_known_hosts_remove_btn"), false, func() {
+														m.KnownHostRemoveLine = kc.LineNumber
+														m.KnownHostConfirmTail = ""
+														m.ErrMsg = ""
+													})
+												} else {
+													ui.Box().Style(s.Width(150)).Children(func() {
+														a.renderSSHLTRInput(p, fmt.Sprintf("kv-kh-tail-%d", kc.LineNumber), &m.KnownHostConfirmTail, i18n.Tf("t_ssh_known_hosts_tail6_placeholder", i18n.Args{"tail": kc.FingerprintLast6}), i18n.T("t_ssh_known_hosts_remove_btn"), false)
+													})
+													uikit.RenderDangerAction(p, fmt.Sprintf("kv-kh-ok-%d", kc.LineNumber), uikit.IconTrash, i18n.T("t_ssh_known_hosts_confirm_remove"), func() {
+														a.confirmRemoveLocalKnownHost(kc)
+													})
+													a.renderSSHTinyBtn(p, fmt.Sprintf("kv-kh-can-%d", kc.LineNumber), uikit.IconClose, i18n.T("t_common_cancel"), false, func() {
+														m.KnownHostRemoveLine = 0
+														m.KnownHostConfirmTail = ""
+													})
+												}
+											})
+										})
 									}
 								})
 							}
 						})
+						})
 					})
 
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPrimaryAction(c, p, "sshkv-done", uikit.IconCheck, i18n.T("t_ssh_settings_done")) {
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Row().Style(s.Padding(10, 16)).Children(func() {
+						ui.Spacer()
+						uikit.RenderPrimaryAction(p, "sshkv-done", uikit.IconCheck, i18n.T("t_ssh_settings_done"), func() {
 							m.Open = false
-						}
+							a.bumpModal()
+						})
+
 					})
 				})
 			})
-		})
 	})
 }
 
 // renderSSHDangerGuardModal 渲染生产环境/广播高危命令二次确认拦截弹窗
-func (a *Module) renderSSHDangerGuardModal(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHDangerGuardModal(p uikit.Palette) {
 	m := &a.sshWS.dangerModal
-	panelW := a.sshModalWidth(c, 500, 540)
+	panelW := a.sshModalWidth(500, 540)
 	title := i18n.T("t_ssh_danger_modal_title")
 	description := i18n.Tf("t_ssh_danger_modal_desc", i18n.Args{"target": m.TargetSummary})
 	cancelLabel, confirmLabel := i18n.T("t_ssh_danger_cancel_btn"), i18n.T("t_ssh_danger_confirm_btn")
@@ -810,243 +1033,512 @@ func (a *Module) renderSSHDangerGuardModal(c *ui.Context, p uikit.Palette) {
 		description = i18n.Tf("t_ssh_guard_unverified_desc", i18n.Args{"target": m.TargetSummary})
 		cancelLabel, confirmLabel = i18n.T("t_ssh_guard_cancel"), i18n.T("t_ssh_guard_send")
 	}
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("ssh-danger-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(38).Children(func() {
-			if !m.Open {
-				return
-			}
-			back := ui.Box(c.Key("sshdg-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(backdropMotion)
-			if back.Clicked() {
-				a.cancelDangerGuard()
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				panel := ui.Column(c.Key("sshdg-panel")).Width(panelW).Radius(13).Background(p.Drawer).
-					Border(1.5, p.Danger).Shadow(0, 14, 38, 0, p.ShadowDrawer).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(modalMotion)
+	if !m.Open {
+		return
+	}
+	ui.Overlay(func() {
+		back := ui.Box().Key("sshdg-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(38), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			a.cancelDangerGuard()
+		}))
+		ui.Column().Key("sshdg-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
+
+			panel := ui.Column().Key("sshdg-panel").Selectable().Style(s.Width(panelW), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1.5), s.BorderColor(p.Danger), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
+				Modal().Role(ui.RoleDialog).Label(title)
 				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).Background(p.DangerSoft).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconShield).Size(17, 17).TextColor(p.Danger).Shrink(0)
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Danger).Grow(1)
+
+					ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Background(p.DangerSoft), s.Align(s.Center)).Children(func() {
+
+						ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(17, 17), s.TextColor(p.Danger), s.NoShrink(true))
+
+						ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Danger), s.Grow(1))
 					})
-					ui.Scroll(c).FillWidth().MaxHeight(300).Children(func() {
-						ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-							ui.Text(c, description).FontSize(p.FS(12)).TextColor(p.Text)
+					ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(300)).Children(func() {
+						ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+
+							ui.Text(description).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text))
+
 							if m.Command != "" {
-								ui.Box(c).FillWidth().Padding(10, 12).Radius(8).Background(p.SurfaceSub).Border(1, p.Danger.Alpha(0.4)).Direction(ui.LeftToRight).Children(func() {
-									ui.Text(c, m.Command).FontSize(p.FS(12)).FontWeight(p.MonoFW(700)).Font(p.Mono()).TextColor(p.Danger)
+
+								ui.Box().Style(s.Width(s.Fill), s.Padding(10, 12), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Danger.Alpha(0.4))).Direction(ui.LeftToRight).Children(func() {
+
+									ui.Text(m.Command).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.MonoFW(700))), s.Font(p.Mono()), s.TextColor(p.Danger))
 								})
 							}
+
 							if m.MatchedPattern != "" {
-								ui.Text(c, i18n.Tf("t_ssh_danger_modal_rule", i18n.Args{"pattern": m.MatchedPattern})).FontSize(p.FS(11)).TextColor(p.TextMuted)
+
+								ui.Text(i18n.Tf("t_ssh_danger_modal_rule", i18n.Args{"pattern": m.MatchedPattern})).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted))
 							}
 						})
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "sshdg-cancel", uikit.IconClose, cancelLabel, false) {
+
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Row().Style(s.Padding(10, 16), s.Gap(8)).Children(func() {
+						ui.Spacer()
+						uikit.RenderPillButton(p, "sshdg-cancel", uikit.IconClose, cancelLabel, false, func() {
 							a.cancelDangerGuard()
-						}
-						if uikit.RenderDangerAction(c, p, "sshdg-confirm", uikit.IconAlert, confirmLabel) {
+						})
+
+						uikit.RenderDangerAction(p, "sshdg-confirm", uikit.IconAlert, confirmLabel, func() {
 							a.confirmDangerGuard()
-						}
+						})
+
 					})
 				})
 			})
-		})
+	})
+}
+
+// renderSSHCredPromptModal 渲染 SSH 连接缺少凭据或认证失败时的交互式密码 / 私钥口令输入弹窗
+func (a *Module) renderSSHCredPromptModal(p uikit.Palette) {
+	m := &a.sshWS.credPromptModal
+	if !m.Open {
+		return
+	}
+	panelW := a.sshModalWidth(448, 492)
+	ui.Overlay(func() {
+		back := ui.Box().Key("sshcred-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(39), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			a.submitCredentialPromptModal(true)
+		}))
+		ui.Column().Key("sshcred-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(40), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.DynamicOn(func() uint64 {
+				a.modalRev.Track()
+				return m.Seq
+			}, func(seq uint64) {
+				isPassphrase := m.Req.Kind == sshcore.CredentialPromptPassphrase
+				title := i18n.T("t_ssh_cred_modal_title_password")
+				if isPassphrase {
+					title = i18n.T("t_ssh_cred_modal_title_passphrase")
+				}
+
+				panel := ui.Column().Key(fmt.Sprintf("sshcred-panel-%d", seq)).Selectable().Style(
+					s.Width(panelW), s.Radius(13), s.Background(p.Drawer),
+					s.BorderWidth(1), s.BorderColor(p.BorderStrong),
+					s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}),
+					s.Overflow(s.Clip),
+				).Modal().Role(ui.RoleDialog).Label(title)
+					panel.Children(func() {
+						// 顶栏
+						ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+							ui.Icon(uikit.IconKey).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Accent), s.NoShrink(true))
+							ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+							if m.Req.IsJumpHost {
+								uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_ssh_cred_jump_badge"))
+							}
+							uikit.RenderIconButton(p, "sshcred-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
+								a.submitCredentialPromptModal(true)
+							})
+						})
+
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+
+						ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+							// 目标主机摘要卡片
+							ui.Column().Style(
+								s.Width(s.Fill), s.Padding(8, 11), s.Gap(3), s.Radius(8),
+								s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border),
+							).Children(func() {
+								hostTitle := firstNonEmpty(m.Req.HostName, m.Req.Endpoint)
+								ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+									ui.Icon(uikit.IconSSH).Style(uikit.SizeAttr(13, 13), s.TextColor(p.Accent), s.NoShrink(true))
+									ui.Text(hostTitle).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+								})
+								if m.Req.Endpoint != "" && m.Req.Endpoint != hostTitle {
+									ui.Text(m.Req.Endpoint).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
+								}
+								if isPassphrase && strings.TrimSpace(m.Req.KeyLabel) != "" {
+									ui.Text(i18n.Tf("t_ssh_cred_key_label", i18n.Args{"key": m.Req.KeyLabel})).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.TextColor(p.Accent), s.SingleLine(true)).Direction(ui.LeftToRight)
+								}
+							})
+
+							// 认证失败或空输入行内提示
+							ui.DynamicOn(func() string {
+								a.modalRev.Track()
+								return m.ErrMsg
+							}, func(errMsg string) {
+								if errMsg == "" {
+									return
+								}
+								ui.Row().Key("sshcred-err").Style(
+									s.Width(s.Fill), s.Padding(7, 10), s.Gap(7), s.Radius(7),
+									s.Background(p.DangerSoft), s.BorderWidth(1), s.BorderColor(p.Danger.Alpha(0.35)),
+									s.Align(s.Center),
+								).Children(func() {
+									ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(13, 13), s.TextColor(p.Danger), s.NoShrink(true))
+									ui.Text(errMsg).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger), s.Grow(1))
+								})
+							})
+
+							// 用户名输入框（密码认证模式支持直接修正用户名）
+							if !isPassphrase {
+								uikit.RenderFieldLabel(p, i18n.T("t_ssh_cred_user_label"), "")
+								a.renderSSHLTRInput(p, fmt.Sprintf("sshcred-user-%d", seq), &m.Username, "root", i18n.T("t_ssh_cred_user_label"), false)
+							}
+
+							// 密码 / 私钥口令输入框（自动聚焦 + 回车直连 + 显示/隐藏明文切换）
+							secLabel := i18n.T("t_ssh_cred_password_label")
+							secPh := i18n.T("t_ssh_cred_password_ph")
+							if isPassphrase {
+								secLabel = i18n.T("t_ssh_cred_passphrase_label")
+								secPh = i18n.T("t_ssh_cred_passphrase_ph")
+							}
+							uikit.RenderFieldLabel(p, secLabel, "")
+							ui.DynamicOn(func() bool {
+								a.modalRev.Track()
+								return m.ShowSecret
+							}, func(show bool) {
+								box := ui.Row().Style(s.Width(s.Fill), s.MinHeight(34), s.Padding(3, 6, 3, 9), s.Gap(6), s.Align(s.Center)).Direction(ui.LeftToRight)
+								uikit.StyleInputBox(box, p, false)
+								box.Children(func() {
+									inp := ui.TextInputBase(uikit.BindString(&m.Secret, func(v string) {
+										if m.ErrMsg != "" && v != "" {
+											m.ErrMsg = ""
+											a.bumpModal()
+										}
+									})).
+										Placeholder(secPh).
+										Password(!show).
+										OnSubmit(uikit.Action(func() {
+											a.submitCredentialPromptModal(false)
+										}))
+									inp.Key(fmt.Sprintf("sshcred-sec-%d-%v", seq, show)).
+										AutoFocus().
+										Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(12.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
+										Direction(ui.LeftToRight).
+										Label(secLabel)
+
+									visLbl := i18n.T("t_ssh_cred_show_secret")
+									if show {
+										visLbl = i18n.T("t_ssh_cred_hide_secret")
+									}
+									visBtn := ui.ButtonBase().Key("sshcred-toggle-vis").Style(
+										s.Height(24), s.Padding(0, 7), s.Radius(5), s.Align(s.Center), s.Gap(4),
+										s.Cursor(s.CursorPointer), s.NoShrink(true),
+										s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border),
+										s.Hover(s.Background(p.CardHover), s.BorderColor(p.BorderStrong)),
+									).Label(visLbl)
+									visBtn.Children(func() {
+										ui.Icon(uikit.IconEye).Style(uikit.SizeAttr(12, 12), s.TextColor(p.TextSecondary), s.NoShrink(true))
+										ui.Text(visLbl).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.SingleLine(true))
+									})
+									visBtn.OnClick(uikit.Action(func() {
+										m.ShowSecret = !m.ShowSecret
+										a.bumpModal()
+									}))
+								})
+							})
+
+							// 可选：记住密码 / 更新已保存密码（仅持久化主机且可写时展示，登录成功后加密落盘）
+							if m.Req.CanSave && !a.isDemo() && a.isWritable() {
+								saveLbl := i18n.T("t_ssh_cred_save_password")
+								if isPassphrase {
+									if m.Req.HadSavedSecret {
+										saveLbl = i18n.T("t_ssh_cred_update_passphrase")
+									} else {
+										saveLbl = i18n.T("t_ssh_cred_save_passphrase")
+									}
+								} else if m.Req.HadSavedSecret {
+									saveLbl = i18n.T("t_ssh_cred_update_password")
+								}
+								ui.DynamicOn(func() bool {
+									a.modalRev.Track()
+									return m.Save
+								}, func(checked bool) {
+									saveRow := ui.ButtonBase().Key("sshcred-save-row").Style(
+										s.Width(s.Fill), s.MinHeight(28), s.Padding(4, 6), s.Radius(7),
+										s.Justify(s.Start), s.Align(s.Center), s.Gap(8),
+										s.Cursor(s.CursorPointer), s.Hover(s.Background(p.SurfaceSub)),
+									).Label(saveLbl)
+									saveRow.Children(func() {
+										cbAttrs := []s.Attr{
+											s.Width(17), s.Height(17), s.Radius(4.5),
+											s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+											s.BorderWidth(1),
+										}
+										if checked {
+											cbAttrs = append(cbAttrs, s.Background(p.Accent), s.BorderColor(p.Accent))
+										} else {
+											cbAttrs = append(cbAttrs, s.Background(p.Canvas), s.BorderColor(p.BorderStrong))
+										}
+										ui.Box().Style(cbAttrs...).Children(func() {
+											if checked {
+												ui.Icon(uikit.IconCheck).Style(s.Width(11), s.Height(11), s.TextColor(p.AccentText))
+											}
+										})
+										ui.Text(saveLbl).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextSecondary), s.Grow(1))
+									})
+									saveRow.OnClick(uikit.Action(func() {
+										m.Save = !m.Save
+										a.bumpModal()
+									}))
+								})
+							}
+						})
+
+						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+						ui.Row().Style(s.Padding(10, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+							ui.Text(i18n.T("t_ssh_cred_enter_hint")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true))
+							uikit.RenderPillButton(p, "sshcred-cancel", nil, i18n.T("t_ssh_action_cancel"), false, func() {
+								a.submitCredentialPromptModal(true)
+							})
+							uikit.RenderPrimaryAction(p, "sshcred-ok", uikit.IconCheck, i18n.T("t_ssh_cred_submit_btn"), func() {
+								a.submitCredentialPromptModal(false)
+							})
+						})
+					})
+				})
+			})
 	})
 }
 
 // renderSSHChallengeModal 渲染实时交互式 2FA / OTP / PAM 动态验证弹窗
-func (a *Module) renderSSHChallengeModal(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHChallengeModal(p uikit.Palette) {
 	m := &a.sshWS.challengeModal
-	panelW := a.sshModalWidth(c, 440, 480)
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("ssh-2fa-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(38).Children(func() {
-			if !m.Open {
-				return
-			}
-			back := ui.Box(c.Key("ssh2fa-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(backdropMotion)
-			if back.Clicked() {
-				a.submitChallengeModal(true)
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				panel := ui.Column(c.Key("ssh2fa-panel")).Width(panelW).Radius(13).Background(p.Drawer).
-					Border(1, p.BorderStrong).Shadow(0, 14, 38, 0, p.ShadowDrawer).Clip().
-					Modal().Role(ui.RoleDialog).Label(i18n.T("t_ssh_2fa_modal_title")).Transition(modalMotion)
+	if !m.Open {
+		return
+	}
+	panelW := a.sshModalWidth(440, 480)
+	ui.Overlay(func() {
+		back := ui.Box().Key("ssh2fa-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(38), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			a.submitChallengeModal(true)
+		}))
+		ui.Column().Key("ssh2fa-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
+
+			panel := ui.Column().Key("ssh2fa-panel").Selectable().Style(s.Width(panelW), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
+				Modal().Role(ui.RoleDialog).Label(i18n.T("t_ssh_2fa_modal_title"))
 				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconShield).Size(16, 16).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, i18n.T("t_ssh_2fa_modal_title")).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
+					ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+
+						ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Accent), s.NoShrink(true))
+
+						ui.Text(i18n.T("t_ssh_2fa_modal_title")).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
-						ui.Text(c, m.Req.Endpoint).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.Accent)
+
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+
+						ui.Text(m.Req.Endpoint).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Accent)).Direction(ui.LeftToRight)
+
 						if strings.TrimSpace(m.Req.Instruction) != "" {
-							ui.Text(c, m.Req.Instruction).FontSize(p.FS(11.5)).TextColor(p.TextSecondary)
+
+							ui.Text(m.Req.Instruction).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 						}
 						for i, q := range m.Req.Questions {
 							if i >= len(m.Answers) {
 								break
 							}
 							masked := i < len(m.Req.Echos) && !m.Req.Echos[i]
-							uikit.RenderFieldLabel(c, p, strings.TrimSpace(q), "")
-							a.renderSSHLTRInput(c, p, fmt.Sprintf("ssh2fa-q-%d", i), &m.Answers[i], "", q, masked)
+							uikit.RenderFieldLabel(p, strings.TrimSpace(q), "")
+							box := ui.Row().Style(s.Width(s.Fill), s.MinHeight(32), s.Padding(4, 9), s.Align(s.Center)).Direction(ui.LeftToRight)
+							uikit.StyleInputBox(box, p, false)
+							idx := i
+							box.Children(func() {
+								inp := ui.TextInputBase(uikit.BindString(&m.Answers[idx])).
+									Password(masked).
+									OnSubmit(uikit.Action(func() {
+										a.submitChallengeModal(false)
+									}))
+								inp.Key(fmt.Sprintf("ssh2fa-q-%d", idx)).
+									Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(12.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
+									Direction(ui.LeftToRight).
+									Label(q)
+								if idx == 0 {
+									inp.AutoFocus()
+								}
+							})
 						}
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "ssh2fa-cancel", nil, i18n.T("t_ssh_action_cancel"), false) {
+
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Row().Style(s.Padding(10, 16), s.Gap(8)).Children(func() {
+						ui.Spacer()
+						uikit.RenderPillButton(p, "ssh2fa-cancel", nil, i18n.T("t_ssh_action_cancel"), false, func() {
 							a.submitChallengeModal(true)
-						}
-						if uikit.RenderPrimaryAction(c, p, "ssh2fa-ok", uikit.IconCheck, i18n.T("t_ssh_2fa_submit_btn")) {
+						})
+
+						uikit.RenderPrimaryAction(p, "ssh2fa-ok", uikit.IconCheck, i18n.T("t_ssh_2fa_submit_btn"), func() {
 							a.submitChallengeModal(false)
-						}
+						})
+
 					})
 				})
 			})
-		})
 	})
 }
 
 // renderSSHHostKeyConfirmModal 渲染首次连接未知主机 SHA256 指纹人工确认弹窗
-func (a *Module) renderSSHHostKeyConfirmModal(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHHostKeyConfirmModal(p uikit.Palette) {
 	m := &a.sshWS.hostKeyModal
-	panelW := a.sshModalWidth(c, 480, 520)
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("ssh-hk-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(38).Children(func() {
-			if !m.Open {
-				return
-			}
-			back := ui.Box(c.Key("sshhk-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(backdropMotion)
-			if back.Clicked() {
-				a.submitHostKeyConfirmModal(false)
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				panel := ui.Column(c.Key("sshhk-panel")).Width(panelW).Radius(13).Background(p.Drawer).
-					Border(1, p.BorderStrong).Shadow(0, 14, 38, 0, p.ShadowDrawer).Clip().
-					Modal().Role(ui.RoleDialog).Label(i18n.T("t_ssh_hostkey_modal_title")).Transition(modalMotion)
+	if !m.Open {
+		return
+	}
+	panelW := a.sshModalWidth(480, 520)
+	ui.Overlay(func() {
+		back := ui.Box().Key("sshhk-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(38), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			a.submitHostKeyConfirmModal(false)
+		}))
+		ui.Column().Key("sshhk-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
+
+			panel := ui.Column().Key("sshhk-panel").Selectable().Style(s.Width(panelW), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
+				Modal().Role(ui.RoleDialog).Label(i18n.T("t_ssh_hostkey_modal_title"))
 				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconShield).Size(16, 16).TextColor(p.Warning).Shrink(0)
-						ui.Text(c, i18n.T("t_ssh_hostkey_modal_title")).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
+					ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+
+						ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Warning), s.NoShrink(true))
+
+						ui.Text(i18n.T("t_ssh_hostkey_modal_title")).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Column(c).Padding(14, 16).Gap(8).Children(func() {
-						ui.Text(c, i18n.Tf("t_ssh_hostkey_modal_desc", i18n.Args{"host": m.Req.HostAddr})).FontSize(p.FS(12)).TextColor(p.Text)
-						ui.Column(c).FillWidth().Padding(10, 12).Gap(4).Radius(8).Background(p.SurfaceSub).Border(1, p.Border).Direction(ui.LeftToRight).Children(func() {
-							ui.Text(c, m.Req.KeyType).FontSize(p.FS(11)).FontWeight(p.MonoFW(700)).Font(p.Mono()).TextColor(p.Accent)
-							ui.Text(c, m.Req.Fingerprint).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text)
+
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Column().Style(s.Padding(14, 16), s.Gap(8)).Children(func() {
+
+						ui.Text(i18n.Tf("t_ssh_hostkey_modal_desc", i18n.Args{"host": m.Req.HostAddr})).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text))
+
+						ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(4), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Direction(ui.LeftToRight).Children(func() {
+
+							ui.Text(m.Req.KeyType).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.MonoFW(700))), s.Font(p.Mono()), s.TextColor(p.Accent))
+
+							ui.Text(m.Req.Fingerprint).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text))
 						})
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "sshhk-reject", nil, i18n.T("t_ssh_hostkey_reject_btn"), false) {
+
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Row().Style(s.Padding(10, 16), s.Gap(8)).Children(func() {
+						ui.Spacer()
+						uikit.RenderPillButton(p, "sshhk-reject", nil, i18n.T("t_ssh_hostkey_reject_btn"), false, func() {
 							a.submitHostKeyConfirmModal(false)
-						}
-						if uikit.RenderPrimaryAction(c, p, "sshhk-trust", uikit.IconCheck, i18n.T("t_ssh_hostkey_trust_btn")) {
+						})
+
+						uikit.RenderPrimaryAction(p, "sshhk-trust", uikit.IconCheck, i18n.T("t_ssh_hostkey_trust_btn"), func() {
 							a.submitHostKeyConfirmModal(true)
-						}
+						})
+
 					})
 				})
 			})
-		})
 	})
 }
 
 // renderSSHSnippetParamModal 渲染参数化快捷命令片段的实时填参执行浮窗
-func (a *Module) renderSSHSnippetParamModal(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHSnippetParamModal(p uikit.Palette) {
 	m := &a.sshWS.snippetParamModal
-	panelW := a.sshModalWidth(c, 480, 520)
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("ssh-sp-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(36).Children(func() {
-			if !m.Open {
-				return
-			}
-			back := ui.Box(c.Key("sshsp-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(backdropMotion)
-			if back.Clicked() {
-				m.Open = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				panel := ui.Column(c.Key("sshsp-panel")).Width(panelW).Radius(13).Background(p.Drawer).
-					Border(1, p.BorderStrong).Shadow(0, 14, 38, 0, p.ShadowDrawer).Clip().
-					Modal().Role(ui.RoleDialog).Label(m.Snippet.Name).Transition(modalMotion)
+	if !m.Open {
+		return
+	}
+	panelW := a.sshModalWidth(480, 520)
+	ui.Overlay(func() {
+		back := ui.Box().Key("sshsp-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(36), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			m.Open = false
+		}))
+		ui.Column().Key("sshsp-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+
+			panel := ui.Column().Key("sshsp-panel").Selectable().Style(s.Width(panelW), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
+				Modal().Role(ui.RoleDialog).Label(m.Snippet.Name)
 				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconBolt).Size(15, 15).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, m.Snippet.Name).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if uikit.RenderIconButton(c, p, "sshsp-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false) {
+					ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+
+						ui.Icon(uikit.IconBolt).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Accent), s.NoShrink(true))
+
+						ui.Text(m.Snippet.Name).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
+						uikit.RenderIconButton(p, "sshsp-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
 							m.Open = false
-						}
+						})
+
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Column(c).Padding(14, 16).Gap(9).Children(func() {
+
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					previewRev := ui.NewSignal[uint64](0)
+					ui.Column().Style(s.Padding(14, 16), s.Gap(9)).Children(func() {
 						for _, pr := range m.Params {
-							val := m.Values[pr.Name]
-							uikit.RenderFieldLabel(c, p, pr.Name, "")
-							a.renderSSHLTRInput(c, p, "sshsp-p-"+pr.Name, &val, pr.DefaultValue, pr.Name, false)
-							m.Values[pr.Name] = val
+							prCopy := pr
+							val := m.Values[prCopy.Name]
+							uikit.RenderFieldLabel(p, prCopy.Name, "")
+							a.renderSSHLTRInput(p, "sshsp-p-"+prCopy.Name, &val, prCopy.DefaultValue, prCopy.Name, false, func(v string) {
+								if m.Values == nil {
+									m.Values = map[string]string{}
+								}
+								m.Values[prCopy.Name] = v
+								previewRev.Set(previewRev.Peek() + 1)
+							})
 						}
-						preview := sshcore.RenderSnippetTemplate(m.Snippet.Command, m.Values)
-						uikit.RenderFieldLabel(c, p, i18n.T("t_ssh_snip_param_preview"), "")
-						ui.Box(c).FillWidth().Padding(8, 10).Radius(7).Background(p.SurfaceSub).Border(1, p.Border).Direction(ui.LeftToRight).Children(func() {
-							ui.Text(c, preview).FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Accent)
+						uikit.RenderFieldLabel(p, i18n.T("t_ssh_snip_param_preview"), "")
+
+						ui.Box().Style(s.Width(s.Fill), s.Padding(8, 10), s.Radius(7), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Direction(ui.LeftToRight).Children(func() {
+							ui.Text(func() string {
+								previewRev.Get()
+								return sshcore.RenderSnippetTemplate(m.Snippet.Command, m.Values)
+							}).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Accent))
 						})
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "sshsp-cancel", nil, i18n.T("t_ssh_action_cancel"), false) {
+
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Row().Style(s.Padding(10, 16), s.Gap(8)).Children(func() {
+						ui.Spacer()
+						uikit.RenderPillButton(p, "sshsp-cancel", nil, i18n.T("t_ssh_action_cancel"), false, func() {
 							m.Open = false
-						}
-						if uikit.RenderPrimaryAction(c, p, "sshsp-run", uikit.IconPlay, i18n.T("t_ssh_snip_param_run")) {
+						})
+
+						uikit.RenderPrimaryAction(p, "sshsp-run", uikit.IconPlay, i18n.T("t_ssh_snip_param_run"), func() {
 							a.commitSnippetParamModal()
-						}
+						})
+
 					})
 				})
 			})
-		})
 	})
 }
 
 // renderSSHCommandPaletteModal 渲染 Ctrl+Shift+P 全局 SSH 命令/主机/跨主机历史快速检索面板
-func (a *Module) renderSSHCommandPaletteModal(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHCommandPaletteModal(p uikit.Palette) {
 	ws := a.sshWS
 	m := &ws.paletteModal
-	panelW := a.sshModalWidth(c, 580, 620)
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("ssh-pal-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(36).Children(func() {
-			if !m.Open {
-				return
-			}
-			back := ui.Box(c.Key("sshpal-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(backdropMotion)
-			if back.Clicked() {
-				m.Open = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				panel := ui.Column(c.Key("sshpal-panel")).Width(panelW).MaxHeight(540).Radius(13).Background(p.Drawer).
-					Border(1, p.BorderStrong).Shadow(0, 14, 38, 0, p.ShadowDrawer).Clip().
-					Modal().Role(ui.RoleDialog).Label(i18n.T("t_ssh_palette_title")).Transition(modalMotion)
+	if !m.Open {
+		return
+	}
+	panelW := a.sshModalWidth(580, 620)
+	queryRev := ui.NewSignal[uint64](0)
+	ui.Overlay(func() {
+		back := ui.Box().Key("sshpal-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(36), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			m.Open = false
+		}))
+		ui.Column().Key("sshpal-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+
+			panel := ui.Column().Key("sshpal-panel").Selectable().Style(s.Width(panelW), s.MaxHeight(540), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
+				Modal().Role(ui.RoleDialog).Label(i18n.T("t_ssh_palette_title"))
 				panel.Children(func() {
-					ui.Row(c).Padding(10, 14).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconSearch).Size(15, 15).TextColor(p.Accent).Shrink(0)
-						inp := ui.TextInputBase(c.Key("sshpal-q"), &m.Query).Grow(1).MinWidth(0).
-							FontSize(p.FS(13)).TextColor(p.Text).Placeholder(i18n.T("t_ssh_palette_placeholder")).Label(i18n.T("t_ssh_palette_title"))
-						if inp.Shortcut(0, ui.KeyEscape) {
+					ui.Row().Style(s.Padding(10, 14), s.Gap(8), s.Align(s.Center)).Children(func() {
+						ui.Icon(uikit.IconSearch).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Accent), s.NoShrink(true))
+						qSig := uikit.BindString(&m.Query, func(_ string) {
+							queryRev.Set(queryRev.Peek() + 1)
+						})
+						inp := ui.TextInputBase(qSig).
+							Placeholder(i18n.T("t_ssh_palette_placeholder")).
+							OnSubmit(uikit.Action(func() {
+								if strings.HasPrefix(strings.TrimSpace(m.Query), "#") {
+									aiPrompt := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m.Query), "#"))
+									m.Open = false
+									a.openSSHAICommandGenModal(a.focusedTerminalTab(), aiPrompt)
+								}
+							})).
+							OnTextKey(func(k ui.TextKey) bool {
+								if k.Key == ui.KeyEscape {
+									uikit.Action(func() { m.Open = false })()
+									return true
+								}
+								return false
+							})
+						inp.Key("sshpal-q").AutoFocus().Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(13)), s.TextColor(p.Text)).Label(i18n.T("t_ssh_palette_title"))
+						uikit.RenderIconButton(p, "sshpal-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
 							m.Open = false
-						}
-						if inp.Shortcut(0, ui.KeyEnter) && strings.HasPrefix(strings.TrimSpace(m.Query), "#") {
-							aiPrompt := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m.Query), "#"))
-							m.Open = false
-							a.openSSHAICommandGenModal(a.focusedTerminalTab(), aiPrompt)
-						}
-						if uikit.RenderIconButton(c, p, "sshpal-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false) {
-							m.Open = false
-						}
+						})
 					})
-					ui.Row(c).Padding(0, 14, 8, 14).Gap(5).Wrap().Children(func() {
+					ui.Row().Style(s.Padding(0, 14, 8, 14), s.Gap(5), s.Wrap(true)).Children(func() {
 						for _, f := range []struct {
 							id    string
 							label string
@@ -1058,222 +1550,229 @@ func (a *Module) renderSSHCommandPaletteModal(c *ui.Context, p uikit.Palette) {
 							{"history", i18n.T("t_ssh_palette_filter_history")},
 							{"logs", i18n.T("t_ssh_palette_filter_logs")},
 						} {
-							if uikit.RenderToggleChip(c, p, "pal-f-"+f.id, f.label, m.Filter == f.id) {
-								m.Filter = f.id
-							}
+							fCopy := f
+							renderSSHToggleChipReactive(p, "pal-f-"+fCopy.id,
+								func() string { return fCopy.label },
+								func() bool { a.modalRev.Track(); return m.Filter == fCopy.id },
+								func() {
+									m.Filter = fCopy.id
+									a.bumpModal()
+								})
 						}
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
 
-					rawQuery := strings.TrimSpace(m.Query)
-					q := strings.ToLower(rawQuery)
-					ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-						ui.Column(c).FillWidth().Padding(8, 10).Gap(4).Children(func() {
-							// 0. 以 # 开头的自然语言请求直达 AI 命令生成副驾
-							if strings.HasPrefix(rawQuery, "#") {
-								aiPrompt := strings.TrimSpace(strings.TrimPrefix(rawQuery, "#"))
-								aiRow := ui.ButtonBase(c.Key("pal-ai-gen")).FillWidth().Height(34).Padding(0, 10).Radius(7).
-									Background(p.AccentSoft).Border(1, p.AccentBorder).
-									Justify(ui.Start).AlignItems(ui.Center).Gap(7).Cursor(ui.CursorPointer).Label(i18n.T("t_ssh_ai_mode_generate"))
-								aiRow.Children(func() {
-									ui.Icon(c, uikit.IconSparkle).Size(13, 13).TextColor(p.Accent).Shrink(0)
-									ui.Text(c, i18n.T("t_ssh_ai_mode_generate")).FontSize(p.FS(11.5)).FontWeight(p.FW(700)).TextColor(p.Accent).SingleLine()
-									ui.Text(c, aiPrompt).FontSize(p.FS(11)).TextColor(p.Text).Grow(1).SingleLine()
-								})
-								if aiRow.Clicked() {
-									m.Open = false
-									a.openSSHAICommandGenModal(a.focusedTerminalTab(), aiPrompt)
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+
+					ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+						ui.DynamicOn(func() uint64 {
+							a.modalRev.Track()
+							a.treeRev.Track()
+							_ = queryRev.Get()
+							h := newSSHHash64()
+							h.writeString(strings.TrimSpace(m.Query))
+							h.writeString(m.Filter)
+							h.writeInt(len(ws.hosts))
+							h.writeInt(len(ws.snippets))
+							h.writeInt(len(ws.cmdHistory))
+							h.writeInt(len(ws.macros))
+							h.writeString(ws.logSearchQuery)
+							h.writeInt(len(ws.logSearchHits))
+							return h.sum()
+						}, func(_ uint64) {
+							rawQuery := strings.TrimSpace(m.Query)
+							q := strings.ToLower(rawQuery)
+							ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(4)).Children(func() {
+								// 0. 以 # 开头的自然语言请求直达 AI 命令生成副驾
+								if strings.HasPrefix(rawQuery, "#") {
+									aiPrompt := strings.TrimSpace(strings.TrimPrefix(rawQuery, "#"))
+									aiRow := ui.ButtonBase().Key("pal-ai-gen").Style(s.Width(s.Fill), s.Height(34), s.Padding(0, 10), s.Radius(7), s.Background(p.AccentSoft), s.BorderWidth(1), s.BorderColor(p.AccentBorder), s.Justify(s.Start), s.Align(s.Center), s.Gap(7), s.Cursor(s.CursorPointer)).Label(i18n.T("t_ssh_ai_mode_generate"))
+									aiRow.Children(func() {
+										ui.Icon(uikit.IconSparkle).Style(uikit.SizeAttr(13, 13), s.TextColor(p.Accent), s.NoShrink(true))
+										ui.Text(i18n.T("t_ssh_ai_mode_generate")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Accent), s.SingleLine(true))
+										ui.Text(aiPrompt).Style(s.FontSize(p.FS(11)), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+									})
+									aiRow.OnClick(uikit.Action(func() {
+										m.Open = false
+										a.openSSHAICommandGenModal(a.focusedTerminalTab(), aiPrompt)
+									}))
 								}
-							}
-							// 1. 主机秒连
-							if m.Filter == "all" || m.Filter == "hosts" {
-								for _, h := range ws.hosts {
-									hc := h
-									if q != "" && !strings.Contains(strings.ToLower(hc.Name+" "+hc.Host+" "+hc.User), q) {
-										continue
-									}
-									row := ui.ButtonBase(c.Key("pal-h-"+hc.ID)).FillWidth().Height(30).Padding(0, 8).Radius(6).
-										Justify(ui.Start).AlignItems(ui.Center).Gap(7).Cursor(ui.CursorPointer).Label(hc.Name)
-									if row.Hovered() {
-										row.Background(p.CardHover)
-									}
-									row.Children(func() {
-										ui.Icon(c, uikit.IconSSH).Size(12.5, 12.5).TextColor(p.Accent).Shrink(0)
-										if hc.EnvTier != "" {
-											a.renderSSHEnvTierBadge(c, p, hc.EnvTier)
+								// 1. 主机秒连
+								if m.Filter == "all" || m.Filter == "hosts" {
+									for _, h := range ws.hosts {
+										hc := h
+										if q != "" && !strings.Contains(strings.ToLower(hc.Name+" "+hc.Host+" "+hc.User), q) {
+											continue
 										}
-										ui.Text(c, hc.Name).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine()
-										ui.Text(c, hc.EndpointLabel()).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.TextMuted).Grow(1).SingleLine()
-										ui.Text(c, i18n.T("t_ssh_host_menu_connect")).FontSize(p.FS(10)).TextColor(p.Accent).SingleLine()
-									})
-									if row.Clicked() {
-										m.Open = false
-										a.ConnectSSHHost(hc, "", "")
+										row := ui.ButtonBase().Key("pal-h-"+hc.ID).Style(s.Width(s.Fill), s.Height(30), s.Padding(0, 8), s.Radius(6), s.Justify(s.Start), s.Align(s.Center), s.Gap(7), s.Cursor(s.CursorPointer), s.Hover(s.Background(p.CardHover))).Label(hc.Name)
+										row.Children(func() {
+											ui.Icon(uikit.IconSSH).Style(uikit.SizeAttr(12.5, 12.5), s.TextColor(p.Accent), s.NoShrink(true))
+											if hc.EnvTier != "" {
+												a.renderSSHEnvTierBadge(p, hc.EnvTier)
+											}
+											ui.Text(hc.Name).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
+											ui.Text(hc.EndpointLabel()).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+											ui.Text(i18n.T("t_ssh_host_menu_connect")).Style(s.FontSize(p.FS(10)), s.TextColor(p.Accent), s.SingleLine(true))
+										})
+										row.OnClick(uikit.Action(func() {
+											m.Open = false
+											a.ConnectSSHHost(hc, "", "")
+										}))
 									}
 								}
-							}
-							// 2. 快捷命令（含参数化模板）
-							if m.Filter == "all" || m.Filter == "snippets" {
-								for _, sn := range ws.snippets {
-									snCopy := sn
-									if q != "" && !strings.Contains(strings.ToLower(snCopy.Name+" "+snCopy.Command), q) {
-										continue
-									}
-									row := ui.ButtonBase(c.Key("pal-s-"+snCopy.ID)).FillWidth().Height(30).Padding(0, 8).Radius(6).
-										Justify(ui.Start).AlignItems(ui.Center).Gap(7).Cursor(ui.CursorPointer).Label(snCopy.Name)
-									if row.Hovered() {
-										row.Background(p.CardHover)
-									}
-									row.Children(func() {
-										ui.Icon(c, uikit.IconBolt).Size(12.5, 12.5).TextColor(p.Warning).Shrink(0)
-										ui.Text(c, snCopy.Name).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine()
-										ui.Text(c, snCopy.Command).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.TextMuted).Grow(1).SingleLine()
-									})
-									if row.Clicked() {
-										m.Open = false
-										a.executeSnippet(snCopy, ws.broadcastEnabled)
+								// 2. 快捷命令（含参数化模板）
+								if m.Filter == "all" || m.Filter == "snippets" {
+									for _, sn := range ws.snippets {
+										snCopy := sn
+										if q != "" && !strings.Contains(strings.ToLower(snCopy.Name+" "+snCopy.Command), q) {
+											continue
+										}
+										row := ui.ButtonBase().Key("pal-s-"+snCopy.ID).Style(s.Width(s.Fill), s.Height(30), s.Padding(0, 8), s.Radius(6), s.Justify(s.Start), s.Align(s.Center), s.Gap(7), s.Cursor(s.CursorPointer), s.Hover(s.Background(p.CardHover))).Label(snCopy.Name)
+										row.Children(func() {
+											ui.Icon(uikit.IconBolt).Style(uikit.SizeAttr(12.5, 12.5), s.TextColor(p.Warning), s.NoShrink(true))
+											ui.Text(snCopy.Name).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
+											ui.Text(snCopy.Command).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+										})
+										row.OnClick(uikit.Action(func() {
+											m.Open = false
+											a.executeSnippet(snCopy, ws.broadcastEnabled)
+										}))
 									}
 								}
-							}
-							// 3. 跨主机历史命令
-							if m.Filter == "all" || m.Filter == "history" {
-								for _, hi := range ws.cmdHistory {
-									hiCopy := hi
-									if q != "" && !strings.Contains(strings.ToLower(hiCopy.Command+" "+hiCopy.HostName), q) {
-										continue
-									}
-									row := ui.ButtonBase(c.Key("pal-hi-"+hiCopy.ID)).FillWidth().Height(30).Padding(0, 8).Radius(6).
-										Justify(ui.Start).AlignItems(ui.Center).Gap(7).Cursor(ui.CursorPointer).Label(hiCopy.Command)
-									if row.Hovered() {
-										row.Background(p.CardHover)
-									}
-									row.Children(func() {
-										ui.Icon(c, uikit.IconHistory).Size(12.5, 12.5).TextColor(p.TextMuted).Shrink(0)
-										ui.Text(c, hiCopy.Command).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.Text).Grow(1).SingleLine()
-										ui.Text(c, hiCopy.HostName).FontSize(p.FS(10)).TextColor(p.TextMuted).SingleLine()
-									})
-									if row.Clicked() {
-										m.Open = false
-										a.sendCommandToTerminal(hiCopy.Command, true, ws.broadcastEnabled)
+								// 3. 跨主机历史命令
+								if m.Filter == "all" || m.Filter == "history" {
+									for _, hi := range ws.cmdHistory {
+										hiCopy := hi
+										if q != "" && !strings.Contains(strings.ToLower(hiCopy.Command+" "+hiCopy.HostName), q) {
+											continue
+										}
+										row := ui.ButtonBase().Key("pal-hi-"+hiCopy.ID).Style(s.Width(s.Fill), s.Height(30), s.Padding(0, 8), s.Radius(6), s.Justify(s.Start), s.Align(s.Center), s.Gap(7), s.Cursor(s.CursorPointer), s.Hover(s.Background(p.CardHover))).Label(hiCopy.Command)
+										row.Children(func() {
+											ui.Icon(uikit.IconHistory).Style(uikit.SizeAttr(12.5, 12.5), s.TextColor(p.TextMuted), s.NoShrink(true))
+											ui.Text(hiCopy.Command).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+											ui.Text(hiCopy.HostName).Style(s.FontSize(p.FS(10)), s.TextColor(p.TextMuted), s.SingleLine(true))
+										})
+										row.OnClick(uikit.Action(func() {
+											m.Open = false
+											a.sendCommandToTerminal(hiCopy.Command, true, ws.broadcastEnabled)
+										}))
 									}
 								}
-							}
-							// 4. 运维宏回放
-							if m.Filter == "all" || m.Filter == "macros" {
-								for _, mc := range ws.macros {
-									mcCopy := mc
-									if q != "" && !strings.Contains(strings.ToLower(mcCopy.Name+" "+mcCopy.Description), q) {
-										continue
-									}
-									row := ui.ButtonBase(c.Key("pal-mc-"+mcCopy.ID)).FillWidth().Height(30).Padding(0, 8).Radius(6).
-										Justify(ui.Start).AlignItems(ui.Center).Gap(7).Cursor(ui.CursorPointer).Label(mcCopy.Name)
-									if row.Hovered() {
-										row.Background(p.CardHover)
-									}
-									row.Children(func() {
-										ui.Icon(c, uikit.IconPlay).Size(12, 12).TextColor(p.Accent).Shrink(0)
-										ui.Text(c, mcCopy.Name).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine()
-										ui.Text(c, mcCopy.Description).FontSize(p.FS(10.5)).TextColor(p.TextMuted).Grow(1).SingleLine()
-									})
-									if row.Clicked() {
-										m.Open = false
-										a.runMacroOnTab(a.focusedTerminalTab(), mcCopy)
+								// 4. 运维宏回放
+								if m.Filter == "all" || m.Filter == "macros" {
+									for _, mc := range ws.macros {
+										mcCopy := mc
+										if q != "" && !strings.Contains(strings.ToLower(mcCopy.Name+" "+mcCopy.Description), q) {
+											continue
+										}
+										row := ui.ButtonBase().Key("pal-mc-"+mcCopy.ID).Style(s.Width(s.Fill), s.Height(30), s.Padding(0, 8), s.Radius(6), s.Justify(s.Start), s.Align(s.Center), s.Gap(7), s.Cursor(s.CursorPointer), s.Hover(s.Background(p.CardHover))).Label(mcCopy.Name)
+										row.Children(func() {
+											ui.Icon(uikit.IconPlay).Style(uikit.SizeAttr(12, 12), s.TextColor(p.Accent), s.NoShrink(true))
+											ui.Text(mcCopy.Name).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
+											ui.Text(mcCopy.Description).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true))
+										})
+										row.OnClick(uikit.Action(func() {
+											m.Open = false
+											a.runMacroOnTab(a.focusedTerminalTab(), mcCopy)
+										}))
 									}
 								}
-							}
-							// 5. FTS5 归档历史 SSH 日志全文搜索
-							if m.Filter == "logs" || (m.Filter == "all" && len(rawQuery) >= 2 && !strings.HasPrefix(rawQuery, "#")) {
-								if ws.logSearchQuery != rawQuery {
-									a.searchSSHLogsInFTS(rawQuery)
-								}
-								for _, lh := range ws.logSearchHits {
-									lhCopy := lh
-									row := ui.ButtonBase(c.Key("pal-log-"+lhCopy.Key)).FillWidth().Height(32).Padding(0, 8).Radius(6).
-										Justify(ui.Start).AlignItems(ui.Center).Gap(7).Cursor(ui.CursorPointer).Label(lhCopy.Title)
-									if row.Hovered() {
-										row.Background(p.CardHover)
+								// 5. FTS5 归档历史 SSH 日志全文搜索
+								if m.Filter == "logs" || (m.Filter == "all" && len(rawQuery) >= 2 && !strings.HasPrefix(rawQuery, "#")) {
+									if ws.logSearchQuery != rawQuery {
+										a.searchSSHLogsInFTS(rawQuery)
 									}
-									row.Children(func() {
-										ui.Icon(c, uikit.IconArchive).Size(12, 12).TextColor(p.Cyan).Shrink(0)
-										ui.Text(c, lhCopy.Title).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine()
-										ui.Text(c, lhCopy.Summary).FontSize(p.FS(10)).Direction(ui.LeftToRight).TextColor(p.TextMuted).Grow(1).SingleLine()
-									})
-									if row.Clicked() {
-										a.touchSSHVaultActivity()
-										a.copyTextToClipboard(lhCopy.Title, lhCopy.Summary)
+									for _, lh := range ws.logSearchHits {
+										lhCopy := lh
+										row := ui.ButtonBase().Key("pal-log-"+lhCopy.Key).Style(s.Width(s.Fill), s.Height(32), s.Padding(0, 8), s.Radius(6), s.Justify(s.Start), s.Align(s.Center), s.Gap(7), s.Cursor(s.CursorPointer), s.Hover(s.Background(p.CardHover))).Label(lhCopy.Title)
+										row.Children(func() {
+											ui.Icon(uikit.IconArchive).Style(uikit.SizeAttr(12, 12), s.TextColor(p.Cyan), s.NoShrink(true))
+											ui.Text(lhCopy.Title).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
+											ui.Text(lhCopy.Summary).Style(s.FontSize(p.FS(10)), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+										})
+										row.OnClick(uikit.Action(func() {
+											a.touchSSHVaultActivity()
+											a.copyTextToClipboard(lhCopy.Title, lhCopy.Summary)
+										}))
 									}
 								}
-							}
+							})
 						})
 					})
 				})
 			})
-		})
 	})
 }
 
 // renderSSHSFTPOpModal 渲染 SFTP 重命名 / 修改权限 chmod / 新建空文件紧凑弹窗
-func (a *Module) renderSSHSFTPOpModal(c *ui.Context, p uikit.Palette) {
+func (a *Module) renderSSHSFTPOpModal(p uikit.Palette) {
 	m := &a.sshWS.sftpOpModal
-	panelW := a.sshModalWidth(c, 410, 446)
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("ssh-sftpop-modal-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().ZIndex(36).Children(func() {
-			if !m.Open {
-				return
+	if !m.Open {
+		return
+	}
+	panelW := a.sshModalWidth(410, 446)
+	ui.Overlay(func() {
+		back := ui.Box().Key("sftpop-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(36), uikit.BackdropMotion)
+		back.OnClick(uikit.Action(func() {
+			m.Open = false
+		}))
+		ui.Column().Key("sftpop-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+			title := i18n.T("t_ssh_sftp_menu_rename")
+			if m.Kind == "chmod" {
+				title = i18n.T("t_ssh_sftp_menu_chmod")
+			} else if m.Kind == "newfile" {
+				title = i18n.T("t_ssh_sftp_new_file_btn")
 			}
-			back := ui.Box(c.Key("sftpop-back")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(p.Backdrop).ZIndex(1).Transition(backdropMotion)
-			if back.Clicked() {
-				m.Open = false
-			}
-			ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().ZIndex(2).PassThrough().Children(func() {
-				title := i18n.T("t_ssh_sftp_menu_rename")
-				if m.Kind == "chmod" {
-					title = i18n.T("t_ssh_sftp_menu_chmod")
-				} else if m.Kind == "newfile" {
-					title = i18n.T("t_ssh_sftp_new_file_btn")
-				}
-				panel := ui.Column(c.Key("sftpop-panel")).Width(panelW).Radius(13).Background(p.Drawer).
-					Border(1, p.BorderStrong).Shadow(0, 14, 38, 0, p.ShadowDrawer).Clip().
-					Modal().Role(ui.RoleDialog).Label(title).Transition(modalMotion)
+
+			panel := ui.Column().Key("sftpop-panel").Selectable().Style(s.Width(panelW), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
+				Modal().Role(ui.RoleDialog).Label(title)
 				panel.Children(func() {
-					ui.Row(c).Padding(12, 16).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, title).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text).Grow(1)
-						if uikit.RenderIconButton(c, p, "sftpop-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false) {
+					ui.Row().Style(s.Padding(12, 16), s.Align(s.Center)).Children(func() {
+
+						ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
+						uikit.RenderIconButton(p, "sftpop-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
 							m.Open = false
-						}
+						})
+
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Column(c).Padding(14, 16).Gap(10).Children(func() {
+
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+
 						if m.ErrMsg != "" {
-							ui.Text(c, m.ErrMsg).FontSize(p.FS(11.5)).TextColor(p.Danger)
+
+							ui.Text(m.ErrMsg).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger))
 						}
 						switch m.Kind {
 						case "chmod":
-							ui.Text(c, m.TargetPath).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.TextMuted).SingleLine()
-							ui.Row(c).Gap(5).Wrap().Children(func() {
+
+							ui.Text(m.TargetPath).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+							ui.Row().Style(s.Gap(5), s.Wrap(true)).Children(func() {
 								for _, oct := range []string{"755", "644", "600", "700", "775"} {
-									if uikit.RenderToggleChip(c, p, "chm-"+oct, oct, m.ModeOctal == oct) {
+									uikit.RenderToggleChip(p, "chm-"+oct, oct, m.ModeOctal == oct, func() {
 										m.ModeOctal = oct
-									}
+									})
+
 								}
 							})
-							a.renderSSHLTRInput(c, p, "sftpop-oct", &m.ModeOctal, "755", "chmod", false)
+							a.renderSSHLTRInput(p, "sftpop-oct", &m.ModeOctal, "755", "chmod", false)
 						default:
-							a.renderSSHLTRInput(c, p, "sftpop-name", &m.InputText, "config.yaml", title, false)
+							a.renderSSHLTRInput(p, "sftpop-name", &m.InputText, "config.yaml", title, false)
 						}
 					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Divider)
-					ui.Row(c).Padding(10, 16).Gap(8).Children(func() {
-						ui.Spacer(c)
-						if uikit.RenderPillButton(c, p, "sftpop-cancel", nil, i18n.T("t_ssh_action_cancel"), false) {
+
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Row().Style(s.Padding(10, 16), s.Gap(8)).Children(func() {
+						ui.Spacer()
+						uikit.RenderPillButton(p, "sftpop-cancel", nil, i18n.T("t_ssh_action_cancel"), false, func() {
 							m.Open = false
-						}
-						if uikit.RenderPrimaryAction(c, p, "sftpop-ok", uikit.IconCheck, i18n.T("t_ssh_settings_done")) {
+						})
+
+						uikit.RenderPrimaryAction(p, "sftpop-ok", uikit.IconCheck, i18n.T("t_ssh_settings_done"), func() {
 							a.commitSFTPOpModal()
-						}
+						})
+
 					})
 				})
 			})
-		})
 	})
 }

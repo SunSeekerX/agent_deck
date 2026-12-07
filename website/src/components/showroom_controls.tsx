@@ -12,6 +12,7 @@ import {
   Sparkles,
   Sun,
 } from 'lucide-react'
+import { memo } from 'react'
 import type { AppLocaleCode, SiteCopyShape } from '../data/locales_16'
 import { getSectionUiExtras } from '../data/locale_ui_extras'
 import type { CameraPresetId, DisplayScreenId, MaterialModeId, SiteTheme } from '../scene/types'
@@ -50,7 +51,7 @@ const SCREEN_ORDER: DisplayScreenId[] = [
   'canvas_light',
 ]
 
-export function ShowroomControls({
+export const ShowroomControls = memo(function ShowroomControls({
   localeCode,
   copy,
   theme = 'dark',
@@ -247,4 +248,4 @@ export function ShowroomControls({
       </div>
     </div>
   )
-}
+})

@@ -15,6 +15,7 @@ import (
 )
 
 func TestHubAllFiveTiersAndPreUpgradeBackup(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	layout, err := appcfg.ResolveLayout(appcfg.LayoutOptions{DataDir: root})
 	if err != nil {
@@ -238,6 +239,7 @@ func TestHubAllFiveTiersAndPreUpgradeBackup(t *testing.T) {
 }
 
 func TestSearchEngineV3CompleteBodyAndMetadataBatchUpdate(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	se, err := OpenSearchEngine(filepath.Join(dir, "zvec"), filepath.Join(dir, "fallback_fts.db"), true)
 	if err != nil {
@@ -285,9 +287,14 @@ func TestSearchEngineV3CompleteBodyAndMetadataBatchUpdate(t *testing.T) {
 	if count := se.DocCount(); count != int64(len(docs)) {
 		t.Fatalf("metadata updates duplicated documents: got %d want %d", count, len(docs))
 	}
+	// v4 紧凑索引已移除膨胀的 search_fts_body 正文 trigram 表，仅保留 detail=none 去重正文词项表
+	var legacyTable int
+	if err := se.ftsDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name='search_fts_body'`).Scan(&legacyTable); err != nil || legacyTable != 0 {
+		t.Fatalf("expected bloated search_fts_body to be absent in v4 schema, count=%d err=%v", legacyTable, err)
+	}
 	var bodyRows int
-	if err := se.ftsDB.QueryRow(`SELECT COUNT(*) FROM search_fts_body`).Scan(&bodyRows); err != nil || bodyRows != len(docs) {
-		t.Fatalf("body row count changed during metadata updates: count=%d err=%v", bodyRows, err)
+	if err := se.ftsDB.QueryRow(`SELECT COUNT(*) FROM search_fts_body_tokens`).Scan(&bodyRows); err != nil || bodyRows != len(docs) {
+		t.Fatalf("body token row count changed during metadata updates: count=%d err=%v", bodyRows, err)
 	}
 	kept, err := se.Search(HybridQuery{Text: "METADATA_PRESERVED_BODY_5511", Limit: 5})
 	if err != nil || len(kept) == 0 || kept[0].Key != docs[0].Key {
@@ -312,7 +319,88 @@ func TestSearchEngineV3CompleteBodyAndMetadataBatchUpdate(t *testing.T) {
 	}
 }
 
+func TestSearchEngineV4CompactNoiseFilterAndRebuild(t *testing.T) {
+	t.Parallel()
+	// 1. 校验正文去噪：过滤 SHA256/纯长数字/高熵 base64 噪声，保留真实标识符与驼峰拆分词
+	body := strings.Join([]string{
+		"a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90", // 64-char sha256 noise
+		"1744000000123456789",                      // 19-digit ns timestamp noise
+		"aaaaaaaaaaaaaaa",                          // repeated char noise
+		"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9abc12345", // opaque JWT/base64 blob noise
+		"RenderAppearanceInline",
+		"MIDDLE_TOOL_RESULT_927461",
+		"排障定位验证",
+	}, " ")
+	toks := buildBodySearchTokens(body)
+	for _, dropped := range []string{"a1b2c3d4e5f60718293a4b5c", "1744000000123456789", "aaaaaaaaaaaaaaa", "eyjhbgcioijiuzi1niisinr5cci6ikpxvcj9abc12345"} {
+		if strings.Contains(toks, dropped) {
+			t.Fatalf("expected noise token %q to be filtered out, got %q", dropped, toks)
+		}
+	}
+	for _, kept := range []string{"renderappearanceinline", "appearance", "middle", "927461", "排障", "定位"} {
+		if !strings.Contains(toks, kept) {
+			t.Fatalf("expected signal token %q to be retained, got %q", kept, toks)
+		}
+	}
+
+	// 2. 校验旧版 v3 膨胀库自动升级重建与 Hub.RebuildSearchIndex 手动瘦身重建
+	root := t.TempDir()
+	layout, err := appcfg.ResolveLayout(appcfg.LayoutOptions{DataDir: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub, err := OpenHub(layout, HubOptions{AppVersion: "1.0.0", HotCacheMB: 16, EnableZvec: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Close()
+
+	nowMs := time.Now().UTC().UnixMilli()
+	if _, err := hub.Core.DB().Exec(`
+		INSERT INTO sessions_meta (
+			session_key, agent_id, agent_name, env_id, env_label, session_id,
+			title, summary, project_dir, model, created_at, last_active_at,
+			message_count, total_input_tokens, total_output_tokens,
+			source_path, source_size, source_mtime, body_indexed_mtime, body_index_kind, resume_command, format
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"win:claude:compact1", "claude", "Claude Code", "windows", "Windows", "compact1",
+		"CompactRebuildTitle", "Verify search rebuild reclaims space", `D:\repo\demo`,
+		"claude-sonnet", nowMs-1000, nowMs, 2, 100, 50, "", 0, 0, nowMs, "complete", "", "claude_jsonl",
+	); err != nil {
+		t.Fatal(err)
+	}
+	// 写入一批可观正文后再手动触发 RebuildSearchIndex
+	var bigDocs []SearchDoc
+	for i := 0; i < 40; i++ {
+		bigDocs = append(bigDocs, SearchDoc{
+			Key:   "win:claude:temp_" + time.Duration(i).String(),
+			Title: "Temp Session",
+			Body:  strings.Repeat("alpha beta gamma delta epsilon zeta eta theta iota kappa ", 100),
+		})
+	}
+	if err := hub.Search.UpsertDocsBatch(bigDocs); err != nil {
+		t.Fatal(err)
+	}
+	before, after, err := hub.RebuildSearchIndex()
+	if err != nil {
+		t.Fatalf("RebuildSearchIndex failed: %v", err)
+	}
+	if before <= 0 || after <= 0 {
+		t.Fatalf("expected non-zero disk stats: before=%d after=%d", before, after)
+	}
+	// CoreDB 正文索引标记已清零，同时元数据已即时回填可搜
+	var indexedMtime int64
+	if err := hub.Core.DB().QueryRow(`SELECT body_indexed_mtime FROM sessions_meta WHERE session_key = ?`, "win:claude:compact1").Scan(&indexedMtime); err != nil || indexedMtime != 0 {
+		t.Fatalf("expected body_indexed_mtime reset to 0, got %d err=%v", indexedMtime, err)
+	}
+	hits, err := hub.Search.Search(HybridQuery{Text: "CompactRebuildTitle", Limit: 5})
+	if err != nil || len(hits) == 0 || hits[0].Key != "win:claude:compact1" {
+		t.Fatalf("expected metadata backfilled immediately after rebuild, got hits=%+v err=%v", hits, err)
+	}
+}
+
 func TestHubSharedReadOnlyConcurrentWithActiveReadWriteHub(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	layout, err := appcfg.ResolveLayout(appcfg.LayoutOptions{DataDir: root})
 	if err != nil {
@@ -432,6 +520,7 @@ func TestHubSharedReadOnlyConcurrentWithActiveReadWriteHub(t *testing.T) {
 }
 
 func TestHubSharedReadOnlyOnEmptyDirectoryDegradesSafely(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	layout, err := appcfg.ResolveLayout(appcfg.LayoutOptions{DataDir: root})
 	if err != nil {
@@ -512,6 +601,7 @@ func TestCoreDBCrossProcessReaderHelper(t *testing.T) {
 }
 
 func TestOpenCoreDBReadOnlyCrossProcessMVCC(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	layout, err := appcfg.ResolveLayout(appcfg.LayoutOptions{DataDir: root})
 	if err != nil {
@@ -574,6 +664,7 @@ func TestOpenCoreDBReadOnlyCrossProcessMVCC(t *testing.T) {
 }
 
 func TestOpenCoreDBReadOnlyRefusesStaleSQLiteFallbackWhenMVCCLogPresent(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "core.db")
 

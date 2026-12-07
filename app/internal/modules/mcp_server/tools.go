@@ -46,6 +46,7 @@ type Dependencies struct {
 	Sessions          model.SessionReader
 	BuildHandoff      func(detail *model.SessionDetail, targetAgent, extraPrompt string) (any, error)
 	ServerVersion     string
+	AuthToken         string
 	NotifyDesktop     func(ctx context.Context, in NotifyInput) error
 	OpenWorkspaceFile func(ctx context.Context, in OpenFileInput) error
 	ScanPorts         func(ctx context.Context, includeWSL bool) ([]sysnet.ListeningPort, error)
@@ -71,142 +72,150 @@ type CallToolResult struct {
 	IsError bool          `json:"isError,omitempty"`
 }
 
-// ToolSpecs 返回 AgentDeck 内置本地 MCP Server 严格限定的 6 个安全边界工具清单
+var cachedToolSpecs = []ToolSpec{
+	{
+		Name:        "search_agent_memory",
+		Description: "Hybrid Zvec+FTS5 read-only search across historical sessions, Rules, and Skills indexed by AgentDeck.",
+		ReadOnly:    true,
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"query": map[string]any{
+					"type":        "string",
+					"description": "Search keywords or semantic query text.",
+				},
+				"doc_type": map[string]any{
+					"type":        "string",
+					"enum":        []string{"session", "rule", "skill"},
+					"description": "Optional filter by document type: session, rule, or skill.",
+				},
+				"agent_id": map[string]any{
+					"type":        "string",
+					"description": "Optional filter by agent identifier (e.g. claude, codex, gemini, cursor, kiro).",
+				},
+				"limit": map[string]any{
+					"type":        "integer",
+					"description": "Maximum number of hits to return (default 10, max 50).",
+					"default":     10,
+					"minimum":     1,
+					"maximum":     50,
+				},
+			},
+			"required": []string{"query"},
+		},
+	},
+	{
+		Name:        "list_recent_sessions",
+		Description: "List recent AI Agent session metadata sorted by last active time (read-only).",
+		ReadOnly:    true,
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"agent_id": map[string]any{
+					"type":        "string",
+					"description": "Optional filter by agent identifier.",
+				},
+				"limit": map[string]any{
+					"type":        "integer",
+					"description": "Maximum number of sessions to return (default 15, max 100).",
+					"default":     15,
+					"minimum":     1,
+					"maximum":     100,
+				},
+			},
+		},
+	},
+	{
+		Name:        "get_session_summary",
+		Description: "Generate a deterministic structured handoff summary for a historical Agent session by session_key (read-only).",
+		ReadOnly:    true,
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"session_key": map[string]any{
+					"type":        "string",
+					"description": "Unique session_key returned by search_agent_memory or list_recent_sessions.",
+				},
+			},
+			"required": []string{"session_key"},
+		},
+	},
+	{
+		Name:        "notify_desktop",
+		Description: "Send a notification to the AgentDeck Notification Center and Windows desktop toast (ideal for Agent hooks).",
+		ReadOnly:    false,
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"title": map[string]any{
+					"type":        "string",
+					"description": "Short notification title.",
+				},
+				"body": map[string]any{
+					"type":        "string",
+					"description": "Notification body message.",
+				},
+				"level": map[string]any{
+					"type":        "string",
+					"enum":        []string{"info", "success", "warning", "error"},
+					"description": "Optional severity level (default info).",
+					"default":     "info",
+				},
+			},
+			"required": []string{"title"},
+		},
+	},
+	{
+		Name:        "open_workspace_file",
+		Description: "Focus AgentDeck and open a local file in the Code Workbench editor at an optional 1-based line and column.",
+		ReadOnly:    false,
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"path": map[string]any{
+					"type":        "string",
+					"description": "Absolute or relative file path to open.",
+				},
+				"line": map[string]any{
+					"type":        "integer",
+					"description": "Optional 1-based line number.",
+					"minimum":     1,
+				},
+				"col": map[string]any{
+					"type":        "integer",
+					"description": "Optional 1-based column number.",
+					"minimum":     1,
+				},
+			},
+			"required": []string{"path"},
+		},
+	},
+	{
+		Name:        "list_listening_ports",
+		Description: "Inspect currently listening local TCP/UDP ports and owning processes (Windows and optional WSL, read-only).",
+		ReadOnly:    true,
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"include_wsl": map[string]any{
+					"type":        "boolean",
+					"description": "Whether to also query listening ports inside the default WSL distribution.",
+					"default":     false,
+				},
+			},
+		},
+	},
+}
+
+// ToolSpecs 返回 AgentDeck 内置本地 MCP Server 严格限定的 6 个安全边界工具清单（复用静态预构建定义，避免高频重建 Schema 映射）
 func ToolSpecs() []ToolSpec {
-	return []ToolSpec{
-		{
-			Name:        "search_agent_memory",
-			Description: "Hybrid Zvec+FTS5 read-only search across historical sessions, Rules, and Skills indexed by AgentDeck.",
-			ReadOnly:    true,
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"query": map[string]any{
-						"type":        "string",
-						"description": "Search keywords or semantic query text.",
-					},
-					"doc_type": map[string]any{
-						"type":        "string",
-						"enum":        []string{"session", "rule", "skill"},
-						"description": "Optional filter by document type: session, rule, or skill.",
-					},
-					"agent_id": map[string]any{
-						"type":        "string",
-						"description": "Optional filter by agent identifier (e.g. claude, codex, gemini, cursor, kiro).",
-					},
-					"limit": map[string]any{
-						"type":        "integer",
-						"description": "Maximum number of hits to return (default 10, max 50).",
-						"default":     10,
-						"minimum":     1,
-						"maximum":     50,
-					},
-				},
-				"required": []string{"query"},
-			},
-		},
-		{
-			Name:        "list_recent_sessions",
-			Description: "List recent AI Agent session metadata sorted by last active time (read-only).",
-			ReadOnly:    true,
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"agent_id": map[string]any{
-						"type":        "string",
-						"description": "Optional filter by agent identifier.",
-					},
-					"limit": map[string]any{
-						"type":        "integer",
-						"description": "Maximum number of sessions to return (default 15, max 100).",
-						"default":     15,
-						"minimum":     1,
-						"maximum":     100,
-					},
-				},
-			},
-		},
-		{
-			Name:        "get_session_summary",
-			Description: "Generate a deterministic structured handoff summary for a historical Agent session by session_key (read-only).",
-			ReadOnly:    true,
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"session_key": map[string]any{
-						"type":        "string",
-						"description": "Unique session_key returned by search_agent_memory or list_recent_sessions.",
-					},
-				},
-				"required": []string{"session_key"},
-			},
-		},
-		{
-			Name:        "notify_desktop",
-			Description: "Send a notification to the AgentDeck Notification Center and Windows desktop toast (ideal for Agent hooks).",
-			ReadOnly:    false,
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"title": map[string]any{
-						"type":        "string",
-						"description": "Short notification title.",
-					},
-					"body": map[string]any{
-						"type":        "string",
-						"description": "Notification body message.",
-					},
-					"level": map[string]any{
-						"type":        "string",
-						"enum":        []string{"info", "success", "warning", "error"},
-						"description": "Optional severity level (default info).",
-						"default":     "info",
-					},
-				},
-				"required": []string{"title"},
-			},
-		},
-		{
-			Name:        "open_workspace_file",
-			Description: "Focus AgentDeck and open a local file in the Code Workbench editor at an optional 1-based line and column.",
-			ReadOnly:    false,
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"path": map[string]any{
-						"type":        "string",
-						"description": "Absolute or relative file path to open.",
-					},
-					"line": map[string]any{
-						"type":        "integer",
-						"description": "Optional 1-based line number.",
-						"minimum":     1,
-					},
-					"col": map[string]any{
-						"type":        "integer",
-						"description": "Optional 1-based column number.",
-						"minimum":     1,
-					},
-				},
-				"required": []string{"path"},
-			},
-		},
-		{
-			Name:        "list_listening_ports",
-			Description: "Inspect currently listening local TCP/UDP ports and owning processes (Windows and optional WSL, read-only).",
-			ReadOnly:    true,
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"include_wsl": map[string]any{
-						"type":        "boolean",
-						"description": "Whether to also query listening ports inside the default WSL distribution.",
-						"default":     false,
-					},
-				},
-			},
-		},
-	}
+	out := make([]ToolSpec, len(cachedToolSpecs))
+	copy(out, cachedToolSpecs)
+	return out
+}
+
+type sessionLookupReader interface {
+	FindSession(key string) (model.SessionMeta, bool)
 }
 
 func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMessage) (CallToolResult, *RPCError) {
@@ -306,29 +315,26 @@ func (s *Server) toolSearchAgentMemory(_ context.Context, rawArgs json.RawMessag
 		keys = append(keys, h.Key)
 	}
 	metaMap, _ := s.deps.Hub.Search.GetDocsMeta(keys)
-	// Validate session hits against the current canonical snapshot, including mirror readiness.
-	hasSessions := false
-	for _, meta := range metaMap {
-		if meta.DocType == "session" {
-			hasSessions = true
-			break
+	// Validate session hits against the current canonical snapshot in ONE batched query, including mirror readiness.
+	var sessionKeys []string
+	for _, key := range keys {
+		if meta, ok := metaMap[key]; ok && meta.DocType == "session" {
+			sessionKeys = append(sessionKeys, key)
 		}
 	}
-	if hasSessions {
+	if len(sessionKeys) > 0 {
 		err := s.deps.Hub.ReadSessions(func(reader storage.SQLReader) error {
-			for _, key := range keys {
-				meta := metaMap[key]
-				if meta.DocType != "session" {
-					continue
-				}
-				current, found, err := lookupSessionMetaDB(reader, key)
-				if err != nil {
-					return err
-				}
+			canonical, err := lookupSessionMetasBatchDB(reader, sessionKeys)
+			if err != nil {
+				return err
+			}
+			for _, key := range sessionKeys {
+				current, found := canonical[key]
 				if !found || current.Key != key {
 					delete(metaMap, key)
 					continue
 				}
+				meta := metaMap[key]
 				meta.Title, meta.Summary, meta.ProjectDir = current.Title, current.Summary, current.ProjectDir
 				meta.AgentID, meta.EnvID = current.AgentID, current.EnvID
 				metaMap[key] = meta
@@ -548,6 +554,42 @@ func (s *Server) loadSessionDetailForSummary(key string) (model.SessionMeta, mod
 		return meta, detail, true, nil
 	}
 
+	// 优先走 O(1) 会话键直查或 SQLite 主键/镜像快照单行查询，避免 50k 会话全量 LoadAllSessions+排序。
+	if s.deps.Sessions != nil {
+		if lp, ok := s.deps.Sessions.(sessionLookupReader); ok {
+			if meta, found := lp.FindSession(key); found {
+				loaded, derr := s.deps.Sessions.LoadDetail(meta)
+				if derr == nil && loaded != nil {
+					return meta, *loaded, true, nil
+				}
+				return meta, model.SessionDetail{Meta: meta}, true, nil
+			}
+		}
+	}
+
+	if s.deps.Hub != nil {
+		var (
+			meta  model.SessionMeta
+			found bool
+		)
+		readErr := s.deps.Hub.ReadSessions(func(reader storage.SQLReader) error {
+			var err error
+			meta, found, err = lookupSessionMetaDB(reader, key)
+			return err
+		})
+		if readErr == nil && found {
+			if s.deps.Sessions != nil {
+				if loaded, derr := s.deps.Sessions.LoadDetail(meta); derr == nil && loaded != nil {
+					return meta, *loaded, true, nil
+				}
+			}
+			return meta, model.SessionDetail{Meta: meta}, true, nil
+		}
+		if readErr != nil && s.deps.Sessions == nil {
+			return model.SessionMeta{}, model.SessionDetail{}, false, fmt.Errorf("failed to lookup session: %w", readErr)
+		}
+	}
+
 	if s.deps.Sessions != nil {
 		all, err := s.deps.Sessions.LoadAllSessions()
 		if err != nil {
@@ -563,17 +605,6 @@ func (s *Server) loadSessionDetailForSummary(key string) (model.SessionMeta, mod
 			}
 		}
 		return model.SessionMeta{}, model.SessionDetail{}, false, nil
-	}
-
-	if s.deps.Hub != nil && s.deps.Hub.Core != nil && s.deps.Hub.Core.DB() != nil {
-		meta, ok, err := lookupSessionMetaDB(s.deps.Hub.Core.DB(), key)
-		if err != nil {
-			return model.SessionMeta{}, model.SessionDetail{}, false, fmt.Errorf("failed to lookup session: %w", err)
-		}
-		if !ok {
-			return model.SessionMeta{}, model.SessionDetail{}, false, nil
-		}
-		return meta, model.SessionDetail{Meta: meta}, true, nil
 	}
 
 	return model.SessionMeta{}, model.SessionDetail{}, false, fmt.Errorf("AgentDeck session store is unavailable")
@@ -741,6 +772,59 @@ func lookupSessionMetaDB(db storage.SQLReader, sessionKey string) (model.Session
 		return m, ok, err
 	}
 	return queryBy("session_id")
+}
+
+func lookupSessionMetasBatchDB(db storage.SQLReader, keys []string) (map[string]model.SessionMeta, error) {
+	result := make(map[string]model.SessionMeta, len(keys))
+	if db == nil || len(keys) == 0 {
+		return result, nil
+	}
+	unique := make([]string, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		unique = append(unique, k)
+	}
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		end := start + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		args := make([]any, len(chunk))
+		for i, k := range chunk {
+			args[i] = k
+		}
+		query := `
+			SELECT session_key, agent_id, env_id, title, summary, project_dir
+			FROM sessions_meta
+			WHERE session_key IN (` + strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",") + `)`
+		rows, err := db.Query(query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var m model.SessionMeta
+			if err := rows.Scan(&m.Key, &m.AgentID, &m.EnvID, &m.Title, &m.Summary, &m.ProjectDir); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			result[m.Key] = m
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return result, nil
 }
 
 func (s *Server) toolNotifyDesktop(ctx context.Context, rawArgs json.RawMessage) CallToolResult {

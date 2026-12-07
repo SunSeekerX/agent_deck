@@ -6,35 +6,38 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
-	"unsafe"
 
-	"github.com/charmbracelet/x/conpty"
+	termkit "agent_deck/internal/drivers/terminal/kit"
 	"github.com/egoist/mygo/plugins/terminal"
 	"golang.org/x/sys/windows"
 )
 
 type previewPTY struct {
-	mu         sync.Mutex
-	startOnce  sync.Once
-	closeOnce  sync.Once
-	pty        *conpty.ConPty
-	process    windows.Handle
-	opts       terminal.Options
-	preview    *terminalOutputPreview
-	closed     bool
-	cols, rows int
-	err        error
-	errOutput  *strings.Reader
-	code       atomic.Int32
-	done       chan struct{}
+	mu           sync.Mutex
+	startOnce    sync.Once
+	closeOnce    sync.Once
+	pty          *termkit.ConPTY
+	process      windows.Handle
+	pid          int
+	opts         terminal.Options
+	preview      *terminalOutputPreview
+	onWrite      func([]byte)
+	outFilter    termkit.ConPTYOutputFilter
+	readOverflow []byte
+	closed       bool
+	cols, rows   int
+	err          error
+	errOutput    *strings.Reader
+	code         atomic.Int32
+	done         chan struct{}
 }
 
-var createPreviewPTY = conpty.New
+var createPreviewPTY = termkit.OpenConPTY
 
 func (c *previewPTY) start() {
 	c.startOnce.Do(func() {
@@ -46,24 +49,31 @@ func (c *previewPTY) start() {
 			close(c.done)
 			return
 		}
+		if len(c.opts.Command) == 0 {
+			c.err = io.EOF
+			close(c.done)
+			return
+		}
 		program, err := exec.LookPath(c.opts.Command[0])
 		if err != nil {
 			c.err = err
 			close(c.done)
 			return
 		}
-		pty, err := createPreviewPTY(cols, rows, 0)
+		pty, err := createPreviewPTY(cols, rows)
 		if err != nil {
 			c.err = err
 			close(c.done)
 			return
 		}
-		env := append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
-		env = append(env, c.opts.Env...)
-		_, raw, err := pty.Spawn(program, c.opts.Command, &syscall.ProcAttr{Dir: c.opts.Dir, Env: env})
+		var env []string
+		if len(c.opts.Env) > 0 {
+			env = ensureDefaultTermEnv(c.opts.Env)
+		} else {
+			env = ensureDefaultTermEnv(os.Environ())
+		}
+		pid, hProc, err := pty.Spawn(program, c.opts.Command, c.opts.Dir, env)
 		if err != nil {
-			_ = pty.OutPipe().Close()
-			_ = pty.InPipe().Close()
 			_ = pty.Close()
 			c.err = err
 			close(c.done)
@@ -71,7 +81,8 @@ func (c *previewPTY) start() {
 		}
 		c.mu.Lock()
 		c.pty = pty
-		c.process = windows.Handle(raw)
+		c.process = hProc
+		c.pid = pid
 		closed = c.closed
 		if !closed && (cols != c.cols || rows != c.rows) {
 			_ = pty.Resize(c.cols, c.rows)
@@ -81,15 +92,15 @@ func (c *previewPTY) start() {
 			c.closePTY(pty)
 		}
 		go func() {
-			h := windows.Handle(raw)
-			_, _ = windows.WaitForSingleObject(h, windows.INFINITE)
+			_, _ = windows.WaitForSingleObject(hProc, windows.INFINITE)
 			var code uint32
-			if windows.GetExitCodeProcess(h, &code) == nil {
+			if windows.GetExitCodeProcess(hProc, &code) == nil {
 				c.code.Store(int32(code))
 			}
 			c.mu.Lock()
-			_ = windows.CloseHandle(h)
+			_ = windows.CloseHandle(hProc)
 			c.process = 0
+			c.pid = 0
 			c.mu.Unlock()
 			close(c.done)
 			time.Sleep(100 * time.Millisecond)
@@ -111,16 +122,53 @@ func (c *previewPTY) Read(b []byte) (int, error) {
 		}
 		n, err := c.errOutput.Read(b)
 		c.mu.Unlock()
-		if n > 0 {
+		if n > 0 && c.preview != nil {
 			c.preview.Write(b[:n])
 		}
 		return n, err
 	}
-	n, err := c.pty.Read(b)
-	if n > 0 {
-		c.preview.Write(b[:n])
+	if len(c.readOverflow) > 0 {
+		n := copy(b, c.readOverflow)
+		c.readOverflow = c.readOverflow[n:]
+		if n > 0 && c.preview != nil {
+			c.preview.Write(b[:n])
+		}
+		return n, nil
 	}
-	return n, err
+	for {
+		n, err := c.pty.Read(b)
+		if n > 0 {
+			filtered := c.outFilter.Filter(b[:n])
+			if len(filtered) == 0 {
+				if err != nil {
+					return 0, err
+				}
+				continue
+			}
+			copied := copy(b, filtered)
+			if copied < len(filtered) {
+				c.readOverflow = append(c.readOverflow[:0], filtered[copied:]...)
+			}
+			if c.preview != nil {
+				c.preview.Write(b[:copied])
+			}
+			return copied, err
+		}
+		return 0, err
+	}
+}
+
+func (c *previewPTY) rootPID() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return 0
+	}
+	return c.pid
+}
+
+func (c *previewPTY) exitCode() int {
+	return int(c.code.Load())
 }
 
 func (c *previewPTY) Write(b []byte) (int, error) {
@@ -128,13 +176,20 @@ func (c *previewPTY) Write(b []byte) (int, error) {
 	if c.err != nil {
 		return 0, c.err
 	}
+	if c.onWrite != nil && len(b) > 0 {
+		c.onWrite(b)
+	}
 	return c.pty.Write(b)
 }
 
 func (c *previewPTY) Resize(cols, rows int) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.cols, c.rows = max(1, cols), max(1, rows)
+	nextCols, nextRows := max(1, cols), max(1, rows)
+	if c.cols == nextCols && c.rows == nextRows {
+		return nil
+	}
+	c.cols, c.rows = nextCols, nextRows
 	if c.pty != nil && !c.closed {
 		return c.pty.Resize(c.cols, c.rows)
 	}
@@ -152,9 +207,9 @@ func (c *previewPTY) Close() error {
 	return nil
 }
 
-func (c *previewPTY) closePTY(pty *conpty.ConPty) {
+func (c *previewPTY) closePTY(pty *termkit.ConPTY) {
 	if pty != nil {
-		go func() { _ = pty.Close() }()
+		_ = pty.Close()
 		go func() {
 			select {
 			case <-c.done:
@@ -170,43 +225,124 @@ func (c *previewPTY) closePTY(pty *conpty.ConPty) {
 	}
 }
 
-// clearConsole synchronizes host console clear on Windows 11 24H2+ to prevent stale lines from returning.
-func (c *previewPTY) clearConsole() {
-	if windows.RtlGetVersion().BuildNumber < 26100 {
-		return
-	}
+// ClearConsole synchronizes host ConPTY clear to prevent stale lines from returning.
+func (c *previewPTY) ClearConsole() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed || c.pty == nil {
-		return
+	pty := c.pty
+	closed := c.closed
+	c.mu.Unlock()
+	if closed || pty == nil {
+		return nil
 	}
-	h := c.pty.Fd()
-	signals := **(**windows.Handle)(unsafe.Pointer(&h))
-	var written uint32
-	_ = windows.WriteFile(signals, []byte{2, 0}, &written, nil)
+	return pty.ClearConsole()
 }
 
-func attachTerminalOutputPreview(opts *terminal.Options, pane *embeddedTermPane) {
-	if len(opts.Command) == 0 || opts.Conn != nil {
+func attachTerminalOutputPreview(opts *terminal.Options, pane *embeddedTermPane, cfg embeddedPTYAttachConfig) {
+	if opts == nil || len(opts.Command) == 0 || opts.Conn != nil {
 		return
 	}
+	baseOpts := *opts
+	baseOpts.Command = append([]string(nil), opts.Command...)
+	baseOpts.Env = append([]string(nil), opts.Env...)
+
 	preview := &terminalOutputPreview{}
-	conn := &previewPTY{opts: *opts, preview: preview, cols: 80, rows: 24, done: make(chan struct{})}
-	conn.code.Store(-1)
-	onExit := opts.OnExit
+	sniffer := termkit.NewTerminalStreamSniffer(cfg.StreamCallbacks)
+	if cfg.CommandHistory != nil {
+		sniffer.SetCommandHistory(cfg.CommandHistory)
+	}
+	if pane != nil {
+		if pane.ScrollbarTracker == nil {
+			pane.ScrollbarTracker = termkit.NewScrollbarTracker()
+		}
+		sniffer.SetScrollbarTracker(pane.ScrollbarTracker)
+	}
+
+	var activePTY atomic.Pointer[previewPTY]
+	var spawnCount atomic.Int64
+
+	spawnFn := func(cols, rows int) (io.ReadWriteCloser, func() int, error) {
+		if pane != nil {
+			pane.psPromptReady.Store(false)
+		}
+		attempt := spawnCount.Add(1)
+		runOpts := baseOpts
+		runOpts.Command = append([]string(nil), baseOpts.Command...)
+
+		if attempt > 1 {
+			if cfg.ReloadEnv {
+				runOpts.Env = buildEmbeddedPTYEnv(nil, cfg.SessionGUID, cfg.ProfileID, cfg.ExtraEnv, true)
+			}
+			if !cfg.IsWSL && cfg.ResolveDir != nil {
+				if curDir := strings.TrimSpace(cfg.ResolveDir()); curDir != "" && !strings.HasPrefix(curDir, "/") {
+					if info, err := os.Stat(curDir); err == nil && info.IsDir() {
+						runOpts.Dir = filepath.Clean(curDir)
+					}
+				}
+			}
+			if pane != nil {
+				pane.bracketedPaste.Store(false)
+			}
+		}
+
+		p := &previewPTY{
+			opts: runOpts,
+			onWrite: func(b []byte) {
+				if pane != nil && termkit.ShouldClearPromptReadyOnWrite(b) {
+					pane.psPromptReady.Store(false)
+				}
+			},
+			cols: max(1, cols),
+			rows: max(1, rows),
+			done: make(chan struct{}),
+		}
+		p.code.Store(-1)
+		p.start()
+		if p.err != nil {
+			return nil, nil, p.err
+		}
+		activePTY.Store(p)
+		return p, p.exitCode, nil
+	}
+
+	rc := termkit.NewReconnectableConn(termkit.ReconnectableOptions{
+		InitialCols:       80,
+		InitialRows:       24,
+		Spawn:             spawnFn,
+		DisableKeepAlive:  false,
+		OnProcessExit:     cfg.OnProcessExit,
+		FormatExitBanner:  cfg.FormatExitBanner,
+		OnReadOnlyBlocked: cfg.OnReadOnlyBlocked,
+	})
+	rc.SetSniffer(sniffer)
+	rc.SetOutputWatcher(func(chunk []byte) {
+		preview.Write(chunk)
+		if pane != nil {
+			pane.updateBracketedPasteMode(chunk)
+		}
+	})
+
 	onClear := opts.OnClear
-	opts.Conn, opts.NoExitMessage = conn, true
+	opts.Conn = rc
+	opts.NoExitMessage = true
 	opts.OnClear = func(cl terminal.Clear) bool {
 		if onClear != nil && onClear(cl) {
 			return true
 		}
 		return pane.clearTerminalScreen()
 	}
-	opts.OnExit = func(_ int) {
-		if onExit != nil {
-			onExit(int(conn.code.Load()))
+
+	if pane != nil {
+		pane.OutputPreview = preview
+		pane.ReconnectConn = rc
+		pane.Sniffer = sniffer
+		pane.ClearConsole = func() {
+			_ = rc.ClearConsole()
+		}
+		pane.RootPID = func() int {
+			if cur := activePTY.Load(); cur != nil {
+				return cur.rootPID()
+			}
+			return 0
 		}
 	}
-	pane.OutputPreview = preview
-	pane.ClearConsole = conn.clearConsole
 }

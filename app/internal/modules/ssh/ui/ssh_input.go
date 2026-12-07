@@ -256,7 +256,7 @@ func trackSSHInputText(tab *sshTerminalTab, text string) {
 	tab.inputLineBuf += text
 }
 
-func (a *Module) trackSSHInputKey(source *sshTerminalTab, ev ui.InputEvent) {
+func (a *Module) trackSSHInputKey(source *sshTerminalTab, ev ui.KeyEvent) {
 	for _, tab := range a.broadcastTargets(source) {
 		ctrl, alt := ev.Mods&ui.Ctrl != 0, ev.Mods&ui.Alt != 0
 		switch {

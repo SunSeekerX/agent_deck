@@ -8,6 +8,68 @@ import (
 
 // NaturalLess 实现 VS Code Explorer 风格的自然数字排序（大小写不敏感优先，数字段按数值比较，如 file2 < file10）
 func NaturalLess(a, b string) bool {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		ca, cb := a[ia], b[ib]
+		if ca >= 0x80 || cb >= 0x80 {
+			return naturalLessUnicode(a, b)
+		}
+		if ca >= '0' && ca <= '9' && cb >= '0' && cb <= '9' {
+			// 提取连续数字段并忽略前导零比较数值大小
+			sa, sb := ia, ib
+			for ia < len(a) && a[ia] >= '0' && a[ia] <= '9' {
+				ia++
+			}
+			for ib < len(b) && b[ib] >= '0' && b[ib] <= '9' {
+				ib++
+			}
+			if (ia < len(a) && a[ia] >= 0x80) || (ib < len(b) && b[ib] >= 0x80) {
+				return naturalLessUnicode(a, b)
+			}
+			da, db := a[sa:ia], b[sb:ib]
+			ta := trimLeadingZeroBytes(da)
+			tb := trimLeadingZeroBytes(db)
+			if len(ta) != len(tb) {
+				return len(ta) < len(tb)
+			}
+			for k := 0; k < len(ta); k++ {
+				if ta[k] != tb[k] {
+					return ta[k] < tb[k]
+				}
+			}
+			// 数值相等时，较短字面量（更少前导零）靠前
+			if len(da) != len(db) {
+				return len(da) < len(db)
+			}
+			continue
+		}
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return ca < cb
+		}
+		ia++
+		ib++
+	}
+	if ia < len(a) || ib < len(b) {
+		return ia == len(a)
+	}
+	return a < b
+}
+
+func trimLeadingZeroBytes(s string) string {
+	i := 0
+	for i < len(s)-1 && s[i] == '0' {
+		i++
+	}
+	return s[i:]
+}
+
+func naturalLessUnicode(a, b string) bool {
 	ra := []rune(a)
 	rb := []rune(b)
 	ia, ib := 0, 0

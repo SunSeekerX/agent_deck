@@ -1,0 +1,221 @@
+{
+  "brandSub": "منصة قيادة أصلية بمسرّع GPU لوكلاء البرمجة بالذكاء الاصطناعي",
+  "nav": {
+    "stage": "منصة 3D",
+    "previews": "الواجهة الحية",
+    "features": "القدرات",
+    "storage": "محرك 5 طبقات",
+    "ecosystem": "31 وكيلاً",
+    "architecture": "البنية المعمارية",
+    "download": "تحميل v1"
+  },
+  "actions": {
+    "downloadNow": "تحميل Windows v1",
+    "enterExplode": "تفكيك ثلاثي الأبعاد",
+    "enterPureMode": "استوديو 3D بملء الشاشة",
+    "exitPureMode": "خروج (Esc)",
+    "browserFullscreen": "ملء شاشة المتصفح",
+    "exitBrowserFullscreen": "إنهاء ملء الشاشة",
+    "hideHud": "إخفاء الواجهة (H)",
+    "showHud": "إظهار التحكم (H)",
+    "exportSnapshot": "حفظ لقطة عالية الدقة",
+    "snapshotSaved": "تم حفظ الصورة",
+    "speedLabel": "سرعة التدفق",
+    "resetCamera": "إعادة ضبط المنظور",
+    "autoRotateOn": "إيقاف الدوران",
+    "autoRotateOff": "دوران تلقائي",
+    "hotspotsOn": "إخفاء النقاط",
+    "hotspotsOff": "إظهار النقاط",
+    "themeToLight": "الوضع النهاري",
+    "themeToDark": "الوضع الليلي",
+    "langSwitch": "EN",
+    "copy": "نسخ",
+    "copied": "تم النسخ",
+    "inspectIn3d": "تركيز هذه الطبقة في 3D",
+    "zoomIn": "تكبير",
+    "zoomOut": "تصغير"
+  },
+  "appearancePanel": {
+    "buttonLabel": "المظهر",
+    "menuLabel": "القائمة",
+    "system": "تلقائي",
+    "dark": "ليلي",
+    "light": "نهاري",
+    "modern": "عصري",
+    "guofeng": "شرقي",
+    "classic": "كلاسيكي",
+    "autoLang": "لغة النظام التلقائية",
+    "syncHint": "يتم حفظ جميع السمات الـ 17 ووضع الإضاءة تلقائياً ومزامنتها مباشرة مع إضاءة منصة 3D."
+  },
+  "hero": {
+    "eyebrow": "GO 1.27 · MYGO NATIVE GPU UI · بدون WEBVIEW2 · الإصدار V1",
+    "titleLine1": "مركز القيادة الأصلي بمسرّع GPU",
+    "titleLine2": "لكل وكلاء البرمجة بالذكاء الاصطناعي",
+    "subtitle": "بدون تضخم ذاكرة Electron أو WebView2. واجهة Go أصلية توحد 31 وكيل برمجة عبر Windows و WSL و SSH، مع محرك بيانات محلي من 5 طبقات وبوابة بروتوكولات رسمية وبرج طرفيات Ghostty المتوازية.",
+    "dragHint": "اسحب للدوران 360° · اضغط F لوضع 3D الكامل · انقر على النقاط للتفاصيل",
+    "pureStudioTitle": "AgentDeck Nexus Rig · استوديو 3D الخالص",
+    "pureStudioHint": "سحب يسار للدوران · عجلة للتكبير · سحب يمين للتحريك · نقر مزدوج للضبط · H إخفاء · Esc خروج",
+    "kpiStrip": [
+      {
+        "value": "31",
+        "label": "وكيل ذكاء اصطناعي مُدار"
+      },
+      {
+        "value": "20",
+        "label": "وحدة عمل مستقلة تماماً"
+      },
+      {
+        "value": "5 طبقات",
+        "label": "محرك بيانات محلي مدمج"
+      },
+      {
+        "value": "0 MB",
+        "label": "اعتماد على WebView2 / Electron"
+      },
+      {
+        "value": "2.35ث",
+        "label": "مسح 3.17 مليون ملف NTFS"
+      },
+      {
+        "value": "16 لغة",
+        "label": "تبديل فوري مع العربية RTL"
+      }
+    ]
+  },
+  "controls": {
+    "cameraGroup": "زوايا الكاميرا",
+    "materialGroup": "خامات التظليل",
+    "explodeLabel": "تفكيك الطبقات 3D",
+    "displayGroup": "عرض شاشة 3D",
+    "presets": {
+      "overview": "نظرة عامة",
+      "storage": "محرك 5 طبقات",
+      "gateway": "بوابة البروتوكول",
+      "workstation": "شاشة GPU",
+      "blueprint": "مخطط علوي"
+    },
+    "materials": {
+      "obsidian": "أوبسيديان معدني",
+      "ceramic": "سيراميك مضيء",
+      "wireframe": "مخطط شبكي",
+      "hologram": "هولوغرام شفاف"
+    },
+    "screens": {
+      "agents_dark": "إعداد الوكلاء",
+      "terminal_dark": "برج الطرفيات",
+      "gateway_dark": "بوابة البروتوكول",
+      "software_dark": "إدارة البرامج",
+      "agents_light": "الوضع النهاري",
+      "canvas_light": "اللوحة اللانهائية"
+    }
+  },
+  "previews": {
+    "eyebrow": "REAL 2X NATIVE GPU CAPTURE",
+    "title": "لقطات أصلية بدقة 2560×1600 مباشرة من GPU",
+    "subtitle": "مأخوذة مباشرة من محرك العرض الأصلي في AgentDeck؛ تشمل الوضعين الليلي والنهاري، اللوحة اللانهائية، برج الطرفيات، بوابة البروتوكولات، إدارة البرامج والدعم الكامل للعربية RTL.",
+    "nativeResLabel": "دقة الالتقاط الأصلية",
+    "pipelineLabel": "مسار العرض الرسومي",
+    "inspectOn3d": "عرض على الشاشة العائمة ثلاثية الأبعاد",
+    "items": [
+      {
+        "id": "agents_dark",
+        "tab": "مركز إعداد الوكلاء",
+        "badge": "الوضع الليلي · تبديل فوري للمزود",
+        "title": "اكتشاف تلقائي لـ 31 وكيلاً وتبديل ذري للملفات",
+        "desc": "يميز تطبيقات سطح المكتب و IDE و CLI والإضافات وطرق المصادقة الحقيقية مع تبديل فوري للمزود الأعلى وتتبع التحديثات الرسمية.",
+        "src": "./previews/agents_dark.webp"
+      },
+      {
+        "id": "terminal_dark",
+        "tab": "برج الطرفيات المتوازية",
+        "badge": "ConPTY + Ghostty VT",
+        "title": "جلسات وكلاء WSL متوازية × درج خدمات Windows",
+        "desc": "مصمم لتشغيل عدة وكلاء WSL بالتوازي مع خوادم PowerShell، يضم شبكة مراقبة 2×2 ورادار تنبيهات وانتقال فوري لسطر الكود في VS Code.",
+        "src": "./previews/terminal_dark.webp"
+      },
+      {
+        "id": "canvas_light",
+        "tab": "اللوحة اللانهائية",
+        "badge": "وضع الضباب النهاري · Space للتحريك",
+        "title": "محرر كود ثابت + لوحة طرفيات مكانية بسرعة 120fps",
+        "desc": "يبقى محرر الشيفرة حاداً دون تصغير بينما تنظم اللوحة اللانهائية الطرفيات مع خريطة مصغرة وتقليص تلقائي للطرفيات المخفية إلى شريط 34px.",
+        "src": "./previews/canvas_light.webp"
+      },
+      {
+        "id": "gateway_dark",
+        "tab": "بوابة البروتوكولات المحلية",
+        "badge": "6 بروتوكولات · قياس DuckDB",
+        "title": "توجيه وتجميع وتجاوز أعطال متوافق مع البروتوكولات الرسمية",
+        "desc": "يدعم أوضاع Direct و Routing و Aggregation مع تحويل دقيق لبث SSE عبر Claude و OpenAI و Gemini و Grok و Kiro وقاطع دائرة تلقائي لأخطاء 429/5xx.",
+        "src": "./previews/gateway_dark.webp"
+      },
+      {
+        "id": "sessions_light",
+        "tab": "سجل الجلسات الموحد",
+        "badge": "بحث هجين Zvec + FTS5",
+        "title": "مركز بحث موحد لذاكرة الوكلاء عبر Windows و WSL",
+        "desc": "عرض Markdown أصلي بالـ GPU، طي سلاسل التفكير، إحصاءات التعديلات واستئناف فوري لأي جلسة داخل الطرفية المدمجة.",
+        "src": "./previews/sessions_light.webp"
+      },
+      {
+        "id": "software_dark",
+        "tab": "إدارة البرامج الاحترافية",
+        "badge": "مسح 18ms · تنظيف عميق للبقايا",
+        "title": "جرد فوري لبرامج Win32/Store وتنظيف ذكي للمخلفات",
+        "desc": "يصنف مثبتات MSI و Inno و NSIS و WiX و AppX مع إزالة صامتة جماعية، حماية سلة المحذوفات، نسخ احتياطي للسجل وفك قفل الملفات.",
+        "src": "./previews/software_dark.webp"
+      },
+      {
+        "id": "about_rtl_ar",
+        "tab": "16 لغة و RTL أصلي",
+        "badge": "انعكاس منطقي كامل للعربية",
+        "title": "تبديل فوري بين 16 لغة بدون إعادة تشغيل مع خطوط مدمجة",
+        "desc": "قواميس JSON مسطحة بلا أقفال بسرعة O(1) مع عكس منطقي كامل للواجهة العربية مع تثبيت الشيفرة والطرفيات والمسارات ومفاتيح API باتجاه LTR.",
+        "src": "./previews/about_rtl_ar.webp"
+      }
+    ]
+  },
+  "bento": {
+    "eyebrow": "CAPABILITY MATRIX · 20 VERTICAL MODULES",
+    "title": "تكامل هندسي شامل من إعداد الوكلاء إلى إدارة النظام",
+    "subtitle": "ليس غلاف ويب تقليدي؛ كل وحدة مبنية مباشرة على واجهات النظام الأصلية ومواصفات العملاء الرسمية."
+  },
+  "storage": {
+    "eyebrow": "FIVE-TIER EMBEDDED DATA ENGINE",
+    "title": "محرك بيانات محلي من 5 طبقات داخل تطبيق مكتبي واحد",
+    "subtitle": "بدون خوادم خارجية؛ تعزل النسخة المحمولة كل البيانات داخل .\\data\\. انقر على أي طبقة لتفكيك الشريحة المقابلة في نموذج 3D بالأعلى."
+  },
+  "ecosystem": {
+    "eyebrow": "31 AI AGENTS · WINDOWS + WSL + SSH",
+    "title": "31 وكيل ذكاء اصطناعي تحت لوحة تحكم أصلية واحدة",
+    "subtitle": "8 تعريفات رئيسية عميقة و 23 تعريفاً تصريحياً مع أيقونات مدمجة وتصفية فورية حسب الفئة وشكل التثبيت.",
+    "filterAll": "الكل (31)",
+    "filterCore": "الأساسية (8)",
+    "filterExtended": "الموسعة (23)",
+    "searchPlaceholder": "ابحث باسم الوكيل أو صيغة الإعداد أو البروتوكول…"
+  },
+  "architecture": {
+    "eyebrow": "CLEAN SLATE MODULAR MONOLITH · GO AST GUARDED",
+    "title": "بنية متحدة المركز من 4 طبقات + 20 وحدة مستقلة",
+    "subtitle": "محمية باستمرار باختبارات Go AST في app/arch_guard_test.go: اعتماد أحادي الاتجاه L0→L4 ومنع تام للاستيراد المتبادل بين الوحدات."
+  },
+  "download": {
+    "eyebrow": "RELEASE V1 · DUAL DISTRIBUTION · VERIFIED SHA256",
+    "title": "إصدار v1 — نسخة محمولة ومثبت Windows مع تحقق SHA256",
+    "subtitle": "ترقيم إصدارات تصاعدي صحيح (v1 / v2 / v3) مع تحقق SHA256 ونسخ احتياطي تلقائي قبل الترقية عبر /releases/update-windows-amd64.json.",
+    "portableTitle": "النسخة المحمولة بدون تثبيت (Portable ZIP)",
+    "portableDesc": "فك الضغط والتشغيل فوراً مع portable.flag و ghostty-vt.dll و zvec_c_api.dll؛ جميع الإعدادات وقواعد البيانات معزولة داخل .\\data\\.",
+    "portableCta": "تحميل النسخة المحمولة ZIP",
+    "installerTitle": "مثبت Windows الرسمي (NSIS EXE)",
+    "installerDesc": "تثبيت بدون UAC في %LOCALAPPDATA%\\Programs\\agent_deck مع معالج بـ 16 لغة وترقية آمنة تحافظ على بياناتك.",
+    "installerCta": "تحميل المثبت EXE",
+    "shaLabel": "بصمة التحقق SHA256",
+    "cliTitle": "أوامر التشغيل السريع عبر CLI والأتمتة",
+    "deployHintTitle": "جاهز للنشر الساكن عبر Jenkins و Nginx",
+    "deployHintDesc": "يتضمن website/Jenkinsfile و nginx_site.conf؛ يكفي رفع الحزم الجديدة و update-windows-amd64.json إلى /releases/ ليتحدث الموقع تلقائياً."
+  },
+  "footer": {
+    "tagline": "منصة سطح مكتب أصلية بمسرّع GPU لهندسة الوكلاء المتعددين · Go 1.27 + MyGo + محرك 5 طبقات",
+    "builtWith": "منصة 3D تعمل بمحرك Three.js PBR/GLSL مخصص · بدون CDN خارجي · جاهز للاستضافة الساكنة"
+  }
+}

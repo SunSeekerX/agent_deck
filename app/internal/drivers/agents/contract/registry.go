@@ -4,6 +4,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Registry manages registered agent drivers and provides thread-safe capability lookups.
@@ -13,6 +14,7 @@ type Registry struct {
 	aliases           map[string]string
 	order             []string
 	quickstartTargets map[string]QuickstartCapability
+	version           atomic.Uint64
 }
 
 // DefaultRegistry is the global agent driver registry populated by driver subpackages.
@@ -54,6 +56,15 @@ func (r *Registry) Register(d AgentDriver) {
 			}
 		}
 	}
+	r.version.Add(1)
+}
+
+// Version returns a monotonically increasing revision incremented on every driver registration.
+func (r *Registry) Version() uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.version.Load()
 }
 
 // RegisterQuickstartTarget registers quickstart metadata for standalone onboarding targets

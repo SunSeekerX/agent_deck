@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"agent_deck/internal/core/config"
 	"agent_deck/internal/core/env"
@@ -406,45 +407,497 @@ func syncMCPServerToAgent(server appcfg.MCPServerConfig, agentID string, env env
 	return report
 }
 
+type mcpTargetOp struct {
+	order    int
+	agentID  string
+	serverID string
+	server   appcfg.MCPServerConfig
+	enabled  bool
+}
+
+type mcpTargetBatch struct {
+	canonicalKey string
+	targetPath   string
+	format       formats.Format
+	primaryAgent string
+	ops          []mcpTargetOp
+}
+
+type orderedSyncReport struct {
+	order  int
+	report SyncReport
+}
+
+const syncAllMCPMaxWorkers = 6
+
 // SyncAllMCP 批量将统一 MCP 服务器列表同步至目标环境下各支持 Agent；
-// 同一目标文件在同一批次仅在首次实际写入前创建一次快照并统一绑定该 SnapshotPath，避免受 maxSnaps 裁剪冲掉批次前快照。
+// 按规范化目标文件路径倒排聚合，每条服务器仅解密一次凭据，每个目标文件仅读取、校验、快照并原子落盘一次，
+// 写前字节完全一致时直接跳过无变化写入，并在多个独立目标文件间受限并发执行。
 func SyncAllMCP(servers []appcfg.MCPServerConfig, env envscan.Environment, snapDir string, maxSnaps int) []SyncReport {
+	if len(servers) == 0 {
+		return make([]SyncReport, 0)
+	}
 	agents := SupportedMCPAgents()
-	reports := make([]SyncReport, 0)
-	beforeByTarget := map[string]appcfg.RollbackFileEntry{}
-	for _, srv := range servers {
-		for _, agentID := range agents {
-			enabled := !srv.Disabled && srv.EnabledAgents[agentID]
-			normAgent := normalizeAgentID(agentID)
-			targetPath, _, hasTarget := MCPTargetPath(normAgent, env)
-			targetKey := ""
-			createSnap := true
-			if hasTarget && targetPath != "" {
-				targetKey = normAgent + "\x00" + strings.ToLower(filepath.Clean(targetPath))
-				if _, touched := beforeByTarget[targetKey]; touched {
-					createSnap = false
-				}
-			}
-			report := syncMCPServerToAgent(srv, agentID, env, enabled, snapDir, maxSnaps, createSnap)
-			if report.Action == "skip" && report.Success {
-				continue
-			}
-			if report.Success && report.TargetPath != "" {
-				key := targetKey
-				if key == "" {
-					key = report.AgentID + "\x00" + strings.ToLower(filepath.Clean(report.TargetPath))
-				}
-				if before, seen := beforeByTarget[key]; seen {
-					report.SnapshotPath = before.SnapshotPath
-					report.ExistedBefore = before.ExistedBefore
-				} else {
-					beforeByTarget[key] = report.RollbackEntry()
-				}
-			}
-			reports = append(reports, report)
+	type resolvedAgentTarget struct {
+		rawAgent     string
+		normAgent    string
+		targetPath   string
+		canonicalKey string
+		format       formats.Format
+		ok           bool
+	}
+	agentTargets := make([]resolvedAgentTarget, len(agents))
+	for i, agentID := range agents {
+		normAgent := normalizeAgentID(agentID)
+		targetPath, format, ok := MCPTargetPath(normAgent, env)
+		canonicalKey := ""
+		if ok && targetPath != "" {
+			canonicalKey = strings.ToLower(filepath.Clean(targetPath))
+		}
+		agentTargets[i] = resolvedAgentTarget{
+			rawAgent:     agentID,
+			normAgent:    normAgent,
+			targetPath:   targetPath,
+			canonicalKey: canonicalKey,
+			format:       format,
+			ok:           ok,
 		}
 	}
+
+	orderedReports := make([]orderedSyncReport, 0)
+	batchByPath := make(map[string]*mcpTargetBatch, len(agentTargets))
+	batches := make([]*mcpTargetBatch, 0, len(agentTargets))
+
+	order := 0
+	for _, srv := range servers {
+		serverID := mcpServerKey(srv)
+		needSecrets := false
+		if serverID != "" && !srv.Disabled {
+			for _, at := range agentTargets {
+				if srv.EnabledAgents[at.rawAgent] {
+					needSecrets = true
+					break
+				}
+			}
+		}
+		resolvedSrv := srv
+		if needSecrets {
+			resolvedSrv = ResolveMCPServerSecrets(srv)
+		}
+
+		for _, at := range agentTargets {
+			enabled := !srv.Disabled && srv.EnabledAgents[at.rawAgent]
+			curOrder := order
+			order++
+
+			if serverID == "" {
+				action := "upsert"
+				if !enabled {
+					action = "remove"
+				}
+				orderedReports = append(orderedReports, orderedSyncReport{
+					order: curOrder,
+					report: SyncReport{
+						AgentID: at.normAgent,
+						EnvID:   env.ID,
+						Action:  action,
+						Error:   i18n.T("t_err_sync_mcp_id_empty"),
+					},
+				})
+				continue
+			}
+
+			if !at.ok || at.targetPath == "" {
+				if !enabled {
+					continue
+				}
+				orderedReports = append(orderedReports, orderedSyncReport{
+					order: curOrder,
+					report: SyncReport{
+						AgentID: at.normAgent,
+						EnvID:   env.ID,
+						Action:  "upsert",
+						Error:   i18n.Tf("t_err_sync_mcp_unsupported_agent", i18n.Args{"agent": at.rawAgent}),
+					},
+				})
+				continue
+			}
+
+			batch, exists := batchByPath[at.canonicalKey]
+			if !exists {
+				batch = &mcpTargetBatch{
+					canonicalKey: at.canonicalKey,
+					targetPath:   at.targetPath,
+					format:       at.format,
+					primaryAgent: at.normAgent,
+				}
+				batchByPath[at.canonicalKey] = batch
+				batches = append(batches, batch)
+			}
+			opSrv := srv
+			if enabled {
+				opSrv = resolvedSrv
+			}
+			batch.ops = append(batch.ops, mcpTargetOp{
+				order:    curOrder,
+				agentID:  at.normAgent,
+				serverID: serverID,
+				server:   opSrv,
+				enabled:  enabled,
+			})
+		}
+	}
+
+	if len(batches) == 1 {
+		orderedReports = append(orderedReports, syncMCPTargetBatch(batches[0], env, snapDir, maxSnaps)...)
+	} else if len(batches) > 1 {
+		batchResults := make([][]orderedSyncReport, len(batches))
+		workers := len(batches)
+		if workers > syncAllMCPMaxWorkers {
+			workers = syncAllMCPMaxWorkers
+		}
+		jobs := make(chan int, len(batches))
+		for i := range batches {
+			jobs <- i
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					batchResults[idx] = syncMCPTargetBatch(batches[idx], env, snapDir, maxSnaps)
+				}
+			}()
+		}
+		wg.Wait()
+
+		for _, res := range batchResults {
+			orderedReports = append(orderedReports, res...)
+		}
+	}
+
+	sort.Slice(orderedReports, func(i, j int) bool {
+		return orderedReports[i].order < orderedReports[j].order
+	})
+	reports := make([]SyncReport, 0, len(orderedReports))
+	for _, item := range orderedReports {
+		reports = append(reports, item.report)
+	}
 	return reports
+}
+
+func syncMCPTargetBatch(batch *mcpTargetBatch, env envscan.Environment, snapDir string, maxSnaps int) []orderedSyncReport {
+	out := make([]orderedSyncReport, 0, len(batch.ops))
+	validOps := make([]mcpTargetOp, 0, len(batch.ops))
+	hasEnabled := false
+
+	for _, op := range batch.ops {
+		if op.enabled {
+			if err := validateMCPServerForAgent(op.server, op.agentID); err != nil {
+				out = append(out, orderedSyncReport{
+					order: op.order,
+					report: SyncReport{
+						AgentID:    op.agentID,
+						EnvID:      env.ID,
+						TargetPath: batch.targetPath,
+						Action:     "upsert",
+						Error:      err.Error(),
+					},
+				})
+				continue
+			}
+			hasEnabled = true
+		}
+		validOps = append(validOps, op)
+	}
+	if len(validOps) == 0 {
+		return out
+	}
+
+	rawBytes, err := os.ReadFile(batch.targetPath)
+	existed := true
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			existed = false
+			rawBytes = nil
+		} else {
+			errMsg := i18n.FormatError(i18n.NewError("t_err_sync_mcp_read_config_failed", "Failed to read configuration file", nil, err))
+			for _, op := range validOps {
+				out = append(out, orderedSyncReport{
+					order:  op.order,
+					report: makeBatchOpReport(op, env.ID, batch.targetPath, false, "", false, errMsg),
+				})
+			}
+			return out
+		}
+	}
+	if !existed && !hasEnabled {
+		return out
+	}
+
+	origText := string(rawBytes)
+	var curText string
+	var appliedOps []mcpTargetOp
+	var opFailures []orderedSyncReport
+
+	switch batch.format {
+	case formats.FormatJSON, formats.FormatJSONC:
+		curText, appliedOps, opFailures = applyBatchJSONMCPChanges(batch, env.ID, existed, origText, validOps)
+	case formats.FormatTOML:
+		curText, appliedOps, opFailures = applyBatchSequentialMCPChanges(batch, env.ID, existed, origText, validOps, applyTOMLMCPChange)
+	case formats.FormatYAML:
+		curText, appliedOps, opFailures = applyBatchSequentialMCPChanges(batch, env.ID, existed, origText, validOps, applyYAMLMCPChange)
+	default:
+		errMsg := i18n.FormatError(i18n.NewError("t_err_sync_mcp_unsupported_format", "Unsupported MCP config format: {format}", i18n.Args{"format": batch.format}, nil))
+		for _, op := range validOps {
+			opFailures = append(opFailures, orderedSyncReport{
+				order:  op.order,
+				report: makeBatchOpReport(op, env.ID, batch.targetPath, existed, "", false, errMsg),
+			})
+		}
+	}
+	out = append(out, opFailures...)
+	if len(appliedOps) == 0 {
+		return out
+	}
+
+	// 目标文件已存在且写前输出与原文逐字节一致时跳过快照与原子落盘，避免无意义的写盘与客户端重载提示。
+	if existed && curText == origText {
+		return out
+	}
+
+	if err := formats.Validate(batch.format, curText); err != nil {
+		errMsg := i18n.FormatError(i18n.NewError("t_err_sync_mcp_validate_failed", "Syntax validation failed before write", nil, err))
+		for _, op := range appliedOps {
+			out = append(out, orderedSyncReport{
+				order:  op.order,
+				report: makeBatchOpReport(op, env.ID, batch.targetPath, existed, "", false, errMsg),
+			})
+		}
+		return out
+	}
+
+	snapPath := ""
+	if existed {
+		meta, serr := appcfg.CreateSnapshot(snapDir, batch.primaryAgent, batch.targetPath, maxSnaps)
+		if serr != nil {
+			errMsg := i18n.FormatError(i18n.NewError("t_err_sync_mcp_snapshot_failed", "Failed to create configuration snapshot", nil, serr))
+			for _, op := range appliedOps {
+				out = append(out, orderedSyncReport{
+					order:  op.order,
+					report: makeBatchOpReport(op, env.ID, batch.targetPath, existed, "", false, errMsg),
+				})
+			}
+			return out
+		}
+		snapPath = meta.SnapPath
+	}
+
+	if err := appcfg.AtomicWriteFile(batch.targetPath, []byte(curText), 0o600); err != nil {
+		errMsg := i18n.FormatError(i18n.NewError("t_err_sync_mcp_atomic_write_failed", "Failed to atomically write configuration file", nil, err))
+		for _, op := range appliedOps {
+			out = append(out, orderedSyncReport{
+				order:  op.order,
+				report: makeBatchOpReport(op, env.ID, batch.targetPath, existed, snapPath, false, errMsg),
+			})
+		}
+		return out
+	}
+
+	for _, op := range appliedOps {
+		out = append(out, orderedSyncReport{
+			order:  op.order,
+			report: makeBatchOpReport(op, env.ID, batch.targetPath, existed, snapPath, true, ""),
+		})
+	}
+	return out
+}
+
+func makeBatchOpReport(op mcpTargetOp, envID, targetPath string, existed bool, snapPath string, success bool, errMsg string) SyncReport {
+	action := "upsert"
+	if !op.enabled {
+		action = "remove"
+	}
+	return SyncReport{
+		AgentID:       op.agentID,
+		EnvID:         envID,
+		TargetPath:    targetPath,
+		SnapshotPath:  snapPath,
+		ExistedBefore: existed,
+		Action:        action,
+		Success:       success,
+		Error:         errMsg,
+	}
+}
+
+func applyBatchJSONMCPChanges(batch *mcpTargetBatch, envID string, existed bool, origText string, ops []mcpTargetOp) (string, []mcpTargetOp, []orderedSyncReport) {
+	curRaw := origText
+	if strings.TrimSpace(curRaw) == "" {
+		hasEnabled := false
+		for _, op := range ops {
+			if op.enabled {
+				hasEnabled = true
+				break
+			}
+		}
+		if !hasEnabled {
+			return origText, nil, nil
+		}
+		curRaw = "{}\n"
+	}
+
+	root, err := formats.ParseJSONObject(curRaw)
+	if err != nil {
+		errMsg := i18n.FormatError(err)
+		failures := make([]orderedSyncReport, 0, len(ops))
+		for _, op := range ops {
+			failures = append(failures, orderedSyncReport{
+				order:  op.order,
+				report: makeBatchOpReport(op, envID, batch.targetPath, existed, "", false, errMsg),
+			})
+		}
+		return origText, nil, failures
+	}
+
+	containers := make(map[string]map[string]any, 1)
+	containerOrder := make([]string, 0, 1)
+	containerChanged := make(map[string]bool, 1)
+	containerErrs := make(map[string]string, 1)
+
+	applied := make([]mcpTargetOp, 0, len(ops))
+	var failures []orderedSyncReport
+
+	for _, op := range ops {
+		containerKey := jsonMCPContainerKey(op.agentID)
+		if errMsg, bad := containerErrs[containerKey]; bad {
+			failures = append(failures, orderedSyncReport{
+				order:  op.order,
+				report: makeBatchOpReport(op, envID, batch.targetPath, existed, "", false, errMsg),
+			})
+			continue
+		}
+		serversMap, loaded := containers[containerKey]
+		if !loaded {
+			if existingVal, ok := root[containerKey]; ok && existingVal != nil {
+				casted, isObj := existingVal.(map[string]any)
+				if !isObj {
+					errMsg := i18n.FormatError(i18n.NewError("t_err_sync_mcp_container_not_object", "Field {field} in config file is not an object; overwrite refused", i18n.Args{"field": containerKey}, nil))
+					containerErrs[containerKey] = errMsg
+					failures = append(failures, orderedSyncReport{
+						order:  op.order,
+						report: makeBatchOpReport(op, envID, batch.targetPath, existed, "", false, errMsg),
+					})
+					continue
+				}
+				serversMap = casted
+			} else {
+				serversMap = map[string]any{}
+			}
+			containers[containerKey] = serversMap
+			containerOrder = append(containerOrder, containerKey)
+		}
+
+		if op.enabled {
+			var existingEntry map[string]any
+			if prev, ok := serversMap[op.serverID].(map[string]any); ok {
+				existingEntry = prev
+			}
+			entry, berr := buildJSONMCPEntry(op.agentID, op.server, existingEntry)
+			if berr != nil {
+				failures = append(failures, orderedSyncReport{
+					order:  op.order,
+					report: makeBatchOpReport(op, envID, batch.targetPath, existed, "", false, i18n.FormatError(berr)),
+				})
+				continue
+			}
+			serversMap[op.serverID] = entry
+			containerChanged[containerKey] = true
+			applied = append(applied, op)
+		} else {
+			if _, exists := serversMap[op.serverID]; !exists {
+				continue
+			}
+			delete(serversMap, op.serverID)
+			containerChanged[containerKey] = true
+			applied = append(applied, op)
+		}
+	}
+
+	if len(applied) == 0 {
+		return origText, nil, failures
+	}
+
+	patched := curRaw
+	for _, containerKey := range containerOrder {
+		if !containerChanged[containerKey] {
+			continue
+		}
+		next, perr := patchJSONMCPContainer(batch.format, patched, containerKey, containers[containerKey])
+		if perr != nil {
+			errMsg := i18n.FormatError(perr)
+			for _, op := range applied {
+				failures = append(failures, orderedSyncReport{
+					order:  op.order,
+					report: makeBatchOpReport(op, envID, batch.targetPath, existed, "", false, errMsg),
+				})
+			}
+			return origText, nil, failures
+		}
+		patched = next
+	}
+
+	return patched, applied, failures
+}
+
+func patchJSONMCPContainer(format formats.Format, raw, containerKey string, serversMap map[string]any) (string, error) {
+	patched, err := formats.PatchJSONPath(raw, []string{containerKey}, serversMap)
+	if err != nil {
+		return "", err
+	}
+	if format == formats.FormatJSONC && formats.HasJSONCComments(raw) && !formats.HasJSONCComments(patched) {
+		if inserted, ok := insertTopLevelJSONCKey(raw, containerKey, serversMap); ok {
+			if vErr := formats.Validate(formats.FormatJSONC, inserted); vErr == nil {
+				if verified, pErr := formats.ParseJSONObject(inserted); pErr == nil {
+					if _, hasKey := verified[containerKey]; hasKey {
+						return inserted, nil
+					}
+				}
+			}
+		}
+	}
+	return patched, nil
+}
+
+func applyBatchSequentialMCPChanges(
+	batch *mcpTargetBatch,
+	envID string,
+	existed bool,
+	origText string,
+	ops []mcpTargetOp,
+	applyFn func(agentID, raw, serverID string, server appcfg.MCPServerConfig, enabled bool) (string, bool, error),
+) (string, []mcpTargetOp, []orderedSyncReport) {
+	cur := origText
+	applied := make([]mcpTargetOp, 0, len(ops))
+	var failures []orderedSyncReport
+	for _, op := range ops {
+		next, changed, err := applyFn(op.agentID, cur, op.serverID, op.server, op.enabled)
+		if err != nil {
+			failures = append(failures, orderedSyncReport{
+				order:  op.order,
+				report: makeBatchOpReport(op, envID, batch.targetPath, existed, "", false, i18n.FormatError(err)),
+			})
+			continue
+		}
+		if !op.enabled && !changed {
+			continue
+		}
+		cur = next
+		applied = append(applied, op)
+	}
+	return cur, applied, failures
 }
 
 type parsedMCPEntry struct {
@@ -1643,8 +2096,22 @@ func normalizeAgentID(agentID string) string {
 	switch id {
 	case "grok":
 		return "grokbuild"
-	case "agy":
+	case "agy", "antigravity_cli":
 		return "antigravity"
+	case "kiro_cli":
+		return "kiro"
+	case "cursor_cli":
+		return "cursor"
+	case "codex_desktop":
+		return "codex"
+	case "opencode_desktop":
+		return "opencode"
+	case "goose_desktop":
+		return "goose"
+	case "zcode_cli":
+		return "zcode"
+	case "openclaw_desktop":
+		return "openclaw"
 	default:
 		return id
 	}

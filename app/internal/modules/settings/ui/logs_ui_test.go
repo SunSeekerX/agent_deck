@@ -12,6 +12,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/applog"
 	"agent_deck/internal/kit/i18n"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -66,9 +67,9 @@ func TestSettingsLogsSectionRenderAndCommands(t *testing.T) {
 		i18n.SetActive(loc)
 		for _, p := range []uikit.Palette{uikit.SoftLightPalette(), uikit.ObsidianDarkPalette()} {
 			pal := p
-			ui.NewTester(func(c *ui.Context) {
-				ui.Column(c).Fill().Children(func() {
-					sf.Render(c, pal)
+			ui.NewTester(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+					sf.Render(pal)
 				})
 			}, 1280, 800).Frame()
 		}

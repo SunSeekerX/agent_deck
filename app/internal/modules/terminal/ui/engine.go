@@ -7,44 +7,78 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"agent_deck/internal/core/config"
 	"agent_deck/internal/core/env"
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/drivers/agents"
 	"agent_deck/internal/drivers/terminal/kit"
+	termtheme "agent_deck/internal/drivers/terminal/theme"
 	"agent_deck/internal/kit/i18n"
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/terminal"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 )
 
 // terminalPane 表示分屏树中的一个终端实例（真机为 ConPTY + Ghostty，演示模式为只读仿真缓冲）
 type terminalPane struct {
-	ID               string
-	Title            string
-	Profile          termkit.Profile
-	Spec             termkit.LaunchSpec
-	Env              envscan.Environment
-	WorkDir          string
-	Command          string
-	Term             *terminal.Terminal
-	ViewHandle       ui.Handle
-	Running          bool
-	Exited           bool
-	ExitCode         int
-	ActivityHint     string // 显式标题状态，优先于输出启发式
-	ErrorMsg         string
-	SearchStatus     terminal.SearchStatus
-	DemoLines        []string
-	LaunchOpts       termkit.LaunchOptions
-	ExtraEnv         map[string]string
-	CreatedAt        time.Time
-	TailPreview      []string
-	TailPreviewAt    time.Time
-	TailPreviewCount int
-	OutputPreview    *terminalOutputPreview
-	ClearConsole     func()
+	ID                 string
+	Title              string
+	Profile            termkit.Profile
+	Spec               termkit.LaunchSpec
+	Env                envscan.Environment
+	WorkDir            string
+	Command            string
+	Term               *terminal.Terminal
+	ViewHandle         ui.Element
+	PendingFocus       bool
+	Running            bool
+	Exited             bool
+	ExitCode           int
+	ActivityHint       string // 显式标题状态，优先于输出启发式
+	ErrorMsg           string
+	SearchStatus       terminal.SearchStatus
+	searchStatusSig    *ui.Signal[terminal.SearchStatus]
+	DemoLines          []string
+	LaunchOpts         termkit.LaunchOptions
+	ExtraEnv           map[string]string
+	CreatedAt          time.Time
+	TailPreview        []string
+	TailPreviewAt      time.Time
+	TailPreviewCount   int
+	OutputPreview      *terminalOutputPreview
+	ClearConsole       func()
+	RootPID            func() int
+	Conn               *termkit.ReconnectableConn
+	Sniffer            *termkit.TerminalStreamSniffer
+	ScrollbarTracker   *termkit.ScrollbarTracker
+	HistoryRing        *termkit.CommandHistoryRing
+	Progress           termkit.ProgressReport
+	LastCmdExit        int
+	HasLastCmdExit     bool
+	ReadOnly           bool
+	Elevated           bool
+	LazyPending        bool
+	LazyFeed           []byte
+	IsDebugTap         bool
+	DebugTapTarget     string
+	DebugTapPaneID     string
+	DebugTapPipe       *termkit.DebugTapPipe
+	LastCols           int
+	LastRows           int
+	ResizedAt          time.Time
+	BellFlashUntil     time.Time
+	shellIntegrationPS bool
+	psPromptReady      atomic.Bool
+	bracketedMode      atomic.Bool
+	bracketedMu        sync.Mutex
+	bracketedTail      [8]byte
+	bracketedTailLen   uint8
 }
 
 func (p *terminalPane) currentDir() string {
@@ -101,7 +135,7 @@ var osElevatedTitlePrefixes = []string{
 
 // friendlyTerminalTitle 将 Windows Shell 默认输出的长路径 OSC 标题精简为易读名称，同时完整保留应用设置的真实标题
 func friendlyTerminalTitle(raw, fallback string) string {
-	t := strings.TrimSpace(raw)
+	t := termkit.SanitizeTerminalTitle(raw)
 	if t == "" {
 		return fallback
 	}
@@ -131,44 +165,201 @@ func friendlyTerminalTitle(raw, fallback string) string {
 	if adminPrefix != "" {
 		return adminPrefix + t
 	}
-	return raw
+	return t
 }
 
 // terminalSession 表示垂直侧边栏中的一条终端会话（内部支持任意二叉树分屏，支持项目分组、状态雷达与服务抽屉隔离）
 type terminalSession struct {
-	ID               string
-	CustomTitle      string
-	AutoTitle        string
-	ProjectID        string
-	AgentID          string // agy | claude | codex | gemini | opencode | shell | ""
-	IsService        bool
-	ServiceID        string
-	Profile          termkit.Profile
-	Env              envscan.Environment
-	Root             *termkit.SplitNode
-	Panes            map[string]*terminalPane
-	ActivePaneID     string
-	SearchOpen       bool
-	SearchQuery      string
-	SearchInput      ui.Handle
-	Pinned           bool
-	Activity         string // idle | working | attention | exited
-	NeedsAttention   bool
-	AttentionReason  string
-	AttentionKind    string // "" | bell | notify | ready | idle | exit_ok | exit_error
-	AttentionAt      time.Time
-	LastAlertSoundAt time.Time
-	LastUserInputAt  time.Time
-	EverWorked       bool
-	WorkCyclePending bool
-	LastOutputAt     time.Time
-	LastTextHash     uint64
-	LastTextLen      int
-	RadarRevision    uint64
-	RadarPane        *terminalPane
-	Archived         bool
-	CreatedAt        time.Time
-	LastActiveAt     time.Time
+	ID                 string
+	CustomTitle        string
+	AutoTitle          string
+	ProjectID          string
+	AgentID            string // agy | claude | codex | gemini | opencode | shell | ""
+	IsService          bool
+	ServiceID          string
+	Profile            termkit.Profile
+	Env                envscan.Environment
+	Root               *termkit.SplitNode
+	Panes              map[string]*terminalPane
+	ActivePaneID       string
+	SearchOpen         bool
+	SearchQuery        string
+	SearchInput        *ui.TextInputElement
+	searchOpenSig      *ui.Signal[bool]
+	searchQuerySig     *ui.Signal[string]
+	searchStatusSig    *ui.Signal[terminal.SearchStatus]
+	searchTargetPaneID string
+	Pinned             bool
+	Activity           string // idle | working | attention | exited
+	NeedsAttention     bool
+	AttentionReason    string
+	AttentionKind      string // "" | bell | notify | ready | idle | exit_ok | exit_error
+	AttentionAt        time.Time
+	LastAlertSoundAt   time.Time
+	LastUserInputAt    time.Time
+	EverWorked         bool
+	WorkCyclePending   bool
+	LastOutputAt       time.Time
+	LastTextHash       uint64
+	LastTextLen        int
+	LastPreviewSeq     uint64
+	RadarHasPreviewSeq bool
+	RadarRevision      uint64
+	RadarPane          *terminalPane
+	Archived           bool
+	CreatedAt          time.Time
+	LastActiveAt       time.Time
+	TabColor           string
+	Broadcast          bool
+	ZoomedPaneID       string
+	PaneFocusMRU       []string
+	TornOut            bool
+}
+
+func (p *terminalPane) searchStatusSignal() *ui.Signal[terminal.SearchStatus] {
+	if p.searchStatusSig == nil {
+		p.searchStatusSig = ui.NewSignal(p.SearchStatus)
+	}
+	return p.searchStatusSig
+}
+
+func (p *terminalPane) setSearchStatus(st terminal.SearchStatus) {
+	if p == nil {
+		return
+	}
+	p.SearchStatus = st
+	p.searchStatusSignal().Set(st)
+}
+
+func (s *terminalSession) searchOpenSignal() *ui.Signal[bool] {
+	if s.searchOpenSig == nil {
+		s.searchOpenSig = ui.NewSignal(s.SearchOpen)
+	}
+	return s.searchOpenSig
+}
+
+func (s *terminalSession) searchQuerySignal() *ui.Signal[string] {
+	if s.searchQuerySig == nil {
+		s.searchQuerySig = ui.NewSignal(s.SearchQuery)
+	}
+	return s.searchQuerySig
+}
+
+func (s *terminalSession) searchStatusSignal() *ui.Signal[terminal.SearchStatus] {
+	if s.searchStatusSig == nil {
+		var init terminal.SearchStatus
+		if ap := s.activePane(); ap != nil {
+			init = ap.SearchStatus
+		}
+		s.searchStatusSig = ui.NewSignal(init)
+	}
+	return s.searchStatusSig
+}
+
+func (m *Module) focusAndSelectSessionSearch(sess *terminalSession) {
+	if sess == nil || sess.SearchInput == nil || !sess.SearchInput.Valid() {
+		return
+	}
+	sess.SearchInput.Focus()
+	q := sess.searchQuerySignal().Peek()
+	sess.SearchInput.SetTextSelection(0, utf8.RuneCountInString(q))
+}
+
+func (m *Module) syncSessionSearchToActivePane(sess *terminalSession) {
+	if sess == nil || !sess.SearchOpen {
+		return
+	}
+	ap := sess.activePane()
+	if sess.searchTargetPaneID != "" && (ap == nil || sess.searchTargetPaneID != ap.ID) {
+		if old := sess.Panes[sess.searchTargetPaneID]; old != nil {
+			if old.Term != nil {
+				old.Term.EndSearch()
+			}
+			old.setSearchStatus(terminal.SearchStatus{})
+		}
+	}
+	if ap == nil {
+		sess.searchTargetPaneID = ""
+		sess.searchStatusSignal().Set(terminal.SearchStatus{})
+		return
+	}
+	sess.searchTargetPaneID = ap.ID
+	q := sess.searchQuerySignal().Peek()
+	sess.SearchQuery = q
+	if ap.Term != nil {
+		if q != "" {
+			ap.Term.Search(q)
+			st := ap.Term.SearchStatus()
+			ap.setSearchStatus(st)
+			sess.searchStatusSignal().Set(st)
+		} else {
+			ap.Term.EndSearch()
+			ap.setSearchStatus(terminal.SearchStatus{})
+			sess.searchStatusSignal().Set(terminal.SearchStatus{})
+		}
+		return
+	}
+	sess.searchStatusSignal().Set(ap.SearchStatus)
+}
+
+func (m *Module) openSessionSearch(sess *terminalSession) {
+	if sess == nil {
+		return
+	}
+	sess.SearchOpen = true
+	qSig := sess.searchQuerySignal()
+	if qSig.Peek() != sess.SearchQuery {
+		qSig.Set(sess.SearchQuery)
+	}
+	sess.searchOpenSignal().Set(true)
+	m.syncSessionSearchToActivePane(sess)
+	m.focusAndSelectSessionSearch(sess)
+}
+
+func (m *Module) closeSessionSearch(sess *terminalSession) {
+	if sess == nil {
+		return
+	}
+	sess.SearchOpen = false
+	sess.searchOpenSignal().Set(false)
+	if sess.searchTargetPaneID != "" {
+		if old := sess.Panes[sess.searchTargetPaneID]; old != nil {
+			if old.Term != nil {
+				old.Term.EndSearch()
+			}
+			old.setSearchStatus(terminal.SearchStatus{})
+		}
+	}
+	sess.searchTargetPaneID = ""
+	if ap := sess.activePane(); ap != nil {
+		if ap.Term != nil {
+			ap.Term.EndSearch()
+		}
+		ap.setSearchStatus(terminal.SearchStatus{})
+		if ap.ViewHandle.Valid() {
+			ap.ViewHandle.Focus()
+		}
+	}
+	sess.searchStatusSignal().Set(terminal.SearchStatus{})
+}
+
+func (m *Module) isTerminalCtrlFUnbound() bool {
+	if ch, ok := termkit.ParseKeyChord("ctrl+f"); ok {
+		return termkit.IsKeyUnbound(m.cfg().Terminal.Keybindings, ch)
+	}
+	return false
+}
+
+func (p *terminalPane) requestFocus() {
+	if p == nil {
+		return
+	}
+	if p.ViewHandle.Valid() {
+		p.PendingFocus = false
+		p.ViewHandle.Focus()
+		return
+	}
+	p.PendingFocus = true
 }
 
 func (s *terminalSession) activePane() *terminalPane {
@@ -239,9 +430,11 @@ type terminalWorkspaceState struct {
 	Sessions             []*terminalSession
 	ActiveSessionID      string
 	SearchFilter         string
+	searchFilterSig      *ui.Signal[string]
 	RenamingSessionID    string
 	RenameDraft          string
-	RenameInput          ui.Handle
+	renameSelectedForID  string
+	RenameInput          *ui.TextInputElement
 	InFocusMode          bool
 	PrevSidebarCollapsed bool
 	NextSeq              int
@@ -249,26 +442,38 @@ type terminalWorkspaceState struct {
 	ExternalLauncher     func(opts registry.ExternalWTOptions) error
 
 	// 多 Agent 并发指挥塔：项目分组、常驻服务抽屉、2×2 监工网格与次抛归档
-	Workspaces          []termkit.ProjectWorkspace
-	WorkspacesPath      string
-	Archives            []termkit.ArchivedConversation
-	ArchivesPath        string
-	ArchivesExpanded    bool
-	GridMode            bool
-	GridMax             int
-	GridRatioH          float32
-	GridRatioV1         float32
-	GridRatioV2         float32
-	GridSessionIDs      []string
-	GridCustomized      bool
-	ServiceDrawerOpen   bool
-	ServiceSessions     []*terminalSession
-	ActiveServiceSessID string
-	TaskModal           terminalTaskModalState
-	ProjectModal        terminalProjectModalState
-	ServiceModal        terminalServiceModalState
-	ArchiveViewModal    terminalArchiveViewModalState
-	VSCodeLauncher      func(opts registry.VSCodeOpenOptions) error
+	Workspaces               []termkit.ProjectWorkspace
+	WorkspacesPath           string
+	Archives                 []termkit.ArchivedConversation
+	ArchivesPath             string
+	ArchivesExpanded         bool
+	archivesRev              uint64
+	archivesBlobCacheValid   bool
+	archivesBlobCacheRev     uint64
+	archivesBlobCacheLen     int
+	archivesBlobCacheHead    *termkit.ArchivedConversation
+	archivesSearchBlobs      []string
+	archivesFilterCacheValid bool
+	archivesFilterCacheRev   uint64
+	archivesFilterCacheLen   int
+	archivesFilterCacheHead  *termkit.ArchivedConversation
+	archivesFilterCacheQ     string
+	archivesFilterCacheOut   []termkit.ArchivedConversation
+	GridMode                 bool
+	GridMax                  int
+	GridRatioH               float32
+	GridRatioV1              float32
+	GridRatioV2              float32
+	GridSessionIDs           []string
+	GridCustomized           bool
+	ServiceDrawerOpen        bool
+	ServiceSessions          []*terminalSession
+	ActiveServiceSessID      string
+	TaskModal                terminalTaskModalState
+	ProjectModal             terminalProjectModalState
+	ServiceModal             terminalServiceModalState
+	ArchiveViewModal         terminalArchiveViewModalState
+	VSCodeLauncher           func(opts registry.VSCodeOpenOptions) error
 
 	// 常驻服务 AutoStart 幂等护栏（原 p0_view_state.go 收口至本域）
 	autoStartedProjects   map[string]bool
@@ -288,48 +493,26 @@ type terminalWorkspaceState struct {
 	PendingIO           map[string]*terminalIORequest
 	ValidateWorkDir     func(string, bool, string) error
 	StatPath            func(string) (os.FileInfo, error)
+
+	// 安全围栏、快捷键冲突、MRU 切换、项目片段保存、撤销关闭栈、Quake 下拉窗与撕离独立窗
+	PasteConfirm    pasteConfirmModalState
+	LinkConfirm     linkConfirmModalState
+	KeybindConflict keybindConflictModalState
+	MRUSwitcher     mruSwitcherModalState
+	SaveSnippet     saveSnippetModalState
+	ClosedHistory   *termkit.ClosedHistoryStack
+	Quake           quakeWindowState
+	TearOutWindows  map[string]*tearOutWindowEntry
 }
 
 // agentDeckLightTerminalTheme 生成与 AgentDeck 冷雾纸白日间色板无缝融合的护眼终端主题
 func agentDeckLightTerminalTheme() *terminal.Theme {
-	return &terminal.Theme{
-		Foreground:         ui.Hex("#1B2230"),
-		Background:         ui.Hex("#F5F7FA"),
-		Cursor:             ui.Hex("#2563EB"),
-		CursorText:         ui.Hex("#F8FAFC"),
-		Selection:          ui.RGBA(37, 99, 235, 0.20),
-		Search:             ui.Hex("#FDE68A"),
-		SearchText:         ui.Hex("#1B2230"),
-		SearchSelected:     ui.Hex("#F59E0B"),
-		SearchSelectedText: ui.Hex("#FFFFFF"),
-		Palette: [16]ui.Color{
-			ui.Hex("#1E293B"), ui.Hex("#C81E1E"), ui.Hex("#0E8A5D"), ui.Hex("#A16207"),
-			ui.Hex("#2563EB"), ui.Hex("#7C3AED"), ui.Hex("#0284C7"), ui.Hex("#475569"),
-			ui.Hex("#64748B"), ui.Hex("#DC2626"), ui.Hex("#059669"), ui.Hex("#B45309"),
-			ui.Hex("#1D4ED8"), ui.Hex("#6D28D9"), ui.Hex("#0369A1"), ui.Hex("#0F172A"),
-		},
-	}
+	return termtheme.EyeCareLight()
 }
 
 // agentDeckDarkTerminalTheme 生成与 AgentDeck 曜石蓝灰夜间色板无缝融合的护眼终端主题
 func agentDeckDarkTerminalTheme() *terminal.Theme {
-	return &terminal.Theme{
-		Foreground:         ui.Hex("#E6EDF7"),
-		Background:         ui.Hex("#0E121A"),
-		Cursor:             ui.Hex("#38BDF8"),
-		CursorText:         ui.Hex("#0E121A"),
-		Selection:          ui.RGBA(56, 189, 248, 0.26),
-		Search:             ui.Hex("#713F12"),
-		SearchText:         ui.Hex("#FEF3C7"),
-		SearchSelected:     ui.Hex("#F59E0B"),
-		SearchSelectedText: ui.Hex("#0E121A"),
-		Palette: [16]ui.Color{
-			ui.Hex("#1E293B"), ui.Hex("#F87171"), ui.Hex("#34D399"), ui.Hex("#FBBF24"),
-			ui.Hex("#60A5FA"), ui.Hex("#C084FC"), ui.Hex("#38BDF8"), ui.Hex("#CBD5E1"),
-			ui.Hex("#64748B"), ui.Hex("#FCA5A5"), ui.Hex("#6EE7B7"), ui.Hex("#FDE68A"),
-			ui.Hex("#93C5FD"), ui.Hex("#D8B4FE"), ui.Hex("#7DD3FC"), ui.Hex("#F8FAFC"),
-		},
-	}
+	return termtheme.EyeCareDark()
 }
 
 // initTerminalWorkspace 初始化本机 Windows Terminal / WSL Profiles 与默认终端/VS Code 打开器
@@ -360,11 +543,17 @@ func (m *Module) initTerminalWorkspace() {
 	if m.ws.SessionWorktrees == nil {
 		m.ws.SessionWorktrees = map[string]sessionWorktreeBinding{}
 	}
+	if m.ws.ClosedHistory == nil {
+		m.ws.ClosedHistory = termkit.NewClosedHistoryStack()
+	}
+	if m.ws.TearOutWindows == nil {
+		m.ws.TearOutWindows = map[string]*tearOutWindowEntry{}
+	}
 	m.ensureLocalParity()
 	m.refreshTerminalProfiles()
 }
 
-// refreshTerminalProfiles 重新发现本机 Windows Terminal settings.json Profiles 与 WSL 发行版
+// refreshTerminalProfiles 重新发现本机 Windows Terminal settings.json / Fragments / VS / OpenSSH Profiles 与 WSL 发行版
 func (m *Module) refreshTerminalProfiles() {
 	envs := m.envs()
 	if m.isDemo() {
@@ -372,13 +561,19 @@ func (m *Module) refreshTerminalProfiles() {
 		m.ws.WTMeta = termkit.WTSettingsMeta{
 			SettingsPath: `C:\Users\demo\AppData\Local\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json`,
 			DefaultFont:  "Maple Mono NF CN",
-			FontSize:     13.5,
+			FontSize:     appcfg.DefaultTerminalFontSize,
 		}
 		return
 	}
-	profiles, meta := termkit.DiscoverProfiles(envs)
+	tc := m.cfg().Terminal
+	profiles, meta := termkit.DiscoverProfilesWithOptions(envs, termkit.ProfileDiscoveryOptions{
+		IncludeWTFragments: tc.WTFragmentsEnabled(),
+		IncludeVS:          true,
+		IncludeOpenSSH:     tc.OpenSSHProfilesEnabled(),
+	})
 	m.ws.Profiles = profiles
 	m.ws.WTMeta = meta
+	m.syncTerminalJumpList()
 }
 
 func buildDemoTerminalProfiles(envs []envscan.Environment) []termkit.Profile {
@@ -606,27 +801,62 @@ func (m *Module) launchExternalTerminal(req host.TerminalLaunchRequest) error {
 		return nil
 	}
 	cfg := m.cfg()
+	sanitizeEnv := req.SanitizeEnv || cfg.Terminal.DefaultSanitizedEnv
 	if req.ExactProfile {
 		p, err := termkit.SelectCommandProfile(m.ws.Profiles, req.ProfileID, "", req.Env)
 		if err != nil {
 			return err
 		}
-		spec := termkit.BuildLaunchSpecWithOptions(p, req.WorkDir, req.Command, req.Env, termkit.LaunchOptions{StrictWorkDir: req.StrictWorkDir})
+		spec := termkit.BuildLaunchSpecWithOptions(p, req.WorkDir, req.Command, req.Env, termkit.LaunchOptions{
+			StrictWorkDir:   req.StrictWorkDir,
+			SanitizeEnv:     sanitizeEnv,
+			SanitizeAgentID: req.AgentID,
+			ShellScrub:      sanitizeEnv,
+		})
 		launcher := m.ws.ExternalLauncher
 		if launcher == nil {
 			launcher = registry.OpenInExternalWT
 		}
-		return launcher(registry.ExternalWTOptions{Title: req.Title, WorkDir: req.WorkDir, Env: req.Env, WTProfile: spec.WTProfile, ReuseWindow: cfg.Terminal.ReuseWTWindow, LaunchArgs: spec.Command, LaunchDir: spec.Dir})
+		return launcher(registry.ExternalWTOptions{
+			Title:       req.Title,
+			WorkDir:     req.WorkDir,
+			Env:         req.Env,
+			WTProfile:   spec.WTProfile,
+			ReuseWindow: cfg.Terminal.ReuseWTWindow,
+			LaunchArgs:  spec.Command,
+			LaunchDir:   spec.Dir,
+			ProcessEnv:  spec.Env,
+		})
 	}
 	isWSL := req.Env.Kind == envscan.KindWSL || envscan.IsWSLPath(req.WorkDir)
 	if len(req.ExtraEnv) > 0 {
 		req.Command = prependSafeEnvToCommand(req.Command, req.ExtraEnv, !isWSL)
 	}
 	pref := strings.ToLower(strings.TrimSpace(cfg.TerminalProfile))
-	if req.Env.Kind == envscan.KindWindows && (needsPowerShellForCommand(req.Command) || len(req.ExtraEnv) > 0) && (pref == "cmd" || pref == "gitbash" || pref == "bash") {
+	if req.Env.Kind == envscan.KindWindows && (needsPowerShellForCommand(req.Command) || len(req.ExtraEnv) > 0 || sanitizeEnv) && (pref == "cmd" || pref == "gitbash" || pref == "bash") {
 		pref = "pwsh"
 	}
-	if req.ForceExternal || pref == "" || pref == "auto" || pref == "embedded" || pref == "wt" {
+	willUseWT := req.ForceExternal || pref == "" || pref == "auto" || pref == "embedded" || pref == "wt"
+	var processEnv []string
+	if sanitizeEnv {
+		processEnv, _ = termkit.SanitizeLaunchEnv(os.Environ(), req.AgentID)
+		shellFam := "pwsh"
+		switch {
+		case isWSL:
+			shellFam = "bash"
+		case !willUseWT && (pref == "gitbash" || pref == "bash"):
+			shellFam = "bash"
+		case !willUseWT && pref == "cmd":
+			shellFam = "cmd"
+		}
+		scrubPrefix := termkit.ShellSanitizeEnvPrefix(shellFam, req.AgentID)
+		if strings.TrimSpace(req.Command) != "" {
+			req.Command = scrubPrefix + req.Command
+		} else {
+			req.Command = strings.TrimRight(strings.TrimSpace(scrubPrefix), "&; \n")
+		}
+	}
+	if willUseWT {
 		launcher := m.ws.ExternalLauncher
 		if launcher == nil {
 			launcher = registry.OpenInExternalWT
@@ -647,12 +877,13 @@ func (m *Module) launchExternalTerminal(req host.TerminalLaunchRequest) error {
 			Command:     req.Command,
 			WTProfile:   wtProfile,
 			ReuseWindow: cfg.Terminal.ReuseWTWindow,
-			IsWSL:       req.Env.Kind == envscan.KindWSL || envscan.IsWSLPath(req.WorkDir),
+			IsWSL:       isWSL,
 			Distro:      req.Env.Distro,
 			Env:         req.Env,
+			ProcessEnv:  processEnv,
 		})
 	}
-	return registry.OpenTerminal(req.WorkDir, req.Command, pref, req.Env)
+	return registry.OpenTerminalWithEnv(req.WorkDir, req.Command, pref, req.Env, processEnv)
 }
 
 // OpenEmbeddedTerminal 在 AgentDeck 垂直侧边栏中新建一条内嵌原生终端会话并切换聚焦
@@ -688,7 +919,12 @@ func (m *Module) OpenEmbeddedTerminal(req host.TerminalLaunchRequest) (*terminal
 	}
 
 	sessID := m.nextTerminalID("ts")
-	pane, err := m.createTerminalPaneWithOptsAndEnv(sessID, prof, req.WorkDir, req.Command, req.Env, req.Title, termkit.LaunchOptions{StrictWorkDir: req.StrictWorkDir}, req.ExtraEnv, "")
+	sanitizeEnv := req.SanitizeEnv || m.cfg().Terminal.DefaultSanitizedEnv
+	pane, err := m.createTerminalPaneWithOptsAndEnv(sessID, prof, req.WorkDir, req.Command, req.Env, req.Title, termkit.LaunchOptions{
+		StrictWorkDir:   req.StrictWorkDir,
+		SanitizeEnv:     sanitizeEnv,
+		SanitizeAgentID: req.AgentID,
+	}, req.ExtraEnv, "")
 	if err != nil {
 		return nil, err
 	}
@@ -737,7 +973,8 @@ func (m *Module) OpenEmbeddedTerminal(req host.TerminalLaunchRequest) (*terminal
 	if !req.StayInCurrentView && m.host != nil && m.host.ActiveModule() != host.ModuleTerminal {
 		m.host.Navigate(host.ModuleTerminal, nil)
 	}
-	pane.ViewHandle.Focus()
+	pane.requestFocus()
+	m.syncTickHints()
 	return sess, nil
 }
 
@@ -847,11 +1084,32 @@ func (m *Module) createTerminalPaneWithOpts(sessID string, prof termkit.Profile,
 	return m.createTerminalPaneWithOptsAndEnv(sessID, prof, workDir, command, env, initialTitle, launchOpts, nil, reusePaneID)
 }
 
-func (m *Module) createTerminalPaneWithOptsAndEnv(sessID string, prof termkit.Profile, workDir, command string, env envscan.Environment, initialTitle string, launchOpts termkit.LaunchOptions, extraEnv map[string]string, reusePaneID string) (*terminalPane, error) {
-	spec := termkit.BuildLaunchSpecWithOptions(prof, workDir, command, env, launchOpts)
-	if len(extraEnv) > 0 {
-		spec.Env = mergeTerminalExtraEnv(spec.Env, extraEnv, spec.IsWSL)
+func (m *Module) resolveTerminalClipboardRead() terminal.ClipboardAccess {
+	switch m.cfg().Terminal.NormalizedClipboardReadMode() {
+	case "allow":
+		return terminal.ClipboardAllow
+	case "deny":
+		return terminal.ClipboardDeny
+	default:
+		return terminal.ClipboardAsk
 	}
+}
+
+func (m *Module) terminalShellTempDir() string {
+	if m.host != nil {
+		if td := strings.TrimSpace(m.host.Layout().TempDir); td != "" {
+			return td
+		}
+	}
+	return appcfg.TempDir()
+}
+
+func (m *Module) createTerminalPaneWithOptsAndEnv(sessID string, prof termkit.Profile, workDir, command string, env envscan.Environment, initialTitle string, launchOpts termkit.LaunchOptions, extraEnv map[string]string, reusePaneID string) (*terminalPane, error) {
+	return m.createTerminalPaneInternal(sessID, prof, workDir, command, env, initialTitle, launchOpts, extraEnv, reusePaneID, nil)
+}
+
+func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile, workDir, command string, env envscan.Environment, initialTitle string, launchOpts termkit.LaunchOptions, extraEnv map[string]string, reusePaneID string, initialFeed []byte) (*terminalPane, error) {
+	spec := termkit.BuildLaunchSpecWithOptions(prof, workDir, command, env, launchOpts)
 	paneID := strings.TrimSpace(reusePaneID)
 	if paneID == "" {
 		paneID = m.nextTerminalID("tp")
@@ -863,18 +1121,64 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(sessID string, prof termkit.Pr
 			envCopy[k] = v
 		}
 	}
+	cfg := m.cfg()
+	tc := cfg.Terminal
+
+	// 零污染会话级 OSC 133 Shell Integration 自动注入（仅交互式 Shell 生效）
+	launchCmd := append([]string(nil), spec.Command...)
+	mergedExtra := make(map[string]string, len(extraEnv)+2)
+	for k, v := range extraEnv {
+		mergedExtra[k] = v
+	}
+	shellIntegrationPS := false
+	if len(launchCmd) > 0 {
+		shellFamily := termkit.ShellFamily(launchCmd[0], spec.IsWSL)
+		siPlan := termkit.PrepareShellIntegration(shellFamily, spec.IsWSL, launchCmd[0], launchCmd[1:], m.terminalShellTempDir(), tc.ShellIntegrationEnabled())
+		if strings.TrimSpace(siPlan.Program) != "" {
+			launchCmd = append([]string{siPlan.Program}, siPlan.Args...)
+		}
+		for k, v := range siPlan.ExtraEnv {
+			mergedExtra[k] = v
+		}
+		if !spec.IsWSL && (shellFamily == "pwsh" || shellFamily == "powershell") && len(siPlan.TempFiles) > 0 {
+			shellIntegrationPS = true
+		}
+	}
+
+	envBuilder := func() []string {
+		var base []string
+		if m.cfg().Terminal.ReloadEnvEnabled() {
+			base = termkit.RegenerateWindowsEnvironment()
+		}
+		if len(base) == 0 {
+			base = os.Environ()
+		}
+		merged := termkit.InjectTerminalSessionEnv(base, paneID, prof.ID, mergedExtra)
+		if launchOpts.SanitizeEnv {
+			merged, _ = termkit.SanitizeLaunchEnv(merged, launchOpts.SanitizeAgentID)
+		}
+		return merged
+	}
+	if len(extraEnv) > 0 {
+		spec.Env = mergeTerminalExtraEnv(spec.Env, extraEnv, spec.IsWSL)
+	}
+
+	histRing := termkit.NewCommandHistoryRing(termkit.DefaultCommandHistoryLimit)
 	pane := &terminalPane{
-		ID:         paneID,
-		Title:      strings.TrimSpace(initialTitle),
-		Profile:    prof,
-		Spec:       spec,
-		Env:        env,
-		WorkDir:    workDir,
-		Command:    command,
-		Running:    true,
-		LaunchOpts: launchOpts,
-		ExtraEnv:   envCopy,
-		CreatedAt:  time.Now(),
+		ID:                 paneID,
+		Title:              strings.TrimSpace(initialTitle),
+		Profile:            prof,
+		Spec:               spec,
+		Env:                env,
+		WorkDir:            workDir,
+		Command:            command,
+		Running:            true,
+		LaunchOpts:         launchOpts,
+		ExtraEnv:           envCopy,
+		CreatedAt:          time.Now(),
+		HistoryRing:        histRing,
+		Elevated:           termkit.IsCurrentProcessElevated() || prof.Elevate,
+		shellIntegrationPS: shellIntegrationPS,
 	}
 
 	if m.isDemo() || m.disableDesktop() {
@@ -882,23 +1186,155 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(sessID string, prof termkit.Pr
 		return pane, nil
 	}
 
-	cfg := m.cfg()
+	sniffer := termkit.NewTerminalStreamSniffer(termkit.StreamCallbacks{
+		OnNotify: func(title, body string) {
+			m.updateUI(func() {
+				if !m.isCurrentTerminalPane(sessID, pane) {
+					return
+				}
+				m.onTerminalPaneNotify(sessID, title, body)
+				m.bumpSessionsAndChrome()
+			})
+		},
+		OnProgress: func(rep termkit.ProgressReport) {
+			m.updateUI(func() {
+				if !m.isCurrentTerminalPaneAllowExited(sessID, pane) {
+					return
+				}
+				pane.Progress = rep
+				m.syncTaskbarProgress()
+				m.bumpSidebar()
+				m.bumpMain()
+			})
+		},
+		OnProgramStatus: func(rep termkit.ProgramStatusReport) {
+			m.updateUI(func() {
+				if !m.isCurrentTerminalPane(sessID, pane) {
+					return
+				}
+				m.onTerminalPaneProgramStatus(sessID, pane, rep)
+				m.bumpSidebar()
+				m.bumpMain()
+			})
+		},
+		OnPromptStart: func() {
+			pane.psPromptReady.Store(false)
+		},
+		OnCommandStart: func() {
+			if pane.shellIntegrationPS {
+				pane.psPromptReady.Store(true)
+			}
+		},
+		OnCommandExec: func() {
+			pane.psPromptReady.Store(false)
+		},
+		OnCommandEnd: func(exitCode int, hasCode bool) {
+			pane.psPromptReady.Store(false)
+			if !hasCode {
+				return
+			}
+			m.updateUI(func() {
+				if !m.isCurrentTerminalPaneAllowExited(sessID, pane) {
+					return
+				}
+				pane.LastCmdExit = exitCode
+				pane.HasLastCmdExit = true
+				m.bumpSidebar()
+				m.bumpMain()
+			})
+		},
+		OnCWD: func(path string) {
+			clean := strings.TrimSpace(path)
+			if clean == "" {
+				return
+			}
+			m.updateUI(func() {
+				if !m.isCurrentTerminalPaneAllowExited(sessID, pane) {
+					return
+				}
+				pane.WorkDir = clean
+				m.bumpSidebar()
+				m.bumpMain()
+				m.bumpQuake()
+				m.bumpTearout()
+			})
+		},
+		OnMissingCommand: func(cmd string) {
+			missing := strings.TrimSpace(cmd)
+			if missing == "" {
+				return
+			}
+			m.updateUI(func() {
+				if !m.isCurrentTerminalPaneAllowExited(sessID, pane) {
+					return
+				}
+				m.toastSpec(host.ToastSpec{
+					ID:          "term-missing-cmd-" + strings.ToLower(missing),
+					Title:       i18n.Tf("t_term_act_quickfix_hint", i18n.Args{"cmd": missing}),
+					Description: missing,
+					Kind:        "warning",
+					Timeout:     6000 * time.Millisecond,
+					Action:      i18n.T("t_nav_module_env"),
+					OnAction: func() {
+						if envPort, ok := host.UseService[host.EnvDoctorPort](m.host); ok && envPort != nil {
+							envPort.OpenVersionsForRuntime(missing)
+							return
+						}
+						if m.host != nil {
+							m.host.Navigate(host.ModuleEnv, nil)
+						}
+					},
+				})
+			})
+		},
+	})
+	sniffer.SetCommandHistory(histRing)
+	pane.ScrollbarTracker = termkit.NewScrollbarTracker()
+	sniffer.SetScrollbarTracker(pane.ScrollbarTracker)
+	pane.Sniffer = sniffer
+
 	lightTh, darkTh := m.resolveTerminalThemes()
+	sm := tc.EffectiveScrollMultiplier()
 	opts := terminal.Options{
-		Command:         spec.Command,
-		Dir:             spec.Dir,
-		Env:             spec.Env,
-		Font:            m.resolveTerminalFont(),
-		Theme:           lightTh,
-		DarkTheme:       darkTh,
-		Cursor:          m.resolveTerminalCursorStyle(),
-		NoBlink:         cfg.Terminal.CursorNoBlink,
-		Padding:         m.resolveTerminalPadding(),
-		PaddingColor:    terminal.PaddingExtend,
-		MinimumContrast: m.resolveTerminalContrast(),
-		CopyOnSelect:    m.resolveTerminalCopyOnSelect(),
-		RightClick:      m.resolveTerminalRightClick(),
-		ClipboardRead:   terminal.ClipboardAsk,
+		Command:          launchCmd,
+		Dir:              spec.Dir,
+		Env:              envBuilder(),
+		Font:             m.resolveTerminalFont(),
+		Theme:            lightTh,
+		DarkTheme:        darkTh,
+		Cursor:           m.resolveTerminalCursorStyle(),
+		NoBlink:          tc.CursorNoBlink,
+		Scrollback:       termkit.ResolveScrollbackBytes(tc.ScrollbackMB, m.totalTerminalPaneCount()+1),
+		Padding:          m.resolveTerminalPadding(),
+		PaddingColor:     terminal.PaddingExtend,
+		MinimumContrast:  m.resolveTerminalContrast(),
+		CopyOnSelect:     m.resolveTerminalCopyOnSelect(),
+		RightClick:       m.resolveTerminalRightClick(),
+		ClipboardRead:    m.resolveTerminalClipboardRead(),
+		NoClipboardWrite: tc.DisableClipboardWrite,
+		ShellIntegration: tc.ShellIntegrationEnabled(),
+		ScrollMultiplier: terminal.ScrollMultiplier{Precision: sm, Discrete: sm},
+		Transparent:      m.shouldUseTransparentTerminal(),
+		OnZoom: func(z terminal.Zoom) bool {
+			m.updateUI(func() {
+				m.updateCfg(func(ac *appcfg.Config) {
+					if z.Reset {
+						ac.Terminal.FontSize = appcfg.DefaultTerminalFontSize
+						return
+					}
+					next := ac.Terminal.FontSize + float32(z.Steps)*0.5
+					if next < 10 {
+						next = 10
+					} else if next > 24 {
+						next = 24
+					}
+					ac.Terminal.FontSize = next
+				})
+				m.ApplyTerminalFontToAll()
+				m.saveTerminalConfigAndNotify("terminal_appearance")
+			})
+			return true
+		},
 		OnTitle: func(title string) {
 			t := strings.TrimSpace(title)
 			if t == "" {
@@ -910,6 +1346,10 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(sessID string, prof termkit.Pr
 				}
 				pane.Title = t
 				m.onTerminalPaneTitle(sessID, t)
+				m.bumpSidebar()
+				m.bumpMain()
+				m.bumpQuake()
+				m.bumpTearout()
 			})
 		},
 		OnBell: func() {
@@ -917,7 +1357,13 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(sessID string, prof termkit.Pr
 				if !m.isCurrentTerminalPane(sessID, pane) {
 					return
 				}
+				if m.cfg().Terminal.BellVisualFlash {
+					until := time.Now().Add(220 * time.Millisecond)
+					pane.BellFlashUntil = until
+					m.recordVisualBellFlash(until)
+				}
 				m.onTerminalPaneBell(sessID, i18n.T("t_termcmd_radar_bell_reason"))
+				m.bumpSessionsAndChrome()
 			})
 		},
 		OnNotify: func(title, body string) {
@@ -926,17 +1372,17 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(sessID string, prof termkit.Pr
 					return
 				}
 				m.onTerminalPaneNotify(sessID, title, body)
+				m.bumpSessionsAndChrome()
 			})
 		},
 		OnExit: func(code int) {
 			m.updateUI(func() {
-				if !m.isCurrentTerminalPane(sessID, pane) {
+				if !m.isCurrentTerminalPaneAllowExited(sessID, pane) {
 					return
 				}
-				pane.Running = false
-				pane.Exited = true
-				pane.ExitCode = code
-				m.onTerminalPaneExit(sessID, code)
+				m.handlePaneProcessExit(sessID, pane, code)
+				m.bumpSessionsAndChrome()
+				m.bumpCmd()
 			})
 		},
 		OnCopy: func(_ string, by terminal.CopySource) {
@@ -944,26 +1390,92 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(sessID string, prof termkit.Pr
 				m.toast(i18n.T("t_terminal_toast_copied_selection"), "", "info")
 			}
 		},
-		OnSearch: func(s terminal.SearchStatus) {
-			pane.SearchStatus = s
+		OnPaste: func(d transfer.Data) bool {
+			if txt, err := d.Read(transfer.Text); err == nil && len(txt) > 0 {
+				return m.handleTerminalPanePaste(sessID, pane, txt)
+			}
+			if files, err := d.Files(); err == nil && len(files) > 0 && pane.Term != nil {
+				if m.warnCMDPathPaste(files, pane.Spec) {
+					return true
+				}
+				if formatted := termkit.FormatPathsForLaunchSpec(files, pane.Spec); formatted != "" {
+					pane.Term.Paste(formatted)
+					return true
+				}
+			}
+			return false
+		},
+		OnDrop: func(files []string) bool {
+			if len(files) == 0 || pane.Term == nil {
+				return false
+			}
+			if m.warnCMDPathPaste(files, pane.Spec) {
+				return true
+			}
+			if formatted := termkit.FormatPathsForLaunchSpec(files, pane.Spec); formatted != "" {
+				pane.Term.Paste(formatted)
+				return true
+			}
+			return false
+		},
+		OnSearch: func(st terminal.SearchStatus) {
+			pane.setSearchStatus(st)
+			if s, _ := m.findSessionByIDAny(sessID); s != nil && s.ActivePaneID == pane.ID {
+				s.searchStatusSignal().Set(st)
+			}
 		},
 		OpenLink: func(link string) bool {
 			return m.handleTerminalLinkOpen(pane, link)
 		},
+		OnScroll: func(rows int) bool {
+			pane.ScrollbarTracker.ObserveWheelScroll(rows)
+			return false
+		},
 		OnKey: func(mods ui.Modifiers, key ui.Key) bool {
+			termtheme.ObserveTerminalKeyForScrollbar(pane.ScrollbarTracker, pane.Term, mods, key)
 			return m.handleTerminalPaneKey(sessID, pane.ID, mods, key)
 		},
 	}
 
-	attachTerminalOutputPreview(&opts, pane)
-	attachTerminalNotifySniffer(&opts, func(title, body string) {
-		m.updateUI(func() {
-			if !m.isCurrentTerminalPane(sessID, pane) {
-				return
+	closeMode := tc.NormalizedCloseOnExit()
+	attachTerminalManagedConn(&opts, pane, managedConnConfig{
+		Command:          launchCmd,
+		Dir:              spec.Dir,
+		EnvBuilder:       envBuilder,
+		DisableKeepAlive: closeMode == "always",
+		Sniffer:          sniffer,
+		OnProcessExit: func(code int) {
+			m.updateUI(func() {
+				if !m.isCurrentTerminalPaneAllowExited(sessID, pane) {
+					return
+				}
+				m.handlePaneProcessExit(sessID, pane, code)
+				m.bumpSessionsAndChrome()
+				m.bumpCmd()
+			})
+		},
+		FormatExitBanner: func(code int) string {
+			if code == 0 {
+				return "\r\n\x1b[32m" + i18n.Tf("t_term_exit_banner_ok", i18n.Args{"code": code}) + "\x1b[m\r\n"
 			}
-			m.onTerminalPaneNotify(sessID, title, body)
-		})
+			return "\r\n\x1b[31m" + i18n.Tf("t_term_exit_banner_err", i18n.Args{"code": code}) + "\x1b[m\r\n"
+		},
+		OnReadOnlyBlocked: func() {
+			m.updateUI(func() {
+				now := time.Now()
+				if now.Sub(m.readOnlyToastAt) < 1500*time.Millisecond {
+					return
+				}
+				m.readOnlyToastAt = now
+				m.toast(i18n.T("t_term_badge_readonly"), i18n.T("t_term_act_readonly_blocked"), "warning")
+			})
+		},
+		BroadcastTargets: func() []*termkit.ReconnectableConn {
+			return m.broadcastConnsForSession(sessID, pane.ID)
+		},
+		PreviewWriteCounter: &m.previewWriteSeq,
 	})
+
 	term, err := terminal.New(opts)
 	if err != nil {
 		if opts.Conn != nil {
@@ -978,16 +1490,147 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(sessID string, prof termkit.Pr
 	}
 	m.ws.LibErr = ""
 	pane.Term = term
+	if len(initialFeed) > 0 {
+		pane.ScrollbarTracker.FeedBytes(initialFeed)
+		term.Feed(initialFeed)
+	}
 	return pane, nil
+}
+
+func (m *Module) warnCMDPathPaste(files []string, spec termkit.LaunchSpec) bool {
+	if !termkit.NeedsCMDPathPasteWarning(files, spec) {
+		return false
+	}
+	if m.host != nil {
+		raw := strings.Join(files, "\r\n")
+		m.host.Toast(host.ToastSpec{
+			Title: i18n.T("t_terminal_cmd_path_title"), Description: i18n.T("t_terminal_cmd_path_desc"),
+			Kind: "warning", Action: i18n.T("t_terminal_copy_original_paths"),
+			OnAction: func() { m.host.CopyToClipboard(raw) },
+		})
+	}
+	return true
+}
+
+func (m *Module) handleTerminalPanePaste(sessID string, pane *terminalPane, rawBytes []byte) bool {
+	if pane == nil || len(rawBytes) == 0 {
+		return false
+	}
+	tc := m.cfg().Terminal
+	policy := termkit.PastePolicy{
+		TrimPaste:      tc.TrimPasteEnabled(),
+		MultiLineWarn:  tc.NormalizedMultiLinePasteWarn(),
+		LargePasteWarn: tc.LargePasteWarnEnabled(),
+	}
+	raw := string(rawBytes)
+	dec := termkit.EvaluatePasteSafety(raw, pane.bracketedMode.Load(), policy)
+	if dec.HasUnsafeControl {
+		m.toast(i18n.T("t_term_paste_confirm_title"), i18n.T("t_term_paste_stripped_notice"), "info")
+	}
+	if dec.NeedsConfirm {
+		m.openPasteConfirmModal(sessID, pane.ID, dec)
+		return true
+	}
+	if dec.Text == "" {
+		return true
+	}
+	if dec.Text != raw && pane.Term != nil {
+		pane.Term.Paste(dec.Text)
+		return true
+	}
+	return false
+}
+
+func (m *Module) handlePaneProcessExit(sessID string, pane *terminalPane, code int) {
+	if pane == nil || pane.Exited {
+		return
+	}
+	pane.Running = false
+	pane.Exited = true
+	pane.ExitCode = code
+	pane.Progress = termkit.ProgressReport{}
+	m.syncTaskbarProgress()
+
+	sess, isService := m.findSessionByIDAny(sessID)
+	closeMode := m.cfg().Terminal.NormalizedCloseOnExit()
+	if !isService && sess != nil && !pane.IsDebugTap {
+		switch closeMode {
+		case "always":
+			m.CloseNativeTerminalPane(sessID, pane.ID)
+			return
+		case "graceful", "automatic":
+			if code == 0 {
+				m.CloseNativeTerminalPane(sessID, pane.ID)
+				return
+			}
+		}
+	}
+	m.onTerminalPaneExit(sessID, code)
+	m.syncTickHints()
+}
+
+func (m *Module) broadcastConnsForSession(sessID, excludePaneID string) []*termkit.ReconnectableConn {
+	m.broadcastMu.RLock()
+	defer m.broadcastMu.RUnlock()
+	sess, _ := m.findSessionByIDAny(sessID)
+	if sess == nil || !sess.Broadcast {
+		return nil
+	}
+	out := make([]*termkit.ReconnectableConn, 0, len(sess.Panes))
+	for id, p := range sess.Panes {
+		if id == excludePaneID || p == nil || p.IsDebugTap || p.Conn == nil || p.ReadOnly || p.Exited {
+			continue
+		}
+		out = append(out, p.Conn)
+	}
+	return out
+}
+
+func (m *Module) findSessionByIDAny(sessID string) (*terminalSession, bool) {
+	if sessID == "" {
+		return nil, false
+	}
+	if s := m.findTerminalSession(sessID); s != nil {
+		return s, false
+	}
+	if s := m.findServiceSessionByID(sessID); s != nil {
+		return s, true
+	}
+	if m.ws.Quake.Session != nil && m.ws.Quake.Session.ID == sessID {
+		return m.ws.Quake.Session, false
+	}
+	if entry := m.ws.TearOutWindows[sessID]; entry != nil && entry.Session != nil {
+		return entry.Session, false
+	}
+	return nil, false
+}
+
+func (m *Module) findPaneAcrossAllSessions(sessID, paneID string) *terminalPane {
+	if sess, _ := m.findSessionByIDAny(sessID); sess != nil {
+		if p := sess.Panes[paneID]; p != nil {
+			return p
+		}
+	}
+	for _, s := range m.allManagedTerminalSessions() {
+		if s == nil {
+			continue
+		}
+		if p := s.Panes[paneID]; p != nil {
+			return p
+		}
+	}
+	return nil
 }
 
 // isCurrentTerminalPane 仅在 UI 线程检查，拒绝已移除、重启或退出实例的迟到回调。
 func (m *Module) isCurrentTerminalPane(sessID string, pane *terminalPane) bool {
-	sess := m.findTerminalSession(sessID)
-	if sess == nil {
-		sess = m.findServiceSessionByID(sessID)
-	}
+	sess, _ := m.findSessionByIDAny(sessID)
 	return sess != nil && pane != nil && sess.Panes[pane.ID] == pane && pane.Running && !pane.Exited
+}
+
+func (m *Module) isCurrentTerminalPaneAllowExited(sessID string, pane *terminalPane) bool {
+	sess, _ := m.findSessionByIDAny(sessID)
+	return sess != nil && pane != nil && sess.Panes[pane.ID] == pane
 }
 
 func buildDemoTerminalLines(prof termkit.Profile, spec termkit.LaunchSpec, command string) []string {
@@ -1038,26 +1681,48 @@ func (m *Module) SplitActiveTerminalPane(axis termkit.SplitAxis, profileID strin
 	sess.Panes[newPane.ID] = newPane
 	sess.ActivePaneID = newPane.ID
 	sess.LastActiveAt = time.Now()
-	newPane.ViewHandle.Focus()
+	m.syncSessionSearchToActivePane(sess)
+	newPane.requestFocus()
+	m.syncTickHints()
 	return nil
 }
 
 // CloseNativeTerminalPane 关闭指定原生终端窗格；若为会话最后一个窗格则先完整归档再关闭会话
 func (m *Module) CloseNativeTerminalPane(sessID, paneID string) {
-	sess := m.findTerminalSession(sessID)
+	sess, isService := m.findSessionByIDAny(sessID)
 	if sess == nil {
+		return
+	}
+	if isService {
+		m.CloseServiceSession(sessID)
+		return
+	}
+	if m.ws.Quake.Session == sess && (sess.paneCount() <= 1 || len(sess.Panes) <= 1) {
+		m.closeQuakeWindow()
 		return
 	}
 	if _, exists := sess.Panes[paneID]; exists && (sess.paneCount() <= 1 || len(sess.Panes) <= 1) {
 		m.CloseTerminalSession(sessID)
 		return
 	}
+	parentAxis := findParentSplitAxis(sess.Root, paneID)
 	if pane := sess.Panes[paneID]; pane != nil {
+		if !pane.IsDebugTap {
+			m.pushClosedPane(sess, pane, parentAxis)
+		}
+		m.detachDebugTapForPane(sess, pane)
 		if pane.Term != nil {
 			_ = pane.Term.Close()
 			pane.Term = nil
 		}
+		if pane.DebugTapPipe != nil {
+			_ = pane.DebugTapPipe.Close()
+			pane.DebugTapPipe = nil
+		}
 		delete(sess.Panes, paneID)
+	}
+	if sess.ZoomedPaneID == paneID {
+		sess.ZoomedPaneID = ""
 	}
 	nextRoot, _ := termkit.RemovePane(sess.Root, paneID)
 	sess.Root = nextRoot
@@ -1069,15 +1734,46 @@ func (m *Module) CloseNativeTerminalPane(sessID, paneID string) {
 		ids := sess.Root.PaneIDs()
 		if len(ids) > 0 {
 			sess.ActivePaneID = ids[0]
+			m.syncSessionSearchToActivePane(sess)
 			if p := sess.Panes[sess.ActivePaneID]; p != nil {
 				p.ViewHandle.Focus()
 			}
 		}
 	}
+	m.syncTaskbarProgress()
+	m.syncTickHints()
 }
 
 // CloseTerminalSession 关闭整条垂直终端会话并回收所有子窗格 ConPTY 进程
 func (m *Module) CloseTerminalSession(sessID string) {
+	if entry := m.ws.TearOutWindows[sessID]; entry != nil {
+		delete(m.ws.TearOutWindows, sessID)
+		if entry.Window != nil && !entry.Window.IsDestroyed() {
+			entry.Closing = true
+			entry.Window.Destroy()
+		}
+		if entry.Session != nil {
+			m.pushClosedSession(entry.Session)
+			m.stopLocalTermRecording(entry.Session)
+			m.autoArchiveBeforeClose(entry.Session)
+			for _, p := range entry.Session.Panes {
+				if p != nil {
+					if p.Term != nil {
+						_ = p.Term.Close()
+						p.Term = nil
+					}
+					if p.DebugTapPipe != nil {
+						_ = p.DebugTapPipe.Close()
+						p.DebugTapPipe = nil
+					}
+				}
+			}
+		}
+		m.syncTaskbarProgress()
+		m.syncTickHints()
+		return
+	}
+
 	idx := -1
 	for i, s := range m.ws.Sessions {
 		if s.ID == sessID {
@@ -1089,12 +1785,20 @@ func (m *Module) CloseTerminalSession(sessID string) {
 		return
 	}
 	sess := m.ws.Sessions[idx]
+	m.pushClosedSession(sess)
 	m.stopLocalTermRecording(sess)
+	m.stopLocalOutputWatch(sess.ID)
 	m.autoArchiveBeforeClose(sess)
 	for _, p := range sess.Panes {
-		if p != nil && p.Term != nil {
-			_ = p.Term.Close()
-			p.Term = nil
+		if p != nil {
+			if p.Term != nil {
+				_ = p.Term.Close()
+				p.Term = nil
+			}
+			if p.DebugTapPipe != nil {
+				_ = p.DebugTapPipe.Close()
+				p.DebugTapPipe = nil
+			}
 		}
 	}
 	delete(m.ws.SessionWorktrees, sessID)
@@ -1103,6 +1807,7 @@ func (m *Module) CloseTerminalSession(sessID string) {
 	if m.ws.RenamingSessionID == sessID {
 		m.ws.RenamingSessionID = ""
 		m.ws.RenameDraft = ""
+		m.ws.renameSelectedForID = ""
 	}
 	if m.ws.ActiveSessionID == sessID {
 		if len(m.ws.Sessions) == 0 {
@@ -1117,11 +1822,49 @@ func (m *Module) CloseTerminalSession(sessID string) {
 			}
 		}
 	}
+	m.syncTaskbarProgress()
+	m.syncTickHints()
+}
+
+// RestartTerminalPaneInPlace 经 ReconnectableConn.Restart() 原地热换底层 ConPTY，完整保留当前全部滚屏历史输出
+func (m *Module) RestartTerminalPaneInPlace(sessID, paneID string) error {
+	sess, _ := m.findSessionByIDAny(sessID)
+	if sess == nil {
+		return i18n.NewError("t_terminal_err_session_not_found", "Terminal session not found", nil, nil)
+	}
+	pane := sess.Panes[paneID]
+	if pane == nil {
+		return i18n.NewError("t_terminal_err_pane_not_found", "Terminal pane not found", nil, nil)
+	}
+	if pane.Conn == nil || pane.IsDebugTap {
+		return m.RestartTerminalPane(sessID, paneID)
+	}
+	if err := pane.Conn.Restart(); err != nil {
+		return err
+	}
+	pane.Running = true
+	pane.Exited = false
+	pane.ExitCode = 0
+	pane.ErrorMsg = ""
+	pane.ActivityHint = ""
+	pane.Progress = termkit.ProgressReport{}
+	sess.RadarRevision++
+	sess.RadarHasPreviewSeq = false
+	sess.Activity = "idle"
+	sess.NeedsAttention = false
+	sess.AttentionReason = ""
+	sess.AttentionKind = ""
+	sess.LastOutputAt = time.Now()
+	sess.LastActiveAt = time.Now()
+	m.syncTaskbarProgress()
+	pane.ViewHandle.Focus()
+	m.syncTickHints()
+	return nil
 }
 
 // RestartTerminalPane 在原窗格原地重启已退出或运行中的终端进程
 func (m *Module) RestartTerminalPane(sessID, paneID string) error {
-	sess := m.findTerminalSession(sessID)
+	sess, _ := m.findSessionByIDAny(sessID)
 	if sess == nil {
 		return i18n.NewError("t_terminal_err_session_not_found", "Terminal session not found", nil, nil)
 	}
@@ -1134,6 +1877,7 @@ func (m *Module) RestartTerminalPane(sessID, paneID string) error {
 	old.Exited = true
 	sess.RadarRevision++
 	sess.Activity = "exited"
+	m.detachDebugTapForPane(sess, old)
 	if old.Term != nil {
 		_ = old.Term.Close()
 		old.Term = nil
@@ -1144,10 +1888,13 @@ func (m *Module) RestartTerminalPane(sessID, paneID string) error {
 	}
 	sess.Panes[old.ID] = fresh
 	sess.ActivePaneID = old.ID
+	m.syncSessionSearchToActivePane(sess)
 	fresh.ActivityHint = ""
 	sess.RadarPane = nil
 	sess.LastTextHash = 0
 	sess.LastTextLen = 0
+	sess.LastPreviewSeq = 0
+	sess.RadarHasPreviewSeq = false
 	sess.LastOutputAt = time.Now()
 	sess.Activity = "idle"
 	sess.NeedsAttention = false
@@ -1159,7 +1906,9 @@ func (m *Module) RestartTerminalPane(sessID, paneID string) error {
 	sess.EverWorked = false
 	sess.WorkCyclePending = false
 	sess.LastActiveAt = time.Now()
-	fresh.ViewHandle.Focus()
+	m.syncTaskbarProgress()
+	fresh.requestFocus()
+	m.syncTickHints()
 	return nil
 }
 
@@ -1210,6 +1959,7 @@ func (m *Module) SelectTerminalSession(sessID string) {
 	if sess == nil {
 		return
 	}
+	m.materializeLazyTerminalSession(sess)
 	m.ws.ActiveSessionID = sess.ID
 	sess.LastActiveAt = time.Now()
 	m.MarkSessionSeen(sess)
@@ -1260,16 +2010,26 @@ func (m *Module) ToggleTerminalFocusMode() {
 	m.saveConfigAsync()
 }
 
-// allManagedTerminalSessions 返回全部活跃的 Agent 终端与底部服务终端会话（供外观同步与退出清理统一遍历）
+// allManagedTerminalSessions 返回全部活跃的 Agent 终端、底部服务终端、Quake 下拉终端与撕离独立窗会话（供外观同步与退出清理统一遍历）
 func (m *Module) allManagedTerminalSessions() []*terminalSession {
-	out := make([]*terminalSession, 0, len(m.ws.Sessions)+len(m.ws.ServiceSessions))
+	out := make([]*terminalSession, 0, len(m.ws.Sessions)+len(m.ws.ServiceSessions)+len(m.ws.TearOutWindows)+1)
 	out = append(out, m.ws.Sessions...)
 	out = append(out, m.ws.ServiceSessions...)
+	if m.ws.Quake.Session != nil {
+		out = append(out, m.ws.Quake.Session)
+	}
+	for _, entry := range m.ws.TearOutWindows {
+		if entry != nil && entry.Session != nil {
+			out = append(out, entry.Session)
+		}
+	}
 	return out
 }
 
 // ApplyTerminalThemeToAll 将当前主题预设实时应用到全部已打开的内嵌终端与服务窗格
 func (m *Module) ApplyTerminalThemeToAll() {
+	cfg := m.cfg()
+	m.lastThemeFP = cfg.Terminal.ThemeFingerprint(cfg.EffectiveThemeBrightness())
 	lightTh, darkTh := m.resolveTerminalThemes()
 	for _, s := range m.allManagedTerminalSessions() {
 		for _, p := range s.Panes {
@@ -1278,10 +2038,12 @@ func (m *Module) ApplyTerminalThemeToAll() {
 			}
 		}
 	}
+	m.syncAppearancePreviewTerminal()
 }
 
 // ApplyTerminalFontToAll 将当前字体与字号实时应用到全部已打开的内嵌终端与服务窗格
 func (m *Module) ApplyTerminalFontToAll() {
+	m.lastFontFP = m.cfg().Terminal.FontFingerprint()
 	font := m.resolveTerminalFont()
 	for _, s := range m.allManagedTerminalSessions() {
 		for _, p := range s.Panes {
@@ -1290,70 +2052,160 @@ func (m *Module) ApplyTerminalFontToAll() {
 			}
 		}
 	}
+	m.syncAppearancePreviewTerminal()
 }
 
 func (m *Module) handleTerminalPaneKey(sessID, paneID string, mods ui.Modifiers, key ui.Key) bool {
+	targetSess, isService := m.findSessionByIDAny(sessID)
+	var sess *terminalSession
+	if !isService {
+		sess = targetSess
+	}
+	var targetPane *terminalPane
+	if targetSess != nil {
+		targetPane = targetSess.Panes[paneID]
+		if targetPane == nil {
+			targetPane = targetSess.activePane()
+		}
+	}
+
+	// 已退出保活窗格：Enter 原地热重连保留全部输出，Ctrl+D 关闭窗格
+	if targetPane != nil && targetPane.Exited && targetPane.Conn != nil && !targetPane.IsDebugTap {
+		if mods == 0 && key == ui.KeyEnter {
+			if err := m.RestartTerminalPaneInPlace(sessID, targetPane.ID); err != nil {
+				m.toast(i18n.T("t_terminal_toast_restart_failed"), i18n.FormatError(err), "error")
+			}
+			m.bumpSessionsAndChrome()
+			return true
+		}
+		if mods == ui.Ctrl && key == ui.KeyD {
+			m.CloseNativeTerminalPane(sessID, targetPane.ID)
+			m.bumpSessionsAndChrome()
+			return true
+		}
+	}
+
+	bindings := m.cfg().Terminal.Keybindings
+	if chordStr, ok := termtheme.FormatUIKeyChord(mods, key); ok {
+		if ch, ok2 := termkit.ParseKeyChord(chordStr); ok2 && termkit.IsKeyUnbound(bindings, ch) {
+			return false
+		}
+	}
+	if kb, ok := termtheme.MatchCustomKeybinding(mods, key, bindings); ok {
+		if strings.EqualFold(strings.TrimSpace(kb.Action), termkit.KeyActionUnbound) {
+			return false
+		}
+		if m.executeCustomTerminalKeybinding(kb, sess, targetSess, targetPane, paneID, isService) {
+			if !strings.EqualFold(strings.TrimSpace(kb.Action), termkit.KeyActionSearch) {
+				m.bumpSessionsAndChrome()
+				m.bumpCmd()
+			}
+			return true
+		}
+	}
+
 	if mods == ui.Alt && key == ui.KeyN {
 		if m.JumpToNextAttentionTerminal() {
+			m.bumpSessionsAndChrome()
 			return true
 		}
 	}
 	if mods == ui.Alt && key == ui.KeyG {
 		m.ToggleTerminalGridMode()
+		m.bumpSidebar()
+		m.bumpMain()
 		return true
 	}
 	if mods == ui.Ctrl && key == ui.KeyBackquote {
 		m.ToggleServiceDrawer()
+		m.bumpServicesAndChrome()
 		return true
 	}
 	if mods == (ui.Ctrl|ui.Shift) && key == ui.KeyB {
 		m.OpenNewTaskModal(m.activeTerminalProjectID(), true)
+		m.bumpModal()
 		return true
 	}
 
-	sess := m.findTerminalSession(sessID)
 	if sess == nil {
 		return false
 	}
+	if mods == ui.Ctrl && key == ui.KeyTab {
+		m.openMRUSwitcher(1)
+		m.bumpModal()
+		return true
+	}
+	if mods == (ui.Ctrl|ui.Shift) && key == ui.KeyTab {
+		m.openMRUSwitcher(-1)
+		m.bumpModal()
+		return true
+	}
 	if mods == ui.Ctrl && key == ui.KeyF {
-		sess.SearchOpen = true
-		sess.SearchInput.SelectAll()
+		m.openSessionSearch(sess)
+		return true
+	}
+	if mods == 0 && key == ui.KeyEscape && sess.SearchOpen {
+		m.closeSessionSearch(sess)
 		return true
 	}
 	if mods == (ui.Alt|ui.Shift) && key == ui.KeyEqual {
 		if err := m.SplitActiveTerminalPane(termkit.SplitHorizontal, ""); err != nil {
 			m.toast(i18n.T("t_terminal_toast_split_h_failed"), i18n.FormatError(err), "error")
 		}
+		m.bumpSessionsAndChrome()
 		return true
 	}
 	if mods == (ui.Alt|ui.Shift) && key == ui.KeyMinus {
 		if err := m.SplitActiveTerminalPane(termkit.SplitVertical, ""); err != nil {
 			m.toast(i18n.T("t_terminal_toast_split_v_failed"), i18n.FormatError(err), "error")
 		}
+		m.bumpSessionsAndChrome()
 		return true
 	}
 	if mods == (ui.Ctrl|ui.Shift) && key == ui.KeyW {
 		m.CloseNativeTerminalPane(sessID, paneID)
+		m.bumpSessionsAndChrome()
 		return true
 	}
 	if mods == (ui.Ctrl|ui.Shift) && key == ui.KeyT {
-		if _, err := m.OpenEmbeddedTerminal(host.TerminalLaunchRequest{ProjectID: sess.ProjectID}); err != nil {
-			m.toast(i18n.T("t_terminal_toast_new_failed"), i18n.FormatError(err), "error")
+		if !m.RestoreLastClosedTerminal() {
+			if _, err := m.OpenEmbeddedTerminal(host.TerminalLaunchRequest{ProjectID: sess.ProjectID}); err != nil {
+				m.toast(i18n.T("t_terminal_toast_new_failed"), i18n.FormatError(err), "error")
+			}
 		}
+		m.bumpSessionsAndChrome()
 		return true
 	}
-	if mods == ui.Alt && sess.paneCount() > 1 && (key == ui.KeyLeft || key == ui.KeyRight) {
-		delta := 1
-		if key == ui.KeyLeft {
-			delta = -1
-		}
-		nextID := sess.Root.AdjacentPane(paneID, delta)
-		if nextID != "" && nextID != paneID {
-			sess.ActivePaneID = nextID
-			if np := sess.Panes[nextID]; np != nil {
-				np.ViewHandle.Focus()
+	if mods == ui.Alt && sess.paneCount() > 1 {
+		switch key {
+		case ui.KeyLeft:
+			if m.MoveFocusInSession(sess, termkit.FocusLeft) {
+				m.bumpMain()
+				m.bumpQuake()
+				m.bumpTearout()
+				return true
 			}
-			return true
+		case ui.KeyRight:
+			if m.MoveFocusInSession(sess, termkit.FocusRight) {
+				m.bumpMain()
+				m.bumpQuake()
+				m.bumpTearout()
+				return true
+			}
+		case ui.KeyUp:
+			if m.MoveFocusInSession(sess, termkit.FocusUp) {
+				m.bumpMain()
+				m.bumpQuake()
+				m.bumpTearout()
+				return true
+			}
+		case ui.KeyDown:
+			if m.MoveFocusInSession(sess, termkit.FocusDown) {
+				m.bumpMain()
+				m.bumpQuake()
+				m.bumpTearout()
+				return true
+			}
 		}
 	}
 	sess.LastUserInputAt = time.Now()
@@ -1366,10 +2218,56 @@ func (m *Module) handleTerminalLinkOpen(pane *terminalPane, raw string) bool {
 	if link == "" {
 		return false
 	}
-	if strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "https://") {
-		return false
+	validateTarget := raw
+	isSourceLineJump := false
+	if !strings.Contains(link, "://") && !strings.HasPrefix(strings.ToLower(link), "mailto:") && !strings.ContainsAny(raw, "\x00\x1b\r\n") {
+		if pathPart, line, _ := termkit.ParsePathLineCol(link); pathPart != "" && line > 0 {
+			validateTarget = pathPart
+			isSourceLineJump = true
+		}
 	}
+	val := termkit.ValidateTerminalLink(validateTarget, m.cfg().Terminal.EffectiveSafeURISchemes(), "")
+	if isSourceLineJump {
+		val.Raw = raw
+		val.Normalized = link
+	}
+	switch val.Risk {
+	case termkit.LinkBlocked:
+		target := firstNonEmpty(val.Normalized, link)
+		if val.ReasonCode == "remote_unc" {
+			m.toast(i18n.T("t_term_link_confirm_title"), i18n.Tf("t_term_link_blocked_unc", i18n.Args{"target": target}), "warning")
+		} else {
+			m.toast(i18n.T("t_term_link_confirm_title"), i18n.T("t_term_link_blocked_unsafe"), "warning")
+		}
+		return true
+	case termkit.LinkNeedsConfirm:
+		m.openLinkConfirmModal(pane, val)
+		return true
+	default:
+		if !val.IsLocalPath {
+			return false
+		}
+		return m.openLocalTerminalLink(pane, firstNonEmpty(val.Normalized, link))
+	}
+}
 
+func (m *Module) openValidatedTerminalLink(pane *terminalPane, val termkit.LinkValidation) {
+	target := firstNonEmpty(val.Normalized, val.Raw)
+	if strings.TrimSpace(target) == "" {
+		return
+	}
+	if val.IsLocalPath {
+		if !m.openLocalTerminalLink(pane, target) && !m.disableDesktop() {
+			_ = mygo.Shell.OpenPath(target)
+		}
+		return
+	}
+	if !m.disableDesktop() {
+		_ = mygo.Shell.OpenExternal(target)
+	}
+}
+
+func (m *Module) openLocalTerminalLink(pane *terminalPane, link string) bool {
 	pathPart, line, col := termkit.ParsePathLineCol(link)
 	if pathPart == "" || strings.HasPrefix(pathPart, "-") || strings.ContainsAny(pathPart, "\x00\r\n") {
 		return false
@@ -1440,17 +2338,26 @@ func (m *Module) handleTerminalLinkOpen(pane *terminalPane, raw string) bool {
 	return true
 }
 
-// closeAllTerminals 在应用退出时先自动归档所有尚未归档的次抛 Agent 对话，再优雅关闭全部内嵌 Agent 与底部服务 ConPTY
+// closeAllTerminals 在应用退出时先自动归档所有尚未归档的次抛 Agent 对话，再优雅关闭全部内嵌 Agent、底部服务、Quake、撕离窗与预览终端 ConPTY
 func (m *Module) closeAllTerminals() {
 	m.stopAllLocalTermRecordings()
+	m.closeAppearancePreviewTerminal()
+	m.closeQuakeWindow()
+	m.closeAllTearOutWindows()
 	for _, s := range m.ws.Sessions {
 		m.autoArchiveBeforeClose(s)
 	}
 	for _, s := range m.allManagedTerminalSessions() {
 		for _, p := range s.Panes {
-			if p != nil && p.Term != nil {
-				_ = p.Term.Close()
-				p.Term = nil
+			if p != nil {
+				if p.Term != nil {
+					_ = p.Term.Close()
+					p.Term = nil
+				}
+				if p.DebugTapPipe != nil {
+					_ = p.DebugTapPipe.Close()
+					p.DebugTapPipe = nil
+				}
 			}
 		}
 	}
@@ -1461,4 +2368,6 @@ func (m *Module) closeAllTerminals() {
 	m.ws.GridSessionIDs = nil
 	m.ws.GridCustomized = false
 	clear(m.ws.SessionWorktrees)
+	m.syncTaskbarProgress()
+	m.syncTickHints()
 }

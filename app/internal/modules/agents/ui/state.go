@@ -111,6 +111,7 @@ func (m *Module) RefreshAgentsForEnvsAsync(explicitEnvs []envscan.Environment) {
 				}
 			}
 			m.agents = append(agents, remoteAgents...)
+			populateAgentsProtocolNoIO(m.agents)
 			if profiles != nil {
 				m.configProfiles = profiles
 			}
@@ -122,6 +123,7 @@ func (m *Module) RefreshAgentsForEnvsAsync(explicitEnvs []envscan.Environment) {
 			m.scanStage = ""
 			m.agentVersionChecked = false
 			m.publishAgentsRefreshed()
+			m.bumpList()
 			if m.host != nil && m.host.ActiveModule() == host.ModuleAgents {
 				m.ensureAgentVersionsProbed()
 			}
@@ -163,9 +165,11 @@ func (m *Module) mergeRemoteAgentsForEnv(targetEnvID string) {
 		next = append(next, ag)
 	}
 	next = append(next, snap.Agents...)
+	populateAgentsProtocolNoIO(next)
 	m.agents = next
 	m.syncAgentActiveProfilesLocked()
 	m.publishAgentsRefreshed()
+	m.bumpList()
 }
 
 // --- 查询、筛选与辅助工具 ---
@@ -281,7 +285,7 @@ func (m *Module) openRemoteParentInSFTP(targetPath string) bool {
 
 func hasBuiltinCommandGuide(agentID string) bool {
 	switch strings.ToLower(strings.TrimSpace(agentID)) {
-	case "codex", "claude", "antigravity", "agy", "gemini", "grokbuild", "grok", "opencode", "kiro", "cursor":
+	case "codex", "codex_desktop", "claude", "antigravity", "antigravity_cli", "agy", "gemini", "grokbuild", "grok", "opencode", "opencode_desktop", "kiro", "kiro_cli", "cursor", "cursor_cli":
 		return true
 	default:
 		return false
@@ -414,13 +418,13 @@ func (m *Module) captureAgentAccountAsync(ag registry.DiscoveredAgent, note stri
 func (m *Module) confirmSwitchAccount(acc registry.SavedOAuthAccount) {
 	extra := ""
 	switch strings.ToLower(strings.TrimSpace(acc.AgentID)) {
-	case "kiro":
+	case "kiro", "kiro_cli":
 		extra = i18n.T("t_accounts_confirm_switch_extra_kiro")
 	case "claude":
 		extra = i18n.T("t_accounts_confirm_switch_extra_claude")
 	case "copilot", "vscode_copilot":
 		extra = i18n.T("t_accounts_confirm_switch_extra_copilot")
-	case "antigravity":
+	case "antigravity", "antigravity_cli":
 		extra = i18n.T("t_accounts_confirm_switch_extra_antigravity")
 	}
 	msg := i18n.Tf("t_accounts_confirm_switch_msg", i18n.Args{
@@ -1016,17 +1020,33 @@ func (m *Module) buildAndApplyDemoData() {
 		makeAgent("kiro", winEnv, true, []int{9512}, registry.VisualConfig{
 			Model: "auto",
 		}, []registry.DiscoveredFile{
-			{Spec: registry.ConfigFileSpec{Role: "cli", Label: i18n.T("t_demo_file_kiro_cli"), Format: formats.FormatJSON, Editable: true, Primary: true}, AbsPath: `C:\Users\demo\.kiro\settings\cli.json`, Exists: true, Size: 54, ModTime: now.Add(-6 * time.Hour), Format: formats.FormatJSON},
+			{Spec: registry.ConfigFileSpec{Role: "ide_settings", Label: i18n.T("t_demo_file_settings_json"), Format: formats.FormatJSONC, Editable: true, Primary: true}, AbsPath: `C:\Users\demo\AppData\Roaming\Kiro\User\settings.json`, Exists: true, Size: 112, ModTime: now.Add(-6 * time.Hour), Format: formats.FormatJSONC},
+		}),
+		makeAgent("kiro_cli", winEnv, false, nil, registry.VisualConfig{
+			Model: "auto",
+		}, []registry.DiscoveredFile{
+			{Spec: registry.ConfigFileSpec{Role: "settings", Label: i18n.T("t_demo_file_kiro_cli"), Format: formats.FormatJSON, Editable: true, Primary: true}, AbsPath: `C:\Users\demo\.kiro\settings\cli.json`, Exists: true, Size: 54, ModTime: now.Add(-6 * time.Hour), Format: formats.FormatJSON},
 		}),
 		makeAgent("cursor", winEnv, false, nil, registry.VisualConfig{
 			Model: "claude-4.5-sonnet",
 		}, []registry.DiscoveredFile{
-			{Spec: registry.ConfigFileSpec{Role: "cli", Label: i18n.T("t_demo_file_cursor_cli"), Format: formats.FormatJSON, Editable: true, Primary: true}, AbsPath: `C:\Users\demo\.cursor\cli-config.json`, Exists: true, Size: 68, ModTime: now.Add(-8 * time.Hour), Format: formats.FormatJSON},
+			{Spec: registry.ConfigFileSpec{Role: "settings", Label: i18n.T("t_demo_file_settings_json"), Format: formats.FormatJSONC, Editable: true, Primary: true}, AbsPath: `C:\Users\demo\AppData\Roaming\Cursor\User\settings.json`, Exists: true, Size: 148, ModTime: now.Add(-8 * time.Hour), Format: formats.FormatJSONC},
+		}),
+		makeAgent("cursor_cli", winEnv, false, nil, registry.VisualConfig{
+			Model: "claude-4.5-sonnet",
+		}, []registry.DiscoveredFile{
+			{Spec: registry.ConfigFileSpec{Role: "cli_config", Label: i18n.T("t_demo_file_cursor_cli"), Format: formats.FormatJSON, Editable: true, Primary: true}, AbsPath: `C:\Users\demo\.cursor\cli-config.json`, Exists: true, Size: 68, ModTime: now.Add(-8 * time.Hour), Format: formats.FormatJSON},
 		}),
 		makeAgent("antigravity", winEnv, true, []int{14320}, registry.VisualConfig{
 			Model: "gemini-3-pro",
 		}, []registry.DiscoveredFile{
-			{Spec: registry.ConfigFileSpec{Role: "mcp", Label: i18n.T("t_demo_file_antigravity_mcp"), Format: formats.FormatJSON, Editable: true, Primary: true}, AbsPath: `C:\Users\demo\.gemini\antigravity\mcp_config.json`, Exists: true, Size: 170, ModTime: now.Add(-40 * time.Minute), Format: formats.FormatJSON},
+			{Spec: registry.ConfigFileSpec{Role: "ide_settings", Label: i18n.T("t_demo_file_settings_json"), Format: formats.FormatJSONC, Editable: true, Primary: true}, AbsPath: `C:\Users\demo\AppData\Roaming\Antigravity\User\settings.json`, Exists: true, Size: 120, ModTime: now.Add(-40 * time.Minute), Format: formats.FormatJSONC},
+			{Spec: registry.ConfigFileSpec{Role: "mcp", Label: i18n.T("t_demo_file_antigravity_mcp"), Format: formats.FormatJSON, Editable: true, SharedWithSibling: true}, AbsPath: `C:\Users\demo\.gemini\antigravity\mcp_config.json`, Exists: true, Size: 170, ModTime: now.Add(-40 * time.Minute), Format: formats.FormatJSON},
+		}),
+		makeAgent("antigravity_cli", winEnv, false, nil, registry.VisualConfig{
+			Model: "gemini-3-pro",
+		}, []registry.DiscoveredFile{
+			{Spec: registry.ConfigFileSpec{Role: "settings", Label: i18n.T("t_demo_file_settings_json"), Format: formats.FormatJSON, Editable: true, Primary: true}, AbsPath: `C:\Users\demo\.gemini\antigravity-cli\settings.json`, Exists: true, Size: 96, ModTime: now.Add(-45 * time.Minute), Format: formats.FormatJSON},
 		}),
 		makeAgent("claude", wslEnv, false, nil, registry.VisualConfig{
 			BaseURL: "https://api.anthropic.com", APIKey: "sk-ant-wsl-demo-9988", Model: "claude-opus-4-1",
@@ -1039,11 +1059,14 @@ func (m *Module) buildAndApplyDemoData() {
 	agents[1].InstallKind, agents[1].HasCLI, agents[1].CLIPath = registry.InstallKindCLI, true, `C:\Users\demo\AppData\Roaming\npm\codex.cmd`
 	agents[2].InstallKind, agents[2].HasCLI, agents[2].CLIPath = registry.InstallKindCLI, true, `C:\Users\demo\AppData\Roaming\npm\gemini.cmd`
 	agents[3].InstallKind, agents[3].HasCLI, agents[3].CLIPath = registry.InstallKindCLI, true, `C:\Users\demo\.local\bin\grok.exe`
-	agents[4].InstallKind, agents[4].HasDesktopApp, agents[4].AppExePath, agents[4].AppDisplayName, agents[4].HasCLI, agents[4].CLIPath = registry.InstallKindHybrid, true, `C:\Users\demo\AppData\Local\Programs\OpenCode\OpenCode.exe`, "OpenCode", true, `C:\Users\demo\.local\bin\opencode.exe`
-	agents[5].InstallKind, agents[5].HasDesktopApp, agents[5].AppExePath, agents[5].AppDisplayName, agents[5].HasCLI, agents[5].CLIPath = registry.InstallKindHybrid, true, `C:\Users\demo\AppData\Local\Programs\Kiro\Kiro.exe`, "Kiro", true, `C:\Users\demo\.local\bin\kiro-cli.exe`
-	agents[6].InstallKind, agents[6].HasDesktopApp, agents[6].AppExePath, agents[6].AppDisplayName = registry.InstallKindIDE, true, `C:\Users\demo\AppData\Local\Programs\cursor\Cursor.exe`, "Cursor"
-	agents[7].InstallKind, agents[7].HasDesktopApp, agents[7].AppExePath, agents[7].AppDisplayName, agents[7].HasCLI, agents[7].CLIPath = registry.InstallKindHybrid, true, `C:\Users\demo\AppData\Local\Programs\Antigravity\Antigravity.exe`, "Antigravity", true, `C:\Users\demo\.local\bin\agy.exe`
-	agents[8].InstallKind, agents[8].HasCLI, agents[8].CLIPath = registry.InstallKindCLI, true, `\\wsl.localhost\Ubuntu-24.04\home\demo\.local\bin\claude`
+	agents[4].InstallKind, agents[4].HasCLI, agents[4].CLIPath = registry.InstallKindCLI, true, `C:\Users\demo\.local\bin\opencode.exe`
+	agents[5].InstallKind, agents[5].HasDesktopApp, agents[5].AppExePath, agents[5].AppDisplayName, agents[5].AppVersion = registry.InstallKindIDE, true, `C:\Users\demo\AppData\Local\Programs\Kiro\Kiro.exe`, "Kiro IDE", "1.6.8"
+	agents[6].InstallKind, agents[6].HasCLI, agents[6].CLIPath = registry.InstallKindCLI, true, `C:\Users\demo\AppData\Local\Kiro-Cli\kiro-cli.exe`
+	agents[7].InstallKind, agents[7].HasDesktopApp, agents[7].AppExePath, agents[7].AppDisplayName, agents[7].AppVersion = registry.InstallKindIDE, true, `C:\Users\demo\AppData\Local\Programs\cursor\Cursor.exe`, "Cursor IDE", "3.32.20"
+	agents[8].InstallKind, agents[8].HasCLI, agents[8].CLIPath = registry.InstallKindCLI, true, `C:\Users\demo\AppData\Local\cursor-agent\cursor-agent.ps1`
+	agents[9].InstallKind, agents[9].HasDesktopApp, agents[9].AppExePath, agents[9].AppDisplayName, agents[9].AppVersion = registry.InstallKindIDE, true, `C:\Users\demo\AppData\Local\Programs\Antigravity\Antigravity.exe`, "Antigravity IDE", "1.20.5"
+	agents[10].InstallKind, agents[10].HasCLI, agents[10].CLIPath = registry.InstallKindCLI, true, `C:\Users\demo\.local\bin\agy.exe`
+	agents[11].InstallKind, agents[11].HasCLI, agents[11].CLIPath = registry.InstallKindCLI, true, `\\wsl.localhost\Ubuntu-24.04\home\demo\.local\bin\claude`
 
 	agents[0].OAuth = &registry.OAuthAccount{
 		Provider: "Anthropic Claude", Account: "dev.primary@gmail.com", DisplayName: "Demo Main",
@@ -1062,8 +1085,13 @@ func (m *Module) buildAndApplyDemoData() {
 	}
 	agents[5].OAuth = &registry.OAuthAccount{
 		Provider: "Kiro (Google)", Account: "Google · EHGA3GRVQMUK",
-		Plan: "social · IDE + CLI", AuthMethod: "social", ExpiresAt: now.Add(3 * time.Hour).UTC(), Active: true,
-		SourcePath: `C:\Users\demo\.aws\sso\cache\kiro-auth-token.json`, Fingerprint: "demo-kiro-1", CanSwitch: true,
+		Plan: "social · IDE", AuthMethod: "social", ExpiresAt: now.Add(3 * time.Hour).UTC(), Active: true,
+		SourcePath: `C:\Users\demo\.aws\sso\cache\kiro-auth-token.json`, Fingerprint: "demo-kiro-ide-1", CanSwitch: true,
+	}
+	agents[6].OAuth = &registry.OAuthAccount{
+		Provider: "Kiro (Google)", Account: "Google · EHGA3GRVQMUK",
+		Plan: "social · CLI", AuthMethod: "social", ExpiresAt: now.Add(3 * time.Hour).UTC(), Active: true,
+		SourcePath: `C:\Users\demo\AppData\Local\kiro-cli\data.sqlite3`, Fingerprint: "demo-kiro-cli-1", CanSwitch: true,
 	}
 
 	claudeGwFiles := []registry.ConfigProfileFile{
@@ -1163,6 +1191,8 @@ func (m *Module) buildAndApplyDemoData() {
 	for i := range m.agents {
 		registry.RefreshAgentAuthInfo(&m.agents[i])
 	}
+	populateAgentsProtocolNoIO(m.agents)
+	m.syncTickConfigAtoms()
 	m.seedDemoAgentVersions()
 	m.agentVersionChecked = true
 	m.syncAgentActiveProfilesLocked()

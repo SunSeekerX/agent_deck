@@ -281,16 +281,19 @@ func LookupPrice(model string) ModelPrice {
 	return LookupPriceWithOverrides(model, nil)
 }
 
-// PriceResolver 预编译用户自定义单价覆盖索引，用于 BuildLedger 批量计算时零重复分配快速查表
+// PriceResolver 预编译用户自定义单价覆盖索引，并按模型原串记忆化查表，用于 BuildLedger 批量计算时零重复分配快速查表
 type PriceResolver struct {
 	rawOverrides  map[string]ModelPrice
 	normOverrides map[string]ModelPrice
 	sortedKeys    []string
+	resolved      map[string]ModelPrice
 }
 
 // NewPriceResolver 构建可复用的高性能模型单价解析器
 func NewPriceResolver(overrides map[string]ModelPrice) *PriceResolver {
-	r := &PriceResolver{}
+	r := &PriceResolver{
+		resolved: make(map[string]ModelPrice, 16),
+	}
 	if len(overrides) == 0 {
 		return r
 	}
@@ -317,8 +320,24 @@ func NewPriceResolver(overrides map[string]ModelPrice) *PriceResolver {
 	return r
 }
 
-// Lookup 解析指定模型 ID 的生效单价
+// Lookup 解析指定模型 ID 的生效单价（单次解析后在解析器内 O(1) 记忆化复用）
 func (r *PriceResolver) Lookup(model string) ModelPrice {
+	if r != nil {
+		if p, ok := r.resolved[model]; ok {
+			return p
+		}
+	}
+	p := r.lookupUncached(model)
+	if r != nil {
+		if r.resolved == nil {
+			r.resolved = make(map[string]ModelPrice, 16)
+		}
+		r.resolved[model] = p
+	}
+	return p
+}
+
+func (r *PriceResolver) lookupUncached(model string) ModelPrice {
 	rawLower := strings.ToLower(strings.TrimSpace(model))
 	norm := NormalizeModelID(model)
 

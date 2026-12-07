@@ -18,6 +18,7 @@ import (
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/devnet"
 	"agent_deck/internal/kit/i18n"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -73,8 +74,16 @@ type endpointToolTarget struct {
 	OnURLChanged func()
 }
 
+func (m *Module) bumpEndpointTools(st *endpointToolState) {
+	if st == &m.editorTools {
+		m.bumpEditor()
+		return
+	}
+	m.bumpModal()
+}
+
 // renderEndpointToolbar 渲染「供应商预设选取 + Ollama/LM Studio 一键填充 + 实时拉模型 + 连通探活」工具条。
-func (m *Module) renderEndpointToolbar(c *ui.Context, p uikit.Palette, st *endpointToolState, target endpointToolTarget) {
+func (m *Module) renderEndpointToolbar(p uikit.Palette, st *endpointToolState, target endpointToolTarget) {
 	if st == nil || target.BaseURL == nil || target.APIKey == nil || target.Model == nil {
 		return
 	}
@@ -83,17 +92,19 @@ func (m *Module) renderEndpointToolbar(c *ui.Context, p uikit.Palette, st *endpo
 	}
 
 	keyPrefix := "sep-" + target.Scope + "-"
-	box := ui.Column(c.Key(keyPrefix+"wrap")).FillWidth().Padding(9, 11).Gap(8).Radius(9).
-		Background(p.SurfaceSub).Border(1, p.Border)
+
+	box := ui.Column().Key(keyPrefix+"wrap").Style(style.Width(style.Fill), style.Padding(9, 11), style.Gap(8), style.Radius(9), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border))
 
 	box.Children(func() {
-		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-			if uikit.RenderPillButton(c, p, keyPrefix+"relay-btn", uikit.IconGlobe, i18n.T("t_shared_ep_btn_relay_dir"), st.PickerOpen) {
+		ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center), style.Wrap(true)).Children(func() {
+			uikit.RenderPillButton(p, keyPrefix+"relay-btn", uikit.IconGlobe, i18n.T("t_shared_ep_btn_relay_dir"), st.PickerOpen, func() {
 				st.PickerOpen = !st.PickerOpen
-			}
+				m.bumpEndpointTools(st)
+			})
+
 			ollamaActive := strings.HasPrefix(strings.ToLower(strings.TrimSpace(*target.BaseURL)), "http://127.0.0.1:11434") ||
 				strings.HasPrefix(strings.ToLower(strings.TrimSpace(*target.BaseURL)), "http://localhost:11434")
-			if uikit.RenderPillButton(c, p, keyPrefix+"ollama-btn", uikit.IconEnv, i18n.T("t_shared_ep_btn_ollama"), ollamaActive) {
+			uikit.RenderPillButton(p, keyPrefix+"ollama-btn", uikit.IconEnv, i18n.T("t_shared_ep_btn_ollama"), ollamaActive, func() {
 				*target.BaseURL = ollamaDefaultBaseURL
 				if target.Name != nil && strings.TrimSpace(*target.Name) == "" {
 					*target.Name = "Ollama"
@@ -102,10 +113,12 @@ func (m *Module) renderEndpointToolbar(c *ui.Context, p uikit.Palette, st *endpo
 					target.OnURLChanged()
 				}
 				m.fetchModelsAsync(st, target.Protocol, *target.BaseURL, "")
-			}
+				m.bumpEndpointTools(st)
+			})
+
 			lmsActive := strings.HasPrefix(strings.ToLower(strings.TrimSpace(*target.BaseURL)), "http://127.0.0.1:1234") ||
 				strings.HasPrefix(strings.ToLower(strings.TrimSpace(*target.BaseURL)), "http://localhost:1234")
-			if uikit.RenderPillButton(c, p, keyPrefix+"lms-btn", uikit.IconEnv, i18n.T("t_shared_ep_btn_lmstudio"), lmsActive) {
+			uikit.RenderPillButton(p, keyPrefix+"lms-btn", uikit.IconEnv, i18n.T("t_shared_ep_btn_lmstudio"), lmsActive, func() {
 				*target.BaseURL = lmStudioDefaultBaseURL
 				if target.Name != nil && strings.TrimSpace(*target.Name) == "" {
 					*target.Name = "LM Studio"
@@ -114,135 +127,164 @@ func (m *Module) renderEndpointToolbar(c *ui.Context, p uikit.Palette, st *endpo
 					target.OnURLChanged()
 				}
 				m.fetchModelsAsync(st, target.Protocol, *target.BaseURL, "")
-			}
+				m.bumpEndpointTools(st)
+			})
 
 			fetchLbl := i18n.T("t_shared_ep_btn_fetch_models")
 			if st.FetchingModels {
 				fetchLbl = i18n.T("t_shared_ep_btn_fetching")
 			}
-			if uikit.RenderPillButton(c, p, keyPrefix+"fetch-btn", uikit.IconSparkle, fetchLbl, st.FetchingModels) && !st.FetchingModels {
-				m.fetchModelsAsync(st, target.Protocol, *target.BaseURL, *target.APIKey)
-			}
+			uikit.RenderPillButton(p, keyPrefix+"fetch-btn", uikit.IconSparkle, fetchLbl, st.FetchingModels, func() {
+				if !st.FetchingModels {
+					m.fetchModelsAsync(st, target.Protocol, *target.BaseURL, *target.APIKey)
+					m.bumpEndpointTools(st)
+				} else {
+					uikit.MarkScopedUpdate()
+				}
+			})
 
 			probeLbl := i18n.T("t_shared_ep_btn_probe")
 			if st.Probing {
 				probeLbl = i18n.T("t_shared_ep_btn_probing")
 			}
-			if uikit.RenderPillButton(c, p, keyPrefix+"probe-btn", uikit.IconBolt, probeLbl, st.Probing) && !st.Probing {
-				m.probeEndpointAsync(st, target.Protocol, *target.BaseURL, *target.APIKey)
-			}
+			uikit.RenderPillButton(p, keyPrefix+"probe-btn", uikit.IconBolt, probeLbl, st.Probing, func() {
+				if !st.Probing {
+					m.probeEndpointAsync(st, target.Protocol, *target.BaseURL, *target.APIKey)
+					m.bumpEndpointTools(st)
+				} else {
+					uikit.MarkScopedUpdate()
+				}
+			})
+
 		})
 
 		// 内置供应商/中转预设快速选取器（复用 L2 registry.PresetsForProtocol，并可直达完整中转目录页）
 		if st.PickerOpen {
-			ui.Column(c).FillWidth().Padding(8, 10).Gap(6).Radius(8).Background(p.Card).Border(1, p.AccentBorder).Children(func() {
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, i18n.T("t_shared_ep_relay_picker_title")).FontSize(p.FS(11.5)).FontWeight(p.FW(700)).TextColor(p.Text).Shrink(0)
-					ui.Row(c).Grow(1).Height(26).Padding(0, 8).Gap(5).Radius(6).Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, uikit.IconSearch).Size(11.5, 11.5).TextColor(p.TextMuted).Shrink(0)
-						ui.TextInputBase(c.Key(keyPrefix+"relay-q"), &st.PickerQuery).Grow(1).MinWidth(0).
-							FontSize(p.FS(11)).TextColor(p.Text).
-							Placeholder(i18n.T("t_shared_ep_relay_search_ph")).Label(i18n.T("t_shared_ep_relay_search_ph"))
+			pqSig := uikit.BindString(&st.PickerQuery)
+			presets := registry.PresetsForProtocol(target.Protocol)
+			if len(presets) == 0 {
+				presets = registry.BuiltInPresets()
+			}
+
+			ui.Column().Style(style.Width(style.Fill), style.Padding(8, 10), style.Gap(6), style.Radius(8), style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.AccentBorder)).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+					ui.Text(i18n.T("t_shared_ep_relay_picker_title")).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.NoShrink(true))
+
+					ui.Row().Style(style.Grow(1), style.Height(26), style.Padding(0, 8), style.Gap(5), style.Radius(6), style.Background(p.Input), style.BorderWidth(1), style.BorderColor(p.Border), style.Align(style.Center)).Children(func() {
+						ui.Icon(uikit.IconSearch).Style(uikit.SizeAttr(11.5, 11.5), style.TextColor(p.TextMuted), style.NoShrink(true))
+						ui.TextInputBase(pqSig).
+							Placeholder(i18n.T("t_shared_ep_relay_search_ph")).
+							Key(keyPrefix+"relay-q").
+							Style(style.Grow(1), style.MinWidth(0), style.FontSize(p.FS(11)), style.TextColor(p.Text)).
+							Label(i18n.T("t_shared_ep_relay_search_ph"))
 					})
-					if uikit.RenderPillButton(c, p, keyPrefix+"relay-qs", uikit.IconSparkle, i18n.T("t_nav_module_quickstart"), false) {
+					uikit.RenderPillButton(p, keyPrefix+"relay-qs", uikit.IconSparkle, i18n.T("t_nav_module_quickstart"), false, func() {
 						st.PickerOpen = false
+						m.bumpEndpointTools(st)
 						if m.host != nil {
 							m.host.Navigate(host.ModuleQuickstart, nil)
 						}
-					}
-					if uikit.RenderIconButton(c, p, keyPrefix+"relay-cls", uikit.IconClose, i18n.T("t_common_close"), false) {
+					})
+
+					uikit.RenderIconButton(p, keyPrefix+"relay-cls", uikit.IconClose, i18n.T("t_common_close"), false, func() {
 						st.PickerOpen = false
-					}
+						m.bumpEndpointTools(st)
+					})
 				})
 
-				presets := registry.PresetsForProtocol(target.Protocol)
-				if len(presets) == 0 {
-					presets = registry.BuiltInPresets()
-				}
-				pq := strings.ToLower(strings.TrimSpace(st.PickerQuery))
-				matched := make([]registry.ProviderPreset, 0, len(presets))
-				for _, pre := range presets {
-					if pre.ID == "agentdeck_gateway" {
-						continue
-					}
-					ep := pickPresetEndpoint(pre, target.Protocol)
-					if ep == "" {
-						continue
-					}
-					if pq != "" {
-						hay := strings.ToLower(pre.Name + " " + pre.Vendor + " " + ep + " " + strings.Join(pre.Tags, " "))
-						if !strings.Contains(hay, pq) {
+				ui.DynamicOn(pqSig.Get, func(rawQuery string) {
+					pq := strings.ToLower(strings.TrimSpace(rawQuery))
+					matched := make([]registry.ProviderPreset, 0, len(presets))
+					for _, pre := range presets {
+						if pre.ID == "agentdeck_gateway" {
 							continue
 						}
-					}
-					matched = append(matched, pre)
-				}
-
-				if len(matched) == 0 {
-					ui.Text(c, i18n.T("t_shared_ep_relay_empty")).FontSize(p.FS(11)).TextColor(p.TextMuted)
-				} else {
-					limit := min(len(matched), 20)
-					ui.Scroll(c).FillWidth().MaxHeight(156).Children(func() {
-						ui.Column(c).FillWidth().Gap(4).Children(func() {
-							for _, pre := range matched[:limit] {
-								preCopy := pre
-								ep := pickPresetEndpoint(preCopy, target.Protocol)
-								active := strings.EqualFold(strings.TrimRight(*target.BaseURL, "/"), strings.TrimRight(ep, "/"))
-								rowBtn := ui.ButtonBase(c.Key(keyPrefix+"rel-"+preCopy.ID)).FillWidth().Padding(6, 8).Radius(6).
-									AlignItems(ui.Center).Gap(8).Cursor(ui.CursorPointer).Label(preCopy.Name)
-								if active {
-									rowBtn.Background(p.AccentSoft).Border(1, p.AccentBorder)
-								} else if rowBtn.Hovered() {
-									rowBtn.Background(p.SurfaceSub).Border(1, p.Border)
-								} else {
-									rowBtn.Background(p.Card).Border(1, p.Divider)
-								}
-								rowBtn.Children(func() {
-									ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-										ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-											ui.Text(c, agentsPresetLabel(preCopy)).FontSize(p.FS(11.5)).FontWeight(p.FW(600)).TextColor(p.Text).SingleLine()
-											if preCopy.Vendor != "" && !strings.EqualFold(preCopy.Vendor, preCopy.Name) {
-												uikit.RenderTinyTag(c, p, p.SurfaceSub, p.TextMuted, preCopy.Vendor)
-											}
-										})
-										ui.Text(c, ep).FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoWeight()).
-											TextColor(p.TextMuted).Direction(ui.LeftToRight).SingleLine()
-									})
-									uikit.RenderTinyTag(c, p, p.AccentSoft, p.Accent, i18n.T("t_shared_ep_relay_pick_tag"))
-								})
-								if rowBtn.Clicked() {
-									*target.BaseURL = ep
-									if target.Name != nil {
-										*target.Name = agentsPresetLabel(preCopy)
-									}
-									if dm := pickPresetModel(preCopy, target.Protocol); dm != "" {
-										*target.Model = dm
-									}
-									if target.FastModel != nil {
-										if fm := strings.TrimSpace(preCopy.FastModels[target.Protocol]); fm != "" {
-											*target.FastModel = fm
-										}
-									}
-									if target.WireAPI != nil && preCopy.WireAPI != "" {
-										*target.WireAPI = preCopy.WireAPI
-									}
-									if target.OnURLChanged != nil {
-										target.OnURLChanged()
-									}
-									st.PickerOpen = false
-									st.FetchResult = nil
-									st.FetchErr = ""
-									st.ProbeResult = nil
-									m.toast(i18n.T("t_shared_ep_relay_applied"), agentsPresetLabel(preCopy), "success")
-								}
+						ep := pickPresetEndpoint(pre, target.Protocol)
+						if ep == "" {
+							continue
+						}
+						if pq != "" {
+							hay := strings.ToLower(pre.Name + " " + pre.Vendor + " " + ep + " " + strings.Join(pre.Tags, " "))
+							if !strings.Contains(hay, pq) {
+								continue
 							}
+						}
+						matched = append(matched, pre)
+					}
+
+					if len(matched) == 0 {
+						ui.Text(i18n.T("t_shared_ep_relay_empty")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted))
+					} else {
+						limit := min(len(matched), 20)
+						ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(156)).Children(func() {
+							ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+								for _, pre := range matched[:limit] {
+									preCopy := pre
+									ep := pickPresetEndpoint(preCopy, target.Protocol)
+									active := strings.EqualFold(strings.TrimRight(*target.BaseURL, "/"), strings.TrimRight(ep, "/"))
+									rowAttrs := []style.Attr{
+										style.Width(style.Fill), style.Padding(6, 8), style.Radius(6),
+										style.Align(style.Center), style.Gap(8), style.Cursor(style.CursorPointer),
+										style.BorderWidth(1),
+									}
+									if active {
+										rowAttrs = append(rowAttrs, style.Background(p.AccentSoft), style.BorderColor(p.AccentBorder))
+									} else {
+										rowAttrs = append(rowAttrs,
+											style.Background(p.Card), style.BorderColor(p.Divider),
+											style.Hover(style.Background(p.SurfaceSub), style.BorderColor(p.Border)),
+										)
+									}
+									rowBtn := ui.ButtonBase().Key(keyPrefix+"rel-"+preCopy.ID).Style(rowAttrs...).Label(preCopy.Name)
+									rowBtn.Children(func() {
+										ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
+											ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+												ui.Text(agentsPresetLabel(preCopy)).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.SingleLine(true))
+												if preCopy.Vendor != "" && !strings.EqualFold(preCopy.Vendor, preCopy.Name) {
+													uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, preCopy.Vendor)
+												}
+											})
+
+											ui.Text(ep).Style(style.FontSize(p.FS(10)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.SingleLine(true)).Direction(ui.LeftToRight)
+										})
+										uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.T("t_shared_ep_relay_pick_tag"))
+									})
+									rowBtn.OnClick(uikit.Action(func() {
+										*target.BaseURL = ep
+										if target.Name != nil {
+											*target.Name = agentsPresetLabel(preCopy)
+										}
+										if dm := pickPresetModel(preCopy, target.Protocol); dm != "" {
+											*target.Model = dm
+										}
+										if target.FastModel != nil {
+											if fm := strings.TrimSpace(preCopy.FastModels[target.Protocol]); fm != "" {
+												*target.FastModel = fm
+											}
+										}
+										if target.WireAPI != nil && preCopy.WireAPI != "" {
+											*target.WireAPI = preCopy.WireAPI
+										}
+										if target.OnURLChanged != nil {
+											target.OnURLChanged()
+										}
+										st.PickerOpen = false
+										st.FetchResult = nil
+										st.FetchErr = ""
+										st.ProbeResult = nil
+										m.bumpEndpointTools(st)
+										m.toast(i18n.T("t_shared_ep_relay_applied"), agentsPresetLabel(preCopy), "success")
+									}))
+								}
+							})
 						})
-					})
-				}
+					}
+				})
 			})
 		}
 
 		// 探活结果横幅
+
 		if st.ProbeResult != nil {
 			pr := st.ProbeResult
 			bg, fg, brd := p.DangerSoft, p.Danger, p.Danger.Alpha(0.35)
@@ -260,55 +302,68 @@ func (m *Module) renderEndpointToolbar(c *ui.Context, p uikit.Palette, st *endpo
 					"ms":   pr.LatencyMs,
 				})
 			}
-			ui.Row(c).FillWidth().Padding(6, 9).Gap(6).Radius(7).Background(bg).Border(1, brd).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, icon).Size(12.5, 12.5).TextColor(fg).Shrink(0)
-				ui.Text(c, summary).Selectable().FontSize(p.FS(11)).TextColor(fg).Grow(1)
+
+			ui.Row().Style(style.Width(style.Fill), style.Padding(6, 9), style.Gap(6), style.Radius(7), style.Background(bg), style.BorderWidth(1), style.BorderColor(brd), style.Align(style.Center)).Children(func() {
+
+				ui.Icon(icon).Style(uikit.SizeAttr(12.5, 12.5), style.TextColor(fg), style.NoShrink(true))
+
+				ui.Text(summary).Selectable().Style(style.FontSize(p.FS(11)), style.TextColor(fg), style.Grow(1))
 			})
 		}
 
 		if st.FetchErr != "" {
-			ui.Row(c).FillWidth().Padding(6, 9).Gap(6).Radius(7).Background(p.DangerSoft).Border(1, p.Danger.Alpha(0.35)).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, uikit.IconAlert).Size(12.5, 12.5).TextColor(p.Danger).Shrink(0)
-				ui.Text(c, st.FetchErr).Selectable().FontSize(p.FS(11)).TextColor(p.Danger).Grow(1)
+
+			ui.Row().Style(style.Width(style.Fill), style.Padding(6, 9), style.Gap(6), style.Radius(7), style.Background(p.DangerSoft), style.BorderWidth(1), style.BorderColor(p.Danger.Alpha(0.35)), style.Align(style.Center)).Children(func() {
+
+				ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(12.5, 12.5), style.TextColor(p.Danger), style.NoShrink(true))
+
+				ui.Text(st.FetchErr).Selectable().Style(style.FontSize(p.FS(11)), style.TextColor(p.Danger), style.Grow(1))
 			})
 		}
 
 		if st.FetchResult != nil && len(st.FetchResult.Models) > 0 {
 			models := st.FetchResult.Models
-			mq := strings.ToLower(strings.TrimSpace(st.ModelQuery))
-			visible := make([]fetchedModelItem, 0, len(models))
-			for _, item := range models {
-				if mq == "" || strings.Contains(strings.ToLower(item.ID+" "+item.DisplayName), mq) {
-					visible = append(visible, item)
-				}
-			}
+			mqSig := uikit.BindString(&st.ModelQuery)
 
-			ui.Column(c).FillWidth().Gap(5).Children(func() {
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-					uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.Tf("t_shared_ep_models_found", i18n.Args{
+			ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center), style.Wrap(true)).Children(func() {
+					uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_shared_ep_models_found", i18n.Args{
 						"count": len(models),
 						"ms":    st.FetchResult.LatencyMs,
 					}))
-					ui.Text(c, i18n.T("t_shared_ep_models_click_hint")).FontSize(p.FS(10.5)).TextColor(p.TextMuted)
-					ui.Spacer(c)
+
+					ui.Text(i18n.T("t_shared_ep_models_click_hint")).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted))
+					ui.Spacer()
 					if len(models) > 10 {
-						ui.Row(c).Width(150).Height(24).Padding(0, 7).Gap(4).Radius(6).Background(p.Input).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
-							ui.Icon(c, uikit.IconSearch).Size(11, 11).TextColor(p.TextMuted).Shrink(0)
-							ui.TextInputBase(c.Key(keyPrefix+"mq"), &st.ModelQuery).Grow(1).MinWidth(0).
-								FontSize(p.FS(10.5)).TextColor(p.Text).
-								Placeholder(i18n.T("t_shared_ep_model_filter_ph")).Label(i18n.T("t_shared_ep_model_filter_ph"))
+						ui.Row().Style(style.Width(150), style.Height(24), style.Padding(0, 7), style.Gap(4), style.Radius(6), style.Background(p.Input), style.BorderWidth(1), style.BorderColor(p.Border), style.Align(style.Center)).Children(func() {
+							ui.Icon(uikit.IconSearch).Style(uikit.SizeAttr(11, 11), style.TextColor(p.TextMuted), style.NoShrink(true))
+							ui.TextInputBase(mqSig).
+								Placeholder(i18n.T("t_shared_ep_model_filter_ph")).
+								Key(keyPrefix+"mq").
+								Style(style.Grow(1), style.MinWidth(0), style.FontSize(p.FS(10.5)), style.TextColor(p.Text)).
+								Label(i18n.T("t_shared_ep_model_filter_ph"))
 						})
 					}
 				})
-				limit := min(len(visible), 32)
-				ui.Row(c).FillWidth().Gap(5).Wrap().Direction(ui.LeftToRight).Children(func() {
-					for _, item := range visible[:limit] {
-						mID := item.ID
-						selected := strings.EqualFold(strings.TrimSpace(*target.Model), mID)
-						if uikit.RenderToggleChip(c, p, keyPrefix+"mod-"+mID, mID, selected) {
-							*target.Model = mID
+				ui.DynamicOn(mqSig.Get, func(rawQuery string) {
+					mq := strings.ToLower(strings.TrimSpace(rawQuery))
+					visible := make([]fetchedModelItem, 0, len(models))
+					for _, item := range models {
+						if mq == "" || strings.Contains(strings.ToLower(item.ID+" "+item.DisplayName), mq) {
+							visible = append(visible, item)
 						}
 					}
+					limit := min(len(visible), 32)
+					ui.Row().Style(style.Width(style.Fill), style.Gap(5), style.Wrap(true)).Direction(ui.LeftToRight).Children(func() {
+						for _, item := range visible[:limit] {
+							mID := item.ID
+							selected := strings.EqualFold(strings.TrimSpace(*target.Model), mID)
+							uikit.RenderToggleChip(p, keyPrefix+"mod-"+mID, mID, selected, func() {
+								*target.Model = mID
+								m.bumpEndpointTools(st)
+							})
+						}
+					})
 				})
 			})
 		}
@@ -384,6 +439,7 @@ func (m *Module) fetchModelsAsync(st *endpointToolState, proto appcfg.Protocol, 
 		}
 		st.FetchingModels = false
 		st.FetchResult = &endpointFetchResult{Models: demoModels, LatencyMs: 42, UsedURL: urlStr}
+		m.bumpEndpointTools(st)
 		return
 	}
 
@@ -399,14 +455,17 @@ func (m *Module) fetchModelsAsync(st *endpointToolState, proto appcfg.Protocol, 
 			st.FetchingModels = false
 			if err != nil {
 				st.FetchErr = err.Error()
+				m.bumpEndpointTools(st)
 				return
 			}
 			if len(res.Models) == 0 {
 				st.FetchErr = i18n.T("t_shared_ep_err_no_models")
+				m.bumpEndpointTools(st)
 				return
 			}
 			cp := res
 			st.FetchResult = &cp
+			m.bumpEndpointTools(st)
 		})
 	}()
 }
@@ -418,6 +477,7 @@ func (m *Module) probeEndpointAsync(st *endpointToolState, proto appcfg.Protocol
 			OK:     false,
 			Detail: i18n.T("t_shared_ep_err_missing_url"),
 		}
+		m.bumpEndpointTools(st)
 		return
 	}
 	st.ProbeSeq++
@@ -433,6 +493,7 @@ func (m *Module) probeEndpointAsync(st *endpointToolState, proto appcfg.Protocol
 			LatencyMs:  88,
 			UsedURL:    urlStr,
 		}
+		m.bumpEndpointTools(st)
 		return
 	}
 
@@ -448,6 +509,7 @@ func (m *Module) probeEndpointAsync(st *endpointToolState, proto appcfg.Protocol
 			st.Probing = false
 			cp := res
 			st.ProbeResult = &cp
+			m.bumpEndpointTools(st)
 		})
 	}()
 }

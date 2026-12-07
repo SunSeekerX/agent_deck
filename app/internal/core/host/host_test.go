@@ -18,7 +18,6 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
-	"github.com/egoist/mygo/ui"
 )
 
 type minimalFeature struct {
@@ -28,29 +27,29 @@ type minimalFeature struct {
 	inited  int
 }
 
-func (f *minimalFeature) ID() ModuleID                          { return f.id }
-func (f *minimalFeature) Meta() ModuleMeta                      { return f.meta }
-func (f *minimalFeature) Init(_ HostContext) error              { f.inited++; return f.initErr }
-func (f *minimalFeature) Render(_ *ui.Context, _ uikit.Palette) {}
+func (f *minimalFeature) ID() ModuleID             { return f.id }
+func (f *minimalFeature) Meta() ModuleMeta         { return f.meta }
+func (f *minimalFeature) Init(_ HostContext) error { f.inited++; return f.initErr }
+func (f *minimalFeature) Render(_ uikit.Palette)   {}
 
 type fullFeature struct {
 	minimalFeature
-	events          *[]string
-	overlayID       string
-	overlayOpen     bool
-	tickCount       int
-	lastTick        time.Time
-	cmds            []CommandAction
-	consumeShortcut bool
-	lastPayload     any
-	quitBlocker     *QuitBlocker
-	shutdownErr     error
-	unsavedDrafts   bool
+	events           *[]string
+	overlayID        string
+	overlayOpen      bool
+	tickCount        int
+	lastTick         time.Time
+	cmds             []CommandAction
+	consumeShortcut  bool
+	lastPayload      any
+	quitBlocker      *QuitBlocker
+	shutdownErr      error
+	unsavedDrafts    bool
 	beforeRestoreErr error
-	restoredHub     *storage.Hub
+	restoredHub      *storage.Hub
 }
 
-func (f *fullFeature) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, uikit.Palette]) {
+func (f *fullFeature) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 	stack.Register(OverlaySpec{
 		ID:     f.overlayID,
 		Kind:   uistore.OverlayModal,
@@ -59,7 +58,7 @@ func (f *fullFeature) RegisterOverlays(stack *uistore.OverlayStack[*ui.Context, 
 			f.overlayOpen = false
 			return true
 		},
-		Render: func(_ *ui.Context, _ uikit.Palette) {},
+		Render: func(_ uikit.Palette) {},
 	})
 }
 
@@ -77,8 +76,8 @@ func (f *fullFeature) OnTick(now time.Time, tickCount int) {
 	f.lastTick = now
 	f.tickCount = tickCount
 }
-func (f *fullFeature) Commands() []CommandAction         { return f.cmds }
-func (f *fullFeature) HandleShortcut(_ *ui.Context) bool { return f.consumeShortcut }
+func (f *fullFeature) Commands() []CommandAction { return f.cmds }
+func (f *fullFeature) HandleShortcut() bool      { return f.consumeShortcut }
 func (f *fullFeature) OnNavigate(payload any) {
 	f.lastPayload = payload
 	*f.events = append(*f.events, string(f.id)+":nav")
@@ -235,7 +234,7 @@ func TestFeatureRegistryOrderReplaceAndCapabilities(t *testing.T) {
 	if len(cmds) != 2 || cmds[0].ID != "agents.reload" || cmds[1].ID != "disk.scan" {
 		t.Fatalf("CollectCommands mismatch: %+v", cmds)
 	}
-	if !reg.DispatchShortcut(nil) {
+	if !reg.DispatchShortcut() {
 		t.Fatalf("expected DispatchShortcut to return true")
 	}
 	if !reg.HasUnsavedDrafts() {
@@ -410,6 +409,49 @@ func TestServiceStoreTypedRegistration(t *testing.T) {
 	var _ samplePort
 }
 
+func TestCommandActionBilingualSearchPreviewAndNewPorts(t *testing.T) {
+	previewed := false
+	canceled := false
+	items := []CommandAction{
+		{
+			ID:                  "term.split_h",
+			Category:            "action",
+			Title:               "Split Horizontal",
+			LanguageNeutralName: "Split Pane Right",
+			Keywords:            "pane terminal",
+			Priority:            50,
+			OnPreview:           func() { previewed = true },
+			OnCancelPreview:     func() { canceled = true },
+		},
+		{
+			ID:                  "theme.nord",
+			Category:            "action",
+			Title:               "Nord Theme",
+			LanguageNeutralName: "Switch Color Scheme Nord",
+			Priority:            40,
+		},
+	}
+
+	hits := FilterAndRankCommands(items, "action", "spr", 10)
+	if len(hits) != 1 || hits[0].ID != "term.split_h" {
+		t.Fatalf("expected bilingual LanguageNeutralName fuzzy match for spr, got %+v", hits)
+	}
+	hits[0].OnPreview()
+	hits[0].OnCancelPreview()
+	if !previewed || !canceled {
+		t.Fatalf("expected OnPreview and OnCancelPreview callbacks invoked")
+	}
+
+	if TaskbarProgressNone != 0 || TaskbarProgressNormal != 1 || TaskbarProgressError != 2 ||
+		TaskbarProgressIndeterminate != 3 || TaskbarProgressPaused != 4 {
+		t.Fatalf("unexpected TaskbarProgressState constants")
+	}
+
+	var _ WindowControlPort
+	var _ TerminalCommandDispatchPort
+	var _ JumpListTaskItem
+}
+
 func TestHostLayerBoundaryAndNoHardcodedCJK(t *testing.T) {
 	entries, err := os.ReadDir(".")
 	if err != nil {
@@ -456,5 +498,99 @@ func TestHostLayerBoundaryAndNoHardcodedCJK(t *testing.T) {
 			}
 			return true
 		})
+	}
+}
+
+type smartTickFeature struct {
+	minimalFeature
+	needFn func(time.Time, uint64) bool
+	ticks  int
+}
+
+func (f *smartTickFeature) OnTick(_ time.Time, _ int) { f.ticks++ }
+func (f *smartTickFeature) NeedsUITick(now time.Time, tick uint64) bool {
+	if f.needFn != nil {
+		return f.needFn(now, tick)
+	}
+	return false
+}
+
+func TestRegistrySnapshotsTickPlanAndCommandPaletteCache(t *testing.T) {
+	reg := NewFeatureRegistry()
+	v0 := reg.Version()
+	sf := &smartTickFeature{
+		minimalFeature: minimalFeature{id: ModuleGateway, meta: ModuleMeta{ID: ModuleGateway, Group: GroupAgents, Label: "GW"}},
+		needFn:         func(_ time.Time, tick uint64) bool { return tick%3 == 0 },
+	}
+	reg.Register(sf)
+	if reg.Version() <= v0 {
+		t.Fatalf("expected registry Version() to increment after Register")
+	}
+
+	now := time.Now()
+	// Hidden tray mode: tick 1 skips, tick 3 triggers silent tick due to TickNeedChecker, tick 10 triggers silent reduced tick
+	if mode, _ := reg.PlanBackgroundTick(now, 1, false, false); mode != TickSkip {
+		t.Fatalf("hidden idle tick 1: mode=%v, want TickSkip", mode)
+	}
+	if mode, unchecked := reg.PlanBackgroundTick(now, 3, false, false); mode != TickSilent || unchecked {
+		t.Fatalf("hidden active tick 3: mode=%v unchecked=%v, want TickSilent/false", mode, unchecked)
+	}
+	if mode, unchecked := reg.PlanBackgroundTick(now, 10, false, false); mode != TickSilent || !unchecked {
+		t.Fatalf("hidden tick 10: mode=%v unchecked=%v, want TickSilent/true", mode, unchecked)
+	}
+
+	// Visible mode: tick 1 skips (0 GPU repaints!), tick 3 triggers TickUI, tick 10 triggers TickAwakeOnly
+	if mode, _ := reg.PlanBackgroundTick(now, 1, true, false); mode != TickSkip {
+		t.Fatalf("visible idle tick 1: mode=%v, want TickSkip", mode)
+	}
+	if mode, _ := reg.PlanBackgroundTick(now, 3, true, false); mode != TickUI {
+		t.Fatalf("visible due tick 3: mode=%v, want TickUI", mode)
+	}
+	if mode, _ := reg.PlanBackgroundTick(now, 10, true, false); mode != TickAwakeOnly {
+		t.Fatalf("visible idle tick 10: mode=%v, want TickAwakeOnly", mode)
+	}
+	if mode, _ := reg.PlanBackgroundTick(now, 1, true, true); mode != TickUI {
+		t.Fatalf("visible awake timer tick 1: mode=%v, want TickUI", mode)
+	}
+
+	reg.DispatchTickIfNeeded(now, 1, true)
+	reg.DispatchTickIfNeeded(now, 3, true)
+	if sf.ticks != 1 {
+		t.Fatalf("DispatchTickIfNeeded dispatched %d times, want 1", sf.ticks)
+	}
+
+	// CommandPaletteCache memoizes collection & ranking
+	var cache CommandPaletteCache
+	collectCalls := 0
+	collect := func() []CommandAction {
+		collectCalls++
+		return []CommandAction{
+			{ID: "a1", Category: "action", Title: "Alpha Action", Priority: 10},
+			{ID: "m1", Category: "module", Title: "Beta Module", Priority: 20},
+		}
+	}
+	h1 := cache.Resolve("en", false, reg.Version(), "all", "", 60, collect)
+	h2 := cache.Resolve("en", false, reg.Version(), "all", "", 60, collect)
+	if collectCalls != 1 || len(h1) != 2 || len(h2) != 2 {
+		t.Fatalf("expected 1 collect call across identical frames, got %d", collectCalls)
+	}
+	h3 := cache.Resolve("en", false, reg.Version(), "action", "alpha", 60, collect)
+	if collectCalls != 1 || len(h3) != 1 || h3[0].ID != "a1" {
+		t.Fatalf("expected query change to reuse collected items (calls=%d, hits=%+v)", collectCalls, h3)
+	}
+	cache.Invalidate()
+	_ = cache.Resolve("en", false, reg.Version(), "all", "", 60, collect)
+	if collectCalls != 2 {
+		t.Fatalf("expected Invalidate to force re-collect, got calls=%d", collectCalls)
+	}
+
+	// ParseFileLocationSpec & SplitJumpArgs
+	p, line, col := ParseFileLocationSpec(`D:\proj\main.go:42:7`)
+	if line != 42 || col != 7 || !strings.HasSuffix(strings.ReplaceAll(p, `\`, `/`), "main.go") {
+		t.Fatalf("ParseFileLocationSpec unexpected: path=%q line=%d col=%d", p, line, col)
+	}
+	args := SplitJumpArgs(`term new-tab -p "PowerShell 7"`)
+	if len(args) != 4 || args[3] != "PowerShell 7" {
+		t.Fatalf("SplitJumpArgs unexpected: %#v", args)
 	}
 }

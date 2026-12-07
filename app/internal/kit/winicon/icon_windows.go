@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"errors"
 	"image"
-	"image/color"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -219,23 +218,25 @@ func hiconToPNG(hIcon uintptr) ([]byte, error) {
 	}
 
 	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			off := (y*w + x) * 4
-			b, g, r, a := pixels[off], pixels[off+1], pixels[off+2], pixels[off+3]
-			if !hasAlpha {
-				if len(maskPixels) == len(pixels) && maskPixels[off] > 127 {
-					a = 0
-				} else {
-					a = 255
-				}
+	pix := img.Pix
+	for off := 0; off < len(pixels); off += 4 {
+		b, g, r, a := pixels[off], pixels[off+1], pixels[off+2], pixels[off+3]
+		if !hasAlpha {
+			if len(maskPixels) == len(pixels) && maskPixels[off] > 127 {
+				a = 0
+			} else {
+				a = 255
 			}
-			img.SetNRGBA(x, y, color.NRGBA{R: r, G: g, B: b, A: a})
 		}
+		pix[off] = r
+		pix[off+1] = g
+		pix[off+2] = b
+		pix[off+3] = a
 	}
 
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	enc := png.Encoder{CompressionLevel: png.NoCompression}
+	if err := enc.Encode(&buf, img); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -257,12 +258,21 @@ func splitIconPathIndex(spec string) (string, int) {
 	return s, idx
 }
 
-// IconPNGCache 为可视行按需异步提取的 Windows 本机图标提供并发安全有界内存缓存。
+const iconWorkerCount = 4
+
+type iconExtractJob struct {
+	key     string
+	onReady func(pathSpec string, pngBytes []byte)
+}
+
+// IconPNGCache 为可视行按需异步提取的 Windows 本机图标提供并发安全有界内存缓存与有界工作协程池。
 type IconPNGCache struct {
 	mu       sync.RWMutex
 	entries  map[string][]byte
 	failed   map[string]bool
 	inflight map[string]bool
+	queue    []iconExtractJob
+	workers  int
 	maxItems int
 }
 
@@ -275,11 +285,12 @@ func NewIconPNGCache(maxItems int) *IconPNGCache {
 		entries:  make(map[string][]byte, 64),
 		failed:   make(map[string]bool, 64),
 		inflight: make(map[string]bool, 16),
+		queue:    make([]iconExtractJob, 0, 32),
 		maxItems: maxItems,
 	}
 }
 
-// GetOrSchedule 非阻塞查询已缓存图标 PNG；未命中时在后台协程提取并在完成后触发 onReady 回调。
+// GetOrSchedule 非阻塞查询已缓存图标 PNG；未命中时投递至有界后台工作池提取并在完成后触发 onReady 回调。
 func (c *IconPNGCache) GetOrSchedule(pathSpec string, onReady func(pathSpec string, pngBytes []byte)) ([]byte, bool) {
 	key := strings.TrimSpace(pathSpec)
 	if key == "" {
@@ -301,27 +312,51 @@ func (c *IconPNGCache) GetOrSchedule(pathSpec string, onReady func(pathSpec stri
 		c.mu.Unlock()
 		return b, true
 	}
-	if c.failed[key] || c.inflight[key] || len(c.entries) >= c.maxItems {
+	maxQueue := max(c.maxItems, 64)
+	if c.failed[key] || c.inflight[key] || len(c.entries) >= c.maxItems || len(c.queue) >= maxQueue {
 		c.mu.Unlock()
 		return nil, false
 	}
 	c.inflight[key] = true
+	c.queue = append(c.queue, iconExtractJob{key: key, onReady: onReady})
+	if c.workers < iconWorkerCount {
+		c.workers++
+		go c.runWorker()
+	}
 	c.mu.Unlock()
+	return nil, false
+}
 
-	go func() {
-		pngBytes, err := ExtractIconPNG(key)
+func (c *IconPNGCache) runWorker() {
+	for {
 		c.mu.Lock()
-		delete(c.inflight, key)
-		if err != nil || len(pngBytes) == 0 {
-			c.failed[key] = true
+		if len(c.queue) == 0 {
+			c.workers--
 			c.mu.Unlock()
 			return
 		}
-		c.entries[key] = pngBytes
-		c.mu.Unlock()
-		if onReady != nil {
-			onReady(key, pngBytes)
+		job := c.queue[0]
+		c.queue[0] = iconExtractJob{}
+		c.queue = c.queue[1:]
+		if len(c.queue) == 0 {
+			c.queue = c.queue[:0]
 		}
-	}()
-	return nil, false
+		c.mu.Unlock()
+
+		pngBytes, err := ExtractIconPNG(job.key)
+		c.mu.Lock()
+		delete(c.inflight, job.key)
+		if err != nil || len(pngBytes) == 0 {
+			c.failed[job.key] = true
+			c.mu.Unlock()
+			continue
+		}
+		if len(c.entries) < c.maxItems {
+			c.entries[job.key] = pngBytes
+		}
+		c.mu.Unlock()
+		if job.onReady != nil {
+			job.onReady(job.key, pngBytes)
+		}
+	}
 }

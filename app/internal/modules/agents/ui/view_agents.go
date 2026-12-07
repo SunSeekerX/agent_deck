@@ -12,6 +12,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -39,6 +40,7 @@ func (m *Module) resetAgentFilters() {
 	m.agentRunningOnly = false
 	m.agentUpdatableOnly = false
 	m.setQuery("")
+	m.bumpList()
 }
 
 func (m *Module) hasActiveAgentFilters() bool {
@@ -131,16 +133,20 @@ func (m *Module) FilteredAgents() []registry.DiscoveredAgent {
 	return out
 }
 
-func (m *Module) renderSystemFilterChip(c *ui.Context, p uikit.Palette, key, envID, label string, active bool) bool {
-	btn := ui.ButtonBase(c.Key(key)).Height(26).Padding(0, 9).Radius(99).
-		AlignItems(ui.Center).Gap(5).Cursor(ui.CursorPointer).Label(label).Shrink(0)
-	if active {
-		btn.Background(p.AccentSoft).Border(1, p.AccentBorder)
-	} else if btn.Hovered() {
-		btn.Background(p.SurfaceSub).Border(1, p.BorderStrong)
-	} else {
-		btn.Background(p.Card).Border(1, p.Border)
+func (m *Module) renderSystemFilterChip(p uikit.Palette, key, envID, label string, active bool, onClick func()) {
+	attrs := []s.Attr{
+		s.Height(26), s.Padding(0, 9), s.Radius(99), s.Align(s.Center), s.Gap(5),
+		s.Cursor(s.CursorPointer), s.NoShrink(true), s.BorderWidth(1),
 	}
+	if active {
+		attrs = append(attrs, s.Background(p.AccentSoft), s.BorderColor(p.AccentBorder))
+	} else {
+		attrs = append(attrs,
+			s.Background(p.Card), s.BorderColor(p.Border),
+			s.Hover(s.Background(p.SurfaceSub), s.BorderColor(p.BorderStrong)),
+		)
+	}
+	btn := ui.ButtonBase().Key(key).Style(attrs...).Label(label)
 	fg := p.TextSecondary
 	weight := 500
 	if active {
@@ -149,257 +155,382 @@ func (m *Module) renderSystemFilterChip(c *ui.Context, p uikit.Palette, key, env
 	}
 	btn.Children(func() {
 		if envID == "" || envID == "all" {
-			ui.Icon(c, uikit.IconGlobe).Size(12, 12).TextColor(fg).Shrink(0)
+			ui.Icon(uikit.IconGlobe).Style(uikit.SizeAttr(12, 12), s.TextColor(fg), s.NoShrink(true))
 		} else {
-			uikit.RenderOSIcon(c, p, m.resolveEnvOSFamily(envID, label), 12, fg)
+			uikit.RenderOSIcon(p, m.resolveEnvOSFamily(envID, label), 12, fg)
 		}
-		ui.Text(c, label).FontSize(p.FS(11.5)).FontWeight(p.FW(weight)).FontFeatures("tnum").TextColor(fg).SingleLine()
+		ui.Text(label).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(weight))), s.FontFeatures("tnum"), s.TextColor(fg), s.SingleLine(true))
 	})
-	return btn.Clicked()
+	if onClick != nil {
+		btn.OnClick(m.listRev.Action(onClick))
+	}
 }
 
-func (m *Module) renderAgentsModule(c *ui.Context, p uikit.Palette) {
-	items := m.FilteredAgents()
-	installedTotal := m.installedAgentCount()
+type agentsHeaderKey struct {
+	listRev        uint64
+	versionRev     uint64
+	envFilter      string
+	agentFilter    string
+	formFilter     string
+	coreOnly       bool
+	runningOnly    bool
+	updatableOnly  bool
+	query          string
+	scanning       bool
+	verChecking    bool
+	agentCount     int
+	reloadBannerID string
+}
 
-	var inEnvTotal, inEnvApp, inEnvCLI, inEnvExt, inEnvCore, inEnvRunning, inEnvUpdatable int
-	for _, ag := range m.agents {
-		if !ag.Installed || !matchesEnvFilter(ag.Env.ID, m.agentEnvFilter) {
-			continue
-		}
-		inEnvTotal++
-		if matchesAgentFormFilter(ag, "app") {
-			inEnvApp++
-		}
-		if matchesAgentFormFilter(ag, "cli") {
-			inEnvCLI++
-		}
-		if matchesAgentFormFilter(ag, "ext") {
-			inEnvExt++
-		}
-		if ag.Spec.Tier == registry.TierCore {
-			inEnvCore++
-		}
-		if ag.Running {
-			inEnvRunning++
-		}
-		if info, ok := m.versionInfoForAgent(ag); ok && info.HasUpdate {
-			inEnvUpdatable++
-		}
-	}
+type agentsBodyKey struct {
+	listRev       uint64
+	versionRev    uint64
+	envFilter     string
+	agentFilter   string
+	formFilter    string
+	coreOnly      bool
+	runningOnly   bool
+	updatableOnly bool
+	query         string
+	viewMode      appcfg.ViewMode
+	cols          int
+	agentCount    int
+}
 
-	ui.Column(c).Grow(1).MinHeight(0).Padding(12, 16).Gap(10).Children(func() {
-		m.renderPendingReloadBanner(c, p)
-		ui.Column(c).Gap(6).Children(func() {
-			// 第 1 行：系统/环境筛选 + 版本检查 + 自定义配置 + 支持的 Agent 目录入口
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-				ui.Text(c, i18n.T("t_agents_sysfilter_label")).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Shrink(0)
-				if m.renderSystemFilterChip(c, p, "sys-all", "all",
-					i18n.Tf("t_agents_sysfilter_all", i18n.Args{"count": installedTotal}), m.agentEnvFilter == "all") {
-					m.agentEnvFilter = "all"
-					m.agentFilter = "all"
-					m.trackFeature(telemetry.CategoryClick, "agents.filter.system", string(host.ModuleAgents), map[string]string{"env": "all"})
+func (m *Module) renderAgentsModule(p uikit.Palette) {
+	winSize := ui.Current().Size()
+
+	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Padding(12, 16), s.Gap(10)).Children(func() {
+		// 顶部待重载横幅 + 双行正交筛选栏（仅本模块状态或搜索词变动时刷新，无关 BumpUI 零重建）
+		ui.DynamicOn(func() agentsHeaderKey {
+			m.listRev.Track()
+			m.versionRev.Track()
+			uikit.TrackQuery()
+			bannerID := ""
+			if m.pendingReloadPlan != nil && (m.pendingReloadPlan.RequiredBlockingCount() > 0 || len(m.pendingReloadPlan.ProbeErrors) > 0) {
+				bannerID = m.pendingReloadPlan.AgentID + ":" + fmt.Sprintf("%d:%d", m.pendingReloadPlan.RequiredBlockingCount(), len(m.pendingReloadPlan.ProbeErrors))
+			}
+			return agentsHeaderKey{
+				listRev:        m.listRev.Peek(),
+				versionRev:     m.versionRev.Peek(),
+				envFilter:      m.agentEnvFilter,
+				agentFilter:    m.agentFilter,
+				formFilter:     m.agentFormFilter,
+				coreOnly:       m.agentCoreOnly,
+				runningOnly:    m.agentRunningOnly,
+				updatableOnly:  m.agentUpdatableOnly,
+				query:          m.query(),
+				scanning:       m.scanning,
+				verChecking:    m.agentVersionChecking,
+				agentCount:     len(m.agents),
+				reloadBannerID: bannerID,
+			}
+		}, func(_ agentsHeaderKey) {
+			items := m.FilteredAgents()
+			installedTotal := m.installedAgentCount()
+
+			var inEnvTotal, inEnvApp, inEnvCLI, inEnvExt, inEnvCore, inEnvRunning, inEnvUpdatable int
+			for _, ag := range m.agents {
+				if !ag.Installed || !matchesEnvFilter(ag.Env.ID, m.agentEnvFilter) {
+					continue
 				}
+				inEnvTotal++
+				if matchesAgentFormFilter(ag, "app") {
+					inEnvApp++
+				}
+				if matchesAgentFormFilter(ag, "cli") {
+					inEnvCLI++
+				}
+				if matchesAgentFormFilter(ag, "ext") {
+					inEnvExt++
+				}
+				if ag.Spec.Tier == registry.TierCore {
+					inEnvCore++
+				}
+				if ag.Running {
+					inEnvRunning++
+				}
+				if info, ok := m.versionInfoForAgent(ag); ok && info.HasUpdate {
+					inEnvUpdatable++
+				}
+			}
 
-				envs := m.environments()
-				var winEnv *envscan.Environment
-				var wslList []envscan.Environment
-				var sshList []envscan.Environment
-				for i := range envs {
-					env := envs[i]
-					switch env.Kind {
-					case envscan.KindWindows:
-						if winEnv == nil {
-							cp := env
-							winEnv = &cp
+			ui.Column().Style(s.Width(s.Fill), s.Gap(10), s.NoShrink(true)).Children(func() {
+				m.renderPendingReloadBanner(p)
+				ui.Column().Style(s.Gap(6)).Children(func() {
+					// 第 1 行：系统/环境筛选 + 版本检查 + 自定义配置 + 支持的 Agent 目录入口
+					ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+						ui.Text(i18n.T("t_agents_sysfilter_label")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextMuted), s.NoShrink(true))
+						m.renderSystemFilterChip(p, "sys-all", "all",
+							i18n.Tf("t_agents_sysfilter_all", i18n.Args{"count": installedTotal}), m.agentEnvFilter == "all", func() {
+								m.agentEnvFilter = "all"
+								m.agentFilter = "all"
+								m.trackFeature(telemetry.CategoryClick, "agents.filter.system", string(host.ModuleAgents), map[string]string{"env": "all"})
+							})
+
+						envs := m.environments()
+						var winEnv *envscan.Environment
+						var wslList []envscan.Environment
+						var sshList []envscan.Environment
+						for i := range envs {
+							env := envs[i]
+							switch env.Kind {
+							case envscan.KindWindows:
+								if winEnv == nil {
+									cp := env
+									winEnv = &cp
+								}
+							case envscan.KindWSL:
+								wslList = append(wslList, env)
+							case envscan.KindSSH:
+								sshList = append(sshList, env)
+							}
 						}
-					case envscan.KindWSL:
-						wslList = append(wslList, env)
-					case envscan.KindSSH:
-						sshList = append(sshList, env)
-					}
-				}
 
-				if winEnv != nil || m.agentCountInEnv("windows") > 0 {
-					winCnt := m.agentCountInEnv("windows")
-					winID := "windows"
-					winLbl := i18n.Tf("t_agents_sysfilter_windows", i18n.Args{"count": winCnt})
-					if winEnv != nil {
-						winID = winEnv.ID
-						winLbl = fmt.Sprintf("%s (%d)", shortEnvChipLabel(*winEnv), winCnt)
-					}
-					winActive := m.agentEnvFilter == "windows" || (winEnv != nil && m.agentEnvFilter == winEnv.ID)
-					if m.renderSystemFilterChip(c, p, "sys-win", winID, winLbl, winActive) {
-						m.agentEnvFilter = winID
-						m.agentFilter = "all"
-						m.trackFeature(telemetry.CategoryClick, "agents.filter.system", string(host.ModuleAgents), map[string]string{"env": "windows"})
-					}
-				}
-
-				if len(wslList) == 1 {
-					we := wslList[0]
-					cnt := m.agentCountInEnv(we.ID)
-					lbl := fmt.Sprintf("%s (%d)", shortEnvChipLabel(we), cnt)
-					active := m.agentEnvFilter == we.ID || m.agentEnvFilter == "wsl"
-					if m.renderSystemFilterChip(c, p, "sys-"+we.ID, we.ID, lbl, active) {
-						m.agentEnvFilter = we.ID
-						m.agentFilter = "all"
-						m.trackFeature(telemetry.CategoryClick, "agents.filter.system", string(host.ModuleAgents), map[string]string{"env": "wsl"})
-					}
-				} else if len(wslList) > 1 {
-					wslTotal := m.agentCountInEnv("wsl")
-					if m.renderSystemFilterChip(c, p, "sys-wsl-all", "wsl",
-						i18n.Tf("t_agents_sysfilter_all_wsl", i18n.Args{"count": wslTotal}), m.agentEnvFilter == "wsl") {
-						m.agentEnvFilter = "wsl"
-						m.agentFilter = "all"
-					}
-					shown := 0
-					for _, we := range wslList {
-						cnt := m.agentCountInEnv(we.ID)
-						if cnt == 0 && m.agentEnvFilter != we.ID {
-							continue
+						if winEnv != nil || m.agentCountInEnv("windows") > 0 {
+							winCnt := m.agentCountInEnv("windows")
+							winID := "windows"
+							winLbl := i18n.Tf("t_agents_sysfilter_windows", i18n.Args{"count": winCnt})
+							if winEnv != nil {
+								winID = winEnv.ID
+								winLbl = fmt.Sprintf("%s (%d)", shortEnvChipLabel(*winEnv), winCnt)
+							}
+							winActive := m.agentEnvFilter == "windows" || (winEnv != nil && m.agentEnvFilter == winEnv.ID)
+							m.renderSystemFilterChip(p, "sys-win", winID, winLbl, winActive, func() {
+								m.agentEnvFilter = winID
+								m.agentFilter = "all"
+								m.trackFeature(telemetry.CategoryClick, "agents.filter.system", string(host.ModuleAgents), map[string]string{"env": "windows"})
+							})
 						}
-						if shown >= 3 && m.agentEnvFilter != we.ID {
-							continue
+
+						if len(wslList) == 1 {
+							we := wslList[0]
+							cnt := m.agentCountInEnv(we.ID)
+							lbl := fmt.Sprintf("%s (%d)", shortEnvChipLabel(we), cnt)
+							active := m.agentEnvFilter == we.ID || m.agentEnvFilter == "wsl"
+							m.renderSystemFilterChip(p, "sys-"+we.ID, we.ID, lbl, active, func() {
+								m.agentEnvFilter = we.ID
+								m.agentFilter = "all"
+								m.trackFeature(telemetry.CategoryClick, "agents.filter.system", string(host.ModuleAgents), map[string]string{"env": "wsl"})
+							})
+						} else if len(wslList) > 1 {
+							wslTotal := m.agentCountInEnv("wsl")
+							m.renderSystemFilterChip(p, "sys-wsl-all", "wsl",
+								i18n.Tf("t_agents_sysfilter_all_wsl", i18n.Args{"count": wslTotal}), m.agentEnvFilter == "wsl", func() {
+									m.agentEnvFilter = "wsl"
+									m.agentFilter = "all"
+								})
+							shown := 0
+							for _, we := range wslList {
+								weCopy := we
+								cnt := m.agentCountInEnv(weCopy.ID)
+								if cnt == 0 && m.agentEnvFilter != weCopy.ID {
+									continue
+								}
+								if shown >= 3 && m.agentEnvFilter != weCopy.ID {
+									continue
+								}
+								shown++
+								lbl := fmt.Sprintf("%s (%d)", shortEnvChipLabel(weCopy), cnt)
+								m.renderSystemFilterChip(p, "sys-"+weCopy.ID, weCopy.ID, lbl, m.agentEnvFilter == weCopy.ID, func() {
+									m.agentEnvFilter = weCopy.ID
+									m.agentFilter = "all"
+								})
+							}
 						}
-						shown++
-						lbl := fmt.Sprintf("%s (%d)", shortEnvChipLabel(we), cnt)
-						if m.renderSystemFilterChip(c, p, "sys-"+we.ID, we.ID, lbl, m.agentEnvFilter == we.ID) {
-							m.agentEnvFilter = we.ID
-							m.agentFilter = "all"
+
+						if len(sshList) > 0 || m.agentCountInEnv("ssh") > 0 {
+							sshCnt := m.agentCountInEnv("ssh")
+							sshActive := m.agentEnvFilter == "ssh" || strings.HasPrefix(strings.ToLower(m.agentEnvFilter), "ssh:")
+							m.renderSystemFilterChip(p, "sys-ssh", "ssh",
+								i18n.Tf("t_agents_sysfilter_ssh", i18n.Args{"count": sshCnt}), sshActive, func() {
+									m.agentEnvFilter = "ssh"
+									m.agentFilter = "all"
+								})
 						}
-					}
-				}
 
-				if len(sshList) > 0 || m.agentCountInEnv("ssh") > 0 {
-					sshCnt := m.agentCountInEnv("ssh")
-					sshActive := m.agentEnvFilter == "ssh" || strings.HasPrefix(strings.ToLower(m.agentEnvFilter), "ssh:")
-					if m.renderSystemFilterChip(c, p, "sys-ssh", "ssh",
-						i18n.Tf("t_agents_sysfilter_ssh", i18n.Args{"count": sshCnt}), sshActive) {
-						m.agentEnvFilter = "ssh"
-						m.agentFilter = "all"
-					}
-				}
+						ui.Spacer()
 
-				ui.Spacer(c)
-				ui.Text(c, i18n.Tn("t_agents_showing_count", len(items), nil)).FontSize(p.FS(11.5)).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-				verBtnLbl := i18n.T("t_agents_ver_check_btn")
-				if m.agentVersionChecking {
-					verBtnLbl = i18n.T("t_agents_ver_checking")
-				}
-				if uikit.RenderPillButton(c, p, "agents-check-ver", uikit.IconRefresh, verBtnLbl, m.agentVersionChecking) {
-					m.checkAgentVersionsAsync(true, false)
-				}
-				if uikit.RenderPillButton(c, p, "agents-custom-cfg", uikit.IconSliders, i18n.T("t_custom_cfg_modal_title"), false) {
-					m.OpenCustomConfigModal(-1)
-				}
-				if uikit.RenderPillButton(c, p, "goto-supported", uikit.IconLayers, i18n.Tf("t_agents_action_supported_catalog", i18n.Args{"count": len(registry.Catalog())}), false) {
-					if m.host != nil {
-						m.host.Navigate(host.ModuleSupported, nil)
-					}
-				}
-			})
+						ui.Text(i18n.Tn("t_agents_showing_count", len(items), nil)).Style(s.FontSize(p.FS(11.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
+						verBtnLbl := i18n.T("t_agents_ver_check_btn")
+						if m.agentVersionChecking {
+							verBtnLbl = i18n.T("t_agents_ver_checking")
+						}
+						uikit.RenderPillButton(p, "agents-check-ver", uikit.IconRefresh, verBtnLbl, m.agentVersionChecking, func() {
+							m.checkAgentVersionsAsync(true, false)
+							m.bumpVersions()
+						})
 
-			// 第 2 行：安装形态 + 主力/运行中/可更新正交筛选
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-				ui.Text(c, i18n.T("t_agents_formfilter_label")).FontSize(p.FS(11)).FontWeight(p.FW(600)).TextColor(p.TextMuted).Shrink(0)
-				formChips := []struct {
-					id    string
-					label string
-				}{
-					{"all", i18n.Tf("t_agents_formfilter_all", i18n.Args{"count": inEnvTotal})},
-					{"app", i18n.Tf("t_agents_formfilter_app", i18n.Args{"count": inEnvApp})},
-					{"cli", i18n.Tf("t_agents_formfilter_cli", i18n.Args{"count": inEnvCLI})},
-					{"ext", i18n.Tf("t_agents_formfilter_ext", i18n.Args{"count": inEnvExt})},
-				}
-				curForm := firstNonEmpty(m.agentFormFilter, "all")
-				for _, fc := range formChips {
-					if uikit.RenderToggleChip(c, p, "ff-"+fc.id, fc.label, curForm == fc.id) {
-						m.agentFormFilter = fc.id
-						m.trackFeature(telemetry.CategoryClick, "agents.filter.form", string(host.ModuleAgents), map[string]string{"form": fc.id})
-					}
-				}
+						uikit.RenderPillButton(p, "agents-custom-cfg", uikit.IconSliders, i18n.T("t_custom_cfg_modal_title"), false, func() {
+							m.OpenCustomConfigModal(-1)
+							m.bumpModal()
+						})
 
-				ui.Box(c).Width(1).Height(14).Background(p.Divider).Shrink(0)
+						uikit.RenderPillButton(p, "goto-supported", uikit.IconLayers, i18n.Tf("t_agents_action_supported_catalog", i18n.Args{"count": registry.CatalogCount()}), false, func() {
+							if m.host != nil {
+								m.host.Navigate(host.ModuleSupported, nil)
+							}
+							uikit.MarkScopedUpdate()
+						})
+					})
 
-				if uikit.RenderToggleChip(c, p, "ft-core",
-					i18n.Tf("t_agents_formfilter_core", i18n.Args{"count": inEnvCore}), m.agentCoreOnly) {
-					m.agentCoreOnly = !m.agentCoreOnly
-				}
-				if uikit.RenderToggleChip(c, p, "ft-run",
-					i18n.Tf("t_agents_formfilter_running", i18n.Args{"count": inEnvRunning}), m.agentRunningOnly) {
-					m.agentRunningOnly = !m.agentRunningOnly
-				}
-				if inEnvUpdatable > 0 || m.agentUpdatableOnly {
-					if uikit.RenderToggleChip(c, p, "ft-upd",
-						i18n.Tf("t_agents_ver_filter_updatable", i18n.Args{"count": inEnvUpdatable}), m.agentUpdatableOnly) {
-						m.agentUpdatableOnly = !m.agentUpdatableOnly
-					}
-				}
-				if m.hasActiveAgentFilters() {
-					if uikit.RenderPillButton(c, p, "ft-reset", uikit.IconRefresh, i18n.T("t_agents_formfilter_reset"), false) {
-						m.resetAgentFilters()
-					}
-				}
+					// 第 2 行：安装形态 + 主力/运行中/可更新正交筛选
+					ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+						ui.Text(i18n.T("t_agents_formfilter_label")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextMuted), s.NoShrink(true))
+						formChips := []struct {
+							id    string
+							label string
+						}{
+							{"all", i18n.Tf("t_agents_formfilter_all", i18n.Args{"count": inEnvTotal})},
+							{"app", i18n.Tf("t_agents_formfilter_app", i18n.Args{"count": inEnvApp})},
+							{"cli", i18n.Tf("t_agents_formfilter_cli", i18n.Args{"count": inEnvCLI})},
+							{"ext", i18n.Tf("t_agents_formfilter_ext", i18n.Args{"count": inEnvExt})},
+						}
+						curForm := firstNonEmpty(m.agentFormFilter, "all")
+						for _, fc := range formChips {
+							fcCopy := fc
+							uikit.RenderToggleChip(p, "ff-"+fcCopy.id, fcCopy.label, curForm == fcCopy.id, func() {
+								m.agentFormFilter = fcCopy.id
+								m.trackFeature(telemetry.CategoryClick, "agents.filter.form", string(host.ModuleAgents), map[string]string{"form": fcCopy.id})
+								m.bumpList()
+							})
+						}
+
+						ui.Box().Style(s.Width(1), s.Height(14), s.Background(p.Divider), s.NoShrink(true))
+
+						uikit.RenderToggleChip(p, "ft-core",
+							i18n.Tf("t_agents_formfilter_core", i18n.Args{"count": inEnvCore}), m.agentCoreOnly, func() {
+								m.agentCoreOnly = !m.agentCoreOnly
+								m.bumpList()
+							})
+
+						uikit.RenderToggleChip(p, "ft-run",
+							i18n.Tf("t_agents_formfilter_running", i18n.Args{"count": inEnvRunning}), m.agentRunningOnly, func() {
+								m.agentRunningOnly = !m.agentRunningOnly
+								m.bumpList()
+							})
+
+						if inEnvUpdatable > 0 || m.agentUpdatableOnly {
+							uikit.RenderToggleChip(p, "ft-upd",
+								i18n.Tf("t_agents_ver_filter_updatable", i18n.Args{"count": inEnvUpdatable}), m.agentUpdatableOnly, func() {
+									m.agentUpdatableOnly = !m.agentUpdatableOnly
+									m.bumpList()
+								})
+						}
+						if m.hasActiveAgentFilters() {
+							uikit.RenderPillButton(p, "ft-reset", uikit.IconRefresh, i18n.T("t_agents_formfilter_reset"), false, func() {
+								m.resetAgentFilters()
+							})
+						}
+					})
+				})
 			})
 		})
 
-		if len(items) == 0 {
-			ui.Column(c).Selectable().Grow(1).Center().Gap(10).Children(func() {
+		// 空态 vs 列表（ScrollView 挂载在 DynamicOn 外部只挂载一次，滚距永不弹回顶部）
+		ui.Show(func() bool {
+			m.listRev.Track()
+			m.versionRev.Track()
+			uikit.TrackQuery()
+			return len(m.FilteredAgents()) == 0
+		}, func() {
+			ui.DynamicOn(func() [2]string {
+				m.listRev.Track()
+				scanFlag := ""
 				if m.scanning {
-					ui.Icon(c, uikit.IconRefresh).Size(28, 28).TextColor(p.Accent)
-					ui.Text(c, i18n.T("t_agents_scanning_title")).FontSize(p.FS(14)).FontWeight(p.FW(700)).TextColor(p.Text)
-					ui.Text(c, firstNonEmpty(m.scanStage, i18n.Tf("t_agents_scanning_desc", i18n.Args{"count": len(registry.Catalog())}))).FontSize(p.FS(12)).TextColor(p.TextSecondary)
-					return
+					scanFlag = "1:" + m.scanStage
 				}
-				ui.Icon(c, uikit.IconAgents).Size(28, 28).TextColor(p.TextMuted)
-				ui.Text(c, i18n.T("t_agents_empty_title")).FontSize(p.FS(13.5)).FontWeight(p.FW(600)).TextColor(p.Text)
-				ui.Text(c, i18n.Tf("t_agents_empty_desc", i18n.Args{"count": len(registry.Catalog())})).FontSize(p.FS(12)).TextColor(p.TextMuted)
-				ui.Row(c).Gap(8).Wrap().Children(func() {
-					if uikit.RenderPrimaryAction(c, p, "empty-supported", uikit.IconLayers, i18n.Tf("t_agents_empty_view_supported", i18n.Args{"count": len(registry.Catalog())})) {
-						if m.host != nil {
-							m.host.Navigate(host.ModuleSupported, nil)
-						}
+				filterFlag := ""
+				if m.hasActiveAgentFilters() {
+					filterFlag = "1"
+				}
+				return [2]string{scanFlag, filterFlag}
+			}, func(_ [2]string) {
+				ui.Column().Selectable().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).Children(func() {
+					if m.scanning {
+						ui.Icon(uikit.IconRefresh).Style(uikit.SizeAttr(28, 28), s.TextColor(p.Accent))
+						ui.Text(i18n.T("t_agents_scanning_title")).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+						ui.Text(firstNonEmpty(m.scanStage, i18n.Tf("t_agents_scanning_desc", i18n.Args{"count": registry.CatalogCount()}))).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextSecondary))
+						return
 					}
-					if m.hasActiveAgentFilters() {
-						if uikit.RenderPillButton(c, p, "empty-reset", uikit.IconRefresh, i18n.T("t_agents_empty_reset_filter"), false) {
-							m.resetAgentFilters()
+					ui.Icon(uikit.IconAgents).Style(uikit.SizeAttr(28, 28), s.TextColor(p.TextMuted))
+					ui.Text(i18n.T("t_agents_empty_title")).Style(s.FontSize(p.FS(13.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+					ui.Text(i18n.Tf("t_agents_empty_desc", i18n.Args{"count": registry.CatalogCount()})).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextMuted))
+					ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
+						uikit.RenderPrimaryAction(p, "empty-supported", uikit.IconLayers, i18n.Tf("t_agents_empty_view_supported", i18n.Args{"count": registry.CatalogCount()}), func() {
+							if m.host != nil {
+								m.host.Navigate(host.ModuleSupported, nil)
+							}
+							uikit.MarkScopedUpdate()
+						})
+						if m.hasActiveAgentFilters() {
+							uikit.RenderPillButton(p, "empty-reset", uikit.IconRefresh, i18n.T("t_agents_empty_reset_filter"), false, func() {
+								m.resetAgentFilters()
+							})
 						}
-					}
+					})
 				})
 			})
-			return
-		}
-
-		ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-			if m.cfg().NormalizedViewMode() == appcfg.ViewList {
-				ui.Column(c).Gap(6).Padding(0, 2, 12, 0).Children(func() {
-					for _, ag := range items {
-						m.renderAgentListRow(c, p, ag)
+		}, func() {
+			ui.ScrollView().Key("agents-main-scroll").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+				ui.DynamicOn(func() agentsBodyKey {
+					m.listRev.Track()
+					m.versionRev.Track()
+					uikit.TrackQuery()
+					viewMode := m.cfg().NormalizedViewMode()
+					cols := 1
+					if viewMode != appcfg.ViewList {
+						cols = masonryColumnCount(m.mainContentWidthFor(winSize.Get().Width), 300, 10, 4)
 					}
-				})
-			} else {
-				cols := masonryColumnCount(m.mainContentWidth(c), 300, 10, 4)
-				buckets := distributeMasonry(len(items), cols, func(i int) int {
-					return m.estimateAgentCardHeight(items[i])
-				})
-				ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(10).Padding(0, 2, 12, 0).Children(func() {
-					for colIdx := 0; colIdx < cols; colIdx++ {
-						idxs := buckets[colIdx]
-						ui.Column(c.Key(fmt.Sprintf("agents-mcol-%d", colIdx))).Grow(1).MinWidth(0).Gap(10).Children(func() {
-							for _, i := range idxs {
-								m.renderAgentCard(c, p, items[i])
+					return agentsBodyKey{
+						listRev:       m.listRev.Peek(),
+						versionRev:    m.versionRev.Peek(),
+						envFilter:     m.agentEnvFilter,
+						agentFilter:   m.agentFilter,
+						formFilter:    m.agentFormFilter,
+						coreOnly:      m.agentCoreOnly,
+						runningOnly:   m.agentRunningOnly,
+						updatableOnly: m.agentUpdatableOnly,
+						query:         m.query(),
+						viewMode:      viewMode,
+						cols:          cols,
+						agentCount:    len(m.agents),
+					}
+				}, func(bk agentsBodyKey) {
+					items := m.FilteredAgents()
+					if bk.viewMode == appcfg.ViewList {
+						ui.Column().Style(s.Gap(6), s.Padding(0, 2, 12, 0)).Children(func() {
+							for _, ag := range items {
+								m.renderAgentListRow(p, ag)
 							}
 						})
+						return
 					}
+					buckets := distributeMasonry(len(items), bk.cols, func(i int) int {
+						return m.estimateAgentCardHeight(items[i])
+					})
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(10), s.Padding(0, 2, 12, 0)).Children(func() {
+						for colIdx := 0; colIdx < bk.cols; colIdx++ {
+							idxs := buckets[colIdx]
+							ui.Column().Key(fmt.Sprintf("agents-mcol-%d", colIdx)).Style(s.Grow(1), s.MinWidth(0), s.Gap(10)).Children(func() {
+								for _, i := range idxs {
+									m.renderAgentCard(p, items[i])
+								}
+							})
+						}
+					})
 				})
-			}
+			})
 		})
 	})
 }
 
-func (m *Module) mainContentWidth(c *ui.Context) float32 {
-	winW, _ := c.Size()
+func (m *Module) mainContentWidth() float32 {
+	c := ui.Current()
+	return m.mainContentWidthFor(c.Size().Peek().Width)
+}
+
+func (m *Module) mainContentWidthFor(winW float32) float32 {
 	if winW <= 0 {
 		return 960
 	}
@@ -488,103 +619,126 @@ func (m *Module) estimateAgentCardHeight(ag registry.DiscoveredAgent) int {
 	return h
 }
 
-func (m *Module) renderAgentCard(c *ui.Context, p uikit.Palette, ag registry.DiscoveredAgent) {
+func (m *Module) renderAgentCard(p uikit.Palette, ag registry.DiscoveredAgent) {
 	selected := m.editorDrawer.Open && m.editorDrawer.AgentKey == ag.Key
 	authBg, authFg, authLbl := m.agentAuthBadge(ag, p)
 	protoBg, protoFg, protoLbl, protoWire := m.agentProtocolBadge(ag, p)
 	authInfo := m.agentAuthInfoEffective(ag)
 	epDisplay, epCopy := m.agentEffectiveEndpointDisplay(ag)
 
-	card := ui.Column(c.Key("acard-"+ag.Key)).Selectable().FillWidth().MinWidth(0).Padding(12, 14).Gap(8)
-	uikit.StyleCard(card, p, selected, card.Hovered())
+	card := ui.Column().Key("acard-"+ag.Key).Selectable().Style(s.Width(s.Fill), s.MinWidth(0), s.Padding(12, 14), s.Gap(8))
+	uikit.StyleCard(card, p, selected, false)
+	if !selected {
+		hoverAttrs := []s.Attr{s.BorderColor(p.BorderStrong)}
+		if p.CardBlurRadius == 0 && p.CardGradTop.A == 0 {
+			hoverAttrs = append(hoverAttrs, s.Background(p.CardHover))
+		}
+		card.Style(s.Hover(hoverAttrs...))
+	}
 
 	card.Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(9).Children(func() {
-			uikit.RenderAgentIcon(c, p, ag.Spec.ID, 34)
-			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-					ui.Text(c, ag.Spec.Name).FontSize(p.FS(13.5)).FontWeight(p.FW(700)).TextColor(p.Text).SingleLine()
+		ui.Row().Style(s.Align(s.Center), s.Gap(9)).Children(func() {
+			uikit.RenderAgentIcon(p, ag.Spec.ID, 34)
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+
+					ui.Text(ag.Spec.Name).Style(s.FontSize(p.FS(13.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
 					if ag.Running {
-						ui.Box(c).Size(7, 7).Radius(99).Background(p.Success).Shrink(0)
+
+						ui.Box().Style(uikit.SizeAttr(7, 7), s.Radius(99), s.Background(p.Success), s.NoShrink(true))
 					}
 				})
-				ui.Row(c).AlignItems(ui.Center).Gap(5).Wrap().Children(func() {
-					uikit.RenderOSIcon(c, p, m.resolveEnvOSFamily(ag.Env.ID, ag.Env.Label), 11.5, p.TextMuted)
-					ui.Text(c, shortEnvChipLabel(ag.Env)).FontSize(p.FS(10.5)).TextColor(p.TextMuted).SingleLine()
-					m.renderInstallKindBadge(c, p, ag)
-					m.renderAgentVersionPill(c, p, "c", ag)
+				ui.Row().Style(s.Align(s.Center), s.Gap(5), s.Wrap(true)).Children(func() {
+					uikit.RenderOSIcon(p, m.resolveEnvOSFamily(ag.Env.ID, ag.Env.Label), 11.5, p.TextMuted)
+
+					ui.Text(shortEnvChipLabel(ag.Env)).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.SingleLine(true))
+					m.renderInstallKindBadge(p, ag)
+					m.renderAgentVersionPill(p, "c", ag)
 				})
 			})
 			if ag.Visual.GatewayActive {
-				uikit.RenderBadge(c, p, p.CyanSoft, p.Cyan, i18n.T("t_agents_badge_gateway"))
+				uikit.RenderBadge(p, p.CyanSoft, p.Cyan, i18n.T("t_agents_badge_gateway"))
 			} else if ag.OAuth != nil && ag.OAuth.Active {
-				uikit.RenderBadge(c, p, p.AccentSoft, p.Accent, i18n.T("t_agents_badge_oauth"))
+				uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.T("t_agents_badge_oauth"))
 			} else {
-				uikit.RenderBadge(c, p, p.SuccessSoft, p.Success, i18n.T("t_agents_badge_ready"))
+				uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_agents_badge_ready"))
 			}
 		})
 
-		ui.Column(c).Gap(4).Padding(8, 10).Radius(8).Background(p.SurfaceSub).Children(func() {
+		ui.Column().Style(s.Gap(4), s.Padding(8, 10), s.Radius(8), s.Background(p.SurfaceSub)).Children(func() {
 			modelText := ag.Visual.Model
 			if modelText == "" {
 				modelText = i18n.T("t_agents_field_model_default")
 			}
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Text(c, i18n.T("t_agents_field_model")).FontSize(p.FS(10.5)).TextColor(p.TextMuted).Shrink(0)
-				modelEl := ui.Text(c, modelText).FontSize(p.FS(11.5)).FontWeight(p.MonoFW(600)).Font(p.Mono()).TextColor(p.Text).Grow(1).SingleLine()
+			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+
+				ui.Text(i18n.T("t_agents_field_model")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.NoShrink(true))
+
+				modelEl := ui.Text(modelText).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.MonoFW(600))), s.Font(p.Mono()), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
 				if ag.Visual.Model != "" {
 					modelEl.Direction(ui.LeftToRight)
 				}
 			})
-			ui.Row(c).AlignItems(ui.Center).Gap(5).Wrap().Children(func() {
-				ui.Text(c, i18n.T("t_agents_field_auth")).FontSize(p.FS(10.5)).TextColor(p.TextMuted).Shrink(0)
-				uikit.RenderTinyTag(c, p, authBg, authFg, authLbl)
+			ui.Row().Style(s.Align(s.Center), s.Gap(5), s.Wrap(true)).Children(func() {
+
+				ui.Text(i18n.T("t_agents_field_auth")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.NoShrink(true))
+				uikit.RenderTinyTag(p, authBg, authFg, authLbl)
+
 				if authInfo.CredentialSource != "" {
-					ui.Text(c, uikit.TruncateText(authInfo.CredentialSource, 22)).FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.TextMuted).SingleLine()
+
+					ui.Text(uikit.TruncateText(authInfo.CredentialSource, 22)).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 				}
 			})
+
 			if protoLbl != "" {
-				ui.Row(c).AlignItems(ui.Center).Gap(5).Wrap().Children(func() {
-					ui.Text(c, i18n.T("t_agents_field_protocol")).FontSize(p.FS(10.5)).TextColor(p.TextMuted).Shrink(0)
-					uikit.RenderTinyTag(c, p, protoBg, protoFg, protoLbl)
+				ui.Row().Style(s.Align(s.Center), s.Gap(5), s.Wrap(true)).Children(func() {
+
+					ui.Text(i18n.T("t_agents_field_protocol")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.NoShrink(true))
+					uikit.RenderTinyTag(p, protoBg, protoFg, protoLbl)
 					if protoWire != "" {
-						ui.Text(c, uikit.TruncateText(protoWire, 24)).FontSize(p.FS(10)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.TextMuted).SingleLine()
+
+						ui.Text(uikit.TruncateText(protoWire, 24)).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 					}
 				})
 			}
 			if ag.OAuth != nil {
 				oa := ag.OAuth
-				ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
-					ui.Text(c, i18n.T("t_agents_field_account")).FontSize(p.FS(10.5)).TextColor(p.TextMuted).Shrink(0)
+				ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+
+					ui.Text(i18n.T("t_agents_field_account")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.NoShrink(true))
 					accCol := p.Text
 					if !oa.Active {
 						accCol = p.TextMuted
 					} else if oa.Expired && !oa.HasRefreshToken {
 						accCol = p.Danger
 					}
-					ui.Text(c, m.formatAccountDisplay(oa.Account)).FontSize(p.FS(11)).FontWeight(p.MonoFW(600)).Font(p.Mono()).TextColor(accCol).Direction(ui.LeftToRight).Grow(1).SingleLine()
+
+					ui.Text(m.formatAccountDisplay(oa.Account)).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.MonoFW(600))), s.Font(p.Mono()), s.TextColor(accCol), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
 					if !oa.Active {
-						uikit.RenderTinyTag(c, p, p.Card, p.TextMuted, i18n.T("t_agents_oauth_history"))
+						uikit.RenderTinyTag(p, p.Card, p.TextMuted, i18n.T("t_agents_oauth_history"))
 					} else if oa.Expired && !oa.HasRefreshToken {
-						uikit.RenderTinyTag(c, p, p.DangerSoft, p.Danger, i18n.T("t_agents_oauth_expired"))
+						uikit.RenderTinyTag(p, p.DangerSoft, p.Danger, i18n.T("t_agents_oauth_expired"))
 					} else if oa.Plan != "" {
-						uikit.RenderTinyTag(c, p, p.AccentSoft, p.Accent, uikit.TruncateText(oa.Plan, 14))
+						uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, uikit.TruncateText(oa.Plan, 14))
 					} else if oa.Expired && oa.HasRefreshToken {
-						uikit.RenderTinyTag(c, p, p.WarningSoft, p.Warning, i18n.T("t_agents_oauth_refresh_needed"))
+						uikit.RenderTinyTag(p, p.WarningSoft, p.Warning, i18n.T("t_agents_oauth_refresh_needed"))
 					}
-					uikit.RenderCopyIconButton(c, p, "card-oa-"+ag.Key, i18n.T("t_agents_copy_account"), oa.Account, m.copyTextToClipboard)
+					uikit.RenderCopyIconButton(p, "card-oa-"+ag.Key, i18n.T("t_agents_copy_account"), oa.Account, m.copyTextToClipboard)
 				})
 			}
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Text(c, i18n.T("t_agents_field_endpoint")).FontSize(p.FS(10.5)).TextColor(p.TextMuted).Shrink(0)
-				epEl := ui.Text(c, uikit.TruncateText(epDisplay, 38)).FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextSecondary).Grow(1).SingleLine()
+			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+
+				ui.Text(i18n.T("t_agents_field_endpoint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.NoShrink(true))
+
+				epEl := ui.Text(uikit.TruncateText(epDisplay, 38)).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true))
 				if epCopy != "" {
 					epEl.Direction(ui.LeftToRight)
-					uikit.RenderCopyIconButton(c, p, "card-ep-"+ag.Key, i18n.T("t_agents_copy_endpoint"), epCopy, m.copyTextToClipboard)
+					uikit.RenderCopyIconButton(p, "card-ep-"+ag.Key, i18n.T("t_agents_copy_endpoint"), epCopy, m.copyTextToClipboard)
 				}
 			})
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Text(c, i18n.T("t_agents_field_file")).FontSize(p.FS(10.5)).TextColor(p.TextMuted).Shrink(0)
+			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+
+				ui.Text(i18n.T("t_agents_field_file")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.NoShrink(true))
 				fileInfo := i18n.Tn("t_agents_field_file_count", len(ag.Files), nil)
 				if ag.PrimaryConfigPath != "" {
 					fileInfo = filepath.Base(ag.PrimaryConfigPath)
@@ -592,121 +746,143 @@ func (m *Module) renderAgentCard(c *ui.Context, p uikit.Palette, ag registry.Dis
 						fileInfo += fmt.Sprintf(" (+%d)", len(ag.Files)-1)
 					}
 				}
-				fileEl := ui.Text(c, fileInfo).FontSize(p.FS(11)).TextColor(p.TextSecondary).Grow(1).SingleLine()
+
+				fileEl := ui.Text(fileInfo).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true))
 				if ag.PrimaryConfigPath != "" {
 					fileEl.Direction(ui.LeftToRight)
-					uikit.RenderCopyIconButton(c, p, "card-fp-"+ag.Key, i18n.T("t_agents_copy_path"), ag.PrimaryConfigPath, m.copyTextToClipboard)
+					uikit.RenderCopyIconButton(p, "card-fp-"+ag.Key, i18n.T("t_agents_copy_path"), ag.PrimaryConfigPath, m.copyTextToClipboard)
 				}
 			})
 		})
 
-		m.renderAgentCardProfileStrip(c, p, ag)
+		m.renderAgentCardProfileStrip(p, ag)
 
-		ui.Row(c).Gap(5).AlignItems(ui.Center).Wrap().Children(func() {
-			m.renderAgentQuickLaunchButtons(c, p, "c", ag, false)
-			if uikit.RenderPillButton(c, p, "edit-"+ag.Key, uikit.IconEdit, i18n.T("t_agents_action_edit_visual"), false) {
+		ui.Row().Style(s.Gap(5), s.Align(s.Center), s.Wrap(true)).Children(func() {
+			m.renderAgentQuickLaunchButtons(p, "c", ag, false)
+			uikit.RenderPillButton(p, "edit-"+ag.Key, uikit.IconEdit, i18n.T("t_agents_action_edit_visual"), false, func() {
 				m.OpenAgentEditor(ag.Key, 0)
-			}
-			if uikit.RenderPillButton(c, p, "raw-"+ag.Key, uikit.IconCode, i18n.T("t_agents_action_raw_source"), false) {
+			})
+
+			uikit.RenderPillButton(p, "raw-"+ag.Key, uikit.IconCode, i18n.T("t_agents_action_raw_source"), false, func() {
 				m.OpenAgentEditor(ag.Key, 1)
-			}
+			})
+
 			if ag.OAuth != nil {
-				if uikit.RenderPillButton(c, p, "oa-sw-"+ag.Key, uikit.IconSwitch, i18n.T("t_agents_field_account"), false) {
+				uikit.RenderPillButton(p, "oa-sw-"+ag.Key, uikit.IconSwitch, i18n.T("t_agents_field_account"), false, func() {
 					if m.host != nil {
 						m.host.Navigate(host.ModuleAccounts, ag.Spec.ID)
 					}
-				}
+				})
+
 			}
-			if uikit.RenderPillButton(c, p, "dir-"+ag.Key, uikit.IconFolder, i18n.T("t_agents_action_dir_short"), false) {
+			uikit.RenderPillButton(p, "dir-"+ag.Key, uikit.IconFolder, i18n.T("t_agents_action_dir_short"), false, func() {
 				if ag.PrimaryConfigPath != "" {
 					if !m.openRemoteParentInSFTP(ag.PrimaryConfigPath) {
 						_ = registry.OpenInExplorer(ag.PrimaryConfigPath)
 					}
 				}
-			}
+			})
+
 			if hasBuiltinCommandGuide(ag.Spec.ID) {
-				if uikit.RenderPillButton(c, p, "cmd-"+ag.Key, uikit.IconBook, i18n.T("t_cmdguide_btn_drawer_short"), false) {
+				uikit.RenderPillButton(p, "cmd-"+ag.Key, uikit.IconBook, i18n.T("t_cmdguide_btn_drawer_short"), false, func() {
 					m.openCommandGuideForAgent(ag.Spec.ID)
-				}
+				})
+
 			}
 		})
 	})
 }
 
-func (m *Module) renderAgentListRow(c *ui.Context, p uikit.Palette, ag registry.DiscoveredAgent) {
+func (m *Module) renderAgentListRow(p uikit.Palette, ag registry.DiscoveredAgent) {
 	selected := m.editorDrawer.Open && m.editorDrawer.AgentKey == ag.Key
 	authBg, authFg, authLbl := m.agentAuthBadge(ag, p)
 	protoBg, protoFg, protoLbl, _ := m.agentProtocolBadge(ag, p)
 	epDisplay, epCopy := m.agentEffectiveEndpointDisplay(ag)
 
-	box := ui.Column(c.Key("arow-" + ag.Key)).Selectable().FillWidth().Clip()
-	uikit.StyleCard(box, p, selected, box.Hovered())
+	box := ui.Column().Key("arow-"+ag.Key).Selectable().Style(s.Width(s.Fill), s.Overflow(s.Clip))
+	uikit.StyleCard(box, p, selected, false)
+	if !selected {
+		hoverAttrs := []s.Attr{s.BorderColor(p.BorderStrong)}
+		if p.CardBlurRadius == 0 && p.CardGradTop.A == 0 {
+			hoverAttrs = append(hoverAttrs, s.Background(p.CardHover))
+		}
+		box.Style(s.Hover(hoverAttrs...))
+	}
 	box.Children(func() {
-		ui.Row(c).FillWidth().Padding(8, 12).Gap(10).AlignItems(ui.Center).Children(func() {
-			uikit.RenderAgentIcon(c, p, ag.Spec.ID, 28)
-			ui.Column(c).Width(210).Shrink(0).Gap(2).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
-					ui.Text(c, ag.Spec.Name).FontSize(p.FS(12.5)).FontWeight(p.FW(700)).TextColor(p.Text).SingleLine()
+		ui.Row().Style(s.Width(s.Fill), s.Padding(8, 12), s.Gap(10), s.Align(s.Center)).Children(func() {
+			uikit.RenderAgentIcon(p, ag.Spec.ID, 28)
+			ui.Column().Style(s.Width(210), s.NoShrink(true), s.Gap(2)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+
+					ui.Text(ag.Spec.Name).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
 					if ag.Running {
-						ui.Box(c).Size(6, 6).Radius(99).Background(p.Success).Shrink(0)
+
+						ui.Box().Style(uikit.SizeAttr(6, 6), s.Radius(99), s.Background(p.Success), s.NoShrink(true))
 					}
-					m.renderInstallKindBadge(c, p, ag)
+					m.renderInstallKindBadge(p, ag)
 				})
-				ui.Row(c).AlignItems(ui.Center).Gap(4).Wrap().Children(func() {
-					uikit.RenderOSIcon(c, p, m.resolveEnvOSFamily(ag.Env.ID, ag.Env.Label), 11, p.TextMuted)
-					ui.Text(c, shortEnvChipLabel(ag.Env)).FontSize(p.FS(10.5)).TextColor(p.TextMuted).SingleLine()
-					m.renderAgentVersionPill(c, p, "l", ag)
+				ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Wrap(true)).Children(func() {
+					uikit.RenderOSIcon(p, m.resolveEnvOSFamily(ag.Env.ID, ag.Env.Label), 11, p.TextMuted)
+
+					ui.Text(shortEnvChipLabel(ag.Env)).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.SingleLine(true))
+					m.renderAgentVersionPill(p, "l", ag)
 				})
 			})
 
-			modelRowEl := ui.Text(c, firstNonEmpty(ag.Visual.Model, i18n.T("t_agents_field_model_short_default"))).Width(138).Shrink(0).
-				FontSize(p.FS(11.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.Text).SingleLine()
+			modelRowEl := ui.Text(firstNonEmpty(ag.Visual.Model, i18n.T("t_agents_field_model_short_default"))).Style(s.Width(138), s.NoShrink(true), s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(
+				p.MonoWeight())), s.TextColor(p.Text), s.SingleLine(true))
 			if ag.Visual.Model != "" {
 				modelRowEl.Direction(ui.LeftToRight)
 			}
 
-			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(5).Wrap().Children(func() {
-					uikit.RenderTinyTag(c, p, authBg, authFg, authLbl)
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(5), s.Wrap(true)).Children(func() {
+					uikit.RenderTinyTag(p, authBg, authFg, authLbl)
 					if protoLbl != "" {
-						uikit.RenderTinyTag(c, p, protoBg, protoFg, protoLbl)
+						uikit.RenderTinyTag(p, protoBg, protoFg, protoLbl)
 					}
 					if ag.OAuth != nil && ag.OAuth.Active {
-						ui.Text(c, uikit.TruncateText(m.formatAccountDisplay(ag.OAuth.Account), 22)).FontSize(p.FS(10.5)).Font(p.Mono()).FontWeight(p.MonoWeight()).Direction(ui.LeftToRight).TextColor(p.TextSecondary).SingleLine()
+
+						ui.Text(uikit.TruncateText(m.formatAccountDisplay(ag.OAuth.Account), 22)).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
 					}
 				})
-				ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
-					epRowEl := ui.Text(c, epDisplay).Grow(1).MinWidth(0).
-						FontSize(p.FS(11)).Font(p.Mono()).FontWeight(p.MonoWeight()).TextColor(p.TextSecondary).SingleLine()
+				ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+
+					epRowEl := ui.Text(epDisplay).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(
+						p.MonoWeight())), s.TextColor(p.TextSecondary), s.SingleLine(true))
 					if epCopy != "" {
 						epRowEl.Direction(ui.LeftToRight)
-						uikit.RenderCopyIconButton(c, p, "l-ep-"+ag.Key, i18n.T("t_agents_copy_endpoint"), epCopy, m.copyTextToClipboard)
+						uikit.RenderCopyIconButton(p, "l-ep-"+ag.Key, i18n.T("t_agents_copy_endpoint"), epCopy, m.copyTextToClipboard)
 					}
 				})
 			})
 
-			m.renderAgentQuickLaunchButtons(c, p, "l", ag, true)
-			if uikit.RenderPillButton(c, p, "l-edit-"+ag.Key, uikit.IconEdit, i18n.T("t_agents_action_edit"), false) {
+			m.renderAgentQuickLaunchButtons(p, "l", ag, true)
+			uikit.RenderPillButton(p, "l-edit-"+ag.Key, uikit.IconEdit, i18n.T("t_agents_action_edit"), false, func() {
 				m.OpenAgentEditor(ag.Key, 0)
-			}
-			if uikit.RenderPillButton(c, p, "l-raw-"+ag.Key, uikit.IconCode, i18n.T("t_agents_action_raw_source"), false) {
+			})
+
+			uikit.RenderPillButton(p, "l-raw-"+ag.Key, uikit.IconCode, i18n.T("t_agents_action_raw_source"), false, func() {
 				m.OpenAgentEditor(ag.Key, 1)
-			}
-			if uikit.RenderPillButton(c, p, "l-dir-"+ag.Key, uikit.IconFolder, i18n.T("t_agents_action_dir_short"), false) {
+			})
+
+			uikit.RenderPillButton(p, "l-dir-"+ag.Key, uikit.IconFolder, i18n.T("t_agents_action_dir_short"), false, func() {
 				if ag.PrimaryConfigPath != "" {
 					if !m.openRemoteParentInSFTP(ag.PrimaryConfigPath) {
 						_ = registry.OpenInExplorer(ag.PrimaryConfigPath)
 					}
 				}
-			}
+			})
+
 			if hasBuiltinCommandGuide(ag.Spec.ID) {
-				if uikit.RenderPillButton(c, p, "l-cmd-"+ag.Key, uikit.IconBook, i18n.T("t_cmdguide_btn_drawer_short"), false) {
+				uikit.RenderPillButton(p, "l-cmd-"+ag.Key, uikit.IconBook, i18n.T("t_cmdguide_btn_drawer_short"), false, func() {
 					m.openCommandGuideForAgent(ag.Spec.ID)
-				}
+				})
+
 			}
 		})
 
-		m.renderAgentListProfileStrip(c, p, ag)
+		m.renderAgentListProfileStrip(p, ag)
 	})
 }
 

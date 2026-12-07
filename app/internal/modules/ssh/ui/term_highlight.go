@@ -8,7 +8,8 @@ import (
 
 	"agent_deck/internal/drivers/ssh"
 	"agent_deck/internal/drivers/terminal/emu"
-	"github.com/egoist/mygo/ui"
+	termkit "agent_deck/internal/drivers/terminal/kit"
+	"github.com/egoist/mygo/style"
 )
 
 type termHighlightClass uint8
@@ -97,7 +98,7 @@ func computeLineHighlights(cells []termemu.SnapshotCell) []termHighlightClass {
 	return classes
 }
 
-func resolveHighlightColor(cls termHighlightClass, fallback ui.Color, tp termThemePalette) ui.Color {
+func resolveHighlightColor(cls termHighlightClass, fallback style.Color, tp termThemePalette) style.Color {
 	switch cls {
 	case termHLError:
 		return tp.Ansi16[9] // 高亮红
@@ -114,23 +115,37 @@ func resolveHighlightColor(cls termHighlightClass, fallback ui.Color, tp termThe
 	}
 }
 
-// compiledHighlightRule 描述单条预编译日志高亮规则（正则 + 颜色 + 可选背景 + 粗体）
+type hlPreFilterKind uint8
+
+const (
+	hlPreNone hlPreFilterKind = iota
+	hlPreURL
+	hlPreIPv4
+	hlPreMAC
+	hlPreDevFrame
+	hlPreDigit2
+	hlPreDigit3
+	hlPreAlphaNum
+)
+
+// compiledHighlightRule 描述单条预编译日志高亮规则（正则 + 颜色 + 可选背景 + 粗体 + 快速字节预检）
 type compiledHighlightRule struct {
-	re    *regexp.Regexp
-	fg    ui.Color
-	hasFg bool
-	bg    ui.Color
-	hasBg bool
-	bold  bool
-	isURL bool
+	re        *regexp.Regexp
+	fg        style.Color
+	hasFg     bool
+	bg        style.Color
+	hasBg     bool
+	bold      bool
+	isURL     bool
+	preFilter hlPreFilterKind
 }
 
 // customCellHighlight 描述单个终端单元格命中自定义/场景日志高亮后的渲染覆盖样式
 type customCellHighlight struct {
 	hasFg bool
-	fg    ui.Color
+	fg    style.Color
 	hasBg bool
-	bg    ui.Color
+	bg    style.Color
 	bold  bool
 	isURL bool
 }
@@ -170,7 +185,7 @@ var (
 )
 
 // parseHexColor 解析 #RGB / #RRGGBB / #RRGGBBAA 十六进制色值为 ui.Color
-func parseHexColor(hex string) (ui.Color, bool) {
+func parseHexColor(hex string) (style.Color, bool) {
 	s := strings.TrimSpace(hex)
 	s = strings.TrimPrefix(s, "#")
 	switch len(s) {
@@ -179,33 +194,69 @@ func parseHexColor(hex string) (ui.Color, bool) {
 		g, err2 := strconv.ParseUint(s[1:2], 16, 8)
 		b, err3 := strconv.ParseUint(s[2:3], 16, 8)
 		if err1 != nil || err2 != nil || err3 != nil {
-			return ui.Color{}, false
+			return style.Color{}, false
 		}
-		return ui.RGB(uint8(r*17), uint8(g*17), uint8(b*17)), true
+		return style.RGB(uint8(r*17), uint8(g*17), uint8(b*17)), true
 	case 6:
 		v, err := strconv.ParseUint(s, 16, 32)
 		if err != nil {
-			return ui.Color{}, false
+			return style.Color{}, false
 		}
-		return ui.RGB(uint8(v>>16), uint8(v>>8), uint8(v)), true
+		return style.RGB(uint8(v>>16), uint8(v>>8), uint8(v)), true
 	case 8:
 		v, err := strconv.ParseUint(s, 16, 32)
 		if err != nil {
-			return ui.Color{}, false
+			return style.Color{}, false
 		}
 		a := float32(uint8(v)) / 255.0
-		return ui.RGBA(uint8(v>>24), uint8(v>>16), uint8(v>>8), a), true
+		return style.RGBA(uint8(v>>24), uint8(v>>16), uint8(v>>8), a), true
 	default:
-		return ui.Color{}, false
+		return style.Color{}, false
 	}
 }
 
 func normalizeHighlightProfile(profile string) string {
 	switch strings.ToLower(strings.TrimSpace(profile)) {
-	case "nginx", "k8s", "dev", "sql", "network":
+	case "nginx", "k8s", "dev", "sql", "network", "syslog", "containers", "build", "generic":
 		return strings.ToLower(strings.TrimSpace(profile))
 	default:
 		return "general"
+	}
+}
+
+func mapToSemanticHighlightProfile(profile string) string {
+	switch normalizeHighlightProfile(profile) {
+	case "network":
+		return "network"
+	case "k8s", "containers":
+		return "containers"
+	case "dev", "build":
+		return "build"
+	case "syslog":
+		return "syslog"
+	default:
+		return "generic"
+	}
+}
+
+func resolveSemanticHighlightRoleStyle(role termkit.HighlightRole, tp termThemePalette) (fg style.Color, bold bool, isURL bool) {
+	switch role {
+	case termkit.RoleError:
+		return tp.Ansi16[9], true, false
+	case termkit.RoleWarning:
+		return tp.Ansi16[3], true, false
+	case termkit.RoleSuccess:
+		return tp.Ansi16[2], false, false
+	case termkit.RoleAddress:
+		return tp.Ansi16[4], false, false
+	case termkit.RoleInterface:
+		return tp.Ansi16[5], false, false
+	case termkit.RoleURL:
+		return tp.Ansi16[6], false, true
+	case termkit.RoleMuted:
+		return tp.Ansi16[8], false, false
+	default:
+		return tp.Fg, false, false
 	}
 }
 
@@ -214,67 +265,92 @@ func builtinHighlightRulesForProfile(profile string, tp termThemePalette) []comp
 	switch normalizeHighlightProfile(profile) {
 	case "nginx":
 		return []compiledHighlightRule{
-			{re: termURLRe, fg: tp.Ansi16[6], hasFg: true, isURL: true},
-			{re: hlNginxErrRe, fg: tp.Ansi16[9], hasFg: true, bold: true},
-			{re: hlNginxWarnRe, fg: tp.Ansi16[3], hasFg: true, bold: true},
-			{re: hlNginx3xxRe, fg: tp.Ansi16[6], hasFg: true},
-			{re: hlNginx2xxRe, fg: tp.Ansi16[2], hasFg: true},
-			{re: hlNginxMethodRe, fg: tp.Ansi16[5], hasFg: true, bold: true},
-			{re: termIPv4Re, fg: tp.Ansi16[4], hasFg: true},
+			{re: termURLRe, fg: tp.Ansi16[6], hasFg: true, isURL: true, preFilter: hlPreURL},
+			{re: hlNginxErrRe, fg: tp.Ansi16[9], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: hlNginxWarnRe, fg: tp.Ansi16[3], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: hlNginx3xxRe, fg: tp.Ansi16[6], hasFg: true, preFilter: hlPreDigit3},
+			{re: hlNginx2xxRe, fg: tp.Ansi16[2], hasFg: true, preFilter: hlPreDigit2},
+			{re: hlNginxMethodRe, fg: tp.Ansi16[5], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: termIPv4Re, fg: tp.Ansi16[4], hasFg: true, preFilter: hlPreIPv4},
 		}
 	case "k8s":
 		return []compiledHighlightRule{
-			{re: termURLRe, fg: tp.Ansi16[6], hasFg: true, isURL: true},
-			{re: hlK8sErrRe, fg: tp.Ansi16[9], hasFg: true, bold: true},
-			{re: hlK8sWarnRe, fg: tp.Ansi16[3], hasFg: true, bold: true},
-			{re: hlK8sOkRe, fg: tp.Ansi16[2], hasFg: true},
-			{re: hlK8sResRe, fg: tp.Ansi16[5], hasFg: true, bold: true},
-			{re: termIPv4Re, fg: tp.Ansi16[4], hasFg: true},
+			{re: termURLRe, fg: tp.Ansi16[6], hasFg: true, isURL: true, preFilter: hlPreURL},
+			{re: hlK8sErrRe, fg: tp.Ansi16[9], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: hlK8sWarnRe, fg: tp.Ansi16[3], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: hlK8sOkRe, fg: tp.Ansi16[2], hasFg: true, preFilter: hlPreAlphaNum},
+			{re: hlK8sResRe, fg: tp.Ansi16[5], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: termIPv4Re, fg: tp.Ansi16[4], hasFg: true, preFilter: hlPreIPv4},
 		}
 	case "dev":
 		return []compiledHighlightRule{
-			{re: termURLRe, fg: tp.Ansi16[6], hasFg: true, isURL: true},
-			{re: hlDevErrRe, fg: tp.Ansi16[9], hasFg: true, bold: true},
-			{re: hlDevFrameRe, fg: tp.Ansi16[6], hasFg: true},
-			{re: hlDevWarnRe, fg: tp.Ansi16[3], hasFg: true, bold: true},
-			{re: hlDevPassRe, fg: tp.Ansi16[2], hasFg: true, bold: true},
-			{re: termIPv4Re, fg: tp.Ansi16[4], hasFg: true},
+			{re: termURLRe, fg: tp.Ansi16[6], hasFg: true, isURL: true, preFilter: hlPreURL},
+			{re: hlDevErrRe, fg: tp.Ansi16[9], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: hlDevFrameRe, fg: tp.Ansi16[6], hasFg: true, preFilter: hlPreDevFrame},
+			{re: hlDevWarnRe, fg: tp.Ansi16[3], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: hlDevPassRe, fg: tp.Ansi16[2], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: termIPv4Re, fg: tp.Ansi16[4], hasFg: true, preFilter: hlPreIPv4},
 		}
 	case "sql":
 		return []compiledHighlightRule{
-			{re: hlSQLErrRe, fg: tp.Ansi16[9], hasFg: true, bold: true},
-			{re: hlSQLWriteRe, fg: tp.Ansi16[3], hasFg: true, bold: true},
-			{re: hlSQLQueryRe, fg: tp.Ansi16[4], hasFg: true, bold: true},
-			{re: hlSQLOkRe, fg: tp.Ansi16[2], hasFg: true},
-			{re: termURLRe, fg: tp.Ansi16[6], hasFg: true, isURL: true},
+			{re: hlSQLErrRe, fg: tp.Ansi16[9], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: hlSQLWriteRe, fg: tp.Ansi16[3], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: hlSQLQueryRe, fg: tp.Ansi16[4], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: hlSQLOkRe, fg: tp.Ansi16[2], hasFg: true, preFilter: hlPreAlphaNum},
+			{re: termURLRe, fg: tp.Ansi16[6], hasFg: true, isURL: true, preFilter: hlPreURL},
 		}
 	case "network":
 		return []compiledHighlightRule{
-			{re: termURLRe, fg: tp.Ansi16[6], hasFg: true, isURL: true},
-			{re: hlNetDownRe, fg: tp.Ansi16[9], hasFg: true, bold: true},
-			{re: hlNetUpRe, fg: tp.Ansi16[2], hasFg: true, bold: true},
-			{re: hlNetProtoRe, fg: tp.Ansi16[5], hasFg: true, bold: true},
-			{re: hlNetMACRe, fg: tp.Ansi16[3], hasFg: true},
-			{re: hlNetIPCIDRRe, fg: tp.Ansi16[4], hasFg: true},
+			{re: termURLRe, fg: tp.Ansi16[6], hasFg: true, isURL: true, preFilter: hlPreURL},
+			{re: hlNetDownRe, fg: tp.Ansi16[9], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: hlNetUpRe, fg: tp.Ansi16[2], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: hlNetProtoRe, fg: tp.Ansi16[5], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: hlNetMACRe, fg: tp.Ansi16[3], hasFg: true, preFilter: hlPreMAC},
+			{re: hlNetIPCIDRRe, fg: tp.Ansi16[4], hasFg: true, preFilter: hlPreIPv4},
 		}
 	default:
 		return []compiledHighlightRule{
-			{re: termURLRe, fg: tp.Ansi16[6], hasFg: true, isURL: true},
-			{re: termErrRe, fg: tp.Ansi16[9], hasFg: true, bold: true},
-			{re: termWarnRe, fg: tp.Ansi16[3], hasFg: true, bold: true},
-			{re: termOkRe, fg: tp.Ansi16[2], hasFg: true},
-			{re: termIPv4Re, fg: tp.Ansi16[4], hasFg: true},
+			{re: termURLRe, fg: tp.Ansi16[6], hasFg: true, isURL: true, preFilter: hlPreURL},
+			{re: termErrRe, fg: tp.Ansi16[9], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: termWarnRe, fg: tp.Ansi16[3], hasFg: true, bold: true, preFilter: hlPreAlphaNum},
+			{re: termOkRe, fg: tp.Ansi16[2], hasFg: true, preFilter: hlPreAlphaNum},
+			{re: termIPv4Re, fg: tp.Ansi16[4], hasFg: true, preFilter: hlPreIPv4},
 		}
 	}
 }
 
+type builtinRuleCacheKey struct {
+	profile string
+	ansi16  [16]style.Color
+}
+
 type highlightRuleCacheStore struct {
-	mu      sync.Mutex
-	entries map[string][]compiledHighlightRule
+	mu       sync.Mutex
+	entries  map[string][]compiledHighlightRule
+	builtin  map[builtinRuleCacheKey][]compiledHighlightRule
+	semantic map[string]*termkit.HighlightEngine
 }
 
 var highlightRuleCache = &highlightRuleCacheStore{
-	entries: map[string][]compiledHighlightRule{},
+	entries:  map[string][]compiledHighlightRule{},
+	builtin:  map[builtinRuleCacheKey][]compiledHighlightRule{},
+	semantic: map[string]*termkit.HighlightEngine{},
+}
+
+func (c *highlightRuleCacheStore) semanticEngine(profile string) *termkit.HighlightEngine {
+	key := mapToSemanticHighlightProfile(profile)
+	c.mu.Lock()
+	if eng, ok := c.semantic[key]; ok {
+		c.mu.Unlock()
+		return eng
+	}
+	c.mu.Unlock()
+
+	eng := termkit.NewHighlightEngine(key, nil)
+	c.mu.Lock()
+	c.semantic[key] = eng
+	c.mu.Unlock()
+	return eng
 }
 
 // invalidateHighlightRuleCache 清空自定义高亮正则缓存（编辑或增删规则后调用）
@@ -282,6 +358,26 @@ func invalidateHighlightRuleCache() {
 	highlightRuleCache.mu.Lock()
 	clear(highlightRuleCache.entries)
 	highlightRuleCache.mu.Unlock()
+}
+
+func (c *highlightRuleCacheStore) builtinRules(profile string, tp termThemePalette) []compiledHighlightRule {
+	norm := normalizeHighlightProfile(profile)
+	key := builtinRuleCacheKey{profile: norm, ansi16: tp.Ansi16}
+	c.mu.Lock()
+	if cached, ok := c.builtin[key]; ok {
+		c.mu.Unlock()
+		return cached
+	}
+	c.mu.Unlock()
+
+	rules := builtinHighlightRulesForProfile(norm, tp)
+	c.mu.Lock()
+	if len(c.builtin) >= 64 {
+		clear(c.builtin)
+	}
+	c.builtin[key] = rules
+	c.mu.Unlock()
+	return rules
 }
 
 // highlightRulesSignature 为当前高亮场景与自定义规则集生成稳定签名，供行缓存与正则缓存判定失效
@@ -321,7 +417,16 @@ func (c *highlightRuleCacheStore) compiledCustomRules(profile string, custom []s
 		return nil
 	}
 	norm := normalizeHighlightProfile(profile)
-	key := highlightRulesSignature(norm, custom)
+	return c.compiledCustomRulesWithKey(norm, highlightRulesSignature(norm, custom), custom)
+}
+
+func (c *highlightRuleCacheStore) compiledCustomRulesWithKey(norm, key string, custom []sshcore.HighlightRule) []compiledHighlightRule {
+	if len(custom) == 0 {
+		return nil
+	}
+	if key == "" {
+		key = highlightRulesSignature(norm, custom)
+	}
 
 	c.mu.Lock()
 	if cached, ok := c.entries[key]; ok {
@@ -376,72 +481,185 @@ func (c *highlightRuleCacheStore) compiledCustomRules(profile string, custom []s
 	return compiled
 }
 
+type lineHighlightHints struct {
+	hasAlphaNum bool
+	hasDigit    bool
+	hasDot      bool
+	hasColon    bool
+	hasDash     bool
+	hasDigit2   bool
+	hasDigit3   bool
+	hasURLHint  bool
+	hasAtHint   bool
+}
+
+func scanLineHighlightHints(s string) lineHighlightHints {
+	var h lineHighlightHints
+	n := len(s)
+	for i := 0; i < n; i++ {
+		b := s[i]
+		switch {
+		case b >= '0' && b <= '9':
+			h.hasDigit = true
+			h.hasAlphaNum = true
+			if b == '2' {
+				h.hasDigit2 = true
+			} else if b == '3' {
+				h.hasDigit3 = true
+			}
+		case (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z'):
+			h.hasAlphaNum = true
+			if !h.hasAtHint && (b == 'a' || b == 'A') && i+2 < n {
+				b1 := s[i+1]
+				b2 := s[i+2]
+				if (b1 == 't' || b1 == 'T') && (b2 == ' ' || b2 == '\t') {
+					h.hasAtHint = true
+				}
+			}
+		case b == '.':
+			h.hasDot = true
+		case b == ':':
+			h.hasColon = true
+			if !h.hasURLHint && i+2 < n && s[i+1] == '/' && s[i+2] == '/' {
+				h.hasURLHint = true
+			}
+		case b == '-':
+			h.hasDash = true
+		}
+	}
+	return h
+}
+
+func linePassesPreFilter(kind hlPreFilterKind, h lineHighlightHints) bool {
+	switch kind {
+	case hlPreURL:
+		return h.hasURLHint
+	case hlPreIPv4:
+		return h.hasDigit && h.hasDot
+	case hlPreMAC:
+		return h.hasAlphaNum && (h.hasColon || h.hasDash)
+	case hlPreDevFrame:
+		return (h.hasColon && h.hasDigit && h.hasDot) || h.hasAtHint
+	case hlPreDigit2:
+		return h.hasDigit2
+	case hlPreDigit3:
+		return h.hasDigit3
+	case hlPreAlphaNum:
+		return h.hasAlphaNum
+	default:
+		return true
+	}
+}
+
 // computeLineCustomHighlights 按当前场景预设与用户自定义规则对未带 ANSI 颜色的单元格进行日志语义高亮
 func computeLineCustomHighlights(cells []termemu.SnapshotCell, profile string, custom []sshcore.HighlightRule, tp termThemePalette) []customCellHighlight {
+	norm := normalizeHighlightProfile(profile)
+	sig := ""
+	if len(custom) > 0 {
+		sig = highlightRulesSignature(norm, custom)
+	}
+	return computeLineCustomHighlightsWithSig(cells, norm, sig, custom, tp)
+}
+
+// computeLineCustomHighlightsWithSig 复用帧级预计算的规则签名与缓存规则切片，避免逐行重复签名与切片分配
+func computeLineCustomHighlightsWithSig(cells []termemu.SnapshotCell, profile, hlSig string, custom []sshcore.HighlightRule, tp termThemePalette) []customCellHighlight {
 	n := len(cells)
 	if n == 0 {
 		return nil
 	}
+	// 快速剪枝：若整行不存在未带 ANSI 颜色的非空单元格，直接跳过文本构建与全部正则扫描
+	hasEligibleCell := false
+	for i := 0; i < n; i++ {
+		c := cells[i]
+		if c.Width > 0 && c.Text != "" && c.Text != " " && c.Fg.Default && c.Bg.Default && !c.Reverse {
+			hasEligibleCell = true
+			break
+		}
+	}
+	if !hasEligibleCell {
+		return nil
+	}
+
 	lineText, colMap := buildLineTextWithColMap(cells)
 	if strings.TrimSpace(lineText) == "" {
 		return nil
 	}
 
-	customCompiled := highlightRuleCache.compiledCustomRules(profile, custom)
-	builtinCompiled := builtinHighlightRulesForProfile(profile, tp)
-	if len(customCompiled) == 0 && len(builtinCompiled) == 0 {
+	norm := normalizeHighlightProfile(profile)
+	customCompiled := highlightRuleCache.compiledCustomRulesWithKey(norm, hlSig, custom)
+	semanticEng := highlightRuleCache.semanticEngine(norm)
+	builtinCompiled := highlightRuleCache.builtinRules(norm, tp)
+	if len(customCompiled) == 0 && semanticEng == nil && len(builtinCompiled) == 0 {
 		return nil
 	}
 
-	out := make([]customCellHighlight, n)
+	hints := scanLineHighlightHints(lineText)
+	var out []customCellHighlight
 	hasAny := false
 
+	applySpan := func(start, end int, fg style.Color, hasFg bool, bg style.Color, hasBg bool, bold bool, isURL bool) {
+		for b := start; b < end && b < len(colMap); b++ {
+			col := colMap[b]
+			if col < 0 || col >= n {
+				continue
+			}
+			// 仅在单元格未自带 ANSI 颜色时着色，绝不破坏 ls / git / vim / htop 原有色彩
+			c := cells[col]
+			if !(c.Fg.Default && c.Bg.Default && !c.Reverse) {
+				continue
+			}
+			if out == nil {
+				out = make([]customCellHighlight, n)
+			}
+			cur := &out[col]
+			if isURL {
+				cur.isURL = true
+			}
+			if !cur.hasFg && !cur.hasBg && !cur.bold {
+				if hasFg {
+					cur.fg = fg
+					cur.hasFg = true
+				}
+				if hasBg {
+					cur.bg = bg
+					cur.hasBg = true
+				}
+				if bold {
+					cur.bold = true
+				}
+				hasAny = true
+			} else if isURL {
+				hasAny = true
+			}
+		}
+	}
+
 	applyRule := func(rule compiledHighlightRule) {
-		if rule.re == nil {
+		if rule.re == nil || !linePassesPreFilter(rule.preFilter, hints) {
 			return
 		}
 		for _, loc := range rule.re.FindAllStringIndex(lineText, -1) {
 			if loc[1] <= loc[0] {
 				continue
 			}
-			for b := loc[0]; b < loc[1] && b < len(colMap); b++ {
-				col := colMap[b]
-				if col < 0 || col >= n {
-					continue
-				}
-				// 仅在单元格未自带 ANSI 颜色时着色，绝不破坏 ls / git / vim / htop 原有色彩
-				c := cells[col]
-				if !(c.Fg.Default && c.Bg.Default && !c.Reverse) {
-					continue
-				}
-				cur := &out[col]
-				if rule.isURL {
-					cur.isURL = true
-				}
-				if !cur.hasFg && !cur.hasBg && !cur.bold {
-					if rule.hasFg {
-						cur.fg = rule.fg
-						cur.hasFg = true
-					}
-					if rule.hasBg {
-						cur.bg = rule.bg
-						cur.hasBg = true
-					}
-					if rule.bold {
-						cur.bold = true
-					}
-					hasAny = true
-				} else if rule.isURL {
-					hasAny = true
-				}
-			}
+			applySpan(loc[0], loc[1], rule.fg, rule.hasFg, rule.bg, rule.hasBg, rule.bold, rule.isURL)
 		}
 	}
 
-	// 用户自定义规则优先于内置场景规则
+	// 1. 用户自定义规则最高优先级
 	for _, rule := range customCompiled {
 		applyRule(rule)
 	}
+	// 2. 驱动层语义高亮引擎（含 "0 input errors" 静音防误报、设备设施码、接口与语义角色）
+	if semanticEng != nil {
+		var spanBuf [16]termkit.HighlightSpan
+		spans := semanticEng.HighlightLine(lineText, termkit.HighlightRich, spanBuf[:0])
+		for _, sp := range spans {
+			fg, bold, isURL := resolveSemanticHighlightRoleStyle(sp.Role, tp)
+			applySpan(sp.Start, sp.End, fg, true, style.Color{}, false, bold, isURL)
+		}
+	}
+	// 3. 场景专属补充规则（nginx/sql/dev 等扩展词法，不覆盖已命中单元格）
 	for _, rule := range builtinCompiled {
 		applyRule(rule)
 	}
