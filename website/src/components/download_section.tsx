@@ -19,8 +19,10 @@ import {
   extractFileName,
   formatFileSizeMB,
   GITHUB_RELEASES_URL,
+  GITHUB_REPO_URL,
   type ReleaseFeedState,
 } from '../data/release_info'
+import { GitHubMark } from './github_mark'
 import type { AppLocaleCode, SiteCopyShape } from '../data/locales_16'
 import { getLocaleDetails } from '../data/locale_details'
 import { getSectionUiExtras } from '../data/locale_ui_extras'
@@ -309,10 +311,34 @@ export function DownloadSection({ localeCode, copy, releaseState, onRetryManifes
               </p>
             </div>
 
-            <div className="mt-5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-void)]/65 p-3 font-mono-tech text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-              <div className="text-[var(--accent-cyan)]"># Static Website + Auto-Feed</div>
-              <div>website/dist/ → agentdeck.itssx.com</div>
-              <div>dist/*        → ossacc.itssx.com/releases/agent_deck/</div>
+            <div className="mt-5 space-y-3">
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-void)]/65 p-3 font-mono-tech text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                <div className="text-[var(--accent-cyan)]"># Static Website + Auto-Feed</div>
+                <div>website/dist/ → agentdeck.itssx.com</div>
+                <div>dist/*        → ossacc.itssx.com/releases/agent_deck/</div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <a
+                  href={GITHUB_REPO_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-10 flex-1 items-center justify-center gap-2 rounded-xl border border-[var(--border-hover)] bg-[var(--bg-pill)] px-3.5 text-[12.5px] font-bold text-[var(--text-primary)] transition-colors hover:border-[var(--accent-cyan)] hover:text-[var(--accent-cyan)]"
+                >
+                  <GitHubMark className="h-4 w-4 shrink-0" />
+                  <span dir="ltr">GitHub</span>
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                </a>
+                <a
+                  href={GITHUB_RELEASES_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-void)]/55 px-3.5 text-[12.5px] font-semibold text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <span>Releases</span>
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                </a>
+              </div>
             </div>
           </div>
         </div>

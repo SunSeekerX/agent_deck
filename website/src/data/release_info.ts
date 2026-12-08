@@ -29,7 +29,8 @@ export type ReleaseFetchResult =
 export type ReleaseFeedState = { status: 'loading' } | ReleaseFetchResult
 
 export const DEFAULT_RELEASE_BASE_URL = 'https://ossacc.itssx.com/releases/agent_deck'
-export const GITHUB_RELEASES_URL = 'https://github.com/SunSeekerX/agent_deck/releases'
+export const GITHUB_REPO_URL = 'https://github.com/SunSeekerX/agent_deck'
+export const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases`
 
 export function isValidSha256Hex(raw: unknown): raw is string {
   if (typeof raw !== 'string') return false

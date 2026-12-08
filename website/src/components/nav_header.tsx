@@ -19,7 +19,8 @@ import {
   type LanguagePreference,
   type SiteCopyShape,
 } from '../data/locales_16'
-import { applyVersionText } from '../data/release_info'
+import { applyVersionText, GITHUB_REPO_URL } from '../data/release_info'
+import { GitHubMark } from './github_mark'
 import { getLocaleDetails } from '../data/locale_details'
 import { LOCALE_LOAD_LABELS } from '../data/locale_load_labels'
 import {
@@ -191,6 +192,16 @@ export function NavHeader({
               <span className="max-w-[54px] truncate sm:max-w-[82px]">{activeLocaleMeta.nativeName}</span>
               <ChevronDown className="hidden h-3 w-3 opacity-70 sm:block" />
             </button>
+
+            <a
+              href={GITHUB_REPO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hidden h-9 shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-pill)] px-2.5 text-[12px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--accent-cyan)] lg:inline-flex"
+            >
+              <GitHubMark className="h-3.5 w-3.5 shrink-0" />
+              <span>GitHub</span>
+            </a>
 
             <a
               href="#download"
@@ -399,6 +410,16 @@ export function NavHeader({
               >
                 <Download className="h-4 w-4" />
                 <span>{applyVersionText(copy.nav.download, version)}</span>
+              </a>
+              <a
+                href={GITHUB_REPO_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setMobileOpen(false)}
+                className="col-span-2 flex h-10 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-pill)] text-[13px] font-bold text-[var(--text-primary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--accent-cyan)]"
+              >
+                <GitHubMark className="h-4 w-4" />
+                <span dir="ltr">GitHub · SunSeekerX/agent_deck</span>
               </a>
             </div>
           </div>

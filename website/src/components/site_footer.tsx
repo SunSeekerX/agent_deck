@@ -1,5 +1,8 @@
+import { ExternalLink } from 'lucide-react'
 import { SUPPORTED_LANGUAGES } from '../data/architecture_data'
 import type { SiteCopyShape } from '../data/locales_16'
+import { GITHUB_REPO_URL } from '../data/release_info'
+import { GitHubMark } from './github_mark'
 
 interface SiteFooterProps {
   copy: SiteCopyShape
@@ -31,6 +34,16 @@ export function SiteFooter({ copy, version }: SiteFooterProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-[11.5px] font-semibold text-[var(--text-secondary)]">
+            <a
+              href={GITHUB_REPO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-mono-tech inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hover)] bg-[var(--bg-elevated)] px-3 py-1 font-bold text-[var(--text-primary)] transition-colors hover:border-[var(--accent-cyan)] hover:text-[var(--accent-cyan)]"
+            >
+              <GitHubMark className="h-3.5 w-3.5 shrink-0" />
+              <span dir="ltr">github.com/SunSeekerX/agent_deck</span>
+              <ExternalLink className="h-3 w-3 shrink-0 opacity-75" />
+            </a>
             {['Go 1.27', 'MyGo Native GPU', 'Turso MVCC', 'DuckDB 2.0', 'Zvec Proxima', 'Three.js WebGL2'].map(
               (tag) => (
                 <span
