@@ -1086,7 +1086,7 @@ func (m *Module) renderSysNetHostsTab(p uikit.Palette) {
 					}
 
 					edState := k.editorPtr
-					edState.Font = editor.Font{Family: p.Mono(), Size: p.FS(12.5), Weight: p.MonoWeight()}
+					uikit.AttachEditorFont(edState, p, -0.5)
 					ui.Watch(edState.Version, func(_, _ uint64) {
 						prevConf := len(st.HostsConflicts)
 						st.syncHostsEditorBufferBack()

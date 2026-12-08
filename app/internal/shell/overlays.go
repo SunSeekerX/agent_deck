@@ -188,7 +188,7 @@ func (a *App) renderSheet(p uikit.Palette, key string, z, mode int, w, maxH floa
 		bg.OnPointer(func(ui.PointerEvent) {})
 		newPanel := func() ui.Element {
 			pAttrs := []style.Attr{style.Width(w), style.Overflow(style.Clip), style.ZIndex(z + 1)}
-			if maxH > 0 { pAttrs = append(pAttrs, style.MaxHeight(maxH)) }
+			if maxH > 0 { pAttrs = append(pAttrs, style.MaxHeight(uikit.OverlayMaxHeightFunc(c, maxH, 24))) }
 			panel := ui.Column().Key(key + "-panel").Selectable().Style(pAttrs...).Modal().Role(ui.RoleDialog).Label(title)
 			if onBack != nil { panel.OnPressOutside(uikit.Action(onBack)) }
 			return panel
@@ -210,7 +210,7 @@ func (a *App) renderSheet(p uikit.Palette, key string, z, mode int, w, maxH floa
 			return
 		}
 		wrapAttrs := []style.Attr{style.Position(style.Absolute), style.Left(0), style.Right(0), style.ZIndex(z + 1), uikit.ModalMotion}
-		if mode == 1 { wrapAttrs = append(wrapAttrs, style.Top(54), style.Align(style.Center)) } else { wrapAttrs = append(wrapAttrs, style.Top(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center)) }
+		if mode == 1 { wrapAttrs = append(wrapAttrs, style.Top(max(float32(54), uikit.OverlaySafeTop(c)+6)), style.Align(style.Center)) } else { wrapAttrs = append(wrapAttrs, style.Top(uikit.OverlaySafeTop(c)), style.Bottom(0), style.Padding(8, 12, 12, 12), style.Align(style.Center), style.Justify(style.Center)) }
 		ui.Column().Style(wrapAttrs...).PassThrough(true).Children(func() {
 			uikit.StyleFloatingPanel(newPanel(), p, 13, false).Children(fill)
 		})

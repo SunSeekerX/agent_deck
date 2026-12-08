@@ -31,6 +31,7 @@ import (
 )
 
 type stubAgentsHost struct {
+	dataDir       string
 	snapDir       string
 	mu            sync.Mutex
 	cfg           appcfg.Config
@@ -174,7 +175,7 @@ func (h *stubAgentsHost) SaveConfigAsync() {
 	h.mu.Unlock()
 }
 func (h *stubAgentsHost) Layout() appcfg.DataLayout         { return appcfg.DataLayout{} }
-func (h *stubAgentsHost) DataDir() string                   { return "" }
+func (h *stubAgentsHost) DataDir() string                   { return h.dataDir }
 func (h *stubAgentsHost) SnapDir() string                   { return h.snapDir }
 func (h *stubAgentsHost) ConfigPath() string                { return "" }
 func (h *stubAgentsHost) Hub() *storage.Hub                 { return nil }
@@ -320,8 +321,8 @@ func TestAgentsOverlaysAndCustomConfigModal(t *testing.T) {
 		t.Fatalf("Init failed: %v", err)
 	}
 	m.RegisterOverlays(h.Overlays())
-	if h.Overlays().Len() != 5 {
-		t.Fatalf("expected 5 overlays registered, got %d", h.Overlays().Len())
+	if h.Overlays().Len() != 6 {
+		t.Fatalf("expected 6 overlays registered, got %d", h.Overlays().Len())
 	}
 	m.LoadDemoData()
 

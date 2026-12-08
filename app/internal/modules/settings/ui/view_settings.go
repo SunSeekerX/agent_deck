@@ -35,28 +35,18 @@ var startupWindowPresets = []struct {
 type settingsSectionMeta struct {
 	ID       string
 	LabelKey string
-	DescKey  string
 	Icon     *ui.SVG
 }
 
 var settingsSections = []settingsSectionMeta{
-	{"general", "t_settings_sec_general", "t_settings_sec_general_desc", uikit.IconSettings},
-	{"appearance", "t_settings_sec_appearance", "t_settings_sec_appearance_desc", uikit.IconPalette},
-	{"terminal", "t_settings_sec_terminal", "t_settings_sec_terminal_desc", uikit.IconTerminal},
-	{"gateway", "t_settings_sec_gateway", "t_settings_sec_gateway_desc", uikit.IconGateway},
-	{"storage", "t_settings_sec_storage", "t_settings_sec_storage_desc", uikit.IconDisk},
-	{"logs", "t_settings_sec_logs", "t_settings_sec_logs_desc", uikit.IconFile},
-	{"heatmap", "t_settings_sec_heatmap", "t_settings_sec_heatmap_desc", uikit.IconMonitor},
-	{"about", "t_settings_sec_about", "t_settings_sec_about_desc", uikit.IconInfo},
-}
-
-func findSettingsSectionMeta(id string) settingsSectionMeta {
-	for _, s := range settingsSections {
-		if s.ID == id {
-			return s
-		}
-	}
-	return settingsSections[0]
+	{"general", "t_settings_sec_general", uikit.IconSettings},
+	{"appearance", "t_settings_sec_appearance", uikit.IconPalette},
+	{"terminal", "t_settings_sec_terminal", uikit.IconTerminal},
+	{"gateway", "t_settings_sec_gateway", uikit.IconGateway},
+	{"storage", "t_settings_sec_storage", uikit.IconDisk},
+	{"logs", "t_settings_sec_logs", uikit.IconFile},
+	{"heatmap", "t_settings_sec_heatmap", uikit.IconMonitor},
+	{"about", "t_settings_sec_about", uikit.IconInfo},
 }
 
 func renderBoundInput(p uikit.Palette, key string, val *string, placeholder, a11yLabel string, password bool, onChange ...func(string)) *ui.TextInputElement {
@@ -97,50 +87,6 @@ func (m *Controller) renderSettingsPage(p uikit.Palette) {
 		return !m.shutDown
 	}, func() {
 		ui.Column().Style(style.Grow(1), style.MinHeight(0)).Children(func() {
-			// 顶部标题与模式切换栏
-			type headerKey struct {
-				section string
-				locale  string
-			}
-			ui.DynamicOn(func() headerKey {
-				m.settingsRev.Track()
-				sec := m.settingsSection
-				if sec == "" {
-					sec = "general"
-				}
-				return headerKey{section: sec, locale: i18n.Active()}
-			}, func(hk headerKey) {
-				activeMeta := findSettingsSectionMeta(hk.section)
-				ui.Row().Style(style.Padding(10, 16), style.Gap(10), style.Align(style.Center), style.Wrap(true), style.Background(p.TopBar), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
-					ui.Box().Style(uikit.SizeAttr(28, 28), style.Radius(p.ControlRadius), style.Background(p.AccentSoft), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true)).Children(func() {
-						ui.Icon(activeMeta.Icon).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent))
-					})
-					ui.Column().Style(style.Grow(1), style.MinWidth(180), style.Gap(1)).Children(func() {
-						ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
-							ui.Text(i18n.T("t_settings_title")).Style(style.FontSize(p.FS(14)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.SingleLine(true))
-							ui.Text("·").Style(style.FontSize(p.FS(13)), style.TextColor(p.TextMuted), style.SingleLine(true))
-							ui.Text(i18n.T(activeMeta.LabelKey)).Style(style.FontSize(p.FS(13.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Accent), style.SingleLine(true))
-						})
-						ui.Text(i18n.T(activeMeta.DescKey)).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary), style.SingleLine(true))
-					})
-					ui.Row().Style(style.Gap(6), style.Align(style.Center), style.Wrap(true), style.NoShrink(true)).Children(func() {
-						uikit.RenderPillButton(p, "set-page-to-drawer", uikit.IconSidebar, i18n.T("t_settings_btn_switch_drawer"), false, func() {
-							m.setSettingsLayout(appcfg.SettingsLayoutDrawer)
-						})
-
-						if hk.section != "heatmap" && hk.section != "about" {
-							uikit.RenderPrimaryAction(p, "set-page-save", uikit.IconCheck, i18n.T("t_settings_save_button"), func() {
-								m.commitWindowSizeInputs(false)
-								m.pushToast(i18n.T("t_settings_saved_toast"), "", "success")
-							})
-						}
-						uikit.RenderPillButton(p, "set-page-back", uikit.IconClose, i18n.T("t_settings_btn_back"), false, func() {
-							m.closeSettings()
-						})
-					})
-				})
-			})
-
 			// 主体双栏：左侧功能分区导航（ScrollView 固定挂载在 DynamicOn 外） + 右侧宽屏配置区
 			ui.Row().Style(style.Grow(1), style.MinHeight(0), style.Align(style.Stretch)).Children(func() {
 				type navKey struct {
@@ -153,71 +99,104 @@ func (m *Controller) renderSettingsPage(p uikit.Palette) {
 				}
 				ui.Column().Style(style.Width(202), style.NoShrink(true), style.Height(style.Fill), style.Background(p.Rail), style.BorderColor(p.Divider), style.BorderWidth(style.Pad(0, 1, 0, 0).Logical())).Children(func() {
 					ui.ScrollView().Key("set-nav-scroll").Unselectable().Style(style.Grow(1), style.MinHeight(0)).Children(func() {
-						ui.DynamicOn(func() navKey {
+						ui.DynamicOn(func() string {
 							m.settingsRev.Track()
-							m.logsRev.Track()
-							m.heatmapRev.Track()
-							uikit.TrackQuery()
-							q := ""
-							if m.host != nil && m.host.ActiveModule() == host.ModuleSettings {
-								q = strings.ToLower(strings.TrimSpace(m.host.Query()))
-							}
-							var telTotal int64
-							if m.telemetry != nil {
-								telTotal = m.telemetry.TotalEvents()
-							}
-							return navKey{
-								section:   m.settingsSection,
-								qEmpty:    q == "",
-								telEvents: telTotal,
-								crashes:   len(m.logs.Crashes),
-								hasUpdate: m.updateResult != nil && m.updateResult.HasUpdate,
-								locale:    i18n.Active(),
-							}
-						}, func(nk navKey) {
+							return i18n.Active()
+						}, func(_ string) {
 							ui.Column().Style(style.Padding(10, 8), style.Gap(3)).Children(func() {
 								for _, sec := range settingsSections {
 									secCopy := sec
-									active := nk.qEmpty && nk.section == secCopy.ID
 									label := i18n.T(secCopy.LabelKey)
-
-									var stateAttr style.Attr
-									if active {
-										stateAttr = style.Of(style.Background(p.AccentSoft), style.BorderWidth(1), style.BorderColor(p.AccentBorder))
-									} else {
-										stateAttr = style.Hover(style.Background(p.SurfaceSub))
+									isActive := func() bool {
+										m.settingsRev.Track()
+										uikit.TrackQuery()
+										q := ""
+										if m.host != nil && m.host.ActiveModule() == host.ModuleSettings {
+											q = strings.ToLower(strings.TrimSpace(m.host.Query()))
+										}
+										return q == "" && m.settingsSection == secCopy.ID
 									}
-									btn := ui.ButtonBase().Key("set-nav-"+secCopy.ID).Style(style.Width(style.Fill), style.Height(33), style.Padding(0, 9), style.Radius(p.ControlRadius), style.Justify(style.Start), style.Align(style.Center), style.Gap(8), style.Cursor(style.CursorPointer), stateAttr).Label(label)
-									btn.Children(func() {
-										barCol := style.Transparent
-										if active {
-											barCol = p.Accent
-										}
-										ui.Box().Style(uikit.SizeAttr(2.5, 14), style.Radius(2), style.Background(barCol), style.NoShrink(true))
-										fg := p.TextSecondary
-										ic := p.TextMuted
-										wt := 500
-										if active {
-											fg = p.Accent
-											ic = p.Accent
-											wt = 600
-										}
-										ui.Icon(secCopy.Icon).Style(uikit.SizeAttr(14, 14), style.TextColor(ic), style.NoShrink(true))
-										ui.Text(label).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(wt))), style.TextColor(fg), style.Grow(1), style.SingleLine(true))
-										if secCopy.ID == "heatmap" && nk.telEvents > 0 {
-											uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, fmt.Sprintf("%d", nk.telEvents))
-										} else if secCopy.ID == "logs" && nk.crashes > 0 {
-											uikit.RenderTinyTag(p, p.DangerSoft, p.Danger, fmt.Sprintf("%d", nk.crashes))
-										} else if secCopy.ID == "about" {
-											bg, tFg := p.SurfaceSub, p.TextMuted
-											if nk.hasUpdate {
-												bg, tFg = p.SuccessSoft, p.Success
+									hovered := ui.NewSignal(false)
+									btn := ui.ButtonBase().Key("set-nav-"+secCopy.ID).Style(
+										style.Width(style.Fill), style.Height(33), style.Padding(0, 9), style.Radius(p.ControlRadius),
+										style.Justify(style.Start), style.Align(style.Center), style.Gap(8), style.Cursor(style.CursorPointer),
+										style.Background(func() style.Color {
+											if isActive() {
+												return p.AccentSoft
 											}
-											uikit.RenderTinyTag(p, bg, tFg, updater.DisplayVersion())
+											if hovered.Get() {
+												return p.SurfaceSub
+											}
+											return style.Transparent
+										}),
+										uikit.ControlMotion,
+									).Label(label)
+									btn.OnHover(hovered.Set)
+									btn.Children(func() {
+										ui.Box().Style(uikit.SizeAttr(3, 14), style.NoShrink(true), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
+											ui.Show(isActive, func() {
+												ui.Box().Style(uikit.SizeAttr(2.5, 14), style.Radius(2), style.Background(p.Accent), uikit.TabIndicatorMotion("settings-nav"))
+											})
+										})
+										ui.Icon(secCopy.Icon).Style(
+											uikit.SizeAttr(14, 14), style.NoShrink(true),
+											style.TextColor(func() style.Color {
+												if isActive() {
+													return p.Accent
+												}
+												return p.TextMuted
+											}),
+										)
+										ui.Text(label).Style(
+											style.FontSize(p.FS(12.5)), style.Grow(1), style.SingleLine(true),
+											style.FontWeight(func() style.Weight {
+												if isActive() {
+													return style.Weight(p.FW(600))
+												}
+												return style.Weight(p.FW(500))
+											}),
+											style.TextColor(func() style.Color {
+												if isActive() {
+													return p.Accent
+												}
+												return p.TextSecondary
+											}),
+										)
+										if secCopy.ID == "heatmap" || secCopy.ID == "logs" || secCopy.ID == "about" {
+											ui.DynamicOn(func() navKey {
+												m.settingsRev.Track()
+												m.logsRev.Track()
+												m.heatmapRev.Track()
+												var telTotal int64
+												if m.telemetry != nil {
+													telTotal = m.telemetry.TotalEvents()
+												}
+												return navKey{
+													telEvents: telTotal,
+													crashes:   len(m.logs.Crashes),
+													hasUpdate: m.updateResult != nil && m.updateResult.HasUpdate,
+												}
+											}, func(nk navKey) {
+												if secCopy.ID == "heatmap" && nk.telEvents > 0 {
+													uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, fmt.Sprintf("%d", nk.telEvents))
+												} else if secCopy.ID == "logs" && nk.crashes > 0 {
+													uikit.RenderTinyTag(p, p.DangerSoft, p.Danger, fmt.Sprintf("%d", nk.crashes))
+												} else if secCopy.ID == "about" {
+													bg, tFg := p.SurfaceSub, p.TextMuted
+													if nk.hasUpdate {
+														bg, tFg = p.SuccessSoft, p.Success
+													}
+													uikit.RenderTinyTag(p, bg, tFg, updater.DisplayVersion())
+												}
+											})
 										}
 									})
 									btn.OnClick(uikit.Action(func() {
+										changedSec := m.settingsSection != secCopy.ID
 										m.settingsSection = secCopy.ID
+										if changedSec && m.pageScroll != nil {
+											m.pageScroll.ScrollTo(0, 0)
+										}
 										if secCopy.ID == "about" {
 											m.refreshAboutSnapshot()
 										} else if secCopy.ID == "storage" {
@@ -263,7 +242,7 @@ func (m *Controller) renderSettingsPage(p uikit.Palette) {
 				}, func(mk contentModeKey) {
 					if mk.mode == "heatmap" {
 						m.syncLogsWatchState(false)
-						ui.Column().Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+						ui.Column().Key("set-mode-heatmap").Style(style.Grow(1), style.MinWidth(0), style.Height(style.Fill), style.MinHeight(0), uikit.PageEnterMotion).Children(func() {
 							m.renderHeatmapModule(p)
 						})
 						return
@@ -272,8 +251,8 @@ func (m *Controller) renderSettingsPage(p uikit.Palette) {
 						m.syncLogsWatchState(false)
 						secRad := max(p.CardRadius-1, 6)
 						secBg := p.Card
-						ui.Column().Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0), style.Padding(14, 22, 16, 22), style.Align(style.Start)).Children(func() {
-							ui.Column().Style(style.Width(style.Fill), style.MaxWidth(960), style.Grow(1), style.MinHeight(0), style.Gap(12)).Children(func() {
+						ui.Column().Key("set-mode-terminal").Style(style.Grow(1), style.MinWidth(0), style.Height(style.Fill), style.MinHeight(0), style.Padding(16, 22, 24, 22), style.Align(style.Start), uikit.PageEnterMotion).Children(func() {
+							ui.Column().Style(style.Width(style.Fill), style.MaxWidth(920), style.Grow(1), style.MinHeight(0), style.Align(style.Stretch), style.Gap(14)).Children(func() {
 								m.renderSettingsSectionTerminal(p, secRad, secBg, true)
 							})
 						})
@@ -281,7 +260,9 @@ func (m *Controller) renderSettingsPage(p uikit.Palette) {
 					}
 
 					// 主配置区 ScrollView 固定挂载在 DynamicOn 外；内部仅随 section/query/locale 切换，不因分区内开关/输入重建
-					ui.ScrollView().Key("set-page-scroll").Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+					setPageSV := ui.ScrollView().Key("set-page-scroll").Style(style.Grow(1), style.MinWidth(0), style.Height(style.Fill), style.MinHeight(0))
+					m.pageScroll = uikit.AttachResponsiveWheelScroll(setPageSV, m.pageScroll)
+					setPageSV.Children(func() {
 						secRad := max(p.CardRadius-1, 6)
 						secBg := p.Card
 						ui.DynamicOn(func() sectionSlotKey {
@@ -297,8 +278,8 @@ func (m *Controller) renderSettingsPage(p uikit.Palette) {
 							}
 							return sectionSlotKey{section: sec, query: q, locale: i18n.Active()}
 						}, func(sk sectionSlotKey) {
-							ui.Column().Selectable().Style(style.Width(style.Fill), style.Padding(16, 22, 24, 22), style.Align(style.Start)).Children(func() {
-								ui.Column().Style(style.Width(style.Fill), style.MaxWidth(880), style.Gap(14)).Children(func() {
+							ui.Column().Key("set-sec-"+sk.section+"-"+sk.query).Selectable().Style(style.Width(style.Fill), style.Padding(16, 22, 24, 22), style.Align(style.Start), uikit.PageEnterMotion).Children(func() {
+								ui.Column().Style(style.Width(style.Fill), style.MaxWidth(920), style.Align(style.Stretch), style.Gap(14)).Children(func() {
 									if sk.query != "" {
 										matched := m.renderSettingsSearchResults(p, secRad, secBg, sk.query, false)
 										if !matched {
@@ -369,8 +350,6 @@ func (m *Controller) renderSettingsDrawer(p uikit.Palette) {
 						})
 					})
 
-					ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
-
 					type drawerFilterKey struct {
 						filter string
 						locale string
@@ -421,7 +400,9 @@ func (m *Controller) renderSettingsDrawer(p uikit.Palette) {
 						}
 
 						// 抽屉内容区 ScrollView 固定挂载在 DynamicOn 外
-						ui.ScrollView().Key("set-drawer-scroll").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+						setDrawerSV := ui.ScrollView().Key("set-drawer-scroll").Style(style.Grow(1), style.MinHeight(0))
+						uikit.AttachResponsiveWheelScroll(setDrawerSV, nil)
+						setDrawerSV.Children(func() {
 							secRad := max(p.CardRadius-2, 5)
 							secBg := p.Card
 							if p.UseLiquidGlass {
@@ -433,7 +414,7 @@ func (m *Controller) renderSettingsDrawer(p uikit.Palette) {
 								m.modalRev.Track()
 								return drawerFilterKey{filter: m.settingsDrawerFilter, locale: i18n.Active()}
 							}, func(fk drawerFilterKey) {
-								ui.Column().Selectable().Style(style.Padding(14, 16), style.Gap(14)).Children(func() {
+								ui.Column().Selectable().Style(style.Padding(14, 16), style.Gap(14), uikit.PageEnterMotion).Children(func() {
 									if fk.filter == "all" {
 										m.syncLogsWatchState(false)
 										m.renderSettingsSectionGeneral(p, secRad, secBg, true)
@@ -555,17 +536,9 @@ func (m *Controller) renderSettingsSearchResults(p uikit.Palette, secRad float32
 // =========================================================================
 
 func (m *Controller) renderSettingsSectionGeneral(p uikit.Palette, secRad float32, secBg style.Color, inDrawer bool) {
-	ui.Column().Style(style.Gap(8), style.Padding(11, 12), style.Radius(secRad), style.Background(secBg), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
-		uikit.RenderFieldLabel(p, i18n.T("t_settings_layout_title"), i18n.T("t_settings_layout_hint"))
-		opts := []struct {
-			id       string
-			icon     *ui.SVG
-			titleKey string
-			descKey  string
-		}{
-			{appcfg.SettingsLayoutPage, uikit.IconFocus, "t_settings_layout_page_title", "t_settings_layout_page_desc"},
-			{appcfg.SettingsLayoutDrawer, uikit.IconSidebar, "t_settings_layout_drawer_title", "t_settings_layout_drawer_desc"},
-		}
+	// 偏好设置打开方式：紧凑单行切换，不配冗长双行说明卡
+	ui.Row().Style(style.Width(style.Fill), style.Padding(10, 12), style.Radius(secRad), style.Background(secBg), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+		ui.Text(i18n.T("t_settings_layout_title")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
 		ui.DynamicOn(func() struct {
 			layout string
 			locale string
@@ -579,43 +552,19 @@ func (m *Controller) renderSettingsSectionGeneral(p uikit.Palette, secRad float3
 			layout string
 			locale string
 		}) {
-			ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Stretch)).Children(func() {
-				for _, opt := range opts {
-					optCopy := opt
-					active := lk.layout == optCopy.id
-					var stateAttr style.Attr
-					if active {
-						stateAttr = style.Of(style.Background(p.AccentSoft), style.BorderWidth(1.5), style.BorderColor(p.Accent))
-					} else {
-						stateAttr = style.Of(style.Background(p.Canvas), style.BorderWidth(1), style.BorderColor(p.Border), style.Hover(style.Background(p.SurfaceSub), style.BorderColor(p.BorderStrong)))
-					}
-					card := ui.ButtonBase().Key("set-layout-"+optCopy.id).Style(style.Grow(1), style.MinWidth(200), style.Padding(9, 11), style.Radius(p.ControlRadius), style.Justify(style.Start), style.Align(style.Start), style.Cursor(style.CursorPointer), stateAttr).Label(i18n.T(optCopy.titleKey))
-					card.Children(func() {
-						ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
-							ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
-								fg, ic := p.Text, p.TextMuted
-								if active {
-									fg, ic = p.Accent, p.Accent
-								}
-								ui.Icon(optCopy.icon).Style(uikit.SizeAttr(13.5, 13.5), style.TextColor(ic), style.NoShrink(true))
-								ui.Text(i18n.T(optCopy.titleKey)).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(fg), style.Grow(1), style.SingleLine(true))
-								if active {
-									uikit.RenderTinyTag(p, p.Card, p.Accent, i18n.T("t_heatmap_role_current_badge"))
-								}
-							})
-							ui.Text(i18n.T(optCopy.descKey)).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextSecondary))
-						})
-					})
-					card.OnClick(uikit.Action(func() {
-						m.setSettingsLayout(optCopy.id)
-					}))
-				}
+			ui.Row().Style(style.Gap(5), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+				uikit.RenderPillButton(p, "set-layout-"+appcfg.SettingsLayoutPage, uikit.IconFocus, i18n.T("t_settings_layout_page_title"), lk.layout == appcfg.SettingsLayoutPage, func() {
+					m.setSettingsLayout(appcfg.SettingsLayoutPage)
+				})
+				uikit.RenderPillButton(p, "set-layout-"+appcfg.SettingsLayoutDrawer, uikit.IconSidebar, i18n.T("t_settings_layout_drawer_title"), lk.layout == appcfg.SettingsLayoutDrawer, func() {
+					m.setSettingsLayout(appcfg.SettingsLayoutDrawer)
+				})
 			})
 		})
 	})
 
 	// 界面语言与时区
-	ui.Column().Style(style.Gap(10), style.Padding(11, 12), style.Radius(secRad), style.Background(secBg), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+	ui.Column().Style(style.Gap(10), style.Padding(11, 12), style.Radius(secRad), style.Background(secBg)).Children(func() {
 		ui.DynamicOn(func() struct {
 			cfgLang string
 			effLoc  string
@@ -675,7 +624,7 @@ func (m *Controller) renderSettingsSectionGeneral(p uikit.Palette, secRad float3
 
 	// 启动窗口大小与记忆位置（宽高输入框与开关固定挂载在 DynamicOn 外）
 	cfg := m.cfg()
-	ui.Column().Style(style.Gap(9), style.Padding(11, 12), style.Radius(secRad), style.Background(secBg), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+	ui.Column().Style(style.Gap(9), style.Padding(11, 12), style.Radius(secRad), style.Background(secBg)).Children(func() {
 		ui.DynamicOn(func() struct {
 			w, h   int
 			maxed  bool
@@ -766,10 +715,7 @@ func (m *Controller) renderSettingsSectionGeneral(p uikit.Palette, secRad float3
 
 		remBounds := cfg.RememberWindowBounds
 		ui.Row().Style(style.Align(style.Center)).Children(func() {
-			ui.Column().Style(style.Grow(1), style.Gap(1)).Children(func() {
-				ui.Text(i18n.T("t_settings_window_remember_bounds")).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text))
-				ui.Text(i18n.T("t_settings_window_remember_bounds_hint")).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted))
-			})
+			ui.Text(i18n.T("t_settings_window_remember_bounds")).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text), style.Grow(1))
 			remBoundsSig := uikit.BindBool(&remBounds, func(v bool) {
 				m.updateConfig(func(c *appcfg.Config) {
 					c.RememberWindowBounds = v
@@ -790,8 +736,8 @@ func (m *Controller) renderSettingsSectionGeneral(p uikit.Palette, secRad float3
 	})
 
 	// 用户角色画像与功能热力图入口
-	ui.Column().Style(style.Gap(8), style.Padding(10, 12), style.Radius(secRad), style.Background(secBg), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
-		uikit.RenderFieldLabel(p, i18n.T("t_settings_role_heatmap_title"), i18n.T("t_settings_role_heatmap_hint"))
+	ui.Column().Style(style.Gap(8), style.Padding(10, 12), style.Radius(secRad), style.Background(secBg)).Children(func() {
+		ui.Text(i18n.T("t_settings_role_heatmap_title")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
 		ui.DynamicOn(func() struct {
 			role   string
 			locale string
@@ -1168,6 +1114,76 @@ func (m *Controller) renderSettingsSectionAppearance(p uikit.Palette, secRad flo
 					})
 				}
 			})
+		})
+
+		ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
+
+		curEdFS := cfg.EffectiveEditorFontSize()
+		edFSSig := ui.NewSignal(float64(curEdFS))
+		ui.Watch(uikit.EditorFontRev().Get, func(_, _ uint64) {
+			cur := float64(uikit.EditorFontSize())
+			if edFSSig.Peek() != cur {
+				edFSSig.Set(cur)
+			}
+		})
+		ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+			ui.Text(i18n.T("t_settings_editor_fontsize_title")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.Grow(1))
+			ui.Text("Ctrl +/-/0").Style(style.FontSize(p.FS(10)), style.TextColor(p.TextMuted))
+			ui.Box().Style(style.Padding(2, 7), style.Radius(99), style.Background(p.AccentSoft), style.NoShrink(true)).Children(func() {
+				ui.Text(func() string {
+					return fmt.Sprintf("%d px", appcfg.ClampEditorFontSize(int(math.Round(edFSSig.Get()))))
+				}).Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Accent), style.SingleLine(true))
+			})
+			ui.Show(func() bool {
+				return appcfg.ClampEditorFontSize(int(math.Round(edFSSig.Get()))) != appcfg.DefaultEditorFontSize
+			}, func() {
+				uikit.RenderToggleChip(p, "edfs-reset", i18n.T("t_common_reset"), false, func() {
+					edFSSig.Set(float64(appcfg.DefaultEditorFontSize))
+					uikit.SetEditorFontSize(appcfg.DefaultEditorFontSize)
+					m.updateConfig(func(c *appcfg.Config) { c.EditorFontSize = appcfg.DefaultEditorFontSize })
+					m.saveConfigAsync()
+				})
+			})
+		})
+		ui.Slider(edFSSig, float64(appcfg.MinEditorFontSize), float64(appcfg.MaxEditorFontSize)).Key("set-edfs-slider").
+			Style(style.Width(style.Fill)).Label(i18n.T("t_settings_editor_fontsize_title")).OnChange(func() {
+			next := appcfg.ClampEditorFontSize(int(math.Round(edFSSig.Peek())))
+			if next != m.cfg().EffectiveEditorFontSize() {
+				uikit.SetEditorFontSize(next)
+				m.updateConfig(func(c *appcfg.Config) { c.EditorFontSize = next })
+				m.saveConfigAsync()
+			}
+		})
+		ui.DynamicOn(func() int { return appcfg.ClampEditorFontSize(int(math.Round(edFSSig.Get()))) }, func(activeEdFS int) {
+			ui.Row().Style(style.Gap(5), style.Wrap(true)).Children(func() {
+				for _, sz := range []int{11, 12, 13, 14, 16, 18, 20} {
+					val := sz
+					uikit.RenderToggleChip(p, fmt.Sprintf("edfs-%d", val), fmt.Sprintf("%dpx", val), activeEdFS == val, func() {
+						edFSSig.Set(float64(val))
+						uikit.SetEditorFontSize(val)
+						m.updateConfig(func(c *appcfg.Config) { c.EditorFontSize = val })
+						m.saveConfigAsync()
+					})
+				}
+			})
+		})
+
+		edMinimap := cfg.EditorMinimapEnabled()
+		edMMSig := uikit.BindBool(&edMinimap, func(v bool) {
+			uikit.SetEditorMinimapVisible(v)
+			m.updateConfig(func(c *appcfg.Config) { c.SetEditorMinimapEnabled(v) })
+			m.saveConfigAsync()
+		})
+		ui.Watch(uikit.EditorMinimapRev().Get, func(_, _ uint64) {
+			cur := uikit.EditorMinimapVisible()
+			if edMMSig.Peek() != cur {
+				edMinimap = cur
+				edMMSig.Set(cur)
+			}
+		})
+		ui.Row().Style(style.Align(style.Center)).Children(func() {
+			ui.Text(i18n.T("t_settings_editor_minimap_title")).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text), style.Grow(1))
+			ui.Switch(edMMSig, "").Key("set-ed-minimap").Label(i18n.T("t_settings_editor_minimap_title"))
 		})
 
 		ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))

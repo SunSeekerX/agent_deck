@@ -106,9 +106,9 @@ func (m *Module) renderRegularTab(p uikit.Palette, ready bool) {
 		}
 	}
 
-	ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Gap(9)).Children(func() {
+	ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Align(s.Stretch), s.Gap(9), uikit.PageEnterMotion).Children(func() {
 		// 左侧分类导航（固定 205px，外层容器持久挂载）
-		ui.Column().Style(s.Width(205), s.NoShrink(true), s.Height(s.Fill), s.Padding(8), s.Gap(4), s.Radius(10), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+		ui.Column().Style(s.Width(205), s.NoShrink(true), s.Height(s.Fill), s.MinHeight(0), s.Overflow(s.Clip), s.Padding(8), s.Gap(4), s.Radius(10), s.Background(p.Card)).Children(func() {
 			ui.DynamicOn(regKey, func(_ cleanerRegularKey) {
 				catTotals := m.categoryTotals()
 				cats := []struct {
@@ -169,8 +169,10 @@ func (m *Module) renderRegularTab(p uikit.Palette, ready bool) {
 			})
 		})
 
-		// 右侧可解释清理清单（ScrollView 挂载在 DynamicOn 外部，永不因点击/筛选重建）
-		ui.ScrollView().Key("cln-scroll-regular").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+		// 右侧可解释清理清单（ScrollView 挂载在 DynamicOn 外部，明确占满父行高度，永不因点击/筛选重建）
+		regSV := ui.ScrollView().Key("cln-scroll-regular").Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.MinHeight(0))
+		m.ws.regularScroll = uikit.AttachResponsiveWheelScroll(regSV, m.ws.regularScroll)
+		regSV.Children(func() {
 			ui.Column().Selectable().Style(s.Width(s.Fill), s.Gap(7), s.Padding(0, 2, 16, 0)).Children(func() {
 				ui.DynamicOn(regKey, func(_ cleanerRegularKey) {
 					items := m.filteredRegularItems()
@@ -271,7 +273,7 @@ func (m *Module) renderCleanerItemCard(p uikit.Palette, it junkcleaner.ScannedIt
 }
 
 func (m *Module) renderArtifactsTab(p uikit.Palette) {
-	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Gap(8)).Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8), uikit.PageEnterMotion).Children(func() {
 		ui.DynamicOn(func() cleanerArtifactsKey {
 			m.listRev.Track()
 			uikit.TrackQuery()
@@ -396,7 +398,9 @@ func (m *Module) renderArtifactsTab(p uikit.Palette) {
 }
 
 func (m *Module) renderHeavyTab(p uikit.Palette) {
-	ui.ScrollView().Key("cln-scroll-heavy").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+	heavySV := ui.ScrollView().Key("cln-scroll-heavy").Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), uikit.PageEnterMotion)
+	uikit.AttachResponsiveWheelScroll(heavySV, nil)
+	heavySV.Children(func() {
 		ui.Column().Selectable().Style(s.Gap(10), s.Padding(0, 2, 16, 0)).Children(func() {
 			ui.DynamicOn(func() cleanerHeavyKey {
 				m.listRev.Track()
@@ -585,7 +589,9 @@ func (m *Module) renderHeavyCard(p uikit.Palette, key, title, desc, sizeText, bt
 }
 
 func (m *Module) renderHistoryTab(p uikit.Palette) {
-	ui.ScrollView().Key("cln-scroll-history").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+	histSV := ui.ScrollView().Key("cln-scroll-history").Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), uikit.PageEnterMotion)
+	uikit.AttachResponsiveWheelScroll(histSV, nil)
+	histSV.Children(func() {
 		ui.Column().Selectable().Style(s.Gap(10), s.Padding(0, 2, 16, 0)).Children(func() {
 			ui.DynamicOn(func() cleanerHistoryKey {
 				m.listRev.Track()

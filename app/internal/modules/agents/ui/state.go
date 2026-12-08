@@ -828,6 +828,7 @@ func (m *Module) commitGatewayModeChange(ag registry.DiscoveredAgent, mode appcf
 			m.agents[idx].ConfigFileFingerprints = result.fileFingerprints
 		}
 		m.syncAgentActiveProfilesLocked()
+		m.syncEditorActiveProfileLinkLocked(ag.Key)
 	}
 	if m.editorDrawer.Open && m.editorDrawer.AgentKey == ag.Key {
 		m.editorDrawer.BaseURL, m.editorDrawer.APIKey = result.visual.BaseURL, result.visual.APIKey
@@ -842,7 +843,7 @@ func (m *Module) commitGatewayModeChange(ag registry.DiscoveredAgent, mode appcf
 			edited.SetLanguage(lang)
 			m.editorDrawer.OriginalBuf, m.editorDrawer.EditBuf = original, edited
 			m.editorDrawer.CodeEditor = &editor.State{Buffer: edited, DiffBase: original, SoftWrap: m.editorDrawer.SoftWrap}
-			m.editorDrawer.DiffViewer = &editor.DiffState{Old: original, New: edited, Layout: editor.DiffUnified, Editable: true, Wrap: m.editorDrawer.SoftWrap}
+			m.editorDrawer.DiffViewer = &editor.DiffState{Old: original, New: edited, Layout: editor.DiffSplit, Editable: true, Wrap: m.editorDrawer.SoftWrap}
 			m.editorDrawer.Snapshots = result.snapshots
 			m.syncEditorWatchSnapshot()
 		}

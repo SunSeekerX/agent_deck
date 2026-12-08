@@ -137,6 +137,12 @@ func New(opts Options, features ...host.Feature) *App {
 		}
 	}
 	a.cfg.Normalize()
+	uikit.BindEditorFontSize(a.cfg.EffectiveEditorFontSize(), func(sz int, reset bool) {
+		a.cfg.EditorFontSize = sz
+		a.saveAppConfigDebounced(180 * time.Millisecond)
+		a.Toast(host.ToastSpec{ID: "editor-font-size", Title: i18n.T(pick(reset, "t_settings_editor_fontsize_reset_title", "t_settings_editor_fontsize_adjusted_title")), Description: i18n.Tf("t_settings_editor_fontsize_current_desc", i18n.Args{"size": sz}), Kind: "info"})
+	})
+	uikit.BindEditorMinimap(a.cfg.EditorMinimapEnabled(), func(vis bool) { a.cfg.SetEditorMinimapEnabled(vis); a.saveAppConfigDebounced(180 * time.Millisecond) })
 	i18n.SetActive(i18n.ResolveLocale(opts.LanguageOverride, a.cfg.NormalizedLanguage(), a.preferredLanguages()))
 	a.initConfigSaveQueue()
 	a.registerShellOverlays()
@@ -145,6 +151,8 @@ func New(opts Options, features ...host.Feature) *App {
 	})
 	uistore.Subscribe(a.events, func(ev host.ConfigChangedEvent) {
 		a.theme.theme = nil
+		uikit.SetEditorFontSize(a.cfg.EffectiveEditorFontSize())
+		uikit.SetEditorMinimapVisible(a.cfg.EditorMinimapEnabled())
 		a.applyAppearanceToHost()
 		a.syncWindowMinimumSize()
 		a.syncDesktopIntegrations()
@@ -444,6 +452,7 @@ func (a *App) OpenAgentConfig(agentKey string, fileIndex int) error {
 	a.Navigate(host.ModuleAgents, host.EditorOpenRequest{AgentKey: agentKey, FileIndex: fileIndex})
 	return nil
 }
+func (a *App) SetUIUpdateHook(fn func(func())) { a.uiUpdateHook = fn }
 func (a *App) UpdateUI(fn func()) {
 	if fn == nil { return }
 	safe := func() { defer applog.Recover("shell.ui", "update_ui", nil); uikit.RunCoalescedUI(fn) }

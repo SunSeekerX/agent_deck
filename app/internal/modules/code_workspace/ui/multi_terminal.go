@@ -377,7 +377,7 @@ func (m *Module) captureSavedWorkspaceTerminals() []codews.PersistedWorkspaceTer
 	if m.isDemo() || m.cfg().Terminal.NormalizedSessionRestoreMode() == "off" {
 		return nil
 	}
-	if len(m.term.Sessions) == 0 {
+	if len(m.term.Sessions) == 0 && len(m.term.TearOutWindows) == 0 {
 		return nil
 	}
 	includeContent := m.cfg().Terminal.NormalizedSessionRestoreMode() == "layout_and_content"
@@ -403,12 +403,33 @@ func (m *Module) captureSavedWorkspaceTerminals() []codews.PersistedWorkspaceTer
 		}
 	}
 
-	activeID := firstNonEmpty(m.codeWS.ActiveTermID, m.term.ActiveSessionID)
-	out := make([]codews.PersistedWorkspaceTerm, 0, min(len(m.term.Sessions), maxSavedWorkspaceTerms))
+	type saveTermItem struct {
+		sess     *embeddedTermSession
+		dockZone string
+	}
+	candidates := make([]saveTermItem, 0, len(m.term.Sessions)+len(m.term.TearOutWindows))
 	for _, s := range m.term.Sessions {
 		if s == nil || s.IsService {
 			continue
 		}
+		candidates = append(candidates, saveTermItem{sess: s, dockZone: dockZoneBySess[s.ID]})
+	}
+	for _, tid := range m.sortedWorkspaceTearOutIDs() {
+		entry := m.term.TearOutWindows[tid]
+		if entry == nil || entry.Session == nil || entry.Session.IsService {
+			continue
+		}
+		dz := "bottom"
+		if entry.OrigSide == "top" {
+			dz = "top:0"
+		}
+		candidates = append(candidates, saveTermItem{sess: entry.Session, dockZone: dz})
+	}
+
+	activeID := firstNonEmpty(m.codeWS.ActiveTermID, m.term.ActiveSessionID)
+	out := make([]codews.PersistedWorkspaceTerm, 0, min(len(candidates), maxSavedWorkspaceTerms))
+	for _, item := range candidates {
+		s := item.sess
 		if len(out) >= maxSavedWorkspaceTerms {
 			break
 		}
@@ -441,7 +462,7 @@ func (m *Module) captureSavedWorkspaceTerminals() []codews.PersistedWorkspaceTer
 			Target:       m.sessionTargetString(s),
 			Command:      ap.Command,
 			ProfileID:    s.Profile.ID,
-			DockZone:     dockZoneBySess[s.ID],
+			DockZone:     item.dockZone,
 			WasActive:    s.ID == activeID,
 			RestoredTail: tail,
 		}

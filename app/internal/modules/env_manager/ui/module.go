@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	appcfg "agent_deck/internal/core/config"
@@ -55,7 +56,13 @@ type Module struct {
 	bodyRev   uikit.Rev
 	modalRev  uikit.Rev
 
-	unsubLocale func()
+	unsubLocale    func()
+	proxyMu        sync.Mutex
+	proxyRefreshMu sync.Mutex
+	proxyCacheCfg  netproxy.ProxyConfig
+	proxyCacheKey  string
+	proxyCacheAt   time.Time
+	proxyProbing   bool
 }
 
 var (
@@ -593,14 +600,78 @@ func (m *Module) runInstallCommandInTerminal(title, command string, env envscan.
 	}
 }
 
+func (m *Module) ensureProxyConfigBackground() netproxy.ProxyConfig {
+	m.proxyMu.Lock()
+	if !m.proxyCacheAt.IsZero() && time.Since(m.proxyCacheAt) <= 30*time.Second {
+		cfg := m.proxyCacheCfg
+		m.proxyMu.Unlock()
+		return cfg
+	}
+	m.proxyMu.Unlock()
+
+	m.proxyRefreshMu.Lock()
+	defer m.proxyRefreshMu.Unlock()
+
+	m.proxyMu.Lock()
+	if !m.proxyCacheAt.IsZero() && time.Since(m.proxyCacheAt) <= 30*time.Second {
+		cfg := m.proxyCacheCfg
+		m.proxyMu.Unlock()
+		return cfg
+	}
+	m.proxyMu.Unlock()
+
+	cfg := netproxy.DetectProxyConfig()
+	key := strings.TrimSpace(cfg.EffectiveProxy)
+
+	m.proxyMu.Lock()
+	changed := m.proxyCacheKey != "" && m.proxyCacheKey != key
+	m.proxyCacheCfg = cfg
+	m.proxyCacheKey = key
+	m.proxyCacheAt = time.Now()
+	m.proxyMu.Unlock()
+
+	if changed {
+		m.updateUI(func() { m.bodyRev.Bump() })
+	}
+	return cfg
+}
+
+func (m *Module) cachedProxyKeyNonBlocking() string {
+	m.proxyMu.Lock()
+	key := m.proxyCacheKey
+	needRefresh := !m.proxyProbing && (m.proxyCacheAt.IsZero() || time.Since(m.proxyCacheAt) > 30*time.Second)
+	if needRefresh {
+		m.proxyProbing = true
+	}
+	m.proxyMu.Unlock()
+
+	if needRefresh {
+		go func() {
+			defer func() {
+				m.proxyMu.Lock()
+				m.proxyProbing = false
+				m.proxyMu.Unlock()
+			}()
+			_ = m.ensureProxyConfigBackground()
+		}()
+	}
+	return key
+}
+
 func (m *Module) lookupOrQueueSiteFavicon(request uikit.SiteFaviconRequest) (ui.ImageSource, bool) {
-	proxyCfg := netproxy.DetectProxyConfig()
-	proxyURL := strings.TrimSpace(proxyCfg.EffectiveProxy)
+	if img, ok := uikit.LookupOrQueueSiteFavicon(request, uikit.SiteFaviconLookupOptions{Disabled: true}); ok {
+		return img, true
+	}
+	if m.isDemo() || m.disableDesktop() {
+		return nil, false
+	}
+	proxyKey := m.cachedProxyKeyNonBlocking()
 	return uikit.LookupOrQueueSiteFavicon(request, uikit.SiteFaviconLookupOptions{
-		Disabled:      m.isDemo() || m.disableDesktop(),
+		Disabled:      false,
 		DataDir:       m.dataDir(),
-		ProxyCacheKey: proxyURL,
+		ProxyCacheKey: proxyKey,
 		BuildClient: func() (*http.Client, error) {
+			proxyURL := strings.TrimSpace(m.ensureProxyConfigBackground().EffectiveProxy)
 			tr := &http.Transport{}
 			if proxyURL != "" {
 				if parsed, err := url.Parse(proxyURL); err == nil {

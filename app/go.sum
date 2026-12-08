@@ -73,8 +73,8 @@ github.com/duckdb/duckdb-go/v2 v2.20001.0 h1:6YGztAujmp4S/kTprvkmulzMokTnm2fHWoG
 github.com/duckdb/duckdb-go/v2 v2.20001.0/go.mod h1:N+RrhtTOVZOLmrq7VZTJQwVvJ1PyX5+PULlxEOVsKwE=
 github.com/ebitengine/purego v0.11.1 h1:2zpWRSQNVKN4eKsKO9eM1ILDgWfYMY9GwqRmK6XeQ/0=
 github.com/ebitengine/purego v0.11.1/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
-github.com/egoist/mygo v1.0.0-beta.2 h1:68z/BPPSRXcfNXWGd7+2ZVbxux2HW+vAeTwRHU0oFc0=
-github.com/egoist/mygo v1.0.0-beta.2/go.mod h1:iAc9i/Bl2Xfjb76Xia5pMHmUC/rbtmjrYuN666m7ueQ=
+github.com/egoist/mygo v1.0.0-beta.6 h1:bPAT+eV/+s/Zy2+d8np1XLfeag0oyuj26uWZaJQBYW4=
+github.com/egoist/mygo v1.0.0-beta.6/go.mod h1:iAc9i/Bl2Xfjb76Xia5pMHmUC/rbtmjrYuN666m7ueQ=
 github.com/getsentry/sentry-go v0.27.0 h1:Pv98CIbtB3LkMWmXi4Joa5OOcwbmnX88sF5qbK3r3Ps=
 github.com/getsentry/sentry-go v0.27.0/go.mod h1:lc76E2QywIyW8WuBnwl8Lc4bkmQH4+w1gwTf25trprY=
 github.com/ghemawat/stream v0.0.0-20171120220530-696b145b53b9 h1:r5GgOLGbza2wVHRzK7aAj6lWZjfbAwiu/RDCVOKjRyM=

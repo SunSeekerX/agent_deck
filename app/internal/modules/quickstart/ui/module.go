@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"agent_deck/internal/core/config"
@@ -23,12 +24,19 @@ import (
 
 // Module 是「5 步新手快速引导与中转目录」垂直业务积木的独立 UI 入口。
 type Module struct {
-	host        host.HostContext
-	relayDir    *relaydir.Manager
-	state       quickstartUIState
-	stepRev     uikit.Rev
-	modalRev    uikit.Rev
-	unsubLocale func()
+	host          host.HostContext
+	relayDir      *relaydir.Manager
+	state         quickstartUIState
+	stepRev       uikit.Rev
+	modalRev      uikit.Rev
+	unsubLocale    func()
+	proxyMu        sync.Mutex
+	proxyRefreshMu sync.Mutex
+	proxyCacheCfg  netproxy.ProxyConfig
+	proxyCacheKey  string
+	proxyCacheAt   time.Time
+	proxyProbing   bool
+	detectProxyFn  func() netproxy.ProxyConfig
 }
 
 func (m *Module) bumpStep() {
@@ -488,25 +496,92 @@ func (m *Module) resolveEnvOSFamily(envID, envLabel string) string {
 	return fam
 }
 
+func (m *Module) detectProxyFunc() func() netproxy.ProxyConfig {
+	if m.detectProxyFn != nil {
+		return m.detectProxyFn
+	}
+	return netproxy.DetectProxyConfig
+}
+
+// ensureProxyConfigBackground 仅在后台 goroutine 中调用，带 30s TTL 与串行刷新锁，绝不在 UI 渲染线程触碰注册表或系统代理。
+func (m *Module) ensureProxyConfigBackground() netproxy.ProxyConfig {
+	m.proxyMu.Lock()
+	if !m.proxyCacheAt.IsZero() && time.Since(m.proxyCacheAt) <= 30*time.Second {
+		cfg := m.proxyCacheCfg
+		m.proxyMu.Unlock()
+		return cfg
+	}
+	m.proxyMu.Unlock()
+
+	m.proxyRefreshMu.Lock()
+	defer m.proxyRefreshMu.Unlock()
+
+	m.proxyMu.Lock()
+	if !m.proxyCacheAt.IsZero() && time.Since(m.proxyCacheAt) <= 30*time.Second {
+		cfg := m.proxyCacheCfg
+		m.proxyMu.Unlock()
+		return cfg
+	}
+	m.proxyMu.Unlock()
+
+	cfg := m.detectProxyFunc()()
+	key := fmt.Sprintf("auto|%x", sha256.Sum256([]byte(cfg.EffectiveProxy)))
+
+	m.proxyMu.Lock()
+	changed := m.proxyCacheKey != "" && m.proxyCacheKey != key
+	m.proxyCacheCfg = cfg
+	m.proxyCacheKey = key
+	m.proxyCacheAt = time.Now()
+	m.proxyMu.Unlock()
+
+	if changed {
+		m.updateUI(func() { m.stepRev.Bump() })
+	}
+	return cfg
+}
+
+// cachedProxyKeyNonBlocking 仅读取内存缓存键；缓存未就绪或过期时仅异步触发一次后台探测，渲染线程零系统调用。
+func (m *Module) cachedProxyKeyNonBlocking() string {
+	m.proxyMu.Lock()
+	key := m.proxyCacheKey
+	needRefresh := !m.proxyProbing && (m.proxyCacheAt.IsZero() || time.Since(m.proxyCacheAt) > 30*time.Second)
+	if needRefresh {
+		m.proxyProbing = true
+	}
+	m.proxyMu.Unlock()
+
+	if needRefresh {
+		go func() {
+			defer func() {
+				m.proxyMu.Lock()
+				m.proxyProbing = false
+				m.proxyMu.Unlock()
+			}()
+			_ = m.ensureProxyConfigBackground()
+		}()
+	}
+	return key
+}
+
 func (m *Module) lookupOrQueueRuntimeRelayIcon(hostName string) (ui.ImageSource, bool) {
 	req := uikit.SiteFaviconRequest{Origin: uikit.FaviconOrigin("https://" + hostName)}
 	if req.Origin == "" {
 		return nil, false
 	}
-	// Fast path: check in-memory favicon cache before touching proxy detection or hashing.
+	// Fast path: check in-memory favicon cache before touching proxy cache or queuing fetch.
 	if img, ok := uikit.LookupOrQueueSiteFavicon(req, uikit.SiteFaviconLookupOptions{Disabled: true}); ok {
 		return img, true
 	}
 	if m.isDemo() || m.disableDesktop() {
 		return nil, false
 	}
-	proxyCfg := netproxy.DetectProxyConfig()
-	proxyKey := fmt.Sprintf("auto|%x", sha256.Sum256([]byte(proxyCfg.EffectiveProxy)))
+	proxyKey := m.cachedProxyKeyNonBlocking()
 	return uikit.LookupOrQueueSiteFavicon(req, uikit.SiteFaviconLookupOptions{
 		Disabled:      false,
 		DataDir:       m.dataDir(),
 		ProxyCacheKey: proxyKey,
 		BuildClient: func() (*http.Client, error) {
+			proxyCfg := m.ensureProxyConfigBackground()
 			tr := &http.Transport{}
 			if proxyCfg.EffectiveProxy != "" {
 				if u, err := url.Parse(proxyCfg.EffectiveProxy); err == nil {
@@ -517,7 +592,7 @@ func (m *Module) lookupOrQueueRuntimeRelayIcon(hostName string) (ui.ImageSource,
 			}
 			return &http.Client{Timeout: 4500 * time.Millisecond, Transport: tr}, nil
 		},
-		OnLoaded: func() { m.updateUI(func() {}) },
+		OnLoaded: func() { m.updateUI(func() { m.stepRev.Bump() }) },
 	})
 }
 

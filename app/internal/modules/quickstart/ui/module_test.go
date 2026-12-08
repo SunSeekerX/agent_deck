@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode"
@@ -25,6 +26,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/netproxy"
 	"agent_deck/internal/kit/uistore"
 	"agent_deck/internal/modules/quickstart/model_fetch"
 	"agent_deck/internal/modules/quickstart/relay_dir"
@@ -90,6 +92,7 @@ type mockQuickstartHost struct {
 	dataDir      string
 	snapDir      string
 	demo         bool
+	allowDesktop bool
 	locale       string
 	query        string
 	envs         []envscan.Environment
@@ -224,7 +227,7 @@ func (h *mockQuickstartHost) Hub() *storage.Hub         { return nil }
 func (h *mockQuickstartHost) Writable() bool            { return !h.demo }
 func (h *mockQuickstartHost) IsDemo() bool              { return h.demo }
 func (h *mockQuickstartHost) IsDev() bool               { return false }
-func (h *mockQuickstartHost) DisableDesktop() bool      { return true }
+func (h *mockQuickstartHost) DisableDesktop() bool      { return !h.allowDesktop }
 func (h *mockQuickstartHost) IsRTL() bool               { return i18n.IsRTL(h.locale) }
 func (h *mockQuickstartHost) IsCJK() bool               { return i18n.IsCJK(h.locale) }
 func (h *mockQuickstartHost) EffectiveLocale() string   { return h.locale }
@@ -1508,5 +1511,75 @@ func TestQuickstartZCodeCLIUsesOfficialBuildGuide(t *testing.T) {
 		if method.Command != "" || method.UpgradeCmd != "" || method.DownloadURL != registry.ZCodeCLIQuickstartURL {
 			t.Fatalf("unexpected ZCode CLI installation method: %+v", method)
 		}
+	}
+}
+
+func TestQuickstartRelayIconNeverProbesProxyOnRenderThread(t *testing.T) {
+	h := newMockQuickstartHost(t, false)
+	h.allowDesktop = true
+	mod := New()
+	if err := mod.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+
+	probeStarted := make(chan struct{}, 4)
+	releaseProbe := make(chan struct{})
+	var probeCalls atomic.Int32
+	mod.detectProxyFn = func() netproxy.ProxyConfig {
+		probeCalls.Add(1)
+		select {
+		case probeStarted <- struct{}{}:
+		default:
+		}
+		<-releaseProbe
+		return netproxy.ProxyConfig{EffectiveProxy: "http://127.0.0.1:7890"}
+	}
+
+	// 冷缓存下，渲染线程调用 lookupOrQueueRuntimeRelayIcon 必须立即返回且不阻塞在代理探测上
+	start := time.Now()
+	_, _ = mod.lookupOrQueueRuntimeRelayIcon("cold-proxy-probe-check.invalid")
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("lookupOrQueueRuntimeRelayIcon blocked render thread on cold proxy cache for %v", elapsed)
+	}
+	select {
+	case <-probeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected background proxy probe goroutine to start")
+	}
+	close(releaseProbe)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mod.proxyMu.Lock()
+		ready := !mod.proxyCacheAt.IsZero() && mod.proxyCacheCfg.EffectiveProxy == "http://127.0.0.1:7890"
+		mod.proxyMu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mod.proxyMu.Lock()
+	gotProxy := mod.proxyCacheCfg.EffectiveProxy
+	// 强制过期缓存，验证过期后渲染线程仍然不发生同步探测
+	mod.proxyCacheAt = time.Now().Add(-60 * time.Second)
+	mod.proxyMu.Unlock()
+	if gotProxy != "http://127.0.0.1:7890" {
+		t.Fatalf("expected background probe to populate proxy cache, got %q", gotProxy)
+	}
+
+	releaseExpired := make(chan struct{})
+	mod.detectProxyFn = func() netproxy.ProxyConfig {
+		probeCalls.Add(1)
+		<-releaseExpired
+		return netproxy.ProxyConfig{EffectiveProxy: "http://127.0.0.1:7891"}
+	}
+	start = time.Now()
+	_, _ = mod.lookupOrQueueRuntimeRelayIcon("expired-proxy-probe-check.invalid")
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("lookupOrQueueRuntimeRelayIcon blocked render thread on expired proxy cache for %v", elapsed)
+	}
+	close(releaseExpired)
+	if probeCalls.Load() < 1 {
+		t.Fatalf("expected async proxy probe calls >= 1, got %d", probeCalls.Load())
 	}
 }

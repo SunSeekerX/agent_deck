@@ -181,8 +181,8 @@ func (m *Module) renderCustomConfigModal(p uikit.Palette) {
 				cm.Open = false
 			}))
 
-			ui.Column().Key("ccfg-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
-				panel := ui.Column().Key("ccfg-panel").Selectable().Style(s.Width(m.coreModalWidthFunc(580, 48)), s.MaxHeight(680), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_custom_cfg_modal_title"))
+			ui.Column().Key("ccfg-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(ui.Current())), s.Right(0), s.Bottom(0), s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+				panel := ui.Column().Key("ccfg-panel").Selectable().Style(s.Width(m.coreModalWidthFunc(580, 48)), s.MaxWidth(s.Percent(100)), s.MaxHeight(uikit.OverlayMaxHeightFunc(ui.Current(), 680, 24)), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_custom_cfg_modal_title"))
 					uikit.StyleFloatingPanel(panel, p, 13, false)
 
 					panel.Children(func() {

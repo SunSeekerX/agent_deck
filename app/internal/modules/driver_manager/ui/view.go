@@ -59,7 +59,7 @@ func (m *Module) renderDriverModule(p uikit.Palette) {
 	}
 
 	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Padding(10, 14), s.Gap(8)).Children(func() {
-		// 1 & 1.5 顶部态势横幅、加载条、异常与重启提醒（仅随 headerRev 更新）
+		// 1 & 1.5 顶部紧凑状态与操作栏、加载条、异常与重启提醒（仅随 headerRev 更新）
 		ui.DynamicOn(func() drvHeaderKey {
 			m.headerRev.Track()
 			snap := m.ws.Snapshot
@@ -82,22 +82,17 @@ func (m *Module) renderDriverModule(p uikit.Palette) {
 			}
 		}, func(_ drvHeaderKey) {
 			snap := m.ws.Snapshot
-			ui.Row().Selectable().Style(s.Width(s.Fill), s.Padding(9, 13), s.Gap(10), s.Radius(11), s.Align(s.Center), s.Wrap(true), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard}), s.NoShrink(true)).Children(func() {
-				ui.Column().Style(s.Grow(1), s.MinWidth(230), s.Gap(3)).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(7), s.Wrap(true)).Children(func() {
-						ui.Icon(uikit.IconDriver).Style(uikit.SizeAttr(15.5, 15.5), s.TextColor(p.Accent), s.NoShrink(true))
-						ui.Text(i18n.T("t_driver_title")).Style(s.FontSize(p.FS(14.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
-						if m.ws.Loaded {
-							uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_driver_badge_scanned_ms", i18n.Args{"ms": snap.ElapsedMs}))
-						}
-						if snap.ProblemDeviceCount > 0 {
-							uikit.RenderBadge(p, p.DangerSoft, p.Danger, i18n.Tf("t_driver_badge_problems", i18n.Args{"count": snap.ProblemDeviceCount}))
-						}
-						if snap.OldPackagesCount > 0 {
-							uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.Tf("t_driver_badge_old_pkgs", i18n.Args{"count": snap.OldPackagesCount, "size": formatBytesGB(snap.OldPackagesBytes)}))
-						}
-					})
-					ui.Text(i18n.T("t_driver_subtitle")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary), s.SingleLine(true))
+			ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center), s.Wrap(true), s.NoShrink(true)).Children(func() {
+				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+					if m.ws.Loaded {
+						uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_driver_badge_scanned_ms", i18n.Args{"ms": snap.ElapsedMs}))
+					}
+					if snap.ProblemDeviceCount > 0 {
+						uikit.RenderBadge(p, p.DangerSoft, p.Danger, i18n.Tf("t_driver_badge_problems", i18n.Args{"count": snap.ProblemDeviceCount}))
+					}
+					if snap.OldPackagesCount > 0 {
+						uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.Tf("t_driver_badge_old_pkgs", i18n.Args{"count": snap.OldPackagesCount, "size": formatBytesGB(snap.OldPackagesBytes)}))
+					}
 				})
 
 				ui.Row().Style(s.Gap(6), s.NoShrink(true), s.Align(s.Center), s.Wrap(true)).Children(func() {
@@ -194,6 +189,7 @@ func (m *Module) renderDriverModule(p uikit.Palette) {
 						return p.Border
 					}),
 					s.Hover(s.Background(p.CardHover), s.BorderColor(p.BorderStrong)),
+					uikit.ControlMotion,
 				).Label(i18n.T(tb.a11yKey))
 				btn.Children(func() {
 					fg := func() s.Color {
@@ -225,18 +221,20 @@ func (m *Module) renderDriverModule(p uikit.Palette) {
 			m.tabRev.Track()
 			return drvTabSlotKey{tab: m.ws.Tab, locale: i18n.Active()}
 		}, func(tk drvTabSlotKey) {
-			switch tk.tab {
-			case driverTabDevices:
-				m.renderDevicesTab(p)
-			case driverTabStore:
-				m.renderStoreTab(p)
-			case driverTabUpdates:
-				m.renderUpdatesTab(p)
-			case driverTabBackups:
-				m.renderBackupsTab(p)
-			case driverTabDiagnosis:
-				m.renderDiagnosisTab(p)
-			}
+			ui.Column().Key(fmt.Sprintf("drv-tab-body-%d", tk.tab)).Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0), s.Gap(8), uikit.PageEnterMotion).Children(func() {
+				switch tk.tab {
+				case driverTabDevices:
+					m.renderDevicesTab(p)
+				case driverTabStore:
+					m.renderStoreTab(p)
+				case driverTabUpdates:
+					m.renderUpdatesTab(p)
+				case driverTabBackups:
+					m.renderBackupsTab(p)
+				case driverTabDiagnosis:
+					m.renderDiagnosisTab(p)
+				}
+			})
 		})
 	})
 }

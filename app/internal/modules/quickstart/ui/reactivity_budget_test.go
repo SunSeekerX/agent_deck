@@ -69,6 +69,25 @@ func TestQuickstartReactivityBudgetAndScrollStability(t *testing.T) {
 		t.Fatalf("Quickstart Step 4 rebuilt %d nodes on unrelated uikit.BumpUI(), want 0", delta)
 	}
 
+	// 4. Step 4 Relay Directory header forwards wheel events cleanly (zero dead-zone!)
+	//    and rapid wheel scrolling stays responsive without untracked reads.
+	if hdrRect, ok := tt.Find(i18n.T("t_quickstart_relaydir_title")); ok {
+		firstRelayName := ""
+		if entries := m.quickstartFilteredRelays(); len(entries) > 0 {
+			firstRelayName = entries[0].Name
+		}
+		if firstRelayName != "" {
+			if beforeCard, found := tt.Find(firstRelayName); found {
+				tt.Scroll(hdrRect.Center(), 0, 180)
+				tt.Advance(120 * time.Millisecond)
+				tt.Frame()
+				if afterCard, foundAfter := tt.Find(firstRelayName); foundAfter && afterCard.Y >= beforeCard.Y-20 {
+					t.Fatalf("expected wheel over Quickstart Step 4 header to scroll relay list: before Y=%.1f, after Y=%.1f", beforeCard.Y, afterCard.Y)
+				}
+			}
+		}
+	}
+
 	if got := tt.Untracked(); len(got) > 0 {
 		t.Fatalf("unexpected Untracked reads in Quickstart: %v", got)
 	}

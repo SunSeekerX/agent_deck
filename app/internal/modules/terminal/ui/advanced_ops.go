@@ -487,6 +487,7 @@ func (m *Module) SplitSessionPaneDirected(sess *terminalSession, dir, profileID,
 	if prof.ID != cur.Profile.ID {
 		env = m.findEnvForProfile(prof, prof.Distro)
 	}
+	targetDir = adaptSplitWorkDirForProfile(targetDir, prof, env, firstNonEmpty(cur.Profile.Distro, cur.Env.Distro))
 	newPane, err := m.createTerminalPane(sess.ID, prof, targetDir, command, env, "")
 	if err != nil {
 		return err

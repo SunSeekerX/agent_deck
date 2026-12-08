@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -11,7 +12,9 @@ import (
 	"agent_deck/internal/core/storage"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/drivers/winclean"
 	"agent_deck/internal/kit/uistore"
+	junkcleaner "agent_deck/internal/modules/junk_cleaner"
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -243,5 +246,58 @@ func TestCleanerInitPreservesDriverProtectionSource(t *testing.T) {
 	}
 	if m.ws.engine.ProtectedDriverKeysFn == nil || !m.ws.engine.ProtectedDriverKeysFn()["oem1.inf|test.inf|1.0.0.0"] {
 		t.Fatal("driver protection provider lost during Init")
+	}
+}
+
+func TestJunkCleanerRegularRightListScrolls(t *testing.T) {
+	i18n.SetActive("zh-Hans")
+	h := newStubHost(t, true)
+	mod := New()
+	if err := mod.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	items := make([]junkcleaner.ScannedItem, 0, 16)
+	for i := 0; i < 16; i++ {
+		items = append(items, junkcleaner.ScannedItem{
+			Rule: junkcleaner.CleanRule{
+				ID:        fmt.Sprintf("rule_%02d", i),
+				Category:  winclean.CatSystem,
+				Tier:      winclean.TierSafe,
+				TitleKey:  "t_cleaner_rule_user_temp",
+				WhatKey:   "t_cleaner_exp_user_temp_what",
+				WhyKey:    "t_cleaner_exp_user_temp_why",
+				EffectKey: "t_cleaner_exp_no_side_effect",
+			},
+			SizeBytes: int64(64+i) * (1 << 20),
+			FileCount: 100 + i,
+		})
+	}
+	mod.ws.Scanned = true
+	mod.ws.Tab = cleanerTabRegular
+	mod.ws.Report.Items = items
+	mod.ws.Report.SafeTotalBytes = 1024 * (1 << 20)
+
+	pal := uikit.PaletteFor(true)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(pal.Canvas)).Children(func() {
+			mod.Render(pal)
+		})
+	}, 1100, 680)
+	t.Cleanup(tt.Close)
+	tt.SetLocale("zh-Hans")
+	tt.Frame()
+
+	st := mod.ws.regularScroll
+	if st == nil || st.MaxY() <= 100 {
+		var got float32
+		if st != nil {
+			got = st.MaxY()
+		}
+		t.Fatalf("expected right scanned list to be scrollable (MaxY > 100), got st=%v maxY=%.1f", st, got)
+	}
+	tt.Scroll(ui.Point{X: 700, Y: 420}, 0, 260)
+	tt.Frame()
+	if st.Y() <= 0 {
+		t.Fatalf("expected wheel scroll on right scanned list to move Y > 0, got Y=%.1f (MaxY=%.1f)", st.Y(), st.MaxY())
 	}
 }

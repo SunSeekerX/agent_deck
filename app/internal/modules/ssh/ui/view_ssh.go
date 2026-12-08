@@ -87,19 +87,12 @@ func (a *Module) renderSSHLeftPanel(p uikit.Palette) {
 				btn := ui.ButtonBase().Key(fmt.Sprintf("ssh-ltab-%d", t.idx)).Style(
 					s.Grow(1), s.Height(26), s.Padding(0, 4), s.Radius(6),
 					s.Align(s.Center), s.Justify(s.Center), s.Gap(4), s.Cursor(s.CursorPointer),
-					s.BorderWidth(1),
 					s.Background(func() s.Color {
 						if isActive() {
 							return p.AccentSoft
 						}
 						if hovered.Get() {
 							return p.SurfaceSub
-						}
-						return s.Transparent
-					}),
-					s.BorderColor(func() s.Color {
-						if isActive() {
-							return p.AccentBorder
 						}
 						return s.Transparent
 					}),
@@ -135,7 +128,6 @@ func (a *Module) renderSSHLeftPanel(p uikit.Palette) {
 			})
 		})
 
-		ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
 		a.renderSSHVaultLockBanner(p)
 
 		ui.DynamicOn(func() int {
@@ -2700,10 +2692,10 @@ func formatCompactUptime(sec int64) string {
 // --- SSH 面板紧凑按钮辅助控件 ---
 
 func (a *Module) renderSSHTinyBtn(p uikit.Palette, key string, icon *ui.SVG, label string, accent bool, onClick ...func()) ui.Element {
-	bg, border := p.Card, p.Border
+	bg, border := p.SurfaceSub.Alpha(0.75), s.Transparent
 	fg := p.TextSecondary
 	if accent {
-		bg, border, fg = p.AccentSoft, p.AccentBorder, p.Accent
+		bg, border, fg = p.AccentSoft, p.AccentBorder.Alpha(0.5), p.Accent
 	}
 	attrs := []s.Attr{
 		s.Height(24), s.Padding(0, 7), s.Radius(6),
@@ -2711,7 +2703,7 @@ func (a *Module) renderSSHTinyBtn(p uikit.Palette, key string, icon *ui.SVG, lab
 		s.Background(bg), s.BorderWidth(1), s.BorderColor(border),
 	}
 	if !accent {
-		attrs = append(attrs, s.Hover(s.Background(p.CardHover), s.BorderColor(p.BorderStrong)))
+		attrs = append(attrs, s.Hover(s.Background(p.CardHover), s.BorderColor(p.Border)))
 	}
 	btn := ui.ButtonBase().Key("st-"+key).Style(attrs...).Label(label)
 	btn.Children(func() {

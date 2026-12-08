@@ -698,6 +698,16 @@ func (m *Module) renderEmbeddedPaneToolbar(p uikit.Palette, sess *embeddedTermSe
 			menu.Item(i18n.T("t_terminal_action_split_v_tip")).Icon(uikit.MenuIconForSVG(uikit.IconSplitV)).OnClick(uikit.Action(func() {
 				m.splitEmbeddedOrDockPane(sess, pane, termkit.SplitVertical)
 			}))
+			menu.Submenu(i18n.T("t_terminal_menu_split_h_profile"), func(sub *ui.Menu) {
+				m.buildTerminalEnvAgentMenu(sub, func(target, agentID string) {
+					m.splitEmbeddedOrDockPaneWithTarget(sess, pane, termkit.SplitHorizontal, target, agentID)
+				})
+			}).Icon(uikit.MenuIconForSVG(uikit.IconSplitH))
+			menu.Submenu(i18n.T("t_terminal_menu_split_v_profile"), func(sub *ui.Menu) {
+				m.buildTerminalEnvAgentMenu(sub, func(target, agentID string) {
+					m.splitEmbeddedOrDockPaneWithTarget(sess, pane, termkit.SplitVertical, target, agentID)
+				})
+			}).Icon(uikit.MenuIconForSVG(uikit.IconSplitV))
 			if multiPane {
 				menu.Item(i18n.T("t_term_act_swap_pane")).Icon(uikit.MenuIconForSVG(uikit.IconSwitch)).OnClick(uikit.Action(func() {
 					m.swapEmbeddedPaneNext(sess, pane.ID)

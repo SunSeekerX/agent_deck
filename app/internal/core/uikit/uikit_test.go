@@ -12,10 +12,11 @@ import (
 	"time"
 	"unicode"
 
-	"agent_deck/internal/core/config"
+	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/kit/i18n"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 )
 
 func TestPaletteLightDarkAllPresetsAndContrast(t *testing.T) {
@@ -421,5 +422,228 @@ func TestRenderFloatingFindOverlayLightDarkAndReactiveStatus(t *testing.T) {
 		if nextHits != 1 || prevHits != 1 || closeHits != 1 {
 			t.Fatalf("dark=%v: unexpected key handler counts next=%d prev=%d close=%d", dark, nextHits, prevHits, closeHits)
 		}
+	}
+}
+
+func TestAttachResponsiveWheelScrollNoBackwardJumpAfterExternalScroll(t *testing.T) {
+	ui.TakeTurn(t)
+	st := ui.NewScrollState()
+	var handleWheel func(ev ui.ScrollEvent, fromForwarder bool) bool
+	tt := ui.NewTester(func() {
+		sv := ui.ScrollView().Style(s.Width(400), s.Height(300))
+		sv.TrackScroll(st)
+		handleWheel = newResponsiveWheelHandler(st)
+		sv.Children(func() {
+			ui.Box().Style(s.Width(s.Fill), s.Height(2400))
+		})
+	}, 400, 300)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+
+	if st.MaxY() < 1500 {
+		t.Fatalf("expected scrollable viewport maxY >= 1500, got %v", st.MaxY())
+	}
+
+	// 1. 向下滚动两格，建立 targetY (~300px)
+	if !handleWheel(ui.ScrollEvent{DY: 100}, false) {
+		t.Fatal("first downward wheel event was not handled")
+	}
+	tt.Advance(20 * time.Millisecond)
+	if !handleWheel(ui.ScrollEvent{DY: 100}, false) {
+		t.Fatal("second downward wheel event was not handled")
+	}
+	tt.Advance(20 * time.Millisecond)
+
+	// 2. 在 220ms 窗口内通过滚动条/程序跳到 800px，再继续向下滚轮，绝不能反向回跳到旧 targetY (~326px)
+	st.ScrollTo(0, 800)
+	tt.Frame()
+	if !handleWheel(ui.ScrollEvent{DY: 100}, false) {
+		t.Fatal("downward wheel event after jump to 800 was not handled")
+	}
+	tt.Advance(140 * time.Millisecond)
+	if got := st.Y(); got <= 800 {
+		t.Fatalf("downward wheel jumped backward after external scroll to 800: got Y=%.1f", got)
+	}
+
+	// 3. 向上滚轮建立较高 targetY 后，外部跳到 200px，220ms 内继续向上滚轮必须继续向上（<200）而非正向回跳
+	st.ScrollTo(0, 1200)
+	tt.Frame()
+	if !handleWheel(ui.ScrollEvent{DY: -100}, false) {
+		t.Fatal("upward wheel event was not handled")
+	}
+	tt.Advance(20 * time.Millisecond)
+	st.ScrollTo(0, 200)
+	tt.Frame()
+	if !handleWheel(ui.ScrollEvent{DY: -100}, false) {
+		t.Fatal("upward wheel event after jump to 200 was not handled")
+	}
+	tt.Advance(140 * time.Millisecond)
+	if got := st.Y(); got >= 200 {
+		t.Fatalf("upward wheel jumped forward after external scroll to 200: got Y=%.1f", got)
+	}
+}
+
+func TestAttachEditorFontZoomKeepsFocusAndHandlesKeysAndWheel(t *testing.T) {
+	ui.TakeTurn(t)
+	prevSize := EditorFontSize()
+	t.Cleanup(func() { BindEditorFontSize(prevSize, nil) })
+
+	var changes []int
+	var resets []bool
+	BindEditorFontSize(appcfg.DefaultEditorFontSize, func(sz int, reset bool) {
+		changes = append(changes, sz)
+		resets = append(resets, reset)
+	})
+
+	p := PaletteForOptions("default", true, 100)
+	edState := &editor.State{Buffer: editor.NewBuffer("line 1\nline 2\nline 3\n")}
+	tt := ui.NewTester(func() {
+		AttachEditorFont(edState, p, 0)
+		ui.Column().Style(s.Width(420), s.Height(260)).Children(func() {
+			editor.View(edState).Key("test-zoom-editor").Style(s.Grow(1), s.Width(s.Fill))
+		})
+	}, 420, 260)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+
+	if edState.Font.Size != 13 {
+		t.Fatalf("initial editor font size = %v, want 13", edState.Font.Size)
+	}
+
+	edRect, ok := tt.Find("Code editor")
+	if !ok {
+		t.Fatal("expected Code editor rect")
+	}
+	tt.ClickAt(edRect.Center())
+	tt.Frame()
+	if !edState.Focused() {
+		t.Fatal("expected editor focused after click")
+	}
+
+	// Ctrl+= and Ctrl+Shift+= enlarge editor text in-place while preserving focus.
+	tt.KeyPress(ui.Cmd, ui.KeyEqual)
+	tt.Frame()
+	if edState.Font.Size != 14 || EditorFontSize() != 14 || !edState.Focused() {
+		t.Fatalf("after Ctrl+=: font=%v global=%d focused=%v", edState.Font.Size, EditorFontSize(), edState.Focused())
+	}
+	tt.KeyPress(ui.Cmd|ui.Shift, ui.KeyEqual)
+	tt.Frame()
+	if edState.Font.Size != 15 || !edState.Focused() {
+		t.Fatalf("after Ctrl+Shift+=: font=%v focused=%v", edState.Font.Size, edState.Focused())
+	}
+
+	// Ctrl+- shrinks editor text and Ctrl+0 resets to default 13px.
+	tt.KeyPress(ui.Cmd, ui.KeyMinus)
+	tt.Frame()
+	if edState.Font.Size != 14 {
+		t.Fatalf("after Ctrl+-: font=%v, want 14", edState.Font.Size)
+	}
+	tt.KeyPress(ui.Cmd, ui.Key0)
+	tt.Frame()
+	if edState.Font.Size != 13 || len(resets) == 0 || !resets[len(resets)-1] {
+		t.Fatalf("after Ctrl+0: font=%v resets=%v", edState.Font.Size, resets)
+	}
+
+	// Ctrl+Wheel up enlarges, Ctrl+Wheel down shrinks.
+	if !HandleEditorZoomInput(editor.InputEvent{Kind: editor.InputScroll, Mods: ui.Cmd, DY: -40}) {
+		t.Fatal("expected Ctrl+Wheel up handled")
+	}
+	tt.Frame()
+	if edState.Font.Size != 14 {
+		t.Fatalf("after Ctrl+Wheel up: font=%v, want 14", edState.Font.Size)
+	}
+	if !HandleEditorZoomInput(editor.InputEvent{Kind: editor.InputScroll, Mods: ui.Cmd, DY: 40}) {
+		t.Fatal("expected Ctrl+Wheel down handled")
+	}
+	tt.Frame()
+	if edState.Font.Size != 13 {
+		t.Fatalf("after Ctrl+Wheel down: font=%v, want 13", edState.Font.Size)
+	}
+
+	// At ceiling, Ctrl+= must still be consumed so it never leaks to global UI zoom.
+	SetEditorFontSize(appcfg.MaxEditorFontSize)
+	tt.Frame()
+	if !HandleEditorZoomInput(editor.InputEvent{Kind: editor.InputKeyDown, Mods: ui.Cmd, Key: ui.KeyEqual}) {
+		t.Fatal("expected Ctrl+= consumed even when already at MaxEditorFontSize")
+	}
+	if len(changes) < 5 {
+		t.Fatalf("expected persisted onChange callbacks, got %v", changes)
+	}
+}
+
+func TestRenderEditorWithMinimapClickScrollsAndToggleHides(t *testing.T) {
+	ui.TakeTurn(t)
+	prevVis := EditorMinimapVisible()
+	t.Cleanup(func() { BindEditorMinimap(prevVis, nil) })
+	BindEditorMinimap(true, nil)
+
+	content := strings.Repeat("// sample section\nfunc exampleMinimapLine() {\n\tprintln(\"hello world\")\n}\n\n", 60)
+	edState := &editor.State{Buffer: editor.NewBuffer(content)}
+	p := PaletteForOptions("default", true, 100)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(520), s.Height(260)).Children(func() {
+			RenderEditorWithMinimap(edState, p, EditorMinimapOptions{
+				Key:        "mm-test-ed",
+				CursorLine: func() int { return 0 },
+			})
+		})
+	}, 520, 260)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+
+	mmLabel := i18n.T("t_editor_minimap_label")
+	mmRect, ok := tt.Find(mmLabel)
+	if !ok || mmRect.W < 40 || mmRect.H < 100 {
+		t.Fatalf("expected visible file minimap rect, ok=%v rect=%+v", ok, mmRect)
+	}
+	if edState.ScrollY() != 0 {
+		t.Fatalf("initial scrollY = %v, want 0", edState.ScrollY())
+	}
+
+	// Click near bottom of minimap -> editor must scroll down cleanly.
+	tt.ClickAt(ui.Point{X: mmRect.X + mmRect.W/2, Y: mmRect.Y + mmRect.H*0.85})
+	tt.Frame()
+	if edState.ScrollY() < 150 {
+		t.Fatalf("expected minimap click near bottom to scroll editor down (>150px), got ScrollY=%.1f", edState.ScrollY())
+	}
+
+	// Toggling minimap off hides it without tearing down the editor.
+	ToggleEditorMinimap()
+	tt.Frame()
+	if _, stillVisible := tt.Find(mmLabel); stillVisible {
+		t.Fatal("expected minimap hidden after ToggleEditorMinimap()")
+	}
+	ToggleEditorMinimap()
+	tt.Frame()
+	if _, restored := tt.Find(mmLabel); !restored {
+		t.Fatal("expected minimap visible again after second ToggleEditorMinimap()")
+	}
+}
+
+func TestRenderSegmentedFollowsGlobalPaletteFontSize(t *testing.T) {
+	ui.TakeTurn(t)
+	measure := func(scale float32) float32 {
+		p := PaletteForOptions("default", true, 100)
+		p.FontScale = scale
+		sel := ui.NewSignal(0)
+		tt := ui.NewTester(func() {
+			ui.Current().SetTheme(BuildUIThemeWithOptions(p, FontFamilyFor(appcfg.FontRounded), 14))
+			ui.Row().Style(s.Padding(8)).Children(func() {
+				RenderSegmented(p, sel, "Rules (21)", "Skills (53)").Key("seg-scale-test")
+			})
+		}, 480, 120)
+		defer tt.Close()
+		tt.Frame()
+		r, ok := tt.Find("Rules (21)")
+		if !ok {
+			t.Fatal("expected segment label Rules (21)")
+		}
+		return r.W
+	}
+	wSmall := measure(0.85)
+	wNormal := measure(1.0)
+	wLarge := measure(1.30)
+	if !(wSmall < wNormal && wNormal < wLarge) {
+		t.Fatalf("expected RenderSegmented text width to follow global FontScale: small=%.1f normal=%.1f large=%.1f", wSmall, wNormal, wLarge)
 	}
 }

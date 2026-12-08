@@ -19,11 +19,12 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// configProfileModalState 持有保存当前配置 / 新建上游配置 / 编辑备注弹窗状态。
+// configProfileModalState 持有保存当前配置 / 新建上游配置 / 原地编辑已有方案弹窗状态。
 type configProfileModalState struct {
 	Open            bool
 	Mode            int    // 0=保存当前磁盘配置快照, 1=新建上游/中转配置方案
-	EditID          string // 空表示新建；非空表示重命名/修改备注
+	EditID          string // 空表示保存当前/新建上游；非空表示原地编辑已有方案
+	TargetProfileID string // 仅 Mode==0 且 EditID=="" 时生效：非空表示覆盖更新目标方案，空表示另存为新方案
 	AgentKey        string
 	Name            string
 	Note            string
@@ -35,6 +36,8 @@ type configProfileModalState struct {
 	WireAPI         string
 	AuthMode        string
 	OfficialDefault bool
+	AuthEdited      bool
+	EditingActive   bool
 	BackupCurrent   bool
 	ApplyNow        bool
 	ErrMsg          string
@@ -82,6 +85,40 @@ func (m *Module) configProfilesForAgent(envID, agentID string) []registry.Config
 	return m.configProfilesByAgent[profileAgentIndexKey(envID, agentID)]
 }
 
+func (m *Module) rememberLastActiveProfileLocked(agentKey, profileID string) {
+	k := strings.TrimSpace(agentKey)
+	pid := strings.TrimSpace(profileID)
+	if k == "" || pid == "" {
+		return
+	}
+	if m.lastActiveProfileByAgent == nil {
+		m.lastActiveProfileByAgent = map[string]string{}
+	}
+	m.lastActiveProfileByAgent[k] = pid
+}
+
+func (m *Module) preferredUpdateTargetProfile(ag registry.DiscoveredAgent) (registry.ConfigProfile, bool) {
+	profs := m.configProfilesForAgent(ag.Env.ID, ag.Spec.ID)
+	if len(profs) == 0 {
+		return registry.ConfigProfile{}, false
+	}
+	if activeID := strings.TrimSpace(ag.ActiveProfileID); activeID != "" {
+		for _, p := range profs {
+			if p.ID == activeID {
+				return p, true
+			}
+		}
+	}
+	if lastID := strings.TrimSpace(m.lastActiveProfileByAgent[ag.Key]); lastID != "" {
+		for _, p := range profs {
+			if p.ID == lastID {
+				return p, true
+			}
+		}
+	}
+	return registry.ConfigProfile{}, false
+}
+
 func (m *Module) syncAgentActiveProfilesLocked() {
 	m.rebuildConfigProfilesIndexLocked()
 	for i := range m.agents {
@@ -93,6 +130,7 @@ func (m *Module) syncAgentActiveProfilesLocked() {
 		if matched := registry.MatchActiveConfigProfile(*ag, candidates); matched != nil {
 			ag.ActiveProfileID = matched.ID
 			ag.ActiveProfile = matched.Name
+			m.rememberLastActiveProfileLocked(ag.Key, matched.ID)
 		} else {
 			ag.ActiveProfileID = ""
 			ag.ActiveProfile = ""
@@ -289,24 +327,56 @@ func resolveAgentQuickCLICommand(ag registry.DiscoveredAgent) string {
 
 // --- 完整配置文件方案（保存 / 切换 / 更新 / 编辑 / 删除） ---
 
-// OpenSaveConfigProfileModal 打开「保存当前配置为方案」弹窗。
+// OpenSaveConfigProfileModal 打开「保存当前配置为方案」弹窗；若存在当前/上次生效方案，默认定位为原地更新该方案（可一键切换另存为新方案）。
 func (m *Module) OpenSaveConfigProfileModal(ag registry.DiscoveredAgent) {
 	if isAgentRemoteSFTP(ag) {
 		m.toast(i18n.T("t_profiles_toast_save_failed"), i18n.T("t_err_profiles_remote_unsupported"), "warning")
 		return
 	}
+	targetID := ""
+	name := registry.SuggestProfileName(ag)
+	note := ""
+	if target, ok := m.preferredUpdateTargetProfile(ag); ok {
+		targetID = target.ID
+		name = target.Name
+		note = target.Note
+	}
 	m.profileModal = configProfileModalState{
-		Open:          true,
-		Mode:          0,
-		EditID:        "",
-		AgentKey:      ag.Key,
-		Name:          registry.SuggestProfileName(ag),
-		Note:          "",
-		Model:         ag.Visual.Model,
-		FastModel:     ag.Visual.FastModel,
-		WireAPI:       ag.Visual.WireAPI,
-		BackupCurrent: len(m.configProfilesForAgent(ag.Env.ID, ag.Spec.ID)) == 0,
-		ApplyNow:      true,
+		Open:            true,
+		Mode:            0,
+		EditID:          "",
+		TargetProfileID: targetID,
+		AgentKey:        ag.Key,
+		Name:            name,
+		Note:            note,
+		Model:           ag.Visual.Model,
+		FastModel:       ag.Visual.FastModel,
+		WireAPI:         ag.Visual.WireAPI,
+		BackupCurrent:   len(m.configProfilesForAgent(ag.Env.ID, ag.Spec.ID)) == 0,
+		ApplyNow:        true,
+	}
+	m.bumpModal()
+}
+
+// OpenSaveNewConfigProfileModal 打开「另存为新方案」弹窗（明确创建新方案，不覆盖已有方案）。
+func (m *Module) OpenSaveNewConfigProfileModal(ag registry.DiscoveredAgent) {
+	if isAgentRemoteSFTP(ag) {
+		m.toast(i18n.T("t_profiles_toast_save_failed"), i18n.T("t_err_profiles_remote_unsupported"), "warning")
+		return
+	}
+	m.profileModal = configProfileModalState{
+		Open:            true,
+		Mode:            0,
+		EditID:          "",
+		TargetProfileID: "",
+		AgentKey:        ag.Key,
+		Name:            registry.SuggestProfileName(ag),
+		Note:            "",
+		Model:           ag.Visual.Model,
+		FastModel:       ag.Visual.FastModel,
+		WireAPI:         ag.Visual.WireAPI,
+		BackupCurrent:   len(m.configProfilesForAgent(ag.Env.ID, ag.Spec.ID)) == 0,
+		ApplyNow:        true,
 	}
 	m.bumpModal()
 }
@@ -318,29 +388,45 @@ func (m *Module) OpenAddUpstreamProfileModal(ag registry.DiscoveredAgent) {
 		return
 	}
 	m.profileModal = configProfileModalState{
-		Open:          true,
-		Mode:          1,
-		EditID:        "",
-		AgentKey:      ag.Key,
-		Name:          "",
-		Note:          "",
-		Model:         ag.Visual.Model,
-		FastModel:     ag.Visual.FastModel,
-		WireAPI:       ag.Visual.WireAPI,
-		BackupCurrent: len(m.configProfilesForAgent(ag.Env.ID, ag.Spec.ID)) == 0,
-		ApplyNow:      true,
+		Open:            true,
+		Mode:            1,
+		EditID:          "",
+		TargetProfileID: "",
+		AgentKey:        ag.Key,
+		Name:            "",
+		Note:            "",
+		Model:           ag.Visual.Model,
+		FastModel:       ag.Visual.FastModel,
+		WireAPI:         ag.Visual.WireAPI,
+		BackupCurrent:   len(m.configProfilesForAgent(ag.Env.ID, ag.Spec.ID)) == 0,
+		ApplyNow:        true,
 	}
 	m.bumpModal()
 }
 
 func (m *Module) openEditConfigProfileModal(ag registry.DiscoveredAgent, prof registry.ConfigProfile) {
+	vis := registry.ReadConfigProfileVisual(ag, prof)
+	hasClaudeCloud := strings.EqualFold(ag.Spec.ID, "claude") && registry.HasClaudeCloudTrack(vis.ExtraEnv)
+	isOfficial := strings.TrimSpace(vis.BaseURL) == "" && strings.EqualFold(strings.TrimSpace(prof.Kind), "official") && !hasClaudeCloud
+	isActive := ag.ActiveProfileID != "" && ag.ActiveProfileID == prof.ID
 	m.profileModal = configProfileModalState{
-		Open:     true,
-		Mode:     0,
-		EditID:   prof.ID,
-		AgentKey: ag.Key,
-		Name:     prof.Name,
-		Note:     prof.Note,
+		Open:            true,
+		Mode:            0,
+		EditID:          prof.ID,
+		TargetProfileID: "",
+		AgentKey:        ag.Key,
+		Name:            prof.Name,
+		Note:            prof.Note,
+		BaseURL:         vis.BaseURL,
+		APIKey:          vis.APIKey,
+		Model:           vis.Model,
+		FastModel:       vis.FastModel,
+		WireAPI:         vis.WireAPI,
+		AuthMode:        vis.AuthMode,
+		OfficialDefault: isOfficial,
+		AuthEdited:      false,
+		EditingActive:   isActive,
+		ApplyNow:        isActive,
 	}
 	m.bumpModal()
 }
@@ -361,8 +447,121 @@ func snapshotAgentFileStats(files []registry.DiscoveredFile) []registry.Discover
 	return out
 }
 
+type profileDiskApplyOutcome struct {
+	switchRes  *registry.SwitchConfigProfileResult
+	savedRec   *appcfg.ChangeRecord
+	nextVisual registry.VisualConfig
+	nextOAuth  *registry.OAuthAccount
+	nextAuth   registry.EndpointAuthInfo
+	nextFiles  []registry.DiscoveredFile
+	nextFP     string
+	nextFileFP map[string]string
+	reloadPlan *registry.ClientReloadPlan
+}
+
+func (m *Module) applyProfileToDiskBg(dataDir, snapDir string, maxKeep int, prof registry.ConfigProfile, ag registry.DiscoveredAgent) (profileDiskApplyOutcome, error) {
+	var beforeClaudeRaw string
+	if strings.EqualFold(ag.Spec.ID, "claude") && ag.PrimaryConfigPath != "" {
+		if raw, rerr := os.ReadFile(ag.PrimaryConfigPath); rerr == nil {
+			beforeClaudeRaw = string(raw)
+		}
+	}
+	beforeOAuth := registry.DetectOAuthAccount(ag.Env, ag.Spec.ID)
+	res, err := registry.SwitchToConfigProfile(dataDir, snapDir, maxKeep, prof, ag)
+	if err != nil {
+		return profileDiskApplyOutcome{}, err
+	}
+	nextFiles := snapshotAgentFileStats(ag.Files)
+	ag.Files = nextFiles
+	nextVisual := registry.ReadVisualConfig(ag)
+	nextOAuth := registry.DetectOAuthAccount(ag.Env, ag.Spec.ID)
+	ag.Visual = nextVisual
+	ag.OAuth = nextOAuth
+	nextAuth := registry.DetectEndpointAuth(ag)
+	registry.RefreshAgentConfigFingerprint(&ag)
+	removedEnv := false
+	if strings.EqualFold(ag.Spec.ID, "claude") && ag.PrimaryConfigPath != "" {
+		afterClaudeRaw, _ := os.ReadFile(ag.PrimaryConfigPath)
+		removedEnv = registry.DetectClaudeRemovedEnv(beforeClaudeRaw, string(afterClaudeRaw))
+	}
+	touchedPaths := append(append([]string(nil), res.WrittenPaths...), res.RemovedPaths...)
+	changeKind := registry.InferChangeKindForProfileSwitch(ag.Spec.ID, touchedPaths, beforeOAuth, nextOAuth)
+	pl := m.evalClientReload(registry.ClientReloadRequest{
+		AgentID:          ag.Spec.ID,
+		AgentName:        ag.Spec.Name,
+		Env:              ag.Env,
+		ChangeKind:       changeKind,
+		ChangedAt:        time.Now(),
+		WrittenPaths:     touchedPaths,
+		ConfigRemovedEnv: removedEnv,
+	})
+	primaryTarget := ag.PrimaryConfigPath
+	primarySnap := ""
+	if len(res.RollbackFiles) > 0 {
+		primaryTarget = res.RollbackFiles[0].TargetPath
+		primarySnap = res.RollbackFiles[0].SnapshotPath
+	}
+	rec, _ := appcfg.AppendChangeLog(dataDir, appcfg.ChangeRecord{
+		Category:     "config",
+		Action:       i18n.T("t_profiles_changelog_switch_action"),
+		ActionCode:   "visual_save",
+		AgentID:      ag.Spec.ID,
+		AgentName:    ag.Spec.Name,
+		EnvID:        ag.Env.ID,
+		EnvLabel:     ag.Env.Label,
+		TargetPath:   primaryTarget,
+		SnapshotPath: primarySnap,
+		Files:        res.RollbackFiles,
+		Summary:      i18n.Tf("t_profiles_changelog_switch_summary", i18n.Args{"name": prof.Name, "files": len(res.WrittenPaths) + len(res.RemovedPaths)}),
+		CanRollback:  len(res.RollbackFiles) > 0,
+	})
+	return profileDiskApplyOutcome{
+		switchRes:  &res,
+		savedRec:   &rec,
+		nextVisual: nextVisual,
+		nextOAuth:  nextOAuth,
+		nextAuth:   nextAuth,
+		nextFiles:  nextFiles,
+		nextFP:     ag.ConfigFingerprint,
+		nextFileFP: ag.ConfigFileFingerprints,
+		reloadPlan: &pl,
+	}, nil
+}
+
+func (m *Module) commitAppliedProfileOutcomeLocked(ag registry.DiscoveredAgent, out profileDiskApplyOutcome) {
+	if out.savedRec != nil {
+		m.recordChange(*out.savedRec)
+	}
+	if out.switchRes == nil {
+		return
+	}
+	if _, idx, ok := m.findAgentByKey(ag.Key); ok {
+		m.agents[idx].Visual = out.nextVisual
+		m.agents[idx].OAuth = out.nextOAuth
+		m.agents[idx].AuthInfo = out.nextAuth
+		m.agents[idx].Files = out.nextFiles
+		m.agents[idx].ConfigFingerprint = out.nextFP
+		m.agents[idx].ConfigFileFingerprints = out.nextFileFP
+		if m.editorDrawer.Open && m.editorDrawer.AgentKey == ag.Key {
+			m.editorDrawer.BaseURL = out.nextVisual.BaseURL
+			m.editorDrawer.APIKey = out.nextVisual.APIKey
+			m.editorDrawer.Model = out.nextVisual.Model
+			m.editorDrawer.FastModel = out.nextVisual.FastModel
+			m.editorDrawer.WireAPI = out.nextVisual.WireAPI
+			m.editorDrawer.AuthMode = out.nextVisual.AuthMode
+			m.editorDrawer.SonnetModel = out.nextVisual.SonnetModel
+			m.editorDrawer.OpusModel = out.nextVisual.OpusModel
+			m.editorDrawer.HaikuModel = out.nextVisual.HaikuModel
+			m.editorDrawer.SubagentModel = out.nextVisual.SubagentModel
+			m.editorDrawer.ReasoningModel = out.nextVisual.ReasoningModel
+			m.loadEditorFileAt(m.editorDrawer.FileIndex)
+		}
+	}
+}
+
 func (m *Module) submitConfigProfileModal() {
 	editID := strings.TrimSpace(m.profileModal.EditID)
+	targetID := strings.TrimSpace(m.profileModal.TargetProfileID)
 	ag, _, hasAgent := m.findAgentByKey(m.profileModal.AgentKey)
 	if editID == "" && !hasAgent {
 		m.profileModal.Open = false
@@ -395,16 +594,74 @@ func (m *Module) submitConfigProfileModal() {
 
 	if m.isDemo() {
 		if editID != "" {
+			applyNow := m.profileModal.ApplyNow
+			baseURL := strings.TrimSpace(m.profileModal.BaseURL)
+			apiKey := strings.TrimSpace(m.profileModal.APIKey)
+			modelName := strings.TrimSpace(m.profileModal.Model)
+			var updatedProf registry.ConfigProfile
+			var found bool
+			var changedFiles bool
 			for i := range m.configProfiles {
-				if m.configProfiles[i].ID == editID {
-					m.configProfiles[i].Name = name
-					m.configProfiles[i].Note = note
-					m.configProfiles[i].UpdatedAt = time.Now().UTC()
-					break
+				if m.configProfiles[i].ID != editID {
+					continue
 				}
+				found = true
+				old := m.configProfiles[i]
+				kind := "custom"
+				if m.profileModal.OfficialDefault {
+					baseURL = ""
+					apiKey = ""
+					kind = "official"
+				} else if baseURL == "" && strings.EqualFold(old.Kind, "official") {
+					kind = "official"
+				} else if strings.Contains(baseURL, "/proxy/") && (strings.Contains(baseURL, "127.0.0.1") || strings.Contains(baseURL, "localhost")) {
+					kind = "gateway"
+				}
+				m.configProfiles[i].Name = name
+				m.configProfiles[i].Note = note
+				m.configProfiles[i].Kind = kind
+				if modelName != "" || old.Model != "" {
+					m.configProfiles[i].Model = modelName
+				}
+				m.configProfiles[i].BaseURL = baseURL
+				if apiKey != "" {
+					m.configProfiles[i].AuthSummary = firstNonEmpty(m.profileModal.AuthMode, uikit.MaskSecret(apiKey))
+				} else if m.profileModal.AuthEdited {
+					m.configProfiles[i].AuthSummary = strings.TrimSpace(m.profileModal.AuthMode)
+				}
+				if hasAgent && (baseURL != old.BaseURL || modelName != old.Model || m.profileModal.AuthEdited || kind != old.Kind) {
+					changedFiles = true
+					targets := registry.ProfileTargetFiles(ag)
+					files := make([]registry.ConfigProfileFile, 0, len(targets))
+					for idxF, f := range targets {
+						content := m.demoFiles[f.AbsPath]
+						if idxF == 0 {
+							content = fmt.Sprintf("{\n  \"model\": %q,\n  \"baseUrl\": %q\n}\n", modelName, baseURL)
+						}
+						files = append(files, registry.ConfigProfileFile{
+							Role: f.Spec.Role, Label: f.Spec.Label, RelPath: f.Spec.RelPath, Format: f.Format, Exists: true, Content: content,
+						})
+					}
+					m.configProfiles[i].Files = files
+					m.configProfiles[i].Fingerprint = registry.ComputeConfigFilesFingerprint(files)
+				}
+				m.configProfiles[i].UpdatedAt = time.Now().UTC()
+				updatedProf = m.configProfiles[i]
+				break
+			}
+			m.profileModal.Open = false
+			if found && hasAgent && applyNow && (changedFiles || ag.ActiveProfileID != updatedProf.ID) {
+				if _, idx, ok := m.findAgentByKey(ag.Key); ok && updatedProf.Kind == "custom" && apiKey != "" {
+					m.agents[idx].Visual.APIKey = apiKey
+					m.agents[idx].Visual.AuthMode = m.profileModal.AuthMode
+				}
+				m.switchConfigProfileAsync(ag, updatedProf)
+				return
 			}
 			m.syncAgentActiveProfilesLocked()
-			m.profileModal.Open = false
+			if hasAgent {
+				m.syncEditorActiveProfileLinkLocked(ag.Key)
+			}
 			m.publishAgentsRefreshed()
 			m.toast(i18n.T("t_profiles_toast_updated"), name, "success")
 			return
@@ -486,6 +743,7 @@ func (m *Module) submitConfigProfileModal() {
 				m.switchConfigProfileAsync(ag, prof)
 			} else {
 				m.syncAgentActiveProfilesLocked()
+				m.syncEditorActiveProfileLinkLocked(ag.Key)
 				m.publishAgentsRefreshed()
 				m.toast(i18n.T("t_profiles_toast_saved"), ag.Spec.Name+" · "+name, "success")
 			}
@@ -507,6 +765,32 @@ func (m *Module) submitConfigProfileModal() {
 		} else if strings.TrimSpace(ag.Visual.BaseURL) == "" {
 			kind = "official"
 		}
+		if targetID != "" {
+			updated := false
+			for i := range m.configProfiles {
+				if m.configProfiles[i].ID == targetID {
+					m.configProfiles[i].Name = name
+					m.configProfiles[i].Note = note
+					m.configProfiles[i].Kind = kind
+					m.configProfiles[i].Model = ag.Visual.Model
+					m.configProfiles[i].BaseURL = ag.Visual.BaseURL
+					m.configProfiles[i].Fingerprint = registry.ComputeConfigFilesFingerprint(files)
+					m.configProfiles[i].Files = files
+					m.configProfiles[i].UpdatedAt = now
+					m.configProfiles[i].LastUsedAt = now
+					updated = true
+					break
+				}
+			}
+			if updated {
+				m.syncAgentActiveProfilesLocked()
+				m.syncEditorActiveProfileLinkLocked(ag.Key)
+				m.profileModal.Open = false
+				m.publishAgentsRefreshed()
+				m.toast(i18n.T("t_profiles_toast_updated"), name, "success")
+				return
+			}
+		}
 		prof := registry.ConfigProfile{
 			ID:          fmt.Sprintf("demo-prof-%d", now.UnixNano()),
 			AgentID:     ag.Spec.ID,
@@ -526,6 +810,7 @@ func (m *Module) submitConfigProfileModal() {
 		}
 		m.configProfiles = append([]registry.ConfigProfile{prof}, m.configProfiles...)
 		m.syncAgentActiveProfilesLocked()
+		m.syncEditorActiveProfileLinkLocked(ag.Key)
 		m.profileModal.Open = false
 		m.publishAgentsRefreshed()
 		m.toast(i18n.T("t_profiles_toast_saved"), ag.Spec.Name+" · "+name, "success")
@@ -538,26 +823,73 @@ func (m *Module) submitConfigProfileModal() {
 	modalSnap := m.profileModal
 	m.profileModal.Open = false
 
+	runBg := func(fn func()) {
+		if m.disableDesktop() {
+			fn()
+		} else {
+			go fn()
+		}
+	}
+
 	if editID != "" {
-		go func() {
-			updated, err := registry.RenameConfigProfile(dataDir, editID, name, note)
-			var list []registry.ConfigProfile
-			if err == nil {
-				list, _ = registry.ListConfigProfiles(dataDir)
+		input := registry.UpstreamProfileInput{
+			Name:            name,
+			Note:            note,
+			BaseURL:         strings.TrimSpace(modalSnap.BaseURL),
+			APIKey:          strings.TrimSpace(modalSnap.APIKey),
+			Model:           strings.TrimSpace(modalSnap.Model),
+			FastModel:       strings.TrimSpace(modalSnap.FastModel),
+			WireAPI:         strings.TrimSpace(modalSnap.WireAPI),
+			AuthMode:        strings.TrimSpace(modalSnap.AuthMode),
+			OfficialDefault: modalSnap.OfficialDefault,
+			AuthEdited:      modalSnap.AuthEdited,
+		}
+		runBg(func() {
+			var updated registry.ConfigProfile
+			var err error
+			if hasAgent {
+				updated, err = registry.UpdateUpstreamConfigProfile(dataDir, editID, ag, input)
+			} else {
+				updated, err = registry.RenameConfigProfile(dataDir, editID, name, note)
 			}
+			var applied profileDiskApplyOutcome
+			if err == nil && hasAgent && modalSnap.ApplyNow && (updated.Fingerprint == "" || updated.Fingerprint != ag.ConfigFingerprint) {
+				applied, err = m.applyProfileToDiskBg(dataDir, snapDir, maxKeep, updated, ag)
+			}
+			list, _ := registry.ListConfigProfiles(dataDir)
 			m.updateUI(func() {
-				if err != nil {
-					m.toast(i18n.T("t_profiles_toast_update_failed"), i18n.FormatError(err), "error")
-					return
-				}
 				if list != nil {
 					m.configProfiles = list
 				}
+				if err != nil {
+					m.toast(i18n.T("t_profiles_toast_update_failed"), i18n.FormatError(err), "error")
+					m.syncAgentActiveProfilesLocked()
+					return
+				}
+				if applied.switchRes != nil {
+					m.commitAppliedProfileOutcomeLocked(ag, applied)
+				}
 				m.syncAgentActiveProfilesLocked()
+				if hasAgent {
+					m.syncEditorActiveProfileLinkLocked(ag.Key)
+				}
 				m.publishAgentsRefreshed()
+				m.bumpList()
+				m.bumpEditor()
+				if applied.switchRes != nil {
+					m.toast(
+						i18n.T("t_profiles_toast_updated"),
+						i18n.Tf("t_profiles_toast_switched_desc", i18n.Args{"agent": ag.Spec.Name, "name": updated.Name, "hint": reloadKindShort(ag.Spec.ReloadKind)}),
+						"success",
+					)
+					if applied.reloadPlan != nil {
+						m.PromptClientReload(*applied.reloadPlan)
+					}
+					return
+				}
 				m.toast(i18n.T("t_profiles_toast_updated"), updated.Name, "success")
 			})
-		}()
+		})
 		return
 	}
 
@@ -572,8 +904,9 @@ func (m *Module) submitConfigProfileModal() {
 			WireAPI:         strings.TrimSpace(modalSnap.WireAPI),
 			AuthMode:        strings.TrimSpace(modalSnap.AuthMode),
 			OfficialDefault: modalSnap.OfficialDefault,
+			AuthEdited:      true,
 		}
-		go func() {
+		runBg(func() {
 			if modalSnap.BackupCurrent {
 				existingList, _ := registry.ListConfigProfiles(dataDir)
 				if registry.MatchActiveConfigProfile(ag, existingList) == nil {
@@ -582,79 +915,11 @@ func (m *Module) submitConfigProfileModal() {
 				}
 			}
 			created, err := registry.CreateUpstreamConfigProfile(dataDir, ag, input)
-			var list []registry.ConfigProfile
-			var switchRes *registry.SwitchConfigProfileResult
-			var savedRec *appcfg.ChangeRecord
-			var nextVisual registry.VisualConfig
-			var nextOAuth *registry.OAuthAccount
-			var nextAuth registry.EndpointAuthInfo
-			var nextFiles []registry.DiscoveredFile
-			var nextFP string
-			var reloadPlan *registry.ClientReloadPlan
-
+			var applied profileDiskApplyOutcome
 			if err == nil && modalSnap.ApplyNow {
-				var beforeClaudeRaw string
-				if strings.EqualFold(ag.Spec.ID, "claude") && ag.PrimaryConfigPath != "" {
-					if raw, rerr := os.ReadFile(ag.PrimaryConfigPath); rerr == nil {
-						beforeClaudeRaw = string(raw)
-					}
-				}
-				beforeOAuth := registry.DetectOAuthAccount(ag.Env, ag.Spec.ID)
-				res, serr := registry.SwitchToConfigProfile(dataDir, snapDir, maxKeep, created, ag)
-				if serr != nil {
-					err = serr
-				} else {
-					switchRes = &res
-					nextFiles = snapshotAgentFileStats(ag.Files)
-					ag.Files = nextFiles
-					nextVisual = registry.ReadVisualConfig(ag)
-					nextOAuth = registry.DetectOAuthAccount(ag.Env, ag.Spec.ID)
-					ag.Visual = nextVisual
-					ag.OAuth = nextOAuth
-					nextAuth = registry.DetectEndpointAuth(ag)
-					registry.RefreshAgentConfigFingerprint(&ag)
-					nextFP = ag.ConfigFingerprint
-					removedEnv := false
-					if strings.EqualFold(ag.Spec.ID, "claude") && ag.PrimaryConfigPath != "" {
-						afterClaudeRaw, _ := os.ReadFile(ag.PrimaryConfigPath)
-						removedEnv = registry.DetectClaudeRemovedEnv(beforeClaudeRaw, string(afterClaudeRaw))
-					}
-					touchedPaths := append(append([]string(nil), res.WrittenPaths...), res.RemovedPaths...)
-					changeKind := registry.InferChangeKindForProfileSwitch(ag.Spec.ID, touchedPaths, beforeOAuth, nextOAuth)
-					pl := m.evalClientReload(registry.ClientReloadRequest{
-						AgentID:          ag.Spec.ID,
-						AgentName:        ag.Spec.Name,
-						Env:              ag.Env,
-						ChangeKind:       changeKind,
-						ChangedAt:        time.Now(),
-						WrittenPaths:     touchedPaths,
-						ConfigRemovedEnv: removedEnv,
-					})
-					reloadPlan = &pl
-					primaryTarget := ag.PrimaryConfigPath
-					primarySnap := ""
-					if len(res.RollbackFiles) > 0 {
-						primaryTarget = res.RollbackFiles[0].TargetPath
-						primarySnap = res.RollbackFiles[0].SnapshotPath
-					}
-					rec, _ := appcfg.AppendChangeLog(dataDir, appcfg.ChangeRecord{
-						Category:     "config",
-						Action:       i18n.T("t_profiles_changelog_switch_action"),
-						ActionCode:   "visual_save",
-						AgentID:      ag.Spec.ID,
-						AgentName:    ag.Spec.Name,
-						EnvID:        ag.Env.ID,
-						EnvLabel:     ag.Env.Label,
-						TargetPath:   primaryTarget,
-						SnapshotPath: primarySnap,
-						Files:        res.RollbackFiles,
-						Summary:      i18n.Tf("t_profiles_changelog_switch_summary", i18n.Args{"name": created.Name, "files": len(res.WrittenPaths) + len(res.RemovedPaths)}),
-						CanRollback:  len(res.RollbackFiles) > 0,
-					})
-					savedRec = &rec
-				}
+				applied, err = m.applyProfileToDiskBg(dataDir, snapDir, maxKeep, created, ag)
 			}
-			list, _ = registry.ListConfigProfiles(dataDir)
+			list, _ := registry.ListConfigProfiles(dataDir)
 
 			m.updateUI(func() {
 				if list != nil {
@@ -665,53 +930,64 @@ func (m *Module) submitConfigProfileModal() {
 					m.syncAgentActiveProfilesLocked()
 					return
 				}
-				if savedRec != nil {
-					m.recordChange(*savedRec)
-				}
-				if switchRes != nil {
-					if _, idx, ok := m.findAgentByKey(ag.Key); ok {
-						m.agents[idx].Visual = nextVisual
-						m.agents[idx].OAuth = nextOAuth
-						m.agents[idx].AuthInfo = nextAuth
-						m.agents[idx].Files = nextFiles
-						m.agents[idx].ConfigFingerprint = nextFP
-						m.agents[idx].ConfigFileFingerprints = ag.ConfigFileFingerprints
-						if m.editorDrawer.Open && m.editorDrawer.AgentKey == ag.Key {
-							m.editorDrawer.BaseURL = nextVisual.BaseURL
-							m.editorDrawer.APIKey = nextVisual.APIKey
-							m.editorDrawer.Model = nextVisual.Model
-							m.editorDrawer.FastModel = nextVisual.FastModel
-							m.editorDrawer.WireAPI = nextVisual.WireAPI
-							m.editorDrawer.AuthMode = nextVisual.AuthMode
-							m.editorDrawer.SonnetModel = nextVisual.SonnetModel
-							m.editorDrawer.OpusModel = nextVisual.OpusModel
-							m.editorDrawer.HaikuModel = nextVisual.HaikuModel
-							m.editorDrawer.SubagentModel = nextVisual.SubagentModel
-							m.editorDrawer.ReasoningModel = nextVisual.ReasoningModel
-							m.loadEditorFileAt(m.editorDrawer.FileIndex)
-						}
-					}
+				if applied.switchRes != nil {
+					m.commitAppliedProfileOutcomeLocked(ag, applied)
 					m.syncAgentActiveProfilesLocked()
+					m.syncEditorActiveProfileLinkLocked(ag.Key)
 					m.publishAgentsRefreshed()
+					m.bumpList()
+					m.bumpEditor()
 					m.toast(
 						i18n.T("t_profiles_toast_switched"),
 						i18n.Tf("t_profiles_toast_switched_desc", i18n.Args{"agent": ag.Spec.Name, "name": created.Name, "hint": reloadKindShort(ag.Spec.ReloadKind)}),
 						"success",
 					)
-					if reloadPlan != nil {
-						m.PromptClientReload(*reloadPlan)
+					if applied.reloadPlan != nil {
+						m.PromptClientReload(*applied.reloadPlan)
 					}
 					return
 				}
 				m.syncAgentActiveProfilesLocked()
+				m.syncEditorActiveProfileLinkLocked(ag.Key)
 				m.publishAgentsRefreshed()
+				m.bumpList()
+				m.bumpEditor()
 				m.toast(i18n.T("t_profiles_toast_saved"), ag.Spec.Name+" · "+created.Name, "success")
 			})
-		}()
+		})
 		return
 	}
 
-	go func() {
+	if targetID != "" {
+		runBg(func() {
+			updated, err := registry.UpdateConfigProfileFromCurrent(dataDir, targetID, ag, name, note)
+			var list []registry.ConfigProfile
+			if err == nil {
+				list, _ = registry.ListConfigProfiles(dataDir)
+			}
+			m.updateUI(func() {
+				if err != nil {
+					m.toast(i18n.T("t_profiles_toast_update_failed"), i18n.FormatError(err), "error")
+					return
+				}
+				if list != nil {
+					m.configProfiles = list
+				}
+				if _, idx, ok := m.findAgentByKey(ag.Key); ok {
+					m.agents[idx].ConfigFingerprint = updated.Fingerprint
+				}
+				m.syncAgentActiveProfilesLocked()
+				m.syncEditorActiveProfileLinkLocked(ag.Key)
+				m.publishAgentsRefreshed()
+				m.bumpList()
+				m.bumpEditor()
+				m.toast(i18n.T("t_profiles_toast_updated"), updated.Name, "success")
+			})
+		})
+		return
+	}
+
+	runBg(func() {
 		saved, err := registry.CaptureCurrentConfigProfile(dataDir, ag, name, note)
 		var list []registry.ConfigProfile
 		if err == nil {
@@ -729,10 +1005,13 @@ func (m *Module) submitConfigProfileModal() {
 				m.agents[idx].ConfigFingerprint = saved.Fingerprint
 			}
 			m.syncAgentActiveProfilesLocked()
+			m.syncEditorActiveProfileLinkLocked(ag.Key)
 			m.publishAgentsRefreshed()
+			m.bumpList()
+			m.bumpEditor()
 			m.toast(i18n.T("t_profiles_toast_saved"), ag.Spec.Name+" · "+saved.Name, "success")
 		})
-	}()
+	})
 }
 
 func (m *Module) updateConfigProfileFromCurrentAsync(ag registry.DiscoveredAgent, prof registry.ConfigProfile) {
@@ -756,6 +1035,7 @@ func (m *Module) updateConfigProfileFromCurrentAsync(ag registry.DiscoveredAgent
 			}
 		}
 		m.syncAgentActiveProfilesLocked()
+		m.syncEditorActiveProfileLinkLocked(ag.Key)
 		m.publishAgentsRefreshed()
 		m.toast(i18n.T("t_profiles_toast_updated"), prof.Name, "success")
 		return
@@ -780,7 +1060,10 @@ func (m *Module) updateConfigProfileFromCurrentAsync(ag registry.DiscoveredAgent
 				m.agents[idx].ConfigFingerprint = updated.Fingerprint
 			}
 			m.syncAgentActiveProfilesLocked()
+			m.syncEditorActiveProfileLinkLocked(ag.Key)
 			m.publishAgentsRefreshed()
+			m.bumpList()
+			m.bumpEditor()
 			m.toast(i18n.T("t_profiles_toast_updated"), updated.Name, "success")
 		})
 	}()
@@ -796,6 +1079,9 @@ func (m *Module) deleteConfigProfileAsync(prof registry.ConfigProfile) {
 		}
 		m.configProfiles = out
 		m.syncAgentActiveProfilesLocked()
+		if m.editorDrawer.Open && m.editorDrawer.ActiveProfileID == prof.ID {
+			m.syncEditorActiveProfileLinkLocked(m.editorDrawer.AgentKey)
+		}
 		m.publishAgentsRefreshed()
 		m.toast(i18n.T("t_profiles_toast_deleted"), prof.Name, "info")
 		return
@@ -815,7 +1101,12 @@ func (m *Module) deleteConfigProfileAsync(prof registry.ConfigProfile) {
 			}
 			m.configProfiles = list
 			m.syncAgentActiveProfilesLocked()
+			if m.editorDrawer.Open && m.editorDrawer.ActiveProfileID == prof.ID {
+				m.syncEditorActiveProfileLinkLocked(m.editorDrawer.AgentKey)
+				m.bumpEditor()
+			}
 			m.publishAgentsRefreshed()
+			m.bumpList()
 			m.toast(i18n.T("t_profiles_toast_deleted"), prof.Name, "info")
 		})
 	}()
@@ -937,6 +1228,7 @@ func (m *Module) switchConfigProfileAsync(ag registry.DiscoveredAgent, prof regi
 			}
 		}
 		m.syncAgentActiveProfilesLocked()
+		m.syncEditorActiveProfileLinkLocked(ag.Key)
 		m.recordChange(appcfg.ChangeRecord{
 			Category:    "config",
 			Action:      i18n.T("t_profiles_changelog_switch_action"),
@@ -1097,7 +1389,10 @@ func (m *Module) switchConfigProfileAsync(ag registry.DiscoveredAgent, prof regi
 				}
 			}
 			m.syncAgentActiveProfilesLocked()
+			m.syncEditorActiveProfileLinkLocked(ag.Key)
 			m.publishAgentsRefreshed()
+			m.bumpList()
+			m.bumpEditor()
 			m.toast(
 				i18n.T("t_profiles_toast_switched"),
 				i18n.Tf("t_profiles_toast_switched_desc", i18n.Args{"agent": ag.Spec.Name, "name": prof.Name, "hint": reloadKindShort(ag.Spec.ReloadKind)}),
@@ -1128,7 +1423,7 @@ func profileQuickChipText(prof registry.ConfigProfile, maxName int, includeHost 
 	return lbl + " · " + uikit.TruncateText(h, 20)
 }
 
-func (m *Module) renderQuickProfileChip(p uikit.Palette, key string, prof registry.ConfigProfile, active bool, showHost bool, onClick func()) {
+func (m *Module) renderQuickProfileChip(p uikit.Palette, key string, ag registry.DiscoveredAgent, prof registry.ConfigProfile, active bool, idx, total int, showHost bool, onClick func()) {
 	text := profileQuickChipText(prof, 16, showHost)
 	attrs := []s.Attr{
 		s.Height(24), s.Padding(0, 9), s.Radius(99), s.Align(s.Center), s.Gap(5),
@@ -1170,6 +1465,201 @@ func (m *Module) renderQuickProfileChip(p uikit.Palette, key string, prof regist
 	if onClick != nil {
 		btn.OnClick(uikit.Action(onClick))
 	}
+	profCopy := prof
+	btn.ContextMenu(func(menu *ui.Menu) {
+		m.appendSingleProfileManageMenu(menu, ag, profCopy, active, idx, total)
+	})
+}
+
+func profileMenuIcon(kind string) ui.MenuIcon {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "official":
+		return uikit.MenuIconForSVG(uikit.IconKey)
+	case "gateway":
+		return uikit.MenuIconForSVG(uikit.IconGateway)
+	default:
+		return uikit.MenuIconForSVG(uikit.IconLayers)
+	}
+}
+
+func profileMenuItemLabel(prof registry.ConfigProfile) string {
+	lbl := strings.TrimSpace(prof.Name)
+	if lbl == "" {
+		lbl = prof.ID
+	}
+	if m := strings.TrimSpace(prof.Model); m != "" && !strings.Contains(strings.ToLower(lbl), strings.ToLower(m)) {
+		return lbl + " · " + uikit.TruncateText(m, 26)
+	}
+	if raw := strings.TrimSpace(prof.BaseURL); raw != "" {
+		if u, err := url.Parse(raw); err == nil && u.Host != "" && !strings.Contains(strings.ToLower(lbl), strings.ToLower(u.Host)) {
+			return lbl + " · " + uikit.TruncateText(u.Host, 24)
+		}
+	}
+	return lbl
+}
+
+func (m *Module) appendSingleProfileManageMenu(menu *ui.Menu, ag registry.DiscoveredAgent, prof registry.ConfigProfile, active bool, idx, total int) {
+	profCopy := prof
+	if !active {
+		menu.Item(i18n.T("t_profiles_action_switch")).Icon(uikit.MenuIconForSVG(uikit.IconSwitch)).OnClick(uikit.Action(func() {
+			m.switchConfigProfileAsync(ag, profCopy)
+		}))
+		menu.Item(i18n.T("t_profiles_action_overwrite")).Icon(uikit.MenuIconForSVG(uikit.IconRefresh)).OnClick(uikit.Action(func() {
+			m.confirm(host.ConfirmSpec{
+				Title:        i18n.T("t_profiles_confirm_overwrite_title"),
+				Message:      i18n.Tf("t_profiles_confirm_overwrite_msg", i18n.Args{"agent": ag.Spec.Name, "name": profCopy.Name}),
+				ConfirmLabel: i18n.T("t_profiles_confirm_overwrite_ok"),
+				OnConfirm: func() {
+					m.updateConfigProfileFromCurrentAsync(ag, profCopy)
+				},
+			})
+		}))
+		menu.Separator()
+	}
+	menu.Item(i18n.T("t_profiles_action_edit")).Icon(uikit.MenuIconForSVG(uikit.IconEdit)).OnClick(uikit.Action(func() {
+		m.openEditConfigProfileModal(ag, profCopy)
+	}))
+	if total > 1 {
+		if idx > 0 {
+			menu.Item(i18n.T("t_profiles_action_pin_top")).Icon(uikit.MenuIconForSVG(uikit.IconPin)).OnClick(uikit.Action(func() {
+				m.moveConfigProfileAsync(ag, profCopy.ID, 0, true)
+			}))
+			menu.Item(i18n.T("t_profiles_action_move_up")).Icon(uikit.MenuIconForSVG(uikit.IconArrowUp)).OnClick(uikit.Action(func() {
+				m.moveConfigProfileAsync(ag, profCopy.ID, -1, false)
+			}))
+		}
+		if idx < total-1 {
+			menu.Item(i18n.T("t_profiles_action_move_down")).Icon(uikit.MenuIconForSVG(uikit.IconChevronDown)).OnClick(uikit.Action(func() {
+				m.moveConfigProfileAsync(ag, profCopy.ID, 1, false)
+			}))
+		}
+	}
+	menu.Separator()
+	menu.Item(i18n.T("t_profiles_action_delete")).Icon(uikit.MenuIconForSVG(uikit.IconTrash)).Danger().OnClick(uikit.Action(func() {
+		m.confirm(host.ConfirmSpec{
+			Title:        i18n.T("t_profiles_confirm_delete_title"),
+			Message:      i18n.Tf("t_profiles_confirm_delete_msg", i18n.Args{"name": profCopy.Name}),
+			ConfirmLabel: i18n.T("t_profiles_confirm_delete_ok"),
+			Danger:       true,
+			OnConfirm: func() {
+				m.deleteConfigProfileAsync(profCopy)
+			},
+		})
+	}))
+}
+
+func (m *Module) appendAgentProfileMenu(menu *ui.Menu, ag registry.DiscoveredAgent) {
+	profs := m.configProfilesForAgent(ag.Env.ID, ag.Spec.ID)
+	if len(profs) > 0 {
+		for _, prof := range profs {
+			profCopy := prof
+			active := ag.ActiveProfileID != "" && ag.ActiveProfileID == profCopy.ID
+			menu.Item(profileMenuItemLabel(profCopy)).
+				Icon(profileMenuIcon(profCopy.Kind)).
+				Checked(active).
+				OnClick(uikit.Action(func() {
+					if !active {
+						m.switchConfigProfileAsync(ag, profCopy)
+					}
+				}))
+		}
+		menu.Separator()
+		menu.Submenu(i18n.T("t_profiles_menu_manage_items"), func(sub *ui.Menu) {
+			for idx, prof := range profs {
+				profCopy := prof
+				profIdx := idx
+				active := ag.ActiveProfileID != "" && ag.ActiveProfileID == profCopy.ID
+				subLbl := profCopy.Name
+				if active {
+					subLbl += " (" + i18n.T("t_profiles_badge_active") + ")"
+				}
+				sub.Submenu(subLbl, func(itemMenu *ui.Menu) {
+					m.appendSingleProfileManageMenu(itemMenu, ag, profCopy, active, profIdx, len(profs))
+				}).Icon(profileMenuIcon(profCopy.Kind))
+			}
+		}).Icon(uikit.MenuIconForSVG(uikit.IconSliders))
+		menu.Separator()
+	}
+
+	menu.Item(i18n.T("t_profiles_action_save_current")).Icon(uikit.MenuIconForSVG(uikit.IconPlus)).OnClick(uikit.Action(func() {
+		m.OpenSaveConfigProfileModal(ag)
+	}))
+	if len(profs) > 0 {
+		menu.Item(i18n.T("t_profiles_modal_target_new_chip")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(uikit.Action(func() {
+			m.OpenSaveNewConfigProfileModal(ag)
+		}))
+	}
+	menu.Item(i18n.T("t_profiles_action_add_upstream")).Icon(uikit.MenuIconForSVG(uikit.IconLink)).OnClick(uikit.Action(func() {
+		m.OpenAddUpstreamProfileModal(ag)
+	}))
+	menu.Item(i18n.T("t_profiles_menu_clone_local")).Icon(uikit.MenuIconForSVG(uikit.IconBolt)).OnClick(uikit.Action(func() {
+		m.OpenLocalTemplatesModal(ag.Key, "")
+	}))
+	menu.Separator()
+	menu.Item(i18n.T("t_profiles_action_manage")).Icon(uikit.MenuIconForSVG(uikit.IconEdit)).OnClick(uikit.Action(func() {
+		m.OpenAgentEditor(ag.Key, 0)
+	}))
+}
+
+func (m *Module) renderAgentProfileMenuButton(p uikit.Palette, key string, ag registry.DiscoveredAgent, tableCell bool) {
+	profs := m.configProfilesForAgent(ag.Env.ID, ag.Spec.ID)
+	hasActive := strings.TrimSpace(ag.ActiveProfile) != ""
+
+	label := i18n.T("t_profiles_menu_btn")
+	if tableCell {
+		if hasActive {
+			label = uikit.TruncateText(ag.ActiveProfile, 18)
+		} else if len(profs) > 0 {
+			label = i18n.Tf("t_profiles_menu_select_count", i18n.Args{"count": len(profs)})
+		}
+	} else if !hasActive && len(profs) > 0 {
+		label = i18n.Tf("t_profiles_menu_select_count", i18n.Args{"count": len(profs)})
+	}
+
+	attrs := []s.Attr{
+		s.Height(24), s.Padding(0, 8), s.Align(s.Center), s.Gap(5),
+		s.Cursor(s.CursorPointer), s.BorderWidth(1),
+	}
+	if tableCell {
+		attrs = append(attrs, s.Width(s.Fill), s.Radius(7))
+	} else {
+		attrs = append(attrs, s.Radius(99), s.NoShrink(true))
+	}
+
+	fg := p.TextSecondary
+	weight := 500
+	if tableCell && hasActive {
+		attrs = append(attrs, s.Background(p.AccentSoft), s.BorderColor(p.AccentBorder))
+		fg = p.Accent
+		weight = 600
+	} else {
+		attrs = append(attrs,
+			s.Background(p.Card), s.BorderColor(p.Border),
+			s.Hover(s.Background(p.CardHover), s.BorderColor(p.BorderStrong)),
+		)
+	}
+
+	ariaLabel := ag.Spec.Name + " · " + i18n.T("t_agents_table_col_profile") + ": " + label
+	btn := ui.ButtonBase().Key(key).Style(attrs...).Label(ariaLabel)
+	btn.Children(func() {
+		if tableCell && hasActive {
+			ui.Box().Style(uikit.SizeAttr(6, 6), s.Radius(99), s.Background(p.Success), s.NoShrink(true))
+		} else {
+			ui.Icon(uikit.IconLayers).Style(uikit.SizeAttr(11.5, 11.5), s.TextColor(fg), s.NoShrink(true))
+		}
+		txtAttrs := []s.Attr{
+			s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(weight))),
+			s.TextColor(fg), s.SingleLine(true),
+		}
+		if tableCell {
+			txtAttrs = append(txtAttrs, s.Grow(1), s.MinWidth(0))
+		}
+		ui.Text(label).Style(txtAttrs...)
+		ui.Icon(uikit.IconChevronDown).Style(uikit.SizeAttr(10.5, 10.5), s.TextColor(p.TextMuted), s.NoShrink(true))
+	})
+	btn.Menu(func(menu *ui.Menu) {
+		m.appendAgentProfileMenu(menu, ag)
+	})
 }
 
 func (m *Module) renderAgentCardProfileStrip(p uikit.Palette, ag registry.DiscoveredAgent) {
@@ -1180,11 +1670,11 @@ func (m *Module) renderAgentCardProfileStrip(p uikit.Palette, ag registry.Discov
 
 	ui.Row().Style(s.Align(s.Center), s.Gap(5), s.Wrap(true)).Children(func() {
 		ui.Text(i18n.T("t_profiles_card_label")).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextMuted), s.NoShrink(true))
-		limit := min(len(profs), 4)
+		limit := min(len(profs), 3)
 		for i := 0; i < limit; i++ {
 			prof := profs[i]
 			active := ag.ActiveProfileID != "" && ag.ActiveProfileID == prof.ID
-			m.renderQuickProfileChip(p, "cprof-"+ag.Key+"-"+prof.ID, prof, active, false, func() {
+			m.renderQuickProfileChip(p, "cprof-"+ag.Key+"-"+prof.ID, ag, prof, active, i, len(profs), false, func() {
 				if !active {
 					m.switchConfigProfileAsync(ag, prof)
 				}
@@ -1192,78 +1682,21 @@ func (m *Module) renderAgentCardProfileStrip(p uikit.Palette, ag registry.Discov
 		}
 		if len(profs) > limit {
 			moreLbl := i18n.Tf("t_profiles_action_more", i18n.Args{"count": len(profs) - limit})
-			uikit.RenderToggleChip(p, "cprof-more-"+ag.Key, moreLbl, false, func() {
-				m.OpenAgentEditor(ag.Key, 0)
+			moreBtn := ui.ButtonBase().Key("cprof-more-"+ag.Key).Style(
+				s.Height(24), s.Padding(0, 8), s.Radius(99), s.Align(s.Center), s.Gap(4),
+				s.Cursor(s.CursorPointer), s.NoShrink(true), s.BorderWidth(1),
+				s.Background(p.Card), s.BorderColor(p.Border),
+				s.Hover(s.Background(p.CardHover), s.BorderColor(p.BorderStrong)),
+			).Label(moreLbl)
+			moreBtn.Children(func() {
+				ui.Text(moreLbl).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.SingleLine(true))
+				ui.Icon(uikit.IconChevronDown).Style(uikit.SizeAttr(10, 10), s.TextColor(p.TextMuted), s.NoShrink(true))
+			})
+			moreBtn.Menu(func(menu *ui.Menu) {
+				m.appendAgentProfileMenu(menu, ag)
 			})
 		}
-		saveLbl := i18n.T("t_profiles_action_save_short")
-		if len(profs) == 0 {
-			saveLbl = i18n.T("t_profiles_action_save_current")
-		}
-		uikit.RenderPillButton(p, "cprof-add-"+ag.Key, uikit.IconPlus, saveLbl, false, func() {
-			m.OpenSaveConfigProfileModal(ag)
-		})
-
-		uikit.RenderPillButton(p, "cprof-up-"+ag.Key, uikit.IconLink, i18n.T("t_profiles_action_add_upstream"), false, func() {
-			m.OpenAddUpstreamProfileModal(ag)
-		})
-	})
-}
-
-func (m *Module) renderAgentListProfileStrip(p uikit.Palette, ag registry.DiscoveredAgent) {
-	if isAgentRemoteSFTP(ag) || len(registry.ProfileTargetFiles(ag)) == 0 {
-		return
-	}
-	profs := m.configProfilesForAgent(ag.Env.ID, ag.Spec.ID)
-
-	ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
-
-	ui.Row().Style(s.Width(s.Fill), s.Padding(6, 12), s.Gap(6), s.Align(s.Center), s.Background(p.SurfaceSub), s.Wrap(true)).Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
-			ui.Icon(uikit.IconLayers).Style(uikit.SizeAttr(12, 12), s.TextColor(p.TextMuted), s.NoShrink(true))
-			ui.Text(i18n.T("t_profiles_strip_list_label")).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextMuted), s.SingleLine(true))
-		})
-
-		if len(profs) == 0 {
-			ui.Text(i18n.T("t_profiles_strip_empty_hint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.SingleLine(true))
-		} else {
-			limit := min(len(profs), 6)
-			for i := 0; i < limit; i++ {
-				prof := profs[i]
-				active := ag.ActiveProfileID != "" && ag.ActiveProfileID == prof.ID
-				m.renderQuickProfileChip(p, "lprof-"+ag.Key+"-"+prof.ID, prof, active, true, func() {
-					if !active {
-						m.switchConfigProfileAsync(ag, prof)
-					}
-				})
-			}
-			if len(profs) > limit {
-				moreLbl := i18n.Tf("t_profiles_action_more", i18n.Args{"count": len(profs) - limit})
-				uikit.RenderToggleChip(p, "lprof-more-"+ag.Key, moreLbl, false, func() {
-					m.OpenAgentEditor(ag.Key, 0)
-				})
-			}
-		}
-
-		ui.Spacer()
-		saveLbl := i18n.T("t_profiles_action_save_short")
-		if len(profs) == 0 {
-			saveLbl = i18n.T("t_profiles_action_save_current")
-		}
-		uikit.RenderPillButton(p, "lprof-save-"+ag.Key, uikit.IconPlus, saveLbl, false, func() {
-			m.OpenSaveConfigProfileModal(ag)
-		})
-
-		uikit.RenderPillButton(p, "lprof-up-"+ag.Key, uikit.IconLink, i18n.T("t_profiles_action_add_upstream"), false, func() {
-			m.OpenAddUpstreamProfileModal(ag)
-		})
-
-		if len(profs) > 0 {
-			uikit.RenderPillButton(p, "lprof-mgr-"+ag.Key, uikit.IconEdit, i18n.T("t_profiles_action_manage"), false, func() {
-				m.OpenAgentEditor(ag.Key, 0)
-			})
-
-		}
+		m.renderAgentProfileMenuButton(p, "cprof-menu-"+ag.Key, ag, false)
 	})
 }
 
@@ -1300,6 +1733,10 @@ func (m *Module) renderEditorProfilesPanel(p uikit.Palette, ag registry.Discover
 			ui.Spacer()
 			uikit.RenderPillButton(p, "ed-prof-save", uikit.IconPlus, i18n.T("t_profiles_action_save_current"), false, func() {
 				m.OpenSaveConfigProfileModal(ag)
+			})
+
+			uikit.RenderPillButton(p, "ed-prof-local-tpl", uikit.IconBolt, i18n.T("t_local_tpl_quick_btn"), false, func() {
+				m.OpenLocalTemplatesModal(ag.Key, "")
 			})
 
 			uikit.RenderPillButton(p, "ed-prof-add-up", uikit.IconLink, i18n.T("t_profiles_action_add_upstream"), true, func() {
@@ -1464,6 +1901,7 @@ type profileModalBodyKey struct {
 	modalRev        uint64
 	agentKey        string
 	editID          string
+	targetProfileID string
 	mode            int
 	errMsg          string
 	showAPIKey      bool
@@ -1493,8 +1931,10 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 			widthFn := func() float32 {
 				m.modalRev.Track()
 				isEdit := strings.TrimSpace(m.profileModal.EditID) != ""
+				ag, _, hasAgent := m.findAgentByKey(m.profileModal.AgentKey)
+				isEditStructured := isEdit && hasAgent && len(registry.ProfileTargetFiles(ag)) > 0
 				w := float32(480)
-				if !isEdit && m.profileModal.Mode == 1 {
+				if isEditStructured || (!isEdit && m.profileModal.Mode == 1) {
 					w = 560
 				}
 				if !m.isCJK() {
@@ -1507,8 +1947,8 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 				return w
 			}
 
-			ui.Column().Key("cfgprof-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
-				panel := ui.Column().Key("cfgprof-panel").Selectable().Style(s.Width(widthFn), s.Overflow(s.Clip)).
+			ui.Column().Key("cfgprof-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(ui.Current())), s.Right(0), s.Bottom(0), s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
+				panel := ui.Column().Key("cfgprof-panel").Selectable().Style(s.Width(widthFn), s.MaxWidth(s.Percent(100)), s.MaxHeight(uikit.OverlayMaxHeightFunc(ui.Current(), 720, 24)), s.Overflow(s.Clip)).
 						Modal().Role(ui.RoleDialog).Label(i18n.T("t_profiles_modal_title_save"))
 					uikit.StyleFloatingPanel(panel, p, 13, false)
 					panel.Children(func() {
@@ -1553,6 +1993,7 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 									modalRev:        m.modalRev.Peek(),
 									agentKey:        m.profileModal.AgentKey,
 									editID:          m.profileModal.EditID,
+									targetProfileID: m.profileModal.TargetProfileID,
 									mode:            m.profileModal.Mode,
 									errMsg:          m.profileModal.ErrMsg,
 									showAPIKey:      m.profileModal.ShowAPIKey,
@@ -1569,17 +2010,25 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 							}, func(_ profileModalBodyKey) {
 								ag, _, hasAgent := m.findAgentByKey(m.profileModal.AgentKey)
 								isEdit := strings.TrimSpace(m.profileModal.EditID) != ""
+								showStructuredForm := hasAgent && ((isEdit && len(registry.ProfileTargetFiles(ag)) > 0) || (!isEdit && m.profileModal.Mode == 1))
 
 								ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
 									if !isEdit && hasAgent {
 										modeSig := uikit.BindInt(&m.profileModal.Mode, func(v int) {
 											m.profileModal.ErrMsg = ""
 											if v == 0 && strings.TrimSpace(m.profileModal.Name) == "" {
-												m.profileModal.Name = registry.SuggestProfileName(ag)
+												if target, ok := m.preferredUpdateTargetProfile(ag); ok {
+													m.profileModal.TargetProfileID = target.ID
+													m.profileModal.Name = target.Name
+													m.profileModal.Note = target.Note
+												} else {
+													m.profileModal.TargetProfileID = ""
+													m.profileModal.Name = registry.SuggestProfileName(ag)
+												}
 											}
 											m.bumpModal()
 										})
-										ui.Segmented(modeSig,
+										uikit.RenderSegmented(p, modeSig,
 											i18n.T("t_profiles_modal_tab_capture"),
 											i18n.T("t_profiles_modal_tab_upstream"),
 										).Key("cfgprof-mode")
@@ -1589,7 +2038,7 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 										ui.Text(m.profileModal.ErrMsg).Style(s.FontSize(p.FS(12)), s.TextColor(p.Danger))
 									}
 
-									if !isEdit && m.profileModal.Mode == 1 && hasAgent {
+									if showStructuredForm {
 										presets := registry.PresetsForProtocol(ag.Spec.Protocol)
 										officialSig := ui.NewSignal(m.profileModal.OfficialDefault)
 										codexAuthSig := ui.NewSignal(m.profileModal.AuthMode)
@@ -1600,7 +2049,8 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 											}
 										})
 										apiKeySig := uikit.BindString(&m.profileModal.APIKey, func(v string) {
-											if ag.Spec.ID == "codex" && v != "" {
+											m.profileModal.AuthEdited = true
+											if (ag.Spec.ID == "codex" || ag.Spec.ID == "codex_desktop") && v != "" {
 												m.profileModal.AuthMode = "api_key"
 												codexAuthSig.Set("api_key")
 											}
@@ -1613,7 +2063,10 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 													m.profileModal.OfficialDefault = true
 													m.profileModal.BaseURL = ""
 													m.profileModal.APIKey = ""
-													m.profileModal.Name = i18n.T("t_profiles_modal_preset_official")
+													m.profileModal.AuthEdited = true
+													if !isEdit || strings.TrimSpace(m.profileModal.Name) == "" {
+														m.profileModal.Name = i18n.T("t_profiles_modal_preset_official")
+													}
 													m.profileModal.ErrMsg = ""
 													m.bumpModal()
 												})
@@ -1625,9 +2078,17 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 												m.profileModal.OfficialDefault = false
 												m.profileModal.BaseURL = gwURL
 												m.profileModal.APIKey = m.gatewayClientKey()
-												m.profileModal.Name = i18n.T("t_profiles_modal_preset_gateway")
+												m.profileModal.AuthEdited = true
+												if !isEdit || strings.TrimSpace(m.profileModal.Name) == "" {
+													m.profileModal.Name = i18n.T("t_profiles_modal_preset_gateway")
+												}
 												m.profileModal.ErrMsg = ""
 												m.bumpModal()
+											})
+
+											uikit.RenderPillButton(p, "cfgprof-pre-local-tpl", uikit.IconBolt, i18n.T("t_local_tpl_open_btn"), false, func() {
+												m.profileModal.Open = false
+												m.OpenLocalTemplatesModal(ag.Key, "")
 											})
 
 											limit := min(len(presets), 6)
@@ -1642,9 +2103,16 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 												}
 												active := !m.profileModal.OfficialDefault && strings.EqualFold(strings.TrimRight(m.profileModal.BaseURL, "/"), strings.TrimRight(u, "/"))
 												uikit.RenderToggleChip(p, "cfgprof-pre-"+preCopy.ID, agentsPresetLabel(preCopy), active, func() {
+													prevURL := m.profileModal.BaseURL
 													m.profileModal.OfficialDefault = false
 													m.profileModal.BaseURL = u
-													m.profileModal.Name = agentsPresetLabel(preCopy)
+													if isEdit && registry.IsDifferentUpstreamEndpoint(prevURL, u) {
+														m.profileModal.APIKey = ""
+														m.profileModal.AuthEdited = false
+													}
+													if !isEdit || strings.TrimSpace(m.profileModal.Name) == "" {
+														m.profileModal.Name = agentsPresetLabel(preCopy)
+													}
 													if dm := preCopy.DefaultModels[ag.Spec.Protocol]; dm != "" {
 														m.profileModal.Model = dm
 													}
@@ -1683,7 +2151,11 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 											renderStyledInputSig(p, "cfgprof-apikey", apiKeySig, i18n.T("t_profiles_modal_apikey_placeholder"), i18n.T("t_agents_form_api_key_aria"), !m.profileModal.ShowAPIKey)
 										})
 
-										if ag.Spec.ID == "codex" {
+										if isEdit {
+											ui.Text(i18n.T("t_profiles_modal_edit_auth_hint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted))
+										}
+
+										if ag.Spec.ID == "codex" || ag.Spec.ID == "codex_desktop" {
 											uikit.RenderFieldLabel(p, i18n.T("t_agents_form_auth_mode"), "")
 											ui.DynamicOn(codexAuthSig.Get, func(curAuth string) {
 												ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
@@ -1696,6 +2168,7 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 														active := curAuth == ch.mode || (ch.mode == "api_key" && curAuth == "")
 														uikit.RenderToggleChip(p, "cfgprof-auth-"+ch.mode, i18n.T(ch.key), active, func() {
 															m.profileModal.AuthMode = ch.mode
+															m.profileModal.AuthEdited = true
 															codexAuthSig.Set(ch.mode)
 															if ch.mode != "api_key" {
 																m.profileModal.APIKey = ""
@@ -1708,6 +2181,10 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 											})
 										}
 
+										var nameTarget *string
+										if !isEdit {
+											nameTarget = &m.profileModal.Name
+										}
 										m.renderEndpointToolbar(p, &m.profileTools, endpointToolTarget{
 											Scope:      "profile",
 											ContextKey: ag.Key + ":profile",
@@ -1716,7 +2193,7 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 											APIKey:     &m.profileModal.APIKey,
 											Model:      &m.profileModal.Model,
 											FastModel:  &m.profileModal.FastModel,
-											Name:       &m.profileModal.Name,
+											Name:       nameTarget,
 											WireAPI:    &m.profileModal.WireAPI,
 											OnURLChanged: func() {
 												m.profileModal.OfficialDefault = false
@@ -1738,16 +2215,54 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 										})
 
 										ui.Column().Style(s.Gap(6), s.Padding(8, 10), s.Radius(8), s.Background(p.SurfaceSub)).Children(func() {
-											renderModalCheckboxRow(p, "cfgprof-bak-cur", i18n.T("t_profiles_modal_backup_current"), m.profileModal.BackupCurrent, func() {
-												m.profileModal.BackupCurrent = !m.profileModal.BackupCurrent
-												m.bumpModal()
-											})
-											renderModalCheckboxRow(p, "cfgprof-apply-now", i18n.T("t_profiles_modal_apply_now"), m.profileModal.ApplyNow, func() {
-												m.profileModal.ApplyNow = !m.profileModal.ApplyNow
-												m.bumpModal()
-											})
+											if !isEdit {
+												renderModalCheckboxRow(p, "cfgprof-bak-cur", i18n.T("t_profiles_modal_backup_current"), m.profileModal.BackupCurrent, func() {
+													m.profileModal.BackupCurrent = !m.profileModal.BackupCurrent
+													m.bumpModal()
+												})
+												renderModalCheckboxRow(p, "cfgprof-apply-now", i18n.T("t_profiles_modal_apply_now"), m.profileModal.ApplyNow, func() {
+													m.profileModal.ApplyNow = !m.profileModal.ApplyNow
+													m.bumpModal()
+												})
+											} else {
+												applyLbl := i18n.T("t_profiles_modal_apply_now")
+												if m.profileModal.EditingActive {
+													applyLbl = i18n.T("t_profiles_modal_apply_after_edit")
+												}
+												renderModalCheckboxRow(p, "cfgprof-apply-now", applyLbl, m.profileModal.ApplyNow, func() {
+													m.profileModal.ApplyNow = !m.profileModal.ApplyNow
+													m.bumpModal()
+												})
+											}
 										})
 									} else {
+										if !isEdit && hasAgent {
+											profs := m.configProfilesForAgent(ag.Env.ID, ag.Spec.ID)
+											if len(profs) > 0 {
+												uikit.RenderFieldLabel(p, i18n.T("t_profiles_modal_target_label"), "")
+												ui.Row().Style(s.Gap(5), s.Wrap(true)).Children(func() {
+													for _, existingProf := range profs {
+														ep := existingProf
+														lbl := i18n.Tf("t_profiles_modal_target_update_chip", i18n.Args{"name": uikit.TruncateText(ep.Name, 16)})
+														uikit.RenderToggleChip(p, "cfgprof-tgt-"+ep.ID, lbl, m.profileModal.TargetProfileID == ep.ID, func() {
+															m.profileModal.TargetProfileID = ep.ID
+															m.profileModal.Name = ep.Name
+															m.profileModal.Note = ep.Note
+															m.profileModal.ErrMsg = ""
+															m.bumpModal()
+														})
+													}
+													uikit.RenderToggleChip(p, "cfgprof-tgt-new", i18n.T("t_profiles_modal_target_new_chip"), strings.TrimSpace(m.profileModal.TargetProfileID) == "", func() {
+														m.profileModal.TargetProfileID = ""
+														m.profileModal.Name = registry.SuggestProfileName(ag)
+														m.profileModal.Note = ""
+														m.profileModal.ErrMsg = ""
+														m.bumpModal()
+													})
+												})
+											}
+										}
+
 										uikit.RenderFieldLabel(p, i18n.T("t_profiles_modal_name_label"), "")
 										uikit.RenderStyledInput(p, "cfgprof-name", &m.profileModal.Name, i18n.T("t_profiles_modal_name_placeholder"), i18n.T("t_profiles_modal_name_aria"), false)
 
@@ -1799,12 +2314,13 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 
 						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
 
-						ui.DynamicOn(func() [3]bool {
+						ui.DynamicOn(func() [4]bool {
 							m.modalRev.Track()
 							isEdit := strings.TrimSpace(m.profileModal.EditID) != ""
 							isUpstream := !isEdit && m.profileModal.Mode == 1
-							return [3]bool{isEdit, isUpstream, m.profileModal.ApplyNow}
-						}, func(flags [3]bool) {
+							isUpdateTarget := !isEdit && m.profileModal.Mode == 0 && strings.TrimSpace(m.profileModal.TargetProfileID) != ""
+							return [4]bool{isEdit, isUpstream, m.profileModal.ApplyNow, isUpdateTarget}
+						}, func(flags [4]bool) {
 							ui.Row().Style(s.Padding(10, 16), s.Gap(8), s.Background(p.Card)).Children(func() {
 								ui.Spacer()
 								uikit.RenderPillButton(p, "cfgprof-cancel", nil, i18n.T("t_modals_action_cancel"), false, func() {
@@ -1813,8 +2329,17 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 								})
 
 								saveBtnLbl := i18n.T("t_profiles_modal_save")
-								if flags[1] && flags[2] {
+								switch {
+								case flags[0]:
+									if flags[2] {
+										saveBtnLbl = i18n.T("t_profiles_modal_update_and_apply")
+									} else {
+										saveBtnLbl = i18n.T("t_profiles_modal_update")
+									}
+								case flags[1] && flags[2]:
 									saveBtnLbl = i18n.T("t_profiles_modal_save_and_switch")
+								case flags[3]:
+									saveBtnLbl = i18n.T("t_profiles_modal_update")
 								}
 								uikit.RenderPrimaryAction(p, "cfgprof-save", uikit.IconCheck, saveBtnLbl, func() {
 									m.submitConfigProfileModal()

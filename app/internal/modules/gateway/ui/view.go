@@ -133,23 +133,18 @@ func (m *Module) renderGatewayModule(p uikit.Palette) {
 					statusFg = p.Success
 				}
 
-				ui.Box().Style(uikit.SizeAttr(10, 10), style.Radius(99), style.Background(dotCol), style.NoShrink(true))
-				ui.Column().Style(style.Grow(1), style.MinWidth(240), style.Gap(2)).Children(func() {
-					ui.Row().Style(style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
-						ui.Text(i18n.T("t_gateway_header_title")).Style(style.FontSize(p.FS(14.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
-						uikit.RenderBadge(p, statusBg, statusFg, statusTxt)
-						ui.Box().Direction(ui.LeftToRight).Style(style.NoShrink(true)).Children(func() {
-							uikit.RenderBadge(p, p.CyanSoft, p.Cyan, "http://"+addr)
-						})
-						if cfg.Gateway.RequireAuth {
-							uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_gateway_badge_auth_enabled"))
-						} else if cfg.IsGatewayExposedAddr() {
-							uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_gateway_badge_exposed_unauth"))
-						}
-						uikit.RenderCopyIconButton(p, "gw-copy-addr", i18n.T("t_gateway_copy_addr"), "http://"+addr, m.copyToClipboard)
+				ui.Box().Style(uikit.SizeAttr(9, 9), style.Radius(99), style.Background(dotCol), style.NoShrink(true))
+				ui.Row().Style(style.Grow(1), style.MinWidth(200), style.Align(style.Center), style.Gap(7), style.Wrap(true)).Children(func() {
+					uikit.RenderBadge(p, statusBg, statusFg, statusTxt)
+					ui.Box().Direction(ui.LeftToRight).Style(style.NoShrink(true)).Children(func() {
+						uikit.RenderBadge(p, p.CyanSoft, p.Cyan, "http://"+addr)
 					})
-					ui.Text(i18n.T("t_gateway_header_subtitle")).
-						Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary), style.SingleLine(true))
+					if cfg.Gateway.RequireAuth {
+						uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_gateway_badge_auth_enabled"))
+					} else if cfg.IsGatewayExposedAddr() {
+						uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_gateway_badge_exposed_unauth"))
+					}
+					uikit.RenderCopyIconButton(p, "gw-copy-addr", i18n.T("t_gateway_copy_addr"), "http://"+addr, m.copyToClipboard)
 				})
 
 				ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Wrap(true), style.NoShrink(true)).Children(func() {
@@ -283,7 +278,7 @@ func (m *Module) renderGatewayModule(p uikit.Palette) {
 				tabSig := uikit.BindInt(&m.gatewayTab, func(int) {
 					m.tabRev.Bump()
 				})
-				ui.Segmented(tabSig,
+				uikit.RenderSegmented(p, tabSig,
 					i18n.Tf("t_gateway_tab_upstreams", i18n.Args{"count": tk.upstreamCnt}),
 					i18n.T("t_gateway_tab_matrix"),
 					i18n.Tf("t_gateway_tab_logs", i18n.Args{"count": tk.logCnt}),

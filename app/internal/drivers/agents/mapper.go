@@ -32,6 +32,39 @@ var claudeCloudTrackEnvKeys = []string{
 	"ANTHROPIC_FOUNDRY_AUTH_TOKEN",
 }
 
+// HasClaudeCloudTrack 判断 Claude 扩展环境变量中是否启用了云托管认证轨道（Bedrock / Vertex / Foundry）。
+func HasClaudeCloudTrack(extra map[string]string) bool {
+	if len(extra) == 0 {
+		return false
+	}
+	for _, k := range []string{"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"} {
+		switch strings.ToLower(strings.TrimSpace(extra[k])) {
+		case "1", "true", "yes", "on":
+			return true
+		}
+	}
+	return false
+}
+
+// clearGeminiAuthKeysInExtraEnv 清除 Gemini 扩展环境变量中的历史密钥（GOOGLE_API_KEY / GEMINI_API_KEY），
+// 防止更换上游或重置凭据后被 ExtraEnv 写回残留旧密钥。
+func clearGeminiAuthKeysInExtraEnv(extra map[string]string) map[string]string {
+	if len(extra) == 0 {
+		return extra
+	}
+	out := make(map[string]string, len(extra))
+	for k, v := range extra {
+		if strings.EqualFold(strings.TrimSpace(k), "GOOGLE_API_KEY") || strings.EqualFold(strings.TrimSpace(k), "GEMINI_API_KEY") {
+			continue
+		}
+		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func clearClaudeCloudTrackInExtraEnv(extra map[string]string) map[string]string {
 	if extra == nil {
 		extra = map[string]string{}
@@ -449,10 +482,13 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 	}
 
 	previous := readCodexVisual(agent)
-	endpointChanged := strings.TrimRight(previous.BaseURL, "/") != strings.TrimRight(strings.TrimSpace(visual.BaseURL), "/")
+	prevURL := strings.TrimSpace(previous.BaseURL)
+	nextURL := strings.TrimSpace(visual.BaseURL)
+	urlChanged := prevURL != nextURL
+	upstreamChanged := IsDifferentUpstreamEndpoint(prevURL, nextURL)
 	authChanged := visual.ReplaceProviderAuth || strings.TrimSpace(visual.APIKey) != previous.APIKey || normalizeCodexAuthMode(visual.AuthMode) != normalizeCodexAuthMode(previous.AuthMode)
-	replaceAuth := endpointChanged || authChanged
-	if endpointChanged && !authChanged {
+	replaceAuth := upstreamChanged || authChanged
+	if upstreamChanged && !authChanged {
 		visual.APIKey, visual.AuthMode = "", "none"
 	}
 	authMode := normalizeCodexAuthMode(visual.AuthMode)
@@ -469,12 +505,19 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 	}
 	wireAPI := strings.TrimSpace(visual.WireAPI)
 
-	if !replaceAuth {
+	if !urlChanged && !replaceAuth {
 		if wireAPI != "" && wireAPI != previous.WireAPI && existingProvider != "" && !codexReservedProviders[existingProvider] {
 			tomlSrc, err = formats.PatchTOMLKey(tomlSrc, "model_providers."+formatTOMLSegment(existingProvider), "wire_api", wireAPI)
 			if err != nil {
 				return err
 			}
+		}
+		return saveAgentConfigFile(agent, configPath, formats.FormatTOML, tomlSrc, snapDir, maxSnaps)
+	}
+	if !replaceAuth && urlChanged && baseURL != "" && (existingProvider == "" || strings.EqualFold(existingProvider, "openai")) && stringField(parsed, "openai_base_url") != "" {
+		tomlSrc, err = formats.PatchTOMLKey(tomlSrc, "", "openai_base_url", baseURL)
+		if err != nil {
+			return err
 		}
 		return saveAgentConfigFile(agent, configPath, formats.FormatTOML, tomlSrc, snapDir, maxSnaps)
 	}
@@ -508,12 +551,27 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 		if err != nil {
 			return err
 		}
-		// 切换自定义 base_url 时同步更新已有的 model_catalog_url，避免模型目录仍指向旧分组或旧中转地址
-		if endpointChanged && existingTable != nil && stringField(existingTable, "model_catalog_url") != "" {
-			catalogURL := strings.TrimRight(baseURL, "/") + "/models"
-			tomlSrc, err = formats.PatchTOMLKey(tomlSrc, tablePath, "model_catalog_url", catalogURL)
+		// 切换或调整自定义 base_url 时同步更新已有的 model_catalog_url，避免模型目录仍指向旧分组或旧中转地址
+		if urlChanged && existingTable != nil && stringField(existingTable, "model_catalog_url") != "" {
+			nextCatalog, err := url.Parse(baseURL)
 			if err != nil {
 				return err
+			}
+			nextCatalog = nextCatalog.JoinPath("models")
+			catalogURL := nextCatalog.String()
+			nextCatalog.Scheme = strings.ToLower(nextCatalog.Scheme)
+			nextCatalog.Host = strings.ToLower(nextCatalog.Host)
+			prevCatalog, prevErr := url.Parse(prevURL)
+			if prevErr == nil {
+				prevCatalog = prevCatalog.JoinPath("models")
+				prevCatalog.Scheme = strings.ToLower(prevCatalog.Scheme)
+				prevCatalog.Host = strings.ToLower(prevCatalog.Host)
+			}
+			if prevErr != nil || prevCatalog.String() != nextCatalog.String() {
+				tomlSrc, err = formats.PatchTOMLKey(tomlSrc, tablePath, "model_catalog_url", catalogURL)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		// 写入自定义 model_provider 时移除遗留顶层 openai_base_url，避免冲突
@@ -677,6 +735,12 @@ func applyGeminiVisual(agent DiscoveredAgent, visual VisualConfig, snapDir strin
 	setOrDelete("GEMINI_API_KEY", visual.APIKey)
 	setOrDelete("GOOGLE_GEMINI_BASE_URL", visual.BaseURL)
 	setOrDelete("GEMINI_MODEL", visual.Model)
+	if visual.ReplaceProviderAuth {
+		// 替换/清理认证来源时一并移除历史遗留的 GOOGLE_API_KEY，避免凭据跨上游泄漏
+		if strings.TrimSpace(visual.ExtraEnv["GOOGLE_API_KEY"]) == "" {
+			deletes = append(deletes, "GOOGLE_API_KEY")
+		}
+	}
 
 	for k, val := range visual.ExtraEnv {
 		key := strings.TrimSpace(k)
@@ -888,10 +952,35 @@ func applyGrokVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string,
 		if err != nil {
 			return err
 		}
+		if visual.ReplaceProviderAuth && existingEntry != nil && stringField(existingEntry, "env_key") != "" {
+			tomlSrc, err = formats.DeleteTOMLKey(tomlSrc, tablePath, "env_key")
+			if err != nil {
+				return err
+			}
+		}
 	} else if envKey := strings.TrimSpace(visual.ExtraEnv["env_key"]); envKey != "" {
 		tomlSrc, err = formats.PatchTOMLKey(tomlSrc, tablePath, "env_key", envKey)
 		if err != nil {
 			return err
+		}
+		if visual.ReplaceProviderAuth && existingEntry != nil && stringField(existingEntry, "api_key") != "" {
+			tomlSrc, err = formats.DeleteTOMLKey(tomlSrc, tablePath, "api_key")
+			if err != nil {
+				return err
+			}
+		}
+	} else if visual.ReplaceProviderAuth && existingEntry != nil {
+		if stringField(existingEntry, "api_key") != "" {
+			tomlSrc, err = formats.DeleteTOMLKey(tomlSrc, tablePath, "api_key")
+			if err != nil {
+				return err
+			}
+		}
+		if stringField(existingEntry, "env_key") != "" {
+			tomlSrc, err = formats.DeleteTOMLKey(tomlSrc, tablePath, "env_key")
+			if err != nil {
+				return err
+			}
 		}
 	}
 	backend := strings.TrimSpace(visual.WireAPI)

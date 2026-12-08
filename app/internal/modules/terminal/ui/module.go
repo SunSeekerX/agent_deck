@@ -65,7 +65,6 @@ type Module struct {
 	lastSessionPersistAt time.Time
 	sessionPersisting    atomic.Bool
 	previewBackup        *terminalAppearancePreviewBackup
-	repoLaunchGuard      terminalRepoGuardModalState
 
 	// Scoped fine-grained reactive revision signals (MyGo 1.0 retained-mode reactivity).
 	sidebarRev      uikit.Rev
@@ -435,24 +434,6 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 		},
 		Render: m.renderSaveSnippetModal,
 	})
-	stack.Register(host.OverlaySpec{
-		ID:    "terminal.repo_launch_guard",
-		Kind:  uistore.OverlayModal,
-		Order: 52,
-		IsOpen: func() bool {
-			_ = m.modalRev.Get()
-			return m.repoLaunchGuard.Open
-		},
-		OnEscape: func() bool {
-			if !m.repoLaunchGuard.Open {
-				return false
-			}
-			m.repoLaunchGuard = terminalRepoGuardModalState{}
-			m.bumpModal()
-			return true
-		},
-		Render: m.renderRepoLaunchGuardModal,
-	})
 }
 
 // Render 渲染原生 GPU 终端指挥塔主视图。
@@ -500,7 +481,6 @@ func (m *Module) BeforeQuit(sessionEnding bool) *host.QuitBlocker {
 // Shutdown 有序退订事件、冲刷落盘队列、停止全部本地录制器并优雅关闭全部 ConPTY 子进程与独立窗口。
 func (m *Module) Shutdown(_ context.Context) error {
 	m.quitting = true
-	m.clearRepoLaunchGuardModal()
 	m.quittingFlag.Store(true)
 	m.bellFlashUntilNano.Store(0)
 	m.unsubscribeAll()

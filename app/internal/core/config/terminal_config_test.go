@@ -135,3 +135,41 @@ func TestTerminalKeybindingsDefaultUpgradeAndClone(t *testing.T) {
 		t.Fatalf("Clone did not isolate Terminal.Keybindings slice")
 	}
 }
+
+func TestTerminalSidebarDefaultsAndLegacyMigration(t *testing.T) {
+	t.Parallel()
+
+	def := DefaultConfig()
+	if !def.Terminal.ShowSidebar || def.Terminal.SidebarCollapsed {
+		t.Fatalf("default terminal config should open sidebar, got show=%v collapsed=%v", def.Terminal.ShowSidebar, def.Terminal.SidebarCollapsed)
+	}
+	if def.Terminal.SidebarShowGroups {
+		t.Fatalf("default terminal sidebar should hide project groups (pure session list)")
+	}
+
+	// 旧版配置自动保存的 show_sidebar=false（且未标记 sidebar_pref_set）应在 Normalize 时升级为默认展开纯会话侧栏
+	legacy := Config{
+		Terminal: TerminalConfig{
+			ShowSidebar:      false,
+			SidebarCollapsed: true,
+			SidebarPrefSet:   false,
+		},
+	}
+	legacy.Normalize()
+	if !legacy.Terminal.ShowSidebar || legacy.Terminal.SidebarCollapsed {
+		t.Fatalf("legacy unpinned show_sidebar=false should migrate to open sidebar, got show=%v collapsed=%v", legacy.Terminal.ShowSidebar, legacy.Terminal.SidebarCollapsed)
+	}
+	if legacy.Terminal.SidebarShowGroups {
+		t.Fatalf("migrated sidebar should keep SidebarShowGroups=false")
+	}
+
+	// 用户显式折叠侧栏（SidebarPrefSet=true）后，Normalize 必须保留用户的隐藏偏好
+	explicit := DefaultConfig()
+	explicit.Terminal.ShowSidebar = false
+	explicit.Terminal.SidebarCollapsed = true
+	explicit.Terminal.SidebarPrefSet = true
+	explicit.Normalize()
+	if explicit.Terminal.ShowSidebar || !explicit.Terminal.SidebarCollapsed {
+		t.Fatalf("explicitly collapsed sidebar must stay hidden across Normalize, got show=%v collapsed=%v", explicit.Terminal.ShowSidebar, explicit.Terminal.SidebarCollapsed)
+	}
+}

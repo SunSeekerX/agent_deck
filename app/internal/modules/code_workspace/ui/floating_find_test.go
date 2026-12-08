@@ -426,3 +426,88 @@ func TestCodeWorkspaceNativeTerminalClickFocusAndEscapeDeliveryToPTY(t *testing.
 		t.Fatalf("Esc closing search must not leak bytes to PTY, got %q", leaked)
 	}
 }
+
+func TestWorkspaceTearOutReattachAutoFocusesMainWindowTerminal(t *testing.T) {
+	mod, _ := newTestCodeWSModule(t, true)
+	sess := mod.workspaceActiveTerminalSession()
+	if sess == nil {
+		t.Fatal("expected active workspace terminal session")
+	}
+	ap := sess.activePane()
+	if ap == nil {
+		t.Fatal("expected active workspace terminal pane")
+	}
+	conn := newEscCaptureConn()
+	term, err := terminal.New(terminal.Options{Conn: conn})
+	if err != nil {
+		t.Fatalf("terminal.New: %v", err)
+	}
+	defer func() {
+		_ = term.Close()
+		_ = conn.Close()
+	}()
+	ap.Term = term
+	ap.ScrollbarTracker = termkit.NewScrollbarTracker()
+	ap.Running = true
+	ap.Exited = false
+	ap.PendingFocus = false
+	sess.ensureSearchSignals()
+
+	pal := uikit.PaletteFor(true)
+	theme := uikit.BuildUITheme(pal, appcfg.FontSystem)
+
+	if err := mod.TearOutWorkspaceSession(sess.ID, true, false); err != nil {
+		t.Fatalf("TearOutWorkspaceSession: %v", err)
+	}
+	entry := mod.term.TearOutWindows[sess.ID]
+	if entry == nil {
+		t.Fatal("expected tear-out window entry created")
+	}
+	if !ap.PendingFocus {
+		t.Fatal("expected PendingFocus=true before tear-out window mounts terminal")
+	}
+
+	floatTT := ui.NewTesterWith(func() {
+		ui.Current().SetTheme(theme)
+		mod.renderWorkspaceTearOutWindow(entry)
+	}, 900, 560, ui.TesterOptions{Dark: true})
+	floatTT.Frame()
+	if !ap.ViewHandle.Valid() {
+		t.Fatal("expected tear-out terminal ViewHandle valid after floatTT.Frame()")
+	}
+	if ap.PendingFocus {
+		t.Fatal("expected tear-out window mount to consume PendingFocus")
+	}
+	floatHandle := ap.ViewHandle
+
+	mod.ReattachWorkspaceSession(sess.ID)
+	if !ap.PendingFocus {
+		t.Fatal("ReattachWorkspaceSession cleared PendingFocus on dying tear-out handle instead of deferring to main window")
+	}
+	if ap.ViewHandle == floatHandle {
+		t.Fatal("ReattachWorkspaceSession left stale tear-out ViewHandle attached")
+	}
+	floatTT.Close()
+
+	mainTT := ui.NewTesterWith(func() {
+		ui.Current().SetTheme(theme)
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			mod.renderTerminalSplitNode(pal, sess, sess.Root)
+		})
+	}, 960, 540, ui.TesterOptions{Dark: true})
+	t.Cleanup(mainTT.Close)
+	mainTT.Frame()
+
+	if !ap.ViewHandle.Valid() {
+		t.Fatal("expected main window terminal ViewHandle valid after reattach")
+	}
+	if ap.ViewHandle == floatHandle {
+		t.Fatal("main window reused stale tear-out handle")
+	}
+	if ap.PendingFocus {
+		t.Fatal("expected main window mount to consume PendingFocus")
+	}
+	if !mod.HasFocusedTerminal() {
+		t.Fatal("expected main window terminal to receive keyboard focus after reattach")
+	}
+}

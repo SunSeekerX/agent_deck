@@ -34,7 +34,7 @@ func (m *Module) renderChatModule(p uikit.Palette) {
 					subTabSig.Set(v)
 				}
 			})
-			ui.Segmented(subTabSig,
+			uikit.RenderSegmented(p, subTabSig,
 				i18n.T("t_chat_tab_arena"),
 				i18n.T("t_chat_tab_handoff"),
 			).Key("chat-subtab")
@@ -961,7 +961,7 @@ func (m *Module) renderChatHandoffTab(p uikit.Palette, st *chatUIState) {
 					})
 					return
 				}
-				ed.Font = editor.Font{Family: p.Mono(), Size: p.FS(13), Weight: p.MonoWeight()}
+				uikit.AttachEditorFont(ed, p, 0)
 				ed.Refresh()
 				ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Direction(ui.LeftToRight).Children(func() {
 					editor.View(ed).Style(s.Grow(1), s.Width(s.Fill))

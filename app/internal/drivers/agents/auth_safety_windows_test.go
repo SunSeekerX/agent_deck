@@ -185,6 +185,70 @@ func TestCodexAuthIntentAndMetadataPreservation(t *testing.T) {
 			t.Fatal("new key ignored")
 		}
 	})
+	t.Run("same_host_path_edit_preserves_env_key_and_updates_catalog", func(t *testing.T) {
+		ag := makeAuthSafetyAgent(t, "codex", map[string]string{
+			"config": "model = \"gpt-5.4\"\nmodel_provider = \"relay\"\n[model_providers.relay]\nname = \"Relay\"\nbase_url = \"https://relay.example/v1\"\nmodel_catalog_url = \"https://relay.example/v1/models\"\nenv_key = \"TEAM_KEY\"\nrequires_openai_auth = false\n",
+			"auth":   `{"auth_mode":"chatgpt","tokens":{"access_token":"personal"}}`,
+		})
+		v := ReadVisualConfig(ag)
+		v.BaseURL = "https://relay.example/codex/v1"
+		if err := ApplyVisualConfig(ag, v, t.TempDir(), 5); err != nil {
+			t.Fatal(err)
+		}
+		cfg, _ := os.ReadFile(ag.PrimaryConfigPath)
+		text := string(cfg)
+		if !strings.Contains(text, `base_url = "https://relay.example/codex/v1"`) {
+			t.Fatalf("base_url not updated: %s", text)
+		}
+		if !strings.Contains(text, `model_catalog_url = "https://relay.example/codex/v1/models"`) {
+			t.Fatalf("model_catalog_url not updated: %s", text)
+		}
+		if !strings.Contains(text, `env_key = "TEAM_KEY"`) {
+			t.Fatalf("same-host path edit deleted env_key: %s", text)
+		}
+
+		// Profile update path must also preserve env_key on same-host path change and clear it on host change.
+		data := t.TempDir()
+		saved, err := CaptureCurrentConfigProfile(data, ag, "Relay", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated, err := UpdateUpstreamConfigProfile(data, saved.ID, ag, UpstreamProfileInput{
+			Name:    "Relay",
+			BaseURL: "https://relay.example/v2/codex",
+			Model:   "gpt-5.4",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfgContent string
+		for _, f := range updated.Files {
+			if f.Role == "config" {
+				cfgContent = f.Content
+			}
+		}
+		if !strings.Contains(cfgContent, `base_url = "https://relay.example/v2/codex"`) || !strings.Contains(cfgContent, `env_key = "TEAM_KEY"`) {
+			t.Fatalf("UpdateUpstreamConfigProfile same-host path edit dropped env_key or url: %s", cfgContent)
+		}
+
+		switchedHost, err := UpdateUpstreamConfigProfile(data, saved.ID, ag, UpstreamProfileInput{
+			Name:    "Relay",
+			BaseURL: "https://other.example/v1",
+			Model:   "gpt-5.4",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfgContent = ""
+		for _, f := range switchedHost.Files {
+			if f.Role == "config" {
+				cfgContent = f.Content
+			}
+		}
+		if strings.Contains(cfgContent, "TEAM_KEY") {
+			t.Fatalf("cross-host edit must clear old env_key: %s", cfgContent)
+		}
+	})
 	t.Run("new_profile_removes_nested_credentials", func(t *testing.T) {
 		ag := makeAuthSafetyAgent(t, "codex", map[string]string{"config": "model_provider = \"relay\"\n[model_providers.relay]\nbase_url = \"https://old.example/v1\"\n[model_providers.relay.auth]\ncommand = \"old-command\"\nargs = [\n \"old-secret\",\n]\n[model_providers.relay.auth.env]\nSECRET = \"old-env-secret\"\n[model_providers.relay.http_headers]\nAuthorization = \"Bearer old-header-secret\"\n[mcp_servers.keep]\ncommand = \"keep-mcp\"\n", "auth": "{}"})
 		profile, err := CreateUpstreamConfigProfile(t.TempDir(), ag, UpstreamProfileInput{Name: "new", BaseURL: "https://new.example/v1", APIKey: "new-key"})

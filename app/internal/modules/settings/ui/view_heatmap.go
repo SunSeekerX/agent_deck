@@ -102,17 +102,14 @@ func (m *Controller) renderHeatmapModule(p uikit.Palette) {
 					cfg := m.cfg()
 					snap := m.cachedTelemetrySnapshot()
 
-					ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
-						ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(2)).Children(func() {
-							ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-								ui.Text(i18n.T("t_heatmap_header_title")).Style(s.FontSize(p.FS(17)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
-								uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.T(roleTitleKeyFor(cfg.NormalizedUserRole())))
-							})
-							ui.Text(i18n.T("t_heatmap_header_desc")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
+					ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+						ui.Row().Style(s.Grow(1), s.MinWidth(180), s.Align(s.Center), s.Gap(8)).Children(func() {
+							ui.Text(i18n.T("t_heatmap_header_title")).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+							uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.T(roleTitleKeyFor(cfg.NormalizedUserRole())))
 						})
 						ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
 							en := cfg.Telemetry.Enabled
-							ui.Row().Style(s.Gap(5), s.Align(s.Center), s.Padding(4, 9), s.Radius(99), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+							ui.Row().Style(s.Gap(5), s.Align(s.Center), s.Padding(4, 9), s.Radius(99), s.Background(p.SurfaceSub)).Children(func() {
 								ui.Text(i18n.T("t_heatmap_toggle_collect")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Text))
 								enSig := uikit.BindBool(&en, func(v bool) {
 									m.updateConfig(func(c *appcfg.Config) { c.Telemetry.Enabled = v })

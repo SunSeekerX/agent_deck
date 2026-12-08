@@ -247,7 +247,7 @@ func (m *Module) renderVaultCryptoModal(p uikit.Palette) {
 					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
 
 					ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
-						ui.Segmented(modeSig,
+						uikit.RenderSegmented(p, modeSig,
 							i18n.T("t_accounts_crypto_tab_export"),
 							i18n.T("t_accounts_crypto_tab_import"),
 						).Key("acv-mode")

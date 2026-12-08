@@ -7,7 +7,7 @@ import (
 	"agent_deck/internal/kit/i18n"
 )
 
-// builtinPresets 维护 22 个内置常用供应商与本地模型/网关预设
+// builtinPresets 维护内置常用供应商与本地推理引擎/网关预设
 var builtinPresets = []ProviderPreset{
 	{
 		ID:          "anthropic_official",
@@ -382,6 +382,54 @@ var builtinPresets = []ProviderPreset{
 		Tags:    []string{"cn", "mimo"},
 	},
 	{
+		ID:          "strata_local",
+		Name:        "Strata 本地引擎",
+		Vendor:      "Strata",
+		Description: "本机 Strata 高速混合推理服务（默认端口 8080，支持 OpenAI / Responses / Anthropic 三协议与 MTP / Vision）",
+		Protocols:   []appcfg.Protocol{appcfg.ProtocolAnthropicMessages, appcfg.ProtocolOpenAIResponses, appcfg.ProtocolOpenAIChat},
+		BaseURLs: map[appcfg.Protocol]string{
+			appcfg.ProtocolAnthropicMessages: "http://127.0.0.1:8080",
+			appcfg.ProtocolOpenAIResponses:   "http://127.0.0.1:8080/v1",
+			appcfg.ProtocolOpenAIChat:        "http://127.0.0.1:8080/v1",
+		},
+		DefaultModels: map[appcfg.Protocol]string{
+			appcfg.ProtocolAnthropicMessages: "qwen4-35b-a3b-dealignai",
+			appcfg.ProtocolOpenAIResponses:   "qwen4-35b-a3b-dealignai",
+			appcfg.ProtocolOpenAIChat:        "qwen4-35b-a3b-dealignai",
+		},
+		FastModels: map[appcfg.Protocol]string{
+			appcfg.ProtocolAnthropicMessages: "qwen4-35b-a3b-dealignai",
+			appcfg.ProtocolOpenAIResponses:   "qwen4-35b-a3b-dealignai",
+			appcfg.ProtocolOpenAIChat:        "qwen4-35b-a3b-dealignai",
+		},
+		WireAPI: "responses",
+		Tags:    []string{"local", "offline", "strata"},
+	},
+	{
+		ID:          "llamacpp_local",
+		Name:        "llama.cpp / ik_llama 本地",
+		Vendor:      "llama.cpp",
+		Description: "本机 llama-server 推理服务（默认端口 8080，通用 GGUF / MoE / 视觉模型）",
+		Protocols:   []appcfg.Protocol{appcfg.ProtocolOpenAIChat, appcfg.ProtocolOpenAIResponses, appcfg.ProtocolAnthropicMessages},
+		BaseURLs: map[appcfg.Protocol]string{
+			appcfg.ProtocolOpenAIChat:        "http://127.0.0.1:8080/v1",
+			appcfg.ProtocolOpenAIResponses:   "http://127.0.0.1:8080/v1",
+			appcfg.ProtocolAnthropicMessages: "http://127.0.0.1:8080",
+		},
+		DefaultModels: map[appcfg.Protocol]string{
+			appcfg.ProtocolOpenAIChat:        "local-gguf-model",
+			appcfg.ProtocolOpenAIResponses:   "local-gguf-model",
+			appcfg.ProtocolAnthropicMessages: "local-gguf-model",
+		},
+		FastModels: map[appcfg.Protocol]string{
+			appcfg.ProtocolOpenAIChat:        "local-gguf-model",
+			appcfg.ProtocolOpenAIResponses:   "local-gguf-model",
+			appcfg.ProtocolAnthropicMessages: "local-gguf-model",
+		},
+		WireAPI: "responses",
+		Tags:    []string{"local", "offline", "gguf"},
+	},
+	{
 		ID:          "ollama_local",
 		Name:        "Ollama 本地",
 		Vendor:      "Ollama",
@@ -402,7 +450,7 @@ var builtinPresets = []ProviderPreset{
 			appcfg.ProtocolOpenAIResponses:   "qwen3:8b",
 			appcfg.ProtocolAnthropicMessages: "qwen3:8b",
 		},
-		WireAPI: "chat",
+		WireAPI: "responses",
 		Tags:    []string{"local", "offline"},
 	},
 	{
@@ -410,17 +458,57 @@ var builtinPresets = []ProviderPreset{
 		Name:        "LM Studio 本地",
 		Vendor:      "LM Studio",
 		Description: "本机 LM Studio 推理服务（默认端口 1234）",
-		Protocols:   []appcfg.Protocol{appcfg.ProtocolOpenAIChat, appcfg.ProtocolOpenAIResponses},
+		Protocols:   []appcfg.Protocol{appcfg.ProtocolOpenAIChat, appcfg.ProtocolOpenAIResponses, appcfg.ProtocolAnthropicMessages},
 		BaseURLs: map[appcfg.Protocol]string{
-			appcfg.ProtocolOpenAIChat:      "http://127.0.0.1:1234/v1",
-			appcfg.ProtocolOpenAIResponses: "http://127.0.0.1:1234/v1",
+			appcfg.ProtocolOpenAIChat:        "http://127.0.0.1:1234/v1",
+			appcfg.ProtocolOpenAIResponses:   "http://127.0.0.1:1234/v1",
+			appcfg.ProtocolAnthropicMessages: "http://127.0.0.1:1234",
 		},
 		DefaultModels: map[appcfg.Protocol]string{
-			appcfg.ProtocolOpenAIChat:      "local-model",
-			appcfg.ProtocolOpenAIResponses: "local-model",
+			appcfg.ProtocolOpenAIChat:        "local-model",
+			appcfg.ProtocolOpenAIResponses:   "local-model",
+			appcfg.ProtocolAnthropicMessages: "local-model",
 		},
-		WireAPI: "chat",
+		WireAPI: "responses",
 		Tags:    []string{"local", "offline"},
+	},
+	{
+		ID:          "vllm_local",
+		Name:        "vLLM 本地/服务器",
+		Vendor:      "vLLM",
+		Description: "本机或局域网 vLLM 高并发推理服务（默认端口 8000）",
+		Protocols:   []appcfg.Protocol{appcfg.ProtocolOpenAIChat, appcfg.ProtocolOpenAIResponses, appcfg.ProtocolAnthropicMessages},
+		BaseURLs: map[appcfg.Protocol]string{
+			appcfg.ProtocolOpenAIChat:        "http://127.0.0.1:8000/v1",
+			appcfg.ProtocolOpenAIResponses:   "http://127.0.0.1:8000/v1",
+			appcfg.ProtocolAnthropicMessages: "http://127.0.0.1:8000",
+		},
+		DefaultModels: map[appcfg.Protocol]string{
+			appcfg.ProtocolOpenAIChat:        "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+			appcfg.ProtocolOpenAIResponses:   "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+			appcfg.ProtocolAnthropicMessages: "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+		},
+		WireAPI: "responses",
+		Tags:    []string{"local", "server", "vllm"},
+	},
+	{
+		ID:          "sglang_local",
+		Name:        "SGLang 本地/服务器",
+		Vendor:      "SGLang",
+		Description: "本机或局域网 SGLang 高吞吐推理服务（默认端口 30000）",
+		Protocols:   []appcfg.Protocol{appcfg.ProtocolOpenAIChat, appcfg.ProtocolOpenAIResponses, appcfg.ProtocolAnthropicMessages},
+		BaseURLs: map[appcfg.Protocol]string{
+			appcfg.ProtocolOpenAIChat:        "http://127.0.0.1:30000/v1",
+			appcfg.ProtocolOpenAIResponses:   "http://127.0.0.1:30000/v1",
+			appcfg.ProtocolAnthropicMessages: "http://127.0.0.1:30000",
+		},
+		DefaultModels: map[appcfg.Protocol]string{
+			appcfg.ProtocolOpenAIChat:        "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+			appcfg.ProtocolOpenAIResponses:   "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+			appcfg.ProtocolAnthropicMessages: "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+		},
+		WireAPI: "responses",
+		Tags:    []string{"local", "server", "sglang"},
 	},
 	{
 		ID:          "agentdeck_gateway",

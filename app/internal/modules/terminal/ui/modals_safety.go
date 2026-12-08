@@ -186,7 +186,7 @@ func (m *Module) renderPasteConfirmModal(p uikit.Palette) {
 					card.Children(func() {
 						ui.Row().Style(style.Height(44), style.Padding(0, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
 							ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Warning))
-							ui.Text(i18n.T("t_term_paste_confirm_title")).Style(style.FontSize(13.5), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+							ui.Text(i18n.T("t_term_paste_confirm_title")).Style(style.FontSize(p.FS(13.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
 							renderBadgeReactive(p, p.WarningSoft, p.Warning, func() string {
 								m.modalRev.Track()
 								st := m.ws.PasteConfirm
@@ -215,7 +215,7 @@ func (m *Module) renderPasteConfirmModal(p uikit.Palette) {
 								default:
 									return i18n.T("t_term_paste_confirm_multiline")
 								}
-							}).Style(style.FontSize(12), style.TextColor(p.TextSecondary))
+							}).Style(style.FontSize(p.FS(12)), style.TextColor(p.TextSecondary))
 
 							ui.Show(func() bool {
 								m.modalRev.Track()
@@ -230,7 +230,7 @@ func (m *Module) renderPasteConfirmModal(p uikit.Palette) {
 										ui.Text(func() string {
 											m.modalRev.Track()
 											return i18n.Tf("t_term_paste_warn_bidi_unicode", i18n.Args{"count": m.ws.PasteConfirm.SuspiciousUnicodeCount})
-										}).Style(style.FontSize(11.5), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Danger))
+										}).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Danger))
 									})
 									ui.Show(func() bool {
 										m.modalRev.Track()
@@ -239,7 +239,7 @@ func (m *Module) renderPasteConfirmModal(p uikit.Palette) {
 										ui.Text(func() string {
 											m.modalRev.Track()
 											return i18n.Tf("t_term_paste_warn_risk_patterns", i18n.Args{"patterns": strings.Join(m.ws.PasteConfirm.RiskWarnings, ", ")})
-										}).Style(style.FontSize(11.5), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Danger))
+										}).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Danger))
 									})
 								})
 							})
@@ -249,7 +249,7 @@ func (m *Module) renderPasteConfirmModal(p uikit.Palette) {
 									ui.Text(func() string {
 										m.modalRev.Track()
 										return m.ws.PasteConfirm.Preview
-									}).Style(style.Font(p.Mono()), style.FontSize(11.5), style.TextColor(p.Text)).Direction(ui.LeftToRight)
+									}).Style(style.Font(p.Mono()), style.FontSize(p.FS(11.5)), style.TextColor(p.Text)).Direction(ui.LeftToRight)
 								})
 							})
 
@@ -312,7 +312,7 @@ func (m *Module) renderLinkConfirmModal(p uikit.Palette) {
 					card.Children(func() {
 						ui.Row().Style(style.Height(44), style.Padding(0, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
 							ui.Icon(uikit.IconLink).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Warning))
-							ui.Text(i18n.T("t_term_link_confirm_title")).Style(style.FontSize(13.5), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+							ui.Text(i18n.T("t_term_link_confirm_title")).Style(style.FontSize(p.FS(13.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
 							uikit.RenderIconButton(p, "close-link-confirm", uikit.IconClose, i18n.T("t_terminal_action_close"), false, func() {
 								m.ws.LinkConfirm.clear()
 								m.bumpModal()
@@ -333,7 +333,7 @@ func (m *Module) renderLinkConfirmModal(p uikit.Palette) {
 									"scheme": firstNonEmpty(st.Validation.Scheme, "unknown"),
 									"target": target,
 								})
-							}).Style(style.FontSize(12), style.TextColor(p.Text))
+							}).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text))
 
 							ui.Show(func() bool {
 								m.modalRev.Track()
@@ -344,7 +344,7 @@ func (m *Module) renderLinkConfirmModal(p uikit.Palette) {
 									ui.Text(func() string {
 										m.modalRev.Track()
 										return i18n.Tf("t_term_link_idn_warn", i18n.Args{"punycode": m.ws.LinkConfirm.Validation.IDNWarning})
-									}).Style(style.FontSize(11), style.Font(p.Mono()), style.TextColor(p.Warning)).Direction(ui.LeftToRight)
+									}).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.TextColor(p.Warning)).Direction(ui.LeftToRight)
 								})
 							})
 
@@ -353,7 +353,7 @@ func (m *Module) renderLinkConfirmModal(p uikit.Palette) {
 									m.modalRev.Track()
 									st := m.ws.LinkConfirm
 									return firstNonEmpty(st.Validation.Normalized, st.Validation.Raw)
-								}).Style(style.Font(p.Mono()), style.FontSize(11.5), style.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
+								}).Style(style.Font(p.Mono()), style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
 							})
 
 							ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {
@@ -395,7 +395,7 @@ func (m *Module) renderKeybindConflictModal(p uikit.Palette) {
 					card.Children(func() {
 						ui.Row().Style(style.Height(44), style.Padding(0, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
 							ui.Icon(uikit.IconKey).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Warning))
-							ui.Text(i18n.T("t_term_cfg_key_conflict_title")).Style(style.FontSize(13.5), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+							ui.Text(i18n.T("t_term_cfg_key_conflict_title")).Style(style.FontSize(p.FS(13.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
 							uikit.RenderIconButton(p, "close-kb-conflict", uikit.IconClose, i18n.T("t_terminal_action_close"), false, func() {
 								m.ws.KeybindConflict.clear()
 								m.bumpModal()
@@ -412,7 +412,7 @@ func (m *Module) renderKeybindConflictModal(p uikit.Palette) {
 									"keys":     st.KeysLabel,
 									"existing": st.ExistingAction,
 								})
-							}).Style(style.FontSize(12), style.TextColor(p.Text))
+							}).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text))
 
 							ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {
 								ui.Spacer()
@@ -533,7 +533,7 @@ func (m *Module) renderMRUSwitcherModal(p uikit.Palette) {
 					card.Children(func() {
 						ui.Row().Style(style.Height(42), style.Padding(0, 14), style.Gap(8), style.Align(style.Center)).Children(func() {
 							ui.Icon(uikit.IconTerminal).Style(uikit.SizeAttr(14.5, 14.5), style.TextColor(p.Accent))
-							ui.Text(i18n.T("t_term_act_mru_switcher")).Style(style.FontSize(13), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+							ui.Text(i18n.T("t_term_act_mru_switcher")).Style(style.FontSize(p.FS(13)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
 							uikit.RenderIconButton(p, "close-mru-switcher", uikit.IconClose, i18n.T("t_terminal_action_close"), false, func() {
 								m.ws.MRUSwitcher.Open = false
 								m.bumpModal()
@@ -607,9 +607,9 @@ func (m *Module) renderMRUSwitcherModal(p uikit.Palette) {
 
 											ui.Box().Style(uikit.SizeAttr(7, 7), style.Radius(99), style.Background(dotCol), style.NoShrink(true))
 											ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
-												ui.Text(sess.displayTitle()).Style(style.FontSize(12), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.SingleLine(true))
+												ui.Text(sess.displayTitle()).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.SingleLine(true))
 												if dir := shortenTerminalDir(sess.activePane()); dir != "" {
-													ui.Text(dir).Style(style.FontSize(10.5), style.Font(p.Mono()), style.TextColor(p.TextMuted), style.SingleLine(true)).Direction(ui.LeftToRight)
+													ui.Text(dir).Style(style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.TextColor(p.TextMuted), style.SingleLine(true)).Direction(ui.LeftToRight)
 												}
 											})
 											if sess.ID == m.ws.ActiveSessionID {
@@ -658,7 +658,7 @@ func (m *Module) renderSaveSnippetModal(p uikit.Palette) {
 					card.Children(func() {
 						ui.Row().Style(style.Height(44), style.Padding(0, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
 							ui.Icon(uikit.IconSave).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent))
-							ui.Text(i18n.T("t_term_act_save_snippet")).Style(style.FontSize(13.5), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+							ui.Text(i18n.T("t_term_act_save_snippet")).Style(style.FontSize(p.FS(13.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
 							uikit.RenderIconButton(p, "close-save-snip", uikit.IconClose, i18n.T("t_terminal_action_close"), false, func() {
 								st.clear()
 								m.bumpModal()
@@ -670,7 +670,7 @@ func (m *Module) renderSaveSnippetModal(p uikit.Palette) {
 						ui.Column().Style(style.Padding(14, 16), style.Gap(10)).Children(func() {
 							if st.Dir != "" {
 								ui.Box().Style(style.Width(style.Fill), style.Padding(5, 8), style.Radius(6), style.Background(p.CodeBg)).Direction(ui.LeftToRight).Children(func() {
-									ui.Text(st.Dir).Style(style.Font(p.Mono()), style.FontSize(10.5), style.TextColor(p.TextMuted), style.SingleLine(true)).Direction(ui.LeftToRight)
+									ui.Text(st.Dir).Style(style.Font(p.Mono()), style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted), style.SingleLine(true)).Direction(ui.LeftToRight)
 								})
 							}
 
@@ -690,7 +690,7 @@ func (m *Module) renderSaveSnippetModal(p uikit.Palette) {
 								ui.Text(func() string {
 									m.modalRev.Track()
 									return st.ErrMsg
-								}).Style(style.FontSize(11), style.TextColor(p.Danger))
+								}).Style(style.FontSize(p.FS(11)), style.TextColor(p.Danger))
 							})
 
 							ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {

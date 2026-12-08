@@ -28,6 +28,7 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 )
 
 type fakeFeature struct {
@@ -53,6 +54,7 @@ type fakeFeature struct {
 	shutdownMu      *sync.Mutex
 	beforeRestoreFn func(context.Context) error
 	afterRestoreFn  func(*storage.Hub)
+	render          func(uikit.Palette)
 }
 
 func (f *fakeFeature) ID() host.ModuleID { return f.id }
@@ -72,6 +74,10 @@ func (f *fakeFeature) Meta() host.ModuleMeta {
 func (f *fakeFeature) Init(h host.HostContext) error { f.h, f.initCalled = h, true; return nil }
 func (f *fakeFeature) Render(p uikit.Palette) {
 	f.renderCount++
+	if f.render != nil {
+		f.render(p)
+		return
+	}
 	ui.Column().Key("fake-"+string(f.id)).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 
 		ui.Text(string(f.id)).Style(s.TextColor(p.Text))
@@ -1760,5 +1766,189 @@ func TestScopedModuleOverlayOpensInstantlyWithAnimationsAndZeroCrosstalk(t *test
 	}
 	if _, ok := tt.Find("Scoped Dialog Title"); ok {
 		t.Fatal("scoped module dialog remained mounted after exit animation finished")
+	}
+}
+
+func TestConsoleSidebarHoverNoRebuildAndClickReliableOnBadgeTick(t *testing.T) {
+	badgeVal := "1"
+	loadingVal := false
+	fAgents := &fakeFeature{
+		id: host.ModuleAgents,
+		meta: host.ModuleMeta{
+			Group: host.GroupAgents,
+			Label: "Agents",
+			Badge: func() string { return badgeVal },
+			Loading: func() bool { return loadingVal },
+		},
+	}
+	fTerminal := &fakeFeature{
+		id: host.ModuleTerminal,
+		meta: host.ModuleMeta{
+			Group: host.GroupTools,
+			Label: "Terminal",
+		},
+	}
+	a := New(Options{Demo: true, DisableDesktop: true, DisableTrayAndHotKey: true, LanguageOverride: "en"}, fAgents, fTerminal)
+	defer func() { _ = a.Shutdown() }()
+	a.SetSidebarMode("console")
+	a.cfg.SidebarCollapsed = false
+
+	mounted := ui.NewSignal(true)
+	defer mounted.Set(false)
+	tt := ui.NewTester(func() { ui.Show(mounted.Get, a.View) }, 1280, 800)
+	tt.Frame()
+
+	// Hover the Terminal sidebar item
+	termRect, ok := tt.Find("Terminal")
+	if !ok {
+		t.Fatal("expected Terminal sidebar item")
+	}
+	tt.MoveTo(termRect.Center())
+	tt.Frame()
+
+	// Press pointer down on Terminal, then fire a background badge/loading update on Agents BEFORE releasing
+	tt.Press(termRect.Center(), 0)
+	badgeVal = "2"
+	loadingVal = true
+	uikit.BumpChrome()
+	tt.Frame()
+	// Release pointer on Terminal: because the nav button was NOT destroyed/rebuilt, the click MUST succeed!
+	tt.Release(termRect.Center())
+	tt.Frame()
+	if a.ActiveModule() != host.ModuleTerminal {
+		t.Fatalf("expected click on hovered console nav item to survive background badge tick, active=%q", a.ActiveModule())
+	}
+
+	// Verify further badge ticks while hovering do not rebuild the sidebar button tree (only tiny badge node)
+	agentsRect, ok := tt.Find("Agents")
+	if !ok {
+		t.Fatal("expected Agents sidebar item")
+	}
+	tt.MoveTo(agentsRect.Center())
+	tt.Frame()
+	beforeMade := tt.Stats().Made
+	loadingVal = false
+	badgeVal = "3"
+	uikit.BumpChrome()
+	tt.Frame()
+	// Only the tiny trailing badge (box + text = 2 nodes) should be made, NOT the entire sidebar (~30+ nodes).
+	if delta := tt.Stats().Made - beforeMade; delta > 6 {
+		t.Fatalf("expected fine-grained sidebar badge update (<=6 nodes), got Made delta=%d", delta)
+	}
+}
+
+func TestFocusedEditorZoomAdjustsEditorFontWithoutChangingUIScale(t *testing.T) {
+	ui.TakeTurn(t)
+	edState := &editor.State{Buffer: editor.NewBuffer("package main\nfunc main() {}\n")}
+	fEditor := &fakeFeature{
+		id: host.ModuleAgents,
+		meta: host.ModuleMeta{
+			Group: host.GroupAgents,
+			Label: "EditorHost",
+		},
+		render: func(p uikit.Palette) {
+			uikit.AttachEditorFont(edState, p, 0)
+			ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				editor.View(edState).Key("shell-focused-editor").Style(s.Grow(1), s.Width(s.Fill))
+			})
+		},
+	}
+	a := New(Options{Demo: true, DisableDesktop: true, DisableTrayAndHotKey: true, LanguageOverride: "en"}, fEditor)
+	defer func() { _ = a.Shutdown() }()
+	a.SetSidebarMode("console")
+	a.cfg.SidebarCollapsed = false
+
+	mounted := ui.NewSignal(true)
+	defer mounted.Set(false)
+	tt := ui.NewTester(func() { ui.Show(mounted.Get, a.View) }, 1280, 800)
+	defer tt.Close()
+	tt.Frame()
+
+	edRect, ok := tt.Find("Code editor")
+	if !ok {
+		t.Fatal("expected mounted editor view")
+	}
+	tt.ClickAt(edRect.Center())
+	tt.Frame()
+	if !edState.Focused() {
+		t.Fatal("expected editor focused after clicking editor area")
+	}
+
+	// 1. Focused in editor: Ctrl+= / Ctrl+Shift+= / Ctrl+- / Ctrl+0 resize ONLY editor text, NEVER global UIScale.
+	tt.KeyPress(ui.Cmd, ui.KeyEqual)
+	tt.Frame()
+	if a.cfg.EffectiveUIScale() != appcfg.DefaultUIScale {
+		t.Fatalf("focused editor Ctrl+= must not change global UIScale, got %d", a.cfg.EffectiveUIScale())
+	}
+	if a.cfg.EffectiveEditorFontSize() != 14 || edState.Font.Size != 14 || !edState.Focused() {
+		t.Fatalf("after editor Ctrl+=: cfg=%d font=%v focused=%v", a.cfg.EffectiveEditorFontSize(), edState.Font.Size, edState.Focused())
+	}
+
+	tt.KeyPress(ui.Cmd|ui.Shift, ui.KeyEqual)
+	tt.Frame()
+	if a.cfg.EffectiveUIScale() != appcfg.DefaultUIScale || a.cfg.EffectiveEditorFontSize() != 15 || edState.Font.Size != 15 {
+		t.Fatalf("after editor Ctrl+Shift+=: scale=%d cfg=%d font=%v", a.cfg.EffectiveUIScale(), a.cfg.EffectiveEditorFontSize(), edState.Font.Size)
+	}
+
+	tt.KeyPress(ui.Cmd, ui.KeyMinus)
+	tt.Frame()
+	if a.cfg.EffectiveEditorFontSize() != 14 || edState.Font.Size != 14 {
+		t.Fatalf("after editor Ctrl+-: cfg=%d font=%v", a.cfg.EffectiveEditorFontSize(), edState.Font.Size)
+	}
+
+	tt.KeyPress(ui.Cmd, ui.Key0)
+	tt.Frame()
+	if a.cfg.EffectiveEditorFontSize() != appcfg.DefaultEditorFontSize || edState.Font.Size != float32(appcfg.DefaultEditorFontSize) {
+		t.Fatalf("after editor Ctrl+0: cfg=%d font=%v", a.cfg.EffectiveEditorFontSize(), edState.Font.Size)
+	}
+
+	// Even when already at MaxEditorFontSize, Ctrl+= in focused editor must not bleed into global UIScale.
+	uikit.SetEditorFontSize(appcfg.MaxEditorFontSize)
+	a.cfg.EditorFontSize = appcfg.MaxEditorFontSize
+	tt.Frame()
+	tt.KeyPress(ui.Cmd, ui.KeyEqual)
+	tt.Frame()
+	if a.cfg.EffectiveUIScale() != appcfg.DefaultUIScale {
+		t.Fatalf("editor Ctrl+= at ceiling leaked into global UIScale: got %d", a.cfg.EffectiveUIScale())
+	}
+
+	// 2. Blur editor (click sidebar nav item) -> Ctrl+= now adjusts global UIScale, leaving EditorFontSize unchanged.
+	navRect, ok := tt.Find("EditorHost")
+	if !ok {
+		t.Fatal("expected EditorHost sidebar item")
+	}
+	tt.ClickAt(navRect.Center())
+	tt.Frame()
+	if edState.Focused() {
+		t.Fatal("expected editor blurred after clicking sidebar nav item")
+	}
+
+	tt.KeyPress(ui.Cmd, ui.KeyEqual)
+	tt.Frame()
+	if a.cfg.EffectiveUIScale() != appcfg.DefaultUIScale+5 {
+		t.Fatalf("unfocused Ctrl+= should adjust global UIScale to %d, got %d", appcfg.DefaultUIScale+5, a.cfg.EffectiveUIScale())
+	}
+	if a.cfg.EffectiveEditorFontSize() != appcfg.MaxEditorFontSize {
+		t.Fatalf("unfocused Ctrl+= must not change EditorFontSize, got %d", a.cfg.EffectiveEditorFontSize())
+	}
+}
+
+func TestShellViewHasNoUntrackedLayoutSignalReads(t *testing.T) {
+	fAgents := &fakeFeature{id: host.ModuleAgents, meta: host.ModuleMeta{Group: host.GroupAgents, Label: "Agents"}}
+	a := New(Options{Demo: true, DisableDesktop: true, DisableTrayAndHotKey: true, LanguageOverride: "en"}, fAgents)
+	defer func() { _ = a.Shutdown() }()
+
+	tt := ui.NewTester(a.View, 1280, 800)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+	for _, msg := range tt.Untracked() {
+		if strings.Contains(msg, "shell/layout.go") {
+			t.Fatalf("unexpected untracked signal read in shell/layout.go: %s", msg)
+		}
+	}
+	pal := uikit.PaletteFor(true)
+	pal.FontScale = a.cfg.EffectiveFontScale()
+	if got := a.themeFor(pal).FontSize; got != pal.FS(12) {
+		t.Fatalf("expected shell ui.Theme FontSize = %v (matching menus/controls), got %v", pal.FS(12), got)
 	}
 }

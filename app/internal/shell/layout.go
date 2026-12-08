@@ -27,7 +27,7 @@ const (
 
 func onClick(ok bool, fn func()) { if ok { fn() } }
 func (a *App) currentPalette(c *ui.Context) uikit.Palette {
-	sysDark := c != nil && c.Theme() != nil && c.Theme().Dark
+	sysDark := c != nil && ui.Untrack(func() bool { th := c.Theme(); return th != nil && th.Dark })
 	p := uikit.PaletteForOptions(a.cfg.NormalizedThemePreset(), a.EffectiveDark(sysDark), a.cfg.EffectiveThemeBrightness())
 	p.FontScale, p.FontWeight = a.cfg.EffectiveFontScale(), a.cfg.EffectiveFontWeight()
 	p.MonoFont, p.MonoFontWeight = uikit.EffectiveMonoFontFamily(a.cfg.MonoFontFamily), a.cfg.EffectiveMonoFontWeight()
@@ -147,24 +147,13 @@ func renderStripBanner(p uikit.Palette, key string, bg, bd, fg s.Color, icon *ui
 	})
 }
 
-func (a *App) sidebarSig() string {
-	uikit.TrackChrome()
-	var b strings.Builder
-	fmt.Fprintf(&b, "%s|%s|%v|%d", a.paletteKey(), a.activeModule, a.isWorkspaceMode(), a.registry.Version())
-	for _, f := range a.registry.All() {
-		m := f.Meta()
-		if m.Hidden { continue }
-		badge := ""; if m.Badge != nil { badge = m.Badge() }
-		fmt.Fprintf(&b, "|%s:%v:%v:%s", m.ID, m.Loading != nil && m.Loading(), m.AccentDot != nil && m.AccentDot(), badge)
-	}
-	return b.String()
-}
+func (a *App) sidebarStructSig() string { _ = uikit.UIRev().Get(); return fmt.Sprintf("%s|%d", a.paletteKey(), a.registry.Version()) }
 func (a *App) renderSidebar() {
-	ui.DynamicOn(a.sidebarSig, func(_ string) {
+	ui.DynamicOn(a.sidebarStructSig, func(_ string) {
 		c := ui.Current()
 		p, bar := a.currentPalette(c), c.TitleBar().Peek()
 		rtlInset := a.IsRTL() && bar.Right > 0
-		ui.Row().Unselectable().Style(s.Height(effectiveTopBarHeight(bar)), s.NoShrink(true), s.Padding(0, pick(rtlInset, bar.Right+8, float32(12)), 0, pick(rtlInset, float32(10), float32(12))), s.Gap(9), s.Align(s.Center), s.Overflow(s.Clip), s.BorderColor(p.NavDivider), s.BorderWidth(0, 0, 1, 0)).DragWindow().Children(func() {
+		ui.Row().Unselectable().Style(s.Height(effectiveTopBarHeight(bar)), s.NoShrink(true), s.Padding(0, pick(rtlInset, bar.Right+8, float32(12)), 0, pick(rtlInset, float32(10), float32(12))), s.Gap(9), s.Align(s.Center), s.Overflow(s.Clip)).DragWindow().Children(func() {
 			ui.Image(uikit.IconBrand).Style(uikit.SizeAttr(26, 26), s.NoShrink(true))
 			if !rtlInset {
 				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
@@ -178,39 +167,52 @@ func (a *App) renderSidebar() {
 				})
 			}
 		})
-		ui.ScrollView().Unselectable().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-			ui.Column().Style(s.Padding(8, 8), s.Gap(9)).Children(func() {
+		navSV := ui.ScrollView().Key("console-nav-scroll").Unselectable().Style(s.Grow(1), s.MinHeight(0))
+		uikit.AttachResponsiveWheelScroll(navSV, nil)
+		navSV.Children(func() {
+			ui.Column().Style(s.Padding(6, 8), s.Gap(10)).Children(func() {
 				for _, g := range []struct{ id host.ModuleGroup; key string }{{host.GroupAgents, "t_nav_group_agents"}, {host.GroupTools, "t_nav_group_tools"}, {host.GroupConnect, "t_nav_group_connect"}} {
 					if feats := a.registry.VisibleByGroup(g.id); len(feats) > 0 {
 						ui.Column().Style(s.Gap(2)).Children(func() {
 							ui.Text(i18n.T(g.key)).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.LetterSpacing(0.6), s.TextColor(p.NavTextMuted), s.Padding(2, 8, 4, 8))
 							for _, f := range feats {
-								m, badge := f.Meta(), ""
-								if m.Badge != nil { badge = m.Badge() }
+								feat, m := f, f.Meta()
 								modID := m.ID
-								renderNavItem(p, "mod-"+string(modID), m.DisplayLabel(), m.Icon, a.activeModule == modID, m.Loading != nil && m.Loading(), m.AccentDot != nil && m.AccentDot(), badge, func() { a.SetActiveModule(modID) })
+								renderReactiveNavItem(p, "mod-"+string(modID), m.DisplayLabel(), m.Icon, func() bool { uikit.TrackChrome(); return !a.isWorkspaceMode() && a.activeModule == modID }, feat, func() { a.SetActiveModule(modID) })
 							}
 						})
 					}
 				}
 			})
 		})
-		ui.Column().Style(s.Padding(6, 8), s.Gap(2), s.NoShrink(true), s.BorderColor(p.NavDivider), s.BorderWidth(1, 0, 0, 0)).Children(func() {
-			renderNavItem(p, "side-settings", i18n.T("t_nav_action_settings"), uikit.IconSettings, !a.isWorkspaceMode() && a.activeModule == host.ModuleSettings, false, false, "", func() { a.Navigate(host.ModuleSettings, "general") })
+		ui.Column().Style(s.Padding(6, 8, 8, 8), s.Gap(2), s.NoShrink(true)).Children(func() {
+			renderReactiveNavItem(p, "side-settings", i18n.T("t_nav_action_settings"), uikit.IconSettings, func() bool { uikit.TrackChrome(); return !a.isWorkspaceMode() && a.activeModule == host.ModuleSettings }, nil, func() { a.Navigate(host.ModuleSettings, "general") })
 		})
 	})
 }
 
-func renderNavItem(p uikit.Palette, key, label string, icon *ui.SVG, active, loading, dot bool, badge string, onTap func()) ui.Element {
-	attrs := []s.Attr{s.Width(s.Fill), s.Height(30), s.Padding(0, 8), s.Radius(p.ControlRadius), s.Justify(s.Start), s.Align(s.Center), s.Gap(8), s.Cursor(s.CursorPointer), s.BorderWidth(1), uikit.ControlMotion}
-	if active { attrs = append(attrs, s.Background(p.NavActiveBg), s.BorderColor(p.NavActiveBorder)) } else { attrs = append(attrs, s.BorderColor(s.Transparent), s.Hover(s.Background(p.NavHoverBg))) }
-	btn := ui.ButtonBase().Key(key).Style(attrs...).Label(label)
+func renderReactiveNavItem(p uikit.Palette, key, label string, icon *ui.SVG, isActive func() bool, feat host.Feature, onTap func()) ui.Element {
+	hovered := ui.NewSignal(false)
+	stateCol := func(act, hov, idle s.Color) func() s.Color { return func() s.Color { if isActive != nil && isActive() { return act }; if hovered.Get() { return hov }; return idle } }
+	btn := ui.ButtonBase().Key(key).Style(s.Width(s.Fill), s.Height(30), s.Padding(0, 8), s.Radius(p.ControlRadius), s.Justify(s.Start), s.Align(s.Center), s.Gap(8), s.Cursor(s.CursorPointer), s.Background(stateCol(p.NavActiveBg, p.NavHoverBg, s.Transparent)), uikit.ControlMotion).Label(label)
+	btn.OnHover(hovered.Set)
 	btn.Children(func() {
-		if active { ui.Box().Style(uikit.SizeAttr(2.5, 14), s.Radius(2), s.Background(p.NavActiveAccent), s.NoShrink(true), uikit.NavIndicatorMotion) } else { ui.Box().Style(uikit.SizeAttr(2.5, 14), s.NoShrink(true)) }
-		ui.Icon(pick(icon != nil, icon, uikit.IconLayers)).Style(uikit.SizeAttr(14, 14), s.TextColor(pick(active, p.NavActiveAccent, p.NavTextMuted)), s.NoShrink(true))
-		ui.Text(label).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(pick(active, 600, 500)))), s.TextColor(pick(active, p.NavActiveText, p.NavTextSecondary)), s.Grow(1), s.SingleLine(true))
-		if loading { uikit.RenderLoadingDots("ld-"+key, p.Accent, 3) } else if dot { ui.Box().Style(uikit.SizeAttr(6, 6), s.Radius(99), s.Background(p.Success), s.NoShrink(true)) }
-		if !loading && badge != "" { uikit.RenderBadge(p, pick(active, p.AccentSoft, p.NavBadgeBg), pick(active, p.Accent, p.NavBadgeFg), badge) }
+		ui.Box().Style(uikit.SizeAttr(3, 14), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center)).Children(func() { ui.Show(func() bool { return isActive != nil && isActive() }, func() { ui.Box().Style(uikit.SizeAttr(2.5, 14), s.Radius(2), s.Background(p.NavActiveAccent), uikit.NavIndicatorMotion) }) })
+		ui.Icon(pick(icon != nil, icon, uikit.IconLayers)).Style(uikit.SizeAttr(14, 14), s.NoShrink(true), s.TextColor(stateCol(p.NavActiveAccent, p.NavText, p.NavTextMuted)))
+		ui.Text(label).Style(s.FontSize(p.FS(12.5)), s.Grow(1), s.SingleLine(true), s.FontWeight(func() s.Weight { return s.Weight(p.FW(pick(isActive != nil && isActive(), 600, 500))) }), s.TextColor(stateCol(p.NavActiveText, p.NavText, p.NavTextSecondary)))
+		if feat != nil {
+			type navMeta struct{ active, loading, dot bool; badge string }
+			ui.DynamicOn(func() navMeta {
+				uikit.TrackChrome()
+				cur := feat.Meta()
+				ld, dt, bg := cur.Loading != nil && cur.Loading(), cur.AccentDot != nil && cur.AccentDot(), ""
+				if !ld && cur.Badge != nil { bg = cur.Badge() }
+				return navMeta{isActive != nil && isActive(), ld, dt, bg}
+			}, func(ms navMeta) {
+				if ms.loading { uikit.RenderLoadingDots("ld-"+key, p.Accent, 3) } else if ms.dot { ui.Box().Style(uikit.SizeAttr(6, 6), s.Radius(99), s.Background(p.Success), s.NoShrink(true)) }
+				if !ms.loading && ms.badge != "" { uikit.RenderBadge(p, pick(ms.active, p.AccentSoft, p.NavBadgeBg), pick(ms.active, p.Accent, p.NavBadgeFg), ms.badge) }
+			})
+		}
 	})
 	if onTap != nil { btn.OnClick(uikit.Action(onTap)) }
 	return btn
@@ -332,7 +334,7 @@ func (a *App) renderStatusBar() {
 
 func renderBarPill(p uikit.Palette, compact bool, key, label, tip string, dot, bg, bd, fg s.Color, icon *ui.SVG, badge string, onTap func()) ui.Element {
 	attrs := []s.Attr{s.Height(pick(compact, float32(18), float32(28))), s.Padding(0, pick(compact, float32(6), float32(9))), s.Radius(99), s.Align(s.Center), s.Gap(pick(compact, float32(4), float32(5))), s.Cursor(s.CursorPointer), s.NoShrink(true), uikit.ControlMotion}
-	if compact { attrs = append(attrs, s.Hover(s.Background(p.AccentSoft))) } else { attrs = append(attrs, s.Background(pick(bg.A > 0, bg, p.Card)), s.BorderWidth(1), s.BorderColor(pick(bg.A > 0, bd, p.Border)), s.Hover(s.Background(pick(bg.A > 0, bg, p.SurfaceSub)), s.BorderColor(pick(bg.A > 0, bd, p.BorderStrong)))) }
+	if compact { attrs = append(attrs, s.Hover(s.Background(p.AccentSoft))) } else { attrs = append(attrs, s.Background(pick(bg.A > 0, bg, p.SurfaceSub.Alpha(0.75))), s.BorderWidth(1), s.BorderColor(pick(bg.A > 0, bd.Alpha(0.65), s.Transparent)), s.Hover(s.Background(pick(bg.A > 0, bg, p.CardHover)), s.BorderColor(pick(bg.A > 0, bd, p.Border)))) }
 	btn := ui.ButtonBase().Key(key).Style(attrs...).Label(tip)
 	btn.Children(func() {
 		if dot.A > 0 { ui.Box().Style(uikit.SizeAttr(pick(compact, float32(5.5), float32(6)), pick(compact, float32(5.5), float32(6))), s.Radius(99), s.Background(dot), s.NoShrink(true)) }
@@ -361,13 +363,13 @@ func (a *App) registerGlobalShortcuts() {
 	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyD, uikit.Action(func() { if !a.overlays.HasBlockingModal() { a.CycleAppearance() } }))
 	ui.Shortcut(ui.Cmd, ui.KeyComma, uikit.Action(func() { if a.overlays.HasBlockingModal() { return }; inSet := a.activeModule == host.ModuleSettings && !a.isWorkspaceMode(); a.Navigate(pick(inSet, a.fallbackConsoleModule(), host.ModuleSettings), pick(inSet, any(nil), any("general"))) }))
 	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeySlash, uikit.Action(func() { if !a.overlays.HasBlockingModal() { if cg, ok := host.LookupService[host.CommandGuidePort](a.services); ok { cg.ToggleDrawer() } } }))
-	step := func(d int) {
+	step := func(d int, reset bool) {
 		if a.overlays.HasBlockingModal() || a.isTerminalFocused() { return }
 		if next := min(appcfg.MaxUIScale, max(appcfg.MinUIScale, a.cfg.EffectiveUIScale()+d)); next != a.cfg.EffectiveUIScale() {
 			a.cfg.UIScale = next
 			a.syncWindowMinimumSize()
 			a.saveAppConfigDebounced(180 * time.Millisecond)
-			a.pushToast(i18n.T(pick(d == 0, "t_settings_scale_reset_title", "t_settings_scale_adjusted_title")), i18n.Tf("t_settings_scale_current_desc", i18n.Args{"scale": next}), "info")
+			a.Toast(host.ToastSpec{ID: "ui-scale", Title: i18n.T(pick(reset, "t_settings_scale_reset_title", "t_settings_scale_adjusted_title")), Description: i18n.Tf("t_settings_scale_current_desc", i18n.Args{"scale": next}), Kind: "info"})
 		}
 	}
 	guard := func(fn func()) func() { return uikit.Action(func() { if !a.overlays.HasBlockingModal() && !a.isTerminalFocused() { fn() } }) }
@@ -377,9 +379,10 @@ func (a *App) registerGlobalShortcuts() {
 	ui.Shortcut(ui.Cmd, ui.KeySlash, guard(a.OpenShortcutsModal))
 	ui.Shortcut(ui.Shift, ui.KeySlash, func() { if !ui.Current().FocusTakesText() && !a.overlays.HasBlockingModal() && !a.isTerminalFocused() { a.OpenShortcutsModal() } })
 	ui.Shortcut(ui.Cmd, ui.KeyR, guard(a.RefreshAll))
-	ui.Shortcut(ui.Cmd, ui.KeyEqual, uikit.Action(func() { step(5) }))
-	ui.Shortcut(ui.Cmd, ui.KeyMinus, uikit.Action(func() { step(-5) }))
-	ui.Shortcut(ui.Cmd, ui.Key0, uikit.Action(func() { step(appcfg.DefaultUIScale - a.cfg.EffectiveUIScale()) }))
+	ui.Shortcut(ui.Cmd, ui.KeyEqual, uikit.Action(func() { step(5, false) }))
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyEqual, uikit.Action(func() { step(5, false) }))
+	ui.Shortcut(ui.Cmd, ui.KeyMinus, uikit.Action(func() { step(-5, false) }))
+	ui.Shortcut(ui.Cmd, ui.Key0, uikit.Action(func() { step(appcfg.DefaultUIScale-a.cfg.EffectiveUIScale(), true) }))
 	for _, f := range a.registry.All() {
 		if m := f.Meta(); m.ShortcutKey != 0 { modID := m.ID; ui.Shortcut(ui.Cmd, m.ShortcutKey, guard(func() { a.SetActiveModule(modID) })) }
 	}
@@ -402,7 +405,7 @@ func (a *App) themeFor(p uikit.Palette) *ui.Theme {
 	preset, bright, loc := a.cfg.NormalizedThemePreset(), a.cfg.EffectiveThemeBrightness(), a.EffectiveLocale()
 	font, fs := uikit.EffectiveUIFontFamilyForLocale(a.cfg.NormalizedFontStyle(), a.cfg.CustomFontFamily, loc), a.cfg.EffectiveFontSize()
 	if a.theme.theme == nil || a.theme.dark != p.Dark || a.theme.preset != preset || a.theme.bright != bright || a.theme.font != font || a.theme.fontSize != fs || a.theme.loc != loc {
-		a.theme = themeCache{theme: uikit.BuildUIThemeWithOptions(p, font, float32(fs)), dark: p.Dark, preset: preset, bright: bright, font: font, fontSize: fs, loc: loc}
+		a.theme = themeCache{theme: uikit.BuildUIThemeWithOptions(p, font, p.FS(12)), dark: p.Dark, preset: preset, bright: bright, font: font, fontSize: fs, loc: loc}
 	}
 	return a.theme.theme
 }

@@ -527,3 +527,81 @@ func TestTerminalModuleClickFocusAndEscapeDeliveryToPTY(t *testing.T) {
 		t.Fatalf("Esc closing search must not leak bytes to PTY, got %q", leaked)
 	}
 }
+
+func TestTerminalTearOutReattachAutoFocusesMainWindow(t *testing.T) {
+	mod, _ := newIsolatedTerminalModule(t, true)
+	defer func() { _ = mod.Shutdown(context.Background()) }()
+
+	sess := mod.activeTerminalSession()
+	if sess == nil {
+		t.Fatal("expected active demo terminal session")
+	}
+	ap := sess.activePane()
+	if ap == nil {
+		t.Fatal("expected active demo terminal pane")
+	}
+	conn := newFindTestConn()
+	term, err := terminal.New(terminal.Options{Conn: conn})
+	if err != nil {
+		t.Fatalf("terminal.New: %v", err)
+	}
+	defer func() {
+		_ = term.Close()
+		_ = conn.Close()
+	}()
+	ap.Term = term
+	ap.ScrollbarTracker = termkit.NewScrollbarTracker()
+	ap.Running = true
+	ap.Exited = false
+	ap.PendingFocus = false
+
+	pal := uikit.PaletteFor(true)
+	theme := uikit.BuildUITheme(pal, appcfg.FontSystem)
+
+	if err := mod.TearOutSessionWithOptions(sess.ID, true, false); err != nil {
+		t.Fatalf("TearOutSessionWithOptions: %v", err)
+	}
+	entry := mod.ws.TearOutWindows[sess.ID]
+	if entry == nil {
+		t.Fatal("expected tear-out window entry created")
+	}
+	if !ap.PendingFocus {
+		t.Fatal("expected PendingFocus=true before tear-out window mounts terminal")
+	}
+
+	floatTT := ui.NewTesterWith(func() {
+		ui.Current().SetTheme(theme)
+		mod.renderTearOutWindow(entry)
+	}, 900, 560, ui.TesterOptions{Dark: true})
+	floatTT.Frame()
+	if !ap.ViewHandle.Valid() {
+		t.Fatal("expected tear-out terminal ViewHandle valid after floatTT.Frame()")
+	}
+	floatHandle := ap.ViewHandle
+
+	mod.ReattachTearOutSession(sess.ID)
+	if !ap.PendingFocus {
+		t.Fatal("ReattachTearOutSession cleared PendingFocus on dying tear-out handle")
+	}
+	if ap.ViewHandle == floatHandle {
+		t.Fatal("ReattachTearOutSession left stale tear-out ViewHandle attached")
+	}
+	floatTT.Close()
+
+	mainTT := ui.NewTesterWith(func() {
+		ui.Current().SetTheme(theme)
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			mod.renderTerminalSplitNode(pal, sess, sess.Root)
+		})
+	}, 960, 540, ui.TesterOptions{Dark: true})
+	t.Cleanup(mainTT.Close)
+	mainTT.Frame()
+
+	if !ap.ViewHandle.Valid() || ap.ViewHandle == floatHandle || ap.PendingFocus {
+		t.Fatalf("main window failed to re-mount and focus reattached terminal: valid=%v same=%v pending=%v",
+			ap.ViewHandle.Valid(), ap.ViewHandle == floatHandle, ap.PendingFocus)
+	}
+	if !mod.HasFocusedTerminal() {
+		t.Fatal("expected main window terminal to hold focus after reattach")
+	}
+}

@@ -37,6 +37,7 @@ const (
 	ModuleDisk          ModuleID = "disk"
 	ModuleSoftware      ModuleID = "software"
 	ModuleDrivers       ModuleID = "drivers"
+	ModuleHardware      ModuleID = "hardware"
 	ModuleCleaner       ModuleID = "cleaner"
 	ModuleHeatmap       ModuleID = "heatmap"
 	ModuleSettings      ModuleID = "settings"

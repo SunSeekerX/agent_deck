@@ -79,6 +79,7 @@ type Controller struct {
 	settingsSection            string
 	settingsDrawerFilter       string
 	settingsOpen               bool
+	pageScroll                 *ui.ScrollState
 	prevModuleBeforeSettings   host.ModuleID
 	winWidthInput              string
 	winHeightInput             string
@@ -132,7 +133,9 @@ type Controller struct {
 	changeLogs              []appcfg.ChangeRecord
 	historyFilter           string
 	selectedChangeID        string
-	historySummaryScroll    *ui.ScrollState
+	historySummaryRecID     string
+	historySummaryText      string
+	historySummaryEditor    *editor.State
 	historySnapCache        map[string]HistorySnapStatus
 	historySnapCheckBusy    map[string]bool
 	historyFullDiffCache    map[string]*historyFullDiffEntry
@@ -204,7 +207,7 @@ func NewController() *Controller {
 		historyFullDiffBusy:     map[string]bool{},
 		historyFullDiffFile:     map[string]string{},
 		historyDiffModeOverride: map[string]string{},
-		historyDiffLayout:       editor.DiffUnified,
+		historyDiffLayout:       editor.DiffSplit,
 		historyDiffWrap:         true,
 		syncBundle: syncBundleUIState{
 			ExportIncludeSecrets: true,

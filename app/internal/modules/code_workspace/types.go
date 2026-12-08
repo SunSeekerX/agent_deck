@@ -27,6 +27,14 @@ const (
 	StackStyleSpine    StackStyle = "spine"    // 左侧书脊叠放（后台终端收折为左侧 48px 竖条，活跃终端吃满 100% 高度）
 )
 
+// EditorTabMode 控制代码编辑区已打开文件标签的布局形态（顶部横排或左侧垂直标签栏）
+type EditorTabMode string
+
+const (
+	EditorTabHorizontal EditorTabMode = "horizontal" // 顶部横排单行标签 + 右侧按项目分组下拉菜单
+	EditorTabVertical   EditorTabMode = "vertical"   // 编辑区左侧按项目分组的垂直标签栏
+)
+
 // CanvasZone 表示无限空间画布中某个项目的专属领地分区
 type CanvasZone struct {
 	FolderID     string  `json:"folderId"`
@@ -196,6 +204,8 @@ type CodeWorkspaceState struct {
 	ScopedSubDirs          map[string]bool          `json:"scopedSubDirs,omitempty"`
 	OpenFiles              []string                 `json:"openFiles,omitempty"`
 	ActiveFilePath         string             `json:"activeFilePath,omitempty"`
+	EditorTabMode          EditorTabMode      `json:"editorTabMode,omitempty"`          // horizontal | vertical
+	EditorTabRailWidth     float32            `json:"editorTabRailWidth,omitempty"`     // 左侧垂直标签栏宽度（默认 204）
 	LayoutMode             LayoutMode         `json:"layoutMode,omitempty"`
 	SidebarWidth           float32            `json:"sidebarWidth,omitempty"`
 	SplitPercent           float32            `json:"splitPercent,omitempty"`
@@ -336,6 +346,8 @@ func DefaultState() CodeWorkspaceState {
 		ContainerFolders:       map[string]bool{},
 		ScopedSubDirs:          map[string]bool{},
 		LayoutMode:             LayoutBento,
+		EditorTabMode:          EditorTabHorizontal,
+		EditorTabRailWidth:     204,
 		SidebarWidth:           262,
 		SplitPercent:           52,
 		BentoRightSplitPercent: 52,
@@ -389,6 +401,18 @@ func (s *CodeWorkspaceState) Normalize() {
 	case LayoutBento, LayoutCanvas, LayoutStrip, LayoutStage, LayoutMatrix, LayoutDock, LayoutSplitH, LayoutSplitV, LayoutCodeOnly, LayoutTermOnly:
 	default:
 		s.LayoutMode = LayoutBento
+	}
+	switch s.EditorTabMode {
+	case EditorTabHorizontal, EditorTabVertical:
+	default:
+		s.EditorTabMode = EditorTabHorizontal
+	}
+	if s.EditorTabRailWidth <= 0 {
+		s.EditorTabRailWidth = 204
+	} else if s.EditorTabRailWidth < 156 {
+		s.EditorTabRailWidth = 156
+	} else if s.EditorTabRailWidth > 320 {
+		s.EditorTabRailWidth = 320
 	}
 	if s.Canvas.Zoom < 0.25 || s.Canvas.Zoom > 1.50 {
 		s.Canvas.Zoom = 0.85

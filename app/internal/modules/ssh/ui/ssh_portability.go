@@ -1324,7 +1324,7 @@ func (a *Module) renderSSHImportModal(p uikit.Palette) {
 												m.PasteBuf = editor.NewBuffer("")
 												m.PasteEditor = &editor.State{Buffer: m.PasteBuf, SoftWrap: true}
 											}
-											m.PasteEditor.Font = editor.Font{Family: p.Mono(), Size: p.FS(12), Weight: p.MonoWeight()}
+											uikit.AttachEditorFont(m.PasteEditor, p, -1)
 											ui.Box().Style(style.Width(style.Fill), style.Height(112), style.Radius(8), style.Background(p.Input), style.BorderWidth(1), style.BorderColor(p.Border), style.Overflow(style.Clip)).Children(func() {
 												editor.View(m.PasteEditor).Style(style.Width(style.Fill), style.Height(style.Fill))
 											})

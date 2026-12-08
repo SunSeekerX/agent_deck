@@ -34,7 +34,7 @@ func (ctrl *Controller) renderMCPModule(p uikit.Palette) {
 	ui.Column().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
 		// Sub-tab switcher: MCP Servers | Hooks & Permissions Security
 		ui.Row().Style(s.Padding(10, 16, 8, 16), s.Gap(10), s.Align(s.Center), s.Wrap(true), s.Background(p.TopBar), s.BorderColor(p.Divider), s.NoShrink(true), s.BorderWidth(0, 0, 1, 0)).Children(func() {
-			ui.Segmented(mcpTabSig,
+			uikit.RenderSegmented(p, mcpTabSig,
 				i18n.T("t_mcp_header_title"),
 				i18n.T("t_rules_tab_security"),
 			).Key("mcp-subtab")
@@ -137,11 +137,7 @@ func (ctrl *Controller) renderMCPServersTab(p uikit.Palette) {
 	supportedAgents := syncmgr.SupportedMCPAgents()
 
 	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Padding(12, 16), s.Gap(10)).Children(func() {
-		ui.Row().Selectable().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
-			ui.Column().Style(s.Grow(1), s.MinWidth(200), s.Gap(2)).Children(func() {
-				ui.Text(i18n.T("t_mcp_header_title")).Style(s.FontSize(p.FS(15)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
-				ui.Text(i18n.T("t_mcp_header_subtitle")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
-			})
+		ui.Row().Selectable().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
 			uikit.RenderPillButton(p, "mcp-paste-json", uikit.IconCode, i18n.T("t_mcp_btn_paste_json"), false, func() {
 				ctrl.OpenPasteMCPModal()
 			})

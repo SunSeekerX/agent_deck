@@ -216,7 +216,7 @@ func (ctrl *Controller) renderRulesModule(p uikit.Palette) {
 		}, func(tk rulesTopKey) {
 			ui.Column().Style(s.Padding(10, 16, 8, 16), s.Gap(8), s.Background(p.TopBar), s.BorderColor(p.Divider), s.NoShrink(true), s.BorderWidth(0, 0, 1, 0)).Children(func() {
 				ui.Row().Style(s.Gap(10), s.Align(s.Center), s.Wrap(true)).Children(func() {
-					ui.Segmented(uikit.BindInt(&ctrl.rulesTab, func(v int) {
+					uikit.RenderSegmented(p, uikit.BindInt(&ctrl.rulesTab, func(v int) {
 						switch v {
 						case 2:
 							ctrl.ensureProjectAssetsLoaded(false)
@@ -494,9 +494,8 @@ func (ctrl *Controller) renderRulesEditorSplit(p uikit.Palette) {
 				if k.ed == nil {
 					return
 				}
-				k.ed.Font = editor.Font{Family: p.Mono(), Size: p.FS(13), Weight: p.MonoWeight()}
-				ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Direction(ui.LeftToRight).Children(func() {
-					editor.View(k.ed).Style(s.Grow(1), s.Width(s.Fill))
+				uikit.RenderEditorWithMinimap(k.ed, p, uikit.EditorMinimapOptions{
+					Key: "rules-ed-" + k.ruleID,
 				})
 			})
 		})

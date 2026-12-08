@@ -494,13 +494,13 @@ func (a *Module) renderSSHSFTPDiffModal(p uikit.Palette) {
 		back.OnClick(uikit.Action(func() {
 			m.Open = false
 		}))
-		ui.Column().Key("sftpdiff-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+		ui.Column().Key("sftpdiff-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(ui.Current())), style.Right(0), style.Bottom(0), style.Padding(10, 16, 14, 16), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
 			title := i18n.T("t_ssh_sftp_diff_file_title")
 			if m.Mode == "dir" {
 				title = i18n.T("t_ssh_sftp_diff_dir_title")
 			}
 
-			panel := ui.Column().Key("sftpdiff-panel").Selectable().Style(style.Width(panelW), style.Height(640), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), style.Overflow(style.Clip)).
+			panel := ui.Column().Key("sftpdiff-panel").Selectable().Style(style.Width(panelW), style.MaxWidth(style.Percent(100)), style.Height(uikit.OverlayMaxHeightFunc(ui.Current(), 640, 24)), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), style.Overflow(style.Clip)).
 				Modal().Role(ui.RoleDialog).Label(title)
 				panel.Children(func() {
 					ui.Row().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center)).Children(func() {

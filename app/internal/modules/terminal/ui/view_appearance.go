@@ -48,12 +48,12 @@ func (m *Module) renderTerminalAppearanceDrawer(p uikit.Palette) {
 					ui.Row().Unselectable().Style(s.Height(topBarHeight), s.NoShrink(true), s.Padding(0, 14, 0, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
 						ui.Icon(uikit.IconPalette).Style(uikit.SizeAttr(15.5, 15.5), s.TextColor(p.Accent), s.NoShrink(true))
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-							ui.Text(i18n.T("t_terminal_appearance_title")).Style(s.FontSize(13.5), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
+							ui.Text(i18n.T("t_terminal_appearance_title")).Style(s.FontSize(p.FS(13.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
 							ui.Text(func() string {
 								m.appearRev.Track()
 								cfg := m.cfg()
 								return fmt.Sprintf("%s · %s %.1f", m.currentThemeLabel(), termkit.PrimaryFontName(cfg.Terminal.FontFamily), cfg.Terminal.FontSize)
-							}).Style(s.FontSize(10.5), s.TextColor(p.TextMuted), s.SingleLine(true))
+							}).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.SingleLine(true))
 						})
 						uikit.RenderIconButton(p, "close-term-app", uikit.IconClose, i18n.T("t_terminal_action_close_esc"), false, func() {
 							m.ws.Appearance.Open = false
@@ -152,7 +152,7 @@ func (m *Module) renderAppearanceContent(p uikit.Palette, inline bool, kp string
 			}
 			btn.Children(func() {
 				ui.Text(tb.label).Style(
-					s.FontSize(12),
+					s.FontSize(p.FS(12)),
 					s.FontWeight(func() s.Weight {
 						if isAct() {
 							return s.Weight(p.FW(600))
@@ -165,7 +165,7 @@ func (m *Module) renderAppearanceContent(p uikit.Palette, inline bool, kp string
 				if badgeFn != nil {
 					ui.Show(func() bool { return badgeFn() != "" }, func() {
 						ui.Box().Style(s.Padding(0, 5), s.Radius(99), s.Background(p.SurfaceSub)).Children(func() {
-							ui.Text(badgeFn).Style(s.FontSize(9.5), s.FontWeight(s.Weight(p.FW(600))), s.FontFeatures("tnum"), s.TextColor(fgFn), s.SingleLine(true))
+							ui.Text(badgeFn).Style(s.FontSize(p.FS(9.5)), s.FontWeight(s.Weight(p.FW(600))), s.FontFeatures("tnum"), s.TextColor(fgFn), s.SingleLine(true))
 						})
 					})
 				}
@@ -266,7 +266,7 @@ func (m *Module) renderTerminalLivePreviewBox(p uikit.Palette) {
 					).Children(func() {
 						ui.Row().Style(s.Height(22), s.Padding(0, 8), s.Align(s.Center), s.Background(p.Card.Alpha(0.85)), s.BorderColor(p.Divider), s.BorderWidth(0, 0, 1, 0)).Children(func() {
 							ui.Icon(uikit.IconTerminal).Style(uikit.SizeAttr(10.5, 10.5), s.TextColor(p.Accent), s.NoShrink(true))
-							ui.Text(i18n.T("t_term_cfg_live_preview_vt")).Style(s.FontSize(10), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true))
+							ui.Text(i18n.T("t_term_cfg_live_preview_vt")).Style(s.FontSize(p.FS(10)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true))
 							ui.Row().Style(s.Gap(2), s.NoShrink(true)).Children(func() {
 								for i := range 8 {
 									idx := i
@@ -376,7 +376,7 @@ func (m *Module) renderTerminalThemeTab(p uikit.Palette, inline bool, kp string)
 		ui.Column().Unselectable().Style(s.Padding(10, 14, 8, 14), s.Gap(8), s.NoShrink(true)).Children(func() {
 			ui.Column().Style(s.Gap(8)).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-					ui.Text(i18n.T("t_terminal_appearance_theme_mode")).Style(s.FontSize(11.5), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.NoShrink(true))
+					ui.Text(i18n.T("t_terminal_appearance_theme_mode")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.NoShrink(true))
 					ui.Row().Style(s.Gap(4), s.Wrap(true)).Children(func() {
 						for _, tm := range []struct {
 							id    string
@@ -457,7 +457,7 @@ func (m *Module) renderTerminalThemeTab(p uikit.Palette, inline bool, kp string)
 							return i18n.T("t_terminal_appearance_mode_dark_hint")
 						}
 						return i18n.T("t_terminal_appearance_mode_light_hint")
-					}).Style(s.FontSize(10.5), s.TextColor(p.TextMuted))
+					}).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted))
 				})
 
 				ui.Show(func() bool {
@@ -465,7 +465,7 @@ func (m *Module) renderTerminalThemeTab(p uikit.Palette, inline bool, kp string)
 					return m.cfg().Terminal.NormalizedThemeMode() == "dual"
 				}, func() {
 					ui.Row().Style(s.Padding(6, 8), s.Radius(8), s.Gap(8), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center), s.Wrap(true)).Children(func() {
-						ui.Text(i18n.T("t_terminal_appearance_picking_slot")).Style(s.FontSize(11), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
+						ui.Text(i18n.T("t_terminal_appearance_picking_slot")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
 						renderToggleChipReactive(p, kp+"-tslot-light",
 							func() string {
 								m.appearRev.Track()
@@ -516,7 +516,7 @@ func (m *Module) renderTerminalThemeTab(p uikit.Palette, inline bool, kp string)
 				ui.Icon(uikit.IconSearch).Style(uikit.SizeAttr(12.5, 12.5), s.TextColor(p.TextMuted), s.NoShrink(true))
 				ui.TextInputBase(themeSearchSig).
 					Placeholder(i18n.T("t_terminal_appearance_theme_search_placeholder")).Key(kp+"-theme-search").
-					Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(p.Text)).
+					Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(12)), s.TextColor(p.Text)).
 					Label(i18n.T("t_terminal_appearance_theme_search_label"))
 
 				ui.Show(func() bool { return themeSearchSig.Get() != "" }, func() {
@@ -600,13 +600,13 @@ func (m *Module) renderTerminalThemeTab(p uikit.Palette, inline bool, kp string)
 				row.Children(func() {
 					ui.Row().Style(uikit.SizeAttr(40, 28), s.Radius(6), s.Background(item.Background), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Align(s.Center), s.Justify(s.Center), s.Gap(2), s.NoShrink(true)).Direction(ui.LeftToRight).
 						Children(func() {
-							ui.Text("Aa").Style(s.FontSize(11), s.FontWeight(s.Weight(p.MonoFW(700))), s.Font(p.Mono()), s.TextColor(item.Foreground), s.SingleLine(true))
+							ui.Text("Aa").Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.MonoFW(700))), s.Font(p.Mono()), s.TextColor(item.Foreground), s.SingleLine(true))
 							ui.Box().Style(uikit.SizeAttr(2, 10), s.Radius(1), s.Background(item.Cursor))
 						})
 
 					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 						ui.Row().Style(s.Gap(5), s.Align(s.Center)).Children(func() {
-							ui.Text(displayName).Style(s.FontSize(12), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+							ui.Text(displayName).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
 							ui.Show(isSel, func() {
 								ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(12.5, 12.5), s.TextColor(p.Accent), s.NoShrink(true))
 							})
@@ -622,7 +622,7 @@ func (m *Module) renderTerminalThemeTab(p uikit.Palette, inline bool, kp string)
 							} else if item.Custom != nil {
 								src = i18n.Tf("t_terminal_appearance_src_imported", i18n.Args{"source": terminalSchemeSourceLabel(item.Source)})
 							}
-							ui.Text(src+" · "+tone).Style(s.FontSize(10), s.TextColor(p.TextMuted), s.SingleLine(true))
+							ui.Text(src+" · "+tone).Style(s.FontSize(p.FS(10)), s.TextColor(p.TextMuted), s.SingleLine(true))
 						})
 					})
 
@@ -732,12 +732,12 @@ func (m *Module) renderTerminalThemeTab(p uikit.Palette, inline bool, kp string)
 				}
 				ui.Column().Style(emptyStyle...).Children(func() {
 					ui.Icon(uikit.IconPalette).Style(uikit.SizeAttr(24, 24), s.TextColor(p.TextMuted))
-					ui.Text(i18n.T("t_terminal_appearance_no_matching_themes")).Style(s.FontSize(12.5), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
+					ui.Text(i18n.T("t_terminal_appearance_no_matching_themes")).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
 					ui.Show(func() bool {
 						m.appearRev.Track()
 						return m.ws.Appearance.ThemeFilter == "custom"
 					}, func() {
-						ui.Text(i18n.T("t_terminal_appearance_no_custom_themes_hint")).Style(s.FontSize(11), s.TextColor(p.TextMuted))
+						ui.Text(i18n.T("t_terminal_appearance_no_custom_themes_hint")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted))
 					})
 				})
 				return
@@ -861,7 +861,7 @@ func (m *Module) renderTerminalTypographyTab(p uikit.Palette, inline bool, kp st
 		ui.Column().Unselectable().Style(s.Padding(10, 14, 8, 14), s.Gap(8), s.NoShrink(true)).Children(func() {
 			ui.Column().Style(s.Gap(8)).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Text(i18n.T("t_terminal_font_size")).Style(s.FontSize(11.5), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Width(labelW), s.NoShrink(true))
+					ui.Text(i18n.T("t_terminal_font_size")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Width(labelW), s.NoShrink(true))
 					uikit.RenderPillButton(p, kp+"-fs-dec", nil, "-0.5", false, func() {
 						if m.cfg().Terminal.FontSize > 10 {
 							m.updateCfg(func(ac *appcfg.Config) { ac.Terminal.FontSize -= 0.5 })
@@ -873,7 +873,7 @@ func (m *Module) renderTerminalTypographyTab(p uikit.Palette, inline bool, kp st
 					ui.Text(func() string {
 						m.appearRev.Track()
 						return fmt.Sprintf("%.1f", m.cfg().Terminal.FontSize)
-					}).Style(s.FontSize(12), s.FontWeight(s.Weight(p.FW(700))), s.FontFeatures("tnum"), s.TextColor(p.Text))
+					}).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.FontFeatures("tnum"), s.TextColor(p.Text))
 					uikit.RenderPillButton(p, kp+"-fs-inc", nil, "+0.5", false, func() {
 						if m.cfg().Terminal.FontSize < 24 {
 							m.updateCfg(func(ac *appcfg.Config) { ac.Terminal.FontSize += 0.5 })
@@ -890,7 +890,7 @@ func (m *Module) renderTerminalTypographyTab(p uikit.Palette, inline bool, kp st
 
 					ui.Spacer()
 
-					ui.Text(i18n.T("t_terminal_font_ligatures")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary))
+					ui.Text(i18n.T("t_terminal_font_ligatures")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 					renderTerminalSwitchReactive(kp+"-ligatures", i18n.T("t_terminal_font_ligatures_label"), &m.appearRev, func() bool {
 						return !m.cfg().Terminal.DisableLigatures
 					}, func(ligOn bool) {
@@ -901,7 +901,7 @@ func (m *Module) renderTerminalTypographyTab(p uikit.Palette, inline bool, kp st
 				})
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Wrap(true)).Children(func() {
-					ui.Text(i18n.T("t_terminal_font_weight")).Style(s.FontSize(11.5), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Width(labelW), s.NoShrink(true))
+					ui.Text(i18n.T("t_terminal_font_weight")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Width(labelW), s.NoShrink(true))
 					for _, w := range []struct {
 						val   int
 						label string
@@ -926,7 +926,7 @@ func (m *Module) renderTerminalTypographyTab(p uikit.Palette, inline bool, kp st
 				})
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Wrap(true)).Children(func() {
-					ui.Text(i18n.T("t_terminal_font_line_height")).Style(s.FontSize(11.5), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Width(labelW), s.NoShrink(true))
+					ui.Text(i18n.T("t_terminal_font_line_height")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Width(labelW), s.NoShrink(true))
 					for _, lh := range []float32{1.00, 1.10, 1.15, 1.25, 1.35, 1.50} {
 						val := lh
 						lbl := fmt.Sprintf("%.2fx", val)
@@ -942,7 +942,7 @@ func (m *Module) renderTerminalTypographyTab(p uikit.Palette, inline bool, kp st
 				})
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Wrap(true)).Children(func() {
-					ui.Text(i18n.T("t_terminal_font_cell_width")).Style(s.FontSize(11.5), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Width(labelW), s.NoShrink(true))
+					ui.Text(i18n.T("t_terminal_font_cell_width")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Width(labelW), s.NoShrink(true))
 					for _, cw := range []struct {
 						val   float32
 						label string
@@ -966,7 +966,7 @@ func (m *Module) renderTerminalTypographyTab(p uikit.Palette, inline bool, kp st
 				})
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Wrap(true)).Children(func() {
-					ui.Text(i18n.T("t_terminal_font_contrast")).Style(s.FontSize(11.5), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Width(labelW), s.NoShrink(true))
+					ui.Text(i18n.T("t_terminal_font_contrast")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Width(labelW), s.NoShrink(true))
 					for _, mc := range []struct {
 						val   float32
 						label string
@@ -992,20 +992,20 @@ func (m *Module) renderTerminalTypographyTab(p uikit.Palette, inline bool, kp st
 			})
 
 			ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-				ui.Text(i18n.T("t_terminal_font_fallback_stack")).Style(s.FontSize(11.5), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Width(labelW), s.NoShrink(true))
+				ui.Text(i18n.T("t_terminal_font_fallback_stack")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Width(labelW), s.NoShrink(true))
 				ui.Row().Style(s.Grow(1), s.Height(28), s.Padding(0, 8), s.Radius(7), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Direction(ui.LeftToRight).Children(func() {
 					ui.TextInputBase(fbSig).
 						Placeholder("Cascadia Code, Consolas, Microsoft YaHei UI, monospace").Key(kp+"-fallback-fonts").
-						Style(s.Grow(1), s.MinWidth(0), s.FontSize(11.5), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).Direction(ui.LeftToRight).
+						Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).Direction(ui.LeftToRight).
 						Label(i18n.T("t_terminal_font_fallback_label"))
 				})
 			})
 			ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-				ui.Text(i18n.T("t_terminal_font_ot_features")).Style(s.FontSize(11.5), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Width(labelW), s.NoShrink(true))
+				ui.Text(i18n.T("t_terminal_font_ot_features")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Width(labelW), s.NoShrink(true))
 				ui.Row().Style(s.Grow(1), s.Height(28), s.Padding(0, 8), s.Radius(7), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center)).Direction(ui.LeftToRight).Children(func() {
 					ui.TextInputBase(featSig).
 						Placeholder(i18n.T("t_terminal_font_ot_placeholder")).Key(kp+"-font-feat").
-						Style(s.Grow(1), s.MinWidth(0), s.FontSize(11.5), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).Direction(ui.LeftToRight).
+						Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).Direction(ui.LeftToRight).
 						Label(i18n.T("t_terminal_font_ot_label"))
 				})
 			})
@@ -1019,7 +1019,7 @@ func (m *Module) renderTerminalTypographyTab(p uikit.Palette, inline bool, kp st
 					ui.Text(func() string {
 						m.appearRev.Track()
 						return i18n.Tf("t_terminal_font_system_fonts_count", i18n.Args{"count": len(m.ws.SystemFonts)})
-					}).Style(s.FontSize(12), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+					}).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
 					renderToggleChipReactive(p, kp+"-tfont-mono",
 						func() string {
 							m.appearRev.Track()
@@ -1088,7 +1088,7 @@ func (m *Module) renderTerminalTypographyTab(p uikit.Palette, inline bool, kp st
 				ui.Icon(uikit.IconSearch).Style(uikit.SizeAttr(12, 12), s.TextColor(p.TextMuted), s.NoShrink(true))
 				ui.TextInputBase(fontSearchSig).
 					Placeholder(i18n.T("t_terminal_font_search_placeholder")).Key(kp+"-font-search").
-					Style(s.Grow(1), s.MinWidth(0), s.FontSize(11.5), s.TextColor(p.Text)).
+					Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(11.5)), s.TextColor(p.Text)).
 					Label(i18n.T("t_terminal_font_search_label"))
 
 				ui.Show(func() bool { return fontSearchSig.Get() != "" }, func() {
@@ -1144,7 +1144,7 @@ func (m *Module) renderTerminalTypographyTab(p uikit.Palette, inline bool, kp st
 				row.Children(func() {
 					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 						ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-							ui.Text(fontItem.Label()).Style(s.FontSize(12), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+							ui.Text(fontItem.Label()).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
 							if fontItem.Monospace {
 								uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.T("t_terminal_font_badge_mono"))
 							}
@@ -1156,7 +1156,7 @@ func (m *Module) renderTerminalTypographyTab(p uikit.Palette, inline bool, kp st
 						ui.Text(i18n.T("t_terminal_font_preview_sample")).
 							Style(s.Font(func() string {
 								return termkit.ComposeFontStack(fontItem.Family, fbSig.Get())
-							}), s.FontSize(11.5), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
+							}), s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
 					})
 				})
 				row.OnClick(uikit.Action(func() {
@@ -1196,7 +1196,7 @@ func (m *Module) renderTerminalTypographyTab(p uikit.Palette, inline bool, kp st
 					msg = i18n.T("t_terminal_font_loading")
 				}
 				ui.Column().Style(boxStyle...).Children(func() {
-					ui.Text(msg).Style(s.FontSize(12), s.TextColor(p.TextMuted))
+					ui.Text(msg).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextMuted))
 				})
 				return
 			}
@@ -1262,7 +1262,7 @@ func (m *Module) renderTerminalInteractionTab(p uikit.Palette, inline bool, kp s
 					}
 				})
 				ui.Row().Style(s.Align(s.Center)).Children(func() {
-					ui.Text(i18n.T("t_terminal_interaction_cursor_blink")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+					ui.Text(i18n.T("t_terminal_interaction_cursor_blink")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 					renderTerminalSwitchReactive(kp+"-tcur-blink", i18n.T("t_terminal_interaction_cursor_blink"), &m.appearRev, func() bool {
 						return !m.cfg().Terminal.CursorNoBlink
 					}, func(blink bool) {
@@ -1277,9 +1277,9 @@ func (m *Module) renderTerminalInteractionTab(p uikit.Palette, inline bool, kp s
 
 			ui.Column().Style(s.Gap(8), s.Padding(12), s.Radius(9), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
 				uikit.RenderFieldLabel(p, i18n.T("t_terminal_interaction_padding_mouse_title"), "")
-				ui.Text(i18n.T("t_terminal_appearance_shortcut_hint")).Style(s.FontSize(10.5), s.TextColor(p.TextMuted))
+				ui.Text(i18n.T("t_terminal_appearance_shortcut_hint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted))
 				ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-					ui.Text(i18n.T("t_terminal_interaction_padding_label")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+					ui.Text(i18n.T("t_terminal_interaction_padding_label")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 					for _, pp := range []struct {
 						id    string
 						label string
@@ -1301,7 +1301,7 @@ func (m *Module) renderTerminalInteractionTab(p uikit.Palette, inline bool, kp s
 					}
 				})
 				ui.Row().Style(s.Align(s.Center)).Children(func() {
-					ui.Text(i18n.T("t_terminal_interaction_copy_on_select")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+					ui.Text(i18n.T("t_terminal_interaction_copy_on_select")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 					renderTerminalSwitchReactive(kp+"-tcopy-sel", i18n.T("t_terminal_interaction_copy_on_select_label"), &m.appearRev, func() bool {
 						return m.cfg().Terminal.CopyOnSelect
 					}, func(val bool) {
@@ -1311,7 +1311,7 @@ func (m *Module) renderTerminalInteractionTab(p uikit.Palette, inline bool, kp s
 					})
 				})
 				ui.Row().Style(s.Align(s.Center)).Children(func() {
-					ui.Text(i18n.T("t_termcmd_interaction_vscode_jump")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+					ui.Text(i18n.T("t_termcmd_interaction_vscode_jump")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 					renderTerminalSwitchReactive(kp+"-tvscode-jump", i18n.T("t_termcmd_interaction_vscode_jump_label"), &m.appearRev, func() bool {
 						return !m.cfg().Terminal.DisableVSCodePathJump
 					}, func(vscodeJump bool) {
@@ -1320,7 +1320,7 @@ func (m *Module) renderTerminalInteractionTab(p uikit.Palette, inline bool, kp s
 					})
 				})
 				ui.Column().Style(s.Gap(5)).Children(func() {
-					ui.Text(i18n.T("t_terminal_interaction_right_click_title")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary))
+					ui.Text(i18n.T("t_terminal_interaction_right_click_title")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 					ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
 						for _, rc := range []struct {
 							id    string
@@ -1349,7 +1349,7 @@ func (m *Module) renderTerminalInteractionTab(p uikit.Palette, inline bool, kp s
 			ui.Column().Style(s.Gap(8), s.Padding(12), s.Radius(9), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
 				uikit.RenderFieldLabel(p, i18n.T("t_term_alert_cfg_section"), i18n.T("t_term_alert_cfg_section_hint"))
 				ui.Row().Style(s.Align(s.Center)).Children(func() {
-					ui.Text(i18n.T("t_term_alert_cfg_enable")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+					ui.Text(i18n.T("t_term_alert_cfg_enable")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 					renderTerminalSwitchReactive(kp+"-talert-enable", i18n.T("t_term_alert_cfg_enable"), &m.appearRev, func() bool {
 						return m.cfg().Terminal.BellNotifyEnabled()
 					}, func(bellOn bool) {
@@ -1358,7 +1358,7 @@ func (m *Module) renderTerminalInteractionTab(p uikit.Palette, inline bool, kp s
 					})
 				})
 				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-					ui.Text(i18n.T("t_term_alert_cfg_sound")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+					ui.Text(i18n.T("t_term_alert_cfg_sound")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 					uikit.RenderPillButton(p, kp+"-talert-sound-test", uikit.IconBell, i18n.T("t_term_alert_cfg_sound_test"), false, func() {
 						m.PlayTerminalChimePreview()
 						uikit.MarkScopedUpdate()
@@ -1371,7 +1371,7 @@ func (m *Module) renderTerminalInteractionTab(p uikit.Palette, inline bool, kp s
 					})
 				})
 				ui.Row().Style(s.Align(s.Center)).Children(func() {
-					ui.Text(i18n.T("t_term_alert_cfg_desktop")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+					ui.Text(i18n.T("t_term_alert_cfg_desktop")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 					renderTerminalSwitchReactive(kp+"-talert-desktop", i18n.T("t_term_alert_cfg_desktop"), &m.appearRev, func() bool {
 						return m.cfg().NotifyDesktop
 					}, func(val bool) {
@@ -1380,7 +1380,7 @@ func (m *Module) renderTerminalInteractionTab(p uikit.Palette, inline bool, kp s
 					})
 				})
 				ui.Row().Style(s.Align(s.Center)).Children(func() {
-					ui.Text(i18n.T("t_term_alert_cfg_idle_fallback")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary), s.Grow(1))
+					ui.Text(i18n.T("t_term_alert_cfg_idle_fallback")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary), s.Grow(1))
 					renderTerminalSwitchReactive(kp+"-talert-idle", i18n.T("t_term_alert_cfg_idle_fallback"), &m.appearRev, func() bool {
 						return m.cfg().Terminal.IdleAttentionFallback
 					}, func(val bool) {
@@ -1405,7 +1405,7 @@ func (m *Module) renderTerminalInteractionTab(p uikit.Palette, inline bool, kp s
 					}).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.SingleLine(true))
 				})
 				ui.Row().Style(s.Align(s.Center)).Children(func() {
-					ui.Text(i18n.T("t_terminal_interaction_wt_reuse_window")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+					ui.Text(i18n.T("t_terminal_interaction_wt_reuse_window")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 					renderTerminalSwitchReactive(kp+"-wt-reuse", i18n.T("t_terminal_interaction_wt_reuse_window_label"), &m.appearRev, func() bool {
 						return m.cfg().Terminal.ReuseWTWindow
 					}, func(val bool) {
@@ -1440,7 +1440,7 @@ func (m *Module) renderTerminalScrollbarCard(p uikit.Palette, kp string) {
 		uikit.RenderFieldLabel(p, i18n.T("t_term_cfg_scrollbar_title"), i18n.T("t_term_cfg_scrollbar_hint"))
 
 		ui.Column().Style(s.Gap(4)).Children(func() {
-			ui.Text(i18n.T("t_term_cfg_scrollbar_mode")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary))
+			ui.Text(i18n.T("t_term_cfg_scrollbar_mode")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 			ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
 				for _, opt := range []struct {
 					id    string
@@ -1469,7 +1469,7 @@ func (m *Module) renderTerminalScrollbarCard(p uikit.Palette, kp string) {
 		}, func() {
 			ui.Column().Style(s.Gap(5)).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Text(i18n.T("t_term_cfg_scrollbar_width")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary), s.Grow(1))
+					ui.Text(i18n.T("t_term_cfg_scrollbar_width")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary), s.Grow(1))
 
 					decBtn := ui.ButtonBase().Key(kp+"-tsb-dec").Style(
 						s.Height(24), s.Padding(0, 8), s.Radius(6), s.Align(s.Center), s.Justify(s.Center),
@@ -1480,7 +1480,7 @@ func (m *Module) renderTerminalScrollbarCard(p uikit.Palette, kp string) {
 						return m.cfg().Terminal.EffectiveScrollbarWidth() <= 4
 					}).Label(i18n.T("t_term_cfg_scrollbar_width_dec"))
 					decBtn.Children(func() {
-						ui.Text("-1px").Style(s.FontSize(11), s.Font(p.Mono()), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+						ui.Text("-1px").Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
 					})
 					decBtn.OnClick(func() {
 						next := max(4, m.cfg().Terminal.EffectiveScrollbarWidth()-1)
@@ -1502,7 +1502,7 @@ func (m *Module) renderTerminalScrollbarCard(p uikit.Palette, kp string) {
 						return m.cfg().Terminal.EffectiveScrollbarWidth() >= 20
 					}).Label(i18n.T("t_term_cfg_scrollbar_width_inc"))
 					incBtn.Children(func() {
-						ui.Text("+1px").Style(s.FontSize(11), s.Font(p.Mono()), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+						ui.Text("+1px").Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
 					})
 					incBtn.OnClick(func() {
 						next := min(20, m.cfg().Terminal.EffectiveScrollbarWidth()+1)
@@ -1535,7 +1535,7 @@ func (m *Module) renderTerminalScrollbarCard(p uikit.Palette, kp string) {
 			})
 
 			ui.Column().Style(s.Gap(4)).Children(func() {
-				ui.Text(i18n.T("t_term_cfg_scrollbar_style")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary))
+				ui.Text(i18n.T("t_term_cfg_scrollbar_style")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 				ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
 					for _, opt := range []struct {
 						id    string
@@ -1558,7 +1558,7 @@ func (m *Module) renderTerminalScrollbarCard(p uikit.Palette, kp string) {
 			})
 
 			ui.Column().Style(s.Gap(4)).Children(func() {
-				ui.Text(i18n.T("t_term_cfg_scrollbar_track")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary))
+				ui.Text(i18n.T("t_term_cfg_scrollbar_track")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 				ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
 					for _, opt := range []struct {
 						id    string
@@ -1635,8 +1635,8 @@ func (m *Module) renderTerminalEngineAndSessionCard(p uikit.Palette, kp string) 
 		ui.Column().Style(s.Gap(8)).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-					ui.Text(i18n.T("t_term_cfg_shell_integration")).Style(s.FontSize(12), s.TextColor(p.Text))
-					ui.Text(i18n.T("t_term_cfg_shell_integration_desc")).Style(s.FontSize(10.5), s.TextColor(p.TextMuted))
+					ui.Text(i18n.T("t_term_cfg_shell_integration")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text))
+					ui.Text(i18n.T("t_term_cfg_shell_integration_desc")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted))
 				})
 				renderTerminalSwitchReactive(kp+"-eng-si", i18n.T("t_term_cfg_shell_integration"), &m.appearRev, func() bool {
 					return m.cfg().Terminal.ShellIntegrationEnabled()
@@ -1648,8 +1648,8 @@ func (m *Module) renderTerminalEngineAndSessionCard(p uikit.Palette, kp string) 
 
 			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-					ui.Text(i18n.T("t_term_cfg_reload_env")).Style(s.FontSize(12), s.TextColor(p.Text))
-					ui.Text(i18n.T("t_term_cfg_reload_env_desc")).Style(s.FontSize(10.5), s.TextColor(p.TextMuted))
+					ui.Text(i18n.T("t_term_cfg_reload_env")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text))
+					ui.Text(i18n.T("t_term_cfg_reload_env_desc")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted))
 				})
 				renderTerminalSwitchReactive(kp+"-eng-reloadenv", i18n.T("t_term_cfg_reload_env"), &m.appearRev, func() bool {
 					return m.cfg().Terminal.ReloadEnvEnabled()
@@ -1660,7 +1660,7 @@ func (m *Module) renderTerminalEngineAndSessionCard(p uikit.Palette, kp string) 
 			})
 
 			ui.Column().Style(s.Gap(4)).Children(func() {
-				ui.Text(i18n.T("t_term_cfg_session_restore")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary))
+				ui.Text(i18n.T("t_term_cfg_session_restore")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 				ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
 					for _, opt := range []struct {
 						id    string
@@ -1684,7 +1684,7 @@ func (m *Module) renderTerminalEngineAndSessionCard(p uikit.Palette, kp string) 
 			})
 
 			ui.Column().Style(s.Gap(4)).Children(func() {
-				ui.Text(i18n.T("t_term_cfg_close_on_exit")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary))
+				ui.Text(i18n.T("t_term_cfg_close_on_exit")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 				ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
 					for _, opt := range []struct {
 						id    string
@@ -1710,13 +1710,13 @@ func (m *Module) renderTerminalEngineAndSessionCard(p uikit.Palette, kp string) 
 
 			ui.Column().Style(s.Gap(5)).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-					ui.Text(i18n.T("t_term_cfg_scrollback_title")).Style(s.FontSize(11.5), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Grow(1))
+					ui.Text(i18n.T("t_term_cfg_scrollback_title")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.Grow(1))
 					renderBadgeReactive(p, p.AccentSoft, p.Accent, func() string {
 						m.appearRev.Track()
 						return i18n.Tf("t_term_cfg_scrollback_effective", i18n.Args{"mb": m.cfg().Terminal.EffectiveScrollbackMB()})
 					})
 				})
-				ui.Text(i18n.T("t_term_cfg_scrollback_desc")).Style(s.FontSize(10.5), s.TextColor(p.TextMuted))
+				ui.Text(i18n.T("t_term_cfg_scrollback_desc")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted))
 				ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
 					for _, preset := range []struct {
 						mb    int
@@ -1758,16 +1758,16 @@ func (m *Module) renderTerminalEngineAndSessionCard(p uikit.Palette, kp string) 
 						m.applyTerminalScrollbackCustomDraft()
 					})
 				inp.Key(kp+"-sb-custom").Label(i18n.T("t_term_cfg_scrollback_title")).
-					Style(s.Grow(1), s.MinWidth(0), s.FontSize(11.5), s.Font(p.Mono()), s.TextColor(p.Text))
+					Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.TextColor(p.Text))
 			})
 			uikit.RenderPillButton(p, kp+"-sb-apply", uikit.IconCheck, i18n.T("t_term_cfg_scrollback_apply"), false, func() {
 				m.applyTerminalScrollbackCustomDraft()
 			})
 		})
-		ui.Text(i18n.T("t_term_cfg_scrollback_restart_hint")).Style(s.FontSize(10), s.TextColor(p.TextMuted))
+		ui.Text(i18n.T("t_term_cfg_scrollback_restart_hint")).Style(s.FontSize(p.FS(10)), s.TextColor(p.TextMuted))
 
 		ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-			ui.Text(i18n.T("t_term_cfg_scroll_mult")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary), s.Grow(1))
+			ui.Text(i18n.T("t_term_cfg_scroll_mult")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary), s.Grow(1))
 			for _, mv := range []float32{0.5, 1.0, 1.5, 2.0, 3.0} {
 				val := mv
 				lbl := fmt.Sprintf("%.1fx", val)
@@ -1789,7 +1789,7 @@ func (m *Module) renderTerminalPasteAndLinkSecurityCard(p uikit.Palette, kp stri
 		uikit.RenderFieldLabel(p, i18n.T("t_term_cfg_sec_security"), "")
 
 		ui.Row().Style(s.Align(s.Center)).Children(func() {
-			ui.Text(i18n.T("t_term_cfg_trim_paste")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+			ui.Text(i18n.T("t_term_cfg_trim_paste")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 			renderTerminalSwitchReactive(kp+"-sec-trim", i18n.T("t_term_cfg_trim_paste"), &m.appearRev, func() bool {
 				return m.cfg().Terminal.TrimPasteEnabled()
 			}, func(trimOn bool) {
@@ -1799,7 +1799,7 @@ func (m *Module) renderTerminalPasteAndLinkSecurityCard(p uikit.Palette, kp stri
 		})
 
 		ui.Column().Style(s.Gap(4)).Children(func() {
-			ui.Text(i18n.T("t_term_cfg_multiline_warn")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary))
+			ui.Text(i18n.T("t_term_cfg_multiline_warn")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 			ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
 				for _, opt := range []struct {
 					id    string
@@ -1823,7 +1823,7 @@ func (m *Module) renderTerminalPasteAndLinkSecurityCard(p uikit.Palette, kp stri
 		})
 
 		ui.Row().Style(s.Align(s.Center)).Children(func() {
-			ui.Text(i18n.T("t_term_cfg_large_paste_warn")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+			ui.Text(i18n.T("t_term_cfg_large_paste_warn")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 			renderTerminalSwitchReactive(kp+"-sec-large", i18n.T("t_term_cfg_large_paste_warn"), &m.appearRev, func() bool {
 				return m.cfg().Terminal.LargePasteWarnEnabled()
 			}, func(largeOn bool) {
@@ -1833,7 +1833,7 @@ func (m *Module) renderTerminalPasteAndLinkSecurityCard(p uikit.Palette, kp stri
 		})
 
 		ui.Column().Style(s.Gap(4)).Children(func() {
-			ui.Text(i18n.T("t_term_cfg_clipboard_read")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary))
+			ui.Text(i18n.T("t_term_cfg_clipboard_read")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 			ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
 				for _, opt := range []struct {
 					id    string
@@ -1857,7 +1857,7 @@ func (m *Module) renderTerminalPasteAndLinkSecurityCard(p uikit.Palette, kp stri
 		})
 
 		ui.Row().Style(s.Align(s.Center)).Children(func() {
-			ui.Text(i18n.T("t_term_cfg_disable_clip_write")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+			ui.Text(i18n.T("t_term_cfg_disable_clip_write")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 			renderTerminalSwitchReactive(kp+"-sec-cwrite", i18n.T("t_term_cfg_disable_clip_write"), &m.appearRev, func() bool {
 				return m.cfg().Terminal.DisableClipboardWrite
 			}, func(val bool) {
@@ -1876,7 +1876,7 @@ func (m *Module) renderTerminalVisualFXCard(p uikit.Palette, kp string) {
 
 		ui.Column().Style(s.Gap(8)).Children(func() {
 			ui.Row().Style(s.Align(s.Center)).Children(func() {
-				ui.Text(i18n.T("t_term_cfg_unfocused_dim")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+				ui.Text(i18n.T("t_term_cfg_unfocused_dim")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 				renderTerminalSwitchReactive(kp+"-vfx-dim", i18n.T("t_term_cfg_unfocused_dim"), &m.appearRev, func() bool {
 					return m.cfg().Terminal.UnfocusedDimEnabled()
 				}, func(dimOn bool) {
@@ -1886,7 +1886,7 @@ func (m *Module) renderTerminalVisualFXCard(p uikit.Palette, kp string) {
 			})
 
 			ui.Column().Style(s.Gap(4)).Children(func() {
-				ui.Text(i18n.T("t_term_cfg_shader_preset")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary))
+				ui.Text(i18n.T("t_term_cfg_shader_preset")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 				ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
 					for _, opt := range []struct {
 						id    string
@@ -1911,8 +1911,8 @@ func (m *Module) renderTerminalVisualFXCard(p uikit.Palette, kp string) {
 
 			ui.Column().Style(s.Gap(4)).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Text(i18n.T("t_term_cfg_vibrancy")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary))
-					ui.Text(i18n.T("t_term_cfg_vibrancy_restart_hint")).Style(s.FontSize(10), s.TextColor(p.TextMuted))
+					ui.Text(i18n.T("t_term_cfg_vibrancy")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
+					ui.Text(i18n.T("t_term_cfg_vibrancy_restart_hint")).Style(s.FontSize(p.FS(10)), s.TextColor(p.TextMuted))
 				})
 				ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
 					for _, opt := range []struct {
@@ -1938,7 +1938,7 @@ func (m *Module) renderTerminalVisualFXCard(p uikit.Palette, kp string) {
 			})
 
 			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-				ui.Text(i18n.T("t_term_cfg_opacity")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary), s.Grow(1))
+				ui.Text(i18n.T("t_term_cfg_opacity")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary), s.Grow(1))
 				for _, ov := range []int{70, 85, 95, 100} {
 					val := ov
 					lbl := fmt.Sprintf("%d%%", val)
@@ -1957,7 +1957,7 @@ func (m *Module) renderTerminalVisualFXCard(p uikit.Palette, kp string) {
 		})
 
 		ui.Column().Style(s.Gap(4)).Children(func() {
-			ui.Text(i18n.T("t_term_cfg_bg_image")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary))
+			ui.Text(i18n.T("t_term_cfg_bg_image")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 			ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
 				renderTerminalWatchedInput(p, kp+"-vfx-bgimg", initTC.BackgroundImagePath, i18n.T("t_term_cfg_bg_image_placeholder"), i18n.T("t_term_cfg_bg_image"), func(raw string) {
 					val := strings.TrimSpace(raw)
@@ -1970,7 +1970,7 @@ func (m *Module) renderTerminalVisualFXCard(p uikit.Palette, kp string) {
 
 		ui.Column().Style(s.Gap(8)).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-				ui.Text(i18n.T("t_term_cfg_bg_image_opacity")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary), s.Grow(1))
+				ui.Text(i18n.T("t_term_cfg_bg_image_opacity")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary), s.Grow(1))
 				for _, ov := range []float32{0.15, 0.22, 0.35, 0.50} {
 					val := ov
 					lbl := fmt.Sprintf("%d%%", int(val*100))
@@ -1985,7 +1985,7 @@ func (m *Module) renderTerminalVisualFXCard(p uikit.Palette, kp string) {
 			})
 
 			ui.Row().Style(s.Align(s.Center)).Children(func() {
-				ui.Text(i18n.T("t_term_cfg_bell_visual")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+				ui.Text(i18n.T("t_term_cfg_bell_visual")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 				renderTerminalSwitchReactive(kp+"-vfx-bellflash", i18n.T("t_term_cfg_bell_visual"), &m.appearRev, func() bool {
 					return m.cfg().Terminal.BellVisualFlash
 				}, func(val bool) {
@@ -1996,7 +1996,7 @@ func (m *Module) renderTerminalVisualFXCard(p uikit.Palette, kp string) {
 		})
 
 		ui.Column().Style(s.Gap(4)).Children(func() {
-			ui.Text(i18n.T("t_term_cfg_bell_sounds")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary))
+			ui.Text(i18n.T("t_term_cfg_bell_sounds")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 			ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
 				renderTerminalWatchedInput(p, kp+"-vfx-bellsounds", strings.Join(initTC.BellSounds, "; "), i18n.T("t_term_cfg_bell_sounds_placeholder"), i18n.T("t_term_cfg_bell_sounds"), func(raw string) {
 					var list []string
@@ -2020,7 +2020,7 @@ func (m *Module) renderTerminalWindowOSCard(p uikit.Palette, kp string) {
 		uikit.RenderFieldLabel(p, i18n.T("t_term_cfg_sec_window_os"), "")
 
 		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Text(i18n.T("t_term_cfg_quake_shortcut")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary), s.NoShrink(true))
+			ui.Text(i18n.T("t_term_cfg_quake_shortcut")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary), s.NoShrink(true))
 			ui.Box().Style(s.Grow(1), s.MinWidth(0)).Direction(ui.LeftToRight).Children(func() {
 				renderTerminalWatchedInput(p, kp+"-wos-qkey", initTC.QuakeShortcut, "Win+`", i18n.T("t_term_cfg_quake_shortcut"), func(raw string) {
 					val := strings.TrimSpace(raw)
@@ -2032,7 +2032,7 @@ func (m *Module) renderTerminalWindowOSCard(p uikit.Palette, kp string) {
 
 		ui.Column().Style(s.Gap(8)).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-				ui.Text(i18n.T("t_term_cfg_quake_height")).Style(s.FontSize(11.5), s.TextColor(p.TextSecondary), s.Grow(1))
+				ui.Text(i18n.T("t_term_cfg_quake_height")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary), s.Grow(1))
 				for _, hv := range []int{35, 50, 65, 80} {
 					val := hv
 					lbl := fmt.Sprintf("%d%%", val)
@@ -2047,7 +2047,7 @@ func (m *Module) renderTerminalWindowOSCard(p uikit.Palette, kp string) {
 			})
 
 			ui.Row().Style(s.Align(s.Center)).Children(func() {
-				ui.Text(i18n.T("t_term_cfg_quake_autohide")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+				ui.Text(i18n.T("t_term_cfg_quake_autohide")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 				renderTerminalSwitchReactive(kp+"-wos-qah", i18n.T("t_term_cfg_quake_autohide"), &m.appearRev, func() bool {
 					return m.cfg().Terminal.QuakeAutoHideEnabled()
 				}, func(ahOn bool) {
@@ -2057,7 +2057,7 @@ func (m *Module) renderTerminalWindowOSCard(p uikit.Palette, kp string) {
 			})
 
 			ui.Row().Style(s.Align(s.Center)).Children(func() {
-				ui.Text(i18n.T("t_term_cfg_wt_fragments")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+				ui.Text(i18n.T("t_term_cfg_wt_fragments")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 				renderTerminalSwitchReactive(kp+"-wos-wtfrag", i18n.T("t_term_cfg_wt_fragments"), &m.appearRev, func() bool {
 					return m.cfg().Terminal.WTFragmentsEnabled()
 				}, func(fragOn bool) {
@@ -2069,7 +2069,7 @@ func (m *Module) renderTerminalWindowOSCard(p uikit.Palette, kp string) {
 			})
 
 			ui.Row().Style(s.Align(s.Center)).Children(func() {
-				ui.Text(i18n.T("t_term_cfg_openssh_profiles")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+				ui.Text(i18n.T("t_term_cfg_openssh_profiles")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 				renderTerminalSwitchReactive(kp+"-wos-sshprof", i18n.T("t_term_cfg_openssh_profiles"), &m.appearRev, func() bool {
 					return m.cfg().Terminal.OpenSSHProfilesEnabled()
 				}, func(sshOn bool) {
@@ -2081,7 +2081,7 @@ func (m *Module) renderTerminalWindowOSCard(p uikit.Palette, kp string) {
 			})
 
 			ui.Row().Style(s.Align(s.Center)).Children(func() {
-				ui.Text(i18n.T("t_term_cfg_explorer_menu")).Style(s.FontSize(12), s.TextColor(p.Text), s.Grow(1))
+				ui.Text(i18n.T("t_term_cfg_explorer_menu")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
 				renderTerminalSwitchReactive(kp+"-wos-expmenu", i18n.T("t_term_cfg_explorer_menu"), &m.appearRev, func() bool {
 					if !m.disableDesktop() && !m.isDemo() {
 						return uikit.IsExplorerContextMenuRegistered()
@@ -2256,7 +2256,7 @@ func (m *Module) renderTerminalKeybindingsCard(p uikit.Palette, kp string) {
 		}, func(_ kbListKey) {
 			cfg := m.cfg()
 			if len(cfg.Terminal.Keybindings) == 0 {
-				ui.Text(i18n.T("t_terminal_kb_empty")).Style(s.FontSize(11.5), s.TextColor(p.TextMuted))
+				ui.Text(i18n.T("t_terminal_kb_empty")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
 				return
 			}
 			ui.Column().Style(s.Gap(6)).Children(func() {
@@ -2274,7 +2274,7 @@ func (m *Module) renderTerminalKeybindingsCard(p uikit.Palette, kp string) {
 						}
 
 						ui.Box().Style(s.Padding(2, 7), s.Radius(5), s.Background(p.AccentSoft), s.BorderWidth(1), s.BorderColor(p.AccentBorder), s.NoShrink(true)).Direction(ui.LeftToRight).Children(func() {
-							ui.Text(chordLbl).Style(s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(700))), s.FontSize(11), s.TextColor(p.Accent), s.SingleLine(true))
+							ui.Text(chordLbl).Style(s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(700))), s.FontSize(p.FS(11)), s.TextColor(p.Accent), s.SingleLine(true))
 						})
 
 						ui.Column().Style(s.Grow(1), s.MinWidth(120), s.Gap(2)).Children(func() {
@@ -2283,14 +2283,14 @@ func (m *Module) renderTerminalKeybindingsCard(p uikit.Palette, kp string) {
 								if kb.Disabled {
 									txtCol = p.TextMuted
 								}
-								ui.Text(terminalKeyActionLabel(kb.Action)).Style(s.FontSize(11.5), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(txtCol), s.SingleLine(true))
+								ui.Text(terminalKeyActionLabel(kb.Action)).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(txtCol), s.SingleLine(true))
 								if kb.Action == termkit.KeyActionSendInput {
 									disp := termkit.EncodeSendInputDisplay(string(termkit.DecodeSendInput(kb.Input)))
 									uikit.RenderTinyTag(p, p.Canvas, p.TextSecondary, disp)
 								}
 							})
 							if strings.TrimSpace(kb.Label) != "" {
-								ui.Text(kb.Label).Style(s.FontSize(10.5), s.TextColor(p.TextMuted), s.SingleLine(true))
+								ui.Text(kb.Label).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.SingleLine(true))
 							}
 						})
 
@@ -2347,7 +2347,7 @@ func (m *Module) renderTerminalKeybindingsCard(p uikit.Palette, kp string) {
 
 			ui.Column().Key(kp+"-kb-form").Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(9), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.AccentBorder)).Children(func() {
 				ui.Column().Style(s.Gap(4)).Children(func() {
-					ui.Text(i18n.T("t_terminal_kb_presets_label")).Style(s.FontSize(10.5), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
+					ui.Text(i18n.T("t_terminal_kb_presets_label")).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
 					ui.Row().Style(s.Gap(5), s.Wrap(true)).Children(func() {
 						uikit.RenderPillButton(p, kp+"-kb-pre-se", uikit.IconBolt, i18n.T("t_terminal_kb_preset_shift_enter"), false, func() {
 							m.ApplyTerminalKeybindingPreset("Shift+Enter", termkit.KeyActionInsertNewline, "", i18n.T("t_terminal_kb_preset_shift_enter"))
@@ -2369,7 +2369,7 @@ func (m *Module) renderTerminalKeybindingsCard(p uikit.Palette, kp string) {
 				})
 
 				ui.Column().Style(s.Gap(4)).Children(func() {
-					ui.Text(i18n.T("t_terminal_kb_keys_label")).Style(s.FontSize(11), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+					ui.Text(i18n.T("t_terminal_kb_keys_label")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
 					ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
 						ui.Box().Style(s.Grow(1), s.MinWidth(0)).Direction(ui.LeftToRight).Children(func() {
 							box := ui.Row().Style(s.Width(s.Fill), s.MinHeight(32), s.Padding(4, 9), s.Align(s.Center))
@@ -2421,13 +2421,13 @@ func (m *Module) renderTerminalKeybindingsCard(p uikit.Palette, kp string) {
 						})
 						capBox.Children(func() {
 							ui.Icon(uikit.IconKey).Style(uikit.SizeAttr(12, 12), s.TextColor(p.Accent), s.NoShrink(true))
-							ui.Text(i18n.T("t_terminal_kb_btn_recording")).Style(s.FontSize(11), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Accent), s.SingleLine(true))
+							ui.Text(i18n.T("t_terminal_kb_btn_recording")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Accent), s.SingleLine(true))
 						})
 					})
 				})
 
 				ui.Column().Style(s.Gap(4)).Children(func() {
-					ui.Text(i18n.T("t_terminal_kb_action_label")).Style(s.FontSize(11), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+					ui.Text(i18n.T("t_terminal_kb_action_label")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
 					ui.Row().Style(s.Gap(5), s.Wrap(true)).Children(func() {
 						for _, act := range termkit.SupportedTerminalKeyActions {
 							actID := act
@@ -2463,7 +2463,7 @@ func (m *Module) renderTerminalKeybindingsCard(p uikit.Palette, kp string) {
 				})
 
 				ui.Column().Style(s.Gap(4)).Children(func() {
-					ui.Text(i18n.T("t_terminal_kb_note_label")).Style(s.FontSize(11), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+					ui.Text(i18n.T("t_terminal_kb_note_label")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
 					box := ui.Row().Style(s.Width(s.Fill), s.MinHeight(32), s.Padding(4, 9), s.Align(s.Center))
 					uikit.StyleInputBox(box, p, false)
 					box.Children(func() {
@@ -2480,7 +2480,7 @@ func (m *Module) renderTerminalKeybindingsCard(p uikit.Palette, kp string) {
 					ui.Text(func() string {
 						m.appearRev.Track()
 						return ap.KeybindErr
-					}).Style(s.FontSize(11), s.TextColor(p.Danger))
+					}).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger))
 				})
 
 				ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
@@ -2528,7 +2528,7 @@ func (m *Module) renderTerminalImportModal(p uikit.Palette) {
 					card.Children(func() {
 						ui.Row().Style(s.Height(44), s.Padding(0, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
 							ui.Icon(uikit.IconPalette).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Accent))
-							ui.Text(i18n.T("t_terminal_import_modal_title")).Style(s.FontSize(13.5), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
+							ui.Text(i18n.T("t_terminal_import_modal_title")).Style(s.FontSize(p.FS(13.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
 							uikit.RenderIconButton(p, "close-timp", uikit.IconClose, i18n.T("t_terminal_action_close"), false, func() {
 								m.ws.Appearance.ImportModalOpen = false
 								m.bumpAppear()
@@ -2539,7 +2539,7 @@ func (m *Module) renderTerminalImportModal(p uikit.Palette) {
 
 						ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
 							ui.Text(i18n.T("t_terminal_import_modal_formats_hint")).
-								Style(s.FontSize(11), s.TextColor(p.TextSecondary))
+								Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary))
 
 							uikit.RenderFieldLabel(p, i18n.T("t_terminal_import_modal_name_label"), i18n.T("t_terminal_import_modal_name_hint"))
 							uikit.RenderStyledInput(p, "timp-name", &m.ws.Appearance.ImportNameDraft, i18n.T("t_terminal_import_modal_name_placeholder"), i18n.T("t_terminal_import_modal_name_a11y"), false)
@@ -2550,7 +2550,7 @@ func (m *Module) renderTerminalImportModal(p uikit.Palette) {
 								Children(func() {
 									ui.TextAreaBase(textSig).
 										Placeholder(i18n.T("t_terminal_import_modal_raw_placeholder")).Key("timp-text").
-										Style(s.Width(s.Fill), s.Height(s.Fill), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.FontSize(11.5), s.TextColor(p.Text)).Direction(ui.LeftToRight).
+										Style(s.Width(s.Fill), s.Height(s.Fill), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.FontSize(p.FS(11.5)), s.TextColor(p.Text)).Direction(ui.LeftToRight).
 										Label(i18n.T("t_terminal_import_modal_raw_label"))
 								})
 
@@ -2561,7 +2561,7 @@ func (m *Module) renderTerminalImportModal(p uikit.Palette) {
 								ui.Text(func() string {
 									m.appearRev.Track()
 									return m.ws.Appearance.ImportErr
-								}).Style(s.FontSize(11.5), s.TextColor(p.Danger))
+								}).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger))
 							})
 
 							ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {

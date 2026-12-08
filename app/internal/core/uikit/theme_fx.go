@@ -182,13 +182,33 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 	p.NavTextSecondary = p.TextSecondary
 	p.NavTextMuted = p.TextMuted
 	p.NavActiveBg = p.Card
-	p.NavActiveBorder = p.Border
+	p.NavActiveBorder = s.Transparent
 	p.NavActiveText = p.Text
 	p.NavActiveAccent = p.Accent
 	p.NavHoverBg = p.SurfaceSub
 	p.NavDivider = p.Divider
 	p.NavBadgeBg = p.SurfaceSub
 	p.NavBadgeFg = p.TextMuted
+
+	// 全局统一收轻非默认主题的刚性不透明描边，改以细腻发丝线 + 色阶层次呈现现代通透质感
+	if id != "default" {
+		bAlpha := float32(0.58)
+		bsAlpha := float32(0.78)
+		if id == "smartisan" {
+			bAlpha = 0.78
+			bsAlpha = 0.88
+		}
+		if p.Border.A >= 240 {
+			p.Border = p.Border.Alpha(bAlpha)
+		}
+		if p.BorderStrong.A >= 240 {
+			p.BorderStrong = p.BorderStrong.Alpha(bsAlpha)
+		}
+		if p.Divider.A >= 240 {
+			p.Divider = p.Divider.Alpha(0.48)
+		}
+		p.NavDivider = p.Divider
+	}
 
 	white := s.RGB(255, 255, 255)
 	black := s.RGB(0, 0, 0)
@@ -197,18 +217,20 @@ func finalizeThemeMorphology(p Palette, id string) Palette {
 	case "default":
 		p.CardRadius = 11
 		p.ControlRadius = 7
+		p.CardShadowY = 2
+		p.CardShadowBlur = 6
 		if !p.Dark {
 			p.CanvasGradFrom = s.Hex("#EFF3F8")
 			p.CanvasGradTo = s.Hex("#E7ECF3")
-			p.Orb1 = s.RGBA(59, 130, 246, 0.06)
-			p.Orb2 = s.RGBA(14, 165, 233, 0.05)
+			p.Orb1 = s.RGBA(59, 130, 246, 0.05)
+			p.Orb2 = s.RGBA(14, 165, 233, 0.04)
 		} else {
-			p.CanvasGradFrom = s.Hex("#171D2B")
-			p.CanvasGradTo = s.Hex("#111622")
-			p.Orb1 = s.RGBA(96, 165, 250, 0.08)
-			p.Orb2 = s.RGBA(99, 102, 241, 0.06)
+			p.CanvasGradFrom = s.Hex("#161C29")
+			p.CanvasGradTo = s.Hex("#101520")
+			p.Orb1 = s.RGBA(96, 165, 250, 0.07)
+			p.Orb2 = s.RGBA(99, 102, 241, 0.05)
 			p.NavActiveBg = p.CardSelected
-			p.NavActiveBorder = p.AccentBorder
+			p.NavActiveBorder = s.Transparent
 			p.NavActiveAccent = p.AccentHover
 			p.NavBadgeBg = p.SurfaceSub
 			p.NavBadgeFg = p.TextSecondary
@@ -1011,7 +1033,7 @@ func StyleFloatingPanel(el ui.Element, p Palette, radius float32, drawer bool) u
 	attrs := []s.Attr{
 		s.Radius(radius),
 		s.BorderWidth(1),
-		s.BorderColor(p.BorderStrong),
+		s.BorderColor(p.Border),
 	}
 
 	switch {

@@ -23,7 +23,7 @@ func (m *Module) renderTerminalMonitorGrid(p uikit.Palette) {
 
 			ui.Icon(uikit.IconGrid).Style(uikit.SizeAttr(24, 24), style.TextColor(p.TextMuted))
 
-			ui.Text(i18n.T("t_termcmd_grid_empty_title")).Style(style.FontSize(13), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextSecondary))
+			ui.Text(i18n.T("t_termcmd_grid_empty_title")).Style(style.FontSize(p.FS(13)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextSecondary))
 			uikit.RenderPrimaryAction(p, "grid-empty-batch", uikit.IconLayers, i18n.T("t_termcmd_action_batch_split"), func() {
 				m.OpenNewTaskModal(m.activeTerminalProjectID(), true)
 			})
@@ -164,7 +164,7 @@ func (m *Module) renderTerminalGridCell(p uikit.Palette, sess *terminalSession, 
 				m.mainRev.Track()
 				m.sidebarRev.Track()
 				return sess.displayTitle()
-			}).Style(style.FontSize(11.5), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+			}).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
 
 			type gridHdrStatusKey struct {
 				wtBranch string
@@ -222,7 +222,7 @@ func (m *Module) renderTerminalGridCell(p uikit.Palette, sess *terminalSession, 
 
 		if ap == nil {
 			ui.Column().Style(style.Grow(1), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
-				ui.Text(i18n.T("t_termcmd_grid_pane_not_ready")).Style(style.FontSize(11.5), style.TextColor(p.TextMuted))
+				ui.Text(i18n.T("t_termcmd_grid_pane_not_ready")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextMuted))
 			})
 			return
 		}
@@ -270,7 +270,7 @@ func (m *Module) renderTerminalServiceDrawer(p uikit.Palette) {
 	).Children(func() {
 		ui.Row().Unselectable().Style(style.Height(33), style.NoShrink(true), style.Padding(0, 8), style.Gap(5), style.Background(p.Card), style.BorderColor(p.Divider), style.Align(style.Center), style.BorderWidth(0, 0, 1, 0)).Children(func() {
 			ui.Icon(uikit.IconBottomPanel).Style(uikit.SizeAttr(12.5, 12.5), style.TextColor(p.Accent), style.NoShrink(true))
-			ui.Text(i18n.T("t_termcmd_drawer_title")).Style(style.FontSize(11.5), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.NoShrink(true), style.SingleLine(true))
+			ui.Text(i18n.T("t_termcmd_drawer_title")).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.NoShrink(true), style.SingleLine(true))
 
 			type svcTabsKey struct {
 				svcHash     uint64
@@ -320,7 +320,7 @@ func (m *Module) renderTerminalServiceDrawer(p uikit.Palette) {
 								fg = p.Text
 							}
 
-							ui.Text(firstNonEmpty(svc.AutoTitle, svc.displayTitle())).Style(style.FontSize(11), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(fg), style.SingleLine(true))
+							ui.Text(firstNonEmpty(svc.AutoTitle, svc.displayTitle())).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(fg), style.SingleLine(true))
 							cls := ui.ButtonBase().Key("svctab-x-"+svc.ID).Style(
 								uikit.SizeAttr(15, 15), style.Radius(4), style.Align(style.Center), style.Justify(style.Center),
 								style.Cursor(style.CursorPointer), style.Hover(style.Background(p.DangerSoft)),
@@ -351,7 +351,7 @@ func (m *Module) renderTerminalServiceDrawer(p uikit.Palette) {
 			).Label(i18n.T("t_termcmd_drawer_start_tip"))
 			addSvcBtn.Children(func() {
 				ui.Icon(uikit.IconPlus).Style(uikit.SizeAttr(10.5, 10.5), style.TextColor(p.TextSecondary))
-				ui.Text(i18n.T("t_termcmd_drawer_start_btn")).Style(style.FontSize(10.5), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextSecondary), style.SingleLine(true))
+				ui.Text(i18n.T("t_termcmd_drawer_start_btn")).Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextSecondary), style.SingleLine(true))
 			})
 			addSvcBtn.Menu(func(menu *ui.Menu) {
 				hasAny := false
@@ -437,7 +437,7 @@ func (m *Module) renderTerminalServiceDrawer(p uikit.Palette) {
 						}
 					}
 					return ""
-				}).Style(style.FontSize(11), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Warning), style.Grow(1))
+				}).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Warning), style.Grow(1))
 				uikit.RenderPillButton(p, "svcexit-rst", uikit.IconRefresh, i18n.T("t_termcmd_drawer_restart_btn"), false, func() {
 					if activeSvc := m.activeServiceSession(); activeSvc != nil {
 						m.StartProjectServiceAsync(activeSvc.ProjectID, activeSvc.ServiceID, true)
@@ -518,7 +518,7 @@ func (m *Module) renderTerminalServiceDrawer(p uikit.Palette) {
 func (m *Module) renderEmptyServiceDrawerBody(p uikit.Palette) {
 	ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Padding(14, 18), style.Gap(10), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
 
-		ui.Text(i18n.T("t_termcmd_drawer_empty_hint")).Style(style.FontSize(11.5), style.TextColor(p.TextSecondary))
+		ui.Text(i18n.T("t_termcmd_drawer_empty_hint")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary))
 		ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
 			for _, w := range m.ws.Workspaces {
 				proj := w
@@ -561,14 +561,14 @@ func (m *Module) renderTerminalTaskModal(p uikit.Palette) {
 				}
 			}))
 
-			ui.Box().Key("term-task-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
-				card := ui.Column().Key("term-task-card").Selectable().Style(style.Width(modalW), style.MaxHeight(720), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 40, Spread: 0, Color: p.ShadowDrawer})).
+			ui.Box().Key("term-task-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(0), style.Padding(10, 16, 14, 16), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
+				card := ui.Column().Key("term-task-card").Selectable().Style(style.Width(modalW), style.MaxWidth(style.Percent(100)), style.MaxHeight(uikit.OverlayMaxHeightFunc(c, 720, 24)), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 40, Spread: 0, Color: p.ShadowDrawer})).
 					Modal().Role(ui.RoleDialog).Label(i18n.T("t_termcmd_task_modal_dialog_label"))
 
 					card.Children(func() {
 						ui.Row().Style(style.Height(46), style.Padding(0, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
 							ui.Icon(uikit.IconBolt).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent))
-							ui.Text(i18n.T("t_termcmd_task_modal_title")).Style(style.FontSize(13.5), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+							ui.Text(i18n.T("t_termcmd_task_modal_title")).Style(style.FontSize(p.FS(13.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
 							ui.Spacer()
 							renderToggleChipReactive(p, "ttask-mode-single",
 								func() string { return i18n.T("t_termcmd_task_modal_mode_single") },
@@ -684,7 +684,7 @@ func (m *Module) renderTerminalTaskModal(p uikit.Palette) {
 												} else {
 													ui.Icon(uikit.IconTerminal).Style(uikit.SizeAttr(12.5, 12.5), style.TextColor(p.TextSecondary))
 												}
-												ui.Text(pr.ShortLabel).Style(style.FontSize(11.5), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(func() style.Color {
+												ui.Text(pr.ShortLabel).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(func() style.Color {
 													if isAct() {
 														return p.Accent
 													}
@@ -743,7 +743,7 @@ func (m *Module) renderTerminalTaskModal(p uikit.Palette) {
 													}).
 													Key("ttask-title-inp").
 													Label(i18n.T("t_termcmd_task_modal_title_a11y")).
-													Style(style.Grow(1), style.MinWidth(0), style.FontSize(12.5), style.TextColor(p.Text))
+													Style(style.Grow(1), style.MinWidth(0), style.FontSize(p.FS(12.5)), style.TextColor(p.Text))
 											})
 										})
 										if !fm.isShell {
@@ -754,7 +754,7 @@ func (m *Module) renderTerminalTaskModal(p uikit.Palette) {
 														Placeholder(i18n.T("t_termcmd_task_modal_prompt_placeholder")).
 														Key("ttask-prompt-area").
 														Label(i18n.T("t_termcmd_task_modal_prompt_a11y")).
-														Style(style.Width(style.Fill), style.Height(style.Fill), style.FontSize(12), style.TextColor(p.Text))
+														Style(style.Width(style.Fill), style.Height(style.Fill), style.FontSize(p.FS(12)), style.TextColor(p.Text))
 												})
 											})
 										}
@@ -779,11 +779,11 @@ func (m *Module) renderTerminalTaskModal(p uikit.Palette) {
 													Placeholder(i18n.T("t_termcmd_task_modal_batch_placeholder")).
 													Key("ttask-batch-area").
 													Label(i18n.T("t_termcmd_task_modal_batch_a11y")).
-													Style(style.Width(style.Fill), style.Height(style.Fill), style.FontSize(12), style.TextColor(p.Text))
+													Style(style.Width(style.Fill), style.Height(style.Fill), style.FontSize(p.FS(12)), style.TextColor(p.Text))
 											})
 											ui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
-												ui.Text(i18n.T("t_termcmd_task_modal_autogrid_text")).Style(style.FontSize(12), style.TextColor(p.Text), style.Grow(1))
-												ui.Switch(uikit.BindBool(&tm.AutoGrid), i18n.T("t_termcmd_task_modal_autogrid_label")).Key("ttask-autogrid")
+												ui.Text(i18n.T("t_termcmd_task_modal_autogrid_text")).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text), style.Grow(1))
+												ui.Switch(uikit.BindBool(&tm.AutoGrid), "").Key("ttask-autogrid").Label(i18n.T("t_termcmd_task_modal_autogrid_label"))
 											})
 										})
 									}
@@ -793,10 +793,10 @@ func (m *Module) renderTerminalTaskModal(p uikit.Palette) {
 									ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
 										ui.Icon(uikit.IconLayers).Style(uikit.SizeAttr(13.5, 13.5), style.TextColor(p.Accent), style.NoShrink(true))
 										ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
-											ui.Text(i18n.T("t_termcmd_task_modal_wt_title")).Style(style.FontSize(12), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
-											ui.Text(i18n.T("t_termcmd_task_modal_wt_hint")).Style(style.FontSize(10.5), style.TextColor(p.TextMuted))
+											ui.Text(i18n.T("t_termcmd_task_modal_wt_title")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
+											ui.Text(i18n.T("t_termcmd_task_modal_wt_hint")).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted))
 										})
-										ui.Switch(uikit.BindBool(&tm.UseWorktree, func(bool) { m.bumpModal() }), i18n.T("t_termcmd_task_modal_wt_title")).Key("ttask-use-wt")
+										ui.Switch(uikit.BindBool(&tm.UseWorktree, func(bool) { m.bumpModal() }), "").Key("ttask-use-wt").Label(i18n.T("t_termcmd_task_modal_wt_title"))
 									})
 
 									ui.Show(func() bool {
@@ -805,12 +805,12 @@ func (m *Module) renderTerminalTaskModal(p uikit.Palette) {
 									}, func() {
 										ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
 										ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
-											ui.Text(i18n.T("t_termcmd_task_modal_wt_copy_env")).Style(style.FontSize(11.5), style.TextColor(p.TextSecondary), style.Grow(1))
-											ui.Switch(uikit.BindBool(&tm.WorktreeCopyEnv), i18n.T("t_termcmd_task_modal_wt_copy_env")).Key("ttask-wt-copy-env")
+											ui.Text(i18n.T("t_termcmd_task_modal_wt_copy_env")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary), style.Grow(1))
+											ui.Switch(uikit.BindBool(&tm.WorktreeCopyEnv), "").Key("ttask-wt-copy-env").Label(i18n.T("t_termcmd_task_modal_wt_copy_env"))
 										})
 										ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
-											ui.Text(i18n.T("t_termcmd_task_modal_wt_port_offset")).Style(style.FontSize(11.5), style.TextColor(p.TextSecondary), style.Grow(1))
-											ui.Switch(uikit.BindBool(&tm.WorktreePortOffset), i18n.T("t_termcmd_task_modal_wt_port_offset")).Key("ttask-wt-port-off")
+											ui.Text(i18n.T("t_termcmd_task_modal_wt_port_offset")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary), style.Grow(1))
+											ui.Switch(uikit.BindBool(&tm.WorktreePortOffset), "").Key("ttask-wt-port-off").Label(i18n.T("t_termcmd_task_modal_wt_port_offset"))
 										})
 									})
 								})
@@ -818,10 +818,10 @@ func (m *Module) renderTerminalTaskModal(p uikit.Palette) {
 								ui.Row().Key("ttask-sanitize-card").Style(style.Width(style.Fill), style.Padding(10, 12), style.Gap(8), style.Radius(8), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border), style.Align(style.Center)).Children(func() {
 									ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(13.5, 13.5), style.TextColor(p.Accent), style.NoShrink(true))
 									ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
-										ui.Text(i18n.T("t_termcmd_task_modal_sanitize_title")).Style(style.FontSize(12), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
-										ui.Text(i18n.T("t_termcmd_task_modal_sanitize_hint")).Style(style.FontSize(10.5), style.TextColor(p.TextMuted))
+										ui.Text(i18n.T("t_termcmd_task_modal_sanitize_title")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
+										ui.Text(i18n.T("t_termcmd_task_modal_sanitize_hint")).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted))
 									})
-									ui.Switch(uikit.BindBool(&tm.SanitizeEnv), i18n.T("t_termcmd_task_modal_sanitize_title")).Key("ttask-sanitize-env")
+									ui.Switch(uikit.BindBool(&tm.SanitizeEnv), "").Key("ttask-sanitize-env").Label(i18n.T("t_termcmd_task_modal_sanitize_title"))
 								})
 
 								ui.Show(func() bool {
@@ -831,7 +831,7 @@ func (m *Module) renderTerminalTaskModal(p uikit.Palette) {
 									ui.Text(func() string {
 										m.modalRev.Track()
 										return tm.ErrMsg
-									}).Style(style.FontSize(11.5), style.TextColor(p.Danger))
+									}).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Danger))
 								})
 							})
 						})
@@ -858,7 +858,7 @@ func (m *Module) renderTerminalTaskModal(p uikit.Palette) {
 									i18n.T("t_termcmd_task_modal_cmd_shell"),
 								)
 								return i18n.Tf("t_termcmd_task_modal_cmd_preview", i18n.Args{"cmd": cmdHint})
-							}).Style(style.FontSize(11), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
+							}).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
 
 							uikit.RenderPillButton(p, "ttask-cancel", nil, i18n.T("t_terminal_action_cancel"), false, func() {
 								if !tm.Launching {
@@ -931,7 +931,7 @@ func (m *Module) renderTerminalProjectModal(p uikit.Palette) {
 					card.Children(func() {
 						ui.Row().Style(style.Height(44), style.Padding(0, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
 							ui.Icon(uikit.IconFolderPlus).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent))
-							ui.Text(title).Style(style.FontSize(13.5), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
+							ui.Text(title).Style(style.FontSize(p.FS(13.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
 							uikit.RenderIconButton(p, "close-tproj", uikit.IconClose, i18n.T("t_terminal_action_close"), false, func() {
 								pm.Open = false
 								m.bumpModal()
@@ -973,7 +973,7 @@ func (m *Module) renderTerminalProjectModal(p uikit.Palette) {
 												Placeholder(`D:\code\ssx\my_project`).
 												Key("tproj-windir").
 												Label(i18n.T("t_termcmd_proj_modal_win_dir_a11y")).
-												Style(style.Grow(1), style.MinWidth(0), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.FontSize(11.5), style.TextColor(p.Text)).
+												Style(style.Grow(1), style.MinWidth(0), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.FontSize(p.FS(11.5)), style.TextColor(p.Text)).
 												Direction(ui.LeftToRight)
 										})
 									uikit.RenderPillButton(p, "tproj-browse", uikit.IconFolder, i18n.T("t_termcmd_proj_modal_browse_btn"), false, func() {
@@ -1040,7 +1040,7 @@ func (m *Module) renderTerminalProjectModal(p uikit.Palette) {
 									ui.Text(func() string {
 										m.modalRev.Track()
 										return pm.ErrMsg
-									}).Style(style.FontSize(11.5), style.TextColor(p.Danger))
+									}).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Danger))
 								})
 							})
 						})
@@ -1089,7 +1089,7 @@ func (m *Module) renderTerminalServiceModal(p uikit.Palette) {
 					card.Children(func() {
 						ui.Row().Style(style.Height(44), style.Padding(0, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
 							ui.Icon(uikit.IconBottomPanel).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent))
-							ui.Text(title).Style(style.FontSize(13.5), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
+							ui.Text(title).Style(style.FontSize(p.FS(13.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
 							uikit.RenderIconButton(p, "close-tsvc", uikit.IconClose, i18n.T("t_terminal_action_close"), false, func() {
 								sm.Open = false
 								m.bumpModal()
@@ -1134,7 +1134,7 @@ func (m *Module) renderTerminalServiceModal(p uikit.Palette) {
 									ui.Text(i18n.T("t_termcmd_svc_modal_autostart_label")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
 									ui.Text(i18n.T("t_termcmd_svc_modal_autostart_hint")).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted))
 								})
-								ui.Switch(uikit.BindBool(&sm.AutoStart), i18n.T("t_termcmd_svc_modal_autostart_label")).Key("tsvc-autostart")
+								ui.Switch(uikit.BindBool(&sm.AutoStart), "").Key("tsvc-autostart").Label(i18n.T("t_termcmd_svc_modal_autostart_label"))
 							})
 
 							ui.Show(func() bool {
@@ -1144,7 +1144,7 @@ func (m *Module) renderTerminalServiceModal(p uikit.Palette) {
 								ui.Text(func() string {
 									m.modalRev.Track()
 									return sm.ErrMsg
-								}).Style(style.FontSize(11.5), style.TextColor(p.Danger))
+								}).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Danger))
 							})
 						})
 
@@ -1196,7 +1196,7 @@ func (m *Module) renderTerminalArchiveModal(p uikit.Palette) {
 							ui.Text(func() string {
 								m.modalRev.Track()
 								return am.Item.Title
-							}).Style(style.FontSize(13.5), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+							}).Style(style.FontSize(p.FS(13.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
 							ui.Show(func() bool {
 								m.modalRev.Track()
 								return am.Item.ProjectName != ""
@@ -1231,7 +1231,7 @@ func (m *Module) renderTerminalArchiveModal(p uikit.Palette) {
 								ui.Text(func() string {
 									m.modalRev.Track()
 									return i18n.Tf("t_termcmd_archive_meta_dir", i18n.Args{"dir": am.Item.WorkDir})
-								}).Style(style.FontSize(11), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
+								}).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
 							})
 							ui.Show(func() bool {
 								m.modalRev.Track()
@@ -1240,7 +1240,7 @@ func (m *Module) renderTerminalArchiveModal(p uikit.Palette) {
 								ui.Text(func() string {
 									m.modalRev.Track()
 									return i18n.Tf("t_termcmd_archive_meta_cmd", i18n.Args{"cmd": am.Item.Command})
-								}).Style(style.FontSize(11), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted)).Direction(ui.LeftToRight)
+								}).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted)).Direction(ui.LeftToRight)
 							})
 							ui.Show(func() bool {
 								m.modalRev.Track()
@@ -1249,7 +1249,7 @@ func (m *Module) renderTerminalArchiveModal(p uikit.Palette) {
 								ui.Text(func() string {
 									m.modalRev.Track()
 									return i18n.Tf("t_termcmd_archive_meta_archived_at", i18n.Args{"time": am.Item.ArchivedAt})
-								}).Style(style.FontSize(11), style.TextColor(p.TextMuted))
+								}).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted))
 							})
 						})
 
@@ -1264,7 +1264,7 @@ func (m *Module) renderTerminalArchiveModal(p uikit.Palette) {
 										return i18n.T("t_termcmd_archive_empty_body")
 									}
 									return body
-								}).Style(style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.FontSize(11.5), style.TextColor(p.Text)).Direction(ui.LeftToRight)
+								}).Style(style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.FontSize(p.FS(11.5)), style.TextColor(p.Text)).Direction(ui.LeftToRight)
 							})
 						})
 
@@ -1328,7 +1328,7 @@ func renderTermProfileChip(p uikit.Palette, key string, pr termkit.Profile, acti
 	}
 	btn.Children(func() {
 		uikit.RenderShellProfileIcon(p, pr.Kind, pr.Name, pr.Program, pr.OSFamily, 13, fg)
-		ui.Text(pr.Name).Style(style.FontSize(11.5), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(fg), style.SingleLine(true))
+		ui.Text(pr.Name).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(fg), style.SingleLine(true))
 	})
 	if len(onClick) > 0 && onClick[0] != nil {
 		btn.OnClick(uikit.Action(onClick[0]))

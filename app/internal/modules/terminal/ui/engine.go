@@ -1649,6 +1649,43 @@ func buildDemoTerminalLines(prof termkit.Profile, spec termkit.LaunchSpec, comma
 	return lines
 }
 
+// adaptSplitWorkDirForProfile 在跨环境分屏（如 Windows ⇄ WSL）时自动转换当前工作目录，保持在同一项目目录打开。
+func adaptSplitWorkDirForProfile(workDir string, prof termkit.Profile, targetEnv envscan.Environment, srcDistro string) string {
+	d := strings.TrimSpace(workDir)
+	if d == "" {
+		return ""
+	}
+	targetIsWSL := isWSLTermProfile(prof) || targetEnv.Kind == envscan.KindWSL
+	if targetIsWSL {
+		if _, unixPath, ok := envscan.ToWSLUnixPath(d); ok {
+			return unixPath
+		}
+		if strings.HasPrefix(d, "/") {
+			return d
+		}
+		if wslDir, ok := termkit.WindowsToWSLPath(d); ok {
+			return wslDir
+		}
+		return d
+	}
+	if _, unixPath, ok := envscan.ToWSLUnixPath(d); ok {
+		if win, ok := termkit.WSLToWindowsPath(unixPath); ok {
+			return win
+		}
+		return d
+	}
+	if strings.HasPrefix(d, "/") {
+		if win, ok := termkit.WSLToWindowsPath(d); ok {
+			return win
+		}
+		distro := strings.TrimSpace(srcDistro)
+		if distro != "" && !strings.ContainsAny(distro, `/\`) {
+			return `\\wsl.localhost\` + distro + strings.ReplaceAll(d, "/", `\`)
+		}
+	}
+	return d
+}
+
 // SplitActiveTerminalPane 按左右或上下方向拆分当前会话中的活跃窗格
 func (m *Module) SplitActiveTerminalPane(axis termkit.SplitAxis, profileID string) error {
 	sess := m.activeTerminalSession()
@@ -1667,8 +1704,13 @@ func (m *Module) SplitActiveTerminalPane(axis termkit.SplitAxis, profileID strin
 			prof = found
 		}
 	}
+	env := cur.Env
+	if prof.ID != cur.Profile.ID {
+		env = m.findEnvForProfile(prof, prof.Distro)
+	}
+	targetDir := adaptSplitWorkDirForProfile(cur.currentDir(), prof, env, firstNonEmpty(cur.Profile.Distro, cur.Env.Distro))
 
-	newPane, err := m.createTerminalPane(sess.ID, prof, cur.currentDir(), "", cur.Env, "")
+	newPane, err := m.createTerminalPane(sess.ID, prof, targetDir, "", env, "")
 	if err != nil {
 		return err
 	}
@@ -1736,7 +1778,7 @@ func (m *Module) CloseNativeTerminalPane(sessID, paneID string) {
 			sess.ActivePaneID = ids[0]
 			m.syncSessionSearchToActivePane(sess)
 			if p := sess.Panes[sess.ActivePaneID]; p != nil {
-				p.ViewHandle.Focus()
+				p.requestFocus()
 			}
 		}
 	}
@@ -1818,7 +1860,7 @@ func (m *Module) CloseTerminalSession(sessID string) {
 			}
 			m.ws.ActiveSessionID = m.ws.Sessions[idx].ID
 			if ap := m.ws.Sessions[idx].activePane(); ap != nil {
-				ap.ViewHandle.Focus()
+				ap.requestFocus()
 			}
 		}
 	}
@@ -1967,7 +2009,7 @@ func (m *Module) SelectTerminalSession(sessID string) {
 		m.ensureSessionInGrid(sess.ID)
 	}
 	if ap := sess.activePane(); ap != nil {
-		ap.ViewHandle.Focus()
+		ap.requestFocus()
 	}
 }
 

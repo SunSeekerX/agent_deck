@@ -183,7 +183,9 @@ func TestHistoryMissingVersionKeepsSummaryAndOtherFilesAccessible(t *testing.T) 
 			})
 		}, 800, 500)
 		tt.Frame()
-		if !tt.HasExactText(i18n.T(full.ErrKey)) || !tt.HasExactText(rec.DiffPreview) || !tt.HasExactText("created.json") {
+		summaryShown := ctrl.historySummaryEditor != nil && ctrl.historySummaryEditor.Buffer != nil && ctrl.historySummaryEditor.Buffer.String() == rec.DiffPreview
+		_, edMounted := tt.Find("Code editor")
+		if !tt.HasExactText(i18n.T(full.ErrKey)) || !summaryShown || !edMounted || !tt.HasExactText("created.json") {
 			t.Fatal("missing version must preserve summary, explanation and file switching")
 		}
 		if dir := os.Getenv("CAPTURE_HISTORY_COMPLETION_DIR"); dir != "" {

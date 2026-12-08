@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const pkgPath = path.resolve(scriptDir, '..', '..', 'package.json')
+const goVerPath = path.resolve(scriptDir, '..', 'internal', 'core', 'updater', 'version.go')
 const raw = await readFile(pkgPath, 'utf8')
 const pkg = JSON.parse(raw)
 const currentRaw = String(pkg.version || '1').trim().replace(/^v/i, '')
@@ -28,4 +29,16 @@ if (cmd === 'set') {
 const next = String(nextNum)
 pkg.version = next
 await writeFile(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
-console.log(`[agent_deck] version: v${currentRaw} -> v${next} (${pkgPath})`)
+
+// 同步更新 Go 源码中默认 BuildVersion，确保本地 npm run dev / go run 与 package.json 版本始终一致
+const goRaw = await readFile(goVerPath, 'utf8')
+const verRe = /^(\s*BuildVersion\s*=\s*)"[^"]*"/m
+if (!verRe.test(goRaw)) {
+  throw new Error(`未在 ${goVerPath} 中找到 BuildVersion 默认定义`)
+}
+const goNext = goRaw.replace(verRe, `$1"${next}"`)
+if (goNext !== goRaw) {
+  await writeFile(goVerPath, goNext, 'utf8')
+}
+
+console.log(`[agent_deck] version: v${currentRaw} -> v${next} (${pkgPath}, ${goVerPath})`)

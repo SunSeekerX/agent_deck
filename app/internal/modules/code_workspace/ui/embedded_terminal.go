@@ -351,8 +351,8 @@ type embeddedTermState struct {
 	LinkConfirm         terminalLinkConfirmState
 	Sessions            []*embeddedTermSession
 	ActiveSessionID     string
+	TearOutWindows      map[string]*wsTearOutEntry
 	Workspaces          []termkit.ProjectWorkspace
-	WorkspacesPath      string
 	NextSeq             int
 	LibErr              string
 	ExternalLauncher    func(opts registry.ExternalWTOptions) error
@@ -369,12 +369,7 @@ func (m *Module) initEmbeddedTerminalState() {
 	}
 	m.refreshTerminalProfiles()
 	if !m.isDemo() {
-		if p := m.terminalWorkspacesFilePath(); p != "" {
-			m.term.WorkspacesPath = p
-			if list, err := termkit.LoadWorkspaces(p); err == nil {
-				m.term.Workspaces = list
-			}
-		}
+		// 工作台的文件夹-项目索引完全基于 m.codeWS.Data.Folders 在内存中派生，不再读写原生终端的 terminal_workspaces.json。
 		if p := m.customSchemesFilePath(); p != "" {
 			if schemes, err := termkit.LoadCustomSchemes(p); err == nil {
 				m.term.CustomSchemes = schemes
@@ -396,16 +391,6 @@ func (m *Module) reloadCustomTerminalSchemes() {
 			m.term.ThemeCache.Invalidate()
 		}
 	}
-}
-
-func (m *Module) terminalWorkspacesFilePath() string {
-	if p := strings.TrimSpace(m.cfgPath()); p != "" {
-		return filepath.Join(filepath.Dir(p), "terminal_workspaces.json")
-	}
-	if d := strings.TrimSpace(m.dataDir()); d != "" {
-		return filepath.Join(d, "config", "terminal_workspaces.json")
-	}
-	return ""
 }
 
 func (m *Module) customSchemesFilePath() string {
@@ -690,6 +675,9 @@ func (m *Module) findTerminalSession(sessID string) *embeddedTermSession {
 			return s
 		}
 	}
+	if entry := m.term.TearOutWindows[sessID]; entry != nil && entry.Session != nil {
+		return entry.Session
+	}
 	return nil
 }
 
@@ -743,29 +731,6 @@ func (m *Module) nextUniqueProjectID(name string) string {
 			return cand
 		}
 	}
-}
-
-func (m *Module) saveTerminalWorkspacesAsync() {
-	if !m.writable() || m.isDemo() {
-		return
-	}
-	path := m.term.WorkspacesPath
-	if path == "" {
-		path = m.terminalWorkspacesFilePath()
-		m.term.WorkspacesPath = path
-	}
-	if path == "" {
-		return
-	}
-	copied := make([]termkit.ProjectWorkspace, len(m.term.Workspaces))
-	for i, w := range m.term.Workspaces {
-		wc := w
-		wc.Services = append([]termkit.ServiceSpec(nil), w.Services...)
-		copied[i] = wc
-	}
-	go func() {
-		_ = termkit.SaveWorkspacesAtomic(path, copied)
-	}()
 }
 
 func (m *Module) defaultAgentProfileForProject(proj termkit.ProjectWorkspace) termkit.Profile {
@@ -1750,7 +1715,7 @@ func (m *Module) closeNativeTerminalPane(sessID, paneID string) {
 		if len(ids) > 0 {
 			sess.setActivePaneID(ids[0])
 			if p := sess.Panes[sess.ActivePaneID]; p != nil {
-				p.ViewHandle.Focus()
+				p.requestFocus()
 			}
 		}
 	}
@@ -1766,6 +1731,25 @@ func (m *Module) closeTerminalSession(sessID string) {
 		}
 	}
 	if idx < 0 {
+		if entry := m.term.TearOutWindows[sessID]; entry != nil {
+			delete(m.term.TearOutWindows, sessID)
+			if entry.Session != nil {
+				for _, p := range entry.Session.Panes {
+					if p != nil && p.Term != nil {
+						_ = p.Term.Close()
+						p.Term = nil
+					}
+				}
+			}
+			if entry.Window != nil && !entry.Window.IsDestroyed() {
+				entry.Closing = true
+				entry.Window.Destroy()
+			}
+			m.syncWorkspaceTaskbarProgress()
+			m.syncTickNeedFlags()
+			m.termRev.Bump()
+			m.dockRev.Bump()
+		}
 		return
 	}
 	sess := m.term.Sessions[idx]
@@ -1788,7 +1772,7 @@ func (m *Module) closeTerminalSession(sessID string) {
 			}
 			m.term.ActiveSessionID = m.term.Sessions[idx].ID
 			if ap := m.term.Sessions[idx].activePane(); ap != nil {
-				ap.ViewHandle.Focus()
+				ap.requestFocus()
 			}
 		}
 	}
@@ -1926,7 +1910,7 @@ func (m *Module) selectTerminalSession(sessID string) {
 	sess.LastActiveAt = time.Now()
 	m.markSessionSeen(sess)
 	if ap := sess.activePane(); ap != nil {
-		ap.ViewHandle.Focus()
+		ap.requestFocus()
 	}
 }
 
@@ -2591,6 +2575,10 @@ func (m *Module) executeCustomEmbeddedKeybinding(
 }
 
 func (m *Module) splitEmbeddedOrDockPane(sess *embeddedTermSession, pane *embeddedTermPane, axis termkit.SplitAxis) {
+	m.splitEmbeddedOrDockPaneWithTarget(sess, pane, axis, "", "")
+}
+
+func (m *Module) splitEmbeddedOrDockPaneWithTarget(sess *embeddedTermSession, pane *embeddedTermPane, axis termkit.SplitAxis, target, agentID string) {
 	if sess == nil {
 		return
 	}
@@ -2601,12 +2589,12 @@ func (m *Module) splitEmbeddedOrDockPane(sess *embeddedTermSession, pane *embedd
 		}
 		if m.codeWS.DockPlacement[hostID] == "bottom" {
 			if z := m.findDockBottomZoneByPane(hostID); z != nil {
-				m.splitDockBottomZone(z.ID)
+				m.splitDockBottomZoneWith(z.ID, target, agentID)
 				return
 			}
 		}
 	}
-	if err := m.splitEmbeddedTerminalPane(sess, pane, axis); err != nil {
+	if err := m.splitEmbeddedTerminalPaneWithTarget(sess, pane, axis, target, agentID); err != nil {
 		titleKey := "t_terminal_toast_split_h_failed"
 		if axis == termkit.SplitVertical {
 			titleKey = "t_terminal_toast_split_v_failed"
@@ -2616,6 +2604,10 @@ func (m *Module) splitEmbeddedOrDockPane(sess *embeddedTermSession, pane *embedd
 }
 
 func (m *Module) splitEmbeddedTerminalPane(sess *embeddedTermSession, cur *embeddedTermPane, axis termkit.SplitAxis) error {
+	return m.splitEmbeddedTerminalPaneWithTarget(sess, cur, axis, "", "")
+}
+
+func (m *Module) splitEmbeddedTerminalPaneWithTarget(sess *embeddedTermSession, cur *embeddedTermPane, axis termkit.SplitAxis, target, agentID string) error {
 	if sess == nil {
 		return i18n.NewError("t_terminal_err_session_not_found", "Terminal session not found", nil, nil)
 	}
@@ -2625,7 +2617,71 @@ func (m *Module) splitEmbeddedTerminalPane(sess *embeddedTermSession, cur *embed
 	if cur == nil {
 		return i18n.NewError("t_terminal_err_no_pane_to_split", "No active terminal pane to split", nil, nil)
 	}
-	newPane, err := m.createTerminalPaneWithOptsAndEnv(sess.ID, cur.Profile, cur.currentDir(), "", cur.Env, "", cur.LaunchOpts, cur.ExtraEnv, "")
+
+	srcProf := cur.Profile
+	srcEnv := cur.Env
+	prof := cur.Profile
+	env := cur.Env
+	workDir := cur.currentDir()
+	command := ""
+	initialTitle := ""
+	launchOpts := cur.LaunchOpts
+
+	if strings.TrimSpace(target) != "" {
+		resolvedProf, isWSL, resolvedEnv, err := m.workspaceResolveTerminalTarget(target)
+		if err != nil {
+			return err
+		}
+		prof = resolvedProf
+		env = resolvedEnv
+		if workDir != "" {
+			if isWSL {
+				if _, unixPath, ok := envscan.ToWSLUnixPath(workDir); ok {
+					workDir = unixPath
+				} else if wslDir, ok := termkit.WindowsToWSLPath(workDir); ok {
+					workDir = wslDir
+				}
+			} else {
+				winEnv := env
+				if winEnv.Distro == "" {
+					srcDistro := firstNonEmpty(srcProf.Distro, srcEnv.Distro, sess.Profile.Distro, sess.Env.Distro)
+					if srcDistro == "" && srcEnv.HomeDir != "" {
+						srcDistro, _, _ = envscan.ToWSLUnixPath(srcEnv.HomeDir)
+					}
+					if srcDistro == "" {
+						if af := m.activeCodeFolder(); af != nil {
+							srcDistro, _, _ = envscan.ToWSLUnixPath(af.Path)
+						}
+					}
+					winEnv.Distro = srcDistro
+				}
+				workDir = resolveSafeWindowsWorkDir(workDir, winEnv)
+			}
+		}
+		if !isWSL && m.confirmCompatibleWindowsShell(prof, workDir, func(profileID string) {
+			if err := m.splitEmbeddedTerminalPaneWithTarget(sess, cur, axis, "profile:"+profileID, agentID); err != nil {
+				titleKey := "t_terminal_toast_split_h_failed"
+				if axis == termkit.SplitVertical {
+					titleKey = "t_terminal_toast_split_v_failed"
+				}
+				m.toast(i18n.T(titleKey), i18n.FormatError(err), "error")
+			}
+		}) {
+			return nil
+		}
+	}
+	if aid := strings.TrimSpace(agentID); aid != "" && aid != "shell" {
+		preset := termkit.FindAgentPreset(aid)
+		if preset.Command != "" {
+			command = preset.Command
+		}
+		if preset.ShortLabel != "" {
+			initialTitle = preset.ShortLabel
+		}
+		launchOpts.SanitizeAgentID = aid
+	}
+
+	newPane, err := m.createTerminalPaneWithOptsAndEnv(sess.ID, prof, workDir, command, env, initialTitle, launchOpts, cur.ExtraEnv, "")
 	if err != nil {
 		return err
 	}
@@ -3119,7 +3175,7 @@ func (m *Module) renderTerminalPaneView(p uikit.Palette, sess *embeddedTermSessi
 						msg = i18n.Tf("t_terminal_pane_start_failed", i18n.Args{"err": pk.errMsg})
 					}
 
-					ui.Text(msg).Style(style.FontSize(11.5), style.FontWeight(style.Weight(p.FW(500))), style.TextColor(p.Warning), style.Grow(1), style.SingleLine(true))
+					ui.Text(msg).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(500))), style.TextColor(p.Warning), style.Grow(1), style.SingleLine(true))
 					uikit.RenderPillButton(p, "prestart-"+pane.ID, uikit.IconRefresh, i18n.T("t_term_btn_restart_keep"), false, func() {
 						if err := m.restartTerminalPane(sess.ID, pane.ID); err != nil {
 							m.toast(i18n.T("t_terminal_toast_restart_failed_short"), i18n.FormatError(err), "error")
@@ -3181,6 +3237,11 @@ func (m *Module) renderTerminalPaneView(p uikit.Palette, sess *embeddedTermSessi
 						m.cfg().Terminal, termFg, p.Dark,
 						pane.ScrollbarTracker, &m.term.ScrollbarThemeCache, nil,
 					)
+					ui.OnCleanup(func() {
+						if pane.ViewHandle == tv {
+							pane.ViewHandle = ui.Element{}
+						}
+					})
 					if pane.PendingFocus {
 						pane.PendingFocus = false
 						tv.AutoFocus()
@@ -3307,7 +3368,7 @@ func (m *Module) renderDemoTerminalCanvas(p uikit.Palette, pane *embeddedTermPan
 
 		if pane.ErrorMsg != "" {
 
-			ui.Text(i18n.Tf("t_terminal_demo_error_line", i18n.Args{"err": pane.ErrorMsg})).Style(style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.FontSize(12), style.TextColor(p.Danger)).Direction(ui.LeftToRight)
+			ui.Text(i18n.Tf("t_terminal_demo_error_line", i18n.Args{"err": pane.ErrorMsg})).Style(style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.FontSize(p.FS(12)), style.TextColor(p.Danger)).Direction(ui.LeftToRight)
 		}
 	})
 }

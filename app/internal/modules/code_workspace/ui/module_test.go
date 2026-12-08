@@ -291,8 +291,8 @@ func TestCodeWorkspaceOverlayProviderAndEscapeGuards(t *testing.T) {
 	mod, h := newTestCodeWSModule(t, true)
 	stack := h.Overlays()
 
-	if stack.Len() != 14 {
-		t.Fatalf("expected 14 overlays registered, got %d", stack.Len())
+	if stack.Len() != 12 {
+		t.Fatalf("expected 12 overlays registered, got %d", stack.Len())
 	}
 	if stack.HasBlockingModal() {
 		t.Fatal("expected no blocking modal initially")
@@ -407,15 +407,6 @@ func TestCodeWorkspaceOverlayProviderAndEscapeGuards(t *testing.T) {
 	}
 	if !stack.HandleEscape() || mod.term.LinkConfirm.Open || mod.term.LinkConfirm.Normalized != "" {
 		t.Fatal("LinkConfirm modal did not close and clear state on Escape")
-	}
-
-	mod.repoSec.InspectOpen = true
-	if !stack.HasBlockingModal() || !stack.HandleEscape() || mod.repoSec.InspectOpen {
-		t.Fatal("repository inspection modal open/escape mismatch")
-	}
-	mod.repoSec.LaunchConfirmOpen = true
-	if !stack.HasBlockingModal() || !stack.HandleEscape() || mod.repoSec.LaunchConfirmOpen {
-		t.Fatal("repository launch confirmation open/escape mismatch")
 	}
 }
 
@@ -1529,5 +1520,155 @@ func TestGitFolderCachePrecomputedAndDerivedReviewLists(t *testing.T) {
 	if len(rm.CachedStaged) != 1 || len(rm.CachedUnstaged) != 2 || rm.CachedTotalAdd != 18 || rm.CachedTotalDel != 3 {
 		t.Fatalf("unexpected derived review lists: staged=%d unstaged=%d +%d -%d",
 			len(rm.CachedStaged), len(rm.CachedUnstaged), rm.CachedTotalAdd, rm.CachedTotalDel)
+	}
+}
+
+func TestSyncWorkspaceFoldersDoesNotWriteTerminalWorkspacesJSON(t *testing.T) {
+	mod, h := newTestCodeWSModule(t, false)
+	folderDir := t.TempDir()
+	mod.codeWS.Data.Folders = []codews.WorkspaceFolder{
+		{ID: "f_proj", Name: "workbench_repo", Path: folderDir},
+	}
+	mod.syncWorkspaceFoldersToTerminalProjects()
+
+	if id := mod.matchWorkspaceFolderProjectID(folderDir); id == "" {
+		t.Fatalf("expected in-memory folder project mapping to stay available for code_workspace")
+	}
+	termWSPath := filepath.Join(filepath.Dir(h.ConfigPath()), "terminal_workspaces.json")
+	if _, err := os.Stat(termWSPath); !os.IsNotExist(err) {
+		t.Fatalf("code_workspace must not create or mutate native terminal's %s (err=%v)", termWSPath, err)
+	}
+}
+
+func TestCodeEditorTypingUpdatesVSCodeTabDirtyIndicatorAndMinimap(t *testing.T) {
+	ui.TakeTurn(t)
+	prevMM := uikit.EditorMinimapVisible()
+	t.Cleanup(func() { uikit.BindEditorMinimap(prevMM, nil) })
+	uikit.BindEditorMinimap(true, nil)
+
+	mod, _ := newTestCodeWSModule(t, true)
+	orig := "package main\n\nfunc main() {\n\tprintln(\"hi\")\n}\n"
+	origBuf := editor.NewBuffer(orig)
+	editBuf := editor.NewBuffer(orig)
+	tab := &codeEditorTab{
+		Path:        `D:\demo\hello.go`,
+		Name:        "hello.go",
+		RelPath:     "hello.go",
+		SoftWrap:    true,
+		OrigBuf:     origBuf,
+		EditBuf:     editBuf,
+		State:       &editor.State{Buffer: editBuf, DiffBase: origBuf, SoftWrap: true},
+		DiskContent: orig,
+		DiskLoaded:  true,
+		Size:        int64(len(orig)),
+	}
+	mod.codeWS.Tabs = []*codeEditorTab{tab}
+	mod.codeWS.ActiveTabPath = tab.Path
+	mod.codeWS.Data.LayoutMode = codews.LayoutCodeOnly
+
+	p := uikit.PaletteFor(true)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			mod.renderCodeWorkspaceEditorPane(p)
+		})
+	}, 960, 620)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+
+	unsavedLabel := i18n.Tf("t_codews_tab_unsaved_a11y", i18n.Args{"file": "hello.go"})
+	if _, ok := tt.Find(unsavedLabel); ok {
+		t.Fatalf("clean tab must not show unsaved label %q before editing", unsavedLabel)
+	}
+	if _, ok := tt.Find(i18n.T("t_editor_minimap_label")); !ok {
+		t.Fatal("expected file minimap rendered alongside code editor")
+	}
+
+	// Focus editor and type a character -> tab unsaved indicator, primary Save button, and status bar must react immediately.
+	edRect, ok := tt.Find("Code editor")
+	if !ok {
+		t.Fatal("expected Code editor rect")
+	}
+	tt.ClickAt(edRect.Center())
+	tt.Type("x")
+	tt.Frame()
+
+	if !tab.modified() {
+		t.Fatal("expected tab.modified() == true after typing")
+	}
+	if _, ok := tt.Find(unsavedLabel); !ok {
+		t.Fatalf("expected VS Code unsaved tab label %q immediately after typing", unsavedLabel)
+	}
+	if !tt.HasText(i18n.T("t_codews_btn_save_file")) {
+		t.Fatal("expected toolbar Save button highlighted with save-file label after typing")
+	}
+	if !tt.HasText(i18n.T("t_agents_raw_modified")) {
+		t.Fatal("expected status bar modified indicator after typing")
+	}
+
+	// Save the file -> unsaved indicator clears immediately.
+	mod.saveActiveCodeTab()
+	tt.Frame()
+	if tab.modified() {
+		t.Fatal("expected tab.modified() == false after saveActiveCodeTab")
+	}
+	if _, ok := tt.Find(unsavedLabel); ok {
+		t.Fatalf("expected unsaved tab label %q cleared after save", unsavedLabel)
+	}
+	if untracked := tt.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected untracked signal reads in code editor pane: %v", untracked)
+	}
+}
+
+func TestGitReviewMaximizedRespectsTitleBarSafeTopAndExtDiffDefaultsSplit(t *testing.T) {
+	prev := i18n.Active()
+	defer i18n.SetActive(prev)
+	i18n.SetActive("zh-Hans")
+
+	for _, dims := range [][2]float32{{1280, 800}, {1080, 680}} {
+		mod, h := newTestCodeWSModule(t, true)
+		pal := uikit.PaletteFor(true)
+		theme := uikit.BuildUITheme(pal, appcfg.FontSystem)
+		tt := ui.NewTesterWith(func() {
+			ui.Current().SetTheme(theme)
+			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				mod.Render(pal)
+			})
+			h.Overlays().RenderAll(pal)
+		}, dims[0], dims[1], ui.TesterOptions{Dark: true})
+		t.Cleanup(tt.Close)
+
+		folder := mod.codeWS.Data.Folders[0].Path
+		mod.OpenGitReviewModal(folder)
+		mod.gitUI.Review.Expanded = true
+		mod.gitRev.Bump()
+		tt.Advance(300 * time.Millisecond)
+		tt.Frame()
+
+		rect, ok := tt.Find(i18n.T("t_git_review_dialog_label"))
+		if !ok {
+			t.Fatalf("[%.0fx%.0f] expected Git Review dialog", dims[0], dims[1])
+		}
+		if rect.Y < 46 {
+			t.Fatalf("[%.0fx%.0f] maximized Git Review dialog collided with 46px titlebar: rect=%+v", dims[0], dims[1], rect)
+		}
+		if rect.Y+rect.H > dims[1]+1 || rect.X+rect.W > dims[0]+1 {
+			t.Fatalf("[%.0fx%.0f] maximized Git Review dialog overflowed window bounds: rect=%+v", dims[0], dims[1], rect)
+		}
+	}
+
+	// External conflict diff modal defaults to Split layout so both old (deleted) and new lines are selectable/copyable.
+	mod, _ := newTestCodeWSModule(t, true)
+	tab := mod.activeCodeTab()
+	if tab == nil {
+		t.Fatal("expected active demo code tab")
+	}
+	tab.ExternalChanged = true
+	tab.ExternalDiskContent = "package main\n// disk version\n"
+	mod.openExternalDiffModalForTab(tab)
+	if mod.cwsPower == nil || !mod.cwsPower.ExtDiffModal.Open || mod.cwsPower.ExtDiffModal.Diff == nil {
+		t.Fatal("expected external diff modal open")
+	}
+	if mod.cwsPower.ExtDiffModal.Diff.Layout != editor.DiffSplit {
+		t.Fatalf("expected external diff modal to default to editor.DiffSplit, got %v", mod.cwsPower.ExtDiffModal.Diff.Layout)
 	}
 }

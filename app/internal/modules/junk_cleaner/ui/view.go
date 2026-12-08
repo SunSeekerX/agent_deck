@@ -75,7 +75,7 @@ type cleanerTabSlotKey struct {
 }
 
 func (m *Module) renderCleanerModule(p uikit.Palette) {
-	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Padding(10, 14), s.Gap(8)).Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(10, 14), s.Gap(8)).Children(func() {
 		// 1 & 1.5 顶部态势横幅与动态加载进度卡（仅随 headerRev 更新）
 		ui.DynamicOn(func() cleanerHeaderKey {
 			m.headerRev.Track()
@@ -102,22 +102,17 @@ func (m *Module) renderCleanerModule(p uikit.Palette) {
 				locale:      i18n.Active(),
 			}
 		}, func(hk cleanerHeaderKey) {
-			ui.Row().Selectable().Style(s.Width(s.Fill), s.Padding(9, 13), s.Gap(10), s.Radius(11), s.Align(s.Center), s.Wrap(true), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard}), s.NoShrink(true)).Children(func() {
-				ui.Column().Style(s.Grow(1), s.MinWidth(230), s.Gap(3)).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(7), s.Wrap(true)).Children(func() {
-						ui.Icon(uikit.IconBroom).Style(uikit.SizeAttr(15.5, 15.5), s.TextColor(p.Accent), s.NoShrink(true))
-						ui.Text(i18n.T("t_cleaner_title")).Style(s.FontSize(p.FS(14.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
-						if m.ws.Scanned {
-							uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_cleaner_badge_safe_avail", i18n.Args{"size": formatBytesClean(m.ws.Report.SafeTotalBytes)}))
-							if m.ws.Report.ReviewTotalBytes > 0 {
-								uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.Tf("t_cleaner_badge_review_avail", i18n.Args{"size": formatBytesClean(m.ws.Report.ReviewTotalBytes)}))
-							}
+			ui.Row().Selectable().Style(s.Width(s.Fill), s.Padding(4, 2), s.Gap(8), s.Align(s.Center), s.Wrap(true), s.NoShrink(true)).Children(func() {
+				ui.Row().Style(s.Grow(1), s.MinWidth(180), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+					if m.ws.Scanned {
+						uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_cleaner_badge_safe_avail", i18n.Args{"size": formatBytesClean(m.ws.Report.SafeTotalBytes)}))
+						if m.ws.Report.ReviewTotalBytes > 0 {
+							uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.Tf("t_cleaner_badge_review_avail", i18n.Args{"size": formatBytesClean(m.ws.Report.ReviewTotalBytes)}))
 						}
-						if m.ws.cfg.TotalFreedBytes > 0 {
-							uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.Tf("t_cleaner_badge_total_freed", i18n.Args{"size": formatBytesClean(m.ws.cfg.TotalFreedBytes)}))
-						}
-					})
-					ui.Text(i18n.T("t_cleaner_subtitle")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary), s.SingleLine(true))
+					}
+					if m.ws.cfg.TotalFreedBytes > 0 {
+						uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.Tf("t_cleaner_badge_total_freed", i18n.Args{"size": formatBytesClean(m.ws.cfg.TotalFreedBytes)}))
+					}
 				})
 
 				ui.Row().Style(s.Gap(6), s.NoShrink(true), s.Align(s.Center), s.Wrap(true)).Children(func() {

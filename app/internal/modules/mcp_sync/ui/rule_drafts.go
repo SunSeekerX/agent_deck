@@ -434,7 +434,7 @@ func (ctrl *Controller) renderRuleDraftQuitModal(p uikit.Palette) {
 						}
 
 						if fk.errMsg != "" {
-							ui.Text(fk.errMsg).Style(s.TextColor(p.Danger))
+							ui.Text(fk.errMsg).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger))
 						}
 						ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
 							uikit.RenderPrimaryAction(p, "rules-quit-save", uikit.IconCheck, i18n.T("t_rules_quit_save"), func() {

@@ -50,8 +50,6 @@ func (m *Module) renderCodeWorkspaceSidebar(p uikit.Palette) {
 		}
 	})
 
-	ui.Box().Style(mygostyle.Height(1), mygostyle.Width(mygostyle.Fill), mygostyle.Background(p.NavDivider))
-
 	type wsSwitcherSig struct {
 		name, file, loadErr, corruptPath string
 		folders, managed, recent         int
@@ -120,8 +118,8 @@ func (m *Module) renderCodeWorkspaceSidebar(p uikit.Palette) {
 			colBtn := ui.ButtonBase().Key("cws-tree-collapse-all").Style(
 				mygostyle.Height(27), mygostyle.Padding(0, 7), mygostyle.Radius(7),
 				mygostyle.Align(mygostyle.Center), mygostyle.Gap(3), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
-				mygostyle.Background(mygostyle.Transparent), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.NavDivider),
-				mygostyle.Hover(mygostyle.Background(p.NavHoverBg)),
+				mygostyle.Background(p.NavHoverBg),
+				mygostyle.Hover(mygostyle.Background(p.NavActiveBg)),
 			).Label(i18n.T("t_codews_tree_collapse_all"))
 			colBtn.Children(func() {
 				ui.Icon(uikit.IconArrowUp).Style(uikit.SizeAttr(10.5, 10.5), mygostyle.TextColor(p.NavTextSecondary), mygostyle.NoShrink(true))
@@ -602,7 +600,6 @@ func (m *Module) renderCodeWorkspaceMainArea(p uikit.Palette) {
 			activeTabName             string
 			showHidden, showGitDir    bool
 			stageDockCollapsed        bool
-			repoSecSig                string
 			locale                    string
 		}
 		ui.DynamicOn(func() wsTopBarKey {
@@ -667,18 +664,6 @@ func (m *Module) renderCodeWorkspaceMainArea(p uikit.Palette) {
 					_, visBtm, _, _, _ := m.dockBottomScopedView()
 					k.dockBotCnt = len(visBtm)
 				}
-			}
-			if activeFolderPath != "" {
-				rk := codews.PathKey(activeFolderPath)
-				m.repoSecMu.RLock()
-				scanning := m.repoSec.Scanning != nil && m.repoSec.Scanning[rk]
-				dismissed := ""
-				if m.repoSec.Dismissed != nil {
-					dismissed = m.repoSec.Dismissed[rk]
-				}
-				rep := m.repoSec.Reports[rk]
-				m.repoSecMu.RUnlock()
-				k.repoSecSig = fmt.Sprintf("%v|%s|%d|%s", scanning, dismissed, len(rep.Items), rep.ConfigHash)
 			}
 			return k
 		}, func(k wsTopBarKey) {
@@ -940,10 +925,6 @@ func (m *Module) renderCodeWorkspaceMainArea(p uikit.Palette) {
 				m.codeWS.TopBarW = b.W
 				m.codeWS.TopBarWinW = winW
 			}
-
-			if activeFolderPath != "" {
-				m.renderRepoSecurityBanner(p, activeFolderPath)
-			}
 		})
 
 		ui.DynamicOn(func() codews.LayoutMode {
@@ -1005,141 +986,50 @@ type codeEditorBodyKey struct {
 }
 
 func (m *Module) renderCodeWorkspaceEditorPane(p uikit.Palette) {
+	type editorChromeModeKey struct {
+		hasTabs bool
+		tabMode codews.EditorTabMode
+	}
 	ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.MinHeight(0), mygostyle.Background(p.Canvas)).Children(func() {
-		type editorTabBarKey struct {
-			count        int
-			activePath   string
-			tabsHash     uint64
-			fileIconPack uikit.FileIconPackID
-			locale       string
-		}
-		ui.Show(func() bool {
+		ui.DynamicOn(func() editorChromeModeKey {
 			m.editorRev.Track()
-			return len(m.codeWS.Tabs) > 0
-		}, func() {
-			ui.Row().Unselectable().Style(mygostyle.Height(33), mygostyle.NoShrink(true), mygostyle.Padding(0, 8), mygostyle.Gap(6), mygostyle.Align(mygostyle.Center), mygostyle.Background(p.SurfaceSub), mygostyle.BorderColor(p.Divider), mygostyle.BorderWidth(0, 0, 1, 0)).Children(func() {
-				ui.ScrollView().Style(mygostyle.Direction(mygostyle.Horizontal), mygostyle.Overflow(mygostyle.ScrollX), mygostyle.Grow(1), mygostyle.MinWidth(0)).Children(func() {
-					ui.DynamicOn(func() editorTabBarKey {
-						m.editorRev.Track()
-						h := uint64(fnvOffset64)
-						for _, t := range m.codeWS.Tabs {
-							h = fnvMixStr(h, t.Path)
-							h = fnvMixStr(h, t.Name)
-							if t.modified() {
-								h = fnvMixInt(h, 1)
-							} else {
-								h = fnvMixInt(h, 0)
-							}
-						}
-						return editorTabBarKey{
-							count:        len(m.codeWS.Tabs),
-							activePath:   m.codeWS.ActiveTabPath,
-							tabsHash:     h,
-							fileIconPack: m.effectiveFileIconPack(),
-							locale:       i18n.Active(),
-						}
-					}, func(_ editorTabBarKey) {
-						ui.Row().Unselectable().Style(mygostyle.Height(31), mygostyle.Gap(4), mygostyle.Align(mygostyle.Center)).Children(func() {
-							for _, t := range m.codeWS.Tabs {
-								tCopy := t
-								active := equalPath(tCopy.Path, m.codeWS.ActiveTabPath)
-								bgCol := mygostyle.Transparent
-								borderCol := mygostyle.Transparent
-								hoverAttr := mygostyle.Hover(mygostyle.Background(p.CardHover))
-								if active {
-									bgCol = p.Card
-									borderCol = p.AccentBorder
-									hoverAttr = mygostyle.Hover(mygostyle.Background(p.Card))
-								}
-								btn := ui.ButtonBase().Key("cwstab-"+tCopy.Path).Style(
-									mygostyle.Height(26), mygostyle.Padding(0, 8), mygostyle.Radius(6),
-									mygostyle.Align(mygostyle.Center), mygostyle.Gap(5), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
-									mygostyle.Background(bgCol), mygostyle.BorderWidth(1), mygostyle.BorderColor(borderCol), hoverAttr,
-								).Label(tCopy.Name)
-								btn.Children(func() {
-									m.renderFileIcon(p, tCopy.Name, 13.5)
-									if tCopy.modified() {
-										ui.Box().Style(uikit.SizeAttr(6, 6), mygostyle.Radius(99), mygostyle.Background(p.Warning), mygostyle.NoShrink(true))
-									}
-									fg := p.TextSecondary
-									fw := 500
-									if active {
-										fg = p.Text
-										fw = 600
-									}
-									ui.Text(tCopy.Name).Style(mygostyle.FontSize(p.FS(11.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(fw))), mygostyle.TextColor(fg), mygostyle.SingleLine(true))
-
-									cls := ui.ButtonBase().Key("cwstab-cls-"+tCopy.Path).Style(
-										uikit.SizeAttr(16, 16), mygostyle.Radius(4), mygostyle.Align(mygostyle.Center),
-										mygostyle.Justify(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer),
-										mygostyle.Hover(mygostyle.Background(p.DangerSoft)),
-									).Label(i18n.T("t_common_close"))
-									cls.Children(func() {
-										ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(9.5, 9.5), mygostyle.TextColor(p.TextMuted))
-									})
-									cls.OnClick(uikit.Action(func() {
-										m.closeCodeTab(tCopy.Path)
-									}))
-								})
-								btn.OnClick(uikit.Action(func() {
-									m.codeWS.ActiveTabPath = tCopy.Path
-									m.saveCodeWorkspaceAsync()
-									m.bumpEditorTabChange()
-								}))
-								btn.ContextMenu(func(menu *ui.Menu) {
-									menu.Item(i18n.T("t_common_close")).Icon(uikit.MenuIconForSVG(uikit.IconClose)).OnClick(uikit.Action(func() {
-										m.closeCodeTab(tCopy.Path)
-									}))
-									menu.Item(i18n.T("t_codews_tab_close_others")).Icon(uikit.MenuIconForSVG(uikit.IconClose)).Disabled(len(m.codeWS.Tabs) <= 1).OnClick(uikit.Action(func() {
-										m.closeOtherCodeTabs(tCopy.Path)
-									}))
-									menu.Item(i18n.T("t_codews_tab_close_all")).Icon(uikit.MenuIconForSVG(uikit.IconTrash)).Danger().OnClick(uikit.Action(func() {
-										m.closeAllCodeTabs()
-									}))
-									menu.Separator()
-									tabRoot := ""
-									if af := m.activeCodeFolder(); af != nil {
-										tabRoot = af.Path
-									}
-									menu.Item(i18n.T("t_codews_menu_copy_abs_path")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(uikit.Action(func() {
-										m.CopyTreeEntryPath(tabRoot, tCopy.Path, false)
-									}))
-									menu.Item(i18n.T("t_codews_menu_copy_rel_path")).Icon(uikit.MenuIconForSVG(uikit.IconLink)).OnClick(uikit.Action(func() {
-										m.CopyTreeEntryPath(tabRoot, tCopy.Path, true)
-									}))
-									menu.Separator()
-									menu.Item(i18n.T("t_codews_menu_open_vscode")).Icon(uikit.MenuIconForTool("vscode")).OnClick(uikit.Action(func() {
-										_ = registry.OpenInVSCode(registry.VSCodeOpenOptions{Path: tCopy.Path})
-									}))
-									menu.Item(i18n.T("t_codews_menu_reveal_dir")).Icon(uikit.MenuIconForSVG(uikit.IconFolderOpen)).OnClick(uikit.Action(func() {
-										m.RevealTreeEntryInExplorer(tCopy.Path)
-									}))
-								})
-							}
-						})
-					})
-				})
-				ui.Show(func() bool {
-					m.canvasRev.Track()
-					_ = m.dockRev.Get()
-					return m.codeWS.Data.LayoutMode == codews.LayoutCanvas && m.codeWS.Data.Canvas.CodePanelOpen
-				}, func() {
-					uikit.RenderPillButton(p, "cws-code-hide-canvas", uikit.IconClose, i18n.T("t_codews_canvas_hide_code"), false, func() {
-						m.codeWS.Data.Canvas.CodePanelOpen = false
-						m.saveCodeWorkspaceAsync()
-						m.canvasRev.Bump()
-					})
-				})
-			})
-		})
-
-		ui.DynamicOn(func() string {
-			m.editorRev.Track()
-			if tab := m.activeCodeTab(); tab != nil {
-				return tab.Path
+			return editorChromeModeKey{
+				hasTabs: len(m.codeWS.Tabs) > 0,
+				tabMode: m.effectiveEditorTabMode(),
 			}
-			return ""
-		}, func(tabPath string) {
+		}, func(mk editorChromeModeKey) {
+			if !mk.hasTabs {
+				m.renderCodeWorkspaceEditorBody(p)
+				return
+			}
+			if mk.tabMode == codews.EditorTabVertical {
+				railW := m.effectiveEditorTabRailWidth()
+				sp := ui.Split(uikit.BindFloat32(&railW, func(v float32) {
+					m.setEditorTabRailWidth(v)
+				}), func() {
+					m.renderEditorVerticalTabRail(p)
+				}, func() {
+					ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.MinHeight(0)).Children(func() {
+						m.renderCodeWorkspaceEditorBody(p)
+					})
+				}).Limits(ui.SplitLimits{FirstMin: editorTabRailMinW, FirstMax: editorTabRailMaxW, SecondMin: 260}).Reset(editorTabRailDefaultW)
+				sp.Key("cws-vtabs-split").Style(mygostyle.Grow(1), mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.MinHeight(0))
+				return
+			}
+			m.renderEditorHorizontalTabBar(p)
+			m.renderCodeWorkspaceEditorBody(p)
+		})
+	})
+}
+
+func (m *Module) renderCodeWorkspaceEditorBody(p uikit.Palette) {
+	ui.DynamicOn(func() string {
+		m.editorRev.Track()
+		if tab := m.activeCodeTab(); tab != nil {
+			return tab.Path
+		}
+		return ""
+	}, func(tabPath string) {
 			tab := m.activeCodeTab()
 			if tabPath == "" || tab == nil {
 				type emptyEditorKey struct {
@@ -1196,6 +1086,7 @@ func (m *Module) renderCodeWorkspaceEditorPane(p uikit.Palette) {
 				modified   bool
 				findOpen   bool
 				softWrap   bool
+				minimap    bool
 				isMD       bool
 				mdPrev     bool
 				autoReload bool
@@ -1204,12 +1095,14 @@ func (m *Module) renderCodeWorkspaceEditorPane(p uikit.Palette) {
 			}
 			ui.DynamicOn(func() editorToolbarKey {
 				m.editorRev.Track()
+				_ = uikit.EditorMinimapRev().Get()
 				return editorToolbarKey{
 					relPath:    tab.RelPath,
 					hasState:   tab.State != nil,
 					modified:   tab.modified(),
 					findOpen:   m.cwsPower != nil && m.cwsPower.FindBar.Open,
 					softWrap:   tab.SoftWrap,
+					minimap:    uikit.EditorMinimapVisible(),
 					isMD:       tab.isMarkdown(),
 					mdPrev:     tab.MarkdownPrev,
 					autoReload: !tab.AutoReloadedAt.IsZero() && time.Since(tab.AutoReloadedAt) < editorAutoReloadHintTTL,
@@ -1249,6 +1142,10 @@ func (m *Module) renderCodeWorkspaceEditorPane(p uikit.Palette) {
 						uikit.RenderToggleChip(p, "cws-wrap-file", i18n.T("t_agents_raw_soft_wrap"), tk.softWrap, func() {
 							tab.SoftWrap = !tab.SoftWrap
 							m.editorRev.Bump()
+						})
+						uikit.RenderToggleChip(p, "cws-minimap-file", i18n.T("t_editor_minimap_label"), tk.minimap, func() {
+							uikit.ToggleEditorMinimap()
+							uikit.MarkScopedUpdate()
 						})
 
 						if tk.isMD {
@@ -1346,20 +1243,53 @@ func (m *Module) renderCodeWorkspaceEditorPane(p uikit.Palette) {
 					})
 				case bk.statePtr != nil:
 					tab.State.SoftWrap = tab.SoftWrap
-					tab.State.Font = editor.Font{Family: p.Mono(), Size: p.FS(13), Weight: p.MonoWeight()}
+					type editorLiveSnap struct {
+						bufVer uint64
+						line   int
+						col    int
+					}
+					initPos := ui.Untrack(func() editor.Pos { return tab.State.CursorPos() })
+					var initVer uint64
+					if tab.EditBuf != nil {
+						initVer = tab.EditBuf.Version()
+					}
+					liveSnapSig := ui.NewSignal(editorLiveSnap{bufVer: initVer, line: initPos.Line, col: initPos.Col})
+					lastDirty := tab.modified()
+
 					ui.Effect(func() {
 						m.editorRev.Track()
 						if tab.State != nil {
 							tab.State.SoftWrap = tab.SoftWrap
 						}
+						lastDirty = tab.modified()
 					})
-					ui.Column().Style(mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Width(mygostyle.Fill)).Direction(ui.LeftToRight).Children(func() {
-						editor.View(tab.State).Key("cws-ed-"+tab.Path).Style(mygostyle.Grow(1), mygostyle.Width(mygostyle.Fill))
+					uikit.RenderEditorWithMinimap(tab.State, p, uikit.EditorMinimapOptions{
+						Key:        "cws-ed-" + tab.Path,
+						CursorLine: func() int { return liveSnapSig.Peek().line },
+					})
+					ui.Watch(func() editorLiveSnap {
+						pos := tab.State.CursorPos()
+						var ver uint64
+						if tab.EditBuf != nil {
+							ver = tab.EditBuf.Version()
+						}
+						return editorLiveSnap{bufVer: ver, line: pos.Line, col: pos.Col}
+					}, func(cur, prev editorLiveSnap) {
+						liveSnapSig.Set(cur)
+						if cur.bufVer != prev.bufVer {
+							nowDirty := tab.modified()
+							if nowDirty != lastDirty {
+								lastDirty = nowDirty
+								m.syncTickNeedFlags()
+								m.editorRev.Bump()
+							}
+							m.scheduleCodeWorkspaceSaveDebounced(1500 * time.Millisecond)
+						}
 					})
 					ui.Row().Style(mygostyle.Height(22), mygostyle.NoShrink(true), mygostyle.Padding(0, 10), mygostyle.Gap(10), mygostyle.Background(p.StatusBar), mygostyle.Align(mygostyle.Center)).Children(func() {
 						ui.Text(func() string {
-							pos := tab.State.CursorPos()
-							return i18n.Tf("t_agents_raw_cursor_pos", i18n.Args{"line": pos.Line + 1, "col": pos.Col + 1})
+							snap := liveSnapSig.Get()
+							return i18n.Tf("t_agents_raw_cursor_pos", i18n.Args{"line": snap.line + 1, "col": snap.col + 1})
 						}).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(p.TextMuted))
 						ui.Show(func() bool {
 							m.editorRev.Track()
@@ -1376,7 +1306,6 @@ func (m *Module) renderCodeWorkspaceEditorPane(p uikit.Palette) {
 				}
 			})
 		})
-	})
 }
 
 func (m *Module) renderCodeWorkspaceTerminalPane(p uikit.Palette) {

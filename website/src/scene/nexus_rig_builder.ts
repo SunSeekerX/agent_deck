@@ -954,10 +954,24 @@ export function buildNexusRig(options: NexusRigOptions): NexusRigHandle {
   // =========================================================================
   // 8. FLOATING FRAMELESS 3D NATIVE GPU DESKTOP DISPLAY RIG
   // =========================================================================
+  // Parked on the front-right outer perimeter facing radially outward (screen +Z away from core)
+  const DISPLAY_PARK_X = 3.22
+  const DISPLAY_PARK_Y = 1.22
+  const DISPLAY_PARK_Z = 1.76
+  const DISPLAY_PARK_ROT_Y = Math.atan2(DISPLAY_PARK_X, DISPLAY_PARK_Z)
+  const DISPLAY_PARK_ROT_X = -0.1
+  const DISPLAY_PARK_SCALE = 0.72
+  const DISPLAY_EXPLODE_Y_GAIN = 0.72
+
   const spatialDisplayGroup = new THREE.Group()
-  spatialDisplayGroup.position.set(2.85, 0.92, -2.15)
-  spatialDisplayGroup.rotation.set(-0.04, -0.58, 0.02)
-  spatialDisplayGroup.scale.set(0.84, 0.84, 0.84)
+  spatialDisplayGroup.rotation.order = 'YXZ'
+  spatialDisplayGroup.position.set(
+    DISPLAY_PARK_X,
+    DISPLAY_PARK_Y + 0.08 * DISPLAY_EXPLODE_Y_GAIN,
+    DISPLAY_PARK_Z
+  )
+  spatialDisplayGroup.rotation.set(DISPLAY_PARK_ROT_X, DISPLAY_PARK_ROT_Y, 0)
+  spatialDisplayGroup.scale.set(DISPLAY_PARK_SCALE, DISPLAY_PARK_SCALE, DISPLAY_PARK_SCALE)
 
   const displayBezelMat = new THREE.MeshStandardMaterial({
     color: 0x162033,
@@ -1036,7 +1050,7 @@ export function buildNexusRig(options: NexusRigOptions): NexusRigHandle {
   waferGroups[2].add(anchorStorage)
 
   const anchorOrbit = new THREE.Object3D()
-  anchorOrbit.position.set(2.45, 0.45, 2.15)
+  anchorOrbit.position.set(-2.2, 0.45, -2.35)
   orbitRingGroup.add(anchorOrbit)
 
   const anchorDisplay = new THREE.Object3D()
@@ -1344,13 +1358,15 @@ export function buildNexusRig(options: NexusRigOptions): NexusRigHandle {
       lastElapsed = elapsed
     }
 
-    // Spatial GPU Display swings cleanly in front of the core when Workstation view is active
-    const targetDispX = THREE.MathUtils.lerp(2.75, 0.0, workstationEmphasis)
-    const targetDispY = THREE.MathUtils.lerp(0.92 + e * 0.25, 0.56, workstationEmphasis) + breathe * 0.5
-    const targetDispZ = THREE.MathUtils.lerp(-2.25, 2.95, workstationEmphasis)
-    const targetDispRotY = THREE.MathUtils.lerp(-0.56, 0.0, workstationEmphasis)
-    const targetDispRotX = THREE.MathUtils.lerp(-0.04, -0.02, workstationEmphasis)
-    const targetDispScale = THREE.MathUtils.lerp(0.84, 1.06, workstationEmphasis)
+    // Spatial GPU Display glides along the outer perimeter from front-right into Workstation focus
+    const targetDispX = THREE.MathUtils.lerp(DISPLAY_PARK_X, 0.0, workstationEmphasis)
+    const targetDispY =
+      THREE.MathUtils.lerp(DISPLAY_PARK_Y + e * DISPLAY_EXPLODE_Y_GAIN, 0.56, workstationEmphasis) +
+      breathe * 0.5
+    const targetDispZ = THREE.MathUtils.lerp(DISPLAY_PARK_Z, 2.95, workstationEmphasis)
+    const targetDispRotY = THREE.MathUtils.lerp(DISPLAY_PARK_ROT_Y, 0.0, workstationEmphasis)
+    const targetDispRotX = THREE.MathUtils.lerp(DISPLAY_PARK_ROT_X, -0.02, workstationEmphasis)
+    const targetDispScale = THREE.MathUtils.lerp(DISPLAY_PARK_SCALE, 1.06, workstationEmphasis)
 
     const [dx, dxOk] = dampSnap(spatialDisplayGroup.position.x, targetDispX, dispLerp)
     const [dy, dyOk] = dampSnap(spatialDisplayGroup.position.y, targetDispY, dispLerp)

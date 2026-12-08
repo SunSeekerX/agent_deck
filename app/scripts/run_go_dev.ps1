@@ -75,7 +75,19 @@ try {
         if ($UseRealData) { $env:AGENT_DECK_USE_REAL_DATA = '1' }
         if ($DemoMode) { $env:AGENT_DECK_DEMO = '1' }
         if ($DemoTheme) { $env:AGENT_DECK_THEME = $DemoTheme }
-        $env:GOFLAGS = "-tags=$tags -buildvcs=false"
+        $appVersion = ''
+        $pkgJsonPath = Join-Path (Split-Path -Parent $appDir) 'package.json'
+        if (Test-Path -LiteralPath $pkgJsonPath) {
+            try {
+                $manifest = Get-Content -LiteralPath $pkgJsonPath -Raw | ConvertFrom-Json
+                $appVersion = ([string]$manifest.version).Trim().TrimStart('v')
+            } catch {}
+        }
+        $devGoFlags = "-tags=$tags -buildvcs=false"
+        if (-not [string]::IsNullOrWhiteSpace($appVersion) -and ($appVersion -match '^[0-9A-Za-z._-]+$')) {
+            $devGoFlags += " -ldflags=-X=agent_deck/internal/core/updater.BuildVersion=$appVersion"
+        }
+        $env:GOFLAGS = $devGoFlags
 
         $goArgs = @('tool', 'mygo', 'dev')
         if ($Background) { $goArgs += '-background' }

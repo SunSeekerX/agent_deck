@@ -438,7 +438,7 @@ func ReorderConfigProfiles(dataDir, envID, agentID string, orderedIDs []string) 
 	return list, nil
 }
 
-// UpstreamProfileInput 描述快速新建上游/中转/官方配置方案的输入参数
+// UpstreamProfileInput 描述快速新建或原地更新上游/中转/官方配置方案的输入参数
 type UpstreamProfileInput struct {
 	Name            string
 	Note            string
@@ -454,6 +454,428 @@ type UpstreamProfileInput struct {
 	WireAPI         string
 	AuthMode        string
 	OfficialDefault bool
+	AuthEdited      bool
+}
+
+// IsDifferentUpstreamEndpoint 判断两个端点地址是否指向不同的上游服务（用于防止更换上游时误覆写原配置方案）
+func IsDifferentUpstreamEndpoint(beforeURL, afterURL string) bool {
+	b := strings.TrimRight(strings.TrimSpace(beforeURL), "/")
+	a := strings.TrimRight(strings.TrimSpace(afterURL), "/")
+	if b == "" && a == "" {
+		return false
+	}
+	if b == "" || a == "" {
+		return true
+	}
+	isLocalGW := func(raw string) bool {
+		return LooksLikeLocalGatewayEndpoint(raw, "", "", "") || isGatewayEndpoint(raw, "")
+	}
+	if isLocalGW(b) != isLocalGW(a) {
+		return true
+	}
+	if strings.EqualFold(b, a) {
+		return false
+	}
+	ub, errB := url.Parse(b)
+	ua, errA := url.Parse(a)
+	if errB == nil && errA == nil && ub.Host != "" && ua.Host != "" {
+		return !strings.EqualFold(ub.Host, ua.Host)
+	}
+	return true
+}
+
+// ReadConfigProfileVisual 仅在内存中解析已保存配置方案的可视化连接与模型字段（零磁盘 I/O）
+func ReadConfigProfileVisual(agent DiscoveredAgent, profile ConfigProfile) VisualConfig {
+	targets := configDraftTargets(agent)
+	contents := make(map[string]string, len(profile.Files))
+	for _, pf := range profile.Files {
+		if !pf.Exists {
+			continue
+		}
+		if df, ok := matchProfileFileTarget(pf, targets); ok && strings.TrimSpace(df.AbsPath) != "" {
+			contents[df.AbsPath] = pf.Content
+		}
+	}
+	var v VisualConfig
+	if len(contents) > 0 {
+		if draft, err := NewMemoryConfigDraft(agent, contents); err == nil {
+			if parsed, verr := draft.Visual(); verr == nil {
+				v = parsed
+			}
+		}
+	}
+	if strings.TrimSpace(v.Model) == "" {
+		v.Model = strings.TrimSpace(profile.Model)
+	}
+	if strings.TrimSpace(v.BaseURL) == "" {
+		v.BaseURL = strings.TrimSpace(profile.BaseURL)
+	}
+	if strings.EqualFold(strings.TrimSpace(profile.Kind), "gateway") {
+		v.GatewayActive = true
+	}
+	return v
+}
+
+func sameProfileAuthMode(agentID, a, b string) bool {
+	norm := func(raw string) string {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "api-key" || s == "apikey" {
+			return "api_key"
+		}
+		return s
+	}
+	if strings.EqualFold(strings.TrimSpace(agentID), "codex") || strings.EqualFold(strings.TrimSpace(agentID), "codex_desktop") {
+		return normalizeCodexAuthMode(a) == normalizeCodexAuthMode(b)
+	}
+	return norm(a) == norm(b)
+}
+
+func findProfileFileForTarget(target DiscoveredFile, files []ConfigProfileFile, used []bool) (ConfigProfileFile, bool) {
+	role := strings.ToLower(strings.TrimSpace(target.Spec.Role))
+	rel := strings.ToLower(filepath.ToSlash(strings.TrimSpace(target.Spec.RelPath)))
+	if role != "" {
+		for i, pf := range files {
+			if used[i] {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(pf.Role), role) {
+				used[i] = true
+				return pf, true
+			}
+		}
+	}
+	if rel != "" {
+		for i, pf := range files {
+			if used[i] {
+				continue
+			}
+			if strings.EqualFold(filepath.ToSlash(strings.TrimSpace(pf.RelPath)), rel) {
+				used[i] = true
+				return pf, true
+			}
+		}
+	}
+	return ConfigProfileFile{}, false
+}
+
+// UpdateUpstreamConfigProfile 在隔离临时目录中基于已有方案自身文件快照原地补丁更新配置内容与元数据，
+// 保留原方案 ID、排序位置、注释与无关字段；更换上游且未显式提供新凭据时不自动复用旧密钥。
+func UpdateUpstreamConfigProfile(dataDir, profileID string, agent DiscoveredAgent, input UpstreamProfileInput) (ConfigProfile, error) {
+	if strings.TrimSpace(profileID) == "" {
+		return ConfigProfile{}, i18n.NewError("t_err_profiles_not_found", "Config profile not found", nil, os.ErrNotExist)
+	}
+
+	configProfilesMu.Lock()
+	existingList, err := listConfigProfilesLocked(dataDir)
+	configProfilesMu.Unlock()
+	if err != nil {
+		return ConfigProfile{}, err
+	}
+	var existing ConfigProfile
+	found := false
+	for _, p := range existingList {
+		if p.ID == profileID {
+			existing = p
+			found = true
+			break
+		}
+	}
+	if !found {
+		return ConfigProfile{}, i18n.NewError("t_err_profiles_not_found", "Config profile not found", nil, os.ErrNotExist)
+	}
+	if !strings.EqualFold(existing.AgentID, agent.Spec.ID) || !strings.EqualFold(existing.EnvID, agent.Env.ID) {
+		return ConfigProfile{}, i18n.NewError("t_err_profiles_target_mismatch", "Config profile belongs to a different agent or environment", nil, nil)
+	}
+
+	trimmedName := strings.TrimSpace(input.Name)
+	if trimmedName == "" {
+		if input.OfficialDefault {
+			trimmedName = i18n.Lookup("t_profiles_suggest_official", "官方默认")
+		} else if h := extractHostLabel(input.BaseURL); h != "" {
+			trimmedName = h
+		} else {
+			trimmedName = strings.TrimSpace(existing.Name)
+		}
+	}
+	if trimmedName == "" {
+		return ConfigProfile{}, i18n.NewError("t_err_profiles_name_required", "Profile name cannot be empty", nil, nil)
+	}
+
+	targets := ProfileTargetFiles(agent)
+	for _, f := range targets {
+		if isRemoteProfilePath(f.AbsPath) {
+			return ConfigProfile{}, i18n.NewError(
+				"t_err_profiles_remote_unsupported",
+				"Remote SFTP config profiles are not supported for local switching",
+				nil,
+				nil,
+			)
+		}
+	}
+	if len(targets) == 0 {
+		return RenameConfigProfile(dataDir, profileID, trimmedName, input.Note)
+	}
+
+	tmpRoot, err := appcfg.MkdirTemp("agentdeck_prof_edit_*")
+	if err != nil {
+		return ConfigProfile{}, err
+	}
+	defer os.RemoveAll(tmpRoot)
+
+	cfgDir := filepath.Join(tmpRoot, "cfg")
+	snapDir := filepath.Join(tmpRoot, "snaps")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		return ConfigProfile{}, err
+	}
+
+	shadowFiles := make([]DiscoveredFile, len(targets))
+	usedRel := make(map[string]bool, len(targets))
+	usedExisting := make([]bool, len(existing.Files))
+	shadowPrimary := ""
+	for i, f := range targets {
+		relName := filepath.Clean(filepath.FromSlash(strings.TrimSpace(f.Spec.RelPath)))
+		if relName == "" || relName == "." || filepath.IsAbs(relName) || strings.HasPrefix(relName, "..") {
+			relName = filepath.Base(f.AbsPath)
+		}
+		if relName == "" || relName == "." || usedRel[strings.ToLower(relName)] {
+			relName = fmt.Sprintf("file_%d_%s", i, filepath.Base(f.AbsPath))
+		}
+		usedRel[strings.ToLower(relName)] = true
+
+		dstPath := filepath.Join(cfgDir, relName)
+		if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+			return ConfigProfile{}, err
+		}
+		sf := f
+		sf.AbsPath = dstPath
+		sf.Exists = false
+		if pf, matched := findProfileFileForTarget(f, existing.Files, usedExisting); matched && pf.Exists {
+			if werr := os.WriteFile(dstPath, []byte(pf.Content), 0o600); werr != nil {
+				return ConfigProfile{}, werr
+			}
+			sf.Exists = true
+		}
+		if f.Spec.Primary && shadowPrimary == "" {
+			shadowPrimary = dstPath
+		}
+		shadowFiles[i] = sf
+	}
+	if shadowPrimary == "" && len(shadowFiles) > 0 {
+		shadowPrimary = shadowFiles[0].AbsPath
+	}
+
+	var preservedExtras []ConfigProfileFile
+	for i, pf := range existing.Files {
+		if !usedExisting[i] {
+			preservedExtras = append(preservedExtras, pf)
+		}
+	}
+
+	shadowAgent := agent
+	shadowAgent.Files = shadowFiles
+	shadowAgent.PrimaryConfigPath = shadowPrimary
+
+	prevVisual := ReadVisualConfig(shadowAgent)
+	prevHasClaudeCloud := strings.EqualFold(agent.Spec.ID, "claude") && HasClaudeCloudTrack(prevVisual.ExtraEnv)
+	prevOfficial := strings.TrimSpace(prevVisual.BaseURL) == "" && strings.EqualFold(strings.TrimSpace(existing.Kind), "official") && !prevHasClaudeCloud
+	prevURL := strings.TrimSpace(prevVisual.BaseURL)
+	nextURL := strings.TrimSpace(input.BaseURL)
+	if input.OfficialDefault {
+		nextURL = ""
+	}
+	urlChanged := prevURL != nextURL
+	upstreamChanged := IsDifferentUpstreamEndpoint(prevURL, nextURL)
+	apiKeyChanged := strings.TrimSpace(input.APIKey) != strings.TrimSpace(prevVisual.APIKey)
+	authModeChanged := strings.TrimSpace(input.AuthMode) != "" && !sameProfileAuthMode(agent.Spec.ID, input.AuthMode, prevVisual.AuthMode)
+	authChanged := input.AuthEdited || apiKeyChanged || authModeChanged
+	officialSwitched := (input.OfficialDefault != prevOfficial && (input.OfficialDefault || nextURL != "")) && !(input.OfficialDefault && prevHasClaudeCloud && !authChanged)
+	modelChanged := strings.TrimSpace(input.Model) != strings.TrimSpace(prevVisual.Model)
+	fastChanged := strings.TrimSpace(input.FastModel) != strings.TrimSpace(prevVisual.FastModel)
+	wireChanged := strings.TrimSpace(input.WireAPI) != "" && !strings.EqualFold(strings.TrimSpace(input.WireAPI), strings.TrimSpace(prevVisual.WireAPI))
+	slotChanged := (strings.TrimSpace(input.SonnetModel) != "" && strings.TrimSpace(input.SonnetModel) != strings.TrimSpace(prevVisual.SonnetModel)) ||
+		(strings.TrimSpace(input.OpusModel) != "" && strings.TrimSpace(input.OpusModel) != strings.TrimSpace(prevVisual.OpusModel)) ||
+		(strings.TrimSpace(input.HaikuModel) != "" && strings.TrimSpace(input.HaikuModel) != strings.TrimSpace(prevVisual.HaikuModel)) ||
+		(strings.TrimSpace(input.SubagentModel) != "" && strings.TrimSpace(input.SubagentModel) != strings.TrimSpace(prevVisual.SubagentModel)) ||
+		(strings.TrimSpace(input.ReasoningModel) != "" && strings.TrimSpace(input.ReasoningModel) != strings.TrimSpace(prevVisual.ReasoningModel))
+
+	// 仅修改名称/备注时原样保留全部配置文件快照与指纹，避免无谓重排或丢失特殊格式
+	if !urlChanged && !officialSwitched && !authChanged && !modelChanged && !fastChanged && !wireChanged && !slotChanged {
+		return RenameConfigProfile(dataDir, profileID, trimmedName, input.Note)
+	}
+
+	visual := prevVisual
+	visual.Model = strings.TrimSpace(input.Model)
+	visual.FastModel = strings.TrimSpace(input.FastModel)
+	if sm := strings.TrimSpace(input.SonnetModel); sm != "" {
+		visual.SonnetModel = sm
+	}
+	if om := strings.TrimSpace(input.OpusModel); om != "" {
+		visual.OpusModel = om
+	}
+	if hm := strings.TrimSpace(input.HaikuModel); hm != "" {
+		visual.HaikuModel = hm
+	}
+	if sub := strings.TrimSpace(input.SubagentModel); sub != "" {
+		visual.SubagentModel = sub
+	}
+	if rm := strings.TrimSpace(input.ReasoningModel); rm != "" {
+		visual.ReasoningModel = rm
+	}
+	if w := strings.TrimSpace(input.WireAPI); w != "" {
+		visual.WireAPI = w
+	}
+
+	isCodex := strings.EqualFold(agent.Spec.ID, "codex") || strings.EqualFold(agent.Spec.ID, "codex_desktop")
+	isGemini := strings.EqualFold(agent.Spec.ID, "gemini")
+	if input.OfficialDefault {
+		if (prevHasClaudeCloud && !authChanged) || (prevOfficial && !urlChanged && !authChanged) {
+			// Claude 云托管（Bedrock/Vertex/Foundry）或已是官方默认方案且仅修改模型/元数据时，保留原认证轨道
+			visual.ReplaceProviderAuth = false
+		} else {
+			visual.ReplaceProviderAuth = true
+			visual.BaseURL = ""
+			visual.GatewayActive = false
+			if strings.EqualFold(agent.Spec.ID, "claude") {
+				visual.ExtraEnv = clearClaudeCloudTrackInExtraEnv(visual.ExtraEnv)
+			}
+			if isGemini {
+				visual.ExtraEnv = clearGeminiAuthKeysInExtraEnv(visual.ExtraEnv)
+			}
+			if isCodex {
+				visual.AuthMode = strings.TrimSpace(input.AuthMode)
+				visual.APIKey = strings.TrimSpace(input.APIKey)
+			} else {
+				visual.APIKey = ""
+				visual.AuthMode = defaultOfficialAuthMode(agent.Spec.ID)
+			}
+		}
+	} else {
+		visual.BaseURL = strings.TrimSpace(input.BaseURL)
+		if upstreamChanged {
+			visual.ReplaceProviderAuth = true
+			if strings.EqualFold(agent.Spec.ID, "claude") {
+				visual.ExtraEnv = clearClaudeCloudTrackInExtraEnv(visual.ExtraEnv)
+			}
+			if isGemini {
+				visual.ExtraEnv = clearGeminiAuthKeysInExtraEnv(visual.ExtraEnv)
+			}
+			if !authChanged {
+				// 更换上游且未明确提供新密钥或选择 OAuth 时，不自动复用旧凭据
+				visual.APIKey = ""
+				if isCodex {
+					visual.AuthMode = "none"
+				} else {
+					visual.AuthMode = ""
+				}
+				if strings.EqualFold(agent.Spec.ID, "grokbuild") {
+					visual.ExtraEnv = nil
+				}
+			} else {
+				visual.APIKey = strings.TrimSpace(input.APIKey)
+				if am := strings.TrimSpace(input.AuthMode); am != "" {
+					visual.AuthMode = am
+				} else if visual.APIKey != "" {
+					visual.AuthMode = defaultAPIKeyAuthMode(agent.Spec.ID)
+				} else if isCodex {
+					visual.AuthMode = "none"
+				} else {
+					visual.AuthMode = ""
+				}
+			}
+		} else if authChanged {
+			visual.ReplaceProviderAuth = true
+			if isGemini {
+				visual.ExtraEnv = clearGeminiAuthKeysInExtraEnv(visual.ExtraEnv)
+			}
+			visual.APIKey = strings.TrimSpace(input.APIKey)
+			if am := strings.TrimSpace(input.AuthMode); am != "" {
+				visual.AuthMode = am
+			} else if visual.APIKey != "" {
+				visual.AuthMode = defaultAPIKeyAuthMode(agent.Spec.ID)
+			} else if isCodex {
+				visual.AuthMode = "none"
+			} else {
+				visual.AuthMode = ""
+			}
+		} else {
+			// 同主机路径微调（如 /v1 -> /codex/v1）或仅修改模型/元数据：保留原认证来源与密钥
+			visual.ReplaceProviderAuth = false
+		}
+		visual.GatewayActive = isGatewayEndpoint(visual.BaseURL, visual.APIKey)
+	}
+
+	if err := ApplyVisualConfig(shadowAgent, visual, snapDir, 1); err != nil {
+		return ConfigProfile{}, err
+	}
+
+	bundle := make([]ConfigProfileFile, 0, len(targets)+len(preservedExtras))
+	for i, orig := range targets {
+		fmtType := effectiveDiscoveredFormat(orig)
+		pf := ConfigProfileFile{
+			Role:    orig.Spec.Role,
+			Label:   orig.Spec.Label,
+			RelPath: orig.Spec.RelPath,
+			Format:  fmtType,
+		}
+		if raw, rerr := os.ReadFile(shadowFiles[i].AbsPath); rerr == nil {
+			content := string(raw)
+			if verr := formats.Validate(fmtType, content); verr != nil {
+				return ConfigProfile{}, i18n.NewError(
+					"t_err_profiles_invalid_syntax",
+					"Profile file {file} failed syntax validation (switch aborted)",
+					i18n.Args{"file": filepath.Base(orig.AbsPath)},
+					verr,
+				)
+			}
+			pf.Exists = true
+			pf.Content = content
+		} else if !errors.Is(rerr, os.ErrNotExist) {
+			return ConfigProfile{}, fmt.Errorf("read updated %s: %w", orig.Spec.RelPath, rerr)
+		}
+		bundle = append(bundle, pf)
+	}
+	bundle = append(bundle, preservedExtras...)
+
+	finalVisual := ReadVisualConfig(shadowAgent)
+	kind := inferProfileKind(finalVisual, agent.OAuth)
+	if input.OfficialDefault && !(prevHasClaudeCloud && !visual.ReplaceProviderAuth) {
+		kind = "official"
+	}
+	authSummary := buildProfileAuthSummary(finalVisual, agent.OAuth)
+	now := time.Now().UTC()
+
+	configProfilesMu.Lock()
+	defer configProfilesMu.Unlock()
+	list, err := listConfigProfilesLocked(dataDir)
+	if err != nil {
+		return ConfigProfile{}, err
+	}
+	for i := range list {
+		if list[i].ID != profileID {
+			continue
+		}
+		if !strings.EqualFold(list[i].AgentID, agent.Spec.ID) || !strings.EqualFold(list[i].EnvID, agent.Env.ID) {
+			return ConfigProfile{}, i18n.NewError("t_err_profiles_target_mismatch", "Config profile belongs to a different agent or environment", nil, nil)
+		}
+		list[i].Name = trimmedName
+		list[i].Note = strings.TrimSpace(input.Note)
+		list[i].AgentName = agent.Spec.Name
+		list[i].EnvLabel = agent.Env.Label
+		list[i].Kind = kind
+		list[i].Model = strings.TrimSpace(finalVisual.Model)
+		list[i].BaseURL = strings.TrimSpace(finalVisual.BaseURL)
+		list[i].AuthSummary = authSummary
+		list[i].Fingerprint = ComputeConfigFilesFingerprint(bundle)
+		list[i].Files = bundle
+		populateConfigProfileFileHashes(&list[i])
+		list[i].UpdatedAt = now
+		updated := list[i]
+		if err := saveConfigProfilesLocked(dataDir, list); err != nil {
+			return ConfigProfile{}, err
+		}
+		return updated, nil
+	}
+	return ConfigProfile{}, i18n.NewError("t_err_profiles_not_found", "Config profile not found", nil, os.ErrNotExist)
 }
 
 // CreateUpstreamConfigProfile 在隔离临时目录中基于当前 Agent 配置文件按官方格式无损合成一套新的多文件配置方案并加密保存，
@@ -547,9 +969,12 @@ func CreateUpstreamConfigProfile(dataDir string, agent DiscoveredAgent, input Up
 
 	visual := ReadVisualConfig(shadowAgent)
 	visual.ReplaceProviderAuth = true
-	// 合成全新的官方/中转/网关配置方案时，清除 Claude 历史云服务认证轨道（Bedrock / Vertex / Foundry），避免继续沿用原云轨道
+	// 合成全新的官方/中转/网关配置方案时，清除 Claude 历史云服务认证轨道与 Gemini 历史 GOOGLE_API_KEY，避免沿用旧凭据
 	if strings.EqualFold(agent.Spec.ID, "claude") {
 		visual.ExtraEnv = clearClaudeCloudTrackInExtraEnv(visual.ExtraEnv)
+	}
+	if strings.EqualFold(agent.Spec.ID, "gemini") {
+		visual.ExtraEnv = clearGeminiAuthKeysInExtraEnv(visual.ExtraEnv)
 	}
 	if input.OfficialDefault {
 		visual.BaseURL = ""

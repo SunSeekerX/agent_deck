@@ -139,11 +139,11 @@ func (m *Module) renderSystemFilterChip(p uikit.Palette, key, envID, label strin
 		s.Cursor(s.CursorPointer), s.NoShrink(true), s.BorderWidth(1),
 	}
 	if active {
-		attrs = append(attrs, s.Background(p.AccentSoft), s.BorderColor(p.AccentBorder))
+		attrs = append(attrs, s.Background(p.AccentSoft), s.BorderColor(p.AccentBorder.Alpha(0.55)))
 	} else {
 		attrs = append(attrs,
-			s.Background(p.Card), s.BorderColor(p.Border),
-			s.Hover(s.Background(p.SurfaceSub), s.BorderColor(p.BorderStrong)),
+			s.Background(p.SurfaceSub.Alpha(0.72)), s.BorderColor(s.Transparent),
+			s.Hover(s.Background(p.SurfaceSub), s.BorderColor(p.Border)),
 		)
 	}
 	btn := ui.ButtonBase().Key(key).Style(attrs...).Label(label)
@@ -176,6 +176,7 @@ type agentsHeaderKey struct {
 	runningOnly    bool
 	updatableOnly  bool
 	query          string
+	viewMode       appcfg.ViewMode
 	scanning       bool
 	verChecking    bool
 	agentCount     int
@@ -194,6 +195,7 @@ type agentsBodyKey struct {
 	query         string
 	viewMode      appcfg.ViewMode
 	cols          int
+	tableTier     int
 	agentCount    int
 }
 
@@ -220,6 +222,7 @@ func (m *Module) renderAgentsModule(p uikit.Palette) {
 				runningOnly:    m.agentRunningOnly,
 				updatableOnly:  m.agentUpdatableOnly,
 				query:          m.query(),
+				viewMode:       m.cfg().NormalizedViewMode(),
 				scanning:       m.scanning,
 				verChecking:    m.agentVersionChecking,
 				agentCount:     len(m.agents),
@@ -361,6 +364,10 @@ func (m *Module) renderAgentsModule(p uikit.Palette) {
 							m.bumpVersions()
 						})
 
+						uikit.RenderPillButton(p, "agents-local-tpl", uikit.IconBolt, i18n.T("t_local_tpl_open_btn"), false, func() {
+							m.OpenLocalTemplatesModal("", "")
+						})
+
 						uikit.RenderPillButton(p, "agents-custom-cfg", uikit.IconSliders, i18n.T("t_custom_cfg_modal_title"), false, func() {
 							m.OpenCustomConfigModal(-1)
 							m.bumpModal()
@@ -422,6 +429,9 @@ func (m *Module) renderAgentsModule(p uikit.Palette) {
 								m.resetAgentFilters()
 							})
 						}
+
+						ui.Spacer()
+						m.renderAgentViewModeSwitcher(p, m.cfg().NormalizedViewMode())
 					})
 				})
 			})
@@ -472,15 +482,21 @@ func (m *Module) renderAgentsModule(p uikit.Palette) {
 				})
 			})
 		}, func() {
-			ui.ScrollView().Key("agents-main-scroll").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+			agentsSV := ui.ScrollView().Key("agents-main-scroll").Style(s.Grow(1), s.MinHeight(0))
+			uikit.AttachResponsiveWheelScroll(agentsSV, nil)
+			agentsSV.Children(func() {
 				ui.DynamicOn(func() agentsBodyKey {
 					m.listRev.Track()
 					m.versionRev.Track()
 					uikit.TrackQuery()
 					viewMode := m.cfg().NormalizedViewMode()
+					availW := m.mainContentWidthFor(winSize.Get().Width)
 					cols := 1
+					tableTier := 0
 					if viewMode != appcfg.ViewList {
-						cols = masonryColumnCount(m.mainContentWidthFor(winSize.Get().Width), 300, 10, 4)
+						cols = masonryColumnCount(availW, 300, 10, 4)
+					} else {
+						tableTier = m.agentTableTierFor(availW)
 					}
 					return agentsBodyKey{
 						listRev:       m.listRev.Peek(),
@@ -494,14 +510,17 @@ func (m *Module) renderAgentsModule(p uikit.Palette) {
 						query:         m.query(),
 						viewMode:      viewMode,
 						cols:          cols,
+						tableTier:     tableTier,
 						agentCount:    len(m.agents),
 					}
 				}, func(bk agentsBodyKey) {
 					items := m.FilteredAgents()
 					if bk.viewMode == appcfg.ViewList {
+						layout := agentTableLayoutFor(bk.tableTier)
 						ui.Column().Style(s.Gap(6), s.Padding(0, 2, 12, 0)).Children(func() {
+							m.renderAgentListHeader(p, layout)
 							for _, ag := range items {
-								m.renderAgentListRow(p, ag)
+								m.renderAgentListRow(p, ag, layout)
 							}
 						})
 						return
@@ -793,7 +812,215 @@ func (m *Module) renderAgentCard(p uikit.Palette, ag registry.DiscoveredAgent) {
 	})
 }
 
-func (m *Module) renderAgentListRow(p uikit.Palette, ag registry.DiscoveredAgent) {
+func (m *Module) setAgentViewMode(mode appcfg.ViewMode) {
+	if mode != appcfg.ViewList {
+		mode = appcfg.ViewGrid
+	}
+	if m.cfg().NormalizedViewMode() == mode {
+		return
+	}
+	if m.host != nil {
+		m.host.UpdateConfig(func(cfg *appcfg.Config) {
+			cfg.ViewMode = string(mode)
+		})
+	}
+	m.trackFeature(telemetry.CategoryClick, "agents.view_mode", string(host.ModuleAgents), map[string]string{"mode": string(mode)})
+	m.bumpList()
+}
+
+func (m *Module) renderAgentViewModeSwitcher(p uikit.Palette, cur appcfg.ViewMode) {
+	ui.Row().Key("agents-view-switcher").Style(
+		s.Align(s.Center), s.Gap(2), s.Padding(2), s.Radius(8),
+		s.Background(p.SurfaceSub.Alpha(0.85)), s.NoShrink(true),
+	).Children(func() {
+		opts := []struct {
+			mode  appcfg.ViewMode
+			key   string
+			icon  *ui.SVG
+			label string
+		}{
+			{appcfg.ViewGrid, "agents-view-grid", uikit.IconGrid, i18n.T("t_agents_topbar_view_grid_short")},
+			{appcfg.ViewList, "agents-view-list", uikit.IconList, i18n.T("t_agents_view_mode_table")},
+		}
+		for _, opt := range opts {
+			optCopy := opt
+			active := cur == optCopy.mode
+			attrs := []s.Attr{
+				s.Height(24), s.Padding(0, 8), s.Radius(6), s.Align(s.Center), s.Gap(4),
+				s.Cursor(s.CursorPointer), s.NoShrink(true),
+			}
+			fg := p.TextSecondary
+			weight := 500
+			if active {
+				attrs = append(attrs, s.Background(p.Card), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: p.ShadowCard}))
+				fg = p.Accent
+				weight = 600
+			} else {
+				attrs = append(attrs, s.Hover(s.Background(p.CardHover.Alpha(0.7))))
+			}
+			btn := ui.ButtonBase().Key(optCopy.key).Style(attrs...).Label(optCopy.label)
+			btn.Children(func() {
+				ui.Icon(optCopy.icon).Style(uikit.SizeAttr(12, 12), s.TextColor(fg), s.NoShrink(true))
+				ui.Text(optCopy.label).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(weight))), s.TextColor(fg), s.SingleLine(true))
+			})
+			btn.OnClick(m.listRev.Action(func() {
+				m.setAgentViewMode(optCopy.mode)
+			}))
+		}
+	})
+}
+
+type agentTableLayout struct {
+	tier           int
+	agentW         float32
+	modelW         float32
+	authMinW       float32
+	profileW       float32
+	actionsHdrW    float32
+	showLaunchBtn  bool
+	showRawBtn     bool
+}
+
+func (m *Module) agentTableTierFor(availW float32) int {
+	t1 := float32(1020)
+	t2 := float32(1280)
+	if !m.isCJK() {
+		t1 += 80
+		t2 += 80
+	}
+	if availW >= t2 {
+		return 2
+	}
+	if availW >= t1 {
+		return 1
+	}
+	return 0
+}
+
+func agentTableLayoutFor(tier int) agentTableLayout {
+	switch tier {
+	case 2:
+		return agentTableLayout{
+			tier:          2,
+			agentW:        210,
+			modelW:        126,
+			authMinW:      110,
+			profileW:      164,
+			actionsHdrW:   268,
+			showLaunchBtn: true,
+			showRawBtn:    true,
+		}
+	case 1:
+		return agentTableLayout{
+			tier:          1,
+			agentW:        194,
+			modelW:        114,
+			authMinW:      88,
+			profileW:      148,
+			actionsHdrW:   204,
+			showLaunchBtn: true,
+			showRawBtn:    false,
+		}
+	default:
+		return agentTableLayout{
+			tier:          0,
+			agentW:        180,
+			modelW:        104,
+			authMinW:      60,
+			profileW:      134,
+			actionsHdrW:   136,
+			showLaunchBtn: false,
+			showRawBtn:    false,
+		}
+	}
+}
+
+func (m *Module) renderAgentListHeader(p uikit.Palette, layout agentTableLayout) {
+	hdrStyle := func(extra ...s.Attr) []s.Attr {
+		base := []s.Attr{
+			s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(700))),
+			s.TextColor(p.TextMuted), s.SingleLine(true),
+		}
+		return append(base, extra...)
+	}
+	ui.Row().Key("agents-list-header").Style(
+		s.Width(s.Fill), s.Padding(6, 10), s.Gap(8), s.Align(s.Center),
+		s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border),
+	).Children(func() {
+		ui.Text(i18n.T("t_agents_table_col_agent")).Style(hdrStyle(s.Width(layout.agentW), s.NoShrink(true))...)
+		ui.Text(i18n.T("t_agents_field_model")).Style(hdrStyle(s.Width(layout.modelW), s.NoShrink(true))...)
+		ui.Text(i18n.T("t_agents_table_col_auth_ep")).Style(hdrStyle(s.Grow(1), s.MinWidth(layout.authMinW))...)
+		ui.Text(i18n.T("t_agents_table_col_profile")).Style(hdrStyle(s.Width(layout.profileW), s.NoShrink(true))...)
+		ui.Text(i18n.T("t_agents_table_col_actions")).Style(hdrStyle(s.Width(layout.actionsHdrW), s.NoShrink(true), s.TextAlign(s.End))...)
+	})
+}
+
+func (m *Module) renderAgentTableMoreMenuButton(p uikit.Palette, ag registry.DiscoveredAgent, layout agentTableLayout) {
+	lbl := i18n.T("t_agents_table_more_actions")
+	ariaLbl := ag.Spec.Name + " · " + i18n.T("t_agents_table_col_actions") + ": " + lbl
+	btn := ui.ButtonBase().Key("l-more-"+ag.Key).Style(
+		s.MinHeight(28), s.Padding(4, 8), s.Radius(p.ControlRadius),
+		s.Align(s.Center), s.Gap(4), s.Cursor(s.CursorPointer), s.NoShrink(true),
+		s.BorderWidth(1), s.Background(p.SurfaceSub.Alpha(0.76)), s.BorderColor(s.Transparent),
+		s.Hover(s.Background(p.CardHover), s.BorderColor(p.Border)),
+	).Label(ariaLbl)
+	btn.Children(func() {
+		ui.Icon(uikit.IconMore).Style(uikit.SizeAttr(12.5, 12.5), s.TextColor(p.TextSecondary), s.NoShrink(true))
+		ui.Text(lbl).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(500))), s.TextColor(p.TextSecondary), s.SingleLine(true))
+		ui.Icon(uikit.IconChevronDown).Style(uikit.SizeAttr(10, 10), s.TextColor(p.TextMuted), s.NoShrink(true))
+	})
+	btn.Menu(func(menu *ui.Menu) {
+		target, ico, launchLbl, canLaunch := m.primaryLaunchButtonInfo(ag, false)
+		hasLaunchItems := false
+		if canLaunch && !layout.showLaunchBtn {
+			menu.Item(launchLbl).Icon(uikit.MenuIconForSVG(ico)).OnClick(uikit.Action(func() {
+				m.launchAgentQuick(ag, target)
+			}))
+			hasLaunchItems = true
+		}
+		if canLaunch && target == "app" && ag.CanLaunchCLI() {
+			menu.Item(i18n.T("t_agents_kind_cli")).Icon(uikit.MenuIconForSVG(uikit.IconTerminal)).OnClick(uikit.Action(func() {
+				m.launchAgentQuick(ag, "cli")
+			}))
+			hasLaunchItems = true
+		}
+		if hasLaunchItems {
+			menu.Separator()
+		}
+		if !layout.showRawBtn {
+			menu.Item(i18n.T("t_agents_action_raw_source")).Icon(uikit.MenuIconForSVG(uikit.IconCode)).OnClick(uikit.Action(func() {
+				m.OpenAgentEditor(ag.Key, 1)
+			}))
+		}
+		if ag.PrimaryConfigPath != "" {
+			menu.Item(i18n.T("t_agents_action_dir_short")).Icon(uikit.MenuIconForSVG(uikit.IconFolder)).OnClick(uikit.Action(func() {
+				if !m.openRemoteParentInSFTP(ag.PrimaryConfigPath) {
+					_ = registry.OpenInExplorer(ag.PrimaryConfigPath)
+				}
+			}))
+		}
+		if hasBuiltinCommandGuide(ag.Spec.ID) {
+			menu.Item(i18n.T("t_cmdguide_btn_drawer_short")).Icon(uikit.MenuIconForSVG(uikit.IconBook)).OnClick(uikit.Action(func() {
+				m.openCommandGuideForAgent(ag.Spec.ID)
+			}))
+		}
+		if ag.OAuth != nil {
+			menu.Item(i18n.T("t_agents_field_account")).Icon(uikit.MenuIconForSVG(uikit.IconSwitch)).OnClick(uikit.Action(func() {
+				if m.host != nil {
+					m.host.Navigate(host.ModuleAccounts, ag.Spec.ID)
+				}
+			}))
+		}
+		if !isAgentRemoteSFTP(ag) {
+			menu.Separator()
+			menu.Item(i18n.T("t_profiles_menu_clone_local")).Icon(uikit.MenuIconForSVG(uikit.IconBolt)).OnClick(uikit.Action(func() {
+				m.OpenLocalTemplatesModal(ag.Key, "")
+			}))
+		}
+	})
+}
+
+func (m *Module) renderAgentListRow(p uikit.Palette, ag registry.DiscoveredAgent, layout agentTableLayout) {
 	selected := m.editorDrawer.Open && m.editorDrawer.AgentKey == ag.Key
 	authBg, authFg, authLbl := m.agentAuthBadge(ag, p)
 	protoBg, protoFg, protoLbl, _ := m.agentProtocolBadge(ag, p)
@@ -809,46 +1036,45 @@ func (m *Module) renderAgentListRow(p uikit.Palette, ag registry.DiscoveredAgent
 		box.Style(s.Hover(hoverAttrs...))
 	}
 	box.Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Padding(8, 12), s.Gap(10), s.Align(s.Center)).Children(func() {
-			uikit.RenderAgentIcon(p, ag.Spec.ID, 28)
-			ui.Column().Style(s.Width(210), s.NoShrink(true), s.Gap(2)).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
-
-					ui.Text(ag.Spec.Name).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
-					if ag.Running {
-
-						ui.Box().Style(uikit.SizeAttr(6, 6), s.Radius(99), s.Background(p.Success), s.NoShrink(true))
-					}
-					m.renderInstallKindBadge(p, ag)
-				})
-				ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Wrap(true)).Children(func() {
-					uikit.RenderOSIcon(p, m.resolveEnvOSFamily(ag.Env.ID, ag.Env.Label), 11, p.TextMuted)
-
-					ui.Text(shortEnvChipLabel(ag.Env)).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.SingleLine(true))
-					m.renderAgentVersionPill(p, "l", ag)
+		ui.Row().Style(s.Width(s.Fill), s.Padding(7, 10), s.Gap(8), s.Align(s.Center)).Children(func() {
+			ui.Row().Style(s.Width(layout.agentW), s.NoShrink(true), s.Gap(7), s.Align(s.Center)).Children(func() {
+				uikit.RenderAgentIcon(p, ag.Spec.ID, 24)
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+						ui.Text(ag.Spec.Name).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
+						if ag.Running {
+							ui.Box().Style(uikit.SizeAttr(6, 6), s.Radius(99), s.Background(p.Success), s.NoShrink(true))
+						}
+						if layout.tier >= 1 {
+							m.renderInstallKindBadge(p, ag)
+						}
+					})
+					ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+						uikit.RenderOSIcon(p, m.resolveEnvOSFamily(ag.Env.ID, ag.Env.Label), 11, p.TextMuted)
+						ui.Text(shortEnvChipLabel(ag.Env)).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.SingleLine(true))
+						m.renderAgentVersionPill(p, "l", ag)
+					})
 				})
 			})
 
-			modelRowEl := ui.Text(firstNonEmpty(ag.Visual.Model, i18n.T("t_agents_field_model_short_default"))).Style(s.Width(138), s.NoShrink(true), s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(
+			modelRowEl := ui.Text(firstNonEmpty(ag.Visual.Model, i18n.T("t_agents_field_model_short_default"))).Style(s.Width(layout.modelW), s.NoShrink(true), s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(
 				p.MonoWeight())), s.TextColor(p.Text), s.SingleLine(true))
 			if ag.Visual.Model != "" {
 				modelRowEl.Direction(ui.LeftToRight)
 			}
 
-			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(5), s.Wrap(true)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(layout.authMinW), s.Gap(2)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Wrap(true)).Children(func() {
 					uikit.RenderTinyTag(p, authBg, authFg, authLbl)
 					if protoLbl != "" {
 						uikit.RenderTinyTag(p, protoBg, protoFg, protoLbl)
 					}
-					if ag.OAuth != nil && ag.OAuth.Active {
-
-						ui.Text(uikit.TruncateText(m.formatAccountDisplay(ag.OAuth.Account), 22)).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
+					if ag.OAuth != nil && ag.OAuth.Active && layout.tier >= 1 {
+						ui.Text(uikit.TruncateText(m.formatAccountDisplay(ag.OAuth.Account), 20)).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
 					}
 				})
 				ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
-
-					epRowEl := ui.Text(epDisplay).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(
+					epRowEl := ui.Text(epDisplay).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(
 						p.MonoWeight())), s.TextColor(p.TextSecondary), s.SingleLine(true))
 					if epCopy != "" {
 						epRowEl.Direction(ui.LeftToRight)
@@ -857,32 +1083,33 @@ func (m *Module) renderAgentListRow(p uikit.Palette, ag registry.DiscoveredAgent
 				})
 			})
 
-			m.renderAgentQuickLaunchButtons(p, "l", ag, true)
-			uikit.RenderPillButton(p, "l-edit-"+ag.Key, uikit.IconEdit, i18n.T("t_agents_action_edit"), false, func() {
-				m.OpenAgentEditor(ag.Key, 0)
-			})
-
-			uikit.RenderPillButton(p, "l-raw-"+ag.Key, uikit.IconCode, i18n.T("t_agents_action_raw_source"), false, func() {
-				m.OpenAgentEditor(ag.Key, 1)
-			})
-
-			uikit.RenderPillButton(p, "l-dir-"+ag.Key, uikit.IconFolder, i18n.T("t_agents_action_dir_short"), false, func() {
-				if ag.PrimaryConfigPath != "" {
-					if !m.openRemoteParentInSFTP(ag.PrimaryConfigPath) {
-						_ = registry.OpenInExplorer(ag.PrimaryConfigPath)
-					}
+			ui.Row().Style(s.Width(layout.profileW), s.NoShrink(true), s.Align(s.Center)).Children(func() {
+				if !isAgentRemoteSFTP(ag) && len(registry.ProfileTargetFiles(ag)) > 0 {
+					m.renderAgentProfileMenuButton(p, "l-profmenu-"+ag.Key, ag, true)
+				} else {
+					ui.Text("—").Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted))
 				}
 			})
 
-			if hasBuiltinCommandGuide(ag.Spec.ID) {
-				uikit.RenderPillButton(p, "l-cmd-"+ag.Key, uikit.IconBook, i18n.T("t_cmdguide_btn_drawer_short"), false, func() {
-					m.openCommandGuideForAgent(ag.Spec.ID)
+			ui.Row().Style(s.Gap(4), s.Align(s.Center), s.Justify(s.End), s.NoShrink(true)).Children(func() {
+				if layout.showLaunchBtn {
+					if target, ico, label, ok := m.primaryLaunchButtonInfo(ag, true); ok {
+						uikit.RenderPillButton(p, "l-open-"+ag.Key, ico, label, true, func() {
+							m.launchAgentQuick(ag, target)
+						})
+					}
+				}
+				uikit.RenderPillButton(p, "l-edit-"+ag.Key, uikit.IconEdit, i18n.T("t_agents_action_edit"), false, func() {
+					m.OpenAgentEditor(ag.Key, 0)
 				})
-
-			}
+				if layout.showRawBtn {
+					uikit.RenderPillButton(p, "l-raw-"+ag.Key, uikit.IconCode, i18n.T("t_agents_action_raw_source"), false, func() {
+						m.OpenAgentEditor(ag.Key, 1)
+					})
+				}
+				m.renderAgentTableMoreMenuButton(p, ag, layout)
+			})
 		})
-
-		m.renderAgentListProfileStrip(p, ag)
 	})
 }
 

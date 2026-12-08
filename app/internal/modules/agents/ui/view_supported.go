@@ -172,27 +172,22 @@ func (m *Module) renderSupportedAgentsModule(p uikit.Palette) {
 		}, func(_ supportedViewKey) {
 			catalog, _, _, probeTotal, probePending, _, coreCount, extCount, openSourceCount, detectedSpecCount, siteChecked, siteReachable, siteFailed, filtered := m.computeSupportedViewData()
 
-			ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.NoShrink(true)).Children(func() {
-				ui.Row().Selectable().Style(s.Width(s.Fill), s.Padding(11, 14), s.Gap(12), s.Radius(11), s.Align(s.Center), s.Wrap(true), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard})).Children(func() {
-					ui.Column().Style(s.Grow(1), s.MinWidth(240), s.Gap(3)).Children(func() {
-						ui.Row().Style(s.Align(s.Center), s.Gap(7), s.Wrap(true)).Children(func() {
-							ui.Text(i18n.T("t_supported_header_title")).Style(s.FontSize(p.FS(14.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
-							uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_supported_badge_builtin", i18n.Args{"count": len(catalog)}))
-							uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_supported_badge_detected", i18n.Args{"count": detectedSpecCount}))
-							uikit.RenderBadge(p, p.CyanSoft, p.Cyan, i18n.Tf("t_supported_badge_opensource", i18n.Args{"count": openSourceCount}))
-							if siteChecked > 0 {
-								if siteFailed == 0 {
-									uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_supported_badge_sites_ok", i18n.Args{"ok": siteReachable, "total": siteChecked}))
-								} else {
-									uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.Tf("t_supported_badge_sites_warn", i18n.Args{"ok": siteReachable, "total": siteChecked, "fail": siteFailed}))
-								}
-							} else if probePending > 0 && probeTotal > 0 {
-								done := max(0, probeTotal-probePending)
-								uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_supported_badge_sites_probing", i18n.Args{"done": done, "total": probeTotal}))
+			ui.Column().Style(s.Width(s.Fill), s.Gap(10), s.NoShrink(true)).Children(func() {
+				ui.Row().Selectable().Style(s.Width(s.Fill), s.Padding(4, 2), s.Gap(8), s.Align(s.Center), s.Wrap(true)).Children(func() {
+					ui.Row().Style(s.Grow(1), s.MinWidth(200), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+						uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_supported_badge_builtin", i18n.Args{"count": len(catalog)}))
+						uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_supported_badge_detected", i18n.Args{"count": detectedSpecCount}))
+						uikit.RenderBadge(p, p.CyanSoft, p.Cyan, i18n.Tf("t_supported_badge_opensource", i18n.Args{"count": openSourceCount}))
+						if siteChecked > 0 {
+							if siteFailed == 0 {
+								uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_supported_badge_sites_ok", i18n.Args{"ok": siteReachable, "total": siteChecked}))
+							} else {
+								uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.Tf("t_supported_badge_sites_warn", i18n.Args{"ok": siteReachable, "total": siteChecked, "fail": siteFailed}))
 							}
-						})
-						ui.Text(i18n.T("t_supported_header_subtitle")).
-							Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary), s.SingleLine(true))
+						} else if probePending > 0 && probeTotal > 0 {
+							done := max(0, probeTotal-probePending)
+							uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_supported_badge_sites_probing", i18n.Args{"done": done, "total": probeTotal}))
+						}
 					})
 					ui.Row().Style(s.Gap(6), s.NoShrink(true), s.Align(s.Center), s.Wrap(true)).Children(func() {
 						uikit.RenderPillButton(p, "sup-goto-env", uikit.IconEnv, i18n.T("t_supported_btn_env_check"), false, func() {
@@ -267,7 +262,9 @@ func (m *Module) renderSupportedAgentsModule(p uikit.Palette) {
 			})
 		}, func() {
 			// ScrollView 放在 DynamicOn 外部只挂载一次，滚距永不回顶
-			ui.ScrollView().Key("supported-main-scroll").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+			supSV := ui.ScrollView().Key("supported-main-scroll").Style(s.Grow(1), s.MinHeight(0))
+			uikit.AttachResponsiveWheelScroll(supSV, nil)
+			supSV.Children(func() {
 				ui.DynamicOn(func() supportedViewKey {
 					m.listRev.Track()
 					uikit.TrackQuery()

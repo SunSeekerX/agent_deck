@@ -2155,6 +2155,14 @@ func (m *Module) saveActiveCodeTab() {
 	m.saveCodeTab(m.activeCodeTab(), false)
 }
 
+func (m *Module) saveAllDirtyCodeTabs() {
+	for _, tab := range m.codeWS.Tabs {
+		if tab != nil && tab.modified() {
+			m.saveCodeTab(tab, false)
+		}
+	}
+}
+
 func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
 	if tab == nil || tab.EditBuf == nil || tab.IsBinary || tab.TooLarge || tab.LoadErr != "" || tab.Loading || tab.Saving {
 		return
@@ -2718,10 +2726,6 @@ func (m *Module) launchWorkspaceTerminalCustom(folder *codews.WorkspaceFolder, d
 		metricKey = "workspace.launch.ext_wt"
 	}
 	m.trackFeature(telemetry.CategoryLaunch, metricKey, "workspace", map[string]string{"env": strings.ToLower(envTag)})
-
-	if m.maybeGuardWorkspaceAgentLaunch(baseDir, req, isWSL, dockSlot) {
-		return nil
-	}
 
 	if forceExternal {
 		if err := m.launchExternalTerminal(req); err != nil {

@@ -550,6 +550,13 @@ func (m *Module) SaveProjectFromModal() error {
 	}
 	pm.Open = false
 	pm.ErrMsg = ""
+	m.updateCfg(func(ac *appcfg.Config) {
+		ac.Terminal.ShowSidebar = true
+		ac.Terminal.SidebarCollapsed = false
+		ac.Terminal.SidebarPrefSet = true
+		ac.Terminal.SidebarShowGroups = true
+	})
+	m.saveConfigAsync()
 	m.saveTerminalWorkspacesAsync()
 	m.toast(i18n.T("t_termcmd_toast_proj_saved"), name, "success")
 	return nil
@@ -789,56 +796,6 @@ func worktreeWorkDirForProfile(res gitops.CreateWorktreeResult, prof termkit.Pro
 		}
 	}
 	return res.WorktreePath
-}
-
-func (m *Module) resolveScanDirForTask(projectID, profileID string, useWorktree bool) string {
-	if len(m.ws.Profiles) == 0 {
-		m.refreshTerminalProfiles()
-	}
-	var proj termkit.ProjectWorkspace
-	hasProj := false
-	if p, _ := m.findProjectWorkspace(projectID); p != nil {
-		proj = *p
-		hasProj = true
-	}
-	var prof termkit.Profile
-	if profileID != "" {
-		if found, ok := m.findTerminalProfile(profileID); ok {
-			prof = found
-		}
-	}
-	if prof.ID == "" {
-		prof = m.defaultAgentProfileForProject(proj)
-	}
-
-	var dir string
-	isWSL := isWSLTermProfile(prof)
-	distro := firstNonEmpty(prof.Distro, proj.WSLDistro)
-	if useWorktree {
-		dir = m.resolveRepoDirForTask(proj, hasProj, prof)
-	} else if hasProj {
-		dir, isWSL, distro = termkit.ResolveProjectDir(proj, prof, "")
-	} else {
-		dir = strings.TrimSpace(prof.StartingDir)
-	}
-	dir = strings.TrimSpace(dir)
-	if dir == "" || dir == "~" {
-		return ""
-	}
-	if isWSL || strings.HasPrefix(dir, "/") {
-		if winPath, ok := termkit.WSLToWindowsPath(dir); ok {
-			return winPath
-		}
-		if strings.HasPrefix(dir, "/") {
-			if distro == "" {
-				distro = strings.TrimSpace(m.findEnvForProfile(prof, "").Distro)
-			}
-			if distro != "" {
-				return termkit.WSLUnixToUNCPath(distro, dir)
-			}
-		}
-	}
-	return dir
 }
 
 func (m *Module) launchAgentTaskDetailed(projectID, agentID, profileID, title, prompt, workDirOverride string, extraEnv map[string]string, sanitizeEnv bool) (*terminalSession, error) {
@@ -1231,28 +1188,13 @@ func (m *Module) launchBatchAgentTasksWithWorktreeAsync(projectID, agentID, prof
 	return nil
 }
 
-// SubmitTaskModal 提交新建任务或批量拆需求弹窗（启动 AI Agent 前自动检查未信任高危仓库配置）
+// SubmitTaskModal 提交新建任务或批量拆需求弹窗。
 func (m *Module) SubmitTaskModal() error {
 	tm := &m.ws.TaskModal
 	if tm.Launching {
 		return nil
 	}
 	tm.ErrMsg = ""
-	submitted := *tm
-	scanDir := m.resolveScanDirForTask(tm.ProjectID, tm.ProfileID, tm.UseWorktree)
-	if scanDir != "" && m.maybePromptUntrustedRepoBeforeAgentLaunch(scanDir, tm.AgentID, tm.SanitizeEnv, func(sanitize bool) {
-		current := m.ws.TaskModal
-		current.Launching, current.ErrMsg = submitted.Launching, submitted.ErrMsg
-		if m.quitting || current != submitted || m.resolveScanDirForTask(submitted.ProjectID, submitted.ProfileID, submitted.UseWorktree) != scanDir {
-			if !m.quitting {
-				m.ws.TaskModal.ErrMsg = i18n.T("t_termcmd_task_changed_retry")
-			}
-			return
-		}
-		_ = m.executeTaskModalSubmit(submitted.SanitizeEnv || sanitize)
-	}) {
-		return nil
-	}
 	return m.executeTaskModalSubmit(tm.SanitizeEnv)
 }
 

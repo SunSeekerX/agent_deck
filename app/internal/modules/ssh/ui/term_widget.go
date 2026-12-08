@@ -959,11 +959,15 @@ func (w *terminalWidgetState) drawTerminal(pt *ui.Painter, r ui.Rect, tab *sshTe
 		if msg == "" {
 			msg = i18n.T("t_terminal_widget_connecting")
 		}
-		l := pt.ShapeText(msg, style.FontSize(13), max(r.W-32, 0))
+		msgFS := w.fontSize
+		if msgFS <= 0 {
+			msgFS = 13
+		}
+		l := pt.ShapeText(msg, style.FontSize(msgFS), max(r.W-32, 0))
 		pt.Text(l, r.X+16, r.Y+16, tp.Fg)
 		if !tab.Connecting && !tab.Connected {
 			hint := i18n.T("t_ssh_canvas_press_r_reconnect")
-			hl := pt.ShapeText(hint, style.FontSize(12), max(r.W-32, 0))
+			hl := pt.ShapeText(hint, style.FontSize(max(float32(10), msgFS-1)), max(r.W-32, 0))
 			pt.Text(hl, r.X+16, r.Y+16+l.Height+10, tp.Fg.Alpha(0.64))
 		}
 		return

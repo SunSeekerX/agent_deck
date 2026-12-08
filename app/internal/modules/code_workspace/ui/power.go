@@ -80,13 +80,14 @@ type codeEditorFindBarState struct {
 
 // codeExternalDiffModalState holds state for the external/agent vs local-draft diff modal.
 type codeExternalDiffModalState struct {
-	Open    bool
-	TabPath string
-	TabName string
-	Split   bool
-	OldBuf  *editor.Buffer
-	NewBuf  *editor.Buffer
-	Diff    *editor.DiffState
+	Open      bool
+	TabPath   string
+	TabName   string
+	Split     bool
+	LayoutSet bool
+	OldBuf    *editor.Buffer
+	NewBuf    *editor.Buffer
+	Diff      *editor.DiffState
 }
 
 // quickOpenFileIndexCache caches workspace files for Ctrl+P, invalidated by DirCacheGen and TTL.
@@ -1032,17 +1033,22 @@ func (m *Module) openExternalDiffModalForTab(tab *codeEditorTab) {
 	lang := resolveEditorLanguage(tab.Name, tab.ExternalDiskContent)
 	oldBuf.SetLanguage(lang)
 	newBuf.SetLanguage(lang)
-	layout := editor.DiffUnified
-	if pw.ExtDiffModal.Split {
-		layout = editor.DiffSplit
+	split := pw.ExtDiffModal.Split
+	if !pw.ExtDiffModal.LayoutSet {
+		split = true
+	}
+	layout := editor.DiffSplit
+	if !split {
+		layout = editor.DiffUnified
 	}
 	pw.ExtDiffModal = codeExternalDiffModalState{
-		Open:    true,
-		TabPath: tab.Path,
-		TabName: tab.Name,
-		Split:   pw.ExtDiffModal.Split,
-		OldBuf:  oldBuf,
-		NewBuf:  newBuf,
+		Open:      true,
+		TabPath:   tab.Path,
+		TabName:   tab.Name,
+		Split:     split,
+		LayoutSet: pw.ExtDiffModal.LayoutSet,
+		OldBuf:    oldBuf,
+		NewBuf:    newBuf,
 		Diff: &editor.DiffState{
 			Old:      oldBuf,
 			New:      newBuf,
@@ -1095,6 +1101,7 @@ func (m *Module) renderExternalDiffModal(p uikit.Palette) {
 				m.bumpOverlayVisibility(&m.editorRev)
 			}))
 
+			safeTop := uikit.OverlaySafeTop(c)
 			winSz := c.Size().Peek()
 			winW, winH := winSz.Width, winSz.Height
 			modalW := m.coreModalWidth(880, 60)
@@ -1102,13 +1109,13 @@ func (m *Module) renderExternalDiffModal(p uikit.Palette) {
 				modalW = max(float32(420), winW-48)
 			}
 			modalH := float32(640)
-			if winH > 0 && winH-64 < modalH {
-				modalH = max(float32(360), winH-64)
+			if winH > 0 && winH-safeTop-24 < modalH {
+				modalH = max(float32(340), winH-safeTop-24)
 			}
 
-			ui.Column().Key("cws-extdiff-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(42), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("cws-extdiff-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(safeTop), style.Right(0), style.Bottom(0), style.Padding(10, 16, 14, 16), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(42), uikit.ModalMotion).PassThrough(true).Children(func() {
 
-				panel := ui.Column().Key("cws-extdiff-panel").Selectable().Style(style.Width(modalW), style.Height(modalH), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_codews_ext_diff_title"))
+				panel := ui.Column().Key("cws-extdiff-panel").Selectable().Style(style.Width(modalW), style.MaxWidth(style.Percent(100)), style.Height(modalH), style.MaxHeight(style.Percent(100)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_codews_ext_diff_title"))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
 
 				panel.Children(func() {
@@ -1132,12 +1139,14 @@ func (m *Module) renderExternalDiffModal(p uikit.Palette) {
 							})
 							uikit.RenderToggleChip(p, "cws-extdiff-uni", i18n.T("t_codews_ext_diff_unified"), !hk.split, func() {
 								dm.Split = false
+								dm.LayoutSet = true
 								dm.Diff.Layout = editor.DiffUnified
 								m.modalRev.Bump()
 							})
 
 							uikit.RenderToggleChip(p, "cws-extdiff-spl", i18n.T("t_codews_ext_diff_split"), hk.split, func() {
 								dm.Split = true
+								dm.LayoutSet = true
 								dm.Diff.Layout = editor.DiffSplit
 								m.modalRev.Bump()
 							})
@@ -1162,8 +1171,9 @@ func (m *Module) renderExternalDiffModal(p uikit.Palette) {
 						if k.diff == nil {
 							return
 						}
-						k.diff.Font = editor.Font{Family: p.Mono(), Size: p.FS(12.5), Weight: p.MonoWeight()}
-						ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill)).Direction(ui.LeftToRight).Children(func() {
+						diffHost := ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill)).Direction(ui.LeftToRight)
+						uikit.AttachDiffFont(k.diff, p, -0.5, diffHost)
+						diffHost.Children(func() {
 							editor.DiffView(k.diff).Key("cws-extdiff-view-"+k.path).Style(style.Grow(1), style.Width(style.Fill))
 						})
 					})
@@ -2631,12 +2641,12 @@ func (m *Module) matchWorkspaceFolderProjectID(folderPath string) string {
 	return ""
 }
 
-// syncWorkspaceFoldersToTerminalProjects aligns workspace folders with termkit.ProjectWorkspace entries.
+// syncWorkspaceFoldersToTerminalProjects aligns workspace folders with in-memory termkit.ProjectWorkspace entries
+// for code_workspace's own Dock/Canvas sessions without mutating native terminal's terminal_workspaces.json.
 func (m *Module) syncWorkspaceFoldersToTerminalProjects() {
 	if len(m.codeWS.Data.Folders) == 0 {
 		return
 	}
-	changed := false
 	folderToProjID := make(map[string]string, len(m.codeWS.Data.Folders))
 	for _, f := range m.codeWS.Data.Folders {
 		fp := strings.TrimSpace(f.Path)
@@ -2683,7 +2693,6 @@ func (m *Module) syncWorkspaceFoldersToTerminalProjects() {
 		}
 		m.term.Workspaces = append(m.term.Workspaces, proj)
 		folderToProjID[f.ID] = proj.ID
-		changed = true
 	}
 
 	for _, s := range m.term.Sessions {
@@ -2695,10 +2704,6 @@ func (m *Module) syncWorkspaceFoldersToTerminalProjects() {
 				s.ProjectID = mapped
 			}
 		}
-	}
-
-	if changed && !m.isDemo() && m.writable() {
-		m.saveTerminalWorkspacesAsync()
 	}
 }
 

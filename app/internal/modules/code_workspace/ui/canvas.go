@@ -773,7 +773,7 @@ func (m *Module) raiseCanvasWindow(id string) {
 				if activeSess != nil {
 					m.markSessionSeen(activeSess)
 					if ap := activeSess.activePane(); ap != nil {
-						ap.ViewHandle.Focus()
+						ap.requestFocus()
 					}
 				}
 			}

@@ -15,6 +15,7 @@ import (
 	drivermgrui "agent_deck/internal/modules/driver_manager/ui"
 	envmgrui "agent_deck/internal/modules/env_manager/ui"
 	gatewayui "agent_deck/internal/modules/gateway/ui"
+	hardwareui "agent_deck/internal/modules/hardware_info/ui"
 	junkcleanerui "agent_deck/internal/modules/junk_cleaner/ui"
 	mcpserverui "agent_deck/internal/modules/mcp_server/ui"
 	mcpsyncui "agent_deck/internal/modules/mcp_sync/ui"
@@ -58,6 +59,7 @@ func defaultFeatures() []host.Feature {
 		disklensui.New(),
 		softwareui.New(),
 		drivermgrui.New(),
+		hardwareui.New(),
 		junkcleanerui.New(),
 		heatmapFeat,
 		settingsFeat,

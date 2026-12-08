@@ -237,12 +237,12 @@ func RenderPillButton(p Palette, key string, icon *ui.SVG, label string, active 
 		ControlMotion,
 	}
 	if active {
-		attrs = append(attrs, style.Background(p.AccentSoft), style.BorderColor(p.AccentBorder))
+		attrs = append(attrs, style.Background(p.AccentSoft), style.BorderColor(p.AccentBorder.Alpha(0.55)))
 	} else {
 		attrs = append(attrs,
-			style.Background(p.Card),
-			style.BorderColor(p.Border),
-			style.Hover(style.Background(p.CardHover), style.BorderColor(p.BorderStrong)),
+			style.Background(p.SurfaceSub.Alpha(0.76)),
+			style.BorderColor(style.Transparent),
+			style.Hover(style.Background(p.CardHover), style.BorderColor(p.Border)),
 		)
 		if p.PresetID == "smartisan" && p.InnerGlow.A > 0 {
 			attrs = append(attrs, style.Shadow(style.BoxShadow{X: 0, Y: 1, Color: p.InnerGlow, Inset: true}))
@@ -301,7 +301,7 @@ func RenderDangerAction(p Palette, key string, icon *ui.SVG, label string, onCli
 		style.NoShrink(true),
 		style.Background(p.DangerSoft),
 		style.BorderWidth(1),
-		style.BorderColor(p.Danger.Alpha(0.35)),
+		style.BorderColor(style.Transparent),
 		style.TextColor(p.Danger),
 		style.Hover(style.Background(p.Danger), style.BorderColor(p.Danger), style.TextColor(p.AccentText)),
 		ControlMotion,
@@ -379,12 +379,12 @@ func RenderToggleChip(p Palette, key, label string, active bool, onClick ...func
 		ControlMotion,
 	}
 	if active {
-		attrs = append(attrs, style.Background(p.AccentSoft), style.BorderColor(p.AccentBorder))
+		attrs = append(attrs, style.Background(p.AccentSoft), style.BorderColor(p.AccentBorder.Alpha(0.55)))
 	} else {
 		attrs = append(attrs,
-			style.Background(p.Card),
-			style.BorderColor(p.Border),
-			style.Hover(style.Background(p.SurfaceSub), style.BorderColor(p.BorderStrong)),
+			style.Background(p.SurfaceSub.Alpha(0.72)),
+			style.BorderColor(style.Transparent),
+			style.Hover(style.Background(p.SurfaceSub), style.BorderColor(p.Border)),
 		)
 	}
 	btn := ui.ButtonBase().Key("chip-"+key).Style(attrs...).Label(label)
@@ -451,11 +451,11 @@ func RenderCopyPillButton(p Palette, key, btnLabel, toastLabel, value string, on
 		style.Gap(4),
 		style.Cursor(style.CursorPointer),
 		style.NoShrink(true),
-		style.Background(p.Card),
+		style.Background(p.SurfaceSub.Alpha(0.72)),
 		style.BorderWidth(1),
-		style.BorderColor(p.Border),
+		style.BorderColor(style.Transparent),
 		style.TextColor(p.TextSecondary),
-		style.Hover(style.Background(p.AccentSoft), style.BorderColor(p.AccentBorder), style.TextColor(activeAccentFG(p))),
+		style.Hover(style.Background(p.AccentSoft), style.BorderColor(style.Transparent), style.TextColor(activeAccentFG(p))),
 	).Label(btnLabel)
 	btn.Children(func() {
 		ui.Icon(IconCopy).Style(style.Width(11), style.Height(11), style.NoShrink(true))
@@ -594,4 +594,200 @@ func RenderBusyLoadingCard(p Palette, key, title, detail, cmdLine, metricsLine s
 			RenderIndeterminateBar(p, key+"-bar", p.Accent, 3)
 		}
 	})
+}
+
+// AttachResponsiveWheelScroll 为纵向 ScrollView 绑定响应式快速滚轮加速，并可选将标题/工具栏等非滚区（forwarders）的滚轮透传到该 ScrollView：
+//   - 触控板精准滚动（Precise=true）保持原生 1:1 像素跟随，不干扰惯性手势；
+//   - 鼠标滚轮短时间内连续同向快速滚动时平滑加速（1.25× → 2.55×）并缩短缓动时长（90ms EaseOut），消除长列表在紧凑视口中发粘/不敏感的手感；
+//   - 滚动已触达顶/底边界时返回 false，自动把滚轮交还外层容器。
+func AttachResponsiveWheelScroll(sv ui.Element, st *ui.ScrollState, forwarders ...ui.Element) *ui.ScrollState {
+	if st == nil {
+		st = ui.NewScrollState()
+	}
+	sv.TrackScroll(st)
+
+	handleWheel := newResponsiveWheelHandler(st)
+	sv.OnScroll(func(ev ui.ScrollEvent) bool {
+		return handleWheel(ev, false)
+	})
+	for _, f := range forwarders {
+		f.OnScroll(func(ev ui.ScrollEvent) bool {
+			return handleWheel(ev, true)
+		})
+	}
+	return st
+}
+
+func newResponsiveWheelHandler(st *ui.ScrollState) func(ev ui.ScrollEvent, fromForwarder bool) bool {
+	var (
+		lastAt   time.Time
+		lastDir  float32
+		streak   int
+		lastCurY float32
+		targetY  float32
+	)
+	return func(ev ui.ScrollEvent, fromForwarder bool) bool {
+		if ev.DY == 0 || ev.Mods != 0 {
+			return false
+		}
+		curY, maxY := st.Y(), st.MaxY()
+		if maxY <= 0.5 {
+			return false
+		}
+		if ev.Precise {
+			if !fromForwarder {
+				return false
+			}
+			nextY := curY + ev.DY
+			if nextY < 0 {
+				nextY = 0
+			} else if nextY > maxY {
+				nextY = maxY
+			}
+			if nextY == curY {
+				return false
+			}
+			lastAt = time.Time{}
+			streak = 0
+			lastCurY = nextY
+			targetY = nextY
+			st.ScrollTo(st.X(), nextY)
+			return true
+		}
+
+		dir := float32(1)
+		if ev.DY < 0 {
+			dir = -1
+		}
+		now := time.Now()
+		dt := now.Sub(lastAt)
+		externalMoved := false
+		if !lastAt.IsZero() && dir == lastDir {
+			const eps = float32(1.5)
+			if dir > 0 {
+				if curY < lastCurY-eps || curY > targetY+eps {
+					externalMoved = true
+				}
+			} else {
+				if curY > lastCurY+eps || curY < targetY-eps {
+					externalMoved = true
+				}
+			}
+			if !externalMoved && dt > 110*time.Millisecond {
+				diff := curY - targetY
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff > eps {
+					externalMoved = true
+				}
+			}
+		}
+		if lastAt.IsZero() || dt > 220*time.Millisecond || dir != lastDir || externalMoved {
+			targetY = curY
+			streak = 0
+		} else if dt < 150*time.Millisecond {
+			if streak < 6 {
+				streak++
+			}
+		} else if streak > 0 {
+			streak--
+		}
+		if (dir > 0 && targetY < curY) || (dir < 0 && targetY > curY) {
+			targetY = curY
+			streak = 0
+		}
+
+		if (dir > 0 && curY >= maxY-0.5 && targetY >= maxY-0.5) || (dir < 0 && curY <= 0.5 && targetY <= 0.5) {
+			streak = 0
+			return false
+		}
+
+		mult := float32(1.25) + float32(streak)*0.22
+		nextY := targetY + ev.DY*mult
+		if nextY < 0 {
+			nextY = 0
+		} else if nextY > maxY {
+			nextY = maxY
+		}
+		lastCurY = curY
+		targetY = nextY
+		lastDir = dir
+		lastAt = now
+		st.ScrollTo(st.X(), nextY, ui.Animation{Duration: 90 * time.Millisecond, Ease: ui.EaseOut})
+		return true
+	}
+}
+
+// OverlaySafeTop 返回弹窗/抽屉的安全上边距，避免大弹窗或最大化弹窗侵入 Windows 隐藏标题栏（46px）与原生关闭按钮区域。
+func OverlaySafeTop(c *ui.Context) float32 {
+	top := float32(46)
+	if c != nil {
+		bar := c.TitleBar().Peek()
+		if h := max(bar.Height, bar.Bottom); h > top {
+			top = h
+		}
+	}
+	return top
+}
+
+// OverlayMaxHeightFunc 返回随窗口尺寸动态收敛的弹窗最大高度，确保弹窗绝不侵入顶栏安全区或溢出底边。
+func OverlayMaxHeightFunc(c *ui.Context, want, margin float32) func() float32 {
+	return func() float32 {
+		safeTop := OverlaySafeTop(c)
+		avail := want
+		if c != nil {
+			if winH := c.Size().Get().Height; winH > 0 {
+				avail = max(float32(280), winH-safeTop-margin)
+			}
+		}
+		if want > 0 && want < avail {
+			return want
+		}
+		return avail
+	}
+}
+
+// RenderSegmented 构建严格跟随全局主题字号（p.FS(12)）、字重（p.FW）与配色令牌的分段切换控件，
+// 保留 MyGo 原生键盘方向键与 ARIA RadioGroup 语义，避免裸 ui.Segmented 沿用默认大字号与硬编码样式。
+func RenderSegmented(p Palette, selected *ui.Signal[int], labels ...string) *ui.ChoiceElement {
+	ch := ui.Segmented(selected, labels...)
+	trackRad := p.ControlRadius + 1.5
+	if trackRad < 7 {
+		trackRad = 7
+	}
+	segRad := p.ControlRadius - 0.5
+	if segRad < 5 {
+		segRad = 5
+	}
+	ch.Style(
+		style.Padding(2.5),
+		style.Gap(2),
+		style.Radius(trackRad),
+		style.Background(p.SurfaceSub),
+		style.BorderWidth(1),
+		style.BorderColor(p.Border),
+	)
+	activeShadow := style.BoxShadow{X: 0, Y: 1, Blur: 2, Color: p.ShadowCard}
+	for i := range labels {
+		ch.Choice(i).Style(
+			style.MinHeight(26),
+			style.Padding(4, 10),
+			style.Radius(segRad),
+			style.Cursor(style.CursorPointer),
+			style.FontSize(p.FS(12)),
+			style.FontWeight(style.Weight(p.FW(500))),
+			style.TextColor(p.TextSecondary),
+			style.Hover(style.Background(p.CardHover), style.TextColor(p.Text)),
+			style.Pressed(style.Background(p.CardSelected)),
+			style.Checked(
+				style.Background(p.Card),
+				style.TextColor(p.Text),
+				style.FontWeight(style.Weight(p.FW(600))),
+				style.Shadow(activeShadow),
+			),
+			ControlMotion,
+		)
+	}
+	return ch
 }

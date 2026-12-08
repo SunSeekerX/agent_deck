@@ -424,24 +424,24 @@ func SoftLightPalette() Palette {
 		FontScale: 1,
 		MonoFont:  MonoFontFamily,
 
-		Canvas:       mygostyle.Hex("#ECEFF4"),
-		Rail:         mygostyle.Hex("#E4E8F0"),
-		TopBar:       mygostyle.Hex("#ECEFF4"),
-		Card:         mygostyle.Hex("#F5F7FA"),
-		CardHover:    mygostyle.Hex("#FAFBFD"),
+		Canvas:       mygostyle.Hex("#EDF0F5"),
+		Rail:         mygostyle.Hex("#E6EAF1"),
+		TopBar:       mygostyle.Hex("#EDF0F5"),
+		Card:         mygostyle.Hex("#F8FAFC"),
+		CardHover:    mygostyle.Hex("#FBFDFF"),
 		CardSelected: mygostyle.Hex("#EDF3FC"),
-		SurfaceSub:   mygostyle.Hex("#E7ECF3"),
+		SurfaceSub:   mygostyle.Hex("#E7ECF4"),
 		Input:        mygostyle.Hex("#E5E9F1"),
-		InputFocus:   mygostyle.Hex("#F7F9FC"),
-		Drawer:       mygostyle.Hex("#F2F4F8"),
-		StatusBar:    mygostyle.Hex("#E5E9F0"),
+		InputFocus:   mygostyle.Hex("#F8FAFD"),
+		Drawer:       mygostyle.Hex("#F4F6FA"),
+		StatusBar:    mygostyle.Hex("#E6EAF1"),
 		CodeBg:       mygostyle.Hex("#EAEFF6"),
 
-		Border:       mygostyle.Hex("#D5DCE7"),
-		BorderStrong: mygostyle.Hex("#C1CCDC"),
-		BorderAccent: mygostyle.RGBA(37, 99, 235, 0.45),
-		InnerGlow:    mygostyle.RGBA(255, 255, 255, 0.72),
-		Divider:      mygostyle.Hex("#D8DFEA"),
+		Border:       mygostyle.RGBA(15, 23, 42, 0.085),
+		BorderStrong: mygostyle.RGBA(15, 23, 42, 0.16),
+		BorderAccent: mygostyle.RGBA(37, 99, 235, 0.42),
+		InnerGlow:    mygostyle.RGBA(255, 255, 255, 0.78),
+		Divider:      mygostyle.RGBA(15, 23, 42, 0.055),
 
 		Text:          mygostyle.Hex("#1B2230"),
 		TextSecondary: mygostyle.Hex("#4D596E"),
@@ -482,24 +482,24 @@ func ObsidianDarkPalette() Palette {
 		FontScale: 1,
 		MonoFont:  MonoFontFamily,
 
-		Canvas:       mygostyle.Hex("#141925"),
-		Rail:         mygostyle.Hex("#111622"),
-		TopBar:       mygostyle.Hex("#141925"),
-		Card:         mygostyle.Hex("#1C2333"),
-		CardHover:    mygostyle.Hex("#263147"),
-		CardSelected: mygostyle.Hex("#1F3352"),
-		SurfaceSub:   mygostyle.Hex("#222B3E"),
-		Input:        mygostyle.Hex("#0F141F"),
+		Canvas:       mygostyle.Hex("#131823"),
+		Rail:         mygostyle.Hex("#10151F"),
+		TopBar:       mygostyle.Hex("#131823"),
+		Card:         mygostyle.Hex("#1B2232"),
+		CardHover:    mygostyle.Hex("#242E43"),
+		CardSelected: mygostyle.Hex("#1E314F"),
+		SurfaceSub:   mygostyle.Hex("#222B3F"),
+		Input:        mygostyle.Hex("#0E131E"),
 		InputFocus:   mygostyle.Hex("#172033"),
-		Drawer:       mygostyle.Hex("#192030"),
-		StatusBar:    mygostyle.Hex("#111622"),
-		CodeBg:       mygostyle.Hex("#121824"),
+		Drawer:       mygostyle.Hex("#181F2F"),
+		StatusBar:    mygostyle.Hex("#10151F"),
+		CodeBg:       mygostyle.Hex("#111723"),
 
-		Border:       mygostyle.Hex("#34415A"),
-		BorderStrong: mygostyle.Hex("#495B7D"),
-		BorderAccent: mygostyle.RGBA(96, 165, 250, 0.58),
-		InnerGlow:    mygostyle.RGBA(255, 255, 255, 0.085),
-		Divider:      mygostyle.Hex("#2B354B"),
+		Border:       mygostyle.RGBA(148, 174, 214, 0.135),
+		BorderStrong: mygostyle.RGBA(168, 194, 234, 0.24),
+		BorderAccent: mygostyle.RGBA(96, 165, 250, 0.52),
+		InnerGlow:    mygostyle.RGBA(255, 255, 255, 0.065),
+		Divider:      mygostyle.RGBA(148, 174, 214, 0.085),
 
 		Text:          mygostyle.Hex("#EEF3FA"),
 		TextSecondary: mygostyle.Hex("#C2CEE0"),
@@ -1216,7 +1216,7 @@ func buildPaletteFromSpec(s themeColorSpec) Palette {
 		drawerBg = s.Card.Mix(s.Canvas, 0.24)
 		codeBg = s.Canvas.Mix(s.Card, 0.30)
 		borderStrong = s.Border.Mix(s.Text, 0.16)
-		divider = s.Border.Mix(s.Canvas, 0.22)
+		divider = s.Border.Mix(s.Canvas, 0.35).Alpha(0.55)
 		textMuted = s.TextSecondary.Mix(s.Canvas, 0.24)
 		accentHover = s.AccentHover
 		if accentHover.A == 0 {
@@ -1243,7 +1243,7 @@ func buildPaletteFromSpec(s themeColorSpec) Palette {
 		drawerBg = s.Card.Mix(s.Canvas, 0.28)
 		codeBg = s.Canvas.Mix(s.Card, 0.38)
 		borderStrong = s.Border.Mix(s.Text, 0.22)
-		divider = s.Border.Mix(s.Canvas, 0.20)
+		divider = s.Border.Mix(s.Canvas, 0.30).Alpha(0.52)
 		textMuted = s.TextSecondary.Mix(s.Canvas, 0.16)
 		accentHover = s.AccentHover
 		if accentHover.A == 0 {
@@ -1410,7 +1410,9 @@ func applyBrightness(p Palette, brightness int) Palette {
 				p.NavTextSecondary = p.TextSecondary
 				p.NavTextMuted = p.TextMuted
 				p.NavActiveBg = p.Card
-				p.NavActiveBorder = p.Border
+				if p.NavActiveBorder.A > 0 {
+					p.NavActiveBorder = p.Border
+				}
 				p.NavActiveText = p.Text
 				p.NavHoverBg = p.SurfaceSub
 				p.NavDivider = p.Divider
@@ -1453,7 +1455,9 @@ func applyBrightness(p Palette, brightness int) Palette {
 				p.NavGradFrom = shift(p.NavGradFrom, white, surfT*0.92)
 				p.NavGradTo = shift(p.NavGradTo, white, surfT*0.92)
 				p.NavActiveBg = p.Card
-				p.NavActiveBorder = p.Border
+				if p.NavActiveBorder.A > 0 {
+					p.NavActiveBorder = p.Border
+				}
 				p.NavHoverBg = p.SurfaceSub
 				p.NavDivider = p.Divider
 				p.NavBadgeBg = p.SurfaceSub
@@ -1573,9 +1577,9 @@ func contrastTextFor(bg mygostyle.Color) mygostyle.Color {
 	return lightText
 }
 
-// BuildUITheme 将色板与圆润字体映射到 MyGo ui.Theme，统一全工作台原生控件
+// BuildUITheme 将色板与圆润字体映射到 MyGo ui.Theme，统一全工作台原生控件与右键菜单字号
 func BuildUITheme(p Palette, fontStyle appcfg.FontStyle) *ui.Theme {
-	return BuildUIThemeWithOptions(p, FontFamilyFor(fontStyle), 13.5)
+	return BuildUIThemeWithOptions(p, FontFamilyFor(fontStyle), p.FS(12))
 }
 
 // BuildUIThemeWithOptions 按自定义显示字体栈与基准字号构建 MyGo 原生 ui.Theme
@@ -1594,8 +1598,8 @@ func BuildUIThemeWithOptions(p Palette, fontFamily string, fontSize float32) *ui
 	if rad <= 0 {
 		rad = 8
 	}
-	if fontSize < 10 {
-		fontSize = 13.5
+	if fontSize < 9 {
+		fontSize = p.FS(12)
 	}
 	if strings.TrimSpace(fontFamily) == "" {
 		fontFamily = FontFamilyFor(appcfg.FontRounded)

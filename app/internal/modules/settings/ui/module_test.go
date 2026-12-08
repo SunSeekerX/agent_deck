@@ -9,6 +9,7 @@ import (
 	"go/parser"
 	"go/token"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -36,6 +37,7 @@ import (
 // stubHost 实现最小化测试宿主上下文，用于无头验证设置/历史/热力图三积木
 type stubHost struct {
 	uiMu          sync.Mutex
+	closed        bool
 	cfg           appcfg.Config
 	layout        appcfg.DataLayout
 	dataDir       string
@@ -71,7 +73,7 @@ func newStubHost(t *testing.T, demo bool) *stubHost {
 		BackupsDir:   filepath.Join(dir, "backups"),
 		LogsDir:      filepath.Join(dir, "logs"),
 	}
-	return &stubHost{
+	h := &stubHost{
 		cfg:        appcfg.DefaultConfig(),
 		layout:     layout,
 		dataDir:    dir,
@@ -85,6 +87,12 @@ func newStubHost(t *testing.T, demo bool) *stubHost {
 		saveQueues: host.NewSaveCoordinator(),
 		startedAt:  time.Now().Add(-5 * time.Minute),
 	}
+	t.Cleanup(func() {
+		h.uiMu.Lock()
+		h.closed = true
+		h.uiMu.Unlock()
+	})
+	return h
 }
 
 func (s *stubHost) ActiveModule() host.ModuleID { return s.active }
@@ -102,6 +110,9 @@ func (s *stubHost) TrackFeature(cat, act, tgt string, props map[string]any) {
 func (s *stubHost) UpdateUI(fn func()) {
 	s.uiMu.Lock()
 	defer s.uiMu.Unlock()
+	if s.closed || fn == nil {
+		return
+	}
 	fn()
 }
 func (s *stubHost) Config() appcfg.Config                          { return s.cfg }
@@ -502,6 +513,7 @@ func TestRestoreBackupDelegatesToHostStorageRestorePort(t *testing.T) {
 		t.Fatalf("Init failed: %v", err)
 	}
 	defer func() { _ = sf.Shutdown(context.Background()) }()
+	defer func() { _ = sf.Shutdown(context.Background()) }()
 	ctrl := sf.Controller()
 
 	bkDir := filepath.Join(h.DataDir(), "backups", "bk-2")
@@ -553,6 +565,7 @@ func TestSyncBundleInspectReloadsWhenPathChanges(t *testing.T) {
 	if err := sf.Init(h); err != nil {
 		t.Fatalf("Init failed: %v", err)
 	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
 	defer func() { _ = sf.Shutdown(context.Background()) }()
 	ctrl := sf.Controller()
 
@@ -1547,22 +1560,25 @@ func TestHistoryDetailDiffScrollsDown(t *testing.T) {
 	}, 1280, 720)
 	tt.Frame()
 
-	firstLine := "+ added_config_key_000 = \"value_000\""
-	lastLine := "- removed_config_key_119 = \"old_119\""
 	hdrBefore, ok := tt.Find(`C:\Users\demo\.claude\settings.json`)
 	if !ok {
 		t.Fatalf("header target path not found")
 	}
-	bFirstBefore, ok := tt.Find(firstLine)
-	if !ok {
-		t.Fatalf("first diff line not found")
+	ed := ctrl.historySummaryEditor
+	if ed == nil || ed.Buffer == nil || ed.Buffer.LineCount() != 120 {
+		t.Fatalf("expected summary diff editor with 120 lines, got %+v", ed)
 	}
-	if bFirstBefore.Y < hdrBefore.Y || bFirstBefore.Y > 700 {
-		t.Fatalf("first diff line Y=%.1f not below header Y=%.1f inside 720px viewport", bFirstBefore.Y, hdrBefore.Y)
+	edRect, ok := tt.Find("Code editor")
+	if !ok || edRect.Y < hdrBefore.Y || edRect.H < 100 {
+		t.Fatalf("summary diff editor not laid out below header: ok=%v rect=%+v hdr=%+v", ok, edRect, hdrBefore)
+	}
+	firstVis0, lastVis0 := ed.VisibleLines()
+	if firstVis0 != 0 || lastVis0 >= 119 {
+		t.Fatalf("expected initial summary diff viewport at top of 120-line diff, got visible=%d..%d", firstVis0, lastVis0)
 	}
 
 	// 在 Diff 窗口内向下滚轮（正 dy 为向下滚动），验证窗口内独立滚动到底部且顶部信息卡固定不动
-	scrollPt := ui.Point{X: 800, Y: 520}
+	scrollPt := edRect.Center()
 	for i := 0; i < 20; i++ {
 		tt.Scroll(scrollPt, 0, 220)
 	}
@@ -1575,21 +1591,19 @@ func TestHistoryDetailDiffScrollsDown(t *testing.T) {
 	if hdrAfter.Y != hdrBefore.Y {
 		t.Fatalf("expected header card pinned during in-window diff scroll: Y %.1f -> %.1f", hdrBefore.Y, hdrAfter.Y)
 	}
-	bLastAfter, ok := tt.Find(lastLine)
-	if !ok {
-		t.Fatalf("last diff line %q not brought into view after scrolling diff window", lastLine)
-	}
-	if bLastAfter.Y < hdrAfter.Y || bLastAfter.Y+bLastAfter.H > 720 {
-		t.Fatalf("after scrolling down, last diff line outside Diff viewport: %+v (hdr=%+v)", bLastAfter, hdrAfter)
+	firstVisDown, lastVisDown := ed.VisibleLines()
+	if ed.ScrollY() <= 0 || lastVisDown < 110 {
+		t.Fatalf("expected summary diff editor scrolled near bottom: scrollY=%.1f visible=%d..%d", ed.ScrollY(), firstVisDown, lastVisDown)
 	}
 
 	// 再滚回顶部，确认首行重新进入视口
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 25; i++ {
 		tt.Scroll(scrollPt, 0, -220)
 	}
 	tt.Frame()
-	if bFirstTop, ok := tt.Find(firstLine); !ok || bFirstTop.Y < hdrAfter.Y || bFirstTop.Y > 700 {
-		t.Fatalf("after scrolling back up, first diff line not visible: ok=%v bounds=%+v", ok, bFirstTop)
+	firstVisTop, _ := ed.VisibleLines()
+	if ed.ScrollY() > 1 || firstVisTop != 0 {
+		t.Fatalf("after scrolling back up, first diff line not visible: scrollY=%.1f firstVis=%d", ed.ScrollY(), firstVisTop)
 	}
 }
 
@@ -1792,5 +1806,130 @@ func TestHistoryFullSnapshotDiffLoadsCompleteAndScrollsInWindow(t *testing.T) {
 	tt.Frame()
 	if ctrl.historyDiffModeOverride["chg-v1-to-v2"] != "preview" {
 		t.Fatalf("expected mode override switched to preview, got %q", ctrl.historyDiffModeOverride["chg-v1-to-v2"])
+	}
+}
+
+func TestSettingsFullPageOmitsRedundantHeaderAndKeepsLayoutOptionInGeneral(t *testing.T) {
+	prevLocale := i18n.Active()
+	t.Cleanup(func() { i18n.SetActive(prevLocale) })
+	i18n.SetActive("zh-Hans")
+
+	h := newStubHost(t, true)
+	sf := NewSettingsFeature()
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
+	ctrl := sf.Controller()
+	ctrl.settingsSection = "general"
+	p := uikit.PaletteFor(true)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.Canvas)).Children(func() {
+			sf.Render(p)
+		})
+	}, 1280, 800)
+	t.Cleanup(tt.Close)
+	tt.SetLocale("zh-Hans")
+	tt.Frame()
+
+	// 顶部重复的「偏好设置 · 常规与布局」及副标题/返回/切抽屉栏应已移除
+	if tt.HasText(i18n.T("t_settings_sec_general_desc")) {
+		t.Fatal("expected verbose general section subtitle removed from full-page settings header")
+	}
+	if _, ok := tt.Find(i18n.T("t_settings_btn_switch_drawer")); ok {
+		t.Fatal("expected redundant top-bar drawer switch button removed")
+	}
+	if _, ok := tt.Find(i18n.T("t_settings_btn_back")); ok {
+		t.Fatal("expected redundant top-bar back button removed")
+	}
+	// 打开方式（完整页面 / 右侧抽屉）保留在「常规与布局」内容区内，且去掉冗长双行说明文案
+	if !tt.HasText(i18n.T("t_settings_layout_title")) || !tt.HasText(i18n.T("t_settings_layout_drawer_title")) {
+		t.Fatal("expected open-mode layout selector preserved inside General section")
+	}
+	if tt.HasText(i18n.T("t_settings_layout_hint")) || tt.HasText(i18n.T("t_settings_layout_page_desc")) || tt.HasText(i18n.T("t_settings_layout_drawer_desc")) {
+		t.Fatal("expected verbose open-mode descriptions removed from General section")
+	}
+
+	// 切换分区时滚动归零，且不同模式（scroll vs terminal）保持一致的内容左对齐 X 基准
+	genRect, ok := tt.Find(i18n.T("t_settings_layout_title"))
+	if !ok {
+		t.Fatal("expected general section first label rendered")
+	}
+	if ctrl.pageScroll != nil && ctrl.pageScroll.MaxY() > 0 {
+		ctrl.pageScroll.ScrollTo(0, 120)
+		tt.Frame()
+	}
+	if err := tt.Click(i18n.T("t_settings_sec_appearance")); err != nil {
+		t.Fatalf("click appearance nav failed: %v", err)
+	}
+	tt.Frame()
+	if ctrl.pageScroll != nil && ctrl.pageScroll.Y() > 0.5 {
+		t.Fatalf("expected switching settings section to reset scrollY to 0, got %.1f", ctrl.pageScroll.Y())
+	}
+	if err := tt.Click(i18n.T("t_settings_sec_terminal")); err != nil {
+		t.Fatalf("click terminal nav failed: %v", err)
+	}
+	tt.Frame()
+	termRect, ok := tt.Find(i18n.T("t_settings_scan_title"))
+	if !ok {
+		t.Fatal("expected terminal section scan card rendered")
+	}
+	if math.Abs(float64(termRect.X-genRect.X)) > 2 {
+		t.Fatalf("expected terminal and general sections to share same left X alignment: general=%.1f terminal=%.1f", genRect.X, termRect.X)
+	}
+}
+
+func TestHistorySummaryDiffSelectableAndFullDiffDefaultsSplit(t *testing.T) {
+	ui.TakeTurn(t)
+	h := newStubHost(t, true)
+	sf, hf, _ := NewFeatureSet()
+	if err := sf.Init(h); err != nil {
+		t.Fatalf("Init settings failed: %v", err)
+	}
+	if err := hf.Init(h); err != nil {
+		t.Fatalf("Init history failed: %v", err)
+	}
+	defer func() { _ = sf.Shutdown(context.Background()) }()
+
+	ctrl := sf.Controller()
+	if ctrl.historyDiffLayout != editor.DiffSplit {
+		t.Fatalf("expected default historyDiffLayout=DiffSplit so both old and new lines are selectable, got %v", ctrl.historyDiffLayout)
+	}
+
+	diffText := "@@ -1,2 +1,2 @@\n-old_api_key = \"sk-old\"\n+new_api_key = \"sk-new\"\n"
+	rec := appcfg.ChangeRecord{
+		ID:           "chg-sel-1",
+		Timestamp:    time.Now(),
+		Category:     "config",
+		Action:       "save_config",
+		Summary:      "update codex key",
+		DiffPreview:  diffText,
+		AddedLines:   1,
+		RemovedLines: 1,
+	}
+	ctrl.changeLogs = []appcfg.ChangeRecord{rec}
+	ctrl.selectedChangeID = rec.ID
+
+	p := uikit.PaletteFor(true)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.Canvas)).Children(func() {
+			hf.Render(p)
+		})
+	}, 1100, 700)
+	t.Cleanup(func() { h.UpdateUI(tt.Close) })
+	tt.Frame()
+
+	ed := ctrl.historySummaryEditor
+	if ed == nil || !ed.ReadOnly {
+		t.Fatalf("expected cached read-only editor.State for summary diff, got %+v", ed)
+	}
+	// Multi-line selection across deleted and added lines must yield exact selectable text.
+	ed.Select(0, len(diffText))
+	tt.Frame()
+	if got := ed.SelectedText(); got != diffText {
+		t.Fatalf("summary diff SelectedText() = %q, want %q", got, diffText)
+	}
+	if len(ed.LineBackgrounds) < 3 {
+		t.Fatalf("expected hunk/del/add LineBackgrounds populated, got %+v", ed.LineBackgrounds)
 	}
 }

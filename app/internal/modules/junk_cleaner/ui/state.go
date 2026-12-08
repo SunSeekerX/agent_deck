@@ -101,7 +101,8 @@ type cleanerWorkspaceState struct {
 	CatFilter   string // all | system | browser | apps | dev_eco | drivers | community
 	TierFilter  string // all | safe | review
 	CheckedIDs  uistore.SelectionSet
-	ExpandedIDs map[string]bool
+	ExpandedIDs   map[string]bool
+	regularScroll *ui.ScrollState
 	regularMemo uistore.Memo[regularFilterKey, []junkcleaner.ScannedItem]
 
 	// 清理执行态

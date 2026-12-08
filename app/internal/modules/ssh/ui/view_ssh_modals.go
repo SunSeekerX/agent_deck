@@ -1661,10 +1661,10 @@ func (a *Module) renderSSHSettingsModal(p uikit.Palette) {
 		back.OnClick(uikit.Action(func() {
 			ws.settingsModalOpen = false
 		}))
-		ui.Column().Key("sshcfg-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
+		ui.Column().Key("sshcfg-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(ui.Current())), style.Right(0), style.Bottom(0), style.Padding(10, 16, 14, 16), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
 			title := i18n.T("t_ssh_settings_title")
 
-			panel := ui.Column().Key("sshcfg-panel").Selectable().Style(style.Width(panelW), style.MaxHeight(740), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), style.Overflow(style.Clip)).
+			panel := ui.Column().Key("sshcfg-panel").Selectable().Style(style.Width(panelW), style.MaxWidth(style.Percent(100)), style.MaxHeight(uikit.OverlayMaxHeightFunc(ui.Current(), 740, 24)), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), style.Overflow(style.Clip)).
 				Modal().Role(ui.RoleDialog).Label(title)
 				panel.Children(func() {
 					ui.Row().Style(style.Padding(10, 16), style.Gap(8), style.Align(style.Center)).Children(func() {

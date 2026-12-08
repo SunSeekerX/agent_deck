@@ -120,6 +120,14 @@ type editorDrawerState struct {
 	Snapshots  []appcfg.SnapshotMeta
 	LastReload *registry.ReloadResult
 
+	// 当前编辑会话关联的已生效配置方案与上游变更防误覆写状态
+	ActiveProfileID      string
+	ActiveProfileName    string
+	ActiveProfileBaseURL string
+	SyncActiveProfile    bool
+	SyncProfileManual    bool
+	UpstreamChanged      bool
+
 	// 远程 SFTP 文件编辑上下文
 	RemoteMode     bool
 	RemoteHostID   string
@@ -142,23 +150,30 @@ func (m *Module) OpenAgentEditor(agentKey string, subTab int) {
 		m.editorDrawer.FileIndex = 0
 		return
 	}
+	if ag.ActiveProfileID != "" {
+		m.rememberLastActiveProfileLocked(ag.Key, ag.ActiveProfileID)
+	}
 	m.editorDrawer = editorDrawerState{
-		Open:           true,
-		AgentKey:       agentKey,
-		FileIndex:      0,
-		SubTab:         subTab,
-		SoftWrap:       true,
-		BaseURL:        ag.Visual.BaseURL,
-		APIKey:         ag.Visual.APIKey,
-		Model:          ag.Visual.Model,
-		FastModel:      ag.Visual.FastModel,
-		WireAPI:        ag.Visual.WireAPI,
-		AuthMode:       ag.Visual.AuthMode,
-		SonnetModel:    ag.Visual.SonnetModel,
-		OpusModel:      ag.Visual.OpusModel,
-		HaikuModel:     ag.Visual.HaikuModel,
-		SubagentModel:  ag.Visual.SubagentModel,
-		ReasoningModel: ag.Visual.ReasoningModel,
+		Open:                 true,
+		AgentKey:             agentKey,
+		FileIndex:            0,
+		SubTab:               subTab,
+		SoftWrap:             true,
+		BaseURL:              ag.Visual.BaseURL,
+		APIKey:               ag.Visual.APIKey,
+		Model:                ag.Visual.Model,
+		FastModel:            ag.Visual.FastModel,
+		WireAPI:              ag.Visual.WireAPI,
+		AuthMode:             ag.Visual.AuthMode,
+		SonnetModel:          ag.Visual.SonnetModel,
+		OpusModel:            ag.Visual.OpusModel,
+		HaikuModel:           ag.Visual.HaikuModel,
+		SubagentModel:        ag.Visual.SubagentModel,
+		ReasoningModel:       ag.Visual.ReasoningModel,
+		ActiveProfileID:      ag.ActiveProfileID,
+		ActiveProfileName:    ag.ActiveProfile,
+		ActiveProfileBaseURL: ag.Visual.BaseURL,
+		SyncActiveProfile:    ag.ActiveProfileID != "",
 	}
 	m.editorDrawer.InitialVisual = m.editorDrawer.currentVisualConfig()
 	rel := registry.EvaluateReload(ag)
@@ -239,7 +254,7 @@ func (m *Module) OpenRemoteFileInEditor(hostID, title, remotePath string, subTab
 			m.editorDrawer.DiffViewer = &editor.DiffState{
 				Old:      origBuf,
 				New:      editBuf,
-				Layout:   editor.DiffUnified,
+				Layout:   editor.DiffSplit,
 				Editable: true,
 				Wrap:     m.editorDrawer.SoftWrap,
 			}
@@ -362,13 +377,18 @@ func (m *Module) loadEditorFileAt(fileIdx int) {
 				m.editorRev.Bump()
 				return
 			}
+			firstLoad := d.LoadedPath == ""
 			d.Draft, d.DraftFiles = draft, files
 			d.ExternalModified = false
 			// Demo inventory may contain connection metadata absent from its sample file.
 			if !demo {
 				d.setDraftVisual(visual)
+				if firstLoad && !d.SyncProfileManual {
+					d.ActiveProfileBaseURL = visual.BaseURL
+				}
 			}
 			m.showEditorDraftFile(filePath, fileIdx)
+			m.reconcileEditorProfileSync()
 			m.editorRev.Bump()
 		})
 	}
@@ -668,6 +688,7 @@ func (m *Module) restoreEditorSnapshot(ag registry.DiscoveredAgent, snap appcfg.
 				m.agents[idx].ConfigFingerprint = nextFP
 				m.agents[idx].ConfigFileFingerprints = nextFileFPs
 				m.syncAgentActiveProfilesLocked()
+				m.syncEditorActiveProfileLinkLocked(ag.Key)
 				if reloadPlan != nil {
 					rel := registry.EvaluateReload(m.agents[idx])
 					rel.Plan = reloadPlan

@@ -144,28 +144,37 @@ func (m *Module) renderGitReviewModal(p uikit.Palette) {
 				m.gitRev.Track()
 				winSz := c.Size().Get()
 				winW, winH := winSz.Width, winSz.Height
+				safeTop := uikit.OverlaySafeTop(c)
+				availW := max(float32(360), winW-20)
+				availH := max(float32(320), winH-safeTop-18)
 				modalW := float32(1380)
 				modalH := float32(860)
 				if rm.Expanded {
 					if winW > 0 {
-						modalW = max(float32(560), winW-20)
+						modalW = availW
 					}
 					if winH > 0 {
-						modalH = max(float32(460), winH-20)
+						modalH = availH
 					}
 				} else {
 					if winW > 0 {
 						modalW = min(max(float32(560), winW*0.92), float32(1680))
-						if winW-28 < modalW {
-							modalW = max(float32(520), winW-28)
+						if availW-8 < modalW {
+							modalW = max(float32(420), availW-8)
 						}
 					}
 					if winH > 0 {
-						modalH = min(max(float32(460), winH*0.88), float32(1060))
-						if winH-32 < modalH {
-							modalH = max(float32(420), winH-32)
+						modalH = min(max(float32(420), availH*0.92), float32(1040))
+						if availH-12 < modalH {
+							modalH = max(float32(340), availH-12)
 						}
 					}
+				}
+				if winW > 0 && modalW > availW {
+					modalW = availW
+				}
+				if winH > 0 && modalH > availH {
+					modalH = availH
 				}
 				return modalW, modalH
 			}
@@ -178,10 +187,12 @@ func (m *Module) renderGitReviewModal(p uikit.Palette) {
 				}
 			}))
 
-			ui.Box().Key("git-review-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(45), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Box().Key("git-review-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(0), s.Padding(8, 10, 10, 10), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(45), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("git-review-panel").Selectable().Style(
 					s.Width(func() float32 { w, _ := modalDims(); return w }),
+					s.MaxWidth(s.Percent(100)),
 					s.Height(func() float32 { _, h := modalDims(); return h }),
+					s.MaxHeight(s.Percent(100)),
 					s.Overflow(s.Clip),
 				).Modal().Role(ui.RoleDialog).Label(i18n.T("t_git_review_dialog_label"))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
@@ -775,7 +786,9 @@ func (m *Module) renderGitReviewDiffPane(p uikit.Palette, rm *gitReviewModalStat
 				return
 			}
 
-			ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+			diffHost := ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Direction(ui.LeftToRight)
+			uikit.AttachDiffFont(k.viewer, p, -0.5, diffHost)
+			diffHost.Children(func() {
 				editor.DiffView(k.viewer).Key("git-diff-view-"+k.relPath).Style(s.Grow(1), s.Width(s.Fill))
 			})
 		})
@@ -915,8 +928,8 @@ func (m *Module) renderWorktreeManagerModal(p uikit.Palette) {
 				}
 			}))
 
-			ui.Box().Key("git-wt-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(46), uikit.ModalMotion).PassThrough(true).Children(func() {
-				panel := ui.Column().Key("git-wt-panel").Selectable().Style(s.Width(modalW), s.MaxHeight(modalH), s.Overflow(s.Clip)).
+			ui.Box().Key("git-wt-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(0), s.Padding(10, 14, 14, 14), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(46), uikit.ModalMotion).PassThrough(true).Children(func() {
+				panel := ui.Column().Key("git-wt-panel").Selectable().Style(s.Width(modalW), s.MaxWidth(s.Percent(100)), s.MaxHeight(uikit.OverlayMaxHeightFunc(c, modalH, 24)), s.Overflow(s.Clip)).
 					Modal().Role(ui.RoleDialog).Label(i18n.T("t_git_wt_dialog_label"))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
 
@@ -1116,7 +1129,7 @@ func (m *Module) renderWorktreeCreateForm(p uikit.Palette, wm *gitWorktreeManage
 
 		ui.Row().Style(s.Width(s.Fill), s.Gap(14), s.Align(s.Center), s.Wrap(true)).Children(func() {
 			ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-				ui.Switch(uikit.BindBool(&wm.NewCopyEnv), i18n.T("t_git_wt_create_copy_env")).Key("git-wt-copy-env")
+				ui.Switch(uikit.BindBool(&wm.NewCopyEnv), i18n.T("t_git_wt_create_copy_env")).Key("git-wt-copy-env").Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(400))), s.TextColor(p.Text))
 			})
 			ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 

@@ -23,7 +23,7 @@ import (
 
 const (
 	dockStackStripH       = float32(34)
-	dockBottomMaxSplitLen = 4
+	dockBottomMaxSplitLen = 8
 	defaultWorkspaceKey   = "__default__"
 )
 
@@ -1777,22 +1777,32 @@ func (m *Module) selectDockBottomPane(zoneID, paneID string) {
 		m.codeWS.ActiveTermID = dispSess.ID
 		m.term.ActiveSessionID = dispSess.ID
 		m.markSessionSeen(dispSess)
-		if ap := dispSess.activePane(); ap != nil && ap.Term != nil {
-			ap.ViewHandle.Focus()
+		if ap := dispSess.activePane(); ap != nil {
+			ap.requestFocus()
 		}
 	}
 }
 
 func (m *Module) splitDockBottomZone(zoneID string) *embeddedTermSession {
+	return m.splitDockBottomZoneWith(zoneID, "", "")
+}
+
+// splitDockBottomZoneWith 在指定底部终端区内并排分屏新建终端；target/agentID 为空时使用底部默认预设，
+// 非空时可按任意 Windows Shell（PowerShell/CMD/Git Bash）、WSL 发行版或 AI Agent 预设临时分屏启动。
+func (m *Module) splitDockBottomZoneWith(zoneID, target, agentID string) *embeddedTermSession {
 	m.ensureDockSynced()
 	z := m.findDockBottomZone(zoneID)
 	if z == nil {
 		z = m.activeDockBottomZone()
 	}
-	if z == nil || len(z.PaneIDs) >= dockBottomMaxSplitLen {
-		return m.launchDockPresetTerminal("bottom")
+	slot := "bottom"
+	if z != nil && len(z.PaneIDs) < dockBottomMaxSplitLen {
+		slot = "bottom:" + z.ID
 	}
-	return m.launchDockPresetTerminal("bottom:" + z.ID)
+	if strings.TrimSpace(target) == "" && strings.TrimSpace(agentID) == "" {
+		return m.launchDockPresetTerminal(slot)
+	}
+	return m.launchDockTempTerminal(slot, target, agentID)
 }
 
 func (m *Module) unsplitDockBottomPane(paneID string) {
@@ -1809,6 +1819,193 @@ func (m *Module) unsplitDockBottomPane(paneID string) {
 	}
 	m.codeWS.DockBottomZones = append(m.codeWS.DockBottomZones, newZone)
 	m.selectDockBottomPane(newZone.ID, paneID)
+}
+
+func (m *Module) unsplitAllDockBottomZone(zoneID string) {
+	m.ensureDockSynced()
+	z := m.findDockBottomZone(zoneID)
+	if z == nil || len(z.PaneIDs) < 2 {
+		return
+	}
+	focusedID := m.codeWS.DockFocusedBottomID
+	rest := append([]string(nil), z.PaneIDs[1:]...)
+	z.PaneIDs = z.PaneIDs[:1]
+	z.ActivePaneID = z.PaneIDs[0]
+	targetZoneID := z.ID
+	targetPaneID := z.PaneIDs[0]
+	for _, pid := range rest {
+		nz := &dockBottomZone{
+			ID:           m.nextDockBottomZoneID(),
+			ActivePaneID: pid,
+			PaneIDs:      []string{pid},
+		}
+		m.codeWS.DockBottomZones = append(m.codeWS.DockBottomZones, nz)
+		if pid == focusedID {
+			targetZoneID = nz.ID
+			targetPaneID = pid
+		}
+	}
+	m.selectDockBottomPane(targetZoneID, targetPaneID)
+}
+
+func (m *Module) mergeDockBottomPaneIntoZone(paneID, targetZoneID string) bool {
+	m.ensureDockSynced()
+	paneID = strings.TrimSpace(paneID)
+	targetZoneID = strings.TrimSpace(targetZoneID)
+	if paneID == "" || targetZoneID == "" {
+		return false
+	}
+	dst := m.findDockBottomZone(targetZoneID)
+	if dst == nil || len(dst.PaneIDs) >= dockBottomMaxSplitLen {
+		return false
+	}
+	if src := m.findDockBottomZoneByPane(paneID); src != nil && src.ID == dst.ID {
+		return false
+	}
+	if m.workspaceFindSessionByID(paneID) == nil {
+		return false
+	}
+	m.removePaneFromDockBottomZones(paneID)
+	// 重新定位目标区（防止切片变动）
+	dst = m.findDockBottomZone(targetZoneID)
+	if dst == nil || len(dst.PaneIDs) >= dockBottomMaxSplitLen {
+		return false
+	}
+	dst.PaneIDs = append(dst.PaneIDs, paneID)
+	dst.ActivePaneID = paneID
+	m.selectDockBottomPane(dst.ID, paneID)
+	return true
+}
+
+func (m *Module) dockBottomMergeTargets(curZoneID string) []*dockBottomZone {
+	_, _, zones, _, _ := m.dockBottomScopedView()
+	out := make([]*dockBottomZone, 0, len(zones))
+	for _, z := range zones {
+		if z == nil || z.ID == curZoneID || len(z.PaneIDs) == 0 || len(z.PaneIDs) >= dockBottomMaxSplitLen {
+			continue
+		}
+		out = append(out, z)
+	}
+	return out
+}
+
+func (m *Module) dockBottomZoneSummaryLabel(z *dockBottomZone) string {
+	if z == nil || len(z.PaneIDs) == 0 {
+		return ""
+	}
+	title := z.PaneIDs[0]
+	if s := m.workspaceFindSessionByID(z.PaneIDs[0]); s != nil {
+		_, _, disp := m.cardTabSessions(s)
+		if disp == nil {
+			disp = s
+		}
+		title = disp.displayTitle()
+	}
+	if len(z.PaneIDs) > 1 {
+		return fmt.Sprintf("%s (%d)", title, len(z.PaneIDs))
+	}
+	return title
+}
+
+func (m *Module) appendDockBottomMergeMenu(menu *ui.Menu, paneID, curZoneID string) {
+	targets := m.dockBottomMergeTargets(curZoneID)
+	if len(targets) == 0 {
+		return
+	}
+	menu.Submenu(i18n.T("t_codews_dock_merge_into_menu"), func(sub *ui.Menu) {
+		for _, tz := range targets {
+			tzID := tz.ID
+			sub.Item(m.dockBottomZoneSummaryLabel(tz)).Icon(uikit.MenuIconForSVG(uikit.IconSplitH)).OnClick(uikit.Action(func() {
+				m.mergeDockBottomPaneIntoZone(paneID, tzID)
+			}))
+		}
+	}).Icon(uikit.MenuIconForSVG(uikit.IconLayers))
+}
+
+func (m *Module) appendDockBottomSplitMenu(menu *ui.Menu, zoneID string) {
+	dk := &m.codeWS.Data.Dock
+	defSummary := m.dockPresetSummary(dk.BottomDefault)
+	menu.Item(i18n.T("t_codews_dock_split_menu") + " · " + defSummary).Icon(uikit.MenuIconForSVG(uikit.IconSplitH)).OnClick(uikit.Action(func() {
+		m.splitDockBottomZone(zoneID)
+	}))
+	menu.Submenu(i18n.T("t_codews_dock_split_env_menu"), func(sub *ui.Menu) {
+		m.buildTerminalEnvAgentMenu(sub, func(target, agentID string) {
+			m.splitDockBottomZoneWith(zoneID, target, agentID)
+		})
+		sub.Separator()
+		sub.Submenu(i18n.T("t_codews_dock_set_default_menu"), func(defSub *ui.Menu) {
+			m.appendDockDefaultPresetMenu(defSub, &dk.BottomDefault)
+		}).Icon(uikit.MenuIconForSVG(uikit.IconSliders))
+	}).Icon(uikit.MenuIconForSVG(uikit.IconTerminal))
+}
+
+// renderMiniSplitEnvBtn 渲染「一键默认分屏 | ▾ 选其他环境/Shell」组合按钮：
+// 点左侧立刻按默认预设并排分屏，点右侧 ▾ 可选任意 Windows Shell / WSL 发行版 / AI Agent 预设或修改默认预设。
+func (m *Module) renderMiniSplitEnvBtn(p uikit.Palette, key string, resolveZoneID func() string, withLabel bool) {
+	dk := &m.codeWS.Data.Dock
+	h := float32(20)
+	innerH := float32(18)
+	if !withLabel {
+		h = 18
+		innerH = 16
+	}
+	ui.Row().Key("mpb-spgrp-"+key).Style(
+		mygostyle.Height(h), mygostyle.Radius(5),
+		mygostyle.Background(p.SurfaceSub.Alpha(0.75)), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.Border.Alpha(0.85)),
+		mygostyle.Align(mygostyle.Center), mygostyle.Overflow(mygostyle.Clip), mygostyle.NoShrink(true),
+	).Children(func() {
+		padMain := mygostyle.Padding(0, 4)
+		if withLabel {
+			padMain = mygostyle.Padding(0, 5)
+		}
+		mainBtn := ui.ButtonBase().Key("mpb-"+key).Style(
+			mygostyle.Height(innerH), padMain,
+			mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Gap(3),
+			mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
+			mygostyle.Hover(mygostyle.Background(p.AccentSoft)),
+		).Label(i18n.T("t_codews_dock_split_pane"))
+		mainBtn.Children(func() {
+			ui.Icon(uikit.IconSplitH).Style(uikit.SizeAttr(10, 10), mygostyle.TextColor(p.TextSecondary), mygostyle.NoShrink(true))
+			if withLabel {
+				ui.Text(i18n.T("t_codews_dock_split_pane")).Style(mygostyle.FontSize(p.FS(10)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.TextSecondary), mygostyle.SingleLine(true))
+			}
+		})
+		mainBtn.OnClick(uikit.Action(func() {
+			if zid := resolveZoneID(); zid != "" {
+				m.splitDockBottomZone(zid)
+			}
+		}))
+
+		ui.Box().Style(mygostyle.Width(1), mygostyle.Height(10), mygostyle.Background(p.Divider), mygostyle.NoShrink(true))
+
+		dropBtn := ui.ButtonBase().Key("mpb-"+key+"-env").Style(
+			mygostyle.Height(innerH), mygostyle.Padding(0, 3.5),
+			mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center),
+			mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
+			mygostyle.Hover(mygostyle.Background(p.AccentSoft)),
+		).Label(i18n.T("t_codews_dock_split_env_aria"))
+		dropBtn.Children(func() {
+			ui.Icon(uikit.IconChevronDown).Style(uikit.SizeAttr(8.5, 8.5), mygostyle.TextColor(p.TextMuted))
+		})
+		dropBtn.Menu(func(menu *ui.Menu) {
+			zid := resolveZoneID()
+			if zid == "" {
+				return
+			}
+			defLbl := i18n.Tf("t_codews_menu_open_default_fmt", i18n.Args{"preset": m.dockPresetSummary(dk.BottomDefault)})
+			menu.Item(defLbl).Icon(uikit.MenuIconForSVG(uikit.IconSplitH)).OnClick(uikit.Action(func() {
+				m.splitDockBottomZone(zid)
+			}))
+			menu.Separator()
+			m.buildTerminalEnvAgentMenu(menu, func(target, agentID string) {
+				m.splitDockBottomZoneWith(zid, target, agentID)
+			})
+			menu.Separator()
+			menu.Submenu(i18n.T("t_codews_dock_set_default_menu"), func(sub *ui.Menu) {
+				m.appendDockDefaultPresetMenu(sub, &dk.BottomDefault)
+			}).Icon(uikit.MenuIconForSVG(uikit.IconSliders))
+		})
+	})
 }
 
 func (m *Module) requestCloseDockBottomZone(zoneID string) {
@@ -3060,182 +3257,307 @@ func (m *Module) renderDockSingleTopStack(p uikit.Palette, stID string) {
 		}, func() {
 			ui.Row().Key("dock-stbar-"+stID).Unselectable().Style(mygostyle.Height(30), mygostyle.NoShrink(true), mygostyle.Padding(0, 8), mygostyle.Gap(5), mygostyle.Align(mygostyle.Center), mygostyle.Background(p.SurfaceSub), mygostyle.BorderColor(p.Divider), mygostyle.BorderWidth(0, 0, 1, 0)).Children(func() {
 				ui.ScrollView().Style(mygostyle.Direction(mygostyle.Horizontal), mygostyle.Overflow(mygostyle.ScrollX), mygostyle.Grow(1), mygostyle.MinWidth(0)).Children(func() {
-					type dockStackBarKey struct {
-						multiStack  bool
-						isFocused   bool
-						curActiveID string
-						termFilter  string
-						pillsHash   uint64
-						locale      string
-					}
-					ui.DynamicOn(func() dockStackBarKey {
-						m.dockRev.Track()
-						_ = m.termRev.Get()
-						_ = m.sidebarRev.Get()
-						st, _, list, _, _, scope := m.dockStackResolvedState(stID)
-						if st == nil {
-							return dockStackBarKey{}
-						}
-						curActiveID := m.dockTopStackActiveID(st, list, scope.MemoryKey)
-						h := uint64(fnvOffset64)
-						h = fnvMixInt(h, len(list))
-						h = fnvMixStr(h, m.codeWS.RenamingTermID)
-						h = fnvMixStr(h, m.codeWS.RenameTermLocation)
-						for _, s := range list {
-							if s == nil {
-								continue
+					ui.Row().Style(mygostyle.Height(24), mygostyle.Gap(4), mygostyle.Align(mygostyle.Center)).Children(func() {
+						ui.Show(func() bool {
+							m.dockRev.Track()
+							_ = m.termRev.Get()
+							_ = m.sidebarRev.Get()
+							st, _, list, _, _, _ := m.dockStackResolvedState(stID)
+							return st != nil && len(list) == 0
+						}, func() {
+							ui.Text(i18n.T("t_codews_dock_stack_bar_empty")).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true))
+						})
+						ui.Show(func() bool {
+							m.dockRev.Track()
+							_ = m.termRev.Get()
+							_ = m.sidebarRev.Get()
+							st, _, list, _, _, _ := m.dockStackResolvedState(stID)
+							if st == nil || len(list) == 0 || m.codeWS.TermFilter == "" {
+								return false
 							}
-							tabs, _, dispSess := m.cardTabSessions(s)
-							if dispSess == nil {
-								dispSess = s
-							}
-							h = fnvMixStr(h, s.ID)
-							h = fnvMixStr(h, dispSess.ID)
-							h = fnvMixStr(h, dispSess.displayTitle())
-							h = fnvMixInt(h, len(tabs))
-							if dispSess.hasRunningPane() {
-								h = fnvMixInt(h, 1)
-							}
-							if dispSess.isLazyStandby() {
-								h = fnvMixInt(h, 2)
-							}
-							if m.cardHasExplicitAlert(s) {
-								h = fnvMixInt(h, 4)
-							}
-						}
-						return dockStackBarKey{
-							multiStack:  len(m.codeWS.DockTopStacks) > 1,
-							isFocused:   m.codeWS.DockFocusedStackID == stID,
-							curActiveID: curActiveID,
-							termFilter:  m.codeWS.TermFilter,
-							pillsHash:   h,
-							locale:      i18n.Active(),
-						}
-					}, func(_ dockStackBarKey) {
-						st, _, list, _, _, scope := m.dockStackResolvedState(stID)
-						if st == nil {
-							return
-						}
-						multiStack := len(m.codeWS.DockTopStacks) > 1
-						isFocusedStack := m.codeWS.DockFocusedStackID == stID
-						curActiveID := m.dockTopStackActiveID(st, list, scope.MemoryKey)
+							return len(m.filterSessionsByQuery(list, m.codeWS.TermFilter)) == 0
+						}, func() {
+							ui.Text(i18n.T("t_codews_mt_filter_empty")).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true))
+						})
 
-						ui.Row().Style(mygostyle.Height(24), mygostyle.Gap(4), mygostyle.Align(mygostyle.Center)).Children(func() {
-							visiblePills := m.filterSessionsByQuery(list, m.codeWS.TermFilter)
-							if len(list) == 0 {
-								ui.Text(i18n.T("t_codews_dock_stack_bar_empty")).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true))
-							} else if len(visiblePills) == 0 {
-								ui.Text(i18n.T("t_codews_mt_filter_empty")).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true))
+						// 使用按图层宿主 ID 键控的 ui.For + 响应式样式闭包：切换图层时 0 节点重建、横向滚动位置不抖动。
+						ui.For(func() []string {
+							m.dockRev.Track()
+							_ = m.termRev.Get()
+							_ = m.sidebarRev.Get()
+							st, _, list, _, _, _ := m.dockStackResolvedState(stID)
+							if st == nil || len(list) == 0 {
+								return nil
 							}
-							for pos, s := range list {
-								if m.codeWS.TermFilter != "" {
-									matched := false
-									for _, vp := range visiblePills {
-										if vp.ID == s.ID {
-											matched = true
-											break
-										}
-									}
-									if !matched {
-										continue
+							visible := list
+							if m.codeWS.TermFilter != "" {
+								visible = m.filterSessionsByQuery(list, m.codeWS.TermFilter)
+							}
+							ids := make([]string, 0, len(visible))
+							for _, s := range visible {
+								if s != nil {
+									ids = append(ids, s.ID)
+								}
+							}
+							return ids
+						}, func(id string) string { return id }, func(layerHostID string) {
+							hid := layerHostID
+							resolveLayerMeta := func() (pos int, host *embeddedTermSession, disp *embeddedTermSession, tabCount int, isCur, isPrimary, hasAlert bool) {
+								st, _, list, _, _, scope := m.dockStackResolvedState(stID)
+								if st == nil {
+									return -1, nil, nil, 0, false, false, false
+								}
+								curActiveID := m.dockTopStackActiveID(st, list, scope.MemoryKey)
+								multiStack := len(m.codeWS.DockTopStacks) > 1
+								isFocusedStack := m.codeWS.DockFocusedStackID == stID
+								pos = -1
+								for i, s := range list {
+									if s != nil && s.ID == hid {
+										pos = i
+										host = s
+										break
 									}
 								}
-								sCopy := s
-								tabs, _, dispSess := m.cardTabSessions(sCopy)
+								if host == nil {
+									return -1, nil, nil, 0, false, false, false
+								}
+								tabs, _, dispSess := m.cardTabSessions(host)
 								if dispSess == nil {
-									dispSess = sCopy
+									dispSess = host
 								}
-								dispCopy := dispSess
-								hasAlert := m.cardHasExplicitAlert(sCopy)
-								isCur := sCopy.ID == curActiveID
-								isPrimaryActive := isCur && (!multiStack || isFocusedStack)
-								if m.renamingWorkspaceTermAt(dispCopy.ID, termRenameLayer) {
-									ui.Row().Key("dock-lpill-rn-"+stID+"-"+sCopy.ID).Style(mygostyle.Height(22), mygostyle.Width(150), mygostyle.Padding(0, 6), mygostyle.Radius(6), mygostyle.Background(p.Input), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.AccentBorder), mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
-										m.renderInlineRenameTermInput(p, "dock-lp-in-"+dispCopy.ID, dispCopy, p.FS(10.5))
-									})
-									continue
+								isCur = host.ID == curActiveID
+								isPrimary = isCur && (!multiStack || isFocusedStack)
+								hasAlert = m.cardHasExplicitAlert(host)
+								return pos, host, dispSess, len(tabs), isCur, isPrimary, hasAlert
+							}
+
+							ui.DynamicOn(func() bool {
+								m.dockRev.Track()
+								_ = m.termRev.Get()
+								_, _, disp, _, _, _, _ := resolveLayerMeta()
+								return disp != nil && m.renamingWorkspaceTermAt(disp.ID, termRenameLayer)
+							}, func(renaming bool) {
+								if renaming {
+									_, _, disp, _, _, _, _ := resolveLayerMeta()
+									if disp != nil {
+										ui.Row().Key("dock-lpill-rn-"+stID+"-"+hid).Style(mygostyle.Height(22), mygostyle.Width(150), mygostyle.Padding(0, 6), mygostyle.Radius(6), mygostyle.Background(p.Input), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.AccentBorder), mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
+											m.renderInlineRenameTermInput(p, "dock-lp-in-"+disp.ID, disp, p.FS(10.5))
+										})
+									}
+									return
 								}
 
-								pillAttrs := []mygostyle.Attr{
+								pillHovered := ui.NewSignal(false)
+								pill := ui.ButtonBase().Key("dock-lpill-" + stID + "-" + hid).Style(
 									mygostyle.Height(22), mygostyle.Padding(0, 8), mygostyle.Radius(6),
 									mygostyle.Align(mygostyle.Center), mygostyle.Gap(5),
 									mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
-								}
-								if isPrimaryActive {
-									pillAttrs = append(pillAttrs,
-										mygostyle.Background(p.Accent), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.Accent),
-										mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 2, Blur: 6, Spread: 0, Color: p.Accent.Alpha(0.28)}),
-									)
-								} else if isCur {
-									pillAttrs = append(pillAttrs, mygostyle.Background(p.AccentSoft), mygostyle.BorderWidth(1.2), mygostyle.BorderColor(p.Accent))
-								} else if hasAlert {
-									pillAttrs = append(pillAttrs,
-										mygostyle.Background(p.Card), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.Warning.Alpha(0.52)),
-										mygostyle.Hover(mygostyle.Background(p.CardHover), mygostyle.BorderColor(p.BorderStrong)),
-									)
-								} else {
-									pillAttrs = append(pillAttrs,
-										mygostyle.Background(p.Canvas.Alpha(0.65)), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.Border.Alpha(0.65)),
-										mygostyle.Hover(mygostyle.Background(p.CardHover), mygostyle.BorderColor(p.BorderStrong)),
-									)
-								}
-								pill := ui.ButtonBase().Key("dock-lpill-" + stID + "-" + sCopy.ID).Style(pillAttrs...).Label(dispCopy.displayTitle())
+									mygostyle.BorderWidth(func() float32 {
+										m.dockRev.Track()
+										_, _, _, _, isCur, isPrimary, _ := resolveLayerMeta()
+										if isCur && !isPrimary {
+											return 1.2
+										}
+										return 1
+									}),
+									mygostyle.Background(func() mygostyle.Color {
+										m.dockRev.Track()
+										_ = m.termRev.Get()
+										_, _, _, _, isCur, isPrimary, hasAlert := resolveLayerMeta()
+										if isPrimary {
+											return p.Accent
+										}
+										if isCur {
+											return p.AccentSoft
+										}
+										if pillHovered.Get() {
+											return p.CardHover
+										}
+										if hasAlert {
+											return p.Card
+										}
+										return p.Canvas.Alpha(0.65)
+									}),
+									mygostyle.BorderColor(func() mygostyle.Color {
+										m.dockRev.Track()
+										_ = m.termRev.Get()
+										_, _, _, _, isCur, isPrimary, hasAlert := resolveLayerMeta()
+										if isPrimary || isCur {
+											return p.Accent
+										}
+										if pillHovered.Get() {
+											return p.BorderStrong
+										}
+										if hasAlert {
+											return p.Warning.Alpha(0.52)
+										}
+										return p.Border.Alpha(0.65)
+									}),
+								).Label(func() string {
+									m.dockRev.Track()
+									_ = m.termRev.Get()
+									_, _, disp, _, _, _, _ := resolveLayerMeta()
+									if disp != nil {
+										return disp.displayTitle()
+									}
+									return hid
+								})
+								pill.OnHover(pillHovered.Set)
 								pill.Children(func() {
-									if hasAlert && !isCur {
+									ui.Show(func() bool {
+										m.dockRev.Track()
+										_ = m.termRev.Get()
+										_, _, _, _, isCur, _, hasAlert := resolveLayerMeta()
+										return hasAlert && !isCur
+									}, func() {
 										ui.Icon(uikit.IconBell).Style(uikit.SizeAttr(10, 10), mygostyle.TextColor(p.Warning), mygostyle.NoShrink(true))
-									} else {
-										dotCol := m.workspaceTerminalStatusDot(p, dispCopy)
-										if dispCopy.isLazyStandby() {
-											dotCol = p.Accent.Alpha(0.65)
-										}
-										if isPrimaryActive {
-											dotCol = p.AccentText
-											if !dispCopy.hasRunningPane() {
-												dotCol = p.AccentText.Alpha(0.55)
+									})
+									ui.Show(func() bool {
+										m.dockRev.Track()
+										_ = m.termRev.Get()
+										_, _, _, _, isCur, _, hasAlert := resolveLayerMeta()
+										return !hasAlert || isCur
+									}, func() {
+										ui.Box().Style(uikit.SizeAttr(6, 6), mygostyle.Radius(99), mygostyle.NoShrink(true), mygostyle.Background(func() mygostyle.Color {
+											m.dockRev.Track()
+											_ = m.termRev.Get()
+											_, _, disp, _, _, isPrimary, _ := resolveLayerMeta()
+											if isPrimary {
+												if disp != nil && !disp.hasRunningPane() {
+													return p.AccentText.Alpha(0.55)
+												}
+												return p.AccentText
 											}
+											if disp != nil && disp.isLazyStandby() {
+												return p.Accent.Alpha(0.65)
+											}
+											return m.workspaceTerminalStatusDot(p, disp)
+										}))
+									})
+									ui.Text(func() string {
+										m.dockRev.Track()
+										_ = m.termRev.Get()
+										pos, _, _, _, _, _, _ := resolveLayerMeta()
+										if pos < 0 {
+											return ""
 										}
-										ui.Box().Style(uikit.SizeAttr(6, 6), mygostyle.Radius(99), mygostyle.Background(dotCol), mygostyle.NoShrink(true))
-									}
-									numCol := p.TextMuted
-									fg := p.TextSecondary
-									fw := 500
-									if isPrimaryActive {
-										numCol = p.AccentText.Alpha(0.85)
-										fg = p.AccentText
-										fw = 700
-									} else if isCur {
-										numCol = p.Accent
-										fg = p.Accent
-										fw = 700
-									} else if hasAlert {
-										numCol = p.Warning
-										fg = p.Text
-										fw = 600
-									}
-									ui.Textf("#%d", pos+1).Style(mygostyle.FontSize(p.FS(10)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(numCol), mygostyle.SingleLine(true))
-									ui.Text(dispCopy.displayTitle()).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(fw))), mygostyle.TextColor(fg), mygostyle.MaxWidth(155), mygostyle.SingleLine(true))
-									if dispCopy.isLazyStandby() {
+										return fmt.Sprintf("#%d", pos+1)
+									}).Style(
+										mygostyle.FontSize(p.FS(10)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))),
+										mygostyle.FontFeatures("tnum"), mygostyle.SingleLine(true),
+										mygostyle.TextColor(func() mygostyle.Color {
+											m.dockRev.Track()
+											_ = m.termRev.Get()
+											_, _, _, _, isCur, isPrimary, hasAlert := resolveLayerMeta()
+											if isPrimary {
+												return p.AccentText.Alpha(0.85)
+											}
+											if isCur {
+												return p.Accent
+											}
+											if hasAlert {
+												return p.Warning
+											}
+											return p.TextMuted
+										}),
+									)
+									ui.Text(func() string {
+										m.dockRev.Track()
+										_ = m.termRev.Get()
+										_, _, disp, _, _, _, _ := resolveLayerMeta()
+										if disp != nil {
+											return disp.displayTitle()
+										}
+										return ""
+									}).Style(
+										mygostyle.FontSize(p.FS(10.5)), mygostyle.MaxWidth(155), mygostyle.SingleLine(true),
+										mygostyle.FontWeight(func() mygostyle.Weight {
+											m.dockRev.Track()
+											_ = m.termRev.Get()
+											_, _, _, _, isCur, isPrimary, hasAlert := resolveLayerMeta()
+											if isPrimary || isCur {
+												return mygostyle.Weight(p.FW(700))
+											}
+											if hasAlert {
+												return mygostyle.Weight(p.FW(600))
+											}
+											return mygostyle.Weight(p.FW(500))
+										}),
+										mygostyle.TextColor(func() mygostyle.Color {
+											m.dockRev.Track()
+											_ = m.termRev.Get()
+											_, _, _, _, isCur, isPrimary, hasAlert := resolveLayerMeta()
+											if isPrimary {
+												return p.AccentText
+											}
+											if isCur {
+												return p.Accent
+											}
+											if hasAlert {
+												return p.Text
+											}
+											return p.TextSecondary
+										}),
+									)
+									ui.Show(func() bool {
+										m.dockRev.Track()
+										_ = m.termRev.Get()
+										_, _, disp, _, _, _, _ := resolveLayerMeta()
+										return disp != nil && disp.isLazyStandby()
+									}, func() {
 										uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, i18n.T("t_term_lazy_badge"))
-									}
-									if len(tabs) > 1 {
-										if isPrimaryActive {
-											uikit.RenderTinyTag(p, p.AccentText.Alpha(0.22), p.AccentText, i18n.Tf("t_codews_card_tab_count", i18n.Args{"count": len(tabs)}))
-										} else {
-											uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.Tf("t_codews_card_tab_count", i18n.Args{"count": len(tabs)}))
-										}
-									}
+									})
+									ui.Show(func() bool {
+										m.dockRev.Track()
+										_ = m.termRev.Get()
+										_, _, _, tabCount, _, _, _ := resolveLayerMeta()
+										return tabCount > 1
+									}, func() {
+										ui.Box().Style(
+											mygostyle.Padding(0, 5), mygostyle.Height(16), mygostyle.Radius(99),
+											mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.NoShrink(true),
+											mygostyle.Background(func() mygostyle.Color {
+												m.dockRev.Track()
+												_, _, _, _, _, isPrimary, _ := resolveLayerMeta()
+												if isPrimary {
+													return p.AccentText.Alpha(0.22)
+												}
+												return p.AccentSoft
+											}),
+										).Children(func() {
+											ui.Text(func() string {
+												m.dockRev.Track()
+												_ = m.termRev.Get()
+												_, _, _, tabCount, _, _, _ := resolveLayerMeta()
+												return i18n.Tf("t_codews_card_tab_count", i18n.Args{"count": tabCount})
+											}).Style(
+												mygostyle.FontSize(p.FS(9.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.SingleLine(true),
+												mygostyle.TextColor(func() mygostyle.Color {
+													m.dockRev.Track()
+													_, _, _, _, _, isPrimary, _ := resolveLayerMeta()
+													if isPrimary {
+														return p.AccentText
+													}
+													return p.Accent
+												}),
+											)
+										})
+									})
 								})
 								pill.OnPointer(func(ev ui.PointerEvent) {
 									if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 {
 										uikit.Action(func() {
-											m.beginRenameWorkspaceTermAt(dispCopy, termRenameLayer)
+											_, _, disp, _, _, _, _ := resolveLayerMeta()
+											if disp != nil {
+												m.beginRenameWorkspaceTermAt(disp, termRenameLayer)
+											}
 										})()
 									}
 								})
 								pill.OnClick(uikit.Action(func() {
-									m.selectDockTopSession(sCopy.ID)
+									m.selectDockTopSession(hid)
 								}))
-							}
+							})
 						})
 					})
 				})
@@ -3325,13 +3647,13 @@ func (m *Module) renderDockSingleTopStack(p uikit.Palette, stID string) {
 			boxAttrs := []mygostyle.Attr{
 				mygostyle.Radius(radius),
 				mygostyle.Background(m.activeTerminalBackground(p.Dark)),
-				mygostyle.BorderWidth(1.4),
+				mygostyle.BorderWidth(1),
 				mygostyle.BorderColor(func() mygostyle.Color {
 					m.dockRev.Track()
 					if len(m.codeWS.DockTopStacks) > 1 && m.codeWS.DockFocusedStackID != stID {
-						return p.BorderStrong
+						return p.Border
 					}
-					return p.AccentBorder
+					return p.AccentBorder.Alpha(0.55)
 				}),
 				mygostyle.Overflow(mygostyle.Clip),
 			}
@@ -3360,12 +3682,18 @@ func (m *Module) renderDockSingleTopStack(p uikit.Palette, stID string) {
 					return front, frontTabs, activeSub
 				}
 
-				hdr := ui.Row().Key("dock-front-hdr-"+stID+"-"+frontHostID).Unselectable().Style(mygostyle.Height(28), mygostyle.NoShrink(true), mygostyle.Padding(0, 8), mygostyle.Gap(5), mygostyle.Align(mygostyle.Center), mygostyle.Background(p.Card), mygostyle.BorderColor(p.Divider), mygostyle.BorderWidth(0, 0, 1, 0))
+				hdr := ui.Row().Key("dock-front-hdr-"+stID+"-"+frontHostID).Unselectable().Style(mygostyle.Height(28), mygostyle.NoShrink(true), mygostyle.Padding(0, 8), mygostyle.Gap(5), mygostyle.Align(mygostyle.Center), mygostyle.Background(p.Card))
 				hdr.ContextMenu(func(menu *ui.Menu) {
 					front, frontTabs, activeSub := resolveFront()
 					if front == nil {
 						return
 					}
+					menu.Item(i18n.T("t_term_act_tear_out")).Icon(uikit.MenuIconForSVG(uikit.IconExternalLink)).OnClick(uikit.Action(func() {
+						if activeSub != nil {
+							_ = m.TearOutWorkspaceSession(activeSub.ID, true, false)
+						}
+					}))
+					menu.Separator()
 					menu.Submenu(i18n.T("t_codews_dock_card_add_subtab"), func(sub *ui.Menu) {
 						defLbl := i18n.Tf("t_codews_menu_open_default_fmt", i18n.Args{"preset": m.dockPresetSummary(dk.TopDefault)})
 						sub.Item(defLbl).Icon(uikit.MenuIconForSVG(uikit.IconPlus)).OnClick(uikit.Action(func() {
@@ -3393,6 +3721,30 @@ func (m *Module) renderDockSingleTopStack(p uikit.Palette, stID string) {
 						}))
 					}
 				})
+				{
+					topCtx := ui.Current()
+					draggingOut := false
+					hdr.OnPointer(func(ev ui.PointerEvent) {
+						switch ev.Kind {
+						case ui.PointerPress:
+							if ev.Button == 0 && ev.Clicks == 1 {
+								draggingOut = true
+							}
+						case ui.PointerMove:
+							if draggingOut && isPointerOutsideWindow(ev, topCtx) {
+								draggingOut = false
+								_, _, activeSub := resolveFront()
+								if activeSub != nil {
+									uikit.Action(func() {
+										_ = m.TearOutWorkspaceSession(activeSub.ID, true, true)
+									})()
+								}
+							}
+						case ui.PointerRelease:
+							draggingOut = false
+						}
+					})
+				}
 				hdr.Children(func() {
 					ui.Box().Style(
 						uikit.SizeAttr(6, 6), mygostyle.Radius(99), mygostyle.NoShrink(true),
@@ -4019,6 +4371,7 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 			bottomLen        int
 			activeZoneID     string
 			activeZoneLen    int
+			tearOutLen       int
 			presetSummary    string
 			locale           string
 		}
@@ -4042,6 +4395,7 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 				bottomLen:        len(bottomList),
 				activeZoneID:     azID,
 				activeZoneLen:    azLen,
+				tearOutLen:       len(m.term.TearOutWindows),
 				presetSummary:    m.dockPresetSummary(dk.BottomDefault),
 				locale:           i18n.Active(),
 			}
@@ -4056,13 +4410,40 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 				m.renderDockSplitLaunchButton(p, "dock-btm-launch", "bottom", &dk.BottomDefault, func(menu *ui.Menu) {
 					if activeZone != nil && len(activeZone.PaneIDs) < dockBottomMaxSplitLen {
 						azID := activeZone.ID
-						menu.Item(i18n.T("t_codews_dock_split_menu")).Icon(uikit.MenuIconForSVG(uikit.IconSplitH)).OnClick(uikit.Action(func() {
-							m.splitDockBottomZone(azID)
-						}))
+						m.appendDockBottomSplitMenu(menu, azID)
 					}
 				})
 
 				ui.Spacer()
+
+				if bk.tearOutLen > 0 {
+					fltBtn := ui.ButtonBase().Key("dock-btm-floating-list").Style(
+						mygostyle.Height(24), mygostyle.Padding(0, 7), mygostyle.Radius(6),
+						mygostyle.Align(mygostyle.Center), mygostyle.Gap(4), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
+						mygostyle.Background(p.AccentSoft), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.AccentBorder),
+						mygostyle.Hover(mygostyle.Background(p.CardHover)),
+					).Label(i18n.Tf("t_term_floating_count_badge", i18n.Args{"count": bk.tearOutLen}))
+					fltBtn.Children(func() {
+						ui.Icon(uikit.IconExternalLink).Style(uikit.SizeAttr(11, 11), mygostyle.TextColor(p.Accent), mygostyle.NoShrink(true))
+						ui.Text(i18n.Tf("t_term_floating_count_badge", i18n.Args{"count": bk.tearOutLen})).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.Accent), mygostyle.SingleLine(true))
+					})
+					fltBtn.Menu(func(menu *ui.Menu) {
+						for _, tid := range m.sortedWorkspaceTearOutIDs() {
+							idCopy := tid
+							title := idCopy
+							if entry := m.term.TearOutWindows[idCopy]; entry != nil && entry.Session != nil {
+								title = entry.Session.displayTitle()
+							}
+							menu.Item(title).Icon(uikit.MenuIconForSVG(uikit.IconMonitor)).OnClick(uikit.Action(func() {
+								m.FocusWorkspaceTearOutWindow(idCopy)
+							}))
+						}
+						menu.Separator()
+						menu.Item(i18n.T("t_term_reattach_all")).Icon(uikit.MenuIconForSVG(uikit.IconLayers)).OnClick(uikit.Action(func() {
+							m.ReattachAllWorkspaceTearOutSessions()
+						}))
+					})
+				}
 
 				uikit.RenderPillButton(p, "dock-btm-toggle-list", uikit.IconSidebar, i18n.T("t_codews_dock_toggle_list"), !bk.sidebarCollapsed, func() {
 					dk.BottomSidebarCollapsed = !dk.BottomSidebarCollapsed
@@ -4085,8 +4466,8 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 				moreBtn := ui.ButtonBase().Key("dock-btm-more").Style(
 					mygostyle.Height(24), mygostyle.Padding(0, 7), mygostyle.Radius(6),
 					mygostyle.Align(mygostyle.Center), mygostyle.Gap(4), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
-					mygostyle.Background(p.Canvas), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.Border),
-					mygostyle.Hover(mygostyle.Background(p.SurfaceSub), mygostyle.BorderColor(p.BorderStrong)),
+					mygostyle.Background(p.SurfaceSub.Alpha(0.72)),
+					mygostyle.Hover(mygostyle.Background(p.SurfaceSub)),
 				).Label(i18n.T("t_codews_toolbar_more"))
 				moreBtn.Children(func() {
 					ui.Icon(uikit.IconMore).Style(uikit.SizeAttr(12, 12), mygostyle.TextColor(p.TextSecondary), mygostyle.NoShrink(true))
@@ -4235,8 +4616,12 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 								if activeSub == nil {
 									activeSub = sCopy
 								}
+								changed := activeSub.NeedsAttention || activeSub.Activity == "attention"
 								ownerZone := m.findDockBottomZoneByPane(sCopy.ID)
 								if ownerZone != nil {
+									if m.codeWS.DockActiveBottomZoneID != ownerZone.ID || ownerZone.ActivePaneID != sCopy.ID {
+										changed = true
+									}
 									m.codeWS.DockActiveBottomZoneID = ownerZone.ID
 									ownerZone.ActivePaneID = sCopy.ID
 									if af := m.activeCodeFolder(); af != nil {
@@ -4246,7 +4631,8 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 								if af := m.activeCodeFolder(); af != nil {
 									m.recordDockActiveSide(af.ID, "bottom")
 								}
-								if m.codeWS.DockFocusedBottomID != sCopy.ID {
+								if m.codeWS.DockFocusedBottomID != sCopy.ID || m.codeWS.ActiveTermID != activeSub.ID || m.term.ActiveSessionID != activeSub.ID {
+									changed = true
 									m.codeWS.DockFocusedBottomID = sCopy.ID
 									m.codeWS.ActiveTermID = activeSub.ID
 									m.term.ActiveSessionID = activeSub.ID
@@ -4255,7 +4641,11 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 									ap.ViewHandle.Focus()
 								}
 								m.markSessionSeen(activeSub)
-								m.bumpTerminalFocusChange()
+								if changed {
+									m.bumpTerminalFocusChange()
+								} else {
+									uikit.MarkScopedUpdate()
+								}
 							})()
 						})
 						paneCol.Children(func() {
@@ -4298,7 +4688,6 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 								}),
 								mygostyle.NoShrink(true), mygostyle.Padding(0, 7), mygostyle.Gap(5),
 								mygostyle.Align(mygostyle.Center), mygostyle.Background(p.Card),
-								mygostyle.BorderColor(p.Divider), mygostyle.BorderWidth(0, 0, 1, 0),
 							)
 							btmHdr.ContextMenu(func(menu *ui.Menu) {
 								sCopy, tabs, activeSub := resolveBtmPane()
@@ -4315,15 +4704,22 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 									canSplitHere = len(ownerZone.PaneIDs) < dockBottomMaxSplitLen
 								}
 								if canSplitHere {
-									menu.Item(i18n.T("t_codews_dock_split_menu")).Icon(uikit.MenuIconForSVG(uikit.IconSplitH)).OnClick(uikit.Action(func() {
-										m.splitDockBottomZone(ownerZoneID)
-									}))
+									m.appendDockBottomSplitMenu(menu, ownerZoneID)
 								}
 								if canUnsplit {
 									menu.Item(i18n.T("t_codews_dock_unsplit_menu")).Icon(uikit.MenuIconForSVG(uikit.IconExternalLink)).OnClick(uikit.Action(func() {
 										m.unsplitDockBottomPane(sCopy.ID)
 									}))
+									menu.Item(i18n.T("t_codews_dock_unsplit_all_menu")).Icon(uikit.MenuIconForSVG(uikit.IconLayers)).OnClick(uikit.Action(func() {
+										m.unsplitAllDockBottomZone(ownerZoneID)
+									}))
 								}
+								m.appendDockBottomMergeMenu(menu, sCopy.ID, ownerZoneID)
+								menu.Item(i18n.T("t_term_act_tear_out")).Icon(uikit.MenuIconForSVG(uikit.IconMonitor)).OnClick(uikit.Action(func() {
+									if activeSub != nil {
+										_ = m.TearOutWorkspaceSession(activeSub.ID, true, false)
+									}
+								}))
 								menu.Submenu(i18n.T("t_codews_dock_card_add_subtab"), func(sub *ui.Menu) {
 									defLbl := i18n.Tf("t_codews_menu_open_default_fmt", i18n.Args{"preset": m.dockPresetSummary(dk.BottomDefault)})
 									sub.Item(defLbl).Icon(uikit.MenuIconForSVG(uikit.IconPlus)).OnClick(uikit.Action(func() {
@@ -4351,6 +4747,30 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 									}
 								}))
 							})
+							{
+								btmCtx := ui.Current()
+								draggingOut := false
+								btmHdr.OnPointer(func(ev ui.PointerEvent) {
+									switch ev.Kind {
+									case ui.PointerPress:
+										if ev.Button == 0 && ev.Clicks == 1 {
+											draggingOut = true
+										}
+									case ui.PointerMove:
+										if draggingOut && isPointerOutsideWindow(ev, btmCtx) {
+											draggingOut = false
+											_, _, activeSub := resolveBtmPane()
+											if activeSub != nil {
+												uikit.Action(func() {
+													_ = m.TearOutWorkspaceSession(activeSub.ID, true, true)
+												})()
+											}
+										}
+									case ui.PointerRelease:
+										draggingOut = false
+									}
+								})
+							}
 							btmHdr.Children(func() {
 								ui.Box().Style(
 									uikit.SizeAttr(6, 6), mygostyle.Radius(99), mygostyle.NoShrink(true),
@@ -4422,11 +4842,29 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 											titleBtn.Children(func() {
 												ui.Text(sk.title).Style(mygostyle.FontSize(p.FS(11)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.TextColor(p.Text), mygostyle.Grow(1), mygostyle.SingleLine(true))
 											})
+											titleCtx := ui.Current()
+											titleDraggingOut := false
 											titleBtn.OnPointer(func(ev ui.PointerEvent) {
-												if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 {
-													uikit.Action(func() {
-														m.beginRenameWorkspaceTermAt(activeSub, termRenameCard)
-													})()
+												switch ev.Kind {
+												case ui.PointerPress:
+													if ev.Button == 0 && ev.Clicks >= 2 {
+														titleDraggingOut = false
+														uikit.Action(func() {
+															m.beginRenameWorkspaceTermAt(activeSub, termRenameCard)
+														})()
+													} else if ev.Button == 0 && ev.Clicks == 1 {
+														titleDraggingOut = true
+													}
+												case ui.PointerMove:
+													if titleDraggingOut && isPointerOutsideWindow(ev, titleCtx) {
+														titleDraggingOut = false
+														sid := activeSub.ID
+														uikit.Action(func() {
+															_ = m.TearOutWorkspaceSession(sid, true, true)
+														})()
+													}
+												case ui.PointerRelease, ui.PointerCancel:
+													titleDraggingOut = false
 												}
 											})
 										}
@@ -4457,7 +4895,36 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 									return len(tabs) == 1
 								}, func() {
 									if sCopy := m.workspaceFindSessionByID(paneHostID); sCopy != nil {
-										m.renderCardAddSubTabButton(p, "dock-btm-"+paneHostID, sCopy)
+										m.renderCardAddSubTabButton(p, "dock-btm-s-"+paneHostID, sCopy)
+									}
+								})
+								ui.Show(func() bool {
+									m.termRev.Track()
+									_ = m.dockRev.Get()
+									ownerZone := m.findDockBottomZoneByPane(paneHostID)
+									return ownerZone != nil && len(ownerZone.PaneIDs) < dockBottomMaxSplitLen
+								}, func() {
+									m.renderMiniSplitEnvBtn(p, "dock-p-sp-"+paneHostID, func() string {
+										if oz := m.findDockBottomZoneByPane(paneHostID); oz != nil {
+											return oz.ID
+										}
+										return ""
+									}, true)
+								})
+								ui.Show(func() bool {
+									m.termRev.Track()
+									_ = m.dockRev.Get()
+									ownerZone := m.findDockBottomZoneByPane(paneHostID)
+									return ownerZone != nil && len(ownerZone.PaneIDs) > 1
+								}, func() {
+									renderMiniPaneBtn(p, "dock-p-un-"+paneHostID, uikit.IconExternalLink, i18n.T("t_codews_dock_unsplit_pane"), func() {
+										m.unsplitDockBottomPane(paneHostID)
+									})
+								})
+								renderMiniPaneBtn(p, "dock-p-fl-"+paneHostID, uikit.IconMonitor, i18n.T("t_term_act_tear_out"), func() {
+									_, _, activeSub := resolveBtmPane()
+									if activeSub != nil {
+										_ = m.TearOutWorkspaceSession(activeSub.ID, true, false)
 									}
 								})
 								cls := ui.ButtonBase().Key("dock-p-cls-"+paneHostID).Style(
@@ -4653,24 +5120,19 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 										}
 										hasAlert := m.cardHasExplicitAlert(s)
 
-										rowBg := p.Canvas
-										rowBorder := p.Border.Alpha(0.55)
-										rowBorderW := float32(1)
-										rowHover := mygostyle.Hover(mygostyle.Background(p.CardHover), mygostyle.BorderColor(p.BorderStrong))
+										rowBg := mygostyle.Transparent
+										rowHover := mygostyle.Hover(mygostyle.Background(p.CardHover))
 										if isActiveZone {
 											rowBg = p.AccentSoft
-											rowBorder = p.AccentBorder
-											rowBorderW = 1.2
-											rowHover = mygostyle.Hover(mygostyle.Background(p.AccentSoft), mygostyle.BorderColor(p.AccentBorder))
+											rowHover = mygostyle.Hover(mygostyle.Background(p.AccentSoft))
 										} else if hasAlert {
-											rowBg = p.Card
-											rowBorder = p.Warning.Alpha(0.5)
+											rowBg = p.WarningSoft.Alpha(0.65)
 										}
 										row := ui.Row().Key("dock-zrow-"+zCopy.ID).Group().Style(
 											mygostyle.Width(mygostyle.Fill), mygostyle.Height(30), mygostyle.Padding(0, 6),
 											mygostyle.Gap(5), mygostyle.Radius(6), mygostyle.Align(mygostyle.Center),
 											mygostyle.Cursor(mygostyle.CursorPointer),
-											mygostyle.Background(rowBg), mygostyle.BorderWidth(rowBorderW), mygostyle.BorderColor(rowBorder), rowHover,
+											mygostyle.Background(rowBg), rowHover,
 										)
 
 										row.Children(func() {
@@ -4693,9 +5155,27 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 												ui.Icon(uikit.IconBell).Style(uikit.SizeAttr(10, 10), mygostyle.TextColor(p.Warning), mygostyle.NoShrink(true))
 											}
 											ui.Row().Style(mygostyle.Align(mygostyle.Center), mygostyle.Gap(2), mygostyle.NoShrink(true), mygostyle.Invisible(!isActiveZone), mygostyle.GroupHover(mygostyle.Invisible(false))).Children(func() {
-												renderMiniPaneBtn(p, "dock-zrow-sp-"+zCopy.ID, uikit.IconSplitH, i18n.T("t_codews_dock_split_pane"), func() {
-													m.splitDockBottomZone(zCopy.ID)
-												})
+												zID := zCopy.ID
+												m.renderMiniSplitEnvBtn(p, "dock-zrow-sp-"+zID, func() string { return zID }, false)
+												if targets := m.dockBottomMergeTargets(zCopy.ID); len(targets) > 0 {
+													mgBtn := ui.ButtonBase().Key("dock-zrow-mg-"+zCopy.ID).Style(
+														uikit.SizeAttr(18, 18), mygostyle.Radius(4),
+														mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center),
+														mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
+														mygostyle.Hover(mygostyle.Background(p.SurfaceSub)),
+													).Label(i18n.T("t_codews_dock_merge_into_menu"))
+													mgBtn.Children(func() {
+														ui.Icon(uikit.IconLayers).Style(uikit.SizeAttr(10, 10), mygostyle.TextColor(p.TextSecondary))
+													})
+													mgBtn.Menu(func(menu *ui.Menu) {
+														for _, tz := range m.dockBottomMergeTargets(zCopy.ID) {
+															tzID := tz.ID
+															menu.Item(m.dockBottomZoneSummaryLabel(tz)).Icon(uikit.MenuIconForSVG(uikit.IconSplitH)).OnClick(uikit.Action(func() {
+																m.mergeDockBottomPaneIntoZone(paneID, tzID)
+															}))
+														}
+													})
+												}
 												renderMiniPaneBtn(p, "dock-zrow-cl-"+zCopy.ID, uikit.IconClose, i18n.T("t_common_close"), func() {
 													m.requestCloseCardGroupSessions(paneID)
 												})
@@ -4705,8 +5185,10 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 											m.selectDockBottomPane(zCopy.ID, paneID)
 										}))
 										row.ContextMenu(func(menu *ui.Menu) {
-											menu.Item(i18n.T("t_codews_dock_split_menu")).Icon(uikit.MenuIconForSVG(uikit.IconSplitH)).OnClick(uikit.Action(func() {
-												m.splitDockBottomZone(zCopy.ID)
+											m.appendDockBottomSplitMenu(menu, zCopy.ID)
+											m.appendDockBottomMergeMenu(menu, paneID, zCopy.ID)
+											menu.Item(i18n.T("t_term_act_tear_out")).Icon(uikit.MenuIconForSVG(uikit.IconMonitor)).OnClick(uikit.Action(func() {
+												_ = m.TearOutWorkspaceSession(dispSess.ID, true, false)
 											}))
 											menu.Item(i18n.T("t_terminal_copy_all_short")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(uikit.Action(func() {
 												m.copyEmbeddedSessionAllText(dispSess)
@@ -4788,6 +5270,10 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 													ui.Icon(uikit.IconBell).Style(uikit.SizeAttr(9.5, 9.5), mygostyle.TextColor(p.Warning), mygostyle.NoShrink(true))
 												}
 												ui.Row().Style(mygostyle.Align(mygostyle.Center), mygostyle.Gap(2), mygostyle.NoShrink(true), mygostyle.Invisible(!focusedPane), mygostyle.GroupHover(mygostyle.Invisible(false))).Children(func() {
+													if len(zCopy.PaneIDs) < dockBottomMaxSplitLen {
+														zID := zCopy.ID
+														m.renderMiniSplitEnvBtn(p, "dock-zc-sp-"+pidCopy, func() string { return zID }, false)
+													}
 													renderMiniPaneBtn(p, "dock-zc-un-"+pidCopy, uikit.IconExternalLink, i18n.T("t_codews_dock_unsplit_pane"), func() {
 														m.unsplitDockBottomPane(pidCopy)
 													})
@@ -4803,11 +5289,16 @@ func (m *Module) renderDockBottomArea(p uikit.Palette) {
 												menu.Item(i18n.T("t_codews_dock_unsplit_menu")).Icon(uikit.MenuIconForSVG(uikit.IconExternalLink)).OnClick(uikit.Action(func() {
 													m.unsplitDockBottomPane(pidCopy)
 												}))
+												menu.Item(i18n.T("t_codews_dock_unsplit_all_menu")).Icon(uikit.MenuIconForSVG(uikit.IconLayers)).OnClick(uikit.Action(func() {
+													m.unsplitAllDockBottomZone(zCopy.ID)
+												}))
 												if len(zCopy.PaneIDs) < dockBottomMaxSplitLen {
-													menu.Item(i18n.T("t_codews_dock_split_menu")).Icon(uikit.MenuIconForSVG(uikit.IconSplitH)).OnClick(uikit.Action(func() {
-														m.splitDockBottomZone(zCopy.ID)
-													}))
+													m.appendDockBottomSplitMenu(menu, zCopy.ID)
 												}
+												m.appendDockBottomMergeMenu(menu, pidCopy, zCopy.ID)
+												menu.Item(i18n.T("t_term_act_tear_out")).Icon(uikit.MenuIconForSVG(uikit.IconMonitor)).OnClick(uikit.Action(func() {
+													_ = m.TearOutWorkspaceSession(dispSess.ID, true, false)
+												}))
 												menu.Separator()
 												menu.Item(i18n.T("t_terminal_copy_all_short")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(uikit.Action(func() {
 													m.copyEmbeddedSessionAllText(dispSess)

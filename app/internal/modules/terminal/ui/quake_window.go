@@ -152,7 +152,20 @@ func (m *Module) ToggleQuakeTerminal() {
 func (m *Module) renderQuakeWindow() {
 	c := ui.Current()
 	cfg := m.cfg()
-	p := uikit.PaletteForOptions(cfg.NormalizedThemePreset(), m.effectiveDark(c.Theme().Dark), cfg.EffectiveThemeBrightness())
+	sysDark := ui.Untrack(func() bool {
+		if c != nil && c.Theme() != nil {
+			return c.Theme().Dark
+		}
+		return false
+	})
+	p := uikit.PaletteForOptions(cfg.NormalizedThemePreset(), m.effectiveDark(sysDark), cfg.EffectiveThemeBrightness())
+	p.FontScale, p.FontWeight = cfg.EffectiveFontScale(), cfg.EffectiveFontWeight()
+	p.MonoFont, p.MonoFontWeight = uikit.EffectiveMonoFontFamily(cfg.MonoFontFamily), cfg.EffectiveMonoFontWeight()
+	if c != nil {
+		uiFont := uikit.EffectiveUIFontFamilyForLocale(cfg.NormalizedFontStyle(), cfg.CustomFontFamily, i18n.Active())
+		c.SetTheme(uikit.BuildUIThemeWithOptions(p, uiFont, p.FS(12)))
+		c.SetMenuPresentation(ui.PopoverMenus)
+	}
 	sess := m.ensureQuakeSession()
 	if sess == nil {
 		return
@@ -167,19 +180,19 @@ func (m *Module) renderQuakeWindow() {
 
 		ui.Row().Unselectable().Style(s.Height(34), s.NoShrink(true), s.Padding(0, 10), s.Gap(6), s.Background(p.Card), s.BorderColor(p.Divider), s.Align(s.Center), s.BorderWidth(0, 0, 1, 0)).Children(func() {
 			ui.Icon(uikit.IconTerminal).Style(uikit.SizeAttr(13.5, 13.5), s.TextColor(p.Accent), s.NoShrink(true))
-			ui.Text(i18n.T("t_term_quake_title")).Style(s.FontSize(12), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
+			ui.Text(i18n.T("t_term_quake_title")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
 
 			ui.Show(func() bool {
 				m.quakeRev.Track()
 				m.mainRev.Track()
 				return shortenTerminalDir(sess.activePane()) != ""
 			}, func() {
-				ui.Text("·").Style(s.FontSize(11), s.TextColor(p.TextMuted), s.NoShrink(true))
+				ui.Text("·").Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted), s.NoShrink(true))
 				ui.Text(func() string {
 					m.quakeRev.Track()
 					m.mainRev.Track()
 					return shortenTerminalDir(sess.activePane())
-				}).Style(s.FontSize(11), s.Font(p.Mono()), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+				}).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 			})
 			ui.Spacer()
 

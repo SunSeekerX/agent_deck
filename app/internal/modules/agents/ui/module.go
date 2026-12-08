@@ -48,6 +48,7 @@ type Module struct {
 	configProfilesByAgent    map[string][]registry.ConfigProfile
 	configProfilesIndexLen   int
 	configProfilesIndexFirst *registry.ConfigProfile
+	lastActiveProfileByAgent map[string]string
 
 	// 扫描状态
 	scanning   bool
@@ -95,6 +96,7 @@ type Module struct {
 
 	// 模态弹窗与内联端点工具状态
 	profileModal        configProfileModalState
+	localTplModal       localTemplatesModalState
 	agentUpdateModal    agentUpdateModalState
 	customCfgModal      customConfigModalState
 	clientReloadModal   clientReloadModalState
@@ -109,10 +111,11 @@ type Module struct {
 	demoFiles map[string]string
 
 	// 按子域拆分的细粒度响应式版本号（彻底替代粗粒度全局 UIRev 串扰）
-	listRev    uikit.Rev
-	editorRev  uikit.Rev
-	modalRev   uikit.Rev
-	versionRev uikit.Rev
+	listRev            uikit.Rev
+	editorRev          uikit.Rev
+	modalRev           uikit.Rev
+	localTplPreviewRev uikit.Rev
+	versionRev         uikit.Rev
 
 	// 事件总线退订句柄
 	unsubLocale     func()
@@ -129,6 +132,7 @@ func (m *Module) bumpList() {
 
 func (m *Module) bumpEditor() {
 	m.syncEditorBasicDraft()
+	m.reconcileEditorProfileSync()
 	m.editorRev.Bump()
 }
 
@@ -163,9 +167,10 @@ func New() *Module {
 		agentFormFilter:        "all",
 		supportedFilter:        "all",
 		agentVersions:          map[string]registry.AgentVersionInfo{},
-		agentVersionAppliedGen: map[string]uint64{},
-		pendingAgentUpdates:    map[string]time.Time{},
-		demoFiles:              map[string]string{},
+		agentVersionAppliedGen:   map[string]uint64{},
+		pendingAgentUpdates:      map[string]time.Time{},
+		demoFiles:                map[string]string{},
+		lastActiveProfileByAgent: map[string]string{},
 		editorDrawer: editorDrawerState{
 			SoftWrap: true,
 		},
@@ -218,6 +223,9 @@ func (m *Module) Init(h host.HostContext) error {
 	}
 	if m.demoFiles == nil {
 		m.demoFiles = map[string]string{}
+	}
+	if m.lastActiveProfileByAgent == nil {
+		m.lastActiveProfileByAgent = map[string]string{}
 	}
 	if m.agentEnvFilter == "" {
 		m.agentEnvFilter = "all"
@@ -382,6 +390,23 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		Render: m.renderCustomConfigModal,
 	})
 	stack.Register(host.OverlaySpec{
+		ID:    "agents_local_templates_modal",
+		Kind:  uistore.OverlayModal,
+		Order: 37,
+		IsOpen: func() bool {
+			return m.localTplModal.Open
+		},
+		OnEscape: func() bool {
+			if !m.localTplModal.Open {
+				return false
+			}
+			m.localTplModal.Open = false
+			m.bumpModal()
+			return true
+		},
+		Render: m.renderLocalTemplatesModal,
+	})
+	stack.Register(host.OverlaySpec{
 		ID:    "agents_client_reload_modal",
 		Kind:  uistore.OverlayModal,
 		Order: 38,
@@ -538,6 +563,9 @@ func (m *Module) OnNavigate(payload any) {
 			m.OpenCustomConfigModal(-1)
 			m.bumpModal()
 			return
+		case "local_templates", "local_models":
+			m.OpenLocalTemplatesModal("", "")
+			return
 		case "all", "windows", "wsl", "ssh":
 			m.agentEnvFilter = strings.ToLower(trimmed)
 			m.bumpList()
@@ -602,6 +630,42 @@ func (m *Module) Commands() []host.CommandAction {
 				}
 				m.OpenCustomConfigModal(-1)
 				m.bumpModal()
+			},
+		},
+		{
+			ID:       "agents.local_templates",
+			Category: cat,
+			Title:    i18n.T("t_local_tpl_modal_title"),
+			Subtitle: i18n.T("t_local_tpl_modal_subtitle"),
+			Badge:    badge,
+			Keywords: "local model llm template strata llama.cpp ollama lmstudio vllm sglang gguf claude codex opencode",
+			Icon:     uikit.IconBolt,
+			Priority: 68,
+			Execute: func() {
+				if m.host != nil {
+					m.host.Navigate(host.ModuleAgents, nil)
+				}
+				m.OpenLocalTemplatesModal("", "")
+			},
+		},
+		{
+			ID:       "agents.toggle_view_mode",
+			Category: cat,
+			Title:    i18n.T("t_agents_cmd_toggle_view_title"),
+			Subtitle: i18n.T("t_agents_cmd_toggle_view_sub"),
+			Badge:    badge,
+			Keywords: "view mode grid cards list table layout toggle",
+			Icon:     uikit.IconList,
+			Priority: 67,
+			Execute: func() {
+				if m.host != nil {
+					m.host.Navigate(host.ModuleAgents, nil)
+				}
+				if m.cfg().NormalizedViewMode() == appcfg.ViewList {
+					m.setAgentViewMode(appcfg.ViewGrid)
+				} else {
+					m.setAgentViewMode(appcfg.ViewList)
+				}
 			},
 		},
 		{

@@ -118,14 +118,20 @@ func TestFilteredLiveLogsCacheAndVirtualizedRender(t *testing.T) {
 	// Reset to all and verify headless virtualized ui.List renders cleanly
 	ctrl.logs.LevelFilter = "all"
 	pal := uikit.ObsidianDarkPalette()
-	ui.NewTester(func() {
-		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-			sf.Render(pal)
-		})
-	}, 1280, 800).Frame()
+	h.UpdateUI(func() {
+		tt := ui.NewTester(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				sf.Render(pal)
+			})
+		}, 1280, 800)
+		tt.Frame()
+		tt.Close()
+	})
 
 	// Clearing ring + view invalidates cache cleanly
-	ctrl.clearLiveLogView()
+	h.UpdateUI(func() {
+		ctrl.clearLiveLogView()
+	})
 	afterClear, _ := ctrl.filteredLiveLogsWithLines()
 	if len(afterClear) != 0 {
 		t.Fatalf("expected 0 entries after clearLiveLogView, got %d", len(afterClear))

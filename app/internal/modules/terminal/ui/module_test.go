@@ -1482,14 +1482,18 @@ func TestTerminalPureTopTabBarAndOptionalSidebar(t *testing.T) {
 	i18n.SetActive("zh-Hans")
 	t.Cleanup(func() { i18n.SetActive(prev) })
 
-	// 1. 空态默认不展示左侧项目分组侧栏，不渲染「项目工作区 / 3 秒启动 Agent 任务 / 新建项目分组」主引导
+	// 1. 原生终端默认展开纯终端会话侧栏（ShowSidebar=true, SidebarShowGroups=false），
+	// 即使后台存在项目分组/工作台文件夹也不默认铺在侧栏里，不渲染「项目工作区 / 3 秒启动 Agent 任务 / 新建项目分组」主引导。
 	mod, h := newIsolatedTerminalModule(t, true)
 	t.Cleanup(func() { _ = mod.Shutdown(context.Background()) })
 	for _, s := range append([]*terminalSession(nil), mod.ws.Sessions...) {
 		mod.CloseTerminalSession(s.ID)
 	}
-	if mod.cfg().Terminal.ShowSidebar {
-		t.Fatalf("expected ShowSidebar default false for pure terminal mode")
+	if !mod.cfg().Terminal.ShowSidebar {
+		t.Fatalf("expected ShowSidebar default true for native terminal session sidebar")
+	}
+	if mod.cfg().Terminal.SidebarShowGroups {
+		t.Fatalf("expected SidebarShowGroups default false so workbench/project folders stay hidden")
 	}
 
 	pDark := uikit.PaletteFor(true)
@@ -1507,10 +1511,11 @@ func TestTerminalPureTopTabBarAndOptionalSidebar(t *testing.T) {
 		i18n.T("t_termcmd_action_quick_launch_task"),
 		i18n.T("t_termcmd_action_batch_split"),
 		i18n.T("t_termcmd_action_new_proj_group"),
+		"xb-platform",
 	} {
 		for _, txt := range tt.Texts() {
 			if txt == forbidden {
-				t.Fatalf("pure terminal empty state should not show workspace/agent prompt %q", forbidden)
+				t.Fatalf("pure terminal sidebar default state should not show workspace/project prompt or folder %q", forbidden)
 			}
 		}
 	}
@@ -1536,7 +1541,7 @@ func TestTerminalPureTopTabBarAndOptionalSidebar(t *testing.T) {
 		}
 	}
 
-	// 2. 点击顶部「新建」直接开启默认 Shell 标签页，不弹 Agent 任务弹窗，且默认收起增强工具条
+	// 2. 点击「新建」直接开启默认 Shell 标签页，不弹 Agent 任务弹窗，且默认收起增强工具条
 	if err := tt.Click(i18n.T("t_terminal_action_new_default_tip")); err != nil {
 		t.Fatalf("Click + 新建 failed: %v", err)
 	}
@@ -1551,7 +1556,7 @@ func TestTerminalPureTopTabBarAndOptionalSidebar(t *testing.T) {
 		t.Fatalf("expected parity toolbar auto-hidden by default for clean terminal canvas")
 	}
 
-	// 再开第 2 个标签页，验证横向标签切换
+	// 再开第 2 个标签页，验证横向标签与纯会话侧栏同步展示
 	if err := tt.Click(i18n.T("t_terminal_action_new_default_tip")); err != nil {
 		t.Fatalf("Click + 新建 2nd tab failed: %v", err)
 	}
@@ -1580,23 +1585,54 @@ func TestTerminalPureTopTabBarAndOptionalSidebar(t *testing.T) {
 		}
 	}
 
-	// 3. 点击「侧栏」可按需展开/收起项目分组侧边栏
-	if err := tt.Click(i18n.T("t_terminal_tab_sidebar_short")); err != nil {
-		t.Fatalf("Click sidebar toggle failed: %v", err)
+	// 3. 点击侧栏「分组」开关可按需显示/隐藏项目分组
+	if err := tt.Click(i18n.T("t_terminal_sidebar_groups_tip")); err != nil {
+		t.Fatalf("Click sidebar groups toggle on failed: %v", err)
 	}
 	tt.Frame()
-	if !mod.cfg().Terminal.ShowSidebar {
-		t.Fatalf("expected ShowSidebar toggled true")
+	if !mod.cfg().Terminal.SidebarShowGroups {
+		t.Fatalf("expected SidebarShowGroups toggled true")
 	}
+	foundGroup := false
+	for _, txt := range tt.Texts() {
+		if txt == "xb-platform" {
+			foundGroup = true
+			break
+		}
+	}
+	if !foundGroup {
+		t.Fatalf("expected project group xb-platform visible when SidebarShowGroups is enabled")
+	}
+	if err := tt.Click(i18n.T("t_terminal_sidebar_groups_tip")); err != nil {
+		t.Fatalf("Click sidebar groups toggle off failed: %v", err)
+	}
+	tt.Frame()
+	if mod.cfg().Terminal.SidebarShowGroups {
+		t.Fatalf("expected SidebarShowGroups toggled back to false")
+	}
+	for _, txt := range tt.Texts() {
+		if txt == "xb-platform" {
+			t.Fatalf("expected project group xb-platform hidden after disabling SidebarShowGroups")
+		}
+	}
+
+	// 4. 点击「侧栏」可按需收起/重新展开侧边栏并记录用户显式偏好
 	if err := tt.Click(i18n.T("t_terminal_tab_sidebar_short")); err != nil {
 		t.Fatalf("Click sidebar toggle off failed: %v", err)
 	}
 	tt.Frame()
-	if mod.cfg().Terminal.ShowSidebar {
-		t.Fatalf("expected ShowSidebar toggled back to false")
+	if mod.cfg().Terminal.ShowSidebar || !mod.cfg().Terminal.SidebarPrefSet {
+		t.Fatalf("expected ShowSidebar=false and SidebarPrefSet=true after collapsing sidebar, got show=%v prefSet=%v", mod.cfg().Terminal.ShowSidebar, mod.cfg().Terminal.SidebarPrefSet)
+	}
+	if err := tt.Click(i18n.T("t_terminal_tab_sidebar_short")); err != nil {
+		t.Fatalf("Click sidebar toggle on failed: %v", err)
+	}
+	tt.Frame()
+	if !mod.cfg().Terminal.ShowSidebar {
+		t.Fatalf("expected ShowSidebar toggled back to true")
 	}
 
-	// 4. 无关全局 BumpUI 必须保持 0 节点重建且 0 未追踪信号读
+	// 5. 无关全局 BumpUI 必须保持 0 节点重建且 0 未追踪信号读
 	before := tt.Stats()
 	uikit.BumpUI()
 	tt.Frame()
@@ -1616,6 +1652,12 @@ func TestTerminalTopTabsReachableWithManyTabsAndContextMenuSurvivesActivity(t *t
 
 	mod, h := newIsolatedTerminalModule(t, true)
 	t.Cleanup(func() { _ = mod.Shutdown(context.Background()) })
+	// 本用例专项验证顶部横向标签栏在 1080px 下的滚动与右键菜单稳定性，显式收起侧栏避免与侧栏会话卡片重名定位冲突
+	mod.updateCfg(func(ac *appcfg.Config) {
+		ac.Terminal.ShowSidebar = false
+		ac.Terminal.SidebarCollapsed = true
+		ac.Terminal.SidebarPrefSet = true
+	})
 	for _, s := range append([]*terminalSession(nil), mod.ws.Sessions...) {
 		mod.CloseTerminalSession(s.ID)
 	}
@@ -1737,5 +1779,158 @@ func TestTerminalTopTabsReachableWithManyTabsAndContextMenuSurvivesActivity(t *t
 			_ = png.Encode(f, tt.Image())
 			_ = f.Close()
 		}
+	}
+}
+
+func TestTerminalFloatingTearOutPinToggleAndReattach(t *testing.T) {
+	prev := i18n.Active()
+	i18n.SetActive("zh-Hans")
+	t.Cleanup(func() { i18n.SetActive(prev) })
+
+	mod, _ := newIsolatedTerminalModule(t, true)
+	t.Cleanup(func() { _ = mod.Shutdown(context.Background()) })
+	if len(mod.ws.Sessions) == 0 {
+		t.Fatal("expected demo sessions")
+	}
+	sess := mod.ws.Sessions[0]
+	if err := mod.TearOutSession(sess.ID); err != nil {
+		t.Fatalf("TearOutSession failed: %v", err)
+	}
+	entry := mod.ws.TearOutWindows[sess.ID]
+	if entry == nil || !entry.Pinned {
+		t.Fatalf("expected TearOutSession to default to pinned floating window, got %+v", entry)
+	}
+	tt := ui.NewTester(func() {
+		mod.renderTearOutWindow(entry)
+	}, 960, 600)
+	tt.SetLocale("zh-Hans")
+	tt.Frame()
+	if _, ok := tt.Find(i18n.T("t_term_tearout_pinned")); !ok {
+		t.Fatalf("expected pinned toggle button rendered in floating terminal window")
+	}
+	mod.ToggleTearOutPinned(sess.ID)
+	tt.Frame()
+	if entry.Pinned {
+		t.Fatal("expected ToggleTearOutPinned to toggle Pinned=false")
+	}
+	mod.ReattachAllTearOutSessions()
+	if len(mod.ws.TearOutWindows) != 0 {
+		t.Fatalf("expected TearOutWindows empty after ReattachAllTearOutSessions")
+	}
+	if mod.ws.ActiveSessionID != sess.ID {
+		t.Fatalf("expected reattached session active, got %q want %q", mod.ws.ActiveSessionID, sess.ID)
+	}
+}
+
+func TestTerminalSplitCrossEnvPreservesWorkDirAndResolvesEnv(t *testing.T) {
+	prev := i18n.Active()
+	i18n.SetActive("zh-Hans")
+	t.Cleanup(func() { i18n.SetActive(prev) })
+
+	mod, h := newIsolatedTerminalModule(t, true)
+	t.Cleanup(func() { _ = mod.Shutdown(context.Background()) })
+
+	winEnv := envscan.Environment{ID: "windows", Kind: envscan.KindWindows, Label: "Windows", HomeDir: `C:\Users\ssx`, IsPrimary: true}
+	wslEnv := envscan.Environment{ID: "wsl:ubuntu-22.04", Kind: envscan.KindWSL, Distro: "Ubuntu-22.04", Label: "WSL Ubuntu-22.04", HomeDir: `\\wsl.localhost\Ubuntu-22.04\home\ssx`}
+	h.envs = []envscan.Environment{winEnv, wslEnv}
+
+	winProf := termkit.Profile{ID: "win-pwsh", Name: "PowerShell 7", Kind: "windows", Program: "pwsh.exe", OSFamily: "windows11", IsDefault: true}
+	wslProf := termkit.Profile{ID: "wsl-ubuntu", Name: "Ubuntu-22.04", Kind: "wsl", Distro: "Ubuntu-22.04", Program: "wsl.exe", OSFamily: "ubuntu"}
+	mod.ws.Profiles = []termkit.Profile{winProf, wslProf}
+
+	sess, err := mod.OpenEmbeddedTerminal(host.TerminalLaunchRequest{
+		ProfileID: winProf.ID,
+		Env:       winEnv,
+		WorkDir:   `D:\code\ssx\agent_deck`,
+	})
+	if err != nil {
+		t.Fatalf("OpenEmbeddedTerminal failed: %v", err)
+	}
+	mod.SelectTerminalSession(sess.ID)
+
+	// 1. Windows 窗格跨环境分屏到 WSL Ubuntu：应解析 KindWSL 并保留项目路径 /mnt/d/code/ssx/agent_deck
+	if err := mod.SplitActiveTerminalPane(termkit.SplitHorizontal, wslProf.ID); err != nil {
+		t.Fatalf("SplitActiveTerminalPane(WSL) failed: %v", err)
+	}
+	wslPane := sess.activePane()
+	if wslPane == nil || wslPane.Env.Kind != envscan.KindWSL || wslPane.Profile.Distro != "Ubuntu-22.04" {
+		t.Fatalf("expected split pane in WSL Ubuntu-22.04, got profile=%+v env=%+v", wslPane.Profile, wslPane.Env)
+	}
+	if wslPane.WorkDir != "/mnt/d/code/ssx/agent_deck" {
+		t.Fatalf("expected Windows->WSL workDir /mnt/d/code/ssx/agent_deck, got %q", wslPane.WorkDir)
+	}
+
+	// 2. WSL 窗格跨环境分屏回 Windows PowerShell：应解析 KindWindows 并映射回 D:\code\ssx\agent_deck
+	if err := mod.SplitActiveTerminalPane(termkit.SplitVertical, winProf.ID); err != nil {
+		t.Fatalf("SplitActiveTerminalPane(Win) failed: %v", err)
+	}
+	winPane := sess.activePane()
+	if winPane == nil || winPane.Env.Kind != envscan.KindWindows || winPane.Profile.ID != winProf.ID {
+		t.Fatalf("expected split pane in Windows PowerShell, got profile=%+v env=%+v", winPane.Profile, winPane.Env)
+	}
+	if winPane.WorkDir != `D:\code\ssx\agent_deck` {
+		t.Fatalf("expected WSL->Windows workDir D:\\code\\ssx\\agent_deck, got %q", winPane.WorkDir)
+	}
+
+	// 3. WSL 原生目录切到 Windows Shell 保持 UNC 路径
+	if got := adaptSplitWorkDirForProfile("/home/ssx/project", winProf, winEnv, "Ubuntu-22.04"); got != `\\wsl.localhost\Ubuntu-22.04\home\ssx\project` {
+		t.Fatalf("expected WSL native dir UNC mapping, got %q", got)
+	}
+}
+
+func TestTerminalRenameInputShownWhenProjectGroupCollapsedAndTabAutoFocus(t *testing.T) {
+	prev := i18n.Active()
+	i18n.SetActive("zh-Hans")
+	t.Cleanup(func() { i18n.SetActive(prev) })
+
+	mod, h := newIsolatedTerminalModule(t, true)
+	t.Cleanup(func() { _ = mod.Shutdown(context.Background()) })
+
+	h.UpdateConfig(func(c *appcfg.Config) {
+		c.Terminal.ShowSidebar = true
+		c.Terminal.SidebarShowGroups = true
+	})
+	mod.ws.Workspaces = []termkit.ProjectWorkspace{
+		{ID: "proj-folded", Name: "Folded Project", Collapsed: true},
+	}
+	if len(mod.ws.Sessions) < 2 {
+		t.Fatalf("expected >= 2 demo sessions, got %d", len(mod.ws.Sessions))
+	}
+	s1 := mod.ws.Sessions[0]
+	s2 := mod.ws.Sessions[1]
+	s1.ProjectID = "proj-folded"
+
+	// #7: 项目分组折叠时，侧栏不渲染该会话卡片，因此顶部标签必须接管重命名输入框
+	if mod.sidebarOwnsSessionRename(s1) {
+		t.Fatal("expected sidebarOwnsSessionRename=false when project group is collapsed")
+	}
+	mod.ws.RenamingSessionID = s1.ID
+	mod.ws.RenameDraft = s1.displayTitle()
+	pDark := uikit.PaletteFor(true)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(pDark.Canvas)).Children(func() {
+			mod.Render(pDark)
+		})
+	}, 1280, 760)
+	tt.SetLocale("zh-Hans")
+	tt.Frame()
+	if _, ok := tt.Find(i18n.T("t_terminal_action_rename_session")); !ok {
+		t.Fatal("expected top tab rename input visible when sidebar project group is collapsed")
+	}
+
+	// 展开分组后，侧栏重新接管重命名
+	mod.ws.Workspaces[0].Collapsed = false
+	if !mod.sidebarOwnsSessionRename(s1) {
+		t.Fatal("expected sidebarOwnsSessionRename=true when project group is expanded")
+	}
+	mod.ws.RenamingSessionID = ""
+
+	// 切换标签页自动聚焦新标签页内部终端（设置 PendingFocus=true）
+	if ap := s2.activePane(); ap != nil {
+		ap.PendingFocus = false
+	}
+	mod.SelectTerminalSession(s2.ID)
+	if ap := s2.activePane(); ap == nil || !ap.PendingFocus {
+		t.Fatal("expected SelectTerminalSession to set PendingFocus=true for unmounted target pane")
 	}
 }

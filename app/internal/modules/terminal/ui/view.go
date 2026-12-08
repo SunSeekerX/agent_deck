@@ -18,7 +18,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// renderTerminalModule 渲染纯粹原生 GPU 终端（默认顶部标签页模式，可选按需展开左侧会话与项目分组侧栏）
+// renderTerminalModule 渲染原生 GPU 终端（默认展开纯终端会话侧栏，可选收起为顶部标签页或开启项目分组）
 func (m *Module) renderTerminalModule(p uikit.Palette) {
 	if len(m.ws.Profiles) == 0 {
 		m.refreshTerminalProfiles()
@@ -65,7 +65,7 @@ func (m *Module) searchFilterSignal() *ui.Signal[string] {
 	return m.ws.searchFilterSig
 }
 
-// renderTerminalVerticalSidebar 渲染项目分组垂直侧边栏：状态雷达提醒、项目下并发 Agent 对话、紧凑服务状态灯与最近归档区
+// renderTerminalVerticalSidebar 渲染终端会话垂直侧栏：默认纯会话列表+搜索+归档，可选开启项目分组视图
 func (m *Module) renderTerminalVerticalSidebar(p uikit.Palette) {
 	filterSig := m.searchFilterSignal()
 	if filterSig.Peek() != m.ws.SearchFilter {
@@ -74,7 +74,7 @@ func (m *Module) renderTerminalVerticalSidebar(p uikit.Palette) {
 
 	ui.Column().Unselectable().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.Rail)).Children(func() {
 		ui.Row().Style(style.Height(38), style.NoShrink(true), style.Padding(0, 8, 0, 10), style.Gap(4), style.Align(style.Center)).Children(func() {
-			ui.Text(i18n.T("t_terminal_sidebar_title")).Style(style.FontSize(12), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.SingleLine(true))
+			ui.Text(i18n.T("t_terminal_sidebar_title")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.SingleLine(true))
 			ui.Show(func() bool {
 				m.sidebarRev.Track()
 				return len(m.ws.Sessions) > 0
@@ -101,9 +101,14 @@ func (m *Module) renderTerminalVerticalSidebar(p uikit.Palette) {
 				m.openDefaultTerminalSession()
 			})
 
-			m.renderCompactIconBtn(p, "term-new-proj", uikit.IconFolderPlus, i18n.T("t_termcmd_action_new_proj_group"), false, func() {
-				m.OpenProjectModal("")
-				m.bumpModal()
+			ui.Show(func() bool {
+				m.sidebarRev.Track()
+				return m.cfg().Terminal.SidebarShowGroups
+			}, func() {
+				m.renderCompactIconBtn(p, "term-new-proj", uikit.IconFolderPlus, i18n.T("t_termcmd_action_new_proj_group"), false, func() {
+					m.OpenProjectModal("")
+					m.bumpModal()
+				})
 			})
 
 			profBtn := ui.ButtonBase().Key("term-new-menu").Style(
@@ -121,14 +126,13 @@ func (m *Module) renderTerminalVerticalSidebar(p uikit.Palette) {
 				m.updateCfg(func(ac *appcfg.Config) {
 					ac.Terminal.ShowSidebar = false
 					ac.Terminal.SidebarCollapsed = true
+					ac.Terminal.SidebarPrefSet = true
 				})
 				m.saveConfigAsync()
 				m.bumpSidebar()
 				m.bumpMain()
 			})
 		})
-
-		ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
 
 		ui.Show(func() bool {
 			m.sidebarRev.Track()
@@ -146,9 +150,9 @@ func (m *Module) renderTerminalVerticalSidebar(p uikit.Palette) {
 					ui.Text(func() string {
 						m.sidebarRev.Track()
 						return i18n.Tf("t_termcmd_radar_banner_count", i18n.Args{"count": m.AttentionTerminalCount()})
-					}).Style(style.FontSize(11.5), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Warning), style.Grow(1), style.SingleLine(true))
+					}).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Warning), style.Grow(1), style.SingleLine(true))
 					ui.Box().Style(style.Padding(1, 5), style.Radius(5), style.Background(p.Card.Alpha(0.75)), style.NoShrink(true)).Children(func() {
-						ui.Text("Alt+N").Style(style.FontSize(9.5), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoFW(600))), style.TextColor(p.Warning), style.SingleLine(true))
+						ui.Text("Alt+N").Style(style.FontSize(p.FS(9.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoFW(600))), style.TextColor(p.Warning), style.SingleLine(true))
 					})
 				})
 				banner.OnClick(uikit.BatchAction(func() {
@@ -157,8 +161,8 @@ func (m *Module) renderTerminalVerticalSidebar(p uikit.Palette) {
 			})
 		})
 
-		ui.Row().Style(style.Padding(7, 8, 6, 8), style.NoShrink(true)).Children(func() {
-			ui.Row().Style(style.Width(style.Fill), style.Height(28), style.Padding(0, 8), style.Gap(6), style.Radius(7), style.Background(p.Input), style.BorderWidth(1), style.BorderColor(p.Border), style.Align(style.Center)).Children(func() {
+		ui.Row().Style(style.Padding(7, 8, 6, 8), style.Gap(5), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+			ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Height(28), style.Padding(0, 8), style.Gap(6), style.Radius(7), style.Background(p.Input), style.BorderWidth(1), style.BorderColor(p.Border), style.Align(style.Center)).Children(func() {
 				ui.Icon(uikit.IconSearch).Style(uikit.SizeAttr(12, 12), style.TextColor(p.TextMuted), style.NoShrink(true))
 
 				firstFilter := true
@@ -174,10 +178,16 @@ func (m *Module) renderTerminalVerticalSidebar(p uikit.Palette) {
 				})
 
 				ui.TextInputBase(filterSig).
-					Placeholder(i18n.T("t_termcmd_sidebar_filter_placeholder")).
+					Placeholder(func() string {
+						m.sidebarRev.Track()
+						if m.cfg().Terminal.SidebarShowGroups {
+							return i18n.T("t_termcmd_sidebar_filter_placeholder")
+						}
+						return i18n.T("t_terminal_sidebar_filter_placeholder")
+					}).
 					Key("term-side-filter").
 					Label(i18n.T("t_terminal_sidebar_filter_label")).
-					Style(style.Grow(1), style.MinWidth(0), style.FontSize(11.5), style.TextColor(p.Text))
+					Style(style.Grow(1), style.MinWidth(0), style.FontSize(p.FS(11.5)), style.TextColor(p.Text))
 
 				ui.Show(func() bool { return filterSig.Get() != "" }, func() {
 					clr := ui.ButtonBase().Key("term-side-filter-clr").Style(
@@ -192,6 +202,34 @@ func (m *Module) renderTerminalVerticalSidebar(p uikit.Palette) {
 						filterSig.Set("")
 						m.bumpSidebar()
 					})
+				})
+			})
+
+			ui.DynamicOn(func() bool {
+				m.sidebarRev.Track()
+				return m.cfg().Terminal.SidebarShowGroups
+			}, func(showGroups bool) {
+				bg, fg := p.SurfaceSub.Alpha(0.75), p.TextSecondary
+				if showGroups {
+					bg, fg = p.AccentSoft, p.Accent
+				}
+				grpBtn := ui.ButtonBase().Key("term-toggle-groups").Style(
+					style.Height(28), style.Padding(0, 7), style.Radius(7),
+					style.Align(style.Center), style.Gap(4), style.Cursor(style.CursorPointer), style.NoShrink(true),
+					style.Background(bg),
+					style.Hover(style.Background(p.CardHover)),
+				).Label(i18n.T("t_terminal_sidebar_groups_tip"))
+				grpBtn.Children(func() {
+					ui.Icon(uikit.IconFolder).Style(uikit.SizeAttr(11, 11), style.TextColor(fg), style.NoShrink(true))
+					ui.Text(i18n.T("t_terminal_sidebar_groups_short")).Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(fg), style.SingleLine(true))
+				})
+				grpBtn.OnClick(func() {
+					m.updateCfg(func(ac *appcfg.Config) {
+						ac.Terminal.SidebarShowGroups = !ac.Terminal.SidebarShowGroups
+					})
+					m.saveConfigAsync()
+					m.bumpSidebar()
+					m.bumpMain()
 				})
 			})
 		})
@@ -210,81 +248,97 @@ func (m *Module) renderTerminalVerticalSidebar(p uikit.Palette) {
 			gridMode         bool
 			svcDrawerOpen    bool
 			activeSvcID      string
+			showGroups       bool
 		}
 		ui.ScrollView().Key("term-side-scroll").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
 			ui.DynamicOn(func() sidebarListKey {
 				m.sidebarRev.Track()
 				m.cmdRev.Track()
 				uikit.TrackQuery()
+				showGroups := m.cfg().Terminal.SidebarShowGroups
 				renaming := m.ws.RenamingSessionID
 				if renaming == "" {
 					m.ws.renameSelectedForID = ""
 				}
 				svcH := uint64(0)
-				if renaming == "" {
+				if showGroups && renaming == "" {
 					svcH = m.serviceSessionsStateHash()
 				}
+				wsCount := 0
+				if showGroups {
+					wsCount = len(m.ws.Workspaces)
+				}
 				return sidebarListKey{
-					listHash:         m.terminalSidebarListHash(renaming != ""),
+					listHash:         m.terminalSidebarListHash(renaming != "", showGroups),
 					svcHash:          svcH,
 					query:            m.effectiveTerminalSearchQuery(),
 					activeID:         m.ws.ActiveSessionID,
 					renamingID:       renaming,
 					sessCount:        len(m.ws.Sessions),
-					wsCount:          len(m.ws.Workspaces),
+					wsCount:          wsCount,
 					arcCount:         len(m.ws.Archives),
 					arcRev:           m.ws.archivesRev,
 					archivesExpanded: m.ws.ArchivesExpanded,
 					gridMode:         m.ws.GridMode,
 					svcDrawerOpen:    m.ws.ServiceDrawerOpen,
 					activeSvcID:      m.ws.ActiveServiceSessID,
+					showGroups:       showGroups,
 				}
-			}, func(_ sidebarListKey) {
+			}, func(k sidebarListKey) {
 				q := m.effectiveTerminalSearchQuery()
 				filteredSess := m.filteredTerminalSessions()
 				filteredArcs := m.filteredArchivedConversations(q)
 
-				byProj := make(map[string][]*terminalSession)
-				var ungrouped []*terminalSession
-				projExists := make(map[string]bool, len(m.ws.Workspaces))
-				for _, w := range m.ws.Workspaces {
-					projExists[w.ID] = true
-				}
-				for _, s := range filteredSess {
-					if s.ProjectID != "" && projExists[s.ProjectID] {
-						byProj[s.ProjectID] = append(byProj[s.ProjectID], s)
-					} else {
-						ungrouped = append(ungrouped, s)
-					}
-				}
-
 				ui.Column().Style(style.Width(style.Fill), style.Padding(2, 8, 10, 8), style.Gap(8)).Children(func() {
 					renderedAny := false
 
-					for i := range m.ws.Workspaces {
-						proj := m.ws.Workspaces[i]
-						projSess := byProj[proj.ID]
-						projMatch := q == "" ||
-							strings.Contains(strings.ToLower(proj.Name+" "+proj.WindowsDir+" "+proj.WSLDir), q) ||
-							len(projSess) > 0 ||
-							projectHasMatchingService(proj, q)
-						if !projMatch {
-							continue
+					if k.showGroups {
+						byProj := make(map[string][]*terminalSession)
+						var ungrouped []*terminalSession
+						projExists := make(map[string]bool, len(m.ws.Workspaces))
+						for _, w := range m.ws.Workspaces {
+							projExists[w.ID] = true
 						}
-						renderedAny = true
-						m.renderTerminalProjectGroup(p, proj, projSess, q)
-					}
+						for _, s := range filteredSess {
+							if s.ProjectID != "" && projExists[s.ProjectID] {
+								byProj[s.ProjectID] = append(byProj[s.ProjectID], s)
+							} else {
+								ungrouped = append(ungrouped, s)
+							}
+						}
 
-					if len(ungrouped) > 0 {
+						for i := range m.ws.Workspaces {
+							proj := m.ws.Workspaces[i]
+							projSess := byProj[proj.ID]
+							projMatch := q == "" ||
+								strings.Contains(strings.ToLower(proj.Name+" "+proj.WindowsDir+" "+proj.WSLDir), q) ||
+								len(projSess) > 0 ||
+								projectHasMatchingService(proj, q)
+							if !projMatch {
+								continue
+							}
+							renderedAny = true
+							m.renderTerminalProjectGroup(p, proj, projSess, q)
+						}
+
+						if len(ungrouped) > 0 {
+							renderedAny = true
+							ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+								if len(m.ws.Workspaces) > 0 {
+									ui.Row().Style(style.Padding(2, 4), style.Gap(6), style.Align(style.Center)).Children(func() {
+										ui.Text(i18n.T("t_termcmd_sidebar_ungrouped")).Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true))
+										ui.Textf("%d", len(ungrouped)).Style(style.FontSize(p.FS(10)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted))
+									})
+								}
+								for _, sess := range ungrouped {
+									m.renderTerminalSessionCard(p, sess)
+								}
+							})
+						}
+					} else if len(filteredSess) > 0 {
 						renderedAny = true
 						ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
-							if len(m.ws.Workspaces) > 0 {
-								ui.Row().Style(style.Padding(2, 4), style.Gap(6), style.Align(style.Center)).Children(func() {
-									ui.Text(i18n.T("t_termcmd_sidebar_ungrouped")).Style(style.FontSize(10.5), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true))
-									ui.Textf("%d", len(ungrouped)).Style(style.FontSize(10), style.FontFeatures("tnum"), style.TextColor(p.TextMuted))
-								})
-							}
-							for _, sess := range ungrouped {
+							for _, sess := range filteredSess {
 								m.renderTerminalSessionCard(p, sess)
 							}
 						})
@@ -297,13 +351,22 @@ func (m *Module) renderTerminalVerticalSidebar(p uikit.Palette) {
 							if q != "" {
 								emptyTitle = i18n.T("t_terminal_sidebar_empty_filtered")
 							}
-							ui.Text(emptyTitle).Style(style.FontSize(12), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextSecondary))
-							ui.Text(i18n.T("t_termcmd_sidebar_empty_hint")).Style(style.FontSize(11), style.TextColor(p.TextMuted))
-							if q == "" {
-								uikit.RenderPillButton(p, "side-empty-new-proj", uikit.IconFolderPlus, i18n.T("t_termcmd_action_new_proj_group"), false, func() {
-									m.OpenProjectModal("")
-									m.bumpModal()
-								})
+							ui.Text(emptyTitle).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextSecondary))
+							if k.showGroups {
+								ui.Text(i18n.T("t_termcmd_sidebar_empty_hint")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted))
+								if q == "" {
+									uikit.RenderPillButton(p, "side-empty-new-proj", uikit.IconFolderPlus, i18n.T("t_termcmd_action_new_proj_group"), false, func() {
+										m.OpenProjectModal("")
+										m.bumpModal()
+									})
+								}
+							} else {
+								ui.Text(i18n.T("t_terminal_sidebar_empty_hint")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted))
+								if q == "" {
+									uikit.RenderPillButton(p, "side-empty-new-term", uikit.IconPlus, i18n.T("t_terminal_tab_new_short"), false, func() {
+										m.openDefaultTerminalSession()
+									})
+								}
 							}
 						})
 					}
@@ -329,7 +392,7 @@ func (m *Module) renderTerminalVerticalSidebar(p uikit.Palette) {
 					return i18n.Tn("t_terminal_sidebar_wt_synced_count", len(m.ws.Profiles), nil)
 				}
 				return i18n.Tn("t_terminal_sidebar_profiles_count", len(m.ws.Profiles), nil)
-			}).Style(style.FontSize(10.5), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true))
+			}).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true))
 
 			ui.Show(func() bool {
 				m.sidebarRev.Track()
@@ -343,7 +406,7 @@ func (m *Module) renderTerminalVerticalSidebar(p uikit.Palette) {
 					ui.Text(func() string {
 						m.sidebarRev.Track()
 						return i18n.Tf("t_terminal_action_clean_exited_count", i18n.Args{"count": m.exitedTerminalCount()})
-					}).Style(style.FontSize(10.5), style.TextColor(p.TextSecondary), style.SingleLine(true))
+					}).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextSecondary), style.SingleLine(true))
 				})
 				clrBtn.OnClick(func() {
 					m.closeExitedTerminalSessions()
@@ -404,12 +467,12 @@ func (m *Module) renderTerminalProjectGroup(p uikit.Palette, proj termkit.Projec
 			tog.Children(func() {
 				ui.Icon(chevIcon).Style(uikit.SizeAttr(11, 11), style.TextColor(p.TextMuted), style.NoShrink(true))
 				ui.Icon(uikit.IconFolder).Style(uikit.SizeAttr(12, 12), style.TextColor(p.Accent), style.NoShrink(true))
-				ui.Text(proj.Name).Style(style.FontSize(11.5), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+				ui.Text(proj.Name).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
 				if attnInProj > 0 {
 					ui.Box().Style(uikit.SizeAttr(6.5, 6.5), style.Radius(99), style.Background(p.Warning), style.NoShrink(true))
 				}
 				if len(sessions) > 0 {
-					ui.Textf("%d", len(sessions)).Style(style.FontSize(10), style.FontWeight(style.Weight(p.FW(600))), style.FontFeatures("tnum"), style.TextColor(p.TextMuted), style.NoShrink(true))
+					ui.Textf("%d", len(sessions)).Style(style.FontSize(p.FS(10)), style.FontWeight(style.Weight(p.FW(600))), style.FontFeatures("tnum"), style.TextColor(p.TextMuted), style.NoShrink(true))
 				}
 			})
 			tog.OnClick(uikit.Action(func() {
@@ -479,7 +542,7 @@ func (m *Module) renderTerminalProjectGroup(p uikit.Palette, proj termkit.Projec
 			ui.Column().Style(style.Width(style.Fill), style.Padding(4, 6, 4, 8), style.Gap(2), style.Radius(7), style.Background(p.SurfaceSub.Alpha(0.55)), style.BorderWidth(1), style.BorderColor(p.Border.Alpha(0.55))).Children(func() {
 				ui.Row().Style(style.Width(style.Fill), style.Height(20), style.Gap(4), style.Align(style.Center)).Children(func() {
 					ui.Icon(uikit.IconBottomPanel).Style(uikit.SizeAttr(10.5, 10.5), style.TextColor(p.TextMuted), style.NoShrink(true))
-					ui.Text(i18n.Tf("t_termcmd_svc_header_count", i18n.Args{"running": runSvc, "total": totalSvc})).Style(style.FontSize(10), style.FontWeight(style.Weight(p.FW(600))), style.FontFeatures("tnum"), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true))
+					ui.Text(i18n.Tf("t_termcmd_svc_header_count", i18n.Args{"running": runSvc, "total": totalSvc})).Style(style.FontSize(p.FS(10)), style.FontWeight(style.Weight(p.FW(600))), style.FontFeatures("tnum"), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true))
 					if runSvc < totalSvc {
 						m.renderMicroSvcBtn(p, "svcall-run-"+proj.ID, uikit.IconPlay, p.Success, i18n.T("t_termcmd_svc_start_all_tip"), func() {
 							m.StartAllProjectServices(proj.ID)
@@ -529,7 +592,7 @@ func (m *Module) renderTerminalProjectGroup(p uikit.Palette, proj termkit.Projec
 							fg = p.Text
 						}
 
-						ui.Text(sp.Name).Style(style.FontSize(11), style.FontWeight(style.Weight(p.FW(500))), style.TextColor(fg), style.Grow(1), style.SingleLine(true))
+						ui.Text(sp.Name).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(500))), style.TextColor(fg), style.Grow(1), style.SingleLine(true))
 
 						if running {
 							m.renderMicroSvcBtn(p, "svcrst-"+sp.ID, uikit.IconRefresh, p.TextMuted, i18n.T("t_termcmd_svc_restart_tip"), func() {
@@ -604,20 +667,17 @@ func (m *Module) renderTerminalSessionCard(p uikit.Palette, s *terminalSession) 
 	if active {
 		cardAttrs = append(cardAttrs,
 			style.Background(p.CardSelected),
-			style.BorderWidth(1.2), style.BorderColor(p.Accent),
 			style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard}),
 		)
 	} else if hasAlert {
 		cardAttrs = append(cardAttrs,
-			style.Background(p.Card),
-			style.BorderWidth(1), style.BorderColor(p.Warning.Alpha(0.5)),
-			style.Hover(style.Background(p.CardHover), style.BorderColor(p.Border)),
+			style.Background(p.WarningSoft.Alpha(0.55)),
+			style.Hover(style.Background(p.CardHover)),
 		)
 	} else {
 		cardAttrs = append(cardAttrs,
-			style.Background(p.Card),
-			style.BorderWidth(1), style.BorderColor(p.Border.Alpha(0.65)),
-			style.Hover(style.Background(p.CardHover), style.BorderColor(p.Border)),
+			style.Background(p.Card.Alpha(0.55)),
+			style.Hover(style.Background(p.CardHover)),
 		)
 	}
 	card := ui.ButtonBase().Key("tsess-"+s.ID).Group().Style(cardAttrs...).Label(title)
@@ -707,7 +767,7 @@ func (m *Module) renderTerminalSessionCard(p uikit.Palette, s *terminalSession) 
 								return false
 							})
 						m.ws.RenameInput = inp
-						inp.Key("tsess-rename-"+s.ID).AutoFocus().Label(i18n.T("t_terminal_action_rename_session")).Style(style.Grow(1), style.MinWidth(0), style.FontSize(12), style.TextColor(p.Text))
+						inp.Key("tsess-rename-"+s.ID).AutoFocus().Label(i18n.T("t_terminal_action_rename_session")).Style(style.Grow(1), style.MinWidth(0), style.FontSize(p.FS(12)), style.TextColor(p.Text))
 						if m.ws.RenameDraft != "" && m.ws.renameSelectedForID != s.ID {
 							m.ws.renameSelectedForID = s.ID
 							inp.SetTextSelection(0, utf8.RuneCountInString(m.ws.RenameDraft))
@@ -722,7 +782,7 @@ func (m *Module) renderTerminalSessionCard(p uikit.Palette, s *terminalSession) 
 						ui.Text(func() string {
 							m.sidebarRev.Track()
 							return s.displayTitle()
-						}).Style(style.FontSize(11.5), style.FontWeight(style.Weight(p.FW(fw))), style.TextColor(fg), style.Grow(1), style.SingleLine(true))
+						}).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(fw))), style.TextColor(fg), style.Grow(1), style.SingleLine(true))
 					}
 
 					if m.ws.RenamingSessionID != s.ID {
@@ -775,13 +835,13 @@ func (m *Module) renderTerminalSessionCard(p uikit.Palette, s *terminalSession) 
 									uikit.RenderTinyTag(p, p.DangerSoft, p.Danger, i18n.Tf("t_term_badge_exit_err", i18n.Args{"code": bk.cmdExit}))
 								} else if bk.paneCount > 1 {
 									ui.Box().Style(style.Padding(0, 5), style.Radius(99), style.Background(p.AccentSoft), style.NoShrink(true)).Children(func() {
-										ui.Text(i18n.Tn("t_terminal_pane_count_badge", bk.paneCount, nil)).Style(style.FontSize(9.5), style.FontWeight(style.Weight(p.FW(600))), style.FontFeatures("tnum"), style.TextColor(p.Accent), style.SingleLine(true))
+										ui.Text(i18n.Tn("t_terminal_pane_count_badge", bk.paneCount, nil)).Style(style.FontSize(p.FS(9.5)), style.FontWeight(style.Weight(p.FW(600))), style.FontFeatures("tnum"), style.TextColor(p.Accent), style.SingleLine(true))
 									})
 								} else if bk.hasAlert {
 									renderGentleAlertTag(p)
 								} else if bk.working {
 									ui.Box().Style(style.Padding(0, 5), style.Radius(99), style.Background(p.SuccessSoft), style.NoShrink(true)).Children(func() {
-										ui.Text(i18n.T("t_termcmd_badge_working")).Style(style.FontSize(9.5), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Success), style.SingleLine(true))
+										ui.Text(i18n.T("t_termcmd_badge_working")).Style(style.FontSize(p.FS(9.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Success), style.SingleLine(true))
 									})
 								}
 							})
@@ -854,12 +914,12 @@ func (m *Module) renderTerminalSessionCard(p uikit.Palette, s *terminalSession) 
 						uikit.RenderOSIcon(p, firstNonEmpty(sk.osFam, "windows11"), 10.5, p.TextMuted)
 
 						if sk.hasAlert && sk.attn != "" {
-							ui.Text(sk.attn).Style(style.FontSize(10), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Warning), style.Grow(1), style.SingleLine(true))
+							ui.Text(sk.attn).Style(style.FontSize(p.FS(10)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Warning), style.Grow(1), style.SingleLine(true))
 						} else {
-							ui.Text(firstNonEmpty(sk.profName, i18n.T("t_terminal_default_title"))).Style(style.FontSize(10), style.FontWeight(style.Weight(p.FW(500))), style.TextColor(p.TextMuted), style.SingleLine(true), style.NoShrink(true))
+							ui.Text(firstNonEmpty(sk.profName, i18n.T("t_terminal_default_title"))).Style(style.FontSize(p.FS(10)), style.FontWeight(style.Weight(p.FW(500))), style.TextColor(p.TextMuted), style.SingleLine(true), style.NoShrink(true))
 							if sk.dirText != "" {
-								ui.Text("·").Style(style.FontSize(10), style.TextColor(p.TextMuted), style.NoShrink(true))
-								ui.Text(sk.dirText).Style(style.FontSize(10), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
+								ui.Text("·").Style(style.FontSize(p.FS(10)), style.TextColor(p.TextMuted), style.NoShrink(true))
+								ui.Text(sk.dirText).Style(style.FontSize(p.FS(10)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
 							}
 						}
 					})
@@ -907,7 +967,7 @@ func (m *Module) buildTerminalSessionContextMenu(menu *ui.Menu, p uikit.Palette,
 	menu.Item(gridLabel).Icon(uikit.MenuIconForSVG(uikit.IconGrid)).OnClick(uikit.BatchAction(func() {
 		m.ToggleSessionInGrid(s.ID)
 	}, &m.sidebarRev, &m.mainRev))
-	if len(m.ws.Workspaces) > 0 {
+	if m.cfg().Terminal.SidebarShowGroups && len(m.ws.Workspaces) > 0 {
 		menu.Submenu(i18n.T("t_termcmd_menu_move_to_proj"), func(sub *ui.Menu) {
 			for _, w := range m.ws.Workspaces {
 				projID := w.ID
@@ -923,6 +983,9 @@ func (m *Module) buildTerminalSessionContextMenu(menu *ui.Menu, p uikit.Palette,
 			}
 		}).Icon(uikit.MenuIconForSVG(uikit.IconFolder))
 	}
+	menu.Item(i18n.T("t_term_act_tear_out")).Icon(uikit.MenuIconForSVG(uikit.IconMonitor)).OnClick(func() {
+		_ = m.TearOutSession(s.ID)
+	})
 	menu.Separator()
 	menu.Item(i18n.T("t_termcmd_menu_archive")).Icon(uikit.MenuIconForSVG(uikit.IconArchive)).OnClick(func() {
 		m.ArchiveTerminalSession(s.ID)
@@ -948,6 +1011,12 @@ func (m *Module) buildTerminalSessionContextMenu(menu *ui.Menu, p uikit.Palette,
 		}
 		m.bumpSessionsAndChrome()
 	})
+	menu.Submenu(i18n.T("t_terminal_menu_split_h_profile"), func(sub *ui.Menu) {
+		m.buildProfileLaunchMenuForSession(sub, p, s.ID, termkit.SplitHorizontal)
+	}).Icon(uikit.MenuIconForSVG(uikit.IconSplitH))
+	menu.Submenu(i18n.T("t_terminal_menu_split_v_profile"), func(sub *ui.Menu) {
+		m.buildProfileLaunchMenuForSession(sub, p, s.ID, termkit.SplitVertical)
+	}).Icon(uikit.MenuIconForSVG(uikit.IconSplitV))
 	menu.Separator()
 	menu.Item(i18n.T("t_terminal_menu_open_ext_wt")).Icon(uikit.MenuIconForSVG(uikit.IconExternalLink)).OnClick(func() {
 		if err := m.OpenPaneInExternalWT(s, s.activePane(), ""); err != nil {
@@ -1039,8 +1108,8 @@ func (m *Module) renderTerminalArchiveSidebarSection(p uikit.Palette, arcs []ter
 			}
 			ui.Icon(chev).Style(uikit.SizeAttr(11, 11), style.TextColor(p.TextMuted), style.NoShrink(true))
 			ui.Icon(uikit.IconArchive).Style(uikit.SizeAttr(11.5, 11.5), style.TextColor(p.TextMuted), style.NoShrink(true))
-			ui.Text(i18n.T("t_termcmd_archive_section_title")).Style(style.FontSize(11), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.TextSecondary), style.Grow(1), style.SingleLine(true))
-			ui.Textf("%d", len(arcs)).Style(style.FontSize(10), style.FontFeatures("tnum"), style.TextColor(p.TextMuted), style.NoShrink(true))
+			ui.Text(i18n.T("t_termcmd_archive_section_title")).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.TextSecondary), style.Grow(1), style.SingleLine(true))
+			ui.Textf("%d", len(arcs)).Style(style.FontSize(p.FS(10)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted), style.NoShrink(true))
 		})
 		hdr.OnClick(uikit.Action(func() {
 			m.ws.ArchivesExpanded = !m.ws.ArchivesExpanded
@@ -1050,7 +1119,7 @@ func (m *Module) renderTerminalArchiveSidebarSection(p uikit.Palette, arcs []ter
 			return
 		}
 		if len(arcs) == 0 {
-			ui.Text(i18n.T("t_termcmd_archive_empty_match")).Style(style.FontSize(10.5), style.TextColor(p.TextMuted), style.Padding(2, 8))
+			ui.Text(i18n.T("t_termcmd_archive_empty_match")).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted), style.Padding(2, 8))
 			return
 		}
 
@@ -1076,7 +1145,7 @@ func (m *Module) renderTerminalArchiveSidebarSection(p uikit.Palette, arcs []ter
 							}
 						}
 
-						ui.Text(arc.Title).Style(style.FontSize(11), style.FontWeight(style.Weight(p.FW(500))), style.TextColor(p.TextSecondary), style.Grow(1), style.SingleLine(true))
+						ui.Text(arc.Title).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(500))), style.TextColor(p.TextSecondary), style.Grow(1), style.SingleLine(true))
 						ui.Row().Style(style.Position(style.Absolute), style.InsetEnd(0), style.Top(0), style.Bottom(0), style.Align(style.Center), style.Padding(0, 0, 0, 6), style.Radius(5), style.Background(p.CardHover), style.Invisible(true), style.GroupHover(style.Invisible(false))).Children(func() {
 							m.renderMicroSvcBtn(p, "arcre-"+arc.ID, uikit.IconPlay, p.Accent, i18n.T("t_termcmd_archive_reopen_tip"), func() {
 								m.ReopenArchivedConversationAsync(arc)
@@ -1085,7 +1154,7 @@ func (m *Module) renderTerminalArchiveSidebarSection(p uikit.Palette, arcs []ter
 					})
 					subText := firstNonEmpty(arc.SummaryLine, arc.WorkDir, arc.ProjectName)
 					if subText != "" {
-						ui.Text(subText).Style(style.FontSize(10), style.TextColor(p.TextMuted), style.SingleLine(true))
+						ui.Text(subText).Style(style.FontSize(p.FS(10)), style.TextColor(p.TextMuted), style.SingleLine(true))
 					}
 				})
 			})
@@ -1287,7 +1356,7 @@ func (m *Module) shouldShowLocalParityBar(sess *terminalSession) bool {
 	return false
 }
 
-func (m *Module) terminalSidebarListHash(renamingActive bool) uint64 {
+func (m *Module) terminalSidebarListHash(renamingActive, showGroups bool) uint64 {
 	var h uint64 = 14695981039346656037
 	mixByte := func(b byte) {
 		h ^= uint64(b)
@@ -1312,20 +1381,23 @@ func (m *Module) terminalSidebarListHash(renamingActive bool) uint64 {
 			mixByte(0)
 		}
 	}
-	mixInt(len(m.ws.Workspaces))
-	for i := range m.ws.Workspaces {
-		w := &m.ws.Workspaces[i]
-		mixStr(w.ID)
-		mixStr(w.Name)
-		mixStr(w.WindowsDir)
-		mixStr(w.WSLDir)
-		mixStr(w.WSLDistro)
-		mixBool(w.Collapsed)
-		mixInt(len(w.Services))
-		for _, svc := range w.Services {
-			mixStr(svc.ID)
-			mixStr(svc.Name)
-			mixStr(svc.Command)
+	mixBool(showGroups)
+	if showGroups {
+		mixInt(len(m.ws.Workspaces))
+		for i := range m.ws.Workspaces {
+			w := &m.ws.Workspaces[i]
+			mixStr(w.ID)
+			mixStr(w.Name)
+			mixStr(w.WindowsDir)
+			mixStr(w.WSLDir)
+			mixStr(w.WSLDistro)
+			mixBool(w.Collapsed)
+			mixInt(len(w.Services))
+			for _, svc := range w.Services {
+				mixStr(svc.ID)
+				mixStr(svc.Name)
+				mixStr(svc.Command)
+			}
 		}
 	}
 	filtered := m.filteredTerminalSessions()
@@ -1363,6 +1435,37 @@ type terminalTopTabSig struct {
 	renaming  bool
 }
 
+func (m *Module) sidebarOwnsSessionRename(s *terminalSession) bool {
+	tc := m.cfg().Terminal
+	if s == nil || !tc.ShowSidebar {
+		return false
+	}
+	q := m.effectiveTerminalSearchQuery()
+	if q != "" {
+		matched := false
+		for _, item := range m.filteredTerminalSessions() {
+			if item != nil && item.ID == s.ID {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if tc.SidebarShowGroups && q == "" && s.ProjectID != "" {
+		for _, w := range m.ws.Workspaces {
+			if w.ID == s.ProjectID {
+				if w.Collapsed {
+					return false
+				}
+				break
+			}
+		}
+	}
+	return true
+}
+
 func (m *Module) computeTerminalTopTabSig(sessID string) terminalTopTabSig {
 	m.sidebarRev.Track()
 	m.mainRev.Track()
@@ -1370,7 +1473,7 @@ func (m *Module) computeTerminalTopTabSig(sessID string) terminalTopTabSig {
 	if s == nil {
 		return terminalTopTabSig{missing: true}
 	}
-	renaming := m.ws.RenamingSessionID == s.ID
+	renaming := m.ws.RenamingSessionID == s.ID && !m.sidebarOwnsSessionRename(s)
 	if m.ws.RenamingSessionID == "" {
 		m.ws.renameSelectedForID = ""
 	}
@@ -1434,10 +1537,7 @@ func (m *Module) renderTerminalTopTabItem(p uikit.Palette, sessID string) {
 				return style.Transparent
 			}
 			if s.ID == m.ws.ActiveSessionID && !m.ws.GridMode {
-				return p.AccentBorder
-			}
-			if hovered.Get() {
-				return p.Border
+				return p.AccentBorder.Alpha(0.5)
 			}
 			if m.hasVisibleTerminalAlert(s) {
 				return p.Warning.Alpha(0.45)
@@ -1453,12 +1553,35 @@ func (m *Module) renderTerminalTopTabItem(p uikit.Palette, sessID string) {
 		return sessID
 	})
 	tabBtn.OnHover(func(in bool) { hovered.Set(in) })
-	tabBtn.OnPointer(func(ev ui.PointerEvent) {
-		if ev.Kind == ui.PointerPress && ev.Button == 2 {
-			m.CloseTerminalSession(sessID)
-			m.bumpSessionsAndChrome()
-		}
-	})
+	{
+		tabCtx := ui.Current()
+		draggingOut := false
+		tabBtn.OnPointer(func(ev ui.PointerEvent) {
+			switch ev.Kind {
+			case ui.PointerPress:
+				if ev.Button == 2 {
+					m.CloseTerminalSession(sessID)
+					m.bumpSessionsAndChrome()
+					return
+				}
+				if ev.Button == 0 && ev.Clicks == 1 && m.ws.RenamingSessionID != sessID {
+					draggingOut = true
+				}
+			case ui.PointerMove:
+				if draggingOut && tabCtx != nil {
+					sz := tabCtx.Size().Peek()
+					const margin = float32(28)
+					if sz.Width > 0 && sz.Height > 0 &&
+						(ev.Window.X < -margin || ev.Window.Y < -margin || ev.Window.X > sz.Width+margin || ev.Window.Y > sz.Height+margin) {
+						draggingOut = false
+						_ = m.TearOutSessionAtCursor(sessID)
+					}
+				}
+			case ui.PointerRelease:
+				draggingOut = false
+			}
+		})
+	}
 	tabBtn.OnClick(func() {
 		if m.ws.RenamingSessionID != sessID {
 			if m.ws.GridMode {
@@ -1707,64 +1830,135 @@ func (m *Module) renderTerminalTopTabBar(p uikit.Palette) {
 						uikit.MarkScopedUpdate()
 					})
 
-				splitBtn := ui.ButtonBase().Key("term-split-menu").Style(
-					style.Height(24), style.Padding(0, 7), style.Radius(6),
-					style.Align(style.Center), style.Gap(4), style.Cursor(style.CursorPointer), style.NoShrink(true),
+				// 分屏组合按钮：左半一键默认左右分屏，右半 ▾ 可选上下分屏、任意 Windows/WSL/SSH 环境分屏与布局微调
+				ui.Row().Key("term-split-grp").Style(
+					style.Height(24), style.Radius(6), style.Align(style.Center), style.Overflow(style.Clip), style.NoShrink(true),
 					style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Border),
-					style.Hover(style.Background(p.CardHover), style.BorderColor(p.BorderStrong)),
-				).Label(i18n.T("t_terminal_tab_split_short"))
-				splitBtn.Children(func() {
-					ui.Icon(uikit.IconSplitH).Style(uikit.SizeAttr(11, 11), style.TextColor(p.TextSecondary), style.NoShrink(true))
-					ui.Text(i18n.T("t_terminal_tab_split_short")).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextSecondary), style.SingleLine(true))
-				})
-				splitBtn.Menu(func(menu *ui.Menu) {
-					sess := m.activeTerminalSession()
-					if sess == nil {
-						return
-					}
-					menu.Item(i18n.T("t_terminal_menu_split_h")).Icon(uikit.MenuIconForSVG(uikit.IconSplitH)).Shortcut(ui.Alt|ui.Shift, ui.KeyEqual).OnClick(func() {
+				).Children(func() {
+					splitDefaultBtn := ui.ButtonBase().Key("term-split-default").Style(
+						style.Height(22), style.Padding(0, 6, 0, 7),
+						style.Align(style.Center), style.Gap(4), style.Cursor(style.CursorPointer), style.NoShrink(true),
+						style.Hover(style.Background(p.CardHover)),
+					).Label(i18n.T("t_terminal_tab_split_short"))
+					splitDefaultBtn.Children(func() {
+						ui.Icon(uikit.IconSplitH).Style(uikit.SizeAttr(11, 11), style.TextColor(p.TextSecondary), style.NoShrink(true))
+						ui.Text(i18n.T("t_terminal_tab_split_short")).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextSecondary), style.SingleLine(true))
+					})
+					splitDefaultBtn.OnClick(func() {
 						if err := m.SplitActiveTerminalPane(termkit.SplitHorizontal, ""); err != nil {
 							m.toast(i18n.T("t_terminal_toast_split_h_failed"), i18n.FormatError(err), "error")
 						}
 						m.bumpSessionsAndChrome()
 					})
-					menu.Item(i18n.T("t_terminal_menu_split_v")).Icon(uikit.MenuIconForSVG(uikit.IconSplitV)).Shortcut(ui.Alt|ui.Shift, ui.KeyMinus).OnClick(func() {
-						if err := m.SplitActiveTerminalPane(termkit.SplitVertical, ""); err != nil {
-							m.toast(i18n.T("t_terminal_toast_split_v_failed"), i18n.FormatError(err), "error")
-						}
-						m.bumpSessionsAndChrome()
+
+					ui.Box().Style(style.Width(1), style.Height(13), style.Background(p.Divider), style.NoShrink(true))
+
+					splitBtn := ui.ButtonBase().Key("term-split-menu").Style(
+						style.Height(22), style.Padding(0, 5),
+						style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true),
+						style.Hover(style.Background(p.CardHover)),
+					).Label(i18n.T("t_codews_dock_split_env_aria"))
+					splitBtn.Children(func() {
+						ui.Icon(uikit.IconChevronDown).Style(uikit.SizeAttr(9.5, 9.5), style.TextColor(p.TextMuted), style.NoShrink(true))
 					})
-					menu.Separator()
-					menu.Submenu(i18n.T("t_terminal_menu_split_h_profile"), func(sub *ui.Menu) {
-						m.buildProfileLaunchMenu(sub, p, true, termkit.SplitHorizontal)
-					}).Icon(uikit.MenuIconForSVG(uikit.IconSplitH))
-					menu.Submenu(i18n.T("t_terminal_menu_split_v_profile"), func(sub *ui.Menu) {
-						m.buildProfileLaunchMenu(sub, p, true, termkit.SplitVertical)
-					}).Icon(uikit.MenuIconForSVG(uikit.IconSplitV))
-					if sess.paneCount() > 1 {
-						menu.Separator()
-						zoomLbl := i18n.T("t_term_act_zoom")
-						if sess.ZoomedPaneID != "" {
-							zoomLbl = i18n.T("t_term_act_unzoom")
+					splitBtn.Menu(func(menu *ui.Menu) {
+						sess := m.activeTerminalSession()
+						if sess == nil {
+							return
 						}
-						menu.Item(zoomLbl).Icon(uikit.MenuIconForSVG(uikit.IconMaximize)).OnClick(m.mainRev.Action(func() {
-							m.ToggleActivePaneZoom(sess)
-						}))
-						menu.Item(i18n.T("t_term_act_flip_split")).Icon(uikit.MenuIconForSVG(uikit.IconSwitch)).OnClick(m.mainRev.Action(func() {
-							m.FlipActiveSplitOrientation(sess)
-						}))
-						menu.Item(i18n.T("t_term_act_swap_pane")).Icon(uikit.MenuIconForSVG(uikit.IconSwitch)).OnClick(m.mainRev.Action(func() {
-							m.SwapActivePaneWithDirection(sess, "")
-						}))
-						menu.Item(i18n.T("t_term_act_move_pane_new")).Icon(uikit.MenuIconForSVG(uikit.IconExternalLink)).OnClick(func() {
-							_ = m.MoveActivePaneToNewTab(sess)
+						menu.Item(i18n.T("t_terminal_menu_split_h")).Icon(uikit.MenuIconForSVG(uikit.IconSplitH)).Shortcut(ui.Alt|ui.Shift, ui.KeyEqual).OnClick(func() {
+							if err := m.SplitActiveTerminalPane(termkit.SplitHorizontal, ""); err != nil {
+								m.toast(i18n.T("t_terminal_toast_split_h_failed"), i18n.FormatError(err), "error")
+							}
 							m.bumpSessionsAndChrome()
+						})
+						menu.Item(i18n.T("t_terminal_menu_split_v")).Icon(uikit.MenuIconForSVG(uikit.IconSplitV)).Shortcut(ui.Alt|ui.Shift, ui.KeyMinus).OnClick(func() {
+							if err := m.SplitActiveTerminalPane(termkit.SplitVertical, ""); err != nil {
+								m.toast(i18n.T("t_terminal_toast_split_v_failed"), i18n.FormatError(err), "error")
+							}
+							m.bumpSessionsAndChrome()
+						})
+						menu.Separator()
+						menu.Submenu(i18n.T("t_terminal_menu_split_h_profile"), func(sub *ui.Menu) {
+							m.buildProfileLaunchMenu(sub, p, true, termkit.SplitHorizontal)
+						}).Icon(uikit.MenuIconForSVG(uikit.IconSplitH))
+						menu.Submenu(i18n.T("t_terminal_menu_split_v_profile"), func(sub *ui.Menu) {
+							m.buildProfileLaunchMenu(sub, p, true, termkit.SplitVertical)
+						}).Icon(uikit.MenuIconForSVG(uikit.IconSplitV))
+						if sess.paneCount() > 1 {
+							menu.Separator()
+							zoomLbl := i18n.T("t_term_act_zoom")
+							if sess.ZoomedPaneID != "" {
+								zoomLbl = i18n.T("t_term_act_unzoom")
+							}
+							menu.Item(zoomLbl).Icon(uikit.MenuIconForSVG(uikit.IconMaximize)).OnClick(m.mainRev.Action(func() {
+								m.ToggleActivePaneZoom(sess)
+							}))
+							menu.Item(i18n.T("t_term_act_flip_split")).Icon(uikit.MenuIconForSVG(uikit.IconSwitch)).OnClick(m.mainRev.Action(func() {
+								m.FlipActiveSplitOrientation(sess)
+							}))
+							menu.Item(i18n.T("t_term_act_swap_pane")).Icon(uikit.MenuIconForSVG(uikit.IconSwitch)).OnClick(m.mainRev.Action(func() {
+								m.SwapActivePaneWithDirection(sess, "")
+							}))
+							menu.Item(i18n.T("t_term_act_move_pane_new")).Icon(uikit.MenuIconForSVG(uikit.IconExternalLink)).OnClick(func() {
+								_ = m.MoveActivePaneToNewTab(sess)
+								m.bumpSessionsAndChrome()
+							})
+						}
+						menu.Separator()
+						menu.Item(i18n.T("t_term_act_duplicate_session")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(func() {
+							_, _ = m.DuplicateActiveSession(sess)
+							m.bumpSessionsAndChrome()
+						})
+					})
+				})
+			})
+
+			ui.Show(func() bool {
+				m.mainRev.Track()
+				m.sidebarRev.Track()
+				return m.activeTerminalSession() != nil && !m.ws.GridMode
+			}, func() {
+				renderTermTinyBtn(p, "term-float-btn", uikit.IconExternalLink, i18n.T("t_terminal_tab_float_short"), false, func() {
+					if cur := m.activeTerminalSession(); cur != nil {
+						_ = m.TearOutSession(cur.ID)
+					}
+				})
+			})
+
+			ui.Show(func() bool {
+				m.tearoutRev.Track()
+				m.mainRev.Track()
+				return len(m.ws.TearOutWindows) > 0
+			}, func() {
+				fltBtn := ui.ButtonBase().Key("term-floating-list").Style(
+					style.Height(24), style.Padding(0, 7), style.Radius(6),
+					style.Align(style.Center), style.Gap(4), style.Cursor(style.CursorPointer), style.NoShrink(true),
+					style.Background(p.AccentSoft), style.BorderWidth(1), style.BorderColor(p.AccentBorder),
+					style.Hover(style.Background(p.CardHover)),
+				).Label(i18n.T("t_term_act_tear_out"))
+				fltBtn.Children(func() {
+					ui.Icon(uikit.IconMonitor).Style(uikit.SizeAttr(11, 11), style.TextColor(p.Accent), style.NoShrink(true))
+					ui.Text(func() string {
+						m.tearoutRev.Track()
+						m.mainRev.Track()
+						return i18n.Tf("t_term_floating_count_badge", i18n.Args{"count": len(m.ws.TearOutWindows)})
+					}).Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Accent), style.SingleLine(true))
+				})
+				fltBtn.Menu(func(menu *ui.Menu) {
+					for _, tid := range m.sortedTearOutIDs() {
+						idCopy := tid
+						title := idCopy
+						if entry := m.ws.TearOutWindows[idCopy]; entry != nil && entry.Session != nil {
+							title = entry.Session.displayTitle()
+						}
+						menu.Item(title).Icon(uikit.MenuIconForSVG(uikit.IconMonitor)).OnClick(func() {
+							m.FocusTearOutWindow(idCopy)
 						})
 					}
 					menu.Separator()
-					menu.Item(i18n.T("t_term_act_duplicate_session")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(func() {
-						_, _ = m.DuplicateActiveSession(sess)
-						m.bumpSessionsAndChrome()
+					menu.Item(i18n.T("t_term_reattach_all")).Icon(uikit.MenuIconForSVG(uikit.IconLayers)).OnClick(func() {
+						m.ReattachAllTearOutSessions()
 					})
 				})
 			})
@@ -1801,6 +1995,7 @@ func (m *Module) renderTerminalTopTabBar(p uikit.Palette) {
 					m.updateCfg(func(ac *appcfg.Config) {
 						ac.Terminal.ShowSidebar = next
 						ac.Terminal.SidebarCollapsed = !next
+						ac.Terminal.SidebarPrefSet = true
 					})
 					m.saveConfigAsync()
 					m.bumpSidebar()
@@ -1952,6 +2147,20 @@ func (m *Module) renderTerminalTopTabBar(p uikit.Palette) {
 					sub.Item(i18n.T("t_termcmd_action_batch_split_ellipsis")).Icon(uikit.MenuIconForSVG(uikit.IconLayers)).Shortcut(ui.Ctrl|ui.Shift, ui.KeyB).OnClick(m.modalRev.Action(func() {
 						m.OpenNewTaskModal(m.activeTerminalProjectID(), true)
 					}))
+					sub.Item(i18n.T("t_terminal_sidebar_groups_toggle")).Icon(uikit.MenuIconForSVG(uikit.IconFolder)).Checked(m.cfg().Terminal.SidebarShowGroups).OnClick(func() {
+						next := !m.cfg().Terminal.SidebarShowGroups
+						m.updateCfg(func(ac *appcfg.Config) {
+							ac.Terminal.SidebarShowGroups = next
+							if next {
+								ac.Terminal.ShowSidebar = true
+								ac.Terminal.SidebarCollapsed = false
+								ac.Terminal.SidebarPrefSet = true
+							}
+						})
+						m.saveConfigAsync()
+						m.bumpSidebar()
+						m.bumpMain()
+					})
 					sub.Item(i18n.T("t_termcmd_action_new_proj_group")).Icon(uikit.MenuIconForSVG(uikit.IconFolderPlus)).OnClick(m.modalRev.Action(func() {
 						m.OpenProjectModal("")
 					}))
@@ -2438,7 +2647,7 @@ func (m *Module) renderTerminalPaneView(p uikit.Palette, sess *terminalSession, 
 				ui.Text(func() string {
 					m.mainRev.Track()
 					return pane.displayTitle()
-				}).Style(style.FontSize(11), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.SingleLine(true))
+				}).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.SingleLine(true))
 
 				type paneBadgesKey struct {
 					elevated    bool
@@ -2490,12 +2699,12 @@ func (m *Module) renderTerminalPaneView(p uikit.Palette, sess *terminalSession, 
 					m.mainRev.Track()
 					return shortenTerminalDir(pane) != ""
 				}, func() {
-					ui.Text("·").Style(style.FontSize(10.5), style.TextColor(p.TextMuted), style.NoShrink(true))
+					ui.Text("·").Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted), style.NoShrink(true))
 				})
 				ui.Text(func() string {
 					m.mainRev.Track()
 					return shortenTerminalDir(pane)
-				}).Style(style.FontSize(10.5), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
+				}).Style(style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
 
 				m.renderMiniPaneBtn(p, "pcopy-"+pane.ID, uikit.IconCopy, i18n.T("t_terminal_copy_all_short"), func() {
 					m.copyTerminalPaneAllText(pane)
@@ -2523,7 +2732,7 @@ func (m *Module) renderTerminalPaneView(p uikit.Palette, sess *terminalSession, 
 						return i18n.Tf("t_terminal_pane_start_failed", i18n.Args{"err": pane.ErrorMsg})
 					}
 					return i18n.Tf("t_terminal_pane_exited_with_code", i18n.Args{"code": pane.ExitCode})
-				}).Style(style.FontSize(11.5), style.FontWeight(style.Weight(p.FW(500))), style.TextColor(p.Warning), style.Grow(1), style.SingleLine(true))
+				}).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(500))), style.TextColor(p.Warning), style.Grow(1), style.SingleLine(true))
 				if !sess.IsService {
 					uikit.RenderPillButton(p, "parc-exit-"+pane.ID, uikit.IconArchive, i18n.T("t_termcmd_action_archive_short"), false, func() {
 						m.ArchiveTerminalSession(sess.ID)
@@ -2571,6 +2780,11 @@ func (m *Module) renderTerminalPaneView(p uikit.Palette, sess *terminalSession, 
 						cfg.Terminal, m.activeTerminalForeground(p.Dark), p.Dark,
 						pane.ScrollbarTracker, &m.scrollbarThemeCache, nil,
 					)
+					ui.OnCleanup(func() {
+						if pane.ViewHandle == tv {
+							pane.ViewHandle = ui.Element{}
+						}
+					})
 					if pane.PendingFocus {
 						pane.PendingFocus = false
 						tv.AutoFocus()
@@ -2655,7 +2869,7 @@ func (m *Module) renderTerminalPaneView(p uikit.Palette, sess *terminalSession, 
 					ui.Box().Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(9)).PassThrough(true).Children(func() {
 						ui.Box().Style(style.Padding(5, 11), style.Radius(8), style.Background(p.Drawer.Alpha(0.92)), style.BorderWidth(1), style.BorderColor(p.AccentBorder), style.Shadow(style.BoxShadow{X: 0, Y: 4, Blur: 14, Spread: 0, Color: p.ShadowCard})).Children(func() {
 							ui.Text(i18n.Tf("t_term_resize_overlay", i18n.Args{"cols": k.cols, "rows": k.rows})).
-								Style(style.Font(p.Mono()), style.FontSize(12), style.FontWeight(style.Weight(p.MonoFW(700))), style.TextColor(p.Text), style.SingleLine(true))
+								Style(style.Font(p.Mono()), style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.MonoFW(700))), style.TextColor(p.Text), style.SingleLine(true))
 						})
 					})
 				})
@@ -2675,7 +2889,7 @@ func (m *Module) renderTerminalPaneView(p uikit.Palette, sess *terminalSession, 
 					}
 					ui.Row().Style(style.Position(style.Absolute), style.Left(8), style.Bottom(8), style.MaxWidth(640), style.Padding(4, 9), style.Gap(6), style.Radius(7), style.Background(p.Drawer.Alpha(0.95)), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 4, Blur: 14, Spread: 0, Color: p.ShadowCard}), style.Align(style.Center), style.ZIndex(10)).PassThrough(true).Children(func() {
 						ui.Icon(uikit.IconLink).Style(uikit.SizeAttr(11, 11), style.TextColor(p.Accent), style.NoShrink(true))
-						ui.Text(disp).Style(style.Font(p.Mono()), style.FontSize(10.5), style.TextColor(p.Text), style.Shrink(1), style.SingleLine(true)).Direction(ui.LeftToRight)
+						ui.Text(disp).Style(style.Font(p.Mono()), style.FontSize(p.FS(10.5)), style.TextColor(p.Text), style.Shrink(1), style.SingleLine(true)).Direction(ui.LeftToRight)
 						if idnWarn != "" {
 							uikit.RenderTinyTag(p, p.WarningSoft, p.Warning, i18n.Tf("t_term_link_idn_warn", i18n.Args{"punycode": idnWarn}))
 						}
@@ -2756,7 +2970,7 @@ func (m *Module) renderDemoTerminalCanvas(p uikit.Palette, pane *terminalPane) {
 
 		if pane.ErrorMsg != "" {
 
-			ui.Text(i18n.Tf("t_terminal_demo_error_line", i18n.Args{"err": pane.ErrorMsg})).Style(style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.FontSize(12), style.TextColor(p.Danger)).Direction(ui.LeftToRight)
+			ui.Text(i18n.Tf("t_terminal_demo_error_line", i18n.Args{"err": pane.ErrorMsg})).Style(style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.FontSize(p.FS(12)), style.TextColor(p.Danger)).Direction(ui.LeftToRight)
 		}
 	})
 }
@@ -2776,8 +2990,8 @@ func (m *Module) renderTerminalEmptyState(p uikit.Palette) {
 							ui.Icon(uikit.IconTerminal).Style(uikit.SizeAttr(18, 18), style.TextColor(p.Accent))
 						})
 						ui.Column().Style(style.Grow(1), style.Gap(2)).Children(func() {
-							ui.Text(i18n.T("t_nav_module_terminal")).Style(style.FontSize(15), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
-							ui.Text(i18n.T("t_terminal_pure_empty_desc")).Style(style.FontSize(12), style.TextColor(p.TextSecondary))
+							ui.Text(i18n.T("t_nav_module_terminal")).Style(style.FontSize(p.FS(15)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+							ui.Text(i18n.T("t_terminal_pure_empty_desc")).Style(style.FontSize(p.FS(12)), style.TextColor(p.TextSecondary))
 						})
 					})
 
@@ -2809,7 +3023,7 @@ func (m *Module) renderTerminalEmptyState(p uikit.Palette) {
 
 				ui.Column().Style(style.Gap(8)).Children(func() {
 					ui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
-						ui.Text(i18n.T("t_terminal_empty_profiles_heading")).Style(style.FontSize(12), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
+						ui.Text(i18n.T("t_terminal_empty_profiles_heading")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
 						uikit.RenderPillButton(p, "empty-rescan-wt", uikit.IconRefresh, i18n.T("t_terminal_action_resync"), false, func() {
 							m.refreshTerminalProfiles()
 							m.bumpSidebar()
@@ -2852,7 +3066,7 @@ func (m *Module) renderTerminalEmptyState(p uikit.Palette) {
 									uikit.RenderOSIcon(p, firstNonEmpty(pr.OSFamily, "windows11"), 16, p.Accent)
 									ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
 										ui.Row().Style(style.Gap(4), style.Align(style.Center)).Children(func() {
-											ui.Text(pr.Name).Style(style.FontSize(12.5), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
+											ui.Text(pr.Name).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
 											if pr.IsDefault {
 												uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.T("t_terminal_badge_default"))
 											}
@@ -2872,7 +3086,7 @@ func (m *Module) renderTerminalEmptyState(p uikit.Palette) {
 												srcTag = i18n.T("t_terminal_profile_source_wsl")
 											}
 
-											ui.Text(srcTag).Style(style.FontSize(10.5), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true))
+											ui.Text(srcTag).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true))
 											renderTermTinyBtn(p, "prof-admin-"+pr.ID, uikit.IconShield, i18n.T("t_term_act_run_admin"), false, func() {
 												m.LaunchProfileElevated(pr, "")
 												uikit.MarkScopedUpdate()
@@ -2892,15 +3106,38 @@ func (m *Module) renderTerminalEmptyState(p uikit.Palette) {
 				})
 
 				ui.Row().Style(style.Padding(10, 14), style.Radius(8), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border), style.Gap(12), style.Wrap(true)).Children(func() {
-					ui.Text(i18n.T("t_terminal_shortcut_new_tab")).Style(style.FontSize(11), style.TextColor(p.TextSecondary))
-					ui.Text(i18n.T("t_terminal_shortcut_split_h")).Style(style.FontSize(11), style.TextColor(p.TextSecondary))
-					ui.Text(i18n.T("t_terminal_shortcut_split_v")).Style(style.FontSize(11), style.TextColor(p.TextSecondary))
-					ui.Text(i18n.T("t_terminal_shortcut_find")).Style(style.FontSize(11), style.TextColor(p.TextSecondary))
-					ui.Text(i18n.T("t_terminal_shortcut_close_pane")).Style(style.FontSize(11), style.TextColor(p.TextSecondary))
+					ui.Text(i18n.T("t_terminal_shortcut_new_tab")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary))
+					ui.Text(i18n.T("t_terminal_shortcut_split_h")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary))
+					ui.Text(i18n.T("t_terminal_shortcut_split_v")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary))
+					ui.Text(i18n.T("t_terminal_shortcut_find")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary))
+					ui.Text(i18n.T("t_terminal_shortcut_close_pane")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary))
 				})
 			})
 		})
 	})
+}
+
+func (m *Module) buildProfileLaunchMenuForSession(menu *ui.Menu, p uikit.Palette, sessID string, axis termkit.SplitAxis) {
+	if len(m.ws.Profiles) == 0 {
+		m.refreshTerminalProfiles()
+	}
+	for _, prof := range m.ws.Profiles {
+		pr := prof
+		label := pr.Name
+		if pr.IsDefault {
+			label = i18n.Tf("t_terminal_menu_profile_default_suffix", i18n.Args{"name": pr.Name})
+		}
+		ico := uikit.MenuIconForShellProfile(pr.Kind, pr.Name, pr.Program, pr.OSFamily)
+		menu.Item(label).ID("sprof-" + pr.ID).Icon(ico).OnClick(func() {
+			if sessID != "" {
+				m.SelectTerminalSession(sessID)
+			}
+			if err := m.SplitActiveTerminalPane(axis, pr.ID); err != nil {
+				m.toast(i18n.T("t_terminal_toast_start_failed"), i18n.FormatError(err), "error")
+			}
+			m.bumpSessionsAndChrome()
+		})
+	}
 }
 
 func (m *Module) buildProfileLaunchMenu(menu *ui.Menu, p uikit.Palette, split bool, axis termkit.SplitAxis) {

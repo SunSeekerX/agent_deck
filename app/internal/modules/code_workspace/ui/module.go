@@ -46,9 +46,7 @@ type Module struct {
 	codeWS    codeWorkspaceUIState
 	cwsPower  *codeWorkspacePowerState
 	gitUI     *gitWorkspaceUIState
-	term      embeddedTermState
-	repoSecMu sync.RWMutex
-	repoSec   repoSentinelUIState
+	term embeddedTermState
 
 	// Async jump state for terminal error links / external JumpToLocation calls.
 	pendingJumpPath string
@@ -389,36 +387,6 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		},
 		Render: m.renderTerminalLinkConfirmModal,
 	})
-	stack.Register(host.OverlaySpec{
-		ID:     "codews.repo_sec_inspect",
-		Kind:   uistore.OverlayModal,
-		Order:  48,
-		IsOpen: func() bool { return m.repoSec.InspectOpen },
-		OnEscape: func() bool {
-			if !m.repoSec.InspectOpen {
-				return false
-			}
-			m.repoSec.InspectOpen = false
-			m.bumpOverlayVisibility()
-			return true
-		},
-		Render: m.renderRepoSecurityInspectModal,
-	})
-	stack.Register(host.OverlaySpec{
-		ID:     "codews.repo_launch_confirm",
-		Kind:   uistore.OverlayModal,
-		Order:  49,
-		IsOpen: func() bool { return m.repoSec.LaunchConfirmOpen },
-		OnEscape: func() bool {
-			if !m.repoSec.LaunchConfirmOpen {
-				return false
-			}
-			m.repoSec.LaunchConfirmOpen = false
-			m.bumpOverlayVisibility()
-			return true
-		},
-		Render: m.renderRepoLaunchConfirmModal,
-	})
 }
 
 // --- host.LifecycleHook ---
@@ -473,11 +441,6 @@ func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
 // Shutdown cancels background runners, unsubscribes events, and terminates all embedded workspace PTYs.
 func (m *Module) Shutdown(_ context.Context) error {
 	m.quitting = true
-	m.repoSecMu.Lock()
-	m.repoSec.LaunchCheckSeq++
-	m.repoSec.LaunchCheckPending = false
-	m.repoSec.LaunchConfirmOpen = false
-	m.repoSecMu.Unlock()
 	m.quittingAtomic.Store(true)
 	m.cancelDebouncedCodeWorkspaceSave()
 	m.cancelWorkspaceSearchDebounce()
@@ -504,6 +467,7 @@ func (m *Module) Shutdown(_ context.Context) error {
 	}
 	m.closePasteConfirmModal()
 	m.closeLinkConfirmModal()
+	m.closeAllWorkspaceTearOutWindows()
 	m.closeAllEmbeddedTerminals()
 	if m.stateSavePart != nil {
 		_ = m.stateSavePart.Flush()
@@ -567,9 +531,6 @@ func (m *Module) NeedsUITick(now time.Time, tick uint64) bool {
 			return true
 		}
 	}
-	if m.needsRepoSentinelRefresh(now) {
-		return true
-	}
 	return false
 }
 
@@ -584,7 +545,6 @@ func (m *Module) OnTick(now time.Time, tickCount int) {
 	if tickCount%3 == 0 {
 		m.pollCodeWorkspaceOpenTabsDiskChanges()
 	}
-	m.pollRepoSentinelRefresh(now)
 	m.syncTickNeedFlags()
 }
 
@@ -630,6 +590,11 @@ func (m *Module) RefreshDemoLocalizedData() {
 func (m *Module) AwakeActivityReason() (bool, string) {
 	for _, sess := range m.term.Sessions {
 		if sess != nil && sess.hasRunningPane() {
+			return true, "terminal"
+		}
+	}
+	for _, entry := range m.term.TearOutWindows {
+		if entry != nil && entry.Session != nil && entry.Session.hasRunningPane() {
 			return true, "terminal"
 		}
 	}

@@ -110,27 +110,22 @@ func (m *Module) renderSoftwareModule(p uikit.Palette) {
 			items := m.filteredEntries()
 			checkedList, _ := m.checkedEntries()
 
-			ui.Row().Selectable().Style(style.Width(style.Fill), style.Padding(8, 12), style.Gap(10), style.Radius(11), style.Align(style.Center), style.Wrap(true), style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Border), style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard}), style.NoShrink(true)).Children(func() {
-				ui.Column().Style(style.Grow(1), style.MinWidth(220), style.Gap(3)).Children(func() {
-					ui.Row().Style(style.Align(style.Center), style.Gap(7), style.Wrap(true)).Children(func() {
-						ui.Icon(uikit.IconPackage).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent), style.NoShrink(true))
-						ui.Text(i18n.T("t_software_title")).Style(style.FontSize(p.FS(14.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.SingleLine(true))
-						if m.ws.ScanningFast {
-							uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.T("t_software_badge_scanning"))
-						} else if m.ws.Loaded {
-							uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_software_badge_scanned_ms", i18n.Args{"ms": rep.ElapsedMs}))
-						}
-						if m.ws.ScanningAppX {
-							uikit.RenderBadge(p, p.CyanSoft, p.Cyan, i18n.T("t_software_badge_loading_appx"))
-						}
-						if rep.WinGetLoaded {
-							uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_software_badge_winget_linked", i18n.Args{"count": sum.WinGetCount}))
-						}
-						if rep.IsAdmin {
-							uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_wintweak_ui_admin_ready"))
-						}
-					})
-					ui.Text(i18n.T("t_software_subtitle")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary), style.SingleLine(true))
+			ui.Row().Selectable().Style(style.Width(style.Fill), style.Padding(4, 2), style.Gap(8), style.Align(style.Center), style.Wrap(true), style.NoShrink(true)).Children(func() {
+				ui.Row().Style(style.Grow(1), style.MinWidth(180), style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+					if m.ws.ScanningFast {
+						uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.T("t_software_badge_scanning"))
+					} else if m.ws.Loaded {
+						uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_software_badge_scanned_ms", i18n.Args{"ms": rep.ElapsedMs}))
+					}
+					if m.ws.ScanningAppX {
+						uikit.RenderBadge(p, p.CyanSoft, p.Cyan, i18n.T("t_software_badge_loading_appx"))
+					}
+					if rep.WinGetLoaded {
+						uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_software_badge_winget_linked", i18n.Args{"count": sum.WinGetCount}))
+					}
+					if rep.IsAdmin {
+						uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_wintweak_ui_admin_ready"))
+					}
 				})
 
 				ui.Row().Style(style.Gap(6), style.NoShrink(true), style.Align(style.Center), style.Wrap(true)).Children(func() {

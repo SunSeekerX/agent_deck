@@ -100,13 +100,9 @@ func (m *Controller) renderHistoryModule(p uikit.Palette) {
 					locale: i18n.Active(),
 				}
 			}, func(k histHeaderKey) {
-				ui.Row().Style(s.Padding(12, 18), s.Gap(10), s.Align(s.Center), s.Wrap(true)).Children(func() {
-					ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(2)).Children(func() {
-						ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-							ui.Text(i18n.T("t_history_header_title")).Style(s.FontSize(p.FS(17)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
-							uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_history_badge_total", i18n.Args{"count": k.count}))
-						})
-						ui.Text(i18n.T("t_nav_module_history_desc")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
+				ui.Row().Style(s.Padding(10, 18, 6, 18), s.Gap(8), s.Align(s.Center), s.Wrap(true)).Children(func() {
+					ui.Row().Style(s.Grow(1), s.MinWidth(180), s.Align(s.Center), s.Gap(8)).Children(func() {
+						uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_history_badge_total", i18n.Args{"count": k.count}))
 					})
 					ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 						uikit.RenderPillButton(p, "hist-refresh", uikit.IconRefresh, i18n.T("t_common_refresh"), false, func() {
@@ -344,8 +340,8 @@ func (m *Controller) renderChangeLogListItem(p uikit.Palette, rec appcfg.ChangeR
 	btn.OnClick(uikit.Action(func() {
 		if m.selectedChangeID != recID {
 			m.selectedChangeID = recID
-			if m.historySummaryScroll != nil {
-				m.historySummaryScroll.ScrollTo(0, 0)
+			if m.historySummaryEditor != nil {
+				m.historySummaryEditor.SetScrollY(0)
 			}
 			m.historyRev.Bump()
 		}
@@ -635,14 +631,63 @@ func (m *Controller) renderChangeLogFullDiffBody(p uikit.Palette, rec appcfg.Cha
 
 	full.Viewer.Layout = m.historyDiffLayout
 	full.Viewer.Wrap = m.historyDiffWrap
-	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+	diffHost := ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Direction(ui.LeftToRight)
+	uikit.AttachDiffFont(full.Viewer, p, 0, diffHost)
+	diffHost.Children(func() {
 		editor.DiffView(full.Viewer).Key(fmt.Sprintf("hist-full-diff-%s-%s-%d", rec.ID, targetPath, m.historyDiffLayout)).Style(s.Grow(1), s.Width(s.Fill))
 	})
 }
 
-type historySummaryDiffLine struct {
-	idx  int
-	text string
+func (m *Controller) ensureHistorySummaryEditor(rec appcfg.ChangeRecord, p uikit.Palette) *editor.State {
+	if m.historySummaryEditor != nil && m.historySummaryRecID == rec.ID && m.historySummaryText == rec.DiffPreview {
+		m.historySummaryEditor.SoftWrap = m.historyDiffWrap
+		m.historySummaryEditor.LineBackgrounds = buildHistorySummaryLineBackgrounds(rec.DiffPreview, p)
+		return m.historySummaryEditor
+	}
+	buf := editor.NewBuffer(rec.DiffPreview)
+	if lang := editor.LanguageForText("patch.diff", rec.DiffPreview); lang != nil {
+		buf.SetLanguage(lang)
+	}
+	ed := &editor.State{
+		Buffer:          buf,
+		ReadOnly:        true,
+		SoftWrap:        m.historyDiffWrap,
+		KeepScrollbars:  true,
+		NoFolding:       true,
+		NoIndentGuides:  true,
+		LineBackgrounds: buildHistorySummaryLineBackgrounds(rec.DiffPreview, p),
+	}
+	m.historySummaryRecID = rec.ID
+	m.historySummaryText = rec.DiffPreview
+	m.historySummaryEditor = ed
+	return ed
+}
+
+func buildHistorySummaryLineBackgrounds(diffText string, p uikit.Palette) []editor.LineBackground {
+	lines := strings.Split(diffText, "\n")
+	var out []editor.LineBackground
+	addBg := p.SuccessSoft.Alpha(0.38)
+	delBg := p.DangerSoft.Alpha(0.38)
+	hunkBg := p.AccentSoft.Alpha(0.28)
+	for i, ln := range lines {
+		var col s.Color
+		switch {
+		case strings.HasPrefix(ln, "+") && !strings.HasPrefix(ln, "+++"):
+			col = addBg
+		case strings.HasPrefix(ln, "-") && !strings.HasPrefix(ln, "---"):
+			col = delBg
+		case strings.HasPrefix(ln, "@@"):
+			col = hunkBg
+		default:
+			continue
+		}
+		if n := len(out); n > 0 && out[n-1].Last == i-1 && out[n-1].Color == col {
+			out[n-1].Last = i
+			continue
+		}
+		out = append(out, editor.LineBackground{First: i, Last: i, Color: col})
+	}
+	return out
 }
 
 func (m *Controller) renderChangeLogSummaryDiffBody(p uikit.Palette, rec appcfg.ChangeRecord) {
@@ -654,34 +699,9 @@ func (m *Controller) renderChangeLogSummaryDiffBody(p uikit.Palette, rec appcfg.
 		return
 	}
 
-	rawLines := strings.Split(rec.DiffPreview, "\n")
-	items := make([]historySummaryDiffLine, len(rawLines))
-	for i, ln := range rawLines {
-		items[i] = historySummaryDiffLine{idx: i, text: ln}
-	}
-	if m.historySummaryScroll == nil {
-		m.historySummaryScroll = ui.NewScrollState()
-	}
-
-	ui.List(items, func(it historySummaryDiffLine) int { return it.idx }, func(it historySummaryDiffLine, _ ui.ListRow) {
-		line := it.text
-		col := p.TextSecondary
-		bg := s.Transparent
-		if strings.HasPrefix(line, "+") {
-			col = p.Success
-			bg = p.SuccessSoft.Alpha(0.35)
-		} else if strings.HasPrefix(line, "-") {
-			col = p.Danger
-			bg = p.DangerSoft.Alpha(0.35)
-		}
-		ui.Row().Selectable().Key(fmt.Sprintf("diff-%s-%d", rec.ID, it.idx)).Style(
-			s.Width(s.Fill), s.Padding(1, 8), s.Gap(8), s.Align(s.Start), s.Radius(3), s.Background(bg),
-		).Direction(ui.LeftToRight).Children(func() {
-			ui.Textf("%3d", it.idx+1).Style(
-				s.Width(30), s.NoShrink(true), s.Font(p.Mono()), s.FontSize(p.FS(10)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true),
-			)
-			ui.Text(line).Style(s.Font(p.Mono()), s.FontSize(p.FS(11)), s.TextColor(col), s.Grow(1), s.MinWidth(0))
-		})
-	}).EstimatedRowHeight(20).Key("hist-summary-list-"+rec.ID).TrackScroll(m.historySummaryScroll).
-		Style(s.Width(s.Fill), s.Grow(1), s.Height(s.Fill), s.MinHeight(0), s.Padding(8, 10), s.Gap(1), s.Background(p.SurfaceSub.Alpha(0.35)))
+	ed := m.ensureHistorySummaryEditor(rec, p)
+	uikit.AttachEditorFont(ed, p, -1)
+	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Direction(ui.LeftToRight).Children(func() {
+		editor.View(ed).Key("hist-summary-ed-"+rec.ID).Style(s.Grow(1), s.Width(s.Fill))
+	})
 }

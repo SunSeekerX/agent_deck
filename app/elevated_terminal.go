@@ -369,7 +369,7 @@ func runElevatedTerminalApp(spec termkit.ElevatedLaunchSpec) error {
 		loc := i18n.Active()
 		if cachedTheme == nil || cachedDark != dark {
 			uiFont := uikit.EffectiveUIFontFamilyForLocale(cfg.NormalizedFontStyle(), cfg.CustomFontFamily, loc)
-			cachedTheme = uikit.BuildUIThemeWithOptions(p, uiFont, float32(cfg.EffectiveFontSize()))
+			cachedTheme = uikit.BuildUIThemeWithOptions(p, uiFont, p.FS(12))
 			cachedDark = dark
 		}
 		c.SetTheme(cachedTheme)

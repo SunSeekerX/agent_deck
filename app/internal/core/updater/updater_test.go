@@ -168,3 +168,22 @@ func TestPEVersionMapping(t *testing.T) {
 	}
 }
 
+func TestBuildVersionMatchesPackageJSON(t *testing.T) {
+	pkgPath := filepath.Join("..", "..", "..", "..", "package.json")
+	raw, err := os.ReadFile(pkgPath)
+	if err != nil {
+		t.Skipf("package.json not accessible from %s: %v", pkgPath, err)
+	}
+	var manifest struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatalf("parse package.json: %v", err)
+	}
+	want := strings.TrimPrefix(strings.TrimSpace(manifest.Version), "v")
+	got := strings.TrimPrefix(strings.TrimSpace(BuildVersion), "v")
+	if want == "" || got != want {
+		t.Fatalf("updater.BuildVersion default %q drifted from package.json version %q (run npm run version:set %s)", got, want, want)
+	}
+}
+

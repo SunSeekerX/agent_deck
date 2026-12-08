@@ -346,7 +346,6 @@ func (m *Module) applyLoadedWorkspaceToState(clean string, doc codews.WorkspaceD
 	m.codeWS.QuickCmdCache = map[string][]codews.ProjectQuickCommand{}
 	m.codeWS.QuickCmdLoading = map[string]bool{}
 	m.codeWS.recentSortAnchorOrder = nil
-	m.invalidateRepoSentinelCache()
 	m.invalidateGitIgnoreCache()
 
 	if len(folders) > 0 {
@@ -498,7 +497,6 @@ func (m *Module) RefreshCodeWorkspaceTreeAsync() {
 	m.codeWS.QuickCmdCache = map[string][]codews.ProjectQuickCommand{}
 	m.codeWS.QuickCmdLoading = map[string]bool{}
 	m.codeWS.recentSortAnchorOrder = nil
-	m.invalidateRepoSentinelCache()
 	m.invalidateGitIgnoreCache()
 
 	run := func() {

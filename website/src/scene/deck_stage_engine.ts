@@ -19,10 +19,10 @@ interface CameraGoal {
 
 const CAMERA_PRESETS: Record<CameraPresetId, CameraGoal> = {
   overview: {
-    azimuth: 0.52,
+    azimuth: 0.48,
     polar: 1.06,
-    distance: 7.85,
-    target: new THREE.Vector3(0.25, -0.1, -0.1),
+    distance: 9.25,
+    target: new THREE.Vector3(0.35, -0.05, 0.05),
   },
   storage: {
     azimuth: 0.68,

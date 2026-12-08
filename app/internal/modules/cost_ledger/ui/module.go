@@ -91,15 +91,10 @@ func (m *Module) Render(p uikit.Palette) {
 	m.EnsureFresh(false)
 
 	ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-		ui.Column().Selectable().Style(s.Padding(14, 18, 22, 18), s.Gap(12)).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
-				ui.Column().Style(s.Grow(1), s.MinWidth(240), s.Gap(2)).Children(func() {
-
-					ui.Text(i18n.T("t_cost_tab_ledger")).Style(s.FontSize(p.FS(16)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
-
-					ui.Text(i18n.T("t_cost_header_desc")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextSecondary))
-				})
+		ui.Column().Selectable().Style(s.Padding(12, 18, 22, 18), s.Gap(10)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 				m.RenderStatusBadges(p)
+				ui.Spacer()
 				m.RenderToolbarActions(p)
 			})
 			_ = st

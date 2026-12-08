@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"agent_deck/internal/core/env"
 	"agent_deck/internal/core/uikit"
 	termkit "agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/i18n"
@@ -1254,5 +1255,305 @@ func BenchmarkSidebarFolderSessionAggregation52x20(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_, _ = m.aggregateSidebarFolderSessions(folders)
+	}
+}
+
+func TestDockBottomMergeUnsplitAllEightPaneAndTearOut(t *testing.T) {
+	prev := i18n.Active()
+	i18n.SetActive("zh-Hans")
+	t.Cleanup(func() { i18n.SetActive(prev) })
+
+	m, _ := newTestCodeWSModule(t, true)
+	m.codeWS.Data.LayoutMode = codews.LayoutDock
+	m.codeWS.DockDemoSeeded = true
+	m.codeWS.Data.Dock.BottomCollapsed = false
+	m.codeWS.Data.Dock.BottomSidebarCollapsed = false
+	m.term.Sessions = nil
+	m.codeWS.DockPlacement = map[string]string{}
+	m.codeWS.DockBottomVisible = map[string]bool{}
+	m.codeWS.DockBottomZones = nil
+	m.codeWS.DockActiveBottomZoneID = ""
+	m.codeWS.DockFocusedBottomID = ""
+
+	// 1. 新建 2 个独立底部终端区，测试合并组合 -> 2 栏分屏
+	s1 := m.launchDockPresetTerminal("bottom")
+	s2 := m.launchDockPresetTerminal("bottom")
+	if s1 == nil || s2 == nil {
+		t.Fatal("launch bottom sessions failed")
+	}
+	z1 := m.findDockBottomZoneByPane(s1.ID)
+	z2 := m.findDockBottomZoneByPane(s2.ID)
+	if z1 == nil || z2 == nil || z1.ID == z2.ID {
+		t.Fatalf("expected 2 separate bottom zones, got z1=%v z2=%v", z1, z2)
+	}
+	if !m.mergeDockBottomPaneIntoZone(s2.ID, z1.ID) {
+		t.Fatal("mergeDockBottomPaneIntoZone failed")
+	}
+	if len(m.codeWS.DockBottomZones) != 1 || len(m.codeWS.DockBottomZones[0].PaneIDs) != 2 {
+		t.Fatalf("expected merged zone with 2 panes, got zones=%d panes=%v", len(m.codeWS.DockBottomZones), m.codeWS.DockBottomZones[0].PaneIDs)
+	}
+
+	// 2. 验证 2 栏分组下，继续分屏按钮仍可见并可连续分屏至 8 栏上限
+	pDark := uikit.PaletteFor(true)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(pDark.Canvas)).Children(func() {
+			m.renderDockBottomArea(pDark)
+		})
+	}, 1280, 420)
+	tt.SetLocale("zh-Hans")
+	tt.Frame()
+	if _, ok := tt.Find(i18n.T("t_codews_dock_split_pane")); !ok {
+		t.Fatal("expected split button still visible in 2-pane split group")
+	}
+	for i := 2; i < dockBottomMaxSplitLen; i++ {
+		if sp := m.splitDockBottomZone(z1.ID); sp == nil {
+			t.Fatalf("splitDockBottomZone at pane %d returned nil", i+1)
+		}
+	}
+	if got := len(m.findDockBottomZone(z1.ID).PaneIDs); got != dockBottomMaxSplitLen || dockBottomMaxSplitLen != 8 {
+		t.Fatalf("expected zone to reach 8 panes, got %d (max=%d)", got, dockBottomMaxSplitLen)
+	}
+
+	// 3. 弹出悬浮窗 -> 从主窗移除并进入 TearOutWindows（默认置顶） -> 渲染浮窗 -> 切换置顶 -> 吸回原分屏区
+	if err := m.TearOutWorkspaceSession(s2.ID, true, false); err != nil {
+		t.Fatalf("TearOutWorkspaceSession failed: %v", err)
+	}
+	if m.findDockBottomZoneByPane(s2.ID) != nil {
+		t.Fatal("torn-out session must not remain in main DockBottomZones")
+	}
+	entry := m.term.TearOutWindows[s2.ID]
+	if entry == nil || !entry.Pinned {
+		t.Fatalf("expected tear-out entry pinned=true, got %+v", entry)
+	}
+	ttFloat := ui.NewTester(func() {
+		m.renderWorkspaceTearOutWindow(entry)
+	}, 900, 520)
+	ttFloat.Frame()
+	m.ToggleWorkspaceTearOutPinned(s2.ID)
+	if entry.Pinned {
+		t.Fatal("expected ToggleWorkspaceTearOutPinned to unpin")
+	}
+	m.ReattachWorkspaceSession(s2.ID)
+	if len(m.term.TearOutWindows) != 0 {
+		t.Fatalf("expected TearOutWindows empty after reattach, got %d", len(m.term.TearOutWindows))
+	}
+	if rz := m.findDockBottomZoneByPane(s2.ID); rz == nil || rz.ID != z1.ID {
+		t.Fatalf("expected reattached session back in original zone %s, got %+v", z1.ID, rz)
+	}
+
+	// 4. 全部拆分为独立终端区
+	m.unsplitAllDockBottomZone(z1.ID)
+	if len(m.codeWS.DockBottomZones) != 8 {
+		t.Fatalf("expected 8 separate zones after unsplitAllDockBottomZone, got %d", len(m.codeWS.DockBottomZones))
+	}
+}
+
+func TestDockBottomSplitWithEnvAndHorizontalCardTabZeroRebuild(t *testing.T) {
+	prev := i18n.Active()
+	i18n.SetActive("zh-Hans")
+	t.Cleanup(func() { i18n.SetActive(prev) })
+
+	m, _ := newTestCodeWSModule(t, true)
+	m.codeWS.Data.LayoutMode = codews.LayoutDock
+	m.codeWS.DockDemoSeeded = true
+	m.term.Sessions = nil
+	m.codeWS.DockPlacement = map[string]string{}
+	m.codeWS.DockBottomVisible = map[string]bool{}
+	m.codeWS.DockBottomZones = nil
+	m.codeWS.CardTabGroups = map[string]*termCardTabGroup{}
+	m.term.Profiles = []termkit.Profile{
+		{ID: "win-pwsh", Name: "PowerShell 7", Kind: "windows", Program: "pwsh.exe", OSFamily: "windows11", IsDefault: true},
+		{ID: "win-gitbash", Name: "Git Bash", Kind: "windows", Program: "bash.exe", OSFamily: "windows11"},
+		{ID: "wsl-ubuntu", Name: "Ubuntu-22.04", Kind: "wsl", Distro: "Ubuntu-22.04", Program: "wsl.exe", OSFamily: "ubuntu"},
+	}
+
+	// 1. 底部终端区支持一键默认分屏 + 按指定 Shell / WSL / Agent 分屏到同一分屏组
+	s1 := m.launchDockPresetTerminal("bottom")
+	if s1 == nil {
+		t.Fatal("failed to launch initial bottom pane")
+	}
+	z1 := m.findDockBottomZoneByPane(s1.ID)
+	if z1 == nil {
+		t.Fatal("expected initial bottom zone")
+	}
+	sWSL := m.splitDockBottomZoneWith(z1.ID, "wsl:Ubuntu-22.04", "shell")
+	if sWSL == nil || !isSessionWSL(sWSL) {
+		t.Fatalf("expected WSL split session, got %+v", sWSL)
+	}
+	sGitBash := m.splitDockBottomZoneWith(z1.ID, "profile:win-gitbash", "shell")
+	if sGitBash == nil || sGitBash.Profile.ID != "win-gitbash" {
+		t.Fatalf("expected Git Bash split session, got %+v", sGitBash)
+	}
+	sAgent := m.splitDockBottomZoneWith(z1.ID, "wsl:Ubuntu-22.04", "claude")
+	if sAgent == nil || !isSessionWSL(sAgent) || sAgent.activePane() == nil || sAgent.activePane().Command != "claude" {
+		t.Fatalf("expected WSL Claude split session, got %+v", sAgent)
+	}
+	if got := len(m.findDockBottomZone(z1.ID).PaneIDs); got != 4 {
+		t.Fatalf("expected all 4 multi-env split sessions in same zone, got %d", got)
+	}
+
+	// 2. 卡内跨环境分屏（Windows -> WSL）自动转换工作目录与 Env
+	if ap := s1.activePane(); ap != nil {
+		ap.WorkDir = `D:\code\ssx\agent_deck`
+	}
+	if err := m.splitEmbeddedTerminalPaneWithTarget(s1, s1.activePane(), termkit.SplitVertical, "wsl:Ubuntu-22.04", ""); err != nil {
+		t.Fatalf("splitEmbeddedTerminalPaneWithTarget failed: %v", err)
+	}
+	newPane := s1.activePane()
+	if newPane == nil || newPane.Env.Kind != envscan.KindWSL || newPane.WorkDir != "/mnt/d/code/ssx/agent_deck" {
+		t.Fatalf("expected cross-env split pane in WSL /mnt/d/code/ssx/agent_deck, got env=%+v dir=%q", newPane.Env, newPane.WorkDir)
+	}
+
+	// 3. 验证横向卡片子标签切换：0 个标签按钮节点销毁重建、不轰炸 sidebarRev、且正确设置 PendingFocus
+	sub2 := m.launchCardSubTab(s1, "win", "shell", "", "")
+	sub3 := m.launchCardSubTab(s1, "wsl:Ubuntu-22.04", "shell", "", "")
+	if sub2 == nil || sub3 == nil {
+		t.Fatal("failed to create horizontal sub-tabs")
+	}
+	pDark := uikit.PaletteFor(true)
+	tt := ui.NewTester(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Height(30), s.Align(s.Center), s.Background(pDark.Card)).Children(func() {
+			m.renderCardHeaderTabArea(pDark, "test-hdr", s1, nil)
+		})
+	}, 900, 40)
+	tt.SetLocale("zh-Hans")
+	tt.Frame()
+
+	beforeStats := tt.Stats()
+	beforeSidebar := m.sidebarRev.Peek()
+	if ap := sub2.activePane(); ap != nil {
+		ap.PendingFocus = false
+	}
+	m.selectCardTab(s1.ID, sub2.ID)
+	tt.Frame()
+
+	if m.sidebarRev.Peek() != beforeSidebar {
+		t.Fatalf("selectCardTab must not bump sidebarRev: before=%d after=%d", beforeSidebar, m.sidebarRev.Peek())
+	}
+	if ap := sub2.activePane(); ap == nil || !ap.PendingFocus {
+		t.Fatalf("selectCardTab must set PendingFocus=true when target pane is unmounted")
+	}
+	if delta := tt.Stats().Made - beforeStats.Made; delta != 0 {
+		t.Fatalf("expected 0 tab widgets rebuilt when switching horizontal card tabs, got Made delta=%d", delta)
+	}
+}
+
+func TestWorkspaceFloatingTerminalPersistenceLookupDragAndAutoFocus(t *testing.T) {
+	prev := i18n.Active()
+	i18n.SetActive("zh-Hans")
+	t.Cleanup(func() { i18n.SetActive(prev) })
+
+	m, h := newTestCodeWSModule(t, true)
+	m.codeWS.Data.LayoutMode = codews.LayoutDock
+	m.codeWS.DockDemoSeeded = true
+	m.term.Sessions = nil
+	m.codeWS.DockPlacement = map[string]string{}
+	m.codeWS.DockBottomVisible = map[string]bool{}
+	m.codeWS.DockBottomZones = nil
+	m.codeWS.CardTabGroups = map[string]*termCardTabGroup{}
+
+	s1 := m.launchDockPresetTerminal("bottom")
+	s2 := m.launchDockPresetTerminal("bottom")
+	if s1 == nil || s2 == nil {
+		t.Fatal("failed to launch bottom sessions")
+	}
+	s1.CustomTitle = "Floating-Single"
+	if ap := s1.activePane(); ap != nil {
+		ap.DemoLines = []string{"line-alpha", "line-beta"}
+	}
+
+	// 验证切回底部终端区自动设置 PendingFocus
+	if ap := s2.activePane(); ap != nil {
+		ap.PendingFocus = false
+	}
+	z2 := m.findDockBottomZoneByPane(s2.ID)
+	m.selectDockBottomPane(z2.ID, s2.ID)
+	if ap := s2.activePane(); ap == nil || !ap.PendingFocus {
+		t.Fatal("expected selectDockBottomPane to set PendingFocus=true for unmounted pane")
+	}
+
+	// #6 (单标签): 拖拽底部终端标题栏文字 (titleBtn) 到主窗外即可自动弹出悬浮窗
+	z1 := m.findDockBottomZoneByPane(s1.ID)
+	m.selectDockBottomPane(z1.ID, s1.ID)
+	pDark := uikit.PaletteFor(true)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(pDark.Canvas)).Children(func() {
+			m.renderDockBottomArea(pDark)
+		})
+	}, 1100, 420)
+	tt.SetLocale("zh-Hans")
+	tt.Frame()
+
+	titleRect, ok := tt.Find("Floating-Single")
+	if !ok {
+		t.Fatal("expected bottom single title rendered")
+	}
+	tt.Press(titleRect.Center(), 0)
+	tt.MoveTo(ui.Point{X: -48, Y: -48})
+	tt.Release(ui.Point{X: -48, Y: -48})
+	tt.Frame()
+	if m.term.TearOutWindows[s1.ID] == nil {
+		t.Fatalf("expected dragging bottom terminal title outside window to create floating window for %s", s1.ID)
+	}
+
+	// #1: 悬浮状态退出保存时（含仅剩悬浮会话、主列表为空的场景），必须保留重启恢复记录与输出预览
+	prevDemo := h.demo
+	h.demo = false
+	saved := m.captureSavedWorkspaceTerminals()
+	h.demo = prevDemo
+	var foundSaved *codews.PersistedWorkspaceTerm
+	for i := range saved {
+		if saved[i].SessionID == s1.ID {
+			foundSaved = &saved[i]
+			break
+		}
+	}
+	if foundSaved == nil {
+		t.Fatalf("expected floating session %s in captureSavedWorkspaceTerminals, got %+v", s1.ID, saved)
+	}
+	if foundSaved.CustomTitle != "Floating-Single" || foundSaved.DockZone != "bottom" || len(foundSaved.RestoredTail) == 0 {
+		t.Fatalf("unexpected persisted floating record: %+v", foundSaved)
+	}
+
+	// #2: 悬浮后 findTerminalSession 必须仍能查到该会话（支持退出/标题/通知回调、重启与关闭）
+	if got := m.findTerminalSession(s1.ID); got != s1 {
+		t.Fatalf("expected findTerminalSession(%s) to return floating session, got %v", s1.ID, got)
+	}
+	// 验证回调可正常写入悬浮会话状态且吸回后不丢失
+	if ap := m.findTerminalSession(s1.ID).activePane(); ap != nil {
+		ap.Running = false
+		ap.Exited = true
+		ap.ExitCode = 7
+	}
+	m.ReattachWorkspaceSession(s1.ID)
+	if ap := s1.activePane(); ap == nil || !ap.Exited || ap.ExitCode != 7 {
+		t.Fatalf("expected floating session state preserved across reattach, got %+v", ap)
+	}
+
+	// #6 (多标签): 拖拽横向子标签到主窗外也能直接弹出该子标签为独立悬浮窗
+	sub := m.launchCardSubTab(s1, "win", "shell", "", "")
+	if sub == nil {
+		t.Fatal("failed to launch card sub-tab")
+	}
+	sub.CustomTitle = "Drag-Sub-Tab"
+	m.dockRev.Bump()
+	m.termRev.Bump()
+	tt.Frame()
+	subRect, ok := tt.Find("Drag-Sub-Tab")
+	if !ok {
+		t.Fatal("expected horizontal sub-tab Drag-Sub-Tab rendered")
+	}
+	tt.Press(subRect.Center(), 0)
+	tt.MoveTo(ui.Point{X: -48, Y: -48})
+	tt.Release(ui.Point{X: -48, Y: -48})
+	tt.Frame()
+	if m.term.TearOutWindows[sub.ID] == nil {
+		t.Fatalf("expected dragging horizontal sub-tab outside window to create floating window for %s", sub.ID)
+	}
+
+	// #2 (关闭悬浮会话): closeTerminalSession 应干净销毁悬浮窗并移出 TearOutWindows
+	m.closeTerminalSession(sub.ID)
+	if m.term.TearOutWindows[sub.ID] != nil {
+		t.Fatalf("expected closeTerminalSession to remove floating session %s from TearOutWindows", sub.ID)
 	}
 }

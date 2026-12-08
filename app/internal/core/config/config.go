@@ -29,6 +29,9 @@ const (
 	MinFontSize             = 11
 	MaxFontSize             = 20
 	DefaultFontSize         = 14
+	MinEditorFontSize       = 10
+	MaxEditorFontSize       = 28
+	DefaultEditorFontSize   = 13
 	DefaultTerminalFontSize = 12
 
 	MinFontWeight     = 100
@@ -236,7 +239,9 @@ type TerminalConfig struct {
 	CopyOnSelect          bool    `toml:"copy_on_select" json:"copyOnSelect,omitempty"`         // true=划选文本松手后自动复制
 	RightClickAction      string  `toml:"right_click_action" json:"rightClickAction,omitempty"` // menu | copy_or_paste | paste
 	SidebarCollapsed      bool    `toml:"sidebar_collapsed" json:"sidebarCollapsed,omitempty"`
-	ShowSidebar           bool    `toml:"show_sidebar" json:"showSidebar,omitempty"` // false=默认纯粹顶部标签页模式；true=展开左侧会话与项目分组侧栏
+	ShowSidebar           bool    `toml:"show_sidebar" json:"showSidebar,omitempty"`                       // true=默认展开左侧终端会话侧栏；false=收起为顶部标签页模式
+	SidebarPrefSet        bool    `toml:"sidebar_pref_set,omitempty" json:"sidebarPrefSet,omitempty"`      // true=用户显式切换过侧栏显隐，持久保留其偏好
+	SidebarShowGroups     bool    `toml:"sidebar_show_groups" json:"sidebarShowGroups,omitempty"`          // false=默认纯终端会话列表（不展示项目分组/空文件夹）；true=按项目分组展示
 	SidebarWidth          float32 `toml:"sidebar_width" json:"sidebarWidth,omitempty"`
 	ServiceDrawerPercent  float32 `toml:"service_drawer_percent" json:"serviceDrawerPercent,omitempty"` // 底部服务抽屉高度占比（1..99，默认 34，由 SplitLimits 按窗口像素高度精确限位）
 	DefaultAgentPreset    string  `toml:"default_agent_preset" json:"defaultAgentPreset,omitempty"`     // agy | claude | codex | gemini | opencode | shell
@@ -824,6 +829,8 @@ type Config struct {
 	ThemeBrightness      int                       `toml:"theme_brightness"`
 	UIScale              int                       `toml:"ui_scale"`
 	FontSize             int                       `toml:"font_size"`
+	EditorFontSize       int                       `toml:"editor_font_size"`
+	EditorMinimap        *bool                     `toml:"editor_minimap,omitempty"`
 	FontWeight           int                       `toml:"font_weight"`
 	FontStyle            string                    `toml:"font_style"`
 	CustomFontFamily     string                    `toml:"custom_font_family"`
@@ -859,7 +866,6 @@ type Config struct {
 	MCPServerListenAddr   string                    `toml:"mcp_server_listen_addr"`
 	MCPServerAuthToken    string                    `toml:"mcp_server_auth_token,omitempty"`
 	SecurityAdvisoriesURL string                    `toml:"security_advisories_url,omitempty"`
-	TrustedRepos          map[string]string         `toml:"trusted_repos,omitempty"`
 	BudgetDailyUSD       float64                   `toml:"budget_daily_usd"`
 	BudgetMonthlyUSD     float64                   `toml:"budget_monthly_usd"`
 	GlobalShortcut       string                    `toml:"global_shortcut"`
@@ -898,6 +904,7 @@ func DefaultConfig() Config {
 		ThemeBrightness:      DefaultThemeBrightness,
 		UIScale:              DefaultUIScale,
 		FontSize:             DefaultFontSize,
+		EditorFontSize:       DefaultEditorFontSize,
 		FontWeight:           DefaultFontWeight,
 		FontStyle:            string(FontRounded),
 		CustomFontFamily:     "",
@@ -923,7 +930,6 @@ func DefaultConfig() Config {
 		WorktreePortOffset:   false,
 		MCPServerEnabled:     false,
 		MCPServerListenAddr:  DefaultMCPServerListenAddr,
-		TrustedRepos:         map[string]string{},
 		BudgetDailyUSD:       0,
 		BudgetMonthlyUSD:     0,
 		GlobalShortcut:       "",
@@ -950,8 +956,9 @@ func DefaultConfig() Config {
 			PaddingPreset:        "comfortable",
 			CopyOnSelect:         false,
 			RightClickAction:     "menu",
-			SidebarCollapsed:     true,
-			ShowSidebar:          false,
+			SidebarCollapsed:     false,
+			ShowSidebar:          true,
+			SidebarShowGroups:    false,
 			SidebarWidth:         252,
 			ServiceDrawerPercent: 34,
 			DefaultAgentPreset:   "agy",
@@ -1135,6 +1142,39 @@ func (c Config) EffectiveFontScale() float32 {
 	return float32(c.EffectiveFontSize()) / float32(DefaultFontSize)
 }
 
+// ClampEditorFontSize 将文本/代码编辑器字号限制在 [10, 28] px 内
+func ClampEditorFontSize(v int) int {
+	if v <= 0 {
+		return DefaultEditorFontSize
+	}
+	if v < MinEditorFontSize {
+		return MinEditorFontSize
+	}
+	if v > MaxEditorFontSize {
+		return MaxEditorFontSize
+	}
+	return v
+}
+
+// EffectiveEditorFontSize 返回规范化的编辑器字号（10..28px，默认 13）
+func (c Config) EffectiveEditorFontSize() int {
+	return ClampEditorFontSize(c.EditorFontSize)
+}
+
+// EditorMinimapEnabled 返回编辑器右侧文件小地图是否启用（未配置时默认开启）
+func (c Config) EditorMinimapEnabled() bool {
+	if c.EditorMinimap == nil {
+		return true
+	}
+	return *c.EditorMinimap
+}
+
+// SetEditorMinimapEnabled 显式设置编辑器文件小地图开关
+func (c *Config) SetEditorMinimapEnabled(v bool) {
+	b := v
+	c.EditorMinimap = &b
+}
+
 // ClampFontWeight 将字重限制在 DirectWrite/OpenType 标准区间 [100, 900] 内（未设置时返回默认 400）
 func ClampFontWeight(v int) int {
 	if v <= 0 {
@@ -1278,12 +1318,6 @@ func (c Config) Clone() Config {
 	}
 	if c.Gateway.AllowedOrigins != nil {
 		out.Gateway.AllowedOrigins = append([]string(nil), c.Gateway.AllowedOrigins...)
-	}
-	if c.TrustedRepos != nil {
-		out.TrustedRepos = make(map[string]string, len(c.TrustedRepos))
-		for k, v := range c.TrustedRepos {
-			out.TrustedRepos[k] = v
-		}
 	}
 	if c.Gateway.AgentModes != nil {
 		out.Gateway.AgentModes = make(map[string]string, len(c.Gateway.AgentModes))
@@ -1519,6 +1553,7 @@ func (c *Config) Normalize() {
 	c.ThemeBrightness = c.EffectiveThemeBrightness()
 	c.UIScale = c.EffectiveUIScale()
 	c.FontSize = c.EffectiveFontSize()
+	c.EditorFontSize = c.EffectiveEditorFontSize()
 	c.FontWeight = c.EffectiveFontWeight()
 	c.MonoFontWeight = c.EffectiveMonoFontWeight()
 	c.WindowWidth, c.WindowHeight = ClampWindowSize(c.WindowWidth, c.WindowHeight)
@@ -1603,6 +1638,10 @@ func (c *Config) Normalize() {
 		c.Terminal.RightClickAction = strings.ToLower(strings.TrimSpace(c.Terminal.RightClickAction))
 	default:
 		c.Terminal.RightClickAction = "menu"
+	}
+	if !c.Terminal.SidebarPrefSet && !c.Terminal.ShowSidebar {
+		c.Terminal.ShowSidebar = true
+		c.Terminal.SidebarCollapsed = false
 	}
 	if !c.Terminal.KeybindingsInitialized && len(c.Terminal.Keybindings) == 0 {
 		c.Terminal.Keybindings = DefaultTerminalKeybindings()
@@ -1718,9 +1757,6 @@ func (c *Config) Normalize() {
 	}
 	c.MCPServerAuthToken = strings.TrimSpace(c.MCPServerAuthToken)
 	c.SecurityAdvisoriesURL = strings.TrimSpace(c.SecurityAdvisoriesURL)
-	if c.TrustedRepos == nil {
-		c.TrustedRepos = map[string]string{}
-	}
 	if c.Gateway.AgentModes == nil {
 		c.Gateway.AgentModes = map[string]string{}
 	}

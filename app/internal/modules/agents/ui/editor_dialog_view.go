@@ -36,6 +36,7 @@ type editorHeaderKey struct {
 	subTab           int
 	fileIdx          int
 	fileCount        int
+	dirtyMask        uint64
 	snapCount        int
 	externalModified bool
 	validationErr    string
@@ -107,17 +108,21 @@ type editorRawTOCKey struct {
 }
 
 type editorFooterKey struct {
-	agentKey    string
-	remoteMode  bool
-	subTab      int
-	visualSec   int
-	saving      bool
-	paramsDirty bool
-	hasBaseline bool
-	snapCount   int
-	loadedPath  string
-	reloadKey   string
-	blockingCnt int
+	agentKey          string
+	remoteMode        bool
+	subTab            int
+	visualSec         int
+	saving            bool
+	paramsDirty       bool
+	hasBaseline       bool
+	snapCount         int
+	loadedPath        string
+	reloadKey         string
+	blockingCnt       int
+	activeProfileID   string
+	activeProfileName string
+	syncActiveProfile bool
+	upstreamChanged   bool
 }
 
 func dialogWidthForWindow(winW float32) float32 {
@@ -198,87 +203,106 @@ func (m *Module) renderEditorDrawer(p uikit.Palette) {
 				drawerTitle = i18n.Tf("t_agents_drawer_remote_title", i18n.Args{"file": path.Base(m.editorDrawer.RemotePath)})
 			}
 
-			panel := ui.Column().Key("agent-editor-panel").Selectable().Style(
-				style.Position(style.Absolute),
-				style.Left(func() float32 {
-					w := winSize.Get().Width
-					dw := dialogWidthForWindow(w)
-					if w <= dw {
-						return 0
-					}
-					return (w - dw) / 2
-				}),
-				style.Top(func() float32 {
-					h := winSize.Get().Height
-					dh := dialogHeightForWindow(h)
-					if h <= dh {
-						return 0
-					}
-					return (h - dh) / 2
-				}),
-				style.Width(func() float32 { return dialogWidthForWindow(winSize.Get().Width) }),
-				style.Height(func() float32 { return dialogHeightForWindow(winSize.Get().Height) }),
-				style.Overflow(style.Clip),
-				style.ZIndex(21),
-				uikit.ModalMotion,
-			).Modal().Role(ui.RoleDialog).Label(i18n.Tf("t_agents_drawer_aria_label", i18n.Args{"title": drawerTitle})).Disabled(func() bool {
-				m.editorRev.Track()
-				return m.editorDrawer.Saving
-			})
-			uikit.StyleFloatingPanel(panel, p, 14, true)
-
-			panel.Children(func() {
-				// 1. 顶栏 + 子页签 + 文件切换药丸 + 外部变更/校验警告
-				m.renderEditorDialogHeader(p)
-
-				// 2. 主内容区（含左侧双模式 TOC；ScrollView 挂载在局部 DynamicOn 外部永不回顶）
-				ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill)).Disabled(func() bool {
+			// 使用直接一级 Overlay 全屏 Flex 居中容器挂接 ModalMotion，确保在开发态 Inspector 停靠、
+			// 任意显示缩放与窗口尺寸下始终严格居中，同时对称预留顶栏安全区避免遮挡原生关闭按钮。
+			padV := max(float32(48), uikit.OverlaySafeTop(ui.Current())+2)
+			ui.Column().Key("agent-editor-center-wrap").Style(
+				style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0),
+				style.Padding(padV, 24, padV, 24),
+				style.Align(style.Center), style.Justify(style.Center),
+				style.ZIndex(21), uikit.ModalMotion,
+			).PassThrough(true).Children(func() {
+				panel := ui.Column().Key("agent-editor-panel").Selectable().Style(
+					style.Width(func() float32 { return dialogWidthForWindow(winSize.Get().Width) }),
+					style.MaxWidth(style.Percent(100)),
+					style.Height(func() float32 { return dialogHeightForWindow(winSize.Get().Height) }),
+					style.MaxHeight(style.Percent(100)),
+					style.Overflow(style.Clip),
+				).Modal().Role(ui.RoleDialog).Label(i18n.Tf("t_agents_drawer_aria_label", i18n.Args{"title": drawerTitle})).Disabled(func() bool {
 					m.editorRev.Track()
-					return m.editorDrawer.Loading
-				}).Children(func() {
-					ui.DynamicOn(func() editorContentKey {
-						m.editorRev.Track()
-						subTab := m.editorDrawer.SubTab
-						if m.editorDrawer.RemoteMode && subTab != 1 && subTab != 2 {
-							subTab = 1
-						}
-						ck := editorContentKey{
-							subTab:   subTab,
-							remote:   m.editorDrawer.RemoteMode,
-							agentKey: m.editorDrawer.AgentKey,
-						}
-						if subTab == 1 {
-							ck.codeEd = m.editorDrawer.CodeEditor
-						} else if subTab == 2 {
-							ck.diffEd = m.editorDrawer.DiffViewer
-						}
-						return ck
-					}, func(ck editorContentKey) {
-						switch ck.subTab {
-						case 0:
-							m.renderEditorVisualWorkspace(p, winSize)
-						case 1:
-							m.renderEditorRawWorkspace(p, winSize)
-						case 2:
-							m.renderEditorDiffTab(p)
-						case 3:
-							m.renderEditorSnapshotsWorkspace(p)
-						}
-					})
+					return m.editorDrawer.Saving
 				})
+				uikit.StyleFloatingPanel(panel, p, 14, true)
 
-				// 3. 底部操作保存栏
-				ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
-				m.renderEditorFooterRegion(p)
+				panel.Children(func() {
+					// 1. 顶栏 + 子页签 + 文件切换药丸 + 外部变更/校验警告
+					m.renderEditorDialogHeader(p)
+
+					// 2. 主内容区（含左侧双模式 TOC；ScrollView 挂载在局部 DynamicOn 外部永不回顶）
+					ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill)).Disabled(func() bool {
+						m.editorRev.Track()
+						return m.editorDrawer.Loading
+					}).Children(func() {
+						ui.DynamicOn(func() editorContentKey {
+							m.editorRev.Track()
+							subTab := m.editorDrawer.SubTab
+							if m.editorDrawer.RemoteMode && subTab != 1 && subTab != 2 {
+								subTab = 1
+							}
+							ck := editorContentKey{
+								subTab:   subTab,
+								remote:   m.editorDrawer.RemoteMode,
+								agentKey: m.editorDrawer.AgentKey,
+							}
+							if subTab == 1 {
+								ck.codeEd = m.editorDrawer.CodeEditor
+							} else if subTab == 2 {
+								ck.diffEd = m.editorDrawer.DiffViewer
+							}
+							return ck
+						}, func(ck editorContentKey) {
+							switch ck.subTab {
+							case 0:
+								m.renderEditorVisualWorkspace(p, winSize)
+							case 1:
+								m.renderEditorRawWorkspace(p, winSize)
+							case 2:
+								m.renderEditorDiffTab(p)
+							case 3:
+								m.renderEditorSnapshotsWorkspace(p)
+							}
+						})
+					})
+
+					// 3. 底部操作保存栏
+					ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
+					m.renderEditorFooterRegion(p)
+				})
 			})
 		})
 	})
+}
+
+func (m *Module) isEditorConfigFileDirty(absPath string, idx int) bool {
+	d := &m.editorDrawer
+	if f := d.DraftFiles[absPath]; f != nil && f.buffer != nil {
+		if f.buffer.Modified() {
+			return true
+		}
+		if f.original != nil {
+			return f.buffer.String() != f.original.String()
+		}
+		return f.buffer.String() != f.file.Original
+	}
+	if idx == d.FileIndex && d.EditBuf != nil {
+		if d.EditBuf.Modified() {
+			return true
+		}
+		return d.EditBuf.String() != d.OriginalText
+	}
+	return false
 }
 
 func (m *Module) renderEditorDialogHeader(p uikit.Palette) {
 	ui.DynamicOn(func() editorHeaderKey {
 		m.editorRev.Track()
 		curAg, _, _ := m.findAgentByKey(m.editorDrawer.AgentKey)
+		var dirtyMask uint64
+		for i, f := range curAg.Files {
+			if i < 64 && m.isEditorConfigFileDirty(f.AbsPath, i) {
+				dirtyMask |= 1 << uint(i)
+			}
+		}
 		return editorHeaderKey{
 			agentKey:         m.editorDrawer.AgentKey,
 			remoteMode:       m.editorDrawer.RemoteMode,
@@ -288,6 +312,7 @@ func (m *Module) renderEditorDialogHeader(p uikit.Palette) {
 			subTab:           m.editorDrawer.SubTab,
 			fileIdx:          m.editorDrawer.FileIndex,
 			fileCount:        len(curAg.Files),
+			dirtyMask:        dirtyMask,
 			snapCount:        len(m.editorDrawer.Snapshots),
 			externalModified: m.editorDrawer.ExternalModified,
 			validationErr:    m.editorDrawer.ValidationErr,
@@ -356,7 +381,7 @@ func (m *Module) renderEditorDialogHeader(p uikit.Palette) {
 						m.editorDrawer.SubTab = v + 1
 						m.bumpEditor()
 					})
-					ui.Segmented(remSig,
+					uikit.RenderSegmented(p, remSig,
 						i18n.T("t_agents_tab_raw"),
 						i18n.T("t_agents_tab_diff"),
 					).Key("ed-subtab-remote")
@@ -364,7 +389,7 @@ func (m *Module) renderEditorDialogHeader(p uikit.Palette) {
 					tabSig := uikit.BindInt(&m.editorDrawer.SubTab, func(_ int) {
 						m.bumpEditor()
 					})
-					ui.Segmented(tabSig,
+					uikit.RenderSegmented(p, tabSig,
 						i18n.T("t_agents_tab_visual"),
 						i18n.T("t_agents_tab_raw"),
 						i18n.T("t_agents_tab_diff"),
@@ -399,8 +424,11 @@ func (m *Module) renderEditorDialogHeader(p uikit.Palette) {
 									style.Hover(style.Background(p.CardHover), style.BorderColor(p.BorderStrong)),
 								)
 							}
+							dirtyFile := idx < 64 && (hk.dirtyMask&(1<<uint(idx))) != 0
 							dotCol := p.TextMuted
-							if exists {
+							if dirtyFile {
+								dotCol = p.Warning
+							} else if exists {
 								dotCol = p.Success
 							}
 							fg := p.TextSecondary
@@ -408,8 +436,14 @@ func (m *Module) renderEditorDialogHeader(p uikit.Palette) {
 							if active {
 								fg = p.Accent
 								fw = 600
+							} else if dirtyFile {
+								fg = p.Text
 							}
-							btn := ui.ButtonBase().Key(fmt.Sprintf("ed-file-%d", idx)).Style(btnAttrs...).Label(label)
+							pillAria := label
+							if dirtyFile {
+								pillAria = i18n.Tf("t_codews_tab_unsaved_a11y", i18n.Args{"file": label})
+							}
+							btn := ui.ButtonBase().Key(fmt.Sprintf("ed-file-%d", idx)).Style(btnAttrs...).Label(pillAria)
 							btn.Children(func() {
 								ui.Box().Style(uikit.SizeAttr(6, 6), style.Radius(99), style.Background(dotCol), style.NoShrink(true))
 								ui.Text(label).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.FW(fw))), style.TextColor(fg), style.SingleLine(true)).Direction(ui.LeftToRight)
@@ -1528,12 +1562,11 @@ func (m *Module) renderEditorRawWorkspace(p uikit.Palette, winSize ui.Reader[ui.
 	st := m.editorDrawer.CodeEditor
 	if st == nil {
 		ui.Column().Style(style.Grow(1), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
-			ui.Text(i18n.T("t_agents_raw_no_file")).Style(style.TextColor(p.TextMuted))
+			ui.Text(i18n.T("t_agents_raw_no_file")).Style(style.FontSize(p.FS(12.5)), style.TextColor(p.TextMuted))
 		})
 		return
 	}
 	st.SoftWrap = m.editorDrawer.SoftWrap
-	st.Font = editor.Font{Family: p.Mono(), Size: p.FS(13), Weight: p.MonoWeight()}
 	wrapSig := ui.NewSignal(m.editorDrawer.SoftWrap)
 	diffViewer := m.editorDrawer.DiffViewer
 
@@ -1681,9 +1714,19 @@ func (m *Module) renderEditorRawWorkspace(p uikit.Palette, winSize ui.Reader[ui.
 						uikit.MarkScopedUpdate()
 					})
 				})
+				ui.DynamicOn(func() bool {
+					_ = uikit.EditorMinimapRev().Get()
+					return uikit.EditorMinimapVisible()
+				}, func(mmVis bool) {
+					uikit.RenderToggleChip(p, "ed-minimap", i18n.T("t_editor_minimap_label"), mmVis, func() {
+						uikit.ToggleEditorMinimap()
+						uikit.MarkScopedUpdate()
+					})
+				})
 			})
-			ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill)).Direction(ui.LeftToRight).Children(func() {
-				editor.View(st).Style(style.Grow(1), style.Width(style.Fill))
+			uikit.RenderEditorWithMinimap(st, p, uikit.EditorMinimapOptions{
+				Key:        "agents-raw-ed",
+				CursorLine: func() int { return rawSnapSig.Peek().line },
 			})
 			ui.Row().Style(style.Padding(4, 14), style.Gap(12), style.Background(p.StatusBar), style.Align(style.Center), style.NoShrink(true)).Children(func() {
 				ui.Text(func() string {
@@ -1735,6 +1778,7 @@ func (m *Module) renderEditorDiffTab(p uikit.Palette) {
 		return
 	}
 	d.Wrap = m.editorDrawer.SoftWrap
+	layoutSig := ui.NewSignal(d.Layout)
 	ui.Watch(func() uint64 {
 		_, _ = d.Stats()
 		return d.New.Version()
@@ -1753,8 +1797,31 @@ func (m *Module) renderEditorDiffTab(p uikit.Palette) {
 			ui.Text(i18n.T("t_agents_diff_no_changes")).Style(style.FontSize(p.FS(13)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
 		})
 	}, func() {
-		ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill)).Direction(ui.LeftToRight).Children(func() {
-			editor.DiffView(d).Style(style.Grow(1), style.Width(style.Fill))
+		ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill)).Children(func() {
+			ui.DynamicOn(func() editor.DiffLayout {
+				return layoutSig.Get()
+			}, func(curLayout editor.DiffLayout) {
+				ui.Row().Unselectable().Style(
+					style.Width(style.Fill), style.NoShrink(true),
+					style.Padding(6, 12), style.Gap(6), style.Align(style.Center),
+					style.Background(p.Card), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0),
+				).Children(func() {
+					ui.Spacer()
+					uikit.RenderToggleChip(p, "ed-diff-split", i18n.T("t_codews_ext_diff_split"), curLayout == editor.DiffSplit, func() {
+						d.Layout = editor.DiffSplit
+						layoutSig.Set(editor.DiffSplit)
+					})
+					uikit.RenderToggleChip(p, "ed-diff-unified", i18n.T("t_codews_ext_diff_unified"), curLayout == editor.DiffUnified, func() {
+						d.Layout = editor.DiffUnified
+						layoutSig.Set(editor.DiffUnified)
+					})
+				})
+				diffHost := ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill)).Direction(ui.LeftToRight)
+				uikit.AttachDiffFont(d, p, 0, diffHost)
+				diffHost.Children(func() {
+					editor.DiffView(d).Key(fmt.Sprintf("ed-diff-%d", curLayout)).Style(style.Grow(1), style.Width(style.Fill))
+				})
+			})
 		})
 	})
 }
@@ -1878,17 +1945,21 @@ func (m *Module) renderEditorFooterRegion(p uikit.Palette) {
 			}
 		}
 		return editorFooterKey{
-			agentKey:    m.editorDrawer.AgentKey,
-			remoteMode:  m.editorDrawer.RemoteMode,
-			subTab:      m.editorDrawer.SubTab,
-			visualSec:   clampVisualSection(m.editorDrawer.VisualSection),
-			saving:      m.editorDrawer.Saving,
-			paramsDirty: m.editorDrawer.ParamsDirty,
-			hasBaseline: hasBaseline,
-			snapCount:   len(m.editorDrawer.Snapshots),
-			loadedPath:  m.editorDrawer.LoadedPath,
-			reloadKey:   reloadKey,
-			blockingCnt: blocking,
+			agentKey:          m.editorDrawer.AgentKey,
+			remoteMode:        m.editorDrawer.RemoteMode,
+			subTab:            m.editorDrawer.SubTab,
+			visualSec:         clampVisualSection(m.editorDrawer.VisualSection),
+			saving:            m.editorDrawer.Saving,
+			paramsDirty:       m.editorDrawer.ParamsDirty,
+			hasBaseline:       hasBaseline,
+			snapCount:         len(m.editorDrawer.Snapshots),
+			loadedPath:        m.editorDrawer.LoadedPath,
+			reloadKey:         reloadKey,
+			blockingCnt:       blocking,
+			activeProfileID:   m.editorDrawer.ActiveProfileID,
+			activeProfileName: m.editorDrawer.ActiveProfileName,
+			syncActiveProfile: m.editorDrawer.SyncActiveProfile,
+			upstreamChanged:   m.editorDrawer.UpstreamChanged,
 		}
 	}, func(fk editorFooterKey) {
 		ag, _, _ := m.findAgentByKey(fk.agentKey)
@@ -1938,6 +2009,26 @@ func (m *Module) renderEditorFooterRegion(p uikit.Palette) {
 				})
 			}
 
+			if !fk.remoteMode && (fk.subTab == 0 || fk.subTab == 1) && fk.activeProfileID != "" && fk.upstreamChanged && !fk.syncActiveProfile {
+				shortName := uikit.TruncateText(fk.activeProfileName, 22)
+				ui.Row().Style(
+					style.Width(style.Fill), style.Padding(6, 10), style.Radius(8), style.Gap(8), style.Align(style.Center), style.Wrap(true),
+					style.Background(p.WarningSoft), style.BorderWidth(1), style.BorderColor(p.Warning.Alpha(0.38)),
+				).Children(func() {
+					ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(13.5, 13.5), style.TextColor(p.Warning), style.NoShrink(true))
+					ui.Text(i18n.Tf("t_agents_editor_upstream_changed_warn", i18n.Args{"name": shortName})).
+						Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Warning), style.Grow(1), style.MinWidth(160))
+					uikit.RenderPillButton(p, "ed-keep-sync-prof", uikit.IconRefresh, i18n.Tf("t_agents_editor_keep_updating_profile", i18n.Args{"name": shortName}), false, func() {
+						m.editorDrawer.SyncActiveProfile = true
+						m.editorDrawer.SyncProfileManual = true
+						m.bumpEditor()
+					})
+					uikit.RenderPillButton(p, "ed-save-new-prof", uikit.IconPlus, i18n.T("t_agents_editor_save_as_new_profile"), true, func() {
+						m.saveEditorConfigWithOptions(false, true)
+					})
+				})
+			}
+
 			ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Wrap(true)).Children(func() {
 				if fk.hasBaseline {
 					uikit.RenderPillButton(p, "ed-restore-base", uikit.IconHistory, i18n.T("t_agents_snapshots_restore_baseline"), false, func() {
@@ -1951,6 +2042,48 @@ func (m *Module) renderEditorFooterRegion(p uikit.Palette) {
 						})
 						uikit.MarkScopedUpdate()
 					})
+				}
+				if !fk.remoteMode && (fk.subTab == 0 || fk.subTab == 1) && fk.activeProfileID != "" {
+					syncLbl := i18n.Tf("t_agents_editor_sync_profile", i18n.Args{"name": uikit.TruncateText(fk.activeProfileName, 20)})
+					btnAttrs := []style.Attr{
+						style.Height(26), style.Padding(0, 9), style.Radius(7), style.Align(style.Center), style.Gap(6),
+						style.Cursor(style.CursorPointer), style.NoShrink(true), style.BorderWidth(1),
+					}
+					if fk.syncActiveProfile {
+						btnAttrs = append(btnAttrs, style.Background(p.AccentSoft), style.BorderColor(p.AccentBorder))
+					} else {
+						btnAttrs = append(btnAttrs,
+							style.Background(p.SurfaceSub), style.BorderColor(p.Border),
+							style.Hover(style.Background(p.CardHover), style.BorderColor(p.BorderStrong)),
+						)
+					}
+					syncBtn := ui.ButtonBase().Key("ed-sync-active-prof").Style(btnAttrs...).Label(syncLbl)
+					syncBtn.Children(func() {
+						boxAttrs := []style.Attr{
+							uikit.SizeAttr(13, 13), style.Radius(3.5), style.Align(style.Center), style.Justify(style.Center),
+							style.NoShrink(true), style.BorderWidth(1),
+						}
+						if fk.syncActiveProfile {
+							boxAttrs = append(boxAttrs, style.Background(p.Accent), style.BorderColor(p.Accent))
+							ui.Box().Style(boxAttrs...).Children(func() {
+								ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(9, 9), style.TextColor(p.AccentText))
+							})
+						} else {
+							boxAttrs = append(boxAttrs, style.Background(p.Card), style.BorderColor(p.BorderStrong))
+							ui.Box().Style(boxAttrs...)
+						}
+						fg := p.TextSecondary
+						fw := 500
+						if fk.syncActiveProfile {
+							fg = p.Accent
+							fw = 600
+						}
+						ui.Text(syncLbl).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(fw))), style.TextColor(fg), style.SingleLine(true))
+					})
+					syncBtn.OnClick(m.editorRev.Action(func() {
+						m.editorDrawer.SyncActiveProfile = !m.editorDrawer.SyncActiveProfile
+						m.editorDrawer.SyncProfileManual = true
+					}))
 				}
 				ui.Spacer()
 				uikit.RenderPillButton(p, "ed-cancel", nil, i18n.T("t_agents_action_close"), false, func() {

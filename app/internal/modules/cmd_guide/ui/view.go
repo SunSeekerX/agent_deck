@@ -40,22 +40,17 @@ func (m *Module) renderCommandsModule(p uikit.Palette) {
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.MinHeight(0)).Children(func() {
 		// 顶部标题与 4 大子页签切换条（外壳常驻，按语言与页签细粒度更新）
-		ui.Column().Style(style.Width(style.Fill), style.Padding(12, 18, 10, 18), style.Gap(9), style.Background(p.Card), style.BorderColor(p.Divider), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Padding(10, 16, 8, 16), style.Gap(8), style.Background(p.Card), style.BorderColor(p.Divider), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0)).Children(func() {
 			ui.DynamicOn(func() string {
 				m.tabRev.Track()
 				return i18n.Active()
 			}, func(_ string) {
-				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
-					ui.Column().Style(style.Grow(1), style.MinWidth(220), style.Gap(2)).Children(func() {
-						ui.Row().Style(style.Align(style.Center), style.Gap(7)).Children(func() {
-							ui.Icon(uikit.IconBook).Style(uikit.SizeAttr(16.5, 16.5), style.TextColor(p.Accent), style.NoShrink(true))
-							ui.Text(i18n.T("t_cmdguide_title")).Style(style.FontSize(p.FS(16)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.SingleLine(true))
-							uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_cmdguide_badge_total", i18n.Args{
-								"agents": len(cmdguide.CoreAgentIDs),
-								"count":  cmdguide.TotalCommandCount(),
-							}))
-						})
-						ui.Text(i18n.T("t_cmdguide_subtitle")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary))
+				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+					ui.Row().Style(style.Grow(1), style.MinWidth(160), style.Align(style.Center), style.Gap(7)).Children(func() {
+						uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_cmdguide_badge_total", i18n.Args{
+							"agents": len(cmdguide.CoreAgentIDs),
+							"count":  cmdguide.TotalCommandCount(),
+						}))
 					})
 
 					uikit.RenderPillButton(p, "cg-new-snip-top", uikit.IconPlus, i18n.T("t_cmdguide_btn_new_snippet"), false, func() {

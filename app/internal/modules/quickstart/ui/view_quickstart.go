@@ -164,7 +164,7 @@ func (m *Module) renderQuickstartModule(p uikit.Palette) {
 	})
 	rootCol.Children(func() {
 		// 1. 顶部固定区：紧凑页头 + 5 步横向导航进度条
-		headerCol := ui.Column().Key("qs-header").Style(s.Width(s.Fill), s.Padding(10, 16, 8, 16), s.Gap(8), s.NoShrink(true), s.BorderColor(p.Divider), s.BorderWidth(0, 0, 1, 0))
+		headerCol := ui.Column().Key("qs-header").Style(s.Width(s.Fill), s.Padding(10, 16, 6, 16), s.Gap(8), s.NoShrink(true))
 		headerSize := headerCol.Size()
 		ui.Watch(func() float32 { return headerSize.Get().Height }, func(h, _ float32) {
 			if h > 0 {
@@ -193,18 +193,20 @@ func (m *Module) renderQuickstartModule(p uikit.Palette) {
 			return qs.Step
 		}, func(step int) {
 			m.reconcileQuickstartEndpointEdits()
-			switch step {
-			case 1:
-				m.renderQuickstartStep1(p)
-			case 2:
-				m.renderQuickstartStep2(p)
-			case 3:
-				m.renderQuickstartStep3(p)
-			case 4:
-				m.renderQuickstartStep4(p)
-			default:
-				m.renderQuickstartStep5(p)
-			}
+			ui.Column().Key(fmt.Sprintf("qs-step-%d", step)).Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), uikit.PageEnterMotion).Children(func() {
+				switch step {
+				case 1:
+					m.renderQuickstartStep1(p)
+				case 2:
+					m.renderQuickstartStep2(p)
+				case 3:
+					m.renderQuickstartStep3(p)
+				case 4:
+					m.renderQuickstartStep4(p)
+				default:
+					m.renderQuickstartStep5(p)
+				}
+			})
 		})
 
 		// 3. 底部固定停靠坞：全 5 步常驻目标运行环境切换 + 上/下一步导航
@@ -226,17 +228,8 @@ func (m *Module) renderQuickstartModule(p uikit.Palette) {
 
 func (m *Module) renderQuickstartHeader(p uikit.Palette) {
 	qs := &m.state
-	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
-		ui.Column().Style(s.Grow(1), s.MinWidth(240), s.Gap(1)).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
-
-				ui.Icon(uikit.IconSparkle).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Accent), s.NoShrink(true))
-
-				ui.Text(i18n.T("t_quickstart_title")).Style(s.FontSize(p.FS(15.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
-			})
-
-			ui.Text(i18n.T("t_quickstart_subtitle")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary), s.SingleLine(true))
-		})
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+		ui.Spacer()
 		uikit.RenderPillButton(p, "qs-import-uri", uikit.IconLink, i18n.T("t_quickstart_btn_import_uri"), false, func() {
 			qs.ImportModal.Open = true
 			qs.ImportModal.ErrMsg = ""
@@ -408,7 +401,9 @@ func (m *Module) renderQuickstartStep1(p uikit.Palette) {
 			})
 
 			// 目标客户端全高自适应网格（ScrollView 位于 DynamicOn 外部只挂载一次，滚距永不回顶）
-			ui.ScrollView().Key("qs-step1-targets-scroll").Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+			step1SV := ui.ScrollView().Key("qs-step1-targets-scroll").Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0))
+			uikit.AttachResponsiveWheelScroll(step1SV, nil)
+			step1SV.Children(func() {
 				ui.DynamicOn(func() [3]any {
 					m.stepRev.Track()
 					return [3]any{targetSearchRev.Get(), qs.TargetID, qs.TargetCategory}
@@ -943,7 +938,9 @@ func (m *Module) renderQuickstartStep4(p uikit.Palette) {
 		ui.DynamicOn(compactSig.Get, func(compactStack bool) {
 			if compactStack {
 				// 可用高度不足（如打开底部调试面板或环境停靠坞折行）时切为唯一单层主滚动，彻底杜绝表单被遮挡或嵌套滚动卡死
-				ui.ScrollView().Key("qs-step4-compact-scroll").Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+				compactSV := ui.ScrollView().Key("qs-step4-compact-scroll").Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0))
+				uikit.AttachResponsiveWheelScroll(compactSV, nil)
+				compactSV.Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 						m.renderQuickstartStep4RelayDirCard(p, false)
 						m.renderQuickstartStep4FormCard(p, false)
@@ -1004,12 +1001,8 @@ func (m *Module) renderQuickstartStep4RelayDirCardInner(p uikit.Palette, fillPan
 	}
 	dirCard := ui.Column().Style(s.Width(s.Fill), dirCardExtra)
 	uikit.StyleCard(dirCard, p, false, false).Children(func() {
-		// 目录顶栏（紧凑化排版，把更多纵向空间留给站点卡片列表）
-		var headerBorder s.Attr
-		if fillPane || !compactCollapsed {
-			headerBorder = s.Of(s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.Divider))
-		}
-		header := ui.Column().Style(s.Width(s.Fill), s.Padding(8, 12, 7, 12), s.Gap(6), s.NoShrink(true), headerBorder)
+		// 目录顶栏（紧凑化排版，无多余硬分隔线，并将滚轮无缝透传至下方站点滚动区，杜绝顶栏滚轮死区）
+		header := ui.Column().Style(s.Width(s.Fill), s.Padding(8, 12, 6, 12), s.Gap(6), s.NoShrink(true))
 		header.Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 				ui.Column().Style(s.Grow(1), s.MinWidth(200), s.Gap(1)).Children(func() {
@@ -1120,53 +1113,73 @@ func (m *Module) renderQuickstartStep4RelayDirCardInner(p uikit.Palette, fillPan
 					return [4]any{relaySearchRev.Get(), qs.RelayTierFilter, qs.SelectedRelayID, relayTotal}
 				}, func(_ [4]any) {
 					entries := m.quickstartFilteredRelays()
-					ui.Column().Style(s.Width(s.Fill), s.Padding(8, 12, 10, 12), s.Gap(8)).Children(func() {
-						ui.Row().Style(s.Gap(8), s.Wrap(true), s.Align(s.Stretch)).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Padding(6, 12, 10, 12), s.Gap(7)).Children(func() {
+						ui.Row().Style(s.Gap(7), s.Wrap(true), s.Align(s.Stretch)).Children(func() {
 							for _, e := range entries {
 								eCopy := e
 								selected := qs.SelectedRelayID == eCopy.ID
-								boxStyle := s.Background(p.SurfaceSub)
+								boxStyle := s.Background(p.SurfaceSub.Alpha(0.75))
 								if selected {
-									boxStyle = s.Of(s.Background(p.AccentSoft), s.BorderWidth(1.5), s.BorderColor(p.Accent))
+									boxStyle = s.Of(s.Background(p.AccentSoft), s.BorderWidth(1), s.BorderColor(p.AccentBorder))
 								}
-								box := ui.Column().Key("qs-rel-"+eCopy.ID).Style(s.Grow(1), s.MinWidth(232), s.Padding(8, 10), s.Radius(10), s.Gap(4), boxStyle)
+								box := ui.Column().Key("qs-rel-"+eCopy.ID).Style(s.Grow(1), s.MinWidth(216), s.Padding(7, 9), s.Radius(9), s.Gap(3), boxStyle)
 								box.Children(func() {
-									ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-										m.renderRelayIcon(p, eCopy, 26)
+									ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
+										m.renderRelayIcon(p, eCopy, 24)
 										fg := p.Text
 										if selected {
 											fg = p.Accent
 										}
 
-										ui.Text(eCopy.Name).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(fg), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-										uikit.RenderBadge(p, p.Card, p.TextSecondary, relayTierLabel(eCopy))
+										ui.Text(eCopy.Name).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(fg), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+										uikit.RenderTinyTag(p, p.Card, p.TextSecondary, relayTierLabel(eCopy))
 										if eCopy.IsSponsor {
-											uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_relaydir_badge_sponsor"))
+											uikit.RenderTinyTag(p, p.WarningSoft, p.Warning, i18n.T("t_relaydir_badge_sponsor"))
 										}
 									})
 									if desc := eCopy.EffectiveDescription(m.effectiveLocale()); desc != "" {
 
-										ui.Text(desc).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary), s.MaxLines(2))
+										ui.Text(desc).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextSecondary), s.MaxLines(2))
 									}
 									ui.Spacer()
-									ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
+									ui.Row().Style(s.Gap(5), s.Align(s.Center), s.Wrap(true)).Children(func() {
 										selLbl := i18n.T("t_quickstart_btn_select_relay")
+										selBg, selFg := p.Card, p.TextSecondary
 										if selected {
 											selLbl = i18n.T("t_quickstart_btn_selected")
+											selBg, selFg = p.Accent, p.AccentText
 										}
-										uikit.RenderPillButton(p, "qs-sel-"+eCopy.ID, uikit.IconCheck, selLbl, selected, func() {
-											m.selectQuickstartRelay(eCopy)
+										selBtn := ui.ButtonBase().Key("pb-qs-sel-"+eCopy.ID).Style(
+											s.MinHeight(24), s.Padding(2, 8), s.Radius(6),
+											s.Align(s.Center), s.Gap(4), s.Cursor(s.CursorPointer), s.NoShrink(true),
+											s.Background(selBg), s.Hover(s.Background(p.AccentSoft)),
+										).Label(selLbl)
+										selBtn.Children(func() {
+											ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(11.5, 11.5), s.TextColor(selFg), s.NoShrink(true))
+											ui.Text(selLbl).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(selFg), s.SingleLine(true))
 										})
+										selBtn.OnClick(uikit.Action(func() {
+											m.selectQuickstartRelay(eCopy)
+										}))
 
 										if eCopy.APIKeyURL != "" || eCopy.Homepage != "" {
 											urlTarget := eCopy.APIKeyURL
 											if urlTarget == "" {
 												urlTarget = eCopy.Homepage
 											}
-											uikit.RenderPillButton(p, "qs-key-"+eCopy.ID, uikit.IconExternalLink, i18n.T("t_quickstart_btn_get_key"), false, func() {
-												m.openExternalURL(eCopy.Name, urlTarget)
+											keyLbl := i18n.T("t_quickstart_btn_get_key")
+											keyBtn := ui.ButtonBase().Key("pb-qs-key-"+eCopy.ID).Style(
+												s.MinHeight(24), s.Padding(2, 8), s.Radius(6),
+												s.Align(s.Center), s.Gap(4), s.Cursor(s.CursorPointer), s.NoShrink(true),
+												s.Background(p.Card.Alpha(0.8)), s.Hover(s.Background(p.CardHover)),
+											).Label(keyLbl)
+											keyBtn.Children(func() {
+												ui.Icon(uikit.IconExternalLink).Style(uikit.SizeAttr(11, 11), s.TextColor(p.TextSecondary), s.NoShrink(true))
+												ui.Text(keyLbl).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(500))), s.TextColor(p.TextSecondary), s.SingleLine(true))
 											})
-
+											keyBtn.OnClick(uikit.Action(func() {
+												m.openExternalURL(eCopy.Name, urlTarget)
+											}))
 										}
 									})
 								})
@@ -1176,7 +1189,9 @@ func (m *Module) renderQuickstartStep4RelayDirCardInner(p uikit.Palette, fillPan
 				})
 			}
 			if fillPane {
-				ui.ScrollView().Key("qs-step4-relays-scroll").Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(renderEntries)
+				relaysSV := ui.ScrollView().Key("qs-step4-relays-scroll").Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0))
+				uikit.AttachResponsiveWheelScroll(relaysSV, nil, header)
+				relaysSV.Children(renderEntries)
 			} else {
 				renderEntries()
 			}
@@ -1456,7 +1471,9 @@ func (m *Module) renderQuickstartStep4FormCard(p uikit.Palette, fillPane bool) {
 			})
 		}
 		if fillPane {
-			ui.ScrollView().Key("qs-step4-form-scroll").Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(renderFormBody)
+			formSV := ui.ScrollView().Key("qs-step4-form-scroll").Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0))
+			uikit.AttachResponsiveWheelScroll(formSV, nil)
+			formSV.Children(renderFormBody)
 		} else {
 			renderFormBody()
 		}
