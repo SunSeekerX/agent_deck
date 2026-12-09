@@ -55,6 +55,9 @@ func (m *Module) BatchExportSelectedSessionsMarkdownAsync() {
 	if len(checked) == 0 {
 		return
 	}
+	cfg := m.cfg()
+	loc := cfg.EffectiveLocation()
+	tzPref := cfg.NormalizedTimeZone()
 	if m.isDemo() {
 		totalBytes := 0
 		for _, meta := range checked {
@@ -62,7 +65,7 @@ func (m *Module) BatchExportSelectedSessionsMarkdownAsync() {
 			if d, ok := m.demoDetails[meta.Key]; ok {
 				det = d
 			}
-			totalBytes += len(sessions.ExportMarkdown(det))
+			totalBytes += len(sessions.ExportMarkdownInLocation(det, loc, tzPref))
 		}
 		m.selectedKeys.Clear()
 		m.toast(
@@ -99,7 +102,7 @@ func (m *Module) BatchExportSelectedSessionsMarkdownAsync() {
 				failCnt++
 				continue
 			}
-			md := sessions.ExportMarkdown(det)
+			md := sessions.ExportMarkdownInLocation(det, loc, tzPref)
 			base := fmt.Sprintf("%02d_%s_%s.md", idx+1, repl.Replace(meta.AgentID), repl.Replace(uikit.TruncateText(meta.SessionID, 16)))
 			if werr := os.WriteFile(filepath.Join(exportDir, base), []byte(md), 0o644); werr != nil {
 				failCnt++

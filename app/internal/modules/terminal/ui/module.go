@@ -1340,8 +1340,14 @@ func (m *Module) PasteToActive(text string) error {
 		return errors.New("no active terminal pane")
 	}
 	if pane.Term != nil {
-		pane.Term.Paste(text)
-		pane.ViewHandle.Focus()
+		wire := text
+		if !pane.kittyPasteMode.Load() {
+			wire = termkit.NormalizePasteForTerminalInput(wire)
+		}
+		if wire != "" {
+			pane.Term.Paste(wire)
+			pane.ViewHandle.Focus()
+		}
 		return nil
 	}
 	if m.isDemo() || m.disableDesktop() {

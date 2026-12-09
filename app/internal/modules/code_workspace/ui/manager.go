@@ -1118,6 +1118,7 @@ func (m *Module) RenameWorkspaceFolder(folderID, alias string) {
 			}
 			m.codeWS.Data.Folders[i].Name = trimmed
 			m.markWorkspaceFoldersChanged()
+			m.sidebarRev.Bump()
 			m.saveCodeWorkspaceAsync()
 			m.syncActiveWorkspaceFileAsync()
 			m.toast(i18n.T("t_codews_toast_folder_renamed"), trimmed, "success")

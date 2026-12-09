@@ -223,11 +223,7 @@ func (w *windowsBackend) probeUCPDAndDefenderReg(sys *SystemOverview) {
 }
 
 func (w *windowsBackend) probeInstalledSoftwareReg(list []CuratedSoftware) {
-	type installedEntry struct {
-		name    string
-		version string
-	}
-	var installed []installedEntry
+	var installed []installedRegSoftware
 	scanRoot := func(root winreg.Key, subPath string) {
 		k, err := winreg.OpenKey(root, subPath, winreg.ENUMERATE_SUB_KEYS)
 		if err != nil {
@@ -244,10 +240,15 @@ func (w *windowsBackend) probeInstalledSoftwareReg(list []CuratedSoftware) {
 				continue
 			}
 			dn, _, _ := sk.GetStringValue("DisplayName")
+			dp, _, _ := sk.GetStringValue("Publisher")
 			dv, _, _ := sk.GetStringValue("DisplayVersion")
 			_ = sk.Close()
 			if strings.TrimSpace(dn) != "" {
-				installed = append(installed, installedEntry{name: strings.ToLower(dn), version: strings.TrimSpace(dv)})
+				installed = append(installed, installedRegSoftware{
+					Name:      strings.TrimSpace(dn),
+					Publisher: strings.TrimSpace(dp),
+					Version:   strings.TrimSpace(dv),
+				})
 			}
 		}
 	}
@@ -256,25 +257,9 @@ func (w *windowsBackend) probeInstalledSoftwareReg(list []CuratedSoftware) {
 	scanRoot(winreg.LOCAL_MACHINE, `SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`)
 	scanRoot(winreg.CURRENT_USER, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`)
 
+	applyInstalledRegSoftwareMatches(list, installed)
+
 	for i := range list {
-		for _, hint := range list[i].RegHints {
-			h := strings.ToLower(strings.TrimSpace(hint))
-			if h == "" {
-				continue
-			}
-			for _, ent := range installed {
-				if strings.Contains(ent.name, h) {
-					list[i].Installed = true
-					if list[i].Version == "" {
-						list[i].Version = ent.version
-					}
-					break
-				}
-			}
-			if list[i].Installed {
-				break
-			}
-		}
 		// Windows Terminal 与 Git 兜底 LookPath 检测
 		if !list[i].Installed && list[i].ID == "wt" {
 			if _, err := exec.LookPath("wt.exe"); err == nil {

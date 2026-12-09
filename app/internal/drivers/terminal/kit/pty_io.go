@@ -44,7 +44,7 @@ func WriteAllChunked(w io.Writer, data []byte, chunkSize int) (int, error) {
 	return total, nil
 }
 
-// FilterPasteText 对齐 Windows Terminal Utils::FilterStringForPaste：
+// FilterPasteText 对齐 Windows Terminal Utils::FilterStringForPaste(ControlCodes)：
 // 过滤 C0（除 Tab/LF/CR 外）与 DEL/C1 控制字符，阻止剪贴板内容通过 ESC[201~ 提前逃逸 Bracketed Paste。
 func FilterPasteText(s string) string {
 	if s == "" {
@@ -66,6 +66,45 @@ func FilterPasteText(s string) string {
 		if !isUnsafePasteControlRune(r) {
 			b.WriteRune(r)
 		}
+	}
+	return b.String()
+}
+
+// NormalizePasteForTerminalInput 严格对齐 Windows Terminal ControlCore::WriteInputString +
+// Utils::FilterStringForPaste(CarriageReturnNewline | ControlCodes)：
+//   - 剥离除 HT(0x09)/LF(0x0A)/CR(0x0D) 外的全部 C0/DEL/C1 控制字符；
+//   - 将 CRLF (\r\n) 合并为单个 CR (\r)，将独立 LF (\n) 同样转换为 CR (\r)；
+//   - 完整保留所有普通空格、前导缩进、制表符与 Unicode 字符；
+//   - 在 Bracketed Paste 与非 Bracketed Paste 两种模式下均阻止 ConPTY 将 \n (0x0A) 误译为 Ctrl+J，
+//     同时避免 libghostty-vt 在非 Bracketed 模式下将 \r\n 展开为双回车 \r\r。
+func NormalizePasteForTerminalInput(s string) string {
+	if s == "" {
+		return ""
+	}
+	needsTransform := false
+	for _, r := range s {
+		if r == '\n' || isUnsafePasteControlRune(r) {
+			needsTransform = true
+			break
+		}
+	}
+	if !needsTransform {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	var prevOrig rune
+	hasPrevOrig := false
+	for _, r := range s {
+		if r == '\n' {
+			if !(hasPrevOrig && prevOrig == '\r') {
+				b.WriteByte('\r')
+			}
+		} else if !isUnsafePasteControlRune(r) {
+			b.WriteRune(r)
+		}
+		prevOrig = r
+		hasPrevOrig = true
 	}
 	return b.String()
 }

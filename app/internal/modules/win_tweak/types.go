@@ -375,15 +375,16 @@ type AppXApp struct {
 
 // CuratedSoftware 描述基于官方 WinGet 的纯净常用装机与开发软件
 type CuratedSoftware struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Category    string   `json:"category"` // runtime | dev | utility | media | comm
-	WingetID    string   `json:"wingetId"`
-	Homepage    string   `json:"homepage"`
-	Description string   `json:"description"`
-	RegHints    []string `json:"regHints,omitempty"`
-	Installed   bool     `json:"installed"`
-	Version     string   `json:"version,omitempty"`
+	ID                string   `json:"id"`
+	Name              string   `json:"name"`
+	Category          string   `json:"category"` // runtime | dev | utility | media | comm
+	WingetID          string   `json:"wingetId"`
+	Homepage          string   `json:"homepage"`
+	Description       string   `json:"description"`
+	RegHints          []string `json:"regHints,omitempty"`
+	RegPublisherHints []string `json:"regPublisherHints,omitempty"`
+	Installed         bool     `json:"installed"`
+	Version           string   `json:"version,omitempty"`
 }
 
 // QuickTool 描述一键直达的经典 Windows 系统面板或维护入口

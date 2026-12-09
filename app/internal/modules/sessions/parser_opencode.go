@@ -137,9 +137,10 @@ func scanOpenCodeSQLiteV1(env envscan.Environment, db *sql.DB, dbPath string, fi
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
-
-	return collectOpenCodeSQLiteRows(env, rows, dbPath, "opencode-sqlite-v1", fileSize, fileMtime)
+	list := collectOpenCodeSQLiteRows(env, rows, dbPath, "opencode-sqlite-v1", fileSize, fileMtime)
+	_ = rows.Close()
+	enrichOpenCodeSQLiteV1Previews(db, list)
+	return list
 }
 
 func scanOpenCodeSQLiteV2(env envscan.Environment, db *sql.DB, dbPath string, fileSize, fileMtime int64) []SessionMeta {
@@ -159,6 +160,7 @@ func scanOpenCodeSQLiteV2(env envscan.Environment, db *sql.DB, dbPath string, fi
 	}
 	sessions := collectOpenCodeSQLiteRows(env, rows, dbPath, "opencode-sqlite-v2", fileSize, fileMtime)
 	_ = rows.Close()
+	enrichOpenCodeSQLiteV2Previews(db, sessions)
 
 	// 兼容 V1/V2 混合库：将迁移截止之后仍在 V1 更新的会话合并进来
 	if sqliteTableExists(db, "session") {
@@ -171,6 +173,7 @@ func scanOpenCodeSQLiteV2(env envscan.Environment, db *sql.DB, dbPath string, fi
 		if err == nil {
 			v1List := collectOpenCodeSQLiteRows(env, v1Rows, dbPath, "opencode-sqlite-v1", fileSize, fileMtime)
 			_ = v1Rows.Close()
+			enrichOpenCodeSQLiteV1Previews(db, v1List)
 
 			byID := make(map[string]int, len(sessions))
 			for i, s := range sessions {
@@ -192,6 +195,257 @@ func scanOpenCodeSQLiteV2(env envscan.Environment, db *sql.DB, dbPath string, fi
 		}
 	}
 	return sessions
+}
+
+func enrichOpenCodeSQLiteV2Previews(db *sql.DB, list []SessionMeta) {
+	if db == nil || len(list) == 0 || !sqliteTableExists(db, "session_message") {
+		return
+	}
+	idxByID := make(map[string]int, len(list))
+	for i := range list {
+		idxByID[list[i].SessionID] = i
+	}
+
+	type rawMsg struct {
+		sessID  string
+		msgID   string
+		msgType string
+		data    string
+		isFirst bool
+		isLast  bool
+	}
+	rows, err := db.Query(`
+		WITH ranked AS (
+			SELECT session_id, id, type, COALESCE(data, '') AS data,
+			       ROW_NUMBER() OVER (PARTITION BY session_id, CASE WHEN type = 'user' THEN 1 ELSE 0 END ORDER BY seq ASC, rowid ASC) AS rn_user,
+			       ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY seq DESC, rowid DESC) AS rn_last
+			FROM session_message
+			WHERE type IN ('user', 'assistant')
+		)
+		SELECT session_id, id, type, data,
+		       CASE WHEN type = 'user' AND rn_user = 1 THEN 1 ELSE 0 END AS is_first,
+		       CASE WHEN rn_last = 1 THEN 1 ELSE 0 END AS is_last
+		FROM ranked
+		WHERE (type = 'user' AND rn_user = 1) OR rn_last = 1
+	`)
+	if err != nil {
+		return
+	}
+	var picked []rawMsg
+	var partMsgIDs []string
+	seenPartID := make(map[string]bool)
+	for rows.Next() {
+		var r rawMsg
+		var fInt, lInt int
+		if rows.Scan(&r.sessID, &r.msgID, &r.msgType, &r.data, &fInt, &lInt) != nil {
+			continue
+		}
+		if _, ok := idxByID[r.sessID]; !ok {
+			continue
+		}
+		r.isFirst = fInt == 1
+		r.isLast = lInt == 1
+		picked = append(picked, r)
+		if r.msgType == "assistant" && r.msgID != "" && !seenPartID[r.msgID] {
+			seenPartID[r.msgID] = true
+			partMsgIDs = append(partMsgIDs, r.msgID)
+		}
+	}
+	_ = rows.Close()
+	if len(picked) == 0 {
+		return
+	}
+
+	splitParts := make(map[string][]map[string]any)
+	if len(partMsgIDs) > 0 && sqliteTableExists(db, "session_part") {
+		for start := 0; start < len(partMsgIDs); start += 400 {
+			end := start + 400
+			if end > len(partMsgIDs) {
+				end = len(partMsgIDs)
+			}
+			chunk := partMsgIDs[start:end]
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			ph := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+			pRows, perr := db.Query(
+				`SELECT message_id, type, COALESCE(data, '') FROM session_part WHERE message_id IN (`+ph+`) ORDER BY message_id ASC, ordinal ASC`,
+				args...,
+			)
+			if perr != nil {
+				continue
+			}
+			for pRows.Next() {
+				var msgID, pType, rawData string
+				if pRows.Scan(&msgID, &pType, &rawData) != nil {
+					continue
+				}
+				var part map[string]any
+				if json.Unmarshal([]byte(rawData), &part) == nil {
+					part["type"] = pType
+					splitParts[msgID] = append(splitParts[msgID], part)
+				}
+			}
+			_ = pRows.Close()
+		}
+	}
+
+	buildV2Msg := func(r rawMsg) (SessionMessage, bool) {
+		var info map[string]any
+		if json.Unmarshal([]byte(r.data), &info) != nil {
+			return SessionMessage{}, false
+		}
+		var parts []map[string]any
+		if r.msgType == "user" && asString(info["text"]) != "" {
+			parts = append(parts, map[string]any{"type": "text", "text": asString(info["text"])})
+		} else if items := asSlice(info["content"]); len(items) > 0 {
+			for _, rawItem := range items {
+				if p := asMap(rawItem); p != nil {
+					parts = append(parts, p)
+				}
+			}
+		} else if r.msgType == "user" && asString(info["content"]) != "" {
+			parts = append(parts, map[string]any{"type": "text", "text": asString(info["content"])})
+		} else if asString(info["text"]) != "" {
+			parts = append(parts, map[string]any{"type": "text", "text": asString(info["text"])})
+		}
+		if r.msgType == "assistant" && len(splitParts[r.msgID]) > 0 {
+			combined := make([]map[string]any, 0, len(splitParts[r.msgID])+len(parts))
+			combined = append(combined, splitParts[r.msgID]...)
+			combined = append(combined, parts...)
+			parts = combined
+		}
+		msg := buildOpenCodeMessage(r.msgType, r.msgID, 0, info, parts)
+		return msg, len(msg.Blocks) > 0
+	}
+
+	msgsBySess := make(map[string][]SessionMessage, len(list))
+	// Ensure first-user messages precede last messages per session.
+	for _, r := range picked {
+		if !r.isFirst {
+			continue
+		}
+		if msg, ok := buildV2Msg(r); ok {
+			msgsBySess[r.sessID] = append(msgsBySess[r.sessID], msg)
+		}
+	}
+	for _, r := range picked {
+		if !r.isLast || r.isFirst {
+			continue
+		}
+		if msg, ok := buildV2Msg(r); ok {
+			msgsBySess[r.sessID] = append(msgsBySess[r.sessID], msg)
+		}
+	}
+	for sessID, msgs := range msgsBySess {
+		if idx, ok := idxByID[sessID]; ok && len(msgs) > 0 {
+			enrichMetaPreviewFromMessages(&list[idx], msgs)
+		}
+	}
+}
+
+func enrichOpenCodeSQLiteV1Previews(db *sql.DB, list []SessionMeta) {
+	if db == nil || len(list) == 0 || !sqliteTableExists(db, "message") {
+		return
+	}
+	idxByID := make(map[string]int, len(list))
+	for i := range list {
+		idxByID[list[i].SessionID] = i
+	}
+	type rawV1 struct {
+		sessID string
+		msgID  string
+		data   string
+		rnAsc  int
+		rnDesc int
+	}
+	rows, err := db.Query(`
+		WITH ranked AS (
+			SELECT session_id, id, COALESCE(data, '') AS data,
+			       ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY COALESCE(time_created, 0) ASC, id ASC) AS rn_asc,
+			       ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY COALESCE(time_created, 0) DESC, id DESC) AS rn_desc
+			FROM message
+		)
+		SELECT session_id, id, data, rn_asc, rn_desc
+		FROM ranked
+		WHERE rn_asc <= 4 OR rn_desc <= 2
+		ORDER BY session_id ASC, rn_asc ASC
+	`)
+	if err != nil {
+		return
+	}
+	var picked []rawV1
+	var msgIDs []string
+	seenID := make(map[string]bool)
+	for rows.Next() {
+		var r rawV1
+		if rows.Scan(&r.sessID, &r.msgID, &r.data, &r.rnAsc, &r.rnDesc) != nil {
+			continue
+		}
+		if _, ok := idxByID[r.sessID]; !ok {
+			continue
+		}
+		picked = append(picked, r)
+		if r.msgID != "" && !seenID[r.msgID] {
+			seenID[r.msgID] = true
+			msgIDs = append(msgIDs, r.msgID)
+		}
+	}
+	_ = rows.Close()
+	if len(picked) == 0 {
+		return
+	}
+	partsMap := make(map[string][]map[string]any)
+	if len(msgIDs) > 0 && sqliteTableExists(db, "part") {
+		for start := 0; start < len(msgIDs); start += 400 {
+			end := start + 400
+			if end > len(msgIDs) {
+				end = len(msgIDs)
+			}
+			chunk := msgIDs[start:end]
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			ph := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+			pRows, perr := db.Query(
+				`SELECT message_id, COALESCE(data, '') FROM part WHERE message_id IN (`+ph+`) ORDER BY time_created ASC, id ASC`,
+				args...,
+			)
+			if perr != nil {
+				continue
+			}
+			for pRows.Next() {
+				var msgID, rawData string
+				if pRows.Scan(&msgID, &rawData) != nil {
+					continue
+				}
+				var part map[string]any
+				if json.Unmarshal([]byte(rawData), &part) == nil {
+					partsMap[msgID] = append(partsMap[msgID], part)
+				}
+			}
+			_ = pRows.Close()
+		}
+	}
+	msgsBySess := make(map[string][]SessionMessage, len(list))
+	for _, r := range picked {
+		var info map[string]any
+		if json.Unmarshal([]byte(r.data), &info) != nil {
+			continue
+		}
+		role := firstNonEmpty(asString(info["role"]), "assistant")
+		msg := buildOpenCodeMessage(role, r.msgID, 0, info, partsMap[r.msgID])
+		if len(msg.Blocks) > 0 {
+			msgsBySess[r.sessID] = append(msgsBySess[r.sessID], msg)
+		}
+	}
+	for sessID, msgs := range msgsBySess {
+		if idx, ok := idxByID[sessID]; ok && len(msgs) > 0 {
+			enrichMetaPreviewFromMessages(&list[idx], msgs)
+		}
+	}
 }
 
 func getOpenCodeV2Cutoff(db *sql.DB) int64 {
@@ -300,11 +554,128 @@ func scanOpenCodeJSON(env envscan.Environment, storageDir string, cache *scanCac
 		// SourcePath 指向会话 JSON 文件本身，加载时通过父级 storage/message/<id> 读取正文
 		meta.SourcePath = path
 		meta.ResumeCommand = "opencode -s " + QuoteShellArg(env, id)
+		enrichOpenCodeJSONPreview(storageDir, id, &meta)
 		fillFileMeta(&meta, path)
 		results = append(results, meta)
 		return nil
 	})
 	return results
+}
+
+func enrichOpenCodeJSONPreview(storageRoot, sessionID string, meta *SessionMeta) {
+	if storageRoot == "" || sessionID == "" || meta == nil {
+		return
+	}
+	msgDir := filepath.Join(storageRoot, "message", sessionID)
+	entries, err := os.ReadDir(msgDir)
+	if err != nil || len(entries) == 0 {
+		return
+	}
+	type previewEntry struct {
+		id      string
+		role    string
+		created int64
+		file    string
+	}
+	items := make([]previewEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(msgDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var info struct {
+			ID   string `json:"id"`
+			Role string `json:"role"`
+			Time struct {
+				Created json.RawMessage `json:"created"`
+			} `json:"time"`
+		}
+		if json.Unmarshal(raw, &info) != nil {
+			continue
+		}
+		id := info.ID
+		if id == "" {
+			continue
+		}
+		var rawCreated any
+		_ = json.Unmarshal(info.Time.Created, &rawCreated)
+		items = append(items, previewEntry{
+			id: id, role: firstNonEmpty(info.Role, "assistant"), created: parseTimestampMs(rawCreated), file: e.Name(),
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].created != items[j].created {
+			return items[i].created < items[j].created
+		}
+		return items[i].id < items[j].id
+	})
+	loaded := make(map[string]SessionMessage)
+	loadMessage := func(item previewEntry) SessionMessage {
+		if msg, ok := loaded[item.id]; ok {
+			return msg
+		}
+		raw, err := os.ReadFile(filepath.Join(msgDir, item.file))
+		if err != nil {
+			return SessionMessage{}
+		}
+		var info map[string]any
+		if json.Unmarshal(raw, &info) != nil {
+			return SessionMessage{}
+		}
+		var parts []map[string]any
+		partDir := filepath.Join(storageRoot, "part", item.id)
+		if partEntries, err := os.ReadDir(partDir); err == nil {
+			for _, entry := range partEntries {
+				if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".json") {
+					continue
+				}
+				if raw, err := os.ReadFile(filepath.Join(partDir, entry.Name())); err == nil {
+					var part map[string]any
+					if json.Unmarshal(raw, &part) == nil {
+						parts = append(parts, part)
+					}
+				}
+			}
+		}
+		msg := buildOpenCodeMessage(item.role, item.id, item.created, info, parts)
+		loaded[item.id] = msg
+		return msg
+	}
+	var messages []SessionMessage
+	for _, item := range items {
+		if item.role != "user" {
+			continue
+		}
+		msg := loadMessage(item)
+		if strings.TrimSpace(extractMessagePrimaryText(msg)) != "" {
+			messages = append(messages, msg)
+			break
+		}
+	}
+	var tail []SessionMessage
+	hasText, hasStatus := false, false
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i].role == "system" {
+			continue
+		}
+		msg := loadMessage(items[i])
+		if len(msg.Blocks) == 0 && msg.Meta == nil {
+			continue
+		}
+		tail = append(tail, msg)
+		hasText = hasText || strings.TrimSpace(extractMessagePrimaryText(msg)) != ""
+		hasStatus = hasStatus || inferMessageEndStatus(msg) != SessionStatusUnknown
+		if hasText && hasStatus {
+			break
+		}
+	}
+	for i := len(tail) - 1; i >= 0; i-- {
+		messages = append(messages, tail[i])
+	}
+	enrichMetaPreviewFromMessages(meta, messages)
 }
 
 // loadOpenCode 从 SQLite（V1/V2 自动识别）或传统 JSON 存储加载完整会话消息
@@ -655,7 +1026,7 @@ func buildOpenCodeMessage(role, id string, ts int64, info map[string]any, parts 
 	if errObj := asMap(info["error"]); errObj != nil {
 		errText := firstNonEmpty(asString(errObj["message"]), asString(errObj["name"]))
 		if errText != "" {
-			blocks = append(blocks, SessionBlock{Type: BlockEvent, Text: errText})
+			blocks = append(blocks, SessionBlock{Type: BlockEvent, Status: "error", Text: errText})
 		}
 	}
 

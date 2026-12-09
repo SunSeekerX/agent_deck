@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -17,10 +16,10 @@ import (
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/drivers/agents"
 	"agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/drivers/terminal/native"
 	termtheme "agent_deck/internal/drivers/terminal/theme"
 	"agent_deck/internal/kit/i18n"
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 )
@@ -76,9 +75,8 @@ type terminalPane struct {
 	shellIntegrationPS bool
 	psPromptReady      atomic.Bool
 	bracketedMode      atomic.Bool
-	bracketedMu        sync.Mutex
-	bracketedTail      [8]byte
-	bracketedTailLen   uint8
+	kittyPasteMode     atomic.Bool
+	pasteModes         termkit.PasteModeTracker
 }
 
 func (p *terminalPane) currentDir() string {
@@ -1403,6 +1401,11 @@ func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile,
 					return true
 				}
 			}
+			if !pane.kittyPasteMode.Load() && pane.Term != nil {
+				if pngBytes, err := d.Read(transfer.PNG); err == nil && termkit.IsValidPNG(pngBytes) {
+					return m.pasteTerminalClipboardImageTemp(pane, pngBytes)
+				}
+			}
 			return false
 		},
 		OnDrop: func(files []string) bool {
@@ -1490,6 +1493,9 @@ func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile,
 	}
 	m.ws.LibErr = ""
 	pane.Term = term
+	if opts.ResizeByConn && pane.Conn != nil {
+		pane.Conn.SetFrontendResizer(term)
+	}
 	if len(initialFeed) > 0 {
 		pane.ScrollbarTracker.FeedBytes(initialFeed)
 		term.Feed(initialFeed)
@@ -1523,7 +1529,9 @@ func (m *Module) handleTerminalPanePaste(sessID string, pane *terminalPane, rawB
 		LargePasteWarn: tc.LargePasteWarnEnabled(),
 	}
 	raw := string(rawBytes)
-	dec := termkit.EvaluatePasteSafety(raw, pane.bracketedMode.Load(), policy)
+	kittyMode := pane.kittyPasteMode.Load()
+	bracketed := pane.bracketedMode.Load() || kittyMode
+	dec := termkit.EvaluatePasteSafety(raw, bracketed, policy)
 	if dec.HasUnsafeControl {
 		m.toast(i18n.T("t_term_paste_confirm_title"), i18n.T("t_term_paste_stripped_notice"), "info")
 	}
@@ -1534,11 +1542,137 @@ func (m *Module) handleTerminalPanePaste(sessID string, pane *terminalPane, rawB
 	if dec.Text == "" {
 		return true
 	}
-	if dec.Text != raw && pane.Term != nil {
-		pane.Term.Paste(dec.Text)
+	if kittyMode {
+		if dec.Text != raw && pane.Term != nil {
+			pane.Term.Paste(dec.Text)
+			return true
+		}
+		return false
+	}
+	wire := termkit.NormalizePasteForTerminalInput(dec.Text)
+	if wire == "" {
+		return true
+	}
+	if wire != raw && pane.Term != nil {
+		pane.Term.Paste(wire)
 		return true
 	}
 	return false
+}
+
+func (m *Module) terminalClipboardTempBaseDir() string {
+	if m.host != nil {
+		if d := strings.TrimSpace(m.host.DataDir()); d != "" {
+			return filepath.Join(d, "tmp")
+		}
+	}
+	return ""
+}
+
+func (m *Module) pasteTerminalClipboardImageTemp(pane *terminalPane, pngBytes []byte) bool {
+	if pane == nil || pane.Term == nil || !termkit.IsValidPNG(pngBytes) {
+		return false
+	}
+	if pane.ReadOnly {
+		return true
+	}
+	payload := append([]byte(nil), pngBytes...)
+	baseDir := m.terminalClipboardTempBaseDir()
+	finish := func(savedPath string, err error) {
+		if err != nil {
+			m.toast(i18n.T("t_term_toast_paste_image_failed"), err.Error(), "error")
+			return
+		}
+		if pane.Term == nil || pane.Exited || pane.ReadOnly {
+			return
+		}
+		if m.warnCMDPathPaste([]string{savedPath}, pane.Spec) {
+			return
+		}
+		if formatted := termkit.FormatPathsForLaunchSpec([]string{savedPath}, pane.Spec); formatted != "" {
+			pane.Term.Paste(formatted)
+			m.toast(i18n.T("t_term_toast_pasted_image_path"), filepath.Base(savedPath), "info")
+		}
+	}
+	if m.disableDesktop() {
+		savedPath, err := termkit.SaveClipboardImageToTemp(baseDir, payload, time.Now())
+		finish(savedPath, err)
+		return true
+	}
+	go func() {
+		savedPath, err := termkit.SaveClipboardImageToTemp(baseDir, payload, time.Now())
+		m.updateUI(func() { finish(savedPath, err) })
+	}()
+	return true
+}
+
+func (m *Module) pasteTerminalClipboardImageChoosePath(pane *terminalPane) {
+	if pane == nil || pane.ReadOnly {
+		return
+	}
+	var data transfer.Data
+	if c := ui.Current(); c != nil {
+		data = c.Clipboard().Data(transfer.PNG)
+	} else if !m.disableDesktop() {
+		data, _ = mygo.Clipboard.Read(transfer.PNG)
+	}
+	pngBytes, _ := data.Read(transfer.PNG)
+	if !termkit.IsValidPNG(pngBytes) {
+		m.toast(i18n.T("t_term_toast_clipboard_no_image"), "", "info")
+		return
+	}
+	if m.isDemo() {
+		m.toast(i18n.T("t_demo_mode_title"), termkit.DefaultClipboardImageFilename(time.Now()), "info")
+		return
+	}
+	if m.disableDesktop() {
+		return
+	}
+	defaultDir := termkit.ResolveDialogDefaultDirForTerminal(pane.currentDir(), pane.Spec.IsWSL, pane.Spec.Distro)
+	defaultName := termkit.DefaultClipboardImageFilename(time.Now())
+	defaultPath := defaultName
+	if defaultDir != "" {
+		defaultPath = filepath.Join(defaultDir, defaultName)
+	}
+	payload := append([]byte(nil), pngBytes...)
+	var win *mygo.Window
+	if m.host != nil {
+		win = m.host.Window()
+	}
+	title := i18n.T("t_term_dialog_save_clipboard_image")
+	go func() {
+		dst, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+			Parent:            win,
+			Title:             title,
+			DefaultPath:       defaultPath,
+			Filters:           []mygo.FileFilter{{Name: "PNG", Extensions: []string{"png"}}},
+			CreateDirectories: true,
+		})
+		if err != nil || strings.TrimSpace(dst) == "" {
+			return
+		}
+		cleanDst := filepath.Clean(strings.TrimSpace(dst))
+		if filepath.Ext(cleanDst) == "" {
+			cleanDst += ".png"
+		}
+		saveErr := termkit.SaveClipboardImageAtomic(cleanDst, payload)
+		m.updateUI(func() {
+			if saveErr != nil {
+				m.toast(i18n.T("t_term_toast_paste_image_failed"), saveErr.Error(), "error")
+				return
+			}
+			if pane.ReadOnly {
+				return
+			}
+			if !m.warnCMDPathPaste([]string{cleanDst}, pane.Spec) {
+				if formatted := termkit.FormatPathsForLaunchSpec([]string{cleanDst}, pane.Spec); formatted != "" && pane.Term != nil {
+					pane.Term.Paste(formatted)
+					pane.requestFocus()
+				}
+			}
+			m.toast(i18n.T("t_term_toast_pasted_image_path"), filepath.Base(cleanDst), "success")
+		})
+	}()
 }
 
 func (m *Module) handlePaneProcessExit(sessID string, pane *terminalPane, code int) {

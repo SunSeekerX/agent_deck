@@ -374,6 +374,9 @@ func (a *App) registerGlobalShortcuts() {
 	}
 	guard := func(fn func()) func() { return uikit.Action(func() { if !a.overlays.HasBlockingModal() && !a.isTerminalFocused() { fn() } }) }
 	ui.Shortcut(ui.Cmd, ui.KeyK, guard(a.OpenCommandPalette))
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyP, guard(a.OpenCommandPalette))
+	ui.Shortcut(0, ui.KeyF1, guard(a.OpenCommandPalette))
+	ui.Shortcut(ui.Cmd, ui.KeyB, guard(a.ToggleSidebar))
 	ui.Shortcut(ui.Cmd, ui.KeyF, guard(a.focusGlobalSearch))
 	ui.Shortcut(0, ui.KeySlash, func() { if !ui.Current().FocusTakesText() && !a.overlays.HasBlockingModal() && !a.isTerminalFocused() { a.focusGlobalSearch() } })
 	ui.Shortcut(ui.Cmd, ui.KeySlash, guard(a.OpenShortcutsModal))

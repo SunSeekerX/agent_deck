@@ -85,6 +85,22 @@ func TestCatalogAndPresetsIntegrity(t *testing.T) {
 	if !storeProtected {
 		t.Fatal("expected Microsoft Store to be marked Protected=true in AppXCatalog")
 	}
+
+	foundArgus := false
+	for _, sw := range CuratedSoftwareCatalog() {
+		if sw.ID == "argus" {
+			foundArgus = true
+			if sw.WingetID != "Ray-lea.Argus" || sw.Homepage != "https://argustask.com/" {
+				t.Fatalf("unexpected curated argus software spec: %+v", sw)
+			}
+			if !strings.Contains(SoftwareInstallCommand(sw), "Ray-lea.Argus") {
+				t.Fatalf("unexpected argus install command: %s", SoftwareInstallCommand(sw))
+			}
+		}
+	}
+	if !foundArgus {
+		t.Fatal("expected argus in CuratedSoftwareCatalog")
+	}
 }
 
 func TestServiceApplyBatchSnapshotBaselineAndRollback(t *testing.T) {
@@ -373,4 +389,44 @@ func TestWinTweakNativeProbeParsers(t *testing.T) {
 	if isUltimatePowerSchemeName("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced") {
 		t.Fatal("Balanced scheme must not match ultimate")
 	}
+}
+
+func TestCuratedSoftwareRegistryMatchingExcludesArgusMonitor(t *testing.T) {
+	t.Parallel()
+	list := CuratedSoftwareCatalog()
+	applyInstalledRegSoftwareMatches(list, []installedRegSoftware{
+		{Name: "Argus Monitor", Publisher: "Argotronic eGbR", Version: "7.1.04"},
+		{Name: "Argus", Publisher: "Argotronic eGbR", Version: "7.1.04"},
+		{Name: "PowerToys (Preview) x64", Publisher: "Microsoft Corporation", Version: "0.89.0"},
+	})
+	var argus, powertoys CuratedSoftware
+	for _, sw := range list {
+		switch sw.ID {
+		case "argus":
+			argus = sw
+		case "powertoys":
+			powertoys = sw
+		}
+	}
+	if argus.Installed {
+		t.Fatalf("Argus Monitor must not mark Argus as installed: %+v", argus)
+	}
+	if !powertoys.Installed || powertoys.Version != "0.89.0" {
+		t.Fatalf("substring RegHints should still match PowerToys: %+v", powertoys)
+	}
+
+	list2 := CuratedSoftwareCatalog()
+	applyInstalledRegSoftwareMatches(list2, []installedRegSoftware{
+		{Name: "Argus Monitor", Publisher: "Argotronic eGbR", Version: "7.1.04"},
+		{Name: "Argus", Publisher: "Argus contributors", Version: "0.4.2"},
+	})
+	for _, sw := range list2 {
+		if sw.ID == "argus" {
+			if !sw.Installed || sw.Version != "0.4.2" {
+				t.Fatalf("expected official Argus matched with version 0.4.2, got %+v", sw)
+			}
+			return
+		}
+	}
+	t.Fatal("argus missing from CuratedSoftwareCatalog")
 }

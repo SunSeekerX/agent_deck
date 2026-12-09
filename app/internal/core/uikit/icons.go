@@ -156,6 +156,7 @@ var (
 	IconDisplay      = SVGIcon(`<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>`)
 	IconBroom        = SVGIcon(`<path d="m19 3-8.5 8.5"/><path d="M8.5 11.5 5 15l4 4 3.5-3.5"/><path d="M5 15c-1.5 1.5-2 3.5-2 6 2.5 0 4.5-.5 6-2"/>`)
 	IconClock        = SVGIcon(`<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>`)
+	IconImage        = SVGIcon(`<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/>`)
 )
 
 // TrayIconPNG 返回预嵌入的 32x32 抗锯齿托盘图标

@@ -15,10 +15,10 @@ import (
 	"agent_deck/internal/drivers/agents"
 	"agent_deck/internal/drivers/git"
 	"agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/drivers/terminal/native"
 	"agent_deck/internal/kit/i18n"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/plugins/terminal"
 )
 
 // terminalTaskModalState 持有「新建 Agent 任务 / 一键批量拆需求」模态弹窗状态

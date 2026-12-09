@@ -127,3 +127,23 @@ func TestSessionPasteFiltersUnsafeControlChars(t *testing.T) {
 		t.Fatalf("filtered paste = %q, want %q", got, want)
 	}
 }
+
+func TestSessionPasteNormalizesNewlinesLikeWindowsTerminal(t *testing.T) {
+	st := newGatedCaptureStream()
+	close(st.releaseGate)
+	sess := NewSession("paste-crlf-test", st, 80, 24, SessionHooks{})
+	defer sess.Close()
+
+	sess.Paste("  line 1   sp\r\n  line 2\n\nline 3\r\n")
+	want := "  line 1   sp\r  line 2\r\rline 3\r"
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(st.String()) >= len(want) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := st.String(); got != want {
+		t.Fatalf("normalized ssh paste = %q, want %q", got, want)
+	}
+}

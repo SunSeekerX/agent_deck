@@ -117,7 +117,7 @@ func (c *crashRuntimeState) setup(opts Options, activeLogPath string) *CrashRepo
 	pid := os.Getpid()
 	var prevCrash *CrashReport
 	if opts.EnableSentinel {
-		prevCrash = c.inspectPreviousSentinelLocked(pid)
+		prevCrash = c.inspectPreviousSentinelLocked(pid, opts.SuppressSyntheticUncleanExit)
 	}
 	cleanupEmptyDeadCrashFiles(c.crashesDir, pid)
 
@@ -262,7 +262,7 @@ func isSentinelSessionStillLive(prev SessionSentinel, currentPID int) bool {
 	return true
 }
 
-func (c *crashRuntimeState) inspectPreviousSentinelLocked(currentPID int) *CrashReport {
+func (c *crashRuntimeState) inspectPreviousSentinelLocked(currentPID int, suppressSyntheticUnclean bool) *CrashReport {
 	raw, err := os.ReadFile(c.sentinelPath)
 	if err != nil {
 		return nil
@@ -334,7 +334,12 @@ func (c *crashRuntimeState) inspectPreviousSentinelLocked(currentPID int) *Crash
 		}
 	}
 
-	// 3. 若进程被 OOM / 原生非 Go 线程崩溃 / 强杀而无堆栈落盘，合成一份带日志尾部的异常退出报告
+	// 3. 若进程被 OOM / 原生非 Go 线程崩溃 / 强杀而无堆栈落盘，合成一份带日志尾部的异常退出报告。
+	// 开发态热重载（如 mygo dev 修改源码自动强杀重建）仅在“上次哨兵同样为 dev 构建”时跳过无堆栈合成误报，
+	// 防止共用同一 --data-dir 目录时开发版误吞正式版的异常退出记录。
+	if suppressSyntheticUnclean && strings.EqualFold(strings.TrimSpace(prev.BuildProfile), "dev") {
+		return nil
+	}
 	tailLines := TailFileLines(prev.ActiveLogPath, 80)
 	var body strings.Builder
 	fmt.Fprintf(&body, "%s\n", CrashReportHeader)

@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"bytes"
 	"io"
 	"strings"
 	"sync/atomic"
@@ -55,11 +54,26 @@ func (b *broadcastInputConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// WriteControlReply keeps terminal protocol responses on their originating connection.
+func (b *broadcastInputConn) WriteControlReply(p []byte) error {
+	if b == nil || b.inner == nil {
+		return io.ErrClosedPipe
+	}
+	return b.inner.WriteControlReply(p)
+}
+
 func (b *broadcastInputConn) Resize(cols, rows int) error {
 	if b == nil || b.inner == nil {
 		return nil
 	}
 	return b.inner.Resize(cols, rows)
+}
+
+func (b *broadcastInputConn) ResizePixels(cols, rows, cellWidth, cellHeight int) error {
+	if b == nil || b.inner == nil {
+		return nil
+	}
+	return b.inner.ResizePixels(cols, rows, cellWidth, cellHeight)
 }
 
 func (b *broadcastInputConn) ClearConsole() error {
@@ -101,82 +115,20 @@ func ensureTermColorEnv(env []string) []string {
 	return out
 }
 
-var (
-	seqBracketedPasteOn  = []byte("\x1b[?2004h")
-	seqBracketedPasteOff = []byte("\x1b[?2004l")
-	seqSoftResetDECSTR   = []byte("\x1b[!p")
-)
-
 func (p *terminalPane) trackBracketedPaste(chunk []byte) {
 	if p == nil || len(chunk) == 0 {
 		return
 	}
-	p.bracketedMu.Lock()
-	defer p.bracketedMu.Unlock()
+	p.pasteModes.Feed(chunk)
+	p.bracketedMode.Store(p.pasteModes.BracketedPaste())
+	p.kittyPasteMode.Store(p.pasteModes.KittyPasteEvents())
+}
 
-	// 1. Scan chunk directly in-place first: all three target sequences start with a unique
-	//    0x1b and cannot overlap, so any full match inside chunk strictly supersedes any
-	//    earlier cross-boundary match.
-	idxOn, idxOff := -1, -1
-	if bytes.IndexByte(chunk, 0x1b) >= 0 {
-		idxOn = bytes.LastIndex(chunk, seqBracketedPasteOn)
-		idxOff = bytes.LastIndex(chunk, seqBracketedPasteOff)
-		if idxReset := bytes.LastIndex(chunk, seqSoftResetDECSTR); idxReset > idxOff {
-			idxOff = idxReset
-		}
-	}
-	if idxOn >= 0 || idxOff >= 0 {
-		p.bracketedMode.Store(idxOn > idxOff)
-	} else if tailLen := int(p.bracketedTailLen); tailLen > 0 {
-		// 2. Check the boundary window: up to 8-byte previous tail + up to first 8 bytes of chunk
-		//    in a stack [16]byte buffer (max target sequence length is 8 bytes).
-		if bytes.IndexByte(p.bracketedTail[:tailLen], 0x1b) >= 0 {
-			var boundary [16]byte
-			copy(boundary[:tailLen], p.bracketedTail[:tailLen])
-			headLen := len(chunk)
-			if headLen > 8 {
-				headLen = 8
-			}
-			copy(boundary[tailLen:tailLen+headLen], chunk[:headLen])
-			win := boundary[:tailLen+headLen]
-
-			bOn := bytes.LastIndex(win, seqBracketedPasteOn)
-			if bOn >= 0 && bOn+len(seqBracketedPasteOn) <= tailLen {
-				bOn = -1
-			}
-			bOff := bytes.LastIndex(win, seqBracketedPasteOff)
-			if bOff >= 0 && bOff+len(seqBracketedPasteOff) <= tailLen {
-				bOff = -1
-			}
-			bReset := bytes.LastIndex(win, seqSoftResetDECSTR)
-			if bReset >= 0 && bReset+len(seqSoftResetDECSTR) <= tailLen {
-				bReset = -1
-			}
-			if bReset > bOff {
-				bOff = bReset
-			}
-			if bOn >= 0 || bOff >= 0 {
-				p.bracketedMode.Store(bOn > bOff)
-			}
-		}
-	}
-
-	// 3. Maintain rolling 8-byte tail in-place with zero heap allocations.
-	const keepTail = 8
-	if len(chunk) >= keepTail {
-		copy(p.bracketedTail[:], chunk[len(chunk)-keepTail:])
-		p.bracketedTailLen = keepTail
+func (p *terminalPane) resetPasteModes() {
+	if p == nil {
 		return
 	}
-	tailLen := int(p.bracketedTailLen)
-	total := tailLen + len(chunk)
-	if total <= keepTail {
-		copy(p.bracketedTail[tailLen:], chunk)
-		p.bracketedTailLen = uint8(total)
-		return
-	}
-	drop := total - keepTail
-	copy(p.bracketedTail[:], p.bracketedTail[drop:tailLen])
-	copy(p.bracketedTail[tailLen-drop:], chunk)
-	p.bracketedTailLen = keepTail
+	p.pasteModes.Reset()
+	p.bracketedMode.Store(false)
+	p.kittyPasteMode.Store(false)
 }

@@ -13,12 +13,12 @@ import (
 	"agent_deck/internal/drivers/ssh"
 	"agent_deck/internal/drivers/terminal/emu"
 	termkit "agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/drivers/terminal/native"
 	termtheme "agent_deck/internal/drivers/terminal/theme"
 	"agent_deck/internal/kit/i18n"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/vt"
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -1869,10 +1869,7 @@ func (a *Module) handleTerminalKeyDown(tab *sshTerminalTab, ev ui.KeyEvent) bool
 					return true
 				}
 			case termkit.KeyActionSearch:
-				a.sshWS.searchOpen = !a.sshWS.searchOpen
-				if w.handle.Valid() {
-					a.bumpTerm()
-				}
+				a.openSSHTerminalSearchFromWidget(tab, w)
 				return true
 			case termkit.KeyActionCopyAll:
 				if tab.session != nil {
@@ -1922,10 +1919,7 @@ func (a *Module) handleTerminalKeyDown(tab *sshTerminalTab, ev ui.KeyEvent) bool
 		return true
 	}
 	if ctrl && shift && ev.Key == ui.KeyF {
-		a.sshWS.searchOpen = !a.sshWS.searchOpen
-		if w.handle.Valid() {
-			a.bumpTerm()
-		}
+		a.openSSHTerminalSearchFromWidget(tab, w)
 		return true
 	}
 	if ctrl && shift && ev.Key == ui.KeyP {

@@ -296,6 +296,9 @@ type EditorMinimapOptions struct {
 	CustomOnInput  func(editor.InputEvent) bool
 	HideMinimap    bool
 	MinimapEnabled func() bool
+	EditorRef      *ui.Element
+	OnFocusChange  func(focused bool)
+	OnScrollChange func(scrollY float64)
 }
 
 // RenderEditorWithMinimap 渲染原生 editor.View 及 VS Code 风格 GPU 文件小地图（支持点击跳转、平滑拖拽、滚轮透传、修改行高亮与当前光标线）。
@@ -314,21 +317,32 @@ func RenderEditorWithMinimap(st *editor.State, p Palette, opts EditorMinimapOpti
 
 	editorPointerDown := false
 	lastSeenScrollY := st.ScrollY()
+	notifyScroll := func() {
+		sy := st.ScrollY()
+		if sy != lastSeenScrollY {
+			lastSeenScrollY = sy
+			if opts.OnScrollChange != nil {
+				opts.OnScrollChange(sy)
+			}
+		}
+	}
 	AttachEditorFontWithInput(st, p, opts.FontOffset, func(ev editor.InputEvent) bool {
 		switch ev.Kind {
 		case editor.InputScroll, editor.InputKeyDown, editor.InputText, editor.InputCommand:
 			repaintMinimap()
+			notifyScroll()
 		case editor.InputPointerDown:
 			editorPointerDown = true
 			repaintMinimap()
 		case editor.InputPointerMove:
 			if editorPointerDown || st.ScrollY() != lastSeenScrollY {
-				lastSeenScrollY = st.ScrollY()
+				notifyScroll()
 				repaintMinimap()
 			}
 		case editor.InputPointerUp:
 			if editorPointerDown {
 				editorPointerDown = false
+				notifyScroll()
 				repaintMinimap()
 			}
 		}
@@ -353,6 +367,30 @@ func RenderEditorWithMinimap(st *editor.State, p Palette, opts EditorMinimapOpti
 		edEl := editor.View(st).Style(style.Grow(1), style.MinWidth(0), style.Height(style.Fill))
 		if opts.Key != "" {
 			edEl.Key(opts.Key)
+		}
+		// Sync post-scroll viewport position right after editor.View applies wheel/keyboard/drag scroll
+		// so Sticky Scroll updates immediately on every single scroll tick without idle polling.
+		if opts.OnScrollChange != nil {
+			edEl.DrawOver(func(_ *ui.Painter, _ ui.Rect) {
+				notifyScroll()
+			})
+		}
+		if opts.EditorRef != nil {
+			*opts.EditorRef = edEl
+			ref := opts.EditorRef
+			ui.OnCleanup(func() {
+				if *ref == edEl {
+					*ref = ui.Element{}
+				}
+			})
+		}
+		if opts.OnFocusChange != nil {
+			onFocus := opts.OnFocusChange
+			ui.Watch(edEl.Focused, func(cur, prev bool) {
+				if cur != prev {
+					onFocus(cur)
+				}
+			})
 		}
 
 		ui.Show(showMinimap, func() {
@@ -548,6 +586,7 @@ func RenderEditorWithMinimap(st *editor.State, p Palette, opts EditorMinimapOpti
 				maxScrollLines := max(0, totalLines-visCount)
 				if maxScrollLines == 0 {
 					st.SetScrollY(0)
+					notifyScroll()
 					repaintMinimap()
 					return
 				}
@@ -561,7 +600,7 @@ func RenderEditorWithMinimap(st *editor.State, p Palette, opts EditorMinimapOpti
 						targetLine := int(math.Round(float64((centerY / max(float32(1), contentH)) * float32(totalLines))))
 						topLine := max(0, min(maxScrollLines, targetLine-visCount/2))
 						st.SetScrollY(st.LineTop(topLine))
-						lastSeenScrollY = st.ScrollY()
+						notifyScroll()
 						repaintMinimap()
 						return
 					}
@@ -582,7 +621,7 @@ func RenderEditorWithMinimap(st *editor.State, p Palette, opts EditorMinimapOpti
 				topLine := int(math.Round(float64(ratio) * float64(maxScrollLines)))
 				topLine = max(0, min(maxScrollLines, topLine))
 				st.SetScrollY(st.LineTop(topLine))
-				lastSeenScrollY = st.ScrollY()
+				notifyScroll()
 				repaintMinimap()
 			}
 
@@ -627,7 +666,7 @@ func RenderEditorWithMinimap(st *editor.State, p Palette, opts EditorMinimapOpti
 				}
 				if ev.DY != 0 {
 					st.SetScrollY(max(0, st.ScrollY()+float64(ev.DY)))
-					lastSeenScrollY = st.ScrollY()
+					notifyScroll()
 					repaintMinimap()
 					return true
 				}

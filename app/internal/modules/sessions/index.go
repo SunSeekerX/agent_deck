@@ -109,7 +109,7 @@ func (s *Store) syncRebuiltSearchState(repaired bool) {
 					AgentID:    m.AgentID,
 					EnvID:      m.EnvID,
 					Title:      m.Title,
-					Summary:    m.Summary,
+					Summary:    sessionSearchSummaryText(m.Summary, m.FirstMessage, m.LastMessage),
 					ProjectDir: m.ProjectDir,
 				})
 			}
@@ -135,6 +135,11 @@ func sessionMetasToMirrorRows(metas []SessionMeta) []storage.SessionMirrorRow {
 			SessionID:         m.SessionID,
 			Title:             m.Title,
 			Summary:           m.Summary,
+			FirstMessage:      m.FirstMessage,
+			LastMessage:       m.LastMessage,
+			LastMessageRole:   m.LastMessageRole,
+			EndStatus:         m.EndStatus,
+			MetaVersion:       m.MetaVersion,
 			ProjectDir:        m.ProjectDir,
 			Model:             m.Model,
 			CreatedAt:         m.CreatedAt,
@@ -260,7 +265,8 @@ func (s *Store) loadSessionMetas(keys []string) ([]SessionMeta, error) {
 	query := `
 		SELECT
 			session_key, agent_id, agent_name, env_id, env_label, session_id,
-			title, summary, project_dir, model, created_at, last_active_at,
+			title, summary, first_message, last_message, last_message_role, end_status, meta_ver,
+			project_dir, model, created_at, last_active_at,
 			message_count, total_input_tokens, total_output_tokens,
 			source_path, source_size, source_mtime, resume_command, format
 		FROM sessions_meta`
@@ -286,7 +292,8 @@ func (s *Store) loadSessionMetas(keys []string) ([]SessionMeta, error) {
 		var m SessionMeta
 		if err := rows.Scan(
 			&m.Key, &m.AgentID, &m.AgentName, &m.EnvID, &m.EnvLabel, &m.SessionID,
-			&m.Title, &m.Summary, &m.ProjectDir, &m.Model, &m.CreatedAt, &m.LastActiveAt,
+			&m.Title, &m.Summary, &m.FirstMessage, &m.LastMessage, &m.LastMessageRole, &m.EndStatus, &m.MetaVersion,
+			&m.ProjectDir, &m.Model, &m.CreatedAt, &m.LastActiveAt,
 			&m.MessageCount, &m.TotalInputTokens, &m.TotalOutputTokens,
 			&m.SourcePath, &m.SourceSize, &m.SourceMtime, &m.ResumeCommand, &m.Format,
 		); err != nil {
@@ -322,26 +329,31 @@ func (s *Store) SyncSessionsIncrementalScoped(metas []SessionMeta, scannedEnvIDs
 	}
 
 	type rowSig struct {
-		envID         string
-		sourcePath    string
-		size          int64
-		mtime         int64
-		lastActive    int64
-		title         string
-		summary       string
-		projectDir    string
-		envLabel      string
-		resumeCommand string
+		envID           string
+		sourcePath      string
+		size            int64
+		mtime           int64
+		lastActive      int64
+		title           string
+		summary         string
+		firstMessage    string
+		lastMessage     string
+		lastMessageRole string
+		endStatus       string
+		metaVer         int
+		projectDir      string
+		envLabel        string
+		resumeCommand   string
 	}
 	existing := make(map[string]rowSig, len(metas))
-	rows, qerr := db.Query(`SELECT session_key, env_id, source_path, source_size, source_mtime, last_active_at, title, summary, project_dir, env_label, resume_command FROM sessions_meta`)
+	rows, qerr := db.Query(`SELECT session_key, env_id, source_path, source_size, source_mtime, last_active_at, title, summary, first_message, last_message, last_message_role, end_status, meta_ver, project_dir, env_label, resume_command FROM sessions_meta`)
 	if qerr != nil {
 		return 0, 0, qerr
 	}
 	for rows.Next() {
 		var k string
 		var sig rowSig
-		if serr := rows.Scan(&k, &sig.envID, &sig.sourcePath, &sig.size, &sig.mtime, &sig.lastActive, &sig.title, &sig.summary, &sig.projectDir, &sig.envLabel, &sig.resumeCommand); serr == nil {
+		if serr := rows.Scan(&k, &sig.envID, &sig.sourcePath, &sig.size, &sig.mtime, &sig.lastActive, &sig.title, &sig.summary, &sig.firstMessage, &sig.lastMessage, &sig.lastMessageRole, &sig.endStatus, &sig.metaVer, &sig.projectDir, &sig.envLabel, &sig.resumeCommand); serr == nil {
 			existing[k] = sig
 		} else {
 			_ = rows.Close()
@@ -367,7 +379,13 @@ func (s *Store) SyncSessionsIncrementalScoped(metas []SessionMeta, scannedEnvIDs
 			prev.mtime == m.SourceMtime &&
 			prev.lastActive == m.LastActiveAt &&
 			prev.title == m.Title &&
-			prev.summary == m.Summary && prev.projectDir == m.ProjectDir &&
+			prev.summary == m.Summary &&
+			prev.firstMessage == m.FirstMessage &&
+			prev.lastMessage == m.LastMessage &&
+			prev.lastMessageRole == m.LastMessageRole &&
+			prev.endStatus == m.EndStatus &&
+			prev.metaVer == m.MetaVersion &&
+			prev.projectDir == m.ProjectDir &&
 			prev.envLabel == m.EnvLabel &&
 			prev.resumeCommand == m.ResumeCommand {
 			continue
@@ -421,10 +439,11 @@ func (s *Store) SyncSessionsIncrementalScoped(metas []SessionMeta, scannedEnvIDs
 		metaStmt, err := tx.Prepare(`
 			INSERT INTO sessions_meta (
 				session_key, agent_id, agent_name, env_id, env_label, session_id,
-				title, summary, project_dir, model, created_at, last_active_at,
+				title, summary, first_message, last_message, last_message_role, end_status, meta_ver,
+				project_dir, model, created_at, last_active_at,
 				message_count, total_input_tokens, total_output_tokens,
 				source_path, source_size, source_mtime, resume_command, format
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(session_key) DO UPDATE SET
 				agent_id = excluded.agent_id,
 				agent_name = excluded.agent_name,
@@ -433,6 +452,11 @@ func (s *Store) SyncSessionsIncrementalScoped(metas []SessionMeta, scannedEnvIDs
 				session_id = excluded.session_id,
 				title = excluded.title,
 				summary = excluded.summary,
+				first_message = CASE WHEN excluded.first_message <> '' THEN excluded.first_message ELSE sessions_meta.first_message END,
+				last_message = CASE WHEN excluded.last_message <> '' THEN excluded.last_message ELSE sessions_meta.last_message END,
+				last_message_role = CASE WHEN excluded.last_message_role <> '' THEN excluded.last_message_role ELSE sessions_meta.last_message_role END,
+				end_status = CASE WHEN excluded.end_status <> '' THEN excluded.end_status ELSE sessions_meta.end_status END,
+				meta_ver = CASE WHEN excluded.meta_ver > sessions_meta.meta_ver THEN excluded.meta_ver ELSE sessions_meta.meta_ver END,
 				project_dir = excluded.project_dir,
 				model = CASE WHEN excluded.model <> '' THEN excluded.model ELSE sessions_meta.model END,
 				created_at = CASE WHEN excluded.created_at > 0 THEN excluded.created_at ELSE sessions_meta.created_at END,
@@ -454,7 +478,8 @@ func (s *Store) SyncSessionsIncrementalScoped(metas []SessionMeta, scannedEnvIDs
 		for _, m := range changed {
 			if _, err := metaStmt.Exec(
 				m.Key, m.AgentID, m.AgentName, m.EnvID, m.EnvLabel, m.SessionID,
-				m.Title, m.Summary, m.ProjectDir, m.Model, m.CreatedAt, m.LastActiveAt,
+				m.Title, m.Summary, m.FirstMessage, m.LastMessage, m.LastMessageRole, m.EndStatus, m.MetaVersion,
+				m.ProjectDir, m.Model, m.CreatedAt, m.LastActiveAt,
 				m.MessageCount, m.TotalInputTokens, m.TotalOutputTokens,
 				m.SourcePath, m.SourceSize, m.SourceMtime, m.ResumeCommand, m.Format,
 			); err != nil {
@@ -499,7 +524,7 @@ func (s *Store) SyncSessionsIncrementalScoped(metas []SessionMeta, scannedEnvIDs
 					AgentID:      m.AgentID,
 					EnvID:        m.EnvID,
 					Title:        m.Title,
-					Summary:      m.Summary,
+					Summary:      sessionSearchSummaryText(m.Summary, m.FirstMessage, m.LastMessage),
 					ProjectDir:   m.ProjectDir,
 					PreserveBody: existed && prev.sourcePath == m.SourcePath && prev.size == m.SourceSize && prev.mtime == m.SourceMtime,
 				})
@@ -524,6 +549,119 @@ func (s *Store) SyncSessionsIncrementalScoped(metas []SessionMeta, scannedEnvIDs
 func (s *Store) UpsertSessions(metas []SessionMeta) error {
 	_, _, err := s.SyncSessionsIncrementalScoped(metas, map[string]bool{}, nil)
 	return err
+}
+
+func sessionSearchSummaryText(summary, firstMsg, lastMsg string) string {
+	var parts []string
+	add := func(s string) {
+		t := strings.TrimSpace(s)
+		if t == "" {
+			return
+		}
+		for _, p := range parts {
+			if p == t {
+				return
+			}
+		}
+		parts = append(parts, t)
+	}
+	add(summary)
+	add(firstMsg)
+	add(lastMsg)
+	return strings.Join(parts, "\n")
+}
+
+// UpdateSessionPreviewMeta 在打开会话详情后回填首尾对话、角色与结束状态（仅在源文件版本未变化时更新，不触动正文索引状态）。
+func (s *Store) UpdateSessionPreviewMeta(meta SessionMeta) error {
+	if s == nil || meta.Key == "" {
+		return nil
+	}
+	if meta.FirstMessage == "" && meta.LastMessage == "" && meta.EndStatus == "" && meta.MessageCount <= 0 {
+		return nil
+	}
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
+	if s.hub != nil {
+		unlockSearch := s.hub.AcquireSearchWriteLock()
+		defer unlockSearch()
+	}
+	db := s.DB()
+	if db == nil {
+		return nil
+	}
+	hasMirror := s.hub != nil && s.hub.Search != nil
+	if hasMirror {
+		if err := s.ensureSessionMirrorLocked(); err != nil {
+			return err
+		}
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(`
+		UPDATE sessions_meta SET
+			first_message = CASE WHEN ? <> '' THEN ? ELSE first_message END,
+			last_message = CASE WHEN ? <> '' THEN ? ELSE last_message END,
+			last_message_role = CASE WHEN ? <> '' THEN ? ELSE last_message_role END,
+			end_status = CASE WHEN ? <> '' THEN ? ELSE end_status END,
+			message_count = CASE WHEN ? > 0 THEN ? ELSE message_count END,
+			total_input_tokens = CASE WHEN ? > 0 THEN ? ELSE total_input_tokens END,
+			total_output_tokens = CASE WHEN ? > 0 THEN ? ELSE total_output_tokens END,
+			model = CASE WHEN ? <> '' THEN ? ELSE model END
+		WHERE session_key = ? AND source_path = ? AND source_mtime = ? AND source_size = ?
+	`,
+		meta.FirstMessage, meta.FirstMessage,
+		meta.LastMessage, meta.LastMessage,
+		meta.LastMessageRole, meta.LastMessageRole,
+		meta.EndStatus, meta.EndStatus,
+		meta.MessageCount, meta.MessageCount,
+		meta.TotalInputTokens, meta.TotalInputTokens,
+		meta.TotalOutputTokens, meta.TotalOutputTokens,
+		meta.Model, meta.Model,
+		meta.Key, meta.SourcePath, meta.SourceMtime, meta.SourceSize,
+	)
+	if err != nil {
+		return err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		_ = tx.Rollback()
+		return nil
+	}
+	if hasMirror {
+		if err := s.hub.Search.InvalidateSessionsMirror(); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	var firstErr error
+	if hasMirror {
+		if err := s.publishSessionMirrorLocked([]string{meta.Key}, nil); err != nil {
+			firstErr = err
+		}
+		if refreshed, lerr := s.loadSessionMetas([]string{meta.Key}); lerr == nil && len(refreshed) == 1 {
+			cur := refreshed[0]
+			if uerr := s.hub.Search.UpsertDocsBatch([]storage.SearchDoc{{
+				Key:          cur.Key,
+				DocType:      "session",
+				AgentID:      cur.AgentID,
+				EnvID:        cur.EnvID,
+				Title:        cur.Title,
+				Summary:      sessionSearchSummaryText(cur.Summary, cur.FirstMessage, cur.LastMessage),
+				ProjectDir:   cur.ProjectDir,
+				PreserveBody: true,
+			}}); uerr != nil && firstErr == nil {
+				firstErr = uerr
+			}
+		}
+	}
+	return firstErr
 }
 
 // IndexSessionContent 仅为仍存在且源文件版本未变化的会话更新正文。
@@ -571,7 +709,7 @@ func (s *Store) IndexSessionBodiesBatch(items []BodyIndexItem) (int, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	selStmt, err := tx.Prepare(`SELECT title, summary, project_dir, agent_id, env_id, model, message_count, total_input_tokens, total_output_tokens, body_index_kind, body_indexed_mtime
+	selStmt, err := tx.Prepare(`SELECT title, summary, project_dir, agent_id, env_id, model, first_message, last_message, last_message_role, end_status, message_count, total_input_tokens, total_output_tokens, body_index_kind, body_indexed_mtime
 		FROM sessions_meta WHERE session_key = ? AND source_path = ? AND source_mtime = ? AND source_size = ?`)
 	if err != nil {
 		return 0, err
@@ -579,6 +717,10 @@ func (s *Store) IndexSessionBodiesBatch(items []BodyIndexItem) (int, error) {
 	defer selStmt.Close()
 	updStmt, err := tx.Prepare(`UPDATE sessions_meta SET
 		model = CASE WHEN ? <> '' THEN ? ELSE model END,
+		first_message = CASE WHEN ? <> '' THEN ? ELSE first_message END,
+		last_message = CASE WHEN ? <> '' THEN ? ELSE last_message END,
+		last_message_role = CASE WHEN ? <> '' THEN ? ELSE last_message_role END,
+		end_status = CASE WHEN ? <> '' THEN ? ELSE end_status END,
 		message_count = ?, total_input_tokens = ?, total_output_tokens = ?, body_indexed_mtime = ?, body_index_kind = ?
 		WHERE session_key = ? AND source_path = ? AND source_mtime = ? AND source_size = ?`)
 	if err != nil {
@@ -596,6 +738,10 @@ func (s *Store) IndexSessionBodiesBatch(items []BodyIndexItem) (int, error) {
 		doc := storage.SearchDoc{Key: m.Key, DocType: "session", Body: item.PlainText}
 		var (
 			curModel            string
+			curFirstMsg         string
+			curLastMsg          string
+			curLastRole         string
+			curEndStatus        string
 			curMsgCount         int
 			curInTokens         int64
 			curOutTokens        int64
@@ -604,7 +750,8 @@ func (s *Store) IndexSessionBodiesBatch(items []BodyIndexItem) (int, error) {
 		)
 		err := selStmt.QueryRow(m.Key, m.SourcePath, m.SourceMtime, m.SourceSize).Scan(
 			&doc.Title, &doc.Summary, &doc.ProjectDir, &doc.AgentID, &doc.EnvID,
-			&curModel, &curMsgCount, &curInTokens, &curOutTokens, &currentKind, &currentIndexedMtime)
+			&curModel, &curFirstMsg, &curLastMsg, &curLastRole, &curEndStatus,
+			&curMsgCount, &curInTokens, &curOutTokens, &currentKind, &currentIndexedMtime)
 		if err == sql.ErrNoRows {
 			continue
 		}
@@ -622,15 +769,29 @@ func (s *Store) IndexSessionBodiesBatch(items []BodyIndexItem) (int, error) {
 		if indexedMtime <= 0 {
 			indexedMtime = 1
 		}
-		if _, err := updStmt.Exec(m.Model, m.Model, m.MessageCount, m.TotalInputTokens, m.TotalOutputTokens,
-			indexedMtime, coverage, m.Key, m.SourcePath, m.SourceMtime, m.SourceSize); err != nil {
+		if _, err := updStmt.Exec(
+			m.Model, m.Model,
+			m.FirstMessage, m.FirstMessage,
+			m.LastMessage, m.LastMessage,
+			m.LastMessageRole, m.LastMessageRole,
+			m.EndStatus, m.EndStatus,
+			m.MessageCount, m.TotalInputTokens, m.TotalOutputTokens,
+			indexedMtime, coverage, m.Key, m.SourcePath, m.SourceMtime, m.SourceSize,
+		); err != nil {
 			return 0, err
 		}
 		effectiveModel := curModel
 		if m.Model != "" {
 			effectiveModel = m.Model
 		}
-		if effectiveModel != curModel || m.MessageCount != curMsgCount || m.TotalInputTokens != curInTokens || m.TotalOutputTokens != curOutTokens {
+		effectiveFirst := firstNonEmpty(m.FirstMessage, curFirstMsg)
+		effectiveLast := firstNonEmpty(m.LastMessage, curLastMsg)
+		effectiveRole := firstNonEmpty(m.LastMessageRole, curLastRole)
+		effectiveStatus := firstNonEmpty(m.EndStatus, curEndStatus)
+		doc.Summary = sessionSearchSummaryText(doc.Summary, effectiveFirst, effectiveLast)
+		if effectiveModel != curModel || effectiveFirst != curFirstMsg || effectiveLast != curLastMsg ||
+			effectiveRole != curLastRole || effectiveStatus != curEndStatus ||
+			m.MessageCount != curMsgCount || m.TotalInputTokens != curInTokens || m.TotalOutputTokens != curOutTokens {
 			mirrorDirtyKeys = append(mirrorDirtyKeys, m.Key)
 		}
 		docs = append(docs, doc)
@@ -733,7 +894,8 @@ func (s *Store) SessionsNeedingBodyIndexForMode(limit int, sinceUnixMs int64, ex
 	}
 	query := `SELECT
 		session_key, agent_id, agent_name, env_id, env_label, session_id,
-		title, summary, project_dir, model, created_at, last_active_at,
+		title, summary, first_message, last_message, last_message_role, end_status, meta_ver,
+		project_dir, model, created_at, last_active_at,
 		message_count, total_input_tokens, total_output_tokens,
 		source_path, source_size, source_mtime, resume_command, format
 		FROM sessions_meta WHERE source_path <> ''
@@ -756,7 +918,8 @@ func (s *Store) SessionsNeedingBodyIndexForMode(limit int, sinceUnixMs int64, ex
 		var m SessionMeta
 		if err := rows.Scan(
 			&m.Key, &m.AgentID, &m.AgentName, &m.EnvID, &m.EnvLabel, &m.SessionID,
-			&m.Title, &m.Summary, &m.ProjectDir, &m.Model, &m.CreatedAt, &m.LastActiveAt,
+			&m.Title, &m.Summary, &m.FirstMessage, &m.LastMessage, &m.LastMessageRole, &m.EndStatus, &m.MetaVersion,
+			&m.ProjectDir, &m.Model, &m.CreatedAt, &m.LastActiveAt,
 			&m.MessageCount, &m.TotalInputTokens, &m.TotalOutputTokens,
 			&m.SourcePath, &m.SourceSize, &m.SourceMtime, &m.ResumeCommand, &m.Format,
 		); err != nil {
@@ -777,7 +940,7 @@ func (s *Store) SessionsNeedingBodyIndexForMode(limit int, sinceUnixMs int64, ex
 // --- 三级会话详情缓存：Otter v2 -> FastCache -> Pebble v2 (zstd) -> 磁盘解析 ---
 
 func detailCacheKey(meta SessionMeta) string {
-	return fmt.Sprintf("%s@%d:%d:usage_v2", meta.Key, meta.SourceMtime, meta.SourceSize)
+	return fmt.Sprintf("%s@%d:%d:usage_v2:meta_v%d", meta.Key, meta.SourceMtime, meta.SourceSize, CurrentSessionMetaVersion)
 }
 
 // LoadDetailCached 优先命中 Otter v2 / FastCache / Pebble zstd 缓存，未命中时再从磁盘解析并回填三级缓存
@@ -791,6 +954,9 @@ func (s *Store) LoadDetailCached(meta SessionMeta) (SessionDetail, error) {
 	if s.hub.Cache != nil {
 		if v, ok := s.hub.Cache.GetObject("sdet:" + ckey); ok {
 			if det, valid := v.(SessionDetail); valid {
+				if det.Meta.FirstMessage == "" || det.Meta.LastMessage == "" || det.Meta.EndStatus == "" {
+					enrichMetaPreviewFromMessages(&det.Meta, det.Messages)
+				}
 				return det, nil
 			}
 		}
@@ -798,6 +964,9 @@ func (s *Store) LoadDetailCached(meta SessionMeta) (SessionDetail, error) {
 		if raw, ok := s.hub.Cache.GetBytes("sdet:" + ckey); ok {
 			var det SessionDetail
 			if json.Unmarshal(raw, &det) == nil {
+				if det.Meta.FirstMessage == "" || det.Meta.LastMessage == "" || det.Meta.EndStatus == "" {
+					enrichMetaPreviewFromMessages(&det.Meta, det.Messages)
+				}
 				s.promoteDetailCacheIfCurrent(meta, ckey, det, nil)
 				return det, nil
 			}
@@ -809,6 +978,9 @@ func (s *Store) LoadDetailCached(meta SessionMeta) (SessionDetail, error) {
 		if raw, ok, err := s.hub.KV.GetCompressed(detailKVNamespace, ckey); err == nil && ok {
 			var det SessionDetail
 			if json.Unmarshal(raw, &det) == nil {
+				if det.Meta.FirstMessage == "" || det.Meta.LastMessage == "" || det.Meta.EndStatus == "" {
+					enrichMetaPreviewFromMessages(&det.Meta, det.Messages)
+				}
 				s.promoteDetailCacheIfCurrent(meta, ckey, det, raw)
 				return det, nil
 			}
@@ -1002,7 +1174,8 @@ func (s *Store) Search(q SearchQuery) ([]SessionMeta, error) {
 	sqlQuery := `
 		SELECT
 			session_key, agent_id, agent_name, env_id, env_label, session_id,
-			title, summary, project_dir, model, created_at, last_active_at,
+			title, summary, first_message, last_message, last_message_role, end_status, meta_ver,
+			project_dir, model, created_at, last_active_at,
 			message_count, total_input_tokens, total_output_tokens,
 			source_path, source_size, source_mtime, resume_command, format
 		FROM sessions_meta
@@ -1024,7 +1197,8 @@ func (s *Store) Search(q SearchQuery) ([]SessionMeta, error) {
 		var m SessionMeta
 		if err := rows.Scan(
 			&m.Key, &m.AgentID, &m.AgentName, &m.EnvID, &m.EnvLabel, &m.SessionID,
-			&m.Title, &m.Summary, &m.ProjectDir, &m.Model, &m.CreatedAt, &m.LastActiveAt,
+			&m.Title, &m.Summary, &m.FirstMessage, &m.LastMessage, &m.LastMessageRole, &m.EndStatus, &m.MetaVersion,
+			&m.ProjectDir, &m.Model, &m.CreatedAt, &m.LastActiveAt,
 			&m.MessageCount, &m.TotalInputTokens, &m.TotalOutputTokens,
 			&m.SourcePath, &m.SourceSize, &m.SourceMtime, &m.ResumeCommand, &m.Format,
 		); err != nil {
@@ -1050,7 +1224,8 @@ func (s *Store) loadSessionsByKeysOrdered(keys []string) ([]SessionMeta, error) 
 	q := `
 		SELECT
 			session_key, agent_id, agent_name, env_id, env_label, session_id,
-			title, summary, project_dir, model, created_at, last_active_at,
+			title, summary, first_message, last_message, last_message_role, end_status, meta_ver,
+			project_dir, model, created_at, last_active_at,
 			message_count, total_input_tokens, total_output_tokens,
 			source_path, source_size, source_mtime, resume_command, format
 		FROM sessions_meta
@@ -1067,7 +1242,8 @@ func (s *Store) loadSessionsByKeysOrdered(keys []string) ([]SessionMeta, error) 
 		var m SessionMeta
 		if err := rows.Scan(
 			&m.Key, &m.AgentID, &m.AgentName, &m.EnvID, &m.EnvLabel, &m.SessionID,
-			&m.Title, &m.Summary, &m.ProjectDir, &m.Model, &m.CreatedAt, &m.LastActiveAt,
+			&m.Title, &m.Summary, &m.FirstMessage, &m.LastMessage, &m.LastMessageRole, &m.EndStatus, &m.MetaVersion,
+			&m.ProjectDir, &m.Model, &m.CreatedAt, &m.LastActiveAt,
 			&m.MessageCount, &m.TotalInputTokens, &m.TotalOutputTokens,
 			&m.SourcePath, &m.SourceSize, &m.SourceMtime, &m.ResumeCommand, &m.Format,
 		); err != nil {

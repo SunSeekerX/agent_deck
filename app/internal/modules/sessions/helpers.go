@@ -108,6 +108,16 @@ func fillFileMetaKnownStat(meta *SessionMeta, filePath string, size, mtimeMs int
 	if meta.Summary != "" {
 		meta.Summary = oneLineSummary(meta.Summary, summaryMaxRunes)
 	}
+	if meta.FirstMessage != "" {
+		meta.FirstMessage = oneLineSummary(meta.FirstMessage, summaryMaxRunes)
+	}
+	if meta.LastMessage != "" {
+		meta.LastMessage = oneLineSummary(meta.LastMessage, summaryMaxRunes)
+	}
+	meta.EndStatus = normalizeEndStatus(meta.EndStatus)
+	if meta.MetaVersion < CurrentSessionMetaVersion {
+		meta.MetaVersion = CurrentSessionMetaVersion
+	}
 	if meta.Key == "" {
 		meta.Key = makeSessionKey(meta.EnvID, meta.AgentID, meta.SessionID)
 	}
@@ -1303,11 +1313,250 @@ func finalizeSessionDetail(meta SessionMeta, messages []SessionMessage) SessionD
 	if lastModel != "" {
 		meta.Model = lastModel
 	}
+	enrichMetaPreviewFromMessages(&meta, messages)
 
 	return SessionDetail{
 		Meta:     meta,
 		Messages: cleaned,
 		Turns:    turns,
+	}
+}
+
+// normalizeEndStatus 将各 Agent 原生 stop_reason / finish / status 归一化为统一结束状态码
+func normalizeEndStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "unknown":
+		return SessionStatusUnknown
+	case SessionStatusCompleted, "end_turn", "stop", "stop_sequence", "final_answer", "done", "finished", "success", "succeeded", "ok":
+		return SessionStatusCompleted
+	case SessionStatusWaitingReply:
+		return SessionStatusWaitingReply
+	case SessionStatusToolPending, "tool_use", "tool_calls", "tool-calls", "function_call", "function_calls":
+		return SessionStatusToolPending
+	case SessionStatusInterrupted, "cancelled", "canceled", "aborted", "abort", "user_abort", "user_cancelled":
+		return SessionStatusInterrupted
+	case SessionStatusMaxTokens, "length", "max_output_tokens", "token_limit":
+		return SessionStatusMaxTokens
+	case SessionStatusError, "failed", "fail", "invalid", "exception", "content_filter":
+		return SessionStatusError
+	default:
+		return SessionStatusUnknown
+	}
+}
+
+func isExplicitTerminalStatus(status string) bool {
+	switch status {
+	case SessionStatusInterrupted, SessionStatusError, SessionStatusMaxTokens:
+		return true
+	default:
+		return false
+	}
+}
+
+func isTerminalSystemMessage(msg SessionMessage) bool {
+	for _, b := range msg.Blocks {
+		if b.Type == BlockEvent {
+			if b.Status == "error" || b.Status == "interrupted" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extractMessagePrimaryText(msg SessionMessage) string {
+	var textParts []string
+	for _, b := range msg.Blocks {
+		if b.Type == BlockText {
+			if t := strings.TrimSpace(b.Text); t != "" {
+				textParts = append(textParts, t)
+			}
+		}
+	}
+	if len(textParts) > 0 {
+		return strings.Join(textParts, " ")
+	}
+	for i := len(msg.Blocks) - 1; i >= 0; i-- {
+		b := msg.Blocks[i]
+		switch b.Type {
+		case BlockEvent:
+			if t := strings.TrimSpace(b.Text); t != "" {
+				return t
+			}
+		case BlockToolCall:
+			if b.Title != "" && b.Title != b.ToolName {
+				return fmt.Sprintf("[%s] %s", firstNonEmpty(b.ToolName, "Tool"), b.Title)
+			}
+			if b.ToolName != "" {
+				return "[" + b.ToolName + "]"
+			}
+		case BlockToolResult:
+			if t := strings.TrimSpace(b.OutputPreview); t != "" {
+				return t
+			}
+		case BlockDiff:
+			if b.Diff != nil && b.Diff.FilePath != "" {
+				return fmt.Sprintf("[Diff] %s (+%d/-%d)", b.Diff.FilePath, b.Diff.Added, b.Diff.Removed)
+			}
+		}
+	}
+	return strings.TrimSpace(msg.PlainText)
+}
+
+// enrichMetaPreviewFromMessages 从完整结构化消息流中精确提取第一句话、最后一句话、最后角色与结束状态。
+func enrichMetaPreviewFromMessages(meta *SessionMeta, messages []SessionMessage) {
+	if meta == nil || len(messages) == 0 {
+		return
+	}
+
+	// 1. 第一句用户真实发言
+	for _, msg := range messages {
+		if msg.Injected || msg.Role != "user" {
+			continue
+		}
+		if t := oneLineSummary(extractMessagePrimaryText(msg), summaryMaxRunes); t != "" {
+			meta.FirstMessage = t
+			break
+		}
+	}
+
+	// 2. 从尾部判定结束状态与最后一句有效内容
+	var (
+		lastMsg    string
+		lastRole   string
+		endStatus  string
+		decidedEnd bool
+	)
+	for i := len(messages) - 1; i >= 0; i-- {
+		msg := messages[i]
+		if msg.Injected {
+			continue
+		}
+		if !decidedEnd {
+			st := inferMessageEndStatus(msg)
+			if st != SessionStatusUnknown {
+				endStatus = st
+				decidedEnd = true
+			}
+		}
+		if lastMsg == "" {
+			if msg.Role == "system" && !isTerminalSystemMessage(msg) {
+				continue
+			}
+			rawPrimary := extractMessagePrimaryText(msg)
+			if t := oneLineSummary(rawPrimary, summaryMaxRunes); t != "" {
+				lastMsg = t
+				lastRole = msg.Role
+				if inferMessageEndStatus(msg) == SessionStatusInterrupted && msg.Role != "assistant" {
+					lastRole = "system"
+				} else if msg.Role == "assistant" {
+					hasText := false
+					hasTool := false
+					for _, b := range msg.Blocks {
+						if b.Type == BlockText && strings.TrimSpace(b.Text) != "" {
+							hasText = true
+							break
+						}
+						if b.Type == BlockToolCall || b.Type == BlockToolResult {
+							hasTool = true
+						}
+					}
+					if !hasText && hasTool {
+						lastRole = "tool"
+					}
+				}
+			}
+		}
+		if decidedEnd && lastMsg != "" {
+			break
+		}
+	}
+
+	if lastMsg != "" {
+		meta.LastMessage = lastMsg
+		meta.LastMessageRole = lastRole
+	}
+	if endStatus != SessionStatusUnknown {
+		meta.EndStatus = endStatus
+	}
+	if meta.Summary == "" {
+		meta.Summary = firstNonEmpty(meta.LastMessage, meta.FirstMessage)
+	}
+}
+
+func inferMessageEndStatus(msg SessionMessage) string {
+	// 优先识别明确中断事件
+	for i := len(msg.Blocks) - 1; i >= 0; i-- {
+		b := msg.Blocks[i]
+		if (b.Type == BlockEvent || b.Type == BlockToolResult) && b.Status == "interrupted" {
+			return SessionStatusInterrupted
+		}
+	}
+	switch msg.Role {
+	case "user":
+		return SessionStatusWaitingReply
+	case "tool":
+		for i := len(msg.Blocks) - 1; i >= 0; i-- {
+			b := msg.Blocks[i]
+			if b.Type == BlockToolResult {
+				if b.Status == "error" {
+					return SessionStatusError
+				}
+				return SessionStatusToolPending
+			}
+		}
+		return SessionStatusToolPending
+	case "system":
+		for i := len(msg.Blocks) - 1; i >= 0; i-- {
+			b := msg.Blocks[i]
+			if b.Type != BlockEvent {
+				continue
+			}
+			if b.Status == "interrupted" {
+				return SessionStatusInterrupted
+			}
+			if b.Status == "error" {
+				return SessionStatusError
+			}
+		}
+		// 普通的上下文压缩摘要、检查点、模型切换或 PR 提示等非错误系统事件不得误判为错误。
+		return SessionStatusUnknown
+	case "assistant":
+		if msg.Meta != nil && msg.Meta.StopReason != "" {
+			if st := normalizeEndStatus(msg.Meta.StopReason); st != SessionStatusUnknown {
+				return st
+			}
+		}
+		// 检查最后一个实质块（忽略思考块）
+		for i := len(msg.Blocks) - 1; i >= 0; i-- {
+			b := msg.Blocks[i]
+			switch b.Type {
+			case BlockEvent:
+				if b.Status == "interrupted" {
+					return SessionStatusInterrupted
+				}
+				if b.Status == "error" {
+					return SessionStatusError
+				}
+			case BlockToolResult:
+				if b.Status == "error" {
+					return SessionStatusError
+				}
+				return SessionStatusToolPending
+			case BlockToolCall:
+				return SessionStatusToolPending
+			case BlockText:
+				if strings.TrimSpace(b.Text) != "" {
+					return SessionStatusCompleted
+				}
+			}
+		}
+		if strings.TrimSpace(msg.PlainText) != "" {
+			return SessionStatusCompleted
+		}
+		return SessionStatusUnknown
+	default:
+		return SessionStatusUnknown
 	}
 }
 

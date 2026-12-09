@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"fmt"
 	"path"
 	"path/filepath"
 	"strings"
@@ -200,16 +199,18 @@ func (m *Module) renderGitReviewModal(p uikit.Palette) {
 				panel.Children(func() {
 					// 1. Header bar
 					type gitReviewHdrKey struct {
-						repoLabel string
-						isRepo    bool
-						branch    string
-						ahead     int
-						behind    int
-						addTotal  int
-						delTotal  int
-						busy      bool
-						expanded  bool
-						locale    string
+						repoLabel  string
+						isRepo     bool
+						branch     string
+						ahead      int
+						behind     int
+						addTotal   int
+						delTotal   int
+						busy       bool
+						expanded   bool
+						branchCnt  int
+						stashCnt   int
+						locale     string
 					}
 					ui.DynamicOn(func() gitReviewHdrKey {
 						m.gitRev.Track()
@@ -226,6 +227,8 @@ func (m *Module) renderGitReviewModal(p uikit.Palette) {
 							delTotal:  rm.CachedTotalDel,
 							busy:      rm.LoadingStatus || rm.ActionBusy,
 							expanded:  rm.Expanded,
+							branchCnt: len(rm.Branches),
+							stashCnt:  len(rm.Stashes),
 							locale:    i18n.Active(),
 						}
 					}, func(hk gitReviewHdrKey) {
@@ -240,16 +243,7 @@ func (m *Module) renderGitReviewModal(p uikit.Palette) {
 							}
 
 							if hk.isRepo && hk.branch != "" {
-								branchText := hk.branch
-								if hk.ahead > 0 {
-									branchText += fmt.Sprintf(" +%d", hk.ahead)
-								}
-								if hk.behind > 0 {
-									branchText += fmt.Sprintf(" -%d", hk.behind)
-								}
-								ui.Box().Direction(ui.LeftToRight).Style(s.NoShrink(true)).Children(func() {
-									uikit.RenderBadge(p, p.AccentSoft, p.Accent, branchText)
-								})
+								m.renderGitReviewBranchAndSyncControls(p, rm, hk.branch, hk.ahead, hk.behind)
 							}
 
 							if hk.addTotal > 0 || hk.delTotal > 0 {
@@ -296,6 +290,8 @@ func (m *Module) renderGitReviewModal(p uikit.Palette) {
 
 						})
 					})
+
+					m.renderGitReviewNewBranchBar(p, rm)
 
 					// 2. Main Split Content
 					type gitReviewBodyMode struct {
@@ -651,6 +647,8 @@ func (m *Module) renderGitReviewDiffPane(p uikit.Palette, rm *gitReviewModalStat
 			hasDiff bool
 			add     int
 			del     int
+			hunks   int
+			staged  bool
 			layout  editor.DiffLayout
 			wrap    bool
 			locale  string
@@ -670,6 +668,8 @@ func (m *Module) renderGitReviewDiffPane(p uikit.Palette, rm *gitReviewModalStat
 				hasDiff: rm.DiffViewer != nil,
 				add:     add,
 				del:     del,
+				hunks:   len(rm.DiffHunks),
+				staged:  rm.SelectedStaged,
 				layout:  rm.DiffLayout,
 				wrap:    rm.DiffSoftWrap,
 				locale:  i18n.Active(),
@@ -691,6 +691,18 @@ func (m *Module) renderGitReviewDiffPane(p uikit.Palette, rm *gitReviewModalStat
 						ui.Textf("+%d", tk.add).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.FontFeatures("tnum"), s.TextColor(p.Success))
 
 						ui.Textf("-%d", tk.del).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.FontFeatures("tnum"), s.TextColor(p.Danger))
+					})
+				}
+				if tk.hunks > 0 {
+					m.renderGitReviewHunkToolbarMenu(p, rm)
+				}
+				if tk.relPath != "" {
+					absTarget := filepath.Join(firstNonEmpty(rm.RepoRoot, rm.FolderPath), filepath.FromSlash(tk.relPath))
+					m.renderCompactGitActionBtn(p, "gdiff-hist", uikit.IconHistory, i18n.T("t_git_timeline_tab"), p.TextSecondary, func() {
+						m.OpenFileGitHistoryModal(absTarget, false)
+					})
+					m.renderCompactGitActionBtn(p, "gdiff-blame", uikit.IconUser, i18n.T("t_git_blame_tab"), p.TextSecondary, func() {
+						m.OpenFileGitHistoryModal(absTarget, true)
 					})
 				}
 				uikit.RenderToggleChip(p, "gdiff-split", i18n.T("t_git_review_layout_split"), tk.layout == editor.DiffSplit, func() {

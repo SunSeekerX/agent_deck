@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -23,7 +24,9 @@ func scanExtraCached(env envscan.Environment, cache *scanCache) []SessionMeta {
 	tasks := []func() []SessionMeta{
 		func() []SessionMeta { return scanCopilot(env, cache) },
 		func() []SessionMeta { return scanClineFamily(env, "cline", "Cline", "saoudrizwan.claude-dev", cache) },
-		func() []SessionMeta { return scanClineFamily(env, "roo", "Roo Code", "rooveterinaryinc.roo-cline", cache) },
+		func() []SessionMeta {
+			return scanClineFamily(env, "roo", "Roo Code", "rooveterinaryinc.roo-cline", cache)
+		},
 		func() []SessionMeta { return scanHermes(env, cache) },
 		func() []SessionMeta { return scanPiFamily(env, "pi", "Pi", ".pi", cache) },
 		func() []SessionMeta { return scanPiFamily(env, "omp", "Oh My Pi", ".omp", cache) },
@@ -126,7 +129,7 @@ func scanCopilot(env envscan.Environment, cache *scanCache) []SessionMeta {
 			_ = yaml.Unmarshal(rawWS, &ws)
 		}
 
-		head, tail, err := readHeadTailLines(eventsPath, 32, 8)
+		head, tail, err := readHeadTailLines(eventsPath, 32, 24)
 		if err != nil {
 			return SessionMeta{}, false
 		}
@@ -135,6 +138,10 @@ func scanCopilot(env envscan.Environment, cache *scanCache) []SessionMeta {
 		createdAt := parseTimestampMs(ws.CreatedAt)
 		updatedAt := parseTimestampMs(ws.UpdatedAt)
 		firstPrompt := ""
+		lastMsg := ""
+		lastRole := ""
+		endStatus := ""
+		decidedEnd := false
 
 		for _, line := range head {
 			var ev map[string]any
@@ -171,7 +178,64 @@ func scanCopilot(env envscan.Environment, cache *scanCache) []SessionMeta {
 			}
 			if ts := parseTimestampMs(ev["timestamp"]); ts > updatedAt {
 				updatedAt = ts
-				break
+			}
+			data := asMap(ev["data"])
+			if data == nil || data["parentToolCallId"] != nil {
+				continue
+			}
+			switch asString(ev["type"]) {
+			case "assistant.message":
+				text := strings.TrimSpace(asString(data["content"]))
+				reqs := asSlice(data["toolRequests"])
+				if text != "" {
+					if !decidedEnd {
+						endStatus = SessionStatusCompleted
+						decidedEnd = true
+					}
+					if lastMsg == "" {
+						lastMsg = text
+						lastRole = "assistant"
+					}
+				} else if len(reqs) > 0 {
+					if !decidedEnd {
+						endStatus = SessionStatusToolPending
+						decidedEnd = true
+					}
+					if lastMsg == "" {
+						if r := asMap(reqs[len(reqs)-1]); r != nil {
+							lastMsg = "[" + firstNonEmpty(asString(r["name"]), "Tool") + "]"
+							lastRole = "assistant"
+						}
+					}
+				}
+			case "user.message":
+				if text := strings.TrimSpace(asString(data["content"])); text != "" {
+					if !decidedEnd {
+						endStatus = SessionStatusWaitingReply
+						decidedEnd = true
+					}
+					if lastMsg == "" {
+						lastMsg = text
+						lastRole = "user"
+					}
+				}
+			case "tool.execution_complete":
+				succ, hasSucc := data["success"].(bool)
+				errStr := strings.TrimSpace(asString(data["error"]))
+				if !decidedEnd {
+					if (hasSucc && !succ) || errStr != "" {
+						endStatus = SessionStatusError
+					} else {
+						endStatus = SessionStatusToolPending
+					}
+					decidedEnd = true
+				}
+				if lastMsg == "" {
+					if out := firstNonEmpty(errStr, extractAnyText(data["result"])); out != "" {
+						lastMsg = out
+						lastRole = "tool"
+					}
+				}
 			}
 		}
 
@@ -180,7 +244,11 @@ func scanCopilot(env envscan.Environment, cache *scanCache) []SessionMeta {
 		}
 		meta := initSessionMeta(env, "copilot", "GitHub Copilot CLI", sessionID, "copilot-jsonl")
 		meta.Title = firstNonEmpty(ws.Name, firstPrompt)
-		meta.Summary = firstNonEmpty(ws.Summary, firstPrompt)
+		meta.Summary = firstNonEmpty(ws.Summary, lastMsg, firstPrompt)
+		meta.FirstMessage = firstPrompt
+		meta.LastMessage = lastMsg
+		meta.LastMessageRole = lastRole
+		meta.EndStatus = endStatus
 		meta.ProjectDir = projectDir
 		meta.CreatedAt = createdAt
 		meta.LastActiveAt = updatedAt
@@ -342,9 +410,33 @@ func scanClineFamily(env envscan.Environment, agentID, agentName, extID string, 
 					}
 				}
 			}
+			lastMsg := ""
+			lastRole := ""
+			endStatus := ""
+			for i := len(list) - 1; i >= 0; i-- {
+				role := strings.ToLower(asString(list[i]["role"]))
+				if role != "user" && role != "assistant" {
+					continue
+				}
+				text := strings.TrimSpace(extractAnyText(list[i]["content"]))
+				if text != "" {
+					lastMsg = text
+					lastRole = role
+					if role == "assistant" {
+						endStatus = SessionStatusCompleted
+					} else {
+						endStatus = SessionStatusWaitingReply
+					}
+					break
+				}
+			}
 			meta := initSessionMeta(env, agentID, agentName, taskID, agentID+"-json")
 			meta.Title = firstPrompt
-			meta.Summary = firstPrompt
+			meta.Summary = firstNonEmpty(lastMsg, firstPrompt)
+			meta.FirstMessage = firstPrompt
+			meta.LastMessage = lastMsg
+			meta.LastMessageRole = lastRole
+			meta.EndStatus = endStatus
 			meta.MessageCount = len(list)
 			if created, err := strconv.ParseInt(taskID, 10, 64); err == nil {
 				meta.CreatedAt = normalizeUnixMs(created)
@@ -466,6 +558,7 @@ func scanHermes(env envscan.Environment, cache *scanCache) []SessionMeta {
 			if sqliteTableExists(db, "sessions") {
 				rows, qerr := db.Query("SELECT id, COALESCE(title, ''), COALESCE(model, ''), COALESCE(created_at, 0), COALESCE(updated_at, 0) FROM sessions ORDER BY rowid DESC LIMIT 300")
 				if qerr == nil {
+					var dbMetas []SessionMeta
 					for rows.Next() {
 						var id, title, model string
 						var created, updated any
@@ -482,10 +575,14 @@ func scanHermes(env envscan.Environment, cache *scanCache) []SessionMeta {
 						meta.SourcePath = "sqlite:" + dbPath + ":" + id
 						meta.SourceSize = dbSz
 						meta.SourceMtime = dbMt
-						fillFileMeta(&meta, "")
-						results = append(results, meta)
+						dbMetas = append(dbMetas, meta)
 					}
 					_ = rows.Close()
+					enrichHermesSQLitePreviews(db, dbMetas)
+					for i := range dbMetas {
+						fillFileMeta(&dbMetas[i], "")
+					}
+					results = append(results, dbMetas...)
 				} else {
 					for _, m := range cache.fallbackMulti(env, "hermes", dbPath) {
 						seen[m.SessionID] = true
@@ -521,7 +618,7 @@ func scanHermes(env envscan.Environment, cache *scanCache) []SessionMeta {
 					continue
 				}
 			}
-			head, _, err := readHeadTailLines(fullPath, 10, 5)
+			head, tail, err := readHeadTailLines(fullPath, 10, 20)
 			if err != nil {
 				continue
 			}
@@ -535,15 +632,103 @@ func scanHermes(env envscan.Environment, cache *scanCache) []SessionMeta {
 					}
 				}
 			}
+			lastMsg, lastRole, endStatus := "", "", ""
+			for i := len(tail) - 1; i >= 0; i-- {
+				var rec map[string]any
+				if json.Unmarshal([]byte(tail[i]), &rec) != nil {
+					continue
+				}
+				role := strings.ToLower(asString(rec["role"]))
+				if role != "user" && role != "assistant" && role != "tool" {
+					continue
+				}
+				text := strings.TrimSpace(extractAnyText(rec["content"]))
+				if text != "" {
+					lastMsg = text
+					lastRole = role
+					switch role {
+					case "assistant":
+						endStatus = SessionStatusCompleted
+					case "user":
+						endStatus = SessionStatusWaitingReply
+					case "tool":
+						endStatus = SessionStatusToolPending
+					}
+					break
+				}
+			}
 			seen[id] = true
 			meta := initSessionMeta(env, "hermes", "Hermes", id, "hermes-jsonl")
 			meta.Title = firstUser
-			meta.Summary = firstUser
+			meta.Summary = firstNonEmpty(lastMsg, firstUser)
+			meta.FirstMessage = firstUser
+			meta.LastMessage = lastMsg
+			meta.LastMessageRole = lastRole
+			meta.EndStatus = endStatus
 			fillFileMeta(&meta, fullPath)
 			results = append(results, meta)
 		}
 	}
 	return results
+}
+
+func enrichHermesSQLitePreviews(db *sql.DB, list []SessionMeta) {
+	if db == nil || len(list) == 0 || !sqliteTableExists(db, "messages") {
+		return
+	}
+	idxByID := make(map[string]int, len(list))
+	for i := range list {
+		idxByID[list[i].SessionID] = i
+	}
+	rows, err := db.Query(`
+		WITH ranked AS (
+			SELECT session_id, LOWER(COALESCE(role, '')) AS role, COALESCE(content, '') AS content,
+			       ROW_NUMBER() OVER (PARTITION BY session_id, CASE WHEN LOWER(COALESCE(role, '')) = 'user' THEN 1 ELSE 0 END ORDER BY rowid ASC) AS rn_user,
+			       ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY rowid DESC) AS rn_last
+			FROM messages
+			WHERE LOWER(COALESCE(role, '')) IN ('user', 'assistant', 'tool')
+			  AND TRIM(COALESCE(content, '')) <> ''
+		)
+		SELECT session_id, role, content,
+		       CASE WHEN role = 'user' AND rn_user = 1 THEN 1 ELSE 0 END AS is_first,
+		       CASE WHEN rn_last = 1 THEN 1 ELSE 0 END AS is_last
+		FROM ranked
+		WHERE (role = 'user' AND rn_user = 1) OR rn_last = 1
+	`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sessID, role, content string
+		var isFirst, isLast int
+		if rows.Scan(&sessID, &role, &content, &isFirst, &isLast) != nil {
+			continue
+		}
+		idx, ok := idxByID[sessID]
+		if !ok {
+			continue
+		}
+		content = strings.TrimSpace(strings.TrimPrefix(content, "\x00json:"))
+		if content == "" {
+			continue
+		}
+		if isFirst == 1 && list[idx].FirstMessage == "" {
+			list[idx].FirstMessage = content
+		}
+		if isLast == 1 {
+			list[idx].LastMessage = content
+			list[idx].LastMessageRole = role
+			switch role {
+			case "assistant":
+				list[idx].EndStatus = SessionStatusCompleted
+			case "user":
+				list[idx].EndStatus = SessionStatusWaitingReply
+			case "tool":
+				list[idx].EndStatus = SessionStatusToolPending
+			}
+		}
+	}
 }
 
 func loadHermes(meta SessionMeta) (SessionDetail, error) {
@@ -729,7 +914,7 @@ func loadOpenClawDisplayNames(indexPath string) map[string]string {
 }
 
 func parsePiStyleMeta(env envscan.Environment, agentID, agentName, path string, displayNames map[string]string) (SessionMeta, bool) {
-	head, tail, err := readHeadTailLines(path, 25, 15)
+	head, tail, err := readHeadTailLines(path, 25, 25)
 	if err != nil || len(head) == 0 {
 		return SessionMeta{}, false
 	}
@@ -739,6 +924,10 @@ func parsePiStyleMeta(env envscan.Environment, agentID, agentName, path string, 
 		projectDir   string
 		title        string
 		firstUser    string
+		lastMsg      string
+		lastRole     string
+		endStatus    string
+		decidedEnd   bool
 		createdAt    int64
 		lastActiveAt int64
 	)
@@ -778,6 +967,42 @@ func parsePiStyleMeta(env envscan.Environment, agentID, agentName, path string, 
 				title = name
 			}
 		}
+		if asString(rec["type"]) == "message" {
+			if msg := asMap(rec["message"]); msg != nil {
+				role := firstNonEmpty(asString(msg["role"]), "assistant")
+				if role == "toolResult" {
+					role = "tool"
+				}
+				if role == "user" || role == "assistant" || role == "tool" {
+					text := strings.TrimSpace(extractAnyText(msg["content"]))
+					if !decidedEnd {
+						if role == "tool" {
+							if asBool(msg["isError"]) {
+								endStatus = SessionStatusError
+							} else {
+								endStatus = SessionStatusToolPending
+							}
+							decidedEnd = true
+						} else if role == "user" && text != "" {
+							endStatus = SessionStatusWaitingReply
+							decidedEnd = true
+						} else if role == "assistant" {
+							if st := normalizeEndStatus(asString(msg["stopReason"])); st != SessionStatusUnknown {
+								endStatus = st
+								decidedEnd = true
+							} else if text != "" {
+								endStatus = SessionStatusCompleted
+								decidedEnd = true
+							}
+						}
+					}
+					if lastMsg == "" && text != "" {
+						lastMsg = text
+						lastRole = role
+					}
+				}
+			}
+		}
 	}
 
 	if sessionID == "" {
@@ -789,7 +1014,11 @@ func parsePiStyleMeta(env envscan.Environment, agentID, agentName, path string, 
 
 	meta := initSessionMeta(env, agentID, agentName, sessionID, agentID+"-jsonl")
 	meta.Title = firstNonEmpty(title, firstUser)
-	meta.Summary = firstNonEmpty(firstUser, title)
+	meta.Summary = firstNonEmpty(lastMsg, firstUser, title)
+	meta.FirstMessage = firstUser
+	meta.LastMessage = lastMsg
+	meta.LastMessageRole = lastRole
+	meta.EndStatus = endStatus
 	meta.ProjectDir = projectDir
 	meta.CreatedAt = createdAt
 	meta.LastActiveAt = lastActiveAt
@@ -825,7 +1054,11 @@ func loadPiStyleJSONL(meta SessionMeta) (SessionDetail, error) {
 				if strings.TrimSpace(content) != "" {
 					if role == "toolResult" || role == "tool" {
 						role = "tool"
-						blocks = append(blocks, buildToolResultBlock(asString(msgObj["toolCallId"]), "ok", content, 0))
+						status := "ok"
+						if asBool(msgObj["isError"]) {
+							status = "error"
+						}
+						blocks = append(blocks, buildToolResultBlock(asString(msgObj["toolCallId"]), status, content, 0))
 					} else {
 						blocks = append(blocks, SessionBlock{Type: BlockText, Text: content})
 					}
@@ -859,13 +1092,24 @@ func loadPiStyleJSONL(meta SessionMeta) (SessionDetail, error) {
 					blocks = []SessionBlock{buildToolResultBlock(asString(msgObj["toolCallId"]), status, out, 0)}
 				}
 			}
-			if len(blocks) > 0 {
+			var msgMeta *MessageMeta
+			if role == "assistant" {
+				mm := &MessageMeta{
+					Model:      asString(msgObj["model"]),
+					StopReason: asString(msgObj["stopReason"]),
+				}
+				if isNonEmptyMessageMeta(mm) {
+					msgMeta = mm
+				}
+			}
+			if len(blocks) > 0 || (msgMeta != nil && normalizeEndStatus(msgMeta.StopReason) != SessionStatusUnknown) {
 				messages = append(messages, SessionMessage{
 					ID:        asString(rec["id"]),
 					Role:      role,
 					Timestamp: ts,
 					Injected:  role == "system",
 					Blocks:    blocks,
+					Meta:      msgMeta,
 				})
 			}
 		case "compaction":
@@ -946,6 +1190,56 @@ func scanKimi(env envscan.Environment, cache *scanCache) []SessionMeta {
 					meta.ProjectDir = strFromMap(state, "cwd", "workDir")
 					meta.CreatedAt = parseTimestampMs(state["createdAt"])
 					meta.LastActiveAt = parseTimestampMs(state["updatedAt"])
+				}
+				if head, tail, werr := readHeadTailLines(wirePath, 16, 16); werr == nil {
+					for _, line := range head {
+						var rec map[string]any
+						if json.Unmarshal([]byte(line), &rec) != nil {
+							continue
+						}
+						rt := asString(rec["type"])
+						payload := asMap(rec["payload"])
+						if payload == nil {
+							payload = rec
+						}
+						if rt == "user" || rt == "user.message" || rt == "prompt" || asString(rec["role"]) == "user" {
+							if t := strings.TrimSpace(extractAnyText(firstNonNil(payload["content"], payload["text"], payload["prompt"]))); t != "" {
+								meta.FirstMessage = t
+								break
+							}
+						}
+					}
+					for i := len(tail) - 1; i >= 0; i-- {
+						var rec map[string]any
+						if json.Unmarshal([]byte(tail[i]), &rec) != nil {
+							continue
+						}
+						rt := asString(rec["type"])
+						payload := asMap(rec["payload"])
+						if payload == nil {
+							payload = rec
+						}
+						role := ""
+						switch {
+						case rt == "assistant" || rt == "assistant.message" || rt == "response" || asString(rec["role"]) == "assistant":
+							role = "assistant"
+						case rt == "user" || rt == "user.message" || rt == "prompt" || asString(rec["role"]) == "user":
+							role = "user"
+						}
+						if role == "" {
+							continue
+						}
+						if t := strings.TrimSpace(extractAnyText(firstNonNil(payload["content"], payload["text"], payload["prompt"]))); t != "" {
+							meta.LastMessage = t
+							meta.LastMessageRole = role
+							if role == "assistant" {
+								meta.EndStatus = SessionStatusCompleted
+							} else {
+								meta.EndStatus = SessionStatusWaitingReply
+							}
+							break
+						}
+					}
 				}
 				meta.ResumeCommand = "kimi --session " + QuoteShellArg(env, id)
 				fillFileMeta(&meta, wirePath)
@@ -1037,6 +1331,7 @@ func scanAider(env envscan.Environment, cache *scanCache) []SessionMeta {
 		meta.CreatedAt = sec.startedAt
 		meta.LastActiveAt = sec.startedAt
 		meta.MessageCount = len(sec.messages)
+		enrichMetaPreviewFromMessages(&meta, sec.messages)
 		meta.SourcePath = histPath
 		fillFileMeta(&meta, histPath)
 		results = append(results, meta)

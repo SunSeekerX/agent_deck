@@ -169,72 +169,192 @@ func formatSpineVerticalTitle(raw string, maxLines int) string {
 	return strings.Join(lines, "\n")
 }
 
-func (m *Module) cardHasExplicitAlert(hostSess *embeddedTermSession) bool {
-	tabs, _, _ := m.cardTabSessions(hostSess)
-	for _, s := range tabs {
-		if m.hasVisibleTerminalAlert(s) {
-			return true
+func (m *Module) cardTabSummary(hostSess *embeddedTermSession, sessByID map[string]*embeddedTermSession) (tabCount int, dispSess *embeddedTermSession, hasAlert bool) {
+	if hostSess == nil {
+		return 0, nil, false
+	}
+	g := m.codeWS.CardTabGroups[hostSess.ID]
+	if g == nil || len(g.Tabs) <= 1 {
+		return 1, hostSess, m.hasVisibleTerminalAlert(hostSess)
+	}
+	var lastSess *embeddedTermSession
+	for _, id := range g.Tabs {
+		var s *embeddedTermSession
+		if sessByID != nil {
+			s = sessByID[id]
+		} else {
+			s = m.workspaceFindSessionByID(id)
+		}
+		if s == nil {
+			continue
+		}
+		tabCount++
+		lastSess = s
+		if id == g.ActiveID {
+			dispSess = s
+		}
+		if !hasAlert && m.hasVisibleTerminalAlert(s) {
+			hasAlert = true
 		}
 	}
-	return false
+	if tabCount == 0 {
+		return 1, hostSess, m.hasVisibleTerminalAlert(hostSess)
+	}
+	if dispSess == nil {
+		dispSess = lastSess
+	}
+	return tabCount, dispSess, hasAlert
 }
 
-func (m *Module) renderStackSpineStrip(p uikit.Palette, key string, sess *embeddedTermSession, layerNum int, allowClose bool, onClick, onClose func()) {
-	if sess == nil {
-		return
+func (m *Module) cardHasExplicitAlert(hostSess *embeddedTermSession) bool {
+	_, _, hasAlert := m.cardTabSummary(hostSess, nil)
+	return hasAlert
+}
+
+type stackOccludedViewState struct {
+	layerNum      int
+	tabCount      int
+	titleAtBottom bool
+	hasAlert      bool
+	isWSL         bool
+	title         string
+	tail          string
+	dotColor      mygostyle.Color
+}
+
+func (m *Module) buildStackOccludedViewState(p uikit.Palette, host *embeddedTermSession, sessByID map[string]*embeddedTermSession, layerNum int, titleAtBottom, withTail bool) stackOccludedViewState {
+	if host == nil {
+		return stackOccludedViewState{dotColor: p.TextMuted}
 	}
-	tabs, _, dispSess := m.cardTabSessions(sess)
+	tabCount, dispSess, hasAlert := m.cardTabSummary(host, sessByID)
 	if dispSess == nil {
-		dispSess = sess
+		dispSess = host
 	}
-	hasAlert := m.cardHasExplicitAlert(sess)
-	bg := p.SurfaceSub
-	borderCol := p.BorderStrong
-	accentBar := p.Accent
-	envTag := "Win"
-	envBg, envFg := p.AccentSoft, p.Accent
-	if isSessionWSL(dispSess) {
-		accentBar = p.Cyan
-		envTag = "WSL"
-		envBg, envFg = p.CyanSoft, p.Cyan
+	tail := ""
+	if withTail {
+		if lines := terminalTailPreviewLines(dispSess, 1); len(lines) > 0 {
+			tail = lines[0]
+		}
 	}
-	if hasAlert {
-		borderCol = p.Warning.Alpha(0.55)
+	return stackOccludedViewState{
+		layerNum:      layerNum,
+		tabCount:      tabCount,
+		titleAtBottom: titleAtBottom,
+		hasAlert:      hasAlert,
+		isWSL:         isSessionWSL(dispSess),
+		title:         dispSess.displayTitle(),
+		tail:          tail,
+		dotColor:      m.workspaceTerminalStatusDot(p, dispSess),
 	}
+}
+
+func (m *Module) renderStackSpineStripReactive(p uikit.Palette, key string, allowClose bool, trackFn func(), resolve func() stackOccludedViewState, onClick, onClose func()) {
+	hovered := ui.NewSignal(false)
+	stateMemo := ui.NewMemo(func() stackOccludedViewState {
+		trackFn()
+		return resolve()
+	})
 
 	spine := ui.ButtonBase().Key(key).Style(
 		mygostyle.Width(stackSpineWidth), mygostyle.NoShrink(true), mygostyle.Height(mygostyle.Fill), mygostyle.Radius(8),
-		mygostyle.Background(bg), mygostyle.BorderWidth(1.2), mygostyle.BorderColor(borderCol),
-		mygostyle.Hover(mygostyle.Background(p.CardHover), mygostyle.BorderColor(p.AccentBorder)),
+		mygostyle.Background(func() mygostyle.Color {
+			if hovered.Get() {
+				return p.CardHover
+			}
+			return p.SurfaceSub
+		}),
+		mygostyle.BorderWidth(1.2),
+		mygostyle.BorderColor(func() mygostyle.Color {
+			if hovered.Get() {
+				return p.AccentBorder
+			}
+			if stateMemo.Get().hasAlert {
+				return p.Warning.Alpha(0.55)
+			}
+			return p.BorderStrong
+		}),
 		mygostyle.Overflow(mygostyle.Clip), mygostyle.Cursor(mygostyle.CursorPointer),
-	).Label(dispSess.displayTitle())
+	).Label(func() string {
+		if t := stateMemo.Get().title; t != "" {
+			return t
+		}
+		return key
+	})
+	spine.OnHover(hovered.Set)
 
 	spine.Children(func() {
 		ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.Padding(0), mygostyle.Align(mygostyle.Center)).Children(func() {
-
-			ui.Box().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(3), mygostyle.Background(accentBar), mygostyle.NoShrink(true))
+			ui.Box().Style(
+				mygostyle.Width(mygostyle.Fill), mygostyle.Height(3), mygostyle.NoShrink(true),
+				mygostyle.Background(func() mygostyle.Color {
+					if stateMemo.Get().isWSL {
+						return p.Cyan
+					}
+					return p.Accent
+				}),
+			)
 			ui.Column().Style(mygostyle.Grow(1), mygostyle.Width(mygostyle.Fill), mygostyle.Padding(7, 4, 6, 4), mygostyle.Gap(5), mygostyle.Align(mygostyle.Center)).Children(func() {
 				ui.Row().Style(mygostyle.Gap(3), mygostyle.Align(mygostyle.Center)).Children(func() {
-
-					ui.Box().Style(uikit.SizeAttr(6.5, 6.5), mygostyle.Radius(99), mygostyle.Background(m.workspaceTerminalStatusDot(p, dispSess)), mygostyle.NoShrink(true))
-
-					ui.Textf("#%d", layerNum).Style(mygostyle.FontSize(p.FS(9.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true))
+					ui.Box().Style(
+						uikit.SizeAttr(6.5, 6.5), mygostyle.Radius(99), mygostyle.NoShrink(true),
+						mygostyle.Background(func() mygostyle.Color {
+							return stateMemo.Get().dotColor
+						}),
+					)
+					ui.Text(func() string {
+						num := stateMemo.Get().layerNum
+						if num <= 0 {
+							return ""
+						}
+						return fmt.Sprintf("#%d", num)
+					}).Style(mygostyle.FontSize(p.FS(9.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true))
 				})
-				uikit.RenderTinyTag(p, envBg, envFg, envTag)
-				if len(tabs) > 1 {
-					uikit.RenderTinyTag(p, p.SurfaceSub, p.Accent, i18n.Tf("t_codews_card_tab_count", i18n.Args{"count": len(tabs)}))
-				}
-
-				if hasAlert {
-
+				ui.Box().Style(
+					mygostyle.Padding(1, 5), mygostyle.Radius(99), mygostyle.NoShrink(true),
+					mygostyle.Background(func() mygostyle.Color {
+						if stateMemo.Get().isWSL {
+							return p.CyanSoft
+						}
+						return p.AccentSoft
+					}),
+				).Children(func() {
+					ui.Text(func() string {
+						if stateMemo.Get().isWSL {
+							return "WSL"
+						}
+						return "Win"
+					}).Style(
+						mygostyle.FontSize(p.FS(9.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.SingleLine(true),
+						mygostyle.TextColor(func() mygostyle.Color {
+							if stateMemo.Get().isWSL {
+								return p.Cyan
+							}
+							return p.Accent
+						}),
+					)
+				})
+				ui.Show(func() bool {
+					return stateMemo.Get().tabCount > 1
+				}, func() {
+					ui.Box().Style(mygostyle.Padding(1, 5), mygostyle.Radius(99), mygostyle.Background(p.SurfaceSub), mygostyle.NoShrink(true)).Children(func() {
+						ui.Text(func() string {
+							return i18n.Tf("t_codews_card_tab_count", i18n.Args{"count": stateMemo.Get().tabCount})
+						}).Style(mygostyle.FontSize(p.FS(9.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.TextColor(p.Accent), mygostyle.SingleLine(true))
+					})
+				})
+				ui.Show(func() bool {
+					return stateMemo.Get().hasAlert
+				}, func() {
 					ui.Box().Style(uikit.SizeAttr(18, 18), mygostyle.Radius(99), mygostyle.Background(p.WarningSoft), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.Warning.Alpha(0.45)), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
-
 						ui.Icon(uikit.IconBell).Style(uikit.SizeAttr(10, 10), mygostyle.TextColor(p.Warning))
 					})
-				}
-
-				ui.Text(formatSpineVerticalTitle(dispSess.displayTitle(), 8)).
-					Style(mygostyle.FontSize(p.FS(11)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.Text), mygostyle.TextAlign(mygostyle.Center))
+				})
+				ui.Text(func() string {
+					if t := stateMemo.Get().title; t != "" {
+						return formatSpineVerticalTitle(t, 8)
+					}
+					return ""
+				}).Style(mygostyle.FontSize(p.FS(11)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.Text), mygostyle.TextAlign(mygostyle.Center))
 				ui.Spacer()
 				if allowClose {
 					cls := ui.ButtonBase().Key(key+"-cls").Style(
@@ -243,7 +363,6 @@ func (m *Module) renderStackSpineStrip(p uikit.Palette, key string, sess *embedd
 						mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer),
 					).Label(i18n.T("t_common_close"))
 					cls.Children(func() {
-
 						ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(9.5, 9.5), mygostyle.TextColor(p.TextMuted))
 					})
 					if onClose != nil {
@@ -259,72 +378,109 @@ func (m *Module) renderStackSpineStrip(p uikit.Palette, key string, sess *embedd
 	}
 }
 
-func (m *Module) renderStackCascadeOccludedContent(p uikit.Palette, key string, sess *embeddedTermSession, layerNum int, titleAtBottom bool, shell ui.Element, onClick, onClose func()) {
-	if sess == nil {
-		return
-	}
-	tabs, _, dispSess := m.cardTabSessions(sess)
-	if dispSess == nil {
-		dispSess = sess
-	}
-	hasAlert := m.cardHasExplicitAlert(sess)
-	bg := p.SurfaceSub
-	headBg := p.Card
-	borderCol := p.BorderStrong
-	sideCol := p.Accent
-	envTag := "Win"
-	envBg, envFg := p.AccentSoft, p.Accent
-	if isSessionWSL(dispSess) {
-		sideCol = p.Cyan
-		envTag = "WSL"
-		envBg, envFg = p.CyanSoft, p.Cyan
-	}
-	if hasAlert {
-		borderCol = p.Warning.Alpha(0.55)
-	}
+func (m *Module) renderStackCascadeOccludedReactive(p uikit.Palette, key string, shell ui.Element, trackFn func(), resolve func() stackOccludedViewState, onClick, onClose func()) {
+	hovered := ui.NewSignal(false)
+	stateMemo := ui.NewMemo(func() stackOccludedViewState {
+		trackFn()
+		return resolve()
+	})
 
 	shell.Style(
-		mygostyle.Radius(10), mygostyle.Background(bg), mygostyle.BorderWidth(1.2), mygostyle.BorderColor(borderCol),
-		mygostyle.Hover(mygostyle.BorderColor(p.AccentBorder)),
+		mygostyle.Radius(10), mygostyle.Background(p.SurfaceSub), mygostyle.BorderWidth(1.2),
+		mygostyle.BorderColor(func() mygostyle.Color {
+			if hovered.Get() {
+				return p.AccentBorder
+			}
+			if stateMemo.Get().hasAlert {
+				return p.Warning.Alpha(0.55)
+			}
+			return p.BorderStrong
+		}),
 		mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 6, Blur: 18, Spread: 0, Color: p.ShadowCard}),
 		mygostyle.Overflow(mygostyle.Clip), mygostyle.Cursor(mygostyle.CursorPointer),
-	).Label(dispSess.displayTitle())
+	).Label(func() string {
+		if t := stateMemo.Get().title; t != "" {
+			return t
+		}
+		return key
+	})
+	shell.OnHover(hovered.Set)
 
-	renderBar := func() {
+	renderBar := func(titleAtBottom bool) {
 		bwTop, bwBot := float32(0), float32(1)
 		if titleAtBottom {
 			bwTop, bwBot = 1, 0
 		}
 
-		ui.Row().Unselectable().Style(mygostyle.Height(stackCascadeStepY), mygostyle.NoShrink(true), mygostyle.Padding(0, 10), mygostyle.Gap(6), mygostyle.Align(mygostyle.Center), mygostyle.Background(headBg), mygostyle.BorderColor(p.Divider), mygostyle.BorderWidth(bwTop, 0, bwBot, 0)).Children(func() {
-
-			ui.Box().Style(uikit.SizeAttr(6.5, 6.5), mygostyle.Radius(99), mygostyle.Background(m.workspaceTerminalStatusDot(p, dispSess)), mygostyle.NoShrink(true))
-
-			ui.Textf("#%d", layerNum).Style(mygostyle.FontSize(p.FS(10)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true))
-			uikit.RenderTinyTag(p, envBg, envFg, envTag)
-			if len(tabs) > 1 {
-				uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.Tf("t_codews_card_tab_count", i18n.Args{"count": len(tabs)}))
-			}
-
-			ui.Text(dispSess.displayTitle()).Style(mygostyle.FontSize(p.FS(11.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.TextSecondary), mygostyle.MaxWidth(240), mygostyle.SingleLine(true))
-			if tail := terminalTailPreviewLines(dispSess, 1); len(tail) > 0 {
-
+		ui.Row().Unselectable().Style(mygostyle.Height(stackCascadeStepY), mygostyle.NoShrink(true), mygostyle.Padding(0, 10), mygostyle.Gap(6), mygostyle.Align(mygostyle.Center), mygostyle.Background(p.Card), mygostyle.BorderColor(p.Divider), mygostyle.BorderWidth(bwTop, 0, bwBot, 0)).Children(func() {
+			ui.Box().Style(
+				uikit.SizeAttr(6.5, 6.5), mygostyle.Radius(99), mygostyle.NoShrink(true),
+				mygostyle.Background(func() mygostyle.Color {
+					return stateMemo.Get().dotColor
+				}),
+			)
+			ui.Text(func() string {
+				num := stateMemo.Get().layerNum
+				if num <= 0 {
+					return ""
+				}
+				return fmt.Sprintf("#%d", num)
+			}).Style(mygostyle.FontSize(p.FS(10)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true))
+			ui.Box().Style(
+				mygostyle.Padding(1, 5), mygostyle.Radius(99), mygostyle.NoShrink(true),
+				mygostyle.Background(func() mygostyle.Color {
+					if stateMemo.Get().isWSL {
+						return p.CyanSoft
+					}
+					return p.AccentSoft
+				}),
+			).Children(func() {
+				ui.Text(func() string {
+					if stateMemo.Get().isWSL {
+						return "WSL"
+					}
+					return "Win"
+				}).Style(
+					mygostyle.FontSize(p.FS(9.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.SingleLine(true),
+					mygostyle.TextColor(func() mygostyle.Color {
+						if stateMemo.Get().isWSL {
+							return p.Cyan
+						}
+						return p.Accent
+					}),
+				)
+			})
+			ui.Show(func() bool {
+				return stateMemo.Get().tabCount > 1
+			}, func() {
+				ui.Box().Style(mygostyle.Padding(1, 5), mygostyle.Radius(99), mygostyle.Background(p.AccentSoft), mygostyle.NoShrink(true)).Children(func() {
+					ui.Text(func() string {
+						return i18n.Tf("t_codews_card_tab_count", i18n.Args{"count": stateMemo.Get().tabCount})
+					}).Style(mygostyle.FontSize(p.FS(9.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.TextColor(p.Accent), mygostyle.SingleLine(true))
+				})
+			})
+			ui.Text(func() string {
+				return stateMemo.Get().title
+			}).Style(mygostyle.FontSize(p.FS(11.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.TextSecondary), mygostyle.MaxWidth(240), mygostyle.SingleLine(true))
+			ui.Show(func() bool {
+				return stateMemo.Get().tail != ""
+			}, func() {
 				ui.Text("·").Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.TextColor(p.TextMuted), mygostyle.NoShrink(true))
-
-				ui.Text(tail[0]).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.Font(p.Mono()), mygostyle.FontWeight(mygostyle.Weight(p.MonoWeight())), mygostyle.TextColor(p.TextMuted), mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.SingleLine(true)).Direction(ui.LeftToRight)
-			} else {
-				ui.Spacer()
-			}
-			if hasAlert {
+			})
+			ui.Text(func() string {
+				return stateMemo.Get().tail
+			}).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.Font(p.Mono()), mygostyle.FontWeight(mygostyle.Weight(p.MonoWeight())), mygostyle.TextColor(p.TextMuted), mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.SingleLine(true)).Direction(ui.LeftToRight)
+			ui.Show(func() bool {
+				return stateMemo.Get().hasAlert
+			}, func() {
 				m.renderGentleAlertTag(p)
-			}
+			})
 			cls := ui.ButtonBase().Key(key+"-cls").Style(
 				uikit.SizeAttr(18, 18), mygostyle.Radius(4),
 				mygostyle.Hover(mygostyle.Background(p.DangerSoft)),
 				mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer),
 			).Label(i18n.T("t_common_close"))
 			cls.Children(func() {
-
 				ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(9.5, 9.5), mygostyle.TextColor(p.TextMuted))
 			})
 			if onClose != nil {
@@ -333,21 +489,24 @@ func (m *Module) renderStackCascadeOccludedContent(p uikit.Palette, key string, 
 		})
 	}
 
-	renderBody := func() {
+	sideColFn := func(alpha float32) func() mygostyle.Color {
+		return func() mygostyle.Color {
+			if stateMemo.Get().isWSL {
+				return p.Cyan.Alpha(alpha)
+			}
+			return p.Accent.Alpha(alpha)
+		}
+	}
+
+	renderBody := func(titleAtBottom bool) {
 		ui.Row().Style(mygostyle.Grow(1), mygostyle.Width(mygostyle.Fill), mygostyle.Align(mygostyle.Stretch)).Children(func() {
 			if titleAtBottom {
-
 				ui.Box().Style(mygostyle.Grow(1), mygostyle.Height(mygostyle.Fill), mygostyle.Background(p.Canvas.Alpha(0.35)))
-
-				ui.Box().Style(mygostyle.Width(stackCascadeStepX-3), mygostyle.Height(mygostyle.Fill), mygostyle.Background(sideCol.Alpha(0.06)), mygostyle.NoShrink(true))
-
-				ui.Box().Style(mygostyle.Width(3), mygostyle.Height(mygostyle.Fill), mygostyle.Background(sideCol.Alpha(0.75)), mygostyle.NoShrink(true))
+				ui.Box().Style(mygostyle.Width(stackCascadeStepX-3), mygostyle.Height(mygostyle.Fill), mygostyle.Background(sideColFn(0.06)), mygostyle.NoShrink(true))
+				ui.Box().Style(mygostyle.Width(3), mygostyle.Height(mygostyle.Fill), mygostyle.Background(sideColFn(0.75)), mygostyle.NoShrink(true))
 			} else {
-
-				ui.Box().Style(mygostyle.Width(3), mygostyle.Height(mygostyle.Fill), mygostyle.Background(sideCol.Alpha(0.75)), mygostyle.NoShrink(true))
-
-				ui.Box().Style(mygostyle.Width(stackCascadeStepX-3), mygostyle.Height(mygostyle.Fill), mygostyle.Background(sideCol.Alpha(0.06)), mygostyle.NoShrink(true))
-
+				ui.Box().Style(mygostyle.Width(3), mygostyle.Height(mygostyle.Fill), mygostyle.Background(sideColFn(0.75)), mygostyle.NoShrink(true))
+				ui.Box().Style(mygostyle.Width(stackCascadeStepX-3), mygostyle.Height(mygostyle.Fill), mygostyle.Background(sideColFn(0.06)), mygostyle.NoShrink(true))
 				ui.Box().Style(mygostyle.Grow(1), mygostyle.Height(mygostyle.Fill), mygostyle.Background(p.Canvas.Alpha(0.35)))
 			}
 		})
@@ -355,13 +514,17 @@ func (m *Module) renderStackCascadeOccludedContent(p uikit.Palette, key string, 
 
 	shell.Children(func() {
 		ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.MinHeight(0)).Children(func() {
-			if titleAtBottom {
-				renderBody()
-				renderBar()
-			} else {
-				renderBar()
-				renderBody()
-			}
+			ui.DynamicOn(func() bool {
+				return stateMemo.Get().titleAtBottom
+			}, func(atBottom bool) {
+				if atBottom {
+					renderBody(true)
+					renderBar(true)
+				} else {
+					renderBar(false)
+					renderBody(false)
+				}
+			})
 		})
 	})
 
@@ -1121,7 +1284,6 @@ func (m *Module) renderCardHeaderTabArea(p uikit.Palette, keyPrefix string, host
 		if !multi {
 			type singleCardTabKey struct {
 				sessID   string
-				title    string
 				isWSL    bool
 				renaming bool
 				locale   string
@@ -1140,7 +1302,6 @@ func (m *Module) renderCardHeaderTabArea(p uikit.Palette, keyPrefix string, host
 				}
 				return singleCardTabKey{
 					sessID:   activeSess.ID,
-					title:    activeSess.displayTitle(),
 					isWSL:    isSessionWSL(activeSess),
 					renaming: m.renamingWorkspaceTermAt(activeSess.ID, termRenameCard),
 					locale:   i18n.Active(),
@@ -1163,13 +1324,21 @@ func (m *Module) renderCardHeaderTabArea(p uikit.Palette, keyPrefix string, host
 						m.renderInlineRenameTermInput(p, keyPrefix+"-rn-"+activeSess.ID, activeSess, p.FS(11.5))
 					})
 				} else {
-					titleRow := ui.Row().Key(keyPrefix+"-stitle-"+activeSess.ID).Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Align(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer))
+					sid := activeSess.ID
+					titleRow := ui.Row().Key(keyPrefix+"-stitle-"+sid).Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Align(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer))
 					titleRow.Children(func() {
-						ui.Text(sk.title).Style(mygostyle.FontSize(p.FS(12)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.TextColor(p.Text), mygostyle.Grow(1), mygostyle.SingleLine(true))
+						ui.Text(func() string {
+							m.termRev.Track()
+							_ = m.dockRev.Get()
+							_ = m.canvasRev.Get()
+							if cur := m.workspaceFindSessionByID(sid); cur != nil {
+								return cur.displayTitle()
+							}
+							return ""
+						}).Style(mygostyle.FontSize(p.FS(12)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.TextColor(p.Text), mygostyle.Grow(1), mygostyle.SingleLine(true))
 					})
 					sTitleCtx := ui.Current()
 					sTitleDraggingOut := false
-					sid := activeSess.ID
 					titleRow.OnPointer(func(ev ui.PointerEvent) {
 						switch ev.Kind {
 						case ui.PointerPress:

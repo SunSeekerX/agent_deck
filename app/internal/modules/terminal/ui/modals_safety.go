@@ -156,8 +156,14 @@ func (m *Module) confirmPasteModal(singleLine bool) {
 		}
 	}
 	if pane != nil && pane.Term != nil {
-		pane.Term.Paste(payload)
-		pane.ViewHandle.Focus()
+		wire := payload
+		if !pane.kittyPasteMode.Load() {
+			wire = termkit.NormalizePasteForTerminalInput(wire)
+		}
+		if wire != "" {
+			pane.Term.Paste(wire)
+			pane.ViewHandle.Focus()
+		}
 	}
 }
 

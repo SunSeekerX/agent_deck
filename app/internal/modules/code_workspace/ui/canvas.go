@@ -483,8 +483,12 @@ func (m *Module) snapCanvasWindowIntoStack(winID string) {
 }
 
 func (m *Module) promoteCanvasStackCard(winID string) {
-	m.raiseCanvasWindow(winID)
-	m.markCanvasDirty()
+	uikit.BatchUI(func() {
+		m.raiseCanvasWindow(winID)
+		m.markCanvasDirty()
+		m.canvasRev.Bump()
+		m.termRev.Bump()
+	})
 	m.trackFeature(telemetry.CategorySwitch, "workspace.stack.select_layer", "workspace", map[string]string{"layout": "canvas"})
 }
 
@@ -751,12 +755,22 @@ func (m *Module) raiseCanvasWindow(id string) {
 	maxZ := m.canvasMaxZ()
 	for i := range cv.Windows {
 		if cv.Windows[i].ID == id {
-			if cv.Windows[i].Z < maxZ {
+			hasTieOrHigher := false
+			for j := range cv.Windows {
+				if j != i && cv.Windows[j].Z >= cv.Windows[i].Z {
+					hasTieOrHigher = true
+					break
+				}
+			}
+			if hasTieOrHigher {
 				cv.Windows[i].Z = maxZ + 1
 			}
+			changed := hasTieOrHigher || m.codeWS.CanvasFocusedWinID != id
 			m.codeWS.CanvasFocusedWinID = id
 			if cv.Windows[i].Kind == "term" && cv.Windows[i].StackGroup != "" {
-				m.codeWS.CanvasFocusedStack = cv.Windows[i].FolderID + "::" + cv.Windows[i].StackGroup
+				stackKey := cv.Windows[i].FolderID + "::" + cv.Windows[i].StackGroup
+				changed = changed || m.codeWS.CanvasFocusedStack != stackKey
+				m.codeWS.CanvasFocusedStack = stackKey
 			}
 			if cv.Windows[i].Kind == "term" && cv.Windows[i].SessionID != "" {
 				actID := cv.Windows[i].SessionID
@@ -768,14 +782,23 @@ func (m *Module) raiseCanvasWindow(id string) {
 						activeSess = activeSub
 					}
 				}
+				changed = changed || m.codeWS.ActiveTermID != actID || m.term.ActiveSessionID != actID
 				m.codeWS.ActiveTermID = actID
 				m.term.ActiveSessionID = actID
 				if activeSess != nil {
+					prevRadarRev := activeSess.RadarRevision
 					m.markSessionSeen(activeSess)
+					changed = changed || activeSess.RadarRevision != prevRadarRev
 					if ap := activeSess.activePane(); ap != nil {
 						ap.requestFocus()
 					}
 				}
+			}
+			if changed {
+				uikit.BatchUI(func() {
+					m.canvasRev.Bump()
+					m.termRev.Bump()
+				})
 			}
 			return
 		}
@@ -2041,427 +2064,664 @@ func (m *Module) computeCanvasStackGeom(stackKey string) canvasStackGeom {
 	}
 }
 
+type canvasStackStructItem struct {
+	pos           int
+	winID         string
+	sessID        string
+	sess          *embeddedTermSession
+	isCur         bool
+	titleAtBottom bool
+}
+
+type canvasStackStructSnap struct {
+	valid      bool
+	showBar    bool
+	style      codews.StackStyle
+	frontWinID string
+	frontZ     int
+	allWinIDs  []string
+	occWinIDs  []string
+	byWinID    map[string]canvasStackStructItem
+	sessByID   map[string]*embeddedTermSession
+}
+
+type canvasOccRect struct {
+	left   float32
+	top    float32
+	width  float32
+	height float32
+	z      int
+}
+
+type canvasStackPoseSnap struct {
+	valid      bool
+	stackX     float32
+	stackY     float32
+	totalW     float32
+	totalH     float32
+	frontLeftX float32
+	frontTopY  float32
+	stackW     float32
+	activeH    float32
+	occRects   map[string]canvasOccRect
+}
+
+type canvasPillViewState struct {
+	pos      int
+	title    string
+	tabCount int
+	isCur    bool
+	hasAlert bool
+	running  bool
+	lazy     bool
+	renaming bool
+	dotColor mygostyle.Color
+}
+
 func (m *Module) renderCanvasTerminalStack(p uikit.Palette, stackKey string, focusTracker *canvasFocusTracker) {
 	cv := &m.codeWS.Data.Canvas
 	poseSig := m.canvasPoseSignal()
 
+	// 结构快照仅随 canvasRev/dockRev 重算一次，不订阅 termRev/poseSig：
+	// 高频 Agent 标题微调与 60fps 平移缩放均 0 次扫描 cv.Windows，单卡片查询严格 O(1)。
+	structMemo := ui.NewMemoFunc(func() *canvasStackStructSnap {
+		m.canvasRev.Track()
+		_ = m.dockRev.Get()
+		g := m.computeCanvasStackGeom(stackKey)
+		if !g.valid {
+			return &canvasStackStructSnap{}
+		}
+		sessByID := make(map[string]*embeddedTermSession, len(m.term.Sessions))
+		for _, s := range m.term.Sessions {
+			if s != nil && s.ID != "" {
+				sessByID[s.ID] = s
+			}
+		}
+		snap := &canvasStackStructSnap{
+			valid:     true,
+			showBar:   g.showBar,
+			style:     g.style,
+			allWinIDs: make([]string, 0, len(g.memberIdx)),
+			byWinID:   make(map[string]canvasStackStructItem, len(g.memberIdx)),
+			sessByID:  sessByID,
+		}
+		if g.frontW != nil {
+			snap.frontWinID = g.frontW.ID
+			snap.frontZ = g.frontW.Z
+		}
+		for pos, wi := range g.memberIdx {
+			if wi < 0 || wi >= len(cv.Windows) {
+				continue
+			}
+			w := &cv.Windows[wi]
+			snap.allWinIDs = append(snap.allWinIDs, w.ID)
+			snap.byWinID[w.ID] = canvasStackStructItem{
+				pos:           pos,
+				winID:         w.ID,
+				sessID:        w.SessionID,
+				sess:          sessByID[w.SessionID],
+				isCur:         pos == g.activePos,
+				titleAtBottom: pos > g.activePos,
+			}
+		}
+		occStart, occEnd := g.vtStart, g.vtEnd
+		switch g.style {
+		case codews.StackStyleCascade:
+			occStart, occEnd = g.casStart, g.casEnd
+		case codews.StackStyleSpine:
+			occStart, occEnd = g.spStart, g.spEnd
+		}
+		snap.occWinIDs = make([]string, 0, max(0, occEnd-occStart))
+		for pos := occStart; pos < occEnd; pos++ {
+			if pos == g.activePos {
+				continue
+			}
+			wi := g.memberIdx[pos]
+			if wi >= 0 && wi < len(cv.Windows) && sessByID[cv.Windows[wi].SessionID] != nil {
+				snap.occWinIDs = append(snap.occWinIDs, cv.Windows[wi].ID)
+			}
+		}
+		return snap
+	}, func(_, _ *canvasStackStructSnap) bool { return false })
+
+	// 几何快照仅随 poseSig/canvasRev/dockRev 重算一次，不订阅 termRev，所有卡片几何绑定 O(1) 查表。
+	poseMemo := ui.NewMemoFunc(func() *canvasStackPoseSnap {
+		_ = poseSig.Get()
+		m.canvasRev.Track()
+		_ = m.dockRev.Get()
+		g := m.computeCanvasStackGeom(stackKey)
+		if !g.valid {
+			return &canvasStackPoseSnap{}
+		}
+		snap := &canvasStackPoseSnap{
+			valid:      true,
+			stackX:     g.stackX,
+			stackY:     g.stackY,
+			totalW:     g.totalW,
+			totalH:     g.totalH,
+			frontLeftX: g.frontLeftX,
+			frontTopY:  g.frontTopY,
+			stackW:     g.stackW,
+			activeH:    g.activeH,
+		}
+		switch g.style {
+		case codews.StackStyleCascade:
+			snap.occRects = make(map[string]canvasOccRect, max(0, g.casEnd-g.casStart))
+			for pos := g.casStart; pos < g.casEnd; pos++ {
+				if pos == g.activePos {
+					continue
+				}
+				wi := g.memberIdx[pos]
+				if wi < 0 || wi >= len(cv.Windows) {
+					continue
+				}
+				relPos := pos - g.casStart
+				z := 10 + relPos
+				if pos > g.activePos {
+					z = 90 - (pos - g.activePos)
+				}
+				snap.occRects[cv.Windows[wi].ID] = canvasOccRect{
+					left:   float32(relPos) * g.casStepX,
+					top:    g.barOffY + float32(relPos)*g.casStepY,
+					width:  g.stackW,
+					height: g.activeH,
+					z:      z,
+				}
+			}
+		case codews.StackStyleSpine:
+			snap.occRects = make(map[string]canvasOccRect, max(0, g.spEnd-g.spStart))
+			curX := float32(0)
+			for pos := g.spStart; pos < g.spEnd; pos++ {
+				if pos == g.activePos {
+					curX += g.stackW + stackSpineGap
+					continue
+				}
+				wi := g.memberIdx[pos]
+				if wi < 0 || wi >= len(cv.Windows) {
+					continue
+				}
+				snap.occRects[cv.Windows[wi].ID] = canvasOccRect{
+					left:   curX,
+					top:    g.barOffY,
+					width:  stackSpineWidth,
+					height: g.activeH,
+					z:      pos + 1,
+				}
+				curX += stackSpineWidth + stackSpineGap
+			}
+		default:
+			snap.occRects = make(map[string]canvasOccRect, max(0, g.vtEnd-g.vtStart))
+			curY := g.barOffY
+			for pos := g.vtStart; pos < g.vtEnd; pos++ {
+				if pos == g.activePos {
+					curY += g.activeH
+					continue
+				}
+				wi := g.memberIdx[pos]
+				if wi < 0 || wi >= len(cv.Windows) {
+					continue
+				}
+				snap.occRects[cv.Windows[wi].ID] = canvasOccRect{
+					left:   0,
+					top:    curY,
+					width:  g.stackW,
+					height: canvasStackStripH,
+					z:      pos + 1,
+				}
+				curY += canvasStackStripH
+			}
+		}
+		return snap
+	}, func(_, _ *canvasStackPoseSnap) bool { return false })
+
 	stackRoot := ui.Box().Key("cv-stack-"+stackKey).Style(
 		mygostyle.Position(mygostyle.Absolute),
-		mygostyle.Left(func() float32 {
-			_ = poseSig.Get()
-			m.canvasRev.Track()
-			return m.computeCanvasStackGeom(stackKey).stackX
-		}),
-		mygostyle.Top(func() float32 {
-			_ = poseSig.Get()
-			m.canvasRev.Track()
-			return m.computeCanvasStackGeom(stackKey).stackY
-		}),
-		mygostyle.Width(func() float32 {
-			_ = poseSig.Get()
-			m.canvasRev.Track()
-			return m.computeCanvasStackGeom(stackKey).totalW
-		}),
-		mygostyle.Height(func() float32 {
-			_ = poseSig.Get()
-			m.canvasRev.Track()
-			return m.computeCanvasStackGeom(stackKey).totalH
-		}),
+		mygostyle.Left(func() float32 { return poseMemo.Get().stackX }),
+		mygostyle.Top(func() float32 { return poseMemo.Get().stackY }),
+		mygostyle.Width(func() float32 { return poseMemo.Get().totalW }),
+		mygostyle.Height(func() float32 { return poseMemo.Get().totalH }),
 		mygostyle.ZIndex(func() int {
-			m.canvasRev.Track()
-			g := m.computeCanvasStackGeom(stackKey)
-			if g.frontW == nil {
+			st := structMemo.Get()
+			if !st.valid || st.frontWinID == "" {
 				return 10
 			}
-			return 10 + g.frontW.Z
+			return 10 + st.frontZ
 		}),
 	)
 
 	stackRoot.Children(func() {
 		// Layer bar: ScrollView mounted stably outside DynamicOn so promoting cards never resets horizontal scroll.
 		ui.Show(func() bool {
-			m.canvasRev.Track()
-			_ = m.termRev.Get()
-			g := m.computeCanvasStackGeom(stackKey)
-			return g.valid && g.showBar
+			st := structMemo.Get()
+			return st.valid && st.showBar
 		}, func() {
 			ui.ScrollView().Style(
 				mygostyle.Direction(mygostyle.Horizontal), mygostyle.Overflow(mygostyle.ScrollX),
 				mygostyle.Position(mygostyle.Absolute), mygostyle.Left(0), mygostyle.Top(0),
-				mygostyle.Width(func() float32 {
-					_ = poseSig.Get()
-					m.canvasRev.Track()
-					_ = m.termRev.Get()
-					return m.computeCanvasStackGeom(stackKey).totalW
-				}),
+				mygostyle.Width(func() float32 { return poseMemo.Get().totalW }),
 				mygostyle.Height(26), mygostyle.ZIndex(105),
 			).Key("cv-lbar-scr-" + stackKey).Children(func() {
-				type canvasLayerBarKey struct {
-					activePos int
-					hash      uint64
-					locale    string
-				}
-				ui.DynamicOn(func() canvasLayerBarKey {
-					m.canvasRev.Track()
-					_ = m.termRev.Get()
-					g := m.computeCanvasStackGeom(stackKey)
-					if !g.valid || !g.showBar {
-						return canvasLayerBarKey{}
-					}
-					h := uint64(fnvOffset64)
-					h = fnvMixInt(h, len(g.memberIdx))
-					h = fnvMixStr(h, m.codeWS.RenamingTermID)
-					h = fnvMixStr(h, m.codeWS.RenameTermLocation)
-					for _, wi := range g.memberIdx {
-						w := &cv.Windows[wi]
-						h = fnvMixStr(h, w.ID)
-						sess := m.workspaceFindSessionByID(w.SessionID)
-						if sess == nil {
-							continue
+				ui.Row().Key("cv-lbar-"+stackKey).Style(mygostyle.Height(24), mygostyle.Gap(4), mygostyle.Align(mygostyle.Center)).Children(func() {
+					// 按窗口 ID 键控的 ui.For + 单胶囊可比 Memo：
+					// 1) 列表本身仅订阅 structMemo（标题刷新 0 次分配/diff）；
+					// 2) 每个胶囊仅做 O(1) 查表，未变化胶囊由值相等 Memo 直接短路全部下游样式/文本绑定。
+					ui.For(func() []string {
+						st := structMemo.Get()
+						if !st.valid || !st.showBar {
+							return nil
 						}
-						tabs, _, dispSess := m.cardTabSessions(sess)
-						if dispSess == nil {
-							dispSess = sess
-						}
-						h = fnvMixStr(h, dispSess.ID)
-						h = fnvMixStr(h, dispSess.displayTitle())
-						h = fnvMixInt(h, len(tabs))
-						if dispSess.hasRunningPane() {
-							h = fnvMixInt(h, 1)
-						}
-						if dispSess.isLazyStandby() {
-							h = fnvMixInt(h, 2)
-						}
-						if m.cardHasExplicitAlert(sess) {
-							h = fnvMixInt(h, 4)
-						}
-					}
-					return canvasLayerBarKey{activePos: g.activePos, hash: h, locale: i18n.Active()}
-				}, func(_ canvasLayerBarKey) {
-					g := m.computeCanvasStackGeom(stackKey)
-					if !g.valid || !g.showBar {
-						return
-					}
-					ui.Row().Key("cv-lbar-"+stackKey).Style(mygostyle.Height(24), mygostyle.Gap(4), mygostyle.Align(mygostyle.Center)).Children(func() {
-						for pos, wi := range g.memberIdx {
-							w := &cv.Windows[wi]
-							wID := w.ID
-							sess := m.workspaceFindSessionByID(w.SessionID)
-							if sess == nil {
-								continue
+						return st.allWinIDs
+					}, func(id string) string { return id }, func(winID string) {
+						wID := winID
+						resolveDispUntracked := func() *embeddedTermSession {
+							st := ui.Untrack(func() *canvasStackStructSnap { return structMemo.Get() })
+							item, ok := st.byWinID[wID]
+							if !ok || item.sess == nil {
+								return nil
 							}
-							tabs, _, dispSess := m.cardTabSessions(sess)
+							_, _, dispSess := m.cardTabSessions(item.sess)
 							if dispSess == nil {
-								dispSess = sess
+								return item.sess
 							}
-							dispCopy := dispSess
-							hasAlert := m.cardHasExplicitAlert(sess)
-							isCur := pos == g.activePos
+							return dispSess
+						}
+						pillMemo := ui.NewMemo(func() canvasPillViewState {
+							st := structMemo.Get()
+							m.termRev.Track()
+							item, ok := st.byWinID[wID]
+							if !ok || item.sess == nil {
+								return canvasPillViewState{pos: -1, dotColor: p.TextMuted}
+							}
+							tabCount, dispSess, hasAlert := m.cardTabSummary(item.sess, st.sessByID)
+							if dispSess == nil {
+								dispSess = item.sess
+							}
+							return canvasPillViewState{
+								pos:      item.pos,
+								title:    dispSess.displayTitle(),
+								tabCount: tabCount,
+								isCur:    item.isCur,
+								hasAlert: hasAlert,
+								running:  dispSess.hasRunningPane(),
+								lazy:     dispSess.isLazyStandby(),
+								renaming: m.renamingWorkspaceTermAt(dispSess.ID, termRenameLayer),
+								dotColor: m.workspaceTerminalStatusDot(p, dispSess),
+							}
+						})
 
-							if m.renamingWorkspaceTermAt(dispCopy.ID, termRenameLayer) {
-								ui.Row().Key("cv-lpill-rn-"+wID).Style(mygostyle.Height(23), mygostyle.Width(145), mygostyle.Padding(0, 6), mygostyle.Radius(6), mygostyle.Background(p.Input), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.AccentBorder), mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
-									m.renderInlineRenameTermInput(p, "cv-lp-in-"+dispCopy.ID, dispCopy, p.FS(10))
-								})
-								continue
+						ui.DynamicOn(func() bool {
+							return pillMemo.Get().renaming
+						}, func(renaming bool) {
+							if renaming {
+								if disp := resolveDispUntracked(); disp != nil {
+									ui.Row().Key("cv-lpill-rn-"+wID).Style(mygostyle.Height(23), mygostyle.Width(145), mygostyle.Padding(0, 6), mygostyle.Radius(6), mygostyle.Background(p.Input), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.AccentBorder), mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
+										m.renderInlineRenameTermInput(p, "cv-lp-in-"+disp.ID, disp, p.FS(10))
+									})
+								}
+								return
 							}
 
-							pillAttrs := []mygostyle.Attr{
+							pillHovered := ui.NewSignal(false)
+							pill := ui.ButtonBase().Key("cv-lpill-" + wID).Style(
 								mygostyle.Height(23), mygostyle.Padding(0, 8), mygostyle.Radius(6),
 								mygostyle.Align(mygostyle.Center), mygostyle.Gap(4),
 								mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
 								mygostyle.BorderWidth(1),
-							}
-							if isCur {
-								pillAttrs = append(pillAttrs,
-									mygostyle.Background(p.Accent),
-									mygostyle.BorderColor(p.Accent),
-									mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 2, Blur: 6, Spread: 0, Color: p.Accent.Alpha(0.28)}),
-								)
-							} else if hasAlert {
-								pillAttrs = append(pillAttrs,
-									mygostyle.Background(p.Card),
-									mygostyle.BorderColor(p.Warning.Alpha(0.52)),
-									mygostyle.Hover(mygostyle.Background(p.CardHover), mygostyle.BorderColor(p.BorderStrong)),
-								)
-							} else {
-								pillAttrs = append(pillAttrs,
-									mygostyle.Background(p.Card.Alpha(0.88)),
-									mygostyle.BorderColor(p.Border),
-									mygostyle.Hover(mygostyle.Background(p.CardHover), mygostyle.BorderColor(p.BorderStrong)),
-								)
-							}
-
-							pill := ui.ButtonBase().Key("cv-lpill-" + wID).Style(pillAttrs...).Label(dispCopy.displayTitle())
+								mygostyle.Background(func() mygostyle.Color {
+									ps := pillMemo.Get()
+									if ps.isCur {
+										return p.Accent
+									}
+									if pillHovered.Get() {
+										return p.CardHover
+									}
+									if ps.hasAlert {
+										return p.Card
+									}
+									return p.Card.Alpha(0.88)
+								}),
+								mygostyle.BorderColor(func() mygostyle.Color {
+									ps := pillMemo.Get()
+									if ps.isCur {
+										return p.Accent
+									}
+									if pillHovered.Get() {
+										return p.BorderStrong
+									}
+									if ps.hasAlert {
+										return p.Warning.Alpha(0.52)
+									}
+									return p.Border
+								}),
+							).Label(func() string {
+								if t := pillMemo.Get().title; t != "" {
+									return t
+								}
+								return wID
+							})
+							pill.OnHover(pillHovered.Set)
 							pill.Children(func() {
-								if hasAlert && !isCur {
+								ui.Show(func() bool {
+									ps := pillMemo.Get()
+									return ps.hasAlert && !ps.isCur
+								}, func() {
 									ui.Icon(uikit.IconBell).Style(uikit.SizeAttr(9.5, 9.5), mygostyle.TextColor(p.Warning), mygostyle.NoShrink(true))
-								} else {
-									dotCol := m.workspaceTerminalStatusDot(p, dispCopy)
-									if dispCopy.isLazyStandby() {
-										dotCol = p.Accent.Alpha(0.65)
-									}
-									if isCur {
-										dotCol = p.AccentText
-										if !dispCopy.hasRunningPane() {
-											dotCol = p.AccentText.Alpha(0.55)
+								})
+								ui.Show(func() bool {
+									ps := pillMemo.Get()
+									return !ps.hasAlert || ps.isCur
+								}, func() {
+									ui.Box().Style(uikit.SizeAttr(5.5, 5.5), mygostyle.Radius(99), mygostyle.NoShrink(true), mygostyle.Background(func() mygostyle.Color {
+										ps := pillMemo.Get()
+										if ps.isCur {
+											if !ps.running {
+												return p.AccentText.Alpha(0.55)
+											}
+											return p.AccentText
 										}
+										if ps.lazy {
+											return p.Accent.Alpha(0.65)
+										}
+										return ps.dotColor
+									}))
+								})
+								ui.Text(func() string {
+									pos := pillMemo.Get().pos
+									if pos < 0 {
+										return ""
 									}
-									ui.Box().Style(uikit.SizeAttr(5.5, 5.5), mygostyle.Radius(99), mygostyle.Background(dotCol), mygostyle.NoShrink(true))
-								}
-								numCol := p.TextMuted
-								fg := p.TextSecondary
-								fw := 500
-								if isCur {
-									numCol = p.AccentText.Alpha(0.85)
-									fg = p.AccentText
-									fw = 700
-								} else if hasAlert {
-									numCol = p.Warning
-									fg = p.Text
-									fw = 600
-								}
-								ui.Textf("#%d", pos+1).Style(mygostyle.FontSize(p.FS(9.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(numCol), mygostyle.SingleLine(true))
-								ui.Text(dispCopy.displayTitle()).Style(mygostyle.FontSize(p.FS(10)), mygostyle.FontWeight(mygostyle.Weight(p.FW(fw))), mygostyle.TextColor(fg), mygostyle.MaxWidth(140), mygostyle.SingleLine(true))
-								if dispCopy.isLazyStandby() {
+									return fmt.Sprintf("#%d", pos+1)
+								}).Style(
+									mygostyle.FontSize(p.FS(9.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))),
+									mygostyle.FontFeatures("tnum"), mygostyle.SingleLine(true),
+									mygostyle.TextColor(func() mygostyle.Color {
+										ps := pillMemo.Get()
+										if ps.isCur {
+											return p.AccentText.Alpha(0.85)
+										}
+										if ps.hasAlert {
+											return p.Warning
+										}
+										return p.TextMuted
+									}),
+								)
+								ui.Text(func() string {
+									return pillMemo.Get().title
+								}).Style(
+									mygostyle.FontSize(p.FS(10)), mygostyle.MaxWidth(140), mygostyle.SingleLine(true),
+									mygostyle.FontWeight(func() mygostyle.Weight {
+										ps := pillMemo.Get()
+										if ps.isCur {
+											return mygostyle.Weight(p.FW(700))
+										}
+										if ps.hasAlert {
+											return mygostyle.Weight(p.FW(600))
+										}
+										return mygostyle.Weight(p.FW(500))
+									}),
+									mygostyle.TextColor(func() mygostyle.Color {
+										ps := pillMemo.Get()
+										if ps.isCur {
+											return p.AccentText
+										}
+										if ps.hasAlert {
+											return p.Text
+										}
+										return p.TextSecondary
+									}),
+								)
+								ui.Show(func() bool {
+									return pillMemo.Get().lazy
+								}, func() {
 									uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, i18n.T("t_term_lazy_badge"))
-								}
-								if len(tabs) > 1 {
-									if isCur {
-										uikit.RenderTinyTag(p, p.AccentText.Alpha(0.22), p.AccentText, i18n.Tf("t_codews_card_tab_count", i18n.Args{"count": len(tabs)}))
-									} else {
-										uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.Tf("t_codews_card_tab_count", i18n.Args{"count": len(tabs)}))
-									}
-								}
+								})
+								ui.Show(func() bool {
+									return pillMemo.Get().tabCount > 1
+								}, func() {
+									ui.Box().Style(
+										mygostyle.Padding(1, 5), mygostyle.Radius(99), mygostyle.NoShrink(true),
+										mygostyle.Background(func() mygostyle.Color {
+											if pillMemo.Get().isCur {
+												return p.AccentText.Alpha(0.22)
+											}
+											return p.AccentSoft
+										}),
+									).Children(func() {
+										ui.Text(func() string {
+											return i18n.Tf("t_codews_card_tab_count", i18n.Args{"count": pillMemo.Get().tabCount})
+										}).Style(
+											mygostyle.FontSize(p.FS(9.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.SingleLine(true),
+											mygostyle.TextColor(func() mygostyle.Color {
+												if pillMemo.Get().isCur {
+													return p.AccentText
+												}
+												return p.Accent
+											}),
+										)
+									})
+								})
 							})
 							pill.OnPointer(func(ev ui.PointerEvent) {
 								if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 {
 									uikit.Action(func() {
-										m.beginRenameWorkspaceTermAt(dispCopy, termRenameLayer)
+										if disp := resolveDispUntracked(); disp != nil {
+											m.beginRenameWorkspaceTermAt(disp, termRenameLayer)
+										}
 									})()
 								}
 							})
 							pill.OnClick(uikit.Action(func() {
 								m.promoteCanvasStackCard(wID)
-								if dispCopy.isLazyStandby() {
-									m.materializeLazySession(dispCopy)
+								if disp := resolveDispUntracked(); disp != nil && disp.isLazyStandby() {
+									m.materializeLazySession(disp)
 								}
 							}))
-						}
+						})
 					})
 				})
 			})
 		})
 
-		// Occluded cards (pure chrome, zero live PTY views)
-		type canvasOccludedKey struct {
-			valid     bool
-			style     codews.StackStyle
-			activePos int
-			stackW    int
-			activeH   int
-			barOffY   int
-			hash      uint64
-			locale    string
+		// Occluded cards (pure chrome, zero live PTY views; keyed by winID with O(1) snapshot & value-memoized state)
+		type canvasOccludedModeKey struct {
+			valid bool
+			style codews.StackStyle
 		}
-		ui.DynamicOn(func() canvasOccludedKey {
-			_ = poseSig.Get()
-			m.canvasRev.Track()
-			_ = m.termRev.Get()
-			_ = m.dockRev.Get()
-			g := m.computeCanvasStackGeom(stackKey)
-			if !g.valid {
-				return canvasOccludedKey{}
+		ui.DynamicOn(func() canvasOccludedModeKey {
+			st := structMemo.Get()
+			if !st.valid {
+				return canvasOccludedModeKey{}
 			}
-			h := uint64(fnvOffset64)
-			h = fnvMixInt(h, len(g.memberIdx))
-			for pos, wi := range g.memberIdx {
-				if pos == g.activePos {
-					continue
-				}
-				w := &cv.Windows[wi]
-				h = fnvMixStr(h, w.ID)
-				sess := m.workspaceFindSessionByID(w.SessionID)
-				if sess == nil {
-					continue
-				}
-				h = fnvMixStr(h, sess.displayTitle())
-				if sess.hasRunningPane() {
-					h = fnvMixInt(h, 1)
-				}
-				if m.cardHasExplicitAlert(sess) {
-					h = fnvMixInt(h, 2)
-				}
-				tabs, _, _ := m.cardTabSessions(sess)
-				h = fnvMixInt(h, len(tabs))
-				if g.style != codews.StackStyleCascade && g.style != codews.StackStyleSpine {
-					if tail := terminalTailPreviewLines(sess, 1); len(tail) > 0 {
-						h = fnvMixStr(h, tail[0])
-					}
-				}
-			}
-			return canvasOccludedKey{
-				valid:     true,
-				style:     g.style,
-				activePos: g.activePos,
-				stackW:    int(g.stackW + 0.5),
-				activeH:   int(g.activeH + 0.5),
-				barOffY:   int(g.barOffY + 0.5),
-				hash:      h,
-				locale:    i18n.Active(),
-			}
-		}, func(ok canvasOccludedKey) {
+			return canvasOccludedModeKey{valid: true, style: st.style}
+		}, func(ok canvasOccludedModeKey) {
 			if !ok.valid {
 				return
 			}
-			g := m.computeCanvasStackGeom(stackKey)
-			if !g.valid {
-				return
+			resolveOccState := func(wID string, withTail bool) stackOccludedViewState {
+				st := structMemo.Get()
+				item, exists := st.byWinID[wID]
+				if !exists || item.sess == nil {
+					return stackOccludedViewState{dotColor: p.TextMuted}
+				}
+				return m.buildStackOccludedViewState(p, item.sess, st.sessByID, item.pos+1, item.titleAtBottom, withTail)
 			}
-			switch g.style {
+			trackOcc := func() {
+				_ = structMemo.Get()
+				m.termRev.Track()
+			}
+			switch ok.style {
 			case codews.StackStyleCascade:
-				for pos := g.casStart; pos < g.casEnd; pos++ {
-					if pos == g.activePos {
-						continue
+				ui.For(func() []string {
+					st := structMemo.Get()
+					if !st.valid {
+						return nil
 					}
-					wi := g.memberIdx[pos]
-					relPos := pos - g.casStart
-					w := &cv.Windows[wi]
-					wID := w.ID
-					sess := m.workspaceFindSessionByID(w.SessionID)
-					if sess == nil {
-						continue
-					}
-					w.Title = sess.displayTitle()
-					titleAtBottom := pos > g.activePos
-					z := 10 + pos - g.casStart
-					if pos > g.activePos {
-						z = 90 - (pos - g.activePos)
-					}
-
-					shell := ui.ButtonBase().Key("cv-cas-"+wID).Style(mygostyle.Position(mygostyle.Absolute), mygostyle.Left(float32(relPos)*g.casStepX), mygostyle.Top(g.barOffY+float32(relPos)*g.casStepY), mygostyle.Width(g.stackW), mygostyle.Height(g.activeH), mygostyle.ZIndex(z))
-					m.renderStackCascadeOccludedContent(p, "cv-cas-"+wID, sess, pos+1, titleAtBottom, shell,
+					return st.occWinIDs
+				}, func(id string) string { return id }, func(winID string) {
+					wID := winID
+					shell := ui.ButtonBase().Key("cv-cas-"+wID).Style(
+						mygostyle.Position(mygostyle.Absolute),
+						mygostyle.Left(func() float32 { return poseMemo.Get().occRects[wID].left }),
+						mygostyle.Top(func() float32 { return poseMemo.Get().occRects[wID].top }),
+						mygostyle.Width(func() float32 { return poseMemo.Get().occRects[wID].width }),
+						mygostyle.Height(func() float32 { return poseMemo.Get().occRects[wID].height }),
+						mygostyle.ZIndex(func() int { return poseMemo.Get().occRects[wID].z }),
+					)
+					m.renderStackCascadeOccludedReactive(p, "cv-cas-"+wID, shell, trackOcc,
+						func() stackOccludedViewState { return resolveOccState(wID, true) },
 						func() { m.promoteCanvasStackCard(wID) },
 						func() { m.requestRemoveCanvasWindow(wID) },
 					)
-				}
+				})
 
 			case codews.StackStyleSpine:
-				curX := float32(0)
-				for pos := g.spStart; pos < g.spEnd; pos++ {
-					if pos == g.activePos {
-						curX += g.stackW + stackSpineGap
-						continue
+				ui.For(func() []string {
+					st := structMemo.Get()
+					if !st.valid {
+						return nil
 					}
-					wi := g.memberIdx[pos]
-					w := &cv.Windows[wi]
-					wID := w.ID
-					sess := m.workspaceFindSessionByID(w.SessionID)
-					if sess == nil {
-						continue
-					}
-					w.Title = sess.displayTitle()
-
-					spBox := ui.Box().Key("cv-sp-wrap-"+wID).Style(mygostyle.Position(mygostyle.Absolute), mygostyle.Left(curX), mygostyle.Top(g.barOffY), mygostyle.Width(stackSpineWidth), mygostyle.Height(g.activeH), mygostyle.ZIndex(pos+1))
+					return st.occWinIDs
+				}, func(id string) string { return id }, func(winID string) {
+					wID := winID
+					spBox := ui.Box().Key("cv-sp-wrap-"+wID).Style(
+						mygostyle.Position(mygostyle.Absolute),
+						mygostyle.Left(func() float32 { return poseMemo.Get().occRects[wID].left }),
+						mygostyle.Top(func() float32 { return poseMemo.Get().occRects[wID].top }),
+						mygostyle.Width(stackSpineWidth),
+						mygostyle.Height(func() float32 { return poseMemo.Get().occRects[wID].height }),
+						mygostyle.ZIndex(func() int { return poseMemo.Get().occRects[wID].z }),
+					)
 					spBox.Children(func() {
-						m.renderStackSpineStrip(p, "cv-sp-"+wID, sess, pos+1, true,
+						m.renderStackSpineStripReactive(p, "cv-sp-"+wID, true, trackOcc,
+							func() stackOccludedViewState { return resolveOccState(wID, false) },
 							func() { m.promoteCanvasStackCard(wID) },
 							func() { m.requestRemoveCanvasWindow(wID) },
 						)
 					})
-					curX += stackSpineWidth + stackSpineGap
-				}
+				})
 
 			default:
-				curY := g.barOffY
-				for pos := g.vtStart; pos < g.vtEnd; pos++ {
-					if pos == g.activePos {
-						curY += g.activeH
-						continue
+				ui.For(func() []string {
+					st := structMemo.Get()
+					if !st.valid {
+						return nil
 					}
-					wi := g.memberIdx[pos]
-					w := &cv.Windows[wi]
-					wID := w.ID
-					sess := m.workspaceFindSessionByID(w.SessionID)
-					if sess == nil {
-						continue
-					}
-					w.Title = sess.displayTitle()
-					hasAlert := m.cardHasExplicitAlert(sess)
-					bg := p.SurfaceSub
-					borderCol := p.BorderStrong
-					if hasAlert {
-						borderCol = p.Warning.Alpha(0.52)
-					}
-
+					return st.occWinIDs
+				}, func(id string) string { return id }, func(winID string) {
+					wID := winID
+					stateMemo := ui.NewMemo(func() stackOccludedViewState {
+						trackOcc()
+						return resolveOccState(wID, true)
+					})
+					hovered := ui.NewSignal(false)
 					strip := ui.ButtonBase().Key("cv-strip-"+wID).Style(
-						mygostyle.Position(mygostyle.Absolute), mygostyle.Left(0), mygostyle.Top(curY),
-						mygostyle.Width(g.stackW), mygostyle.Height(canvasStackStripH), mygostyle.Padding(0, 10),
-						mygostyle.Radius(8), mygostyle.Background(bg), mygostyle.BorderWidth(1.2), mygostyle.BorderColor(borderCol),
-						mygostyle.Hover(mygostyle.Background(p.CardHover), mygostyle.BorderColor(p.AccentBorder)),
-						mygostyle.Align(mygostyle.Center), mygostyle.Gap(6), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.ZIndex(pos+1),
-					).Label(w.Title)
+						mygostyle.Position(mygostyle.Absolute), mygostyle.Left(0),
+						mygostyle.Top(func() float32 { return poseMemo.Get().occRects[wID].top }),
+						mygostyle.Width(func() float32 { return poseMemo.Get().occRects[wID].width }),
+						mygostyle.Height(canvasStackStripH), mygostyle.Padding(0, 10),
+						mygostyle.Radius(8),
+						mygostyle.Background(func() mygostyle.Color {
+							if hovered.Get() {
+								return p.CardHover
+							}
+							return p.SurfaceSub
+						}),
+						mygostyle.BorderWidth(1.2),
+						mygostyle.BorderColor(func() mygostyle.Color {
+							if hovered.Get() {
+								return p.AccentBorder
+							}
+							if stateMemo.Get().hasAlert {
+								return p.Warning.Alpha(0.52)
+							}
+							return p.BorderStrong
+						}),
+						mygostyle.Align(mygostyle.Center), mygostyle.Gap(6), mygostyle.Cursor(mygostyle.CursorPointer),
+						mygostyle.ZIndex(func() int { return poseMemo.Get().occRects[wID].z }),
+					).Label(func() string {
+						if t := stateMemo.Get().title; t != "" {
+							return t
+						}
+						return wID
+					})
+					strip.OnHover(hovered.Set)
 					strip.Children(func() {
-						ui.Box().Style(uikit.SizeAttr(6.5, 6.5), mygostyle.Radius(99), mygostyle.Background(m.workspaceTerminalStatusDot(p, sess)), mygostyle.NoShrink(true))
-						ui.Textf("#%d", pos+1).Style(mygostyle.FontSize(p.FS(10)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true))
-						if isSessionWSL(sess) {
-							uikit.RenderTinyTag(p, p.CyanSoft, p.Cyan, "WSL")
-						} else {
-							uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, "Win")
-						}
-						ui.Text(w.Title).Style(mygostyle.FontSize(p.FS(11.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.TextSecondary), mygostyle.MaxWidth(220), mygostyle.SingleLine(true))
-						if tail := terminalTailPreviewLines(sess, 1); len(tail) > 0 {
+						ui.Box().Style(
+							uikit.SizeAttr(6.5, 6.5), mygostyle.Radius(99), mygostyle.NoShrink(true),
+							mygostyle.Background(func() mygostyle.Color { return stateMemo.Get().dotColor }),
+						)
+						ui.Text(func() string {
+							num := stateMemo.Get().layerNum
+							if num <= 0 {
+								return ""
+							}
+							return fmt.Sprintf("#%d", num)
+						}).Style(mygostyle.FontSize(p.FS(10)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true))
+						ui.Box().Style(
+							mygostyle.Padding(1, 5), mygostyle.Radius(99), mygostyle.NoShrink(true),
+							mygostyle.Background(func() mygostyle.Color {
+								if stateMemo.Get().isWSL {
+									return p.CyanSoft
+								}
+								return p.AccentSoft
+							}),
+						).Children(func() {
+							ui.Text(func() string {
+								if stateMemo.Get().isWSL {
+									return "WSL"
+								}
+								return "Win"
+							}).Style(
+								mygostyle.FontSize(p.FS(9.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.SingleLine(true),
+								mygostyle.TextColor(func() mygostyle.Color {
+									if stateMemo.Get().isWSL {
+										return p.Cyan
+									}
+									return p.Accent
+								}),
+							)
+						})
+						ui.Text(func() string {
+							return stateMemo.Get().title
+						}).Style(mygostyle.FontSize(p.FS(11.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.TextSecondary), mygostyle.MaxWidth(220), mygostyle.SingleLine(true))
+						ui.Show(func() bool {
+							return stateMemo.Get().tail != ""
+						}, func() {
 							ui.Text("·").Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.TextColor(p.TextMuted), mygostyle.NoShrink(true))
-							ui.Text(tail[0]).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.Font(p.Mono()), mygostyle.FontWeight(mygostyle.Weight(p.MonoWeight())), mygostyle.TextColor(p.TextMuted), mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.SingleLine(true)).Direction(ui.LeftToRight)
-						} else {
-							ui.Spacer()
-						}
-						if hasAlert {
+						})
+						ui.Text(func() string {
+							return stateMemo.Get().tail
+						}).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.Font(p.Mono()), mygostyle.FontWeight(mygostyle.Weight(p.MonoWeight())), mygostyle.TextColor(p.TextMuted), mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.SingleLine(true)).Direction(ui.LeftToRight)
+						ui.Show(func() bool {
+							return stateMemo.Get().hasAlert
+						}, func() {
 							m.renderGentleAlertTag(p)
-						}
+						})
 					})
 					strip.OnClick(uikit.Action(func() {
 						m.promoteCanvasStackCard(wID)
 					}))
-					curY += canvasStackStripH
-				}
+				})
 			}
 		})
 
 		// Active front card: mounted stably per front window ID
 		ui.DynamicOn(func() string {
-			m.canvasRev.Track()
-			_ = m.termRev.Get()
-			g := m.computeCanvasStackGeom(stackKey)
-			if !g.valid || g.frontW == nil {
+			st := structMemo.Get()
+			if !st.valid {
 				return ""
 			}
-			return g.frontW.ID
+			return st.frontWinID
 		}, func(frontWinID string) {
 			if frontWinID == "" {
 				return
 			}
 			frontBox := ui.Box().Key("cv-win-"+frontWinID).Style(
 				mygostyle.Position(mygostyle.Absolute),
-				mygostyle.Left(func() float32 {
-					_ = poseSig.Get()
-					m.canvasRev.Track()
-					return m.computeCanvasStackGeom(stackKey).frontLeftX
-				}),
-				mygostyle.Top(func() float32 {
-					_ = poseSig.Get()
-					m.canvasRev.Track()
-					return m.computeCanvasStackGeom(stackKey).frontTopY
-				}),
-				mygostyle.Width(func() float32 {
-					_ = poseSig.Get()
-					m.canvasRev.Track()
-					return m.computeCanvasStackGeom(stackKey).stackW
-				}),
-				mygostyle.Height(func() float32 {
-					_ = poseSig.Get()
-					m.canvasRev.Track()
-					return m.computeCanvasStackGeom(stackKey).activeH
-				}),
+				mygostyle.Left(func() float32 { return poseMemo.Get().frontLeftX }),
+				mygostyle.Top(func() float32 { return poseMemo.Get().frontTopY }),
+				mygostyle.Width(func() float32 { return poseMemo.Get().stackW }),
+				mygostyle.Height(func() float32 { return poseMemo.Get().activeH }),
 				mygostyle.Radius(10), mygostyle.Background(p.Canvas), mygostyle.BorderWidth(1.4),
 				mygostyle.BorderColor(func() mygostyle.Color {
 					m.canvasRev.Track()
@@ -2553,6 +2813,11 @@ func (m *Module) renderCanvasTerminalStack(p uikit.Palette, stackKey string, foc
 						}))
 						menu.Item(i18n.T("t_terminal_copy_all_short")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(uikit.Action(func() {
 							m.copyEmbeddedSessionAllText(g.activeSub)
+						}))
+						menu.Item(i18n.T("t_term_act_paste_image_path")).Icon(uikit.MenuIconForSVG(uikit.IconImage)).OnClick(uikit.Action(func() {
+							if g.activeSub != nil {
+								m.pasteEmbeddedTerminalClipboardImageChoosePath(g.activeSub.activePane())
+							}
 						}))
 						menu.Separator()
 						menu.Item(i18n.T("t_common_close")).Icon(uikit.MenuIconForSVG(uikit.IconClose)).Danger().OnClick(uikit.Action(func() {
@@ -2909,6 +3174,11 @@ func (m *Module) renderCanvasFreeWindow(p uikit.Palette, winID string, focusTrac
 					}))
 					menu.Item(i18n.T("t_terminal_copy_all_short")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(uikit.Action(func() {
 						m.copyEmbeddedSessionAllText(activeSub)
+					}))
+					menu.Item(i18n.T("t_term_act_paste_image_path")).Icon(uikit.MenuIconForSVG(uikit.IconImage)).OnClick(uikit.Action(func() {
+						if activeSub != nil {
+							m.pasteEmbeddedTerminalClipboardImageChoosePath(activeSub.activePane())
+						}
 					}))
 					menu.Separator()
 					menu.Item(i18n.T("t_common_close")).Icon(uikit.MenuIconForSVG(uikit.IconClose)).Danger().OnClick(uikit.Action(func() {

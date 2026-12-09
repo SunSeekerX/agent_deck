@@ -227,30 +227,32 @@ func (m *Module) renderTerminalGridCell(p uikit.Palette, sess *terminalSession, 
 			return
 		}
 		if ap.Term != nil {
-			tv := termtheme.RenderTerminalView(
+			termtheme.RenderTerminalViewWithMount(
 				"tview-"+ap.ID, ap.Term, &ap.ViewHandle,
 				m.cfg().Terminal, m.activeTerminalForeground(p.Dark), p.Dark,
 				ap.ScrollbarTracker, &m.scrollbarThemeCache,
 				func(host ui.Element) {
 					host.Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill))
 				},
+				func(tv ui.Element) {
+					firstFocus := true
+					ui.Watch(tv.Focused, func(focused, _ bool) {
+						if firstFocus {
+							firstFocus = false
+							return
+						}
+						if !focused {
+							return
+						}
+						changed := m.ws.ActiveSessionID != sess.ID || sess.NeedsAttention
+						m.ws.ActiveSessionID = sess.ID
+						m.MarkSessionSeen(sess)
+						if changed {
+							m.bumpSessionsAndChrome()
+						}
+					})
+				},
 			)
-			firstFocus := true
-			ui.Watch(tv.Focused, func(focused, _ bool) {
-				if firstFocus {
-					firstFocus = false
-					return
-				}
-				if !focused {
-					return
-				}
-				changed := m.ws.ActiveSessionID != sess.ID || sess.NeedsAttention
-				m.ws.ActiveSessionID = sess.ID
-				m.MarkSessionSeen(sess)
-				if changed {
-					m.bumpSessionsAndChrome()
-				}
-			})
 			return
 		}
 		m.renderDemoTerminalCanvas(p, ap)

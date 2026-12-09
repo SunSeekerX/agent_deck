@@ -1200,6 +1200,84 @@ func (r *CommandHistoryRing) LastCommandOutput() string {
 	return string(src)
 }
 
+// HasLastCommandOutput 以 O(1) 零分配判断是否存在最近一条命令的输出尾文本。
+func (r *CommandHistoryRing) HasLastCommandOutput() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.phase == cmdPhaseRunning && len(r.activeOut) > 0 {
+		return true
+	}
+	return len(r.lastOut) > 0
+}
+
+// LatestCommand 返回当前正在执行或最近一次已执行的命令文本及是否处于执行中状态（O(1) 零切片分配）。
+func (r *CommandHistoryRing) LatestCommand() (cmd string, running bool) {
+	if r == nil {
+		return "", false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.phase == cmdPhaseRunning {
+		if c := strings.TrimSpace(r.currentCommand); c != "" {
+			return c, true
+		}
+	}
+	if r.count <= 0 || len(r.ring) == 0 {
+		return "", false
+	}
+	limit := len(r.ring)
+	for i := 0; i < r.count; i++ {
+		idx := (r.writeIdx - 1 - i) % limit
+		if idx < 0 {
+			idx += limit
+		}
+		if c := strings.TrimSpace(r.ring[idx].Command); c != "" {
+			return c, false
+		}
+	}
+	return "", false
+}
+
+// MarkProcessExited 在终端底层进程退出时收尾未闭合的 OSC 133 执行态（例如执行 exit 或进程被终止前未发出 133;D），
+// 防止命令历史永久停留在 cmdPhaseRunning 并导致界面误显运行中状态。
+func (r *CommandHistoryRing) MarkProcessExited(exitCode int) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ensureInitLocked()
+
+	now := time.Now()
+	r.lastExit = exitCode
+	r.hasLastExit = true
+
+	if r.phase == cmdPhaseRunning {
+		r.flushCleanerLocked()
+		r.commitActiveOutputLocked()
+		c := exitCode
+		started := r.currentStart
+		if started.IsZero() {
+			started = now
+		}
+		if strings.TrimSpace(r.currentCommand) != "" {
+			r.pushMarkLocked(CommandMark{
+				Command:    r.currentCommand,
+				ExitCode:   &c,
+				StartedAt:  started,
+				FinishedAt: now,
+			})
+		}
+	}
+	r.phase = cmdPhaseIdle
+	r.cmdBuf = r.cmdBuf[:0]
+	r.currentCommand = ""
+	r.cleaner.reset()
+}
+
 // LastExitCode 返回最近一次捕获到的命令退出码及是否存在有效退出码。
 func (r *CommandHistoryRing) LastExitCode() (int, bool) {
 	if r == nil {

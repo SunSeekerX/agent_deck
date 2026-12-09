@@ -439,7 +439,8 @@ func (h *Hub) RebuildSearchIndex() (beforeBytes, afterBytes int64, err error) {
 		rows, qerr := db.Query(`
 			SELECT
 				session_key, agent_id, agent_name, env_id, env_label, session_id,
-				title, summary, project_dir, model, created_at, last_active_at,
+				title, summary, first_message, last_message, last_message_role, end_status, meta_ver,
+				project_dir, model, created_at, last_active_at,
 				message_count, total_input_tokens, total_output_tokens,
 				source_path, source_size, source_mtime, resume_command, format
 			FROM sessions_meta
@@ -451,20 +452,38 @@ func (h *Hub) RebuildSearchIndex() (beforeBytes, afterBytes int64, err error) {
 				var r SessionMirrorRow
 				if rows.Scan(
 					&r.Key, &r.AgentID, &r.AgentName, &r.EnvID, &r.EnvLabel, &r.SessionID,
-					&r.Title, &r.Summary, &r.ProjectDir, &r.Model, &r.CreatedAt, &r.LastActiveAt,
+					&r.Title, &r.Summary, &r.FirstMessage, &r.LastMessage, &r.LastMessageRole, &r.EndStatus, &r.MetaVersion,
+					&r.ProjectDir, &r.Model, &r.CreatedAt, &r.LastActiveAt,
 					&r.MessageCount, &r.TotalInputTokens, &r.TotalOutputTokens,
 					&r.SourcePath, &r.SourceSize, &r.SourceMtime, &r.ResumeCommand, &r.Format,
 				) != nil {
 					continue
 				}
 				mirrors = append(mirrors, r)
+				summaryParts := make([]string, 0, 3)
+				for _, part := range [...]string{r.Summary, r.FirstMessage, r.LastMessage} {
+					t := strings.TrimSpace(part)
+					if t == "" {
+						continue
+					}
+					dup := false
+					for _, prev := range summaryParts {
+						if prev == t {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						summaryParts = append(summaryParts, t)
+					}
+				}
 				docs = append(docs, SearchDoc{
 					Key:          r.Key,
 					DocType:      "session",
 					AgentID:      r.AgentID,
 					EnvID:        r.EnvID,
 					Title:        r.Title,
-					Summary:      r.Summary,
+					Summary:      strings.Join(summaryParts, "\n"),
 					ProjectDir:   r.ProjectDir,
 					PreserveBody: true,
 				})

@@ -8,7 +8,7 @@ import (
 
 	appcfg "agent_deck/internal/core/config"
 	termkit "agent_deck/internal/drivers/terminal/kit"
-	"github.com/egoist/mygo/plugins/terminal"
+	"agent_deck/internal/drivers/terminal/native"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )

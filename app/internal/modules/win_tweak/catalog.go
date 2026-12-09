@@ -136,12 +136,88 @@ func LocalizeCuratedSoftware(src CuratedSoftware) CuratedSoftware {
 	if len(src.RegHints) > 0 {
 		dst.RegHints = append([]string(nil), src.RegHints...)
 	}
+	if len(src.RegPublisherHints) > 0 {
+		dst.RegPublisherHints = append([]string(nil), src.RegPublisherHints...)
+	}
 	if src.ID != "" {
 		p := "t_wintweak_software_" + src.ID
 		dst.Name = i18n.Lookup(p+"_name", dst.Name)
 		dst.Description = i18n.Lookup(p+"_desc", dst.Description)
 	}
 	return dst
+}
+
+type installedRegSoftware struct {
+	Name      string
+	Publisher string
+	Version   string
+}
+
+func matchCuratedRegHint(value, hint string) bool {
+	lv := strings.ToLower(strings.TrimSpace(value))
+	lh := strings.ToLower(strings.TrimSpace(hint))
+	if lv == "" || lh == "" {
+		return false
+	}
+	if strings.HasPrefix(lh, "=") {
+		target := strings.TrimSpace(strings.TrimPrefix(lh, "="))
+		if target == "" {
+			return false
+		}
+		if lv == target {
+			return true
+		}
+		if strings.HasPrefix(lv, target+" ") {
+			rest := strings.TrimSpace(lv[len(target)+1:])
+			if rest == "" {
+				return false
+			}
+			if rest[0] >= '0' && rest[0] <= '9' {
+				return true
+			}
+			if rest[0] == '(' {
+				return true
+			}
+			return (rest[0] == 'v' || rest[0] == 'V') && len(rest) >= 2 && rest[1] >= '0' && rest[1] <= '9'
+		}
+		return false
+	}
+	return strings.Contains(lv, lh)
+}
+
+func applyInstalledRegSoftwareMatches(list []CuratedSoftware, installed []installedRegSoftware) {
+	for i := range list {
+		for _, hint := range list[i].RegHints {
+			if strings.TrimSpace(hint) == "" {
+				continue
+			}
+			for _, ent := range installed {
+				if !matchCuratedRegHint(ent.Name, hint) {
+					continue
+				}
+				if len(list[i].RegPublisherHints) > 0 && strings.TrimSpace(ent.Publisher) != "" {
+					pubOK := false
+					for _, ph := range list[i].RegPublisherHints {
+						if matchCuratedRegHint(ent.Publisher, ph) {
+							pubOK = true
+							break
+						}
+					}
+					if !pubOK {
+						continue
+					}
+				}
+				list[i].Installed = true
+				if list[i].Version == "" {
+					list[i].Version = ent.Version
+				}
+				break
+			}
+			if list[i].Installed {
+				break
+			}
+		}
+	}
 }
 
 // QuickTools 返回一键直达的系统面板与维护工具（按当前语言本地化）
@@ -2241,6 +2317,7 @@ var builtinSoftware = []CuratedSoftware{
 	{ID: "nanazip", Name: "NanaZip (原生 Win11 压缩)", Category: "utility", WingetID: "M2Team.NanaZip", Homepage: "https://github.com/M2Team/NanaZip", Description: "基于 7-Zip 的开源现代化压缩软件，原生支持 Win11 现代右键菜单。", RegHints: []string{"NanaZip"}},
 	{ID: "7zip", Name: "7-Zip", Category: "utility", WingetID: "7zip.7zip", Homepage: "https://www.7-zip.org/", Description: "极致轻巧、开源无广告的经典压缩与解压工具。", RegHints: []string{"7-Zip"}},
 	{ID: "everything", Name: "Everything 极速文件搜索", Category: "utility", WingetID: "voidtools.Everything", Homepage: "https://www.voidtools.com/", Description: "毫秒级 NTFS 全盘文件名检索工具，Windows Search 的最佳替代品。", RegHints: []string{"Everything"}},
+	{ID: "argus", Name: "Argus 现代任务管理器", Category: "utility", WingetID: "Ray-lea.Argus", Homepage: "https://argustask.com/", Description: "Rust + GPUI 打造的极速开源 Windows 任务管理器替代品，集成进程、硬件监控、文件占用与本地 MCP 诊断。", RegHints: []string{"=Argus"}, RegPublisherHints: []string{"Argus contributors", "Ray-lea", "=Argus"}},
 	{ID: "notepad3", Name: "Notepad3 轻量文本编辑器", Category: "dev", WingetID: "Rizonesoft.Notepad3", Homepage: "https://www.rizonesoft.com/downloads/notepad3/", Description: "启动飞快、支持语法高亮的开源记事本替代品。", RegHints: []string{"Notepad3"}},
 	{ID: "vscode", Name: "Visual Studio Code", Category: "dev", WingetID: "Microsoft.VisualStudioCode", Homepage: "https://code.visualstudio.com/", Description: "微软开源代码编辑器，深度集成 WSL 与各类 AI 编程扩展。", RegHints: []string{"Visual Studio Code"}},
 	{ID: "git", Name: "Git for Windows", Category: "dev", WingetID: "Git.Git", Homepage: "https://git-scm.com/", Description: "分布式版本控制与 Git Bash 环境，AI 编码 Agent 必备依赖。", RegHints: []string{"Git"}},

@@ -16,10 +16,10 @@ import (
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/uikit"
 	termkit "agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/drivers/terminal/native"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
 	codews "agent_deck/internal/modules/code_workspace"
-	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 )

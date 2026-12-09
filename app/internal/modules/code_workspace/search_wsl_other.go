@@ -11,6 +11,7 @@ func searchFolderContentWSL(
 	_ ContentSearchOptions,
 	_ *contentLineMatcher,
 	_ map[string]bool,
+	_ []contentSearchExcludePattern,
 	_ int,
 	_ int64,
 ) ([]indexedContentHit, int, bool, bool) {

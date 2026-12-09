@@ -260,7 +260,7 @@ func TestParseWSLContentSearchStreamAndFileCollector(t *testing.T) {
 		"node_modules/pkg/a.ts:1:1:needle\n" +
 		"src/ignore.md:3:1:needle\n" +
 		"src/web.ts:7:10:const x = 'needle'\n"
-	hits, filesScanned, truncated, sawHeader := parseWSLContentSearchStream(strings.NewReader(rgOut), 0, folder, nil, extFilter, 10, nil)
+	hits, filesScanned, truncated, sawHeader := parseWSLContentSearchStream(strings.NewReader(rgOut), 0, folder, nil, extFilter, nil, 10, nil)
 	if !sawHeader || truncated || len(hits) != 2 || filesScanned != 2 {
 		t.Fatalf("expected 2 filtered rg hits, got sawHeader=%v truncated=%v files=%d hits=%+v", sawHeader, truncated, filesScanned, hits)
 	}
@@ -277,7 +277,7 @@ func TestParseWSLContentSearchStreamAndFileCollector(t *testing.T) {
 		t.Fatalf("compileContentLineMatcher: %v", err)
 	}
 	grepOut := "__AD_TOOL__:git\nsrc/app.go:4:alpha NEEDLE beta\n"
-	grepHits, _, truncated, sawHeader := parseWSLContentSearchStream(strings.NewReader(grepOut), 0, folder, matcher, extFilter, 10, nil)
+	grepHits, _, truncated, sawHeader := parseWSLContentSearchStream(strings.NewReader(grepOut), 0, folder, matcher, extFilter, nil, 10, nil)
 	if !sawHeader || truncated || len(grepHits) != 1 || grepHits[0].hit.Col != 7 {
 		t.Fatalf("expected 1 grep hit at col 7, got sawHeader=%v truncated=%v hits=%+v", sawHeader, truncated, grepHits)
 	}

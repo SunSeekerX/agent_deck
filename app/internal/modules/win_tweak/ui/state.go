@@ -26,6 +26,7 @@ const (
 	winTweakTabTools    = 5 // 空间回收、工具与快照
 	winTweakTabDefender = 6 // Defender 开发者排除
 	winTweakTabStartup  = 7 // 开机启动项治理
+	winTweakTabAdvisor  = 8 // 6 维全面体检与安全优化闭环
 )
 
 type winTweakState struct {
@@ -70,6 +71,9 @@ func (m *Module) IsLoading() bool {
 		return true
 	}
 	if m.sysOps != nil && (m.sysOps.DefenderLoading || m.sysOps.DefenderBusy || m.sysOps.StartupLoading || m.sysOps.StartupBusyID != "" || m.sysOps.StartupBatchBusy) {
+		return true
+	}
+	if m.advisor != nil && (m.advisor.Scanning || m.advisor.Applying || m.advisor.RollingBack) {
 		return true
 	}
 	return false

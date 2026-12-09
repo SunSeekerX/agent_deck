@@ -647,3 +647,79 @@ func TestRenderSegmentedFollowsGlobalPaletteFontSize(t *testing.T) {
 		t.Fatalf("expected RenderSegmented text width to follow global FontScale: small=%.1f normal=%.1f large=%.1f", wSmall, wNormal, wLarge)
 	}
 }
+
+func TestFormatCompactRelativeTimeAndBusinessTimeZone(t *testing.T) {
+	prevLocale := i18n.Active()
+	t.Cleanup(func() { i18n.SetActive(prevLocale) })
+
+	base := time.Date(2026, 12, 9, 2, 25, 9, 0, time.UTC) // 2026-12-09 10:25:09 UTC+8
+
+	// zh-Hans 相对时间 + 北京业务时区完整时间
+	i18n.SetActive("zh-Hans")
+	zhCases := []struct {
+		delta time.Duration
+		want  string
+	}{
+		{0, "刚刚"},
+		{4 * time.Second, "刚刚"},
+		{-10 * time.Second, "刚刚"},
+		{35 * time.Second, "35s 前"},
+		{12 * time.Minute, "12m 前"},
+		{3 * time.Hour, "3h 前"},
+		{4 * 24 * time.Hour, "4d 前"},
+		{65 * 24 * time.Hour, "2个月前"},
+		{400 * 24 * time.Hour, "1年前"},
+		{-45 * time.Second, "45s 后"},
+		{-8 * time.Minute, "8m 后"},
+		{-3 * time.Hour, "3h 后"},
+		{-2 * 24 * time.Hour, "2d 后"},
+	}
+	for _, tc := range zhCases {
+		got := FormatCompactRelativeTimeAt(base.Add(-tc.delta), base)
+		if got != tc.want {
+			t.Errorf("zh-Hans FormatCompactRelativeTimeAt(delta=%v) = %q, want %q", tc.delta, got, tc.want)
+		}
+	}
+	if got := FormatCompactRelativeTime(0, base); got != "" {
+		t.Fatalf("FormatCompactRelativeTime(0) = %q, want empty", got)
+	}
+	if got := FormatDateTimeWithRelative(0, base, BeijingLoc, "Asia/Shanghai", true); got != "-" {
+		t.Fatalf("FormatDateTimeWithRelative(0) = %q, want '-'", got)
+	}
+
+	nowPlus35s := base.Add(35 * time.Second)
+	if got := FormatDateTimeWithRelative(base.UnixMilli(), nowPlus35s, BeijingLoc, "Asia/Shanghai", false); got != "2026-12-09 10:25:09 · 35s 前" {
+		t.Fatalf("zh-Hans Beijing no-TZ = %q", got)
+	}
+	if got := FormatDateTimeWithRelative(base.UnixMilli(), nowPlus35s, BeijingLoc, "Asia/Shanghai", true); got != "2026-12-09 10:25:09 (UTC+8) · 35s 前" {
+		t.Fatalf("zh-Hans Beijing with-TZ = %q", got)
+	}
+
+	// en 相对时间 + UTC 业务时区
+	i18n.SetActive("en")
+	enCases := []struct {
+		delta time.Duration
+		want  string
+	}{
+		{2 * time.Second, "just now"},
+		{35 * time.Second, "35s ago"},
+		{12 * time.Minute, "12m ago"},
+		{3 * time.Hour, "3h ago"},
+		{4 * 24 * time.Hour, "4d ago"},
+		{65 * 24 * time.Hour, "2mo ago"},
+		{400 * 24 * time.Hour, "1y ago"},
+		{-45 * time.Second, "in 45s"},
+		{-8 * time.Minute, "in 8m"},
+		{-3 * time.Hour, "in 3h"},
+		{-2 * 24 * time.Hour, "in 2d"},
+	}
+	for _, tc := range enCases {
+		got := FormatCompactRelativeTimeAt(base.Add(-tc.delta), base)
+		if got != tc.want {
+			t.Errorf("en FormatCompactRelativeTimeAt(delta=%v) = %q, want %q", tc.delta, got, tc.want)
+		}
+	}
+	if got := FormatDateTimeWithRelative(base.UnixMilli(), nowPlus35s, time.UTC, "UTC", true); got != "2026-12-09 02:25:09 (UTC) · 35s ago" {
+		t.Fatalf("en UTC with-TZ = %q", got)
+	}
+}

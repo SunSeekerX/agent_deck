@@ -415,3 +415,48 @@ func TestTerminalStreamSnifferOSC7501AndOSC21337(t *testing.T) {
 		t.Fatalf("LastProgramStatus() = %+v, want %+v", last, want[len(want)-1])
 	}
 }
+
+func TestCommandHistoryRingLatestCommandAndHasOutput(t *testing.T) {
+	t.Parallel()
+	ring := NewCommandHistoryRing(4)
+	if cmd, running := ring.LatestCommand(); cmd != "" || running {
+		t.Fatalf("empty ring LatestCommand = (%q, %v), want (\"\", false)", cmd, running)
+	}
+	if ring.HasLastCommandOutput() {
+		t.Fatal("empty ring HasLastCommandOutput = true, want false")
+	}
+
+	sniffer := NewTerminalStreamSniffer(StreamCallbacks{})
+	sniffer.SetCommandHistory(ring)
+
+	// Start running command (OSC 133 B -> C)
+	sniffer.Feed([]byte("\x1b]133;A\x07$ \x1b]133;B\x07go test ./...\r\n\x1b]133;C\x07ok  agent_deck\r\n"))
+	if cmd, running := ring.LatestCommand(); cmd != "go test ./..." || !running {
+		t.Fatalf("running LatestCommand = (%q, %v), want (%q, true)", cmd, running, "go test ./...")
+	}
+	if !ring.HasLastCommandOutput() {
+		t.Fatal("expected HasLastCommandOutput = true while output captured")
+	}
+
+	// Complete command (OSC 133 D) and return to empty prompt
+	sniffer.Feed([]byte("\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07"))
+	if cmd, running := ring.LatestCommand(); cmd != "go test ./..." || running {
+		t.Fatalf("completed LatestCommand = (%q, %v), want (%q, false)", cmd, running, "go test ./...")
+	}
+	if !ring.HasLastCommandOutput() {
+		t.Fatal("expected HasLastCommandOutput = true after command finished")
+	}
+
+	// Process exits (e.g. "exit") after OSC 133;C without sending OSC 133;D -> MarkProcessExited must clear running state
+	sniffer.Feed([]byte("exit\r\n\x1b]133;C\x07"))
+	if cmd, running := ring.LatestCommand(); cmd != "exit" || !running {
+		t.Fatalf("pre-exit LatestCommand = (%q, %v), want (\"exit\", true)", cmd, running)
+	}
+	ring.MarkProcessExited(0)
+	if cmd, running := ring.LatestCommand(); cmd != "exit" || running {
+		t.Fatalf("post-MarkProcessExited LatestCommand = (%q, %v), want (\"exit\", false)", cmd, running)
+	}
+	if code, ok := ring.LastExitCode(); !ok || code != 0 {
+		t.Fatalf("post-MarkProcessExited LastExitCode = (%d, %v), want (0, true)", code, ok)
+	}
+}

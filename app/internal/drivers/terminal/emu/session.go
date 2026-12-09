@@ -589,12 +589,13 @@ func (s *Session) SendText(text string) {
 	s.enqueueInput(sessionInputOp{kind: inputOpText, text: text})
 }
 
-// Paste 粘贴文本（过滤危险控制字符防 ESC[201~ 逃逸、遵循 Bracketed Paste 模式；任意大小粘贴均入统一严格 FIFO 输入队列，绝不与后续按键乱序、绝不阻塞 UI 主线程）
+// Paste 粘贴文本（按 Windows Terminal FilterStringForPaste 过滤危险控制字符并将 CRLF/LF 归一化为 CR，
+// 遵循 Bracketed Paste 模式；任意大小粘贴均入统一严格 FIFO 输入队列，绝不与后续按键乱序、绝不阻塞 UI 主线程）
 func (s *Session) Paste(text string) {
 	if s.closed.Load() || text == "" {
 		return
 	}
-	clean := termkit.FilterPasteText(text)
+	clean := termkit.NormalizePasteForTerminalInput(text)
 	if clean == "" {
 		return
 	}

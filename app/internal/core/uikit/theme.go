@@ -1643,6 +1643,96 @@ func BuildUIThemeWithOptions(p Palette, fontFamily string, fontSize float32) *ui
 	}
 }
 
+type secondaryWinThemeKey struct {
+	preset     string
+	appearance appcfg.AppearanceMode
+	brightness int
+	fontSize   int
+	fontWeight int
+	fontStyle  appcfg.FontStyle
+	customFont string
+	monoFont   string
+	monoWeight int
+	uiScale    int
+	locale     string
+}
+
+// BindSecondaryWindowChrome 为独立浮窗/Quake 窗绑定响应式的全局主题、字号、缩放与 PopoverMenus，
+// 当主窗口调整全局字号、字体、主题、明暗外观或语言时，已打开的副窗口即时热更新且不触发未追踪信号读。
+func BindSecondaryWindowChrome(c *ui.Context, cfgFn func() appcfg.Config, extraRevs ...*Rev) *ui.Memo[Palette] {
+	readKey := func() secondaryWinThemeKey {
+		_ = UIRev().Get()
+		for _, r := range extraRevs {
+			if r != nil {
+				_ = r.Get()
+			}
+		}
+		cfg := cfgFn()
+		return secondaryWinThemeKey{
+			preset:     cfg.NormalizedThemePreset(),
+			appearance: cfg.Appearance(),
+			brightness: cfg.EffectiveThemeBrightness(),
+			fontSize:   cfg.EffectiveFontSize(),
+			fontWeight: cfg.EffectiveFontWeight(),
+			fontStyle:  cfg.NormalizedFontStyle(),
+			customFont: cfg.CustomFontFamily,
+			monoFont:   cfg.MonoFontFamily,
+			monoWeight: cfg.EffectiveMonoFontWeight(),
+			uiScale:    cfg.EffectiveUIScale(),
+			locale:     i18n.Active(),
+		}
+	}
+	buildPal := func(k secondaryWinThemeKey, dark bool) Palette {
+		cfg := cfgFn()
+		p := PaletteForOptions(k.preset, dark, k.brightness)
+		p.FontScale, p.FontWeight = cfg.EffectiveFontScale(), k.fontWeight
+		p.MonoFont, p.MonoFontWeight = EffectiveMonoFontFamily(k.monoFont), k.monoWeight
+		return p
+	}
+	apply := func(k secondaryWinThemeKey) {
+		if c == nil {
+			return
+		}
+		cfg := cfgFn()
+		uiFont := EffectiveUIFontFamilyForLocale(k.fontStyle, k.customFont, k.locale)
+		lightP, darkP := buildPal(k, false), buildPal(k, true)
+		c.SetMenuPresentation(ui.PopoverMenus)
+		c.SetZoom(cfg.EffectiveUIScaleFactor())
+		switch k.appearance {
+		case appcfg.AppearanceLight:
+			c.SetTheme(BuildUIThemeWithOptions(lightP, uiFont, lightP.FS(12)))
+		case appcfg.AppearanceDark:
+			c.SetTheme(BuildUIThemeWithOptions(darkP, uiFont, darkP.FS(12)))
+		default:
+			c.SetThemes(
+				BuildUIThemeWithOptions(lightP, uiFont, lightP.FS(12)),
+				BuildUIThemeWithOptions(darkP, uiFont, darkP.FS(12)),
+			)
+		}
+	}
+	apply(ui.Untrack(readKey))
+	ui.Watch(readKey, func(next, _ secondaryWinThemeKey) {
+		apply(next)
+	})
+	return ui.NewMemo(func() Palette {
+		k := readKey()
+		dark := false
+		switch k.appearance {
+		case appcfg.AppearanceLight:
+			dark = false
+		case appcfg.AppearanceDark:
+			dark = true
+		default:
+			if c != nil {
+				if th := c.Theme(); th != nil {
+					dark = th.Dark
+				}
+			}
+		}
+		return buildPal(k, dark)
+	})
+}
+
 // AgentTint 为各主流 AI Agent 返回克制的低饱和品牌色与简写标识
 func (p Palette) AgentTint(agentID string) (bg, fg mygostyle.Color, monogram string) {
 	switch strings.ToLower(strings.TrimSpace(agentID)) {

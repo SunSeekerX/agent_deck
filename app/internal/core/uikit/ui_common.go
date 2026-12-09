@@ -93,6 +93,73 @@ func FormatDateTimeMillisWithTZ(ms int64, loc *time.Location, normalizedTZ strin
 	return FormatDateTimeWithTZ(time.UnixMilli(ms), loc, normalizedTZ)
 }
 
+// FormatCompactRelativeTimeAt 将时间点格式化为紧凑友好的相对时间（如 刚刚 / 35s 前 / 12m 前 / 2h 前 / 3d 前）
+func FormatCompactRelativeTimeAt(t, now time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	diff := now.Sub(t)
+	if diff >= -30*time.Second && diff < 5*time.Second {
+		return i18n.T("t_time_rel_just_now")
+	}
+	if diff > 0 {
+		switch {
+		case diff < time.Minute:
+			return i18n.Tf("t_time_rel_seconds_ago", i18n.Args{"n": int(diff / time.Second)})
+		case diff < time.Hour:
+			return i18n.Tf("t_time_rel_minutes_ago", i18n.Args{"n": int(diff / time.Minute)})
+		case diff < 24*time.Hour:
+			return i18n.Tf("t_time_rel_hours_ago", i18n.Args{"n": int(diff / time.Hour)})
+		case diff < 30*24*time.Hour:
+			return i18n.Tf("t_time_rel_days_ago", i18n.Args{"n": int(diff / (24 * time.Hour))})
+		case diff < 365*24*time.Hour:
+			return i18n.Tf("t_time_rel_months_ago", i18n.Args{"n": int(diff / (30 * 24 * time.Hour))})
+		default:
+			return i18n.Tf("t_time_rel_years_ago", i18n.Args{"n": int(diff / (365 * 24 * time.Hour))})
+		}
+	}
+	fut := -diff
+	switch {
+	case fut < time.Minute:
+		return i18n.Tf("t_time_rel_in_seconds", i18n.Args{"n": int(fut / time.Second)})
+	case fut < time.Hour:
+		return i18n.Tf("t_time_rel_in_minutes", i18n.Args{"n": int(fut / time.Minute)})
+	case fut < 24*time.Hour:
+		return i18n.Tf("t_time_rel_in_hours", i18n.Args{"n": int(fut / time.Hour)})
+	default:
+		return i18n.Tf("t_time_rel_in_days", i18n.Args{"n": int(fut / (24 * time.Hour))})
+	}
+}
+
+// FormatCompactRelativeTime 将毫秒时间戳格式化为紧凑友好的相对时间（如 35s 前 / 12m 前 / 2h 前）
+func FormatCompactRelativeTime(ms int64, now time.Time) string {
+	if ms <= 0 {
+		return ""
+	}
+	return FormatCompactRelativeTimeAt(time.UnixMilli(ms), now)
+}
+
+// FormatDateTimeWithRelative 按业务时区格式化完整日期时间（YYYY-MM-DD HH:mm:ss）并附带友好相对时间
+func FormatDateTimeWithRelative(ms int64, now time.Time, loc *time.Location, normalizedTZ string, includeTZBadge bool) string {
+	if ms <= 0 {
+		return "-"
+	}
+	var abs string
+	if includeTZBadge {
+		abs = FormatDateTimeMillisWithTZ(ms, loc, normalizedTZ)
+	} else {
+		abs = FormatDateTimeMillis(ms, loc)
+	}
+	rel := FormatCompactRelativeTime(ms, now)
+	if rel == "" {
+		return abs
+	}
+	return abs + " · " + rel
+}
+
 // FormatShortTime 按指定时区格式化紧凑时间（当日显示时分、当年显示月日时分、跨年显示年月日）
 func FormatShortTime(ms int64, loc *time.Location) string {
 	if ms <= 0 {

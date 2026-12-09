@@ -322,6 +322,39 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		Render: m.renderScenePresetsModal,
 	})
 	stack.Register(host.OverlaySpec{
+		ID:    "codews.outline",
+		Kind:  uistore.OverlayModal,
+		Order: 43,
+		IsOpen: func() bool {
+			return m.cwsPower != nil && m.cwsPower.OutlineModal.Open
+		},
+		OnEscape: func() bool {
+			if m.cwsPower == nil || !m.cwsPower.OutlineModal.Open {
+				return false
+			}
+			m.closeOutlineModal(true)
+			return true
+		},
+		Render: m.renderOutlineModal,
+	})
+	stack.Register(host.OverlaySpec{
+		ID:    "codews.compare_diff",
+		Kind:  uistore.OverlayModal,
+		Order: 44,
+		IsOpen: func() bool {
+			return m.cwsPower != nil && m.cwsPower.CompareModal.Open
+		},
+		OnEscape: func() bool {
+			if m.cwsPower == nil || !m.cwsPower.CompareModal.Open {
+				return false
+			}
+			m.cwsPower.CompareModal.Open = false
+			m.bumpOverlayVisibility()
+			return true
+		},
+		Render: m.renderCompareDiffModal,
+	})
+	stack.Register(host.OverlaySpec{
 		ID:    "codews.git_review",
 		Kind:  uistore.OverlayModal,
 		Order: 44,
@@ -358,6 +391,23 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			return true
 		},
 		Render: m.renderWorktreeManagerModal,
+	})
+	stack.Register(host.OverlaySpec{
+		ID:    "codews.git_file_history",
+		Kind:  uistore.OverlayModal,
+		Order: 46,
+		IsOpen: func() bool {
+			return m.gitUI != nil && m.gitUI.FileHistory.Open
+		},
+		OnEscape: func() bool {
+			if m.gitUI == nil || !m.gitUI.FileHistory.Open {
+				return false
+			}
+			m.gitUI.FileHistory.Open = false
+			m.bumpOverlayVisibility(&m.gitRev)
+			return true
+		},
+		Render: m.renderFileGitHistoryModal,
 	})
 	stack.Register(host.OverlaySpec{
 		ID:     "codews.term_paste_confirm",
@@ -1065,6 +1115,30 @@ func (m *Module) FocusTerminalSession(sessionID string) bool {
 
 // JumpToLocation opens absPath in the code workspace editor and positions the cursor at 1-based line/col,
 // queuing an async pending jump when the file loads in the background.
+func (m *Module) ensureCodeEditorVisible() {
+	switch m.codeWS.Data.LayoutMode {
+	case codews.LayoutTermOnly:
+		m.codeWS.Data.LayoutMode = codews.LayoutBento
+		m.dockRev.Bump()
+	case codews.LayoutDock:
+		if m.codeWS.Data.Dock.TopMode != "code" {
+			m.codeWS.Data.Dock.TopMode = "code"
+			m.codeWS.Data.Dock.BottomMaximized = false
+			m.dockRev.Bump()
+		}
+	case codews.LayoutCanvas:
+		if !m.codeWS.Data.Canvas.CodePanelOpen {
+			m.codeWS.Data.Canvas.CodePanelOpen = true
+			m.canvasRev.Bump()
+		}
+	case codews.LayoutStage:
+		if m.codeWS.StageTarget != "code" {
+			m.codeWS.StageTarget = "code"
+			m.dockRev.Bump()
+		}
+	}
+}
+
 func (m *Module) JumpToLocation(absPath string, line, col int) {
 	clean := filepath.Clean(strings.TrimSpace(absPath))
 	if clean == "" || clean == "." {
@@ -1073,6 +1147,7 @@ func (m *Module) JumpToLocation(absPath string, line, col int) {
 	if m.host != nil {
 		m.host.SetSidebarMode("workspace")
 	}
+	m.ensureCodeEditorVisible()
 	m.pendingJumpGen++
 	m.pendingJumpPath = clean
 	m.pendingJumpLine = line
@@ -1162,6 +1237,131 @@ func (m *Module) Commands() []host.CommandAction {
 			},
 		},
 		{
+			ID:       "codews.global_replace",
+			Category: catWS,
+			Title:    i18n.T("t_codews_cmd_global_replace"),
+			Subtitle: "Ctrl+Shift+H",
+			Badge:    catAction,
+			Keywords: "replace workspace refactor find ctrl+shift+h",
+			Icon:     uikit.IconEdit,
+			Priority: 81,
+			Execute: func() {
+				if m.host != nil {
+					m.host.SetSidebarMode("workspace")
+				}
+				m.OpenWorkspaceReplaceModal()
+			},
+		},
+		{
+			ID:       "codews.outline",
+			Category: catWS,
+			Title:    i18n.T("t_codews_outline_title"),
+			Subtitle: "Ctrl+Shift+O",
+			Badge:    catAction,
+			Keywords: "outline symbol goto function struct class heading ctrl+shift+o",
+			Icon:     uikit.IconList,
+			Priority: 80,
+			Execute: func() {
+				if m.host != nil {
+					m.host.SetSidebarMode("workspace")
+				}
+				m.OpenOutlineModal()
+			},
+		},
+		{
+			ID:       "codews.nav_back",
+			Category: catWS,
+			Title:    i18n.T("t_codews_cmd_nav_back"),
+			Subtitle: "Alt+Left",
+			Badge:    catAction,
+			Keywords: "navigate back history cursor previous alt+left",
+			Icon:     uikit.IconChevronLeft,
+			Priority: 75,
+			Execute: func() {
+				m.NavigateHistoryBack()
+			},
+		},
+		{
+			ID:       "codews.nav_forward",
+			Category: catWS,
+			Title:    i18n.T("t_codews_cmd_nav_forward"),
+			Subtitle: "Alt+Right",
+			Badge:    catAction,
+			Keywords: "navigate forward history cursor next alt+right",
+			Icon:     uikit.IconChevronRight,
+			Priority: 74,
+			Execute: func() {
+				m.NavigateHistoryForward()
+			},
+		},
+		{
+			ID:       "codews.split_editor",
+			Category: catWS,
+			Title:    i18n.T("t_codews_cmd_split_editor"),
+			Subtitle: `Ctrl+\`,
+			Badge:    catAction,
+			Keywords: "split editor dual pane side by side compare",
+			Icon:     uikit.IconLayers,
+			Priority: 73,
+			Execute: func() {
+				m.ToggleSplitEditor()
+			},
+		},
+		{
+			ID:       "codews.reopen_tab",
+			Category: catWS,
+			Title:    i18n.T("t_codews_cmd_reopen_tab"),
+			Subtitle: "Ctrl+Shift+T",
+			Badge:    catAction,
+			Keywords: "reopen closed tab undo close ctrl+shift+t",
+			Icon:     uikit.IconRefresh,
+			Priority: 73,
+			Execute: func() {
+				m.ReopenLastClosedCodeTab()
+			},
+		},
+		{
+			ID:       "codews.save_all",
+			Category: catWS,
+			Title:    i18n.T("t_codews_cmd_save_all"),
+			Subtitle: "Ctrl+Alt+S",
+			Badge:    catAction,
+			Keywords: "save all files tabs dirty ctrl+alt+s",
+			Icon:     uikit.IconCheck,
+			Priority: 73,
+			Execute: func() {
+				m.saveAllDirtyCodeTabs()
+			},
+		},
+		{
+			ID:       "codews.format_doc",
+			Category: catWS,
+			Title:    i18n.T("t_codews_cmd_format_doc"),
+			Subtitle: "Shift+Alt+F",
+			Badge:    catAction,
+			Keywords: "format document gofmt prettier json shift+alt+f",
+			Icon:     uikit.IconSparkle,
+			Priority: 73,
+			Execute: func() {
+				m.FormatActiveCodeTab()
+			},
+		},
+		{
+			ID:       "codews.reveal_active_file",
+			Category: catWS,
+			Title:    i18n.T("t_codews_reveal_in_tree"),
+			Subtitle: i18n.T("t_codews_mode_workbench"),
+			Badge:    catAction,
+			Keywords: "reveal active file explorer sidebar tree locate",
+			Icon:     uikit.IconFocus,
+			Priority: 72,
+			Execute: func() {
+				if tab := m.activeCodeTab(); tab != nil {
+					m.revealPathInSidebarTree(tab.Path)
+				}
+			},
+		},
+		{
 			ID:       "codews.git_review",
 			Category: catWS,
 			Title:    i18n.T("t_codews_btn_git_review"),
@@ -1193,6 +1393,36 @@ func (m *Module) Commands() []host.CommandAction {
 					folder = af.Path
 				}
 				m.OpenWorktreeManagerModal(folder)
+			},
+		},
+		{
+			ID:       "codews.git_file_blame",
+			Category: catWS,
+			Title:    i18n.T("t_git_blame_open"),
+			Subtitle: i18n.T("t_git_blame_tab"),
+			Badge:    catAction,
+			Keywords: "git blame author commit line history",
+			Icon:     uikit.IconUser,
+			Priority: 74,
+			Execute: func() {
+				if tab := m.activeCodeTab(); tab != nil {
+					m.OpenFileGitHistoryModal(tab.Path, true)
+				}
+			},
+		},
+		{
+			ID:       "codews.git_file_timeline",
+			Category: catWS,
+			Title:    i18n.T("t_git_timeline_open"),
+			Subtitle: i18n.T("t_git_timeline_tab"),
+			Badge:    catAction,
+			Keywords: "git timeline file history log commits diff",
+			Icon:     uikit.IconHistory,
+			Priority: 74,
+			Execute: func() {
+				if tab := m.activeCodeTab(); tab != nil {
+					m.OpenFileGitHistoryModal(tab.Path, false)
+				}
 			},
 		},
 		{
@@ -1311,11 +1541,46 @@ func (m *Module) registerWorkspaceShortcuts() {
 			fn()
 		})
 	}
+	// End any active Ctrl+Tab MRU cycle as soon as Ctrl is released (or window loses keyboard).
+	if c := ui.Current(); c != nil {
+		ui.Effect(func() {
+			mods := c.Modifiers()
+			if len(m.codeWS.mruCycleOrder) > 0 && mods&ui.Ctrl == 0 {
+				m.commitActiveMRUCycle()
+			}
+		})
+	}
+
 	ui.Shortcut(ui.Cmd, ui.KeyP, guard(func() {
 		m.OpenQuickOpenModal()
 	}))
 	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyF, guard(func() {
 		m.OpenWorkspaceSearchModal()
+	}))
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyH, guard(func() {
+		m.OpenWorkspaceReplaceModal()
+	}))
+	ui.Shortcut(ui.Cmd, ui.KeyH, guard(func() {
+		inTerminal := m.hasFocusedEmbeddedTerminal() || m.codeWS.Data.LayoutMode == codews.LayoutTermOnly
+		if !inTerminal && m.focusedCodeTab() != nil {
+			m.OpenCodeEditorReplaceBar()
+		}
+	}))
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyO, guard(func() {
+		inTerminal := m.hasFocusedEmbeddedTerminal() || m.codeWS.Data.LayoutMode == codews.LayoutTermOnly
+		if !inTerminal && m.focusedCodeTab() != nil {
+			m.OpenOutlineModal()
+		}
+	}))
+	ui.Shortcut(ui.Alt, ui.KeyLeft, guard(func() {
+		if !m.hasFocusedEmbeddedTerminal() {
+			m.NavigateHistoryBack()
+		}
+	}))
+	ui.Shortcut(ui.Alt, ui.KeyRight, guard(func() {
+		if !m.hasFocusedEmbeddedTerminal() {
+			m.NavigateHistoryForward()
+		}
 	}))
 	ui.Shortcut(ui.Alt, ui.Key1, guard(func() { m.setWorkspaceLayoutMode(codews.LayoutBento) }))
 	ui.Shortcut(ui.Alt, ui.Key2, guard(func() { m.setWorkspaceLayoutMode(codews.LayoutCanvas) }))
@@ -1354,14 +1619,62 @@ func (m *Module) registerWorkspaceShortcuts() {
 	}))
 	ui.Shortcut(ui.Cmd, ui.KeyS, guard(func() {
 		inTerminal := m.hasFocusedEmbeddedTerminal() || m.codeWS.Data.LayoutMode == codews.LayoutTermOnly
-		if !inTerminal && m.activeCodeTab() != nil {
+		if !inTerminal && m.focusedCodeTab() != nil {
 			m.saveActiveCodeTab()
+		}
+	}))
+	ui.Shortcut(ui.Cmd|ui.Alt, ui.KeyS, guard(func() {
+		if !m.hasFocusedEmbeddedTerminal() {
+			m.saveAllDirtyCodeTabs()
+		}
+	}))
+	ui.Shortcut(ui.Cmd, ui.KeyW, guard(func() {
+		inTerminal := m.hasFocusedEmbeddedTerminal() || m.codeWS.Data.LayoutMode == codews.LayoutTermOnly
+		if !inTerminal && m.activeCodeTab() != nil {
+			m.CloseActiveCodeTab()
+		}
+	}))
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyT, guard(func() {
+		if !m.hasFocusedEmbeddedTerminal() {
+			m.ReopenLastClosedCodeTab()
+		}
+	}))
+	ui.Shortcut(ui.Ctrl, ui.KeyTab, guard(func() {
+		if !m.hasFocusedEmbeddedTerminal() {
+			m.CycleCodeTabMRU(1)
+		}
+	}))
+	ui.Shortcut(ui.Ctrl|ui.Shift, ui.KeyTab, guard(func() {
+		if !m.hasFocusedEmbeddedTerminal() {
+			m.CycleCodeTabMRU(-1)
+		}
+	}))
+	ui.Shortcut(ui.Ctrl, ui.KeyPageUp, guard(func() {
+		if !m.hasFocusedEmbeddedTerminal() {
+			m.StepCodeTabLinear(-1)
+		}
+	}))
+	ui.Shortcut(ui.Ctrl, ui.KeyPageDown, guard(func() {
+		if !m.hasFocusedEmbeddedTerminal() {
+			m.StepCodeTabLinear(1)
+		}
+	}))
+	ui.Shortcut(ui.Cmd, ui.KeyBackslash, guard(func() {
+		inTerminal := m.hasFocusedEmbeddedTerminal() || m.codeWS.Data.LayoutMode == codews.LayoutTermOnly
+		if !inTerminal && m.activeCodeTab() != nil {
+			m.ToggleSplitEditor()
+		}
+	}))
+	ui.Shortcut(ui.Shift|ui.Alt, ui.KeyF, guard(func() {
+		inTerminal := m.hasFocusedEmbeddedTerminal() || m.codeWS.Data.LayoutMode == codews.LayoutTermOnly
+		if !inTerminal && m.focusedCodeTab() != nil {
+			m.FormatActiveCodeTab()
 		}
 	}))
 	ui.Shortcut(ui.Cmd, ui.KeyF, guard(func() {
 		inTerminal := m.hasFocusedEmbeddedTerminal() || m.codeWS.Data.LayoutMode == codews.LayoutTermOnly
 		if !inTerminal {
-			if m.activeCodeTab() != nil {
+			if m.focusedCodeTab() != nil {
 				m.OpenCodeEditorFindBar()
 			}
 			return

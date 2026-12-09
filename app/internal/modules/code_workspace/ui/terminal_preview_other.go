@@ -4,7 +4,7 @@ package ui
 
 import (
 	termkit "agent_deck/internal/drivers/terminal/kit"
-	"github.com/egoist/mygo/plugins/terminal"
+	"agent_deck/internal/drivers/terminal/native"
 )
 
 func attachTerminalOutputPreview(opts *terminal.Options, pane *embeddedTermPane, cfg embeddedPTYAttachConfig) {
@@ -29,6 +29,7 @@ func attachTerminalOutputPreview(opts *terminal.Options, pane *embeddedTermPane,
 			pane.updateBracketedPasteMode(chunk)
 		})
 		opts.Conn = rc
+		opts.ShellIntegration = false
 		opts.NoExitMessage = true
 		pane.ReconnectConn = rc
 	}

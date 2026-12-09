@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const wslContentSearchScript = `q="$1"; cs="$2"; rx="$3"; maxb="$4"; shift 4
+const wslContentSearchScript = `q="$1"; cs="$2"; rx="$3"; ww="$4"; maxb="$5"; shift 5
 if command -v rg >/dev/null 2>&1; then
   printf '__AD_TOOL__:rg\n'
   n="$#"
@@ -28,6 +28,7 @@ if command -v rg >/dev/null 2>&1; then
   done
   if [ "$cs" = "0" ]; then set -- -i "$@"; fi
   if [ "$rx" = "0" ]; then set -- -F "$@"; fi
+  if [ "$ww" = "1" ]; then set -- -w "$@"; fi
   exec rg --vimgrep --no-heading --color=never --no-ignore --hidden --max-filesize "$maxb" \
     -g '!.git' -g '!node_modules' -g '!.pnpm-store' -g '!dist' -g '!build' -g '!out' \
     -g '!target' -g '!vendor' -g '!.next' -g '!.nuxt' -g '!.vite' -g '!__pycache__' \
@@ -47,17 +48,19 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   else
     set -- .
   fi
+  wflag=""
+  if [ "$ww" = "1" ]; then wflag="-w"; fi
   if [ "$cs" = "0" ]; then
     if [ "$rx" = "0" ]; then
-      exec git -c core.quotepath=false grep -n -I --no-color --untracked -i -F -e "$q" -- "$@"
+      exec git -c core.quotepath=false grep -n -I --no-color --untracked -i -F $wflag -e "$q" -- "$@"
     else
-      exec git -c core.quotepath=false grep -n -I --no-color --untracked -i -E -e "$q" -- "$@"
+      exec git -c core.quotepath=false grep -n -I --no-color --untracked -i -E $wflag -e "$q" -- "$@"
     fi
   else
     if [ "$rx" = "0" ]; then
-      exec git -c core.quotepath=false grep -n -I --no-color --untracked -F -e "$q" -- "$@"
+      exec git -c core.quotepath=false grep -n -I --no-color --untracked -F $wflag -e "$q" -- "$@"
     else
-      exec git -c core.quotepath=false grep -n -I --no-color --untracked -E -e "$q" -- "$@"
+      exec git -c core.quotepath=false grep -n -I --no-color --untracked -E $wflag -e "$q" -- "$@"
     fi
   fi
 fi
@@ -71,6 +74,7 @@ while [ "$i" -lt "$n" ]; do
 done
 if [ "$cs" = "0" ]; then set -- -i "$@"; fi
 if [ "$rx" = "0" ]; then set -- -F "$@"; else set -- -E "$@"; fi
+if [ "$ww" = "1" ]; then set -- -w "$@"; fi
 exec grep -rnI --color=never \
   --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.pnpm-store \
   --exclude-dir=dist --exclude-dir=build --exclude-dir=out --exclude-dir=target \
@@ -121,6 +125,7 @@ func searchFolderContentWSL(
 	opts ContentSearchOptions,
 	matcher *contentLineMatcher,
 	extFilter map[string]bool,
+	excludePatterns []contentSearchExcludePattern,
 	maxResults int,
 	maxFileBytes int64,
 ) (hits []indexedContentHit, filesScanned int, truncated bool, ok bool) {
@@ -155,16 +160,20 @@ func searchFolderContentWSL(
 	if opts.UseRegex {
 		rxFlag = "1"
 	}
+	wwFlag := "0"
+	if opts.WholeWord && isPureASCII(opts.Query) {
+		wwFlag = "1"
+	}
 
 	subCtx, subCancel := context.WithCancel(ctx)
 	defer subCancel()
 
-	args := make([]string, 0, 14+len(exts))
+	args := make([]string, 0, 15+len(exts))
 	if distro != "" {
 		args = append(args, "-d", distro)
 	}
 	args = append(args, "--cd", unixRoot, "--", "env", "LC_ALL=C", "sh", "-c", wslContentSearchScript, "_",
-		opts.Query, csFlag, rxFlag, strconv.FormatInt(maxFileBytes, 10))
+		opts.Query, csFlag, rxFlag, wwFlag, strconv.FormatInt(maxFileBytes, 10))
 	args = append(args, exts...)
 
 	cmd := exec.CommandContext(subCtx, "wsl.exe", args...)
@@ -188,6 +197,7 @@ func searchFolderContentWSL(
 		folder,
 		matcher,
 		extFilter,
+		excludePatterns,
 		maxResults,
 		subCancel,
 	)

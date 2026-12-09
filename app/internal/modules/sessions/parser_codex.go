@@ -12,6 +12,7 @@ import (
 
 	"agent_deck/internal/core/env"
 	"agent_deck/internal/core/model"
+	codexdriver "agent_deck/internal/drivers/agents/codex"
 )
 
 const (
@@ -149,7 +150,7 @@ func parseCodexMeta(env envscan.Environment, path string, titles map[string]stri
 }
 
 func parseCodexMetaWithStat(env envscan.Environment, path string, titles map[string]string, size, mtimeMs int64) (SessionMeta, bool) {
-	head, tail, err := readHeadTailLines(path, 20, 30)
+	head, tail, err := readHeadTailLines(path, 30, 50)
 	if err != nil {
 		return SessionMeta{}, false
 	}
@@ -162,6 +163,10 @@ func parseCodexMetaWithStat(env envscan.Environment, path string, titles map[str
 		lastActiveAt int64
 		firstPrompt  string
 		summary      string
+		lastMsg      string
+		lastRole     string
+		endStatus    string
+		decidedEnd   bool
 	)
 
 	for _, line := range head {
@@ -202,7 +207,13 @@ func parseCodexMetaWithStat(env envscan.Environment, path string, titles map[str
 				asString(payload["type"]) == "message" &&
 				asString(payload["role"]) == "user" {
 				text := strings.TrimSpace(extractAnyText(payload["content"]))
-				if candidate := extractCodexTitleCandidate(text); candidate != "" {
+				if candidate := codexdriver.SessionPromptText(text); candidate != "" {
+					firstPrompt = candidate
+				}
+			}
+		case "event_msg":
+			if firstPrompt == "" && payload != nil && asString(payload["type"]) == "user_message" {
+				if candidate := codexdriver.SessionPromptText(asString(payload["message"])); candidate != "" {
 					firstPrompt = candidate
 				}
 			}
@@ -219,13 +230,140 @@ func parseCodexMetaWithStat(env envscan.Environment, path string, titles map[str
 		}
 		recType := asString(rec["type"])
 		payload := asMap(rec["payload"])
-		if recType == "turn_context" && model == "" && payload != nil {
-			model = asString(payload["model"])
+		if payload == nil {
+			continue
 		}
-		if summary == "" && recType == "response_item" && payload != nil && asString(payload["type"]) == "message" {
-			text := strings.TrimSpace(extractAnyText(payload["content"]))
-			if text != "" && !isCodexInjectedUserText(text) {
-				summary = text
+		switch recType {
+		case "turn_context":
+			if model == "" {
+				model = asString(payload["model"])
+			}
+		case "event_msg":
+			switch asString(payload["type"]) {
+			case "turn_aborted":
+				reason := firstNonEmpty(asString(payload["reason"]), "interrupted")
+				if !decidedEnd {
+					endStatus = SessionStatusInterrupted
+					decidedEnd = true
+				}
+				if lastMsg == "" {
+					lastMsg = "Turn aborted: " + reason
+					lastRole = "system"
+				}
+			case "task_complete":
+				if !decidedEnd {
+					endStatus = SessionStatusCompleted
+					decidedEnd = true
+				}
+				if lastMsg == "" {
+					if msg := strings.TrimSpace(asString(payload["last_agent_message"])); msg != "" {
+						lastMsg = msg
+						lastRole = "assistant"
+					}
+				}
+			case "agent_message":
+				if msg := strings.TrimSpace(asString(payload["message"])); msg != "" {
+					if !decidedEnd {
+						endStatus = SessionStatusCompleted
+						decidedEnd = true
+					}
+					if lastMsg == "" {
+						lastMsg = msg
+						lastRole = "assistant"
+					}
+				}
+			case "user_message":
+				if msg := codexdriver.SessionPromptText(asString(payload["message"])); msg != "" {
+					if !decidedEnd {
+						endStatus = SessionStatusWaitingReply
+						decidedEnd = true
+					}
+					if lastMsg == "" {
+						lastMsg = msg
+						lastRole = "user"
+					}
+				}
+			}
+		case "response_item":
+			subType := asString(payload["type"])
+			switch subType {
+			case "message":
+				role := asString(payload["role"])
+				text := strings.TrimSpace(extractAnyText(payload["content"]))
+				if text == "" {
+					continue
+				}
+				if role == "user" {
+					if strings.HasPrefix(text, "<turn_aborted>") {
+						if !decidedEnd {
+							endStatus = SessionStatusInterrupted
+							decidedEnd = true
+						}
+						continue
+					}
+					if codexdriver.IsInjectedSessionPrompt(text) {
+						continue
+					}
+					candidate := codexdriver.SessionPromptText(text)
+					if candidate == "" {
+						continue
+					}
+					if !decidedEnd {
+						endStatus = SessionStatusWaitingReply
+						decidedEnd = true
+					}
+					if lastMsg == "" {
+						lastMsg = candidate
+						lastRole = "user"
+					}
+					if summary == "" {
+						summary = candidate
+					}
+				} else if role == "assistant" {
+					phase := asString(payload["phase"])
+					if !decidedEnd {
+						if st := normalizeEndStatus(phase); st != SessionStatusUnknown {
+							endStatus = st
+						} else {
+							endStatus = SessionStatusCompleted
+						}
+						decidedEnd = true
+					}
+					if lastMsg == "" {
+						lastMsg = text
+						lastRole = "assistant"
+					}
+					if summary == "" {
+						summary = text
+					}
+				}
+			case "function_call_output", "custom_tool_call_output":
+				outText := strings.TrimSpace(extractAnyText(payload["output"]))
+				isErr := strings.HasPrefix(outText, "apply_patch verification failed") ||
+					strings.HasPrefix(outText, "patch rejected") ||
+					(strings.Contains(outText, "Process exited with code ") && !strings.Contains(outText, "Process exited with code 0"))
+				if !decidedEnd {
+					if isErr {
+						endStatus = SessionStatusError
+					} else {
+						endStatus = SessionStatusToolPending
+					}
+					decidedEnd = true
+				}
+				if lastMsg == "" && outText != "" {
+					lastMsg = outText
+					lastRole = "tool"
+				}
+			case "function_call", "custom_tool_call", "local_shell_call":
+				if !decidedEnd {
+					endStatus = SessionStatusToolPending
+					decidedEnd = true
+				}
+				if lastMsg == "" {
+					name := firstNonEmpty(asString(payload["name"]), subType)
+					lastMsg = "[" + name + "]"
+					lastRole = "tool"
+				}
 			}
 		}
 	}
@@ -248,6 +386,10 @@ func parseCodexMetaWithStat(env envscan.Environment, path string, titles map[str
 	meta.LastActiveAt = lastActiveAt
 	meta.Title = firstNonEmpty(titles[sessionID], firstPrompt)
 	meta.Summary = firstNonEmpty(summary, firstPrompt)
+	meta.FirstMessage = firstPrompt
+	meta.LastMessage = firstNonEmpty(lastMsg, summary)
+	meta.LastMessageRole = lastRole
+	meta.EndStatus = endStatus
 	meta.ResumeCommand = "codex resume " + QuoteShellArg(env, sessionID)
 	if size > 0 || mtimeMs > 0 {
 		fillFileMetaKnownStat(&meta, path, size, mtimeMs)
@@ -255,45 +397,6 @@ func parseCodexMetaWithStat(env envscan.Environment, path string, titles map[str
 		fillFileMeta(&meta, path)
 	}
 	return meta, true
-}
-
-func isCodexInjectedUserText(text string) bool {
-	trimmed := strings.TrimSpace(text)
-	for _, prefix := range []string{
-		"# AGENTS.md instructions",
-		"# AGENTS.md",
-		"<environment_context>",
-		"<user_instructions>",
-		"<turn_aborted>",
-	} {
-		if strings.HasPrefix(trimmed, prefix) {
-			return true
-		}
-	}
-	if strings.HasPrefix(trimmed, "<") && strings.HasSuffix(trimmed, ">") && strings.Contains(trimmed, "</") {
-		return true
-	}
-	return false
-}
-
-func extractCodexTitleCandidate(text string) string {
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" || isCodexInjectedUserText(trimmed) {
-		return ""
-	}
-	const idePrefix = "# Context from my IDE setup:"
-	if strings.HasPrefix(trimmed, idePrefix) {
-		lower := strings.ToLower(trimmed)
-		const marker = "my request for codex"
-		if idx := strings.Index(lower, marker); idx >= 0 {
-			rest := strings.TrimSpace(strings.TrimLeft(trimmed[idx+len(marker):], ":\r\n "))
-			if rest != "" {
-				return rest
-			}
-		}
-		return ""
-	}
-	return trimmed
 }
 
 type codexTokenUsage struct {
@@ -454,9 +557,11 @@ func loadCodexReader(meta SessionMeta, source io.Reader) (SessionDetail, error) 
 				}
 				switch role {
 				case "user":
-					if isCodexInjectedUserText(text) {
+					if strings.HasPrefix(text, "<turn_aborted>") {
+						pushMsg("system", ts, itemID, false, []SessionBlock{{Type: BlockEvent, Status: "interrupted", Text: "Turn aborted"}})
+					} else if codexdriver.IsInjectedSessionPrompt(text) {
 						pushMsg("user", ts, itemID, true, []SessionBlock{{Type: BlockText, Text: text}})
-					} else if prompt := extractCodexTitleCandidate(text); prompt != "" {
+					} else if prompt := codexdriver.SessionPromptText(text); prompt != "" {
 						pushMsg("user", ts, itemID, false, []SessionBlock{{Type: BlockText, Text: prompt}})
 					} else {
 						pushMsg("user", ts, itemID, true, []SessionBlock{{Type: BlockText, Text: text}})
@@ -574,7 +679,7 @@ func loadCodexReader(meta SessionMeta, source io.Reader) (SessionDetail, error) 
 				}
 			case "turn_aborted":
 				reason := firstNonEmpty(asString(payload["reason"]), "interrupted")
-				pushMsg("system", ts, "", false, []SessionBlock{{Type: BlockEvent, Text: "Turn aborted: " + reason}})
+				pushMsg("system", ts, "", false, []SessionBlock{{Type: BlockEvent, Status: "interrupted", Text: "Turn aborted: " + reason}})
 			case "thread_settings_applied":
 				if settings := asMap(payload["thread_settings"]); settings != nil {
 					if m := asString(settings["model"]); m != "" {

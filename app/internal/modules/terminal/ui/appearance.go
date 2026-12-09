@@ -10,10 +10,10 @@ import (
 
 	"agent_deck/internal/core/config"
 	"agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/drivers/terminal/native"
 	termtheme "agent_deck/internal/drivers/terminal/theme"
 	"agent_deck/internal/kit/i18n"
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )

@@ -198,6 +198,7 @@ var EnvStoreFaviconHostOverrides = map[string]string{
 	"wireshark":      "www.wireshark.org",
 	"ollama":         "ollama.com",
 	"everything":     "www.voidtools.com",
+	"argus":          "argustask.com",
 	"devtoys":        "devtoys.app",
 }
 

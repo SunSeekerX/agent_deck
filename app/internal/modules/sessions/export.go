@@ -9,8 +9,13 @@ import (
 	"agent_deck/internal/kit/i18n"
 )
 
-// ExportMarkdown 将完整会话详情导出为结构化 Markdown 文档
+// ExportMarkdown 将完整会话详情导出为结构化 Markdown 文档（默认使用 UTC RFC3339 时间戳）
 func ExportMarkdown(detail SessionDetail) string {
+	return ExportMarkdownInLocation(detail, nil, "")
+}
+
+// ExportMarkdownInLocation 按指定业务时区将完整会话详情导出为结构化 Markdown 文档（loc 为空时回退 UTC RFC3339）
+func ExportMarkdownInLocation(detail SessionDetail, loc *time.Location, tzBadge string) string {
 	var b strings.Builder
 
 	title := firstNonEmpty(detail.Meta.Title, detail.Meta.SessionID, i18n.T("t_export_untitled_session"))
@@ -31,10 +36,10 @@ func ExportMarkdown(detail SessionDetail) string {
 		writeMetaRow(&b, i18n.T("t_export_field_model"), "`"+detail.Meta.Model+"`")
 	}
 	if detail.Meta.CreatedAt > 0 {
-		writeMetaRow(&b, i18n.T("t_export_field_created_at"), formatExportTime(detail.Meta.CreatedAt))
+		writeMetaRow(&b, i18n.T("t_export_field_created_at"), formatExportTimeInLoc(detail.Meta.CreatedAt, loc, tzBadge))
 	}
 	if detail.Meta.LastActiveAt > 0 {
-		writeMetaRow(&b, i18n.T("t_export_field_last_active_at"), formatExportTime(detail.Meta.LastActiveAt))
+		writeMetaRow(&b, i18n.T("t_export_field_last_active_at"), formatExportTimeInLoc(detail.Meta.LastActiveAt, loc, tzBadge))
 	}
 	writeMetaRow(&b, i18n.T("t_export_field_message_count"), fmt.Sprintf("%d", len(detail.Messages)))
 	if detail.Meta.TotalInputTokens > 0 || detail.Meta.TotalOutputTokens > 0 {
@@ -65,7 +70,7 @@ func ExportMarkdown(detail SessionDetail) string {
 		b.WriteString(roleLabel)
 		if msg.Timestamp > 0 {
 			b.WriteString(" · ")
-			b.WriteString(formatExportTime(msg.Timestamp))
+			b.WriteString(formatExportTimeInLoc(msg.Timestamp, loc, tzBadge))
 		}
 		b.WriteString("\n\n")
 
@@ -224,6 +229,115 @@ func writeMarkdownBlock(b *strings.Builder, blk SessionBlock) {
 
 func formatExportTime(unixMs int64) string {
 	return time.UnixMilli(unixMs).UTC().Format(time.RFC3339)
+}
+
+func formatExportTimeInLoc(unixMs int64, loc *time.Location, tzHint string) string {
+	if loc == nil {
+		return formatExportTime(unixMs)
+	}
+	t := time.UnixMilli(unixMs).In(loc)
+	formatted := t.Format("2006-01-02 15:04:05")
+	badge := exportTimeZoneBadge(t, tzHint)
+	if badge != "" {
+		return formatted + " (" + badge + ")"
+	}
+	return formatted
+}
+
+// exportTimeZoneBadge 按每个历史时间戳 t 自身在 loc 下的真实时区偏移/夏令时生成徽标，
+// 避免在冬季导出夏季记录（或反之）时误用当前时刻的时区缩写（如把 EDT 错标为 EST）。
+func exportTimeZoneBadge(t time.Time, tzHint string) string {
+	hint := strings.TrimSpace(tzHint)
+	if hint == "Asia/Shanghai" {
+		return "UTC+8"
+	}
+	if hint == "UTC" {
+		return "UTC"
+	}
+	name, offset := t.Zone()
+	actual := formatUTCOffsetBadge(offset)
+	if name != "" && len(name) <= 5 && isASCIIExportTZ(name) {
+		actual = name
+	}
+	if hint == "" || strings.EqualFold(hint, "local") {
+		return actual
+	}
+	// 若调用方显式指定固定 UTC 偏移（如 "UTC+8"）且与时间戳 t 的真实偏移一致，则沿用该显式写法；
+	// 若调用方传入的是某单一季节缩写（如冬季 "EST"）或偏移不匹配，则强制采用 t 时刻的真实徽标（如 "EDT"）。
+	if parsedOffset, ok := parseUTCOffsetBadge(hint); ok && parsedOffset == offset {
+		return hint
+	}
+	return actual
+}
+
+func formatUTCOffsetBadge(offsetSec int) string {
+	if offsetSec == 0 {
+		return "UTC"
+	}
+	h := offsetSec / 3600
+	m := (offsetSec % 3600) / 60
+	if m == 0 {
+		return fmt.Sprintf("UTC%+d", h)
+	}
+	if m < 0 {
+		m = -m
+	}
+	return fmt.Sprintf("UTC%+d:%02d", h, m)
+}
+
+func parseUTCOffsetBadge(s string) (int, bool) {
+	if !strings.HasPrefix(s, "UTC") {
+		return 0, false
+	}
+	rest := s[3:]
+	if rest == "" {
+		return 0, true
+	}
+	if len(rest) < 2 || (rest[0] != '+' && rest[0] != '-') {
+		return 0, false
+	}
+	sign := 1
+	if rest[0] == '-' {
+		sign = -1
+	}
+	rest = rest[1:]
+	hours, mins := 0, 0
+	if idx := strings.IndexByte(rest, ':'); idx >= 0 {
+		hStr, mStr := rest[:idx], rest[idx+1:]
+		if len(hStr) == 0 || len(mStr) != 2 {
+			return 0, false
+		}
+		for i := 0; i < len(hStr); i++ {
+			if hStr[i] < '0' || hStr[i] > '9' {
+				return 0, false
+			}
+			hours = hours*10 + int(hStr[i]-'0')
+		}
+		for i := 0; i < len(mStr); i++ {
+			if mStr[i] < '0' || mStr[i] > '9' {
+				return 0, false
+			}
+			mins = mins*10 + int(mStr[i]-'0')
+		}
+	} else {
+		for i := 0; i < len(rest); i++ {
+			if rest[i] < '0' || rest[i] > '9' {
+				return 0, false
+			}
+			hours = hours*10 + int(rest[i]-'0')
+		}
+	}
+	return sign * (hours*3600 + mins*60), true
+}
+
+func isASCIIExportTZ(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // ExportJSON 将完整会话详情序列化为缩进良好的 JSON 字节流

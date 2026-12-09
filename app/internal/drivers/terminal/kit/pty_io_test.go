@@ -74,6 +74,36 @@ func TestFilterPasteTextBlocksBracketedBreakout(t *testing.T) {
 	}
 }
 
+func TestNormalizePasteForTerminalInputMatchesWindowsTerminal(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"plain_spaces", "  Hello   World  ", "  Hello   World  "},
+		{"single_cr", "Hello World\r", "Hello World\r"},
+		{"single_lf", "Hello World\n", "Hello World\r"},
+		{"single_crlf", "Hello World\r\n", "Hello World\r"},
+		{"multi_cr", "Hello\r  World\r", "Hello\r  World\r"},
+		{"multi_lf", "Hello\n  World\n", "Hello\r  World\r"},
+		{"multi_crlf", "Hello\r\n  World\r\n", "Hello\r  World\r"},
+		{"multi_blank_lines_crlf", "line1\r\n\r\n  line2\r\n123", "line1\r\r  line2\r123"},
+		{"tabs_and_spaces_preserved", "\tfoo   bar\r\n  baz\tqux\n", "\tfoo   bar\r  baz\tqux\r"},
+		{"controls_with_crlf", "Hello\r\nWorld\r\n\x01\x02\x03 123", "Hello\rWorld\r 123"},
+		{"backspaces_and_crlf", "e\bc\bh\bo\b \bhi\r\nsleep 1\r\n", "echo hi\rsleep 1\r"},
+		{"bracketed_breakout", "echo\x1b[201~", "echo[201~"},
+		{"c1_control", "echo\u009c", "echo"},
+		{"unicode_crlf", "你好\r\n\x01  世界\x02\r\n123", "你好\r  世界\r123"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NormalizePasteForTerminalInput(tc.in); got != tc.want {
+				t.Fatalf("NormalizePasteForTerminalInput(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestWriteAllChunkedZeroWriteReturnsErrShortWrite(t *testing.T) {
 	n, err := WriteAllChunked(zeroWriter{}, []byte("abc"), 64)
 	if !errors.Is(err, io.ErrShortWrite) || n != 0 {

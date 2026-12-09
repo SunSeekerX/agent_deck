@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -35,14 +36,25 @@ var contentSearchBufPool = sync.Pool{
 	},
 }
 
-// ContentSearchOptions 描述工作区全文内容检索（Ctrl+Shift+F）的查询选项
+// ContentSearchOptions 描述工作区全文内容检索（Ctrl+Shift+F）与批量替换（Ctrl+Shift+H）的查询选项
 type ContentSearchOptions struct {
 	Query         string
 	UseRegex      bool
 	CaseSensitive bool
+	WholeWord     bool
 	ExtFilter     string // 逗号/分号/空格分隔的文件后缀列表，如 ".go,.ts,.vue"
+	ExcludeFilter string // 逗号/分号/空格分隔的排除路径或 glob，如 "*.test.go, dist, generated/**"
+	ScopeDir      string // 可选限定目录，仅扫描该目录下的文件
 	MaxResults    int    // 默认 300
 	MaxFileBytes  int64  // 默认 2MB
+}
+
+// WorkspaceReplaceResult 描述工作区跨文件批量替换（Ctrl+Shift+H）的执行结果。
+type WorkspaceReplaceResult struct {
+	FilesModified     int
+	TotalReplacements int
+	ModifiedPaths     []string
+	Errors            []string
 }
 
 // ContentSearchHit 描述工作区全文内容检索的单条命中记录（1-based 行列号）
@@ -86,10 +98,47 @@ type contentLineMatcher struct {
 	lowerASCII      string
 	lowerASCIIBytes []byte
 	caseSensitive   bool
+	wholeWord       bool
 	useASCIIFold    bool
 	re              *regexp.Regexp
 	reLiteralPrefix []byte
 	reHasLineAnchor bool
+}
+
+func isSearchWordRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func isWholeWordMatchBytes(line []byte, start, end int) bool {
+	if start > 0 {
+		r, _ := utf8.DecodeLastRune(line[:start])
+		if isSearchWordRune(r) {
+			return false
+		}
+	}
+	if end < len(line) {
+		r, _ := utf8.DecodeRune(line[end:])
+		if isSearchWordRune(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isWholeWordMatchString(line string, start, end int) bool {
+	if start > 0 {
+		r, _ := utf8.DecodeLastRuneInString(line[:start])
+		if isSearchWordRune(r) {
+			return false
+		}
+	}
+	if end < len(line) {
+		r, _ := utf8.DecodeRuneInString(line[end:])
+		if isSearchWordRune(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func compileContentLineMatcher(opts ContentSearchOptions) (*contentLineMatcher, error) {
@@ -110,6 +159,7 @@ func compileContentLineMatcher(opts ContentSearchOptions) (*contentLineMatcher, 
 		return &contentLineMatcher{
 			query:           q,
 			caseSensitive:   opts.CaseSensitive,
+			wholeWord:       opts.WholeWord,
 			re:              re,
 			reLiteralPrefix: litPrefix,
 			reHasLineAnchor: strings.ContainsAny(q, "^$"),
@@ -120,6 +170,7 @@ func compileContentLineMatcher(opts ContentSearchOptions) (*contentLineMatcher, 
 			query:         q,
 			queryBytes:    []byte(q),
 			caseSensitive: true,
+			wholeWord:     opts.WholeWord,
 		}, nil
 	}
 	if isPureASCII(q) {
@@ -129,6 +180,7 @@ func compileContentLineMatcher(opts ContentSearchOptions) (*contentLineMatcher, 
 			lowerASCII:      low,
 			lowerASCIIBytes: []byte(low),
 			caseSensitive:   false,
+			wholeWord:       opts.WholeWord,
 			useASCIIFold:    true,
 		}, nil
 	}
@@ -140,6 +192,7 @@ func compileContentLineMatcher(opts ContentSearchOptions) (*contentLineMatcher, 
 	return &contentLineMatcher{
 		query:         q,
 		caseSensitive: false,
+		wholeWord:     opts.WholeWord,
 		re:            re,
 	}, nil
 }
@@ -332,21 +385,33 @@ func (m *contentLineMatcher) mightMatchBytes(data []byte) bool {
 
 // findMatchesInLineBytes 在单行原始字节切片上返回所有非重叠命中的 [startByte, endByte) 区间，避免非命中行分配 string。
 func (m *contentLineMatcher) findMatchesInLineBytes(line []byte, maxPerLine int) [][2]int {
-	if len(line) == 0 || m == nil {
+	if m == nil {
 		return nil
 	}
 	if m.re != nil {
-		raw := m.re.FindAllIndex(line, maxPerLine)
+		if len(line) == 0 && !m.reHasLineAnchor {
+			return nil
+		}
+		raw := m.re.FindAllIndex(line, -1)
 		if len(raw) == 0 {
 			return nil
 		}
 		out := make([][2]int, 0, len(raw))
 		for _, pair := range raw {
-			if len(pair) == 2 {
+			if len(pair) == 2 && pair[1] >= pair[0] {
+				if m.wholeWord && pair[1] > pair[0] && !isWholeWordMatchBytes(line, pair[0], pair[1]) {
+					continue
+				}
 				out = append(out, [2]int{pair[0], pair[1]})
+				if maxPerLine > 0 && len(out) >= maxPerLine {
+					break
+				}
 			}
 		}
 		return out
+	}
+	if len(line) == 0 {
+		return nil
 	}
 
 	var out [][2]int
@@ -369,32 +434,46 @@ func (m *contentLineMatcher) findMatchesInLineBytes(line []byte, maxPerLine int)
 				break
 			}
 		}
-		out = append(out, [2]int{idx, idx + qLen})
-		if maxPerLine > 0 && len(out) >= maxPerLine {
-			break
+		if !m.wholeWord || isWholeWordMatchBytes(line, idx, idx+qLen) {
+			out = append(out, [2]int{idx, idx + qLen})
+			if maxPerLine > 0 && len(out) >= maxPerLine {
+				break
+			}
 		}
 		pos = idx + qLen
 	}
 	return out
 }
 
-// findMatchesInLine 返回当前行内所有非重叠命中的 [startByte, endByte) 区间（跳过零宽死循环）。
+// findMatchesInLine 返回当前行内所有非重叠命中的 [startByte, endByte) 区间（支持零宽锚点 ^ / $）。
 func (m *contentLineMatcher) findMatchesInLine(line string, maxPerLine int) [][2]int {
-	if line == "" || m == nil {
+	if m == nil {
 		return nil
 	}
 	if m.re != nil {
-		raw := m.re.FindAllStringIndex(line, maxPerLine)
+		if line == "" && !m.reHasLineAnchor {
+			return nil
+		}
+		raw := m.re.FindAllStringIndex(line, -1)
 		if len(raw) == 0 {
 			return nil
 		}
 		out := make([][2]int, 0, len(raw))
 		for _, pair := range raw {
-			if len(pair) == 2 {
+			if len(pair) == 2 && pair[1] >= pair[0] {
+				if m.wholeWord && pair[1] > pair[0] && !isWholeWordMatchString(line, pair[0], pair[1]) {
+					continue
+				}
 				out = append(out, [2]int{pair[0], pair[1]})
+				if maxPerLine > 0 && len(out) >= maxPerLine {
+					break
+				}
 			}
 		}
 		return out
+	}
+	if line == "" {
+		return nil
 	}
 
 	var out [][2]int
@@ -417,9 +496,11 @@ func (m *contentLineMatcher) findMatchesInLine(line string, maxPerLine int) [][2
 				break
 			}
 		}
-		out = append(out, [2]int{idx, idx + qLen})
-		if maxPerLine > 0 && len(out) >= maxPerLine {
-			break
+		if !m.wholeWord || isWholeWordMatchString(line, idx, idx+qLen) {
+			out = append(out, [2]int{idx, idx + qLen})
+			if maxPerLine > 0 && len(out) >= maxPerLine {
+				break
+			}
 		}
 		pos = idx + qLen
 	}
@@ -453,6 +534,163 @@ func parseContentSearchExtFilter(raw string) map[string]bool {
 		return nil
 	}
 	return out
+}
+
+type contentSearchExcludePattern struct {
+	raw     string
+	hasPath bool
+}
+
+func parseContentSearchExcludeFilter(raw string) []contentSearchExcludePattern {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n' || r == '\r'
+	})
+	out := make([]contentSearchExcludePattern, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(strings.ReplaceAll(p, `\`, "/"))
+		p = strings.TrimPrefix(p, "./")
+		p = strings.Trim(p, "/")
+		if p == "" {
+			continue
+		}
+		low := strings.ToLower(p)
+		out = append(out, contentSearchExcludePattern{
+			raw:     low,
+			hasPath: strings.Contains(low, "/"),
+		})
+	}
+	return out
+}
+
+// matchGlobSegments matches slash-separated pattern segments (supporting recursive "**") against path segments.
+func matchGlobSegments(patSegs, pathSegs []string) bool {
+	pLen, tLen := len(patSegs), len(pathSegs)
+	// dp[j] tracks whether patSegs[0..i) matches pathSegs[0..j).
+	prev := make([]bool, tLen+1)
+	curr := make([]bool, tLen+1)
+	prev[0] = true
+	for i := 1; i <= pLen; i++ {
+		pat := patSegs[i-1]
+		for j := 0; j <= tLen; j++ {
+			curr[j] = false
+		}
+		if pat == "**" {
+			// "**" matches 0 segments (prev[j]) or >=1 segments (curr[j-1]).
+			for j := 0; j <= tLen; j++ {
+				if prev[j] || (j > 0 && curr[j-1]) {
+					curr[j] = true
+				}
+			}
+		} else {
+			for j := 1; j <= tLen; j++ {
+				if !prev[j-1] {
+					continue
+				}
+				if ok, _ := path.Match(pat, pathSegs[j-1]); ok {
+					curr[j] = true
+				}
+			}
+		}
+		prev, curr = curr, prev
+	}
+	return prev[tLen]
+}
+
+func matchContentSearchExclude(relSlash string, isDir bool, patterns []contentSearchExcludePattern) bool {
+	if len(patterns) == 0 || relSlash == "" {
+		return false
+	}
+	norm := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(relSlash, `\`, "/"), "./"))
+	norm = strings.Trim(norm, "/")
+	if norm == "" {
+		return false
+	}
+	base := path.Base(norm)
+	segs := strings.Split(norm, "/")
+	for _, pat := range patterns {
+		raw := pat.raw
+		if !pat.hasPath {
+			if raw == "**" {
+				return true
+			}
+			if strings.ContainsAny(raw, "*?[") {
+				if ok, _ := path.Match(raw, base); ok {
+					return true
+				}
+				for _, seg := range segs {
+					if ok, _ := path.Match(raw, seg); ok {
+						return true
+					}
+				}
+				continue
+			}
+			for _, seg := range segs {
+				if seg == raw {
+					return true
+				}
+			}
+			continue
+		}
+
+		// Path pattern containing '/' and/or '**' (including middle "**" like "src/**/generated.go").
+		patSegs := strings.Split(strings.Trim(raw, "/"), "/")
+		if matchGlobSegments(patSegs, segs) {
+			return true
+		}
+		// Match against suffix subpaths for relative multi-segment patterns like "foo/*.go" or "a/**/b.go".
+		if patSegs[0] != "**" {
+			for i := 1; i < len(segs); i++ {
+				if matchGlobSegments(patSegs, segs[i:]) {
+					return true
+				}
+			}
+		}
+		// If pattern targets a directory (e.g. "src/**/dist" or "vendor/foo/**"), also exclude files inside it.
+		cleanPat := strings.TrimSuffix(raw, "/**")
+		cleanPat = strings.TrimPrefix(cleanPat, "**/")
+		if cleanPat != "" && !strings.Contains(cleanPat, "**") {
+			if norm == cleanPat || strings.HasPrefix(norm, cleanPat+"/") || strings.Contains(norm, "/"+cleanPat+"/") {
+				return true
+			}
+			if !isDir && strings.HasSuffix(norm, "/"+cleanPat) {
+				return true
+			}
+		} else if len(patSegs) > 0 && patSegs[len(patSegs)-1] == "**" {
+			dirPat := patSegs[:len(patSegs)-1]
+			if len(dirPat) > 0 && matchGlobSegments(dirPat, segs) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func resolveScopedSearchFolders(folders []WorkspaceFolder, scopeDir string) []WorkspaceFolder {
+	scope := strings.TrimSpace(scopeDir)
+	if scope == "" {
+		return folders
+	}
+	scopeKey := strings.TrimRight(PathKey(scope), "/")
+	for _, f := range folders {
+		rootKey := strings.TrimRight(PathKey(f.Path), "/")
+		if rootKey != "" && (scopeKey == rootKey || strings.HasPrefix(scopeKey, rootKey+"/")) {
+			scoped := f
+			scoped.Path = scope
+			if scopeKey != rootKey {
+				scoped.Name = filepath.Base(scope)
+			}
+			return []WorkspaceFolder{scoped}
+		}
+	}
+	return []WorkspaceFolder{{
+		ID:   "scope:" + scopeKey,
+		Name: filepath.Base(scope),
+		Path: scope,
+	}}
 }
 
 func trimContentSearchPreview(line string, matchStartByte int) string {
@@ -529,6 +767,7 @@ func parseWSLContentSearchStream(
 	folder WorkspaceFolder,
 	matcher *contentLineMatcher,
 	extFilter map[string]bool,
+	excludePatterns []contentSearchExcludePattern,
 	maxResults int,
 	cancelSub context.CancelFunc,
 ) (hits []indexedContentHit, filesScanned int, truncated bool, sawHeader bool) {
@@ -562,7 +801,7 @@ func parseWSLContentSearchStream(
 		}
 		rel := strings.TrimPrefix(strings.ReplaceAll(rawPath, `\`, "/"), "./")
 		rel = strings.TrimPrefix(rel, "/")
-		if rel == "" || pathHasSkippedDirSegment(rel) {
+		if rel == "" || pathHasSkippedDirSegment(rel) || matchContentSearchExclude(rel, false, excludePatterns) {
 			continue
 		}
 		ext := strings.ToLower(path.Ext(rel))
@@ -727,6 +966,8 @@ func SearchWorkspaceContent(ctx context.Context, folders []WorkspaceFolder, opts
 		maxFileBytes = DefaultContentSearchMaxFileBytes
 	}
 	extFilter := parseContentSearchExtFilter(opts.ExtFilter)
+	excludePatterns := parseContentSearchExcludeFilter(opts.ExcludeFilter)
+	folders = resolveScopedSearchFolders(folders, opts.ScopeDir)
 
 	searchCtx, cancelSearch := context.WithCancel(ctx)
 	defer cancelSearch()
@@ -869,7 +1110,7 @@ func SearchWorkspaceContent(ctx context.Context, folders []WorkspaceFolder, opts
 			cancelSearch()
 			break
 		}
-		if wslHits, wslFiles, wslTrunc, handled := searchFolderContentWSL(searchCtx, idx, f, opts, matcher, extFilter, remaining, maxFileBytes); handled {
+		if wslHits, wslFiles, wslTrunc, handled := searchFolderContentWSL(searchCtx, idx, f, opts, matcher, extFilter, excludePatterns, remaining, maxFileBytes); handled {
 			filesScanned.Add(int64(wslFiles))
 			if len(wslHits) > 0 {
 				mu.Lock()
@@ -906,10 +1147,20 @@ func SearchWorkspaceContent(ctx context.Context, folders []WorkspaceFolder, opts
 				return nil
 			}
 			name := d.Name()
+			rel, rerr := filepath.Rel(root, p)
+			if rerr != nil {
+				rel = name
+			}
+			relSlash := filepath.ToSlash(rel)
 			if d.IsDir() {
-				if p != root && searchSkipDirs[strings.ToLower(name)] {
-					return filepath.SkipDir
+				if p != root {
+					if searchSkipDirs[strings.ToLower(name)] || matchContentSearchExclude(relSlash, true, excludePatterns) {
+						return filepath.SkipDir
+					}
 				}
+				return nil
+			}
+			if matchContentSearchExclude(relSlash, false, excludePatterns) {
 				return nil
 			}
 			ext := strings.ToLower(filepath.Ext(name))
@@ -924,16 +1175,12 @@ func SearchWorkspaceContent(ctx context.Context, folders []WorkspaceFolder, opts
 			if ierr != nil || info.IsDir() || info.Size() <= 0 || info.Size() > maxFileBytes {
 				return nil
 			}
-			rel, rerr := filepath.Rel(root, p)
-			if rerr != nil {
-				rel = name
-			}
 			job := contentSearchJob{
 				folderIdx:  folderIdx,
 				folderID:   folder.ID,
 				folderName: folder.Name,
 				absPath:    p,
-				relPath:    filepath.ToSlash(rel),
+				relPath:    relSlash,
 			}
 			select {
 			case jobs <- job:

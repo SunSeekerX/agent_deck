@@ -2,7 +2,6 @@ package termkit
 
 import (
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"agent_deck/internal/kit/secguard"
@@ -57,22 +56,39 @@ func SanitizePasteText(raw string) (cleaned string, stripped bool) {
 	return cleaned, len(cleaned) != len(raw)
 }
 
-// TrimPasteText 严格对齐 Windows Terminal Utils::TrimPaste：
+// TrimPasteText 严格对齐 Windows Terminal Utils::TrimPaste（src/types/utils.cpp）：
 //   - 开启 Bracketed Paste 时原样保留，避免破坏编辑器/TUI 对多行与空白的语义；
-//   - 非 Bracketed Paste 时：全空白返回空串；正文仅单行（末尾附带空格、制表符或换行）则裁去尾部空白与换行
-//     防止误触发回车执行；真正包含多行正文的文本保留尾部换行。
+//   - 非 Bracketed Paste 时仅按 ASCII 空白（\t \n \v \f \r 空格）判定，保留全角空格/NBSP 等 Unicode 空白：
+//     全为 ASCII 空白返回空串；包含多行正文（首个 \n/\v/\f/\r 位于最后一个非空白字符之前）原样保留
+//     全部前导/行内/尾部空格与换行；仅单行正文时裁去末尾 ASCII 空白与换行防止误触发回车执行。
 func TrimPasteText(text string, bracketedPaste bool) string {
 	if bracketedPaste || text == "" {
 		return text
 	}
-	trimmedRight := strings.TrimRightFunc(text, unicode.IsSpace)
-	if trimmedRight == "" {
+	lastNonSpace := -1
+	for i := len(text) - 1; i >= 0; i-- {
+		if !isWindowsTerminalASCIIPasteSpace(text[i]) {
+			lastNonSpace = i
+			break
+		}
+	}
+	if lastNonSpace < 0 {
 		return ""
 	}
-	if strings.ContainsAny(trimmedRight, "\r\n") {
+	firstNewline := strings.IndexAny(text, "\n\v\f\r")
+	if firstNewline >= 0 && firstNewline < lastNonSpace {
 		return text
 	}
-	return trimmedRight
+	return text[:lastNonSpace+1]
+}
+
+func isWindowsTerminalASCIIPasteSpace(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\v', '\f', '\r':
+		return true
+	default:
+		return false
+	}
 }
 
 // SafePastePreview 按 UTF-8 rune 边界安全截断文本至 maxRunes 字符并在超出时附加 "\n…"。

@@ -18,11 +18,13 @@ type Module struct {
 	host        host.HostContext
 	wtWS        winTweakState
 	sysOps      *sysOpsUIState
+	advisor     *advisorUIState
 	headerRev   uikit.Rev
 	tabRev      uikit.Rev
 	bodyRev     uikit.Rev
 	defenderRev uikit.Rev
 	startupRev  uikit.Rev
+	advisorRev  uikit.Rev
 }
 
 func (m *Module) bumpHeader() {
@@ -50,6 +52,11 @@ func (m *Module) bumpStartup() {
 	uikit.BumpChrome()
 }
 
+func (m *Module) bumpAdvisor() {
+	m.advisorRev.Bump()
+	uikit.BumpChrome()
+}
+
 var (
 	_ host.Feature         = (*Module)(nil)
 	_ host.LifecycleHook   = (*Module)(nil)
@@ -61,8 +68,9 @@ var (
 // New 创建独立的 Windows 调优与系统运维 UI 积木实例。
 func New() *Module {
 	return &Module{
-		wtWS:   defaultWinTweakState(),
-		sysOps: defaultSysOpsUIState(),
+		wtWS:    defaultWinTweakState(),
+		sysOps:  defaultSysOpsUIState(),
+		advisor: defaultAdvisorUIState(),
 	}
 }
 
@@ -106,6 +114,7 @@ func (m *Module) Init(h host.HostContext) error {
 		m.wtWS.RiskFilter = "all"
 	}
 	m.ensureSysOpsUI()
+	m.ensureAdvisorUI()
 
 	if m.isDemo() {
 		m.LoadDemoData()
@@ -131,6 +140,8 @@ func (m *Module) OnEnter() {
 		m.ensureDefenderExclusionsLoaded()
 	case winTweakTabStartup:
 		m.ensureStartupItemsLoaded()
+	case winTweakTabAdvisor:
+		m.ensureAdvisorLoaded()
 	}
 }
 
@@ -148,6 +159,10 @@ func (m *Module) Shutdown(_ context.Context) error {
 		m.sysOps.DefenderRunner.Cancel()
 		m.sysOps.StartupRunner.Cancel()
 	}
+	if m.advisor != nil {
+		m.advisor.ScanRunner.Cancel()
+		m.advisor.ApplyRunner.Cancel()
+	}
 	return nil
 }
 
@@ -155,7 +170,7 @@ func (m *Module) Shutdown(_ context.Context) error {
 func (m *Module) OnNavigate(payload any) {
 	switch v := payload.(type) {
 	case int:
-		if v >= winTweakTabOverview && v <= winTweakTabStartup {
+		if v >= winTweakTabOverview && v <= winTweakTabAdvisor {
 			m.wtWS.Tab = v
 		}
 	case string:
@@ -178,6 +193,9 @@ func (m *Module) OnNavigate(payload any) {
 		case "startup", "autorun":
 			m.wtWS.Tab = winTweakTabStartup
 			m.ensureStartupItemsLoaded()
+		case "advisor", "health", "diagnose":
+			m.wtWS.Tab = winTweakTabAdvisor
+			m.ensureAdvisorLoaded()
 		}
 	}
 	m.tabRev.Bump()
@@ -191,9 +209,11 @@ func (m *Module) LoadDemoData() {
 	st.StartupLoaded = false
 	m.ensureDefenderExclusionsLoaded()
 	m.ensureStartupItemsLoaded()
+	m.loadAdvisorDemoData()
 	m.bumpAll()
 	m.defenderRev.Bump()
 	m.startupRev.Bump()
+	m.advisorRev.Bump()
 }
 
 // RefreshDemoLocalizedData 在语言热切换时重新本地化演示数据。
@@ -203,6 +223,7 @@ func (m *Module) RefreshDemoLocalizedData() {
 	m.tabRev.Bump()
 	m.defenderRev.Bump()
 	m.startupRev.Bump()
+	m.advisorRev.Bump()
 }
 
 // Commands 向全局命令面板贡献 Windows 调优与系统运维快捷动作。
@@ -310,6 +331,23 @@ func (m *Module) Commands() []host.CommandAction {
 					m.host.Navigate(host.ModuleWinTweak, "startup")
 				}
 				m.ensureStartupItemsLoaded()
+			},
+		},
+		{
+			ID:       "wintweak.advisor_scan",
+			Category: catAction,
+			Title:    i18n.T("t_winopt_tab_advisor"),
+			Subtitle: i18n.T("t_winopt_cmd_subtitle"),
+			Badge:    badgeAction,
+			Keywords: "advisor health diagnose bufferbloat usb browser pagefile optimize windows",
+			Icon:     uikit.IconMonitor,
+			Priority: 77,
+			Execute: func() {
+				m.wtWS.Tab = winTweakTabAdvisor
+				if m.host != nil {
+					m.host.Navigate(host.ModuleWinTweak, "advisor")
+				}
+				m.ensureAdvisorLoaded()
 			},
 		},
 	}

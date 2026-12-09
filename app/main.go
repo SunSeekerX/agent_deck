@@ -30,6 +30,7 @@ import (
 	termkit "agent_deck/internal/drivers/terminal/kit"
 	_ "agent_deck/internal/drivers/winclean"
 	_ "agent_deck/internal/drivers/windrv"
+	_ "agent_deck/internal/drivers/winopt"
 	"agent_deck/internal/kit/applog"
 	"agent_deck/internal/kit/devnet"
 	"agent_deck/internal/kit/i18n"
@@ -316,10 +317,11 @@ func main() {
 		MaxAgeDays:         logCfg.MaxAgeDays,
 		Compress:           logCfg.Compress,
 		KeepCrashReports:   logCfg.KeepCrashReports,
-		MirrorStderr:       isDev,
-		EnableCrashCapture: !demoMode,
-		EnableSentinel:     !demoMode,
-		BridgeStdLog:       true,
+		MirrorStderr:                 isDev,
+		EnableCrashCapture:           !demoMode,
+		EnableSentinel:               !demoMode,
+		SuppressSyntheticUncleanExit: isDev,
+		BridgeStdLog:                 true,
 		AppVersion:         updater.DisplayVersion(),
 		BuildCommit:        updater.BuildCommit,
 		BuildProfile:       buildProf,

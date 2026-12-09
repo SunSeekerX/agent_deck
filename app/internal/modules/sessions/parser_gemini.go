@@ -386,12 +386,16 @@ func parseGeminiMetaWithStat(env envscan.Environment, path, projectDir string, s
 	}
 
 	title := ""
+	firstUser := ""
 	model := ""
 	for _, m := range msgs {
 		msgType := asString(m["type"])
-		if title == "" && msgType == "user" {
+		if msgType == "user" {
 			text := strings.TrimSpace(extractGeminiContentText(m["content"]))
-			if !isGeminiIgnoredUserText(text) {
+			if firstUser == "" && text != "" && !isGeminiInjectedUserText(text) {
+				firstUser = text
+			}
+			if title == "" && !isGeminiIgnoredUserText(text) {
 				title = text
 			}
 		}
@@ -399,6 +403,85 @@ func parseGeminiMetaWithStat(env envscan.Environment, path, projectDir string, s
 			if mdl := asString(m["model"]); mdl != "" {
 				model = mdl
 			}
+		}
+	}
+
+	var (
+		lastMsg    string
+		lastRole   string
+		endStatus  string
+		decidedEnd bool
+	)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		msgType := asString(m["type"])
+		switch msgType {
+		case "error":
+			text := strings.TrimSpace(extractGeminiContentText(m["content"]))
+			if !decidedEnd {
+				endStatus = SessionStatusError
+				decidedEnd = true
+			}
+			if lastMsg == "" && text != "" {
+				lastMsg = text
+				lastRole = "system"
+			}
+		case "user":
+			text := strings.TrimSpace(extractGeminiContentText(m["content"]))
+			if text == "" || isGeminiInjectedUserText(text) {
+				continue
+			}
+			if !decidedEnd {
+				endStatus = SessionStatusWaitingReply
+				decidedEnd = true
+			}
+			if lastMsg == "" {
+				lastMsg = text
+				lastRole = "user"
+			}
+		case "gemini":
+			text := strings.TrimSpace(extractGeminiContentText(m["content"]))
+			calls := asSlice(m["toolCalls"])
+			var (
+				lastCallName   string
+				lastCallStatus string
+			)
+			for j := len(calls) - 1; j >= 0; j-- {
+				c := asMap(calls[j])
+				if c == nil {
+					continue
+				}
+				if name := asString(c["name"]); name != "" {
+					lastCallName = name
+					lastCallStatus = normalizeToolStatus(asString(c["status"]))
+					break
+				}
+			}
+			if !decidedEnd {
+				if lastCallName != "" {
+					if lastCallStatus == "error" {
+						endStatus = SessionStatusError
+					} else {
+						endStatus = SessionStatusToolPending
+					}
+					decidedEnd = true
+				} else if text != "" {
+					endStatus = SessionStatusCompleted
+					decidedEnd = true
+				}
+			}
+			if lastMsg == "" {
+				if text != "" {
+					lastMsg = text
+					lastRole = "assistant"
+				} else if lastCallName != "" {
+					lastMsg = "[" + lastCallName + "]"
+					lastRole = "tool"
+				}
+			}
+		}
+		if decidedEnd && lastMsg != "" {
+			break
 		}
 	}
 
@@ -411,8 +494,12 @@ func parseGeminiMetaWithStat(env envscan.Environment, path, projectDir string, s
 	meta.Model = model
 	meta.CreatedAt = parseTimestampMs(doc["startTime"])
 	meta.LastActiveAt = parseTimestampMs(doc["lastUpdated"])
-	meta.Title = title
-	meta.Summary = title
+	meta.Title = firstNonEmpty(title, firstUser)
+	meta.Summary = firstNonEmpty(lastMsg, title, firstUser)
+	meta.FirstMessage = firstNonEmpty(title, firstUser)
+	meta.LastMessage = lastMsg
+	meta.LastMessageRole = lastRole
+	meta.EndStatus = endStatus
 	meta.MessageCount = len(msgs)
 	meta.ResumeCommand = "gemini --resume " + QuoteShellArg(env, sessionID)
 	if hasStat {
@@ -497,12 +584,16 @@ func loadGemini(meta SessionMeta) (SessionDetail, error) {
 			if text == "" {
 				continue
 			}
+			status := ""
+			if asString(m["type"]) == "error" {
+				status = "error"
+			}
 			messages = append(messages, SessionMessage{
 				ID:        msgID,
 				Role:      "system",
 				Timestamp: ts,
 				Injected:  asString(m["type"]) == "info",
-				Blocks:    []SessionBlock{{Type: BlockEvent, Text: text}},
+				Blocks:    []SessionBlock{{Type: BlockEvent, Status: status, Text: text}},
 			})
 		}
 	}

@@ -2,10 +2,12 @@ package ui
 
 import (
 	"fmt"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
 
+	envscan "agent_deck/internal/core/env"
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
@@ -81,16 +83,23 @@ func normalizeSlashPath(p string) string {
 	return s
 }
 
+// canonicalTabPathKey 与 equalPath 保持一致：WSL/Linux 路径严格区分大小写，Windows 本地路径忽略大小写。
+func canonicalTabPathKey(p string) string {
+	s := strings.TrimSpace(p)
+	if s == "" {
+		return ""
+	}
+	if distro, unixPath, ok := envscan.ToWSLUnixPath(s); ok {
+		return "wsl:" + strings.ToLower(distro) + ":" + path.Clean(unixPath)
+	}
+	if strings.HasPrefix(s, "/") {
+		return "unix:" + path.Clean(s)
+	}
+	return "win:" + strings.ToLower(normalizeSlashPath(filepath.Clean(s)))
+}
+
 func isPathWithinRoot(filePath, rootPath string) bool {
-	fp := strings.ToLower(normalizeSlashPath(filePath))
-	rp := strings.ToLower(normalizeSlashPath(rootPath))
-	if fp == "" || rp == "" {
-		return false
-	}
-	if fp == rp {
-		return true
-	}
-	return strings.HasPrefix(fp, rp+"/")
+	return pathWithinDir(filePath, rootPath)
 }
 
 func splitParentSegments(filePath string) []string {
@@ -104,7 +113,7 @@ func splitParentSegments(filePath string) []string {
 	segs := make([]string, 0, len(raw))
 	for _, seg := range raw {
 		seg = strings.TrimSpace(seg)
-		if seg == "" || strings.HasSuffix(seg, ":") {
+		if seg == "" {
 			continue
 		}
 		segs = append(segs, seg)
@@ -112,7 +121,7 @@ func splitParentSegments(filePath string) []string {
 	return segs
 }
 
-// computeTabDisambigHints 为多个同名已打开文件生成最短可区分父目录提示（唯一文件名返回空串）。
+// computeTabDisambigHints 为多个同名已打开文件生成最短且严格唯一的可区分父目录提示（唯一文件名返回空串）。
 func computeTabDisambigHints(tabs []*codeEditorTab) map[string]string {
 	byName := make(map[string][]*codeEditorTab, len(tabs))
 	for _, t := range tabs {
@@ -136,12 +145,11 @@ func computeTabDisambigHints(tabs []*codeEditorTab) map[string]string {
 				maxDepth = len(segs)
 			}
 		}
-		if maxDepth > 4 {
-			maxDepth = 4
-		}
 		resolved := make(map[string]string, len(dup))
+		usedLower := make(map[string]bool, len(dup))
 		for depth := 1; depth <= maxDepth; depth++ {
 			counts := make(map[string]int, len(dup))
+			exactCounts := make(map[string]int, len(dup))
 			cands := make(map[string]string, len(dup))
 			for _, t := range dup {
 				if _, done := resolved[t.Path]; done {
@@ -158,13 +166,18 @@ func computeTabDisambigHints(tabs []*codeEditorTab) map[string]string {
 				}
 				cands[t.Path] = cand
 				counts[strings.ToLower(cand)]++
+				exactCounts[cand]++
 			}
 			for _, t := range dup {
 				if _, done := resolved[t.Path]; done {
 					continue
 				}
 				cand := cands[t.Path]
-				if cand != "" && (counts[strings.ToLower(cand)] == 1 || depth == maxDepth) {
+				lower := strings.ToLower(cand)
+				if cand != "" && !usedLower[lower] && counts[lower] == 1 {
+					resolved[t.Path] = cand
+					usedLower[lower] = true
+				} else if depth == maxDepth && cand != "" && exactCounts[cand] == 1 {
 					resolved[t.Path] = cand
 				}
 			}
@@ -172,8 +185,17 @@ func computeTabDisambigHints(tabs []*codeEditorTab) map[string]string {
 				break
 			}
 		}
-		for p, h := range resolved {
-			hints[p] = h
+		for _, t := range dup {
+			if h, ok := resolved[t.Path]; ok && h != "" {
+				hints[t.Path] = h
+				continue
+			}
+			norm := normalizeSlashPath(t.Path)
+			if idx := strings.LastIndex(norm, "/"); idx > 0 {
+				hints[t.Path] = norm[:idx]
+			} else {
+				hints[t.Path] = norm
+			}
 		}
 	}
 	return hints
@@ -206,7 +228,7 @@ func groupEditorTabsByProject(tabs []*codeEditorTab, folders []codews.WorkspaceF
 	// Pre-register folders in workspace order so project groups stay stable with the sidebar tree.
 	orderedKeys := make([]string, 0, len(folders))
 	for _, f := range folders {
-		k := "folder:" + firstNonEmpty(f.ID, strings.ToLower(normalizeSlashPath(f.Path)))
+		k := "folder:" + firstNonEmpty(f.ID, canonicalTabPathKey(f.Path))
 		orderedKeys = append(orderedKeys, k)
 	}
 
@@ -225,7 +247,7 @@ func groupEditorTabsByProject(tabs []*codeEditorTab, folders []codews.WorkspaceF
 			bestLen := -1
 			for _, f := range folders {
 				if isPathWithinRoot(t.Path, f.Path) {
-					if l := len(normalizeSlashPath(f.Path)); l > bestLen {
+					if l := len(canonicalTabPathKey(f.Path)); l > bestLen {
 						bestLen = l
 						fCopy := f
 						matched = &fCopy
@@ -234,7 +256,7 @@ func groupEditorTabsByProject(tabs []*codeEditorTab, folders []codews.WorkspaceF
 			}
 		}
 		if matched != nil {
-			k := "folder:" + firstNonEmpty(matched.ID, strings.ToLower(normalizeSlashPath(matched.Path)))
+			k := "folder:" + firstNonEmpty(matched.ID, canonicalTabPathKey(matched.Path))
 			title := firstNonEmpty(strings.TrimSpace(matched.Name), filepath.Base(matched.Path))
 			addToGroup(k, title, matched.Path, t)
 		} else {
@@ -268,6 +290,48 @@ func groupEditorTabsByProject(tabs []*codeEditorTab, folders []codews.WorkspaceF
 	return res
 }
 
+func relativeDirWithinRoot(dirPath, rootPath string) (string, bool) {
+	if dirPath == "" || rootPath == "" {
+		return "", false
+	}
+	// A trailing separator keeps spaces in the final WSL directory segment intact.
+	distroD, unixD, wslD := envscan.ToWSLUnixPath(dirPath + "/")
+	distroR, unixR, wslR := envscan.ToWSLUnixPath(rootPath + "/")
+	if wslD || wslR {
+		if !wslD || !wslR || !strings.EqualFold(distroD, distroR) {
+			return "", false
+		}
+		dirPath, rootPath = unixD, unixR
+	} else {
+		unixDir := strings.HasPrefix(dirPath, "/") && !strings.HasPrefix(dirPath, "//")
+		unixRoot := strings.HasPrefix(rootPath, "/") && !strings.HasPrefix(rootPath, "//")
+		if unixDir != unixRoot {
+			return "", false
+		}
+		if !unixDir {
+			rel, err := filepath.Rel(filepath.Clean(rootPath), filepath.Clean(dirPath))
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return "", false
+			}
+			if rel == "." {
+				return "", true
+			}
+			return filepath.ToSlash(rel), true
+		}
+	}
+	cd, cr := path.Clean(dirPath), path.Clean(rootPath)
+	if cd == cr {
+		return "", true
+	}
+	if cr == "/" {
+		return strings.TrimPrefix(cd, "/"), true
+	}
+	if strings.HasPrefix(cd, cr+"/") {
+		return cd[len(cr)+1:], true
+	}
+	return "", false
+}
+
 func tabGroupRelDir(tab *codeEditorTab, grp editorTabGroup) string {
 	if tab == nil {
 		return ""
@@ -279,12 +343,8 @@ func tabGroupRelDir(tab *codeEditorTab, grp editorTabGroup) string {
 	}
 	dir := fp[:idx]
 	if grp.RootPath != "" {
-		rp := normalizeSlashPath(grp.RootPath)
-		if strings.EqualFold(dir, rp) {
-			return ""
-		}
-		if strings.HasPrefix(strings.ToLower(dir), strings.ToLower(rp)+"/") {
-			return dir[len(rp)+1:]
+		if rel, ok := relativeDirWithinRoot(dir, grp.RootPath); ok {
+			return rel
 		}
 	}
 	// Fallback: strip filename from tab.RelPath when available.
@@ -317,6 +377,12 @@ func (m *Module) editorTabsHash() (hash uint64, dirtyCnt int) {
 		} else {
 			hash = fnvMixInt(hash, 0)
 		}
+		if t.Pinned {
+			hash = fnvMixInt(hash, 3)
+		}
+		if t.Preview {
+			hash = fnvMixInt(hash, 5)
+		}
 	}
 	return hash, dirtyCnt
 }
@@ -329,8 +395,39 @@ func (m *Module) attachCodeTabContextMenu(btn ui.Element, tCopy *codeEditorTab) 
 		menu.Item(i18n.T("t_codews_tab_close_others")).Icon(uikit.MenuIconForSVG(uikit.IconClose)).Disabled(len(m.codeWS.Tabs) <= 1).OnClick(uikit.Action(func() {
 			m.closeOtherCodeTabs(tCopy.Path)
 		}))
+		menu.Item(i18n.T("t_codews_tab_close_right")).Icon(uikit.MenuIconForSVG(uikit.IconChevronRight)).OnClick(uikit.Action(func() {
+			m.closeCodeTabsToRight(tCopy.Path)
+		}))
+		menu.Item(i18n.T("t_codews_tab_close_saved")).Icon(uikit.MenuIconForSVG(uikit.IconCheck)).OnClick(uikit.Action(func() {
+			m.closeSavedCodeTabs()
+		}))
 		menu.Item(i18n.T("t_codews_tab_close_all")).Icon(uikit.MenuIconForSVG(uikit.IconTrash)).Danger().OnClick(uikit.Action(func() {
 			m.closeAllCodeTabs()
+		}))
+		menu.Separator()
+		pinLbl := i18n.T("t_codews_tab_pin")
+		if tCopy.Pinned {
+			pinLbl = i18n.T("t_codews_tab_unpin")
+		}
+		menu.Item(pinLbl).Icon(uikit.MenuIconForSVG(uikit.IconPin)).Checked(tCopy.Pinned).OnClick(uikit.Action(func() {
+			m.TogglePinCodeTab(tCopy.Path)
+		}))
+		if tCopy.Preview {
+			menu.Item(i18n.T("t_codews_tab_keep_open")).Icon(uikit.MenuIconForSVG(uikit.IconCheck)).OnClick(uikit.Action(func() {
+				m.PromotePreviewCodeTab(tCopy.Path)
+			}))
+		}
+		menu.Item(i18n.T("t_codews_split_open_right")).Icon(uikit.MenuIconForSVG(uikit.IconLayers)).OnClick(uikit.Action(func() {
+			m.OpenFileInSecondarySplit(tCopy.Path)
+		}))
+		menu.Item(i18n.T("t_codews_compare_clipboard")).Icon(uikit.MenuIconForSVG(uikit.IconDiff)).OnClick(uikit.Action(func() {
+			m.CompareFileWithClipboard(tCopy.Path)
+		}))
+		menu.Item(i18n.T("t_git_timeline_open")).Icon(uikit.MenuIconForSVG(uikit.IconHistory)).OnClick(uikit.Action(func() {
+			m.OpenFileGitHistoryModal(tCopy.Path, false)
+		}))
+		menu.Item(i18n.T("t_git_blame_open")).Icon(uikit.MenuIconForSVG(uikit.IconUser)).OnClick(uikit.Action(func() {
+			m.OpenFileGitHistoryModal(tCopy.Path, true)
 		}))
 		menu.Separator()
 		if m.effectiveEditorTabMode() == codews.EditorTabVertical {
@@ -342,6 +439,11 @@ func (m *Module) attachCodeTabContextMenu(btn ui.Element, tCopy *codeEditorTab) 
 				m.setEditorTabMode(codews.EditorTabVertical)
 			}))
 		}
+		menu.Item(i18n.T("t_codews_tab_preview_mode_toggle")).Icon(uikit.MenuIconForSVG(uikit.IconEye)).Checked(!m.codeWS.Data.DisablePreviewTabs).OnClick(uikit.Action(func() {
+			m.codeWS.Data.DisablePreviewTabs = !m.codeWS.Data.DisablePreviewTabs
+			m.saveCodeWorkspaceAsync()
+			m.bumpEditorTabChange()
+		}))
 		menu.Separator()
 		tabRoot := ""
 		if af := m.activeCodeFolder(); af != nil {
@@ -354,6 +456,9 @@ func (m *Module) attachCodeTabContextMenu(btn ui.Element, tCopy *codeEditorTab) 
 			m.CopyTreeEntryPath(tabRoot, tCopy.Path, true)
 		}))
 		menu.Separator()
+		menu.Item(i18n.T("t_codews_reveal_in_tree")).Icon(uikit.MenuIconForSVG(uikit.IconFocus)).OnClick(uikit.Action(func() {
+			m.revealPathInSidebarTree(tCopy.Path)
+		}))
 		menu.Item(i18n.T("t_codews_menu_open_vscode")).Icon(uikit.MenuIconForTool("vscode")).OnClick(uikit.Action(func() {
 			_ = registry.OpenInVSCode(registry.VSCodeOpenOptions{Path: tCopy.Path})
 		}))
@@ -519,6 +624,9 @@ func (m *Module) renderEditorHorizontalTabBar(p uikit.Palette) {
 							mygostyle.Background(bgCol), mygostyle.BorderWidth(1), mygostyle.BorderColor(borderCol), hoverAttr,
 						).Label(tabLabel)
 						btn.Children(func() {
+							if tCopy.Pinned {
+								ui.Icon(uikit.IconPin).Style(uikit.SizeAttr(10, 10), mygostyle.TextColor(p.Accent), mygostyle.NoShrink(true))
+							}
 							m.renderFileIcon(p, tCopy.Name, 13.5)
 							fg := p.TextSecondary
 							fw := 500
@@ -528,16 +636,44 @@ func (m *Module) renderEditorHorizontalTabBar(p uikit.Palette) {
 							} else if dirty {
 								fg = p.Text
 							}
-							ui.Text(tCopy.Name).Style(mygostyle.FontSize(p.FS(11.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(fw))), mygostyle.TextColor(fg), mygostyle.SingleLine(true))
+							nameAttr := []mygostyle.Attr{
+								mygostyle.FontSize(p.FS(11.5)),
+								mygostyle.FontWeight(mygostyle.Weight(p.FW(fw))),
+								mygostyle.TextColor(fg),
+								mygostyle.SingleLine(true),
+							}
+							if tCopy.Preview {
+								nameAttr = append(nameAttr, mygostyle.Italic(true))
+							}
+							ui.Text(tCopy.Name).Style(nameAttr...)
 							if hint != "" {
 								ui.Text(hint).Style(mygostyle.FontSize(p.FS(10)), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true)).Direction(ui.LeftToRight)
 							}
 							m.renderCodeTabCloseDot(p, tCopy, dirty)
 						})
+						btn.Drag(editorTabDrag{Path: tCopy.Path})
+						btn.OnDrop(func(src editorTabDrag, _ ui.Point) {
+							uikit.Action(func() {
+								m.ReorderCodeTab(src.Path, tCopy.Path, false)
+							})()
+						})
+						btn.OnPointer(func(ev ui.PointerEvent) {
+							if ev.Kind == ui.PointerPress && ev.Button == 2 {
+								uikit.Action(func() {
+									m.closeCodeTab(tCopy.Path)
+								})()
+							} else if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 && tCopy.Preview {
+								uikit.Action(func() {
+									m.PromotePreviewCodeTab(tCopy.Path)
+								})()
+							}
+						})
 						btn.OnClick(uikit.Action(func() {
-							m.codeWS.ActiveTabPath = tCopy.Path
-							m.saveCodeWorkspaceAsync()
-							m.bumpEditorTabChange()
+							if equalPath(m.codeWS.ActiveTabPath, tCopy.Path) && tCopy.Preview {
+								m.PromotePreviewCodeTab(tCopy.Path)
+								return
+							}
+							m.activateCodeTab(tCopy.Path)
 						}))
 						m.attachCodeTabContextMenu(btn, tCopy)
 					}
@@ -575,6 +711,10 @@ func (m *Module) renderEditorHorizontalTabBar(p uikit.Palette) {
 				})
 				dropBtn.Menu(m.buildOpenTabsMenu)
 
+				uikit.RenderPillButton(p, "cws-tabs-split-toggle", uikit.IconLayers, i18n.T("t_codews_split_btn"), m.isSplitEditorActive(), func() {
+					m.ToggleSplitEditor()
+				})
+
 				uikit.RenderPillButton(p, "cws-tabs-mode-vertical", uikit.IconSidebar, i18n.T("t_codews_tabs_vertical_btn"), false, func() {
 					m.setEditorTabMode(codews.EditorTabVertical)
 				})
@@ -595,20 +735,113 @@ func (m *Module) renderEditorHorizontalTabBar(p uikit.Palette) {
 	})
 }
 
+func (m *Module) editorFoldersHash() uint64 {
+	h := uint64(fnvOffset64)
+	h = fnvMixInt(h, len(m.codeWS.Data.Folders))
+	h = fnvMixInt(h, int(m.codeWS.WorkspaceRevision))
+	for _, f := range m.codeWS.Data.Folders {
+		h = fnvMixStr(h, f.ID)
+		h = fnvMixStr(h, f.Name)
+		h = fnvMixStr(h, f.Path)
+	}
+	return h
+}
+
+type vtabVirtualRow struct {
+	Key      string
+	IsHeader bool
+	Title    string
+	Count    int
+	First    bool
+	Tab      *codeEditorTab
+	NormPath string
+	RelDir   string
+	Dirty    bool
+	IconPack uikit.FileIconPackID
+}
+
+func vtabRowsEqual(a, b []vtabVirtualRow) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *Module) renderEditorVerticalTabRail(p uikit.Palette) {
 	type vtabHeaderKey struct {
 		total  int
 		dirty  int
 		locale string
 	}
-	type vtabListKey struct {
+	type vtabStructKey struct {
 		count        int
-		activePath   string
 		tabsHash     uint64
-		folderCount  int
+		folderHash   uint64
 		fileIconPack uikit.FileIconPackID
 		locale       string
 	}
+
+	var lastKey vtabStructKey
+	var lastRows []vtabVirtualRow
+	var hasLast bool
+	rowsMemo := ui.NewMemoFunc(func() []vtabVirtualRow {
+		m.editorRev.Track()
+		m.sidebarRev.Track()
+		th, _ := m.editorTabsHash()
+		fh := m.editorFoldersHash()
+		pack := m.effectiveFileIconPack()
+		key := vtabStructKey{
+			count:        len(m.codeWS.Tabs),
+			tabsHash:     th,
+			folderHash:   fh,
+			fileIconPack: pack,
+			locale:       i18n.Active(),
+		}
+		if hasLast && key == lastKey {
+			return lastRows
+		}
+		groups := groupEditorTabsByProject(m.codeWS.Tabs, m.codeWS.Data.Folders)
+		showGroupHeaders := len(groups) > 1 || len(m.codeWS.Data.Folders) > 1
+		rows := make([]vtabVirtualRow, 0, len(m.codeWS.Tabs)+len(groups))
+		for gi, grp := range groups {
+			if showGroupHeaders {
+				rows = append(rows, vtabVirtualRow{
+					Key:      fmt.Sprintf("hdr:%s:%s:%d:%v", grp.Key, grp.Title, len(grp.Tabs), gi == 0),
+					IsHeader: true,
+					Title:    grp.Title,
+					Count:    len(grp.Tabs),
+					First:    gi == 0,
+				})
+			}
+			for _, t := range grp.Tabs {
+				dirty := t.modified()
+				relDir := tabGroupRelDir(t, grp)
+				rows = append(rows, vtabVirtualRow{
+					Key:      fmt.Sprintf("tab:%s:%s:%v:%s", t.Path, relDir, dirty, pack),
+					Tab:      t,
+					NormPath: canonicalTabPathKey(t.Path),
+					RelDir:   relDir,
+					Dirty:    dirty,
+					IconPack: pack,
+				})
+			}
+		}
+		lastKey = key
+		lastRows = rows
+		hasLast = true
+		return rows
+	}, vtabRowsEqual)
+
+	activePathMemo := ui.NewMemo(func() string {
+		m.editorRev.Track()
+		return canonicalTabPathKey(m.codeWS.ActiveTabPath)
+	})
+	activeSel := ui.NewSelector(activePathMemo)
 
 	ui.Column().Key("cws-vtabs-rail").Unselectable().Style(
 		mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.MinHeight(0),
@@ -649,111 +882,136 @@ func (m *Module) renderEditorVerticalTabRail(p uikit.Palette) {
 			})
 		})
 
-		// Scrollable project-grouped vertical tab list (ScrollView outside DynamicOn keeps scroll position stable).
-		ui.ScrollView().Key("cws-vtabs-scroll").Style(mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Width(mygostyle.Fill)).Children(func() {
-			ui.DynamicOn(func() vtabListKey {
-				m.editorRev.Track()
-				_ = m.sidebarRev.Get()
-				h, _ := m.editorTabsHash()
-				return vtabListKey{
-					count:        len(m.codeWS.Tabs),
-					activePath:   m.codeWS.ActiveTabPath,
-					tabsHash:     h,
-					folderCount:  len(m.codeWS.Data.Folders),
-					fileIconPack: m.effectiveFileIconPack(),
-					locale:       i18n.Active(),
+		// Virtualized project-grouped vertical tab list: mounts only visible rows + overscan and never rebuilds on active tab switch.
+		ui.List(rowsMemo.Get, func(row vtabVirtualRow) string { return row.Key }, func(row vtabVirtualRow, _ ui.ListRow) {
+			if row.IsHeader {
+				topPad := float32(2)
+				if !row.First {
+					topPad = 8
 				}
-			}, func(_ vtabListKey) {
-				groups := groupEditorTabsByProject(m.codeWS.Tabs, m.codeWS.Data.Folders)
-				showGroupHeaders := len(groups) > 1 || len(m.codeWS.Data.Folders) > 1
-				ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Padding(6, 6), mygostyle.Gap(4)).Children(func() {
-					for gi, grp := range groups {
-						if showGroupHeaders {
-							topPad := float32(2)
-							if gi > 0 {
-								topPad = 8
-							}
-							ui.Row().Unselectable().Style(
-								mygostyle.Width(mygostyle.Fill), mygostyle.Padding(topPad, 6, 2, 6), mygostyle.Gap(5),
-								mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true),
-							).Children(func() {
-								ui.Icon(uikit.IconFolder).Style(uikit.SizeAttr(11, 11), mygostyle.TextColor(p.TextMuted), mygostyle.NoShrink(true))
-								ui.Text(grp.Title).Style(
-									mygostyle.FontSize(p.FS(10.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))),
-									mygostyle.TextColor(p.TextSecondary), mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.SingleLine(true),
-								).Direction(ui.LeftToRight)
-								ui.Text(fmt.Sprintf("%d", len(grp.Tabs))).Style(
-									mygostyle.FontSize(p.FS(10)), mygostyle.FontFeatures("tnum"),
-									mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true), mygostyle.NoShrink(true),
-								)
-							})
+				ui.Row().Unselectable().Style(
+					mygostyle.Width(mygostyle.Fill), mygostyle.Padding(topPad, 6, 2, 6), mygostyle.Gap(5),
+					mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true),
+				).Children(func() {
+					ui.Icon(uikit.IconFolder).Style(uikit.SizeAttr(11, 11), mygostyle.TextColor(p.TextMuted), mygostyle.NoShrink(true))
+					ui.Text(row.Title).Style(
+						mygostyle.FontSize(p.FS(10.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))),
+						mygostyle.TextColor(p.TextSecondary), mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.SingleLine(true),
+					).Direction(ui.LeftToRight)
+					ui.Text(fmt.Sprintf("%d", row.Count)).Style(
+						mygostyle.FontSize(p.FS(10)), mygostyle.FontFeatures("tnum"),
+						mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true), mygostyle.NoShrink(true),
+					)
+				})
+				return
+			}
+
+			tCopy := row.Tab
+			normPath := row.NormPath
+			dirty := row.Dirty
+			relDir := row.RelDir
+			tabLabel := tCopy.Name
+			if dirty {
+				tabLabel = i18n.Tf("t_codews_tab_unsaved_a11y", i18n.Args{"file": tCopy.Name})
+			}
+
+			btn := ui.ButtonBase().Key("cwstab-"+tCopy.Path).Style(
+				mygostyle.Width(mygostyle.Fill), mygostyle.Padding(5, 7), mygostyle.Radius(7),
+				mygostyle.Align(mygostyle.Center), mygostyle.Gap(6), mygostyle.Cursor(mygostyle.CursorPointer),
+				mygostyle.BorderWidth(1),
+				mygostyle.Background(func() mygostyle.Color {
+					if activeSel.Is(normPath) {
+						return p.Card
+					}
+					return mygostyle.Transparent
+				}),
+				mygostyle.BorderColor(func() mygostyle.Color {
+					if !activeSel.Is(normPath) {
+						return mygostyle.Transparent
+					}
+					if dirty {
+						return p.Warning.Alpha(0.55)
+					}
+					return p.AccentBorder
+				}),
+				mygostyle.Hover(mygostyle.Background(p.CardHover)),
+			).Label(tabLabel)
+			btn.Children(func() {
+				ui.Box().Style(
+					mygostyle.Width(2.5), mygostyle.Height(16), mygostyle.Radius(2), mygostyle.NoShrink(true),
+					mygostyle.Background(func() mygostyle.Color {
+						if !activeSel.Is(normPath) {
+							return mygostyle.Transparent
 						}
-						for _, t := range grp.Tabs {
-							tCopy := t
-							active := equalPath(tCopy.Path, m.codeWS.ActiveTabPath)
-							dirty := tCopy.modified()
-							relDir := tabGroupRelDir(tCopy, grp)
-							bgCol := mygostyle.Transparent
-							borderCol := mygostyle.Transparent
-							hoverAttr := mygostyle.Hover(mygostyle.Background(p.CardHover))
-							if active {
-								bgCol = p.Card
-								borderCol = p.AccentBorder
-								if dirty {
-									borderCol = p.Warning.Alpha(0.55)
-								}
-								hoverAttr = mygostyle.Hover(mygostyle.Background(p.Card))
-							}
-							tabLabel := tCopy.Name
-							if dirty {
-								tabLabel = i18n.Tf("t_codews_tab_unsaved_a11y", i18n.Args{"file": tCopy.Name})
-							}
-							btn := ui.ButtonBase().Key("cwstab-"+tCopy.Path).Style(
-								mygostyle.Width(mygostyle.Fill), mygostyle.Padding(5, 7), mygostyle.Radius(7),
-								mygostyle.Align(mygostyle.Center), mygostyle.Gap(6), mygostyle.Cursor(mygostyle.CursorPointer),
-								mygostyle.Background(bgCol), mygostyle.BorderWidth(1), mygostyle.BorderColor(borderCol), hoverAttr,
-							).Label(tabLabel)
-							btn.Children(func() {
-								if active {
-									accentBar := p.Accent
-									if dirty {
-										accentBar = p.Warning
-									}
-									ui.Box().Style(mygostyle.Width(2.5), mygostyle.Height(16), mygostyle.Radius(2), mygostyle.Background(accentBar), mygostyle.NoShrink(true))
-								}
-								m.renderFileIcon(p, tCopy.Name, 13.5)
-								fg := p.TextSecondary
-								fw := 500
-								if active {
-									fg = p.Text
-									fw = 600
-								} else if dirty {
-									fg = p.Text
-								}
-								ui.Column().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Gap(1)).Children(func() {
-									ui.Text(tCopy.Name).Style(
-										mygostyle.FontSize(p.FS(11.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(fw))),
-										mygostyle.TextColor(fg), mygostyle.SingleLine(true),
-									).Direction(ui.LeftToRight)
-									if relDir != "" {
-										ui.Text(relDir).Style(
-											mygostyle.FontSize(p.FS(10)), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true),
-										).Direction(ui.LeftToRight)
-									}
-								})
-								m.renderCodeTabCloseDot(p, tCopy, dirty)
-							})
-							btn.OnClick(uikit.Action(func() {
-								m.codeWS.ActiveTabPath = tCopy.Path
-								m.saveCodeWorkspaceAsync()
-								m.bumpEditorTabChange()
-							}))
-							m.attachCodeTabContextMenu(btn, tCopy)
+						if dirty {
+							return p.Warning
 						}
+						return p.Accent
+					}),
+				)
+				if tCopy.Pinned {
+					ui.Icon(uikit.IconPin).Style(uikit.SizeAttr(10, 10), mygostyle.TextColor(p.Accent), mygostyle.NoShrink(true))
+				}
+				m.renderFileIcon(p, tCopy.Name, 13.5)
+				ui.Column().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Gap(1)).Children(func() {
+					nameStyles := []mygostyle.Attr{
+						mygostyle.FontSize(p.FS(11.5)),
+						mygostyle.FontWeight(func() mygostyle.Weight {
+							if activeSel.Is(normPath) {
+								return mygostyle.Weight(p.FW(600))
+							}
+							return mygostyle.Weight(p.FW(500))
+						}),
+						mygostyle.TextColor(func() mygostyle.Color {
+							if activeSel.Is(normPath) || dirty {
+								return p.Text
+							}
+							return p.TextSecondary
+						}),
+						mygostyle.SingleLine(true),
+					}
+					if tCopy.Preview {
+						nameStyles = append(nameStyles, mygostyle.Italic(true))
+					}
+					ui.Text(tCopy.Name).Style(nameStyles...).Direction(ui.LeftToRight)
+					if relDir != "" {
+						ui.Text(relDir).Style(
+							mygostyle.FontSize(p.FS(10)), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true),
+						).Direction(ui.LeftToRight)
 					}
 				})
+				m.renderCodeTabCloseDot(p, tCopy, dirty)
 			})
-		})
+			btn.Drag(editorTabDrag{Path: tCopy.Path})
+			btn.OnDrop(func(src editorTabDrag, _ ui.Point) {
+				uikit.Action(func() {
+					m.ReorderCodeTab(src.Path, tCopy.Path, false)
+				})()
+			})
+			btn.OnPointer(func(ev ui.PointerEvent) {
+				if ev.Kind == ui.PointerPress && ev.Button == 2 {
+					uikit.Action(func() {
+						m.closeCodeTab(tCopy.Path)
+					})()
+				} else if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 && tCopy.Preview {
+					uikit.Action(func() {
+						m.PromotePreviewCodeTab(tCopy.Path)
+					})()
+				}
+			})
+			btn.OnClick(uikit.Action(func() {
+				if equalPath(m.codeWS.ActiveTabPath, tCopy.Path) && tCopy.Preview {
+					m.PromotePreviewCodeTab(tCopy.Path)
+					return
+				}
+				m.activateCodeTab(tCopy.Path)
+			}))
+			m.attachCodeTabContextMenu(btn, tCopy)
+		}).EstimatedRowHeight(32).
+			Overscan(6).
+			RowStyle(mygostyle.Of(mygostyle.Padding(0), mygostyle.Radius(0))).
+			Key("cws-vtabs-list").
+			Style(mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Width(mygostyle.Fill), mygostyle.Padding(6, 6), mygostyle.Gap(2))
 
 		// Compact bottom footer shown only when batch-saving multiple dirty files or hiding canvas code panel.
 		ui.DynamicOn(func() struct {

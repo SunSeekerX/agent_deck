@@ -27,6 +27,7 @@ import (
 	"agent_deck/internal/kit/uistore"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/google/uuid"
 )
@@ -367,6 +368,7 @@ type sshWorkspaceState struct {
 	// 终端内搜索条（支持正则/大小写/全词/导出命中行）
 	searchOpen    bool
 	searchQuery   string
+	searchInput   *ui.TextInputElement
 	searchOpts    sshTermSearchOpts
 	searchErrText string
 	searchGen     atomic.Uint64

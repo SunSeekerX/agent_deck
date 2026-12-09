@@ -51,6 +51,34 @@ func (m *Module) terminalPastePolicy() termkit.PastePolicy {
 	}
 }
 
+// handleEmbeddedTerminalKittyPaste guards clipboard pastes when Kitty paste-events mode (5522) is active.
+// Returning false lets MyGo offer the full unmodified transfer.Data (preserving text/plain LF & other MIME formats).
+func (m *Module) handleEmbeddedTerminalKittyPaste(sessID string, pane *embeddedTermPane, raw string) bool {
+	if pane == nil {
+		return false
+	}
+	if pane.ReadOnly {
+		m.notifyReadOnlyBlocked(pane)
+		return true
+	}
+	decision := termkit.EvaluatePasteSafety(raw, true, m.terminalPastePolicy())
+	if decision.HasUnsafeControl {
+		m.toast(i18n.T("t_term_paste_confirm_title"), i18n.T("t_term_paste_stripped_notice"), "info")
+	}
+	if decision.NeedsConfirm {
+		m.openPasteConfirmModal(sessID, pane.ID, decision)
+		return true
+	}
+	if decision.HasUnsafeControl && pane.Term != nil {
+		if decision.Text != "" {
+			pane.Term.Paste(decision.Text)
+			pane.ViewHandle.Focus()
+		}
+		return true
+	}
+	return false
+}
+
 // handleEmbeddedTerminalPasteText sends the validated clipboard snapshot through the terminal input stream.
 func (m *Module) handleEmbeddedTerminalPasteText(sessID string, pane *embeddedTermPane, raw string) bool {
 	if pane == nil {
@@ -76,8 +104,14 @@ func (m *Module) handleEmbeddedTerminalPasteText(sessID string, pane *embeddedTe
 	}
 
 	if pane.Term != nil {
-		pane.Term.Paste(decision.Text)
-		pane.ViewHandle.Focus()
+		payload := decision.Text
+		if !pane.kittyPasteMode.Load() {
+			payload = termkit.NormalizePasteForTerminalInput(payload)
+		}
+		if payload != "" {
+			pane.Term.Paste(payload)
+			pane.ViewHandle.Focus()
+		}
 		return true
 	}
 
@@ -141,8 +175,14 @@ func (m *Module) confirmPasteModal(singleLine bool) {
 		return
 	}
 	if pane.Term != nil {
-		pane.Term.Paste(text)
-		pane.ViewHandle.Focus()
+		payload := text
+		if !pane.kittyPasteMode.Load() {
+			payload = termkit.NormalizePasteForTerminalInput(payload)
+		}
+		if payload != "" {
+			pane.Term.Paste(payload)
+			pane.ViewHandle.Focus()
+		}
 		return
 	}
 	if m.isDemo() || m.disableDesktop() {
@@ -359,16 +399,52 @@ func (m *Module) openValidatedLocalTerminalPath(pane *embeddedTermPane, rawPath 
 			return true
 		}
 	}
+	// Collect candidate paths so relative compiler/test error paths resolve cleanly across
+	// active working directory and all workspace roots even when the shell cwd differs.
+	candidates := make([]string, 0, 4)
+	seenCand := map[string]struct{}{}
+	addCand := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		k := strings.ToLower(filepath.Clean(p))
+		if _, ok := seenCand[k]; ok {
+			return
+		}
+		seenCand[k] = struct{}{}
+		candidates = append(candidates, p)
+	}
+	addCand(checkPath)
+	if !filepath.IsAbs(pathPart) && !strings.HasPrefix(pathPart, "/") && !strings.HasPrefix(pathPart, `\\`) {
+		cleanRel := strings.TrimPrefix(strings.ReplaceAll(pathPart, `\`, "/"), "./")
+		if wd := strings.TrimSpace(m.activeWorkingDir()); wd != "" {
+			addCand(filepath.Join(wd, filepath.FromSlash(cleanRel)))
+		}
+		for _, f := range m.codeWS.Data.Folders {
+			if strings.TrimSpace(f.Path) != "" {
+				addCand(filepath.Join(f.Path, filepath.FromSlash(cleanRel)))
+			}
+		}
+	}
+
 	statFn := m.term.StatPath
 	if statFn == nil {
 		statFn = os.Stat
 	}
 	go func() {
-		if _, err := statFn(checkPath); err != nil {
+		found := ""
+		for _, cand := range candidates {
+			if info, err := statFn(cand); err == nil && (info == nil || !info.IsDir()) {
+				found = cand
+				break
+			}
+		}
+		if found == "" {
 			return
 		}
 		m.updateUI(func() {
-			m.JumpToLocation(checkPath, line, col)
+			m.JumpToLocation(found, line, col)
 		})
 	}()
 	return true

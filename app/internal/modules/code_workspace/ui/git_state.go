@@ -74,6 +74,9 @@ type gitReviewModalState struct {
 	DiffOldText     string
 	DiffNewText     string
 	DiffUnified     string
+	DiffHunks       []gitops.DiffHunk
+	DiffHunksPath   string
+	DiffHunksStaged bool
 	DiffLayout      editor.DiffLayout
 	DiffSoftWrap    bool
 	DiffViewer      *editor.DiffState
@@ -82,6 +85,11 @@ type gitReviewModalState struct {
 	DiffStatsReady  bool
 	Expanded        bool
 	FileListPercent float32
+
+	Branches       []gitops.BranchInfo
+	Stashes        []gitops.StashEntry
+	NewBranchOpen  bool
+	NewBranchDraft string
 
 	CachedStaged   []gitops.FileChange
 	CachedUnstaged []gitops.FileChange
@@ -93,6 +101,8 @@ type gitReviewModalState struct {
 	GeneratingAI  bool
 	ActionBusy    bool
 	ActionErr     string
+	ReviewRepoGen uint64
+	ReviewMetaGen uint64
 }
 
 type gitWorktreeManagerState struct {
@@ -137,6 +147,7 @@ type gitWorkspaceUIState struct {
 
 	Review           gitReviewModalState
 	Worktree         gitWorktreeManagerState
+	FileHistory      gitFileHistoryModalState
 	SessionWorktrees map[string]sessionWorktreeBinding
 
 	paletteValid  bool
@@ -494,8 +505,14 @@ func (m *Module) refreshGitStatusAsyncOpts(folderPath string, force, summaryOnly
 				next = newGitFolderCacheEntry(trimmed, res.st, time.Now())
 			}
 			cur.statusMu.Lock()
+			prev := cur.StatusCache[key]
 			cur.StatusCache[key] = next
 			cur.statusMu.Unlock()
+			if res.err == nil && res.st.IsRepo && prev != nil && prev.Status.IsRepo {
+				if prev.Status.HeadSHA != res.st.HeadSHA || prev.Status.Branch != res.st.Branch {
+					m.refreshOpenTabsGitHeadDiffBase(firstNonEmpty(res.st.RepoRoot, trimmed))
+				}
+			}
 			m.bumpFromAsync(&m.gitRev)
 		},
 	)
@@ -926,6 +943,7 @@ func (m *Module) OpenGitReviewModal(folderPath string) {
 	rm.StatusErr = ""
 	rm.ActionErr = ""
 	if changedFolder {
+		rm.ReviewRepoGen++
 		rm.RepoRoot = ""
 		rm.Status = gitops.RepoStatus{}
 		rm.SelectedRelPath = ""
@@ -934,10 +952,16 @@ func (m *Module) OpenGitReviewModal(folderPath string) {
 		rm.DiffOldText = ""
 		rm.DiffNewText = ""
 		rm.DiffUnified = ""
+		rm.DiffHunks = nil
+		rm.DiffHunksPath = ""
+		rm.DiffHunksStaged = false
 		rm.DiffErr = ""
 		rm.DiffAddLines = 0
 		rm.DiffDelLines = 0
 		rm.DiffStatsReady = false
+		rm.Branches = nil
+		rm.Stashes = nil
+		rm.ActionBusy = false
 		rebuildGitReviewDerivedLists(rm)
 	}
 	if rm.DiffLayout != editor.DiffSplit && rm.DiffLayout != editor.DiffUnified {
@@ -947,6 +971,7 @@ func (m *Module) OpenGitReviewModal(folderPath string) {
 		rm.FileListPercent = 25
 	}
 	m.refreshGitReviewAsync(target)
+	m.loadGitReviewMetaAsync(target)
 	m.bumpOverlayVisibility(&m.gitRev)
 }
 
@@ -1071,6 +1096,9 @@ func (m *Module) selectGitReviewFile(relPath string, staged bool) {
 	rm := &g.Review
 	rm.SelectedRelPath = relPath
 	rm.SelectedStaged = staged
+	rm.DiffHunks = nil
+	rm.DiffHunksPath = ""
+	rm.DiffHunksStaged = false
 	m.loadGitReviewDiffAsync(relPath, staged)
 	m.gitRev.Bump()
 }
@@ -1079,6 +1107,9 @@ func (m *Module) loadGitReviewDiffAsync(relPath string, staged bool) {
 	g := m.ensureGitUI()
 	rm := &g.Review
 	repoDir := firstNonEmpty(rm.RepoRoot, rm.FolderPath)
+	rm.DiffHunks = nil
+	rm.DiffHunksPath = ""
+	rm.DiffHunksStaged = false
 	if repoDir == "" || strings.TrimSpace(relPath) == "" {
 		rm.DiffViewer = nil
 		rm.DiffLoading = false
@@ -1111,16 +1142,22 @@ func (m *Module) loadGitReviewDiffAsync(relPath string, staged bool) {
 		func(ctx context.Context) diffRes {
 			runCtx, cancel := context.WithTimeout(ctx, gitops.DefaultCommandTimeout)
 			defer cancel()
-			o, n, err := gitops.FileDiffForViewer(runCtx, repoDir, relPath, staged)
-			return diffRes{oldText: o, newText: n, err: err}
+			o, n, u, err := gitops.FileDiff(runCtx, repoDir, relPath, staged)
+			return diffRes{oldText: o, newText: n, unified: u, err: err}
 		},
 		func(res diffRes) {
 			cur := m.ensureGitUI()
 			curRev := &cur.Review
+			if curRev.SelectedRelPath != relPath || curRev.SelectedStaged != staged {
+				return
+			}
 			curRev.DiffLoading = false
 			if res.err != nil {
 				curRev.DiffErr = res.err.Error()
 				curRev.DiffViewer = nil
+				curRev.DiffHunks = nil
+				curRev.DiffHunksPath = ""
+				curRev.DiffHunksStaged = false
 				m.bumpFromAsync(&m.gitRev)
 				return
 			}
@@ -1128,6 +1165,9 @@ func (m *Module) loadGitReviewDiffAsync(relPath string, staged bool) {
 			curRev.DiffOldText = res.oldText
 			curRev.DiffNewText = res.newText
 			curRev.DiffUnified = res.unified
+			_, curRev.DiffHunks = gitops.ParseUnifiedDiffHunks(res.unified)
+			curRev.DiffHunksPath = relPath
+			curRev.DiffHunksStaged = staged
 			m.applyReviewDiffBuffers(relPath, res.oldText, res.newText)
 			m.bumpFromAsync(&m.gitRev)
 		},
@@ -1412,6 +1452,7 @@ func (m *Module) commitGitChangesAsync() {
 			}
 			m.toast(i18n.T("t_git_review_toast_committed"), desc, "success")
 			m.refreshGitReviewAsync(cur.Review.FolderPath)
+			m.refreshOpenTabsGitHeadDiffBase(repoDir)
 			if cur.Worktree.Open {
 				m.refreshWorktreeListAsync(cur.Worktree.FolderPath)
 			}
@@ -2167,7 +2208,7 @@ func (m *Module) activeTerminalCountForWorktree(wt gitops.WorktreeInfo) int {
 }
 
 func (m *Module) hasGitWorkspaceModalOpen() bool {
-	return m.gitUI != nil && (m.gitUI.Review.Open || m.gitUI.Worktree.Open)
+	return m.gitUI != nil && (m.gitUI.Review.Open || m.gitUI.Worktree.Open || m.gitUI.FileHistory.Open)
 }
 
 func sameGitPath(a, b string) bool {

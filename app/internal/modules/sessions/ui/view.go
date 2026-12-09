@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	envscan "agent_deck/internal/core/env"
 	"agent_deck/internal/core/host"
@@ -76,12 +77,15 @@ type markdownOptsMemoKey struct {
 }
 
 type sessionListRowItem struct {
-	meta     sessions.SessionMeta
-	selected bool
-	checked  bool
-	pinned   bool
-	note     string
-	tagsKey  string
+	meta          sessions.SessionMeta
+	selected      bool
+	checked       bool
+	pinned        bool
+	note          string
+	tagsKey       string
+	timeZone      string
+	relTimeBucket uint64
+	locale        string
 }
 
 type sessionMsgRowItem struct {
@@ -90,6 +94,8 @@ type sessionMsgRowItem struct {
 	idx               int
 	msg               sessions.SessionMessage
 	searchHighlighted bool
+	timeZone          string
+	relTimeBucket     uint64
 }
 
 func (m *Module) syncHostQuery() {
@@ -367,6 +373,8 @@ type sessionRailHeaderKey struct {
 	bodyIndexed   int
 	bodyPending   int
 	bodyPaused    bool
+	timeZone      string
+	locale        string
 }
 
 type sessionDetailHeaderKey struct {
@@ -377,6 +385,9 @@ type sessionDetailHeaderKey struct {
 	showInjected    bool
 	outlineExpanded bool
 	activeTurnIdx   int
+	timeZone        string
+	relTimeBucket   uint64
+	locale          string
 }
 
 func selectionSetQuickSig(sel *uistore.SelectionSet) uint64 {
@@ -424,9 +435,9 @@ func (m *Module) renderSessionsModule(p uikit.Palette) {
 	})
 
 	ui.Row().Style(style.Grow(1), style.MinHeight(0), style.Align(style.Stretch)).Children(func() {
-		// Left session list rail (354px, multi-dimensional filters + virtual list)
+		// Left session list rail (416px, multi-dimensional filters + virtual list)
 		ui.Column().Style(
-			style.Width(354), style.NoShrink(true), style.Height(style.Fill), style.Background(p.Rail),
+			style.Width(416), style.NoShrink(true), style.Height(style.Fill), style.Background(p.Rail),
 			style.BorderColor(p.Divider), style.BorderWidth(style.Pad(0, 1, 0, 0).Logical()),
 		).Children(func() {
 			ui.DynamicOn(func() sessionRailHeaderKey {
@@ -453,6 +464,8 @@ func (m *Module) renderSessionsModule(p uikit.Palette) {
 					bodyIndexed:   m.bodyIndexStats.Indexed,
 					bodyPending:   m.bodyIndexStats.Pending,
 					bodyPaused:    m.bodyIndexPaused,
+					timeZone:      m.cfg().NormalizedTimeZone(),
+					locale:        m.effectiveLocale(),
 				}
 			}, func(_ sessionRailHeaderKey) {
 				m.ensureSessionAnnotationsLoaded()
@@ -464,6 +477,7 @@ func (m *Module) renderSessionsModule(p uikit.Palette) {
 					ui.Column().Style(style.Padding(10, 10, 8, 10), style.Gap(7), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
 						ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
 							ui.Text(i18n.T("t_sessions_list_title")).Style(style.FontSize(p.FS(13)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
+							uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, m.activeTimeZoneBadge())
 							ui.Text(i18n.Tn("t_sessions_list_count", len(displaySessions), nil)).Style(style.FontSize(p.FS(11)), style.FontFeatures("tnum"), style.TextColor(p.Accent))
 						})
 						m.renderSessionEnvFilterRow(p, derived.envOptions, derived.wslCount)
@@ -518,16 +532,22 @@ func (m *Module) renderSessionsModule(p uikit.Palette) {
 					_ = m.filterRev.Get()
 					_ = uikit.QueryRev().Get()
 					ds := m.derivedViewState().displaySessions
+					tz := m.cfg().NormalizedTimeZone()
+					loc := m.effectiveLocale()
+					tb := m.relTimeBucket
 					out := make([]sessionListRowItem, len(ds))
 					for i, meta := range ds {
 						ann := m.sessionAnnotationFor(meta.Key)
 						out[i] = sessionListRowItem{
-							meta:     meta,
-							selected: m.selectedSessionKey == meta.Key,
-							checked:  m.selectedKeys.Has(meta.Key),
-							pinned:   ann.Pinned,
-							note:     ann.Note,
-							tagsKey:  strings.Join(ann.Tags, "\x00"),
+							meta:          meta,
+							selected:      m.selectedSessionKey == meta.Key,
+							checked:       m.selectedKeys.Has(meta.Key),
+							pinned:        ann.Pinned,
+							note:          ann.Note,
+							tagsKey:       strings.Join(ann.Tags, "\x00"),
+							timeZone:      tz,
+							relTimeBucket: tb,
+							locale:        loc,
 						}
 					}
 					return out
@@ -722,14 +742,22 @@ func (m *Module) renderSessionListItem(p uikit.Palette, meta sessions.SessionMet
 	selected := m.selectedSessionKey == meta.Key
 	checked := m.selectedKeys.Has(meta.Key)
 	ann := m.sessionAnnotationFor(meta.Key)
+	titleText := firstNonEmpty(meta.Title, meta.FirstMessage, meta.SessionID)
+	firstText := strings.TrimSpace(meta.FirstMessage)
+	lastText := strings.TrimSpace(meta.LastMessage)
+	if firstText == "" && lastText == "" && strings.TrimSpace(meta.Summary) != "" && strings.TrimSpace(meta.Summary) != titleText {
+		firstText = strings.TrimSpace(meta.Summary)
+	}
+	titleEqualsFirst := firstText != "" && samePreviewSnippet(titleText, firstText)
+	now := m.currentRelNow()
 
 	ui.Row().Key("srow-"+meta.Key).Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
-		uikit.RenderCheckbox(p, "schk-"+meta.Key, checked, false, firstNonEmpty(meta.Title, meta.SessionID), func() {
+		uikit.RenderCheckbox(p, "schk-"+meta.Key, checked, false, titleText, func() {
 			m.selectedKeys.Toggle(meta.Key)
 			m.listRev.Bump()
 		})
 
-		btn := ui.ButtonBase().Key("sitem-"+meta.Key).Style(style.Grow(1), style.MinWidth(0), style.Padding(9, 10), style.Cursor(style.CursorPointer)).Label(meta.Title)
+		btn := ui.ButtonBase().Key("sitem-"+meta.Key).Style(style.Grow(1), style.MinWidth(0), style.Padding(8, 10), style.Cursor(style.CursorPointer)).Label(titleText)
 		uikit.StyleCard(btn, p, selected || checked, false)
 		if !(selected || checked) {
 			if p.CardBlurRadius == 0 && p.CardGradTop.A == 0 {
@@ -740,24 +768,119 @@ func (m *Module) renderSessionListItem(p uikit.Palette, meta sessions.SessionMet
 		}
 
 		btn.Children(func() {
-			ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
-				ui.Row().Style(style.Align(style.Center), style.Gap(7)).Children(func() {
-					uikit.RenderAgentIcon(p, meta.AgentID, 20)
-
-					if ann.Pinned {
-
-						ui.Icon(uikit.IconPin).Style(uikit.SizeAttr(12, 12), style.TextColor(p.Warning), style.NoShrink(true))
+			ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+				// 1. 系统 + 路径（最优先一眼看到）
+				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(5)).Children(func() {
+					uikit.RenderAgentIcon(p, meta.AgentID, 17)
+					envTag, isWSL := shortSessionEnvBadge(meta.EnvID, meta.EnvLabel)
+					osFam := m.resolveEnvOSFamily(meta.EnvID, meta.EnvLabel)
+					isSSH := isSSHEnvID(meta.EnvID)
+					envBg, envFg := p.SurfaceSub, p.TextSecondary
+					envFW := p.FW(500)
+					if isSSH {
+						envBg, envFg, envFW = p.PurpleSoft, p.Purple, p.FW(600)
+					} else if isWSL {
+						envBg, envFg, envFW = p.CyanSoft, p.Cyan, p.FW(600)
 					}
+					ui.Row().Style(style.Padding(1, 5), style.Radius(5), style.Gap(3.5), style.Align(style.Center), style.Background(envBg), style.NoShrink(true)).Children(func() {
+						uikit.RenderOSIcon(p, osFam, 10.5, envFg)
+						ui.Text(envTag).Style(style.FontSize(p.FS(9.5)), style.FontWeight(style.Weight(envFW)), style.TextColor(envFg), style.SingleLine(true))
+					})
 
-					ui.Text(firstNonEmpty(meta.Title, meta.SessionID)).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true))
-
-					ui.Text(m.formatShortTime(meta.LastActiveAt)).Style(style.FontSize(p.FS(10.5)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted), style.NoShrink(true), style.SingleLine(true))
+					displayPath := formatSessionDisplayPath(meta.ProjectDir, 42)
+					if displayPath != "" {
+						ui.Text(displayPath).Style(
+							style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())),
+							style.TextColor(p.TextSecondary), style.Grow(1), style.MinWidth(0), style.SingleLine(true),
+						).Direction(ui.LeftToRight)
+					} else {
+						ui.Spacer()
+					}
+					if ann.Pinned {
+						ui.Icon(uikit.IconPin).Style(uikit.SizeAttr(11.5, 11.5), style.TextColor(p.Warning), style.NoShrink(true))
+					}
 				})
-				if meta.Summary != "" {
 
-					ui.Text(uikit.TruncateText(meta.Summary, 64)).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary), style.SingleLine(true))
+				// 2. 标题（若无独立标题且标题即第一句话，附轻量 [首] 标注避免双行逐字重复）
+				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(5)).Children(func() {
+					if titleEqualsFirst {
+						uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, i18n.T("t_sessions_preview_first"))
+					}
+					ui.Text(titleText).Style(
+						style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(600))),
+						style.TextColor(p.Text), style.Grow(1), style.MinWidth(0), style.SingleLine(true),
+					)
+				})
+
+				// 3. 第一句话（与标题不同时独立展示）
+				if firstText != "" && !titleEqualsFirst {
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(5)).Children(func() {
+						uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, i18n.T("t_sessions_preview_first"))
+						ui.Text(uikit.TruncateText(firstText, 76)).Style(
+							style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary),
+							style.Grow(1), style.MinWidth(0), style.SingleLine(true),
+						)
+					})
 				}
 
+				// 4. 最后一句话 + 结束状态
+				if lastText != "" || meta.EndStatus != "" {
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(5)).Children(func() {
+						if meta.EndStatus != "" {
+							stBg, stFg, stLbl := sessionEndStatusStyle(p, meta.EndStatus)
+							if stLbl != "" {
+								uikit.RenderTinyTag(p, stBg, stFg, stLbl)
+							}
+						}
+						if roleLbl := sessionLastRoleLabel(meta.LastMessageRole, meta.EndStatus != ""); roleLbl != "" {
+							uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, roleLbl)
+						}
+						if lastText != "" {
+							lastCol := p.TextSecondary
+							if meta.EndStatus == sessions.SessionStatusError {
+								lastCol = p.Danger
+							}
+							ui.Text(uikit.TruncateText(lastText, 70)).Style(
+								style.FontSize(p.FS(11)), style.TextColor(lastCol),
+								style.Grow(1), style.MinWidth(0), style.SingleLine(true),
+							)
+						} else {
+							ui.Spacer()
+						}
+					})
+				}
+
+				// 5. 时间（业务时区 年月日 时分秒 + 友好相对时间）与轻量辅助统计
+				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(5)).Children(func() {
+					absTime := m.formatDateTimeMillis(meta.LastActiveAt)
+					ui.Text(absTime).Style(
+						style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())),
+						style.FontFeatures("tnum"), style.TextColor(p.TextMuted), style.NoShrink(true), style.SingleLine(true),
+					).Direction(ui.LeftToRight)
+
+					if relTime := uikit.FormatCompactRelativeTime(meta.LastActiveAt, now); relTime != "" {
+						relBg, relFg := p.SurfaceSub, p.TextMuted
+						if meta.LastActiveAt > 0 {
+							age := now.Sub(time.UnixMilli(meta.LastActiveAt))
+							if age < time.Hour && age >= -30*time.Second {
+								relBg, relFg = p.AccentSoft, p.Accent
+							}
+						}
+						ui.Box().Style(style.Padding(1, 5), style.Radius(5), style.Background(relBg), style.NoShrink(true)).Children(func() {
+							ui.Text(relTime).Style(style.FontSize(p.FS(9.5)), style.FontWeight(style.Weight(p.FW(600))), style.FontFeatures("tnum"), style.TextColor(relFg), style.SingleLine(true))
+						})
+					}
+
+					ui.Spacer()
+					if meta.TotalInputTokens+meta.TotalOutputTokens > 0 {
+						ui.Text(i18n.Tf("t_sessions_item_tokens", i18n.Args{"tokens": uikit.FormatTokens(meta.TotalInputTokens + meta.TotalOutputTokens)})).Style(style.FontSize(p.FS(9.5)), style.FontFeatures("tnum"), style.TextColor(p.Cyan), style.NoShrink(true), style.SingleLine(true)).Direction(ui.LeftToRight)
+					}
+					if meta.MessageCount > 0 {
+						ui.Text(i18n.Tn("t_sessions_item_msg_count", meta.MessageCount, nil)).Style(style.FontSize(p.FS(9.5)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted), style.NoShrink(true), style.SingleLine(true))
+					}
+				})
+
+				// 6. 备注/标签（仅用户手动添加时展示）
 				if len(ann.Tags) > 0 || ann.Note != "" {
 					ui.Row().Style(style.Align(style.Center), style.Gap(4), style.Wrap(true)).Children(func() {
 						for ti, tag := range ann.Tags {
@@ -767,56 +890,135 @@ func (m *Module) renderSessionListItem(p uikit.Palette, meta sessions.SessionMet
 							uikit.RenderTinyTag(p, p.PurpleSoft, p.Purple, "#"+tag)
 						}
 						if ann.Note != "" {
-
-							ui.Text(uikit.TruncateText(ann.Note, 36)).Style(style.FontSize(p.FS(10)), style.TextColor(p.TextSecondary), style.Grow(1), style.SingleLine(true))
+							ui.Text(uikit.TruncateText(ann.Note, 40)).Style(style.FontSize(p.FS(10)), style.TextColor(p.TextSecondary), style.Grow(1), style.SingleLine(true))
 						}
 					})
 				}
-				ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
-					envTag, isWSL := shortSessionEnvBadge(meta.EnvID, meta.EnvLabel)
-					osFam := m.resolveEnvOSFamily(meta.EnvID, meta.EnvLabel)
-
-					if isWSL {
-
-						ui.Row().Style(style.Padding(1, 5), style.Radius(5), style.Gap(4), style.Align(style.Center), style.Background(p.CyanSoft), style.NoShrink(true)).Children(func() {
-							uikit.RenderOSIcon(p, osFam, 11, p.Cyan)
-
-							ui.Text(envTag).Style(style.FontSize(p.FS(9.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Cyan), style.SingleLine(true))
-						})
-					} else {
-
-						ui.Row().Style(style.Padding(1, 5), style.Radius(5), style.Gap(4), style.Align(style.Center), style.Background(p.SurfaceSub), style.NoShrink(true)).Children(func() {
-							uikit.RenderOSIcon(p, osFam, 11, p.TextMuted)
-
-							ui.Text(envTag).Style(style.FontSize(p.FS(9.5)), style.FontWeight(style.Weight(p.FW(500))), style.TextColor(p.TextMuted), style.SingleLine(true))
-						})
-					}
-					proj := filepath.Base(strings.TrimRight(meta.ProjectDir, `/\`))
-					if proj == "" || proj == "." {
-						proj = meta.EnvLabel
-					}
-
-					ui.Text(proj).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true))
-
-					if shortID := shortSessionIDTag(meta.SessionID); shortID != "" {
-
-						ui.Text("#"+shortID).Style(style.FontSize(p.FS(9.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.NoShrink(true), style.SingleLine(true)).Direction(ui.LeftToRight)
-					}
-					if meta.TotalInputTokens+meta.TotalOutputTokens > 0 {
-
-						ui.Text(i18n.Tf("t_sessions_item_tokens", i18n.Args{"tokens": uikit.FormatTokens(meta.TotalInputTokens + meta.TotalOutputTokens)})).Style(style.FontSize(p.FS(10)), style.FontFeatures("tnum"), style.TextColor(p.Cyan), style.NoShrink(true)).Direction(ui.LeftToRight)
-					}
-					if meta.MessageCount > 0 {
-
-						ui.Text(i18n.Tn("t_sessions_item_msg_count", meta.MessageCount, nil)).Style(style.FontSize(p.FS(10)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted), style.NoShrink(true))
-					}
-				})
 			})
 		})
 		btn.OnClick(m.listRev.Action(func() {
 			m.SelectSession(meta)
 		}))
 	})
+}
+
+func samePreviewSnippet(title, first string) bool {
+	t := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(title, "..."), "…"))
+	f := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(first, "..."), "…"))
+	if t == "" || f == "" {
+		return false
+	}
+	return t == f || strings.HasPrefix(f, t)
+}
+
+func formatSessionDisplayPath(dir string, maxRunes int) string {
+	s := strings.TrimSpace(dir)
+	if s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	if maxRunes <= 0 || len(runes) <= maxRunes {
+		return s
+	}
+	sep := "/"
+	if strings.Contains(s, `\`) && !strings.HasPrefix(s, "/") {
+		sep = `\`
+	}
+	norm := strings.ReplaceAll(s, `\`, "/")
+	prefix := ""
+	rest := norm
+	switch {
+	case strings.HasPrefix(norm, "//"):
+		parts := strings.Split(strings.TrimPrefix(norm, "//"), "/")
+		if len(parts) >= 2 {
+			prefix = "//" + parts[0] + "/" + parts[1]
+			rest = strings.Join(parts[2:], "/")
+		}
+	case len(norm) >= 2 && norm[1] == ':':
+		prefix = norm[:2]
+		rest = strings.TrimPrefix(norm[2:], "/")
+	case strings.HasPrefix(norm, "/"):
+		prefix = ""
+		rest = strings.TrimPrefix(norm, "/")
+	}
+	segs := make([]string, 0, 8)
+	for _, seg := range strings.Split(rest, "/") {
+		if seg != "" {
+			segs = append(segs, seg)
+		}
+	}
+	if len(segs) >= 2 {
+		tail := segs[len(segs)-2] + sep + segs[len(segs)-1]
+		var candidate string
+		if prefix != "" {
+			candidate = strings.ReplaceAll(prefix, "/", sep) + sep + "…" + sep + tail
+			// For long UNC paths (\\host\share\...), shorten prefix to \\host before falling back.
+			if len([]rune(candidate)) > maxRunes && strings.HasPrefix(prefix, "//") {
+				if idx := strings.Index(strings.TrimPrefix(prefix, "//"), "/"); idx > 0 {
+					hostOnly := "//" + strings.TrimPrefix(prefix, "//")[:idx]
+					candidate = strings.ReplaceAll(hostOnly, "/", sep) + sep + "…" + sep + tail
+				}
+			}
+			if len([]rune(candidate)) > maxRunes {
+				candidate = "…" + sep + tail
+			}
+		} else if strings.HasPrefix(norm, "/") {
+			candidate = "/" + segs[0] + "/…/" + tail
+			if len([]rune(candidate)) > maxRunes {
+				candidate = "…/" + tail
+			}
+		} else {
+			candidate = "…" + sep + tail
+		}
+		if len([]rune(candidate)) <= maxRunes {
+			return candidate
+		}
+	}
+	tailKeep := maxRunes - 2
+	if tailKeep < 8 {
+		tailKeep = 8
+	}
+	if tailKeep >= len(runes) {
+		return s
+	}
+	return "…" + string(runes[len(runes)-tailKeep:])
+}
+
+func sessionEndStatusStyle(p uikit.Palette, status string) (bg, fg style.Color, label string) {
+	switch status {
+	case sessions.SessionStatusCompleted:
+		return p.SuccessSoft, p.Success, i18n.T("t_sessions_status_completed")
+	case sessions.SessionStatusWaitingReply:
+		return p.AccentSoft, p.Accent, i18n.T("t_sessions_status_waiting_reply")
+	case sessions.SessionStatusToolPending:
+		return p.WarningSoft, p.Warning, i18n.T("t_sessions_status_tool_pending")
+	case sessions.SessionStatusInterrupted:
+		return p.WarningSoft, p.Warning, i18n.T("t_sessions_status_interrupted")
+	case sessions.SessionStatusError:
+		return p.DangerSoft, p.Danger, i18n.T("t_sessions_status_error")
+	case sessions.SessionStatusMaxTokens:
+		return p.PurpleSoft, p.Purple, i18n.T("t_sessions_status_max_tokens")
+	default:
+		return style.Transparent, p.TextMuted, ""
+	}
+}
+
+func sessionLastRoleLabel(role string, hasStatusBadge bool) string {
+	switch role {
+	case "assistant":
+		return i18n.T("t_sessions_preview_role_ai")
+	case "user":
+		return i18n.T("t_sessions_preview_role_user")
+	case "tool":
+		return i18n.T("t_sessions_preview_role_tool")
+	case "system":
+		return i18n.T("t_sessions_preview_role_sys")
+	default:
+		if hasStatusBadge {
+			return ""
+		}
+		return i18n.T("t_sessions_preview_last")
+	}
 }
 
 func (m *Module) renderSessionBodyIndexBar(p uikit.Palette) {
@@ -981,6 +1183,9 @@ func (m *Module) renderSessionDetailPane(p uikit.Palette) {
 				showInjected:    m.showInjectedMsgs,
 				outlineExpanded: m.outlineExpanded,
 				activeTurnIdx:   m.activeTurnIdx,
+				timeZone:        m.cfg().NormalizedTimeZone(),
+				relTimeBucket:   m.relTimeBucket,
+				locale:          m.effectiveLocale(),
 			}
 		}, func(_ sessionDetailHeaderKey) {
 			detail := m.sessionDetail
@@ -1004,6 +1209,12 @@ func (m *Module) renderSessionDetailPane(p uikit.Palette) {
 					})
 					if meta.Model != "" {
 						uikit.RenderBadge(p, p.CyanSoft, p.Cyan, meta.Model)
+					}
+					if meta.EndStatus != "" {
+						stBg, stFg, stLbl := sessionEndStatusStyle(p, meta.EndStatus)
+						if stLbl != "" {
+							uikit.RenderBadge(p, stBg, stFg, stLbl)
+						}
 					}
 					ui.Spacer()
 					if resumeCmd != "" {
@@ -1159,7 +1370,11 @@ func (m *Module) renderSessionDetailPane(p uikit.Palette) {
 						})
 					}
 
-					ui.Text(i18n.Tf("t_sessions_meta_last_active", i18n.Args{"time": m.formatDateTimeMillisWithTZ(meta.LastActiveAt)})).Style(style.FontSize(p.FS(11)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted))
+					if meta.CreatedAt > 0 && meta.CreatedAt != meta.LastActiveAt {
+						ui.Text(i18n.Tf("t_sessions_meta_created_at", i18n.Args{"time": m.formatDateTimeMillisWithTZ(meta.CreatedAt)})).Style(style.FontSize(p.FS(11)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted))
+					}
+
+					ui.Text(i18n.Tf("t_sessions_meta_last_active", i18n.Args{"time": m.formatDateTimeWithRelative(meta.LastActiveAt, true)})).Style(style.FontSize(p.FS(11)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted))
 
 					if meta.TotalInputTokens > 0 || meta.TotalOutputTokens > 0 {
 						ui.Text(i18n.Tf("t_sessions_meta_tokens_io", i18n.Args{
@@ -1296,6 +1511,8 @@ func (m *Module) renderSessionDetailPane(p uikit.Palette) {
 				}
 				d := m.sessionDetail
 				msgsDerived := m.derivedDetailMessages(d)
+				tz := m.cfg().NormalizedTimeZone()
+				tb := m.relTimeBucket
 				out := make([]sessionMsgRowItem, len(msgsDerived.visibleMsgs))
 				for i, msg := range msgsDerived.visibleMsgs {
 					out[i] = sessionMsgRowItem{
@@ -1304,6 +1521,8 @@ func (m *Module) renderSessionDetailPane(p uikit.Palette) {
 						idx:               i,
 						msg:               msg,
 						searchHighlighted: msgsDerived.detailQuery != "",
+						timeZone:          tz,
+						relTimeBucket:     tb,
 					}
 				}
 				return out
@@ -1360,8 +1579,7 @@ func (m *Module) renderSessionMessageCard(p uikit.Palette, sessKey string, idx i
 			}
 			ui.Spacer()
 			if msg.Timestamp > 0 {
-
-				ui.Text(m.formatDateTimeMillis(msg.Timestamp)).Style(style.FontSize(p.FS(10.5)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted), style.SingleLine(true))
+				ui.Text(m.formatDateTimeWithRelative(msg.Timestamp, false)).Style(style.FontSize(p.FS(10.5)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted), style.SingleLine(true))
 			}
 		})
 

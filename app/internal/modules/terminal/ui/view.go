@@ -996,6 +996,10 @@ func (m *Module) buildTerminalSessionContextMenu(menu *ui.Menu, p uikit.Palette,
 		_ = m.OpenActiveTerminalInVSCode()
 		m.bumpSessionsAndChrome()
 	})
+	menu.Item(i18n.T("t_term_act_paste_image_path")).Icon(uikit.MenuIconForSVG(uikit.IconImage)).Disabled(ap == nil || ap.ReadOnly).OnClick(func() {
+		m.SelectTerminalSession(s.ID)
+		m.pasteTerminalClipboardImageChoosePath(ap)
+	})
 	menu.Separator()
 	menu.Item(i18n.T("t_terminal_menu_split_h")).Icon(uikit.MenuIconForSVG(uikit.IconSplitH)).Shortcut(ui.Alt|ui.Shift, ui.KeyEqual).OnClick(func() {
 		m.SelectTerminalSession(s.ID)
@@ -2056,6 +2060,9 @@ func (m *Module) renderTerminalTopTabBar(p uikit.Palette) {
 					menu.Item(i18n.T("t_term_act_export_buf")).Icon(uikit.MenuIconForSVG(uikit.IconSave)).OnClick(func() {
 						m.ExportActivePaneBuffer(ap)
 					})
+					menu.Item(i18n.T("t_term_act_paste_image_path")).Icon(uikit.MenuIconForSVG(uikit.IconImage)).Disabled(ap == nil || ap.ReadOnly).OnClick(func() {
+						m.pasteTerminalClipboardImageChoosePath(ap)
+					})
 					menu.Separator()
 					menu.Item(i18n.T("t_terminal_menu_open_ext_wt")).Icon(uikit.MenuIconForSVG(uikit.IconExternalLink)).OnClick(func() {
 						if err := m.OpenPaneInExternalWT(sess, ap, ""); err != nil {
@@ -2775,49 +2782,46 @@ func (m *Module) renderTerminalPaneView(p uikit.Palette, sess *terminalSession, 
 					termHost.Effect(eff)
 				}
 				termHost.Children(func() {
-					tv := termtheme.RenderTerminalView(
+					termtheme.RenderTerminalViewWithMount(
 						"tview-"+pane.ID, pane.Term, &pane.ViewHandle,
 						cfg.Terminal, m.activeTerminalForeground(p.Dark), p.Dark,
 						pane.ScrollbarTracker, &m.scrollbarThemeCache, nil,
+						func(tv ui.Element) {
+							if pane.PendingFocus {
+								pane.PendingFocus = false
+								tv.AutoFocus()
+							}
+							firstFocus := true
+							ui.Watch(tv.Focused, func(focused, _ bool) {
+								if firstFocus {
+									firstFocus = false
+									return
+								}
+								if !focused {
+									return
+								}
+								changed := false
+								if !sess.TornOut && m.ws.Quake.Session != sess && m.ws.ActiveSessionID != sess.ID {
+									m.ws.ActiveSessionID = sess.ID
+									changed = true
+								}
+								if sess.ActivePaneID != pane.ID {
+									recordPaneFocusMRU(sess, sess.ActivePaneID)
+									sess.ActivePaneID = pane.ID
+									recordPaneFocusMRU(sess, pane.ID)
+									m.syncSessionSearchToActivePane(sess)
+									changed = true
+								}
+								if sess.NeedsAttention {
+									changed = true
+								}
+								m.MarkSessionSeen(sess)
+								if changed {
+									m.bumpSessionsAndChrome()
+								}
+							})
+						},
 					)
-					ui.OnCleanup(func() {
-						if pane.ViewHandle == tv {
-							pane.ViewHandle = ui.Element{}
-						}
-					})
-					if pane.PendingFocus {
-						pane.PendingFocus = false
-						tv.AutoFocus()
-					}
-					firstFocus := true
-					ui.Watch(tv.Focused, func(focused, _ bool) {
-						if firstFocus {
-							firstFocus = false
-							return
-						}
-						if !focused {
-							return
-						}
-						changed := false
-						if !sess.TornOut && m.ws.Quake.Session != sess && m.ws.ActiveSessionID != sess.ID {
-							m.ws.ActiveSessionID = sess.ID
-							changed = true
-						}
-						if sess.ActivePaneID != pane.ID {
-							recordPaneFocusMRU(sess, sess.ActivePaneID)
-							sess.ActivePaneID = pane.ID
-							recordPaneFocusMRU(sess, pane.ID)
-							m.syncSessionSearchToActivePane(sess)
-							changed = true
-						}
-						if sess.NeedsAttention {
-							changed = true
-						}
-						m.MarkSessionSeen(sess)
-						if changed {
-							m.bumpSessionsAndChrome()
-						}
-					})
 				})
 
 				// 多分屏失焦柔和暗化遮罩

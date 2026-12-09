@@ -37,6 +37,10 @@ func TestTrimPasteTextMatchesWindowsTerminalRules(t *testing.T) {
 		{"multiline_preserves_trailing_newline", "echo a\necho b\n", false, "echo a\necho b\n"},
 		{"multiline_crlf_preserves_trailing_crlf", "echo a\r\necho b\r\n", false, "echo a\r\necho b\r\n"},
 		{"leading_newline_counts_as_multiline", "\necho a\n", false, "\necho a\n"},
+		{"multiline_preserves_interior_and_trailing_spaces", "Foo  Baz\nBar\t\n", false, "Foo  Baz\nBar\t\n"},
+		{"preserves_cjk_ideographic_space_like_wt", "你好\u3000", false, "你好\u3000"},
+		{"preserves_nbsp_like_wt", "hello\u00a0", false, "hello\u00a0"},
+		{"vertical_tab_multiline_like_wt", "a\vb\n", false, "a\vb\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

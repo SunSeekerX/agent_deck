@@ -107,7 +107,7 @@ func parseClaudeMeta(env envscan.Environment, path string) (SessionMeta, bool) {
 }
 
 func parseClaudeMetaWithStat(env envscan.Environment, path string, size, mtimeMs int64) (SessionMeta, bool) {
-	head, tail, err := readHeadTailLines(path, 20, 40)
+	head, tail, err := readHeadTailLines(path, 30, 50)
 	if err != nil {
 		return SessionMeta{}, false
 	}
@@ -123,6 +123,10 @@ func parseClaudeMetaWithStat(env envscan.Environment, path string, size, mtimeMs
 		lastPrompt   string
 		relocatedCwd string
 		summary      string
+		lastMsg      string
+		lastRole     string
+		endStatus    string
+		decidedEnd   bool
 	)
 
 	for _, line := range head {
@@ -139,14 +143,17 @@ func parseClaudeMetaWithStat(env envscan.Environment, path string, size, mtimeMs
 		if createdAt == 0 {
 			createdAt = parseTimestampMs(rec["timestamp"])
 		}
+		if asBool(rec["isSidechain"]) || asBool(rec["isMeta"]) {
+			continue
+		}
 		if msg := asMap(rec["message"]); msg != nil {
 			if model == "" {
 				if m := asString(msg["model"]); m != "" && m != "<synthetic>" {
 					model = m
 				}
 			}
-			if firstPrompt == "" && isClaudeUserRecord(rec, msg) && !asBool(rec["isMeta"]) {
-				text := strings.TrimSpace(extractAnyText(msg["content"]))
+			if firstPrompt == "" && isClaudeUserRecord(rec, msg) {
+				text := strings.TrimSpace(stripClaudeSystemReminders(extractAnyText(msg["content"])))
 				if isClaudeTitleCandidate(text) {
 					firstPrompt = text
 				}
@@ -154,7 +161,7 @@ func parseClaudeMetaWithStat(env envscan.Environment, path string, size, mtimeMs
 		}
 	}
 
-	// 复用 readHeadTailLines 已读取的尾部行提取 relocated / custom-title / last-prompt，避免二次打开文件
+	// 复用 readHeadTailLines 已读取的尾部行提取 relocated / custom-title / last-prompt / 最后一句与结束状态
 	for i := len(tail) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(tail[i])
 		if line == "" {
@@ -167,19 +174,50 @@ func parseClaudeMetaWithStat(env envscan.Environment, path string, size, mtimeMs
 		if lastActiveAt == 0 {
 			lastActiveAt = parseTimestampMs(rec["timestamp"])
 		}
-		switch asString(rec["type"]) {
+		recType := asString(rec["type"])
+		switch recType {
 		case "relocated":
 			if relocatedCwd == "" {
 				relocatedCwd = strings.TrimSpace(asString(rec["relocatedCwd"]))
 			}
+			continue
 		case "custom-title":
 			if customTitle == "" {
 				customTitle = strings.TrimSpace(asString(rec["customTitle"]))
 			}
+			continue
 		case "last-prompt":
 			if lastPrompt == "" {
 				lastPrompt = strings.TrimSpace(firstNonEmpty(asString(rec["lastPrompt"]), asString(rec["prompt"])))
 			}
+			continue
+		case "file-history-snapshot", "progress", "queue-operation", "pr-link":
+			continue
+		case "system":
+			if !asBool(rec["isSidechain"]) && asString(rec["subtype"]) == "stop_hook_summary" {
+				if errs := asSlice(rec["hookErrors"]); len(errs) > 0 {
+					var parts []string
+					for _, item := range errs {
+						if s := strings.TrimSpace(asString(item)); s != "" {
+							parts = append(parts, s)
+						}
+					}
+					if len(parts) > 0 {
+						if !decidedEnd {
+							endStatus = SessionStatusError
+							decidedEnd = true
+						}
+						if lastMsg == "" {
+							lastMsg = strings.Join(parts, " ")
+							lastRole = "system"
+						}
+					}
+				}
+			}
+			continue
+		}
+		if asBool(rec["isSidechain"]) || asBool(rec["isMeta"]) || asBool(rec["isCompactSummary"]) {
+			continue
 		}
 		if msg := asMap(rec["message"]); msg != nil {
 			if model == "" {
@@ -187,10 +225,74 @@ func parseClaudeMetaWithStat(env envscan.Environment, path string, size, mtimeMs
 					model = m
 				}
 			}
-			if summary == "" && !asBool(rec["isMeta"]) {
+			role := firstNonEmpty(asString(msg["role"]), recType)
+			if role == "assistant" {
 				text := strings.TrimSpace(extractAnyText(msg["content"]))
-				if isClaudeTitleCandidate(text) {
+				stopReason := asString(msg["stop_reason"])
+				toolLabel := extractClaudeLastToolLabel(msg["content"])
+				if !decidedEnd {
+					if st := normalizeEndStatus(stopReason); st != SessionStatusUnknown {
+						endStatus = st
+						decidedEnd = true
+					} else if text != "" {
+						endStatus = SessionStatusCompleted
+						decidedEnd = true
+					} else if toolLabel != "" {
+						endStatus = SessionStatusToolPending
+						decidedEnd = true
+					}
+				}
+				if lastMsg == "" {
+					if text != "" {
+						lastMsg = text
+						lastRole = "assistant"
+					} else if toolLabel != "" {
+						lastMsg = toolLabel
+						lastRole = "tool"
+					}
+				}
+				if summary == "" && isClaudeTitleCandidate(text) {
 					summary = text
+				}
+			} else if role == "user" {
+				toolUseRes := asMap(rec["toolUseResult"])
+				text := strings.TrimSpace(stripClaudeSystemReminders(extractAnyText(msg["content"])))
+				hasToolRes, toolErr, toolOut := inspectClaudeToolResults(msg["content"], toolUseRes)
+				interrupted := (toolUseRes != nil && asBool(toolUseRes["interrupted"])) || strings.HasPrefix(text, "[Request interrupted by user")
+				if interrupted {
+					if !decidedEnd {
+						endStatus = SessionStatusInterrupted
+						decidedEnd = true
+					}
+					if lastMsg == "" {
+						lastMsg = firstNonEmpty(text, toolOut, "[Request interrupted by user]")
+						lastRole = "system"
+					}
+				} else if text != "" && isClaudeTitleCandidate(text) {
+					if !decidedEnd {
+						endStatus = SessionStatusWaitingReply
+						decidedEnd = true
+					}
+					if lastMsg == "" {
+						lastMsg = text
+						lastRole = "user"
+					}
+					if summary == "" {
+						summary = text
+					}
+				} else if hasToolRes {
+					if !decidedEnd {
+						if toolErr {
+							endStatus = SessionStatusError
+						} else {
+							endStatus = SessionStatusToolPending
+						}
+						decidedEnd = true
+					}
+					if lastMsg == "" && toolOut != "" {
+						lastMsg = toolOut
+						lastRole = "tool"
+					}
 				}
 			}
 		}
@@ -213,6 +315,15 @@ func parseClaudeMetaWithStat(env envscan.Environment, path string, size, mtimeMs
 	meta.LastActiveAt = lastActiveAt
 	meta.Title = firstNonEmpty(customTitle, firstPrompt, lastPrompt)
 	meta.Summary = firstNonEmpty(summary, lastPrompt, firstPrompt)
+	meta.FirstMessage = firstPrompt
+	meta.LastMessage = firstNonEmpty(lastMsg, lastPrompt, summary)
+	if meta.LastMessage != "" && lastRole == "" {
+		if lastPrompt != "" && meta.LastMessage == lastPrompt {
+			lastRole = "user"
+		}
+	}
+	meta.LastMessageRole = lastRole
+	meta.EndStatus = endStatus
 	meta.ResumeCommand = "claude --resume " + QuoteShellArg(env, sessionID)
 	if size > 0 || mtimeMs > 0 {
 		fillFileMetaKnownStat(&meta, path, size, mtimeMs)
@@ -220,6 +331,51 @@ func parseClaudeMetaWithStat(env envscan.Environment, path string, size, mtimeMs
 		fillFileMeta(&meta, path)
 	}
 	return meta, true
+}
+
+func extractClaudeLastToolLabel(content any) string {
+	items, ok := content.([]any)
+	if !ok {
+		return ""
+	}
+	for i := len(items) - 1; i >= 0; i-- {
+		m := asMap(items[i])
+		if m == nil {
+			continue
+		}
+		typ := asString(m["type"])
+		if typ == "tool_use" || typ == "server_tool_use" {
+			name := firstNonEmpty(asString(m["name"]), "Tool")
+			if inMap := asMap(m["input"]); inMap != nil {
+				if detail := firstNonEmpty(extractCommandString(inMap), strFromMap(inMap, "file_path", "path", "pattern", "query", "description")); detail != "" {
+					return "[" + name + "] " + oneLineSummary(detail, 100)
+				}
+			}
+			return "[" + name + "]"
+		}
+	}
+	return ""
+}
+
+func inspectClaudeToolResults(content any, singleResultMeta map[string]any) (hasResult, isErr bool, outPreview string) {
+	items, ok := content.([]any)
+	if !ok {
+		return false, false, ""
+	}
+	for i := len(items) - 1; i >= 0; i-- {
+		m := asMap(items[i])
+		if m == nil || asString(m["type"]) != "tool_result" {
+			continue
+		}
+		hasResult = true
+		if asBool(m["is_error"]) || (singleResultMeta != nil && asBool(singleResultMeta["interrupted"])) {
+			isErr = true
+		}
+		if outPreview == "" {
+			outPreview = strings.TrimSpace(stripClaudeSystemReminders(extractAnyText(m["content"])))
+		}
+	}
+	return hasResult, isErr, outPreview
 }
 
 func isClaudeUserRecord(rec, msg map[string]any) bool {
@@ -374,7 +530,7 @@ func loadClaudeReader(meta SessionMeta, source io.Reader) (SessionDetail, error)
 							msg: SessionMessage{
 								Role:      "system",
 								Timestamp: ts,
-								Blocks:    []SessionBlock{{Type: BlockEvent, Text: strings.Join(parts, "\n")}},
+								Blocks:    []SessionBlock{{Type: BlockEvent, Status: "error", Text: strings.Join(parts, "\n")}},
 							},
 						})
 					}
@@ -527,11 +683,11 @@ func parseClaudeAssistantDraft(
 		}
 	}
 
-	if len(blocks) == 0 {
+	msgMeta := extractClaudeMessageMeta(msgObj)
+	if len(blocks) == 0 && (msgMeta == nil || normalizeEndStatus(msgMeta.StopReason) == SessionStatusUnknown) {
 		return
 	}
 
-	msgMeta := extractClaudeMessageMeta(msgObj)
 	apiID := asString(msgObj["id"])
 
 	var draftIdx, baseBlockIdx int
@@ -615,7 +771,11 @@ func parseClaudeUserDraft(
 					}
 					backfillClaudeToolCall(drafts, slot, status, singleResultMeta)
 				}
-				results = append(results, buildToolResultBlock(callID, status, outText, durationMs))
+				result := buildToolResultBlock(callID, status, outText, durationMs)
+				if singleResultMeta != nil && asBool(singleResultMeta["interrupted"]) {
+					result.Status = "interrupted"
+				}
+				results = append(results, result)
 			case "text":
 				if t := asString(item["text"]); strings.TrimSpace(t) != "" {
 					texts = append(texts, t)
@@ -631,7 +791,7 @@ func parseClaudeUserDraft(
 		first := strings.TrimSpace(texts[0])
 		switch {
 		case strings.HasPrefix(first, "[Request interrupted by user"):
-			blocks = append(blocks, SessionBlock{Type: BlockEvent, Text: first})
+			blocks = append(blocks, SessionBlock{Type: BlockEvent, Status: "interrupted", Text: first})
 		case extractClaudeSlashCommand(first) != "":
 			blocks = append(blocks, SessionBlock{Type: BlockEvent, Text: extractClaudeSlashCommand(first)})
 		case isClaudeInjectedText(first):

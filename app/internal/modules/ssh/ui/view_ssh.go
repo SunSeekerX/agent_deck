@@ -1751,6 +1751,45 @@ func (a *Module) sshBottomTelemetryKey() uint64 {
 	return h.sum()
 }
 
+func (a *Module) openSSHTerminalSearchFromWidget(tab *sshTerminalTab, w *terminalWidgetState) {
+	ws := a.sshWS
+	seeded := false
+	if tab != nil && tab.session != nil && w != nil && w.hasSel {
+		if sel, ok := w.selectedText(tab.session); ok {
+			sel = strings.TrimSpace(sel)
+			if sel != "" && len(sel) <= 120 && !strings.ContainsAny(sel, "\r\n") {
+				ws.searchQuery = sel
+				seeded = true
+			}
+		}
+	}
+	wasOpen := ws.searchOpen
+	ws.searchOpen = true
+	if wasOpen && ws.searchInput != nil && ws.searchInput.Valid() {
+		if seeded {
+			uikit.ReplaceAndSelectAllInput(ws.searchInput, ws.searchQuery)
+			a.runTerminalSearchDebounced(0)
+		} else {
+			uikit.FocusAndSelectAllInput(ws.searchInput)
+		}
+	} else if seeded {
+		a.runTerminalSearchDebounced(0)
+	}
+	a.bumpTerm()
+}
+
+func (a *Module) closeSSHTerminalSearch() {
+	ws := a.sshWS
+	if !ws.searchOpen {
+		return
+	}
+	ws.searchOpen = false
+	if focused := a.focusedTerminalTab(); focused != nil && focused.widget != nil && focused.widget.handle.Valid() {
+		focused.widget.handle.Focus()
+	}
+	a.bumpTerm()
+}
+
 func (a *Module) renderSSHTerminalSearchBar(p uikit.Palette) {
 	ws := a.sshWS
 	searchSig := uikit.BindString(&ws.searchQuery, func(_ string) {
@@ -1768,24 +1807,50 @@ func (a *Module) renderSSHTerminalSearchBar(p uikit.Palette) {
 	ui.Row().Key("ssh-search-bar").Style(s.Height(34), s.NoShrink(true), s.Padding(0, 10), s.Gap(7), s.Background(p.SurfaceSub), s.BorderColor(p.Divider), s.Align(s.Center), s.BorderWidth(0, 0, 1, 0)).Children(func() {
 		ui.Icon(uikit.IconSearch).Style(uikit.SizeAttr(12.5, 12.5), s.TextColor(p.Accent), s.NoShrink(true))
 
-		ui.TextInputBase(searchSig).
+		var sshSearchInp *ui.TextInputElement
+		sshSearchInp = ui.TextInputBase(searchSig).
 			Placeholder(i18n.T("t_ssh_search_placeholder")).
 			OnSubmit(uikit.Action(func() {
 				a.stepTerminalSearch(1)
 				a.bumpTerm()
 			})).
 			OnTextKey(func(k ui.TextKey) bool {
-				if k.Key == ui.KeyEscape && k.Mods == 0 {
+				if (k.Mods == ui.Ctrl || k.Mods == ui.Cmd || k.Mods == (ui.Ctrl|ui.Shift) || k.Mods == (ui.Cmd|ui.Shift)) && k.Key == ui.KeyF {
+					uikit.FocusAndSelectAllInput(sshSearchInp)
+					return true
+				}
+				switch k.Key {
+				case ui.KeyEscape:
+					if k.Mods == 0 {
+						uikit.Action(func() {
+							a.closeSSHTerminalSearch()
+						})()
+						return true
+					}
+				case ui.KeyEnter:
+					if k.Mods&ui.Shift != 0 {
+						uikit.Action(func() {
+							a.stepTerminalSearch(-1)
+							a.bumpTerm()
+						})()
+						return true
+					}
+				case ui.KeyF3:
+					delta := 1
+					if k.Mods&ui.Shift != 0 {
+						delta = -1
+					}
 					uikit.Action(func() {
-						ws.searchOpen = false
+						a.stepTerminalSearch(delta)
 						a.bumpTerm()
 					})()
 					return true
 				}
 				return false
-			}).
-			AutoFocus().
-			Key("ssh-search-inp").Style(s.Grow(1), s.MaxWidth(320), s.FontSize(p.FS(12)), s.TextColor(p.Text)).Label(i18n.T("t_ssh_search_label"))
+			})
+		sshSearchInp.Key("ssh-search-inp").Style(s.Grow(1), s.MaxWidth(320), s.FontSize(p.FS(12)), s.TextColor(p.Text)).Label(i18n.T("t_ssh_search_label"))
+		uikit.AutoFocusAndSelectAll(sshSearchInp)
+		ws.searchInput = sshSearchInp
 
 		ui.Show(func() bool {
 			a.termRev.Track()
@@ -1852,8 +1917,7 @@ func (a *Module) renderSSHTerminalSearchBar(p uikit.Palette) {
 		})
 		ui.Spacer()
 		a.renderCompactIconBtn(p, "ssh-find-close", uikit.IconClose, i18n.T("t_ssh_search_close_tip"), false, func() {
-			ws.searchOpen = false
-			a.bumpTerm()
+			a.closeSSHTerminalSearch()
 		})
 	})
 }

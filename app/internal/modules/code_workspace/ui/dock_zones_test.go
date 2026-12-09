@@ -1459,6 +1459,7 @@ func TestWorkspaceFloatingTerminalPersistenceLookupDragAndAutoFocus(t *testing.T
 	}
 	s1.CustomTitle = "Floating-Single"
 	if ap := s1.activePane(); ap != nil {
+		ap.Elevated = false
 		ap.DemoLines = []string{"line-alpha", "line-beta"}
 	}
 

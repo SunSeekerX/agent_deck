@@ -121,12 +121,96 @@ func parseCursorStoreDBMeta(env envscan.Environment, dbPath string) (SessionMeta
 	meta.Model = model
 	meta.CreatedAt = createdAt
 	meta.SourcePath = dbPath
+	if sqliteTableExists(db, "blobs") {
+		enrichCursorStoreDBPreview(db, &meta)
+	}
 	if sz, mt, ok := effectiveSQLiteStat(dbPath); ok {
 		fillFileMetaKnownStat(&meta, dbPath, sz, mt)
 	} else {
 		fillFileMeta(&meta, dbPath)
 	}
 	return meta, true
+}
+
+func enrichCursorStoreDBPreview(db *sql.DB, meta *SessionMeta) {
+	if db == nil || meta == nil {
+		return
+	}
+	if rows, err := db.Query("SELECT data FROM blobs ORDER BY rowid ASC LIMIT 16"); err == nil {
+		for rows.Next() {
+			var data []byte
+			if rows.Scan(&data) != nil || len(data) == 0 {
+				continue
+			}
+			var doc map[string]any
+			if json.Unmarshal(data, &doc) != nil {
+				continue
+			}
+			if strings.EqualFold(asString(doc["role"]), "user") {
+				if t := strings.TrimSpace(extractAnyText(doc["content"])); t != "" {
+					meta.FirstMessage = t
+					break
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+	if rows, err := db.Query("SELECT data FROM blobs ORDER BY rowid DESC LIMIT 16"); err == nil {
+		for rows.Next() {
+			var data []byte
+			if rows.Scan(&data) != nil || len(data) == 0 {
+				continue
+			}
+			var doc map[string]any
+			if json.Unmarshal(data, &doc) != nil {
+				continue
+			}
+			role := strings.ToLower(asString(doc["role"]))
+			if role != "user" && role != "assistant" && role != "tool" {
+				continue
+			}
+			text := strings.TrimSpace(extractAnyText(doc["content"]))
+			hasCalls := doc["tool_calls"] != nil && len(asSlice(doc["tool_calls"])) > 0
+			switch role {
+			case "user":
+				if text != "" {
+					meta.LastMessage = text
+					meta.LastMessageRole = "user"
+					meta.EndStatus = SessionStatusWaitingReply
+					_ = rows.Close()
+					return
+				}
+			case "assistant":
+				if text != "" {
+					meta.LastMessage = text
+					meta.LastMessageRole = "assistant"
+					if hasCalls {
+						meta.EndStatus = SessionStatusToolPending
+					} else {
+						meta.EndStatus = SessionStatusCompleted
+					}
+					_ = rows.Close()
+					return
+				}
+				if hasCalls {
+					meta.LastMessage = "[Tool]"
+					meta.LastMessageRole = "tool"
+					meta.EndStatus = SessionStatusToolPending
+					_ = rows.Close()
+					return
+				}
+			case "tool":
+				if text != "" {
+					meta.LastMessage = text
+					meta.LastMessageRole = "tool"
+					meta.EndStatus = SessionStatusToolPending
+					_ = rows.Close()
+					return
+				}
+			}
+		}
+		_ = rows.Close()
+	}
 }
 
 func decodeCursorMetaPayload(raw string) map[string]any {
@@ -184,12 +268,15 @@ func scanCursorTranscripts(env envscan.Environment, projectsDir string, cache *s
 }
 
 func parseCursorTranscriptMeta(env envscan.Environment, path, projSlug string) (SessionMeta, bool) {
-	head, _, err := readHeadTailLines(path, 15, 5)
+	head, tail, err := readHeadTailLines(path, 15, 20)
 	if err != nil || len(head) == 0 {
 		return SessionMeta{}, false
 	}
 	sessionID := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	title := ""
+	lastMsg := ""
+	lastRole := ""
+	endStatus := ""
 	ext := strings.ToLower(filepath.Ext(path))
 
 	if ext == ".jsonl" {
@@ -212,6 +299,33 @@ func parseCursorTranscriptMeta(env envscan.Environment, path, projSlug string) (
 				}
 			}
 		}
+		for i := len(tail) - 1; i >= 0; i-- {
+			var rec map[string]any
+			if json.Unmarshal([]byte(tail[i]), &rec) != nil {
+				continue
+			}
+			role := strings.ToLower(asString(rec["role"]))
+			if role != "user" && role != "assistant" {
+				continue
+			}
+			msg := asMap(rec["message"])
+			var t string
+			if msg != nil {
+				t = strings.TrimSpace(extractAnyText(msg["content"]))
+			} else {
+				t = strings.TrimSpace(extractAnyText(rec["content"]))
+			}
+			if t != "" {
+				lastMsg = t
+				lastRole = role
+				if role == "assistant" {
+					endStatus = SessionStatusCompleted
+				} else {
+					endStatus = SessionStatusWaitingReply
+				}
+				break
+			}
+		}
 	} else {
 		for _, line := range head {
 			trimmed := strings.TrimSpace(line)
@@ -220,11 +334,22 @@ func parseCursorTranscriptMeta(env envscan.Environment, path, projSlug string) (
 				break
 			}
 		}
+		for i := len(tail) - 1; i >= 0; i-- {
+			trimmed := strings.TrimSpace(tail[i])
+			if trimmed != "" && !strings.HasPrefix(trimmed, "#") && trimmed != "user:" && trimmed != "assistant:" {
+				lastMsg = trimmed
+				break
+			}
+		}
 	}
 
 	meta := initSessionMeta(env, cursorAgentID, cursorAgentName, sessionID, "cursor-transcript")
 	meta.Title = firstNonEmpty(title, projSlug)
-	meta.Summary = title
+	meta.Summary = firstNonEmpty(lastMsg, title)
+	meta.FirstMessage = title
+	meta.LastMessage = lastMsg
+	meta.LastMessageRole = lastRole
+	meta.EndStatus = endStatus
 	meta.SourcePath = path
 	fillFileMeta(&meta, path)
 	return meta, true
@@ -278,7 +403,13 @@ func scanCursorVSCDB(env envscan.Environment, dbPath string, cache *scanCache) [
 	}
 	defer rows.Close()
 
+	type pendingHeaderRef struct {
+		resultIdx  int
+		composerID string
+		headers    []any
+	}
 	var results []SessionMeta
+	var pendingHeaders []pendingHeaderRef
 	for rows.Next() {
 		var key string
 		var rawVal []byte
@@ -312,6 +443,46 @@ func scanCursorVSCDB(env envscan.Environment, dbPath string, cache *scanCache) [
 		meta := initSessionMeta(env, cursorAgentID, cursorAgentName, composerID, "cursor-vscdb")
 		meta.Title = title
 		meta.Summary = title
+		if len(conv) > 0 {
+			for _, rawItem := range conv {
+				b := asMap(rawItem)
+				if b == nil {
+					continue
+				}
+				if asInt64(b["type"]) == 1 || strings.EqualFold(asString(b["role"]), "user") {
+					if t := strings.TrimSpace(firstNonEmpty(asString(b["text"]), extractAnyText(b["content"]))); t != "" {
+						meta.FirstMessage = t
+						break
+					}
+				}
+			}
+			for i := len(conv) - 1; i >= 0; i-- {
+				b := asMap(conv[i])
+				if b == nil {
+					continue
+				}
+				role := "assistant"
+				if asInt64(b["type"]) == 1 || strings.EqualFold(asString(b["role"]), "user") {
+					role = "user"
+				}
+				if t := strings.TrimSpace(firstNonEmpty(asString(b["text"]), extractAnyText(b["content"]))); t != "" {
+					meta.LastMessage = t
+					meta.LastMessageRole = role
+					if role == "assistant" {
+						meta.EndStatus = SessionStatusCompleted
+					} else {
+						meta.EndStatus = SessionStatusWaitingReply
+					}
+					break
+				}
+			}
+		} else if len(headers) > 0 {
+			pendingHeaders = append(pendingHeaders, pendingHeaderRef{
+				resultIdx:  len(results),
+				composerID: composerID,
+				headers:    headers,
+			})
+		}
 		meta.CreatedAt = createdAt
 		meta.LastActiveAt = updatedAt
 		meta.MessageCount = msgCount
@@ -320,6 +491,120 @@ func scanCursorVSCDB(env envscan.Environment, dbPath string, cache *scanCache) [
 		meta.SourceMtime = fileMtime
 		fillFileMeta(&meta, "")
 		results = append(results, meta)
+	}
+	_ = rows.Close()
+
+	// Release the outer rows cursor before querying bubbleId entries (openSQLiteReadOnly uses MaxOpenConns=1).
+	if len(pendingHeaders) > 0 {
+		bubbleKeys := make([]string, 0, len(pendingHeaders)*4)
+		seenKey := make(map[string]bool, len(pendingHeaders)*4)
+		addBubbleKey := func(k string) {
+			if k != "" && !seenKey[k] {
+				seenKey[k] = true
+				bubbleKeys = append(bubbleKeys, k)
+			}
+		}
+		for _, ref := range pendingHeaders {
+			// Pick up to first 3 user headers and last 3 headers per session to avoid scanning huge conversations.
+			addedFirst := 0
+			for _, rawH := range ref.headers {
+				h := asMap(rawH)
+				if h == nil || asInt64(h["type"]) != 1 {
+					continue
+				}
+				if bid := asString(h["bubbleId"]); bid != "" {
+					addBubbleKey("bubbleId:" + ref.composerID + ":" + bid)
+					addedFirst++
+					if addedFirst >= 3 {
+						break
+					}
+				}
+			}
+			addedLast := 0
+			for i := len(ref.headers) - 1; i >= 0; i-- {
+				h := asMap(ref.headers[i])
+				if h == nil {
+					continue
+				}
+				if bid := asString(h["bubbleId"]); bid != "" {
+					addBubbleKey("bubbleId:" + ref.composerID + ":" + bid)
+					addedLast++
+					if addedLast >= 3 {
+						break
+					}
+				}
+			}
+		}
+		bubbles := make(map[string]map[string]any, len(bubbleKeys))
+		for start := 0; start < len(bubbleKeys); start += 400 {
+			end := start + 400
+			if end > len(bubbleKeys) {
+				end = len(bubbleKeys)
+			}
+			chunk := bubbleKeys[start:end]
+			args := make([]any, len(chunk))
+			for i, k := range chunk {
+				args[i] = k
+			}
+			ph := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+			bRows, berr := db.Query(`SELECT key, value FROM cursorDiskKV WHERE key IN (`+ph+`)`, args...)
+			if berr != nil {
+				continue
+			}
+			for bRows.Next() {
+				var bk string
+				var raw []byte
+				if bRows.Scan(&bk, &raw) != nil || len(raw) == 0 {
+					continue
+				}
+				var b map[string]any
+				if json.Unmarshal(raw, &b) == nil {
+					bubbles[bk] = b
+				}
+			}
+			_ = bRows.Close()
+		}
+		for _, ref := range pendingHeaders {
+			meta := &results[ref.resultIdx]
+			for _, rawH := range ref.headers {
+				h := asMap(rawH)
+				if h == nil || asInt64(h["type"]) != 1 {
+					continue
+				}
+				b := bubbles["bubbleId:"+ref.composerID+":"+asString(h["bubbleId"])]
+				if b == nil {
+					continue
+				}
+				if t := strings.TrimSpace(firstNonEmpty(asString(b["text"]), extractAnyText(b["content"]))); t != "" {
+					meta.FirstMessage = oneLineSummary(t, summaryMaxRunes)
+					break
+				}
+			}
+			for i := len(ref.headers) - 1; i >= 0; i-- {
+				h := asMap(ref.headers[i])
+				if h == nil {
+					continue
+				}
+				b := bubbles["bubbleId:"+ref.composerID+":"+asString(h["bubbleId"])]
+				if b == nil {
+					continue
+				}
+				role := "assistant"
+				if asInt64(h["type"]) == 1 || asInt64(b["type"]) == 1 || strings.EqualFold(asString(b["role"]), "user") {
+					role = "user"
+				}
+				if t := strings.TrimSpace(firstNonEmpty(asString(b["text"]), extractAnyText(b["content"]))); t != "" {
+					meta.LastMessage = oneLineSummary(t, summaryMaxRunes)
+					meta.LastMessageRole = role
+					if role == "assistant" {
+						meta.EndStatus = SessionStatusCompleted
+					} else {
+						meta.EndStatus = SessionStatusWaitingReply
+					}
+					break
+				}
+			}
+		}
 	}
 	return results
 }

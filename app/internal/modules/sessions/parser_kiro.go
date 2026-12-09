@@ -114,6 +114,9 @@ func parseKiroJSONMeta(env envscan.Environment, path string, isCLI bool) (Sessio
 
 	title := strFromMap(doc, "title", "name", "summary")
 	firstUser := ""
+	lastMsg := ""
+	lastRole := ""
+	endStatus := ""
 	model := strFromMap(doc, "model", "modelId")
 	for _, rawMsg := range rawMsgs {
 		m := asMap(rawMsg)
@@ -130,6 +133,40 @@ func parseKiroJSONMeta(env envscan.Environment, path string, isCLI bool) (Sessio
 			model = strFromMap(m, "model", "modelId")
 		}
 	}
+	for i := len(rawMsgs) - 1; i >= 0; i-- {
+		m := asMap(rawMsgs[i])
+		if m == nil {
+			continue
+		}
+		role := normalizeKiroRole(m)
+		if role == "" || role == "system" {
+			continue
+		}
+		text := strings.TrimSpace(extractAnyText(firstNonNil(m["content"], m["message"], m["text"])))
+		if endStatus == "" {
+			switch role {
+			case "assistant":
+				if text != "" {
+					endStatus = SessionStatusCompleted
+				} else if m["toolCalls"] != nil || m["tool_calls"] != nil {
+					endStatus = SessionStatusToolPending
+				}
+			case "user":
+				if text != "" {
+					endStatus = SessionStatusWaitingReply
+				}
+			case "tool":
+				endStatus = SessionStatusToolPending
+			}
+		}
+		if lastMsg == "" && text != "" {
+			lastMsg = text
+			lastRole = role
+		}
+		if endStatus != "" && lastMsg != "" {
+			break
+		}
+	}
 
 	format := "kiro-ide-json"
 	if isCLI {
@@ -137,7 +174,11 @@ func parseKiroJSONMeta(env envscan.Environment, path string, isCLI bool) (Sessio
 	}
 	meta := initSessionMeta(env, kiroAgentID, kiroAgentName, sessionID, format)
 	meta.Title = firstNonEmpty(title, firstUser)
-	meta.Summary = firstNonEmpty(strFromMap(doc, "summary"), firstUser, title)
+	meta.Summary = firstNonEmpty(strFromMap(doc, "summary"), lastMsg, firstUser, title)
+	meta.FirstMessage = firstUser
+	meta.LastMessage = lastMsg
+	meta.LastMessageRole = lastRole
+	meta.EndStatus = endStatus
 	meta.ProjectDir = strFromMap(doc, "cwd", "workspaceDirectory", "workspace", "projectDir", "directory")
 	meta.Model = model
 	meta.CreatedAt = parseTimestampMs(firstNonNil(doc["createdAt"], doc["created_at"], doc["startTime"]))
@@ -164,6 +205,9 @@ func parseKiroJSONLMeta(env envscan.Environment, path string, isCLI bool) (Sessi
 		projectDir   string
 		title        string
 		firstUser    string
+		lastMsg      string
+		lastRole     string
+		endStatus    string
 		model        string
 		createdAt    int64
 		lastActiveAt int64
@@ -207,6 +251,30 @@ func parseKiroJSONLMeta(env envscan.Environment, path string, isCLI bool) (Sessi
 		if model == "" {
 			model = strFromMap(rec, "model", "modelId")
 		}
+		role := normalizeKiroRole(rec)
+		if role != "" && role != "system" {
+			text := strings.TrimSpace(extractAnyText(firstNonNil(rec["content"], rec["message"], rec["text"])))
+			if endStatus == "" {
+				switch role {
+				case "assistant":
+					if text != "" {
+						endStatus = SessionStatusCompleted
+					} else if rec["toolCalls"] != nil || rec["tool_calls"] != nil {
+						endStatus = SessionStatusToolPending
+					}
+				case "user":
+					if text != "" {
+						endStatus = SessionStatusWaitingReply
+					}
+				case "tool":
+					endStatus = SessionStatusToolPending
+				}
+			}
+			if lastMsg == "" && text != "" {
+				lastMsg = text
+				lastRole = role
+			}
+		}
 	}
 
 	if sessionID == "" {
@@ -218,7 +286,11 @@ func parseKiroJSONLMeta(env envscan.Environment, path string, isCLI bool) (Sessi
 	}
 	meta := initSessionMeta(env, kiroAgentID, kiroAgentName, sessionID, format)
 	meta.Title = firstNonEmpty(title, firstUser)
-	meta.Summary = firstNonEmpty(firstUser, title)
+	meta.Summary = firstNonEmpty(lastMsg, firstUser, title)
+	meta.FirstMessage = firstUser
+	meta.LastMessage = lastMsg
+	meta.LastMessageRole = lastRole
+	meta.EndStatus = endStatus
 	meta.ProjectDir = projectDir
 	meta.Model = model
 	meta.CreatedAt = createdAt

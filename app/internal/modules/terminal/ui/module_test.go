@@ -1934,3 +1934,109 @@ func TestTerminalRenameInputShownWhenProjectGroupCollapsedAndTabAutoFocus(t *tes
 		t.Fatal("expected SelectTerminalSession to set PendingFocus=true for unmounted target pane")
 	}
 }
+
+func TestTearOutAndQuakeWindowsFollowGlobalFontSizeChanges(t *testing.T) {
+	prev := i18n.Active()
+	defer i18n.SetActive(prev)
+	i18n.SetActive("zh-Hans")
+
+	mod, h := newIsolatedTerminalModule(t, true)
+	h.cfg.FontSize = 14
+	t.Cleanup(func() { _ = mod.Shutdown(context.Background()) })
+
+	sess, err := mod.OpenEmbeddedTerminal(host.TerminalLaunchRequest{})
+	if err != nil {
+		t.Fatalf("OpenEmbeddedTerminal failed: %v", err)
+	}
+	entry := &tearOutWindowEntry{Session: sess}
+
+	var tearCtx, quakeCtx *ui.Context
+	ttTear := ui.NewTesterWith(func() {
+		tearCtx = ui.Current()
+		mod.renderTearOutWindow(entry)
+	}, 860, 520, ui.TesterOptions{Dark: true})
+	t.Cleanup(ttTear.Close)
+	ttTear.Frame()
+
+	ttQuake := ui.NewTesterWith(func() {
+		quakeCtx = ui.Current()
+		mod.renderQuakeWindow()
+	}, 860, 420, ui.TesterOptions{Dark: true})
+	t.Cleanup(ttQuake.Close)
+	ttQuake.Frame()
+
+	if got := tearCtx.Theme().FontSize; got < 11.95 || got > 12.05 {
+		t.Fatalf("initial tearout Theme.FontSize = %.2f, want 12.00", got)
+	}
+	if got := quakeCtx.Theme().FontSize; got < 11.95 || got > 12.05 {
+		t.Fatalf("initial quake Theme.FontSize = %.2f, want 12.00", got)
+	}
+
+	// 打开两个副窗口的悬浮查找栏，记录字号变更前按钮文字的布局尺寸
+	mod.openSessionSearch(sess)
+	if mod.ws.Quake.Session != nil {
+		mod.openSessionSearch(mod.ws.Quake.Session)
+	}
+	ttTear.Frame()
+	ttQuake.Frame()
+
+	prevLbl := i18n.T("t_codews_find_prev")
+	tearFindBefore, ok := ttTear.Find(prevLbl)
+	if !ok {
+		t.Fatalf("expected tearout floating find bar button %q before font change", prevLbl)
+	}
+	quakeFindBefore, ok := ttQuake.Find(prevLbl)
+	if !ok {
+		t.Fatalf("expected quake floating find bar button %q before font change", prevLbl)
+	}
+
+	// 修改全局字号 14 -> 20 并触发全局刷新，已打开的浮窗与 Quake 窗菜单字号与查找栏均须同步更新。
+	h.cfg.FontSize = 20
+	uikit.BumpUI()
+	ttTear.Frame()
+	ttQuake.Frame()
+
+	wantFS := float32(12) * (float32(20) / float32(14))
+	if got := tearCtx.Theme().FontSize; got < wantFS-0.05 || got > wantFS+0.05 {
+		t.Fatalf("after FontSize 14->20, tearout Theme.FontSize = %.2f, want %.2f", got, wantFS)
+	}
+	if got := quakeCtx.Theme().FontSize; got < wantFS-0.05 || got > wantFS+0.05 {
+		t.Fatalf("after FontSize 14->20, quake Theme.FontSize = %.2f, want %.2f", got, wantFS)
+	}
+	tearFindAfter, ok := ttTear.Find(prevLbl)
+	if !ok || tearFindAfter.W <= tearFindBefore.W+4 {
+		t.Fatalf("tearout floating find bar did not scale with global font size: before=%+v after=%+v", tearFindBefore, tearFindAfter)
+	}
+	quakeFindAfter, ok := ttQuake.Find(prevLbl)
+	if !ok || quakeFindAfter.W <= quakeFindBefore.W+4 {
+		t.Fatalf("quake floating find bar did not scale with global font size: before=%+v after=%+v", quakeFindBefore, quakeFindAfter)
+	}
+
+	// 关闭后重新打开查找栏，仍必须使用更新后的新字号
+	mod.closeSessionSearch(sess)
+	if mod.ws.Quake.Session != nil {
+		mod.closeSessionSearch(mod.ws.Quake.Session)
+	}
+	ttTear.Frame()
+	ttQuake.Frame()
+	mod.openSessionSearch(sess)
+	if mod.ws.Quake.Session != nil {
+		mod.openSessionSearch(mod.ws.Quake.Session)
+	}
+	ttTear.Frame()
+	ttQuake.Frame()
+	tearFindReopen, ok := ttTear.Find(prevLbl)
+	if !ok || tearFindReopen.W <= tearFindBefore.W+4 {
+		t.Fatalf("reopened tearout floating find bar reverted to old font size: before=%+v reopen=%+v", tearFindBefore, tearFindReopen)
+	}
+	quakeFindReopen, ok := ttQuake.Find(prevLbl)
+	if !ok || quakeFindReopen.W <= quakeFindBefore.W+4 {
+		t.Fatalf("reopened quake floating find bar reverted to old font size: before=%+v reopen=%+v", quakeFindBefore, quakeFindReopen)
+	}
+	if untracked := ttTear.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected untracked signal reads in tearout window: %v", untracked)
+	}
+	if untracked := ttQuake.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected untracked signal reads in quake window: %v", untracked)
+	}
+}

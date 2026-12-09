@@ -2,6 +2,6 @@
 
 package ui
 
-import "github.com/egoist/mygo/plugins/terminal"
+import "agent_deck/internal/drivers/terminal/native"
 
 func attachTerminalManagedConn(_ *terminal.Options, _ *terminalPane, _ managedConnConfig) {}

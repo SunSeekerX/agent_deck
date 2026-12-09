@@ -304,6 +304,7 @@ func (m *Module) renderWinTweakModule(p uikit.Palette) {
 				icon     *ui.SVG
 			}{
 				{winTweakTabOverview, "t_wintweak_ui_tab_overview", uikit.IconSparkle},
+				{winTweakTabAdvisor, "t_winopt_tab_advisor", uikit.IconMonitor},
 				{winTweakTabUI, "t_wintweak_ui_tab_ui", uikit.IconLayers},
 				{winTweakTabPrivacy, "t_wintweak_ui_tab_privacy", uikit.IconShield},
 				{winTweakTabSystem, "t_wintweak_ui_tab_system", uikit.IconSliders},
@@ -364,6 +365,8 @@ func (m *Module) renderWinTweakModule(p uikit.Palette) {
 						m.ensureDefenderExclusionsLoaded()
 					} else if tabIdx == winTweakTabStartup {
 						m.ensureStartupItemsLoaded()
+					} else if tabIdx == winTweakTabAdvisor {
+						m.ensureAdvisorLoaded()
 					}
 				}))
 			}
@@ -423,6 +426,8 @@ func (m *Module) renderWinTweakModule(p uikit.Palette) {
 				m.renderWinTweakDefenderTab(p)
 			case winTweakTabStartup:
 				m.renderWinTweakStartupTab(p)
+			case winTweakTabAdvisor:
+				m.renderWinTweakAdvisorTab(p)
 			default:
 				m.renderWinTweakToolsAndSnapshotsTab(p)
 			}

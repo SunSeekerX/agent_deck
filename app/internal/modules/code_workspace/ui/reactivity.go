@@ -245,8 +245,6 @@ type embeddedPaneToolbarKey struct {
 	exitCode    int
 	errMsg      string
 	readOnly    bool
-	title       string
-	dir         string
 	progState   termkit.ProgressState
 	progVal     int
 	hasLastExit bool
@@ -260,7 +258,7 @@ func (m *Module) computeEmbeddedPaneToolbarKey(sess *embeddedTermSession, pane *
 	if pane == nil || sess == nil {
 		return embeddedPaneToolbarKey{}
 	}
-	hasLastOut := pane.CommandHistory != nil && pane.CommandHistory.LastCommandOutput() != ""
+	hasLastOut := pane.CommandHistory != nil && pane.CommandHistory.HasLastCommandOutput()
 	return embeddedPaneToolbarKey{
 		paneID:      pane.ID,
 		isActive:    sess.ActivePaneID == pane.ID,
@@ -270,8 +268,6 @@ func (m *Module) computeEmbeddedPaneToolbarKey(sess *embeddedTermSession, pane *
 		exitCode:    pane.ExitCode,
 		errMsg:      pane.ErrorMsg,
 		readOnly:    pane.ReadOnly,
-		title:       pane.displayTitle(),
-		dir:         shortenTerminalDir(pane),
 		progState:   pane.Progress.State,
 		progVal:     pane.Progress.Percent,
 		hasLastExit: pane.HasLastCmdExit,

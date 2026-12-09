@@ -222,3 +222,64 @@ func TestEscapeWTArgPreservesExistingShellEscape(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildOpenInExplorerCmdLineStripsSurroundingQuotes(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "argus.exe")
+	if err := os.WriteFile(exe, []byte("stub"), 0o600); err != nil {
+		t.Fatalf("write exe stub: %v", err)
+	}
+
+	gotDir, err := buildOpenInExplorerCmdLine(`"` + dir + `"`)
+	if err != nil {
+		t.Fatalf("buildOpenInExplorerCmdLine(quoted dir): %v", err)
+	}
+	wantDir := `explorer.exe "` + filepath.Clean(dir) + `"`
+	if gotDir != wantDir {
+		t.Fatalf("quoted dir cmdLine = %q, want %q", gotDir, wantDir)
+	}
+
+	gotFile, err := buildOpenInExplorerCmdLine(`"` + exe + `"`)
+	if err != nil {
+		t.Fatalf("buildOpenInExplorerCmdLine(quoted file): %v", err)
+	}
+	wantFile := `explorer.exe /select,"` + filepath.Clean(exe) + `"`
+	if gotFile != wantFile {
+		t.Fatalf("quoted file cmdLine = %q, want %q", gotFile, wantFile)
+	}
+
+	if _, err := buildOpenInExplorerCmdLine(`""`); err == nil {
+		t.Fatal("expected error for empty quoted path")
+	}
+}
+
+func TestBuildOpenInExplorerCmdLinePreservesLiteralApostrophes(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	dir := filepath.Join(root, "Argus'")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "Argus"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "notes'")
+	if err := os.WriteFile(file, []byte("stub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{path: dir, want: `explorer.exe "` + dir + `"`},
+		{path: `"` + dir + `"`, want: `explorer.exe "` + dir + `"`},
+		{path: file, want: `explorer.exe /select,"` + file + `"`},
+		{path: `"` + file + `"`, want: `explorer.exe /select,"` + file + `"`},
+	} {
+		got, err := buildOpenInExplorerCmdLine(tc.path)
+		if err != nil || got != tc.want {
+			t.Errorf("buildOpenInExplorerCmdLine(%q) = %q, %v; want %q", tc.path, got, err, tc.want)
+		}
+	}
+}

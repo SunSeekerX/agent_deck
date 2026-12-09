@@ -6,8 +6,8 @@ import (
 
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/drivers/terminal/native"
 	"agent_deck/internal/kit/i18n"
-	"github.com/egoist/mygo/plugins/terminal"
 )
 
 const (

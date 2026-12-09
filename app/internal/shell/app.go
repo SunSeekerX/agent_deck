@@ -173,6 +173,7 @@ func New(opts Options, features ...host.Feature) *App {
 	host.RegisterService(a.services, a.telemetry)
 	host.RegisterService[host.StorageRestorePort](a.services, a)
 	host.RegisterService[host.WindowControlPort](a.services, a)
+	host.RegisterService[host.CommandPalettePort](a.services, a)
 	for _, f := range features {
 		if rerr := a.RegisterFeature(f); rerr != nil { applog.L("shell").Error("register feature failed", "module", string(f.ID()), "error", rerr) }
 	}

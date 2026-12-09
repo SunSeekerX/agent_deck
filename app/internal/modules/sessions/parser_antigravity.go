@@ -277,26 +277,26 @@ func readAntigravitySteps(path string) ([]antigravityStep, error) {
 	return steps, nil
 }
 
-// parseAntigravityMetaFast 仅读取首尾窗口行提取标题、模型与时间戳，避免扫描阶段整文件读入数十 MB 的 transcript_full.jsonl
+// parseAntigravityMetaFast 仅读取首尾窗口行提取标题、模型、首尾句、结束状态与时间戳，避免扫描阶段整文件读入数十 MB 的 transcript_full.jsonl
 func parseAntigravityMetaFast(env envscan.Environment, sessionID, sourcePath, metaPath string, resumable bool, size, mtimeMs int64) (SessionMeta, bool) {
-	head, tail, err := readHeadTailLines(metaPath, 24, 24)
+	head, tail, err := readHeadTailLines(metaPath, 30, 40)
 	if err != nil || (len(head) == 0 && len(tail) == 0) {
 		return SessionMeta{}, false
 	}
 
 	var (
 		firstPrompt  string
+		lastMsg      string
+		lastRole     string
+		endStatus    string
+		decidedEnd   bool
 		model        string
 		projectDir   string
 		createdAt    int64
 		lastActiveAt int64
 	)
 
-	inspectLine := func(line string) {
-		var rec map[string]any
-		if json.Unmarshal([]byte(line), &rec) != nil {
-			return
-		}
+	inspectCommon := func(rec map[string]any) {
 		ts := parseTimestampMs(firstNonNil(rec["timestamp"], rec["created_at"], rec["ts"]))
 		if ts > 0 {
 			if createdAt == 0 || ts < createdAt {
@@ -314,6 +314,14 @@ func parseAntigravityMetaFast(env envscan.Environment, sessionID, sourcePath, me
 		if projectDir == "" {
 			projectDir = strFromMap(rec, "workspace", "cwd", "project_dir")
 		}
+	}
+
+	for _, line := range head {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) != nil {
+			continue
+		}
+		inspectCommon(rec)
 		if firstPrompt == "" && asString(rec["type"]) == "USER_INPUT" {
 			prompt := extractAntigravityUserRequest(asString(rec["content"]))
 			if prompt != "" {
@@ -322,16 +330,104 @@ func parseAntigravityMetaFast(env envscan.Environment, sessionID, sourcePath, me
 		}
 	}
 
-	for _, line := range head {
-		inspectLine(line)
-	}
-	for _, line := range tail {
-		inspectLine(line)
+	for i := len(tail) - 1; i >= 0; i-- {
+		var rec map[string]any
+		if json.Unmarshal([]byte(tail[i]), &rec) != nil {
+			continue
+		}
+		inspectCommon(rec)
+		stepType := asString(rec["type"])
+		source := asString(rec["source"])
+		statusRaw := strings.ToUpper(strings.TrimSpace(asString(rec["status"])))
+
+		switch {
+		case stepType == "USER_INPUT":
+			prompt := extractAntigravityUserRequest(asString(rec["content"]))
+			if prompt != "" {
+				if !decidedEnd {
+					endStatus = SessionStatusWaitingReply
+					decidedEnd = true
+				}
+				if lastMsg == "" {
+					lastMsg = prompt
+					lastRole = "user"
+				}
+			}
+		case stepType == "ERROR_MESSAGE":
+			errText := firstNonEmpty(asString(rec["error"]), asString(rec["content"]))
+			if !decidedEnd {
+				endStatus = SessionStatusError
+				decidedEnd = true
+			}
+			if lastMsg == "" && errText != "" {
+				lastMsg = errText
+				lastRole = "system"
+			}
+		case stepType == "PLANNER_RESPONSE" || source == "MODEL":
+			content := strings.TrimSpace(asString(rec["content"]))
+			calls := asSlice(rec["tool_calls"])
+			if !decidedEnd {
+				switch statusRaw {
+				case "CANCELLED", "CANCELED", "INTERRUPTED":
+					endStatus = SessionStatusInterrupted
+					decidedEnd = true
+				case "ERROR", "INVALID", "FAILED":
+					endStatus = SessionStatusError
+					decidedEnd = true
+				default:
+					if len(calls) > 0 && content == "" {
+						endStatus = SessionStatusToolPending
+						decidedEnd = true
+					} else if content != "" {
+						endStatus = SessionStatusCompleted
+						decidedEnd = true
+					}
+				}
+			}
+			if lastMsg == "" {
+				if content != "" {
+					lastMsg = content
+					lastRole = "assistant"
+				} else if len(calls) > 0 {
+					if c := asMap(calls[len(calls)-1]); c != nil {
+						name := firstNonEmpty(asString(c["name"]), "Tool")
+						lastMsg = "[" + name + "]"
+						lastRole = "tool"
+					}
+				}
+			}
+		case stepType == "GENERIC":
+			errText := strings.TrimSpace(asString(rec["error"]))
+			content := strings.TrimSpace(extractAnyText(rec["content"]))
+			if !decidedEnd {
+				switch {
+				case statusRaw == "CANCELLED" || statusRaw == "CANCELED" || statusRaw == "INTERRUPTED":
+					endStatus = SessionStatusInterrupted
+					decidedEnd = true
+				case statusRaw == "ERROR" || statusRaw == "INVALID" || errText != "":
+					endStatus = SessionStatusError
+					decidedEnd = true
+				default:
+					endStatus = SessionStatusToolPending
+					decidedEnd = true
+				}
+			}
+			if lastMsg == "" {
+				if txt := firstNonEmpty(content, errText); txt != "" {
+					lastMsg = txt
+					lastRole = "tool"
+				}
+			}
+		}
 	}
 
 	meta := initSessionMeta(env, antigravityAgentID, antigravityAgentName, sessionID, "antigravity-jsonl")
 	meta.Title = firstPrompt
-	meta.Summary = firstPrompt
+	meta.Summary = firstNonEmpty(lastMsg, firstPrompt)
+	meta.FirstMessage = firstPrompt
+	meta.LastMessage = lastMsg
+	meta.LastMessageRole = lastRole
+	meta.EndStatus = endStatus
 	meta.ProjectDir = projectDir
 	meta.Model = model
 	meta.CreatedAt = createdAt
@@ -410,17 +506,21 @@ func loadAntigravity(meta SessionMeta) (SessionDetail, error) {
 			if strings.TrimSpace(output) == "" {
 				output = errText
 			}
-			statusRaw := asString(rec["status"])
+			statusRaw := strings.ToUpper(strings.TrimSpace(asString(rec["status"])))
 			status := "unknown"
 			switch {
-			case stepType == "ERROR_MESSAGE" || statusRaw == "ERROR" || statusRaw == "INVALID" || errText != "":
-				status = "error"
 			case statusRaw == "CANCELLED" || statusRaw == "CANCELED" || statusRaw == "INTERRUPTED":
+				status = "interrupted"
+			case stepType == "ERROR_MESSAGE" || statusRaw == "ERROR" || statusRaw == "INVALID" || errText != "":
 				status = "error"
 			case statusRaw == "DONE":
 				status = "ok"
 			}
-			blocks = append(blocks, buildToolResultBlock(callID, status, output, 0))
+			if status == "interrupted" {
+				blocks = append(blocks, SessionBlock{Type: BlockEvent, Status: "interrupted", Text: firstNonEmpty(output, errText, "Interrupted")})
+			} else {
+				blocks = append(blocks, buildToolResultBlock(callID, status, output, 0))
+			}
 
 		case stepType == "PLANNER_RESPONSE" || source == "MODEL":
 			role = "assistant"
@@ -464,7 +564,7 @@ func loadAntigravity(meta SessionMeta) (SessionDetail, error) {
 		case stepType == "ERROR_MESSAGE":
 			role = "system"
 			errMsg := firstNonEmpty(asString(rec["error"]), asString(rec["content"]), "Error")
-			blocks = append(blocks, SessionBlock{Type: BlockEvent, Text: errMsg})
+			blocks = append(blocks, SessionBlock{Type: BlockEvent, Status: "error", Text: errMsg})
 
 		default:
 			if content := strings.TrimSpace(asString(rec["content"])); content != "" {
@@ -472,11 +572,11 @@ func loadAntigravity(meta SessionMeta) (SessionDetail, error) {
 			}
 		}
 
-		if len(blocks) == 0 {
+		msgMeta := extractAntigravityMessageMeta(rec, currentModel, role == "assistant")
+		if len(blocks) == 0 && (msgMeta == nil || normalizeEndStatus(msgMeta.StopReason) == SessionStatusUnknown) {
 			continue
 		}
 
-		msgMeta := extractAntigravityMessageMeta(rec, currentModel, role == "assistant")
 		if msgMeta != nil && msgMeta.Model != "" {
 			currentModel = msgMeta.Model
 		}
@@ -521,6 +621,14 @@ func extractAntigravityMessageMeta(rec map[string]any, inheritedModel string, is
 	if model == "" && isAssistant {
 		model = inheritedModel
 	}
+	stopReason := ""
+	if isAssistant {
+		if statusRaw := strings.TrimSpace(asString(rec["status"])); statusRaw != "" {
+			if st := normalizeEndStatus(statusRaw); isExplicitTerminalStatus(st) {
+				stopReason = statusRaw
+			}
+		}
+	}
 	m := &MessageMeta{
 		Model:            model,
 		InputTokens:      asInt64(rec["input_tokens"]),
@@ -528,6 +636,7 @@ func extractAntigravityMessageMeta(rec map[string]any, inheritedModel string, is
 		CacheReadTokens:  asInt64(rec["cache_read_tokens"]),
 		CacheWriteTokens: asInt64(rec["cache_write_tokens"]),
 		ReasoningTokens:  asInt64(rec["reasoning_tokens"]),
+		StopReason:       stopReason,
 	}
 	if !isNonEmptyMessageMeta(m) {
 		return nil

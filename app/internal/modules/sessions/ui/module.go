@@ -99,6 +99,12 @@ type Module struct {
 	filterRev uikit.Rev
 	modalRev  uikit.Rev
 
+	// Relative time clock snapshot and lock-free latest session timestamp for zero-idle-wakeup ticking
+	relTimeNow     time.Time
+	relTimeNowMs   atomic.Int64
+	relTimeBucket  uint64
+	latestActiveMs atomic.Int64
+
 	// O(1) session lookup, monotonic revision counters, async search & per-frame view caches
 	sessionsRev      atomic.Uint64
 	annotRev         atomic.Uint64
@@ -118,6 +124,8 @@ var (
 	_ host.Feature                = (*Module)(nil)
 	_ host.LifecycleHook          = (*Module)(nil)
 	_ host.StorageLifecycleHook   = (*Module)(nil)
+	_ host.BackgroundTicker       = (*Module)(nil)
+	_ host.TickNeedChecker        = (*Module)(nil)
 	_ host.CommandProvider        = (*Module)(nil)
 	_ host.RouteReceiver          = (*Module)(nil)
 	_ host.DemoLoader             = (*Module)(nil)
@@ -128,7 +136,8 @@ var (
 
 // New constructs a standalone Session History Center UI module.
 func New() *Module {
-	return &Module{
+	now := time.Now()
+	m := &Module{
 		stopCh:              make(chan struct{}),
 		sessionEnvFilter:    "all",
 		sessionAgentFilter:  "all",
@@ -136,7 +145,10 @@ func New() *Module {
 		demoDetails:         make(map[string]sessions.SessionDetail),
 		remoteSessionsByEnv: make(map[string][]sessions.SessionMeta),
 		remoteEnvs:          make(map[string]envscan.Environment),
+		relTimeNow:          now,
 	}
+	m.relTimeNowMs.Store(now.UnixMilli())
+	return m
 }
 
 // ID returns the canonical module identifier for Sessions.
@@ -281,9 +293,11 @@ func (m *Module) Render(p uikit.Palette) {
 	m.renderSessionsModule(p)
 }
 
-// OnEnter refreshes lazy annotations and query filtering when entering Sessions.
+// OnEnter refreshes lazy annotations, relative clock snapshot, and query filtering when entering Sessions.
 func (m *Module) OnEnter() {
 	m.ensureSessionAnnotationsLoaded()
+	m.setRelTimeNow(time.Now())
+	m.relTimeBucket++
 	if m.host != nil {
 		m.lastQuery = m.host.Query()
 	}
@@ -292,6 +306,56 @@ func (m *Module) OnEnter() {
 
 // OnLeave runs when navigating away from Sessions.
 func (m *Module) OnLeave() {}
+
+// NeedsUITick returns true only while Sessions is active and relative-time labels need
+// periodic updating (5s cadence <65s, 60s cadence <65m, 5m cadence for older sessions),
+// keeping background/inactive wakeups at 0 Hz while ensuring hour/day/month labels keep advancing.
+func (m *Module) NeedsUITick(now time.Time, tick uint64) bool {
+	if m == nil || m.host == nil || m.host.ActiveModule() != host.ModuleSessions {
+		return false
+	}
+	latest := m.latestActiveMs.Load()
+	if latest <= 0 {
+		return false
+	}
+	age := now.Sub(time.UnixMilli(latest))
+	if age < 0 {
+		age = -age
+	}
+	var (
+		interval time.Duration
+		mod      uint64
+	)
+	switch {
+	case age < 65*time.Second:
+		interval = 5 * time.Second
+		mod = 5
+	case age < 65*time.Minute:
+		interval = 60 * time.Second
+		mod = 60
+	default:
+		interval = 5 * time.Minute
+		mod = 300
+	}
+	if mod > 0 && tick%mod == 0 {
+		return true
+	}
+	if lastMs := m.relTimeNowMs.Load(); lastMs > 0 {
+		elapsed := now.Sub(time.UnixMilli(lastMs))
+		if elapsed < 0 || elapsed >= interval {
+			return true
+		}
+	}
+	return false
+}
+
+// OnTick advances the relative-time reference clock on the UI thread when NeedsUITick requested an update.
+func (m *Module) OnTick(now time.Time, _ int) {
+	m.setRelTimeNow(now)
+	m.relTimeBucket++
+	m.listRev.Bump()
+	m.detailRev.Bump()
+}
 
 // BeforeQuit flushes pending session annotation writes and returns a QuitBlocker if persistence fails.
 func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
@@ -703,10 +767,13 @@ func (m *Module) environments() []envscan.Environment {
 }
 
 func (m *Module) updateUI(fn func()) {
-	if fn == nil {
+	if fn == nil || m.isStopped() {
 		return
 	}
 	wrapped := func() {
+		if m.isStopped() {
+			return
+		}
 		fn()
 		m.listRev.Bump()
 		m.detailRev.Bump()
@@ -793,6 +860,26 @@ func (m *Module) kvLabelWidth(cjkW, nonCJKW float32) float32 {
 	return uikit.KVLabelWidth(m.effectiveLocale(), cjkW, nonCJKW)
 }
 
+func (m *Module) setRelTimeNow(now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	m.relTimeNow = now
+	m.relTimeNowMs.Store(now.UnixMilli())
+}
+
+func (m *Module) currentRelNow() time.Time {
+	if !m.relTimeNow.IsZero() {
+		return m.relTimeNow
+	}
+	return time.Now()
+}
+
+func (m *Module) activeTimeZoneBadge() string {
+	cfg := m.cfg()
+	return uikit.TimeZoneBadge(m.currentRelNow(), cfg.EffectiveLocation(), cfg.NormalizedTimeZone())
+}
+
 func (m *Module) formatShortTime(ms int64) string {
 	return uikit.FormatShortTime(ms, m.cfg().EffectiveLocation())
 }
@@ -804,6 +891,15 @@ func (m *Module) formatDateTimeMillis(ms int64) string {
 func (m *Module) formatDateTimeMillisWithTZ(ms int64) string {
 	cfg := m.cfg()
 	return uikit.FormatDateTimeMillisWithTZ(ms, cfg.EffectiveLocation(), cfg.NormalizedTimeZone())
+}
+
+func (m *Module) formatRelativeTime(ms int64) string {
+	return uikit.FormatCompactRelativeTime(ms, m.currentRelNow())
+}
+
+func (m *Module) formatDateTimeWithRelative(ms int64, includeTZBadge bool) string {
+	cfg := m.cfg()
+	return uikit.FormatDateTimeWithRelative(ms, m.currentRelNow(), cfg.EffectiveLocation(), cfg.NormalizedTimeZone(), includeTZBadge)
 }
 
 func (m *Module) resolveEnvOSFamily(envID, envLabel string) string {

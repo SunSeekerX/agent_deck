@@ -19,10 +19,10 @@ import (
 	registry "agent_deck/internal/drivers/agents"
 	gitops "agent_deck/internal/drivers/git"
 	termkit "agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/drivers/terminal/native"
 	termtheme "agent_deck/internal/drivers/terminal/theme"
 	"agent_deck/internal/kit/i18n"
 	codews "agent_deck/internal/modules/code_workspace"
-	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
@@ -58,6 +58,7 @@ type embeddedTermPane struct {
 	TailPreview         []string
 	TailPreviewAt       time.Time
 	TailPreviewCount    int
+	TailPreviewSeq      uint64
 	OutputPreview       *terminalOutputPreview
 	ReconnectConn       *termkit.ReconnectableConn
 	Sniffer             *termkit.TerminalStreamSniffer
@@ -75,8 +76,14 @@ type embeddedTermPane struct {
 	shellIntegrationPS  bool
 	psPromptReady       atomic.Bool
 	bracketedPaste      atomic.Bool
+	kittyPasteMode      atomic.Bool
+	pasteModes          termkit.PasteModeTracker
 	ClearConsole        func()
 	RootPID             func() int
+	cachedTitleRaw      string
+	cachedTitleFallback string
+	cachedTitleLocale   string
+	cachedTitleFriendly string
 }
 
 func (p *embeddedTermPane) requestFocus() {
@@ -116,17 +123,32 @@ func (p *embeddedTermPane) currentDir() string {
 	return strings.TrimSpace(p.WorkDir)
 }
 
+func (p *embeddedTermPane) cachedFriendlyTitle(raw, fallback string) string {
+	loc := i18n.Active()
+	if p != nil && raw == p.cachedTitleRaw && fallback == p.cachedTitleFallback && loc == p.cachedTitleLocale && p.cachedTitleFriendly != "" {
+		return p.cachedTitleFriendly
+	}
+	out := friendlyTerminalTitle(raw, fallback)
+	if p != nil {
+		p.cachedTitleRaw = raw
+		p.cachedTitleFallback = fallback
+		p.cachedTitleLocale = loc
+		p.cachedTitleFriendly = out
+	}
+	return out
+}
+
 func (p *embeddedTermPane) displayTitle() string {
 	if p == nil {
 		return i18n.T("t_terminal_default_title")
 	}
 	fallback := firstNonEmpty(p.Spec.ProfileName, p.Profile.Name, i18n.T("t_terminal_default_title"))
 	if t := strings.TrimSpace(p.Title); t != "" {
-		return friendlyTerminalTitle(t, fallback)
+		return p.cachedFriendlyTitle(t, fallback)
 	}
 	if p.Term != nil {
 		if t := strings.TrimSpace(p.Term.Title()); t != "" {
-			return friendlyTerminalTitle(t, fallback)
+			return p.cachedFriendlyTitle(t, fallback)
 		}
 	}
 	return fallback
@@ -306,7 +328,7 @@ func (s *embeddedTermSession) displayTitle() string {
 	}
 	if ap := s.activePane(); ap != nil {
 		if t := strings.TrimSpace(ap.Title); t != "" {
-			return friendlyTerminalTitle(t, firstNonEmpty(s.AutoTitle, ap.Spec.ProfileName, s.Profile.Name, i18n.T("t_terminal_default_session_title")))
+			return ap.cachedFriendlyTitle(t, firstNonEmpty(s.AutoTitle, ap.Spec.ProfileName, s.Profile.Name, i18n.T("t_terminal_default_session_title")))
 		}
 	}
 	if t := strings.TrimSpace(s.AutoTitle); t != "" {
@@ -357,6 +379,7 @@ type embeddedTermState struct {
 	LibErr              string
 	ExternalLauncher    func(opts registry.ExternalWTOptions) error
 	VSCodeLauncher      func(opts registry.VSCodeOpenOptions) error
+	ExplorerLauncher    func(path string) error
 	StatPath            func(string) (os.FileInfo, error)
 }
 
@@ -1404,6 +1427,7 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(
 				pane.Exited = true
 				pane.ExitCode = code
 				pane.Progress = termkit.ProgressReport{}
+				pane.CommandHistory.MarkProcessExited(code)
 				m.syncWorkspaceTaskbarProgress()
 				m.onTerminalPaneExit(sessID, code)
 				m.syncTickNeedFlags()
@@ -1424,6 +1448,9 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(
 				return true
 			}
 			if txt, err := d.Read(transfer.Text); err == nil && len(txt) > 0 {
+				if pane.kittyPasteMode.Load() {
+					return m.handleEmbeddedTerminalKittyPaste(sessID, pane, string(txt))
+				}
 				return m.handleEmbeddedTerminalClipboardPaste(sessID, pane, string(txt))
 			}
 			if files, err := d.Files(); err == nil && len(files) > 0 && pane.Term != nil {
@@ -1433,6 +1460,11 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(
 				if formatted := termkit.FormatPathsForLaunchSpec(files, pane.Spec); formatted != "" {
 					pane.Term.Paste(formatted)
 					return true
+				}
+			}
+			if !pane.kittyPasteMode.Load() && pane.Term != nil {
+				if pngBytes, err := d.Read(transfer.PNG); err == nil && termkit.IsValidPNG(pngBytes) {
+					return m.pasteEmbeddedTerminalClipboardImageTemp(pane, pngBytes)
 				}
 			}
 			return false
@@ -1514,6 +1546,7 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(
 				pane.Exited = true
 				pane.ExitCode = code
 				pane.Progress = termkit.ProgressReport{}
+				pane.CommandHistory.MarkProcessExited(code)
 				m.syncWorkspaceTaskbarProgress()
 				m.onTerminalPaneExit(sessID, code)
 				if shouldAutoCloseOnExit(m.cfg().Terminal.NormalizedCloseOnExit(), code, pane.ErrorMsg != "") {
@@ -1638,6 +1671,9 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(
 	}
 	m.term.LibErr = ""
 	pane.Term = term
+	if opts.ResizeByConn && pane.ReconnectConn != nil {
+		pane.ReconnectConn.SetFrontendResizer(term)
+	}
 	return pane, nil
 }
 
@@ -2370,6 +2406,11 @@ func (m *Module) handleTerminalPaneKey(sessID, paneID string, mods ui.Modifiers,
 		pane.clearTerminalScreen()
 		return true
 	}
+	if mods == ui.Ctrl && (key == ui.KeyUp || key == ui.KeyDown) && pane != nil && pane.Term != nil {
+		if m.jumpEmbeddedPaneCommandBlock(pane, key == ui.KeyUp) {
+			return true
+		}
+	}
 	if mods == (ui.Ctrl|ui.Shift) && key == ui.KeyA && pane != nil {
 		m.copyEmbeddedPaneAllText(pane)
 		return true
@@ -2735,6 +2776,9 @@ func (m *Module) hasFocusedEmbeddedTerminal() bool {
 		if s == nil {
 			continue
 		}
+		if s.SearchInput != nil && s.SearchInput.Focused() {
+			return true
+		}
 		for _, p := range s.Panes {
 			if p != nil && (p.ViewHandle.Focused() || p.ViewHandle.FocusWithin()) {
 				return true
@@ -3024,25 +3068,29 @@ func (m *Module) applyTerminalAppearanceToAll() {
 
 // --- Embedded Terminal Split-Tree & Pane Rendering ---
 
-func splitTreeTopologyKey(node *termkit.SplitNode) string {
+func splitTreeTopologyKey(sess *embeddedTermSession, node *termkit.SplitNode) string {
 	if node == nil {
 		return ""
 	}
-	if node.IsLeaf() {
-		return "L:" + node.PaneID
-	}
 	var b strings.Builder
-	writeSplitTreeTopology(&b, node)
+	writeSplitTreeTopology(&b, sess, node)
 	return b.String()
 }
 
-func writeSplitTreeTopology(b *strings.Builder, node *termkit.SplitNode) {
+func writeSplitTreeTopology(b *strings.Builder, sess *embeddedTermSession, node *termkit.SplitNode) {
 	if node == nil {
 		return
 	}
 	if node.IsLeaf() {
 		b.WriteString("L:")
 		b.WriteString(node.PaneID)
+		if sess != nil {
+			if pane := sess.Panes[node.PaneID]; pane != nil {
+				fmt.Fprintf(b, "@%p:%p:%t", pane, pane.Term, pane.LazyPending)
+			} else {
+				b.WriteString("@nil")
+			}
+		}
 		return
 	}
 	if node.Axis == termkit.SplitHorizontal {
@@ -3050,9 +3098,9 @@ func writeSplitTreeTopology(b *strings.Builder, node *termkit.SplitNode) {
 	} else {
 		b.WriteString("V(")
 	}
-	writeSplitTreeTopology(b, node.First)
+	writeSplitTreeTopology(b, sess, node.First)
 	b.WriteByte(',')
-	writeSplitTreeTopology(b, node.Second)
+	writeSplitTreeTopology(b, sess, node.Second)
 	b.WriteByte(')')
 }
 
@@ -3062,7 +3110,7 @@ func (m *Module) renderTerminalSplitNode(p uikit.Palette, sess *embeddedTermSess
 	}
 	sess.ensureSearchSignals()
 
-	hostBox := ui.Box().Key("tsplit-host-" + sess.ID).Style(
+	hostBox := ui.Box().Key("tsplit-host-"+sess.ID).Style(
 		style.Width(style.Fill),
 		style.Height(style.Fill),
 		style.MinWidth(0),
@@ -3072,7 +3120,7 @@ func (m *Module) renderTerminalSplitNode(p uikit.Palette, sess *embeddedTermSess
 		if node == sess.Root {
 			ui.DynamicOn(func() string {
 				m.termRev.Track()
-				return splitTreeTopologyKey(sess.Root)
+				return splitTreeTopologyKey(sess, sess.Root)
 			}, func(_ string) {
 				m.renderTerminalSplitSubtree(p, sess, sess.Root)
 			})
@@ -3196,7 +3244,7 @@ func (m *Module) renderTerminalPaneView(p uikit.Palette, sess *embeddedTermSessi
 			}
 		})
 
-		termHost := ui.Box().Key("thost-" + pane.ID).Style(
+		termHost := ui.Box().Key("thost-"+pane.ID).Style(
 			style.Grow(1),
 			style.MinHeight(0),
 			style.Width(style.Fill),
@@ -3232,62 +3280,59 @@ func (m *Module) renderTerminalPaneView(p uikit.Palette, sess *embeddedTermSessi
 				if k.term != nil {
 					lightTh, darkTh := m.resolveTerminalThemes()
 					termFg := termtheme.Active(lightTh, darkTh, p.Dark).Foreground
-					tv := termtheme.RenderTerminalView(
+					termtheme.RenderTerminalViewWithMount(
 						"tview-"+pane.ID, k.term, &pane.ViewHandle,
 						m.cfg().Terminal, termFg, p.Dark,
 						pane.ScrollbarTracker, &m.term.ScrollbarThemeCache, nil,
-					)
-					ui.OnCleanup(func() {
-						if pane.ViewHandle == tv {
-							pane.ViewHandle = ui.Element{}
-						}
-					})
-					if pane.PendingFocus {
-						pane.PendingFocus = false
-						tv.AutoFocus()
-					}
-					firstFocus := true
-					ui.Watch(tv.Focused, func(focused, _ bool) {
-						if firstFocus {
-							firstFocus = false
-							return
-						}
-						if !focused {
-							return
-						}
-						changed := m.term.ActiveSessionID != sess.ID || m.codeWS.ActiveTermID != sess.ID || sess.ActivePaneID != pane.ID || sess.NeedsAttention
-						m.term.ActiveSessionID = sess.ID
-						m.codeWS.ActiveTermID = sess.ID
-						sess.setActivePaneID(pane.ID)
-						m.markSessionSeen(sess)
-						if m.codeWS.Data.LayoutMode == codews.LayoutDock {
-							hostID := m.findCardHostForSession(sess.ID)
-							if hostID == "" {
-								hostID = sess.ID
+						func(tv ui.Element) {
+							if pane.PendingFocus {
+								pane.PendingFocus = false
+								tv.AutoFocus()
 							}
-							if m.codeWS.DockPlacement[hostID] == "bottom" {
-								if m.codeWS.DockFocusedBottomID != hostID {
-									changed = true
+							firstFocus := true
+							ui.Watch(tv.Focused, func(focused, _ bool) {
+								if firstFocus {
+									firstFocus = false
+									return
 								}
-								m.codeWS.DockFocusedBottomID = hostID
-								if oz := m.findDockBottomZoneByPane(hostID); oz != nil {
-									if m.codeWS.DockActiveBottomZoneID != oz.ID || oz.ActivePaneID != hostID {
-										changed = true
+								if !focused {
+									return
+								}
+								changed := m.term.ActiveSessionID != sess.ID || m.codeWS.ActiveTermID != sess.ID || sess.ActivePaneID != pane.ID || sess.NeedsAttention
+								m.term.ActiveSessionID = sess.ID
+								m.codeWS.ActiveTermID = sess.ID
+								sess.setActivePaneID(pane.ID)
+								m.markSessionSeen(sess)
+								if m.codeWS.Data.LayoutMode == codews.LayoutDock {
+									hostID := m.findCardHostForSession(sess.ID)
+									if hostID == "" {
+										hostID = sess.ID
 									}
-									m.codeWS.DockActiveBottomZoneID = oz.ID
-									oz.ActivePaneID = hostID
+									if m.codeWS.DockPlacement[hostID] == "bottom" {
+										if m.codeWS.DockFocusedBottomID != hostID {
+											changed = true
+										}
+										m.codeWS.DockFocusedBottomID = hostID
+										if oz := m.findDockBottomZoneByPane(hostID); oz != nil {
+											if m.codeWS.DockActiveBottomZoneID != oz.ID || oz.ActivePaneID != hostID {
+												changed = true
+											}
+											m.codeWS.DockActiveBottomZoneID = oz.ID
+											oz.ActivePaneID = hostID
+										}
+									} else if m.codeWS.DockPlacement[hostID] == "top" {
+										if m.codeWS.DockFocusedBottomID != "" {
+											changed = true
+										}
+										m.codeWS.DockFocusedBottomID = ""
+									}
 								}
-							} else if m.codeWS.DockPlacement[hostID] == "top" {
-								if m.codeWS.DockFocusedBottomID != "" {
-									changed = true
+								if changed {
+									m.bumpTerminalFocusChange()
 								}
-								m.codeWS.DockFocusedBottomID = ""
-							}
-						}
-						if changed {
-							m.bumpTerminalFocusChange()
-						}
-					})
+							})
+						},
+					)
 
 					hoverSig := pane.hoverLinkSignal()
 					ui.Show(func() bool { return hoverSig.Get() != "" }, func() {

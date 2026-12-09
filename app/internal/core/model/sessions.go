@@ -30,6 +30,22 @@ const (
 	ToolOther  ToolKind = "other"
 )
 
+// SessionEndStatus classifies how a session most recently concluded.
+const (
+	SessionStatusUnknown      = ""
+	SessionStatusCompleted    = "completed"
+	SessionStatusWaitingReply = "waiting_reply"
+	SessionStatusToolPending  = "tool_pending"
+	SessionStatusInterrupted  = "interrupted"
+	SessionStatusError        = "error"
+	SessionStatusMaxTokens    = "max_tokens"
+)
+
+// CurrentSessionMetaVersion tracks the metadata extraction revision stored in sessions_meta.
+// Existing persisted rows migrated from older schemas receive version 1 so incremental scans
+// backfill FirstMessage / LastMessage / EndStatus once without invalidating body indexes.
+const CurrentSessionMetaVersion = 3
+
 // SessionMeta describes list-level metadata and source location of an Agent session.
 type SessionMeta struct {
 	Key               string `json:"key"`
@@ -40,6 +56,10 @@ type SessionMeta struct {
 	SessionID         string `json:"sessionId"`
 	Title             string `json:"title"`
 	Summary           string `json:"summary"`
+	FirstMessage      string `json:"firstMessage,omitempty"`
+	LastMessage       string `json:"lastMessage,omitempty"`
+	LastMessageRole   string `json:"lastMessageRole,omitempty"`
+	EndStatus         string `json:"endStatus,omitempty"`
 	ProjectDir        string `json:"projectDir"`
 	Model             string `json:"model"`
 	CreatedAt         int64  `json:"createdAt"`
@@ -52,6 +72,7 @@ type SessionMeta struct {
 	SourceMtime       int64  `json:"sourceMtime"`
 	ResumeCommand     string `json:"resumeCommand"`
 	Format            string `json:"format"`
+	MetaVersion       int    `json:"-"`
 }
 
 // DiffSummary describes file change counts and preview snippet for a diff block.

@@ -121,6 +121,9 @@ func (c *scanCache) hit(env envscan.Environment, path string, size, mtimeMs int6
 	if m.SourceSize != size || m.SourceMtime != mtimeMs {
 		return SessionMeta{}, false
 	}
+	if m.MetaVersion > 0 && m.MetaVersion < CurrentSessionMetaVersion {
+		return SessionMeta{}, false
+	}
 	normalizeCachedMeta(env, &m)
 	return m, true
 }
@@ -150,6 +153,9 @@ func (c *scanCache) hitMulti(env envscan.Environment, agentID, filePath string, 
 	}
 	for _, it := range items {
 		if it.SourceSize != size || it.SourceMtime != mtimeMs {
+			return nil, false
+		}
+		if it.MetaVersion > 0 && it.MetaVersion < CurrentSessionMetaVersion {
 			return nil, false
 		}
 	}

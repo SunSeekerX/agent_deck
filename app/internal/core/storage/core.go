@@ -25,7 +25,7 @@ import (
 var ErrCoreDBLockedByMVCC = errors.New("core database is locked by active Turso MVCC writer")
 
 const (
-	CoreSchemaVersion = 4
+	CoreSchemaVersion = 5
 	oauthVaultDomain  = "agent_deck.oauth.v1"
 )
 
@@ -408,6 +408,11 @@ func (c *CoreDB) migrate() error {
 			session_id TEXT NOT NULL,
 			title TEXT NOT NULL DEFAULT '',
 			summary TEXT NOT NULL DEFAULT '',
+			first_message TEXT NOT NULL DEFAULT '',
+			last_message TEXT NOT NULL DEFAULT '',
+			last_message_role TEXT NOT NULL DEFAULT '',
+			end_status TEXT NOT NULL DEFAULT '',
+			meta_ver INTEGER NOT NULL DEFAULT 0,
 			project_dir TEXT NOT NULL DEFAULT '',
 			model TEXT NOT NULL DEFAULT '',
 			created_at INTEGER NOT NULL DEFAULT 0,
@@ -538,6 +543,39 @@ func (c *CoreDB) migrate() error {
 		if hasSessionID {
 			if _, err := c.db.Exec(`CREATE INDEX IF NOT EXISTS idx_sessions_meta_session_id ON sessions_meta(session_id);`); err != nil {
 				return fmt.Errorf("create sessions_meta session_id index: %w", err)
+			}
+		}
+	}
+	if ver < 5 {
+		newCols := []struct {
+			name string
+			ddl  string
+		}{
+			{"first_message", `ALTER TABLE sessions_meta ADD COLUMN first_message TEXT NOT NULL DEFAULT ''`},
+			{"last_message", `ALTER TABLE sessions_meta ADD COLUMN last_message TEXT NOT NULL DEFAULT ''`},
+			{"last_message_role", `ALTER TABLE sessions_meta ADD COLUMN last_message_role TEXT NOT NULL DEFAULT ''`},
+			{"end_status", `ALTER TABLE sessions_meta ADD COLUMN end_status TEXT NOT NULL DEFAULT ''`},
+			{"meta_ver", `ALTER TABLE sessions_meta ADD COLUMN meta_ver INTEGER NOT NULL DEFAULT 0`},
+		}
+		addedMetaVer := false
+		for _, col := range newCols {
+			hasCol, err := tableHasColumn(c.db, "sessions_meta", col.name)
+			if err != nil {
+				return err
+			}
+			if !hasCol {
+				if _, err := c.db.Exec(col.ddl); err != nil {
+					return fmt.Errorf("migrate sessions_meta.%s: %w", col.name, err)
+				}
+				if col.name == "meta_ver" {
+					addedMetaVer = true
+				}
+			}
+		}
+		if addedMetaVer || ver > 0 {
+			// 将升级前已入库的旧会话标为 meta_ver=1，触发下一次增量扫描自动补齐首尾对话与结束状态（保留已有正文索引）
+			if _, err := c.db.Exec(`UPDATE sessions_meta SET meta_ver = 1 WHERE meta_ver = 0`); err != nil {
+				return fmt.Errorf("mark legacy sessions_meta rows for preview backfill: %w", err)
 			}
 		}
 	}

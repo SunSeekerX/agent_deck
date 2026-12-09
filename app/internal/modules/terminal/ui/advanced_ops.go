@@ -13,11 +13,11 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/drivers/agents"
 	termkit "agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/drivers/terminal/native"
 	termtheme "agent_deck/internal/drivers/terminal/theme"
 	"agent_deck/internal/kit/applog"
 	"agent_deck/internal/kit/i18n"
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/style"
 )
 

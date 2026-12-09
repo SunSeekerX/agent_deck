@@ -41,6 +41,10 @@ func runWSLScript(_ context.Context, _, _, _ string, _ ...string) (execResult, e
 }
 
 func runGit(ctx context.Context, target gitTarget, gitArgs ...string) (execResult, error) {
+	return runGitWithStdin(ctx, target, "", gitArgs...)
+}
+
+func runGitWithStdin(ctx context.Context, target gitTarget, stdinText string, gitArgs ...string) (execResult, error) {
 	if ctx == nil {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.Background(), DefaultCommandTimeout)
@@ -64,7 +68,11 @@ func runGit(ctx context.Context, target gitTarget, gitArgs ...string) (execResul
 	args = append(args, gitArgs...)
 
 	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Stdin = nil
+	if stdinText != "" {
+		cmd.Stdin = strings.NewReader(stdinText)
+	} else {
+		cmd.Stdin = nil
+	}
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 
 	var stdout, stderr bytes.Buffer

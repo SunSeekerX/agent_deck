@@ -1,12 +1,50 @@
 package termtheme
 
 import (
+	"sync"
+
 	appcfg "agent_deck/internal/core/config"
 	termkit "agent_deck/internal/drivers/terminal/kit"
-	"github.com/egoist/mygo/plugins/terminal"
+	"agent_deck/internal/drivers/terminal/native"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
+
+var (
+	terminalMountsMu sync.Mutex
+	terminalMounts   = map[*terminal.Terminal]int{}
+)
+
+func isTerminalMounted(term *terminal.Terminal) bool {
+	if term == nil {
+		return false
+	}
+	terminalMountsMu.Lock()
+	n := terminalMounts[term]
+	terminalMountsMu.Unlock()
+	return n > 0
+}
+
+func acquireTerminalMount(term *terminal.Terminal) func() {
+	if term == nil {
+		return func() {}
+	}
+	terminalMountsMu.Lock()
+	terminalMounts[term]++
+	terminalMountsMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			terminalMountsMu.Lock()
+			if n := terminalMounts[term]; n <= 1 {
+				delete(terminalMounts, term)
+			} else {
+				terminalMounts[term] = n - 1
+			}
+			terminalMountsMu.Unlock()
+		})
+	}
+}
 
 // ScrollbarWidthPresets 定义终端外观面板的 5 档滚动条滑块宽度预设（DIP）。
 var ScrollbarWidthPresets = []struct {
@@ -162,8 +200,29 @@ func RenderTerminalView(
 	themeCache *ScopedTerminalThemeCache,
 	layout func(host ui.Element),
 ) ui.Element {
+	return RenderTerminalViewWithMount(key, term, handle, tc, termFg, dark, tracker, themeCache, layout, nil)
+}
+
+// RenderTerminalViewWithMount 渲染 MyGo 原生终端并在真实 terminal.View 挂载后回调 onMount。
+// 当外层 ui.DynamicOn 重建同一 *terminal.Terminal 时，MyGo 会先构造新子树再销毁旧子树；
+// 若同步调用 terminal.View(term)，旧视图的 OnCleanup 随后会把共享 view 状态上的 t.draw 置空，
+// 导致后续终端输出永久不再触发重绘。本函数在检测到重叠挂载时自动延后一微任务（c.Post），
+// 确保旧视图清理彻底完成后再挂载新视图，彻底消除不刷新/空白屏隐患。
+func RenderTerminalViewWithMount(
+	key string,
+	term *terminal.Terminal,
+	handle *ui.Element,
+	tc appcfg.TerminalConfig,
+	termFg s.Color,
+	dark bool,
+	tracker *termkit.ScrollbarTracker,
+	themeCache *ScopedTerminalThemeCache,
+	layout func(host ui.Element),
+	onMount func(tv ui.Element),
+) ui.Element {
 	c := ui.Current()
-	scoped := themeCache.Theme(c.Theme(), tc, termFg, dark)
+	baseTheme := ui.Untrack(func() *ui.Theme { return c.Theme() })
+	scoped := themeCache.Theme(baseTheme, tc, termFg, dark)
 	barStyle := scoped.ScrollbarStyle
 	mode := tc.NormalizedScrollbarMode()
 
@@ -175,25 +234,41 @@ func RenderTerminalView(
 	}
 
 	var tv ui.Element
-	host.Children(func() {
-		tv = terminal.View(term).Key(key).Direction(ui.LeftToRight).Style(s.Width(s.Fill), s.Height(s.Fill))
-		if handle != nil {
-			tv.Ref(handle)
-		}
-		BoostNativeDragAutoscroll(tv)
+	hovered := false
+	dragging := false
+	if tracker != nil || mode == "always" {
+		host.OnHover(func(in bool) {
+			hovered = in
+			if tv.Valid() {
+				tv.Repaint()
+			}
+		})
+	}
 
-		hovered := false
-		dragging := false
+	mountInner := func() ui.Element {
+		// 先注册宿主清理（Owner.Dispose 为 LIFO 逆序执行），保证 terminal.View 的清理先于计数归零运行。
+		release := acquireTerminalMount(term)
+		ui.OnCleanup(release)
+
+		el := terminal.View(term).Key(key).Direction(ui.LeftToRight).Style(s.Width(s.Fill), s.Height(s.Fill))
+		tv = el
+		if handle != nil {
+			el.Ref(handle)
+			elCopy := el
+			ui.OnCleanup(func() {
+				if *handle == elCopy {
+					*handle = ui.Element{}
+				}
+			})
+		}
+		BoostNativeDragAutoscroll(el)
+
 		if tracker != nil {
 			cols, rows := term.Size()
 			if cols > 0 && rows > 0 {
 				tracker.SetViewportSize(cols, rows)
 			}
-			host.OnHover(func(in bool) {
-				hovered = in
-				tv.Repaint()
-			})
-			tv.OnPointer(func(ev ui.PointerEvent) {
+			el.OnPointer(func(ev ui.PointerEvent) {
 				if ev.Button != 0 {
 					return
 				}
@@ -201,18 +276,19 @@ func RenderTerminalView(
 				if ev.Kind == ui.PointerRelease || ev.Kind == ui.PointerCancel {
 					pressed = false
 				}
-				bounds := tv.Bounds()
+				bounds := el.Bounds()
 				dragging = tracker.ObserveDrag(bounds.W, bounds.H, ev.X, ev.Y, barStyle.TrackWidth, barStyle.MinLength, barStyle.Flush, pressed)
-				tv.Repaint()
+				el.Repaint()
 			})
 
 			if mode == "always" {
-				tv.DrawOver(func(p *ui.Painter, r ui.Rect) {
+				el.DrawOver(func(p *ui.Painter, r ui.Rect) {
 					cols, rows := term.Size()
 					if cols > 0 && rows > 0 {
 						tracker.SetViewportSize(cols, rows)
 					}
-					total, viewRows, offset, altScreen := tracker.Snapshot()
+					pos := term.ScrollPosition()
+					total, viewRows, offset, altScreen := pos.Total, pos.Height, pos.Offset, pos.AltScreen
 					if altScreen || viewRows <= 0 {
 						return
 					}
@@ -236,17 +312,36 @@ func RenderTerminalView(
 				})
 			}
 		} else if mode == "always" {
-			host.OnHover(func(in bool) {
-				hovered = in
-				tv.Repaint()
-			})
-			tv.DrawOver(func(p *ui.Painter, r ui.Rect) {
+			el.DrawOver(func(p *ui.Painter, r ui.Rect) {
 				if hovered {
 					return
 				}
 				drawIdleScrollbar(p, r, barStyle, termFg)
 			})
 		}
+
+		if onMount != nil {
+			onMount(el)
+		}
+		return el
+	}
+
+	host.Children(func() {
+		if !isTerminalMounted(term) {
+			tv = mountInner()
+			return
+		}
+		ready := ui.NewSignal(false)
+		alive := true
+		ui.OnCleanup(func() { alive = false })
+		ui.Show(ready, func() {
+			tv = mountInner()
+		})
+		c.Post(func() {
+			if alive && !ready.Peek() {
+				ready.Set(true)
+			}
+		})
 	})
 	return tv
 }

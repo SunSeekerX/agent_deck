@@ -2482,25 +2482,9 @@ func (m *Module) CheckDevStoreUpgradesAsync(env envscan.Environment) {
 				return
 			}
 			curRep := m.ws.StoreReports[target.ID]
-			cnt := 0
-			for i := range curRep.Items {
-				if info, ok := upds[curRep.Items[i].Item.ID]; ok {
-					curRep.Items[i].HasUpdate = true
-					curRep.Items[i].AvailableVer = info.AvailableVer
-					if curRep.Items[i].Version == "" && info.CurrentVer != "" {
-						curRep.Items[i].Version = info.CurrentVer
-					}
-					cnt++
-				} else {
-					curRep.Items[i].HasUpdate = false
-					curRep.Items[i].AvailableVer = ""
-				}
-			}
-			curRep.UpdatableCnt = cnt
-			curRep.CheckedUpdate = true
-			curRep.UpdateCmd = cmdStr
+			curRep.ApplyUpgradeResults(upds, cmdStr)
 			m.ws.StoreReports[target.ID] = curRep
-			m.toast(i18n.T("t_env_store_toast_upd_done"), i18n.Tf("t_env_store_toast_upd_desc", i18n.Args{"count": cnt}), "success")
+			m.toast(i18n.T("t_env_store_toast_upd_done"), i18n.Tf("t_env_store_toast_upd_desc", i18n.Args{"count": curRep.UpdatableCnt}), "success")
 		})
 	}(env, itemsCopy)
 }

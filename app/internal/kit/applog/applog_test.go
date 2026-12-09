@@ -735,6 +735,133 @@ func TestConcurrentCrashReportsAndInitFailureAndFatalSentinel(t *testing.T) {
 	}
 }
 
+func TestInitSuppressSyntheticUncleanExitPreservesRealCrashes(t *testing.T) {
+	// 1. 开发态热重载强杀：仅残留死 PID 哨兵与 0 字节崩溃占位文件 -> 不应合成 unclean_exit 误报或落盘垃圾报告
+	devDir := t.TempDir()
+	crashesDir := filepath.Join(devDir, "crashes")
+	if err := os.MkdirAll(crashesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	emptyRT := filepath.Join(crashesDir, "runtime_crash_20261209_010000_pid999999.log")
+	if err := os.WriteFile(emptyRT, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sent := SessionSentinel{
+		Schema:           SessionSentinelSchema,
+		SessionID:        "dev_hot_reload",
+		PID:              999999,
+		StartedAt:        time.Now().UTC().Add(-2 * time.Minute),
+		AppVersion:       "v3",
+		BuildProfile:     "dev",
+		DataMode:         "dev",
+		RuntimeCrashFile: emptyRT,
+	}
+	raw, _ := json.Marshal(sent)
+	if err := os.WriteFile(filepath.Join(devDir, SessionSentinelFileName), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prev, err := Init(Options{
+		LogsDir:                      devDir,
+		Level:                        LevelInfo,
+		EnableSentinel:               true,
+		SuppressSyntheticUncleanExit: true,
+		AppVersion:                   "v3",
+		BuildProfile:                 "dev",
+		DataMode:                     "dev",
+	})
+	if err != nil {
+		t.Fatalf("Init devDir: %v", err)
+	}
+	defer Close()
+	if prev != nil {
+		t.Fatalf("expected synthetic unclean_exit suppressed in dev mode, got %+v", prev)
+	}
+	if _, serr := os.Stat(emptyRT); !os.IsNotExist(serr) {
+		t.Fatalf("expected empty runtime crash placeholder removed, stat err=%v", serr)
+	}
+	if list, lerr := ListCrashReports(crashesDir); lerr != nil || len(list) != 0 {
+		t.Fatalf("expected 0 synthetic crash reports written in dev mode, got list=%+v err=%v", list, lerr)
+	}
+	_ = Close()
+
+	// 2. 开发态发生真实 runtime 崩溃（非空崩溃堆栈文件）：即使 SuppressSyntheticUncleanExit=true 也必须完整上报
+	realDir := t.TempDir()
+	realCrashes := filepath.Join(realDir, "crashes")
+	if err := os.MkdirAll(realCrashes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realRT := filepath.Join(realCrashes, "runtime_crash_20261209_010100_pid999998.log")
+	if err := os.WriteFile(realRT, []byte("fatal error: unexpected signal during runtime execution\ngoroutine 1 [running]:\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	realSent := SessionSentinel{
+		Schema:           SessionSentinelSchema,
+		SessionID:        "dev_real_crash",
+		PID:              999998,
+		StartedAt:        time.Now().UTC().Add(-1 * time.Minute),
+		AppVersion:       "v3",
+		BuildProfile:     "dev",
+		DataMode:         "dev",
+		RuntimeCrashFile: realRT,
+	}
+	rawReal, _ := json.Marshal(realSent)
+	if err := os.WriteFile(filepath.Join(realDir, SessionSentinelFileName), rawReal, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prevReal, err := Init(Options{
+		LogsDir:                      realDir,
+		Level:                        LevelInfo,
+		EnableSentinel:               true,
+		SuppressSyntheticUncleanExit: true,
+		AppVersion:                   "v3",
+		BuildProfile:                 "dev",
+		DataMode:                     "dev",
+	})
+	if err != nil {
+		t.Fatalf("Init realDir: %v", err)
+	}
+	defer Close()
+	if prevReal == nil || prevReal.Kind != CrashKindRuntime {
+		t.Fatalf("expected real runtime crash surfaced even in dev mode, got %+v", prevReal)
+	}
+	_ = Close()
+
+	// 3. 共用 --data-dir 目录时，正式版异常退出后由开发版启动：绝不可吞掉正式版的无堆栈 unclean_exit
+	for _, prevProfile := range []string{"release", ""} {
+		sharedDir := t.TempDir()
+		relSent := SessionSentinel{
+			Schema:       SessionSentinelSchema,
+			SessionID:    "release_unclean_" + prevProfile,
+			PID:          999997,
+			StartedAt:    time.Now().UTC().Add(-5 * time.Minute),
+			AppVersion:   "v3",
+			BuildProfile: prevProfile,
+			DataMode:     "custom",
+		}
+		rawRel, _ := json.Marshal(relSent)
+		if err := os.WriteFile(filepath.Join(sharedDir, SessionSentinelFileName), rawRel, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		prevRel, err := Init(Options{
+			LogsDir:                      sharedDir,
+			Level:                        LevelInfo,
+			EnableSentinel:               true,
+			SuppressSyntheticUncleanExit: true,
+			AppVersion:                   "v3",
+			BuildProfile:                 "dev",
+			DataMode:                     "custom",
+		})
+		if err != nil {
+			t.Fatalf("Init sharedDir (%q): %v", prevProfile, err)
+		}
+		_ = Close()
+		if prevRel == nil || prevRel.Kind != CrashKindUncleanExit {
+			t.Fatalf("expected release/unknown (%q) unclean_exit preserved when dev starts on shared dir, got %+v", prevProfile, prevRel)
+		}
+	}
+}
+
 func TestRedactStringGatingCoverageAndLoggerCache(t *testing.T) {
 	// Verify every regex branch still redacts after keyword/byte gating.
 	cases := []struct {

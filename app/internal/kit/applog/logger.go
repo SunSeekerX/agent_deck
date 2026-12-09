@@ -94,9 +94,10 @@ type Options struct {
 	Compress           bool // 轮转归档 gzip 压缩
 	KeepCrashReports   int  // 最多保留崩溃报告数，默认 30
 	MirrorStderr       bool // 开发态或 CLI 同步输出可读单行到 stderr
-	EnableCrashCapture bool // 启用 debug.SetCrashOutput + Windows 无控制台 stderr 捕获
-	EnableSentinel     bool // 启用 session_active.json 上次异常退出检测
-	BridgeStdLog       bool // 将标准库 log.Printf / slog.Default 接入统一脱敏管线
+	EnableCrashCapture           bool // 启用 debug.SetCrashOutput + Windows 无控制台 stderr 捕获
+	EnableSentinel               bool // 启用 session_active.json 上次异常退出检测
+	SuppressSyntheticUncleanExit bool // 开发态热重载强杀重启时，仅当上一哨兵同为 dev 构建时跳过无堆栈合成 unclean_exit 误报（同目录正式版异常与真实 panic/runtime/native 崩溃仍完整上报）
+	BridgeStdLog                 bool // 将标准库 log.Printf / slog.Default 接入统一脱敏管线
 	RingCapacity       int  // 内存环形缓冲容量，默认 2000
 	AppVersion         string
 	BuildCommit        string

@@ -12,7 +12,7 @@ import (
 	"time"
 
 	termkit "agent_deck/internal/drivers/terminal/kit"
-	"github.com/egoist/mygo/plugins/terminal"
+	"agent_deck/internal/drivers/terminal/native"
 	"golang.org/x/sys/windows"
 )
 
@@ -261,6 +261,7 @@ func attachTerminalManagedConn(opts *terminal.Options, pane *terminalPane, cfg m
 	spawnFn := func(cols, rows int) (io.ReadWriteCloser, func() int, error) {
 		if pane != nil {
 			pane.psPromptReady.Store(false)
+			pane.resetPasteModes()
 		}
 		var env []string
 		if cfg.EnvBuilder != nil {
@@ -282,9 +283,9 @@ func attachTerminalManagedConn(opts *terminal.Options, pane *terminalPane, cfg m
 					pane.psPromptReady.Store(false)
 				}
 			},
-			cols:       max(1, cols),
-			rows:       max(1, rows),
-			done:       make(chan struct{}),
+			cols: max(1, cols),
+			rows: max(1, rows),
+			done: make(chan struct{}),
 		}
 		p.code.Store(-1)
 		p.start()
@@ -299,13 +300,14 @@ func attachTerminalManagedConn(opts *terminal.Options, pane *terminalPane, cfg m
 	}
 
 	rconn := termkit.NewReconnectableConn(termkit.ReconnectableOptions{
-		InitialCols:       80,
-		InitialRows:       24,
-		Spawn:             spawnFn,
-		DisableKeepAlive:  cfg.DisableKeepAlive,
-		OnProcessExit:     cfg.OnProcessExit,
-		FormatExitBanner:  cfg.FormatExitBanner,
-		OnReadOnlyBlocked: cfg.OnReadOnlyBlocked,
+		InitialCols:          80,
+		InitialRows:          24,
+		WaitForInitialResize: 250 * time.Millisecond,
+		Spawn:                spawnFn,
+		DisableKeepAlive:     cfg.DisableKeepAlive,
+		OnProcessExit:        cfg.OnProcessExit,
+		FormatExitBanner:     cfg.FormatExitBanner,
+		OnReadOnlyBlocked:    cfg.OnReadOnlyBlocked,
 	})
 	if cfg.Sniffer != nil {
 		rconn.SetSniffer(cfg.Sniffer)
@@ -318,6 +320,10 @@ func attachTerminalManagedConn(opts *terminal.Options, pane *terminalPane, cfg m
 		inner:   rconn,
 		targets: cfg.BroadcastTargets,
 	}
+	// 同上：启用 ResizeByConn 由 ReconnectableConn 原子协调前端无拉回缩放与 ConPTY 缩放，消除放大后历史断层。
+	opts.ResizeByConn = true
+	// 同上：禁用 MyGo 在 Conn 模式下注入的 zsh 专用 redraw=1 清提示符行为，保留 AgentDeck 自身的 OSC 133 集成。
+	opts.ShellIntegration = false
 	opts.NoExitMessage = true
 	opts.OnClear = func(c terminal.Clear) bool {
 		if onClear != nil && onClear(c) {

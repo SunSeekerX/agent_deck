@@ -181,6 +181,25 @@ func (m *Module) subscribeHostEvents() {
 		uistore.Subscribe(bus, func(_ host.SessionAnnotationsChangedEvent) {
 			m.annotRev.Add(1)
 		}),
+		uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
+			if m.isStopped() {
+				return
+			}
+			m.setRelTimeNow(time.Now())
+			m.relTimeBucket++
+			m.listRev.Bump()
+			m.detailRev.Bump()
+		}),
+		uistore.Subscribe(bus, func(_ host.LocaleChangedEvent) {
+			if m.isStopped() {
+				return
+			}
+			m.setRelTimeNow(time.Now())
+			m.relTimeBucket++
+			m.filterRev.Bump()
+			m.listRev.Bump()
+			m.detailRev.Bump()
+		}),
 	}
 	m.eventUnsubsMu.Lock()
 	m.eventUnsubs = unsubs
@@ -509,6 +528,7 @@ func (m *Module) setAllSessionsLocked(list []sessions.SessionMeta) {
 	m.allSessions = list
 	byKey := make(map[string]model.SessionMeta, len(list))
 	byID := make(map[string]model.SessionMeta, len(list))
+	var maxActive int64
 	for _, s := range list {
 		if s.Key != "" {
 			byKey[s.Key] = s
@@ -518,12 +538,130 @@ func (m *Module) setAllSessionsLocked(list []sessions.SessionMeta) {
 				byID[s.SessionID] = s
 			}
 		}
+		if s.LastActiveAt > maxActive {
+			maxActive = s.LastActiveAt
+		}
 	}
+	m.latestActiveMs.Store(maxActive)
+	m.setRelTimeNow(time.Now())
 	m.sessionByKeyMu.Lock()
 	m.sessionByKey = byKey
 	m.sessionByID = byID
 	m.sessionByKeyMu.Unlock()
 	m.sessionsRev.Add(1)
+}
+
+func sameSessionSourceVersion(cur, incoming sessions.SessionMeta) bool {
+	hasCur := cur.SourcePath != "" || cur.SourceMtime != 0 || cur.SourceSize != 0
+	hasInc := incoming.SourcePath != "" || incoming.SourceMtime != 0 || incoming.SourceSize != 0
+	if !hasCur && !hasInc {
+		return true
+	}
+	return cur.SourcePath == incoming.SourcePath &&
+		cur.SourceMtime == incoming.SourceMtime &&
+		cur.SourceSize == incoming.SourceSize
+}
+
+func detailMetaHasNewPreview(orig, enriched sessions.SessionMeta) bool {
+	if enriched.FirstMessage != "" && enriched.FirstMessage != orig.FirstMessage {
+		return true
+	}
+	if enriched.LastMessage != "" && enriched.LastMessage != orig.LastMessage {
+		return true
+	}
+	if enriched.LastMessageRole != "" && enriched.LastMessageRole != orig.LastMessageRole {
+		return true
+	}
+	if enriched.EndStatus != "" && enriched.EndStatus != orig.EndStatus {
+		return true
+	}
+	if enriched.MessageCount > 0 && enriched.MessageCount != orig.MessageCount {
+		return true
+	}
+	return false
+}
+
+func (m *Module) mergeEnrichedSessionMetaLocked(enriched sessions.SessionMeta) {
+	if enriched.Key == "" {
+		return
+	}
+	mergeInto := func(dst *sessions.SessionMeta) bool {
+		if !sameSessionSourceVersion(*dst, enriched) {
+			return false
+		}
+		changed := false
+		if enriched.FirstMessage != "" && dst.FirstMessage != enriched.FirstMessage {
+			dst.FirstMessage = enriched.FirstMessage
+			changed = true
+		}
+		if enriched.LastMessage != "" && dst.LastMessage != enriched.LastMessage {
+			dst.LastMessage = enriched.LastMessage
+			changed = true
+		}
+		if enriched.LastMessageRole != "" && dst.LastMessageRole != enriched.LastMessageRole {
+			dst.LastMessageRole = enriched.LastMessageRole
+			changed = true
+		}
+		if enriched.EndStatus != "" && dst.EndStatus != enriched.EndStatus {
+			dst.EndStatus = enriched.EndStatus
+			changed = true
+		}
+		if enriched.MessageCount > 0 && dst.MessageCount != enriched.MessageCount {
+			dst.MessageCount = enriched.MessageCount
+			changed = true
+		}
+		if enriched.TotalInputTokens > 0 && dst.TotalInputTokens != enriched.TotalInputTokens {
+			dst.TotalInputTokens = enriched.TotalInputTokens
+			changed = true
+		}
+		if enriched.TotalOutputTokens > 0 && dst.TotalOutputTokens != enriched.TotalOutputTokens {
+			dst.TotalOutputTokens = enriched.TotalOutputTokens
+			changed = true
+		}
+		if enriched.Model != "" && dst.Model != enriched.Model {
+			dst.Model = enriched.Model
+			changed = true
+		}
+		return changed
+	}
+	anyChanged := false
+	for i := range m.allSessions {
+		if m.allSessions[i].Key == enriched.Key {
+			updated := m.allSessions[i]
+			if mergeInto(&updated) {
+				// Copy-on-write so background search goroutines holding an earlier slice snapshot
+				// never race with UI-thread preview backfills.
+				nextAll := append([]sessions.SessionMeta(nil), m.allSessions...)
+				nextAll[i] = updated
+				m.allSessions = nextAll
+				anyChanged = true
+				m.sessionByKeyMu.Lock()
+				if m.sessionByKey != nil {
+					m.sessionByKey[enriched.Key] = updated
+				}
+				if updated.SessionID != "" && m.sessionByID != nil {
+					m.sessionByID[updated.SessionID] = updated
+				}
+				m.sessionByKeyMu.Unlock()
+			}
+			break
+		}
+	}
+	for i := range m.sessions {
+		if m.sessions[i].Key == enriched.Key {
+			updated := m.sessions[i]
+			if mergeInto(&updated) {
+				nextSess := append([]sessions.SessionMeta(nil), m.sessions...)
+				nextSess[i] = updated
+				m.sessions = nextSess
+				anyChanged = true
+			}
+			break
+		}
+	}
+	if anyChanged {
+		m.sessionsRev.Add(1)
+	}
 }
 
 // SetSessions replaces the in-memory session list, re-applies filters, and notifies subscribers.
@@ -563,6 +701,8 @@ func sessionMetaMatchesQuery(s sessions.SessionMeta, lowerQ string) bool {
 	}
 	return containsLowerFold(s.Title, lowerQ) ||
 		containsLowerFold(s.Summary, lowerQ) ||
+		containsLowerFold(s.FirstMessage, lowerQ) ||
+		containsLowerFold(s.LastMessage, lowerQ) ||
 		containsLowerFold(s.ProjectDir, lowerQ) ||
 		containsLowerFold(s.AgentName, lowerQ) ||
 		containsLowerFold(s.Model, lowerQ) ||
@@ -657,7 +797,7 @@ func (m *Module) scheduleAsyncSearchLocked(rawQ, lowerQ string) {
 				seen[s.Key] = true
 			}
 			for _, s := range allSnap {
-				if seen[s.Key] || !isSSHEnvID(s.EnvID) {
+				if seen[s.Key] {
 					continue
 				}
 				if !matchesSessionAgentFilter(s.AgentID, agentFilter) || !matchesEnvFilter(s.EnvID, envFilter) {
@@ -666,6 +806,9 @@ func (m *Module) scheduleAsyncSearchLocked(rawQ, lowerQ string) {
 				if sessionMetaMatchesQuery(s, lowerQ) {
 					res = append(res, s)
 					seen[s.Key] = true
+					if sq.Limit > 0 && len(res) >= sq.Limit {
+						break
+					}
 				}
 			}
 			return res
@@ -747,6 +890,10 @@ func (m *Module) selectSessionCore(meta sessions.SessionMeta, bump bool) {
 			err    error
 		)
 		detail, err = m.loadSessionDetail(meta, st, enableCache)
+		shouldBackfill := err == nil && detailMetaHasNewPreview(meta, detail.Meta)
+		if shouldBackfill && !m.isDemo() && !isSSHEnvID(meta.EnvID) && st != nil {
+			_ = st.UpdateSessionPreviewMeta(detail.Meta)
+		}
 		m.updateUI(func() {
 			if m.isStopped() || m.selectedSessionKey != meta.Key {
 				return
@@ -756,6 +903,15 @@ func (m *Module) selectSessionCore(meta sessions.SessionMeta, bump bool) {
 				m.toast(i18n.T("t_common_session_load_failed"), i18n.FormatError(err), "error")
 				return
 			}
+			// Guard against late detail responses from an older source generation overwriting a newer scan.
+			if cur, hasCur := m.FindSession(meta.Key); hasCur && !sameSessionSourceVersion(cur, meta) {
+				m.selectSessionCore(cur, false)
+				return
+			}
+			if shouldBackfill {
+				m.mergeEnrichedSessionMetaLocked(detail.Meta)
+			}
+			m.setRelTimeNow(time.Now())
 			m.sessionDetail = &detail
 		})
 	}()
@@ -1480,7 +1636,9 @@ func (m *Module) resumeSessionInTerminal(meta sessions.SessionMeta, forceExterna
 }
 
 func (m *Module) exportSessionMarkdown(detail sessions.SessionDetail) {
-	md := sessions.ExportMarkdown(detail)
+	cfg := m.cfg()
+	loc := cfg.EffectiveLocation()
+	md := sessions.ExportMarkdownInLocation(detail, loc, cfg.NormalizedTimeZone())
 	if m.isDemo() {
 		m.toast(i18n.T("t_sessions_toast_demo_mode"), i18n.Tn("t_sessions_toast_demo_exported_md", len(md), nil), "success")
 		return
@@ -1825,10 +1983,14 @@ func buildDemoSessions() ([]sessions.SessionMeta, map[string]sessions.SessionDet
 		SessionID:         "7f8e9a12-4c3b-4d21-9012-abcdef012345",
 		Title:             i18n.T("t_demo_session_s1_title"),
 		Summary:           i18n.T("t_demo_session_s1_summary"),
+		FirstMessage:      i18n.T("t_demo_session_s1_m1"),
+		LastMessage:       i18n.T("t_demo_session_s1_m4_text"),
+		LastMessageRole:   "assistant",
+		EndStatus:         sessions.SessionStatusCompleted,
 		ProjectDir:        `D:\code\ssx\agent_deck`,
 		Model:             "claude-sonnet-4-5-20250929",
 		CreatedAt:         nowMs - 3600*1000*2,
-		LastActiveAt:      nowMs - 300*1000,
+		LastActiveAt:      nowMs - 35*1000,
 		MessageCount:      4,
 		TotalInputTokens:  18420,
 		TotalOutputTokens: 3910,
@@ -1845,10 +2007,14 @@ func buildDemoSessions() ([]sessions.SessionMeta, map[string]sessions.SessionDet
 		SessionID:         "0195b8f0-1122-7abc-9900-112233445566",
 		Title:             i18n.T("t_demo_session_s2_title"),
 		Summary:           i18n.T("t_demo_session_s2_summary"),
+		FirstMessage:      i18n.T("t_demo_session_s2_c1"),
+		LastMessage:       i18n.T("t_demo_session_s2_c2_text"),
+		LastMessageRole:   "assistant",
+		EndStatus:         sessions.SessionStatusCompleted,
 		ProjectDir:        `D:\code\ssx\agent_deck`,
 		Model:             "gpt-5.4",
 		CreatedAt:         nowMs - 3600*1000*5,
-		LastActiveAt:      nowMs - 1800*1000,
+		LastActiveAt:      nowMs - 12*60*1000,
 		MessageCount:      3,
 		TotalInputTokens:  12340,
 		TotalOutputTokens: 2180,
@@ -1865,6 +2031,10 @@ func buildDemoSessions() ([]sessions.SessionMeta, map[string]sessions.SessionDet
 		SessionID:         "wsl-9921-abcd",
 		Title:             i18n.T("t_demo_session_s3_title"),
 		Summary:           i18n.T("t_demo_session_s3_summary"),
+		FirstMessage:      i18n.T("t_demo_session_s3_w1"),
+		LastMessage:       i18n.T("t_demo_session_s3_w2"),
+		LastMessageRole:   "assistant",
+		EndStatus:         sessions.SessionStatusToolPending,
 		ProjectDir:        "/home/demo/projects/relay",
 		Model:             "claude-opus-4-1",
 		CreatedAt:         nowMs - 3600*1000*14,
@@ -1885,6 +2055,10 @@ func buildDemoSessions() ([]sessions.SessionMeta, map[string]sessions.SessionDet
 		SessionID:         "deb-20261203-09",
 		Title:             i18n.T("t_demo_session_s5_title"),
 		Summary:           i18n.T("t_demo_session_s5_summary"),
+		FirstMessage:      i18n.T("t_demo_session_s5_d1"),
+		LastMessage:       i18n.T("t_demo_session_s5_d2"),
+		LastMessageRole:   "assistant",
+		EndStatus:         sessions.SessionStatusInterrupted,
 		ProjectDir:        "/home/demo/srv/gateway",
 		Model:             "gpt-5.4",
 		CreatedAt:         nowMs - 3600*1000*18,
@@ -1905,10 +2079,14 @@ func buildDemoSessions() ([]sessions.SessionMeta, map[string]sessions.SessionDet
 		SessionID:         "gem-20261203-01",
 		Title:             i18n.T("t_demo_session_s4_title"),
 		Summary:           i18n.T("t_demo_session_s4_summary"),
+		FirstMessage:      i18n.T("t_demo_session_s4_g1"),
+		LastMessage:       i18n.T("t_demo_session_s4_g2"),
+		LastMessageRole:   "assistant",
+		EndStatus:         sessions.SessionStatusCompleted,
 		ProjectDir:        `D:\code\ssx\llysc`,
 		Model:             "gemini-2.5-pro",
 		CreatedAt:         nowMs - 3600*1000*26,
-		LastActiveAt:      nowMs - 3600*1000*8,
+		LastActiveAt:      nowMs - 3600*1000*28,
 		MessageCount:      2,
 		TotalInputTokens:  7610,
 		TotalOutputTokens: 1420,

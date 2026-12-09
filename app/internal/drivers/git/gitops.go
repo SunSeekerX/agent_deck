@@ -420,6 +420,23 @@ func FileDiffForViewer(ctx context.Context, repoDir, relPath string, staged bool
 	return oldText, newText, err
 }
 
+// ReadHeadFile reads the HEAD version of relPath inside repoDir for lightweight editor gutter diff indicators.
+func ReadHeadFile(ctx context.Context, repoDir, relPath string) (string, bool) {
+	cleanRel, err := cleanRepoRelPath(relPath)
+	if err != nil {
+		return "", false
+	}
+	target, _, err := resolveVerifiedRepoTarget(ctx, repoDir)
+	if err != nil {
+		return "", false
+	}
+	res, err := runGit(ctx, target, "show", "HEAD:"+cleanRel)
+	if err != nil {
+		return "", false
+	}
+	return sanitizeDiffBlob(res.stdout), true
+}
+
 func fileDiffInternal(ctx context.Context, repoDir, relPath string, staged, wantUnified bool) (oldText, newText, unified string, err error) {
 	cleanRel, err := cleanRepoRelPath(relPath)
 	if err != nil {

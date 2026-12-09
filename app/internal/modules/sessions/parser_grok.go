@@ -43,8 +43,8 @@ func scanGrokCached(env envscan.Environment, cache *scanCache) []SessionMeta {
 			if d.Name() != "summary.json" {
 				return nil
 			}
-			if info, ierr := d.Info(); ierr == nil {
-				if cached, hit := cache.hit(env, path, info.Size(), info.ModTime().UnixMilli()); hit && !seen[cached.SessionID] {
+			if effSize, effMtime, ok := grokEffectiveStat(path); ok {
+				if cached, hit := cache.hit(env, path, effSize, effMtime); hit && !seen[cached.SessionID] {
 					seen[cached.SessionID] = true
 					results = append(results, cached)
 					return nil
@@ -96,8 +96,118 @@ func parseGrokMeta(env envscan.Environment, summaryPath string) (SessionMeta, bo
 	meta.CreatedAt = createdAt
 	meta.LastActiveAt = lastActiveAt
 	meta.ResumeCommand = "grok --resume " + QuoteShellArg(env, sessionID)
-	fillFileMeta(&meta, summaryPath)
+
+	// 轻量读取同目录 chat_history.jsonl 首尾提取第一句、最后一句与结束状态
+	chatPath := filepath.Join(filepath.Dir(summaryPath), "chat_history.jsonl")
+	var historyLastActive int64
+	if head, tail, cerr := readHeadTailLines(chatPath, 16, 16); cerr == nil {
+		var firstUser, lastMsg, lastRole, endStatus string
+		var decidedEnd bool
+		for _, line := range head {
+			var rec map[string]any
+			if json.Unmarshal([]byte(line), &rec) != nil {
+				continue
+			}
+			role := firstNonEmpty(asString(rec["type"]), asString(rec["role"]))
+			if role == "user" {
+				if t := strings.TrimSpace(extractAnyText(rec["content"])); t != "" {
+					firstUser = t
+					break
+				}
+			}
+		}
+		for i := len(tail) - 1; i >= 0; i-- {
+			var rec map[string]any
+			if json.Unmarshal([]byte(tail[i]), &rec) != nil {
+				continue
+			}
+			if ts := parseTimestampMs(rec["timestamp"]); ts > historyLastActive {
+				historyLastActive = ts
+			}
+			role := firstNonEmpty(asString(rec["type"]), asString(rec["role"]))
+			if role != "user" && role != "assistant" && role != "tool" {
+				continue
+			}
+			text := strings.TrimSpace(extractAnyText(rec["content"]))
+			switch role {
+			case "user":
+				if text != "" {
+					if !decidedEnd {
+						endStatus = SessionStatusWaitingReply
+						decidedEnd = true
+					}
+					if lastMsg == "" {
+						lastMsg = text
+						lastRole = "user"
+					}
+				}
+			case "assistant":
+				calls := asSlice(rec["tool_calls"])
+				if text != "" {
+					if !decidedEnd {
+						endStatus = SessionStatusCompleted
+						decidedEnd = true
+					}
+					if lastMsg == "" {
+						lastMsg = text
+						lastRole = "assistant"
+					}
+				} else if len(calls) > 0 {
+					if !decidedEnd {
+						endStatus = SessionStatusToolPending
+						decidedEnd = true
+					}
+					if lastMsg == "" {
+						lastMsg = "[Tool]"
+						lastRole = "tool"
+					}
+				}
+			case "tool":
+				if !decidedEnd {
+					endStatus = SessionStatusToolPending
+					decidedEnd = true
+				}
+				if lastMsg == "" && text != "" {
+					lastMsg = text
+					lastRole = "tool"
+				}
+			}
+		}
+		meta.FirstMessage = firstUser
+		meta.LastMessage = firstNonEmpty(lastMsg, summary)
+		meta.LastMessageRole = lastRole
+		meta.EndStatus = endStatus
+	}
+
+	if effSize, effMtime, ok := grokEffectiveStat(summaryPath); ok {
+		if historyLastActive == 0 {
+			historyLastActive = effMtime
+		}
+		meta.LastActiveAt = max(meta.LastActiveAt, historyLastActive)
+		fillFileMetaKnownStat(&meta, summaryPath, effSize, effMtime)
+	} else {
+		fillFileMeta(&meta, summaryPath)
+	}
 	return meta, true
+}
+
+// grokEffectiveStat 合并 summary.json 与同目录 chat_history.jsonl 的大小与最新修改时间，
+// 确保仅追加聊天记录时扫描缓存与增量同步能可靠失效并刷新首尾句和结束状态。
+func grokEffectiveStat(summaryPath string) (int64, int64, bool) {
+	info, err := os.Stat(summaryPath)
+	if err != nil {
+		return 0, 0, false
+	}
+	totalSize := info.Size()
+	maxMtime := info.ModTime().UnixMilli()
+	chatPath := filepath.Join(filepath.Dir(summaryPath), "chat_history.jsonl")
+	if chatInfo, cerr := os.Stat(chatPath); cerr == nil {
+		totalSize += chatInfo.Size()
+		if mt := chatInfo.ModTime().UnixMilli(); mt > maxMtime {
+			maxMtime = mt
+		}
+	}
+	return totalSize, maxMtime, true
 }
 
 // loadGrok 读取 summary.json 同目录下的 chat_history.jsonl 构建完整会话详情

@@ -190,7 +190,7 @@ func (h *stubCodeWSHost) RefreshChangeLogs()                  {}
 func (h *stubCodeWSHost) ShowAndFocus()                       {}
 func (h *stubCodeWSHost) RequestQuitForRelaunch()             {}
 
-func newTestCodeWSModule(t *testing.T, demo bool) (*Module, *stubCodeWSHost) {
+func newTestCodeWSModule(t testing.TB, demo bool) (*Module, *stubCodeWSHost) {
 	t.Helper()
 	h := newStubCodeWSHost(t.TempDir(), demo)
 	mod := New()
@@ -291,8 +291,8 @@ func TestCodeWorkspaceOverlayProviderAndEscapeGuards(t *testing.T) {
 	mod, h := newTestCodeWSModule(t, true)
 	stack := h.Overlays()
 
-	if stack.Len() != 12 {
-		t.Fatalf("expected 12 overlays registered, got %d", stack.Len())
+	if stack.Len() != 15 {
+		t.Fatalf("expected 15 overlays registered, got %d", stack.Len())
 	}
 	if stack.HasBlockingModal() {
 		t.Fatal("expected no blocking modal initially")
@@ -407,6 +407,31 @@ func TestCodeWorkspaceOverlayProviderAndEscapeGuards(t *testing.T) {
 	}
 	if !stack.HandleEscape() || mod.term.LinkConfirm.Open || mod.term.LinkConfirm.Normalized != "" {
 		t.Fatal("LinkConfirm modal did not close and clear state on Escape")
+	}
+
+	// 13. Document Outline modal (Ctrl+Shift+O)
+	mod.OpenOutlineModal()
+	if !stack.HasBlockingModal() || !mod.ensureCWSPower().OutlineModal.Open {
+		t.Fatal("Outline modal did not open")
+	}
+	if !stack.HandleEscape() || mod.ensureCWSPower().OutlineModal.Open {
+		t.Fatal("Outline modal did not close on Escape")
+	}
+
+	// 14. Arbitrary File / Clipboard Compare Diff modal
+	mod.openCompareDiffModal("A.go", "B.go", "", "", "old", "new")
+	if !stack.HasBlockingModal() || !mod.ensureCWSPower().CompareModal.Open {
+		t.Fatal("CompareDiff modal did not open")
+	}
+	if !stack.HandleEscape() || mod.ensureCWSPower().CompareModal.Open {
+		t.Fatal("CompareDiff modal did not close on Escape")
+	}
+
+	// 15. Git File History / Blame modal
+	mod.gitUI.FileHistory.Open = true
+	mod.bumpOverlayVisibility(&mod.gitRev)
+	if !stack.HasBlockingModal() || !stack.HandleEscape() || mod.gitUI.FileHistory.Open {
+		t.Fatal("Git FileHistory modal open/escape mismatch")
 	}
 }
 

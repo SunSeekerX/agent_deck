@@ -1,21 +1,16 @@
 package ui
 
 import (
-	"bytes"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	termkit "agent_deck/internal/drivers/terminal/kit"
-	"github.com/egoist/mygo/plugins/terminal"
+	"agent_deck/internal/drivers/terminal/native"
 )
 
 const terminalPreviewBytes = 4096
-
-var (
-	seqBracketedPasteOn  = []byte("\x1b[?2004h")
-	seqBracketedPasteOff = []byte("\x1b[?2004l")
-)
 
 type embeddedPTYAttachConfig struct {
 	SessionGUID       string
@@ -35,13 +30,18 @@ type embeddedPTYAttachConfig struct {
 type terminalOutputPreview struct {
 	mu   sync.Mutex
 	tail []byte
+	seq  atomic.Uint64
 }
 
 func (p *terminalOutputPreview) Write(data []byte) {
+	if len(data) == 0 {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(data) >= terminalPreviewBytes {
 		p.tail = append(p.tail[:0], data[len(data)-terminalPreviewBytes:]...)
+		p.seq.Add(1)
 		return
 	}
 	if excess := len(p.tail) + len(data) - terminalPreviewBytes; excess > 0 {
@@ -49,6 +49,14 @@ func (p *terminalOutputPreview) Write(data []byte) {
 		p.tail = p.tail[:len(p.tail)-excess]
 	}
 	p.tail = append(p.tail, data...)
+	p.seq.Add(1)
+}
+
+func (p *terminalOutputPreview) Seq() uint64 {
+	if p == nil {
+		return 0
+	}
+	return p.seq.Load()
 }
 
 func (p *terminalOutputPreview) Text() string {
@@ -92,12 +100,18 @@ func (p *embeddedTermPane) updateBracketedPasteMode(chunk []byte) {
 	if p == nil || len(chunk) == 0 {
 		return
 	}
-	onIdx := bytes.LastIndex(chunk, seqBracketedPasteOn)
-	offIdx := bytes.LastIndex(chunk, seqBracketedPasteOff)
-	if onIdx < 0 && offIdx < 0 {
+	p.pasteModes.Feed(chunk)
+	p.bracketedPaste.Store(p.pasteModes.BracketedPaste())
+	p.kittyPasteMode.Store(p.pasteModes.KittyPasteEvents())
+}
+
+func (p *embeddedTermPane) resetPasteModes() {
+	if p == nil {
 		return
 	}
-	p.bracketedPaste.Store(onIdx > offIdx)
+	p.pasteModes.Reset()
+	p.bracketedPaste.Store(false)
+	p.kittyPasteMode.Store(false)
 }
 
 func (p *embeddedTermPane) isBracketedPasteActive() bool {

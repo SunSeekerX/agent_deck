@@ -151,89 +151,82 @@ func (m *Module) ToggleQuakeTerminal() {
 
 func (m *Module) renderQuakeWindow() {
 	c := ui.Current()
-	cfg := m.cfg()
-	sysDark := ui.Untrack(func() bool {
-		if c != nil && c.Theme() != nil {
-			return c.Theme().Dark
-		}
-		return false
-	})
-	p := uikit.PaletteForOptions(cfg.NormalizedThemePreset(), m.effectiveDark(sysDark), cfg.EffectiveThemeBrightness())
-	p.FontScale, p.FontWeight = cfg.EffectiveFontScale(), cfg.EffectiveFontWeight()
-	p.MonoFont, p.MonoFontWeight = uikit.EffectiveMonoFontFamily(cfg.MonoFontFamily), cfg.EffectiveMonoFontWeight()
-	if c != nil {
-		uiFont := uikit.EffectiveUIFontFamilyForLocale(cfg.NormalizedFontStyle(), cfg.CustomFontFamily, i18n.Active())
-		c.SetTheme(uikit.BuildUIThemeWithOptions(p, uiFont, p.FS(12)))
-		c.SetMenuPresentation(ui.PopoverMenus)
-	}
+	palMemo := uikit.BindSecondaryWindowChrome(c, m.cfg, &m.quakeRev, &m.mainRev)
 	sess := m.ensureQuakeSession()
 	if sess == nil {
 		return
 	}
 
-	ui.Column().Key("term-quake-root").Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(p.Canvas), s.BorderWidth(1), s.BorderColor(p.AccentBorder)).Children(func() {
+	ui.Column().Key("term-quake-root").Style(
+		s.Width(s.Fill), s.Height(s.Fill),
+		s.Background(func() s.Color { return palMemo.Get().Canvas }),
+		s.BorderWidth(1),
+		s.BorderColor(func() s.Color { return palMemo.Get().AccentBorder }),
+	).Children(func() {
 		ui.Shortcut(ui.Ctrl, ui.KeyF, func() {
 			if !m.isTerminalCtrlFUnbound() {
 				m.openSessionSearch(sess)
 			}
 		})
 
-		ui.Row().Unselectable().Style(s.Height(34), s.NoShrink(true), s.Padding(0, 10), s.Gap(6), s.Background(p.Card), s.BorderColor(p.Divider), s.Align(s.Center), s.BorderWidth(0, 0, 1, 0)).Children(func() {
-			ui.Icon(uikit.IconTerminal).Style(uikit.SizeAttr(13.5, 13.5), s.TextColor(p.Accent), s.NoShrink(true))
-			ui.Text(i18n.T("t_term_quake_title")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
+		ui.DynamicOn(palMemo.Get, func(p uikit.Palette) {
+			ui.Row().Unselectable().Style(s.Height(34), s.NoShrink(true), s.Padding(0, 10), s.Gap(6), s.Background(p.Card), s.BorderColor(p.Divider), s.Align(s.Center), s.BorderWidth(0, 0, 1, 0)).Children(func() {
+				ui.Icon(uikit.IconTerminal).Style(uikit.SizeAttr(13.5, 13.5), s.TextColor(p.Accent), s.NoShrink(true))
+				ui.Text(i18n.T("t_term_quake_title")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
 
-			ui.Show(func() bool {
-				m.quakeRev.Track()
-				m.mainRev.Track()
-				return shortenTerminalDir(sess.activePane()) != ""
-			}, func() {
-				ui.Text("·").Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted), s.NoShrink(true))
-				ui.Text(func() string {
+				ui.Show(func() bool {
 					m.quakeRev.Track()
 					m.mainRev.Track()
-					return shortenTerminalDir(sess.activePane())
-				}).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
-			})
-			ui.Spacer()
-
-			renderTermTinyBtnReactive(p, "quake-find",
-				func() *ui.SVG { return uikit.IconSearch },
-				func() string { return i18n.T("t_terminal_kb_act_search") },
-				sess.searchOpenSignal().Get,
-				func() {
-					if sess.SearchOpen {
-						m.closeSessionSearch(sess)
-					} else {
-						m.openSessionSearch(sess)
-					}
-					uikit.MarkScopedUpdate()
+					return shortenTerminalDir(sess.activePane()) != ""
+				}, func() {
+					ui.Text("·").Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted), s.NoShrink(true))
+					ui.Text(func() string {
+						m.quakeRev.Track()
+						m.mainRev.Track()
+						return shortenTerminalDir(sess.activePane())
+					}).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 				})
-			renderTermTinyBtn(p, "quake-split-h", uikit.IconSplitH, i18n.T("t_terminal_menu_split_h"), false, func() {
-				_ = m.SplitSessionPaneDirected(sess, "right", "", "", "", 0)
-				m.bumpQuake()
-			})
-			renderTermTinyBtn(p, "quake-split-v", uikit.IconSplitV, i18n.T("t_terminal_menu_split_v"), false, func() {
-				_ = m.SplitSessionPaneDirected(sess, "down", "", "", "", 0)
-				m.bumpQuake()
-			})
-			renderTermTinyBtnReactive(p, "quake-pin",
-				func() *ui.SVG { return uikit.IconPin },
-				func() string { return i18n.T("t_term_quake_pin") },
-				func() bool {
-					m.quakeRev.Track()
-					return m.ws.Quake.Pinned
-				},
-				func() {
-					m.ws.Quake.Pinned = !m.ws.Quake.Pinned
+				ui.Spacer()
+
+				renderTermTinyBtnReactive(p, "quake-find",
+					func() *ui.SVG { return uikit.IconSearch },
+					func() string { return i18n.T("t_terminal_kb_act_search") },
+					sess.searchOpenSignal().Get,
+					func() {
+						if sess.SearchOpen {
+							m.closeSessionSearch(sess)
+						} else {
+							m.openSessionSearch(sess)
+						}
+						uikit.MarkScopedUpdate()
+					})
+				renderTermTinyBtn(p, "quake-split-h", uikit.IconSplitH, i18n.T("t_terminal_menu_split_h"), false, func() {
+					_ = m.SplitSessionPaneDirected(sess, "right", "", "", "", 0)
 					m.bumpQuake()
 				})
-			renderTermTinyBtn(p, "quake-hide", uikit.IconClose, i18n.T("t_term_quake_hide"), false, func() {
-				if m.ws.Quake.Win != nil && !m.ws.Quake.Win.IsDestroyed() {
-					m.ws.Quake.Win.Hide()
-				}
-				m.ws.Quake.Visible = false
-				m.bumpQuake()
-				m.bumpMain()
+				renderTermTinyBtn(p, "quake-split-v", uikit.IconSplitV, i18n.T("t_terminal_menu_split_v"), false, func() {
+					_ = m.SplitSessionPaneDirected(sess, "down", "", "", "", 0)
+					m.bumpQuake()
+				})
+				renderTermTinyBtnReactive(p, "quake-pin",
+					func() *ui.SVG { return uikit.IconPin },
+					func() string { return i18n.T("t_term_quake_pin") },
+					func() bool {
+						m.quakeRev.Track()
+						return m.ws.Quake.Pinned
+					},
+					func() {
+						m.ws.Quake.Pinned = !m.ws.Quake.Pinned
+						m.bumpQuake()
+					})
+				renderTermTinyBtn(p, "quake-hide", uikit.IconClose, i18n.T("t_term_quake_hide"), false, func() {
+					if m.ws.Quake.Win != nil && !m.ws.Quake.Win.IsDestroyed() {
+						m.ws.Quake.Win.Hide()
+					}
+					m.ws.Quake.Visible = false
+					m.bumpQuake()
+					m.bumpMain()
+				})
 			})
 		})
 
@@ -241,13 +234,15 @@ func (m *Module) renderQuakeWindow() {
 			ui.DynamicOn(func() string {
 				m.quakeRev.Track()
 				m.mainRev.Track()
-				return m.terminalSessionTreeKey(sess, p.Dark)
+				return m.terminalSessionTreeKey(sess, palMemo.Get().Dark)
 			}, func(_ string) {
 				if sess.Root != nil {
-					m.renderTerminalSplitNode(p, sess, sess.Root)
+					m.renderTerminalSplitNode(ui.Untrack(palMemo.Get), sess, sess.Root)
 				}
 			})
-			m.renderSessionFloatingFindOverlay(p, sess, "quake")
+			ui.DynamicOn(palMemo.Get, func(p uikit.Palette) {
+				m.renderSessionFloatingFindOverlay(p, sess, "quake")
+			})
 		})
 	})
 }

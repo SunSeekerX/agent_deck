@@ -101,3 +101,8 @@ type HostContext interface {
 	ShowAndFocus()
 	RequestQuitForRelaunch()
 }
+
+// CommandPalettePort 允许垂直业务模块（如代码工作台 Ctrl+P 输入 '>'）以初始查询词打开全局命令面板。
+type CommandPalettePort interface {
+	OpenCommandPaletteWithQuery(initialQuery string)
+}

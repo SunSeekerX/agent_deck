@@ -29,6 +29,19 @@ const (
 	ToolOther  = model.ToolOther
 )
 
+// SessionEndStatus 常量别名，保持域内使用清晰统一
+const (
+	SessionStatusUnknown      = model.SessionStatusUnknown
+	SessionStatusCompleted    = model.SessionStatusCompleted
+	SessionStatusWaitingReply = model.SessionStatusWaitingReply
+	SessionStatusToolPending  = model.SessionStatusToolPending
+	SessionStatusInterrupted  = model.SessionStatusInterrupted
+	SessionStatusError        = model.SessionStatusError
+	SessionStatusMaxTokens    = model.SessionStatusMaxTokens
+
+	CurrentSessionMetaVersion = model.CurrentSessionMetaVersion
+)
+
 // SessionMeta 描述单条会话的列表元信息与来源定位
 type SessionMeta = model.SessionMeta
 

@@ -13,7 +13,7 @@ import (
 	"time"
 
 	termkit "agent_deck/internal/drivers/terminal/kit"
-	"github.com/egoist/mygo/plugins/terminal"
+	"agent_deck/internal/drivers/terminal/native"
 	"golang.org/x/sys/windows"
 )
 
@@ -280,7 +280,7 @@ func attachTerminalOutputPreview(opts *terminal.Options, pane *embeddedTermPane,
 				}
 			}
 			if pane != nil {
-				pane.bracketedPaste.Store(false)
+				pane.resetPasteModes()
 			}
 		}
 
@@ -305,13 +305,14 @@ func attachTerminalOutputPreview(opts *terminal.Options, pane *embeddedTermPane,
 	}
 
 	rc := termkit.NewReconnectableConn(termkit.ReconnectableOptions{
-		InitialCols:       80,
-		InitialRows:       24,
-		Spawn:             spawnFn,
-		DisableKeepAlive:  false,
-		OnProcessExit:     cfg.OnProcessExit,
-		FormatExitBanner:  cfg.FormatExitBanner,
-		OnReadOnlyBlocked: cfg.OnReadOnlyBlocked,
+		InitialCols:          80,
+		InitialRows:          24,
+		WaitForInitialResize: 250 * time.Millisecond,
+		Spawn:                spawnFn,
+		DisableKeepAlive:     false,
+		OnProcessExit:        cfg.OnProcessExit,
+		FormatExitBanner:     cfg.FormatExitBanner,
+		OnReadOnlyBlocked:    cfg.OnReadOnlyBlocked,
 	})
 	rc.SetSniffer(sniffer)
 	rc.SetOutputWatcher(func(chunk []byte) {
@@ -323,6 +324,13 @@ func attachTerminalOutputPreview(opts *terminal.Options, pane *embeddedTermPane,
 
 	onClear := opts.OnClear
 	opts.Conn = rc
+	// 启用 ResizeByConn 由 ReconnectableConn 原子协调前端与 ConPTY 缩放，
+	// 避免 MyGo Conn 模式未调用 SetResizePullBack(false) 导致拉回回滚历史后被 ConPTY 复写产生断层。
+	opts.ResizeByConn = true
+	// MyGo 的 Options.ShellIntegration 在 Conn 模式下会注入仅面向 zsh 的 OSC 133;A;redraw=1，
+	// 并在水平缩放时清空提示符行等待 zsh SIGWINCH 重绘；Windows ConPTY（PowerShell/Bash/WSL）
+	// 不会因此自动重绘，反而会造成首屏与拖动缩放后提示符消失。OSC 133 语义仍由 termkit.PrepareShellIntegration 完整负责。
+	opts.ShellIntegration = false
 	opts.NoExitMessage = true
 	opts.OnClear = func(cl terminal.Clear) bool {
 		if onClear != nil && onClear(cl) {

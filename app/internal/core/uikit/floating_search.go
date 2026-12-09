@@ -1,9 +1,44 @@
 package uikit
 
 import (
+	"math"
+
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
+
+// FocusAndSelectAllInput focuses inp (when mounted) and selects its entire text so
+// immediate typing or Ctrl+V replaces the previous query in one keystroke.
+func FocusAndSelectAllInput(inp *ui.TextInputElement) {
+	if inp == nil || !inp.Valid() {
+		return
+	}
+	inp.Focus()
+	inp.SetTextSelection(0, math.MaxInt)
+}
+
+// ReplaceAndSelectAllInput replaces inp's text synchronously (keeping the underlying
+// signal in sync without letting BindString's Effect collapse the selection), focuses
+// it, and selects all text.
+func ReplaceAndSelectAllInput(inp *ui.TextInputElement, text string) {
+	if inp == nil || !inp.Valid() {
+		return
+	}
+	inp.ReplaceText(0, math.MaxInt, text)
+	inp.Focus()
+	inp.SetTextSelection(0, math.MaxInt)
+}
+
+// AutoFocusAndSelectAll configures a freshly mounted TextInputElement to auto-focus
+// and select all existing text so reopening a search bar lets Ctrl+V overwrite immediately.
+func AutoFocusAndSelectAll(inp *ui.TextInputElement) *ui.TextInputElement {
+	if inp == nil {
+		return nil
+	}
+	inp.AutoFocus()
+	inp.SetTextSelection(0, math.MaxInt)
+	return inp
+}
 
 // FloatingFindBarProps configures a Windows Terminal-style compact floating search overlay
 // anchored at the top-right corner of a terminal or viewport container without causing layout shifts.
@@ -91,7 +126,8 @@ func RenderFloatingFindOverlay(p Palette, props FloatingFindBarProps) ui.Element
 		)
 		inpWrap.Children(func() {
 			ui.Icon(IconSearch).Style(s.Width(12.5), s.Height(12.5), s.TextColor(p.Accent), s.NoShrink(true))
-			inp := ui.TextInputBase(qSig).
+			var inp *ui.TextInputElement
+			inp = ui.TextInputBase(qSig).
 				Placeholder(props.Placeholder).
 				OnSubmit(func() {
 					if props.OnNext != nil {
@@ -99,6 +135,10 @@ func RenderFloatingFindOverlay(p Palette, props FloatingFindBarProps) ui.Element
 					}
 				}).
 				OnTextKey(func(k ui.TextKey) bool {
+					if (k.Mods == ui.Ctrl || k.Mods == ui.Cmd) && k.Key == ui.KeyF {
+						FocusAndSelectAllInput(inp)
+						return true
+					}
 					switch k.Key {
 					case ui.KeyEscape:
 						if props.OnClose != nil {
@@ -127,9 +167,9 @@ func RenderFloatingFindOverlay(p Palette, props FloatingFindBarProps) ui.Element
 					return false
 				})
 			inp.Key("float-find-inp-"+props.Key).
-				AutoFocus().
 				Label(props.AriaLabel).
 				Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(11.5)), s.TextColor(p.Text))
+			AutoFocusAndSelectAll(inp)
 			if props.InputRef != nil {
 				*props.InputRef = inp
 			}

@@ -236,171 +236,161 @@ func (m *Module) renderTearOutWindow(entry *tearOutWindowEntry) {
 		return
 	}
 	sess := entry.Session
-	cfg := m.cfg()
-	sysDark := ui.Untrack(func() bool {
-		if c != nil && c.Theme() != nil {
-			return c.Theme().Dark
-		}
-		return false
-	})
-	p := uikit.PaletteForOptions(cfg.NormalizedThemePreset(), m.effectiveDark(sysDark), cfg.EffectiveThemeBrightness())
-	p.FontScale, p.FontWeight = cfg.EffectiveFontScale(), cfg.EffectiveFontWeight()
-	p.MonoFont, p.MonoFontWeight = uikit.EffectiveMonoFontFamily(cfg.MonoFontFamily), cfg.EffectiveMonoFontWeight()
-	if c != nil {
-		uiFont := uikit.EffectiveUIFontFamilyForLocale(cfg.NormalizedFontStyle(), cfg.CustomFontFamily, i18n.Active())
-		c.SetTheme(uikit.BuildUIThemeWithOptions(p, uiFont, p.FS(12)))
-		c.SetMenuPresentation(ui.PopoverMenus)
-	}
+	palMemo := uikit.BindSecondaryWindowChrome(c, m.cfg, &m.tearoutRev, &m.mainRev)
 
-	ui.Column().Key("term-tearout-"+sess.ID).Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.Canvas)).Children(func() {
+	ui.Column().Key("term-tearout-"+sess.ID).Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(func() style.Color {
+		return palMemo.Get().Canvas
+	})).Children(func() {
 		ui.Shortcut(ui.Ctrl, ui.KeyF, func() {
 			if !m.isTerminalCtrlFUnbound() {
 				m.openSessionSearch(sess)
 			}
 		})
 
-		ui.Row().Unselectable().Style(style.Height(36), style.NoShrink(true), style.Padding(0, 10), style.Gap(6), style.Background(p.Card), style.BorderColor(p.Divider), style.Align(style.Center), style.BorderWidth(0, 0, 1, 0)).DragWindow().Children(func() {
-			ui.Show(func() bool {
-				m.tearoutRev.Track()
-				m.mainRev.Track()
-				_, ok := parseTabColor(sess.TabColor)
-				return ok
-			}, func() {
-				ui.Box().Style(uikit.SizeAttr(7, 7), style.Radius(99), style.Background(func() style.Color {
+		ui.DynamicOn(palMemo.Get, func(p uikit.Palette) {
+			ui.Row().Unselectable().Style(style.Height(36), style.NoShrink(true), style.Padding(0, 10), style.Gap(6), style.Background(p.Card), style.BorderColor(p.Divider), style.Align(style.Center), style.BorderWidth(0, 0, 1, 0)).DragWindow().Children(func() {
+				ui.Show(func() bool {
 					m.tearoutRev.Track()
 					m.mainRev.Track()
-					if tc, ok := parseTabColor(sess.TabColor); ok {
-						return tc
-					}
-					return style.Transparent
-				}), style.NoShrink(true))
-			})
-
-			ui.Text(func() string {
-				m.tearoutRev.Track()
-				m.mainRev.Track()
-				return sess.displayTitle()
-			}).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.SingleLine(true))
-
-			ui.Show(func() bool {
-				m.tearoutRev.Track()
-				m.mainRev.Track()
-				ap := sess.activePane()
-				return ap != nil && ap.currentDir() != ""
-			}, func() {
-				ui.Text("·").Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted), style.NoShrink(true))
-			})
-			ui.Text(func() string {
-				m.tearoutRev.Track()
-				m.mainRev.Track()
-				if ap := sess.activePane(); ap != nil {
-					return ap.currentDir()
-				}
-				return ""
-			}).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.TextColor(p.TextMuted), style.Grow(1), style.MinWidth(0), style.SingleLine(true)).Direction(ui.LeftToRight)
-
-			renderTermTinyBtnReactive(p, "to-find-"+sess.ID,
-				func() *ui.SVG { return uikit.IconSearch },
-				func() string { return i18n.T("t_terminal_kb_act_search") },
-				sess.searchOpenSignal().Get,
-				func() {
-					if sess.SearchOpen {
-						m.closeSessionSearch(sess)
-					} else {
-						m.openSessionSearch(sess)
-					}
-					uikit.MarkScopedUpdate()
-				})
-			renderTermTinyBtn(p, "to-split-h-"+sess.ID, uikit.IconSplitH, i18n.T("t_terminal_menu_split_h"), false, func() {
-				_ = m.SplitSessionPaneDirected(sess, "right", "", "", "", 0)
-				m.bumpTearout()
-			})
-			renderTermTinyBtn(p, "to-split-v-"+sess.ID, uikit.IconSplitV, i18n.T("t_terminal_menu_split_v"), false, func() {
-				_ = m.SplitSessionPaneDirected(sess, "down", "", "", "", 0)
-				m.bumpTearout()
-			})
-			envSplitBtn := ui.ButtonBase().Key("to-split-env-"+sess.ID).Style(
-				style.Height(22), style.Padding(0, 6), style.Radius(6),
-				style.Align(style.Center), style.Gap(3), style.Cursor(style.CursorPointer), style.NoShrink(true),
-				style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border),
-				style.Hover(style.Background(p.CardHover), style.BorderColor(p.BorderStrong)),
-			).Label(i18n.T("t_codews_dock_split_env_menu"))
-			envSplitBtn.Children(func() {
-				ui.Text(i18n.T("t_codews_dock_split_env_menu")).Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextSecondary), style.SingleLine(true))
-				ui.Icon(uikit.IconChevronDown).Style(uikit.SizeAttr(9, 9), style.TextColor(p.TextMuted), style.NoShrink(true))
-			})
-			envSplitBtn.Menu(func(menu *ui.Menu) {
-				if len(m.ws.Profiles) == 0 {
-					m.refreshTerminalProfiles()
-				}
-				menu.Submenu(i18n.T("t_terminal_menu_split_h_profile"), func(sub *ui.Menu) {
-					for _, prof := range m.ws.Profiles {
-						pr := prof
-						ico := uikit.MenuIconForShellProfile(pr.Kind, pr.Name, pr.Program, pr.OSFamily)
-						sub.Item(pr.Name).Icon(ico).OnClick(func() {
-							_ = m.SplitSessionPaneDirected(sess, "right", pr.ID, "", "", 0)
-							m.bumpTearout()
-						})
-					}
-				}).Icon(uikit.MenuIconForSVG(uikit.IconSplitH))
-				menu.Submenu(i18n.T("t_terminal_menu_split_v_profile"), func(sub *ui.Menu) {
-					for _, prof := range m.ws.Profiles {
-						pr := prof
-						ico := uikit.MenuIconForShellProfile(pr.Kind, pr.Name, pr.Program, pr.OSFamily)
-						sub.Item(pr.Name).Icon(ico).OnClick(func() {
-							_ = m.SplitSessionPaneDirected(sess, "down", pr.ID, "", "", 0)
-							m.bumpTearout()
-						})
-					}
-				}).Icon(uikit.MenuIconForSVG(uikit.IconSplitV))
-			})
-			ui.Show(func() bool {
-				m.tearoutRev.Track()
-				m.mainRev.Track()
-				return sess.activePane() != nil
-			}, func() {
-				renderTermTinyBtnReactive(p, "to-ro-"+sess.ID,
-					func() *ui.SVG { return uikit.IconShield },
-					func() string {
+					_, ok := parseTabColor(sess.TabColor)
+					return ok
+				}, func() {
+					ui.Box().Style(uikit.SizeAttr(7, 7), style.Radius(99), style.Background(func() style.Color {
 						m.tearoutRev.Track()
 						m.mainRev.Track()
-						if ap := sess.activePane(); ap != nil && ap.ReadOnly {
-							return i18n.T("t_term_act_readonly_on")
+						if tc, ok := parseTabColor(sess.TabColor); ok {
+							return tc
 						}
-						return i18n.T("t_term_act_readonly")
+						return style.Transparent
+					}), style.NoShrink(true))
+				})
+
+				ui.Text(func() string {
+					m.tearoutRev.Track()
+					m.mainRev.Track()
+					return sess.displayTitle()
+				}).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.SingleLine(true))
+
+				ui.Show(func() bool {
+					m.tearoutRev.Track()
+					m.mainRev.Track()
+					ap := sess.activePane()
+					return ap != nil && ap.currentDir() != ""
+				}, func() {
+					ui.Text("·").Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted), style.NoShrink(true))
+				})
+				ui.Text(func() string {
+					m.tearoutRev.Track()
+					m.mainRev.Track()
+					if ap := sess.activePane(); ap != nil {
+						return ap.currentDir()
+					}
+					return ""
+				}).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.TextColor(p.TextMuted), style.Grow(1), style.MinWidth(0), style.SingleLine(true)).Direction(ui.LeftToRight)
+
+				renderTermTinyBtnReactive(p, "to-find-"+sess.ID,
+					func() *ui.SVG { return uikit.IconSearch },
+					func() string { return i18n.T("t_terminal_kb_act_search") },
+					sess.searchOpenSignal().Get,
+					func() {
+						if sess.SearchOpen {
+							m.closeSessionSearch(sess)
+						} else {
+							m.openSessionSearch(sess)
+						}
+						uikit.MarkScopedUpdate()
+					})
+				renderTermTinyBtn(p, "to-split-h-"+sess.ID, uikit.IconSplitH, i18n.T("t_terminal_menu_split_h"), false, func() {
+					_ = m.SplitSessionPaneDirected(sess, "right", "", "", "", 0)
+					m.bumpTearout()
+				})
+				renderTermTinyBtn(p, "to-split-v-"+sess.ID, uikit.IconSplitV, i18n.T("t_terminal_menu_split_v"), false, func() {
+					_ = m.SplitSessionPaneDirected(sess, "down", "", "", "", 0)
+					m.bumpTearout()
+				})
+				envSplitBtn := ui.ButtonBase().Key("to-split-env-"+sess.ID).Style(
+					style.Height(22), style.Padding(0, 6), style.Radius(6),
+					style.Align(style.Center), style.Gap(3), style.Cursor(style.CursorPointer), style.NoShrink(true),
+					style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border),
+					style.Hover(style.Background(p.CardHover), style.BorderColor(p.BorderStrong)),
+				).Label(i18n.T("t_codews_dock_split_env_menu"))
+				envSplitBtn.Children(func() {
+					ui.Text(i18n.T("t_codews_dock_split_env_menu")).Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextSecondary), style.SingleLine(true))
+					ui.Icon(uikit.IconChevronDown).Style(uikit.SizeAttr(9, 9), style.TextColor(p.TextMuted), style.NoShrink(true))
+				})
+				envSplitBtn.Menu(func(menu *ui.Menu) {
+					if len(m.ws.Profiles) == 0 {
+						m.refreshTerminalProfiles()
+					}
+					menu.Submenu(i18n.T("t_terminal_menu_split_h_profile"), func(sub *ui.Menu) {
+						for _, prof := range m.ws.Profiles {
+							pr := prof
+							ico := uikit.MenuIconForShellProfile(pr.Kind, pr.Name, pr.Program, pr.OSFamily)
+							sub.Item(pr.Name).Icon(ico).OnClick(func() {
+								_ = m.SplitSessionPaneDirected(sess, "right", pr.ID, "", "", 0)
+								m.bumpTearout()
+							})
+						}
+					}).Icon(uikit.MenuIconForSVG(uikit.IconSplitH))
+					menu.Submenu(i18n.T("t_terminal_menu_split_v_profile"), func(sub *ui.Menu) {
+						for _, prof := range m.ws.Profiles {
+							pr := prof
+							ico := uikit.MenuIconForShellProfile(pr.Kind, pr.Name, pr.Program, pr.OSFamily)
+							sub.Item(pr.Name).Icon(ico).OnClick(func() {
+								_ = m.SplitSessionPaneDirected(sess, "down", pr.ID, "", "", 0)
+								m.bumpTearout()
+							})
+						}
+					}).Icon(uikit.MenuIconForSVG(uikit.IconSplitV))
+				})
+				ui.Show(func() bool {
+					m.tearoutRev.Track()
+					m.mainRev.Track()
+					return sess.activePane() != nil
+				}, func() {
+					renderTermTinyBtnReactive(p, "to-ro-"+sess.ID,
+						func() *ui.SVG { return uikit.IconShield },
+						func() string {
+							m.tearoutRev.Track()
+							m.mainRev.Track()
+							if ap := sess.activePane(); ap != nil && ap.ReadOnly {
+								return i18n.T("t_term_act_readonly_on")
+							}
+							return i18n.T("t_term_act_readonly")
+						},
+						func() bool {
+							m.tearoutRev.Track()
+							m.mainRev.Track()
+							ap := sess.activePane()
+							return ap != nil && ap.ReadOnly
+						},
+						func() {
+							if ap := sess.activePane(); ap != nil {
+								m.ToggleActivePaneReadOnly(sess, ap)
+								m.bumpTearout()
+								m.bumpMain()
+							}
+						})
+				})
+				renderTermTinyBtnReactive(p, "to-pin-"+sess.ID,
+					func() *ui.SVG { return uikit.IconPin },
+					func() string {
+						m.tearoutRev.Track()
+						if entry.Pinned {
+							return i18n.T("t_term_tearout_pinned")
+						}
+						return i18n.T("t_term_tearout_pin")
 					},
 					func() bool {
 						m.tearoutRev.Track()
-						m.mainRev.Track()
-						ap := sess.activePane()
-						return ap != nil && ap.ReadOnly
+						return entry.Pinned
 					},
 					func() {
-						if ap := sess.activePane(); ap != nil {
-							m.ToggleActivePaneReadOnly(sess, ap)
-							m.bumpTearout()
-							m.bumpMain()
-						}
+						m.ToggleTearOutPinned(sess.ID)
 					})
-			})
-			renderTermTinyBtnReactive(p, "to-pin-"+sess.ID,
-				func() *ui.SVG { return uikit.IconPin },
-				func() string {
-					m.tearoutRev.Track()
-					if entry.Pinned {
-						return i18n.T("t_term_tearout_pinned")
-					}
-					return i18n.T("t_term_tearout_pin")
-				},
-				func() bool {
-					m.tearoutRev.Track()
-					return entry.Pinned
-				},
-				func() {
-					m.ToggleTearOutPinned(sess.ID)
+				uikit.RenderPrimaryAction(p, "to-reattach-"+sess.ID, uikit.IconMonitor, i18n.T("t_term_act_reattach_main"), func() {
+					m.ReattachTearOutSession(sess.ID)
 				})
-			uikit.RenderPrimaryAction(p, "to-reattach-"+sess.ID, uikit.IconMonitor, i18n.T("t_term_act_reattach_main"), func() {
-				m.ReattachTearOutSession(sess.ID)
 			})
 		})
 
@@ -408,13 +398,15 @@ func (m *Module) renderTearOutWindow(entry *tearOutWindowEntry) {
 			ui.DynamicOn(func() string {
 				m.tearoutRev.Track()
 				m.mainRev.Track()
-				return m.terminalSessionTreeKey(sess, p.Dark)
+				return m.terminalSessionTreeKey(sess, palMemo.Get().Dark)
 			}, func(_ string) {
 				if sess.Root != nil {
-					m.renderTerminalSplitNode(p, sess, sess.Root)
+					m.renderTerminalSplitNode(ui.Untrack(palMemo.Get), sess, sess.Root)
 				}
 			})
-			m.renderSessionFloatingFindOverlay(p, sess, "tearout")
+			ui.DynamicOn(palMemo.Get, func(p uikit.Palette) {
+				m.renderSessionFloatingFindOverlay(p, sess, "tearout")
+			})
 		})
 	})
 }

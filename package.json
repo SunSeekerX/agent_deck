@@ -1,7 +1,7 @@
 {
   "name": "agent_deck",
   "private": true,
-  "version": "3",
+  "version": "4",
   "homepage": "https://agentdeck.itssx.com",
   "repository": {
     "type": "git",

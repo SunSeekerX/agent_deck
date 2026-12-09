@@ -737,7 +737,8 @@ func (m *Module) materializeLazyPane(sess *embeddedTermSession, pane *embeddedTe
 	}
 	sess.Activity = "working"
 	sess.LastActiveAt = time.Now()
-	fresh.ViewHandle.Focus()
+	fresh.requestFocus()
+	m.bumpTerminalLayout()
 	return true
 }
 
@@ -965,6 +966,12 @@ func (m *Module) filterSessionsByQuery(list []*embeddedTermSession, query string
 		if ap := s.activePane(); ap != nil {
 			if dir := strings.TrimSpace(ap.currentDir()); dir != "" {
 				fields = append(fields, filepath.Base(dir))
+				if short, _ := splitBottomDisplayPath(dir); short != "" {
+					fields = append(fields, short)
+				}
+			}
+			if cmd, _ := ap.CommandHistory.LatestCommand(); cmd != "" {
+				fields = append(fields, cmd)
 			}
 		}
 		if tail := terminalTailPreviewLines(s, 1); len(tail) > 0 {

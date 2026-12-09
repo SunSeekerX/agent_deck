@@ -19,7 +19,6 @@ func scanInstalledSoftwareRegistry() []regAppMatch {
 		{registry.CURRENT_USER, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`},
 	}
 
-	seen := map[string]bool{}
 	var out []regAppMatch
 
 	for _, r := range roots {
@@ -38,28 +37,29 @@ func scanInstalledSoftwareRegistry() []regAppMatch {
 				continue
 			}
 			name, _, _ := sk.GetStringValue("DisplayName")
+			pub, _, _ := sk.GetStringValue("Publisher")
 			ver, _, _ := sk.GetStringValue("DisplayVersion")
 			loc, _, _ := sk.GetStringValue("InstallLocation")
+			loc = cleanRegistryInstallPath(loc)
+			pathIsFile := false
 			if loc == "" {
 				iconVal, _, _ := sk.GetStringValue("DisplayIcon")
-				if iconVal != "" {
-					loc = strings.Trim(strings.Split(iconVal, ",")[0], `" `)
-				}
+				loc = cleanRegistryIconPath(iconVal)
+				pathIsFile = loc != ""
 			}
 			_ = sk.Close()
 			name = strings.TrimSpace(name)
 			if name == "" {
 				continue
 			}
-			dedup := strings.ToLower(name)
-			if seen[dedup] {
-				continue
-			}
-			seen[dedup] = true
+			pub = strings.TrimSpace(pub)
+			ver = strings.TrimSpace(ver)
 			out = append(out, regAppMatch{
-				Name:        name,
-				Version:     strings.TrimSpace(ver),
-				InstallPath: strings.TrimSpace(loc),
+				Name:              name,
+				Publisher:         pub,
+				Version:           ver,
+				InstallPath:       loc,
+				InstallPathIsFile: pathIsFile,
 			})
 		}
 	}

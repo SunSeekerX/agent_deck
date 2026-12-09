@@ -84,6 +84,12 @@ type TerminalLaunchPreset struct {
 	AgentID string `json:"agentId,omitempty"` // shell | claude | codex | gemini | agy
 }
 
+const (
+	DockMenuWidthDefault float32 = 248
+	DockMenuWidthMin     float32 = 180
+	DockMenuWidthMax     float32 = 560
+)
+
 // DockWorkspaceState 持久化「宽屏终端坞」模式的上下分屏比例、顶部视角、底部区/拆分/最大化状态与上下区独立默认启动预设
 type DockWorkspaceState struct {
 	TopMode                string               `json:"topMode,omitempty"`                // code | stack
@@ -94,7 +100,7 @@ type DockWorkspaceState struct {
 	BottomTileAll          bool                 `json:"bottomTileAll,omitempty"`          // false=VS Code 按区切换+区内拆分；true=全部并排
 	BottomScopeProject     bool                 `json:"bottomScopeProject,omitempty"`     // true=按当前选中项目文件夹独立隔离顶部与底部终端坞（默认开启）；false=显示当前工作区全部终端
 	ScopeInitialized       bool                 `json:"scopeInitialized,omitempty"`       // 标记旧版配置是否已完成默认按项目隔离迁移
-	MenuWidth              float32              `json:"menuWidth,omitempty"`              // 底部右侧终端区列表宽度（默认 228）
+	MenuWidth              float32              `json:"menuWidth,omitempty"`              // 底部右侧终端区列表宽度（默认 248，可拖拽至 180..560）
 	TopDefault             TerminalLaunchPreset `json:"topDefault,omitempty"`             // 顶部叠放开发终端默认启动预设
 	BottomDefault          TerminalLaunchPreset `json:"bottomDefault,omitempty"`          // 底部多终端坞默认启动预设
 }
@@ -181,12 +187,14 @@ type WorkspaceFolder struct {
 
 // CodeWorkspaceState 保存用户代码工作台的完整持久化状态，下次打开无缝恢复
 type SourceDraft struct {
-	Path        string    `json:"path"`
-	Content     string    `json:"content"`
-	BaseContent string    `json:"baseContent"`
-	DiskLoaded  bool      `json:"diskLoaded"`
-	ModTime     time.Time `json:"modTime"`
-	Size        int64     `json:"size"`
+	Path           string    `json:"path"`
+	Content        string    `json:"content"`
+	BaseContent    string    `json:"baseContent"`
+	LineEnding     string    `json:"lineEnding,omitempty"`
+	DiskLineEnding string    `json:"diskLineEnding,omitempty"`
+	DiskLoaded     bool      `json:"diskLoaded"`
+	ModTime        time.Time `json:"modTime"`
+	Size           int64     `json:"size"`
 }
 
 type CodeWorkspaceState struct {
@@ -206,6 +214,17 @@ type CodeWorkspaceState struct {
 	ActiveFilePath         string             `json:"activeFilePath,omitempty"`
 	EditorTabMode          EditorTabMode      `json:"editorTabMode,omitempty"`          // horizontal | vertical
 	EditorTabRailWidth     float32            `json:"editorTabRailWidth,omitempty"`     // 左侧垂直标签栏宽度（默认 204）
+	AutoSaveMode           string             `json:"autoSaveMode,omitempty"`           // "" / "off"（默认关闭）| "onFocusChange" | "afterDelay"
+	DisableStickyScroll    bool               `json:"disableStickyScroll,omitempty"`    // false=默认开启编辑器 Sticky Scroll 吸顶上下文
+	DisableCompactFolders  bool               `json:"disableCompactFolders,omitempty"`  // false=默认开启资源管理器紧凑单子目录折叠
+	DisableAutoReveal      bool               `json:"disableAutoReveal,omitempty"`      // false=默认开启打开文件自动跟随定位
+	DisablePreviewTabs     bool               `json:"disablePreviewTabs,omitempty"`     // false=默认开启单击预览标签（斜体复用）
+	TrimTrailingOnSave     bool               `json:"trimTrailingOnSave,omitempty"`     // 保存时自动去除行尾空白
+	InsertNewlineOnSave    bool               `json:"insertNewlineOnSave,omitempty"`    // 保存时自动确保末尾换行
+	PinnedFiles            []string           `json:"pinnedFiles,omitempty"`            // 固定的代码标签文件路径
+	SplitEditorMode        string             `json:"splitEditorMode,omitempty"`        // ""（单栏）| "horizontal"（左右分栏）| "vertical"（上下分栏）
+	SplitEditorPercent     float32            `json:"splitEditorPercent,omitempty"`     // 双栏分屏比例 15..85（默认 50）
+	SecondaryFilePath      string             `json:"secondaryFilePath,omitempty"`      // 副分栏打开的文件路径
 	LayoutMode             LayoutMode         `json:"layoutMode,omitempty"`
 	SidebarWidth           float32            `json:"sidebarWidth,omitempty"`
 	SplitPercent           float32            `json:"splitPercent,omitempty"`
@@ -362,7 +381,7 @@ func DefaultState() CodeWorkspaceState {
 			TopSplitPercent:    52,
 			BottomScopeProject: true,
 			ScopeInitialized:   true,
-			MenuWidth:          228,
+			MenuWidth:          DockMenuWidthDefault,
 			TopDefault: TerminalLaunchPreset{
 				Target:  "wsl",
 				AgentID: "claude",
@@ -443,11 +462,11 @@ func (s *CodeWorkspaceState) Normalize() {
 		s.Dock.TopSplitPercent = 99
 	}
 	if s.Dock.MenuWidth <= 0 {
-		s.Dock.MenuWidth = 228
-	} else if s.Dock.MenuWidth < 180 {
-		s.Dock.MenuWidth = 180
-	} else if s.Dock.MenuWidth > 320 {
-		s.Dock.MenuWidth = 320
+		s.Dock.MenuWidth = DockMenuWidthDefault
+	} else if s.Dock.MenuWidth < DockMenuWidthMin {
+		s.Dock.MenuWidth = DockMenuWidthMin
+	} else if s.Dock.MenuWidth > DockMenuWidthMax {
+		s.Dock.MenuWidth = DockMenuWidthMax
 	}
 	if s.Dock.TopDefault.Target == "" {
 		s.Dock.TopDefault.Target = "wsl"

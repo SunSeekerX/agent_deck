@@ -13,13 +13,14 @@ import (
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
 	termkit "agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/drivers/terminal/native"
 	termtheme "agent_deck/internal/drivers/terminal/theme"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
 	codews "agent_deck/internal/modules/code_workspace"
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/plugins/terminal"
 	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -113,7 +114,7 @@ func (m *Module) renderEmbeddedTerminalFloatingFind(p uikit.Palette, sess *embed
 		return
 	}
 	sess.ensureSearchSignals()
-	uikit.RenderFloatingFindOverlay(p, uikit.FloatingFindBarProps{
+	card := uikit.RenderFloatingFindOverlay(p, uikit.FloatingFindBarProps{
 		Key:         "cws-tfind-" + sess.ID,
 		Query:       sess.SearchQuery,
 		InputRef:    &sess.SearchInput,
@@ -148,17 +149,39 @@ func (m *Module) renderEmbeddedTerminalFloatingFind(p uikit.Palette, sess *embed
 		RightOffset: 18,
 		OnNext: func() {
 			if ap := sess.activePane(); ap != nil && ap.Term != nil {
-				ap.Term.SearchNext()
+				if q := sess.SearchQuery.Peek(); q != "" {
+					ap.Term.Search(q)
+					ap.Term.SearchNext()
+					st := ap.Term.SearchStatus()
+					ap.SearchStatus = st
+					sess.SearchStatus.Set(st)
+				}
 			}
 		},
 		OnPrev: func() {
 			if ap := sess.activePane(); ap != nil && ap.Term != nil {
-				ap.Term.SearchPrevious()
+				if q := sess.SearchQuery.Peek(); q != "" {
+					ap.Term.Search(q)
+					ap.Term.SearchPrevious()
+					st := ap.Term.SearchStatus()
+					ap.SearchStatus = st
+					sess.SearchStatus.Set(st)
+				}
 			}
 		},
 		OnClose: func() {
 			m.closeEmbeddedTerminalSearch(sess)
 		},
+	})
+	card.OnKey(func(k ui.KeyEvent) bool {
+		if (k.Mods == ui.Ctrl || k.Mods == ui.Cmd) && k.Key == ui.KeyF {
+			if sess.SearchInput != nil && sess.SearchInput.Valid() {
+				sess.SearchInput.Focus()
+				sess.SearchInput.SetTextSelection(0, math.MaxInt)
+			}
+			return true
+		}
+		return false
 	})
 	if sess.SearchInput != nil && sess.SearchInput.Valid() && sess.SearchQuery.Peek() != "" {
 		sess.SearchInput.SetTextSelection(0, math.MaxInt)
@@ -607,21 +630,22 @@ func (m *Module) renderEmbeddedPaneToolbar(p uikit.Palette, sess *embeddedTermSe
 
 		ui.Box().Style(uikit.SizeAttr(6, 6), s.Radius(99), s.Background(dotCol), s.NoShrink(true))
 		if multiPane {
-
-			ui.Text(pane.displayTitle()).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
-		}
-
-		if dir := shortenTerminalDir(pane); dir != "" {
-			if multiPane {
-
+			ui.Text(func() string {
+				m.termRev.Track()
+				return pane.displayTitle()
+			}).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
+			ui.Show(func() bool {
+				m.termRev.Track()
+				return shortenTerminalDir(pane) != ""
+			}, func() {
 				ui.Text("·").Style(s.FontSize(p.FS(10)), s.TextColor(p.TextMuted), s.NoShrink(true))
-			}
-
-			ui.Text(dir).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.Grow(1), s.MinWidth(0), s.SingleLine(true)).Direction(ui.LeftToRight)
-
-		} else {
-			ui.Spacer()
+			})
 		}
+
+		ui.Text(func() string {
+			m.termRev.Track()
+			return shortenTerminalDir(pane)
+		}).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.Grow(1), s.MinWidth(0), s.SingleLine(true)).Direction(ui.LeftToRight)
 
 		m.renderPaneStatusBadges(p, pane)
 
@@ -669,11 +693,14 @@ func (m *Module) renderEmbeddedPaneToolbar(p uikit.Palette, sess *embeddedTermSe
 			menu.Item(i18n.T("t_terminal_copy_all_short")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(uikit.Action(func() {
 				m.copyEmbeddedPaneAllText(pane)
 			}))
-			if pane.CommandHistory != nil && pane.CommandHistory.LastCommandOutput() != "" {
+			if pane.CommandHistory != nil && pane.CommandHistory.HasLastCommandOutput() {
 				menu.Item(i18n.T("t_term_act_copy_last_output")).Icon(uikit.MenuIconForSVG(uikit.IconTerminal)).OnClick(uikit.Action(func() {
 					m.copyEmbeddedPaneLastOutput(pane)
 				}))
 			}
+			menu.Item(i18n.T("t_term_act_paste_image_path")).Icon(uikit.MenuIconForSVG(uikit.IconImage)).Disabled(pane.ReadOnly).OnClick(uikit.Action(func() {
+				m.pasteEmbeddedTerminalClipboardImageChoosePath(pane)
+			}))
 
 			menu.Separator()
 			menu.Item(i18n.T("t_terminal_action_clear")).Icon(uikit.MenuIconForSVG(uikit.IconEraser)).OnClick(uikit.Action(func() {
@@ -839,4 +866,185 @@ func (m *Module) handleMarkdownCodeRun(code string) {
 		m.setWorkspaceLayoutMode(codews.LayoutBento)
 	}
 	_ = m.launchWorkspaceTerminalCustom(folder, workDir, "shell", cmd, "", "", false, "")
+}
+
+func (m *Module) embeddedClipboardTempBaseDir() string {
+	if d := strings.TrimSpace(m.dataDir()); d != "" {
+		return filepath.Join(d, "tmp")
+	}
+	return ""
+}
+
+func (m *Module) pasteEmbeddedTerminalClipboardImageTemp(pane *embeddedTermPane, pngBytes []byte) bool {
+	if pane == nil || pane.Term == nil || !termkit.IsValidPNG(pngBytes) {
+		return false
+	}
+	if pane.ReadOnly {
+		m.notifyReadOnlyBlocked(pane)
+		return true
+	}
+	payload := append([]byte(nil), pngBytes...)
+	baseDir := m.embeddedClipboardTempBaseDir()
+	finish := func(savedPath string, err error) {
+		if err != nil {
+			m.toast(i18n.T("t_term_toast_paste_image_failed"), err.Error(), "error")
+			return
+		}
+		if pane.Term == nil || pane.Exited || pane.ReadOnly {
+			return
+		}
+		if m.warnCMDPathPaste([]string{savedPath}, pane.Spec) {
+			return
+		}
+		if formatted := termkit.FormatPathsForLaunchSpec([]string{savedPath}, pane.Spec); formatted != "" {
+			pane.Term.Paste(formatted)
+			m.toast(i18n.T("t_term_toast_pasted_image_path"), filepath.Base(savedPath), "info")
+		}
+	}
+	if !m.shouldRunWorkspaceIOAsync() {
+		savedPath, err := termkit.SaveClipboardImageToTemp(baseDir, payload, time.Now())
+		finish(savedPath, err)
+		return true
+	}
+	go func() {
+		savedPath, err := termkit.SaveClipboardImageToTemp(baseDir, payload, time.Now())
+		m.updateUI(func() { finish(savedPath, err) })
+	}()
+	return true
+}
+
+func (m *Module) saveAndPasteClipboardImageToPane(pane *embeddedTermPane, dst string, pngBytes []byte) error {
+	if pane == nil {
+		return fmt.Errorf("terminal pane unavailable")
+	}
+	if pane.ReadOnly {
+		m.notifyReadOnlyBlocked(pane)
+		return nil
+	}
+	cleanDst := filepath.Clean(strings.TrimSpace(dst))
+	if cleanDst == "" || cleanDst == "." {
+		return nil
+	}
+	if filepath.Ext(cleanDst) == "" {
+		cleanDst += ".png"
+	}
+	if err := termkit.SaveClipboardImageAtomic(cleanDst, pngBytes); err != nil {
+		return err
+	}
+	if !m.warnCMDPathPaste([]string{cleanDst}, pane.Spec) {
+		if formatted := termkit.FormatPathsForLaunchSpec([]string{cleanDst}, pane.Spec); formatted != "" {
+			if pane.Term != nil {
+				pane.Term.Paste(formatted)
+				pane.requestFocus()
+			} else if m.isDemo() || m.disableDesktop() {
+				pane.DemoLines = append(pane.DemoLines, formatted)
+			}
+		}
+	}
+	parentDir := filepath.Dir(cleanDst)
+	for _, f := range m.codeWS.Data.Folders {
+		if equalPath(parentDir, f.Path) || pathWithinDir(parentDir, f.Path) {
+			m.invalidateTreeDirAndReload(parentDir)
+			m.sidebarRev.Bump()
+			break
+		}
+	}
+	m.toast(i18n.T("t_term_toast_pasted_image_path"), filepath.Base(cleanDst), "success")
+	return nil
+}
+
+func (m *Module) pasteEmbeddedTerminalClipboardImageChoosePath(pane *embeddedTermPane) {
+	if pane == nil {
+		return
+	}
+	if pane.ReadOnly {
+		m.notifyReadOnlyBlocked(pane)
+		return
+	}
+	data := m.readClipboardTransferData(ui.Current(), transfer.PNG)
+	pngBytes, _ := data.Read(transfer.PNG)
+	if !termkit.IsValidPNG(pngBytes) {
+		m.toast(i18n.T("t_term_toast_clipboard_no_image"), "", "info")
+		return
+	}
+	if m.isDemo() {
+		m.toast(i18n.T("t_demo_mode_title"), termkit.DefaultClipboardImageFilename(time.Now()), "info")
+		return
+	}
+	defaultDir := termkit.ResolveDialogDefaultDirForTerminal(pane.currentDir(), pane.Spec.IsWSL, pane.Spec.Distro)
+	if defaultDir == "" {
+		defaultDir = strings.TrimSpace(m.activeWorkingDir())
+	}
+	defaultName := termkit.DefaultClipboardImageFilename(time.Now())
+	defaultPath := defaultName
+	if defaultDir != "" {
+		defaultPath = filepath.Join(defaultDir, defaultName)
+	}
+	if m.disableDesktop() {
+		return
+	}
+	payload := append([]byte(nil), pngBytes...)
+	win := m.window()
+	title := i18n.T("t_term_dialog_save_clipboard_image")
+	go func() {
+		dst, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+			Parent:            win,
+			Title:             title,
+			DefaultPath:       defaultPath,
+			Filters:           []mygo.FileFilter{{Name: "PNG", Extensions: []string{"png"}}},
+			CreateDirectories: true,
+		})
+		if err != nil || strings.TrimSpace(dst) == "" {
+			return
+		}
+		cleanDst := filepath.Clean(strings.TrimSpace(dst))
+		if filepath.Ext(cleanDst) == "" {
+			cleanDst += ".png"
+		}
+		saveErr := termkit.SaveClipboardImageAtomic(cleanDst, payload)
+		m.updateUI(func() {
+			if saveErr != nil {
+				m.toast(i18n.T("t_term_toast_paste_image_failed"), saveErr.Error(), "error")
+				return
+			}
+			if pane.ReadOnly {
+				m.notifyReadOnlyBlocked(pane)
+				return
+			}
+			if !m.warnCMDPathPaste([]string{cleanDst}, pane.Spec) {
+				if formatted := termkit.FormatPathsForLaunchSpec([]string{cleanDst}, pane.Spec); formatted != "" && pane.Term != nil {
+					pane.Term.Paste(formatted)
+					pane.requestFocus()
+				}
+			}
+			parentDir := filepath.Dir(cleanDst)
+			for _, f := range m.codeWS.Data.Folders {
+				if equalPath(parentDir, f.Path) || pathWithinDir(parentDir, f.Path) {
+					m.invalidateTreeDirAndReload(parentDir)
+					m.sidebarRev.Bump()
+					break
+				}
+			}
+			m.toast(i18n.T("t_term_toast_pasted_image_path"), filepath.Base(cleanDst), "success")
+		})
+	}()
+}
+
+func scrollEmbeddedTermToBottom(term *terminal.Terminal) {
+	if term == nil {
+		return
+	}
+	term.EndSearch()
+	term.ScrollToBottom()
+}
+
+func (m *Module) jumpEmbeddedPaneCommandBlock(pane *embeddedTermPane, up bool) bool {
+	if pane == nil || pane.Term == nil {
+		return false
+	}
+	direction := 1
+	if up {
+		direction = -1
+	}
+	return pane.Term.JumpPrompt(direction)
 }

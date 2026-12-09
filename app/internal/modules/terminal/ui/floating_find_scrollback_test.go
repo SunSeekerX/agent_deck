@@ -13,8 +13,8 @@ import (
 	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/uikit"
 	termkit "agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/drivers/terminal/native"
 	"agent_deck/internal/kit/i18n"
-	"github.com/egoist/mygo/plugins/terminal"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )

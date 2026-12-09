@@ -548,6 +548,16 @@ func TestDevStoreCatalogBundlesAndUpgradeParsers(t *testing.T) {
 			t.Fatalf("missing Windows install command for %q", it.ID)
 		}
 	}
+	if !seenID["argus"] {
+		t.Fatalf("expected argus in DevStoreCatalog")
+	}
+	for _, it := range items {
+		if it.ID == "argus" {
+			if it.WingetID != "Ray-lea.Argus" || it.Homepage != "https://argustask.com/" || !it.Recommended || it.Category != "ai_collab" {
+				t.Fatalf("unexpected argus store item: %+v", it)
+			}
+		}
+	}
 	for _, b := range DevStoreBundles() {
 		if len(b.ItemIDs) == 0 {
 			t.Fatalf("empty bundle %q", b.ID)
@@ -569,9 +579,10 @@ Name                     Id                          Version  Available Source
 --------------------------------------------------------------------------------
 Git                      Git.Git                     2.48.1   2.49.0    winget
 Microsoft Visual Studio Code Microsoft.VisualStudioCode 1.97.0 1.98.2 winget
+Argus                    Ray-lea.Argus               0.1.0    0.2.0     winget
 `
 	upds := ParseWingetUpgradeOutput(wingetRaw, statuses)
-	if upds["git"].AvailableVer != "2.49.0" || upds["vscode"].AvailableVer != "1.98.2" {
+	if upds["git"].AvailableVer != "2.49.0" || upds["vscode"].AvailableVer != "1.98.2" || upds["argus"].AvailableVer != "0.2.0" {
 		t.Fatalf("ParseWingetUpgradeOutput mismatch: %+v", upds)
 	}
 
@@ -653,5 +664,180 @@ func TestCancelledEcoCacheLeavesFilesUntouched(t *testing.T) {
 	}
 	if _, err := os.Stat(target); err != nil {
 		t.Fatal("cancelled operation modified cache")
+	}
+}
+
+func TestDevStoreArgusRegistryPrecisionQuotedPathAndVersionBackfill(t *testing.T) {
+	t.Parallel()
+	var argusItem DevStoreItem
+	for _, it := range DevStoreCatalog() {
+		if it.ID == "argus" {
+			argusItem = it
+			break
+		}
+	}
+	if argusItem.ID == "" {
+		t.Fatal("argus item missing from DevStoreCatalog")
+	}
+
+	// 1. 仅安装 Argus Monitor 或其他厂商的同名产品时，不得误判 Argus 已安装
+	otherApps := []regAppMatch{
+		{Name: "Argus Monitor", Publisher: "Argotronic eGbR", Version: "7.1.04", InstallPath: `C:\Program Files\Argus Monitor`},
+		{Name: "Argus", Publisher: "Other Vendor", Version: "1.0.0", InstallPath: `C:\Program Files\OtherArgus`},
+	}
+	if m, ok := matchRegistryApp(otherApps, argusItem, ""); ok {
+		t.Fatalf("Argus must not match Argus Monitor or unrelated vendor: %+v", m)
+	}
+	stNotInstalled := DevStoreStatus{Item: argusItem}
+	probeWinDevStoreFallback(&stNotInstalled, argusItem, otherApps, nil, func(string) (os.FileInfo, error) {
+		return nil, os.ErrNotExist
+	})
+	if stNotInstalled.Installed {
+		t.Fatalf("expected Argus uninstalled when only Argus Monitor is present: %+v", stNotInstalled)
+	}
+
+	// 2. 注册表 InstallLocation / DisplayIcon 带双引号时必须剥离引号并规范化
+	if got := cleanRegistryInstallPath(`"D:\Apps\Argus"`); got != filepath.Clean(`D:\Apps\Argus`) {
+		t.Fatalf("cleanRegistryInstallPath quoted dir = %q", got)
+	}
+	if got := cleanRegistryInstallPath(`"D:\Apps\Argus\"`); got != filepath.Clean(`D:\Apps\Argus`) {
+		t.Fatalf("cleanRegistryInstallPath trailing slash = %q", got)
+	}
+	if got := cleanRegistryInstallPath(`""`); got != "" {
+		t.Fatalf("cleanRegistryInstallPath empty quotes = %q, want empty", got)
+	}
+	if got := cleanRegistryIconPath(`"D:\Apps\Argus\argus.exe",0`); got != filepath.Clean(`D:\Apps\Argus\argus.exe`) {
+		t.Fatalf("cleanRegistryIconPath = %q", got)
+	}
+
+	customApps := []regAppMatch{
+		{Name: "Argus Monitor", Publisher: "Argotronic eGbR", Version: "7.1.04", InstallPath: `C:\Program Files\Argus Monitor`},
+		{Name: "Argus", Publisher: "Argus contributors", Version: "0.4.2", InstallPath: cleanRegistryInstallPath(`"D:\Apps\Argus"`)},
+	}
+	stCustom := DevStoreStatus{Item: argusItem}
+	probeWinDevStoreFallback(&stCustom, argusItem, customApps, nil, func(string) (os.FileInfo, error) {
+		return nil, os.ErrNotExist
+	})
+	if !stCustom.Installed || stCustom.Source != "registry" || stCustom.Version != "0.4.2" || stCustom.InstallPath != filepath.Clean(`D:\Apps\Argus`) {
+		t.Fatalf("custom registry detection mismatch: %+v", stCustom)
+	}
+
+	// 3. 默认安装目录命中 PathHints 后，也必须继续从注册表回填版本号
+	fakeExe := filepath.Join(t.TempDir(), "argus.exe")
+	if err := os.WriteFile(fakeExe, []byte("exe"), 0o600); err != nil {
+		t.Fatalf("write fake exe: %v", err)
+	}
+	argusWithTempHint := argusItem
+	argusWithTempHint.PathHints = []string{fakeExe}
+	defaultApps := append(append([]regAppMatch(nil), customApps...), regAppMatch{
+		Name: "Argus", Publisher: "Argus contributors", Version: "0.5.0", InstallPath: filepath.Dir(fakeExe),
+	})
+	stDefault := DevStoreStatus{Item: argusWithTempHint}
+	probeWinDevStoreFallback(&stDefault, argusWithTempHint, defaultApps, nil, os.Stat)
+	if !stDefault.Installed || stDefault.Source != "path" || stDefault.InstallPath != filepath.Clean(fakeExe) || stDefault.Version != "0.5.0" {
+		t.Fatalf("default path match must backfill version from registry: %+v", stDefault)
+	}
+	stSeparateCopy := DevStoreStatus{Item: argusWithTempHint}
+	probeWinDevStoreFallback(&stSeparateCopy, argusWithTempHint, customApps, nil, os.Stat)
+	if !stSeparateCopy.Installed || stSeparateCopy.Version != "" {
+		t.Fatalf("portable Argus must not inherit another installation's version: %+v", stSeparateCopy)
+	}
+
+	// 便携版命中 PathHints 且系统仅装了 Argus Monitor 时，不得把 Argus Monitor 的版本号污染到 Argus
+	stPortable := DevStoreStatus{Item: argusWithTempHint}
+	probeWinDevStoreFallback(&stPortable, argusWithTempHint, otherApps, nil, os.Stat)
+	if !stPortable.Installed || stPortable.Version != "" {
+		t.Fatalf("portable Argus must not inherit Argus Monitor version: %+v", stPortable)
+	}
+}
+
+func TestDevStoreRegistryVersionMatchesInstallation(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	installDir := filepath.Join(root, "Argus")
+	exe := filepath.Join(installDir, "argus.exe")
+	item := DevStoreItem{ID: "argus", RegHints: []string{"=Argus"}, RegPublisherHints: []string{"Argus contributors"}}
+	app := regAppMatch{Name: "Argus", Publisher: "Argus contributors", Version: "0.8.0", InstallPath: installDir}
+	iconApp := app
+	iconApp.InstallPath, iconApp.InstallPathIsFile = exe, true
+	wrongPublisher := app
+	wrongPublisher.Publisher = "Other Vendor"
+	missingPath := app
+	missingPath.InstallPath = ""
+	missingVersion := app
+	missingVersion.Version = ""
+	broadApp := app
+	broadApp.InstallPath, broadApp.Version = root, "0.1.0"
+	for _, tc := range []struct {
+		name    string
+		path    string
+		version string
+		apps    []regAppMatch
+		want    string
+	}{
+		{name: "directory", path: installDir, apps: []regAppMatch{app}, want: "0.8.0"},
+		{name: "executable", path: exe, apps: []regAppMatch{app}, want: "0.8.0"},
+		{name: "nested command", path: filepath.Join(installDir, "bin", "argus.cmd"), apps: []regAppMatch{app}, want: "0.8.0"},
+		{name: "windows casing and separators", path: strings.ReplaceAll(strings.ToUpper(exe), `\`, "/"), apps: []regAppMatch{app}, want: "0.8.0"},
+		{name: "sibling prefix", path: filepath.Join(root, "ArgusPortable", "argus.exe"), apps: []regAppMatch{app}},
+		{name: "parent traversal", path: installDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "portable" + string(filepath.Separator) + "argus.exe", apps: []regAppMatch{app}},
+		{name: "icon exact file", path: exe, apps: []regAppMatch{iconApp}, want: "0.8.0"},
+		{name: "icon different file", path: filepath.Join(installDir, "other.exe"), apps: []regAppMatch{iconApp}},
+		{name: "icon is not directory", path: filepath.Join(exe, "other.exe"), apps: []regAppMatch{iconApp}},
+		{name: "wrong publisher", path: exe, apps: []regAppMatch{wrongPublisher}},
+		{name: "unknown registry path", path: exe, apps: []regAppMatch{missingPath}},
+		{name: "unknown detected path", apps: []regAppMatch{app}},
+		{name: "relative detected path", path: "argus.exe", apps: []regAppMatch{app}},
+		{name: "known version preserved", path: exe, version: "0.9.0", apps: []regAppMatch{app}, want: "0.9.0"},
+		{name: "duplicate record with version", path: exe, apps: []regAppMatch{missingVersion, app}, want: "0.8.0"},
+		{name: "most specific installation", path: exe, apps: []regAppMatch{broadApp, app}, want: "0.8.0"},
+		{name: "specific installation unknown version", path: exe, apps: []regAppMatch{broadApp, missingVersion}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := DevStoreStatus{Item: item, Installed: true, Source: "path", InstallPath: tc.path, Version: tc.version}
+			probeWinDevStoreFallback(&st, item, tc.apps, nil, nil)
+			if st.Version != tc.want || st.InstallPath != tc.path {
+				t.Fatalf("status = %+v, want version %q and path %q", st, tc.want, tc.path)
+			}
+		})
+	}
+}
+
+func TestRegistryPathsPreserveLiteralApostrophes(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "Argus'")
+	for _, raw := range []string{dir, `"` + dir + `"`} {
+		if got := cleanRegistryInstallPath(raw); got != dir {
+			t.Errorf("cleanRegistryInstallPath(%q) = %q, want %q", raw, got, dir)
+		}
+	}
+	exe := filepath.Join(dir, "argus.exe")
+	for _, raw := range []string{exe, `"` + exe + `",0`, `"` + exe + `",-123`} {
+		if got := cleanRegistryIconPath(raw); got != exe {
+			t.Errorf("cleanRegistryIconPath(%q) = %q, want %q", raw, got, exe)
+		}
+	}
+}
+
+func TestDevStoreUpgradeResultsPreserveDetectedInstallationVersion(t *testing.T) {
+	t.Parallel()
+	for _, version := range []string{"", "0.7.0"} {
+		report := DevStoreReport{Items: []DevStoreStatus{{
+			Item: DevStoreItem{ID: "argus"}, Installed: true, Source: "path", InstallPath: `D:\Portable\Argus\argus.exe`, Version: version,
+		}}}
+		report.ApplyUpgradeResults(map[string]DevStoreUpgradeInfo{
+			"argus": {ItemID: "argus", CurrentVer: "0.8.0", AvailableVer: "0.9.0"},
+		}, "winget upgrade")
+		st := report.Items[0]
+		if st.Version != version || st.InstallPath != `D:\Portable\Argus\argus.exe` || st.Source != "path" {
+			t.Fatalf("upgrade results replaced detected installation metadata: %+v", st)
+		}
+		if !st.HasUpdate || st.AvailableVer != "0.9.0" || report.UpdatableCnt != 1 || !report.CheckedUpdate || report.UpdateCmd != "winget upgrade" {
+			t.Fatalf("upgrade results missing from report: %+v", report)
+		}
+		report.ApplyUpgradeResults(nil, "winget upgrade")
+		if report.Items[0].HasUpdate || report.Items[0].AvailableVer != "" || report.UpdatableCnt != 0 || report.Items[0].Version != version {
+			t.Fatalf("empty upgrade results corrupted report: %+v", report)
+		}
 	}
 }

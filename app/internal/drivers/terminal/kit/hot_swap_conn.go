@@ -5,6 +5,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // HotSwapResetSequence 在热重启新一轮会话前注入前端 VT 仿真器：
@@ -22,13 +23,110 @@ var (
 // PTYSpawnFunc 启动一个新的底层 PTY 连接，返回读写连接与退出码查询回调（可为 nil）。
 type PTYSpawnFunc func(cols, rows int) (conn io.ReadWriteCloser, exitCodeFn func() int, err error)
 
+// FrontendTerminalResizer serializes native VT and PTY resize without injecting output.
+type FrontendTerminalResizer interface {
+	SetConPTYCompatibility(enabled bool)
+	ResizePixels(cols, rows, cellWidth, cellHeight int)
+}
+
+type frontendResizerBox struct {
+	fe FrontendTerminalResizer
+}
+
+type feResizeReq struct {
+	cols  int
+	rows  int
+	cellW int
+	cellH int
+	done  chan error
+}
+
+type readPumpItem struct {
+	data []byte
+	buf  []byte
+	err  error
+}
+
+type connReadPump struct {
+	conn    io.ReadWriteCloser
+	gen     uint64
+	ch      chan readPumpItem
+	recycle chan []byte
+	stopCh  chan struct{}
+	stopOne sync.Once
+}
+
+func startConnReadPump(conn io.ReadWriteCloser, gen uint64, closeCh <-chan struct{}) *connReadPump {
+	p := &connReadPump{
+		conn:    conn,
+		gen:     gen,
+		ch:      make(chan readPumpItem, 1),
+		recycle: make(chan []byte, 2),
+		stopCh:  make(chan struct{}),
+	}
+	p.recycle <- make([]byte, 32*1024)
+	p.recycle <- make([]byte, 32*1024)
+	go func() {
+		defer close(p.ch)
+		for {
+			var buf []byte
+			select {
+			case buf = <-p.recycle:
+			case <-p.stopCh:
+				return
+			case <-closeCh:
+				return
+			}
+			n, err := conn.Read(buf)
+			if n > 0 {
+				select {
+				case p.ch <- readPumpItem{data: buf[:n], buf: buf, err: err}:
+				case <-p.stopCh:
+					return
+				case <-closeCh:
+					return
+				}
+				if err != nil {
+					return
+				}
+				continue
+			}
+			select {
+			case p.recycle <- buf:
+			default:
+			}
+			if err != nil {
+				select {
+				case p.ch <- readPumpItem{err: err}:
+				case <-p.stopCh:
+				case <-closeCh:
+				}
+				return
+			}
+		}
+	}()
+	return p
+}
+
+func (p *connReadPump) stop() {
+	if p == nil {
+		return
+	}
+	p.stopOne.Do(func() {
+		close(p.stopCh)
+	})
+}
+
 // ReconnectableOptions 配置零改 MyGo 热重连与旁路代理连接。
 type ReconnectableOptions struct {
 	InitialConn       io.ReadWriteCloser
 	InitialExitCodeFn func() int
 	InitialCols       int
 	InitialRows       int
-	Spawn             PTYSpawnFunc
+	// WaitForInitialResize > 0 时，首次 Read 会短暂等待视图布局下发真实行列尺寸（收到首次有效 Resize、Write 或超时即立即拉起），
+	// 避免 ConPTY 以默认 80×24 抢跑后再被底部窄高终端坞压矮导致首屏提示符错位或被清行。
+	WaitForInitialResize time.Duration
+	Spawn                PTYSpawnFunc
 	// DisableKeepAlive 为 false（默认）时，底层进程退出不向前端返回 EOF，而是输出退出横幅并等待 Restart/Close。
 	DisableKeepAlive bool
 	// OnProcessExit 在底层进程退出时触发（非热替换/显式关闭场景）。
@@ -67,17 +165,23 @@ type ReconnectableConn struct {
 	writeMu   sync.Mutex
 	closeOnce sync.Once
 
-	state       reconnectState
-	closed      bool
-	eofReached  bool
-	keepAlive   bool
-	generation  uint64
-	cols        int
-	rows        int
-	curConn     io.ReadWriteCloser
-	curExitFn   func() int
-	spawnFn     PTYSpawnFunc
-	injectedBuf []byte
+	state          reconnectState
+	closed         bool
+	eofReached     bool
+	keepAlive      bool
+	generation     uint64
+	cols           int
+	rows           int
+	feCols         int
+	feRows         int
+	feCellW        int
+	feCellH        int
+	waitForResize  time.Duration
+	initialResized bool
+	curConn        io.ReadWriteCloser
+	curExitFn      func() int
+	spawnFn        PTYSpawnFunc
+	injectedBuf    []byte
 
 	lastExitCode int
 	hasLastExit  bool
@@ -86,8 +190,24 @@ type ReconnectableConn struct {
 	formatExitBanner  func(exitCode int) string
 	onReadOnlyBlocked func()
 
-	wakeCh  chan struct{}
-	closeCh chan struct{}
+	wakeCh        chan struct{}
+	resizeCh      chan struct{}
+	closeCh       chan struct{}
+	feResizeReqCh chan feResizeReq
+	readerDoneCh  chan struct{}
+	readerDoneOne sync.Once
+	readerStarted atomic.Bool
+
+	frontendResizer atomic.Pointer[frontendResizerBox]
+
+	// 仅 Read 协程自用的泵与余量缓冲（零锁）
+	pump          *connReadPump
+	pumpPending   []byte
+	pumpPendBuf   []byte
+	pumpPendErr   error
+	pumpPendGen   uint64
+	pumpPendConn  io.ReadWriteCloser
+	pumpPendExitF func() int
 
 	// 5 个极轻并发安全旁路钩子（未启用时仅 1 次原子加载，零锁竞争、零分配）
 	readOnly         atomic.Bool
@@ -124,6 +244,7 @@ func NewReconnectableConn(opts ReconnectableOptions) *ReconnectableConn {
 		generation:        gen,
 		cols:              cols,
 		rows:              rows,
+		waitForResize:     opts.WaitForInitialResize,
 		curConn:           opts.InitialConn,
 		curExitFn:         opts.InitialExitCodeFn,
 		spawnFn:           opts.Spawn,
@@ -131,7 +252,32 @@ func NewReconnectableConn(opts ReconnectableOptions) *ReconnectableConn {
 		formatExitBanner:  opts.FormatExitBanner,
 		onReadOnlyBlocked: opts.OnReadOnlyBlocked,
 		wakeCh:            make(chan struct{}, 1),
+		resizeCh:          make(chan struct{}, 1),
 		closeCh:           make(chan struct{}),
+		feResizeReqCh:     make(chan feResizeReq),
+		readerDoneCh:      make(chan struct{}),
+	}
+}
+
+// SetFrontendResizer 绑定前端 VT 仿真器缩放控制接口（需配合 terminal.Options.ResizeByConn = true）。
+// 绑定后，ResizePixels 将在 Read 协程内原子完成「前端无拉回缩放 + 底层 PTY 缩放」，彻底杜绝 ConPTY 历史断层。
+func (r *ReconnectableConn) SetFrontendResizer(fe FrontendTerminalResizer) {
+	if r == nil {
+		return
+	}
+	if fe == nil {
+		r.frontendResizer.Store(nil)
+		return
+	}
+	fe.SetConPTYCompatibility(true)
+	r.frontendResizer.Store(&frontendResizerBox{fe: fe})
+	r.mu.Lock()
+	cols, rows, cellW, cellH := r.cols, r.rows, r.feCellW, r.feCellH
+	readyToSync := r.state != reconnectStateInit || r.waitForResize <= 0 || r.initialResized
+	synced := r.feCols == cols && r.feRows == rows && r.feCols > 0
+	r.mu.Unlock()
+	if readyToSync && !synced && cols > 0 && rows > 0 {
+		_ = r.ResizePixels(cols, rows, cellW, cellH)
 	}
 }
 
@@ -332,8 +478,38 @@ func (r *ReconnectableConn) LastExitCode() (int, bool) {
 	return code, ok
 }
 
+func (r *ReconnectableConn) markReaderDone() {
+	r.readerDoneOne.Do(func() {
+		close(r.readerDoneCh)
+	})
+}
+
+func (r *ReconnectableConn) stopReadPump() {
+	if r.pump != nil {
+		r.pump.stop()
+		r.pump = nil
+	}
+	r.pumpPending = nil
+	r.pumpPendBuf = nil
+	r.pumpPendErr = nil
+	r.pumpPendConn = nil
+	r.pumpPendExitF = nil
+}
+
+func (r *ReconnectableConn) drainPendingFrontendResize() {
+	for {
+		select {
+		case req := <-r.feResizeReqCh:
+			req.done <- r.executeFrontendAndPTYResize(req)
+		default:
+			return
+		}
+	}
+}
+
 // Read 向前端 mygo 连续供应终端输出流：
 //   - 优先排空注入缓冲（退出横幅或热重启 DECSTR 清理序列）；
+//   - 绑定 FrontendTerminalResizer 后，在本协程内原子处理缩放请求，确保零字节交错与零回滚历史断层；
 //   - 底层连接退出时在保活模式下绝不返回 EOF，阻塞等待 Restart() 或 Close()；
 //   - 每次读取的真实 PTY 字节同步经过已启用的旁路钩子（Sniffer / DebugTap / StreamLogger / OutputWatcher）。
 func (r *ReconnectableConn) Read(p []byte) (int, error) {
@@ -343,11 +519,46 @@ func (r *ReconnectableConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	r.readerStarted.Store(true)
 
 	for {
+		r.drainPendingFrontendResize()
+
+		if len(r.pumpPending) > 0 {
+			n := copy(p, r.pumpPending)
+			r.pumpPending = r.pumpPending[n:]
+			if len(r.pumpPending) == 0 {
+				buf := r.pumpPendBuf
+				pendErr := r.pumpPendErr
+				pendGen := r.pumpPendGen
+				pendConn := r.pumpPendConn
+				pendExit := r.pumpPendExitF
+				r.pumpPendBuf = nil
+				r.pumpPendErr = nil
+				r.pumpPendConn = nil
+				r.pumpPendExitF = nil
+				if r.pump != nil && buf != nil {
+					select {
+					case r.pump.recycle <- buf:
+					default:
+					}
+				}
+				r.dispatchReadHooks(p[:n])
+				if pendErr != nil {
+					r.stopReadPump()
+					r.processExitTransition(pendGen, pendConn, pendExit)
+				}
+				return n, nil
+			}
+			r.dispatchReadHooks(p[:n])
+			return n, nil
+		}
+
 		r.mu.Lock()
 		if r.closed {
 			r.mu.Unlock()
+			r.stopReadPump()
+			r.markReaderDone()
 			return 0, io.EOF
 		}
 		if len(r.injectedBuf) > 0 {
@@ -361,6 +572,8 @@ func (r *ReconnectableConn) Read(p []byte) (int, error) {
 		}
 		if r.eofReached {
 			r.mu.Unlock()
+			r.stopReadPump()
+			r.markReaderDone()
 			return 0, io.EOF
 		}
 		state := r.state
@@ -371,53 +584,138 @@ func (r *ReconnectableConn) Read(p []byte) (int, error) {
 
 		switch state {
 		case reconnectStateInit:
+			if r.waitInitialResizeIfNeeded() {
+				r.stopReadPump()
+				r.markReaderDone()
+				return 0, io.EOF
+			}
 			if err := r.ensureInitialStarted(); err != nil {
 				r.mu.Lock()
 				closedOrEOF := r.closed || r.eofReached
 				r.mu.Unlock()
 				if closedOrEOF {
+					r.stopReadPump()
+					r.markReaderDone()
 					return 0, io.EOF
 				}
 			}
 			continue
 
 		case reconnectStateExited:
+			r.stopReadPump()
 			select {
+			case req := <-r.feResizeReqCh:
+				req.done <- r.executeFrontendAndPTYResize(req)
+				continue
 			case <-r.wakeCh:
 				continue
 			case <-r.closeCh:
+				r.markReaderDone()
 				return 0, io.EOF
 			}
 
 		case reconnectStateClosed:
+			r.stopReadPump()
+			r.markReaderDone()
 			return 0, io.EOF
 
 		case reconnectStateRunning:
 			if cur == nil {
+				r.stopReadPump()
 				if r.processExitTransition(gen, nil, exitFn) {
+					r.markReaderDone()
 					return 0, io.EOF
 				}
 				continue
 			}
-			n, err := cur.Read(p)
-			if n > 0 {
-				r.dispatchReadHooks(p[:n])
+			if r.frontendResizer.Load() == nil {
+				r.stopReadPump()
+				n, err := cur.Read(p)
+				if n > 0 {
+					r.dispatchReadHooks(p[:n])
+					if err != nil {
+						r.processExitTransition(gen, cur, exitFn)
+					}
+					return n, nil
+				}
 				if err != nil {
-					r.processExitTransition(gen, cur, exitFn)
-				}
-				return n, nil
-			}
-			if err != nil {
-				if r.processExitTransition(gen, cur, exitFn) {
-					return 0, io.EOF
+					if r.processExitTransition(gen, cur, exitFn) {
+						r.markReaderDone()
+						return 0, io.EOF
+					}
+					continue
 				}
 				continue
+			}
+
+			if r.pump == nil || r.pump.conn != cur || r.pump.gen != gen {
+				r.stopReadPump()
+				r.pump = startConnReadPump(cur, gen, r.closeCh)
+			}
+			pump := r.pump
+			select {
+			case req := <-r.feResizeReqCh:
+				req.done <- r.executeFrontendAndPTYResize(req)
+				continue
+			case <-r.wakeCh:
+				continue
+			case <-r.closeCh:
+				r.stopReadPump()
+				r.markReaderDone()
+				return 0, io.EOF
+			case item, ok := <-pump.ch:
+				r.drainPendingFrontendResize()
+				if !ok {
+
+					r.stopReadPump()
+					if r.processExitTransition(gen, cur, exitFn) {
+						r.markReaderDone()
+						return 0, io.EOF
+					}
+					continue
+				}
+				if len(item.data) > 0 {
+					data := item.data
+					bufToRecycle := item.buf
+					n := copy(p, data)
+					if n < len(data) {
+						r.pumpPending = data[n:]
+						r.pumpPendBuf = bufToRecycle
+						r.pumpPendErr = item.err
+						r.pumpPendGen = gen
+						r.pumpPendConn = cur
+						r.pumpPendExitF = exitFn
+						r.dispatchReadHooks(p[:n])
+						return n, nil
+					}
+					if bufToRecycle != nil {
+						select {
+						case pump.recycle <- bufToRecycle:
+						default:
+						}
+					}
+					r.dispatchReadHooks(p[:n])
+					if item.err != nil {
+						r.stopReadPump()
+						r.processExitTransition(gen, cur, exitFn)
+					}
+					return n, nil
+				}
+				if item.err != nil {
+					r.stopReadPump()
+					if r.processExitTransition(gen, cur, exitFn) {
+						r.markReaderDone()
+						return 0, io.EOF
+					}
+					continue
+				}
 			}
 		}
 	}
 }
 
 // Write 将前端输入写入底层 PTY：
+//   - 首先拦截内部光标探针（\x1b[row;colR）应答，避免泄漏到 PTY 或触发只读提示；
 //   - 若处于只读模式，立即丢弃写入并触发 OnReadOnlyBlocked 回调；
 //   - 若处于进程退出后的保活等待态，静默丢弃按键避免前端误判连接损坏；
 //   - 写入成功后零阻塞镜像至 DebugTapPipe。
@@ -483,21 +781,114 @@ func (r *ReconnectableConn) Resize(cols, rows int) error {
 	if r == nil {
 		return nil
 	}
+	if r.frontendResizer.Load() != nil {
+		return r.ResizePixels(cols, rows, 0, 0)
+	}
 	nextCols := max(1, cols)
 	nextRows := max(1, rows)
 
 	r.mu.Lock()
-	r.cols = nextCols
-	r.rows = nextRows
+	waitInit := r.state == reconnectStateInit && r.waitForResize > 0
+	if !waitInit || (nextCols >= 10 && nextRows >= 2) {
+		r.cols = nextCols
+		r.rows = nextRows
+	}
+	shouldWakeResize := waitInit && !r.initialResized && nextCols >= 10 && nextRows >= 2
+	if shouldWakeResize {
+		r.initialResized = true
+	}
 	cur := r.curConn
 	closed := r.closed
 	r.mu.Unlock()
+
+	if shouldWakeResize {
+		select {
+		case r.resizeCh <- struct{}{}:
+		default:
+		}
+	}
 
 	if closed || cur == nil {
 		return nil
 	}
 	if resizer, ok := cur.(interface{ Resize(int, int) error }); ok {
 		return resizer.Resize(nextCols, nextRows)
+	}
+	return nil
+}
+
+// ResizePixels 实现 MyGo Options.ResizeByConn 协同缩放接口：
+// 绑定 FrontendTerminalResizer 后，将缩放请求投递至 Read 协程原子执行「前端无拉回缩放 + 底层 ConPTY 缩放」。
+func (r *ReconnectableConn) ResizePixels(cols, rows, cellWidth, cellHeight int) error {
+	if r == nil {
+		return nil
+	}
+	if r.frontendResizer.Load() == nil {
+		r.mu.Lock()
+		r.feCellW, r.feCellH = cellWidth, cellHeight
+		r.mu.Unlock()
+		return r.Resize(cols, rows)
+	}
+	req := feResizeReq{
+		cols:  max(1, cols),
+		rows:  max(1, rows),
+		cellW: cellWidth,
+		cellH: cellHeight,
+		done:  make(chan error, 1),
+	}
+	if !r.readerStarted.Load() {
+		return r.executeFrontendAndPTYResize(req)
+	}
+	select {
+	case r.feResizeReqCh <- req:
+		select {
+		case err := <-req.done:
+			return err
+		case <-r.readerDoneCh:
+			return nil
+		case <-r.closeCh:
+			return nil
+		}
+	case <-r.readerDoneCh:
+		return r.executeFrontendAndPTYResize(req)
+	case <-r.closeCh:
+		return nil
+	}
+}
+
+func (r *ReconnectableConn) executeFrontendAndPTYResize(req feResizeReq) error {
+	nextCols := max(1, req.cols)
+	nextRows := max(1, req.rows)
+	cellW, cellH := req.cellW, req.cellH
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	waitInit := r.state == reconnectStateInit && r.waitForResize > 0
+	if !waitInit || (nextCols >= 10 && nextRows >= 2) {
+		r.cols = nextCols
+		r.rows = nextRows
+	}
+	if waitInit && !r.initialResized && nextCols >= 10 && nextRows >= 2 {
+		r.initialResized = true
+	}
+	cur := r.curConn
+	r.mu.Unlock()
+
+	if feBox := r.frontendResizer.Load(); feBox != nil && feBox.fe != nil {
+		feBox.fe.ResizePixels(nextCols, nextRows, cellW, cellH)
+		r.mu.Lock()
+		r.feCols, r.feRows = nextCols, nextRows
+		r.feCellW, r.feCellH = cellW, cellH
+		r.mu.Unlock()
+	}
+
+	if cur != nil {
+		if resizer, ok := cur.(interface{ Resize(int, int) error }); ok {
+			return resizer.Resize(nextCols, nextRows)
+		}
 	}
 	return nil
 }
@@ -603,6 +994,42 @@ func (r *ReconnectableConn) Close() error {
 		}
 	})
 	return closeErr
+}
+
+func (r *ReconnectableConn) waitInitialResizeIfNeeded() bool {
+	r.mu.Lock()
+	wait := r.waitForResize
+	need := wait > 0 && r.state == reconnectStateInit && !r.initialResized && !r.closed && !r.eofReached
+	r.mu.Unlock()
+	if !need {
+		return false
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		select {
+		case req := <-r.feResizeReqCh:
+			req.done <- r.executeFrontendAndPTYResize(req)
+			r.mu.Lock()
+			done := r.initialResized || r.closed || r.eofReached
+			closed := r.closed || r.eofReached
+			r.mu.Unlock()
+			if done {
+				return closed
+			}
+		case <-r.resizeCh:
+			return false
+		case <-r.wakeCh:
+			return false
+		case <-r.closeCh:
+			return true
+		case <-timer.C:
+			r.mu.Lock()
+			r.initialResized = true
+			r.mu.Unlock()
+			return false
+		}
+	}
 }
 
 func (r *ReconnectableConn) ensureInitialStarted() error {

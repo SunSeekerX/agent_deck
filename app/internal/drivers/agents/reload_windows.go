@@ -32,28 +32,41 @@ var (
 	enumCloseCB   uintptr
 )
 
-// OpenInExplorer 在 Windows 资源管理器中打开目录或定位高亮指定文件（非阻塞）
-func OpenInExplorer(path string) error {
+func cleanExplorerPath(path string) string {
 	trimmed := strings.TrimSpace(path)
-	if trimmed == "" {
-		return fmt.Errorf("目标路径不能为空")
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		trimmed = trimmed[1 : len(trimmed)-1]
 	}
-	clean := filepath.Clean(trimmed)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.Clean(trimmed)
+}
 
-	var cmdLine string
+func buildOpenInExplorerCmdLine(path string) (string, error) {
+	clean := cleanExplorerPath(path)
+	if clean == "" {
+		return "", fmt.Errorf("目标路径不能为空")
+	}
 	info, err := os.Stat(clean)
 	if err == nil {
 		if info.IsDir() {
-			cmdLine = fmt.Sprintf(`explorer.exe "%s"`, clean)
-		} else {
-			cmdLine = fmt.Sprintf(`explorer.exe /select,"%s"`, clean)
+			return fmt.Sprintf(`explorer.exe "%s"`, clean), nil
 		}
-	} else {
-		parent := findExistingAncestor(clean)
-		if parent == "" {
-			return fmt.Errorf("无法定位有效目录: %s", clean)
-		}
-		cmdLine = fmt.Sprintf(`explorer.exe "%s"`, parent)
+		return fmt.Sprintf(`explorer.exe /select,"%s"`, clean), nil
+	}
+	parent := findExistingAncestor(clean)
+	if parent == "" {
+		return "", fmt.Errorf("无法定位有效目录: %s", clean)
+	}
+	return fmt.Sprintf(`explorer.exe "%s"`, parent), nil
+}
+
+// OpenInExplorer 在 Windows 资源管理器中打开目录或定位高亮指定文件（非阻塞）
+func OpenInExplorer(path string) error {
+	cmdLine, err := buildOpenInExplorerCmdLine(path)
+	if err != nil {
+		return err
 	}
 
 	cmd := exec.Command("explorer.exe")

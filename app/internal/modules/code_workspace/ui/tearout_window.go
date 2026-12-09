@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"sort"
 
-	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
 	"github.com/egoist/mygo"
@@ -304,77 +303,60 @@ func (m *Module) renderWorkspaceTearOutWindow(entry *wsTearOutEntry) {
 		return
 	}
 	sess := entry.Session
-	cfg := m.cfg()
-	dark := m.cachedThemeDark
-	switch cfg.Appearance() {
-	case appcfg.AppearanceLight:
-		dark = false
-	case appcfg.AppearanceDark:
-		dark = true
-	default:
-		if c != nil {
-			dark = ui.Untrack(func() bool {
-				if th := c.Theme(); th != nil {
-					return th.Dark
-				}
-				return dark
-			})
-		}
-	}
-	p := uikit.PaletteForOptions(cfg.NormalizedThemePreset(), dark, cfg.EffectiveThemeBrightness())
-	p.FontScale, p.FontWeight = cfg.EffectiveFontScale(), cfg.EffectiveFontWeight()
-	p.MonoFont, p.MonoFontWeight = uikit.EffectiveMonoFontFamily(cfg.MonoFontFamily), cfg.EffectiveMonoFontWeight()
-	if c != nil {
-		uiFont := uikit.EffectiveUIFontFamilyForLocale(cfg.NormalizedFontStyle(), cfg.CustomFontFamily, i18n.Active())
-		c.SetTheme(uikit.BuildUIThemeWithOptions(p, uiFont, p.FS(12)))
-		c.SetMenuPresentation(ui.PopoverMenus)
-	}
+	palMemo := uikit.BindSecondaryWindowChrome(c, m.cfg, &m.termRev)
+	pInit := ui.Untrack(palMemo.Get)
 
-	ui.Column().Key("cws-tearout-"+sess.ID).Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.Canvas)).Children(func() {
-		ui.Row().Unselectable().Style(
-			style.Height(36), style.NoShrink(true), style.Padding(0, 10), style.Gap(6),
-			style.Background(p.Card), style.BorderColor(p.Divider), style.Align(style.Center),
-			style.BorderWidth(0, 0, 1, 0),
-		).DragWindow().Children(func() {
-			if isSessionWSL(sess) {
-				uikit.RenderTinyTag(p, p.CyanSoft, p.Cyan, "WSL")
-			} else {
-				uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, "Win")
-			}
-			ui.Text(func() string {
-				m.termRev.Track()
-				return sess.displayTitle()
-			}).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.SingleLine(true))
-
-			ui.Text(func() string {
-				m.termRev.Track()
-				if ap := sess.activePane(); ap != nil {
-					return ap.currentDir()
+	ui.Column().Key("cws-tearout-"+sess.ID).Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(func() style.Color {
+		return palMemo.Get().Canvas
+	})).Children(func() {
+		ui.DynamicOn(palMemo.Get, func(p uikit.Palette) {
+			ui.Row().Unselectable().Style(
+				style.Height(36), style.NoShrink(true), style.Padding(0, 10), style.Gap(6),
+				style.Background(p.Card), style.BorderColor(p.Divider), style.Align(style.Center),
+				style.BorderWidth(0, 0, 1, 0),
+			).DragWindow().Children(func() {
+				if isSessionWSL(sess) {
+					uikit.RenderTinyTag(p, p.CyanSoft, p.Cyan, "WSL")
+				} else {
+					uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, "Win")
 				}
-				return ""
-			}).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.TextColor(p.TextMuted), style.Grow(1), style.MinWidth(0), style.SingleLine(true)).Direction(ui.LeftToRight)
+				ui.Text(func() string {
+					m.termRev.Track()
+					return sess.displayTitle()
+				}).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.SingleLine(true))
 
-			ui.DynamicOn(func() bool {
-				m.termRev.Track()
-				return entry.Pinned
-			}, func(pinned bool) {
-				pinLbl := i18n.T("t_term_tearout_pin")
-				if pinned {
-					pinLbl = i18n.T("t_term_tearout_pinned")
-				}
-				uikit.RenderPillButton(p, "cws-to-pin-"+sess.ID, uikit.IconPin, pinLbl, pinned, func() {
-					m.ToggleWorkspaceTearOutPinned(sess.ID)
+				ui.Text(func() string {
+					m.termRev.Track()
+					if ap := sess.activePane(); ap != nil {
+						return ap.currentDir()
+					}
+					return ""
+				}).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.TextColor(p.TextMuted), style.Grow(1), style.MinWidth(0), style.SingleLine(true)).Direction(ui.LeftToRight)
+
+				ui.DynamicOn(func() bool {
+					m.termRev.Track()
+					return entry.Pinned
+				}, func(pinned bool) {
+					pinLbl := i18n.T("t_term_tearout_pin")
+					if pinned {
+						pinLbl = i18n.T("t_term_tearout_pinned")
+					}
+					uikit.RenderPillButton(p, "cws-to-pin-"+sess.ID, uikit.IconPin, pinLbl, pinned, func() {
+						m.ToggleWorkspaceTearOutPinned(sess.ID)
+					})
 				})
-			})
 
-			uikit.RenderPrimaryAction(p, "cws-to-reattach-"+sess.ID, uikit.IconMonitor, i18n.T("t_term_act_reattach_main"), func() {
-				m.ReattachWorkspaceSession(sess.ID)
+				uikit.RenderPrimaryAction(p, "cws-to-reattach-"+sess.ID, uikit.IconMonitor, i18n.T("t_term_act_reattach_main"), func() {
+					m.ReattachWorkspaceSession(sess.ID)
+				})
 			})
 		})
 
-		ui.Box().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Background(m.activeTerminalBackground(p.Dark)), style.Overflow(style.Clip)).Children(func() {
+		ui.Box().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Background(func() style.Color {
+			return m.activeTerminalBackground(palMemo.Get().Dark)
+		}), style.Overflow(style.Clip)).Children(func() {
 			if sess.Root != nil {
-				m.renderTerminalSplitNode(p, sess, sess.Root)
+				m.renderTerminalSplitNode(pInit, sess, sess.Root)
 			}
 		})
 	})

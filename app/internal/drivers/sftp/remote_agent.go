@@ -15,6 +15,7 @@ import (
 	"agent_deck/internal/core/env"
 	"agent_deck/internal/core/model"
 	"agent_deck/internal/drivers/agents"
+	codexdriver "agent_deck/internal/drivers/agents/codex"
 	"agent_deck/internal/drivers/ssh"
 	"agent_deck/internal/kit/formats"
 	"github.com/BurntSushi/toml"
@@ -47,6 +48,8 @@ const (
 	remoteSessionMaxPerAgent  = 60
 	remoteSessionSFTPMaxFiles = 60
 	remoteSessionSFTPMaxDepth = 4
+	remoteSessionWindowBytes  = 256 * 1024
+	remoteSessionBatchLimit   = 2 * remoteSessionMaxPerAgent * (2*remoteSessionWindowBytes + 16*1024)
 )
 
 // FormatRemoteURI 拼装远端文件 URI
@@ -525,43 +528,113 @@ func runRemoteSessionsBatchCmd(ctx context.Context, lease *sshcore.Lease, homeDi
 	if lease == nil || lease.IsClosed() {
 		return "", false
 	}
-	claudeRoot := shellPathExpr(path.Join(homeDir, ".claude/projects"))
-	codexRoot := shellPathExpr(path.Join(homeDir, ".codex/sessions"))
-	// 单次 SSH exec 批量扫描 Claude 与 Codex JSONL：兼容 GNU/BSD stat，并截取首行摘要
-	script := fmt.Sprintf(
-		`echo __SESS_OK__; `+
-			`scan_root() { `+
-			`ag="$1"; root="$2"; [ -d "$root" ] || return 0; `+
-			`find "$root" -maxdepth %d -type f -name '*.jsonl' 2>/dev/null | head -n %d | while IFS= read -r f; do `+
-			`st=$(stat -c '%%s	%%Y' "$f" 2>/dev/null || stat -f '%%z	%%m' "$f" 2>/dev/null || echo '0	0'); `+
-			`ln=$(head -n 1 "$f" 2>/dev/null | tr '\r\n\t' '   ' | cut -c 1-512); `+
-			`printf '%%s\t%%s\t%%s\t%%s\n' "$ag" "$f" "$st" "$ln"; `+
-			`done; }; `+
-			`scan_root claude %s; scan_root codex %s`,
-		remoteSessionSFTPMaxDepth,
-		remoteSessionMaxPerAgent,
-		claudeRoot,
-		codexRoot,
-	)
-	stdout, _, err := runAuxCommandLimited(ctx, lease, script, 2*1024*1024, 32*1024)
+	stdout, _, err := runAuxCommandLimited(ctx, lease, remoteSessionsBatchScript(homeDir), remoteSessionBatchLimit, 32*1024)
 	text := string(stdout)
-	if err != nil && !strings.Contains(text, "__SESS_OK__") {
-		return "", false
-	}
-	if !strings.Contains(text, "__SESS_OK__") {
+	if err != nil || !strings.HasSuffix(strings.TrimSpace(text), "__SESS_DONE__") {
 		return "", false
 	}
 	return text, true
 }
 
-// parseRemoteSessionsBatchOutput 解析远端批处理脚本输出的 TAB 分隔会话清单，产出带 EnvID="ssh:<hostID>" 的 SessionMeta
+func remoteSessionsBatchScript(homeDir string) string {
+	claudeRoot := shellPathExpr(path.Join(homeDir, ".claude/projects"))
+	codexRoot := shellPathExpr(path.Join(homeDir, ".codex/sessions"))
+	return fmt.Sprintf(
+		`echo __SESS_OK_V2__; `+
+			`scan_root() { `+
+			`ag="$1"; root="$2"; [ -d "$root" ] || return 0; `+
+			`find "$root" -maxdepth %d -type f -name '*.jsonl' 2>/dev/null | head -n %d | while IFS= read -r f; do `+
+			`st=$(stat -c '%%s	%%Y' "$f" 2>/dev/null || stat -f '%%z	%%m' "$f" 2>/dev/null || echo '0	0'); `+
+			`printf 'FILE\t%%s\t%%s\t%%s\n' "$ag" "$f" "$st"; `+
+			`head -c %d "$f" 2>/dev/null | head -n 30 | while IFS= read -r hl || [ -n "$hl" ]; do [ -n "$hl" ] && printf 'HEAD\t%%s\n' "$hl"; done; `+
+			`tail -c %d "$f" 2>/dev/null | tail -n 50 | while IFS= read -r tl || [ -n "$tl" ]; do [ -n "$tl" ] && printf 'TAIL\t%%s\n' "$tl"; done; `+
+			`echo END; `+
+			`done; }; `+
+			`scan_root claude %s; scan_root codex %s; echo __SESS_DONE__`,
+		remoteSessionSFTPMaxDepth,
+		remoteSessionMaxPerAgent,
+		remoteSessionWindowBytes,
+		remoteSessionWindowBytes,
+		claudeRoot,
+		codexRoot,
+	)
+}
+
+// parseRemoteSessionsBatchOutput 解析远端批处理脚本输出的会话清单（同时兼容 V2 首尾行帧与 V1 单行 TAB 格式），产出带 EnvID="ssh:<hostID>" 的 SessionMeta
 func parseRemoteSessionsBatchOutput(raw, hostID, envLabel string) []model.SessionMeta {
 	if strings.TrimSpace(raw) == "" || strings.TrimSpace(hostID) == "" {
 		return nil
 	}
 	out := make([]model.SessionMeta, 0, 16)
 	seen := make(map[string]bool, 16)
-	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+
+	if strings.Contains(raw, "__SESS_OK_V2__") {
+		var (
+			inFile     bool
+			agentID    string
+			remotePath string
+			size       int64
+			mtimeSec   int64
+			headLines  []string
+			tailLines  []string
+		)
+		flush := func() {
+			if !inFile || remotePath == "" || seen[remotePath] {
+				inFile = false
+				return
+			}
+			seen[remotePath] = true
+			out = append(out, buildRemoteSessionMetaFromLines(agentID, hostID, envLabel, remotePath, size, mtimeSec*1000, headLines, tailLines))
+			inFile = false
+			headLines = nil
+			tailLines = nil
+		}
+		for _, line := range lines {
+			if line == "" || line == "__SESS_OK_V2__" || line == "__SESS_OK__" {
+				continue
+			}
+			switch {
+			case strings.HasPrefix(line, "FILE\t"):
+				flush()
+				parts := strings.SplitN(line, "\t", 5)
+				if len(parts) < 5 {
+					continue
+				}
+				ag := strings.ToLower(strings.TrimSpace(parts[1]))
+				rp := strings.TrimSpace(parts[2])
+				if (ag != "claude" && ag != "codex") || rp == "" {
+					continue
+				}
+				inFile = true
+				agentID = ag
+				remotePath = rp
+				size, _ = strconv.ParseInt(strings.TrimSpace(parts[3]), 10, 64)
+				mtimeSec, _ = strconv.ParseInt(strings.TrimSpace(parts[4]), 10, 64)
+				headLines = nil
+				tailLines = nil
+			case strings.HasPrefix(line, "HEAD\t"):
+				if inFile {
+					if ln := strings.TrimSpace(strings.TrimPrefix(line, "HEAD\t")); ln != "" {
+						headLines = append(headLines, ln)
+					}
+				}
+			case strings.HasPrefix(line, "TAIL\t"):
+				if inFile {
+					if ln := strings.TrimSpace(strings.TrimPrefix(line, "TAIL\t")); ln != "" {
+						tailLines = append(tailLines, ln)
+					}
+				}
+			case line == "END":
+				flush()
+			}
+		}
+		flush()
+		sortRemoteSessionMetas(out)
+		return out
+	}
+
+	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" || line == "__SESS_OK__" {
 			continue
@@ -627,8 +700,8 @@ func discoverRemoteSessionsViaSFTP(ctx context.Context, cli *sftp.Client, hostID
 			if !strings.HasSuffix(strings.ToLower(name), ".jsonl") {
 				continue
 			}
-			firstLine := readRemoteFirstLineSFTP(cli, full, 2048)
-			meta := buildRemoteSessionMeta(agentID, hostID, env.Label, full, info.Size(), info.ModTime().UnixMilli(), firstLine)
+			headLines, tailLines := readRemoteHeadTailLinesSFTP(cli, full, info.Size(), remoteSessionWindowBytes)
+			meta := buildRemoteSessionMetaFromLines(agentID, hostID, env.Label, full, info.Size(), info.ModTime().UnixMilli(), headLines, tailLines)
 			out = append(out, meta)
 		}
 	}
@@ -639,27 +712,54 @@ func discoverRemoteSessionsViaSFTP(ctx context.Context, cli *sftp.Client, hostID
 	return out
 }
 
-func readRemoteFirstLineSFTP(cli *sftp.Client, remotePath string, maxBytes int64) string {
+func readRemoteHeadTailLinesSFTP(cli *sftp.Client, remotePath string, fileSize, windowBytes int64) ([]string, []string) {
 	f, err := cli.Open(remotePath)
 	if err != nil {
-		return ""
+		return nil, nil
 	}
 	defer func() { _ = f.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(f, maxBytes))
-	if err != nil || len(raw) == 0 {
-		return ""
-	}
-	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
-	for _, ln := range strings.Split(text, "\n") {
-		t := strings.TrimSpace(ln)
-		if t != "" {
-			return t
+	splitNonEmpty := func(raw []byte, dropFirstPartial bool) []string {
+		text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		parts := strings.Split(text, "\n")
+		if dropFirstPartial && len(parts) > 1 {
+			parts = parts[1:]
 		}
+		out := make([]string, 0, len(parts))
+		for _, ln := range parts {
+			if t := strings.TrimSpace(ln); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out
 	}
-	return ""
+	headRaw, err := io.ReadAll(io.LimitReader(f, windowBytes))
+	if err != nil || len(headRaw) == 0 {
+		return nil, nil
+	}
+	headLines := splitNonEmpty(headRaw, false)
+	if fileSize <= windowBytes {
+		return headLines, headLines
+	}
+	tailStart := max(int64(0), fileSize-windowBytes-1)
+	if _, serr := f.Seek(tailStart, io.SeekStart); serr != nil {
+		return headLines, nil
+	}
+	tailRaw, terr := io.ReadAll(io.LimitReader(f, windowBytes+1))
+	if terr != nil || len(tailRaw) == 0 {
+		return headLines, nil
+	}
+	return headLines, splitNonEmpty(tailRaw, tailStart > 0)
 }
 
 func buildRemoteSessionMeta(agentID, hostID, envLabel, remotePath string, size, mtimeMs int64, firstLine string) model.SessionMeta {
+	var lines []string
+	if strings.TrimSpace(firstLine) != "" {
+		lines = []string{firstLine}
+	}
+	return buildRemoteSessionMetaFromLines(agentID, hostID, envLabel, remotePath, size, mtimeMs, lines, lines)
+}
+
+func buildRemoteSessionMetaFromLines(agentID, hostID, envLabel, remotePath string, size, mtimeMs int64, headLines, tailLines []string) model.SessionMeta {
 	envID := "ssh:" + hostID
 	agentName := "Claude Code"
 	format := "claude-jsonl"
@@ -674,33 +774,45 @@ func buildRemoteSessionMeta(agentID, hostID, envLabel, remotePath string, size, 
 		sessionID = baseName
 	}
 
-	title, summary, projectDir, modelName, parsedID, parsedTS := parseRemoteSessionFirstLine(agentID, firstLine)
-	if parsedID != "" {
-		sessionID = parsedID
+	parsed := parseRemoteSessionLines(agentID, headLines, tailLines)
+	if parsed.sessionID != "" {
+		sessionID = parsed.sessionID
 	}
+	projectDir := parsed.projectDir
 	if projectDir == "" {
 		parent := path.Base(path.Dir(remotePath))
 		if parent != "" && parent != "." && parent != "/" && parent != "projects" && parent != "sessions" {
 			projectDir = parent
 		}
 	}
+	title := parsed.title
+	if title == "" && parsed.firstUser != "" {
+		title = truncateRemoteRunes(parsed.firstUser, 72)
+	}
 	if title == "" {
-		if summary != "" {
-			title = truncateRemoteRunes(summary, 72)
+		if parsed.summary != "" {
+			title = truncateRemoteRunes(parsed.summary, 72)
 		} else if projectDir != "" {
 			title = path.Base(strings.TrimRight(projectDir, "/")) + " · " + truncateRemoteRunes(sessionID, 12)
 		} else {
 			title = agentName + " · " + truncateRemoteRunes(sessionID, 16)
 		}
 	}
+	summary := parsed.summary
+	if summary == "" {
+		summary = parsed.firstUser
+	}
 	if summary == "" {
 		summary = title
 	}
 	createdAt := mtimeMs
-	if parsedTS > 0 {
-		createdAt = parsedTS
+	if parsed.createdAt > 0 {
+		createdAt = parsed.createdAt
 	}
 	lastActive := mtimeMs
+	if parsed.lastActiveAt > lastActive {
+		lastActive = parsed.lastActiveAt
+	}
 	if lastActive <= 0 {
 		lastActive = createdAt
 	}
@@ -708,38 +820,114 @@ func buildRemoteSessionMeta(agentID, hostID, envLabel, remotePath string, size, 
 	resumeCmd := buildRemoteResumeCommand(agentID, sessionID)
 
 	return model.SessionMeta{
-		Key:           fmt.Sprintf("%s:%s:%s", envID, agentID, sessionID),
-		AgentID:       agentID,
-		AgentName:     agentName,
-		EnvID:         envID,
-		EnvLabel:      envLabel,
-		SessionID:     sessionID,
-		Title:         truncateRemoteRunes(title, 96),
-		Summary:       truncateRemoteRunes(summary, 180),
-		ProjectDir:    projectDir,
-		Model:         modelName,
-		CreatedAt:     createdAt,
-		LastActiveAt:  lastActive,
-		SourcePath:    FormatRemoteURI(hostID, remotePath),
-		SourceSize:    size,
-		SourceMtime:   mtimeMs,
-		ResumeCommand: resumeCmd,
-		Format:        format,
+		Key:             fmt.Sprintf("%s:%s:%s", envID, agentID, sessionID),
+		AgentID:         agentID,
+		AgentName:       agentName,
+		EnvID:           envID,
+		EnvLabel:        envLabel,
+		SessionID:       sessionID,
+		Title:           truncateRemoteRunes(title, 96),
+		Summary:         truncateRemoteRunes(summary, 180),
+		FirstMessage:    truncateRemoteRunes(parsed.firstUser, 160),
+		LastMessage:     truncateRemoteRunes(parsed.lastMsg, 160),
+		LastMessageRole: parsed.lastRole,
+		EndStatus:       parsed.endStatus,
+		ProjectDir:      projectDir,
+		Model:           parsed.model,
+		CreatedAt:       createdAt,
+		LastActiveAt:    lastActive,
+		SourcePath:      FormatRemoteURI(hostID, remotePath),
+		SourceSize:      size,
+		SourceMtime:     mtimeMs,
+		ResumeCommand:   resumeCmd,
+		Format:          format,
+		MetaVersion:     model.CurrentSessionMetaVersion,
 	}
 }
 
-func parseRemoteSessionFirstLine(agentID, line string) (title, summary, projectDir, model, sessionID string, tsMs int64) {
-	trimmed := strings.TrimSpace(line)
-	if trimmed == "" {
-		return
-	}
-	var obj map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
-		// 非 JSON 文本或首行被截断时仍保留轻量可读摘要
-		summary = truncateRemoteRunes(trimmed, 160)
-		return
-	}
+type remoteSessionParsed struct {
+	title        string
+	summary      string
+	firstUser    string
+	lastMsg      string
+	lastRole     string
+	endStatus    string
+	projectDir   string
+	model        string
+	sessionID    string
+	createdAt    int64
+	lastActiveAt int64
+}
 
+func remoteExtractText(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case []any:
+		var parts []string
+		for _, item := range x {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			typ, _ := m["type"].(string)
+			if typ == "text" || typ == "input_text" || typ == "output_text" || typ == "" {
+				if t, ok := m["text"].(string); ok && strings.TrimSpace(t) != "" {
+					parts = append(parts, strings.TrimSpace(t))
+				}
+			}
+		}
+		return strings.TrimSpace(strings.Join(parts, " "))
+	default:
+		return ""
+	}
+}
+
+func isRemoteInjectedUserPrompt(text string) bool {
+	t := strings.TrimSpace(text)
+	if t == "" {
+		return true
+	}
+	lower := strings.ToLower(t)
+	for _, pfx := range []string{
+		"<environment_context>",
+		"<instructions>",
+		"<permissions instructions>",
+		"<collaboration_mode>",
+		"<turn_aborted>",
+		"<system-reminder>",
+		"<local-command-",
+		"<command-name>",
+		"<ide_",
+		"# agents.md",
+		"[request interrupted",
+	} {
+		if strings.HasPrefix(lower, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func remoteNormalizeStopStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "end_turn", "stop", "stop_sequence", "final_answer", "done":
+		return model.SessionStatusCompleted
+	case "tool_use", "tool_calls", "function_call":
+		return model.SessionStatusToolPending
+	case "max_tokens", "length", "max_output_tokens":
+		return model.SessionStatusMaxTokens
+	case "interrupted", "cancelled", "canceled", "aborted", "user_cancelled":
+		return model.SessionStatusInterrupted
+	case "error", "failed", "invalid":
+		return model.SessionStatusError
+	default:
+		return model.SessionStatusUnknown
+	}
+}
+
+func parseRemoteSessionLines(agentID string, headLines, tailLines []string) remoteSessionParsed {
+	var out remoteSessionParsed
 	pickStr := func(m map[string]any, keys ...string) string {
 		for _, k := range keys {
 			if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
@@ -760,59 +948,411 @@ func parseRemoteSessionFirstLine(agentID, line string) (title, summary, projectD
 		}
 		return 0
 	}
+	asBool := func(v any) bool {
+		b, _ := v.(bool)
+		return b
+	}
 
-	sessionID = pickStr(obj, "sessionId", "session_id", "id")
-	projectDir = pickStr(obj, "cwd", "projectDir", "project_dir")
-	model = pickStr(obj, "model")
-	title = pickStr(obj, "title", "summary")
-	tsMs = parseTS(pickStr(obj, "timestamp", "created_at", "createdAt"))
-
-	// Claude Code JSONL: message.content（字符串或 content block 数组）
-	if msgObj, ok := obj["message"].(map[string]any); ok {
-		if model == "" {
-			model = pickStr(msgObj, "model")
+	// 1. 头部扫描：提取元数据与真实用户首句（绝不把 session_meta.instructions 等系统元数据当成第一句话）
+	for _, rawLine := range headLines {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
+			continue
 		}
-		if s, ok := msgObj["content"].(string); ok && strings.TrimSpace(s) != "" {
-			summary = strings.TrimSpace(s)
-		} else if blocks, ok := msgObj["content"].([]any); ok {
-			for _, b := range blocks {
-				if bm, ok := b.(map[string]any); ok {
-					if txt := pickStr(bm, "text"); txt != "" {
-						summary = txt
-						break
+		var obj map[string]any
+		if json.Unmarshal([]byte(trimmed), &obj) != nil {
+			continue
+		}
+		if out.sessionID == "" {
+			out.sessionID = pickStr(obj, "sessionId", "session_id", "id")
+		}
+		if out.projectDir == "" {
+			out.projectDir = pickStr(obj, "cwd", "projectDir", "project_dir")
+		}
+		if out.model == "" {
+			out.model = pickStr(obj, "model")
+		}
+		if out.title == "" {
+			out.title = pickStr(obj, "customTitle", "title", "summary")
+		}
+		if ts := parseTS(pickStr(obj, "timestamp", "created_at", "createdAt")); ts > 0 {
+			if out.createdAt == 0 || ts < out.createdAt {
+				out.createdAt = ts
+			}
+			if ts > out.lastActiveAt {
+				out.lastActiveAt = ts
+			}
+		}
+
+		recType := pickStr(obj, "type")
+		if recType == "session_meta" {
+			if payload, ok := obj["payload"].(map[string]any); ok {
+				if out.sessionID == "" {
+					out.sessionID = pickStr(payload, "id", "session_id")
+				}
+				if out.projectDir == "" {
+					out.projectDir = pickStr(payload, "cwd", "workdir")
+				}
+				if out.model == "" {
+					out.model = pickStr(payload, "model")
+				}
+				if ts := parseTS(pickStr(payload, "timestamp")); ts > 0 && out.createdAt == 0 {
+					out.createdAt = ts
+				}
+			}
+			continue
+		}
+
+		if agentID == "codex" {
+			if payload, ok := obj["payload"].(map[string]any); ok {
+				if out.sessionID == "" {
+					out.sessionID = pickStr(payload, "id", "session_id")
+				}
+				if out.projectDir == "" {
+					out.projectDir = pickStr(payload, "cwd", "workdir")
+				}
+				if out.model == "" {
+					out.model = pickStr(payload, "model")
+				}
+				pType := pickStr(payload, "type")
+				if out.firstUser == "" {
+					if recType == "event_msg" && pType == "user_message" {
+						if txt := codexdriver.SessionPromptText(pickStr(payload, "message")); txt != "" {
+							out.firstUser = txt
+						}
+					} else if recType == "response_item" && pType == "message" && pickStr(payload, "role") == "user" {
+						if txt := codexdriver.SessionPromptText(remoteExtractText(payload["content"])); txt != "" {
+							out.firstUser = txt
+						}
+					}
+				}
+			}
+		} else {
+			if asBool(obj["isSidechain"]) || asBool(obj["isMeta"]) || asBool(obj["isCompactSummary"]) {
+				continue
+			}
+			if msgObj, ok := obj["message"].(map[string]any); ok {
+				if out.model == "" {
+					if m := pickStr(msgObj, "model"); m != "" && m != "<synthetic>" {
+						out.model = m
+					}
+				}
+				role := pickStr(msgObj, "role")
+				if role == "" {
+					role = recType
+				}
+				if role == "user" && out.firstUser == "" {
+					if txt := remoteExtractText(msgObj["content"]); !isRemoteInjectedUserPrompt(txt) {
+						out.firstUser = txt
 					}
 				}
 			}
 		}
 	}
 
-	// Codex CLI JSONL: payload.id / payload.cwd / payload.model / payload.instructions / payload.content
-	if payload, ok := obj["payload"].(map[string]any); ok {
-		if sessionID == "" {
-			sessionID = pickStr(payload, "id", "session_id")
+	// 2. 尾部逆序扫描：提取最新活跃时间、最后一句、角色与结束状态
+	decidedEnd := false
+	titleFound, pathFound := false, false
+	for i := len(tailLines) - 1; i >= 0; i-- {
+		trimmed := strings.TrimSpace(tailLines[i])
+		if trimmed == "" {
+			continue
 		}
-		if projectDir == "" {
-			projectDir = pickStr(payload, "cwd", "workdir")
+		var obj map[string]any
+		if json.Unmarshal([]byte(trimmed), &obj) != nil {
+			continue
 		}
-		if model == "" {
-			model = pickStr(payload, "model")
+		if ts := parseTS(pickStr(obj, "timestamp", "created_at", "createdAt")); ts > out.lastActiveAt {
+			out.lastActiveAt = ts
 		}
-		if tsMs == 0 {
-			tsMs = parseTS(pickStr(payload, "timestamp"))
+		recType := pickStr(obj, "type")
+		if recType == "custom-title" {
+			if ct := pickStr(obj, "customTitle"); ct != "" && !titleFound {
+				out.title = ct
+				titleFound = true
+			}
+			continue
 		}
-		if summary == "" {
-			summary = pickStr(payload, "summary", "title", "text", "instructions")
+		if recType == "relocated" {
+			if cwd := pickStr(obj, "relocatedCwd"); cwd != "" && !pathFound {
+				out.projectDir = cwd
+				pathFound = true
+			}
+			continue
+		}
+
+		if agentID == "codex" {
+			payload, ok := obj["payload"].(map[string]any)
+			if !ok {
+				continue
+			}
+			if recType == "turn_context" && out.model == "" {
+				out.model = pickStr(payload, "model")
+				continue
+			}
+			pType := pickStr(payload, "type")
+			switch recType {
+			case "event_msg":
+				switch pType {
+				case "turn_aborted":
+					reason := pickStr(payload, "reason")
+					if reason == "" {
+						reason = "interrupted"
+					}
+					if !decidedEnd {
+						out.endStatus = model.SessionStatusInterrupted
+						decidedEnd = true
+					}
+					if out.lastMsg == "" {
+						out.lastMsg = "Turn aborted: " + reason
+						out.lastRole = "system"
+					}
+				case "task_complete":
+					if !decidedEnd {
+						out.endStatus = model.SessionStatusCompleted
+						decidedEnd = true
+					}
+					if out.lastMsg == "" {
+						if txt := pickStr(payload, "last_agent_message"); txt != "" {
+							out.lastMsg = txt
+							out.lastRole = "assistant"
+						}
+					}
+				case "agent_message":
+					if txt := pickStr(payload, "message"); txt != "" {
+						if !decidedEnd {
+							out.endStatus = model.SessionStatusCompleted
+							decidedEnd = true
+						}
+						if out.lastMsg == "" {
+							out.lastMsg = txt
+							out.lastRole = "assistant"
+						}
+					}
+				case "user_message":
+					if txt := codexdriver.SessionPromptText(pickStr(payload, "message")); txt != "" {
+						if !decidedEnd {
+							out.endStatus = model.SessionStatusWaitingReply
+							decidedEnd = true
+						}
+						if out.lastMsg == "" {
+							out.lastMsg = txt
+							out.lastRole = "user"
+						}
+					}
+				}
+			case "response_item":
+				switch pType {
+				case "message":
+					role := pickStr(payload, "role")
+					txt := remoteExtractText(payload["content"])
+					if txt == "" {
+						continue
+					}
+					if role == "user" {
+						if strings.HasPrefix(txt, "<turn_aborted>") {
+							if !decidedEnd {
+								out.endStatus = model.SessionStatusInterrupted
+								decidedEnd = true
+							}
+							continue
+						}
+						txt = codexdriver.SessionPromptText(txt)
+						if txt == "" {
+							continue
+						}
+						if !decidedEnd {
+							out.endStatus = model.SessionStatusWaitingReply
+							decidedEnd = true
+						}
+						if out.lastMsg == "" {
+							out.lastMsg = txt
+							out.lastRole = "user"
+						}
+					} else if role == "assistant" {
+						if !decidedEnd {
+							if st := remoteNormalizeStopStatus(pickStr(payload, "phase")); st != model.SessionStatusUnknown {
+								out.endStatus = st
+							} else {
+								out.endStatus = model.SessionStatusCompleted
+							}
+							decidedEnd = true
+						}
+						if out.lastMsg == "" {
+							out.lastMsg = txt
+							out.lastRole = "assistant"
+						}
+					}
+				case "function_call", "custom_tool_call", "local_shell_call":
+					if !decidedEnd {
+						out.endStatus = model.SessionStatusToolPending
+						decidedEnd = true
+					}
+					if out.lastMsg == "" {
+						name := pickStr(payload, "name")
+						if name == "" {
+							name = pType
+						}
+						out.lastMsg = "[" + name + "]"
+						out.lastRole = "tool"
+					}
+				case "function_call_output", "custom_tool_call_output":
+					txt := remoteExtractText(payload["output"])
+					isErr := strings.HasPrefix(txt, "apply_patch verification failed") ||
+						strings.HasPrefix(txt, "patch rejected") ||
+						(strings.Contains(txt, "Process exited with code ") && !strings.Contains(txt, "Process exited with code 0"))
+					if !decidedEnd {
+						if isErr {
+							out.endStatus = model.SessionStatusError
+						} else {
+							out.endStatus = model.SessionStatusToolPending
+						}
+						decidedEnd = true
+					}
+					if out.lastMsg == "" && txt != "" {
+						out.lastMsg = txt
+						out.lastRole = "tool"
+					}
+				}
+			}
+		} else {
+			if recType == "system" && !asBool(obj["isSidechain"]) && pickStr(obj, "subtype") == "stop_hook_summary" {
+				if errs, ok := obj["hookErrors"].([]any); ok && len(errs) > 0 {
+					var parts []string
+					for _, e := range errs {
+						if s, ok := e.(string); ok && strings.TrimSpace(s) != "" {
+							parts = append(parts, strings.TrimSpace(s))
+						}
+					}
+					if len(parts) > 0 {
+						if !decidedEnd {
+							out.endStatus = model.SessionStatusError
+							decidedEnd = true
+						}
+						if out.lastMsg == "" {
+							out.lastMsg = strings.Join(parts, " ")
+							out.lastRole = "system"
+						}
+					}
+				}
+				continue
+			}
+			if asBool(obj["isSidechain"]) || asBool(obj["isMeta"]) || asBool(obj["isCompactSummary"]) {
+				continue
+			}
+			msgObj, ok := obj["message"].(map[string]any)
+			if !ok {
+				continue
+			}
+			if out.model == "" {
+				if m := pickStr(msgObj, "model"); m != "" && m != "<synthetic>" {
+					out.model = m
+				}
+			}
+			role := pickStr(msgObj, "role")
+			if role == "" {
+				role = recType
+			}
+			if role == "assistant" {
+				txt := remoteExtractText(msgObj["content"])
+				toolLabel := ""
+				if blocks, ok := msgObj["content"].([]any); ok {
+					for j := len(blocks) - 1; j >= 0; j-- {
+						if bm, ok := blocks[j].(map[string]any); ok && pickStr(bm, "type") == "tool_use" {
+							if n := pickStr(bm, "name"); n != "" {
+								toolLabel = "[" + n + "]"
+								break
+							}
+						}
+					}
+				}
+				if !decidedEnd {
+					if st := remoteNormalizeStopStatus(pickStr(msgObj, "stop_reason")); st != model.SessionStatusUnknown {
+						out.endStatus = st
+						decidedEnd = true
+					} else if txt != "" {
+						out.endStatus = model.SessionStatusCompleted
+						decidedEnd = true
+					} else if toolLabel != "" {
+						out.endStatus = model.SessionStatusToolPending
+						decidedEnd = true
+					}
+				}
+				if out.lastMsg == "" {
+					if txt != "" {
+						out.lastMsg = txt
+						out.lastRole = "assistant"
+					} else if toolLabel != "" {
+						out.lastMsg = toolLabel
+						out.lastRole = "tool"
+					}
+				}
+			} else if role == "user" {
+				txt := remoteExtractText(msgObj["content"])
+				toolUseRes, _ := obj["toolUseResult"].(map[string]any)
+				interrupted := (toolUseRes != nil && asBool(toolUseRes["interrupted"])) || strings.HasPrefix(txt, "[Request interrupted by user")
+				hasToolRes := false
+				toolErr := false
+				toolOut := ""
+				if blocks, ok := msgObj["content"].([]any); ok {
+					for j := len(blocks) - 1; j >= 0; j-- {
+						if bm, ok := blocks[j].(map[string]any); ok && pickStr(bm, "type") == "tool_result" {
+							hasToolRes = true
+							if asBool(bm["is_error"]) {
+								toolErr = true
+							}
+							if toolOut == "" {
+								toolOut = remoteExtractText(bm["content"])
+							}
+						}
+					}
+				}
+				if interrupted {
+					if !decidedEnd {
+						out.endStatus = model.SessionStatusInterrupted
+						decidedEnd = true
+					}
+					if out.lastMsg == "" {
+						out.lastMsg = txt
+						if out.lastMsg == "" {
+							out.lastMsg = "[Request interrupted by user]"
+						}
+						out.lastRole = "system"
+					}
+				} else if txt != "" && !isRemoteInjectedUserPrompt(txt) {
+					if !decidedEnd {
+						out.endStatus = model.SessionStatusWaitingReply
+						decidedEnd = true
+					}
+					if out.lastMsg == "" {
+						out.lastMsg = txt
+						out.lastRole = "user"
+					}
+				} else if hasToolRes {
+					if !decidedEnd {
+						if toolErr {
+							out.endStatus = model.SessionStatusError
+						} else {
+							out.endStatus = model.SessionStatusToolPending
+						}
+						decidedEnd = true
+					}
+					if out.lastMsg == "" && toolOut != "" {
+						out.lastMsg = toolOut
+						out.lastRole = "tool"
+					}
+				}
+			}
 		}
 	}
 
-	if summary == "" {
-		summary = pickStr(obj, "summary", "text", "prompt", "content")
+	if out.summary == "" {
+		out.summary = out.lastMsg
+		if out.summary == "" {
+			out.summary = out.firstUser
+		}
 	}
-	if title == "" && summary != "" {
-		title = truncateRemoteRunes(summary, 72)
-	}
-	_ = agentID
-	return
+	return out
 }
 
 func buildRemoteResumeCommand(agentID, sessionID string) string {

@@ -102,6 +102,7 @@ type localTermParityState struct {
 
 	OutputSearchOpen   bool
 	OutputSearchQuery  string
+	OutputSearchInput  *ui.TextInputElement
 	OutputSearchSessID string
 	OutputSearchLen    int
 	OutputMatches      []localTermSearchMatch
@@ -531,8 +532,14 @@ func (m *Module) sendTextToLocalTerminalDirect(sess *terminalSession, cmd string
 		payload += "\r"
 	}
 	if ap.Term != nil {
-		ap.Term.Paste(payload)
-		ap.ViewHandle.Focus()
+		wire := payload
+		if !ap.kittyPasteMode.Load() {
+			wire = termkit.NormalizePasteForTerminalInput(wire)
+		}
+		if wire != "" {
+			ap.Term.Paste(wire)
+			ap.ViewHandle.Focus()
+		}
 	} else {
 		ap.DemoLines = append(ap.DemoLines, "$ "+strings.TrimSpace(cmd))
 	}
@@ -739,9 +746,16 @@ func (m *Module) renderLocalTerminalParityBar(p uikit.Palette, activeSess *termi
 			func() {
 				lp.OutputSearchOpen = !lp.OutputSearchOpen
 				if !lp.OutputSearchOpen {
-					if curAP := activeSess.activePane(); curAP != nil && curAP.Term != nil {
-						curAP.Term.EndSearch()
+					if curAP := activeSess.activePane(); curAP != nil {
+						if curAP.Term != nil {
+							curAP.Term.EndSearch()
+						}
+						if curAP.ViewHandle.Valid() {
+							curAP.ViewHandle.Focus()
+						}
 					}
+				} else {
+					uikit.FocusAndSelectAllInput(lp.OutputSearchInput)
 				}
 				m.bumpMain()
 			})
@@ -1235,31 +1249,67 @@ func (m *Module) renderLocalOutputSearchPanel(p uikit.Palette, sess *terminalSes
 
 			inpBox := ui.Row().Style(s.Width(260), s.Height(24), s.Padding(0, 7), s.Radius(6), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.Border), s.Align(s.Center))
 			inpBox.Children(func() {
-				ui.TextInputBase(qSig).
+				var outInp *ui.TextInputElement
+				stepMatch := func(delta int) {
+					if len(lp.OutputMatches) == 0 {
+						return
+					}
+					n := len(lp.OutputMatches)
+					lp.OutputMatchIdx = (lp.OutputMatchIdx + delta%n + n) % n
+					if ap := sess.activePane(); ap != nil && ap.Term != nil {
+						if delta < 0 {
+							ap.Term.SearchPrevious()
+						} else {
+							ap.Term.SearchNext()
+						}
+					}
+					bumpResults()
+				}
+				outInp = ui.TextInputBase(qSig).
 					Placeholder(i18n.T("t_term_parity_search_placeholder")).
 					OnSubmit(func() {
-						if len(lp.OutputMatches) > 0 {
-							lp.OutputMatchIdx = (lp.OutputMatchIdx + 1) % len(lp.OutputMatches)
-							if ap := sess.activePane(); ap != nil && ap.Term != nil {
-								ap.Term.SearchNext()
-							}
-							bumpResults()
-						}
+						stepMatch(1)
 					}).
 					OnTextKey(func(k ui.TextKey) bool {
-						if k.Key == ui.KeyEscape {
+						if (k.Mods == ui.Ctrl || k.Mods == ui.Cmd) && k.Key == ui.KeyF {
+							uikit.FocusAndSelectAllInput(outInp)
+							return true
+						}
+						switch k.Key {
+						case ui.KeyEscape:
 							lp.OutputSearchOpen = false
-							if ap := sess.activePane(); ap != nil && ap.Term != nil {
-								ap.Term.EndSearch()
+							if ap := sess.activePane(); ap != nil {
+								if ap.Term != nil {
+									ap.Term.EndSearch()
+								}
+								if ap.ViewHandle.Valid() {
+									ap.ViewHandle.Focus()
+								}
 							}
 							m.bumpMain()
 							return true
+						case ui.KeyEnter:
+							if k.Mods&ui.Shift != 0 {
+								stepMatch(-1)
+							} else {
+								stepMatch(1)
+							}
+							return true
+						case ui.KeyF3:
+							if k.Mods&ui.Shift != 0 {
+								stepMatch(-1)
+							} else {
+								stepMatch(1)
+							}
+							return true
 						}
 						return false
-					}).
-					Key("loc-out-q-"+sess.ID).
+					})
+				outInp.Key("loc-out-q-"+sess.ID).
 					Label(i18n.T("t_term_parity_search_placeholder")).
 					Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(11.5)), s.TextColor(p.Text))
+				uikit.AutoFocusAndSelectAll(outInp)
+				lp.OutputSearchInput = outInp
 			})
 
 			renderTermTinyBtn(p, "loc-out-refresh", uikit.IconRefresh, i18n.T("t_ssh_action_refresh"), false, func() {

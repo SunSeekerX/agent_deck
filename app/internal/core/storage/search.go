@@ -85,6 +85,11 @@ type SessionMirrorRow struct {
 	SessionID         string
 	Title             string
 	Summary           string
+	FirstMessage      string
+	LastMessage       string
+	LastMessageRole   string
+	EndStatus         string
+	MetaVersion       int
 	ProjectDir        string
 	Model             string
 	CreatedAt         int64
@@ -380,10 +385,11 @@ func (s *SearchEngine) PublishSessionsMirror(rows []SessionMirrorRow, removed []
 	stmt, err := tx.Prepare(`
 		INSERT INTO sessions_meta (
 			session_key, agent_id, agent_name, env_id, env_label, session_id,
-			title, summary, project_dir, model, created_at, last_active_at,
+			title, summary, first_message, last_message, last_message_role, end_status, meta_ver,
+			project_dir, model, created_at, last_active_at,
 			message_count, total_input_tokens, total_output_tokens,
 			source_path, source_size, source_mtime, resume_command, format
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(session_key) DO UPDATE SET
 			agent_id = excluded.agent_id,
 			agent_name = excluded.agent_name,
@@ -392,6 +398,11 @@ func (s *SearchEngine) PublishSessionsMirror(rows []SessionMirrorRow, removed []
 			session_id = excluded.session_id,
 			title = excluded.title,
 			summary = excluded.summary,
+			first_message = excluded.first_message,
+			last_message = excluded.last_message,
+			last_message_role = excluded.last_message_role,
+			end_status = excluded.end_status,
+			meta_ver = excluded.meta_ver,
 			project_dir = excluded.project_dir,
 			model = excluded.model,
 			created_at = excluded.created_at,
@@ -415,7 +426,8 @@ func (s *SearchEngine) PublishSessionsMirror(rows []SessionMirrorRow, removed []
 		}
 		if _, err := stmt.Exec(
 			r.Key, r.AgentID, r.AgentName, r.EnvID, r.EnvLabel, r.SessionID,
-			r.Title, r.Summary, r.ProjectDir, r.Model, r.CreatedAt, r.LastActiveAt,
+			r.Title, r.Summary, r.FirstMessage, r.LastMessage, r.LastMessageRole, r.EndStatus, r.MetaVersion,
+			r.ProjectDir, r.Model, r.CreatedAt, r.LastActiveAt,
 			r.MessageCount, r.TotalInputTokens, r.TotalOutputTokens,
 			r.SourcePath, r.SourceSize, r.SourceMtime, r.ResumeCommand, r.Format,
 		); err != nil {
@@ -534,6 +546,11 @@ func (s *SearchEngine) initFTSSchemaWithVersion(markCurrent bool) error {
 			session_id TEXT NOT NULL DEFAULT '',
 			title TEXT NOT NULL DEFAULT '',
 			summary TEXT NOT NULL DEFAULT '',
+			first_message TEXT NOT NULL DEFAULT '',
+			last_message TEXT NOT NULL DEFAULT '',
+			last_message_role TEXT NOT NULL DEFAULT '',
+			end_status TEXT NOT NULL DEFAULT '',
+			meta_ver INTEGER NOT NULL DEFAULT 0,
 			project_dir TEXT NOT NULL DEFAULT '',
 			model TEXT NOT NULL DEFAULT '',
 			created_at INTEGER NOT NULL DEFAULT 0,
@@ -564,12 +581,43 @@ func (s *SearchEngine) initFTSSchemaWithVersion(markCurrent bool) error {
 			return fmt.Errorf("failed to initialize FTS5 search tables: %w", err)
 		}
 	}
+	if err := s.ensureSessionsMirrorColumns(); err != nil {
+		return err
+	}
 	if markCurrent {
 		var legacyTable string
 		hasLegacy := s.ftsDB.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='search_fts_body'`).Scan(&legacyTable) == nil && legacyTable != ""
 		if !hasLegacy {
 			if _, err := s.ftsDB.Exec(`INSERT INTO search_meta(key, val) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET val = excluded.val;`, ftsSchemaVersion); err != nil {
 				return fmt.Errorf("failed to update FTS5 schema version: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *SearchEngine) ensureSessionsMirrorColumns() error {
+	if s == nil || s.ftsDB == nil || s.readOnly {
+		return nil
+	}
+	cols := []struct {
+		name string
+		ddl  string
+	}{
+		{"first_message", `ALTER TABLE sessions_meta ADD COLUMN first_message TEXT NOT NULL DEFAULT ''`},
+		{"last_message", `ALTER TABLE sessions_meta ADD COLUMN last_message TEXT NOT NULL DEFAULT ''`},
+		{"last_message_role", `ALTER TABLE sessions_meta ADD COLUMN last_message_role TEXT NOT NULL DEFAULT ''`},
+		{"end_status", `ALTER TABLE sessions_meta ADD COLUMN end_status TEXT NOT NULL DEFAULT ''`},
+		{"meta_ver", `ALTER TABLE sessions_meta ADD COLUMN meta_ver INTEGER NOT NULL DEFAULT 0`},
+	}
+	for _, col := range cols {
+		hasCol, err := tableHasColumn(s.ftsDB, "sessions_meta", col.name)
+		if err != nil {
+			return fmt.Errorf("inspect mirror sessions_meta.%s: %w", col.name, err)
+		}
+		if !hasCol {
+			if _, err := s.ftsDB.Exec(col.ddl); err != nil {
+				return fmt.Errorf("migrate mirror sessions_meta.%s: %w", col.name, err)
 			}
 		}
 	}

@@ -2,7 +2,6 @@ package shell
 
 import (
 	"fmt"
-	"math"
 	"path/filepath"
 	"strings"
 	"time"
@@ -94,12 +93,15 @@ func (a *App) finishConfirmation(accepted bool) { if !a.confirmModal.Open { retu
 func (a *App) OpenFileLock(s host.FileLockSpec) { a.fileLockModal = fileLockModalState{Open: true, Path: s.Path, Operation: s.Operation, RetryLabel: s.RetryLabel, RetryAction: s.RetryAction}; a.InspectAndShowFileLocks(s.Path); uikit.BumpUI() }
 func (a *App) SetPaletteQuery(q string) { a.hubUI.PaletteQuery = q; if a.hubUI.paletteQuerySig != nil && a.hubUI.paletteQuerySig.Peek() != q { a.hubUI.paletteQuerySig.Set(q) }; uikit.BumpUI() }
 func (a *App) OpenCommandPalette() {
+	a.OpenCommandPaletteWithQuery("")
+}
+func (a *App) OpenCommandPaletteWithQuery(initialQuery string) {
 	a.closeHubPopovers()
 	a.hubUI.paletteCache.Invalidate()
 	a.hubUI.PaletteOpenSeq++
-	a.hubUI.PaletteOpen, a.hubUI.PaletteQuery, a.hubUI.PaletteCategory, a.hubUI.PaletteSelected, a.hubUI.paletteLastKey = true, "", "all", 0, "all\x00"
-	if a.hubUI.paletteQuerySig != nil { a.hubUI.paletteQuerySig.Set("") }
-	if a.hubUI.PaletteInput != nil { a.hubUI.PaletteInput.Focus(); a.hubUI.PaletteInput.SetTextSelection(0, math.MaxInt) }
+	a.hubUI.PaletteOpen, a.hubUI.PaletteQuery, a.hubUI.PaletteCategory, a.hubUI.PaletteSelected, a.hubUI.paletteLastKey = true, initialQuery, "all", 0, "all\x00"
+	if a.hubUI.paletteQuerySig != nil { a.hubUI.paletteQuerySig.Set(initialQuery) }
+	if a.hubUI.PaletteInput != nil && a.hubUI.PaletteInput.Valid() { uikit.ReplaceAndSelectAllInput(a.hubUI.PaletteInput, initialQuery) }
 	a.TrackFeature(string(telemetry.CategoryShortcut), "shell.command_palette.open", string(a.activeModule), nil)
 	uikit.BumpUI()
 }
@@ -488,7 +490,8 @@ func (a *App) renderCommandPaletteModal(p uikit.Palette) {
 				}
 				return false
 			})
-			inp.Key("sh-pal-input").AutoFocus().Style(style.Grow(1), style.MinWidth(0), style.FontSize(p.FS(13.5)), style.TextColor(p.Text)).Label(i18n.T("t_palette_title"))
+			inp.Key("sh-pal-input").Style(style.Grow(1), style.MinWidth(0), style.FontSize(p.FS(13.5)), style.TextColor(p.Text)).Label(i18n.T("t_palette_title"))
+			uikit.AutoFocusAndSelectAll(inp)
 			sh.PaletteInput = inp
 			uikit.RenderIconButton(p, "sh-pal-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() { a.closeCommandPalette(true) })
 		})
