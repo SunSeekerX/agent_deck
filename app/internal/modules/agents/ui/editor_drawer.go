@@ -106,6 +106,11 @@ type editorDrawerState struct {
 	SubagentModel  string
 	ReasoningModel string
 
+	// Codex 上下文窗口上限覆盖（model_context_window，留空跟随模型目录默认）
+	ModelContextWindow  string
+	SavedContextWindow  string
+	ContextWindowEdited bool
+
 	// 自动压缩阈值覆盖（Antigravity CLI / Claude Code / Codex CLI）
 	AutoCompactThreshold string
 	SavedAutoCompact     string
@@ -202,6 +207,8 @@ func (m *Module) openAgentEditorAt(agentKey string, subTab, fileIdx int) {
 		HaikuModel:           ag.Visual.HaikuModel,
 		SubagentModel:        ag.Visual.SubagentModel,
 		ReasoningModel:       ag.Visual.ReasoningModel,
+		ModelContextWindow:   ag.Visual.ModelContextWindow,
+		SavedContextWindow:   ag.Visual.ModelContextWindow,
 		AutoCompactThreshold: ag.Visual.AutoCompactThreshold,
 		SavedAutoCompact:     ag.Visual.AutoCompactThreshold,
 		ActiveProfileID:      ag.ActiveProfileID,
@@ -470,6 +477,7 @@ func (m *Module) loadEditorFileAt(fileIdx int) {
 				if changed {
 					m.resetEditorEndpoint(ag)
 				}
+				d.SavedContextWindow = visual.ModelContextWindow
 				d.SavedAutoCompact = visual.AutoCompactThreshold
 				if firstLoad && !d.SyncProfileManual {
 					d.ActiveProfileBaseURL = visual.BaseURL
@@ -501,6 +509,7 @@ func (d *editorDrawerState) currentVisualConfig() registry.VisualConfig {
 	return registry.VisualConfig{
 		ReplaceProviderAuth:  d.AuthEdited,
 		AutoCompactEdited:    d.AutoCompactEdited || d.hasAutoCompactChanges(),
+		ContextWindowEdited:  d.ContextWindowEdited || d.hasContextWindowChanges(),
 		BaseURL:              strings.TrimSpace(d.BaseURL),
 		APIKey:               strings.TrimSpace(d.APIKey),
 		Model:                strings.TrimSpace(d.Model),
@@ -512,8 +521,13 @@ func (d *editorDrawerState) currentVisualConfig() registry.VisualConfig {
 		HaikuModel:           strings.TrimSpace(d.HaikuModel),
 		SubagentModel:        strings.TrimSpace(d.SubagentModel),
 		ReasoningModel:       strings.TrimSpace(d.ReasoningModel),
+		ModelContextWindow:   strings.TrimSpace(d.ModelContextWindow),
 		AutoCompactThreshold: strings.TrimSpace(d.AutoCompactThreshold),
 	}
+}
+
+func (d *editorDrawerState) hasContextWindowChanges() bool {
+	return strings.TrimSpace(d.ModelContextWindow) != strings.TrimSpace(d.SavedContextWindow)
 }
 
 func (d *editorDrawerState) hasAutoCompactChanges() bool {
@@ -521,7 +535,7 @@ func (d *editorDrawerState) hasAutoCompactChanges() bool {
 }
 
 func (d *editorDrawerState) hasVisualBasicChanges() bool {
-	if d.AuthEdited || d.AutoCompactEdited {
+	if d.AuthEdited || d.AutoCompactEdited || d.ContextWindowEdited {
 		return true
 	}
 	cur := d.currentVisualConfig()
@@ -537,6 +551,7 @@ func (d *editorDrawerState) hasVisualBasicChanges() bool {
 		cur.HaikuModel != init.HaikuModel ||
 		cur.SubagentModel != init.SubagentModel ||
 		cur.ReasoningModel != init.ReasoningModel ||
+		cur.ModelContextWindow != init.ModelContextWindow ||
 		cur.AutoCompactThreshold != init.AutoCompactThreshold
 }
 

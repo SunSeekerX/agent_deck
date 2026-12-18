@@ -155,12 +155,16 @@ func (a *Module) renderSSHHostModal(p uikit.Palette) {
 	panelW := a.sshModalWidth(560, 596)
 	portColW := a.kvLabelWidth(90, 108)
 	ui.Overlay(func() {
+		mask := uikit.NewDialogMaskLock("ssh_host_modal", uikit.DialogMaskLockOptions{
+			OnClose: a.modalRev.Action(func() {
+				a.cancelHostModalTest()
+				m.Open = false
+			}),
+		})
 		back := ui.Box().Key("sshh-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(32), uikit.BackdropMotion)
-		back.OnClick(uikit.Action(func() {
-			a.cancelHostModalTest()
-			m.Open = false
-		}))
-		ui.Column().Key("sshh-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
+		mask.BindBackdrop(back)
+		mask.RenderHint(p, 32)
+		ui.Column().Key("sshh-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
 			title := i18n.T("t_ssh_modal_host_title_new")
 			if m.EditID != "" {
 				title = i18n.T("t_ssh_modal_host_title_edit")
@@ -168,7 +172,8 @@ func (a *Module) renderSSHHostModal(p uikit.Palette) {
 
 			panel := ui.Column().Key("sshh-panel").Selectable().Style(style.Width(panelW), style.MaxHeight(680), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), style.Overflow(style.Clip)).
 				Modal().Role(ui.RoleDialog).Label(title)
-				panel.Children(func() {
+			mask.BindPanel(panel)
+			panel.Children(func() {
 					ui.Row().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
 
 						ui.Icon(uikit.IconSSH).Style(uikit.SizeAttr(16, 16), style.TextColor(p.Accent), style.NoShrink(true))
@@ -1081,11 +1086,15 @@ func (a *Module) renderSSHFolderModal(p uikit.Palette) {
 	panelW := a.sshModalWidth(480, 520)
 	portColW := a.kvLabelWidth(96, 112)
 	ui.Overlay(func() {
+		mask := uikit.NewDialogMaskLock("ssh_folder_modal", uikit.DialogMaskLockOptions{
+			OnClose: a.modalRev.Action(func() {
+				m.Open = false
+			}),
+		})
 		back := ui.Box().Key("sshf-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(32), uikit.BackdropMotion)
-		back.OnClick(uikit.Action(func() {
-			m.Open = false
-		}))
-		ui.Column().Key("sshf-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
+		mask.BindBackdrop(back)
+		mask.RenderHint(p, 32)
+		ui.Column().Key("sshf-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
 			title := i18n.T("t_ssh_modal_folder_title")
 			if m.EditID != "" {
 				title = i18n.T("t_ssh_modal_folder_title_edit")
@@ -1093,7 +1102,8 @@ func (a *Module) renderSSHFolderModal(p uikit.Palette) {
 
 			panel := ui.Column().Key("sshf-panel").Selectable().Style(style.Width(panelW), style.MaxHeight(660), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), style.Overflow(style.Clip)).
 				Modal().Role(ui.RoleDialog).Label(title)
-				panel.Children(func() {
+			mask.BindPanel(panel)
+			panel.Children(func() {
 					ui.Row().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
 
 						ui.Icon(uikit.IconFolder).Style(uikit.SizeAttr(15, 15), style.TextColor(folderAccentColor(p, m.Color)), style.NoShrink(true))
@@ -1381,15 +1391,20 @@ func (a *Module) renderSSHTunnelModal(p uikit.Palette) {
 	panelW := a.sshModalWidth(500, 540)
 	portColW := a.kvLabelWidth(100, 118)
 	ui.Overlay(func() {
+		mask := uikit.NewDialogMaskLock("ssh_tunnel_modal", uikit.DialogMaskLockOptions{
+			OnClose: a.modalRev.Action(func() {
+				m.Open = false
+			}),
+		})
 		back := ui.Box().Key("ssht-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(32), uikit.BackdropMotion)
-		back.OnClick(uikit.Action(func() {
-			m.Open = false
-		}))
-		ui.Column().Key("ssht-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
+		mask.BindBackdrop(back)
+		mask.RenderHint(p, 32)
+		ui.Column().Key("ssht-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
 
 			panel := ui.Column().Key("ssht-panel").Selectable().Style(style.Width(panelW), style.MaxHeight(640), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), style.Overflow(style.Clip)).
 				Modal().Role(ui.RoleDialog).Label(i18n.T("t_ssh_modal_tunnel_title"))
-				panel.Children(func() {
+			mask.BindPanel(panel)
+			panel.Children(func() {
 					ui.Row().Style(style.Padding(12, 16), style.Align(style.Center)).Children(func() {
 
 						ui.Text(i18n.T("t_ssh_modal_tunnel_heading")).Style(style.FontSize(p.FS(14)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
@@ -1570,15 +1585,20 @@ func (a *Module) renderSSHSnippetModal(p uikit.Palette) {
 	}
 	panelW := a.sshModalWidth(440, 476)
 	ui.Overlay(func() {
+		mask := uikit.NewDialogMaskLock("ssh_snippet_modal", uikit.DialogMaskLockOptions{
+			OnClose: a.modalRev.Action(func() {
+				m.Open = false
+			}),
+		})
 		back := ui.Box().Key("sshs-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(32), uikit.BackdropMotion)
-		back.OnClick(uikit.Action(func() {
-			m.Open = false
-		}))
-		ui.Column().Key("sshs-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
+		mask.BindBackdrop(back)
+		mask.RenderHint(p, 32)
+		ui.Column().Key("sshs-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
 
 			panel := ui.Column().Key("sshs-panel").Selectable().Style(style.Width(panelW), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), style.Overflow(style.Clip)).
 				Modal().Role(ui.RoleDialog).Label(i18n.T("t_ssh_modal_snippet_title"))
-				panel.Children(func() {
+			mask.BindPanel(panel)
+			panel.Children(func() {
 					ui.Row().Style(style.Padding(12, 16), style.Align(style.Center)).Children(func() {
 
 						ui.Text(i18n.T("t_ssh_modal_snippet_heading")).Style(style.FontSize(p.FS(14)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
@@ -1757,16 +1777,21 @@ func (a *Module) renderSSHSettingsModal(p uikit.Palette) {
 	}
 	panelW := a.sshModalWidth(600, 648)
 	ui.Overlay(func() {
+		mask := uikit.NewDialogMaskLock("ssh_settings_modal", uikit.DialogMaskLockOptions{
+			OnClose: a.modalRev.Action(func() {
+				ws.settingsModalOpen = false
+			}),
+		})
 		back := ui.Box().Key("sshcfg-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(32), uikit.BackdropMotion)
-		back.OnClick(uikit.Action(func() {
-			ws.settingsModalOpen = false
-		}))
-		ui.Column().Key("sshcfg-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(ui.Current())), style.Right(0), style.Bottom(0), style.Padding(10, 16, 14, 16), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
+		mask.BindBackdrop(back)
+		mask.RenderHint(p, 32)
+		ui.Column().Key("sshcfg-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(ui.Current())), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Padding(10, 16, 14, 16), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
 			title := i18n.T("t_ssh_settings_title")
 
-			panel := ui.Column().Key("sshcfg-panel").Selectable().Style(style.Width(panelW), style.MaxWidth(style.Percent(100)), style.MaxHeight(uikit.OverlayMaxHeightFunc(ui.Current(), 740, 24)), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), style.Overflow(style.Clip)).
+			panel := ui.Column().Key("sshcfg-panel").Selectable().Style(style.Width(panelW), style.MaxWidth(style.Percent(100)), style.MaxHeight(uikit.OverlayMaxHeightLockedFunc(ui.Current(), 740, 24)), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), style.Overflow(style.Clip)).
 				Modal().Role(ui.RoleDialog).Label(title)
-				panel.Children(func() {
+			mask.BindPanel(panel)
+			panel.Children(func() {
 					ui.Row().Style(style.Padding(10, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
 
 						ui.Icon(uikit.IconSettings).Style(uikit.SizeAttr(16, 16), style.TextColor(p.Accent), style.NoShrink(true))

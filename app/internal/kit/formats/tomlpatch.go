@@ -41,7 +41,7 @@ func PatchTOMLKey(src, table, key string, value any) (string, error) {
 		lineEnding = "\r\n"
 	}
 	normalized := strings.ReplaceAll(src, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
+	lines := tomlStatements(normalized, lineEnding)
 	if len(lines) == 1 && lines[0] == "" {
 		lines = nil
 	}
@@ -69,6 +69,51 @@ func PatchTOMLKey(src, table, key string, value any) (string, error) {
 		}
 		lines = insertLineAt(lines, insertAt, formattedLine)
 		return finalizeTOML(lines, lineEnding)
+	}
+
+	// A table expressed by an inline value or dotted keys cannot be reopened.
+	if targetTable != "" {
+		prefix := targetTable + "."
+		fullKey := prefix + formatTOMLKey(key)
+		insertAt := -1
+		for i, line := range lines[:firstTOMLHeaderIndex(lines)] {
+			k, comment, ok := parseTOMLAssignmentLine(line)
+			if !ok {
+				continue
+			}
+			path := normalizeTOMLTableName(k)
+			if path == targetTable {
+				doc, err := ParseTOML(line)
+				if err != nil {
+					return "", err
+				}
+				fields := doc
+				for _, part := range splitTOMLPath(k) {
+					fields, ok = fields[normalizeTOMLKey(part)].(map[string]any)
+					if !ok {
+						return "", fmt.Errorf("expected TOML table %s", k)
+					}
+				}
+				fields[normalizeTOMLKey(key)] = value
+				encodedVal, err = encodeTOMLValue(fields)
+				if err != nil {
+					return "", err
+				}
+			} else if path != fullKey {
+				if strings.HasPrefix(path, prefix) {
+					insertAt = i + 1
+				}
+				continue
+			}
+			lines[i] = k + " = " + encodedVal
+			if comment != "" {
+				lines[i] += " " + comment
+			}
+			return finalizeTOML(lines, lineEnding)
+		}
+		if insertAt >= 0 {
+			return finalizeTOML(insertLineAt(lines, insertAt, fullKey+" = "+encodedVal), lineEnding)
+		}
 	}
 
 	// 目标节不存在：顶层插在第一个 [section] 之前，命名节追加在文末
@@ -101,7 +146,7 @@ func DeleteTOMLKey(src, table, key string) (string, error) {
 		lineEnding = "\r\n"
 	}
 	normalized := strings.ReplaceAll(src, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
+	lines := tomlStatements(normalized, lineEnding)
 
 	targetTable := normalizeTOMLTableName(table)
 	sectionStart, sectionEnd, foundSection := findTOMLSectionBounds(lines, targetTable)
@@ -165,7 +210,7 @@ func UpsertTOMLTable(src, table string, kv map[string]any) (string, error) {
 		lineEnding = "\r\n"
 	}
 	normalized := strings.ReplaceAll(src, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
+	lines := tomlStatements(normalized, lineEnding)
 	if len(lines) == 1 && lines[0] == "" {
 		lines = nil
 	}
@@ -230,7 +275,7 @@ func DeleteTOMLTable(src, table string) (string, error) {
 		lineEnding = "\r\n"
 	}
 	normalized := strings.ReplaceAll(src, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
+	lines := tomlStatements(normalized, lineEnding)
 	target := normalizeTOMLTableName(table)
 
 	headerIdx := -1
@@ -252,6 +297,55 @@ func DeleteTOMLTable(src, table string) (string, error) {
 	out := append([]string{}, lines[:headerIdx]...)
 	out = append(out, lines[endIdx:]...)
 	return finalizeTOML(out, lineEnding)
+}
+
+// Group continuation lines so string contents and array elements cannot become
+// apparent keys or section headers during a patch.
+func tomlStatements(src, lineEnding string) []string {
+	lines := strings.Split(src, "\n")
+	out := lines[:0]
+	var quote byte
+	depth, start := 0, 0
+	for n, line := range lines {
+		for i := 0; i < len(line); i++ {
+			ch := line[i]
+			if quote != 0 {
+				if quote == '"' && ch == '\\' {
+					i++
+				} else if ch == quote && i+2 < len(line) && line[i+1] == quote && line[i+2] == quote {
+					for i+1 < len(line) && line[i+1] == quote {
+						i++
+					}
+					quote = 0
+				}
+				continue
+			}
+			switch ch {
+			case '#':
+				i = len(line)
+			case '[', '{':
+				depth++
+			case ']', '}':
+				depth--
+			case '"', '\'':
+				if i+2 < len(line) && line[i+1] == ch && line[i+2] == ch {
+					quote = ch
+					i += 2
+					continue
+				}
+				for i++; i < len(line) && line[i] != ch; i++ {
+					if ch == '"' && line[i] == '\\' {
+						i++
+					}
+				}
+			}
+		}
+		if (quote == 0 && depth == 0) || n == len(lines)-1 {
+			out = append(out, strings.Join(lines[start:n+1], lineEnding))
+			start = n + 1
+		}
+	}
+	return out
 }
 
 func finalizeTOML(lines []string, lineEnding string) (string, error) {

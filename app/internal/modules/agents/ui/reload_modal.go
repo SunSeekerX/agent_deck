@@ -646,12 +646,21 @@ func (m *Module) renderClientReloadModal(p uikit.Palette) {
 		return m.clientReloadModal.Open
 	}, func() {
 		ui.Overlay(func() {
+			c := ui.Current()
+			mask := uikit.NewDialogMaskLock("agents_client_reload_modal", uikit.DialogMaskLockOptions{
+				OnClose: m.modalRev.Action(func() {
+					if m.clientReloadModal.BusyClientID == "" && !m.clientReloadModal.BatchBusy {
+						m.closeClientReloadModal()
+					}
+				}),
+				Busy: func() bool {
+					m.modalRev.Track()
+					return m.clientReloadModal.BusyClientID != "" || m.clientReloadModal.BatchBusy
+				},
+			})
 			back := ui.Box().Key("cr-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(38), uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				if m.clientReloadModal.BusyClientID == "" && !m.clientReloadModal.BatchBusy {
-					m.closeClientReloadModal()
-				}
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 38)
 
 			makeReloadKey := func() clientReloadModalKey {
 				m.modalRev.Track()
@@ -669,9 +678,10 @@ func (m *Module) renderClientReloadModal(p uikit.Palette) {
 				}
 			}
 
-			ui.Column().Key("cr-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(ui.Current())), s.Right(0), s.Bottom(0), s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(39), uikit.EditorModalMotion).PassThrough(true).Children(func() {
-				panel := ui.Column().Key("cr-panel").Selectable().Style(s.Width(m.coreModalWidthFunc(650, 48)), s.MaxWidth(s.Percent(100)), s.MaxHeight(uikit.OverlayMaxHeightFunc(ui.Current(), 680, 24)), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_client_reload_modal_title"))
-					styleAgentDialog(panel, p, 13)
+			ui.Column().Key("cr-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(39), uikit.EditorModalMotion).PassThrough(true).Children(func() {
+				panel := ui.Column().Key("cr-panel").Selectable().Style(s.Width(m.coreModalWidthFunc(650, 48)), s.MaxWidth(s.Percent(100)), s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 680, 24)), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_client_reload_modal_title"))
+				styleAgentDialog(panel, p, 13)
+				mask.BindPanel(panel)
 
 					panel.Children(func() {
 						// 顶部标题栏

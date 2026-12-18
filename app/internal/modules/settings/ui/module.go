@@ -85,6 +85,14 @@ type Controller struct {
 	winWidthInput              string
 	winHeightInput             string
 	scrollbackMBInput          string
+	editorRulersInput          string
+	editorRulersErr            string
+	editorTabSizeInput         string
+	editorFontFeaturesInput    string
+	editorInputsInited         bool
+	editorPreviewOpen          bool
+	editorPreviewBuf           *editor.Buffer
+	editorPreviewSt            *editor.State
 	settingsUIFontPickerOpen   bool
 	settingsUIFontModalOpen    bool
 	settingsUIFontSearch       string
@@ -315,6 +323,10 @@ func (m *Controller) registerOverlaysTo(stack *uistore.OverlayStack[uikit.Palett
 		Order:  50,
 		IsOpen: func() bool { return m.syncBundleModalOpen },
 		OnEscape: func() bool {
+			if m.syncBundle.ImportApplying {
+				uikit.TriggerDialogMaskShake(overlaySyncBundleModal)
+				return true
+			}
 			m.syncBundleModalOpen = false
 			m.modalRev.Bump()
 			return true
@@ -340,6 +352,7 @@ func (m *Controller) registerOverlaysTo(stack *uistore.OverlayStack[uikit.Palett
 		IsOpen: func() bool { return m.appUpdate.modalOpen },
 		OnEscape: func() bool {
 			if m.appUpdate.phase == host.AppUpdateApplying {
+				uikit.TriggerDialogMaskShake(overlayAppUpdateModal)
 				return true
 			}
 			m.CloseUpdateModal()
@@ -354,6 +367,7 @@ func (m *Controller) registerOverlaysTo(stack *uistore.OverlayStack[uikit.Palett
 		IsOpen: func() bool { return m.historyDeleteModal.Open },
 		OnEscape: func() bool {
 			if m.historyDeleteBusy {
+				uikit.TriggerDialogMaskShake(overlayHistoryDeleteModal)
 				return true
 			}
 			m.closeHistoryDeleteModal()
@@ -380,6 +394,11 @@ func (m *Controller) subscribeEvents() {
 		}
 	})
 	unsubCfg := uistore.Subscribe(m.host.Events(), func(ev host.ConfigChangedEvent) {
+		if ev.Reason == "editor_prefs" {
+			m.syncEditorInputsFromConfig()
+			m.settingsRev.Bump()
+			return
+		}
 		if ev.Reason == "privacy_mask" {
 			m.resetHistoryDiffCache()
 			m.relockHistory()
@@ -543,6 +562,10 @@ func (m *Controller) JumpSection(section string) {
 		m.settingsSection = "general"
 	case "appearance", "theme", "fonts":
 		m.settingsSection = "appearance"
+		m.ensureSystemFontsLoaded(false)
+	case "editor", "code_editor", "code":
+		m.settingsSection = "editor"
+		m.syncEditorInputsFromConfig()
 		m.ensureSystemFontsLoaded(false)
 	case "terminal", "env":
 		m.settingsSection = "terminal"
@@ -723,6 +746,20 @@ func (f *SettingsFeature) Commands() []host.CommandAction {
 			Execute: func() {
 				if f.ctrl != nil && f.ctrl.host != nil {
 					f.ctrl.host.Navigate(host.ModuleSettings, "general")
+				}
+			},
+		},
+		{
+			ID:       "settings.editor",
+			Category: "settings",
+			Title:    i18n.T("t_settings_sec_editor"),
+			Subtitle: i18n.T("t_settings_sec_editor_desc"),
+			Keywords: "editor tab tabsize indent rulers guide wrap lineheight minimap ligatures vim lsp autosave format diff",
+			Icon:     uikit.IconCode,
+			Priority: 57,
+			Execute: func() {
+				if f.ctrl != nil && f.ctrl.host != nil {
+					f.ctrl.host.Navigate(host.ModuleSettings, "editor")
 				}
 			},
 		},

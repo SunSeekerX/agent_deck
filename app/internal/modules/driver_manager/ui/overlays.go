@@ -242,17 +242,18 @@ func (m *Module) renderPackageDetailBody(p uikit.Palette, pkg windrv.DriverPacka
 func (m *Module) renderDeleteModal(p uikit.Palette) {
 	ui.Show(func() bool { m.modalRev.Track(); return m.ws.DeleteModal.Open }, func() {
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("driver.delete_modal", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("drv-del-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(42)).Style(uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				if !m.ws.DeleteModal.Running {
-					m.ws.DeleteModal.Open = false
-				}
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 42)
 
-			ui.Column().Key("drv-del-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(43), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("drv-del-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(43), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("drv-del-panel").Selectable().Style(s.Width(func() float32 { return m.modalWidth(520, 48) }), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_driver_del_modal_title"))
-					uikit.StyleFloatingPanel(panel, p, 13, false)
-					panel.Children(func() {
+				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
+				panel.Children(func() {
 						dm := &m.ws.DeleteModal
 						delKey := func() drvDeleteKey {
 							m.modalRev.Track()
@@ -381,17 +382,18 @@ func (m *Module) renderDeleteModal(p uikit.Palette) {
 func (m *Module) renderRestoreModal(p uikit.Palette) {
 	ui.Show(func() bool { m.modalRev.Track(); return m.ws.RestoreModal.Open }, func() {
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("driver.restore_modal", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("drv-rst-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(43)).Style(uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				if !m.ws.RestoreModal.Running {
-					m.ws.RestoreModal.Open = false
-				}
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 43)
 
-			ui.Column().Key("drv-rst-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(44), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("drv-rst-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(44), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("drv-rst-panel").Selectable().Style(s.Width(func() float32 { return m.modalWidth(540, 48) }), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_driver_rst_modal_title"))
-					uikit.StyleFloatingPanel(panel, p, 13, false)
-					panel.Children(func() {
+				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
+				panel.Children(func() {
 						rm := &m.ws.RestoreModal
 						rstKey := func() drvRestoreKey {
 							m.modalRev.Track()

@@ -145,7 +145,7 @@ func (m *Module) renderGitReviewModal(p uikit.Palette) {
 				winW, winH := winSz.Width, winSz.Height
 				safeTop := uikit.OverlaySafeTop(c)
 				availW := max(float32(360), winW-20)
-				availH := max(float32(320), winH-safeTop-18)
+				availH := max(float32(320), winH-safeTop-uikit.DialogMaskHintReserve-18)
 				modalW := float32(1380)
 				modalH := float32(860)
 				if rm.Expanded {
@@ -178,15 +178,21 @@ func (m *Module) renderGitReviewModal(p uikit.Palette) {
 				return modalW, modalH
 			}
 
-			back := ui.Box().Key("git-review-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(44), uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				if !rm.Committing {
+			mask := uikit.NewDialogMaskLock("git-review", uikit.DialogMaskLockOptions{
+				Busy: func() bool {
+					m.gitRev.Track()
+					return rm.Committing || rm.ActionBusy
+				},
+				OnClose: uikit.Action(func() {
 					rm.Open = false
 					m.bumpOverlayVisibility(&m.gitRev)
-				}
-			}))
+				}),
+			})
+			back := ui.Box().Key("git-review-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(44), uikit.BackdropMotion)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 44)
 
-			ui.Box().Key("git-review-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(0), s.Padding(8, 10, 10, 10), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(45), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Box().Key("git-review-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Padding(8, 10, 10, 10), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(45), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("git-review-panel").Selectable().Style(
 					s.Width(func() float32 { w, _ := modalDims(); return w }),
 					s.MaxWidth(s.Percent(100)),
@@ -194,6 +200,7 @@ func (m *Module) renderGitReviewModal(p uikit.Palette) {
 					s.MaxHeight(s.Percent(100)),
 					s.Overflow(s.Clip),
 				).Modal().Role(ui.RoleDialog).Label(i18n.T("t_git_review_dialog_label"))
+				mask.BindPanel(panel)
 				uikit.StyleFloatingPanel(panel, p, 13, false)
 
 				panel.Children(func() {
@@ -936,17 +943,24 @@ func (m *Module) renderWorktreeManagerModal(p uikit.Palette) {
 				}
 			}
 
-			back := ui.Box().Key("git-wt-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(45), uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				if !wm.Busy {
+			mask := uikit.NewDialogMaskLock("git-wt", uikit.DialogMaskLockOptions{
+				Busy: func() bool {
+					m.gitRev.Track()
+					return wm.Busy
+				},
+				OnClose: uikit.Action(func() {
 					wm.Open = false
 					m.bumpOverlayVisibility(&m.gitRev)
-				}
-			}))
+				}),
+			})
+			back := ui.Box().Key("git-wt-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(45), uikit.BackdropMotion)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 45)
 
-			ui.Box().Key("git-wt-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(0), s.Padding(10, 14, 14, 14), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(46), uikit.ModalMotion).PassThrough(true).Children(func() {
-				panel := ui.Column().Key("git-wt-panel").Selectable().Style(s.Width(modalW), s.MaxWidth(s.Percent(100)), s.MaxHeight(uikit.OverlayMaxHeightFunc(c, modalH, 24)), s.Overflow(s.Clip)).
+			ui.Box().Key("git-wt-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Padding(10, 14, 14, 14), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(46), uikit.ModalMotion).PassThrough(true).Children(func() {
+				panel := ui.Column().Key("git-wt-panel").Selectable().Style(s.Width(modalW), s.MaxWidth(s.Percent(100)), s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, modalH, 24)), s.Overflow(s.Clip)).
 					Modal().Role(ui.RoleDialog).Label(i18n.T("t_git_wt_dialog_label"))
+				mask.BindPanel(panel)
 				uikit.StyleFloatingPanel(panel, p, 13, false)
 
 				panel.Children(func() {

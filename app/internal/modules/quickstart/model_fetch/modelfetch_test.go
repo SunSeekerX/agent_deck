@@ -13,8 +13,27 @@ import (
 	"time"
 
 	"agent_deck/internal/core/config"
+	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/modules/quickstart/relay_dir"
 )
+
+func TestQuickstartCodexCatalogLimitAndVersion(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Query().Get("client_version") != "0.178.0" || r.UserAgent() != "codex_cli_rs/0.178.0" {
+			t.Errorf("unexpected probe: %s %s", r.URL, r.UserAgent())
+			_, _ = w.Write([]byte(`{"data":[{"id":"fallback"}]}`))
+			return
+		}
+		_, _ = w.Write(make([]byte, registry.CodexCatalogMaxResponseBytes+1))
+	}))
+	defer srv.Close()
+	_, err := FetchModels(context.Background(), FetchRequest{BaseURL: srv.URL + "/v1", APIKey: "fixture", Protocol: appcfg.ProtocolOpenAIResponses, ProbeCodex: true, CodexVersion: "v0.178.0"})
+	if !errors.Is(err, registry.ErrModelsResponseTooLarge) || calls.Load() != 1 {
+		t.Fatalf("oversized catalog fell back: calls=%d err=%v", calls.Load(), err)
+	}
+}
 
 func TestFetchModelsNewAPIFilterAndCompatSuffixFallback(t *testing.T) {
 	var hitPaths []string

@@ -441,26 +441,33 @@ func (m *Module) renderMountRemoteSSHModal(p uikit.Palette) {
 		ui.Overlay(func() {
 			mm := &m.cwsPower.MountSSHModal
 			c := ui.Current()
+			mask := uikit.NewDialogMaskLock("cws-mssh", uikit.DialogMaskLockOptions{
+				Busy: func() bool {
+					m.modalRev.Track()
+					return mm.Busy
+				},
+				OnClose: uikit.Action(func() {
+					mm.Open = false
+					m.bumpOverlayVisibility()
+				}),
+			})
 			back := ui.Box().Key("cws-mssh-back").Style(
 				style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0),
 				style.Background(p.Backdrop), style.ZIndex(45), uikit.BackdropMotion,
 			)
-			back.OnClick(uikit.Action(func() {
-				if !mm.Busy {
-					mm.Open = false
-					m.bumpOverlayVisibility()
-				}
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 45)
 
 			ui.Box().Key("cws-mssh-wrap").Style(
-				style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(0),
+				style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve),
 				style.Padding(12, 16), style.Align(style.Center), style.Justify(style.Center),
 				style.ZIndex(46), uikit.ModalMotion,
 			).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("cws-mssh-panel").Selectable().Style(
 					style.Width(540), style.MaxWidth(style.Percent(96)),
-					style.MaxHeight(540), style.Overflow(style.Clip),
+					style.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 540, 24)), style.Overflow(style.Clip),
 				).Modal().Role(ui.RoleDialog).Label(i18n.T("t_codews_ssh_mount_title"))
+				mask.BindPanel(panel)
 				uikit.StyleFloatingPanel(panel, p, 12, false)
 
 				panel.Children(func() {

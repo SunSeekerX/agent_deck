@@ -281,14 +281,18 @@ func (m *Module) renderTerminalPasteConfirmModal(p uikit.Palette) {
 		return m.term.PasteConfirm.Open
 	}, func() {
 		ui.Overlay(func() {
+			c := ui.Current()
+			mask := uikit.NewDialogMaskLock("cws-tpaste", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("cws-tpaste-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(46), uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				m.closePasteConfirmModal()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 46)
 
-			ui.Column().Key("cws-tpaste-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(47), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("cws-tpaste-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(47), uikit.ModalMotion).PassThrough(true).Children(func() {
 
-				panel := ui.Column().Key("cws-tpaste-panel").Selectable().Style(style.Width(m.coreModalWidth(520, 48)), style.MaxHeight(460), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_term_paste_confirm_title"))
+				panel := ui.Column().Key("cws-tpaste-panel").Selectable().Style(style.Width(m.coreModalWidth(520, 48)), style.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 460, 24)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_term_paste_confirm_title"))
+				mask.BindPanel(panel)
 				uikit.StyleFloatingPanel(panel, p, 12, false)
 
 				panel.Children(func() {
@@ -592,14 +596,18 @@ func (m *Module) renderTerminalLinkConfirmModal(p uikit.Palette) {
 		return m.term.LinkConfirm.Open
 	}, func() {
 		ui.Overlay(func() {
+			c := ui.Current()
+			mask := uikit.NewDialogMaskLock("cws-tlink", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("cws-tlink-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(47), uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				m.closeLinkConfirmModal()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 47)
 
-			ui.Column().Key("cws-tlink-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(48), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("cws-tlink-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(48), uikit.ModalMotion).PassThrough(true).Children(func() {
 
-				panel := ui.Column().Key("cws-tlink-panel").Selectable().Style(style.Width(m.coreModalWidth(500, 44)), style.MaxHeight(360), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_term_link_confirm_title"))
+				panel := ui.Column().Key("cws-tlink-panel").Selectable().Style(style.Width(m.coreModalWidth(500, 44)), style.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 360, 24)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_term_link_confirm_title"))
+				mask.BindPanel(panel)
 				uikit.StyleFloatingPanel(panel, p, 12, false)
 
 				panel.Children(func() {

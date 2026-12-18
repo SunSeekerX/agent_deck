@@ -163,59 +163,8 @@ func (p *embeddedTermPane) displayTitle() string {
 	return fallback
 }
 
-// osElevatedTitlePrefixes covers localized Windows elevated terminal window title prefixes
-// without embedding hardcoded CJK string literals.
-var osElevatedTitlePrefixes = []string{
-	string([]rune{0x7ba1, 0x7406, 0x5458, ':'}),
-	string([]rune{0x7ba1, 0x7406, 0x5458, 0xff1a}),
-	string([]rune{0x7cfb, 0x7d71, 0x7ba1, 0x7406, 0x54e1, ':'}),
-	string([]rune{0x7cfb, 0x7d71, 0x7ba1, 0x7406, 0x54e1, 0xff1a}),
-	"administrator:",
-	"administrateur:",
-	"administrador:",
-	"amministratore:",
-	"администратор:",
-	string([]rune{0x7ba1, 0x7406, 0x8005, ':'}),
-	string([]rune{0x7ba1, 0x7406, 0x8005, 0xff1a}),
-	"관리자:",
-	"관리자：",
-	"yönetici:",
-	"quản trị viên:",
-	"المسؤول:",
-}
-
 func friendlyTerminalTitle(raw, fallback string) string {
-	t := termkit.SanitizeTerminalTitle(raw)
-	if t == "" {
-		return fallback
-	}
-	adminPrefix := ""
-	lower := strings.ToLower(t)
-	for _, pref := range osElevatedTitlePrefixes {
-		if strings.HasPrefix(t, pref) {
-			adminPrefix = i18n.T("t_terminal_admin_prefix")
-			t = strings.TrimSpace(strings.TrimPrefix(t, pref))
-			break
-		}
-		if strings.HasPrefix(lower, pref) {
-			adminPrefix = i18n.T("t_terminal_admin_prefix")
-			t = strings.TrimSpace(t[len(pref):])
-			break
-		}
-	}
-
-	tl := strings.ToLower(t)
-	if strings.HasSuffix(tl, ".exe") && (strings.Contains(tl, `\`) || strings.Contains(tl, "/")) {
-		base := strings.ToLower(filepath.Base(t))
-		switch base {
-		case "powershell.exe", "pwsh.exe", "cmd.exe", "bash.exe", "wsl.exe":
-			return adminPrefix + fallback
-		}
-	}
-	if adminPrefix != "" {
-		return adminPrefix + t
-	}
-	return t
+	return termkit.FriendlyTerminalTitle(raw, fallback, i18n.T("t_terminal_admin_prefix"))
 }
 
 // embeddedTermSession represents a workspace-owned terminal session with an arbitrary split tree.
@@ -380,7 +329,6 @@ type embeddedTermState struct {
 	LastFontFP          string
 	LastCursorFP        string
 	LastInterFP         string
-	LastScrollMult      float32
 	PasteConfirm        terminalPasteConfirmState
 	LinkConfirm         terminalLinkConfirmState
 	CommandHistoryModal termtheme.CommandHistoryModalState
@@ -2933,7 +2881,21 @@ func (m *Module) captureTerminalAppearanceFingerprints() {
 	m.term.LastFontFP = cfg.Terminal.FontFingerprint()
 	m.term.LastCursorFP = cfg.Terminal.CursorFingerprint()
 	m.term.LastInterFP = cfg.Terminal.InteractionFingerprint()
-	m.term.LastScrollMult = cfg.Terminal.EffectiveScrollMultiplier()
+}
+
+func (m *Module) allEmbeddedTerminalSessions() []*embeddedTermSession {
+	out := make([]*embeddedTermSession, 0, len(m.term.Sessions)+len(m.term.TearOutWindows))
+	for _, s := range m.term.Sessions {
+		if s != nil {
+			out = append(out, s)
+		}
+	}
+	for _, entry := range m.term.TearOutWindows {
+		if entry != nil && entry.Session != nil {
+			out = append(out, entry.Session)
+		}
+	}
+	return out
 }
 
 func (m *Module) syncTerminalAppearanceOnConfigChange(reason string) {
@@ -2942,14 +2904,12 @@ func (m *Module) syncTerminalAppearanceOnConfigChange(reason string) {
 	fontFP := cfg.Terminal.FontFingerprint()
 	cursorFP := cfg.Terminal.CursorFingerprint()
 	interFP := cfg.Terminal.InteractionFingerprint()
-	scrollMult := cfg.Terminal.EffectiveScrollMultiplier()
 
 	themeChanged := reason == "terminal_themes" || themeFP != m.term.LastThemeFP
 	fontChanged := fontFP != m.term.LastFontFP
 	cursorChanged := cursorFP != m.term.LastCursorFP
 	interChanged := interFP != m.term.LastInterFP
-	scrollChanged := scrollMult != m.term.LastScrollMult
-	if !themeChanged && !fontChanged && !cursorChanged && !interChanged && !scrollChanged {
+	if !themeChanged && !fontChanged && !cursorChanged && !interChanged {
 		return
 	}
 	if reason == "terminal_themes" {
@@ -2972,20 +2932,14 @@ func (m *Module) syncTerminalAppearanceOnConfigChange(reason string) {
 	}
 	var mc float32
 	var cos terminal.CopyOnSelect
+	var sm terminal.ScrollMultiplier
 	if interChanged {
 		mc = m.resolveTerminalContrast()
 		cos = m.resolveTerminalCopyOnSelect()
+		sm = m.resolveTerminalScrollMultiplier()
 		m.term.LastInterFP = interFP
 	}
-	var sm terminal.ScrollMultiplier
-	if scrollChanged {
-		sm = m.resolveTerminalScrollMultiplier()
-		m.term.LastScrollMult = scrollMult
-	}
-	for _, s := range m.term.Sessions {
-		if s == nil {
-			continue
-		}
+	for _, s := range m.allEmbeddedTerminalSessions() {
 		for _, p := range s.Panes {
 			if p == nil || p.Term == nil {
 				continue
@@ -2999,8 +2953,6 @@ func (m *Module) syncTerminalAppearanceOnConfigChange(reason string) {
 			if interChanged {
 				p.Term.SetMinimumContrast(mc)
 				p.Term.SetCopyOnSelect(cos)
-			}
-			if scrollChanged {
 				p.Term.SetScrollMultiplier(sm)
 			}
 			if cursorChanged && len(cursorSeq) > 0 {
@@ -3134,11 +3086,7 @@ func (m *Module) resolveTerminalContrast() float32 {
 }
 
 func (m *Module) resolveTerminalScrollMultiplier() terminal.ScrollMultiplier {
-	mult := m.cfg().Terminal.EffectiveScrollMultiplier()
-	return terminal.ScrollMultiplier{
-		Precision: mult,
-		Discrete:  3 * mult,
-	}
+	return termtheme.ResolveScrollMultiplier(m.cfg().Terminal)
 }
 
 func (m *Module) resolveTerminalClipboardRead() terminal.ClipboardAccess {
@@ -3158,10 +3106,7 @@ func (m *Module) applyTerminalAppearanceToAll() {
 	mc := m.resolveTerminalContrast()
 	cos := m.resolveTerminalCopyOnSelect()
 	sm := m.resolveTerminalScrollMultiplier()
-	for _, s := range m.term.Sessions {
-		if s == nil {
-			continue
-		}
+	for _, s := range m.allEmbeddedTerminalSessions() {
 		for _, p := range s.Panes {
 			if p != nil && p.Term != nil {
 				p.Term.SetTheme(lightTh, darkTh)
@@ -3370,16 +3315,18 @@ func (m *Module) renderTerminalPaneView(p uikit.Palette, sess *embeddedTermSessi
 
 		termHost.Children(func() {
 			type termHostKey struct {
-				term   *terminal.Terminal
-				lazy   bool
-				shader string
+				term     *terminal.Terminal
+				lazy     bool
+				shader   string
+				scrollFP string
 			}
 			ui.DynamicOn(func() termHostKey {
 				m.termRev.Track()
 				return termHostKey{
-					term:   pane.Term,
-					lazy:   pane.LazyPending,
-					shader: m.cfg().Terminal.NormalizedShaderPreset(),
+					term:     pane.Term,
+					lazy:     pane.LazyPending,
+					shader:   m.cfg().Terminal.NormalizedShaderPreset(),
+					scrollFP: m.cfg().Terminal.ScrollbarFingerprint(),
 				}
 			}, func(k termHostKey) {
 				if fx := uikit.TerminalShaderEffect(k.shader); fx != nil {

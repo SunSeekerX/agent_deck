@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
 	codews "agent_deck/internal/modules/code_workspace"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 )
@@ -380,6 +382,152 @@ func TestWorkspaceEngineAlignmentProgressExitPolicySplitAndEnv(t *testing.T) {
 	}
 	if mod.resolveTerminalClipboardRead() != terminal.ClipboardDeny {
 		t.Fatalf("expected ClipboardDeny, got %v", mod.resolveTerminalClipboardRead())
+	}
+}
+
+func TestWorkspaceTearOutScrollMultiplierHotSync(t *testing.T) {
+	mod, h := newTestCodeWSModule(t, true)
+	conn := newEscCaptureConn()
+	var scrolled []int
+	term, err := terminal.New(terminal.Options{
+		Conn:             conn,
+		NoExitMessage:    true,
+		NoBlink:          true,
+		ScrollMultiplier: mod.resolveTerminalScrollMultiplier(),
+		OnScroll: func(rows int) bool {
+			scrolled = append(scrolled, rows)
+			return true
+		},
+	})
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("terminal.New: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = term.Close()
+		_ = conn.Close()
+	})
+
+	pane := &embeddedTermPane{
+		ID:               "ws-tearout-scroll",
+		Term:             term,
+		Running:          true,
+		ScrollbarTracker: termkit.NewScrollbarTracker(),
+	}
+	sess := &embeddedTermSession{
+		ID:           "ws-sess-tearout-scroll",
+		ActivePaneID: pane.ID,
+		Root:         termkit.NewLeaf(pane.ID),
+		Panes:        map[string]*embeddedTermPane{pane.ID: pane},
+	}
+	if mod.term.TearOutWindows == nil {
+		mod.term.TearOutWindows = map[string]*wsTearOutEntry{}
+	}
+	mod.term.TearOutWindows[sess.ID] = &wsTearOutEntry{Session: sess}
+
+	var termEl ui.Element
+	tt := ui.NewTester(func() {
+		terminal.View(term).Ref(&termEl).Style(s.Width(s.Fill), s.Height(s.Fill))
+	}, 400, 240)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+	tt.Frame()
+
+	b := termEl.Bounds()
+	mid := ui.Point{X: b.X + b.W*0.5, Y: b.Y + b.H*0.5}
+	notchDY := float32(40)
+	switch runtime.GOOS {
+	case "windows":
+		notchDY = 99
+	case "linux":
+		notchDY = 50
+	}
+
+	tt.Wheel(mid, 0, -notchDY, false, 0)
+	tt.Frame()
+
+	h.UpdateConfig(func(c *appcfg.Config) {
+		c.Terminal.ScrollMultiplier = 2.0
+	})
+	uistore.Publish(h.Events(), host.ConfigChangedEvent{Reason: "terminal_appearance"})
+	tt.Wheel(mid, 0, -notchDY, false, 0)
+	tt.Frame()
+
+	if len(scrolled) != 2 || scrolled[0] != -3 || scrolled[1] != -6 {
+		t.Fatalf("workspace tearout terminal wheel rows = %v, want [-3 -6]", scrolled)
+	}
+}
+
+func TestWorkspaceScrollMultiplierFineGrainedHotSyncFrom0999To10(t *testing.T) {
+	mod, h := newTestCodeWSModule(t, true)
+	h.UpdateConfig(func(c *appcfg.Config) {
+		c.Terminal.ScrollMultiplier = 0.999
+	})
+	mod.captureTerminalAppearanceFingerprints()
+
+	conn := newEscCaptureConn()
+	var scrolled []int
+	term, err := terminal.New(terminal.Options{
+		Conn:             conn,
+		NoExitMessage:    true,
+		NoBlink:          true,
+		ScrollMultiplier: mod.resolveTerminalScrollMultiplier(),
+		OnScroll: func(rows int) bool {
+			scrolled = append(scrolled, rows)
+			return true
+		},
+	})
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("terminal.New: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = term.Close()
+		_ = conn.Close()
+	})
+
+	pane := &embeddedTermPane{
+		ID:               "ws-fine-scroll",
+		Term:             term,
+		Running:          true,
+		ScrollbarTracker: termkit.NewScrollbarTracker(),
+	}
+	sess := &embeddedTermSession{
+		ID:           "ws-sess-fine-scroll",
+		ActivePaneID: pane.ID,
+		Root:         termkit.NewLeaf(pane.ID),
+		Panes:        map[string]*embeddedTermPane{pane.ID: pane},
+	}
+	mod.term.Sessions = append(mod.term.Sessions, sess)
+
+	var termEl ui.Element
+	tt := ui.NewTester(func() {
+		terminal.View(term).Ref(&termEl).Style(s.Width(s.Fill), s.Height(s.Fill))
+	}, 400, 240)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+	tt.Frame()
+
+	// Switching 0.999 -> 1.0 before the first notch must hot-sync so the first notch scrolls 3 rows (not 2).
+	h.UpdateConfig(func(c *appcfg.Config) {
+		c.Terminal.ScrollMultiplier = 1.0
+	})
+	uistore.Publish(h.Events(), host.ConfigChangedEvent{Reason: "terminal_appearance"})
+
+	b := termEl.Bounds()
+	mid := ui.Point{X: b.X + b.W*0.5, Y: b.Y + b.H*0.5}
+	notchDY := float32(40)
+	switch runtime.GOOS {
+	case "windows":
+		notchDY = 99
+	case "linux":
+		notchDY = 50
+	}
+	tt.Wheel(mid, 0, -notchDY, false, 0)
+	tt.Frame()
+
+	if len(scrolled) != 1 || scrolled[0] != -3 {
+		t.Fatalf("first notch after 0.999 -> 1.0 hot-sync = %v, want [-3]", scrolled)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/telemetry"
 	"agent_deck/internal/core/uikit"
 	lsp "agent_deck/internal/drivers/lsp"
@@ -194,19 +195,17 @@ func (m *Module) uninstallLSPServerAsync(serverID string) {
 	}()
 }
 
-func (m *Module) ToggleGlobalLSPEnabled() {
-	m.codeWS.Data.DisableLSP = !m.codeWS.Data.DisableLSP
+// applyGlobalLSPDisabled applies the LSP disabled/enabled transition across the manager,
+// active tabs (clearing LSP diagnostics and inlay hints when disabled), and status modal.
+func (m *Module) applyGlobalLSPDisabled(disable bool) {
+	m.codeWS.Data.DisableLSP = disable
 	mgr := m.ensureLSPManager()
-	mgr.SetDisabled(m.codeWS.Data.DisableLSP)
-	if m.codeWS.Data.DisableLSP {
-		// Clear cached LSP badges and re-enable static fallback diagnostics immediately.
+	mgr.SetDisabled(disable)
+	if disable {
+		// Clear cached LSP badges, inlay hints, and re-enable static fallback diagnostics immediately.
 		for _, tab := range m.codeWS.Tabs {
 			if tab != nil {
-				tab.ActiveLSPID = ""
-				tab.LSPDiagActive = false
-				tab.RawLSPDiags = nil
-				tab.LSPDiags = nil
-				m.scheduleTabDiagnostics(tab)
+				m.clearTabLSPState(tab)
 			}
 		}
 		if !m.shouldRunWorkspaceIOAsync() {
@@ -235,6 +234,12 @@ func (m *Module) ToggleGlobalLSPEnabled() {
 		m.cwsPower.LSPExtModal.Statuses = mgr.SnapshotStatuses()
 		m.modalRev.Bump()
 	}
+}
+
+func (m *Module) ToggleGlobalLSPEnabled() {
+	dis := !m.codeWS.Data.DisableLSP
+	m.applyGlobalLSPDisabled(dis)
+	m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.DisableLSP = dis })
 	m.saveCodeWorkspaceAsync()
 	m.editorRev.Bump()
 }
@@ -413,14 +418,18 @@ func (m *Module) renderLSPExtensionsModal(p uikit.Palette) {
 		ui.Overlay(func() {
 			em := &m.cwsPower.LSPExtModal
 			c := ui.Current()
+			mask := uikit.NewDialogMaskLock("cws-lspe", uikit.DialogMaskLockOptions{
+				OnClose: uikit.Action(func() {
+					em.Open = false
+					m.bumpOverlayVisibility()
+				}),
+			})
 			back := ui.Box().Key("cws-lspe-back").Style(
 				style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0),
 				style.Background(p.Backdrop), style.ZIndex(45), uikit.BackdropMotion,
 			)
-			back.OnClick(uikit.Action(func() {
-				em.Open = false
-				m.bumpOverlayVisibility()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 45)
 
 			winSz := c.Size().Peek()
 			modalW := float32(780)
@@ -430,11 +439,11 @@ func (m *Module) renderLSPExtensionsModal(p uikit.Palette) {
 			}
 			if winSz.Height > 0 {
 				safeTop := uikit.OverlaySafeTop(c)
-				modalH = min(max(float32(400), (winSz.Height-safeTop-24)*0.80), float32(740))
+				modalH = min(max(float32(400), (winSz.Height-safeTop-uikit.DialogMaskHintReserve-24)*0.80), float32(740))
 			}
 
 			ui.Box().Key("cws-lspe-wrap").Style(
-				style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(0),
+				style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve),
 				style.Padding(10, 14), style.Align(style.Center), style.Justify(style.Center),
 				style.ZIndex(46), uikit.ModalMotion,
 			).PassThrough(true).Children(func() {
@@ -443,6 +452,7 @@ func (m *Module) renderLSPExtensionsModal(p uikit.Palette) {
 					style.Height(modalH), style.MaxHeight(style.Percent(100)),
 					style.Overflow(style.Clip),
 				).Modal().Role(ui.RoleDialog).Label(i18n.T("t_codews_lsp_ext_title"))
+				mask.BindPanel(panel)
 				uikit.StyleFloatingPanel(panel, p, 12, false)
 
 				panel.Children(func() {

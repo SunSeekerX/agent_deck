@@ -162,6 +162,7 @@ func (m *Module) Init(h host.HostContext) error {
 	m.initEmbeddedTerminalState()
 	m.refreshHistoryPolicy()
 	m.loadCodeWorkspaceData()
+	m.syncInitialGlobalEditorPrefs()
 	m.registerSaveQueues(h)
 
 	if h != nil {
@@ -177,6 +178,9 @@ func (m *Module) Init(h host.HostContext) error {
 				if ev.Reason == "privacy_mask" {
 					m.bumpWorkspaceAll()
 					return
+				}
+				if ev.Reason == "editor_prefs" || ev.Reason == "backup_restore" || ev.Reason == "" {
+					m.syncEditorPrefsFromGlobalConfig()
 				}
 				m.syncTerminalAppearanceOnConfigChange(ev.Reason)
 				m.syncTickNeedFlags()
@@ -248,10 +252,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if !m.codeWS.ImportModal.Open {
 				return false
 			}
-			if !m.codeWS.ImportModal.Committing {
-				m.codeWS.ImportModal.Open = false
-				m.bumpOverlayVisibility()
+			if m.codeWS.ImportModal.Committing {
+				uikit.TriggerDialogMaskShake("cws-imp")
+				return true
 			}
+			m.codeWS.ImportModal.Open = false
+			m.bumpOverlayVisibility()
 			return true
 		},
 		Render: m.renderWorkspaceImportModal,
@@ -265,10 +271,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if !m.codeWS.CreateModal.Open {
 				return false
 			}
-			if !m.codeWS.CreateModal.Busy {
-				m.codeWS.CreateModal.Open = false
-				m.bumpOverlayVisibility()
+			if m.codeWS.CreateModal.Busy {
+				uikit.TriggerDialogMaskShake("cws-new")
+				return true
 			}
+			m.codeWS.CreateModal.Open = false
+			m.bumpOverlayVisibility()
 			return true
 		},
 		Render: m.renderWorkspaceCreateModal,
@@ -297,10 +305,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if !m.codeWS.DeleteFolderModal.Open {
 				return false
 			}
-			if !m.codeWS.DeleteFolderModal.Deleting && !m.codeWS.DeleteFolderModal.Releasing {
-				m.codeWS.DeleteFolderModal.dismiss()
-				m.bumpOverlayVisibility(&m.modalRev)
+			if m.codeWS.DeleteFolderModal.Deleting || m.codeWS.DeleteFolderModal.Releasing {
+				uikit.TriggerDialogMaskShake("cws-delproj")
+				return true
 			}
+			m.codeWS.DeleteFolderModal.dismiss()
+			m.bumpOverlayVisibility(&m.modalRev)
 			return true
 		},
 		Render: m.renderWorkspaceDeleteFolderModal,
@@ -315,6 +325,10 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		OnEscape: func() bool {
 			if m.cwsPower == nil || !m.cwsPower.SearchModal.Open {
 				return false
+			}
+			if m.cwsPower.SearchModal.Replacing {
+				uikit.TriggerDialogMaskShake("cws-search")
+				return true
 			}
 			m.closeWorkspaceSearchModal()
 			m.bumpOverlayVisibility()
@@ -350,10 +364,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if m.cwsPower == nil || !m.cwsPower.TreeModal.Open {
 				return false
 			}
-			if !m.cwsPower.TreeModal.Busy {
-				m.cwsPower.TreeModal.Open = false
-				m.bumpOverlayVisibility()
+			if m.cwsPower.TreeModal.Busy {
+				uikit.TriggerDialogMaskShake("cws-tree-crud")
+				return true
 			}
+			m.cwsPower.TreeModal.Open = false
+			m.bumpOverlayVisibility()
 			return true
 		},
 		Render: m.renderTreeEntryInputModal,
@@ -453,10 +469,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if m.gitUI == nil || !m.gitUI.Review.Open {
 				return false
 			}
-			if !m.gitUI.Review.Committing {
-				m.gitUI.Review.Open = false
-				m.bumpOverlayVisibility(&m.gitRev)
+			if m.gitUI.Review.Committing || m.gitUI.Review.ActionBusy {
+				uikit.TriggerDialogMaskShake("git-review")
+				return true
 			}
+			m.gitUI.Review.Open = false
+			m.bumpOverlayVisibility(&m.gitRev)
 			return true
 		},
 		Render: m.renderGitReviewModal,
@@ -472,10 +490,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if m.gitUI == nil || !m.gitUI.Worktree.Open {
 				return false
 			}
-			if !m.gitUI.Worktree.Busy {
-				m.gitUI.Worktree.Open = false
-				m.bumpOverlayVisibility(&m.gitRev)
+			if m.gitUI.Worktree.Busy {
+				uikit.TriggerDialogMaskShake("git-wt")
+				return true
 			}
+			m.gitUI.Worktree.Open = false
+			m.bumpOverlayVisibility(&m.gitRev)
 			return true
 		},
 		Render: m.renderWorktreeManagerModal,
@@ -555,10 +575,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if m.cwsPower == nil || !m.cwsPower.MountSSHModal.Open {
 				return false
 			}
-			if !m.cwsPower.MountSSHModal.Busy {
-				m.cwsPower.MountSSHModal.Open = false
-				m.bumpOverlayVisibility()
+			if m.cwsPower.MountSSHModal.Busy {
+				uikit.TriggerDialogMaskShake("cws-mssh")
+				return true
 			}
+			m.cwsPower.MountSSHModal.Open = false
+			m.bumpOverlayVisibility()
 			return true
 		},
 		Render: m.renderMountRemoteSSHModal,
@@ -591,10 +613,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if m.cwsPower == nil || !m.cwsPower.LSPRenameModal.Open {
 				return false
 			}
-			if !m.cwsPower.LSPRenameModal.Busy {
-				m.cwsPower.LSPRenameModal.Open = false
-				m.bumpOverlayVisibility()
+			if m.cwsPower.LSPRenameModal.Busy {
+				uikit.TriggerDialogMaskShake("cws-lspr")
+				return true
 			}
+			m.cwsPower.LSPRenameModal.Open = false
+			m.bumpOverlayVisibility()
 			return true
 		},
 		Render: m.renderLSPRenameModal,

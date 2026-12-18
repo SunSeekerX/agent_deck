@@ -64,8 +64,10 @@ func (d *editorDrawerState) setDraftVisual(v registry.VisualConfig) {
 	d.WireAPI, d.AuthMode = v.WireAPI, v.AuthMode
 	d.SonnetModel, d.OpusModel, d.HaikuModel = v.SonnetModel, v.OpusModel, v.HaikuModel
 	d.SubagentModel, d.ReasoningModel = v.SubagentModel, v.ReasoningModel
+	d.ModelContextWindow = v.ModelContextWindow
 	d.AutoCompactThreshold = v.AutoCompactThreshold
 	d.AuthEdited = false
+	d.ContextWindowEdited = false
 	d.AutoCompactEdited = false
 	d.InitialVisual = d.currentVisualConfig()
 }
@@ -422,6 +424,7 @@ func (m *Module) saveEditorConfigWithOptions(closeAfter bool, saveAsNewProfile b
 			snapshot.MarkSaved()
 			d.Draft = snapshot
 			d.setDraftVisual(nextVisual)
+			d.SavedContextWindow = nextVisual.ModelContextWindow
 			d.SavedAutoCompact = nextVisual.AutoCompactThreshold
 			d.ParamValidationErrs = nil
 			d.ParamDraftValues = nil

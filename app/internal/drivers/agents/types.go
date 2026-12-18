@@ -125,6 +125,7 @@ type DiscoveredFile struct {
 type VisualConfig struct {
 	ReplaceProviderAuth     bool              `json:"-"`
 	AutoCompactEdited       bool              `json:"-"`
+	ContextWindowEdited     bool              `json:"-"`
 	CodexCatalogURL         string            `json:"-"` // 经在线探测确认支持 Codex 原生目录（models[] schema）时的有效 model_catalog_url
 	UseOnlineCatalog        bool              `json:"-"`
 	CodexCatalogUnsupported bool              `json:"-"` // 经在线探测确认上游仅返回普通 OpenAI 列表（data[]），禁止写入 model_catalog_url
@@ -137,6 +138,7 @@ type VisualConfig struct {
 	HaikuModel              string            `json:"haikuModel,omitempty"`     // Claude Code: ANTHROPIC_DEFAULT_HAIKU_MODEL
 	SubagentModel           string            `json:"subagentModel,omitempty"`  // Claude Code: CLAUDE_CODE_SUBAGENT_MODEL
 	ReasoningModel          string            `json:"reasoningModel,omitempty"` // Claude Code: ANTHROPIC_REASONING_MODEL
+	ModelContextWindow      string            `json:"modelContextWindow,omitempty"`
 	AutoCompactThreshold    string            `json:"autoCompactThreshold,omitempty"`
 	WireAPI                 string            `json:"wireApi,omitempty"`
 	AuthMode                string            `json:"authMode,omitempty"`

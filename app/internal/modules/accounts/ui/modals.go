@@ -15,15 +15,21 @@ func (m *Module) renderAccountNoteModal(p uikit.Palette) {
 		m.modalRev.Track()
 		return m.noteModal.Open
 	}, func() {
+		c := ui.Current()
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("accounts_note_modal", uikit.DialogMaskLockOptions{
+				OnClose: m.modalRev.Action(func() {
+					m.noteModal.Open = false
+				}),
+			})
 			back := ui.Box().Key("anm-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(32)).Style(uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				m.noteModal.Open = false
-			}))
-			ui.Column().Key("anm-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(33)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 32)
+			ui.Column().Key("anm-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(33)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
 				panel := ui.Column().Key("anm-panel").Selectable().Style(s.Width(m.coreModalWidth(420, 32)), s.Overflow(s.Clip)).
 					Modal().Role(ui.RoleDialog).Label(i18n.T("t_accounts_note_modal_title"))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 				panel.Children(func() {
 					ui.Row().Style(s.Padding(12, 16), s.Align(s.Center)).Children(func() {
 						ui.Text(i18n.T("t_accounts_note_modal_title")).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
@@ -84,17 +90,19 @@ func (m *Module) renderAccountSwitchGuardModal(p uikit.Palette) {
 		m.modalRev.Track()
 		return st.Open
 	}, func() {
+		c := ui.Current()
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("accounts_switch_guard_modal", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("asg-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(33)).Style(uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				if !st.Busy {
-					st.Open = false
-				}
-			}))
-			ui.Column().Key("asg-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(34)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 33)
+			ui.Column().Key("asg-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(34)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
 				panel := ui.Column().Key("asg-panel").Selectable().Style(s.Width(m.coreModalWidth(470, 32)), s.Overflow(s.Clip)).
 					Modal().Role(ui.RoleDialog).Label(i18n.T("t_accounts_confirm_switch_title"))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 				panel.Children(func() {
 					ui.Row().Style(s.Padding(12, 16), s.Align(s.Center), s.Gap(8)).Children(func() {
 						ui.Icon(uikit.IconSwitch).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Accent), s.NoShrink(true))
@@ -207,18 +215,28 @@ func (m *Module) renderVaultCryptoModal(p uikit.Palette) {
 		m.modalRev.Track()
 		return st.Open
 	}, func() {
+		c := ui.Current()
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("accounts_vault_crypto_modal", uikit.DialogMaskLockOptions{
+				OnClose: m.modalRev.Action(func() {
+					if !st.Busy {
+						st.ShowPass = false
+						st.Open = false
+					}
+				}),
+				Busy: func() bool {
+					m.modalRev.Track()
+					return st.Busy
+				},
+			})
 			back := ui.Box().Key("acv-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(34)).Style(uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				if !st.Busy {
-					st.ShowPass = false
-					st.Open = false
-				}
-			}))
-			ui.Column().Key("acv-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(35)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 34)
+			ui.Column().Key("acv-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(35)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
 				panel := ui.Column().Key("acv-panel").Selectable().Style(s.Width(m.coreModalWidth(520, 32)), s.Overflow(s.Clip)).
 					Modal().Role(ui.RoleDialog).Label(i18n.T("t_accounts_crypto_modal_title"))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 				panel.Children(func() {
 					passSig := uikit.BindString(&st.Passphrase)
 					fileSig := uikit.BindString(&st.FilePath)
@@ -463,28 +481,37 @@ func (m *Module) renderAccountEnvSyncModal(p uikit.Palette) {
 	}, func() {
 		c := ui.Current()
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("accounts_env_sync_modal", uikit.DialogMaskLockOptions{
+				OnClose: m.modalRev.Action(func() {
+					if !st.Busy {
+						st.Open = false
+					}
+				}),
+				Busy: func() bool {
+					m.modalRev.Track()
+					return st.Busy
+				},
+			})
 			back := ui.Box().Key("aes-back").Style(
 				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
 				s.Background(p.Backdrop), s.ZIndex(35), uikit.BackdropMotion,
 			)
-			back.OnClick(m.modalRev.Action(func() {
-				if !st.Busy {
-					st.Open = false
-				}
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 35)
 
 			ui.Column().Key("aes-wrap").Style(
-				s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(0),
+				s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve),
 				s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(36), uikit.ModalMotion,
 			).PassThrough(true).Children(func() {
 				title := i18n.T("t_accounts_env_sync_modal_title")
 				panel := ui.Column().Key("aes-panel").Selectable().Style(
 					s.Width(m.coreModalWidth(520, 44)),
 					s.MaxWidth(s.Percent(100)),
-					s.MaxHeight(uikit.OverlayMaxHeightFunc(c, 640, 24)),
+					s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 640, 24)),
 					s.Overflow(s.Clip),
 				).Modal().Role(ui.RoleDialog).Label(title)
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 				panel.Children(func() {
 					modeSig := uikit.BindInt(&st.Mode, func(_ int) {
 						m.bumpModal()

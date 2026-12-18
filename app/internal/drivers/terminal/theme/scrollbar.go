@@ -262,6 +262,23 @@ func RenderTerminalViewWithMount(
 			})
 		}
 
+		var cachedAnchorGen uint64
+		var cachedAnchorTotal int
+		var cachedAnchors []terminal.CommandAnchor
+		showMarks := mode != "hidden" && tc.ScrollbarCommandMarksEnabled()
+		getCachedAnchors := func(total int) []terminal.CommandAnchor {
+			if !showMarks {
+				return nil
+			}
+			gen := term.AnchorGen()
+			if gen != cachedAnchorGen || total != cachedAnchorTotal || cachedAnchors == nil {
+				cachedAnchorGen = gen
+				cachedAnchorTotal = total
+				cachedAnchors = term.CommandAnchors()
+			}
+			return cachedAnchors
+		}
+
 		if tracker != nil {
 			cols, rows := term.Size()
 			if cols > 0 && rows > 0 {
@@ -283,7 +300,7 @@ func RenderTerminalViewWithMount(
 				el.Repaint()
 			})
 
-			if mode == "always" {
+			if mode == "always" || showMarks {
 				el.DrawOver(func(p *ui.Painter, r ui.Rect) {
 					cols, rows := term.Size()
 					if cols > 0 && rows > 0 {
@@ -295,30 +312,37 @@ func RenderTerminalViewWithMount(
 						return
 					}
 					if total > viewRows {
+						if showMarks {
+							drawScrollbarCommandMarks(p, r, barStyle, total, viewRows, getCachedAnchors(total), dark)
+						}
 						// 鼠标悬停或拖拽中由 MyGo 原生 drawScrollbar 直接渲染真实 Ghostty 位置，避免双重绘制
-						if hovered || dragging {
-							return
+						if mode == "always" && !hovered && !dragging {
+							sb := ui.Scrollbar{
+								Box:     r,
+								View:    float32(viewRows),
+								Content: float32(total),
+								Offset:  float32(offset),
+								Style:   barStyle,
+							}
+							p.Scrollbar(sb, ui.ScrollbarState{Color: termFg})
 						}
-						sb := ui.Scrollbar{
-							Box:     r,
-							View:    float32(viewRows),
-							Content: float32(total),
-							Offset:  float32(offset),
-							Style:   barStyle,
-						}
-						p.Scrollbar(sb, ui.ScrollbarState{Color: termFg})
 						return
 					}
 					// 尚无历史回滚行时，始终模式展示柔和轨道与极淡静态占位滑块，消除进出悬停闪烁
-					drawIdleScrollbar(p, r, barStyle, termFg)
+					if mode == "always" {
+						drawIdleScrollbar(p, r, barStyle, termFg)
+					}
 				})
 			}
-		} else if mode == "always" {
+		} else if mode == "always" || showMarks {
 			el.DrawOver(func(p *ui.Painter, r ui.Rect) {
-				if hovered {
-					return
+				pos := term.ScrollPosition()
+				if !pos.AltScreen && pos.Height > 0 && pos.Total > pos.Height && showMarks {
+					drawScrollbarCommandMarks(p, r, barStyle, pos.Total, pos.Height, getCachedAnchors(pos.Total), dark)
 				}
-				drawIdleScrollbar(p, r, barStyle, termFg)
+				if mode == "always" && !hovered && (pos.Total <= pos.Height || pos.Height <= 0) {
+					drawIdleScrollbar(p, r, barStyle, termFg)
+				}
 			})
 		}
 
@@ -331,19 +355,20 @@ func RenderTerminalViewWithMount(
 	host.Children(func() {
 		if !isTerminalMounted(term) {
 			tv = mountInner()
-			return
+		} else {
+			ready := ui.NewSignal(false)
+			alive := true
+			ui.OnCleanup(func() { alive = false })
+			ui.Show(ready, func() {
+				tv = mountInner()
+			})
+			c.Post(func() {
+				if alive && !ready.Peek() {
+					ready.Set(true)
+				}
+			})
 		}
-		ready := ui.NewSignal(false)
-		alive := true
-		ui.OnCleanup(func() { alive = false })
-		ui.Show(ready, func() {
-			tv = mountInner()
-		})
-		c.Post(func() {
-			if alive && !ready.Peek() {
-				ready.Set(true)
-			}
-		})
+		renderTerminalStickyOverlay(key, term, func() ui.Element { return tv }, tc, barStyle, baseTheme, dark)
 	})
 	return tv
 }

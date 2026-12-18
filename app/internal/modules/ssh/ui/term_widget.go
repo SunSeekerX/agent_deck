@@ -262,14 +262,74 @@ type terminalWidgetState struct {
 	cachedSearchByLineGen uint64
 	cachedSearchByLineLen int
 	cachedSearchByLine    map[int][]int
+	stickyRev       *ui.Signal[uint64]
+	stickySyncSess  *termemu.Session
+	stickySyncShow  bool
+	stickySyncID    uint64
+	stickySyncRow   int
+	stickySyncTotal int
+	stickySyncAtBot bool
 }
 
 func newTerminalWidgetState() *terminalWidgetState {
 	return &terminalWidgetState{
-		fontSize:  appcfg.DefaultTerminalFontSize,
-		blinkBase: time.Now(),
-		lineCache: map[uint64]cachedLinePaint{},
+		fontSize:        appcfg.DefaultTerminalFontSize,
+		blinkBase:       time.Now(),
+		lineCache:       map[uint64]cachedLinePaint{},
+		stickyRev:       ui.NewSignal[uint64](0),
+		stickySyncAtBot: true,
 	}
+}
+
+func (w *terminalWidgetState) bumpSticky() {
+	if w != nil && w.stickyRev != nil {
+		w.stickyRev.Set(w.stickyRev.Peek() + 1)
+	}
+}
+
+// syncStickyFromSession compares the lightweight sticky snapshot of sess against the last published state
+// and only bumps stickyRev when sticky visibility, active anchor, anchor count, or bottom state actually changed.
+func (w *terminalWidgetState) syncStickyFromSession(sess *termemu.Session) {
+	if w == nil {
+		return
+	}
+	var show bool
+	var anchorID uint64
+	var row int
+	var total int
+	atBot := true
+	if sess != nil {
+		anchor, cnt, ok := sess.StickyCommandAtTop()
+		show = ok
+		anchorID = anchor.ID
+		row = anchor.Row
+		total = cnt
+		atBot = sess.ScrollOffset() == 0
+	}
+	// If neither previous nor current state displays a sticky bar or return-to-bottom pill,
+	// avoid redundant reactive updates when only the session pointer or anchor count changed invisibly.
+	if !show && atBot && !w.stickySyncShow && w.stickySyncAtBot {
+		w.stickySyncSess = sess
+		w.stickySyncID = anchorID
+		w.stickySyncRow = row
+		w.stickySyncTotal = total
+		return
+	}
+	if w.stickySyncSess == sess &&
+		w.stickySyncShow == show &&
+		w.stickySyncID == anchorID &&
+		w.stickySyncRow == row &&
+		w.stickySyncTotal == total &&
+		w.stickySyncAtBot == atBot {
+		return
+	}
+	w.stickySyncSess = sess
+	w.stickySyncShow = show
+	w.stickySyncID = anchorID
+	w.stickySyncRow = row
+	w.stickySyncTotal = total
+	w.stickySyncAtBot = atBot
+	w.bumpSticky()
 }
 
 func (w *terminalWidgetState) ensureMetrics(monoFont string) {
@@ -693,6 +753,7 @@ func (a *Module) renderNativeTerminalPane(p uikit.Palette, tab *sshTerminalTab) 
 	box.OnScroll(func(ev ui.ScrollEvent) bool {
 		took := a.handleTerminalScroll(tab, ev)
 		if took {
+			w.syncStickyFromSession(tab.session)
 			w.repaint()
 		}
 		return took
@@ -701,6 +762,7 @@ func (a *Module) renderNativeTerminalPane(p uikit.Palette, tab *sshTerminalTab) 
 	box.OnKey(func(ev ui.KeyEvent) bool {
 		took := a.handleTerminalKey(tab, ev)
 		if took {
+			w.syncStickyFromSession(tab.session)
 			w.repaint()
 		}
 		return took
@@ -729,6 +791,10 @@ func (a *Module) renderNativeTerminalPane(p uikit.Palette, tab *sshTerminalTab) 
 
 	box.ContextMenu(func(m *ui.Menu) {
 		a.buildTerminalContextMenu(m, tab)
+	})
+
+	box.Children(func() {
+		a.renderSSHTerminalStickyOverlay(p, tab)
 	})
 
 	ui.Effect(func() {
@@ -1720,6 +1786,7 @@ func (w *terminalWidgetState) dragSSHScrollbar(sess *termemu.Session, y float32)
 	scrollOffset := w.lastSnap.ScrollbackLen - topOffset
 	sess.SetScrollOffset(scrollOffset)
 	w.lastSnap = sess.Snapshot()
+	w.bumpSticky()
 }
 
 func (w *terminalWidgetState) selectedText(sess *termemu.Session) (string, bool) {
@@ -1933,6 +2000,15 @@ func (a *Module) handleTerminalKeyDown(tab *sshTerminalTab, ev ui.KeyEvent) bool
 					return true
 				}
 			}
+		}
+	}
+	if ctrl && !shift && !alt && (ev.Key == ui.KeyUp || ev.Key == ui.KeyDown) && tab.session != nil {
+		dir := 1
+		if ev.Key == ui.KeyUp {
+			dir = -1
+		}
+		if _, ok := tab.session.JumpCommandAnchor(dir); ok {
+			return true
 		}
 	}
 	if ctrl && !shift && !alt && ev.Key == ui.KeyEqual {

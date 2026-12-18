@@ -641,6 +641,19 @@ func (m *Module) executeAgentUpdate(ag registry.DiscoveredAgent, opt registry.Up
 			m.agentUpdateModal.Open = false
 			return
 		}
+		preflightFn := m.agentUpdatePreflightFn
+		if preflightFn == nil {
+			preflightFn = registry.CheckAgentUpdatePreflight
+		}
+		preflight, err := preflightFn(ag, opt)
+		if err != nil {
+			m.toast(i18n.T("t_agents_ver_update_preflight_failed_title"), i18n.Tf("t_agents_ver_update_preflight_failed", i18n.Args{"error": i18n.FormatError(err)}), "error")
+			return
+		}
+		if preflight.RunningProcessCount > 0 {
+			m.toast(i18n.T("t_agents_ver_update_running_title"), i18n.Tf("t_agents_ver_update_running_blocked", i18n.Args{"count": preflight.RunningProcessCount}), "warning")
+			return
+		}
 		title := ag.Spec.Name + " Update"
 		m.markAgentPendingUpdate(ag.Key)
 		if m.host != nil && m.host.Terminal() != nil {
@@ -806,16 +819,22 @@ func (m *Module) renderAgentUpdateModal(p uikit.Palette) {
 		return hasAgent
 	}, func() {
 		ui.Overlay(func() {
+			c := ui.Current()
+			mask := uikit.NewDialogMaskLock("agents_update_modal", uikit.DialogMaskLockOptions{
+				OnClose: m.modalRev.Action(func() {
+					m.agentUpdateModal.Open = false
+				}),
+			})
 			back := ui.Box().Key("agent-upd-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(33), uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				m.agentUpdateModal.Open = false
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 33)
 
 			title := i18n.T("t_agents_ver_modal_title")
-			ui.Column().Key("agent-upd-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(34), uikit.EditorModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("agent-upd-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(34), uikit.EditorModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("agent-upd-panel").Selectable().Style(s.Width(m.coreModalWidthFunc(540, 40)), s.Overflow(s.Clip)).
-						Modal().Role(ui.RoleDialog).Label(title)
-					styleAgentDialog(panel, p, 13)
+					Modal().Role(ui.RoleDialog).Label(title)
+				styleAgentDialog(panel, p, 13)
+				mask.BindPanel(panel)
 					panel.Children(func() {
 						ui.DynamicOn(func() agentUpdateModalBodyKey {
 							m.modalRev.Track()

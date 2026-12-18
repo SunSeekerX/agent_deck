@@ -4,13 +4,19 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
 
+	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/host"
 	termkit "agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/drivers/terminal/native"
+	termtheme "agent_deck/internal/drivers/terminal/theme"
 	"agent_deck/internal/kit/uistore"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 )
 
 func TestAppearanceSelectionPublishesConfigChangedEvent(t *testing.T) {
@@ -241,5 +247,96 @@ func TestCustomThemeSaveParticipatesInBeforeQuitAndRetry(t *testing.T) {
 	loaded2, err := termkit.LoadCustomSchemes(m.ws.CustomSchemesPath)
 	if err != nil || len(loaded2) != 2 {
 		t.Fatalf("expected 2 themes on disk after RetrySave, got len=%d err=%v", len(loaded2), err)
+	}
+}
+
+func TestTerminalScrollMultiplierDiscreteSpeedAndHotSync(t *testing.T) {
+	m, h := newIsolatedTerminalModule(t, true)
+	defer func() { _ = m.Shutdown(context.Background()) }()
+
+	h.UpdateConfig(func(c *appcfg.Config) {
+		c.Terminal.ScrollMultiplier = 0.999
+	})
+	m.captureAppliedAppearanceFingerprints()
+
+	conn := newFindTestConn()
+	var scrolled []int
+	term, err := terminal.New(terminal.Options{
+		Conn:             conn,
+		NoExitMessage:    true,
+		NoBlink:          true,
+		ScrollMultiplier: termtheme.ResolveScrollMultiplier(m.cfg().Terminal),
+		OnScroll: func(rows int) bool {
+			scrolled = append(scrolled, rows)
+			return true
+		},
+	})
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("terminal.New: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = term.Close()
+		_ = conn.Close()
+	})
+
+	pane := &terminalPane{
+		ID:               "tp-scroll",
+		Term:             term,
+		Running:          true,
+		ScrollbarTracker: termkit.NewScrollbarTracker(),
+		CreatedAt:        time.Now(),
+	}
+	sess := &terminalSession{
+		ID:           "ts-scroll",
+		ActivePaneID: pane.ID,
+		Root:         termkit.NewLeaf(pane.ID),
+		Panes:        map[string]*terminalPane{pane.ID: pane},
+		CreatedAt:    time.Now(),
+		LastActiveAt: time.Now(),
+	}
+	m.ws.Sessions = append(m.ws.Sessions, sess)
+
+	var termEl ui.Element
+	tt := ui.NewTester(func() {
+		terminal.View(term).Ref(&termEl).Style(s.Width(s.Fill), s.Height(s.Fill))
+	}, 400, 240)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+	tt.Frame()
+
+	b := termEl.Bounds()
+	mid := ui.Point{X: b.X + b.W*0.5, Y: b.Y + b.H*0.5}
+	notchDY := float32(40)
+	switch runtime.GOOS {
+	case "windows":
+		notchDY = 99
+	case "linux":
+		notchDY = 50
+	}
+
+	// Fine-grained 0.999 -> 1.0 change via ConfigChangedEvent must hot-sync so first notch scrolls 3 rows (not 2).
+	h.UpdateConfig(func(c *appcfg.Config) {
+		c.Terminal.ScrollMultiplier = 1.0
+	})
+	uistore.Publish(h.Events(), host.ConfigChangedEvent{Reason: "terminal_appearance"})
+	tt.Wheel(mid, 0, -notchDY, false, 0)
+	tt.Frame()
+
+	// Default 1.0x after ApplyTerminalInteractionOnlyToAll must keep 3 rows/notch (same as workspace).
+	m.ApplyTerminalInteractionOnlyToAll()
+	tt.Wheel(mid, 0, -notchDY, false, 0)
+	tt.Frame()
+
+	// Updating ScrollMultiplier via external ConfigChangedEvent must hot-sync via InteractionFingerprint.
+	h.UpdateConfig(func(c *appcfg.Config) {
+		c.Terminal.ScrollMultiplier = 2.0
+	})
+	uistore.Publish(h.Events(), host.ConfigChangedEvent{Reason: "terminal_appearance"})
+	tt.Wheel(mid, 0, -notchDY, false, 0)
+	tt.Frame()
+
+	if len(scrolled) != 3 || scrolled[0] != -3 || scrolled[1] != -3 || scrolled[2] != -6 {
+		t.Fatalf("console terminal wheel rows = %v, want [-3 -3 -6]", scrolled)
 	}
 }

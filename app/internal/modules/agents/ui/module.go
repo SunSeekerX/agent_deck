@@ -73,6 +73,7 @@ type Module struct {
 	pendingAgentUpdateCount atomic.Int32
 	agentPendingRefreshing  bool
 	agentVersionCheckFn     func(context.Context, []registry.DiscoveredAgent, registry.VersionCheckOptions) map[string]registry.AgentVersionInfo
+	agentUpdatePreflightFn  func(registry.DiscoveredAgent, registry.UpdateOption) (registry.AgentUpdatePreflight, error)
 
 	versionCancelMu sync.Mutex
 	versionCancel   context.CancelFunc
@@ -357,7 +358,14 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if !m.editorDrawer.Open {
 				return false
 			}
+			if m.editorDrawer.Saving || m.editorDrawer.Loading {
+				uikit.TriggerDialogMaskShake("agents_editor_drawer")
+				return true
+			}
 			m.CloseEditorDrawer()
+			if m.editorDrawer.Open {
+				uikit.TriggerDialogMaskShake("agents_editor_drawer")
+			}
 			return true
 		},
 		Render: m.renderEditorDrawer,
@@ -458,6 +466,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 				return false
 			}
 			if m.clientReloadModal.BusyClientID != "" || m.clientReloadModal.BatchBusy {
+				uikit.TriggerDialogMaskShake("agents_client_reload_modal")
 				return true
 			}
 			m.closeClientReloadModal()
@@ -477,6 +486,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 				return false
 			}
 			if m.uninstallModal.Running {
+				uikit.TriggerDialogMaskShake("agents_uninstall_modal")
 				return true
 			}
 			m.closeUninstallModal()

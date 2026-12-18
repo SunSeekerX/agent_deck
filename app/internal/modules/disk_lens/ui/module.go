@@ -114,10 +114,12 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 			if !m.diskWS.DeleteModal.Open {
 				return false
 			}
-			if !m.diskWS.DeleteModal.Busy {
-				m.dismissDiskDeleteModal()
-				m.modalRev.Bump()
+			if m.diskWS.DeleteModal.Busy {
+				uikit.TriggerDialogMaskShake("disk.delete")
+				return true
 			}
+			m.dismissDiskDeleteModal()
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderDiskDeleteModal,
@@ -146,10 +148,12 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 			if !m.diskWS.RulesModal.Open {
 				return false
 			}
-			if !m.diskWS.RulesModal.Syncing {
-				m.diskWS.RulesModal.Open = false
-				m.modalRev.Bump()
+			if m.diskWS.RulesModal.Syncing {
+				uikit.TriggerDialogMaskShake("disk.rules")
+				return true
 			}
+			m.diskWS.RulesModal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderDiskRulesModal,
@@ -178,10 +182,12 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 			if !m.diskWS.NewFolderModal.Open {
 				return false
 			}
-			if !m.diskWS.NewFolderModal.Busy {
-				m.diskWS.NewFolderModal.Open = false
-				m.modalRev.Bump()
+			if m.diskWS.NewFolderModal.Busy {
+				uikit.TriggerDialogMaskShake("disk.new_folder")
+				return true
 			}
+			m.diskWS.NewFolderModal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderDiskNewFolderModal,
@@ -195,10 +201,12 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 			if !m.diskWS.RenameModal.Open {
 				return false
 			}
-			if !m.diskWS.RenameModal.Busy {
-				m.diskWS.RenameModal.Open = false
-				m.modalRev.Bump()
+			if m.diskWS.RenameModal.Busy {
+				uikit.TriggerDialogMaskShake("disk.rename")
+				return true
 			}
+			m.diskWS.RenameModal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderDiskRenameModal,

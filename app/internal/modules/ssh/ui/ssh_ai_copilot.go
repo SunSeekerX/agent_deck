@@ -1384,15 +1384,24 @@ func (a *Module) renderSSHAICopilotModal(p uikit.Palette) {
 		return
 	}
 	ui.Overlay(func() {
+		mask := uikit.NewDialogMaskLock("ssh_ai_copilot_modal", uikit.DialogMaskLockOptions{
+			Busy: func() bool {
+				a.modalRev.Track()
+				return m.Loading
+			},
+			OnClose: a.modalRev.Action(func() {
+				a.closeSSHAICopilotModal()
+			}),
+		})
 		back := ui.Box().Key("sshai-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion)
-		back.OnClick(uikit.Action(func() {
-			a.closeSSHAICopilotModal()
-		}))
-		ui.Column().Key("sshai-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+		mask.BindBackdrop(back)
+		mask.RenderHint(p, 36)
+		ui.Column().Key("sshai-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
 
 			panel := ui.Column().Key("sshai-panel").Selectable().Style(style.Width(panelW), style.MaxHeight(640), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), style.Overflow(style.Clip)).
 				Modal().Role(ui.RoleDialog).Label(title)
-				panel.Children(func() {
+			mask.BindPanel(panel)
+			panel.Children(func() {
 					// 顶部标题与模型/离线徽标
 					ui.Row().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
 

@@ -882,12 +882,17 @@ func (m *Module) renderEnvVarModal(p uikit.Palette) {
 		if !mk.open {
 			return
 		}
+		c := ui.Current()
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("env_var_modal", uikit.DialogMaskLockOptions{
+				OnClose: m.modalRev.Action(func() {
+					m.ws.VarModal.Open = false
+				}),
+			})
 			back := ui.Box().Key("envvar-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(32), uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				m.ws.VarModal.Open = false
-			}))
-			ui.Column().Key("envvar-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 32)
+			ui.Column().Key("envvar-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
 				title := i18n.T("t_env_modal_title_add")
 				if mk.isEdit {
 					title = i18n.T("t_env_modal_title_edit")
@@ -897,7 +902,8 @@ func (m *Module) renderEnvVarModal(p uikit.Palette) {
 					s.Width(func() float32 { return m.coreModalWidth(500, 40) }),
 					s.Overflow(s.Clip),
 				).Modal().Role(ui.RoleDialog).Label(title)
-					uikit.StyleFloatingPanel(panel, p, 13, false)
+				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 					panel.Children(func() {
 						ui.Row().Style(s.Padding(12, 16), s.Align(s.Center)).Children(func() {
 							ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))

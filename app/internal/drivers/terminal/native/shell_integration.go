@@ -1,9 +1,12 @@
 package terminal
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
+
+	termkit "agent_deck/internal/drivers/terminal/kit"
 )
 
 // Ghostty's C API preserves prompts by default. zsh instead redraws the
@@ -181,4 +184,144 @@ func (p *promptTracker) finish() {
 	case 'C', 'D':
 		p.atPrompt = false
 	}
+}
+
+const maxOSC633CommandBytes = 12288
+
+var osc633Marker = []byte("\x1b]633;E;")
+
+// osc633Parser streams raw PTY bytes to the VT parser while synchronizing
+// OSC 633;E explicit command reports immediately before the subsequent OSC 133;C.
+type osc633Parser struct {
+	state    uint8 // 0=ground, 1=in633E, 2=in633E_sawESC
+	tail     [7]byte
+	tailLen  int
+	buf      []byte
+	overflow bool
+}
+
+func (o *osc633Parser) write(data []byte, writeVT func([]byte), onExplicit func(cmd string, suppressed bool)) {
+	if len(data) == 0 {
+		return
+	}
+	if o.state == 0 && o.tailLen == 0 && !bytes.Contains(data, osc633Marker) && !bytes.ContainsRune(data[max(0, len(data)-7):], 0x1b) {
+		writeVT(data)
+		return
+	}
+	segStart := 0
+	i := 0
+	for i < len(data) {
+		switch o.state {
+		case 0:
+			// Check cross-chunk prefix match if a previous chunk ended with a partial "\x1b]633;E;".
+			if o.tailLen > 0 {
+				need := len(osc633Marker) - o.tailLen
+				matched := 0
+				for matched < need && i+matched < len(data) && data[i+matched] == osc633Marker[o.tailLen+matched] {
+					matched++
+				}
+				if matched == need {
+					i += matched
+					o.tailLen = 0
+					o.state = 1
+					o.buf = o.buf[:0]
+					o.overflow = false
+					continue
+				}
+				if i+matched == len(data) {
+					// Still a partial prefix spanning multiple tiny chunks.
+					copy(o.tail[o.tailLen:], data[i:i+matched])
+					o.tailLen += matched
+					writeVT(data[segStart:])
+					return
+				}
+				o.tailLen = 0
+			}
+			idx := bytes.Index(data[i:], osc633Marker)
+			if idx >= 0 {
+				end := i + idx + len(osc633Marker)
+				i = end
+				o.state = 1
+				o.buf = o.buf[:0]
+				o.overflow = false
+				continue
+			}
+			// Record any trailing partial "\x1b]633;E;" prefix at the end of this chunk.
+			rem := data[i:]
+			maxPrefix := min(len(rem), len(osc633Marker)-1)
+			for plen := maxPrefix; plen >= 1; plen-- {
+				if bytes.Equal(rem[len(rem)-plen:], osc633Marker[:plen]) {
+					o.tailLen = copy(o.tail[:], rem[len(rem)-plen:])
+					break
+				}
+			}
+			writeVT(data[segStart:])
+			return
+
+		case 1:
+			b := data[i]
+			i++
+			switch b {
+			case 0x07: // BEL terminator
+				writeVT(data[segStart:i])
+				segStart = i
+				o.emit(onExplicit)
+				o.state = 0
+			case 0x1b:
+				o.state = 2
+			case 0x18, 0x1a: // CAN / SUB aborts OSC
+				o.state = 0
+				o.buf = o.buf[:0]
+				o.overflow = false
+			default:
+				if len(o.buf) < maxOSC633CommandBytes {
+					o.buf = append(o.buf, b)
+				} else {
+					o.overflow = true
+				}
+			}
+
+		case 2:
+			b := data[i]
+			i++
+			if b == '\\' { // ST terminator
+				writeVT(data[segStart:i])
+				segStart = i
+				o.emit(onExplicit)
+				o.state = 0
+			} else {
+				o.state = 0
+				o.buf = o.buf[:0]
+				o.overflow = false
+			}
+		}
+	}
+	if segStart < len(data) {
+		writeVT(data[segStart:])
+	}
+}
+
+func (o *osc633Parser) emit(onExplicit func(cmd string, suppressed bool)) {
+	if onExplicit == nil {
+		return
+	}
+	if o.overflow {
+		onExplicit("", true)
+		return
+	}
+	payload := o.buf
+	if semi := bytes.IndexByte(payload, ';'); semi >= 0 {
+		payload = payload[:semi]
+	}
+	if len(payload) == 0 {
+		onExplicit("", true)
+		return
+	}
+	cmd := termkit.UnescapeOSC633Value(payload)
+	// 空值或带前导空白（遵循 HISTCONTROL=ignorespace 隐私约定）均标记为 suppressed，禁止捕获原始屏幕回显。
+	if strings.TrimSpace(cmd) == "" || strings.TrimLeftFunc(cmd, func(r rune) bool { return r == ' ' || r == '\t' }) != cmd {
+		onExplicit("", true)
+		return
+	}
+	onExplicit(cmd, false)
 }

@@ -602,6 +602,134 @@ func SanitizeTerminalTitle(raw string) string {
 	return strings.TrimSpace(b.String())
 }
 
+// osElevatedTitlePrefixes 覆盖主流多语言 Windows 系统提权终端窗口标题前缀。
+var osElevatedTitlePrefixes = []string{
+	string([]rune{0x7ba1, 0x7406, 0x5458, ':'}),
+	string([]rune{0x7ba1, 0x7406, 0x5458, 0xff1a}),
+	string([]rune{0x7cfb, 0x7d71, 0x7ba1, 0x7406, 0x54e1, ':'}),
+	string([]rune{0x7cfb, 0x7d71, 0x7ba1, 0x7406, 0x54e1, 0xff1a}),
+	"administrator:",
+	"administrateur:",
+	"administrador:",
+	"amministratore:",
+	"\u0430\u0434\u043c\u0438\u043d\u0438\u0441\u0442\u0440\u0430\u0442\u043e\u0440:",
+	string([]rune{0x7ba1, 0x7406, 0x8005, ':'}),
+	string([]rune{0x7ba1, 0x7406, 0x8005, 0xff1a}),
+	"\uad00\ub9ac\uc790:",
+	"\uad00\ub9ac\uc790\uff1a",
+	"y\u00f6netici:",
+	"qu\u1ea3n tr\u1ecb vi\u00ean:",
+	"\u0627\u0644\u0645\u0633\u0624\u0648\u0644:",
+}
+
+// localizedAdminTitlePrefixes 覆盖全部内置语言（t_terminal_admin_prefix）的本地化提权标题前缀（去除尾部空格），
+// 确保跨重启或切换界面语言时也能彻底识别并避免重复叠加。
+var localizedAdminTitlePrefixes = []string{
+	string([]rune{0x7ba1, 0x7406, 0x5458, ' ', 0x00b7}),
+	string([]rune{0x7cfb, 0x7d71, 0x7ba1, 0x7406, 0x54e1, ' ', 0x00b7}),
+	"Admin \u00b7",
+	string([]rune{0x7ba1, 0x7406, 0x8005, ' ', 0x00b7}),
+	"\uad00\ub9ac\uc790 \u00b7",
+	"\u0410\u0434\u043c\u0438\u043d \u00b7",
+	"Y\u00f6netici \u00b7",
+	"Qu\u1ea3n tr\u1ecb \u00b7",
+	"\u0645\u0633\u0624\u0648\u0644 \u00b7",
+}
+
+func trimPrefixFold(s, pref string) (string, bool) {
+	if pref == "" {
+		return s, false
+	}
+	if strings.HasPrefix(s, pref) {
+		return s[len(pref):], true
+	}
+	if len(s) >= len(pref) && strings.EqualFold(s[:len(pref)], pref) {
+		return s[len(pref):], true
+	}
+	return s, false
+}
+
+// StripElevatedTitlePrefixes 反复剥离标题开头全部 Windows 系统提权前缀（如“管理员:”）
+// 及应用本地化提权前缀（如“管理员 · ”），返回净化后的标题及是否曾带有提权标记。
+func StripElevatedTitlePrefixes(raw string, extraLocalizedPrefixes ...string) (string, bool) {
+	t := SanitizeTerminalTitle(raw)
+	if t == "" {
+		return "", false
+	}
+	elevated := false
+	for t != "" {
+		matched := false
+		for _, pref := range osElevatedTitlePrefixes {
+			if rest, ok := trimPrefixFold(t, pref); ok {
+				t = strings.TrimSpace(rest)
+				elevated = true
+				matched = true
+				break
+			}
+		}
+		if matched {
+			continue
+		}
+		for _, pref := range extraLocalizedPrefixes {
+			if lp := strings.TrimSpace(pref); lp != "" {
+				if rest, ok := trimPrefixFold(t, lp); ok {
+					t = strings.TrimSpace(rest)
+					elevated = true
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			continue
+		}
+		for _, pref := range localizedAdminTitlePrefixes {
+			if rest, ok := trimPrefixFold(t, pref); ok {
+				t = strings.TrimSpace(rest)
+				elevated = true
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			break
+		}
+	}
+	return t, elevated
+}
+
+// FriendlyTerminalTitle 将 Windows Shell 默认输出的长路径 OSC 标题精简为易读名称，
+// 同时完整保留应用设置的真实标题，并确保提权前缀严格幂等（最多前置一次）。
+func FriendlyTerminalTitle(raw, fallback, adminPrefix string) string {
+	t, elevated := StripElevatedTitlePrefixes(raw, adminPrefix)
+	cleanFallback, fallbackElevated := StripElevatedTitlePrefixes(fallback, adminPrefix)
+	if t == "" {
+		if cleanFallback == "" {
+			return ""
+		}
+		if (elevated || fallbackElevated) && adminPrefix != "" {
+			return adminPrefix + cleanFallback
+		}
+		return cleanFallback
+	}
+
+	tl := strings.ToLower(t)
+	if strings.HasSuffix(tl, ".exe") && (strings.Contains(tl, `\`) || strings.Contains(tl, "/")) {
+		base := strings.ToLower(filepath.Base(t))
+		switch base {
+		case "powershell.exe", "pwsh.exe", "cmd.exe", "bash.exe", "wsl.exe":
+			if elevated && adminPrefix != "" {
+				return adminPrefix + cleanFallback
+			}
+			return cleanFallback
+		}
+	}
+	if elevated && adminPrefix != "" {
+		return adminPrefix + t
+	}
+	return t
+}
+
 func isPrivateUseRune(r rune) bool {
 	return (r >= 0xE000 && r <= 0xF8FF) || (r >= 0xF0000 && r <= 0xFFFFD) || (r >= 0x100000 && r <= 0x10FFFD)
 }

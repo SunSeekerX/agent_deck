@@ -236,10 +236,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if m.dual == nil || !m.dual.Modal.Open {
 				return false
 			}
-			if !m.dual.Modal.Busy {
-				m.dual.Modal.Open = false
-				m.modalRev.Bump()
+			if m.dual.Modal.Busy {
+				uikit.TriggerDialogMaskShake("sftp.dual_action")
+				return true
 			}
+			m.dual.Modal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderSFTPDualModal,
@@ -274,10 +276,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if m.dual == nil || !m.dual.ExtEditConflictModal.Open {
 				return false
 			}
-			if !m.dual.ExtEditConflictModal.Busy {
-				m.dual.ExtEditConflictModal.Open = false
-				m.modalRev.Bump()
+			if m.dual.ExtEditConflictModal.Busy {
+				uikit.TriggerDialogMaskShake("sftp.ext_edit_conflict")
+				return true
 			}
+			m.dual.ExtEditConflictModal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderExtEditConflictModal,

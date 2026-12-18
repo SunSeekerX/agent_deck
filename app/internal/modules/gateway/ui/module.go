@@ -327,9 +327,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if !m.modelTestModal.Open {
 				return false
 			}
+			if m.modelTestModal.Busy {
+				uikit.TriggerDialogMaskShake("gateway_model_test_modal")
+				return true
+			}
 			m.modelTestModal.Open = false
 			m.modelTestModal.Seq++
-			m.modelTestModal.Busy = false
 			m.modalRev.Bump()
 			return true
 		},

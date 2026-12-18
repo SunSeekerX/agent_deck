@@ -433,6 +433,10 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if !m.schedDrawerOpen {
 				return false
 			}
+			if m.saving {
+				uikit.TriggerDialogMaskShake("as-sched")
+				return true
+			}
 			m.closeScheduleDrawer()
 			return true
 		},
@@ -447,6 +451,10 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if !m.settingsDrawerOpen {
 				return false
 			}
+			if m.memorySaving {
+				uikit.TriggerDialogMaskShake("as-cfg")
+				return true
+			}
 			m.closeSettingsDrawer()
 			return true
 		},
@@ -460,6 +468,10 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		OnEscape: func() bool {
 			if !m.setupDrawerOpen {
 				return false
+			}
+			if m.saving {
+				uikit.TriggerDialogMaskShake("as-setup")
+				return true
 			}
 			m.closeSetupDrawer()
 			return true

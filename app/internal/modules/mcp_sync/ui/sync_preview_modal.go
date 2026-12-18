@@ -35,29 +35,29 @@ func (ctrl *Controller) renderMCPSyncPreviewModal(p uikit.Palette) {
 	}, func() {
 		c := ui.Current()
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("mcp_sync_preview_modal", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("mcp-sync-prev-back").Style(
 				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
 				s.Background(p.Backdrop), s.ZIndex(35), uikit.BackdropMotion,
 			)
-			back.OnClick(uikit.Action(func() {
-				if !st.Executing {
-					st.Open = false
-					ctrl.modalRev.Bump()
-				}
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 35)
 
 			ui.Column().Key("mcp-sync-prev-wrap").Style(
-				s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(0),
+				s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve),
 				s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(36), uikit.ModalMotion,
 			).PassThrough(true).Children(func() {
 				title := i18n.T("t_mcp_sync_preview_title")
 				panel := ui.Column().Key("mcp-sync-prev-panel").Selectable().Style(
 					s.Width(ctrl.coreModalWidth(620, 52)),
 					s.MaxWidth(s.Percent(100)),
-					s.MaxHeight(uikit.OverlayMaxHeightFunc(c, 680, 24)),
+					s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 680, 24)),
 					s.Overflow(s.Clip),
 				).Modal().Role(ui.RoleDialog).Label(title)
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 				panel.Children(func() {
 					// Header
 					ui.Row().Style(s.Padding(12, 16), s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {

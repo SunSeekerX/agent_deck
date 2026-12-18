@@ -10,19 +10,23 @@ import (
 
 // ModelInfo 描述从上游或中转站发现的单个模型及其能力元数据
 type ModelInfo struct {
-	ID              string   `json:"id"`
-	DisplayName     string   `json:"displayName,omitempty"`
-	OwnedBy         string   `json:"ownedBy,omitempty"`
-	ContextWindow   int      `json:"contextWindow,omitempty"`
-	MaxOutputTokens int      `json:"maxOutputTokens,omitempty"`
-	ReasoningLevels []string `json:"reasoningLevels,omitempty"`
-	EndpointTypes   []string `json:"endpointTypes,omitempty"`
-	IsNonChat       bool     `json:"isNonChat,omitempty"`
+	ID                     string   `json:"id"`
+	DisplayName            string   `json:"displayName,omitempty"`
+	OwnedBy                string   `json:"ownedBy,omitempty"`
+	ContextWindow          int      `json:"contextWindow,omitempty"`
+	MaxContextWindow       int      `json:"maxContextWindow,omitempty"`
+	EffectiveWindowPercent int      `json:"effectiveWindowPercent,omitempty"`
+	AutoCompactTokenLimit  *int64   `json:"autoCompactTokenLimit,omitempty"`
+	MaxOutputTokens        int      `json:"maxOutputTokens,omitempty"`
+	ReasoningLevels        []string `json:"reasoningLevels,omitempty"`
+	EndpointTypes          []string `json:"endpointTypes,omitempty"`
+	IsNonChat              bool     `json:"isNonChat,omitempty"`
 }
 
 // FetchRequest 控制向上游中转站拉取模型列表或探活的请求参数
 type FetchRequest struct {
 	ProbeCodex        bool
+	CodexVersion      string
 	BaseURL           string
 	APIKey            string
 	Model             string

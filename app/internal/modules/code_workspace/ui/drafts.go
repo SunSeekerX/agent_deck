@@ -76,7 +76,7 @@ func (m *Module) restoreSourceDrafts(drafts []codews.SourceDraft) {
 			RelPath:     relPath,
 			Untitled:    isUntitled,
 			UntitledSeq: untitledSeq,
-			SoftWrap:    true,
+			SoftWrap:    m.editorCfg().SoftWrapEnabled(),
 		}
 		targetEnc := codews.NormalizeEncoding(draft.Encoding)
 		diskEnc := targetEnc

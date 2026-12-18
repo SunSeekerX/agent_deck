@@ -183,10 +183,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if m.st == nil || !m.st.Modal.Open {
 				return false
 			}
-			if !m.st.Modal.Busy {
-				m.st.Modal.Open = false
-				m.modalRev.Bump()
+			if m.st.Modal.Busy {
+				uikit.TriggerDialogMaskShake("cmp-modal")
+				return true
 			}
+			m.st.Modal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderCompareModal,

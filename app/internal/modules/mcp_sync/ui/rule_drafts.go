@@ -359,11 +359,18 @@ func (ctrl *Controller) renderRuleDraftQuitModal(p uikit.Palette) {
 		}
 		return len(ctrl.unsavedRuleDrafts()) > 0 || ctrl.rulesQuitBusy
 	}, func() {
+		c := ui.Current()
 		ui.Overlay(func() {
-			ui.Box().Key("rules-quit-back").Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0), s.Bottom(0), s.ZIndex(49), s.Background(p.Backdrop), uikit.BackdropMotion)
-			ui.Column().Key("rules-quit-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0), s.Bottom(0), s.ZIndex(50), s.Align(s.Center), s.Justify(s.Center), uikit.ModalMotion).PassThrough(true).Children(func() {
+			mask := uikit.NewDialogMaskLock("rules_draft_quit_modal", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
+			back := ui.Box().Key("rules-quit-back").Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0), s.Bottom(0), s.ZIndex(49), s.Background(p.Backdrop), uikit.BackdropMotion)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 49)
+			ui.Column().Key("rules-quit-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(uikit.OverlaySafeTop(c)), s.Bottom(uikit.DialogMaskHintReserve), s.ZIndex(50), s.Align(s.Center), s.Justify(s.Center), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Selectable().Style(s.Width(ctrl.coreModalWidth(560, 60)), s.Padding(20), s.Gap(12)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_rules_quit_title"))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 				panel.Children(func() {
 					ui.Text(i18n.T("t_rules_quit_title")).Style(s.FontSize(p.FS(16)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
 

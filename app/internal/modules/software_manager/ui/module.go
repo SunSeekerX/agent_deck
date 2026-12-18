@@ -102,10 +102,12 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 			if !m.ws.UninstallModal.Open {
 				return false
 			}
-			if !m.ws.UninstallModal.Running {
-				m.ws.UninstallModal.Open = false
-				m.modalRev.Bump()
+			if m.ws.UninstallModal.Running {
+				uikit.TriggerDialogMaskShake("software.uninstall")
+				return true
 			}
+			m.ws.UninstallModal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderUninstallModal,
@@ -119,10 +121,12 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 			if !m.ws.LeftoverModal.Open {
 				return false
 			}
-			if !m.ws.LeftoverModal.Scanning && !m.ws.LeftoverModal.Cleaning {
-				m.ws.LeftoverModal.Open = false
-				m.modalRev.Bump()
+			if m.ws.LeftoverModal.Scanning || m.ws.LeftoverModal.Cleaning {
+				uikit.TriggerDialogMaskShake("software.leftover")
+				return true
 			}
+			m.ws.LeftoverModal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderLeftoverModal,
@@ -136,10 +140,12 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 			if !m.ws.BatchModal.Open {
 				return false
 			}
-			if !m.ws.BatchModal.Running {
-				m.ws.BatchModal.Open = false
-				m.modalRev.Bump()
+			if m.ws.BatchModal.Running {
+				uikit.TriggerDialogMaskShake("software.batch")
+				return true
 			}
+			m.ws.BatchModal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderBatchModal,
@@ -152,6 +158,10 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 		OnEscape: func() bool {
 			if !m.ws.ExportModal.Open {
 				return false
+			}
+			if m.ws.ExportModal.Busy {
+				uikit.TriggerDialogMaskShake("software.export")
+				return true
 			}
 			m.ws.ExportModal.Open = false
 			m.modalRev.Bump()

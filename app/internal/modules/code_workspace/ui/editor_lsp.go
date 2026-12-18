@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/telemetry"
 	"agent_deck/internal/core/uikit"
 	lsp "agent_deck/internal/drivers/lsp"
@@ -260,11 +261,8 @@ func (m *Module) clearTabLSPState(tab *codeEditorTab) {
 	tab.RawLSPDiags = nil
 	tab.LSPDiags = nil
 	tab.LSPInlaysGen++
-	if tab.State != nil {
-		tab.State.SetInlays(nil)
-	}
-	if tab.SecondaryState != nil {
-		tab.SecondaryState.SetInlays(nil)
+	for _, st := range m.allStatesForTab(tab) {
+		st.SetInlays(nil)
 	}
 	tab.LSPSigGen++
 	tab.LSPSigText = ""
@@ -322,7 +320,7 @@ func (m *Module) syncTabLSPOpen(tab *codeEditorTab) {
 			if v, ok := client.DocumentVersion(uri); ok {
 				tab.LSPDocVersion = v
 			}
-			m.refreshTabLSPInlayHints(tab, tab.State)
+			m.refreshTabLSPInlayHints(tab)
 		}
 		return
 	}
@@ -366,7 +364,7 @@ func (m *Module) syncTabLSPOpen(tab *codeEditorTab) {
 				curTab.lspClientRef = c
 				curTab.LSPDocVersion = docVer
 			}
-			m.refreshTabLSPInlayHints(curTab, curTab.State)
+			m.refreshTabLSPInlayHints(curTab)
 			m.editorRev.Bump()
 		})
 	})
@@ -393,7 +391,7 @@ func (m *Module) syncTabLSPChange(tab *codeEditorTab) {
 			if v, ok := client.DocumentVersion(uri); ok {
 				tab.LSPDocVersion = v
 			}
-			m.refreshTabLSPInlayHints(tab, tab.State)
+			m.refreshTabLSPInlayHints(tab)
 		}
 		return
 	}
@@ -449,7 +447,7 @@ func (m *Module) syncTabLSPChange(tab *codeEditorTab) {
 				curTab.lspClientRef = c
 				curTab.LSPDocVersion = docVer
 			}
-			m.refreshTabLSPInlayHints(curTab, curTab.State)
+			m.refreshTabLSPInlayHints(curTab)
 		})
 	})
 }
@@ -1010,19 +1008,21 @@ func (m *Module) GoToLSPLocationForTab(tab *codeEditorTab, st *editor.State, kin
 // 2. Inlay Hints (GPU Native st.SetInlays) & Signature Help Strip
 // =============================================================================
 
-func (m *Module) refreshTabLSPInlayHints(tab *codeEditorTab, st *editor.State) {
-	if tab == nil || st == nil || tab.EditBuf == nil {
+func (m *Module) refreshTabLSPInlayHints(tab *codeEditorTab) {
+	if tab == nil || tab.EditBuf == nil {
 		return
 	}
-	if m.codeWS.Data.DisableLSP || m.codeWS.Data.DisableInlayHints || !m.canUseLSPForTab(tab) || m.codeWS.LSP == nil {
-		st.SetInlays(nil)
+	tab.LSPInlaysGen++
+	if m.codeWS.Data.DisableInlayHints || !m.canUseLSPForTab(tab) || m.codeWS.LSP == nil {
+		for _, st := range m.allStatesForTab(tab) {
+			st.SetInlays(nil)
+		}
 		return
 	}
 	client, _ := m.codeWS.LSP.RunningClientForFileCached(tab.Path, m.workspaceFolderRootForPath(tab.Path))
 	if client == nil || !client.Capabilities().InlayHint {
 		return
 	}
-	tab.LSPInlaysGen++
 	gen := tab.LSPInlaysGen
 	query := m.captureLSPQuery(tab)
 	ver := query.version
@@ -1057,7 +1057,9 @@ func (m *Module) refreshTabLSPInlayHints(tab *codeEditorTab, st *editor.State) {
 			inlays = append(inlays, editor.Inlay{Offset: off, Text: lbl})
 		}
 		tab.LSPInlaysVer = ver
-		st.SetInlays(inlays)
+		for _, st := range m.allStatesForTab(tab) {
+			st.SetInlays(inlays)
+		}
 	}
 
 	if !m.shouldRunWorkspaceIOAsync() {
@@ -1093,21 +1095,18 @@ func (m *Module) refreshTabLSPInlayHints(tab *codeEditorTab, st *editor.State) {
 	}()
 }
 
+func (m *Module) applyGlobalInlayHintsDisabled(disable bool) {
+	m.codeWS.Data.DisableInlayHints = disable
+	for _, tab := range m.codeWS.Tabs {
+		m.refreshTabLSPInlayHints(tab)
+	}
+}
+
 // ToggleInlayHints enables or disables inline LSP type & parameter inlay hints across all tabs.
 func (m *Module) ToggleInlayHints() {
-	m.codeWS.Data.DisableInlayHints = !m.codeWS.Data.DisableInlayHints
-	for _, tab := range m.codeWS.Tabs {
-		if tab == nil {
-			continue
-		}
-		if tab.State != nil {
-			if m.codeWS.Data.DisableInlayHints {
-				tab.State.SetInlays(nil)
-			} else {
-				m.refreshTabLSPInlayHints(tab, tab.State)
-			}
-		}
-	}
+	dis := !m.codeWS.Data.DisableInlayHints
+	m.applyGlobalInlayHintsDisabled(dis)
+	m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.DisableInlayHints = dis })
 	m.saveCodeWorkspaceAsync()
 	m.editorRev.Bump()
 }
@@ -1738,25 +1737,32 @@ func (m *Module) renderLSPRenameModal(p uikit.Palette) {
 		ui.Overlay(func() {
 			rm := &m.cwsPower.LSPRenameModal
 			c := ui.Current()
+			mask := uikit.NewDialogMaskLock("cws-lspr", uikit.DialogMaskLockOptions{
+				Busy: func() bool {
+					m.modalRev.Track()
+					return rm.Busy
+				},
+				OnClose: uikit.Action(func() {
+					rm.Open = false
+					m.bumpOverlayVisibility()
+				}),
+			})
 			back := ui.Box().Key("cws-lspr-back").Style(
 				style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0),
 				style.Background(p.Backdrop), style.ZIndex(46), uikit.BackdropMotion,
 			)
-			back.OnClick(uikit.Action(func() {
-				if !rm.Busy {
-					rm.Open = false
-					m.bumpOverlayVisibility()
-				}
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 46)
 
 			ui.Box().Key("cws-lspr-wrap").Style(
-				style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(0),
+				style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve),
 				style.Padding(12, 16), style.Align(style.Center), style.Justify(style.Center),
 				style.ZIndex(47), uikit.ModalMotion,
 			).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("cws-lspr-panel").Selectable().Style(
 					style.Width(440), style.MaxWidth(style.Percent(95)), style.Overflow(style.Clip),
 				).Modal().Role(ui.RoleDialog).Label(i18n.T("t_codews_lsp_rename_title"))
+				mask.BindPanel(panel)
 				uikit.StyleFloatingPanel(panel, p, 12, false)
 
 				panel.Children(func() {

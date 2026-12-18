@@ -675,8 +675,8 @@ func (m *Module) loadFileHistoryCommitDiffAsync(sha string) {
 			hm.CommitDiff = &editor.DiffState{
 				Old:    oldBuf,
 				New:    newBuf,
-				Layout: editor.DiffSplit,
-				Wrap:   true,
+				Layout: m.defaultDiffLayout(),
+				Wrap:   m.defaultDiffSoftWrap(),
 			}
 			m.gitRev.Bump()
 		})

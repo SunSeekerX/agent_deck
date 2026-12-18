@@ -596,13 +596,15 @@ func (m *Controller) renderHistoryDeleteModal(p uikit.Palette) {
 	}, func() {
 		ui.Overlay(func() {
 			c := ui.Current()
+			mask := uikit.NewDialogMaskLock(overlayHistoryDeleteModal, uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("hist-del-back").Style(
 				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
 				s.Background(p.Backdrop), s.ZIndex(54), uikit.BackdropMotion,
 			)
-			back.OnClick(uikit.Action(func() {
-				m.closeHistoryDeleteModal()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 54)
 
 			type delModalKey struct {
 				title         string
@@ -619,7 +621,7 @@ func (m *Controller) renderHistoryDeleteModal(p uikit.Palette) {
 			}
 
 			ui.Box().Key("hist-del-wrap").Style(
-				s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(0),
+				s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve),
 				s.Padding(12, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(55), uikit.ModalMotion,
 			).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("hist-del-panel").Selectable().Style(
@@ -627,6 +629,7 @@ func (m *Controller) renderHistoryDeleteModal(p uikit.Palette) {
 					s.Overflow(s.Clip),
 				).Modal().Role(ui.RoleDialog).Label(i18n.T("t_history_delete_confirm_batch_title"))
 				uikit.StyleFloatingPanel(panel, p, 14, false)
+				mask.BindPanel(panel)
 
 				panel.Children(func() {
 					ui.DynamicOn(func() delModalKey {

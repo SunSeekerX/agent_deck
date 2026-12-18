@@ -1115,8 +1115,8 @@ func (a *Module) renderSSHImportModal(p uikit.Palette) {
 	panelW := a.sshModalWidth(710, 750)
 	winH := c.Size().Peek().Height
 	maxH := float32(740)
-	if winH > 0 && winH-40 < maxH {
-		maxH = max(float32(380), winH-40)
+	if winH > 0 && winH-40-uikit.DialogMaskHintReserve < maxH {
+		maxH = max(float32(380), winH-40-uikit.DialogMaskHintReserve)
 	}
 	modalDragOver := ui.NewSignal(false)
 	filterRev := ui.NewSignal[uint64](0)
@@ -1125,15 +1125,25 @@ func (a *Module) renderSSHImportModal(p uikit.Palette) {
 		return
 	}
 	ui.Overlay(func() {
+		mask := uikit.NewDialogMaskLock("ssh_import_modal", uikit.DialogMaskLockOptions{
+			Busy: func() bool {
+				a.portRev.Track()
+				a.modalRev.Track()
+				return m.Committing || a.sshWS.importCommitActive.Load()
+			},
+			OnClose: a.modalRev.Action(func() {
+				a.closeSSHImportModal()
+			}),
+		})
 		back := ui.Box().Key("sshi-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(32), uikit.BackdropMotion)
-		back.OnClick(uikit.Action(func() {
-			a.closeSSHImportModal()
-		}))
-		ui.Column().Key("sshi-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
+		mask.BindBackdrop(back)
+		mask.RenderHint(p, 32)
+		ui.Column().Key("sshi-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
 			title := i18n.T("t_ssh_portability_import_title")
 
 			panel := ui.Column().Key("sshi-panel").Selectable().Style(style.Width(panelW), style.MaxHeight(maxH), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), style.Overflow(style.Clip)).
 				Modal().Role(ui.RoleDialog).Label(title)
+			mask.BindPanel(panel)
 
 				panel.OnFileDragOver(func(over bool) {
 					modalDragOver.Set(over)
@@ -1749,16 +1759,21 @@ func (a *Module) renderSSHExportModal(p uikit.Palette) {
 	}
 	panelW := a.sshModalWidth(620, 660)
 	ui.Overlay(func() {
+		mask := uikit.NewDialogMaskLock("ssh_export_modal", uikit.DialogMaskLockOptions{
+			OnClose: a.modalRev.Action(func() {
+				m.Open = false
+			}),
+		})
 		back := ui.Box().Key("sshe-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(32), uikit.BackdropMotion)
-		back.OnClick(uikit.Action(func() {
-			m.Open = false
-		}))
-		ui.Column().Key("sshe-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
+		mask.BindBackdrop(back)
+		mask.RenderHint(p, 32)
+		ui.Column().Key("sshe-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
 			title := i18n.T("t_ssh_portability_export_title")
 
 			panel := ui.Column().Key("sshe-panel").Selectable().Style(style.Width(panelW), style.MaxHeight(680), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), style.Overflow(style.Clip)).
 				Modal().Role(ui.RoleDialog).Label(title)
-				panel.Children(func() {
+			mask.BindPanel(panel)
+			panel.Children(func() {
 					ui.Row().Unselectable().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
 
 						ui.Icon(uikit.IconUpload).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent), style.NoShrink(true))

@@ -224,18 +224,24 @@ func (m *Module) renderUpstreamModal(p uikit.Palette) {
 			m.upstreamModalEditIdx = -2
 			m.modalRev.Bump()
 		}
+		c := ui.Current()
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("gateway_upstream_modal", uikit.DialogMaskLockOptions{
+				OnClose: closeModal,
+			})
 			back := ui.Box().Key("up-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(30)).Style(uikit.BackdropMotion)
-			back.OnClick(closeModal)
-			ui.Column().Key("up-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(31), uikit.ModalMotion).PassThrough(true).Children(func() {
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 30)
+			ui.Column().Key("up-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(31), uikit.ModalMotion).PassThrough(true).Children(func() {
 				title := i18n.T("t_modals_upstream_title_add")
 				if mk.editIdx >= 0 {
 					title = i18n.T("t_modals_upstream_title_edit")
 				}
 
-				panel := ui.Column().Key("up-panel").Selectable().Style(s.Width(func() float32 { return m.modalWidth(540, 48) }), s.MaxHeight(680), s.Overflow(s.Clip)).
+				panel := ui.Column().Key("up-panel").Selectable().Style(s.Width(func() float32 { return m.modalWidth(540, 48) }), s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 680, 16)), s.Overflow(s.Clip)).
 					Modal().Role(ui.RoleDialog).Label(title)
-					uikit.StyleFloatingPanel(panel, p, 13, false)
+				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 					panel.Children(func() {
 						ui.Row().Style(s.Padding(12, 16), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 							ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
@@ -517,15 +523,21 @@ func (m *Module) renderOAuthPoolModal(p uikit.Palette) {
 			m.modalRev.Bump()
 		}
 
+		c := ui.Current()
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("gateway_oauth_pool_modal", uikit.DialogMaskLockOptions{
+				OnClose: closePool,
+			})
 			back := ui.Box().Key("gw-pool-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(31)).Style(uikit.BackdropMotion)
-			back.OnClick(closePool)
-			ui.Column().Key("gw-pool-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(32), uikit.ModalMotion).PassThrough(true).Children(func() {
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 31)
+			ui.Column().Key("gw-pool-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(32), uikit.ModalMotion).PassThrough(true).Children(func() {
 				title := i18n.T("t_gateway_pro_oauth_pool_title")
 
-				panel := ui.Column().Key("gw-pool-panel").Selectable().Style(s.Width(func() float32 { return m.modalWidth(580, 48) }), s.MaxHeight(640), s.Overflow(s.Clip)).
+				panel := ui.Column().Key("gw-pool-panel").Selectable().Style(s.Width(func() float32 { return m.modalWidth(580, 48) }), s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 640, 16)), s.Overflow(s.Clip)).
 					Modal().Role(ui.RoleDialog).Label(title)
-					uikit.StyleFloatingPanel(panel, p, 13, false)
+				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 					panel.Children(func() {
 						ui.Row().Style(s.Padding(12, 16), s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 							ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Accent), s.NoShrink(true))
@@ -914,15 +926,25 @@ func (m *Module) renderModelTestModal(p uikit.Palette) {
 			m.modelTestModal.Open = false
 			m.modalRev.Bump()
 		}
+		c := ui.Current()
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("gateway_model_test_modal", uikit.DialogMaskLockOptions{
+				OnClose: closeTest,
+				Busy: func() bool {
+					m.modalRev.Track()
+					return m.modelTestModal.Busy
+				},
+			})
 			back := ui.Box().Key("gw-mtest-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(32)).Style(uikit.BackdropMotion)
-			back.OnClick(closeTest)
-			ui.Column().Key("gw-mtest-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 32)
+			ui.Column().Key("gw-mtest-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(33), uikit.ModalMotion).PassThrough(true).Children(func() {
 				title := i18n.T("t_quickstart_btn_fetch_models")
 
-				panel := ui.Column().Key("gw-mtest-panel").Selectable().Style(s.Width(func() float32 { return m.modalWidth(560, 48) }), s.MaxHeight(640), s.Overflow(s.Clip)).
+				panel := ui.Column().Key("gw-mtest-panel").Selectable().Style(s.Width(func() float32 { return m.modalWidth(560, 48) }), s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 640, 16)), s.Overflow(s.Clip)).
 					Modal().Role(ui.RoleDialog).Label(title)
-					uikit.StyleFloatingPanel(panel, p, 13, false)
+				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 					panel.Children(func() {
 						ui.Row().Style(s.Padding(12, 16), s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 							ui.Icon(uikit.IconBolt).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Cyan), s.NoShrink(true))

@@ -33,15 +33,17 @@ type QuickstartApplyRequest struct {
 	GeminiModel    string // universal 模式专用
 	ClaudeAuthMode string // "" | "auth_token" | "api_key"
 	// 实用最佳实践开关
-	SyncVSCodePlugin        bool   // Claude Code 同步写入 ~/.claude/config.json {"primaryApiKey":"crs"}
-	DisableClaude1M         bool   // 写入 CLAUDE_CODE_DISABLE_1M_CONTEXT=1
-	CodexReasoningEffort    string // "" | "low" | "medium" | "high"
-	CodexSandboxMode        string // "" | "workspace-write" | "danger-full-access" | "read-only"
-	CodexApprovalPolicy     string // "" | "on-request" | "untrusted" | "never"
-	CodexWindowsSandbox     string // "" | "unelevated" | "elevated" | "mxc"（Windows 留空且未配置时默认写入 "unelevated"）
-	WireAPI                 string // 默认 "responses"
-	CodexCatalogURL         string // 可选：经在线探测确认的 Codex 原生目录地址
-	CodexCatalogUnsupported bool   // 可选：明确不支持 Codex 原生目录，禁止写入 model_catalog_url
+	SyncVSCodePlugin         bool   // Claude Code 同步写入 ~/.claude/config.json {"primaryApiKey":"crs"}
+	DisableClaude1M          bool   // 写入 CLAUDE_CODE_DISABLE_1M_CONTEXT=1
+	CodexReasoningEffort     string // "" | "low" | "medium" | "high" | "xhigh"
+	CodexContextWindow       string
+	CodexContextWindowEdited bool   // 显式留空恢复目录，未操作时保留同端点已有值
+	CodexSandboxMode         string // "" | "workspace-write" | "danger-full-access" | "read-only"
+	CodexApprovalPolicy      string // "" | "on-request" | "untrusted" | "never"
+	CodexWindowsSandbox      string // "" | "unelevated" | "elevated" | "mxc"（Windows 留空且未配置时默认写入 "unelevated"）
+	WireAPI                  string // 默认 "responses"
+	CodexCatalogURL          string // 可选：经在线探测确认的 Codex 原生目录地址
+	CodexCatalogUnsupported  bool   // 可选：明确不支持 Codex 原生目录，禁止写入 model_catalog_url
 }
 
 // QuickstartApplyResult 记录快速引导原子落盘的全部文件、快照与回滚明细
@@ -558,6 +560,15 @@ func applyQuickstartCodex(req QuickstartApplyRequest, snapDir string, maxSnaps i
 			return res, err
 		}
 		if err := patch("features", "untrusted_as_tool_output", false); err != nil {
+			return res, err
+		}
+	}
+
+	if req.CodexContextWindowEdited || req.CodexContextWindow != "" {
+		tomlSrc, err = patchCodexContextWindow(tomlSrc, VisualConfig{
+			ModelContextWindow: req.CodexContextWindow, ContextWindowEdited: true,
+		}, "", false)
+		if err != nil {
 			return res, err
 		}
 	}

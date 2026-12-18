@@ -36,13 +36,32 @@ func (m *Module) renderTerminalAppearanceDrawer(p uikit.Palette) {
 			motion = uikit.DrawerMotionRTL
 		}
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("term-appearance", uikit.DialogMaskLockOptions{
+				Locked: func() bool {
+					m.appearRev.Track()
+					return m.ws.Appearance.KeybindFormOpen || m.ws.Appearance.KeybindCapturing
+				},
+				Busy: func() bool {
+					m.appearRev.Track()
+					return m.ws.Appearance.KeybindCapturing
+				},
+				OnClose: uikit.BatchAction(func() {
+					m.ws.Appearance.Open = false
+				}, &m.appearRev, &m.mainRev),
+			})
 			back := ui.Box().Key("term-appearance-backdrop").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(23), uikit.BackdropMotion)
-			back.OnClick(uikit.BatchAction(func() {
-				m.ws.Appearance.Open = false
-			}, &m.appearRev, &m.mainRev))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 23)
 
-			panel := ui.Column().Key("term-appearance-panel").Selectable().Style(s.Position(s.Absolute), s.Top(topOffset), s.InsetEnd(10), s.Bottom(10), s.Width(panelW), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Overflow(s.Clip), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: p.InnerGlow, Inset: true}, s.BoxShadow{X: shadowX, Y: 12, Blur: 32, Spread: 0, Color: p.ShadowDrawer}), s.ZIndex(24), motion).
+			panel := ui.Column().Key("term-appearance-panel").Selectable().Style(s.Position(s.Absolute), s.Top(topOffset), s.InsetEnd(10), s.Bottom(func() float32 {
+				m.appearRev.Track()
+				if m.ws.Appearance.KeybindFormOpen || m.ws.Appearance.KeybindCapturing {
+					return uikit.DialogMaskHintReserve
+				}
+				return 10
+			}), s.Width(panelW), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Overflow(s.Clip), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: p.InnerGlow, Inset: true}, s.BoxShadow{X: shadowX, Y: 12, Blur: 32, Spread: 0, Color: p.ShadowDrawer}), s.ZIndex(24), motion).
 				Modal().Role(ui.RoleDialog).Label(i18n.T("t_terminal_appearance_title"))
+			mask.BindPanel(panel)
 
 				panel.Children(func() {
 					ui.Row().Unselectable().Style(s.Height(topBarHeight), s.NoShrink(true), s.Padding(0, 14, 0, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
@@ -1648,6 +1667,54 @@ func (m *Module) renderTerminalEngineAndSessionCard(p uikit.Palette, kp string) 
 
 			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+					ui.Text(i18n.T("t_term_cfg_sticky_scroll")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text))
+					ui.Text(i18n.T("t_term_cfg_sticky_scroll_desc")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted))
+				})
+				renderTerminalSwitchReactive(kp+"-eng-sticky", i18n.T("t_term_cfg_sticky_scroll"), &m.appearRev, func() bool {
+					return m.cfg().Terminal.StickyScrollEnabled()
+				}, func(on bool) {
+					m.updateCfg(func(ac *appcfg.Config) { ac.Terminal.DisableStickyScroll = !on })
+					m.saveTerminalConfigAndNotify("terminal_appearance")
+				})
+			})
+
+			ui.Show(func() bool {
+				m.appearRev.Track()
+				return m.cfg().Terminal.StickyScrollEnabled()
+			}, func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+					ui.Text(i18n.T("t_term_cfg_sticky_max_lines")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary), s.Grow(1))
+					ui.Row().Style(s.Gap(5), s.Wrap(true)).Children(func() {
+						for _, n := range []int{1, 2, 3, 5} {
+							cnt := n
+							lbl := i18n.Tf("t_term_cfg_sticky_lines_n", i18n.Args{"n": cnt})
+							renderToggleChipReactive(p, fmt.Sprintf("%s-sticky-ln-%d", kp, cnt), func() string { return lbl }, func() bool {
+								m.appearRev.Track()
+								return m.cfg().Terminal.EffectiveStickyScrollMaxLines() == cnt
+							}, func() {
+								m.updateCfg(func(ac *appcfg.Config) { ac.Terminal.StickyScrollMaxLines = cnt })
+								m.saveTerminalConfigAndNotify("terminal_appearance")
+							})
+						}
+					})
+				})
+			})
+
+			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+					ui.Text(i18n.T("t_term_cfg_scrollbar_cmd_marks")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text))
+					ui.Text(i18n.T("t_term_cfg_scrollbar_cmd_marks_desc")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted))
+				})
+				renderTerminalSwitchReactive(kp+"-eng-cmdmarks", i18n.T("t_term_cfg_scrollbar_cmd_marks"), &m.appearRev, func() bool {
+					return m.cfg().Terminal.ScrollbarCommandMarksEnabled()
+				}, func(on bool) {
+					m.updateCfg(func(ac *appcfg.Config) { ac.Terminal.DisableScrollbarCommandMarks = !on })
+					m.saveTerminalConfigAndNotify("terminal_appearance")
+				})
+			})
+
+			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 					ui.Text(i18n.T("t_term_cfg_reload_env")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text))
 					ui.Text(i18n.T("t_term_cfg_reload_env_desc")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted))
 				})
@@ -2518,14 +2585,19 @@ func (m *Module) renderTerminalImportModal(p uikit.Palette) {
 		textSig := uikit.BindString(&m.ws.Appearance.ImportTextDraft)
 
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("term-import", uikit.DialogMaskLockOptions{
+				OnClose: m.appearRev.Action(func() {
+					m.ws.Appearance.ImportModalOpen = false
+				}),
+			})
 			back := ui.Box().Key("term-import-backdrop").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(36), uikit.BackdropMotion)
-			back.OnClick(m.appearRev.Action(func() {
-				m.ws.Appearance.ImportModalOpen = false
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 36)
 
-			ui.Box().Key("term-import-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
-				card := ui.Column().Key("term-import-card").Selectable().Style(s.Width(modalW), s.MaxHeight(620), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 16, Blur: 40, Spread: 0, Color: p.ShadowDrawer})).
+			ui.Box().Key("term-import-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+				card := ui.Column().Key("term-import-card").Selectable().Style(s.Width(modalW), s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 620, 24)), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 16, Blur: 40, Spread: 0, Color: p.ShadowDrawer})).
 					Modal().Role(ui.RoleDialog).Label(i18n.T("t_terminal_import_modal_title"))
+				mask.BindPanel(card)
 
 					card.Children(func() {
 						ui.Row().Style(s.Height(44), s.Padding(0, 16), s.Gap(8), s.Align(s.Center)).Children(func() {

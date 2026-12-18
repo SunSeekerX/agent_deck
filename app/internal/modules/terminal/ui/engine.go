@@ -117,60 +117,9 @@ func (p *terminalPane) displayTitle() string {
 	return fallback
 }
 
-// osElevatedTitlePrefixes 覆盖主流多语言 Windows 系统提权终端窗口标题前缀。
-// 非拉丁文字前缀按 Unicode 码点构造，既精准匹配 OS 系统窗口标题又保持零 CJK 硬编码字面量。
-var osElevatedTitlePrefixes = []string{
-	string([]rune{0x7ba1, 0x7406, 0x5458, ':'}),
-	string([]rune{0x7ba1, 0x7406, 0x5458, 0xff1a}),
-	string([]rune{0x7cfb, 0x7d71, 0x7ba1, 0x7406, 0x54e1, ':'}),
-	string([]rune{0x7cfb, 0x7d71, 0x7ba1, 0x7406, 0x54e1, 0xff1a}),
-	"administrator:",
-	"administrateur:",
-	"administrador:",
-	"amministratore:",
-	"\u0430\u0434\u043c\u0438\u043d\u0438\u0441\u0442\u0440\u0430\u0442\u043e\u0440:",
-	string([]rune{0x7ba1, 0x7406, 0x8005, ':'}),
-	string([]rune{0x7ba1, 0x7406, 0x8005, 0xff1a}),
-	"\uad00\ub9ac\uc790:",
-	"\uad00\ub9ac\uc790\uff1a",
-	"y\u00f6netici:",
-	"qu\u1ea3n tr\u1ecb vi\u00ean:",
-	"\u0627\u0644\u0645\u0633\u0624\u0648\u0644:",
-}
-
 // friendlyTerminalTitle 将 Windows Shell 默认输出的长路径 OSC 标题精简为易读名称，同时完整保留应用设置的真实标题
 func friendlyTerminalTitle(raw, fallback string) string {
-	t := termkit.SanitizeTerminalTitle(raw)
-	if t == "" {
-		return fallback
-	}
-	adminPrefix := ""
-	lower := strings.ToLower(t)
-	for _, pref := range osElevatedTitlePrefixes {
-		if strings.HasPrefix(t, pref) {
-			adminPrefix = i18n.T("t_terminal_admin_prefix")
-			t = strings.TrimSpace(strings.TrimPrefix(t, pref))
-			break
-		}
-		if strings.HasPrefix(lower, pref) {
-			adminPrefix = i18n.T("t_terminal_admin_prefix")
-			t = strings.TrimSpace(t[len(pref):])
-			break
-		}
-	}
-
-	tl := strings.ToLower(t)
-	if strings.HasSuffix(tl, ".exe") && (strings.Contains(tl, `\`) || strings.Contains(tl, "/")) {
-		base := strings.ToLower(filepath.Base(t))
-		switch base {
-		case "powershell.exe", "pwsh.exe", "cmd.exe", "bash.exe", "wsl.exe":
-			return adminPrefix + fallback
-		}
-	}
-	if adminPrefix != "" {
-		return adminPrefix + t
-	}
-	return t
+	return termkit.FriendlyTerminalTitle(raw, fallback, i18n.T("t_terminal_admin_prefix"))
 }
 
 // terminalSession 表示垂直侧边栏中的一条终端会话（内部支持任意二叉树分屏，支持项目分组、状态雷达与服务抽屉隔离）
@@ -1356,7 +1305,6 @@ func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile,
 	pane.Sniffer = sniffer
 
 	lightTh, darkTh := m.resolveTerminalThemes()
-	sm := tc.EffectiveScrollMultiplier()
 	opts := terminal.Options{
 		Command:          launchCmd,
 		Dir:              spec.Dir,
@@ -1375,7 +1323,7 @@ func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile,
 		ClipboardRead:    m.resolveTerminalClipboardRead(),
 		NoClipboardWrite: tc.DisableClipboardWrite,
 		ShellIntegration: tc.ShellIntegrationEnabled(),
-		ScrollMultiplier: terminal.ScrollMultiplier{Precision: sm, Discrete: sm},
+		ScrollMultiplier: termtheme.ResolveScrollMultiplier(tc),
 		Transparent:      m.shouldUseTransparentTerminal(),
 		OnZoom: func(z terminal.Zoom) bool {
 			m.updateUI(func() {
@@ -2479,6 +2427,15 @@ func (m *Module) handleTerminalPaneKey(sessID, paneID string, mods ui.Modifiers,
 		}
 		m.bumpSessionsAndChrome()
 		return true
+	}
+	if mods == ui.Ctrl && (key == ui.KeyUp || key == ui.KeyDown) && targetPane != nil && targetPane.Term != nil {
+		dir := 1
+		if key == ui.KeyUp {
+			dir = -1
+		}
+		if targetPane.Term.JumpPrompt(dir) {
+			return true
+		}
 	}
 	if mods == ui.Alt && sess.paneCount() > 1 {
 		switch key {

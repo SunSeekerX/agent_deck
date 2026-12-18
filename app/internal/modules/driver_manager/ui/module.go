@@ -134,10 +134,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if !m.ws.DeleteModal.Open {
 				return false
 			}
-			if !m.ws.DeleteModal.Running {
-				m.ws.DeleteModal.Open = false
-				m.modalRev.Bump()
+			if m.ws.DeleteModal.Running {
+				uikit.TriggerDialogMaskShake("driver.delete_modal")
+				return true
 			}
+			m.ws.DeleteModal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderDeleteModal,
@@ -151,10 +153,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if !m.ws.RestoreModal.Open {
 				return false
 			}
-			if !m.ws.RestoreModal.Running {
-				m.ws.RestoreModal.Open = false
-				m.modalRev.Bump()
+			if m.ws.RestoreModal.Running {
+				uikit.TriggerDialogMaskShake("driver.restore_modal")
+				return true
 			}
+			m.ws.RestoreModal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderRestoreModal,

@@ -1706,9 +1706,10 @@ func (m *Module) renderPrimaryCodeEditorBody(p uikit.Palette) {
 						m.renderTabSignatureHelpBanner(p, tab)
 						m.renderEditorStickyScroll(p, tab, topLineSig)
 						uikit.RenderEditorWithMinimap(tab.State, p, uikit.EditorMinimapOptions{
-							Key:        "cws-ed-" + tab.Path,
-							CursorLine: func() int { return liveSnapSig.Peek().line },
-							EditorRef:  &tab.EditorHandle,
+							Key:                 "cws-ed-" + tab.Path,
+							CursorLine:          func() int { return liveSnapSig.Peek().line },
+							EditorRef:           &tab.EditorHandle,
+							SkipAutoGlobalPrefs: true,
 							OnFocusChange: func(focused bool) {
 								if focused {
 									m.codeWS.FocusedSplitPane = 0

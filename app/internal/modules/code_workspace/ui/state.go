@@ -85,6 +85,8 @@ type codeEditorTab struct {
 	DiskEncoding          string // encoding last loaded/saved on disk
 	UserOverrodeEOL       bool
 	UserOverrodeEncoding  bool
+	UserOverrodeIndent    bool
+	UserOverrodeWrap      bool
 	DefaultIndent         editor.IndentStyle
 	DefaultTabSize        int
 	HasDefaultIndent      bool
@@ -2296,7 +2298,7 @@ func (m *Module) openWorkspaceFileInternalOpts(absPath string, focus bool, prune
 	tab := &codeEditorTab{
 		Path:         clean,
 		Name:         baseName,
-		SoftWrap:     true,
+		SoftWrap:     m.editorCfg().SoftWrapEnabled(),
 		Pinned:       m.isTabPinnedInConfig(clean),
 		RemoteHostID: remoteHostID,
 		RemotePath:   remotePosix,
@@ -2759,6 +2761,11 @@ func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
 	tab.saveRevision++
 	targetPath, targetBuf, targetSave := tab.Path, tab.EditBuf, tab.saveRevision
 	bufContent := tab.EditBuf.String()
+	if formatted, changed := m.applyFormatOnSaveIfEnabled(tab, tab.Path, bufContent); changed {
+		tab.EditBuf.Edit(editor.Edit{Start: 0, End: len(bufContent), Text: formatted})
+		bufContent = formatted
+		tab.invalidateCachedText()
+	}
 	trimWS, insertNL := m.effectiveSaveCleanupFlags(tab)
 	if trimWS || insertNL {
 		cleaned := codews.ApplySaveCleanup(bufContent, trimWS, insertNL, "LF")

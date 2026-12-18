@@ -599,21 +599,26 @@ func (m *Module) renderWorkspaceSearchModal(p uikit.Palette) {
 			pw := m.ensureCWSPower()
 			sm := &pw.SearchModal
 
+			mask := uikit.NewDialogMaskLock("cws-search", uikit.DialogMaskLockOptions{
+				Busy: func() bool {
+					m.modalRev.Track()
+					return sm.Replacing
+				},
+				OnClose: uikit.Action(func() {
+					m.closeWorkspaceSearchModal()
+				}),
+			})
 			back := ui.Box().Key("cws-search-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(40), uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				m.closeWorkspaceSearchModal()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 40)
 
-			winH := c.Size().Peek().Height
 			modalW := m.coreModalWidth(760, 60)
-			maxH := float32(620)
-			if winH > 0 && winH-64 < maxH {
-				maxH = max(float32(340), winH-64)
-			}
+			maxHFn := uikit.OverlayMaxHeightLockedFunc(c, 620, 24)
 
-			ui.Column().Key("cws-search-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(44), style.Right(0), style.Align(style.Center), style.ZIndex(41), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("cws-search-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Padding(8, 14, 0, 14), style.Align(style.Center), style.ZIndex(41), uikit.ModalMotion).PassThrough(true).Children(func() {
 
-				panel := ui.Column().Key("cws-search-panel").Selectable().Style(style.Width(modalW), style.MaxHeight(maxH), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_codews_search_modal_title"))
+				panel := ui.Column().Key("cws-search-panel").Selectable().Style(style.Width(modalW), style.MaxHeight(maxHFn), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_codews_search_modal_title"))
+				mask.BindPanel(panel)
 				uikit.StyleFloatingPanel(panel, p, 13, false)
 
 				panel.Children(func() {
@@ -660,6 +665,10 @@ func (m *Module) renderWorkspaceSearchModal(p uikit.Palette) {
 										}
 										switch k.Key {
 										case ui.KeyEscape:
+											if sm.Replacing {
+												uikit.TriggerDialogMaskShake("cws-search")
+												return true
+											}
 											uikit.Action(func() { m.closeWorkspaceSearchModal() })()
 											return true
 										case ui.KeyDown:
@@ -735,6 +744,10 @@ func (m *Module) renderWorkspaceSearchModal(p uikit.Palette) {
 										Placeholder(i18n.T("t_codews_replace_placeholder")).
 										OnTextKey(func(k ui.TextKey) bool {
 											if k.Key == ui.KeyEscape {
+												if sm.Replacing {
+													uikit.TriggerDialogMaskShake("cws-search")
+													return true
+												}
 												uikit.Action(func() { m.closeWorkspaceSearchModal() })()
 												return true
 											}
@@ -833,6 +846,10 @@ func (m *Module) renderWorkspaceSearchModal(p uikit.Palette) {
 											return true
 										}
 										if k.Key == ui.KeyEscape {
+											if sm.Replacing {
+												uikit.TriggerDialogMaskShake("cws-search")
+												return true
+											}
 											uikit.Action(func() { m.closeWorkspaceSearchModal() })()
 											return true
 										}
@@ -861,6 +878,10 @@ func (m *Module) renderWorkspaceSearchModal(p uikit.Palette) {
 											return true
 										}
 										if k.Key == ui.KeyEscape {
+											if sm.Replacing {
+												uikit.TriggerDialogMaskShake("cws-search")
+												return true
+											}
 											uikit.Action(func() { m.closeWorkspaceSearchModal() })()
 											return true
 										}
@@ -932,7 +953,7 @@ func (m *Module) renderWorkspaceSearchModal(p uikit.Palette) {
 					})
 
 					// 3. Result hit list (ScrollView mounted outside DynamicOn to preserve scrollY)
-					ui.ScrollView().Key("cws-search-hits-scr").Style(style.Grow(1), style.MinHeight(180), style.MaxHeight(maxH-155)).Children(func() {
+					ui.ScrollView().Key("cws-search-hits-scr").Style(style.Grow(1), style.MinHeight(180), style.MaxHeight(func() float32 { return max(float32(180), maxHFn()-155) })).Children(func() {
 						ui.Column().Style(style.Padding(6, 10), style.Gap(3)).Children(func() {
 							type searchHitsKey struct {
 								emptyQuery bool
@@ -3726,16 +3747,23 @@ func (m *Module) renderTreeEntryInputModal(p uikit.Palette) {
 		return m.cwsPower != nil && m.cwsPower.TreeModal.Open
 	}, func() {
 		ui.Overlay(func() {
+			c := ui.Current()
 			pw := m.ensureCWSPower()
 			tm := &pw.TreeModal
 
-			back := ui.Box().Key("cws-tree-crud-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(42), uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				if !tm.Busy {
+			mask := uikit.NewDialogMaskLock("cws-tree-crud", uikit.DialogMaskLockOptions{
+				Busy: func() bool {
+					m.modalRev.Track()
+					return tm.Busy
+				},
+				OnClose: uikit.Action(func() {
 					tm.Open = false
 					m.bumpOverlayVisibility()
-				}
-			}))
+				}),
+			})
+			back := ui.Box().Key("cws-tree-crud-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(42), uikit.BackdropMotion)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 42)
 
 			titleKey := "t_codews_tree_modal_new_file_title"
 			phKey := "t_codews_tree_modal_new_file_ph"
@@ -3753,9 +3781,10 @@ func (m *Module) renderTreeEntryInputModal(p uikit.Palette) {
 				titleIcon = uikit.IconEdit
 			}
 
-			ui.Column().Key("cws-tree-crud-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(43), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("cws-tree-crud-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(43), uikit.ModalMotion).PassThrough(true).Children(func() {
 
 				panel := ui.Column().Key("cws-tree-crud-panel").Selectable().Style(style.Width(m.coreModalWidth(440, 30)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T(titleKey))
+				mask.BindPanel(panel)
 				uikit.StyleFloatingPanel(panel, p, 13, false)
 
 				panel.Children(func() {
@@ -3787,7 +3816,11 @@ func (m *Module) renderTreeEntryInputModal(p uikit.Palette) {
 							inp := ui.TextInputBase(uikit.BindString(&tm.Value)).
 								Placeholder(i18n.T(phKey)).
 								OnTextKey(func(k ui.TextKey) bool {
-									if k.Key == ui.KeyEscape && !tm.Busy {
+									if k.Key == ui.KeyEscape {
+										if tm.Busy {
+											uikit.TriggerDialogMaskShake("cws-tree-crud")
+											return true
+										}
 										uikit.Action(func() {
 											tm.Open = false
 											m.bumpOverlayVisibility()
@@ -4339,18 +4372,24 @@ func (m *Module) renderScenePresetsModal(p uikit.Palette) {
 		return m.cwsPower != nil && m.cwsPower.SceneModal.Open
 	}, func() {
 		ui.Overlay(func() {
+			c := ui.Current()
 			pw := m.ensureCWSPower()
 			sm := &pw.SceneModal
 
+			mask := uikit.NewDialogMaskLock("cws-scene", uikit.DialogMaskLockOptions{
+				OnClose: uikit.Action(func() {
+					sm.Open = false
+					m.bumpOverlayVisibility()
+				}),
+			})
 			back := ui.Box().Key("cws-scene-back").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(43), uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				sm.Open = false
-				m.bumpOverlayVisibility()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 43)
 
-			ui.Column().Key("cws-scene-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(44), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("cws-scene-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(44), uikit.ModalMotion).PassThrough(true).Children(func() {
 
-				panel := ui.Column().Key("cws-scene-panel").Selectable().Style(style.Width(m.coreModalWidth(580, 50)), style.MaxHeight(540), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_codews_scene_modal_title"))
+				panel := ui.Column().Key("cws-scene-panel").Selectable().Style(style.Width(m.coreModalWidth(580, 50)), style.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 540, 24)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_codews_scene_modal_title"))
+				mask.BindPanel(panel)
 				uikit.StyleFloatingPanel(panel, p, 13, false)
 
 				panel.Children(func() {

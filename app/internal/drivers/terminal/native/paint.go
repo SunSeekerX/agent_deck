@@ -726,10 +726,23 @@ func (v *view) drawRow(p *ui.Painter, y int, r ui.Rect) {
 }
 
 // drawOverlay paints what goes over the rows: an input method's
-// composition and the scroll bar.
+// composition, anchor jump row flash highlight, and the scroll bar.
 func (v *view) drawOverlay(p *ui.Painter, r ui.Rect) {
 	if v.scale == 0 || v.theme == nil {
 		return
+	}
+	if v.flashRow >= 0 && v.scrollbar.Len > 0 {
+		visY := v.flashRow - int(v.scrollbar.Offset)
+		if visY >= 0 && visY < v.rows {
+			_, oy, _, ch, _ := v.grid(r)
+			ry := oy + float32(visY)*ch
+			accent := style.Hex("#3B82F6")
+			if th := p.Theme(); th != nil && th.Accent.A > 0 {
+				accent = th.Accent
+			}
+			p.Fill(ui.Rect{X: r.X, Y: ry, W: r.W, H: ch}, accent.Alpha(0.16), 0)
+			p.Fill(ui.Rect{X: r.X, Y: ry, W: 3, H: ch}, accent.Alpha(0.85), 0)
+		}
 	}
 	if v.preedit != "" && v.focused {
 		ox, oy, cw, ch, base := v.grid(r)

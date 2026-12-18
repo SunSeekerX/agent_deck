@@ -79,8 +79,8 @@ func (a *App) registerShellOverlays() {
 	a.overlays.Register(host.OverlaySpec{ID: "shell_confirm_modal", Kind: uistore.OverlayCritical, Order: 48, SkipRenderWhenClosed: true, IsOpen: func() bool { return a.confirmModal.Open }, OnEscape: func() bool { a.finishConfirmation(false); return true }, Render: a.renderConfirmModal})
 	a.overlays.Register(host.OverlaySpec{ID: "shell_quit_save_modal", Kind: uistore.OverlayCritical, Order: 50, SkipRenderWhenClosed: true, IsOpen: func() bool { return a.quitModal.Open || a.quitModal.Busy }, OnEscape: a.handleQuitModalEscape, Render: a.renderQuitSaveModal})
 }
-func (a *App) handleFileLockEscape() bool { a.fileLockModal.Open = a.fileLockModal.Busy; uikit.BumpUI(); return true }
-func (a *App) handleQuitModalEscape() bool { onClick(!a.quitModal.Busy, a.cancelPendingQuit); return true }
+func (a *App) handleFileLockEscape() bool { if a.fileLockModal.Busy { uikit.TriggerDialogMaskShake("filelock"); return true }; a.fileLockModal.Open = false; uikit.BumpUI(); return true }
+func (a *App) handleQuitModalEscape() bool { if a.quitModal.Busy { uikit.TriggerDialogMaskShake("quit-save"); return true }; a.cancelPendingQuit(); return true }
 func (a *App) cancelPalettePreview() { fn := a.hubUI.palettePreviewCancel; a.hubUI.palettePreviewCancel, a.hubUI.palettePreviewID = nil, ""; onClick(fn != nil, fn) }
 func (a *App) closeCommandPalette(revert bool) {
 	a.hubUI.PaletteOpen = false
@@ -93,9 +93,9 @@ func (a *App) togglePopover(flag *bool)  { open := !*flag; a.closeHubPopovers();
 func (a *App) OpenShortcutsModal()       { a.closeHubPopovers(); a.hubUI.ShortcutsOpen = true; uikit.BumpUI() }
 func (a *App) ToggleNotificationCenter() { a.togglePopover(&a.hubUI.NotifyOpen) }
 func (a *App) Confirm(s host.ConfirmSpec) {
-	if a.confirmModal.Open && s.RetriggerKey != "" && a.confirmModal.RetriggerKey == s.RetriggerKey { a.finishConfirmation(true); return }
+	if !s.Danger && a.confirmModal.Open && s.RetriggerKey != "" && a.confirmModal.RetriggerKey == s.RetriggerKey { a.finishConfirmation(true); return }
 	a.finishConfirmation(false)
-	a.confirmModal = confirmModalState{Open: true, Danger: s.Danger, Title: s.Title, Message: s.Message, MaskedMessage: s.MaskedMessage, Details: s.Details, ConfirmLabel: s.ConfirmLabel, OnConfirm: s.OnConfirm, OnCancel: s.OnCancel, RetriggerRect: s.RetriggerRect, RetriggerKey: s.RetriggerKey}
+	a.confirmModal = confirmModalState{Open: true, Danger: s.Danger, Title: s.Title, Message: s.Message, MaskedMessage: s.MaskedMessage, Details: s.Details, ConfirmLabel: s.ConfirmLabel, OnConfirm: s.OnConfirm, OnCancel: s.OnCancel, RetriggerRect: pick(s.Danger, ui.Rect{}, s.RetriggerRect), RetriggerKey: pick(s.Danger, "", s.RetriggerKey)}
 	uikit.BumpUI()
 }
 func (a *App) finishConfirmation(accepted bool) { if !a.confirmModal.Open { return }; fn := pick(accepted, a.confirmModal.OnConfirm, a.confirmModal.OnCancel); a.confirmModal = confirmModalState{}; uikit.BumpUI(); if fn != nil { fn() } }
@@ -201,26 +201,28 @@ func (a *App) renderNotifyPill(p uikit.Palette, compact bool, key string) {
 
 func confirmRetriggerHit(r ui.Rect, pt ui.Point) bool { return r.W > 0 && r.H > 0 && pt.X >= r.X-4 && pt.X <= r.X+r.W+4 && pt.Y >= r.Y-4 && pt.Y <= r.Y+r.H+4 }
 
-func (a *App) renderSheet(p uikit.Palette, key string, z, mode int, w, maxH float32, title string, icon *ui.SVG, onBack, body func()) { a.renderSheetRetrigger(p, key, z, mode, w, maxH, title, icon, onBack, ui.Rect{}, nil, body) }
-func (a *App) renderSheetRetrigger(p uikit.Palette, key string, z, mode int, w, maxH float32, title string, icon *ui.SVG, onBack func(), r ui.Rect, onRetrigger, body func()) {
+func (a *App) renderSheet(p uikit.Palette, key string, z, mode int, w, maxH float32, title string, icon *ui.SVG, onBack, body func()) { a.renderSheetWithMask(p, key, z, mode, w, maxH, title, icon, onBack, nil, ui.Rect{}, nil, body) }
+func (a *App) renderSheetWithMask(p uikit.Palette, key string, z, mode int, w, maxH float32, title string, icon *ui.SVG, onBack func(), maskOpts *uikit.DialogMaskLockOptions, r ui.Rect, onRetrigger, body func()) {
 	c := ui.Current()
 	ui.Overlay(func() {
+		var mask *uikit.DialogMaskLock
+		if maskOpts != nil { mask = uikit.NewDialogMaskLock(key, *maskOpts) }
 		bgAttrs := []style.Attr{style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.ZIndex(z)}
 		if mode != 2 { bgAttrs = append(bgAttrs, style.Background(p.Backdrop), uikit.BackdropMotion) }
 		bg := ui.Box().Key(key + "-back").Style(bgAttrs...)
-		bg.OnPointer(func(ev ui.PointerEvent) {
-			if onRetrigger != nil && ev.Kind == ui.PointerPress && ev.Button == 0 && confirmRetriggerHit(r, ev.Window) { uikit.Action(onRetrigger)() }
-		})
+		bg.OnPointer(func(ev ui.PointerEvent) { if onRetrigger != nil && ev.Kind == ui.PointerPress && ev.Button == 0 && confirmRetriggerHit(r, ev.Window) { uikit.Action(onRetrigger)() } })
+		if mask != nil { mask.BindBackdrop(bg) }
 		if onRetrigger != nil && r.W > 0 && r.H > 0 {
 			hx, hy := max(float32(0), r.X-4), max(float32(0), r.Y-4)
 			hot := ui.Box().Key(key+"-retrigger").Style(style.Position(style.Absolute), style.Left(hx), style.Top(hy), style.Width(r.W+(r.X-hx)+4), style.Height(r.H+(r.Y-hy)+4), style.Radius(6), style.ZIndex(z), style.Cursor(style.CursorPointer), style.Hover(style.Background(p.DangerSoft.Alpha(0.55)), style.BorderWidth(1), style.BorderColor(p.Danger.Alpha(0.65))))
 			hot.OnPointer(func(ev ui.PointerEvent) { if ev.Kind == ui.PointerPress && ev.Button == 0 { uikit.Action(onRetrigger)() } })
 		}
+		if mask != nil { mask.RenderHint(p, z) }
 		newPanel := func() ui.Element {
 			pAttrs := []style.Attr{style.Width(w), style.Overflow(style.Clip), style.ZIndex(z + 1)}
-			if maxH > 0 { pAttrs = append(pAttrs, style.MaxHeight(uikit.OverlayMaxHeightFunc(c, maxH, 24))) }
+			if maxH > 0 { pAttrs = append(pAttrs, style.MaxHeight(pick(mask != nil, uikit.OverlayMaxHeightLockedFunc(c, maxH, 24), uikit.OverlayMaxHeightFunc(c, maxH, 24)))) }
 			panel := ui.Column().Key(key + "-panel").Selectable().Style(pAttrs...).Modal().Role(ui.RoleDialog).Label(title)
-			if onBack != nil { panel.OnPressOutside(uikit.Action(onBack)) }
+			if mask != nil { mask.BindPanel(panel) } else if onBack != nil { panel.OnPressOutside(uikit.Action(onBack)) }
 			return panel
 		}
 		fill := func() {
@@ -235,21 +237,13 @@ func (a *App) renderSheetRetrigger(p uikit.Palette, key string, z, mode int, w, 
 		}
 		if mode >= 2 {
 			posAttrs := []style.Attr{style.Position(style.Absolute), style.InsetEnd(pick(mode == 3, float32(10), float32(14))), pick(mode == 3, a.drawerTransition(), uikit.ModalMotion)}
-			if mode == 3 {
-				posAttrs = append(posAttrs, style.Top(effectiveTopBarHeight(c.TitleBar().Peek())+8), style.Bottom(10))
-			} else if a.inConversation() {
-				posAttrs = append(posAttrs, style.Top(effectiveTopBarHeight(c.TitleBar().Peek())+6))
-			} else {
-				posAttrs = append(posAttrs, style.Bottom(max(float32(statusBarH), p.FS(statusBarH))+6))
-			}
+			if mode == 3 { posAttrs = append(posAttrs, style.Top(effectiveTopBarHeight(c.TitleBar().Peek())+8), style.Bottom(10)) } else if a.inConversation() { posAttrs = append(posAttrs, style.Top(effectiveTopBarHeight(c.TitleBar().Peek())+6)) } else { posAttrs = append(posAttrs, style.Bottom(max(float32(statusBarH), p.FS(statusBarH))+6)) }
 			uikit.StyleFloatingPanel(newPanel().Style(posAttrs...), p, pick(mode == 3, float32(14), float32(12)), true).Children(fill)
 			return
 		}
 		wrapAttrs := []style.Attr{style.Position(style.Absolute), style.Left(0), style.Right(0), style.ZIndex(z + 1), uikit.ModalMotion}
-		if mode == 1 { wrapAttrs = append(wrapAttrs, style.Top(max(float32(54), uikit.OverlaySafeTop(c)+6)), style.Align(style.Center)) } else { wrapAttrs = append(wrapAttrs, style.Top(uikit.OverlaySafeTop(c)), style.Bottom(0), style.Padding(8, 12, 12, 12), style.Align(style.Center), style.Justify(style.Center)) }
-		ui.Column().Style(wrapAttrs...).PassThrough(true).Children(func() {
-			uikit.StyleFloatingPanel(newPanel(), p, 13, false).Children(fill)
-		})
+		if mode == 1 { wrapAttrs = append(wrapAttrs, style.Top(max(float32(54), uikit.OverlaySafeTop(c)+6)), style.Align(style.Center)) } else { wrapAttrs = append(wrapAttrs, style.Top(uikit.OverlaySafeTop(c)), style.Bottom(pick(mask != nil, uikit.DialogMaskHintReserve, float32(0))), style.Padding(8, 12, 12, 12), style.Align(style.Center), style.Justify(style.Center)) }
+		ui.Column().Style(wrapAttrs...).PassThrough(true).Children(func() { uikit.StyleFloatingPanel(newPanel(), p, 13, false).Children(fill) })
 	})
 }
 func renderModalFooter(p uikit.Palette, body func()) { ui.Row().Style(style.Padding(10, 16), style.Gap(8), style.Align(style.Center), style.Background(p.Card), style.BorderColor(p.Divider), style.Wrap(true), style.BorderWidth(1, 0, 0, 0)).Children(body) }
@@ -298,7 +292,10 @@ func (a *App) confirmText(raw, masked string) func() string {
 func (a *App) renderConfirmModal(_ uikit.Palette) {
 	ui.DynamicOn(func() string { _ = uikit.UIRev().Get(); r := a.confirmModal.RetriggerRect; return fmt.Sprintf("%s|%s|%s|%v|%.1f,%.1f,%.1f,%.1f|%s", a.confirmModal.Title, a.confirmModal.Message, a.confirmModal.Details, a.confirmModal.Danger, r.X, r.Y, r.W, r.H, a.paletteKey()) }, func(_ string) {
 		p := a.currentPalette(ui.Current())
-		a.renderSheetRetrigger(p, "confirm", 48, 0, a.modalWidth(420, 32), 0, a.confirmModal.Title, nil, func() { a.finishConfirmation(false) }, a.confirmModal.RetriggerRect, func() { a.finishConfirmation(true) }, func() {
+		confirmMask := uikit.DialogMaskLockOptions{Strict: a.confirmModal.Danger, OnClose: uikit.Action(func() { a.finishConfirmation(false) })}
+		retrigRect, retrigFn := ui.Rect{}, func() { a.finishConfirmation(true) }
+		if a.confirmModal.Danger { retrigFn = nil } else { retrigRect = a.confirmModal.RetriggerRect }
+		a.renderSheetWithMask(p, "confirm", 48, 0, a.modalWidth(420, 32), 0, a.confirmModal.Title, nil, func() { a.finishConfirmation(false) }, &confirmMask, retrigRect, retrigFn, func() {
 			ui.Column().Style(style.Padding(16, 18), style.Gap(8)).Children(func() {
 				ui.Text(a.confirmText(a.confirmModal.Title, "")).Style(style.FontSize(p.FS(14.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
 				ui.Text(a.confirmText(a.confirmModal.Message, a.confirmModal.MaskedMessage)).Style(style.FontSize(p.FS(12.5)), style.TextColor(p.TextSecondary))
@@ -363,7 +360,7 @@ func (a *App) renderFileLockModal(_ uikit.Palette) {
 	ui.DynamicOn(func() string { _ = uikit.UIRev().Get(); return fmt.Sprintf("%s|%v|%d|%s|%s", a.fileLockModal.Path, a.fileLockModal.Busy, len(a.fileLockModal.Lockers), a.fileLockModal.StatusMsg, a.paletteKey()) }, func(_ string) {
 		p := a.currentPalette(ui.Current())
 		closeFL := func() { a.fileLockModal.Open = a.fileLockModal.Busy }
-		a.renderSheet(p, "filelock", 46, 0, a.modalWidth(540, 40), 520, i18n.Tf("t_modals_filelock_title", i18n.Args{"file": filepath.Base(a.fileLockModal.Path)}), uikit.IconAlert, closeFL, func() {
+		a.renderSheetWithMask(p, "filelock", 46, 0, a.modalWidth(540, 40), 520, i18n.Tf("t_modals_filelock_title", i18n.Args{"file": filepath.Base(a.fileLockModal.Path)}), uikit.IconAlert, closeFL, &uikit.DialogMaskLockOptions{Strict: true}, ui.Rect{}, nil, func() {
 			var killable []filelock.LockerProcess
 			ui.Column().Style(style.Padding(12, 16), style.Gap(8), style.Grow(1), style.MinHeight(0)).Children(func() {
 				ui.Text(a.fileLockModal.Path+"\n"+a.fileLockModal.StatusMsg).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text))
@@ -400,7 +397,7 @@ func (a *App) renderQuitSaveModal(_ uikit.Palette) {
 		p := a.currentPalette(ui.Current())
 		if n := a.quitModal.Terminals; n > 0 {
 			title := i18n.T("t_nav_tray_quit")
-			a.renderSheet(p, "quit-terminals", 50, 0, a.modalWidth(460, 40), 0, title, uikit.IconTerminal, a.cancelPendingQuit, func() {
+			a.renderSheetWithMask(p, "quit-terminals", 50, 0, a.modalWidth(460, 40), 0, title, uikit.IconTerminal, a.cancelPendingQuit, &uikit.DialogMaskLockOptions{Strict: true}, ui.Rect{}, nil, func() {
 				ui.Column().Style(style.Padding(20), style.Gap(10)).Children(func() {
 					ui.Text(i18n.Tf("t_config_exit_terminals", i18n.Args{"count": n})).Style(style.FontSize(p.FS(13)), style.TextColor(p.Text))
 				})
@@ -412,7 +409,7 @@ func (a *App) renderQuitSaveModal(_ uikit.Palette) {
 			})
 			return
 		}
-		a.renderSheet(p, "quit-save", 50, 0, a.modalWidth(540, 56), 0, i18n.T("t_config_exit_title"), nil, nil, func() {
+		a.renderSheetWithMask(p, "quit-save", 50, 0, a.modalWidth(540, 56), 0, i18n.T("t_config_exit_title"), nil, nil, &uikit.DialogMaskLockOptions{Strict: true}, ui.Rect{}, nil, func() {
 			ui.Column().Style(style.Padding(20), style.Gap(10)).Children(func() {
 				ui.Text(i18n.T("t_config_exit_title")).Style(style.FontSize(p.FS(16)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
 				ui.Text(i18n.T(pick(a.quitModal.Busy, "t_config_exit_busy", "t_config_exit_message"))).Style(style.FontSize(p.FS(13)), style.TextColor(pick(a.quitModal.Busy, p.TextSecondary, p.Text)))

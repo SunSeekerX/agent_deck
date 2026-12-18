@@ -52,6 +52,7 @@ type AgentDescriptor struct {
 type VisualConfigData struct {
 	ReplaceProviderAuth  bool
 	AutoCompactEdited    bool
+	ContextWindowEdited  bool
 	BaseURL              string
 	APIKey               string
 	Model                string
@@ -61,6 +62,7 @@ type VisualConfigData struct {
 	HaikuModel           string
 	SubagentModel        string
 	ReasoningModel       string
+	ModelContextWindow   string
 	AutoCompactThreshold string
 	WireAPI              string
 	AuthMode             string

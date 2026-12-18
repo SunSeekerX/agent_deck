@@ -264,6 +264,38 @@ func TestDockBottomPathFirstHelpers(t *testing.T) {
 	if got := stripAdminAndBareShellTitle(adminCmd, nil); got != "npm run dev" {
 		t.Fatalf("expected elevated real command preserved without Admin prefix, got %q", got)
 	}
+
+	// 4. Legacy multi-accumulated localized admin prefixes (6+ layers) must be completely stripped
+	// so idle shells fall back to parent path instead of rendering "Admin · Admin · ...".
+	zhAdmin := string([]rune{0x7ba1, 0x7406, 0x5458, ' ', 0x00b7, ' '})
+	pollutedShell := strings.Repeat(zhAdmin, 6) + "Windows PowerShell"
+	if got := stripAdminAndBareShellTitle(pollutedShell, nil); got != "" {
+		t.Fatalf("expected multi-accumulated bare shell title stripped, got %q", got)
+	}
+	pollutedCmd := strings.Repeat(zhAdmin, 6) + "npm run dev"
+	if got := stripAdminAndBareShellTitle(pollutedCmd, nil); got != "npm run dev" {
+		t.Fatalf("expected multi-accumulated command title stripped to command, got %q", got)
+	}
+
+	// 5. Persistence sanitization strips accumulated elevated prefixes from auto titles
+	// while keeping intentional CustomTitle intact.
+	rec := codews.PersistedWorkspaceTerm{
+		Title:       pollutedShell,
+		CustomTitle: "My Server",
+		Panes: []codews.PersistedWorkspacePane{
+			{PaneID: "p1", Title: pollutedCmd},
+		},
+	}
+	sanitizeWorkspaceTerminal(&rec, true)
+	if rec.Title != "Windows PowerShell" {
+		t.Fatalf("sanitizeWorkspaceTerminal rec.Title = %q, want %q", rec.Title, "Windows PowerShell")
+	}
+	if rec.Panes[0].Title != "npm run dev" {
+		t.Fatalf("sanitizeWorkspaceTerminal pane title = %q, want %q", rec.Panes[0].Title, "npm run dev")
+	}
+	if rec.CustomTitle != "My Server" {
+		t.Fatalf("sanitizeWorkspaceTerminal altered CustomTitle = %q", rec.CustomTitle)
+	}
 }
 
 func TestDockBottomPathFirstAndTwoLineCommandUI(t *testing.T) {

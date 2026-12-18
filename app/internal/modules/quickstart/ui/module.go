@@ -151,6 +151,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		},
 		OnEscape: func() bool {
 			if m.state.SyncModal.Busy {
+				uikit.TriggerDialogMaskShake("quickstart-sync-modal")
 				return true
 			}
 			m.state.SyncModal.Open = false

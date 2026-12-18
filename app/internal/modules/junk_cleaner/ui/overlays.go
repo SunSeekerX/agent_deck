@@ -39,17 +39,18 @@ type cleanerResultKey struct {
 func (m *Module) renderPreviewModal(p uikit.Palette) {
 	ui.Show(func() bool { m.modalRev.Track(); return m.ws.PreviewModal.Open }, func() {
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("cleaner.preview_modal", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("cln-prev-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(44)).Style(uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				if !m.ws.Cleaning {
-					m.ws.PreviewModal.Open = false
-				}
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 44)
 
-			ui.Column().Key("cln-prev-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(45), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("cln-prev-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(45), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("cln-prev-panel").Selectable().Style(s.Width(func() float32 { return m.modalWidth(530, 48) }), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_cleaner_prev_title"))
-					uikit.StyleFloatingPanel(panel, p, 13, false)
-					panel.Children(func() {
+				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
+				panel.Children(func() {
 						pm := &m.ws.PreviewModal
 						prevKey := func() cleanerPreviewKey {
 							m.modalRev.Track()

@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/telemetry"
 	"agent_deck/internal/core/uikit"
 	gitops "agent_deck/internal/drivers/git"
@@ -803,6 +804,8 @@ func (m *Module) SetAutoSaveMode(mode string) {
 		m.codeWS.Data.AutoSaveMode = "off"
 		m.cancelAllAutoSaveTimers()
 	}
+	val := m.codeWS.Data.AutoSaveMode
+	m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.AutoSaveMode = val })
 	m.saveCodeWorkspaceAsync()
 	m.editorRev.Bump()
 }
@@ -1243,6 +1246,10 @@ func (m *Module) renderEditorStatusBar(p uikit.Palette, tab *codeEditorTab, live
 					menu.Item(i18n.T("t_codews_lsp_inlay_hints")).Checked(!rk.inlayOff).OnClick(uikit.Action(func() {
 						m.ToggleInlayHints()
 					}))
+					menu.Separator()
+					menu.Item(i18n.T("t_codews_open_editor_settings")).Icon(uikit.MenuIconForSVG(uikit.IconSettings)).OnClick(uikit.Action(func() {
+						m.openGlobalEditorSettings()
+					}))
 				})
 
 				// LSP Extensions Manager & live language server indicator
@@ -1267,6 +1274,8 @@ func (m *Module) renderEditorStatusBar(p uikit.Palette, tab *codeEditorTab, live
 				// Sticky Scroll toggle
 				renderStatusBarItemBtn(p, "cws-sb-sticky", i18n.T("t_codews_sb_sticky"), rk.stickyOn, func() {
 					m.codeWS.Data.DisableStickyScroll = !m.codeWS.Data.DisableStickyScroll
+					dis := m.codeWS.Data.DisableStickyScroll
+					m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.DisableStickyScroll = dis })
 					m.saveCodeWorkspaceAsync()
 					m.editorRev.Bump()
 				})
@@ -1294,13 +1303,22 @@ func (m *Module) renderEditorStatusBar(p uikit.Palette, tab *codeEditorTab, live
 						m.SetAutoSaveMode("afterDelay")
 					}))
 					menu.Separator()
+					menu.Item(i18n.T("t_codews_save_format_on_save")).Checked(m.editorCfg().FormatOnSave).OnClick(uikit.Action(func() {
+						next := !m.editorCfg().FormatOnSave
+						m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.FormatOnSave = next })
+						m.editorRev.Bump()
+					}))
 					menu.Item(i18n.T("t_codews_save_trim_ws")).Checked(rk.trimOnSave).OnClick(uikit.Action(func() {
 						m.codeWS.Data.TrimTrailingOnSave = !m.codeWS.Data.TrimTrailingOnSave
+						trim := m.codeWS.Data.TrimTrailingOnSave
+						m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.TrimTrailingOnSave = trim })
 						m.saveCodeWorkspaceAsync()
 						m.editorRev.Bump()
 					}))
 					menu.Item(i18n.T("t_codews_save_final_nl")).Checked(rk.eolOnSave).OnClick(uikit.Action(func() {
 						m.codeWS.Data.InsertNewlineOnSave = !m.codeWS.Data.InsertNewlineOnSave
+						ins := m.codeWS.Data.InsertNewlineOnSave
+						m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.InsertNewlineOnSave = ins })
 						m.saveCodeWorkspaceAsync()
 						m.editorRev.Bump()
 					}))
@@ -1312,24 +1330,45 @@ func (m *Module) renderEditorStatusBar(p uikit.Palette, tab *codeEditorTab, live
 					for _, sz := range []int{2, 4, 8} {
 						szCopy := sz
 						menu.Item(fmt.Sprintf("Spaces: %d", szCopy)).Checked(tab.State != nil && tab.State.Indent == editor.IndentSpaces && tab.State.TabSize == szCopy).OnClick(uikit.Action(func() {
-							if tab.State != nil {
-								tab.State.Indent = editor.IndentSpaces
-								tab.State.TabSize = szCopy
-								m.editorRev.Bump()
+							tab.UserOverrodeIndent = true
+							for _, st := range m.allStatesForTab(tab) {
+								st.Indent = editor.IndentSpaces
+								st.TabSize = szCopy
+								st.Refresh()
 							}
+							m.editorRev.Bump()
 						}))
 					}
 					menu.Separator()
-					for _, sz := range []int{2, 4} {
+					for _, sz := range []int{2, 4, 8} {
 						szCopy := sz
 						menu.Item(fmt.Sprintf("Tabs: %d", szCopy)).Checked(tab.State != nil && tab.State.Indent == editor.IndentTabs && tab.State.TabSize == szCopy).OnClick(uikit.Action(func() {
-							if tab.State != nil {
-								tab.State.Indent = editor.IndentTabs
-								tab.State.TabSize = szCopy
-								m.editorRev.Bump()
+							tab.UserOverrodeIndent = true
+							for _, st := range m.allStatesForTab(tab) {
+								st.Indent = editor.IndentTabs
+								st.TabSize = szCopy
+								st.Refresh()
 							}
+							m.editorRev.Bump()
 						}))
 					}
+					menu.Separator()
+					if tab.UserOverrodeIndent {
+						menu.Item(i18n.T("t_codews_indent_reset_global")).OnClick(uikit.Action(func() {
+							tab.UserOverrodeIndent = false
+							m.applyGlobalIndentIfNotOverridden(tab, m.editorCfg())
+							if !m.codeWS.Data.DisableEditorConfig && tab.EditorConfig.Matched {
+								m.applyTabEditorConfig(tab)
+							}
+							for _, st := range m.allStatesForTab(tab) {
+								st.Refresh()
+							}
+							m.editorRev.Bump()
+						}))
+					}
+					menu.Item(i18n.T("t_codews_open_editor_settings")).Icon(uikit.MenuIconForSVG(uikit.IconSettings)).OnClick(uikit.Action(func() {
+						m.openGlobalEditorSettings()
+					}))
 				})
 
 				// Line ending selector (LF / CRLF)

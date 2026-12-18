@@ -413,8 +413,12 @@ func (f *MCPFeature) RegisterOverlays(stack *host.OverlayStack) {
 			return f.ctrl != nil && f.ctrl.syncPreview.Open
 		},
 		OnEscape: func() bool {
-			if f.ctrl == nil || !f.ctrl.syncPreview.Open || f.ctrl.syncPreview.Executing {
+			if f.ctrl == nil || !f.ctrl.syncPreview.Open {
 				return false
+			}
+			if f.ctrl.syncPreview.Executing {
+				uikit.TriggerDialogMaskShake("mcp_sync_preview_modal")
+				return true
 			}
 			f.ctrl.syncPreview.Open = false
 			f.ctrl.modalRev.Bump()
@@ -703,8 +707,12 @@ func (f *RulesFeature) RegisterOverlays(stack *host.OverlayStack) {
 			return f.ctrl != nil && f.ctrl.rulesQuitOpen
 		},
 		OnEscape: func() bool {
-			if f.ctrl == nil || !f.ctrl.rulesQuitOpen || f.ctrl.rulesQuitBusy {
+			if f.ctrl == nil || !f.ctrl.rulesQuitOpen {
 				return false
+			}
+			if f.ctrl.rulesQuitBusy {
+				uikit.TriggerDialogMaskShake("rules_draft_quit_modal")
+				return true
 			}
 			f.ctrl.returnToRuleDrafts()
 			return true

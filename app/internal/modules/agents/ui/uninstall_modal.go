@@ -918,13 +918,16 @@ func (m *Module) renderAgentUninstallModal(p uikit.Palette) {
 		return m.uninstallModal.Open
 	}, func() {
 		ui.Overlay(func() {
+			c := ui.Current()
+			mask := uikit.NewDialogMaskLock("agents_uninstall_modal", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("auninst-back").Style(
 				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
 				s.Background(p.Backdrop), s.ZIndex(39), uikit.BackdropMotion,
 			)
-			back.OnClick(uikit.Action(func() {
-				m.closeUninstallModal()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 39)
 
 			makeKey := func() agentUninstallModalKey {
 				m.uninstallRev.Track()
@@ -945,7 +948,7 @@ func (m *Module) renderAgentUninstallModal(p uikit.Palette) {
 			}
 
 			ui.Column().Key("auninst-center-wrap").Style(
-				s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(ui.Current())), s.Right(0), s.Bottom(0),
+				s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve),
 				s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center),
 				s.ZIndex(40), uikit.EditorModalMotion,
 			).PassThrough(true).Children(func() {
@@ -958,10 +961,11 @@ func (m *Module) renderAgentUninstallModal(p uikit.Palette) {
 				panel := ui.Column().Key("auninst-panel").Selectable().Style(
 					s.Width(m.coreModalWidthFunc(640, 48)),
 					s.MaxWidth(s.Percent(100)),
-					s.MaxHeight(uikit.OverlayMaxHeightFunc(ui.Current(), 700, 24)),
+					s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 700, 24)),
 					s.Overflow(s.Clip),
 				).Modal().Role(ui.RoleDialog).Label(ag.Spec.Name + " · " + modalTitle)
 				styleAgentDialog(panel, p, 13)
+				mask.BindPanel(panel)
 
 				panel.Children(func() {
 					// 固定头部

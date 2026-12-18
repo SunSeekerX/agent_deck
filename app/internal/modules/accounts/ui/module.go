@@ -162,8 +162,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			return m.switchGuard.Open
 		},
 		OnEscape: func() bool {
-			if !m.switchGuard.Open || m.switchGuard.Busy {
+			if !m.switchGuard.Open {
 				return false
+			}
+			if m.switchGuard.Busy {
+				uikit.TriggerDialogMaskShake("accounts_switch_guard_modal")
+				return true
 			}
 			m.switchGuard.Open = false
 			m.bumpModal()
@@ -179,8 +183,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			return m.vaultCrypto.Open
 		},
 		OnEscape: func() bool {
-			if !m.vaultCrypto.Open || m.vaultCrypto.Busy {
+			if !m.vaultCrypto.Open {
 				return false
+			}
+			if m.vaultCrypto.Busy {
+				uikit.TriggerDialogMaskShake("accounts_vault_crypto_modal")
+				return true
 			}
 			m.vaultCrypto.ShowPass = false
 			m.vaultCrypto.Open = false
@@ -197,8 +205,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			return m.envSync.Open
 		},
 		OnEscape: func() bool {
-			if !m.envSync.Open || m.envSync.Busy {
+			if !m.envSync.Open {
 				return false
+			}
+			if m.envSync.Busy {
+				uikit.TriggerDialogMaskShake("accounts_env_sync_modal")
+				return true
 			}
 			m.envSync.Open = false
 			m.bumpModal()

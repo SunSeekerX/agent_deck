@@ -1247,14 +1247,39 @@ func TestRenderSheetCentersConfirmAndPaletteModals(t *testing.T) {
 	if rect.X < 350 || rect.X > 750 || rect.Y < 160 || rect.Y > 520 {
 		t.Fatalf("expected confirm modal title centered in 1280x800 viewport, got rect=%+v", rect)
 	}
-	// 点击窗口正中应命中模态框内部（不关闭），点击左上角背景蒙层应关闭模态框
+	// 点击窗口正中应命中模态框内部（不关闭）；高危确认弹窗强锁遮罩，单击与快速双击背景蒙层均不关闭，点击取消关闭
 	tt.ClickAt(ui.Point{X: winW / 2, Y: winH / 2})
 	if !a.confirmModal.Open {
 		t.Fatalf("clicking viewport center (%d,%d) unexpectedly closed centered confirm modal (title rect=%+v)", winW/2, winH/2, rect)
 	}
 	tt.ClickAt(ui.Point{X: 20, Y: 20})
+	tt.Advance(100 * time.Millisecond)
+	tt.ClickAt(ui.Point{X: 20, Y: 20})
+	if !a.confirmModal.Open {
+		t.Fatalf("danger confirm modal must stay open on backdrop single/double click (title rect=%+v)", rect)
+	}
+	if !tt.HasText(i18n.T("t_dialog_mask_no_close")) {
+		t.Fatalf("expected strict no-close hint on danger confirm modal")
+	}
+	a.finishConfirmation(false)
+	tt.Frame()
+
+	// 普通确认弹窗（Danger=false）：单击背景蒙层仅抖动不关闭，350ms 内快速双击蒙层关闭
+	a.Confirm(host.ConfirmSpec{
+		Title:   "Switch Profile",
+		Message: "Apply selected profile now?",
+		Danger:  false,
+	})
+	tt.Frame()
+	tt.ClickAt(ui.Point{X: 20, Y: 20})
+	if !a.confirmModal.Open {
+		t.Fatal("single click on normal confirm backdrop must not close modal")
+	}
+	tt.Advance(120 * time.Millisecond)
+	tt.ClickAt(ui.Point{X: 20, Y: 20})
+	tt.Frame()
 	if a.confirmModal.Open {
-		t.Fatalf("clicking top-left backdrop (20,20) did not close confirm modal; panel may be stuck at top-left (title rect=%+v)", rect)
+		t.Fatal("quick double click on normal confirm backdrop should close modal")
 	}
 
 	// 2. 全局命令面板（mode=1）必须水平居中于顶部偏移处（Top=54）
@@ -1962,6 +1987,7 @@ func TestShellViewHasNoUntrackedLayoutSignalReads(t *testing.T) {
 
 func TestConfirmModalBackdropRetriggerConfirmsOnSecondClick(t *testing.T) {
 	confirmed, cancelled := 0, 0
+	dangerMode := true
 	var triggerBtn ui.Element
 	var app *App
 
@@ -1978,7 +2004,7 @@ func TestConfirmModalBackdropRetriggerConfirmsOnSecondClick(t *testing.T) {
 						Title:         "Close Layer?",
 						Message:       "Layer has 2 tabs",
 						ConfirmLabel:  "Close",
-						Danger:        true,
+						Danger:        dangerMode,
 						RetriggerRect: triggerBtn.Bounds(),
 						RetriggerKey:  "close_layer:host-1",
 						OnConfirm:     func() { confirmed++ },
@@ -2001,43 +2027,56 @@ func TestConfirmModalBackdropRetriggerConfirmsOnSecondClick(t *testing.T) {
 		t.Fatal("expected trigger close button in view")
 	}
 
-	// 1. First click opens confirm modal.
+	// 1. Danger confirm: clicking the original × position MUST NOT pierce backdrop or execute confirm.
 	tt.ClickAt(btnRect.Center())
 	tt.Frame()
 	if !app.confirmModal.Open || confirmed != 0 || cancelled != 0 {
-		t.Fatalf("expected confirm modal open after first click, open=%v confirmed=%d cancelled=%d", app.confirmModal.Open, confirmed, cancelled)
+		t.Fatalf("expected danger confirm modal open after first click, open=%v confirmed=%d cancelled=%d", app.confirmModal.Open, confirmed, cancelled)
 	}
-
-	// 2. Second click on the same × position pierces backdrop and confirms immediately.
+	tt.ClickAt(btnRect.Center())
+	tt.Advance(100 * time.Millisecond)
 	tt.ClickAt(btnRect.Center())
 	tt.Frame()
-	if app.confirmModal.Open || confirmed != 1 || cancelled != 0 {
-		t.Fatalf("expected second click on × hotspot to confirm through backdrop, open=%v confirmed=%d cancelled=%d", app.confirmModal.Open, confirmed, cancelled)
+	if !app.confirmModal.Open || confirmed != 0 || cancelled != 0 {
+		t.Fatalf("danger confirm must never pierce backdrop via RetriggerRect, open=%v confirmed=%d cancelled=%d", app.confirmModal.Open, confirmed, cancelled)
+	}
+	// Clicking elsewhere on danger backdrop also stays open; Escape cancels cleanly.
+	tt.ClickAt(ui.Point{X: 30, Y: 760})
+	tt.Advance(100 * time.Millisecond)
+	tt.ClickAt(ui.Point{X: 30, Y: 760})
+	tt.Frame()
+	if !app.confirmModal.Open || confirmed != 0 || cancelled != 0 {
+		t.Fatalf("expected danger backdrop clicks to stay open, open=%v confirmed=%d cancelled=%d", app.confirmModal.Open, confirmed, cancelled)
+	}
+	app.Overlays().HandleEscape()
+	tt.Frame()
+	if app.confirmModal.Open || confirmed != 0 || cancelled != 1 {
+		t.Fatalf("expected Escape to cancel danger confirm modal, open=%v confirmed=%d cancelled=%d", app.confirmModal.Open, confirmed, cancelled)
 	}
 
-	// 3. Clicking elsewhere on the dimmed backdrop still cancels.
+	// 2. Non-danger confirm: RetriggerRect hotspot and RetriggerKey deduplication still confirm on second click.
+	dangerMode = false
 	tt.ClickAt(btnRect.Center())
 	tt.Frame()
 	if !app.confirmModal.Open {
-		t.Fatal("expected confirm modal re-opened")
+		t.Fatal("expected non-danger confirm modal open")
 	}
-	tt.ClickAt(ui.Point{X: 30, Y: 760})
+	tt.ClickAt(btnRect.Center())
 	tt.Frame()
 	if app.confirmModal.Open || confirmed != 1 || cancelled != 1 {
-		t.Fatalf("expected backdrop click outside × hotspot to cancel, open=%v confirmed=%d cancelled=%d", app.confirmModal.Open, confirmed, cancelled)
+		t.Fatalf("expected non-danger hotspot second click to confirm, open=%v confirmed=%d cancelled=%d", app.confirmModal.Open, confirmed, cancelled)
 	}
-
-	// 4. RetriggerKey deduplication confirms directly even if Confirm is called again before backdrop mounts.
 	tt.ClickAt(btnRect.Center())
 	tt.Frame()
 	app.Confirm(host.ConfirmSpec{
 		Title:        "Close Layer?",
+		Danger:       false,
 		RetriggerKey: "close_layer:host-1",
 		OnConfirm:    func() { confirmed++ },
 		OnCancel:     func() { cancelled++ },
 	})
 	if app.confirmModal.Open || confirmed != 2 || cancelled != 1 {
-		t.Fatalf("expected same RetriggerKey to confirm active modal, open=%v confirmed=%d cancelled=%d", app.confirmModal.Open, confirmed, cancelled)
+		t.Fatalf("expected same RetriggerKey on non-danger confirm to confirm active modal, open=%v confirmed=%d cancelled=%d", app.confirmModal.Open, confirmed, cancelled)
 	}
 }
 

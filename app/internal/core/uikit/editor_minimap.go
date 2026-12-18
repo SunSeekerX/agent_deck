@@ -309,15 +309,17 @@ func classifyMinimapLine(trimmed string) uint8 {
 
 // EditorMinimapOptions 配置代码/文本编辑器与右侧文件小地图的联动选项。
 type EditorMinimapOptions struct {
-	Key            string
-	FontOffset     float32
-	CursorLine     func() int
-	CustomOnInput  func(editor.InputEvent) bool
-	HideMinimap    bool
-	MinimapEnabled func() bool
-	EditorRef      *ui.Element
-	OnFocusChange  func(focused bool)
-	OnScrollChange func(scrollY float64)
+	Key                 string
+	FontOffset          float32
+	CursorLine          func() int
+	CustomOnInput       func(editor.InputEvent) bool
+	HideMinimap         bool
+	MinimapEnabled      func() bool
+	EditorRef           *ui.Element
+	OnFocusChange       func(focused bool)
+	OnScrollChange      func(scrollY float64)
+	SkipAutoGlobalPrefs bool
+	SkipWhitespaceSync  bool
 }
 
 type minimapViewport struct {
@@ -384,6 +386,23 @@ func RenderEditorWithMinimap(st *editor.State, p Palette, opts EditorMinimapOpti
 				opts.OnScrollChange(sy)
 			}
 		}
+	}
+	if !opts.SkipAutoGlobalPrefs {
+		applyOpts := EditorPrefsApplyOptions{
+			SkipSoftWrap:   true,
+			SkipWhitespace: opts.SkipWhitespaceSync,
+		}
+		ApplyEditorPrefsToState(st, CurrentEditorPrefs(), applyOpts)
+		firstPrefs := true
+		ui.Effect(func() {
+			_ = EditorPrefsRev().Get()
+			if firstPrefs {
+				firstPrefs = false
+				return
+			}
+			ApplyEditorPrefsToState(st, CurrentEditorPrefs(), applyOpts)
+			st.Refresh()
+		})
 	}
 	AttachEditorFontWithInput(st, p, opts.FontOffset, func(ev editor.InputEvent) bool {
 		switch ev.Kind {

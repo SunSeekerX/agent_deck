@@ -455,6 +455,8 @@ type UpstreamProfileInput struct {
 	AuthMode                string
 	OfficialDefault         bool
 	AuthEdited              bool
+	ModelContextWindow      string
+	ContextWindowEdited     bool
 	CodexCatalogURL         string
 	CodexCatalogUnsupported bool
 	UseOnlineCatalog        bool
@@ -701,8 +703,11 @@ func UpdateUpstreamConfigProfile(dataDir, profileID string, agent DiscoveredAgen
 		(strings.TrimSpace(input.SubagentModel) != "" && strings.TrimSpace(input.SubagentModel) != strings.TrimSpace(prevVisual.SubagentModel)) ||
 		(strings.TrimSpace(input.ReasoningModel) != "" && strings.TrimSpace(input.ReasoningModel) != strings.TrimSpace(prevVisual.ReasoningModel))
 
+	contextWindowChanged := (input.ContextWindowEdited || strings.TrimSpace(input.ModelContextWindow) != "") &&
+		strings.TrimSpace(input.ModelContextWindow) != strings.TrimSpace(prevVisual.ModelContextWindow)
+
 	// 仅修改名称/备注时原样保留全部配置文件快照与指纹，避免无谓重排或丢失特殊格式
-	if !urlChanged && !officialSwitched && !authChanged && !modelChanged && !fastChanged && !wireChanged && !slotChanged && !input.UseOnlineCatalog {
+	if !urlChanged && !officialSwitched && !authChanged && !modelChanged && !fastChanged && !wireChanged && !slotChanged && !contextWindowChanged && !input.UseOnlineCatalog {
 		return RenameConfigProfile(dataDir, profileID, trimmedName, input.Note)
 	}
 
@@ -726,6 +731,10 @@ func UpdateUpstreamConfigProfile(dataDir, profileID string, agent DiscoveredAgen
 	}
 	if w := strings.TrimSpace(input.WireAPI); w != "" {
 		visual.WireAPI = w
+	}
+	if input.ContextWindowEdited || contextWindowChanged {
+		visual.ModelContextWindow = strings.TrimSpace(input.ModelContextWindow)
+		visual.ContextWindowEdited = true
 	}
 	visual.CodexCatalogURL = strings.TrimSpace(input.CodexCatalogURL)
 	visual.CodexCatalogUnsupported = input.CodexCatalogUnsupported
@@ -975,6 +984,11 @@ func CreateUpstreamConfigProfile(dataDir string, agent DiscoveredAgent, input Up
 
 	visual := ReadVisualConfig(shadowAgent)
 	visual.ReplaceProviderAuth = true
+	if agent.Spec.ID == "codex" || agent.Spec.ID == "codex_desktop" {
+		// 新建方案的空值表示跟随目录，不继承被复制文件的窗口。
+		visual.ModelContextWindow = strings.TrimSpace(input.ModelContextWindow)
+		visual.ContextWindowEdited = true
+	}
 	// 合成全新的官方/中转/网关配置方案时，清除 Claude 历史云服务认证轨道与 Gemini 历史 GOOGLE_API_KEY，避免沿用旧凭据
 	if strings.EqualFold(agent.Spec.ID, "claude") {
 		visual.ExtraEnv = clearClaudeCloudTrackInExtraEnv(visual.ExtraEnv)
@@ -987,7 +1001,7 @@ func CreateUpstreamConfigProfile(dataDir string, agent DiscoveredAgent, input Up
 		visual.APIKey = ""
 		visual.GatewayActive = false
 		visual.AuthMode = defaultOfficialAuthMode(agent.Spec.ID)
-		if agent.Spec.ID == "codex" {
+		if agent.Spec.ID == "codex" || agent.Spec.ID == "codex_desktop" {
 			visual.AuthMode = strings.TrimSpace(input.AuthMode)
 			visual.APIKey = strings.TrimSpace(input.APIKey)
 		}

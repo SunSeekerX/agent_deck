@@ -471,6 +471,7 @@ func readCodexVisual(agent DiscoveredAgent) VisualConfig {
 	if raw, err := readAgentConfigFile(agent, configPath); err == nil {
 		if doc, err := formats.ParseTOML(string(raw)); err == nil {
 			v.Model = stringField(doc, "model")
+			v.ModelContextWindow = intTokenStringField(doc, "model_context_window")
 			v.AutoCompactThreshold = intTokenStringField(doc, "model_auto_compact_token_limit")
 			providerID = stringField(doc, "model_provider")
 			provider = mapField(mapField(doc, "model_providers"), providerID)
@@ -581,6 +582,42 @@ func intTokenStringField(m map[string]any, key string) string {
 	return ""
 }
 
+func patchCodexContextWindow(tomlSrc string, visual VisualConfig, prevWindow string, cleanedStale bool) (string, error) {
+	windowRaw := strings.TrimSpace(visual.ModelContextWindow)
+	prevTrim := strings.TrimSpace(prevWindow)
+	if !visual.ContextWindowEdited {
+		if cleanedStale || windowRaw == "" || windowRaw == prevTrim {
+			return tomlSrc, nil
+		}
+	}
+	if windowRaw != "" {
+		norm, err := NormalizeCodexContextWindow(windowRaw)
+		if err != nil {
+			return "", err
+		}
+		limit, err := strconv.ParseInt(norm, 10, 64)
+		if err != nil {
+			return "", err
+		}
+		return formats.PatchTOMLKey(tomlSrc, "", "model_context_window", limit)
+	}
+	return formats.DeleteTOMLKey(tomlSrc, "", "model_context_window")
+}
+
+func ensureCodexCatalogDiscoveryEnabled(tomlSrc string, parsed map[string]any, force bool) (string, error) {
+	features := mapField(parsed, "features")
+	explicitFalse := false
+	if features != nil {
+		if v, ok := features["api_key_model_discovery"].(bool); ok && !v {
+			explicitFalse = true
+		}
+	}
+	if !force && !explicitFalse {
+		return tomlSrc, nil
+	}
+	return formats.PatchTOMLKey(tomlSrc, "features", "api_key_model_discovery", true)
+}
+
 func patchCodexAutoCompact(tomlSrc string, visual VisualConfig, prevThreshold string, cleanedStale bool) (string, error) {
 	compactRaw := strings.TrimSpace(visual.AutoCompactThreshold)
 	prevTrim := strings.TrimSpace(prevThreshold)
@@ -688,6 +725,10 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 				if err != nil {
 					return err
 				}
+				tomlSrc, err = ensureCodexCatalogDiscoveryEnabled(tomlSrc, parsed, visual.UseOnlineCatalog)
+				if err != nil {
+					return err
+				}
 				if visual.UseOnlineCatalog && stringField(parsed, "model_catalog_json") != "" {
 					tomlSrc, err = cleanCodexStaleCatalogAndWindowKeys(tomlSrc, parsed)
 					if err != nil {
@@ -702,6 +743,10 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 				}
 			}
 		}
+		tomlSrc, err = patchCodexContextWindow(tomlSrc, visual, previous.ModelContextWindow, cleanedStale)
+		if err != nil {
+			return err
+		}
 		tomlSrc, err = patchCodexAutoCompact(tomlSrc, visual, previous.AutoCompactThreshold, cleanedStale)
 		if err != nil {
 			return err
@@ -710,6 +755,10 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 	}
 	if !replaceAuth && urlChanged && !endpointChanged && baseURL != "" && (existingProvider == "" || strings.EqualFold(existingProvider, "openai")) && stringField(parsed, "openai_base_url") != "" {
 		tomlSrc, err = formats.PatchTOMLKey(tomlSrc, "", "openai_base_url", baseURL)
+		if err != nil {
+			return err
+		}
+		tomlSrc, err = patchCodexContextWindow(tomlSrc, visual, previous.ModelContextWindow, cleanedStale)
 		if err != nil {
 			return err
 		}
@@ -757,6 +806,15 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 		case verifiedCatalogURL != "":
 			if (endpointChanged || visual.UseOnlineCatalog || (existingCatalog == "" && stringField(parsed, "model_catalog_json") == "")) && existingCatalog != verifiedCatalogURL {
 				tomlSrc, err = formats.PatchTOMLKey(tomlSrc, tablePath, "model_catalog_url", verifiedCatalogURL)
+				if err != nil {
+					return err
+				}
+				tomlSrc, err = ensureCodexCatalogDiscoveryEnabled(tomlSrc, parsed, visual.UseOnlineCatalog)
+				if err != nil {
+					return err
+				}
+			} else if visual.UseOnlineCatalog {
+				tomlSrc, err = ensureCodexCatalogDiscoveryEnabled(tomlSrc, parsed, true)
 				if err != nil {
 					return err
 				}
@@ -827,6 +885,10 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 		}
 	}
 
+	tomlSrc, err = patchCodexContextWindow(tomlSrc, visual, previous.ModelContextWindow, cleanedStale)
+	if err != nil {
+		return err
+	}
 	tomlSrc, err = patchCodexAutoCompact(tomlSrc, visual, previous.AutoCompactThreshold, cleanedStale)
 	if err != nil {
 		return err

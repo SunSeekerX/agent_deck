@@ -862,9 +862,10 @@ func (m *Module) renderSecondarySplitEditorPane(p uikit.Palette) {
 			m.renderCodeTabFindReplaceBarForPane(p, sec, true)
 			secLastDirty := sec.modified()
 			uikit.RenderEditorWithMinimap(st, p, uikit.EditorMinimapOptions{
-				Key:         fmt.Sprintf("cws-ed-sec-%s-%p", sec.Path, sec.EditBuf),
-				HideMinimap: true,
-				EditorRef:   &sec.SecondaryEditorHandle,
+				Key:                 fmt.Sprintf("cws-ed-sec-%s-%p", sec.Path, sec.EditBuf),
+				HideMinimap:         true,
+				EditorRef:           &sec.SecondaryEditorHandle,
+				SkipAutoGlobalPrefs: true,
 				OnFocusChange: func(focused bool) {
 					if focused {
 						m.codeWS.FocusedSplitPane = 1
@@ -1055,19 +1056,21 @@ func (m *Module) openCompareDiffModal(leftTitle, rightTitle, leftPath, rightPath
 		oldBuf.SetLanguage(lang)
 		newBuf.SetLanguage(lang)
 	}
+	defLayout := m.defaultDiffLayout()
+	defWrap := m.defaultDiffSoftWrap()
 	diff := &editor.DiffState{
 		Old:    oldBuf,
 		New:    newBuf,
-		Layout: editor.DiffSplit,
-		Wrap:   true,
+		Layout: defLayout,
+		Wrap:   defWrap,
 	}
 	cm.Open = true
 	cm.LeftTitle = leftTitle
 	cm.RightTitle = rightTitle
 	cm.LeftPath = leftPath
 	cm.RightPath = rightPath
-	cm.Split = true
-	cm.Wrap = true
+	cm.Split = defLayout == editor.DiffSplit
+	cm.Wrap = defWrap
 	cm.ErrMsg = ""
 	cm.OldBuf = oldBuf
 	cm.NewBuf = newBuf
@@ -1353,7 +1356,8 @@ func (m *Module) scheduleAutoSaveAfterDelay(tab *codeEditorTab) {
 	if !m.shouldRunWorkspaceIOAsync() {
 		return
 	}
-	m.codeWS.autoSaveTimers[k] = time.AfterFunc(1000*time.Millisecond, func() {
+	delay := time.Duration(m.editorCfg().EffectiveAutoSaveDelayMs()) * time.Millisecond
+	m.codeWS.autoSaveTimers[k] = time.AfterFunc(delay, func() {
 		m.updateUI(func() {
 			if m.quitting || m.effectiveAutoSaveMode() != "afterDelay" || m.codeWS.autoSaveGens[k] != gen {
 				return

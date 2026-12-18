@@ -1,10 +1,15 @@
 package termtheme
 
 import (
+	"io"
+	"runtime"
 	"testing"
 
 	appcfg "agent_deck/internal/core/config"
 	termkit "agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/drivers/terminal/native"
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 )
 
 func TestResolveFourModesAndAutoDarkCatalogID(t *testing.T) {
@@ -102,5 +107,66 @@ func TestCacheReturnsStableThemePointers(t *testing.T) {
 	l4, d4 := cache.Resolve(cfg, nil, 1)
 	if l4 == l1 || d4 == d1 {
 		t.Fatalf("brightness change must invalidate cached theme pointer")
+	}
+}
+
+func TestResolveScrollMultiplierMatchesNativeDiscreteScale(t *testing.T) {
+	def := ResolveScrollMultiplier(appcfg.DefaultConfig().Terminal)
+	if def.Precision != 1.0 || def.Discrete != 3.0 {
+		t.Fatalf("default ResolveScrollMultiplier = %+v, want {Precision:1 Discrete:3}", def)
+	}
+
+	fastCfg := appcfg.DefaultConfig().Terminal
+	fastCfg.ScrollMultiplier = 2.0
+	fast := ResolveScrollMultiplier(fastCfg)
+	if fast.Precision != 2.0 || fast.Discrete != 6.0 {
+		t.Fatalf("2.0x ResolveScrollMultiplier = %+v, want {Precision:2 Discrete:6}", fast)
+	}
+
+	r, w := io.Pipe()
+	conn := &scrollbarViewConn{r: r, w: w}
+	var scrolled []int
+	term, err := terminal.New(terminal.Options{
+		Conn:             conn,
+		NoExitMessage:    true,
+		NoBlink:          true,
+		ScrollMultiplier: def,
+		OnScroll: func(rows int) bool {
+			scrolled = append(scrolled, rows)
+			return true
+		},
+	})
+	if err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = term.Close() })
+
+	var termEl ui.Element
+	tt := ui.NewTester(func() {
+		terminal.View(term).Ref(&termEl).Style(style.Width(style.Fill), style.Height(style.Fill))
+	}, 400, 240)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+	tt.Frame()
+
+	b := termEl.Bounds()
+	mid := ui.Point{X: b.X + b.W*0.5, Y: b.Y + b.H*0.5}
+	notchDY := float32(40)
+	switch runtime.GOOS {
+	case "windows":
+		notchDY = 99
+	case "linux":
+		notchDY = 50
+	}
+
+	tt.Wheel(mid, 0, -notchDY, false, 0)
+	tt.Frame()
+	term.SetScrollMultiplier(fast)
+	tt.Wheel(mid, 0, -notchDY, false, 0)
+	tt.Frame()
+
+	if len(scrolled) != 2 || scrolled[0] != -3 || scrolled[1] != -6 {
+		t.Fatalf("wheel notch rows = %v, want [-3 -6]", scrolled)
 	}
 }

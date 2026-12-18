@@ -25,62 +25,64 @@ type quickstartHeaderKey struct {
 }
 
 type quickstartBodyKey struct {
-	stepRev                uint64
-	step                   int
-	targetID               string
-	targetCategory         string
-	envID                  string
-	syncVSCode             bool
-	doctorBusy             bool
-	doctorFixing           bool
-	doctorScanned          bool
-	doctorSeq              uint64
-	doctorNote             string
-	doctorCheckCnt         int
-	selectedConflictCnt    int
-	preferChinaMirror      bool
-	installCheckedUnix     int64
-	lookPathFound          bool
-	step4CompactExpanded   bool
-	relayTierFilter        string
-	selectedRelayID        string
-	selectedLineURL        string
-	lineProbing            bool
-	lineSeq                uint64
-	lineResCnt             int
-	showAPIKey             bool
-	showAdvanced           bool
-	claudeAuthMode         string
-	disableClaude1M        bool
-	codexReasoning         string
-	codexSandbox           string
-	codexApproval          string
-	codexWinSandbox        string
-	model                  string
-	fastModel              string
-	codexModel             string
-	geminiModel            string
-	fetchingModels         bool
-	fetchSeq               uint64
-	fetchResPtr            *modelfetch.FetchResult
-	fetchErr               string
-	includeNonChat         bool
-	modelsExpanded         bool
-	inspectResPtr          *modelfetch.KeyInspectResult
-	selectedGroup          string
-	useAccRoute            bool
-	saving                 bool
-	draftRev               uint64
-	saveGen                uint64
-	savedDraftValid        bool
-	saveResPtr             *registry.QuickstartApplyResult
-	reloadPlanPtr          *registry.ClientReloadPlan
-	saveErr                string
-	probing                bool
-	probeSeq               uint64
-	probeResPtr            *modelfetch.ProbeResult
-	relayTotalCnt          int
-	privacyMask            bool
+	stepRev                  uint64
+	step                     int
+	targetID                 string
+	targetCategory           string
+	envID                    string
+	syncVSCode               bool
+	doctorBusy               bool
+	doctorFixing             bool
+	doctorScanned            bool
+	doctorSeq                uint64
+	doctorNote               string
+	doctorCheckCnt           int
+	selectedConflictCnt      int
+	preferChinaMirror        bool
+	installCheckedUnix       int64
+	lookPathFound            bool
+	step4CompactExpanded     bool
+	relayTierFilter          string
+	selectedRelayID          string
+	selectedLineURL          string
+	lineProbing              bool
+	lineSeq                  uint64
+	lineResCnt               int
+	showAPIKey               bool
+	showAdvanced             bool
+	claudeAuthMode           string
+	disableClaude1M          bool
+	codexReasoning           string
+	codexContextWindow       string
+	codexContextWindowEdited bool
+	codexSandbox             string
+	codexApproval            string
+	codexWinSandbox          string
+	model                    string
+	fastModel                string
+	codexModel               string
+	geminiModel              string
+	fetchingModels           bool
+	fetchSeq                 uint64
+	fetchResPtr              *modelfetch.FetchResult
+	fetchErr                 string
+	includeNonChat           bool
+	modelsExpanded           bool
+	inspectResPtr            *modelfetch.KeyInspectResult
+	selectedGroup            string
+	useAccRoute              bool
+	saving                   bool
+	draftRev                 uint64
+	saveGen                  uint64
+	savedDraftValid          bool
+	saveResPtr               *registry.QuickstartApplyResult
+	reloadPlanPtr            *registry.ClientReloadPlan
+	saveErr                  string
+	probing                  bool
+	probeSeq                 uint64
+	probeResPtr              *modelfetch.ProbeResult
+	relayTotalCnt            int
+	privacyMask              bool
 }
 
 type quickstartDockKey struct {
@@ -101,62 +103,64 @@ func (m *Module) makeQuickstartBodyKey() quickstartBodyKey {
 		relayTotal = m.relayDir.Status(m.cfg().RelayDir.FeedURL).TotalCount
 	}
 	return quickstartBodyKey{
-		stepRev:              m.stepRev.Peek(),
-		step:                 qs.Step,
-		targetID:             qs.TargetID,
-		targetCategory:       qs.TargetCategory,
-		envID:                qs.EnvID,
-		syncVSCode:           qs.SyncVSCodePlugin,
-		doctorBusy:           qs.DoctorBusy,
-		doctorFixing:         qs.DoctorFixing,
-		doctorScanned:        qs.DoctorScanned,
-		doctorSeq:            qs.DoctorSeq,
-		doctorNote:           qs.DoctorNote,
-		doctorCheckCnt:       len(qs.Doctor.Checks),
-		selectedConflictCnt:  len(qs.SelectedConflictKeys),
-		preferChinaMirror:    qs.PreferChinaMirror,
-		installCheckedUnix:   qs.InstallCheckedAt.UnixNano(),
-		lookPathFound:        qs.lookPathCacheFound,
-		step4CompactExpanded: qs.Step4CompactRelaysExpanded,
-		relayTierFilter:      qs.RelayTierFilter,
-		selectedRelayID:      qs.SelectedRelayID,
-		selectedLineURL:      qs.SelectedLineURL,
-		lineProbing:          qs.LineProbing,
-		lineSeq:              qs.LineSeq,
-		lineResCnt:           len(qs.LineResults),
-		showAPIKey:           qs.ShowAPIKey,
-		showAdvanced:         qs.ShowAdvanced,
-		claudeAuthMode:       qs.ClaudeAuthMode,
-		disableClaude1M:      qs.DisableClaude1M,
-		codexReasoning:       qs.CodexReasoning,
-		codexSandbox:         qs.CodexSandbox,
-		codexApproval:        qs.CodexApproval,
-		codexWinSandbox:      qs.CodexWindowsSandbox,
-		model:                qs.Model,
-		fastModel:            qs.FastModel,
-		codexModel:           qs.CodexModel,
-		geminiModel:          qs.GeminiModel,
-		fetchingModels:       qs.FetchingModels,
-		fetchSeq:             qs.FetchSeq,
-		fetchResPtr:          qs.FetchResult,
-		fetchErr:             qs.FetchErr,
-		includeNonChat:       qs.IncludeNonChat,
-		modelsExpanded:       qs.ModelsExpanded,
-		inspectResPtr:        qs.InspectResult,
-		selectedGroup:        qs.SelectedGroup,
-		useAccRoute:          qs.UseAccRoute,
-		saving:               qs.Saving,
-		draftRev:             qs.DraftRev,
-		saveGen:              qs.SaveGen,
-		savedDraftValid:      qs.SavedDraftValid,
-		saveResPtr:           qs.SaveResult,
-		reloadPlanPtr:        qs.ReloadPlan,
-		saveErr:              qs.SaveErr,
-		probing:              qs.Probing,
-		probeSeq:             qs.ProbeSeq,
-		probeResPtr:          qs.ProbeResult,
-		relayTotalCnt:        relayTotal,
-		privacyMask:          m.privacyMask(),
+		stepRev:                  m.stepRev.Peek(),
+		step:                     qs.Step,
+		targetID:                 qs.TargetID,
+		targetCategory:           qs.TargetCategory,
+		envID:                    qs.EnvID,
+		syncVSCode:               qs.SyncVSCodePlugin,
+		doctorBusy:               qs.DoctorBusy,
+		doctorFixing:             qs.DoctorFixing,
+		doctorScanned:            qs.DoctorScanned,
+		doctorSeq:                qs.DoctorSeq,
+		doctorNote:               qs.DoctorNote,
+		doctorCheckCnt:           len(qs.Doctor.Checks),
+		selectedConflictCnt:      len(qs.SelectedConflictKeys),
+		preferChinaMirror:        qs.PreferChinaMirror,
+		installCheckedUnix:       qs.InstallCheckedAt.UnixNano(),
+		lookPathFound:            qs.lookPathCacheFound,
+		step4CompactExpanded:     qs.Step4CompactRelaysExpanded,
+		relayTierFilter:          qs.RelayTierFilter,
+		selectedRelayID:          qs.SelectedRelayID,
+		selectedLineURL:          qs.SelectedLineURL,
+		lineProbing:              qs.LineProbing,
+		lineSeq:                  qs.LineSeq,
+		lineResCnt:               len(qs.LineResults),
+		showAPIKey:               qs.ShowAPIKey,
+		showAdvanced:             qs.ShowAdvanced,
+		claudeAuthMode:           qs.ClaudeAuthMode,
+		disableClaude1M:          qs.DisableClaude1M,
+		codexReasoning:           qs.CodexReasoning,
+		codexContextWindow:       qs.CodexContextWindow,
+		codexContextWindowEdited: qs.CodexContextWindowEdited,
+		codexSandbox:             qs.CodexSandbox,
+		codexApproval:            qs.CodexApproval,
+		codexWinSandbox:          qs.CodexWindowsSandbox,
+		model:                    qs.Model,
+		fastModel:                qs.FastModel,
+		codexModel:               qs.CodexModel,
+		geminiModel:              qs.GeminiModel,
+		fetchingModels:           qs.FetchingModels,
+		fetchSeq:                 qs.FetchSeq,
+		fetchResPtr:              qs.FetchResult,
+		fetchErr:                 qs.FetchErr,
+		includeNonChat:           qs.IncludeNonChat,
+		modelsExpanded:           qs.ModelsExpanded,
+		inspectResPtr:            qs.InspectResult,
+		selectedGroup:            qs.SelectedGroup,
+		useAccRoute:              qs.UseAccRoute,
+		saving:                   qs.Saving,
+		draftRev:                 qs.DraftRev,
+		saveGen:                  qs.SaveGen,
+		savedDraftValid:          qs.SavedDraftValid,
+		saveResPtr:               qs.SaveResult,
+		reloadPlanPtr:            qs.ReloadPlan,
+		saveErr:                  qs.SaveErr,
+		probing:                  qs.Probing,
+		probeSeq:                 qs.ProbeSeq,
+		probeResPtr:              qs.ProbeResult,
+		relayTotalCnt:            relayTotal,
+		privacyMask:              m.privacyMask(),
 	}
 }
 
@@ -1475,7 +1479,7 @@ func (m *Module) renderQuickstartStep4FormCard(p uikit.Palette, fillPane bool) {
 							ui.Row().Style(s.Gap(8), s.Wrap(true), s.Align(s.Center)).Children(func() {
 
 								ui.Text(i18n.T("t_quickstart_adv_codex_reasoning")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
-								for _, ef := range []string{"low", "medium", "high"} {
+								for _, ef := range []string{"low", "medium", "high", "xhigh"} {
 									efCopy := ef
 									uikit.RenderToggleChip(p, "qs-ef-"+efCopy, efCopy, qs.CodexReasoning == efCopy, func() {
 										m.setQuickstartCodexReasoning(efCopy)
@@ -1484,6 +1488,27 @@ func (m *Module) renderQuickstartStep4FormCard(p uikit.Palette, fillPane bool) {
 
 								}
 							})
+							window := m.quickstartCodexWindow()
+							ui.Row().Style(s.Gap(8), s.Wrap(true), s.Align(s.Center)).Children(func() {
+								ui.Text(i18n.T("t_quickstart_adv_codex_ctxwin")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+								uikit.RenderToggleChip(p, "qs-ctxwin-keep", i18n.T("t_agents_ctxwin_keep"), !qs.CodexContextWindowEdited, func() {
+									m.setQuickstartCodexContextWindow("", false)
+									m.bumpStep()
+								})
+								for _, preset := range window.Presets() {
+									active := qs.CodexContextWindowEdited && qs.CodexContextWindow == preset.Value
+									uikit.RenderToggleChip(p, "qs-ctxwin-"+preset.ID, preset.Label, active, func() {
+										m.setQuickstartCodexContextWindow(preset.Value, true)
+										m.bumpStep()
+									})
+								}
+							})
+							if window.MaxContextWindow == 0 {
+								ui.Text(i18n.T("t_agents_ctxwin_unknown")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.Warning))
+							}
+							if window.ExceedsStandardTier(qs.CodexContextWindow) {
+								ui.Text(i18n.T("t_agents_ctxwin_tier_warn")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.Warning))
+							}
 							if m.quickstartActiveEnv().Kind == envscan.KindWindows {
 								ui.Row().Style(s.Gap(8), s.Wrap(true), s.Align(s.Center)).Children(func() {
 									ui.Text(i18n.T("t_sec_codex_win_sandbox_label")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
@@ -1911,16 +1936,26 @@ func (m *Module) renderQuickstartSyncModal(p uikit.Palette) {
 		return m.state.SyncModal.Open
 	}, func() {
 		sm := &m.state.SyncModal
+		c := ui.Current()
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("quickstart-sync-modal", uikit.DialogMaskLockOptions{
+				OnClose: m.modalRev.Action(func() {
+					if !sm.Busy {
+						sm.Open = false
+					}
+				}),
+				Busy: func() bool {
+					m.modalRev.Track()
+					return sm.Busy
+				},
+			})
 			back := ui.Box().Key("qs-sync-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(37)).Style(uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				if !sm.Busy {
-					sm.Open = false
-				}
-			}))
-			ui.Column().Key("qs-sync-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(38)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
-				panel := ui.Column().Key("qs-sync-panel").Selectable().Style(s.Width(m.coreModalWidth(580, 40)), s.MaxHeight(680), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_relaydir_sync_title"))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 37)
+			ui.Column().Key("qs-sync-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(38)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
+				panel := ui.Column().Key("qs-sync-panel").Selectable().Style(s.Width(m.coreModalWidth(580, 40)), s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 680, 16)), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_relaydir_sync_title"))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 				panel.Children(func() {
 					ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center), s.Background(p.Card), s.BorderColor(p.Divider), s.NoShrink(true), s.BorderWidth(0, 0, 1, 0)).Children(func() {
 						ui.Icon(uikit.IconGlobe).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Accent), s.NoShrink(true))
@@ -2102,14 +2137,20 @@ func (m *Module) renderQuickstartImportModal(p uikit.Palette) {
 		return m.state.ImportModal.Open
 	}, func() {
 		im := &m.state.ImportModal
+		c := ui.Current()
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("quickstart-import-modal", uikit.DialogMaskLockOptions{
+				OnClose: m.modalRev.Action(func() {
+					im.Open = false
+				}),
+			})
 			back := ui.Box().Key("qs-imp-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(37)).Style(uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				im.Open = false
-			}))
-			ui.Column().Key("qs-imp-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(38)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 37)
+			ui.Column().Key("qs-imp-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(38)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
 				panel := ui.Column().Key("qs-imp-panel").Selectable().Style(s.Width(m.coreModalWidth(540, 40)), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_quickstart_import_title"))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 				panel.Children(func() {
 					ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center), s.Background(p.Card), s.BorderColor(p.Divider), s.BorderWidth(0, 0, 1, 0)).Children(func() {
 						ui.Icon(uikit.IconLink).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Accent), s.NoShrink(true))
@@ -2205,13 +2246,18 @@ func (m *Module) renderQuickstartModelPickerModal(p uikit.Palette) {
 		}
 
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("quickstart-model-picker", uikit.DialogMaskLockOptions{
+				OnClose: m.modalRev.Action(func() {
+					mp.Open = false
+				}),
+			})
 			back := ui.Box().Key("qs-mp-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(36)).Style(uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				mp.Open = false
-			}))
-			ui.Column().Key("qs-mp-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(37)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
-				panel := ui.Column().Key("qs-mp-panel").Selectable().Style(s.Width(m.coreModalWidth(540, 40)), s.MaxHeight(580), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.Tf("t_quickstart_model_picker_title", i18n.Args{"field": m.quickstartModelFieldLabel(effectiveField())}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 36)
+			ui.Column().Key("qs-mp-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(37)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
+				panel := ui.Column().Key("qs-mp-panel").Selectable().Style(s.Width(m.coreModalWidth(540, 40)), s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 580, 16)), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.Tf("t_quickstart_model_picker_title", i18n.Args{"field": m.quickstartModelFieldLabel(effectiveField())}))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 				panel.Children(func() {
 					// 标题栏：字段名 + 实时/预设来源徽标 + 关闭按钮
 					ui.DynamicOn(func() qsModelPickerHeaderKey {

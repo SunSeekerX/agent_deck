@@ -178,6 +178,88 @@ func IsSensitiveCommand(raw string) bool {
 	return false
 }
 
+func isSafeDisplayIdent(s string) bool {
+	if len(s) == 0 || len(s) > 48 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isLetter && !isDigit && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// CommandAfterPrompt 只剥离可识别的提示符，保留用户输入的前导空白。
+func CommandAfterPrompt(line string) (string, bool) {
+	if prefix, rest, ok := strings.Cut(line, ">"); ok {
+		switch {
+		case strings.HasPrefix(prefix, "PS ") || strings.EqualFold(prefix, "PS"):
+			return strings.TrimPrefix(rest, " "), true
+		case len(prefix) >= 2 && prefix[1] == ':' || strings.HasPrefix(prefix, `\\`):
+			return rest, true
+		}
+	}
+	// 取最左侧的提示符，避免把命令里的重定向或注释当作命令起点。
+	start, end := len(line), 0
+	for _, sep := range []string{"$ ", "# ", "% ", "> ", "❯ ", "➜ ", "λ "} {
+		if i := strings.Index(line, sep); i >= 0 && i < start {
+			start, end = i, i+len(sep)
+		}
+	}
+	if end == 0 || strings.ContainsAny(line[:start], " \t") {
+		return "", false
+	}
+	return line[end:], true
+}
+
+// RedactSensitiveCommandDisplay 对包含凭据或敏感参数的命令做脱敏展示：
+// 当整条命令为前导空白隐私命令、单 token 密钥/含账密 URL、私钥 PEM 或首 token 本身疑似凭据时，
+// 返回 "***" 绝不回显原始凭据；仅在首 token 明确为普通短命令名或安全环境变量键名时保留前缀。
+func RedactSensitiveCommandDisplay(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	// 前导空白遵循 Shell HISTCONTROL=ignorespace 约定，直接全量遮蔽。
+	if strings.TrimLeftFunc(raw, unicode.IsSpace) != raw {
+		if strings.TrimSpace(raw) == "" {
+			return ""
+		}
+		return "***"
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !IsSensitiveCommand(s) {
+		return s
+	}
+	if strings.Contains(s, "-----BEGIN ") {
+		return "***"
+	}
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return "***"
+	}
+	head := fields[0]
+	if strings.ContainsRune(head, '=') {
+		if k, _, ok := strings.Cut(head, "="); ok && isSafeDisplayIdent(k) && !IsSensitiveCommand(k) {
+			return k + "=***"
+		}
+		return "***"
+	}
+	if len(fields) == 1 {
+		return "***"
+	}
+	if IsSensitiveCommand(head) || strings.Contains(head, "://") || strings.ContainsAny(head, "@:") || len(head) > 32 {
+		return "***"
+	}
+	return head + " ***"
+}
+
 func firstCapturedGroup(groups []string) string {
 	for i := 1; i < len(groups); i++ {
 		if groups[i] != "" {

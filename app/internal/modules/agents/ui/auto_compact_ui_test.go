@@ -2,12 +2,15 @@ package ui
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/formats"
@@ -273,4 +276,76 @@ func TestAutoCompactProfileApplyNowAndInactiveDraft(t *testing.T) {
 	if !m.confirmDiscardProfileDraft(ag, "sample", func() { t.Fatal("applied without confirmation") }) {
 		t.Fatal("ignored background draft")
 	}
+}
+
+func TestCodexContextWindowUICompactConflictAndLargeCatalogFetch(t *testing.T) {
+	t.Run("CodexUnlockWindowAndClearConflictingCompactLimit", func(t *testing.T) {
+		m, cfgPath := newAutoCompactTestEditor(t, "codex", "config.toml", formats.FormatTOML,
+			"model = \"gpt-5.6-sol\"\nmodel_provider = \"relay\"\nmodel_auto_compact_token_limit = 180000\n[model_providers.relay]\nname = \"OpenAI\"\nbase_url = \"https://nexus.itssx.com/api/claude_max_lite\"\nmodel_catalog_url = \"https://nexus.itssx.com/api/claude_max_lite/models\"\nwire_api = \"responses\"\n")
+		m.editorTools.FetchResult = &endpointFetchResult{
+			BaseURL:              "https://nexus.itssx.com/api/claude_max_lite",
+			IsCodexNativeCatalog: true,
+			CodexCatalogURL:      "https://nexus.itssx.com/api/claude_max_lite/models",
+			Models: []fetchedModelItem{
+				{ID: "gpt-5.6-sol", DisplayName: "GPT-5.6-Sol", CodexWindow: registry.CodexWindow{ContextWindow: 272000, MaxContextWindow: 872000, EffectiveContextWindowPercent: 95}},
+				{ID: "amazon-ergo", DisplayName: "Amazon Ergo", CodexWindow: registry.CodexWindow{ContextWindow: 1000000, MaxContextWindow: 1000000, EffectiveContextWindowPercent: 95}},
+			},
+		}
+		if got := formatFetchedModelChipLabel(m.editorTools.FetchResult.Models[0]); got != "gpt-5.6-sol · 258K→828K" {
+			t.Fatalf("unexpected dual-window chip label: %q", got)
+		}
+		if got := formatFetchedModelChipLabel(m.editorTools.FetchResult.Models[1]); got != "amazon-ergo · 950K" {
+			t.Fatalf("unexpected fixed-window chip label: %q", got)
+		}
+
+		p := uikit.PaletteFor(false)
+		ag, _, _ := m.findAgentByKey(m.editorDrawer.AgentKey)
+		tt := ui.NewTester(func() {
+			ui.Column().Children(func() {
+				m.renderEditorVisualBasicSection(p, ag)
+			})
+		}, 960, 1400)
+		tt.Advance(350 * time.Millisecond)
+
+		unlockLabel := i18n.Tf("t_agents_ctxwin_preset_unlock_fmt", i18n.Args{"window": "872K"})
+		if err := tt.Click(unlockLabel); err != nil {
+			t.Fatalf("click unlock 872K chip failed: %v", err)
+		}
+		tt.Frame()
+		// Unlocking 872K with 180K auto-compact triggers conflict clear button
+		if err := tt.Click(i18n.T("t_agents_ctxwin_compact_clear_btn")); err != nil {
+			t.Fatalf("click clear conflicting auto-compact failed: %v", err)
+		}
+		tt.Frame()
+		m.saveEditorConfig(false)
+		raw, _ := os.ReadFile(cfgPath)
+		text := string(raw)
+		if !strings.Contains(text, "model_context_window = 872000") {
+			t.Fatalf("expected model_context_window = 872000 in config.toml:\n%s", text)
+		}
+		if strings.Contains(text, "model_auto_compact_token_limit") {
+			t.Fatalf("expected conflicting model_auto_compact_token_limit cleared:\n%s", text)
+		}
+		if got := tt.Untracked(); len(got) > 0 {
+			t.Fatalf("unexpected Untracked reads for Codex context window card: %v", got)
+		}
+	})
+
+	t.Run("LargeCodexCatalogOver4MiBSucceeds", func(t *testing.T) {
+		padding := strings.Repeat("x", 4*1024*1024+128*1024)
+		payload := `{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra","visibility":"list","supported_in_api":true,"priority":1,"shell_type":"unified_exec","support_verbosity":true,"experimental_supported_tools":[],"truncation_policy":{"mode":"tokens","limit":10000},"supported_reasoning_levels":[{"effort":"high","description":"High"}],"base_instructions":"` + padding + `","context_window":272000,"max_context_window":872000}]}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(payload))
+		}))
+		defer srv.Close()
+
+		res, err := fetchModelsForVersion(context.Background(), appcfg.ProtocolOpenAIResponses, srv.URL, "sk-test", "0.179.0")
+		if err != nil {
+			t.Fatalf("expected >4MiB Codex catalog to succeed, got error: %v", err)
+		}
+		if !res.IsCodexNativeCatalog || len(res.Models) != 1 || res.Models[0].MaxContextWindow != 872000 {
+			t.Fatalf("unexpected large catalog result: %+v", res)
+		}
+	})
 }

@@ -140,17 +140,18 @@ func (m *Module) ensureAppearancePreviewTerminal() *terminal.Terminal {
 	lightTh, darkTh := m.resolveTerminalThemes()
 	cfg := m.cfg()
 	term, err := terminal.New(terminal.Options{
-		Conn:            conn,
-		NoExitMessage:   true,
-		Font:            m.resolveTerminalFont(),
-		Theme:           lightTh,
-		DarkTheme:       darkTh,
-		Cursor:          m.resolveTerminalCursorStyle(),
-		NoBlink:         cfg.Terminal.CursorNoBlink,
-		Scrollback:      64 << 10,
-		Padding:         terminal.Padding{X: 8, Y: 6},
-		PaddingColor:    terminal.PaddingExtend,
-		MinimumContrast: m.resolveTerminalContrast(),
+		Conn:             conn,
+		NoExitMessage:    true,
+		Font:             m.resolveTerminalFont(),
+		Theme:            lightTh,
+		DarkTheme:        darkTh,
+		Cursor:           m.resolveTerminalCursorStyle(),
+		NoBlink:          cfg.Terminal.CursorNoBlink,
+		Scrollback:       64 << 10,
+		ScrollMultiplier: termtheme.ResolveScrollMultiplier(cfg.Terminal),
+		Padding:          terminal.Padding{X: 8, Y: 6},
+		PaddingColor:     terminal.PaddingExtend,
+		MinimumContrast:  m.resolveTerminalContrast(),
 		OnScroll: func(rows int) bool {
 			previewTracker.ObserveWheelScroll(rows)
 			return false
@@ -176,8 +177,7 @@ func (m *Module) syncAppearancePreviewTerminal() {
 	term.SetTheme(lightTh, darkTh)
 	term.SetFont(m.resolveTerminalFont())
 	term.SetMinimumContrast(m.resolveTerminalContrast())
-	sm := m.cfg().Terminal.EffectiveScrollMultiplier()
-	term.SetScrollMultiplier(terminal.ScrollMultiplier{Precision: sm, Discrete: sm})
+	term.SetScrollMultiplier(termtheme.ResolveScrollMultiplier(m.cfg().Terminal))
 }
 
 func (m *Module) closeAppearancePreviewTerminal() {
@@ -630,8 +630,7 @@ func (m *Module) ApplyTerminalInteractionOnlyToAll() {
 	m.lastInterFP = m.cfg().Terminal.InteractionFingerprint()
 	mc := m.resolveTerminalContrast()
 	cos := m.resolveTerminalCopyOnSelect()
-	sm := m.cfg().Terminal.EffectiveScrollMultiplier()
-	scrollMult := terminal.ScrollMultiplier{Precision: sm, Discrete: sm}
+	scrollMult := termtheme.ResolveScrollMultiplier(m.cfg().Terminal)
 	for _, s := range m.allManagedTerminalSessions() {
 		for _, p := range s.Panes {
 			if p != nil && p.Term != nil {

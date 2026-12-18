@@ -472,20 +472,26 @@ func (m *Module) renderSnippetEditModal(p uikit.Palette) {
 		return ws.SnippetModalOpen
 	}, func() {
 		ui.Overlay(func() {
+			c := ui.Current()
+			mask := uikit.NewDialogMaskLock("cg-snm", uikit.DialogMaskLockOptions{
+				OnClose: uikit.Action(func() {
+					m.closeSnippetModal()
+				}),
+			})
 			back := ui.Box().Key("cg-snm-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(36)).Style(uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				m.closeSnippetModal()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 36)
 
 			title := i18n.T("t_cmdguide_modal_snippet_new")
 			if ws.SnippetEditID != "" {
 				title = i18n.T("t_cmdguide_modal_snippet_edit")
 			}
 
-			ui.Column().Key("cg-snm-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("cg-snm-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("cg-snm-panel").Selectable().Style(m.modalWidthAttr(520, 40), s.Overflow(s.Clip)).
 					Modal().Role(ui.RoleDialog).Label(title)
-					uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
+				uikit.StyleFloatingPanel(panel, p, 13, false)
 					panel.Children(func() {
 						ui.Row().Style(s.Padding(12, 16), s.Align(s.Center)).Children(func() {
 							ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
@@ -617,22 +623,28 @@ func (m *Module) renderPlaceholderFillModal(p uikit.Palette) {
 		return ws.FillModalOpen
 	}, func() {
 		ui.Overlay(func() {
+			c := ui.Current()
 			if ws.FillValues == nil {
 				ws.FillValues = map[string]string{}
 			}
 
+			mask := uikit.NewDialogMaskLock("cg-flm", uikit.DialogMaskLockOptions{
+				OnClose: uikit.Action(func() {
+					ws.FillModalOpen = false
+					m.modalRev.Bump()
+				}),
+			})
 			back := ui.Box().Key("cg-flm-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(37)).Style(uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				ws.FillModalOpen = false
-				m.modalRev.Bump()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 37)
 
 			previewRev := ui.NewSignal(uint64(0))
 
-			ui.Column().Key("cg-flm-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(38), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("cg-flm-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(38), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("cg-flm-panel").Selectable().Style(m.modalWidthAttr(480, 40), s.Overflow(s.Clip)).
 					Modal().Role(ui.RoleDialog).Label(i18n.T("t_cmdguide_modal_fill_title"))
-					uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
+				uikit.StyleFloatingPanel(panel, p, 13, false)
 					panel.Children(func() {
 						ui.Row().Style(s.Padding(12, 16), s.Align(s.Center)).Children(func() {
 							ui.Text(i18n.T("t_cmdguide_modal_fill_title")).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))

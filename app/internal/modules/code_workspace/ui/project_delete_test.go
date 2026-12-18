@@ -769,10 +769,10 @@ func TestProjectDeleteMixedModesAndConfirmation(t *testing.T) {
 	if !dm.ConfirmPermanent || len(calls) != 0 {
 		t.Fatalf("missing review step %v", calls)
 	}
-	if _, found := tt.Find(items[3].path); !found {
+	if _, found := tt.Find(m.maskPath(items[3].path)); !found {
 		t.Fatal("permanent target not visible")
 	}
-	if _, found := tt.Find(items[0].path); found {
+	if _, found := tt.Find(m.maskPath(items[0].path)); found {
 		t.Fatal("recyclable item on permanent confirmation list")
 	}
 	if n := len(tt.Untracked()); n != 0 {

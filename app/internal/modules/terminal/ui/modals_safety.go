@@ -201,14 +201,17 @@ func (m *Module) renderPasteConfirmModal(p uikit.Palette) {
 		}
 
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("term-paste-confirm", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("term-paste-confirm-backdrop").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(47), uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				m.closePasteConfirmModal()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 47)
 
-			ui.Box().Key("term-paste-confirm-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(48), uikit.ModalMotion).PassThrough(true).Children(func() {
-				card := ui.Column().Key("term-paste-confirm-card").Selectable().Style(style.Width(modalW), style.MaxHeight(520), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.Warning.Alpha(0.6)), style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 40, Spread: 0, Color: p.ShadowDrawer})).
+			ui.Box().Key("term-paste-confirm-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(48), uikit.ModalMotion).PassThrough(true).Children(func() {
+				card := ui.Column().Key("term-paste-confirm-card").Selectable().Style(style.Width(modalW), style.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 520, 24)), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.Warning.Alpha(0.6)), style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 40, Spread: 0, Color: p.ShadowDrawer})).
 					Modal().Role(ui.RoleDialog).Label(i18n.T("t_term_paste_confirm_title"))
+				mask.BindPanel(card)
 
 				card.Children(func() {
 					ui.Row().Style(style.Height(44), style.Padding(0, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
@@ -329,14 +332,17 @@ func (m *Module) renderLinkConfirmModal(p uikit.Palette) {
 		}
 
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("term-link-confirm", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("term-link-confirm-backdrop").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(48), uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				m.ws.LinkConfirm.clear()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 48)
 
-			ui.Box().Key("term-link-confirm-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(49), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Box().Key("term-link-confirm-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(49), uikit.ModalMotion).PassThrough(true).Children(func() {
 				card := ui.Column().Key("term-link-confirm-card").Selectable().Style(style.Width(modalW), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.Warning.Alpha(0.65)), style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 40, Spread: 0, Color: p.ShadowDrawer})).
 					Modal().Role(ui.RoleDialog).Label(i18n.T("t_term_link_confirm_title"))
+				mask.BindPanel(card)
 
 				card.Children(func() {
 					ui.Row().Style(style.Height(44), style.Padding(0, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
@@ -416,14 +422,18 @@ func (m *Module) renderKeybindConflictModal(p uikit.Palette) {
 		return m.ws.KeybindConflict.Open
 	}, func() {
 		ui.Overlay(func() {
+			c := ui.Current()
+			mask := uikit.NewDialogMaskLock("term-kb-conflict", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("term-kb-conflict-backdrop").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(49), uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				m.ws.KeybindConflict.clear()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 49)
 
-			ui.Box().Key("term-kb-conflict-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(50), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Box().Key("term-kb-conflict-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(50), uikit.ModalMotion).PassThrough(true).Children(func() {
 				card := ui.Column().Key("term-kb-conflict-card").Selectable().Style(style.Width(460), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.Warning.Alpha(0.6)), style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 40, Spread: 0, Color: p.ShadowDrawer})).
 					Modal().Role(ui.RoleDialog).Label(i18n.T("t_term_cfg_key_conflict_title"))
+				mask.BindPanel(card)
 
 				card.Children(func() {
 					ui.Row().Style(style.Height(44), style.Padding(0, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
@@ -679,14 +689,20 @@ func (m *Module) renderSaveSnippetModal(p uikit.Palette) {
 	}, func() {
 		st := &m.ws.SaveSnippet
 		ui.Overlay(func() {
+			c := ui.Current()
+			mask := uikit.NewDialogMaskLock("term-save-snip", uikit.DialogMaskLockOptions{
+				OnClose: m.modalRev.Action(func() {
+					st.clear()
+				}),
+			})
 			back := ui.Box().Key("term-save-snip-backdrop").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(51), uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				st.clear()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 51)
 
-			ui.Box().Key("term-save-snip-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(52), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Box().Key("term-save-snip-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(52), uikit.ModalMotion).PassThrough(true).Children(func() {
 				card := ui.Column().Key("term-save-snip-card").Selectable().Style(style.Width(480), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 40, Spread: 0, Color: p.ShadowDrawer})).
 					Modal().Role(ui.RoleDialog).Label(i18n.T("t_term_act_save_snippet"))
+				mask.BindPanel(card)
 
 				card.Children(func() {
 					ui.Row().Style(style.Height(44), style.Padding(0, 16), style.Gap(8), style.Align(style.Center)).Children(func() {

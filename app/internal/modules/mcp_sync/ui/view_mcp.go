@@ -464,21 +464,27 @@ func (ctrl *Controller) renderMCPModal(p uikit.Palette) {
 	}, func() {
 		ctrl.syncMCPModalOnOpen()
 		st := ctrl.ensureMCPSecUI()
+		c := ui.Current()
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("mcp_editor_modal", uikit.DialogMaskLockOptions{
+				OnClose: uikit.Action(func() {
+					ctrl.closeMCPModal()
+					ctrl.modalRev.Bump()
+				}),
+			})
 			back := ui.Box().Key("mcp-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(30)).Style(uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				ctrl.closeMCPModal()
-				ctrl.modalRev.Bump()
-			}))
-			ui.Column().Key("mcp-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(31), uikit.ModalMotion).PassThrough(true).Children(func() {
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 30)
+			ui.Column().Key("mcp-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(31), uikit.ModalMotion).PassThrough(true).Children(func() {
 				title := i18n.T("t_modals_mcp_title_add")
 				if ctrl.mcpModal.EditIndex >= 0 {
 					title = i18n.T("t_modals_mcp_title_edit")
 				}
 
-				panel := ui.Column().Key("mcp-panel").Selectable().Style(s.Width(ctrl.coreModalWidth(540, 44)), s.MaxHeight(660), s.Overflow(s.Clip)).
+				panel := ui.Column().Key("mcp-panel").Selectable().Style(s.Width(ctrl.coreModalWidth(540, 44)), s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 660, 16)), s.Overflow(s.Clip)).
 					Modal().Role(ui.RoleDialog).Label(title)
-					uikit.StyleFloatingPanel(panel, p, 13, false)
+				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 					panel.Children(func() {
 						ui.Row().Style(s.Padding(12, 16), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 							ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
@@ -739,18 +745,24 @@ func (ctrl *Controller) renderMCPPasteModal(p uikit.Palette, st *mcpSecurityUISt
 		ctrl.modalRev.Track()
 		return st.PasteModalOpen
 	}, func() {
+		c := ui.Current()
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("mcp_paste_modal", uikit.DialogMaskLockOptions{
+				OnClose: uikit.Action(func() {
+					st.PasteModalOpen = false
+					ctrl.modalRev.Bump()
+				}),
+			})
 			back := ui.Box().Key("mcp-paste-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(31)).Style(uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				st.PasteModalOpen = false
-				ctrl.modalRev.Bump()
-			}))
-			ui.Column().Key("mcp-paste-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(32), uikit.ModalMotion).PassThrough(true).Children(func() {
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 31)
+			ui.Column().Key("mcp-paste-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(32), uikit.ModalMotion).PassThrough(true).Children(func() {
 				title := i18n.T("t_mcp_paste_modal_title")
 
-				panel := ui.Column().Key("mcp-paste-panel").Selectable().Style(s.Width(ctrl.coreModalWidth(560, 48)), s.MaxHeight(600), s.Overflow(s.Clip)).
+				panel := ui.Column().Key("mcp-paste-panel").Selectable().Style(s.Width(ctrl.coreModalWidth(560, 48)), s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 600, 16)), s.Overflow(s.Clip)).
 					Modal().Role(ui.RoleDialog).Label(title)
-					uikit.StyleFloatingPanel(panel, p, 13, false)
+				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 					panel.Children(func() {
 						ui.Row().Style(s.Padding(12, 16), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 							ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
@@ -878,18 +890,24 @@ func (ctrl *Controller) renderHooksSecurityModal(p uikit.Palette) {
 		ctrl.modalRev.Track()
 		return ctrl.secModal
 	}, func() {
+		c := ui.Current()
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("mcp_hooks_security_modal", uikit.DialogMaskLockOptions{
+				OnClose: uikit.Action(func() {
+					ctrl.secModal = false
+					ctrl.modalRev.Bump()
+				}),
+			})
 			back := ui.Box().Key("mcp-sec-modal-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(33)).Style(uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				ctrl.secModal = false
-				ctrl.modalRev.Bump()
-			}))
-			ui.Column().Key("mcp-sec-modal-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(34), uikit.ModalMotion).PassThrough(true).Children(func() {
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 33)
+			ui.Column().Key("mcp-sec-modal-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(34), uikit.ModalMotion).PassThrough(true).Children(func() {
 				title := i18n.T("t_sec_header_title")
 
-				panel := ui.Column().Key("mcp-sec-modal-panel").Selectable().Style(s.Width(ctrl.coreModalWidth(820, 80)), s.MaxHeight(680), s.Overflow(s.Clip)).
+				panel := ui.Column().Key("mcp-sec-modal-panel").Selectable().Style(s.Width(ctrl.coreModalWidth(820, 80)), s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 680, 16)), s.Overflow(s.Clip)).
 					Modal().Role(ui.RoleDialog).Label(title)
-					uikit.StyleFloatingPanel(panel, p, 13, false)
+				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 					panel.Children(func() {
 						ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 							ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Accent), s.NoShrink(true))

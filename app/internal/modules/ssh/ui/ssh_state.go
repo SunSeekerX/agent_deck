@@ -1116,6 +1116,9 @@ func (a *Module) syncTerminalVisibility() {
 		if tab.session != nil {
 			tab.session.SetVisible(activeSet[id])
 		}
+		if tab.widget != nil {
+			tab.widget.syncStickyFromSession(tab.session)
+		}
 	}
 }
 
@@ -1726,6 +1729,9 @@ func (a *Module) newBoundTermSession(tab *sshTerminalTab, stream termemu.Stream)
 			a.updateUI(func() {
 				uikit.MarkScopedUpdate()
 				if tab.widget != nil && tab.widget.handle.Valid() {
+					if tab.session == sess {
+						tab.widget.syncStickyFromSession(sess)
+					}
 					tab.widget.handle.Repaint()
 				}
 			})

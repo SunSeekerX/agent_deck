@@ -1702,26 +1702,25 @@ func (m *Module) renderWorkspaceDeleteFolderModal(p uikit.Palette) {
 			dm := &m.codeWS.DeleteFolderModal
 			safeTop := uikit.OverlaySafeTop(c)
 
+			mask := uikit.NewDialogMaskLock("cws-delproj", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("cws-delproj-back").Style(
 				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
 				s.Background(p.Backdrop), s.ZIndex(45), uikit.BackdropMotion,
 			)
-			back.OnClick(uikit.Action(func() {
-				if !dm.Deleting && !dm.Releasing {
-					dm.dismiss()
-					m.bumpOverlayVisibility(&m.modalRev)
-				}
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 45)
 
 			winSz := c.Size().Peek()
 			modalW := m.coreModalWidth(560, 40)
 			if winSz.Width > 0 && winSz.Width-36 < modalW {
 				modalW = max(float32(360), winSz.Width-36)
 			}
-			maxH := uikit.OverlayMaxHeightFunc(c, 580, 24)
+			maxH := uikit.OverlayMaxHeightLockedFunc(c, 580, 24)
 
 			ui.Column().Key("cws-delproj-wrap").Style(
-				s.Position(s.Absolute), s.Left(0), s.Top(safeTop), s.Right(0), s.Bottom(0),
+				s.Position(s.Absolute), s.Left(0), s.Top(safeTop), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve),
 				s.Align(s.Center), s.Justify(s.Center), s.ZIndex(46), uikit.ModalMotion,
 			).PassThrough(true).Children(func() {
 				titleKey := m.deleteModalHeaderTitleKey(dm)
@@ -1729,6 +1728,7 @@ func (m *Module) renderWorkspaceDeleteFolderModal(p uikit.Palette) {
 				panel := ui.Column().Key("cws-delproj-panel").Selectable().Style(
 					s.Width(modalW), s.MaxHeight(maxH), s.Overflow(s.Clip),
 				).Modal().Role(ui.RoleDialog).Label(i18n.T(titleKey))
+				mask.BindPanel(panel)
 				uikit.StyleFloatingPanel(panel, p, 13, false)
 
 				panel.Children(func() {

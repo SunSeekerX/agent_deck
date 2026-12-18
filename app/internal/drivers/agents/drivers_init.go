@@ -40,6 +40,7 @@ func toVisualConfigData(v VisualConfig) contract.VisualConfigData {
 	return contract.VisualConfigData{
 		ReplaceProviderAuth:  v.ReplaceProviderAuth,
 		AutoCompactEdited:    v.AutoCompactEdited,
+		ContextWindowEdited:  v.ContextWindowEdited,
 		BaseURL:              v.BaseURL,
 		APIKey:               v.APIKey,
 		Model:                v.Model,
@@ -49,6 +50,7 @@ func toVisualConfigData(v VisualConfig) contract.VisualConfigData {
 		HaikuModel:           v.HaikuModel,
 		SubagentModel:        v.SubagentModel,
 		ReasoningModel:       v.ReasoningModel,
+		ModelContextWindow:   v.ModelContextWindow,
 		AutoCompactThreshold: v.AutoCompactThreshold,
 		WireAPI:              v.WireAPI,
 		AuthMode:             v.AuthMode,
@@ -61,6 +63,7 @@ func fromVisualConfigData(v contract.VisualConfigData) VisualConfig {
 	return VisualConfig{
 		ReplaceProviderAuth:  v.ReplaceProviderAuth,
 		AutoCompactEdited:    v.AutoCompactEdited,
+		ContextWindowEdited:  v.ContextWindowEdited,
 		BaseURL:              v.BaseURL,
 		APIKey:               v.APIKey,
 		Model:                v.Model,
@@ -70,6 +73,7 @@ func fromVisualConfigData(v contract.VisualConfigData) VisualConfig {
 		HaikuModel:           v.HaikuModel,
 		SubagentModel:        v.SubagentModel,
 		ReasoningModel:       v.ReasoningModel,
+		ModelContextWindow:   v.ModelContextWindow,
 		AutoCompactThreshold: v.AutoCompactThreshold,
 		WireAPI:              v.WireAPI,
 		AuthMode:             v.AuthMode,

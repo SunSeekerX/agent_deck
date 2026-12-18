@@ -254,6 +254,12 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 			if !m.ws.Appearance.Open {
 				return false
 			}
+			if m.ws.Appearance.KeybindCapturing {
+				m.ws.Appearance.KeybindCapturing = false
+				m.bumpAppear()
+				uikit.TriggerDialogMaskShake("term-appearance")
+				return true
+			}
 			m.ws.Appearance.Open = false
 			m.bumpAppear()
 			m.bumpMain()
@@ -291,10 +297,12 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 			if !m.ws.TaskModal.Open {
 				return false
 			}
-			if !m.ws.TaskModal.Launching {
-				m.ws.TaskModal.Open = false
-				m.bumpModal()
+			if m.ws.TaskModal.Launching {
+				uikit.TriggerDialogMaskShake("term-task")
+				return true
 			}
+			m.ws.TaskModal.Open = false
+			m.bumpModal()
 			return true
 		},
 		Render: m.renderTerminalTaskModal,

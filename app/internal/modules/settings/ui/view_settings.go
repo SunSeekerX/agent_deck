@@ -42,6 +42,7 @@ type settingsSectionMeta struct {
 var settingsSections = []settingsSectionMeta{
 	{"general", "t_settings_sec_general", uikit.IconSettings},
 	{"appearance", "t_settings_sec_appearance", uikit.IconPalette},
+	{"editor", "t_settings_sec_editor", uikit.IconCode},
 	{"terminal", "t_settings_sec_terminal", uikit.IconTerminal},
 	{"gateway", "t_settings_sec_gateway", uikit.IconGateway},
 	{"storage", "t_settings_sec_storage", uikit.IconDisk},
@@ -107,6 +108,7 @@ func (m *Controller) renderSettingsPage(p uikit.Palette) {
 					qEmpty    bool
 					telEvents int64
 					crashes   int
+					edCustom  int
 					hasUpdate bool
 					locale    string
 				}
@@ -175,22 +177,32 @@ func (m *Controller) renderSettingsPage(p uikit.Palette) {
 												return p.TextSecondary
 											}),
 										)
-										if secCopy.ID == "heatmap" || secCopy.ID == "logs" || secCopy.ID == "about" {
+										if secCopy.ID == "editor" || secCopy.ID == "heatmap" || secCopy.ID == "logs" || secCopy.ID == "about" {
 											ui.DynamicOn(func() navKey {
 												m.settingsRev.Track()
 												m.logsRev.Track()
 												m.heatmapRev.Track()
+												_ = uikit.EditorFontRev().Get()
+												_ = uikit.EditorMinimapRev().Get()
+												_ = uikit.EditorPrefsRev().Get()
 												var telTotal int64
 												if m.telemetry != nil {
 													telTotal = m.telemetry.TotalEvents()
 												}
+												edCustom := 0
+												if secCopy.ID == "editor" {
+													edCustom = m.cfg().EditorCustomizedCount()
+												}
 												return navKey{
 													telEvents: telTotal,
 													crashes:   len(m.logs.Crashes),
+													edCustom:  edCustom,
 													hasUpdate: m.appUpdate.result != nil && m.appUpdate.result.HasUpdate,
 												}
 											}, func(nk navKey) {
-												if secCopy.ID == "heatmap" && nk.telEvents > 0 {
+												if secCopy.ID == "editor" && nk.edCustom > 0 {
+													uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, fmt.Sprintf("%d", nk.edCustom))
+												} else if secCopy.ID == "heatmap" && nk.telEvents > 0 {
 													uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, fmt.Sprintf("%d", nk.telEvents))
 												} else if secCopy.ID == "logs" && nk.crashes > 0 {
 													uikit.RenderTinyTag(p, p.DangerSoft, p.Danger, fmt.Sprintf("%d", nk.crashes))
@@ -212,6 +224,8 @@ func (m *Controller) renderSettingsPage(p uikit.Palette) {
 										}
 										if secCopy.ID == "about" {
 											m.refreshAboutSnapshot()
+										} else if secCopy.ID == "editor" {
+											m.syncEditorInputsFromConfig()
 										} else if secCopy.ID == "storage" {
 											m.refreshStorageStatsAsync()
 											m.ensureBackupListLoaded()
@@ -343,14 +357,19 @@ func (m *Controller) renderSettingsDrawer(p uikit.Palette) {
 				m.settingsDrawerFilter = "all"
 			}
 
+			mask := uikit.NewDialogMaskLock("settings_drawer", uikit.DialogMaskLockOptions{
+				OnClose: uikit.Action(func() {
+					m.CloseDrawer()
+				}),
+			})
 			back := ui.Box().Key("settings-backdrop").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(22), uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				m.CloseDrawer()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 22)
 
-			panel := ui.Column().Key("settings-panel").Selectable().Style(style.Position(style.Absolute), style.Top(topOffset), style.InsetEnd(10), style.Bottom(10), panelWidthAttr, style.Overflow(style.Clip), style.ZIndex(23), m.drawerTransition()).
+			panel := ui.Column().Key("settings-panel").Selectable().Style(style.Position(style.Absolute), style.Top(topOffset), style.InsetEnd(10), style.Bottom(uikit.DialogMaskHintReserve), panelWidthAttr, style.Overflow(style.Clip), style.ZIndex(23), m.drawerTransition()).
 				Modal().Role(ui.RoleDialog).Label(i18n.T("t_settings_title"))
-				uikit.StyleFloatingPanel(panel, p, 14, true)
+			mask.BindPanel(panel)
+			uikit.StyleFloatingPanel(panel, p, 14, true)
 
 				panel.Children(func() {
 					ui.Row().Style(style.Height(settingsTopBarHeight), style.NoShrink(true), style.Padding(0, 14), style.Align(style.Center), style.Gap(8)).Children(func() {
@@ -448,6 +467,7 @@ func (m *Controller) renderSettingsDrawer(p uikit.Palette) {
 										m.syncLogsWatchState(false)
 										m.renderSettingsSectionGeneral(p, secRad, secBg, true)
 										m.renderSettingsSectionAppearance(p, secRad, secBg)
+										m.renderSettingsSectionEditor(p, secRad, secBg)
 										m.renderSettingsSectionTerminal(p, secRad, secBg, false)
 										m.renderSettingsSectionGateway(p, secRad, secBg)
 										m.renderSettingsSectionStorage(p, secRad, secBg, true)
@@ -470,6 +490,8 @@ func (m *Controller) renderSettingsSectionByID(p uikit.Palette, secRad float32, 
 	switch id {
 	case "appearance":
 		m.renderSettingsSectionAppearance(p, secRad, secBg)
+	case "editor":
+		m.renderSettingsSectionEditor(p, secRad, secBg)
 	case "terminal":
 		m.renderSettingsSectionTerminal(p, secRad, secBg, false)
 	case "gateway":
@@ -504,13 +526,28 @@ func (m *Controller) renderSettingsSearchResults(p uikit.Palette, secRad float32
 			"t_settings_uifont_title", "t_settings_monofont_title",
 			"t_term_cfg_vibrancy", "t_term_cfg_vibrancy_restart_hint",
 		}, []string{"theme", "dark", "light", "font", "scale", "vibrancy", "mica", "acrylic", "material"}},
+		{"editor", []string{
+			"t_settings_sec_editor", "t_settings_sec_editor_desc",
+			"t_set_ed_card_typography", "t_set_ed_card_indent_rulers",
+			"t_set_ed_card_visual", "t_set_ed_card_editing", "t_set_ed_card_save_diff",
+			"t_set_ed_tab_size", "t_set_ed_indent_style", "t_set_ed_rulers",
+			"t_set_ed_line_height", "t_set_ed_ligatures", "t_set_ed_soft_wrap",
+			"t_set_ed_wrap_column", "t_set_ed_cursor_shape", "t_set_ed_sticky_scroll",
+			"t_set_ed_folding", "t_set_ed_active_line", "t_set_ed_auto_close",
+			"t_set_ed_autosave_mode", "t_set_ed_default_eol", "t_set_ed_diff_layout",
+			"t_settings_editor_fontsize_title", "t_settings_editor_minimap_title",
+			"t_codews_view_line_numbers", "t_codews_view_whitespace", "t_codews_view_indent_guides",
+			"t_codews_save_format_on_save", "t_codews_save_trim_ws", "t_codews_save_final_nl",
+			"t_codews_vim_mode", "t_codews_snippets_title", "t_codews_lsp_inlay_hints",
+		}, []string{"editor", "tab", "tabsize", "indent", "spaces", "tabs", "ruler", "rulers", "column", "guide", "wrap", "softwrap", "lineheight", "minimap", "ligature", "ligatures", "cursor", "whitespace", "folding", "sticky", "autosave", "format", "vim", "emmet", "snippet", "lsp", "inlay", "diff", "history", "editorconfig", "eol", "crlf", "lf"}},
 		{"terminal", []string{
 			"t_settings_sec_terminal", "t_settings_sec_terminal_desc",
 			"t_settings_scan_title", "t_settings_scan_include_wsl", "t_settings_terminal_title",
 			"t_settings_terminal_appearance_title", "t_settings_terminal_appearance_hint",
 			"t_terminal_theme_mode_dark", "t_terminal_theme_mode_light",
 			"t_term_cfg_scrollback_title", "t_term_cfg_scrollback_desc",
-		}, []string{"terminal", "wsl", "pwsh", "wt", "theme", "dark", "light", "color", "palette", "ghostty", "cursor", "paste", "keybinding", "shortcut", "hotkey", "shift+enter", "scrollback", "buffer", "history"}},
+			"t_term_cfg_sticky_scroll", "t_term_cfg_scrollbar_cmd_marks",
+		}, []string{"terminal", "wsl", "pwsh", "wt", "theme", "dark", "light", "color", "palette", "ghostty", "cursor", "paste", "keybinding", "shortcut", "hotkey", "shift+enter", "scrollback", "buffer", "history", "sticky", "anchor", "command", "marks"}},
 		{"gateway", []string{
 			"t_settings_sec_gateway", "t_settings_sec_gateway_desc",
 			"t_settings_gateway_title", "t_settings_snapshots_max_title", "t_settings_desktop_title",
@@ -1262,8 +1299,11 @@ func (m *Controller) renderSettingsSectionAppearance(p uikit.Palette, secRad flo
 				edMMSig.Set(cur)
 			}
 		})
-		ui.Row().Style(style.Align(style.Center)).Children(func() {
+		ui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
 			ui.Text(i18n.T("t_settings_editor_minimap_title")).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text), style.Grow(1))
+			uikit.RenderPillButton(p, "set-app-goto-editor", uikit.IconCode, i18n.T("t_set_ed_more_btn"), false, func() {
+				m.JumpSection("editor")
+			})
 			ui.Switch(edMMSig, "").Key("set-ed-minimap").Label(i18n.T("t_settings_editor_minimap_title"))
 		})
 
@@ -3234,14 +3274,25 @@ func (m *Controller) renderSyncBundleModal(p uikit.Palette) {
 		return !m.shutDown && m.syncBundleModalOpen
 	}, func() {
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock(overlaySyncBundleModal, uikit.DialogMaskLockOptions{
+				OnClose: uikit.Action(func() {
+					if !sb.ImportApplying {
+						m.syncBundleModalOpen = false
+						m.modalRev.Bump()
+					}
+				}),
+				Busy: func() bool {
+					m.modalRev.Track()
+					return sb.ImportApplying
+				},
+			})
 			back := ui.Box().Key("sync-bundle-modal-backdrop").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(49), uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				m.syncBundleModalOpen = false
-				m.modalRev.Bump()
-			}))
-			ui.Column().Key("sync-bundle-modal-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(50), uikit.ModalMotion).PassThrough(true).Children(func() {
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 49)
+			ui.Column().Key("sync-bundle-modal-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(50), uikit.ModalMotion).PassThrough(true).Children(func() {
 				card := ui.Column().Key("sync-bundle-modal-card").Selectable().Style(modalWidthAttr, style.Padding(16), style.Gap(12)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_sync_bundle_card_title"))
 				uikit.StyleFloatingPanel(card, p, 14, false)
+				mask.BindPanel(card)
 				card.Children(func() {
 					ui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
 						ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent), style.NoShrink(true))

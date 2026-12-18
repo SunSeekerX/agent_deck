@@ -619,6 +619,34 @@ func TestUpdateModalAndSupportedViewLifecycleTriggers(t *testing.T) {
 	}
 }
 
+func TestCodexUpdateBlockedWhileSelectedInstallationIsRunning(t *testing.T) {
+	h := newStubAgentsHost(false)
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	codexSpec, _ := registry.FindSpec("codex")
+	ag := registry.DiscoveredAgent{
+		Key: "windows:codex", Spec: codexSpec,
+		Env:       envscan.Environment{ID: "windows", Kind: envscan.KindWindows},
+		Installed: true, HasCLI: true, CLIPath: `C:\Users\demo\AppData\Roaming\npm\codex.cmd`,
+	}
+	m.agentUpdateModal.Open = true
+	m.agentUpdatePreflightFn = func(registry.DiscoveredAgent, registry.UpdateOption) (registry.AgentUpdatePreflight, error) {
+		return registry.AgentUpdatePreflight{RunningProcessCount: 2}, nil
+	}
+	m.executeAgentUpdate(ag, registry.UpdateOption{Channel: "npm", Command: "npm install -g @openai/codex@latest"}, false)
+	if len(h.term.reqs) != 0 {
+		t.Fatalf("blocked update launched a terminal: %+v", h.term.reqs)
+	}
+	if !m.agentUpdateModal.Open {
+		t.Fatal("blocked update must keep the update modal open")
+	}
+	if len(h.toasts) != 1 || h.toasts[0].Kind != "warning" {
+		t.Fatalf("expected one warning toast, got %+v", h.toasts)
+	}
+}
+
 func TestExtensionProfileTerminalUsesSelectedRegistration(t *testing.T) {
 	h := newStubAgentsHost(false)
 	m := New()

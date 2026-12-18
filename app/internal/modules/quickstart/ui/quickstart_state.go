@@ -184,60 +184,64 @@ type quickstartModelOptsCacheKey struct {
 
 // quickstartDraftFingerprint 是可值比较的完整写入草稿指纹，覆盖全部影响 QuickstartApplyRequest 的配置项。
 type quickstartDraftFingerprint struct {
-	PreviewPath          string
-	ZeroClawAgent        string
-	EnvID                string
-	EnvKind              envscan.Kind
-	EnvHomeDir           string
-	TargetID             string
-	ProviderID           string
-	ProviderName         string
-	BaseURL              string
-	ClaudeBaseURL        string
-	CodexBaseURL         string
-	GeminiBaseURL        string
-	APIKey               string
-	Model                string
-	FastModel            string
-	CodexModel           string
-	GeminiModel          string
-	ClaudeAuthMode       string
-	SyncVSCodePlugin     bool
-	DisableClaude1M      bool
-	CodexReasoningEffort string
-	CodexSandboxMode     string
-	CodexApprovalPolicy  string
-	CodexWindowsSandbox  string
-	WireAPI              string
+	PreviewPath              string
+	ZeroClawAgent            string
+	EnvID                    string
+	EnvKind                  envscan.Kind
+	EnvHomeDir               string
+	TargetID                 string
+	ProviderID               string
+	ProviderName             string
+	BaseURL                  string
+	ClaudeBaseURL            string
+	CodexBaseURL             string
+	GeminiBaseURL            string
+	APIKey                   string
+	Model                    string
+	FastModel                string
+	CodexModel               string
+	GeminiModel              string
+	ClaudeAuthMode           string
+	SyncVSCodePlugin         bool
+	DisableClaude1M          bool
+	CodexReasoningEffort     string
+	CodexContextWindow       string
+	CodexContextWindowEdited bool
+	CodexSandboxMode         string
+	CodexApprovalPolicy      string
+	CodexWindowsSandbox      string
+	WireAPI                  string
 }
 
 func quickstartDraftFingerprintOf(req registry.QuickstartApplyRequest) quickstartDraftFingerprint {
 	return quickstartDraftFingerprint{
-		PreviewPath:          req.PreviewPath,
-		ZeroClawAgent:        req.ZeroClawAgent,
-		EnvID:                req.Env.ID,
-		EnvKind:              req.Env.Kind,
-		EnvHomeDir:           req.Env.HomeDir,
-		TargetID:             req.TargetID,
-		ProviderID:           req.ProviderID,
-		ProviderName:         req.ProviderName,
-		BaseURL:              req.BaseURL,
-		ClaudeBaseURL:        req.ClaudeBaseURL,
-		CodexBaseURL:         req.CodexBaseURL,
-		GeminiBaseURL:        req.GeminiBaseURL,
-		APIKey:               req.APIKey,
-		Model:                req.Model,
-		FastModel:            req.FastModel,
-		CodexModel:           req.CodexModel,
-		GeminiModel:          req.GeminiModel,
-		ClaudeAuthMode:       req.ClaudeAuthMode,
-		SyncVSCodePlugin:     req.SyncVSCodePlugin,
-		DisableClaude1M:      req.DisableClaude1M,
-		CodexReasoningEffort: req.CodexReasoningEffort,
-		CodexSandboxMode:     req.CodexSandboxMode,
-		CodexApprovalPolicy:  req.CodexApprovalPolicy,
-		CodexWindowsSandbox:  req.CodexWindowsSandbox,
-		WireAPI:              req.WireAPI,
+		PreviewPath:              req.PreviewPath,
+		ZeroClawAgent:            req.ZeroClawAgent,
+		EnvID:                    req.Env.ID,
+		EnvKind:                  req.Env.Kind,
+		EnvHomeDir:               req.Env.HomeDir,
+		TargetID:                 req.TargetID,
+		ProviderID:               req.ProviderID,
+		ProviderName:             req.ProviderName,
+		BaseURL:                  req.BaseURL,
+		ClaudeBaseURL:            req.ClaudeBaseURL,
+		CodexBaseURL:             req.CodexBaseURL,
+		GeminiBaseURL:            req.GeminiBaseURL,
+		APIKey:                   req.APIKey,
+		Model:                    req.Model,
+		FastModel:                req.FastModel,
+		CodexModel:               req.CodexModel,
+		GeminiModel:              req.GeminiModel,
+		ClaudeAuthMode:           req.ClaudeAuthMode,
+		SyncVSCodePlugin:         req.SyncVSCodePlugin,
+		DisableClaude1M:          req.DisableClaude1M,
+		CodexReasoningEffort:     req.CodexReasoningEffort,
+		CodexContextWindow:       req.CodexContextWindow,
+		CodexContextWindowEdited: req.CodexContextWindowEdited,
+		CodexSandboxMode:         req.CodexSandboxMode,
+		CodexApprovalPolicy:      req.CodexApprovalPolicy,
+		CodexWindowsSandbox:      req.CodexWindowsSandbox,
+		WireAPI:                  req.WireAPI,
 	}
 }
 
@@ -307,34 +311,36 @@ type quickstartUIState struct {
 	LineSeq                    uint64
 	LineResults                []relaydir.LineProbeResult
 
-	BaseURL             string
-	LastBaseURL         string
-	ClaudeBaseURL       string
-	CodexBaseURL        string
-	GeminiBaseURL       string
-	APIKey              string
-	LastAPIKey          string
-	LastModel           string
-	LastFastModel       string
-	LastCodexModel      string
-	LastGeminiModel     string
-	ModelUserRev        uint64
-	FastModelUserRev    uint64
-	CodexModelUserRev   uint64
-	GeminiModelUserRev  uint64
-	ShowAPIKey          bool
-	Model               string
-	FastModel           string
-	CodexModel          string
-	GeminiModel         string
-	ModelSearch         string
-	ShowAdvanced        bool
-	ClaudeAuthMode      string // auth_token | api_key
-	DisableClaude1M     bool
-	CodexReasoning      string // high | medium | low
-	CodexSandbox        string // workspace-write | danger-full-access | read-only
-	CodexApproval       string // on-request | untrusted | never
-	CodexWindowsSandbox string // ""（保留已有；缺失时默认写入 unelevated）| unelevated | elevated
+	BaseURL                  string
+	LastBaseURL              string
+	ClaudeBaseURL            string
+	CodexBaseURL             string
+	GeminiBaseURL            string
+	APIKey                   string
+	LastAPIKey               string
+	LastModel                string
+	LastFastModel            string
+	LastCodexModel           string
+	LastGeminiModel          string
+	ModelUserRev             uint64
+	FastModelUserRev         uint64
+	CodexModelUserRev        uint64
+	GeminiModelUserRev       uint64
+	ShowAPIKey               bool
+	Model                    string
+	FastModel                string
+	CodexModel               string
+	GeminiModel              string
+	ModelSearch              string
+	ShowAdvanced             bool
+	ClaudeAuthMode           string // auth_token | api_key
+	DisableClaude1M          bool
+	CodexReasoning           string // high | medium | low | xhigh
+	CodexContextWindow       string
+	CodexContextWindowEdited bool
+	CodexSandbox             string // workspace-write | danger-full-access | read-only
+	CodexApproval            string // on-request | untrusted | never
+	CodexWindowsSandbox      string // ""（保留已有；缺失时默认写入 unelevated）| unelevated | elevated
 
 	FetchingModels      bool
 	FetchSeq            uint64
@@ -513,6 +519,11 @@ func (m *Module) setQuickstartEnv(env envscan.Environment) {
 	if qs.EnvID == env.ID && qs.LaunchWorkDir != "" {
 		return
 	}
+	if qs.EnvID != env.ID {
+		qs.CodexContextWindow = ""
+		qs.CodexContextWindowEdited = false
+		m.invalidateQuickstartModelAndInspectState(false)
+	}
 	qs.ShowAPIKey = false
 	qs.EnvID = env.ID
 	qs.LaunchWorkDir = env.HomeDir
@@ -612,6 +623,44 @@ func (m *Module) setQuickstartCodexReasoning(effort string) {
 	}
 	m.state.CodexReasoning = effort
 	m.invalidateQuickstartSaveState()
+}
+
+func (m *Module) setQuickstartCodexContextWindow(window string, edited bool) {
+	if m.state.CodexContextWindow == window && m.state.CodexContextWindowEdited == edited {
+		return
+	}
+	m.state.CodexContextWindow = window
+	m.state.CodexContextWindowEdited = edited
+	m.invalidateQuickstartSaveState()
+}
+
+func (qs *quickstartUIState) setCodexBaseURL(rawURL string) {
+	next := formatBaseURLForQuickstartTarget("codex", rawURL)
+	if !registry.SameModelEndpoint(qs.CodexBaseURL, next) {
+		qs.CodexContextWindow = ""
+		qs.CodexContextWindowEdited = false
+	}
+	qs.CodexBaseURL = next
+}
+
+func (m *Module) quickstartCodexWindow() registry.CodexWindow {
+	modelID := strings.TrimSpace(m.state.Model)
+	if m.state.TargetID == "universal" {
+		modelID = strings.TrimSpace(m.state.CodexModel)
+	}
+	if res := m.state.FetchResultsByProto[appcfg.ProtocolOpenAIResponses]; res != nil && modelID != "" {
+		for _, item := range res.Models {
+			if strings.EqualFold(item.ID, modelID) {
+				return registry.CodexWindow{
+					ContextWindow:                 int64(item.ContextWindow),
+					MaxContextWindow:              int64(item.MaxContextWindow),
+					EffectiveContextWindowPercent: int64(item.EffectiveWindowPercent),
+					AutoCompactTokenLimit:         item.AutoCompactTokenLimit,
+				}
+			}
+		}
+	}
+	return registry.CodexWindow{}
 }
 
 func (m *Module) setQuickstartCodexWindowsSandbox(mode string) {
@@ -751,12 +800,12 @@ func (m *Module) syncQuickstartDerivedBaseURLs(rawURL string) {
 	case "claude", "claude_desktop", "vscode_claude", "claurst", "claw_code":
 		qs.ClaudeBaseURL = norm
 	case "codex", "codex_desktop", "every_code":
-		qs.CodexBaseURL = formatBaseURLForQuickstartTarget(qs.TargetID, norm)
+		qs.setCodexBaseURL(norm)
 	case "gemini", "antigravity", "antigravity_cli":
 		qs.GeminiBaseURL = norm
 	case "universal":
 		qs.ClaudeBaseURL = norm
-		qs.CodexBaseURL = formatBaseURLForQuickstartTarget("codex", norm)
+		qs.setCodexBaseURL(norm)
 		qs.GeminiBaseURL = norm
 	}
 }
@@ -940,12 +989,12 @@ func (m *Module) reconcileQuickstartEndpointEdits() {
 		case "claude", "claude_desktop", "vscode_claude", "claurst", "claw_code":
 			qs.ClaudeBaseURL = curURL
 		case "codex", "codex_desktop", "every_code":
-			qs.CodexBaseURL = formatBaseURLForQuickstartTarget(qs.TargetID, curURL)
+			qs.setCodexBaseURL(curURL)
 		case "gemini", "antigravity", "antigravity_cli":
 			qs.GeminiBaseURL = curURL
 		case "universal":
 			qs.ClaudeBaseURL = curURL
-			qs.CodexBaseURL = formatBaseURLForQuickstartTarget("codex", curURL)
+			qs.setCodexBaseURL(curURL)
 			qs.GeminiBaseURL = curURL
 		}
 		matchedOK := false
@@ -1033,6 +1082,10 @@ func (m *Module) setQuickstartTarget(targetID string) {
 	meta := m.quickstartTargetMetaByID(targetID)
 	qs := &m.state
 	qs.ShowAPIKey = false
+	if qs.TargetID != meta.ID {
+		qs.CodexContextWindow = ""
+		qs.CodexContextWindowEdited = false
+	}
 	qs.TargetID = meta.ID
 	m.invalidateQuickstartModelAndInspectState(true)
 	qs.DoctorSeq++
@@ -1165,7 +1218,7 @@ func (m *Module) applyRelayURLsForTarget(entry relaydir.RelayEntry) {
 		return ""
 	}
 	qs.ClaudeBaseURL = pick(appcfg.ProtocolAnthropicMessages, appcfg.ProtocolOpenAIChat, appcfg.ProtocolOpenAIResponses)
-	qs.CodexBaseURL = formatBaseURLForQuickstartTarget("codex", pick(appcfg.ProtocolOpenAIResponses, appcfg.ProtocolOpenAIChat, appcfg.ProtocolAnthropicMessages))
+	qs.setCodexBaseURL(pick(appcfg.ProtocolOpenAIResponses, appcfg.ProtocolOpenAIChat, appcfg.ProtocolAnthropicMessages))
 	qs.GeminiBaseURL = pick(appcfg.ProtocolGemini, appcfg.ProtocolOpenAIChat, appcfg.ProtocolAnthropicMessages)
 
 	meta := m.quickstartTargetMetaByID(qs.TargetID)
@@ -2105,7 +2158,19 @@ func (m *Module) fetchQuickstartModelsAndInspectAsync() {
 
 	m.state.FetchingModels = true
 	m.state.FetchErr = ""
-	probeCodex := m.state.TargetID == "codex" || m.state.TargetID == "codex_desktop" || m.state.TargetID == "universal"
+	probeCodex := targetID == "codex" || targetID == "codex_desktop" || targetID == "universal"
+	var codexVersion string
+	if probeCodex {
+		if port, ok := m.agentRuntime(); ok {
+			id := targetID
+			if id == "universal" {
+				id = "codex"
+			}
+			if ag, found := findQuickstartAgent(port.Agents(), m.quickstartActiveEnv().ID, id); found {
+				codexVersion = port.AgentVersions()[ag.Key].InstalledVersion
+			}
+		}
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -2126,6 +2191,7 @@ func (m *Module) fetchQuickstartModelsAndInspectAsync() {
 				defer wg.Done()
 				res, err := modelfetch.FetchModels(ctx, modelfetch.FetchRequest{
 					ProbeCodex:     probeCodex,
+					CodexVersion:   codexVersion,
 					Protocol:       tCopy.Proto,
 					BaseURL:        tCopy.BaseURL,
 					APIKey:         apiKey,
@@ -2304,27 +2370,29 @@ func (m *Module) buildQuickstartApplyRequest() registry.QuickstartApplyRequest {
 		}
 	}
 	req := registry.QuickstartApplyRequest{
-		TargetID:             qs.TargetID,
-		Env:                  m.quickstartActiveEnv(),
-		ProviderID:           qs.SelectedRelayID,
-		ProviderName:         qs.SelectedRelayName,
-		BaseURL:              baseURL,
-		ClaudeBaseURL:        claudeURL,
-		CodexBaseURL:         codexURL,
-		GeminiBaseURL:        geminiURL,
-		APIKey:               strings.TrimSpace(qs.APIKey),
-		Model:                strings.TrimSpace(qs.Model),
-		FastModel:            strings.TrimSpace(qs.FastModel),
-		CodexModel:           strings.TrimSpace(qs.CodexModel),
-		GeminiModel:          strings.TrimSpace(qs.GeminiModel),
-		ClaudeAuthMode:       qs.ClaudeAuthMode,
-		SyncVSCodePlugin:     qs.SyncVSCodePlugin,
-		DisableClaude1M:      qs.DisableClaude1M,
-		CodexReasoningEffort: qs.CodexReasoning,
-		CodexSandboxMode:     qs.CodexSandbox,
-		CodexApprovalPolicy:  qs.CodexApproval,
-		CodexWindowsSandbox:  qs.CodexWindowsSandbox,
-		WireAPI:              "responses",
+		TargetID:                 qs.TargetID,
+		Env:                      m.quickstartActiveEnv(),
+		ProviderID:               qs.SelectedRelayID,
+		ProviderName:             qs.SelectedRelayName,
+		BaseURL:                  baseURL,
+		ClaudeBaseURL:            claudeURL,
+		CodexBaseURL:             codexURL,
+		GeminiBaseURL:            geminiURL,
+		APIKey:                   strings.TrimSpace(qs.APIKey),
+		Model:                    strings.TrimSpace(qs.Model),
+		FastModel:                strings.TrimSpace(qs.FastModel),
+		CodexModel:               strings.TrimSpace(qs.CodexModel),
+		GeminiModel:              strings.TrimSpace(qs.GeminiModel),
+		ClaudeAuthMode:           qs.ClaudeAuthMode,
+		SyncVSCodePlugin:         qs.SyncVSCodePlugin,
+		DisableClaude1M:          qs.DisableClaude1M,
+		CodexReasoningEffort:     qs.CodexReasoning,
+		CodexContextWindow:       qs.CodexContextWindow,
+		CodexContextWindowEdited: qs.CodexContextWindowEdited,
+		CodexSandboxMode:         qs.CodexSandbox,
+		CodexApprovalPolicy:      qs.CodexApproval,
+		CodexWindowsSandbox:      qs.CodexWindowsSandbox,
+		WireAPI:                  "responses",
 	}
 	if res := qs.FetchResultsByProto[appcfg.ProtocolOpenAIResponses]; res != nil {
 		expected := baseURL

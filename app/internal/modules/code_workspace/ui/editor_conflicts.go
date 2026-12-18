@@ -195,20 +195,23 @@ func (m *Module) CompareMergeConflictBlock(tab *codeEditorTab, c codews.MergeCon
 		oldBuf.SetLanguage(lang)
 		newBuf.SetLanguage(lang)
 	}
+	defLayout := m.defaultDiffLayout()
+	defWrap := m.defaultDiffSoftWrap()
 	cm.Open = true
 	cm.LeftTitle = curLbl
 	cm.RightTitle = incLbl
 	cm.LeftPath = ""
 	cm.RightPath = ""
-	cm.Split = true
+	cm.Split = defLayout == editor.DiffSplit
+	cm.Wrap = defWrap
 	cm.ErrMsg = ""
 	cm.OldBuf = oldBuf
 	cm.NewBuf = newBuf
 	cm.Diff = &editor.DiffState{
 		Old:    oldBuf,
 		New:    newBuf,
-		Layout: editor.DiffSplit,
-		Wrap:   cm.Wrap,
+		Layout: defLayout,
+		Wrap:   defWrap,
 	}
 	m.bumpOverlayVisibility()
 }

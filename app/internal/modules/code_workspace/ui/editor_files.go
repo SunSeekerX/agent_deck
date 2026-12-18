@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/telemetry"
 	"agent_deck/internal/core/uikit"
@@ -81,10 +82,13 @@ func (m *Module) NewUntitledCodeTab() *codeEditorTab {
 	virtPath := "untitled://" + name
 	origBuf := editor.NewBuffer("")
 	editBuf := editor.NewBuffer("")
+	ec := m.editorCfg()
+	defWrap := ec.SoftWrapEnabled()
+	defEOL := ec.NormalizedDefaultLineEnding()
 	st := &editor.State{
 		Buffer:   editBuf,
 		DiffBase: origBuf,
-		SoftWrap: true,
+		SoftWrap: defWrap,
 	}
 	tab := &codeEditorTab{
 		Path:           virtPath,
@@ -92,9 +96,9 @@ func (m *Module) NewUntitledCodeTab() *codeEditorTab {
 		RelPath:        name,
 		Untitled:       true,
 		UntitledSeq:    seq,
-		SoftWrap:       true,
-		LineEnding:     "LF",
-		DiskLineEnding: "LF",
+		SoftWrap:       defWrap,
+		LineEnding:     defEOL,
+		DiskLineEnding: defEOL,
 		Encoding:       "utf-8",
 		DiskEncoding:   "utf-8",
 		OrigBuf:        origBuf,
@@ -290,6 +294,7 @@ func (m *Module) SaveCodeTabAsToPathOpts(tab *codeEditorTab, dstPath string, all
 	}
 	tab.saveRevision++
 	if m.isDemo() {
+		prep.resolveSaveContent()
 		m.codeWS.DemoVirtualFile[prep.cleanDst] = prep.diskContent
 		m.finishSaveCodeTabAs(tab, prep, time.Now().UTC(), int64(len(prep.diskContent)))
 		return nil
@@ -304,6 +309,10 @@ func (m *Module) SaveCodeTabAsToPathOpts(tab *codeEditorTab, dstPath string, all
 type saveAsPrepared struct {
 	oldPath, cleanDst, bufContent, diskContent, targetEOL, enc string
 	sourceBuf                                                  *editor.Buffer
+	sourceVersion                                              uint64
+	prefs                                                      appcfg.EditorConfig
+	props                                                      codews.EditorConfigProps
+	manualIndent                                               bool
 	target                                                     editorRevision
 	hasDirtyBackup                                             bool
 	dirtyBackupText, dirtyBackupEnc, dirtyBackupEOL            string
@@ -355,29 +364,32 @@ func (m *Module) prepareSaveCodeTabAs(tab *codeEditorTab, dstPath string, allowR
 		}
 	}
 	m.cancelAutoSaveTimer(tab.Path)
-	bufContent := tab.EditBuf.String()
-	trimWS, insertNL := m.effectiveSaveCleanupFlags(tab)
-	if trimWS || insertNL {
-		cleaned := codews.ApplySaveCleanup(bufContent, trimWS, insertNL, "LF")
-		if cleaned != bufContent && !tab.TruncatedPreview && !tab.ReadOnly {
-			tab.EditBuf.Edit(editor.Edit{Start: 0, End: len(bufContent), Text: cleaned})
-			bufContent = cleaned
-			tab.invalidateCachedText()
-		} else if cleaned != bufContent {
-			bufContent = cleaned
+	prefs := m.editorCfg()
+	prefs.TrimTrailingOnSave = m.codeWS.Data.TrimTrailingOnSave
+	prefs.InsertNewlineOnSave = m.codeWS.Data.InsertNewlineOnSave
+	prefs.DisableEditorConfig = m.codeWS.Data.DisableEditorConfig || m.isDemo()
+	if tab.UserOverrodeIndent {
+		prefs.TabSize = tab.State.TabSize
+		if tab.State.Indent == editor.IndentTabs {
+			prefs.IndentStyle = "tabs"
+		} else {
+			prefs.IndentStyle = "spaces"
 		}
 	}
-	targetEOL := "LF"
-	if strings.EqualFold(tab.LineEnding, "CRLF") {
-		targetEOL = "CRLF"
+	var targetEOL, enc string
+	if tab.UserOverrodeEOL {
+		targetEOL = tab.LineEnding
 	}
-	enc := codews.NormalizeEncoding(tab.Encoding)
-	diskContent := codews.ConvertLineEnding(bufContent, targetEOL)
+	if tab.UserOverrodeEncoding {
+		enc = codews.NormalizeEncoding(tab.Encoding)
+	}
 	return saveAsPrepared{
 		oldPath:         tab.Path,
 		cleanDst:        cleanDst,
-		bufContent:      bufContent,
-		diskContent:     diskContent,
+		bufContent:      tab.EditBuf.String(),
+		sourceVersion:   tab.EditBuf.Version(),
+		prefs:           prefs,
+		manualIndent:    tab.UserOverrodeIndent,
 		targetEOL:       targetEOL,
 		enc:             enc,
 		sourceBuf:       tab.EditBuf,
@@ -387,6 +399,30 @@ func (m *Module) prepareSaveCodeTabAs(tab *codeEditorTab, dstPath string, allowR
 		dirtyBackupEnc:  dirtyBackupEnc,
 		dirtyBackupEOL:  dirtyBackupEOL,
 	}, nil
+}
+
+// 在写盘线程按目标路径解析规则，只读取发起另存为时的快照。
+func (p *saveAsPrepared) resolveSaveContent() {
+	if !p.prefs.DisableEditorConfig {
+		p.props = codews.ResolveEditorConfig(p.cleanDst)
+	}
+	if p.targetEOL == "" {
+		p.targetEOL = firstNonEmpty(p.props.EndOfLine, p.prefs.NormalizedDefaultLineEnding())
+	}
+	if p.enc == "" {
+		p.enc = codews.NormalizeEncoding(p.props.Charset)
+	}
+	if p.prefs.FormatOnSave {
+		props := p.props
+		if p.manualIndent {
+			props = codews.EditorConfigProps{}
+		}
+		indent, size := editorIndentForFile(p.prefs, props)
+		p.bufContent, _ = formatFastInProcessForSave(p.cleanDst, p.bufContent, size, indent == editor.IndentTabs)
+	}
+	trim, newline := saveCleanupFlags(p.props, p.prefs.TrimTrailingOnSave, p.prefs.InsertNewlineOnSave)
+	p.bufContent = codews.ApplySaveCleanup(p.bufContent, trim, newline, "LF")
+	p.diskContent = codews.ConvertLineEnding(p.bufContent, p.targetEOL)
 }
 
 func (m *Module) saveCodeTabAsAsync(tab *codeEditorTab, dstPath string, allowReplaceDirty bool) error {
@@ -439,6 +475,7 @@ func (m *Module) commitSaveAs(tab *codeEditorTab, p saveAsPrepared, async bool) 
 		}
 		return nil
 	}
+	p.resolveSaveContent()
 	encoded, err := codews.EncodeTextWithEncoding(p.diskContent, p.enc)
 	if err != nil {
 		return err
@@ -526,7 +563,11 @@ func (m *Module) finishSaveCodeTabAs(tab *codeEditorTab, prep saveAsPrepared, mt
 	if tab.OrigBuf != nil {
 		tab.OrigBuf.Set(prep.bufContent)
 	}
-	if tab.EditBuf != nil && tab.EditBuf.String() == prep.bufContent {
+	// 写入成功后再同步格式化结果，保留写盘期间用户继续输入的内容。
+	if tab.EditBuf.String() == prep.bufContent {
+		tab.EditBuf.MarkSaved()
+	} else if tab.EditBuf.Version() == prep.sourceVersion {
+		tab.EditBuf.Edit(editor.Edit{Start: 0, End: tab.EditBuf.Len(), Text: prep.bufContent})
 		tab.EditBuf.MarkSaved()
 	}
 	if tab.CustomLangName == "" {
@@ -565,8 +606,7 @@ func (m *Module) finishSaveCodeTabAs(tab *codeEditorTab, prep saveAsPrepared, mt
 	if equalPath(m.codeWS.Data.SecondaryFilePath, oldPath) {
 		m.codeWS.Data.SecondaryFilePath = cleanDst
 	}
-	tab.EditorConfig = codews.EditorConfigProps{}
-	m.applyTabEditorConfig(tab)
+	m.applyResolvedEditorConfig(tab, prep.props)
 	m.syncTabLSPOpen(tab)
 	m.touchTabMRU(cleanDst)
 	m.recordRecentFile(cleanDst)

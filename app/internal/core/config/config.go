@@ -280,11 +280,14 @@ type TerminalConfig struct {
 	DisableWTFragments      bool                 `toml:"disable_wt_fragments,omitempty" json:"disableWtFragments,omitempty"`
 	DisableOpenSSHProfiles  bool                 `toml:"disable_openssh_profiles,omitempty" json:"disableOpensshProfiles,omitempty"`
 	ExplorerContextMenu     bool                 `toml:"explorer_context_menu,omitempty" json:"explorerContextMenu,omitempty"`
-	ScrollbarMode           string               `toml:"scrollbar_mode,omitempty" json:"scrollbarMode,omitempty"`   // always | hover | hidden，默认 always
-	ScrollbarWidth          int                  `toml:"scrollbar_width,omitempty" json:"scrollbarWidth,omitempty"` // 4..20 DIP 滑块宽度，默认 10（对应 14px 轨道）
-	ScrollbarStyle          string               `toml:"scrollbar_style,omitempty" json:"scrollbarStyle,omitempty"` // rounded | square，默认 rounded
-	ScrollbarTrack          string               `toml:"scrollbar_track,omitempty" json:"scrollbarTrack,omitempty"` // auto | always | hidden，默认 auto
-	ScrollbackMB            int                  `toml:"scrollback_mb,omitempty" json:"scrollbackMb,omitempty"`     // 单终端回滚缓冲区上限（MiB，0=默认 128MiB 约 4 万行，4..512 可配，-1=关闭）
+	ScrollbarMode                string `toml:"scrollbar_mode,omitempty" json:"scrollbarMode,omitempty"`                                   // always | hover | hidden，默认 always
+	ScrollbarWidth               int    `toml:"scrollbar_width,omitempty" json:"scrollbarWidth,omitempty"`                                 // 4..20 DIP 滑块宽度，默认 10（对应 14px 轨道）
+	ScrollbarStyle               string `toml:"scrollbar_style,omitempty" json:"scrollbarStyle,omitempty"`                                 // rounded | square，默认 rounded
+	ScrollbarTrack               string `toml:"scrollbar_track,omitempty" json:"scrollbarTrack,omitempty"`                                 // auto | always | hidden，默认 auto
+	ScrollbackMB                 int    `toml:"scrollback_mb,omitempty" json:"scrollbackMb,omitempty"`                                     // 单终端回滚缓冲区上限（MiB，0=默认 128MiB 约 4 万行，4..512 可配，-1=关闭）
+	DisableStickyScroll          bool   `toml:"disable_sticky_scroll,omitempty" json:"disableStickyScroll,omitempty"`                      // false=默认开启终端命令粘性吸顶与锚点定位
+	StickyScrollMaxLines         int    `toml:"sticky_scroll_max_lines,omitempty" json:"stickyScrollMaxLines,omitempty"`                   // 终端命令吸顶最大展示行数（1..5，默认 1）
+	DisableScrollbarCommandMarks bool   `toml:"disable_scrollbar_command_marks,omitempty" json:"disableScrollbarCommandMarks,omitempty"`   // false=默认在滚动条轨道绘制命令锚点刻度
 }
 
 // 终端回滚缓冲区默认与范围常量（MiB，libghostty 按需惰性分配页面，空终端不预占内存）
@@ -549,13 +552,37 @@ func (t TerminalConfig) NormalizedScrollbarTrack() string {
 	}
 }
 
+// StickyScrollEnabled 返回是否开启终端命令粘性吸顶（默认开启）。
+func (t TerminalConfig) StickyScrollEnabled() bool {
+	return !t.DisableStickyScroll
+}
+
+// EffectiveStickyScrollMaxLines 返回规范化后的终端命令吸顶最大行数（1..5，默认 1）。
+func (t TerminalConfig) EffectiveStickyScrollMaxLines() int {
+	if t.StickyScrollMaxLines <= 0 {
+		return 1
+	}
+	if t.StickyScrollMaxLines > 5 {
+		return 5
+	}
+	return t.StickyScrollMaxLines
+}
+
+// ScrollbarCommandMarksEnabled 返回是否在终端滚动条轨道绘制命令锚点总览刻度（默认开启）。
+func (t TerminalConfig) ScrollbarCommandMarksEnabled() bool {
+	return !t.DisableScrollbarCommandMarks
+}
+
 // ScrollbarFingerprint 返回终端滚动条配置的稳定指纹（供 ui.Themed 缓存复用，避免无关配置变更重建）。
 func (t TerminalConfig) ScrollbarFingerprint() string {
-	return fmt.Sprintf("%s|%d|%s|%s",
+	return fmt.Sprintf("%s|%d|%s|%s|%v|%v|%d",
 		t.NormalizedScrollbarMode(),
 		t.EffectiveScrollbarWidth(),
 		t.NormalizedScrollbarStyle(),
 		t.NormalizedScrollbarTrack(),
+		t.ScrollbarCommandMarksEnabled(),
+		t.StickyScrollEnabled(),
+		t.EffectiveStickyScrollMaxLines(),
 	)
 }
 
@@ -612,9 +639,9 @@ func (t TerminalConfig) CursorFingerprint() string {
 	return fmt.Sprintf("%s|%v", strings.ToLower(strings.TrimSpace(t.CursorStyle)), t.CursorNoBlink)
 }
 
-// InteractionFingerprint 返回终端对比度与划选复制配置指纹。
+// InteractionFingerprint 返回终端对比度、划选复制与滚轮速度倍率配置指纹。
 func (t TerminalConfig) InteractionFingerprint() string {
-	return fmt.Sprintf("%.2f|%v", t.MinimumContrast, t.CopyOnSelect)
+	return fmt.Sprintf("%.2f|%v|%08x", t.MinimumContrast, t.CopyOnSelect, math.Float32bits(t.EffectiveScrollMultiplier()))
 }
 
 // LoggingConfig 控制结构化日志落盘、轮转归档与崩溃报告保留策略
@@ -895,6 +922,7 @@ type Config struct {
 	EnvProjectDirs       []string                  `toml:"env_project_dirs,omitempty"`
 	IgnoredDoctorEnvVars []string                  `toml:"ignored_doctor_env_vars,omitempty"`
 	Terminal             TerminalConfig            `toml:"terminal"`
+	Editor               EditorConfig              `toml:"editor"`
 	Gateway              GatewayConfig             `toml:"gateway"`
 	Storage              StorageConfig             `toml:"storage"`
 	Logging              LoggingConfig             `toml:"logging"`
@@ -1001,6 +1029,7 @@ func DefaultConfig() Config {
 			ScrollbarStyle:         "rounded",
 			ScrollbarTrack:         "auto",
 		},
+		Editor: DefaultEditorConfig(),
 		Gateway: GatewayConfig{
 			Enabled:            false,
 			ListenAddr:         "127.0.0.1:18787",
@@ -1816,6 +1845,7 @@ func (c *Config) Normalize() {
 	c.SidebarMode = c.NormalizedSidebarMode()
 	c.FileIconTheme = c.NormalizedFileIconTheme()
 	c.UserRole = c.NormalizedUserRole()
+	c.Editor.Normalize()
 	c.Telemetry.UploadEndpoint = strings.TrimSpace(c.Telemetry.UploadEndpoint)
 	c.Telemetry.UploadToken = strings.TrimSpace(c.Telemetry.UploadToken)
 	if c.Telemetry.BatchSize <= 0 || c.Telemetry.BatchSize > 1000 {

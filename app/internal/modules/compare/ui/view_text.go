@@ -286,7 +286,7 @@ func (m *Module) renderTextSessionView(p uikit.Palette, tab *compareTab) {
 							ed = tab.rightEd
 						}
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
-							uikit.RenderEditorWithMinimap(ed, p, uikit.EditorMinimapOptions{Key: "cmp-editor-" + tab.ID + side})
+							uikit.RenderEditorWithMinimap(ed, p, uikit.EditorMinimapOptions{Key: "cmp-editor-" + tab.ID + side, SkipWhitespaceSync: true})
 							m.watchEditor(tab, ed, side)
 						})
 					}

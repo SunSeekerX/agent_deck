@@ -918,3 +918,345 @@ func TestArchGuardHoverShowMenuLifetime(t *testing.T) {
 		t.Fatalf("found %d hover-unmounted popover menu violations (moving mouse off row closes menu):\n%s", len(violations), strings.Join(violations, "\n"))
 	}
 }
+
+// TestArchGuardInputDialogsMaskLocked 永久守卫含输入/编辑控件的模态弹窗防误关红线：
+//  1. 除显式放行的只读速查/快速跳转面板外，任何 ui.Overlay 内（含同包辅助函数间接渲染）挂载输入或编辑器控件的弹窗
+//     必须完整接入 uikit.NewDialogMaskLock + BindBackdrop + BindPanel + RenderHint；
+//  2. 自动泛化匹配所有 *TextInput* / *TextArea* / *StyledInput* / *MultilineInput* / *SecretInput* / *FieldInput* / CodeEditor / editor.View，
+//     防止命名变体（如 RenderStyledInputSigDynamicPassword）或间接辅助函数绕过检测。
+func TestArchGuardInputDialogsMaskLocked(t *testing.T) {
+	pkgFiles := map[string][]*ast.File{}
+	var entries []internalGoFile
+	fset, files, err := loadInternalGoFiles()
+	if err != nil {
+		t.Fatalf("load internal go files: %v", err)
+	}
+	for _, entry := range files {
+		if entry.isTest || entry.parseErr != nil {
+			continue
+		}
+		entries = append(entries, entry)
+		pkgFiles[entry.pkgImport] = append(pkgFiles[entry.pkgImport], entry.file)
+	}
+
+	var violations []string
+	for _, entry := range entries {
+		violations = append(violations, auditInputDialogsMaskLocked(entry.relPath, entry.file, pkgFiles[entry.pkgImport], fset)...)
+	}
+	if len(violations) > 0 {
+		t.Fatalf("found %d input dialogs missing complete DialogMaskLock wiring:\n%s", len(violations), strings.Join(violations, "\n"))
+	}
+}
+
+func isDialogInputWidgetCall(call *ast.CallExpr) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	name := sel.Sel.Name
+	if pkg, ok := sel.X.(*ast.Ident); ok {
+		if pkg.Name == "editor" && (name == "New" || name == "View") {
+			return true
+		}
+		if pkg.Name == "ui" && (name == "Input" || name == "PasswordInput") {
+			return true
+		}
+	}
+	for _, token := range []string{"TextInput", "TextArea", "StyledInput", "MultilineInput", "SecretInput", "FieldInput", "CodeEditor"} {
+		if strings.Contains(name, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func dialogReceiverType(expr ast.Expr) string {
+	switch x := expr.(type) {
+	case *ast.Ident:
+		return x.Name
+	case *ast.StarExpr:
+		return dialogReceiverType(x.X)
+	case *ast.IndexExpr:
+		return dialogReceiverType(x.X)
+	case *ast.IndexListExpr:
+		return dialogReceiverType(x.X)
+	}
+	return ""
+}
+
+func dialogHelperName(expr ast.Expr) string {
+	switch fn := expr.(type) {
+	case *ast.Ident:
+		return fn.Name
+	case *ast.SelectorExpr:
+		id, ok := fn.X.(*ast.Ident)
+		if !ok || id.Obj == nil {
+			return ""
+		}
+		if field, ok := id.Obj.Decl.(*ast.Field); ok {
+			return dialogReceiverType(field.Type) + "." + fn.Sel.Name
+		}
+		if spec, ok := id.Obj.Decl.(*ast.ValueSpec); ok {
+			return dialogReceiverType(spec.Type) + "." + fn.Sel.Name
+		}
+	}
+	return ""
+}
+
+func auditInputDialogsMaskLocked(relPath string, file *ast.File, pkgFiles []*ast.File, fset *token.FileSet) []string {
+	allowedSearchPopups := map[string]bool{
+		"internal/drivers/terminal/theme/command_history_modal.go:RenderCommandHistoryModal": true,
+		"internal/modules/cmd_guide/ui/drawer.go:renderCommandGuideDrawer":                   true,
+		"internal/modules/code_workspace/ui/navigation.go:renderOutlineModal":                true,
+		"internal/modules/code_workspace/ui/view.go:renderQuickOpenModal":                    true,
+		"internal/modules/ssh/ui/view_ssh_pro_modals.go:renderSSHCommandPaletteContent":      true,
+		"internal/shell/overlays.go:renderSheetWithMask":                                     true,
+	}
+
+	// 索引同包所有函数/方法体，用于递归穿透同包辅助渲染函数（如 renderScheduleEditor）
+	pkgBodies := map[string]*ast.BlockStmt{}
+	for _, pf := range pkgFiles {
+		for _, decl := range pf.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			name := fd.Name.Name
+			if fd.Recv != nil {
+				name = dialogReceiverType(fd.Recv.List[0].Type) + "." + name
+			}
+			pkgBodies[name] = fd.Body
+		}
+	}
+
+	var violations []string
+	for _, decl := range file.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || fd.Body == nil {
+			continue
+		}
+		if allowedSearchPopups[relPath+":"+fd.Name.Name] {
+			continue
+		}
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) != 1 {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "Overlay" {
+				return true
+			}
+			pkgIdent, ok := sel.X.(*ast.Ident)
+			if !ok || pkgIdent.Name != "ui" {
+				return true
+			}
+
+			var hasInput bool
+			type bindings struct{ back, panel, hint bool }
+			locks := map[*ast.Object]*bindings{}
+			visited := map[*ast.BlockStmt]bool{}
+			var scanNode func(node ast.Node)
+			scanNode = func(node ast.Node) {
+				if node == nil {
+					return
+				}
+				ast.Inspect(node, func(sub ast.Node) bool {
+					if assign, ok := sub.(*ast.AssignStmt); ok && len(assign.Rhs) == 1 {
+						if init, ok := assign.Rhs[0].(*ast.CallExpr); ok {
+							if sel, ok := init.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "NewDialogMaskLock" {
+								if id, ok := assign.Lhs[0].(*ast.Ident); ok && id.Obj != nil {
+									locks[id.Obj] = &bindings{}
+								}
+							}
+						}
+					}
+					sc, ok := sub.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					if ssel, ok := sc.Fun.(*ast.SelectorExpr); ok {
+						switch ssel.Sel.Name {
+						case "Overlay":
+							if pkg, ok := ssel.X.(*ast.Ident); ok && pkg.Name == "ui" {
+								return false
+							}
+						case "BindBackdrop", "BindPanel", "RenderHint":
+							if id, ok := ssel.X.(*ast.Ident); ok {
+								if lock := locks[id.Obj]; lock != nil {
+									switch ssel.Sel.Name {
+									case "BindBackdrop":
+										lock.back = true
+									case "BindPanel":
+										lock.panel = true
+									case "RenderHint":
+										lock.hint = true
+									}
+								}
+							}
+						case "OnClick", "OnPointer", "OnSubmit", "OnDoubleClick", "OnPress", "OnKey", "OnTextKey",
+							"RenderPillButton", "RenderPrimaryAction", "RenderDangerAction", "RenderIconButton", "RenderToggleChip":
+							// 仅扫描视图渲染链，跳过按钮点击事件回调，避免把跳转/打开文件动作误判为弹窗内嵌编辑器
+							scanNode(ssel.X)
+							return false
+						}
+					}
+					if isDialogInputWidgetCall(sc) {
+						hasInput = true
+					}
+					if body := pkgBodies[dialogHelperName(sc.Fun)]; body != nil && !visited[body] {
+						visited[body] = true
+						scanNode(body)
+					}
+					return true
+				})
+			}
+			scanNode(call.Args[0])
+
+			if hasInput {
+				missing := []string{"uikit.NewDialogMaskLock", "BindBackdrop", "BindPanel", "RenderHint"}
+				for _, lock := range locks {
+					var gaps []string
+					if !lock.back {
+						gaps = append(gaps, "BindBackdrop")
+					}
+					if !lock.panel {
+						gaps = append(gaps, "BindPanel")
+					}
+					if !lock.hint {
+						gaps = append(gaps, "RenderHint")
+					}
+					if len(gaps) < len(missing) {
+						missing = gaps
+					}
+				}
+				if len(missing) > 0 {
+					pos := fset.Position(call.Pos()).String()
+					violations = append(violations, pos+" ("+fd.Name.Name+"): input dialog ui.Overlay missing "+strings.Join(missing, ", "))
+				}
+			}
+			return true
+		})
+	}
+	return violations
+}
+
+// TestArchGuardInputDialogsMaskLockedRejectsRegressions 自测输入弹窗遮罩门禁，确保三类漏检均会被可靠拦截。
+func TestArchGuardInputDialogsMaskLockedRejectsRegressions(t *testing.T) {
+	auditSrc := func(src string) []string {
+		t.Helper()
+		fset := token.NewFileSet()
+		pf, err := parser.ParseFile(fset, "sample_modal.go", src, 0)
+		if err != nil {
+			t.Fatalf("parse sample: %v", err)
+		}
+		return auditInputDialogsMaskLocked("internal/modules/demo/ui/sample_modal.go", pf, []*ast.File{pf}, fset)
+	}
+
+	t.Run("catches_dynamic_password_input_variant", func(t *testing.T) {
+		src := `package demo
+func renderA() {
+	ui.Overlay(func() {
+		uikit.RenderStyledInputSigDynamicPassword(p, "k", sig)
+	})
+}`
+		if got := auditSrc(src); len(got) != 1 {
+			t.Fatalf("expected 1 violation for RenderStyledInputSigDynamicPassword, got %v", got)
+		}
+	})
+
+	t.Run("catches_indirect_helper_input", func(t *testing.T) {
+		src := `package demo
+func renderOuter() {
+	ui.Overlay(func() {
+		renderInnerEditor()
+	})
+}
+func renderInnerEditor() {
+	ui.TextInputBase(sig)
+}`
+		if got := auditSrc(src); len(got) != 1 {
+			t.Fatalf("expected 1 violation for indirect helper input, got %v", got)
+		}
+	})
+
+	t.Run("catches_partial_wiring_missing_BindBackdrop", func(t *testing.T) {
+		src := `package demo
+func renderPartial() {
+	ui.Overlay(func() {
+		mask := uikit.NewDialogMaskLock("k", uikit.DialogMaskLockOptions{})
+		mask.RenderHint(p, 30)
+		mask.BindPanel(panel)
+		ui.TextInputBase(sig)
+	})
+}`
+		got := auditSrc(src)
+		if len(got) != 1 || !strings.Contains(got[0], "BindBackdrop") {
+			t.Fatalf("expected BindBackdrop violation, got %v", got)
+		}
+	})
+
+	for name, src := range map[string]string{
+		"nested_overlay": `package demo
+func render() {
+	ui.Overlay(func() {
+		ui.TextInputBase(sig)
+		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("inner", opts)
+			mask.BindBackdrop(back)
+			mask.BindPanel(panel)
+			mask.RenderHint(p, 30)
+		})
+	})
+}`,
+		"shadowed_mask": `package demo
+func render() {
+	ui.Overlay(func() {
+		ui.TextInputBase(sig)
+		mask := uikit.NewDialogMaskLock("outer", opts)
+		mask.BindBackdrop(back)
+		ui.Column().Children(func() {
+			mask := uikit.NewDialogMaskLock("other", opts)
+			mask.BindPanel(panel)
+			mask.RenderHint(p, 30)
+		})
+	})
+}`,
+		"same_method_name": `package demo
+type Editor struct{}
+type Other struct{}
+func (m *Editor) render() { ui.Overlay(func() { m.body() }) }
+func (m *Editor) body() { ui.TextInputBase(sig) }
+func (m *Other) body() {
+	mask := uikit.NewDialogMaskLock("unrelated", opts)
+	mask.BindBackdrop(back)
+	mask.BindPanel(panel)
+	mask.RenderHint(p, 30)
+}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := auditSrc(src); len(got) != 1 {
+				t.Fatalf("expected one unprotected input overlay, got %v", got)
+			}
+		})
+	}
+
+	t.Run("allows_complete_wiring", func(t *testing.T) {
+		src := `package demo
+func renderOK() {
+	ui.Overlay(func() {
+		mask := uikit.NewDialogMaskLock("k", uikit.DialogMaskLockOptions{})
+		mask.BindBackdrop(back)
+		mask.RenderHint(p, 30)
+		mask.BindPanel(panel)
+		renderInnerEditor()
+	})
+}
+func renderInnerEditor() {
+	uikit.RenderStyledInputSigDynamicPassword(p, "k", sig)
+}`
+		if got := auditSrc(src); len(got) != 0 {
+			t.Fatalf("expected 0 violations for complete wiring, got %v", got)
+		}
+	})
+}

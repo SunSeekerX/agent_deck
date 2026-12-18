@@ -1064,14 +1064,15 @@ func (m *Module) ToggleDebugTapForActive() bool {
 	} else {
 		lightTh, darkTh := m.resolveTerminalThemes()
 		term, err := terminal.New(terminal.Options{
-			Conn:          pipe,
-			NoExitMessage: true,
-			Font:          m.resolveTerminalFont(),
-			Theme:         lightTh,
-			DarkTheme:     darkTh,
-			Scrollback:    8 << 20,
-			Padding:       m.resolveTerminalPadding(),
-			PaddingColor:  terminal.PaddingExtend,
+			Conn:             pipe,
+			NoExitMessage:    true,
+			Font:             m.resolveTerminalFont(),
+			Theme:            lightTh,
+			DarkTheme:        darkTh,
+			Scrollback:       8 << 20,
+			ScrollMultiplier: termtheme.ResolveScrollMultiplier(m.cfg().Terminal),
+			Padding:          m.resolveTerminalPadding(),
+			PaddingColor:     terminal.PaddingExtend,
 		})
 		if err != nil {
 			_ = pipe.Close()

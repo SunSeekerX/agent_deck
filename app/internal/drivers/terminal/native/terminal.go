@@ -26,6 +26,7 @@
 package terminal
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -534,6 +535,7 @@ type Terminal struct {
 	// prompt is guarded by mu too; shellDir is immutable after New and removed
 	// once the program exits, including a terminal closed before it starts.
 	prompt   promptTracker
+	osc633   osc633Parser
 	shellDir string
 
 	// clipForward are reads of the clipboard for a Mirror to pass on, with
@@ -592,6 +594,12 @@ type Terminal struct {
 	// find is the search, while one goes (Search).
 	find search
 
+	// Anchor highlight flash state (guarded by mu) and reactive viewport revision signal.
+	flashRow        int
+	flashUntil      time.Time
+	viewportRevOnce sync.Once
+	viewportRevSig  *ui.Signal[uint64]
+
 	// curTheme is the view's theme, for the program's questions; t.mu
 	// guards it. v is the view's state, on the main thread.
 	curTheme *Theme
@@ -617,7 +625,7 @@ func New(opts Options) (*Terminal, error) {
 		return nil, err
 	}
 	opts.Font.Features = append([]string(nil), opts.Font.Features...)
-	t := &Terminal{opts: opts, done: make(chan struct{})}
+	t := &Terminal{opts: opts, done: make(chan struct{}), flashRow: -1}
 	t.binds = keybinds(&opts)
 	t.size = gridSize{80, 24, 8, 16}
 	var err error
@@ -871,7 +879,11 @@ func (t *Terminal) write(p []byte) {
 			}
 		}
 		t.resetLeftModes()
-		t.term.Write(p)
+		t.osc633.write(p, func(chunk []byte) {
+			t.term.Write(chunk)
+		}, func(cmd string, suppressed bool) {
+			t.term.QueueExplicitCommand(cmd, suppressed)
+		})
 		ev, t.events = t.events, events{}
 		if ev.title {
 			title = t.term.Title()
@@ -1148,6 +1160,13 @@ func (t *Terminal) Snapshot() []byte {
 // Send sends data to the program as if typed.
 func (t *Terminal) Send(data []byte) {
 	if len(data) > 0 {
+		if bytes.IndexAny(data, "\r\n") >= 0 && data[0] != 0x1b {
+			t.mu.Lock()
+			if t.term != nil && !t.term.AltScreen() && !t.term.HasSemanticPrompts() {
+				t.term.RecordHeuristicCommand()
+			}
+			t.mu.Unlock()
+		}
 		t.in.push(append([]byte(nil), data...))
 	}
 }

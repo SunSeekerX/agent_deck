@@ -147,19 +147,25 @@ func (m *Module) renderCompareModal(p uikit.Palette) {
 		return md.Open
 	}, func() {
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("cmp-modal", uikit.DialogMaskLockOptions{
+				Busy: func() bool {
+					m.modalRev.Track()
+					return md.Busy
+				},
+				OnClose: m.modalRev.Action(func() {
+					md.Open = false
+				}),
+			})
 			back := ui.Box().Key("cmp-modal-back").Style(
 				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
 				s.Background(p.Backdrop), s.ZIndex(47), uikit.BackdropMotion,
 			)
-			back.OnClick(m.modalRev.Action(func() {
-				if !md.Busy {
-					md.Open = false
-				}
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 47)
 
 			safeTop := uikit.OverlaySafeTop(c)
 			wrap := ui.Column().Key("cmp-modal-wrap").Style(
-				s.Position(s.Absolute), s.Left(0), s.Top(safeTop), s.Right(0), s.Bottom(0),
+				s.Position(s.Absolute), s.Left(0), s.Top(safeTop), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve),
 				s.Align(s.Center), s.Justify(s.Center), s.Padding(12, 16), s.ZIndex(48),
 				uikit.ModalMotion,
 			).PassThrough(true)
@@ -170,9 +176,10 @@ func (m *Module) renderCompareModal(p uikit.Palette) {
 					modalW = 760
 				}
 				panel := ui.Column().Key("cmp-modal-panel").Selectable().Style(
-					s.Width(modalW), s.MaxWidth(920), s.MaxHeight(uikit.OverlayMaxHeightFunc(c, 620, 24)),
+					s.Width(modalW), s.MaxWidth(920), s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 620, 24)),
 					s.Overflow(s.Clip),
 				).Modal().Role(ui.RoleDialog).Label(title)
+				mask.BindPanel(panel)
 				uikit.StyleFloatingPanel(panel, p, 13, false)
 				panel.Children(func() {
 					// Header

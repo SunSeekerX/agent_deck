@@ -27,10 +27,13 @@ type paramDocKeys struct {
 
 var paramDocRegistry = map[string]paramDocKeys{
 	// Codex CLI (config.toml)
-	"model":                       {"t_agents_param_model_title", "t_agents_param_model_desc"},
-	"model_provider":              {"t_agents_param_model_provider_title", "t_agents_param_model_provider_desc"},
+	"model":                          {"t_agents_param_model_title", "t_agents_param_model_desc"},
+	"model_provider":                 {"t_agents_param_model_provider_title", "t_agents_param_model_provider_desc"},
 	"model_reasoning_effort":         {"t_agents_param_reasoning_effort_title", "t_agents_param_reasoning_effort_desc"},
+	"model_context_window":           {"t_agents_param_context_window_title", "t_agents_param_context_window_desc"},
 	"model_auto_compact_token_limit": {"t_agents_param_auto_compact_limit_title", "t_agents_param_auto_compact_limit_desc"},
+	"model_catalog_url":              {"t_agents_param_model_catalog_url_title", "t_agents_param_model_catalog_url_desc"},
+	"api_key_model_discovery":        {"t_agents_param_api_key_model_discovery_title", "t_agents_param_api_key_model_discovery_desc"},
 	"reasoning_effort":            {"t_agents_param_reasoning_effort_title", "t_agents_param_reasoning_effort_desc"},
 	"model_reasoning_summary":     {"t_agents_param_reasoning_summary_title", "t_agents_param_reasoning_summary_desc"},
 	"model_verbosity":             {"t_agents_param_verbosity_title", "t_agents_param_verbosity_desc"},

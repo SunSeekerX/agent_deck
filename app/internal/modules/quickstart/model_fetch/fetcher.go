@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -66,7 +65,11 @@ func FetchModels(ctx context.Context, req FetchRequest) (FetchResult, error) {
 	}
 
 	if req.ProbeCodex && req.Protocol == appcfg.ProtocolOpenAIResponses && baseURL != "" {
-		candidates = append([]string{registry.CodexCatalogProbeURL(strings.TrimRight(baseURL, "/")+"/models", registry.CodexCatalogVersion)}, candidates...)
+		version := strings.TrimPrefix(strings.TrimSpace(req.CodexVersion), "v")
+		if version == "" {
+			version = registry.CodexCatalogVersion
+		}
+		candidates = append([]string{registry.CodexCatalogProbeURL(strings.TrimRight(baseURL, "/")+"/models", version)}, candidates...)
 	}
 	timeout := req.Timeout
 	if timeout <= 0 {
@@ -97,6 +100,9 @@ func FetchModels(ctx context.Context, req FetchRequest) (FetchResult, error) {
 				res.BaseURL = baseURL
 				res.LatencyMs = int(time.Since(start).Milliseconds())
 				return res, nil
+			}
+			if errors.Is(ferr, registry.ErrModelsResponseTooLarge) {
+				return FetchResult{}, ferr
 			}
 			lastErr = ferr
 			if deadHost {
@@ -340,7 +346,7 @@ func fetchModelsFromURL(
 		req.Header.Set("User-Agent", "AgentDeck-ModelFetch/1.0")
 		codexProbe := proto == appcfg.ProtocolOpenAIResponses && req.URL.Query().Get("client_version") != ""
 		if codexProbe {
-			req.Header.Set("User-Agent", "codex_cli_rs/"+registry.CodexCatalogVersion)
+			req.Header.Set("User-Agent", "codex_cli_rs/"+req.URL.Query().Get("client_version"))
 		}
 		if proto == appcfg.ProtocolAnthropicMessages {
 			req.Header.Set("anthropic-version", "2023-06-01")
@@ -364,10 +370,10 @@ func fetchModelsFromURL(
 			deadHost := !tcpConnected.Load() && isTransportDeadHostError(err)
 			return FetchResult{}, 0, deadHost, fmt.Errorf("request failed: %s", redactSecret(err.Error(), apiKey))
 		}
-		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+		body, rerr := registry.ReadModelsResponse(resp.Body)
 		_ = resp.Body.Close()
 		if rerr != nil {
-			return FetchResult{}, resp.StatusCode, false, fmt.Errorf("read response failed: %w", rerr)
+			return FetchResult{}, resp.StatusCode, false, rerr
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -387,7 +393,14 @@ func fetchModelsFromURL(
 				u.RawQuery = q.Encode()
 				result.CodexCatalogURL = u.String()
 				for _, model := range models {
-					result.Models = append(result.Models, ModelInfo{ID: model.Slug, DisplayName: *model.Name, ContextWindow: int(model.ContextWindow)})
+					result.Models = append(result.Models, ModelInfo{
+						ID:                     model.Slug,
+						DisplayName:            *model.Name,
+						ContextWindow:          int(model.ContextWindow),
+						MaxContextWindow:       int(model.MaxContextWindow),
+						EffectiveWindowPercent: int(model.EffectivePercent()),
+						AutoCompactTokenLimit:  model.AutoCompactTokenLimit,
+					})
 				}
 				return result, resp.StatusCode, false, nil
 			}

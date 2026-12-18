@@ -54,12 +54,21 @@ func safeWorkspaceTerminalTitle(title, cmd string) string {
 	return title
 }
 
+func safeWorkspaceTerminalAutoTitle(title, cmd string) string {
+	t := safeWorkspaceTerminalTitle(title, cmd)
+	if t == "" {
+		return ""
+	}
+	cleaned, _ := termkit.StripElevatedTitlePrefixes(t, i18n.T("t_terminal_admin_prefix"))
+	return cleaned
+}
+
 func sanitizeWorkspaceTerminal(rec *codews.PersistedWorkspaceTerm, content bool) {
 	filter := func(command, title *string, tail, history *[]string, launch **codews.WorkspacePaneLaunch, elevated bool) {
 		if *launch != nil {
 			elevated = elevated || (*launch).Elevated
 		}
-		*title = safeWorkspaceTerminalTitle(*title, *command)
+		*title = safeWorkspaceTerminalAutoTitle(*title, *command)
 		sensitive := *command != "" && termkit.IsSensitiveCommand(*command)
 		if !content || elevated || sensitive {
 			if *command != "" || elevated {

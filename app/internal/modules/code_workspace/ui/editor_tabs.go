@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	appcfg "agent_deck/internal/core/config"
 	envscan "agent_deck/internal/core/env"
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
@@ -44,6 +45,11 @@ func (m *Module) setEditorTabMode(mode codews.EditorTabMode) {
 		return
 	}
 	m.codeWS.Data.EditorTabMode = mode
+	tabModeStr := "horizontal"
+	if mode == codews.EditorTabVertical {
+		tabModeStr = "vertical"
+	}
+	m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.TabMode = tabModeStr })
 	m.saveCodeWorkspaceAsync()
 	m.editorRev.Bump()
 }
@@ -455,6 +461,8 @@ func (m *Module) attachCodeTabContextMenu(btn ui.Element, tCopy *codeEditorTab) 
 		}
 		menu.Item(i18n.T("t_codews_tab_preview_mode_toggle")).Icon(uikit.MenuIconForSVG(uikit.IconEye)).Checked(!m.codeWS.Data.DisablePreviewTabs).OnClick(uikit.Action(func() {
 			m.codeWS.Data.DisablePreviewTabs = !m.codeWS.Data.DisablePreviewTabs
+			dis := m.codeWS.Data.DisablePreviewTabs
+			m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.DisablePreviewTabs = dis })
 			m.saveCodeWorkspaceAsync()
 			m.bumpEditorTabChange()
 		}))
@@ -595,6 +603,11 @@ func (m *Module) buildOpenTabsMenu(menu *ui.Menu) {
 			}
 			menu.Item(i18n.T("t_agents_raw_soft_wrap")).Icon(uikit.MenuIconForSVG(uikit.IconList)).Checked(curCopy.SoftWrap).OnClick(uikit.Action(func() {
 				curCopy.SoftWrap = !curCopy.SoftWrap
+				curCopy.UserOverrodeWrap = true
+				for _, st := range m.allStatesForTab(curCopy) {
+					st.SoftWrap = curCopy.SoftWrap
+					st.Refresh()
+				}
 				m.editorRev.Bump()
 			}))
 			menu.Item(i18n.T("t_editor_minimap_label")).Icon(uikit.MenuIconForSVG(uikit.IconLayers)).Checked(uikit.EditorMinimapVisible()).OnClick(uikit.Action(func() {

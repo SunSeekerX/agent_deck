@@ -308,7 +308,9 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 	regStable("ssh_import_modal", 43,
 		func() bool { return m.sshWS.importModal.Open },
 		func() bool {
-			_ = m.closeSSHImportModal()
+			if !m.closeSSHImportModal() {
+				uikit.TriggerDialogMaskShake("ssh_import_modal")
+			}
 			return true
 		},
 		m.renderSSHImportModal)
@@ -326,7 +328,14 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		m.renderSSHSettingsModal)
 	reg("ssh_key_vault_modal", 47,
 		func() bool { return m.sshWS.keyVaultModal.Open },
-		func() bool { m.sshWS.keyVaultModal.Open = false; return true },
+		func() bool {
+			if m.sshWS.keyVaultModal.Busy || m.sshWS.keyVaultModal.Deploying {
+				uikit.TriggerDialogMaskShake("ssh_key_vault_modal")
+				return true
+			}
+			m.sshWS.keyVaultModal.Open = false
+			return true
+		},
 		m.renderSSHKeyVaultModal)
 	reg("ssh_challenge_modal", 48,
 		func() bool { return m.sshWS.challengeModal.Open },
@@ -382,7 +391,14 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		m.renderSSHSFTPBookmarkModal)
 	reg("ssh_sftp_search_modal", 61,
 		func() bool { return m.sshWS.sftpSearchModal.Open },
-		func() bool { m.sshWS.sftpSearchModal.Open = false; return true },
+		func() bool {
+			if m.sshWS.sftpSearchModal.Loading {
+				uikit.TriggerDialogMaskShake("ssh_sftp_search_modal")
+				return true
+			}
+			m.sshWS.sftpSearchModal.Open = false
+			return true
+		},
 		m.renderSSHSFTPSearchModal)
 	reg("ssh_sftp_tail_modal", 62,
 		func() bool { return m.sshWS.sftpTailModal.Open },
@@ -390,17 +406,32 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		m.renderSSHSFTPTailModal)
 	reg("ssh_sftp_diff_modal", 63,
 		func() bool { return m.sshWS.sftpDiffModal.Open },
-		func() bool { m.sshWS.sftpDiffModal.Open = false; return true },
+		func() bool {
+			if m.sshWS.sftpDiffModal.Loading {
+				uikit.TriggerDialogMaskShake("ssh_sftp_diff_modal")
+				return true
+			}
+			m.sshWS.sftpDiffModal.Open = false
+			return true
+		},
 		m.renderSSHSFTPDiffModal)
 	reg("ssh_ext_edit_conflict_modal", 64,
 		func() bool { return m.sshWS.extEditConflictModal.Open },
-		func() bool { m.sshWS.extEditConflictModal.Open = false; return true },
+		func() bool {
+			if m.sshWS.extEditConflictModal.Busy {
+				uikit.TriggerDialogMaskShake("ssh_ext_edit_conflict_modal")
+				return true
+			}
+			m.sshWS.extEditConflictModal.Open = false
+			return true
+		},
 		m.renderSSHExtEditConflictModal)
 	reg("ssh_cluster_modal", 65,
 		func() bool { return m.sshWS.clusterModal.Open },
 		func() bool {
-			if m.sshWS.clusterModal.Running && m.sshWS.clusterModal.Cancel != nil {
-				m.sshWS.clusterModal.Cancel()
+			if m.sshWS.clusterModal.Running {
+				uikit.TriggerDialogMaskShake("ssh_cluster_modal")
+				return true
 			}
 			m.sshWS.clusterModal.Open = false
 			return true
@@ -421,9 +452,9 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 	reg("ssh_ai_copilot_modal", 69,
 		func() bool { return m.sshWS.aiCopilotModal.Open },
 		func() bool {
-			if m.sshWS.aiCopilotModal.Cancel != nil {
-				m.sshWS.aiCopilotModal.Cancel()
-				m.sshWS.aiCopilotModal.Cancel = nil
+			if m.sshWS.aiCopilotModal.Loading {
+				uikit.TriggerDialogMaskShake("ssh_ai_copilot_modal")
+				return true
 			}
 			m.sshWS.aiCopilotModal.Open = false
 			return true

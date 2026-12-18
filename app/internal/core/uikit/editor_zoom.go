@@ -95,13 +95,18 @@ func ResetEditorFontSize() (int, bool) {
 	return next, true
 }
 
-// EditorFontFor 根据当前编辑器字号与可选偏移生成 editor.Font（保持等宽字体栈与字重同步）。
+// EditorFontFor 根据当前编辑器字号、OpenType 编程连字与可选偏移生成 editor.Font（保持等宽字体栈与字重同步）。
 func EditorFontFor(p Palette, offset float32) editor.Font {
 	sz := float32(EditorFontSize()) + offset
 	if sz < 9 {
 		sz = 9
 	}
-	return editor.Font{Family: p.Mono(), Size: sz, Weight: p.MonoWeight()}
+	return editor.Font{
+		Family:   p.Mono(),
+		Size:     sz,
+		Weight:   p.MonoWeight(),
+		Features: CurrentEditorPrefs().EffectiveFontFeatures(),
+	}
 }
 
 func matchEditorZoomKey(mods ui.Modifiers, key ui.Key, code ui.KeyCode) (delta int, reset bool, matched bool) {
@@ -151,12 +156,42 @@ func AttachEditorFont(st *editor.State, p Palette, offset float32) {
 	AttachEditorFontWithInput(st, p, offset, nil)
 }
 
-// AttachEditorFontWithInput 在 AttachEditorFont 基础上兼容自定义 OnInput 处理器。
+// AttachEditorFontWithInput 在 AttachEditorFont 基础上兼容自定义 OnInput 处理器，
+// 并实时同步全局编辑器字体、连字、行高与基础交互偏好（零失焦就地刷新）。
 func AttachEditorFontWithInput(st *editor.State, p Palette, offset float32, customOnInput func(editor.InputEvent) bool) {
 	if st == nil {
 		return
 	}
-	st.Font = EditorFontFor(p, offset)
+	applyBase := func(first bool) bool {
+		prefs := CurrentEditorPrefs()
+		nextFont := EditorFontFor(p, offset)
+		nextLH := prefs.EffectiveLineHeight()
+		nextMargin := prefs.StateScrollMargin()
+		nextNoAutoClose := prefs.DisableAutoClose
+		nextNoExtComment := prefs.DisableExtendComments
+		nextNoActiveLine := prefs.DisableActiveLine
+		nextNoSBCarets := prefs.HideScrollbarCarets
+		nextMCMod := ParseEditorMultiCursorModifier(prefs.NormalizedMultiCursorModifier())
+		changed := first ||
+			st.Font != nextFont ||
+			st.LineHeight != nextLH ||
+			st.ScrollMargin != nextMargin ||
+			st.NoAutoClose != nextNoAutoClose ||
+			st.NoExtendCommentsAtEnd != nextNoExtComment ||
+			st.NoActiveLine != nextNoActiveLine ||
+			st.NoScrollbarCarets != nextNoSBCarets ||
+			st.MultiCursorModifier != nextMCMod
+		st.Font = nextFont
+		st.LineHeight = nextLH
+		st.ScrollMargin = nextMargin
+		st.NoAutoClose = nextNoAutoClose
+		st.NoExtendCommentsAtEnd = nextNoExtComment
+		st.NoActiveLine = nextNoActiveLine
+		st.NoScrollbarCarets = nextNoSBCarets
+		st.MultiCursorModifier = nextMCMod
+		return changed
+	}
+	applyBase(true)
 	if customOnInput == nil {
 		st.OnInput = HandleEditorZoomInput
 	} else {
@@ -169,25 +204,36 @@ func AttachEditorFontWithInput(st *editor.State, p Palette, offset float32, cust
 	}
 	ui.Effect(func() {
 		_ = EditorFontRev().Get()
-		next := EditorFontFor(p, offset)
-		if st.Font != next {
-			st.Font = next
+		_ = EditorPrefsRev().Get()
+		if applyBase(false) {
 			st.Refresh()
 		}
 	})
 }
 
-// AttachDiffFont 为 editor.DiffState 绑定共享编辑器字号就地同步，并在外层容器上拦截聚焦态缩放快捷键与 Ctrl+滚轮。
+// AttachDiffFont 为 editor.DiffState 绑定共享编辑器字号、连字、行高与 TabSize 就地同步，并在外层容器上拦截聚焦态缩放快捷键与 Ctrl+滚轮。
 func AttachDiffFont(ds *editor.DiffState, p Palette, offset float32, container ui.Element) {
 	if ds == nil {
 		return
 	}
-	ds.Font = EditorFontFor(p, offset)
+	applyDiff := func(first bool) bool {
+		prefs := CurrentEditorPrefs()
+		nextFont := EditorFontFor(p, offset)
+		nextLH := prefs.EffectiveLineHeight()
+		nextTab := prefs.EffectiveTabSize()
+		nextMCMod := ParseEditorMultiCursorModifier(prefs.NormalizedMultiCursorModifier())
+		changed := first || ds.Font != nextFont || ds.LineHeight != nextLH || ds.TabSize != nextTab || ds.MultiCursorModifier != nextMCMod
+		ds.Font = nextFont
+		ds.LineHeight = nextLH
+		ds.TabSize = nextTab
+		ds.MultiCursorModifier = nextMCMod
+		return changed
+	}
+	applyDiff(true)
 	ui.Effect(func() {
 		_ = EditorFontRev().Get()
-		next := EditorFontFor(p, offset)
-		if ds.Font != next {
-			ds.Font = next
+		_ = EditorPrefsRev().Get()
+		if applyDiff(false) {
 			ds.Refresh()
 		}
 	})

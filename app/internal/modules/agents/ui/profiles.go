@@ -22,26 +22,28 @@ import (
 
 // configProfileModalState 持有保存当前配置 / 新建上游配置 / 原地编辑已有方案弹窗状态。
 type configProfileModalState struct {
-	Open            bool
-	Mode            int    // 0=保存当前磁盘配置快照, 1=新建上游/中转配置方案
-	EditID          string // 空表示保存当前/新建上游；非空表示原地编辑已有方案
-	TargetProfileID string // 仅 Mode==0 且 EditID=="" 时生效：非空表示覆盖更新目标方案，空表示另存为新方案
-	AgentKey        string
-	Name            string
-	Note            string
-	BaseURL         string
-	APIKey          string
-	ShowAPIKey      bool
-	Model           string
-	FastModel       string
-	WireAPI         string
-	AuthMode        string
-	OfficialDefault bool
-	AuthEdited      bool
-	EditingActive   bool
-	BackupCurrent   bool
-	ApplyNow        bool
-	ErrMsg          string
+	Open                bool
+	Mode                int    // 0=保存当前磁盘配置快照, 1=新建上游/中转配置方案
+	EditID              string // 空表示保存当前/新建上游；非空表示原地编辑已有方案
+	TargetProfileID     string // 仅 Mode==0 且 EditID=="" 时生效：非空表示覆盖更新目标方案，空表示另存为新方案
+	AgentKey            string
+	Name                string
+	Note                string
+	BaseURL             string
+	APIKey              string
+	ShowAPIKey          bool
+	Model               string
+	FastModel           string
+	ModelContextWindow  string
+	ContextWindowEdited bool
+	WireAPI             string
+	AuthMode            string
+	OfficialDefault     bool
+	AuthEdited          bool
+	EditingActive       bool
+	BackupCurrent       bool
+	ApplyNow            bool
+	ErrMsg              string
 }
 
 func profileAgentIndexKey(envID, agentID string) string {
@@ -457,23 +459,25 @@ func (m *Module) openEditConfigProfileModal(ag registry.DiscoveredAgent, prof re
 	m.resetEndpointTools(&m.profileTools, ag.Key+":profile", vis.BaseURL, credURL, false)
 	m.profileTools.DefaultCredential = credURL == "" && m.profileModal.APIKey != ""
 	m.profileModal = configProfileModalState{
-		Open:            true,
-		Mode:            0,
-		EditID:          prof.ID,
-		TargetProfileID: "",
-		AgentKey:        ag.Key,
-		Name:            prof.Name,
-		Note:            prof.Note,
-		BaseURL:         vis.BaseURL,
-		APIKey:          vis.APIKey,
-		Model:           vis.Model,
-		FastModel:       vis.FastModel,
-		WireAPI:         vis.WireAPI,
-		AuthMode:        vis.AuthMode,
-		OfficialDefault: isOfficial,
-		AuthEdited:      false,
-		EditingActive:   isActive,
-		ApplyNow:        isActive,
+		Open:                true,
+		Mode:                0,
+		EditID:              prof.ID,
+		TargetProfileID:     "",
+		AgentKey:            ag.Key,
+		Name:                prof.Name,
+		Note:                prof.Note,
+		BaseURL:             vis.BaseURL,
+		APIKey:              vis.APIKey,
+		Model:               vis.Model,
+		FastModel:           vis.FastModel,
+		ModelContextWindow:  vis.ModelContextWindow,
+		ContextWindowEdited: false,
+		WireAPI:             vis.WireAPI,
+		AuthMode:            vis.AuthMode,
+		OfficialDefault:     isOfficial,
+		AuthEdited:          false,
+		EditingActive:       isActive,
+		ApplyNow:            isActive,
 	}
 	if !isOfficial && isAutoFetchableEndpoint(m.profileModal.BaseURL, m.profileModal.APIKey) {
 		m.scheduleAutoFetchModels(&m.profileTools, m.profileEndpointTarget(ag, nil), 0)
@@ -606,6 +610,9 @@ func (m *Module) commitAppliedProfileOutcomeLocked(ag registry.DiscoveredAgent, 
 			m.editorDrawer.HaikuModel = out.nextVisual.HaikuModel
 			m.editorDrawer.SubagentModel = out.nextVisual.SubagentModel
 			m.editorDrawer.ReasoningModel = out.nextVisual.ReasoningModel
+			m.editorDrawer.ModelContextWindow = out.nextVisual.ModelContextWindow
+			m.editorDrawer.SavedContextWindow = out.nextVisual.ModelContextWindow
+			m.editorDrawer.ContextWindowEdited = false
 			m.editorDrawer.AutoCompactThreshold = out.nextVisual.AutoCompactThreshold
 			m.editorDrawer.SavedAutoCompact = out.nextVisual.AutoCompactThreshold
 			m.editorDrawer.AutoCompactEdited = false
@@ -645,6 +652,21 @@ func (m *Module) submitConfigProfileModal() {
 	} else if name == "" {
 		m.profileModal.ErrMsg = i18n.T("t_err_profiles_name_required")
 		return
+	}
+
+	if hasAgent && isCodexAgentID(ag.Spec.ID) && m.profileModal.OfficialDefault && (isAddUpstream || editID != "" && m.profileModal.AuthEdited) {
+		if m.profileModal.AuthMode != "chatgpt" && strings.TrimSpace(m.profileModal.APIKey) == "" {
+			m.profileModal.ErrMsg = i18n.T("t_profiles_codex_auth_required")
+			return
+		}
+	}
+	if hasAgent && isCodexAgentID(ag.Spec.ID) && (isAddUpstream || editID != "" && m.profileModal.ContextWindowEdited) {
+		if cw := strings.TrimSpace(m.profileModal.ModelContextWindow); cw != "" {
+			if _, verr := registry.NormalizeCodexContextWindow(cw); verr != nil {
+				m.profileModal.ErrMsg = i18n.FormatError(verr)
+				return
+			}
+		}
 	}
 
 	if hasAgent && m.profileModal.ApplyNow && (editID != "" || isAddUpstream) {
@@ -902,16 +924,18 @@ func (m *Module) submitValidatedProfile(ag registry.DiscoveredAgent, hasAgent bo
 
 	if editID != "" {
 		input := registry.UpstreamProfileInput{
-			Name:            name,
-			Note:            note,
-			BaseURL:         strings.TrimSpace(modalSnap.BaseURL),
-			APIKey:          strings.TrimSpace(modalSnap.APIKey),
-			Model:           strings.TrimSpace(modalSnap.Model),
-			FastModel:       strings.TrimSpace(modalSnap.FastModel),
-			WireAPI:         strings.TrimSpace(modalSnap.WireAPI),
-			AuthMode:        strings.TrimSpace(modalSnap.AuthMode),
-			OfficialDefault: modalSnap.OfficialDefault,
-			AuthEdited:      modalSnap.AuthEdited,
+			Name:                name,
+			Note:                note,
+			BaseURL:             strings.TrimSpace(modalSnap.BaseURL),
+			APIKey:              strings.TrimSpace(modalSnap.APIKey),
+			Model:               strings.TrimSpace(modalSnap.Model),
+			FastModel:           strings.TrimSpace(modalSnap.FastModel),
+			ModelContextWindow:  strings.TrimSpace(modalSnap.ModelContextWindow),
+			ContextWindowEdited: modalSnap.ContextWindowEdited,
+			WireAPI:             strings.TrimSpace(modalSnap.WireAPI),
+			AuthMode:            strings.TrimSpace(modalSnap.AuthMode),
+			OfficialDefault:     modalSnap.OfficialDefault,
+			AuthEdited:          modalSnap.AuthEdited,
 		}
 		if res := m.profileTools.FetchResult; res != nil && registry.SameModelEndpoint(res.BaseURL, input.BaseURL) {
 			if res.IsCodexNativeCatalog {
@@ -972,16 +996,18 @@ func (m *Module) submitValidatedProfile(ag registry.DiscoveredAgent, hasAgent bo
 
 	if isAddUpstream {
 		input := registry.UpstreamProfileInput{
-			Name:            name,
-			Note:            note,
-			BaseURL:         strings.TrimSpace(modalSnap.BaseURL),
-			APIKey:          strings.TrimSpace(modalSnap.APIKey),
-			Model:           strings.TrimSpace(modalSnap.Model),
-			FastModel:       strings.TrimSpace(modalSnap.FastModel),
-			WireAPI:         strings.TrimSpace(modalSnap.WireAPI),
-			AuthMode:        strings.TrimSpace(modalSnap.AuthMode),
-			OfficialDefault: modalSnap.OfficialDefault,
-			AuthEdited:      true,
+			Name:                name,
+			Note:                note,
+			BaseURL:             strings.TrimSpace(modalSnap.BaseURL),
+			APIKey:              strings.TrimSpace(modalSnap.APIKey),
+			Model:               strings.TrimSpace(modalSnap.Model),
+			FastModel:           strings.TrimSpace(modalSnap.FastModel),
+			ModelContextWindow:  strings.TrimSpace(modalSnap.ModelContextWindow),
+			ContextWindowEdited: modalSnap.ContextWindowEdited || strings.TrimSpace(modalSnap.ModelContextWindow) != "",
+			WireAPI:             strings.TrimSpace(modalSnap.WireAPI),
+			AuthMode:            strings.TrimSpace(modalSnap.AuthMode),
+			OfficialDefault:     modalSnap.OfficialDefault,
+			AuthEdited:          true,
 		}
 		if res := m.profileTools.FetchResult; res != nil && registry.SameModelEndpoint(res.BaseURL, input.BaseURL) {
 			if res.IsCodexNativeCatalog {
@@ -1503,6 +1529,9 @@ func (m *Module) switchConfigProfileAsync(ag registry.DiscoveredAgent, prof regi
 					m.editorDrawer.HaikuModel = nextVisual.HaikuModel
 					m.editorDrawer.SubagentModel = nextVisual.SubagentModel
 					m.editorDrawer.ReasoningModel = nextVisual.ReasoningModel
+					m.editorDrawer.ModelContextWindow = nextVisual.ModelContextWindow
+					m.editorDrawer.SavedContextWindow = nextVisual.ModelContextWindow
+					m.editorDrawer.ContextWindowEdited = false
 					m.editorDrawer.AutoCompactThreshold = nextVisual.AutoCompactThreshold
 					m.editorDrawer.SavedAutoCompact = nextVisual.AutoCompactThreshold
 					m.editorDrawer.AutoCompactEdited = false
@@ -2087,10 +2116,15 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 		return m.profileModal.Open
 	}, func() {
 		ui.Overlay(func() {
+			c := ui.Current()
+			mask := uikit.NewDialogMaskLock("agents_profile_modal", uikit.DialogMaskLockOptions{
+				OnClose: m.modalRev.Action(func() {
+					m.closeProfileModal()
+				}),
+			})
 			back := ui.Box().Key("cfgprof-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(32), uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				m.closeProfileModal()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 32)
 
 			widthFn := func() float32 {
 				m.modalRev.Track()
@@ -2111,10 +2145,11 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 				return w
 			}
 
-			ui.Column().Key("cfgprof-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(ui.Current())), s.Right(0), s.Bottom(0), s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(33), uikit.EditorModalMotion).PassThrough(true).Children(func() {
-				panel := ui.Column().Key("cfgprof-panel").Selectable().Style(s.Width(widthFn), s.MaxWidth(s.Percent(100)), s.MaxHeight(uikit.OverlayMaxHeightFunc(ui.Current(), 720, 24)), s.Overflow(s.Clip)).
+			ui.Column().Key("cfgprof-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(33), uikit.EditorModalMotion).PassThrough(true).Children(func() {
+				panel := ui.Column().Key("cfgprof-panel").Selectable().Style(s.Width(widthFn), s.MaxWidth(s.Percent(100)), s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 720, 24)), s.Overflow(s.Clip)).
 					Modal().Role(ui.RoleDialog).Label(i18n.T("t_profiles_modal_title_save"))
 				styleAgentDialog(panel, p, 13)
+				mask.BindPanel(panel)
 				panel.Children(func() {
 					// 顶部标题栏（按模式/编辑态精准刷新）
 					ui.DynamicOn(func() [4]string {
@@ -2220,6 +2255,9 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 									officialSig := ui.NewSignal(m.profileModal.OfficialDefault)
 									codexAuthSig := ui.NewSignal(m.profileModal.AuthMode)
 									modelSig := uikit.BindString(&m.profileModal.Model, nil)
+									contextWindowSig := uikit.BindString(&m.profileModal.ModelContextWindow, func(string) {
+										m.profileModal.ContextWindowEdited = true
+									})
 									baseURLSig := uikit.BindString(&m.profileModal.BaseURL, func(v string) {
 										if strings.TrimSpace(v) != "" && m.profileModal.OfficialDefault {
 											m.profileModal.OfficialDefault = false
@@ -2251,6 +2289,9 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 										if modelSig.Peek() != m.profileModal.Model {
 											modelSig.Set(m.profileModal.Model)
 										}
+										if contextWindowSig.Peek() != m.profileModal.ModelContextWindow {
+											contextWindowSig.Set(m.profileModal.ModelContextWindow)
+										}
 									})
 
 									uikit.RenderFieldLabel(p, i18n.T("t_profiles_modal_presets_label"), "")
@@ -2258,6 +2299,10 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 										ui.DynamicOn(officialSig.Get, func(isOfficial bool) {
 											uikit.RenderToggleChip(p, "cfgprof-pre-official", i18n.T("t_profiles_modal_preset_official"), isOfficial, func() {
 												m.profileModal.OfficialDefault = true
+												if isCodexAgentID(ag.Spec.ID) {
+													m.profileModal.AuthMode = ""
+													codexAuthSig.Set("")
+												}
 												m.profileModal.ShowAPIKey = false
 												m.profileModal.BaseURL = ""
 												m.profileModal.APIKey = ""
@@ -2385,7 +2430,10 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 													{"none", "t_agents_auth_no_credentials"},
 												} {
 													ch := choice
-													active := curAuth == ch.mode || (ch.mode == "api_key" && curAuth == "")
+													if m.profileModal.OfficialDefault && ch.mode == "none" {
+														continue
+													}
+													active := curAuth == ch.mode || (ch.mode == "api_key" && (curAuth == "apikey" || curAuth == "" && !m.profileModal.OfficialDefault))
 													uikit.RenderToggleChip(p, "cfgprof-auth-"+ch.mode, i18n.T(ch.key), active, func() {
 														m.profileModal.ShowAPIKey = false
 														m.profileModal.AuthMode = ch.mode
@@ -2417,6 +2465,40 @@ func (m *Module) renderConfigProfileModal(p uikit.Palette) {
 											m.renderProfileNote(p)
 										})
 									})
+
+									if isCodexAgentID(ag.Spec.ID) {
+										ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+											uikit.RenderFieldLabel(p, i18n.T("t_agents_ctxwin_title"), "model_context_window")
+											ui.DynamicOn(func() [2]string {
+												return [2]string{strings.TrimSpace(contextWindowSig.Get()), strings.TrimSpace(modelSig.Get())}
+											}, func(pair [2]string) {
+												window := findFetchedModelWindow(&m.profileTools, pair[1])
+												ui.Row().Style(s.Gap(5), s.Wrap(true), s.Align(s.Center)).Children(func() {
+													for _, preset := range window.Presets() {
+														uikit.RenderToggleChip(p, "cfgprof-ctxwin-"+preset.ID, preset.Label, registry.CodexContextWindowPresetMatches(pair[0], preset.Value), func() {
+															m.profileModal.ModelContextWindow = preset.Value
+															m.profileModal.ContextWindowEdited = true
+															contextWindowSig.Set(preset.Value)
+															uikit.MarkScopedUpdate()
+														})
+													}
+												})
+												if window.MaxContextWindow == 0 {
+													ui.Text(i18n.T("t_agents_ctxwin_unknown")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.Warning))
+												}
+												if pair[0] != "" {
+													if _, verr := registry.NormalizeCodexContextWindow(pair[0]); verr != nil && m.profileModal.ContextWindowEdited {
+														ui.Text(i18n.FormatError(verr)).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.Danger))
+													} else if window.ExceedsStandardTier(pair[0]) {
+														ui.Text(i18n.T("t_agents_ctxwin_tier_warn")).Style(s.FontSize(p.FS(10)), s.TextColor(p.Warning))
+													}
+												}
+											})
+											ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
+												renderStyledInputSig(p, "cfgprof-ctxwin", contextWindowSig, i18n.T("t_agents_ctxwin_input_ph"), i18n.T("t_agents_ctxwin_input_aria"), false)
+											})
+										})
+									}
 
 									ui.Column().Style(s.Gap(6), s.Padding(8, 10), s.Radius(8), s.Background(p.SurfaceSub)).Children(func() {
 										if !isEdit {

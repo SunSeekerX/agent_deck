@@ -466,6 +466,13 @@ func (m *Module) renderSetupDrawer(p uikit.Palette) {
 		return m.setupDrawerOpen && !m.settingsPending()
 	}, func() {
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("as-setup", uikit.DialogMaskLockOptions{
+				Busy: func() bool {
+					m.drawerRev.Track()
+					return m.saving
+				},
+				OnClose: uikit.Action(m.closeSetupDrawer),
+			})
 			back := ui.Box().Key("as-setup-back").Style(
 				s.Position(s.Absolute),
 				s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
@@ -473,7 +480,8 @@ func (m *Module) renderSetupDrawer(p uikit.Palette) {
 				s.ZIndex(34),
 				uikit.BackdropMotion,
 			)
-			back.OnClick(uikit.Action(m.closeSetupDrawer))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 34)
 
 			panelBg := p.Drawer
 			if panelBg.A == 0 {
@@ -483,17 +491,18 @@ func (m *Module) renderSetupDrawer(p uikit.Palette) {
 			panel := ui.Column().Key("as-setup-panel").Role(ui.RoleDialog).Label(tr("service_drawer_title")).Selectable().Style(
 				s.Position(s.Absolute),
 				s.Top(uikit.OverlaySafeTop(c)),
-				s.Bottom(0),
+				s.Bottom(uikit.DialogMaskHintReserve),
 				s.InsetEnd(0),
 				drawerWidthAttr(c, 540),
 				s.ZIndex(35),
 				s.Background(panelBg),
 				s.BorderColor(p.Border),
-				s.BorderWidth(s.Pad(1, 0, 0, 1).Logical()),
-				s.Radius(12, 0, 0, 0),
+				s.BorderWidth(s.Pad(1, 0, 1, 1).Logical()),
+				s.Radius(12, 0, 0, 12),
 				s.Shadow(s.BoxShadow{X: -6, Y: 0, Blur: 22, Spread: 0, Color: p.ShadowDrawer}),
 				m.drawerMotion(),
 			)
+			mask.BindPanel(panel)
 			panel.Children(func() {
 				// Header bar.
 				ui.Row().Style(

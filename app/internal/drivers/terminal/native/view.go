@@ -184,7 +184,7 @@ func cursorOf(shape int) style.CursorShape {
 func (t *Terminal) viewOf(c *ui.Context) *view {
 	v := t.v
 	if v == nil {
-		v = &view{t: t}
+		v = &view{t: t, flashRow: -1}
 		v.shaped.init(4096)
 		t.v = v
 	}
@@ -197,6 +197,9 @@ func (t *Terminal) viewOf(c *ui.Context) *view {
 	v.blinkStart = c.Now()
 	v.box, v.pscale, v.size = ui.Rect{}, 0, [2]float32{}
 	v.lines = v.lines[:0]
+	v.flashRow = -1
+	v.shownOverlay.flashRow = -1
+	v.hasViewportKey = false
 	draw := v.invalidate
 	t.draw.Store(&draw)
 	return v
@@ -321,8 +324,12 @@ type view struct {
 	// shows after a second if it does not end.
 	heldAt time.Time
 	// The timers the view waits on: the cursor's blink, a synchronized
-	// update's second, the autoscroll's tick and the search's next step.
-	blinkTimer, holdTimer, tickTimer, searchTimer func()
+	// update's second, the autoscroll's tick, the search's next step and
+	// the anchor jump flash.
+	blinkTimer, holdTimer, tickTimer, searchTimer, flashTimer func()
+	flashRow                                                  int
+	lastViewportKey                                           stickyViewportKey
+	hasViewportKey                                            bool
 	// selecting tells that the primary button selects; reporting that a
 	// press went to the program, which gets the release too.
 	selecting, reporting bool
@@ -413,7 +420,7 @@ func (v *view) invalidate() {
 
 // stopTimers stops what the view waits on.
 func (v *view) stopTimers() {
-	for _, stop := range []*func(){&v.blinkTimer, &v.holdTimer, &v.tickTimer, &v.searchTimer} {
+	for _, stop := range []*func(){&v.blinkTimer, &v.holdTimer, &v.tickTimer, &v.searchTimer, &v.flashTimer} {
 		if *stop != nil {
 			(*stop)()
 			*stop = nil
@@ -653,6 +660,16 @@ type overlayLook struct {
 	show, hovered, dragging bool
 	fg, bg                  vt.RGB
 	cellW, cellH            int
+	flashRow                int
+}
+
+type stickyViewportKey struct {
+	alt       bool
+	atBottom  bool
+	offset    uint64
+	total     uint64
+	height    uint64
+	anchorGen uint64
 }
 
 // update lays the grid out in the view's box, reads what changed of the
@@ -703,6 +720,20 @@ func (v *view) update(now time.Time, all bool) {
 		t.rs.BeginUpdate(t.term)
 	}
 	v.scrollbar = t.term.Scrollbar()
+	altScreen := t.term.AltScreen()
+	atBottom := t.term.AtBottom()
+	anchorGen := t.term.PromptAnchorGen()
+	flashRow := -1
+	var flashRem time.Duration
+	if t.flashRow >= 0 && !t.flashUntil.IsZero() {
+		if rem := time.Until(t.flashUntil); rem > 0 {
+			flashRow = t.flashRow
+			flashRem = rem
+		} else {
+			t.flashRow = -1
+			t.flashUntil = time.Time{}
+		}
+	}
 	contrast := t.opts.MinimumContrast
 	tc, tr := t.term.Size()
 	oldMatches := append(v.shownMatches[:0], v.matches...)
@@ -796,10 +827,17 @@ func (v *view) update(now time.Time, all bool) {
 		v.shownImages = append(v.shownImages[:0], v.images...)
 		v.shownVirtual = nv
 	}
+	v.flashRow = flashRow
+	if flashRow >= 0 && flashRem > 0 {
+		v.after(&v.flashTimer, flashRem+16*time.Millisecond)
+	} else {
+		v.cancel(&v.flashTimer)
+	}
 	ol := overlayLook{
 		preedit: v.preedit, caret: v.preeditCaret, cursor: [2]int{v.cursor.X, v.cursor.Y}, bar: v.scrollbar,
 		show: v.inView || v.barHeld, hovered: v.barHover, dragging: v.barHeld,
 		fg: v.colors.Foreground, bg: v.colors.Background, cellW: v.cellW, cellH: v.cellH,
+		flashRow: v.flashRow,
 	}
 	if !v.focused {
 		ol.preedit = ""
@@ -810,6 +848,19 @@ func (v *view) update(now time.Time, all bool) {
 	}
 	if all || prev == nil {
 		v.root.Repaint()
+	}
+	vk := stickyViewportKey{
+		alt:       altScreen,
+		atBottom:  atBottom,
+		offset:    v.scrollbar.Offset,
+		total:     v.scrollbar.Total,
+		height:    v.scrollbar.Len,
+		anchorGen: anchorGen,
+	}
+	if !v.hasViewportKey || vk != v.lastViewportKey {
+		v.hasViewportKey = true
+		v.lastViewportKey = vk
+		t.bumpViewportRev()
 	}
 }
 
@@ -1526,6 +1577,11 @@ func (v *view) encodeKey(k vt.KeyEvent, press bool) bool {
 	}
 	if len(b) == 0 {
 		return false
+	}
+	if press && k.Key == vt.KeyEnter && k.Mods == 0 {
+		if !t.term.AltScreen() && !t.term.HasSemanticPrompts() {
+			t.term.RecordHeuristicCommand()
+		}
 	}
 	t.in.push(append([]byte(nil), b...))
 	if press {

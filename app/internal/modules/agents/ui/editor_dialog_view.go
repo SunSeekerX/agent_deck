@@ -99,6 +99,15 @@ type editorBasicChipsKey struct {
 	authMode string
 }
 
+type editorContextWindowKey struct {
+	agentKey    string
+	current     string
+	initial     string
+	compactCur  string
+	model       string
+	fetchResPtr *endpointFetchResult
+}
+
 type editorAutoCompactKey struct {
 	agentKey string
 	envKind  envscan.Kind
@@ -217,13 +226,24 @@ func (m *Module) renderEditorDrawer(p uikit.Palette) {
 
 		ui.Overlay(func() {
 			// 注意：MyGo 1.0 仅对 ui.Overlay 直接一级子元素触发 Enter/Exit 动效，禁止在外层再套无动效包装 Box！
+			mask := uikit.NewDialogMaskLock("agents_editor_drawer", uikit.DialogMaskLockOptions{
+				OnClose: m.editorRev.Action(func() {
+					m.CloseEditorDrawer()
+					if m.editorDrawer.Open {
+						uikit.TriggerDialogMaskShake("agents_editor_drawer")
+					}
+				}),
+				Busy: func() bool {
+					m.editorRev.Track()
+					return m.editorDrawer.Saving || m.editorDrawer.Loading
+				},
+			})
 			back := ui.Box().Key("agent-editor-backdrop").Style(
 				style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0),
 				style.Background(p.Backdrop), style.ZIndex(20), uikit.BackdropMotion,
 			)
-			back.OnClick(m.editorRev.Action(func() {
-				m.CloseEditorDrawer()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 20)
 
 			drawerTitle := i18n.Tf("t_agents_drawer_title", i18n.Args{"name": ag.Spec.Name})
 			if m.editorDrawer.RemoteMode {
@@ -231,7 +251,7 @@ func (m *Module) renderEditorDrawer(p uikit.Palette) {
 			}
 
 			// 使用直接一级 Overlay 全屏 Flex 居中容器挂接 EditorModalMotion，确保在开发态 Inspector 停靠、
-			// 任意显示缩放与窗口尺寸下始终严格居中，同时对称预留顶栏安全区避免遮挡原生关闭按钮。
+			// 任意显示缩放与窗口尺寸下始终严格居中，同时对称预留顶栏安全区与底部遮罩提示留空。
 			padV := max(float32(48), uikit.OverlaySafeTop(ui.Current())+2)
 			ui.Column().Key("agent-editor-center-wrap").Style(
 				style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0),
@@ -250,6 +270,7 @@ func (m *Module) renderEditorDrawer(p uikit.Palette) {
 					return m.editorDrawer.Saving
 				})
 				styleAgentDialog(panel, p, 14)
+				mask.BindPanel(panel)
 
 				panel.Children(func() {
 					// 1. 顶栏 + 子页签 + 文件切换药丸 + 外部变更/校验警告
@@ -558,7 +579,7 @@ func (m *Module) renderEditorVisualWorkspace(p uikit.Palette, winSize ui.Reader[
 						profileCount:  profCnt,
 						accountCount:  accCnt,
 						mapRuleCount:  ruleCnt,
-						basicDirty:    m.editorDrawer.hasAutoCompactChanges(),
+						basicDirty:    m.editorDrawer.hasAutoCompactChanges() || m.editorDrawer.hasContextWindowChanges(),
 						paramsDirty:   m.editorDrawer.ParamsDirty,
 					}
 				}, func(tk editorVisualTOCKey) {
@@ -727,6 +748,9 @@ func (m *Module) renderEditorVisualBasicSection(p uikit.Palette, ag registry.Dis
 	modelSig := m.bindEditorBasicField(&m.editorDrawer.Model, nil)
 	fastModelSig := m.bindEditorBasicField(&m.editorDrawer.FastModel, nil)
 	wireAPISig := m.bindEditorBasicField(&m.editorDrawer.WireAPI, nil)
+	contextWindowSig := m.bindEditorBasicField(&m.editorDrawer.ModelContextWindow, func(string) {
+		m.editorDrawer.ContextWindowEdited = true
+	})
 	compactSig := m.bindEditorBasicField(&m.editorDrawer.AutoCompactThreshold, func(string) {
 		m.editorDrawer.AutoCompactEdited = true
 	})
@@ -772,6 +796,9 @@ func (m *Module) renderEditorVisualBasicSection(p uikit.Palette, ag registry.Dis
 		}
 		if compactSig.Peek() != m.editorDrawer.AutoCompactThreshold {
 			compactSig.Set(m.editorDrawer.AutoCompactThreshold)
+		}
+		if contextWindowSig.Peek() != m.editorDrawer.ModelContextWindow {
+			contextWindowSig.Set(m.editorDrawer.ModelContextWindow)
 		}
 	})
 
@@ -1004,6 +1031,223 @@ func (m *Module) renderEditorVisualBasicSection(p uikit.Palette, ag registry.Dis
 
 	// 6. 自动压缩阈值设置与推荐预设挡位（按驱动能力注册表按需渲染，三态高光 + 一键还原）
 	m.renderEditorAutoCompactCard(p, ag, compactSig)
+
+	// 7. Codex 上下文窗口上限覆盖（联动在线目录能力与自动压缩阈值冲突告警）
+	m.renderEditorCodexContextWindowCard(p, ag, contextWindowSig, compactSig, modelSig)
+}
+
+func (m *Module) renderEditorCodexContextWindowCard(p uikit.Palette, ag registry.DiscoveredAgent, contextWindowSig, compactSig, modelSig *ui.Signal[string]) {
+	if !isCodexAgentID(ag.Spec.ID) {
+		return
+	}
+
+	evalState := func(current, saved string) (dirty, nonDefault, invalid bool) {
+		value := strings.TrimSpace(current)
+		dirty = value != strings.TrimSpace(saved)
+		_, err := registry.NormalizeCodexContextWindow(value)
+		return dirty, value != "", dirty && err != nil
+	}
+	contextKey := func() editorContextWindowKey {
+		m.editorRev.Track()
+		return editorContextWindowKey{
+			agentKey:    ag.Key,
+			current:     strings.TrimSpace(contextWindowSig.Get()),
+			initial:     strings.TrimSpace(m.editorDrawer.SavedContextWindow),
+			compactCur:  strings.TrimSpace(compactSig.Get()),
+			model:       strings.TrimSpace(modelSig.Get()),
+			fetchResPtr: m.editorTools.FetchResult,
+		}
+	}
+
+	ui.Row().Key("ed-ctxwin-card").Style(
+		style.Width(style.Fill),
+		style.Radius(10),
+		style.Overflow(style.Clip),
+		style.BorderWidth(1),
+		style.Background(func() style.Color {
+			m.editorRev.Track()
+			dirty, nonDefault, invalid := evalState(contextWindowSig.Get(), m.editorDrawer.SavedContextWindow)
+			switch {
+			case invalid:
+				return p.DangerSoft
+			case dirty:
+				return p.WarningSoft
+			case nonDefault:
+				return p.AccentSoft
+			default:
+				return p.Card
+			}
+		}),
+		style.BorderColor(func() style.Color {
+			m.editorRev.Track()
+			dirty, nonDefault, invalid := evalState(contextWindowSig.Get(), m.editorDrawer.SavedContextWindow)
+			switch {
+			case invalid:
+				return p.Danger.Alpha(0.42)
+			case dirty:
+				return p.Warning.Alpha(0.42)
+			case nonDefault:
+				return p.AccentBorder
+			default:
+				return p.Border
+			}
+		}),
+	).Children(func() {
+		ui.Box().Style(
+			style.Width(3),
+			style.Height(style.Fill),
+			style.NoShrink(true),
+			style.Background(func() style.Color {
+				m.editorRev.Track()
+				dirty, nonDefault, invalid := evalState(contextWindowSig.Get(), m.editorDrawer.SavedContextWindow)
+				switch {
+				case invalid:
+					return p.Danger
+				case dirty:
+					return p.Warning
+				case nonDefault:
+					return p.Accent
+				default:
+					return style.Color{}
+				}
+			}),
+		)
+
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Padding(10, 12), style.Gap(8)).Children(func() {
+			ui.DynamicOn(contextKey, func(ck editorContextWindowKey) {
+				dirty, nonDefault, invalid := evalState(ck.current, ck.initial)
+				window := findFetchedModelWindow(&m.editorTools, ck.model)
+
+				ui.Column().Style(style.Width(style.Fill), style.Gap(7)).Children(func() {
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+						ui.Icon(uikit.IconLayers).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Accent), style.NoShrink(true))
+						ui.Text(i18n.T("t_agents_ctxwin_title")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+						ui.Box().Style(
+							style.Padding(1.5, 6), style.Radius(5), style.Background(p.SurfaceSub),
+							style.BorderWidth(1), style.BorderColor(p.Divider), style.NoShrink(true),
+						).Direction(ui.LeftToRight).Children(func() {
+							ui.Text("model_context_window").Style(
+								style.FontSize(p.FS(10)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())),
+								style.TextColor(p.TextSecondary), style.SingleLine(true),
+							)
+						})
+						uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, i18n.T("t_agents_compact_storage_config"))
+						ui.Spacer()
+						if invalid {
+							uikit.RenderBadge(p, p.Danger.Alpha(0.18), p.Danger, i18n.T("t_agents_compact_state_invalid"))
+						}
+						switch {
+						case dirty:
+							uikit.RenderPillButton(p, "ed-ctxwin-revert", uikit.IconRefresh, i18n.T("t_agents_compact_pending_revert"), false, func() {
+								initVal := m.editorDrawer.SavedContextWindow
+								m.editorDrawer.ModelContextWindow = initVal
+								m.editorDrawer.ContextWindowEdited = true
+								contextWindowSig.Set(initVal)
+								m.bumpEditor()
+							})
+						case !invalid && nonDefault:
+							dispVal := ck.current
+							if parsed, ok := registry.ParseCodexContextWindowInt(ck.current); ok {
+								if usable := window.Usable(ck.current); usable > 0 {
+									dispVal = registry.FormatCodexTokensShort(usable) + " (" + registry.FormatCodexTokensShort(parsed) + ")"
+								}
+							}
+							uikit.RenderBadge(p, p.Card, p.Accent, i18n.Tf("t_agents_ctxwin_state_custom", i18n.Args{"value": dispVal}))
+						case !invalid:
+							uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.T("t_agents_ctxwin_state_catalog"))
+						}
+					})
+
+					if window.MaxContextWindow == 0 {
+						ui.Text(i18n.T("t_agents_ctxwin_unknown")).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.Warning))
+					} else if window.MaxContextWindow > window.Resolve("") {
+						ui.Text(i18n.Tf("t_agents_ctxwin_catalog_unlock_hint", i18n.Args{
+							"defUsable": registry.FormatCodexTokensShort(window.DefaultUsableWindow()),
+							"maxUsable": registry.FormatCodexTokensShort(window.MaxUsableWindow()),
+							"maxRaw":    registry.FormatCodexTokensShort(window.MaxContextWindow),
+						})).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.Accent))
+					} else {
+						ui.Text(i18n.Tf("t_agents_ctxwin_catalog_fixed_hint", i18n.Args{
+							"defUsable": registry.FormatCodexTokensShort(window.DefaultUsableWindow()),
+							"defRaw":    registry.FormatCodexTokensShort(window.Resolve("")),
+						})).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted))
+					}
+
+					ui.Row().Style(style.Width(style.Fill), style.Gap(5), style.Wrap(true), style.Align(style.Center)).Children(func() {
+						ui.Text(i18n.T("t_agents_ctxwin_presets_label")).Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.NoShrink(true))
+						for _, preset := range window.Presets() {
+							uikit.RenderToggleChip(p, "ed-ctxwin-pre-"+preset.ID, preset.Label, registry.CodexContextWindowPresetMatches(ck.current, preset.Value), func() {
+								m.editorDrawer.ModelContextWindow = preset.Value
+								m.editorDrawer.ContextWindowEdited = true
+								contextWindowSig.Set(preset.Value)
+								m.bumpEditor()
+							})
+						}
+					})
+				})
+			})
+
+			ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+				ui.Box().Style(style.Grow(1), style.MinWidth(0)).Direction(ui.LeftToRight).Children(func() {
+					renderStyledInputSig(p, "ed-ctxwin", contextWindowSig, i18n.T("t_agents_ctxwin_input_ph"), i18n.T("t_agents_ctxwin_input_aria"), false)
+				})
+				ui.Show(func() bool { return strings.TrimSpace(contextWindowSig.Get()) != "" }, func() {
+					uikit.RenderPillButton(p, "ed-ctxwin-clear", uikit.IconRefresh, i18n.T("t_agents_compact_reset_default"), false, func() {
+						m.editorDrawer.ModelContextWindow = ""
+						m.editorDrawer.ContextWindowEdited = true
+						contextWindowSig.Set("")
+						m.bumpEditor()
+					})
+				})
+			})
+
+			ui.DynamicOn(contextKey, func(ck editorContextWindowKey) {
+				window := findFetchedModelWindow(&m.editorTools, ck.model)
+				if _, valErr := registry.NormalizeCodexContextWindow(ck.current); valErr != nil && ck.current != ck.initial {
+					ui.Row().Style(style.Width(style.Fill), style.Gap(5), style.Align(style.Center)).Children(func() {
+						ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(12.5, 12.5), style.TextColor(p.Danger), style.NoShrink(true))
+						ui.Text(i18n.FormatError(valErr)).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.Danger), style.Grow(1))
+					})
+					return
+				}
+				if window.CompactConflict(ck.current, ck.compactCur) {
+					winLabel := registry.FormatCodexTokensShort(window.Resolve(ck.current))
+					compactLabel := ck.compactCur
+					if compactLabel == "" {
+						compactLabel = registry.FormatCodexTokensShort(window.DefaultCompactLimit(ck.current))
+					}
+					ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
+						ui.Row().Style(style.Width(style.Fill), style.Gap(5), style.Align(style.Center)).Children(func() {
+							ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(12.5, 12.5), style.TextColor(p.Warning), style.NoShrink(true))
+							ui.Text(i18n.Tf("t_agents_ctxwin_compact_conflict", i18n.Args{
+								"compact": compactLabel,
+								"window":  winLabel,
+							})).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.Warning), style.Grow(1))
+						})
+						if ck.compactCur != "" {
+							uikit.RenderPillButton(p, "ed-ctxwin-clear-compact", uikit.IconRefresh, i18n.T("t_agents_ctxwin_compact_clear_btn"), false, func() {
+								m.editorDrawer.AutoCompactThreshold = ""
+								m.editorDrawer.AutoCompactEdited = true
+								compactSig.Set("")
+								m.bumpEditor()
+							})
+						}
+					})
+				}
+				if window.AutoCompactTokenLimit != nil && window.Resolve(ck.current) > 0 {
+					ui.Text(i18n.Tf("t_agents_ctxwin_catalog_compact", i18n.Args{"limit": registry.FormatCodexTokensShort(window.DefaultCompactLimit(ck.current))})).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted))
+				}
+				if window.ExceedsStandardTier(ck.current) {
+					ui.Row().Style(style.Width(style.Fill), style.Gap(5), style.Align(style.Center)).Children(func() {
+						ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(12, 12), style.TextColor(p.Warning), style.NoShrink(true))
+						ui.Text(i18n.T("t_agents_ctxwin_tier_warn")).Style(style.FontSize(p.FS(10)), style.TextColor(p.Warning), style.Grow(1))
+					})
+				}
+			})
+
+			ui.Text(i18n.T("t_agents_ctxwin_note")).Style(style.FontSize(p.FS(10)), style.TextColor(p.TextMuted))
+		})
+	})
 }
 
 func (m *Module) renderEditorAutoCompactCard(p uikit.Palette, ag registry.DiscoveredAgent, compactSig *ui.Signal[string]) {

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/telemetry"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
@@ -32,6 +33,8 @@ func ensureTabVimState(tab *codeEditorTab) *codews.VimState {
 // ToggleVimMode enables or disables built-in Vim modal editing across all editor tabs (persisted).
 func (m *Module) ToggleVimMode() {
 	m.codeWS.Data.VimModeEnabled = !m.codeWS.Data.VimModeEnabled
+	vimOn := m.codeWS.Data.VimModeEnabled
+	m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.VimMode = vimOn })
 	for _, tab := range m.codeWS.Tabs {
 		if tab == nil {
 			continue
@@ -40,13 +43,9 @@ func (m *Module) ToggleVimMode() {
 			v := ensureTabVimState(tab)
 			v.ResetToNormal()
 		}
-		if tab.State != nil {
-			m.syncTabVimAppearance(tab, tab.State)
-			tab.State.Refresh()
-		}
-		if tab.SecondaryState != nil {
-			m.syncTabVimAppearance(tab, tab.SecondaryState)
-			tab.SecondaryState.Refresh()
+		for _, st := range m.allStatesForTab(tab) {
+			m.syncTabVimAppearance(tab, st)
+			st.Refresh()
 		}
 	}
 	m.saveCodeWorkspaceAsync()
@@ -66,7 +65,7 @@ func (m *Module) syncTabVimAppearance(tab *codeEditorTab, st *editor.State) {
 		return
 	}
 	if !m.codeWS.Data.VimModeEnabled {
-		st.CursorShape = editor.CursorBar
+		st.CursorShape = uikit.ParseEditorCursorShape(m.editorCfg().NormalizedCursorShape())
 		st.NoInputMethod = false
 		return
 	}
@@ -472,55 +471,8 @@ func (m *Module) applyTabEditorConfig(tab *codeEditorTab) {
 	if tab == nil || tab.Untitled || tab.IsBinary || tab.TooLarge || m.codeWS.Data.DisableEditorConfig || codews.IsRemoteSSHURI(tab.Path) {
 		return
 	}
-	applyProps := func(props codews.EditorConfigProps) {
-		if m.codeWS.Data.DisableEditorConfig {
-			return
-		}
-		tab.EditorConfig = props
-		if !props.Matched {
-			return
-		}
-		if !tab.HasDefaultIndent && tab.State != nil {
-			tab.DefaultIndent = tab.State.Indent
-			tab.DefaultTabSize = tab.State.TabSize
-			tab.HasDefaultIndent = true
-		}
-		applyToState := func(st *editor.State) {
-			if st == nil {
-				return
-			}
-			switch props.IndentStyle {
-			case "tab":
-				st.Indent = editor.IndentTabs
-			case "space":
-				st.Indent = editor.IndentSpaces
-			}
-			if props.IndentSize > 0 {
-				st.TabSize = props.IndentSize
-			} else if props.TabWidth > 0 {
-				st.TabSize = props.TabWidth
-			}
-			if len(m.codeWS.Data.EditorRulers) == 0 && props.MaxLineLength > 0 {
-				st.WrapGuides = []int{props.MaxLineLength}
-			}
-			st.Refresh()
-		}
-		applyToState(tab.State)
-		applyToState(tab.SecondaryState)
-		if entry := m.codeWS.EditorTearOuts[canonicalTabPathKey(tab.Path)]; entry != nil && entry.State != nil {
-			applyToState(entry.State)
-		}
-		if props.EndOfLine != "" && !tab.UserOverrodeEOL && tab.DiskContent == "" {
-			tab.LineEnding = props.EndOfLine
-		}
-		if props.Charset != "" && !tab.UserOverrodeEncoding && tab.DiskContent == "" {
-			tab.Encoding = props.Charset
-		}
-		m.editorRev.Bump()
-	}
-
 	if !m.shouldRunWorkspaceIOAsync() {
-		applyProps(codews.ResolveEditorConfig(tab.Path))
+		m.applyResolvedEditorConfig(tab, codews.ResolveEditorConfig(tab.Path))
 		return
 	}
 	filePath := tab.Path
@@ -528,12 +480,49 @@ func (m *Module) applyTabEditorConfig(tab *codeEditorTab) {
 	go func() {
 		props := codews.ResolveEditorConfig(filePath)
 		m.updateUI(func() {
-			if m.quitting || tab.LoadGen != loadGen || m.codeWS.Data.DisableEditorConfig {
+			if m.quitting || tab.LoadGen != loadGen || tab.Path != filePath || m.codeWS.Data.DisableEditorConfig {
 				return
 			}
-			applyProps(props)
+			m.applyResolvedEditorConfig(tab, props)
 		})
 	}()
+}
+
+func editorIndentForFile(prefs appcfg.EditorConfig, props codews.EditorConfigProps) (editor.IndentStyle, int) {
+	indent := uikit.ParseEditorIndentStyle(prefs.IndentStyle)
+	switch props.IndentStyle {
+	case "tab":
+		indent = editor.IndentTabs
+	case "space":
+		indent = editor.IndentSpaces
+	}
+	size := props.IndentSize
+	if size == 0 {
+		size = props.TabWidth
+	}
+	if size == 0 {
+		size = prefs.TabSize
+	}
+	return indent, size
+}
+
+func (m *Module) applyResolvedEditorConfig(tab *codeEditorTab, props codews.EditorConfigProps) {
+	if m.codeWS.Data.DisableEditorConfig {
+		props = codews.EditorConfigProps{}
+	}
+	tab.EditorConfig = props
+	indent, size := editorIndentForFile(m.editorCfg(), props)
+	for _, st := range m.allStatesForTab(tab) {
+		if !tab.UserOverrodeIndent {
+			st.Indent, st.TabSize = indent, size
+		}
+		st.WrapGuides = m.effectiveWrapGuidesForTab(tab)
+		st.Refresh()
+	}
+	if tab.DiskContent == "" {
+		tab.LineEnding, tab.Encoding = m.effectiveSaveFormatOverrides(tab, tab.LineEnding, tab.Encoding)
+	}
+	m.editorRev.Bump()
 }
 
 // effectiveSaveFormatOverrides returns the EOL and encoding to apply on save, honoring .editorconfig
@@ -556,15 +545,20 @@ func (m *Module) effectiveSaveFormatOverrides(tab *codeEditorTab, curEOL, curEnc
 func (m *Module) effectiveSaveCleanupFlags(tab *codeEditorTab) (trimTrailing, insertFinalNewline bool) {
 	trimTrailing = m.codeWS.Data.TrimTrailingOnSave
 	insertFinalNewline = m.codeWS.Data.InsertNewlineOnSave
-	if tab != nil && !m.codeWS.Data.DisableEditorConfig && tab.EditorConfig.Matched {
-		if tab.EditorConfig.HasTrimTrailing {
-			trimTrailing = tab.EditorConfig.TrimTrailingWhitespace
-		}
-		if tab.EditorConfig.HasInsertFinalNewline {
-			insertFinalNewline = tab.EditorConfig.InsertFinalNewline
-		}
+	if tab != nil && !m.codeWS.Data.DisableEditorConfig {
+		return saveCleanupFlags(tab.EditorConfig, trimTrailing, insertFinalNewline)
 	}
 	return trimTrailing, insertFinalNewline
+}
+
+func saveCleanupFlags(props codews.EditorConfigProps, trim, newline bool) (bool, bool) {
+	if props.HasTrimTrailing {
+		trim = props.TrimTrailingWhitespace
+	}
+	if props.HasInsertFinalNewline {
+		newline = props.InsertFinalNewline
+	}
+	return trim, newline
 }
 
 // =============================================================================
@@ -584,47 +578,51 @@ func (m *Module) SetMultiCursorModifier(mod string) {
 	} else {
 		m.codeWS.Data.MultiCursorModifier = "alt"
 	}
+	val := m.codeWS.Data.MultiCursorModifier
+	m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.MultiCursorModifier = val })
 	m.syncAllEditorViewOptions()
 	m.saveCodeWorkspaceAsync()
 	m.editorRev.Bump()
 }
 
 func (m *Module) effectiveWrapGuidesForTab(tab *codeEditorTab) []int {
-	if len(m.codeWS.Data.EditorRulers) > 0 {
-		return slices.Clone(m.codeWS.Data.EditorRulers)
-	}
 	if tab != nil && !m.codeWS.Data.DisableEditorConfig && tab.EditorConfig.Matched && tab.EditorConfig.MaxLineLength > 0 {
 		return []int{tab.EditorConfig.MaxLineLength}
+	}
+	if len(m.codeWS.Data.EditorRulers) > 0 {
+		return slices.Clone(m.codeWS.Data.EditorRulers)
 	}
 	return nil
 }
 
 func (m *Module) ToggleEditorConfigEnabled() {
 	m.codeWS.Data.DisableEditorConfig = !m.codeWS.Data.DisableEditorConfig
+	dis := m.codeWS.Data.DisableEditorConfig
+	m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.DisableEditorConfig = dis })
 	for _, tab := range m.codeWS.Tabs {
 		if tab == nil {
 			continue
 		}
 		if m.codeWS.Data.DisableEditorConfig {
 			tab.EditorConfig = codews.EditorConfigProps{}
+			ec := m.editorCfg()
 			restoreState := func(st *editor.State) {
 				if st == nil {
 					return
 				}
-				if tab.HasDefaultIndent {
-					st.Indent = tab.DefaultIndent
-					st.TabSize = tab.DefaultTabSize
-				} else {
-					st.Indent = 0
-					st.TabSize = 0
+				// Respect explicit per-tab manual indent overrides when disabling .editorconfig.
+				if !tab.UserOverrodeIndent {
+					st.Indent = uikit.ParseEditorIndentStyle(ec.NormalizedIndentStyle())
+					st.TabSize = ec.EffectiveTabSize()
+					tab.DefaultIndent = st.Indent
+					tab.DefaultTabSize = st.TabSize
+					tab.HasDefaultIndent = true
 				}
 				m.applyEditorViewOptionsToState(tab, st)
 				st.Refresh()
 			}
-			restoreState(tab.State)
-			restoreState(tab.SecondaryState)
-			if entry := m.codeWS.EditorTearOuts[canonicalTabPathKey(tab.Path)]; entry != nil && entry.State != nil {
-				restoreState(entry.State)
+			for _, st := range m.allStatesForTab(tab) {
+				restoreState(st)
 			}
 		} else {
 			m.applyTabEditorConfig(tab)
@@ -636,12 +634,16 @@ func (m *Module) ToggleEditorConfigEnabled() {
 
 func (m *Module) ToggleEmmetEnabled() {
 	m.codeWS.Data.DisableEmmet = !m.codeWS.Data.DisableEmmet
+	dis := m.codeWS.Data.DisableEmmet
+	m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.DisableEmmet = dis })
 	m.saveCodeWorkspaceAsync()
 	m.editorRev.Bump()
 }
 
 func (m *Module) ToggleSnippetsEnabled() {
 	m.codeWS.Data.DisableSnippets = !m.codeWS.Data.DisableSnippets
+	dis := m.codeWS.Data.DisableSnippets
+	m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.DisableSnippets = dis })
 	m.saveCodeWorkspaceAsync()
 	m.editorRev.Bump()
 }

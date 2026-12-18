@@ -126,10 +126,12 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if !m.ws.PreviewModal.Open {
 				return false
 			}
-			if !m.ws.Cleaning {
-				m.ws.PreviewModal.Open = false
-				m.modalRev.Bump()
+			if m.ws.Cleaning {
+				uikit.TriggerDialogMaskShake("cleaner.preview_modal")
+				return true
 			}
+			m.ws.PreviewModal.Open = false
+			m.modalRev.Bump()
 			return true
 		},
 		Render: m.renderPreviewModal,

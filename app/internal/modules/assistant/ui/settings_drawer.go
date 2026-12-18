@@ -633,6 +633,13 @@ func (m *Module) renderSettingsDrawer(p uikit.Palette) {
 		return m.settingsDrawerOpen && !m.settingsPending()
 	}, func() {
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("as-cfg", uikit.DialogMaskLockOptions{
+				Busy: func() bool {
+					m.drawerRev.Track()
+					return m.memorySaving
+				},
+				OnClose: uikit.Action(m.closeSettingsDrawer),
+			})
 			back := ui.Box().Key("as-cfg-back").Style(
 				s.Position(s.Absolute),
 				s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
@@ -640,7 +647,8 @@ func (m *Module) renderSettingsDrawer(p uikit.Palette) {
 				s.ZIndex(33),
 				uikit.BackdropMotion,
 			)
-			back.OnClick(uikit.Action(m.closeSettingsDrawer))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 33)
 
 			panelBg := p.Drawer
 			if panelBg.A == 0 {
@@ -650,17 +658,18 @@ func (m *Module) renderSettingsDrawer(p uikit.Palette) {
 			panel := ui.Column().Key("as-cfg-panel").Role(ui.RoleDialog).Label(tr("cfg_title")).Selectable().Style(
 				s.Position(s.Absolute),
 				s.Top(uikit.OverlaySafeTop(c)),
-				s.Bottom(0),
+				s.Bottom(uikit.DialogMaskHintReserve),
 				s.InsetEnd(0),
 				drawerWidthAttr(c, 540),
 				s.ZIndex(34),
 				s.Background(panelBg),
 				s.BorderColor(p.Border),
-				s.BorderWidth(s.Pad(1, 0, 0, 1).Logical()),
-				s.Radius(12, 0, 0, 0),
+				s.BorderWidth(s.Pad(1, 0, 1, 1).Logical()),
+				s.Radius(12, 0, 0, 12),
 				s.Shadow(s.BoxShadow{X: -6, Y: 0, Blur: 22, Spread: 0, Color: p.ShadowDrawer}),
 				m.drawerMotion(),
 			)
+			mask.BindPanel(panel)
 			panel.Children(func() {
 				// 1. Header.
 				ui.Row().Style(

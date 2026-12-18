@@ -195,6 +195,21 @@ func TestTerminalAdvancedNormalizationAndClamping(t *testing.T) {
 		t.Fatalf("ScrollMultiplier=+Inf want 1.0, got %v", got)
 	}
 
+	// InteractionFingerprint must preserve exact float32 precision for ScrollMultiplier
+	// (e.g. 0.999 -> 1.0 must not collide under 2-decimal rounding) while matching canonicalized defaults/clamps.
+	fpBase := TerminalConfig{MinimumContrast: 3.5, CopyOnSelect: false, ScrollMultiplier: 1.0}.InteractionFingerprint()
+	fpFast := TerminalConfig{MinimumContrast: 3.5, CopyOnSelect: false, ScrollMultiplier: 2.0}.InteractionFingerprint()
+	fpNearOne := TerminalConfig{MinimumContrast: 3.5, CopyOnSelect: false, ScrollMultiplier: 0.999}.InteractionFingerprint()
+	fpPrevULP := TerminalConfig{MinimumContrast: 3.5, CopyOnSelect: false, ScrollMultiplier: math.Nextafter32(1.0, 0)}.InteractionFingerprint()
+	fpZeroDefault := TerminalConfig{MinimumContrast: 3.5, CopyOnSelect: false, ScrollMultiplier: 0}.InteractionFingerprint()
+	if fpBase == fpFast || fpBase == fpNearOne || fpBase == fpPrevULP {
+		t.Fatalf("InteractionFingerprint collided across distinct ScrollMultiplier values: base=%q near=%q prevULP=%q fast=%q",
+			fpBase, fpNearOne, fpPrevULP, fpFast)
+	}
+	if fpBase != fpZeroDefault {
+		t.Fatalf("InteractionFingerprint mismatch for equivalent default ScrollMultiplier: base=%q zero=%q", fpBase, fpZeroDefault)
+	}
+
 	// SafeURISchemes deduplication and sanitization.
 	tc.SafeURISchemes = []string{" HTTPS: ", "http", "ssh", "HTTP", "  "}
 	if got := tc.EffectiveSafeURISchemes(); !reflect.DeepEqual(got, []string{"https", "http", "ssh"}) {

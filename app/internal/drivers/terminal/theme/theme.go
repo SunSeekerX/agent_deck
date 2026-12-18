@@ -287,6 +287,16 @@ func (c *Cache) Invalidate() {
 	c.dark = nil
 }
 
+// ResolveScrollMultiplier 将配置中的滚轮速度倍率（0.25..5.0，默认 1.0）转换为原生终端的
+// Precision（触控板倍率）与 Discrete（每格行数，3 对应 1.0x 系统默认滚轮行数）。
+func ResolveScrollMultiplier(tc appcfg.TerminalConfig) terminal.ScrollMultiplier {
+	mult := tc.EffectiveScrollMultiplier()
+	return terminal.ScrollMultiplier{
+		Precision: mult,
+		Discrete:  3 * mult,
+	}
+}
+
 // BoostNativeDragAutoscroll 为历史兼容空操作：原生 terminal.View 已内置对齐 Windows Terminal
 // 的二次距离加速 + 持续按住加速自动滚动，不再需要外部高频强制 Repaint。
 func BoostNativeDragAutoscroll(_ ui.Element) {}

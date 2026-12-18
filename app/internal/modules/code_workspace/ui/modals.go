@@ -23,28 +23,31 @@ func (m *Module) renderWorkspaceImportModal(p uikit.Palette) {
 			filterRev := ui.NewSignal[uint64](0)
 			im := &m.codeWS.ImportModal
 
-			back := ui.Box().Key("cws-imp-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(37), uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				if !im.Committing {
+			mask := uikit.NewDialogMaskLock("cws-imp", uikit.DialogMaskLockOptions{
+				Busy: func() bool {
+					m.modalRev.Track()
+					return im.Committing
+				},
+				OnClose: uikit.Action(func() {
 					im.Open = false
 					m.bumpOverlayVisibility()
-				}
-			}))
+				}),
+			})
+			back := ui.Box().Key("cws-imp-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(37), uikit.BackdropMotion)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 37)
 
 			winSz := c.Size().Peek()
-			winW, winH := winSz.Width, winSz.Height
+			winW := winSz.Width
 			modalW := m.coreModalWidth(700, 60)
 			if winW > 0 && winW-36 < modalW {
 				modalW = max(float32(360), winW-36)
 			}
-			maxH := float32(650)
-			if winH > 0 && winH-48 < maxH {
-				maxH = max(float32(360), winH-48)
-			}
 
-			ui.Column().Key("cws-imp-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(38), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("cws-imp-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(38), uikit.ModalMotion).PassThrough(true).Children(func() {
 
-				panel := ui.Column().Key("cws-imp-panel").Selectable().Style(s.Width(modalW), s.MaxHeight(maxH), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_codews_import_modal_title"))
+				panel := ui.Column().Key("cws-imp-panel").Selectable().Style(s.Width(modalW), s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 650, 24)), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_codews_import_modal_title"))
+				mask.BindPanel(panel)
 				uikit.StyleFloatingPanel(panel, p, 13, false)
 
 				panel.OnFileDragOver(func(over bool) {
@@ -722,20 +725,28 @@ func (m *Module) renderWorkspaceCreateModal(p uikit.Palette) {
 		return m.codeWS.CreateModal.Open
 	}, func() {
 		ui.Overlay(func() {
+			c := ui.Current()
 			cm := &m.codeWS.CreateModal
 			nameRev := ui.NewSignal[uint64](0)
 
-			back := ui.Box().Key("cws-new-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(38), uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				if !cm.Busy {
+			mask := uikit.NewDialogMaskLock("cws-new", uikit.DialogMaskLockOptions{
+				Busy: func() bool {
+					m.modalRev.Track()
+					return cm.Busy
+				},
+				OnClose: uikit.Action(func() {
 					cm.Open = false
 					m.bumpOverlayVisibility()
-				}
-			}))
+				}),
+			})
+			back := ui.Box().Key("cws-new-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(38), uikit.BackdropMotion)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 38)
 
-			ui.Column().Key("cws-new-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("cws-new-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
 
 				panel := ui.Column().Key("cws-new-panel").Selectable().Style(s.Width(m.coreModalWidth(460, 40)), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_codews_create_modal_title"))
+				mask.BindPanel(panel)
 				uikit.StyleFloatingPanel(panel, p, 13, false)
 
 				panel.Children(func() {
@@ -862,17 +873,23 @@ func (m *Module) renderWorkspaceRenameFolderModal(p uikit.Palette) {
 		return m.codeWS.RenameModal.Open
 	}, func() {
 		ui.Overlay(func() {
+			c := ui.Current()
 			rm := &m.codeWS.RenameModal
 
+			mask := uikit.NewDialogMaskLock("cws-ren", uikit.DialogMaskLockOptions{
+				OnClose: uikit.Action(func() {
+					rm.Open = false
+					m.bumpOverlayVisibility()
+				}),
+			})
 			back := ui.Box().Key("cws-ren-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(39), uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				rm.Open = false
-				m.bumpOverlayVisibility()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 39)
 
-			ui.Column().Key("cws-ren-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(40), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("cws-ren-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(40), uikit.ModalMotion).PassThrough(true).Children(func() {
 
 				panel := ui.Column().Key("cws-ren-panel").Selectable().Style(s.Width(m.coreModalWidth(420, 30)), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_codews_rename_modal_title"))
+				mask.BindPanel(panel)
 				uikit.StyleFloatingPanel(panel, p, 13, false)
 
 				panel.Children(func() {

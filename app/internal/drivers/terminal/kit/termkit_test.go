@@ -791,3 +791,77 @@ func TestMergeWTFragmentProfilesDeduplicatesWSLAndRespectsHidden(t *testing.T) {
 		t.Fatalf("unexpected merged WSL distros: %+v", merged)
 	}
 }
+
+func TestElevatedTerminalTitleStrippingAndIdempotency(t *testing.T) {
+	t.Parallel()
+
+	zhAdmin := string([]rune{0x7ba1, 0x7406, 0x5458, ' ', 0x00b7, ' '})
+	zhOS := string([]rune{0x7ba1, 0x7406, 0x5458, ':'})
+
+	// 1. Multi-layer polluted elevated prefix stripped completely regardless of depth or locale mix.
+	polluted := strings.Repeat(zhAdmin, 6) + "Admin \u00b7 " + zhOS + " Windows PowerShell"
+	cleaned, elevated := StripElevatedTitlePrefixes(polluted, zhAdmin)
+	if !elevated || cleaned != "Windows PowerShell" {
+		t.Fatalf("StripElevatedTitlePrefixes(%q) = (%q, %v), want (%q, true)", polluted, cleaned, elevated, "Windows PowerShell")
+	}
+
+	// 2. Non-elevated titles containing "Admin" word without prefix separator remain untouched.
+	plain, isElev := StripElevatedTitlePrefixes("Admin Console", "Admin \u00b7 ")
+	if isElev || plain != "Admin Console" {
+		t.Fatalf("StripElevatedTitlePrefixes plain = (%q, %v), want (%q, false)", plain, isElev, "Admin Console")
+	}
+
+	// 3. Repeated save/restore cycles with elevated powershell.exe OSC title stay strictly idempotent.
+	fallback := "Windows PowerShell"
+	rawOSC := zhOS + ` C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
+	for round := 0; round < 8; round++ {
+		title := FriendlyTerminalTitle(rawOSC, fallback, zhAdmin)
+		want := zhAdmin + "Windows PowerShell"
+		if title != want {
+			t.Fatalf("round %d: FriendlyTerminalTitle = %q, want %q", round, title, want)
+		}
+		// Even if previous rendered title is fed back as fallback, prefix must never stack.
+		fallback = title
+	}
+
+	// 4. Legacy multi-prefixed title self-heals to a single prefix for current locale.
+	if got := FriendlyTerminalTitle(strings.Repeat(zhAdmin, 5)+"npm run dev", "PowerShell", "Admin \u00b7 "); got != "Admin \u00b7 npm run dev" {
+		t.Fatalf("cross-locale self-heal = %q, want %q", got, "Admin \u00b7 npm run dev")
+	}
+
+	// 5. Non-elevated OSC powershell.exe ignores any stale elevated prefix on fallback.
+	if got := FriendlyTerminalTitle(`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, zhAdmin+"Windows PowerShell", zhAdmin); got != "Windows PowerShell" {
+		t.Fatalf("non-elevated exe fallback = %q, want %q", got, "Windows PowerShell")
+	}
+}
+
+func TestRedactSensitiveCommandDisplay(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		// Single-token bare secret pasted into terminal must never leak full key.
+		{"sk-proj-1234567890abcdef1234", "***"},
+		{"ghp_1234567890abcdef1234567890", "***"},
+		// Single-token or first-token URL with embedded credentials must never leak.
+		{"https://admin:supersecret@api.example.com/v1", "***"},
+		{"https://admin:supersecret@api.example.com/v1 --retry", "***"},
+		{"sk-proj-1234567890abcdef1234 extra-arg", "***"},
+		// Leading-space ignorespace privacy command must be fully redacted.
+		{"  echo my-private-note", "***"},
+		// Normal command with sensitive flag keeps short command name only.
+		{"curl -H 'Authorization: Bearer sk-1234567890abcdef' https://api.example.com", "curl ***"},
+		{"export OPENAI_API_KEY=sk-1234567890abcdef", "export ***"},
+		// Safe env assignment keeps identifier key only.
+		{"OPENAI_API_KEY=sk-1234567890abcdef npm run dev", "OPENAI_API_KEY=***"},
+		// Normal command passes through untouched.
+		{"npm run dev", "npm run dev"},
+	}
+	for _, tc := range cases {
+		if got := RedactSensitiveCommandDisplay(tc.raw); got != tc.want {
+			t.Fatalf("RedactSensitiveCommandDisplay(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}

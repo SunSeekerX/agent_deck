@@ -54,6 +54,10 @@ func (m *Module) TearOutEditorTab(tabPath string, pinned, atCursor bool) error {
 		SoftWrap: tab.SoftWrap,
 		ReadOnly: tab.ReadOnly || tab.TruncatedPreview,
 	}
+	if tab.State != nil {
+		st.Indent = tab.State.Indent
+		st.TabSize = tab.State.TabSize
+	}
 	m.configureCodeEditorState(tab, st, false)
 	m.applyTabMergeConflictDecorations(tab, st)
 
@@ -420,8 +424,9 @@ func (m *Module) renderEditorTearOutWindow(entry *editorTearOutEntry) {
 			path     string
 		}) {
 			uikit.RenderEditorWithMinimap(entry.State, pInit, uikit.EditorMinimapOptions{
-				Key:       fmt.Sprintf("cws-eto-ed-%s-%p", ek.path, ek.buf),
-				EditorRef: &entry.Handle,
+				Key:                 fmt.Sprintf("cws-eto-ed-%s-%p", ek.path, ek.buf),
+				EditorRef:           &entry.Handle,
+				SkipAutoGlobalPrefs: true,
 				OnFocusChange: func(focused bool) {
 					if !focused && entry.Tab != nil {
 						m.maybeAutoSaveTabOnFocusLoss(entry.Tab)

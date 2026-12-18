@@ -11,6 +11,50 @@ import (
 	"agent_deck/internal/kit/formats"
 )
 
+func TestCodexProfileWindowIsolation(t *testing.T) {
+	for _, id := range []string{"codex", "codex_desktop"} {
+		t.Run(id, func(t *testing.T) {
+			dataDir := t.TempDir()
+			const url = "https://relay.example/a/v1"
+			ag := makeProfileUpdateFixtureAgent(t, id, map[string]string{
+				"config": "model_context_window = 262144\nmodel_provider = 'relay'\n[model_providers.relay]\nname = 'relay'\nbase_url = '" + url + "'\nrequires_openai_auth = true\n",
+				"auth":   `{"OPENAI_API_KEY":"fixture","auth_mode":"apikey"}`,
+			})
+			p, err := CaptureCurrentConfigProfile(dataDir, ag, "original", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, edited := range []bool{false, true} {
+				input := UpstreamProfileInput{Name: "B", BaseURL: "https://relay.example/b/v1", APIKey: "fixture",
+					ModelContextWindow: "262144", ContextWindowEdited: edited}
+				next, err := UpdateUpstreamConfigProfile(dataDir, p.ID, ag, input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := ReadConfigProfileVisual(ag, next)
+				if (got.ModelContextWindow == "262144") != edited || (!edited && got.ModelContextWindow != "") {
+					t.Fatalf("edited=%t, window=%q", edited, got.ModelContextWindow)
+				}
+			}
+			same, err := CreateUpstreamConfigProfile(dataDir, ag, UpstreamProfileInput{Name: "same", BaseURL: url, APIKey: "fixture"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w := ReadConfigProfileVisual(ag, same).ModelContextWindow; w != "" {
+				t.Fatalf("inherited window %q", w)
+			}
+			official, err := CreateUpstreamConfigProfile(dataDir, ag, UpstreamProfileInput{Name: "default", OfficialDefault: true, AuthMode: "chatgpt", ModelContextWindow: "872K"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			v := ReadConfigProfileVisual(ag, official)
+			if v.AuthMode != "chatgpt" || v.BaseURL != "" || v.APIKey != "" || v.ModelContextWindow != "872000" {
+				t.Fatalf("unexpected official profile mode=%q url=%q window=%q", v.AuthMode, v.BaseURL, v.ModelContextWindow)
+			}
+		})
+	}
+}
+
 func TestCodexEndpointEditsPreserveURLAndAuth(t *testing.T) {
 	for _, tc := range []struct{ name, before, after, catalog string }{
 		{"path_case", "https://relay.example/TeamA/v1", "https://relay.example/teama/v1", "https://relay.example/teama/v1/models"},
@@ -461,6 +505,55 @@ func TestUpdateUpstreamConfigProfileInPlaceAndAuthSafety(t *testing.T) {
 		}
 		if v.APIKey != "sk-same-host-keep" {
 			t.Fatalf("same-host path edit unexpectedly cleared APIKey, got %q", v.APIKey)
+		}
+	})
+
+	t.Run("codex_profile_context_window_update_and_rename_preservation", func(t *testing.T) {
+		dataDir := t.TempDir()
+		codexAg := makeProfileUpdateFixtureAgent(t, "codex", map[string]string{
+			"config": "model = \"gpt-5.6-sol\"\nmodel_provider = \"relay\"\n[model_providers.relay]\nname = \"OpenAI\"\nbase_url = \"https://nexus.itssx.com/api/claude_max_lite\"\nmodel_catalog_url = \"https://nexus.itssx.com/api/claude_max_lite/models\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n",
+			"auth":   `{"OPENAI_API_KEY":"sk-keep","auth_mode":"apikey"}`,
+		})
+		prof, err := CaptureCurrentConfigProfile(dataDir, codexAg, "Claude Max Lite", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 仅更新 ModelContextWindow 不得误走 RenameConfigProfile 早退
+		updated, err := UpdateUpstreamConfigProfile(dataDir, prof.ID, codexAg, UpstreamProfileInput{
+			Name:                "Claude Max Lite",
+			BaseURL:             "https://nexus.itssx.com/api/claude_max_lite",
+			APIKey:              "sk-keep",
+			Model:               "gpt-5.6-sol",
+			ModelContextWindow:  "872000",
+			ContextWindowEdited: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := ReadConfigProfileVisual(codexAg, updated)
+		if v.ModelContextWindow != "872000" {
+			t.Fatalf("expected ModelContextWindow=872000 saved in profile, got %q", v.ModelContextWindow)
+		}
+		// 仅改名（ContextWindowEdited=false, ModelContextWindow=""）必须保留已有 872000
+		renamed, err := UpdateUpstreamConfigProfile(dataDir, updated.ID, codexAg, UpstreamProfileInput{
+			Name:    "Claude Max Lite 828K",
+			BaseURL: "https://nexus.itssx.com/api/claude_max_lite",
+			APIKey:  "sk-keep",
+			Model:   "gpt-5.6-sol",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v2 := ReadConfigProfileVisual(codexAg, renamed)
+		if v2.ModelContextWindow != "872000" {
+			t.Fatalf("rename-only update unexpectedly dropped ModelContextWindow: got %q", v2.ModelContextWindow)
+		}
+		// 切换到磁盘生效并验证写盘保留 872000
+		if _, err := SwitchToConfigProfile(dataDir, t.TempDir(), 5, renamed, codexAg); err != nil {
+			t.Fatal(err)
+		}
+		if live := ReadVisualConfig(codexAg); live.ModelContextWindow != "872000" {
+			t.Fatalf("SwitchToConfigProfile dropped ModelContextWindow: got %q", live.ModelContextWindow)
 		}
 	})
 }

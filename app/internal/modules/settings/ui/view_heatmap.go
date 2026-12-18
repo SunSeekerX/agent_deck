@@ -420,15 +420,20 @@ func (m *Controller) renderRoleOnboardingModal(p uikit.Palette) {
 		return !m.shutDown && m.roleOnboardingOpen
 	}, func() {
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock(overlayRoleOnboarding, uikit.DialogMaskLockOptions{
+				OnClose: uikit.Action(func() {
+					m.roleOnboardingOpen = false
+					m.modalRev.Bump()
+				}),
+			})
 			back := ui.Box().Key("role-onb-backdrop").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(52), uikit.BackdropMotion)
-			back.OnClick(uikit.Action(func() {
-				m.roleOnboardingOpen = false
-				m.modalRev.Bump()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 52)
 
-			ui.Column().Key("role-onb-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(53), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("role-onb-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(53), uikit.ModalMotion).PassThrough(true).Children(func() {
 				card := ui.Column().Key("role-onb-card").Selectable().Style(modalWidthAttr, s.Padding(18, 20), s.Gap(14)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_onboarding_title"))
 				uikit.StyleFloatingPanel(card, p, 14, false)
+				mask.BindPanel(card)
 
 				card.Children(func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {

@@ -22,6 +22,8 @@ import (
 )
 
 const frameCoalesceInterval = 16 * time.Millisecond
+const outputChunkSize = 32 << 10
+const scrollbackBatch = 1024
 
 // CellColor 统一表达单元格前景色或背景色（Default=true 表示沿用终端主题默认色）
 type CellColor struct {
@@ -229,6 +231,7 @@ type Session struct {
 	stream Stream
 	emuMu  sync.Mutex // 严格锁序：emuMu 永远先于 mu 获取，禁止持 mu 时再获取 emuMu
 	emu    *vt.Emulator
+	sbSkip int // emuMu 保护，逻辑历史首行在 VT 缓冲区中的偏移
 	hooks  SessionHooks
 
 	mu                sync.RWMutex
@@ -236,6 +239,9 @@ type Session struct {
 	rows              int
 	sbLimit           int
 	tsRing            lineTimestampRing
+	anchors           []CommandAnchor
+	nextAnchorID      uint64
+	anchorGen         uint64
 	title             string
 	cwd               string
 	scrollOffset      int
@@ -302,7 +308,7 @@ func NewSession(id string, stream Stream, cols, rows int, hooks SessionHooks) *S
 		rows = 30
 	}
 	emu := vt.NewEmulator(cols, rows)
-	emu.SetScrollbackSize(20000)
+	emu.SetScrollbackSize(20000 + scrollbackBatch + outputChunkSize)
 
 	s := &Session{
 		ID:           id,
@@ -376,15 +382,37 @@ func (s *Session) SetScrollbackSize(lines int) {
 	if lines > 100000 {
 		lines = 100000
 	}
+	s.emuMu.Lock()
+	defer s.emuMu.Unlock()
 	s.mu.Lock()
-	s.sbLimit = lines
-	s.tsRing.capLimit(lines + s.rows)
-	s.mu.Unlock()
-	if s.emu != nil {
-		s.emuMu.Lock()
-		s.emu.SetScrollbackSize(lines)
-		s.emuMu.Unlock()
+	defer s.mu.Unlock()
+	if s.sbLimit == lines {
+		return
 	}
+	old := s.scrollbackLenLocked()
+	s.sbLimit = lines
+	s.compactScrollbackLocked(min(old, lines))
+	if dropped := old - s.scrollbackLenLocked(); dropped > 0 {
+		s.tsRing.dropFront(dropped)
+		s.shiftAnchorsLocked(dropped)
+		s.scrollOffset = min(s.scrollOffset, lines)
+		s.revision++
+	}
+}
+
+func (s *Session) scrollbackLenLocked() int {
+	return s.emu.ScrollbackLen() - s.sbSkip
+}
+
+// VT 满后只报告固定长度。保留一个读取批次的余量，先按真实新增物理行推进逻辑窗口，分批释放旧行。
+func (s *Session) compactScrollbackLocked(keep int) {
+	if keep == 0 {
+		s.emu.ClearScrollback()
+	} else {
+		s.emu.SetScrollbackSize(keep)
+	}
+	s.emu.SetScrollbackSize(s.sbLimit + scrollbackBatch + outputChunkSize)
+	s.sbSkip = 0
 }
 
 // SetPaused 冻结或恢复终端显示快照；暂停期间底层流持续读取不阻塞管道
@@ -514,7 +542,7 @@ func (s *Session) ScrollBy(delta int) {
 	alt := s.emu.IsAltScreen()
 	maxOff := 0
 	if !alt {
-		maxOff = s.emu.ScrollbackLen()
+		maxOff = s.scrollbackLenLocked()
 	}
 	s.emuMu.Unlock()
 	if alt {
@@ -559,7 +587,7 @@ func (s *Session) SetScrollOffset(offset int) {
 	alt := s.emu.IsAltScreen()
 	maxOff := 0
 	if !alt {
-		maxOff = s.emu.ScrollbackLen()
+		maxOff = s.scrollbackLenLocked()
 	}
 	s.emuMu.Unlock()
 	if alt {
@@ -610,6 +638,9 @@ func (s *Session) SendKey(k uv.KeyEvent) {
 	if s.closed.Load() {
 		return
 	}
+	if kp, ok := k.(uv.KeyPressEvent); ok && kp.Code == uv.KeyEnter && kp.Mod == 0 {
+		s.recordCommandAnchorFromCursor()
+	}
 	s.ScrollToBottom()
 	s.enqueueInput(sessionInputOp{kind: inputOpKey, key: k})
 }
@@ -650,6 +681,9 @@ func (s *Session) SendRaw(data []byte) error {
 	if s.closed.Load() || s.stream == nil || len(data) == 0 {
 		return nil
 	}
+	if bytes.IndexAny(data, "\r\n") >= 0 && data[0] != 0x1b {
+		s.recordCommandAnchorFromCursor()
+	}
 	s.ScrollToBottom()
 	cp := append([]byte(nil), data...)
 	if !s.enqueueInput(sessionInputOp{kind: inputOpRaw, raw: cp}) {
@@ -662,10 +696,12 @@ func (s *Session) SendRaw(data []byte) error {
 func (s *Session) ClearScreen() {
 	s.emuMu.Lock()
 	s.emu.ClearScrollback()
+	s.sbSkip = 0
 	_, _ = s.emu.Write([]byte("\x1b[2J\x1b[H"))
 	s.emuMu.Unlock()
 	s.mu.Lock()
 	s.tsRing.reset()
+	s.clearAnchorsLocked()
 	s.scrollOffset = 0
 	s.revision++
 	s.mu.Unlock()
@@ -676,9 +712,11 @@ func (s *Session) ClearScreen() {
 func (s *Session) ResetTerminal() {
 	s.emuMu.Lock()
 	_, _ = s.emu.Write([]byte("\x1bc"))
+	s.sbSkip = 0
 	s.emuMu.Unlock()
 	s.mu.Lock()
 	s.tsRing.reset()
+	s.clearAnchorsLocked()
 	s.scrollOffset = 0
 	s.revision++
 	s.mu.Unlock()
@@ -690,13 +728,15 @@ func (s *Session) ClearScrollback() {
 	s.emuMu.Lock()
 	oldSb := 0
 	if !s.emu.IsAltScreen() {
-		oldSb = s.emu.ScrollbackLen()
+		oldSb = s.scrollbackLenLocked()
 	}
 	s.emu.ClearScrollback()
+	s.sbSkip = 0
 	s.emuMu.Unlock()
 	s.mu.Lock()
 	if oldSb > 0 {
 		s.tsRing.dropFront(oldSb)
+		s.shiftAnchorsLocked(oldSb)
 	}
 	s.scrollOffset = 0
 	s.revision++
@@ -818,7 +858,7 @@ func (s *Session) TailPlainText(maxLines int) string {
 	alt := s.emu.IsAltScreen()
 	sbLen := 0
 	if !alt {
-		sbLen = s.emu.ScrollbackLen()
+		sbLen = s.scrollbackLenLocked()
 	}
 	totalLines := sbLen + rows
 	if totalLines <= 0 {
@@ -858,7 +898,7 @@ func (s *Session) readPlainLineLocked(lb *strings.Builder, absLine int, alt bool
 	for col := 0; col < cols; col++ {
 		var cell *uv.Cell
 		if !alt && absLine < sbLen {
-			cell = s.emu.ScrollbackCellAt(col, absLine)
+			cell = s.emu.ScrollbackCellAt(col, s.sbSkip+absLine)
 		} else {
 			cell = s.emu.CellAt(col, absLine-sbLen)
 		}
@@ -924,7 +964,7 @@ func (s *Session) ExportTranscript() string {
 	alt := s.emu.IsAltScreen()
 	sbLen := 0
 	if !alt {
-		sbLen = s.emu.ScrollbackLen()
+		sbLen = s.scrollbackLenLocked()
 	}
 	s.emuMu.Unlock()
 	cols, rows := s.Size()
@@ -1022,7 +1062,7 @@ func (s *Session) markDirty() {
 }
 
 func (s *Session) readLoop() {
-	buf := make([]byte, 32*1024)
+	buf := make([]byte, outputChunkSize)
 	for {
 		n, err := s.stream.Read(buf)
 		if n > 0 {
@@ -1045,41 +1085,7 @@ func (s *Session) readLoop() {
 					lg.WriteRaw(data)
 				}
 
-				s.emuMu.Lock()
-				altBefore := s.emu.IsAltScreen()
-				beforeSb, beforeY := 0, 0
-				if !altBefore {
-					beforeSb = s.emu.ScrollbackLen()
-					beforeY = s.emu.CursorPosition().Y
-				}
-				_, _ = s.emu.Write(data)
-				altAfter := s.emu.IsAltScreen()
-				afterSb, afterY := 0, 0
-				if !altAfter {
-					afterSb = s.emu.ScrollbackLen()
-					afterY = s.emu.CursorPosition().Y
-				}
-				s.emuMu.Unlock()
-				nowMs := time.Now().UnixMilli()
-				lfCount := bytes.Count(data, []byte{'\n'})
-
-				// 更新行时间戳并在历史回看态保持相对视口稳定
-				s.mu.Lock()
-				if !altBefore && !altAfter {
-					s.updateLineTimestampsLocked(beforeSb, beforeY, afterSb, afterY, lfCount, nowMs)
-				}
-				if s.scrollOffset > 0 {
-					maxOff := afterSb
-					if altAfter {
-						maxOff = 0
-					}
-					if s.scrollOffset > maxOff {
-						s.scrollOffset = maxOff
-					}
-				}
-				s.revision++
-				s.renderedRX.Store(rx)
-				s.mu.Unlock()
+				s.writeOutput(data, rx)
 				s.signalDirty()
 
 				if s.watchActive.Load() {
@@ -1094,16 +1100,13 @@ func (s *Session) readLoop() {
 				s.exitErr = err
 				s.mu.Unlock()
 				msg := []byte("\r\n\x1b[31m" + i18n.Tf("t_err_term_session_disconnected", i18n.Args{"err": i18n.FormatError(err)}) + "\x1b[0m\r\n")
-				s.emuMu.Lock()
-				_, _ = s.emu.Write(msg)
-				s.emuMu.Unlock()
+				s.writeOutput(msg, s.renderedRX.Load())
 			} else if !s.closed.Load() {
 				msg := []byte("\r\n\x1b[90m" + i18n.T("t_err_term_session_ended") + "\x1b[0m\r\n")
-				s.emuMu.Lock()
-				_, _ = s.emu.Write(msg)
-				s.emuMu.Unlock()
+				s.writeOutput(msg, s.renderedRX.Load())
+			} else {
+				s.bumpRevisionOnly()
 			}
-			s.bumpRevisionOnly()
 			s.dirty.Store(false)
 			s.signalImmediateFlush()
 			if s.hooks.OnDirty != nil {
@@ -1121,43 +1124,47 @@ func (s *Session) readLoop() {
 	}
 }
 
-func (s *Session) updateLineTimestampsLocked(beforeSb, beforeY, afterSb, afterY, lfCount int, nowMs int64) {
-	maxCap := s.sbLimit + s.rows
-	if maxCap < 64 {
-		maxCap = 64
-	}
-	if afterSb > beforeSb {
-		startAbs := beforeSb + beforeY
-		endAbs := afterSb + afterY
-		if startAbs > endAbs {
-			startAbs, endAbs = endAbs, startAbs
-		}
-		for abs := startAbs; abs <= endAbs; abs++ {
-			s.tsRing.set(abs, nowMs, maxCap)
-		}
-	} else if afterSb >= s.sbLimit && lfCount > 0 && beforeY+lfCount >= s.rows {
-		scrolled := beforeY + lfCount - (s.rows - 1)
-		if scrolled > 0 {
-			s.tsRing.dropFront(scrolled)
-		}
-		endAbs := afterSb + afterY
-		startAbs := endAbs - lfCount
-		if startAbs < 0 {
-			startAbs = 0
-		}
-		for abs := startAbs; abs <= endAbs; abs++ {
-			s.tsRing.set(abs, nowMs, maxCap)
-		}
+func (s *Session) writeOutput(data []byte, rx int64) {
+	s.emuMu.Lock()
+	defer s.emuMu.Unlock()
+	altBefore := s.emu.IsAltScreen()
+	beforeSb, beforeY := s.scrollbackLenLocked(), s.emu.CursorPosition().Y
+	_, _ = s.emu.Write(data)
+	altAfter := s.emu.IsAltScreen()
+	afterY := s.emu.CursorPosition().Y
+	raw := s.emu.ScrollbackLen()
+	dropped := max(0, raw-s.sbSkip-s.sbLimit)
+	if raw < beforeSb+s.sbSkip {
+		// 远端清除回滚区，旧屏幕行号不再对应原内容。
+		s.sbSkip = 0
+		dropped = beforeSb
 	} else {
-		y0, y1 := beforeY, afterY
-		if y0 > y1 {
-			y0, y1 = y1, y0
-		}
-		for y := y0; y <= y1; y++ {
-			s.tsRing.set(afterSb+y, nowMs, maxCap)
+		s.sbSkip += dropped
+	}
+	if s.sbSkip >= scrollbackBatch {
+		s.compactScrollbackLocked(s.sbLimit)
+	}
+	afterSb := s.scrollbackLenLocked()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if dropped > 0 {
+		s.tsRing.dropFront(dropped)
+		s.shiftAnchorsLocked(dropped)
+	}
+	if !altBefore && !altAfter {
+		start, end := max(0, beforeSb+beforeY-dropped), afterSb+afterY
+		now := time.Now().UnixMilli()
+		for row := min(start, end); row <= max(start, end); row++ {
+			s.tsRing.set(row, now, s.sbLimit+s.rows)
 		}
 	}
-	s.tsRing.capLimit(maxCap)
+	if altAfter {
+		s.scrollOffset = 0
+	} else if s.scrollOffset > 0 {
+		s.scrollOffset = min(afterSb, s.scrollOffset+max(0, afterSb-beforeSb+dropped))
+	}
+	s.revision++
+	s.renderedRX.Store(rx)
 }
 
 func (s *Session) feedOutputWatch(raw []byte) {
@@ -1564,7 +1571,7 @@ func (s *Session) liveSnapshot() FrameSnapshot {
 	alt := s.emu.IsAltScreen()
 	sbLen := 0
 	if !alt {
-		sbLen = s.emu.ScrollbackLen()
+		sbLen = s.scrollbackLenLocked()
 	}
 	if alt {
 		scrollOff = 0
@@ -1598,7 +1605,7 @@ func (s *Session) liveSnapshot() FrameSnapshot {
 		for col := 0; col < cols; col++ {
 			var c *uv.Cell
 			if !alt && absIdx < sbLen {
-				c = s.emu.ScrollbackCellAt(col, absIdx)
+				c = s.emu.ScrollbackCellAt(col, s.sbSkip+absIdx)
 			} else {
 				screenY := absIdx - sbLen
 				if screenY >= 0 && screenY < rows {
@@ -1658,7 +1665,7 @@ func (s *Session) ExtractText(startLine, startCol, endLine, endCol int) string {
 	alt := s.emu.IsAltScreen()
 	sbLen := 0
 	if !alt {
-		sbLen = s.emu.ScrollbackLen()
+		sbLen = s.scrollbackLenLocked()
 	}
 	s.emuMu.Unlock()
 
@@ -1690,7 +1697,7 @@ func (s *Session) ExtractText(startLine, startCol, endLine, endCol int) string {
 		curAlt := s.emu.IsAltScreen()
 		curSb := 0
 		if !curAlt {
-			curSb = s.emu.ScrollbackLen()
+			curSb = s.scrollbackLenLocked()
 		}
 		curTotal := curSb + rows
 		for line := chunkStart; line <= chunkEnd && line < curTotal; line++ {
@@ -1705,7 +1712,7 @@ func (s *Session) ExtractText(startLine, startCol, endLine, endCol int) string {
 			for col := c0; col <= c1; col++ {
 				var cell *uv.Cell
 				if !curAlt && line < curSb {
-					cell = s.emu.ScrollbackCellAt(col, line)
+					cell = s.emu.ScrollbackCellAt(col, s.sbSkip+line)
 				} else {
 					cell = s.emu.CellAt(col, line-curSb)
 				}
@@ -1910,7 +1917,7 @@ func (s *Session) searchInternal(opts SearchOptions, maxMatches int, collectLine
 	alt := s.emu.IsAltScreen()
 	sbLen := 0
 	if !alt {
-		sbLen = s.emu.ScrollbackLen()
+		sbLen = s.scrollbackLenLocked()
 	}
 	s.emuMu.Unlock()
 	totalLines := sbLen + rows
@@ -1968,7 +1975,7 @@ func (s *Session) searchInternal(opts SearchOptions, maxMatches int, collectLine
 		curAlt := s.emu.IsAltScreen()
 		curSb := 0
 		if !curAlt {
-			curSb = s.emu.ScrollbackLen()
+			curSb = s.scrollbackLenLocked()
 		}
 		curTotal := curSb + rows
 		for line := chunkStart; line < chunkEnd && line < curTotal; line++ {
@@ -1980,7 +1987,7 @@ func (s *Session) searchInternal(opts SearchOptions, maxMatches int, collectLine
 			for col := 0; col < cols; col++ {
 				var cell *uv.Cell
 				if !curAlt && line < curSb {
-					cell = s.emu.ScrollbackCellAt(col, line)
+					cell = s.emu.ScrollbackCellAt(col, s.sbSkip+line)
 				} else {
 					cell = s.emu.CellAt(col, line-curSb)
 				}
@@ -2075,7 +2082,7 @@ func (s *Session) ScrollToAbsLine(absLine int) {
 	alt := s.emu.IsAltScreen()
 	sbLen := 0
 	if !alt {
-		sbLen = s.emu.ScrollbackLen()
+		sbLen = s.scrollbackLenLocked()
 	}
 	s.emuMu.Unlock()
 	if alt {

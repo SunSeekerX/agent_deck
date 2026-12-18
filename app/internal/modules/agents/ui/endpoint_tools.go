@@ -36,6 +36,33 @@ type fetchedModelItem struct {
 	ID          string
 	DisplayName string
 	Mode        string
+	registry.CodexWindow
+}
+
+func isCodexAgentID(agentID string) bool {
+	return strings.EqualFold(agentID, "codex") || strings.EqualFold(agentID, "codex_desktop")
+}
+
+func findFetchedModelWindow(st *endpointToolState, modelID string) registry.CodexWindow {
+	if st.FetchResult != nil {
+		for _, item := range st.FetchResult.Models {
+			if strings.EqualFold(item.ID, strings.TrimSpace(modelID)) {
+				return item.CodexWindow
+			}
+		}
+	}
+	return registry.CodexWindow{}
+}
+
+func formatFetchedModelChipLabel(item fetchedModelItem) string {
+	label := item.ID
+	if def := registry.FormatCodexTokensShort(item.DefaultUsableWindow()); def != "" {
+		label += " · " + def
+		if maxLabel := registry.FormatCodexTokensShort(item.MaxUsableWindow()); item.MaxContextWindow > item.ContextWindow && maxLabel != def {
+			label += "→" + maxLabel
+		}
+	}
+	return label
 }
 
 type endpointFetchResult struct {
@@ -423,7 +450,7 @@ func (m *Module) renderEndpointToolbar(p uikit.Palette, st *endpointToolState, t
 						for _, item := range visible[:limit] {
 							mID := item.ID
 							selected := strings.EqualFold(strings.TrimSpace(*target.Model), mID)
-							uikit.RenderToggleChip(p, keyPrefix+"mod-"+mID, mID, selected, func() {
+							uikit.RenderToggleChip(p, keyPrefix+"mod-"+mID, formatFetchedModelChipLabel(item), selected, func() {
 								*target.Model = mID
 								m.bumpEndpointTools(st)
 							})
@@ -1073,8 +1100,11 @@ func fetchModelsForVersion(ctx context.Context, proto appcfg.Protocol, baseURL, 
 				lastErr = derr
 				break
 			}
-			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+			raw, rerr := registry.ReadModelsResponse(resp.Body)
 			_ = resp.Body.Close()
+			if rerr != nil {
+				return endpointFetchResult{}, rerr
+			}
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				models, isCodexNative := parseFetchedModelsJSON(raw)
 				if isCodexNative && len(models) == 0 {
@@ -1113,7 +1143,11 @@ func parseFetchedModelsJSON(raw []byte) ([]fetchedModelItem, bool) {
 	if models, ok := registry.ParseCodexCatalog(raw); ok {
 		out := make([]fetchedModelItem, 0, len(models))
 		for _, m := range models {
-			out = append(out, fetchedModelItem{ID: m.Slug, DisplayName: *m.Name})
+			out = append(out, fetchedModelItem{
+				ID:          m.Slug,
+				DisplayName: *m.Name,
+				CodexWindow: m.CodexWindow,
+			})
 		}
 		return out, true
 	}

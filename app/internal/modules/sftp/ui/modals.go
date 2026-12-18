@@ -29,12 +29,19 @@ func (m *Module) renderSFTPDualModal(p uikit.Palette) {
 		return modal.Open
 	}, func() {
 		ui.Overlay(func() {
-			back := ui.Box().Key("sftp-dm-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(44)).Style(uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				if !modal.Busy {
+			isBusy := func() bool {
+				m.modalRev.Track()
+				return modal.Busy
+			}
+			mask := uikit.NewDialogMaskLock("sftp.dual_action", uikit.DialogMaskLockOptions{
+				Busy: isBusy,
+				OnClose: m.modalRev.Action(func() {
 					modal.Open = false
-				}
-			}))
+				}),
+			})
+			back := ui.Box().Key("sftp-dm-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(44)).Style(uikit.BackdropMotion)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 44)
 
 			valSig := ui.NewSignal(modal.Value)
 			ui.Watch(valSig.Get, func(v, _ string) {
@@ -51,7 +58,7 @@ func (m *Module) renderSFTPDualModal(p uikit.Palette) {
 				}
 			})
 
-			ui.Column().Key("sftp-dm-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(45)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
+			ui.Column().Key("sftp-dm-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(45)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
 				title := i18n.T("t_sftp_modal_title_default")
 				placeholder := ""
 				switch modal.Kind {
@@ -75,13 +82,9 @@ func (m *Module) renderSFTPDualModal(p uikit.Palette) {
 					placeholder = "workspace"
 				}
 
-				isBusy := func() bool {
-					m.modalRev.Track()
-					return modal.Busy
-				}
-
 				panel := ui.Column().Key("sftp-dm-panel").Selectable().Style(m.modalWidthAttr(430, 40), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(title)
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 				panel.Children(func() {
 					ui.Row().Unselectable().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center), s.Background(p.Card), s.BorderColor(p.Divider), s.BorderWidth(0, 0, 1, 0)).Children(func() {
 						ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
@@ -187,13 +190,16 @@ func (m *Module) renderRemoteSaveConflictModal(p uikit.Palette) {
 		return modal.Open
 	}, func() {
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("sftp.remote_conflict", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("sftp-mtime-conflict-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(45)).Style(uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				modal.Open = false
-			}))
-			ui.Column().Key("sftp-mtime-conflict-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(46)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 45)
+			ui.Column().Key("sftp-mtime-conflict-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(46)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
 				panel := ui.Column().Key("sftp-mtime-conflict-panel").Selectable().Style(m.modalWidthAttr(480, 40), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_sftp_conflict_modal_title"))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 				panel.Children(func() {
 					ui.Row().Unselectable().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center), s.Background(p.Card), s.BorderColor(p.Divider), s.BorderWidth(0, 0, 1, 0)).Children(func() {
 						ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(15, 15), s.TextColor(p.Warning), s.NoShrink(true))
@@ -265,13 +271,19 @@ func (m *Module) renderExtEditConflictModal(p uikit.Palette) {
 				return modal.Busy
 			}
 
-			ui.Box().Key("sftp-extconf-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(46)).Style(uikit.BackdropMotion)
-			ui.Column().Key("sftp-extconf-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(47)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
+			mask := uikit.NewDialogMaskLock("sftp.ext_edit_conflict", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
+			back := ui.Box().Key("sftp-extconf-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(46)).Style(uikit.BackdropMotion)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 46)
+			ui.Column().Key("sftp-extconf-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(47)).PassThrough(true).Style(uikit.ModalMotion).Children(func() {
 				title := i18n.T("t_ssh_extedit_conflict_title")
 
 				panel := ui.Column().Key("sftp-extconf-panel").Selectable().Style(m.modalWidthAttr(520, 40), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(title)
 				uikit.StyleFloatingPanel(panel, p, 13, false)
 				panel.Style(s.BorderWidth(1.5), s.BorderColor(p.Warning))
+				mask.BindPanel(panel)
 				panel.Children(func() {
 					ui.Row().Unselectable().Style(s.Padding(12, 16), s.Gap(8), s.Background(p.WarningSoft), s.Align(s.Center)).Children(func() {
 						ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(17, 17), s.TextColor(p.Warning), s.NoShrink(true))

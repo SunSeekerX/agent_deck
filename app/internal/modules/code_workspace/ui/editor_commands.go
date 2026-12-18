@@ -48,6 +48,28 @@ func (m *Module) applyEditorViewOptionsToState(tab *codeEditorTab, st *editor.St
 	if tab == nil || st == nil {
 		return
 	}
+	ec := m.editorCfg()
+	hasECStyle, hasECSize := m.tabEditorConfigIndentMasks(tab)
+	uikit.ApplyEditorPrefsToState(st, ec, uikit.EditorPrefsApplyOptions{
+		SkipIndent:      true,
+		SkipSoftWrap:    true,
+		SkipRulers:      true,
+		SkipCursorShape: true,
+	})
+	if !tab.UserOverrodeIndent {
+		if !hasECStyle {
+			st.Indent = uikit.ParseEditorIndentStyle(ec.NormalizedIndentStyle())
+			tab.DefaultIndent = st.Indent
+		}
+		if !hasECSize {
+			st.TabSize = ec.EffectiveTabSize()
+			tab.DefaultTabSize = st.TabSize
+		}
+		if !hasECStyle || !hasECSize {
+			tab.HasDefaultIndent = true
+		}
+	}
+	st.SoftWrap = tab.SoftWrap
 	st.LineNumbers = parseEditorLineNumbersMode(m.codeWS.Data.EditorLineNumbers)
 	st.Whitespace = parseEditorWhitespaceMode(m.codeWS.Data.EditorWhitespace)
 	st.WrapGuides = m.effectiveWrapGuidesForTab(tab)
@@ -62,13 +84,9 @@ func (m *Module) syncAllEditorViewOptions() {
 		if tab == nil {
 			continue
 		}
-		if tab.State != nil {
-			m.applyEditorViewOptionsToState(tab, tab.State)
-			tab.State.Refresh()
-		}
-		if tab.SecondaryState != nil {
-			m.applyEditorViewOptionsToState(tab, tab.SecondaryState)
-			tab.SecondaryState.Refresh()
+		for _, st := range m.allStatesForTab(tab) {
+			m.applyEditorViewOptionsToState(tab, st)
+			st.Refresh()
 		}
 	}
 }
@@ -82,6 +100,8 @@ func (m *Module) SetEditorLineNumbers(mode string) {
 	default:
 		m.codeWS.Data.EditorLineNumbers = "on"
 	}
+	val := m.codeWS.Data.EditorLineNumbers
+	m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.LineNumbers = val })
 	m.syncAllEditorViewOptions()
 	m.saveCodeWorkspaceAsync()
 	m.editorRev.Bump()
@@ -100,6 +120,8 @@ func (m *Module) SetEditorWhitespace(mode string) {
 	default:
 		m.codeWS.Data.EditorWhitespace = "selection"
 	}
+	val := m.codeWS.Data.EditorWhitespace
+	m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.Whitespace = val })
 	m.syncAllEditorViewOptions()
 	m.saveCodeWorkspaceAsync()
 	m.editorRev.Bump()
@@ -108,6 +130,8 @@ func (m *Module) SetEditorWhitespace(mode string) {
 func (m *Module) SetEditorRulers(cols []int) {
 	m.codeWS.Data.EditorRulers = slices.Clone(cols)
 	m.codeWS.Data.Normalize()
+	norm := slices.Clone(m.codeWS.Data.EditorRulers)
+	m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.Rulers = norm })
 	m.syncAllEditorViewOptions()
 	m.saveCodeWorkspaceAsync()
 	m.editorRev.Bump()
@@ -115,6 +139,8 @@ func (m *Module) SetEditorRulers(cols []int) {
 
 func (m *Module) ToggleEditorIndentGuides() {
 	m.codeWS.Data.EditorHideIndentGuides = !m.codeWS.Data.EditorHideIndentGuides
+	hide := m.codeWS.Data.EditorHideIndentGuides
+	m.updateGlobalEditorConfig(func(e *appcfg.EditorConfig) { e.HideIndentGuides = hide })
 	m.syncAllEditorViewOptions()
 	m.saveCodeWorkspaceAsync()
 	m.editorRev.Bump()

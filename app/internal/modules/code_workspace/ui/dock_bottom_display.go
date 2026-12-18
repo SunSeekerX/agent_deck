@@ -218,38 +218,7 @@ var bareShellTitleSet = map[string]struct{}{
 
 // stripAdminAndBareShellTitle 去除“管理员:”等提权前缀，并过滤无信息量的裸 Shell 默认标题。
 func stripAdminAndBareShellTitle(rawTitle string, pane *embeddedTermPane) string {
-	t := termkit.SanitizeTerminalTitle(rawTitle)
-	if t == "" {
-		return ""
-	}
-	// 去除各语言提权前缀及应用内本地化前缀
-	stripOnce := func(s string) (string, bool) {
-		low := strings.ToLower(s)
-		for _, pref := range osElevatedTitlePrefixes {
-			if strings.HasPrefix(s, pref) {
-				return strings.TrimSpace(strings.TrimPrefix(s, pref)), true
-			}
-			if strings.HasPrefix(low, pref) {
-				return strings.TrimSpace(s[len(pref):]), true
-			}
-		}
-		if locPref := strings.TrimSpace(i18n.T("t_terminal_admin_prefix")); locPref != "" {
-			if strings.HasPrefix(s, locPref) {
-				return strings.TrimSpace(strings.TrimPrefix(s, locPref)), true
-			}
-			if strings.HasPrefix(low, strings.ToLower(locPref)) {
-				return strings.TrimSpace(s[len(locPref):]), true
-			}
-		}
-		return s, false
-	}
-	for i := 0; i < 2; i++ {
-		next, stripped := stripOnce(t)
-		t = next
-		if !stripped || t == "" {
-			break
-		}
-	}
+	t, _ := termkit.StripElevatedTitlePrefixes(rawTitle, i18n.T("t_terminal_admin_prefix"))
 	if t == "" {
 		return ""
 	}

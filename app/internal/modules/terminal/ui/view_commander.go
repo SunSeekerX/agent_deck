@@ -556,16 +556,23 @@ func (m *Module) renderTerminalTaskModal(p uikit.Palette) {
 		bumpDraft := func() { draftRev.Set(draftRev.Peek() + 1) }
 
 		ui.Overlay(func() {
-			back := ui.Box().Key("term-task-backdrop").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(38), uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				if !tm.Launching {
+			mask := uikit.NewDialogMaskLock("term-task", uikit.DialogMaskLockOptions{
+				Busy: func() bool {
+					m.modalRev.Track()
+					return tm.Launching
+				},
+				OnClose: m.modalRev.Action(func() {
 					tm.Open = false
-				}
-			}))
+				}),
+			})
+			back := ui.Box().Key("term-task-backdrop").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(38), uikit.BackdropMotion)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 38)
 
-			ui.Box().Key("term-task-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(0), style.Padding(10, 16, 14, 16), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
-				card := ui.Column().Key("term-task-card").Selectable().Style(style.Width(modalW), style.MaxWidth(style.Percent(100)), style.MaxHeight(uikit.OverlayMaxHeightFunc(c, 720, 24)), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 40, Spread: 0, Color: p.ShadowDrawer})).
+			ui.Box().Key("term-task-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Padding(10, 16, 14, 16), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
+				card := ui.Column().Key("term-task-card").Selectable().Style(style.Width(modalW), style.MaxWidth(style.Percent(100)), style.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 720, 24)), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 40, Spread: 0, Color: p.ShadowDrawer})).
 					Modal().Role(ui.RoleDialog).Label(i18n.T("t_termcmd_task_modal_dialog_label"))
+				mask.BindPanel(card)
 
 					card.Children(func() {
 						ui.Row().Style(style.Height(46), style.Padding(0, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
@@ -921,14 +928,20 @@ func (m *Module) renderTerminalProjectModal(p uikit.Palette) {
 		wslSig := uikit.BindString(&pm.WSLDir)
 
 		ui.Overlay(func() {
+			c := ui.Current()
+			mask := uikit.NewDialogMaskLock("term-proj", uikit.DialogMaskLockOptions{
+				OnClose: m.modalRev.Action(func() {
+					pm.Open = false
+				}),
+			})
 			back := ui.Box().Key("term-proj-backdrop").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(40), uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				pm.Open = false
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 40)
 
-			ui.Box().Key("term-proj-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(41), uikit.ModalMotion).PassThrough(true).Children(func() {
-				card := ui.Column().Key("term-proj-card").Selectable().Style(style.Width(540), style.MaxHeight(600), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 40, Spread: 0, Color: p.ShadowDrawer})).
+			ui.Box().Key("term-proj-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(41), uikit.ModalMotion).PassThrough(true).Children(func() {
+				card := ui.Column().Key("term-proj-card").Selectable().Style(style.Width(540), style.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 600, 24)), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 40, Spread: 0, Color: p.ShadowDrawer})).
 					Modal().Role(ui.RoleDialog).Label(title)
+				mask.BindPanel(card)
 
 					card.Children(func() {
 						ui.Row().Style(style.Height(44), style.Padding(0, 16), style.Gap(8), style.Align(style.Center)).Children(func() {
@@ -1079,14 +1092,20 @@ func (m *Module) renderTerminalServiceModal(p uikit.Palette) {
 		}
 
 		ui.Overlay(func() {
+			c := ui.Current()
+			mask := uikit.NewDialogMaskLock("term-svc", uikit.DialogMaskLockOptions{
+				OnClose: m.modalRev.Action(func() {
+					sm.Open = false
+				}),
+			})
 			back := ui.Box().Key("term-svc-backdrop").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(40), uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				sm.Open = false
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 40)
 
-			ui.Box().Key("term-svc-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(41), uikit.ModalMotion).PassThrough(true).Children(func() {
-				card := ui.Column().Key("term-svc-card").Selectable().Style(style.Width(500), style.MaxHeight(580), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 40, Spread: 0, Color: p.ShadowDrawer})).
+			ui.Box().Key("term-svc-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(41), uikit.ModalMotion).PassThrough(true).Children(func() {
+				card := ui.Column().Key("term-svc-card").Selectable().Style(style.Width(500), style.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 580, 24)), style.Radius(13), style.Background(p.Drawer), style.BorderWidth(1), style.BorderColor(p.BorderStrong), style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 40, Spread: 0, Color: p.ShadowDrawer})).
 					Modal().Role(ui.RoleDialog).Label(title)
+				mask.BindPanel(card)
 
 					card.Children(func() {
 						ui.Row().Style(style.Height(44), style.Padding(0, 16), style.Gap(8), style.Align(style.Center)).Children(func() {

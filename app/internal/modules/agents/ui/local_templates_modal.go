@@ -399,23 +399,29 @@ func (m *Module) renderLocalTemplatesModal(p uikit.Palette) {
 	}, func() {
 		ui.Overlay(func() {
 			lm := &m.localTplModal
+			c := ui.Current()
+			mask := uikit.NewDialogMaskLock("agents_local_templates_modal", uikit.DialogMaskLockOptions{
+				OnClose: m.modalRev.Action(func() {
+					lm.Open = false
+				}),
+			})
 
 			back := ui.Box().Key("ltpl-back").Style(
 				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
 				s.Background(p.Backdrop), s.ZIndex(37), uikit.BackdropMotion,
 			)
-			back.OnClick(m.modalRev.Action(func() {
-				lm.Open = false
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 37)
 
 			ui.Column().Key("ltpl-center-wrap").Style(
-				s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(ui.Current())), s.Right(0), s.Bottom(0),
+				s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve),
 				s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(38), uikit.EditorModalMotion,
 			).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("ltpl-panel").Selectable().Style(
-					s.Width(m.coreModalWidthFunc(820, 48)), s.MaxWidth(s.Percent(100)), s.MaxHeight(uikit.OverlayMaxHeightFunc(ui.Current(), 720, 24)), s.Overflow(s.Clip),
+					s.Width(m.coreModalWidthFunc(820, 48)), s.MaxWidth(s.Percent(100)), s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 720, 24)), s.Overflow(s.Clip),
 				).Modal().Role(ui.RoleDialog).Label(i18n.T("t_local_tpl_modal_title"))
 				styleAgentDialog(panel, p, 13)
+				mask.BindPanel(panel)
 
 				panel.Children(func() {
 					// 顶部标题栏静态挂载

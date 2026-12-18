@@ -10,6 +10,32 @@ import (
 	"agent_deck/internal/core/env"
 )
 
+func TestQuickstartCodexWindowKeepClearAndSwitch(t *testing.T) {
+	home, snaps := t.TempDir(), t.TempDir()
+	path := filepath.Join(home, ".codex", "config.toml")
+	req := QuickstartApplyRequest{TargetID: "codex", Env: envscan.Environment{ID: "windows:local", Kind: envscan.KindWindows, HomeDir: home},
+		APIKey: "fixture", BaseURL: "https://relay.example/a/v1", CodexContextWindow: "872K"}
+	apply := func(want string) {
+		t.Helper()
+		if _, err := ApplyQuickstartConfig(req, snaps, 5); err != nil {
+			t.Fatal(err)
+		}
+		raw := mustReadFile(t, path)
+		if want == "" && strings.Contains(raw, "model_context_window") || want != "" && !strings.Contains(raw, "model_context_window = "+want) {
+			t.Fatalf("expected window %q in %s", want, raw)
+		}
+	}
+	apply("872000")
+	req.CodexContextWindow, req.APIKey = "", "rotated"
+	apply("872000")
+	req.CodexContextWindowEdited = true
+	apply("")
+	req.CodexContextWindow = "1M"
+	apply("1000000")
+	req.BaseURL, req.CodexContextWindow, req.CodexContextWindowEdited = "https://relay.example/b/v1", "", false
+	apply("")
+}
+
 func TestApplyQuickstartClaudeWithVSCodePluginSync(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()
@@ -80,6 +106,7 @@ func TestApplyQuickstartCodexBestPracticesAndRemoteCompactionName(t *testing.T) 
 		APIKey:               "sk-codex-999",
 		Model:                "gpt-5.4",
 		CodexReasoningEffort: "high",
+		CodexContextWindow:   "872K",
 		CodexSandboxMode:     "workspace-write",
 		CodexApprovalPolicy:  "on-request",
 	}, snapDir, 10)
@@ -93,6 +120,7 @@ func TestApplyQuickstartCodexBestPracticesAndRemoteCompactionName(t *testing.T) 
 	tomlRaw := mustReadFile(t, filepath.Join(home, ".codex", "config.toml"))
 	for _, want := range []string{
 		`model = "gpt-5.4"`,
+		`model_context_window = 872000`,
 		`model_provider = "nexus_llysc"`,
 		`name = "OpenAI"`,
 		`base_url = "https://nexus.itssx.com/api/common/v1"`,

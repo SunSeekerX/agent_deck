@@ -24,26 +24,36 @@ func (m *Controller) renderAppUpdateModal(p uikit.Palette) {
 		return style.Of(style.Width(modalW), style.MaxWidth(modalW))
 	})
 	safeTop := uikit.OverlaySafeTop(c)
-	maxNotesH := uikit.OverlayMaxHeightFunc(c, 220, 290)
+	maxNotesH := uikit.OverlayMaxHeightLockedFunc(c, 220, 290)
 
 	ui.Show(func() bool {
 		m.modalRev.Track()
 		return !m.shutDown && m.appUpdate.modalOpen
 	}, func() {
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock(overlayAppUpdateModal, uikit.DialogMaskLockOptions{
+				OnClose: uikit.Action(func() { m.CloseUpdateModal() }),
+				Busy: func() bool {
+					m.modalRev.Track()
+					m.settingsRev.Track()
+					return m.appUpdate.phase == host.AppUpdateApplying
+				},
+			})
 			back := ui.Box().Key("app-update-modal-backdrop").Style(
 				style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0),
 				style.Background(p.Backdrop), style.ZIndex(53), uikit.BackdropMotion,
 			)
-			back.OnClick(uikit.Action(func() { m.CloseUpdateModal() }))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 53)
 
 			ui.Column().Key("app-update-modal-wrap").Style(
-				style.Position(style.Absolute), style.Left(0), style.Top(safeTop), style.Right(0), style.Bottom(0),
+				style.Position(style.Absolute), style.Left(0), style.Top(safeTop), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve),
 				style.Align(style.Center), style.Justify(style.Center), style.Padding(12),
 				style.ZIndex(54), uikit.ModalMotion,
 			).PassThrough(true).Children(func() {
 				card := ui.Column().Key("app-update-modal-card").Selectable().Style(modalWidthAttr, style.Padding(16), style.Gap(12)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_settings_updater_modal_title"))
 				uikit.StyleFloatingPanel(card, p, 14, false)
+				mask.BindPanel(card)
 				card.Children(func() {
 					ui.DynamicOn(func() struct {
 						rev    uint64

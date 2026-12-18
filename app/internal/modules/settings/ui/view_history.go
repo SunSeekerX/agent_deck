@@ -1172,7 +1172,8 @@ func (m *Controller) renderChangeLogSummaryDiffBody(p uikit.Palette, rec appcfg.
 
 	ed := m.ensureHistorySummaryEditor(rec, p)
 	uikit.RenderEditorWithMinimap(ed, p, uikit.EditorMinimapOptions{
-		Key:        "hist-summary-ed-" + rec.ID,
-		FontOffset: -1,
+		Key:                 "hist-summary-ed-" + rec.ID,
+		FontOffset:          -1,
+		SkipAutoGlobalPrefs: true,
 	})
 }

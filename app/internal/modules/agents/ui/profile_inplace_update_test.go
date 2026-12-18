@@ -69,6 +69,58 @@ func newProfileInPlaceModuleFixture(t *testing.T, agentID string, files map[stri
 	return m, h, ag.PrimaryConfigPath
 }
 
+func TestCodexOfficialProfileModalRequiresCredentials(t *testing.T) {
+	for _, id := range []string{"codex", "codex_desktop"} {
+		t.Run(id, func(t *testing.T) {
+			m, h, _ := newProfileInPlaceModuleFixture(t, id, map[string]string{"config": "model = 'test'\n", "auth": "{}"})
+			m.OpenAddUpstreamProfileModal(m.agents[0])
+			m.profileModal.BackupCurrent = false
+			m.profileModal.ApplyNow = false
+			p := uikit.PaletteFor(false)
+			tt := ui.NewTester(func() { h.Overlays().RenderAll(p) }, 1280, 920)
+			tt.Advance(350 * time.Millisecond)
+			if err := tt.Click(i18n.T("t_profiles_modal_preset_official")); err != nil {
+				t.Fatal(err)
+			}
+			tt.Frame()
+			m.submitConfigProfileModal()
+			if !m.profileModal.Open || m.profileModal.ErrMsg != i18n.T("t_profiles_codex_auth_required") {
+				t.Fatalf("implicit auth accepted: %s", m.profileModal.ErrMsg)
+			}
+			if err := tt.Click(i18n.T("t_agents_auth_badge_chatgpt_oauth")); err != nil {
+				t.Fatal(err)
+			}
+			tt.Frame()
+			m.submitConfigProfileModal()
+			list, err := registry.ListConfigProfiles(m.dataDir())
+			if err != nil || len(list) != 1 || registry.ReadConfigProfileVisual(m.agents[0], list[0]).AuthMode != "chatgpt" {
+				t.Fatalf("explicit OAuth failed: %v / %s", err, m.profileModal.ErrMsg)
+			}
+		})
+	}
+}
+
+func TestCodexProfileRenameWithLegacyContextWindow(t *testing.T) {
+	m, _, _ := newProfileInPlaceModuleFixture(t, "codex", map[string]string{
+		"config": "model_context_window = 2097152\n",
+		"auth":   "{}",
+	})
+	ag := m.agents[0]
+	p, err := registry.CaptureCurrentConfigProfile(m.dataDir(), ag, "Legacy", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.SetConfigProfiles([]registry.ConfigProfile{p})
+	m.openEditConfigProfileModal(ag, p)
+	m.profileModal.Name = "Preserved"
+	m.profileModal.ApplyNow = false
+	m.submitConfigProfileModal()
+	list, err := registry.ListConfigProfiles(m.dataDir())
+	if err != nil || len(list) != 1 || list[0].Name != "Preserved" || list[0].Fingerprint != p.Fingerprint {
+		t.Fatalf("rename failed or changed snapshot: %v / %s", err, m.profileModal.ErrMsg)
+	}
+}
+
 func TestEditorSaveUpdatesActiveProfileInPlace(t *testing.T) {
 	m, _, configPath := newProfileInPlaceModuleFixture(t, "codex", map[string]string{
 		"config": "model = \"gpt-5.3\"\nmodel_provider = \"custom\"\n[model_providers.custom]\nname = \"Custom\"\nbase_url = \"https://relay.example/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n",

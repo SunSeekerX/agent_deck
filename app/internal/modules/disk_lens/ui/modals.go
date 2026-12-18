@@ -15,22 +15,22 @@ func (m *Module) renderDiskDeleteModal(p uikit.Palette) {
 		return dm.Open
 	}, func() {
 		ui.Overlay(func() {
-			ui.Box().Key("ddel-back").
-				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion).
-				OnClick(uikit.Action(func() {
-					if !dm.Busy {
-						m.dismissDiskDeleteModal()
-						m.modalRev.Bump()
-					}
-				}))
+			mask := uikit.NewDialogMaskLock("disk.delete", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
+			back := ui.Box().Key("ddel-back").
+				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 36)
 
-			ui.Column().Key("ddel-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(ui.Current())), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("ddel-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(ui.Current())), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
 				title := i18n.T("t_disk_del_title_recycle")
 				if dm.Permanent {
 					title = i18n.T("t_disk_del_title_perm")
 				}
-				panel := ui.Column().Key("ddel-panel").Selectable().Style(style.Width(m.modalWidth(520, 40)), style.MaxHeight(uikit.OverlayMaxHeightFunc(ui.Current(), 620, 32)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(title)
+				panel := ui.Column().Key("ddel-panel").Selectable().Style(style.Width(m.modalWidth(520, 40)), style.MaxHeight(uikit.OverlayMaxHeightLockedFunc(ui.Current(), 620, 32)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(title)
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 
 				panel.Children(func() {
 					hdrBg := p.WarningSoft
@@ -217,16 +217,20 @@ func (m *Module) renderDiskTagModal(p uikit.Palette) {
 		return tm.Open
 	}, func() {
 		ui.Overlay(func() {
-			ui.Box().Key("dtag-back").
-				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion).
-				OnClick(uikit.Action(func() {
+			mask := uikit.NewDialogMaskLock("disk.tag", uikit.DialogMaskLockOptions{
+				OnClose: m.modalRev.Action(func() {
 					tm.Open = false
-					m.modalRev.Bump()
-				}))
+				}),
+			})
+			back := ui.Box().Key("dtag-back").
+				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 36)
 
-			ui.Column().Key("dtag-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(ui.Current())), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("dtag-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(ui.Current())), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("dtag-panel").Selectable().Style(style.Width(m.modalWidth(520, 40)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_tag_modal_title"))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 
 				panel.Children(func() {
 					ui.Row().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center), style.Background(p.Rail), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
@@ -323,18 +327,24 @@ func (m *Module) renderDiskRulesModal(p uikit.Palette) {
 		return rm.Open
 	}, func() {
 		ui.Overlay(func() {
-			ui.Box().Key("drules-back").
-				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion).
-				OnClick(uikit.Action(func() {
-					if !rm.Syncing {
-						rm.Open = false
-						m.modalRev.Bump()
-					}
-				}))
+			mask := uikit.NewDialogMaskLock("disk.rules", uikit.DialogMaskLockOptions{
+				Busy: func() bool {
+					m.modalRev.Track()
+					return rm.Syncing
+				},
+				OnClose: m.modalRev.Action(func() {
+					rm.Open = false
+				}),
+			})
+			back := ui.Box().Key("drules-back").
+				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 36)
 
-			ui.Column().Key("drules-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(ui.Current())), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("drules-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(ui.Current())), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("drules-panel").Selectable().Style(style.Width(m.modalWidth(580, 48)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_rules_modal_title"))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 
 				panel.Children(func() {
 					ui.Row().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center), style.Background(p.Rail), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
@@ -472,16 +482,20 @@ func (m *Module) renderDiskVHDXModal(p uikit.Palette) {
 		return vm.Open && vm.Summary != nil
 	}, func() {
 		ui.Overlay(func() {
-			ui.Box().Key("dvhdx-back").
-				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion).
-				OnClick(uikit.Action(func() {
+			mask := uikit.NewDialogMaskLock("disk.vhdx", uikit.DialogMaskLockOptions{
+				OnClose: m.modalRev.Action(func() {
 					vm.Open = false
-					m.modalRev.Bump()
-				}))
+				}),
+			})
+			back := ui.Box().Key("dvhdx-back").
+				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 36)
 
-			ui.Column().Key("dvhdx-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(ui.Current())), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("dvhdx-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(ui.Current())), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("dvhdx-panel").Selectable().Style(style.Width(m.modalWidth(580, 48)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_vhdx_modal_title"))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 
 				panel.Children(func() {
 					ui.Row().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center), style.Background(p.WarningSoft), style.BorderColor(p.Warning.Alpha(0.30)), style.BorderWidth(0, 0, 1, 0)).Children(func() {
@@ -532,18 +546,24 @@ func (m *Module) renderDiskNewFolderModal(p uikit.Palette) {
 		return nm.Open
 	}, func() {
 		ui.Overlay(func() {
-			ui.Box().Key("dnewdir-back").
-				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion).
-				OnClick(uikit.Action(func() {
-					if !nm.Busy {
-						nm.Open = false
-						m.modalRev.Bump()
-					}
-				}))
+			mask := uikit.NewDialogMaskLock("disk.new_folder", uikit.DialogMaskLockOptions{
+				Busy: func() bool {
+					m.modalRev.Track()
+					return nm.Busy
+				},
+				OnClose: m.modalRev.Action(func() {
+					nm.Open = false
+				}),
+			})
+			back := ui.Box().Key("dnewdir-back").
+				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 36)
 
-			ui.Column().Key("dnewdir-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(ui.Current())), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("dnewdir-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(ui.Current())), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("dnewdir-panel").Selectable().Style(style.Width(m.modalWidth(440, 40)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_modal_new_folder_title"))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 
 				panel.Children(func() {
 					ui.Row().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center), style.Background(p.Rail), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
@@ -624,18 +644,24 @@ func (m *Module) renderDiskRenameModal(p uikit.Palette) {
 		return rm.Open
 	}, func() {
 		ui.Overlay(func() {
-			ui.Box().Key("dren-back").
-				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion).
-				OnClick(uikit.Action(func() {
-					if !rm.Busy {
-						rm.Open = false
-						m.modalRev.Bump()
-					}
-				}))
+			mask := uikit.NewDialogMaskLock("disk.rename", uikit.DialogMaskLockOptions{
+				Busy: func() bool {
+					m.modalRev.Track()
+					return rm.Busy
+				},
+				OnClose: m.modalRev.Action(func() {
+					rm.Open = false
+				}),
+			})
+			back := ui.Box().Key("dren-back").
+				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Background(p.Backdrop), style.ZIndex(36), uikit.BackdropMotion)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 36)
 
-			ui.Column().Key("dren-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(ui.Current())), style.Right(0), style.Bottom(0), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("dren-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(ui.Current())), style.Right(0), style.Bottom(uikit.DialogMaskHintReserve), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("dren-panel").Selectable().Style(style.Width(m.modalWidth(460, 40)), style.Overflow(style.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_disk_modal_rename_title"))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 
 				panel.Children(func() {
 					ui.Row().Style(style.Padding(12, 16), style.Gap(8), style.Align(style.Center), style.Background(p.Rail), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {

@@ -16,6 +16,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	sshcore "agent_deck/internal/drivers/ssh"
 	termkit "agent_deck/internal/drivers/terminal/kit"
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -432,5 +433,119 @@ func TestSSHHistoryPerHostIndependentOfGlobalLimit(t *testing.T) {
 	rows = m.paletteHistoryRows()
 	if len(rows) < 28 || rows[0].Tier != "window" || rows[0].Command != "echo sample-27" {
 		t.Fatal("reconnect lost original window history")
+	}
+}
+
+func TestSSHStickyLifecycleReconnectOutputSyncAndCustomKeybindingPriority(t *testing.T) {
+	h := newStubSSHHost(false)
+	h.queueUI = true
+	h.dataDir = t.TempDir()
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatal(err)
+	}
+	h.DrainUI()
+	t.Cleanup(func() {
+		_ = m.Shutdown(context.Background())
+		h.DrainUI()
+	})
+
+	// 1. Mount real terminal pane BEFORE session is attached (tab.session == nil, #4).
+	w := newTerminalWidgetState()
+	tab := &sshTerminalTab{ID: "tab-sticky-life", HostID: "h1", Title: "Prod", widget: w}
+	pDark := uikit.PaletteFor(true)
+	tt := ui.NewTester(func() {
+		m.renderNativeTerminalPane(pDark, tab)
+	}, 640, 220)
+	defer tt.Close()
+	tt.Frame()
+	if tt.HasText("npm run dev") {
+		t.Fatal("sticky bar should not render before session connects")
+	}
+
+	// 2. Attach first session and emit output via real stream -> OnDirty must sync sticky bar automatically (#4, #5).
+	stream1 := newPipeTermStream()
+	sess1 := m.newBoundTermSession(tab, stream1)
+	defer sess1.Close()
+	tab.session = sess1
+	tab.Connected = true
+	m.sshWS.tabs[tab.ID] = tab
+	m.syncTerminalVisibility()
+	sess1.SetVisible(true)
+
+	baseRev1 := sess1.Snapshot().Revision
+	stream1.feed("root@prod:~# npm run dev")
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		h.DrainUI()
+		if sess1.Snapshot().Revision > baseRev1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	revBefore := w.stickyRev.Peek()
+	sess1.SendKey(uv.KeyPressEvent{Code: uv.KeyEnter})
+	stream1.feed("\r\n" + strings.Repeat("vite serving...\r\n", 45))
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		h.DrainUI()
+		if w.stickyRev.Peek() > revBefore {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	h.DrainUI()
+	tt.Frame()
+	if !tt.HasText("npm run dev") {
+		t.Fatal("expected sticky bar to appear automatically on continuous output after deferred connection")
+	}
+
+	// 3. Reconnect replaces tab.session with sess2 -> sticky overlay must switch to sess2, never stay stuck on sess1 (#4).
+	stream2 := newPipeTermStream()
+	sess2 := m.newBoundTermSession(tab, stream2)
+	defer sess2.Close()
+	tab.session = sess2
+	m.syncTerminalVisibility()
+	sess2.SetVisible(true)
+	h.DrainUI()
+	tt.Frame()
+	if tt.HasText("npm run dev") {
+		t.Fatal("sticky bar stayed bound to old session after reconnect")
+	}
+	baseRev2 := sess2.Snapshot().Revision
+	stream2.feed("root@prod:~# docker compose logs -f")
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		h.DrainUI()
+		if sess2.Snapshot().Revision > baseRev2 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	revBefore2 := w.stickyRev.Peek()
+	sess2.SendKey(uv.KeyPressEvent{Code: uv.KeyEnter})
+	stream2.feed("\r\n" + strings.Repeat("api ready\r\n", 45))
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		h.DrainUI()
+		if w.stickyRev.Peek() > revBefore2 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	h.DrainUI()
+	tt.Frame()
+	if !tt.HasText("docker compose logs -f") {
+		t.Fatal("expected sticky bar to display new session command after reconnect")
+	}
+
+	// 4. Custom keybinding (including explicit unbound) on Ctrl+Up must take precedence over anchor jump (#10).
+	h.UpdateConfig(func(c *appcfg.Config) {
+		c.Terminal.Keybindings = []appcfg.TerminalKeybinding{
+			{Keys: "ctrl+up", Action: termkit.KeyActionUnbound},
+		}
+	})
+	if sess2.ScrollOffset() != 0 {
+		t.Fatalf("expected sess2 at bottom before Ctrl+Up test, offset=%d", sess2.ScrollOffset())
+	}
+	_ = m.handleTerminalKeyDown(tab, ui.KeyEvent{Key: ui.KeyUp, Mods: ui.Ctrl})
+	if sess2.ScrollOffset() != 0 {
+		t.Fatalf("unbound Ctrl+Up was intercepted by anchor jump! offset=%d", sess2.ScrollOffset())
 	}
 }

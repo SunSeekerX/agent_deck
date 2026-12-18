@@ -73,14 +73,19 @@ func (m *Module) renderUninstallModal(p uikit.Palette) {
 			}
 		}
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("software.uninstall", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("sw-un-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(38)).Style(uikit.BackdropMotion)
-			back.OnClick(closeModal)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 38)
 
-			ui.Column().Key("sw-un-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("sw-un-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("sw-un-panel").Selectable().Style(s.Width(func() float32 { return m.modalWidth(540, 48) }), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_software_un_modal_title"))
-					uikit.StyleFloatingPanel(panel, p, 13, false)
+				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 
-					panel.Children(func() {
+				panel.Children(func() {
 						ui.DynamicOn(func() swUninstallModalKey {
 							m.modalRev.Track()
 							um := &m.ws.UninstallModal
@@ -280,14 +285,19 @@ func (m *Module) renderLeftoverModal(p uikit.Palette) {
 		}
 
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("software.leftover", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("sw-lo-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(39)).Style(uikit.BackdropMotion)
-			back.OnClick(closeModal)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 39)
 
-			ui.Column().Key("sw-lo-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(40), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("sw-lo-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(40), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("sw-lo-panel").Selectable().Style(s.Width(func() float32 { return m.modalWidth(680, 56) }), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_software_leftover_title"))
-					uikit.StyleFloatingPanel(panel, p, 13, false)
+				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 
-					panel.Children(func() {
+				panel.Children(func() {
 						// 标题条
 						ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center), s.Background(p.WarningSoft), s.BorderColor(p.Warning.Alpha(0.35)), s.BorderWidth(0, 0, 1, 0)).Children(func() {
 							ui.Icon(uikit.IconSearch).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Warning), s.NoShrink(true))
@@ -499,14 +509,19 @@ func (m *Module) renderBatchModal(p uikit.Palette) {
 		}
 
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("software.batch", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("sw-bm-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(38)).Style(uikit.BackdropMotion)
-			back.OnClick(closeModal)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 38)
 
-			ui.Column().Key("sw-bm-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("sw-bm-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("sw-bm-panel").Selectable().Style(s.Width(func() float32 { return m.modalWidth(580, 48) }), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_software_batch_modal_title"))
-					uikit.StyleFloatingPanel(panel, p, 13, false)
+				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 
-					panel.Children(func() {
+				panel.Children(func() {
 						ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center), s.Background(p.DangerSoft), s.BorderColor(p.Danger.Alpha(0.30)), s.BorderWidth(0, 0, 1, 0)).Children(func() {
 							ui.Icon(uikit.IconLayers).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Danger), s.NoShrink(true))
 							ui.Text(func() string {
@@ -594,18 +609,29 @@ func (m *Module) renderExportModal(p uikit.Palette) {
 		return m.ws.ExportModal.Open
 	}, func() {
 		closeModal := func() {
-			m.ws.ExportModal.Open = false
-			m.modalRev.Bump()
+			if !m.ws.ExportModal.Busy {
+				m.ws.ExportModal.Open = false
+				m.modalRev.Bump()
+			}
 		}
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("software.export", uikit.DialogMaskLockOptions{
+				Busy: func() bool {
+					m.modalRev.Track()
+					return m.ws.ExportModal.Busy
+				},
+				OnClose: closeModal,
+			})
 			back := ui.Box().Key("sw-ex-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(37)).Style(uikit.BackdropMotion)
-			back.OnClick(closeModal)
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 37)
 
-			ui.Column().Key("sw-ex-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(38), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("sw-ex-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(38), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("sw-ex-panel").Selectable().Style(s.Width(func() float32 { return m.modalWidth(460, 40) }), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_software_export_title"))
-					uikit.StyleFloatingPanel(panel, p, 13, false)
+				uikit.StyleFloatingPanel(panel, p, 13, false)
+				mask.BindPanel(panel)
 
-					panel.Children(func() {
+				panel.Children(func() {
 						ui.DynamicOn(func() swExportModalKey {
 							m.modalRev.Track()
 							m.listRev.Track()

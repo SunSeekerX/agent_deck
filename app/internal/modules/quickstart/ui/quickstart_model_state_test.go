@@ -11,6 +11,29 @@ import (
 	"agent_deck/internal/modules/quickstart/model_fetch"
 )
 
+func TestQuickstartCodexWindowDraft(t *testing.T) {
+	m := New()
+	if err := m.Init(newMockQuickstartHost(t, true)); err != nil {
+		t.Fatal(err)
+	}
+	m.state.TargetID = "codex"
+	m.applyQuickstartGroupURL("a", "https://relay.example/a/v1")
+	before := quickstartDraftFingerprintOf(m.buildQuickstartApplyRequest())
+	m.setQuickstartCodexContextWindow("", true)
+	if req := m.buildQuickstartApplyRequest(); !req.CodexContextWindowEdited || quickstartDraftFingerprintOf(req) == before {
+		t.Fatal("explicit catalog default lost in request or draft fingerprint")
+	}
+	m.setQuickstartCodexContextWindow("872000", true)
+	m.applyQuickstartGroupURL("a", "https://relay.example/a/v1/")
+	if m.state.CodexContextWindow != "872000" {
+		t.Fatal("same endpoint reset the current selection")
+	}
+	m.applyQuickstartGroupURL("b", "https://relay.example/b/v1")
+	if req := m.buildQuickstartApplyRequest(); req.CodexContextWindow != "" || req.CodexContextWindowEdited {
+		t.Fatal("window selection leaked across groups")
+	}
+}
+
 func setQuickstartTestModel(m *Module, field, value string) {
 	switch field {
 	case "fast":

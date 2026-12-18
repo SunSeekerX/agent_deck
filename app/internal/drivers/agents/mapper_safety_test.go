@@ -665,3 +665,150 @@ api_key="previous-key"
 		t.Fatal("old upstream credential retained")
 	}
 }
+
+func TestCodexCatalogDualWindowAndContextWindowNormalization(t *testing.T) {
+	t.Parallel()
+	raw := []byte(`{"models":[{
+		"slug":"gpt-5.6-sol",
+		"display_name":"GPT-5.6-Sol",
+		"visibility":"list",
+		"supported_in_api":true,
+		"priority":1,
+		"shell_type":"unified_exec",
+		"support_verbosity":true,
+		"experimental_supported_tools":[],
+		"truncation_policy":{"mode":"tokens","limit":10000},
+		"supported_reasoning_levels":[{"effort":"high","description":"High"}],
+		"base_instructions":"inst",
+		"context_window":272000,
+		"max_context_window":872000
+	},{
+		"slug":"amazon-ergo",
+		"display_name":"Amazon Ergo",
+		"visibility":"list",
+		"supported_in_api":true,
+		"priority":2,
+		"shell_type":"unified_exec",
+		"support_verbosity":false,
+		"experimental_supported_tools":[],
+		"truncation_policy":{"mode":"tokens","limit":10000},
+		"supported_reasoning_levels":[{"effort":"high","description":"High"}],
+		"base_instructions":"inst",
+		"context_window":1000000,
+		"max_context_window":1000000,
+		"effective_context_window_percent":95
+	}]}`)
+	models, ok := ParseCodexCatalog(raw)
+	if !ok || len(models) != 2 {
+		t.Fatalf("ParseCodexCatalog failed: ok=%v len=%d", ok, len(models))
+	}
+	if models[0].ContextWindow != 272000 || models[0].MaxContextWindow != 872000 || models[0].DefaultUsableWindow() != 258400 || models[0].MaxUsableWindow() != 828400 {
+		t.Fatalf("unexpected gpt-5.6-sol windows: %+v def=%d max=%d", models[0], models[0].DefaultUsableWindow(), models[0].MaxUsableWindow())
+	}
+	if models[1].DefaultUsableWindow() != 950000 || models[1].MaxUsableWindow() != 950000 {
+		t.Fatalf("unexpected amazon-ergo windows: def=%d max=%d", models[1].DefaultUsableWindow(), models[1].MaxUsableWindow())
+	}
+	if got, err := NormalizeCodexContextWindow("872K"); err != nil || got != "872000" {
+		t.Fatalf("NormalizeCodexContextWindow(872K) = %q, %v", got, err)
+	}
+	if got, err := NormalizeCodexContextWindow("1M"); err != nil || got != "1000000" {
+		t.Fatalf("NormalizeCodexContextWindow(1M) = %q, %v", got, err)
+	}
+	if _, err := NormalizeCodexContextWindow("100"); err == nil {
+		t.Fatal("expected error for below-min context window")
+	}
+	if !models[0].CompactConflict("872000", "180000") {
+		t.Fatal("expected compact conflict for 180K compact under 872K window")
+	}
+	if models[0].CompactConflict("872000", "700000") || models[0].CompactConflict("872000", "") {
+		t.Fatal("unexpected compact conflict for safe or empty compact limit")
+	}
+}
+
+func TestCodexResolvedWindowAndCompactLimit(t *testing.T) {
+	limit := int64(200000)
+	w := CodexWindow{ContextWindow: 272000, MaxContextWindow: 872000, AutoCompactTokenLimit: &limit}
+	if w.Usable("1M") != 828400 || w.CompactConflict("1M", "450000") || w.DefaultCompactLimit("1M") != limit || !w.CompactConflict("1M", "") {
+		t.Fatal("window, headroom or catalog compression ignored")
+	}
+	if w.DefaultCompactLimit("128K") != 115200 {
+		t.Fatal("missing 90% cap on a smaller override")
+	}
+	if got := w.Presets(); len(got) != 2 || got[1].Value != "872000" {
+		t.Fatalf("wrong unlock choice: %v", got)
+	}
+	w.MaxContextWindow = w.ContextWindow
+	if got := w.Presets(); len(got) != 1 || got[0].Value != "" || w.ExceedsStandardTier("1M") {
+		t.Fatalf("fixed model advertised unlock or tier: %v", got)
+	}
+	w.MaxContextWindow = 0
+	if got := w.Presets(); len(got) != 3 || got[1].ID == "unlock" || w.Usable("1M") != 950000 {
+		t.Fatalf("unknown maximum advertised as known: %v", got)
+	}
+}
+
+func TestApplyVisualConfigCodexContextWindowAndDiscoveryRepair(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	snapDir := filepath.Join(t.TempDir(), "snaps")
+	cfgPath := filepath.Join(home, ".codex", "config.toml")
+	authPath := filepath.Join(home, ".codex", "auth.json")
+
+	mustWriteFile(t, cfgPath, strings.Join([]string{
+		`model = "gpt-5.6-sol"`,
+		`model_provider = "relay"`,
+		`model_context_window = 262144`,
+		``,
+		`[features]`,
+		`api_key_model_discovery = false`,
+		``,
+		`[model_providers.relay]`,
+		`name = "OpenAI"`,
+		`base_url = "https://nexus.itssx.com/api/codex_canary_v01"`,
+		`model_catalog_url = "https://nexus.itssx.com/api/codex_canary_v01/models"`,
+		`wire_api = "responses"`,
+		`requires_openai_auth = true`,
+		``,
+	}, "\n"))
+	mustWriteFile(t, authPath, `{"OPENAI_API_KEY":"sk-1","auth_mode":"apikey"}`)
+
+	ag := makeTestAgent(t, "codex", home)
+	initial := ReadVisualConfig(ag)
+	if initial.ModelContextWindow != "262144" {
+		t.Fatalf("readCodexVisual ModelContextWindow = %q, want 262144", initial.ModelContextWindow)
+	}
+
+	// 1. Switch endpoint WITH explicit ModelContextWindow + verified catalog: writes new window & repairs api_key_model_discovery = true
+	if err := ApplyVisualConfig(ag, VisualConfig{
+		BaseURL:             "https://nexus.itssx.com/api/claude_max_lite",
+		APIKey:              "sk-1",
+		Model:               "gpt-5.6-sol",
+		WireAPI:             "responses",
+		CodexCatalogURL:     "https://nexus.itssx.com/api/claude_max_lite/models",
+		ModelContextWindow:  "872K",
+		ContextWindowEdited: true,
+	}, snapDir, 10); err != nil {
+		t.Fatalf("ApplyVisualConfig(explicit window on switch) failed: %v", err)
+	}
+	got := mustReadFile(t, cfgPath)
+	for _, want := range []string{
+		`model_context_window = 872000`,
+		`model_catalog_url = "https://nexus.itssx.com/api/claude_max_lite/models"`,
+		`api_key_model_discovery = true`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in config.toml:\n%s", want, got)
+		}
+	}
+
+	// 2. Explicit clear deletes model_context_window to follow catalog default
+	vClear := ReadVisualConfig(ag)
+	vClear.ModelContextWindow = ""
+	vClear.ContextWindowEdited = true
+	if err := ApplyVisualConfig(ag, vClear, snapDir, 10); err != nil {
+		t.Fatalf("ApplyVisualConfig(clear window) failed: %v", err)
+	}
+	if strings.Contains(mustReadFile(t, cfgPath), "model_context_window") {
+		t.Fatalf("expected model_context_window removed on explicit clear:\n%s", mustReadFile(t, cfgPath))
+	}
+}

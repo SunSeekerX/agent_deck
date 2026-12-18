@@ -1853,13 +1853,16 @@ func (m *Module) renderLocalDangerConfirmModal(p uikit.Palette) {
 			modalW = max(float32(320), winW-40)
 		}
 		ui.Overlay(func() {
+			mask := uikit.NewDialogMaskLock("loc-danger", uikit.DialogMaskLockOptions{
+				Strict: true,
+			})
 			back := ui.Box().Key("loc-danger-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(46), uikit.BackdropMotion)
-			back.OnClick(m.modalRev.Action(func() {
-				dm.Open = false
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 46)
 
-			ui.Column().Key("loc-danger-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(47), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("loc-danger-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(47), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("loc-danger-panel").Selectable().Style(s.Width(modalW), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_term_parity_danger_title"))
+				mask.BindPanel(panel)
 				uikit.StyleFloatingPanel(panel, p, 13, false)
 				panel.Children(func() {
 					ui.Row().Unselectable().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center), s.Background(p.DangerSoft), s.BorderColor(p.Danger.Alpha(0.35)), s.BorderWidth(0, 0, 1, 0)).Children(func() {

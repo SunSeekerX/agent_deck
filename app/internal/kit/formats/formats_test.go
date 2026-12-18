@@ -5,6 +5,49 @@ import (
 	"testing"
 )
 
+func TestTOMLWindowPatchPreservesMultilineInstructions(t *testing.T) {
+	for _, quote := range []string{"\"\"\"", "'''"} {
+		prompt := "developer_instructions = " + quote + "\r\nmodel_context_window = 123\r\n[features]\r\napi_key_model_discovery = false\r\n" + quote + "\r\n"
+		raw := prompt + "model_context_window = 200000\r\n[features]\r\napi_key_model_discovery = false\r\n"
+		out, err := PatchTOMLKey(raw, "", "model_context_window", 872000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err = PatchTOMLKey(out, "features", "api_key_model_discovery", true)
+		if err != nil || out != prompt+"model_context_window = 872000\r\n[features]\r\napi_key_model_discovery = true\r\n" {
+			t.Fatalf("patch changed instruction text: %q / %v", out, err)
+		}
+		out, err = DeleteTOMLKey(out, "", "model_context_window")
+		if err != nil || out != prompt+"[features]\r\napi_key_model_discovery = true\r\n" {
+			t.Fatalf("delete changed instruction text: %q / %v", out, err)
+		}
+	}
+}
+
+func TestTOMLDiscoveryPreservesInlineAndDottedFeatures(t *testing.T) {
+	for _, raw := range []string{
+		"features = { api_key_model_discovery = false, other = false } # retain\n",
+		"features.api_key_model_discovery = false # retain\nfeatures.other = false\n",
+		"features.other = false # retain\n",
+	} {
+		for _, key := range []string{"api_key_model_discovery", "untrusted_as_tool_output"} {
+			out, err := PatchTOMLKey(raw, "features", key, key == "api_key_model_discovery")
+			if err != nil {
+				t.Fatalf("patch %q: %v", raw, err)
+			}
+			raw = out
+		}
+		doc, err := ParseTOML(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		features := doc["features"].(map[string]any)
+		if features["api_key_model_discovery"] != true || features["other"] != false || features["untrusted_as_tool_output"] != false || !strings.Contains(raw, "# retain") {
+			t.Fatalf("feature patch lost settings: %s", raw)
+		}
+	}
+}
+
 func TestJSONCStripAndPatchPreservesComments(t *testing.T) {
 	src := `{
   // 用户保留注释

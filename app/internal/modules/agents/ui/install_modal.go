@@ -195,13 +195,18 @@ func (m *Module) renderAgentInstallModal(p uikit.Palette) {
 		return m.installModal.Open
 	}, func() {
 		ui.Overlay(func() {
+			c := ui.Current()
+			mask := uikit.NewDialogMaskLock("agents_install_modal", uikit.DialogMaskLockOptions{
+				OnClose: uikit.Action(func() {
+					m.closeInstallModal()
+				}),
+			})
 			back := ui.Box().Key("ainst-back").Style(
 				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
 				s.Background(p.Backdrop), s.ZIndex(34), uikit.BackdropMotion,
 			)
-			back.OnClick(uikit.Action(func() {
-				m.closeInstallModal()
-			}))
+			mask.BindBackdrop(back)
+			mask.RenderHint(p, 34)
 
 			makeKey := func() agentInstallModalKey {
 				m.uninstallRev.Track()
@@ -214,7 +219,7 @@ func (m *Module) renderAgentInstallModal(p uikit.Palette) {
 			}
 
 			ui.Column().Key("ainst-center-wrap").Style(
-				s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(ui.Current())), s.Right(0), s.Bottom(0),
+				s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(c)), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve),
 				s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center),
 				s.ZIndex(35), uikit.EditorModalMotion,
 			).PassThrough(true).Children(func() {
@@ -223,10 +228,11 @@ func (m *Module) renderAgentInstallModal(p uikit.Palette) {
 				panel := ui.Column().Key("ainst-panel").Selectable().Style(
 					s.Width(m.coreModalWidthFunc(580, 44)),
 					s.MaxWidth(s.Percent(100)),
-					s.MaxHeight(uikit.OverlayMaxHeightFunc(ui.Current(), 660, 24)),
+					s.MaxHeight(uikit.OverlayMaxHeightLockedFunc(c, 660, 24)),
 					s.Overflow(s.Clip),
 				).Modal().Role(ui.RoleDialog).Label(spec.Name + " · " + title)
 				styleAgentDialog(panel, p, 13)
+				mask.BindPanel(panel)
 
 				panel.Children(func() {
 					// 固定头部
