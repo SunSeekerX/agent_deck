@@ -291,11 +291,61 @@ func TestCodeWorkspaceOverlayProviderAndEscapeGuards(t *testing.T) {
 	mod, h := newTestCodeWSModule(t, true)
 	stack := h.Overlays()
 
-	if stack.Len() != 15 {
-		t.Fatalf("expected 15 overlays registered, got %d", stack.Len())
+	if stack.Len() != 24 {
+		t.Fatalf("expected 24 overlays registered, got %d", stack.Len())
 	}
 	if stack.HasBlockingModal() {
 		t.Fatal("expected no blocking modal initially")
+	}
+
+	// Delete Project Folder modal overlay (blocks Escape while Deleting is in progress)
+	mod.codeWS.DeleteFolderModal = workspaceDeleteFolderModalState{Open: true, Deleting: true}
+	if !stack.HasBlockingModal() || !stack.HandleEscape() || !mod.codeWS.DeleteFolderModal.Open {
+		t.Fatal("DeleteFolderModal must swallow Escape without closing while Deleting is in progress")
+	}
+	mod.codeWS.DeleteFolderModal.Deleting = false
+	if !stack.HandleEscape() || mod.codeWS.DeleteFolderModal.Open {
+		t.Fatal("DeleteFolderModal overlay escape close failed")
+	}
+
+	// Command History modal overlay
+	mod.term.CommandHistoryModal.Open = true
+	if !stack.HasBlockingModal() || !stack.HandleEscape() || mod.term.CommandHistoryModal.Open {
+		t.Fatal("CommandHistoryModal overlay open/escape mismatch")
+	}
+
+	// Local History, Mount Remote SSH, LSP Extensions, Rename & Code Actions overlays
+	pwNew := mod.ensureCWSPower()
+	pwNew.LocalHistoryModal.Open = true
+	if !stack.HasBlockingModal() || !stack.HandleEscape() || pwNew.LocalHistoryModal.Open {
+		t.Fatal("LocalHistoryModal overlay open/escape mismatch")
+	}
+	pwNew.MountSSHModal.Open = true
+	if !stack.HasBlockingModal() || !stack.HandleEscape() || pwNew.MountSSHModal.Open {
+		t.Fatal("MountSSHModal overlay open/escape mismatch")
+	}
+	pwNew.LSPExtModal.Open = true
+	if !stack.HasBlockingModal() || !stack.HandleEscape() || pwNew.LSPExtModal.Open {
+		t.Fatal("LSPExtModal overlay open/escape mismatch")
+	}
+	pwNew.LSPRenameModal.Open = true
+	if !stack.HasBlockingModal() || !stack.HandleEscape() || pwNew.LSPRenameModal.Open {
+		t.Fatal("LSPRenameModal overlay open/escape mismatch")
+	}
+	pwNew.LSPActionsModal.Open = true
+	if !stack.HasBlockingModal() || !stack.HandleEscape() || pwNew.LSPActionsModal.Open {
+		t.Fatal("LSPActionsModal overlay open/escape mismatch")
+	}
+
+	// Problems & Definition Picker overlays
+	mod.OpenProblemsModal("current")
+	if !stack.HasBlockingModal() || !stack.HandleEscape() || mod.cwsPower.ProblemsModal.Open {
+		t.Fatal("ProblemsModal overlay open/escape mismatch")
+	}
+	pw := mod.ensureCWSPower()
+	pw.DefPickerModal.Open = true
+	if !stack.HasBlockingModal() || !stack.HandleEscape() || pw.DefPickerModal.Open {
+		t.Fatal("DefPickerModal overlay open/escape mismatch")
 	}
 
 	// 1. QuickOpen

@@ -30,6 +30,12 @@ func TestBuiltinCatalogZeroHybridSplitInvariants(t *testing.T) {
 		{"goose_desktop", "Desktop", InstallKindDesktop, "goose"},
 		{"zcode", "Desktop", InstallKindDesktop, "zcode_cli"},
 		{"openclaw_desktop", "Desktop", InstallKindDesktop, "openclaw"},
+		{"trae", "IDE", InstallKindIDE, "trae_cli"},
+		{"qoder", "IDE", InstallKindIDE, "qoder_cli"},
+		{"warp", "Desktop", InstallKindDesktop, "warp_cli"},
+		{"mimo_desktop", "Desktop", InstallKindDesktop, "mimo_code"},
+		{"zeroclaw_desktop", "Desktop", InstallKindDesktop, "zeroclaw"},
+		{"lobehub", "Desktop", InstallKindDesktop, "lobehub_cli"},
 	}
 
 	for _, pair := range pairs {
@@ -68,6 +74,38 @@ func TestBuiltinCatalogZeroHybridSplitInvariants(t *testing.T) {
 		}
 	}
 
+	extPairs := []struct {
+		extID string
+		cliID string
+	}{
+		{"cline", "cline_cli"},
+		{"kilocode", "kilo_cli"},
+		{"amp_ext", "amp"},
+		{"augment", "auggie"},
+	}
+	for _, pair := range extPairs {
+		ext, ok := FindSpec(pair.extID)
+		if !ok {
+			t.Fatalf("missing split extension spec %q", pair.extID)
+		}
+		if ext.Category != "Extension" || ext.CLICommand != "" {
+			t.Fatalf("%s must be pure Extension with empty CLICommand, got cat=%q cli=%q", pair.extID, ext.Category, ext.CLICommand)
+		}
+		if got := classifyInstallKind(ext, true, true); got != InstallKindExtension {
+			t.Fatalf("%s classifyInstallKind = %q, want extension", pair.extID, got)
+		}
+		cli, ok := FindSpec(pair.cliID)
+		if !ok {
+			t.Fatalf("missing split CLI spec %q", pair.cliID)
+		}
+		if cli.Category != "CLI" || cli.CLICommand == "" {
+			t.Fatalf("%s must be CLI with non-empty CLICommand, got cat=%q cli=%q", pair.cliID, cli.Category, cli.CLICommand)
+		}
+		if got := classifyInstallKind(cli, true, true); got != InstallKindCLI {
+			t.Fatalf("%s classifyInstallKind = %q, want cli", pair.cliID, got)
+		}
+	}
+
 	for _, spec := range Catalog() {
 		if got := classifyInstallKind(spec, true, true); got == InstallKindHybrid {
 			t.Fatalf("builtin spec %q still classifies as InstallKindHybrid", spec.ID)
@@ -99,6 +137,15 @@ func TestSplitAgentsSharedConfigIsolationAndWSL(t *testing.T) {
 	writeFile(".openclaw/openclaw.json", `{"model":"claude-sonnet-4-5"}`)
 	writeFile(".zcode/v2/provider_config.json", `{"providers":{}}`)
 	writeFile(".config/goose/config.yaml", "GOOSE_PROVIDER: openai\n")
+	writeFile(".trae/mcp.json", `{"mcpServers":{}}`)
+	writeFile(".qoder/settings.json", `{"model":"gpt-5.4"}`)
+	writeFile(".warp/.mcp.json", `{"mcpServers":{}}`)
+	writeFile(".config/mimocode/mimocode.jsonc", `{"model":"relay/claude-sonnet-4-5"}`)
+	writeFile(".zeroclaw/config.toml", "default_model = \"gpt-5.4\"\n")
+	writeFile(".config/kilo/kilo.json", `{"model":"relay/claude-sonnet-4-5"}`)
+	writeFile(".config/amp/settings.json", `{"amp.mcpServers":{}}`)
+	writeFile(".augment/settings.json", `{"mcpServers":{}}`)
+	writeFile(".cline/data/settings/providers.json", `{"version":1}`)
 
 	// 同时在 WSL ~/.local/bin 放入真实 kiro-cli、agy、agent（cursor-agent 别名）
 	writeFile(".local/bin/kiro-cli", "#!/bin/sh\necho kiro-cli 3.3.0\n")
@@ -132,14 +179,27 @@ func TestSplitAgentsSharedConfigIsolationAndWSL(t *testing.T) {
 	}
 
 	// WSL 环境下所有 IDE/Desktop 绝不可因为共享配置文件被误判已安装
-	for _, deskID := range []string{"kiro", "cursor", "antigravity", "codex_desktop", "opencode_desktop", "goose_desktop", "zcode", "openclaw_desktop"} {
+	for _, deskID := range []string{
+		"kiro", "cursor", "antigravity", "codex_desktop", "opencode_desktop", "goose_desktop", "zcode", "openclaw_desktop",
+		"trae", "qoder", "warp", "mimo_desktop", "zeroclaw_desktop", "lobehub",
+	} {
 		if byID[deskID].Installed {
 			t.Fatalf("desktop/IDE %q must NOT be marked installed in WSL from shared dotfiles", deskID)
 		}
 	}
 
-	// 仅有共享配置且无对应 CLI 可执行文件时，codex / opencode / openclaw / goose / zcode_cli 绝不可被误判已安装
-	for _, cliID := range []string{"codex", "opencode", "openclaw", "goose", "zcode_cli"} {
+	// WSL 环境下共享 CLI 配置绝不可把纯 VS Code 扩展误判已安装
+	for _, extID := range []string{"cline", "kilocode", "amp_ext", "augment"} {
+		if byID[extID].Installed {
+			t.Fatalf("extension %q must NOT be marked installed in WSL from CLI/shared dotfiles", extID)
+		}
+	}
+
+	// 仅有共享配置且无对应 CLI 可执行文件时，CLI 兄弟绝不可被误判已安装
+	for _, cliID := range []string{
+		"codex", "opencode", "openclaw", "goose", "zcode_cli",
+		"trae_cli", "qoder_cli", "mimo_code", "zeroclaw", "kilo_cli", "amp", "auggie",
+	} {
 		if byID[cliID].Installed {
 			t.Fatalf("CLI %q must NOT be marked installed solely from shared dotfiles without CLI binary", cliID)
 		}
@@ -288,6 +348,8 @@ func TestDesktopReloadDoesNotKillSameNameCLISession(t *testing.T) {
 		{"zcode", "zcode.exe", `C:\Users\ssx\AppData\Local\Programs\ZCode\ZCode.exe`, `C:\Users\ssx\AppData\Roaming\npm\zcode.exe`},
 		{"codex_desktop", "codex.exe", `C:\Program Files\WindowsApps\OpenAI.Codex_1.0\Codex.exe`, `C:\Users\ssx\AppData\Roaming\npm\codex.exe`},
 		{"claude_desktop", "claude.exe", `C:\Users\ssx\AppData\Local\AnthropicClaude\Claude.exe`, `C:\Users\ssx\.local\bin\claude.exe`},
+		{"mimo_desktop", "mimo.exe", `C:\Users\ssx\AppData\Local\Programs\MiMo\MiMo.exe`, `C:\Users\ssx\AppData\Roaming\npm\mimo.exe`},
+		{"zeroclaw_desktop", "zeroclaw.exe", `C:\Users\ssx\AppData\Local\Programs\ZeroClaw\ZeroClaw.exe`, `C:\Users\ssx\.local\bin\zeroclaw.exe`},
 	}
 
 	for _, tc := range cases {

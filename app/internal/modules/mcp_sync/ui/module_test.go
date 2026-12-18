@@ -153,8 +153,8 @@ func TestMCPSyncBothFeaturesSharedControllerAndOverlays(t *testing.T) {
 	}
 
 	reg.RegisterAllOverlays(h.Overlays())
-	if h.Overlays().Len() != 6 {
-		t.Fatalf("expected 6 overlays registered, got %d", h.Overlays().Len())
+	if h.Overlays().Len() != 7 {
+		t.Fatalf("expected 7 overlays registered, got %d", h.Overlays().Len())
 	}
 
 	// Verify all MCP + Rules overlays open and close via Escape
@@ -190,6 +190,14 @@ func TestMCPSyncBothFeaturesSharedControllerAndOverlays(t *testing.T) {
 		t.Fatalf("expected rules_new_skill_modal top, got %q", h.Overlays().TopOpenID())
 	}
 	_ = h.Overlays().HandleEscape()
+
+	ctrl.OpenSyncAllMCPPreview()
+	if h.Overlays().TopOpenID() != "mcp_sync_preview_modal" {
+		t.Fatalf("expected mcp_sync_preview_modal top, got %q", h.Overlays().TopOpenID())
+	}
+	if !h.Overlays().HandleEscape() || h.Overlays().HasBlockingModal() {
+		t.Fatal("expected Escape to close mcp_sync_preview_modal")
+	}
 
 	// Add MCP via modal commit
 	ctrl.OpenAddMCPModal()
@@ -327,6 +335,7 @@ func TestHeadlessRenderMCPAndRulesAllTabsAndModals(t *testing.T) {
 	ctrl.OpenTemplateMCPModal()
 	ctrl.OpenHooksSecurityModal()
 	ctrl.OpenNewSkillModal()
+	ctrl.OpenSyncAllMCPPreview()
 	ctrl.OpenRuleDraftQuitModal()
 
 	p := uikit.PaletteFor(false)
@@ -730,5 +739,25 @@ func TestMCPSyncReactivitySwitchEditorAndSecurityRemoval(t *testing.T) {
 	}
 	if se := ttRules.StaticEffects(); len(se) > 0 {
 		t.Fatalf("Rules view static effects: %v", se)
+	}
+}
+
+func TestMCPEndpointChangeDropsInheritedHeaders(t *testing.T) {
+	h := newStubMCPSyncHost(true)
+	reg := host.NewFeatureRegistry()
+	f := NewMCPFeature()
+	reg.Register(f)
+	if err := reg.InitAll(h); err != nil {
+		t.Fatal(err)
+	}
+	ctrl := f.Controller()
+	ctrl.mcpServers = []appcfg.MCPServerConfig{{ID: "remote", Name: "Remote", Transport: "http", URL: "https://one.example", Headers: map[string]string{"Authorization": "Bearer private", "Cookie": "private", "Accept": "application/json"}}}
+	ctrl.openMCPEditor(0)
+	ctrl.mcpModal.URL = "https://two.example"
+	ctrl.mcpModal.HeadersText += "\nX-API-Key: replacement"
+	ctrl.commitMCPModal()
+	after := ctrl.mcpServers[0]
+	if after.Headers["Authorization"] != "" || after.Headers["Cookie"] != "" || after.Headers["Accept"] != "application/json" || after.Headers["X-API-Key"] != "replacement" {
+		t.Fatal("unsafe inherited credentials")
 	}
 }

@@ -1,41 +1,19 @@
 {
-  "storage": {
-    "hot_cache": {
-      "analogy": "In-Process Redis Tier",
-      "desc": "Lock-free Otter v2 S3-FIFO object cache paired with off-heap zero-GC FastCache buffers for sub-microsecond UI filtering and frame-locked rendering.",
-      "metric": "Nanosecond Hit · Zero GC"
-    },
-    "core_tx": {
-      "analogy": "MVCC Relational Core",
-      "desc": "Loads Turso Rust via purego to eliminate single-writer lock contention, hosting session metadata, SSH topology, DPAPI encrypted OAuth vaults, and audit logs.",
-      "metric": "Concurrent MVCC · DPAPI Vault"
-    },
-    "kv_lsm": {
-      "analogy": "High-Throughput LSM KV",
-      "desc": "Handles high-write workloads with zstd compression for parsed session details, terminal scrollback paging, and gateway payload capture buffers.",
-      "metric": "Zstd Compression · High Write IOPS"
-    },
-    "columnar": {
-      "analogy": "Embedded ClickHouse OLAP",
-      "desc": "Statically linked DuckDB 2.0 LTS powers gateway telemetry, P50/P95 latency quantiles, 5h/7d token cost ledgers, SSH metrics, and ZSTD Parquet cold archives.",
-      "metric": "Instant OLAP · ZSTD Parquet"
-    },
-    "hybrid_search": {
-      "analogy": "Vector + Trigram Hybrid Search",
-      "desc": "Fuses Alibaba Zvec Proxima 128-dim semantic vectors with native C SQLite FTS5 trigram indexing via RRF for instant exact CJK substring & semantic recall.",
-      "metric": "128-d Semantic + CJK Substring"
-    }
-  },
   "agents": {
     "claude": "Comment-safe patching, MCP sync, JSONL sessions & additive-only reload check",
     "codex": "ChatGPT OAuth, managed daemon restart loop, rollout transcripts & updates",
     "gemini": "Google OAuth / Code Assist detection, $rewindTo replay & GEMINI.md sync",
     "grokbuild": "xAI OIDC auth recognition, official update channel & streaming gateway routing",
     "opencode": "Comment-preserving JSONC edits, SQLite V1/V2 session index & profile switch",
-    "kiro": "IDE + CLI dual-form probe, Social/IdC auth, Steering rules & reload detection",
-    "cursor": "3-store transcript parsing, Cursor Rules/MCP sync & official update API probe",
-    "antigravity": "Multi-track auth detection, brain transcript search & agy CLI attention radar",
+    "kiro": "Spec-driven desktop IDE settings, Social/IdC auth, Steering rules & hot reload",
+    "kiro_cli": "Standalone kiro-cli release channel & SQLite auth, sharing MCP & Steering rules",
+    "cursor": "Desktop IDE settings, 3-store transcript parsing, Rules/MCP sync & official updates",
+    "cursor_cli": "Official cursor-agent CLI config, session resume, update probe & shared MCP sync",
+    "antigravity": "Multi-agent desktop IDE config, multi-track auth, brain transcripts & Skills/MCP sync",
+    "antigravity_cli": "Standalone agy CLI updates, OAuth account switching, attention radar & shared Skills/MCP",
     "claude_desktop": "PE GUI isolation, unified MCP sync & 1-click official 1P restore",
+    "codex_desktop": "OpenAI Codex / ChatGPT desktop detection sharing config.toml, auth.json & AGENTS.md",
+    "opencode_desktop": "Official OpenCode desktop client detection sharing opencode.jsonc & auth with CLI",
     "copilot": "GitHub OAuth probe, npm version tracking & dual Win/WSL discovery",
     "cline": "VS Code / Fork extension discovery, MCP sync & reload guidance",
     "roo": "Extension workspace rules, MCP aggregation & fast upstream profile switch",
@@ -44,13 +22,16 @@
     "omp": "Auto-discovers configs & transcripts with 1-click local gateway routing",
     "kimi": "Official Kimi preset, comment-safe TOML patch & 1-click upgrade",
     "openclaw": "Managed agent config, upstream profile switch & npm release tracking",
+    "openclaw_desktop": "OpenClaw desktop client detection sharing openclaw.json & skills with CLI",
     "workbuddy": "Desktop form-factor detection, quick launch & snapshot rollback",
     "codebuddy": "CLI detection, version update probing & visual config editing",
     "zcode": "Desktop discovery, GitHub Releases probe & quick launch",
+    "zcode_cli": "Standalone zcode CLI & MCP config sharing provider presets with ZCode Desktop",
     "mcode": "Built-in MiniMax preset with seamless gateway bridge & snapshots",
     "dsh": "DeepSeek preset, .env comment-safe patching & health probing",
     "aider": "YAML/.env atomic patch, PyPI release probe & uv/pipx channel update",
     "goose": "YAML config edits, MCP sync & GitHub Releases update detection",
+    "goose_desktop": "Official Block Goose desktop app sharing config.yaml, secrets.yaml & MCP with CLI",
     "vscode_copilot": "Extension & MCP discovery without ever force-killing live VS Code windows",
     "continue": "YAML model config parsing, local gateway wiring & diff rollback",
     "kilocode": "Extension config management, relay switching & reload verification",
@@ -60,95 +41,18 @@
     "zed": "Comment-safe JSONC patch, GitHub Releases tracking & endpoint config"
   },
   "protocols": {
-    "anthropic": "Extended Thinking, Prompt Caching, Tool Use & lossless Fast-Path passthrough",
-    "openai_responses": "Codex CLI native alignment: reasoning summary, apply_patch tools & instructions",
-    "openai_chat": "Bridges 22 relay providers & local Ollama/vLLM with normalized tool_calls & usage",
-    "gemini": "Aligns systemInstruction, thought traces & multi-track Gemini/Antigravity auth",
-    "grok_responses": "Official Grok Build CLI & OIDC alignment with streaming reasoning translation",
-    "kiro": "Social / IdC auth detection with Canonical IR bridging and RawExtras preservation"
-  },
-  "architecture": {
-    "L0": {
-      "name": "Zero-Domain Atomic Kit",
-      "rule": "Zero upward deps · pure foundational primitives",
-      "packages": [
-        "i18n (16 languages, O(1))",
-        "uistore (EventBus / Memo)",
-        "formats (JSONC/TOML/YAML/.env)",
-        "filelock (Restart Manager)",
-        "secret_vault (DPAPI/AES-GCM)",
-        "applog (crash reports and redaction)",
-        "winicon (icon extraction without CGO)",
-        "syspower / netproxy / devnet"
-      ]
-    },
-    "L1": {
-      "name": "Microkernel & Design System",
-      "rule": "Depends only on L0 · Narrow host ports & 17 themes",
-      "packages": [
-        "host (Feature / Port contracts)",
-        "uikit (MyGo GPU components and themes)",
-        "storage (five storage tiers and migrations)",
-        "config (domain configuration registration and atomic snapshots)",
-        "env (unified Windows, WSL and SSH discovery)",
-        "updater (integer versions and SHA256 updates)",
-        "diagnostics / telemetry / model"
-      ]
-    },
-    "L2": {
-      "name": "Dual-Axis Pluggable Drivers",
-      "rule": "Protocol × Agent OCP registries · zero UI pages",
-      "packages": [
-        "protocols/ir (Canonical IR + Fast-Path)",
-        "protocols/{anthropic,openai,gemini,grok,kiro}",
-        "agents/{claude,codex,gemini,grok,kiro,cursor,opencode,antigravity}",
-        "agents/declarative (23 extended agents)",
-        "terminal (ConPTY + Ghostty VT)",
-        "ssh / git (Worktree) / sysnet"
-      ]
-    },
-    "L3": {
-      "name": "20 Vertical Feature Modules (Zero Cross-Imports)",
-      "rule": "Delete 1 folder + 1 line = cleanly remove feature with green build",
-      "packages": [
-        "agents",
-        "accounts",
-        "sessions",
-        "mcp_sync",
-        "gateway",
-        "quickstart",
-        "terminal",
-        "code_workspace",
-        "chat",
-        "cmd_guide",
-        "cost_ledger",
-        "ssh",
-        "sftp",
-        "env_manager",
-        "network",
-        "disk_lens",
-        "software_manager",
-        "win_tweak",
-        "mcp_server",
-        "settings"
-      ]
-    },
-    "L4": {
-      "name": "Ultra-Thin Workbench Shell (< 2,500 LOC)",
-      "rule": "Window, tray, overlay stack & command palette only · zero domain rules",
-      "packages": [
-        "Window and tray host",
-        "Overlay stack order",
-        "Ctrl+K command palette",
-        "Global notifications"
-      ]
-    }
+    "anthropic": "Extended thinking, prompt caching, tool use, and direct passthrough",
+    "openai_responses": "Aligned with Codex CLI responses, reasoning summaries, and tool calls",
+    "openai_chat": "Connects relay providers and local Ollama/vLLM with tool calls and usage tracking",
+    "gemini": "Supports system instructions, thinking traces, and Gemini / Antigravity auth",
+    "grok_responses": "Compatible with Grok Build CLI sessions, streaming reasoning, and tool calls",
+    "kiro": "Supports Kiro authentication and streaming translation with tool context"
   },
   "cli": {
-    "portable": "Portable mode (isolates all config, DBs, cache & logs inside .\\data\\)",
-    "demo": "Launch isolated demo mode in Obsidian Night without touching real configs",
-    "module": "Jump straight into Terminal Commander (supports agents / gateway / sessions / disk)",
-    "mcp_serve": "Run built-in read-only local MCP Server (stdio) for cross-agent memory recall"
+    "portable": "Portable mode (keeps all configs, cache, and backups in .\\data\\)",
+    "demo": "Try dark demo mode without touching any real local configs",
+    "module": "Open directly into a specific view (agents / terminal / gateway / sessions / disk)",
+    "mcp_serve": "Start built-in read-only local MCP Server for session and rule search"
   },
   "categories": {
     "CLI": "CLI",
@@ -159,12 +63,10 @@
   },
   "noAgentMatches": "No matching agents found. Try clearing your filters.",
   "eyebrows": {
-    "previews": "REAL 2X NATIVE GPU CAPTURE",
-    "bento": "CAPABILITY MATRIX · 20 VERTICAL MODULES",
-    "storage": "FIVE-TIER EMBEDDED DATA ENGINE",
-    "ecosystem": "31 AI AGENTS · WINDOWS + WSL + SSH",
-    "architecture": "MODULAR MONOLITH · GO AST GUARD",
-    "download": "RELEASE V1 · TWO PACKAGES · SHA256 VERIFIED"
+    "previews": "LIVE INTERFACE",
+    "bento": "CORE CAPABILITIES",
+    "ecosystem": "39 AI CODING TOOLS & FORMS · WINDOWS + WSL + SSH",
+    "download": "WINDOWS X64 · V1 · SHA256 VERIFIED"
   },
   "accessibility": {
     "navigation": "Primary navigation",
@@ -175,7 +77,7 @@
   "distribution": {
     "portable": "Portable",
     "installer": "Installer",
-    "deployment": "Ready for Jenkins + Nginx"
+    "updates": "Open Source & Auto Updates"
   },
   "themes": {
     "default": "Eye-Care Default",
@@ -198,11 +100,11 @@
   },
   "ui": {
     "freezeLabel": "0x",
+    "studioControls": "Controls",
+    "studioCollapse": "Hide",
+    "studioExit": "Exit",
     "allForms": "All Forms",
-    "tierCore": "Tier-1 Core",
-    "pkgsUnit": "pkgs",
-    "astGuardBadge": "Enforced by Go AST Guard",
-    "dagRule": "Unidirectional DAG: L0 kit → L1 core → L2 drivers → L3 modules → L4 shell",
+    "tierCore": "Deep Support",
     "loadingManifest": "Fetching latest release manifest and verified SHA256 checksums...",
     "manifestErrorTitle": "Unable to Load Verified Latest Release Manifest",
     "invalidManifestDesc": "The remote manifest is missing required fields or valid 64-hex SHA256 checksums. Direct downloads are paused for safety.",
@@ -211,80 +113,86 @@
     "openGithubReleases": "Open GitHub Releases",
     "hotspots": {
       "nexus_core": {
-        "label": "Nexus Optical Core",
-        "title": "Star-Topology Woven Protocol Core",
-        "desc": "Modeled directly on AgentDeck’s woven Nexus geometry. Drives 6 official protocol codecs via Canonical IR with lossless same-protocol Fast-Path, automatic 429/5xx failover, and live DuckDB telemetry.",
+        "label": "Protocol Gateway",
+        "badge": "Claude · OpenAI · Gemini · Grok · Kiro",
+        "title": "Multi-Protocol Routing & Failover",
+        "desc": "Supports direct, routing, and aggregation modes across major AI coding protocols with automatic failover on rate limits or errors plus usage tracking.",
         "metrics": [
-          "Official Protocols",
-          "Fast-Path Loss",
+          "Protocols",
+          "Routing Modes",
           "Auto Failover"
         ]
       },
       "storage_stack": {
-        "label": "5-Layer Storage Wafers",
-        "title": "Five-Tier Embedded Native Storage Hub",
-        "desc": "Slide Explode to inspect all 5 silicon data blades: Otter v2 lock-free cache, Turso Rust MVCC, Pebble v2 Zstd KV, DuckDB 2.0 LTS OLAP, and Alibaba Zvec + SQLite FTS5 hybrid RRF search.",
+        "label": "Local Data & Search",
+        "badge": "Local First · Safe Backups",
+        "title": "Local Storage, Search & Automatic Backups",
+        "desc": "Configs, transcripts, usage logs, and credentials stay on your machine (isolated in .\\data\\ for portable builds) with instant search and automatic backups.",
         "metrics": [
-          "NTFS MFT Scan",
-          "WSL Native Scan",
-          "Vault Encryption"
+          "Local Data",
+          "Environments",
+          "Auto Backup"
         ]
       },
       "agent_orbit": {
-        "label": "8 Flagship Agent Satellites",
-        "title": "31 AI Agents Across Win · WSL · SSH",
-        "desc": "8 orbital satellites represent deep drivers for Claude Code, Codex, Gemini, Grok Build, OpenCode, Kiro, Cursor, and Antigravity—plus 23 extended agents with comment-safe atomic writes and smart reload.",
+        "label": "AI Tool Ecosystem",
+        "badge": "Windows · WSL · SSH",
+        "title": "39 AI Coding Tools & Forms in One Place",
+        "desc": "Detects desktop apps, IDEs, CLIs, and extensions automatically, with comment-safe config editing, one-click upstream switching, and update checks.",
         "metrics": [
-          "Supported Agents",
+          "Supported Forms",
           "Provider Presets",
-          "Verified Commands"
+          "Command Guide"
         ]
       },
       "gpu_display": {
-        "label": "Native GPU Spatial Display",
-        "title": "60/120fps Native GPU Workbench Viewport",
-        "desc": "Zero Electron or WebView2 overhead. Immediate-mode Go + MyGo GPU rendering with Ghostty VT Terminal Commander, infinite canvas workspace, 17 eye-care themes, and 16 live languages including RTL.",
+        "label": "Workbench UI",
+        "badge": "17 Themes · 16 Languages",
+        "title": "Multi-Agent Terminals & Eye-Care Themes",
+        "desc": "Includes concurrent agent terminals, a code workspace, SSH/SFTP, and system utilities with 17 light/dark themes and 16 live languages.",
         "metrics": [
-          "WebView2 Bloat",
-          "Eye-Care Themes",
-          "Live Languages"
+          "Color Themes",
+          "Languages",
+          "Grid View"
         ]
       }
     },
     "bento": {
-      "gatewayTag": "Local Multi-Protocol Gateway",
-      "fastPathBadge": "Fast-Path Zero-Loss Passthrough",
-      "canonicalBadge": "Canonical IR Live SSE Translation",
-      "gatewayTitle": "6×6 Official Protocol Matrix · Automatic 429/5xx Failover",
-      "gatewayDesc": "Pick any client dialect and upstream provider below to inspect Canonical IR translation & Fast-Path routing.",
-      "inboundLabel": "Inbound Client",
-      "targetLabel": "Target Upstream",
-      "patchTag": "Comment-Safe Atomic Writes",
+      "gatewayTag": "Local Protocol Gateway",
+      "fastPathBadge": "Direct Same-Protocol Forwarding",
+      "canonicalBadge": "Cross-Protocol Streaming Translation",
+      "routeDirect": "Direct",
+      "routeTranslate": "Translate",
+      "gatewayTitle": "Multi-Protocol Routing · Automatic 429 / 5xx Failover",
+      "gatewayDesc": "Choose a client protocol and upstream provider below to preview direct forwarding or live protocol translation.",
+      "inboundLabel": "Client Protocol",
+      "targetLabel": "Upstream Protocol",
+      "patchTag": "Comment-Safe Config Editing",
       "diffBtn": "Diff",
-      "rawBtn": "JSONC",
-      "patchTitle": "Validate → Snapshot → Atomic Swap",
-      "patchComment": "// Strictly preserves user comments & unrelated hooks",
-      "patchSnapshotOk": "✓ Snapshot #20261205_1740 · Zero Restart Manager locks",
-      "neverKillsCli": "Never Force-Kills Active CLIs",
-      "terminalTag": "Terminal Commander & Canvas",
-      "terminalTitle": "ConPTY + Ghostty VT · 2×2 Supervisor Grid",
-      "terminalDesc": "Batch-launch parallel WSL agents inside isolated Git Worktrees alongside a docked PowerShell service drawer and frustum-culled infinite canvas.",
+      "rawBtn": "Config",
+      "patchTitle": "Validate → Snapshot → Safe Replace",
+      "patchComment": "// Keeps your existing comments and unrelated settings intact",
+      "patchSnapshotOk": "✓ Snapshot saved automatically for one-click rollback",
+      "neverKillsCli": "Never Force-Kills Active Terminals",
+      "terminalTag": "Concurrent Agent Terminals",
+      "terminalTitle": "Parallel Tasks & 2×2 Supervisor Grid",
+      "terminalDesc": "Launch multiple WSL agent sessions in isolated Git worktrees alongside a collapsible bottom drawer for local dev servers.",
       "terminalChips": [
         "Alt+G 2×2 Grid",
-        "Alt+N Attention Radar",
+        "Alt+N Attention Alerts",
         "Git Worktree Isolation",
         "Ctrl+Click VS Code"
       ],
-      "diskTag": "NTFS $MFT & WSL Disk Lens",
-      "diskTitle": "QD4 Direct $MFT + Zero-GC Arena Tree",
+      "diskTag": "Disk Usage & System Tools",
+      "diskTitle": "Find Large Files, App Folders & Leftovers Fast",
       "diskRows": [
-        "Windows C:\\ (3.17M nodes / 439 GB)",
-        "NTFS Data Volume (1.85M nodes / 300 GB)",
-        "WSL Ubuntu (376K files native helper)"
+        "Windows C:\\ (~3.17M files)",
+        "Data Drive (~1.85M files)",
+        "WSL Ubuntu (~376K files)"
       ],
-      "opsTag": "16-Lang RTL · SSH/SFTP · Win Tweak",
-      "opsTitle": "Full-Stack Ops & Global Native UX",
-      "opsDesc": "Infinite-tree SSH, dual-pane SFTP (Zmodem & hot-sync), 66-tool Dev Store, 18ms Software Manager, and 16 live languages including Arabic RTL."
+      "opsTag": "Remote Dev · System Utilities · 16 Languages",
+      "opsTitle": "Everyday Dev & Ops Utilities Built In",
+      "opsDesc": "Includes grouped SSH terminals, dual-pane SFTP, developer tool manager, safe software cleanup, and 16 live languages including Arabic RTL."
     }
   }
 }

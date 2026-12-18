@@ -34,9 +34,7 @@ const idsFrom = async (file, variable, field) => {
 
 const ids = Object.fromEntries(await Promise.all([
   ['agents', 'agents_catalog.ts', 'SUPPORTED_AGENTS', 'id'],
-  ['storage', 'architecture_data.ts', 'STORAGE_LAYERS', 'id'],
   ['protocols', 'architecture_data.ts', 'OFFICIAL_PROTOCOLS', 'id'],
-  ['architecture', 'architecture_data.ts', 'CONCENTRIC_LAYERS', 'code'],
   ['themes', 'theme_presets.ts', 'THEME_PRESETS', 'id'],
   ['cli', 'release_info.ts', 'CLI_QUICK_COMMANDS', 'id'],
 ].map(async ([section, ...args]) => [section, await idsFrom(...args)])))
@@ -60,8 +58,8 @@ for (const locale of locales) {
   if (locale !== 'en') {
     const translated = Object.fromEntries(entries)
     for (const [key, text] of englishLeaves) {
-      // Package identifiers and product theme names can be identical across languages.
-      if (key.includes('.packages.') || key.startsWith('themes.') || text.split(/\s+/u).length < 5) continue
+      // Product identifiers, theme names, and short labels can match across languages.
+      if (key.startsWith('themes.') || key.endsWith('.badge') || text.split(/\s+/u).length < 5) continue
       assert.notEqual(translated[key], text, `${locale}: English prose reused at ${key}`)
     }
   }

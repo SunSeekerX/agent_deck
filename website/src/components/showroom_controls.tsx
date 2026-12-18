@@ -22,6 +22,7 @@ interface ShowroomControlsProps {
   copy: SiteCopyShape
   theme?: SiteTheme
   pureMode?: boolean
+  compact?: boolean
   preset: CameraPresetId
   materialMode: MaterialModeId
   explode: number
@@ -56,6 +57,7 @@ export const ShowroomControls = memo(function ShowroomControls({
   copy,
   theme = 'dark',
   pureMode = false,
+  compact = false,
   preset,
   materialMode,
   explode,
@@ -77,7 +79,13 @@ export const ShowroomControls = memo(function ShowroomControls({
   const explodePct = Math.round(explode * 100)
 
   return (
-    <div className="glass-panel-strong rounded-2xl p-3.5 shadow-2xl sm:px-5 sm:py-3.5">
+    <div
+      className={
+        compact
+          ? 'p-0'
+          : 'glass-panel-strong rounded-2xl p-3.5 shadow-2xl sm:px-5 sm:py-3.5'
+      }
+    >
       <div className="flex flex-col gap-3">
         {/* Row 1: Camera Presets & Material Shaders */}
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -132,8 +140,8 @@ export const ShowroomControls = memo(function ShowroomControls({
 
         {/* Row 2: Physical Explode Slider + Flow Speed + Screen Switcher + Utilities */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-3">
-          <div className="flex flex-wrap items-center gap-4">
-            <div className="flex min-w-[215px] items-center gap-2.5 sm:w-[270px]" dir="ltr">
+          <div className={compact ? 'flex w-full flex-col gap-3' : 'flex flex-wrap items-center gap-4'}>
+            <div className={compact ? 'flex w-full items-center gap-2.5' : 'flex min-w-[215px] items-center gap-2.5 sm:w-[270px]'} dir="ltr">
               <label
                 htmlFor="deck-explode-slider"
                 className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]"
@@ -156,7 +164,7 @@ export const ShowroomControls = memo(function ShowroomControls({
             </div>
 
             {pureMode && onChangeTimeScale && (
-              <div className="flex min-w-[195px] items-center gap-2.5 sm:w-[235px]" dir="ltr">
+              <div className={compact ? 'flex w-full items-center gap-2.5' : 'flex min-w-[195px] items-center gap-2.5 sm:w-[235px]'} dir="ltr">
                 <label
                   htmlFor="deck-speed-slider"
                   className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]"

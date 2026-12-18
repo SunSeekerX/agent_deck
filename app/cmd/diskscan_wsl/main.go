@@ -224,6 +224,13 @@ func (s *streamOut) writeDone(elapsedMs int64) {
 }
 
 func main() {
+	if len(os.Args) == 2 && (os.Args[1] == "-inspect" || os.Args[1] == "-remove") {
+		if err := runFileOperations(os.Args[1] == "-remove"); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	var (
 		rootPath   string
 		excludeMnt bool

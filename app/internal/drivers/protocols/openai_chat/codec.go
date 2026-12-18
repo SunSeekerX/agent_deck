@@ -178,11 +178,16 @@ type chatToolCallWire struct {
 
 type chatMessageWire struct {
 	Role             string             `json:"role"`
+	Refusal          json.RawMessage    `json:"refusal"`
 	Content          json.RawMessage    `json:"content"`
 	ReasoningContent string             `json:"reasoning_content"`
 	Reasoning        string             `json:"reasoning"`
 	ToolCallID       string             `json:"tool_call_id"`
 	ToolCalls        []chatToolCallWire `json:"tool_calls"`
+	FunctionCall     *struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function_call"`
 }
 
 func (m chatMessageWire) reasoningText() string {
@@ -431,6 +436,7 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 	blocks := make([]ir.ContentBlock, 0, 4)
 	hasToolUse := false
 	finishReason := ""
+	refused := false
 
 	if rawChoices := bytes.TrimSpace(rawTop["choices"]); len(rawChoices) > 0 && rawChoices[0] == '[' {
 		var choices []struct {
@@ -440,6 +446,7 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 		if json.Unmarshal(rawChoices, &choices) == nil && len(choices) > 0 {
 			finishReason = choices[0].FinishReason
 			if msg := choices[0].Message; msg != nil {
+				refused = len(msg.Refusal) != 0 && !bytes.Equal(msg.Refusal, []byte("null")) && !bytes.Equal(msg.Refusal, []byte(`""`))
 				if reasoning := msg.reasoningText(); reasoning != "" {
 					blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockThinking, Thinking: reasoning})
 				}
@@ -462,6 +469,17 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 						RawInput:   rawArgs,
 					})
 				}
+				if len(msg.ToolCalls) == 0 && msg.FunctionCall != nil && msg.FunctionCall.Name != "" {
+					hasToolUse = true
+					rawArgs := msg.FunctionCall.Arguments
+					blocks = append(blocks, ir.ContentBlock{
+						Kind:       ir.BlockToolUse,
+						ToolCallID: ir.NextSynthID("call"),
+						ToolName:   msg.FunctionCall.Name,
+						ToolInput:  ir.ParseJSONArguments(rawArgs),
+						RawInput:   rawArgs,
+					})
+				}
 			}
 		}
 	}
@@ -479,8 +497,13 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 			stopReason = "tool_use"
 		}
 	}
+	if refused {
+		stopReason = "refusal"
+	}
+	finished := finishReason == "stop" || finishReason == "tool_calls" || finishReason == "function_call"
 
 	return &ir.CanonicalResponse{
+		Unfinished: refused || !finished,
 		ID:         id,
 		Model:      model,
 		Role:       "assistant",

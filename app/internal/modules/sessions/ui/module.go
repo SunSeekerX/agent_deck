@@ -53,13 +53,24 @@ type Module struct {
 	outlineExpanded    bool
 	lastQuery          string
 
-	selectedSessionKey string
-	sessionDetail      *sessions.SessionDetail
-	sessionLoading     bool
-	scanning           bool
-	showInjectedMsgs   bool
+	selectedSessionKey  string
+	sessionDetail       *sessions.SessionDetail
+	sessionLoading      bool
+	detailRunner        uistore.LatestRunner
+	detailLoadedMeta    sessions.SessionMeta
+	detailLoadedValid   bool
+	detailLoadingMeta   sessions.SessionMeta
+	detailLoadingActive bool
+	detailRefreshing    bool
+	loadDetailFn        func(meta sessions.SessionMeta, store *sessions.Store, cache bool) (sessions.SessionDetail, error)
+	exportDirOverride   string
+	scanning            bool
+	showInjectedMsgs    bool
+	readerFocusMode     bool
+	detailMetaExpanded  bool
+	detailSearchOpen    bool
 
-	expandedBlocks   map[string]bool
+	expandedBlocks map[string]bool
 
 	// In-session detail search & local annotations (pin / note / tags / batch cleanup)
 	detailSearch    string
@@ -82,22 +93,26 @@ type Module struct {
 	scanFn              func(envs []envscan.Environment, cached []sessions.SessionMeta) sessions.ScanReport
 
 	// Background & manual full body indexing controls
-	bodyIndexRunning    atomic.Bool
-	bodyIndexRescan     atomic.Bool
-	bodyIndexInitDelay  time.Duration
-	bodyIndexItemDelay  time.Duration
-	bodyIndexBatchPause time.Duration
-	bodyIndexStats      sessions.BodyIndexProgress
-	bodyIndexScope      string // "" | "recent" | "full"
-	bodyIndexPaused     bool
-	bodyIndexCancelMu   sync.Mutex
-	bodyIndexCancel     context.CancelFunc
+	bodyIndexRunning           atomic.Bool
+	bodyIndexRescan            atomic.Bool
+	bodyIndexInitDelay         time.Duration
+	bodyIndexItemDelay         time.Duration
+	bodyIndexBatchPause        time.Duration
+	bodyIndexCalibrateBatches  int
+	bodyIndexCalibrateInterval time.Duration
+	bodyIndexStats             sessions.BodyIndexProgress
+	bodyIndexScope             string // "" | "recent" | "full"
+	bodyIndexPaused            bool
+	bodyIndexCancelMu          sync.Mutex
+	bodyIndexCancel            context.CancelFunc
 
 	// Scoped reactive revisions (zero global UIRev crosstalk)
-	listRev   uikit.Rev
-	detailRev uikit.Rev
-	filterRev uikit.Rev
-	modalRev  uikit.Rev
+	listRev      uikit.Rev
+	detailRev    uikit.Rev
+	filterRev    uikit.Rev
+	indexProgRev uikit.Rev
+	layoutRev    uikit.Rev
+	modalRev     uikit.Rev
 
 	// Relative time clock snapshot and lock-free latest session timestamp for zero-idle-wakeup ticking
 	relTimeNow     time.Time
@@ -118,6 +133,7 @@ type Module struct {
 	detailMsgsMemo   uistore.Memo[detailMsgsMemoKey, detailMsgsDerived]
 	markdownOptsMemo uistore.Memo[markdownOptsMemoKey, *markdown.Options]
 	activeTurnIdx    int
+	msgList          *ui.ListElement[sessionMsgRowItem, string]
 }
 
 var (
@@ -224,6 +240,7 @@ func (m *Module) Init(h host.HostContext) error {
 			m.updateUI(func() {
 				if progErr == nil {
 					m.bodyIndexStats = prog
+					m.indexProgRev.Bump()
 				}
 				if loadErr == nil && len(cached) > 0 && len(m.allSessions) == 0 {
 					initial := cached
@@ -246,6 +263,7 @@ func (m *Module) Init(h host.HostContext) error {
 	if m.store != nil {
 		if prog, err := m.store.BodyIndexStats(); err == nil {
 			m.bodyIndexStats = prog
+			m.indexProgRev.Bump()
 		}
 		if cached, err := m.store.LoadAllSessions(); err == nil && len(cached) > 0 {
 			initial = cached
@@ -272,6 +290,7 @@ func (m *Module) SetStore(st *sessions.Store) {
 	if st != nil {
 		if prog, err := st.BodyIndexStats(); err == nil {
 			m.bodyIndexStats = prog
+			m.indexProgRev.Bump()
 		}
 	}
 }
@@ -396,6 +415,7 @@ func (m *Module) Shutdown(_ context.Context) error {
 	})
 	m.unsubscribeHostEvents()
 	m.searchRunner.Cancel()
+	m.detailRunner.Cancel()
 	m.cancelBodyIndexCtx()
 	var firstErr error
 	if err := m.FlushAnnotations(); err != nil {
@@ -413,6 +433,7 @@ func (m *Module) Shutdown(_ context.Context) error {
 // BeforeStorageRestore cancels background body indexing and releases the sessions Store before backup restore.
 func (m *Module) BeforeStorageRestore(ctx context.Context) error {
 	m.searchRunner.Cancel()
+	m.detailRunner.Cancel()
 	m.cancelBodyIndexCtx()
 	if ctx == nil {
 		ctx = context.Background()
@@ -464,6 +485,7 @@ func (m *Module) AfterStorageRestore(hub *storage.Hub) {
 	m.updateUI(func() {
 		m.bodyIndexStats = prog
 		m.bodyIndexPaused = false
+		m.indexProgRev.Bump()
 		if prov, ok := host.UseService[registry.RemoteDiscoveryProvider](m.host); ok && prov != nil {
 			snap := prov.RemoteSnapshot()
 			if len(snap.Sessions) > 0 {
@@ -474,6 +496,9 @@ func (m *Module) AfterStorageRestore(hub *storage.Hub) {
 		m.setAllSessionsLocked(initial)
 		m.selectedSessionKey = ""
 		m.sessionDetail = nil
+		m.detailLoadedValid = false
+		m.detailLoadingActive = false
+		m.detailRefreshing = false
 		m.applySessionFilterLocked()
 		m.publishSessionsRefreshed(len(m.allSessions))
 	})
@@ -589,7 +614,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Priority: 52,
 			Execute: func() {
 				m.pinnedOnly = !m.pinnedOnly
-				m.filterRev.Bump()
+				m.applySessionFilterLocked()
 				if m.host != nil {
 					m.host.Navigate(host.ModuleSessions, nil)
 				}
@@ -616,11 +641,14 @@ func (m *Module) LoadDemoData() {
 		if d, ok := m.demoDetails[m.selectedSessionKey]; ok {
 			copied := d
 			m.sessionDetail = &copied
+			m.detailLoadedMeta = copied.Meta
+			m.detailLoadedValid = true
 		}
 	}
 	m.publishSessionsRefreshed(len(m.allSessions))
 	m.listRev.Bump()
 	m.detailRev.Bump()
+	m.indexProgRev.Bump()
 	uikit.BumpChrome()
 }
 
@@ -634,6 +662,8 @@ func (m *Module) RefreshDemoLocalizedData() {
 		if d, ok := m.demoDetails[m.selectedSessionKey]; ok {
 			copied := d
 			m.sessionDetail = &copied
+			m.detailLoadedMeta = copied.Meta
+			m.detailLoadedValid = true
 		}
 	}
 }
@@ -764,6 +794,24 @@ func (m *Module) environments() []envscan.Environment {
 		return nil
 	}
 	return m.host.Environments()
+}
+
+// runOnUI dispatches fn on the UI thread without bumping unrelated list/detail/chrome revisions.
+func (m *Module) runOnUI(fn func()) {
+	if fn == nil || m.isStopped() {
+		return
+	}
+	wrapped := func() {
+		if m.isStopped() {
+			return
+		}
+		fn()
+	}
+	if m.host != nil {
+		m.host.UpdateUI(wrapped)
+		return
+	}
+	wrapped()
 }
 
 func (m *Module) updateUI(fn func()) {

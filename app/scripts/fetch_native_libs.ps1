@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$ZvecVersion = 'v0.8.0',
+    [string]$ZvecVersion = 'v0.9.0',
     [string]$DuckDBVersion = 'v2.0.1',
     [switch]$SkipDuckDBDev,
     [switch]$Force
@@ -56,22 +56,54 @@ if ($Force -or -not (Test-Path -LiteralPath $targetGhostty)) {
 }
 
 # 2. 同步或按固定版本 + SHA256 拉取 Alibaba Zvec Proxima 库 zvec_c_api.dll 至 app/lib/
+$zvecPinnedZipShas = @{
+    'v0.9.0' = '2094dd1a3f749fce146aba4ecf0f5c485f2b85baf770deb5221425c2a987e9b7'
+}
+$zvecPinnedDllShas = @{
+    'v0.9.0' = 'b952c90c2ed30936a72e6d3d94202966b3ef2b43e69cb9d27fb0f1e8f7c090e6'
+}
 $targetZvec = Join-Path $libDir 'zvec_c_api.dll'
-if ($Force -or -not (Test-Path -LiteralPath $targetZvec)) {
-    $localCandidates = @(
-        (Join-Path $appDir 'zvec_c_api.dll'),
-        (Join-Path $rootDir '.agent_tmp\20261203_engine_probe\zvec_libs\windows_amd64\zvec_c_api.dll')
-    )
+$targetZvecStamp = Join-Path $rootDir '.agent_tmp\native_libs_zvec.stamp'
+$expectedZvecZipSha = if ($zvecPinnedZipShas.ContainsKey($ZvecVersion)) { $zvecPinnedZipShas[$ZvecVersion] } else { '' }
+$expectedZvecDllSha = if ($zvecPinnedDllShas.ContainsKey($ZvecVersion)) { $zvecPinnedDllShas[$ZvecVersion] } else { '' }
+
+$testZvecDllValid = {
+    param([string]$DllPath)
+    if (-not (Test-Path -LiteralPath $DllPath)) { return $false }
+    $actualDllSha = Get-Sha256Hex $DllPath
+    if ($expectedZvecDllSha) {
+        return ($actualDllSha -eq $expectedZvecDllSha)
+    }
+    if (-not (Test-Path -LiteralPath $targetZvecStamp)) { return $false }
+    $stamp = ([System.IO.File]::ReadAllText($targetZvecStamp)).Trim()
+    return ($stamp -eq "$ZvecVersion $actualDllSha")
+}
+
+$needZvec = $Force -or (-not (& $testZvecDllValid $targetZvec))
+if ($needZvec -and -not $Force -and $expectedZvecDllSha) {
+    $tmpDirCache = Join-Path $rootDir ('.agent_tmp\native_libs_' + $ZvecVersion)
+    $localCandidates = @()
+    $cachedExtract = Join-Path $tmpDirCache 'extracted'
+    if (Test-Path -LiteralPath $cachedExtract) {
+        $foundCached = Get-ChildItem -LiteralPath $cachedExtract -Filter 'zvec_c_api.dll' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($foundCached) { $localCandidates += $foundCached.FullName }
+    }
+    $localCandidates += (Join-Path $appDir 'zvec_c_api.dll')
     foreach ($c in $localCandidates) {
-        if (Test-Path -LiteralPath $c) {
-            Copy-Item -LiteralPath $c -Destination $targetZvec -Force
-            Write-Host "[native_libs] 已从本地缓存复用: lib\zvec_c_api.dll"
-            break
-        }
+        if (-not $c -or -not (Test-Path -LiteralPath $c)) { continue }
+        if ((Get-Sha256Hex $c) -ne $expectedZvecDllSha) { continue }
+        $tmpTarget = "$targetZvec.tmp"
+        Copy-Item -LiteralPath $c -Destination $tmpTarget -Force
+        Move-Item -LiteralPath $tmpTarget -Destination $targetZvec -Force
+        New-Item -ItemType Directory -Path (Split-Path -Parent $targetZvecStamp) -Force | Out-Null
+        [System.IO.File]::WriteAllText($targetZvecStamp, "$ZvecVersion $expectedZvecDllSha`n", [Text.UTF8Encoding]::new($false))
+        Write-Host "[native_libs] 已从本地校验缓存更新 Zvec ($ZvecVersion): lib\zvec_c_api.dll"
+        $needZvec = $false
+        break
     }
 }
 
-if ($Force -or -not (Test-Path -LiteralPath $targetZvec)) {
+if ($needZvec) {
     $tmpDir = Join-Path $rootDir ('.agent_tmp\native_libs_' + $ZvecVersion)
     New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
     $zipUrl = "https://github.com/zvec-ai/zvec-go/releases/download/$ZvecVersion/zvec-libs-windows-x64.zip"
@@ -79,15 +111,38 @@ if ($Force -or -not (Test-Path -LiteralPath $targetZvec)) {
     $zipFile = Join-Path $tmpDir 'zvec-libs-windows-x64.zip'
     $shaFile = Join-Path $tmpDir 'zvec-libs-windows-x64.zip.sha256'
 
-    Write-Host "[native_libs] 正在下载 Alibaba Zvec ($ZvecVersion) Windows x64 原生引擎..."
-    Invoke-WebRequest -Uri $zipUrl -OutFile $zipFile -TimeoutSec 120
-    Invoke-WebRequest -Uri $shaUrl -OutFile $shaFile -TimeoutSec 30
+    $haveZip = $false
+    if (-not $Force -and (Test-Path -LiteralPath $zipFile)) {
+        $cachedZipSha = Get-Sha256Hex $zipFile
+        if ($expectedZvecZipSha -and $cachedZipSha -eq $expectedZvecZipSha) {
+            $haveZip = $true
+        } elseif (-not $expectedZvecZipSha -and (Test-Path -LiteralPath $shaFile)) {
+            $cachedExpected = ((Get-Content -LiteralPath $shaFile -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+            if ($cachedExpected -and $cachedZipSha -eq $cachedExpected) {
+                $haveZip = $true
+            }
+        }
+        if (-not $haveZip) {
+            Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue
+        }
+    }
 
-    $expectedSha = ((Get-Content -LiteralPath $shaFile -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
-    $actualSha = Get-Sha256Hex $zipFile
-    if ($expectedSha -and $expectedSha -ne $actualSha) {
-        Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue
-        throw "zvec-libs-windows-x64.zip SHA256 校验失败: 期望 $expectedSha 实际 $actualSha"
+    if (-not $haveZip) {
+        $partialZip = "$zipFile.partial"
+        Remove-Item -LiteralPath $partialZip -Force -ErrorAction SilentlyContinue
+        Write-Host "[native_libs] 正在下载 Alibaba Zvec ($ZvecVersion) Windows x64 原生引擎..."
+        Invoke-WebRequest -Uri $zipUrl -OutFile $partialZip -TimeoutSec 120
+        $expectedSha = $expectedZvecZipSha
+        if (-not $expectedSha) {
+            Invoke-WebRequest -Uri $shaUrl -OutFile $shaFile -TimeoutSec 30
+            $expectedSha = ((Get-Content -LiteralPath $shaFile -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+        }
+        $actualSha = Get-Sha256Hex $partialZip
+        if (-not $expectedSha -or $expectedSha -ne $actualSha) {
+            Remove-Item -LiteralPath $partialZip -Force -ErrorAction SilentlyContinue
+            throw "zvec-libs-windows-x64.zip SHA256 校验失败: 期望 $expectedSha 实际 $actualSha"
+        }
+        Move-Item -LiteralPath $partialZip -Destination $zipFile -Force
     }
 
     $extractDir = Join-Path $tmpDir 'extracted'
@@ -97,8 +152,16 @@ if ($Force -or -not (Test-Path -LiteralPath $targetZvec)) {
     if (-not $dll) {
         throw "压缩包中未找到 zvec_c_api.dll"
     }
-    Copy-Item -LiteralPath $dll.FullName -Destination $targetZvec -Force
-    Write-Host "[native_libs] SHA256 校验通过并已部署: lib\zvec_c_api.dll"
+    $actualDllSha = Get-Sha256Hex $dll.FullName
+    if ($expectedZvecDllSha -and $actualDllSha -ne $expectedZvecDllSha) {
+        throw "zvec_c_api.dll SHA256 校验失败: 期望 $expectedZvecDllSha 实际 $actualDllSha"
+    }
+    $tmpTarget = "$targetZvec.tmp"
+    Copy-Item -LiteralPath $dll.FullName -Destination $tmpTarget -Force
+    Move-Item -LiteralPath $tmpTarget -Destination $targetZvec -Force
+    New-Item -ItemType Directory -Path (Split-Path -Parent $targetZvecStamp) -Force | Out-Null
+    [System.IO.File]::WriteAllText($targetZvecStamp, "$ZvecVersion $actualDllSha`n", [Text.UTF8Encoding]::new($false))
+    Write-Host "[native_libs] SHA256 校验通过并已部署 Zvec ($ZvecVersion): lib\zvec_c_api.dll"
 }
 
 # 3. 同步微软官方现代 ConPTY（conpty.dll + OpenConsole.exe）至 app/lib/conpty/

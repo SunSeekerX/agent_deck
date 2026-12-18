@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
 	sftpfs "agent_deck/internal/modules/sftp"
@@ -40,7 +41,42 @@ func (m *Module) renderSFTPModule(p uikit.Palette) {
 			})
 			m.renderSFTPSourceSelector(p, &d.Right, i18n.T("t_sftp_pane_right"))
 
+			if m.host != nil {
+				if cmp, ok := host.LookupService[host.ComparePort](m.host.Services()); ok {
+					m.renderSFTPTinyBtn(p, "dual-compare", uikit.IconCompare, i18n.T("t_compare_sftp_compare_panes"), false, func() {
+						req := host.CompareRoutePayload{
+							SessionKind: "folder",
+							Left:        d.Left.Path,
+							Right:       d.Right.Path,
+						}
+						if d.Left.SourceType == "ssh" {
+							req.LeftHostID = d.Left.HostID
+						}
+						if d.Right.SourceType == "ssh" {
+							req.RightHostID = d.Right.HostID
+						}
+						cmp.OpenCompare(req)
+					})
+				}
+			}
+
 			ui.Spacer()
+
+			ui.DynamicOn(func() struct {
+				mask   bool
+				locale string
+			} {
+				m.transferRev.Track()
+				return struct {
+					mask   bool
+					locale string
+				}{m.privacyMask(), i18n.Active()}
+			}, func(pk struct {
+				mask   bool
+				locale string
+			}) {
+				uikit.RenderPrivacyToggleButton(p, "sftp-privacy", pk.mask, true, m.togglePrivacyMask)
+			})
 
 			queueBtn := ui.ButtonBase().Key("pb-sftp-dual-queue-tgl").Style(
 				s.MinHeight(28),
@@ -77,13 +113,8 @@ func (m *Module) renderSFTPModule(p uikit.Palette) {
 				ui.Icon(uikit.IconBottomPanel).Style(s.Width(13), s.Height(13), s.TextColor(fgFn), s.NoShrink(true))
 				ui.Text(func() string {
 					m.transferRev.Track()
-					transfers := m.dualTransferSnapshot()
-					activeXferCnt := 0
-					for _, it := range transfers {
-						if it.State == sftpfs.StateQueued || it.State == sftpfs.StateRunning {
-							activeXferCnt++
-						}
-					}
+					transfers := m.dualTransferOrder()
+					activeXferCnt := m.activeTransferCount()
 					if activeXferCnt > 0 {
 						return i18n.Tf("t_sftp_btn_queue_active", i18n.Args{"active": activeXferCnt, "total": len(transfers)})
 					}
@@ -182,7 +213,8 @@ func (m *Module) renderSFTPSourceSelector(p uikit.Palette, pane *sftpDualPaneSta
 				if m.isDualSSHHostConnected(hc.ID) {
 					statusTag = i18n.T("t_sftp_host_online_tag")
 				}
-				lbl := fmt.Sprintf("%s (%s@%s) · %s", hc.Name, hc.User, hc.Host, statusTag)
+				ep := m.maskSSHEndpoint(hc.User, hc.Host, 0)
+				lbl := fmt.Sprintf("%s (%s) · %s", hc.Name, ep, statusTag)
 				menu.Item(lbl).OnClick(paneRev.Action(func() {
 					m.switchDualPaneSource(pane, "ssh", hc.ID)
 				}))
@@ -278,7 +310,7 @@ func (m *Module) renderSFTPDualPane(p uikit.Palette, pane, other *sftpDualPaneSt
 			m.renderSFTPTinyBtn(p, "pin-"+pane.Side, uikit.IconPlus, i18n.T("t_sftp_btn_pin_dir"), false, func() {
 				defName := path.Base(strings.TrimRight(pane.Path, "/"))
 				if pane.SourceType != "ssh" {
-					defName = decodeWSLPUADisplay(filepath.Base(strings.TrimRight(pane.Path, `/\`)))
+					defName = uikit.DisplayFileName(filepath.Base(strings.TrimRight(pane.Path, `/\`)))
 				}
 				m.openDualModal(pane, "bookmark", nil, defName)
 			})
@@ -302,6 +334,11 @@ func (m *Module) renderSFTPDualPane(p uikit.Palette, pane, other *sftpDualPaneSt
 					Children(func() {
 						ui.TextInputBase(pathSig).
 							Placeholder("/home/user").
+							Password(func() bool {
+								paneRev.Track()
+								v := pathSig.Get()
+								return m.privacyMask() && m.maskPath(v) != v
+							}).
 							OnSubmit(paneRev.Action(func() {
 								pane.EditingPath = false
 								m.loadDualSFTPPaneAsync(pane, pane.PathInput)
@@ -332,12 +369,13 @@ func (m *Module) renderSFTPDualPane(p uikit.Palette, pane, other *sftpDualPaneSt
 				ui.ScrollView().Style(s.Direction(s.Horizontal), s.Overflow(s.ScrollX), s.Grow(1), s.MinWidth(0), s.Height(24)).Key("bc-" + pane.Side).Direction(ui.LeftToRight).Children(func() {
 					ui.Row().Style(s.Height(24), s.Align(s.Center), s.Gap(2)).Direction(ui.LeftToRight).Children(func() {
 						type breadcrumbKey struct {
-							srcType string
-							path    string
+							srcType     string
+							path        string
+							privacyMask bool
 						}
 						ui.DynamicOn(func() breadcrumbKey {
 							paneRev.Track()
-							return breadcrumbKey{srcType: pane.SourceType, path: pane.Path}
+							return breadcrumbKey{srcType: pane.SourceType, path: pane.Path, privacyMask: m.privacyMask()}
 						}, func(_ breadcrumbKey) {
 							crumbs := dualPaneBreadcrumbs(pane)
 							for idx, bc := range crumbs {
@@ -345,6 +383,7 @@ func (m *Module) renderSFTPDualPane(p uikit.Palette, pane, other *sftpDualPaneSt
 								if idx > 0 {
 									ui.Text("/").Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.NoShrink(true))
 								}
+								dispLabel := m.maskBreadcrumbLabel(bcCopy.Path, bcCopy.Label)
 								b := ui.ButtonBase().Key(fmt.Sprintf("bc-%s-%d", pane.Side, idx)).Style(
 									s.Height(21),
 									s.Padding(0, 5),
@@ -353,9 +392,9 @@ func (m *Module) renderSFTPDualPane(p uikit.Palette, pane, other *sftpDualPaneSt
 									s.Align(s.Center),
 									s.Cursor(s.CursorPointer),
 									s.NoShrink(true),
-								).Label(decodeWSLPUADisplay(bcCopy.Path))
+								).Label(uikit.DisplayFileName(m.maskPath(bcCopy.Path)))
 								b.Children(func() {
-									ui.Text(bcCopy.Label).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.TextColor(p.Text), s.SingleLine(true))
+									ui.Text(dispLabel).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.TextColor(p.Text), s.SingleLine(true))
 								})
 								b.OnClick(paneRev.Action(func() {
 									m.loadDualSFTPPaneAsync(pane, bcCopy.Path)
@@ -1049,22 +1088,39 @@ func (m *Module) renderExtEditSessionsBar(p uikit.Palette) {
 }
 
 func (m *Module) findTransferByID(id string) (sftpfs.TransferItem, bool) {
-	for _, it := range m.dualTransferSnapshot() {
-		if it.ID == id {
-			return it, true
+	if m.isDemo() {
+		for _, it := range m.ensureState().DemoTransfers {
+			if it.ID == id {
+				return it, true
+			}
 		}
+		return sftpfs.TransferItem{}, false
 	}
-	return sftpfs.TransferItem{}, false
+	if m.xferQueue == nil {
+		return sftpfs.TransferItem{}, false
+	}
+	m.xferSnapMu.RLock()
+	item, ok := m.xferSnapByID[id]
+	m.xferSnapMu.RUnlock()
+	return item, ok
 }
 
 func (m *Module) failedTransferCount() int {
-	cnt := 0
-	for _, it := range m.dualTransferSnapshot() {
-		if it.State == sftpfs.StateFailed || it.State == sftpfs.StateCanceled {
-			cnt++
+	if m.isDemo() {
+		cnt := 0
+		for _, it := range m.ensureState().DemoTransfers {
+			if it.State == sftpfs.StateFailed || it.State == sftpfs.StateCanceled {
+				cnt++
+			}
 		}
+		return cnt
 	}
-	return cnt
+	if m.xferQueue == nil {
+		return 0
+	}
+	m.xferSnapMu.RLock()
+	defer m.xferSnapMu.RUnlock()
+	return m.xferFailedCnt
 }
 
 func (m *Module) renderSFTPDualTransferQueue(p uikit.Palette) {
@@ -1076,7 +1132,7 @@ func (m *Module) renderSFTPDualTransferQueue(p uikit.Palette) {
 			ui.Icon(uikit.IconSwitch).Style(uikit.SizeAttr(13, 13), s.TextColor(p.Accent), s.NoShrink(true))
 			ui.Text(func() string {
 				m.transferRev.Track()
-				return i18n.Tf("t_sftp_queue_header", i18n.Args{"count": len(m.dualTransferSnapshot())})
+				return i18n.Tf("t_sftp_queue_header", i18n.Args{"count": len(m.dualTransferOrder())})
 			}).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true), s.NoShrink(true))
 
 			ui.Box().Style(s.Width(1), s.Height(14), s.Background(p.Divider), s.NoShrink(true))
@@ -1155,30 +1211,40 @@ func (m *Module) renderSFTPDualTransferQueue(p uikit.Palette) {
 
 		ui.Show(func() bool {
 			m.transferRev.Track()
-			return len(m.dualTransferSnapshot()) == 0
+			return len(m.dualTransferOrder()) == 0
 		}, func() {
 			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(4)).Children(func() {
 				ui.Text(i18n.T("t_sftp_queue_empty")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextMuted))
 			})
 		}, func() {
-			// ScrollView stays mounted outside DynamicOn so progress ticks never reset scroll position
-			ui.ScrollView().Key("sftp-q-scroll").Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
-				ui.Column().Style(s.Width(s.Fill), s.Padding(6, 12), s.Gap(5)).Children(func() {
-					ui.DynamicOn(func() string {
-						m.transferRev.Track()
-						transfers := m.dualTransferSnapshot()
-						var b strings.Builder
-						for i, it := range transfers {
-							if i > 0 {
-								b.WriteByte(',')
+			order := func() []sftpfs.TransferItem {
+				if m.isDemo() {
+					m.transferRev.Track()
+				} else {
+					m.xferOrderRev.Get()
+				}
+				return m.dualTransferOrder()
+			}
+			ui.Show(func() bool { return len(order()) > 60 }, func() {
+				ui.List(order,
+					func(it sftpfs.TransferItem) string { return it.ID },
+					func(it sftpfs.TransferItem, _ ui.ListRow) { m.renderTransferQueueRow(p, it) },
+				).RowHeight(34).Key("sftp-q-list").Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Padding(6, 12), s.Gap(5))
+			}, func() {
+				ui.ScrollView().Key("sftp-q-scroll").Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Padding(6, 12), s.Gap(5)).Children(func() {
+						ui.DynamicOn(func() string {
+							var ids strings.Builder
+							for _, it := range order() {
+								ids.WriteString(it.ID)
+								ids.WriteByte(',')
 							}
-							b.WriteString(it.ID)
-						}
-						return b.String()
-					}, func(_ string) {
-						for _, it := range m.dualTransferSnapshot() {
-							m.renderTransferQueueRow(p, it)
-						}
+							return ids.String()
+						}, func(_ string) {
+							for _, it := range m.dualTransferOrder() {
+								m.renderTransferQueueRow(p, it)
+							}
+						})
 					})
 				})
 			})
@@ -1207,12 +1273,14 @@ func (m *Module) renderTransferQueueRow(p uikit.Palette, initial sftpfs.Transfer
 		uikit.RenderBadge(p, dirBg, dirFg, dirTxt)
 
 		ui.Column().Style(s.Width(220), s.NoShrink(true), s.Gap(1)).Children(func() {
-			ui.Text(decodeWSLPUADisplay(initial.FileName)).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
-			route := initial.HostName + ":" + initial.RemotePath
-			if initial.Direction == sftpfs.DirectionRemoteCopy {
-				route = initial.HostName + " -> " + initial.DstHostName
-			}
-			ui.Text(route).Style(s.FontSize(p.FS(9.5)), s.Font(p.Mono()), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+			ui.Text(uikit.DisplayFileName(initial.FileName)).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
+			ui.Text(func() string {
+				m.transferRev.Track()
+				if initial.Direction == sftpfs.DirectionRemoteCopy {
+					return initial.HostName + " -> " + initial.DstHostName
+				}
+				return initial.HostName + ":" + m.maskPath(initial.RemotePath)
+			}).Style(s.FontSize(p.FS(9.5)), s.Font(p.Mono()), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 		})
 
 		ui.Column().Style(s.Grow(1), s.MinWidth(100), s.Gap(3)).Children(func() {
@@ -1272,7 +1340,7 @@ func (m *Module) renderTransferQueueRow(p uikit.Palette, initial sftpfs.Transfer
 					return currentItem().Error != ""
 				}, func() {
 					ui.Text(func() string {
-						return uikit.TruncateText(currentItem().Error, 46)
+						return uikit.TruncateText(m.maskFreeText(currentItem().Error), 46)
 					}).Style(s.FontSize(p.FS(9.5)), s.TextColor(p.Danger), s.Grow(1), s.SingleLine(true))
 				})
 			})

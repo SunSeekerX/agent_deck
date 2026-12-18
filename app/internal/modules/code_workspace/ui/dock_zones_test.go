@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1556,5 +1557,595 @@ func TestWorkspaceFloatingTerminalPersistenceLookupDragAndAutoFocus(t *testing.T
 	m.closeTerminalSession(sub.ID)
 	if m.term.TearOutWindows[sub.ID] != nil {
 		t.Fatalf("expected closeTerminalSession to remove floating session %s from TearOutWindows", sub.ID)
+	}
+}
+
+func TestDockBottomHoverPopoverMenuSurvivesPointerLeave(t *testing.T) {
+	prev := i18n.Active()
+	i18n.SetActive("zh-Hans")
+	t.Cleanup(func() { i18n.SetActive(prev) })
+
+	m, _ := newTestCodeWSModule(t, true)
+	defer func() { _ = m.Shutdown(context.Background()) }()
+	m.codeWS.Data.LayoutMode = codews.LayoutDock
+	m.codeWS.DockDemoSeeded = true
+	m.codeWS.Data.Dock.BottomSidebarCollapsed = false
+	m.term.Sessions = nil
+	m.codeWS.DockPlacement = map[string]string{}
+	m.codeWS.DockBottomVisible = map[string]bool{}
+	m.codeWS.DockBottomZones = nil
+	m.codeWS.DockActiveBottomZoneID = ""
+	m.codeWS.DockFocusedBottomID = ""
+
+	tmp := t.TempDir()
+	dirAlpha := filepath.Join(tmp, "alpha_zone")
+	dirBeta := filepath.Join(tmp, "beta_zone")
+	_ = os.MkdirAll(dirAlpha, 0o755)
+	_ = os.MkdirAll(dirBeta, 0o755)
+
+	s1 := m.launchDockPresetTerminal("bottom")
+	s2 := m.launchDockPresetTerminal("bottom")
+	if s1 == nil || s2 == nil {
+		t.Fatal("launch bottom sessions failed")
+	}
+	s1.CustomTitle = "Zone-Alpha"
+	s2.CustomTitle = "Zone-Beta"
+	if ap := s1.activePane(); ap != nil {
+		ap.WorkDir = dirAlpha
+	}
+	if ap := s2.activePane(); ap != nil {
+		ap.WorkDir = dirBeta
+	}
+	z1 := m.findDockBottomZoneByPane(s1.ID)
+	z2 := m.findDockBottomZoneByPane(s2.ID)
+	if z1 == nil || z2 == nil || z1.ID == z2.ID {
+		t.Fatalf("expected 2 separate bottom zones, got z1=%v z2=%v", z1, z2)
+	}
+	// 激活 z2，使 z1 处于非激活状态（其行操作按钮仅在悬停时挂载）
+	m.selectDockBottomPane(z2.ID, s2.ID)
+	alphaLabel := m.dockBottomZoneSummaryLabel(z1)
+	betaLabel := m.dockBottomZoneSummaryLabel(z2)
+
+	pDark := uikit.PaletteFor(true)
+	tt := ui.NewTester(func() {
+		ui.Current().SetMenuPresentation(ui.PopoverMenus)
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(pDark.Canvas)).Children(func() {
+			m.renderDockBottomArea(pDark)
+		})
+	}, 1280, 440)
+	tt.SetLocale("zh-Hans")
+	tt.Frame()
+	if got := tt.Untracked(); len(got) != 0 {
+		t.Fatalf("expected 0 untracked reads before hover, got %v", got)
+	}
+
+	// 1. 悬停非激活单栏行 alphaLabel -> 显现「并入分屏组」按钮 -> 点击展开 PopoverMenu
+	rowRect, ok := tt.Find(alphaLabel)
+	if !ok {
+		t.Fatalf("expected inactive %q row rendered in right list", alphaLabel)
+	}
+	tt.MoveTo(rowRect.Center())
+	tt.Frame()
+
+	mergeLbl := i18n.T("t_codews_dock_merge_into_menu")
+	mgRect, ok := tt.Find(mergeLbl)
+	if !ok {
+		t.Fatalf("expected hover merge button %q mounted on inactive row", mergeLbl)
+	}
+	tt.Press(mgRect.Center(), 0)
+	tt.Release(mgRect.Center())
+	tt.Frame()
+
+	// 2. 将指针移出 alphaLabel 行到远离原行的空白处（触发 row.OnHover(false)），菜单必须保持展开不得消失
+	tt.MoveTo(ui.Point{X: 20, Y: 20})
+	tt.Frame()
+	var menuItemRect ui.Rect
+	for _, a := range tt.AccessAll() {
+		if a.Role == ui.RoleMenuItem && !a.Offscreen && a.Name == betaLabel {
+			menuItemRect = a.Bounds
+			break
+		}
+	}
+	if menuItemRect.W == 0 {
+		t.Fatalf("expected popover merge menu item %q to stay open after pointer left row; menuItems=%v", betaLabel, testerMenuItems(tt))
+	}
+
+	// 3. 移动指针到菜单项并点击，验证成功将 s1 并入 z2 分屏组
+	tt.MoveTo(menuItemRect.Center())
+	tt.Frame()
+	tt.Press(menuItemRect.Center(), 0)
+	tt.Release(menuItemRect.Center())
+	tt.Frame()
+
+	if len(m.codeWS.DockBottomZones) != 1 || len(m.codeWS.DockBottomZones[0].PaneIDs) != 2 {
+		t.Fatalf("expected Zone-Alpha merged into Zone-Beta split group, got zones=%d panes=%v", len(m.codeWS.DockBottomZones), m.codeWS.DockBottomZones[0].PaneIDs)
+	}
+
+	// 4. 在 2 栏分屏组中，s1 已聚焦、s2 为非聚焦子行；悬停非聚焦子行 s2 -> 点击分屏下拉 ▾ -> 移走鼠标菜单仍保持展开
+	splitAria := i18n.T("t_codews_dock_split_env_aria")
+	var childRowRect ui.Rect
+	for _, a := range tt.AccessAll() {
+		if !a.Offscreen && a.Name == betaLabel && a.Bounds.X > 900 {
+			childRowRect = a.Bounds
+		}
+	}
+	if childRowRect.W == 0 {
+		t.Fatalf("expected %q child row rendered in right zone list", betaLabel)
+	}
+	tt.MoveTo(childRowRect.Center())
+	tt.Frame()
+
+	var childSplitRect ui.Rect
+	for _, a := range tt.AccessAll() {
+		if !a.Offscreen && a.Name == splitAria && a.Bounds.X > 900 && a.Bounds.Y >= childRowRect.Y-14 && a.Bounds.Y <= childRowRect.Y+childRowRect.H+14 {
+			childSplitRect = a.Bounds
+			break
+		}
+	}
+	if childSplitRect.W == 0 {
+		t.Fatalf("expected hover split dropdown button on unfocused child row, childRow=%+v", childRowRect)
+	}
+	tt.Press(childSplitRect.Center(), 0)
+	tt.Release(childSplitRect.Center())
+	tt.Frame()
+
+	// 移走鼠标触发 childRow.OnHover(false)，验证弹出菜单项依然存活
+	tt.MoveTo(ui.Point{X: 20, Y: 20})
+	tt.Frame()
+	if items := testerMenuItems(tt); !slices.Contains(items, i18n.T("t_codews_dock_set_default_menu")) {
+		t.Fatalf("expected split dropdown popover menu on unfocused child row to stay open after pointer left row; menuItems=%v", items)
+	}
+	if got := tt.Untracked(); len(got) != 0 {
+		t.Fatalf("expected 0 untracked reads after popover hover test, got %v", got)
+	}
+}
+
+func TestDockBottomSplitZonesPersistAndRestoreAcrossRestart(t *testing.T) {
+	tmp := t.TempDir()
+	projDir := filepath.Join(tmp, "proj_dock_persist")
+	_ = os.MkdirAll(projDir, 0o755)
+	folder := codews.WorkspaceFolder{ID: "wsf-dock-persist", Name: "proj_dock_persist", Path: projDir}
+
+	mod1, h1 := newTestCodeWSModule(t, false)
+	defer func() { _ = mod1.Shutdown(context.Background()) }()
+	h1.dataDir = tmp
+	mod1.codeWS.Data.LayoutMode = codews.LayoutDock
+	mod1.codeWS.Data.Folders = []codews.WorkspaceFolder{folder}
+	mod1.codeWS.Data.ActiveFolderID = folder.ID
+	mod1.term.Sessions = nil
+	mod1.codeWS.DockPlacement = map[string]string{}
+	mod1.codeWS.DockBottomVisible = map[string]bool{}
+	mod1.codeWS.DockBottomZones = nil
+
+	// 创建 3 个底部终端，并将 s3 合并到 s1 所在分屏区，形成：
+	// zone 0: [LeftPane, RightPane] (同一行并排分屏组)
+	// zone 1: [SoloPane]
+	s1 := mod1.launchWorkspaceTerminalCustom(&folder, projDir, "shell", "", "LeftPane", "win", false, "bottom")
+	s2 := mod1.launchWorkspaceTerminalCustom(&folder, projDir, "shell", "", "SoloPane", "win", false, "bottom")
+	s3 := mod1.launchWorkspaceTerminalCustom(&folder, projDir, "shell", "", "RightPane", "win", false, "bottom")
+	if s1 == nil || s2 == nil || s3 == nil {
+		t.Fatal("failed to launch test bottom terminals")
+	}
+	s1.CustomTitle = "LeftPane"
+	s2.CustomTitle = "SoloPane"
+	s3.CustomTitle = "RightPane"
+	z1 := mod1.findDockBottomZoneByPane(s1.ID)
+	if z1 == nil || !mod1.mergeDockBottomPaneIntoZone(s3.ID, z1.ID) {
+		t.Fatal("failed to merge s3 into z1")
+	}
+	// 聚焦第一个分屏组的 LeftPane，验证重启后活跃区与聚焦窗格同样保真
+	mod1.selectDockBottomPane(z1.ID, s1.ID)
+
+	saved := mod1.captureSavedWorkspaceTerminals()
+	if len(saved) != 3 {
+		t.Fatalf("expected 3 saved terminals, got %d", len(saved))
+	}
+	if saved[0].CustomTitle != "LeftPane" || saved[0].DockZone != "bottom:0" || !saved[0].WasActive {
+		t.Fatalf("unexpected saved[0]: %+v", saved[0])
+	}
+	if saved[1].CustomTitle != "RightPane" || saved[1].DockZone != "bottom:0" {
+		t.Fatalf("unexpected saved[1]: %+v", saved[1])
+	}
+	if saved[2].CustomTitle != "SoloPane" || saved[2].DockZone != "bottom:1" {
+		t.Fatalf("unexpected saved[2]: %+v", saved[2])
+	}
+
+	// 重启恢复到全新模块：验证两个分屏区结构、同区窗格顺序与活跃分屏区完全还原
+	mod2, h2 := newTestCodeWSModule(t, false)
+	defer func() { _ = mod2.Shutdown(context.Background()) }()
+	h2.dataDir = tmp
+	mod2.codeWS.Data.LayoutMode = codews.LayoutDock
+	mod2.codeWS.Data.Folders = []codews.WorkspaceFolder{folder}
+	mod2.codeWS.Data.ActiveFolderID = folder.ID
+	mod2.codeWS.Data.SavedTerminals = saved
+	mod2.restoreSavedWorkspaceTerminals()
+	mod2.ensureDockSynced()
+
+	if len(mod2.codeWS.DockBottomZones) != 2 {
+		t.Fatalf("expected 2 restored bottom zones, got %d", len(mod2.codeWS.DockBottomZones))
+	}
+	rz0 := mod2.codeWS.DockBottomZones[0]
+	rz1 := mod2.codeWS.DockBottomZones[1]
+	if len(rz0.PaneIDs) != 2 || len(rz1.PaneIDs) != 1 {
+		t.Fatalf("expected restored zone sizes [2, 1], got [%d, %d]", len(rz0.PaneIDs), len(rz1.PaneIDs))
+	}
+	p0 := mod2.workspaceFindSessionByID(rz0.PaneIDs[0])
+	p1 := mod2.workspaceFindSessionByID(rz0.PaneIDs[1])
+	p2 := mod2.workspaceFindSessionByID(rz1.PaneIDs[0])
+	if p0 == nil || p1 == nil || p2 == nil {
+		t.Fatalf("missing restored sessions: %v %v %v", p0, p1, p2)
+	}
+	if p0.displayTitle() != "LeftPane" || p1.displayTitle() != "RightPane" || p2.displayTitle() != "SoloPane" {
+		t.Fatalf("unexpected restored pane titles: [%q, %q] / [%q]", p0.displayTitle(), p1.displayTitle(), p2.displayTitle())
+	}
+	if mod2.codeWS.DockActiveBottomZoneID != rz0.ID || mod2.codeWS.DockFocusedBottomID != p0.ID {
+		t.Fatalf("expected active bottom zone %s pane %s, got zone=%s pane=%s", rz0.ID, p0.ID, mod2.codeWS.DockActiveBottomZoneID, mod2.codeWS.DockFocusedBottomID)
+	}
+
+	// 场景预设保存与恢复同样保留底部同一分屏区组合
+	preset := mod1.SaveCurrentWorkspaceScenePreset("split-bottom-scene")
+	mod3, h3 := newTestCodeWSModule(t, false)
+	defer func() { _ = mod3.Shutdown(context.Background()) }()
+	h3.dataDir = tmp
+	mod3.codeWS.Data.LayoutMode = codews.LayoutDock
+	mod3.codeWS.Data.Folders = []codews.WorkspaceFolder{folder}
+	mod3.codeWS.Data.ActiveFolderID = folder.ID
+	mod3.codeWS.Data.ScenePresets = []codews.ScenePreset{preset}
+	if !mod3.RestoreWorkspaceScenePreset(preset.ID) {
+		t.Fatal("RestoreWorkspaceScenePreset returned false")
+	}
+	mod3.ensureDockSynced()
+	if len(mod3.codeWS.DockBottomZones) != 2 || len(mod3.codeWS.DockBottomZones[0].PaneIDs) != 2 || len(mod3.codeWS.DockBottomZones[1].PaneIDs) != 1 {
+		t.Fatalf("expected ScenePreset restore to preserve [2, 1] bottom zones, got %d zones", len(mod3.codeWS.DockBottomZones))
+	}
+
+	// 兼容旧版纯 "bottom" 记录：仍拆分为独立区不误合并
+	mod4, h4 := newTestCodeWSModule(t, false)
+	defer func() { _ = mod4.Shutdown(context.Background()) }()
+	h4.dataDir = tmp
+	mod4.codeWS.Data.LayoutMode = codews.LayoutDock
+	mod4.codeWS.Data.Folders = []codews.WorkspaceFolder{folder}
+	mod4.codeWS.Data.ActiveFolderID = folder.ID
+	mod4.codeWS.Data.SavedTerminals = []codews.PersistedWorkspaceTerm{
+		{FolderID: folder.ID, FolderPath: projDir, WorkDir: projDir, Title: "LegacyA", Target: "win", DockZone: "bottom", WasActive: true},
+		{FolderID: folder.ID, FolderPath: projDir, WorkDir: projDir, Title: "LegacyB", Target: "win", DockZone: "bottom"},
+	}
+	mod4.restoreSavedWorkspaceTerminals()
+	mod4.ensureDockSynced()
+	if len(mod4.codeWS.DockBottomZones) != 2 {
+		t.Fatalf("expected legacy plain bottom records to restore into 2 separate zones, got %d", len(mod4.codeWS.DockBottomZones))
+	}
+}
+
+func TestDockBottomSplitZonesSurviveCanvasModeRestart(t *testing.T) {
+	tmp := t.TempDir()
+	projDir := filepath.Join(tmp, "proj_canvas_restart")
+	_ = os.MkdirAll(projDir, 0o755)
+	folder := codews.WorkspaceFolder{ID: "wsf-canvas-restart", Name: "proj_canvas_restart", Path: projDir}
+
+	mod1, h1 := newTestCodeWSModule(t, false)
+	defer func() { _ = mod1.Shutdown(context.Background()) }()
+	h1.dataDir = tmp
+	mod1.codeWS.Data.LayoutMode = codews.LayoutDock
+	mod1.codeWS.Data.Folders = []codews.WorkspaceFolder{folder}
+	mod1.codeWS.Data.ActiveFolderID = folder.ID
+	mod1.term.Sessions = nil
+	mod1.codeWS.DockPlacement = map[string]string{}
+	mod1.codeWS.DockBottomVisible = map[string]bool{}
+	mod1.codeWS.DockBottomZones = nil
+
+	sA := mod1.launchWorkspaceTerminalCustom(&folder, projDir, "shell", "", "Pane-A", "win", false, "bottom")
+	sB := mod1.launchWorkspaceTerminalCustom(&folder, projDir, "shell", "", "Pane-B", "win", false, "bottom")
+	if sA == nil || sB == nil {
+		t.Fatal("failed to launch sessions")
+	}
+	sA.CustomTitle = "Pane-A"
+	sB.CustomTitle = "Pane-B"
+	zA := mod1.findDockBottomZoneByPane(sA.ID)
+	if zA == nil || !mod1.mergeDockBottomPaneIntoZone(sB.ID, zA.ID) {
+		t.Fatal("failed to merge Pane-B into Pane-A")
+	}
+
+	// 切到画布模式后退出保存
+	mod1.codeWS.Data.LayoutMode = codews.LayoutCanvas
+	saved := mod1.captureSavedWorkspaceTerminals()
+	if len(saved) != 2 || saved[0].CustomTitle != "Pane-A" || saved[1].CustomTitle != "Pane-B" || saved[0].DockZone != "bottom:0" || saved[1].DockZone != "bottom:0" {
+		t.Fatalf("unexpected canvas-mode saved terminals: %+v", saved)
+	}
+
+	// 在画布模式下重启恢复，随后切回底坞，必须完整还原同一分屏组与 [Pane-A, Pane-B] 左右顺序
+	mod2, h2 := newTestCodeWSModule(t, false)
+	defer func() { _ = mod2.Shutdown(context.Background()) }()
+	h2.dataDir = tmp
+	mod2.codeWS.Data.LayoutMode = codews.LayoutCanvas
+	mod2.codeWS.Data.Folders = []codews.WorkspaceFolder{folder}
+	mod2.codeWS.Data.ActiveFolderID = folder.ID
+	mod2.codeWS.Data.SavedTerminals = saved
+	mod2.restoreSavedWorkspaceTerminals()
+
+	mod2.codeWS.Data.LayoutMode = codews.LayoutDock
+	mod2.invalidateDockSync()
+	mod2.ensureDockSynced()
+	if len(mod2.codeWS.DockBottomZones) != 1 || len(mod2.codeWS.DockBottomZones[0].PaneIDs) != 2 {
+		t.Fatalf("expected 1 bottom split zone with 2 panes after canvas restart, got %d zones", len(mod2.codeWS.DockBottomZones))
+	}
+	p0 := mod2.workspaceFindSessionByID(mod2.codeWS.DockBottomZones[0].PaneIDs[0])
+	p1 := mod2.workspaceFindSessionByID(mod2.codeWS.DockBottomZones[0].PaneIDs[1])
+	if p0 == nil || p1 == nil || p0.displayTitle() != "Pane-A" || p1.displayTitle() != "Pane-B" {
+		t.Fatalf("unexpected restored pane order after canvas restart: %v, %v", p0, p1)
+	}
+}
+
+func TestDockBottomAllTearOutsKeepSplitGroupAndOrderOnRestart(t *testing.T) {
+	tmp := t.TempDir()
+	projDir := filepath.Join(tmp, "proj_all_tearout")
+	_ = os.MkdirAll(projDir, 0o755)
+	folder := codews.WorkspaceFolder{ID: "wsf-all-tearout", Name: "proj_all_tearout", Path: projDir}
+
+	mod1, h1 := newTestCodeWSModule(t, false)
+	defer func() { _ = mod1.Shutdown(context.Background()) }()
+	h1.dataDir = tmp
+	mod1.codeWS.Data.LayoutMode = codews.LayoutDock
+	mod1.codeWS.Data.Folders = []codews.WorkspaceFolder{folder}
+	mod1.codeWS.Data.ActiveFolderID = folder.ID
+	mod1.term.Sessions = nil
+	mod1.codeWS.DockPlacement = map[string]string{}
+	mod1.codeWS.DockBottomVisible = map[string]bool{}
+	mod1.codeWS.DockBottomZones = nil
+
+	sA := mod1.launchWorkspaceTerminalCustom(&folder, projDir, "shell", "", "Float-A", "win", false, "bottom")
+	sB := mod1.launchWorkspaceTerminalCustom(&folder, projDir, "shell", "", "Float-B", "win", false, "bottom")
+	sC := mod1.launchWorkspaceTerminalCustom(&folder, projDir, "shell", "", "Float-Solo", "win", false, "bottom")
+	if sA == nil || sB == nil || sC == nil {
+		t.Fatal("failed to launch sessions")
+	}
+	sA.CustomTitle = "Float-A"
+	sB.CustomTitle = "Float-B"
+	sC.CustomTitle = "Float-Solo"
+	zA := mod1.findDockBottomZoneByPane(sA.ID)
+	if zA == nil || !mod1.mergeDockBottomPaneIntoZone(sB.ID, zA.ID) {
+		t.Fatal("failed to merge Float-B into Float-A")
+	}
+
+	// 故意先弹出右侧 Float-B 再弹出左侧 Float-A（彻底清空原分屏区），再弹出独立区 Float-Solo
+	if err := mod1.TearOutWorkspaceSession(sB.ID, true, false); err != nil {
+		t.Fatalf("tear out Float-B failed: %v", err)
+	}
+	if err := mod1.TearOutWorkspaceSession(sA.ID, true, false); err != nil {
+		t.Fatalf("tear out Float-A failed: %v", err)
+	}
+	if err := mod1.TearOutWorkspaceSession(sC.ID, true, false); err != nil {
+		t.Fatalf("tear out Float-Solo failed: %v", err)
+	}
+	if len(mod1.codeWS.DockBottomZones) != 0 {
+		t.Fatalf("expected all bottom zones removed after tearing out all panes, got %d", len(mod1.codeWS.DockBottomZones))
+	}
+
+	saved := mod1.captureSavedWorkspaceTerminals()
+	if len(saved) != 3 {
+		t.Fatalf("expected 3 saved floating terminals, got %d", len(saved))
+	}
+	byTitle := map[string]codews.PersistedWorkspaceTerm{}
+	for _, rec := range saved {
+		byTitle[rec.CustomTitle] = rec
+	}
+	if byTitle["Float-A"].DockZone == "" || byTitle["Float-A"].DockZone == "bottom" || byTitle["Float-A"].DockZone != byTitle["Float-B"].DockZone {
+		t.Fatalf("expected Float-A and Float-B to share grouped bottom:<idx>, got A=%q B=%q", byTitle["Float-A"].DockZone, byTitle["Float-B"].DockZone)
+	}
+	if byTitle["Float-Solo"].DockZone != "bottom" {
+		t.Fatalf("expected single-pane removed tearout to keep plain bottom, got %q", byTitle["Float-Solo"].DockZone)
+	}
+
+	mod2, h2 := newTestCodeWSModule(t, false)
+	defer func() { _ = mod2.Shutdown(context.Background()) }()
+	h2.dataDir = tmp
+	mod2.codeWS.Data.LayoutMode = codews.LayoutDock
+	mod2.codeWS.Data.Folders = []codews.WorkspaceFolder{folder}
+	mod2.codeWS.Data.ActiveFolderID = folder.ID
+	mod2.codeWS.Data.SavedTerminals = saved
+	mod2.restoreSavedWorkspaceTerminals()
+	mod2.ensureDockSynced()
+
+	if len(mod2.codeWS.DockBottomZones) != 2 {
+		t.Fatalf("expected 2 bottom zones after restoring all-tearout snapshot, got %d", len(mod2.codeWS.DockBottomZones))
+	}
+	var splitZone *dockBottomZone
+	for _, z := range mod2.codeWS.DockBottomZones {
+		if len(z.PaneIDs) == 2 {
+			splitZone = z
+		}
+	}
+	if splitZone == nil {
+		t.Fatalf("expected a 2-pane split zone restored from all-tearout snapshot, got zones=%+v", mod2.codeWS.DockBottomZones)
+	}
+	p0 := mod2.workspaceFindSessionByID(splitZone.PaneIDs[0])
+	p1 := mod2.workspaceFindSessionByID(splitZone.PaneIDs[1])
+	if p0 == nil || p1 == nil || p0.displayTitle() != "Float-A" || p1.displayTitle() != "Float-B" {
+		t.Fatalf("expected restored all-tearout pane order [Float-A, Float-B], got [%v, %v]", p0, p1)
+	}
+}
+
+func TestFolderTermTemplatePreservesBottomSplitGroupAndPaneOrder(t *testing.T) {
+	tmp := t.TempDir()
+	projDir := filepath.Join(tmp, "proj_tpl_order")
+	_ = os.MkdirAll(projDir, 0o755)
+	folder := codews.WorkspaceFolder{ID: "wsf-tpl-order", Name: "proj_tpl_order", Path: projDir}
+
+	mod1, h1 := newTestCodeWSModule(t, false)
+	defer func() { _ = mod1.Shutdown(context.Background()) }()
+	h1.dataDir = tmp
+	mod1.codeWS.Data.LayoutMode = codews.LayoutDock
+	mod1.codeWS.Data.Folders = []codews.WorkspaceFolder{folder}
+	mod1.codeWS.Data.ActiveFolderID = folder.ID
+	mod1.term.Sessions = nil
+	mod1.codeWS.DockPlacement = map[string]string{}
+	mod1.codeWS.DockBottomVisible = map[string]bool{}
+	mod1.codeWS.DockBottomZones = nil
+
+	sA := mod1.launchWorkspaceTerminalCustom(&folder, projDir, "shell", "", "Tpl-A", "win", false, "bottom")
+	sB := mod1.launchWorkspaceTerminalCustom(&folder, projDir, "shell", "", "Tpl-B", "win", false, "bottom")
+	if sA == nil || sB == nil {
+		t.Fatal("failed to launch sessions")
+	}
+	sA.CustomTitle = "Tpl-A"
+	sB.CustomTitle = "Tpl-B"
+	zA := mod1.findDockBottomZoneByPane(sA.ID)
+	if zA == nil || !mod1.mergeDockBottomPaneIntoZone(sB.ID, zA.ID) {
+		t.Fatal("failed to merge Tpl-B into Tpl-A")
+	}
+
+	tpl, ok := mod1.SaveFolderTermTemplate(folder, "split-order-tpl")
+	if !ok || len(tpl.Items) != 2 {
+		t.Fatalf("SaveFolderTermTemplate failed: ok=%v items=%+v", ok, tpl.Items)
+	}
+	if tpl.Items[0].Title != "Tpl-A" || tpl.Items[1].Title != "Tpl-B" || tpl.Items[0].DockZone != "bottom:0" || tpl.Items[1].DockZone != "bottom:0" {
+		t.Fatalf("unexpected saved template items order/zone: %+v", tpl.Items)
+	}
+
+	mod2, h2 := newTestCodeWSModule(t, false)
+	defer func() { _ = mod2.Shutdown(context.Background()) }()
+	h2.dataDir = tmp
+	mod2.codeWS.Data.LayoutMode = codews.LayoutDock
+	mod2.codeWS.Data.Folders = []codews.WorkspaceFolder{folder}
+	mod2.codeWS.Data.ActiveFolderID = folder.ID
+	mod2.codeWS.Data.FolderTemplates = []codews.FolderTermTemplate{tpl}
+	mod2.term.Sessions = nil
+	mod2.codeWS.DockPlacement = map[string]string{}
+	mod2.codeWS.DockBottomVisible = map[string]bool{}
+	mod2.codeWS.DockBottomZones = nil
+
+	if launched := mod2.LaunchFolderTermTemplate(folder, tpl.ID); launched != 2 {
+		t.Fatalf("expected 2 terminals launched from template, got %d", launched)
+	}
+	mod2.ensureDockSynced()
+	if len(mod2.codeWS.DockBottomZones) != 1 || len(mod2.codeWS.DockBottomZones[0].PaneIDs) != 2 {
+		t.Fatalf("expected 1 split bottom zone with 2 panes from folder template, got %d zones", len(mod2.codeWS.DockBottomZones))
+	}
+	p0 := mod2.workspaceFindSessionByID(mod2.codeWS.DockBottomZones[0].PaneIDs[0])
+	p1 := mod2.workspaceFindSessionByID(mod2.codeWS.DockBottomZones[0].PaneIDs[1])
+	if p0 == nil || p1 == nil || p0.displayTitle() != "Tpl-A" || p1.displayTitle() != "Tpl-B" {
+		t.Fatalf("expected template-launched pane order [Tpl-A, Tpl-B], got [%v, %v]", p0, p1)
+	}
+}
+
+func TestDockBottomTearOutsPreservePaneOrderAcrossRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		panes    []string
+		tearOuts []string
+		edit     string
+		want     [][]string
+	}{
+		{name: "left", panes: []string{"A", "B"}, tearOuts: []string{"A"}, want: [][]string{{"A", "B"}}},
+		{name: "middle", panes: []string{"A", "B", "C"}, tearOuts: []string{"B"}, want: [][]string{{"A", "B", "C"}}},
+		{name: "right", panes: []string{"A", "B", "C"}, tearOuts: []string{"C"}, want: [][]string{{"A", "B", "C"}}},
+		{name: "several", panes: []string{"A", "B", "C", "D"}, tearOuts: []string{"C", "A"}, want: [][]string{{"A", "B", "C", "D"}}},
+		{name: "trailing", panes: []string{"A", "B", "C", "D"}, tearOuts: []string{"B", "C", "D"}, want: [][]string{{"A", "B", "C", "D"}}},
+		{name: "all", panes: []string{"A", "B", "C", "D"}, tearOuts: []string{"D", "B", "A", "C"}, want: [][]string{{"A", "B", "C", "D"}}},
+		{name: "new_pane", panes: []string{"A", "B", "C"}, tearOuts: []string{"B"}, edit: "add", want: [][]string{{"A", "B", "C", "D"}}},
+		{name: "new_tearouts", panes: []string{"A", "B"}, tearOuts: []string{"B"}, edit: "grow", want: [][]string{{"A", "B", "C", "D"}}},
+		{name: "closed_neighbor", panes: []string{"A", "B", "C"}, tearOuts: []string{"B"}, edit: "close", want: [][]string{{"B", "C"}}},
+		{name: "moved_neighbor", panes: []string{"A", "B", "C"}, tearOuts: []string{"B"}, edit: "move", want: [][]string{{"B", "C"}, {"A"}}},
+		{name: "reordered_neighbors", panes: []string{"A", "B", "C"}, tearOuts: []string{"B"}, edit: "reorder", want: [][]string{{"B", "C", "A"}}},
+		{name: "reordered_then_tearout", panes: []string{"A", "B", "C"}, tearOuts: []string{"B"}, edit: "reorder_tearout", want: [][]string{{"B", "C", "A"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			folder := codews.WorkspaceFolder{ID: "split_order", Name: "project", Path: t.TempDir()}
+			newModule := func() *Module {
+				m, _ := newTestCodeWSModule(t, false)
+				m.codeWS.Data.LayoutMode = codews.LayoutDock
+				m.codeWS.Data.Folders = []codews.WorkspaceFolder{folder}
+				m.codeWS.Data.ActiveFolderID = folder.ID
+				return m
+			}
+			m := newModule()
+			sessions := map[string]*embeddedTermSession{}
+			zoneID := ""
+			launch := func(title string) {
+				sess := m.launchWorkspaceTerminalCustom(&folder, folder.Path, "shell", "", title, "win", false, "bottom")
+				if sess == nil {
+					t.Fatalf("failed to launch %s", title)
+				}
+				sess.CustomTitle = title
+				sessions[title] = sess
+				if zoneID == "" {
+					zoneID = m.findDockBottomZoneByPane(sess.ID).ID
+				} else if !m.mergeDockBottomPaneIntoZone(sess.ID, zoneID) {
+					t.Fatalf("failed to merge %s into split zone", title)
+				}
+			}
+			for _, title := range tc.panes {
+				launch(title)
+			}
+			for _, title := range tc.tearOuts {
+				if err := m.TearOutWorkspaceSession(sessions[title].ID, false, false); err != nil {
+					t.Fatalf("tear out %s: %v", title, err)
+				}
+			}
+			switch tc.edit {
+			case "add":
+				launch("D")
+			case "grow":
+				for _, title := range []string{"C", "D"} {
+					launch(title)
+					if err := m.TearOutWorkspaceSession(sessions[title].ID, false, false); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "close":
+				m.closeTerminalSession(sessions["A"].ID)
+			case "move", "reorder", "reorder_tearout":
+				m.unsplitDockBottomPane(sessions["A"].ID)
+				if tc.edit != "move" && !m.mergeDockBottomPaneIntoZone(sessions["A"].ID, zoneID) {
+					t.Fatal("failed to reorder live panes")
+				}
+				if tc.edit == "reorder_tearout" {
+					if err := m.TearOutWorkspaceSession(sessions["C"].ID, false, false); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			m.ensureDockSynced()
+			liveOrder := map[string][]string{}
+			for _, z := range m.codeWS.DockBottomZones {
+				liveOrder[z.ID] = append([]string(nil), z.PaneIDs...)
+			}
+			saved := m.captureSavedWorkspaceTerminals()
+			for _, z := range m.codeWS.DockBottomZones {
+				if !slices.Equal(z.PaneIDs, liveOrder[z.ID]) {
+					t.Fatalf("snapshot changed live pane order: %v -> %v", liveOrder[z.ID], z.PaneIDs)
+				}
+			}
+			wantCount := 0
+			for _, group := range tc.want {
+				wantCount += len(group)
+			}
+			if len(saved) != wantCount {
+				t.Fatalf("saved %d sessions, want %d", len(saved), wantCount)
+			}
+			for round := 0; round < 2; round++ {
+				restored := newModule()
+				restored.codeWS.Data.SavedTerminals = saved
+				restored.restoreSavedWorkspaceTerminals()
+				restored.ensureDockSynced()
+				if len(restored.codeWS.DockBottomZones) != len(tc.want) {
+					t.Fatalf("restore %d: got %d zones, want %d", round, len(restored.codeWS.DockBottomZones), len(tc.want))
+				}
+				for i, z := range restored.codeWS.DockBottomZones {
+					var titles []string
+					for _, sid := range z.PaneIDs {
+						sess := restored.workspaceFindSessionByID(sid)
+						if sess == nil {
+							t.Fatalf("missing restored session %s", sid)
+						}
+						titles = append(titles, sess.displayTitle())
+					}
+					if !slices.Equal(titles, tc.want[i]) {
+						t.Fatalf("restore %d zone %d: got %v, want %v", round, i, titles, tc.want[i])
+					}
+				}
+				saved = restored.captureSavedWorkspaceTerminals()
+			}
+		})
 	}
 }

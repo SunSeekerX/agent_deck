@@ -56,8 +56,9 @@ const (
 	KeyActionRestoreLastClosed = "restore_last_closed"
 	KeyActionExportBuffer      = "export_buffer"
 	KeyActionClearScrollback   = "clear_scrollback"
-	KeyActionOpenCWD           = "open_cwd"
-	KeyActionCopyLastOutput    = "copy_last_output"
+	KeyActionOpenCWD              = "open_cwd"
+	KeyActionCopyLastOutput       = "copy_last_output"
+	KeyActionSearchCommandHistory = "search_command_history"
 
 	// 窗口、特效与调试（WT 对齐）
 	KeyActionToggleShader      = "toggle_shader"
@@ -111,6 +112,7 @@ var SupportedTerminalKeyActions = []string{
 	KeyActionExportBuffer,
 	KeyActionOpenCWD,
 	KeyActionSearch,
+	KeyActionSearchCommandHistory,
 	KeyActionCopyAll,
 	KeyActionCopyLastOutput,
 	KeyActionToggleGrid,
@@ -718,6 +720,8 @@ func ParseWindowsTerminalKeybindings(raw string) ([]appcfg.TerminalKeybinding, e
 			return wtParsedAction{action: KeyActionCopyLastOutput}
 		case "find":
 			return wtParsedAction{action: KeyActionSearch}
+		case "commandhistory", "searchcommandhistory":
+			return wtParsedAction{action: KeyActionSearchCommandHistory}
 		case "toggleshader", "toggleshadereffects":
 			return wtParsedAction{action: KeyActionToggleShader}
 		case "adjustopacity":

@@ -42,16 +42,17 @@ const (
 
 // ConfigFileSpec 描述单个官方配置文件的定位与权限属性
 type ConfigFileSpec struct {
-	Role              string         `json:"role"`
-	Label             string         `json:"label"`
-	RelPath           string         `json:"relPath"`
-	BaseDir           string         `json:"baseDir"`
-	AltRelPaths       []string       `json:"altRelPaths,omitempty"`
-	Format            formats.Format `json:"format"`
-	Editable          bool           `json:"editable"`
-	ContainsSecrets   bool           `json:"containsSecrets"`
-	Primary           bool           `json:"primary"`
-	SharedWithSibling bool           `json:"sharedWithSibling,omitempty"`
+	Role                string         `json:"role"`
+	Label               string         `json:"label"`
+	RelPath             string         `json:"relPath"`
+	BaseDir             string         `json:"baseDir"`
+	AltRelPaths         []string       `json:"altRelPaths,omitempty"`
+	Format              formats.Format `json:"format"`
+	Editable            bool           `json:"editable"`
+	ContainsSecrets     bool           `json:"containsSecrets"`
+	Primary             bool           `json:"primary"`
+	SharedWithSibling   bool           `json:"sharedWithSibling,omitempty"`
+	PreserveOnUninstall bool           `json:"preserveOnUninstall,omitempty"`
 }
 
 // ToolRequirement 描述安装或运行某 Agent 所需的单个前置工具/运行时依赖
@@ -122,20 +123,25 @@ type DiscoveredFile struct {
 
 // VisualConfig 抽象可视化表单、模型档位映射与网关路由所需的通用配置字段
 type VisualConfig struct {
-	ReplaceProviderAuth bool              `json:"-"`
-	BaseURL             string            `json:"baseUrl"`
-	APIKey              string            `json:"apiKey"`
-	Model               string            `json:"model"`
-	FastModel           string            `json:"fastModel,omitempty"`
-	SonnetModel         string            `json:"sonnetModel,omitempty"`    // Claude Code: ANTHROPIC_DEFAULT_SONNET_MODEL
-	OpusModel           string            `json:"opusModel,omitempty"`      // Claude Code: ANTHROPIC_DEFAULT_OPUS_MODEL
-	HaikuModel          string            `json:"haikuModel,omitempty"`     // Claude Code: ANTHROPIC_DEFAULT_HAIKU_MODEL
-	SubagentModel       string            `json:"subagentModel,omitempty"`  // Claude Code: CLAUDE_CODE_SUBAGENT_MODEL
-	ReasoningModel      string            `json:"reasoningModel,omitempty"` // Claude Code: ANTHROPIC_REASONING_MODEL
-	WireAPI             string            `json:"wireApi,omitempty"`
-	AuthMode            string            `json:"authMode,omitempty"`
-	ExtraEnv            map[string]string `json:"extraEnv,omitempty"`
-	GatewayActive       bool              `json:"gatewayActive"`
+	ReplaceProviderAuth     bool              `json:"-"`
+	AutoCompactEdited       bool              `json:"-"`
+	CodexCatalogURL         string            `json:"-"` // 经在线探测确认支持 Codex 原生目录（models[] schema）时的有效 model_catalog_url
+	UseOnlineCatalog        bool              `json:"-"`
+	CodexCatalogUnsupported bool              `json:"-"` // 经在线探测确认上游仅返回普通 OpenAI 列表（data[]），禁止写入 model_catalog_url
+	BaseURL                 string            `json:"baseUrl"`
+	APIKey                  string            `json:"apiKey"`
+	Model                   string            `json:"model"`
+	FastModel               string            `json:"fastModel,omitempty"`
+	SonnetModel             string            `json:"sonnetModel,omitempty"`    // Claude Code: ANTHROPIC_DEFAULT_SONNET_MODEL
+	OpusModel               string            `json:"opusModel,omitempty"`      // Claude Code: ANTHROPIC_DEFAULT_OPUS_MODEL
+	HaikuModel              string            `json:"haikuModel,omitempty"`     // Claude Code: ANTHROPIC_DEFAULT_HAIKU_MODEL
+	SubagentModel           string            `json:"subagentModel,omitempty"`  // Claude Code: CLAUDE_CODE_SUBAGENT_MODEL
+	ReasoningModel          string            `json:"reasoningModel,omitempty"` // Claude Code: ANTHROPIC_REASONING_MODEL
+	AutoCompactThreshold    string            `json:"autoCompactThreshold,omitempty"`
+	WireAPI                 string            `json:"wireApi,omitempty"`
+	AuthMode                string            `json:"authMode,omitempty"`
+	ExtraEnv                map[string]string `json:"extraEnv,omitempty"`
+	GatewayActive           bool              `json:"gatewayActive"`
 }
 
 // AuthKind 归类 Agent 当前真实生效的认证与端点形态

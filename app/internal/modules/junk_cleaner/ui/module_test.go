@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -299,5 +300,368 @@ func TestJunkCleanerRegularRightListScrolls(t *testing.T) {
 	tt.Frame()
 	if st.Y() <= 0 {
 		t.Fatalf("expected wheel scroll on right scanned list to move Y > 0, got Y=%.1f (MaxY=%.1f)", st.Y(), st.MaxY())
+	}
+}
+
+func TestArtifactCleanPlanAndConfirmConsistency(t *testing.T) {
+	prev := i18n.Active()
+	defer i18n.SetActive(prev)
+	i18n.SetActive("zh-Hans")
+
+	baseHits := []winclean.ArtifactHit{
+		{
+			ID:           "art_1",
+			ProjectName:  "proj_a",
+			ProjectRoot:  `D:\code\proj_a`,
+			ArtifactName: "node_modules",
+			ArtifactPath: `D:\code\proj_a\node_modules`,
+			Ecosystem:    "node",
+			SizeBytes:    256 * (1 << 20),
+			FileCount:    120,
+		},
+		{
+			ID:           "art_2",
+			ProjectName:  "proj_b",
+			ProjectRoot:  `D:\code\proj_b`,
+			ArtifactName: "target",
+			ArtifactPath: `D:\code\proj_b\target`,
+			Ecosystem:    "rust",
+			SizeBytes:    512 * (1 << 20),
+			FileCount:    45,
+		},
+	}
+
+	// 空模式或未知模式必须安全回退为 recycle
+	fallbackPlan := buildArtifactCleanPlan(baseHits[:1], "")
+	if fallbackPlan.DeleteMode != "recycle" || fallbackPlan.IsPermanent || fallbackPlan.Danger {
+		t.Fatalf("empty delete mode must default to recycle safely, got %+v", fallbackPlan)
+	}
+
+	for _, tc := range []struct {
+		name            string
+		initialMode     string
+		mutatedMode     string
+		wantMode        string
+		wantPermanent   bool
+		wantDanger      bool
+		wantTitleKey    string
+		wantMessageKey  string
+		wantConfirmKey  string
+	}{
+		{
+			name:           "recycle_locked_when_switched_to_permanent",
+			initialMode:    "recycle",
+			mutatedMode:    "permanent",
+			wantMode:       "recycle",
+			wantPermanent:  false,
+			wantDanger:     false,
+			wantTitleKey:   "t_cleaner_confirm_art_title",
+			wantMessageKey: "t_cleaner_confirm_art_msg",
+			wantConfirmKey: "t_cleaner_btn_move_recycle_selected",
+		},
+		{
+			name:           "permanent_locked_when_switched_to_recycle",
+			initialMode:    "permanent",
+			mutatedMode:    "recycle",
+			wantMode:       "permanent",
+			wantPermanent:  true,
+			wantDanger:     true,
+			wantTitleKey:   "t_cleaner_confirm_art_perm_title",
+			wantMessageKey: "t_cleaner_confirm_art_perm_msg",
+			wantConfirmKey: "t_cleaner_btn_delete_permanent_selected",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &queuedCleanerHost{stubHost: newStubHost(t, false), pending: make(chan func(), 16)}
+			mod := New()
+			if err := mod.Init(h); err != nil {
+				t.Fatalf("Init failed: %v", err)
+			}
+			defer mod.Shutdown(context.Background())
+
+			mod.ws.cfg.DeleteMode = tc.initialMode
+			mod.ws.ArtifactHits = append([]winclean.ArtifactHit(nil), baseHits...)
+			mod.ws.ArtifactSelection.Set("art_1", true)
+			mod.ws.ArtifactSelection.Set("art_2", true)
+
+			plan := buildArtifactCleanPlan(baseHits, tc.initialMode)
+			if plan.DeleteMode != tc.wantMode || plan.IsPermanent != tc.wantPermanent || plan.Danger != tc.wantDanger {
+				t.Fatalf("unexpected plan mode/flags: %+v", plan)
+			}
+			if plan.TitleKey != tc.wantTitleKey || plan.MessageKey != tc.wantMessageKey || plan.ConfirmLabelKey != tc.wantConfirmKey {
+				t.Fatalf("unexpected plan keys: %+v", plan)
+			}
+
+			type execCall struct {
+				hits []winclean.ArtifactHit
+				mode string
+			}
+			calledCh := make(chan execCall, 1)
+			mod.ws.cleanArtifactsFn = func(_ context.Context, hits []winclean.ArtifactHit, mode string) junkcleaner.CleanResult {
+				calledCh <- execCall{
+					hits: append([]winclean.ArtifactHit(nil), hits...),
+					mode: mode,
+				}
+				return junkcleaner.CleanResult{
+					CleanedItems: len(hits),
+					FinishedAt:   time.Now(),
+				}
+			}
+
+			mod.RequestCleanSelectedArtifacts()
+			if len(h.confirms) != 1 {
+				t.Fatalf("expected 1 confirm dialog, got %d", len(h.confirms))
+			}
+			spec := h.confirms[0]
+			wantTitle := i18n.T(tc.wantTitleKey)
+			wantMsg := i18n.Tf(tc.wantMessageKey, i18n.Args{"count": 2, "size": formatBytesClean(plan.TotalBytes)})
+			wantBtn := i18n.T(tc.wantConfirmKey)
+			if spec.Title != wantTitle || spec.Message != wantMsg || spec.ConfirmLabel != wantBtn || spec.Danger != tc.wantDanger {
+				t.Fatalf("confirm spec mismatch:\ngot:  title=%q msg=%q btn=%q danger=%v\nwant: title=%q msg=%q btn=%q danger=%v",
+					spec.Title, spec.Message, spec.ConfirmLabel, spec.Danger,
+					wantTitle, wantMsg, wantBtn, tc.wantDanger)
+			}
+			if tc.wantPermanent {
+				recycleMsg := i18n.Tf("t_cleaner_confirm_art_msg", i18n.Args{"count": 2, "size": formatBytesClean(plan.TotalBytes)})
+				if spec.Message == recycleMsg {
+					t.Fatalf("permanent artifact confirm must never reuse recycle-bin message %q", recycleMsg)
+				}
+				if spec.ConfirmLabel == i18n.T("t_cleaner_btn_clean_selected_short") {
+					t.Fatalf("permanent artifact confirm must use explicit permanent delete button key, got %q", spec.ConfirmLabel)
+				}
+			}
+
+			// 弹窗打开期间切换模式并篡改列表/选区，确认执行必须仍严格遵守原不可变计划
+			mod.ws.cfg.DeleteMode = tc.mutatedMode
+			mod.ws.ArtifactHits[0].ArtifactPath = `D:\code\mutated\should_not_use`
+			mod.ws.ArtifactSelection.Clear()
+			spec.OnConfirm()
+
+			select {
+			case got := <-calledCh:
+				if got.mode != tc.wantMode {
+					t.Fatalf("executed delete mode = %q, want locked %q", got.mode, tc.wantMode)
+				}
+				if len(got.hits) != 2 || got.hits[0].ArtifactPath != baseHits[0].ArtifactPath || got.hits[1].ArtifactPath != baseHits[1].ArtifactPath {
+					t.Fatalf("executed items drifted from snapshotted plan: %+v", got.hits)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for artifact clean execution")
+			}
+
+			deadline := time.After(2 * time.Second)
+			for mod.ws.Cleaning {
+				select {
+				case fn := <-h.pending:
+					fn()
+				case <-deadline:
+					t.Fatal("timed out draining cleaner completion callback")
+				}
+			}
+		})
+	}
+}
+
+func TestRegularCleanPreviewLocksPlanSnapshot(t *testing.T) {
+	prev := i18n.Active()
+	defer i18n.SetActive(prev)
+	i18n.SetActive("en")
+
+	for _, tc := range []struct {
+		name           string
+		initialMode    string
+		mutatedMode    string
+		wantMode       string
+		wantDanger     bool
+		wantConfirmKey string
+	}{
+		{
+			name:           "recycle_preview_locked_against_permanent_flip",
+			initialMode:    "recycle",
+			mutatedMode:    "permanent",
+			wantMode:       "recycle",
+			wantDanger:     false,
+			wantConfirmKey: "t_cleaner_btn_confirm_clean",
+		},
+		{
+			name:           "permanent_preview_locked_against_recycle_flip",
+			initialMode:    "permanent",
+			mutatedMode:    "recycle",
+			wantMode:       "permanent",
+			wantDanger:     true,
+			wantConfirmKey: "t_cleaner_btn_delete_permanent_selected",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &queuedCleanerHost{stubHost: newStubHost(t, false), pending: make(chan func(), 16)}
+			mod := New()
+			if err := mod.Init(h); err != nil {
+				t.Fatalf("Init failed: %v", err)
+			}
+			defer mod.Shutdown(context.Background())
+
+			mod.ws.Scanned = true
+			mod.ws.cfg.DeleteMode = tc.initialMode
+			mod.ws.cfg.ExcludePaths = []string{`D:\keep\important.tmp`}
+			mod.ws.Report.Items = []junkcleaner.ScannedItem{
+				{
+					Rule: junkcleaner.CleanRule{
+						ID:           "rule_temp",
+						Kind:         junkcleaner.KindDirTree,
+						Tier:         winclean.TierSafe,
+						TitleLiteral: "Temp Cache",
+					},
+					SizeBytes: 128 * (1 << 20),
+					FileCount: 12,
+				},
+			}
+			mod.ws.CheckedIDs.Set("rule_temp", true)
+
+			type execCapture struct {
+				items []junkcleaner.ScannedItem
+				opts  junkcleaner.CleanExecOptions
+			}
+			calledCh := make(chan execCapture, 1)
+			mod.ws.executeCleanFn = func(_ context.Context, items []junkcleaner.ScannedItem, opts junkcleaner.CleanExecOptions, _ func(string, int, int)) junkcleaner.CleanResult {
+				calledCh <- execCapture{
+					items: append([]junkcleaner.ScannedItem(nil), items...),
+					opts:  opts,
+				}
+				return junkcleaner.CleanResult{CleanedItems: len(items), FinishedAt: time.Now()}
+			}
+
+			mod.OpenCleanPreview(false)
+			if !mod.ws.PreviewModal.Open {
+				t.Fatal("expected regular clean preview modal open")
+			}
+			plan := mod.ws.PreviewModal.Plan
+			if plan.DeleteMode != tc.wantMode || plan.Danger != tc.wantDanger || plan.ConfirmLabelKey != tc.wantConfirmKey {
+				t.Fatalf("unexpected regular preview plan: %+v", plan)
+			}
+			if mod.ws.PreviewModal.Preview.DeleteMode != tc.wantMode {
+				t.Fatalf("Preview.DeleteMode = %q, want %q", mod.ws.PreviewModal.Preview.DeleteMode, tc.wantMode)
+			}
+
+			// 预览弹窗打开期间修改配置，点击确认后仍必须执行打开时锁定的计划
+			mod.ws.cfg.DeleteMode = tc.mutatedMode
+			mod.ws.cfg.ExcludePaths = nil
+			mod.ws.Report.Items = nil
+			// 阻止完成后自动触发真实全盘重扫
+			mod.ws.Scanning = true
+
+			mod.ConfirmAndRunCleanAsync()
+			select {
+			case got := <-calledCh:
+				if got.opts.DeleteMode != tc.wantMode {
+					t.Fatalf("executed regular clean mode = %q, want locked %q", got.opts.DeleteMode, tc.wantMode)
+				}
+				if len(got.opts.ExcludePaths) != 1 || got.opts.ExcludePaths[0] != `D:\keep\important.tmp` {
+					t.Fatalf("executed ExcludePaths drifted: %+v", got.opts.ExcludePaths)
+				}
+				if len(got.items) != 1 || got.items[0].Rule.ID != "rule_temp" {
+					t.Fatalf("executed items drifted: %+v", got.items)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for regular clean execution")
+			}
+
+			deadline := time.After(2 * time.Second)
+			for mod.ws.Cleaning {
+				select {
+				case fn := <-h.pending:
+					fn()
+				case <-deadline:
+					t.Fatal("timed out draining regular clean completion callback")
+				}
+			}
+		})
+	}
+}
+
+func TestMergedCleanerToolbarFollowsActiveTabSelection(t *testing.T) {
+	prev := i18n.Active()
+	defer i18n.SetActive(prev)
+	i18n.SetActive("zh-Hans")
+
+	h := newStubHost(t, false)
+	mod := New()
+	if err := mod.Init(h); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer func() { _ = mod.Shutdown(context.Background()) }()
+
+	mod.ws.Scanned = true
+	mod.ws.Report.Items = []junkcleaner.ScannedItem{
+		{
+			Rule:      junkcleaner.CleanRule{ID: "r_temp", Kind: junkcleaner.KindDirTree, Tier: winclean.TierSafe, TitleLiteral: "TempDir"},
+			SizeBytes: 100 << 20,
+			FileCount: 5,
+		},
+	}
+	mod.ws.CheckedIDs.Set("r_temp", true)
+
+	artPath := filepath.Join(t.TempDir(), "node_modules")
+	mod.ws.ArtifactsLoaded = true
+	mod.ws.ArtifactHits = []winclean.ArtifactHit{
+		{ID: "art_1", ArtifactPath: artPath, ArtifactName: "node_modules", Ecosystem: "node", ProjectName: "demo", SizeBytes: 256 << 20},
+	}
+
+	pal := uikit.PaletteFor(true)
+	theme := uikit.BuildUITheme(pal, appcfg.FontSystem)
+	tt := ui.NewTesterWith(func() {
+		c := ui.Current()
+		c.SetTheme(theme)
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			mod.Render(pal)
+		})
+	}, 1280, 760, ui.TesterOptions{Dark: true})
+	t.Cleanup(tt.Close)
+
+	// 1. Tab 0 (Regular): shows regular selection (100 MB).
+	mod.ws.Tab = cleanerTabRegular
+	tt.Frame()
+	regSelBtn := i18n.Tf("t_cleaner_btn_clean_selected", i18n.Args{"count": 1, "size": formatBytesClean(100 << 20)})
+	if !tt.HasText(regSelBtn) {
+		t.Fatalf("expected regular selection button %q on Tab 0, texts=%v", regSelBtn, tt.Texts())
+	}
+
+	// 2. Switch to Tab 1 (Dev Artifacts) with 0 artifacts selected -> regular selection button MUST disappear!
+	mod.ws.Tab = cleanerTabArtifacts
+	mod.tabRev.Bump()
+	mod.headerRev.Bump()
+	tt.Frame()
+	if tt.HasText(regSelBtn) {
+		t.Fatalf("Tab 1 leaked Tab 0 regular CheckedIDs button %q", regSelBtn)
+	}
+
+	// 3. Select artifact on Tab 1 -> merged top bar shows artifact selection (256 MB) and triggers artifact confirm, NOT regular preview modal.
+	mod.ws.ArtifactSelection.Set("art_1", true)
+	mod.listRev.Bump()
+	tt.Frame()
+	artSelBtn := i18n.Tf("t_cleaner_btn_clean_selected", i18n.Args{"count": 1, "size": formatBytesClean(256 << 20)})
+	if !tt.HasText(artSelBtn) {
+		t.Fatalf("expected artifact selection button %q on Tab 1, texts=%v", artSelBtn, tt.Texts())
+	}
+	if err := tt.Click(artSelBtn); err != nil {
+		t.Fatalf("click artifact clean selected failed: %v", err)
+	}
+	tt.Frame()
+	if mod.ws.PreviewModal.Open {
+		t.Fatal("clicking Clean Selected on Artifacts tab wrongly opened Regular Junk preview modal")
+	}
+	if len(h.confirms) == 0 {
+		t.Fatal("expected artifact clean confirmation dialog to be requested")
+	}
+
+	// 4. Switch to Tab 2 (Heavy Maintenance) -> neither selection button appears.
+	mod.ws.Tab = cleanerTabHeavy
+	mod.tabRev.Bump()
+	mod.headerRev.Bump()
+	tt.Frame()
+	if tt.HasText(regSelBtn) || tt.HasText(artSelBtn) {
+		t.Fatal("Tab 2 leaked selection button from Tab 0 or Tab 1")
+	}
+	if untracked := tt.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected untracked reads: %v", untracked)
 	}
 }

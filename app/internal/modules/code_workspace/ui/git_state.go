@@ -45,6 +45,7 @@ type gitFolderCacheEntry struct {
 	FolderSlash   string
 	LoadedAt      time.Time
 	Loading       bool
+	refreshAgain  bool
 	Err           string
 }
 
@@ -454,6 +455,7 @@ func (m *Module) refreshGitStatusAsyncOpts(folderPath string, force, summaryOnly
 	} else {
 		cp := *g.StatusCache[key]
 		cp.Loading = true
+		cp.refreshAgain = false
 		g.StatusCache[key] = &cp
 	}
 	g.statusMu.Unlock()
@@ -506,6 +508,11 @@ func (m *Module) refreshGitStatusAsyncOpts(folderPath string, force, summaryOnly
 			}
 			cur.statusMu.Lock()
 			prev := cur.StatusCache[key]
+			if prev != nil && prev.refreshAgain {
+				// Output changed during this probe. Let the next visible row
+				// schedule a fresh summary under the existing concurrency cap.
+				next.LoadedAt = time.Time{}
+			}
 			cur.StatusCache[key] = next
 			cur.statusMu.Unlock()
 			if res.err == nil && res.st.IsRepo && prev != nil && prev.Status.IsRepo {
@@ -2086,12 +2093,12 @@ func (m *Module) confirmAndRemoveWorktree(wt gitops.WorktreeInfo, deleteBranch b
 		msg = i18n.Tf("t_git_wt_confirm_remove_dirty_msg", i18n.Args{
 			"branch": wt.Branch,
 			"count":  wt.ChangedFiles,
-			"path":   wt.Path,
+			"path":   m.maskPath(wt.Path),
 		})
 	} else {
 		msg = i18n.Tf("t_git_wt_confirm_remove_msg", i18n.Args{
 			"branch": wt.Branch,
-			"path":   wt.Path,
+			"path":   m.maskPath(wt.Path),
 		})
 	}
 	m.confirm(host.ConfirmSpec{

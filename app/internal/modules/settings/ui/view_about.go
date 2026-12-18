@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"agent_deck/internal/core/buildinfo"
+	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/core/updater"
 	"agent_deck/internal/kit/i18n"
@@ -51,25 +52,42 @@ func (m *Controller) renderSettingsSectionAbout(p uikit.Palette, secRad float32,
 		})
 		ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
 			ui.DynamicOn(func() struct {
-				checking bool
-				locale   string
+				rev    uint64
+				locale string
 			} {
 				m.settingsRev.Track()
 				return struct {
-					checking bool
-					locale   string
-				}{m.updateChecking, i18n.Active()}
+					rev    uint64
+					locale string
+				}{m.appUpdate.rev, i18n.Active()}
 			}, func(_ struct {
-				checking bool
-				locale   string
+				rev    uint64
+				locale string
 			}) {
-				chkLbl := i18n.T("t_about_btn_check_update")
-				if m.updateChecking {
-					chkLbl = i18n.T("t_settings_updater_checking")
+				snap := m.Snapshot()
+				switch snap.Phase {
+				case host.AppUpdateReady:
+					uikit.RenderPrimaryAction(p, "about-upd-restart", uikit.IconRefresh, i18n.Tf("t_settings_updater_topbar_ready", i18n.Args{"version": snap.LatestVersion}), func() {
+						m.OpenUpdateModal()
+					})
+				case host.AppUpdateDownloading:
+					uikit.RenderPrimaryAction(p, "about-upd-progress", uikit.IconDownload, i18n.Tf("t_settings_updater_topbar_downloading", i18n.Args{"version": snap.LatestVersion, "pct": snap.Percent}), func() {
+						m.OpenUpdateModal()
+					})
+				case host.AppUpdateAvailable:
+					uikit.RenderPrimaryAction(p, "about-upd-avail", uikit.IconDownload, i18n.Tf("t_settings_updater_topbar_available", i18n.Args{"version": snap.LatestVersion}), func() {
+						m.OpenUpdateModal()
+					})
+				default:
+					chkLbl := i18n.T("t_about_btn_check_update")
+					if snap.Phase == host.AppUpdateChecking {
+						chkLbl = i18n.T("t_settings_updater_checking")
+					}
+					uikit.RenderPrimaryAction(p, "about-check-upd", uikit.IconRefresh, chkLbl, func() {
+						m.OpenUpdateModal()
+						m.CheckNow(true)
+					})
 				}
-				uikit.RenderPrimaryAction(p, "about-check-upd", uikit.IconRefresh, chkLbl, func() {
-					m.checkForUpdatesAsync(false)
-				})
 			})
 
 			uikit.RenderPillButton(p, "about-copy-diag", uikit.IconCopy, i18n.T("t_about_btn_copy_diag"), false, func() {
@@ -106,10 +124,42 @@ func (m *Controller) renderSettingsSectionAbout(p uikit.Palette, secRad float32,
 		})
 	})
 
-	// 2. 构建与编译工具链卡片
+	// 2-6. 技术详情与开源致谢清单（默认折叠保持简约，按需展开查看构建信息、运行诊断、核心依赖与开源地址）
+	techExpandedSig := ui.NewSignal(m.about.ShowTechDetails)
+	ui.DynamicOn(func() struct {
+		expanded bool
+		locale   string
+	} {
+		return struct {
+			expanded bool
+			locale   string
+		}{techExpandedSig.Get(), i18n.Active()}
+	}, func(st struct {
+		expanded bool
+		locale   string
+	}) {
+		toggleLabel := i18n.T("t_about_btn_show_tech_details")
+		toggleIcon := uikit.IconChevronRight
+		if st.expanded {
+			toggleLabel = i18n.T("t_about_btn_hide_tech_details")
+			toggleIcon = uikit.IconChevronDown
+		}
+		ui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
+			uikit.RenderPillButton(p, "about-toggle-tech-details", toggleIcon, toggleLabel, st.expanded, func() {
+				next := !m.about.ShowTechDetails
+				m.about.ShowTechDetails = next
+				techExpandedSig.Set(next)
+				uikit.MarkScopedUpdate()
+			})
+		})
+		if !st.expanded {
+			return
+		}
+		ui.Column().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
+			// 2. 构建与编译工具链卡片
 
-	ui.Column().Style(style.Gap(7), style.Padding(12, 14), style.Radius(secRad), style.Background(secBg), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
-		renderAboutSectionHeader(p, i18n.T("t_about_build_card_title"), i18n.T("t_about_build_card_hint"), inDrawer)
+			ui.Column().Style(style.Gap(7), style.Padding(12, 14), style.Radius(secRad), style.Background(secBg), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+		renderAboutSectionHeader(p, i18n.T("t_about_build_card_title"), "", inDrawer)
 		m.renderAboutKVRow(p, i18n.T("t_about_field_version"), fmt.Sprintf("%s · PE %s", updater.DisplayVersion(), updater.PEVersion()), true)
 		goText := fmt.Sprintf("%s · %s/%s", s.Runtime.GoVersion, s.Runtime.GOOS, s.Runtime.GOARCH)
 		if s.Runtime.GOAMD64 != "" {
@@ -131,7 +181,7 @@ func (m *Controller) renderSettingsSectionAbout(p uikit.Palette, secRad float32,
 			m.renderAboutKVRow(p, i18n.T("t_about_field_commit"), s.BuildCommit, true)
 		}
 		if s.Runtime.ExePath != "" {
-			m.renderAboutKVRow(p, i18n.T("t_about_field_exe_path"), s.Runtime.ExePath, true)
+			m.renderAboutPathKVRow(p, i18n.T("t_about_field_exe_path"), s.Runtime.ExePath)
 		}
 		if s.Runtime.ExeSHA256 != "" {
 			m.renderAboutKVRow(p, i18n.T("t_about_field_binary_sha256"), s.Runtime.ExeSHA256, true)
@@ -139,7 +189,7 @@ func (m *Controller) renderSettingsSectionAbout(p uikit.Palette, secRad float32,
 			m.renderAboutKVRow(p, i18n.T("t_about_field_binary_sha256"), i18n.T("t_about_sha256_computing"), false)
 		}
 		if s.DataRoot != "" {
-			m.renderAboutKVRow(p, i18n.T("t_about_field_data_root"), s.DataRoot, true)
+			m.renderAboutPathKVRow(p, i18n.T("t_about_field_data_root"), s.DataRoot)
 		}
 
 		if len(s.Runtime.BuildTags) > 0 {
@@ -214,7 +264,7 @@ func (m *Controller) renderSettingsSectionAbout(p uikit.Palette, secRad float32,
 	if len(s.CoreStack) > 0 {
 
 		ui.Column().Style(style.Gap(8), style.Padding(12, 14), style.Radius(secRad), style.Background(secBg), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
-			renderAboutSectionHeader(p, i18n.T("t_about_stack_card_title"), i18n.T("t_about_stack_card_hint"), inDrawer)
+			renderAboutSectionHeader(p, i18n.T("t_about_stack_card_title"), "", inDrawer)
 			renderCoreCard := func(it buildinfo.CoreStackItem) {
 
 				sizeAttr := style.Of(style.MinWidth(360), style.Grow(1))
@@ -268,7 +318,7 @@ func (m *Controller) renderSettingsSectionAbout(p uikit.Palette, secRad float32,
 	if len(s.NativeLibs) > 0 || len(s.EmbeddedFonts) > 0 {
 
 		ui.Column().Style(style.Gap(8), style.Padding(12, 14), style.Radius(secRad), style.Background(secBg), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
-			renderAboutSectionHeader(p, i18n.T("t_about_native_card_title"), i18n.T("t_about_native_card_hint"), inDrawer)
+			renderAboutSectionHeader(p, i18n.T("t_about_native_card_title"), "", inDrawer)
 			if len(s.NativeLibs) > 0 {
 				renderLibCard := func(lb buildinfo.NativeLibInfo) {
 
@@ -503,6 +553,8 @@ func (m *Controller) renderSettingsSectionAbout(p uikit.Palette, secRad float32,
 			})
 		}
 	})
+		})
+	})
 
 	// 7. 开源致谢与版权条
 
@@ -662,6 +714,27 @@ func (m *Controller) renderAboutKVRow(p uikit.Palette, label, value string, mono
 		}
 		if strings.TrimSpace(value) != "" {
 			uikit.RenderCopyPillButton(p, "about-cp-"+label, i18n.T("t_about_deps_btn_copy"), label, value, m.copyToClipboard)
+		}
+	})
+}
+
+func (m *Controller) renderAboutPathKVRow(p uikit.Palette, label, rawPath string) {
+	trimmed := strings.TrimSpace(rawPath)
+	ui.Row().Style(style.Align(style.Center), style.Gap(8), style.Padding(3, 0)).Children(func() {
+		ui.Text(label).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary), style.Width(uikit.KVLabelWidth(m.effectiveLocale(), 100, 128)), style.NoShrink(true), style.SingleLine(true))
+		ui.Text(func() string {
+			m.settingsRev.Track()
+			return m.maskPath(trimmed)
+		}).Style(
+			style.FontSize(p.FS(11.5)),
+			style.Font(p.Mono()),
+			style.TextColor(p.Text),
+			style.Grow(1),
+			style.MinWidth(0),
+			style.SingleLine(true),
+		).Direction(ui.LeftToRight)
+		if trimmed != "" {
+			uikit.RenderCopyPillButton(p, "about-cp-"+label, i18n.T("t_about_deps_btn_copy"), label, trimmed, m.copyToClipboard)
 		}
 	})
 }

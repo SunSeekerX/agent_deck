@@ -430,6 +430,13 @@ func detectCodexEndpointAuth(agent DiscoveredAgent, lookupEnv func(string) strin
 		authMode = strings.ToLower(strings.TrimSpace(agent.Visual.AuthMode))
 	}
 	envOpenAIKey := lookupEnv("OPENAI_API_KEY")
+	// 对齐官方 codex-rs：tui/src/lib.rs:717 与 app-server/src/lib.rs:610 均禁用 CODEX_API_KEY，
+	// 仅 exec/src/lib.rs:886 启用；因此 codex_desktop 绝不读取 CODEX_API_KEY，codex CLI 仅作无 OAuth/OPENAI_API_KEY 时的 exec 回退，不覆盖交互式 OAuth。
+	isCodexDesktop := strings.EqualFold(contract.DefaultRegistry.ResolveID(agent.Spec.ID), "codex_desktop")
+	envCodexKey := ""
+	if !isCodexDesktop {
+		envCodexKey = lookupEnv("CODEX_API_KEY")
+	}
 
 	// 1. 本地 AgentDeck 网关
 	if agent.Visual.GatewayActive || isGatewayEndpoint(providerBase, authAPIKey) {
@@ -555,12 +562,21 @@ func detectCodexEndpointAuth(agent DiscoveredAgent, lookupEnv func(string) strin
 			info.KeyPresent = true
 			return info
 		}
+		if envCodexKey != "" {
+			info.MethodCode = "env_key"
+			info.MethodDetail = "CODEX_API_KEY (exec)"
+			info.CredentialSource = "ENV:CODEX_API_KEY"
+			info.MaskedCredential = maskKeyHint(envCodexKey)
+			info.KeyPresent = true
+			info.HasEnvOverride = true
+			return info
+		}
 		info.MethodCode = "none"
 		info.CredentialSource = ternaryStr(baseFromEnv, "ENV:OPENAI_BASE_URL", "config.toml")
 		return info
 	}
 
-	// 4. 官方 OpenAI / ChatGPT（对齐 codex-rs/core auth_mode 规范）
+	// 4. 官方 OpenAI / ChatGPT（对齐 codex-rs/tui、app-server 与 exec 认证差异）
 	if authMode == "apikey" || authMode == "api_key" || (authAPIKey != "" && !hasAuthTokens && (agent.OAuth == nil || !agent.OAuth.Active)) {
 		if authAPIKey != "" {
 			return EndpointAuthInfo{
@@ -625,6 +641,21 @@ func detectCodexEndpointAuth(agent DiscoveredAgent, lookupEnv func(string) strin
 			EffectiveEndpoint: firstNonEmptyStr(providerBase, officialAPIEndpoint),
 			CredentialSource:  "ENV:OPENAI_API_KEY",
 			MaskedCredential:  maskKeyHint(envOpenAIKey),
+			KeyPresent:        true,
+			HasEnvOverride:    true,
+		}
+	}
+
+	if envCodexKey != "" {
+		return EndpointAuthInfo{
+			Kind:              AuthKindOfficialEnvKey,
+			IsOfficial:        true,
+			ProviderLabel:     "OpenAI API",
+			MethodCode:        "env_key",
+			MethodDetail:      "CODEX_API_KEY (exec)",
+			EffectiveEndpoint: firstNonEmptyStr(providerBase, officialAPIEndpoint),
+			CredentialSource:  "ENV:CODEX_API_KEY",
+			MaskedCredential:  maskKeyHint(envCodexKey),
 			KeyPresent:        true,
 			HasEnvOverride:    true,
 		}
@@ -918,6 +949,23 @@ func detectGrokEndpointAuth(agent DiscoveredAgent, lookupEnv func(string) string
 		return info
 	}
 
+	cfgPath := resolveRolePath(agent, "config")
+	if cfgPath == "" && agent.Env.HomeDir != "" {
+		cfgPath = agent.Env.JoinHome(".grok", "config.toml")
+	}
+	var raw []byte
+	if cfgPath != "" {
+		var err error
+		raw, err = readCachedFileTrimBOM(cfgPath)
+		if err != nil && !os.IsNotExist(err) {
+			return EndpointAuthInfo{Kind: AuthKindUnknown}
+		}
+	}
+	policy, ok := grokAuthPolicy(raw, lookupEnv)
+	if !ok {
+		return EndpointAuthInfo{Kind: AuthKindUnknown}
+	}
+	allowKeys := !policy.DisableAPIKeyAuth && policy.PreferredMethod != "oidc"
 	// 3. 官方 Grok Build 认证优先级（对齐 xai-grok-login：GROK_DEPLOYMENT_KEY > config api_key / env_key > XAI_API_KEY > OIDC auth.json）
 	if depKey := lookupEnv("GROK_DEPLOYMENT_KEY"); depKey != "" {
 		return EndpointAuthInfo{
@@ -933,52 +981,81 @@ func detectGrokEndpointAuth(agent DiscoveredAgent, lookupEnv func(string) string
 			HasEnvOverride:    true,
 		}
 	}
-	if apiKey != "" {
-		return EndpointAuthInfo{
-			Kind:              AuthKindOfficialAPIKey,
-			IsOfficial:        true,
-			ProviderLabel:     "xAI API",
-			MethodCode:        "api_key",
-			MethodDetail:      "config.toml",
-			EffectiveEndpoint: firstNonEmptyStr(baseURL, officialAPIEndpoint),
-			CredentialSource:  "config.toml",
-			MaskedCredential:  maskKeyHint(apiKey),
-			KeyPresent:        true,
-		}
-	}
-	if envKeyName != "" {
-		if v := lookupEnv(envKeyName); v != "" {
+	if allowKeys {
+		if apiKey != "" {
 			return EndpointAuthInfo{
-				Kind:              AuthKindOfficialEnvKey,
+				Kind:              AuthKindOfficialAPIKey,
 				IsOfficial:        true,
 				ProviderLabel:     "xAI API",
-				MethodCode:        "env_key",
-				MethodDetail:      envKeyName,
+				MethodCode:        "api_key",
+				MethodDetail:      "config.toml",
 				EffectiveEndpoint: firstNonEmptyStr(baseURL, officialAPIEndpoint),
-				CredentialSource:  "ENV:" + envKeyName,
-				MaskedCredential:  maskKeyHint(v),
+				CredentialSource:  "config.toml",
+				MaskedCredential:  maskKeyHint(apiKey),
 				KeyPresent:        true,
-				HasEnvOverride:    true,
+			}
+		}
+		if envKeyName != "" {
+			if v := lookupEnv(envKeyName); v != "" {
+				return EndpointAuthInfo{
+					Kind:              AuthKindOfficialEnvKey,
+					IsOfficial:        true,
+					ProviderLabel:     "xAI API",
+					MethodCode:        "env_key",
+					MethodDetail:      envKeyName,
+					EffectiveEndpoint: firstNonEmptyStr(baseURL, officialAPIEndpoint),
+					CredentialSource:  "ENV:" + envKeyName,
+					MaskedCredential:  maskKeyHint(v),
+					KeyPresent:        true,
+					HasEnvOverride:    true,
+				}
+			}
+		}
+		for _, kName := range []string{"XAI_API_KEY", "GROK_CODE_XAI_API_KEY"} {
+			if v := lookupEnv(kName); v != "" {
+				return EndpointAuthInfo{
+					Kind:              AuthKindOfficialEnvKey,
+					IsOfficial:        true,
+					ProviderLabel:     "xAI API",
+					MethodCode:        "env_key",
+					MethodDetail:      kName,
+					EffectiveEndpoint: firstNonEmptyStr(baseURL, officialAPIEndpoint),
+					CredentialSource:  "ENV:" + kName,
+					MaskedCredential:  maskKeyHint(v),
+					KeyPresent:        true,
+					HasEnvOverride:    true,
+				}
 			}
 		}
 	}
-	for _, kName := range []string{"XAI_API_KEY", "GROK_CODE_XAI_API_KEY"} {
-		if v := lookupEnv(kName); v != "" {
+	if agent.OAuth != nil && agent.OAuth.Active && (policy.PreferredMethod == "" || policy.PreferredMethod == agent.OAuth.AuthMethod) && (allowKeys || agent.OAuth.AuthMethod != "api_key") {
+		method := strings.ToLower(strings.TrimSpace(agent.OAuth.AuthMethod))
+		if method == "api_key" {
 			return EndpointAuthInfo{
-				Kind:              AuthKindOfficialEnvKey,
+				Kind:              AuthKindOfficialAPIKey,
 				IsOfficial:        true,
 				ProviderLabel:     "xAI API",
-				MethodCode:        "env_key",
-				MethodDetail:      kName,
+				MethodCode:        "auth_json_api_key",
+				MethodDetail:      "API Key",
 				EffectiveEndpoint: firstNonEmptyStr(baseURL, officialAPIEndpoint),
-				CredentialSource:  "ENV:" + kName,
-				MaskedCredential:  maskKeyHint(v),
+				CredentialSource:  "auth.json",
+				AccountLabel:      agent.OAuth.Account,
 				KeyPresent:        true,
-				HasEnvOverride:    true,
 			}
 		}
-	}
-	if agent.OAuth != nil && agent.OAuth.Active {
+		if method == "external" {
+			return EndpointAuthInfo{
+				Kind:              AuthKindOfficialOAuth,
+				IsOfficial:        true,
+				ProviderLabel:     "xAI External",
+				MethodCode:        "xai_external",
+				MethodDetail:      firstNonEmptyStr(agent.OAuth.Plan, "EXTERNAL"),
+				EffectiveEndpoint: firstNonEmptyStr(baseURL, officialOIDCEndpoint),
+				CredentialSource:  "auth.json",
+				AccountLabel:      agent.OAuth.Account,
+				KeyPresent:        true,
+			}
+		}
 		return EndpointAuthInfo{
 			Kind:              AuthKindOfficialOAuth,
 			IsOfficial:        true,

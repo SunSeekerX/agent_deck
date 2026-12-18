@@ -247,6 +247,23 @@ func (r *Registry) LookupQuickstartMeta(id string) (QuickstartMetaDriver, bool) 
 	return cap, true
 }
 
+// LookupAutoCompactSpec returns the driver's AutoCompactSpec capability if supported.
+func (r *Registry) LookupAutoCompactSpec(id string) (AutoCompactSpec, bool) {
+	d, ok := r.Get(id)
+	if !ok {
+		return AutoCompactSpec{}, false
+	}
+	cap, ok := d.(AutoCompactDriver)
+	if !ok {
+		return AutoCompactSpec{}, false
+	}
+	spec := cap.AutoCompactSpec()
+	if !spec.Supported || spec.KeyName == "" {
+		return AutoCompactSpec{}, false
+	}
+	return spec, true
+}
+
 // LookupQuickstartSpec returns quickstart capability metadata from either a registered agent driver
 // or a standalone quickstart target registration.
 func (r *Registry) LookupQuickstartSpec(targetID string) (QuickstartCapability, bool) {
@@ -279,4 +296,29 @@ func (r *Registry) LookupMCPFormat(id string) (MCPFormatDriver, bool) {
 		return nil, false
 	}
 	return cap, true
+}
+
+// LookupLifecycleSpec returns the driver's LifecycleSpecDriver capability if supported.
+func (r *Registry) LookupLifecycleSpec(id string) (LifecycleSpecDriver, bool) {
+	d, ok := r.Get(id)
+	if !ok {
+		return nil, false
+	}
+	cap, ok := d.(LifecycleSpecDriver)
+	if !ok {
+		return nil, false
+	}
+	if cap.UninstallSpec().IsEmpty() {
+		return nil, false
+	}
+	return cap, true
+}
+
+// UninstallSpecFor returns a copy of the registered UninstallSpec for an agent ID or alias.
+func (r *Registry) UninstallSpecFor(id string) (UninstallSpec, bool) {
+	cap, ok := r.LookupLifecycleSpec(id)
+	if !ok {
+		return UninstallSpec{}, false
+	}
+	return cap.UninstallSpec(), true
 }

@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -643,7 +644,7 @@ func TestDiskRegressionCacheSelectionAndTargetLocks(t *testing.T) {
 	newSel := fresh.AddChild(0, "selected", disklens.FlagDir, 0, 0, 0)
 	fresh.Finalize()
 	rrMod.replaceDiskSubtreeLocked(rrTr, 0, fresh)
-	if rrMod.diskSelectedCount() != 0 || rrMod.diskWS.DrillRoot != newSel {
+	if rrMod.diskSelectedCount() != 1 || rrMod.diskWS.SelectedNode != newSel || rrMod.diskWS.DrillRoot != newSel || rrMod.diskWS.SelectedSet[selDir] {
 		t.Fatalf("root refresh reused old node IDs: selected=%d drill=%d", rrMod.diskSelectedCount(), rrMod.diskWS.DrillRoot)
 	}
 
@@ -793,5 +794,875 @@ func TestDiskLensModalEnterExitGPUAnimation(t *testing.T) {
 	}
 	if tt.HasText(i18n.T("t_disk_rules_modal_title")) {
 		t.Fatal("expected rules modal fully removed after Exit animation settles")
+	}
+}
+
+func TestDiskDuplicatesCacheInvalidatesAcrossRescanSameTargetAndRevision(t *testing.T) {
+	prev := i18n.Active()
+	defer i18n.SetActive(prev)
+	i18n.SetActive("en")
+
+	root := t.TempDir()
+	target := disklens.ScanTarget{ID: "folder:rescan_same", Kind: disklens.TargetFolder, Path: root, Label: "RescanDir"}
+
+	// Tree 1: node 1 = dup_a.bin, node 2 = dup_b.bin, node 3 = precious.db (Revision == 1)
+	tree1 := disklens.NewScanTree(target, disklens.EngineWalk, 16)
+	idxDupA1 := tree1.AddChild(0, "dup_a.bin", 0, 1700000100, 2<<20, 2<<20)
+	idxDupB1 := tree1.AddChild(0, "dup_b.bin", 0, 1700000100, 2<<20, 2<<20)
+	_ = tree1.AddChild(0, "precious.db", 0, 1700000200, 5<<20, 5<<20)
+	tree1.Finalize()
+
+	// Tree 2: 相同 Target.ID 与相同局部 Revision(1)，但节点顺序重排：node 1 = precious.db, node 2 = dup_b.bin, node 3 = dup_a.bin
+	tree2 := disklens.NewScanTree(target, disklens.EngineWalk, 16)
+	idxPrecious2 := tree2.AddChild(0, "precious.db", 0, 1700000200, 5<<20, 5<<20)
+	idxDupB2 := tree2.AddChild(0, "dup_b.bin", 0, 1700000100, 2<<20, 2<<20)
+	idxDupA2 := tree2.AddChild(0, "dup_a.bin", 0, 1700000100, 2<<20, 2<<20)
+	tree2.Finalize()
+
+	if tree1.Target.ID != tree2.Target.ID || tree1.Revision != tree2.Revision {
+		t.Fatalf("fixture must share Target.ID and Revision: (%q,%d) vs (%q,%d)", tree1.Target.ID, tree1.Revision, tree2.Target.ID, tree2.Revision)
+	}
+	if idxDupA1 != idxPrecious2 {
+		t.Fatalf("fixture must collide index 1 between old dup_a.bin (%d) and new precious.db (%d)", idxDupA1, idxPrecious2)
+	}
+
+	uiCh := make(chan func(), 32)
+	h := newStubDiskHost(t.TempDir(), false)
+	h.updateHook = func(fn func()) { uiCh <- fn }
+	mod := New()
+	if err := mod.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer mod.Shutdown(context.Background())
+
+	drainUntil := func(cond func() bool) {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for !cond() {
+			select {
+			case fn := <-uiCh:
+				fn()
+			case <-deadline:
+				t.Fatal("timed out waiting for disk analytics UI callback")
+			}
+		}
+	}
+
+	scanCalls := 0
+	mod.analytics.findDuplicatesFn = func(_ context.Context, tr *disklens.ScanTree, _ int64, _ int) ([]disklens.DuplicateGroup, error) {
+		scanCalls++
+		if tr == tree1 {
+			return []disklens.DuplicateGroup{{
+				Hash:        "aaaa1111bbbb2222",
+				SizeBytes:   2 << 20,
+				WastedBytes: 2 << 20,
+				Files: []disklens.DuplicateFile{
+					{NodeIdx: idxDupA1, Path: tr.FullPath(idxDupA1), Name: "dup_a.bin", SizeBytes: 2 << 20, AllocSize: 2 << 20, ModTime: 1700000100},
+					{NodeIdx: idxDupB1, Path: tr.FullPath(idxDupB1), Name: "dup_b.bin", SizeBytes: 2 << 20, AllocSize: 2 << 20, ModTime: 1700000100},
+				},
+			}}, nil
+		}
+		return []disklens.DuplicateGroup{{
+			Hash:        "aaaa1111bbbb2222",
+			SizeBytes:   2 << 20,
+			WastedBytes: 2 << 20,
+			Files: []disklens.DuplicateFile{
+				{NodeIdx: idxDupA2, Path: tr.FullPath(idxDupA2), Name: "dup_a.bin", SizeBytes: 2 << 20, AllocSize: 2 << 20, ModTime: 1700000100},
+				{NodeIdx: idxDupB2, Path: tr.FullPath(idxDupB2), Name: "dup_b.bin", SizeBytes: 2 << 20, AllocSize: 2 << 20, ModTime: 1700000100},
+			},
+		}}, nil
+	}
+
+	// 1. 首次在 tree1 上查重成功并可安全定位/打开删除弹窗
+	mod.setActiveDiskTreeLocked(tree1)
+	gen1 := mod.diskWS.ScanGen
+	mod.ensureDiskDuplicatesLoaded(tree1)
+	drainUntil(func() bool { return mod.analytics.DiskDupScanned && !mod.analytics.DiskDupScanning })
+	if scanCalls != 1 || len(mod.analytics.DiskDupGroups) != 1 {
+		t.Fatalf("expected 1 duplicate scan group on tree1, calls=%d groups=%d", scanCalls, len(mod.analytics.DiskDupGroups))
+	}
+	oldDupEntry := mod.analytics.DiskDupGroups[0].Files[0]
+	if oldDupEntry.NodeIdx != idxDupA1 {
+		t.Fatalf("expected oldDupEntry idx=%d, got %d", idxDupA1, oldDupEntry.NodeIdx)
+	}
+	if !mod.LocateDuplicateFile(tree1, tree1.ScanGen, gen1, oldDupEntry) || mod.diskWS.SelectedNode != idxDupA1 {
+		t.Fatalf("expected valid locate on tree1, selected=%d", mod.diskWS.SelectedNode)
+	}
+	if !mod.OpenDuplicateDeleteModal(tree1, tree1.ScanGen, gen1, oldDupEntry, false) || !mod.diskWS.DeleteModal.Open || mod.diskWS.DeleteModal.Items[0].Path != tree1.FullPath(idxDupA1) {
+		t.Fatalf("expected valid delete modal for dup_a.bin on tree1, got %+v", mod.diskWS.DeleteModal)
+	}
+	mod.diskWS.DeleteModal.Open = false
+	mod.clearDiskSelection()
+
+	// 2. 重扫同一目录得到相同 Target.ID、相同 Revision 但不同节点顺序的 tree2：旧查重缓存立即失效
+	mod.setActiveDiskTreeLocked(tree2)
+	if mod.diskWS.ScanGen <= gen1 {
+		t.Fatalf("expected workspace ScanGen to increment on tree replacement: before=%d after=%d", gen1, mod.diskWS.ScanGen)
+	}
+	if mod.analytics.DiskDupScanned || len(mod.analytics.DiskDupGroups) != 0 {
+		t.Fatalf("expected old duplicate cache invalidated immediately on rescan, scanned=%v groups=%d", mod.analytics.DiskDupScanned, len(mod.analytics.DiskDupGroups))
+	}
+
+	// 3. 持有旧树/旧代次的旧查重条目尝试定位、查锁或打开回收弹窗时必须被安全拒绝，绝不命中新树的 precious.db
+	if mod.LocateDuplicateFile(tree1, tree1.ScanGen, gen1, oldDupEntry) {
+		t.Fatal("stale duplicate reference from tree1 must not locate node in tree2")
+	}
+	if mod.diskWS.SelectedNode != 0 {
+		t.Fatalf("stale locate mutated SelectedNode to %d (%s)", mod.diskWS.SelectedNode, tree2.FullPath(mod.diskWS.SelectedNode))
+	}
+	if mod.InspectDuplicateFileLock(tree1, tree1.ScanGen, gen1, oldDupEntry) || len(h.lockSpecs) != 0 {
+		t.Fatal("stale duplicate reference must not open file lock inspection")
+	}
+	if mod.OpenDuplicateDeleteModal(tree1, tree1.ScanGen, gen1, oldDupEntry, false) || mod.diskWS.DeleteModal.Open {
+		t.Fatalf("stale duplicate reference must not open delete modal for precious.db: %+v", mod.diskWS.DeleteModal)
+	}
+
+	// 4. 即使直接篡改 ActiveTree 绕过 setActiveDiskTreeLocked，换树仍因 ScanGen + 指针身份自动失效，且路径复核拦截错位下标
+	mod.ensureDiskDuplicatesLoaded(tree2)
+	drainUntil(func() bool { return mod.analytics.DiskDupScanned && !mod.analytics.DiskDupScanning })
+	if scanCalls != 2 {
+		t.Fatalf("expected second duplicate scan for tree2, got %d", scanCalls)
+	}
+	// 用新树/新代次但传入旧下标条目（NodeIdx=1，在 tree2 上是 precious.db 而非 dup_a.bin），路径复核必须拒绝
+	if mod.OpenDuplicateDeleteModal(tree2, tree2.ScanGen, mod.diskWS.ScanGen, oldDupEntry, false) || mod.diskWS.DeleteModal.Open {
+		t.Fatal("mismatched path at same index must be rejected even with current scanGen")
+	}
+
+	// 5. 直接换入第 3 棵同 ID/同 Revision 树（不经过 setActiveDiskTreeLocked）时，duplicateCacheMatchesTree 自动判失效并触发重扫
+	tree3 := disklens.NewScanTree(target, disklens.EngineWalk, 16)
+	tree3.AddChild(0, "precious.db", 0, 1700000200, 5<<20, 5<<20)
+	tree3.AddChild(0, "dup_b.bin", 0, 1700000100, 2<<20, 2<<20)
+	tree3.AddChild(0, "dup_a.bin", 0, 1700000100, 2<<20, 2<<20)
+	tree3.Finalize()
+	mod.diskWS.ActiveTree = tree3
+	if mod.duplicateCacheMatchesTree(tree3) {
+		t.Fatal("duplicate cache must not match a newly constructed ScanTree with same Target.ID and Revision")
+	}
+	mod.ensureDiskDuplicatesLoaded(tree3)
+	drainUntil(func() bool { return mod.analytics.DiskDupScanned && !mod.analytics.DiskDupScanning })
+	if scanCalls != 3 {
+		t.Fatalf("expected rescan triggered for tree3, got scanCalls=%d", scanCalls)
+	}
+
+	// 6. 验证异步查重在途期间换树，迟到的旧查重回调被安全丢弃
+	releaseSlow := make(chan struct{})
+	startedSlow := make(chan struct{})
+	mod.analytics.findDuplicatesFn = func(_ context.Context, tr *disklens.ScanTree, _ int64, _ int) ([]disklens.DuplicateGroup, error) {
+		close(startedSlow)
+		<-releaseSlow
+		return []disklens.DuplicateGroup{{
+			Hash:  "stale-in-flight",
+			Files: []disklens.DuplicateFile{{NodeIdx: idxDupA2, Path: tr.FullPath(idxDupA2)}},
+		}}, nil
+	}
+	mod.RunDuplicateScanAsync(tree3)
+	<-startedSlow
+	mod.setActiveDiskTreeLocked(tree1)
+	close(releaseSlow)
+	// 给后台 goroutine 一点时间把过期回调投递到 uiCh（或被 LatestRunner 取消），然后排空 uiCh
+	time.Sleep(30 * time.Millisecond)
+	for {
+		select {
+		case fn := <-uiCh:
+			fn()
+		default:
+			goto doneDrain
+		}
+	}
+doneDrain:
+	if len(mod.analytics.DiskDupGroups) != 0 {
+		t.Fatalf("stale in-flight duplicate callback overwrote new active tree state: %+v", mod.analytics.DiskDupGroups)
+	}
+}
+
+func waitDeleteVerification(t *testing.T, mod *Module, uiCh <-chan func()) {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for !mod.diskWS.DeleteModal.IdentitiesReady {
+		if !mod.diskWS.DeleteModal.Open {
+			t.Fatal("verification lost the confirmation dialog")
+		}
+		select {
+		case f := <-uiCh:
+			f()
+		case <-deadline:
+			t.Fatal("verification did not finish")
+		}
+	}
+}
+
+func TestDiskBackgroundDeleteNonBlockingBannerAndModalBusyState(t *testing.T) {
+	prev := i18n.Active()
+	defer i18n.SetActive(prev)
+	i18n.SetActive("zh-Hans")
+
+	root := t.TempDir()
+	delDir := filepath.Join(root, "to_delete")
+	if err := os.MkdirAll(delDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 40; i++ {
+		if err := os.WriteFile(filepath.Join(delDir, "f_"+strconv.Itoa(i)+".txt"), []byte("payload-data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stHost := newStubDiskHost(t.TempDir(), false)
+	uiCh := make(chan func(), 128)
+	stHost.updateHook = func(fn func()) { uiCh <- fn }
+
+	mod := New()
+	if err := mod.Init(stHost); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	mod.RegisterOverlays(stHost.Overlays())
+	t.Cleanup(func() { _ = mod.Shutdown(context.Background()) })
+
+	target := disklens.TargetForFolder(root)
+	tree := disklens.NewScanTree(target, disklens.EngineWalk, 64)
+	dirIdx := tree.AddChild(0, "to_delete", disklens.FlagDir, time.Now().Unix(), 0, 0)
+	for i := 0; i < 40; i++ {
+		tree.AddChild(dirIdx, "f_"+strconv.Itoa(i)+".txt", 0, time.Now().Unix(), 12, 4096)
+	}
+	tree.Finalize()
+	mod.diskWS.TargetsLoaded = true
+	mod.diskWS.Targets = []disklens.ScanTarget{target}
+	mod.diskWS.SelectedTargetID = target.ID
+	mod.diskWS.AnalyzedTrees[target.ID] = tree
+	mod.setActiveDiskTreeLocked(tree)
+	mod.diskWS.BrowseMode = false
+	mod.diskWS.FlatDirty = true
+
+	pal := uikit.PaletteFor(false)
+	theme := uikit.BuildUITheme(pal, appcfg.FontSystem)
+	tt := ui.NewTesterWith(func() {
+		c := ui.Current()
+		c.SetTheme(theme)
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(pal.Canvas)).Children(func() {
+			mod.Render(pal)
+		})
+		stHost.Overlays().RenderAll(pal)
+	}, 1280, 800, ui.TesterOptions{Dark: false})
+	tt.Frame()
+
+	// 1. 打开永久删除弹窗 -> 点击确认后弹窗必须立刻关闭并进入非阻塞后台删除，顶栏出现进度条且模块亮 Loading
+	mod.OpenDeleteModal(dirIdx, true)
+	mod.modalRev.Bump()
+	tt.Frame()
+	if !tt.HasText(i18n.T("t_disk_del_verifying")) || tt.HasExactText(i18n.T("t_disk_del_confirm_perm")) {
+		t.Fatal("must wait for verification")
+	}
+	mod.confirmDiskDeleteAsync()
+	if !mod.diskWS.DeleteModal.Open || mod.diskWS.DeleteJob.Active {
+		t.Fatal("early click started a deletion")
+	}
+	waitDeleteVerification(t, mod, uiCh)
+	mod.modalRev.Bump()
+	tt.Frame()
+	if !mod.diskWS.DeleteModal.Open || !tt.HasText(i18n.T("t_disk_del_title_perm")) {
+		t.Fatal("expected permanent delete dialog open")
+	}
+
+	mod.confirmDiskDeleteAsync()
+	if mod.diskWS.DeleteModal.Open {
+		t.Fatal("expected delete modal closed immediately after confirm (non-blocking background delete)")
+	}
+	if !mod.diskWS.DeleteJob.Active || !mod.Meta().Loading() {
+		t.Fatal("expected DeleteJob.Active and module Meta().Loading() == true immediately after confirm")
+	}
+	tt.Frame()
+	if !tt.HasText(i18n.T("t_disk_del_btn_cancel")) {
+		t.Fatal("expected top background delete progress banner with cancel button rendered")
+	}
+	if len(tt.Untracked()) != 0 {
+		t.Fatalf("expected zero untracked reads while rendering delete progress banner, got %v", tt.Untracked())
+	}
+
+	// 排空后台删除回调直至完成
+	deadline := time.After(5 * time.Second)
+	for mod.diskWS.DeleteJob.Active {
+		select {
+		case fn := <-uiCh:
+			fn()
+		case <-deadline:
+			t.Fatal("timed out waiting for background delete job completion")
+		}
+	}
+	tt.Frame()
+	if _, err := os.Lstat(delDir); !os.IsNotExist(err) {
+		t.Fatalf("expected deleted directory removed from disk, stat err = %v", err)
+	}
+	if !tree.Nodes[dirIdx].IsDeleted() {
+		t.Fatal("expected source tree node marked deleted after background delete completes")
+	}
+	if mod.Meta().Loading() {
+		t.Fatal("expected module Meta().Loading() == false after delete completes")
+	}
+	if tt.HasText(i18n.T("t_disk_del_btn_cancel")) {
+		t.Fatal("expected top delete banner dismissed after completion")
+	}
+
+	// 2. 验证新建文件夹与重命名弹窗在 Busy 态时渲染明确的 Loading 提示（绝不无响应）
+	mod.diskWS.NewFolderModal = diskNewFolderModalState{
+		Open:      true,
+		Target:    target,
+		ParentDir: root,
+		NameDraft: "demo_new",
+		Busy:      true,
+	}
+	mod.modalRev.Bump()
+	tt.Frame()
+	if !tt.HasText(i18n.T("t_disk_modal_creating")) {
+		t.Fatal("expected new folder modal to render busy creating indicator")
+	}
+	mod.diskWS.NewFolderModal.Open = false
+
+	mod.diskWS.RenameModal = diskRenameModalState{
+		Open:       true,
+		Target:     target,
+		TargetPath: filepath.Join(root, "a.txt"),
+		OldName:    "a.txt",
+		NameDraft:  "b.txt",
+		Busy:       true,
+	}
+	mod.modalRev.Bump()
+	tt.Frame()
+	if !tt.HasText(i18n.T("t_disk_modal_renaming")) {
+		t.Fatal("expected rename modal to render busy renaming indicator")
+	}
+	if len(tt.Untracked()) != 0 {
+		t.Fatalf("expected zero untracked reads on busy modals, got %v", tt.Untracked())
+	}
+	mod.diskWS.RenameModal.Open = false
+	mod.modalRev.Bump()
+	tt.Frame()
+
+	// 3. 验证删除排队去重与 CancelDiskDelete 立即切换取消态并清空排队
+	mod.diskWS.DeleteJob = diskDeleteJobState{
+		Active:     true,
+		JobSeq:     99,
+		Target:     target,
+		Permanent:  true,
+		Items:      []diskDeleteItem{{Path: filepath.Join(root, "active.bin"), Name: "active.bin"}},
+		TotalBytes: 4096,
+	}
+	mod.diskWS.DeletePathLock = map[string]bool{
+		diskDeletePathLockKey(target, filepath.Join(root, "active.bin")): true,
+	}
+	queuedPath := filepath.Join(root, "queued.bin")
+	mod.diskWS.DeleteModal = diskDeleteModalState{
+		IdentitiesReady: true,
+		Open:            true,
+		Target:          target,
+		SourceTree:      tree,
+		Permanent:       true,
+		Items: []diskDeleteItem{
+			{Path: filepath.Join(root, "active.bin"), Name: "active.bin"},
+			{Path: queuedPath, Name: "queued.bin"},
+		},
+		TotalBytes: 2048,
+	}
+	mod.confirmDiskDeleteAsync()
+	if len(mod.diskWS.DeleteQueue) != 1 || len(mod.diskWS.DeleteQueue[0].Items) != 1 || mod.diskWS.DeleteQueue[0].Items[0].Path != queuedPath {
+		t.Fatalf("expected duplicate active path filtered and unique path enqueued, got %+v", mod.diskWS.DeleteQueue)
+	}
+	mod.headerRev.Bump()
+	tt.Frame()
+	if !tt.HasText(i18n.Tf("t_disk_del_bg_queued", i18n.Args{"count": 1})) {
+		t.Fatal("expected queued batch badge rendered in top delete banner")
+	}
+
+	cancelCalled := false
+	mod.diskWS.DeleteJob.Cancel = func() { cancelCalled = true }
+	mod.CancelDiskDelete()
+	if !cancelCalled || !mod.diskWS.DeleteJob.Cancelling || len(mod.diskWS.DeleteQueue) != 0 {
+		t.Fatalf("CancelDiskDelete did not cancel active job and clear queue: called=%v cancelling=%v q=%d",
+			cancelCalled, mod.diskWS.DeleteJob.Cancelling, len(mod.diskWS.DeleteQueue))
+	}
+	tt.Frame()
+	if !tt.HasText(i18n.T("t_disk_del_bg_cancelling")) {
+		t.Fatal("expected cancelling title rendered after CancelDiskDelete")
+	}
+	mod.diskWS.DeleteJob = diskDeleteJobState{}
+	mod.diskWS.DeletePathLock = nil
+	mod.headerRev.Bump()
+	tt.Frame()
+}
+
+func TestDeleteQueueIdentityProtectionAndCancellingDrainAndShutdown(t *testing.T) {
+	root := t.TempDir()
+	// 1. 排队期间目标 B 被重命名并原位创建新文件 -> 必须保护新文件不被误删 (#1)
+	dirA := filepath.Join(root, "dir_a")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 60; i++ {
+		if err := os.WriteFile(filepath.Join(dirA, "a_"+strconv.Itoa(i)+".txt"), []byte("aaaa"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fileB := filepath.Join(root, "file_b.txt")
+	if err := os.WriteFile(fileB, []byte("old-b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stHost := newStubDiskHost(t.TempDir(), false)
+	uiCh := make(chan func(), 256)
+	stHost.updateHook = func(fn func()) { uiCh <- fn }
+
+	mod := New()
+	if err := mod.Init(stHost); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() { _ = mod.Shutdown(context.Background()) })
+
+	target := disklens.TargetForFolder(root)
+	tree := disklens.NewScanTree(target, disklens.EngineWalk, 128)
+	idxA := tree.AddChild(0, "dir_a", disklens.FlagDir, time.Now().Unix(), 0, 0)
+	for i := 0; i < 60; i++ {
+		tree.AddChild(idxA, "a_"+strconv.Itoa(i)+".txt", 0, time.Now().Unix(), 4, 4096)
+	}
+	idxB := tree.AddChild(0, "file_b.txt", 0, time.Now().Unix(), 5, 4096)
+	tree.Finalize()
+	mod.diskWS.AnalyzedTrees[target.ID] = tree
+	mod.setActiveDiskTreeLocked(tree)
+
+	// Verify both before dispatch to hold A's completion in the UI queue.
+	mod.OpenDeleteModal(idxB, true)
+	waitDeleteVerification(t, mod, uiCh)
+	readyB := mod.diskWS.DeleteModal
+	mod.OpenDeleteModal(idxA, true)
+	waitDeleteVerification(t, mod, uiCh)
+	mod.confirmDiskDeleteAsync()
+	mod.diskWS.DeleteModal = readyB
+	mod.confirmDiskDeleteAsync()
+	if len(mod.diskWS.DeleteQueue) != 1 {
+		t.Fatalf("expected fileB queued behind dirA, got len=%d", len(mod.diskWS.DeleteQueue))
+	}
+
+	// 排队期间把 B 改名并在原路径写入新文件
+	movedB := filepath.Join(root, "file_b_renamed.txt")
+	if err := os.Rename(fileB, movedB); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileB, []byte("brand-new-unconfirmed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	drainUI := func(cond func() bool) {
+		t.Helper()
+		deadline := time.After(8 * time.Second)
+		for cond() {
+			select {
+			case fn := <-uiCh:
+				fn()
+			case <-deadline:
+				t.Fatal("timed out draining UI callbacks")
+			}
+		}
+	}
+	drainUI(func() bool { return mod.diskWS.DeleteJob.Active || len(mod.diskWS.DeleteQueue) > 0 })
+
+	gotNew, err := os.ReadFile(fileB)
+	if err != nil || string(gotNew) != "brand-new-unconfirmed" {
+		t.Fatalf("new file at queued path B was deleted or corrupted: err=%v content=%q", err, string(gotNew))
+	}
+	if _, err := os.Stat(movedB); err != nil {
+		t.Fatalf("renamed original B missing: %v", err)
+	}
+
+	// 2. 正在 Cancelling 期间提交新任务 C -> 旧任务结束后必须自动拉起 C，不得滞留隐藏队列 (#4)
+	dirC1 := filepath.Join(root, "dir_c1")
+	if err := os.MkdirAll(dirC1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 80; i++ {
+		if err := os.WriteFile(filepath.Join(dirC1, "x_"+strconv.Itoa(i)+".txt"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fileC2 := filepath.Join(root, "file_c2.txt")
+	if err := os.WriteFile(fileC2, []byte("delete-me-after-cancel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tree2 := disklens.NewScanTree(target, disklens.EngineWalk, 128)
+	idxC1 := tree2.AddChild(0, "dir_c1", disklens.FlagDir, time.Now().Unix(), 0, 0)
+	idxC2 := tree2.AddChild(0, "file_c2.txt", 0, time.Now().Unix(), 22, 4096)
+	tree2.Finalize()
+	mod.diskWS.AnalyzedTrees[target.ID] = tree2
+	mod.setActiveDiskTreeLocked(tree2)
+
+	mod.OpenDeleteModal(idxC2, true)
+	waitDeleteVerification(t, mod, uiCh)
+	readyC2 := mod.diskWS.DeleteModal
+	mod.OpenDeleteModal(idxC1, true)
+	waitDeleteVerification(t, mod, uiCh)
+	mod.confirmDiskDeleteAsync()
+	mod.CancelDiskDelete()
+	mod.diskWS.DeleteModal = readyC2
+	mod.confirmDiskDeleteAsync()
+
+	drainUI(func() bool { return mod.diskWS.DeleteJob.Active || len(mod.diskWS.DeleteQueue) > 0 })
+	if len(mod.diskWS.DeleteQueue) != 0 || len(mod.diskWS.DeletePathLock) != 0 {
+		t.Fatalf("hidden stranded queue after cancel: queue=%d locks=%d", len(mod.diskWS.DeleteQueue), len(mod.diskWS.DeletePathLock))
+	}
+	if _, err := os.Lstat(fileC2); !os.IsNotExist(err) {
+		t.Fatalf("expected fileC2 submitted during Cancelling to be executed and deleted, stat err=%v", err)
+	}
+
+	// 3. Shutdown(ctx) 必须等待在途删除协程真正退出 (#7)
+	dirS := filepath.Join(root, "dir_shutdown")
+	if err := os.MkdirAll(dirS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 120; i++ {
+		if err := os.WriteFile(filepath.Join(dirS, "s_"+strconv.Itoa(i)+".txt"), []byte("s"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tree3 := disklens.NewScanTree(target, disklens.EngineWalk, 16)
+	idxS := tree3.AddChild(0, "dir_shutdown", disklens.FlagDir, time.Now().Unix(), 0, 0)
+	tree3.Finalize()
+	mod.diskWS.AnalyzedTrees[target.ID] = tree3
+	mod.setActiveDiskTreeLocked(tree3)
+
+	mod.OpenDeleteModal(idxS, true)
+	waitDeleteVerification(t, mod, uiCh)
+	mod.confirmDiskDeleteAsync()
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelShutdown()
+	if err := mod.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("Shutdown returned error: %v", err)
+	}
+	if mod.diskWS.DeleteJob.Active {
+		t.Fatal("expected DeleteJob.Active == false after Shutdown completes")
+	}
+}
+
+func TestDeleteBannerCancelButtonSurvivesProgressTickAndLongPathModalClickable(t *testing.T) {
+	stHost := newStubDiskHost(t.TempDir(), true)
+	mod := New()
+	if err := mod.Init(stHost); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	mod.RegisterOverlays(stHost.Overlays())
+	t.Cleanup(func() { _ = mod.Shutdown(context.Background()) })
+
+	pal := uikit.PaletteFor(false)
+	theme := uikit.BuildUITheme(pal, appcfg.FontSystem)
+	tt := ui.NewTesterWith(func() {
+		c := ui.Current()
+		c.SetTheme(theme)
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(pal.Canvas)).Children(func() {
+			mod.Render(pal)
+		})
+		stHost.Overlays().RenderAll(pal)
+	}, 1080, 680, ui.TesterOptions{Dark: false})
+	tt.Frame()
+
+	// 1. 进度条持续刷新期间按住并松开「取消删除」按钮，取消回调必须 100% 触发 (#5)
+	cancelFired := false
+	mod.diskWS.DeleteJob = diskDeleteJobState{
+		Active:        true,
+		JobSeq:        7,
+		Permanent:     true,
+		Cancel:        func() { cancelFired = true },
+		Items:         []diskDeleteItem{{Path: `D:\huge_dir`, Name: "huge_dir"}},
+		TotalBytes:    10 << 30,
+		TotalFilesEst: 100000,
+		Progress: disklens.DeleteProgress{
+			ItemsTotal:   1,
+			FilesDeleted: 120,
+			DirsDeleted:  3,
+			BytesFreed:   10 << 20,
+			CurrentPath:  `D:\huge_dir\a\b.dat`,
+			Permanent:    true,
+		},
+	}
+	mod.headerRev.Bump()
+	tt.Frame()
+
+	cancelRect, ok := tt.Find(i18n.T("t_disk_del_btn_cancel"))
+	if !ok {
+		t.Fatal("cancel button not found in delete banner")
+	}
+	pt := cancelRect.Center()
+	tt.Press(pt, 0)
+
+	// 在按下与松开之间模拟 6 次 65ms 进度刷新（文件数、字节数、当前路径与排队数均发生变化）
+	for step := 1; step <= 6; step++ {
+		mod.diskWS.DeleteJob.Progress.FilesDeleted += uint64(step * 450)
+		mod.diskWS.DeleteJob.Progress.DirsDeleted += uint64(step * 5)
+		mod.diskWS.DeleteJob.Progress.BytesFreed += int64(step) * (128 << 20)
+		mod.diskWS.DeleteJob.Progress.CurrentPath = `D:\huge_dir\sub_` + strconv.Itoa(step) + `\deep_file_name.bin`
+		mod.headerRev.Bump()
+		tt.Frame()
+	}
+
+	tt.Release(pt)
+	tt.Frame()
+	if !cancelFired || !mod.diskWS.DeleteJob.Cancelling {
+		t.Fatalf("cancel click was swallowed during progress ticks: cancelFired=%v cancelling=%v", cancelFired, mod.diskWS.DeleteJob.Cancelling)
+	}
+	if len(tt.Untracked()) != 0 {
+		t.Fatalf("unexpected untracked reads during cancel banner ticks: %v", tt.Untracked())
+	}
+	mod.diskWS.DeleteJob = diskDeleteJobState{}
+	mod.headerRev.Bump()
+	tt.Frame()
+
+	// 2. 2100 字符超长路径在 1080x680 窗口中确认按钮必须位于视口内且可点击确认 (#15)
+	var longParts []string
+	longParts = append(longParts, `D:\long_root`)
+	for len(strings.Join(longParts, `\`)) < 2100 {
+		longParts = append(longParts, "segment_very_long_folder_name_0123456789abcdef")
+	}
+	longPath := strings.Join(longParts, `\`) + `\target_file.bin`
+	mod.diskWS.DeleteModal = diskDeleteModalState{
+		IdentitiesReady: true,
+		Open:            true,
+		Target:          mod.diskWS.ActiveTree.Target,
+		SourceTree:      mod.diskWS.ActiveTree,
+		Permanent:       true,
+		Items: []diskDeleteItem{{
+			Path:      longPath,
+			Name:      "target_file.bin",
+			SizeBytes: 8 << 20,
+			FileCount: 1,
+		}},
+		TotalBytes: 8 << 20,
+		TotalFiles: 1,
+	}
+	mod.modalRev.Bump()
+	tt.Frame()
+
+	confirmRect, ok := tt.Find(i18n.T("t_disk_del_confirm_perm"))
+	if !ok {
+		t.Fatal("confirm button not found in long-path delete modal")
+	}
+	if confirmRect.Y < 0 || confirmRect.Y+confirmRect.H > 680 {
+		t.Fatalf("confirm button pushed out of 1080x680 viewport: rect=%+v", confirmRect)
+	}
+	tt.ClickAt(confirmRect.Center())
+	tt.Frame()
+	if mod.diskWS.DeleteModal.Open {
+		t.Fatal("clicking confirm button in long-path modal failed to close modal")
+	}
+	if len(tt.Untracked()) != 0 {
+		t.Fatalf("unexpected untracked reads in long-path modal: %v", tt.Untracked())
+	}
+}
+
+func TestDeleteCompletionPreservesSelectionSyncsBrowseRollsBackDrillRootAndRecycleUX(t *testing.T) {
+	root := t.TempDir()
+	dirA := filepath.Join(root, "dir_a")
+	dirB := filepath.Join(root, "dir_b")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirA, "a.txt"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fileB := filepath.Join(dirB, "b.txt")
+	if err := os.WriteFile(fileB, []byte("b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stHost := newStubDiskHost(t.TempDir(), false)
+	uiCh := make(chan func(), 256)
+	stHost.updateHook = func(fn func()) { uiCh <- fn }
+	mod := New()
+	if err := mod.Init(stHost); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() { _ = mod.Shutdown(context.Background()) })
+
+	target := disklens.TargetForFolder(root)
+	tree := disklens.NewScanTree(target, disklens.EngineWalk, 32)
+	idxA := tree.AddChild(0, "dir_a", disklens.FlagDir, time.Now().Unix(), 0, 0)
+	tree.AddChild(idxA, "a.txt", 0, time.Now().Unix(), 1, 4096)
+	idxB := tree.AddChild(0, "dir_b", disklens.FlagDir, time.Now().Unix(), 0, 0)
+	tree.AddChild(idxB, "b.txt", 0, time.Now().Unix(), 1, 4096)
+	tree.Finalize()
+	mod.diskWS.AnalyzedTrees[target.ID] = tree
+	mod.setActiveDiskTreeLocked(tree)
+	mod.diskWS.BrowseMode = false
+
+	// 提交删除 dir_a；删除期间钻入 dir_a 并选中 dir_b，同时切换到浏览模式查看根目录 (#11, #12)
+	mod.OpenDeleteModal(idxA, true)
+	waitDeleteVerification(t, mod, uiCh)
+	mod.confirmDiskDeleteAsync()
+	mod.diskWS.DrillRoot = idxA
+	mod.selectSingleDiskNode(idxB)
+	mod.diskWS.BrowseMode = true
+	mod.diskWS.BrowseTarget = target
+	mod.diskWS.BrowsePath = root
+	mod.diskWS.BrowseEntries = []disklens.BrowseEntry{
+		{Name: "dir_a", FullPath: dirA, IsDir: true},
+		{Name: "dir_b", FullPath: dirB, IsDir: true},
+	}
+	mod.selectSingleDiskBrowseEntry(dirB)
+
+	deadline := time.After(5 * time.Second)
+	for mod.diskWS.DeleteJob.Active {
+		select {
+		case fn := <-uiCh:
+			fn()
+		case <-deadline:
+			t.Fatal("timed out waiting for delete completion")
+		}
+	}
+
+	// #11: 用户后来选中的 dir_b 在树与浏览模式下都必须保留
+	if !mod.isDiskNodeSelected(idxB) {
+		t.Fatal("tree selection of dir_b was wrongly wiped by background delete completion")
+	}
+	if !mod.isDiskBrowseSelected(dirB) {
+		t.Fatal("browse selection of dir_b was wrongly wiped by background delete completion")
+	}
+	// #12: DrillRoot 指向已删目录 dir_a 后必须自动回退到存活父目录 0
+	if mod.diskWS.DrillRoot != 0 {
+		t.Fatalf("expected DrillRoot rolled back to 0, got %d", mod.diskWS.DrillRoot)
+	}
+	// #12: 切到浏览模式后，已删 dir_a 必须立刻从浏览条目中移除
+	for _, e := range mod.diskWS.BrowseEntries {
+		if strings.EqualFold(e.FullPath, dirA) {
+			t.Fatal("deleted dir_a still present in switched BrowseEntries")
+		}
+	}
+
+	// #13: 演示模式移入回收站文案不得声称已释放磁盘空间
+	demoHost := newStubDiskHost(t.TempDir(), true)
+	demoMod := New()
+	if err := demoMod.Init(demoHost); err != nil {
+		t.Fatal(err)
+	}
+	var deletableDemoNode uint32
+	for i := uint32(1); int(i) < len(demoMod.diskWS.ActiveTree.Nodes); i++ {
+		if _, _, err := disklens.CheckDeleteSafety(demoMod.diskWS.ActiveTree, i); err == nil {
+			deletableDemoNode = i
+			break
+		}
+	}
+	if deletableDemoNode == 0 {
+		t.Fatal("expected at least one deletable node in demo tree")
+	}
+	demoMod.OpenDeleteModal(deletableDemoNode, false)
+	demoMod.confirmDiskDeleteAsync()
+	if len(demoHost.toasts) == 0 || demoHost.toasts[len(demoHost.toasts)-1].Description != i18n.T("t_disk_recycle_success") {
+		t.Fatalf("expected recycle success toast without freed-bytes claim, got %+v", demoHost.toasts)
+	}
+
+	// #21: 打开回收站 $R 项删除弹窗时，自动将同目录配对 $I 项显式纳入确认列表
+	recTarget := disklens.ScanTarget{ID: "drive:d:", Kind: disklens.TargetDrive, Label: `D:\`, Path: `D:\`, FileSystem: "NTFS"}
+	recTree := disklens.NewScanTree(recTarget, disklens.EngineWalk, 16)
+	recDir := recTree.AddChild(0, "$RECYCLE.BIN", disklens.FlagDir, 100, 0, 0)
+	sidDir := recTree.AddChild(recDir, "S-1-5-21-1000-2000-3000-1001", disklens.FlagDir, 100, 0, 0)
+	rIdx := recTree.AddChild(sidDir, "$RABC123.zip", 0, 100, 8192, 8192)
+	iIdx := recTree.AddChild(sidDir, "$IABC123.zip", 0, 100, 544, 544)
+	recTree.Finalize()
+	demoMod.openDiskDeleteFromTree(recTree, []uint32{rIdx}, true)
+	if len(demoMod.diskWS.DeleteModal.Items) != 2 {
+		t.Fatalf("expected paired $R + $I items in delete confirmation modal, got %+v", demoMod.diskWS.DeleteModal.Items)
+	}
+	foundPairedI := false
+	for _, it := range demoMod.diskWS.DeleteModal.Items {
+		if it.NodeIdx == iIdx {
+			foundPairedI = true
+		}
+	}
+	if !foundPairedI {
+		t.Fatalf("expected paired $I node %d in modal items, got %+v", iIdx, demoMod.diskWS.DeleteModal.Items)
+	}
+
+	// #22: recycleMetaCache 在刷新/失效时清空，且失败缓存过期后可重新触发查询
+	recPath := `D:\$RECYCLE.BIN\S-1-5-21-1001\$RABC123.zip`
+	key := strings.ToLower(filepath.Clean(recPath))
+	mod.diskWS.recycleMetaCache[key] = recycleMetaCacheEntry{
+		info: &disklens.RecycleBinEntryInfo{OriginalPath: `D:\old\file.zip`},
+	}
+	if hint := mod.resolveRecycleBinHint(recTarget, recPath); !strings.Contains(hint, `D:\old\file.zip`) {
+		t.Fatalf("expected cached hint, got %q", hint)
+	}
+	mod.invalidateRecycleMetaCacheLocked()
+	if len(mod.diskWS.recycleMetaCache) != 0 {
+		t.Fatal("expected recycleMetaCache cleared after invalidation")
+	}
+	// 模拟已过期的负缓存 -> 应被驱逐并重新发起异步查询
+	mod.diskWS.recycleMetaCache[key] = recycleMetaCacheEntry{
+		failedAt: time.Now().Add(-recycleMetaFailTTL - time.Second),
+	}
+	_ = mod.resolveRecycleBinHint(recTarget, recPath)
+	if _, stillNegative := mod.diskWS.recycleMetaCache[key]; stillNegative {
+		t.Fatal("expired negative recycleMetaCache entry should be evicted for retry")
+	}
+}
+
+func TestUIDeleteCompletionConcurrentWithExtAnalyticsRaceFree(t *testing.T) {
+	root := t.TempDir()
+	workDir := filepath.Join(root, "race_batch")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := disklens.TargetForFolder(root)
+	tree := disklens.NewScanTree(target, disklens.EngineWalk, 256)
+	dirIdx := tree.AddChild(0, "race_batch", disklens.FlagDir, time.Now().Unix(), 0, 0)
+	var fileNodes []uint32
+	for i := 0; i < 200; i++ {
+		name := "doc_" + strconv.Itoa(i) + ".log"
+		if err := os.WriteFile(filepath.Join(workDir, name), []byte("payload"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fileNodes = append(fileNodes, tree.AddChild(dirIdx, name, 0, time.Now().Unix(), 7, 4096))
+	}
+	tree.Finalize()
+
+	stHost := newStubDiskHost(t.TempDir(), false)
+	uiCh := make(chan func(), 512)
+	stHost.updateHook = func(fn func()) { uiCh <- fn }
+
+	mod := New()
+	if err := mod.Init(stHost); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() { _ = mod.Shutdown(context.Background()) })
+	mod.diskWS.AnalyzedTrees[target.ID] = tree
+	mod.setActiveDiskTreeLocked(tree)
+
+	// 同时触发 UI 后台扩展名统计（DiskExtRunner）与后台真实文件删除（完成后 UI 线程写 MarkDeletedBatch）
+	mod.ensureDiskExtComputed(tree)
+	mod.OpenDeleteBatchModal(fileNodes, true)
+	waitDeleteVerification(t, mod, uiCh)
+	mod.confirmDiskDeleteAsync()
+	// 再次强制并发触发后台扩展名统计，直接复现原审稿人构造的写 Flags + 读 AggregateByExtension 竞态场景
+	mod.analytics.DiskExtComputing = false
+	mod.analytics.DiskExtItems = nil
+	mod.analytics.DiskExtTree = nil
+	mod.ensureDiskExtComputed(tree)
+
+	deadline := time.After(8 * time.Second)
+	for mod.diskWS.DeleteJob.Active {
+		select {
+		case fn := <-uiCh:
+			fn()
+		case <-deadline:
+			t.Fatal("timed out waiting for concurrent delete + analytics")
+		}
+	}
+	// 排空残余回调
+	for {
+		select {
+		case fn := <-uiCh:
+			fn()
+		default:
+			goto drained
+		}
+	}
+drained:
+	if tree.Nodes[0].FileCount != 0 {
+		t.Fatalf("expected all 200 files deleted from tree, remaining=%d", tree.Nodes[0].FileCount)
 	}
 }

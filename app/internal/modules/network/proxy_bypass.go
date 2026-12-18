@@ -2,6 +2,8 @@ package netcheck
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,6 +24,9 @@ type proxyRouteTracker struct {
 	mu        sync.Mutex
 	decided   bool
 	usedProxy bool
+	sawProxy  bool
+	sawDirect bool
+	mixed     bool
 	proxyURL  string
 }
 
@@ -45,9 +50,15 @@ func recordProxyRoute(ctx context.Context, usedProxy bool, proxyURL string) {
 	t.decided = true
 	if usedProxy {
 		t.usedProxy = true
+		t.sawProxy = true
 		if safe := RedactProxyURL(proxyURL); safe != "" {
+			if t.proxyURL != "" && t.proxyURL != safe {
+				t.mixed = true
+			}
 			t.proxyURL = safe
 		}
+	} else {
+		t.sawDirect = true
 	}
 	t.mu.Unlock()
 }
@@ -68,6 +79,22 @@ func (t *proxyRouteTracker) route(fallbackProxy string) string {
 		return t.proxyURL
 	}
 	return RedactProxyURL(fallbackProxy)
+}
+
+// snapshot 返回该次请求（含重定向跳）的精确路由决策：是否经过代理、是否直连、是否发生混合跳转以及脱敏代理地址
+func (t *proxyRouteTracker) snapshot() (decided, usedProxy, mixed bool, proxyURL string) {
+	if t == nil {
+		return false, false, false, ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.decided {
+		return false, false, false, ""
+	}
+	if t.mixed || (t.sawProxy && t.sawDirect) {
+		return true, t.sawProxy, true, t.proxyURL
+	}
+	return true, t.sawProxy, false, t.proxyURL
 }
 
 // effectiveRequestHostPort 为省略默认端口的 HTTP/HTTPS URL 补全 :80/:443，确保 NO_PROXY=host:443 等带端口例外规则准确命中
@@ -96,6 +123,42 @@ func effectiveRequestHostPort(u *url.URL) string {
 // RedactProxyURL 剥离代理地址中的用户名与密码凭据，防止泄露至诊断文案、报告、缓存与数据库历史
 func RedactProxyURL(raw string) string {
 	return netproxy.RedactProxyURL(raw)
+}
+
+// AutoProxySnapshot 在一次任务内固定代理身份和例外规则，展示与缓存只保留脱敏名称和摘要。
+type AutoProxySnapshot struct {
+	proxy, source, bypass, override string
+	err                             error
+}
+
+func ReadAutoProxy() *AutoProxySnapshot {
+	cfg := netproxy.DetectProxyConfigFresh()
+	return NewAutoProxySnapshot(cfg.EffectiveProxy, cfg.Source, cfg.EnvNoProxy, cfg.SysProxyOverride, nil)
+}
+
+func NewAutoProxySnapshot(proxy, source, bypass, override string, err error) *AutoProxySnapshot {
+	return &AutoProxySnapshot{proxy: proxy, source: source, bypass: bypass, override: override, err: err}
+}
+
+func (p *AutoProxySnapshot) Display() string {
+	if p == nil {
+		return ""
+	}
+	return SanitizeAuditURL(p.proxy)
+}
+
+func (p *AutoProxySnapshot) Key() string {
+	if p == nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join([]string{p.proxy, p.source, p.bypass, p.override, fmt.Sprint(p.err != nil)}, "\x00"))))
+}
+
+func (p *AutoProxySnapshot) resolve(mode ProxyMode, custom string) (string, string, string, string, error) {
+	if p != nil && mode == ProxyAuto {
+		return p.proxy, p.source, p.bypass, p.override, p.err
+	}
+	return ResolveEffectiveProxyWithBypass(mode, custom)
 }
 
 // ResolveEffectiveProxyWithBypass 根据检测模式解析最终生效代理 URL、来源以及 NO_PROXY / Windows 系统代理例外规则

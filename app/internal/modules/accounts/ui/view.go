@@ -11,6 +11,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -251,14 +252,9 @@ func (m *Module) Render(p uikit.Palette) {
 							uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.Tf("t_accounts_banner_signed_in_count", i18n.Args{"count": idx.activeOAuthCnt}))
 							uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.Tf("t_accounts_banner_vault_count", i18n.Args{"count": len(allSaved)}))
 						})
-						ui.Text(i18n.T("t_accounts_banner_desc")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 					})
 					ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
-						maskLabel := i18n.T("t_accounts_action_privacy_mask")
-						if m.privacyMask {
-							maskLabel = i18n.T("t_accounts_action_privacy_masked")
-						}
-						uikit.RenderPillButton(p, "acc-privacy", uikit.IconShield, maskLabel, m.privacyMask, func() {
+						uikit.RenderPrivacyToggleButton(p, "acc-privacy", m.privacyMask, false, func() {
 							m.TogglePrivacyMask()
 						})
 
@@ -569,7 +565,7 @@ func (m *Module) renderLiveOAuthCard(p uikit.Palette, idx *accountsFrameIndex, a
 
 					ui.Text(i18n.T("t_accounts_field_credential")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.NoShrink(true))
 
-					ui.Text(oa.SourcePath).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+					ui.Text(m.maskPath(oa.SourcePath)).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
 					uikit.RenderCopyIconButton(p, "live-path-"+ag.Key, i18n.T("t_accounts_copy_cred_path"), oa.SourcePath, m.copyToClipboard)
 				})
 			}
@@ -627,7 +623,7 @@ func (m *Module) renderVaultAccountRow(p uikit.Palette, idx *accountsFrameIndex,
 				ui.Text(m.FormatAccountDisplay(acc.Account)).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.MonoFW(700))), s.Font(p.Mono()), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
 				uikit.RenderCopyIconButton(p, "vacc-cp-"+acc.ID, i18n.T("t_accounts_copy_account"), acc.Account, m.copyToClipboard)
 				if acc.Note != "" {
-					uikit.RenderBadge(p, p.AccentSoft, p.Accent, acc.Note)
+					uikit.RenderBadge(p, p.AccentSoft, p.Accent, m.maskFreeText(acc.Note))
 				}
 				if acc.Plan != "" {
 					uikit.RenderTinyTag(p, p.CyanSoft, p.Cyan, acc.Plan)
@@ -643,7 +639,7 @@ func (m *Module) renderVaultAccountRow(p uikit.Palette, idx *accountsFrameIndex,
 				ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 					uikit.RenderOSIcon(p, idx.osFamily(m, acc.EnvID, acc.EnvLabel), 11, p.TextMuted)
 
-					ui.Text(firstNonEmpty(acc.EnvLabel, acc.EnvID)).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted), s.SingleLine(true))
+					ui.Text(m.maskEnvLabel(firstNonEmpty(acc.EnvLabel, acc.EnvID))).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted), s.SingleLine(true))
 				})
 
 				ui.Text(acc.Provider).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted), s.SingleLine(true))
@@ -675,9 +671,10 @@ func (m *Module) renderVaultAccountRow(p uikit.Palette, idx *accountsFrameIndex,
 					continue
 				}
 				envCopy := tEnv
-				syncLbl := i18n.Tf("t_accounts_action_sync_to_env", i18n.Args{"env": shortEnvChipLabel(envCopy)})
+				accCopy := acc
+				syncLbl := i18n.Tf("t_accounts_action_sync_to_env", i18n.Args{"env": m.maskEnvLabel(shortEnvChipLabel(envCopy))})
 				uikit.RenderPillButton(p, "sync-"+acc.ID+"-"+envCopy.ID, uikit.IconSwitch, syncLbl, false, func() {
-					m.syncAccountToEnvAsync(acc, envCopy)
+					m.OpenAccountEnvSyncModal(accCopy, envCopy)
 				})
 
 				syncShown++
@@ -691,12 +688,13 @@ func (m *Module) renderVaultAccountRow(p uikit.Palette, idx *accountsFrameIndex,
 
 			uikit.RenderIconButton(p, "del-acc-"+acc.ID, uikit.IconTrash, i18n.T("t_accounts_action_remove_tip"), false, func() {
 				accCopy := acc
+				message := func(account string) string {
+					return i18n.Tf("t_accounts_confirm_remove_msg", i18n.Args{"agent": accCopy.AgentName, "account": account})
+				}
 				m.confirm(host.ConfirmSpec{
-					Title: i18n.T("t_accounts_confirm_remove_title"),
-					Message: i18n.Tf("t_accounts_confirm_remove_msg", i18n.Args{
-						"agent":   accCopy.AgentName,
-						"account": m.FormatAccountDisplay(accCopy.Account),
-					}),
+					Title:         i18n.T("t_accounts_confirm_remove_title"),
+					Message:       message(accCopy.Account),
+					MaskedMessage: message(privacy.MaskAccount(accCopy.Account)),
 					ConfirmLabel: i18n.T("t_accounts_confirm_remove_ok"),
 					Danger:       true,
 					OnConfirm: func() {

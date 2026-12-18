@@ -21,8 +21,10 @@ import (
 
 func defaultClientReloadEnv() ClientReloadEnv {
 	return ClientReloadEnv{
-		ListProcesses:      listRelevantProcessesUnix,
-		ReadCodexDaemon:    readCodexDaemonUnix,
+		ListProcesses: listRelevantProcessesUnix,
+		ReadCodexDaemon: func(req ClientReloadRequest, processes []ProcessRecord) (*DaemonPIDRecord, error) {
+			return readCodexDaemonUnix(req.Env, processes)
+		},
 		DetectIDEExtension: detectInstalledIDEExtensionUnix,
 		FindAppAlias:       func(string) string { return "" },
 		Now:                time.Now,
@@ -146,8 +148,12 @@ func readCodexDaemonUnix(env envscan.Environment, processes []ProcessRecord) (*D
 		if err != nil || !matches {
 			return nil, err
 		}
+		exePath := strings.TrimSpace(process.ExePath)
+		if strings.HasSuffix(exePath, " (deleted)") {
+			exePath = ""
+		}
 		return &DaemonPIDRecord{PID: record.PID, StartedAt: process.StartedAt, Alive: true,
-			HomeDir: codexHome, BootID: process.BootID, StartTicks: process.StartTicks, StartText: process.StartText}, nil
+			HomeDir: codexHome, ExePath: exePath, BootID: process.BootID, StartTicks: process.StartTicks, StartText: process.StartText}, nil
 	}
 	return nil, nil
 }
@@ -183,7 +189,19 @@ func detectInstalledIDEExtensionUnix(_ envscan.Environment, ideID, extPrefix str
 func executeClientReloadActionOS(client AffectedRunningClient, mode ClientActionMode, _ envscan.Environment) ClientReloadActionResult {
 	switch mode {
 	case ActionRestartDaemon:
-		if codexPath, err := exec.LookPath("codex"); err == nil {
+		codexPath := ""
+		// 严格拒绝 exec.ErrDot 与非绝对路径，防止从当前工作目录执行不可信同名文件
+		if lookedUp, err := exec.LookPath("codex"); err == nil && filepath.IsAbs(lookedUp) {
+			codexPath = lookedUp
+		}
+		if codexPath == "" {
+			if cand := strings.TrimSpace(client.DaemonExePath); cand != "" && filepath.IsAbs(cand) && !strings.HasSuffix(cand, " (deleted)") && isCodexBinaryName(filepath.Base(cand)) {
+				if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() {
+					codexPath = cand
+				}
+			}
+		}
+		if codexPath != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, codexPath, "app-server", "daemon", "restart")
@@ -197,11 +215,7 @@ func executeClientReloadActionOS(client AffectedRunningClient, mode ClientAction
 				}
 			}
 		}
-		res := killUnixPIDs(client)
-		if res.Success {
-			res.Message = i18n.T("t_client_reload_result_daemon_restarted")
-		}
-		return res
+		return ClientReloadActionResult{Error: "Codex daemon restart failed; restart manually"}
 	case ActionKillWorker, ActionKillOnly:
 		return killUnixPIDs(client)
 	case ActionRestartApp:

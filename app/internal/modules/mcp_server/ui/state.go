@@ -23,6 +23,7 @@ import (
 	"agent_deck/internal/drivers/agents"
 	"agent_deck/internal/drivers/sysnet"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 	mcpserver "agent_deck/internal/modules/mcp_server"
 )
@@ -153,7 +154,20 @@ func (m *Module) copyToClipboard(label, value string) {
 	if strings.TrimSpace(label) != "" {
 		title = i18n.Tf("t_common_copied_item", i18n.Args{"item": label})
 	}
-	m.toast(title, uikit.TruncateText(val, 68), "success")
+	preview := uikit.TruncateText(val, 68)
+	if m.cfg().PrivacyMask {
+		preview = i18n.T("t_common_privacy_clipboard_notice")
+	}
+	m.toast(title, preview, "success")
+}
+
+// DisplayClientJSON returns the client config JSON for visual display (redacting secrets and user paths when PrivacyMask is active).
+func (m *Module) DisplayClientJSON(mode string) string {
+	raw := m.BuildClientJSON(mode)
+	if !m.cfg().PrivacyMask {
+		return raw
+	}
+	return privacy.RedactConfigText(privacy.MaskPath(raw))
 }
 
 func (m *Module) hub() *storage.Hub {

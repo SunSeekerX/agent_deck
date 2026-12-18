@@ -25,6 +25,19 @@ type cachedNetworkSnapshot struct {
 	Report  netcheck.CheckReport `json:"report"`
 }
 
+// 自定义地址只在本次会话使用。读取历史快照时同样排除旧版本留下的自定义目标。
+func networkSnapshotResults(rows []netcheck.ProbeResult) []netcheck.ProbeResult {
+	clean := make([]netcheck.ProbeResult, 0, len(rows))
+	for _, r := range rows {
+		if r.Target.Category == netcheck.CatCustom || strings.HasPrefix(r.Target.ID, "custom:") ||
+			r.Status == netcheck.StatusPending || r.Status == netcheck.StatusRunning {
+			continue
+		}
+		clean = append(clean, netcheck.SanitizeProbeResult(r))
+	}
+	return clean
+}
+
 // loadNetworkSnapshotFromHub 冷启动从 Pebble v2 KV 载入最近一次完整网络诊断快照，实现重启即秒显
 func (m *Module) loadNetworkSnapshotFromHub() {
 	h := m.hub()
@@ -40,13 +53,8 @@ func (m *Module) loadNetworkSnapshotFromHub() {
 		return
 	}
 	// 清理可能残留的未完成占位项，逐行全字段脱敏旧快照代理凭据，并按当前语言环境重算摘要结论
-	cleanResults := make([]netcheck.ProbeResult, 0, len(snap.Report.Results))
-	for _, r := range snap.Report.Results {
-		if r.Status == netcheck.StatusPending || r.Status == netcheck.StatusRunning {
-			continue
-		}
-		r = netcheck.SanitizeProbeResult(r)
-		cleanResults = append(cleanResults, r)
+	cleanResults := networkSnapshotResults(snap.Report.Results)
+	for _, r := range cleanResults {
 		if r.Target.AgentID != "" {
 			m.netAgentResults[r.Target.AgentID] = r
 		}
@@ -78,13 +86,7 @@ func (m *Module) saveNetworkSnapshotAsync(rep netcheck.CheckReport) {
 	}
 	kv := h.KV
 	// 拷贝干净切片避免后台序列化与主线程并发读写冲突
-	clean := make([]netcheck.ProbeResult, 0, len(rep.Results))
-	for _, r := range rep.Results {
-		if r.Status == netcheck.StatusPending || r.Status == netcheck.StatusRunning {
-			continue
-		}
-		clean = append(clean, netcheck.SanitizeProbeResult(r))
-	}
+	clean := networkSnapshotResults(rep.Results)
 	if len(clean) == 0 {
 		return
 	}
@@ -96,6 +98,7 @@ func (m *Module) saveNetworkSnapshotAsync(rep netcheck.CheckReport) {
 		savedAt = time.Now()
 	}
 	go func() {
+		cp.Summary = netcheck.BuildSummary(clean, cp.EffectiveProxy, cp.ProxySource)
 		raw, err := json.Marshal(cachedNetworkSnapshot{
 			SavedAt: savedAt,
 			Report:  cp,
@@ -151,17 +154,29 @@ func (m *Module) resetRunningNetworkRowsToPending() {
 	}
 }
 
+func (m *Module) cancelDiagnosticContext() {
+	m.netTargetProbes.CancelAll()
+	m.CancelNetworkCheck()
+	m.netRunSeq++
+	m.netCustomSeq++
+	m.netCustomRunning = false
+	m.netRunning = false
+	m.netCurrentLabel = ""
+	m.resetRunningNetworkRowsToPending()
+	m.syncTickNeedFlags()
+}
+
 // SetNetworkProxyMode 切换网络诊断/测速/链路地图共享代理模式：无条件取消旧检测与旧出口体检、推进代次并复位陈旧结果，防止旧代理结论覆盖新模式
 func (m *Module) SetNetworkProxyMode(mode netcheck.ProxyMode) {
 	if m.netMode == mode {
 		return
 	}
 	m.netMode = mode
-	m.CancelNetworkCheck()
-	m.netRunSeq++
-	m.netRunning = false
-	m.netCurrentLabel = ""
-	m.resetRunningNetworkRowsToPending()
+	m.cancelDiagnosticContext()
+	m.clearDiagnosticExit()
+	if mode == netcheck.ProxyAuto {
+		m.refreshAutoProxySnapshot()
+	}
 	if m.netTab == netTabDiag && (mode == netcheck.ProxyAuto || mode == netcheck.ProxyDirect) {
 		m.RunNetworkCheckAsync(false, false)
 	}
@@ -173,10 +188,12 @@ func (m *Module) SetNetworkProxyMode(mode netcheck.ProxyMode) {
 			m.RefreshExitAuditAsync()
 		}
 	}
+	m.invalidateIPAuditProxyContext()
 	m.tabRev.Bump()
 	m.probeRev.Bump()
 	m.speedRev.Bump()
 	m.mapRev.Bump()
+	m.ipAuditRev.Bump()
 	uikit.BumpChrome()
 }
 
@@ -327,6 +344,9 @@ func (m *Module) RunNetworkCheckAsync(agentsOnly bool, notify bool) {
 	}
 
 	m.CancelNetworkCheck()
+	m.netTargetProbes.CancelAll()
+	m.netCustomSeq++
+	m.netCustomRunning = false
 
 	catalog := registry.Catalog()
 	var targets []netcheck.ProbeTarget
@@ -346,7 +366,10 @@ func (m *Module) RunNetworkCheckAsync(agentsOnly bool, notify bool) {
 
 	m.netRunSeq++
 	mySeq := m.netRunSeq
-
+	proxyKey := m.currentProxyContextKey()
+	if !agentsOnly {
+		m.netExitKey = ""
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.netCancelMu.Lock()
 	m.netCancel = cancel
@@ -374,6 +397,8 @@ func (m *Module) RunNetworkCheckAsync(agentsOnly bool, notify bool) {
 			m.netCancelMu.Unlock()
 		}()
 
+		start := m.observeAutoProxy(opts.Mode)
+		opts.AutoProxy = start.route
 		var (
 			batchMu       sync.Mutex
 			pendingBatch  []netcheck.ProbeResult
@@ -404,18 +429,23 @@ func (m *Module) RunNetworkCheckAsync(agentsOnly bool, notify bool) {
 					uikit.MarkScopedUpdate()
 					return
 				}
+				if (opts.Mode == netcheck.ProxyAuto && m.autoProxyKnown && start.route.Key() != m.autoProxyKey) ||
+					(opts.Mode != netcheck.ProxyAuto && proxyKey != m.currentProxyContextKey()) {
+					uikit.MarkScopedUpdate()
+					return
+				}
 				m.applyStreamingNetworkBatch(flushBatch, exitCopy, done, total, lastLabel)
 				m.probeRev.Bump()
 				uikit.BumpChrome()
 			})
 		}
 
-		// 真正的 75ms 定时刷出协程：即便仅完成 1~3 个节点且后续节点卡顿超时，也能在 <=75ms 内刷出 UI
+		// 160ms 节流合并刷出协程：避免 12 路并发回包高频抢占 UI 线程与触发全局外壳重绘
 		stopFlusher := make(chan struct{})
 		flusherDone := make(chan struct{})
 		go func() {
 			defer close(flusherDone)
-			ticker := time.NewTicker(75 * time.Millisecond)
+			ticker := time.NewTicker(160 * time.Millisecond)
 			defer ticker.Stop()
 			for {
 				select {
@@ -446,7 +476,7 @@ func (m *Module) RunNetworkCheckAsync(agentsOnly bool, notify bool) {
 			if ev.Total > 0 {
 				pendingTotal = ev.Total
 			}
-			immediate := ev.ExitIP != nil || (ev.Total > 0 && ev.Done == ev.Total) || len(pendingBatch) >= 4
+			immediate := ev.ExitIP != nil || (ev.Total > 0 && ev.Done == ev.Total)
 			batchMu.Unlock()
 
 			if immediate {
@@ -460,6 +490,7 @@ func (m *Module) RunNetworkCheckAsync(agentsOnly bool, notify bool) {
 
 		// 在 defer cancel() 之前捕获真实取消状态，避免异步 UI 回调执行时误判 ctx.Err() != nil
 		wasCanceled := ctx.Err() != nil
+		end := m.observeAutoProxy(opts.Mode)
 
 		m.updateUI(func() {
 			if m.netRunSeq != mySeq {
@@ -468,6 +499,17 @@ func (m *Module) RunNetworkCheckAsync(agentsOnly bool, notify bool) {
 			}
 			m.netRunning = false
 			m.netCurrentLabel = ""
+
+			if !m.acceptsProxyResult(opts.Mode, proxyKey, start.route, end) {
+				m.clearDiagnosticExit()
+				m.resetRunningNetworkRowsToPending()
+				m.netLiveChecked = false
+				m.flushAutoProxyRecheck()
+				m.syncTickNeedFlags()
+				m.probeRev.Bump()
+				uikit.BumpChrome()
+				return
+			}
 
 			// 更新所有 Agent 官网映射（联动「支持的 Agent」卡片徽章与 NetworkProbePort）
 			for _, r := range report.Results {
@@ -510,6 +552,9 @@ func (m *Module) RunNetworkCheckAsync(agentsOnly bool, notify bool) {
 				}
 				m.netReport = report
 			}
+			if !agentsOnly && !wasCanceled {
+				m.netExitKey = m.currentProxyContextKey()
+			}
 
 			if !wasCanceled {
 				m.netLiveChecked = true
@@ -521,6 +566,7 @@ func (m *Module) RunNetworkCheckAsync(agentsOnly bool, notify bool) {
 			m.syncTickNeedFlags()
 			m.probeRev.Bump()
 			m.mapRev.Bump()
+			m.flushAutoProxyRecheck()
 
 			m.publishProbeUpdated()
 
@@ -539,19 +585,21 @@ func (m *Module) RunNetworkCheckAsync(agentsOnly bool, notify bool) {
 
 // ProbeSingleNetworkTargetAsync 对列表中的单个目标发起快速重测
 func (m *Module) ProbeSingleNetworkTargetAsync(target netcheck.ProbeTarget) {
-	tName := networkTargetName(target)
+	tName := m.displayTargetName(target)
 	if m.isDemo() {
 		m.toast(i18n.T("t_network_toast_demo_mode"), i18n.Tf("t_network_toast_demo_retest_desc", i18n.Args{"name": tName}), "info")
 		uikit.MarkScopedUpdate()
 		return
 	}
 	mySeq := m.netRunSeq
+	ctx, targetSeq := m.netTargetProbes.Begin(target.ID, context.Background())
 	mode := m.netMode
 	customProxy := strings.TrimSpace(m.netCustomProxy)
 
 	// 立即将该行置为「探测中」提供即时反馈
 	for i := range m.netReport.Results {
 		if m.netReport.Results[i].Target.ID == target.ID {
+			m.netReport.Results[i].Target = target
 			m.netReport.Results[i].Status = netcheck.StatusRunning
 			m.netReportRev.Bump()
 			m.probeRev.Bump()
@@ -584,12 +632,12 @@ func (m *Module) ProbeSingleNetworkTargetAsync(target netcheck.ProbeTarget) {
 			netcheck.AttachLocalizedError(&res, cerr)
 		} else {
 			defer client.CloseIdleConnections()
-			res = netcheck.ProbeOne(context.Background(), client, target, proxyURL, 5*time.Second)
+			res = netcheck.ProbeOne(ctx, client, target, proxyURL, 5*time.Second)
 		}
 
 		m.updateUI(func() {
-			// 校验轮次与代理上下文：若期间已切换代理模式或发起新检测，静默丢弃迟到结果防止污染新报告与快照
-			if m.netRunSeq != mySeq || m.netMode != mode || strings.TrimSpace(m.netCustomProxy) != customProxy {
+			// 校验轮次、单目标代次与代理上下文：若期间已切换代理模式、发起新批量检测或同目标/同主机新路径检测，丢弃迟到结果
+			if !m.netTargetProbes.Finish(target.ID, targetSeq) || m.netRunSeq != mySeq || m.netMode != mode || strings.TrimSpace(m.netCustomProxy) != customProxy {
 				uikit.MarkScopedUpdate()
 				return
 			}
@@ -628,13 +676,13 @@ func (m *Module) ProbeSingleNetworkTargetAsync(target netcheck.ProbeTarget) {
 			m.mapRev.Bump()
 			m.saveNetworkSnapshotAsync(m.netReport)
 			m.publishProbeUpdated()
-			dispName := networkTargetName(target)
+			dispName := m.displayTargetName(target)
 			if res.Reachable {
 				m.toast(i18n.Tf("t_network_toast_target_ok_title", i18n.Args{"name": dispName}),
 					i18n.Tf("t_network_toast_target_ok_desc", i18n.Args{"status": netcheck.LocalizedResultStatus(res), "ms": res.TotalMs}), "success")
 			} else {
 				m.toast(i18n.Tf("t_network_toast_target_fail_title", i18n.Args{"name": dispName}),
-					firstNonEmpty(netcheck.LocalizedResultErrorKind(res), i18n.T("t_network_err_probe_failed"))+": "+netcheck.LocalizedResultErrorDetail(res), "warning")
+					firstNonEmpty(netcheck.LocalizedResultErrorKind(res), i18n.T("t_network_err_probe_failed"))+": "+m.displayProbeErrorDetail(res), "warning")
 			}
 		})
 	}()
@@ -644,7 +692,7 @@ func (m *Module) ProbeSingleNetworkTargetAsync(target netcheck.ProbeTarget) {
 func (m *Module) ProbeCustomURLAsync(raw string) {
 	target, err := netcheck.NormalizeUserTarget(raw)
 	if err != nil {
-		m.toast(i18n.T("t_network_toast_invalid_url"), i18n.FormatError(err), "warning")
+		m.toast(i18n.T("t_network_toast_invalid_url"), m.displayInvalidProbeURLError(raw, err), "warning")
 		uikit.MarkScopedUpdate()
 		return
 	}
@@ -666,11 +714,22 @@ func (m *Module) ProbeCustomURLAsync(raw string) {
 		}
 		m.netCustomResult = &res
 		m.probeRev.Bump()
-		m.toast(i18n.T("t_network_toast_demo_custom_done"), i18n.Tf("t_network_toast_demo_custom_done_desc", i18n.Args{"name": target.Name, "ms": 126}), "success")
+		m.toast(i18n.T("t_network_toast_demo_custom_done"), i18n.Tf("t_network_toast_demo_custom_done_desc", i18n.Args{"name": m.displayTargetName(target), "ms": 126}), "success")
 		return
 	}
 
+	m.netCustomSeq++
+	myCustomSeq := m.netCustomSeq
+	ctx, targetSeq := m.netTargetProbes.Begin(target.ID, context.Background())
 	m.netCustomRunning = true
+	for i := range m.netReport.Results {
+		if m.netReport.Results[i].Target.ID == target.ID {
+			m.netReport.Results[i].Target = target
+			m.netReport.Results[i].Status = netcheck.StatusRunning
+			m.netReportRev.Bump()
+			break
+		}
+	}
 	m.syncTickNeedFlags()
 	m.probeRev.Bump()
 	mySeq := m.netRunSeq
@@ -701,18 +760,22 @@ func (m *Module) ProbeCustomURLAsync(raw string) {
 			netcheck.AttachLocalizedError(&res, cerr)
 		} else {
 			defer client.CloseIdleConnections()
-			res = netcheck.ProbeOne(context.Background(), client, target, proxyURL, 6*time.Second)
+			res = netcheck.ProbeOne(ctx, client, target, proxyURL, 6*time.Second)
 		}
 
 		m.updateUI(func() {
-			m.netCustomRunning = false
+			if m.netCustomSeq == myCustomSeq {
+				m.netCustomRunning = false
+			}
 			m.syncTickNeedFlags()
-			m.probeRev.Bump()
-			if m.netRunSeq != mySeq || m.netMode != mode || strings.TrimSpace(m.netCustomProxy) != customProxy {
+			if !m.netTargetProbes.Finish(target.ID, targetSeq) || m.netRunSeq != mySeq || m.netMode != mode || strings.TrimSpace(m.netCustomProxy) != customProxy {
+				m.probeRev.Bump()
 				return
 			}
-			cp := res
-			m.netCustomResult = &cp
+			if m.netCustomSeq == myCustomSeq {
+				cp := res
+				m.netCustomResult = &cp
+			}
 			// 同步记录到结果列表中，方便筛选查看
 			replaced := false
 			for i := range m.netReport.Results {
@@ -727,7 +790,9 @@ func (m *Module) ProbeCustomURLAsync(raw string) {
 			}
 			m.netReport.Summary = netcheck.BuildSummary(m.netReport.Results, m.netReport.EffectiveProxy, m.netReport.ProxySource)
 			m.netReportRev.Bump()
+			m.probeRev.Bump()
 			m.mapRev.Bump()
+			m.saveNetworkSnapshotAsync(m.netReport)
 			m.publishProbeUpdated()
 		})
 	}()

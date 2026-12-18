@@ -516,3 +516,107 @@ CMD 文件路径包含 `!` 时保留当前终端，不猜测可在运行中切�
    - **工作区开发者友好默认文件树（`modules/code_workspace/types.go` + `ui/sidebar_tree.go`）**：默认显示全部 `.` 开头点文件与目录（`.env`/`.gitignore`/`.github`/`.vscode`/`.claude` 等），仅默认隐藏 `.git` 内部目录（对齐 VS Code），旧工作区经 `ShowHiddenInitialized` 自动迁移生效；菜单支持独立切换「隐藏文件」与「显示 .git 内部目录」。
    - **纯 Go `.gitignore` 规则引擎与容器子仓着色（`drivers/git/gitignore.go` + `modules/code_workspace/ui/git_state.go`）**：零子进程实现完整 `gitignore(5)` 语义（`.git/info/exclude`、根与多级子目录 `.gitignore`、`!` 反选、`/` 目录限定、`**` 通配与祖先目录短路），后台异步加载确保 `View()` 零磁盘 I/O；同步支持容器目录内嵌套子项目 Git 仓库自动识别与祖先目录脏态向上传播，命中忽略的文件/目录与图标自动灰显降权。
    - **Jenkinsfile / Groovy 等开发格式高亮（`modules/code_workspace/ui/editor_lang.go` + `core/uikit/file_icons.go`）**：补充 `Jenkinsfile`/`Jenkinsfile.*`/`*.jenkinsfile`/`*.groovy`/`*.gradle`（保留 `.gradle.kts` 为 Kotlin）、`.gitignore`、`.env*`、`PowerShell (.ps1/.psm1/.psd1)`、`Dockerfile.*` 与 `Makefile.*` 的完整词法高亮、括号配对与图标映射，新增 23 条词条完整覆盖 16 语。
+
+## 2026-12-11（北京时间）Agent 全形态安全卸载与全生命周期管理决策（用户 4 项选择器确认）
+
+对标各 Agent 官方 CLI / 桌面端 / 插件卸载规范及 `cc-switch` 归属核验与防误删实践，在严格保持四层单向架构与 `internal/shell` 零改动前提下，落地覆盖全部 39 个单一形态内置 Agent 与自定义纳管条目的安全卸载与官方安装/重装闭环：
+
+1. **驱动层官方卸载元数据与全量校准（`L2 internal/drivers/agents/contract` + 11 Tier-1 + 28 Tier-2 驱动）**：
+   - 在 `contract/interfaces.go` 新增可选接口 `LifecycleSpecDriver` 与 `UninstallSpec`（声明官方 npm/pnpm/Bun/Homebrew/WinGet/MSStore/Scoop/uv/pipx/pip 包名、VS Code 扩展 ID、自卸载/预停服务参数、官方原生布局类型、专属配置目录、兄弟共享关系与软件管理检索词），全量接入全部 39 个内置 Agent；同步校准 `codex` / `omp` / `antigravity_cli` / `mcode` / `dsh` 的官方安装与版本源规格。
+2. **多安装副本探测、严格归属核验与防 TOCTOU 安全执行引擎（`drivers/agents/uninstall*.go`）**：
+   - 跨 Windows（PATH + nvm/fnm/npm/pnpm/volta/scoop/bun/cargo/winget/原生目录、IDE 扩展目录、零子进程注册表 + MSIX `AppModel\Repository\Packages`）与 WSL（单脚本探测）全量枚举安装副本并标记 `PATH 默认` 与 `被遮蔽` 冲突；**发现多副本时强制由用户显式单选，严禁默认预选或批量删除**；
+   - 执行前严格校验 `package.json` 归属与入口引用（拒绝项目本地 `node_modules/.bin` 与无关脚本）、Homebrew 公式优先拦截（绝不误走 npm）、OpenClaw 预停后台服务、Hermes 安全自卸载（仅 `uninstall --yes`，绝不传 `--full`）、PE/ELF/Mach-O 魔数头 + 官方原生布局白名单（含 Grok 多版本清理与 `installer=npm` 提示、OpenCode `opencode2` 内容精确校验）、以及执行前计划重算与 canonical 路径二次核验（防 TOCTOU），流式执行全部托管于 Windows Job Object (`KILL_ON_JOB_CLOSE`) 并于完成后失效发现缓存自动重扫。
+3. **默认保留配置与可选专属配置清理（`drivers/agents/uninstall_cleanup.go`）**：
+   - 卸载程序默认 100% 保留配置文件、OAuth 凭据、对话历史与 Skills/Rules/MCP；弹窗提供「默认折叠、全部未勾选」的可选清理区；
+   - 任何与同环境已安装兄弟 Agent 共享的路径（如 `codex` ↔ `codex_desktop`、`opencode` ↔ `opencode_desktop`、`openclaw` ↔ `openclaw_desktop`、`cursor` ↔ `cursor_cli`、`kiro` ↔ `kiro_cli`、`antigravity` ↔ `antigravity_cli`、`gemini` ↔ `antigravity` 等）以及系统/用户主目录根路径在前后端双重硬锁；执行清理前必须先通过 `appcfg.CreateSnapshot` 创建快照（快照失败则中止删除），Windows 本地固定卷强制经 `L0 kit/winfs.MoveToRecycleBin` 移入回收站（绝不静默永久删除）。
+4. **低噪多入口与完整生命周期体验（`modules/agents/ui/uninstall_modal.go`, `install_modal.go`）**：
+   - 收口卡片视图次要按钮至紧凑「更多 ▾」菜单并同步在表格「更多 ▾」、版本更新弹窗底栏与「支持的 Agent」卡片挂载「安全卸载 / 移除纳管」与「官方安装 / 重装」弹窗（桌面程序支持一键跳转 `ModuleSoftware` 深度卸载；支持后台流式安全卸载 + 内置终端执行 + 手动官方命令参考；卸载中阻塞 `Escape` 与应用退出 `WaitOnly`）；新增 67 条 `t_agents_uninst_*` / `t_agents_inst_*` 词条完整覆盖全部 16 语种并通过全部单测、无头 UI 零未追踪信号回归、AST 架构守卫与 Release 编译校验。
+
+## 2026-12-12（北京时间）「更新记录」删除与孤立快照清理、全仓 Diff 差异小地图及退出竞态崩溃修复决策（用户 4 项选择器确认）
+
+1. **「更新记录」三件套删除与可选孤立快照清理（`core/config/changelog.go` + `core/storage/core.go` + `modules/settings/ui/history_delete.go` + `view_history.go`）**：
+   - 在 `ChangeLogBackend` 与 `CoreDB` 补齐分批事务删除（单批 ≤400 规避参数上限）与清空 API，并修正 `CoreDB.ListChangeRecords(0)` 返回全量记录以与 JSONL 回退一致；新增只读孤立快照预检 `PreviewOrphanSnapshots` 与带安全边界的 `DeleteChangeLogsWithOptions` / `ClearChangeLogsWithOptions`。
+   - 界面落地完整三件套入口：详情卡「删除记录」+ 列表行右键菜单、顶栏「多选」批量勾选操作条、以及位于稳定外层作用域的「清理 ▾」弹出菜单（当前筛选结果 / 7 天前 / 30 天前 / 已失效不可回退记录 / 清空全部）；顺手修复分类筛选对 `config`/`raw`/`mcp`/`rule`/`gateway` 真实类别的匹配兼容、`HistoryFeature.OnRoute("wintweak")` 跳转筛选，以及 `changeLogGen` 代际号防迟到 `reloadChangeLogsAsync` 复活已删除记录。
+   - 统一通过独立模态弹窗 `overlayHistoryDeleteModal` 二次确认，**默认不勾选**孤立快照清理（保留本地快照），勾选时异步统计并仅清理不再被任何剩余记录引用的 `snapshots/` 内普通非符号链接文件，双重硬锁永久保护 `baseline.*` 初始备份与真实配置文件。
+2. **全仓 6 处 Diff 视图统一 GPU 差异小地图与上下处跳转（`core/uikit/diff_minimap.go` + `editor_minimap.go` + 全仓 6 处 Diff 接入）**：
+   - 新增共享原生 GPU 差异小地图 `uikit.RenderDiffWithMinimap`（~58px 宽，复用全局 `EditorMinimapVisible`/`EditorMinimapRev` 开关与 `config.toml` 配置）：分栏模式呈现左旧（红删）/右新（绿增）双轨代码缩略轮廓，统一模式呈现单轨红绿色带，右侧 4px 高对比总览刻度轨（红/绿/红绿双拼）与折叠分隔线感知，借助 MyGo `DiffState.OnView` 同帧同步重绘，静置 0 FPS、零轮询、零未追踪信号读（`tt.Untracked() == 0`），支持点击定位、滑块拖拽、滚轮转发与 `Ctrl+滚轮` 缩放；配套紧凑「上一处 / 下一处 + 变更块数 + 小地图」导航条 `uikit.RenderDiffHunkNav`。
+   - 全仓统一接入全部 6 处 `editor.DiffView`（更新记录完整 Diff + 摘要视图 `RenderEditorWithMinimap` 增删着色、Agent 编辑抽屉 Diff、工作台 Git 审查 / 文件历史 / 文件对比 / 外部修改冲突 Diff），并新增 38 条 `t_diff_*` / `t_history_*` 词条完整覆盖 16 语。
+3. **退出阶段 `fatal error: concurrent map writes` 崩溃根因修复（`shell/app.go` + `core/uikit/reactivity.go` + `modules/code_workspace/ui/module.go`）**：
+   - 修复实机崩溃日志（`native_stderr_*`）定位到的退出竞态：`shell.(*App).UpdateUI` 在退出期间 `a.win.IsDestroyed()` 变为 `true` 后误落入 `else { safe() }` 分支，导致多个退出的 ConPTY 终端 goroutine 并发写 `uikit.pendingRevs` 触发不可恢复的 `concurrent map writes`；现通过 `App.shutdownAtomic` + 销毁窗体静默丢弃、`code_workspace.updateUI` 检查 `quittingAtomic` 与 `uikit.batchMu` 轻量互斥三重加固彻底根除。
+
+删除更新记录时保留剩余记录完整 Diff 所需的历史快照；原版本已缺失时保留当时摘要并明确提示，不用更晚版本替代。
+更新记录「清空全部」以打开确认弹窗时的记录名单为准；预览与删除使用同一份名单，之后新增的记录全部保留。
+
+IDE 扩展按 IDE 与 Profile 分别列出并显式单选卸载；其他 Profile 仍使用扩展或清单无法确认时锁定共享配置清理，共用默认扩展列表及应用级扩展不执行会连带影响其他 Profile 的单选卸载。
+
+## 2026-12-15（北京时间）全链路拖拽文件打开与 VS Code 高频编辑能力对齐决策
+
+围绕「全窗口无缝拖入打开文件/文件夹」与「MyGo 1.0 原生 GPU 编辑器能力释放」落地端到端增强，严格保持四层单向架构、零子进程热路径与 16 语全量一致：
+
+1. **全链路文件拖拽与 CLI/EXE 打开通道（`core/host/domain_ports.go` + `shell/{app,desktop}.go` + `main.go` + `modules/code_workspace/ui/drop_open.go`）**：
+   - 在 `CodeWorkspacePort` 扩展 `HandleDroppedPaths(paths []string)`，壳层 `AttachWindow` 注册窗口兜底 `win.OnFileDrop`（优先让给内层精确落点，受 `HasBlockingModal` 保护），`app/main.go` 补齐冷启动与 `OnSecondInstance` 的多位置路径参数解析（支持直接拖到 `agent_deck.exe` 与 `agent_deck open <paths...>`）。
+   - 主编辑器与右侧分屏挂载 `OnFileDragOver` / `OnFileDragMove` / `OnFileDrop` 与内部 `treeEntryDrag` / `editorTabDrag` 拖放及实时双区 GPU 浮层提示（左侧 72% 直接打开、右侧 28% 直接右侧分屏）；编辑器落点对 `package.json`/`Cargo.toml`/`go.work` 等源码清单直开编辑不再劫持入工作区导入，混合拖入同时处理文件夹与文件，只读/损坏工作区仍允许打开外部文件，单次批量拖入上限 24 个并自动解除预览态；对比 Diff 弹窗同步支持拖入 1~2 个文件即刻比对；修复侧栏混合拖放丢失普通文件及 Quick Open 异步建索引丢失 `:行:列` 解析的问题。
+2. **VS Code 第一梯队高频能力补齐（纯 Go 零子进程 + 原生 GPU 编辑器钩子）**：
+   - **文件生命周期、多编码与超大文件切片（`code_workspace/encoding.go` + `ui/editor_files.go`）**：支持 `Ctrl+N` 新建未命名草稿（持久化恢复 `Untitled`/`Encoding`/`CustomLang`）、`Ctrl+O` 系统多选打开、`Ctrl+Shift+S` 另存为；基于 `golang.org/x/text` 自动识别与状态栏互转 UTF-8 / UTF-8 BOM / UTF-16 LE & BE（消除 UTF-16 二进制误判）/ GB18030 / GBK / Shift-JIS / Windows-1252；超过 10 MiB 的大文件提供 2 MiB 开头/末尾只读切片预览并禁止误覆盖原文件；`Ctrl+P` 融合 MRU 最近打开文件（含外部拖入独立文件）置顶排序。
+   - **轻量 IntelliSense、实时静态诊断、问题面板与书签（`code_workspace/{diagnostics,workspace_symbols}.go` + `ui/editor_intel.go`）**：完整接入 MyGo `editor.State` 原生 `OnCompletion`（文档符号 + 关键字 + 缓冲标识符）、`OnDefinition`（`F12`/`Ctrl+Click` 多候选选择器）、`OnHover`、`SetDiagnostics`（纯 Go 零子进程校验 Go/JSON/JSONC/TOML/YAML/XML/括号平衡 + TODO 提示）与 `OnGutterClick`/`GutterMarks` 行号书签；新增 `Ctrl+T` / `Ctrl+P #` 工作区全局符号检索、`Shift+F12` 查找引用、`Ctrl+Shift+M` 问题与书签面板、`F8`/`Shift+F8` 问题步进与 `Ctrl+Alt+K` / `Alt+F2` 书签操作。
+   - **编辑器视图控制、丰富右键菜单、Markdown 实时分屏预览与禅模式（`ui/editor_commands.go`）**：接入状态栏视图菜单（绝对/相对/隐藏行号、空白字符模式、80/100/120 列宽参考线、缩进参考线、单标签只读锁）、右键上下文子菜单（大小写/命名风格转换、行排序/去重/反转/合并/清理尾空格、多级代码折叠、多光标选区）以及 Markdown 左右实时分屏预览与 `Ctrl+Alt+Enter` 禅模式（一键收起侧栏切纯代码并可无损还原），新增 87 条词条完整覆盖全部 16 语种。
+
+## 2026-12-15（北京时间）VS Code 四大核心支柱全量补齐决策（文件与窗口 / 编辑体验 / 按需 LSP 代码智能 / 本地历史与合并冲突）
+
+在零新增 `internal/shell` 改动与严格遵守四层单向架构前提下，一次性补齐 VS Code 四大核心支柱能力，并保持零安装包膨胀与 16 语种全量一致：
+
+1. **文件与窗口全量：独立悬浮编辑器窗口 + 远端 SSH/SFTP 工作区挂载（`code_workspace/remote_uri.go` + `ui/{editor_tearout,remote_workspace}.go`）**：
+   - **独立弹出编辑器窗口**：任意已打开标签可右键或经命令面板「弹出为独立窗口」（`TearOutEditorTab`），新窗口与主窗共享活体 `*editor.Buffer` 实时双向同步，完整保留 IntelliSense/Vim/合并冲突行内条，支持置顶切换、拖入打开文件与关闭自动吸回主窗。
+   - **远端 SSH 工作区无缝挂载**：经 L2 `sshcore.WorkspacePort` / `sshcore.RemoteFilePort` 与 `drivers/sftp` 连接池实现零横向耦合，通过规范 URI（`ssh://<hostID>/<posixPath>`）将远端目录直接挂入侧栏工作区树（显示 `SSH` 徽标、支持目录浏览、直开编辑、原子 SFTP 回写、本地历史快照与一键打开同主机 SSH 终端），`ListHostsMeta()` 列表零 DPAPI 解密开销。
+2. **编辑体验全量：原生 Vim 模式 + `.editorconfig` 继承 + Emmet + VS Code `.code-snippets` + 多光标修饰键（`code_workspace/{editorconfig,snippets,emmet,vim_engine}.go` + `ui/editor_vim.go`）**：
+   - **Vim 模态编辑**默认关闭、状态栏一键热切并持久化，支持 Normal/Insert/Visual/V-Line/Replace/`:Ex`（`:w`/`:wa`/`:q`/`:q!`/`:wq`/`:x`/`:<行号>`/`:vs`/`:sp`/`:noh`）与 `/`/`?` 查找、计数/操作符/文本对象（`di"`/`ciw`/`dd`/`yy`/`p` 等），自动切换块状/竖线/下划线光标并在非 Insert 态关闭系统输入法（`NoInputMethod`）。
+   - **`.editorconfig`** 严格按官方规范自底向上合并（`root=true`、全量 glob、mtime+size 缓存、`unset`），自动生效缩进/列宽参考线及保存期去尾空格与末行换行。
+   - **Emmet & 代码片段**默认开启：HTML/JSX（自动 `className`）/CSS 缩写支持 `Tab` 键直接展开为原生可跳转占位符模板（`editor.ParseSnippet` + `InsertSnippet`）；内置 Go/TS/JS/Python/Rust/Markdown 片段并兼容加载 `<DataDir>/snippets/` 与项目 `.vscode/*.code-snippets`（JSONC）；支持多光标点击修饰键（`Alt` ↔ `Ctrl/Cmd`）及智能扩大/缩小选区与上下加光标菜单。
+3. **代码智能全量：零体积内置 LSP 3.17 客户端 + 按需下载扩展管理器（`L2 drivers/lsp/*` + `ui/{editor_lsp,lsp_extensions_modal}.go`）**：
+   - 严禁随安装包捆绑任何语言服务器二进制；L2 `drivers/lsp` 提供纯 Go 双向 JSON-RPC 2.0 客户端、`CREATE_NO_WINDOW` + Windows Job Object 子进程防孤儿守卫、单飞连接池与官方 8 大语言服务注册表（`gopls`/`vtsls`/`pyright`/`rust-analyzer`/`clangd`/`yaml-language-server`/`vscode-langservers-extracted`/`lua-language-server`）及自定义 LSP 配置。
+   - 优先零子进程探测复用系统 `PATH`，缺失时可在扩展管理器内一键按需安装至隔离目录 `<DataDir>/lsp_servers/<id>/`（含 Zip-Slip 安全校验与 250 MiB 上限）或安全卸载；未安装时静默无缝回退内置纯 Go 静态智能。
+   - 全面打通 LSP 补全（含 Snippet）、悬停、定义/类型定义/实现、`Shift+F12` 语义引用、`F2` 跨文件重命名（自动写盘前录制本地历史）、`Ctrl+.` 快速修复/代码操作、GPU 原生 `Inlay Hints`、`Ctrl+Shift+Space` / `(` `,` 签名提示、LSP 格式化与 `Ctrl+T` 工作区符号融合；无头单测模式严禁冷启宿主 LSP 进程以杜绝临时目录占用。
+4. **本地历史与比较全量：持久化 Local History 时间线 + Git 2-Way / diff3 3-Way 行内合并冲突解决器（`code_workspace/{local_history,merge_conflicts}.go` + `ui/{editor_history,editor_conflicts}.go`）**：
+   - **Local History** 采用 `<DataDir>/local_history/<sha256(PathKey)>/` 按文件分桶 gzip 压缩留档（SHA-256 去重、单文件 5 MiB 上限、默认 30 天 & 50 版本滚动清理），在保存/另存/重命名/冲突解决/还原前自动落盘，覆盖非 Git 及外部拖入文件，支持任意双版本或对比当前内容的双侧 GPU Diff 与一键还原。
+   - **Git 合并冲突行内解决**：自动解析标准 2-Way 与 diff3 3-Way 冲突块，借助 MyGo `editor.Block` + `LineBackgrounds` 在每个 `<<<<<<<` 上方直接渲染可点击行内操作条（采用当前 / 采用传入 / 保留双方 / 对比差异）及顶部一键批处理横幅，所有解决操作均保留标准撤销栈并自动留档本地历史；新增 90 条 `t_*` 词条完整覆盖全部 16 语种并通过 `internal/kit/i18n` 与全仓 AST 架构守卫验证。
+
+## 2026-12-15（北京时间）代码工作台 86 项数据安全、SSH/SFTP、LSP 3.17 与异步链路全量加固决策
+
+围绕独立只读审查识别的全部 86 项问题（含 11 项 P0 数据丢失风险与 75 项 P1/P2 协议、远端、编辑与并发缺陷），确立以下长期工程铁律并纳入全量端到端回归测试守卫：
+
+1. **P0 零数据丢失铁律（保存、另存为、远端原子写、浮窗同步与 LSP 事务性）**：
+   - **大文件只读切片另存为保护**：切片预览另存为默认导出新文件名（`<stem>_<head|tail><ext>`），严禁覆写原大文件路径；另存为目标若对应另一已打开且有未保存修改的标签，必须先经明确确认并为目标留档本地历史后再替换，绝不静默丢弃他人草稿。
+   - **远端 SSH/SFTP 冲突检测、原编码保真与严格原子写**：远端保存统一执行 `checkRemoteCodeTabExternalConflict`（检测他人修改与外部删除，拒绝静默覆盖或重建）；读写保留原始字节编码与换行（`ReadRawBytes` + `WriteBytesAtomic`）；当目标远端文件已存在且同目录临时文件创建失败时，`WriteBytesAtomic` **严禁降级 `cli.Create(target)` 截断原文件**，必须直接失败以保护远端原内容。
+   - **独立浮窗完整生命周期同步与目标隔离**：主窗重载或按编码重开自动重绑浮窗 `EditBuf` 指针；全部批量关闭（关闭其他/全部/右侧/已保存/预览替换）统一经 `onCodeTabRemoved` 销毁关联浮窗；另存为与文件树重命名同步重映射浮窗索引键；浮窗快捷键/右键菜单（格式化、重命名、代码操作、引用）严格绑定该浮窗自身 `(tab, state)`，绝不误改主窗激活标签；单标签只读锁同步覆盖主窗、分屏、浮窗、格式化、历史还原与 LSP 编辑，合并冲突解决同步刷新浮窗行内条。
+   - **LSP 跨文件编辑版本校验与两阶段事务回滚**：`WorkspaceEdit.NormalizedDocumentEdits()` 严格保留 `TextDocumentEdit.Version` 并在应用前校验文档/缓冲区版本号；跨多文件（含未打开磁盘文件）编辑采用两阶段预计算与失败全量回滚（同步恢复已改缓冲区与已写磁盘文件），杜绝半截修改。
+2. **文件拖放、多编码与远端工作区一致性**：
+   - **系统拖放分屏与多文件 CLI 位置解析**：编辑器保留 `lastFileDragSplit` 跨过 MyGo `OnFileDragOver(false) -> OnFileDrop` 派发序列使右侧 28% 分屏真实生效；多文件 CLI 与拖放逐项解析 `path:line:col`；同时拖入 `.deck_ws.json` 与目录/文件时按回调串联执行；WSL 路径去重保持 Linux 大小写敏感。
+   - **SSH 工作区持久化与监听器隔离**：`MountRemoteSSHFolder` 标记工作区目录变更并同步 `.deck_ws.json`；工作区文件读写与 `PathKey`/最近文件/分屏恢复全链路原样保留 `ssh://` URI（区分大小写且保留合法 POSIX 空格/反斜杠）；本地文件系统监听器（`watchDirs`）严格排除全部 `ssh://` 目录；`acquireSSHLease` 返回配对 `release()` 杜绝连接池引用泄漏，`ensureSFTPManager`/`closeSFTPManager` 全程互斥锁保护；未打开本地与远端文件的 Local History 还原均按原编码与换行真实回写。
+   - **多编码与大文件切片边界**：新增独立 `EncodingISO88591`（`latin1` 与 `Windows-1252` 分离）；自动探测区分日文全角假名 Shift-JIS 与纯中文 GB18030（严防 `0xA1..0xDF` 汉字字节误判为半角片假名）；UTF-8 开头切片仅裁 0..3 残缺尾字节不损 CJK，UTF-16 尾部切片严格 2 字节对齐并保护代理对；`SourceDraft` 持久化 `DiskEncoding`。
+3. **LSP 3.17 协议正确性、扩展安装原子化与低延迟防卡顿**：
+   - **进程隔离与生命周期**：`web_ls`（HTML/CSS/JSON）按可执行名严格隔离独立进程键，嵌套子项目（独立 `go.mod`/`tsconfig.json`/`Cargo.toml`）禁止误复用父项目连接；`ResolveExecutable` 严格落实系统 `PATH` 优先、隔离安装目录回退；`SetDisabled(true)`/`StopServer` 取消进行中的启动任务，异常 EOF 完整执行 `ShutdownAndClose` 回收子进程与 Windows Job Object。
+   - **协议完备与防串用**：客户端按文档串行化 `didOpen`/`didChange`/`didSave`/`didClose`，遵守服务端 `textDocumentSync`（支持 `SyncKindIncremental` 与 `Save.IncludeText`），完整处理服务端回调 `workspace/applyEdit`、裸 `Command` 代码操作、重叠诊断传入、`ExecuteCommand` 错误回传、`TextEdit.Range` + `AdditionalTextEdits` 补全后处理、输入后触发签名提示、诊断版本过滤、`LineIndex` O(N) 非 BMP Emoji UTF-16 列映射、重命名 `Busy` 防重入与代码操作 `ReqGen` 防跨文件串用。
+   - **原子安装与 UI 帧预算**：扩展安装先解压校验到独立 `.staging_*` 目录再原子切换并失败回滚，单文件 gzip 超限立刻删除截断产物；安装取消带代数锁，扩展弹窗状态哈希精确感知单卡变化，自定义参数支持引号转义并替换即停旧进程；所有格式化/停止/卸载/跨文件磁盘改写/历史读写在桌面态异步不阻塞 UI，状态栏缓存 `ActiveLSPID` 零 `os.Stat`，代码片段目录 5s TTL 缓存，工作区符号上限 60 条。
+4. **Local History 串行保序、Vim / Emmet / EditorConfig / 禅模式完善**：
+   - **FIFO 串行历史工作队列**：`before_save` 在写盘前入队并捕获强制覆盖时的真实外部磁盘内容（含空文件），关闭应用前 `flushLocalHistory` 同步排空；损坏 `index.json` 报错不静默覆写，先写索引再清理旧块，超 5 MiB 显式返回 `ErrLocalHistoryTooLarge`，保留期修改加锁防竞态；文件重命名自动迁移历史时间线。
+   - **编辑体验修正**：桌面异步 Vim `:wq`/`:x` 待保存完成后再关闭，`:vs`（并排）与 `:sp`（堆叠）语义独立且幂等，修复 `2d3w` 乘积计数、`dj`/`dk` 整行删除、计数粘贴、Visual 末字包容及 Unicode 反向搜索；Emmet 补全菜单无前缀残留；`.editorconfig` 支持中文 Unicode `?`/`[...]` 通配、行内 `#`/`;` 值保留、已有文件保存生效 EOL/charset 及禁用后还原原缩进；`Ctrl+T` 保持 `#` 前缀不被覆盖，右分屏 `F8`/`Alt+F2` 精准操作 `SecondaryState`，自动保存跳过未命名文件，禅模式持久化跨越重启恢复。
+
+## 2026-12-15（北京时间）第二轮独立复审 42 项深度加固与端到端闭环验证决策
+
+针对第二轮只读复审指出的 42 项边界缺陷（10 项 P0 + 32 项 P1/P2）及 9 项测试覆盖缺口，进一步确立以下不可回退的底层不变式，并以真实执行路径单测守卫：
+
+1. **崩溃清零与原子落盘边界（LSP 增量同步 / SFTP / 远端紧凑目录 / 另存为 / 历史迁移）**：
+   - `computeIncrementalChange` 在 UTF-8 与 CRLF 边界对齐时严守 `prefix < len(oldText) && prefix < len(newText)` 且绝不拆裂 `\r\n` 换行对，消除文件末尾追加越界 panic 与 CRLF 转 LF 位置偏移。
+   - 远端 SSH 根目录绝不注册进本地 `watchDirs`，紧凑目录合并前显式判定 `!IsRemoteSSHURI(folder.Path) && watchDirs[folder.Path] != nil`，杜绝 `nil map` 崩溃。
+   - SFTP `WriteBytesAtomic` 仅将明确 `os.ErrNotExist`/`sftp.ErrSSHFxNoSuchFile` 视为目标不存在（权限/通信/服务端 `Stat` 错误直接中止）；仅当目标确认不存在且同目录临时文件创建失败时改用 `O_WRONLY|O_CREATE|O_EXCL`（零 `O_TRUNC` 截断路径）；`ReadRemoteFile` 提升至 20 MiB 以匹配工作台 4 MiB 文本与 20 MiB 图片上限。
+   - 异步另存为锁定提交前目标标签指针与版本号，完成回调发现期间新开或二次编辑时拒绝静默删除（转为 `ExternalChanged` 警告）；确认覆盖脏标签时必须同步备份本地历史成功才允许覆写；单标签 `ReadOnly` 锁禁止另存为原路径；大文件切片预览同时禁写原路径及其对应 `.bak` 源路径；未命名 `:wq` 另存为完成后闭环关闭标签。
+   - 本地历史 `MigrateFile` 遇任意快照读取或写入失败立即中止并返错，绝不删除原目录；所有快照读取/删除/迁移/滚动清理统一经 `isSafeHistoryEntryID` 校验防越目录路径。
+2. **本地历史全串行无界队列与退出排空、远端 URI 保真**：
+   - 异步历史队列改用 `sync.Mutex + sync.Cond` 无界切片队列（彻底消除满队关闭 `send on closed channel` 崩溃）并受 `historyMu` 保护；自动/手动快照、还原、删除、清空、迁移、读取与 Diff 全量串行过队不阻塞 UI；应用退出先经 `activeSaveWG` 等待在途异步保存完成再排空历史队列；去重联合比对 `SHA-256 + Encoding + LineEnding`，强制覆盖 `before_save` 记录外部真实编码与换行，还原前校验文件可读/非二进制/备份成功/未并发打开与 SHA-256 一致，历史弹窗 `DynamicOn` 携带 `DiffReadyGen` 避免异步 Diff 漏刷。
+   - `ssh://` 路径在打开、展开状态、`Ctrl+P` 最近文件、工作区文件与 SFTP `ResolvePath` 全链路原样保留合法 POSIX 尾随空格与大小写，`MountRemoteSSHFolder` 前置遵守 `allowWorkspaceChange()`。
+3. **LSP 3.17 事务完整性、安全边界与响应流畅度**：
+   - 服务端 `workspace/applyEdit` 经 `StrictFileURIToPath` 与项目根目录范围校验（`validateLSPApplyEditScope`）拒绝非 `file://` 与越界路径；5 秒超时通过原子取消标志阻断迟到写入并全量异步执行。
+   - 桌面异步混合（已打开 + 未打开）跨文件编辑全程保留每个文档的 `*int Version` 并锁定初始目标集合（提交前复检退出/取消/开关状态/版本漂移）；写盘失败回滚逐文件比对已写 SHA-256 防覆写并发外部修改、汇总全部回滚错误并在回滚完全结束后才回调完成。
+   - 补全/悬停/格式化等全部查询经文档同步队列串行执行；保存回调若检测到保存发起后用户继续编辑则跳过旧正文 `DidChange` 防回退；语言服务关闭/崩溃/重启经 `SetClientClosedHandler` 自动归零 `LSPDocVersion`；`F2` 重命名按弹窗打开瞬间快照的 `ExpectedBufVers` 校验；补全后处理在单字过滤输入期间保留 `pendingComp`、忽略手打/歧义重复候选并通过 `InsertSnippet` 保留原生占位符跳转；`Ctrl+.` 严格按范围重叠筛选诊断；WSL 路径键在 Windows 下保持大小写敏感；自定义参数解析保护 Windows 反斜杠路径；扩展安装先采样 `ctx.Err()` 再 `cancel()` 防止安装失败误判为取消；主线程改用 15s TTL 缓存 `RunningClientForFileCached` 零 `os.Stat`，F12/引用/悬停后台仅消费不可变快照杜绝竞态。
+4. **独立浮窗响应式监听、延时拖放分屏与 Vim 文本对象精确边界**：
+   - 独立浮窗 `ui.Watch` 订阅响应式 `State.Version()`（替代非响应式 `Buffer.Version()`）实时驱动诊断/LSP/自动保存/草稿防抖，并接入窗口与编辑器失焦自动保存；系统拖放分屏移除 500ms 过期窗使右侧悬停停留后松开仍稳定分屏；Vim Visual 文本对象（如 `viw`）末光标收敛至最后一个字符首字节，避免 `viwd`/`viwy` 误吃尾部空格或标点。

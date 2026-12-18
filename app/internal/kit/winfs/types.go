@@ -15,7 +15,35 @@ var (
 	ErrRecycleCapacityExceeded = errors.New("selected items exceed recycle bin capacity on target volume")
 	ErrProtectedPath           = errors.New("target path is protected and cannot be deleted")
 	ErrUnsupportedRecyclePath  = errors.New("path does not support Windows Recycle Bin")
+	ErrTargetIdentityChanged   = errors.New("target directory identity changed before deletion")
 )
+
+// PathIdentity 绑定目标目录或文件的底层文件系统对象标识，防止预检到执行期间发生路径替换（TOCTOU）。
+type PathIdentity struct {
+	Valid        bool   `json:"valid"`
+	IsDir        bool   `json:"isDir"`
+	IsWSL        bool   `json:"isWsl,omitempty"`
+	WSLDistro    string `json:"wslDistro,omitempty"`
+	WSLUnixPath  string `json:"wslUnixPath,omitempty"`
+	VolumeSerial uint32 `json:"volumeSerial,omitempty"`
+	FileIndexHi  uint32 `json:"fileIndexHi,omitempty"`
+	FileIndexLo  uint32 `json:"fileIndexLo,omitempty"`
+	UnixDevIno   string `json:"unixDevIno,omitempty"`
+	FinalPath    string `json:"finalPath,omitempty"`
+}
+
+// Matches 仅接受可核验的同一对象，网络卷不提供文件编号时拒绝删除。
+func (id PathIdentity) Matches(other PathIdentity) bool {
+	if !id.Valid || !other.Valid || id.IsDir != other.IsDir || id.IsWSL != other.IsWSL {
+		return false
+	}
+	if id.UnixDevIno != "" || other.UnixDevIno != "" || id.IsWSL {
+		return id.UnixDevIno != "" && id.UnixDevIno == other.UnixDevIno && id.VolumeSerial == other.VolumeSerial && id.FileIndexHi == other.FileIndexHi && id.FileIndexLo == other.FileIndexLo &&
+			strings.EqualFold(id.WSLDistro, other.WSLDistro)
+	}
+	return (id.FileIndexHi != 0 || id.FileIndexLo != 0) && id.VolumeSerial == other.VolumeSerial &&
+		id.FileIndexHi == other.FileIndexHi && id.FileIndexLo == other.FileIndexLo
+}
 
 // RecycleBinInfo 描述回收站当前汇总状态（文件数与占用字节数）。
 type RecycleBinInfo struct {

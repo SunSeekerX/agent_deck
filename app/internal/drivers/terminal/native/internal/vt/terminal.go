@@ -14,10 +14,11 @@ import (
 // Terminal is a GhosttyTerminal: the screen, its scrollback, the cursor
 // and the modes, which the output of programs changes.
 type Terminal struct {
-	h       uintptr
-	id      uintptr
-	prompts promptNavigation
-	conPTY  conPTYState
+	h            uintptr
+	id           uintptr
+	gridRevision uint64
+	prompts      promptNavigation
+	conPTY       conPTYState
 	// Effects are called during Write, on its goroutine; they must not
 	// call Write.
 	effects Effects
@@ -231,6 +232,7 @@ func (t *Terminal) Free() {
 // Write processes output of the program.
 func (t *Terminal) Write(p []byte) {
 	if len(p) > 0 {
+		t.gridRevision++
 		// A read that was deferred but whose refusal never came, as of a
 		// library of another version, is stale.
 		t.deferred = nil
@@ -248,6 +250,7 @@ func (t *Terminal) Write(p []byte) {
 
 // Resize sets the size of the screen in cells, and of a cell in pixels.
 func (t *Terminal) Resize(cols, rows, cellWidth, cellHeight int) error {
+	t.gridRevision++
 	return result(call(fnTerminalResize, t.h, uintptr(clamp16(cols)), uintptr(clamp16(rows)), uintptr(max(cellWidth, 1)), uintptr(max(cellHeight, 1))))
 }
 
@@ -269,7 +272,11 @@ func (t *Terminal) Cursor() (x, y int) {
 }
 
 // Reset resets the terminal fully (RIS).
-func (t *Terminal) Reset() { t.freePromptMarks(); call(fnTerminalReset, t.h) }
+func (t *Terminal) Reset() {
+	t.gridRevision++
+	t.freePromptMarks()
+	call(fnTerminalReset, t.h)
+}
 
 // SetColors sets the default colors, which programs may change: the
 // foreground, the background, the cursor's (nil for the text's) and the
@@ -283,6 +290,7 @@ func (t *Terminal) SetColors(fg, bg RGB, cursor *RGB, palette *[256]RGB) {
 
 // SetScrollback limits the scrollback to about n bytes.
 func (t *Terminal) SetScrollback(n int) {
+	t.gridRevision++
 	v := uintptr(max(n, 0))
 	t.set(optScrollbackMaxBytes, unsafe.Pointer(&v))
 }
@@ -430,16 +438,25 @@ func (t *Terminal) AtBottom() bool {
 	return t.get(dataViewportActive, unsafe.Pointer(&v)) != nil || v
 }
 
+// GridRevision changes when text, wrapping, or the displayed rows can change.
+// Cached hit tests store viewport coordinates only, never native GridRefs.
+func (t *Terminal) GridRevision() uint64 { return t.gridRevision }
+
+func (t *Terminal) scroll(s scrollViewport) {
+	t.gridRevision++
+	terminalScrollViewport(t.h, s)
+}
+
 // ScrollToTop, ScrollToBottom, ScrollBy and ScrollToRow move the viewport:
 // to the top of the scrollback, to the active screen, by rows (negative
 // up), or to show row first.
-func (t *Terminal) ScrollToTop()    { terminalScrollViewport(t.h, scrollViewport{tag: 0}) }
-func (t *Terminal) ScrollToBottom() { terminalScrollViewport(t.h, scrollViewport{tag: 1}) }
+func (t *Terminal) ScrollToTop()    { t.scroll(scrollViewport{tag: 0}) }
+func (t *Terminal) ScrollToBottom() { t.scroll(scrollViewport{tag: 1}) }
 func (t *Terminal) ScrollBy(rows int) {
-	terminalScrollViewport(t.h, scrollViewport{tag: 2, value: [2]uint64{uint64(int64(rows))}})
+	t.scroll(scrollViewport{tag: 2, value: [2]uint64{uint64(int64(rows))}})
 }
 func (t *Terminal) ScrollToRow(row int) {
-	terminalScrollViewport(t.h, scrollViewport{tag: 3, value: [2]uint64{uint64(max(row, 0))}})
+	t.scroll(scrollViewport{tag: 3, value: [2]uint64{uint64(max(row, 0))}})
 }
 
 // CellAt returns the cell at column x of row y of the viewport.
@@ -459,7 +476,15 @@ func (t *Terminal) SetResizePullBack(v bool) {
 // RowText returns the text of row y of the viewport, and the column of
 // each of its runes.
 func (t *Terminal) RowText(y int) (text []rune, cols []int) {
+	text, cols, _ = t.AppendRowText(y, 0, nil, nil)
+	return
+}
+
+// AppendRowText joins soft-wrapped rows in one coordinate space. A printed
+// URL may overlap an OSC 8 link, which always wins at its own cells.
+func (t *Terminal) AppendRowText(y, offset int, text []rune, cols []int) ([]rune, []int, bool) {
 	c, _ := t.Size()
+	hasLink := false
 	var buf [16]uint32
 	for x := range c {
 		ref, found := t.CellAt(x, y)
@@ -468,20 +493,31 @@ func (t *Terminal) RowText(y int) (text []rune, cols []int) {
 		}
 		var raw uint64
 		if ok(call(fnGridRefCell, uintptr(unsafe.Pointer(&ref)), uintptr(unsafe.Pointer(&raw)))) {
+			hasLink = hasLink || cell.hyperlink.of(raw) != 0
 			if w := Wide(cell.wide.of(raw)); w == SpacerTail || w == SpacerHead {
+				continue
+			}
+			// Ordinary characters and blanks are already in the packed cell.
+			// Only grapheme clusters need another call into the VT library.
+			if tag := cell.tag.of(raw); tag != 1 {
+				r := ' '
+				if tag == 0 && cell.codepoint.of(raw) != 0 {
+					r = rune(cell.codepoint.of(raw))
+				}
+				text, cols = append(text, r), append(cols, offset+x)
 				continue
 			}
 		}
 		var n uintptr
 		if !ok(call(fnGridRefGraphemes, uintptr(unsafe.Pointer(&ref)), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&n)))) || n == 0 {
-			text, cols = append(text, ' '), append(cols, x)
+			text, cols = append(text, ' '), append(cols, offset+x)
 			continue
 		}
 		for _, r := range buf[:n] {
-			text, cols = append(text, rune(r)), append(cols, x)
+			text, cols = append(text, rune(r)), append(cols, offset+x)
 		}
 	}
-	return text, cols
+	return text, cols, hasLink
 }
 
 // RowPrompt is how a row belongs to a shell's prompt, which the shell

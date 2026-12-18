@@ -11,7 +11,7 @@ func (m *Module) invalidateDeletedDiskRoots(target disklens.ScanTarget, deleted 
 	deletedAncestor := func(candidate string) string {
 		ancestor := ""
 		for _, p := range deleted {
-			if _, contains := disklens.RelativeTargetPath(target, p, candidate); contains && (ancestor == "" || len(p) < len(ancestor)) {
+			if disklens.ContainsDeletePath(target, p, candidate) && (ancestor == "" || len(p) < len(ancestor)) {
 				ancestor = p
 			}
 		}
@@ -25,7 +25,7 @@ func (m *Module) invalidateDeletedDiskRoots(target disklens.ScanTarget, deleted 
 			delete(m.diskWS.AnalyzedTrees, id)
 			if m.diskWS.ActiveTree == tree || m.diskWS.SelectedTargetID == id {
 				fallback = ancestor
-				m.diskWS.ActiveTree = nil
+				m.setActiveDiskTreeLocked(nil)
 			}
 		}
 	}
@@ -73,7 +73,7 @@ func (m *Module) invalidateDeletedDiskRoots(target disklens.ScanTarget, deleted 
 		m.diskWS.Targets = append(m.diskWS.Targets, base)
 	}
 	m.diskWS.SelectedTargetID = base.ID
-	m.diskWS.ActiveTree = m.diskWS.AnalyzedTrees[base.ID]
+	m.setActiveDiskTreeLocked(m.diskWS.AnalyzedTrees[base.ID])
 	m.diskWS.BrowseMode = true
 	m.diskWS.FlatDirty = true
 	m.diskWS.DrillRoot = 0
@@ -89,6 +89,9 @@ func (m *Module) relocateRenamedDiskRoots(target disklens.ScanTarget, oldPath, n
 	m.stopDiskFlatSearchLocked()
 	newPath := disklens.JoinTargetPath(target, parent, newName)
 	rebase := func(p string) (string, bool) {
+		if !disklens.ContainsDeletePath(target, oldPath, p) {
+			return "", false
+		}
 		rel, contained := disklens.RelativeTargetPath(target, oldPath, p)
 		if !contained {
 			return "", false

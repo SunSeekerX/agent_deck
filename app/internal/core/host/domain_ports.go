@@ -121,16 +121,18 @@ type CommandGuidePort interface {
 	OpenAgentGuide(agentID string)
 }
 
-// CodeWorkspacePort 暴露代码工作台与壳层侧栏切换、路径行号跳转、终端会话聚焦及快速打开弹窗能力。
+// CodeWorkspacePort 暴露代码工作台与壳层侧栏切换、路径行号跳转、终端会话聚焦、文件拖放打开及快速打开弹窗能力。
 type CodeWorkspacePort interface {
 	IsWorkspaceMode() bool
 	JumpToLocation(path string, line, col int)
+	HandleDroppedPaths(paths []string)
 	FocusTerminalSession(sessionID string) bool
 	OpenQuickOpen()
 	RenderSidebar(p uikit.Palette)
 	SidebarWidth() float32
 	SetSidebarWidth(w float32)
 	IsTerminalOnlyLayout() bool
+	SetProjectTerminalMode(enabled bool)
 }
 
 // RulesRuntimePort 暴露 MCP/Rules/Skills 同步中心管理的实时资产快照，供 Chat 蒸馏、MCP Server 等模块只读消费。
@@ -179,6 +181,14 @@ type DiskLensBridgePort interface {
 	OpenPathInDiskLens(path string)
 }
 
+// ComparePort 暴露全能对比与合并工作台的窄服务端口（由 compare 模块按需注册，缺失时优雅降级）。
+type ComparePort interface {
+	OpenCompare(req CompareRoutePayload)
+	SetPendingLeft(path, hostID string)
+	PendingLeft() (path, hostID string)
+	HandleDroppedPaths(paths []string)
+}
+
 // StorageRestorePort coordinates quiescing active storage engines, restoring a verified backup,
 // and reopening the storage hub safely without holding database file locks.
 type StorageRestorePort interface {
@@ -225,4 +235,68 @@ type TerminalCommandDispatchPort interface {
 	PasteIntoActiveTerminal(text string) bool
 	RunInNewTerminal(command string) bool
 	ActiveTerminalCWD() string
+}
+
+// OccupiedProjectItem 描述跨模块（如终端指挥塔）在指定项目目录及其子树下占用的终端会话或常驻开发服务。
+type OccupiedProjectItem struct {
+	RootPIDs      []uint32
+	PaneSignature string
+	ID            string
+	Title         string
+	WorkDir       string
+	Kind          string // "terminal" | "service"
+	Running       bool
+}
+
+// ProjectTerminalOccupancyPort 暴露按目录查询与关闭关联终端会话/常驻服务的窄服务端口（由 terminal 模块按需注册，缺失时优雅降级）。
+type ProjectTerminalOccupancyPort interface {
+	ListOccupiedByDir(dirPath string) []OccupiedProjectItem
+	CloseOccupiedByID(id string) bool
+}
+
+// AppUpdatePhase 描述应用内自动更新状态机的当前阶段。
+type AppUpdatePhase string
+
+const (
+	AppUpdateIdle        AppUpdatePhase = "idle"
+	AppUpdateChecking    AppUpdatePhase = "checking"
+	AppUpdateAvailable   AppUpdatePhase = "available"
+	AppUpdateDownloading AppUpdatePhase = "downloading"
+	AppUpdateReady       AppUpdatePhase = "ready"
+	AppUpdateApplying    AppUpdatePhase = "applying"
+	AppUpdateError       AppUpdatePhase = "error"
+)
+
+// AppUpdateSnapshot 是跨模块与壳层只读消费的应用更新状态快照（零分配单真源）。
+type AppUpdateSnapshot struct {
+	Phase             AppUpdatePhase
+	CurrentVersion    string
+	LatestVersion     string
+	Notes             string
+	PublishedAt       string
+	TotalBytes        int64
+	DownloadedBytes   int64
+	SpeedBytesPerSec  float64
+	Percent           int
+	IsDelta           bool
+	FullSizeBytes     int64
+	Error             string
+	CheckedAt         time.Time
+	CanAutoUpdate     bool
+	RequiresElevation bool
+	IgnoredVersion    string
+	ModalOpen         bool
+}
+
+// AppUpdaterPort 暴露应用内自动更新引擎的状态读取与操作入口，供壳层顶栏胶囊、版本号芯片、托盘菜单与代码工作台安全调用。
+type AppUpdaterPort interface {
+	Snapshot() AppUpdateSnapshot
+	Revision() uint64
+	CheckNow(userInitiated bool)
+	StartDownload()
+	CancelDownload()
+	ApplyAndRestart()
+	IgnoreVersion(version string)
+	OpenUpdateModal()
+	CloseUpdateModal()
 }

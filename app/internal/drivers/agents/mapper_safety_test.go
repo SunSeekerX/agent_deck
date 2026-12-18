@@ -314,10 +314,11 @@ func TestApplyVisualConfigCodexSyncsModelCatalogURL(t *testing.T) {
 
 	// 切换分组 base_url 时，已有的 model_catalog_url 必须同步到新地址的 /models
 	if err := ApplyVisualConfig(ag, VisualConfig{
-		BaseURL: "https://nexus.itssx.com/api/claude_max_lite/",
-		APIKey:  "sk-new",
-		Model:   "gpt-5.4",
-		WireAPI: "responses",
+		BaseURL:         "https://nexus.itssx.com/api/claude_max_lite/",
+		CodexCatalogURL: "https://nexus.itssx.com/api/claude_max_lite/models",
+		APIKey:          "sk-new",
+		Model:           "gpt-5.4",
+		WireAPI:         "responses",
 	}, snapDir, 10); err != nil {
 		t.Fatalf("ApplyVisualConfig(codex switch group) failed: %v", err)
 	}
@@ -344,6 +345,175 @@ func TestApplyVisualConfigCodexSyncsModelCatalogURL(t *testing.T) {
 	gotTOML = mustReadFile(t, cfgPath)
 	if !strings.Contains(gotTOML, `model_catalog_url = "https://catalog.example.com/custom/models"`) {
 		t.Fatalf("expected custom model_catalog_url preserved when base_url unchanged, got:\n%s", gotTOML)
+	}
+}
+
+func TestApplyVisualConfigCodexEnsuresCatalogURLCleansStaleOverridesAndLocksResponses(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	snapDir := filepath.Join(t.TempDir(), "snaps")
+	cfgPath := filepath.Join(home, ".codex", "config.toml")
+	authPath := filepath.Join(home, ".codex", "auth.json")
+
+	mustWriteFile(t, cfgPath, strings.Join([]string{
+		`model = "grok-4.5"`,
+		`model_provider = "strata_g8"`,
+		`model_context_window = 262144`,
+		`model_auto_compact_token_limit = 135000`,
+		`model_catalog_json = "C:\\Users\\ssx\\.codex\\strata_models_catalog.json"`,
+		``,
+		`[model_providers.strata_g8]`,
+		`name = "strata_g8"`,
+		`base_url = "https://old.example.com/api"`,
+		`wire_api = "chat"`,
+		``,
+	}, "\n"))
+	mustWriteFile(t, authPath, `{"OPENAI_API_KEY":"sk-old","auth_mode":"apikey"}`)
+
+	ag := makeTestAgent(t, "codex", home)
+	// 1. P1-3: switching to verified Codex native catalog writes model_catalog_url, locks responses, and cleans stale overrides
+	if err := ApplyVisualConfig(ag, VisualConfig{
+		BaseURL:         "https://nexus.itssx.com/api/grok",
+		APIKey:          "sk-new",
+		Model:           "grok-4.5",
+		WireAPI:         "chat",
+		CodexCatalogURL: "https://nexus.itssx.com/api/grok/models",
+	}, snapDir, 10); err != nil {
+		t.Fatalf("ApplyVisualConfig(codex) failed: %v", err)
+	}
+	gotTOML := mustReadFile(t, cfgPath)
+	if !strings.Contains(gotTOML, `model_catalog_url = "https://nexus.itssx.com/api/grok/models"`) {
+		t.Fatalf("expected verified model_catalog_url written, got:\n%s", gotTOML)
+	}
+	if !strings.Contains(gotTOML, `wire_api = "responses"`) {
+		t.Fatalf("expected Codex wire_api locked to responses, got:\n%s", gotTOML)
+	}
+	for _, stale := range []string{"model_catalog_json", "model_context_window", "model_auto_compact_token_limit"} {
+		if strings.Contains(gotTOML, stale) {
+			t.Fatalf("expected stale top-level %q removed on upstream switch, got:\n%s", stale, gotTOML)
+		}
+	}
+
+	// 2. P1-3: switching to Ollama / ordinary OpenAI list (CodexCatalogUnsupported) MUST NOT write model_catalog_url and removes stale catalog
+	if err := ApplyVisualConfig(ag, VisualConfig{
+		BaseURL:                 "http://127.0.0.1:11434/v1",
+		APIKey:                  "",
+		Model:                   "qwen2.5-coder:32b",
+		CodexCatalogUnsupported: true,
+	}, snapDir, 10); err != nil {
+		t.Fatalf("ApplyVisualConfig(codex ollama) failed: %v", err)
+	}
+	gotTOML = mustReadFile(t, cfgPath)
+	if strings.Contains(gotTOML, "model_catalog_url") {
+		t.Fatalf("ordinary OpenAI/Ollama endpoint must NOT write model_catalog_url, got:\n%s", gotTOML)
+	}
+
+	// 3. P1-5: rotating API key on the SAME URL MUST preserve user's custom model_context_window / model_catalog_json
+	mustWriteFile(t, cfgPath, strings.Join([]string{
+		`model = "local-coder"`,
+		`model_provider = "local_srv"`,
+		`model_context_window = 262144`,
+		`model_auto_compact_token_limit = 200000`,
+		`model_catalog_json = "C:\\Users\\ssx\\.codex\\local_catalog.json"`,
+		``,
+		`[model_providers.local_srv]`,
+		`name = "local_srv"`,
+		`base_url = "http://127.0.0.1:11434/v1"`,
+		`wire_api = "responses"`,
+		`requires_openai_auth = true`,
+		``,
+	}, "\n"))
+	mustWriteFile(t, authPath, `{"OPENAI_API_KEY":"sk-v1","auth_mode":"apikey"}`)
+	if err := ApplyVisualConfig(ag, VisualConfig{
+		BaseURL:             "http://127.0.0.1:11434/v1",
+		APIKey:              "sk-v2",
+		CodexCatalogURL:     "http://127.0.0.1:11434/v1/models",
+		Model:               "local-coder",
+		ReplaceProviderAuth: true,
+	}, snapDir, 10); err != nil {
+		t.Fatalf("ApplyVisualConfig(codex key rotation) failed: %v", err)
+	}
+	gotTOML = mustReadFile(t, cfgPath)
+	for _, preserved := range []string{"model_context_window = 262144", "model_auto_compact_token_limit = 200000", "local_catalog.json"} {
+		if !strings.Contains(gotTOML, preserved) {
+			t.Fatalf("key-only rotation must preserve %q, got:\n%s", preserved, gotTOML)
+		}
+	}
+
+	// 4. Explicitly selecting the online catalog: existing broken config (already pointing at Grok without model_catalog_url + conflicting static catalog) repaired on model-only edit when live probe verified Codex catalog
+	mustWriteFile(t, cfgPath, strings.Join([]string{
+		`model = "grok-4.5"`,
+		`model_provider = "strata_g8"`,
+		`model_context_window = 262144`,
+		`model_auto_compact_token_limit = 135000`,
+		`model_catalog_json = "C:\\Users\\ssx\\.codex\\strata_models_catalog.json"`,
+		``,
+		`[model_providers.strata_g8]`,
+		`name = "strata_g8"`,
+		`base_url = "https://nexus.itssx.com/api/grok"`,
+		`wire_api = "responses"`,
+		`requires_openai_auth = true`,
+		``,
+	}, "\n"))
+	mustWriteFile(t, authPath, `{"OPENAI_API_KEY":"sk-same","auth_mode":"apikey"}`)
+	if err := ApplyVisualConfig(ag, VisualConfig{
+		BaseURL:          "https://nexus.itssx.com/api/grok",
+		APIKey:           "sk-same",
+		UseOnlineCatalog: true,
+		Model:            "grok-4.6",
+		CodexCatalogURL:  "https://nexus.itssx.com/api/grok/models",
+	}, snapDir, 10); err != nil {
+		t.Fatalf("ApplyVisualConfig(codex repair on model edit) failed: %v", err)
+	}
+	gotTOML = mustReadFile(t, cfgPath)
+	if !strings.Contains(gotTOML, `model_catalog_url = "https://nexus.itssx.com/api/grok/models"`) {
+		t.Fatalf("model-only edit with verified Codex catalog must backfill model_catalog_url, got:\n%s", gotTOML)
+	}
+	for _, stale := range []string{"model_catalog_json", "model_context_window", "model_auto_compact_token_limit"} {
+		if strings.Contains(gotTOML, stale) {
+			t.Fatalf("model-only repair with verified Codex catalog must remove conflicting %q, got:\n%s", stale, gotTOML)
+		}
+	}
+}
+
+func TestWireAPIOptionsAndGrokBackendNormalization(t *testing.T) {
+	t.Parallel()
+	for _, hidden := range []string{"codex", "codex_desktop", "claude", "gemini", "kiro", "cursor"} {
+		if opts := WireAPIOptionsForAgent(hidden); len(opts) != 0 {
+			t.Fatalf("WireAPIOptionsForAgent(%q) = %+v, want empty", hidden, opts)
+		}
+	}
+	grokOpts := WireAPIOptionsForAgent("grokbuild")
+	if len(grokOpts) != 3 || grokOpts[0].Value != "responses" || grokOpts[1].Value != "chat_completions" || grokOpts[2].Value != "messages" {
+		t.Fatalf("WireAPIOptionsForAgent(grokbuild) = %+v, want responses/chat_completions/messages", grokOpts)
+	}
+
+	home := t.TempDir()
+	snapDir := filepath.Join(t.TempDir(), "snaps")
+	cfgPath := filepath.Join(home, ".grok", "config.toml")
+	mustWriteFile(t, cfgPath, "[models]\ndefault = \"grok-4.6\"\n")
+	ag := makeTestAgent(t, "grokbuild", home)
+	if err := ApplyVisualConfig(ag, VisualConfig{
+		BaseURL: "https://relay.example.com/v1",
+		APIKey:  "sk-grok",
+		Model:   "grok-4.6",
+		WireAPI: "chat",
+	}, snapDir, 10); err != nil {
+		t.Fatalf("ApplyVisualConfig(grok chat) failed: %v", err)
+	}
+	if got := mustReadFile(t, cfgPath); !strings.Contains(got, `api_backend = "chat_completions"`) {
+		t.Fatalf("expected api_backend normalized to chat_completions, got:\n%s", got)
+	}
+	if err := ApplyVisualConfig(ag, VisualConfig{
+		BaseURL: "https://relay.example.com/v1",
+		APIKey:  "sk-grok",
+		Model:   "grok-4.6",
+		WireAPI: "anthropic",
+	}, snapDir, 10); err != nil {
+		t.Fatalf("ApplyVisualConfig(grok anthropic) failed: %v", err)
+	}
+	if got := mustReadFile(t, cfgPath); !strings.Contains(got, `api_backend = "messages"`) {
+		t.Fatalf("expected api_backend normalized to messages, got:\n%s", got)
 	}
 }
 
@@ -444,4 +614,54 @@ func base64URLEncode(b []byte) string {
 		}
 	}
 	return out.String()
+}
+
+func TestCodexCatalogSwitchWithoutVerifiedResult(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	cfg := filepath.Join(home, ".codex", "config.toml")
+	mustWriteFile(t, cfg, `model_provider="relay"
+model_context_window=262144
+model_auto_compact_token_limit=150000
+[model_providers.relay]
+name="Relay"
+base_url="https://example.com/old"
+model_catalog_url="https://example.com/old/models"
+wire_api="responses"
+`)
+	ag := makeTestAgent(t, "codex", home)
+	v := ReadVisualConfig(ag)
+	v.BaseURL = "https://example.com/new"
+	if err := ApplyVisualConfig(ag, v, t.TempDir(), 3); err != nil {
+		t.Fatal(err)
+	}
+	text := mustReadFile(t, cfg)
+	for _, k := range []string{"model_catalog_url", "model_context_window", "model_auto_compact_token_limit"} {
+		if strings.Contains(text, k) {
+			t.Fatal(k)
+		}
+	}
+}
+
+func TestGrokUpstreamDoesNotRecoverClearedKey(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	cfg := filepath.Join(home, ".grok", "config.toml")
+	mustWriteFile(t, cfg, `[models]
+default="work"
+[model.work]
+model="grok-4.5"
+base_url="https://old.example/v1"
+api_key="previous-key"
+`)
+	ag := makeTestAgent(t, "grokbuild", home)
+	v := ReadVisualConfig(ag)
+	v.APIKey = ""
+	v.BaseURL = "https://new.example/v1"
+	if err := ApplyVisualConfig(ag, v, t.TempDir(), 3); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(mustReadFile(t, cfg), "previous-key") {
+		t.Fatal("old upstream credential retained")
+	}
 }

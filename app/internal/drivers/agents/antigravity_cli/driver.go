@@ -13,6 +13,8 @@ var (
 	_ contract.OAuthAccountDriver    = (*Driver)(nil)
 	_ contract.QuickstartMetaDriver  = (*Driver)(nil)
 	_ contract.MCPFormatDriver       = (*Driver)(nil)
+	_ contract.AutoCompactDriver     = (*Driver)(nil)
+	_ contract.LifecycleSpecDriver   = (*Driver)(nil)
 )
 
 // New returns a new Antigravity CLI driver instance.
@@ -30,7 +32,13 @@ func (*Driver) DefaultOfficialAuthMode() string { return "" }
 func (*Driver) DefaultAPIKeyAuthMode() string   { return "api_key" }
 
 func (*Driver) OfficialEndpoints() []string {
-	return []string{"Google Antigravity"}
+	return []string{
+		"Google Antigravity",
+		"https://cloudcode-pa.googleapis.com",
+		"https://daily-cloudcode-pa.googleapis.com",
+		"https://aicode.googleapis.com",
+		"https://generativelanguage.googleapis.com",
+	}
 }
 
 func (*Driver) EnvKeyNames() []string {
@@ -111,3 +119,30 @@ func (*Driver) QuickstartSpec() contract.QuickstartCapability {
 
 func (*Driver) MCPConfigFormat() string { return "json" }
 func (*Driver) MCPTopKey() string       { return "mcpServers" }
+
+func (*Driver) AutoCompactSpec() contract.AutoCompactSpec {
+	return contract.AutoCompactSpec{
+		Supported:       true,
+		StorageKind:     contract.AutoCompactStorageEnv,
+		KeyName:         "AGY_CLI_AUTO_COMPACT_OVERRIDE",
+		FormatKind:      "agy_override",
+		Placeholder:     "650K / 65% / 650000",
+		DefaultLabelKey: "t_agents_compact_default_agy",
+		NoteKey:         "t_agents_compact_note_agy_scope",
+		Presets: []contract.AutoCompactPreset{
+			{ID: "default", Value: "", LabelKey: "t_agents_compact_preset_agy_default", HintKey: "t_agents_compact_hint_agy_default"},
+			{ID: "fast", Value: "384K", LabelKey: "t_agents_compact_preset_agy_fast", HintKey: "t_agents_compact_hint_agy_fast"},
+			{ID: "sweet_spot", Value: "650K", LabelKey: "t_agents_compact_preset_agy_sweet", HintKey: "t_agents_compact_hint_agy_sweet", Recommended: true},
+			{ID: "deep", Value: "720K", LabelKey: "t_agents_compact_preset_agy_deep", HintKey: "t_agents_compact_hint_agy_deep"},
+		},
+	}
+}
+
+func (*Driver) UninstallSpec() contract.UninstallSpec {
+	return contract.UninstallSpec{
+		BrewCasks:           []string{"antigravity-cli"},
+		NativeLayoutKind:    "antigravity_cli",
+		ExclusiveConfigDirs: []string{"home:.gemini/antigravity-cli"},
+		SiblingAgentIDs:     []string{"antigravity"},
+	}
+}

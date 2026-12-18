@@ -97,6 +97,7 @@ const (
 	mmDiffNone uint8 = iota
 	mmDiffModified
 	mmDiffAdded
+	mmDiffRemoved
 )
 
 type minimapRow struct {
@@ -111,13 +112,14 @@ type minimapRow struct {
 type minimapCache struct {
 	bufVer      uint64
 	baseVer     uint64
+	bgLen       int
 	totalLines  int
 	stride      int
 	rows        []minimapRow
 	initialized bool
 }
 
-func (mc *minimapCache) sync(buf, base *editor.Buffer) {
+func (mc *minimapCache) sync(buf, base *editor.Buffer, lineBgs []editor.LineBackground) {
 	if buf == nil {
 		mc.totalLines = 0
 		mc.rows = mc.rows[:0]
@@ -129,12 +131,14 @@ func (mc *minimapCache) sync(buf, base *editor.Buffer) {
 	if base != nil {
 		baseV = base.Version()
 	}
+	bgLen := len(lineBgs)
 	n := buf.LineCount()
-	if mc.initialized && mc.bufVer == bv && mc.baseVer == baseV && mc.totalLines == n {
+	if mc.initialized && mc.bufVer == bv && mc.baseVer == baseV && mc.bgLen == bgLen && mc.totalLines == n {
 		return
 	}
 	mc.bufVer = bv
 	mc.baseVer = baseV
+	mc.bgLen = bgLen
 	mc.totalLines = n
 	mc.initialized = true
 
@@ -154,6 +158,7 @@ func (mc *minimapCache) sync(buf, base *editor.Buffer) {
 	if base != nil {
 		baseCount = base.LineCount()
 	}
+	bgCursor := 0
 	for idx := 0; idx < sampled; idx++ {
 		lineIdx := idx * stride
 		line := buf.Line(lineIdx)
@@ -163,6 +168,20 @@ func (mc *minimapCache) sync(buf, base *editor.Buffer) {
 				row.diffTag = mmDiffAdded
 			} else if base.Line(lineIdx) != line {
 				row.diffTag = mmDiffModified
+			}
+		} else if bgLen > 0 {
+			for bgCursor < bgLen && lineBgs[bgCursor].Last < lineIdx {
+				bgCursor++
+			}
+			if bgCursor < bgLen && lineIdx >= lineBgs[bgCursor].First && lineIdx <= lineBgs[bgCursor].Last {
+				switch {
+				case strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++"):
+					row.diffTag = mmDiffAdded
+				case strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---"):
+					row.diffTag = mmDiffRemoved
+				default:
+					row.diffTag = mmDiffModified
+				}
 			}
 		}
 		mc.rows[idx] = row
@@ -301,6 +320,46 @@ type EditorMinimapOptions struct {
 	OnScrollChange func(scrollY float64)
 }
 
+type minimapViewport struct {
+	content, offset, top, height, travel float32
+	maxScroll                            float64
+}
+
+// The last line can scroll to the top. The blank space below it still belongs
+// to the viewport, so never derive the thumb height from VisibleLines.
+func editorMinimapViewport(st *editor.State, lines, stride int, height float32) minimapViewport {
+	usable := max(float32(1), height-2*editorMinimapPadY)
+	stride = max(1, stride)
+	content := float32((lines+stride-1)/stride) * editorMinimapRowPitch
+	lh := st.LineHeight
+	if lh <= 0 {
+		lh = 1.5
+	}
+	linePx := max(1, float64(st.Font.Size*lh))
+	view := st.ViewportHeight()
+	total := st.LineTop(lines)
+	if !st.SoftWrap && lines > 0 && total > 0 {
+		linePx = total / float64(lines)
+	}
+	maxScroll := max(0, total-view)
+	if !st.NoScrollPastEnd && !st.FitContent {
+		maxScroll = max(0, total-linePx)
+	}
+	track := min(content, usable)
+	thumb := track
+	ratio := float32(0)
+	if maxScroll > 0 && view > 0 {
+		thumb = min(track, max(float32(22), float32(view/linePx)*editorMinimapRowPitch/float32(stride)))
+		ratio = float32(min(1, max(0, st.ScrollY()/maxScroll)))
+	}
+	travel := max(0, track-thumb)
+	return minimapViewport{
+		content: content, offset: ratio * (content - track),
+		top: editorMinimapPadY + ratio*travel, height: thumb,
+		travel: travel, maxScroll: maxScroll,
+	}
+}
+
 // RenderEditorWithMinimap 渲染原生 editor.View 及 VS Code 风格 GPU 文件小地图（支持点击跳转、平滑拖拽、滚轮透传、修改行高亮与当前光标线）。
 // 零轮询、静置 0 FPS，滚动/拖拽同帧同步重绘，绝不触发 editor.View 重建或失焦。
 func RenderEditorWithMinimap(st *editor.State, p Palette, opts EditorMinimapOptions) {
@@ -424,74 +483,15 @@ func RenderEditorWithMinimap(st *editor.State, p Palette, opts EditorMinimapOpti
 				repaintMinimap()
 			})
 
-			calcMetrics := func(rH float32) (totalLines, visStart, visCount int, contentH, mmOffsetY, sliderTop, sliderH float32) {
-				totalLines = 1
-				if st.Buffer != nil && st.Buffer.LineCount() > 0 {
-					totalLines = st.Buffer.LineCount()
-				}
-				effLH := st.LineHeight
-				if effLH <= 0 {
-					effLH = 1.5
-				}
-				fontSz := st.Font.Size
-				if fontSz <= 0 {
-					fontSz = 13
-				}
-				linePx := max(float64(12), float64(fontSz*effLH))
-				firstVis, lastVis := st.VisibleLines()
-				viewH := st.ViewportHeight()
-				if lastVis < firstVis || (firstVis == 0 && lastVis == 0 && viewH > 0) {
-					visStart = max(0, min(totalLines-1, int(math.Floor(st.ScrollY()/linePx))))
-					visCount = max(1, int(math.Ceil(viewH/linePx)))
-				} else {
-					visStart = max(0, min(totalLines-1, firstVis))
-					visCount = max(1, lastVis-firstVis+1)
-				}
-				if visCount > totalLines {
-					visCount = totalLines
-				}
-
-				usableH := max(float32(1), rH-editorMinimapPadY*2)
-				sampledLines := totalLines
-				if cache.stride > 1 {
-					sampledLines = (totalLines + cache.stride - 1) / cache.stride
-				}
-				contentH = float32(sampledLines) * editorMinimapRowPitch
-				maxScrollLines := max(1, totalLines-visCount)
-				scrollRatio := float32(visStart) / float32(maxScrollLines)
-				if scrollRatio < 0 {
-					scrollRatio = 0
-				} else if scrollRatio > 1 {
-					scrollRatio = 1
-				}
-				if contentH > usableH {
-					mmOffsetY = scrollRatio * (contentH - usableH)
-				}
-				sliderH = (float32(visCount) / float32(totalLines)) * contentH
-				if sliderH < 22 {
-					sliderH = 22
-				}
-				if sliderH > usableH {
-					sliderH = usableH
-				}
-				rawTop := (float32(visStart)/float32(totalLines))*contentH - mmOffsetY
-				if rawTop < 0 {
-					rawTop = 0
-				}
-				if rawTop+sliderH > usableH {
-					rawTop = max(0, usableH-sliderH)
-				}
-				sliderTop = editorMinimapPadY + rawTop
-				return
-			}
-
 			mmBox.Draw(func(pt *ui.Painter, r ui.Rect) {
-				if r.W < 8 || r.H < 8 {
+				if r.W < 8 || r.H < 8 || st.Buffer == nil {
 					return
 				}
 				lastRectH = r.H
-				cache.sync(st.Buffer, st.DiffBase)
-				totalLines, _, _, contentH, mmOffsetY, sliderTop, sliderH := calcMetrics(r.H)
+				cache.sync(st.Buffer, st.DiffBase, st.LineBackgrounds)
+				totalLines := st.Buffer.LineCount()
+				vp := editorMinimapViewport(st, totalLines, cache.stride, r.H)
+				contentH, mmOffsetY, sliderTop, sliderH := vp.content, vp.offset, vp.top, vp.height
 				lastSliderTop = sliderTop
 				lastSliderH = sliderH
 
@@ -534,6 +534,8 @@ func RenderEditorWithMinimap(st *editor.State, p Palette, opts EditorMinimapOpti
 						diffCol := p.Warning.Alpha(0.85)
 						if row.diffTag == mmDiffAdded {
 							diffCol = p.Success.Alpha(0.85)
+						} else if row.diffTag == mmDiffRemoved {
+							diffCol = p.Danger.Alpha(0.85)
 						}
 						pt.Fill(ui.Rect{X: r.X + 1.5, Y: y, W: 2.5, H: editorMinimapRowPitch}, diffCol, 0.5)
 					}
@@ -581,46 +583,16 @@ func RenderEditorWithMinimap(st *editor.State, p Palette, opts EditorMinimapOpti
 				if lastRectH <= 0 || st.Buffer == nil {
 					return
 				}
-				totalLines, _, visCount, contentH, _, _, sliderH := calcMetrics(lastRectH)
-				usableH := max(float32(1), lastRectH-editorMinimapPadY*2)
-				maxScrollLines := max(0, totalLines-visCount)
-				if maxScrollLines == 0 {
-					st.SetScrollY(0)
-					notifyScroll()
-					repaintMinimap()
+				vp := editorMinimapViewport(st, st.Buffer.LineCount(), cache.stride, lastRectH)
+				if vp.travel <= 0 {
 					return
 				}
-				var ratio float32
-				if contentH <= usableH {
-					centerY := py - editorMinimapPadY
-					if useGrabOffset {
-						topLineY := py - dragGrabOffset - editorMinimapPadY
-						ratio = topLineY / max(float32(1), contentH-sliderH)
-					} else {
-						targetLine := int(math.Round(float64((centerY / max(float32(1), contentH)) * float32(totalLines))))
-						topLine := max(0, min(maxScrollLines, targetLine-visCount/2))
-						st.SetScrollY(st.LineTop(topLine))
-						notifyScroll()
-						repaintMinimap()
-						return
-					}
-				} else {
-					if useGrabOffset {
-						topPos := py - dragGrabOffset - editorMinimapPadY
-						ratio = topPos / max(float32(1), usableH-sliderH)
-					} else {
-						centerPos := py - editorMinimapPadY - sliderH/2
-						ratio = centerPos / max(float32(1), usableH-sliderH)
-					}
+				grab := vp.height / 2
+				if useGrabOffset {
+					grab = dragGrabOffset
 				}
-				if ratio < 0 {
-					ratio = 0
-				} else if ratio > 1 {
-					ratio = 1
-				}
-				topLine := int(math.Round(float64(ratio) * float64(maxScrollLines)))
-				topLine = max(0, min(maxScrollLines, topLine))
-				st.SetScrollY(st.LineTop(topLine))
+				ratio := min(1, max(0, (py-editorMinimapPadY-grab)/vp.travel))
+				st.SetScrollY(float64(ratio) * vp.maxScroll)
 				notifyScroll()
 				repaintMinimap()
 			}

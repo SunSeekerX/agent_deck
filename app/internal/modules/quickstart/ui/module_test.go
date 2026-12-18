@@ -1583,3 +1583,595 @@ func TestQuickstartRelayIconNeverProbesProxyOnRenderThread(t *testing.T) {
 		t.Fatalf("expected async proxy probe calls >= 1, got %d", probeCalls.Load())
 	}
 }
+
+func TestQuickstartSaveResultResetOnVSCodeSyncAndDraftOptionChange(t *testing.T) {
+	prev := i18n.Active()
+	defer i18n.SetActive(prev)
+	i18n.SetActive("en")
+
+	h := newMockQuickstartHost(t, false)
+	h.uiQueue = make(chan func(), 32)
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = m.Shutdown(context.Background()) }()
+
+	m.state.TargetID = "claude"
+	m.state.SyncVSCodePlugin = true
+	m.state.BaseURL = "https://relay.example.com"
+	m.state.APIKey = "sk-test-save-reset"
+	m.state.Model = "claude-sonnet-4-5-20250929"
+	m.reconcileQuickstartEndpointEdits()
+
+	m.applyConfigFn = func(req registry.QuickstartApplyRequest, _ string, _ int) (registry.QuickstartApplyResult, error) {
+		paths := []string{filepath.Join(req.Env.HomeDir, ".claude", "settings.json")}
+		if req.SyncVSCodePlugin {
+			paths = append(paths, filepath.Join(req.Env.HomeDir, ".vscode", "settings.json"))
+		}
+		return registry.QuickstartApplyResult{
+			TargetID:     req.TargetID,
+			WrittenPaths: paths,
+			ReloadHint:   "reloaded",
+		}, nil
+	}
+
+	m.applyQuickstartConfigAsync()
+	h.waitUIUntil(t, 2*time.Second, func() bool { return !m.state.Saving && m.state.SaveResult != nil })
+	if !m.state.SavedDraftValid || len(m.state.SaveResult.WrittenPaths) != 2 {
+		t.Fatalf("expected valid saved result with 2 paths, got valid=%v res=%+v", m.state.SavedDraftValid, m.state.SaveResult)
+	}
+
+	// 在无头 UI 中先在 Step 5 确认展示保存成功态，切回 Step 1 点击 VS Code 插件同步开关后立即重置旧结果
+	pal := uikit.PaletteFor(false)
+	m.state.Step = 5
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			m.Render(pal)
+		})
+	}, 1280, 800)
+	defer tt.Close()
+	tt.Frame()
+	wantSavedBanner := i18n.Tf("t_quickstart_save_ok_desc", i18n.Args{"count": 2})
+	if !tt.HasText(wantSavedBanner) {
+		t.Fatalf("expected Step 5 to render saved banner %q", wantSavedBanner)
+	}
+
+	draftRevBefore := m.state.DraftRev
+	saveGenBefore := m.state.SaveGen
+	m.state.Step = 1
+	m.bumpStep()
+	tt.Frame()
+	if err := tt.Click(i18n.T("t_quickstart_sync_vscode_plugin")); err != nil {
+		t.Fatalf("click VS Code sync toggle failed: %v", err)
+	}
+	if m.state.SyncVSCodePlugin {
+		t.Fatal("expected SyncVSCodePlugin toggled to false")
+	}
+	if m.state.DraftRev <= draftRevBefore || m.state.SaveGen <= saveGenBefore {
+		t.Fatalf("expected DraftRev and SaveGen to increment on VS Code sync toggle: rev %d->%d, gen %d->%d",
+			draftRevBefore, m.state.DraftRev, saveGenBefore, m.state.SaveGen)
+	}
+	if m.state.SaveResult != nil || m.state.ReloadPlan != nil || m.state.SavedDraftValid {
+		t.Fatalf("expected stale SaveResult cleared after toggling SyncVSCodePlugin, got res=%+v valid=%v", m.state.SaveResult, m.state.SavedDraftValid)
+	}
+
+	m.state.Step = 5
+	m.bumpStep()
+	tt.Frame()
+	if tt.HasText(wantSavedBanner) {
+		t.Fatalf("stale saved banner %q must not render after toggling SyncVSCodePlugin", wantSavedBanner)
+	}
+
+	// 验证全部高级配置选项切换与直接字段修改（指纹兜底）均使旧 SaveResult 失效
+	resave := func() {
+		t.Helper()
+		m.applyQuickstartConfigAsync()
+		h.waitUIUntil(t, 2*time.Second, func() bool { return !m.state.Saving && m.state.SaveResult != nil })
+		m.state.ReloadPlan = &registry.ClientReloadPlan{}
+	}
+
+	resave()
+	m.setQuickstartClaudeAuthMode("api_key")
+	if m.state.SaveResult != nil || m.state.ReloadPlan != nil {
+		t.Fatal("setQuickstartClaudeAuthMode did not clear stale SaveResult")
+	}
+
+	resave()
+	m.setQuickstartDisableClaude1M(true)
+	if m.state.SaveResult != nil || m.state.ReloadPlan != nil {
+		t.Fatal("setQuickstartDisableClaude1M did not clear stale SaveResult")
+	}
+
+	resave()
+	m.setQuickstartCodexReasoning("low")
+	if m.state.SaveResult != nil || m.state.ReloadPlan != nil {
+		t.Fatal("setQuickstartCodexReasoning did not clear stale SaveResult")
+	}
+
+	resave()
+	m.setQuickstartCodexWindowsSandbox("unelevated")
+	if m.state.SaveResult != nil || m.state.ReloadPlan != nil {
+		t.Fatal("setQuickstartCodexWindowsSandbox did not clear stale SaveResult")
+	}
+
+	// 即使外部直接改字段未走 setter，指纹校验在视图判定与 reconcile 时仍拦截过期成功态
+	resave()
+	m.state.SyncVSCodePlugin = !m.state.SyncVSCodePlugin
+	if m.hasCurrentQuickstartSaveResult(m.buildQuickstartApplyRequest()) {
+		t.Fatal("hasCurrentQuickstartSaveResult must reject mismatched draft fingerprint")
+	}
+	m.reconcileQuickstartEndpointEdits()
+	if m.state.SaveResult != nil || m.state.SavedDraftValid {
+		t.Fatal("reconcileQuickstartEndpointEdits must clear SaveResult when draft fingerprint drifts")
+	}
+}
+
+func TestQuickstartInFlightSaveIgnoredOnEnvSwitchAndDraftChange(t *testing.T) {
+	prev := i18n.Active()
+	defer i18n.SetActive(prev)
+	i18n.SetActive("en")
+
+	winEnv := envscan.Environment{ID: "windows", Kind: envscan.KindWindows, Label: "Windows", HomeDir: t.TempDir(), IsPrimary: true, Available: true}
+	wslEnv := envscan.Environment{ID: "wsl:ubuntu", Kind: envscan.KindWSL, Distro: "Ubuntu", Label: "WSL Ubuntu", HomeDir: "/home/dev", Available: true}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(m *Module)
+	}{
+		{
+			name: "switch_environment_while_saving",
+			mutate: func(m *Module) {
+				m.setQuickstartEnv(wslEnv)
+			},
+		},
+		{
+			name: "toggle_vscode_sync_while_saving",
+			mutate: func(m *Module) {
+				m.setQuickstartSyncVSCodePlugin(!m.state.SyncVSCodePlugin)
+			},
+		},
+		{
+			name: "edit_api_key_while_saving",
+			mutate: func(m *Module) {
+				m.state.APIKey = "sk-updated-while-saving"
+				m.reconcileQuickstartEndpointEdits()
+			},
+		},
+		{
+			name: "switch_target_agent_while_saving",
+			mutate: func(m *Module) {
+				m.setQuickstartTarget("codex")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newMockQuickstartHost(t, false)
+			h.envs = []envscan.Environment{winEnv, wslEnv}
+			h.uiQueue = make(chan func(), 32)
+
+			m := New()
+			if err := m.Init(h); err != nil {
+				t.Fatalf("Init failed: %v", err)
+			}
+			defer func() { _ = m.Shutdown(context.Background()) }()
+
+			m.state.EnvID = winEnv.ID
+			m.state.TargetID = "claude"
+			m.state.SyncVSCodePlugin = true
+			m.state.BaseURL = "https://relay.example.com"
+			m.state.APIKey = "sk-initial-key"
+			m.state.Model = "claude-sonnet-4-5-20250929"
+			m.reconcileQuickstartEndpointEdits()
+
+			startedCh := make(chan struct{})
+			releaseCh := make(chan struct{})
+			doneCh := make(chan struct{})
+			m.applyConfigFn = func(req registry.QuickstartApplyRequest, _ string, _ int) (registry.QuickstartApplyResult, error) {
+				close(startedCh)
+				<-releaseCh
+				defer close(doneCh)
+				return registry.QuickstartApplyResult{
+					TargetID:     req.TargetID,
+					WrittenPaths: []string{filepath.Join(req.Env.HomeDir, ".claude", "settings.json")},
+					ReloadHint:   "stale hint",
+				}, nil
+			}
+
+			m.applyQuickstartConfigAsync()
+			if !m.state.Saving {
+				t.Fatal("expected Saving=true after starting async save")
+			}
+			select {
+			case <-startedCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for async save goroutine to enter applyConfigFn")
+			}
+
+			// 异步保存进行中切换环境或修改草稿选项
+			toastsBefore := len(h.toasts)
+			tc.mutate(m)
+			if m.state.Saving {
+				t.Fatal("expected Saving state cleared for the new draft after mutation")
+			}
+
+			close(releaseCh)
+			select {
+			case <-doneCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for stale save goroutine to finish")
+			}
+			// 等待回调投递至 uiQueue 后排空队列
+			time.Sleep(40 * time.Millisecond)
+			for {
+				select {
+				case fn := <-h.uiQueue:
+					fn()
+				default:
+					goto drained
+				}
+			}
+		drained:
+			if m.state.SaveResult != nil || m.state.ReloadPlan != nil || m.state.SaveErr != "" || m.state.SavedDraftValid {
+				t.Fatalf("stale save callback overwrote current draft state: res=%+v plan=%+v err=%q valid=%v",
+					m.state.SaveResult, m.state.ReloadPlan, m.state.SaveErr, m.state.SavedDraftValid)
+			}
+			if len(h.toasts) != toastsBefore {
+				t.Fatalf("stale save callback emitted unexpected toast(s): %+v", h.toasts[toastsBefore:])
+			}
+		})
+	}
+}
+
+func TestQuickstartConcurrentSaveSerializedNoStaleOverwrite(t *testing.T) {
+	prev := i18n.Active()
+	defer i18n.SetActive(prev)
+	i18n.SetActive("en")
+
+	t.Run("serialized_second_submit_overwrites_stale_first", func(t *testing.T) {
+		base := t.TempDir()
+		dest := filepath.Join(base, "mock.txt")
+		h := newMockQuickstartHost(t, false)
+		h.envs = []envscan.Environment{{ID: "windows", Kind: envscan.KindWindows, Label: "Windows", HomeDir: base, IsPrimary: true, Available: true}}
+		h.uiQueue = make(chan func(), 32)
+
+		m := New()
+		if err := m.Init(h); err != nil {
+			t.Fatalf("Init failed: %v", err)
+		}
+		defer func() { _ = m.Shutdown(context.Background()) }()
+
+		m.state.EnvID = "windows"
+		m.state.TargetID = "claude"
+		m.state.BaseURL = "https://example.test"
+		m.state.APIKey = "fixture"
+		m.state.SyncVSCodePlugin = true
+		m.reconcileQuickstartEndpointEdits()
+
+		enteredFirst := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var activeWriters atomic.Int32
+		var maxConcurrent atomic.Int32
+		var callsMu sync.Mutex
+		var writeOrder []string
+
+		m.applyConfigFn = func(req registry.QuickstartApplyRequest, _ string, _ int) (registry.QuickstartApplyResult, error) {
+			cur := activeWriters.Add(1)
+			defer activeWriters.Add(-1)
+			for {
+				prevMax := maxConcurrent.Load()
+				if cur <= prevMax || maxConcurrent.CompareAndSwap(prevMax, cur) {
+					break
+				}
+			}
+
+			val := "new"
+			if req.SyncVSCodePlugin {
+				val = "old"
+				close(enteredFirst)
+				<-releaseFirst
+			}
+			if err := os.WriteFile(dest, []byte(val), 0o600); err != nil {
+				return registry.QuickstartApplyResult{}, err
+			}
+			callsMu.Lock()
+			writeOrder = append(writeOrder, val)
+			callsMu.Unlock()
+			return registry.QuickstartApplyResult{
+				TargetID:     req.TargetID,
+				WrittenPaths: []string{dest},
+				ReloadHint:   val,
+			}, nil
+		}
+
+		// 1) Start save #1 ("old") and wait until it enters disk write.
+		m.applyQuickstartConfigAsync()
+		select {
+		case <-enteredFirst:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first save to enter applyConfigFn")
+		}
+
+		// 2) Mutate SyncVSCodePlugin=false and immediately submit save #2 ("new") while #1 is blocked.
+		m.setQuickstartSyncVSCodePlugin(false)
+		m.applyQuickstartConfigAsync()
+
+		// While #1 has not been released, #2 must wait serially (no concurrent write, no premature completion).
+		if blocker := m.BeforeQuit(false); blocker == nil || !blocker.WaitOnly {
+			close(releaseFirst)
+			t.Fatal("quit must wait for both accepted writes")
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := activeWriters.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 active disk writer while #1 is blocked, got %d", got)
+		}
+		if !m.state.Saving || m.state.SaveResult != nil {
+			t.Fatalf("expected Saving=true and SaveResult=nil before #1 finishes, got saving=%v res=%+v",
+				m.state.Saving, m.state.SaveResult)
+		}
+
+		// 3) Release #1; worker must drain #1 and automatically run queued #2 serially.
+		close(releaseFirst)
+		h.waitUIUntil(t, 2*time.Second, func() bool {
+			return !m.state.Saving && m.state.SaveResult != nil && m.BeforeQuit(false) == nil
+		})
+
+		if got := maxConcurrent.Load(); got != 1 {
+			t.Fatalf("expected strictly serialized applyConfigFn (max concurrency 1), got %d", got)
+		}
+		callsMu.Lock()
+		gotOrder := append([]string(nil), writeOrder...)
+		callsMu.Unlock()
+		if len(gotOrder) != 2 || gotOrder[0] != "old" || gotOrder[1] != "new" {
+			t.Fatalf("expected strict write order [old new], got %v", gotOrder)
+		}
+		data, err := os.ReadFile(dest)
+		if err != nil {
+			t.Fatalf("read simulated disk file: %v", err)
+		}
+		if string(data) != "new" || m.state.SaveResult.ReloadHint != "new" {
+			t.Fatalf("expected both disk and UI SaveResult to converge on %q, got disk=%q ui=%q",
+				"new", string(data), m.state.SaveResult.ReloadHint)
+		}
+	})
+
+	t.Run("coalesces_superseded_pending_submits_before_disk_write", func(t *testing.T) {
+		base := t.TempDir()
+		dest := filepath.Join(base, "mock.txt")
+		h := newMockQuickstartHost(t, false)
+		h.envs = []envscan.Environment{{ID: "windows", Kind: envscan.KindWindows, Label: "Windows", HomeDir: base, IsPrimary: true, Available: true}}
+		h.uiQueue = make(chan func(), 32)
+
+		m := New()
+		if err := m.Init(h); err != nil {
+			t.Fatalf("Init failed: %v", err)
+		}
+		defer func() { _ = m.Shutdown(context.Background()) }()
+
+		m.state.EnvID = "windows"
+		m.state.TargetID = "claude"
+		m.state.BaseURL = "https://example.test"
+		m.state.APIKey = "sk-v1"
+		m.reconcileQuickstartEndpointEdits()
+
+		enteredFirst := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var callsMu sync.Mutex
+		var writtenKeys []string
+
+		m.applyConfigFn = func(req registry.QuickstartApplyRequest, _ string, _ int) (registry.QuickstartApplyResult, error) {
+			if req.APIKey == "sk-v1" {
+				close(enteredFirst)
+				<-releaseFirst
+			}
+			if err := os.WriteFile(dest, []byte(req.APIKey), 0o600); err != nil {
+				return registry.QuickstartApplyResult{}, err
+			}
+			callsMu.Lock()
+			writtenKeys = append(writtenKeys, req.APIKey)
+			callsMu.Unlock()
+			return registry.QuickstartApplyResult{
+				TargetID:     req.TargetID,
+				WrittenPaths: []string{dest},
+				ReloadHint:   req.APIKey,
+			}, nil
+		}
+
+		// Submit #1 ("sk-v1") and hold it in disk write.
+		m.applyQuickstartConfigAsync()
+		select {
+		case <-enteredFirst:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for sk-v1 to enter applyConfigFn")
+		}
+
+		// Queue #2 ("sk-v2"), then supersede it with #3 ("sk-v3") before #1 finishes.
+		m.state.APIKey = "sk-v2"
+		m.reconcileQuickstartEndpointEdits()
+		m.applyQuickstartConfigAsync()
+
+		m.state.APIKey = "sk-v3"
+		m.reconcileQuickstartEndpointEdits()
+		m.applyQuickstartConfigAsync()
+
+		close(releaseFirst)
+		h.waitUIUntil(t, 2*time.Second, func() bool {
+			return !m.state.Saving && m.state.SaveResult != nil
+		})
+
+		callsMu.Lock()
+		gotKeys := append([]string(nil), writtenKeys...)
+		callsMu.Unlock()
+		if len(gotKeys) != 2 || gotKeys[0] != "sk-v1" || gotKeys[1] != "sk-v3" {
+			t.Fatalf("expected superseded sk-v2 skipped and strict order [sk-v1 sk-v3], got %v", gotKeys)
+		}
+		data, err := os.ReadFile(dest)
+		if err != nil {
+			t.Fatalf("read simulated disk file: %v", err)
+		}
+		if string(data) != "sk-v3" || m.state.SaveResult.ReloadHint != "sk-v3" {
+			t.Fatalf("expected disk and UI SaveResult to equal sk-v3, got disk=%q ui=%q",
+				string(data), m.state.SaveResult.ReloadHint)
+		}
+	})
+}
+
+func TestQuickstartEcosystemTargetsNormalizationAndDoctorPlans(t *testing.T) {
+	t.Parallel()
+	h := newMockQuickstartHost(t, true)
+	mod := New()
+	if err := mod.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	t.Cleanup(func() { _ = mod.Shutdown(context.Background()) })
+
+	// Preserve existing target indices relied on by layout tests.
+	if quickstartTargets[0].ID != "claude" || quickstartTargets[19].ID != "zcode_cli" {
+		t.Fatalf("existing target order shifted: [0]=%q [19]=%q", quickstartTargets[0].ID, quickstartTargets[19].ID)
+	}
+
+	// "trae" alias normalizes cleanly to "trae_cn".
+	mod.OnNavigate("trae")
+	if mod.state.TargetID != "trae_cn" {
+		t.Fatalf("OnNavigate(trae) -> TargetID=%q, want trae_cn", mod.state.TargetID)
+	}
+
+	newTargets := []string{
+		"cline_cli", "kilo_cli", "mimo_code", "mistral_vibe", "trae_cli",
+		"qoder_cli", "amp", "auggie", "junie", "every_code",
+		"gptme", "nanocoder", "jcode", "claurst", "claw_code",
+		"codewhale", "ante", "openharness", "zeroclaw", "picoclaw",
+		"nanobot", "letta_code", "mimo_desktop", "zeroclaw_desktop",
+		"chatbox", "cherry_studio", "lobehub", "void",
+	}
+	seen := make(map[string]bool, len(quickstartTargets))
+	for _, tgt := range quickstartTargets {
+		if seen[tgt.ID] {
+			t.Fatalf("duplicate quickstart target ID: %q", tgt.ID)
+		}
+		seen[tgt.ID] = true
+	}
+
+	winEnv := envscan.Environment{ID: "windows:local", Kind: envscan.KindWindows}
+	wslEnv := envscan.Environment{ID: "wsl:ubuntu", Kind: envscan.KindWSL}
+	for _, id := range newTargets {
+		if !mod.hasQuickstartTarget(id) {
+			t.Fatalf("missing new quickstart target %q", id)
+		}
+		meta := mod.quickstartTargetMetaByID(id)
+		if meta.TitleKey != "t_quickstart_target_"+id || meta.DescKey != "t_quickstart_target_"+id+"_desc" {
+			t.Fatalf("unexpected i18n keys for %q: title=%q desc=%q", id, meta.TitleKey, meta.DescKey)
+		}
+		winPlan := buildRecommendedInstallPlan(id, winEnv, false)
+		if winPlan.TargetID != id {
+			t.Fatalf("buildRecommendedInstallPlan(%q, windows) fell back to %q", id, winPlan.TargetID)
+		}
+		wslPlan := buildRecommendedInstallPlan(id, wslEnv, false)
+		if wslPlan.TargetID != id {
+			t.Fatalf("buildRecommendedInstallPlan(%q, wsl) fell back to %q", id, wslPlan.TargetID)
+		}
+		if winPlan.InstallCmd == "" && winPlan.DownloadURL == "" {
+			t.Fatalf("buildRecommendedInstallPlan(%q) has neither InstallCmd nor DownloadURL", id)
+		}
+	}
+
+	// Protocol, URL normalization, and default model routing.
+	if got := quickstartTargetProtocol("every_code"); got != appcfg.ProtocolOpenAIResponses {
+		t.Fatalf("quickstartTargetProtocol(every_code) = %q, want %q", got, appcfg.ProtocolOpenAIResponses)
+	}
+	if got := formatBaseURLForQuickstartTarget("every_code", "https://relay.example.com"); got != "https://relay.example.com/v1" {
+		t.Fatalf("formatBaseURLForQuickstartTarget(every_code) = %q, want /v1 suffix", got)
+	}
+	mod.setQuickstartTarget("every_code")
+	if mod.state.Model != "gpt-5.4" {
+		t.Fatalf("every_code default model = %q, want gpt-5.4", mod.state.Model)
+	}
+	mod.setQuickstartTarget("mimo_code")
+	if mod.state.Model != "mimo-v2.6-pro" {
+		t.Fatalf("mimo_code default model = %q, want mimo-v2.6-pro", mod.state.Model)
+	}
+	mod.setQuickstartTarget("mistral_vibe")
+	if mod.state.Model != "devstral-2" {
+		t.Fatalf("mistral_vibe default model = %q, want devstral-2", mod.state.Model)
+	}
+	mod.setQuickstartTarget("cline_cli")
+	if strings.TrimSpace(mod.state.Model) == "" {
+		t.Fatal("cline_cli should keep a non-empty default model")
+	}
+
+	// Doctor runtime dependency checks for new Python/Node CLIs.
+	for _, id := range []string{"mistral_vibe", "trae_cli", "gptme", "openharness", "nanobot"} {
+		if !doctorRequiredUV(id) {
+			t.Fatalf("doctorRequiredUV(%q) = false, want true", id)
+		}
+	}
+	for _, id := range []string{"cline_cli", "kilo_cli", "qoder_cli", "amp", "auggie", "junie", "nanocoder", "letta_code", "every_code"} {
+		if got := doctorRequiredNodeVersion(id); got == "" {
+			t.Fatalf("doctorRequiredNodeVersion(%q) = empty, want semver", id)
+		}
+	}
+}
+
+func TestQuickstartTraeAliasAndInteractiveLaunch(t *testing.T) {
+	h := newMockQuickstartHost(t, false)
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Shutdown(context.Background())
+	env := m.quickstartActiveEnv()
+	m.state.TargetID = "trae_cn"
+	h.agentsPort.agents = []registry.DiscoveredAgent{{Key: "windows:trae", Spec: registry.AgentSpec{ID: "trae", Category: "IDE"}, Env: env, HasDesktopApp: true, Installed: true, AppExePath: "trae.exe"}}
+	if installed, _, path := m.quickstartTargetInstallStatus(); !installed || path != "trae.exe" {
+		t.Fatal("alias not found", installed, path)
+	}
+	m.state.TargetID = "trae_cli"
+	m.launchQuickstartTarget()
+	if len(h.termOpens) != 1 || h.termOpens[0].Command != "trae-cli interactive" || h.termOpens[0].ExtraEnv["TRAE_CONFIG_FILE"] != env.JoinHome(".trae", "trae_config.yaml") {
+		t.Fatalf("unexpected launch %+v", h.termOpens)
+	}
+}
+
+func TestQuickstartSelectsOnlyConfirmedZeroClawAgent(t *testing.T) {
+	h := newMockQuickstartHost(t, false)
+	h.uiQueue = make(chan func(), 32)
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Shutdown(context.Background())
+	m.state.Step = 5
+	m.state.TargetID = "zeroclaw"
+	m.state.BaseURL = "https://example.test"
+	m.state.APIKey = "new-key"
+	env := m.quickstartActiveEnv()
+	if err := os.MkdirAll(env.JoinHome(".zeroclaw"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := env.JoinHome(".zeroclaw", "config.toml")
+	if err := os.WriteFile(path, []byte("schema_version=4\n[agents.alpha]\n[agents.beta]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() { m.Render(uikit.PaletteFor(false)) })
+	}, 1280, 800)
+	defer tt.Close()
+	tt.Frame()
+	h.waitUIUntil(t, 2*time.Second, func() bool { return m.state.previewReady })
+	tt.Frame()
+	if !tt.HasText("alpha") || !tt.HasText("beta") || tt.HasText(i18n.T("t_quickstart_btn_save_config")) {
+		t.Fatal("ambiguous targets must block save")
+	}
+	if err := tt.Click("beta"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	req := m.buildQuickstartApplyRequest()
+	if req.ZeroClawAgent != "beta" || req.PreviewPath != path || !tt.HasText(i18n.T("t_quickstart_btn_save_config")) {
+		t.Fatal("selected agent did not enable save")
+	}
+	m.state.TargetID = "kimi"
+	if req = m.buildQuickstartApplyRequest(); req.ZeroClawAgent != "" || req.PreviewPath != "" {
+		t.Fatal("selection leaked to another target")
+	}
+}

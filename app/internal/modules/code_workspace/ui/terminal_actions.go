@@ -20,7 +20,6 @@ import (
 	codews "agent_deck/internal/modules/code_workspace"
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -649,6 +648,11 @@ func (m *Module) renderEmbeddedPaneToolbar(p uikit.Palette, sess *embeddedTermSe
 
 		m.renderPaneStatusBadges(p, pane)
 
+		renderCompactPaneActionBtn(p, "phist-"+pane.ID, uikit.IconHistory, i18n.T("t_term_hist_btn_short"), func() {
+			sess.setActivePaneID(pane.ID)
+			m.OpenEmbeddedCommandHistoryModal(sess, pane)
+		})
+
 		renderCompactPaneActionBtn(p, "pfind-"+pane.ID, uikit.IconSearch, i18n.T("t_common_search"), func() {
 			sess.setActivePaneID(pane.ID)
 			m.toggleEmbeddedTerminalSearch(sess)
@@ -681,6 +685,10 @@ func (m *Module) renderEmbeddedPaneToolbar(p uikit.Palette, sess *embeddedTermSe
 			ui.Text(i18n.T("t_software_col_actions")).Style(s.FontSize(p.FS(10)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.SingleLine(true))
 		})
 		actBtn.Menu(func(menu *ui.Menu) {
+			menu.Item(i18n.T("t_term_hist_title")).Icon(uikit.MenuIconForSVG(uikit.IconHistory)).Shortcut(ui.Ctrl|ui.Shift, ui.KeyH).OnClick(uikit.Action(func() {
+				sess.setActivePaneID(pane.ID)
+				m.OpenEmbeddedCommandHistoryModal(sess, pane)
+			}))
 			menu.Item(i18n.T("t_term_act_open_cwd")).Icon(uikit.MenuIconForSVG(uikit.IconFolderOpen)).OnClick(uikit.Action(func() {
 				m.openEmbeddedPaneCWD(pane)
 			}))
@@ -961,8 +969,12 @@ func (m *Module) pasteEmbeddedTerminalClipboardImageChoosePath(pane *embeddedTer
 		m.notifyReadOnlyBlocked(pane)
 		return
 	}
-	data := m.readClipboardTransferData(ui.Current(), transfer.PNG)
-	pngBytes, _ := data.Read(transfer.PNG)
+	var pngBytes []byte
+	if payload, ok := m.readClipboardImage(ui.Current()); ok {
+		if converted, okPNG := termkit.ClipboardImagePayloadToPNG(payload); okPNG {
+			pngBytes = converted
+		}
+	}
 	if !termkit.IsValidPNG(pngBytes) {
 		m.toast(i18n.T("t_term_toast_clipboard_no_image"), "", "info")
 		return

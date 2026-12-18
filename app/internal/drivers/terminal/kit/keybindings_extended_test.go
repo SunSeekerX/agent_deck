@@ -60,6 +60,7 @@ func TestSupportedTerminalKeyActionsAllValidAndUnique(t *testing.T) {
 		KeyActionToggleAlwaysOnTop,
 		KeyActionToggleFullscreen,
 		KeyActionDebugTap,
+		KeyActionSearchCommandHistory,
 		// 组合与解绑 2 个
 		KeyActionMultipleActions,
 		KeyActionUnbound,

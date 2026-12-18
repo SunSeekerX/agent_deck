@@ -19,21 +19,31 @@ import (
 
 // diskAnalyticsState 承载空间分析进阶能力（重复大文件 / 扩展名聚合 / 空间增长 Diff / 报告导出 / 主动查锁栏）状态。
 type diskAnalyticsState struct {
-	DiskDupTreeID   string
-	DiskDupTreeRev  uint64
-	DiskDupMinBytes int64
-	DiskDupScanning bool
-	DiskDupScanned  bool
-	DiskDupGroups   []disklens.DuplicateGroup
-	DiskDupErr      string
-	DiskDupRunner   uistore.LatestRunner
+	DiskDupTree      *disklens.ScanTree
+	DiskDupScanGen   uint64
+	DiskDupWSGen     uint64
+	DiskDupTreeID    string
+	DiskDupTreeRev   uint64
+	DiskDupMinBytes  int64
+	DiskDupScanning  bool
+	DiskDupScanned   bool
+	DiskDupGroups    []disklens.DuplicateGroup
+	DiskDupErr       string
+	DiskDupRunner    uistore.LatestRunner
+	findDuplicatesFn func(context.Context, *disklens.ScanTree, int64, int) ([]disklens.DuplicateGroup, error)
 
+	DiskExtTree      *disklens.ScanTree
+	DiskExtScanGen   uint64
+	DiskExtWSGen     uint64
 	DiskExtTreeID    string
 	DiskExtTreeRev   uint64
 	DiskExtComputing bool
 	DiskExtItems     []disklens.ExtBreakdown
 	DiskExtRunner    uistore.LatestRunner
 
+	DiskGrowthTree       *disklens.ScanTree
+	DiskGrowthScanGen    uint64
+	DiskGrowthWSGen      uint64
 	DiskGrowthTrackedKey string
 	DiskGrowthTargetID   string
 	DiskGrowthLoading    bool
@@ -52,14 +62,81 @@ func (m *Module) ensureAnalytics() *diskAnalyticsState {
 	return &m.analytics
 }
 
+func (m *Module) invalidateDuplicateCacheLocked() {
+	st := m.ensureAnalytics()
+	st.DiskDupRunner.Cancel()
+	st.DiskDupTree = nil
+	st.DiskDupScanGen = 0
+	st.DiskDupWSGen = 0
+	st.DiskDupTreeID = ""
+	st.DiskDupTreeRev = 0
+	st.DiskDupScanning = false
+	st.DiskDupScanned = false
+	st.DiskDupGroups = nil
+	st.DiskDupErr = ""
+}
+
+func (m *Module) invalidateExtCacheLocked() {
+	st := m.ensureAnalytics()
+	st.DiskExtRunner.Cancel()
+	st.DiskExtTree = nil
+	st.DiskExtScanGen = 0
+	st.DiskExtWSGen = 0
+	st.DiskExtTreeID = ""
+	st.DiskExtTreeRev = 0
+	st.DiskExtComputing = false
+	st.DiskExtItems = nil
+}
+
+func (m *Module) invalidateAnalyticsForTreeChangeLocked() {
+	m.invalidateDuplicateCacheLocked()
+	m.invalidateExtCacheLocked()
+	st := m.ensureAnalytics()
+	st.DiskGrowthRunner.Cancel()
+	st.DiskGrowthTree = nil
+	st.DiskGrowthScanGen = 0
+	st.DiskGrowthWSGen = 0
+	st.DiskGrowthTrackedKey = ""
+	st.DiskGrowthTargetID = ""
+	st.DiskGrowthLoading = false
+}
+
+func (m *Module) duplicateCacheMatchesTree(tree *disklens.ScanTree) bool {
+	if tree == nil {
+		return false
+	}
+	st := m.ensureAnalytics()
+	return st.DiskDupTree == tree &&
+		st.DiskDupScanGen == tree.ScanGen &&
+		st.DiskDupWSGen == m.diskWS.ScanGen &&
+		st.DiskDupTreeID == tree.Target.ID &&
+		st.DiskDupTreeRev == tree.Revision
+}
+
+func (m *Module) extCacheMatchesTree(tree *disklens.ScanTree) bool {
+	if tree == nil {
+		return false
+	}
+	st := m.ensureAnalytics()
+	return st.DiskExtTree == tree &&
+		st.DiskExtScanGen == tree.ScanGen &&
+		st.DiskExtWSGen == m.diskWS.ScanGen &&
+		st.DiskExtTreeID == tree.Target.ID &&
+		st.DiskExtTreeRev == tree.Revision
+}
+
 func (m *Module) ensureDiskExtComputed(tree *disklens.ScanTree) {
 	if tree == nil || len(tree.Nodes) == 0 {
 		return
 	}
 	st := m.ensureAnalytics()
-	if st.DiskExtTreeID == tree.Target.ID && st.DiskExtTreeRev == tree.Revision && (len(st.DiskExtItems) > 0 || st.DiskExtComputing) {
+	if m.extCacheMatchesTree(tree) && (len(st.DiskExtItems) > 0 || st.DiskExtComputing) {
 		return
 	}
+	m.invalidateExtCacheLocked()
+	st.DiskExtTree = tree
+	st.DiskExtScanGen = tree.ScanGen
+	st.DiskExtWSGen = m.diskWS.ScanGen
 	st.DiskExtTreeID = tree.Target.ID
 	st.DiskExtTreeRev = tree.Revision
 	if m.isDemo() {
@@ -69,16 +146,23 @@ func (m *Module) ensureDiskExtComputed(tree *disklens.ScanTree) {
 	}
 	st.DiskExtComputing = true
 	treeRef := tree
+	treeScanGen := tree.ScanGen
+	wsScanGen := m.diskWS.ScanGen
+	treeRev := tree.Revision
 	uistore.RunLatest(
 		&st.DiskExtRunner,
 		context.Background(),
 		m.updateUI,
-		func(_ context.Context) []disklens.ExtBreakdown {
-			return disklens.AggregateByExtension(treeRef, 30)
+		func(ctx context.Context) []disklens.ExtBreakdown {
+			return disklens.AggregateByExtensionContext(ctx, treeRef, 30)
 		},
 		func(items []disklens.ExtBreakdown) {
+			if m.diskWS.ActiveTree != treeRef || treeRef.ScanGen != treeScanGen || m.diskWS.ScanGen != wsScanGen || treeRef.Revision != treeRev || !m.extCacheMatchesTree(treeRef) {
+				return
+			}
 			st.DiskExtComputing = false
 			st.DiskExtItems = items
+			m.analyticsRev.Bump()
 		},
 	)
 }
@@ -88,9 +172,10 @@ func (m *Module) ensureDiskDuplicatesLoaded(tree *disklens.ScanTree) {
 		return
 	}
 	st := m.ensureAnalytics()
-	if st.DiskDupTreeID == tree.Target.ID && st.DiskDupTreeRev == tree.Revision && (st.DiskDupScanned || st.DiskDupScanning) {
+	if m.duplicateCacheMatchesTree(tree) && (st.DiskDupScanned || st.DiskDupScanning) {
 		return
 	}
+	m.invalidateDuplicateCacheLocked()
 	m.RunDuplicateScanAsync(tree)
 }
 
@@ -100,8 +185,12 @@ func (m *Module) RunDuplicateScanAsync(tree *disklens.ScanTree) {
 		return
 	}
 	st := m.ensureAnalytics()
+	st.DiskDupTree = tree
+	st.DiskDupScanGen = tree.ScanGen
+	st.DiskDupWSGen = m.diskWS.ScanGen
 	st.DiskDupTreeID = tree.Target.ID
 	st.DiskDupTreeRev = tree.Revision
+	st.DiskDupGroups = nil
 	st.DiskDupErr = ""
 
 	if m.isDemo() {
@@ -115,6 +204,13 @@ func (m *Module) RunDuplicateScanAsync(tree *disklens.ScanTree) {
 	st.DiskDupScanned = false
 	minBytes := st.DiskDupMinBytes
 	treeRef := tree
+	treeScanGen := tree.ScanGen
+	wsScanGen := m.diskWS.ScanGen
+	treeRev := tree.Revision
+	findFn := st.findDuplicatesFn
+	if findFn == nil {
+		findFn = disklens.FindDuplicateFiles
+	}
 	type dupRes struct {
 		groups []disklens.DuplicateGroup
 		err    error
@@ -124,18 +220,69 @@ func (m *Module) RunDuplicateScanAsync(tree *disklens.ScanTree) {
 		context.Background(),
 		m.updateUI,
 		func(ctx context.Context) dupRes {
-			groups, err := disklens.FindDuplicateFiles(ctx, treeRef, minBytes, 200)
+			groups, err := findFn(ctx, treeRef, minBytes, 200)
 			return dupRes{groups: groups, err: err}
 		},
 		func(res dupRes) {
+			if m.diskWS.ActiveTree != treeRef || treeRef.ScanGen != treeScanGen || m.diskWS.ScanGen != wsScanGen || treeRef.Revision != treeRev || !m.duplicateCacheMatchesTree(treeRef) {
+				return
+			}
 			st.DiskDupScanning = false
 			st.DiskDupScanned = true
 			st.DiskDupGroups = res.groups
 			if res.err != nil && res.err != context.Canceled {
 				st.DiskDupErr = res.err.Error()
 			}
+			m.analyticsRev.Bump()
 		},
 	)
+}
+
+func (m *Module) verifyDuplicateFileAction(expectedTree *disklens.ScanTree, expectedTreeGen, expectedWSGen uint64, f disklens.DuplicateFile) (*disklens.ScanTree, bool) {
+	cur := m.diskWS.ActiveTree
+	if cur == nil || expectedTree == nil || cur != expectedTree || cur.ScanGen != expectedTreeGen || m.diskWS.ScanGen != expectedWSGen || !m.duplicateCacheMatchesTree(cur) || !disklens.VerifyDuplicateFileNode(cur, f) {
+		m.invalidateDuplicateCacheLocked()
+		m.analyticsRev.Bump()
+		m.toast(i18n.T("t_sysops_disk_dup_title"), i18n.T("t_sysops_disk_dup_stale_hint"), "warning")
+		return nil, false
+	}
+	return cur, true
+}
+
+// LocateDuplicateFile 在校验扫描代次、活动树身份与节点路径/文件身份一致后再定位到目录树。
+func (m *Module) LocateDuplicateFile(expectedTree *disklens.ScanTree, expectedTreeGen, expectedWSGen uint64, f disklens.DuplicateFile) bool {
+	if _, ok := m.verifyDuplicateFileAction(expectedTree, expectedTreeGen, expectedWSGen, f); !ok {
+		return false
+	}
+	m.LocateNodeInTree(f.NodeIdx)
+	m.headerRev.Bump()
+	m.contentRev.Bump()
+	return true
+}
+
+// InspectDuplicateFileLock 在校验查重条目未失效后再打开文件占用检测弹窗。
+func (m *Module) InspectDuplicateFileLock(expectedTree *disklens.ScanTree, expectedTreeGen, expectedWSGen uint64, f disklens.DuplicateFile) bool {
+	tree, ok := m.verifyDuplicateFileAction(expectedTree, expectedTreeGen, expectedWSGen, f)
+	if !ok {
+		return false
+	}
+	lockPath := tree.FullPath(f.NodeIdx)
+	if tree.Target.Kind == disklens.TargetWSL && tree.Target.Distro != "" {
+		lockPath = disklens.WSLPathToUNC(tree.Target.Distro, lockPath)
+	}
+	m.openFileLock(host.FileLockSpec{Path: lockPath, Operation: "inspect"})
+	return true
+}
+
+// OpenDuplicateDeleteModal 在校验扫描代次、活动树身份与节点路径/文件身份一致后再打开回收/删除确认弹窗。
+func (m *Module) OpenDuplicateDeleteModal(expectedTree *disklens.ScanTree, expectedTreeGen, expectedWSGen uint64, f disklens.DuplicateFile, permanent bool) bool {
+	tree, ok := m.verifyDuplicateFileAction(expectedTree, expectedTreeGen, expectedWSGen, f)
+	if !ok {
+		return false
+	}
+	m.openDiskDeleteFromTree(tree, []uint32{f.NodeIdx}, permanent)
+	m.modalRev.Bump()
+	return true
 }
 
 // StopDuplicateScan 取消在途重复文件哈希扫描。
@@ -146,19 +293,56 @@ func (m *Module) StopDuplicateScan() {
 }
 
 func buildDemoDuplicateGroups(tree *disklens.ScanTree) []disklens.DuplicateGroup {
-	var firstIdx, secondIdx uint32
+	firstFile := disklens.DuplicateFile{
+		Name: "qwen2.5-coder-7b.gguf",
+		Path: `C:\Users\demo\.ollama\models\blobs\qwen2.5-coder-7b.gguf`,
+	}
+	secondFile := disklens.DuplicateFile{
+		Name: "qwen2.5-coder-7b.gguf",
+		Path: `C:\Users\demo\Downloads\qwen2.5-coder-7b.gguf`,
+	}
+	groupSize := int64(1850 * 1024 * 1024)
 	if tree != nil && len(tree.TopFiles) >= 2 {
-		firstIdx = tree.TopFiles[0].NodeIdx
-		secondIdx = tree.TopFiles[1].NodeIdx
+		f0 := tree.TopFiles[0]
+		f1 := tree.TopFiles[1]
+		if f0.NodeIdx > 0 && int(f0.NodeIdx) < len(tree.Nodes) {
+			nd0 := tree.Nodes[f0.NodeIdx]
+			id0, _ := tree.NodeIdentity(f0.NodeIdx)
+			firstFile = disklens.DuplicateFile{
+				NodeIdx:   f0.NodeIdx,
+				Name:      tree.NodeName(f0.NodeIdx),
+				Path:      tree.FullPath(f0.NodeIdx),
+				SizeBytes: nd0.LogicalSize,
+				AllocSize: nd0.AllocSize,
+				ModTime:   nd0.ModTime,
+				Identity:  id0,
+			}
+			if nd0.LogicalSize > 0 {
+				groupSize = nd0.LogicalSize
+			}
+		}
+		if f1.NodeIdx > 0 && int(f1.NodeIdx) < len(tree.Nodes) {
+			nd1 := tree.Nodes[f1.NodeIdx]
+			id1, _ := tree.NodeIdentity(f1.NodeIdx)
+			secondFile = disklens.DuplicateFile{
+				NodeIdx:   f1.NodeIdx,
+				Name:      tree.NodeName(f1.NodeIdx),
+				Path:      tree.FullPath(f1.NodeIdx),
+				SizeBytes: nd1.LogicalSize,
+				AllocSize: nd1.AllocSize,
+				ModTime:   nd1.ModTime,
+				Identity:  id1,
+			}
+		}
 	}
 	return []disklens.DuplicateGroup{
 		{
 			Hash:        "9a4f8b2c1d3e5f708192a3b4c5d6e7f89a4f8b2c1d3e5f708192a3b4c5d6e7f8",
-			SizeBytes:   1850 * 1024 * 1024,
-			WastedBytes: 1850 * 1024 * 1024,
+			SizeBytes:   groupSize,
+			WastedBytes: groupSize,
 			Files: []disklens.DuplicateFile{
-				{NodeIdx: firstIdx, Name: "qwen2.5-coder-7b.gguf", Path: `C:\Users\demo\.ollama\models\blobs\qwen2.5-coder-7b.gguf`},
-				{NodeIdx: secondIdx, Name: "qwen2.5-coder-7b.gguf", Path: `C:\Users\demo\Downloads\qwen2.5-coder-7b.gguf`},
+				firstFile,
+				secondFile,
 			},
 		},
 		{
@@ -175,14 +359,17 @@ func buildDemoDuplicateGroups(tree *disklens.ScanTree) []disklens.DuplicateGroup
 }
 
 func (m *Module) ensureDiskGrowthTracked(tree *disklens.ScanTree) {
-	if tree == nil || len(tree.Nodes) == 0 {
+	if m.shuttingDown.Load() || tree == nil || len(tree.Nodes) == 0 {
 		return
 	}
 	st := m.ensureAnalytics()
-	trackKey := fmt.Sprintf("%s|%d|%d", tree.Target.ID, tree.ScannedAt.UnixNano(), tree.Revision)
-	if st.DiskGrowthTrackedKey == trackKey {
+	trackKey := fmt.Sprintf("%s|%d|%d|%d|%d", tree.Target.ID, tree.ScanGen, m.diskWS.ScanGen, tree.ScannedAt.UnixNano(), tree.Revision)
+	if st.DiskGrowthTree == tree && st.DiskGrowthScanGen == tree.ScanGen && st.DiskGrowthWSGen == m.diskWS.ScanGen && st.DiskGrowthTrackedKey == trackKey {
 		return
 	}
+	st.DiskGrowthTree = tree
+	st.DiskGrowthScanGen = tree.ScanGen
+	st.DiskGrowthWSGen = m.diskWS.ScanGen
 	st.DiskGrowthTrackedKey = trackKey
 	st.DiskGrowthTargetID = tree.Target.ID
 
@@ -215,15 +402,22 @@ func (m *Module) ensureDiskGrowthTracked(tree *disklens.ScanTree) {
 	}
 	st.DiskGrowthLoading = true
 	treeRef := tree
+	treeScanGen := tree.ScanGen
+	wsScanGen := m.diskWS.ScanGen
 	targetID := strings.TrimSpace(tree.Target.ID)
 	if targetID == "" {
 		targetID = tree.RootPrefix
 	}
+	m.diskWS.growthWG.Add(1)
 	uistore.RunLatest(
 		&st.DiskGrowthRunner,
 		context.Background(),
 		m.updateUI,
-		func(_ context.Context) disklens.GrowthDiffReport {
+		func(ctx context.Context) disklens.GrowthDiffReport {
+			defer m.diskWS.growthWG.Done()
+			if ctx.Err() != nil {
+				return disklens.GrowthDiffReport{}
+			}
 			_, _ = disklens.SaveScanSummarySnapshot(dataDir, treeRef)
 			hist, err := disklens.LoadScanGrowthHistory(dataDir, targetID)
 			if err != nil || hist == nil || hist.Latest == nil {
@@ -232,8 +426,12 @@ func (m *Module) ensureDiskGrowthTracked(tree *disklens.ScanTree) {
 			return disklens.DiffScanSummaries(hist.Previous, hist.Latest, 30)
 		},
 		func(rep disklens.GrowthDiffReport) {
+			if m.diskWS.ActiveTree != treeRef || st.DiskGrowthTree != treeRef || st.DiskGrowthScanGen != treeScanGen || st.DiskGrowthWSGen != wsScanGen {
+				return
+			}
 			st.DiskGrowthLoading = false
 			st.DiskGrowthReport = rep
+			m.analyticsRev.Bump()
 		},
 	)
 }
@@ -433,7 +631,12 @@ func (m *Module) renderDiskDuplicatesTab(p uikit.Palette) {
 	st := m.ensureAnalytics()
 
 	type dupHeaderKey struct {
+		treePtr    *disklens.ScanTree
+		treeID     string
+		treeGen    uint64
+		wsGen      uint64
 		scanning   bool
+		scanned    bool
 		groupCount int
 		minBytes   int64
 		dupErr     string
@@ -443,12 +646,21 @@ func (m *Module) renderDiskDuplicatesTab(p uikit.Palette) {
 	readDupKey := func() dupHeaderKey {
 		m.analyticsRev.Track()
 		m.contentRev.Track()
-		var rev uint64
-		if m.diskWS.ActiveTree != nil {
-			rev = m.diskWS.ActiveTree.Revision
+		tree := m.diskWS.ActiveTree
+		var id string
+		var treeGen, rev uint64
+		if tree != nil {
+			id = tree.Target.ID
+			treeGen = tree.ScanGen
+			rev = tree.Revision
 		}
 		return dupHeaderKey{
+			treePtr:    tree,
+			treeID:     id,
+			treeGen:    treeGen,
+			wsGen:      m.diskWS.ScanGen,
 			scanning:   st.DiskDupScanning,
+			scanned:    st.DiskDupScanned,
 			groupCount: len(st.DiskDupGroups),
 			minBytes:   st.DiskDupMinBytes,
 			dupErr:     st.DiskDupErr,
@@ -526,7 +738,11 @@ func (m *Module) renderDiskDuplicatesTab(p uikit.Palette) {
 			ui.Column().Selectable().Style(style.Width(style.Fill), style.Gap(8), style.Padding(10, 12)).Children(func() {
 				ui.DynamicOn(readDupKey, func(dk dupHeaderKey) {
 					tree := m.diskWS.ActiveTree
-					if dk.scanning && len(st.DiskDupGroups) == 0 {
+					if tree != nil {
+						m.ensureDiskDuplicatesLoaded(tree)
+					}
+					cacheValid := tree != nil && m.duplicateCacheMatchesTree(tree)
+					if (dk.scanning || !cacheValid) && len(st.DiskDupGroups) == 0 {
 						ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.Center), style.Padding(28), style.Gap(8)).Children(func() {
 							ui.Icon(uikit.IconRefresh).Style(uikit.SizeAttr(24, 24), style.TextColor(p.Accent))
 							ui.Text(i18n.T("t_sysops_disk_dup_scanning")).Style(style.FontSize(p.FS(13)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
@@ -535,13 +751,17 @@ func (m *Module) renderDiskDuplicatesTab(p uikit.Palette) {
 						return
 					}
 
-					if len(st.DiskDupGroups) == 0 {
+					if !cacheValid || len(st.DiskDupGroups) == 0 {
 						ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.Center), style.Padding(28), style.Gap(8)).Children(func() {
 							ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(24, 24), style.TextColor(p.Success))
 							ui.Text(i18n.T("t_sysops_disk_dup_empty")).Style(style.FontSize(p.FS(13)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
 						})
 						return
 					}
+
+					snapTree := st.DiskDupTree
+					snapTreeGen := st.DiskDupScanGen
+					snapWSGen := st.DiskDupWSGen
 
 					ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
 						for gIdx, grp := range st.DiskDupGroups {
@@ -569,23 +789,16 @@ func (m *Module) renderDiskDuplicatesTab(p uikit.Palette) {
 									ui.Row().Key(fk).Style(style.Width(style.Fill), style.Padding(5, 8), style.Gap(8), style.Radius(7), style.Align(style.Center), style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Divider)).Children(func() {
 										ui.Icon(uikit.IconFile).Style(uikit.SizeAttr(13, 13), style.TextColor(p.TextSecondary), style.NoShrink(true))
 										ui.Text(fileItem.Path).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
-										if tree != nil && fileItem.NodeIdx > 0 && int(fileItem.NodeIdx) < len(tree.Nodes) {
+										if disklens.VerifyDuplicateFileNode(tree, fileItem) {
 											uikit.RenderPillButton(p, fk+"-loc", uikit.IconSearch, i18n.T("t_disk_action_locate_tree"), false, func() {
-												m.LocateNodeInTree(fileItem.NodeIdx)
-												m.headerRev.Bump()
-												m.contentRev.Bump()
+												m.LocateDuplicateFile(snapTree, snapTreeGen, snapWSGen, fileItem)
 											})
 											uikit.RenderPillButton(p, fk+"-lock", uikit.IconKey, i18n.T("t_sysops_disk_btn_check_lock"), false, func() {
-												lockPath := fileItem.Path
-												if tree.Target.Kind == disklens.TargetWSL && tree.Target.Distro != "" {
-													lockPath = disklens.WSLPathToUNC(tree.Target.Distro, lockPath)
-												}
-												m.openFileLock(host.FileLockSpec{Path: lockPath, Operation: "inspect"})
+												m.InspectDuplicateFileLock(snapTree, snapTreeGen, snapWSGen, fileItem)
 											})
 											if tree.Target.Kind != disklens.TargetWSL {
 												uikit.RenderDangerAction(p, fk+"-del", uikit.IconTrash, i18n.T("t_disk_action_recycle"), func() {
-													m.OpenDeleteModal(fileItem.NodeIdx, false)
-													m.modalRev.Bump()
+													m.OpenDuplicateDeleteModal(snapTree, snapTreeGen, snapWSGen, fileItem, false)
 												})
 											}
 										}
@@ -616,6 +829,9 @@ func (m *Module) renderDiskExtensionsTab(p uikit.Palette) {
 		})
 
 		type extBodyKey struct {
+			treePtr   *disklens.ScanTree
+			treeGen   uint64
+			wsGen     uint64
 			computing bool
 			count     int
 			treeID    string
@@ -628,13 +844,18 @@ func (m *Module) renderDiskExtensionsTab(p uikit.Palette) {
 				ui.DynamicOn(func() extBodyKey {
 					m.analyticsRev.Track()
 					m.contentRev.Track()
+					tree := m.diskWS.ActiveTree
 					var id string
-					var rev uint64
-					if m.diskWS.ActiveTree != nil {
-						id = m.diskWS.ActiveTree.Target.ID
-						rev = m.diskWS.ActiveTree.Revision
+					var treeGen, rev uint64
+					if tree != nil {
+						id = tree.Target.ID
+						treeGen = tree.ScanGen
+						rev = tree.Revision
 					}
 					return extBodyKey{
+						treePtr:   tree,
+						treeGen:   treeGen,
+						wsGen:     m.diskWS.ScanGen,
 						computing: st.DiskExtComputing,
 						count:     len(st.DiskExtItems),
 						treeID:    id,
@@ -699,6 +920,9 @@ func (m *Module) renderDiskGrowthDiffTab(p uikit.Palette) {
 	st := m.ensureAnalytics()
 
 	type growthBodyKey struct {
+		treePtr     *disklens.ScanTree
+		treeGen     uint64
+		wsGen       uint64
 		trackedKey  string
 		loading     bool
 		hasPrevious bool
@@ -714,7 +938,15 @@ func (m *Module) renderDiskGrowthDiffTab(p uikit.Palette) {
 				m.analyticsRev.Track()
 				m.contentRev.Track()
 				rep := st.DiskGrowthReport
+				tree := m.diskWS.ActiveTree
+				var treeGen uint64
+				if tree != nil {
+					treeGen = tree.ScanGen
+				}
 				return growthBodyKey{
+					treePtr:     tree,
+					treeGen:     treeGen,
+					wsGen:       m.diskWS.ScanGen,
 					trackedKey:  st.DiskGrowthTrackedKey,
 					loading:     st.DiskGrowthLoading,
 					hasPrevious: rep.HasPrevious,

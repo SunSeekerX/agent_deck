@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // completeBodyWriter 逐条提取源正文，不经过 UI 的工具输出或思考块预览。
@@ -251,13 +253,8 @@ func (w *completeBodyWriter) jsonBytes(raw []byte) error {
 	return nil
 }
 
-func (w *completeBodyWriter) jsonFile(path string, multiple bool) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	br := acquireBufioReader(f)
+func (w *completeBodyWriter) jsonReader(r io.Reader, path string, multiple bool) error {
+	br := acquireBufioReader(r)
 	defer releaseBufioReader(br)
 	decoder := json.NewDecoder(br)
 	decoder.UseNumber()
@@ -283,6 +280,29 @@ func (w *completeBodyWriter) jsonFile(path string, multiple bool) error {
 	}
 }
 
+func (w *completeBodyWriter) jsonFile(path string, multiple bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return w.jsonReader(f, path, multiple)
+}
+
+func (w *completeBodyWriter) zstdJSONFile(path string, multiple bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	dec, err := zstd.NewReader(f)
+	if err != nil {
+		return fmt.Errorf("open zstd session source %s: %w", path, err)
+	}
+	defer dec.Close()
+	return w.jsonReader(dec, path, multiple)
+}
+
 func extractCompleteBodyText(meta SessionMeta) (string, error) {
 	var out completeBodyWriter
 	if dbPath, id, ok := parseCursorVSCDBSource(meta.SourcePath, meta.SessionID); ok {
@@ -292,10 +312,18 @@ func extractCompleteBodyText(meta SessionMeta) (string, error) {
 	if dbPath, id, ok := parseOpenCodeSQLiteSource(meta.SourcePath, meta.SessionID); ok {
 		var err error
 		switch meta.AgentID {
-		case opencodeAgentID:
+		case opencodeAgentID, "kilo_cli", "mimo_code", "zcode":
 			err = out.openCodeSQLite(dbPath, id)
 		case "hermes":
 			err = out.hermesSQLite(dbPath, id)
+		case "goose":
+			err = out.gooseSQLite(dbPath, id)
+		case "crush":
+			err = out.crushSQLite(dbPath, id)
+		case "mcode":
+			err = out.mcodeSQLite(dbPath, id)
+		case "zed":
+			err = out.zedSQLite(dbPath, id)
 		default:
 			err = fmt.Errorf("unsupported complete SQLite session source: %s", meta.AgentID)
 		}
@@ -310,6 +338,10 @@ func extractCompleteBodyText(meta SessionMeta) (string, error) {
 		return out.String(), err
 	}
 	path := meta.SourcePath
+	if meta.AgentID == "mistral_vibe" && strings.EqualFold(filepath.Base(path), "meta.json") {
+		err := out.mistralVibeFiles(path)
+		return out.String(), err
+	}
 	if meta.AgentID == grokAgentID || meta.AgentID == "grokbuild" {
 		path = filepath.Join(filepath.Dir(path), "chat_history.jsonl")
 	}
@@ -319,6 +351,9 @@ func extractCompleteBodyText(meta SessionMeta) (string, error) {
 		return out.String(), err
 	case ".json", ".chat":
 		err := out.jsonFile(path, false)
+		return out.String(), err
+	case ".zstd":
+		err := out.zstdJSONFile(path, true)
 		return out.String(), err
 	}
 	// Aider 的共享 Markdown 按会话分段；纯文本解析器的正文没有工具预览裁剪。
@@ -397,6 +432,9 @@ func (w *completeBodyWriter) openCodeSQLite(path, sessionID string) error {
 		return err
 	}
 	if hasParts {
+		if !v2 && !sqliteColumnExists(db, partTable, "session_id") {
+			return w.jsonRows(db, "SELECT data FROM "+partTable+" WHERE message_id IN (SELECT id FROM "+messageTable+" WHERE session_id=?) ORDER BY rowid", sessionID)
+		}
 		return w.jsonRows(db, "SELECT data FROM "+partTable+" WHERE session_id=? ORDER BY rowid", sessionID)
 	}
 	return nil
@@ -433,6 +471,140 @@ func (w *completeBodyWriter) hermesSQLite(path, sessionID string) error {
 		}
 	}
 	return rows.Err()
+}
+
+func (w *completeBodyWriter) jsonOrTextRows(db *sql.DB, query string, args ...any) (int, error) {
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return count, err
+		}
+		count++
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 {
+			continue
+		}
+		if trimmed[0] == '{' || trimmed[0] == '[' {
+			if err := w.jsonBytes(trimmed); err != nil {
+				return count, fmt.Errorf("parse SQLite session body: %w", err)
+			}
+		} else {
+			w.text(string(trimmed))
+		}
+	}
+	return count, rows.Err()
+}
+
+func (w *completeBodyWriter) gooseSQLite(path, sessionID string) error {
+	db, err := openSQLiteReadOnly(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	hasMessages, err := completeBodyTableExists(db, "messages")
+	if err != nil || !hasMessages {
+		return err
+	}
+	_, err = w.jsonOrTextRows(db, `SELECT COALESCE(content_json,'') FROM messages WHERE session_id=? ORDER BY rowid`, sessionID)
+	return err
+}
+
+func (w *completeBodyWriter) crushSQLite(path, sessionID string) error {
+	db, err := openSQLiteReadOnly(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	hasMessages, err := completeBodyTableExists(db, "messages")
+	if err != nil || !hasMessages {
+		return err
+	}
+	_, err = w.jsonOrTextRows(db, `SELECT COALESCE(parts,'') FROM messages WHERE session_id=? ORDER BY rowid`, sessionID)
+	return err
+}
+
+func (w *completeBodyWriter) mcodeSQLite(path, sessionID string) error {
+	db, err := openSQLiteReadOnly(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	hasRows, err := completeBodyTableExists(db, "local_runtime_message_rows")
+	if err != nil {
+		return err
+	}
+	if hasRows {
+		n, qerr := w.jsonOrTextRows(db, `SELECT COALESCE(data_json,'') FROM local_runtime_message_rows WHERE session_id=? ORDER BY id`, sessionID)
+		if qerr != nil {
+			return qerr
+		}
+		if n > 0 {
+			return nil
+		}
+	}
+	hasDisplay, err := completeBodyTableExists(db, "local_runtime_messages")
+	if err != nil || !hasDisplay {
+		return err
+	}
+	_, err = w.jsonOrTextRows(db, `SELECT COALESCE(display_messages_json,'') FROM local_runtime_messages WHERE session_id=?`, sessionID)
+	return err
+}
+
+func (w *completeBodyWriter) zedSQLite(path, sessionID string) error {
+	db, err := openSQLiteReadOnly(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	query := `SELECT COALESCE(data_type,''), data FROM threads WHERE id=?`
+	if !sqliteColumnExists(db, "threads", "data_type") {
+		query = `SELECT '', data FROM threads WHERE id=?`
+	}
+	var (
+		dataType string
+		raw      []byte
+	)
+	if err := db.QueryRow(query, sessionID).Scan(&dataType, &raw); err != nil {
+		return err
+	}
+	payload := raw
+	if strings.EqualFold(strings.TrimSpace(dataType), "zstd") || hasZstdMagic(raw) {
+		decompressed, derr := decompressZstdBytes(raw)
+		if derr != nil {
+			return fmt.Errorf("decompress Zed SQLite body: %w", derr)
+		}
+		payload = decompressed
+	}
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	return w.jsonBytes(trimmed)
+}
+
+func (w *completeBodyWriter) mistralVibeFiles(metaPath string) error {
+	if err := w.jsonFile(metaPath, false); err != nil {
+		return err
+	}
+	dir := filepath.Dir(metaPath)
+	msgPath := filepath.Join(dir, "messages.jsonl")
+	if info, err := os.Stat(msgPath); err == nil && !info.IsDir() {
+		if err := w.jsonFile(msgPath, true); err != nil {
+			return err
+		}
+	}
+	for _, lf := range listMistralVibeLogFiles(dir) {
+		if err := w.jsonFile(lf, true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (w *completeBodyWriter) cursorStoreSQLite(path string) error {

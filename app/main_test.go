@@ -52,6 +52,29 @@ func TestDetectDevModeFromBuildFlag(t *testing.T) {
 	}
 }
 
+func TestParseOpenPathsFromArgs(t *testing.T) {
+	// 1. Direct positional files dragged onto agent_deck.exe
+	got := parseOpenPathsFromArgs([]string{`D:\proj\a.go`, `D:\proj\b.ts`})
+	if len(got) != 2 || got[0] != `D:\proj\a.go` || got[1] != `D:\proj\b.ts` {
+		t.Fatalf("unexpected direct positional paths: %+v", got)
+	}
+	// 2. 'open' subcommand with multiple files
+	got = parseOpenPathsFromArgs([]string{"open", `a.go:12:3`, `b.go`})
+	if len(got) != 2 || got[0] != `a.go:12:3` || got[1] != `b.go` {
+		t.Fatalf("unexpected open subcommand paths: %+v", got)
+	}
+	// 3. Value-taking flags and import URIs must NOT be captured as file paths
+	got = parseOpenPathsFromArgs([]string{"--module", "settings", "--theme", "dark", "agentdeck://import?x=1"})
+	if len(got) != 0 {
+		t.Fatalf("expected flags/URIs to produce 0 paths, got %+v", got)
+	}
+	// 4. --open-file combined with trailing positional file
+	got = parseOpenPathsFromArgs([]string{"--open-file", `first.go`, `second.go`})
+	if len(got) != 2 || got[0] != "first.go" || got[1] != "second.go" {
+		t.Fatalf("unexpected mixed flag + positional paths: %+v", got)
+	}
+}
+
 func TestRunNotifyCLISourceEventAndStdinEnrichment(t *testing.T) {
 	type notifyBody struct {
 		Title string `json:"title"`
@@ -574,5 +597,25 @@ func TestForwardedFilePathUsesLaunchingDirectory(t *testing.T) {
 	}
 	if got := resolveLaunchFileSpec(want, t.TempDir()); got != want {
 		t.Fatalf("absolute file spec changed: %s", got)
+	}
+}
+
+func TestLaunchPathsPreserveWSLCaseSensitivity(t *testing.T) {
+	// WSL paths are case-sensitive Linux paths: A.go and a.go MUST both survive deduplication (#16).
+	wslUpper := `\\wsl.localhost\Ubuntu\home\dev\A.go`
+	wslLower := `\\wsl.localhost\Ubuntu\home\dev\a.go`
+	got := parseOpenPathsFromArgs([]string{"open", wslUpper, wslLower})
+	if len(got) != 2 {
+		t.Fatalf("expected both case-distinct WSL paths preserved, got %+v", got)
+	}
+	gotPos := collectPositionalLaunchPaths([]string{wslUpper, wslLower})
+	if len(gotPos) != 2 {
+		t.Fatalf("expected collectPositionalLaunchPaths to preserve both WSL paths, got %+v", gotPos)
+	}
+
+	// Exact duplicate WSL path still deduplicates; Windows drive path deduplicates case-insensitively.
+	gotDup := parseOpenPathsFromArgs([]string{wslUpper, wslUpper, `D:\Proj\Main.go`, `d:\proj\main.go`})
+	if len(gotDup) != 2 {
+		t.Fatalf("expected duplicate WSL & case-insensitive Windows drive dedupe to 2 items, got %+v", gotDup)
 	}
 }

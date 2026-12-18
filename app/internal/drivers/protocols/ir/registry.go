@@ -42,11 +42,19 @@ func (r *Registry) Register(c Codec) {
 	r.codecs[id] = c
 }
 
+func normalizeProtocolID(id ProtocolID) ProtocolID {
+	if id == "kiro" {
+		return ProtocolKiroEventStream
+	}
+	return id
+}
+
 // Get 按协议 ID 查询已注册驱动。
 func (r *Registry) Get(id ProtocolID) (Codec, bool) {
 	if r == nil || id == "" {
 		return nil, false
 	}
+	id = normalizeProtocolID(id)
 	r.mu.RLock()
 	c, ok := r.codecs[id]
 	r.mu.RUnlock()
@@ -80,6 +88,8 @@ func (r *Registry) MatchInbound(method, subPath string, query url.Values) (Inbou
 
 // SameFamily 判断两个协议 ID 是否同属一个原生线协议族（可走同协议 Fast-Path）。
 func (r *Registry) SameFamily(a, b ProtocolID) bool {
+	a = normalizeProtocolID(a)
+	b = normalizeProtocolID(b)
 	if a == b {
 		return true
 	}

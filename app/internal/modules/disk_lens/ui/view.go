@@ -252,6 +252,32 @@ func (m *Module) renderDiskModule(p uikit.Palette) {
 				}
 			})
 
+			// 后台非阻塞删除实时进度条：仅随任务启停/模式/任务序号/语种重建外壳，
+			// 65ms 实时进度刷新仅更新响应式文本与底部 3.5px 进度条，绝不销毁重建「取消删除」按钮导致点击丢失。
+			type diskDeleteBannerShellKey struct {
+				active    bool
+				permanent bool
+				jobSeq    uint64
+				locale    string
+			}
+			ui.DynamicOn(func() diskDeleteBannerShellKey {
+				m.headerRev.Track()
+				dj := &m.diskWS.DeleteJob
+				if !dj.Active {
+					return diskDeleteBannerShellKey{}
+				}
+				return diskDeleteBannerShellKey{
+					active:    true,
+					permanent: dj.Permanent,
+					jobSeq:    dj.JobSeq,
+					locale:    m.effectiveLocale(),
+				}
+			}, func(dk diskDeleteBannerShellKey) {
+				if dk.active {
+					m.renderDiskDeletingBanner(p)
+				}
+			})
+
 			// 主动查锁输入条（独立 Show，避免打字期间被扫描或列表选择打断失焦）
 			ui.Show(func() bool {
 				m.headerRev.Track()
@@ -262,11 +288,11 @@ func (m *Module) renderDiskModule(p uikit.Palette) {
 
 			// WSL VHDX 可回收空间横幅
 			type diskVHDXBannerKey struct {
-				show      bool
-				reclaim   int64
-				physical  int64
-				logical   int64
-				locale    string
+				show     bool
+				reclaim  int64
+				physical int64
+				logical  int64
+				locale   string
 			}
 			ui.DynamicOn(func() diskVHDXBannerKey {
 				m.headerRev.Track()
@@ -441,14 +467,15 @@ func (m *Module) renderDiskModule(p uikit.Palette) {
 
 					// 底部批量操作条 / 单项属性检视条
 					type diskFooterKey struct {
-						tree    *disklens.ScanTree
-						treeRev uint64
-						selSeq  uint64
-						selNode uint32
-						selCnt  int
-						subTab  int
-						query   string
-						locale  string
+						tree       *disklens.ScanTree
+						treeRev    uint64
+						selSeq     uint64
+						selNode    uint32
+						selCnt     int
+						subTab     int
+						recycleSeq uint64
+						query      string
+						locale     string
 					}
 					ui.DynamicOn(func() diskFooterKey {
 						m.contentRev.Track()
@@ -458,14 +485,15 @@ func (m *Module) renderDiskModule(p uikit.Palette) {
 							return diskFooterKey{}
 						}
 						return diskFooterKey{
-							tree:    tr,
-							treeRev: tr.Revision,
-							selSeq:  m.diskWS.SelectionSeq,
-							selNode: m.diskWS.SelectedNode,
-							selCnt:  len(m.diskWS.SelectedSet),
-							subTab:  m.diskWS.SubTab,
-							query:   m.activeQuery(),
-							locale:  m.effectiveLocale(),
+							tree:       tr,
+							treeRev:    tr.Revision,
+							selSeq:     m.diskWS.SelectionSeq,
+							selNode:    m.diskWS.SelectedNode,
+							selCnt:     len(m.diskWS.SelectedSet),
+							subTab:     m.diskWS.SubTab,
+							recycleSeq: m.diskWS.recycleMetaSeq,
+							query:      m.activeQuery(),
+							locale:     m.effectiveLocale(),
 						}
 					}, func(fk diskFooterKey) {
 						if fk.tree == nil {
@@ -656,6 +684,179 @@ func (m *Module) renderDiskScanningBanner(p uikit.Palette) {
 		ui.Box().Style(style.Width(style.Fill), style.Height(3.5), style.Radius(99), style.Background(p.Card), style.Overflow(style.Clip)).Children(func() {
 
 			ui.Box().Style(style.Width(style.Percent(pct*100)), style.Height(3.5), style.Radius(99), style.Background(p.Accent))
+		})
+	})
+}
+
+func (m *Module) renderDiskDeletingBanner(p uikit.Palette) {
+	dj := &m.diskWS.DeleteJob
+
+	bgCol := p.AccentSoft
+	borderCol := p.AccentBorder
+	barCol := p.Accent
+	if dj.Permanent {
+		bgCol = p.DangerSoft
+		borderCol = p.Danger.Alpha(0.35)
+		barCol = p.Danger
+	}
+
+	bannerTitle := func() string {
+		m.headerRev.Track()
+		if dj.Cancelling {
+			return i18n.T("t_disk_del_bg_cancelling")
+		}
+		if len(dj.Items) <= 1 {
+			name := ""
+			if len(dj.Items) == 1 {
+				name = dj.Items[0].Name
+				if name == "" {
+					name = dj.Items[0].Path
+				}
+			}
+			if dj.Permanent {
+				return i18n.Tf("t_disk_del_bg_title_perm", i18n.Args{"name": name})
+			}
+			return i18n.Tf("t_disk_del_bg_title_recycle", i18n.Args{"name": name})
+		}
+		if dj.Permanent {
+			return i18n.Tf("t_disk_del_bg_title_batch_perm", i18n.Args{"count": len(dj.Items)})
+		}
+		return i18n.Tf("t_disk_del_bg_title_batch_recycle", i18n.Args{"count": len(dj.Items)})
+	}
+
+	bannerStats := func() string {
+		m.headerRev.Track()
+		pr := dj.Progress
+		if !dj.Permanent {
+			totalItems := pr.ItemsTotal
+			if totalItems <= 0 {
+				totalItems = len(dj.Items)
+			}
+			return i18n.Tf("t_disk_del_bg_stats_recycle", i18n.Args{
+				"done":  pr.ItemsRecycled,
+				"total": totalItems,
+				"size":  disklens.FormatBytes(dj.TotalBytes),
+			})
+		}
+		if pr.FilesDeleted > 0 || pr.DirsDeleted > 0 || pr.BytesFreed > 0 {
+			return i18n.Tf("t_disk_del_bg_stats", i18n.Args{
+				"files": disklens.FormatCount(pr.FilesDeleted),
+				"dirs":  disklens.FormatCount(pr.DirsDeleted),
+				"size":  disklens.FormatBytes(pr.BytesFreed),
+			})
+		}
+		totalItems := pr.ItemsTotal
+		if totalItems <= 0 {
+			totalItems = len(dj.Items)
+		}
+		return i18n.Tf("t_disk_del_bg_stats_items", i18n.Args{
+			"done":  pr.ItemsDone,
+			"total": totalItems,
+			"size":  disklens.FormatBytes(dj.TotalBytes),
+		})
+	}
+
+	ui.Column().Key("disk-del-banner").Selectable().Style(
+		style.Width(style.Fill),
+		style.Padding(7, 11),
+		style.Gap(5),
+		style.Radius(9),
+		style.Background(bgCol),
+		style.BorderWidth(1),
+		style.BorderColor(borderCol),
+		style.NoShrink(true),
+	).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+			uikit.RenderLoadingDots("disk-del-dots", barCol, 3.5)
+			ui.Text(bannerTitle).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.Grow(1), style.MinWidth(0), style.SingleLine(true))
+			ui.Show(func() bool {
+				m.headerRev.Track()
+				return len(m.diskWS.DeleteQueue) > 0
+			}, func() {
+				ui.Box().Style(style.Padding(2, 7), style.Radius(99), style.Background(p.Card), style.NoShrink(true)).Children(func() {
+					ui.Text(func() string {
+						m.headerRev.Track()
+						return i18n.Tf("t_disk_del_bg_queued", i18n.Args{"count": len(m.diskWS.DeleteQueue)})
+					}).Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextSecondary), style.SingleLine(true))
+				})
+			})
+			ui.Text(bannerStats).Style(style.FontSize(p.FS(11)), style.FontFeatures("tnum"), style.TextColor(p.TextSecondary), style.NoShrink(true), style.SingleLine(true))
+			ui.Show(func() bool {
+				m.headerRev.Track()
+				return !dj.Cancelling
+			}, func() {
+				uikit.RenderPillButton(p, "disk-del-cancel", uikit.IconStop, i18n.T("t_disk_del_btn_cancel"), false, func() {
+					m.CancelDiskDelete()
+				})
+			})
+		})
+
+		ui.Show(func() bool {
+			m.headerRev.Track()
+			return dj.Progress.CurrentPath != ""
+		}, func() {
+			ui.Text(func() string {
+				m.headerRev.Track()
+				return dj.Progress.CurrentPath
+			}).Style(
+				style.FontSize(p.FS(10.5)),
+				style.Font(p.Mono()),
+				style.FontWeight(style.Weight(p.MonoWeight())),
+				style.TextColor(p.TextMuted),
+				style.SingleLine(true),
+			).Direction(ui.LeftToRight)
+		})
+
+		type delBarKey struct {
+			determinate bool
+			cancelling  bool
+			pctStep     int
+		}
+		ui.DynamicOn(func() delBarKey {
+			m.headerRev.Track()
+			pr := dj.Progress
+			var pct float32
+			determinate := false
+			if dj.Permanent {
+				if dj.TotalFilesEst > 0 && pr.FilesDeleted > 0 {
+					if fPct := float32(pr.FilesDeleted) / float32(dj.TotalFilesEst); fPct > pct {
+						pct = fPct
+					}
+					determinate = true
+				}
+				if dj.TotalBytes > 0 && pr.BytesFreed > 0 {
+					if bPct := float32(pr.BytesFreed) / float32(dj.TotalBytes); bPct > pct {
+						pct = bPct
+					}
+					determinate = true
+				}
+			}
+			if pr.ItemsTotal > 1 && pr.ItemsDone > 0 {
+				if iPct := float32(pr.ItemsDone) / float32(pr.ItemsTotal); iPct > pct {
+					pct = iPct
+				}
+				determinate = true
+			}
+			if pct < 0.04 {
+				pct = 0.04
+			}
+			if pct > 0.98 {
+				pct = 0.98
+			}
+			return delBarKey{
+				determinate: determinate,
+				cancelling:  dj.Cancelling,
+				pctStep:     int(pct * 200),
+			}
+		}, func(bk delBarKey) {
+			if bk.determinate && !bk.cancelling {
+				pct := float32(bk.pctStep) / 200.0
+				ui.Box().Style(style.Width(style.Fill), style.Height(3.5), style.Radius(99), style.Background(p.Card), style.Overflow(style.Clip)).Direction(ui.LeftToRight).Children(func() {
+					ui.Box().Style(style.Width(style.Percent(pct*100)), style.Height(3.5), style.Radius(99), style.Background(barCol))
+				})
+			} else {
+				uikit.RenderIndeterminateBar(p, "disk-del-ibar", barCol, 3.5)
+			}
 		})
 	})
 }
@@ -970,17 +1171,17 @@ func (m *Module) renderDiskTreeTab(p uikit.Palette) {
 
 	// 列表区（选择变更不重建 ui.List，且 ui.List 自带 TrackScroll(m.diskWS.TreeScroll) 保持滚动位置）
 	type treeListKey struct {
-		tree       *disklens.ScanTree
-		treeRev    uint64
-		flatSeq    uint64
-		flatDirty  bool
-		drillRoot  uint32
-		sortCol    disklens.SortColumn
-		sortAsc    bool
-		safety     disklens.SafetyFilter
-		min100MB   bool
-		query      string
-		locale     string
+		tree      *disklens.ScanTree
+		treeRev   uint64
+		flatSeq   uint64
+		flatDirty bool
+		drillRoot uint32
+		sortCol   disklens.SortColumn
+		sortAsc   bool
+		safety    disklens.SafetyFilter
+		min100MB  bool
+		query     string
+		locale    string
 	}
 	ui.DynamicOn(func() treeListKey {
 		m.contentRev.Track()
@@ -1867,6 +2068,9 @@ func (m *Module) renderDiskInspectorBar(p uikit.Palette, tree *disklens.ScanTree
 				note := i18n.T("t_disk_no_note_hint")
 				if attr != nil && attr.LocalizedNote(m.effectiveLocale()) != "" {
 					note = attr.LocalizedNote(m.effectiveLocale())
+				}
+				if recHint := m.resolveRecycleBinHint(tree.Target, fullPath); recHint != "" {
+					note = recHint
 				}
 
 				ui.Text(note).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary), style.SingleLine(true))

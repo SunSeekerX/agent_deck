@@ -7,6 +7,9 @@ import (
 	"time"
 
 	appcfg "agent_deck/internal/core/config"
+	"agent_deck/internal/core/uikit"
+	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/uistore"
 )
 
 // TickMode classifies how the shell background loop should handle a 1-second tick.
@@ -169,4 +172,54 @@ func EvaluateSmartAwake(
 	default:
 		return false, "", time.Time{}, time.Time{}
 	}
+}
+
+// PrivacyMaskEnabled returns whether screenshot-safe privacy masking is active on h (defaults to true).
+func PrivacyMaskEnabled(h HostContext) bool {
+	if h == nil {
+		return true
+	}
+	return h.Config().PrivacyMask
+}
+
+// SetPrivacyMask updates Config.PrivacyMask, persists asynchronously, broadcasts ConfigChangedEvent,
+// and triggers an immediate coalesced UI & Shell chrome repaint.
+func SetPrivacyMask(h HostContext, enabled bool) {
+	if h == nil {
+		return
+	}
+	changed := false
+	h.UpdateConfig(func(cfg *appcfg.Config) {
+		if cfg.PrivacyMask != enabled || !cfg.PrivacyMaskInitialized {
+			cfg.SetPrivacyMask(enabled)
+			changed = true
+		}
+	})
+	if !changed {
+		return
+	}
+	h.SaveConfigAsync()
+	if ev := h.Events(); ev != nil {
+		uistore.Publish(ev, ConfigChangedEvent{Reason: "privacy_mask"})
+	}
+	h.TrackFeature("switch", "privacy.mask.toggle", string(h.ActiveModule()), map[string]any{"enabled": enabled})
+	titleKey, descKey, kind := "t_privacy_toast_off_title", "t_privacy_toast_off_desc", "warning"
+	if enabled {
+		titleKey, descKey, kind = "t_privacy_toast_on_title", "t_privacy_toast_on_desc", "success"
+	}
+	h.Toast(ToastSpec{
+		ID:          "privacy-mask-toggle",
+		Title:       i18n.T(titleKey),
+		Description: i18n.T(descKey),
+		Kind:        kind,
+	})
+	uikit.BumpChrome()
+	uikit.BumpUI()
+}
+
+// TogglePrivacyMask flips Config.PrivacyMask and broadcasts the change across the entire workbench.
+func TogglePrivacyMask(h HostContext) bool {
+	next := !PrivacyMaskEnabled(h)
+	SetPrivacyMask(h, next)
+	return next
 }

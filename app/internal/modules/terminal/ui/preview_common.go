@@ -2,6 +2,7 @@ package ui
 
 import (
 	"io"
+	"os"
 	"strings"
 	"sync/atomic"
 
@@ -19,6 +20,7 @@ type managedConnConfig struct {
 	Sniffer             *termkit.TerminalStreamSniffer
 	BroadcastTargets    func() []*termkit.ReconnectableConn
 	PreviewWriteCounter *atomic.Uint64
+	OnInputWrite        func(b []byte, rootPID int)
 }
 
 type broadcastInputConn struct {
@@ -122,13 +124,70 @@ func (p *terminalPane) trackBracketedPaste(chunk []byte) {
 	p.pasteModes.Feed(chunk)
 	p.bracketedMode.Store(p.pasteModes.BracketedPaste())
 	p.kittyPasteMode.Store(p.pasteModes.KittyPasteEvents())
+	if p.cmdTracker != nil {
+		p.cmdTracker.NoteOutput(chunk)
+	}
 }
 
 func (p *terminalPane) resetPasteModes() {
 	if p == nil {
 		return
 	}
+	p.cmdTracker.Reset()
 	p.pasteModes.Reset()
 	p.bracketedMode.Store(false)
 	p.kittyPasteMode.Store(false)
 }
+
+func (p *terminalPane) setActiveSeedPath(path string) {
+	if p == nil {
+		return
+	}
+	p.seedMu.Lock()
+	prev := p.activeSeedPath
+	p.activeSeedPath = path
+	p.seedMu.Unlock()
+	if prev != "" && prev != path {
+		_ = os.Remove(prev)
+		_ = os.Remove(prev + ".zsh")
+	}
+}
+
+func (p *terminalPane) currentSeedCleanup() func() {
+	if p == nil {
+		return nil
+	}
+	p.seedMu.Lock()
+	path := p.activeSeedPath
+	p.seedMu.Unlock()
+	if path == "" {
+		return nil
+	}
+	return func() { p.cleanupSeedFile(path) }
+}
+
+func (p *terminalPane) cleanupActiveSeedFile() { p.cleanupSeedFile("") }
+func (p *terminalPane) cleanupSeedFile(expected string) {
+	if p == nil {
+		return
+	}
+	p.seedMu.Lock()
+	prev := p.activeSeedPath
+	if expected != "" && prev != expected {
+		p.seedMu.Unlock()
+		return
+	}
+	p.activeSeedPath = ""
+	p.seedMu.Unlock()
+	if prev != "" {
+		_ = os.Remove(prev)
+		_ = os.Remove(prev + ".zsh")
+	}
+}
+
+func (b *broadcastInputConn) InputGeneration() uint64 { return b.inner.InputGeneration() }
+func (b *broadcastInputConn) WriteHistory(generation uint64, prepare func() []byte) bool {
+	return b.inner.WriteHistory(generation, prepare)
+}
+
+func (b *broadcastInputConn) InputVersion() uint64 { return b.inner.InputVersion() }

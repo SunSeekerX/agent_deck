@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { OFFICIAL_PROTOCOLS, STORAGE_LAYERS } from '../data/architecture_data'
+import { DECK_LAYERS, OFFICIAL_PROTOCOLS } from '../data/architecture_data'
 import {
   createAgentCapsAtlasTexture,
   createBrushedMetalTexture,
@@ -51,6 +51,7 @@ export interface NexusRigHandle {
   waferGroups: THREE.Group[]
   waferMaterials: THREE.MeshPhysicalMaterial[]
   heatsinkBaseGroup: THREE.Group
+  fiberColsInst: THREE.InstancedMesh
   gyroOuter: THREE.Mesh
   gyroInner: THREE.Mesh
   orbitRingGroup: THREE.Group
@@ -518,7 +519,7 @@ export function buildNexusRig(options: NexusRigOptions): NexusRigHandle {
   const waferGroups: THREE.Group[] = []
   const waferMaterials: THREE.MeshPhysicalMaterial[] = []
   const waferTexturesToDispose: THREE.Texture[] = []
-  const waferHydrated = new Array<boolean>(STORAGE_LAYERS.length).fill(false)
+  const waferHydrated = new Array<boolean>(DECK_LAYERS.length).fill(false)
 
   // Instanced silicon wafer chassis bodies (replaces 5x6=30 multi-material BoxGeometry draw calls with 1!)
   const waferBodyGeo = new THREE.BoxGeometry(2.44, 0.072, 2.44)
@@ -531,7 +532,7 @@ export function buildNexusRig(options: NexusRigOptions): NexusRigHandle {
   const waferBodyInst = new THREE.InstancedMesh(
     waferBodyGeo,
     waferSubstrateMat,
-    STORAGE_LAYERS.length
+    DECK_LAYERS.length
   )
   waferBodyInst.frustumCulled = false
   registerSwitchable(waferBodyInst)
@@ -558,7 +559,7 @@ export function buildNexusRig(options: NexusRigOptions): NexusRigHandle {
   const pinsInst = new THREE.InstancedMesh(
     pinGeo,
     boltMetalMat,
-    STORAGE_LAYERS.length * WAFER_PIN_COORDS.length
+    DECK_LAYERS.length * WAFER_PIN_COORDS.length
   )
   pinsInst.frustumCulled = false
   registerSwitchable(pinsInst)
@@ -580,7 +581,7 @@ export function buildNexusRig(options: NexusRigOptions): NexusRigHandle {
     }
   }
 
-  STORAGE_LAYERS.forEach((layer, idx) => {
+  DECK_LAYERS.forEach((layer, idx) => {
     const group = new THREE.Group()
     group.position.y = -0.3 - idx * 0.14
 
@@ -641,16 +642,16 @@ export function buildNexusRig(options: NexusRigOptions): NexusRigHandle {
 
   const scheduleNextWaferHydration = () => {
     if (disposed) return
-    while (nextIdleWafer < STORAGE_LAYERS.length && waferHydrated[nextIdleWafer]) {
+    while (nextIdleWafer < DECK_LAYERS.length && waferHydrated[nextIdleWafer]) {
       nextIdleWafer++
     }
-    if (nextIdleWafer >= STORAGE_LAYERS.length) return
+    if (nextIdleWafer >= DECK_LAYERS.length) return
 
     const run = () => {
       idleHandle = null
       if (disposed) return
       const targetIdx = nextIdleWafer++
-      if (targetIdx < STORAGE_LAYERS.length && !waferHydrated[targetIdx]) {
+      if (targetIdx < DECK_LAYERS.length && !waferHydrated[targetIdx]) {
         hydrateWaferTexture(targetIdx)
         onTextureHydrated?.()
       }
@@ -670,7 +671,7 @@ export function buildNexusRig(options: NexusRigOptions): NexusRigHandle {
 
   const ensureAllWaferTextures = () => {
     let hydratedAny = false
-    for (let i = 1; i < STORAGE_LAYERS.length; i++) {
+    for (let i = 1; i < DECK_LAYERS.length; i++) {
       if (!waferHydrated[i]) {
         hydrateWaferTexture(i)
         hydratedAny = true
@@ -743,6 +744,7 @@ export function buildNexusRig(options: NexusRigOptions): NexusRigHandle {
     fiberColumnMat,
     FIBER_COORDS.length
   )
+  fiberColsInst.name = 'fiber_bus_columns'
   fiberColsInst.frustumCulled = false
   root.add(fiberColsInst)
 
@@ -764,7 +766,7 @@ export function buildNexusRig(options: NexusRigOptions): NexusRigHandle {
   verticalPulseInst.frustumCulled = false
   for (let i = 0; i < verticalPulseCount; i++) {
     const [fx, fz] = FIBER_COORDS[i % FIBER_COORDS.length]
-    const layerColor = new THREE.Color(STORAGE_LAYERS[i % STORAGE_LAYERS.length].accentHex)
+    const layerColor = new THREE.Color(DECK_LAYERS[i % DECK_LAYERS.length].accentHex)
     verticalPulses.push({
       x: fx,
       z: fz,
@@ -1279,7 +1281,10 @@ export function buildNexusRig(options: NexusRigOptions): NexusRigHandle {
     const busCenterY = (busTop + busBottom) * 0.5
     const timeChanged = elapsed !== lastElapsed
     const busChanged =
-      Math.abs(busBottom - lastBusBottom) > 1e-5 || Math.abs(busHeight - lastBusHeight) > 1e-5
+      !Number.isFinite(lastBusBottom) ||
+      !Number.isFinite(lastBusHeight) ||
+      Math.abs(busBottom - lastBusBottom) > 1e-5 ||
+      Math.abs(busHeight - lastBusHeight) > 1e-5
 
     if (busChanged) {
       tempScale.set(1, busHeight, 1)
@@ -1459,6 +1464,7 @@ export function buildNexusRig(options: NexusRigOptions): NexusRigHandle {
     waferGroups,
     waferMaterials,
     heatsinkBaseGroup,
+    fiberColsInst,
     gyroOuter,
     gyroInner,
     orbitRingGroup,

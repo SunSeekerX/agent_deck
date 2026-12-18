@@ -71,13 +71,14 @@ type HistorySnapStatus struct {
 
 // aboutUIState 保存关于页的运行时状态与依赖列表筛选条件
 type aboutUIState struct {
-	SnapshotLoaded bool
-	Snapshot       buildinfo.Snapshot
-	ExeHashLoading bool
-	ExeHashLoaded  bool
-	DepSearch      string
-	DepScope       string // "all" | "direct" | "indirect"
-	UpdatedAt      time.Time
+	SnapshotLoaded  bool
+	Snapshot        buildinfo.Snapshot
+	ExeHashLoading  bool
+	ExeHashLoaded   bool
+	ShowTechDetails bool
+	DepSearch       string
+	DepScope        string // "all" | "direct" | "indirect"
+	UpdatedAt       time.Time
 }
 
 // syncBundleUIState 保存跨机加密配置迁移包与 WebDAV 同步状态
@@ -1275,169 +1276,19 @@ func (m *Controller) restoreBackupAsync(bk storage.BackupInfo) {
 }
 
 // =========================================================================
-// 应用内版本更新检查与下载应用
+// 应用内版本更新检查与下载应用（完整状态机收口于 app_updater.go）
 // =========================================================================
 
 func (m *Controller) checkForUpdatesAsync(silent bool) {
-	if m.isDemo() {
-		m.updateResult = &updater.CheckResult{
-			CurrentVersion: updater.BuildVersion,
-			LatestVersion:  updater.BuildVersion,
-			HasUpdate:      false,
-			CheckedAt:      time.Now().UTC(),
-		}
-		if !silent {
-			m.pushToast(
-				i18n.T("t_demo_updater_latest_title"),
-				i18n.Tf("t_settings_updater_current_version_desc", i18n.Args{"version": updater.DisplayVersion()}),
-				"info",
-			)
-		}
-		return
-	}
-	if m.updateChecking {
-		return
-	}
-	cfg := m.cfg().Updater
-	if strings.TrimSpace(cfg.FeedURL) == "" && strings.TrimSpace(cfg.GitHubRepo) == "" {
-		if !silent {
-			m.updateErr = i18n.T("t_settings_updater_no_source_err")
-			m.pushToast(i18n.T("t_settings_updater_no_source_title"), m.updateErr, "warning")
-		}
-		return
-	}
-	m.updateChecking = true
-	m.updateErr = ""
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		res, err := updater.CheckUpdate(ctx, cfg)
-		m.updateUI(func() {
-			m.updateChecking = false
-			if err != nil {
-				m.updateErr = i18n.FormatError(err)
-				if !silent {
-					m.pushToast(i18n.T("t_settings_updater_check_failed"), m.updateErr, "error")
-				}
-				return
-			}
-			m.updateErr = ""
-			cp := res
-			m.updateResult = &cp
-			if res.HasUpdate {
-				m.pushToast(
-					i18n.Tf("t_settings_updater_found_title", i18n.Args{"version": strings.TrimPrefix(res.LatestVersion, "v")}),
-					i18n.T("t_settings_updater_found_desc"),
-					"success",
-				)
-			} else if !silent {
-				m.pushToast(
-					i18n.T("t_settings_updater_latest_title"),
-					i18n.Tf("t_settings_updater_current_version_desc", i18n.Args{"version": updater.DisplayVersion()}),
-					"info",
-				)
-			}
-		})
-	}()
+	m.CheckNow(!silent)
 }
 
 func (m *Controller) downloadAndApplyUpdateAsync() {
-	if m.isDemo() {
-		m.pushToast(i18n.T("t_demo_mode_title"), i18n.T("t_demo_updater_apply_desc"), "info")
+	if m.appUpdate.phase == host.AppUpdateReady {
+		m.ApplyAndRestart()
 		return
 	}
-	if m.updateApplying || m.updateResult == nil || m.updateResult.Release == nil || m.host == nil {
-		return
-	}
-	rel := *m.updateResult.Release
-	layout := m.host.Layout()
-	mode := layout.Mode
-	if mode == "" {
-		mode = appcfg.DataModeInstalled
-	}
-	assetURL, shaHex, kind, err := updater.SelectAssetForMode(rel, mode)
-	if err != nil {
-		m.pushToast(i18n.T("t_settings_updater_cannot_upgrade"), i18n.FormatError(err), "error")
-		return
-	}
-	exePath, err := os.Executable()
-	if err != nil {
-		m.pushToast(i18n.T("t_settings_updater_locate_exe_failed"), i18n.FormatError(err), "error")
-		return
-	}
-
-	m.updateApplying = true
-	m.updateProgress = 0
-	m.updateErr = ""
-	hub := m.host.Hub()
-	backupBefore := m.cfg().Updater.BackupBeforeUpgrade
-	stageBase := strings.TrimSpace(layout.TempDir)
-	if stageBase == "" {
-		stageBase = layout.LogsDir
-	}
-	stageRoot := filepath.Join(stageBase, "update_stage_"+strings.TrimPrefix(rel.Version, "v"))
-
-	go func() {
-		if backupBefore && hub != nil {
-			reason := fmt.Sprintf("pre_update_to_v%s", strings.TrimPrefix(rel.Version, "v"))
-			if _, berr := hub.CreateBackup(reason); berr != nil {
-				m.updateUI(func() {
-					m.updateApplying = false
-					m.updateErr = i18n.Tf("t_settings_updater_pre_backup_failed", i18n.Args{"err": i18n.FormatError(berr)})
-					m.pushToast(i18n.T("t_settings_updater_aborted_title"), m.updateErr, "error")
-				})
-				return
-			}
-		}
-
-		ext := ".zip"
-		if kind == "installer" {
-			ext = ".exe"
-		}
-		downloadPath := filepath.Join(stageRoot, "agent_deck_update"+ext)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		defer cancel()
-		_, derr := updater.DownloadAndVerify(ctx, assetURL, shaHex, downloadPath, func(got, total int64) {
-			if total > 0 {
-				pct := float32(got) / float32(total)
-				m.updateUI(func() {
-					m.updateProgress = pct
-				})
-			}
-		})
-		if derr != nil {
-			m.updateUI(func() {
-				m.updateApplying = false
-				m.updateErr = i18n.FormatError(derr)
-				m.pushToast(i18n.T("t_settings_updater_download_failed"), m.updateErr, "error")
-			})
-			return
-		}
-
-		scriptPath, serr := updater.PrepareApplyScript(kind, downloadPath, exePath, stageRoot)
-		if serr != nil {
-			m.updateUI(func() {
-				m.updateApplying = false
-				m.updateErr = i18n.FormatError(serr)
-				m.pushToast(i18n.T("t_settings_updater_script_failed"), m.updateErr, "error")
-			})
-			return
-		}
-		if lerr := updater.LaunchApplyScript(scriptPath); lerr != nil {
-			m.updateUI(func() {
-				m.updateApplying = false
-				m.updateErr = i18n.FormatError(lerr)
-				m.pushToast(i18n.T("t_settings_updater_launch_failed"), m.updateErr, "error")
-			})
-			return
-		}
-		m.updateUI(func() {
-			m.pushToast(i18n.T("t_settings_updater_restarting_title"), i18n.T("t_settings_updater_restarting_desc"), "success")
-			if m.host != nil {
-				m.host.RequestQuitForRelaunch()
-			}
-		})
-	}()
+	m.StartDownload()
 }
 
 // =========================================================================
@@ -1466,6 +1317,9 @@ func (m *Controller) prependChangeRecord(rec appcfg.ChangeRecord) {
 	if m.selectedChangeID == "" {
 		m.selectedChangeID = rec.ID
 	}
+	m.changeLogReloadMu.Lock()
+	m.changeLogGen++
+	m.changeLogReloadMu.Unlock()
 	delete(m.historySnapCache, rec.ID)
 	m.resetHistoryDiffCache()
 }
@@ -1519,28 +1373,39 @@ func (m *Controller) runCoalescedChangeLogsReload() {
 	}
 	m.changeLogReloadRunning = true
 	m.changeLogReloadDirty = false
+	gen := m.changeLogGen
 	m.changeLogReloadMu.Unlock()
 
 	dataDir := m.host.DataDir()
 	go func() {
 		for {
-			logs, err := appcfg.ListChangeLogs(dataDir, 300)
+			logs, err := appcfg.ListChangeLogs(dataDir, 500)
 			m.changeLogReloadMu.Lock()
 			closed := m.changeLogReloadClosed
 			dirty := m.changeLogReloadDirty
+			stale := m.changeLogGen != gen
 			if closed || !dirty {
 				m.changeLogReloadRunning = false
 				m.changeLogReloadDirty = false
 				m.changeLogReloadMu.Unlock()
-				if !closed && err == nil {
+				if !closed && !stale && err == nil {
 					m.updateUI(func() {
+						m.changeLogReloadMu.Lock()
+						stillValid := m.changeLogGen == gen
+						m.changeLogReloadMu.Unlock()
+						if !stillValid {
+							return
+						}
 						m.changeLogs = logs
 						m.historySnapCache = map[string]HistorySnapStatus{}
+						m.resetHistoryDiffCache()
+						m.historyRev.Bump()
 					})
 				}
 				return
 			}
 			m.changeLogReloadDirty = false
+			gen = m.changeLogGen
 			m.changeLogReloadMu.Unlock()
 		}
 	}()
@@ -1566,10 +1431,19 @@ func (m *Controller) reloadChangeLogsAsync(silent bool) {
 	if m.host == nil {
 		return
 	}
+	m.changeLogReloadMu.Lock()
+	gen := m.changeLogGen
+	m.changeLogReloadMu.Unlock()
 	dataDir := m.host.DataDir()
 	go func() {
-		logs, err := appcfg.ListChangeLogs(dataDir, 300)
+		logs, err := appcfg.ListChangeLogs(dataDir, 500)
 		m.updateUI(func() {
+			m.changeLogReloadMu.Lock()
+			stillValid := m.changeLogGen == gen
+			m.changeLogReloadMu.Unlock()
+			if !stillValid {
+				return
+			}
 			if err != nil {
 				if !silent {
 					m.pushToast(i18n.T("t_common_changelog_refresh_failed"), i18n.FormatError(err), "error")
@@ -1599,7 +1473,7 @@ func (m *Controller) ensureHistorySnapChecked(rec appcfg.ChangeRecord) (HistoryS
 	if m.isDemo() {
 		st := HistorySnapStatus{
 			Ready:      true,
-			Exists:     rec.CanRollback && rec.SnapshotPath != "",
+			Exists:     rec.CanRollback && (strings.TrimSpace(rec.SnapshotPath) != "" || len(rec.Files) > 0),
 			CheckedAt:  time.Now(),
 			SizeBytes:  1024,
 			HasBase:    rec.AgentID != "" && rec.TargetPath != "",
@@ -1621,16 +1495,19 @@ func (m *Controller) ensureHistorySnapChecked(rec appcfg.ChangeRecord) (HistoryS
 			Ready:     true,
 			CheckedAt: time.Now(),
 		}
-		if recCopy.SnapshotPath != "" {
-			if fi, err := os.Stat(recCopy.SnapshotPath); err == nil && !fi.IsDir() {
-				st.Exists = true
-				st.SizeBytes = fi.Size()
-			}
-		} else if len(recCopy.Files) > 0 {
+		if len(recCopy.Files) > 0 {
 			allOK := true
 			var total int64
 			for _, rf := range recCopy.Files {
-				if rf.SnapshotPath == "" {
+				if strings.TrimSpace(rf.TargetPath) == "" {
+					allOK = false
+					continue
+				}
+				if !rf.ExistedBefore {
+					// 新建文件记录（ExistedBefore=false）回退时直接删除新文件，无需旧快照
+					continue
+				}
+				if strings.TrimSpace(rf.SnapshotPath) == "" {
 					allOK = false
 					continue
 				}
@@ -1642,6 +1519,11 @@ func (m *Controller) ensureHistorySnapChecked(rec appcfg.ChangeRecord) (HistoryS
 			}
 			st.Exists = allOK
 			st.SizeBytes = total
+		} else if strings.TrimSpace(recCopy.SnapshotPath) != "" && strings.TrimSpace(recCopy.TargetPath) != "" {
+			if fi, err := os.Stat(recCopy.SnapshotPath); err == nil && !fi.IsDir() {
+				st.Exists = true
+				st.SizeBytes = fi.Size()
+			}
 		}
 		if recCopy.TargetPath != "" {
 			if _, err := os.Stat(recCopy.TargetPath); err == nil {
@@ -1815,6 +1697,10 @@ func (m *Controller) rollbackChangeRecordAsync(rec appcfg.ChangeRecord) {
 		}
 		m.updateUI(func() {
 			if err != nil {
+				if rec.AgentID == "win11_tweak" {
+					m.pushToast(i18n.T("t_common_rollback_title"), i18n.FormatError(err), "error")
+					return
+				}
 				m.host.OpenFileLock(host.FileLockSpec{
 					Path:      rec.TargetPath,
 					Operation: i18n.T("t_common_op_rollback_config"),
@@ -1836,7 +1722,17 @@ func (m *Controller) rollbackChangeRecordAsync(rec appcfg.ChangeRecord) {
 				return
 			}
 			m.prependChangeRecord(rbRec)
-			m.pushToast(i18n.T("t_common_rollback_title"), i18n.Tf("t_common_rollback_desc", i18n.Args{"file": baseFile}), "success")
+			var notices []string
+			for _, entry := range rbRec.Files {
+				if entry.Notice != "" {
+					notices = append(notices, entry.Notice)
+				}
+			}
+			if len(notices) > 0 {
+				m.pushToast(i18n.T("t_common_rollback_title"), strings.Join(notices, "\n"), "warning")
+			} else {
+				m.pushToast(i18n.T("t_common_rollback_title"), i18n.Tf("t_common_rollback_desc", i18n.Args{"file": baseFile}), "success")
+			}
 			m.host.RefreshAll()
 			if reloadPlan != nil {
 				if reloadPort, ok := host.UseService[registry.ClientReloadPort](m.host); ok && reloadPort != nil {
@@ -1905,6 +1801,10 @@ func (m *Controller) restoreBaselineAsync(agentID, agentName, envID, envLabel, t
 		}
 		m.updateUI(func() {
 			if err != nil {
+				if agentID == "win11_tweak" {
+					m.pushToast(i18n.T("t_common_baseline_title"), i18n.FormatError(err), "error")
+					return
+				}
 				m.host.OpenFileLock(host.FileLockSpec{
 					Path:      targetPath,
 					Operation: i18n.T("t_common_op_restore_baseline"),
@@ -1926,7 +1826,11 @@ func (m *Controller) restoreBaselineAsync(agentID, agentName, envID, envLabel, t
 				return
 			}
 			m.prependChangeRecord(rbRec)
-			m.pushToast(i18n.T("t_common_baseline_title"), i18n.Tf("t_common_baseline_desc", i18n.Args{"file": baseFile}), "success")
+			if len(rbRec.Files) == 1 && rbRec.Files[0].Notice != "" {
+				m.pushToast(i18n.T("t_common_baseline_title"), rbRec.Files[0].Notice, "warning")
+			} else {
+				m.pushToast(i18n.T("t_common_baseline_title"), i18n.Tf("t_common_baseline_desc", i18n.Args{"file": baseFile}), "success")
+			}
 			m.host.RefreshAll()
 			if reloadPlan != nil {
 				if reloadPort, ok := host.UseService[registry.ClientReloadPort](m.host); ok && reloadPort != nil {

@@ -27,10 +27,10 @@ func ListDirectory(ctx context.Context, target ScanTarget, dirPath string, ae *A
 	if target.Kind == TargetWSL {
 		return listWSLDirectory(ctx, target, norm, ae)
 	}
-	return listWinDirectory(ctx, norm, ae)
+	return listWinDirectory(ctx, target, norm, ae)
 }
 
-func listWinDirectory(ctx context.Context, dirPath string, ae *AttributionEngine) ([]BrowseEntry, error) {
+func listWinDirectory(ctx context.Context, target ScanTarget, dirPath string, ae *AttributionEngine) ([]BrowseEntry, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -38,6 +38,7 @@ func listWinDirectory(ctx context.Context, dirPath string, ae *AttributionEngine
 	if clusterSize <= 0 {
 		clusterSize = ntfsDefaultCluster
 	}
+	volFS := resolveEffectiveFileSystem(target, dirPath)
 
 	pattern := toLongWinPath(dirPath)
 	if !strings.HasSuffix(pattern, `\`) {
@@ -50,7 +51,7 @@ func listWinDirectory(ctx context.Context, dirPath string, ae *AttributionEngine
 		return nil, err
 	}
 
-	var fd windows.Win32finddata
+	var fd win32FindDataW
 	h, _, callErr := procFindFirstFileExW.Call(
 		uintptr(unsafe.Pointer(patPtr)),
 		uintptr(findExInfoBasic),
@@ -114,7 +115,7 @@ func listWinDirectory(ctx context.Context, dirPath string, ae *AttributionEngine
 			}
 			var attr *Attribution
 			if ae != nil {
-				attr = ae.MatchSinglePath(full, isDir, maxInt64(alloc, logic))
+				attr = ae.MatchSinglePathForFS(full, isDir, maxInt64(alloc, logic), volFS)
 			}
 			out = append(out, BrowseEntry{
 				Name:        name,
@@ -127,7 +128,7 @@ func listWinDirectory(ctx context.Context, dirPath string, ae *AttributionEngine
 				Attr:        attr,
 			})
 		}
-		if err := windows.FindNextFile(handle, &fd); err != nil {
+		if err := findNextFileNativeW(handle, &fd); err != nil {
 			break
 		}
 	}
@@ -358,7 +359,7 @@ func CreateFolder(ctx context.Context, target ScanTarget, parentDir, name string
 // RenameItem 重命名单个文件或文件夹（支持 Windows 与 WSL；WSL 使用 mv -n -T 并前置检测已存在目标，绝不意外移入同名目录）
 func RenameItem(ctx context.Context, target ScanTarget, fullPath, newName string) (string, error) {
 	isWSL := target.Kind == TargetWSL
-	if IsProtectedPath(fullPath, isWSL) {
+	if IsProtectedPathForFS(fullPath, isWSL, resolveEffectiveFileSystem(target, fullPath)) {
 		return "", ErrProtectedSystemPath
 	}
 	if err := ValidateEntryName(newName, isWSL); err != nil {

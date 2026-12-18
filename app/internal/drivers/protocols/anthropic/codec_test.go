@@ -140,3 +140,116 @@ func TestAnthropicExtractAndMergeUsage(t *testing.T) {
 		t.Fatalf("escaped MergeStreamUsage = %+v, want input=10 output=4", esu)
 	}
 }
+
+func TestAnthropicOfficialComplianceFixes(t *testing.T) {
+	t.Parallel()
+	c := anthropic.New()
+
+	// 1. OAuth Bearer URL injects ?beta=true and preserves incoming query; headers join multiple anthropic-beta values + oauth & token-counting betas.
+	oauthSpec := ir.UpstreamSpec{
+		BaseURL:      "https://api.anthropic.com",
+		ExtraHeaders: map[string]string{"Authorization": "Bearer sk-ant-oat-123"},
+	}
+	gotURL := c.BuildUpstreamURL(oauthSpec, "", false, true, "foo=bar")
+	if gotURL != "https://api.anthropic.com/v1/messages/count_tokens?beta=true&foo=bar" {
+		t.Fatalf("unexpected OAuth count_tokens URL: %q", gotURL)
+	}
+	req, _ := http.NewRequest(http.MethodPost, gotURL, nil)
+	incoming := http.Header{}
+	incoming.Add("anthropic-beta", "prompt-caching-2024-07-31")
+	incoming.Add("anthropic-beta", "interleaved-thinking-2025-05-14")
+	c.ApplyUpstreamHeaders(req, incoming, oauthSpec, true, false)
+	beta := req.Header.Get("anthropic-beta")
+	for _, want := range []string{"prompt-caching-2024-07-31", "interleaved-thinking-2025-05-14", "oauth-2025-04-20", "token-counting-2024-11-01"} {
+		if !strings.Contains(beta, want) {
+			t.Fatalf("anthropic-beta %q missing %q", beta, want)
+		}
+	}
+
+	// 2. Zero-input 100% cache hit in MergeStreamUsage + non-double-counting cache write in EncodeResponse.
+	var su ir.Usage
+	c.MergeStreamUsage([]byte(`{"type":"message_delta","usage":{"input_tokens":0,"cache_read_input_tokens":400,"cache_creation_input_tokens":50,"output_tokens":20}}`), &su)
+	if su.InputTokens != 450 || su.CacheReadTokens != 400 || su.CacheWriteTokens != 50 || su.OutputTokens != 20 {
+		t.Fatalf("zero-input cache-hit MergeStreamUsage mismatch: %+v", su)
+	}
+	encodedResp, err := c.EncodeResponse(&ir.CanonicalResponse{
+		ID:     "msg_1",
+		Model:  "claude-sonnet-4-6",
+		Blocks: []ir.ContentBlock{{Kind: ir.BlockText, Text: "ok"}},
+		Usage:  ir.Usage{InputTokens: 500, OutputTokens: 30, CacheReadTokens: 300, CacheWriteTokens: 120},
+	}, "claude-sonnet-4-6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var respDoc map[string]any
+	if err := json.Unmarshal(encodedResp, &respDoc); err != nil {
+		t.Fatal(err)
+	}
+	uMap := ir.AsMap(respDoc["usage"])
+	if in, _ := ir.AsInt64(uMap["input_tokens"]); in != 80 {
+		t.Fatalf("expected uncached input_tokens=80 (500-300-120), got %v", uMap["input_tokens"])
+	}
+
+	// 3. Thinking strips top_p/top_k, omits unsigned thinking blocks on request, and disables thinking on forced tool_choice.
+	topP := 0.9
+	topK := int64(40)
+	enabled := true
+	reqWithThinking := &ir.CanonicalRequest{
+		SourceProtocol: ir.ProtocolOpenAIChat,
+		Model:          "claude-sonnet-4-6",
+		TopP:           &topP,
+		TopK:           &topK,
+		Reasoning:      &ir.ReasoningConfig{Enabled: &enabled, BudgetTokens: 4096},
+		Messages: []ir.CanonicalMessage{
+			{Role: "user", Blocks: []ir.ContentBlock{{Kind: ir.BlockText, Text: "hi"}}},
+			{Role: "assistant", Blocks: []ir.ContentBlock{
+				{Kind: ir.BlockThinking, Thinking: "unsigned"},
+				{Kind: ir.BlockText, Text: "hello"},
+			}},
+		},
+	}
+	enc1, err := c.EncodeRequest(reqWithThinking, "claude-sonnet-4-6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1 := string(enc1)
+	if strings.Contains(s1, `"top_p"`) || strings.Contains(s1, `"top_k"`) || strings.Contains(s1, `"unsigned"`) {
+		t.Fatalf("expected top_p/top_k/unsigned thinking stripped: %s", s1)
+	}
+
+	reqWithThinking.ToolChoice = &ir.ToolChoice{Mode: "any"}
+	enc2, err := c.EncodeRequest(reqWithThinking, "claude-sonnet-4-6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(enc2), `"thinking"`) {
+		t.Fatalf("expected thinking disabled when tool_choice is forced: %s", enc2)
+	}
+
+	// 4. BuildUpstreamURL strips sensitive auth query params while preserving non-auth params like beta=true.
+	sanitizedURL := c.BuildUpstreamURL(
+		ir.UpstreamSpec{BaseURL: "https://api.anthropic.com"},
+		"claude-sonnet-4-6", false, false, "key=gw-secret&api_key=leak&token=t1&beta=true&foo=bar",
+	)
+	if strings.Contains(sanitizedURL, "gw-secret") || strings.Contains(sanitizedURL, "leak") || strings.Contains(sanitizedURL, "token=") {
+		t.Fatalf("BuildUpstreamURL leaked auth query params: %s", sanitizedURL)
+	}
+	if !strings.Contains(sanitizedURL, "beta=true") || !strings.Contains(sanitizedURL, "foo=bar") {
+		t.Fatalf("BuildUpstreamURL dropped legitimate query params: %s", sanitizedURL)
+	}
+
+	// 5. Staged MergeStreamUsage: input_tokens=100 then cache_read_input_tokens=50 must total 150 (not 100).
+	var staged ir.Usage
+	c.MergeStreamUsage([]byte(`{"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":1}}}`), &staged)
+	c.MergeStreamUsage([]byte(`{"type":"message_delta","usage":{"cache_read_input_tokens":50,"output_tokens":12}}`), &staged)
+	if staged.InputTokens != 150 || staged.CacheReadTokens != 50 || staged.OutputTokens != 12 {
+		t.Fatalf("staged Anthropic usage merge mismatch: got %+v, want InputTokens=150 CacheReadTokens=50 OutputTokens=12", staged)
+	}
+
+	// 6. PatchSameProtocolBody strips gateway-tagged rs_enc: thinking blocks while keeping native Claude signatures intact.
+	failoverBody := []byte(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"from-openai","signature":"rs_enc:gAAAA_openai"},{"type":"thinking","thinking":"from-claude","signature":"Eq0B_native_claude"},{"type":"text","text":"ans"}]}]}`)
+	patchedAnth := string(c.PatchSameProtocolBody(failoverBody, "claude-sonnet-4-6", "claude-sonnet-4-6"))
+	if strings.Contains(patchedAnth, "rs_enc:") || strings.Contains(patchedAnth, "from-openai") || !strings.Contains(patchedAnth, "Eq0B_native_claude") {
+		t.Fatalf("PatchSameProtocolBody failed foreign rs_enc: cleanup: %s", patchedAnth)
+	}
+}

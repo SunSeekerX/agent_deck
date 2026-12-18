@@ -12,6 +12,7 @@ var (
 	_ contract.ProtocolProfileDriver = (*Driver)(nil)
 	_ contract.OAuthAccountDriver    = (*Driver)(nil)
 	_ contract.MCPFormatDriver       = (*Driver)(nil)
+	_ contract.LifecycleSpecDriver   = (*Driver)(nil)
 )
 
 // New returns a new Kiro CLI driver instance.
@@ -29,7 +30,14 @@ func (*Driver) DefaultOfficialAuthMode() string { return "" }
 func (*Driver) DefaultAPIKeyAuthMode() string   { return "api_key" }
 
 func (*Driver) OfficialEndpoints() []string {
-	return []string{"AWS Kiro / CodeWhisperer"}
+	return []string{
+		"AWS Kiro / CodeWhisperer",
+		"https://codewhisperer.us-east-1.amazonaws.com",
+		"https://q.us-east-1.amazonaws.com",
+		"https://q.eu-central-1.amazonaws.com",
+		"*.amazonaws.com",
+		"*.kiro.dev",
+	}
 }
 
 func (*Driver) EnvKeyNames() []string { return nil }
@@ -60,7 +68,9 @@ func (*Driver) ReleaseChannel() contract.ReleaseChannelSpec {
 }
 
 func (*Driver) PrimaryProtocol() string      { return "kiro" }
-func (*Driver) SupportedProtocols() []string { return []string{"kiro", "anthropic_messages"} }
+func (*Driver) SupportedProtocols() []string {
+	return []string{"kiro", "kiro_eventstream", "anthropic_messages"}
+}
 func (*Driver) GatewayPathPrefix() string    { return "/proxy/kiro" }
 
 func (*Driver) WireProtocol() contract.WireProtocolDescriptor {
@@ -81,3 +91,11 @@ func (*Driver) ProfileOAuthSlots() []contract.OAuthProfileSlot { return nil }
 
 func (*Driver) MCPConfigFormat() string { return "json" }
 func (*Driver) MCPTopKey() string       { return "mcpServers" }
+
+func (*Driver) UninstallSpec() contract.UninstallSpec {
+	return contract.UninstallSpec{
+		NativeLayoutKind:    "kiro_cli",
+		ExclusiveConfigDirs: []string{"localappdata:Kiro-Cli", "xdg_data:kiro-cli"},
+		SiblingAgentIDs:     []string{"kiro"},
+	}
+}

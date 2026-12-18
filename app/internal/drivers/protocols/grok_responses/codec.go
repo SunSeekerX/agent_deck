@@ -35,7 +35,7 @@ func (c *Codec) MatchInbound(method, subPath string, _ url.Values) (ir.InboundMa
 	if method != http.MethodPost {
 		return ir.InboundMatch{}, false
 	}
-	if subPath == "/v1/grok/responses" || subPath == "/v1/responses" {
+	if subPath == "/v1/grok/responses" || subPath == "/v1/responses" || subPath == "/responses" {
 		return ir.InboundMatch{
 			Protocol: ir.ProtocolGrokResponses,
 			Matched:  true,
@@ -48,8 +48,45 @@ func (c *Codec) BuildUpstreamURL(spec ir.UpstreamSpec, _ string, _, _ bool, _ st
 	return openairesponses.BuildURL(spec.BaseURL)
 }
 
+func isGrokCLIProxyBaseURL(rawBase string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawBase))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), "cli-chat-proxy.grok.com")
+}
+
 func (c *Codec) ApplyUpstreamHeaders(req *http.Request, incoming http.Header, spec ir.UpstreamSpec, sameProto, isStream bool) {
 	c.base.ApplyUpstreamHeaders(req, incoming, spec, sameProto, isStream)
+	for k, vals := range incoming {
+		lk := strings.ToLower(k)
+		if !strings.HasPrefix(lk, "x-grok-") && lk != "x-xai-token-auth" && lk != "x-authenticateresponse" {
+			continue
+		}
+		if req.Header.Get(k) != "" || len(vals) == 0 {
+			continue
+		}
+		if v := strings.TrimSpace(vals[0]); v != "" {
+			req.Header.Set(k, v)
+		}
+	}
+	if isGrokCLIProxyBaseURL(spec.BaseURL) {
+		if req.Header.Get("X-XAI-Token-Auth") == "" {
+			req.Header.Set("X-XAI-Token-Auth", "xai-grok-cli")
+		}
+		if req.Header.Get("x-authenticateresponse") == "" {
+			req.Header.Set("x-authenticateresponse", "authenticate-response")
+		}
+		if req.Header.Get("x-grok-client-version") == "" {
+			req.Header.Set("x-grok-client-version", "1.0.45")
+		}
+		if req.Header.Get("x-grok-client-identifier") == "" {
+			req.Header.Set("x-grok-client-identifier", "grok-shell")
+		}
+		if req.Header.Get("x-grok-client-mode") == "" {
+			req.Header.Set("x-grok-client-mode", "headless")
+		}
+	}
 }
 
 var (
@@ -71,14 +108,15 @@ func needsGrokSanitization(body []byte, model string) bool {
 		bytes.Contains(body, grokKeyExternalWebAccess) {
 		return true
 	}
-	if model == "" || strings.HasPrefix(ir.BaseModelName(model), "grok-4.5") {
+	baseModel := ir.BaseModelName(model)
+	if model == "" || strings.HasPrefix(baseModel, "grok-4.5") || strings.HasPrefix(baseModel, "grok-4.6") {
 		if bytes.Contains(body, grokKeyPresencePenalty) ||
 			bytes.Contains(body, grokKeyFrequencyPenalty) ||
 			bytes.Contains(body, grokKeyStop) {
 			return true
 		}
 	}
-	if bytes.Contains(body, grokTypeReasoning) && bytes.Contains(body, grokNullLiteral) {
+	if bytes.Contains(body, grokTypeReasoning) {
 		return true
 	}
 	return false
@@ -89,6 +127,7 @@ func (c *Codec) PatchSameProtocolBody(body []byte, reqModel, targetModel string)
 	if len(body) == 0 {
 		return body
 	}
+	body = openairesponses.StripForeignAnthropicReasoningItems(body)
 	effectiveModel := targetModel
 	if effectiveModel == "" {
 		effectiveModel = reqModel

@@ -99,7 +99,7 @@ func (m *Module) renderSFTPDualModal(p uikit.Palette) {
 						}, func() {
 							ui.Text(func() string {
 								m.modalRev.Track()
-								return modal.ErrMsg
+								return m.maskFreeText(modal.ErrMsg)
 							}).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger))
 						})
 
@@ -206,7 +206,10 @@ func (m *Module) renderRemoteSaveConflictModal(p uikit.Palette) {
 					ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
 						ui.Text(i18n.T("t_sftp_conflict_modal_desc")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextSecondary))
 						ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(4), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
-							ui.Text(modal.HostName+":"+modal.RemotePath).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(600))), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
+							ui.Text(func() string {
+								m.modalRev.Track()
+								return modal.HostName + ":" + m.maskPath(modal.RemotePath)
+							}).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(600))), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
 							ui.Text(i18n.Tf("t_sftp_conflict_mtime_compare", i18n.Args{
 								"loaded": modal.LoadedMtime.Format("2006-01-02 15:04:05"),
 								"remote": modal.RemoteMtime.Format("2006-01-02 15:04:05"),
@@ -278,7 +281,10 @@ func (m *Module) renderExtEditConflictModal(p uikit.Palette) {
 						ui.Text(i18n.T("t_ssh_extedit_conflict_desc")).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text))
 
 						ui.Column().Style(s.Width(s.Fill), s.Padding(9, 11), s.Gap(4), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
-							ui.Text(modal.Conflict.RemotePath).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(600))), s.TextColor(p.Text)).Direction(ui.LeftToRight)
+							ui.Text(func() string {
+								m.modalRev.Track()
+								return m.maskPath(modal.Conflict.RemotePath)
+							}).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(600))), s.TextColor(p.Text)).Direction(ui.LeftToRight)
 							ui.Text(i18n.Tf("t_ssh_extedit_conflict_expected", i18n.Args{
 								"time": uikit.FormatDateTimeWithTZ(modal.Conflict.ExpectedMtime, loc, tzName),
 							})).Style(s.FontSize(p.FS(10.5)), s.FontFeatures("tnum"), s.TextColor(p.TextSecondary))
@@ -293,7 +299,7 @@ func (m *Module) renderExtEditConflictModal(p uikit.Palette) {
 						}, func() {
 							ui.Text(func() string {
 								m.modalRev.Track()
-								return modal.ErrMsg
+								return m.maskFreeText(modal.ErrMsg)
 							}).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger))
 						})
 					})

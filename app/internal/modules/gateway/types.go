@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +23,7 @@ type Usage struct {
 	CacheReadTokens  int64 `json:"cacheReadTokens,omitempty"`
 	CacheWriteTokens int64 `json:"cacheWriteTokens,omitempty"`
 	ReasoningTokens  int64 `json:"reasoningTokens,omitempty"`
+	UsageTruncated   bool  `json:"usageTruncated,omitempty"`
 }
 
 // RequestLog 记录本地代理网关单次转发的完整请求摘要
@@ -46,23 +48,25 @@ type RequestLog struct {
 	CacheReadTokens  int64  `json:"cacheReadTokens,omitempty"`
 	CacheWriteTokens int64  `json:"cacheWriteTokens,omitempty"`
 	ReasoningTokens  int64  `json:"reasoningTokens,omitempty"`
+	UsageTruncated   bool   `json:"usageTruncated,omitempty"`
 	ErrorMsg         string `json:"errorMsg,omitempty"`
 }
 
 // Stats 汇总代理网关运行状态与累计流量统计
 type Stats struct {
-	Running               bool   `json:"running"`
-	ListenAddr            string `json:"listenAddr"`
-	TotalRequests         int64  `json:"totalRequests"`
-	SuccessRequests       int64  `json:"successRequests"`
-	FailedRequests        int64  `json:"failedRequests"`
-	TotalInputTokens      int64  `json:"totalInputTokens"`
-	TotalOutputTokens     int64  `json:"totalOutputTokens"`
-	TotalCacheReadTokens  int64  `json:"totalCacheReadTokens,omitempty"`
-	TotalCacheWriteTokens int64  `json:"totalCacheWriteTokens,omitempty"`
-	TotalReasoningTokens  int64  `json:"totalReasoningTokens,omitempty"`
-	FailoverCount         int64  `json:"failoverCount"`
-	UptimeSec             int64  `json:"uptimeSec"`
+	Running                  bool   `json:"running"`
+	ListenAddr               string `json:"listenAddr"`
+	TotalRequests            int64  `json:"totalRequests"`
+	SuccessRequests          int64  `json:"successRequests"`
+	FailedRequests           int64  `json:"failedRequests"`
+	TotalInputTokens         int64  `json:"totalInputTokens"`
+	TotalOutputTokens        int64  `json:"totalOutputTokens"`
+	TotalCacheReadTokens     int64  `json:"totalCacheReadTokens,omitempty"`
+	TotalCacheWriteTokens    int64  `json:"totalCacheWriteTokens,omitempty"`
+	TotalReasoningTokens     int64  `json:"totalReasoningTokens,omitempty"`
+	FailoverCount            int64  `json:"failoverCount"`
+	SSEUsageTruncatedStreams int64  `json:"sseUsageTruncatedStreams,omitempty"`
+	UptimeSec                int64  `json:"uptimeSec"`
 }
 
 // UpstreamHealth 描述单条上游通道当前的健康状态与熔断信息
@@ -413,6 +417,9 @@ type sseEvent struct {
 	Data  string
 }
 
+// errStopSSERead 用于回调在收到终结事件（如 response.completed）后立即结束 SSE 读取，避免阻塞等待上游 EOF 或受后续断连影响。
+var errStopSSERead = errors.New("stop SSE read")
+
 // readSSEStream 使用无行长上限的流式读取解析 SSE 事件，兼容 LF 与 CRLF
 func readSSEStream(r io.Reader, onEvent func(ev sseEvent) error) error {
 	br := bufio.NewReaderSize(r, 64*1024)
@@ -438,6 +445,9 @@ func readSSEStream(r io.Reader, onEvent func(ev sseEvent) error) error {
 			line = strings.TrimRight(line, "\r\n")
 			if line == "" {
 				if ferr := flush(); ferr != nil {
+					if errors.Is(ferr, errStopSSERead) {
+						return nil
+					}
 					return ferr
 				}
 			} else if strings.HasPrefix(line, ":") {
@@ -454,7 +464,10 @@ func readSSEStream(r io.Reader, onEvent func(ev sseEvent) error) error {
 		}
 		if err != nil {
 			if err == io.EOF {
-				return flush()
+				if ferr := flush(); ferr != nil && !errors.Is(ferr, errStopSSERead) {
+					return ferr
+				}
+				return nil
 			}
 			return err
 		}
@@ -492,9 +505,9 @@ func writeSSEEvent(w io.Writer, flusher http.Flusher, event string, payload any)
 
 // buildAnthropicUsageMap 将统一 Usage 转换为 Anthropic usage JSON 结构
 func buildAnthropicUsageMap(u Usage) map[string]any {
-	inputTokens := u.InputTokens
-	if u.CacheReadTokens > 0 && inputTokens >= u.CacheReadTokens {
-		inputTokens -= u.CacheReadTokens
+	inputTokens := u.InputTokens - u.CacheReadTokens - u.CacheWriteTokens
+	if inputTokens < 0 {
+		inputTokens = 0
 	}
 	out := map[string]any{
 		"input_tokens":  inputTokens,
@@ -507,6 +520,43 @@ func buildAnthropicUsageMap(u Usage) map[string]any {
 		out["cache_creation_input_tokens"] = u.CacheWriteTokens
 	}
 	return out
+}
+
+// isAnthropicServerToolType 判断 Anthropic tool 定义是否为服务端内置工具（如 web_search_20250305、bash_20250124 等）。
+func isAnthropicServerToolType(toolType string) bool {
+	tt := strings.ToLower(strings.TrimSpace(toolType))
+	return tt != "" && tt != "custom" && tt != "function"
+}
+
+var errForcedToolUnavailable = errors.New("forced tool cannot be safely mapped to the upstream protocol")
+
+func validateForcedFunction(req map[string]any) error {
+	choice := asMap(req["tool_choice"])
+	if !isForcedAnthropicToolChoice(choice) {
+		return nil
+	}
+	for _, raw := range asSlice(req["tools"]) {
+		tool := asMap(raw)
+		name := asString(tool["name"])
+		if name != "" && !isAnthropicServerToolType(asString(tool["type"])) && (choice["type"] == "any" || name == asString(choice["name"])) {
+			return nil
+		}
+	}
+	return errForcedToolUnavailable
+}
+
+// isForcedAnthropicToolChoice 判断 Anthropic tool_choice 是否强制要求模型调用工具（与 thinking: enabled 冲突）。
+func isForcedAnthropicToolChoice(tc any) bool {
+	m := asMap(tc)
+	if m == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(asString(m["type"]))) {
+	case "any", "tool":
+		return true
+	default:
+		return false
+	}
 }
 
 // buildResponsesUsageMap 将统一 Usage 转换为 OpenAI Responses usage JSON 结构

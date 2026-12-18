@@ -286,3 +286,62 @@ func TestFindDuplicateFilesBranchAndBoundAndSmallFastPath(t *testing.T) {
 		t.Fatalf("expected %s deleted", p2)
 	}
 }
+
+func TestVerifyDuplicateFileNodeRejectsRescanIndexMismatch(t *testing.T) {
+	t.Parallel()
+	target := ScanTarget{ID: "folder:same_target", Kind: TargetFolder, Path: `D:\workspace`}
+
+	tree1 := NewScanTree(target, EngineWalk, 16)
+	idxDupA1 := tree1.AddChild(0, "dup_a.bin", 0, 1700000100, 4096, 4096)
+	_ = tree1.AddChild(0, "dup_b.bin", 0, 1700000100, 4096, 4096)
+	_ = tree1.AddChild(0, "precious.db", 0, 1700000200, 8192, 8192)
+	tree1.Finalize()
+
+	tree2 := NewScanTree(target, EngineWalk, 16)
+	_ = tree2.AddChild(0, "precious.db", 0, 1700000200, 8192, 8192)
+	_ = tree2.AddChild(0, "dup_b.bin", 0, 1700000100, 4096, 4096)
+	_ = tree2.AddChild(0, "dup_a.bin", 0, 1700000100, 4096, 4096)
+	tree2.Finalize()
+
+	if tree1.ScanGen == 0 || tree2.ScanGen == 0 || tree1.ScanGen == tree2.ScanGen {
+		t.Fatalf("expected distinct monotonic ScanGen across scans, got tree1=%d tree2=%d", tree1.ScanGen, tree2.ScanGen)
+	}
+	if tree1.Revision != tree2.Revision {
+		t.Fatalf("fixture requires identical local Revision, got %d vs %d", tree1.Revision, tree2.Revision)
+	}
+
+	entry := makeDuplicateFile(tree1, idxDupA1, tree1.FullPath(idxDupA1))
+	if !VerifyDuplicateFileNode(tree1, entry) {
+		t.Fatalf("expected duplicate entry valid on original tree: %+v", entry)
+	}
+	if VerifyDuplicateFileNode(tree2, entry) {
+		t.Fatalf("expected duplicate entry rejected on rescanned tree with reordered indices (node %d is %q)", entry.NodeIdx, tree2.FullPath(entry.NodeIdx))
+	}
+
+	// 同路径同下标但文件大小/修改时间/文件身份变化也必须拒绝
+	tree3 := NewScanTree(target, EngineWalk, 16)
+	idxSame := tree3.AddChild(0, "dup_a.bin", 0, 1700000999, 4096, 4096)
+	tree3.Finalize()
+	if idxSame != idxDupA1 || VerifyDuplicateFileNode(tree3, entry) {
+		t.Fatal("expected ModTime change at same index/path to be rejected")
+	}
+
+	tree4 := NewScanTree(target, EngineWalk, 16)
+	idxID1 := tree4.AddChild(0, "dup_a.bin", 0, 1700000100, 4096, 4096)
+	idxID2 := tree4.AddChild(0, "dup_a_link.bin", FlagHardlink, 1700000100, 4096, 0)
+	tree4.RegisterFileLinks([]uint32{idxID1, idxID2}, FileIdentity{Device: 1, File: 1001})
+	tree4.Finalize()
+	entryWithID := makeDuplicateFile(tree4, idxID1, tree4.FullPath(idxID1))
+	if !VerifyDuplicateFileNode(tree4, entryWithID) {
+		t.Fatal("expected matching FileIdentity entry to verify")
+	}
+
+	tree5 := NewScanTree(target, EngineWalk, 16)
+	idxOther1 := tree5.AddChild(0, "dup_a.bin", 0, 1700000100, 4096, 4096)
+	idxOther2 := tree5.AddChild(0, "dup_a_link.bin", FlagHardlink, 1700000100, 4096, 0)
+	tree5.RegisterFileLinks([]uint32{idxOther1, idxOther2}, FileIdentity{Device: 1, File: 2002})
+	tree5.Finalize()
+	if VerifyDuplicateFileNode(tree5, entryWithID) {
+		t.Fatal("expected mismatched FileIdentity (MFT/Inode) at same path/size/mtime to be rejected")
+	}
+}

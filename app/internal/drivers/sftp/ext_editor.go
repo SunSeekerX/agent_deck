@@ -19,8 +19,8 @@ import (
 	"unicode"
 
 	appcfg "agent_deck/internal/core/config"
-	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/drivers/ssh"
+	"agent_deck/internal/kit/i18n"
 	"github.com/google/uuid"
 )
 
@@ -40,16 +40,17 @@ type ExternalEditConflict struct {
 
 // ExternalEditSession 描述一条活跃的外部编辑器热同步会话快照
 type ExternalEditSession struct {
-	ID          string    `json:"id"`
-	HostID      string    `json:"hostId"`
-	RemotePath  string    `json:"remotePath"`
-	LocalPath   string    `json:"localPath"`
-	EditorCmd   string    `json:"editorCmd"`
-	RemoteMtime time.Time `json:"remoteMtime"`
-	LastSyncAt  time.Time `json:"lastSyncAt"`
-	SyncCount   int       `json:"syncCount"`
-	LastErr     string    `json:"lastErr,omitempty"`
-	Active      bool      `json:"active"`
+	ID              string    `json:"id"`
+	HostID          string    `json:"hostId"`
+	RemotePath      string    `json:"remotePath"`
+	LocalPath       string    `json:"localPath"`
+	EditorCmd       string    `json:"editorCmd"`
+	RemoteMtime     time.Time `json:"remoteMtime"`
+	LastSyncAt      time.Time `json:"lastSyncAt"`
+	SyncCount       int       `json:"syncCount"`
+	LastErr         string    `json:"lastErr,omitempty"`
+	ConflictPending bool      `json:"conflictPending,omitempty"`
+	Active          bool      `json:"active"`
 }
 
 // ExternalEditorOption 描述本机探测到的可用外部编辑器选项
@@ -72,6 +73,7 @@ type remoteFileOps struct {
 	resolvePath func(ctx context.Context, rawPath string) (string, error)
 	readFile    func(ctx context.Context, remotePath string) ([]byte, time.Time, error)
 	statMtime   func(ctx context.Context, remotePath string) (time.Time, error)
+	statInfo    func(ctx context.Context, remotePath string) (time.Time, int64, error)
 	writeFile   func(ctx context.Context, remotePath string, content []byte) (time.Time, error)
 }
 
@@ -109,15 +111,20 @@ func (m *ExternalEditManager) SetTestHooks(
 type externalEditEntry struct {
 	opMu sync.Mutex // 串行化本会话的轮询回写、强推与拉取，防止并发交错
 
-	mu             sync.Mutex
-	session        ExternalEditSession
-	createdAt      time.Time
-	tempDir        string
-	lastLocalHash  string
-	lastLocalMtime time.Time
-	lastLocalSize  int64
-	conflictHash   string
-	preservedPath  string
+	mu                  sync.Mutex
+	session             ExternalEditSession
+	createdAt           time.Time
+	tempDir             string
+	lastLocalHash       string
+	lastLocalMtime      time.Time
+	lastLocalSize       int64
+	lastRemoteHash      string
+	lastRemoteSize      int64
+	conflictPending     bool
+	conflictHash        string
+	conflictRemoteHash  string
+	conflictRemoteMtime time.Time
+	preservedPath       string
 
 	ops        remoteFileOps
 	onSync     func(ExternalEditSession, error)
@@ -189,6 +196,20 @@ func defaultRemoteFileOpsFactory(mgr *Manager, lease *sshcore.Lease) remoteFileO
 				return time.Time{}, i18n.NewError("t_err_sftp_stat_failed", "Failed to inspect remote file", nil, err)
 			}
 			return st.ModTime(), nil
+		},
+		statInfo: func(ctx context.Context, remotePath string) (time.Time, int64, error) {
+			if mgr == nil {
+				return time.Time{}, 0, i18n.NewError("t_err_sftp_init_failed", "Failed to initialize SFTP subsystem", nil, nil)
+			}
+			cli, home, err := mgr.Client(ctx, lease)
+			if err != nil {
+				return time.Time{}, 0, err
+			}
+			st, err := cli.Stat(ResolvePath(remotePath, home))
+			if err != nil {
+				return time.Time{}, 0, i18n.NewError("t_err_sftp_stat_failed", "Failed to inspect remote file", nil, err)
+			}
+			return st.ModTime(), st.Size(), nil
 		},
 		writeFile: func(ctx context.Context, remotePath string, content []byte) (time.Time, error) {
 			if mgr == nil {
@@ -274,27 +295,22 @@ func (m *ExternalEditManager) OpenForExternalEdit(
 	m.mu.Unlock()
 
 	if existing != nil {
-		existing.mu.Lock()
-		localPath := existing.session.LocalPath
-		cmdToRun := editorCmd
-		if strings.TrimSpace(cmdToRun) == "" {
-			cmdToRun = existing.session.EditorCmd
-		} else {
-			existing.session.EditorCmd = cmdToRun
+		snap, cmdToRun, conflict, reused, err := m.rebindExistingSession(ctx, existing, ops, resolvedRemote, editorCmd, onSync, onConflict)
+		if err != nil {
+			return nil, err
 		}
-		if onSync != nil {
-			existing.onSync = onSync
+		if reused {
+			if err := launchFn(cmdToRun, snap.LocalPath); err != nil {
+				return nil, i18n.NewError("t_err_ext_edit_launch_failed", "Failed to launch external editor", nil, err)
+			}
+			if conflict != nil {
+				existing.mu.Lock()
+				cb := existing.onConflict
+				existing.mu.Unlock()
+				invokeConflictCallback(existing, cb, *conflict)
+			}
+			return &snap, nil
 		}
-		if onConflict != nil {
-			existing.onConflict = onConflict
-		}
-		snap := existing.session
-		existing.mu.Unlock()
-
-		if err := launchFn(cmdToRun, localPath); err != nil {
-			return nil, i18n.NewError("t_err_ext_edit_launch_failed", "Failed to launch external editor", nil, err)
-		}
-		return &snap, nil
 	}
 
 	content, remoteMtime, err := ops.readFile(ctx, resolvedRemote)
@@ -338,13 +354,16 @@ func (m *ExternalEditManager) OpenForExternalEdit(
 		SyncCount:   0,
 		Active:      true,
 	}
+	initialHash := sha256Hex(content)
 	entry := &externalEditEntry{
 		session:        sess,
 		createdAt:      now,
 		tempDir:        tempDir,
-		lastLocalHash:  sha256Hex(content),
+		lastLocalHash:  initialHash,
 		lastLocalMtime: st.ModTime(),
 		lastLocalSize:  st.Size(),
+		lastRemoteHash: initialHash,
+		lastRemoteSize: int64(len(content)),
 		ops:            ops,
 		onSync:         onSync,
 		onConflict:     onConflict,
@@ -366,6 +385,231 @@ func (m *ExternalEditManager) OpenForExternalEdit(
 	return &snap, nil
 }
 
+// rebindExistingSession 在重连或重复打开同一远端文件时原子替换读写 ops，并基于新连接校验远端 mtime/size/hash 基线：
+// 严格保留本地未同步修改；若远端在断连期间也被他人修改且本地存在未同步变更，标记冲突状态供调用方触发冲突决策。
+func (m *ExternalEditManager) rebindExistingSession(
+	ctx context.Context,
+	entry *externalEditEntry,
+	newOps remoteFileOps,
+	resolvedRemote, editorCmd string,
+	onSync func(ExternalEditSession, error),
+	onConflict func(ExternalEditConflict),
+) (ExternalEditSession, string, *ExternalEditConflict, bool, error) {
+	entry.opMu.Lock()
+	defer entry.opMu.Unlock()
+
+	entry.mu.Lock()
+	if !entry.session.Active {
+		entry.mu.Unlock()
+		return ExternalEditSession{}, "", nil, false, nil
+	}
+	localPath := entry.session.LocalPath
+	expectedMtime := entry.session.RemoteMtime
+	lastLocalHash := entry.lastLocalHash
+	lastRemoteHash := entry.lastRemoteHash
+	lastRemoteSize := entry.lastRemoteSize
+	prevConflictPending := entry.conflictPending
+	prevConflictHash := entry.conflictHash
+	prevConflictRemoteMtime := entry.conflictRemoteMtime
+	prevLastErr := entry.session.LastErr
+	sessionID := entry.session.ID
+
+	cmdToRun := strings.TrimSpace(editorCmd)
+	if cmdToRun == "" {
+		cmdToRun = entry.session.EditorCmd
+	} else {
+		entry.session.EditorCmd = cmdToRun
+	}
+	if onSync != nil {
+		entry.onSync = onSync
+	}
+	if onConflict != nil {
+		entry.onConflict = onConflict
+	}
+	entry.ops = newOps
+	entry.mu.Unlock()
+
+	localData, localReadErr := os.ReadFile(localPath)
+	localMissing := errors.Is(localReadErr, os.ErrNotExist)
+	localDirty := false
+	localHash := lastLocalHash
+	if localReadErr == nil {
+		localHash = sha256Hex(localData)
+		localDirty = localHash != lastLocalHash
+	} else if !localMissing {
+		// 无法确认本地文件无未同步修改时，按脏态保守保护，绝不覆写本地文件
+		localDirty = true
+	}
+
+	var (
+		actualMtime    time.Time
+		hasActualMtime bool
+		actualSize     int64
+		hasActualSize  bool
+	)
+	if newOps.statInfo != nil {
+		mt, sz, err := newOps.statInfo(ctx, resolvedRemote)
+		if err != nil {
+			entry.mu.Lock()
+			entry.session.LastErr = err.Error()
+			entry.mu.Unlock()
+			return ExternalEditSession{}, "", nil, true, err
+		}
+		actualMtime = mt
+		hasActualMtime = true
+		actualSize = sz
+		hasActualSize = true
+	} else if newOps.statMtime != nil {
+		mt, err := newOps.statMtime(ctx, resolvedRemote)
+		if err != nil {
+			entry.mu.Lock()
+			entry.session.LastErr = err.Error()
+			entry.mu.Unlock()
+			return ExternalEditSession{}, "", nil, true, err
+		}
+		actualMtime = mt
+		hasActualMtime = true
+	}
+
+	mtimeChanged := hasActualMtime && !expectedMtime.IsZero() && !actualMtime.Equal(expectedMtime)
+	sizeChanged := hasActualSize && lastRemoteSize > 0 && actualSize != lastRemoteSize
+	needRemoteRead := newOps.readFile != nil && (lastRemoteHash != "" || mtimeChanged || sizeChanged || localDirty || localMissing || prevConflictPending || prevConflictHash != "" || strings.TrimSpace(prevLastErr) != "")
+
+	var (
+		remoteData     []byte
+		remoteHash     string
+		hasRemoteData  bool
+		contentChanged bool
+	)
+	if needRemoteRead {
+		data, readMtime, err := newOps.readFile(ctx, resolvedRemote)
+		if err != nil {
+			entry.mu.Lock()
+			entry.session.LastErr = err.Error()
+			entry.mu.Unlock()
+			return ExternalEditSession{}, "", nil, true, err
+		}
+		remoteData = data
+		hasRemoteData = true
+		if !hasActualMtime && !readMtime.IsZero() {
+			actualMtime = readMtime
+			hasActualMtime = true
+			mtimeChanged = !expectedMtime.IsZero() && !actualMtime.Equal(expectedMtime)
+		}
+		remoteHash = sha256Hex(remoteData)
+		remoteSize := int64(len(remoteData))
+		if lastRemoteHash != "" && remoteHash != lastRemoteHash {
+			contentChanged = true
+		} else if lastRemoteSize > 0 && remoteSize != lastRemoteSize {
+			contentChanged = true
+		}
+	}
+
+	remoteChanged := mtimeChanged || sizeChanged || contentChanged
+
+	latchConflict := func(localH string) (ExternalEditSession, *ExternalEditConflict) {
+		conflictErr := i18n.NewError("t_err_ext_edit_conflict", "Remote file was modified externally; sync paused to avoid overwriting", nil, nil)
+		conflictMtime := actualMtime
+		if conflictMtime.IsZero() {
+			conflictMtime = prevConflictRemoteMtime
+		}
+		entry.mu.Lock()
+		entry.conflictPending = true
+		entry.session.ConflictPending = true
+		entry.conflictHash = localH
+		if hasRemoteData {
+			entry.conflictRemoteHash = remoteHash
+		}
+		if !conflictMtime.IsZero() {
+			entry.conflictRemoteMtime = conflictMtime
+		}
+		entry.session.LastErr = conflictErr.Error()
+		snap := entry.session
+		entry.mu.Unlock()
+		return snap, &ExternalEditConflict{
+			SessionID:     sessionID,
+			RemotePath:    resolvedRemote,
+			LocalPath:     localPath,
+			ExpectedMtime: expectedMtime,
+			ActualMtime:   conflictMtime,
+		}
+	}
+
+	// 分支 1：本地存在未同步变更，绝不覆盖本地文件
+	if localDirty {
+		if remoteChanged || prevConflictPending {
+			snap, conflict := latchConflict(localHash)
+			return snap, cmdToRun, conflict, true, nil
+		}
+
+		entry.mu.Lock()
+		entry.conflictHash = ""
+		entry.session.LastErr = ""
+		if hasActualMtime && !actualMtime.IsZero() {
+			entry.session.RemoteMtime = actualMtime
+		}
+		snap := entry.session
+		entry.mu.Unlock()
+		return snap, cmdToRun, nil, true, nil
+	}
+
+	// 若会话已处于未解决冲突锁定态，必须等待用户显式执行 ForcePushSession / PullRemoteSession，绝不静默解锁
+	if prevConflictPending {
+		snap, conflict := latchConflict(localHash)
+		return snap, cmdToRun, conflict, true, nil
+	}
+
+	// 分支 2：本地临时文件缺失或无未同步变更且远端内容已更新，仅在二次确认本地仍干净后刷新临时文件
+	if (localMissing || contentChanged) && hasRemoteData {
+		if !localMissing {
+			if recheckData, rerr := os.ReadFile(localPath); rerr != nil || sha256Hex(recheckData) != lastLocalHash {
+				recheckHash := lastLocalHash
+				if rerr == nil {
+					recheckHash = sha256Hex(recheckData)
+				}
+				snap, conflict := latchConflict(recheckHash)
+				return snap, cmdToRun, conflict, true, nil
+			}
+		}
+		if err := os.MkdirAll(filepath.Dir(localPath), 0o700); err != nil {
+			return ExternalEditSession{}, "", nil, true, i18n.NewError("t_err_ext_edit_temp_failed", "Failed to prepare temporary edit directory", nil, err)
+		}
+		if err := os.WriteFile(localPath, remoteData, 0o600); err != nil {
+			return ExternalEditSession{}, "", nil, true, i18n.NewError("t_err_ext_edit_temp_failed", "Failed to write temporary edit file", nil, err)
+		}
+		st, statErr := os.Stat(localPath)
+		newHash := sha256Hex(remoteData)
+		entry.mu.Lock()
+		entry.lastLocalHash = newHash
+		entry.lastRemoteHash = newHash
+		entry.lastRemoteSize = int64(len(remoteData))
+		if statErr == nil {
+			entry.lastLocalMtime = st.ModTime()
+			entry.lastLocalSize = st.Size()
+		}
+		entry.conflictHash = ""
+		entry.session.LastErr = ""
+		if hasActualMtime && !actualMtime.IsZero() {
+			entry.session.RemoteMtime = actualMtime
+		}
+		entry.session.LastSyncAt = time.Now()
+		snap := entry.session
+		entry.mu.Unlock()
+		return snap, cmdToRun, nil, true, nil
+	}
+
+	// 分支 3：本地干净且远端内容未变（仅清掉旧连接报错并刷新 mtime 基线）
+	entry.mu.Lock()
+	entry.conflictHash = ""
+	entry.session.LastErr = ""
+	if hasActualMtime && !actualMtime.IsZero() {
+		entry.session.RemoteMtime = actualMtime
+	}
+	snap := entry.session
+	entry.mu.Unlock()
+	return snap, cmdToRun, nil, true, nil
+}
+
 func entryHasUnsyncedChanges(entry *externalEditEntry) bool {
 	if entry == nil {
 		return false
@@ -373,6 +617,7 @@ func entryHasUnsyncedChanges(entry *externalEditEntry) bool {
 	entry.mu.Lock()
 	localPath := entry.session.LocalPath
 	lastHash := entry.lastLocalHash
+	conflictPending := entry.conflictPending
 	conflictHash := entry.conflictHash
 	lastErr := entry.session.LastErr
 	entry.mu.Unlock()
@@ -390,7 +635,7 @@ func entryHasUnsyncedChanges(entry *externalEditEntry) bool {
 	if st.IsDir() {
 		return true
 	}
-	if conflictHash != "" || strings.TrimSpace(lastErr) != "" {
+	if conflictPending || conflictHash != "" || strings.TrimSpace(lastErr) != "" {
 		return true
 	}
 	data, err := os.ReadFile(localPath)
@@ -458,11 +703,33 @@ func (m *ExternalEditManager) pollOnce(ctx context.Context, entry *externalEditE
 	lastMtime := entry.lastLocalMtime
 	lastSize := entry.lastLocalSize
 	expectedMtime := entry.session.RemoteMtime
+	lastRemoteHash := entry.lastRemoteHash
+	lastRemoteSize := entry.lastRemoteSize
+	conflictPending := entry.conflictPending
 	conflictHash := entry.conflictHash
 	sessionID := entry.session.ID
+	ops := entry.ops
 	onSync := entry.onSync
 	onConflict := entry.onConflict
 	entry.mu.Unlock()
+
+	// 持久化冲突锁守卫：只要冲突未通过 ForcePushSession / PullRemoteSession 显式解除，
+	// 无论用户后续多少次修改本地文件、也无论远端 mtime 是否相同，严禁自动写回覆盖远端。
+	if conflictPending {
+		if st, serr := os.Stat(localPath); serr == nil && st.Size() <= DefaultMaxEditBytes {
+			if data, rerr := os.ReadFile(localPath); rerr == nil {
+				curHash := sha256Hex(data)
+				entry.mu.Lock()
+				if entry.conflictPending {
+					entry.conflictHash = curHash
+					entry.lastLocalMtime = st.ModTime()
+					entry.lastLocalSize = st.Size()
+				}
+				entry.mu.Unlock()
+			}
+		}
+		return
+	}
 
 	st, err := os.Stat(localPath)
 	if err != nil {
@@ -495,7 +762,20 @@ func (m *ExternalEditManager) pollOnce(ctx context.Context, entry *externalEditE
 	opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	actualMtime, statErr := entry.ops.statMtime(opCtx, remotePath)
+	var (
+		actualMtime   time.Time
+		actualSize    int64
+		hasActualSize bool
+		statErr       error
+	)
+	if ops.statInfo != nil {
+		actualMtime, actualSize, statErr = ops.statInfo(opCtx, remotePath)
+		if statErr == nil {
+			hasActualSize = true
+		}
+	} else if ops.statMtime != nil {
+		actualMtime, statErr = ops.statMtime(opCtx, remotePath)
+	}
 	if statErr != nil {
 		if ctx.Err() != nil {
 			return
@@ -508,11 +788,47 @@ func (m *ExternalEditManager) pollOnce(ctx context.Context, entry *externalEditE
 		return
 	}
 
-	// 保守冲突检测：若远端 mtime 已改变则严禁盲目覆盖，立即通知调用方处理冲突
-	if !expectedMtime.IsZero() && !actualMtime.Equal(expectedMtime) {
+	// Local polling may skip unchanged large files. Once an edit is pending,
+	// verify the entire remote baseline, including same-second, same-size edits.
+	mtimeChanged := !expectedMtime.IsZero() && !actualMtime.Equal(expectedMtime)
+	sizeChanged := hasActualSize && lastRemoteSize > 0 && actualSize != lastRemoteSize
+	remoteConflict := mtimeChanged || sizeChanged
+	var observedRemoteHash string
+
+	if !remoteConflict && lastRemoteHash != "" && ops.readFile != nil {
+		remoteData, readMtime, readErr := ops.readFile(opCtx, remotePath)
+		if readErr != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			entry.mu.Lock()
+			entry.session.LastErr = readErr.Error()
+			snap := entry.session
+			entry.mu.Unlock()
+			invokeSyncCallback(entry, onSync, snap, readErr)
+			return
+		}
+		if actualMtime.IsZero() && !readMtime.IsZero() {
+			actualMtime = readMtime
+		}
+		observedRemoteHash = sha256Hex(remoteData)
+		if observedRemoteHash != lastRemoteHash || (lastRemoteSize > 0 && int64(len(remoteData)) != lastRemoteSize) {
+			remoteConflict = true
+		}
+	}
+
+	if remoteConflict {
 		conflictErr := i18n.NewError("t_err_ext_edit_conflict", "Remote file was modified externally; sync paused to avoid overwriting", nil, nil)
 		entry.mu.Lock()
+		entry.conflictPending = true
+		entry.session.ConflictPending = true
 		entry.conflictHash = newHash
+		if observedRemoteHash != "" {
+			entry.conflictRemoteHash = observedRemoteHash
+		}
+		if !actualMtime.IsZero() {
+			entry.conflictRemoteMtime = actualMtime
+		}
 		entry.session.LastErr = conflictErr.Error()
 		entry.mu.Unlock()
 		invokeConflictCallback(entry, onConflict, ExternalEditConflict{
@@ -525,7 +841,7 @@ func (m *ExternalEditManager) pollOnce(ctx context.Context, entry *externalEditE
 		return
 	}
 
-	newRemoteMtime, writeErr := entry.ops.writeFile(opCtx, remotePath, data)
+	newRemoteMtime, writeErr := ops.writeFile(opCtx, remotePath, data)
 	if writeErr != nil {
 		if ctx.Err() != nil {
 			return
@@ -542,7 +858,13 @@ func (m *ExternalEditManager) pollOnce(ctx context.Context, entry *externalEditE
 	entry.lastLocalHash = newHash
 	entry.lastLocalMtime = st.ModTime()
 	entry.lastLocalSize = st.Size()
+	entry.lastRemoteHash = newHash
+	entry.lastRemoteSize = int64(len(data))
+	entry.conflictPending = false
+	entry.session.ConflictPending = false
 	entry.conflictHash = ""
+	entry.conflictRemoteHash = ""
+	entry.conflictRemoteMtime = time.Time{}
 	entry.session.RemoteMtime = newRemoteMtime
 	entry.session.LastSyncAt = time.Now()
 	entry.session.SyncCount++
@@ -591,6 +913,7 @@ func (m *ExternalEditManager) ForcePushSession(ctx context.Context, sessionID st
 	}
 	localPath := entry.session.LocalPath
 	remotePath := entry.session.RemotePath
+	ops := entry.ops
 	onSync := entry.onSync
 	entry.mu.Unlock()
 
@@ -600,7 +923,7 @@ func (m *ExternalEditManager) ForcePushSession(ctx context.Context, sessionID st
 	}
 	st, statErr := os.Stat(localPath)
 
-	newRemoteMtime, err := entry.ops.writeFile(ctx, remotePath, data)
+	newRemoteMtime, err := ops.writeFile(ctx, remotePath, data)
 	if err != nil {
 		entry.mu.Lock()
 		entry.session.LastErr = err.Error()
@@ -610,13 +933,20 @@ func (m *ExternalEditManager) ForcePushSession(ctx context.Context, sessionID st
 		return err
 	}
 
+	pushedHash := sha256Hex(data)
 	entry.mu.Lock()
-	entry.lastLocalHash = sha256Hex(data)
+	entry.lastLocalHash = pushedHash
+	entry.lastRemoteHash = pushedHash
+	entry.lastRemoteSize = int64(len(data))
 	if statErr == nil {
 		entry.lastLocalMtime = st.ModTime()
 		entry.lastLocalSize = st.Size()
 	}
+	entry.conflictPending = false
+	entry.session.ConflictPending = false
 	entry.conflictHash = ""
+	entry.conflictRemoteHash = ""
+	entry.conflictRemoteMtime = time.Time{}
 	entry.session.RemoteMtime = newRemoteMtime
 	entry.session.LastSyncAt = time.Now()
 	entry.session.SyncCount++
@@ -648,10 +978,11 @@ func (m *ExternalEditManager) PullRemoteSession(ctx context.Context, sessionID s
 	}
 	localPath := entry.session.LocalPath
 	remotePath := entry.session.RemotePath
+	ops := entry.ops
 	onSync := entry.onSync
 	entry.mu.Unlock()
 
-	data, newRemoteMtime, err := entry.ops.readFile(ctx, remotePath)
+	data, newRemoteMtime, err := ops.readFile(ctx, remotePath)
 	if err != nil {
 		entry.mu.Lock()
 		entry.session.LastErr = err.Error()
@@ -665,13 +996,20 @@ func (m *ExternalEditManager) PullRemoteSession(ctx context.Context, sessionID s
 	}
 	st, statErr := os.Stat(localPath)
 
+	pulledHash := sha256Hex(data)
 	entry.mu.Lock()
-	entry.lastLocalHash = sha256Hex(data)
+	entry.lastLocalHash = pulledHash
+	entry.lastRemoteHash = pulledHash
+	entry.lastRemoteSize = int64(len(data))
 	if statErr == nil {
 		entry.lastLocalMtime = st.ModTime()
 		entry.lastLocalSize = st.Size()
 	}
+	entry.conflictPending = false
+	entry.session.ConflictPending = false
 	entry.conflictHash = ""
+	entry.conflictRemoteHash = ""
+	entry.conflictRemoteMtime = time.Time{}
 	entry.session.RemoteMtime = newRemoteMtime
 	entry.session.LastSyncAt = time.Now()
 	entry.session.LastErr = ""

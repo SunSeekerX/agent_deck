@@ -131,7 +131,7 @@ export function FeatureBento({ localeCode, copy }: FeatureBentoProps) {
                 <span style={{ color: sourceItem.accentHex }}>{sourceItem.name}</span>
                 <span className="mx-2 text-[var(--text-muted)]">→</span>
                 <span className="text-[var(--accent-cyan)]">
-                  {isFastPath ? 'Fast-Path' : 'Canonical IR'}
+                  {isFastPath ? b.routeDirect : b.routeTranslate}
                 </span>
                 <span className="mx-2 text-[var(--text-muted)]">→</span>
                 <span style={{ color: targetItem.accentHex }}>{targetItem.name}</span>
@@ -192,7 +192,7 @@ export function FeatureBento({ localeCode, copy }: FeatureBentoProps) {
                 </code>
               ) : (
                 <code>
-                  <span className="text-slate-500">{'// opencode.jsonc — comment-preserving AST patch\n'}</span>
+                  <span className="text-slate-500">{'// opencode.jsonc\n'}</span>
                   {'{\n  "provider": "anthropic",\n  "model": "claude-sonnet-4-5",\n  "mcp": { "agentdeck": { "enabled": true } }\n}'}
                 </code>
               )}

@@ -17,6 +17,7 @@ import (
 	sshcore "agent_deck/internal/drivers/ssh"
 	"agent_deck/internal/kit/formats"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -105,6 +106,11 @@ type editorDrawerState struct {
 	SubagentModel  string
 	ReasoningModel string
 
+	// 自动压缩阈值覆盖（Antigravity CLI / Claude Code / Codex CLI）
+	AutoCompactThreshold string
+	SavedAutoCompact     string
+	AutoCompactEdited    bool
+
 	// 本地网关通用模型映射草稿
 	ModelMapFromDraft string
 	ModelMapToDraft   string
@@ -115,6 +121,21 @@ type editorDrawerState struct {
 	CodeEditor  *editor.State
 	DiffViewer  *editor.DiffState
 	SoftWrap    bool
+
+	// 隐私模式只读脱敏预览缓存与当前弹窗局部解锁标记（底层 OriginalBuf / EditBuf 保持原样不污染）
+	RevealRawForEdit    bool
+	redactedCacheGen    uint64
+	redactedRawPath     string
+	redactedRawVer      uint64
+	redactedRawOrigVer  uint64
+	redactedRawOrigText string
+	redactedRawEditor   *editor.State
+
+	redactedDiffPath     string
+	redactedDiffVer      uint64
+	redactedDiffOrigVer  uint64
+	redactedDiffOrigText string
+	redactedDiffViewer   *editor.DiffState
 
 	// 快照与重载反馈
 	Snapshots  []appcfg.SnapshotMeta
@@ -135,19 +156,30 @@ type editorDrawerState struct {
 	RemotePath     string
 }
 
-// OpenAgentEditor 打开指定 Agent 的右侧配置编辑抽屉（加载可视化字段 + 源码编辑器 + 快照）。
+// OpenAgentEditor 打开指定 Agent 的配置编辑弹窗。
 func (m *Module) OpenAgentEditor(agentKey string, subTab int) {
+	m.openAgentEditorAt(agentKey, subTab, 0)
+}
+
+func (m *Module) openAgentEditorAt(agentKey string, subTab, fileIdx int) {
 	ag, _, ok := m.findAgentByKey(agentKey)
 	if !ok {
 		return
 	}
-	if hostID, remotePath, isRemote := parseRemoteURI(ag.PrimaryConfigPath); isRemote {
-		if err := m.OpenRemoteFileInEditor(hostID, ag.Env.Label, remotePath, 1); err != nil {
+	if fileIdx < 0 || fileIdx >= len(ag.Files) {
+		fileIdx = 0
+	}
+	selectedPath := ag.PrimaryConfigPath
+	if fileIdx > 0 {
+		selectedPath = ag.Files[fileIdx].AbsPath
+	}
+	if hostID, remotePath, isRemote := parseRemoteURI(selectedPath); isRemote {
+		if err := m.OpenRemoteFileInEditor(hostID, ag.Env.Label, remotePath, subTab); err != nil {
 			m.toast(i18n.T("t_ssh_toast_remote_open_failed"), i18n.FormatError(err), "error")
 			return
 		}
 		m.editorDrawer.AgentKey = agentKey
-		m.editorDrawer.FileIndex = 0
+		m.editorDrawer.FileIndex = fileIdx
 		return
 	}
 	if ag.ActiveProfileID != "" {
@@ -156,7 +188,7 @@ func (m *Module) OpenAgentEditor(agentKey string, subTab int) {
 	m.editorDrawer = editorDrawerState{
 		Open:                 true,
 		AgentKey:             agentKey,
-		FileIndex:            0,
+		FileIndex:            fileIdx,
 		SubTab:               subTab,
 		SoftWrap:             true,
 		BaseURL:              ag.Visual.BaseURL,
@@ -170,6 +202,8 @@ func (m *Module) OpenAgentEditor(agentKey string, subTab int) {
 		HaikuModel:           ag.Visual.HaikuModel,
 		SubagentModel:        ag.Visual.SubagentModel,
 		ReasoningModel:       ag.Visual.ReasoningModel,
+		AutoCompactThreshold: ag.Visual.AutoCompactThreshold,
+		SavedAutoCompact:     ag.Visual.AutoCompactThreshold,
 		ActiveProfileID:      ag.ActiveProfileID,
 		ActiveProfileName:    ag.ActiveProfile,
 		ActiveProfileBaseURL: ag.Visual.BaseURL,
@@ -178,8 +212,40 @@ func (m *Module) OpenAgentEditor(agentKey string, subTab int) {
 	m.editorDrawer.InitialVisual = m.editorDrawer.currentVisualConfig()
 	rel := registry.EvaluateReload(ag)
 	m.editorDrawer.LastReload = &rel
-	m.loadEditorFileAt(0)
+	m.loadEditorFileAt(fileIdx)
+	m.resetEditorEndpoint(ag)
 	m.bumpEditor()
+}
+
+func (m *Module) resetEditorEndpoint(ag registry.DiscoveredAgent) {
+	credURL := ""
+	if strings.TrimSpace(m.editorDrawer.APIKey) != "" {
+		credURL = m.editorDrawer.BaseURL
+	}
+	m.resetEndpointTools(&m.editorTools, ag.Key, m.editorDrawer.BaseURL, credURL, false)
+	m.editorTools.DefaultCredential = credURL == "" && m.editorDrawer.APIKey != ""
+	if isAutoFetchableEndpoint(m.editorDrawer.BaseURL, m.editorDrawer.APIKey) {
+		m.scheduleAutoFetchModels(&m.editorTools, m.editorEndpointTarget(ag), 0)
+	}
+}
+
+func (m *Module) editorEndpointTarget(ag registry.DiscoveredAgent) endpointToolTarget {
+	return endpointToolTarget{
+		OnURLChanged: func() { m.editorDrawer.ShowAPIKey = false },
+		OnCrossUpstreamCleared: func() {
+			m.editorDrawer.AuthEdited = false
+		},
+		Scope:           "editor",
+		ContextKey:      ag.Key,
+		ClientVersion:   strings.TrimPrefix(m.agentVersions[ag.Key].InstalledVersion, "v"),
+		ProtocolForWire: func(wire string) appcfg.Protocol { return effectiveEndpointToolProtocol(ag, wire) },
+		Protocol:        effectiveEndpointToolProtocol(ag, m.editorDrawer.WireAPI),
+		BaseURL:         &m.editorDrawer.BaseURL,
+		APIKey:          &m.editorDrawer.APIKey,
+		Model:           &m.editorDrawer.Model,
+		FastModel:       &m.editorDrawer.FastModel,
+		WireAPI:         &m.editorDrawer.WireAPI,
+	}
 }
 
 // OpenRemoteFileInEditor 通过 L2 sshcore.RemoteFilePort 在内联配置抽屉中直接加载并编辑远端 SFTP 文件。
@@ -277,7 +343,10 @@ func (m *Module) OpenRemoteFileInEditor(hostID, title, remotePath string, subTab
 
 // CloseEditorDrawer 关闭配置编辑弹窗并同步文件监听快照。
 func (m *Module) CloseEditorDrawer() {
+	m.cancelEndpointAutoFetch(&m.editorTools)
 	m.editorDrawer.Open = false
+	m.editorDrawer.ShowAPIKey = false
+	m.editorDrawer.RevealRawForEdit = false
 	m.syncEditorWatchSnapshot()
 	m.bumpEditor()
 }
@@ -349,9 +418,12 @@ func (m *Module) loadEditorFileAt(fileIdx int) {
 	}
 	m.agentEditorLoadGen++
 	gen := m.agentEditorLoadGen
+	m.editorDrawer.ShowAPIKey = false
+	m.editorDrawer.RevealRawForEdit = false
 	m.editorDrawer.Loading = true
 	m.editorDrawer.ValidationErr = ""
 	snapDir, demo := m.snapDir(), m.isDemo()
+	subTab := m.editorDrawer.SubTab
 	load := func() {
 		var draft *registry.ConfigDraft
 		var err error
@@ -362,9 +434,20 @@ func (m *Module) loadEditorFileAt(fileIdx int) {
 		}
 		var files map[string]*editorFileDraft
 		var visual registry.VisualConfig
+		var sections []visualParamSection
+		var outline []configTOCEntry
 		if err == nil {
 			files = prepareEditorDraftFiles(draft, snapDir, ag.Spec.ID)
 			visual, _ = draft.Visual()
+			// Parse only the chosen file and view in the existing load worker.
+			if selected := files[filePath]; selected != nil {
+				switch subTab {
+				case 0:
+					sections = parseVisualParams(selected.file.File.Format, selected.buffer.String())
+				case 1:
+					outline = parseConfigOutline(selected.file.File.Format, selected.buffer.String())
+				}
+			}
 		}
 		m.updateUI(func() {
 			if m.agentEditorLoadGen != gen || m.editorDrawer.AgentKey != ag.Key || !m.editorDrawer.Open {
@@ -382,12 +465,27 @@ func (m *Module) loadEditorFileAt(fileIdx int) {
 			d.ExternalModified = false
 			// Demo inventory may contain connection metadata absent from its sample file.
 			if !demo {
+				changed := d.BaseURL != visual.BaseURL || d.APIKey != visual.APIKey || d.WireAPI != visual.WireAPI
 				d.setDraftVisual(visual)
+				if changed {
+					m.resetEditorEndpoint(ag)
+				}
+				d.SavedAutoCompact = visual.AutoCompactThreshold
 				if firstLoad && !d.SyncProfileManual {
 					d.ActiveProfileBaseURL = visual.BaseURL
 				}
 			}
-			m.showEditorDraftFile(filePath, fileIdx)
+			if m.showEditorDraftFile(filePath, fileIdx) {
+				switch subTab {
+				case 0:
+					d.cacheVisualParams(sections)
+				case 1:
+					d.cacheOutline(outline)
+				}
+			}
+			if m.editorTools.CatalogPending {
+				m.syncEditorBasicDraft()
+			}
 			m.reconcileEditorProfileSync()
 			m.editorRev.Bump()
 		})
@@ -401,23 +499,29 @@ func (m *Module) loadEditorFileAt(fileIdx int) {
 
 func (d *editorDrawerState) currentVisualConfig() registry.VisualConfig {
 	return registry.VisualConfig{
-		ReplaceProviderAuth: d.AuthEdited,
-		BaseURL:             strings.TrimSpace(d.BaseURL),
-		APIKey:              strings.TrimSpace(d.APIKey),
-		Model:               strings.TrimSpace(d.Model),
-		FastModel:           strings.TrimSpace(d.FastModel),
-		WireAPI:             strings.TrimSpace(d.WireAPI),
-		AuthMode:            strings.TrimSpace(d.AuthMode),
-		SonnetModel:         strings.TrimSpace(d.SonnetModel),
-		OpusModel:           strings.TrimSpace(d.OpusModel),
-		HaikuModel:          strings.TrimSpace(d.HaikuModel),
-		SubagentModel:       strings.TrimSpace(d.SubagentModel),
-		ReasoningModel:      strings.TrimSpace(d.ReasoningModel),
+		ReplaceProviderAuth:  d.AuthEdited,
+		AutoCompactEdited:    d.AutoCompactEdited || d.hasAutoCompactChanges(),
+		BaseURL:              strings.TrimSpace(d.BaseURL),
+		APIKey:               strings.TrimSpace(d.APIKey),
+		Model:                strings.TrimSpace(d.Model),
+		FastModel:            strings.TrimSpace(d.FastModel),
+		WireAPI:              strings.TrimSpace(d.WireAPI),
+		AuthMode:             strings.TrimSpace(d.AuthMode),
+		SonnetModel:          strings.TrimSpace(d.SonnetModel),
+		OpusModel:            strings.TrimSpace(d.OpusModel),
+		HaikuModel:           strings.TrimSpace(d.HaikuModel),
+		SubagentModel:        strings.TrimSpace(d.SubagentModel),
+		ReasoningModel:       strings.TrimSpace(d.ReasoningModel),
+		AutoCompactThreshold: strings.TrimSpace(d.AutoCompactThreshold),
 	}
 }
 
+func (d *editorDrawerState) hasAutoCompactChanges() bool {
+	return strings.TrimSpace(d.AutoCompactThreshold) != strings.TrimSpace(d.SavedAutoCompact)
+}
+
 func (d *editorDrawerState) hasVisualBasicChanges() bool {
-	if d.AuthEdited {
+	if d.AuthEdited || d.AutoCompactEdited {
 		return true
 	}
 	cur := d.currentVisualConfig()
@@ -432,7 +536,8 @@ func (d *editorDrawerState) hasVisualBasicChanges() bool {
 		cur.OpusModel != init.OpusModel ||
 		cur.HaikuModel != init.HaikuModel ||
 		cur.SubagentModel != init.SubagentModel ||
-		cur.ReasoningModel != init.ReasoningModel
+		cur.ReasoningModel != init.ReasoningModel ||
+		cur.AutoCompactThreshold != init.AutoCompactThreshold
 }
 
 func (d *editorDrawerState) hasParamBufferChanges() bool {
@@ -544,6 +649,7 @@ func (m *Module) saveRemoteRawEditorConfig(closeAfter bool) {
 				m.editorDrawer.ValidationErr = ""
 				m.editorDrawer.LoadedMtime = mtime
 				m.editorDrawer.OriginalText = content
+				m.editorDrawer.invalidateRedactedCache()
 				origBuf := editor.NewBuffer(content)
 				lang := editor.LanguageForText(path.Base(remotePath), content)
 				origBuf.SetLanguage(lang)
@@ -811,6 +917,93 @@ func renderStyledInputSigPassword(p uikit.Palette, key string, sig *ui.Signal[st
 	return inp
 }
 
+func (d *editorDrawerState) invalidateRedactedCache() {
+	if d == nil {
+		return
+	}
+	d.redactedCacheGen++
+	d.redactedRawEditor = nil
+	d.redactedRawOrigText = ""
+	d.redactedDiffViewer = nil
+	d.redactedDiffOrigText = ""
+}
+
+func (d *editorDrawerState) ensureRedactedCodeEditor() *editor.State {
+	if d == nil || d.CodeEditor == nil || d.EditBuf == nil {
+		return nil
+	}
+	ver := d.EditBuf.Version()
+	origVer := uint64(0)
+	if d.OriginalBuf != nil {
+		origVer = d.OriginalBuf.Version()
+	}
+	if d.redactedRawEditor != nil &&
+		d.redactedRawPath == d.LoadedPath &&
+		d.redactedRawVer == ver &&
+		d.redactedRawOrigVer == origVer &&
+		d.redactedRawOrigText == d.OriginalText {
+		d.redactedRawEditor.SoftWrap = d.SoftWrap
+		return d.redactedRawEditor
+	}
+	redactedOrig, redactedEdit, _ := privacy.RedactDiffPair(d.OriginalText, d.EditBuf.String())
+	origBuf := editor.NewBuffer(redactedOrig)
+	editBuf := editor.NewBuffer(redactedEdit)
+	lang := editor.LanguageForText(filepath.Base(d.LoadedPath), redactedEdit)
+	origBuf.SetLanguage(lang)
+	editBuf.SetLanguage(lang)
+	st := &editor.State{
+		Buffer:   editBuf,
+		DiffBase: origBuf,
+		ReadOnly: true,
+		SoftWrap: d.SoftWrap,
+	}
+	d.redactedRawPath = d.LoadedPath
+	d.redactedRawVer = ver
+	d.redactedRawOrigVer = origVer
+	d.redactedRawOrigText = d.OriginalText
+	d.redactedRawEditor = st
+	return st
+}
+
+func (d *editorDrawerState) ensureRedactedDiffViewer() *editor.DiffState {
+	if d == nil || d.DiffViewer == nil || d.EditBuf == nil {
+		return nil
+	}
+	ver := d.EditBuf.Version()
+	origVer := uint64(0)
+	if d.OriginalBuf != nil {
+		origVer = d.OriginalBuf.Version()
+	}
+	if d.redactedDiffViewer != nil &&
+		d.redactedDiffPath == d.LoadedPath &&
+		d.redactedDiffVer == ver &&
+		d.redactedDiffOrigVer == origVer &&
+		d.redactedDiffOrigText == d.OriginalText {
+		d.redactedDiffViewer.Wrap = d.SoftWrap
+		d.redactedDiffViewer.Layout = d.DiffViewer.Layout
+		return d.redactedDiffViewer
+	}
+	redactedOrig, redactedEdit, _ := privacy.RedactDiffPair(d.OriginalText, d.EditBuf.String())
+	origBuf := editor.NewBuffer(redactedOrig)
+	editBuf := editor.NewBuffer(redactedEdit)
+	lang := editor.LanguageForText(filepath.Base(d.LoadedPath), redactedEdit)
+	origBuf.SetLanguage(lang)
+	editBuf.SetLanguage(lang)
+	dv := &editor.DiffState{
+		Old:      origBuf,
+		New:      editBuf,
+		Layout:   d.DiffViewer.Layout,
+		Editable: false,
+		Wrap:     d.SoftWrap,
+	}
+	d.redactedDiffPath = d.LoadedPath
+	d.redactedDiffVer = ver
+	d.redactedDiffOrigVer = origVer
+	d.redactedDiffOrigText = d.OriginalText
+	d.redactedDiffViewer = dv
+	return dv
+}
+
 func (d *editorDrawerState) cachedPreviewLines(maxLines int) (previewText string, totalLines int, truncated bool, empty bool) {
 	if d.PreviewCacheValid && d.PreviewCacheSource == d.OriginalText && d.PreviewCacheMaxLines == maxLines {
 		return d.PreviewCacheText, d.PreviewCacheLines, d.PreviewCacheTrunc, d.PreviewCacheEmpty
@@ -848,6 +1041,15 @@ func (d *editorDrawerState) currentRawContent() string {
 	return d.OriginalText
 }
 
+func (d *editorDrawerState) cacheOutline(entries []configTOCEntry) {
+	d.tocCacheHasBuf = true
+	d.tocCacheFormat = d.LoadedFormat
+	d.tocCacheVersion = d.EditBuf.Version()
+	d.tocCacheTextLen = d.EditBuf.Len()
+	d.tocCacheSource = ""
+	d.tocCacheEntries = entries
+}
+
 func (d *editorDrawerState) cachedOutlineEntries() []configTOCEntry {
 	hasBuf := d.EditBuf != nil
 	if hasBuf {
@@ -857,12 +1059,7 @@ func (d *editorDrawerState) cachedOutlineEntries() []configTOCEntry {
 		}
 		text := d.EditBuf.String()
 		entries := parseConfigOutline(d.LoadedFormat, text)
-		d.tocCacheHasBuf = true
-		d.tocCacheFormat = d.LoadedFormat
-		d.tocCacheVersion = ver
-		d.tocCacheTextLen = len(text)
-		d.tocCacheSource = ""
-		d.tocCacheEntries = entries
+		d.cacheOutline(entries)
 		return entries
 	}
 	if !d.tocCacheHasBuf && d.tocCacheFormat == d.LoadedFormat && d.tocCacheTextLen == len(d.OriginalText) && d.tocCacheSource == d.OriginalText {
@@ -878,6 +1075,15 @@ func (d *editorDrawerState) cachedOutlineEntries() []configTOCEntry {
 	return entries
 }
 
+func (d *editorDrawerState) cacheVisualParams(sections []visualParamSection) {
+	d.paramsCacheHasBuf = true
+	d.paramsCacheFormat = d.LoadedFormat
+	d.paramsCacheVersion = d.EditBuf.Version()
+	d.paramsCacheTextLen = d.EditBuf.Len()
+	d.paramsCacheSource = ""
+	d.paramsCacheSections = sections
+}
+
 func (d *editorDrawerState) cachedVisualParamSections() []visualParamSection {
 	hasBuf := d.EditBuf != nil
 	if hasBuf {
@@ -887,12 +1093,7 @@ func (d *editorDrawerState) cachedVisualParamSections() []visualParamSection {
 		}
 		text := d.EditBuf.String()
 		secs := parseVisualParams(d.LoadedFormat, text)
-		d.paramsCacheHasBuf = true
-		d.paramsCacheFormat = d.LoadedFormat
-		d.paramsCacheVersion = ver
-		d.paramsCacheTextLen = len(text)
-		d.paramsCacheSource = ""
-		d.paramsCacheSections = secs
+		d.cacheVisualParams(secs)
 		return secs
 	}
 	if !d.paramsCacheHasBuf && d.paramsCacheFormat == d.LoadedFormat && d.paramsCacheTextLen == len(d.OriginalText) && d.paramsCacheSource == d.OriginalText {
@@ -984,7 +1185,10 @@ func (m *Module) jumpEditorToLine(line1Based int, tocID string, highlightColor s
 	}
 	m.editorDrawer.ActiveTOCID = tocID
 	m.editorDrawer.ActiveTOCLine = line1Based
-	if st := m.editorDrawer.CodeEditor; st != nil && st.Buffer != nil {
+	jumpTarget := func(st *editor.State) {
+		if st == nil || st.Buffer == nil {
+			return
+		}
 		lineIdx := line1Based - 1
 		if maxLine := st.Buffer.LineCount() - 1; maxLine >= 0 && lineIdx > maxLine {
 			lineIdx = maxLine
@@ -998,6 +1202,10 @@ func (m *Module) jumpEditorToLine(line1Based int, tocID string, highlightColor s
 			st.LineBackgrounds = []editor.LineBackground{{First: lineIdx, Last: lineIdx, Color: highlightColor}}
 		}
 		st.Refresh()
+	}
+	jumpTarget(m.editorDrawer.CodeEditor)
+	if m.privacyMask() {
+		jumpTarget(m.editorDrawer.ensureRedactedCodeEditor())
 	}
 	m.bumpEditor()
 }

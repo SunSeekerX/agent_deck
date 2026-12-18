@@ -115,8 +115,8 @@ func fillFileMetaKnownStat(meta *SessionMeta, filePath string, size, mtimeMs int
 		meta.LastMessage = oneLineSummary(meta.LastMessage, summaryMaxRunes)
 	}
 	meta.EndStatus = normalizeEndStatus(meta.EndStatus)
-	if meta.MetaVersion < CurrentSessionMetaVersion {
-		meta.MetaVersion = CurrentSessionMetaVersion
+	if revision := requiredSessionMetaVersion(meta.AgentID); meta.MetaVersion < revision {
+		meta.MetaVersion = revision
 	}
 	if meta.Key == "" {
 		meta.Key = makeSessionKey(meta.EnvID, meta.AgentID, meta.SessionID)
@@ -668,7 +668,7 @@ func extractAnyText(v any) string {
 		for _, item := range val {
 			if m, ok := item.(map[string]any); ok {
 				typ := asString(m["type"])
-				if typ == "image" || typ == "input_image" || typ == "thinking" || typ == "redacted_thinking" || typ == "tool_use" || typ == "tool_result" {
+				if typ == "image" || typ == "input_image" || typ == "thinking" || typ == "think" || typ == "redacted_thinking" || typ == "redactedThinking" || typ == "tool_use" || typ == "tool_result" {
 					continue
 				}
 				if t := asString(m["text"]); strings.TrimSpace(t) != "" {
@@ -858,7 +858,7 @@ func classifyTool(agentID, rawName, namespace string) (ToolKind, string) {
 			}
 			return ToolOther, ""
 		}
-	case "gemini":
+	case "gemini", "qwen_code":
 		switch rawName {
 		case "run_shell_command":
 			return ToolShell, ""
@@ -878,7 +878,7 @@ func classifyTool(agentID, rawName, namespace string) (ToolKind, string) {
 			}
 			return ToolOther, ""
 		}
-	case "opencode":
+	case "opencode", "kilo_cli", "mimo_code", "zcode":
 		switch rawName {
 		case "bash":
 			return ToolShell, ""
@@ -1623,6 +1623,78 @@ func sqliteTableExists(db *sql.DB, tableName string) bool {
 		tableName,
 	).Scan(&exists)
 	return err == nil && exists == 1
+}
+
+// sqliteTableColumns 返回指定 SQLite 表的小写列名集合，用于兼容不同客户端版本的 schema 差异
+func sqliteTableColumns(db *sql.DB, tableName string) map[string]bool {
+	cols := make(map[string]bool)
+	rows, err := db.Query("PRAGMA table_info(" + tableName + ")")
+	if err != nil {
+		return cols
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid       int
+			name, typ string
+			notnull   int
+			dflt      sql.NullString
+			pk        int
+		)
+		if rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) == nil && name != "" {
+			cols[strings.ToLower(name)] = true
+		}
+	}
+	return cols
+}
+
+// sqliteColumnExists 判断指定 SQLite 表中是否存在某列
+func sqliteColumnExists(db *sql.DB, tableName, colName string) bool {
+	return sqliteTableColumns(db, tableName)[strings.ToLower(colName)]
+}
+
+// readFilePreview 以有界上限读取文件内容，避免异常大文件在元数据扫描阶段引发内存峰值
+func readFilePreview(path string, maxBytes int64) ([]byte, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	if maxBytes <= 0 {
+		raw, rerr := io.ReadAll(f)
+		return raw, false, rerr
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return raw[:maxBytes], true, nil
+	}
+	return raw, false, nil
+}
+
+// dedupeCleanPaths 对候选路径列表执行 Clean 与忽略大小写去重
+func dedupeCleanPaths(paths ...string) []string {
+	var out []string
+	for _, p := range paths {
+		s := strings.TrimSpace(p)
+		if s == "" {
+			continue
+		}
+		clean := filepath.Clean(s)
+		dup := false
+		for _, exist := range out {
+			if strings.EqualFold(exist, clean) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, clean)
+		}
+	}
+	return out
 }
 
 // isNonEmptyMessageMeta 判断消息元数据是否包含任意有效字段

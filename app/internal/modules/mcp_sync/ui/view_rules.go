@@ -198,6 +198,7 @@ func (ctrl *Controller) renderRulesModule(p uikit.Palette) {
 		folderCount int
 		envCount    int
 		locale      string
+		privacyMask bool
 	}
 	ui.Column().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
 		ui.DynamicOn(func() rulesTopKey {
@@ -212,6 +213,7 @@ func (ctrl *Controller) renderRulesModule(p uikit.Palette) {
 				folderCount: len(ctrl.folders),
 				envCount:    len(ctrl.environments()),
 				locale:      i18n.Active(),
+				privacyMask: ctrl.privacyMask(),
 			}
 		}, func(tk rulesTopKey) {
 			ui.Column().Style(s.Padding(10, 16, 8, 16), s.Gap(8), s.Background(p.TopBar), s.BorderColor(p.Divider), s.NoShrink(true), s.BorderWidth(0, 0, 1, 0)).Children(func() {
@@ -232,6 +234,9 @@ func (ctrl *Controller) renderRulesModule(p uikit.Palette) {
 					).Key("rules-subtab")
 
 					ui.Spacer()
+					uikit.RenderPrivacyToggleButton(p, "rules-privacy", tk.privacyMask, true, func() {
+						ctrl.togglePrivacyMask()
+					})
 					if tk.tab == 1 {
 						uikit.RenderPrimaryAction(p, "skills-new-top", uikit.IconPlus, i18n.T("t_rules_skill_btn_new"), func() {
 							ctrl.openNewSkillModal()
@@ -299,6 +304,7 @@ type ruleHeaderKey struct {
 	ruleDirty   bool
 	secFindings int
 	locale      string
+	privacyMask bool
 }
 
 type ruleEditorMountKey struct {
@@ -308,12 +314,13 @@ type ruleEditorMountKey struct {
 
 func (ctrl *Controller) renderRulesEditorSplit(p uikit.Palette) {
 	type ruleListKey struct {
-		count     int
-		firstID   string
-		lastID    string
-		envFilter string
-		query     string
-		locale    string
+		count       int
+		firstID     string
+		lastID      string
+		envFilter   string
+		query       string
+		locale      string
+		privacyMask bool
 	}
 	ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Align(s.Stretch)).Children(func() {
 		ui.Column().Style(s.Width(290), s.NoShrink(true), s.Height(s.Fill), s.Background(p.Rail), s.BorderColor(p.Divider), s.BorderWidth(s.Pad(0, 1, 0, 0).Logical())).Children(func() {
@@ -331,12 +338,13 @@ func (ctrl *Controller) renderRulesEditorSplit(p uikit.Palette) {
 						lastID = ctrl.ruleFiles[n-1].ID
 					}
 					return ruleListKey{
-						count:     len(ctrl.ruleFiles),
-						firstID:   firstID,
-						lastID:    lastID,
-						envFilter: ctrl.rulesEnvFilter,
-						query:     q,
-						locale:    i18n.Active(),
+						count:       len(ctrl.ruleFiles),
+						firstID:     firstID,
+						lastID:      lastID,
+						envFilter:   ctrl.rulesEnvFilter,
+						query:       q,
+						locale:      i18n.Active(),
+						privacyMask: ctrl.privacyMask(),
 					}
 				}, func(lk ruleListKey) {
 					ui.Column().Style(s.Padding(10, 8), s.Gap(6)).Children(func() {
@@ -375,7 +383,7 @@ func (ctrl *Controller) renderRulesEditorSplit(p uikit.Palette) {
 										ui.Text(rfCopy.Title).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
 									})
 									ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-										ui.Text(rfCopy.EnvLabel).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true))
+										ui.Text(ctrl.maskEnvLabel(rfCopy.EnvLabel)).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true))
 										if rfCopy.Exists {
 											ui.Text(uikit.FormatBytes(rfCopy.Size)).Style(s.FontSize(p.FS(10)), s.FontFeatures("tnum"), s.TextColor(p.TextSecondary))
 										} else {
@@ -430,6 +438,7 @@ func (ctrl *Controller) renderRulesEditorSplit(p uikit.Palette) {
 					ruleDirty:   dirty,
 					secFindings: secCount,
 					locale:      i18n.Active(),
+					privacyMask: ctrl.privacyMask(),
 				}
 			}, func(_ ruleHeaderKey) {
 				rf, idx, ok := ctrl.findSelectedRule()
@@ -449,7 +458,7 @@ func (ctrl *Controller) renderRulesEditorSplit(p uikit.Palette) {
 					uikit.RenderAgentIcon(p, rf.AgentID, 26)
 					ui.Column().Style(s.Grow(1), s.MinWidth(180), s.Gap(1)).Children(func() {
 						ui.Text(rf.Title).Style(s.FontSize(p.FS(13.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
-						ui.Text(rf.Path).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+						ui.Text(ctrl.maskPath(rf.Path)).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 					})
 					if d := ctrl.ruleDrafts[rf.ID]; d != nil && d.modified() {
 						uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_agents_raw_modified"))
@@ -878,9 +887,11 @@ func (ctrl *Controller) renderSkillsBrowserSplit(p uikit.Palette) {
 		envCount    int
 		preferLink  bool
 		copyTarget  string
+		targetCount int
 		secFindings int
 		secScanning bool
 		locale      string
+		privacyMask bool
 	}
 	type skillBodyKey struct {
 		skillID    string
@@ -958,7 +969,7 @@ func (ctrl *Controller) renderSkillsBrowserSplit(p uikit.Palette) {
 									if skCopy.EnvLabel != "" {
 										ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
 											uikit.RenderOSIcon(p, ctrl.resolveEnvOSFamily(skCopy.EnvID, skCopy.EnvLabel), 11, p.TextMuted)
-											ui.Text(skCopy.EnvLabel).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true))
+											ui.Text(ctrl.maskEnvLabel(skCopy.EnvLabel)).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true))
 										})
 									}
 								})
@@ -1007,9 +1018,11 @@ func (ctrl *Controller) renderSkillsBrowserSplit(p uikit.Palette) {
 						envCount:    len(ctrl.localSelectableEnvs()),
 						preferLink:  st.SkillPreferLink,
 						copyTarget:  ctrl.skillCopyTarget,
+						targetCount: len(ctrl.skillTargetOptions()),
 						secFindings: len(rep.Findings),
 						secScanning: st.SkillRenderScanning,
 						locale:      i18n.Active(),
+						privacyMask: ctrl.privacyMask(),
 					}
 				}, func(_ skillHeadKey) {
 					cur := ctrl.resolveSelectedSkill()
@@ -1045,7 +1058,7 @@ func (ctrl *Controller) renderSkillsBrowserSplit(p uikit.Palette) {
 							}
 						})
 
-						ui.Text(sk.DirPath).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+						ui.Text(ctrl.maskPath(sk.DirPath)).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 
 						ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
 							ui.Text(i18n.T("t_rules_skill_target_env")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
@@ -1065,7 +1078,7 @@ func (ctrl *Controller) renderSkillsBrowserSplit(p uikit.Palette) {
 
 						ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
 							ui.Text(i18n.T("t_rules_skills_copy_to")).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
-							for _, target := range []string{"agents", "claude", "codex", "gemini", "antigravity", "kiro", "cursor", "grokbuild"} {
+							for _, target := range ctrl.skillTargetOptions() {
 								tgtCopy := target
 								lbl := shortAgentName(tgtCopy)
 								if tgtCopy == "agents" {
@@ -1122,6 +1135,66 @@ func (ctrl *Controller) renderSkillsBrowserSplit(p uikit.Palette) {
 	})
 }
 
+func (ctrl *Controller) skillTargetOptions() []string {
+	base := []string{
+		"agents",
+		"claude",
+		"codex",
+		"gemini",
+		"antigravity",
+		"kiro",
+		"cursor",
+		"grokbuild",
+		"opencode",
+	}
+	seen := make(map[string]bool, len(base)+12)
+	out := make([]string, 0, len(base)+12)
+	for _, id := range base {
+		seen[id] = true
+		out = append(out, id)
+	}
+
+	detected := make(map[string]bool, 16)
+	for _, sk := range ctrl.skills {
+		if norm := syncmgr.NormalizeAgentID(sk.AgentID); norm != "" {
+			detected[norm] = true
+		}
+	}
+	for _, rf := range ctrl.ruleFiles {
+		if rf.Exists {
+			if norm := syncmgr.NormalizeAgentID(rf.AgentID); norm != "" {
+				detected[norm] = true
+			}
+		}
+	}
+	if port, ok := ctrl.agentRuntime(); ok && port != nil {
+		for _, ag := range port.Agents() {
+			if ag.Installed {
+				if norm := syncmgr.NormalizeAgentID(ag.Spec.ID); norm != "" {
+					detected[norm] = true
+				}
+			}
+		}
+	}
+	if norm := syncmgr.NormalizeAgentID(ctrl.skillCopyTarget); norm != "" {
+		detected[norm] = true
+	}
+	if ctrl.secUI != nil {
+		if norm := syncmgr.NormalizeAgentID(ctrl.secUI.NewSkillAgent); norm != "" {
+			detected[norm] = true
+		}
+	}
+
+	for _, agID := range syncmgr.SupportedSkillAgents() {
+		if seen[agID] || !detected[agID] {
+			continue
+		}
+		seen[agID] = true
+		out = append(out, agID)
+	}
+	return out
+}
+
 func (ctrl *Controller) renderNewSkillModal(p uikit.Palette) {
 	ui.Show(func() bool {
 		ctrl.modalRev.Track()
@@ -1163,23 +1236,27 @@ func (ctrl *Controller) renderNewSkillModal(p uikit.Palette) {
 								})
 
 								ui.DynamicOn(func() struct {
-									envID    string
-									agent    string
-									envCount int
-									locale   string
+									envID       string
+									agent       string
+									envCount    int
+									targetCount int
+									locale      string
 								} {
 									ctrl.modalRev.Track()
+									ctrl.skillsRev.Track()
 									return struct {
-										envID    string
-										agent    string
-										envCount int
-										locale   string
-									}{st.NewSkillEnvID, st.NewSkillAgent, len(ctrl.localSelectableEnvs()), i18n.Active()}
+										envID       string
+										agent       string
+										envCount    int
+										targetCount int
+										locale      string
+									}{st.NewSkillEnvID, st.NewSkillAgent, len(ctrl.localSelectableEnvs()), len(ctrl.skillTargetOptions()), i18n.Active()}
 								}, func(nk struct {
-									envID    string
-									agent    string
-									envCount int
-									locale   string
+									envID       string
+									agent       string
+									envCount    int
+									targetCount int
+									locale      string
 								}) {
 									ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
 										ui.Text(i18n.T("t_rules_skill_new_env")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
@@ -1193,7 +1270,7 @@ func (ctrl *Controller) renderNewSkillModal(p uikit.Palette) {
 									})
 									ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
 										ui.Text(i18n.T("t_rules_skill_new_target")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
-										for _, ag := range []string{"agents", "claude", "codex", "gemini", "antigravity", "kiro", "cursor", "grokbuild"} {
+										for _, ag := range ctrl.skillTargetOptions() {
 											agCopy := ag
 											lbl := shortAgentName(agCopy)
 											if agCopy == "agents" {
@@ -1286,6 +1363,7 @@ func (ctrl *Controller) renderProjectAssetsTab(p uikit.Palette) {
 			reportCount int
 			totalAssets int
 			locale      string
+			privacyMask bool
 		}
 		type paAssetsKey struct {
 			selectedDir string
@@ -1295,6 +1373,7 @@ func (ctrl *Controller) renderProjectAssetsTab(p uikit.Palette) {
 			existsCount int
 			query       string
 			locale      string
+			privacyMask bool
 		}
 
 		ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Align(s.Stretch)).Children(func() {
@@ -1316,6 +1395,7 @@ func (ctrl *Controller) renderProjectAssetsTab(p uikit.Palette) {
 							reportCount: len(st.ProjectAssets),
 							totalAssets: tot,
 							locale:      i18n.Active(),
+							privacyMask: ctrl.privacyMask(),
 						}
 					}, func(_ paProjListKey) {
 						ui.Column().Style(s.Padding(10, 8), s.Gap(6)).Children(func() {
@@ -1349,7 +1429,7 @@ func (ctrl *Controller) renderProjectAssetsTab(p uikit.Palette) {
 											ui.Icon(uikit.IconFolder).Style(uikit.SizeAttr(14, 14), s.TextColor(p.Accent), s.NoShrink(true))
 											ui.Text(projName).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
 										})
-										ui.Text(fCopy.Path).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+										ui.Text(ctrl.maskPath(fCopy.Path)).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 										ui.Row().Style(s.Gap(5), s.Wrap(true), s.Align(s.Center)).Children(func() {
 											uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_proj_assets_badge_rules", i18n.Args{"count": rep.RuleCount}))
 											uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.Tf("t_proj_assets_badge_skills", i18n.Args{"count": rep.SkillCount}))
@@ -1371,18 +1451,21 @@ func (ctrl *Controller) renderProjectAssetsTab(p uikit.Palette) {
 
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
 				ui.DynamicOn(func() struct {
-					dir    string
-					locale string
+					dir         string
+					locale      string
+					privacyMask bool
 				} {
 					ctrl.assetsRev.Track()
 					ctrl.ensureSelectedProjectDir(st)
 					return struct {
-						dir    string
-						locale string
-					}{st.SelectedProjectDir, i18n.Active()}
+						dir         string
+						locale      string
+						privacyMask bool
+					}{st.SelectedProjectDir, i18n.Active(), ctrl.privacyMask()}
 				}, func(hk struct {
-					dir    string
-					locale string
+					dir         string
+					locale      string
+					privacyMask bool
 				}) {
 					projName := filepath.Base(hk.dir)
 					for _, f := range ctrl.folders {
@@ -1395,7 +1478,7 @@ func (ctrl *Controller) renderProjectAssetsTab(p uikit.Palette) {
 						ui.Icon(uikit.IconFolder).Style(uikit.SizeAttr(18, 18), s.TextColor(p.Accent), s.NoShrink(true))
 						ui.Column().Style(s.Grow(1), s.MinWidth(180), s.Gap(1)).Children(func() {
 							ui.Text(projName).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true))
-							ui.Text(hk.dir).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+							ui.Text(ctrl.maskPath(hk.dir)).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 						})
 						uikit.RenderCopyIconButton(p, "pa-copy-dir", i18n.T("t_proj_assets_copy_dir"), hk.dir, ctrl.copyToClipboard)
 						uikit.RenderPillButton(p, "pa-open-dir", uikit.IconFolder, i18n.T("t_proj_assets_btn_open_dir"), false, func() {
@@ -1448,6 +1531,7 @@ func (ctrl *Controller) renderProjectAssetsTab(p uikit.Palette) {
 								existsCount: ex,
 								query:       q,
 								locale:      i18n.Active(),
+								privacyMask: ctrl.privacyMask(),
 							}
 						}, func(ak paAssetsKey) {
 							rep := st.ProjectAssets[ak.selectedDir]

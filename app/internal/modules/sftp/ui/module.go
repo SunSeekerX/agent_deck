@@ -13,6 +13,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	sshcore "agent_deck/internal/drivers/ssh"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 	sftpfs "agent_deck/internal/modules/sftp"
 	"github.com/egoist/mygo/ui"
@@ -42,13 +43,20 @@ type Module struct {
 
 	bmSavePart  *host.SerialSaveParticipant[[]sftpDualBookmark]
 	unsubLocale func()
+	unsubConfig func()
 
-	ctxMu       sync.RWMutex
-	baseCtx     context.Context
-	baseCancel  context.CancelFunc
-	completedMu sync.Mutex
-	completedID map[string]bool
-	viewRefs    atomic.Int32
+	ctxMu               sync.RWMutex
+	baseCtx             context.Context
+	baseCancel          context.CancelFunc
+	lastChromeActiveCnt int
+	hasChromeActiveCnt  bool
+	xferSnapMu          sync.RWMutex
+	xferOrder           []sftpfs.TransferItem // Immutable initial rows for the virtual list.
+	xferSnapByID        map[string]sftpfs.TransferItem
+	xferOrderRev        uikit.Rev
+	xferActiveCnt       int
+	xferFailedCnt       int
+	viewRefs            atomic.Int32
 
 	localRev    uikit.Rev // left dual pane (default local)
 	remoteRev   uikit.Rev // right dual pane (default remote)
@@ -71,6 +79,57 @@ func (m *Module) bumpAllRevs() {
 	uikit.BumpChrome()
 }
 
+func (m *Module) privacyMask() bool {
+	return host.PrivacyMaskEnabled(m.host)
+}
+
+func (m *Module) togglePrivacyMask() {
+	host.TogglePrivacyMask(m.host)
+}
+
+func (m *Module) maskPath(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskPath(raw)
+}
+
+func (m *Module) maskSSHEndpoint(user, hostAddr string, port int) string {
+	ep := hostAddr
+	if user != "" {
+		ep = user + "@" + hostAddr
+	}
+	if port > 0 && port != 22 {
+		ep = fmt.Sprintf("%s:%d", ep, port)
+	}
+	if !m.privacyMask() {
+		return ep
+	}
+	return privacy.MaskSSHEndpoint(ep)
+}
+
+func (m *Module) maskFreeText(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskFreeText(privacy.MaskPath(raw))
+}
+
+func (m *Module) maskBreadcrumbLabel(bcPath, label string) string {
+	if !m.privacyMask() {
+		return label
+	}
+	masked := privacy.MaskPath(bcPath)
+	if masked == bcPath {
+		return label
+	}
+	trimmed := strings.TrimRight(masked, `/\`)
+	if strings.HasSuffix(trimmed, "/***") || strings.HasSuffix(trimmed, `\***`) {
+		return "***"
+	}
+	return label
+}
+
 var (
 	_ host.Feature         = (*Module)(nil)
 	_ host.OverlayProvider = (*Module)(nil)
@@ -86,12 +145,11 @@ func New() *Module {
 	q := sftpfs.NewTransferQueue(mgr, 3)
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Module{
-		sftpMgr:     mgr,
-		xferQueue:   q,
-		extEditMgr:  sftpfs.NewExternalEditManager(),
-		baseCtx:     ctx,
-		baseCancel:  cancel,
-		completedID: map[string]bool{},
+		sftpMgr:    mgr,
+		xferQueue:  q,
+		extEditMgr: sftpfs.NewExternalEditManager(),
+		baseCtx:    ctx,
+		baseCancel: cancel,
 	}
 }
 
@@ -142,6 +200,9 @@ func (m *Module) Init(h host.HostContext) error {
 				if m.isDemo() {
 					m.RefreshDemoLocalizedData()
 				}
+			})
+			m.unsubConfig = uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
+				m.bumpAllRevs()
 			})
 		}
 		if h.IsDemo() {
@@ -260,6 +321,10 @@ func (m *Module) Shutdown(_ context.Context) error {
 	if m.unsubLocale != nil {
 		m.unsubLocale()
 		m.unsubLocale = nil
+	}
+	if m.unsubConfig != nil {
+		m.unsubConfig()
+		m.unsubConfig = nil
 	}
 
 	m.ctxMu.Lock()
@@ -459,9 +524,6 @@ func (m *Module) ensureRuntime() {
 		m.baseCtx, m.baseCancel = context.WithCancel(context.Background())
 	}
 	m.ctxMu.Unlock()
-	if m.completedID == nil {
-		m.completedID = map[string]bool{}
-	}
 	m.xferQueue.SetChangeHook(m.onTransferQueueChanged)
 }
 

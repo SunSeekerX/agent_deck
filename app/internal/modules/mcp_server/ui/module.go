@@ -6,6 +6,7 @@ import (
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/storage"
 	"agent_deck/internal/core/uikit"
+	"agent_deck/internal/kit/uistore"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -21,11 +22,12 @@ var (
 
 // Module manages the built-in loopback local MCP Server lifecycle, memory indexing, and embeddable UI card.
 type Module struct {
-	host       host.HostContext
-	state      *mcpServerUIState
-	statusRev  uikit.Rev
-	indexRev   uikit.Rev
-	snippetRev uikit.Rev
+	host        host.HostContext
+	state       *mcpServerUIState
+	statusRev   uikit.Rev
+	indexRev    uikit.Rev
+	snippetRev  uikit.Rev
+	unsubConfig func()
 }
 
 // New constructs a new built-in MCP Server UI module.
@@ -56,6 +58,12 @@ func (m *Module) Init(h host.HostContext) error {
 	m.ensureState()
 	if h != nil {
 		host.ProvideService(h, m)
+		if bus := h.Events(); bus != nil {
+			m.unsubConfig = uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
+				m.statusRev.Bump()
+				m.snippetRev.Bump()
+			})
+		}
 	}
 	m.StartIfEnabled()
 	return nil
@@ -90,6 +98,10 @@ func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
 
 // Shutdown gracefully stops the local MCP HTTP server on application exit.
 func (m *Module) Shutdown(ctx context.Context) error {
+	if m.unsubConfig != nil {
+		m.unsubConfig()
+		m.unsubConfig = nil
+	}
 	return m.stopWithContext(ctx)
 }
 

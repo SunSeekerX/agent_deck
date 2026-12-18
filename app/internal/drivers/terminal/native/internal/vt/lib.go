@@ -357,6 +357,8 @@ var enums = []struct {
 	{"GhosttyPointTag", "VIEWPORT", 1},
 	{"GhosttyClipboardWriteResult", "UNSUPPORTED", 2},
 	{"GhosttySelectionGestureEventType", "DRAG", gestureDrag},
+	{"GhosttySelectionGestureData", "BEHAVIOR", gestureDataBehavior},
+	{"GhosttySelectionGestureBehavior", "WORD", gestureBehaviorWord},
 	{"GhosttySearchStatus", "COMPLETE", int64(SearchComplete)},
 	{"GhosttySearchOption", "SELECT_PREV", searchOptSelectPrev},
 	{"GhosttySearchData", "VIEWPORT_MATCHES", searchDataViewportMatches},

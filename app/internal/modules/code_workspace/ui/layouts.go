@@ -26,7 +26,7 @@ func (m *Module) renderWorkspaceBentoLayout(p uikit.Palette) {
 			m.scheduleCodeWorkspaceSaveDebounced(codeWorkspaceDragSaveDebounce)
 		}),
 		func() {
-			m.renderCodeWorkspaceEditorPane(p)
+			m.renderCodeWorkspaceEditorPaneCore(p, true)
 		},
 		func() {
 			ui.SplitVerticalPercent(
@@ -493,7 +493,7 @@ func (m *Module) renderWorkspaceStripLayout(p uikit.Palette) {
 							m.focusWorkspaceStage("code")
 						}, nil)
 					})
-					m.renderCodeWorkspaceEditorPane(p)
+					m.renderCodeWorkspaceEditorPaneCore(p, true)
 				})
 
 				ui.For(func() []string {
@@ -520,17 +520,7 @@ func (m *Module) renderWorkspaceStripLayout(p uikit.Palette) {
 						}),
 						style.NoShrink(true), style.Height(style.Fill), style.Radius(10),
 						style.Background(p.Canvas), style.Overflow(style.Clip),
-						style.BorderWidth(func() float32 {
-							m.dockRev.Track()
-							_ = m.termRev.Get()
-							if m.codeWS.StripFocusKey == sCopy.ID {
-								return 1.5
-							}
-							if m.hasVisibleTerminalAlert(sCopy) {
-								return 1.4
-							}
-							return 1
-						}),
+						style.BorderWidth(1.5),
 						style.BorderColor(func() style.Color {
 							m.dockRev.Track()
 							_ = m.termRev.Get()
@@ -716,13 +706,13 @@ func (m *Module) renderWorkspaceStageLayout(p uikit.Palette) {
 					return "term:" + mainStageSess.ID
 				}, func(stageKey string) {
 					if stageKey == "code" {
-						m.renderCodeWorkspaceEditorPane(p)
+						m.renderCodeWorkspaceEditorPaneCore(p, true)
 						return
 					}
 					sid := strings.TrimPrefix(stageKey, "term:")
 					mainStageSess := m.workspaceFindSessionByID(sid)
 					if mainStageSess == nil {
-						m.renderCodeWorkspaceEditorPane(p)
+						m.renderCodeWorkspaceEditorPaneCore(p, true)
 						return
 					}
 					type stageTermHdrKey struct {
@@ -1166,13 +1156,7 @@ func (m *Module) renderWorkspaceMatrixLayout(p uikit.Palette) {
 						ui.Column().Key("mat-cell-"+sCopy.ID).Style(
 							style.Grow(1), style.MinWidth(0), style.MinHeight(0), style.Radius(9),
 							style.Background(p.Canvas), style.Overflow(style.Clip),
-							style.BorderWidth(func() float32 {
-								m.termRev.Track()
-								if m.hasVisibleTerminalAlert(sCopy) {
-									return 1.4
-								}
-								return 1
-							}),
+							style.BorderWidth(1.2),
 							style.BorderColor(func() style.Color {
 								m.termRev.Track()
 								if m.hasVisibleTerminalAlert(sCopy) {
@@ -1268,7 +1252,7 @@ func (m *Module) renderWorkspaceMatrixLayout(p uikit.Palette) {
 						m.dockRev.Bump()
 					})
 				})
-				m.renderCodeWorkspaceEditorPane(p)
+				m.renderCodeWorkspaceEditorPaneCore(p, true)
 			})
 		})
 	})

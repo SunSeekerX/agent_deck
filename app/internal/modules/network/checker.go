@@ -19,7 +19,10 @@ import (
 	"agent_deck/internal/kit/i18n"
 )
 
-var embeddedProxyCredRe = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)([^/\s"'<>]+)@`)
+var (
+	embeddedProxyCredRe = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)([^/\s"'<>@]+)@`)
+	snapshotURLInTextRe = regexp.MustCompile(`(?i)\b(?:https?|socks5h?|wss?)://[^\s"'<>` + "`" + `\)]+`)
+)
 
 func redactEmbeddedCreds(s string) string {
 	return embeddedProxyCredRe.ReplaceAllString(s, `$1`)
@@ -30,21 +33,76 @@ func RedactEmbeddedCredentials(s string) string {
 	return redactEmbeddedCreds(s)
 }
 
+func redactQueryValues(rawQuery string) string {
+	parts := strings.Split(rawQuery, "&")
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		if eq := strings.IndexByte(part, '='); eq >= 0 {
+			k := part[:eq]
+			if part[eq+1:] != "" {
+				parts[i] = k + "=***"
+			}
+		} else {
+			parts[i] = "***"
+		}
+	}
+	return strings.Join(parts, "&")
+}
+
+// RedactURLForSnapshot 清理持久化快照中的 URL 内嵌凭据（user:pass@）、#fragment 与全部查询参数值（token/key/sig 等）。
+func RedactURLForSnapshot(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	out := redactEmbeddedCreds(raw)
+	if hash := strings.IndexByte(out, '#'); hash >= 0 {
+		out = out[:hash]
+	}
+	if qIdx := strings.IndexByte(out, '?'); qIdx >= 0 {
+		base, rawQ := out[:qIdx], out[qIdx+1:]
+		if rawQ == "" {
+			return base
+		}
+		return base + "?" + redactQueryValues(rawQ)
+	}
+	return out
+}
+
+// RedactTextForSnapshot 脱敏持久化错误详情或参数文本中的内嵌凭据、URL 查询令牌及锚点片段。
+func RedactTextForSnapshot(s string) string {
+	if s == "" {
+		return ""
+	}
+	out := redactEmbeddedCreds(s)
+	if strings.Contains(out, "://") {
+		out = snapshotURLInTextRe.ReplaceAllStringFunc(out, func(m string) string {
+			// 剥离尾部紧邻的句末标点后再还原，避免把错误句尾冒号/逗号吞入查询值
+			trimmed := strings.TrimRight(m, ".,;:")
+			suffix := m[len(trimmed):]
+			return RedactURLForSnapshot(trimmed) + suffix
+		})
+	}
+	return out
+}
+
 // SanitizeProbeResult 对单条探测结果执行全字段脱敏（兼容旧格式快照加载与新快照持久化）
 func SanitizeProbeResult(r ProbeResult) ProbeResult {
 	r = normalizeLegacyProxyError(r)
+	r.Target.URL = RedactURLForSnapshot(r.Target.URL)
 	r.ViaProxy = RedactProxyURL(r.ViaProxy)
-	r.ErrorKind = RedactEmbeddedCredentials(r.ErrorKind)
-	r.ErrorDetail = RedactEmbeddedCredentials(r.ErrorDetail)
-	r.ErrorCause = RedactEmbeddedCredentials(r.ErrorCause)
-	r.StatusLabel = RedactEmbeddedCredentials(r.StatusLabel)
+	r.ErrorKind = RedactTextForSnapshot(r.ErrorKind)
+	r.ErrorDetail = RedactTextForSnapshot(r.ErrorDetail)
+	r.ErrorCause = RedactTextForSnapshot(r.ErrorCause)
+	r.StatusLabel = RedactTextForSnapshot(r.StatusLabel)
 	if len(r.ErrorDetailArgs) > 0 {
 		cleanArgs := make(map[string]string, len(r.ErrorDetailArgs))
 		for k, v := range r.ErrorDetailArgs {
 			if strings.Contains(strings.ToLower(k), "proxy") {
 				cleanArgs[k] = RedactProxyURL(v)
 			} else {
-				cleanArgs[k] = RedactEmbeddedCredentials(v)
+				cleanArgs[k] = RedactTextForSnapshot(v)
 			}
 		}
 		r.ErrorDetailArgs = cleanArgs
@@ -148,7 +206,7 @@ func RunCheck(ctx context.Context, targets []ProbeTarget, opts Options, onProgre
 		Results:   make([]ProbeResult, len(targets)),
 	}
 
-	proxyURL, proxySrc, noProxy, sysOverride, perr := ResolveEffectiveProxyWithBypass(opts.Mode, opts.CustomProxy)
+	proxyURL, proxySrc, noProxy, sysOverride, perr := opts.AutoProxy.resolve(opts.Mode, opts.CustomProxy)
 	safeProxy := RedactProxyURL(proxyURL)
 	report.EffectiveProxy = safeProxy
 	report.ProxySource = proxySrc

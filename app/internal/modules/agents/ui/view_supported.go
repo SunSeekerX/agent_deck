@@ -446,6 +446,14 @@ func (m *Module) renderSupportedAgentCard(p uikit.Palette, spec registry.AgentSp
 					m.openEnvPreflightForAgent(spec.ID)
 				})
 
+				instLbl := i18n.T("t_agents_inst_btn_install")
+				instPrimary := len(detected) == 0
+				if len(detected) > 0 {
+					instLbl = i18n.T("t_agents_inst_btn_reinstall")
+				}
+				uikit.RenderPillButton(p, "sup-install-"+spec.ID, uikit.IconDownload, instLbl, instPrimary, func() {
+					m.OpenAgentInstallModal(spec, "")
+				}).Label(spec.Name + " · " + instLbl)
 			}
 			if len(detected) > 0 {
 				uikit.RenderPillButton(p, "sup-open-"+spec.ID, uikit.IconEdit, i18n.T("t_supported_btn_configure"), true, func() {

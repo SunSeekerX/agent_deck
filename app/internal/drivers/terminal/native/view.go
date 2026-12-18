@@ -60,7 +60,7 @@ func View(t *Terminal) ui.Element {
 		v.input(ptrEvent{kind: ev.Kind, x: ev.X, y: ev.Y, button: ev.Button, mods: ev.Mods})
 	})
 	root.OnPointerMove(func(x, y float32) {
-		v.input(ptrEvent{kind: ui.PointerMove, x: x, y: y, button: -1, mods: c.Modifiers()})
+		v.input(ptrEvent{kind: ui.PointerMove, x: x, y: y, button: -1, mods: c.Modifiers(), hoverOnly: true})
 	})
 	root.OnHover(v.hovered)
 	root.OnScroll(v.scroll)
@@ -83,6 +83,7 @@ func View(t *Terminal) ui.Element {
 		if t.v == v {
 			t.draw.Store(nil)
 		}
+		v.resetPointerState()
 		v.stopTimers()
 	})
 	v.invalidate()
@@ -94,12 +95,14 @@ func View(t *Terminal) ui.Element {
 var cover = style.Of(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Width(style.Fill), style.Height(style.Fill))
 
 // ptrEvent is the pointer pressing, moving or releasing over the view:
-// button -1 for a move with none pressed.
+// button -1 for a move with none pressed. hoverOnly marks events from
+// OnPointerMove, which only fires when no pointer button is held.
 type ptrEvent struct {
-	kind   ui.PointerEventKind
-	x, y   float32
-	button int
-	mods   ui.Modifiers
+	kind      ui.PointerEventKind
+	x, y      float32
+	button    int
+	mods      ui.Modifiers
+	hoverOnly bool
 }
 
 // pointerShape is the pointer over the grid, as Ghostty shows it: the
@@ -186,12 +189,13 @@ func (t *Terminal) viewOf(c *ui.Context) *view {
 		t.v = v
 	}
 	v.stopTimers()
+	v.resetPointerState()
 	v.c = c
 	v.rows0 = ui.NewSignal(0)
 	v.rowEls = v.rowEls[:0]
 	v.prompting = ui.NewSignal[*clipboardRequest](nil)
 	v.blinkStart = c.Now()
-	v.box, v.pscale = ui.Rect{}, 0
+	v.box, v.pscale, v.size = ui.Rect{}, 0, [2]float32{}
 	v.lines = v.lines[:0]
 	draw := v.invalidate
 	t.draw.Store(&draw)
@@ -291,6 +295,8 @@ type view struct {
 	shownCursor  cursorLook
 	shownMatches []matchSpan
 	shownHover   linkSpan
+	shownLink    string
+	shownPath    bool
 	shownImages  []shownImage
 	shownVirtual int
 	shownOverlay overlayLook
@@ -337,6 +343,8 @@ type view struct {
 	hoverLink string
 	hoverPath bool
 	linkPress bool
+	linkHit   linkHit
+	wordSpan  linkSpan
 	// pointerAt is the pointer over the grid (pointerShape); tracking whether
 	// the program took the mouse as of the last refresh, and modeShape the
 	// shape that taking or leaving it showed, while the program's shape
@@ -353,13 +361,19 @@ type view struct {
 	// copying is the selection a release ended with Options.CopyOnSelect,
 	// and rightClick what a secondary click does, done once t.mu is
 	// released, as opening is.
-	copying    string
-	rightClick RightClickAction
-	scrolled   float32 // vertical scrolling not yet a whole row
-	scrolledX  float32 // horizontal, while a program takes the mouse
-	zoomed     float32 // wheel with the zoom modifier not yet a notch
-	scrollZoom bool    // a touchpad scroll gesture zooms, from how it began
-	ticking    bool    // an autoscroll tick is due
+	copying         string
+	rightClick      RightClickAction
+	scrolled        float32   // vertical scrolling not yet a whole row
+	scrolledX       float32   // horizontal, while a program takes the mouse
+	zoomed          float32   // wheel with the zoom modifier not yet a notch
+	scrollZoom      bool      // a touchpad scroll gesture zooms, from how it began
+	ticking         bool      // an autoscroll timer is active
+	tickDue         bool      // set only when tickTimer actually fires
+	altRect         bool      // Alt was held during the active drag selection
+	autoScrollDir   int       // -1 up, +1 down, 0 inactive
+	autoScrollStart time.Time // when continuous out-of-bounds autoscroll started
+	autoScrollAt    time.Time // last autoscroll integration timestamp
+	autoScrollFrac  float64   // sub-row fractional scroll accumulator
 
 	// reads are the program's reads of the clipboard waiting to be
 	// answered; prompting is the one the terminal's own prompt asks
@@ -419,6 +433,49 @@ func (v *view) after(slot *func(), d time.Duration) {
 	})
 }
 
+// afterTick schedules the autoscroll timer so autoscroll advances strictly on
+// timer ticks rather than immediately on transient pointer jitter or PTY output.
+func (v *view) afterTick(d time.Duration) {
+	if v.tickTimer != nil {
+		v.tickTimer()
+	}
+	v.tickTimer = v.c.After(d, func() {
+		v.tickTimer = nil
+		v.tickDue = true
+		v.refresh()
+	})
+}
+
+// resetAutoScroll clears continuous drag-autoscroll timing and fractional state.
+func (v *view) resetAutoScroll() {
+	v.autoScrollDir = 0
+	v.autoScrollStart = time.Time{}
+	v.autoScrollAt = time.Time{}
+	v.autoScrollFrac = 0
+}
+
+// resetPointerState clears any active drag, scrollbar-hold, or autoscroll state
+// on blur, cancel, cleanup, or view remount so stale pointer state cannot drift
+// scrollback on subsequent clicks or hover moves.
+func (v *view) resetPointerState() {
+	v.wordSpan, v.linkHit = linkSpan{}, linkHit{}
+	v.selecting, v.extending, v.ticking, v.tickDue, v.altRect = false, false, false, false, false
+	v.barHeld, v.overBar, v.barHover, v.reporting, v.linkPress = false, false, false, false, false
+	v.resetAutoScroll()
+	v.cancel(&v.tickTimer)
+}
+
+// viewSize returns the view's element-local layout size in DIPs, preferring live
+// LayoutBounds so resize/remount transitions never hit-test a stale narrower width.
+func (v *view) viewSize() (w, h float32) {
+	if v.root.Valid() {
+		if b := v.root.LayoutBounds(); b.W > 0 && b.H > 0 {
+			return b.W, b.H
+		}
+	}
+	return v.size[0], v.size[1]
+}
+
 // cancel stops the timer in slot.
 func (v *view) cancel(slot *func()) {
 	if *slot != nil {
@@ -432,9 +489,10 @@ func (v *view) focus(in bool) {
 	v.focused = in
 	v.blinkStart = v.now()
 	if !in {
-		// Input methods drop their composition with the focus; the
-		// primary button stops selecting.
+		// Input methods drop their composition with the focus; any in-flight
+		// selection or scrollbar drag ends cleanly with blur.
 		v.preedit, v.pending = "", nil
+		v.resetPointerState()
 	}
 	t := v.t
 	t.mu.Lock()
@@ -564,8 +622,12 @@ func (v *view) refresh() {
 		v.update(now, themeChanged)
 	}
 	if v.ticking {
-		v.after(&v.tickTimer, 40*time.Millisecond)
+		if v.tickTimer == nil {
+			v.afterTick(autoscrollTickInterval)
+		}
 	} else {
+		v.tickDue = false
+		v.resetAutoScroll()
 		v.cancel(&v.tickTimer)
 	}
 }
@@ -612,8 +674,9 @@ func (v *view) update(now time.Time, all bool) {
 		return
 	}
 	t.viewResize(gridSize{v.cols, v.rows, v.cellW, v.cellH})
-	if v.ticking && v.gesture != nil {
-		v.autoscroll()
+	if v.ticking && v.tickDue && v.gesture != nil {
+		v.tickDue = false
+		v.autoscroll(now)
 	}
 	// Input methods compose where the cursor is now.
 	v.caretCell = [2]int{v.cursor.X, v.cursor.Y}
@@ -710,7 +773,7 @@ func (v *view) update(now time.Time, all bool) {
 		}
 	}
 	v.shownMatches = oldMatches[:0]
-	if v.hover != v.shownHover {
+	if v.hover != v.shownHover || v.hoverLink != v.shownLink || v.hoverPath != v.shownPath {
 		if on := t.opts.OnHoverLink; on != nil {
 			link, path, at := t.HoveredLink()
 			on(link, path, at)
@@ -722,7 +785,7 @@ func (v *view) update(now time.Time, all bool) {
 				}
 			}
 		}
-		v.shownHover = v.hover
+		v.shownHover, v.shownLink, v.shownPath = v.hover, v.hoverLink, v.hoverPath
 	}
 	if nv := len(v.virtual); !slices.Equal(v.shownImages, v.images) || nv > 0 || v.shownVirtual > 0 {
 		if !slices.Equal(v.shownImages, v.images) || nv != v.shownVirtual || nv > 0 && v.moved != nil {
@@ -1108,7 +1171,7 @@ func (v *view) PointerCursor(x, y float32) style.CursorShape {
 	v.pointerAt = v.pointerShape(t.term, mods)
 	over := v.overScrollbar(x, y)
 	t.mu.Unlock()
-	if hover != v.hover || over != v.barHover {
+	if hover != v.hover || link != v.hoverLink || path != v.hoverPath || over != v.barHover {
 		v.hover, v.hoverLink, v.hoverPath, v.barHover = hover, link, path, over
 		v.invalidate()
 	}
@@ -1645,9 +1708,17 @@ func (v *view) pointerEvent(ev ptrEvent) bool {
 	}
 	if ev.kind == ui.PointerCancel {
 		// The system took the press: what it did ends.
-		v.selecting, v.extending, v.ticking, v.barHeld, v.linkPress = false, false, false, false, false
-		v.reporting = false
+		v.resetPointerState()
 		return true
+	}
+	if ev.hoverOnly {
+		// Hover moves only arrive when no pointer button is pressed; clear any
+		// leaked drag/scrollbar hold state so hovering cannot drift scrollback.
+		if v.barHeld || v.selecting || v.extending || v.ticking || v.linkPress {
+			v.selecting, v.extending, v.ticking, v.tickDue, v.altRect, v.barHeld, v.linkPress = false, false, false, false, false, false, false
+			v.resetAutoScroll()
+			v.cancel(&v.tickTimer)
+		}
 	}
 	if v.linkPress {
 		// The press opened a link: its moves and its release are no one
@@ -1661,7 +1732,7 @@ func (v *view) pointerEvent(ev ptrEvent) bool {
 	// Command over a link: a hand, and a click opens it, before a
 	// program that takes the mouse sees it.
 	link, path, hover := v.linkUnder(ev.mods, ev.x, ev.y)
-	if hover != v.hover {
+	if hover != v.hover || link != v.hoverLink || path != v.hoverPath {
 		v.hover, v.hoverLink, v.hoverPath = hover, link, path
 		v.invalidate()
 	}
@@ -1695,12 +1766,23 @@ func (v *view) pointerEvent(ev ptrEvent) bool {
 			return false
 		}
 		v.selecting = true
+		v.wordSpan = linkSpan{}
 		v.extending = ev.mods&ui.Shift != 0 && t.term.ExtendSelection(ref)
 		if v.extending {
 			v.gesture.Reset(t.term)
 			return true
 		}
-		if s, ok := v.gesture.Press(t.term, ref, px, py, uint64(v.now().UnixNano())); ok {
+		s, ok := v.gesture.Press(t.term, ref, px, py, uint64(v.now().UnixNano()))
+		if ev.mods&ui.Alt == 0 && v.gesture.SelectsWord(t.term) {
+			// Select the printed cells, never a hidden OSC 8 destination or a
+			// normalized URL. Ordinary words and triple clicks stay native.
+			_, _, span := v.linkAt(col, row, true)
+			if span.on() && t.term.SelectCells(span.x0, span.row, span.x1-1, span.last) {
+				v.wordSpan = span
+				return true
+			}
+		}
+		if ok {
 			t.term.SetSelection(&s)
 		} else {
 			t.term.SetSelection(nil)
@@ -1716,19 +1798,33 @@ func (v *view) pointerEvent(ev ptrEvent) bool {
 		}
 		if v.extending {
 			t.term.ExtendSelection(ref)
-			v.ticking = v.selectionScrollDirection() != 0
+			v.syncAutoScrollState(v.selectionScrollDirection())
 			return true
 		}
-		if s, ok := v.gesture.Drag(t.term, ref, px, py, v.geometry(), ev.mods&ui.Alt != 0); ok {
+		v.altRect = ev.mods&ui.Alt != 0
+		// A slight move during a double click would otherwise let the native
+		// word gesture narrow the selection back to one URL component.
+		if !v.altRect && v.wordSpan.contains(col, row) && v.selectionScrollDirection() == 0 {
+			return true
+		}
+		v.wordSpan = linkSpan{}
+		if s, ok := v.gesture.Drag(t.term, ref, px, py, v.geometry(), v.altRect); ok {
 			t.term.SetSelection(&s)
 		}
-		v.ticking = v.gesture.Autoscroll(t.term) != 0
+		dir := 0
+		if v.gesture.Autoscroll(t.term) != 0 {
+			dir, _ = v.selectionAutoscrollOvershoot()
+		}
+		v.syncAutoScrollState(dir)
 		return true
 	case ui.PointerRelease:
 		if !v.selecting || ev.button != 0 {
 			return false
 		}
-		v.selecting, v.ticking = false, false
+		v.selecting, v.ticking, v.tickDue, v.altRect = false, false, false, false
+		v.wordSpan = linkSpan{}
+		v.resetAutoScroll()
+		v.cancel(&v.tickTimer)
 		ref, ok := t.term.CellAt(col, row)
 		if v.extending {
 			v.extending = false
@@ -1753,6 +1849,10 @@ func (v *view) pointerEvent(ev ptrEvent) bool {
 type linkSpan struct{ row, x0, x1, last int }
 
 func (s linkSpan) on() bool { return s.last > s.row || s.x1 > s.x0 }
+
+func (s linkSpan) contains(col, row int) bool {
+	return row >= s.row && row <= s.last && (row != s.row || col >= s.x0) && (row != s.last || col < s.x1)
+}
 
 // cells returns the columns of the span on row r, a up to b.
 func (s linkSpan) cells(r, cols int) (a, b int) {
@@ -1817,7 +1917,14 @@ func (v *view) linkUnder(mods ui.Modifiers, x, y float32) (link string, path boo
 	if mods&ui.Cmd == 0 || v.selecting || v.reporting || v.cellW == 0 || v.overScrollbar(x, y) {
 		return "", false, linkSpan{}
 	}
-	return v.linkAt(v.cellAt(x, y))
+	// Selection drags clamp to the grid. A click in the padding should
+	// never launch an adjacent link.
+	px, py := x*v.scale-float32(v.ox), y*v.scale-float32(v.oy)
+	if px < 0 || py < 0 || px >= float32(v.cols*v.cellW) || py >= float32(v.rows*v.cellH) {
+		return "", false, linkSpan{}
+	}
+	col, row := v.cellAt(x, y)
+	return v.linkAt(col, row, v.t.opts.OpenLink != nil)
 }
 
 // scrollbarStrip is how wide the strip at the right edge is over which the
@@ -1831,12 +1938,16 @@ func (v *view) overScrollbar(x, y float32) bool {
 	if v.barHeld {
 		return true
 	}
+	// Hidden scrollbar (e.g. TrackWidth < 1) must never intercept pointer clicks.
+	if v.barStyle.TrackWidth > 0 && v.barStyle.TrackWidth < 1 {
+		return false
+	}
 	width := v.barStyle.TrackWidth
 	if width <= 0 {
 		width = scrollbarStrip
 	}
-	w, h := v.size[0], v.size[1]
-	if x < w-width || x >= w || y < 0 || y >= h {
+	w, h := v.viewSize()
+	if w <= 0 || h <= 0 || x < w-width || x >= w || y < 0 || y >= h {
 		return false
 	}
 	sb := v.t.term.Scrollbar()
@@ -1859,7 +1970,11 @@ func (v *view) scrollbarEvent(ev ptrEvent) bool {
 	case v.barHeld:
 		v.dragScrollbar(ev.y)
 	case v.overBar && ev.kind == ui.PointerPress && ev.button == 0:
-		b := bar(v.t.term.Scrollbar(), ui.Rect{H: v.size[1]})
+		_, vh := v.viewSize()
+		if vh <= 0 {
+			return false
+		}
+		b := bar(v.t.term.Scrollbar(), ui.Rect{H: vh})
 		b.Style = v.barStyle
 		y, h := b.Thumb()
 		v.barGrab = h / 2
@@ -1882,7 +1997,11 @@ func (v *view) dragScrollbar(y float32) {
 	if sb.Total <= sb.Len {
 		return
 	}
-	b := bar(sb, ui.Rect{H: v.size[1]})
+	_, vh := v.viewSize()
+	if vh <= 0 {
+		return
+	}
+	b := bar(sb, ui.Rect{H: vh})
 	b.Style = v.barStyle
 	to := int(math.Round(float64(b.OffsetAt(y - v.barGrab))))
 	if d := to - int(sb.Offset); d != 0 {
@@ -1891,11 +2010,35 @@ func (v *view) dragScrollbar(y float32) {
 	}
 }
 
-// linkAt is the link at the cell: a hyperlink (OSC 8), a URL printed as
-// text, or with Options.OpenLink a file path, or ""; one that soft-wraps
+// The pointer, cursor and refresh handlers can all ask about the same link.
+// Cache only the latest hit. A row with mixed OSC 8 and printed links is
+// reusable at the exact cell only, as another cell can have a different URL.
+type linkHit struct {
+	revision             uint64
+	cols, rows, col, row int
+	paths, mixed         bool
+	target               string
+	path                 bool
+	span                 linkSpan
+}
+
+func (v *view) linkAt(col, row int, paths bool) (string, bool, linkSpan) {
+	h := &v.linkHit
+	rev := v.t.term.GridRevision()
+	if h.revision == rev && h.cols == v.cols && h.rows == v.rows && h.paths == paths &&
+		(h.col == col && h.row == row || !h.mixed && h.span.contains(col, row)) {
+		return h.target, h.path, h.span
+	}
+	*h = linkHit{revision: rev, cols: v.cols, rows: v.rows, col: col, row: row, paths: paths}
+	h.target, h.path, h.span = v.resolveLinkAt(col, row, paths)
+	return h.target, h.path, h.span
+}
+
+// resolveLinkAt is the link at the cell: a hyperlink (OSC 8), a URL printed as
+// text, or when paths is set a file path, or ""; one that soft-wraps
 // onto the next rows, as a long URL does, is the link as a whole. t.mu is
 // held.
-func (v *view) linkAt(col, row int) (link string, path bool, at linkSpan) {
+func (v *view) resolveLinkAt(col, row int, paths bool) (link string, path bool, at linkSpan) {
 	t := v.t
 	if v.cols == 0 {
 		return "", false, linkSpan{}
@@ -1923,20 +2066,19 @@ func (v *view) linkAt(col, row int) (link string, path bool, at linkSpan) {
 	for v.wraps(bottom) {
 		bottom++
 	}
-	var text []rune
-	var cols []int
+	n := (bottom - top + 1) * v.cols
+	text := make([]rune, 0, n)
+	cols := make([]int, 0, n)
 	for r := top; r <= bottom; r++ {
-		rt, rc := t.term.RowText(r)
-		text = append(text, rt...)
-		for _, c := range rc {
-			cols = append(cols, r*v.cols+c)
-		}
+		var hasLink bool
+		text, cols, hasLink = t.term.AppendRowText(r, r*v.cols, text, cols)
+		v.linkHit.mixed = v.linkHit.mixed || hasLink
 	}
 	i := row*v.cols + col
 	if url, a, b := urlAt(text, cols, i); url != "" {
 		return url, false, v.spanOf(a, b)
 	}
-	if t.opts.OpenLink != nil {
+	if paths {
 		if p, a, b := pathAt(text, cols, i); p != "" {
 			return p, true, v.spanOf(a, b)
 		}
@@ -1953,26 +2095,110 @@ func (v *view) hyperlinkAt(col, row int) string {
 	return ""
 }
 
-// geometry is the grid in pixels, for selection gestures.
+// geometry is the grid in pixels, for selection gestures. Height spans the full
+// view box so clicking in the bottom padding inside the terminal never triggers
+// Ghostty's out-of-bounds autoscroll.
 func (v *view) geometry() vt.Geometry {
-	return vt.Geometry{Columns: v.cols, CellWidth: v.cellW, PadLeft: v.ox, Height: v.oy + v.rows*v.cellH}
+	h := v.oy + v.rows*v.cellH
+	_, vh := v.viewSize()
+	if full := int(math.Round(float64(vh * v.scale))); full > h {
+		h = full
+	}
+	return vt.Geometry{Columns: v.cols, CellWidth: v.cellW, PadLeft: v.ox, Height: h}
 }
 
-// autoscroll scrolls a selection dragged past the top or the bottom; t.mu
-// is held.
-func (v *view) autoscroll() {
-	t := v.t
-	dir := 0
-	if v.extending {
-		dir = v.selectionScrollDirection()
-	} else {
-		dir = v.gesture.Autoscroll(t.term)
+const (
+	autoscrollTickInterval = 16 * time.Millisecond // ~60Hz smooth frame cadence while dragging past border
+	autoscrollDeadzonePx   = 2.0                   // matches Windows Terminal MinAutoScrollDist = 2.0px
+	autoscrollMaxDeltaSec  = 0.1                   // clamp elapsed dt across stalled frames
+	autoscrollMaxStepRows  = 300                   // cap single-tick jump for responsive selection tracking
+)
+
+// dragAutoscrollSpeed computes scroll velocity in rows/sec from physical-pixel
+// distance beyond the viewport border and continuous hold duration.
+// Follows Windows Terminal's ControlInteractivity::_getAutoScrollSpeed quadratic
+// curve v(d) = d^2/25 + 2 (precise near the border, fast further out), plus a
+// smooth sustained-hold multiplier when dragged >=24px outside the border (so
+// bottom-docked terminals near the screen edge can still accelerate cleanly).
+func dragAutoscrollSpeed(overshootPx float64, held time.Duration) float64 {
+	if overshootPx <= autoscrollDeadzonePx {
+		return 0
 	}
-	if dir == 0 || !v.selecting {
+	speed := (overshootPx*overshootPx)/25.0 + 2.0
+	if overshootPx >= 24.0 && held > 350*time.Millisecond {
+		extra := (held - 350*time.Millisecond).Seconds()
+		if extra > 1.0 {
+			extra = 1.0
+		}
+		speed *= 1.0 + 1.5*extra
+	}
+	return speed
+}
+
+func (v *view) syncAutoScrollState(dir int) {
+	if dir == 0 {
 		v.ticking = false
+		v.resetAutoScroll()
+		v.cancel(&v.tickTimer)
 		return
 	}
-	t.term.ScrollBy(dir)
+	if !v.ticking || v.autoScrollDir != dir {
+		now := v.now()
+		v.autoScrollDir = dir
+		v.autoScrollStart = now
+		v.autoScrollAt = now
+		v.autoScrollFrac = 0
+	}
+	v.ticking = true
+}
+
+// autoscroll scrolls a selection dragged past the top or the bottom using
+// time-integrated quadratic velocity (Windows Terminal parity); t.mu is held.
+func (v *view) autoscroll(now time.Time) {
+	t := v.t
+	if !v.selecting {
+		v.ticking = false
+		v.resetAutoScroll()
+		return
+	}
+	dir, overshoot := v.selectionAutoscrollOvershoot()
+	if !v.extending && dir != 0 && v.gesture.Autoscroll(t.term) == 0 {
+		dir = 0
+	}
+	if dir == 0 {
+		v.ticking = false
+		v.resetAutoScroll()
+		return
+	}
+	if v.autoScrollDir != dir || v.autoScrollAt.IsZero() {
+		v.autoScrollDir = dir
+		v.autoScrollStart = now
+		v.autoScrollAt = now
+		v.autoScrollFrac = 0
+	}
+	dt := now.Sub(v.autoScrollAt).Seconds()
+	if dt <= 0 {
+		dt = autoscrollTickInterval.Seconds()
+	} else if dt > autoscrollMaxDeltaSec {
+		dt = autoscrollMaxDeltaSec
+	}
+	v.autoScrollAt = now
+
+	speed := dragAutoscrollSpeed(overshoot, now.Sub(v.autoScrollStart))
+	if speed <= 0 {
+		return
+	}
+	v.autoScrollFrac += speed * dt
+	steps := int(v.autoScrollFrac)
+	if steps <= 0 {
+		return
+	}
+	v.autoScrollFrac -= float64(steps)
+	if steps > autoscrollMaxStepRows {
+		steps = autoscrollMaxStepRows
+	}
+
+	t.term.ScrollBy(dir * steps)
 	col, row := v.cellAt(v.pointer[0], v.pointer[1])
 	if v.extending {
 		if ref, ok := t.term.CellAt(col, row); ok {
@@ -1980,21 +2206,47 @@ func (v *view) autoscroll() {
 		}
 		return
 	}
-	if s, ok := v.gesture.Tick(t.term, col, row, float64(v.pointer[0]*v.scale), float64(v.pointer[1]*v.scale), v.geometry(), false); ok {
+	if s, ok := v.gesture.Tick(t.term, col, row, float64(v.pointer[0]*v.scale), float64(v.pointer[1]*v.scale), v.geometry(), v.altRect); ok {
 		t.term.SetSelection(&s)
 	}
 }
 
-// selectionScrollDirection follows a Shift-click drag past either edge.
+// selectionAutoscrollOvershoot reports direction (-1 up / +1 down / 0 inside or
+// within the 2px border deadzone) and physical-pixel overshoot distance past the
+// outer view box (padding inside the view box never triggers drift).
+func (v *view) selectionAutoscrollOvershoot() (dir int, overshootPx float64) {
+	scale := v.scale
+	if scale <= 0 {
+		scale = 1
+	}
+	py := float64(v.pointer[1] * scale)
+	if py < 0 {
+		overshoot := -py
+		if overshoot <= autoscrollDeadzonePx {
+			return 0, 0
+		}
+		return -1, overshoot
+	}
+	h := float64(v.oy + v.rows*v.cellH)
+	_, vh := v.viewSize()
+	if full := float64(vh * scale); full > h {
+		h = full
+	}
+	if py >= h {
+		overshoot := py - h
+		if overshoot <= autoscrollDeadzonePx {
+			return 0, 0
+		}
+		return 1, overshoot
+	}
+	return 0, 0
+}
+
+// selectionScrollDirection follows a Shift-click drag past either outer edge of
+// the view box (top/bottom padding inside the box must not drift scrollback).
 func (v *view) selectionScrollDirection() int {
-	y := v.pointer[1] * v.scale
-	if y < float32(v.oy) {
-		return -1
-	}
-	if y >= float32(v.oy+v.rows*v.cellH) {
-		return 1
-	}
-	return 0
+	dir, _ := v.selectionAutoscrollOvershoot()
+	return dir
 }
 
 // report reports the pointer to the program; t.mu is held.

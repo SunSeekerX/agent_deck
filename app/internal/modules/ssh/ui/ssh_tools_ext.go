@@ -502,8 +502,8 @@ func (a *Module) stopRevProxy(hostID string, unsetInTerm bool) {
 // --- Visual tunnel topology card ---
 
 func (a *Module) renderSSHTunnelTopologyDiagram(p uikit.Palette, r sshcore.TunnelRule, hostLabel string, running bool) {
-	bind := firstNonEmpty(strings.TrimSpace(r.BindHost), "127.0.0.1")
-	target := firstNonEmpty(strings.TrimSpace(r.TargetHost), "127.0.0.1")
+	bind := a.maskHostOrDomain(firstNonEmpty(strings.TrimSpace(r.BindHost), "127.0.0.1"))
+	target := a.maskHostOrDomain(firstNonEmpty(strings.TrimSpace(r.TargetHost), "127.0.0.1"))
 	hostDisplay := uikit.TruncateText(firstNonEmpty(strings.TrimSpace(hostLabel), r.HostID, "SSH"), 14)
 
 	var leftTag, leftAddr, arrow1, arrow2, rightTag, rightAddr string

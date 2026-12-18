@@ -12,15 +12,26 @@ import (
 
 // LockerProcess 描述正在占用目标文件的单个进程信息
 type LockerProcess struct {
-	PID         uint32 `json:"pid"`
-	StartTime   uint64 `json:"startTime,omitempty"` // 进程创建时间戳（Windows FILETIME 64位），用于防止 PID 复用误杀无关进程
-	Name        string `json:"name"`
-	AppName     string `json:"appName"`
-	ExePath     string `json:"exePath,omitempty"`
-	ServiceName string `json:"serviceName,omitempty"`
-	AppType     string `json:"appType,omitempty"`
-	Critical    bool   `json:"critical"`
-	IsSelf      bool   `json:"isSelf"`
+	observedPath    string
+	PID             uint32  `json:"pid"`
+	StartTime       uint64  `json:"startTime,omitempty"` // 进程创建时间戳（Windows FILETIME / Linux starttime ticks），防止 PID 复用误杀
+	Name            string  `json:"name"`
+	AppName         string  `json:"appName"`
+	ExePath         string  `json:"exePath,omitempty"`
+	ServiceName     string  `json:"serviceName,omitempty"`
+	AppType         string  `json:"appType,omitempty"`
+	WindowHandle    uintptr `json:"-"`                         // 经全路径或无歧义校验后关联的具体项目顶层窗口句柄
+	WindowTitle     string  `json:"windowTitle,omitempty"`     // 关联的顶层窗口标题快照（发送 WM_CLOSE 前复核）
+	WindowCloseOnly bool    `json:"windowCloseOnly,omitempty"` // 仅允许发送 WM_CLOSE 温和关闭该窗口，严禁升级为 TerminateProcess
+	ManualCloseOnly bool    `json:"manualCloseOnly,omitempty"` // 多窗口 IDE 存在同名窗口歧义或共享主进程无法安全代关，需用户手动关闭对应项目窗
+	Critical        bool    `json:"critical"`
+	IsSelf          bool    `json:"isSelf"`
+}
+
+// InspectReport 汇总一次文件或目录占用探测的进程列表与完整性状态。
+type InspectReport struct {
+	Lockers    []LockerProcess `json:"lockers"`
+	Incomplete bool            `json:"incomplete"` // 存在权限不足、句柄超上限或超时截断时为 true，UI 不得伪报 100% 无占用绿灯
 }
 
 // DisplayLabel 返回用于界面的简洁可读标识
@@ -79,11 +90,21 @@ type TerminateResult struct {
 
 // InspectFileLocks 查询当前正在占用指定文件路径的进程列表
 func InspectFileLocks(path string) ([]LockerProcess, error) {
+	rep, err := InspectFileLocksDetailed(path)
+	return rep.Lockers, err
+}
+
+// InspectFileLocksDetailed 查询正在占用指定文件或目录的进程列表，并如实报告扫描是否因权限或预算受限而不完整。
+func InspectFileLocksDetailed(path string) (InspectReport, error) {
 	cleaned := filepath.Clean(strings.TrimSpace(path))
 	if cleaned == "" || cleaned == "." {
-		return nil, nil
+		return InspectReport{}, nil
 	}
-	return inspectFileLocksOS(cleaned)
+	report, err := inspectFileLocksDetailedOS(cleaned)
+	for i := range report.Lockers {
+		report.Lockers[i].observedPath = cleaned
+	}
+	return report, err
 }
 
 // AsFileLockError 从错误链中提取 FileLockError
@@ -130,12 +151,17 @@ func WrapIfLocked(path, operation string, err error) error {
 func TerminateLockers(lockers []LockerProcess, force bool) []TerminateResult {
 	selfPID := uint32(os.Getpid())
 	results := make([]TerminateResult, 0, len(lockers))
-	seen := map[uint32]bool{}
+	type owner struct {
+		pid  uint32
+		hwnd uintptr
+	}
+	seen := map[owner]bool{}
 	for _, proc := range lockers {
-		if proc.PID == 0 || seen[proc.PID] {
+		key := owner{proc.PID, proc.WindowHandle}
+		if proc.PID == 0 || seen[key] {
 			continue
 		}
-		seen[proc.PID] = true
+		seen[key] = true
 		res := TerminateResult{PID: proc.PID, Name: proc.Name}
 		if proc.PID == selfPID || proc.IsSelf {
 			res.Skipped = true
@@ -146,6 +172,12 @@ func TerminateLockers(lockers []LockerProcess, force bool) []TerminateResult {
 		if proc.Critical || isProtectedSystemProcess(proc.Name) {
 			res.Skipped = true
 			res.Error = i18n.T("t_err_filelock_refuse_critical")
+			results = append(results, res)
+			continue
+		}
+		if proc.ManualCloseOnly {
+			res.Skipped = true
+			res.Error = i18n.T("t_err_filelock_manual_close_ide")
 			results = append(results, res)
 			continue
 		}
@@ -164,7 +196,8 @@ func isProtectedSystemProcess(name string) bool {
 	switch lower {
 	case "system", "idle", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe",
 		"services.exe", "lsass.exe", "svchost.exe", "dwm.exe", "explorer.exe",
-		"registry", "memcompression", "systemd", "init":
+		"registry", "memcompression", "systemd", "init", "conhost.exe", "openconsole.exe",
+		"windowsterminal.exe", "wslhost.exe", "wslservice.exe", "vmmemwsl":
 		return true
 	default:
 		return false

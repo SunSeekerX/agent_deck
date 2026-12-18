@@ -8,7 +8,9 @@ import (
 	"agent_deck/internal/core/model"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
+	chatarena "agent_deck/internal/modules/chat"
 )
 
 const (
@@ -51,6 +53,7 @@ type Module struct {
 	msgRev      uikit.Rev
 	sidebarRev  uikit.Rev
 	handoffRev  uikit.Rev
+	runArenaFn  func(context.Context, []chatarena.ArenaColumn, []chatarena.ArenaMessage, func(colID, chunk string), func(resp chatarena.ArenaResponse)) []chatarena.ArenaResponse
 }
 
 // New constructs a new Chat Arena & Session Handoff UI module.
@@ -92,8 +95,14 @@ func (m *Module) subscribeEvents() {
 	}
 	bus := m.host.Events()
 	m.unsubs = append(m.unsubs,
-		uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
-			m.invalidateArenaSourcesCache()
+		uistore.Subscribe(bus, func(ev host.ConfigChangedEvent) {
+			if ev.Reason != "privacy_mask" {
+				m.invalidateArenaSourcesCache()
+			}
+			m.tabRev.Bump()
+			m.msgRev.Bump()
+			m.sidebarRev.Bump()
+			m.handoffRev.Bump()
 		}),
 		uistore.Subscribe(bus, func(_ host.AgentsRefreshedEvent) {
 			m.invalidateArenaSourcesCache()
@@ -137,6 +146,31 @@ func (m *Module) OnEnter() {
 
 // OnLeave preserves in-flight drafts and stream output when switching away from Chat Arena.
 func (m *Module) OnLeave() {}
+
+func (m *Module) privacyMask() bool {
+	return host.PrivacyMaskEnabled(m.host)
+}
+
+func (m *Module) maskPath(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskPath(raw)
+}
+
+func (m *Module) maskEnvLabel(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskEnvLabel(raw)
+}
+
+func (m *Module) maskFreeText(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskFreeText(privacy.MaskPath(raw))
+}
 
 // BeforeQuit flushes pending session annotations and reports a QuitBlocker if persistence fails.
 func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {

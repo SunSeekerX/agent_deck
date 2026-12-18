@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	appcfg "agent_deck/internal/core/config"
@@ -15,7 +17,10 @@ import (
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/telemetry"
 	"agent_deck/internal/core/uikit"
+	lsp "agent_deck/internal/drivers/lsp"
+	sftpdrv "agent_deck/internal/drivers/sftp"
 	termkit "agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/kit/filelock"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
 	codews "agent_deck/internal/modules/code_workspace"
@@ -29,57 +34,184 @@ type codeWorkspaceSaveSnap struct {
 	State codews.CodeWorkspaceState
 }
 
+type fontSpecimenKey struct {
+	sha256    string
+	dark      bool
+	size10    int
+	secondary bool
+	text      string
+}
+
+type fontSpecimenEntry struct {
+	src ui.ImageSource
+	w   int
+	h   int
+	err string
+}
+
+type tabPreviewRunners struct {
+	load    uistore.LatestRunner
+	svg     uistore.LatestRunner
+	csv     uistore.LatestRunner
+	archive uistore.LatestRunner
+	sqlite  uistore.LatestRunner
+	font    uistore.LatestRunner
+	hash    uistore.LatestRunner
+}
+
 // codeEditorTab represents an open editable source file tab in Code Workspace.
 type codeEditorTab struct {
-	Path                string
-	Name                string
-	RelPath             string
-	FolderID            string
-	Size                int64
-	ModTime             time.Time
-	DiskContent         string
-	DiskLoaded          bool
-	Loading             bool
-	Saving              bool
-	LoadGen             uint64
-	TooLarge            bool
-	IsBinary            bool
-	LoadErr             string
-	MarkdownPrev        bool
-	SoftWrap            bool
-	Pinned              bool
-	Preview             bool
-	LineEnding          string // "LF" | "CRLF"
-	DiskLineEnding      string // "LF" | "CRLF" last loaded/saved on disk
-	CustomLangName      string
-	GitHeadBuf          *editor.Buffer
-	GitHeadLoaded       bool
-	GitHeadLoading      bool
-	GitHeadGen          uint64
-	ImageBytes          []byte
-	ImageSource         ui.ImageSource
-	ImageWidth          int
-	ImageHeight         int
-	ImageZoom           float32
-	SVGSourceMode       bool
-	cachedSVGValid      bool
-	cachedSVGVer        uint64
-	cachedSVG           *ui.SVG
-	cachedSVGErr        string
-	OrigBuf             *editor.Buffer
-	EditBuf             *editor.Buffer
-	State               *editor.State
+	Path                  string
+	Name                  string
+	RelPath               string
+	FolderID              string
+	Size                  int64
+	ModTime               time.Time
+	DiskContent           string
+	DiskLoaded            bool
+	Loading               bool
+	Saving                bool
+	LoadGen               uint64
+	TooLarge              bool
+	IsBinary              bool
+	LoadErr               string
+	MarkdownPrev          bool
+	SoftWrap              bool
+	Pinned                bool
+	Preview               bool
+	LineEnding            string // "LF" | "CRLF"
+	DiskLineEnding        string // "LF" | "CRLF" last loaded/saved on disk
+	Encoding              string // normalized encoding ID ("utf-8", "utf-8-bom", "utf-16le", "gb18030", ...)
+	DiskEncoding          string // encoding last loaded/saved on disk
+	UserOverrodeEOL       bool
+	UserOverrodeEncoding  bool
+	DefaultIndent         editor.IndentStyle
+	DefaultTabSize        int
+	HasDefaultIndent      bool
+	completions           map[*editor.State]*pendingCompletionSet
+	Untitled              bool
+	UntitledSeq           int
+	ReadOnly              bool
+	TruncatedPreview      bool
+	PreviewMode           string // "" | "head" | "tail"
+	MarkdownSplit         bool
+	CustomLangName        string
+	EditorConfig          codews.EditorConfigProps
+	Vim                   *codews.VimState
+	MergeConflicts        []codews.MergeConflict
+	LSPDiags              []codews.DiagnosticItem
+	RawLSPDiags           []lsp.Diagnostic
+	LSPDiagActive         bool
+	LSPDocVersion         int
+	lspClientRef          *lsp.Client
+	ActiveLSPID           string
+	LSPInlaysGen          uint64
+	LSPInlaysVer          uint64
+	LSPSigText            string
+	LSPSigParam           string
+	LSPSigGen             uint64
+	RemoteHostID          string
+	RemotePath            string
+	Diagnostics           []codews.DiagnosticItem
+	DiagErrCount          int
+	DiagWarnCount         int
+	DiagGen               uint64
+	DiagVer               uint64
+	HoverGen              uint64
+	DefGen                uint64
+	editDebounceTimer     *time.Timer
+	editDebounceGen       uint64
+	lastWatchedEditVer    uint64
+	closeAfterSave        bool
+	saveRevision          uint64
+	GitHeadBuf            *editor.Buffer
+	GitHeadLoaded         bool
+	GitHeadLoading        bool
+	GitHeadGen            uint64
+	ImageSource           ui.ImageSource
+	ImageFormat           string
+	ImageWidth            int
+	ImageHeight           int
+	ImageZoom             float32
+	ImageFitMode          bool
+	ImageBgMode           string // "" / "checker" | "light" | "dark"
+	ImageIsCursor         bool
+	ImageFrames           []codews.PreviewImageFrame
+	ImageDecodedFrame     int
+	ImageSelectedFrame    int
+	InnerSplitPct         float32
+	SVGViewMode           string // "" / "split" | "preview" | "source"
+	SVGWidth              float32
+	SVGHeight             float32
+	SVGUnsupported        []string
+	cachedSVGValid        bool
+	cachedSVGVer          uint64
+	cachedSVG             *ui.SVG
+	cachedSVGErr          string
+	svgParseTimer         *time.Timer
+	svgQueuedVer          uint64
+	svgRenderRev          uint64
+	TableSourceMode       bool
+	TableFilter           string
+	cachedTableValid      bool
+	cachedTableVer        uint64
+	cachedTable           codews.TablePreviewData
+	csvFilterTimer        *time.Timer
+	TableFilteredIdx      []int
+	TableFilteredQuery    string
+	TableFilteredVer      uint64
+	TableLoading          bool
+	TableRenderRev        uint64
+	IsArchive             bool
+	ArchiveData           *codews.ArchivePreview
+	ArchiveFilter         string
+	ArchiveSelectedEntry  string
+	ArchiveSelectedIdx    int
+	ArchiveEntryLoading   bool
+	ArchiveEntryErr       string
+	ArchiveEntryText      string
+	ArchiveEntryTruncated bool
+	ArchiveEntryIsBinary  bool
+	ArchiveEntryImage     ui.ImageSource
+	ArchiveEntryImgW      int
+	ArchiveEntryImgH      int
+	ArchiveEntryGen       uint64
+	IsSQLite              bool
+	SQLiteTables          []codews.SQLiteTableInfo
+	SQLiteSelectedTable   string
+	SQLiteSubTab          string // "" / "data" | "schema"
+	SQLiteCols            []codews.SQLiteColumnInfo
+	SQLitePage            codews.SQLiteTablePage
+	SQLiteTableLoading    bool
+	SQLiteTableErr        string
+	SQLiteTableGen        uint64
+	previewRunners        *tabPreviewRunners
+	IsFont                bool
+	FontInfo              *codews.FontPreviewInfo
+	FontSpecimenCache     map[fontSpecimenKey]fontSpecimenEntry
+	FontSampleText        string
+	FontSampleQueued      string
+	FontRenderRev         uint64
+	fontSampleTimer       *time.Timer
+	HexPage               *codews.HexPage
+	HexLoading            bool
+	HexSHA256             string
+	HexHashing            bool
+	HexGen                uint64
+	OrigBuf               *editor.Buffer
+	EditBuf               *editor.Buffer
+	State                 *editor.State
 	SecondaryState        *editor.State
 	EditorHandle          ui.Element
 	SecondaryEditorHandle ui.Element
-	ExternalChanged     bool
-	ExternalDiskContent string
-	ExternalModTime     time.Time
-	ExternalSize        int64
-	AutoReloadedAt      time.Time
-	PendingJumpLine     int
-	PendingJumpCol      int
-	autoSavePending     bool
+	ExternalChanged       bool
+	ExternalDiskContent   string
+	ExternalModTime       time.Time
+	ExternalSize          int64
+	AutoReloadedAt        time.Time
+	PendingJumpLine       int
+	PendingJumpCol        int
+	autoSavePending       bool
 
 	cachedDirtyValid bool
 	cachedDirty      bool
@@ -114,6 +246,58 @@ func (t *codeEditorTab) invalidateCachedText() {
 	t.cachedDirtyValid = false
 	t.cachedMarkdownValid = false
 	t.cachedMarkdownText = ""
+	t.cachedSVGValid = false
+	t.cachedTableValid = false
+}
+
+func (t *codeEditorTab) ensurePreviewRunners() *tabPreviewRunners {
+	if t.previewRunners == nil {
+		t.previewRunners = &tabPreviewRunners{}
+	}
+	return t.previewRunners
+}
+
+func (t *codeEditorTab) releasePreviewResources() {
+	if t == nil {
+		return
+	}
+	t.LoadGen++
+	t.HexGen++
+	t.ArchiveEntryGen++
+	t.SQLiteTableGen++
+	if t.editDebounceTimer != nil {
+		t.editDebounceTimer.Stop()
+		t.editDebounceTimer = nil
+	}
+	if t.svgParseTimer != nil {
+		t.svgParseTimer.Stop()
+		t.svgParseTimer = nil
+	}
+	if t.csvFilterTimer != nil {
+		t.csvFilterTimer.Stop()
+		t.csvFilterTimer = nil
+	}
+	if t.fontSampleTimer != nil {
+		t.fontSampleTimer.Stop()
+		t.fontSampleTimer = nil
+	}
+	if r := t.previewRunners; r != nil {
+		r.load.Cancel()
+		r.svg.Cancel()
+		r.csv.Cancel()
+		r.archive.Cancel()
+		r.sqlite.Cancel()
+		r.font.Cancel()
+		r.hash.Cancel()
+	}
+	t.FontSpecimenCache = nil
+	t.ImageFrames = nil
+	t.FontInfo = nil
+	t.ArchiveData = nil
+	t.ImageDecodedFrame = -1
+	t.ImageSource = nil
+	t.ArchiveEntryImage = nil
+	t.cachedSVG = nil
 }
 
 func (t *codeEditorTab) markdownText() string {
@@ -133,10 +317,13 @@ func (t *codeEditorTab) markdownText() string {
 }
 
 func (t *codeEditorTab) modified() bool {
-	if t == nil || t.EditBuf == nil {
+	if t == nil || t.EditBuf == nil || t.TruncatedPreview {
 		return false
 	}
 	if t.DiskLineEnding != "" && t.LineEnding != "" && !strings.EqualFold(t.LineEnding, t.DiskLineEnding) {
+		return true
+	}
+	if t.DiskEncoding != "" && t.Encoding != "" && !strings.EqualFold(t.Encoding, t.DiskEncoding) {
 		return true
 	}
 	if t.EditBuf.Modified() {
@@ -214,6 +401,8 @@ type dockWorkspaceRuntime struct {
 	FocusedBottomID       string
 	BottomVisible         map[string]bool
 	ActiveTermID          string
+	ActiveWSLTermID       string
+	ActiveWinTermID       string
 }
 
 // termCardTabGroup represents horizontal sub-tabs hosted inside a single stacked terminal card.
@@ -231,7 +420,10 @@ type sortedFoldersCache struct {
 	result      []codews.WorkspaceFolder
 }
 
-const codeWorkspaceDragSaveDebounce = 350 * time.Millisecond
+const (
+	codeWorkspaceDragSaveDebounce  = 350 * time.Millisecond
+	codeWorkspaceStateSaveDebounce = 120 * time.Millisecond
+)
 
 // codeWorkspaceUIState holds all runtime state for the Code Workspace module.
 type codeWorkspaceUIState struct {
@@ -252,8 +444,7 @@ type codeWorkspaceUIState struct {
 	DirMetaFailed                map[string]bool
 	DirMetaLoading               map[string]bool
 	DirErrors                    map[string]string
-	DirLoading                   map[string]bool
-	DirDisplayLimit              map[string]int
+	DirLoading                   map[string]uint64
 	DirCacheGen                  uint64
 	TreeRevision                 uint64
 	TreeScroll                   *ui.ScrollState
@@ -277,13 +468,37 @@ type codeWorkspaceUIState struct {
 	CompareSourcePath            string
 	autoSaveTimers               map[string]*time.Timer
 	autoSaveGens                 map[string]uint64
+	diagTimers                   map[string]*time.Timer
+	historyMu                    sync.Mutex
+	LocalHistory                 *codews.LocalHistoryStore
+	historyQueue                 *localHistoryWorker
+	historyClosed                bool
+	activeSaveWG                 editorWriteSet
+	sftpMu                       sync.Mutex
+	SFTP                         *sftpdrv.Manager
+	LSP                          *lsp.Manager
+	lspSyncMu                    sync.Mutex
+	lspSyncQueues                map[string]*lspTabSyncQueue
+	lspWriteDiskFileFn           func(path string, data []byte, perm os.FileMode) error
+	EditorTearOuts               map[string]*editorTearOutEntry
+	untitledSeq                  int
+	zenModeActive                bool
+	zenPrevLayout                codews.LayoutMode
+	zenPrevSidebarCollapsed      bool
 	TreeSelectedPath             string
 	TreeSelectedIsDir            bool
+	treeSelection                sidebarTreeSelection
+	treeSelectionCount           *ui.Signal[int]
+	treeRevealGeneration         uint64
+	LastPasteSelectedPath        string
+	TreeContainerHandle          ui.Element
 	TreeClipboardPaths           []string
 	TreeClipboardCut             bool
 	TreeClipboardSeq             uint32
 	TreeClipboardOSFP            string
 	PendingRevealPath            string
+	PendingRevealIfOffscreen     bool
+	suppressAutoReveal           int
 	ActiveTermID                 string
 	ActiveWSLTermID              string
 	ActiveWinTermID              string
@@ -305,8 +520,11 @@ type codeWorkspaceUIState struct {
 	CanvasPanHandle              ui.Element
 	CanvasInputFocused           bool
 	CanvasPoseRev                *ui.Signal[uint64]
+	CanvasGeomRev                *ui.Signal[uint64]
+	CanvasZoomedOut              *ui.Signal[bool]
 	CanvasDirty                  bool
 	CanvasSaveDue                time.Time
+	canvasIdx                    canvasIndexCache
 	DockPlacement                map[string]string
 	DockTopStacks                []*dockTopStack
 	DockFocusedStackID           string
@@ -321,6 +539,7 @@ type codeWorkspaceUIState struct {
 	DockBottomZoneSeq            int
 	DockWorkspaceStates          map[string]*dockWorkspaceRuntime
 	DockActiveWSKey              string
+	UnassignedLegacyTerms        []codews.PersistedWorkspaceTerm
 	DockDemoSeeded               bool
 	CardTabGroups                map[string]*termCardTabGroup
 	QuickOpen                    quickOpenModalState
@@ -328,6 +547,14 @@ type codeWorkspaceUIState struct {
 	ImportModal                  workspaceImportModalState
 	CreateModal                  workspaceCreateModalState
 	RenameModal                  workspaceRenameModalState
+	DeleteFolderModal            workspaceDeleteFolderModalState
+	DeleteFolderModalSeq         uint64
+	DeletingDirPaths             map[string]bool
+	deletingPathsMu              sync.RWMutex
+	deletingPathsSnap            []string
+	inspectFolderLocksFn         func(path string) ([]filelock.LockerProcess, error)
+	terminateFolderLocksFn       func(lockers []filelock.LockerProcess, force bool) []filelock.TerminateResult
+	deleteFolderDiskFn           func(ctx context.Context, cleanPath string, isWSLUNC bool, distro, unixPath string, permanent bool) error
 	WSFileQueue                  *codeWSSaveQueue
 	ActiveFileCorrupt            bool
 	ActiveFileLoadErr            string
@@ -345,6 +572,7 @@ type codeWorkspaceUIState struct {
 	folderIdx               *workspaceFolderIndex
 	wsSaveQueue             *uistore.SerialSaveQueue[codeWorkspaceSaveSnap]
 	wsSaveFn                func(string, codews.CodeWorkspaceState) error
+	snapshotCaptureCount    uint64
 	sortedFoldersCache      sortedFoldersCache
 	PendingStartupOpenFiles []string
 	LastTreeDir             string
@@ -393,8 +621,7 @@ func (m *Module) initCodeWorkspaceState() {
 		DirMetaFailed:       map[string]bool{},
 		DirMetaLoading:      map[string]bool{},
 		DirErrors:           map[string]string{},
-		DirLoading:          map[string]bool{},
-		DirDisplayLimit:     map[string]int{},
+		DirLoading:          map[string]uint64{},
 		ExpandedDirTerms:    map[string]bool{},
 		QuickCmdCache:       map[string][]codews.ProjectQuickCommand{},
 		QuickCmdLoading:     map[string]bool{},
@@ -455,6 +682,9 @@ func (m *Module) loadCodeWorkspaceData() {
 		m.codeWS.Data = st
 	}
 	m.codeWS.Data.Normalize()
+	m.codeWS.zenModeActive = m.codeWS.Data.ZenModeActive
+	m.codeWS.zenPrevLayout = m.codeWS.Data.ZenPrevLayout
+	m.codeWS.zenPrevSidebarCollapsed = m.codeWS.Data.ZenPrevSidebarCollapsed
 	m.codeWS.Data.Dock.BottomTileAll = false
 	m.codeWS.DockActiveWSKey = m.activeWorkspaceScopeKey()
 	if curWS := strings.TrimSpace(m.codeWS.Data.ActiveWorkspaceFile); curWS != "" && codews.IsAgentDeckWorkspaceFile(curWS) {
@@ -503,12 +733,12 @@ func (m *Module) loadCodeWorkspaceData() {
 	startupOpen := make([]string, 0, min(len(m.codeWS.Data.OpenFiles), 12))
 	seenStartup := make(map[string]bool, len(m.codeWS.Data.OpenFiles))
 	for _, p := range m.codeWS.Data.OpenFiles {
-		clean := filepath.Clean(strings.TrimSpace(p))
-		if clean == "" || clean == "." {
+		clean := cleanWorkspacePath(p)
+		if clean == "" {
 			continue
 		}
-		key := strings.ToLower(clean)
-		if seenStartup[key] {
+		key := canonicalTabPathKey(clean)
+		if key == "" || seenStartup[key] {
 			continue
 		}
 		seenStartup[key] = true
@@ -621,6 +851,9 @@ func (m *Module) seedDemoCodeWorkspace() {
 		TerminalTarget:         "wsl:Ubuntu-24.04",
 	}
 	m.codeWS.Data.Normalize()
+	m.codeWS.zenModeActive = m.codeWS.Data.ZenModeActive
+	m.codeWS.zenPrevLayout = m.codeWS.Data.ZenPrevLayout
+	m.codeWS.zenPrevSidebarCollapsed = m.codeWS.Data.ZenPrevSidebarCollapsed
 	m.codeWS.Data.Dock.BottomTileAll = false
 	m.codeWS.DockActiveWSKey = m.activeWorkspaceScopeKey()
 	m.codeWS.ManagedWorkspaces = []codews.WorkspaceSummary{
@@ -732,8 +965,12 @@ func (m *Module) ensureStateSaveQueue() *uistore.SerialSaveQueue[codeWorkspaceSa
 }
 
 func (m *Module) snapshotCodeWorkspaceForSave() codews.CodeWorkspaceState {
+	m.codeWS.snapshotCaptureCount++
 	openFiles := make([]string, 0, len(m.codeWS.Tabs)+len(m.codeWS.PendingStartupOpenFiles))
 	for _, t := range m.codeWS.Tabs {
+		if t == nil || t.Untitled {
+			continue
+		}
 		openFiles = append(openFiles, t.Path)
 	}
 	for _, p := range m.codeWS.PendingStartupOpenFiles {
@@ -758,6 +995,18 @@ func (m *Module) snapshotCodeWorkspaceForSave() codews.CodeWorkspaceState {
 	snap := m.codeWS.Data
 	snap.Folders = append([]codews.WorkspaceFolder(nil), m.codeWS.Data.Folders...)
 	snap.RecentWorkspaces = append([]string(nil), m.codeWS.Data.RecentWorkspaces...)
+	snap.RecentFiles = append([]string(nil), m.codeWS.Data.RecentFiles...)
+	snap.EditorRulers = append([]int(nil), m.codeWS.Data.EditorRulers...)
+	if len(m.codeWS.Data.Bookmarks) > 0 {
+		snap.Bookmarks = make(map[string][]int, len(m.codeWS.Data.Bookmarks))
+		for k, lines := range m.codeWS.Data.Bookmarks {
+			if len(lines) > 0 {
+				snap.Bookmarks[k] = append([]int(nil), lines...)
+			}
+		}
+	} else {
+		snap.Bookmarks = nil
+	}
 	snap.OpenFiles = append([]string(nil), openFiles...)
 	snap.ExpandedDirs = make(map[string]bool, len(m.codeWS.Data.ExpandedDirs))
 	for k, v := range m.codeWS.Data.ExpandedDirs {
@@ -816,7 +1065,7 @@ func (m *Module) snapshotCodeWorkspaceForSave() codews.CodeWorkspaceState {
 	} else {
 		snap.FolderTemplates = nil
 	}
-	snap.SavedTerminals = m.captureSavedWorkspaceTerminals()
+	snap.SavedTerminals, snap.WorkspaceActiveTerms = m.captureSavedWorkspaceTerminalsWithActive()
 	snap.SourceDrafts = m.snapshotSourceDrafts()
 	return snap
 }
@@ -837,7 +1086,7 @@ func (m *Module) scheduleCodeWorkspaceSaveDebounced(delay time.Duration) {
 		return
 	}
 	if delay <= 0 {
-		m.saveCodeWorkspaceAsync()
+		m.saveCodeWorkspaceNow()
 		return
 	}
 	due := time.Now().Add(delay)
@@ -868,7 +1117,7 @@ func (m *Module) fireDebouncedCodeWorkspaceSave(gen uint64) {
 	m.wsSaveDebounceTimer = nil
 	m.wsSaveDueNano.Store(0)
 	m.wsSaveMu.Unlock()
-	m.saveCodeWorkspaceAsync()
+	m.saveCodeWorkspaceNow()
 }
 
 func (m *Module) flushDebouncedCodeWorkspaceSave(now time.Time) {
@@ -889,10 +1138,19 @@ func (m *Module) flushDebouncedCodeWorkspaceSave(now time.Time) {
 	}
 	m.wsSaveDueNano.Store(0)
 	m.wsSaveMu.Unlock()
-	m.saveCodeWorkspaceAsync()
+	m.saveCodeWorkspaceNow()
 }
 
+// saveCodeWorkspaceAsync marks workspace state dirty and defers full snapshot collection
+// (open drafts, terminal snapshots, expanded directories) until the debounce window elapses,
+// coalescing rapid UI mutations into a single snapshot capture.
 func (m *Module) saveCodeWorkspaceAsync() {
+	m.scheduleCodeWorkspaceSaveDebounced(codeWorkspaceStateSaveDebounce)
+}
+
+// saveCodeWorkspaceNow captures the latest workspace state snapshot immediately on the UI thread
+// and enqueues it to the serial async writer. Used by debounce expiry and synchronous quit flush.
+func (m *Module) saveCodeWorkspaceNow() {
 	m.cancelDebouncedCodeWorkspaceSave()
 	if m.codeWS.CanvasDirty {
 		m.codeWS.CanvasDirty = false
@@ -913,6 +1171,7 @@ func (m *Module) saveCodeWorkspaceAsync() {
 	snap := m.snapshotCodeWorkspaceForSave()
 	q := m.ensureStateSaveQueue()
 	q.Enqueue(codeWorkspaceSaveSnap{Path: stPath, State: snap}, 0)
+	m.saveEmbeddedCommandHistoryStoreAsync()
 }
 
 // flushCodeWorkspaceSync drains queued workspace state and .deck_ws.json saves synchronously before exit.
@@ -942,7 +1201,7 @@ func (m *Module) prepareCodeWorkspaceFlush() func() error {
 		}
 		return func() error { return nil }
 	}
-	m.saveCodeWorkspaceAsync()
+	m.saveCodeWorkspaceNow()
 	stateQ := m.ensureStateSaveQueue()
 	fileQ := m.ensureWSFileQueue()
 	wsPath := m.codeWS.Data.ActiveWorkspaceFile
@@ -951,12 +1210,16 @@ func (m *Module) prepareCodeWorkspaceFlush() func() error {
 		m.syncActiveWorkspaceFileAsync()
 	}
 	return func() error {
+		histErr := m.saveEmbeddedCommandHistoryStoreSync()
 		err := stateQ.Flush()
 		wsErr := fileQ.FlushAll(wsPath)
 		if err != nil {
 			return err
 		}
-		return wsErr
+		if wsErr != nil {
+			return wsErr
+		}
+		return histErr
 	}
 }
 
@@ -1038,8 +1301,7 @@ func (m *Module) activeWorkingDirRel() string {
 	return ""
 }
 
-// setActiveSubDir 选中活跃根目录下的任意子目录作为当前工作目录（新建终端、快捷命令、Git 工具与上下终端坞作用域自动联动）。
-func (m *Module) setActiveSubDir(folderID, dirPath string) {
+func (m *Module) setActiveSubDirState(folderID, dirPath string) {
 	if folderID != "" {
 		m.codeWS.Data.ActiveFolderID = folderID
 	}
@@ -1062,9 +1324,27 @@ func (m *Module) setActiveSubDir(folderID, dirPath string) {
 		m.ensureQuickCmdsLoaded(clean)
 	}
 	m.syncDockActiveTargetForCurrentFolder()
+}
+
+// setActiveSubDir 选中活跃根目录下的任意子目录作为当前工作目录（新建终端、快捷命令、Git 工具与上下终端坞作用域自动联动）。
+func (m *Module) setActiveSubDir(folderID, dirPath string) {
+	m.setActiveSubDirState(folderID, dirPath)
 	m.codeWS.TreeRevision++
 	m.saveCodeWorkspaceAsync()
 	m.bumpFolderSelection()
+}
+
+// selectAndToggleWorkspaceSubDir 合并点击目录行的「设工作路径 + 切展开状态」为单次原子状态更新与单次防抖保存。
+func (m *Module) selectAndToggleWorkspaceSubDir(folderID, rootPath, dirPath string) bool {
+	m.selectSingleTreePath("d:"+folderID+":"+dirPath, dirPath, true)
+	m.focusSidebarTree()
+	m.setActiveSubDirState(folderID, dirPath)
+	next := !m.isWorkspaceDirExpanded(folderID, rootPath, dirPath)
+	m.setWorkspaceDirExpandedState(folderID, rootPath, dirPath, next)
+	m.codeWS.TreeRevision++
+	m.saveCodeWorkspaceAsync()
+	m.bumpFolderSelection()
+	return next
 }
 
 // clearActiveSubDir 清除子目录聚焦并回到当前工作区根目录。
@@ -1087,7 +1367,7 @@ func (m *Module) clearActiveSubDir() {
 const scopedExpandedDirPrefix = "dir::"
 
 func scopedExpandedDirKey(folderID, rootPath, dirPath string) string {
-	clean := filepath.Clean(strings.TrimSpace(dirPath))
+	clean := cleanWorkspacePath(dirPath)
 	if folderID == "" || equalPath(clean, rootPath) {
 		return clean
 	}
@@ -1117,7 +1397,7 @@ func (m *Module) isWorkspaceDirExpanded(folderID, rootPath, dirPath string) bool
 	if m.codeWS.Data.ExpandedDirs == nil {
 		return false
 	}
-	clean := filepath.Clean(strings.TrimSpace(dirPath))
+	clean := cleanWorkspacePath(dirPath)
 	if folderID == "" || equalPath(clean, rootPath) {
 		return m.codeWS.Data.ExpandedDirs[clean] || m.codeWS.Data.ExpandedDirs[dirPath]
 	}
@@ -1132,21 +1412,32 @@ func (m *Module) isWorkspaceDirExpanded(folderID, rootPath, dirPath string) bool
 	return false
 }
 
-func (m *Module) setWorkspaceDirExpanded(folderID, rootPath, dirPath string, expanded bool) {
+func (m *Module) setWorkspaceDirExpandedState(folderID, rootPath, dirPath string, expanded bool) bool {
 	if m.codeWS.Data.ExpandedDirs == nil {
 		m.codeWS.Data.ExpandedDirs = map[string]bool{}
 	}
-	clean := filepath.Clean(strings.TrimSpace(dirPath))
+	clean := cleanWorkspacePath(dirPath)
+	if clean == "" {
+		return false
+	}
 	key := scopedExpandedDirKey(folderID, rootPath, clean)
 	if expanded {
+		already := m.codeWS.Data.ExpandedDirs[key]
 		m.codeWS.Data.ExpandedDirs[key] = true
 		m.ensureDirLoaded(clean)
-	} else {
-		delete(m.codeWS.Data.ExpandedDirs, key)
-		if key != clean && !m.isOtherRootFolderPath(folderID, clean) {
-			delete(m.codeWS.Data.ExpandedDirs, clean)
-			delete(m.codeWS.Data.ExpandedDirs, dirPath)
-		}
+		return !already
+	}
+	delete(m.codeWS.Data.ExpandedDirs, key)
+	if key != clean && !m.isOtherRootFolderPath(folderID, clean) {
+		delete(m.codeWS.Data.ExpandedDirs, clean)
+		delete(m.codeWS.Data.ExpandedDirs, dirPath)
+	}
+	return true
+}
+
+func (m *Module) setWorkspaceDirExpanded(folderID, rootPath, dirPath string, expanded bool) {
+	if !m.setWorkspaceDirExpandedState(folderID, rootPath, dirPath, expanded) {
+		return
 	}
 	m.codeWS.TreeRevision++
 	m.saveCodeWorkspaceAsync()
@@ -1250,7 +1541,7 @@ func (m *Module) enqueueDirMetaResult(item dirMetaBatchItem) {
 func (m *Module) applyDirMetaBatch(batch []dirMetaBatchItem) {
 	anyOK := false
 	for _, item := range batch {
-		if m.codeWS.DirCacheGen != item.gen {
+		if m.codeWS.DirCacheGen != item.gen || !m.codeWS.DirMetaLoading[item.key] {
 			continue
 		}
 		delete(m.codeWS.DirMetaLoading, item.key)
@@ -1672,19 +1963,55 @@ func (m *Module) BrowseAndImportVSCodeWorkspaceAsync() {
 }
 
 func (m *Module) RemoveWorkspaceFolder(folderID string) {
+	m.removeWorkspaceFoldersMatching(folderID, nil)
+}
+
+// removeWorkspaceFoldersMatching 移除指定 folderID 以及所有位于 deletedDirs 目录树内部的嵌套工作区根项目，
+// 且当活动 .deck_ws.json 工作区文件本身位于被删目录内部时先迁移到托管目录，防止后台同步写盘复活已删目录。
+func (m *Module) removeWorkspaceFoldersMatching(folderID string, deletedDirs []string) {
 	if !m.allowWorkspaceChange() {
 		return
 	}
+	matchesDeletedDir := func(p string) bool {
+		if strings.TrimSpace(p) == "" || len(deletedDirs) == 0 {
+			return false
+		}
+		for _, d := range deletedDirs {
+			if isWorkspaceOccKeyWithinTarget(normalizeWorkspaceOccupancyDirKey(p, ""), normalizeWorkspaceOccupancyDirKey(d, "")) {
+				return true
+			}
+		}
+		return false
+	}
+
+	removedIDs := make(map[string]bool)
 	out := make([]codews.WorkspaceFolder, 0, len(m.codeWS.Data.Folders))
 	for _, f := range m.codeWS.Data.Folders {
-		if f.ID == folderID {
+		if (folderID != "" && f.ID == folderID) || matchesDeletedDir(f.Path) {
+			removedIDs[f.ID] = true
 			delete(m.codeWS.Data.ExpandedDirs, f.Path)
 			continue
 		}
 		out = append(out, f)
 	}
+	if len(removedIDs) == 0 && folderID != "" {
+		return
+	}
 	m.codeWS.Data.Folders = out
-	if m.codeWS.Data.ActiveFolderID == folderID {
+	if m.codeWS.TreeSelectedPath != "" && !m.pathBelongsToWorkspaceFolders(filepath.Clean(m.codeWS.TreeSelectedPath)) {
+		m.selectSingleTreePath("", "", false)
+	}
+	if m.codeWS.LastTreeDir != "" && !m.pathBelongsToWorkspaceFolders(filepath.Clean(m.codeWS.LastTreeDir)) {
+		m.codeWS.LastTreeDir = ""
+	}
+	if m.codeWS.LastPasteSelectedPath != "" && !m.pathBelongsToWorkspaceFolders(filepath.Clean(m.codeWS.LastPasteSelectedPath)) {
+		m.codeWS.LastPasteSelectedPath = ""
+	}
+	if m.codeWS.PendingRevealPath != "" && !m.pathBelongsToWorkspaceFolders(filepath.Clean(m.codeWS.PendingRevealPath)) {
+		m.codeWS.PendingRevealPath = ""
+		m.codeWS.PendingRevealIfOffscreen = false
+	}
+	if removedIDs[m.codeWS.Data.ActiveFolderID] {
 		m.codeWS.Data.ActiveSubDir = ""
 		if len(out) > 0 {
 			m.codeWS.Data.ActiveFolderID = out[0].ID
@@ -1692,10 +2019,12 @@ func (m *Module) RemoveWorkspaceFolder(folderID string) {
 			m.codeWS.Data.ActiveFolderID = ""
 		}
 	}
-	m.markWorkspaceFoldersChanged()
-	m.saveCodeWorkspaceAsync()
-	m.syncActiveWorkspaceFileAsync()
-	m.trackFeature(telemetry.CategoryWorkspace, "workspace.folder.remove", "workspace", nil)
+	if len(removedIDs) > 0 {
+		m.markWorkspaceFoldersChanged()
+		m.saveCodeWorkspaceAsync()
+		m.syncActiveWorkspaceFileAsync()
+		m.trackFeature(telemetry.CategoryWorkspace, "workspace.folder.remove", "workspace", nil)
+	}
 }
 
 func (m *Module) TogglePinWorkspaceFolder(folderID string) {
@@ -1728,59 +2057,33 @@ func (m *Module) ensureDirLoaded(dirPath string) {
 	if m.isDemo() {
 		return
 	}
-	if m.codeWS.DirLoading == nil {
-		m.codeWS.DirLoading = map[string]bool{}
+	if codews.IsRemoteSSHURI(dirPath) {
+		m.ensureRemoteSSHDirLoaded(dirPath)
+		return
 	}
-	if m.codeWS.DirLoading[dirPath] {
+	if m.codeWS.DirLoading == nil {
+		m.codeWS.DirLoading = map[string]uint64{}
+	}
+	if _, loading := m.codeWS.DirLoading[dirPath]; loading {
 		return
 	}
 	includeGit := m.codeWS.Data.ShowHiddenFiles && m.codeWS.Data.ShowGitDir
 	gen := m.codeWS.DirCacheGen
-	metaKey := codews.PathKey(dirPath)
 	if !m.shouldRunWorkspaceIOAsync() {
-		entries, meta, err := codews.ListDirEntriesWithMeta(dirPath, includeGit)
-		if err != nil {
-			m.codeWS.DirErrors[dirPath] = err.Error()
-			m.codeWS.DirCache[dirPath] = nil
-			m.codeWS.TreeRevision++
-			return
-		}
-		delete(m.codeWS.DirErrors, dirPath)
-		m.codeWS.DirCache[dirPath] = entries
-		if metaKey != "" {
-			delete(m.codeWS.DirMetaFailed, metaKey)
-			if m.codeWS.DirMetaCache == nil {
-				m.codeWS.DirMetaCache = map[string]codews.DirMeta{}
-			}
-			m.codeWS.DirMetaCache[metaKey] = meta
-		}
+		m.applySidebarListing(readSidebarListing(dirPath, includeGit))
 		m.codeWS.TreeRevision++
 		return
 	}
-	m.codeWS.DirLoading[dirPath] = true
+	m.codeWS.DirLoading[dirPath] = gen
 	go func() {
-		entries, meta, err := codews.ListDirEntriesWithMeta(dirPath, includeGit)
+		item := readSidebarListing(dirPath, includeGit)
 		m.updateUI(func() {
-			if m.codeWS.DirCacheGen != gen {
+			// 其他目录局部刷新不应让本次读取失效并永远停在加载中。
+			if current, loading := m.codeWS.DirLoading[dirPath]; !loading || current != gen {
 				uikit.MarkScopedUpdate()
 				return
 			}
-			delete(m.codeWS.DirLoading, dirPath)
-			if err != nil {
-				m.codeWS.DirErrors[dirPath] = err.Error()
-				m.codeWS.DirCache[dirPath] = nil
-				m.codeWS.TreeRevision++
-				m.sidebarRev.Bump()
-				return
-			}
-			delete(m.codeWS.DirErrors, dirPath)
-			m.codeWS.DirCache[dirPath] = entries
-			if metaKey != "" {
-				if m.codeWS.DirMetaCache == nil {
-					m.codeWS.DirMetaCache = map[string]codews.DirMeta{}
-				}
-				m.codeWS.DirMetaCache[metaKey] = meta
-			}
+			m.applySidebarListing(item)
 			m.codeWS.TreeRevision++
 			m.sidebarRev.Bump()
 		})
@@ -1852,12 +2155,22 @@ func (m *Module) activeCodeTab() *codeEditorTab {
 }
 
 func (m *Module) findWorkspaceCodeTab(absPath string) *codeEditorTab {
-	clean := filepath.Clean(strings.TrimSpace(absPath))
-	if clean == "" || clean == "." {
+	trimmed := absPath
+	if !codews.IsRemoteSSHURI(absPath) {
+		trimmed = strings.TrimSpace(absPath)
+	}
+	if trimmed == "" {
 		return nil
 	}
+	target := trimmed
+	if !codews.IsRemoteSSHURI(trimmed) && !strings.HasPrefix(strings.ToLower(trimmed), "untitled:") {
+		target = filepath.Clean(trimmed)
+		if target == "" || target == "." {
+			return nil
+		}
+	}
 	for _, t := range m.codeWS.Tabs {
-		if t != nil && equalPath(t.Path, clean) {
+		if t != nil && equalPath(t.Path, target) {
 			return t
 		}
 	}
@@ -1895,21 +2208,7 @@ func (m *Module) tryApplyPendingWorkspaceJump() bool {
 
 func (m *Module) openWorkspaceFile(absPath string) {
 	m.openWorkspaceFileInternal(absPath, true)
-	if m.codeWS.Data.LayoutMode == codews.LayoutCanvas {
-		m.codeWS.Data.Canvas.CodePanelOpen = true
-		m.saveCodeWorkspaceAsync()
-		m.trackFeature(telemetry.CategoryWorkspace, "workspace.file.open", "workspace", nil)
-		return
-	}
-	if m.codeWS.Data.LayoutMode == codews.LayoutDock {
-		m.codeWS.Data.Dock.TopMode = "code"
-		m.saveCodeWorkspaceAsync()
-		m.trackFeature(telemetry.CategoryWorkspace, "workspace.file.open", "workspace", nil)
-		return
-	}
-	if m.codeWS.Data.LayoutMode == codews.LayoutTermOnly {
-		m.codeWS.Data.LayoutMode = codews.LayoutBento
-	}
+	m.ensureCodeEditorVisible()
 	m.saveCodeWorkspaceAsync()
 	m.trackFeature(telemetry.CategoryWorkspace, "workspace.file.open", "workspace", nil)
 }
@@ -1932,6 +2231,7 @@ func (m *Module) removePrunedStartupTab(target *codeEditorTab) {
 	if idx >= 0 {
 		m.codeWS.Tabs = append(m.codeWS.Tabs[:idx], m.codeWS.Tabs[idx+1:]...)
 	}
+	m.teardownRemovedCodeTab(target)
 	if equalPath(m.codeWS.ActiveTabPath, target.Path) {
 		if len(m.codeWS.Tabs) == 0 {
 			m.codeWS.ActiveTabPath = ""
@@ -1958,9 +2258,25 @@ func (m *Module) removePrunedStartupTab(target *codeEditorTab) {
 }
 
 func (m *Module) openWorkspaceFileInternalOpts(absPath string, focus bool, pruneIfMissing bool) {
-	clean := filepath.Clean(strings.TrimSpace(absPath))
-	if clean == "" || clean == "." {
-		return
+	isRemote := codews.IsRemoteSSHURI(absPath)
+	var clean string
+	var baseName string
+	var remoteHostID, remotePosix string
+	if isRemote {
+		var ok bool
+		remoteHostID, remotePosix, ok = codews.ParseRemoteSSHURI(absPath)
+		if !ok {
+			return
+		}
+		clean = codews.BuildRemoteSSHURI(remoteHostID, remotePosix)
+		baseName = codews.RemoteSSHBaseName(clean)
+	} else {
+		trimmed := strings.TrimSpace(absPath)
+		clean = filepath.Clean(trimmed)
+		if clean == "" || clean == "." {
+			return
+		}
+		baseName = filepath.Base(clean)
 	}
 	for _, t := range m.codeWS.Tabs {
 		if equalPath(t.Path, clean) {
@@ -1978,16 +2294,31 @@ func (m *Module) openWorkspaceFileInternalOpts(absPath string, focus bool, prune
 	}
 
 	tab := &codeEditorTab{
-		Path:     clean,
-		Name:     filepath.Base(clean),
-		SoftWrap: true,
-		Pinned:   m.isTabPinnedInConfig(clean),
+		Path:         clean,
+		Name:         baseName,
+		SoftWrap:     true,
+		Pinned:       m.isTabPinnedInConfig(clean),
+		RemoteHostID: remoteHostID,
+		RemotePath:   remotePosix,
 	}
 	for _, f := range m.codeWS.Data.Folders {
-		if rel, err := filepath.Rel(f.Path, clean); err == nil && !strings.HasPrefix(rel, "..") {
-			tab.FolderID = f.ID
-			tab.RelPath = f.Name + "/" + filepath.ToSlash(rel)
-			break
+		if isRemote {
+			if codews.IsRemotePathWithinRoot(clean, f.Path) {
+				tab.FolderID = f.ID
+				_, rRoot, _ := codews.ParseRemoteSSHURI(f.Path)
+				rel := strings.TrimPrefix(strings.TrimPrefix(remotePosix, rRoot), "/")
+				if rel == "" {
+					rel = baseName
+				}
+				tab.RelPath = f.Name + "/" + rel
+				break
+			}
+		} else if !codews.IsRemoteSSHURI(f.Path) {
+			if rel, err := filepath.Rel(f.Path, clean); err == nil && !strings.HasPrefix(rel, "..") {
+				tab.FolderID = f.ID
+				tab.RelPath = f.Name + "/" + filepath.ToSlash(rel)
+				break
+			}
 		}
 	}
 	if tab.RelPath == "" {
@@ -2003,6 +2334,9 @@ func (m *Module) openWorkspaceFileInternalOpts(absPath string, focus bool, prune
 		m.touchTabMRU(tab.Path)
 		m.maybeAutoRevealInSidebarTree(tab.Path)
 	}
+	if !pruneIfMissing {
+		m.recordRecentFile(clean)
+	}
 	m.syncTickNeedFlags()
 
 	if m.isDemo() {
@@ -2013,10 +2347,12 @@ func (m *Module) openWorkspaceFileInternalOpts(absPath string, focus bool, prune
 			content = fmt.Sprintf("// Demo preview for %s\n", tab.Name)
 		}
 		applyLoadedCodeTabResult(tab, codews.TextFileReadResult{
-			Content: content,
-			Size:    int64(len(content)),
-			ModTime: time.Now().UTC(),
+			Content:  content,
+			Encoding: "utf-8",
+			Size:     int64(len(content)),
+			ModTime:  time.Now().UTC(),
 		}, nil)
+		m.onCodeTabLoaded(tab)
 		m.tryApplyPendingWorkspaceJump()
 		m.bumpEditorTabChange()
 		return
@@ -2025,8 +2361,17 @@ func (m *Module) openWorkspaceFileInternalOpts(absPath string, focus bool, prune
 	tab.LoadGen++
 	gen := tab.LoadGen
 	if tab.isRasterImageFile() {
+		loadImg := func(parent context.Context, dst *codeEditorTab) {
+			if isRemote {
+				ctx, cancel := context.WithTimeout(parent, 20*time.Second)
+				m.loadRemoteRasterImageTab(ctx, dst, clean)
+				cancel()
+				return
+			}
+			loadRasterImageTab(dst, clean)
+		}
 		if !m.shouldRunWorkspaceIOAsync() {
-			loadRasterImageTab(tab, clean)
+			loadImg(context.Background(), tab)
 			if tab.LoadErr != "" && pruneIfMissing {
 				m.removePrunedStartupTab(tab)
 			}
@@ -2035,10 +2380,13 @@ func (m *Module) openWorkspaceFileInternalOpts(absPath string, focus bool, prune
 		}
 		tab.Loading = true
 		m.bumpEditorTabChange()
-		go func() {
-			tmpTab := *tab
-			loadRasterImageTab(&tmpTab, clean)
-			m.updateUI(func() {
+		uistore.RunLatest(&tab.ensurePreviewRunners().load, context.Background(), m.updateUI,
+			func(ctx context.Context) *codeEditorTab {
+				tmpTab := &codeEditorTab{Path: clean}
+				loadImg(ctx, tmpTab)
+				return tmpTab
+			},
+			func(tmpTab *codeEditorTab) {
 				if tab.LoadGen != gen {
 					uikit.MarkScopedUpdate()
 					return
@@ -2048,17 +2396,51 @@ func (m *Module) openWorkspaceFileInternalOpts(absPath string, focus bool, prune
 					m.bumpEditorTabChange()
 					return
 				}
-				tab.Loading = false
-				tab.LoadErr = tmpTab.LoadErr
-				tab.Size = tmpTab.Size
-				tab.ModTime = tmpTab.ModTime
-				tab.TooLarge = tmpTab.TooLarge
-				tab.IsBinary = false
-				tab.ImageBytes = tmpTab.ImageBytes
-				tab.ImageSource = tmpTab.ImageSource
-				tab.ImageWidth = tmpTab.ImageWidth
-				tab.ImageHeight = tmpTab.ImageHeight
-				tab.ImageZoom = tmpTab.ImageZoom
+				copyLoadedImageTabFields(tab, tmpTab)
+				m.editorRev.Bump()
+			},
+		)
+		return
+	}
+	if !isRemote && (codews.IsArchivePreviewExt(clean) || codews.IsSQLitePreviewExt(clean) || codews.IsFontPreviewExt(clean)) {
+		m.loadRichBinaryPreviewTab(tab, clean, gen, pruneIfMissing)
+		return
+	}
+	if isRemote {
+		if !m.shouldRunWorkspaceIOAsync() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			res, err := m.readRemoteSSHTextFile(ctx, clean)
+			cancel()
+			if err != nil && pruneIfMissing {
+				m.removePrunedStartupTab(tab)
+				m.bumpEditorTabChange()
+				return
+			}
+			applyLoadedCodeTabResult(tab, res, err)
+			m.onCodeTabLoaded(tab)
+			m.tryApplyPendingWorkspaceJump()
+			m.bumpEditorTabChange()
+			return
+		}
+		tab.Loading = true
+		m.bumpEditorTabChange()
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			res, err := m.readRemoteSSHTextFile(ctx, clean)
+			cancel()
+			m.updateUI(func() {
+				if tab.LoadGen != gen {
+					uikit.MarkScopedUpdate()
+					return
+				}
+				if err != nil && pruneIfMissing {
+					m.removePrunedStartupTab(tab)
+					m.bumpEditorTabChange()
+					return
+				}
+				applyLoadedCodeTabResult(tab, res, err)
+				m.onCodeTabLoaded(tab)
+				m.tryApplyPendingWorkspaceJump()
 				m.editorRev.Bump()
 			})
 		}()
@@ -2066,12 +2448,20 @@ func (m *Module) openWorkspaceFileInternalOpts(absPath string, focus bool, prune
 	}
 	if !m.shouldRunWorkspaceIOAsync() {
 		res, err := codews.ReadEditableTextFile(clean, codews.DefaultMaxEditableFileBytes)
+		var hexPage *codews.HexPage
+		if err == nil && res.IsBinary {
+			if hp, herr := codews.ReadBinaryHexPage(clean, 0, codews.DefaultHexPageSize); herr == nil {
+				hexPage = &hp
+			}
+		}
 		if err != nil && pruneIfMissing {
 			m.removePrunedStartupTab(tab)
 			m.bumpEditorTabChange()
 			return
 		}
 		applyLoadedCodeTabResult(tab, res, err)
+		tab.HexPage = hexPage
+		m.onCodeTabLoaded(tab)
 		m.tryApplyPendingWorkspaceJump()
 		m.bumpEditorTabChange()
 		return
@@ -2080,6 +2470,33 @@ func (m *Module) openWorkspaceFileInternalOpts(absPath string, focus bool, prune
 	m.bumpEditorTabChange()
 	go func() {
 		res, err := codews.ReadEditableTextFile(clean, codews.DefaultMaxEditableFileBytes)
+		var hexPage *codews.HexPage
+		if err == nil && res.IsBinary {
+			if hp, herr := codews.ReadBinaryHexPage(clean, 0, codews.DefaultHexPageSize); herr == nil {
+				hexPage = &hp
+			}
+		}
+		var (
+			preSVG      *ui.SVG
+			preSVGW     float32
+			preSVGH     float32
+			preSVGUnsup []string
+			preSVGErr   string
+			hasPreSVG   bool
+			preTable    codews.TablePreviewData
+			preTableIdx []int
+			hasPreTable bool
+		)
+		if err == nil && !res.IsBinary && !res.TooLarge {
+			if isSVGPath(clean) {
+				preSVGW, preSVGH, preSVG, preSVGUnsup, preSVGErr = parseSVGPreviewBytes([]byte(res.Content))
+				hasPreSVG = true
+			} else if codews.IsTablePreviewExt(clean) {
+				preTable = codews.ParseTablePreview(clean, res.Content, codews.DefaultTablePreviewMaxRows)
+				preTableIdx, _ = codews.FilterTablePreviewRows(context.Background(), preTable, "")
+				hasPreTable = true
+			}
+		}
 		m.updateUI(func() {
 			if tab.LoadGen != gen {
 				uikit.MarkScopedUpdate()
@@ -2091,6 +2508,30 @@ func (m *Module) openWorkspaceFileInternalOpts(absPath string, focus bool, prune
 				return
 			}
 			applyLoadedCodeTabResult(tab, res, err)
+			tab.HexPage = hexPage
+			if hasPreSVG && tab.EditBuf != nil {
+				ver := tab.EditBuf.Version()
+				tab.SVGWidth = preSVGW
+				tab.SVGHeight = preSVGH
+				tab.cachedSVG = preSVG
+				tab.SVGUnsupported = preSVGUnsup
+				tab.cachedSVGErr = preSVGErr
+				tab.cachedSVGVer = ver
+				tab.svgQueuedVer = ver
+				tab.cachedSVGValid = true
+				tab.svgRenderRev++
+			}
+			if hasPreTable && tab.EditBuf != nil {
+				ver := tab.EditBuf.Version()
+				tab.cachedTable = preTable
+				tab.cachedTableVer = ver
+				tab.cachedTableValid = true
+				tab.TableFilteredIdx = preTableIdx
+				tab.TableFilteredQuery = ""
+				tab.TableFilteredVer = ver
+				tab.TableRenderRev++
+			}
+			m.onCodeTabLoaded(tab)
 			m.tryApplyPendingWorkspaceJump()
 			m.loadTabGitHeadDiffBaseAsync(tab)
 			m.editorRev.Bump()
@@ -2113,6 +2554,11 @@ func applyLoadedCodeTabResult(tab *codeEditorTab, res codews.TextFileReadResult,
 	tab.ModTime = res.ModTime
 	tab.TooLarge = res.TooLarge
 	tab.IsBinary = res.IsBinary
+	tab.TruncatedPreview = res.TruncatedPreview
+	tab.PreviewMode = res.PreviewMode
+	if res.TruncatedPreview {
+		tab.ReadOnly = true
+	}
 	tab.ExternalChanged = false
 	tab.ExternalDiskContent = ""
 	tab.ExternalModTime = time.Time{}
@@ -2122,6 +2568,9 @@ func applyLoadedCodeTabResult(tab *codeEditorTab, res codews.TextFileReadResult,
 		tab.DiskLoaded = true
 		tab.LineEnding = codews.DetectLineEnding(res.Content)
 		tab.DiskLineEnding = tab.LineEnding
+		enc := codews.NormalizeEncoding(res.Encoding)
+		tab.Encoding = enc
+		tab.DiskEncoding = enc
 		origBuf := editor.NewBuffer(res.Content)
 		editBuf := editor.NewBuffer(res.Content)
 		lang := resolveEditorLanguage(tab.Name, res.Content)
@@ -2137,6 +2586,7 @@ func applyLoadedCodeTabResult(tab *codeEditorTab, res codews.TextFileReadResult,
 			Buffer:   editBuf,
 			DiffBase: diffBase,
 			SoftWrap: tab.SoftWrap,
+			ReadOnly: tab.ReadOnly || tab.TruncatedPreview,
 		}
 		if tab.PendingJumpLine > 0 {
 			jumpCodeTabToLineCol(tab, tab.PendingJumpLine, tab.PendingJumpCol)
@@ -2190,9 +2640,21 @@ func (m *Module) reloadCodeTabForce(tab *codeEditorTab) {
 	}
 	tab.LoadGen++
 	gen := tab.LoadGen
+	filePath := tab.Path
+	enc := tab.DiskEncoding
+	isRemote := codews.IsRemoteSSHURI(filePath)
+	readFn := func() (codews.TextFileReadResult, error) {
+		if isRemote {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			return m.readRemoteSSHTextFileWithEncoding(ctx, filePath, enc)
+		}
+		return codews.ReadEditableTextFileWithEncoding(filePath, codews.DefaultMaxEditableFileBytes, enc)
+	}
 	if !m.shouldRunWorkspaceIOAsync() {
-		res, err := codews.ReadEditableTextFile(tab.Path, codews.DefaultMaxEditableFileBytes)
+		res, err := readFn()
 		applyLoadedCodeTabResult(tab, res, err)
+		m.onCodeTabLoaded(tab)
 		m.editorRev.Bump()
 		if err != nil {
 			m.toast(i18n.T("t_codews_toast_reload_failed"), err.Error(), "error")
@@ -2203,15 +2665,15 @@ func (m *Module) reloadCodeTabForce(tab *codeEditorTab) {
 	}
 	tab.Loading = true
 	m.editorRev.Bump()
-	filePath := tab.Path
 	go func() {
-		res, err := codews.ReadEditableTextFile(filePath, codews.DefaultMaxEditableFileBytes)
+		res, err := readFn()
 		m.updateUI(func() {
 			if tab.LoadGen != gen {
 				uikit.MarkScopedUpdate()
 				return
 			}
 			applyLoadedCodeTabResult(tab, res, err)
+			m.onCodeTabLoaded(tab)
 			m.editorRev.Bump()
 			if err != nil {
 				m.toast(i18n.T("t_codews_toast_reload_failed"), err.Error(), "error")
@@ -2223,7 +2685,7 @@ func (m *Module) reloadCodeTabForce(tab *codeEditorTab) {
 }
 
 func checkCodeTabExternalConflict(tab *codeEditorTab) (changed bool, deleted bool, err error) {
-	if tab == nil || tab.Path == "" {
+	if tab == nil || tab.Path == "" || codews.IsRemoteSSHURI(tab.Path) {
 		return false, false, nil
 	}
 	info, statErr := os.Stat(tab.Path)
@@ -2239,7 +2701,7 @@ func checkCodeTabExternalConflict(tab *codeEditorTab) (changed bool, deleted boo
 	if info.IsDir() {
 		return true, false, nil
 	}
-	res, rerr := codews.ReadEditableTextFile(tab.Path, codews.DefaultMaxEditableFileBytes)
+	res, rerr := codews.ReadEditableTextFileWithEncoding(tab.Path, codews.DefaultMaxEditableFileBytes, tab.DiskEncoding)
 	if rerr != nil {
 		return false, false, rerr
 	}
@@ -2271,24 +2733,50 @@ func (m *Module) saveAllDirtyCodeTabs() {
 }
 
 func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
-	if tab == nil || tab.EditBuf == nil || tab.IsBinary || tab.TooLarge || tab.LoadErr != "" || tab.Loading || tab.Saving {
+	if tab == nil || tab.Saving {
+		return
+	}
+	if tab.EditBuf == nil || tab.IsBinary || tab.TooLarge || tab.LoadErr != "" || tab.Loading || m.findWorkspaceCodeTab(tab.Path) != tab || m.quittingAtomic.Load() || m.isPathUnderActiveDeletion(tab.Path) {
+		tab.closeAfterSave = false
+		return
+	}
+	if tab.TruncatedPreview || tab.ReadOnly {
+		tab.closeAfterSave = false
+	}
+	if tab.TruncatedPreview {
+		m.toast(i18n.T("t_codews_readonly_toast_title"), i18n.T("t_codews_large_preview_readonly_hint"), "warning")
+		return
+	}
+	if tab.ReadOnly {
+		m.toast(i18n.T("t_codews_readonly_toast_title"), tab.Name, "warning")
+		return
+	}
+	if tab.Untitled {
+		m.SaveCodeTabAsDialogAsync(tab)
 		return
 	}
 	m.cancelAutoSaveTimer(tab.Path)
+	tab.saveRevision++
+	targetPath, targetBuf, targetSave := tab.Path, tab.EditBuf, tab.saveRevision
 	bufContent := tab.EditBuf.String()
-	if m.codeWS.Data.TrimTrailingOnSave || m.codeWS.Data.InsertNewlineOnSave {
-		cleaned := codews.ApplySaveCleanup(bufContent, m.codeWS.Data.TrimTrailingOnSave, m.codeWS.Data.InsertNewlineOnSave, "LF")
+	trimWS, insertNL := m.effectiveSaveCleanupFlags(tab)
+	if trimWS || insertNL {
+		cleaned := codews.ApplySaveCleanup(bufContent, trimWS, insertNL, "LF")
 		if cleaned != bufContent {
 			tab.EditBuf.Edit(editor.Edit{Start: 0, End: len(bufContent), Text: cleaned})
 			bufContent = cleaned
 			tab.invalidateCachedText()
 		}
 	}
+	saveBufVer := tab.EditBuf.Version()
 	targetEOL := "LF"
 	if strings.EqualFold(tab.LineEnding, "CRLF") {
 		targetEOL = "CRLF"
 	}
+	targetEnc := codews.NormalizeEncoding(tab.Encoding)
+	targetEOL, targetEnc = m.effectiveSaveFormatOverrides(tab, targetEOL, targetEnc)
 	tab.LineEnding = targetEOL
+	tab.Encoding = targetEnc
 	diskContent := codews.ConvertLineEnding(bufContent, targetEOL)
 	if m.isDemo() {
 		m.codeWS.DemoVirtualFile[tab.Path] = diskContent
@@ -2299,6 +2787,7 @@ func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
 		tab.invalidateCachedText()
 		tab.DiskContent = diskContent
 		tab.DiskLineEnding = targetEOL
+		tab.DiskEncoding = targetEnc
 		tab.DiskLoaded = true
 		tab.Size = int64(len(diskContent))
 		tab.ModTime = time.Now().UTC()
@@ -2317,10 +2806,48 @@ func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
 		m.trackFeature(telemetry.CategoryWorkspace, "workspace.file.save", "workspace", nil)
 		m.editorRev.Bump()
 		m.toast(i18n.T("t_codews_toast_saved"), tab.Name, "success")
+		if tab.closeAfterSave {
+			tab.closeAfterSave = false
+			m.closeCodeTabForce(tab.Path)
+		}
 		return
 	}
 
-	applySaved := func(mtime time.Time) {
+	prevDisk := tab.DiskContent
+	prevLoaded := tab.DiskLoaded
+	prevEnc := tab.DiskEncoding
+	prevEOL := tab.DiskLineEnding
+	recordBeforeSave := func(actualDisk, actualEnc, actualEOL string, hasActual bool) {
+		if hasActual {
+			if actualDisk != diskContent || (actualEnc != "" && actualEnc != targetEnc) || (actualEOL != "" && actualEOL != targetEOL) {
+				enc := actualEnc
+				if enc == "" {
+					enc = prevEnc
+				}
+				eol := actualEOL
+				if eol == "" {
+					eol = prevEOL
+				}
+				m.recordLocalHistorySnapshotWithMeta(targetPath, actualDisk, "before_save", enc, eol)
+			}
+			return
+		}
+		if prevLoaded && (prevDisk != diskContent || prevEnc != targetEnc || prevEOL != targetEOL) {
+			m.recordLocalHistorySnapshotWithMeta(targetPath, prevDisk, "before_save", prevEnc, prevEOL)
+		}
+	}
+	applySaved := func(mtime time.Time, writtenBytes int64) {
+		if tab.saveRevision != targetSave || tab.EditBuf != targetBuf || tab.Path != targetPath || m.findWorkspaceCodeTab(targetPath) != tab {
+			if tab.saveRevision == targetSave {
+				tab.Saving = false
+				tab.closeAfterSave = false
+			}
+			return
+		}
+		if !m.shouldRunWorkspaceIOAsync() {
+			m.recordLocalHistorySnapshotWithMeta(tab.Path, bufContent, "save", targetEnc, targetEOL)
+		}
+		m.syncTabLSPSave(tab, bufContent, saveBufVer)
 		tab.Saving = false
 		if tab.OrigBuf != nil {
 			tab.OrigBuf.Set(bufContent)
@@ -2331,8 +2858,9 @@ func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
 		tab.invalidateCachedText()
 		tab.DiskContent = diskContent
 		tab.DiskLineEnding = targetEOL
+		tab.DiskEncoding = targetEnc
 		tab.DiskLoaded = true
-		tab.Size = int64(len(diskContent))
+		tab.Size = writtenBytes
 		tab.ModTime = mtime
 		tab.ExternalChanged = false
 		tab.ExternalDiskContent = ""
@@ -2350,6 +2878,13 @@ func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
 		m.trackFeature(telemetry.CategoryWorkspace, "workspace.file.save", "workspace", nil)
 		m.editorRev.Bump()
 		m.toast(i18n.T("t_codews_toast_saved"), tab.Name, "success")
+		if tab.closeAfterSave {
+			tab.closeAfterSave = false
+			if !tab.modified() {
+				m.closeCodeTabForce(tab.Path)
+				return
+			}
+		}
 		if tab.autoSavePending {
 			tab.autoSavePending = false
 			if tab.modified() && !m.quitting && m.effectiveAutoSaveMode() == "afterDelay" {
@@ -2359,7 +2894,17 @@ func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
 	}
 
 	openConflictModal := func(deleted bool) {
+		if targetSave != tab.saveRevision || targetBuf != tab.EditBuf || m.findWorkspaceCodeTab(targetPath) != tab {
+			if targetSave == tab.saveRevision {
+				tab.Saving = false
+				tab.closeAfterSave = false
+			}
+			return
+		}
+		quitOnSuccess := tab.closeAfterSave
 		tab.Saving = false
+		tab.closeAfterSave = false
+		seen := captureEditorRevision(tab)
 		m.editorRev.Bump()
 		msgKey := "t_codews_save_conflict_msg"
 		if deleted {
@@ -2372,6 +2917,11 @@ func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
 			ConfirmLabel: i18n.T("t_codews_save_conflict_overwrite"),
 			Danger:       true,
 			OnConfirm: func() {
+				if !seen.matches(m.findWorkspaceCodeTab(targetPath)) || target.Saving || target.Loading {
+					m.toast(i18n.T("t_codews_save_conflict_title"), i18n.T("t_codews_save_as_changed_retry"), "warning")
+					return
+				}
+				target.closeAfterSave = quitOnSuccess
 				m.saveCodeTab(target, true)
 			},
 		})
@@ -2380,6 +2930,16 @@ func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
 
 	baseline := *tab
 	retrySave := func() error {
+		done := m.beginEditorWrite()
+		defer done()
+		if m.isPathUnderActiveDeletion(baseline.Path) {
+			return errEditorTargetChanged
+		}
+		m.editorDisk <- struct{}{}
+		defer func() { <-m.editorDisk }()
+		if m.isPathUnderActiveDeletion(baseline.Path) {
+			return errEditorTargetChanged
+		}
 		changed, deleted, err := checkCodeTabExternalConflict(&baseline)
 		if err != nil {
 			return err
@@ -2388,17 +2948,88 @@ func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
 			m.updateUI(func() { openConflictModal(deleted) })
 			return fmt.Errorf("%s", i18n.T("t_codews_save_conflict_title"))
 		}
-		mtime, err := codews.SaveTextFileAtomic(baseline.Path, diskContent)
+		recordBeforeSave("", "", "", false)
+		mtime, writtenBytes, err := codews.SaveTextFileAtomicWithEncodingInfo(baseline.Path, diskContent, targetEnc)
 		if err == nil {
-			m.updateUI(func() { applySaved(mtime) })
+			m.updateUI(func() { applySaved(mtime, writtenBytes) })
 		}
 		return err
+	}
+
+	if codews.IsRemoteSSHURI(tab.Path) {
+		snapRemote := *tab
+		runRemoteSave := func(ctx context.Context) (conflict bool, deleted bool, mtime time.Time, writtenBytes int64, err error) {
+			if !forceOverwrite {
+				changed, del, _, cerr := m.checkRemoteCodeTabExternalConflict(ctx, &snapRemote)
+				if cerr != nil {
+					return false, false, time.Time{}, 0, cerr
+				}
+				if changed {
+					return true, del, time.Time{}, 0, nil
+				}
+				recordBeforeSave("", "", "", false)
+			} else {
+				// 强制覆盖外部修改时自动探测远端当前真实内容、编码与换行留档，绝不误用旧标签编码（#18）。
+				if res, rerr := m.readRemoteSSHTextFile(ctx, snapRemote.Path); rerr == nil && !res.IsBinary {
+					recordBeforeSave(res.Content, res.Encoding, codews.DetectLineEnding(res.Content), true)
+				} else {
+					recordBeforeSave("", "", "", false)
+				}
+			}
+			mt, wb, werr := m.writeRemoteSSHTextFileWithEncoding(ctx, snapRemote.Path, diskContent, targetEnc)
+			return false, false, mt, wb, werr
+		}
+		if !m.shouldRunWorkspaceIOAsync() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			conflict, deleted, mtime, writtenBytes, err := runRemoteSave(ctx)
+			cancel()
+			if err != nil {
+				tab.closeAfterSave = false
+				m.toast(i18n.T("t_codews_op_save_file"), err.Error(), "error")
+				return
+			}
+			if conflict {
+				openConflictModal(deleted)
+				return
+			}
+			applySaved(mtime, writtenBytes)
+			return
+		}
+		tab.Saving = true
+		m.editorRev.Bump()
+		finishWrite := m.beginEditorWrite()
+		go func() {
+			defer finishWrite()
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			conflict, deleted, mtime, writtenBytes, err := runRemoteSave(ctx)
+			cancel()
+			if err == nil && !conflict {
+				// 写盘完成后立即在活跃保存守卫内提交 save 快照，确保 Shutdown 等待 activeSaveWG 后队列不漏快照（#13）。
+				m.recordLocalHistorySnapshotWithMeta(snapRemote.Path, bufContent, "save", targetEnc, targetEOL)
+			}
+			m.updateUI(func() {
+				if err != nil {
+					tab.Saving = false
+					tab.closeAfterSave = false
+					m.editorRev.Bump()
+					m.toast(i18n.T("t_codews_op_save_file"), err.Error(), "error")
+					return
+				}
+				if conflict {
+					openConflictModal(deleted)
+					return
+				}
+				applySaved(mtime, writtenBytes)
+			})
+		}()
+		return
 	}
 
 	if !m.shouldRunWorkspaceIOAsync() {
 		if !forceOverwrite {
 			changed, deleted, cerr := checkCodeTabExternalConflict(tab)
 			if cerr != nil {
+				tab.closeAfterSave = false
 				m.handlePossibleFileLockError(cerr, tab.Path, i18n.T("t_codews_op_save_file"), retrySave)
 				return
 			}
@@ -2406,24 +3037,37 @@ func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
 				openConflictModal(deleted)
 				return
 			}
+			recordBeforeSave("", "", "", false)
+		} else {
+			if actual, actualEnc, actualEOL, ok := readLocalFileSnapshotForHistory(tab.Path); ok {
+				recordBeforeSave(actual, actualEnc, actualEOL, true)
+			} else {
+				recordBeforeSave("", "", "", false)
+			}
 		}
-		mtime, err := codews.SaveTextFileAtomic(tab.Path, diskContent)
+		mtime, writtenBytes, err := codews.SaveTextFileAtomicWithEncodingInfo(tab.Path, diskContent, targetEnc)
 		if err != nil {
+			tab.closeAfterSave = false
 			m.handlePossibleFileLockError(err, tab.Path, i18n.T("t_codews_op_save_file"), retrySave)
 			return
 		}
-		applySaved(mtime)
+		applySaved(mtime, writtenBytes)
 		return
 	}
 
 	tab.Saving = true
 	snapTab := *tab
+	finishWrite := m.beginEditorWrite()
 	go func() {
+		defer finishWrite()
+		m.editorDisk <- struct{}{}
+		defer func() { <-m.editorDisk }()
 		if !forceOverwrite {
 			changed, deleted, cerr := checkCodeTabExternalConflict(&snapTab)
 			if cerr != nil {
 				m.updateUI(func() {
 					tab.Saving = false
+					tab.closeAfterSave = false
 					m.handlePossibleFileLockError(cerr, tab.Path, i18n.T("t_codews_op_save_file"), retrySave)
 				})
 				return
@@ -2432,15 +3076,26 @@ func (m *Module) saveCodeTab(tab *codeEditorTab, forceOverwrite bool) {
 				m.updateUI(func() { openConflictModal(deleted) })
 				return
 			}
+			recordBeforeSave("", "", "", false)
+		} else {
+			if actual, actualEnc, actualEOL, ok := readLocalFileSnapshotForHistory(snapTab.Path); ok {
+				recordBeforeSave(actual, actualEnc, actualEOL, true)
+			} else {
+				recordBeforeSave("", "", "", false)
+			}
 		}
-		mtime, err := codews.SaveTextFileAtomic(snapTab.Path, diskContent)
+		mtime, writtenBytes, err := codews.SaveTextFileAtomicWithEncodingInfo(snapTab.Path, diskContent, targetEnc)
+		if err == nil {
+			m.recordLocalHistorySnapshotWithMeta(snapTab.Path, bufContent, "save", targetEnc, targetEOL)
+		}
 		m.updateUI(func() {
 			if err != nil {
 				tab.Saving = false
+				tab.closeAfterSave = false
 				m.handlePossibleFileLockError(err, tab.Path, i18n.T("t_codews_op_save_file"), retrySave)
 				return
 			}
-			applySaved(mtime)
+			applySaved(mtime, writtenBytes)
 		})
 	}()
 }
@@ -2468,6 +3123,27 @@ func (m *Module) closeCodeTab(p string) {
 	m.closeCodeTabForce(p)
 }
 
+// onCodeTabRemoved tears down every auxiliary runtime resource bound to a removed tab:
+// auto-save timers, LSP document registration, and any floating tear-out editor window.
+func (m *Module) onCodeTabRemoved(closedPath string) {
+	if strings.TrimSpace(closedPath) == "" {
+		return
+	}
+	m.cancelAutoSaveTimer(closedPath)
+	m.syncTabLSPClose(closedPath)
+	m.closeEditorTearOutWindow(closedPath)
+}
+
+// teardownRemovedCodeTab cancels all in-flight preview loaders/timers/runners and auxiliary
+// resources (auto-save timer, LSP document, tear-out window) whenever a tab leaves m.codeWS.Tabs.
+func (m *Module) teardownRemovedCodeTab(t *codeEditorTab) {
+	if t == nil {
+		return
+	}
+	t.releasePreviewResources()
+	m.onCodeTabRemoved(t.Path)
+}
+
 func (m *Module) closeCodeTabForce(p string) {
 	idx := -1
 	for i, t := range m.codeWS.Tabs {
@@ -2480,7 +3156,7 @@ func (m *Module) closeCodeTabForce(p string) {
 		return
 	}
 	closedPath := m.codeWS.Tabs[idx].Path
-	m.cancelAutoSaveTimer(closedPath)
+	m.teardownRemovedCodeTab(m.codeWS.Tabs[idx])
 	m.codeWS.mruCycleOrder = nil
 	m.pushClosedTabHistory(closedPath)
 	m.codeWS.Tabs = append(m.codeWS.Tabs[:idx], m.codeWS.Tabs[idx+1:]...)
@@ -2532,11 +3208,15 @@ func (m *Module) closeOtherCodeTabsForce(keepPath string) {
 		if equalPath(t.Path, keepPath) || t.Pinned {
 			kept = append(kept, t)
 		} else {
+			m.teardownRemovedCodeTab(t)
 			m.pushClosedTabHistory(t.Path)
 		}
 	}
 	m.codeWS.Tabs = kept
 	m.codeWS.ActiveTabPath = keepPath
+	if m.codeWS.Data.SecondaryFilePath != "" && m.findWorkspaceCodeTab(m.codeWS.Data.SecondaryFilePath) == nil {
+		m.codeWS.Data.SecondaryFilePath = ""
+	}
 	m.syncTickNeedFlags()
 	m.saveCodeWorkspaceAsync()
 	m.bumpEditorTabChange()
@@ -2567,6 +3247,7 @@ func (m *Module) closeAllCodeTabs() {
 func (m *Module) closeAllCodeTabsForce() {
 	for _, t := range m.codeWS.Tabs {
 		if t != nil {
+			m.teardownRemovedCodeTab(t)
 			m.pushClosedTabHistory(t.Path)
 		}
 	}
@@ -2599,6 +3280,11 @@ func (m *Module) refreshQuickOpenHits(query string) {
 	m.codeWS.QuickOpen.LastQuery = query
 	m.codeWS.QuickOpen.SelectedIdx = 0
 	parsed := codews.ParseQuickOpenQuery(query)
+	if parsed.Mode == codews.QuickOpenModeWorkspaceSymbol {
+		m.codeWS.QuickOpen.Hits = nil
+		m.refreshWorkspaceSymbolHits(parsed.Query)
+		return
+	}
 	if parsed.Mode == codews.QuickOpenModeCommand || parsed.Mode == codews.QuickOpenModeSymbol || parsed.Mode == codews.QuickOpenModeLine {
 		m.codeWS.QuickOpen.Hits = nil
 		return
@@ -2632,11 +3318,18 @@ func (m *Module) workspaceAvailableWSLProfiles() []termkit.Profile {
 	if len(m.term.Profiles) == 0 {
 		m.refreshTerminalProfiles()
 	}
+	seenDistro := make(map[string]bool, 4)
 	var out []termkit.Profile
 	for _, prof := range m.term.Profiles {
-		if prof.Kind == "wsl" {
-			out = append(out, prof)
+		if prof.Kind != "wsl" {
+			continue
 		}
+		key := strings.ToLower(strings.TrimSpace(prof.Distro))
+		if key == "" || seenDistro[key] {
+			continue
+		}
+		seenDistro[key] = true
+		out = append(out, prof)
 	}
 	return out
 }
@@ -2791,6 +3484,10 @@ func (m *Module) launchWorkspaceTerminalWithSlot(agentID, customCmd, titleOverri
 }
 
 func (m *Module) launchWorkspaceTerminalCustom(folder *codews.WorkspaceFolder, dirOverride, agentID, customCmd, titleOverride, targetOverride string, forceExternal bool, dockSlot string) *embeddedTermSession {
+	return m.launchWorkspaceTerminalCustomWithSeed(folder, dirOverride, agentID, customCmd, titleOverride, targetOverride, forceExternal, dockSlot, nil)
+}
+
+func (m *Module) launchWorkspaceTerminalCustomWithSeed(folder *codews.WorkspaceFolder, dirOverride, agentID, customCmd, titleOverride, targetOverride string, forceExternal bool, dockSlot string, seedCommands []string) *embeddedTermSession {
 	prof, isWSL, env, err := m.workspaceResolveTerminalTarget(targetOverride)
 	if err != nil {
 		m.toast(i18n.T("t_terminal_toast_new_failed"), i18n.FormatError(err), "error")
@@ -2887,10 +3584,18 @@ func (m *Module) launchWorkspaceTerminalCustom(folder *codews.WorkspaceFolder, d
 		return nil
 	}
 
-	sess, err := m.openEmbeddedTerminal(req)
+	sess, err := m.openEmbeddedTerminalWithSeed(req, seedCommands)
 	if err != nil {
 		m.toast(i18n.T("t_terminal_toast_new_failed"), i18n.FormatError(err), "error")
 		return nil
+	}
+	if sess != nil {
+		if folder != nil {
+			sess.OriginFolderID = folder.ID
+			sess.OriginFolderPath = folder.Path
+		} else if baseDir != "" {
+			sess.OriginFolderPath = baseDir
+		}
 	}
 	m.finishWorkspaceTerminalLaunch(sess, isWSL, dockSlot)
 	return sess
@@ -2910,7 +3615,8 @@ func (m *Module) finishWorkspaceTerminalLaunch(sess *embeddedTermSession, isWSL 
 			m.codeWS.StagePeekTermID = sess.ID
 		} else if m.codeWS.Data.LayoutMode == codews.LayoutCanvas {
 			m.attachTerminalToCanvas(sess, true)
-		} else if m.codeWS.Data.LayoutMode == codews.LayoutDock || dockSlot != "" {
+		}
+		if m.codeWS.Data.LayoutMode == codews.LayoutDock || dockSlot != "" {
 			slot := dockSlot
 			if slot == "" {
 				if isWSL {
@@ -2929,6 +3635,18 @@ func (m *Module) finishWorkspaceTerminalLaunch(sess *embeddedTermSession, isWSL 
 }
 
 func (m *Module) workspaceFilteredTerminals() []*embeddedTermSession {
+	if m.IsTerminalOnlyLayout() {
+		scope := m.activeDockScope()
+		idx := m.ensureFolderIndex()
+		sessions := m.activeWorkspaceSessions()
+		out := sessions[:0]
+		for _, sess := range sessions {
+			if m.sessionMatchesDockScope(idx, sess, scope) {
+				out = append(out, sess)
+			}
+		}
+		return out
+	}
 	if m.codeWS.Data.LayoutMode == codews.LayoutDock {
 		if !m.codeWS.Data.Dock.BottomScopeProject {
 			return m.activeWorkspaceSessions()
@@ -2991,13 +3709,36 @@ func (m *Module) setWorkspaceLayoutMode(mode codews.LayoutMode) {
 	if m.codeWS.Data.LayoutMode == mode {
 		return
 	}
-	m.codeWS.Data.LayoutMode = mode
-	if mode != codews.LayoutStage {
+	m.applyWorkspaceLayout(mode)
+	if mode != codews.LayoutStage && mode != codews.LayoutTermOnly {
 		m.codeWS.StagePeekTermID = ""
+	}
+	if mode == codews.LayoutTermOnly {
+		m.syncDockActiveTargetForCurrentFolder()
+		if sess := m.workspaceFindSessionByID(m.codeWS.ActiveTermID); sess != nil {
+			if ap := sess.activePane(); ap != nil {
+				// 旧布局的 ViewHandle 可能尚未卸载，新视图挂载时再接管输入焦点。
+				ap.PendingFocus = true
+			}
+		}
 	}
 	m.saveCodeWorkspaceAsync()
 	m.trackFeature(telemetry.CategorySwitch, "workspace.layout.switch", "workspace", map[string]string{"layout": string(mode)})
 	m.bumpWorkspaceAll()
+}
+
+func (m *Module) applyWorkspaceLayout(mode codews.LayoutMode) {
+	wasTerminal := m.IsTerminalOnlyLayout()
+	if mode == codews.LayoutTermOnly && !wasTerminal {
+		m.codeWS.Data.WorkbenchLayout = m.codeWS.Data.LayoutMode
+		if current := m.workspaceActiveTerminalSession(); current != nil {
+			m.codeWS.ActiveTermID = current.ID
+		}
+	}
+	m.codeWS.Data.LayoutMode = mode
+	if wasTerminal != m.IsTerminalOnlyLayout() {
+		uikit.BumpChrome()
+	}
 }
 
 func isSessionWSL(s *embeddedTermSession) bool {
@@ -3061,7 +3802,7 @@ func (m *Module) focusWorkspaceStage(target string) {
 		m.codeWS.ActiveTermID = tid
 		m.selectTerminalSession(tid)
 	}
-	m.codeWS.Data.LayoutMode = codews.LayoutStage
+	m.applyWorkspaceLayout(codews.LayoutStage)
 	m.saveCodeWorkspaceAsync()
 	m.trackFeature(telemetry.CategorySwitch, "workspace.stage.focus", "workspace", map[string]string{"target": stageTargetKind(target)})
 }
@@ -3284,6 +4025,14 @@ func (m *Module) workspaceMatrixSessions() []*embeddedTermSession {
 }
 
 func equalPath(a, b string) bool {
+	// 优先以原始字符串解析 ssh:// URI，保留合法 POSIX 尾部空格不被 TrimSpace 抹掉（#21）。
+	if ha, pa, okA := codews.ParseRemoteSSHURI(a); okA {
+		hb, pb, okB := codews.ParseRemoteSSHURI(b)
+		return okB && ha == hb && pa == pb
+	}
+	if codews.IsRemoteSSHURI(b) {
+		return false
+	}
 	sa := strings.TrimSpace(a)
 	sb := strings.TrimSpace(b)
 	if sa == "" || sb == "" {

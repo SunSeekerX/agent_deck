@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 	"github.com/egoist/mygo/ui"
 )
@@ -95,17 +97,25 @@ type Module struct {
 	editorWatchClosed  bool
 
 	// 模态弹窗与内联端点工具状态
-	profileModal        configProfileModalState
-	localTplModal       localTemplatesModalState
-	agentUpdateModal    agentUpdateModalState
-	customCfgModal      customConfigModalState
-	clientReloadModal   clientReloadModalState
-	clientReloadPlanSeq uint64
-	pendingReloadPlan   *registry.ClientReloadPlan
-	clientReloadEvalFn  func(registry.ClientReloadRequest) registry.ClientReloadPlan
-	clientReloadExecFn  func(registry.AffectedRunningClient, registry.ClientActionMode, envscan.Environment) registry.ClientReloadActionResult
-	editorTools         endpointToolState
-	profileTools        endpointToolState
+	profileModal          configProfileModalState
+	localTplModal         localTemplatesModalState
+	agentUpdateModal      agentUpdateModalState
+	customCfgModal        customConfigModalState
+	clientReloadModal     clientReloadModalState
+	uninstallModal        agentUninstallModalState
+	installModal          agentInstallModalState
+	pendingAgentLifecycle map[string]pendingLifecycleEntry
+	pendingLifecycleCount atomic.Int32
+	inspectUninstallFn    func(context.Context, registry.DiscoveredAgent, []registry.DiscoveredAgent) registry.AgentUninstallInspection
+	executeUninstallFn    func(context.Context, registry.DiscoveredAgent, registry.AgentUninstallPlan, registry.UninstallExecOptions) registry.AgentUninstallResult
+	clientReloadPlanSeq   uint64
+	pendingReloadPlan     *registry.ClientReloadPlan
+	clientReloadEvalFn    func(registry.ClientReloadRequest) registry.ClientReloadPlan
+	clientReloadExecFn    func(registry.AffectedRunningClient, registry.ClientActionMode, envscan.Environment) registry.ClientReloadActionResult
+	editorTools           endpointToolState
+	profileTools          endpointToolState
+	endpointOpSeq         uint64
+	fetchModelsFn         func(context.Context, appcfg.Protocol, string, string) (endpointFetchResult, error)
 
 	// 演示模式内存态文件映射
 	demoFiles map[string]string
@@ -116,10 +126,12 @@ type Module struct {
 	modalRev           uikit.Rev
 	localTplPreviewRev uikit.Rev
 	versionRev         uikit.Rev
+	uninstallRev       uikit.Rev
 
 	// 事件总线退订句柄
 	unsubLocale     func()
 	unsubConfig     func()
+	unsubRelock     func()
 	unsubGateway    func()
 	unsubRefresh    func()
 	unsubRemoteSync func()
@@ -166,9 +178,10 @@ func New() *Module {
 		agentFilter:            "all",
 		agentFormFilter:        "all",
 		supportedFilter:        "all",
-		agentVersions:          map[string]registry.AgentVersionInfo{},
+		agentVersions:            map[string]registry.AgentVersionInfo{},
 		agentVersionAppliedGen:   map[string]uint64{},
 		pendingAgentUpdates:      map[string]time.Time{},
+		pendingAgentLifecycle:    map[string]pendingLifecycleEntry{},
 		demoFiles:                map[string]string{},
 		lastActiveProfileByAgent: map[string]string{},
 		editorDrawer: editorDrawerState{
@@ -221,6 +234,9 @@ func (m *Module) Init(h host.HostContext) error {
 	if m.pendingAgentUpdates == nil {
 		m.pendingAgentUpdates = map[string]time.Time{}
 	}
+	if m.pendingAgentLifecycle == nil {
+		m.pendingAgentLifecycle = map[string]pendingLifecycleEntry{}
+	}
 	if m.demoFiles == nil {
 		m.demoFiles = map[string]string{}
 	}
@@ -266,15 +282,23 @@ func (m *Module) Init(h host.HostContext) error {
 			m.listRev.Bump()
 			m.editorRev.Bump()
 			m.modalRev.Bump()
+			m.uninstallRev.Bump()
 		})
+		m.unsubRelock = uistore.Subscribe(bus, func(host.PrivacyRelockEvent) { m.relockPrivacy() })
 		m.unsubConfig = uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
 			if m.host != nil {
 				m.mcpServers = append([]appcfg.MCPServerConfig(nil), m.host.Config().MCPServers...)
+			}
+			if m.privacyMask() {
+				m.editorDrawer.ShowAPIKey = false
+				m.editorDrawer.RevealRawForEdit = false
+				m.profileModal.ShowAPIKey = false
 			}
 			m.syncTickConfigAtoms()
 			m.listRev.Bump()
 			m.editorRev.Bump()
 			m.modalRev.Bump()
+			m.uninstallRev.Bump()
 		})
 		m.unsubGateway = uistore.Subscribe(bus, func(_ host.GatewayStateChangedEvent) {
 			// 网关启停时保持界面立即响应，无需同步阻塞扫描
@@ -349,7 +373,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if !m.profileModal.Open {
 				return false
 			}
-			m.profileModal.Open = false
+			m.closeProfileModal()
 			m.bumpModal()
 			return true
 		},
@@ -371,6 +395,22 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			return true
 		},
 		Render: m.renderAgentUpdateModal,
+	})
+	stack.Register(host.OverlaySpec{
+		ID:    "agents_install_modal",
+		Kind:  uistore.OverlayModal,
+		Order: 34,
+		IsOpen: func() bool {
+			return m.installModal.Open
+		},
+		OnEscape: func() bool {
+			if !m.installModal.Open {
+				return false
+			}
+			m.closeInstallModal()
+			return true
+		},
+		Render: m.renderAgentInstallModal,
 	})
 	stack.Register(host.OverlaySpec{
 		ID:    "agents_custom_cfg_modal",
@@ -425,6 +465,25 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		},
 		Render: m.renderClientReloadModal,
 	})
+	stack.Register(host.OverlaySpec{
+		ID:    "agents_uninstall_modal",
+		Kind:  uistore.OverlayModal,
+		Order: 39,
+		IsOpen: func() bool {
+			return m.uninstallModal.Open
+		},
+		OnEscape: func() bool {
+			if !m.uninstallModal.Open {
+				return false
+			}
+			if m.uninstallModal.Running {
+				return true
+			}
+			m.closeUninstallModal()
+			return true
+		},
+		Render: m.renderAgentUninstallModal,
+	})
 }
 
 // OnEnter 切入 Agent 配置页时按需触发版本探测并刷新待追踪的官方更新状态。
@@ -434,10 +493,29 @@ func (m *Module) OnEnter() {
 }
 
 // OnLeave 切出 Agent 配置页时回调。
-func (m *Module) OnLeave() {}
+func (m *Module) OnLeave() { m.relockPrivacy() }
 
-// BeforeQuit Agent 配置编辑均显式提交落盘，无阻塞退出草稿。
+func (m *Module) relockPrivacy() {
+	if m.editorDrawer.ShowAPIKey || m.editorDrawer.RevealRawForEdit {
+		m.editorDrawer.ShowAPIKey = false
+		m.editorDrawer.RevealRawForEdit = false
+		m.editorRev.Bump()
+	}
+	if m.profileModal.ShowAPIKey {
+		m.profileModal.ShowAPIKey = false
+		m.modalRev.Bump()
+	}
+}
+
+// BeforeQuit 正在执行 Agent 卸载时阻塞退出，防止中断包管理器或文件移除；其余状态无阻塞草稿。
 func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
+	if m.uninstallModal.Running {
+		return &host.QuitBlocker{
+			ModuleID: host.ModuleAgents,
+			Reason:   i18n.T("t_agents_uninst_quit_blocker"),
+			WaitOnly: true,
+		}
+	}
 	return nil
 }
 
@@ -445,10 +523,12 @@ func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
 func (m *Module) Shutdown(_ context.Context) error {
 	m.cancelVersionChecks()
 	m.scanSeq++
+	m.uninstallModal.InspectSeq++
+	m.pendingLifecycleCount.Store(0)
 	m.agentEditorLoadGen++
-	m.editorTools.FetchSeq++
+	m.cancelEndpointAutoFetch(&m.editorTools)
 	m.editorTools.ProbeSeq++
-	m.profileTools.FetchSeq++
+	m.cancelEndpointAutoFetch(&m.profileTools)
 	m.profileTools.ProbeSeq++
 	m.agentVersionChecking = false
 	m.agentPendingRefreshing = false
@@ -491,7 +571,7 @@ func (m *Module) NeedsUITick(_ time.Time, tick uint64) bool {
 	if m.restartingAgentCount.Load() > 0 {
 		return true
 	}
-	if tick > 0 && tick%5 == 0 && m.pendingAgentUpdateCount.Load() > 0 {
+	if tick > 0 && tick%5 == 0 && (m.pendingAgentUpdateCount.Load() > 0 || m.pendingLifecycleCount.Load() > 0) {
 		return true
 	}
 	watchInterval := int(m.tickWatchIntervalSec.Load())
@@ -523,6 +603,9 @@ func (m *Module) OnTick(_ time.Time, tickCount int) {
 	if tickCount > 0 && tickCount%5 == 0 && m.pendingAgentUpdateCount.Load() > 0 {
 		m.refreshPendingAgentVersionsAsync()
 	}
+	if tickCount > 0 && tickCount%5 == 0 && m.pendingLifecycleCount.Load() > 0 {
+		m.pollPendingLifecycleAsync()
+	}
 }
 
 // OnNavigate 接收来自其他模块或壳层的结构化路由跳转与直达编辑请求。
@@ -536,10 +619,7 @@ func (m *Module) OnNavigate(payload any) {
 			m.agentFormFilter = strings.TrimSpace(v.FormFilter)
 		}
 		if v.OpenEditor && strings.TrimSpace(v.AgentKey) != "" {
-			m.OpenAgentEditor(v.AgentKey, v.SubTab)
-			if v.FileIndex > 0 {
-				m.loadEditorFileAt(v.FileIndex)
-			}
+			m.openAgentEditorAt(v.AgentKey, v.SubTab, v.FileIndex)
 		}
 		m.bumpList()
 		m.bumpEditor()
@@ -578,20 +658,22 @@ func (m *Module) OnNavigate(payload any) {
 	}
 }
 
-// Commands 向全局命令面板贡献 Agent 配置管理、版本检查、自定义配置与各已检出 Agent 快捷命令。
+// Commands 向全局命令面板贡献 Agent 配置管理、版本检查、自定义配置与各已检出 Agent 及方案快捷命令。
 func (m *Module) Commands() []host.CommandAction {
-	cat := i18n.T("t_palette_cat_action")
+	const cat = "agent"
 	badge := i18n.T("t_nav_module_agents")
+	profileBadge := i18n.T("t_profiles_card_label")
 	cmds := []host.CommandAction{
 		{
-			ID:       "agents.open",
-			Category: cat,
-			Title:    i18n.T("t_nav_module_agents"),
-			Subtitle: i18n.T("t_nav_module_agents_desc"),
-			Badge:    badge,
-			Keywords: "agents config claude codex gemini grok kiro cursor opencode antigravity",
-			Icon:     uikit.IconAgents,
-			Priority: 78,
+			ID:                  "agents.open",
+			Category:            cat,
+			Title:               i18n.T("t_nav_module_agents"),
+			Subtitle:            i18n.T("t_nav_module_agents_desc"),
+			Badge:               badge,
+			Keywords:            "agents config claude codex gemini grok kiro cursor opencode antigravity",
+			LanguageNeutralName: "Agent Configs",
+			Icon:                uikit.IconAgents,
+			Priority:            78,
 			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleAgents, nil)
@@ -599,14 +681,15 @@ func (m *Module) Commands() []host.CommandAction {
 			},
 		},
 		{
-			ID:       "agents.check_versions",
-			Category: cat,
-			Title:    i18n.T("t_agents_ver_check_btn"),
-			Subtitle: i18n.T("t_agents_ver_modal_title"),
-			Badge:    badge,
-			Keywords: "agent version check update upgrade official cli",
-			Icon:     uikit.IconRefresh,
-			Priority: 72,
+			ID:                  "agents.check_versions",
+			Category:            cat,
+			Title:               i18n.T("t_agents_ver_check_btn"),
+			Subtitle:            i18n.T("t_agents_ver_modal_title"),
+			Badge:               badge,
+			Keywords:            "agent version check update upgrade official cli",
+			LanguageNeutralName: "Check Agent Updates",
+			Icon:                uikit.IconRefresh,
+			Priority:            72,
 			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleAgents, nil)
@@ -616,14 +699,15 @@ func (m *Module) Commands() []host.CommandAction {
 			},
 		},
 		{
-			ID:       "agents.custom_configs",
-			Category: cat,
-			Title:    i18n.T("t_custom_cfg_modal_title"),
-			Subtitle: i18n.T("t_custom_cfg_list_title"),
-			Badge:    badge,
-			Keywords: "custom config file json toml yaml dotenv manage",
-			Icon:     uikit.IconSliders,
-			Priority: 66,
+			ID:                  "agents.custom_configs",
+			Category:            cat,
+			Title:               i18n.T("t_custom_cfg_modal_title"),
+			Subtitle:            i18n.T("t_custom_cfg_list_title"),
+			Badge:               badge,
+			Keywords:            "custom config file json toml yaml dotenv manage",
+			LanguageNeutralName: "Manage Custom Config Files",
+			Icon:                uikit.IconSliders,
+			Priority:            66,
 			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleAgents, nil)
@@ -633,14 +717,15 @@ func (m *Module) Commands() []host.CommandAction {
 			},
 		},
 		{
-			ID:       "agents.local_templates",
-			Category: cat,
-			Title:    i18n.T("t_local_tpl_modal_title"),
-			Subtitle: i18n.T("t_local_tpl_modal_subtitle"),
-			Badge:    badge,
-			Keywords: "local model llm template strata llama.cpp ollama lmstudio vllm sglang gguf claude codex opencode",
-			Icon:     uikit.IconBolt,
-			Priority: 68,
+			ID:                  "agents.local_templates",
+			Category:            cat,
+			Title:               i18n.T("t_local_tpl_modal_title"),
+			Subtitle:            i18n.T("t_local_tpl_modal_subtitle"),
+			Badge:               badge,
+			Keywords:            "local model llm template strata llama.cpp ollama lmstudio vllm sglang gguf claude codex opencode",
+			LanguageNeutralName: "Local Model Templates",
+			Icon:                uikit.IconBolt,
+			Priority:            68,
 			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleAgents, nil)
@@ -649,14 +734,15 @@ func (m *Module) Commands() []host.CommandAction {
 			},
 		},
 		{
-			ID:       "agents.toggle_view_mode",
-			Category: cat,
-			Title:    i18n.T("t_agents_cmd_toggle_view_title"),
-			Subtitle: i18n.T("t_agents_cmd_toggle_view_sub"),
-			Badge:    badge,
-			Keywords: "view mode grid cards list table layout toggle",
-			Icon:     uikit.IconList,
-			Priority: 67,
+			ID:                  "agents.toggle_view_mode",
+			Category:            cat,
+			Title:               i18n.T("t_agents_cmd_toggle_view_title"),
+			Subtitle:            i18n.T("t_agents_cmd_toggle_view_sub"),
+			Badge:               badge,
+			Keywords:            "view mode grid cards list table layout toggle",
+			LanguageNeutralName: "Toggle Agent View Mode",
+			Icon:                uikit.IconList,
+			Priority:            67,
 			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleAgents, nil)
@@ -669,14 +755,15 @@ func (m *Module) Commands() []host.CommandAction {
 			},
 		},
 		{
-			ID:       "agents.open_supported",
-			Category: cat,
-			Title:    i18n.T("t_nav_module_supported"),
-			Subtitle: i18n.T("t_nav_module_supported_desc"),
-			Badge:    badge,
-			Keywords: "supported agents catalog cli ide extension install",
-			Icon:     uikit.IconLayers,
-			Priority: 64,
+			ID:                  "agents.open_supported",
+			Category:            cat,
+			Title:               i18n.T("t_nav_module_supported"),
+			Subtitle:            i18n.T("t_nav_module_supported_desc"),
+			Badge:               badge,
+			Keywords:            "supported agents catalog cli ide extension install",
+			LanguageNeutralName: "Supported Agents Catalog",
+			Icon:                uikit.IconLayers,
+			Priority:            64,
 			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleSupported, nil)
@@ -685,23 +772,42 @@ func (m *Module) Commands() []host.CommandAction {
 		},
 	}
 
-	limit := min(len(m.agents), 12)
-	for i := 0; i < limit; i++ {
-		ag := m.agents[i]
-		if !ag.Installed {
-			continue
+	// 先过滤已安装 Agent 再稳定排序，避免未安装占位项占用配额导致后排 WSL/Windows 已安装 Agent 无法搜到
+	installed := make([]registry.DiscoveredAgent, 0, len(m.agents))
+	for _, ag := range m.agents {
+		if ag.Installed {
+			installed = append(installed, ag)
 		}
+	}
+	sort.SliceStable(installed, func(i, j int) bool {
+		a, b := installed[i], installed[j]
+		if a.Running != b.Running {
+			return a.Running
+		}
+		aCore, bCore := a.Spec.Tier == registry.TierCore, b.Spec.Tier == registry.TierCore
+		if aCore != bCore {
+			return aCore
+		}
+		if a.Env.IsPrimary != b.Env.IsPrimary {
+			return a.Env.IsPrimary
+		}
+		return false
+	})
+
+	for _, ag := range installed {
 		agCopy := ag
+		envKw := strings.TrimSpace(agCopy.Env.ID + " " + agCopy.Env.Label + " " + string(agCopy.Env.Kind) + " " + agCopy.Env.Distro)
 		cmds = append(cmds, host.CommandAction{
-			ID:         "agents.edit." + agCopy.Key,
-			Category:   cat,
-			Title:      agCopy.Spec.Name + " · " + i18n.T("t_agents_action_edit"),
-			Subtitle:   agCopy.Env.Label + " · " + agCopy.PrimaryConfigPath,
-			Badge:      badge,
-			Keywords:   agCopy.Spec.ID + " " + agCopy.Spec.Name + " " + agCopy.Env.Label + " config edit",
-			Icon:       uikit.IconEdit,
-			AgentBrand: agCopy.Spec.ID,
-			Priority:   58,
+			ID:                  "agents.edit." + agCopy.Key,
+			Category:            cat,
+			Title:               agCopy.Spec.Name + " · " + i18n.T("t_agents_action_edit"),
+			Subtitle:            m.maskEnvLabel(agCopy.Env.Label) + " · " + m.maskPath(agCopy.PrimaryConfigPath),
+			Badge:               badge,
+			Keywords:            agCopy.Spec.ID + " " + agCopy.Spec.Name + " " + envKw + " config edit",
+			LanguageNeutralName: agCopy.Spec.Name + " Edit Config (" + agCopy.Env.Label + ")",
+			Icon:                uikit.IconEdit,
+			AgentBrand:          agCopy.Spec.ID,
+			Priority:            58,
 			Execute: func() {
 				if m.host != nil {
 					m.host.Navigate(host.ModuleAgents, nil)
@@ -710,6 +816,30 @@ func (m *Module) Commands() []host.CommandAction {
 				m.bumpEditor()
 			},
 		})
+		if isAgentRemoteSFTP(agCopy) || len(registry.ProfileTargetFiles(agCopy)) == 0 {
+			continue
+		}
+		for _, prof := range m.configProfilesForAgent(agCopy.Env.ID, agCopy.Spec.ID) {
+			profCopy := prof
+			cmds = append(cmds, host.CommandAction{
+				ID:                  "agents.profile." + agCopy.Key + "." + profCopy.ID,
+				Category:            cat,
+				Title:               agCopy.Spec.Name + " · " + m.maskFreeText(profCopy.Name),
+				Subtitle:            m.maskEnvLabel(agCopy.Env.Label) + " · " + firstNonEmpty(profCopy.Model, m.maskEndpoint(profCopy.BaseURL), i18n.T("t_profiles_action_switch")),
+				Badge:               profileBadge,
+				Keywords:            agCopy.Spec.ID + " " + agCopy.Spec.Name + " " + profCopy.Name + " " + profCopy.Model + " " + profCopy.BaseURL + " " + envKw + " profile switch",
+				LanguageNeutralName: agCopy.Spec.Name + " Switch Profile " + profCopy.Name + " (" + agCopy.Env.Label + ")",
+				Icon:                uikit.IconSwitch,
+				AgentBrand:          agCopy.Spec.ID,
+				Priority:            56,
+				Execute: func() {
+					if m.host != nil {
+						m.host.Navigate(host.ModuleAgents, nil)
+					}
+					m.switchConfigProfileAsync(agCopy, profCopy)
+				},
+			})
+		}
 	}
 	return cmds
 }
@@ -721,11 +851,7 @@ func (m *Module) OpenAgentConfig(agentKey string, fileIndex int) error {
 	if _, _, ok := m.findAgentByKey(agentKey); !ok {
 		return fmt.Errorf("agent not found: %s", agentKey)
 	}
-	m.OpenAgentEditor(agentKey, 0)
-	if fileIndex > 0 {
-		m.loadEditorFileAt(fileIndex)
-	}
-	m.bumpEditor()
+	m.openAgentEditorAt(agentKey, 0, fileIndex)
 	return nil
 }
 
@@ -747,11 +873,7 @@ func (m *Module) OpenFile(req host.EditorOpenRequest) error {
 	}
 	if key := strings.TrimSpace(req.AgentKey); key != "" {
 		if _, _, ok := m.findAgentByKey(key); ok {
-			m.OpenAgentEditor(key, req.SubTab)
-			if req.FileIndex > 0 {
-				m.loadEditorFileAt(req.FileIndex)
-			}
-			m.bumpEditor()
+			m.openAgentEditorAt(key, req.SubTab, req.FileIndex)
 			return nil
 		}
 	}
@@ -759,11 +881,7 @@ func (m *Module) OpenFile(req host.EditorOpenRequest) error {
 		for _, ag := range m.agents {
 			for idx, f := range ag.Files {
 				if strings.EqualFold(strings.TrimSpace(f.AbsPath), targetPath) {
-					m.OpenAgentEditor(ag.Key, req.SubTab)
-					if idx != 0 {
-						m.loadEditorFileAt(idx)
-					}
-					m.bumpEditor()
+					m.openAgentEditorAt(ag.Key, req.SubTab, idx)
 					return nil
 				}
 			}
@@ -1044,18 +1162,19 @@ func (f *SupportedFeature) OnNavigate(payload any) {
 
 // Commands 向全局命令面板贡献生态目录筛选快捷指令。
 func (f *SupportedFeature) Commands() []host.CommandAction {
-	cat := i18n.T("t_palette_cat_action")
+	const cat = "agent"
 	badge := i18n.T("t_nav_module_supported")
 	return []host.CommandAction{
 		{
-			ID:       "supported.browse_catalog",
-			Category: cat,
-			Title:    i18n.T("t_supported_header_title"),
-			Subtitle: i18n.T("t_nav_module_supported_desc"),
-			Badge:    badge,
-			Keywords: "supported agents catalog official docs install cli ide",
-			Icon:     uikit.IconLayers,
-			Priority: 60,
+			ID:                  "supported.browse_catalog",
+			Category:            cat,
+			Title:               i18n.T("t_supported_header_title"),
+			Subtitle:            i18n.T("t_nav_module_supported_desc"),
+			Badge:               badge,
+			Keywords:            "supported agents catalog official docs install cli ide",
+			LanguageNeutralName: "Supported Agents Catalog",
+			Icon:                uikit.IconLayers,
+			Priority:            60,
 			Execute: func() {
 				if f.owner != nil && f.owner.host != nil {
 					f.owner.host.Navigate(host.ModuleSupported, "all")
@@ -1071,6 +1190,10 @@ func (m *Module) clearSubscriptions() {
 	if m.unsubLocale != nil {
 		m.unsubLocale()
 		m.unsubLocale = nil
+	}
+	if m.unsubRelock != nil {
+		m.unsubRelock()
+		m.unsubRelock = nil
 	}
 	if m.unsubConfig != nil {
 		m.unsubConfig()
@@ -1271,11 +1394,54 @@ func (m *Module) privacyMask() bool {
 	return m.cfg().PrivacyMask
 }
 
+func (m *Module) togglePrivacyMask() {
+	host.TogglePrivacyMask(m.host)
+}
+
 func (m *Module) formatAccountDisplay(raw string) string {
 	if m.privacyMask() {
 		return registry.MaskAccountPrivacy(raw)
 	}
 	return raw
+}
+
+func (m *Module) maskEndpoint(raw string) string {
+	if m.privacyMask() {
+		return privacy.MaskEndpoint(raw)
+	}
+	return raw
+}
+
+func (m *Module) maskPath(raw string) string {
+	if m.privacyMask() {
+		return privacy.MaskPath(raw)
+	}
+	return raw
+}
+
+func (m *Module) maskEnvLabel(raw string) string {
+	if m.privacyMask() {
+		return privacy.MaskEnvLabel(raw)
+	}
+	return raw
+}
+
+func (m *Module) maskFreeText(raw string) string {
+	if m.privacyMask() {
+		return privacy.MaskFreeText(raw)
+	}
+	return raw
+}
+
+func (m *Module) maskConfigText(raw string) string {
+	if m.privacyMask() {
+		return privacy.RedactConfigText(raw)
+	}
+	return raw
+}
+
+func (m *Module) displayEnvChipLabel(env envscan.Environment) string {
+	return m.maskEnvLabel(shortEnvChipLabel(env))
 }
 
 func (m *Module) formatDateTimeWithTZ(t time.Time) string {

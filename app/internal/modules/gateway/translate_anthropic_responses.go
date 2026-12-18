@@ -8,6 +8,79 @@ import (
 	"strings"
 )
 
+const (
+	// responsesEncryptedSigPrefix 标记来源于 OpenAI Responses encrypted_content 的跨协议思考签名，
+	// 防止将 Anthropic 原生 cryptographic signature 误传给 OpenAI Responses 或反之。
+	responsesEncryptedSigPrefix = "rs_enc:"
+	// anthropicNativeSigPrefix 标记来源于 Anthropic 原生 thinking.signature 的跨协议思考签名。
+	anthropicNativeSigPrefix = "anth_sig:"
+	// responsesCustomToolIDMarker 无状态标记来源于 OpenAI Responses custom_tool_call 的 tool_use.id，
+	// 彻底消除进程全局缓存造成的跨会话污染、512 条淘汰与重启丢失；超长 ID 由持久 ToolCallStore 缩短并可逆还原。
+	responsesCustomToolIDMarker = "__adk_ct__"
+	responsesFunctionEscape     = "__adk_fn__"
+)
+
+func encodeResponsesCustomCallID(callID string) string {
+	return callID + responsesCustomToolIDMarker
+}
+
+func encodeResponsesFunctionID(id string) string {
+	if strings.HasSuffix(id, responsesCustomToolIDMarker) || strings.HasSuffix(id, responsesFunctionEscape) {
+		return id + responsesFunctionEscape
+	}
+	return id
+}
+
+func decodeResponsesCustomCallID(callID string) (string, bool) {
+	if orig, ok := strings.CutSuffix(callID, responsesFunctionEscape); ok {
+		return orig, false
+	}
+	if strings.HasSuffix(callID, responsesCustomToolIDMarker) {
+		if orig := strings.TrimSuffix(callID, responsesCustomToolIDMarker); orig != "" {
+			return orig, true
+		}
+	}
+	return callID, false
+}
+
+// convertAnthropicWebSearchToResponses 按 OpenAI Responses 官方 web_search 规范转换 Claude 联网搜索工具。
+// 若原始工具设置了 OpenAI Responses 无法等价表达的限制（blocked_domains 或 max_uses），必须安全跳过而非扩大权限。
+func convertAnthropicWebSearchToResponses(t map[string]any) (map[string]any, bool) {
+	if blocked := asSlice(t["blocked_domains"]); len(blocked) > 0 {
+		return nil, false
+	}
+	if maxUses, ok := asInt64(t["max_uses"]); ok && maxUses > 0 {
+		return nil, false
+	}
+	ws := map[string]any{"type": "web_search"}
+	if allowed := asSlice(t["allowed_domains"]); len(allowed) > 0 {
+		domains := make([]string, 0, len(allowed))
+		for _, item := range allowed {
+			if d := strings.TrimSpace(asString(item)); d != "" {
+				domains = append(domains, d)
+			}
+		}
+		if len(domains) > 0 {
+			ws["filters"] = map[string]any{"allowed_domains": domains}
+		}
+	}
+	if loc := asMap(t["user_location"]); len(loc) > 0 {
+		ul := map[string]any{}
+		for _, field := range []string{"type", "city", "region", "country", "timezone"} {
+			if v := strings.TrimSpace(asString(loc[field])); v != "" {
+				ul[field] = v
+			}
+		}
+		if len(ul) > 0 {
+			if ul["type"] == nil {
+				ul["type"] = "approximate"
+			}
+			ws["user_location"] = ul
+		}
+	}
+	return ws, true
+}
+
 // AnthropicToOpenAIResponsesReq 将 Anthropic Messages 请求转换为 OpenAI/Grok Responses 请求
 func AnthropicToOpenAIResponsesReq(body []byte, targetModel string, isGrok bool) ([]byte, error) {
 	req, err := decodeJSONMap(body)
@@ -27,6 +100,38 @@ func AnthropicToOpenAIResponsesReq(body []byte, targetModel string, isGrok bool)
 	instructions := extractAnthropicSystemText(req["system"])
 	inputItems := make([]any, 0, 8)
 	conversationStarted := false
+
+	// 收集本轮对话中确认为 OpenAI custom 工具（含 OpenAI format 定义且无 Anthropic input_schema）或历史记录的 custom_tool_call ID，
+	// 避免误伤 Anthropic 标准 {"type":"custom","input_schema":{...}} 函数工具。
+	customToolNames := map[string]bool{}
+	for _, rawTool := range asSlice(req["tools"]) {
+		if t := asMap(rawTool); t != nil &&
+			strings.EqualFold(strings.TrimSpace(asString(t["type"])), "custom") &&
+			asMap(t["input_schema"]) == nil && t["format"] != nil {
+			if name := strings.TrimSpace(asString(t["name"])); name != "" {
+				customToolNames[name] = true
+			}
+		}
+	}
+	customCallIDs := map[string]bool{}
+	for _, rawMsg := range asSlice(req["messages"]) {
+		msg := asMap(rawMsg)
+		if msg == nil || asString(msg["role"]) != "assistant" {
+			continue
+		}
+		for _, rawBlock := range asSlice(msg["content"]) {
+			blk := asMap(rawBlock)
+			if blk == nil || asString(blk["type"]) != "tool_use" {
+				continue
+			}
+			cid := strings.TrimSpace(asString(blk["id"]))
+			name := strings.TrimSpace(asString(blk["name"]))
+			_, isMarkedCustom := decodeResponsesCustomCallID(cid)
+			if cid != "" && (customToolNames[name] || isMarkedCustom) {
+				customCallIDs[cid] = true
+			}
+		}
+	}
 
 	for _, rawMsg := range asSlice(req["messages"]) {
 		msg := asMap(rawMsg)
@@ -58,10 +163,10 @@ func AnthropicToOpenAIResponsesReq(body []byte, targetModel string, isGrok bool)
 			}
 		case "user":
 			conversationStarted = true
-			inputItems = append(inputItems, convertAnthropicUserToResponsesInput(content)...)
+			inputItems = append(inputItems, convertAnthropicUserToResponsesInput(content, customCallIDs)...)
 		case "assistant":
 			conversationStarted = true
-			inputItems = append(inputItems, convertAnthropicAssistantToResponsesInput(content, isGrok)...)
+			inputItems = append(inputItems, convertAnthropicAssistantToResponsesInput(content, isGrok, customToolNames, customCallIDs)...)
 		}
 	}
 
@@ -94,17 +199,39 @@ func AnthropicToOpenAIResponsesReq(body []byte, targetModel string, isGrok bool)
 		}
 	}
 
+	available := map[string]string{}
 	if tools := asSlice(req["tools"]); len(tools) > 0 {
 		respTools := make([]any, 0, len(tools))
 		for _, rawTool := range tools {
 			t := asMap(rawTool)
-			if t == nil || asString(t["type"]) == "BatchTool" {
+			if t == nil {
 				continue
 			}
-			name := asString(t["name"])
+			toolType := strings.ToLower(strings.TrimSpace(asString(t["type"])))
+			name := strings.TrimSpace(asString(t["name"]))
+			if isAnthropicServerToolType(toolType) {
+				if !isGrok && strings.HasPrefix(toolType, "web_search") {
+					if ws, ok := convertAnthropicWebSearchToResponses(t); ok {
+						respTools = append(respTools, ws)
+						available[name] = "web_search"
+						continue
+					}
+				}
+				continue
+			}
 			if name == "" {
 				continue
 			}
+			if customToolNames[name] {
+				item := map[string]any{"type": "custom", "name": name, "format": t["format"]}
+				if desc := asString(t["description"]); desc != "" {
+					item["description"] = desc
+				}
+				respTools = append(respTools, item)
+				available[name] = "custom"
+				continue
+			}
+			available[name] = "function"
 			schema := asMap(t["input_schema"])
 			if len(schema) == 0 {
 				schema = map[string]any{"type": "object", "properties": map[string]any{}}
@@ -124,7 +251,11 @@ func AnthropicToOpenAIResponsesReq(body []byte, targetModel string, isGrok bool)
 		}
 	}
 
-	if tc := mapAnthropicToolChoiceToResponses(req["tool_choice"]); tc != nil {
+	tc, err := mapAnthropicToolChoiceToResponses(req["tool_choice"], available)
+	if err != nil {
+		return nil, err
+	}
+	if tc != nil {
 		out["tool_choice"] = tc
 	}
 
@@ -135,8 +266,8 @@ func AnthropicToOpenAIResponsesReq(body []byte, targetModel string, isGrok bool)
 	return json.Marshal(out)
 }
 
-// convertAnthropicUserToResponsesInput 将 Anthropic user 消息扁平化为 Responses message 与 function_call_output
-func convertAnthropicUserToResponsesInput(content any) []any {
+// convertAnthropicUserToResponsesInput 将 Anthropic user 消息扁平化为 Responses message 与 function_call_output / custom_tool_call_output
+func convertAnthropicUserToResponsesInput(content any, customCallIDs map[string]bool) []any {
 	if s, ok := content.(string); ok {
 		return []any{map[string]any{
 			"type": "message",
@@ -173,9 +304,15 @@ func convertAnthropicUserToResponsesInput(content any) []any {
 		switch asString(block["type"]) {
 		case "tool_result":
 			flushUser()
+			rawCallID := asString(block["tool_use_id"])
+			origCallID, isMarkedCustom := decodeResponsesCustomCallID(rawCallID)
+			outType := "function_call_output"
+			if isMarkedCustom || customCallIDs[rawCallID] {
+				outType = "custom_tool_call_output"
+			}
 			items = append(items, map[string]any{
-				"type":    "function_call_output",
-				"call_id": asString(block["tool_use_id"]),
+				"type":    outType,
+				"call_id": origCallID,
 				"output":  extractToolResultText(block["content"]),
 			})
 		case "text":
@@ -197,8 +334,8 @@ func convertAnthropicUserToResponsesInput(content any) []any {
 	return items
 }
 
-// convertAnthropicAssistantToResponsesInput 将 Anthropic assistant 块扁平化为 message、reasoning 与 function_call
-func convertAnthropicAssistantToResponsesInput(content any, isGrok bool) []any {
+// convertAnthropicAssistantToResponsesInput 将 Anthropic assistant 块扁平化为 message、reasoning 与 function_call / custom_tool_call
+func convertAnthropicAssistantToResponsesInput(content any, isGrok bool, customToolNames map[string]bool, customCallIDs map[string]bool) []any {
 	if s, ok := content.(string); ok {
 		return []any{map[string]any{
 			"type": "message",
@@ -234,14 +371,29 @@ func convertAnthropicAssistantToResponsesInput(content any, isGrok bool) []any {
 		}
 		switch asString(block["type"]) {
 		case "thinking":
-			if t := asString(block["thinking"]); t != "" && !isGrok {
+			t := asString(block["thinking"])
+			rawSig := asString(block["signature"])
+			// 仅将确认为 OpenAI Responses 产出的加密推理内容（rs_enc: 前缀）回传为 encrypted_content，严禁把 Claude 原生签名误发给 OpenAI。
+			encSig := ""
+			if strings.HasPrefix(rawSig, responsesEncryptedSigPrefix) {
+				encSig = strings.TrimPrefix(rawSig, responsesEncryptedSigPrefix)
+			}
+			if (t != "" || encSig != "") && !isGrok {
 				flushAssistant()
-				items = append(items, map[string]any{
-					"type": "reasoning",
-					"summary": []any{
+				summary := []any{}
+				if t != "" {
+					summary = []any{
 						map[string]any{"type": "summary_text", "text": t},
-					},
-				})
+					}
+				}
+				rsItem := map[string]any{
+					"type":    "reasoning",
+					"summary": summary,
+				}
+				if encSig != "" {
+					rsItem["encrypted_content"] = encSig
+				}
+				items = append(items, rsItem)
 			}
 		case "text":
 			if t := asString(block["text"]); t != "" {
@@ -252,16 +404,28 @@ func convertAnthropicAssistantToResponsesInput(content any, isGrok bool) []any {
 			}
 		case "tool_use":
 			flushAssistant()
-			callID := asString(block["id"])
-			if callID == "" {
-				callID = nextSynthID("call")
+			rawCallID := asString(block["id"])
+			if rawCallID == "" {
+				rawCallID = nextSynthID("call")
 			}
-			items = append(items, map[string]any{
-				"type":      "function_call",
-				"call_id":   callID,
-				"name":      asString(block["name"]),
-				"arguments": marshalArgumentsJSON(block["input"]),
-			})
+			origCallID, isMarkedCustom := decodeResponsesCustomCallID(rawCallID)
+			fnName := asString(block["name"])
+			if isMarkedCustom || customCallIDs[rawCallID] || customToolNames[fnName] {
+				customCallIDs[rawCallID] = true
+				items = append(items, map[string]any{
+					"type":    "custom_tool_call",
+					"call_id": origCallID,
+					"name":    fnName,
+					"input":   unwrapCustomToolInput(block["input"]),
+				})
+			} else {
+				items = append(items, map[string]any{
+					"type":      "function_call",
+					"call_id":   origCallID,
+					"name":      fnName,
+					"arguments": marshalArgumentsJSON(block["input"]),
+				})
+			}
 		}
 	}
 	flushAssistant()
@@ -336,35 +500,36 @@ func anthropicDocumentToResponsesPart(block map[string]any) map[string]any {
 	}
 }
 
-// mapAnthropicToolChoiceToResponses 映射 Anthropic tool_choice 到 Responses 格式
-func mapAnthropicToolChoiceToResponses(raw any) any {
+func mapAnthropicToolChoiceToResponses(raw any, available map[string]string) (any, error) {
 	m := asMap(raw)
-	if m == nil {
-		return nil
-	}
-	switch asString(m["type"]) {
-	case "auto":
-		return "auto"
+	switch mode := asString(m["type"]); mode {
+	case "auto", "none":
+		return mode, nil
 	case "any":
-		return "required"
-	case "none":
-		return "none"
+		if len(available) == 0 {
+			return nil, errForcedToolUnavailable
+		}
+		return "required", nil
 	case "tool":
 		name := asString(m["name"])
-		if name == "" {
-			return nil
+		switch kind := available[name]; kind {
+		case "web_search":
+			return map[string]any{"type": kind}, nil
+		case "custom", "function":
+			return map[string]any{"type": kind, "name": name}, nil
+		default:
+			return nil, errForcedToolUnavailable
 		}
-		return map[string]any{"type": "function", "name": name}
-	default:
-		return nil
 	}
+	return nil, nil
 }
 
 // sanitizeGrokResponsesRequest 清理 xAI Grok Responses 严格反序列化器拒绝的私有字段
 func sanitizeGrokResponsesRequest(body map[string]any) {
 	delete(body, "prompt_cache_retention")
 	delete(body, "safety_identifier")
-	if strings.HasPrefix(baseModelName(asString(body["model"])), "grok-4.5") {
+	bm := baseModelName(asString(body["model"]))
+	if strings.HasPrefix(bm, "grok-4.5") || strings.HasPrefix(bm, "grok-4.6") {
 		delete(body, "presence_penalty")
 		delete(body, "frequency_penalty")
 		delete(body, "stop")
@@ -425,6 +590,7 @@ func extractResponsesUsage(raw any) Usage {
 	out.OutputTokens, _ = asInt64(u["output_tokens"])
 	if inDet := asMap(u["input_tokens_details"]); inDet != nil {
 		out.CacheReadTokens, _ = asInt64(inDet["cached_tokens"])
+		out.CacheWriteTokens, _ = asInt64(inDet["cache_write_tokens"])
 	}
 	if outDet := asMap(u["output_tokens_details"]); outDet != nil {
 		out.ReasoningTokens, _ = asInt64(outDet["reasoning_tokens"])
@@ -454,18 +620,22 @@ func extractResponsesReasoningItemText(item map[string]any) string {
 	return strings.Join(parts, "\n")
 }
 
-// mapResponsesStatusToAnthropicStopReason 将 Responses status 与 incomplete_details 映射为 Anthropic stop_reason
+// mapResponsesStatusToAnthropicStopReason 将 Responses status 与 incomplete_details 映射为 Anthropic stop_reason。
+// 优先识别 incomplete 中断原因（如 max_output_tokens / content_filter），防止截断的工具调用被误判为正常 tool_use。
 func mapResponsesStatusToAnthropicStopReason(status string, incompleteDetails map[string]any, hasToolUse bool) string {
+	if status == "incomplete" {
+		if incompleteDetails != nil {
+			switch asString(incompleteDetails["reason"]) {
+			case "max_output_tokens", "max_tokens", "max_prompt_tokens", "max_time_limit":
+				return "max_tokens"
+			case "content_filter":
+				return "refusal"
+			}
+		}
+		return "max_tokens"
+	}
 	if hasToolUse {
 		return "tool_use"
-	}
-	if status == "incomplete" && incompleteDetails != nil {
-		switch asString(incompleteDetails["reason"]) {
-		case "max_output_tokens", "max_tokens":
-			return "max_tokens"
-		case "content_filter":
-			return "refusal"
-		}
 	}
 	return "end_turn"
 }
@@ -497,13 +667,15 @@ func OpenAIResponsesToAnthropicResp(body []byte, reqModel string) ([]byte, Usage
 		}
 		switch asString(item["type"]) {
 		case "reasoning":
-			if text := extractResponsesReasoningItemText(item); text != "" {
+			text := extractResponsesReasoningItemText(item)
+			sig := asString(item["encrypted_content"])
+			if text != "" || sig != "" {
 				block := map[string]any{
 					"type":     "thinking",
 					"thinking": text,
 				}
-				if sig := asString(item["encrypted_content"]); sig != "" {
-					block["signature"] = sig
+				if sig != "" {
+					block["signature"] = responsesEncryptedSigPrefix + sig
 				}
 				content = append(content, block)
 			}
@@ -535,9 +707,24 @@ func OpenAIResponsesToAnthropicResp(body []byte, reqModel string) ([]byte, Usage
 			}
 			content = append(content, map[string]any{
 				"type":  "tool_use",
-				"id":    callID,
+				"id":    encodeResponsesFunctionID(callID),
 				"name":  asString(item["name"]),
 				"input": parseJSONArguments(asString(item["arguments"])),
+			})
+		case "custom_tool_call":
+			hasToolUse = true
+			callID := asString(item["call_id"])
+			if callID == "" {
+				callID = asString(item["id"])
+			}
+			if callID == "" {
+				callID = nextSynthID("toolu")
+			}
+			content = append(content, map[string]any{
+				"type":  "tool_use",
+				"id":    encodeResponsesCustomCallID(callID),
+				"name":  asString(item["name"]),
+				"input": map[string]any{"input": asString(item["input"])},
 			})
 		}
 	}
@@ -845,13 +1032,18 @@ func StreamOpenAIResponsesToAnthropic(upstream io.Reader, w http.ResponseWriter,
 				st := findOrCreateItem(id, outIdx, hasOutIdx, "text")
 				st.kind = "text"
 				return nil
-			case "function_call":
+			case "function_call", "custom_tool_call":
 				hasToolUse = true
 				st := findOrCreateItem(id, outIdx, hasOutIdx, "tool_use")
 				st.kind = "tool_use"
 				st.callID = asString(item["call_id"])
 				if st.callID == "" {
 					st.callID = id
+				}
+				if asString(item["type"]) == "custom_tool_call" {
+					st.callID = encodeResponsesCustomCallID(st.callID)
+				} else {
+					st.callID = encodeResponsesFunctionID(st.callID)
 				}
 				st.functionName = asString(item["name"])
 				if activeBlockIsOpenTool() {
@@ -929,6 +1121,17 @@ func StreamOpenAIResponsesToAnthropic(upstream io.Reader, w http.ResponseWriter,
 				},
 			})
 
+		case "response.custom_tool_call_input.delta":
+			delta := asString(payload["delta"])
+			if delta == "" {
+				return nil
+			}
+			st := findOrCreateItem(itemID, outIdx, hasOutIdx, "tool_use")
+			st.kind = "tool_use"
+			hasToolUse = true
+			st.pendingDelta.WriteString(delta)
+			return nil
+
 		case "response.output_item.done":
 			item := asMap(payload["item"])
 			if item == nil {
@@ -953,6 +1156,21 @@ func StreamOpenAIResponsesToAnthropic(upstream io.Reader, w http.ResponseWriter,
 						}); err != nil {
 							return err
 						}
+					}
+				}
+				if sig := asString(item["encrypted_content"]); sig != "" {
+					if err := startBlock(st); err != nil {
+						return err
+					}
+					if err := writeSSEEvent(w, flusher, "content_block_delta", map[string]any{
+						"type":  "content_block_delta",
+						"index": st.blockIndex,
+						"delta": map[string]any{
+							"type":      "signature_delta",
+							"signature": responsesEncryptedSigPrefix + sig,
+						},
+					}); err != nil {
+						return err
 					}
 				}
 				return closeBlock(st)
@@ -993,6 +1211,7 @@ func StreamOpenAIResponsesToAnthropic(upstream io.Reader, w http.ResponseWriter,
 					if st.callID == "" {
 						st.callID = id
 					}
+					st.callID = encodeResponsesFunctionID(st.callID)
 				}
 				if st.functionName == "" {
 					st.functionName = asString(item["name"])
@@ -1035,6 +1254,46 @@ func StreamOpenAIResponsesToAnthropic(upstream io.Reader, w http.ResponseWriter,
 							return err
 						}
 					}
+				}
+				return closeBlock(st)
+
+			case "custom_tool_call":
+				hasToolUse = true
+				st := findOrCreateItem(id, outIdx, hasOutIdx, "tool_use")
+				st.kind = "tool_use"
+				if st.callID == "" {
+					st.callID = asString(item["call_id"])
+					if st.callID == "" {
+						st.callID = id
+					}
+					st.callID = encodeResponsesCustomCallID(st.callID)
+				}
+				if st.functionName == "" {
+					st.functionName = asString(item["name"])
+				}
+				rawInput := asString(item["input"])
+				if rawInput == "" && st.pendingDelta.Len() > 0 {
+					rawInput = st.pendingDelta.String()
+				}
+				st.pendingDelta.Reset()
+				wrappedJSON := marshalArgumentsJSON(map[string]any{"input": rawInput})
+				if !st.started && activeBlockIsOpenTool() {
+					st.pendingDelta.WriteString(wrappedJSON)
+					st.hasDelta = true
+					return nil
+				}
+				if err := startBlock(st); err != nil {
+					return err
+				}
+				if err := writeSSEEvent(w, flusher, "content_block_delta", map[string]any{
+					"type":  "content_block_delta",
+					"index": st.blockIndex,
+					"delta": map[string]any{
+						"type":         "input_json_delta",
+						"partial_json": wrappedJSON,
+					},
+				}); err != nil {
+					return err
 				}
 				return closeBlock(st)
 			}

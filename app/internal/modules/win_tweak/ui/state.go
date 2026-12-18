@@ -70,7 +70,7 @@ func (m *Module) IsLoading() bool {
 	if m.wtWS.Scanning || m.wtWS.Busy {
 		return true
 	}
-	if m.sysOps != nil && (m.sysOps.DefenderLoading || m.sysOps.DefenderBusy || m.sysOps.StartupLoading || m.sysOps.StartupBusyID != "" || m.sysOps.StartupBatchBusy) {
+	if m.sysOps != nil && (m.sysOps.DefenderLoading || m.sysOps.DefenderBusy || m.sysOps.StartupLoading || m.sysOps.StartupBusyID != "" || m.sysOps.StartupBatchBusy || m.sysOps.IMELoading || m.sysOps.IMEBusy) {
 		return true
 	}
 	if m.advisor != nil && (m.advisor.Scanning || m.advisor.Applying || m.advisor.RollingBack) {

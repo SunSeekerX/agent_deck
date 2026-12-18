@@ -486,14 +486,22 @@ func TestResolveEffectiveProtocolAndVendorRefinement(t *testing.T) {
 		t.Fatalf("claude bedrock protocol mismatch: %q %q", code, lbl)
 	}
 
-	// 2. Codex default Responses vs wire_api=chat
+	// 2. Codex locks strictly to OpenAI Responses (even if legacy wire_api=chat is present); Grok Build supports chat_completions / messages fallback
 	code, lbl, wire = ResolveEffectiveProtocol(DiscoveredAgent{Spec: codexSpec, Env: env}, EndpointAuthInfo{Kind: AuthKindOfficialAPIKey, EffectiveEndpoint: "https://api.openai.com/v1"})
 	if code != "openai_responses" || lbl != "OpenAI Responses" || wire != "/v1/responses" {
 		t.Fatalf("codex responses mismatch: %q %q %q", code, lbl, wire)
 	}
 	code, lbl, wire = ResolveEffectiveProtocol(DiscoveredAgent{Spec: codexSpec, Env: env, Visual: VisualConfig{WireAPI: "chat"}}, EndpointAuthInfo{Kind: AuthKindRelay, EffectiveEndpoint: "https://relay.example.com/v1"})
+	if code != "openai_responses" || lbl != "OpenAI Responses" || wire != "/v1/responses" {
+		t.Fatalf("codex must lock to responses protocol, got: %q %q %q", code, lbl, wire)
+	}
+	code, lbl, wire = ResolveEffectiveProtocol(DiscoveredAgent{Spec: grokSpec, Env: env, Visual: VisualConfig{WireAPI: "chat_completions"}}, EndpointAuthInfo{Kind: AuthKindRelay, EffectiveEndpoint: "https://relay.example.com/v1"})
 	if code != "openai_chat_completions" || lbl != "OpenAI Chat" || wire != "/v1/chat/completions" {
-		t.Fatalf("codex chat override mismatch: %q %q %q", code, lbl, wire)
+		t.Fatalf("grok chat_completions override mismatch: %q %q %q", code, lbl, wire)
+	}
+	code, lbl, wire = ResolveEffectiveProtocol(DiscoveredAgent{Spec: grokSpec, Env: env, Visual: VisualConfig{WireAPI: "messages"}}, EndpointAuthInfo{Kind: AuthKindRelay, EffectiveEndpoint: "https://relay.example.com/v1"})
+	if code != "claude_messages" || lbl != "Claude Messages" || wire != "/v1/messages" {
+		t.Fatalf("grok messages override mismatch: %q %q %q", code, lbl, wire)
 	}
 
 	// 3. Dedicated native clients aligned with llysc catalog
@@ -901,5 +909,61 @@ requires_openai_auth = false
 	info16 := detectEndpointAuthWithEnv(copAg, nil)
 	if info16.Kind != AuthKindRelay || info16.IsOfficial || info16.EffectiveEndpoint != "https://relay.example/githubcopilot.com" {
 		t.Fatalf("copilot spoofed URL path fooled official host check: %+v", info16)
+	}
+
+	// #12 / #19: CODEX_API_KEY must NOT override interactive codex CLI or codex_desktop ChatGPT OAuth;
+	// codex_desktop ignores CODEX_API_KEY completely, while exec-only codex CLI without OAuth/OPENAI_API_KEY falls back to CODEX_API_KEY (exec).
+	codexSpec2, _ := FindSpec("codex")
+	codexDesktopSpec, _ := FindSpec("codex_desktop")
+	codexEnvFn := func(k string) string {
+		if k == "CODEX_API_KEY" {
+			return "sk-codex-exec-123456"
+		}
+		return ""
+	}
+	codexInteractiveAg := DiscoveredAgent{
+		Key:       "windows:codex",
+		Spec:      codexSpec2,
+		Env:       env,
+		Installed: true,
+		OAuth:     &OAuthAccount{Provider: "OpenAI ChatGPT", Account: "user@example.com", Plan: "PLUS", Active: true},
+	}
+	infoCodexOAuth := detectEndpointAuthWithEnv(codexInteractiveAg, codexEnvFn)
+	if infoCodexOAuth.Kind != AuthKindOfficialOAuth || infoCodexOAuth.MethodCode != "chatgpt_oauth" {
+		t.Fatalf("CODEX_API_KEY wrongly overrode interactive codex ChatGPT OAuth: %+v", infoCodexOAuth)
+	}
+	codexExecOnlyAg := DiscoveredAgent{
+		Key:       "windows:codex",
+		Spec:      codexSpec2,
+		Env:       env,
+		Installed: true,
+	}
+	infoCodexExec := detectEndpointAuthWithEnv(codexExecOnlyAg, codexEnvFn)
+	if infoCodexExec.Kind != AuthKindOfficialEnvKey || infoCodexExec.MethodCode != "env_key" || !strings.Contains(infoCodexExec.MethodDetail, "CODEX_API_KEY") || !infoCodexExec.KeyPresent {
+		t.Fatalf("exec-only CODEX_API_KEY fallback not detected for codex CLI: %+v", infoCodexExec)
+	}
+	codexDesktopNoOAuth := DiscoveredAgent{
+		Key:       "windows:codex_desktop",
+		Spec:      codexDesktopSpec,
+		Env:       env,
+		Installed: true,
+	}
+	infoDesktop := detectEndpointAuthWithEnv(codexDesktopNoOAuth, codexEnvFn)
+	if infoDesktop.Kind != AuthKindUnauthenticated {
+		t.Fatalf("codex_desktop must disable CODEX_API_KEY env auth (app-server contract), got %+v", infoDesktop)
+	}
+
+	// Grok external auth_mode maps to xai_external rather than xai_oidc or api_key.
+	grokSpec2, _ := FindSpec("grokbuild")
+	grokExtAg := DiscoveredAgent{
+		Key:       "windows:grokbuild",
+		Spec:      grokSpec2,
+		Env:       env,
+		Installed: true,
+		OAuth:     &OAuthAccount{Provider: "xAI External", Account: "corp@example.com", Plan: "EXTERNAL", AuthMethod: "external", Active: true},
+	}
+	infoGrokExt := detectEndpointAuthWithEnv(grokExtAg, nil)
+	if infoGrokExt.Kind != AuthKindOfficialOAuth || infoGrokExt.MethodCode != "xai_external" || infoGrokExt.ProviderLabel != "xAI External" {
+		t.Fatalf("grok external auth detection mismatch: %+v", infoGrokExt)
 	}
 }

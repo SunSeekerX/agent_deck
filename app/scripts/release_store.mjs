@@ -150,12 +150,24 @@ export class ReleaseStore {
     if (!versions.size || [...versions].some((v) => !Number.isSafeInteger(v) || v <= 0 || liveVersions.includes(v))) {
       throw new Error('待恢复的清理记录涉及当前生效版本或无效版本，已停止删除')
     }
-    // 只允许恢复这条记录明确登记的版本内对象，不根据目录名推测其他残留的归属。
-    const allowedKeys = new Set([...versions].flatMap((v) => [
+    // 只允许恢复这条记录明确登记的版本内受管对象（含版本内合法 .delta 增量补丁），不根据目录名推测其他残留的归属。
+    const allowedExactKeys = new Set([...versions].flatMap((v) => [
+      `agent_deck_v${v}_win64_portable.zip`, `agent_deck_v${v}_win64_setup.exe`,
       `agent_deck_v${v}_windows_amd64_portable.zip`, `agent_deck_v${v}_windows_amd64_setup.exe`,
       'SHA256SUMS.txt', 'update-windows-amd64.json',
     ].map((name) => `${this.prefix}v${v}/${name}`)))
-    if (!pending.keys.length || pending.keys.some((key) => !allowedKeys.has(key))) {
+    const isAllowedKey = (key) => {
+      if (allowedExactKeys.has(key)) return true
+      if (!key.startsWith(this.prefix)) return false
+      const rel = key.slice(this.prefix.length)
+      const m = /^v(\d+)\/agent_deck_v(\d+)_to_v(\d+)_(?:win64|windows_amd64)\.delta$/.exec(rel)
+      if (!m) return false
+      const dirVer = Number.parseInt(m[1], 10)
+      const fromVer = Number.parseInt(m[2], 10)
+      const toVer = Number.parseInt(m[3], 10)
+      return versions.has(dirVer) && toVer === dirVer && fromVer > 0 && fromVer < dirVer
+    }
+    if (!pending.keys.length || pending.keys.some((key) => !isAllowedKey(key))) {
       throw new Error('待恢复的清理记录包含越界对象，已停止删除')
     }
     await this.assertOwned()

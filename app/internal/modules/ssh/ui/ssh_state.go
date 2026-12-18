@@ -94,6 +94,7 @@ type sshTerminalTab struct {
 	inputLineBuf     string
 	inputLineDirty   bool
 	logArchived      bool
+	windowCmdHistory []string
 }
 
 type sshHostModalState struct {
@@ -284,6 +285,8 @@ type sshWorkspaceState struct {
 	snippets      []sshcore.QuickSnippet
 	keys          []sshcore.SSHKeyRecord
 	cmdHistory    []sshcore.CommandHistoryEntry
+	historyTail   <-chan struct{}
+	paletteSeq    uint64
 	macros        []sshcore.MacroRecord
 	sftpBookmarks []sshcore.SFTPBookmark
 	hlRules       []sshcore.HighlightRule
@@ -1047,6 +1050,7 @@ func (a *Module) shutdownSSHWorkspace() {
 		ws.pool.CloseAll()
 	}
 	if st := ws.store; st != nil {
+		ws.waitHistoryWrites()
 		ws.store = nil
 		_ = st.Close()
 	}
@@ -2017,6 +2021,7 @@ func (a *Module) reconnectTab(tab *sshTerminalTab, fromAuto bool) {
 	if tab.session != nil {
 		_ = tab.session.Close()
 		tab.session = nil
+		tab.inputLineBuf, tab.inputLineDirty = "", false
 	}
 	if tab.Lease != nil && a.sshWS.pool != nil {
 		a.sshWS.pool.Release(tab.Lease.HostID, false)
@@ -2305,6 +2310,13 @@ func (a *Module) dispatchTerminalRaw(source *sshTerminalTab, data []byte) {
 	a.touchSSHVaultActivity()
 	for _, t := range a.broadcastTargets(source) {
 		_ = t.session.SendRaw(data)
+	}
+}
+
+func (ws *sshWorkspaceState) waitHistoryWrites() {
+	if ws.historyTail != nil {
+		<-ws.historyTail
+		ws.historyTail = nil
 	}
 }
 

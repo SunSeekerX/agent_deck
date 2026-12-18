@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -175,22 +176,40 @@ func (m *Manager) CloseAll() {
 	}
 }
 
-// ResolvePath 将空路径、~ 或相对路径规范化为远端绝对 POSIX 路径
+// ResolvePath 将空路径、~ 或相对路径规范化为远端绝对 POSIX 路径。
+// 严禁对以 "/" 或 "~/" 开头的合法 POSIX 路径执行 TrimSpace，以免破坏含尾空格的 Linux 文件名（#21）。
 func ResolvePath(raw, home string) string {
-	p := strings.TrimSpace(raw)
 	if home == "" {
 		home = "/"
 	}
-	switch {
-	case p == "" || p == "~":
+	if raw == "" {
 		return path.Clean(home)
-	case strings.HasPrefix(p, "~/"):
-		return path.Clean(path.Join(home, strings.TrimPrefix(p, "~/")))
-	case strings.HasPrefix(p, "/"):
-		return path.Clean(p)
-	default:
-		return path.Clean(path.Join(home, p))
 	}
+	if strings.HasPrefix(raw, "/") {
+		return path.Clean(raw)
+	}
+	if strings.HasPrefix(raw, "~/") {
+		return path.Clean(path.Join(home, strings.TrimPrefix(raw, "~/")))
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "~" {
+		return path.Clean(home)
+	}
+	return path.Clean(path.Join(home, raw))
+}
+
+func isRemoteNotExistErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) || os.IsNotExist(err) {
+		return true
+	}
+	var se *sftp.StatusError
+	if errors.As(err, &se) && se.FxCode() == sftp.ErrSSHFxNoSuchFile {
+		return true
+	}
+	return false
 }
 
 // ListDir 列出远端目录内容（目录优先，按名称不区分大小写排序；对符号链接并发 Stat 解析目录属性）
@@ -269,46 +288,68 @@ func (m *Manager) ListDir(ctx context.Context, lease *sshcore.Lease, dir string)
 	return target, entries, nil
 }
 
-// ReadTextFile 读取远端文本文件（带大小保护，避免大二进制文件撑爆编辑器）
-func (m *Manager) ReadTextFile(ctx context.Context, lease *sshcore.Lease, remotePath string, maxBytes int64) (string, fs.FileInfo, error) {
+// ReadRawBytes 读取远端文件的原始字节切片（带大小保护），不破坏原始编码。
+func (m *Manager) ReadRawBytes(ctx context.Context, lease *sshcore.Lease, remotePath string, maxBytes int64) ([]byte, fs.FileInfo, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxEditBytes
 	}
 	cli, home, err := m.Client(ctx, lease)
 	if err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
 	target := ResolvePath(remotePath, home)
 	info, err := cli.Stat(target)
 	if err != nil {
-		return "", nil, i18n.NewError("t_err_sftp_stat_failed", "Failed to inspect remote file", nil, err)
+		if os.IsNotExist(err) {
+			return nil, nil, os.ErrNotExist
+		}
+		return nil, nil, i18n.NewError("t_err_sftp_stat_failed", "Failed to inspect remote file", nil, err)
 	}
 	if info.IsDir() {
-		return "", info, i18n.NewError("t_err_sftp_is_directory", "{path} is a directory, not a file", i18n.Args{"path": target}, nil)
+		return nil, info, i18n.NewError("t_err_sftp_is_directory", "{path} is a directory, not a file", i18n.Args{"path": target}, nil)
 	}
 	if info.Size() > maxBytes {
-		return "", info, i18n.NewError("t_err_sftp_file_too_large", "File is too large ({size} bytes; online edit limit is {limit} bytes). Download it locally to edit.", i18n.Args{"size": info.Size(), "limit": maxBytes}, nil)
+		return nil, info, i18n.NewError("t_err_sftp_file_too_large", "File is too large ({size} bytes; online edit limit is {limit} bytes). Download it locally to edit.", i18n.Args{"size": info.Size(), "limit": maxBytes}, nil)
 	}
 	f, err := cli.Open(target)
 	if err != nil {
-		return "", info, i18n.NewError("t_err_sftp_open_failed", "Failed to open remote file", nil, err)
+		return nil, info, i18n.NewError("t_err_sftp_open_failed", "Failed to open remote file", nil, err)
 	}
 	defer func() { _ = f.Close() }()
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
-		return "", info, i18n.NewError("t_err_sftp_read_failed", "Failed to read remote file content", nil, err)
+		return nil, info, i18n.NewError("t_err_sftp_read_failed", "Failed to read remote file content", nil, err)
 	}
 	if int64(len(data)) > maxBytes {
-		return "", info, i18n.NewError("t_err_sftp_content_too_large", "File content exceeds the online edit size limit", nil, nil)
+		return nil, info, i18n.NewError("t_err_sftp_content_too_large", "File content exceeds the online edit size limit", nil, nil)
+	}
+	return data, info, nil
+}
+
+// ReadTextFile 读取远端小文本文件（限制 maxBytes 避免大文件打爆内存）
+func (m *Manager) ReadTextFile(ctx context.Context, lease *sshcore.Lease, remotePath string, maxBytes int64) (string, fs.FileInfo, error) {
+	data, info, err := m.ReadRawBytes(ctx, lease, remotePath, maxBytes)
+	if err != nil {
+		return "", info, err
 	}
 	return string(data), info, nil
 }
 
-// WriteTextFileAtomic 使用同目录临时文件 + PosixRename 原子覆盖远端文件，保持原文件权限不丢失
-func (m *Manager) WriteTextFileAtomic(ctx context.Context, lease *sshcore.Lease, remotePath, content string) error {
+// WriteBytesAtomic 使用同目录临时文件 + PosixRename 原子写入原始字节，保留原文件权限；
+// 当目标文件已存在且无法创建同目录临时文件时，严禁降级直接截断原文件。
+func (m *Manager) WriteBytesAtomic(ctx context.Context, lease *sshcore.Lease, remotePath string, data []byte) (fs.FileInfo, error) {
+	return m.writeBytes(ctx, lease, remotePath, data, false)
+}
+
+// CreateBytesAtomic refuses to replace a file that appeared during a restore.
+func (m *Manager) CreateBytesAtomic(ctx context.Context, lease *sshcore.Lease, remotePath string, data []byte) (fs.FileInfo, error) {
+	return m.writeBytes(ctx, lease, remotePath, data, true)
+}
+
+func (m *Manager) writeBytes(ctx context.Context, lease *sshcore.Lease, remotePath string, data []byte, createOnly bool) (fs.FileInfo, error) {
 	cli, home, err := m.Client(ctx, lease)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	target := ResolvePath(remotePath, home)
 	parent := path.Dir(target)
@@ -318,42 +359,85 @@ func (m *Manager) WriteTextFileAtomic(ctx context.Context, lease *sshcore.Lease,
 
 	var origMode fs.FileMode = 0o644
 	hasOrig := false
+	targetDefinitelyMissing := false
 	if st, serr := cli.Stat(target); serr == nil {
+		if createOnly {
+			return nil, os.ErrExist
+		}
+		if !st.Mode().IsRegular() {
+			return nil, fmt.Errorf("not a regular file: %s", target)
+		}
 		origMode = st.Mode().Perm()
 		hasOrig = true
+	} else if isRemoteNotExistErr(serr) {
+		targetDefinitelyMissing = true
+	} else {
+		// 权限错误、网络超时、服务端异常绝不能误判为“目标不存在”（#5）。
+		return nil, i18n.NewError("t_err_sftp_stat_failed", "Failed to inspect remote file", nil, serr)
 	}
 
 	var rnd [6]byte
 	_, _ = rand.Read(rnd[:])
 	tmpPath := path.Join(parent, fmt.Sprintf(".agentdeck_tmp_%s_%s", path.Base(target), hex.EncodeToString(rnd[:])))
 
-	tf, err := cli.Create(tmpPath)
+	tf, err := cli.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
-		// 若目录无写临时文件权限但对目标文件有写权限，回退直接写入
-		f, oerr := cli.Create(target)
+		// 仅当目标确凿不存在时才允许直接排他创建（O_EXCL），杜绝 TOCTOU 或 Stat 异常截断已有文件（#5）。
+		if !targetDefinitelyMissing {
+			return nil, i18n.NewError("t_err_sftp_write_tmp_failed", "Failed to create remote temporary file for atomic write", nil, err)
+		}
+		f, oerr := cli.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 		if oerr != nil {
-			return i18n.NewError("t_err_sftp_write_failed", "Failed to write remote file", nil, err)
+			return nil, i18n.NewError("t_err_sftp_write_failed", "Failed to write remote file", nil, oerr)
 		}
-		_, werr := io.WriteString(f, content)
-		cerr := f.Close()
-		if werr != nil {
-			return werr
+		if _, werr := f.Write(data); werr != nil {
+			_ = f.Close()
+			_ = cli.Remove(target)
+			return nil, werr
 		}
-		return cerr
+		if cerr := f.Close(); cerr != nil {
+			_ = cli.Remove(target)
+			return nil, cerr
+		}
+		st, _ := cli.Stat(target)
+		return st, nil
 	}
-	if _, err := io.WriteString(tf, content); err != nil {
+	if _, err := tf.Write(data); err != nil {
 		_ = tf.Close()
 		_ = cli.Remove(tmpPath)
-		return i18n.NewError("t_err_sftp_write_tmp_failed", "Failed to write remote temporary file", nil, err)
+		return nil, i18n.NewError("t_err_sftp_write_tmp_failed", "Failed to write remote temporary file", nil, err)
 	}
 	if err := tf.Close(); err != nil {
 		_ = cli.Remove(tmpPath)
-		return i18n.NewError("t_err_sftp_flush_tmp_failed", "Failed to flush remote temporary file", nil, err)
+		return nil, i18n.NewError("t_err_sftp_flush_tmp_failed", "Failed to flush remote temporary file", nil, err)
 	}
-	if hasOrig && origMode != 0 {
-		_ = cli.Chmod(tmpPath, origMode)
+	if ctx.Err() != nil {
+		_ = cli.Remove(tmpPath)
+		return nil, ctx.Err()
 	}
-	return safeReplaceRemoteFile(cli, tmpPath, target, hasOrig)
+	if hasOrig {
+		if err := cli.Chmod(tmpPath, origMode); err != nil {
+			_ = cli.Remove(tmpPath)
+			return nil, fmt.Errorf("preserve permissions for %s: %w", target, err)
+		}
+		if err := safeReplaceRemoteFile(cli, tmpPath, target, true); err != nil {
+			return nil, err
+		}
+	} else {
+		// SFTP v3 RENAME requires a free destination. PosixRename would replace it.
+		if err := cli.Rename(tmpPath, target); err != nil {
+			_ = cli.Remove(tmpPath)
+			return nil, err
+		}
+	}
+	st, _ := cli.Stat(target)
+	return st, nil
+}
+
+// WriteTextFileAtomic 使用同目录临时文件 + PosixRename 原子覆盖远端文件，保持原文件权限不丢失
+func (m *Manager) WriteTextFileAtomic(ctx context.Context, lease *sshcore.Lease, remotePath, content string) error {
+	_, err := m.WriteBytesAtomic(ctx, lease, remotePath, []byte(content))
+	return err
 }
 
 // Mkdir 创建远端目录

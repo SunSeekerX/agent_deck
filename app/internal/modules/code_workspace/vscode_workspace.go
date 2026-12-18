@@ -124,6 +124,9 @@ func MergeWorkspaceFolders(existing []WorkspaceFolder, imported []WorkspaceFolde
 }
 
 func resolveWorkspaceFolderPath(baseDir, raw string) string {
+	if hid, rp, ok := ParseRemoteSSHURI(raw); ok {
+		return BuildRemoteSSHURI(hid, rp)
+	}
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
@@ -176,6 +179,9 @@ func PathKey(p string) string {
 }
 
 func canonicalPathKey(p string) string {
+	if hostID, rp, ok := ParseRemoteSSHURI(p); ok {
+		return RemoteSSHScheme + hostID + rp
+	}
 	trimmed := strings.TrimSpace(p)
 	if trimmed == "" {
 		return ""

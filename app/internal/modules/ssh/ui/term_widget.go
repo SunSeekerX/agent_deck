@@ -9,7 +9,6 @@ import (
 	"time"
 	"unicode"
 
-	"agent_deck/internal/drivers/agents"
 	"agent_deck/internal/drivers/ssh"
 	"agent_deck/internal/drivers/terminal/emu"
 	termkit "agent_deck/internal/drivers/terminal/kit"
@@ -251,6 +250,10 @@ type terminalWidgetState struct {
 	lineCacheOrder     []uint64
 	cachedHighlightSig string
 	lastSnap           termemu.FrameSnapshot
+	hoverLink          sshWebLink
+	hoverPos           termCellPos
+	hoverRev           uint64
+	hoverChecked       bool
 
 	// 终端内搜索高亮（按 searchGen + 命中数缓存行索引表，避免每帧重建 map）
 	searchMatches         []termemu.SearchMatch
@@ -478,6 +481,7 @@ func (w *terminalWidgetState) scheduleAutoScroll(c *ui.Context, tab *sshTerminal
 type sshTermTextClient struct {
 	mod *Module
 	tab *sshTerminalTab
+	ctx *ui.Context
 }
 
 func (tc *sshTermTextClient) InsertText(text string, _ bool, _, _ int) {
@@ -541,6 +545,26 @@ func (tc *sshTermTextClient) PointerCursor(x, y float32) style.CursorShape {
 	if hover != w.scrollbarHover {
 		w.scrollbarHover = hover
 		w.repaint()
+	}
+	if tc.ctx != nil && !hover && !w.selecting && tc.ctx.Modifiers()&ui.Cmd != 0 && w.insideTextGrid(x, y) {
+		pos := w.hitCell(x, y, w.lastSnap)
+		if !w.hoverChecked || pos != w.hoverPos || w.hoverRev != w.lastSnap.Revision {
+			link := sshWebLinkAt(w.lastSnap, pos)
+			if w.hoverLink != link || link.target != "" && (w.hoverPos.line != pos.line || w.hoverRev != w.lastSnap.Revision) {
+				w.repaint()
+			}
+			w.hoverLink, w.hoverPos, w.hoverRev = link, pos, w.lastSnap.Revision
+			w.hoverChecked = true
+		}
+		if w.hoverLink.target != "" {
+			return style.CursorPointer
+		}
+	} else {
+		w.hoverChecked = false
+		if w.hoverLink.target != "" {
+			w.hoverLink = sshWebLink{}
+			w.repaint()
+		}
 	}
 	if w.scrollbarHover || w.scrollbarDrag {
 		return style.CursorDefault
@@ -628,11 +652,16 @@ func (a *Module) renderNativeTerminalPane(p uikit.Palette, tab *sshTerminalTab) 
 		box.AutoFocus()
 	}
 
-	box.TextClient(&sshTermTextClient{mod: a, tab: tab})
+	box.TextClient(&sshTermTextClient{mod: a, tab: tab, ctx: c})
 
 	box.OnFocus(func(in bool) {
 		w.focused = in
 		w.blinkBase = time.Now()
+		if !in {
+			w.selecting = false
+			w.scrollbarDrag = false
+			w.stopAutoScroll()
+		}
 		a.refreshFocusedTerminalFlag()
 		w.repaint()
 	})
@@ -641,6 +670,8 @@ func (a *Module) renderNativeTerminalPane(p uikit.Palette, tab *sshTerminalTab) 
 		w.hovered = in
 		if !in && !w.scrollbarDrag {
 			w.scrollbarHover = false
+			w.hoverLink = sshWebLink{}
+			w.hoverChecked = false
 		}
 		w.repaint()
 	})
@@ -1111,6 +1142,9 @@ func (w *terminalWidgetState) drawTerminal(pt *ui.Painter, r ui.Rect, tab *sshTe
 		}
 
 		// 4b. 自动识别 URL 下划线提示（支持 Ctrl+Click 浏览器直开）
+		if h := w.hoverLink; h.target != "" && w.hoverRev == snap.Revision && w.hoverPos.line == line.AbsIndex {
+			pt.Line(originX+float32(h.start)*w.cellW, rowY+w.cellH-1.5, originX+float32(h.end)*w.cellW, rowY+w.cellH-1.5, 1, tp.Ansi16[6])
+		}
 		for _, sp := range cached.urlSpans {
 			x0 := originX + float32(sp[0])*w.cellW
 			x1 := originX + float32(sp[1])*w.cellW
@@ -1481,16 +1515,9 @@ func (a *Module) handleTerminalPointer(tab *sshTerminalTab, ev ui.PointerEvent) 
 				}
 			}
 			pos := w.hitCell(ev.X, ev.Y, w.lastSnap)
-			// Ctrl+点击：识别 OSC 8 超链接或明文 http(s):// URL 直接在浏览器打开
-			if ev.Mods&ui.Ctrl != 0 {
-				if rawURL := detectURLAtPosition(w.lastSnap, pos); rawURL != "" {
-					if !a.disableDesktop() {
-						if err := registry.OpenURL(rawURL); err != nil {
-							a.pushToast(i18n.T("t_ssh_sftp_op_failed"), err.Error(), "error")
-							return true
-						}
-					}
-					a.pushToast(i18n.T("t_ssh_toast_url_opened"), rawURL, "info")
+			if ev.Mods&ui.Cmd != 0 && w.insideTextGrid(ev.X, ev.Y) {
+				if link := sshWebLinkAt(w.lastSnap, pos); link.target != "" {
+					a.openSSHWebLink(link.target)
 					return true
 				}
 			}
@@ -1741,6 +1768,14 @@ func (w *terminalWidgetState) selectWordAt(pos termCellPos, snap termemu.FrameSn
 	if separators == "" {
 		separators = defaultSSHWordSeparators
 	}
+	if separators == defaultSSHWordSeparators {
+		if link := sshWebLinkAt(snap, pos); link.target != "" {
+			w.selAnchor = termCellPos{line: pos.line, col: link.start}
+			w.selHead = termCellPos{line: pos.line, col: link.end - 1}
+			w.hasSel = true
+			return
+		}
+	}
 	isWord := func(idx int) bool {
 		if idx < 0 || idx >= len(cells) {
 			return false
@@ -1856,6 +1891,11 @@ func (a *Module) handleTerminalKeyDown(tab *sshTerminalTab, ev ui.KeyEvent) bool
 	if a.host != nil {
 		if kb, ok := termtheme.MatchCustomKeybinding(ev.Mods, ev.Key, a.host.Config().Terminal.Keybindings); ok {
 			switch strings.ToLower(strings.TrimSpace(kb.Action)) {
+			case termkit.KeyActionUnbound:
+				if tab.session == nil {
+					return false
+				}
+				return a.dispatchSSHWidgetKey(tab, ev)
 			case termkit.KeyActionInsertNewline:
 				w.hasSel = false
 				a.recordMacroKeyIfActive(tab, ev)
@@ -1870,6 +1910,12 @@ func (a *Module) handleTerminalKeyDown(tab *sshTerminalTab, ev ui.KeyEvent) bool
 				}
 			case termkit.KeyActionSearch:
 				a.openSSHTerminalSearchFromWidget(tab, w)
+				return true
+			case termkit.KeyActionSearchCommandHistory:
+				a.openSSHCommandPaletteFor(tab, "history")
+				if w.handle.Valid() {
+					a.bumpModal()
+				}
 				return true
 			case termkit.KeyActionCopyAll:
 				if tab.session != nil {
@@ -1929,6 +1975,13 @@ func (a *Module) handleTerminalKeyDown(tab *sshTerminalTab, ev ui.KeyEvent) bool
 		}
 		return true
 	}
+	if ev.Mods == ui.Ctrl|ui.Shift && ev.Key == ui.KeyH {
+		a.openSSHCommandPaletteFor(tab, "history")
+		if w.handle.Valid() {
+			a.bumpModal()
+		}
+		return true
+	}
 	// 断线或未连接状态按 R / Enter 立即一键重连（兼容 MobaXterm / Xshell 习惯）
 	if !tab.Connected && !tab.Connecting && !ctrl && !alt && (ev.Key == ui.KeyEnter || ev.Key == ui.KeyR) {
 		a.ReconnectTab(tab)
@@ -1945,6 +1998,12 @@ func (a *Module) handleTerminalKeyDown(tab *sshTerminalTab, ev ui.KeyEvent) bool
 		return true
 	}
 
+	return a.dispatchSSHWidgetKey(tab, ev)
+}
+
+func (a *Module) dispatchSSHWidgetKey(tab *sshTerminalTab, ev ui.KeyEvent) bool {
+	w := tab.widget
+	ctrl, alt := ev.Mods&ui.Ctrl != 0, ev.Mods&ui.Alt != 0
 	submitKey, hasKey := mygoKeyToUVKey(ev)
 	isSubmit := hasKey && isTerminalSubmission(submitKey)
 	if isSubmit && a.guardTerminalSubmission(tab, submitKey) {

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"agent_deck/internal/core/config"
+	registry "agent_deck/internal/drivers/agents"
 )
 
 const (
@@ -64,6 +65,9 @@ func FetchModels(ctx context.Context, req FetchRequest) (FetchResult, error) {
 		return FetchResult{}, err
 	}
 
+	if req.ProbeCodex && req.Protocol == appcfg.ProtocolOpenAIResponses && baseURL != "" {
+		candidates = append([]string{registry.CodexCatalogProbeURL(strings.TrimRight(baseURL, "/")+"/models", registry.CodexCatalogVersion)}, candidates...)
+	}
 	timeout := req.Timeout
 	if timeout <= 0 {
 		timeout = defaultFetchTimeout
@@ -90,6 +94,7 @@ func FetchModels(ctx context.Context, req FetchRequest) (FetchResult, error) {
 			res, status, deadHost, ferr := fetchModelsFromURL(ctx, client, candidateURL, req.Protocol, apiKey, authStyle, req.CustomHeaders, req.IncludeNonChat)
 			if ferr == nil {
 				res.UsedURL = candidateURL
+				res.BaseURL = baseURL
 				res.LatencyMs = int(time.Since(start).Milliseconds())
 				return res, nil
 			}
@@ -333,6 +338,10 @@ func fetchModelsFromURL(
 		}
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", "AgentDeck-ModelFetch/1.0")
+		codexProbe := proto == appcfg.ProtocolOpenAIResponses && req.URL.Query().Get("client_version") != ""
+		if codexProbe {
+			req.Header.Set("User-Agent", "codex_cli_rs/"+registry.CodexCatalogVersion)
+		}
 		if proto == appcfg.ProtocolAnthropicMessages {
 			req.Header.Set("anthropic-version", "2023-06-01")
 		}
@@ -366,6 +375,23 @@ func fetchModelsFromURL(
 			return FetchResult{}, resp.StatusCode, false, fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet)
 		}
 
+		if codexProbe {
+			if models, ok := registry.ParseCodexCatalog(body); ok {
+				result := FetchResult{ProtocolScoped: true}
+				if len(models) == 0 {
+					return result, resp.StatusCode, false, errors.New("empty Codex catalog")
+				}
+				u := *req.URL
+				q := u.Query()
+				q.Del("client_version")
+				u.RawQuery = q.Encode()
+				result.CodexCatalogURL = u.String()
+				for _, model := range models {
+					result.Models = append(result.Models, ModelInfo{ID: model.Slug, DisplayName: *model.Name, ContextWindow: int(model.ContextWindow)})
+				}
+				return result, resp.StatusCode, false, nil
+			}
+		}
 		parsed, perr := parseModelsPage(body, proto, includeNonChat)
 		if perr != nil {
 			return FetchResult{}, resp.StatusCode, false, perr

@@ -26,6 +26,7 @@ import (
 	_ "agent_deck/internal/core/storage/duckdbdriver"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/core/updater"
+	_ "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/drivers/sysnet"
 	termkit "agent_deck/internal/drivers/terminal/kit"
 	_ "agent_deck/internal/drivers/winclean"
@@ -58,6 +59,9 @@ func main() {
 	if handled, code := winelev.HandleInternal(os.Args[1:]); handled {
 		os.Exit(code)
 	}
+	if handled, code := updater.HandleInternalUpdateArgs(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	if spec, ok := termkit.ParseElevatedTerminalArgs(os.Args[1:]); ok {
 		if err := runElevatedTerminalApp(spec); err != nil {
 			fmt.Fprintln(os.Stderr, err.Error())
@@ -76,13 +80,15 @@ func main() {
 		logLevelArg      string
 		moduleArg        string
 		openFileArg      string
+		openPathArgs     []string
 		showVersion      bool
 		relaunchWait     bool
 		internalMFTScan  bool
 		mftTarget        string
 		mftPipe          string
-		initialImportURI string
-		initialTermChain string
+		initialImportURI    string
+		initialTermChain    string
+		initialCompareReq   *host.CompareRoutePayload
 	)
 
 	// 在 flag.Parse() 之前优先识别增强 CLI 子命令（mcp-serve / notify / open / term），兼容前置或后置 --data-dir/--portable
@@ -118,10 +124,43 @@ func main() {
 			if strings.TrimSpace(openFileArg) == "" {
 				openFileArg = strings.TrimSpace(fileFlag)
 			}
-			if strings.TrimSpace(openFileArg) == "" && fs.NArg() > 0 {
-				openFileArg = strings.TrimSpace(fs.Arg(0))
-			}
 			initialImportURI = relaydir.FindImportURIInArgs(fs.Args())
+			if strings.TrimSpace(openFileArg) != "" {
+				openPathArgs = append(openPathArgs, strings.TrimSpace(openFileArg))
+			}
+			openPathArgs = append(openPathArgs, collectPositionalLaunchPaths(fs.Args())...)
+			if strings.TrimSpace(openFileArg) == "" && len(openPathArgs) > 0 {
+				openFileArg = openPathArgs[0]
+			}
+		case "compare":
+			cwd, _ := os.Getwd()
+			parsed, cerr := parseCompareCLIArgs(combined, cwd)
+			if cerr != nil {
+				fmt.Fprintln(os.Stderr, cerr.Error())
+				if parsed.BCQuick {
+					os.Exit(100)
+				}
+				os.Exit(2)
+			}
+			if parsed.Headless {
+				os.Exit(runHeadlessCompareCLI(parsed))
+			}
+			if parsed.SelectLeft || parsed.WithLeft {
+				if resolveCompareWithLeftPayload(&parsed, detectDevMode()) {
+					os.Exit(parsed.ExitCode)
+				}
+			}
+			demoMode = parsed.Demo
+			portableMode = parsed.Portable
+			useRealData = parsed.UseRealData
+			dataDir = parsed.DataDir
+			configPath = parsed.ConfigPath
+			themeArg = parsed.Theme
+			langArg = parsed.Lang
+			logLevelArg = parsed.LogLevel
+			moduleArg = string(host.ModuleCompare)
+			reqCopy := parsed.Payload
+			initialCompareReq = &reqCopy
 		case "term":
 			fs := flag.NewFlagSet("term", flag.ContinueOnError)
 			fs.BoolVar(&demoMode, "demo", false, "")
@@ -148,7 +187,7 @@ func main() {
 		flag.StringVar(&themeArg, "theme", "", "临时覆盖外观模式：system / light / dark")
 		flag.StringVar(&langArg, "lang", "", "临时覆盖界面语言（如 zh-Hans / en / ja / ar / auto）")
 		flag.StringVar(&logLevelArg, "log-level", "", "临时覆盖日志级别：debug / info / warn / error")
-		flag.StringVar(&moduleArg, "module", "", "启动时默认打开的模块：quickstart / agents / accounts / sessions / mcp / rules / gateway / supported / env / network / wintweak / disk / software / drivers / cleaner / history / heatmap / settings / about / terminal / workspace / commands / chat / ssh / sftp")
+		flag.StringVar(&moduleArg, "module", "", "启动时默认打开的模块：quickstart / agents / accounts / sessions / mcp / rules / gateway / supported / env / network / wintweak / disk / software / drivers / cleaner / history / heatmap / settings / about / terminal / workspace / commands / assistant / chat / ssh / sftp")
 		flag.StringVar(&openFileArg, "open-file", "", "启动时在代码工作台打开指定文件（支持 path / path:line / path:line:col）")
 		flag.BoolVar(&showVersion, "version", false, "显示应用版本并退出")
 		flag.BoolVar(&relaunchWait, "relaunch-wait", false, "管理员提权重启时退避等待旧实例释放单实例锁（内部参数）")
@@ -157,6 +196,10 @@ func main() {
 		flag.StringVar(&mftPipe, "mft-pipe", "", "内部 MFT 扫描结果回传 Named Pipe 名称")
 		flag.Parse()
 		initialImportURI = relaydir.FindImportURIInArgs(flag.Args())
+		if strings.TrimSpace(openFileArg) != "" {
+			openPathArgs = append(openPathArgs, strings.TrimSpace(openFileArg))
+		}
+		openPathArgs = append(openPathArgs, collectPositionalLaunchPaths(flag.Args())...)
 	}
 
 	if internalMFTScan {
@@ -253,22 +296,77 @@ func main() {
 		defer func() { _ = os.RemoveAll(demoTmp) }()
 	}
 
+	// 若恰好在更新热替换瞬间被用户双击启动：先记录本进程启动时的磁盘 EXE 身份并等待目录级更新锁释放，
+	// 若自身映像已被移走则自动转发启动原位新版；等待更新锁超时绝不能静默继续启动。
+	exePath := executablePath()
+	startupExeID := ""
+	if !demoMode && !isDev && exePath != "" {
+		startupExeID = updater.SnapshotExeIdentity(exePath)
+		updCtx, updCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		forwarded, werr := updater.WaitIfUpdatingAndForward(updCtx, exePath, os.Args[1:])
+		updCancel()
+		if werr != nil {
+			applog.ShowFatalErrorDialog("AgentDeck", "AgentDeck is currently applying an update. Please wait a moment and try launching again.\n\n"+werr.Error())
+			fmt.Fprintln(os.Stderr, werr)
+			os.Exit(1)
+		}
+		if forwarded {
+			return
+		}
+	}
+
 	var launchBroker *instance.Broker
 	if !demoMode && runtime.GOOS == "windows" {
 		cwd, _ := os.Getwd()
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		broker, primary, err := instance.Acquire(ctx, resolvedLayout.Root, instance.Launch{Args: os.Args[1:], WorkingDir: cwd}, relaunchWait)
-		cancel()
-		if err != nil {
-			applog.ShowFatalErrorDialog("AgentDeck", "Unable to coordinate this data directory's running instance:\n\n"+err.Error())
-			fmt.Fprintln(os.Stderr, err)
+		for attempt := 0; attempt < 3; attempt++ {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			broker, primary, err := instance.Acquire(ctx, resolvedLayout.Root, instance.Launch{Args: os.Args[1:], WorkingDir: cwd}, relaunchWait)
+			cancel()
+			if err != nil {
+				applog.ShowFatalErrorDialog("AgentDeck", "Unable to coordinate this data directory's running instance:\n\n"+err.Error())
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			if !primary {
+				return
+			}
+			launchBroker = broker
+			if !isDev && exePath != "" {
+				releasePrimary := func() {
+					if launchBroker != nil {
+						launchBroker.Close()
+						launchBroker = nil
+					}
+				}
+				postCtx, postCancel := context.WithTimeout(context.Background(), 20*time.Second)
+				postAct, perr := updater.CheckPostPrimaryUpdateRace(postCtx, exePath, startupExeID, os.Args[1:], releasePrimary)
+				postCancel()
+				if perr != nil {
+					releasePrimary()
+					applog.ShowFatalErrorDialog("AgentDeck", "AgentDeck is currently applying an update. Please wait a moment and try launching again.\n\n"+perr.Error())
+					fmt.Fprintln(os.Stderr, perr)
+					os.Exit(1)
+				}
+				if postAct == updater.PostPrimaryForwarded {
+					releasePrimary()
+					return
+				}
+				if postAct == updater.PostPrimaryRetryPrimary {
+					releasePrimary()
+					continue
+				}
+			}
+			break
+		}
+		if launchBroker == nil {
+			applog.ShowFatalErrorDialog("AgentDeck", "AgentDeck is currently applying an update. Please wait a moment and try launching again.")
 			os.Exit(1)
 		}
-		if !primary {
-			return
-		}
-		launchBroker = broker
-		defer launchBroker.Close()
+		defer func() {
+			if launchBroker != nil {
+				launchBroker.Close()
+			}
+		}()
 	} else if !demoMode && !isDev && strings.TrimSpace(configPath) == "" {
 		acquired := mygo.App.RequestSingleInstanceLock()
 		if !acquired && relaunchWait {
@@ -283,6 +381,29 @@ func main() {
 		}
 		if !acquired {
 			return
+		}
+	}
+	// 赢得单实例主身份后（且仍在开库之前！）再执行更新启动健康看门狗：
+	// 若恢复失败或回滚后自动重拉旧版失败（StartActionAbort），严禁继续开库或无锁运行，直接弹窗提示并退出！
+	if !demoMode && !isDev && exePath != "" {
+		releaseBeforeRollback := func() {
+			if launchBroker != nil {
+				launchBroker.Close()
+				launchBroker = nil
+			}
+		}
+		startRes := updater.CheckUpdatedStart(filepath.Dir(exePath), resolvedLayout.Root, updater.BuildVersion, releaseBeforeRollback)
+		switch startRes.Action {
+		case updater.StartActionRelaunched:
+			return
+		case updater.StartActionAbort:
+			msg := "AgentDeck could not finish recovering from a previous update. Your backup has been preserved; please relaunch AgentDeck or check directory permissions."
+			if startRes.Err != nil {
+				msg += "\n\n" + startRes.Err.Error()
+			}
+			applog.ShowFatalErrorDialog("AgentDeck", msg)
+			fmt.Fprintln(os.Stderr, msg)
+			os.Exit(1)
 		}
 	}
 	// 赢得单实例锁后立即初始化结构化日志落盘、debug.SetCrashOutput 崩溃捕获、无控制台 stderr 捕获与上次异常退出哨兵
@@ -392,6 +513,11 @@ func main() {
 
 	mygo.App.OnLocaleChanged(deckApp.HandleHostLocaleChanged)
 	handleSecondLaunch := func(argv []string, workingDir string) {
+		if cmpReq, ok := parseComparePayloadFromSecondInstance(argv, workingDir, isDev); ok {
+			deckApp.Navigate(host.ModuleCompare, *cmpReq)
+			deckApp.ShowAndFocus()
+			return
+		}
 		if termChain := parseTermChainFromArgs(argv, workingDir); termChain != "" {
 			deckApp.HandleTerminalCLIArgs(termChain)
 			deckApp.ShowAndFocus()
@@ -403,12 +529,18 @@ func main() {
 		if mod := parseModuleFromArgs(argv); mod != "" {
 			deckApp.HandleSecondInstanceModule(mod)
 		}
-		if fileSpec := parseOpenFileFromArgs(argv); fileSpec != "" {
-			deckApp.HandleOpenFileArg(resolveLaunchFileSpec(fileSpec, workingDir))
+		if pathSpecs := parseOpenPathsFromArgs(argv); len(pathSpecs) > 0 {
+			resolved := make([]string, 0, len(pathSpecs))
+			for _, spec := range pathSpecs {
+				resolved = append(resolved, resolveLaunchFileSpec(spec, workingDir))
+			}
+			deckApp.HandleOpenPathsArg(resolved)
 		}
 		deckApp.ShowAndFocus()
 	}
-	mygo.App.OnSecondInstance(func(argv []string, workingDir string) { handleSecondLaunch(argv, workingDir) })
+	mygo.App.OnSecondInstance(func(argv []string, workingDir string) {
+		mygo.RunOnMain(func() { handleSecondLaunch(argv, workingDir) })
+	})
 	mygo.App.OnWindowAllClosed(func() {
 		if !deckApp.CanKeepAliveInTray() {
 			mygo.App.Quit()
@@ -419,6 +551,12 @@ func main() {
 		deckApp.MarkQuitting(false)
 	})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		if launchBroker != nil {
+			launchBroker.StopAccepting()
+		}
+		if !updater.HasScheduledRelaunch() && !updater.HasPendingElevatedHandoff() {
+			updater.ConfirmHealthyStart()
+		}
 		deckApp.Shutdown()
 	})
 
@@ -478,12 +616,19 @@ func main() {
 			win.SetOpacity(float64(op) / 100.0)
 		}
 		_ = win.SetIcon(appIcon)
+		_ = uikit.SetWindowCornerPreference(win.NativeHandle(), uikit.WindowCornerRound)
 		win.OnClose(deckApp.HandleWindowClose)
 		win.OnReadyToShow(func() {
+			_ = uikit.SetWindowCornerPreference(win.NativeHandle(), uikit.WindowCornerRound)
 			deckApp.RevealInitialWindow()
 			if chain := strings.TrimSpace(initialTermChain); chain != "" {
 				initialTermChain = ""
 				deckApp.HandleTerminalCLIArgs(chain)
+			}
+			if initialCompareReq != nil {
+				req := *initialCompareReq
+				initialCompareReq = nil
+				deckApp.Navigate(host.ModuleCompare, req)
 			}
 		})
 		deckApp.AttachWindow(win)
@@ -492,7 +637,14 @@ func main() {
 				deckApp.UpdateUI(func() { handleSecondLaunch(launch.Args, launch.WorkingDir) })
 			})
 		}
-		if spec := strings.TrimSpace(openFileArg); spec != "" {
+		if len(openPathArgs) > 0 {
+			cwd, _ := os.Getwd()
+			resolved := make([]string, 0, len(openPathArgs))
+			for _, spec := range openPathArgs {
+				resolved = append(resolved, resolveLaunchFileSpec(spec, cwd))
+			}
+			deckApp.HandleOpenPathsArg(resolved)
+		} else if spec := strings.TrimSpace(openFileArg); spec != "" {
 			deckApp.HandleOpenFileArg(spec)
 		}
 	})
@@ -507,6 +659,33 @@ func main() {
 		os.Exit(1)
 	}
 	applog.L("main").Info("AgentDeck exited cleanly")
+	// 若存在待提交的更新助手交接：在释放单实例锁之前先提交并等待助手获取目录更新锁（零空窗锁交接）；
+	// 若提交写盘失败或助手已过期退出，绝不静默关闭应用——释放单实例锁后重新拉起当前旧版并提示用户重试。
+	if updater.HasPendingElevatedHandoff() {
+		if err := updater.CommitElevatedHandoffAndWaitLock(12 * time.Second); err != nil {
+			applog.L("main").Error("commit update handoff failed; reopening current version", "error", err)
+			updater.CancelElevatedHandoff()
+			if launchBroker != nil {
+				launchBroker.Close()
+				launchBroker = nil
+			}
+			if exePath != "" {
+				cwd, _ := os.Getwd()
+				_ = updater.RelaunchSelf(exePath, cwd, os.Args[1:])
+			}
+			if !demoMode && !isDev {
+				applog.ShowFatalErrorDialog("AgentDeck", "Update handoff could not complete (helper unavailable or commit failed). AgentDeck has been reopened without applying the update.\n\n"+err.Error())
+			}
+			return
+		}
+	}
+	if launchBroker != nil {
+		launchBroker.Close()
+		launchBroker = nil
+	}
+	if err := updater.ExecuteScheduledRelaunch(); err != nil {
+		applog.L("main").Error("relaunch after update failed", "error", err)
+	}
 }
 
 // buildDevMode 由构建脚本通过 -ldflags "-X main.buildDevMode=1" 注入，使 build:debug 独立产物默认以开发态运行
@@ -605,10 +784,70 @@ func resolveLaunchFileSpec(spec, workingDir string) string {
 	return filepath.Join(workingDir, spec)
 }
 
-// parseOpenFileFromArgs 从二次拉起进程的命令行参数中解析 --open-file / --file / open <path> 参数值
-func parseOpenFileFromArgs(argv []string) string {
+// launchPathDedupeKey 对启动参数路径去重时，仅对 Windows 盘符路径及 WSL UNC 主机/发行版前缀忽略大小写，
+// 对 WSL Linux 子路径、POSIX 绝对路径与 ssh:// URI 严格保留原始大小写。
+func launchPathDedupeKey(raw string) string {
+	slash := strings.ReplaceAll(raw, `\`, "/")
+	low := strings.ToLower(slash)
+	if strings.HasPrefix(low, "ssh://") || strings.HasPrefix(raw, "/") {
+		return raw
+	}
+	if strings.HasPrefix(low, "//wsl.localhost/") || strings.HasPrefix(low, "//wsl$/") {
+		rest := strings.TrimPrefix(slash, "//")
+		parts := strings.Split(rest, "/")
+		if len(parts) >= 2 {
+			host := strings.ToLower(parts[0])
+			distro := strings.ToLower(parts[1])
+			if len(parts) == 2 {
+				return "//" + host + "/" + distro
+			}
+			return "//" + host + "/" + distro + "/" + strings.Join(parts[2:], "/")
+		}
+	}
+	return strings.ToLower(raw)
+}
+
+func collectPositionalLaunchPaths(args []string) []string {
+	var out []string
+	seen := make(map[string]bool, len(args))
+	for _, raw := range args {
+		arg := strings.Trim(strings.TrimSpace(raw), `"`)
+		if arg == "" || strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if relaydir.FindImportURIInArgs([]string{arg}) != "" {
+			continue
+		}
+		key := launchPathDedupeKey(arg)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, arg)
+	}
+	return out
+}
+
+// parseOpenPathsFromArgs 从二次拉起或拖拽到可执行文件的命令行参数中解析全部待打开文件路径/目录（兼容 --open-file / --file / open <paths...> / 直接位置参数）。
+func parseOpenPathsFromArgs(argv []string) []string {
+	var out []string
+	seen := make(map[string]bool, len(argv))
+	add := func(raw string) {
+		v := strings.Trim(strings.TrimSpace(raw), `"`)
+		if v == "" || strings.HasPrefix(v, "-") {
+			return
+		}
+		if relaydir.FindImportURIInArgs([]string{v}) != "" {
+			return
+		}
+		key := launchPathDedupeKey(v)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, v)
+	}
 	sawOpen := false
-	positional := ""
 	for i := 0; i < len(argv); i++ {
 		arg := strings.TrimSpace(argv[i])
 		if arg == "" {
@@ -618,39 +857,40 @@ func parseOpenFileFromArgs(argv []string) string {
 		switch {
 		case low == "--open-file" || low == "-open-file" || low == "--file" || low == "-file":
 			if i+1 < len(argv) {
-				if v := strings.TrimSpace(argv[i+1]); v != "" && !strings.HasPrefix(v, "-") {
-					return v
-				}
+				add(argv[i+1])
+				i++
 			}
 		case strings.HasPrefix(low, "--open-file="):
-			if v := strings.TrimSpace(arg[len("--open-file="):]); v != "" {
-				return v
-			}
+			add(arg[len("--open-file="):])
 		case strings.HasPrefix(low, "-open-file="):
-			if v := strings.TrimSpace(arg[len("-open-file="):]); v != "" {
-				return v
-			}
+			add(arg[len("-open-file="):])
 		case strings.HasPrefix(low, "--file="):
-			if v := strings.TrimSpace(arg[len("--file="):]); v != "" {
-				return v
-			}
+			add(arg[len("--file="):])
 		case strings.HasPrefix(low, "-file="):
-			if v := strings.TrimSpace(arg[len("-file="):]); v != "" {
-				return v
-			}
-		case low == "open":
+			add(arg[len("-file="):])
+		case low == "open" && !sawOpen && len(out) == 0:
 			sawOpen = true
 		case low == "--data-dir" || low == "-data-dir" || low == "--config" || low == "-config" ||
 			low == "--theme" || low == "-theme" || low == "--lang" || low == "-lang" ||
-			low == "--module" || low == "-module":
+			low == "--log-level" || low == "-log-level" || low == "--module" || low == "-module" ||
+			low == "--mft-target" || low == "-mft-target" || low == "--mft-pipe" || low == "-mft-pipe":
 			i++
+		case strings.HasPrefix(arg, "-"):
+			continue
 		default:
-			if sawOpen && positional == "" && !strings.HasPrefix(arg, "-") {
-				positional = arg
-			}
+			add(arg)
 		}
 	}
-	return positional
+	return out
+}
+
+// parseOpenFileFromArgs 从二次拉起进程的命令行参数中解析 --open-file / --file / open <path> 参数值
+func parseOpenFileFromArgs(argv []string) string {
+	paths := parseOpenPathsFromArgs(argv)
+	if len(paths) == 0 {
+		return ""
+	}
+	return paths[0]
 }
 
 // splitCLISubcommand 在 flag.Parse() 之前识别首个非 flag 子命令（mcp-serve / notify / open / term）并保留前置全局存储参数
@@ -660,10 +900,13 @@ func splitCLISubcommand(args []string) (subcmd string, preGlobal []string, subAr
 		if arg == "" {
 			continue
 		}
+		if _, isQC := bcQuickSwitch(arg); isQC {
+			return "compare", nil, append(append([]string{arg}, preGlobal...), args[i+1:]...)
+		}
 		if !strings.HasPrefix(arg, "-") {
 			low := strings.ToLower(arg)
 			switch low {
-			case "mcp-serve", "notify", "open", "term":
+			case "mcp-serve", "notify", "open", "term", "compare":
 				return low, preGlobal, args[i+1:]
 			default:
 				return "", nil, nil

@@ -452,7 +452,7 @@ func SoftLightPalette() Palette {
 		AccentPressed: mygostyle.Hex("#1E40AF"),
 		AccentSoft:    mygostyle.RGBA(37, 99, 235, 0.10),
 		AccentBorder:  mygostyle.RGBA(37, 99, 235, 0.28),
-		AccentText:    mygostyle.Hex("#F8FAFC"),
+		AccentText:    mygostyle.Hex("#FFFFFF"),
 		AccentGradEnd: mygostyle.Hex("#0284C7"),
 
 		Cyan:        mygostyle.Hex("#0369A1"),
@@ -1568,13 +1568,20 @@ func ContrastRatio(a, b mygostyle.Color) float64 {
 	return (la + 0.05) / (lb + 0.05)
 }
 
+// contrastTextFor 为强调色实心底（如主操作按钮「启动」、高亮胶囊）选择前景文字色：
+// 当纯白（#FFFFFF）对比度满足 WCAG 大号/UI 组件 >= 3.0 时优先使用纯白（对齐 macOS / iOS / Fluent 主按钮视觉规范），
+// 仅在浅粉/高明度强调色（如暗色青瓷、暗色琥珀）下切换深炭色保障可读性。
 func contrastTextFor(bg mygostyle.Color) mygostyle.Color {
-	lightText := mygostyle.Hex("#F8FAFC")
+	whiteText := mygostyle.Hex("#FFFFFF")
 	darkText := mygostyle.Hex("#141922")
-	if ContrastRatio(bg, darkText) > ContrastRatio(bg, lightText) {
+	whiteCR := ContrastRatio(bg, whiteText)
+	if whiteCR >= 3.0 {
+		return whiteText
+	}
+	if ContrastRatio(bg, darkText) > whiteCR {
 		return darkText
 	}
-	return lightText
+	return whiteText
 }
 
 // BuildUITheme 将色板与圆润字体映射到 MyGo ui.Theme，统一全工作台原生控件与右键菜单字号
@@ -1776,6 +1783,181 @@ func (p Palette) AgentTint(agentID string) (bg, fg mygostyle.Color, monogram str
 			return mygostyle.RGBA(129, 140, 248, 0.18), mygostyle.Hex("#A5B4FC"), "AG"
 		}
 		return mygostyle.RGBA(79, 70, 229, 0.11), mygostyle.Hex("#4338CA"), "AG"
+	case "amp", "amp_ext":
+		if p.Dark {
+			return mygostyle.RGBA(243, 78, 63, 0.18), mygostyle.Hex("#FCA5A5"), "AM"
+		}
+		return mygostyle.RGBA(243, 78, 63, 0.12), mygostyle.Hex("#DC2626"), "AM"
+	case "auggie", "augment":
+		if p.Dark {
+			return mygostyle.RGBA(129, 140, 248, 0.16), mygostyle.Hex("#A5B4FC"), "AU"
+		}
+		return mygostyle.RGBA(79, 70, 229, 0.11), mygostyle.Hex("#4338CA"), "AU"
+	case "mimo_code", "mimo_desktop":
+		if p.Dark {
+			return mygostyle.RGBA(255, 105, 0, 0.18), mygostyle.Hex("#FDBA74"), "MM"
+		}
+		return mygostyle.RGBA(255, 105, 0, 0.12), mygostyle.Hex("#C2410C"), "MM"
+	case "mistral_vibe":
+		if p.Dark {
+			return mygostyle.RGBA(255, 130, 5, 0.18), mygostyle.Hex("#FCD34D"), "MV"
+		}
+		return mygostyle.RGBA(250, 80, 15, 0.12), mygostyle.Hex("#C2410C"), "MV"
+	case "junie", "jetbrains":
+		if p.Dark {
+			return mygostyle.RGBA(34, 197, 94, 0.16), mygostyle.Hex("#4ADE80"), "JN"
+		}
+		return mygostyle.RGBA(22, 163, 74, 0.12), mygostyle.Hex("#15803D"), "JN"
+	case "comate":
+		if p.Dark {
+			return mygostyle.RGBA(59, 130, 246, 0.16), mygostyle.Hex("#60A5FA"), "CM"
+		}
+		return mygostyle.RGBA(37, 99, 235, 0.12), mygostyle.Hex("#1D4ED8"), "CM"
+	case "codebuff":
+		if p.Dark {
+			return mygostyle.RGBA(34, 197, 94, 0.16), mygostyle.Hex("#4ADE80"), "CB"
+		}
+		return mygostyle.RGBA(22, 163, 74, 0.12), mygostyle.Hex("#15803D"), "CB"
+	case "letta_code":
+		if p.Dark {
+			return mygostyle.RGBA(167, 139, 250, 0.16), mygostyle.Hex("#C4B5FD"), "LT"
+		}
+		return mygostyle.RGBA(109, 40, 217, 0.11), mygostyle.Hex("#6D28D9"), "LT"
+	case "void":
+		if p.Dark {
+			return mygostyle.RGBA(148, 163, 184, 0.18), mygostyle.Hex("#E2E8F0"), "VD"
+		}
+		return mygostyle.RGBA(51, 65, 85, 0.12), mygostyle.Hex("#334155"), "VD"
+	case "trae", "trae_cn", "trae_cli":
+		if p.Dark {
+			return mygostyle.RGBA(50, 240, 140, 0.16), mygostyle.Hex("#34D399"), "TR"
+		}
+		return mygostyle.RGBA(16, 185, 129, 0.12), mygostyle.Hex("#047857"), "TR"
+	case "qoder", "qoder_cli":
+		if p.Dark {
+			return mygostyle.RGBA(45, 212, 191, 0.16), mygostyle.Hex("#2DD4BF"), "QD"
+		}
+		return mygostyle.RGBA(13, 148, 136, 0.12), mygostyle.Hex("#0F766E"), "QD"
+	case "qwen_code":
+		if p.Dark {
+			return mygostyle.RGBA(96, 165, 250, 0.16), mygostyle.Hex("#60A5FA"), "QW"
+		}
+		return mygostyle.RGBA(8, 45, 255, 0.11), mygostyle.Hex("#1D4ED8"), "QW"
+	case "cline", "cline_cli":
+		if p.Dark {
+			return mygostyle.RGBA(147, 197, 253, 0.16), mygostyle.Hex("#93C5FD"), "CL"
+		}
+		return mygostyle.RGBA(37, 99, 235, 0.11), mygostyle.Hex("#1E40AF"), "CL"
+	case "kilocode", "kilo_cli":
+		if p.Dark {
+			return mygostyle.RGBA(250, 204, 21, 0.18), mygostyle.Hex("#FDE047"), "KC"
+		}
+		return mygostyle.RGBA(202, 138, 4, 0.13), mygostyle.Hex("#A16207"), "KC"
+	case "warp", "warp_cli":
+		if p.Dark {
+			return mygostyle.RGBA(56, 189, 248, 0.16), mygostyle.Hex("#38BDF8"), "WP"
+		}
+		return mygostyle.RGBA(2, 132, 199, 0.12), mygostyle.Hex("#0369A1"), "WP"
+	case "zeroclaw", "zeroclaw_desktop":
+		if p.Dark {
+			return mygostyle.RGBA(220, 50, 47, 0.18), mygostyle.Hex("#FB7185"), "ZC"
+		}
+		return mygostyle.RGBA(220, 50, 47, 0.12), mygostyle.Hex("#DC2626"), "ZC"
+	case "lobehub", "lobehub_cli":
+		if p.Dark {
+			return mygostyle.RGBA(192, 132, 252, 0.16), mygostyle.Hex("#E879F9"), "LH"
+		}
+		return mygostyle.RGBA(139, 77, 206, 0.12), mygostyle.Hex("#7E22CE"), "LH"
+	case "plandex":
+		if p.Dark {
+			return mygostyle.RGBA(167, 139, 250, 0.16), mygostyle.Hex("#C4B5FD"), "PX"
+		}
+		return mygostyle.RGBA(124, 58, 237, 0.12), mygostyle.Hex("#6D28D9"), "PX"
+	case "openharness":
+		if p.Dark {
+			return mygostyle.RGBA(34, 211, 238, 0.16), mygostyle.Hex("#22D3EE"), "OH"
+		}
+		return mygostyle.RGBA(8, 145, 178, 0.12), mygostyle.Hex("#0E7490"), "OH"
+	case "nanobot":
+		if p.Dark {
+			return mygostyle.RGBA(244, 169, 73, 0.18), mygostyle.Hex("#FDBA74"), "NB"
+		}
+		return mygostyle.RGBA(225, 109, 34, 0.12), mygostyle.Hex("#C2410C"), "NB"
+	case "nanoclaw":
+		if p.Dark {
+			return mygostyle.RGBA(45, 212, 191, 0.16), mygostyle.Hex("#2DD4BF"), "NC"
+		}
+		return mygostyle.RGBA(13, 148, 136, 0.12), mygostyle.Hex("#0F766E"), "NC"
+	case "picoclaw":
+		if p.Dark {
+			return mygostyle.RGBA(56, 189, 248, 0.16), mygostyle.Hex("#38BDF8"), "PC"
+		}
+		return mygostyle.RGBA(30, 78, 121, 0.12), mygostyle.Hex("#1E4E79"), "PC"
+	case "chatbox":
+		if p.Dark {
+			return mygostyle.RGBA(34, 139, 230, 0.18), mygostyle.Hex("#60A5FA"), "CH"
+		}
+		return mygostyle.RGBA(34, 139, 230, 0.12), mygostyle.Hex("#1D4ED8"), "CH"
+	case "cherry_studio":
+		if p.Dark {
+			return mygostyle.RGBA(234, 94, 93, 0.18), mygostyle.Hex("#FB7185"), "CS"
+		}
+		return mygostyle.RGBA(234, 94, 93, 0.12), mygostyle.Hex("#BE123C"), "CS"
+	case "tabby":
+		if p.Dark {
+			return mygostyle.RGBA(217, 138, 60, 0.18), mygostyle.Hex("#FBBF24"), "TB"
+		}
+		return mygostyle.RGBA(179, 101, 34, 0.12), mygostyle.Hex("#B45309"), "TB"
+	case "twinny":
+		if p.Dark {
+			return mygostyle.RGBA(167, 139, 250, 0.16), mygostyle.Hex("#C4B5FD"), "TW"
+		}
+		return mygostyle.RGBA(109, 40, 217, 0.11), mygostyle.Hex("#6D28D9"), "TW"
+	case "ante":
+		if p.Dark {
+			return mygostyle.RGBA(234, 85, 24, 0.18), mygostyle.Hex("#FB923C"), "AT"
+		}
+		return mygostyle.RGBA(234, 85, 24, 0.12), mygostyle.Hex("#C2410C"), "AT"
+	case "claurst":
+		if p.Dark {
+			return mygostyle.RGBA(222, 93, 53, 0.18), mygostyle.Hex("#FB923C"), "CT"
+		}
+		return mygostyle.RGBA(222, 93, 53, 0.12), mygostyle.Hex("#C2410C"), "CT"
+	case "claw_code":
+		if p.Dark {
+			return mygostyle.RGBA(239, 68, 68, 0.18), mygostyle.Hex("#F87171"), "CK"
+		}
+		return mygostyle.RGBA(239, 68, 68, 0.12), mygostyle.Hex("#DC2626"), "CK"
+	case "every_code":
+		if p.Dark {
+			return mygostyle.RGBA(236, 72, 153, 0.18), mygostyle.Hex("#F472B6"), "EC"
+		}
+		return mygostyle.RGBA(236, 72, 153, 0.12), mygostyle.Hex("#BE185D"), "EC"
+	case "codewhale":
+		if p.Dark {
+			return mygostyle.RGBA(96, 165, 250, 0.16), mygostyle.Hex("#60A5FA"), "CW"
+		}
+		return mygostyle.RGBA(20, 35, 82, 0.12), mygostyle.Hex("#1E3A8A"), "CW"
+	case "gptme":
+		if p.Dark {
+			return mygostyle.RGBA(148, 163, 184, 0.18), mygostyle.Hex("#CBD5E1"), "GM"
+		}
+		return mygostyle.RGBA(0, 41, 56, 0.12), mygostyle.Hex("#0F4C5C"), "GM"
+	case "nanocoder":
+		if p.Dark {
+			return mygostyle.RGBA(129, 140, 248, 0.16), mygostyle.Hex("#A5B4FC"), "NR"
+		}
+		return mygostyle.RGBA(79, 70, 229, 0.11), mygostyle.Hex("#4338CA"), "NR"
+	case "jcode":
+		if p.Dark {
+			return mygostyle.RGBA(148, 163, 184, 0.18), mygostyle.Hex("#E2E8F0"), "JC"
+		}
+		return mygostyle.RGBA(51, 65, 85, 0.12), mygostyle.Hex("#334155"), "JC"
+	case "fx":
+		if p.Dark {
+			return mygostyle.RGBA(226, 232, 240, 0.16), mygostyle.Hex("#F1F5F9"), "FX"
+		}
+		return mygostyle.RGBA(15, 23, 42, 0.11), mygostyle.Hex("#0F172A"), "FX"
 	default:
 		label := strings.ToUpper(strings.TrimSpace(agentID))
 		if len(label) > 2 {

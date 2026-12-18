@@ -14,6 +14,7 @@ var (
 	overlayRevSig  *ui.Signal[uint64]
 	chromeRev      Rev
 	queryRev       Rev
+	batchMu        sync.Mutex
 	batchDepth     int
 	batchPending   bool
 	batchScoped    bool
@@ -59,14 +60,17 @@ func (r *Rev) Bump() {
 	if r == nil {
 		return
 	}
+	batchMu.Lock()
 	if batchDepth > 0 {
 		batchScoped = true
 		if pendingRevs == nil {
 			pendingRevs = make(map[*Rev]struct{}, 4)
 		}
 		pendingRevs[r] = struct{}{}
+		batchMu.Unlock()
 		return
 	}
+	batchMu.Unlock()
 	sig := r.Signal()
 	sig.Set(sig.Peek() + 1)
 	bumpOverlayWake()
@@ -149,20 +153,26 @@ func TrackQuery() { queryRev.Track() }
 // MarkScopedUpdate informs an enclosing RunCoalescedUI batch that native ui.Signal writes
 // already notified exact subscribers, suppressing a redundant global UIRev bump.
 func MarkScopedUpdate() {
+	batchMu.Lock()
 	if batchDepth > 0 {
 		batchScoped = true
+		batchMu.Unlock()
 		return
 	}
+	batchMu.Unlock()
 	bumpOverlayWake()
 }
 
 // BumpUI increments the shared global revision signal (must be called on the UI thread).
 // Inside BatchUI, multiple calls are coalesced into a single signal update on outermost exit.
 func BumpUI() {
+	batchMu.Lock()
 	if batchDepth > 0 {
 		batchPending = true
+		batchMu.Unlock()
 		return
 	}
+	batchMu.Unlock()
 	sig := UIRev()
 	sig.Set(sig.Peek() + 1)
 	bumpOverlayWake()
@@ -174,27 +184,36 @@ func BatchUI(fn func()) {
 	if fn == nil {
 		return
 	}
+	batchMu.Lock()
 	batchDepth++
+	batchMu.Unlock()
 	defer func() {
+		batchMu.Lock()
 		batchDepth--
+		var (
+			flushGlobal bool
+			flushScoped bool
+			revs        map[*Rev]struct{}
+		)
 		if batchDepth == 0 {
-			flushGlobal := batchPending
-			flushScoped := batchScoped
+			flushGlobal = batchPending
+			flushScoped = batchScoped
 			batchPending = false
 			batchScoped = false
-			revs := pendingRevs
+			revs = pendingRevs
 			pendingRevs = nil
-			for r := range revs {
-				sig := r.Signal()
-				sig.Set(sig.Peek() + 1)
-			}
-			if flushGlobal {
-				sig := UIRev()
-				sig.Set(sig.Peek() + 1)
-			}
-			if flushGlobal || flushScoped || len(revs) > 0 {
-				bumpOverlayWake()
-			}
+		}
+		batchMu.Unlock()
+		for r := range revs {
+			sig := r.Signal()
+			sig.Set(sig.Peek() + 1)
+		}
+		if flushGlobal {
+			sig := UIRev()
+			sig.Set(sig.Peek() + 1)
+		}
+		if flushGlobal || flushScoped || len(revs) > 0 {
+			bumpOverlayWake()
 		}
 	}()
 	fn()
@@ -208,10 +227,13 @@ func RunCoalescedUI(fn func()) {
 		return
 	}
 	BatchUI(func() {
+		batchMu.Lock()
 		prevScoped := batchScoped
 		prevGlobal := batchPending
 		batchScoped = false
+		batchMu.Unlock()
 		fn()
+		batchMu.Lock()
 		if !batchScoped && !batchPending {
 			batchPending = true
 		} else if prevGlobal {
@@ -220,6 +242,7 @@ func RunCoalescedUI(fn func()) {
 		if prevScoped {
 			batchScoped = true
 		}
+		batchMu.Unlock()
 	})
 }
 

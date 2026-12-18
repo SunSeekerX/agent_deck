@@ -113,6 +113,13 @@ func UniqueManagedWorkspacePath(workspacesDir, name string) string {
 
 // DefaultFolderDisplayName 返回目录路径对应的默认显示名
 func DefaultFolderDisplayName(absPath string) string {
+	if hid, rp, ok := ParseRemoteSSHURI(absPath); ok {
+		base := RemoteSSHBaseName(BuildRemoteSSHURI(hid, rp))
+		if base == "" || base == "/" {
+			return hid + ":/"
+		}
+		return hid + ":" + base
+	}
 	clean := normalizeDisplayPath(absPath)
 	if clean == "" {
 		return ""
@@ -181,7 +188,11 @@ func ParseWorkspaceDocumentContent(wsFilePath, baseDir, raw string) (WorkspaceDo
 		}
 		var strPath string
 		if err := json.Unmarshal(rawItem, &strPath); err == nil {
-			entryPath = strings.TrimSpace(strPath)
+			if IsRemoteSSHURI(strPath) {
+				entryPath = strPath
+			} else {
+				entryPath = strings.TrimSpace(strPath)
+			}
 		} else {
 			var obj struct {
 				Path   string `json:"path"`
@@ -192,7 +203,11 @@ func ParseWorkspaceDocumentContent(wsFilePath, baseDir, raw string) (WorkspaceDo
 			if uerr := json.Unmarshal(rawItem, &obj); uerr != nil {
 				return WorkspaceDocument{}, nil, fmt.Errorf("invalid folders[%d]: %w", index, uerr)
 			}
-			entryPath = strings.TrimSpace(obj.Path)
+			if IsRemoteSSHURI(obj.Path) {
+				entryPath = obj.Path
+			} else {
+				entryPath = strings.TrimSpace(obj.Path)
+			}
 			if entryPath == "" && strings.TrimSpace(obj.URI) != "" {
 				entryPath = resolveURIPath(obj.URI)
 			}
@@ -202,7 +217,17 @@ func ParseWorkspaceDocumentContent(wsFilePath, baseDir, raw string) (WorkspaceDo
 		if entryPath == "" {
 			return WorkspaceDocument{}, nil, fmt.Errorf("folders[%d] requires a non-empty path or uri", index)
 		}
-		absPath := resolveWorkspaceFolderPath(baseDir, entryPath)
+		var absPath string
+		var sshHostID, sshRemotePath string
+		isRemoteSSH := false
+		if hid, rp, ok := ParseRemoteSSHURI(entryPath); ok {
+			isRemoteSSH = true
+			sshHostID = hid
+			sshRemotePath = rp
+			absPath = BuildRemoteSSHURI(hid, rp)
+		} else {
+			absPath = resolveWorkspaceFolderPath(baseDir, entryPath)
+		}
 		normKey := canonicalPathKey(absPath)
 		if normKey == "" || seen[normKey] {
 			continue
@@ -218,14 +243,20 @@ func ParseWorkspaceDocumentContent(wsFilePath, baseDir, raw string) (WorkspaceDo
 			Name:   entryName,
 			Pinned: entryPinned,
 		})
-		folders = append(folders, WorkspaceFolder{
+		wf := WorkspaceFolder{
 			ID:            FolderIDForPath(absPath),
 			Name:          displayName,
 			Path:          absPath,
 			Source:        "deck_workspace",
 			WorkspaceFile: wsFilePath,
 			Pinned:        entryPinned,
-		})
+		}
+		if isRemoteSSH {
+			wf.Source = "ssh"
+			wf.HostID = sshHostID
+			wf.RemotePath = sshRemotePath
+		}
+		folders = append(folders, wf)
 	}
 	return doc, folders, nil
 }
@@ -326,6 +357,9 @@ func ExportVSCodeWorkspaceAtomic(wsFilePath string, folders []WorkspaceFolder) e
 // FormatWorkspaceFolderPath 智能选择相对路径或规范绝对路径：
 // 与工作区文件同盘且位于同级或子目录内时保存简洁相对路径，跨盘、父级以外或系统目录保存规范绝对路径。
 func FormatWorkspaceFolderPath(baseDir, targetPath string) string {
+	if hid, rp, ok := ParseRemoteSSHURI(targetPath); ok {
+		return BuildRemoteSSHURI(hid, rp)
+	}
 	cleanTarget := normalizeDisplayPath(targetPath)
 	cleanBase := normalizeDisplayPath(baseDir)
 	if cleanTarget == "" {
@@ -405,6 +439,9 @@ func toPortableSlash(p string) string {
 }
 
 func normalizeDisplayPath(p string) string {
+	if hid, rp, ok := ParseRemoteSSHURI(p); ok {
+		return BuildRemoteSSHURI(hid, rp)
+	}
 	trimmed := strings.TrimSpace(p)
 	if trimmed == "" {
 		return ""

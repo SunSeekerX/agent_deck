@@ -38,6 +38,7 @@ type Module struct {
 
 	noteModal   accountNoteModalState
 	switchGuard accountSwitchGuardModalState
+	envSync     accountEnvSyncModalState
 	vaultCrypto vaultCryptoModalState
 
 	// 按子域拆分的细粒度响应式版本号
@@ -46,6 +47,7 @@ type Module struct {
 
 	unsubAgents func()
 	unsubConfig func()
+	unsubRelock func()
 }
 
 func (m *Module) bumpList() {
@@ -115,11 +117,16 @@ func (m *Module) Init(h host.HostContext) error {
 			}
 			m.bumpList()
 		})
+		m.unsubRelock = uistore.Subscribe(bus, func(host.PrivacyRelockEvent) { m.relockPrivacy() })
 		m.unsubConfig = uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
 			if m.host != nil {
 				m.privacyMask = m.host.Config().PrivacyMask
 			}
+			if m.privacyMask {
+				m.vaultCrypto.ShowPass = false
+			}
 			m.bumpList()
+			m.bumpModal()
 		})
 	}
 	return nil
@@ -175,11 +182,29 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 			if !m.vaultCrypto.Open || m.vaultCrypto.Busy {
 				return false
 			}
+			m.vaultCrypto.ShowPass = false
 			m.vaultCrypto.Open = false
 			m.bumpModal()
 			return true
 		},
 		Render: m.renderVaultCryptoModal,
+	})
+	stack.Register(host.OverlaySpec{
+		ID:    "accounts_env_sync_modal",
+		Kind:  uistore.OverlayModal,
+		Order: 35,
+		IsOpen: func() bool {
+			return m.envSync.Open
+		},
+		OnEscape: func() bool {
+			if !m.envSync.Open || m.envSync.Busy {
+				return false
+			}
+			m.envSync.Open = false
+			m.bumpModal()
+			return true
+		},
+		Render: m.renderAccountEnvSyncModal,
 	})
 }
 
@@ -191,7 +216,14 @@ func (m *Module) OnEnter() {
 }
 
 // OnLeave 离开账号页时回调
-func (m *Module) OnLeave() {}
+func (m *Module) OnLeave() { m.relockPrivacy() }
+
+func (m *Module) relockPrivacy() {
+	if m.vaultCrypto.ShowPass {
+		m.vaultCrypto.ShowPass = false
+		m.bumpModal()
+	}
+}
 
 // BeforeQuit 账号管理无阻塞性未保存草稿
 func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker { return nil }
@@ -201,6 +233,10 @@ func (m *Module) Shutdown(_ context.Context) error {
 	if m.unsubAgents != nil {
 		m.unsubAgents()
 		m.unsubAgents = nil
+	}
+	if m.unsubRelock != nil {
+		m.unsubRelock()
+		m.unsubRelock = nil
 	}
 	if m.unsubConfig != nil {
 		m.unsubConfig()

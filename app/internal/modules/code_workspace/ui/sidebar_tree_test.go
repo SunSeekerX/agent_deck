@@ -8,13 +8,36 @@ import (
 	"time"
 
 	"agent_deck/internal/core/uikit"
-	"agent_deck/internal/core/updater"
 	termkit "agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/i18n"
 	codews "agent_deck/internal/modules/code_workspace"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
+
+func TestSidebarDrvFSNameKeepsOriginalSelection(t *testing.T) {
+	m, _ := newTestCodeWSModule(t, false)
+	dir := t.TempDir()
+	name := "D\uf03a\uf05csrc\uf05cmain.go"
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("package main"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	folder := codews.WorkspaceFolder{ID: "dir", Path: dir, Name: "project"}
+	m.codeWS.Data.Folders = []codews.WorkspaceFolder{folder}
+	row := sidebarTreeRow{Folder: folder, Entry: codews.DirEntry{Name: name, Path: path}}
+	tt := ui.NewTester(func() {
+		m.renderVirtualizedFileRow(uikit.PaletteFor(true), row, folder.ID, dir)
+	}, 270, 64)
+	tt.Frame()
+	if err := tt.Click(`D:\src\main.go`); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if got := m.codeWS.TreeSelectedPath; got != path {
+		t.Fatalf("selected %q, expected original file %q", got, path)
+	}
+}
 
 func TestDockSubProjectScopeSwitchMemoryAndEmptyLaunch(t *testing.T) {
 	m, _ := newTestCodeWSModule(t, false)
@@ -174,8 +197,9 @@ func TestDockSubProjectScopeSwitchMemoryAndEmptyLaunch(t *testing.T) {
 		})
 	}, 1360, 820)
 	tt.Frame()
-	if rect, ok := tt.Find(updater.DisplayVersion()); !ok || rect.W <= 0 || rect.H <= 0 {
-		t.Fatalf("top-left sidebar version badge %q not visible: ok=%v rect=%+v", updater.DisplayVersion(), ok, rect)
+	// 工作台侧栏顶部已替换为工作区切换与排序功能区（版本号常驻于底部状态栏与关于页）
+	if rect, ok := tt.Find(i18n.T("t_codews_default_ws_name")); !ok || rect.W <= 0 || rect.H <= 0 || rect.Y > 48 {
+		t.Fatalf("top-left workspace switcher header not visible: ok=%v rect=%+v", ok, rect)
 	}
 	m.setActiveSubDir("f_ssx", elseDir)
 	tt.Frame()

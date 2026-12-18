@@ -450,9 +450,19 @@ func (ae *AttributionEngine) expandWinVars(p string) string {
 	return out
 }
 
+func isNTFSVolumeFS(fileSystem string) bool {
+	fs := strings.TrimSpace(fileSystem)
+	return fs == "" || strings.EqualFold(fs, "NTFS")
+}
+
 // ApplyToTree 使用前缀树状态机单次 DFS 完成 50 万+ 目录的毫秒级软件归属打标（零 FullPath 拼接、零 O(N*M) 线性扫描）
 func (ae *AttributionEngine) ApplyToTree(tree *ScanTree) {
-	if ae == nil || tree == nil || len(tree.Nodes) == 0 {
+	if ae == nil || tree == nil {
+		return
+	}
+	tree.Lock()
+	defer tree.Unlock()
+	if len(tree.Nodes) == 0 {
 		return
 	}
 	tree.Revision++
@@ -464,6 +474,7 @@ func (ae *AttributionEngine) ApplyToTree(tree *ScanTree) {
 	}
 
 	const minFileHeuristicBytes = 8 * 1024 * 1024
+	allowNTFSMeta := ae.osKind == "windows" && isNTFSVolumeFS(tree.Target.FileSystem)
 
 	type installCheck struct {
 		installed bool
@@ -496,6 +507,7 @@ func (ae *AttributionEngine) ApplyToTree(tree *ScanTree) {
 	// containerKind: 0=none, 1=users, 2=users/<name>, 3=users/<name>/appdata, 4=app_container(children are apps!), 5=appdata/local/programs
 	winContState := uint8(0)
 	wslHomeState := uint8(0) // 0=none, 1=/home (next seg is user)
+	recycleDepth := uint8(0) // 0=外部, 1=位于 $Recycle.Bin 下(SID 层), 2=位于 $Recycle.Bin\S-1-5-* 下($R/$I 层), 3=更深内部
 
 	stepAllBytes := func(states []*pathTrieNode, seg []byte, curDepth int, wslHome uint8) ([]*pathTrieNode, uint8) {
 		var next []*pathTrieNode
@@ -561,6 +573,7 @@ func (ae *AttributionEngine) ApplyToTree(tree *ScanTree) {
 		rsb := []byte(rs)
 		curStates, wslHomeState = stepAllBytes(curStates, rsb, depth, wslHomeState)
 		winContState = nextWinContainerBytes(winContState, rsb, depth)
+		recycleDepth = nextRecycleDepthBytes(ae.osKind, recycleDepth, rsb, depth)
 		depth++
 	}
 	_ = initStepBuf
@@ -592,8 +605,8 @@ func (ae *AttributionEngine) ApplyToTree(tree *ScanTree) {
 		return []byte(strings.ToLower(string(b)))
 	}
 
-	var walk func(idx uint32, states []*pathTrieNode, curDepth int, winCont, wslHome uint8)
-	walk = func(idx uint32, states []*pathTrieNode, curDepth int, winCont, wslHome uint8) {
+	var walk func(idx uint32, states []*pathTrieNode, curDepth int, winCont, wslHome, recDepth uint8)
+	walk = func(idx uint32, states []*pathTrieNode, curDepth int, winCont, wslHome, recDepth uint8) {
 		nd := &nodes[idx]
 		if nd.Flags&FlagDeleted != 0 {
 			return
@@ -603,6 +616,7 @@ func (ae *AttributionEngine) ApplyToTree(tree *ScanTree) {
 		nextStates := states
 		nextWinCont := winCont
 		nextWSLHome := wslHome
+		nextRecDepth := recDepth
 		if idx > 0 {
 			nb := tree.NodeNameBytes(idx)
 			var seg []byte
@@ -622,7 +636,13 @@ func (ae *AttributionEngine) ApplyToTree(tree *ScanTree) {
 			// 1. 前缀树命中（含三层规则 + Agent 注册表 + 本机软件安装目录精确路径）
 			var best *compiledRule
 			for _, st := range nextStates {
-				if st.match != nil && (best == nil || st.match.prio > best.prio) {
+				if st.match == nil {
+					continue
+				}
+				if !allowNTFSMeta && st.match.rule.AppID == "ntfs_meta" {
+					continue
+				}
+				if best == nil || st.match.prio > best.prio {
 					best = st.match
 				}
 			}
@@ -647,7 +667,17 @@ func (ae *AttributionEngine) ApplyToTree(tree *ScanTree) {
 					}
 				}
 				matched = true
-			} else if isDir {
+			} else if allowNTFSMeta && nd.Flags&FlagMetadata != 0 {
+				// 1.5 未被精确规则命中的 NTFS 内核元文件兜底归属，确保系统锁与说明全覆盖
+				matchedAttr = ntfsFallbackMetadataAttribution()
+				matched = true
+			} else if recDepth == 1 || recDepth == 2 {
+				if recAttr, ok := matchRecycleBinChildAttr(string(seg), isDir, recDepth); ok {
+					matchedAttr = recAttr
+					matched = true
+				}
+			}
+			if !matched && isDir {
 				// 2. 通用工程目录名启发式（零堆分配 O(1) 查表）
 				segLow := seg
 				if ae.osKind != "windows" {
@@ -678,13 +708,17 @@ func (ae *AttributionEngine) ApplyToTree(tree *ScanTree) {
 						matched = true
 					}
 				}
-			} else {
-				// 4. 大文件扩展名特征匹配（仅针对 >= 8 MB 文件，零堆分配查表）
-				if dot := lastByteIndex(nb, '.'); dot >= 0 && dot < len(nb)-1 {
-					extLow := toLowerASCIIBytes(nb[dot:])
-					if cr, ok := ae.fileExts[string(extLow)]; ok {
-						matchedAttr = buildAttrFromCompiled(cr)
-						matched = true
+			} else if !matched {
+				// 4. 大文件扩展名特征匹配（仅针对 >= 8 MB 文件或卷根目录直接子文件，与浏览模式 MatchSinglePath 严格一致）
+				fileSize := maxInt64(nd.AllocSize, nd.LogicalSize)
+				isVolumeRootChild := (ae.osKind == "windows" && curDepth <= 1) || (ae.osKind != "windows" && curDepth == 0)
+				if fileSize >= minFileHeuristicBytes || isVolumeRootChild {
+					if dot := lastByteIndex(nb, '.'); dot >= 0 && dot < len(nb)-1 {
+						extLow := toLowerASCIIBytes(nb[dot:])
+						if cr, ok := ae.fileExts[string(extLow)]; ok {
+							matchedAttr = buildAttrFromCompiled(cr)
+							matched = true
+						}
 					}
 				}
 			}
@@ -701,6 +735,7 @@ func (ae *AttributionEngine) ApplyToTree(tree *ScanTree) {
 			} else {
 				nextWinCont = 0
 			}
+			nextRecDepth = nextRecycleDepthBytes(ae.osKind, recDepth, seg, curDepth)
 			curDepth++
 		}
 
@@ -711,21 +746,142 @@ func (ae *AttributionEngine) ApplyToTree(tree *ScanTree) {
 					continue
 				}
 				if cnd.Flags&FlagDir != 0 {
-					walk(ch, nextStates, curDepth, nextWinCont, nextWSLHome)
+					walk(ch, nextStates, curDepth, nextWinCont, nextWSLHome, nextRecDepth)
 				} else {
-					sz := cnd.AllocSize
-					if sz <= 0 {
-						sz = cnd.LogicalSize
-					}
-					if idx == 0 || sz >= minFileHeuristicBytes {
-						walk(ch, nextStates, curDepth, nextWinCont, nextWSLHome)
+					sz := maxInt64(cnd.AllocSize, cnd.LogicalSize)
+					if idx == 0 || sz >= minFileHeuristicBytes || len(nextStates) > 0 || (allowNTFSMeta && cnd.Flags&FlagMetadata != 0) || nextRecDepth == 1 || nextRecDepth == 2 {
+						walk(ch, nextStates, curDepth, nextWinCont, nextWSLHome, nextRecDepth)
 					}
 				}
 			}
 		}
 	}
-	walk(0, curStates, depth, winContState, wslHomeState)
+	walk(0, curStates, depth, winContState, wslHomeState, recycleDepth)
 	tree.RefreshAttributionDerived()
+}
+
+func nextRecycleDepthBytes(osKind string, prev uint8, segLower []byte, curDepth int) uint8 {
+	if osKind != "windows" {
+		return 0
+	}
+	if curDepth == 1 && string(segLower) == "$recycle.bin" {
+		return 1
+	}
+	switch prev {
+	case 1:
+		if isWindowsSIDFolderName(string(segLower)) {
+			return 2
+		}
+		return 0
+	case 2:
+		return 3
+	case 3:
+		return 3
+	default:
+		return 0
+	}
+}
+
+func ntfsFallbackMetadataAttribution() Attribution {
+	return Attribution{
+		RuleID:   "ntfs_metadata_generic",
+		AppID:    "ntfs_meta",
+		AppName:  "NTFS File System",
+		AppNames: map[string]string{"zh-Hans": "NTFS 文件系统", "en": "NTFS File System"},
+		Vendor:   "Microsoft",
+		Category: "system",
+		IconID:   "windows",
+		Role:     RoleSystem,
+		Safety:   SafetySystem,
+		Note:     "NTFS internal filesystem metadata protected by the Windows kernel. Cannot be deleted.",
+		Notes: map[string]string{
+			"zh-Hans": "NTFS 内部文件系统元数据，由 Windows 内核保护管理，不可手动删除。",
+			"en":      "NTFS internal filesystem metadata protected by the Windows kernel. Cannot be deleted.",
+		},
+		Source: "builtin",
+	}
+}
+
+func matchRecycleBinChildAttr(segLow string, isDir bool, recDepth uint8) (Attribution, bool) {
+	if recDepth == 1 && isDir && isWindowsSIDFolderName(segLow) {
+		return Attribution{
+			RuleID:   "win_recycle_bin_sid",
+			AppID:    "windows_os",
+			AppName:  "Windows OS",
+			AppNames: map[string]string{"zh-Hans": "Windows 回收站", "en": "Windows Recycle Bin"},
+			Vendor:   "Microsoft",
+			Category: "system",
+			IconID:   "windows",
+			Role:     RoleTemp,
+			Safety:   SafetySafe,
+			Note:     "Per-user Windows Recycle Bin partition (SID folder). Safe to empty if deleted files are no longer needed.",
+			Notes: map[string]string{
+				"zh-Hans": "Windows 回收站按用户 SID 划分的存储分区，确认无需还原已删文件后可安全清理。",
+				"en":      "Per-user Windows Recycle Bin partition (SID folder). Safe to empty if deleted files are no longer needed.",
+			},
+			Source: "builtin",
+		}, true
+	}
+	if recDepth == 2 {
+		if !isDir && isRecycleBinItemName(segLow, 'i') {
+			return Attribution{
+				RuleID:   "win_recycle_bin_info",
+				AppID:    "windows_os",
+				AppName:  "Windows OS",
+				AppNames: map[string]string{"zh-Hans": "回收站索引元数据", "en": "Recycle Bin Metadata"},
+				Vendor:   "Microsoft",
+				Category: "system",
+				IconID:   "windows",
+				Role:     RoleSystem,
+				Safety:   SafetyCaution,
+				Note:     "Windows Recycle Bin metadata ($I) storing original path and deletion time of its paired $R item. Deleting $I alone prevents normal restoration; delete it together with the paired $R item.",
+				Notes: map[string]string{
+					"zh-Hans": "Windows 回收站索引元数据（$I），记录配对 $R 项的原路径与删除时间。单独删除 $I 会导致对应文件无法正常还原，建议与配对 $R 一并删除。",
+					"en":      "Windows Recycle Bin metadata ($I) storing original path and deletion time of its paired $R item. Deleting $I alone prevents normal restoration; delete it together with the paired $R item.",
+				},
+				Source: "builtin",
+			}, true
+		}
+		if isRecycleBinItemName(segLow, 'r') {
+			return Attribution{
+				RuleID:   "win_recycle_bin_payload",
+				AppID:    "windows_os",
+				AppName:  "Windows OS",
+				AppNames: map[string]string{"zh-Hans": "回收站已删项目", "en": "Recycled Item"},
+				Vendor:   "Microsoft",
+				Category: "system",
+				IconID:   "windows",
+				Role:     RoleTemp,
+				Safety:   SafetySafe,
+				Note:     "Deleted file or folder stored in the Windows Recycle Bin ($R). Permanently delete (together with its paired $I metadata) or empty Recycle Bin to reclaim space.",
+				Notes: map[string]string{
+					"zh-Hans": "已移入 Windows 回收站的原始文件或目录实体（$R），确认无需还原后可连同配对 $I 索引一并永久删除或清空回收站释放空间。",
+					"en":      "Deleted file or folder stored in the Windows Recycle Bin ($R). Permanently delete (together with its paired $I metadata) or empty Recycle Bin to reclaim space.",
+				},
+				Source: "builtin",
+			}, true
+		}
+		if !isDir && segLow == "desktop.ini" {
+			return Attribution{
+				RuleID:   "win_recycle_bin_desktop_ini",
+				AppID:    "windows_os",
+				AppName:  "Windows OS",
+				AppNames: map[string]string{"zh-Hans": "Windows 回收站", "en": "Windows Recycle Bin"},
+				Vendor:   "Microsoft",
+				Category: "system",
+				IconID:   "windows",
+				Role:     RoleSystem,
+				Safety:   SafetyCaution,
+				Note:     "Windows Recycle Bin folder display metadata.",
+				Notes: map[string]string{
+					"zh-Hans": "Windows 回收站文件夹视图配置元数据，建议保留。",
+					"en":      "Windows Recycle Bin folder display metadata.",
+				},
+				Source: "builtin",
+			}, true
+		}
+	}
+	return Attribution{}, false
 }
 
 func lastByteIndex(b []byte, target byte) int {
@@ -833,9 +989,15 @@ func replaceCaseInsensitive(s, oldSub, newSub string) string {
 
 // MatchSinglePath 对单条绝对路径执行与全盘树完全一致的四层前缀树软件归属匹配（用于实时文件管理模式，微秒级）
 func (ae *AttributionEngine) MatchSinglePath(fullPath string, isDir bool, sizeBytes int64) *Attribution {
+	return ae.MatchSinglePathForFS(fullPath, isDir, sizeBytes, "")
+}
+
+// MatchSinglePathForFS 结合卷文件系统类型执行四层前缀树软件归属匹配（exFAT/FAT32 等非 NTFS 卷不将同名 $MFT 误锁为 NTFS 元数据）。
+func (ae *AttributionEngine) MatchSinglePathForFS(fullPath string, isDir bool, sizeBytes int64, fileSystem string) *Attribution {
 	if ae == nil || strings.TrimSpace(fullPath) == "" {
 		return nil
 	}
+	allowNTFSMeta := ae.osKind == "windows" && isNTFSVolumeFS(fileSystem)
 	var segs []string
 	if ae.osKind == "wsl" {
 		segs = splitCleanSegments(fullPath, '/')
@@ -927,7 +1089,13 @@ func (ae *AttributionEngine) MatchSinglePath(fullPath string, isDir bool, sizeBy
 
 	var best *compiledRule
 	for _, st := range states {
-		if st.match != nil && (best == nil || st.match.prio > best.prio) {
+		if st.match == nil {
+			continue
+		}
+		if !allowNTFSMeta && st.match.rule.AppID == "ntfs_meta" {
+			continue
+		}
+		if best == nil || st.match.prio > best.prio {
 			best = st.match
 		}
 	}
@@ -953,6 +1121,19 @@ func (ae *AttributionEngine) MatchSinglePath(fullPath string, isDir bool, sizeBy
 
 	lastSeg := segs[len(segs)-1]
 	lastLow := strings.ToLower(lastSeg)
+	if ae.osKind == "windows" && len(segs) >= 3 && segs[1] == "$recycle.bin" {
+		recDepth := uint8(0)
+		if len(segs) == 3 {
+			recDepth = 1
+		} else if len(segs) == 4 && isWindowsSIDFolderName(segs[2]) {
+			recDepth = 2
+		}
+		if recDepth > 0 {
+			if recAttr, ok := matchRecycleBinChildAttr(lastLow, isDir, recDepth); ok {
+				return &recAttr
+			}
+		}
+	}
 	if isDir {
 		if cr, ok := ae.dirNames[lastLow]; ok {
 			attr := buildAttrFromCompiled(cr)
@@ -982,7 +1163,8 @@ func (ae *AttributionEngine) MatchSinglePath(fullPath string, isDir bool, sizeBy
 	}
 
 	const minFileHeuristicBytes = 8 * 1024 * 1024
-	if sizeBytes >= minFileHeuristicBytes || len(segs) <= 2 {
+	isVolumeRootChild := (ae.osKind == "windows" && len(segs) <= 2) || (ae.osKind != "windows" && len(segs) <= 1)
+	if sizeBytes >= minFileHeuristicBytes || isVolumeRootChild {
 		if dot := strings.LastIndexByte(lastLow, '.'); dot >= 0 && dot < len(lastLow)-1 {
 			if cr, ok := ae.fileExts[lastLow[dot:]]; ok {
 				attr := buildAttrFromCompiled(cr)

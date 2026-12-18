@@ -77,7 +77,7 @@ func (a *App) renderTopBarDevNetworkPill() {
 		p := a.currentPalette(ui.Current())
 		lbl := i18n.Tf("t_devnet_pill_count", i18n.Args{"total": k.total})
 		if k.errs > 0 { lbl = i18n.Tf("t_devnet_pill_count_err", i18n.Args{"total": k.total, "errors": k.errs}) }
-		renderBarPill(p, false, "topbar_dev_net", lbl, i18n.T("t_devnet_pill_tooltip"), pick(!k.rec, p.TextMuted, pick(k.errs > 0, p.Danger, p.Cyan)), pick(k.open, p.AccentSoft, pick(k.errs > 0, p.DangerSoft, s.Transparent)), pick(k.open, p.AccentBorder, pick(k.errs > 0, p.Danger.Alpha(0.35), s.Transparent)), pick(k.open, p.Accent, pick(k.errs > 0, p.Danger, p.TextSecondary)), nil, "", func() { a.devNet.open = !a.devNet.open })
+		uikit.RenderBarPill(p, false, "topbar_dev_net", lbl, i18n.T("t_devnet_pill_tooltip"), pick(!k.rec, p.TextMuted, pick(k.errs > 0, p.Danger, p.Cyan)), pick(k.open, p.AccentSoft, pick(k.errs > 0, p.DangerSoft, s.Transparent)), pick(k.open, p.AccentBorder, pick(k.errs > 0, p.Danger.Alpha(0.35), s.Transparent)), pick(k.open, p.Accent, pick(k.errs > 0, p.Danger, p.TextSecondary)), nil, "", func() { a.devNet.open = !a.devNet.open })
 	})
 }
 

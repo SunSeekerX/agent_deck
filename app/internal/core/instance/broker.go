@@ -13,13 +13,15 @@ type Launch struct {
 }
 
 type Broker struct {
-	mu          sync.Mutex
-	handler     func(Launch)
-	pending     []Launch
-	dispatching bool
-	closed      bool
-	stop        func()
-	once        sync.Once
+	mu           sync.Mutex
+	handler      func(Launch)
+	pending      []Launch
+	dispatching  bool
+	closed       bool
+	stopPipe     func()
+	stop         func()
+	stopPipeOnce sync.Once
+	once         sync.Once
 }
 
 // SetHandler drains launches received while the main window was being initialized.
@@ -93,10 +95,28 @@ func (b *Broker) dispatch() {
 	}
 }
 
+// StopAccepting closes the launch IPC pipe while keeping the single-instance
+// mutex held until Close() runs at process exit.
+func (b *Broker) StopAccepting() {
+	if b == nil {
+		return
+	}
+	b.stopPipeOnce.Do(func() {
+		b.mu.Lock()
+		b.pending = nil
+		b.handler = nil
+		b.mu.Unlock()
+		if b.stopPipe != nil {
+			b.stopPipe()
+		}
+	})
+}
+
 func (b *Broker) Close() {
 	if b == nil {
 		return
 	}
+	b.StopAccepting()
 	b.once.Do(func() {
 		b.mu.Lock()
 		b.closed = true

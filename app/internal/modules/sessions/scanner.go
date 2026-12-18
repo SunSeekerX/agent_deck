@@ -121,7 +121,7 @@ func (c *scanCache) hit(env envscan.Environment, path string, size, mtimeMs int6
 	if m.SourceSize != size || m.SourceMtime != mtimeMs {
 		return SessionMeta{}, false
 	}
-	if m.MetaVersion > 0 && m.MetaVersion < CurrentSessionMetaVersion {
+	if m.MetaVersion > 0 && m.MetaVersion < requiredSessionMetaVersion(m.AgentID) {
 		return SessionMeta{}, false
 	}
 	normalizeCachedMeta(env, &m)
@@ -194,6 +194,13 @@ func normalizeCachedMeta(env envscan.Environment, m *SessionMeta) {
 	}
 	// 始终按最新安全规则重建恢复命令，防止旧缓存绕过 Kiro/Shell 转义/WSL 路径修复
 	m.ResumeCommand = BuildSafeResumeCommand(env, *m)
+}
+
+func requiredSessionMetaVersion(agentID string) int {
+	if agentID == "kimi" {
+		return max(CurrentSessionMetaVersion, 4)
+	}
+	return CurrentSessionMetaVersion
 }
 
 func normalizeCachePath(p string) string {
@@ -460,6 +467,11 @@ func DeleteSession(meta SessionMeta) error {
 	}
 
 	switch meta.AgentID {
+	case "kimi", "dsh", "mistral_vibe":
+		if !isOriginalRecordPath(absPath, resolvedPath) {
+			return ownershipError()
+		}
+		return deleteSessionRecords(meta, absPath)
 	case claudeAgentID:
 		// 同步清理同名的 Claude 会话附属目录（如 tool-results）
 		stem := strings.TrimSuffix(resolvedPath, filepath.Ext(resolvedPath))
@@ -532,7 +544,7 @@ func isAllowedSessionDeletePath(agentID, resolvedPath string) bool {
 		return strings.Contains(norm, "/.gemini/antigravity") && strings.Contains(norm, "/brain/") && strings.Contains(norm, "/.system_generated/logs/") && ext == ".jsonl"
 	case "copilot":
 		return strings.Contains(norm, "/.copilot/session-state/") && filepath.Base(norm) == "events.jsonl"
-	case "cline", "roo":
+	case "cline", "roo", "kilocode":
 		return strings.Contains(norm, "/tasks/") && filepath.Base(norm) == "api_conversation_history.json"
 	case "hermes":
 		return strings.Contains(norm, "/.hermes/sessions/") && ext == ".jsonl"
@@ -541,9 +553,19 @@ func isAllowedSessionDeletePath(agentID, resolvedPath string) bool {
 	case "omp":
 		return strings.Contains(norm, "/.omp/") && strings.Contains(norm, "/sessions/") && ext == ".jsonl"
 	case "kimi":
-		return (strings.Contains(norm, "/.kimi-code/sessions/") || strings.Contains(norm, "/.kimi/sessions/")) && filepath.Base(norm) == "wire.jsonl"
+		base := filepath.Base(norm)
+		return (strings.Contains(norm, "/.kimi-code/sessions/") || strings.Contains(norm, "/.kimi/sessions/")) && (base == "wire.jsonl" || base == "context.jsonl")
 	case "openclaw":
 		return (strings.Contains(norm, "/.openclaw/agents/") || strings.Contains(norm, "/.clawdbot/agents/")) && strings.Contains(norm, "/sessions/") && ext == ".jsonl"
+	case "continue":
+		return strings.Contains(norm, "/.continue/sessions/") && ext == ".json" && filepath.Base(norm) != "sessions.json"
+	case "qwen_code":
+		return strings.Contains(norm, "/.qwen/projects/") && strings.Contains(norm, "/chats/") && ext == ".jsonl"
+	case "mistral_vibe":
+		base := filepath.Base(norm)
+		return strings.Contains(norm, "/.vibe/logs/session/") && (base == "messages.jsonl" || base == "meta.json" || (filepath.Base(filepath.Dir(norm)) == "logs" && vibeLogName.MatchString(base)))
+	case "dsh":
+		return strings.Contains(norm, "/.dsh/sessions/") && dshLogName.MatchString(filepath.Base(norm))
 	default:
 		return false
 	}

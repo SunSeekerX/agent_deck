@@ -216,7 +216,11 @@ func (m *Module) copyToClipboard(label, value string) {
 	if strings.TrimSpace(label) != "" {
 		title = i18n.Tf("t_common_copied_item", i18n.Args{"item": label})
 	}
-	m.toast(title, uikit.TruncateText(val, 68), "success")
+	preview := uikit.TruncateText(val, 68)
+	if m.privacyMask() {
+		preview = i18n.T("t_common_privacy_clipboard_notice")
+	}
+	m.toast(title, preview, "success")
 }
 
 func (m *Module) sessionPort() (host.SessionRuntimePort, bool) {
@@ -659,12 +663,19 @@ func (m *Module) stopArenaComparison() {
 }
 
 func (m *Module) clearArenaConversation() {
-	m.stopArenaComparison()
 	st := m.ensureState()
+	// 与「停止生成」区分：清空对话必须递增 RunSeq，使所有在途流式 chunk、完成与错误回调均被丢弃。
+	st.RunSeq++
+	if st.Cancel != nil {
+		st.Cancel()
+		st.Cancel = nil
+	}
+	st.Running = false
 	st.History = nil
 	st.LastPrompt = ""
 	st.PromptDraft = ""
 	for i := range st.Columns {
+		st.Columns[i].Running = false
 		st.Columns[i].Status = "idle"
 		st.Columns[i].Content = ""
 		st.Columns[i].TTFTMs = 0
@@ -752,6 +763,11 @@ func (m *Module) startArenaComparison() {
 		return
 	}
 
+	runArena := m.runArenaFn
+	if runArena == nil {
+		runArena = chatarena.RunArenaConcurrent
+	}
+
 	go func() {
 		coalescer := newArenaStreamCoalescer(runCols)
 		flushDirty := func() {
@@ -760,22 +776,7 @@ func (m *Module) startArenaComparison() {
 				return
 			}
 			m.updateUI(func() {
-				cur := m.ensureState()
-				if cur.RunSeq != seq {
-					uikit.MarkScopedUpdate()
-					return
-				}
-				for _, snap := range snaps {
-					for i := range cur.Columns {
-						if cur.Columns[i].ID == snap.colID {
-							if cur.Columns[i].Running {
-								cur.Columns[i].Content = snap.content
-							}
-							break
-						}
-					}
-				}
-				m.msgRev.Bump()
+				m.applyArenaStreamFlush(seq, snaps)
 			})
 		}
 
@@ -797,45 +798,14 @@ func (m *Module) startArenaComparison() {
 			}
 		}()
 
-		chatarena.RunArenaConcurrent(ctx, runCols, msgs,
+		runArena(ctx, runCols, msgs,
 			func(colID, chunk string) {
 				coalescer.Append(colID, chunk)
 			},
 			func(resp chatarena.ArenaResponse) {
 				buffered := coalescer.MarkDone(resp.ColumnID)
-				finalContent := resp.Content
-				if finalContent == "" && buffered != "" {
-					finalContent = buffered
-				}
 				m.updateUI(func() {
-					cur := m.ensureState()
-					if cur.RunSeq != seq {
-						uikit.MarkScopedUpdate()
-						return
-					}
-					for i := range cur.Columns {
-						if cur.Columns[i].ID == resp.ColumnID {
-							c := &cur.Columns[i]
-							c.Running = false
-							c.Content = finalContent
-							c.TTFTMs = resp.TTFTMs
-							c.TotalMs = resp.TotalMs
-							c.InputTokens = resp.InputTokens
-							c.OutputTokens = resp.OutputTokens
-							c.EstCostUSD = resp.EstCostUSD
-							c.Error = resp.Error
-							switch {
-							case resp.Canceled:
-								c.Status = "canceled"
-							case resp.Error != "":
-								c.Status = "error"
-							default:
-								c.Status = "done"
-							}
-							break
-						}
-					}
-					m.msgRev.Bump()
+					m.applyArenaColumnResponse(seq, resp, buffered)
 				})
 			},
 		)
@@ -843,21 +813,84 @@ func (m *Module) startArenaComparison() {
 		<-tickerDone
 		flushDirty()
 		m.updateUI(func() {
-			cur := m.ensureState()
-			if cur.RunSeq != seq {
-				uikit.MarkScopedUpdate()
-				return
-			}
-			cur.Running = false
-			if cur.Cancel != nil {
-				cur.Cancel()
-				cur.Cancel = nil
-			}
-			m.composerRev.Bump()
-			m.msgRev.Bump()
-			m.tabRev.Bump()
+			m.applyArenaRunComplete(seq)
 		})
 	}()
+}
+
+func (m *Module) applyArenaStreamFlush(seq uint64, snaps []colStreamSnapshot) {
+	cur := m.ensureState()
+	if cur.RunSeq != seq {
+		uikit.MarkScopedUpdate()
+		return
+	}
+	for _, snap := range snaps {
+		for i := range cur.Columns {
+			if cur.Columns[i].ID == snap.colID {
+				if cur.Columns[i].Running {
+					cur.Columns[i].Content = snap.content
+				}
+				break
+			}
+		}
+	}
+	m.msgRev.Bump()
+}
+
+func (m *Module) applyArenaColumnResponse(seq uint64, resp chatarena.ArenaResponse, buffered string) {
+	cur := m.ensureState()
+	if cur.RunSeq != seq {
+		uikit.MarkScopedUpdate()
+		return
+	}
+	finalContent := resp.Content
+	if finalContent == "" && buffered != "" {
+		finalContent = buffered
+	}
+	for i := range cur.Columns {
+		if cur.Columns[i].ID == resp.ColumnID {
+			c := &cur.Columns[i]
+			wasStopped := !c.Running && c.Status == "canceled"
+			c.Running = false
+			if !wasStopped {
+				c.Content = finalContent
+			} else if finalContent != "" && len(finalContent) > len(c.Content) {
+				c.Content = finalContent
+			}
+			c.TTFTMs = resp.TTFTMs
+			c.TotalMs = resp.TotalMs
+			c.InputTokens = resp.InputTokens
+			c.OutputTokens = resp.OutputTokens
+			c.EstCostUSD = resp.EstCostUSD
+			c.Error = resp.Error
+			switch {
+			case resp.Canceled || wasStopped:
+				c.Status = "canceled"
+			case resp.Error != "":
+				c.Status = "error"
+			default:
+				c.Status = "done"
+			}
+			break
+		}
+	}
+	m.msgRev.Bump()
+}
+
+func (m *Module) applyArenaRunComplete(seq uint64) {
+	cur := m.ensureState()
+	if cur.RunSeq != seq {
+		uikit.MarkScopedUpdate()
+		return
+	}
+	cur.Running = false
+	if cur.Cancel != nil {
+		cur.Cancel()
+		cur.Cancel = nil
+	}
+	m.composerRev.Bump()
+	m.msgRev.Bump()
+	m.tabRev.Bump()
 }
 
 type colStreamSnapshot struct {
@@ -1028,23 +1061,7 @@ func (m *Module) runDemoArenaStream(ctx context.Context, seq uint64, cols []chat
 				acc.WriteString(ch)
 				snap := acc.String()
 				m.updateUI(func() {
-					cur := m.ensureState()
-					if cur.RunSeq != seq {
-						uikit.MarkScopedUpdate()
-						return
-					}
-					for ci := range cur.Columns {
-						if cur.Columns[ci].ID == c.ID {
-							if cur.Columns[ci].Running {
-								cur.Columns[ci].Content = snap
-							}
-							if cur.Columns[ci].TTFTMs == 0 {
-								cur.Columns[ci].TTFTMs = ttft
-							}
-							break
-						}
-					}
-					m.msgRev.Bump()
+					m.applyDemoArenaChunk(seq, c.ID, snap, ttft)
 				})
 			}
 			m.finishDemoArenaCol(seq, c.ID, acc.String(), ttft, time.Since(start).Milliseconds(), prof.inTok, prof.outTok, false)
@@ -1054,20 +1071,28 @@ func (m *Module) runDemoArenaStream(ctx context.Context, seq uint64, cols []chat
 		<-doneCh
 	}
 	m.updateUI(func() {
-		cur := m.ensureState()
-		if cur.RunSeq != seq {
-			uikit.MarkScopedUpdate()
-			return
-		}
-		cur.Running = false
-		if cur.Cancel != nil {
-			cur.Cancel()
-			cur.Cancel = nil
-		}
-		m.composerRev.Bump()
-		m.msgRev.Bump()
-		m.tabRev.Bump()
+		m.applyArenaRunComplete(seq)
 	})
+}
+
+func (m *Module) applyDemoArenaChunk(seq uint64, colID, snap string, ttft int64) {
+	cur := m.ensureState()
+	if cur.RunSeq != seq {
+		uikit.MarkScopedUpdate()
+		return
+	}
+	for ci := range cur.Columns {
+		if cur.Columns[ci].ID == colID {
+			if cur.Columns[ci].Running {
+				cur.Columns[ci].Content = snap
+			}
+			if cur.Columns[ci].TTFTMs == 0 {
+				cur.Columns[ci].TTFTMs = ttft
+			}
+			break
+		}
+	}
+	m.msgRev.Bump()
 }
 
 func (m *Module) finishDemoArenaCol(seq uint64, colID, content string, ttftMs, totalMs, inTok, outTok int64, canceled bool) {
@@ -1080,14 +1105,19 @@ func (m *Module) finishDemoArenaCol(seq uint64, colID, content string, ttftMs, t
 		for i := range cur.Columns {
 			if cur.Columns[i].ID == colID {
 				col := &cur.Columns[i]
+				wasStopped := !col.Running && col.Status == "canceled"
 				col.Running = false
-				col.Content = content
+				if !wasStopped {
+					col.Content = content
+				} else if content != "" && len(content) > len(col.Content) {
+					col.Content = content
+				}
 				col.TTFTMs = ttftMs
 				col.TotalMs = totalMs
 				col.InputTokens = inTok
 				col.OutputTokens = outTok
 				col.EstCostUSD = chatarena.EstimateCostUSD(col.Model, inTok, outTok)
-				if canceled {
+				if canceled || wasStopped {
 					col.Status = "canceled"
 				} else {
 					col.Status = "done"

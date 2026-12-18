@@ -10,47 +10,17 @@ import (
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/telemetry"
 	"agent_deck/internal/core/uikit"
-	"agent_deck/internal/core/updater"
 	registry "agent_deck/internal/drivers/agents"
 	termkit "agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/i18n"
 	codews "agent_deck/internal/modules/code_workspace"
 	mygostyle "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
 )
 
 func (m *Module) renderCodeWorkspaceSidebar(p uikit.Palette) {
-	c := ui.Current()
-	bar := c.TitleBar().Peek()
-	barH := effectiveTopBarHeight(bar)
-
-	brandPad := mygostyle.Padding(0, 12)
-	if m.isRTL() && bar.Right > 0 {
-		brandPad = mygostyle.Padding(0, bar.Right+8, 0, 10)
-	}
-	brandRow := ui.Row().Unselectable().Style(
-		mygostyle.Height(barH), mygostyle.NoShrink(true), mygostyle.Gap(9),
-		mygostyle.Align(mygostyle.Center), mygostyle.Overflow(mygostyle.Clip), brandPad,
-	).DragWindow()
-	brandRow.Children(func() {
-		ui.Box().Style(uikit.SizeAttr(26, 26), mygostyle.Radius(p.ControlRadius), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 2, Blur: 6, Spread: 0, Color: p.ShadowCard}), mygostyle.NoShrink(true)).Children(func() {
-			ui.Image(uikit.IconBrand).Style(uikit.SizeAttr(26, 26))
-		})
-
-		if !(m.isRTL() && bar.Right > 0) {
-			ui.Column().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Gap(0)).Children(func() {
-				ui.Row().Style(mygostyle.Gap(5), mygostyle.Align(mygostyle.Center)).Children(func() {
-					ui.Text("AGENTDECK").Style(mygostyle.FontSize(p.FS(12.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.LetterSpacing(1.1), mygostyle.TextColor(p.NavText), mygostyle.SingleLine(true))
-					uikit.RenderTinyTag(p, p.NavActiveBg, p.NavActiveAccent, updater.DisplayVersion())
-				})
-				ui.Text(i18n.T("t_codews_sidebar_subtitle")).Style(mygostyle.FontSize(p.FS(9.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.NavTextMuted), mygostyle.SingleLine(true))
-			})
-		}
-	})
-
 	type wsSwitcherSig struct {
 		name, file, loadErr, corruptPath string
 		folders, managed, recent         int
@@ -91,7 +61,7 @@ func (m *Module) renderCodeWorkspaceSidebar(p uikit.Palette) {
 	filterSig := uikit.BindString(&m.codeWS.TreeFilter, func(string) {
 		m.sidebarRev.Bump()
 	})
-	ui.Row().Style(mygostyle.Padding(2, 8, 6, 8), mygostyle.Gap(5), mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
+	ui.Row().Style(mygostyle.Padding(6, 8, 6, 8), mygostyle.Gap(5), mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
 		ui.Row().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Height(27), mygostyle.Padding(0, 8), mygostyle.Gap(5), mygostyle.Radius(7), mygostyle.Background(p.Input), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.Border), mygostyle.Align(mygostyle.Center)).Children(func() {
 			ui.Icon(uikit.IconSearch).Style(uikit.SizeAttr(12, 12), mygostyle.TextColor(p.TextMuted), mygostyle.NoShrink(true))
 
@@ -133,44 +103,39 @@ func (m *Module) renderCodeWorkspaceSidebar(p uikit.Palette) {
 	})
 
 	// Compact explorer action strip: New File / New Folder / Reveal Active File / Refresh
-	ui.Row().Unselectable().Style(mygostyle.Padding(0, 8, 4, 8), mygostyle.Gap(4), mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
-		renderTreeMiniBtn := func(key string, icon *ui.SVG, label string, onTap func()) {
-			b := ui.ButtonBase().Key(key).Style(
-				mygostyle.Height(22), mygostyle.Padding(0, 6), mygostyle.Radius(5),
-				mygostyle.Align(mygostyle.Center), mygostyle.Gap(3), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
-				mygostyle.Background(p.NavHoverBg.Alpha(0.75)),
-				mygostyle.Hover(mygostyle.Background(p.NavActiveBg)),
-			).Label(label)
-			b.Children(func() {
-				if icon != nil {
-					ui.Icon(icon).Style(uikit.SizeAttr(10, 10), mygostyle.TextColor(p.NavTextSecondary), mygostyle.NoShrink(true))
-				}
-				ui.Text(label).Style(mygostyle.FontSize(p.FS(10)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.NavTextSecondary), mygostyle.SingleLine(true))
+	m.codeWS.treeSelectionCount = ui.NewSignal(len(m.codeWS.treeSelection.keys))
+	ui.Show(func() bool { return m.codeWS.treeSelectionCount.Get() > 1 }, func() {
+		ui.Row().Unselectable().Style(mygostyle.Padding(0, 8, 4, 8), mygostyle.Gap(4), mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
+			renderTreeMiniBtn := func(key string, icon *ui.SVG, label string, onTap func()) {
+				b := ui.ButtonBase().Key(key).Style(
+					mygostyle.Height(22), mygostyle.Padding(0, 6), mygostyle.Radius(5),
+					mygostyle.Align(mygostyle.Center), mygostyle.Gap(3), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
+					mygostyle.Background(p.NavHoverBg.Alpha(0.75)),
+					mygostyle.Hover(mygostyle.Background(p.NavActiveBg)), uikit.ControlMotion,
+				).Label(label)
+				b.Children(func() {
+					if icon != nil {
+						ui.Icon(icon).Style(uikit.SizeAttr(10, 10), mygostyle.TextColor(p.NavTextSecondary), mygostyle.NoShrink(true))
+					}
+					ui.Text(label).Style(mygostyle.FontSize(p.FS(10)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.NavTextSecondary), mygostyle.SingleLine(true))
+				})
+				b.OnClick(uikit.Action(onTap))
+			}
+			ui.DynamicOn(m.codeWS.treeSelectionCount.Get, func(count int) {
+				uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.Tf("t_common_selected_count", i18n.Args{"count": count}))
+				renderTreeMiniBtn("cws-tree-copy", uikit.IconCopy, i18n.T("t_common_copy"), func() {
+					m.copySelectedTreeItems(false)
+					m.focusSidebarTree()
+				})
+				renderTreeMiniBtn("cws-tree-cancel", nil, i18n.T("t_common_cancel"), func() {
+					m.collapseTreeSelection()
+				})
 			})
-			b.OnClick(uikit.Action(onTap))
-		}
-		renderTreeMiniBtn("cws-tree-newf", uikit.IconFilePlus, i18n.T("t_codews_tree_btn_new_file_short"), func() {
-			if dir := m.selectedTreePasteTargetDir(); dir != "" {
-				m.OpenTreeNewFileModal(dir)
-			}
-		})
-		renderTreeMiniBtn("cws-tree-newd", uikit.IconFolderPlus, i18n.T("t_codews_tree_btn_new_dir_short"), func() {
-			if dir := m.selectedTreePasteTargetDir(); dir != "" {
-				m.OpenTreeNewFolderModal(dir)
-			}
-		})
-		renderTreeMiniBtn("cws-tree-reveal", uikit.IconFocus, i18n.T("t_codews_tree_btn_locate_short"), func() {
-			if tab := m.activeCodeTab(); tab != nil {
-				m.revealPathInSidebarTree(tab.Path)
-			}
-		})
-		renderTreeMiniBtn("cws-tree-ref", uikit.IconRefresh, i18n.T("t_common_refresh"), func() {
-			m.RefreshCodeWorkspaceTree()
 		})
 	})
 
 	fileDragOver := ui.NewSignal(false)
-	dropContainer := ui.Column().Key("cws-tree-dropzone").Unselectable().Style(
+	dropContainer := ui.Column().Key("cws-tree-dropzone").Unselectable().TabStop(false).FocusRing(false).Style(
 		mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Width(mygostyle.Fill),
 		mygostyle.Background(func() mygostyle.Color {
 			if fileDragOver.Get() {
@@ -191,6 +156,7 @@ func (m *Module) renderCodeWorkspaceSidebar(p uikit.Palette) {
 			return mygostyle.Transparent
 		}),
 	)
+	m.codeWS.TreeContainerHandle = dropContainer
 	dropContainer.OnFileDragOver(fileDragOver.Set)
 	dropContainer.OnFileDrop(func(dropped []string) {
 		fileDragOver.Set(false)
@@ -201,74 +167,152 @@ func (m *Module) renderCodeWorkspaceSidebar(p uikit.Palette) {
 		}
 	})
 	dropContainer.OnKey(func(ev ui.KeyEvent) bool {
+		if ui.Untrack(ui.Current().FocusTakesText) {
+			return false
+		}
+		if (ev.Key == ui.KeyUp || ev.Key == ui.KeyDown) && (ev.Mods == 0 || ev.Mods == ui.Shift) {
+			delta := 1
+			if ev.Key == ui.KeyUp {
+				delta = -1
+			}
+			return m.stepSidebarTreeSelection(delta, ev.Mods)
+		}
+		if ev.Key == ui.KeyA && (ev.Mods == ui.Cmd || ev.Mods == ui.Ctrl) {
+			return m.selectTreeSiblings()
+		}
 		if ev.Mods == 0 {
 			switch ev.Key {
+			case ui.KeyEscape:
+				return m.collapseTreeSelection()
+			case ui.KeyRight:
+				handled := false
+				uikit.Action(func() {
+					handled = m.handleSidebarTreeHorizontalKey(true)
+				})()
+				return handled
+			case ui.KeyLeft:
+				handled := false
+				uikit.Action(func() {
+					handled = m.handleSidebarTreeHorizontalKey(false)
+				})()
+				return handled
 			case ui.KeyF2:
-				if sel := strings.TrimSpace(m.codeWS.TreeSelectedPath); sel != "" {
+				if len(m.codeWS.treeSelection.keys) > 1 {
+					return true
+				}
+				if sel := strings.TrimSpace(m.codeWS.TreeSelectedPath); sel != "" && m.pathBelongsToWorkspaceFolders(filepath.Clean(sel)) {
+					if rf := m.workspaceRootFolderByPath(sel); rf != nil {
+						if !m.workspaceChangesBlocked() {
+							rfID := rf.ID
+							uikit.Action(func() {
+								m.OpenRenameWorkspaceFolderModal(rfID)
+							})()
+						}
+						return true
+					}
 					uikit.Action(func() {
 						m.OpenTreeRenameModal(sel, m.codeWS.TreeSelectedIsDir)
 					})()
 					return true
 				}
 			case ui.KeyDelete:
-				if sel := strings.TrimSpace(m.codeWS.TreeSelectedPath); sel != "" {
+				if len(m.codeWS.treeSelection.keys) > 1 {
+					uikit.Action(m.confirmDeleteTreeSelection)()
+					return true
+				}
+				if sel := strings.TrimSpace(m.codeWS.TreeSelectedPath); sel != "" && m.pathBelongsToWorkspaceFolders(filepath.Clean(sel)) {
+					// 严禁按 Delete 键误删工作区根项目目录本身
+					if m.workspaceRootFolderByPath(sel) != nil {
+						return false
+					}
 					uikit.Action(func() {
 						m.ConfirmDeleteTreeEntry(sel, m.codeWS.TreeSelectedIsDir)
 					})()
 					return true
 				}
 			case ui.KeyEnter:
-				if sel := strings.TrimSpace(m.codeWS.TreeSelectedPath); sel != "" {
-					if !m.codeWS.TreeSelectedIsDir {
-						uikit.Action(func() {
-							m.openWorkspaceFile(sel)
-							m.PromotePreviewCodeTab(sel)
-						})()
-						return true
-					}
-				}
+				handled := false
+				uikit.Action(func() {
+					handled = m.activateSelectedTreeRow()
+				})()
+				return handled
 			}
 		}
 		if (ev.Mods == ui.Cmd || ev.Mods == ui.Ctrl) && ev.Key == ui.KeyC {
-			if sel := strings.TrimSpace(m.codeWS.TreeSelectedPath); sel != "" {
+			if len(m.codeWS.treeSelection.keys) > 1 {
+				m.copySelectedTreeItems(false)
+				return true
+			}
+			if _, sel, ok := m.selectedTreeEntryForCopy(); ok {
 				uikit.Action(func() { m.CopyTreeEntryToInternalClipboard(sel) })()
 				return true
 			}
 		}
+		if ev.Mods == ui.Shift|ui.Alt && ev.Key == ui.KeyC {
+			if len(m.codeWS.treeSelection.keys) > 1 {
+				m.copySelectedTreePaths(false)
+				return true
+			}
+			if root, sel, ok := m.selectedTreeEntryForCopy(); ok {
+				uikit.Action(func() { m.CopyTreeEntryPath(root, sel, false) })()
+				return true
+			}
+		}
+		if (ev.Mods == ui.Cmd|ui.Shift|ui.Alt || ev.Mods == ui.Ctrl|ui.Shift|ui.Alt) && ev.Key == ui.KeyC {
+			if len(m.codeWS.treeSelection.keys) > 1 {
+				m.copySelectedTreePaths(true)
+				return true
+			}
+			if root, sel, ok := m.selectedTreeEntryForCopy(); ok {
+				uikit.Action(func() { m.CopyTreeEntryPath(root, sel, true) })()
+				return true
+			}
+		}
 		if (ev.Mods == ui.Cmd || ev.Mods == ui.Ctrl) && ev.Key == ui.KeyX {
-			if sel := strings.TrimSpace(m.codeWS.TreeSelectedPath); sel != "" {
+			if len(m.codeWS.treeSelection.keys) > 1 {
+				m.copySelectedTreeItems(true)
+				return true
+			}
+			if sel := strings.TrimSpace(m.codeWS.TreeSelectedPath); sel != "" && m.pathBelongsToWorkspaceFolders(filepath.Clean(sel)) {
+				// 工作区根项目目录不支持剪切移动
+				if m.workspaceRootFolderByPath(sel) != nil {
+					return false
+				}
 				uikit.Action(func() { m.CutTreeEntryToInternalClipboard(sel) })()
 				return true
 			}
 		}
-		if (ev.Mods == ui.Cmd || ev.Mods == ui.Ctrl) && ev.Key == ui.KeyV {
+		if ((ev.Mods == ui.Cmd || ev.Mods == ui.Ctrl) && ev.Key == ui.KeyV) || (ev.Mods == ui.Shift && ev.Key == ui.KeyInsert) {
 			targetDir := m.selectedTreePasteTargetDir()
 			if targetDir == "" {
 				return false
 			}
 			curCtx := ui.Current()
-			if m.isInternalTreeClipboardCurrent(curCtx) {
-				uikit.Action(func() {
-					m.PasteInternalTreeClipboardToDir(targetDir)
-				})()
-				return true
-			}
-			hasImage, hasFiles := clipboardPasteKinds(curCtx)
-			if !hasImage && !hasFiles {
-				return false
-			}
-			data := m.readClipboardTransferData(curCtx, transfer.FileList, transfer.URIList, transfer.PNG)
+			handled := false
 			uikit.Action(func() {
-				m.PasteClipboardToDir(targetDir, data)
+				handled = m.handleSidebarTreePaste(curCtx, targetDir)
 			})()
-			return true
+			return handled
 		}
 		return false
 	})
 
 	dropContainer.ContextMenu(func(menu *ui.Menu) {
+		if targetDir := m.selectedTreePasteTargetDir(); targetDir != "" {
+			menu.Item(i18n.T("t_codews_menu_new_file")).Icon(uikit.MenuIconForSVG(uikit.IconFilePlus)).OnClick(uikit.Action(func() {
+				m.OpenTreeNewFileModal(targetDir)
+			}))
+			menu.Item(i18n.T("t_codews_menu_new_folder")).Icon(uikit.MenuIconForSVG(uikit.IconFolderPlus)).OnClick(uikit.Action(func() {
+				m.OpenTreeNewFolderModal(targetDir)
+			}))
+			m.appendTreePasteMenuItems(menu, targetDir)
+			menu.Separator()
+		}
 		menu.Item(i18n.T("t_codews_btn_add_folder")).Icon(uikit.MenuIconForSVG(uikit.IconFolderPlus)).Disabled(m.workspaceChangesBlocked()).OnClick(uikit.Action(func() {
 			m.BrowseAndAddWorkspaceFolderAsync()
+		}))
+		menu.Item(i18n.T("t_codews_ssh_mount_title")).Icon(uikit.MenuIconForSVG(uikit.IconGlobe)).Disabled(m.workspaceChangesBlocked()).OnClick(uikit.Action(func() {
+			m.OpenMountRemoteSSHModal()
 		}))
 		menu.Item(i18n.T("t_codews_btn_import_ws")).Icon(uikit.MenuIconForSVG(uikit.IconLayers)).Disabled(m.workspaceChangesBlocked()).OnClick(uikit.Action(func() {
 			m.OpenWorkspaceImportModal()
@@ -320,11 +364,15 @@ func (m *Module) renderWorkspaceSwitcherBar(p uikit.Palette) {
 	wsName := m.activeWorkspaceDisplayName()
 	wsFile := strings.TrimSpace(m.codeWS.Data.ActiveWorkspaceFile)
 
-	ui.Row().Unselectable().Style(mygostyle.Padding(6, 8, 2, 8), mygostyle.Gap(5), mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
+	ui.Row().Unselectable().Style(
+		mygostyle.Height(34), mygostyle.Padding(0, 8), mygostyle.Gap(5), mygostyle.Align(mygostyle.Center),
+		mygostyle.NoShrink(true), mygostyle.Overflow(mygostyle.Clip),
+		mygostyle.BorderColor(p.NavDivider), mygostyle.BorderWidth(0, 0, 1, 0),
+	).Children(func() {
 		btn := ui.ButtonBase().Key("cws-ws-switcher").Disabled(m.workspaceChangesBlocked()).Style(
-			mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Height(28), mygostyle.Padding(0, 8),
-			mygostyle.Radius(7), mygostyle.Justify(mygostyle.Start), mygostyle.Align(mygostyle.Center),
-			mygostyle.Gap(6), mygostyle.Cursor(mygostyle.CursorPointer),
+			mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Height(24), mygostyle.Padding(0, 7),
+			mygostyle.Radius(6), mygostyle.Justify(mygostyle.Start), mygostyle.Align(mygostyle.Center),
+			mygostyle.Gap(5), mygostyle.Cursor(mygostyle.CursorPointer),
 			mygostyle.Background(p.NavActiveBg.Alpha(0.75)), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.NavDivider),
 			mygostyle.Hover(mygostyle.Background(p.NavActiveBg), mygostyle.BorderColor(p.NavActiveBorder)),
 		).Label(wsName)
@@ -408,6 +456,12 @@ func (m *Module) renderWorkspaceSwitcherBar(p uikit.Palette) {
 				}))
 			}
 			menu.Separator()
+			if tab := m.activeCodeTab(); tab != nil {
+				tabPath := tab.Path
+				menu.Item(i18n.T("t_codews_tree_btn_locate_short")).Icon(uikit.MenuIconForSVG(uikit.IconFocus)).OnClick(uikit.Action(func() {
+					m.revealPathInSidebarTree(tabPath)
+				}))
+			}
 			menu.Item(i18n.T("t_common_refresh")).Icon(uikit.MenuIconForSVG(uikit.IconRefresh)).OnClick(uikit.Action(func() {
 				m.RefreshCodeWorkspaceTree()
 			}))
@@ -733,15 +787,14 @@ func (m *Module) renderCodeWorkspaceMainArea(p uikit.Palette) {
 			dockTileAll               bool
 			dockStackStyle            codews.StackStyle
 			dockStacksLen             int
-			activeTabName             string
 			showHidden, showGitDir    bool
 			stageDockCollapsed        bool
+			codeVisible               bool
 			locale                    string
 		}
 		ui.DynamicOn(func() wsTopBarKey {
 			m.dockRev.Track()
 			_ = m.sidebarRev.Get()
-			_ = m.editorRev.Get()
 			_ = m.termRev.Get()
 			_ = m.modalRev.Get()
 			winW := c.Size().Get().Width
@@ -763,8 +816,8 @@ func (m *Module) renderCodeWorkspaceMainArea(p uikit.Palette) {
 				activeFolderPath = af.Path
 			}
 			k := wsTopBarKey{
-				compact:            isDock && availW > 0 && availW < 1080,
-				ultra:              isDock && availW > 0 && availW < 700,
+				compact:            isDock && availW > 0 && availW < 920,
+				ultra:              isDock && availW > 0 && availW < 620,
 				subRel:             m.activeWorkingDirRel(),
 				activeDir:          activeFolderPath,
 				layout:             m.codeWS.Data.LayoutMode,
@@ -772,14 +825,12 @@ func (m *Module) renderCodeWorkspaceMainArea(p uikit.Palette) {
 				showHidden:         m.codeWS.Data.ShowHiddenFiles,
 				showGitDir:         m.codeWS.Data.ShowGitDir,
 				stageDockCollapsed: m.codeWS.Data.StageDockCollapsed,
+				codeVisible:        m.isCodeEditorCurrentlyVisible(),
 				locale:             i18n.Active(),
 			}
 			if af != nil {
 				k.folderID = af.ID
 				k.folderName = af.Name
-			}
-			if tab := m.activeCodeTab(); tab != nil {
-				k.activeTabName = tab.Name
 			}
 			if isDock {
 				dk := &m.codeWS.Data.Dock
@@ -814,145 +865,62 @@ func (m *Module) renderCodeWorkspaceMainArea(p uikit.Palette) {
 			compactBar := k.compact
 			ultraCompact := k.ultra
 
-			// 极简单行 36px 统一工作台顶栏：面包屑可收缩裁剪，窄窗口及长标签语种（EN/DE/FR/RU 等）
-			// 自动启用响应式紧凑宽度并将低频操作收纳进「更多 ▾」，确保「布局 ▾」与「更多 ▾」在任意语言与 1080×680 下永不溢出视口。
 			topPad := mygostyle.Padding(0, 8)
-			topGap := mygostyle.Gap(5)
+			topGap := mygostyle.Gap(6)
 			if compactBar {
 				topPad = mygostyle.Padding(0, 6)
 				topGap = mygostyle.Gap(4)
 			}
 			topBarRow := ui.Row().Key("cws-main-topbar").Unselectable().Style(
-				mygostyle.Height(36), mygostyle.Align(mygostyle.Center),
+				mygostyle.Height(34), mygostyle.Align(mygostyle.Center),
 				mygostyle.Background(p.Card), mygostyle.BorderColor(p.Divider),
 				mygostyle.NoShrink(true), mygostyle.BorderWidth(0, 0, 1, 0),
 				topPad, topGap,
 			)
 			topBarRow.Children(func() {
-				crumbMinW := float32(44)
-				rootMaxW := float32(130)
-				lastMaxW := float32(96)
-				if compactBar {
-					crumbMinW = 24
-					rootMaxW = 92
-					lastMaxW = 72
-				}
-				ui.Row().Key("cws-crumb-wrap").Style(mygostyle.Shrink(1), mygostyle.MinWidth(crumbMinW), mygostyle.Align(mygostyle.Center), mygostyle.Gap(3), mygostyle.Overflow(mygostyle.Clip)).Children(func() {
-					if af != nil {
-						subRel := m.activeWorkingDirRel()
-						rootAttrs := []mygostyle.Attr{
-							mygostyle.Height(24), mygostyle.Padding(0, 5), mygostyle.Radius(6),
-							mygostyle.Align(mygostyle.Center), mygostyle.Gap(4),
-							mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.Shrink(1), mygostyle.MinWidth(24),
-						}
-						if subRel != "" {
-							rootAttrs = append(rootAttrs, mygostyle.Hover(mygostyle.Background(p.SurfaceSub)))
-						}
-						rootBtn := ui.ButtonBase().Key("cws-crumb-root").Style(rootAttrs...).Label(af.Name)
-						rootBtn.Children(func() {
-							m.renderFolderIcon(p, af.Name, true, true, 14)
-							rootCol := p.Text
-							if subRel != "" {
-								rootCol = p.TextSecondary
-							}
-							ui.Text(af.Name).Style(mygostyle.FontSize(p.FS(11.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.TextColor(rootCol), mygostyle.MaxWidth(rootMaxW), mygostyle.SingleLine(true))
-						})
-						if subRel != "" {
-							rootBtn.OnClick(uikit.Action(func() {
-								m.clearActiveSubDir()
-							}))
-						}
-						if subRel != "" {
-							rawSegs := strings.Split(subRel, "/")
-							type crumbSeg struct {
-								name string
-								path string
-							}
-							segs := make([]crumbSeg, 0, len(rawSegs))
-							accPath := af.Path
-							for _, seg := range rawSegs {
-								if seg == "" {
-									continue
-								}
-								accPath = joinWorkspaceSubPath(accPath, seg)
-								segs = append(segs, crumbSeg{name: seg, path: accPath})
-							}
-							if len(segs) > 1 {
-								ui.Text("/").Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.TextColor(p.TextMuted), mygostyle.NoShrink(true), mygostyle.SingleLine(true))
-								midBtn := ui.ButtonBase().Key("cws-crumb-mid").Style(
-									mygostyle.Height(22), mygostyle.Padding(0, 4), mygostyle.Radius(5),
-									mygostyle.Align(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
-									mygostyle.Hover(mygostyle.Background(p.SurfaceSub)),
-								).Label("...")
-								midBtn.Children(func() {
-									ui.Text("…").Style(mygostyle.FontSize(p.FS(11)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true))
-								})
-								midBtn.Menu(func(menu *ui.Menu) {
-									menu.Item(af.Name).Icon(uikit.MenuIconForSVG(uikit.IconFolder)).OnClick(uikit.Action(func() {
-										m.clearActiveSubDir()
-									}))
-									menu.Separator()
-									for _, ms := range segs[:len(segs)-1] {
-										msCopy := ms
-										menu.Item(msCopy.name).Icon(uikit.MenuIconForSVG(uikit.IconFolderOpen)).OnClick(uikit.Action(func() {
-											m.setActiveSubDir(af.ID, msCopy.path)
-										}))
-									}
-								})
-							}
-							if len(segs) > 0 {
-								last := segs[len(segs)-1]
-								ui.Text("/").Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.TextColor(p.TextMuted), mygostyle.NoShrink(true), mygostyle.SingleLine(true))
-								segBtn := ui.ButtonBase().Key("cws-crumb-last-"+last.name).Style(
-									mygostyle.Height(22), mygostyle.Padding(0, 5), mygostyle.Radius(5),
-									mygostyle.Align(mygostyle.Center), mygostyle.Gap(3), mygostyle.Cursor(mygostyle.CursorPointer),
-									mygostyle.Shrink(1), mygostyle.MinWidth(20),
-									mygostyle.Background(p.AccentSoft), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.AccentBorder),
-								).Label(last.name)
-								segBtn.Children(func() {
-									ui.Text(last.name).Style(mygostyle.FontSize(p.FS(11)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.TextColor(p.Accent), mygostyle.MaxWidth(lastMaxW), mygostyle.SingleLine(true))
-								})
-								clrBtn := ui.ButtonBase().Key("cws-crumb-clear").Style(
-									mygostyle.Height(20), mygostyle.Padding(0, 4), mygostyle.Radius(5),
-									mygostyle.Align(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
-									mygostyle.Hover(mygostyle.Background(p.SurfaceSub)),
-								).Label(i18n.T("t_codews_crumb_back_root"))
-								clrBtn.Children(func() {
-									ui.Text("×").Style(mygostyle.FontSize(p.FS(11)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.TextColor(p.TextMuted))
-								})
-								clrBtn.OnClick(uikit.Action(func() {
-									m.clearActiveSubDir()
-								}))
-							}
-						}
-					} else {
-						ui.Text(i18n.T("t_codews_no_active_project")).Style(mygostyle.FontSize(p.FS(11.5)), mygostyle.TextColor(p.TextMuted), mygostyle.SingleLine(true))
-					}
-				})
-
 				if isDock {
-					ui.Box().Style(mygostyle.Width(1), mygostyle.Height(14), mygostyle.Background(p.Divider), mygostyle.NoShrink(true))
 					m.renderDockMergedTopBarLeft(p, compactBar)
+				}
+				if k.subRel != "" && (!isDock || k.dockTopMode == "stack") && !ultraCompact {
+					subName := filepath.Base(strings.ReplaceAll(k.subRel, "/", string(filepath.Separator)))
+					subMaxW := float32(110)
+					if compactBar {
+						subMaxW = 58
+					}
+					ui.Row().Key("cws-subscope-pill").Style(
+						mygostyle.Height(22), mygostyle.Padding(0, 5), mygostyle.Radius(5),
+						mygostyle.Align(mygostyle.Center), mygostyle.Gap(3),
+						mygostyle.Shrink(1), mygostyle.MinWidth(0), mygostyle.Overflow(mygostyle.Clip),
+						mygostyle.Background(p.AccentSoft), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.AccentBorder),
+					).Children(func() {
+						ui.Icon(uikit.IconFolderOpen).Style(uikit.SizeAttr(10.5, 10.5), mygostyle.TextColor(p.Accent), mygostyle.NoShrink(true))
+						ui.Text(subName).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.Accent), mygostyle.Shrink(1), mygostyle.MinWidth(0), mygostyle.MaxWidth(subMaxW), mygostyle.SingleLine(true))
+						clrBtn := ui.ButtonBase().Key("cws-crumb-clear").Style(
+							mygostyle.Height(16), mygostyle.Padding(0, 3), mygostyle.Radius(4),
+							mygostyle.Align(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
+							mygostyle.Hover(mygostyle.Background(p.SurfaceSub)),
+						).Label(i18n.T("t_codews_crumb_back_root"))
+						clrBtn.Children(func() {
+							ui.Text("×").Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.TextColor(p.Accent))
+						})
+						clrBtn.OnClick(uikit.Action(func() {
+							m.clearActiveSubDir()
+						}))
+					})
 				}
 
 				ui.Spacer()
 
 				if isDock {
 					m.renderDockMergedTopBarRight(p, compactBar)
-					ui.Box().Style(mygostyle.Width(1), mygostyle.Height(14), mygostyle.Background(p.Divider), mygostyle.NoShrink(true))
+					if k.dockTopMode == "stack" || k.dockBotCollapsed {
+						ui.Box().Style(mygostyle.Width(1), mygostyle.Height(14), mygostyle.Background(p.Divider), mygostyle.NoShrink(true))
+					}
 				}
 
-				searchActive := m.cwsPower != nil && m.cwsPower.SearchModal.Open
 				if !compactBar {
-					uikit.RenderPillButton(p, "cws-tb-search", uikit.IconSearch, i18n.T("t_codews_btn_search_short"), searchActive, func() {
-						m.OpenWorkspaceSearchModal()
-					})
 					uikit.RenderPillButton(p, "cws-tb-git", uikit.IconDiff, i18n.T("t_codews_btn_git_short"), false, func() {
 						m.OpenGitReviewModal(activeFolderPath)
-					})
-				} else if !ultraCompact {
-					renderCompactTopBarPill(p, "cws-tb-search", uikit.IconSearch, i18n.T("t_codews_btn_search_short"), searchActive, 44, func() {
-						m.OpenWorkspaceSearchModal()
 					})
 				}
 
@@ -983,7 +951,13 @@ func (m *Module) renderCodeWorkspaceMainArea(p uikit.Palette) {
 					ui.Text(i18n.T("t_codews_toolbar_more")).Style(moreAttrs...)
 				})
 				moreBtn.Menu(func(menu *ui.Menu) {
+					menu.Item(i18n.T("t_codews_btn_search_short")).Icon(uikit.MenuIconForSVG(uikit.IconSearch)).OnClick(uikit.Action(func() {
+						m.OpenWorkspaceSearchModal()
+					}))
 					if compactBar {
+						menu.Item(i18n.T("t_codews_btn_git_short")).Icon(uikit.MenuIconForSVG(uikit.IconDiff)).OnClick(uikit.Action(func() {
+							m.OpenGitReviewModal(activeFolderPath)
+						}))
 						if isDock && af != nil {
 							dk := &m.codeWS.Data.Dock
 							menu.Item(i18n.T("t_codews_dock_scope_proj_short")).Icon(uikit.MenuIconForSVG(uikit.IconFolder)).Checked(dk.BottomScopeProject).OnClick(m.dockRev.Action(func() {
@@ -992,16 +966,8 @@ func (m *Module) renderCodeWorkspaceMainArea(p uikit.Palette) {
 								m.saveCodeWorkspaceAsync()
 							}))
 						}
-						if ultraCompact {
-							menu.Item(i18n.T("t_codews_btn_search_short")).Icon(uikit.MenuIconForSVG(uikit.IconSearch)).OnClick(uikit.Action(func() {
-								m.OpenWorkspaceSearchModal()
-							}))
-						}
-						menu.Item(i18n.T("t_codews_btn_git_short")).Icon(uikit.MenuIconForSVG(uikit.IconDiff)).OnClick(uikit.Action(func() {
-							m.OpenGitReviewModal(activeFolderPath)
-						}))
-						menu.Separator()
 					}
+					menu.Separator()
 					menu.Item(i18n.T("t_codews_btn_worktrees")).Icon(uikit.MenuIconForSVG(uikit.IconGitBranch)).OnClick(uikit.Action(func() {
 						m.OpenWorktreeManagerModal(activeFolderPath)
 					}))
@@ -1063,6 +1029,19 @@ func (m *Module) renderCodeWorkspaceMainArea(p uikit.Palette) {
 			}
 		})
 
+		// 方案 C：工作台主栏正下方常驻全宽已打开文件标签栏（无论切代码、终端还是其他布局始终可见，点击即直达对应文件）。
+		ui.Show(func() bool {
+			m.editorRev.Track()
+			_ = m.dockRev.Get()
+			_ = m.canvasRev.Get()
+			if len(m.codeWS.Tabs) == 0 {
+				return false
+			}
+			return m.effectiveEditorTabMode() == codews.EditorTabHorizontal || !m.isCodeEditorCurrentlyVisible()
+		}, func() {
+			m.renderEditorHorizontalTabBar(p)
+		})
+
 		ui.DynamicOn(func() codews.LayoutMode {
 			m.dockRev.Track()
 			return m.codeWS.Data.LayoutMode
@@ -1082,7 +1061,7 @@ func (m *Module) renderCodeWorkspaceMainArea(p uikit.Palette) {
 				m.renderWorkspaceDockLayout(p)
 			case codews.LayoutCodeOnly:
 				ui.Column().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.MinHeight(0)).Children(func() {
-					m.renderCodeWorkspaceEditorPane(p)
+					m.renderCodeWorkspaceEditorPaneCore(p, true)
 				})
 			case codews.LayoutTermOnly:
 				ui.Column().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.MinHeight(0)).Children(func() {
@@ -1093,7 +1072,7 @@ func (m *Module) renderCodeWorkspaceMainArea(p uikit.Palette) {
 					uikit.BindFloat32(&m.codeWS.Data.SplitPercent, func(float32) {
 						m.scheduleCodeWorkspaceSaveDebounced(codeWorkspaceDragSaveDebounce)
 					}),
-					func() { m.renderCodeWorkspaceEditorPane(p) },
+					func() { m.renderCodeWorkspaceEditorPaneCore(p, true) },
 					func() { m.renderCodeWorkspaceTerminalPane(p) },
 				).Limits(ui.SplitLimits{FirstMin: 180, SecondMin: 160}).Reset(54).
 					Key("cws-main-split-v").Style(mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Width(mygostyle.Fill))
@@ -1102,7 +1081,7 @@ func (m *Module) renderCodeWorkspaceMainArea(p uikit.Palette) {
 					uikit.BindFloat32(&m.codeWS.Data.SplitPercent, func(float32) {
 						m.scheduleCodeWorkspaceSaveDebounced(codeWorkspaceDragSaveDebounce)
 					}),
-					func() { m.renderCodeWorkspaceEditorPane(p) },
+					func() { m.renderCodeWorkspaceEditorPaneCore(p, true) },
 					func() { m.renderCodeWorkspaceTerminalPane(p) },
 				).Limits(ui.SplitLimits{FirstMin: 260, SecondMin: 280}).Reset(52).
 					Key("cws-main-split-h").Style(mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Width(mygostyle.Fill))
@@ -1112,23 +1091,211 @@ func (m *Module) renderCodeWorkspaceMainArea(p uikit.Palette) {
 }
 
 type codeEditorBodyKey struct {
-	path     string
-	statePtr *editor.State
-	loading  bool
-	loadErr  string
-	tooLarge bool
-	isBinary bool
-	isImage  bool
-	imgZoom  float32
-	mdPrev   bool
+	path      string
+	statePtr  *editor.State
+	loading   bool
+	loadErr   string
+	tooLarge  bool
+	isBinary  bool
+	isImage   bool
+	imgReady  bool
+	imgZoom   float32
+	imgFit    bool
+	imgBg     string
+	imgFrame  int
+	mdPrev    bool
+	mdSplit   bool
+	svgSplit  bool
+	csvTable  bool
+	csvRev    uint64
+	csvLoad   bool
+	isArchive bool
+	arcPtr    *codews.ArchivePreview
+	arcTrunc  bool
+	arcSelIdx int
+	arcLoad   bool
+	arcGen    uint64
+	isSQLite  bool
+	sqlTable  string
+	sqlSubTab string
+	sqlPage   int
+	sqlLoad   bool
+	sqlErr    string
+	isFont    bool
+	fontHash  string
+	hexOff    int64
+	hexLoad   bool
+	hexSHA    string
+	hexHash   bool
+	truncPrev bool
+	prevMode  string
+	locale    string
+}
+
+func buildCodeEditorBodyKey(tab *codeEditorTab) codeEditorBodyKey {
+	if tab == nil {
+		return codeEditorBodyKey{locale: i18n.Active()}
+	}
+	var hexOff int64
+	if tab.HexPage != nil {
+		hexOff = tab.HexPage.Offset
+	}
+	var fontHash string
+	if tab.FontInfo != nil {
+		fontHash = tab.FontInfo.ContentSHA256
+	}
+	var arcTrunc bool
+	if tab.ArchiveData != nil {
+		arcTrunc = tab.ArchiveData.Truncated
+	}
+	zoom, fit, bg := tab.ImageZoom, tab.ImageFitMode, tab.ImageBgMode
+	if tab.isSVGSplitActive() {
+		zoom, fit, bg = 0, false, ""
+	}
+	return codeEditorBodyKey{
+		path:      tab.Path,
+		statePtr:  tab.State,
+		loading:   tab.Loading,
+		loadErr:   tab.LoadErr,
+		tooLarge:  tab.TooLarge,
+		isBinary:  tab.IsBinary,
+		isImage:   tab.isImageFile(),
+		imgReady:  tab.ImageSource != nil || len(tab.ImageFrames) > 0,
+		imgZoom:   zoom,
+		imgFit:    fit,
+		imgBg:     bg,
+		imgFrame:  tab.ImageSelectedFrame,
+		mdPrev:    tab.isMarkdown() && tab.MarkdownPrev && tab.EditBuf != nil,
+		mdSplit:   tab.isMarkdown() && tab.MarkdownSplit && !tab.MarkdownPrev && tab.EditBuf != nil,
+		svgSplit:  tab.isSVGSplitActive(),
+		csvTable:  tab.isCSVTableActive(),
+		csvRev:    tab.TableRenderRev,
+		csvLoad:   tab.TableLoading,
+		isArchive: tab.IsArchive && tab.ArchiveData != nil,
+		arcPtr:    tab.ArchiveData,
+		arcTrunc:  arcTrunc,
+		arcSelIdx: tab.ArchiveSelectedIdx,
+		arcLoad:   tab.ArchiveEntryLoading,
+		arcGen:    tab.ArchiveEntryGen,
+		isSQLite:  tab.IsSQLite,
+		sqlTable:  tab.SQLiteSelectedTable,
+		sqlSubTab: tab.SQLiteSubTab,
+		sqlPage:   tab.SQLitePage.Page,
+		sqlLoad:   tab.SQLiteTableLoading,
+		sqlErr:    tab.SQLiteTableErr,
+		isFont:    tab.IsFont && tab.FontInfo != nil,
+		fontHash:  fontHash,
+		hexOff:    hexOff,
+		hexLoad:   tab.HexLoading,
+		hexSHA:    tab.HexSHA256,
+		hexHash:   tab.HexHashing,
+		truncPrev: tab.TruncatedPreview,
+		prevMode:  tab.PreviewMode,
+		locale:    i18n.Active(),
+	}
 }
 
 func (m *Module) renderCodeWorkspaceEditorPane(p uikit.Palette) {
+	m.renderCodeWorkspaceEditorPaneCore(p, false)
+}
+
+func (m *Module) renderCodeWorkspaceEditorPaneCore(p uikit.Palette, skipHorizTabs bool) {
 	type editorChromeModeKey struct {
 		hasTabs bool
 		tabMode codews.EditorTabMode
 	}
-	ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.MinHeight(0), mygostyle.Background(p.Canvas)).Children(func() {
+	dragOver := ui.NewSignal(false)
+	dragSplit := ui.NewSignal(false)
+	var lastFileDragSplit bool
+	pane := ui.Column().Key("cws-editor-dropzone").Style(mygostyle.Position(mygostyle.Relative), mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.MinHeight(0), mygostyle.Background(p.Canvas))
+	pane.OnFileDragOver(func(over bool) {
+		dragOver.Set(over)
+		if !over {
+			// 仅隐藏视觉高亮，保留 lastFileDragSplit（不设 500ms 过期，避免悬停思考超过 500ms 后松开失效，#39）。
+			dragSplit.Set(false)
+		}
+	})
+	pane.OnFileDragMove(func(at ui.Point) {
+		allowSplit := len(m.codeWS.Tabs) > 0 && !m.isSplitEditorActive()
+		split := allowSplit && isPointInEditorSplitDropZone(pane.Bounds(), at)
+		dragSplit.Set(split)
+		lastFileDragSplit = split
+	})
+	pane.OnFileDrop(func(files []string) {
+		splitActive := dragSplit.Peek() || lastFileDragSplit
+		splitRight := splitActive && len(m.codeWS.Tabs) > 0 && !m.isSplitEditorActive()
+		lastFileDragSplit = false
+		dragOver.Set(false)
+		dragSplit.Set(false)
+		uikit.Action(func() {
+			m.HandleEditorDroppedPaths(files, splitRight)
+		})()
+	})
+	pane.OnDragOver(func(src treeEntryDrag, over bool) {
+		if src.IsDir {
+			dragOver.Set(false)
+			dragSplit.Set(false)
+			return
+		}
+		dragOver.Set(over)
+		if !over {
+			dragSplit.Set(false)
+		}
+	})
+	pane.OnDragMove(func(src treeEntryDrag, at ui.Point) {
+		if src.IsDir {
+			return
+		}
+		allowSplit := len(m.codeWS.Tabs) > 0 && !m.isSplitEditorActive()
+		dragSplit.Set(allowSplit && isPointInEditorSplitDropZone(pane.Bounds(), at))
+	})
+	pane.OnDrop(func(src treeEntryDrag, at ui.Point) {
+		dragOver.Set(false)
+		dragSplit.Set(false)
+		if src.IsDir || strings.TrimSpace(src.Path) == "" {
+			return
+		}
+		splitRight := len(m.codeWS.Tabs) > 0 && !m.isSplitEditorActive() && isPointInEditorSplitDropZone(pane.Bounds(), at)
+		uikit.Action(func() {
+			if splitRight {
+				m.OpenFileInSecondarySplit(src.Path)
+			} else {
+				m.openWorkspaceFile(src.Path)
+			}
+			m.PromotePreviewCodeTab(src.Path)
+			m.ensureCodeEditorVisible()
+		})()
+	})
+	pane.OnDragOver(func(src editorTabDrag, over bool) {
+		if strings.TrimSpace(src.Path) == "" || len(m.codeWS.Tabs) == 0 || m.isSplitEditorActive() {
+			dragOver.Set(false)
+			dragSplit.Set(false)
+			return
+		}
+		dragOver.Set(over)
+		if !over {
+			dragSplit.Set(false)
+		}
+	})
+	pane.OnDragMove(func(src editorTabDrag, at ui.Point) {
+		if strings.TrimSpace(src.Path) == "" || len(m.codeWS.Tabs) == 0 || m.isSplitEditorActive() {
+			return
+		}
+		dragSplit.Set(isPointInEditorSplitDropZone(pane.Bounds(), at))
+	})
+	pane.OnDrop(func(src editorTabDrag, at ui.Point) {
+		dragOver.Set(false)
+		dragSplit.Set(false)
+		if strings.TrimSpace(src.Path) == "" {
+			return
+		}
+		if len(m.codeWS.Tabs) > 0 && !m.isSplitEditorActive() && isPointInEditorSplitDropZone(pane.Bounds(), at) {
+			uikit.Action(func() {
+				m.OpenFileInSecondarySplit(src.Path)
+			})()
+		}
+	})
+	pane.Children(func() {
 		ui.DynamicOn(func() editorChromeModeKey {
 			m.editorRev.Track()
 			return editorChromeModeKey{
@@ -1154,8 +1321,16 @@ func (m *Module) renderCodeWorkspaceEditorPane(p uikit.Palette) {
 				sp.Key("cws-vtabs-split").Style(mygostyle.Grow(1), mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.MinHeight(0))
 				return
 			}
-			m.renderEditorHorizontalTabBar(p)
+			if !skipHorizTabs {
+				m.renderEditorHorizontalTabBar(p)
+			}
 			m.renderCodeWorkspaceEditorBody(p)
+		})
+		ui.Show(dragOver.Get, func() {
+			allowSplit := len(m.codeWS.Tabs) > 0 && !m.isSplitEditorActive()
+			ui.DynamicOn(dragSplit.Get, func(sp bool) {
+				renderEditorDropOverlay(p, sp, allowSplit, false)
+			})
 		})
 	})
 }
@@ -1178,7 +1353,12 @@ func (m *Module) renderCodeWorkspaceEditorBody(p uikit.Palette) {
 					m.scheduleCodeWorkspaceSaveDebounced(codeWorkspaceDragSaveDebounce)
 				}),
 				func() {
-					ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.MinHeight(0)).Children(func() {
+					ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.MinHeight(0)).
+						OnPointer(func(ev ui.PointerEvent) {
+							if ev.Kind == ui.PointerPress {
+								m.codeWS.FocusedSplitPane = 0
+							}
+						}).Children(func() {
 						m.renderPrimaryCodeEditorBody(p)
 					})
 				},
@@ -1194,7 +1374,12 @@ func (m *Module) renderCodeWorkspaceEditorBody(p uikit.Palette) {
 					m.scheduleCodeWorkspaceSaveDebounced(codeWorkspaceDragSaveDebounce)
 				}),
 				func() {
-					ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.MinHeight(0)).Children(func() {
+					ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.MinHeight(0)).
+						OnPointer(func(ev ui.PointerEvent) {
+							if ev.Kind == ui.PointerPress {
+								m.codeWS.FocusedSplitPane = 0
+							}
+						}).Children(func() {
 						m.renderPrimaryCodeEditorBody(p)
 					})
 				},
@@ -1248,8 +1433,14 @@ func (m *Module) renderPrimaryCodeEditorBody(p uikit.Palette) {
 						ui.Text(i18n.T("t_codews_editor_empty_title")).Style(mygostyle.FontSize(p.FS(13.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(700))), mygostyle.TextColor(p.Text))
 						ui.Text(i18n.T("t_codews_editor_empty_desc")).Style(mygostyle.FontSize(p.FS(11.5)), mygostyle.TextColor(p.TextMuted))
 						ui.Row().Style(mygostyle.Gap(7), mygostyle.Wrap(true)).Children(func() {
+							uikit.RenderPrimaryAction(p, "cws-empty-open-file", uikit.IconFolderOpen, i18n.T("t_codews_btn_open_file"), func() {
+								m.OpenFileDialogAsync()
+							})
+							uikit.RenderPillButton(p, "cws-empty-new-file", uikit.IconFilePlus, i18n.T("t_codews_btn_new_untitled"), false, func() {
+								m.NewUntitledCodeTab()
+							})
 							if len(m.codeWS.Data.Folders) > 0 {
-								uikit.RenderPrimaryAction(p, "cws-empty-qo", uikit.IconSearch, i18n.T("t_codews_btn_quick_open"), func() {
+								uikit.RenderPillButton(p, "cws-empty-qo", uikit.IconSearch, i18n.T("t_codews_btn_quick_open"), false, func() {
 									m.OpenQuickOpenModal()
 								})
 							}
@@ -1269,128 +1460,167 @@ func (m *Module) renderPrimaryCodeEditorBody(p uikit.Palette) {
 				relPath    string
 				hasState   bool
 				modified   bool
-				findOpen   bool
-				softWrap   bool
-				minimap    bool
 				isMD       bool
 				mdPrev     bool
+				mdSplit    bool
 				isSVG      bool
-				svgSrc     bool
+				svgMode    string
+				isCSV      bool
+				csvSrc     bool
+				untitled   bool
+				truncPrev  bool
+				prevMode   string
 				autoReload bool
 				extChanged bool
 				locale     string
 			}
 			ui.DynamicOn(func() editorToolbarKey {
 				m.editorRev.Track()
-				_ = uikit.EditorMinimapRev().Get()
 				return editorToolbarKey{
 					relPath:    tab.RelPath,
 					hasState:   tab.State != nil,
 					modified:   tab.modified(),
-					findOpen:   m.cwsPower != nil && m.cwsPower.FindBar.Open,
-					softWrap:   tab.SoftWrap,
-					minimap:    uikit.EditorMinimapVisible(),
 					isMD:       tab.isMarkdown(),
 					mdPrev:     tab.MarkdownPrev,
+					mdSplit:    tab.MarkdownSplit,
 					isSVG:      tab.isSVGFile(),
-					svgSrc:     tab.SVGSourceMode,
+					svgMode:    tab.effectiveSVGMode(),
+					isCSV:      tab.isCSVTableFile(),
+					csvSrc:     tab.TableSourceMode,
+					untitled:   tab.Untitled,
+					truncPrev:  tab.TruncatedPreview,
+					prevMode:   tab.PreviewMode,
 					autoReload: !tab.AutoReloadedAt.IsZero() && time.Since(tab.AutoReloadedAt) < editorAutoReloadHintTTL,
 					extChanged: tab.ExternalChanged,
 					locale:     i18n.Active(),
 				}
 			}, func(tk editorToolbarKey) {
-				ui.Row().Unselectable().Style(mygostyle.Padding(5, 10), mygostyle.Gap(6), mygostyle.Align(mygostyle.Center), mygostyle.Wrap(true), mygostyle.Background(p.Card), mygostyle.BorderColor(p.Divider), mygostyle.NoShrink(true), mygostyle.BorderWidth(0, 0, 1, 0)).Children(func() {
+				// 24px 极简轻面包屑条：去按钮墙，仅在脏态显示保存主按钮与上下文格式切换，不重复放「更多」菜单。
+				ui.Row().Key("cws-editor-breadcrumb-bar").Unselectable().Style(mygostyle.MinHeight(24), mygostyle.Padding(2, 10), mygostyle.Gap(6), mygostyle.Align(mygostyle.Center), mygostyle.Background(p.Canvas), mygostyle.BorderColor(p.Divider), mygostyle.NoShrink(true), mygostyle.BorderWidth(0, 0, 1, 0)).Children(func() {
 					m.renderEditorBreadcrumbs(p, tab)
 
 					if tk.autoReload {
 						uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_codews_ext_synced_badge"))
 					}
 
-					if tk.hasState {
-						if tk.modified {
-							uikit.RenderPrimaryAction(p, "cws-save-file", uikit.IconCheck, i18n.T("t_codews_btn_save_file"), func() {
-								m.saveActiveCodeTab()
-							})
-						} else {
-							uikit.RenderPillButton(p, "cws-save-file", uikit.IconCheck, i18n.T("t_common_save"), false, func() {
-								m.saveActiveCodeTab()
-							})
-						}
-						uikit.RenderPillButton(p, "cws-find-file", uikit.IconSearch, i18n.T("t_codews_btn_find_in_file"), tk.findOpen, func() {
-							if m.cwsPower != nil && m.cwsPower.FindBar.Open {
-								m.closeCodeEditorFindBar()
-							} else {
-								m.OpenCodeEditorFindBar()
-							}
+					if tk.hasState && !tk.truncPrev && tk.modified {
+						tabCopy := tab
+						saveBtn := ui.ButtonBase().Key("cws-save-file").Style(
+							mygostyle.Height(20), mygostyle.Padding(0, 7), mygostyle.Radius(5),
+							mygostyle.Align(mygostyle.Center), mygostyle.Gap(4), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
+							mygostyle.Background(p.Accent), mygostyle.Hover(mygostyle.Background(p.AccentHover)), uikit.ControlMotion,
+						).Label(i18n.T("t_codews_btn_save_file"))
+						saveBtn.Children(func() {
+							ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(10.5, 10.5), mygostyle.TextColor(p.AccentText), mygostyle.NoShrink(true))
+							ui.Text(i18n.T("t_codews_btn_save_file")).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.AccentText), mygostyle.SingleLine(true))
 						})
-						uikit.RenderPillButton(p, "cws-outline-file", uikit.IconList, i18n.T("t_codews_btn_outline"), false, func() {
-							m.OpenOutlineModal()
-						})
-
-						uikit.RenderPillButton(p, "cws-reload-file", uikit.IconRefresh, i18n.T("t_codews_btn_reload_file"), false, func() {
-							m.reloadCodeTab(tab)
-						})
-
-						uikit.RenderToggleChip(p, "cws-wrap-file", i18n.T("t_agents_raw_soft_wrap"), tk.softWrap, func() {
-							tab.SoftWrap = !tab.SoftWrap
-							m.editorRev.Bump()
-						})
-						uikit.RenderToggleChip(p, "cws-minimap-file", i18n.T("t_editor_minimap_label"), tk.minimap, func() {
-							uikit.ToggleEditorMinimap()
-							uikit.MarkScopedUpdate()
-						})
-
-						if tk.isMD {
-							mdLbl := i18n.T("t_codews_btn_md_preview")
-							if tk.mdPrev {
-								mdLbl = i18n.T("t_codews_btn_md_source")
-							}
-							uikit.RenderToggleChip(p, "cws-md-prev", mdLbl, tk.mdPrev, func() {
-								tab.MarkdownPrev = !tab.MarkdownPrev
-								m.editorRev.Bump()
-							})
-						}
-						if tk.isSVG {
-							svgLbl := i18n.T("t_codews_btn_md_source")
-							if tk.svgSrc {
-								svgLbl = i18n.T("t_codews_btn_md_preview")
-							}
-							uikit.RenderToggleChip(p, "cws-svg-tgl", svgLbl, !tk.svgSrc, func() {
-								tab.SVGSourceMode = !tab.SVGSourceMode
-								m.editorRev.Bump()
-							})
-						}
+						saveBtn.OnClick(uikit.Action(func() {
+							m.saveCodeTab(tabCopy, false)
+						}))
 					}
-					uikit.RenderPillButton(p, "cws-copy-fpath", uikit.IconCopy, i18n.T("t_common_copy"), false, func() {
-						m.copyToClipboard(tab.Path)
-						m.toast(i18n.T("t_common_copied"), tab.Name, "info")
-						uikit.MarkScopedUpdate()
-					})
 
-					uikit.RenderPillButton(p, "cws-reveal-file", uikit.IconFolder, i18n.T("t_agents_action_dir_short"), false, func() {
-						_ = registry.OpenInExplorer(tab.Path)
-						uikit.MarkScopedUpdate()
-					})
+					renderModePill := func(key, label string, active bool, onTap func()) {
+						bg, fg := mygostyle.Transparent, p.TextSecondary
+						if active {
+							bg, fg = p.AccentSoft, p.Accent
+						}
+						b := ui.ButtonBase().Key(key).Style(
+							mygostyle.Height(20), mygostyle.Padding(0, 6), mygostyle.Radius(4),
+							mygostyle.Align(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
+							mygostyle.Background(bg), mygostyle.Hover(mygostyle.Background(p.CardHover)), uikit.ControlMotion,
+						).Label(label)
+						b.Children(func() {
+							ui.Text(label).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(fg), mygostyle.SingleLine(true))
+						})
+						b.OnClick(uikit.Action(onTap))
+					}
+
+					if tk.hasState && tk.isMD {
+						ui.Row().Key("cws-md-modes").Style(mygostyle.Gap(2), mygostyle.Padding(1), mygostyle.Radius(5), mygostyle.Background(p.SurfaceSub), mygostyle.NoShrink(true)).Children(func() {
+							renderModePill("cws-md-mode-src", i18n.T("t_codews_btn_md_source"), !tk.mdPrev && !tk.mdSplit, func() {
+								tab.MarkdownPrev = false
+								tab.MarkdownSplit = false
+								m.editorRev.Bump()
+							})
+							renderModePill("cws-md-mode-split", i18n.T("t_codews_btn_md_split"), tk.mdSplit, func() {
+								tab.MarkdownPrev = false
+								tab.MarkdownSplit = true
+								m.editorRev.Bump()
+							})
+							renderModePill("cws-md-mode-prev", i18n.T("t_codews_btn_md_preview"), tk.mdPrev, func() {
+								tab.MarkdownPrev = true
+								tab.MarkdownSplit = false
+								m.editorRev.Bump()
+							})
+						})
+					}
+					if tk.hasState && tk.isSVG {
+						ui.Row().Key("cws-svg-modes").Style(mygostyle.Gap(2), mygostyle.Padding(1), mygostyle.Radius(5), mygostyle.Background(p.SurfaceSub), mygostyle.NoShrink(true)).Children(func() {
+							renderModePill("cws-svg-mode-src", i18n.T("t_codews_btn_md_source"), tk.svgMode == "source", func() {
+								tab.SVGViewMode = "source"
+								m.editorRev.Bump()
+							})
+							renderModePill("cws-svg-mode-split", i18n.T("t_codews_btn_md_split"), tk.svgMode == "split", func() {
+								tab.SVGViewMode = "split"
+								m.editorRev.Bump()
+							})
+							renderModePill("cws-svg-mode-prev", i18n.T("t_codews_btn_md_preview"), tk.svgMode == "preview", func() {
+								tab.SVGViewMode = "preview"
+								m.editorRev.Bump()
+							})
+						})
+					}
+					if tk.hasState && tk.isCSV {
+						ui.Row().Key("cws-csv-modes").Style(mygostyle.Gap(2), mygostyle.Padding(1), mygostyle.Radius(5), mygostyle.Background(p.SurfaceSub), mygostyle.NoShrink(true)).Children(func() {
+							renderModePill("cws-csv-mode-tbl", i18n.T("t_codews_preview_mode_table"), !tk.csvSrc, func() {
+								tab.TableSourceMode = false
+								m.editorRev.Bump()
+							})
+							renderModePill("cws-csv-mode-src", i18n.T("t_codews_btn_md_source"), tk.csvSrc, func() {
+								tab.TableSourceMode = true
+								m.editorRev.Bump()
+							})
+						})
+					}
 				})
 
 				m.renderCodeTabExternalConflictBanner(p, tab)
+				if tk.truncPrev {
+					ui.Row().Key("cws-trunc-banner").Unselectable().Style(
+						mygostyle.Padding(6, 12), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center),
+						mygostyle.Background(p.WarningSoft), mygostyle.BorderColor(p.Warning.Alpha(0.35)),
+						mygostyle.NoShrink(true), mygostyle.BorderWidth(0, 0, 1, 0),
+					).Children(func() {
+						ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(13, 13), mygostyle.TextColor(p.Warning), mygostyle.NoShrink(true))
+						modeLbl := i18n.T("t_codews_large_preview_head_banner")
+						if tk.prevMode == "tail" {
+							modeLbl = i18n.T("t_codews_large_preview_tail_banner")
+						}
+						ui.Text(fmt.Sprintf("%s (%s)", modeLbl, uikit.FormatBytes(tab.Size))).Style(
+							mygostyle.FontSize(p.FS(11)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))),
+							mygostyle.TextColor(p.Warning), mygostyle.Grow(1), mygostyle.SingleLine(true),
+						)
+						if tk.prevMode == "tail" {
+							uikit.RenderPillButton(p, "cws-trunc-head", uikit.IconArrowUp, i18n.T("t_codews_btn_preview_head"), false, func() {
+								m.OpenLargeFilePreviewSlice(tab, false)
+							})
+						} else {
+							uikit.RenderPillButton(p, "cws-trunc-tail", uikit.IconChevronDown, i18n.T("t_codews_btn_preview_tail"), false, func() {
+								m.OpenLargeFilePreviewSlice(tab, true)
+							})
+						}
+						uikit.RenderPillButton(p, "cws-trunc-saveas", uikit.IconSave, i18n.T("t_codews_btn_save_as"), false, func() {
+							m.SaveCodeTabAsDialogAsync(tab)
+						})
+					})
+				}
 			})
 
 			m.renderCodeTabFindReplaceBar(p, tab)
 
 			ui.DynamicOn(func() codeEditorBodyKey {
 				m.editorRev.Track()
-				return codeEditorBodyKey{
-					path:     tab.Path,
-					statePtr: tab.State,
-					loading:  tab.Loading,
-					loadErr:  tab.LoadErr,
-					tooLarge: tab.TooLarge,
-					isBinary: tab.IsBinary,
-					isImage:  tab.isImageFile(),
-					imgZoom:  tab.ImageZoom,
-					mdPrev:   tab.isMarkdown() && tab.MarkdownPrev && tab.EditBuf != nil,
-				}
+				return buildCodeEditorBodyKey(tab)
 			}, func(bk codeEditorBodyKey) {
 				switch {
 				case bk.loading:
@@ -1403,25 +1633,34 @@ func (m *Module) renderPrimaryCodeEditorBody(p uikit.Palette) {
 						ui.Text(bk.loadErr).Style(mygostyle.FontSize(p.FS(12)), mygostyle.TextColor(p.Danger))
 					})
 				case bk.tooLarge:
-					ui.Column().Style(mygostyle.Grow(1), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Gap(8), mygostyle.Padding(20)).Children(func() {
+					ui.Column().Style(mygostyle.Grow(1), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Gap(10), mygostyle.Padding(20)).Children(func() {
 						ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(24, 24), mygostyle.TextColor(p.Warning))
 						ui.Text(i18n.Tf("t_codews_file_too_large", i18n.Args{"size": uikit.FormatBytes(tab.Size)})).Style(mygostyle.FontSize(p.FS(12.5)), mygostyle.TextColor(p.Text))
-						uikit.RenderPillButton(p, "cws-big-dir", uikit.IconFolder, i18n.T("t_codews_menu_reveal_dir"), false, func() {
-							_ = registry.OpenInExplorer(tab.Path)
-							uikit.MarkScopedUpdate()
+						ui.Row().Style(mygostyle.Gap(8), mygostyle.Wrap(true)).Children(func() {
+							uikit.RenderPrimaryAction(p, "cws-big-head", uikit.IconEye, i18n.T("t_codews_btn_preview_head"), func() {
+								m.OpenLargeFilePreviewSlice(tab, false)
+							})
+							uikit.RenderPillButton(p, "cws-big-tail", uikit.IconChevronDown, i18n.T("t_codews_btn_preview_tail"), false, func() {
+								m.OpenLargeFilePreviewSlice(tab, true)
+							})
+							uikit.RenderPillButton(p, "cws-big-dir", uikit.IconFolder, i18n.T("t_codews_menu_reveal_dir"), false, func() {
+								_ = registry.OpenInExplorer(tab.Path)
+								uikit.MarkScopedUpdate()
+							})
 						})
 					})
+				case bk.isArchive:
+					m.renderArchiveFilePreview(p, tab)
+				case bk.isSQLite:
+					m.renderSQLiteFilePreview(p, tab)
+				case bk.isFont:
+					m.renderFontFilePreview(p, tab)
 				case bk.isImage:
 					m.renderImageFilePreview(p, tab)
 				case bk.isBinary:
-					ui.Column().Style(mygostyle.Grow(1), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Gap(8), mygostyle.Padding(20)).Children(func() {
-						ui.Icon(uikit.IconFile).Style(uikit.SizeAttr(24, 24), mygostyle.TextColor(p.TextMuted))
-						ui.Text(i18n.T("t_codews_file_binary")).Style(mygostyle.FontSize(p.FS(12.5)), mygostyle.TextColor(p.Text))
-						uikit.RenderPillButton(p, "cws-bin-dir", uikit.IconFolder, i18n.T("t_codews_menu_reveal_dir"), false, func() {
-							_ = registry.OpenInExplorer(tab.Path)
-							uikit.MarkScopedUpdate()
-						})
-					})
+					m.renderBinaryHexPreview(p, tab)
+				case bk.csvTable:
+					m.renderCSVTablePreview(p, tab)
 				case bk.mdPrev:
 					ui.ScrollView().Selectable().Style(mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Padding(14, 18)).Children(func() {
 						ui.DynamicOn(func() uint64 {
@@ -1462,41 +1701,106 @@ func (m *Module) renderPrimaryCodeEditorBody(p uikit.Palette) {
 						}
 						lastDirty = tab.modified()
 					})
-					m.renderEditorStickyScroll(p, tab, topLineSig)
-					uikit.RenderEditorWithMinimap(tab.State, p, uikit.EditorMinimapOptions{
-						Key:        "cws-ed-" + tab.Path,
-						CursorLine: func() int { return liveSnapSig.Peek().line },
-						EditorRef:  &tab.EditorHandle,
-						OnFocusChange: func(focused bool) {
-							if focused {
-								m.codeWS.FocusedSplitPane = 0
-							} else {
-								m.maybeAutoSaveTabOnFocusLoss(tab)
-							}
-						},
-						OnScrollChange: func(scrollY float64) {
-							if tab.EditBuf == nil || tab.State == nil {
-								return
-							}
-							approxTop := ui.Untrack(func() int { return editorTopLogicalLine(tab.State, scrollY) })
-							if topLineSig.Peek() != approxTop {
-								topLineSig.Set(approxTop)
-							}
-						},
-						CustomOnInput: func(ev editor.InputEvent) bool {
-							if ev.Kind == editor.InputPointerDown {
-								switch ev.Button {
-								case 3:
-									uikit.Action(func() { m.NavigateHistoryBack() })()
-									return true
-								case 4:
-									uikit.Action(func() { m.NavigateHistoryForward() })()
-									return true
+					renderPrimaryEditorCore := func() {
+						m.renderTabMergeConflictBanner(p, tab)
+						m.renderTabSignatureHelpBanner(p, tab)
+						m.renderEditorStickyScroll(p, tab, topLineSig)
+						uikit.RenderEditorWithMinimap(tab.State, p, uikit.EditorMinimapOptions{
+							Key:        "cws-ed-" + tab.Path,
+							CursorLine: func() int { return liveSnapSig.Peek().line },
+							EditorRef:  &tab.EditorHandle,
+							OnFocusChange: func(focused bool) {
+								if focused {
+									m.codeWS.FocusedSplitPane = 0
+								} else {
+									m.maybeAutoSaveTabOnFocusLoss(tab)
 								}
-							}
-							return false
-						},
-					})
+							},
+							OnScrollChange: func(scrollY float64) {
+								if tab.EditBuf == nil || tab.State == nil {
+									return
+								}
+								approxTop := ui.Untrack(func() int { return editorTopLogicalLine(tab.State, scrollY) })
+								if topLineSig.Peek() != approxTop {
+									topLineSig.Set(approxTop)
+								}
+							},
+							CustomOnInput: func(ev editor.InputEvent) bool {
+								return m.handleCodeEditorCustomInput(tab, tab.State, ev)
+							},
+						})
+					}
+					if bk.mdSplit {
+						if tab.InnerSplitPct < 15 || tab.InnerSplitPct > 85 {
+							tab.InnerSplitPct = 52
+						}
+						ui.SplitPercent(
+							uikit.BindFloat32(&tab.InnerSplitPct, nil),
+							func() {
+								ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.MinHeight(0)).Children(renderPrimaryEditorCore)
+							},
+							func() {
+								ui.ScrollView().Key("cws-md-live-"+tab.Path).Selectable().Style(
+									mygostyle.Grow(1), mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill),
+									mygostyle.MinWidth(0), mygostyle.MinHeight(0), mygostyle.Padding(14, 18),
+									mygostyle.Background(p.Canvas),
+								).Children(func() {
+									ui.DynamicOn(func() uint64 {
+										m.editorRev.Track()
+										return liveSnapSig.Get().bufVer
+									}, func(_ uint64) {
+										mdOpts := uikit.MarkdownOptions(p, uikit.MarkdownCodeLabels{
+											Copy:            i18n.T("t_md_code_copy"),
+											Copied:          i18n.T("t_md_code_copied"),
+											PasteToTerminal: i18n.T("t_md_code_paste_terminal"),
+											RunInTerminal:   i18n.T("t_md_code_run_terminal"),
+										}, uikit.MarkdownCodeCallbacks{
+											OnPaste: func(code string) { m.handleMarkdownCodePaste(code) },
+											OnRun:   func(code string) { m.handleMarkdownCodeRun(code) },
+										})
+										markdown.View(tab.markdownText(), mdOpts)
+									})
+								})
+							},
+						).Limits(ui.SplitLimits{FirstMin: 220, SecondMin: 220}).Reset(52).
+							Key("cws-md-split-"+tab.Path).Style(mygostyle.Grow(1), mygostyle.Width(mygostyle.Fill), mygostyle.MinHeight(0))
+					} else if bk.svgSplit {
+						if tab.InnerSplitPct < 15 || tab.InnerSplitPct > 85 {
+							tab.InnerSplitPct = 50
+						}
+						ui.SplitPercent(
+							uikit.BindFloat32(&tab.InnerSplitPct, nil),
+							func() {
+								ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.MinHeight(0)).Children(renderPrimaryEditorCore)
+							},
+							func() {
+								type svgSplitPaneKey struct {
+									rev  uint64
+									zoom float32
+									fit  bool
+									bg   string
+								}
+								ui.DynamicOn(func() svgSplitPaneKey {
+									m.editorRev.Track()
+									if !m.shouldRunWorkspaceIOAsync() {
+										_ = liveSnapSig.Get()
+										m.scheduleSVGPreviewParse(tab)
+									}
+									return svgSplitPaneKey{
+										rev:  tab.svgRenderRev,
+										zoom: tab.ImageZoom,
+										fit:  tab.ImageFitMode,
+										bg:   tab.ImageBgMode,
+									}
+								}, func(_ svgSplitPaneKey) {
+									m.renderVisualImagePane(p, tab, true)
+								})
+							},
+						).Limits(ui.SplitLimits{FirstMin: 200, SecondMin: 200}).Reset(50).
+							Key("cws-svg-split-"+tab.Path).Style(mygostyle.Grow(1), mygostyle.Width(mygostyle.Fill), mygostyle.MinHeight(0))
+					} else {
+						renderPrimaryEditorCore()
+					}
 					ui.Watch(func() editorLiveSnap {
 						return computeEditorLiveSnap(tab)
 					}, func(cur, prev editorLiveSnap) {
@@ -1506,8 +1810,8 @@ func (m *Module) renderPrimaryCodeEditorBody(p uikit.Palette) {
 							m.recordNavLocation(tab.Path, cur.line+1, cur.col+1)
 						}
 						if cur.bufVer != prev.bufVer {
-							if tab.Preview {
-								tab.Preview = false
+							if tab.isSVGFile() {
+								m.scheduleSVGPreviewParse(tab)
 							}
 							nowDirty := tab.modified()
 							if nowDirty != lastDirty {
@@ -1515,8 +1819,7 @@ func (m *Module) renderPrimaryCodeEditorBody(p uikit.Palette) {
 								m.syncTickNeedFlags()
 								m.editorRev.Bump()
 							}
-							m.scheduleAutoSaveAfterDelay(tab)
-							m.scheduleCodeWorkspaceSaveDebounced(1500 * time.Millisecond)
+							m.onCodeTabBufferEdited(tab, tab.State, cur.bufVer)
 						}
 					})
 					m.renderEditorStatusBar(p, tab, liveSnapSig)
@@ -1628,6 +1931,10 @@ func (m *Module) renderCodeWorkspaceTerminalPane(p uikit.Palette) {
 				}
 			}, func(sk termScopeKey) {
 				scopeLbl := i18n.Tf("t_codews_term_scope_proj", i18n.Args{"count": sk.filtCnt})
+				if m.IsTerminalOnlyLayout() {
+					uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, scopeLbl)
+					return
+				}
 				if sk.showAll {
 					scopeLbl = i18n.Tf("t_codews_term_scope_all", i18n.Args{"count": sk.allCnt})
 				}
@@ -1734,6 +2041,10 @@ func (m *Module) renderCodeWorkspaceTerminalPane(p uikit.Palette) {
 							tbtn.OnClick(uikit.Action(func() {
 								m.codeWS.ActiveTermID = sCopy.ID
 								m.selectTerminalSession(sCopy.ID)
+								if m.IsTerminalOnlyLayout() {
+									m.selectCardTab(m.findCardHostForSession(sCopy.ID), sCopy.ID)
+								}
+								m.termRev.Bump()
 							}))
 						}
 					})
@@ -1830,6 +2141,12 @@ func (m *Module) renderQuickOpenModal(p uikit.Palette) {
 								case ui.KeyDown:
 									m.modalRev.Action(func() {
 										parsed := codews.ParseQuickOpenQuery(m.codeWS.QuickOpen.Query)
+										if parsed.Mode == codews.QuickOpenModeWorkspaceSymbol {
+											if m.cwsPower != nil && len(m.cwsPower.WSSymbolHits) > 0 {
+												m.codeWS.QuickOpen.SelectedIdx = (m.codeWS.QuickOpen.SelectedIdx + 1) % len(m.cwsPower.WSSymbolHits)
+											}
+											return
+										}
 										if parsed.Mode == codews.QuickOpenModeSymbol {
 											if tab := m.activeCodeTab(); tab != nil {
 												if syms := codews.FilterDocumentSymbols(m.ensureTabSymbols(tab), parsed.Query, 120); len(syms) > 0 {
@@ -1846,6 +2163,13 @@ func (m *Module) renderQuickOpenModal(p uikit.Palette) {
 								case ui.KeyUp:
 									m.modalRev.Action(func() {
 										parsed := codews.ParseQuickOpenQuery(m.codeWS.QuickOpen.Query)
+										if parsed.Mode == codews.QuickOpenModeWorkspaceSymbol {
+											if m.cwsPower != nil && len(m.cwsPower.WSSymbolHits) > 0 {
+												n := len(m.cwsPower.WSSymbolHits)
+												m.codeWS.QuickOpen.SelectedIdx = (m.codeWS.QuickOpen.SelectedIdx - 1 + n) % n
+											}
+											return
+										}
 										if parsed.Mode == codews.QuickOpenModeSymbol {
 											if tab := m.activeCodeTab(); tab != nil {
 												if syms := codews.FilterDocumentSymbols(m.ensureTabSymbols(tab), parsed.Query, 120); len(syms) > 0 {
@@ -1891,6 +2215,19 @@ func (m *Module) renderQuickOpenModal(p uikit.Palette) {
 												}
 											}
 											return
+										case codews.QuickOpenModeWorkspaceSymbol:
+											if m.cwsPower != nil && len(m.cwsPower.WSSymbolHits) > 0 {
+												idx := m.codeWS.QuickOpen.SelectedIdx
+												if idx < 0 || idx >= len(m.cwsPower.WSSymbolHits) {
+													idx = 0
+												}
+												sym := m.cwsPower.WSSymbolHits[idx]
+												m.codeWS.QuickOpen.Open = false
+												m.recordCurrentCursorForNav()
+												m.openWorkspaceFileAtLine(sym.AbsPath, sym.Symbol.Line, 1)
+												m.bumpOverlayVisibility(&m.editorRev)
+											}
+											return
 										}
 										if n := len(m.codeWS.QuickOpen.Hits); n > 0 {
 											idx := m.codeWS.QuickOpen.SelectedIdx
@@ -1915,7 +2252,14 @@ func (m *Module) renderQuickOpenModal(p uikit.Palette) {
 						inp.Key("cws-qo-inp").
 							Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.FontSize(p.FS(13)), mygostyle.TextColor(p.Text)).
 							Label(i18n.T("t_codews_btn_quick_open"))
-						uikit.AutoFocusAndSelectAll(inp)
+						// 若以 '#'/'@'/':'/'>' 触发特定检索模式（如 Ctrl+T 工作区符号），将光标置于前缀末尾，避免首键输入覆盖模式前缀。
+						initQ := m.codeWS.QuickOpen.Query
+						if len(initQ) == 1 && (initQ == "#" || initQ == "@" || initQ == ":" || initQ == ">") {
+							inp.AutoFocus()
+							inp.SetTextSelection(1, 1)
+						} else {
+							uikit.AutoFocusAndSelectAll(inp)
+						}
 						m.codeWS.QuickOpen.Input = inp
 
 						uikit.RenderPillButton(p, "cws-qo-close", uikit.IconClose, i18n.T("t_common_close"), false, func() {
@@ -1927,12 +2271,14 @@ func (m *Module) renderQuickOpenModal(p uikit.Palette) {
 					ui.Box().Style(mygostyle.Height(1), mygostyle.Width(mygostyle.Fill), mygostyle.Background(p.Divider))
 
 					type quickOpenHitsKey struct {
-						query       string
-						searching   bool
-						selectedIdx int
-						hitsHash    uint64
-						iconPack    uikit.FileIconPackID
-						locale      string
+						query          string
+						searching      bool
+						selectedIdx    int
+						hitsHash       uint64
+						wsSymHash      uint64
+						wsSymSearching bool
+						iconPack       uikit.FileIconPackID
+						locale         string
 					}
 					ui.ScrollView().Style(mygostyle.MaxHeight(360)).Children(func() {
 						ui.DynamicOn(func() quickOpenHitsKey {
@@ -1942,13 +2288,25 @@ func (m *Module) renderQuickOpenModal(p uikit.Palette) {
 							for _, hit := range m.codeWS.QuickOpen.Hits {
 								h = fnvMixStr(h, hit.AbsPath)
 							}
+							sh := uint64(fnvOffset64)
+							wsSearching := false
+							if m.cwsPower != nil {
+								wsSearching = m.cwsPower.WSSymbolSearching
+								sh = fnvMixInt(sh, len(m.cwsPower.WSSymbolHits))
+								for _, sym := range m.cwsPower.WSSymbolHits {
+									sh = fnvMixStr(sh, sym.AbsPath)
+									sh = fnvMixInt(sh, sym.Symbol.Line)
+								}
+							}
 							return quickOpenHitsKey{
-								query:       m.codeWS.QuickOpen.Query,
-								searching:   m.codeWS.QuickOpen.Searching,
-								selectedIdx: m.codeWS.QuickOpen.SelectedIdx,
-								hitsHash:    h,
-								iconPack:    m.effectiveFileIconPack(),
-								locale:      i18n.Active(),
+								query:          m.codeWS.QuickOpen.Query,
+								searching:      m.codeWS.QuickOpen.Searching,
+								selectedIdx:    m.codeWS.QuickOpen.SelectedIdx,
+								hitsHash:       h,
+								wsSymHash:      sh,
+								wsSymSearching: wsSearching,
+								iconPack:       m.effectiveFileIconPack(),
+								locale:         i18n.Active(),
 							}
 						}, func(qk quickOpenHitsKey) {
 							parsed := codews.ParseQuickOpenQuery(qk.query)
@@ -2039,6 +2397,53 @@ func (m *Module) renderQuickOpenModal(p uikit.Palette) {
 										row.OnClick(uikit.Action(func() {
 											m.codeWS.QuickOpen.Open = false
 											m.openWorkspaceFileAtLine(tab.Path, sCopy.Line, 1)
+											m.bumpOverlayVisibility(&m.editorRev)
+										}))
+									}
+									return
+								case codews.QuickOpenModeWorkspaceSymbol:
+									var wsSyms []codews.WorkspaceSymbolHit
+									if m.cwsPower != nil {
+										wsSyms = m.cwsPower.WSSymbolHits
+									}
+									if len(wsSyms) == 0 {
+										msg := i18n.T("t_codews_ws_sym_empty")
+										if qk.wsSymSearching {
+											msg = i18n.T("t_codews_qo_searching")
+										}
+										ui.Text(msg).Style(mygostyle.FontSize(p.FS(12)), mygostyle.TextColor(p.TextMuted), mygostyle.Padding(14, 10))
+										return
+									}
+									if m.codeWS.QuickOpen.SelectedIdx < 0 || m.codeWS.QuickOpen.SelectedIdx >= len(wsSyms) {
+										m.codeWS.QuickOpen.SelectedIdx = 0
+									}
+									for idx, sym := range wsSyms {
+										sCopy := sym
+										isSel := idx == m.codeWS.QuickOpen.SelectedIdx
+										bgCol, bdCol := mygostyle.Transparent, mygostyle.Transparent
+										hov := mygostyle.Hover(mygostyle.Background(p.CardHover))
+										if isSel {
+											bgCol, bdCol = p.AccentSoft, p.AccentBorder
+											hov = mygostyle.Hover(mygostyle.Background(p.AccentSoft))
+										}
+										lbl, bBg, bFg := symbolKindBadge(p, sCopy.Symbol.Kind)
+										row := ui.ButtonBase().Key(fmt.Sprintf("qowssym-%d-%s-%d", idx, sCopy.AbsPath, sCopy.Symbol.Line)).Style(
+											mygostyle.Width(mygostyle.Fill), mygostyle.Padding(6, 10), mygostyle.Radius(7),
+											mygostyle.Justify(mygostyle.Start), mygostyle.Align(mygostyle.Center),
+											mygostyle.Gap(7), mygostyle.Cursor(mygostyle.CursorPointer),
+											mygostyle.Background(bgCol), mygostyle.BorderWidth(1), mygostyle.BorderColor(bdCol), hov,
+										).Label(sCopy.Symbol.Name)
+										row.Children(func() {
+											ui.Box().Style(uikit.SizeAttr(17, 17), mygostyle.Radius(4), mygostyle.Background(bBg), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
+												ui.Text(lbl).Style(mygostyle.FontSize(p.FS(9.5)), mygostyle.Font(p.Mono()), mygostyle.FontWeight(mygostyle.Weight(p.MonoFW(700))), mygostyle.TextColor(bFg))
+											})
+											ui.Text(sCopy.Symbol.Name).Style(mygostyle.FontSize(p.FS(12)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.Text), mygostyle.NoShrink(true)).Direction(ui.LeftToRight)
+											ui.Text(fmt.Sprintf("%s:%d", sCopy.RelPath, sCopy.Symbol.Line)).Style(mygostyle.FontSize(p.FS(10.5)), mygostyle.Font(p.Mono()), mygostyle.TextColor(p.TextMuted), mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.SingleLine(true)).Direction(ui.LeftToRight)
+										})
+										row.OnClick(uikit.Action(func() {
+											m.codeWS.QuickOpen.Open = false
+											m.recordCurrentCursorForNav()
+											m.openWorkspaceFileAtLine(sCopy.AbsPath, sCopy.Symbol.Line, 1)
 											m.bumpOverlayVisibility(&m.editorRev)
 										}))
 									}

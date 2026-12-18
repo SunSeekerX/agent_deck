@@ -95,6 +95,36 @@ func TestPaletteLightDarkAllPresetsAndContrast(t *testing.T) {
 		t.Fatalf("expected unknown theme to fall back to default dark, got id=%q dark=%v", got.PresetID, got.Dark)
 	}
 
+	// 验证饱和强调色实心按钮文字统一使用纯白（如液态玻璃/macOS 蓝、默认/蔚蓝、锤子红、港风红、翡翠绿等），
+	// 仅在真正高明度浅色强调底（如暗色青瓷/暗色琥珀）回退深色文字。
+	white := s.Hex("#FFFFFF")
+	darkInk := s.Hex("#141922")
+	for _, tc := range []struct {
+		preset string
+		dark   bool
+		want   s.Color
+	}{
+		{"liquid_glass", false, white},
+		{"liquid_glass", true, white},
+		{"macos", false, white},
+		{"macos", true, white},
+		{"default", false, white},
+		{"default", true, white},
+		{"azure", true, white},
+		{"smartisan", true, white},
+		{"neon_hk", true, white},
+		{"emerald", true, white},
+		{"classic", true, white},
+		{"celadon", true, darkInk},
+		{"amber", true, darkInk},
+	} {
+		got := PaletteForOptions(tc.preset, tc.dark, 100).AccentText
+		if got != tc.want {
+			t.Errorf("preset %q dark=%v: AccentText = #%02X%02X%02X, want #%02X%02X%02X",
+				tc.preset, tc.dark, got.R, got.G, got.B, tc.want.R, tc.want.G, tc.want.B)
+		}
+	}
+
 	// 验证字体缩放、字重偏移与 BuildUIThemeWithOptions
 	p := PaletteFor(true)
 	p.FontScale = 1.25
@@ -428,15 +458,16 @@ func TestRenderFloatingFindOverlayLightDarkAndReactiveStatus(t *testing.T) {
 func TestAttachResponsiveWheelScrollNoBackwardJumpAfterExternalScroll(t *testing.T) {
 	ui.TakeTurn(t)
 	st := ui.NewScrollState()
-	var handleWheel func(ev ui.ScrollEvent, fromForwarder bool) bool
 	tt := ui.NewTester(func() {
-		sv := ui.ScrollView().Style(s.Width(400), s.Height(300))
-		sv.TrackScroll(st)
-		handleWheel = newResponsiveWheelHandler(st)
-		sv.Children(func() {
-			ui.Box().Style(s.Width(s.Fill), s.Height(2400))
+		ui.Column().Style(s.Width(400), s.Height(340)).Children(func() {
+			hdr := ui.Box().Style(s.Width(400), s.Height(40), s.NoShrink(true))
+			sv := ui.ScrollView().Style(s.Width(400), s.Height(300))
+			AttachResponsiveWheelScroll(sv, st, hdr)
+			sv.Children(func() {
+				ui.Box().Style(s.Width(s.Fill), s.Height(2400))
+			})
 		})
-	}, 400, 300)
+	}, 400, 340)
 	t.Cleanup(tt.Close)
 	tt.Frame()
 
@@ -444,42 +475,75 @@ func TestAttachResponsiveWheelScrollNoBackwardJumpAfterExternalScroll(t *testing
 		t.Fatalf("expected scrollable viewport maxY >= 1500, got %v", st.MaxY())
 	}
 
-	// 1. 向下滚动两格，建立 targetY (~300px)
-	if !handleWheel(ui.ScrollEvent{DY: 100}, false) {
-		t.Fatal("first downward wheel event was not handled")
-	}
-	tt.Advance(20 * time.Millisecond)
-	if !handleWheel(ui.ScrollEvent{DY: 100}, false) {
-		t.Fatal("second downward wheel event was not handled")
-	}
-	tt.Advance(20 * time.Millisecond)
+	center := ui.Point{X: 200, Y: 180}
+	headerPt := ui.Point{X: 200, Y: 20}
 
-	// 2. 在 220ms 窗口内通过滚动条/程序跳到 800px，再继续向下滚轮，绝不能反向回跳到旧 targetY (~326px)
+	// 1. 连续向下滚轮（含 120ms 间隔），每步严格单调前进绝不回滚
+	prev := float32(0)
+	for _, gap := range []time.Duration{20 * time.Millisecond, 20 * time.Millisecond, 120 * time.Millisecond} {
+		tt.Wheel(center, 0, 100, false, 0)
+		tt.Advance(gap)
+		if cur := st.Y(); cur+0.5 < prev {
+			t.Fatalf("downward wheel rolled back: prev=%.1f cur=%.1f", prev, cur)
+		} else {
+			prev = cur
+		}
+	}
+
+	// 2. 离散与高精度滚轮混发绝不回跳
+	tt.Wheel(center, 0, 100, false, 0)
+	tt.Wheel(center, 0, 60, true, 0)
+	tt.Wheel(center, 0, 60, true, 0)
+	tt.Frame()
+	midY := st.Y()
+	tt.Advance(180 * time.Millisecond)
+	if endY := st.Y(); endY+0.5 < midY {
+		t.Fatalf("interleaved discrete+precise wheel rolled back: mid=%.1f end=%.1f", midY, endY)
+	}
+
+	// 3. 外部滚动条/程序跳到 800px，再继续向下滚轮绝不能反向回跳
 	st.ScrollTo(0, 800)
 	tt.Frame()
-	if !handleWheel(ui.ScrollEvent{DY: 100}, false) {
-		t.Fatal("downward wheel event after jump to 800 was not handled")
-	}
-	tt.Advance(140 * time.Millisecond)
+	tt.Wheel(center, 0, 100, false, 0)
+	tt.Advance(180 * time.Millisecond)
 	if got := st.Y(); got <= 800 {
 		t.Fatalf("downward wheel jumped backward after external scroll to 800: got Y=%.1f", got)
 	}
 
-	// 3. 向上滚轮建立较高 targetY 后，外部跳到 200px，220ms 内继续向上滚轮必须继续向上（<200）而非正向回跳
+	// 4. 向上滚轮中途外部跳到 200px，继续向上滚轮必须继续向上（<200）而非正向回跳
 	st.ScrollTo(0, 1200)
 	tt.Frame()
-	if !handleWheel(ui.ScrollEvent{DY: -100}, false) {
-		t.Fatal("upward wheel event was not handled")
-	}
+	tt.Wheel(center, 0, -100, false, 0)
 	tt.Advance(20 * time.Millisecond)
 	st.ScrollTo(0, 200)
 	tt.Frame()
-	if !handleWheel(ui.ScrollEvent{DY: -100}, false) {
-		t.Fatal("upward wheel event after jump to 200 was not handled")
-	}
-	tt.Advance(140 * time.Millisecond)
+	tt.Wheel(center, 0, -100, false, 0)
+	tt.Advance(180 * time.Millisecond)
 	if got := st.Y(); got >= 200 {
 		t.Fatalf("upward wheel jumped forward after external scroll to 200: got Y=%.1f", got)
+	}
+
+	// 5. forwarder 转发不回跳，且同帧连续滚到边界时不丢滚动量
+	st.ScrollTo(0, 500)
+	tt.Frame()
+	tt.Wheel(headerPt, 0, 80, false, 0)
+	tt.Frame()
+	if got := st.Y(); got <= 500 {
+		t.Fatalf("forwarder downward wheel failed after external scroll: got Y=%.1f", got)
+	}
+	maxY := st.MaxY()
+	st.ScrollTo(0, maxY-100)
+	tt.Frame()
+	forward := newWheelForwardHandler(st)
+	if !forward(ui.ScrollEvent{DY: 100}) {
+		t.Fatal("same-frame first forward to maxY should be handled")
+	}
+	if forward(ui.ScrollEvent{DY: 100}) || forward(ui.ScrollEvent{DY: 20}) {
+		t.Fatal("same-frame subsequent forwards past maxY should not overwrite pending maxY")
+	}
+	tt.Frame()
+	if got := st.Y(); got < maxY-1 {
+		t.Fatalf("same-frame boundary forward lost scroll delta: got=%.1f want=%.1f", got, maxY)
 	}
 }
 
@@ -620,6 +684,48 @@ func TestRenderEditorWithMinimapClickScrollsAndToggleHides(t *testing.T) {
 	}
 }
 
+func TestMinimapWheelKeepsViewportHeightThroughEnd(t *testing.T) {
+	ui.TakeTurn(t)
+	prev := EditorMinimapVisible()
+	BindEditorMinimap(true, nil)
+	t.Cleanup(func() { BindEditorMinimap(prev, nil) })
+	text := strings.Repeat("line\n", 120) + strings.Repeat(strings.Repeat("word ", 70)+"\n", 45)
+	for _, wrap := range []bool{false, true} {
+		st := &editor.State{Buffer: editor.NewBuffer(text), SoftWrap: wrap, DiffBase: editor.NewBuffer("old\n")}
+		tt := ui.NewTester(func() {
+			ui.Column().Style(s.Width(620), s.Height(520)).Children(func() {
+				RenderEditorWithMinimap(st, PaletteFor(true), EditorMinimapOptions{})
+			})
+		}, 620, 520)
+		tt.Frame()
+		rect, ok := tt.Find(i18n.T("t_editor_minimap_label"))
+		if !ok {
+			t.Fatal("missing minimap")
+		}
+		point := ui.Point{X: rect.X + rect.W/2, Y: rect.Y + rect.H/2}
+		metrics := func() minimapViewport { return editorMinimapViewport(st, st.Buffer.LineCount(), 1, rect.H) }
+		start := metrics()
+		if start.height <= 22 {
+			t.Fatalf("unexpected initial slider: %+v", start)
+		}
+		for _, dy := range []float32{120, 1000, 100000, 100, -100, -100000} {
+			tt.Wheel(point, 0, dy, false, 0)
+			tt.Frame()
+			v := metrics()
+			if v.height != start.height || v.top < editorMinimapPadY || v.top+v.height > rect.H+0.1 {
+				t.Fatalf("wrap=%v dy=%v start=%+v now=%+v", wrap, dy, start, v)
+			}
+			if dy == 100000 && v.top <= start.top {
+				t.Fatal("wheel did not move thumb")
+			}
+		}
+		if metrics().top != start.top {
+			t.Fatal("thumb did not return to start")
+		}
+		tt.Close()
+	}
+}
+
 func TestRenderSegmentedFollowsGlobalPaletteFontSize(t *testing.T) {
 	ui.TakeTurn(t)
 	measure := func(scale float32) float32 {
@@ -721,5 +827,167 @@ func TestFormatCompactRelativeTimeAndBusinessTimeZone(t *testing.T) {
 	}
 	if got := FormatDateTimeWithRelative(base.UnixMilli(), nowPlus35s, time.UTC, "UTC", true); got != "2026-12-09 02:25:09 (UTC) · 35s ago" {
 		t.Fatalf("en UTC with-TZ = %q", got)
+	}
+}
+
+func TestWrappedDiffMinimapWheelKeepsThumbScale(t *testing.T) {
+	ui.TakeTurn(t)
+	prev := EditorMinimapVisible()
+	BindEditorMinimap(true, nil)
+	t.Cleanup(func() { BindEditorMinimap(prev, nil) })
+	base := strings.Repeat("one\n", 70) + strings.Repeat(strings.Repeat("two ", 55)+"\n", 45)
+	for _, layout := range []editor.DiffLayout{editor.DiffSplit, editor.DiffUnified} {
+		ds := &editor.DiffState{Old: editor.NewBuffer(base), New: editor.NewBuffer(base + "more\n"), Layout: layout, Wrap: true, ExpandUnchanged: true}
+		tt := ui.NewTester(func() {
+			ui.Column().Style(s.Width(760), s.Height(560)).Children(func() {
+				RenderDiffWithMinimap(ds, PaletteFor(true), DiffMinimapOptions{})
+			})
+		}, 760, 560)
+		tt.Frame()
+		for i := 0; i < 20 && ds.Comparing(); i++ {
+			time.Sleep(10 * time.Millisecond)
+			tt.Frame()
+		}
+		rect, ok := tt.Find(i18n.T("t_diff_minimap_label"))
+		if !ok {
+			t.Fatal("missing diff minimap")
+		}
+		var cache diffMinimapCache
+		cache.syncProjection(ds, ds.Hunks(), rect.W, rect.H)
+		scale := cache.thumbScale
+		for _, dy := range []float32{600, 1200, 1200, 100000, -300, -100000} {
+			tt.Wheel(ui.Point{X: rect.X + rect.W/2, Y: rect.Y + rect.H/2}, 0, dy, false, 0)
+			tt.Frame()
+			tt.Frame()
+			cache.syncProjection(ds, ds.Hunks(), rect.W, rect.H)
+			if scale <= 0 || cache.thumbScale != scale || (dy > 0 && ds.ScrollY() == 0) {
+				t.Fatalf("layout=%v dy=%v scroll=%v thumb scale=%v want %v", layout, dy, ds.ScrollY(), cache.thumbScale, scale)
+			}
+		}
+		tt.Close()
+	}
+}
+
+func TestRenderDiffWithMinimapSplitUnifiedClickAndHunkNav(t *testing.T) {
+	ui.TakeTurn(t)
+	prevVis := EditorMinimapVisible()
+	t.Cleanup(func() { BindEditorMinimap(prevVis, nil) })
+	BindEditorMinimap(true, nil)
+
+	oldLines := make([]string, 240)
+	newLines := make([]string, 240)
+	for i := range oldLines {
+		line := "const line_" + strconv.Itoa(i) + " = \"value\""
+		oldLines[i] = line
+		newLines[i] = line
+	}
+	newLines[12] = "const line_12 = \"changed_top\""
+	newLines[120] = "const line_120 = \"changed_mid\""
+	newLines[228] = "const line_228 = \"changed_bottom\""
+	oldText := strings.Join(oldLines, "\n") + "\n"
+	newText := strings.Join(newLines, "\n") + "\n"
+
+	for _, layout := range []editor.DiffLayout{editor.DiffSplit, editor.DiffUnified} {
+		ds := &editor.DiffState{
+			Old:             editor.NewBuffer(oldText),
+			New:             editor.NewBuffer(newText),
+			Layout:          layout,
+			ExpandUnchanged: true,
+			KeepScrollbars:  true,
+		}
+		p := PaletteForOptions("default", true, 100)
+		tt := ui.NewTester(func() {
+			ui.Column().Style(s.Width(680), s.Height(360)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Padding(4, 8), s.Gap(6), s.NoShrink(true)).Children(func() {
+					RenderDiffHunkNav(ds, p, "test-diff")
+				})
+				RenderDiffWithMinimap(ds, p, DiffMinimapOptions{Key: "test-diff-view"})
+			})
+		}, 680, 360)
+		tt.Frame()
+		for i := 0; i < 20 && ds.Comparing(); i++ {
+			time.Sleep(10 * time.Millisecond)
+			tt.Frame()
+		}
+		tt.Frame()
+
+		if got := tt.Untracked(); len(got) != 0 {
+			tt.Close()
+			t.Fatalf("layout=%v: expected 0 untracked signal reads, got %v", layout, got)
+		}
+		mmLabel := i18n.T("t_diff_minimap_label")
+		mmRect, ok := tt.Find(mmLabel)
+		if !ok || mmRect.W < 40 || mmRect.H < 120 {
+			tt.Close()
+			t.Fatalf("layout=%v: expected diff minimap visible, ok=%v rect=%+v", layout, ok, mmRect)
+		}
+
+		// Click near bottom of diff minimap -> DiffState scrolls down cleanly.
+		beforeY := ds.ScrollY()
+		tt.ClickAt(ui.Point{X: mmRect.X + mmRect.W/2, Y: mmRect.Y + mmRect.H*0.88})
+		tt.Frame()
+		if ds.ScrollY() <= beforeY+100 {
+			tt.Close()
+			t.Fatalf("layout=%v: expected diff minimap click to scroll down, before=%.1f after=%.1f", layout, beforeY, ds.ScrollY())
+		}
+
+		// Hunk navigation buttons jump across all 3 hunks and wrap cleanly.
+		idx, total, jumped := JumpDiffHunk(ds, 1)
+		if !jumped || total != 3 {
+			tt.Close()
+			t.Fatalf("layout=%v: JumpDiffHunk failed: idx=%d total=%d jumped=%v", layout, idx, total, jumped)
+		}
+		idx2, _, _ := JumpDiffHunk(ds, 1)
+		if idx2 != (idx+1)%3 {
+			tt.Close()
+			t.Fatalf("layout=%v: expected next hunk %d, got %d", layout, (idx+1)%3, idx2)
+		}
+		idxPrev, _, _ := JumpDiffHunk(ds, -1)
+		if idxPrev != idx {
+			tt.Close()
+			t.Fatalf("layout=%v: expected prev hunk %d, got %d", layout, idx, idxPrev)
+		}
+		tt.Frame()
+		if got := tt.Untracked(); len(got) != 0 {
+			tt.Close()
+			t.Fatalf("layout=%v: expected 0 untracked reads after interaction, got %v", layout, got)
+		}
+
+		// Toggling minimap hides and restores without tearing down DiffView.
+		ToggleEditorMinimap()
+		tt.Frame()
+		if _, still := tt.Find(mmLabel); still {
+			tt.Close()
+			t.Fatalf("layout=%v: expected diff minimap hidden after toggle", layout)
+		}
+		ToggleEditorMinimap()
+		tt.Frame()
+		if _, back := tt.Find(mmLabel); !back {
+			tt.Close()
+			t.Fatalf("layout=%v: expected diff minimap restored after second toggle", layout)
+		}
+		tt.Close()
+	}
+}
+
+func TestRevBumpConcurrentBatchNoMapRace(t *testing.T) {
+	t.Parallel()
+	var revs [4]Rev
+	done := make(chan struct{})
+	for g := 0; g < 12; g++ {
+		go func(id int) {
+			defer func() { done <- struct{}{} }()
+			for i := 0; i < 150; i++ {
+				RunCoalescedUI(func() {
+					BatchUI(func() {
+						revs[id%len(revs)].Bump()
+						revs[(id+1)%len(revs)].Bump()
+					})
+				})
+			}
+		}(g)
+	}
+	for g := 0; g < 12; g++ {
+		<-done
 	}
 }

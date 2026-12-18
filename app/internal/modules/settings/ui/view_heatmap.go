@@ -10,6 +10,7 @@ import (
 	"agent_deck/internal/core/telemetry"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -348,28 +349,34 @@ func (m *Controller) renderHeatmapModule(p uikit.Palette) {
 						ui.Switch(upEnSig, "").Key("hm-up-en").Label(i18n.T("t_heatmap_toggle_upload"))
 					})
 					upURL := cfg.Telemetry.UploadEndpoint
-					renderBoundInput(p, "hm-up-url", &upURL, i18n.T("t_heatmap_endpoint_placeholder"), i18n.T("t_heatmap_endpoint_aria"), false, func(val string) {
+					renderBoundInputDynamicPassword(p, "hm-up-url", &upURL, i18n.T("t_heatmap_endpoint_placeholder"), i18n.T("t_heatmap_endpoint_aria"), func() bool {
+						m.heatmapRev.Track()
+						return m.privacyMask() && privacy.IsPrivateEndpoint(m.cfg().Telemetry.UploadEndpoint)
+					}, func(val string) {
 						m.updateConfig(func(c *appcfg.Config) { c.Telemetry.UploadEndpoint = val })
 						m.saveConfigAsync()
 					})
 					ui.DynamicOn(func() struct {
-						uploading bool
-						errMsg    string
-						okMsg     string
-						locale    string
+						uploading   bool
+						errMsg      string
+						okMsg       string
+						privacyMask bool
+						locale      string
 					} {
 						m.heatmapRev.Track()
 						return struct {
-							uploading bool
-							errMsg    string
-							okMsg     string
-							locale    string
-						}{m.telemetryUploading, m.telemetryLastUploadErr, m.telemetryLastUploadMsg, i18n.Active()}
+							uploading   bool
+							errMsg      string
+							okMsg       string
+							privacyMask bool
+							locale      string
+						}{m.telemetryUploading, m.telemetryLastUploadErr, m.telemetryLastUploadMsg, m.privacyMask(), i18n.Active()}
 					}, func(_ struct {
-						uploading bool
-						errMsg    string
-						okMsg     string
-						locale    string
+						uploading   bool
+						errMsg      string
+						okMsg       string
+						privacyMask bool
+						locale      string
 					}) {
 						ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Wrap(true)).Children(func() {
 							lbl := i18n.T("t_heatmap_btn_upload_now")
@@ -383,9 +390,9 @@ func (m *Controller) renderHeatmapModule(p uikit.Palette) {
 								}
 							})
 							if m.telemetryLastUploadErr != "" {
-								ui.Text(m.telemetryLastUploadErr).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger))
+								ui.Text(m.maskFreeText(m.telemetryLastUploadErr)).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger))
 							} else if m.telemetryLastUploadMsg != "" {
-								ui.Text(m.telemetryLastUploadMsg).Style(s.FontSize(p.FS(11)), s.TextColor(p.Success))
+								ui.Text(m.maskFreeText(m.telemetryLastUploadMsg)).Style(s.FontSize(p.FS(11)), s.TextColor(p.Success))
 							}
 						})
 					})

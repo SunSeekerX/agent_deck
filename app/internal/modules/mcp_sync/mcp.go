@@ -2,6 +2,7 @@ package syncmgr
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 
 	"agent_deck/internal/core/config"
 	"agent_deck/internal/core/env"
+	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/formats"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/secret_vault"
@@ -40,7 +42,7 @@ func (r SyncReport) RollbackEntry() appcfg.RollbackFileEntry {
 	}
 }
 
-// SupportedMCPAgents 返回支持跨工具 MCP 同步的全部 25 款 Agent 标识
+// SupportedMCPAgents 返回支持跨工具 MCP 同步的全部 Agent 标识
 func SupportedMCPAgents() []string {
 	return []string{
 		"claude",
@@ -68,6 +70,41 @@ func SupportedMCPAgents() []string {
 		"workbuddy",
 		"codebuddy",
 		"zcode",
+		"mcode",
+		"dsh",
+		"amazon_q",
+		"droid",
+		"qwen_code",
+		"forge",
+		"kode",
+		"trae",
+		"trae_cli",
+		"qoder",
+		"jetbrains",
+		"warp",
+		"warp_cli",
+		"auggie",
+		"junie",
+		"comate",
+		"codebuff",
+		"void",
+		"nanocoder",
+		"jcode",
+		"claw_code",
+		"codewhale",
+		"ante",
+		"fx",
+		"crush",
+		"kilo_cli",
+		"mimo_code",
+		"amp",
+		"openharness",
+		"nanobot",
+		"openinterpreter",
+		"every_code",
+		"zeroclaw",
+		"mistral_vibe",
+		"gptme",
 	}
 }
 
@@ -126,8 +163,15 @@ func MCPTargetPath(agentID string, env envscan.Environment) (string, formats.For
 		p := env.JoinHome(".kiro", "settings", "mcp.json")
 		return p, formats.FormatJSON, p != ""
 	case "antigravity":
-		p := env.JoinHome(".gemini", "antigravity", "mcp_config.json")
-		return p, formats.FormatJSON, p != ""
+		modern := env.JoinHome(".gemini", "config", "mcp_config.json")
+		legacy := env.JoinHome(".gemini", "antigravity", "mcp_config.json")
+		if modern != "" && fileExists(modern) {
+			return modern, formats.FormatJSON, true
+		}
+		if legacy != "" {
+			return legacy, formats.FormatJSON, true
+		}
+		return modern, formats.FormatJSON, modern != ""
 	case "copilot":
 		p := env.JoinHome(".copilot", "mcp-config.json")
 		return p, formats.FormatJSON, p != ""
@@ -138,14 +182,7 @@ func MCPTargetPath(agentID string, env envscan.Environment) (string, formats.For
 		)
 		return p, formats.FormatJSONC, p != ""
 	case "cline":
-		p := resolveFirstExistingAppData(env,
-			[]string{"Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"},
-			[]string{"Code - Insiders", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"},
-			[]string{"Cursor", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"},
-			[]string{"Windsurf", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"},
-			[]string{"Kiro", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"},
-			[]string{"Antigravity", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"},
-		)
+		p := registry.AgentFilePath(env, "cline", "mcp")
 		return p, formats.FormatJSON, p != ""
 	case "roo":
 		p := resolveFirstExistingAppData(env,
@@ -228,7 +265,7 @@ func MCPTargetPath(agentID string, env envscan.Environment) (string, formats.For
 		p := env.JoinHome(".zcode", "cli", "config.json")
 		return p, formats.FormatJSON, p != ""
 	default:
-		return "", "", false
+		return ecosystemMCPTargetPath(normalizeAgentID(agentID), env)
 	}
 }
 
@@ -421,6 +458,14 @@ type mcpTargetBatch struct {
 	format       formats.Format
 	primaryAgent string
 	ops          []mcpTargetOp
+	fileVersion  mcpFileVersion
+	checkVersion bool
+	original     map[mcpRemovalScopeKey][32]byte
+}
+
+type mcpFileVersion struct {
+	exists bool
+	hash   [32]byte
 }
 
 type orderedSyncReport struct {
@@ -430,23 +475,239 @@ type orderedSyncReport struct {
 
 const syncAllMCPMaxWorkers = 6
 
-// SyncAllMCP 批量将统一 MCP 服务器列表同步至目标环境下各支持 Agent；
-// 按规范化目标文件路径倒排聚合，每条服务器仅解密一次凭据，每个目标文件仅读取、校验、快照并原子落盘一次，
-// 写前字节完全一致时直接跳过无变化写入，并在多个独立目标文件间受限并发执行。
-func SyncAllMCP(servers []appcfg.MCPServerConfig, env envscan.Environment, snapDir string, maxSnaps int) []SyncReport {
-	if len(servers) == 0 {
-		return make([]SyncReport, 0)
+// SyncAllMCPOptions 控制 SyncAllMCPWithOptions 的批量同步语义。
+type SyncAllMCPOptions struct {
+	// RemoveUnchecked 为 false 时仅写入已勾选且未禁用的目标工具，绝不删除未勾选工具中已存在的同 ID 配置；
+	// 为 true 时执行双向对齐，将从已取消勾选或已禁用服务的目标工具中移除同 ID 配置（均先备份快照）。
+	RemoveUnchecked bool
+	// AllowedRemovals 在 EnforceRemovalScope 为 true 或本列表非空时，显式锁定允许执行删除的精确条目清单；
+	// 任何未列入清单的 (Agent / TargetPath, ServerID) 条目一律跳过删除，防止预览到确认期间出现范围漂移。
+	AllowedRemovals []MCPPlannedItem
+	// EnforceRemovalScope 为 true 时强制按 AllowedRemovals 锁定删除范围（即使 AllowedRemovals 为空也不删任何条目）。
+	EnforceRemovalScope bool
+	preview             *MCPSyncPlan
+}
+
+// MCPPlannedAction 描述全量同步预检中单个 (Agent, Server) 对的磁盘变更类型。
+type MCPPlannedAction string
+
+const (
+	MCPPlanAdd    MCPPlannedAction = "add"
+	MCPPlanUpdate MCPPlannedAction = "update"
+	MCPPlanRemove MCPPlannedAction = "remove"
+)
+
+// MCPPlannedItem 描述全量同步预检计划中的单条具体变更或预检错误。
+type MCPPlannedItem struct {
+	AgentID    string           `json:"agentId"`
+	AgentName  string           `json:"agentName"`
+	TargetPath string           `json:"targetPath"`
+	ServerID   string           `json:"serverId"`
+	ServerName string           `json:"serverName"`
+	Action     MCPPlannedAction `json:"action"`
+	Error      string           `json:"error,omitempty"`
+}
+
+// MCPAgentSyncPlan 按目标 Agent 聚合的只读同步预检清单。
+type MCPAgentSyncPlan struct {
+	AgentID    string           `json:"agentId"`
+	AgentName  string           `json:"agentName"`
+	TargetPath string           `json:"targetPath"`
+	Adds       []MCPPlannedItem `json:"adds,omitempty"`
+	Updates    []MCPPlannedItem `json:"updates,omitempty"`
+	Removes    []MCPPlannedItem `json:"removes,omitempty"`
+	Errors     []MCPPlannedItem `json:"errors,omitempty"`
+}
+
+// MCPSyncPlan 为 PlanSyncAllMCP 产出的只读变更预览计划，并锁定预检时的服务器快照与目标环境。
+type MCPSyncPlan struct {
+	EnvID         string                   `json:"envId"`
+	EnvLabel      string                   `json:"envLabel"`
+	Env           envscan.Environment      `json:"-"`
+	Agents        []string                 `json:"agents,omitempty"`
+	Servers       []appcfg.MCPServerConfig `json:"-"`
+	ByAgent       []MCPAgentSyncPlan       `json:"byAgent,omitempty"`
+	Adds          []MCPPlannedItem         `json:"adds,omitempty"`
+	Updates       []MCPPlannedItem         `json:"updates,omitempty"`
+	Removes       []MCPPlannedItem         `json:"removes,omitempty"`
+	Errors        []MCPPlannedItem         `json:"errors,omitempty"`
+	files         map[string]mcpFileVersion
+	entries       map[mcpRemovalScopeKey][32]byte
+	removalHashes map[mcpRemovalScopeKey][32]byte
+}
+
+// HasWriteChanges 报告是否存在针对已勾选工具的新增或更新写入。
+func (p MCPSyncPlan) HasWriteChanges() bool {
+	return len(p.Adds) > 0 || len(p.Updates) > 0
+}
+
+// HasRemovals 报告是否存在未勾选工具中真实存在的同 ID 可移除条目。
+func (p MCPSyncPlan) HasRemovals() bool {
+	return len(p.Removes) > 0
+}
+
+// HasAnyChanges 报告是否存在任何新增、更新或潜在移除项。
+func (p MCPSyncPlan) HasAnyChanges() bool {
+	return p.HasWriteChanges() || p.HasRemovals()
+}
+
+// WriteCount 返回新增与更新项总数。
+func (p MCPSyncPlan) WriteCount() int {
+	return len(p.Adds) + len(p.Updates)
+}
+
+// TotalCount 返回在指定 removeUnchecked 模式下将执行的变更总数。
+func (p MCPSyncPlan) TotalCount(removeUnchecked bool) int {
+	n := p.WriteCount()
+	if removeUnchecked {
+		n += len(p.Removes)
 	}
-	agents := SupportedMCPAgents()
-	type resolvedAgentTarget struct {
-		rawAgent     string
-		normAgent    string
-		targetPath   string
-		canonicalKey string
-		format       formats.Format
-		ok           bool
+	return n
+}
+
+// Execute 严格按当前预检快照执行同步，并将允许删除的范围精确锁定在 p.Removes 内。
+func (p MCPSyncPlan) Execute(snapDir string, maxSnaps int, includeRemovals bool) []SyncReport {
+	return ExecuteMCPSyncPlan(p, snapDir, maxSnaps, includeRemovals)
+}
+
+// ExecuteMCPSyncPlan 严格按预检快照 plan 执行全量同步：
+// 锁定 plan.Servers、plan.Env 与 plan.Agents，并在 includeRemovals 为 true 时仅允许移除 plan.Removes
+// 中已向用户展示并确认的精确条目（EnforceRemovalScope: true），杜绝预览期间新增到其他未勾选工具中的同 ID 配置被误删。
+func ExecuteMCPSyncPlan(plan MCPSyncPlan, snapDir string, maxSnaps int, includeRemovals bool) []SyncReport {
+	servers := make([]appcfg.MCPServerConfig, len(plan.Servers))
+	for i, srv := range plan.Servers {
+		servers[i] = cloneMCPServer(srv)
 	}
-	agentTargets := make([]resolvedAgentTarget, len(agents))
+	agents := append([]string(nil), plan.Agents...)
+	if len(agents) == 0 {
+		agents = SupportedMCPAgents()
+	}
+	removeUnchecked := includeRemovals && len(plan.Removes) > 0
+	var allowedRemovals []MCPPlannedItem
+	if removeUnchecked {
+		allowedRemovals = append([]MCPPlannedItem(nil), plan.Removes...)
+	}
+	// Recheck all selected targets before any worker starts. In particular a
+	// previously identical entry must not turn into an unconfirmed update.
+	current := PlanSyncAllMCP(servers, plan.Env, agents)
+	for k, hash := range plan.entries {
+		if now, ok := current.entries[k]; !ok || now != hash {
+			return []SyncReport{mcpPreviewConflict(plan.EnvID, k.agentID, k.canonicalPath)}
+		}
+	}
+	for k := range current.entries {
+		if _, ok := plan.entries[k]; !ok {
+			return []SyncReport{mcpPreviewConflict(plan.EnvID, k.agentID, k.canonicalPath)}
+		}
+	}
+	for _, it := range allowedRemovals {
+		key := mcpRemovalScopeKey{it.AgentID, strings.ToLower(filepath.Clean(it.TargetPath)), it.ServerID}
+		if hash, ok := current.removalHashes[key]; !ok || hash != plan.removalHashes[key] {
+			return []SyncReport{mcpPreviewConflict(plan.EnvID, it.AgentID, it.TargetPath)}
+		}
+	}
+	return SyncAllMCPWithOptions(servers, plan.Env, agents, snapDir, maxSnaps, SyncAllMCPOptions{
+		RemoveUnchecked:     removeUnchecked,
+		AllowedRemovals:     allowedRemovals,
+		EnforceRemovalScope: true,
+		preview:             &current,
+	})
+}
+
+func mcpPreviewConflict(envID, agentID, path string) SyncReport {
+	return SyncReport{EnvID: envID, AgentID: agentID, TargetPath: path, Action: "conflict",
+		Error: i18n.Tf("t_err_envmgr_changed", i18n.Args{"name": path})}
+}
+
+type mcpRemovalScopeKey struct {
+	agentID       string
+	canonicalPath string
+	serverID      string
+}
+
+type mcpRemovalScope struct {
+	enforced       bool
+	byAgentAndPath map[mcpRemovalScopeKey]bool
+	byAgentOnly    map[mcpRemovalScopeKey]bool
+	byPathOnly     map[mcpRemovalScopeKey]bool
+}
+
+func buildMCPRemovalScope(opts SyncAllMCPOptions) mcpRemovalScope {
+	enforced := opts.EnforceRemovalScope || len(opts.AllowedRemovals) > 0
+	if !enforced {
+		return mcpRemovalScope{}
+	}
+	sc := mcpRemovalScope{enforced: true}
+	for _, it := range opts.AllowedRemovals {
+		if it.Action != "" && it.Action != MCPPlanRemove {
+			continue
+		}
+		serverID := strings.TrimSpace(it.ServerID)
+		if serverID == "" {
+			continue
+		}
+		normAgent := ""
+		if strings.TrimSpace(it.AgentID) != "" {
+			normAgent = normalizeAgentID(it.AgentID)
+		}
+		canonPath := ""
+		if p := strings.TrimSpace(it.TargetPath); p != "" {
+			canonPath = strings.ToLower(filepath.Clean(p))
+		}
+		switch {
+		case normAgent != "" && canonPath != "":
+			if sc.byAgentAndPath == nil {
+				sc.byAgentAndPath = make(map[mcpRemovalScopeKey]bool, len(opts.AllowedRemovals))
+			}
+			sc.byAgentAndPath[mcpRemovalScopeKey{agentID: normAgent, canonicalPath: canonPath, serverID: serverID}] = true
+		case normAgent != "":
+			if sc.byAgentOnly == nil {
+				sc.byAgentOnly = make(map[mcpRemovalScopeKey]bool, len(opts.AllowedRemovals))
+			}
+			sc.byAgentOnly[mcpRemovalScopeKey{agentID: normAgent, serverID: serverID}] = true
+		case canonPath != "":
+			if sc.byPathOnly == nil {
+				sc.byPathOnly = make(map[mcpRemovalScopeKey]bool, len(opts.AllowedRemovals))
+			}
+			sc.byPathOnly[mcpRemovalScopeKey{canonicalPath: canonPath, serverID: serverID}] = true
+		}
+	}
+	return sc
+}
+
+func (s mcpRemovalScope) allows(at resolvedMCPAgentTarget, serverID string) bool {
+	if !s.enforced {
+		return true
+	}
+	if serverID == "" {
+		return false
+	}
+	if s.byAgentAndPath != nil && s.byAgentAndPath[mcpRemovalScopeKey{agentID: at.normAgent, canonicalPath: at.canonicalKey, serverID: serverID}] {
+		return true
+	}
+	if s.byAgentOnly != nil && s.byAgentOnly[mcpRemovalScopeKey{agentID: at.normAgent, serverID: serverID}] {
+		return true
+	}
+	if s.byPathOnly != nil && at.canonicalKey != "" && s.byPathOnly[mcpRemovalScopeKey{canonicalPath: at.canonicalKey, serverID: serverID}] {
+		return true
+	}
+	return false
+}
+
+type resolvedMCPAgentTarget struct {
+	rawAgent     string
+	normAgent    string
+	targetPath   string
+	canonicalKey string
+	format       formats.Format
+	ok           bool
+}
+
+func resolveMCPAgentTargets(agents []string, env envscan.Environment) []resolvedMCPAgentTarget {
+	if len(agents) == 0 {
+		agents = SupportedMCPAgents()
+	}
+	out := make([]resolvedMCPAgentTarget, len(agents))
 	for i, agentID := range agents {
 		normAgent := normalizeAgentID(agentID)
 		targetPath, format, ok := MCPTargetPath(normAgent, env)
@@ -454,13 +715,665 @@ func SyncAllMCP(servers []appcfg.MCPServerConfig, env envscan.Environment, snapD
 		if ok && targetPath != "" {
 			canonicalKey = strings.ToLower(filepath.Clean(targetPath))
 		}
-		agentTargets[i] = resolvedAgentTarget{
+		out[i] = resolvedMCPAgentTarget{
 			rawAgent:     agentID,
 			normAgent:    normAgent,
 			targetPath:   targetPath,
 			canonicalKey: canonicalKey,
 			format:       format,
 			ok:           ok,
+		}
+	}
+	return out
+}
+
+func isServerEnabledForTarget(srv appcfg.MCPServerConfig, at resolvedMCPAgentTarget) bool {
+	if srv.Disabled {
+		return false
+	}
+	if at.normAgent == "cline" && srv.EnabledAgents["cline_cli"] {
+		return true
+	}
+	if srv.EnabledAgents[at.rawAgent] {
+		return true
+	}
+	if at.normAgent != at.rawAgent && srv.EnabledAgents[at.normAgent] {
+		return true
+	}
+	return false
+}
+
+// PlanSyncAllMCP 只读扫描目标环境各 Agent 现有 MCP 配置文件，精确计算将新增、将更新以及未勾选工具中真实存在的同 ID 条目，
+// 全程绝不写入或创建任何磁盘文件与快照。
+func PlanSyncAllMCP(servers []appcfg.MCPServerConfig, env envscan.Environment, agents []string) MCPSyncPlan {
+	effectiveAgents := agents
+	if len(effectiveAgents) == 0 {
+		effectiveAgents = SupportedMCPAgents()
+	} else {
+		effectiveAgents = append([]string(nil), effectiveAgents...)
+	}
+	lockedServers := make([]appcfg.MCPServerConfig, len(servers))
+	for i, srv := range servers {
+		lockedServers[i] = cloneMCPServer(srv)
+	}
+
+	plan := MCPSyncPlan{
+		EnvID:         env.ID,
+		EnvLabel:      envDisplayLabel(env),
+		Env:           env,
+		Agents:        effectiveAgents,
+		Servers:       lockedServers,
+		files:         make(map[string]mcpFileVersion),
+		entries:       make(map[mcpRemovalScopeKey][32]byte),
+		removalHashes: make(map[mcpRemovalScopeKey][32]byte),
+	}
+	if len(lockedServers) == 0 {
+		return plan
+	}
+
+	agentTargets := resolveMCPAgentTargets(effectiveAgents, env)
+
+	type orderedPlanItem struct {
+		order int
+		item  MCPPlannedItem
+	}
+
+	orderedItems := make([]orderedPlanItem, 0)
+	batchByPath := make(map[string]*mcpTargetBatch, len(agentTargets))
+	batches := make([]*mcpTargetBatch, 0, len(agentTargets))
+
+	order := 0
+	for _, srv := range lockedServers {
+		serverID := mcpServerKey(srv)
+		serverName := strings.TrimSpace(srv.Name)
+		if serverName == "" {
+			serverName = serverID
+		}
+		needSecrets := false
+		if serverID != "" && !srv.Disabled {
+			for _, at := range agentTargets {
+				if isServerEnabledForTarget(srv, at) {
+					needSecrets = true
+					break
+				}
+			}
+		}
+		resolvedSrv := srv
+		if needSecrets {
+			resolvedSrv = ResolveMCPServerSecrets(srv)
+		}
+
+		for _, at := range agentTargets {
+			enabled := isServerEnabledForTarget(srv, at)
+			curOrder := order
+			order++
+
+			if serverID == "" {
+				if enabled {
+					orderedItems = append(orderedItems, orderedPlanItem{
+						order: curOrder,
+						item: MCPPlannedItem{
+							AgentID:   at.normAgent,
+							AgentName: agentDisplayName(at.normAgent),
+							Action:    MCPPlanAdd,
+							Error:     i18n.T("t_err_sync_mcp_id_empty"),
+						},
+					})
+				}
+				continue
+			}
+
+			if !at.ok || at.targetPath == "" {
+				if !enabled {
+					continue
+				}
+				orderedItems = append(orderedItems, orderedPlanItem{
+					order: curOrder,
+					item: MCPPlannedItem{
+						AgentID:    at.normAgent,
+						AgentName:  agentDisplayName(at.normAgent),
+						ServerID:   serverID,
+						ServerName: serverName,
+						Action:     MCPPlanAdd,
+						Error:      i18n.Tf("t_err_sync_mcp_unsupported_agent", i18n.Args{"agent": at.rawAgent}),
+					},
+				})
+				continue
+			}
+
+			batch, exists := batchByPath[at.canonicalKey]
+			if !exists {
+				batch = &mcpTargetBatch{
+					canonicalKey: at.canonicalKey,
+					targetPath:   at.targetPath,
+					format:       at.format,
+					primaryAgent: at.normAgent,
+				}
+				batchByPath[at.canonicalKey] = batch
+				batches = append(batches, batch)
+			}
+			opSrv := srv
+			if enabled {
+				opSrv = resolvedSrv
+			}
+			batch.ops = append(batch.ops, mcpTargetOp{
+				order:    curOrder,
+				agentID:  at.normAgent,
+				serverID: serverID,
+				server:   opSrv,
+				enabled:  enabled,
+			})
+		}
+	}
+
+	batchResults := make([][]orderedPlanItem, len(batches))
+	if len(batches) == 1 {
+		for _, it := range planMCPTargetBatch(batches[0]) {
+			batchResults[0] = append(batchResults[0], orderedPlanItem{order: it.order, item: it.item})
+		}
+	} else if len(batches) > 1 {
+		workers := len(batches)
+		if workers > syncAllMCPMaxWorkers {
+			workers = syncAllMCPMaxWorkers
+		}
+		jobs := make(chan int, len(batches))
+		for i := range batches {
+			jobs <- i
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					items := planMCPTargetBatch(batches[idx])
+					out := make([]orderedPlanItem, len(items))
+					for k, it := range items {
+						out[k] = orderedPlanItem{order: it.order, item: it.item}
+					}
+					batchResults[idx] = out
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	for i, res := range batchResults {
+		batch := batches[i]
+		plan.files[batch.canonicalKey] = batch.fileVersion
+		for _, op := range batch.ops {
+			key := mcpRemovalScopeKey{op.agentID, batch.canonicalKey, op.serverID}
+			hash := batch.fileVersion.hash
+			if digest, ok := batch.original[key]; ok && !op.enabled {
+				hash = digest
+			}
+			if op.enabled {
+				plan.entries[key] = hash
+			} else {
+				plan.removalHashes[key] = hash
+			}
+		}
+		orderedItems = append(orderedItems, res...)
+	}
+	sort.Slice(orderedItems, func(i, j int) bool {
+		return orderedItems[i].order < orderedItems[j].order
+	})
+
+	byAgentMap := make(map[string]*MCPAgentSyncPlan, len(agentTargets))
+	for _, entry := range orderedItems {
+		it := entry.item
+		agPlan, exists := byAgentMap[it.AgentID]
+		if !exists {
+			agPlan = &MCPAgentSyncPlan{
+				AgentID:    it.AgentID,
+				AgentName:  it.AgentName,
+				TargetPath: it.TargetPath,
+			}
+			byAgentMap[it.AgentID] = agPlan
+		}
+		if agPlan.TargetPath == "" && it.TargetPath != "" {
+			agPlan.TargetPath = it.TargetPath
+		}
+		if it.Error != "" {
+			plan.Errors = append(plan.Errors, it)
+			agPlan.Errors = append(agPlan.Errors, it)
+			continue
+		}
+		switch it.Action {
+		case MCPPlanAdd:
+			plan.Adds = append(plan.Adds, it)
+			agPlan.Adds = append(agPlan.Adds, it)
+		case MCPPlanUpdate:
+			plan.Updates = append(plan.Updates, it)
+			agPlan.Updates = append(agPlan.Updates, it)
+		case MCPPlanRemove:
+			plan.Removes = append(plan.Removes, it)
+			agPlan.Removes = append(agPlan.Removes, it)
+		}
+	}
+
+	seenAgent := make(map[string]bool, len(byAgentMap))
+	for _, at := range agentTargets {
+		if seenAgent[at.normAgent] {
+			continue
+		}
+		if agPlan, ok := byAgentMap[at.normAgent]; ok {
+			seenAgent[at.normAgent] = true
+			plan.ByAgent = append(plan.ByAgent, *agPlan)
+		}
+	}
+	return plan
+}
+
+type orderedPlannedMCPItem struct {
+	order int
+	item  MCPPlannedItem
+}
+
+func makePlannedMCPItem(op mcpTargetOp, targetPath string, action MCPPlannedAction, errMsg string) MCPPlannedItem {
+	name := strings.TrimSpace(op.server.Name)
+	if name == "" {
+		name = op.serverID
+	}
+	return MCPPlannedItem{
+		AgentID:    op.agentID,
+		AgentName:  agentDisplayName(op.agentID),
+		TargetPath: targetPath,
+		ServerID:   op.serverID,
+		ServerName: name,
+		Action:     action,
+		Error:      errMsg,
+	}
+}
+
+func planMCPTargetBatch(batch *mcpTargetBatch) []orderedPlannedMCPItem {
+	out := make([]orderedPlannedMCPItem, 0, len(batch.ops))
+	validOps := make([]mcpTargetOp, 0, len(batch.ops))
+	hasEnabled := false
+
+	for _, op := range batch.ops {
+		if op.enabled {
+			if err := validateMCPServerForAgent(op.server, op.agentID); err != nil {
+				out = append(out, orderedPlannedMCPItem{
+					order: op.order,
+					item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, err.Error()),
+				})
+				continue
+			}
+			hasEnabled = true
+		}
+		validOps = append(validOps, op)
+	}
+	if len(validOps) == 0 {
+		return out
+	}
+
+	rawBytes, err := os.ReadFile(batch.targetPath)
+	existed := true
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			existed = false
+			rawBytes = nil
+		} else {
+			errMsg := i18n.FormatError(i18n.NewError("t_err_sync_mcp_read_config_failed", "Failed to read configuration file", nil, err))
+			for _, op := range validOps {
+				if op.enabled {
+					out = append(out, orderedPlannedMCPItem{
+						order: op.order,
+						item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, errMsg),
+					})
+				}
+			}
+			return out
+		}
+	}
+	batch.fileVersion = mcpFileVersion{existed, sha256.Sum256(rawBytes)}
+	if !existed {
+		if !hasEnabled {
+			return out
+		}
+		for _, op := range validOps {
+			if op.enabled {
+				out = append(out, orderedPlannedMCPItem{
+					order: op.order,
+					item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, ""),
+				})
+			}
+		}
+		return out
+	}
+
+	origText := string(rawBytes)
+	switch batch.format {
+	case formats.FormatJSON, formats.FormatJSONC:
+		out = append(out, planBatchJSONMCPChanges(batch, origText, validOps)...)
+	case formats.FormatTOML:
+		out = append(out, planBatchTOMLMCPChanges(batch, origText, validOps)...)
+	case formats.FormatYAML:
+		out = append(out, planBatchYAMLMCPChanges(batch, origText, validOps)...)
+	default:
+		errMsg := i18n.FormatError(i18n.NewError("t_err_sync_mcp_unsupported_format", "Unsupported MCP config format: {format}", i18n.Args{"format": batch.format}, nil))
+		for _, op := range validOps {
+			if op.enabled {
+				out = append(out, orderedPlannedMCPItem{
+					order: op.order,
+					item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, errMsg),
+				})
+			}
+		}
+	}
+	return out
+}
+
+func planBatchJSONMCPChanges(batch *mcpTargetBatch, origText string, ops []mcpTargetOp) []orderedPlannedMCPItem {
+	var out []orderedPlannedMCPItem
+	if strings.TrimSpace(origText) == "" {
+		for _, op := range ops {
+			if op.enabled {
+				out = append(out, orderedPlannedMCPItem{
+					order: op.order,
+					item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, ""),
+				})
+			}
+		}
+		return out
+	}
+
+	root, err := formats.ParseJSONObject(origText)
+	if err != nil {
+		errMsg := i18n.FormatError(err)
+		for _, op := range ops {
+			if op.enabled {
+				out = append(out, orderedPlannedMCPItem{
+					order: op.order,
+					item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, errMsg),
+				})
+			}
+		}
+		return out
+	}
+
+	batch.original = make(map[mcpRemovalScopeKey][32]byte, len(ops))
+	for _, op := range ops {
+		containerPath := jsonMCPContainerPath(op.agentID, root)
+		serversMap, _, lookupErr := lookupJSONMCPContainer(root, containerPath, "t_err_sync_mcp_container_not_object")
+		if lookupErr != nil {
+			if op.enabled {
+				out = append(out, orderedPlannedMCPItem{
+					order: op.order,
+					item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, i18n.FormatError(lookupErr)),
+				})
+			}
+			continue
+		}
+
+		prevRaw, exists := serversMap[op.serverID]
+		if exists && !op.enabled {
+			if encoded, err := json.Marshal(prevRaw); err == nil {
+				batch.original[mcpRemovalScopeKey{op.agentID, batch.canonicalKey, op.serverID}] = sha256.Sum256(encoded)
+			}
+		}
+		if !op.enabled {
+			if exists {
+				out = append(out, orderedPlannedMCPItem{
+					order: op.order,
+					item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanRemove, ""),
+				})
+			}
+			continue
+		}
+
+		var prevMap map[string]any
+		if casted, ok := prevRaw.(map[string]any); ok {
+			prevMap = casted
+		}
+		newEntry, berr := buildJSONMCPEntry(op.agentID, op.server, prevMap)
+		if berr != nil {
+			out = append(out, orderedPlannedMCPItem{
+				order: op.order,
+				item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, i18n.FormatError(berr)),
+			})
+			continue
+		}
+		if !exists {
+			out = append(out, orderedPlannedMCPItem{
+				order: op.order,
+				item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, ""),
+			})
+			continue
+		}
+		if !jsonMCPEntryEqual(prevRaw, newEntry) {
+			out = append(out, orderedPlannedMCPItem{
+				order: op.order,
+				item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanUpdate, ""),
+			})
+		}
+	}
+	return out
+}
+
+func jsonMCPEntryEqual(existing any, next map[string]any) bool {
+	a, err1 := json.Marshal(existing)
+	b, err2 := json.Marshal(next)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return bytes.Equal(a, b)
+}
+
+func tomlMCPEntryExists(agentID string, root map[string]any, serverID string) bool {
+	if root == nil {
+		return false
+	}
+	if isTOMLArrayMCPAgent(agentID) {
+		return tomlArrayMCPEntryExists(agentID, root, serverID)
+	}
+	if tbl, ok := root["mcp_servers"].(map[string]any); ok {
+		if _, exists := tbl[serverID]; exists {
+			return true
+		}
+	}
+	if agentID == "codex" {
+		if mcpMap, ok := root["mcp"].(map[string]any); ok {
+			if legacy, ok := mcpMap["servers"].(map[string]any); ok {
+				if _, exists := legacy[serverID]; exists {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func planBatchTOMLMCPChanges(batch *mcpTargetBatch, origText string, ops []mcpTargetOp) []orderedPlannedMCPItem {
+	var out []orderedPlannedMCPItem
+	if strings.TrimSpace(origText) == "" {
+		for _, op := range ops {
+			if op.enabled {
+				out = append(out, orderedPlannedMCPItem{
+					order: op.order,
+					item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, ""),
+				})
+			}
+		}
+		return out
+	}
+
+	root, err := formats.ParseTOML(origText)
+	if err != nil {
+		errMsg := i18n.FormatError(err)
+		for _, op := range ops {
+			if op.enabled {
+				out = append(out, orderedPlannedMCPItem{
+					order: op.order,
+					item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, errMsg),
+				})
+			}
+		}
+		return out
+	}
+
+	for _, op := range ops {
+		exists := tomlMCPEntryExists(op.agentID, root, op.serverID)
+		if !op.enabled {
+			if !exists {
+				continue
+			}
+			_, changed, aerr := applyTOMLMCPChange(op.agentID, origText, op.serverID, op.server, false)
+			if aerr == nil && changed {
+				out = append(out, orderedPlannedMCPItem{
+					order: op.order,
+					item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanRemove, ""),
+				})
+			}
+			continue
+		}
+
+		next, _, aerr := applyTOMLMCPChange(op.agentID, origText, op.serverID, op.server, true)
+		if aerr != nil {
+			out = append(out, orderedPlannedMCPItem{
+				order: op.order,
+				item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, i18n.FormatError(aerr)),
+			})
+			continue
+		}
+		if !exists {
+			out = append(out, orderedPlannedMCPItem{
+				order: op.order,
+				item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, ""),
+			})
+		} else if next != origText {
+			out = append(out, orderedPlannedMCPItem{
+				order: op.order,
+				item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanUpdate, ""),
+			})
+		}
+	}
+	return out
+}
+
+func yamlMCPEntryExists(agentID, raw, serverID string) (bool, error) {
+	if agentID == "dsh" {
+		return dshYAMLMCPServerExists(raw, serverID)
+	}
+	if strings.TrimSpace(raw) == "" {
+		return false, nil
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
+		return false, i18n.NewError("t_err_formats_yaml_syntax", "YAML syntax error", nil, err)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		return false, nil
+	}
+	rootMap := doc.Content[0]
+	if rootMap.Kind == yaml.ScalarNode && (rootMap.Tag == "!!null" || strings.TrimSpace(rootMap.Value) == "") {
+		return false, nil
+	}
+	if rootMap.Kind != yaml.MappingNode {
+		return false, i18n.NewError("t_err_formats_yaml_syntax", "YAML root must be a mapping", nil, nil)
+	}
+	containerNode := yamlMapLookup(rootMap, yamlMCPContainerKey(agentID))
+	if containerNode == nil {
+		return false, nil
+	}
+	if agentID == "continue" && containerNode.Kind == yaml.SequenceNode {
+		return yamlSeqFindByName(containerNode, serverID) >= 0, nil
+	}
+	if containerNode.Kind == yaml.MappingNode {
+		return yamlMapLookup(containerNode, serverID) != nil, nil
+	}
+	return false, nil
+}
+
+func planBatchYAMLMCPChanges(batch *mcpTargetBatch, origText string, ops []mcpTargetOp) []orderedPlannedMCPItem {
+	var out []orderedPlannedMCPItem
+	if strings.TrimSpace(origText) == "" {
+		for _, op := range ops {
+			if op.enabled {
+				out = append(out, orderedPlannedMCPItem{
+					order: op.order,
+					item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, ""),
+				})
+			}
+		}
+		return out
+	}
+
+	for _, op := range ops {
+		exists, perr := yamlMCPEntryExists(op.agentID, origText, op.serverID)
+		if perr != nil {
+			if op.enabled {
+				out = append(out, orderedPlannedMCPItem{
+					order: op.order,
+					item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, i18n.FormatError(perr)),
+				})
+			}
+			continue
+		}
+		if !op.enabled {
+			if !exists {
+				continue
+			}
+			_, changed, aerr := applyYAMLMCPChange(op.agentID, origText, op.serverID, op.server, false)
+			if aerr == nil && changed {
+				out = append(out, orderedPlannedMCPItem{
+					order: op.order,
+					item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanRemove, ""),
+				})
+			}
+			continue
+		}
+
+		next, _, aerr := applyYAMLMCPChange(op.agentID, origText, op.serverID, op.server, true)
+		if aerr != nil {
+			out = append(out, orderedPlannedMCPItem{
+				order: op.order,
+				item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, i18n.FormatError(aerr)),
+			})
+			continue
+		}
+		if !exists {
+			out = append(out, orderedPlannedMCPItem{
+				order: op.order,
+				item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanAdd, ""),
+			})
+		} else if next != origText {
+			out = append(out, orderedPlannedMCPItem{
+				order: op.order,
+				item:  makePlannedMCPItem(op, batch.targetPath, MCPPlanUpdate, ""),
+			})
+		}
+	}
+	return out
+}
+
+// SyncAllMCP 批量将统一 MCP 服务器列表双向同步至目标环境下各支持 Agent（含移除已取消勾选工具中的同 ID 条目）；
+// UI 确认流应优先使用 PlanSyncAllMCP + ExecuteMCPSyncPlan 并显式锁定删除范围。
+func SyncAllMCP(servers []appcfg.MCPServerConfig, env envscan.Environment, snapDir string, maxSnaps int) []SyncReport {
+	return SyncAllMCPWithOptions(servers, env, SupportedMCPAgents(), snapDir, maxSnaps, SyncAllMCPOptions{
+		RemoveUnchecked: true,
+	})
+}
+
+// SyncAllMCPWithOptions 按指定目标 Agent 列表与选项批量同步 MCP 服务器列表；
+// 按规范化目标文件路径倒排聚合，每条服务器仅解密一次凭据，每个目标文件仅读取、校验、快照并原子落盘一次，
+// 写前字节完全一致时直接跳过无变化写入，并在多个独立目标文件间受限并发执行。
+func SyncAllMCPWithOptions(servers []appcfg.MCPServerConfig, env envscan.Environment, agents []string, snapDir string, maxSnaps int, opts SyncAllMCPOptions) []SyncReport {
+	if len(servers) == 0 {
+		return make([]SyncReport, 0)
+	}
+	agentTargets := resolveMCPAgentTargets(agents, env)
+	removalScope := buildMCPRemovalScope(opts)
+	var writes map[mcpRemovalScopeKey]bool
+	if plan := opts.preview; plan != nil {
+		writes = make(map[mcpRemovalScopeKey]bool)
+		for _, items := range [][]MCPPlannedItem{plan.Adds, plan.Updates, plan.Errors} {
+			for _, it := range items {
+				writes[mcpRemovalScopeKey{it.AgentID, strings.ToLower(filepath.Clean(it.TargetPath)), it.ServerID}] = true
+			}
 		}
 	}
 
@@ -474,7 +1387,7 @@ func SyncAllMCP(servers []appcfg.MCPServerConfig, env envscan.Environment, snapD
 		needSecrets := false
 		if serverID != "" && !srv.Disabled {
 			for _, at := range agentTargets {
-				if srv.EnabledAgents[at.rawAgent] {
+				if isServerEnabledForTarget(srv, at) {
 					needSecrets = true
 					break
 				}
@@ -486,7 +1399,15 @@ func SyncAllMCP(servers []appcfg.MCPServerConfig, env envscan.Environment, snapD
 		}
 
 		for _, at := range agentTargets {
-			enabled := !srv.Disabled && srv.EnabledAgents[at.rawAgent]
+			enabled := isServerEnabledForTarget(srv, at)
+			if enabled && writes != nil && !writes[mcpRemovalScopeKey{at.normAgent, at.canonicalKey, serverID}] {
+				continue
+			}
+			if !enabled {
+				if !opts.RemoveUnchecked || !removalScope.allows(at, serverID) {
+					continue
+				}
+			}
 			curOrder := order
 			order++
 
@@ -548,6 +1469,16 @@ func SyncAllMCP(servers []appcfg.MCPServerConfig, env envscan.Environment, snapD
 		}
 	}
 
+	if opts.preview != nil {
+		for _, batch := range batches {
+			version, ok := opts.preview.files[batch.canonicalKey]
+			if !ok {
+				return []SyncReport{mcpPreviewConflict(env.ID, batch.primaryAgent, batch.targetPath)}
+			}
+			batch.fileVersion = version
+			batch.checkVersion = true
+		}
+	}
 	if len(batches) == 1 {
 		orderedReports = append(orderedReports, syncMCPTargetBatch(batches[0], env, snapDir, maxSnaps)...)
 	} else if len(batches) > 1 {
@@ -633,6 +1564,9 @@ func syncMCPTargetBatch(batch *mcpTargetBatch, env envscan.Environment, snapDir 
 			}
 			return out
 		}
+	}
+	if batch.checkVersion && batch.fileVersion != (mcpFileVersion{existed, sha256.Sum256(rawBytes)}) {
+		return []orderedSyncReport{{order: validOps[0].order, report: mcpPreviewConflict(env.ID, batch.primaryAgent, batch.targetPath)}}
 	}
 	if !existed && !hasEnabled {
 		return out
@@ -763,6 +1697,7 @@ func applyBatchJSONMCPChanges(batch *mcpTargetBatch, envID string, existed bool,
 	}
 
 	containers := make(map[string]map[string]any, 1)
+	containerPaths := make(map[string][]string, 1)
 	containerOrder := make([]string, 0, 1)
 	containerChanged := make(map[string]bool, 1)
 	containerErrs := make(map[string]string, 1)
@@ -771,33 +1706,35 @@ func applyBatchJSONMCPChanges(batch *mcpTargetBatch, envID string, existed bool,
 	var failures []orderedSyncReport
 
 	for _, op := range ops {
-		containerKey := jsonMCPContainerKey(op.agentID)
-		if errMsg, bad := containerErrs[containerKey]; bad {
+		containerPath := jsonMCPContainerPath(op.agentID, root)
+		pathKey := jsonMCPContainerPathKey(containerPath)
+		if errMsg, bad := containerErrs[pathKey]; bad {
 			failures = append(failures, orderedSyncReport{
 				order:  op.order,
 				report: makeBatchOpReport(op, envID, batch.targetPath, existed, "", false, errMsg),
 			})
 			continue
 		}
-		serversMap, loaded := containers[containerKey]
+		serversMap, loaded := containers[pathKey]
 		if !loaded {
-			if existingVal, ok := root[containerKey]; ok && existingVal != nil {
-				casted, isObj := existingVal.(map[string]any)
-				if !isObj {
-					errMsg := i18n.FormatError(i18n.NewError("t_err_sync_mcp_container_not_object", "Field {field} in config file is not an object; overwrite refused", i18n.Args{"field": containerKey}, nil))
-					containerErrs[containerKey] = errMsg
-					failures = append(failures, orderedSyncReport{
-						order:  op.order,
-						report: makeBatchOpReport(op, envID, batch.targetPath, existed, "", false, errMsg),
-					})
-					continue
-				}
-				serversMap = casted
+			existingMap, exists, lookupErr := lookupJSONMCPContainer(root, containerPath, "t_err_sync_mcp_container_not_object")
+			if lookupErr != nil {
+				errMsg := i18n.FormatError(lookupErr)
+				containerErrs[pathKey] = errMsg
+				failures = append(failures, orderedSyncReport{
+					order:  op.order,
+					report: makeBatchOpReport(op, envID, batch.targetPath, existed, "", false, errMsg),
+				})
+				continue
+			}
+			if exists && existingMap != nil {
+				serversMap = existingMap
 			} else {
 				serversMap = map[string]any{}
 			}
-			containers[containerKey] = serversMap
-			containerOrder = append(containerOrder, containerKey)
+			containers[pathKey] = serversMap
+			containerPaths[pathKey] = containerPath
+			containerOrder = append(containerOrder, pathKey)
 		}
 
 		if op.enabled {
@@ -814,14 +1751,14 @@ func applyBatchJSONMCPChanges(batch *mcpTargetBatch, envID string, existed bool,
 				continue
 			}
 			serversMap[op.serverID] = entry
-			containerChanged[containerKey] = true
+			containerChanged[pathKey] = true
 			applied = append(applied, op)
 		} else {
 			if _, exists := serversMap[op.serverID]; !exists {
 				continue
 			}
 			delete(serversMap, op.serverID)
-			containerChanged[containerKey] = true
+			containerChanged[pathKey] = true
 			applied = append(applied, op)
 		}
 	}
@@ -831,11 +1768,11 @@ func applyBatchJSONMCPChanges(batch *mcpTargetBatch, envID string, existed bool,
 	}
 
 	patched := curRaw
-	for _, containerKey := range containerOrder {
-		if !containerChanged[containerKey] {
+	for _, pathKey := range containerOrder {
+		if !containerChanged[pathKey] {
 			continue
 		}
-		next, perr := patchJSONMCPContainer(batch.format, patched, containerKey, containers[containerKey])
+		next, perr := patchJSONMCPContainerPath(batch.format, patched, containerPaths[pathKey], containers[pathKey])
 		if perr != nil {
 			errMsg := i18n.FormatError(perr)
 			for _, op := range applied {
@@ -852,12 +1789,13 @@ func applyBatchJSONMCPChanges(batch *mcpTargetBatch, envID string, existed bool,
 	return patched, applied, failures
 }
 
-func patchJSONMCPContainer(format formats.Format, raw, containerKey string, serversMap map[string]any) (string, error) {
-	patched, err := formats.PatchJSONPath(raw, []string{containerKey}, serversMap)
+func patchJSONMCPContainerPath(format formats.Format, raw string, containerPath []string, serversMap map[string]any) (string, error) {
+	patched, err := formats.PatchJSONPath(raw, containerPath, serversMap)
 	if err != nil {
 		return "", err
 	}
-	if format == formats.FormatJSONC && formats.HasJSONCComments(raw) && !formats.HasJSONCComments(patched) {
+	if len(containerPath) == 1 && format == formats.FormatJSONC && formats.HasJSONCComments(raw) && !formats.HasJSONCComments(patched) {
+		containerKey := containerPath[0]
 		if inserted, ok := insertTopLevelJSONCKey(raw, containerKey, serversMap); ok {
 			if vErr := formats.Validate(formats.FormatJSONC, inserted); vErr == nil {
 				if verified, pErr := formats.ParseJSONObject(inserted); pErr == nil {
@@ -915,20 +1853,21 @@ func parseAgentMCPServers(agentID string, format formats.Format, raw string) ([]
 		if err != nil {
 			return nil, err
 		}
-		containerKey := jsonMCPContainerKey(agentID)
-		rawVal, exists := root[containerKey]
-		if !exists || rawVal == nil {
-			return nil, nil
+		serversMap, exists, err := lookupJSONMCPContainer(root, jsonMCPContainerPath(agentID, root), "t_err_sync_mcp_field_not_object")
+		if err != nil {
+			return nil, err
 		}
-		serversMap, ok := rawVal.(map[string]any)
-		if !ok {
-			return nil, i18n.NewError("t_err_sync_mcp_field_not_object", "Field {field} is not a JSON object", i18n.Args{"field": containerKey}, nil)
+		if !exists || serversMap == nil {
+			return nil, nil
 		}
 		return parseJSONMCPEntries(agentID, serversMap), nil
 	case formats.FormatTOML:
 		root, err := formats.ParseTOML(raw)
 		if err != nil {
 			return nil, err
+		}
+		if isTOMLArrayMCPAgent(agentID) {
+			return parseTOMLArrayAgentMCP(agentID, root), nil
 		}
 		var out []parsedMCPEntry
 		// Codex 容错读取历史错误段落 [mcp.servers]
@@ -960,7 +1899,7 @@ func parseJSONMCPEntries(agentID string, serversMap map[string]any) []parsedMCPE
 		}
 		var parsed parsedMCPEntry
 		switch agentID {
-		case "opencode":
+		case "opencode", "kilo_cli", "mimo_code":
 			parsed, ok = parseOpenCodeMCPEntry(id, entryMap)
 		case "zed":
 			parsed, ok = parseZedMCPEntry(id, entryMap)
@@ -1006,6 +1945,8 @@ func parseOpenCodeMCPEntry(id string, m map[string]any) (parsedMCPEntry, bool) {
 		srv.Command = cmdSlice[0]
 		if len(cmdSlice) > 1 {
 			srv.Args = append([]string{}, cmdSlice[1:]...)
+		} else {
+			srv.Args = asStringSlice(m["args"])
 		}
 		srv.Env = asStringMap(m["environment"])
 		if len(srv.Env) == 0 {
@@ -1033,6 +1974,9 @@ func parseStandardJSONMCPEntry(agentID, id string, m map[string]any) (parsedMCPE
 	if disabled, ok := m["disabled"].(bool); ok && disabled {
 		enabled = false
 	}
+	if dis, ok := m["disable"].(bool); ok && dis {
+		enabled = false
+	}
 	if en, ok := m["enabled"].(bool); ok {
 		enabled = en
 	}
@@ -1048,7 +1992,7 @@ func parseStandardJSONMCPEntry(agentID, id string, m map[string]any) (parsedMCPE
 		Name: id,
 	}
 
-	if agentID == "gemini" && httpURL != "" {
+	if (agentID == "gemini" || agentID == "qwen_code") && httpURL != "" {
 		srv.Transport = "http"
 		srv.URL = httpURL
 		srv.Headers = asStringMap(m["headers"])
@@ -1068,7 +2012,7 @@ func parseStandardJSONMCPEntry(agentID, id string, m map[string]any) (parsedMCPE
 		switch {
 		case cmd != "":
 			transport = "stdio"
-		case agentID == "gemini" && rawURL != "":
+		case (agentID == "gemini" || agentID == "qwen_code") && rawURL != "":
 			transport = "sse"
 		case effectiveURL != "":
 			transport = "http"
@@ -1166,15 +2110,12 @@ func applyJSONMCPChange(agentID string, format formats.Format, raw, serverID str
 	if err != nil {
 		return "", false, err
 	}
-	containerKey := jsonMCPContainerKey(agentID)
-	var serversMap map[string]any
-	if existingVal, ok := root[containerKey]; ok && existingVal != nil {
-		casted, isObj := existingVal.(map[string]any)
-		if !isObj {
-			return "", false, i18n.NewError("t_err_sync_mcp_container_not_object", "Field {field} in config file is not an object; overwrite refused", i18n.Args{"field": containerKey}, nil)
-		}
-		serversMap = casted
-	} else {
+	containerPath := jsonMCPContainerPath(agentID, root)
+	serversMap, exists, err := lookupJSONMCPContainer(root, containerPath, "t_err_sync_mcp_container_not_object")
+	if err != nil {
+		return "", false, err
+	}
+	if !exists || serversMap == nil {
 		serversMap = map[string]any{}
 	}
 
@@ -1195,22 +2136,9 @@ func applyJSONMCPChange(agentID string, format formats.Format, raw, serverID str
 		delete(serversMap, serverID)
 	}
 
-	// 单层路径打补丁以便在 JSONC 含注释时触发原位替换
-	patched, err := formats.PatchJSONPath(raw, []string{containerKey}, serversMap)
+	patched, err := patchJSONMCPContainerPath(format, raw, containerPath, serversMap)
 	if err != nil {
 		return "", false, err
-	}
-	// 当 JSONC 原先缺少顶层键导致回退重序列化时，尝试在末大括号前保注释插入
-	if format == formats.FormatJSONC && formats.HasJSONCComments(raw) && !formats.HasJSONCComments(patched) {
-		if inserted, ok := insertTopLevelJSONCKey(raw, containerKey, serversMap); ok {
-			if vErr := formats.Validate(formats.FormatJSONC, inserted); vErr == nil {
-				if verified, pErr := formats.ParseJSONObject(inserted); pErr == nil {
-					if _, hasKey := verified[containerKey]; hasKey {
-						return inserted, true, nil
-					}
-				}
-			}
-		}
 	}
 	return patched, true, nil
 }
@@ -1237,7 +2165,7 @@ func buildJSONMCPEntry(agentID string, server appcfg.MCPServerConfig, existing m
 	}
 
 	switch agentID {
-	case "opencode":
+	case "opencode", "kilo_cli", "mimo_code":
 		switch transport {
 		case "stdio":
 			cmdArr := make([]string, 0, 1+len(server.Args))
@@ -1261,7 +2189,7 @@ func buildJSONMCPEntry(agentID string, server appcfg.MCPServerConfig, existing m
 		}
 		return entry, nil
 
-	case "gemini":
+	case "gemini", "qwen_code":
 		// Gemini CLI 不使用 type 字段，以 httpUrl 表示 streamable HTTP、url 表示 SSE
 		switch transport {
 		case "stdio":
@@ -1278,6 +2206,9 @@ func buildJSONMCPEntry(agentID string, server appcfg.MCPServerConfig, existing m
 				entry["headers"] = cloneStringMap(server.Headers)
 			}
 		case "sse":
+			if agentID == "qwen_code" {
+				entry["type"] = "sse"
+			}
 			entry["url"] = server.URL
 			if len(server.Headers) > 0 {
 				entry["headers"] = cloneStringMap(server.Headers)
@@ -1394,7 +2325,7 @@ func buildJSONMCPEntry(agentID string, server appcfg.MCPServerConfig, existing m
 		return entry, nil
 
 	case "cline", "roo", "kilocode":
-		// Cline / Roo Code / Kilo Code 使用 mcpServers + disabled: false，保留 autoApprove / alwaysAllow / timeout
+		// Cline / Cline CLI / Roo Code / Kilo Code 使用 mcpServers + disabled: false，保留 autoApprove / alwaysAllow / timeout
 		switch transport {
 		case "stdio":
 			entry["command"] = server.Command
@@ -1450,8 +2381,58 @@ func buildJSONMCPEntry(agentID string, server appcfg.MCPServerConfig, existing m
 		}
 		return entry, nil
 
+	case "crush":
+		// Crush 使用 mcp 容器，要求 type: stdio|http|sse 与 disabled 标记
+		switch transport {
+		case "stdio":
+			entry["type"] = "stdio"
+			entry["command"] = server.Command
+			if len(server.Args) > 0 {
+				entry["args"] = append([]string{}, server.Args...)
+			}
+			if len(server.Env) > 0 {
+				entry["env"] = cloneStringMap(server.Env)
+			}
+			entry["disabled"] = false
+		case "http", "sse":
+			entry["type"] = transport
+			entry["url"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+			entry["disabled"] = false
+		default:
+			return nil, i18n.NewError("t_err_sync_mcp_unsupported_transport", "Unsupported transport type: {transport}", i18n.Args{"transport": transport}, nil)
+		}
+		return entry, nil
+
+	case "forge":
+		// Forge 使用 .mcp.json + "disable" 标记而非 "disabled"
+		switch transport {
+		case "stdio":
+			entry["type"] = "stdio"
+			entry["command"] = server.Command
+			if len(server.Args) > 0 {
+				entry["args"] = append([]string{}, server.Args...)
+			}
+			if len(server.Env) > 0 {
+				entry["env"] = cloneStringMap(server.Env)
+			}
+			entry["disable"] = false
+		case "http", "sse":
+			entry["type"] = transport
+			entry["url"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+			entry["disable"] = false
+		default:
+			return nil, i18n.NewError("t_err_sync_mcp_unsupported_transport", "Unsupported transport type: {transport}", i18n.Args{"transport": transport}, nil)
+		}
+		return entry, nil
+
 	default:
-		// Claude Code / Claude Desktop / VS Code Copilot / OMP / Kimi / OpenClaw / WorkBuddy / CodeBuddy / ZCode 采用标准对象格式
+		// Claude Code / Claude Desktop / VS Code Copilot / OMP / Kimi / OpenClaw / WorkBuddy / CodeBuddy / ZCode 及标准 JSON Agent 采用标准对象格式
 		switch transport {
 		case "stdio":
 			entry["type"] = "stdio"
@@ -1476,6 +2457,9 @@ func buildJSONMCPEntry(agentID string, server appcfg.MCPServerConfig, existing m
 }
 
 func applyTOMLMCPChange(agentID, raw, serverID string, server appcfg.MCPServerConfig, enabled bool) (string, bool, error) {
+	if isTOMLArrayMCPAgent(agentID) {
+		return applyTOMLArrayMCPChange(agentID, raw, serverID, server, enabled)
+	}
 	if strings.TrimSpace(raw) != "" {
 		if _, err := formats.ParseTOML(raw); err != nil {
 			return "", false, err
@@ -2030,6 +3014,9 @@ func validateMCPServerForAgent(server appcfg.MCPServerConfig, agentID string) er
 		if strings.TrimSpace(server.URL) == "" {
 			return i18n.NewError("t_err_sync_mcp_missing_url", "{transport} MCP server is missing url field", i18n.Args{"transport": transport}, nil)
 		}
+		if agentID == "mistral_vibe" && transport == "sse" {
+			return i18n.NewError("t_err_sync_mcp_unsupported_transport", "Unsupported transport: {transport}", i18n.Args{"transport": transport}, nil)
+		}
 		if agentID == "antigravity" && transport == "sse" {
 			return i18n.NewError("t_err_sync_mcp_antigravity_no_sse", "Antigravity only supports stdio and http transports, not sse", nil, nil)
 		}
@@ -2041,12 +3028,16 @@ func validateMCPServerForAgent(server appcfg.MCPServerConfig, agentID string) er
 
 func jsonMCPContainerKey(agentID string) string {
 	switch agentID {
-	case "opencode":
+	case "opencode", "kilo_cli", "mimo_code", "crush":
 		return "mcp"
 	case "vscode_copilot":
 		return "servers"
 	case "zed":
 		return "context_servers"
+	case "amp":
+		return "amp.mcpServers"
+	case "openharness":
+		return "mcp_servers"
 	default:
 		return "mcpServers"
 	}
@@ -2054,7 +3045,7 @@ func jsonMCPContainerKey(agentID string) string {
 
 func isManagedMCPTransportField(key string) bool {
 	switch key {
-	case "type", "command", "args", "env", "environment", "url", "httpUrl", "serverUrl", "headers", "http_headers", "enabled", "disabled":
+	case "type", "transport", "command", "args", "env", "environment", "url", "httpUrl", "http_url", "serverUrl", "headers", "http_headers", "enabled", "disabled", "disable":
 		return true
 	default:
 		return false
@@ -2091,6 +3082,11 @@ func normalizeTransportName(raw string) string {
 	}
 }
 
+// NormalizeAgentID 将各类 Agent 别名或桌面/CLI 同源标识归并为规范 ID。
+func NormalizeAgentID(agentID string) string {
+	return normalizeAgentID(agentID)
+}
+
 func normalizeAgentID(agentID string) string {
 	id := strings.ToLower(strings.TrimSpace(agentID))
 	switch id {
@@ -2112,13 +3108,28 @@ func normalizeAgentID(agentID string) string {
 		return "zcode"
 	case "openclaw_desktop":
 		return "openclaw"
+	case "trae_cn":
+		return "trae"
+	case "qoder_cli":
+		return "qoder"
+	case "cline_cli":
+		return "cline"
+	case "augment":
+		return "auggie"
+	case "mimo_desktop":
+		return "mimo_code"
+	case "amp_ext":
+		return "amp"
+	case "zeroclaw_desktop":
+		return "zeroclaw"
 	default:
 		return id
 	}
 }
 
 func agentDisplayName(agentID string) string {
-	switch normalizeAgentID(agentID) {
+	norm := normalizeAgentID(agentID)
+	switch norm {
 	case "claude":
 		return "Claude Code"
 	case "claude_desktop":
@@ -2172,6 +3183,17 @@ func agentDisplayName(agentID string) string {
 	case "agents", "shared":
 		return i18n.T("t_err_sync_shared_agents")
 	default:
+		if spec, ok := registry.FindSpec(norm); ok && strings.TrimSpace(spec.Name) != "" {
+			return spec.Name
+		}
+		if raw := strings.ToLower(strings.TrimSpace(agentID)); raw != "" && raw != norm {
+			if spec, ok := registry.FindSpec(raw); ok && strings.TrimSpace(spec.Name) != "" {
+				return spec.Name
+			}
+		}
+		if name := ecosystemAgentDisplayName(norm); name != "" {
+			return name
+		}
 		return agentID
 	}
 }
@@ -2221,9 +3243,29 @@ func backfillMCPServer(dst *appcfg.MCPServerConfig, src appcfg.MCPServerConfig) 
 	if len(dst.Env) == 0 && len(src.Env) > 0 {
 		dst.Env = cloneStringMap(src.Env)
 	}
-	if len(dst.Headers) == 0 && len(src.Headers) > 0 {
+	if dst.URL == src.URL && len(dst.Headers) == 0 && len(src.Headers) > 0 {
 		dst.Headers = cloneStringMap(src.Headers)
 	}
+}
+
+// Only newly supplied header values may follow an endpoint change.
+func HeadersForEndpoint(previousURL, nextURL string, previous, next map[string]string) map[string]string {
+	if strings.TrimSpace(previousURL) == "" || strings.TrimSpace(previousURL) == strings.TrimSpace(nextURL) || len(previous) == 0 {
+		return next
+	}
+	out := cloneStringMap(next)
+	for k, v := range next {
+		if strings.EqualFold(k, "Accept") || strings.EqualFold(k, "Content-Type") {
+			continue
+		}
+		for old, value := range previous {
+			if strings.EqualFold(old, k) && strings.TrimSpace(v) == strings.TrimSpace(value) {
+				delete(out, k)
+				break
+			}
+		}
+	}
+	return out
 }
 
 func cloneStringMap(src map[string]string) map[string]string {
@@ -2367,6 +3409,9 @@ func parseZedMCPEntry(id string, m map[string]any) (parsedMCPEntry, bool) {
 // --- YAML MCP 解析与注释保真写入（Hermes / Goose / Continue） ---
 
 func parseYAMLMCPServers(agentID, raw string) ([]parsedMCPEntry, error) {
+	if agentID == "dsh" {
+		return parseDSHYAMLMCP(raw)
+	}
 	if strings.TrimSpace(raw) == "" {
 		return nil, nil
 	}
@@ -2384,6 +3429,12 @@ func parseYAMLMCPServers(agentID, raw string) ([]parsedMCPEntry, error) {
 			return nil, nil
 		}
 		return parseJSONMCPEntries("hermes", m), nil
+	case "trae_cli":
+		m, ok := root["mcp_servers"].(map[string]any)
+		if !ok {
+			return nil, nil
+		}
+		return parseTraeCLIMCPYAML(m), nil
 	case "goose":
 		exts, ok := root["extensions"].(map[string]any)
 		if !ok {
@@ -2492,7 +3543,7 @@ func parseGooseYAMLEntries(exts map[string]any) []parsedMCPEntry {
 
 func yamlMCPContainerKey(agentID string) string {
 	switch agentID {
-	case "hermes":
+	case "hermes", "trae_cli":
 		return "mcp_servers"
 	case "goose":
 		return "extensions"
@@ -2502,6 +3553,9 @@ func yamlMCPContainerKey(agentID string) string {
 }
 
 func applyYAMLMCPChange(agentID, raw, serverID string, server appcfg.MCPServerConfig, enabled bool) (string, bool, error) {
+	if agentID == "dsh" {
+		return applyDSHYAMLMCPChange(raw, serverID, server, enabled)
+	}
 	var doc yaml.Node
 	if strings.TrimSpace(raw) == "" {
 		if !enabled {
@@ -2682,8 +3736,32 @@ func buildYAMLMCPEntry(agentID, serverID string, server appcfg.MCPServerConfig, 
 		}
 		return entry
 
+	case "trae_cli":
+		// Trae CLI trae_config.yaml: mcp_servers.<id>，使用 http_url 表示 streamable HTTP、url 表示 SSE
+		switch transport {
+		case "stdio":
+			entry["command"] = server.Command
+			if len(server.Args) > 0 {
+				entry["args"] = append([]string{}, server.Args...)
+			}
+			if len(server.Env) > 0 {
+				entry["env"] = cloneStringMap(server.Env)
+			}
+		case "http":
+			entry["http_url"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+		case "sse":
+			entry["url"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
+			}
+		}
+		return entry
+
 	default:
-		// Hermes config.yaml: mcp_servers.<id>
+		// Hermes (mcp_servers.<id>)
 		switch transport {
 		case "stdio":
 			entry["command"] = server.Command
@@ -2810,7 +3888,7 @@ func ParseMCPJSONSnippet(raw string) ([]appcfg.MCPServerConfig, error) {
 	}
 
 	var parsed []parsedMCPEntry
-	// 1. 识别常见包装字段（mcpServers / servers / mcp / context_servers）
+	// 1. 识别常见包装字段（mcpServers / servers / mcp / context_servers / amp.mcpServers / mcp_servers / tools.mcpServers）
 	for _, container := range []struct {
 		key     string
 		agentID string
@@ -2819,10 +3897,19 @@ func ParseMCPJSONSnippet(raw string) ([]appcfg.MCPServerConfig, error) {
 		{"servers", "vscode_copilot"},
 		{"mcp", "opencode"},
 		{"context_servers", "zed"},
+		{"amp.mcpServers", "amp"},
+		{"mcp_servers", "openharness"},
 	} {
 		if val, exists := obj[container.key]; exists && val != nil {
 			if m, ok := val.(map[string]any); ok {
 				parsed = append(parsed, parseJSONMCPEntries(container.agentID, m)...)
+			}
+		}
+	}
+	if len(parsed) == 0 {
+		if toolsMap, ok := obj["tools"].(map[string]any); ok {
+			if m, ok := toolsMap["mcpServers"].(map[string]any); ok {
+				parsed = append(parsed, parseJSONMCPEntries("nanobot", m)...)
 			}
 		}
 	}

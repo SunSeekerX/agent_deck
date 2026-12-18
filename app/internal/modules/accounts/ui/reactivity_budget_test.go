@@ -159,6 +159,16 @@ func TestAccountsModalOverlayPlaysEnterAndExitAnimations(t *testing.T) {
 		},
 	)
 
+	assertModalMotion("envSync",
+		func() {
+			m.OpenAccountEnvSyncModal(fx.savedAccounts[0], h.envs[1])
+		},
+		func() {
+			m.envSync.Open = false
+			m.bumpModal()
+		},
+	)
+
 	if got := tt.Untracked(); len(got) > 0 {
 		t.Fatalf("unexpected Untracked reads during modal animations: %v", got)
 	}

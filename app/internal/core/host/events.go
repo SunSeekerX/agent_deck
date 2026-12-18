@@ -42,6 +42,9 @@ type SessionsRefreshedEvent struct {
 	Count int
 }
 
+// PrivacyRelockEvent 收起临时明文预览，不改变持久化的全局隐私偏好。
+type PrivacyRelockEvent struct{}
+
 // ConfigChangedEvent 在应用配置发生变更并排队保存时发布。
 type ConfigChangedEvent struct {
 	Reason string
@@ -85,6 +88,14 @@ type TerminalPasteRequestEvent struct {
 // DriverStoreChangedEvent 在驱动管理或垃圾清理删除/恢复/安装驱动包后发布，驱动双方同步刷新仓库状态。
 type DriverStoreChangedEvent struct {
 	Source string
+}
+
+// AppUpdateStateChangedEvent 在应用内版本检查、后台下载进度、就绪或报错状态变化时发布，
+// 驱动壳层顶栏动态胶囊、版本号芯片与系统托盘菜单联动刷新。
+type AppUpdateStateChangedEvent struct {
+	Phase         AppUpdatePhase
+	LatestVersion string
+	Percent       int
 }
 
 // DataStoreSnapshot 描述跨模块共享的只读应用目录与启动元数据。

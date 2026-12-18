@@ -14,6 +14,7 @@ var (
 	_ contract.OAuthAccountDriver    = (*Driver)(nil)
 	_ contract.QuickstartMetaDriver  = (*Driver)(nil)
 	_ contract.MCPFormatDriver       = (*Driver)(nil)
+	_ contract.LifecycleSpecDriver   = (*Driver)(nil)
 )
 
 // New returns a new Grok Build driver instance.
@@ -88,7 +89,9 @@ func (*Driver) ReleaseChannel() contract.ReleaseChannelSpec {
 }
 
 func (*Driver) PrimaryProtocol() string      { return "grok_responses" }
-func (*Driver) SupportedProtocols() []string { return []string{"grok_responses", "openai_chat"} }
+func (*Driver) SupportedProtocols() []string {
+	return []string{"grok_responses", "openai_chat", "anthropic_messages"}
+}
 func (*Driver) GatewayPathPrefix() string    { return "/proxy/grokbuild" }
 
 func (*Driver) WireProtocol() contract.WireProtocolDescriptor {
@@ -122,7 +125,7 @@ func (*Driver) ProfileOAuthSlots() []contract.OAuthProfileSlot {
 func (*Driver) QuickstartSpec() contract.QuickstartCapability {
 	return contract.QuickstartCapability{
 		Supported:     true,
-		DefaultModel:  "grok-code-fast-1",
+		DefaultModel:  "grok-4.6",
 		ProtocolRule:  contract.QSProtocolFixed,
 		FixedProtocol: "grok_responses",
 		PreviewPaths: []contract.QuickstartPathSpec{
@@ -133,3 +136,12 @@ func (*Driver) QuickstartSpec() contract.QuickstartCapability {
 
 func (*Driver) MCPConfigFormat() string { return "toml" }
 func (*Driver) MCPTopKey() string       { return "mcp_servers" }
+
+func (*Driver) UninstallSpec() contract.UninstallSpec {
+	return contract.UninstallSpec{
+		NPMPackages:         []string{"@xai-official/grok"},
+		WingetIDs:           []string{"xAI.GrokBuild"},
+		NativeLayoutKind:    "grok",
+		ExclusiveConfigDirs: []string{"home:.grok"},
+	}
+}

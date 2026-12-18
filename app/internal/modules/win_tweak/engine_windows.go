@@ -37,6 +37,7 @@ var (
 	procGetDriveTypeW          = kernel32TweakDLL.NewProc("GetDriveTypeW")
 	procGetDiskFreeSpaceExW    = kernel32TweakDLL.NewProc("GetDiskFreeSpaceExW")
 	procSendMessageTimeoutW    = user32TweakDLL.NewProc("SendMessageTimeoutW")
+	procSystemParametersInfoW  = user32TweakDLL.NewProc("SystemParametersInfoW")
 	procSHChangeNotify         = shell32TweakDLL.NewProc("SHChangeNotify")
 	procShellExecuteExW        = shell32TweakDLL.NewProc("ShellExecuteExW")
 	procCallNtPowerInformation = powrprofTweakDLL.NewProc("CallNtPowerInformation")
@@ -61,6 +62,7 @@ const (
 	hwndBroadcast       = 0xFFFF
 	wmSettingChange     = 0x001A
 	smtoAbortIfHung     = 0x0002
+	spiSetLangToggle    = 0x005B
 	shcneAssocChanged   = 0x08000000
 	shcnfIDList         = 0x0000
 	seeMaskNoCloseProc  = 0x00000040
@@ -737,7 +739,11 @@ func (w *windowsBackend) RegKeyExists(root, path string) (bool, error) {
 }
 
 func (w *windowsBackend) ApplyRegOps(ops []RegOp) error {
+	touchedLangToggle := false
 	for _, op := range ops {
+		if isKeyboardLayoutToggleOp(op.Root, op.Path) {
+			touchedLangToggle = true
+		}
 		rk, err := openRootKey(op.Root)
 		if err != nil {
 			return err
@@ -789,6 +795,19 @@ func (w *windowsBackend) ApplyRegOps(ops []RegOp) error {
 				return i18n.NewError("t_wintweak_err_reg_write_val", "写入注册表 {root}\\{path}\\{name} 失败", i18n.Args{"root": op.Root, "path": op.Path, "name": op.Name}, werr)
 			}
 		}
+	}
+	if touchedLangToggle {
+		if err := reloadSystemLanguageToggleHotkeys(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func reloadSystemLanguageToggleHotkeys() error {
+	r, _, callErr := procSystemParametersInfoW.Call(spiSetLangToggle, 0, 0, 0)
+	if r == 0 {
+		return i18n.NewError("t_wintweak_err_reload_lang_toggle", "刷新系统输入法切换热键失败: {err}", i18n.Args{"err": callErr}, callErr)
 	}
 	return nil
 }

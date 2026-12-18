@@ -261,7 +261,6 @@ func RenderTerminalViewWithMount(
 				}
 			})
 		}
-		BoostNativeDragAutoscroll(el)
 
 		if tracker != nil {
 			cols, rows := term.Size()
@@ -276,7 +275,10 @@ func RenderTerminalViewWithMount(
 				if ev.Kind == ui.PointerRelease || ev.Kind == ui.PointerCancel {
 					pressed = false
 				}
-				bounds := el.Bounds()
+				bounds := el.LayoutBounds()
+				if bounds.W <= 0 || bounds.H <= 0 {
+					bounds = el.Bounds()
+				}
 				dragging = tracker.ObserveDrag(bounds.W, bounds.H, ev.X, ev.Y, barStyle.TrackWidth, barStyle.MinLength, barStyle.Flush, pressed)
 				el.Repaint()
 			})

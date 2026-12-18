@@ -2,9 +2,11 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	appcfg "agent_deck/internal/core/config"
@@ -13,6 +15,7 @@ import (
 	"agent_deck/internal/core/storage"
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
+	"agent_deck/internal/kit/applog"
 	"agent_deck/internal/kit/filelock"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/uistore"
@@ -269,11 +272,17 @@ func (m *Module) wireGatewayServer() {
 }
 
 const (
-	gwLogQueueSize        = 512
-	gwLogBatchMax         = 128
-	gwLogFlushWindow      = 35 * time.Millisecond
-	gwLogOverflowCap      = 1024
-	gwLogUICoalesceWindow = 100 * time.Millisecond
+	gwLogQueueSize               = 512
+	gwLogBatchMax                = 128
+	gwLogFlushWindow             = 35 * time.Millisecond
+	gwLogOverflowCap             = 1024
+	gwLogOverflowMemLimit        = 4096
+	gwLogDefaultDrainTimeout     = 5 * time.Second
+	gwLogDefaultStatsInterval    = 1500 * time.Millisecond
+	gwLogDefaultRetryBaseBackoff = 200 * time.Millisecond
+	gwLogMaxRetryBackoff         = 10 * time.Second
+	gwLogMaxDoubleWriteRetries   = 5
+	gwLogUICoalesceWindow        = 100 * time.Millisecond
 )
 
 func (m *Module) takePendingLogUILocked() []model.GatewayLogRow {
@@ -381,31 +390,320 @@ func (m *Module) scheduleGatewayLogUIBatch(batch []model.GatewayLogRow) {
 	})
 }
 
+func (m *Module) gatewayLogOverflowLimit() int {
+	if m.gwLogOverflowLimit > 0 {
+		return m.gwLogOverflowLimit
+	}
+	return gwLogOverflowMemLimit
+}
+
+func (m *Module) gatewayLogDrainTimeout() time.Duration {
+	if m.gwLogDrainTimeout > 0 {
+		return m.gwLogDrainTimeout
+	}
+	return gwLogDefaultDrainTimeout
+}
+
+func (m *Module) gatewayLogStatsInterval() time.Duration {
+	if m.gwLogStatsInterval > 0 {
+		return m.gwLogStatsInterval
+	}
+	return gwLogDefaultStatsInterval
+}
+
+func (m *Module) gatewayLogRetryBaseBackoff() time.Duration {
+	if m.gwLogRetryBaseBackoff > 0 {
+		return m.gwLogRetryBaseBackoff
+	}
+	return gwLogDefaultRetryBaseBackoff
+}
+
+func (m *Module) hasGatewayLogBacklog() bool {
+	m.gwLogMu.Lock()
+	hasOverflow := len(m.gwLogOverflow)-m.gwLogOverflowHead > 0
+	sp := m.ensureGatewayLogSpillLocked()
+	m.gwLogMu.Unlock()
+	if hasOverflow {
+		return true
+	}
+	return sp != nil && sp.HasPending()
+}
+
+func (m *Module) setActiveBatch(done chan struct{}, rows []model.GatewayLogRow) bool {
+	m.gwLogMu.Lock()
+	defer m.gwLogMu.Unlock()
+	if m.gwLogDone != done || m.gwLogRescueDone {
+		return true
+	}
+	if len(rows) == 0 {
+		m.gwLogActiveBatch = nil
+		return false
+	}
+	m.gwLogActiveBatch = ensureGatewayLogEventIDsCopy(rows)
+	return false
+}
+
+func (m *Module) requeueFailedRowsFrontLocked(rows []model.GatewayLogRow) (requeued int, dropped int) {
+	if len(rows) == 0 {
+		return 0, 0
+	}
+	limit := m.gatewayLogOverflowLimit()
+	avail := len(m.gwLogOverflow) - m.gwLogOverflowHead
+	if avail < 0 {
+		avail = 0
+	}
+	room := limit - avail
+	if room < 0 {
+		room = 0
+	}
+	keep := len(rows)
+	if keep > room {
+		keep = room
+	}
+	dropped = len(rows) - keep
+	if keep > 0 {
+		merged := make([]model.GatewayLogRow, 0, keep+avail)
+		merged = append(merged, rows[:keep]...)
+		if avail > 0 {
+			merged = append(merged, m.gwLogOverflow[m.gwLogOverflowHead:]...)
+		}
+		m.gwLogOverflow = merged
+		m.gwLogOverflowHead = 0
+		m.recordOverflowPeakLocked()
+	}
+	return keep, dropped
+}
+
+func (m *Module) claimShutdownRescueLocked(done chan struct{}, workerLocalBatch []model.GatewayLogRow) (inFlight, active, chRem, ovRem []model.GatewayLogRow, sp gwLogSpillBackend, claimed bool) {
+	if m.gwLogDone != done || m.gwLogRescueDone {
+		return nil, nil, nil, nil, nil, false
+	}
+	m.gwLogRescueDone = true
+	if !m.gwLogInFlightFromSpill && len(m.gwLogInFlight) > 0 {
+		inFlight = m.gwLogInFlight
+	}
+	m.gwLogInFlight = nil
+	m.gwLogInFlightFromSpill = false
+	if len(m.gwLogActiveBatch) > 0 {
+		active = m.gwLogActiveBatch
+	} else if len(workerLocalBatch) > 0 {
+		active = ensureGatewayLogEventIDsCopy(workerLocalBatch)
+	}
+	m.gwLogActiveBatch = nil
+	chRem = drainChannelNonBlocking(m.gwLogCh)
+	ovRem = m.takeAllOverflowLocked()
+	sp = m.gwLogSpill
+	if m.gwLogSpillOverride != nil {
+		sp = m.gwLogSpillOverride
+	}
+	return inFlight, active, chRem, ovRem, sp, true
+}
+
+func (m *Module) spillRescuedRows(inFlight, active, chRem, ovRem []model.GatewayLogRow, sp gwLogSpillBackend, reason string) {
+	headRem := make([]model.GatewayLogRow, 0, len(inFlight)+len(active))
+	headRem = append(headRem, inFlight...)
+	headRem = append(headRem, active...)
+
+	tailRem := make([]model.GatewayLogRow, 0, len(chRem)+len(ovRem))
+	tailRem = append(tailRem, chRem...)
+	tailRem = append(tailRem, ovRem...)
+
+	totalRem := len(headRem) + len(tailRem)
+	if totalRem == 0 {
+		return
+	}
+	if sp == nil {
+		m.gwLogDroppedRows.Add(int64(totalRem))
+		applog.L("gateway.log").Error("gateway shutdown drain could not persist remaining logs without Pebble spill store", "reason", reason, "dropped_rows", totalRem)
+		return
+	}
+	if len(headRem) > 0 {
+		var err error
+		if sp.HasPending() {
+			err = sp.EnqueueFront(headRem)
+		} else {
+			err = sp.EnqueueBatch(headRem)
+		}
+		if err != nil {
+			m.gwLogDroppedRows.Add(int64(len(headRem)))
+			applog.L("gateway.log").Error("failed to spill active gateway log batch on shutdown", "reason", reason, "rows", len(headRem), "error", err)
+		} else {
+			m.gwLogSpilledRows.Add(int64(len(headRem)))
+		}
+	}
+	if len(tailRem) > 0 {
+		if err := sp.EnqueueBatch(tailRem); err != nil {
+			m.gwLogDroppedRows.Add(int64(len(tailRem)))
+			applog.L("gateway.log").Error("failed to spill remaining memory gateway logs on shutdown", "reason", reason, "rows", len(tailRem), "error", err)
+		} else {
+			m.gwLogSpilledRows.Add(int64(len(tailRem)))
+		}
+	}
+}
+
+func (m *Module) ensureGatewayLogSpillLocked() gwLogSpillBackend {
+	if m.gwLogSpillOverride != nil {
+		return m.gwLogSpillOverride
+	}
+	if m.gwLogSpill != nil {
+		return m.gwLogSpill
+	}
+	if m.host != nil && m.host.Hub() != nil && m.host.Hub().KV != nil {
+		m.gwLogSpill = newPebbleLogSpillQueue(m.host.Hub().KV)
+	}
+	return m.gwLogSpill
+}
+
+func (m *Module) currentGatewayLogSpill() gwLogSpillBackend {
+	m.gwLogMu.Lock()
+	spill := m.ensureGatewayLogSpillLocked()
+	m.gwLogMu.Unlock()
+	return spill
+}
+
+func (m *Module) resetGatewayLogSpill() {
+	m.gwLogMu.Lock()
+	m.gwLogSpill = nil
+	m.gwLogMu.Unlock()
+}
+
+func (m *Module) recordOverflowPeakLocked() {
+	cur := int64(len(m.gwLogOverflow) - m.gwLogOverflowHead)
+	if cur <= 0 {
+		return
+	}
+	for {
+		prev := m.gwLogOverflowPeak.Load()
+		if cur <= prev {
+			return
+		}
+		if m.gwLogOverflowPeak.CompareAndSwap(prev, cur) {
+			return
+		}
+	}
+}
+
+func (m *Module) gatewayLogWriter(st *gateway.Store) func([]model.GatewayLogRow) error {
+	if m.gwLogWriteBatchFn != nil {
+		return m.gwLogWriteBatchFn
+	}
+	if st == nil || st.Hub() == nil || st.Hub().Analytics == nil {
+		return func([]model.GatewayLogRow) error { return errors.New("gateway analytics unavailable") }
+	}
+	return st.AppendLogsBatch
+}
+
+func (m *Module) gatewayLogDrainDeadline() time.Time {
+	m.gwLogMu.Lock()
+	d := m.gwLogDrainDeadline
+	m.gwLogMu.Unlock()
+	return d
+}
+
+func drainChannelNonBlocking(ch <-chan model.GatewayLogRow) []model.GatewayLogRow {
+	if ch == nil {
+		return nil
+	}
+	var out []model.GatewayLogRow
+	for {
+		select {
+		case row, ok := <-ch:
+			if !ok {
+				return out
+			}
+			out = append(out, row)
+		default:
+			return out
+		}
+	}
+}
+
+func (m *Module) compactOverflowLocked() {
+	if m.gwLogOverflowHead >= len(m.gwLogOverflow) {
+		if cap(m.gwLogOverflow) > gwLogOverflowCap {
+			m.gwLogOverflow = nil
+		} else {
+			m.gwLogOverflow = m.gwLogOverflow[:0]
+		}
+		m.gwLogOverflowHead = 0
+		return
+	}
+	rem := copy(m.gwLogOverflow, m.gwLogOverflow[m.gwLogOverflowHead:])
+	clear(m.gwLogOverflow[rem:])
+	m.gwLogOverflow = m.gwLogOverflow[:rem]
+	m.gwLogOverflowHead = 0
+	if cap(m.gwLogOverflow) > gwLogOverflowCap && rem <= gwLogOverflowCap/2 {
+		shrunk := make([]model.GatewayLogRow, rem)
+		copy(shrunk, m.gwLogOverflow)
+		m.gwLogOverflow = shrunk
+	}
+}
+
+func (m *Module) takeAllOverflowLocked() []model.GatewayLogRow {
+	avail := len(m.gwLogOverflow) - m.gwLogOverflowHead
+	if avail <= 0 {
+		m.gwLogOverflow = nil
+		m.gwLogOverflowHead = 0
+		m.gwLogDrainingOverflow = false
+		return nil
+	}
+	out := make([]model.GatewayLogRow, avail)
+	copy(out, m.gwLogOverflow[m.gwLogOverflowHead:])
+	clear(m.gwLogOverflow[m.gwLogOverflowHead:])
+	if cap(m.gwLogOverflow) > gwLogOverflowCap {
+		m.gwLogOverflow = nil
+	} else {
+		m.gwLogOverflow = m.gwLogOverflow[:0]
+	}
+	m.gwLogOverflowHead = 0
+	m.gwLogDrainingOverflow = false
+	return out
+}
+
 func (m *Module) startGatewayLogWorker() {
+	store := m.currentStore()
 	m.gwLogMu.Lock()
 	if m.gwLogCh != nil && !m.gwLogClosed {
 		m.gwLogMu.Unlock()
 		return
 	}
-	ch := make(chan model.GatewayLogRow, gwLogQueueSize)
+	chCap := gwLogQueueSize
+	if limit := m.gatewayLogOverflowLimit(); limit > 0 && limit < chCap {
+		chCap = limit
+	}
+	ch := make(chan model.GatewayLogRow, chCap)
 	wake := make(chan struct{}, 1)
 	done := make(chan struct{})
 	m.gwLogCh = ch
 	m.gwLogWake = wake
 	m.gwLogDone = done
+	m.gwLogOverflowWG = new(sync.WaitGroup)
 	m.gwLogClosed = false
+	m.gwLogClosing.Store(false)
+	m.gwLogDrainDeadline = time.Time{}
+	m.gwLogActiveBatch = nil
+	m.gwLogInFlight = nil
+	m.gwLogInFlightFromSpill = false
+	m.gwLogRescueDone = false
 	m.gwLogOverflow = nil
 	m.gwLogOverflowHead = 0
 	m.gwLogDrainingOverflow = false
+	spill := m.ensureGatewayLogSpillLocked()
+	write := m.gatewayLogWriter(store)
+	hasInitialSpill := spill != nil && spill.HasPending()
+	statsMinInterval := m.gatewayLogStatsInterval()
+	retryBase := m.gatewayLogRetryBaseBackoff()
 	m.gwLogMu.Unlock()
 
 	go func() {
 		defer close(done)
-		const statsMinInterval = 1500 * time.Millisecond
 		var (
-			lastStatsAt time.Time
-			statsDirty  bool
-			batch       = make([]model.GatewayLogRow, 0, gwLogBatchMax)
+			lastStatsAt     time.Time
+			statsDirty      bool
+			batch           = make([]model.GatewayLogRow, 0, gwLogBatchMax)
+			spillRetryCount int
+			doubleFailCount int
+			nextRetryAt     time.Time
 		)
 
 		flushTimer := time.NewTimer(gwLogFlushWindow)
@@ -438,8 +736,212 @@ func (m *Module) startGatewayLogWorker() {
 			timerActive = false
 		}
 
+		// 按需单次统计/重试定时器：默认完全停止，仅在 statsDirty 被节流或存在待重试积压时按精确到期时间设防，空闲 0 Hz 唤醒。
+		statsTimer := time.NewTimer(statsMinInterval)
+		if !statsTimer.Stop() {
+			select {
+			case <-statsTimer.C:
+			default:
+			}
+		}
+		defer statsTimer.Stop()
+		statsTimerActive := false
+		var statsTimerDue time.Time
+
+		stopStatsTimer := func() {
+			if !statsTimerActive {
+				return
+			}
+			if !statsTimer.Stop() {
+				select {
+				case <-statsTimer.C:
+				default:
+				}
+			}
+			statsTimerActive = false
+			statsTimerDue = time.Time{}
+		}
+
+		armStatsTimerAt := func(due time.Time) {
+			if statsTimerActive && !due.Before(statsTimerDue) {
+				return
+			}
+			stopStatsTimer()
+			delay := time.Until(due)
+			if delay < time.Millisecond {
+				delay = time.Millisecond
+			}
+			statsTimer.Reset(delay)
+			statsTimerActive = true
+			statsTimerDue = due
+		}
+
+		syncStatsTimer := func() {
+			if m.gwLogClosing.Load() {
+				stopStatsTimer()
+				return
+			}
+			now := time.Now()
+			var nextWake time.Time
+			if statsDirty {
+				if lastStatsAt.IsZero() {
+					nextWake = now
+				} else {
+					due := lastStatsAt.Add(statsMinInterval)
+					if !due.After(now) {
+						due = now
+					}
+					nextWake = due
+				}
+			}
+			if m.hasGatewayLogBacklog() {
+				retryDue := nextRetryAt
+				if retryDue.IsZero() {
+					retryDue = now.Add(retryBase)
+				}
+				if nextWake.IsZero() || retryDue.Before(nextWake) {
+					nextWake = retryDue
+				}
+			}
+			if nextWake.IsZero() {
+				stopStatsTimer()
+				return
+			}
+			armStatsTimerAt(nextWake)
+		}
+
+		resetRetryBackoff := func() {
+			spillRetryCount = 0
+			doubleFailCount = 0
+			nextRetryAt = time.Time{}
+		}
+
+		scheduleSpillRetryBackoff := func() {
+			spillRetryCount++
+			shift := min(spillRetryCount-1, 5)
+			delay := retryBase << shift
+			if delay > gwLogMaxRetryBackoff {
+				delay = gwLogMaxRetryBackoff
+			}
+			nextRetryAt = time.Now().Add(delay)
+		}
+
+		// writeBatchTracked 在调用底层批量写盘前固化全部 EventID 并在锁内登记 gwLogInFlight，
+		// 确保退出宽限期超时时可无损抢救在途批次，且工作协程在被抢救后不再触碰存储或重复记账。
+		writeBatchTracked := func(rows []model.GatewayLogRow, fromSpill bool) (error, bool) {
+			if len(rows) == 0 {
+				return nil, false
+			}
+			snap := ensureGatewayLogEventIDsCopy(rows)
+			m.gwLogMu.Lock()
+			if m.gwLogDone != done || m.gwLogRescueDone {
+				m.gwLogMu.Unlock()
+				return nil, true
+			}
+			m.gwLogInFlightSeq++
+			seq := m.gwLogInFlightSeq
+			m.gwLogInFlight = snap
+			m.gwLogInFlightFromSpill = fromSpill
+			if !fromSpill {
+				m.gwLogActiveBatch = nil
+			}
+			m.gwLogMu.Unlock()
+
+			err := write(snap)
+
+			m.gwLogMu.Lock()
+			if m.gwLogDone == done && m.gwLogInFlightSeq == seq {
+				m.gwLogInFlight = nil
+				m.gwLogInFlightFromSpill = false
+			}
+			rescued := m.gwLogDone != done || m.gwLogRescueDone
+			if err != nil && !rescued && !fromSpill {
+				// 写失败瞬间立刻回挂到 gwLogActiveBatch，消除释放锁到后续溢写/重排之间的抢救空窗。
+				m.gwLogActiveBatch = snap
+			}
+			m.gwLogMu.Unlock()
+			return err, rescued
+		}
+
+		// handleRuntimeWriteFailure 在运行期 DuckDB 写盘失败时尝试溢写 Pebble KV；
+		// 若双写失败（Pebble 亦失败或不可用），绝不静默丢弃：在硬上限内插回内存溢出队首做有限次退避重试，
+		// 超限部分及耗尽重试批次立即诚实累加 gwLogDroppedRows 并输出错误日志。
+		handleRuntimeWriteFailure := func(rows []model.GatewayLogRow) bool {
+			snap := ensureGatewayLogEventIDsCopy(rows)
+			m.gwLogMu.Lock()
+			if m.gwLogDone != done || m.gwLogRescueDone {
+				m.gwLogMu.Unlock()
+				return true
+			}
+			sp := spill
+			m.gwLogMu.Unlock()
+
+			if sp != nil {
+				var serr error
+				if sp.HasPending() {
+					serr = sp.EnqueueFront(snap)
+				} else {
+					serr = sp.EnqueueBatch(snap)
+				}
+				if serr == nil {
+					m.gwLogMu.Lock()
+					if m.gwLogDone != done || m.gwLogRescueDone {
+						m.gwLogMu.Unlock()
+						return true
+					}
+					m.gwLogActiveBatch = nil
+					m.gwLogMu.Unlock()
+					m.gwLogSpilledRows.Add(int64(len(snap)))
+					doubleFailCount = 0
+					scheduleSpillRetryBackoff()
+					return false
+				}
+				applog.L("gateway.log").Error("failed to spill gateway log batch to Pebble KV after DuckDB write error", "rows", len(snap), "error", serr)
+			}
+
+			doubleFailCount++
+			if doubleFailCount < gwLogMaxDoubleWriteRetries {
+				m.gwLogMu.Lock()
+				if m.gwLogDone != done || m.gwLogRescueDone {
+					m.gwLogMu.Unlock()
+					return true
+				}
+				m.gwLogActiveBatch = nil
+				requeued, dropped := m.requeueFailedRowsFrontLocked(snap)
+				m.gwLogMu.Unlock()
+				if dropped > 0 {
+					m.gwLogDroppedRows.Add(int64(dropped))
+					applog.L("gateway.log").Error("gateway log overflow limit exceeded after double write failure", "dropped", dropped, "requeued", requeued, "attempt", doubleFailCount)
+				}
+				shift := min(doubleFailCount-1, 5)
+				delay := retryBase << shift
+				if delay > gwLogMaxRetryBackoff {
+					delay = gwLogMaxRetryBackoff
+				}
+				nextRetryAt = time.Now().Add(delay)
+				return false
+			}
+
+			m.gwLogMu.Lock()
+			if m.gwLogDone != done || m.gwLogRescueDone {
+				m.gwLogMu.Unlock()
+				return true
+			}
+			m.gwLogActiveBatch = nil
+			m.gwLogMu.Unlock()
+			m.gwLogDroppedRows.Add(int64(len(snap)))
+			applog.L("gateway.log").Error("dropping gateway log batch after exhausting double-write retries", "dropped", len(snap), "attempts", doubleFailCount)
+			doubleFailCount = gwLogMaxDoubleWriteRetries - 1
+			nextRetryAt = time.Now().Add(retryBase)
+			return false
+		}
+
 		drainOverflow := func() []model.GatewayLogRow {
 			m.gwLogMu.Lock()
+			if m.gwLogDone != done || m.gwLogRescueDone || m.gwLogClosing.Load() {
+				m.gwLogMu.Unlock()
+				return nil
+			}
 			// 入队与切换消费队列共用锁，主通道中较早的记录必须先处理。
 			if len(ch) > 0 {
 				m.gwLogMu.Unlock()
@@ -469,13 +971,64 @@ func (m *Module) startGatewayLogWorker() {
 				}
 				m.gwLogOverflowHead = 0
 			} else if m.gwLogOverflowHead >= gwLogOverflowCap && m.gwLogOverflowHead*2 >= len(m.gwLogOverflow) {
-				rem := copy(m.gwLogOverflow, m.gwLogOverflow[m.gwLogOverflowHead:])
-				clear(m.gwLogOverflow[rem:])
-				m.gwLogOverflow = m.gwLogOverflow[:rem]
-				m.gwLogOverflowHead = 0
+				m.compactOverflowLocked()
 			}
+			// 出队同时在锁内挂入 gwLogActiveBatch，确保超时抢救零空窗。
+			for i := range out {
+				if out[i].EventID == "" {
+					out[i].EventID = nextGatewayLogEventID()
+				}
+			}
+			m.gwLogActiveBatch = out
 			m.gwLogMu.Unlock()
 			return out
+		}
+
+		takeShutdownBatch := func() ([]model.GatewayLogRow, bool) {
+			m.gwLogMu.Lock()
+			defer m.gwLogMu.Unlock()
+			if m.gwLogDone != done || m.gwLogRescueDone {
+				return nil, true
+			}
+			var out []model.GatewayLogRow
+			for len(out) < gwLogBatchMax {
+				select {
+				case next, open := <-ch:
+					if !open {
+						goto chDrainDone
+					}
+					out = append(out, next)
+				default:
+					goto chDrainDone
+				}
+			}
+		chDrainDone:
+			if len(out) == 0 {
+				avail := len(m.gwLogOverflow) - m.gwLogOverflowHead
+				if avail > 0 {
+					n := avail
+					if n > gwLogBatchMax {
+						n = gwLogBatchMax
+					}
+					start := m.gwLogOverflowHead
+					out = make([]model.GatewayLogRow, n)
+					copy(out, m.gwLogOverflow[start:start+n])
+					clear(m.gwLogOverflow[start : start+n])
+					m.gwLogOverflowHead = start + n
+					if m.gwLogOverflowHead >= len(m.gwLogOverflow) {
+						m.compactOverflowLocked()
+					}
+				}
+			}
+			if len(out) > 0 {
+				for i := range out {
+					if out[i].EventID == "" {
+						out[i].EventID = nextGatewayLogEventID()
+					}
+				}
+				m.gwLogActiveBatch = out
+			}
+			return out, false
 		}
 
 		flushStats := func(force bool) {
@@ -485,8 +1038,10 @@ func (m *Module) startGatewayLogWorker() {
 			if !force && !lastStatsAt.IsZero() && time.Since(lastStatsAt) < statsMinInterval {
 				return
 			}
-			st := m.currentStore()
+			st := store
 			if st == nil {
+				// 无持久化存储时直接清脏标记，避免空转触发统计定时器。
+				statsDirty = false
 				return
 			}
 			seq := m.gwStatusSeq.Load()
@@ -497,7 +1052,7 @@ func (m *Module) startGatewayLogWorker() {
 			statsDirty = false
 			if gerr == nil && m.gwStatusSeq.Load() == seq {
 				m.updateUI(func() {
-					if m.gwStatusSeq.Load() != seq {
+					if m.gwStatusSeq.Load() != seq || m.currentStore() != store {
 						return
 					}
 					m.gatewayStats = gs
@@ -511,45 +1066,249 @@ func (m *Module) startGatewayLogWorker() {
 			}
 		}
 
-		drainAllOverflow := func() {
-			for {
-				extra := drainOverflow()
-				if len(extra) == 0 {
-					return
+		// drainSpill 优先按 FIFO 排空已溢写到 Pebble KV 的持久化日志批次；
+		// 仅在 DuckDB 写入成功后才删除对应 KV 键，配合 EventID 幂等去重确保零丢失零重复。
+		drainSpill := func(deadline time.Time) (stop bool, rescued bool) {
+			sp := spill
+			if sp == nil {
+				return false, false
+			}
+			for sp.HasPending() {
+				if deadline.IsZero() && m.gwLogClosing.Load() {
+					return true, false
 				}
-				if st := m.currentStore(); st != nil {
-					_ = st.AppendLogsBatch(extra)
-					statsDirty = true
+				if !deadline.IsZero() && !time.Now().Before(deadline) {
+					return true, false
 				}
+				seq, rows, ok, err := sp.PeekOldest()
+				if err != nil {
+					applog.L("gateway.log").Warn("failed to peek spilled gateway log batch", "error", err)
+					scheduleSpillRetryBackoff()
+					return false, false
+				}
+				if !ok {
+					return false, false
+				}
+				werr, wasRescued := writeBatchTracked(rows, true)
+				if wasRescued {
+					return true, true
+				}
+				if werr != nil {
+					applog.L("gateway.log").Warn("failed to flush spilled gateway log batch, retaining in Pebble KV", "seq", seq, "rows", len(rows), "error", werr)
+					scheduleSpillRetryBackoff()
+					return false, false
+				}
+				m.gwLogMu.Lock()
+				if m.gwLogDone != done || m.gwLogRescueDone {
+					m.gwLogMu.Unlock()
+					return true, true
+				}
+				m.gwLogMu.Unlock()
+				aerr := sp.AckOldest(seq)
+				if aerr != nil {
+					applog.L("gateway.log").Warn("failed to acknowledge spilled gateway log batch", "seq", seq, "error", aerr)
+					scheduleSpillRetryBackoff()
+					return false, false
+				}
+				resetRetryBackoff()
+				m.gwLogRecoveredRows.Add(int64(len(rows)))
+				statsDirty = true
+			}
+			return false, false
+		}
+
+		// spillRemainingOnShutdownTimeout 在退出宽限期届满或退出写盘失败时将内存中所有未写完批次转存 Pebble KV，
+		// 转存失败或无 Pebble 时诚实累加 gwLogDroppedRows 并记录错误日志。
+		spillRemainingOnShutdownTimeout := func(pendingBatch []model.GatewayLogRow, reason string) {
+			m.gwLogMu.Lock()
+			inFlight, active, chRem, ovRem, sp, claimed := m.claimShutdownRescueLocked(done, pendingBatch)
+			m.gwLogMu.Unlock()
+			if claimed {
+				m.spillRescuedRows(inFlight, active, chRem, ovRem, sp, reason)
 			}
 		}
 
-		flushBatch := func(drainOverflowNow bool) {
-			if len(batch) > 0 {
-				stopFlushTimer()
-				if st := m.currentStore(); st != nil {
-					_ = st.AppendLogsBatch(batch)
-					statsDirty = true
-				}
+		writeActiveBatch := func(deadline time.Time) (ok bool, timedOut bool, rescued bool) {
+			if len(batch) == 0 {
+				return true, false, false
+			}
+			if !deadline.IsZero() && !time.Now().Before(deadline) {
+				return false, true, false
+			}
+			stopFlushTimer()
+			err, wasRescued := writeBatchTracked(batch, false)
+			if wasRescued {
 				clear(batch)
 				batch = batch[:0]
+				return false, false, true
 			}
-			if drainOverflowNow || len(ch) == 0 {
-				drainAllOverflow()
+			if err != nil {
+				applog.L("gateway.log").Warn("failed to persist gateway log batch", "rows", len(batch), "error", err)
+				if !deadline.IsZero() {
+					// 退出阶段保留 batch 交由 spillRemainingOnShutdownTimeout 统一转存或计入丢弃。
+					return false, false, false
+				}
+				wasRescued = handleRuntimeWriteFailure(batch)
+				clear(batch)
+				batch = batch[:0]
+				return false, false, wasRescued
 			}
-			flushStats(false)
+			resetRetryBackoff()
+			statsDirty = true
+			clear(batch)
+			batch = batch[:0]
+			return true, false, false
 		}
 
-		statsTicker := time.NewTicker(statsMinInterval)
-		defer statsTicker.Stop()
+		drainAllOverflow := func() bool {
+			for {
+				if m.gwLogClosing.Load() {
+					return false
+				}
+				if spill != nil && spill.HasPending() {
+					stopSpill, rescued := drainSpill(time.Time{})
+					if rescued {
+						return true
+					}
+					if stopSpill || spill.HasPending() {
+						return false
+					}
+				}
+				if m.gwLogClosing.Load() {
+					return false
+				}
+				extra := drainOverflow()
+				if len(extra) == 0 {
+					return false
+				}
+				err, rescued := writeBatchTracked(extra, false)
+				if rescued {
+					return true
+				}
+				if err != nil {
+					applog.L("gateway.log").Warn("failed to persist overflow gateway log batch", "rows", len(extra), "error", err)
+					return handleRuntimeWriteFailure(extra)
+				}
+				resetRetryBackoff()
+				statsDirty = true
+			}
+		}
+
+		flushBatch := func(drainOverflowNow bool) bool {
+			if m.gwLogClosing.Load() {
+				return false
+			}
+			_, _, rescued := writeActiveBatch(time.Time{})
+			if rescued {
+				return true
+			}
+			if m.gwLogClosing.Load() {
+				return false
+			}
+			if !nextRetryAt.IsZero() && time.Now().Before(nextRetryAt) {
+				flushStats(false)
+				return false
+			}
+			stopSpill, rescued := drainSpill(time.Time{})
+			if rescued {
+				return true
+			}
+			if stopSpill {
+				return false
+			}
+			if spill != nil && spill.HasPending() {
+				flushStats(false)
+				return false
+			}
+			if drainOverflowNow || len(ch) == 0 {
+				if drainAllOverflow() {
+					return true
+				}
+			}
+			if !m.gwLogClosing.Load() {
+				flushStats(false)
+			}
+			return false
+		}
+
+		shutdownDrain := func() {
+			stopFlushTimer()
+			stopStatsTimer()
+			deadline := m.gatewayLogDrainDeadline()
+			if len(batch) > 0 {
+				if m.setActiveBatch(done, batch) {
+					clear(batch)
+					batch = batch[:0]
+					return
+				}
+			}
+			for {
+				if len(batch) > 0 {
+					ok, timedOut, rescued := writeActiveBatch(deadline)
+					if rescued {
+						clear(batch)
+						batch = batch[:0]
+						return
+					}
+					if timedOut || !ok {
+						reason := "shutdown_write_failed"
+						if timedOut {
+							reason = "shutdown_deadline_exceeded"
+						}
+						spillRemainingOnShutdownTimeout(batch, reason)
+						clear(batch)
+						batch = batch[:0]
+						return
+					}
+				}
+				stopSpill, rescued := drainSpill(deadline)
+				if rescued {
+					return
+				}
+				if stopSpill {
+					spillRemainingOnShutdownTimeout(nil, "shutdown_spill_drain_timeout")
+					return
+				}
+				if spill != nil && spill.HasPending() {
+					// 写盘失败无法在本次退出继续排空，保留 Pebble 队列并将内存残余全部转存。
+					spillRemainingOnShutdownTimeout(nil, "shutdown_spill_write_failed")
+					return
+				}
+				nextBatch, rescued := takeShutdownBatch()
+				if rescued {
+					return
+				}
+				if len(nextBatch) > 0 {
+					batch = append(batch[:0], nextBatch...)
+					continue
+				}
+				if deadline.IsZero() || time.Now().Before(deadline) {
+					flushStats(true)
+				}
+				return
+			}
+		}
+
+		// 启动后立即续排上次重启遗留的 Pebble 溢写队列（即使尚无新流量到达）。
+		if hasInitialSpill {
+			_, rescued := drainSpill(time.Time{})
+			if rescued {
+				return
+			}
+			flushStats(true)
+		}
+		syncStatsTimer()
 
 		for {
+			if m.gwLogClosing.Load() {
+				shutdownDrain()
+				return
+			}
 			select {
 			case row, ok := <-ch:
+				m.gwLogWorkerWakeups.Add(1)
 				if !ok {
-					// 通道仅在网关生产者完全停止后关闭，此处同步排空尾批、溢出缓冲并刷新最终统计
-					flushBatch(true)
-					flushStats(true)
+					shutdownDrain()
 					return
 				}
 				batch = append(batch, row)
@@ -557,8 +1316,7 @@ func (m *Module) startGatewayLogWorker() {
 					select {
 					case next, open := <-ch:
 						if !open {
-							flushBatch(true)
-							flushStats(true)
+							shutdownDrain()
 							return
 						}
 						batch = append(batch, next)
@@ -567,53 +1325,168 @@ func (m *Module) startGatewayLogWorker() {
 					}
 				}
 			batchReady:
+				if m.setActiveBatch(done, batch) {
+					clear(batch)
+					batch = batch[:0]
+					return
+				}
 				if len(batch) >= gwLogBatchMax {
-					flushBatch(false)
+					if flushBatch(false) {
+						return
+					}
 				} else {
 					armFlushTimer()
 				}
+				syncStatsTimer()
 			case <-wake:
-				// 优先按 FIFO 排空主通道已有记录，再批量落盘弹性溢出缓冲
+				m.gwLogWorkerWakeups.Add(1)
+				if m.gwLogClosing.Load() {
+					shutdownDrain()
+					return
+				}
+				if !nextRetryAt.IsZero() && time.Now().Before(nextRetryAt) {
+					syncStatsTimer()
+					continue
+				}
+				if spill != nil && spill.HasPending() && spill.PendingBatches() < gwLogBatchMax && len(batch) == 0 {
+					armFlushTimer()
+					continue
+				}
+				// 优先排空旧局部批与 Pebble 溢写队列，再按 FIFO 排空主通道与内存溢出缓冲。
+				if len(batch) > 0 {
+					_, _, rescued := writeActiveBatch(time.Time{})
+					if rescued {
+						return
+					}
+				}
+				if !nextRetryAt.IsZero() && time.Now().Before(nextRetryAt) {
+					flushStats(false)
+					syncStatsTimer()
+					continue
+				}
+				_, rescued := drainSpill(time.Time{})
+				if rescued {
+					return
+				}
+				if spill != nil && spill.HasPending() {
+					flushStats(false)
+					syncStatsTimer()
+					continue
+				}
 				for {
 					select {
 					case next, open := <-ch:
 						if !open {
-							flushBatch(true)
-							flushStats(true)
+							shutdownDrain()
 							return
 						}
 						batch = append(batch, next)
 						if len(batch) >= gwLogBatchMax {
-							flushBatch(false)
+							if m.setActiveBatch(done, batch) {
+								clear(batch)
+								batch = batch[:0]
+								return
+							}
+							if flushBatch(false) {
+								return
+							}
 						}
 					default:
 						goto wakeDrainDone
 					}
 				}
 			wakeDrainDone:
-				flushBatch(true)
+				if len(batch) > 0 {
+					if m.setActiveBatch(done, batch) {
+						clear(batch)
+						batch = batch[:0]
+						return
+					}
+				}
+				if flushBatch(true) {
+					return
+				}
+				syncStatsTimer()
 			case <-flushTimer.C:
 				timerActive = false
-				flushBatch(false)
-			case <-statsTicker.C:
-				if len(batch) > 0 {
-					flushBatch(false)
-				} else if len(ch) == 0 {
-					drainAllOverflow()
+				m.gwLogWorkerWakeups.Add(1)
+				if m.gwLogClosing.Load() {
+					shutdownDrain()
+					return
 				}
-				flushStats(true)
+				if flushBatch(false) {
+					return
+				}
+				syncStatsTimer()
+			case <-statsTimer.C:
+				statsTimerActive = false
+				statsTimerDue = time.Time{}
+				m.gwLogWorkerWakeups.Add(1)
+				m.gwLogStatsTimerFires.Add(1)
+				if m.gwLogClosing.Load() {
+					shutdownDrain()
+					return
+				}
+				if len(batch) > 0 {
+					if flushBatch(false) {
+						return
+					}
+				} else if nextRetryAt.IsZero() || !time.Now().Add(5*time.Millisecond).Before(nextRetryAt) {
+					_, rescued := drainSpill(time.Time{})
+					if rescued {
+						return
+					}
+					if (spill == nil || !spill.HasPending()) && len(ch) == 0 {
+						if drainAllOverflow() {
+							return
+						}
+					}
+				}
+				if statsDirty && (lastStatsAt.IsZero() || time.Since(lastStatsAt)+5*time.Millisecond >= statsMinInterval) {
+					flushStats(true)
+				}
+				syncStatsTimer()
 			}
 		}
 	}()
 }
 
-// enqueueGatewayLog 将网关请求日志投入微批异步队列；队列满时无损进入弹性 FIFO 溢出缓冲由单工作协程批量落盘，
-// 既不阻塞热路径、不扩散协程，也绝不静默丢弃或覆盖任何费用/用量账本记录。
+// Persist before handing off to DuckDB. Keep the bounded memory path for
+// installations without a journal and for transient journal failures.
 func (m *Module) enqueueGatewayLog(row model.GatewayLogRow) {
+	ensureGatewayLogEventID(&row)
+
 	m.gwLogMu.Lock()
 	if m.gwLogClosed {
 		m.gwLogMu.Unlock()
+		m.gwLogDroppedRows.Add(1)
 		return
+	}
+	if m.gwLogOverflowWG == nil {
+		m.gwLogOverflowWG = new(sync.WaitGroup)
+	}
+	writers := m.gwLogOverflowWG
+	if journal, ok := m.gwLogSpill.(*pebbleLogSpillQueue); ok && m.gwLogCh != nil {
+		wake, done := m.gwLogWake, m.gwLogDone
+		writers.Add(1)
+		m.gwLogMu.Unlock()
+		defer writers.Done()
+		if err := journal.EnqueueBatch([]model.GatewayLogRow{row}); err == nil {
+			m.gwLogSpilledRows.Add(1)
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+			return
+		} else {
+			applog.L("gateway.log").Error("gateway journal unavailable, using bounded fallback", "error", err)
+		}
+		m.gwLogMu.Lock()
+		if m.gwLogClosed || m.gwLogDone != done {
+			m.gwLogMu.Unlock()
+			m.gwLogDroppedRows.Add(1)
+			return
+		}
 	}
 	if m.gwLogCh != nil {
 		if !m.gwLogDrainingOverflow && m.gwLogOverflowHead >= len(m.gwLogOverflow) {
@@ -624,9 +1497,48 @@ func (m *Module) enqueueGatewayLog(row model.GatewayLogRow) {
 			default:
 			}
 		}
+
+		limit := m.gatewayLogOverflowLimit()
+		avail := len(m.gwLogOverflow) - m.gwLogOverflowHead
+		var fallbackSyncBatch []model.GatewayLogRow
+		if avail >= limit {
+			// 为保持全局严格 FIFO（Pebble <= ch <= overflow），先将主通道内更旧的条目按序取出与溢出头部一并溢写。
+			chRows := drainChannelNonBlocking(m.gwLogCh)
+			cut := limit / 2
+			if cut < 1 {
+				cut = 1
+			}
+			if cut > avail {
+				cut = avail
+			}
+			toSpill := make([]model.GatewayLogRow, 0, len(chRows)+cut)
+			toSpill = append(toSpill, chRows...)
+			start := m.gwLogOverflowHead
+			toSpill = append(toSpill, m.gwLogOverflow[start:start+cut]...)
+			clear(m.gwLogOverflow[start : start+cut])
+			m.gwLogOverflowHead = start + cut
+			m.compactOverflowLocked()
+
+			fallbackSyncBatch = toSpill
+		}
+
 		m.gwLogOverflow = append(m.gwLogOverflow, row)
+		m.recordOverflowPeakLocked()
 		wake := m.gwLogWake
+		var write func([]model.GatewayLogRow) error
+		if len(fallbackSyncBatch) > 0 {
+			writers.Add(1)
+			write = m.gatewayLogWriter(m.currentStore())
+		}
 		m.gwLogMu.Unlock()
+
+		if len(fallbackSyncBatch) > 0 {
+			defer writers.Done()
+			if err := write(fallbackSyncBatch); err != nil {
+				m.gwLogDroppedRows.Add(int64(len(fallbackSyncBatch)))
+				applog.L("gateway.log").Error("fallback sync write failed after memory overflow cap", "rows", len(fallbackSyncBatch), "error", err)
+			}
+		}
 		if wake != nil {
 			select {
 			case wake <- struct{}{}:
@@ -637,31 +1549,78 @@ func (m *Module) enqueueGatewayLog(row model.GatewayLogRow) {
 	}
 	st := m.currentStore()
 	if st != nil {
-		m.gwLogOverflowWG.Add(1)
+		writers.Add(1)
 		m.gwLogMu.Unlock()
-		defer m.gwLogOverflowWG.Done()
-		_ = st.AppendLog(row)
+		defer writers.Done()
+		if err := st.AppendLog(row); err != nil {
+			m.gwLogDroppedRows.Add(1)
+			applog.L("gateway.log").Error("direct gateway log append failed", "error", err)
+		}
 		return
 	}
 	m.gwLogMu.Unlock()
 }
 
-// stopAndDrainGatewayLogWorker 在网关生产者彻底停止后关闭日志队列并等待全部缓冲及溢出写入完成。
+// At the deadline, leave unacknowledged journal entries for replay. Never
+// start a blocking disk write after the shutdown budget has expired.
 func (m *Module) stopAndDrainGatewayLogWorker() {
+	m.drainGatewayLogsUntil(time.Now().Add(m.gatewayLogDrainTimeout()))
+}
+
+func (m *Module) drainGatewayLogsUntil(deadline time.Time) {
 	m.gwLogMu.Lock()
 	ch := m.gwLogCh
 	done := m.gwLogDone
+	writers := m.gwLogOverflowWG
 	alreadyClosed := m.gwLogClosed
 	m.gwLogClosed = true
+	m.gwLogClosing.Store(true)
+	if m.gwLogDrainDeadline.IsZero() {
+		m.gwLogDrainDeadline = deadline
+	} else {
+		deadline = m.gwLogDrainDeadline
+	}
 	if ch != nil && !alreadyClosed {
 		close(ch)
 	}
 	m.gwLogMu.Unlock()
 
-	if done != nil {
-		<-done
+	remaining := time.Until(deadline)
+	if remaining < 0 {
+		remaining = 0
 	}
-	m.gwLogOverflowWG.Wait()
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+
+	timedOut := false
+	if done != nil {
+		select {
+		case <-done:
+		case <-timer.C:
+			timedOut = true
+			m.gwLogMu.Lock()
+			inFlight, active, chRem, ovRem, _, claimed := m.claimShutdownRescueLocked(done, nil)
+			m.gwLogMu.Unlock()
+			if claimed {
+				if lost := len(inFlight) + len(active) + len(chRem) + len(ovRem); lost > 0 {
+					m.gwLogDroppedRows.Add(int64(lost))
+					applog.L("gateway.log").Error("shutdown deadline reached with unjournaled logs", "rows", lost)
+				}
+			}
+		}
+	}
+
+	if !timedOut && writers != nil {
+		wgDone := make(chan struct{})
+		go func() {
+			writers.Wait()
+			close(wgDone)
+		}()
+		select {
+		case <-wgDone:
+		case <-timer.C:
+		}
+	}
 }
 
 // syncGatewayStatusSnapshot 同步网关健康状态与持久化统计（有 gateway.Store 时绝不用进程计数覆盖历史总量）。

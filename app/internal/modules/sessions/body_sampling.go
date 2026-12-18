@@ -109,7 +109,7 @@ func extractSessionBodyForIndexWithThreshold(meta SessionMeta, thresholdBytes in
 	// 3. 多文件会话（如 Grok：SourcePath 是小型 summary.json，真正的大体积正文在同目录 chat_history.jsonl）
 	samplePath := resolveBodySampleTargetPath(meta, src)
 
-	if thresholdBytes > 0 && edgeBytes > 0 {
+	if thresholdBytes > 0 && edgeBytes > 0 && !strings.EqualFold(filepath.Ext(samplePath), ".zstd") {
 		info, err := os.Stat(samplePath)
 		if err != nil {
 			return meta, "", false, err

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agent_deck/internal/core/config"
@@ -29,6 +30,12 @@ const (
 	maxSessionDetailFileBytes = 20 * 1024 * 1024
 	// usagePointsKVNamespace 持久化缓存已提取的轻量会话用量时间点，避免重复打开账本重解析 64 份完整详情。
 	usagePointsKVNamespace = "cusage"
+	// usagePointsKVKeyPrefixV2 为按稳定会话键原地覆盖的持久化用量点键前缀。
+	usagePointsKVKeyPrefixV2 = "cost_pts:v2:"
+	// usagePointsKVSchemaVer 标识持久化用量点信封结构体版本。
+	usagePointsKVSchemaVer = 2
+	// usagePointsLegacyCleanupMark 标记旧格式 @mtime:size:v1 历史垃圾键已完成一次性幂等清理。
+	usagePointsLegacyCleanupMark = "_meta:legacy_v1_cleaned_v2"
 	// maxInMemoryUsageCacheEntries 限制内存中缓存的会话用量点条目数上限。
 	maxInMemoryUsageCacheEntries = 256
 )
@@ -44,6 +51,7 @@ type costLedgerFastKey struct {
 	customLen     int
 	pricingVer    uint64
 	dayYMD        int
+	retryNonce    uint64
 }
 
 type usagePointCacheKey struct {
@@ -55,22 +63,31 @@ type usagePointCacheKey struct {
 // costLedgerUIState 承载 AI 效能账本、缓存收益、5h/7d 配额雷达、贡献日历与可编辑单价表的视图状态。
 type costLedgerUIState struct {
 	// 账本汇总缓存与后台异步重算控制（热路径零磁盘 I/O 与零 O(N) 扫描）
-	Summary         costledger.LedgerSummary
-	HasSummary      bool
-	Loading         bool
-	LastComputedAt  time.Time
-	LastFingerprint string
-	lastFastKey     costLedgerFastKey
-	hasFastKey      bool
-	PricingVersion  uint64
-	ComputeRunner   uistore.LatestRunner
-	SourceTab       int
-	LoadError       string
-	PricingRunner   uistore.LatestRunner
+	Summary                  costledger.LedgerSummary
+	HasSummary               bool
+	Loading                  bool
+	LastComputedAt           time.Time
+	LastFingerprint          string
+	lastFastKey              costLedgerFastKey
+	hasFastKey               bool
+	LastAttemptedFingerprint string
+	LastFailedFingerprint    string
+	lastFailedFastKey        costLedgerFastKey
+	hasFailedFastKey         bool
+	LastFailedAt             time.Time
+	RetryNonce               uint64
+	computeAttempts          atomic.Uint64
+	PricingVersion           uint64
+	ComputeRunner            uistore.LatestRunner
+	SourceTab                int
+	LoadError                string
+	PricingRunner            uistore.LatestRunner
 
 	// 紧凑会话用量时间点内存缓存（按 key + mtime + size 索引）
-	usageCacheMu sync.Mutex
-	usageCache   map[usagePointCacheKey][]costledger.SessionUsagePoint
+	usageCacheMu    sync.Mutex
+	usageCache      map[usagePointCacheKey][]costledger.SessionUsagePoint
+	legacyCleanupMu sync.Mutex
+	legacyKVCleaned bool
 
 	// 用户自定义模型单价覆盖状态（<dataDir>/config/model_pricing.json）
 	CustomPricesLoaded bool
@@ -215,6 +232,7 @@ func (m *Module) buildFastLedgerKey(st *costLedgerUIState, cfg appcfg.Config) co
 		customLen:     len(st.CustomPrices),
 		pricingVer:    st.PricingVersion,
 		dayYMD:        y*10000 + int(mo)*100 + d,
+		retryNonce:    st.RetryNonce,
 	}
 	if svc, ok := host.UseService[host.SessionRuntimePort](m.host); ok && svc != nil {
 		if vp, ok := svc.(host.SessionVersionProvider); ok {
@@ -273,10 +291,10 @@ func (m *Module) costLedgerFingerprint(st *costLedgerUIState) string {
 	}
 
 	return fmt.Sprintf(
-		"%s||%s||%.4f|%.4f|%s|%d|%d|%d",
+		"%s||%s||%.4f|%.4f|%s|%d|%d|%d|%d",
 		sessPart, gwPart,
 		cfg.BudgetDailyUSD, cfg.BudgetMonthlyUSD,
-		cfg.NormalizedTimeZone(), len(st.CustomPrices), st.PricingVersion, fk.dayYMD,
+		cfg.NormalizedTimeZone(), len(st.CustomPrices), st.PricingVersion, fk.dayYMD, st.RetryNonce,
 	)
 }
 
@@ -330,20 +348,54 @@ type costComputeResult struct {
 	err          error
 	summary      costledger.LedgerSummary
 	fingerprint  string
+	fastKey      costLedgerFastKey
 	loadedCustom bool
 	customPrices map[string]costledger.ModelPrice
 }
 
-// ensureCostLedgerFresh 按需触发账本重算：缓存有效时 O(1) 零分配直接返回，失效时通过 LatestRunner 在后台协程计算并安全回写。
+// RetryLoad 显式递增重试序号、清除失败指纹并重新触发账本查询。
+func (m *Module) RetryLoad() {
+	st := m.ensureState()
+	st.RetryNonce++
+	st.LoadError = ""
+	st.LastFailedFingerprint = ""
+	st.hasFailedFastKey = false
+	m.EnsureFresh(true)
+	m.summaryRev.Bump()
+}
+
+// isCurrentInputFailed 判断当前输入版本是否已经失败，供视图层决定展示错误卡片而绝不自动循环重查。
+func (m *Module) isCurrentInputFailed(st *costLedgerUIState) bool {
+	if st == nil || st.LoadError == "" || st.LastFailedFingerprint == "" {
+		return false
+	}
+	cfg := m.config()
+	fastKey := m.buildFastLedgerKey(st, cfg)
+	if st.hasFailedFastKey && fastKey.hasSessVer && fastKey.hasGwRev && st.lastFailedFastKey == fastKey {
+		return true
+	}
+	return m.costLedgerFingerprint(st) == st.LastFailedFingerprint
+}
+
+// ensureCostLedgerFresh 按需触发账本重算：缓存有效或当前输入版本已失败时 O(1) 零分配直接返回，
+// 仅在输入版本变更、显式刷新或点击重试时通过 LatestRunner 在后台协程计算并安全回写。
 func (m *Module) ensureCostLedgerFresh(force bool) {
 	st := m.ensureState()
+	if force {
+		st.LastFailedFingerprint = ""
+		st.hasFailedFastKey = false
+	}
 	cfg := m.config()
 	fastKey := m.buildFastLedgerKey(st, cfg)
 
-	// 版本提供者就绪且指纹未被外部事件清空时，零拷贝零分配 O(1) 命中热路径
-	if !m.isDemo() && !force && st.HasSummary && st.LastFingerprint != "" &&
-		st.hasFastKey && fastKey.hasSessVer && fastKey.hasGwRev && st.lastFastKey == fastKey {
-		return
+	// 版本提供者就绪且指纹未被外部事件清空时，零拷贝零分配 O(1) 命中成功或失败态热路径
+	if !m.isDemo() && !force && fastKey.hasSessVer && fastKey.hasGwRev {
+		if st.HasSummary && st.LastFingerprint != "" && st.hasFastKey && st.lastFastKey == fastKey {
+			return
+		}
+		if st.LoadError != "" && st.LastFailedFingerprint != "" && st.hasFailedFastKey && st.lastFailedFastKey == fastKey {
+			return
+		}
 	}
 
 	fp := m.costLedgerFingerprint(st)
@@ -369,6 +421,10 @@ func (m *Module) ensureCostLedgerFresh(force bool) {
 		st.HasSummary = true
 		st.CustomPricesLoaded = true
 		st.Loading = false
+		st.LoadError = ""
+		st.LastFailedFingerprint = ""
+		st.hasFailedFastKey = false
+		st.LastAttemptedFingerprint = fp
 		st.LastFingerprint = fp
 		st.lastFastKey = fastKey
 		st.hasFastKey = true
@@ -379,6 +435,11 @@ func (m *Module) ensureCostLedgerFresh(force bool) {
 	if !force && st.HasSummary && st.LastFingerprint == fp {
 		st.lastFastKey = fastKey
 		st.hasFastKey = true
+		return
+	}
+	if !force && st.LoadError != "" && st.LastFailedFingerprint == fp {
+		st.lastFailedFastKey = fastKey
+		st.hasFailedFastKey = fastKey.hasSessVer && fastKey.hasGwRev
 		return
 	}
 	if st.Loading && !force {
@@ -408,6 +469,8 @@ func (m *Module) ensureCostLedgerFresh(force bool) {
 	loc := cfg.EffectiveLocation()
 
 	st.Loading = true
+	st.LastAttemptedFingerprint = fp
+	st.computeAttempts.Add(1)
 	uistore.RunLatest(
 		&st.ComputeRunner,
 		context.Background(),
@@ -439,7 +502,11 @@ func (m *Module) ensureCostLedgerFresh(force bool) {
 				}
 				snapshot, err := analytics.ReadGatewayLedger(ctx, ids, now)
 				if err != nil {
-					return costComputeResult{err: err}
+					return costComputeResult{
+						err:         err,
+						fingerprint: fp,
+						fastKey:     fastKey,
+					}
 				}
 				aggBuckets = convertGatewayCostBuckets(snapshot.Hours)
 				if aggBuckets == nil {
@@ -472,6 +539,7 @@ func (m *Module) ensureCostLedgerFresh(force bool) {
 			return costComputeResult{
 				summary:      sum,
 				fingerprint:  fp,
+				fastKey:      fastKey,
 				loadedCustom: loadedCustom,
 				customPrices: prices,
 			}
@@ -481,9 +549,16 @@ func (m *Module) ensureCostLedgerFresh(force bool) {
 			cur.Loading = false
 			if res.err != nil {
 				cur.LoadError = i18n.FormatError(res.err)
+				cur.LastFailedFingerprint = res.fingerprint
+				cur.lastFailedFastKey = res.fastKey
+				cur.hasFailedFastKey = res.fastKey.hasSessVer && res.fastKey.hasGwRev
+				cur.LastFailedAt = time.Now()
 				return
 			}
 			cur.LoadError = ""
+			cur.LastFailedFingerprint = ""
+			cur.hasFailedFastKey = false
+			cur.LastFailedAt = time.Time{}
 			if res.loadedCustom && !cur.CustomPricesLoaded {
 				cur.CustomPrices = res.customPrices
 				cur.CustomPricesLoaded = true
@@ -538,8 +613,43 @@ func collectSessionUsagePoints(
 	return collectSessionUsagePointsCached(ctx, reader, nil, nil, sessions)
 }
 
-func usagePointKVKey(meta model.SessionMeta) string {
-	return fmt.Sprintf("%s@%d:%d:v1", meta.Key, meta.SourceMtime, meta.SourceSize)
+type persistedUsagePointsEnvelope struct {
+	SchemaVer   int                            `json:"schemaVer"`
+	SourceMtime int64                          `json:"sourceMtime"`
+	SourceSize  int64                          `json:"sourceSize"`
+	Points      []costledger.SessionUsagePoint `json:"points"`
+}
+
+func usagePointKVKey(sessionKey string) string {
+	return usagePointsKVKeyPrefixV2 + sessionKey
+}
+
+// ensureLegacyUsagePointsKVCleaned 一次性幂等清理旧格式（@mtime:size:v1）历史键，防止 Pebble KV 持续累积历史垃圾。
+func ensureLegacyUsagePointsKVCleaned(kv *storage.KVStore, st *costLedgerUIState) {
+	if kv == nil {
+		return
+	}
+	if st != nil {
+		st.legacyCleanupMu.Lock()
+		if st.legacyKVCleaned {
+			st.legacyCleanupMu.Unlock()
+			return
+		}
+		defer st.legacyCleanupMu.Unlock()
+	}
+	if _, found, err := kv.Get(usagePointsKVNamespace, usagePointsLegacyCleanupMark); err == nil && found {
+		if st != nil {
+			st.legacyKVCleaned = true
+		}
+		return
+	}
+	// cusage 命名空间由费用账本会话用量点二级缓存独占，DeleteNamespace 走 Pebble O(1) 范围删除，瞬间清空全部旧格式遗留键。
+	if err := kv.DeleteNamespace(usagePointsKVNamespace); err != nil {
+		return
+	}
+	if err := kv.Put(usagePointsKVNamespace, usagePointsLegacyCleanupMark, []byte("1")); err == nil && st != nil {
+		st.legacyKVCleaned = true
+	}
 }
 
 func extractUsagePointsFromDetail(detail *model.SessionDetail) []costledger.SessionUsagePoint {
@@ -649,6 +759,9 @@ func collectSessionUsagePointsCached(
 	}
 
 	if len(misses) > 0 {
+		if kv != nil {
+			ensureLegacyUsagePointsKVCleaned(kv, st)
+		}
 		type missRes struct {
 			meta      model.SessionMeta
 			pts       []costledger.SessionUsagePoint
@@ -673,10 +786,13 @@ func collectSessionUsagePointsCached(
 					meta := misses[idx].meta
 					cacheable := meta.SourceMtime > 0 || meta.SourceSize > 0
 					if cacheable && kv != nil {
-						if raw, found, err := kv.GetCompressed(usagePointsKVNamespace, usagePointKVKey(meta)); err == nil && found {
-							var decoded []costledger.SessionUsagePoint
-							if json.Unmarshal(raw, &decoded) == nil {
-								results[idx] = missRes{meta: meta, pts: decoded, ok: true, cacheable: true}
+						if raw, found, err := kv.GetCompressed(usagePointsKVNamespace, usagePointKVKey(meta.Key)); err == nil && found {
+							var env persistedUsagePointsEnvelope
+							if json.Unmarshal(raw, &env) == nil &&
+								env.SchemaVer == usagePointsKVSchemaVer &&
+								env.SourceMtime == meta.SourceMtime &&
+								env.SourceSize == meta.SourceSize {
+								results[idx] = missRes{meta: meta, pts: env.Points, ok: true, cacheable: true}
 								continue
 							}
 						}
@@ -687,8 +803,15 @@ func collectSessionUsagePointsCached(
 					}
 					pts := extractUsagePointsFromDetail(detail)
 					if cacheable && kv != nil {
-						if raw, merr := json.Marshal(pts); merr == nil {
-							_ = kv.PutCompressed(usagePointsKVNamespace, usagePointKVKey(meta), raw)
+						env := persistedUsagePointsEnvelope{
+							SchemaVer:   usagePointsKVSchemaVer,
+							SourceMtime: meta.SourceMtime,
+							SourceSize:  meta.SourceSize,
+							Points:      pts,
+						}
+						if raw, merr := json.Marshal(env); merr == nil {
+							_ = kv.DeletePrefix(usagePointsKVNamespace, meta.Key+"@")
+							_ = kv.PutCompressed(usagePointsKVNamespace, usagePointKVKey(meta.Key), raw)
 						}
 					}
 					results[idx] = missRes{meta: meta, pts: pts, ok: true, cacheable: cacheable}

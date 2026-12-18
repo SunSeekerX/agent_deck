@@ -13,6 +13,8 @@ var (
 	_ contract.OAuthAccountDriver    = (*Driver)(nil)
 	_ contract.QuickstartMetaDriver  = (*Driver)(nil)
 	_ contract.MCPFormatDriver       = (*Driver)(nil)
+	_ contract.AutoCompactDriver     = (*Driver)(nil)
+	_ contract.LifecycleSpecDriver   = (*Driver)(nil)
 )
 
 // New returns a new Claude Code driver instance.
@@ -57,7 +59,7 @@ func (*Driver) ReleaseChannel() contract.ReleaseChannelSpec {
 		Sources: []contract.ReleaseSourceSpec{
 			{
 				Kind:        contract.ReleaseProbePlainText,
-				URL:         "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/latest",
+				URL:         "https://downloads.claude.ai/claude-code-releases/latest",
 				OverrideKey: "claude_gcs",
 				SourceLabel: "Anthropic Official",
 				ReleaseURL:  "https://docs.anthropic.com/en/docs/claude-code",
@@ -134,3 +136,32 @@ func (*Driver) QuickstartSpec() contract.QuickstartCapability {
 
 func (*Driver) MCPConfigFormat() string { return "json" }
 func (*Driver) MCPTopKey() string       { return "mcpServers" }
+
+func (*Driver) AutoCompactSpec() contract.AutoCompactSpec {
+	return contract.AutoCompactSpec{
+		Supported:       true,
+		StorageKind:     contract.AutoCompactStorageConfigFile,
+		KeyName:         "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+		FormatKind:      "percent_int",
+		Placeholder:     "80",
+		DefaultLabelKey: "t_agents_compact_default_claude",
+		NoteKey:         "t_agents_compact_note_claude_1m",
+		Presets: []contract.AutoCompactPreset{
+			{ID: "default", Value: "", LabelKey: "t_agents_compact_preset_claude_default", HintKey: "t_agents_compact_hint_claude_default"},
+			{ID: "fast", Value: "65", LabelKey: "t_agents_compact_preset_claude_fast", HintKey: "t_agents_compact_hint_claude_fast"},
+			{ID: "balanced", Value: "80", LabelKey: "t_agents_compact_preset_claude_balanced", HintKey: "t_agents_compact_hint_claude_balanced", Recommended: true},
+			{ID: "deep", Value: "90", LabelKey: "t_agents_compact_preset_claude_deep", HintKey: "t_agents_compact_hint_claude_deep"},
+		},
+	}
+}
+
+func (*Driver) UninstallSpec() contract.UninstallSpec {
+	return contract.UninstallSpec{
+		NPMPackages:         []string{"@anthropic-ai/claude-code"},
+		PNPMPackages:        []string{"@anthropic-ai/claude-code"},
+		WingetIDs:           []string{"Anthropic.ClaudeCode"},
+		BrewCasks:           []string{"claude-code", "claude-code@latest"},
+		NativeLayoutKind:    "claude",
+		ExclusiveConfigDirs: []string{"home:.claude"},
+	}
+}

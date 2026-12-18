@@ -6,6 +6,7 @@ import (
 
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/modules/network"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -41,10 +42,11 @@ type speedChartKey struct {
 }
 
 type speedDualKey struct {
-	has       bool
-	groupID   string
-	createdNs int64
-	locale    string
+	has         bool
+	groupID     string
+	createdNs   int64
+	privacyMask bool
+	locale      string
 }
 
 type speedHistoryKey struct {
@@ -170,6 +172,10 @@ func (m *Module) renderSpeedTestTab(p uikit.Palette) {
 							urlSig := bindSyncedStringOn(&m.speedRev, &sw.CustomURL)
 							ui.TextInputBase(urlSig).
 								Placeholder(i18n.T("t_speedtest_custom_url_placeholder")).
+								Password(func() bool {
+									m.speedRev.Track()
+									return m.privacyMask() && privacy.IsPrivateEndpoint(sw.CustomURL)
+								}).
 								OnSubmit(uikit.Action(func() {
 									if !sw.Running {
 										m.StartSpeedTestAsync()
@@ -256,13 +262,13 @@ func (m *Module) renderSpeedTestTab(p uikit.Palette) {
 							if k.hasDual {
 								uikit.RenderPillButton(p, "sp-copy-dual", uikit.IconCopy, i18n.T("t_speedtest_btn_copy_dual"), false, func() {
 									if sw.DualResult != nil {
-										m.copyTextToClipboard(i18n.T("t_speedtest_copy_dual_report"), netcheck.FormatDualSpeedReport(*sw.DualResult))
+										m.copyTextToClipboard(i18n.T("t_speedtest_copy_dual_report"), m.maskReportText(netcheck.FormatDualSpeedReport(*sw.DualResult)))
 									}
 								})
 							} else if k.hasLast {
 								uikit.RenderPillButton(p, "sp-copy-one", uikit.IconCopy, i18n.T("t_speedtest_btn_copy_report"), false, func() {
 									if sw.LastResult != nil {
-										m.copyTextToClipboard(i18n.T("t_speedtest_copy_single_report"), netcheck.FormatSpeedReport(*sw.LastResult))
+										m.copyTextToClipboard(i18n.T("t_speedtest_copy_single_report"), m.maskReportText(netcheck.FormatSpeedReport(*sw.LastResult)))
 									}
 								})
 							}
@@ -281,10 +287,11 @@ func (m *Module) renderSpeedTestTab(p uikit.Palette) {
 					return speedDualKey{locale: m.effectiveLocale()}
 				}
 				return speedDualKey{
-					has:       true,
-					groupID:   sw.DualResult.GroupID,
-					createdNs: sw.DualResult.CreatedAt.UnixNano(),
-					locale:    m.effectiveLocale(),
+					has:         true,
+					groupID:     sw.DualResult.GroupID,
+					createdNs:   sw.DualResult.CreatedAt.UnixNano(),
+					privacyMask: m.privacyMask(),
+					locale:      m.effectiveLocale(),
 				}
 			}, func(k speedDualKey) {
 				if k.has && sw.DualResult != nil {
@@ -672,7 +679,7 @@ func (m *Module) renderDualComparisonCard(p uikit.Palette, comp netcheck.DualSpe
 		ui.Row().Style(style.Gap(10)).Children(func() {
 			m.renderDualSideBox(p, i18n.T("t_speedtest_dual_direct_channel"), comp.Direct, p.SurfaceSub, p.TextSecondary)
 			proxyTitle := i18n.T("t_speedtest_dual_proxy_channel")
-			if safeProxy := redactProxyForDisplay(comp.Proxy.EffectiveProxy); safeProxy != "" {
+			if safeProxy := m.maskEndpoint(redactProxyForDisplay(comp.Proxy.EffectiveProxy)); safeProxy != "" {
 				proxyTitle = i18n.Tf("t_speedtest_dual_proxy_channel_addr", i18n.Args{"proxy": safeProxy})
 			}
 			m.renderDualSideBox(p, proxyTitle, comp.Proxy, p.AccentSoft, p.Accent)
@@ -815,7 +822,7 @@ func (m *Module) renderSpeedHistoryCard(p uikit.Palette) {
 
 				// 复制与删除（延迟格式化测速报告：仅在点击按钮时才调用 FormatSpeedReport，避免每帧全量构造字符串）
 				renderLazyCopyIconButton(p, fmt.Sprintf("sph-cp-%d-%d", rec.ID, idx), i18n.T("t_speedtest_copy_single_report"), func() string {
-					return netcheck.FormatSpeedReport(rec)
+					return m.maskReportText(netcheck.FormatSpeedReport(rec))
 				}, m.copyTextToClipboard)
 				uikit.RenderIconButton(p, fmt.Sprintf("sph-del-%d-%d", rec.ID, idx), uikit.IconTrash, i18n.T("t_speedtest_btn_delete_record_tip"), false, func() {
 					m.DeleteSpeedRecordAsync(rec.ID, idx)

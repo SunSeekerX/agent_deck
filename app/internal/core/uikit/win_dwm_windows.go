@@ -14,17 +14,50 @@ import (
 )
 
 const (
-	dwmwaBorderColor  = 34
-	dwmwaColorDefault = 0xFFFFFFFF
+	dwmwaWindowCornerPreference = 33
+	dwmwaBorderColor            = 34
+	dwmwaColorDefault           = 0xFFFFFFFF
 
 	explorerDirShellKey   = `Software\Classes\Directory\shell\AgentDeck`
 	explorerDirBgShellKey = `Software\Classes\Directory\Background\shell\AgentDeck`
+)
+
+// WindowCornerPreference selects the native Windows 11 DWM outer window corner style.
+type WindowCornerPreference uint32
+
+const (
+	WindowCornerDefault    WindowCornerPreference = 0
+	WindowCornerDoNotRound WindowCornerPreference = 1
+	WindowCornerRound      WindowCornerPreference = 2
+	WindowCornerRoundSmall WindowCornerPreference = 3
 )
 
 var (
 	modDwmapi                 = windows.NewLazySystemDLL("dwmapi.dll")
 	procDwmSetWindowAttribute = modDwmapi.NewProc("DwmSetWindowAttribute")
 )
+
+// SetWindowCornerPreference sets the native Windows 11 DWM outer window corner preference via
+// DWMWA_WINDOW_CORNER_PREFERENCE (33). Safely returns an error on pre-Windows 11 builds without side effects.
+func SetWindowCornerPreference(hwnd uintptr, pref WindowCornerPreference) error {
+	if hwnd == 0 {
+		return errors.New("invalid window handle")
+	}
+	if err := procDwmSetWindowAttribute.Find(); err != nil {
+		return err
+	}
+	val := uint32(pref)
+	hr, _, _ := procDwmSetWindowAttribute.Call(
+		hwnd,
+		uintptr(dwmwaWindowCornerPreference),
+		uintptr(unsafe.Pointer(&val)),
+		unsafe.Sizeof(val),
+	)
+	if hr != 0 {
+		return fmt.Errorf("DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE): HRESULT 0x%08X", uint32(hr))
+	}
+	return nil
+}
 
 // SetWindowBorderColor sets the native Windows 11 DWM window border color via DWMWA_BORDER_COLOR (34).
 // rgb is specified in 0xRRGGBB order and converted to Win32 COLORREF (0x00BBGGRR); reset restores the system default.

@@ -575,3 +575,303 @@ func TestSFTPCancelInterruptsHungTransferImmediately(t *testing.T) {
 		}
 	})
 }
+
+type atomicPolicySFTPRepo struct {
+	raceName          string
+	failMode          bool
+	chmodCalled       bool
+	usedPosixRename   bool
+	flags             []sftp.FileOpenFlags
+	zeroMode          bool
+	chmodMode         uint32
+	mu                sync.Mutex
+	files             map[string][]byte
+	denyTmpCreate     bool
+	statErr           error
+	truncatedExisting bool
+}
+
+type atomicMemWriterAt struct {
+	repo *atomicPolicySFTPRepo
+	path string
+}
+
+func (w *atomicMemWriterAt) WriteAt(p []byte, off int64) (int, error) {
+	w.repo.mu.Lock()
+	defer w.repo.mu.Unlock()
+	cur := w.repo.files[w.path]
+	end := int(off) + len(p)
+	if end > len(cur) {
+		grown := make([]byte, end)
+		copy(grown, cur)
+		cur = grown
+	}
+	copy(cur[off:], p)
+	w.repo.files[w.path] = cur
+	return len(p), nil
+}
+
+func (r *atomicPolicySFTPRepo) Fileread(req *sftp.Request) (io.ReaderAt, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b, ok := r.files[req.Filepath]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return bytes.NewReader(append([]byte(nil), b...)), nil
+}
+
+func (r *atomicPolicySFTPRepo) Filewrite(req *sftp.Request) (io.WriterAt, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	base := filepath.Base(req.Filepath)
+	flags := req.Pflags()
+	r.flags = append(r.flags, flags)
+	if r.raceName != "" && strings.HasPrefix(base, ".agentdeck_tmp_") {
+		r.files[r.raceName] = []byte("new target")
+	}
+	if r.denyTmpCreate && strings.HasPrefix(base, ".agentdeck_tmp_") {
+		return nil, os.ErrPermission
+	}
+	if _, exists := r.files[req.Filepath]; exists {
+		if flags.Excl {
+			return nil, os.ErrExist
+		}
+		r.truncatedExisting = true
+	}
+	r.files[req.Filepath] = []byte{}
+	return &atomicMemWriterAt{repo: r, path: req.Filepath}, nil
+}
+
+func (r *atomicPolicySFTPRepo) PosixRename(req *sftp.Request) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.usedPosixRename = true
+	b, ok := r.files[req.Filepath]
+	if !ok {
+		return os.ErrNotExist
+	}
+	r.files[req.Target] = b
+	delete(r.files, req.Filepath)
+	return nil
+}
+
+func (r *atomicPolicySFTPRepo) Filecmd(req *sftp.Request) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch req.Method {
+	case "Setstat":
+		r.chmodCalled = true
+		r.chmodMode = req.Attributes().Mode
+		if r.failMode {
+			return os.ErrPermission
+		}
+	case "Rename":
+		if _, exists := r.files[req.Target]; exists {
+			return os.ErrExist
+		}
+		b, ok := r.files[req.Filepath]
+		if !ok {
+			return os.ErrNotExist
+		}
+		r.files[req.Target] = append([]byte(nil), b...)
+		delete(r.files, req.Filepath)
+	case "Remove":
+		delete(r.files, req.Filepath)
+	}
+	return nil
+}
+
+type atomicPolicyInfo struct{ probeFileInfo }
+
+func (fi atomicPolicyInfo) Mode() fs.FileMode { return 0 }
+
+func (r *atomicPolicySFTPRepo) Filelist(req *sftp.Request) (sftp.ListerAt, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.statErr != nil {
+		return nil, r.statErr
+	}
+	b, ok := r.files[req.Filepath]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	info := probeFileInfo{name: filepath.Base(req.Filepath), size: int64(len(b))}
+	if r.zeroMode {
+		return probeListerAt{atomicPolicyInfo{info}}, nil
+	}
+	return probeListerAt{info}, nil
+}
+
+func newAtomicPolicySFTPClient(t *testing.T, repo *atomicPolicySFTPRepo) (*sftp.Client, func()) {
+	t.Helper()
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	rwc := struct {
+		io.Reader
+		io.WriteCloser
+	}{Reader: c2sR, WriteCloser: s2cW}
+	srv := sftp.NewRequestServer(rwc, sftp.Handlers{
+		FileGet:  repo,
+		FilePut:  repo,
+		FileCmd:  repo,
+		FileList: repo,
+	})
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = srv.Serve()
+	}()
+	cli, err := sftp.NewClientPipe(s2cR, c2sW, sftp.MaxPacketChecked(32768))
+	if err != nil {
+		t.Fatalf("sftp.NewClientPipe failed: %v", err)
+	}
+	return cli, func() {
+		_ = c2sW.Close()
+		_ = s2cW.Close()
+		_ = c2sR.Close()
+		_ = s2cR.Close()
+		_ = srv.Close()
+		_ = cli.Close()
+		select {
+		case <-srvDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func TestWriteBytesAtomicRefusesTruncatingExistingFileAndPreservesRawBytes(t *testing.T) {
+	t.Parallel()
+	origGB18030 := []byte{0xD6, 0xD0, 0xCE, 0xC4, 0x0D, 0x0A} // "中文\r\n" in GB18030
+	repo := &atomicPolicySFTPRepo{
+		files: map[string][]byte{
+			"/srv/locked/config.ini": append([]byte(nil), origGB18030...),
+		},
+		denyTmpCreate: true,
+	}
+	cli, cleanup := newAtomicPolicySFTPClient(t, repo)
+	defer cleanup()
+
+	mgr := NewManager()
+	lease := &sshcore.Lease{HostID: "atomic-host", Client: &ssh.Client{}}
+	cc := &cachedClient{lease: lease, client: cli, home: "/srv"}
+	cc.lastVerifiedNano.Store(time.Now().UnixNano())
+	mgr.clients[lease.HostID] = cc
+
+	ctx := context.Background()
+
+	// 1. Existing file + temp creation denied MUST fail without truncating the original file.
+	if _, err := mgr.WriteBytesAtomic(ctx, lease, "/srv/locked/config.ini", []byte("partial-bad")); err == nil {
+		t.Fatalf("expected WriteBytesAtomic to fail when temp file creation is denied for existing file")
+	}
+	repo.mu.Lock()
+	truncated := repo.truncatedExisting
+	repo.mu.Unlock()
+	if truncated {
+		t.Fatalf("WriteBytesAtomic fell back to truncating the existing remote file")
+	}
+	got, _, err := mgr.ReadRawBytes(ctx, lease, "/srv/locked/config.ini", DefaultMaxEditBytes)
+	if err != nil {
+		t.Fatalf("ReadRawBytes failed: %v", err)
+	}
+	if !bytes.Equal(got, origGB18030) {
+		t.Fatalf("original remote GB18030 bytes altered: got %x want %x", got, origGB18030)
+	}
+
+	// 2. When temp creation is allowed, atomic replace preserves exact arbitrary non-UTF-8 bytes (UTF-16 LE BOM).
+	repo.mu.Lock()
+	repo.denyTmpCreate = false
+	repo.mu.Unlock()
+	utf16Payload := []byte{0xFF, 0xFE, 'H', 0x00, 'i', 0x00}
+	st, err := mgr.WriteBytesAtomic(ctx, lease, "/srv/locked/config.ini", utf16Payload)
+	if err != nil {
+		t.Fatalf("WriteBytesAtomic with temp file allowed failed: %v", err)
+	}
+	if st == nil || st.Size() != int64(len(utf16Payload)) {
+		t.Fatalf("expected updated FileInfo size %d, got %+v", len(utf16Payload), st)
+	}
+	got2, _, err := mgr.ReadRawBytes(ctx, lease, "/srv/locked/config.ini", DefaultMaxEditBytes)
+	if err != nil || !bytes.Equal(got2, utf16Payload) {
+		t.Fatalf("raw UTF-16 bytes roundtrip mismatch: got %x want %x err=%v", got2, utf16Payload, err)
+	}
+
+	// 3. Non-ErrNotExist Stat failure (e.g. permission denied) + temp create denied MUST NEVER treat target as missing or truncate it (#5).
+	repo.mu.Lock()
+	repo.denyTmpCreate = true
+	repo.statErr = os.ErrPermission
+	repo.truncatedExisting = false
+	repo.mu.Unlock()
+	if _, err := mgr.WriteBytesAtomic(ctx, lease, "/srv/locked/config.ini", []byte("must-not-truncate")); err == nil {
+		t.Fatalf("expected WriteBytesAtomic to fail when Stat returns permission error")
+	}
+	repo.mu.Lock()
+	truncatedOnPerm := repo.truncatedExisting
+	repo.statErr = nil
+	repo.mu.Unlock()
+	if truncatedOnPerm {
+		t.Fatalf("WriteBytesAtomic truncated existing file after non-NotExist Stat error")
+	}
+	got3, _, err := mgr.ReadRawBytes(ctx, lease, "/srv/locked/config.ini", DefaultMaxEditBytes)
+	if err != nil || !bytes.Equal(got3, utf16Payload) {
+		t.Fatalf("existing file altered after Stat error: got %x want %x err=%v", got3, utf16Payload, err)
+	}
+
+	// 4. ResolvePath preserves legal POSIX trailing spaces (#21).
+	if resolved := ResolvePath("/srv/app/trailing ", "/home/u"); resolved != "/srv/app/trailing " {
+		t.Fatalf("ResolvePath stripped legal trailing space: got %q", resolved)
+	}
+}
+
+func TestSFTPEditorExclusiveCreateAndPermissions(t *testing.T) {
+	for _, mode := range []string{"create", "fallback", "appeared", "appeared_fallback", "already_exists", "chmod_denied", "permission_zero"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			const name = "/srv/target.txt "
+			repo := &atomicPolicySFTPRepo{files: map[string][]byte{}, denyTmpCreate: strings.Contains(mode, "fallback"), failMode: mode == "chmod_denied", zeroMode: mode == "permission_zero"}
+			if strings.HasPrefix(mode, "appeared") {
+				repo.raceName = name
+			}
+			if repo.failMode || repo.zeroMode || mode == "already_exists" {
+				repo.files[name] = []byte("original")
+			}
+			cli, cleanup := newAtomicPolicySFTPClient(t, repo)
+			defer cleanup()
+			mgr := NewManager()
+			lease := &sshcore.Lease{HostID: "editor", Client: &ssh.Client{}}
+			cc := &cachedClient{lease: lease, client: cli, home: "/srv"}
+			cc.lastVerifiedNano.Store(time.Now().UnixNano())
+			mgr.clients[lease.HostID] = cc
+			var err error
+			if repo.failMode || repo.zeroMode || mode == "appeared" {
+				_, err = mgr.WriteBytesAtomic(context.Background(), lease, name, []byte("replacement"))
+			} else {
+				_, err = mgr.CreateBytesAtomic(context.Background(), lease, name, []byte("replacement"))
+			}
+			repo.mu.Lock()
+			defer repo.mu.Unlock()
+			want := "replacement"
+			if repo.raceName != "" {
+				want = "new target"
+			} else if repo.failMode || mode == "already_exists" {
+				want = "original"
+			}
+			if (err == nil) != (want == "replacement") || string(repo.files[name]) != want || len(repo.files) != 1 || repo.truncatedExisting {
+				t.Fatalf("unexpected remote state in %s: files=%q err=%v", mode, repo.files, err)
+			}
+			if (repo.failMode || repo.zeroMode) && !repo.chmodCalled || repo.zeroMode && repo.chmodMode&0777 != 0 {
+				t.Fatalf("permission preservation failed: %o", repo.chmodMode)
+			}
+			if !repo.zeroMode && repo.usedPosixRename {
+				t.Fatal("used replace-existing operation for a missing target")
+			}
+			if repo.denyTmpCreate && len(repo.flags) != 2 {
+				t.Fatalf("expected fallback attempt, got %+v", repo.flags)
+			}
+			for _, flags := range repo.flags {
+				if !flags.Excl || !flags.Write || !flags.Creat || flags.Trunc {
+					t.Fatalf("nonexclusive create flags: %+v", flags)
+				}
+			}
+		})
+	}
+}

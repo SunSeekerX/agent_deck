@@ -14,12 +14,14 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"agent_deck/internal/kit/i18n"
 	termkit "agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/kit/i18n"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
 )
+
+const frameCoalesceInterval = 16 * time.Millisecond
 
 // CellColor 统一表达单元格前景色或背景色（Default=true 表示沿用终端主题默认色）
 type CellColor struct {
@@ -202,14 +204,23 @@ const (
 	inputOpPaste
 	inputOpMouse
 	inputOpRaw
+	inputOpHistory
 )
 
+type streamChunk struct {
+	data      []byte
+	historyRX int64
+	done      func(bool)
+}
+
 type sessionInputOp struct {
-	kind  sessionInputKind
-	key   uv.KeyEvent
-	text  string
-	mouse uv.MouseEvent
-	raw   []byte
+	history     HistoryPrompt
+	historyDone func(bool)
+	kind        sessionInputKind
+	key         uv.KeyEvent
+	text        string
+	mouse       uv.MouseEvent
+	raw         []byte
 }
 
 // Session 管理一个独立内嵌终端实例（VT 状态机 + 16ms 帧合并 Worker + 滚动缓冲 + 选区/搜索）
@@ -220,57 +231,66 @@ type Session struct {
 	emu    *vt.Emulator
 	hooks  SessionHooks
 
-	mu            sync.RWMutex
-	cols          int
-	rows          int
-	sbLimit       int
-	tsRing        lineTimestampRing
-	title         string
-	cwd           string
-	scrollOffset  int
-	revision      uint64
-	visible       atomic.Bool
-	paused        atomic.Bool
-	dirty         atomic.Bool
-	closed        atomic.Bool
-	exited        atomic.Bool
-	exitErr       error
-	rxBytes       atomic.Int64
-	txBytes       atomic.Int64
-	resizeCh      chan [2]int
-	inputMu       sync.Mutex
-	inputCond     *sync.Cond
-	inputQueue    []sessionInputOp
-	inputClosed   bool
-	txMu          sync.Mutex
-	txCond        *sync.Cond
-	txQueue       [][]byte
-	txClosed      bool
-	streamWriteMu sync.Mutex
-	snapMu        sync.Mutex
-	cachedSnap   FrameSnapshot
-	cachedRev    uint64
-	hasCached    bool
-	pausedSnap   FrameSnapshot
-	hasPaused    bool
-	logMu        sync.Mutex
-	logger       *SessionLogger
-	watchActive  atomic.Bool
-	watchMu      sync.Mutex
-	watchCfg     OutputWatchConfig
-	watchRe      *regexp.Regexp
-	watchCb      func(reason string, detail string)
-	watchCleaner ansiStreamCleaner
-	watchLineBuf strings.Builder
-	watchLineHit bool
-	watchHasOut  bool
-	watchLastOut time.Time
-	watchSilSent bool
-	hasZmodem    atomic.Bool
-	zmodemMu     sync.Mutex
-	zmodem       *ZmodemInterceptor
-	stopCh       chan struct{}
-	closeOnce    sync.Once
+	mu                sync.RWMutex
+	cols              int
+	rows              int
+	sbLimit           int
+	tsRing            lineTimestampRing
+	title             string
+	cwd               string
+	scrollOffset      int
+	revision          uint64
+	visible           atomic.Bool
+	paused            atomic.Bool
+	dirty             atomic.Bool
+	closed            atomic.Bool
+	exited            atomic.Bool
+	exitErr           error
+	rxBytes           atomic.Int64
+	txBytes           atomic.Int64
+	resizeCh          chan [2]int
+	inputMu           sync.Mutex
+	inputCond         *sync.Cond
+	inputQueue        []sessionInputOp
+	inputSeq          atomic.Uint64
+	lastInputRX       atomic.Int64
+	renderedRX        atomic.Int64
+	inputClosed       bool
+	txMu              sync.Mutex
+	txCond            *sync.Cond
+	txQueue           []streamChunk
+	txClosed          bool
+	streamWriteMu     sync.Mutex
+	snapMu            sync.Mutex
+	cachedSnap        FrameSnapshot
+	cachedRev         uint64
+	hasCached         bool
+	pausedSnap        FrameSnapshot
+	hasPaused         bool
+	logMu             sync.Mutex
+	logger            *SessionLogger
+	watchActive       atomic.Bool
+	watchMu           sync.Mutex
+	watchCfg          OutputWatchConfig
+	watchRe           *regexp.Regexp
+	watchCb           func(reason string, detail string)
+	watchCleaner      ansiStreamCleaner
+	watchLineBuf      strings.Builder
+	watchLineHit      bool
+	watchHasOut       bool
+	watchLastOut      time.Time
+	watchSilSent      bool
+	watchTimerArmed   atomic.Bool
+	hasZmodem         atomic.Bool
+	zmodemMu          sync.Mutex
+	zmodem            *ZmodemInterceptor
+	frameWakeCh       chan struct{}
+	frameFlushCh      chan struct{}
+	watchWakeCh       chan struct{}
+	coalesceLoopIter  atomic.Int64
+	coalesceTimerHits atomic.Int64
+	stopCh            chan struct{}
+	closeOnce         sync.Once
 }
 
 // NewSession 绑定底层 Stream 启动 VT 终端状态机与 16ms 帧合并工作协程
@@ -285,15 +305,18 @@ func NewSession(id string, stream Stream, cols, rows int, hooks SessionHooks) *S
 	emu.SetScrollbackSize(20000)
 
 	s := &Session{
-		ID:       id,
-		stream:   stream,
-		emu:      emu,
-		hooks:    hooks,
-		cols:     cols,
-		rows:     rows,
-		sbLimit:  20000,
-		resizeCh: make(chan [2]int, 1),
-		stopCh:   make(chan struct{}),
+		ID:           id,
+		stream:       stream,
+		emu:          emu,
+		hooks:        hooks,
+		cols:         cols,
+		rows:         rows,
+		sbLimit:      20000,
+		resizeCh:     make(chan [2]int, 1),
+		frameWakeCh:  make(chan struct{}, 1),
+		frameFlushCh: make(chan struct{}, 1),
+		watchWakeCh:  make(chan struct{}, 1),
+		stopCh:       make(chan struct{}),
 	}
 	s.inputCond = sync.NewCond(&s.inputMu)
 	s.txCond = sync.NewCond(&s.txMu)
@@ -376,7 +399,8 @@ func (s *Session) SetPaused(paused bool) {
 		s.hasPaused = true
 		s.snapMu.Unlock()
 		s.paused.Store(true)
-		s.markDirty()
+		s.bumpRevisionOnly()
+		s.signalImmediateFlush()
 		return
 	}
 
@@ -387,9 +411,10 @@ func (s *Session) SetPaused(paused bool) {
 	s.hasPaused = false
 	s.pausedSnap = FrameSnapshot{}
 	s.snapMu.Unlock()
-	s.markDirty()
-	if s.visible.Load() && s.hooks.OnDirty != nil {
-		s.hooks.OnDirty()
+	s.bumpRevisionOnly()
+	s.dirty.Store(true)
+	if s.visible.Load() {
+		s.signalImmediateFlush()
 	}
 }
 
@@ -398,14 +423,15 @@ func (s *Session) IsPaused() bool {
 	return s.paused.Load()
 }
 
-// SetVisible 切换会话可见性（隐藏标签页只推进状态机，不触发主线程帧刷新）
+// SetVisible 切换会话可见性（隐藏标签页只推进状态机，零定时唤醒；切回可见时通过显式唤醒信号立即刷新一次）
 func (s *Session) SetVisible(v bool) {
 	prev := s.visible.Swap(v)
 	if v && !prev {
-		s.markDirty()
-		if s.hooks.OnDirty != nil {
-			s.hooks.OnDirty()
-		}
+		s.bumpRevisionOnly()
+		s.dirty.Store(true)
+		s.signalImmediateFlush()
+	} else if !v && prev {
+		s.signalImmediateFlush()
 	}
 }
 
@@ -563,6 +589,14 @@ func (s *Session) enqueueInput(op sessionInputOp) bool {
 		s.inputMu.Unlock()
 		return false
 	}
+	if op.kind != inputOpMouse {
+		if op.kind == inputOpHistory && !s.historyCurrent(op.history) {
+			s.inputMu.Unlock()
+			return false
+		}
+		s.lastInputRX.Store(s.rxBytes.Load())
+		s.inputSeq.Add(1)
+	}
 	s.inputQueue = append(s.inputQueue, op)
 	if s.inputCond != nil {
 		s.inputCond.Signal()
@@ -635,7 +669,7 @@ func (s *Session) ClearScreen() {
 	s.scrollOffset = 0
 	s.revision++
 	s.mu.Unlock()
-	s.dirty.Store(true)
+	s.signalDirty()
 }
 
 // ResetTerminal 向 VT 模拟器发送 RIS (\x1bc) 重置乱码、样式与备用屏状态
@@ -648,7 +682,7 @@ func (s *Session) ResetTerminal() {
 	s.scrollOffset = 0
 	s.revision++
 	s.mu.Unlock()
-	s.dirty.Store(true)
+	s.signalDirty()
 }
 
 // ClearScrollback 仅清空回滚历史缓冲并复位回看偏移，保留当前屏幕内容
@@ -667,7 +701,7 @@ func (s *Session) ClearScrollback() {
 	s.scrollOffset = 0
 	s.revision++
 	s.mu.Unlock()
-	s.dirty.Store(true)
+	s.signalDirty()
 }
 
 // SetOutputWatch 配置终端静默超时或关键词正则输出监控
@@ -696,6 +730,7 @@ func (s *Session) SetOutputWatch(cfg OutputWatchConfig, onTrigger func(reason st
 	active := cfg.Enabled && onTrigger != nil && (cfg.SilenceSec > 0 || compiled != nil)
 	s.watchActive.Store(active)
 	s.watchMu.Unlock()
+	s.signalWatchWake()
 }
 
 // OutputWatch 返回当前终端输出监控配置快照
@@ -907,6 +942,7 @@ func (s *Session) Close() error {
 		s.closed.Store(true)
 		s.inputMu.Lock()
 		s.inputClosed = true
+		pendingInputs := s.inputQueue
 		s.inputQueue = nil
 		if s.inputCond != nil {
 			s.inputCond.Broadcast()
@@ -914,11 +950,22 @@ func (s *Session) Close() error {
 		s.inputMu.Unlock()
 		s.txMu.Lock()
 		s.txClosed = true
+		pendingWrites := s.txQueue
 		s.txQueue = nil
 		if s.txCond != nil {
 			s.txCond.Broadcast()
 		}
 		s.txMu.Unlock()
+		for _, op := range pendingInputs {
+			if op.historyDone != nil {
+				op.historyDone(false)
+			}
+		}
+		for _, op := range pendingWrites {
+			if op.done != nil {
+				op.done(false)
+			}
+		}
 		close(s.stopCh)
 		s.watchActive.Store(false)
 		s.zmodemMu.Lock()
@@ -938,11 +985,40 @@ func (s *Session) Close() error {
 	return nil
 }
 
-func (s *Session) markDirty() {
+func (s *Session) bumpRevisionOnly() {
 	s.mu.Lock()
 	s.revision++
 	s.mu.Unlock()
+}
+
+func (s *Session) signalDirty() {
 	s.dirty.Store(true)
+	if !s.visible.Load() || s.paused.Load() {
+		return
+	}
+	select {
+	case s.frameWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Session) signalImmediateFlush() {
+	select {
+	case s.frameFlushCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Session) signalWatchWake() {
+	select {
+	case s.watchWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Session) markDirty() {
+	s.bumpRevisionOnly()
+	s.signalDirty()
 }
 
 func (s *Session) readLoop() {
@@ -950,7 +1026,7 @@ func (s *Session) readLoop() {
 	for {
 		n, err := s.stream.Read(buf)
 		if n > 0 {
-			s.rxBytes.Add(int64(n))
+			rx := s.rxBytes.Add(int64(n))
 			data := buf[:n]
 			if s.hasZmodem.Load() {
 				s.zmodemMu.Lock()
@@ -1002,8 +1078,9 @@ func (s *Session) readLoop() {
 					}
 				}
 				s.revision++
+				s.renderedRX.Store(rx)
 				s.mu.Unlock()
-				s.dirty.Store(true)
+				s.signalDirty()
 
 				if s.watchActive.Load() {
 					s.feedOutputWatch(data)
@@ -1026,7 +1103,9 @@ func (s *Session) readLoop() {
 				_, _ = s.emu.Write(msg)
 				s.emuMu.Unlock()
 			}
-			s.markDirty()
+			s.bumpRevisionOnly()
+			s.dirty.Store(false)
+			s.signalImmediateFlush()
 			if s.hooks.OnDirty != nil {
 				s.hooks.OnDirty()
 			}
@@ -1096,6 +1175,7 @@ func (s *Session) feedOutputWatch(raw []byte) {
 	s.watchHasOut = true
 	s.watchLastOut = time.Now()
 	s.watchSilSent = false
+	needWatchWake := s.watchCfg.SilenceSec > 0 && !s.watchTimerArmed.Load()
 
 	if s.watchRe != nil {
 		re := s.watchRe
@@ -1148,9 +1228,30 @@ func (s *Session) feedOutputWatch(raw []byte) {
 	}
 	s.watchMu.Unlock()
 
+	if needWatchWake {
+		s.signalWatchWake()
+	}
+
 	for _, ev := range events {
 		ev.cb("pattern", ev.detail)
 	}
+}
+
+func (s *Session) nextSilenceDelay() (time.Duration, bool) {
+	if !s.watchActive.Load() {
+		return 0, false
+	}
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
+	if !s.watchCfg.Enabled || s.watchCfg.SilenceSec <= 0 || !s.watchHasOut || s.watchSilSent || s.watchCb == nil {
+		return 0, false
+	}
+	threshold := time.Duration(s.watchCfg.SilenceSec) * time.Second
+	rem := threshold - time.Since(s.watchLastOut)
+	if rem < 0 {
+		rem = 0
+	}
+	return rem, true
 }
 
 func (s *Session) checkOutputWatchSilence() {
@@ -1190,7 +1291,7 @@ func (s *Session) writeLoop() {
 			copy(chunk, buf[:n])
 			s.txMu.Lock()
 			if !s.txClosed {
-				s.txQueue = append(s.txQueue, chunk)
+				s.txQueue = append(s.txQueue, streamChunk{data: chunk})
 				s.txCond.Signal()
 			}
 			s.txMu.Unlock()
@@ -1222,19 +1323,20 @@ func (s *Session) streamWriteLoop() {
 		s.txQueue = nil
 		s.txMu.Unlock()
 
-		if writeFailed || s.stream == nil || s.closed.Load() {
-			continue
-		}
 		for _, chunk := range batch {
-			if len(chunk) == 0 || writeFailed || s.closed.Load() {
-				continue
+			ok := false
+			if len(chunk.data) != 0 && !writeFailed && s.stream != nil && !s.closed.Load() {
+				s.streamWriteMu.Lock()
+				if chunk.historyRX == 0 || (chunk.historyRX == s.rxBytes.Load() && !s.closed.Load() && !s.exited.Load() && !s.paused.Load()) {
+					wn, werr := termkit.WriteAllChunked(s.stream, chunk.data, termkit.DefaultPTYWriteChunkBytes)
+					s.txBytes.Add(int64(wn))
+					writeFailed = werr != nil
+					ok = werr == nil && wn == len(chunk.data)
+				}
+				s.streamWriteMu.Unlock()
 			}
-			s.streamWriteMu.Lock()
-			wn, werr := termkit.WriteAllChunked(s.stream, chunk, termkit.DefaultPTYWriteChunkBytes)
-			s.streamWriteMu.Unlock()
-			s.txBytes.Add(int64(wn))
-			if werr != nil {
-				writeFailed = true
+			if chunk.done != nil {
+				chunk.done(ok)
 			}
 		}
 	}
@@ -1256,7 +1358,10 @@ func (s *Session) inputLoop() {
 
 		for _, op := range batch {
 			if s.closed.Load() {
-				return
+				if op.historyDone != nil {
+					op.historyDone(false)
+				}
+				continue
 			}
 			switch op.kind {
 			case inputOpKey:
@@ -1274,6 +1379,17 @@ func (s *Session) inputLoop() {
 				s.emuMu.Lock()
 				s.emu.SendMouse(op.mouse)
 				s.emuMu.Unlock()
+			case inputOpHistory:
+				s.txMu.Lock()
+				ready := !s.txClosed && !s.closed.Load()
+				if ready {
+					s.txQueue = append(s.txQueue, streamChunk{data: op.raw, historyRX: op.history.rx, done: op.historyDone})
+					s.txCond.Signal()
+				}
+				s.txMu.Unlock()
+				if !ready && op.historyDone != nil {
+					op.historyDone(false)
+				}
 			case inputOpRaw:
 				if len(op.raw) > 0 {
 					s.emu.SendText(string(op.raw))
@@ -1296,24 +1412,117 @@ func (s *Session) resizeLoop() {
 	}
 }
 
-// frameCoalesceLoop 实现 NyaTerm 同款 16ms 帧合并、静默监控检测与隐藏标签降频
+// frameCoalesceLoop 采用事件驱动按需 16ms 帧合并与按需静默监控定时：
+// 空闲或隐藏态完全阻塞等待事件信号（0 Hz 唤醒），仅在可见且收到新输出时启动单次合帧计时器并在刷帧后立即撤防。
 func (s *Session) frameCoalesceLoop() {
-	ticker := time.NewTicker(16 * time.Millisecond)
-	defer ticker.Stop()
+	var (
+		frameTimer   *time.Timer
+		frameC       <-chan time.Time
+		frameArmed   bool
+		silenceTimer *time.Timer
+		silenceC     <-chan time.Time
+	)
+	defer func() {
+		if frameTimer != nil {
+			frameTimer.Stop()
+		}
+		if silenceTimer != nil {
+			silenceTimer.Stop()
+		}
+		s.watchTimerArmed.Store(false)
+	}()
+
+	armFrameTimer := func() {
+		if frameArmed {
+			return
+		}
+		if frameTimer == nil {
+			frameTimer = time.NewTimer(frameCoalesceInterval)
+		} else {
+			frameTimer.Reset(frameCoalesceInterval)
+		}
+		frameC = frameTimer.C
+		frameArmed = true
+	}
+
+	disarmFrameTimer := func() {
+		if !frameArmed {
+			return
+		}
+		if frameTimer != nil {
+			frameTimer.Stop()
+		}
+		frameC = nil
+		frameArmed = false
+	}
+
+	rearmSilenceTimer := func() {
+		rem, ok := s.nextSilenceDelay()
+		if !ok {
+			if silenceTimer != nil {
+				silenceTimer.Stop()
+			}
+			silenceC = nil
+			s.watchTimerArmed.Store(false)
+			return
+		}
+		if silenceTimer == nil {
+			silenceTimer = time.NewTimer(rem)
+		} else {
+			silenceTimer.Reset(rem)
+		}
+		silenceC = silenceTimer.C
+		s.watchTimerArmed.Store(true)
+	}
+
 	for {
 		select {
 		case <-s.stopCh:
 			return
-		case <-ticker.C:
-			if s.watchActive.Load() {
-				s.checkOutputWatchSilence()
+
+		case <-s.frameWakeCh:
+			s.coalesceLoopIter.Add(1)
+			if !s.visible.Load() || s.paused.Load() {
+				disarmFrameTimer()
+				continue
 			}
+			if s.dirty.Load() {
+				armFrameTimer()
+			}
+
+		case <-s.frameFlushCh:
+			s.coalesceLoopIter.Add(1)
+			disarmFrameTimer()
 			if !s.visible.Load() || s.paused.Load() {
 				continue
 			}
 			if s.dirty.Swap(false) && s.hooks.OnDirty != nil {
 				s.hooks.OnDirty()
 			}
+
+		case <-frameC:
+			frameArmed = false
+			frameC = nil
+			s.coalesceLoopIter.Add(1)
+			s.coalesceTimerHits.Add(1)
+			if !s.visible.Load() || s.paused.Load() {
+				continue
+			}
+			if s.dirty.Swap(false) && s.hooks.OnDirty != nil {
+				s.hooks.OnDirty()
+			}
+
+		case <-s.watchWakeCh:
+			s.coalesceLoopIter.Add(1)
+			rearmSilenceTimer()
+
+		case <-silenceC:
+			silenceC = nil
+			s.watchTimerArmed.Store(false)
+			s.coalesceLoopIter.Add(1)
+			s.coalesceTimerHits.Add(1)
+			s.checkOutputWatchSilence()
+			rearmSilenceTimer()
 		}
 	}
 }
@@ -2026,4 +2235,26 @@ func parseOSC7Path(raw string) string {
 		return s
 	}
 	return ""
+}
+
+// HistoryPrompt identifies a displayed prompt and the last input accepted on it.
+type HistoryPrompt struct {
+	rx  int64
+	seq uint64
+}
+
+func (s *Session) historyCurrent(p HistoryPrompt) bool {
+	return p.rx > 0 && !s.closed.Load() && !s.exited.Load() && !s.paused.Load() && s.rxBytes.Load() == p.rx && s.renderedRX.Load() == p.rx && s.lastInputRX.Load() != p.rx && s.inputSeq.Load() == p.seq
+}
+
+func (s *Session) HistoryPrompt() HistoryPrompt {
+	p := HistoryPrompt{rx: s.renderedRX.Load(), seq: s.inputSeq.Load()}
+	if !s.historyCurrent(p) {
+		return HistoryPrompt{}
+	}
+	return p
+}
+
+func (s *Session) SendHistory(p HistoryPrompt, payload string, done func(bool)) bool {
+	return s.stream != nil && payload != "" && s.enqueueInput(sessionInputOp{kind: inputOpHistory, history: p, raw: []byte(payload), historyDone: done})
 }

@@ -264,14 +264,26 @@ func formatWinCommandLine(args []string) string {
 	return strings.Join(escaped, " ")
 }
 
-// LaunchApplyScript 以独立脱离进程方式拉起升级替换脚本，调用后主程序应立即退出释放文件锁
+// LaunchApplyScript 以无黑框独立进程方式拉起升级/重置脚本，调用后主程序应立即退出释放文件锁。
+// 注意：Windows PowerShell 5.1 在 DETACHED_PROCESS + -WindowStyle Hidden 下会静默退出而不执行脚本，
+// 因此严格使用系统绝对路径 powershell.exe + CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP（无黑框且不向子 GUI 传递 SW_HIDE）。
 func LaunchApplyScript(scriptPath string) error {
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: 0x00000008 | 0x00000200, // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+	psExe := "powershell.exe"
+	if sysRoot := strings.TrimSpace(os.Getenv("SystemRoot")); sysRoot != "" {
+		candidate := filepath.Join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+		if _, err := os.Stat(candidate); err == nil {
+			psExe = candidate
+		}
 	}
-	return cmd.Start()
+	cmd := exec.Command(psExe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: 0x08000000 | 0x00000200, // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	_ = cmd.Process.Release()
+	return nil
 }
 
 // ValidateResetDataDir 校验待清空的应用数据目录是否满足安全边界，严禁误删盘符根目录、用户主目录或系统目录

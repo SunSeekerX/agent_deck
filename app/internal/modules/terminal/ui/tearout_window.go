@@ -132,6 +132,7 @@ func (m *Module) TearOutSessionWithOptions(sessID string, pinned, atCursor bool)
 	if atCursor {
 		win.SetBounds(computeTermFloatingBoundsAtCursor(1020, 660))
 	}
+	_ = uikit.SetWindowCornerPreference(win.NativeHandle(), uikit.WindowCornerRound)
 	entry.Window = win
 	win.OnClose(func(ev *mygo.CloseEvent) {
 		if m.quitting || entry.Closing {

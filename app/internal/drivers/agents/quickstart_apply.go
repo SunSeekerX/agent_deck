@@ -16,6 +16,8 @@ import (
 
 // QuickstartApplyRequest 描述新手快速引导第 5 步要安全写入的目标客户端与完整参数
 type QuickstartApplyRequest struct {
+	PreviewPath    string
+	ZeroClawAgent  string
 	TargetID       string // claude | codex | codex_desktop | claude_desktop | gemini | opencode | grokbuild | universal
 	Env            envscan.Environment
 	ProviderID     string // 用于 Codex [model_providers.<id>] 或显示名，如 "nexus" / "packycode" / "custom"
@@ -31,13 +33,15 @@ type QuickstartApplyRequest struct {
 	GeminiModel    string // universal 模式专用
 	ClaudeAuthMode string // "" | "auth_token" | "api_key"
 	// 实用最佳实践开关
-	SyncVSCodePlugin     bool   // Claude Code 同步写入 ~/.claude/config.json {"primaryApiKey":"crs"}
-	DisableClaude1M      bool   // 写入 CLAUDE_CODE_DISABLE_1M_CONTEXT=1
-	CodexReasoningEffort string // "" | "low" | "medium" | "high"
-	CodexSandboxMode     string // "" | "workspace-write" | "danger-full-access" | "read-only"
-	CodexApprovalPolicy  string // "" | "on-request" | "untrusted" | "never"
-	CodexWindowsSandbox  string // "" | "unelevated" | "elevated" | "mxc"（Windows 留空且未配置时默认写入 "unelevated"）
-	WireAPI              string // 默认 "responses"
+	SyncVSCodePlugin        bool   // Claude Code 同步写入 ~/.claude/config.json {"primaryApiKey":"crs"}
+	DisableClaude1M         bool   // 写入 CLAUDE_CODE_DISABLE_1M_CONTEXT=1
+	CodexReasoningEffort    string // "" | "low" | "medium" | "high"
+	CodexSandboxMode        string // "" | "workspace-write" | "danger-full-access" | "read-only"
+	CodexApprovalPolicy     string // "" | "on-request" | "untrusted" | "never"
+	CodexWindowsSandbox     string // "" | "unelevated" | "elevated" | "mxc"（Windows 留空且未配置时默认写入 "unelevated"）
+	WireAPI                 string // 默认 "responses"
+	CodexCatalogURL         string // 可选：经在线探测确认的 Codex 原生目录地址
+	CodexCatalogUnsupported bool   // 可选：明确不支持 Codex 原生目录，禁止写入 model_catalog_url
 }
 
 // QuickstartApplyResult 记录快速引导原子落盘的全部文件、快照与回滚明细
@@ -77,6 +81,15 @@ var quickstartDynamicPreviewers = map[string]func(req QuickstartApplyRequest, ad
 	"zed": func(req QuickstartApplyRequest, add func(string)) {
 		add(resolveZedSettingsPath(req.Env))
 	},
+	"kimi":         func(req QuickstartApplyRequest, add func(string)) { add(resolveKimiConfigPath(req.Env)) },
+	"claurst":      func(req QuickstartApplyRequest, add func(string)) { add(resolveClaurstPath(req.Env)) },
+	"mimo_code":    previewOpenCodeFamily,
+	"mimo_desktop": previewOpenCodeFamily,
+	"kilo_cli":     previewOpenCodeFamily,
+	"kilocode":     previewOpenCodeFamily,
+	"nanocoder": func(req QuickstartApplyRequest, add func(string)) {
+		add(resolveNanocoderPath(req.Env))
+	},
 	"universal": func(req QuickstartApplyRequest, add func(string)) {
 		add(req.Env.JoinHome(".claude", "settings.json"))
 		if req.SyncVSCodePlugin {
@@ -91,6 +104,12 @@ var quickstartDynamicPreviewers = map[string]func(req QuickstartApplyRequest, ad
 
 // PreviewQuickstartTargetPaths 返回即将被修改的精确文件路径列表，供第 5 步写前透明预览
 func PreviewQuickstartTargetPaths(req QuickstartApplyRequest) []string {
+	return previewQuickstartPaths(req, true)
+}
+func StaticQuickstartPaths(req QuickstartApplyRequest) []string {
+	return previewQuickstartPaths(req, false)
+}
+func previewQuickstartPaths(req QuickstartApplyRequest, resolve bool) []string {
 	if req.Env.Kind == envscan.KindSSH {
 		return nil
 	}
@@ -102,7 +121,7 @@ func PreviewQuickstartTargetPaths(req QuickstartApplyRequest) []string {
 			paths = append(paths, filepath.Clean(p))
 		}
 	}
-	if fn, ok := quickstartDynamicPreviewers[target]; ok {
+	if fn, ok := quickstartDynamicPreviewers[target]; ok && resolve {
 		fn(req, add)
 		return paths
 	}
@@ -112,14 +131,48 @@ func PreviewQuickstartTargetPaths(req QuickstartApplyRequest) []string {
 				continue
 			}
 			parts := strings.Split(ps.RelPath, "/")
-			if ps.BaseDir == "xdg_config" {
+			switch strings.ToLower(strings.TrimSpace(ps.BaseDir)) {
+			case "xdg_config":
 				add(env.JoinXDGConfig(parts...))
-			} else {
+			case "xdg_data":
+				add(env.JoinXDGData(parts...))
+			case "appdata":
+				add(env.JoinAppData(parts...))
+			case "local_appdata", "localappdata":
+				add(env.JoinLocalAppData(parts...))
+			default:
 				add(env.JoinHome(parts...))
 			}
 		}
 	}
 	return paths
+}
+
+// QuickstartTargetPreview is resolved off the render thread, scoped to the requested environment.
+type QuickstartTargetPreview struct {
+	Paths      []string
+	AgentNames []string
+}
+
+func NeedsQuickstartInspection(target string) bool {
+	id := QuickstartAgentID(target)
+	return quickstartDynamicPreviewers[id] != nil || id == "zeroclaw" || id == "zeroclaw_desktop"
+}
+
+func InspectQuickstartTarget(req QuickstartApplyRequest) (QuickstartTargetPreview, error) {
+	p := QuickstartTargetPreview{Paths: PreviewQuickstartTargetPaths(req)}
+	id := QuickstartAgentID(req.TargetID)
+	if (id == "zeroclaw" || id == "zeroclaw_desktop") && len(p.Paths) > 0 {
+		_, doc, err := loadZeroClaw(p.Paths[0])
+		if err != nil {
+			return p, err
+		}
+		p.AgentNames, err = zeroClawAgentNames(doc)
+		if err != nil {
+			return p, err
+		}
+	}
+	return p, nil
 }
 
 // ApplyQuickstartConfig 按“全量写前校验 -> 自动快照 -> 临时文件原子替换 -> 失败自动回滚”安全写入目标客户端最佳配置
@@ -231,6 +284,12 @@ func applyQuickstartConfig(req QuickstartApplyRequest, snapDir string, maxSnaps 
 	}
 	if maxSnaps <= 0 {
 		maxSnaps = 30
+	}
+	if req.PreviewPath != "" {
+		paths := PreviewQuickstartTargetPaths(req)
+		if len(paths) == 0 || paths[0] != req.PreviewPath {
+			return QuickstartApplyResult{}, i18n.NewError("t_agents_drawer_external_modified", "Config file changed externally. Reload from disk before saving.", nil, nil)
+		}
 	}
 	resolved := contract.DefaultRegistry.ResolveID(target)
 	if applier, ok := coreQuickstartAppliers[target]; ok {
@@ -423,17 +482,35 @@ func applyQuickstartCodex(req QuickstartApplyRequest, snapDir string, maxSnaps i
 		if err := patch(tablePath, "name", "OpenAI"); err != nil {
 			return res, err
 		}
+		var existingTable map[string]any
+		if providers := mapField(parsed, "model_providers"); providers != nil {
+			existingTable = mapField(providers, providerID)
+		}
+		active := stringField(parsed, "model_provider")
+		prevBaseURL := stringField(mapField(mapField(parsed, "model_providers"), active), "base_url")
+		if active == "" || active == "openai" {
+			prevBaseURL = stringField(parsed, "openai_base_url")
+		}
+		urlChanged := !SameModelEndpoint(prevBaseURL, baseURL)
 		if err := patch(tablePath, "base_url", baseURL); err != nil {
 			return res, err
 		}
-		if err := patch(tablePath, "model_catalog_url", baseURL+"/models"); err != nil {
-			return res, err
+		existingCatalog := stringField(existingTable, "model_catalog_url")
+		if catalog := strings.TrimSpace(req.CodexCatalogURL); catalog != "" && (urlChanged || (existingCatalog == "" && stringField(parsed, "model_catalog_json") == "")) {
+			if err := patch(tablePath, "model_catalog_url", catalog); err != nil {
+				return res, err
+			}
+		} else if existingCatalog != "" && ((req.CodexCatalogUnsupported && !codexCatalogNeedsSync(baseURL, existingCatalog)) || !SameModelEndpoint(stringField(existingTable, "base_url"), baseURL)) {
+			if tomlSrc, err = formats.DeleteTOMLKey(tomlSrc, tablePath, "model_catalog_url"); err != nil {
+				return res, err
+			}
 		}
-		wireAPI := strings.TrimSpace(req.WireAPI)
-		if wireAPI == "" {
-			wireAPI = "responses"
+		if urlChanged {
+			if tomlSrc, err = cleanCodexStaleCatalogAndWindowKeys(tomlSrc, parsed); err != nil {
+				return res, err
+			}
 		}
-		if err := patch(tablePath, "wire_api", wireAPI); err != nil {
+		if err := patch(tablePath, "wire_api", "responses"); err != nil {
 			return res, err
 		}
 		// 配合 auth.json 中的 OPENAI_API_KEY + auth_mode="apikey" 使用；必须清除高优先级旧凭据字段（env_key / experimental_bearer_token），避免官方 codex-rs 忽略新 auth.json
@@ -645,17 +722,7 @@ func buildSyntheticAgent(spec AgentSpec, env envscan.Environment) DiscoveredAgen
 	files := make([]DiscoveredFile, 0, len(spec.ConfigFiles))
 	primary := ""
 	for _, cf := range spec.ConfigFiles {
-		var abs string
-		switch cf.BaseDir {
-		case "appdata":
-			abs = env.JoinAppData(cf.RelPath)
-		case "xdg_config":
-			abs = env.JoinXDGConfig(cf.RelPath)
-		case "xdg_data":
-			abs = env.JoinXDGData(cf.RelPath)
-		default:
-			abs = env.JoinHome(cf.RelPath)
-		}
+		abs := joinSpecPath(env, cf.BaseDir, cf.RelPath)
 		if cf.Primary && primary == "" {
 			primary = abs
 		}
@@ -700,6 +767,13 @@ func saveRawConfigWithRollback(agentID, path string, format formats.Format, cont
 		ExistedBefore: existed,
 		Kind:          "file",
 	}, nil
+}
+
+func QuickstartAgentID(target string) string {
+	if id := contract.DefaultRegistry.ResolveID(target); id != "" {
+		return id
+	}
+	return target
 }
 
 func normalizeQuickstartTarget(raw string) string {

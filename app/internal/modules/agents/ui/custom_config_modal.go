@@ -9,6 +9,7 @@ import (
 	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -161,11 +162,12 @@ func (m *Module) deleteCustomConfigEntry(idx int) {
 }
 
 type customCfgBodyKey struct {
-	modalRev  uint64
-	editIndex int
-	format    string
-	errMsg    string
-	count     int
+	modalRev    uint64
+	editIndex   int
+	format      string
+	errMsg      string
+	count       int
+	privacyMask bool
 }
 
 func (m *Module) renderCustomConfigModal(p uikit.Palette) {
@@ -181,9 +183,9 @@ func (m *Module) renderCustomConfigModal(p uikit.Palette) {
 				cm.Open = false
 			}))
 
-			ui.Column().Key("ccfg-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(ui.Current())), s.Right(0), s.Bottom(0), s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(37), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("ccfg-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(ui.Current())), s.Right(0), s.Bottom(0), s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(37), uikit.EditorModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("ccfg-panel").Selectable().Style(s.Width(m.coreModalWidthFunc(580, 48)), s.MaxWidth(s.Percent(100)), s.MaxHeight(uikit.OverlayMaxHeightFunc(ui.Current(), 680, 24)), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_custom_cfg_modal_title"))
-					uikit.StyleFloatingPanel(panel, p, 13, false)
+					styleAgentDialog(panel, p, 13)
 
 					panel.Children(func() {
 						// 顶部标题栏静态一次挂载
@@ -203,9 +205,10 @@ func (m *Module) renderCustomConfigModal(p uikit.Palette) {
 								return customCfgBodyKey{
 									modalRev:  m.modalRev.Peek(),
 									editIndex: cm.EditIndex,
-									format:    cm.Format,
-									errMsg:    cm.ErrMsg,
-									count:     len(m.cfg().CustomConfigs),
+									format:      cm.Format,
+									errMsg:      cm.ErrMsg,
+									count:       len(m.cfg().CustomConfigs),
+									privacyMask: m.privacyMask(),
 								}
 							}, func(_ customCfgBodyKey) {
 								customConfigs := m.cfg().CustomConfigs
@@ -232,7 +235,10 @@ func (m *Module) renderCustomConfigModal(p uikit.Palette) {
 										uikit.RenderFieldLabel(p, i18n.T("t_custom_cfg_field_path"), "")
 										ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 											ui.Column().Style(s.Grow(1), s.MinWidth(0)).Direction(ui.LeftToRight).Children(func() {
-												uikit.RenderStyledInput(p, "ccfg-path", &cm.Path, i18n.T("t_custom_cfg_path_ph"), i18n.T("t_custom_cfg_field_path"), false)
+												uikit.RenderStyledInputDynamicPassword(p, "ccfg-path", &cm.Path, i18n.T("t_custom_cfg_path_ph"), i18n.T("t_custom_cfg_field_path"), func() bool {
+													m.modalRev.Track()
+													return m.privacyMask() && privacy.MaskPath(cm.Path) != cm.Path
+												})
 											})
 											uikit.RenderPillButton(p, "ccfg-browse", uikit.IconFolder, i18n.T("t_custom_cfg_btn_browse"), false, func() {
 												if m.isDemo() || m.disableDesktop() {
@@ -319,9 +325,9 @@ func (m *Module) renderCustomConfigModal(p uikit.Palette) {
 															uikit.RenderTinyTag(p, p.SurfaceSub, p.TextSecondary, strings.ToUpper(firstNonEmpty(itCopy.Format, "json")))
 														})
 
-														ui.Text(itCopy.Path).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+														ui.Text(m.maskPath(itCopy.Path)).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 														if itCopy.Notes != "" {
-															ui.Text(itCopy.Notes).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextSecondary), s.SingleLine(true))
+															ui.Text(m.maskFreeText(itCopy.Notes)).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextSecondary), s.SingleLine(true))
 														}
 													})
 													uikit.RenderPillButton(p, fmt.Sprintf("ccfg-ed-%d", iCopy), uikit.IconEdit, i18n.T("t_custom_cfg_btn_edit"), editing, func() {

@@ -1591,7 +1591,7 @@ func (a *Module) renderSSHImportModal(p uikit.Palette) {
 													uikit.RenderBadge(p, protoBg, protoFg, importProtocolShortLabel(proto))
 												}
 												ui.Text(it.Profile.Name).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.SingleLine(true), style.NoShrink(true))
-												ui.Text(it.Profile.EndpointLabel()).Style(style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextSecondary), style.Grow(1), style.MinWidth(0), style.SingleLine(true)).Direction(ui.LeftToRight)
+												ui.Text(a.maskSSHEndpoint(it.Profile.EndpointLabel())).Style(style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextSecondary), style.Grow(1), style.MinWidth(0), style.SingleLine(true)).Direction(ui.LeftToRight)
 												if it.FolderPath != "" {
 													uikit.RenderBadge(p, p.Card, p.TextMuted, uikit.TruncateText(it.FolderPath, 20))
 												}

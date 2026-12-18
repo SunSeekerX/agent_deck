@@ -252,7 +252,7 @@ func TestAuditCodexCustomToolApplyPatchRoundTrip(t *testing.T) {
 		"usage": map[string]any{"input_tokens": 10, "output_tokens": 20},
 	}
 	anthRespRaw, _ := json.Marshal(anthResp)
-	respOutRaw, _, err := anthropicToResponsesRespWithCustom(anthRespRaw, "gpt-5-codex", customNames)
+	respOutRaw, _, err := anthropicToResponsesRespWithCustom(anthRespRaw, "gpt-5-codex", customNames, true)
 	if err != nil {
 		t.Fatalf("anthropicToResponsesRespWithCustom failed: %v", err)
 	}

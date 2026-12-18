@@ -9,6 +9,7 @@ import (
 
 	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"github.com/egoist/mygo/ui/editor"
 )
 
@@ -18,10 +19,12 @@ const (
 )
 
 type historyDiffFileChoice struct {
-	TargetPath    string
-	SnapshotPath  string
-	Label         string
-	ExistedBefore bool
+	TargetPath        string
+	SnapshotPath      string
+	Label             string
+	ExistedBefore     bool
+	AfterSnapshotPath string
+	AfterState        string // "" | "snapshot" | "absent" | "missing"
 }
 
 type historyFullDiffEntry struct {
@@ -34,6 +37,7 @@ type historyFullDiffEntry struct {
 	CompareKind  string // "next_snapshot" | "current_file" | "deleted_file"
 	ErrKey       string
 	ErrRaw       string
+	Masked       bool
 	Viewer       *editor.DiffState
 	OldText      string
 	NewText      string
@@ -68,10 +72,12 @@ func historyDiffChoicesForRecord(rec appcfg.ChangeRecord) []historyDiffFileChoic
 				continue
 			}
 			out = append(out, historyDiffFileChoice{
-				TargetPath:    f.TargetPath,
-				SnapshotPath:  f.SnapshotPath,
-				Label:         filepath.Base(f.TargetPath),
-				ExistedBefore: f.ExistedBefore,
+				TargetPath:        f.TargetPath,
+				SnapshotPath:      f.SnapshotPath,
+				Label:             filepath.Base(f.TargetPath),
+				ExistedBefore:     f.ExistedBefore,
+				AfterSnapshotPath: f.AfterSnapshotPath,
+				AfterState:        f.AfterState,
 			})
 		}
 		if len(out) > 0 {
@@ -220,8 +226,9 @@ func (m *Controller) ensureHistoryFullDiff(rec appcfg.ChangeRecord) *historyFull
 	if m.historyFullDiffBusy == nil {
 		m.historyFullDiffBusy = map[string]bool{}
 	}
+	masked := m.privacyMask()
 	cacheKey := historyDiffCacheKey(rec.ID, choice.TargetPath)
-	if entry, exists := m.historyFullDiffCache[cacheKey]; exists {
+	if entry, exists := m.historyFullDiffCache[cacheKey]; exists && entry.Masked == masked {
 		return entry
 	}
 	if m.historyFullDiffBusy[cacheKey] {
@@ -234,7 +241,33 @@ func (m *Controller) ensureHistoryFullDiff(rec appcfg.ChangeRecord) *historyFull
 
 	m.historyFullDiffBusy[cacheKey] = true
 	gen := m.historyDiffGen
-	nextVersion, hasNextVersion := nextHistoryDiffVersion(m.changeLogs, rec, choice.TargetPath)
+	var (
+		nextVersion    historyDiffFileChoice
+		hasNextVersion bool
+	)
+	switch strings.TrimSpace(choice.AfterState) {
+	case appcfg.ChangeAfterStateSnapshot:
+		hasNextVersion = true
+		nextVersion = historyDiffFileChoice{
+			TargetPath:    choice.TargetPath,
+			SnapshotPath:  choice.AfterSnapshotPath,
+			ExistedBefore: true,
+		}
+	case appcfg.ChangeAfterStateAbsent:
+		hasNextVersion = true
+		nextVersion = historyDiffFileChoice{
+			TargetPath:    choice.TargetPath,
+			ExistedBefore: false,
+		}
+	case appcfg.ChangeAfterStateMissing:
+		hasNextVersion = true
+		nextVersion = historyDiffFileChoice{
+			TargetPath:    choice.TargetPath,
+			ExistedBefore: true,
+		}
+	default:
+		nextVersion, hasNextVersion = nextHistoryDiffVersion(m.changeLogs, rec, choice.TargetPath)
+	}
 	layout := m.historyDiffLayout
 	wrap := m.historyDiffWrap
 	recID := rec.ID
@@ -244,6 +277,7 @@ func (m *Controller) ensureHistoryFullDiff(rec appcfg.ChangeRecord) *historyFull
 			RecordID:   recID,
 			TargetPath: choice.TargetPath,
 			Ready:      true,
+			Masked:     masked,
 		}
 
 		oldText, oldOK, oldErrKey := "", !choice.ExistedBefore, ""
@@ -300,8 +334,12 @@ func (m *Controller) ensureHistoryFullDiff(rec appcfg.ChangeRecord) *historyFull
 				entry.OldText = oldText
 				entry.NewText = newText
 				entry.Identical = oldText == newText
-				oldBuf := editor.NewBuffer(oldText)
-				newBuf := editor.NewBuffer(newText)
+				viewOld, viewNew := oldText, newText
+				if masked {
+					viewOld, viewNew, _ = privacy.RedactDiffPair(oldText, newText)
+				}
+				oldBuf := editor.NewBuffer(viewOld)
+				newBuf := editor.NewBuffer(viewNew)
 				if lang := editor.LanguageForText(filepath.Base(choice.TargetPath), firstNonEmpty(newText, oldText)); lang != nil {
 					oldBuf.SetLanguage(lang)
 					newBuf.SetLanguage(lang)
@@ -350,6 +388,13 @@ func (m *Controller) ensureHistoryFullDiff(rec appcfg.ChangeRecord) *historyFull
 }
 
 func (m *Controller) effectiveHistoryDiffMode(rec appcfg.ChangeRecord, full *historyFullDiffEntry) string {
+	if m.privacyMask() {
+		// 摘要可能丢失密钥字段名、数组边界或多行字符串定界符。
+		if full != nil && (full.Loading || (full.Ready && full.Available && full.Masked && full.CompareKind == "next_snapshot")) {
+			return "full"
+		}
+		return "counts"
+	}
 	hasPreview := strings.TrimSpace(rec.DiffPreview) != ""
 	if override := m.historyDiffModeOverride[rec.ID]; override != "" {
 		if override == "full" && full != nil {

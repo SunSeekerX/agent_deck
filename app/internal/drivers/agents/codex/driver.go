@@ -13,6 +13,8 @@ var (
 	_ contract.OAuthAccountDriver    = (*Driver)(nil)
 	_ contract.QuickstartMetaDriver  = (*Driver)(nil)
 	_ contract.MCPFormatDriver       = (*Driver)(nil)
+	_ contract.AutoCompactDriver     = (*Driver)(nil)
+	_ contract.LifecycleSpecDriver   = (*Driver)(nil)
 )
 
 // New returns a new Codex CLI driver instance.
@@ -33,11 +35,13 @@ func (*Driver) OfficialEndpoints() []string {
 	return []string{
 		"https://api.openai.com/v1",
 		"https://chatgpt.com/backend-api/codex",
+		"https://us.api.openai.com/v1",
+		"https://eu.api.openai.com/v1",
 	}
 }
 
 func (*Driver) EnvKeyNames() []string {
-	return []string{"OPENAI_API_KEY"}
+	return []string{"OPENAI_API_KEY", "CODEX_API_KEY"}
 }
 
 func (*Driver) AuthHintKeys() []string {
@@ -47,6 +51,7 @@ func (*Driver) AuthHintKeys() []string {
 		"chatgpt_base_url",
 		"OPENAI_BASE_URL",
 		"OPENAI_API_KEY",
+		"CODEX_API_KEY",
 		"auth_mode",
 		"requires_openai_auth",
 		"env_key",
@@ -84,7 +89,7 @@ func (*Driver) ReleaseChannel() contract.ReleaseChannelSpec {
 }
 
 func (*Driver) PrimaryProtocol() string      { return "openai_responses" }
-func (*Driver) SupportedProtocols() []string { return []string{"openai_responses", "openai_chat"} }
+func (*Driver) SupportedProtocols() []string { return []string{"openai_responses"} }
 func (*Driver) GatewayPathPrefix() string    { return "/proxy/codex" }
 
 func (*Driver) WireProtocol() contract.WireProtocolDescriptor {
@@ -93,7 +98,7 @@ func (*Driver) WireProtocol() contract.WireProtocolDescriptor {
 		Label:             "OpenAI Responses",
 		WirePath:          "/v1/responses",
 		AllowVendorRefine: true,
-		AllowChatFallback: true,
+		AllowChatFallback: false,
 	}
 }
 
@@ -131,3 +136,34 @@ func (*Driver) QuickstartSpec() contract.QuickstartCapability {
 
 func (*Driver) MCPConfigFormat() string { return "toml" }
 func (*Driver) MCPTopKey() string       { return "mcp_servers" }
+
+func (*Driver) AutoCompactSpec() contract.AutoCompactSpec {
+	return contract.AutoCompactSpec{
+		Supported:       true,
+		StorageKind:     contract.AutoCompactStorageConfigFile,
+		KeyName:         "model_auto_compact_token_limit",
+		FormatKind:      "tokens_int",
+		Placeholder:     "180000",
+		DefaultLabelKey: "t_agents_compact_default_codex",
+		NoteKey:         "t_agents_compact_note_codex_cap",
+		Presets: []contract.AutoCompactPreset{
+			{ID: "default", Value: "", LabelKey: "t_agents_compact_preset_codex_default", HintKey: "t_agents_compact_hint_codex_default"},
+			{ID: "fast", Value: "128000", LabelKey: "t_agents_compact_preset_codex_fast", HintKey: "t_agents_compact_hint_codex_fast"},
+			{ID: "balanced", Value: "180000", LabelKey: "t_agents_compact_preset_codex_balanced", HintKey: "t_agents_compact_hint_codex_balanced", Recommended: true},
+			{ID: "deep", Value: "300000", LabelKey: "t_agents_compact_preset_codex_deep", HintKey: "t_agents_compact_hint_codex_deep"},
+		},
+	}
+}
+
+func (*Driver) UninstallSpec() contract.UninstallSpec {
+	return contract.UninstallSpec{
+		NPMPackages:         []string{"@openai/codex"},
+		PNPMPackages:        []string{"@openai/codex"},
+		BunPackages:         []string{"@openai/codex"},
+		WingetIDs:           []string{"OpenAI.Codex"},
+		BrewCasks:           []string{"codex"},
+		NativeLayoutKind:    "codex",
+		ExclusiveConfigDirs: []string{"home:.codex"},
+		SiblingAgentIDs:     []string{"codex_desktop"},
+	}
+}

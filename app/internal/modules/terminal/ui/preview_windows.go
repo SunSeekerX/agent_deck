@@ -27,6 +27,7 @@ type previewPTY struct {
 	replaceEnv   bool
 	preview      *terminalOutputPreview
 	onWrite      func([]byte)
+	cleanupSeed  func()
 	outFilter    termkit.ConPTYOutputFilter
 	readOverflow []byte
 	closed       bool
@@ -170,6 +171,15 @@ func (c *previewPTY) rootPID() int {
 	return c.pid
 }
 
+func (c *previewPTY) WriteControlReply(b []byte) error {
+	c.start()
+	if c.err != nil {
+		return c.err
+	}
+	_, err := termkit.WriteAllChunked(c.pty, b, termkit.DefaultPTYWriteChunkBytes)
+	return err
+}
+
 func (c *previewPTY) Write(b []byte) (int, error) {
 	c.start()
 	if c.err != nil {
@@ -197,6 +207,9 @@ func (c *previewPTY) Resize(cols, rows int) error {
 
 func (c *previewPTY) Close() error {
 	c.closeOnce.Do(func() {
+		if c.cleanupSeed != nil {
+			c.cleanupSeed()
+		}
 		c.mu.Lock()
 		c.closed = true
 		pty := c.pty
@@ -275,12 +288,23 @@ func attachTerminalManagedConn(opts *terminal.Options, pane *terminalPane, cfg m
 			Env:     env,
 		}
 		p := &previewPTY{
-			opts:       pOpts,
-			replaceEnv: len(env) > 0,
-			preview:    preview,
+			cleanupSeed: pane.currentSeedCleanup(),
+			opts:        pOpts,
+			replaceEnv:  len(env) > 0,
+			preview:     preview,
 			onWrite: func(b []byte) {
 				if pane != nil && termkit.ShouldClearPromptReadyOnWrite(b) {
 					pane.psPromptReady.Store(false)
+				}
+				if cfg.OnInputWrite != nil && len(b) > 0 {
+					activeMu.Lock()
+					cur := activePTY
+					activeMu.Unlock()
+					pid := 0
+					if cur != nil {
+						pid = cur.rootPID()
+					}
+					cfg.OnInputWrite(b, pid)
 				}
 			},
 			cols: max(1, cols),
@@ -296,7 +320,12 @@ func attachTerminalManagedConn(opts *terminal.Options, pane *terminalPane, cfg m
 		activeMu.Lock()
 		activePTY = p
 		activeMu.Unlock()
-		return p, func() int { return int(p.code.Load()) }, nil
+		return p, func() int {
+			if p.cleanupSeed != nil {
+				p.cleanupSeed()
+			}
+			return int(p.code.Load())
+		}, nil
 	}
 
 	rconn := termkit.NewReconnectableConn(termkit.ReconnectableOptions{
@@ -305,9 +334,13 @@ func attachTerminalManagedConn(opts *terminal.Options, pane *terminalPane, cfg m
 		WaitForInitialResize: 250 * time.Millisecond,
 		Spawn:                spawnFn,
 		DisableKeepAlive:     cfg.DisableKeepAlive,
-		OnProcessExit:        cfg.OnProcessExit,
-		FormatExitBanner:     cfg.FormatExitBanner,
-		OnReadOnlyBlocked:    cfg.OnReadOnlyBlocked,
+		OnProcessExit: func(code int) {
+			if cfg.OnProcessExit != nil {
+				cfg.OnProcessExit(code)
+			}
+		},
+		FormatExitBanner:  cfg.FormatExitBanner,
+		OnReadOnlyBlocked: cfg.OnReadOnlyBlocked,
 	})
 	if cfg.Sniffer != nil {
 		rconn.SetSniffer(cfg.Sniffer)

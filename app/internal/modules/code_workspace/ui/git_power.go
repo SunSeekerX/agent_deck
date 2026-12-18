@@ -922,10 +922,17 @@ func (m *Module) renderFileGitHistoryModal(p uikit.Palette) {
 										return
 									}
 									if bk.diffPtr != nil {
-										diffHost := ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Direction(ui.LeftToRight)
-										uikit.AttachDiffFont(bk.diffPtr, p, -0.5, diffHost)
-										diffHost.Children(func() {
-											editor.DiffView(bk.diffPtr).Key("git-fh-diff-"+bk.selSHA).Style(s.Grow(1), s.Width(s.Fill))
+										ui.Row().Unselectable().Style(
+											s.Width(s.Fill), s.NoShrink(true), s.Padding(5, 10), s.Gap(6),
+											s.Align(s.Center), s.Background(p.SurfaceSub.Alpha(0.5)),
+											s.BorderColor(p.Divider), s.BorderWidth(0, 0, 1, 0),
+										).Children(func() {
+											ui.Spacer()
+											uikit.RenderDiffHunkNav(bk.diffPtr, p, "git-fh")
+										})
+										uikit.RenderDiffWithMinimap(bk.diffPtr, p, uikit.DiffMinimapOptions{
+											Key:        "git-fh-diff-" + bk.selSHA,
+											FontOffset: -0.5,
 										})
 									}
 								})

@@ -2135,6 +2135,8 @@ func terminalKeyActionLabel(action string) string {
 		return i18n.T("t_terminal_kb_act_clear_screen")
 	case termkit.KeyActionSearch:
 		return i18n.T("t_terminal_kb_act_search")
+	case termkit.KeyActionSearchCommandHistory:
+		return i18n.T("t_term_kb_search_command_history")
 	case termkit.KeyActionCopyAll:
 		return i18n.T("t_terminal_kb_act_copy_all")
 	case termkit.KeyActionToggleGrid:

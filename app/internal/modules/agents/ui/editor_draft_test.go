@@ -117,6 +117,12 @@ func TestEditorDraftMountedSourceSynchronizesBasicFields(t *testing.T) {
 	p := uikit.PaletteFor(false)
 	tt := ui.NewTester(func() { m.renderEditorDrawer(p) }, 1280, 850)
 	tt.Advance(350 * time.Millisecond)
+	if m.privacyMask() {
+		if err := tt.Click(i18n.T("t_privacy_action_reveal_edit")); err != nil {
+			t.Fatalf("click reveal-edit failed: %v", err)
+		}
+		tt.Frame()
+	}
 	m.editorDrawer.EditBuf.Set(strings.Replace(m.editorDrawer.EditBuf.String(), `model = "old"`, `model = "source-latest"`, 1))
 	tt.Frame()
 	if m.editorDrawer.Model != "source-latest" {

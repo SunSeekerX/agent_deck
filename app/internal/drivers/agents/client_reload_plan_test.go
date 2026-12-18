@@ -98,8 +98,8 @@ func TestClientReloadProcessIdentityIncludesEnvironment(t *testing.T) {
 	ubuntu := testWSLEnv()
 	debian := ubuntu
 	debian.ID, debian.Distro, debian.HomeDir = "wsl:Debian:demo", "Debian", `\\wsl.localhost\Debian\home\demo`
-	probe := ClientReloadEnv{ReadCodexDaemon: func(env envscan.Environment, _ []ProcessRecord) (*DaemonPIDRecord, error) {
-		return &DaemonPIDRecord{PID: 100, StartedAt: now.Add(-time.Hour), Alive: true, IsWSL: env.Kind == envscan.KindWSL}, nil
+	probe := ClientReloadEnv{ReadCodexDaemon: func(req ClientReloadRequest, _ []ProcessRecord) (*DaemonPIDRecord, error) {
+		return &DaemonPIDRecord{PID: 100, StartedAt: now.Add(-time.Hour), Alive: true, IsWSL: req.Env.Kind == envscan.KindWSL}, nil
 	}}
 	var plans []ClientReloadPlan
 	for _, env := range []envscan.Environment{testWinEnv(), ubuntu, debian} {
@@ -132,7 +132,7 @@ func TestClientReloadNewerDaemonSnapshotReplacesOldIdentity(t *testing.T) {
 	makePlan := func(pid int, observed time.Time) ClientReloadPlan {
 		return EvaluateClientReloadWithEnv(request, ClientReloadEnv{
 			Now: func() time.Time { return observed },
-			ReadCodexDaemon: func(envscan.Environment, []ProcessRecord) (*DaemonPIDRecord, error) {
+			ReadCodexDaemon: func(ClientReloadRequest, []ProcessRecord) (*DaemonPIDRecord, error) {
 				return &DaemonPIDRecord{PID: pid, Alive: true, IsWSL: true, StartedAt: now.Add(-time.Hour), BootID: "boot", StartTicks: uint64(pid)}, nil
 			},
 		})

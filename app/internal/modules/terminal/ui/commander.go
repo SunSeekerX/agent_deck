@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -2599,4 +2600,302 @@ func (m *Module) closeTopTerminalCommanderModal() bool {
 	default:
 		return false
 	}
+}
+
+func normalizeOccupancyDirKey(rawPath, fallbackDistro string) string {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return ""
+	}
+	if distro, unixPath, ok := envscan.ToWSLUnixPath(trimmed); ok {
+		if winPath, wok := termkit.WSLToWindowsPath(unixPath); wok {
+			return strings.TrimRight(strings.ToLower(strings.ReplaceAll(filepath.Clean(winPath), `\`, "/")), "/")
+		}
+		uClean := strings.TrimRight(unixPath, "/")
+		if uClean == "" {
+			uClean = "/"
+		}
+		return "//wsl.localhost/" + strings.ToLower(strings.TrimSpace(distro)) + uClean
+	}
+	if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") {
+		if winPath, wok := termkit.WSLToWindowsPath(trimmed); wok {
+			return strings.TrimRight(strings.ToLower(strings.ReplaceAll(filepath.Clean(winPath), `\`, "/")), "/")
+		}
+		uClean := strings.TrimRight(trimmed, "/")
+		if uClean == "" {
+			uClean = "/"
+		}
+		if d := strings.ToLower(strings.TrimSpace(fallbackDistro)); d != "" {
+			return "//wsl.localhost/" + d + uClean
+		}
+		return uClean
+	}
+	return strings.TrimRight(strings.ToLower(strings.ReplaceAll(filepath.Clean(trimmed), `\`, "/")), "/")
+}
+
+func isOccupancyKeyWithinTarget(candKey, targetKey string) bool {
+	if candKey == "" || targetKey == "" {
+		return false
+	}
+	if candKey == targetKey {
+		return true
+	}
+	return strings.HasPrefix(candKey, targetKey+"/")
+}
+
+type occupiedPaneHit struct {
+	paneID string
+	pane   *terminalPane
+	dir    string
+}
+
+func orderedTerminalPaneIDs(s *terminalSession) []string {
+	if s == nil || len(s.Panes) == 0 {
+		return nil
+	}
+	var ids []string
+	seen := make(map[string]bool, len(s.Panes))
+	if s.Root != nil {
+		for _, id := range s.Root.PaneIDs() {
+			if s.Panes[id] != nil && !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+	}
+	if len(ids) < len(s.Panes) {
+		extra := make([]string, 0, len(s.Panes)-len(ids))
+		for id, p := range s.Panes {
+			if p != nil && !seen[id] {
+				extra = append(extra, id)
+			}
+		}
+		sort.Strings(extra)
+		ids = append(ids, extra...)
+	}
+	return ids
+}
+
+// effectiveTerminalPaneLiveDir 严格以窗格实时当前目录（Sniffer OSC 7 historyDir / Term.Dir / WorkDir）为唯一真源；
+// 若终端已通过 cd 切换到其他项目，绝不回退匹配冻结在启动时的 Spec.DisplayDir / Spec.Dir 或 ProjectID（#14）。
+func (m *Module) effectiveTerminalPaneLiveDir(s *terminalSession, p *terminalPane) (dir string, distro string) {
+	if p == nil {
+		return "", ""
+	}
+	distro = strings.TrimSpace(p.Spec.Distro)
+	if distro == "" && s != nil {
+		distro = strings.TrimSpace(s.Env.Distro)
+	}
+	if hd := p.historyDir.Load(); hd != nil {
+		if live := strings.TrimSpace(*hd); live != "" {
+			return live, distro
+		}
+	}
+	if p.Term != nil {
+		if live := strings.TrimSpace(p.Term.Dir()); live != "" {
+			return live, distro
+		}
+	}
+	if wd := strings.TrimSpace(p.WorkDir); wd != "" {
+		return wd, distro
+	}
+	for _, initDir := range []string{p.Spec.DisplayDir, p.Spec.Dir} {
+		if d := strings.TrimSpace(initDir); d != "" {
+			return d, distro
+		}
+	}
+	if s != nil && s.ProjectID != "" {
+		if proj, _ := m.findProjectWorkspace(s.ProjectID); proj != nil {
+			if d := strings.TrimSpace(proj.WindowsDir); d != "" {
+				return d, proj.WSLDistro
+			}
+			if d := strings.TrimSpace(proj.WSLDir); d != "" {
+				return d, proj.WSLDistro
+			}
+		}
+	}
+	return "", distro
+}
+
+func occupiedPaneIdentity(hits []occupiedPaneHit) (string, []uint32) {
+	var sig strings.Builder
+	var pids []uint32
+	for _, h := range hits {
+		pid := 0
+		if h.pane.RootPID != nil && !h.pane.Exited {
+			pid = h.pane.RootPID()
+		}
+		if pid > 0 {
+			pids = append(pids, uint32(pid))
+		}
+		fmt.Fprintf(&sig, "%s/%d/%p;", h.paneID, pid, h.pane)
+	}
+	return sig.String(), pids
+}
+
+func (m *Module) collectSessionOccupiedPanes(s *terminalSession, targetKey string) (hits []occupiedPaneHit, totalPanes int) {
+	if s == nil || targetKey == "" {
+		return nil, 0
+	}
+	paneIDs := orderedTerminalPaneIDs(s)
+	totalPanes = len(paneIDs)
+	for _, pid := range paneIDs {
+		p := s.Panes[pid]
+		if p == nil {
+			continue
+		}
+		effDir, distro := m.effectiveTerminalPaneLiveDir(s, p)
+		if effDir == "" {
+			continue
+		}
+		if ck := normalizeOccupancyDirKey(effDir, distro); isOccupancyKeyWithinTarget(ck, targetKey) {
+			hits = append(hits, occupiedPaneHit{
+				paneID: pid,
+				pane:   p,
+				dir:    effDir,
+			})
+		}
+	}
+	return hits, totalPanes
+}
+
+// ListOccupiedByDir 查询终端指挥塔（含主会话、撕离独立浮窗、Quake 下拉终端与常驻开发服务）中实时工作目录位于 dirPath 下的会话或分屏窗格。
+func (m *Module) ListOccupiedByDir(dirPath string) []host.OccupiedProjectItem {
+	targetKey := normalizeOccupancyDirKey(dirPath, "")
+	if targetKey == "" {
+		return nil
+	}
+	var out []host.OccupiedProjectItem
+	seenSess := make(map[string]bool)
+
+	appendTermSession := func(s *terminalSession) {
+		if s == nil || seenSess[s.ID] {
+			return
+		}
+		seenSess[s.ID] = true
+		hits, totalPanes := m.collectSessionOccupiedPanes(s, targetKey)
+		if len(hits) == 0 {
+			return
+		}
+		// 若全会话所有窗格均位于目标目录，按整会话列出；若仅部分分屏位于目标目录，按窗格粒度列出以免误杀其他目录分屏。
+		if len(hits) >= totalPanes {
+			sig, pids := occupiedPaneIdentity(hits)
+			out = append(out, host.OccupiedProjectItem{PaneSignature: sig, RootPIDs: pids,
+				ID:      "term:" + s.ID,
+				Title:   s.displayTitle(),
+				WorkDir: hits[0].dir,
+				Kind:    "terminal",
+				Running: s.hasRunningPane(),
+			})
+			return
+		}
+		sessTitle := s.displayTitle()
+		for _, h := range hits {
+			paneTitle := h.pane.displayTitle()
+			title := sessTitle
+			if paneTitle != "" && !strings.EqualFold(paneTitle, sessTitle) {
+				title = sessTitle + " · " + paneTitle
+			}
+			sig, pids := occupiedPaneIdentity([]occupiedPaneHit{h})
+			out = append(out, host.OccupiedProjectItem{PaneSignature: sig, RootPIDs: pids,
+				ID:      "pane:" + s.ID + ":" + h.paneID,
+				Title:   title,
+				WorkDir: h.dir,
+				Kind:    "terminal",
+				Running: h.pane.Running && !h.pane.Exited,
+			})
+		}
+	}
+
+	for _, s := range m.ws.Sessions {
+		appendTermSession(s)
+	}
+	if m.ws.Quake.Session != nil {
+		appendTermSession(m.ws.Quake.Session)
+	}
+	if len(m.ws.TearOutWindows) > 0 {
+		tearIDs := make([]string, 0, len(m.ws.TearOutWindows))
+		for id := range m.ws.TearOutWindows {
+			tearIDs = append(tearIDs, id)
+		}
+		sort.Strings(tearIDs)
+		for _, id := range tearIDs {
+			if entry := m.ws.TearOutWindows[id]; entry != nil && entry.Session != nil {
+				appendTermSession(entry.Session)
+			}
+		}
+	}
+
+	for _, s := range m.ws.ServiceSessions {
+		if s == nil {
+			continue
+		}
+		hits, _ := m.collectSessionOccupiedPanes(s, targetKey)
+		if len(hits) > 0 {
+			sig, pids := occupiedPaneIdentity(hits)
+			out = append(out, host.OccupiedProjectItem{PaneSignature: sig, RootPIDs: pids,
+				ID:      "svc:" + s.ID,
+				Title:   s.displayTitle(),
+				WorkDir: hits[0].dir,
+				Kind:    "service",
+				Running: s.hasRunningPane(),
+			})
+		}
+	}
+	return out
+}
+
+// CloseOccupiedByID 按 ListOccupiedByDir 返回的条目标识关闭对应分屏窗格、终端会话（含 Quake 与独立浮窗）或常驻服务。
+func (m *Module) CloseOccupiedByID(id string) bool {
+	switch {
+	case strings.HasPrefix(id, "pane:"):
+		rest := strings.TrimPrefix(id, "pane:")
+		sessID, paneID, ok := strings.Cut(rest, ":")
+		if !ok || sessID == "" || paneID == "" {
+			return false
+		}
+		sess, _ := m.findSessionByIDAny(sessID)
+		if sess == nil || sess.Panes[paneID] == nil {
+			return false
+		}
+		isQuake := m.ws.Quake.Session == sess
+		m.CloseNativeTerminalPane(sessID, paneID)
+		if isQuake {
+			m.bumpQuake()
+		}
+		m.bumpSessionsAndChrome()
+		return true
+
+	case strings.HasPrefix(id, "term:"):
+		sessID := strings.TrimPrefix(id, "term:")
+		if m.ws.Quake.Session != nil && m.ws.Quake.Session.ID == sessID {
+			m.closeQuakeWindow()
+			m.bumpQuake()
+			m.bumpSessionsAndChrome()
+			return true
+		}
+		if m.ws.TearOutWindows[sessID] != nil {
+			m.CloseTerminalSession(sessID)
+			m.bumpSessionsAndChrome()
+			return true
+		}
+		for _, s := range m.ws.Sessions {
+			if s != nil && s.ID == sessID {
+				m.CloseTerminalSession(sessID)
+				m.bumpSessionsAndChrome()
+				return true
+			}
+		}
+
+	case strings.HasPrefix(id, "svc:"):
+		sessID := strings.TrimPrefix(id, "svc:")
+		for _, s := range m.ws.ServiceSessions {
+			if s != nil && s.ID == sessID {
+				m.CloseServiceSession(sessID)
+				m.bumpSessionsAndChrome()
+				return true
+			}
+		}
+	}
+	return false
 }

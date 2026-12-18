@@ -1,6 +1,10 @@
 package codews
 
-import "time"
+import (
+	"time"
+
+	termkit "agent_deck/internal/drivers/terminal/kit"
+)
 
 // LayoutMode 控制工作台右侧「源码阅读 + 开发终端」的排列方式
 type LayoutMode string
@@ -174,74 +178,111 @@ type ParseWorkspaceResult struct {
 	Warnings      []string
 }
 
-// WorkspaceFolder 表示左侧工作区树中的一个项目根目录（可来自 .deck_ws.json / .code-workspace 或手动添加）
+// WorkspaceFolder 表示左侧工作区树中的一个项目根目录（可来自本地/WSL 目录、工作区文件或远程 SSH 挂载）
 type WorkspaceFolder struct {
 	ID            string `json:"id"`
 	Name          string `json:"name"`
 	Path          string `json:"path"`
-	Source        string `json:"source,omitempty"`        // manual | deck_workspace | vscode_workspace | imported
+	Source        string `json:"source,omitempty"`        // manual | deck_workspace | vscode_workspace | imported | ssh
 	WorkspaceFile string `json:"workspaceFile,omitempty"` // 来源工作区文件路径
+	HostID        string `json:"hostId,omitempty"`        // 远程 SSH 主机 ID（Source=="ssh"）
+	RemotePath    string `json:"remotePath,omitempty"`    // 远程 POSIX 根路径（Source=="ssh"）
 	Pinned        bool   `json:"pinned,omitempty"`
 	LastOpenedAt  string `json:"lastOpenedAt,omitempty"`
+}
+
+// CustomLSPServerConfig 描述用户自定义的外部 LSP 语言服务器启动规则。
+type CustomLSPServerConfig struct {
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Extensions []string `json:"extensions"`
+	Command    string   `json:"command"`
+	Args       []string `json:"args,omitempty"`
+	Enabled    bool     `json:"enabled"`
 }
 
 // CodeWorkspaceState 保存用户代码工作台的完整持久化状态，下次打开无缝恢复
 type SourceDraft struct {
 	Path           string    `json:"path"`
+	Untitled       bool      `json:"untitled,omitempty"`
 	Content        string    `json:"content"`
 	BaseContent    string    `json:"baseContent"`
 	LineEnding     string    `json:"lineEnding,omitempty"`
 	DiskLineEnding string    `json:"diskLineEnding,omitempty"`
+	Encoding       string    `json:"encoding,omitempty"`
+	DiskEncoding   string    `json:"diskEncoding,omitempty"`
+	CustomLang     string    `json:"customLang,omitempty"`
 	DiskLoaded     bool      `json:"diskLoaded"`
 	ModTime        time.Time `json:"modTime"`
 	Size           int64     `json:"size"`
 }
 
 type CodeWorkspaceState struct {
-	SourceDrafts           []SourceDraft      `json:"sourceDrafts,omitempty"`
-	Version                int                `json:"version"`
-	ActiveWorkspaceFile    string             `json:"activeWorkspaceFile,omitempty"`
-	ActiveWorkspaceName    string             `json:"activeWorkspaceName,omitempty"`
-	RecentWorkspaces       []string           `json:"recentWorkspaces,omitempty"`
-	FolderSortMode         FolderSortMode     `json:"folderSortMode,omitempty"`
-	Folders                []WorkspaceFolder  `json:"folders,omitempty"`
-	ActiveFolderID         string             `json:"activeFolderId,omitempty"`
-	ActiveSubDir           string             `json:"activeSubDir,omitempty"`
-	ExpandedDirs           map[string]bool          `json:"expandedDirs,omitempty"`
-	ContainerFolders       map[string]bool          `json:"containerFolders,omitempty"`
-	ScopedSubDirs          map[string]bool          `json:"scopedSubDirs,omitempty"`
-	OpenFiles              []string                 `json:"openFiles,omitempty"`
-	ActiveFilePath         string             `json:"activeFilePath,omitempty"`
-	EditorTabMode          EditorTabMode      `json:"editorTabMode,omitempty"`          // horizontal | vertical
-	EditorTabRailWidth     float32            `json:"editorTabRailWidth,omitempty"`     // 左侧垂直标签栏宽度（默认 204）
-	AutoSaveMode           string             `json:"autoSaveMode,omitempty"`           // "" / "off"（默认关闭）| "onFocusChange" | "afterDelay"
-	DisableStickyScroll    bool               `json:"disableStickyScroll,omitempty"`    // false=默认开启编辑器 Sticky Scroll 吸顶上下文
-	DisableCompactFolders  bool               `json:"disableCompactFolders,omitempty"`  // false=默认开启资源管理器紧凑单子目录折叠
-	DisableAutoReveal      bool               `json:"disableAutoReveal,omitempty"`      // false=默认开启打开文件自动跟随定位
-	DisablePreviewTabs     bool               `json:"disablePreviewTabs,omitempty"`     // false=默认开启单击预览标签（斜体复用）
-	TrimTrailingOnSave     bool               `json:"trimTrailingOnSave,omitempty"`     // 保存时自动去除行尾空白
-	InsertNewlineOnSave    bool               `json:"insertNewlineOnSave,omitempty"`    // 保存时自动确保末尾换行
-	PinnedFiles            []string           `json:"pinnedFiles,omitempty"`            // 固定的代码标签文件路径
-	SplitEditorMode        string             `json:"splitEditorMode,omitempty"`        // ""（单栏）| "horizontal"（左右分栏）| "vertical"（上下分栏）
-	SplitEditorPercent     float32            `json:"splitEditorPercent,omitempty"`     // 双栏分屏比例 15..85（默认 50）
-	SecondaryFilePath      string             `json:"secondaryFilePath,omitempty"`      // 副分栏打开的文件路径
-	LayoutMode             LayoutMode         `json:"layoutMode,omitempty"`
-	SidebarWidth           float32            `json:"sidebarWidth,omitempty"`
-	SplitPercent           float32            `json:"splitPercent,omitempty"`
-	BentoRightSplitPercent float32            `json:"bentoRightSplitPercent,omitempty"` // 便当模式右侧「上 WSL / 下 Win」分屏比例
-	StageDockCollapsed     bool               `json:"stageDockCollapsed,omitempty"`     // 主舞台模式右侧实时雷达胶囊栈是否收起
-	StripWidths            map[string]string  `json:"stripWidths,omitempty"`            // 横向流每列宽度 preset: narrow | normal | wide
-	Canvas                 SpatialCanvasState `json:"canvas,omitempty"`                 // 无限空间画布状态（多项目分区、窗口坐标、视角缩放）
-	Dock                   DockWorkspaceState `json:"dock,omitempty"`                   // 宽屏终端坞状态（上源码/叠放终端 + 下左垂直菜单与右无滚条横向终端）
-	StackStyle             StackStyle         `json:"stackStyle,omitempty"`             // 终端叠放视觉风格：cascade | vertical | spine
-	TerminalTarget         string             `json:"terminalTarget,omitempty"`         // win | wsl:<distro>
-	ShowAllTerminals       bool                     `json:"showAllTerminals,omitempty"`
-	ShowHiddenFiles        bool                     `json:"showHiddenFiles,omitempty"`
-	ShowGitDir             bool                     `json:"showGitDir,omitempty"`
-	ShowHiddenInitialized  bool                     `json:"showHiddenInitialized,omitempty"`
-	ScenePresets           []ScenePreset            `json:"scenePresets,omitempty"`
-	FolderTemplates        []FolderTermTemplate     `json:"folderTemplates,omitempty"`
-	SavedTerminals         []PersistedWorkspaceTerm `json:"savedTerminals,omitempty"`
+	SourceDrafts              []SourceDraft            `json:"sourceDrafts,omitempty"`
+	Version                   int                      `json:"version"`
+	ActiveWorkspaceFile       string                   `json:"activeWorkspaceFile,omitempty"`
+	ActiveWorkspaceName       string                   `json:"activeWorkspaceName,omitempty"`
+	RecentWorkspaces          []string                 `json:"recentWorkspaces,omitempty"`
+	FolderSortMode            FolderSortMode           `json:"folderSortMode,omitempty"`
+	Folders                   []WorkspaceFolder        `json:"folders,omitempty"`
+	ActiveFolderID            string                   `json:"activeFolderId,omitempty"`
+	ActiveSubDir              string                   `json:"activeSubDir,omitempty"`
+	ExpandedDirs              map[string]bool          `json:"expandedDirs,omitempty"`
+	ContainerFolders          map[string]bool          `json:"containerFolders,omitempty"`
+	ScopedSubDirs             map[string]bool          `json:"scopedSubDirs,omitempty"`
+	OpenFiles                 []string                 `json:"openFiles,omitempty"`
+	RecentFiles               []string                 `json:"recentFiles,omitempty"`
+	Bookmarks                 map[string][]int         `json:"bookmarks,omitempty"`
+	ActiveFilePath            string                   `json:"activeFilePath,omitempty"`
+	EditorTabMode             EditorTabMode            `json:"editorTabMode,omitempty"`             // horizontal | vertical
+	EditorTabRailWidth        float32                  `json:"editorTabRailWidth,omitempty"`        // 左侧垂直标签栏宽度（默认 204）
+	EditorLineNumbers         string                   `json:"editorLineNumbers,omitempty"`         // "" / "on" | "relative" | "off"
+	EditorWhitespace          string                   `json:"editorWhitespace,omitempty"`          // "" / "selection" | "all" | "trailing" | "none"
+	EditorRulers              []int                    `json:"editorRulers,omitempty"`              // 标尺列，如 [80, 120]
+	EditorHideIndentGuides    bool                     `json:"editorHideIndentGuides,omitempty"`    // 隐藏缩进参考线
+	ZenModeActive             bool                     `json:"zenModeActive,omitempty"`             // 禅模式激活态持久化
+	ZenPrevLayout             LayoutMode               `json:"zenPrevLayout,omitempty"`             // 进入禅模式前的布局模式
+	ZenPrevSidebarCollapsed   bool                     `json:"zenPrevSidebarCollapsed,omitempty"`   // 进入禅模式前的侧栏折叠态
+	VimModeEnabled            bool                     `json:"vimModeEnabled,omitempty"`            // false=默认关闭，状态栏一键热切 Vim 键位模式
+	MultiCursorModifier       string                   `json:"multiCursorModifier,omitempty"`       // "" / "alt" | "cmd"
+	DisableEditorConfig       bool                     `json:"disableEditorConfig,omitempty"`       // false=默认自动读取 .editorconfig
+	DisableSnippets           bool                     `json:"disableSnippets,omitempty"`           // false=默认启用代码片段模板
+	DisableEmmet              bool                     `json:"disableEmmet,omitempty"`              // false=默认启用 Emmet 缩写展开
+	DisableLSP                bool                     `json:"disableLsp,omitempty"`                // false=默认自动激活已安装/本机可用 LSP
+	DisableInlayHints         bool                     `json:"disableInlayHints,omitempty"`         // false=默认展示 LSP Inlay Hints 内联类型/参数提示
+	LocalHistoryRetentionDays int                      `json:"localHistoryRetentionDays,omitempty"` // 本地历史保留天数（默认 30）
+	LocalHistoryMaxEntries    int                      `json:"localHistoryMaxEntries,omitempty"`    // 单文件最大本地历史版本数（默认 50）
+	CustomLSPServers          []CustomLSPServerConfig  `json:"customLspServers,omitempty"`          // 用户自定义 LSP 服务配置
+	AutoSaveMode              string                   `json:"autoSaveMode,omitempty"`              // "" / "off"（默认关闭）| "onFocusChange" | "afterDelay"
+	DisableStickyScroll       bool                     `json:"disableStickyScroll,omitempty"`       // false=默认开启编辑器 Sticky Scroll 吸顶上下文
+	DisableCompactFolders     bool                     `json:"disableCompactFolders,omitempty"`     // false=默认开启资源管理器紧凑单子目录折叠
+	DisableAutoReveal         bool                     `json:"disableAutoReveal,omitempty"`         // false=默认开启打开文件自动跟随定位
+	DisablePreviewTabs        bool                     `json:"disablePreviewTabs,omitempty"`        // false=默认开启单击预览标签（斜体复用）
+	TrimTrailingOnSave        bool                     `json:"trimTrailingOnSave,omitempty"`        // 保存时自动去除行尾空白
+	InsertNewlineOnSave       bool                     `json:"insertNewlineOnSave,omitempty"`       // 保存时自动确保末尾换行
+	PinnedFiles               []string                 `json:"pinnedFiles,omitempty"`               // 固定的代码标签文件路径
+	SplitEditorMode           string                   `json:"splitEditorMode,omitempty"`           // ""（单栏）| "horizontal"（左右分栏）| "vertical"（上下分栏）
+	SplitEditorPercent        float32                  `json:"splitEditorPercent,omitempty"`        // 双栏分屏比例 15..85（默认 50）
+	SecondaryFilePath         string                   `json:"secondaryFilePath,omitempty"`         // 副分栏打开的文件路径
+	LayoutMode                LayoutMode               `json:"layoutMode,omitempty"`
+	WorkbenchLayout           LayoutMode               `json:"workbenchLayout,omitempty"` // 进入项目终端前的工作台布局
+	SidebarWidth              float32                  `json:"sidebarWidth,omitempty"`
+	SplitPercent              float32                  `json:"splitPercent,omitempty"`
+	BentoRightSplitPercent    float32                  `json:"bentoRightSplitPercent,omitempty"` // 便当模式右侧「上 WSL / 下 Win」分屏比例
+	StageDockCollapsed        bool                     `json:"stageDockCollapsed,omitempty"`     // 主舞台模式右侧实时雷达胶囊栈是否收起
+	StripWidths               map[string]string        `json:"stripWidths,omitempty"`            // 横向流每列宽度 preset: narrow | normal | wide
+	Canvas                    SpatialCanvasState       `json:"canvas,omitempty"`                 // 无限空间画布状态（多项目分区、窗口坐标、视角缩放）
+	Dock                      DockWorkspaceState       `json:"dock,omitempty"`                   // 宽屏终端坞状态（上源码/叠放终端 + 下左垂直菜单与右无滚条横向终端）
+	StackStyle                StackStyle               `json:"stackStyle,omitempty"`             // 终端叠放视觉风格：cascade | vertical | spine
+	TerminalTarget            string                   `json:"terminalTarget,omitempty"`         // win | wsl:<distro>
+	ShowAllTerminals          bool                     `json:"showAllTerminals,omitempty"`
+	ShowHiddenFiles           bool                     `json:"showHiddenFiles,omitempty"`
+	ShowGitDir                bool                     `json:"showGitDir,omitempty"`
+	ShowHiddenInitialized     bool                     `json:"showHiddenInitialized,omitempty"`
+	ScenePresets              []ScenePreset            `json:"scenePresets,omitempty"`
+	FolderTemplates           []FolderTermTemplate     `json:"folderTemplates,omitempty"`
+	SavedTerminals            []PersistedWorkspaceTerm `json:"savedTerminals,omitempty"`
+	WorkspaceActiveTerms      map[string]string        `json:"workspaceActiveTerms,omitempty"`
 }
 
 // FolderTermTemplateItem 描述单目录多终端编排模板中的单个终端角色条目。
@@ -251,7 +292,7 @@ type FolderTermTemplateItem struct {
 	Target     string `json:"target,omitempty"`     // win | wsl | wsl:<distro>
 	SubDir     string `json:"subDir,omitempty"`     // 相对项目根目录的子目录路径（空表示根目录）
 	Command    string `json:"command,omitempty"`    // 可选自定义启动命令
-	DockZone   string `json:"dockZone,omitempty"`   // "" | "top" | "bottom"
+	DockZone   string `json:"dockZone,omitempty"`   // "" | "top" | "top:<idx>" | "bottom" | "bottom:<idx>"
 	StackGroup string `json:"stackGroup,omitempty"` // 可选画布叠放组
 }
 
@@ -264,26 +305,63 @@ type FolderTermTemplate struct {
 	Items      []FolderTermTemplateItem `json:"items,omitempty"`
 }
 
-// PersistedWorkspaceTerm 描述工作台退出时落盘的终端快照（供重启前台即启 + 后台懒启动恢复）。
+// WorkspacePaneLaunch contains no environment values or profile arguments.
+type WorkspacePaneLaunch struct {
+	ProfileHash     string `json:"profileHash,omitempty"`
+	Target          string `json:"target,omitempty"`
+	User            string `json:"user,omitempty"`
+	Running         bool   `json:"running,omitempty"`
+	ManualOnly      bool   `json:"manualOnly,omitempty"`
+	Elevated        bool   `json:"elevated,omitempty"`
+	SanitizeEnv     bool   `json:"sanitizeEnv,omitempty"`
+	SanitizeAgentID string `json:"sanitizeAgentId,omitempty"`
+	StrictWorkDir   bool   `json:"strictWorkDir,omitempty"`
+	ExitOnComplete  bool   `json:"exitOnComplete,omitempty"`
+	ShellScrub      bool   `json:"shellScrub,omitempty"`
+}
+
+// PersistedWorkspacePane 记录工作台多终端会话内单个分屏窗格的独立 Profile、目录与窗口历史。
+type PersistedWorkspacePane struct {
+	Launch         *WorkspacePaneLaunch `json:"launch,omitempty"`
+	PaneID         string               `json:"paneId,omitempty"`
+	ProfileID      string               `json:"profileId,omitempty"`
+	Program        string               `json:"program,omitempty"`
+	WorkDir        string               `json:"workDir,omitempty"`
+	Title          string               `json:"title,omitempty"`
+	Command        string               `json:"command,omitempty"`
+	Elevated       bool                 `json:"elevated,omitempty"`
+	RestoredTail   []string             `json:"restoredTail,omitempty"`
+	RecentCommands []string             `json:"recentCommands,omitempty"`
+}
+
+// PersistedWorkspaceTerm 描述单个工作台终端卡片（及其内部分屏拓扑）的持久化恢复快照。
 type PersistedWorkspaceTerm struct {
-	SessionID    string   `json:"sessionId,omitempty"`
-	FolderID     string   `json:"folderId,omitempty"`
-	FolderPath   string   `json:"folderPath,omitempty"`
-	WorkDir      string   `json:"workDir,omitempty"`
-	Title        string   `json:"title,omitempty"`
-	CustomTitle  string   `json:"customTitle,omitempty"`
-	AgentID      string   `json:"agentId,omitempty"`
-	Target       string   `json:"target,omitempty"`
-	Command      string   `json:"command,omitempty"`
-	ProfileID    string   `json:"profileId,omitempty"`
-	DockZone     string   `json:"dockZone,omitempty"`
-	StackGroup   string   `json:"stackGroup,omitempty"`
-	CanvasX      float32  `json:"canvasX,omitempty"`
-	CanvasY      float32  `json:"canvasY,omitempty"`
-	CanvasW      float32  `json:"canvasW,omitempty"`
-	CanvasH      float32  `json:"canvasH,omitempty"`
-	WasActive    bool     `json:"wasActive,omitempty"`
-	RestoredTail []string `json:"restoredTail,omitempty"`
+	Launch          *WorkspacePaneLaunch     `json:"launch,omitempty"`
+	WorkspaceID     string                   `json:"workspaceId,omitempty"`
+	SessionID       string                   `json:"sessionId,omitempty"`
+	FolderID        string                   `json:"folderId,omitempty"`
+	FolderPath      string                   `json:"folderPath,omitempty"`
+	WorkDir         string                   `json:"workDir,omitempty"`
+	Title           string                   `json:"title,omitempty"`
+	CustomTitle     string                   `json:"customTitle,omitempty"`
+	AgentID         string                   `json:"agentId,omitempty"`
+	Target          string                   `json:"target,omitempty"`
+	Command         string                   `json:"command,omitempty"`
+	ProfileID       string                   `json:"profileId,omitempty"`
+	Program         string                   `json:"program,omitempty"`
+	DockZone        string                   `json:"dockZone,omitempty"` // "" | "top" | "top:<idx>" | "bottom" | "bottom:<idx>"
+	StackGroup      string                   `json:"stackGroup,omitempty"`
+	CanvasX         float32                  `json:"canvasX,omitempty"`
+	CanvasY         float32                  `json:"canvasY,omitempty"`
+	CanvasW         float32                  `json:"canvasW,omitempty"`
+	CanvasH         float32                  `json:"canvasH,omitempty"`
+	WasActive       bool                     `json:"wasActive,omitempty"`
+	ManualStartOnly bool                     `json:"manualStartOnly,omitempty"`
+	RestoredTail    []string                 `json:"restoredTail,omitempty"`
+	RecentCommands  []string                 `json:"recentCommands,omitempty"`
+	ActivePaneID    string                   `json:"activePaneId,omitempty"`
+	SplitRoot       *termkit.SplitNode       `json:"splitRoot,omitempty"`
+	Panes           []PersistedWorkspacePane `json:"panes,omitempty"`
 }
 
 // SceneTermSpec 记录工作台场景快照中单个终端卡片的目录、Agent、目标环境及空间坐标/Dock 槽位
@@ -297,7 +375,7 @@ type SceneTermSpec struct {
 	Y          float32 `json:"y,omitempty"`
 	W          float32 `json:"w,omitempty"`
 	H          float32 `json:"h,omitempty"`
-	DockZone   string  `json:"dockZone,omitempty"` // "" | "top" | "top:<idx>" | "bottom"
+	DockZone   string  `json:"dockZone,omitempty"` // "" | "top" | "top:<idx>" | "bottom" | "bottom:<idx>"
 }
 
 // ScenePreset 描述工作台可一键保存与恢复的完整布局与终端编排场景快照
@@ -315,12 +393,13 @@ type ScenePreset struct {
 
 // DirEntry 描述文件树单层懒加载返回的子项
 type DirEntry struct {
-	Name   string
-	Path   string
-	IsDir  bool
-	Size   int64
-	Ext    string
-	Hidden bool
+	Name      string
+	Path      string
+	Size      int64
+	ModTimeNS int64
+	Ext       string
+	IsDir     bool
+	Hidden    bool
 }
 
 // DirMeta 描述单层目录读取时顺带采集的项目特征元数据（零额外系统调用）
@@ -349,11 +428,14 @@ type ProjectQuickCommand struct {
 
 // TextFileReadResult 描述安全读取源码文件的结果
 type TextFileReadResult struct {
-	Content  string
-	Size     int64
-	ModTime  time.Time
-	TooLarge bool
-	IsBinary bool
+	Content          string
+	Encoding         string // 规范化编码 ID，如 utf-8 / utf-8-bom / gb18030 / gbk / utf-16le / utf-16be
+	Size             int64
+	ModTime          time.Time
+	TooLarge         bool
+	IsBinary         bool
+	TruncatedPreview bool
+	PreviewMode      string // "" | "head" | "tail"
 }
 
 // DefaultState 返回默认采用「便当三联作战台」的工作台初始状态
@@ -413,6 +495,22 @@ func (s *CodeWorkspaceState) Normalize() {
 	if s.ScopedSubDirs == nil {
 		s.ScopedSubDirs = map[string]bool{}
 	}
+	if s.Bookmarks == nil {
+		s.Bookmarks = map[string][]int{}
+	}
+	switch s.EditorLineNumbers {
+	case "", "on", "relative", "off":
+	default:
+		s.EditorLineNumbers = ""
+	}
+	switch s.EditorWhitespace {
+	case "", "selection", "all", "trailing", "none", "boundary":
+	default:
+		s.EditorWhitespace = ""
+	}
+	if len(s.RecentFiles) > 50 {
+		s.RecentFiles = s.RecentFiles[:50]
+	}
 	if s.StripWidths == nil {
 		s.StripWidths = map[string]string{}
 	}
@@ -420,6 +518,11 @@ func (s *CodeWorkspaceState) Normalize() {
 	case LayoutBento, LayoutCanvas, LayoutStrip, LayoutStage, LayoutMatrix, LayoutDock, LayoutSplitH, LayoutSplitV, LayoutCodeOnly, LayoutTermOnly:
 	default:
 		s.LayoutMode = LayoutBento
+	}
+	switch s.WorkbenchLayout {
+	case LayoutBento, LayoutCanvas, LayoutStrip, LayoutStage, LayoutMatrix, LayoutDock, LayoutSplitH, LayoutSplitV, LayoutCodeOnly:
+	default:
+		s.WorkbenchLayout = ""
 	}
 	switch s.EditorTabMode {
 	case EditorTabHorizontal, EditorTabVertical:
@@ -512,6 +615,19 @@ func (s *CodeWorkspaceState) Normalize() {
 	}
 	if s.TerminalTarget == "" {
 		s.TerminalTarget = "win"
+	}
+	if s.MultiCursorModifier != "cmd" {
+		s.MultiCursorModifier = "alt"
+	}
+	if s.LocalHistoryRetentionDays <= 0 {
+		s.LocalHistoryRetentionDays = 30
+	} else if s.LocalHistoryRetentionDays > 3650 {
+		s.LocalHistoryRetentionDays = 3650
+	}
+	if s.LocalHistoryMaxEntries <= 0 {
+		s.LocalHistoryMaxEntries = 50
+	} else if s.LocalHistoryMaxEntries > 500 {
+		s.LocalHistoryMaxEntries = 500
 	}
 	if len(s.ScenePresets) > 0 {
 		valid := make([]ScenePreset, 0, len(s.ScenePresets))

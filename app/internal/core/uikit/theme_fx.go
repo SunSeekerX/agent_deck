@@ -118,6 +118,15 @@ var (
 			Pose:         true,
 		}),
 	)
+	// EditorModalMotion keeps dense text at its final pixel size from the
+	// first frame. The backdrop enters independently and the dialog fades out.
+	EditorModalMotion = s.Of(
+		s.Exit(s.Opacity(0)),
+		ui.Animate(&ui.Transition{
+			Animation: ui.Animation{Duration: 100 * time.Millisecond, Ease: ui.EaseIn},
+			Opacity:   true,
+		}),
+	)
 )
 
 // TabIndicatorMotion 返回按作用域隔离的 Tab/大纲激活指示条共享元素弹簧滑翔属性。

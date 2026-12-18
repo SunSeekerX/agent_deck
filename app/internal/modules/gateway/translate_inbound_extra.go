@@ -59,9 +59,7 @@ func OpenAIChatToAnthropicReq(body []byte, targetModel string) ([]byte, error) {
 			appendMessage("user", blocks)
 		case "assistant":
 			var blocks []any
-			if rText := extractChatReasoningText(msg); rText != "" {
-				blocks = append(blocks, map[string]any{"type": "thinking", "thinking": rText})
-			}
+			// OpenAI Chat 历史 reasoning 无 Anthropic 加密 signature，直接发 thinking 块会被 Anthropic 400 拒绝，故不注入无签名 thinking 块。
 			blocks = append(blocks, convertOpenAIChatContentToAnthropicBlocks(msg["content"])...)
 			for _, rawTC := range asSlice(msg["tool_calls"]) {
 				tc := asMap(rawTC)
@@ -116,26 +114,32 @@ func OpenAIChatToAnthropicReq(body []byte, targetModel string) ([]byte, error) {
 		out["system"] = strings.Join(sysParts, "\n\n")
 	}
 
+	tc := mapOpenAIChatToolChoiceToAnthropic(req["tool_choice"])
+	forcedToolChoice := isForcedAnthropicToolChoice(tc)
 	thinkingEnabled := false
-	if effort := strings.ToLower(strings.TrimSpace(asString(req["reasoning_effort"]))); effort != "" {
-		var budget int64
-		switch effort {
-		case "low":
-			budget = 2048
-		case "medium":
-			budget = 8192
-		case "high", "xhigh", "max":
-			budget = 16384
-		}
-		if budget > 0 {
-			thinkingEnabled = true
-			if maxTokens <= budget {
-				maxTokens = budget + 4096
-				out["max_tokens"] = maxTokens
+	if !forcedToolChoice {
+		if effort := strings.ToLower(strings.TrimSpace(asString(req["reasoning_effort"]))); effort != "" {
+			var budget int64
+			switch effort {
+			case "minimal":
+				budget = 1024
+			case "low":
+				budget = 2048
+			case "medium":
+				budget = 8192
+			case "high", "xhigh", "max":
+				budget = 16384
 			}
-			out["thinking"] = map[string]any{
-				"type":          "enabled",
-				"budget_tokens": budget,
+			if budget > 0 {
+				thinkingEnabled = true
+				if maxTokens <= budget {
+					maxTokens = budget + 4096
+					out["max_tokens"] = maxTokens
+				}
+				out["thinking"] = map[string]any{
+					"type":          "enabled",
+					"budget_tokens": budget,
+				}
 			}
 		}
 	}
@@ -144,9 +148,9 @@ func OpenAIChatToAnthropicReq(body []byte, targetModel string) ([]byte, error) {
 		if v, ok := req["temperature"]; ok && v != nil {
 			out["temperature"] = v
 		}
-	}
-	if v, ok := req["top_p"]; ok && v != nil {
-		out["top_p"] = v
+		if v, ok := req["top_p"]; ok && v != nil {
+			out["top_p"] = v
+		}
 	}
 	if stop := req["stop"]; stop != nil {
 		switch s := stop.(type) {
@@ -197,7 +201,7 @@ func OpenAIChatToAnthropicReq(body []byte, targetModel string) ([]byte, error) {
 		}
 	}
 
-	if tc := mapOpenAIChatToolChoiceToAnthropic(req["tool_choice"]); tc != nil {
+	if tc != nil {
 		out["tool_choice"] = tc
 	}
 
@@ -476,14 +480,25 @@ func StreamAnthropicToOpenAIChat(upstream io.Reader, w http.ResponseWriter, flus
 		if u == nil {
 			return
 		}
-		if v, ok := asInt64(u["cache_read_input_tokens"]); ok && v > 0 {
+		baseIn := usage.InputTokens - usage.CacheReadTokens - usage.CacheWriteTokens
+		if baseIn < 0 {
+			baseIn = 0
+		}
+		hasInputOrCache := false
+		if v, ok := asInt64(u["cache_read_input_tokens"]); ok && v >= 0 {
 			usage.CacheReadTokens = v
+			hasInputOrCache = true
 		}
-		if v, ok := asInt64(u["cache_creation_input_tokens"]); ok && v > 0 {
+		if v, ok := asInt64(u["cache_creation_input_tokens"]); ok && v >= 0 {
 			usage.CacheWriteTokens = v
+			hasInputOrCache = true
 		}
-		if v, ok := asInt64(u["input_tokens"]); ok && v > 0 {
-			usage.InputTokens = v + usage.CacheReadTokens + usage.CacheWriteTokens
+		if v, ok := asInt64(u["input_tokens"]); ok && v >= 0 {
+			baseIn = v
+			hasInputOrCache = true
+		}
+		if hasInputOrCache {
+			usage.InputTokens = baseIn + usage.CacheReadTokens + usage.CacheWriteTokens
 		}
 		if v, ok := asInt64(u["output_tokens"]); ok && v > 0 {
 			usage.OutputTokens = v
@@ -701,12 +716,16 @@ func GeminiToAnthropicReq(body []byte, pathModel string, isStream bool) ([]byte,
 				continue
 			}
 			if asBool(part["thought"]) {
-				if t := asString(part["text"]); t != "" {
-					blk := map[string]any{"type": "thinking", "thinking": t}
-					if sig := asString(part["thoughtSignature"]); sig != "" {
-						blk["signature"] = sig
+				// Anthropic Messages API 要求请求历史中的 thinking 块必须带有效签名；无签名或 Gemini 思考块若无签名直接跳过避免 400。
+				sig := partThoughtSignature(part)
+				if sig != "" {
+					if t := asString(part["text"]); t != "" {
+						blocks = append(blocks, map[string]any{"type": "thinking", "thinking": t, "signature": sig})
+					} else if len(blocks) > 0 {
+						if prev := asMap(blocks[len(blocks)-1]); prev != nil && asString(prev["type"]) == "thinking" && asString(prev["signature"]) == "" {
+							prev["signature"] = sig
+						}
 					}
-					blocks = append(blocks, blk)
 				}
 				continue
 			}
@@ -761,7 +780,7 @@ func GeminiToAnthropicReq(body []byte, pathModel string, isStream bool) ([]byte,
 					"name":  name,
 					"input": asMapOrEmpty(fc["args"]),
 				}
-				if sig := asString(part["thoughtSignature"]); sig != "" {
+				if sig := partThoughtSignature(part); sig != "" {
 					blk["thought_signature"] = sig
 					rememberGeminiThoughtSignature(callID, name, asMapOrEmpty(fc["args"]), sig)
 				}
@@ -809,32 +828,67 @@ func GeminiToAnthropicReq(body []byte, pathModel string, isStream bool) ([]byte,
 		out["system"] = strings.Join(sysParts, "\n\n")
 	}
 
+	var anthToolChoice map[string]any
+	var allowedToolSet map[string]struct{}
+	if toolCfg := asMap(req["toolConfig"]); toolCfg != nil {
+		if fcc := asMap(toolCfg["functionCallingConfig"]); fcc != nil {
+			allowed := asSlice(fcc["allowedFunctionNames"])
+			if len(allowed) > 0 {
+				allowedToolSet = make(map[string]struct{}, len(allowed))
+				for _, rawName := range allowed {
+					if name := strings.TrimSpace(asString(rawName)); name != "" {
+						allowedToolSet[name] = struct{}{}
+					}
+				}
+			}
+			switch strings.ToUpper(asString(fcc["mode"])) {
+			case "AUTO", "VALIDATED":
+				// Gemini VALIDATED 模式允许自然语言回答或受白名单约束的函数调用，不强制调用工具也不关闭 thinking
+				anthToolChoice = map[string]any{"type": "auto"}
+			case "NONE":
+				anthToolChoice = map[string]any{"type": "none"}
+			case "ANY":
+				if len(allowedToolSet) == 1 {
+					for name := range allowedToolSet {
+						anthToolChoice = map[string]any{"type": "tool", "name": name}
+					}
+				} else {
+					anthToolChoice = map[string]any{"type": "any"}
+				}
+			}
+		}
+	}
+
 	thinkingEnabled := false
 	if genCfg := asMap(req["generationConfig"]); genCfg != nil {
 		if m, ok := asInt64(genCfg["maxOutputTokens"]); ok && m > 0 {
 			maxTokens = m
 		}
-		if tc := asMap(genCfg["thinkingConfig"]); tc != nil {
-			budget, _ := asInt64(tc["thinkingBudget"])
-			level := strings.ToLower(strings.TrimSpace(asString(tc["thinkingLevel"])))
-			if budget == 0 && level != "" {
-				switch level {
-				case "low":
-					budget = 2048
-				case "medium":
-					budget = 8192
-				default:
-					budget = 16384
+		if !isForcedAnthropicToolChoice(anthToolChoice) {
+			if tc := asMap(genCfg["thinkingConfig"]); tc != nil {
+				budget, _ := asInt64(tc["thinkingBudget"])
+				level := strings.ToLower(strings.TrimSpace(asString(tc["thinkingLevel"])))
+				if budget == 0 && level != "" {
+					switch level {
+					case "minimal":
+						budget = 1024
+					case "low":
+						budget = 2048
+					case "medium":
+						budget = 8192
+					case "high", "xhigh", "max":
+						budget = 16384
+					}
 				}
-			}
-			if budget > 0 {
-				thinkingEnabled = true
-				if maxTokens <= budget {
-					maxTokens = budget + 4096
-				}
-				out["thinking"] = map[string]any{
-					"type":          "enabled",
-					"budget_tokens": budget,
+				if budget > 0 {
+					thinkingEnabled = true
+					if maxTokens <= budget {
+						maxTokens = budget + 4096
+					}
+					out["thinking"] = map[string]any{
+						"type":          "enabled",
+						"budget_tokens": budget,
+					}
 				}
 			}
 		}
@@ -842,12 +896,12 @@ func GeminiToAnthropicReq(body []byte, pathModel string, isStream bool) ([]byte,
 			if v, ok := genCfg["temperature"]; ok && v != nil {
 				out["temperature"] = v
 			}
-		}
-		if v, ok := genCfg["topP"]; ok && v != nil {
-			out["top_p"] = v
-		}
-		if v, ok := genCfg["topK"]; ok && v != nil {
-			out["top_k"] = v
+			if v, ok := genCfg["topP"]; ok && v != nil {
+				out["top_p"] = v
+			}
+			if v, ok := genCfg["topK"]; ok && v != nil {
+				out["top_k"] = v
+			}
 		}
 		if v, ok := genCfg["stopSequences"]; ok && v != nil {
 			out["stop_sequences"] = v
@@ -874,6 +928,12 @@ func GeminiToAnthropicReq(body []byte, pathModel string, isStream bool) ([]byte,
 				if name == "" {
 					continue
 				}
+				// 遵守 Gemini allowedFunctionNames 白名单：存在多工具白名单时仅暴露被允许的工具，严禁扩大模型工具调用权限。
+				if len(allowedToolSet) > 0 {
+					if _, ok := allowedToolSet[name]; !ok {
+						continue
+					}
+				}
 				schema := asMap(decl["parametersJsonSchema"])
 				if len(schema) == 0 {
 					schema = asMap(decl["parameters_json_schema"])
@@ -899,23 +959,8 @@ func GeminiToAnthropicReq(body []byte, pathModel string, isStream bool) ([]byte,
 		}
 	}
 
-	if toolCfg := asMap(req["toolConfig"]); toolCfg != nil {
-		if fcc := asMap(toolCfg["functionCallingConfig"]); fcc != nil {
-			switch strings.ToUpper(asString(fcc["mode"])) {
-			case "AUTO":
-				out["tool_choice"] = map[string]any{"type": "auto"}
-			case "NONE":
-				out["tool_choice"] = map[string]any{"type": "none"}
-			case "ANY":
-				if allowed := asSlice(fcc["allowedFunctionNames"]); len(allowed) == 1 {
-					if name := asString(allowed[0]); name != "" {
-						out["tool_choice"] = map[string]any{"type": "tool", "name": name}
-					}
-				} else {
-					out["tool_choice"] = map[string]any{"type": "any"}
-				}
-			}
-		}
+	if anthToolChoice != nil {
+		out["tool_choice"] = anthToolChoice
 	}
 
 	return json.Marshal(out)
@@ -933,11 +978,22 @@ func mapAnthropicStopReasonToGemini(stopReason string) string {
 }
 
 func buildGeminiUsageMap(u Usage) map[string]any {
-	return map[string]any{
+	candidatesTokens := u.OutputTokens - u.ReasoningTokens
+	if candidatesTokens < 0 {
+		candidatesTokens = 0
+	}
+	out := map[string]any{
 		"promptTokenCount":     u.InputTokens,
-		"candidatesTokenCount": u.OutputTokens,
+		"candidatesTokenCount": candidatesTokens,
 		"totalTokenCount":      u.InputTokens + u.OutputTokens,
 	}
+	if u.CacheReadTokens > 0 {
+		out["cachedContentTokenCount"] = u.CacheReadTokens
+	}
+	if u.ReasoningTokens > 0 {
+		out["thoughtsTokenCount"] = u.ReasoningTokens
+	}
+	return out
 }
 
 // AnthropicToGeminiResp 将 Anthropic 非流式响应转换为 Google Gemini generateContent 响应
@@ -1059,14 +1115,25 @@ func StreamAnthropicToGemini(upstream io.Reader, w http.ResponseWriter, flusher 
 		if u == nil {
 			return
 		}
-		if v, ok := asInt64(u["cache_read_input_tokens"]); ok && v > 0 {
+		baseIn := usage.InputTokens - usage.CacheReadTokens - usage.CacheWriteTokens
+		if baseIn < 0 {
+			baseIn = 0
+		}
+		hasInputOrCache := false
+		if v, ok := asInt64(u["cache_read_input_tokens"]); ok && v >= 0 {
 			usage.CacheReadTokens = v
+			hasInputOrCache = true
 		}
-		if v, ok := asInt64(u["cache_creation_input_tokens"]); ok && v > 0 {
+		if v, ok := asInt64(u["cache_creation_input_tokens"]); ok && v >= 0 {
 			usage.CacheWriteTokens = v
+			hasInputOrCache = true
 		}
-		if v, ok := asInt64(u["input_tokens"]); ok && v > 0 {
-			usage.InputTokens = v + usage.CacheReadTokens + usage.CacheWriteTokens
+		if v, ok := asInt64(u["input_tokens"]); ok && v >= 0 {
+			baseIn = v
+			hasInputOrCache = true
+		}
+		if hasInputOrCache {
+			usage.InputTokens = baseIn + usage.CacheReadTokens + usage.CacheWriteTokens
 		}
 		if v, ok := asInt64(u["output_tokens"]); ok && v > 0 {
 			usage.OutputTokens = v
@@ -1149,6 +1216,10 @@ func StreamAnthropicToGemini(upstream io.Reader, w http.ResponseWriter, flusher 
 			case "thinking_delta":
 				if t := asString(delta["thinking"]); t != "" {
 					return emitGeminiChunk([]any{map[string]any{"thought": true, "text": t}}, "", false)
+				}
+			case "signature_delta":
+				if sig := asString(delta["signature"]); sig != "" {
+					return emitGeminiChunk([]any{map[string]any{"thought": true, "thoughtSignature": sig}}, "", false)
 				}
 			case "input_json_delta":
 				if tb := tools[idx]; tb != nil {

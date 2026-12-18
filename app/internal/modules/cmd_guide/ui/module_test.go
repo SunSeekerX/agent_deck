@@ -481,12 +481,14 @@ type stubCodeWorkspaceTarget struct {
 
 func (w *stubCodeWorkspaceTarget) IsWorkspaceMode() bool              { return w.workspaceMode }
 func (w *stubCodeWorkspaceTarget) JumpToLocation(_ string, _, _ int)  {}
+func (w *stubCodeWorkspaceTarget) HandleDroppedPaths(_ []string)      {}
 func (w *stubCodeWorkspaceTarget) FocusTerminalSession(_ string) bool { return false }
 func (w *stubCodeWorkspaceTarget) OpenQuickOpen()                     {}
 func (w *stubCodeWorkspaceTarget) RenderSidebar(_ uikit.Palette)      {}
 func (w *stubCodeWorkspaceTarget) SidebarWidth() float32              { return 260 }
 func (w *stubCodeWorkspaceTarget) SetSidebarWidth(_ float32)          {}
 func (w *stubCodeWorkspaceTarget) IsTerminalOnlyLayout() bool         { return false }
+func (w *stubCodeWorkspaceTarget) SetProjectTerminalMode(bool)        {}
 func (w *stubCodeWorkspaceTarget) ActiveTerminalContext() host.ActiveTerminalContext {
 	return w.ctx
 }

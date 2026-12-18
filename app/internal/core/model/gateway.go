@@ -3,6 +3,7 @@ package model
 // GatewayLogRow describes a single local proxy gateway request log entry.
 type GatewayLogRow struct {
 	ID               int64  `json:"id"`
+	EventID          string `json:"eventId,omitempty"`
 	ResponseID       string `json:"responseId,omitempty"`
 	Timestamp        int64  `json:"timestamp"`
 	AgentID          string `json:"agentId"`

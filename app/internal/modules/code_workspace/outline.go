@@ -38,10 +38,11 @@ type DocumentSymbol struct {
 type QuickOpenMode string
 
 const (
-	QuickOpenModeFile    QuickOpenMode = "file"
-	QuickOpenModeCommand QuickOpenMode = "command"
-	QuickOpenModeSymbol  QuickOpenMode = "symbol"
-	QuickOpenModeLine    QuickOpenMode = "line"
+	QuickOpenModeFile            QuickOpenMode = "file"
+	QuickOpenModeCommand         QuickOpenMode = "command"
+	QuickOpenModeSymbol          QuickOpenMode = "symbol"
+	QuickOpenModeWorkspaceSymbol QuickOpenMode = "workspace_symbol"
+	QuickOpenModeLine            QuickOpenMode = "line"
 )
 
 // QuickOpenParsed captures parsed VS Code-style Ctrl+P syntax:
@@ -75,6 +76,11 @@ func ParseQuickOpenQuery(raw string) QuickOpenParsed {
 		return QuickOpenParsed{
 			Mode:  QuickOpenModeSymbol,
 			Query: strings.TrimSpace(q),
+		}
+	case '#':
+		return QuickOpenParsed{
+			Mode:  QuickOpenModeWorkspaceSymbol,
+			Query: strings.TrimSpace(trimmed[1:]),
 		}
 	case ':':
 		line, col, ok := parseLineColSpec(strings.TrimSpace(trimmed[1:]))

@@ -24,6 +24,8 @@ type Spec struct {
 	Quickstart    contract.QuickstartCapability
 	MCPFormat     string
 	MCPTopKey     string
+	AutoCompact   contract.AutoCompactSpec
+	Uninstall     contract.UninstallSpec
 }
 
 // Driver implements contract capability interfaces backed by a declarative Spec.
@@ -40,6 +42,8 @@ var (
 	_ contract.OAuthAccountDriver    = (*Driver)(nil)
 	_ contract.QuickstartMetaDriver  = (*Driver)(nil)
 	_ contract.MCPFormatDriver       = (*Driver)(nil)
+	_ contract.AutoCompactDriver     = (*Driver)(nil)
+	_ contract.LifecycleSpecDriver   = (*Driver)(nil)
 )
 
 // New constructs a declarative driver from a Spec.
@@ -105,12 +109,45 @@ func (d *Driver) QuickstartSpec() contract.QuickstartCapability {
 func (d *Driver) MCPConfigFormat() string { return d.spec.MCPFormat }
 func (d *Driver) MCPTopKey() string       { return d.spec.MCPTopKey }
 
+func (d *Driver) AutoCompactSpec() contract.AutoCompactSpec {
+	out := d.spec.AutoCompact
+	if len(d.spec.AutoCompact.Presets) > 0 {
+		out.Presets = append([]contract.AutoCompactPreset(nil), d.spec.AutoCompact.Presets...)
+	}
+	return out
+}
+
+func (d *Driver) UninstallSpec() contract.UninstallSpec {
+	src := d.spec.Uninstall
+	dst := src
+	dst.NPMPackages = append([]string(nil), src.NPMPackages...)
+	dst.PNPMPackages = append([]string(nil), src.PNPMPackages...)
+	dst.BunPackages = append([]string(nil), src.BunPackages...)
+	dst.BrewFormulae = append([]string(nil), src.BrewFormulae...)
+	dst.BrewCasks = append([]string(nil), src.BrewCasks...)
+	dst.WingetIDs = append([]string(nil), src.WingetIDs...)
+	dst.MSStoreIDs = append([]string(nil), src.MSStoreIDs...)
+	dst.ScoopPackages = append([]string(nil), src.ScoopPackages...)
+	dst.UVToolPackages = append([]string(nil), src.UVToolPackages...)
+	dst.PipxPackages = append([]string(nil), src.PipxPackages...)
+	dst.PipPackages = append([]string(nil), src.PipPackages...)
+	dst.VSCodeExtensionIDs = append([]string(nil), src.VSCodeExtensionIDs...)
+	dst.SelfUninstallArgs = append([]string(nil), src.SelfUninstallArgs...)
+	dst.PreUninstallSvcArgs = append([]string(nil), src.PreUninstallSvcArgs...)
+	dst.ExclusiveConfigDirs = append([]string(nil), src.ExclusiveConfigDirs...)
+	dst.SiblingAgentIDs = append([]string(nil), src.SiblingAgentIDs...)
+	return dst
+}
+
 // RegisterAll registers all built-in tier-2 declarative drivers and standalone quickstart targets into reg.
 func RegisterAll(reg *contract.Registry) {
 	if reg == nil {
 		return
 	}
 	for _, spec := range builtinTier2Specs {
+		reg.Register(New(spec))
+	}
+	for _, spec := range ecosystemTier2Specs {
 		reg.Register(New(spec))
 	}
 	for targetID, qs := range standaloneQuickstartSpecs {

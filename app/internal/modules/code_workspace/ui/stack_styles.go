@@ -248,7 +248,7 @@ func (m *Module) buildStackOccludedViewState(p uikit.Palette, host *embeddedTerm
 	}
 }
 
-func (m *Module) renderStackSpineStripReactive(p uikit.Palette, key string, allowClose bool, trackFn func(), resolve func() stackOccludedViewState, onClick, onClose func()) {
+func (m *Module) renderStackSpineStripReactive(p uikit.Palette, key string, allowClose bool, trackFn func(), resolve func() stackOccludedViewState, onClick func(), onClose func(ui.Rect)) {
 	hovered := ui.NewSignal(false)
 	stateMemo := ui.NewMemo(func() stackOccludedViewState {
 		trackFn()
@@ -366,7 +366,9 @@ func (m *Module) renderStackSpineStripReactive(p uikit.Palette, key string, allo
 						ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(9.5, 9.5), mygostyle.TextColor(p.TextMuted))
 					})
 					if onClose != nil {
-						cls.OnClick(uikit.Action(onClose))
+						cls.OnClick(uikit.Action(func() {
+							onClose(cls.Bounds())
+						}))
 					}
 				}
 			})
@@ -378,7 +380,7 @@ func (m *Module) renderStackSpineStripReactive(p uikit.Palette, key string, allo
 	}
 }
 
-func (m *Module) renderStackCascadeOccludedReactive(p uikit.Palette, key string, shell ui.Element, trackFn func(), resolve func() stackOccludedViewState, onClick, onClose func()) {
+func (m *Module) renderStackCascadeOccludedReactive(p uikit.Palette, key string, shell ui.Element, trackFn func(), resolve func() stackOccludedViewState, onClick func(), onClose func(ui.Rect)) {
 	hovered := ui.NewSignal(false)
 	stateMemo := ui.NewMemo(func() stackOccludedViewState {
 		trackFn()
@@ -484,7 +486,9 @@ func (m *Module) renderStackCascadeOccludedReactive(p uikit.Palette, key string,
 				ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(9.5, 9.5), mygostyle.TextColor(p.TextMuted))
 			})
 			if onClose != nil {
-				cls.OnClick(uikit.Action(onClose))
+				cls.OnClick(uikit.Action(func() {
+					onClose(cls.Bounds())
+				}))
 			}
 		})
 	}
@@ -975,14 +979,18 @@ func (m *Module) cardGroupCloseStats(hostID string) (title string, tabCount, run
 	return title, tabCount, runningCount
 }
 
-// requestCloseCardGroupSessions 在叠放层包含多个标签页（>=2）或仍有运行中终端时弹出二次确认，防止误关整层会话。
+// requestCloseCardGroupSessions 在叠放层包含多个标签页（>=2）时弹出二次确认，防止误关整层会话；仅 1 个终端时直接关闭。
 func (m *Module) requestCloseCardGroupSessions(hostID string) {
+	m.requestCloseCardGroupSessionsAt(hostID, ui.Rect{})
+}
+
+func (m *Module) requestCloseCardGroupSessionsAt(hostID string, triggerRect ui.Rect) {
 	if hostID == "" {
 		return
 	}
 	hostID = m.findCardHostForSession(hostID)
 	title, tabCount, runningCount := m.cardGroupCloseStats(hostID)
-	if tabCount < 2 && runningCount == 0 {
+	if tabCount < 2 {
 		m.closeCardGroupSessions(hostID)
 		return
 	}
@@ -996,8 +1004,10 @@ func (m *Module) requestCloseCardGroupSessions(hostID string) {
 			"tabs":    tabCount,
 			"running": runningCount,
 		}),
-		ConfirmLabel: i18n.T("t_codews_stack_close_layer_confirm_btn"),
-		Danger:       true,
+		ConfirmLabel:  i18n.T("t_codews_stack_close_layer_confirm_btn"),
+		Danger:        true,
+		RetriggerRect: triggerRect,
+		RetriggerKey:  "close_layer:" + hostID,
 		OnConfirm: func() {
 			m.closeCardGroupSessions(hostID)
 		},

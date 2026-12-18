@@ -30,6 +30,7 @@ func (s *Store) Hub() *storage.Hub {
 
 func toGatewayLogRecord(row model.GatewayLogRow) storage.GatewayLogRecord {
 	return storage.GatewayLogRecord{
+		EventID:          row.EventID,
 		ResponseID:       row.ResponseID,
 		Timestamp:        row.Timestamp,
 		AgentID:          row.AgentID,

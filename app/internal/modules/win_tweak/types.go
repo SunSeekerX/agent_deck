@@ -219,9 +219,12 @@ type TweakOption struct {
 
 // RegMatchOverride 描述在主规则前按序判定的辅助注册表键/值覆盖项（用于多键组合策略精准读回）
 type RegMatchOverride struct {
-	Target   RegTarget         `json:"target"`
-	Kind     RegValueKind      `json:"kind,omitempty"`
-	ValueMap map[string]string `json:"valueMap,omitempty"`
+	Target      RegTarget         `json:"target"`
+	Kind        RegValueKind      `json:"kind,omitempty"`
+	ValueMap    map[string]string `json:"valueMap,omitempty"`
+	MissingVal  string            `json:"missingVal,omitempty"`
+	RequireVal  string            `json:"requireVal,omitempty"`
+	MismatchVal string            `json:"mismatchVal,omitempty"`
 }
 
 // RegMatchRule 描述根据某个注册表键/值反推当前状态值的规则

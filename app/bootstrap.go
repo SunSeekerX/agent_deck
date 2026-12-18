@@ -7,9 +7,11 @@ import (
 	"agent_deck/internal/drivers/agents"
 	accountsui "agent_deck/internal/modules/accounts/ui"
 	agentsui "agent_deck/internal/modules/agents/ui"
+	assistantui "agent_deck/internal/modules/assistant/ui"
 	chatui "agent_deck/internal/modules/chat/ui"
 	cmdguideui "agent_deck/internal/modules/cmd_guide/ui"
 	codewsui "agent_deck/internal/modules/code_workspace/ui"
+	compareui "agent_deck/internal/modules/compare/ui"
 	costledgerui "agent_deck/internal/modules/cost_ledger/ui"
 	disklensui "agent_deck/internal/modules/disk_lens/ui"
 	drivermgrui "agent_deck/internal/modules/driver_manager/ui"
@@ -68,6 +70,8 @@ func defaultFeatures() []host.Feature {
 		terminalui.New(),
 		sshui.New(),
 		sftpui.New(),
+		compareui.New(),
+		assistantui.New(),
 		chatui.New(),
 		codewsui.New(),
 		mcpserverui.New(),

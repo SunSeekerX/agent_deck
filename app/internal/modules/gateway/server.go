@@ -3,6 +3,7 @@ package gateway
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -13,15 +14,19 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+
 	"agent_deck/internal/core/config"
 	_ "agent_deck/internal/drivers/protocols/all"
 	"agent_deck/internal/drivers/protocols/ir"
+	openairesponses "agent_deck/internal/drivers/protocols/openai_responses"
 	"agent_deck/internal/kit/applog"
 	"agent_deck/internal/kit/devnet"
 	"agent_deck/internal/kit/i18n"
@@ -64,15 +69,16 @@ type Server struct {
 	secGuard       *loopGuard
 	run            *serverRun
 
-	totalRequests         atomic.Int64
-	successRequests       atomic.Int64
-	failedRequests        atomic.Int64
-	totalInputTokens      atomic.Int64
-	totalOutputTokens     atomic.Int64
-	totalCacheReadTokens  atomic.Int64
-	totalCacheWriteTokens atomic.Int64
-	totalReasoningTokens  atomic.Int64
-	failoverCount         atomic.Int64
+	totalRequests            atomic.Int64
+	successRequests          atomic.Int64
+	failedRequests           atomic.Int64
+	totalInputTokens         atomic.Int64
+	totalOutputTokens        atomic.Int64
+	totalCacheReadTokens     atomic.Int64
+	totalCacheWriteTokens    atomic.Int64
+	totalReasoningTokens     atomic.Int64
+	failoverCount            atomic.Int64
+	sseUsageTruncatedStreams atomic.Int64
 }
 
 // NewServer 创建尚未启动的本地代理网关实例
@@ -319,18 +325,19 @@ func (s *Server) Stats() Stats {
 		uptime = int64(time.Since(startedAt).Seconds())
 	}
 	return Stats{
-		Running:               running,
-		ListenAddr:            addr,
-		TotalRequests:         s.totalRequests.Load(),
-		SuccessRequests:       s.successRequests.Load(),
-		FailedRequests:        s.failedRequests.Load(),
-		TotalInputTokens:      s.totalInputTokens.Load(),
-		TotalOutputTokens:     s.totalOutputTokens.Load(),
-		TotalCacheReadTokens:  s.totalCacheReadTokens.Load(),
-		TotalCacheWriteTokens: s.totalCacheWriteTokens.Load(),
-		TotalReasoningTokens:  s.totalReasoningTokens.Load(),
-		FailoverCount:         s.failoverCount.Load(),
-		UptimeSec:             uptime,
+		Running:                  running,
+		ListenAddr:               addr,
+		TotalRequests:            s.totalRequests.Load(),
+		SuccessRequests:          s.successRequests.Load(),
+		FailedRequests:           s.failedRequests.Load(),
+		TotalInputTokens:         s.totalInputTokens.Load(),
+		TotalOutputTokens:        s.totalOutputTokens.Load(),
+		TotalCacheReadTokens:     s.totalCacheReadTokens.Load(),
+		TotalCacheWriteTokens:    s.totalCacheWriteTokens.Load(),
+		TotalReasoningTokens:     s.totalReasoningTokens.Load(),
+		FailoverCount:            s.failoverCount.Load(),
+		SSEUsageTruncatedStreams: s.sseUsageTruncatedStreams.Load(),
+		UptimeSec:                uptime,
 	}
 }
 
@@ -623,6 +630,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case r.Method == http.MethodPost && subPath == "/v1/embeddings":
 		s.handleEmbeddings(w, r, agentID)
+		return
+	case r.Method == http.MethodGet &&
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") &&
+		(subPath == "/responses" || subPath == "/v1/responses" || subPath == "/backend-api/codex/responses"):
+		// Codex CLI 收到 426 Upgrade Required 时会自动无感回退到 HTTP SSE POST /responses
+		w.Header().Set("Upgrade", "websocket")
+		writeJSONError(w, http.StatusUpgradeRequired, "WebSocket responses transport is not supported by local HTTP gateway; fallback to HTTP SSE")
 		return
 	}
 
@@ -964,19 +978,18 @@ func (s *Server) handleProxy(
 	startTime := time.Now()
 	s.totalRequests.Add(1)
 
-	reqBody, err := io.ReadAll(io.LimitReader(r.Body, maxGatewayBodyBytes+1))
+	reqBody, err := readGatewayRequestBody(r)
 	if err != nil {
 		s.failedRequests.Add(1)
+		if errors.Is(err, errGatewayBodyTooLarge) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "Request body exceeds size limit")
+			return
+		}
 		s.recordRequestLog(r.Context(), RequestLog{
 			Timestamp: time.Now().Unix(), AgentID: agentID, SourceProtocol: string(sourceProto),
 			StatusCode: http.StatusBadRequest, LatencyMs: time.Since(startTime).Milliseconds(), ErrorMsg: err.Error(),
 		})
 		writeJSONError(w, http.StatusBadRequest, "Failed to read request body: "+err.Error())
-		return
-	}
-	if len(reqBody) > maxGatewayBodyBytes {
-		s.failedRequests.Add(1)
-		writeJSONError(w, http.StatusRequestEntityTooLarge, "Request body exceeds size limit")
 		return
 	}
 
@@ -1005,6 +1018,10 @@ func (s *Server) handleProxy(
 				}
 			}
 		}
+	}
+
+	if isCountTokens {
+		isStream = false
 	}
 
 	cfg := s.router.ConfigSnapshot()
@@ -1075,9 +1092,12 @@ func (s *Server) handleProxy(
 	var lastErrMsg string
 	var lastUpstream appcfg.GatewayUpstream
 	var lastTargetModel string
+	reportServices := agentID == "assistant" && localAssistantRequest(r)
+	var contacts []upstreamContact
 
 	for idx, attempt := range attempts {
 		upstream := attempt.upstream
+		upstream.Protocol = canonicalProtocol(upstream.Protocol)
 		isPoolAttempt := attempt.oauthAccountID != ""
 		hasNext := idx+1 < len(attempts)
 		canFailover := (cfg.EnableFailover || isPoolAttempt) && hasNext
@@ -1090,10 +1110,13 @@ func (s *Server) handleProxy(
 		}
 		lastTargetModel = targetModel
 
-		// 非 Anthropic 上游收到 count_tokens 请求时，在本地估算输入 Token 返回兼容格式
-		if isCountTokens && upstream.Protocol != appcfg.ProtocolAnthropicMessages {
+		// 跨协议 count_tokens / countTokens 统一本地估算并返回对应源协议格式（仅同协议族才透传上游计数接口）
+		if isCountTokens && !isSameProtocolFamily(sourceProto, upstream.Protocol) {
 			estimated := estimateAnthropicInputTokens(reqBody)
 			respPayload := map[string]any{"input_tokens": estimated}
+			if sourceProto == appcfg.ProtocolGemini {
+				respPayload = map[string]any{"totalTokens": estimated}
+			}
 			totalLatency := time.Since(startTime).Milliseconds()
 			s.successRequests.Add(1)
 			s.recordRequestLog(r.Context(), RequestLog{
@@ -1129,6 +1152,17 @@ func (s *Server) handleProxy(
 		}
 
 		outBody, sameProto, terr := toolCalls.prepareOutboundBody(sourceProto, upstream.Protocol, reqBody, reqModel, targetModel, isStream, isCountTokens)
+		if terr == nil && isCountTokens && upstream.Protocol == appcfg.ProtocolAnthropicMessages {
+			outBody = sanitizeAnthropicCountTokensBody(outBody)
+		}
+		forcedCodexStream := false
+		if terr == nil && upstream.Protocol == appcfg.ProtocolOpenAIResponses && openairesponses.IsChatGPTCodexBaseURL(upstream.BaseURL) {
+			var upgraded bool
+			outBody, upgraded = sanitizeChatGPTCodexBody(outBody)
+			if upgraded && !isStream {
+				forcedCodexStream = true
+			}
+		}
 		if terr != nil {
 			// 若当前上游协议不兼容且还有后续候选上游，自动跳过尝试下一个兼容上游
 			if errors.Is(terr, errUnsupportedProtocol) && hasNext {
@@ -1195,23 +1229,25 @@ func (s *Server) handleProxy(
 			}
 		}
 
-		targetURL := buildUpstreamURL(upstream, targetModel, isStream, isCountTokens, r.URL.RawQuery)
+		cleanRawQuery := stripAuthQueryParams(r.URL.RawQuery)
+		targetURL := buildUpstreamURL(upstream, targetModel, isStream, isCountTokens, cleanRawQuery)
 		upReq, rerr := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(outBody))
 		if rerr != nil {
+			safeErr := redactURLSecretsInError(rerr.Error())
 			if isPoolAttempt {
-				s.recordOAuthPoolFailure(*cfg, attempt.oauthAccountID, 0, rerr.Error())
+				s.recordOAuthPoolFailure(*cfg, attempt.oauthAccountID, 0, safeErr)
 			} else {
-				s.router.RecordFailure(upstream.ID, time.Since(startTime).Milliseconds(), rerr.Error())
+				s.router.RecordFailure(upstream.ID, time.Since(startTime).Milliseconds(), safeErr)
 			}
 			lastStatus = http.StatusBadGateway
-			lastErrMsg = rerr.Error()
+			lastErrMsg = safeErr
 			if canFailover {
 				s.failoverCount.Add(1)
 				continue
 			}
 			break
 		}
-		applyUpstreamHeaders(upReq, r.Header, upstream, sameProto, isStream)
+		applyUpstreamHeaders(upReq, r.Header, upstream, sameProto, isStream || forcedCodexStream)
 
 		attemptStart := time.Now()
 		resp, doErr := client.Do(upReq)
@@ -1219,24 +1255,68 @@ func (s *Server) handleProxy(
 		if doErr != nil {
 			if r.Context().Err() != nil {
 				lastStatus = http.StatusServiceUnavailable
-				lastErrMsg = context.Cause(r.Context()).Error()
+				lastErrMsg = redactURLSecretsInError(context.Cause(r.Context()).Error())
 				break
 			}
 			// 未向下游写出任何字节，连接错误可安全故障转移
+			safeErr := redactURLSecretsInError(doErr.Error())
 			if isPoolAttempt {
-				s.recordOAuthPoolFailure(*cfg, attempt.oauthAccountID, 0, doErr.Error())
+				s.recordOAuthPoolFailure(*cfg, attempt.oauthAccountID, 0, safeErr)
 			} else {
-				s.router.RecordFailure(upstream.ID, attemptLatency, doErr.Error())
+				s.router.RecordFailure(upstream.ID, attemptLatency, safeErr)
 			}
 			lastStatus = http.StatusBadGateway
 			lastErrBody = nil
 			lastErrCT = ""
-			lastErrMsg = doErr.Error()
+			lastErrMsg = safeErr
 			if canFailover {
 				s.failoverCount.Add(1)
 				continue
 			}
 			break
+		}
+
+		if reportServices {
+			// Only HTTP responses prove a service was reached. Keep earlier
+			// attempts as well, without copying headers or account identifiers.
+			if ep := sanitizeGatewayUpstreamEndpoint(upstream.BaseURL); ep != "" {
+				name := strings.TrimSpace(upstream.Name)
+				if isPoolAttempt {
+					name = "OAuth"
+				}
+				if len(name) > 128 || strings.ContainsAny(name, "\r\n\x00") {
+					name = ""
+				}
+				contacts = append(contacts, upstreamContact{ep, name})
+			}
+		}
+
+		// 第三方兼容上游未实现 count_tokens / countTokens 返回 404/405/501 时，优先本地估算兜底（须位于 >=500 熔断前，保证 501 可达）
+		if isCountTokens && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented) {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+			resp.Body.Close()
+			estimated := estimateAnthropicInputTokens(reqBody)
+			respPayload := map[string]any{"input_tokens": estimated}
+			if sourceProto == appcfg.ProtocolGemini {
+				respPayload = map[string]any{"totalTokens": estimated}
+			}
+			totalLatency := time.Since(startTime).Milliseconds()
+			s.successRequests.Add(1)
+			s.recordRequestLog(r.Context(), RequestLog{
+				Timestamp:      time.Now().Unix(),
+				AgentID:        agentID,
+				RouteMode:      string(routeMode),
+				SourceProtocol: string(sourceProto),
+				TargetProtocol: string(upstream.Protocol),
+				UpstreamID:     upstream.ID,
+				UpstreamName:   upstream.Name,
+				RequestModel:   reqModel,
+				UpstreamModel:  targetModel,
+				StatusCode:     http.StatusOK,
+				LatencyMs:      totalLatency,
+			})
+			writeJSON(w, http.StatusOK, respPayload)
+			return
 		}
 
 		// 429 / 5xx，以及存在下一候选时的 401 / 402 / 403（或 OAuth 账号池轮转场景）触发退避与自动切流
@@ -1311,8 +1391,28 @@ func (s *Server) handleProxy(
 		}
 
 		// 上游已返回 2xx，正式提交响应流（此后禁止再切换候选）
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			// Keep the final upstream first for clients reading a single value.
+			for i := len(contacts) - 1; i >= 0; i-- {
+				w.Header().Add("X-AgentDeck-Upstream-Endpoint", contacts[i].endpoint)
+				w.Header().Add("X-AgentDeck-Upstream-Name", contacts[i].name)
+			}
+		}
 		upstreamCT := resp.Header.Get("Content-Type")
-		respIsStream := isStream || strings.Contains(strings.ToLower(upstreamCT), "text/event-stream")
+		// ChatGPT Codex 专用后端强制要求 stream=true：若下游客户端请求非流式 JSON，在此汇总上游 SSE 为标准 Responses JSON 再写回。
+		if forcedCodexStream && strings.Contains(strings.ToLower(upstreamCT), "text/event-stream") {
+			aggJSON, aggErr := collectResponsesSSEToJSON(resp.Body)
+			resp.Body.Close()
+			if aggErr != nil {
+				s.failedRequests.Add(1)
+				writeJSONError(w, http.StatusBadGateway, "Failed to assemble Codex SSE response: "+aggErr.Error())
+				return
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(aggJSON))
+			resp.Header.Set("Content-Type", "application/json")
+			upstreamCT = "application/json"
+		}
+		respIsStream := !isCountTokens && (isStream || strings.Contains(strings.ToLower(upstreamCT), "text/event-stream"))
 
 		var captureW *bodyCaptureResponseWriter
 		destW := w
@@ -1332,6 +1432,9 @@ func (s *Server) handleProxy(
 		if sameProto {
 			if respIsStream && !isBinaryEventStream {
 				usage, handleErr = passthroughSSE(resp, destW, upstream.Protocol)
+				if usage.UsageTruncated {
+					s.sseUsageTruncatedStreams.Add(1)
+				}
 			} else {
 				usage, handleErr = passthroughJSON(resp, destW, upstream.Protocol)
 			}
@@ -1391,6 +1494,7 @@ func (s *Server) handleProxy(
 				CacheReadTokens:  usage.CacheReadTokens,
 				CacheWriteTokens: usage.CacheWriteTokens,
 				ReasoningTokens:  usage.ReasoningTokens,
+				UsageTruncated:   usage.UsageTruncated,
 				ErrorMsg:         handleErr.Error(),
 			})
 			return
@@ -1451,6 +1555,7 @@ func (s *Server) handleProxy(
 			CacheReadTokens:  usage.CacheReadTokens,
 			CacheWriteTokens: usage.CacheWriteTokens,
 			ReasoningTokens:  usage.ReasoningTokens,
+			UsageTruncated:   usage.UsageTruncated,
 		})
 		return
 	}
@@ -1500,6 +1605,420 @@ func (s *Server) handleProxy(
 	writeJSONError(w, lastStatus, lastErrMsg)
 }
 
+var (
+	errGatewayBodyTooLarge = errors.New("request body exceeds size limit")
+	urlSecretParamRE       = regexp.MustCompile(`(?i)([?&](?:key|api_key|apikey|token|access_token|auth|authorization|secret)=)[^&\s"'<>]+`)
+)
+
+func isGatewayAuthQueryKey(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "key", "api_key", "apikey", "token", "access_token", "auth", "authorization", "secret":
+		return true
+	default:
+		return false
+	}
+}
+
+// stripAuthQueryParams 剥离本地网关认证或敏感查询参数，防止随出站上游 URL 外泄。
+func stripAuthQueryParams(rawQuery string) string {
+	q := strings.TrimPrefix(strings.TrimSpace(rawQuery), "?")
+	if q == "" {
+		return ""
+	}
+	vals, err := url.ParseQuery(q)
+	if err != nil {
+		return ""
+	}
+	for k := range vals {
+		if isGatewayAuthQueryKey(k) {
+			delete(vals, k)
+		}
+	}
+	return vals.Encode()
+}
+
+// redactURLSecretsInError 对错误信息中内嵌 URL 的敏感查询参数进行脱敏，防止通过 /health 或日志泄露密钥。
+func redactURLSecretsInError(msg string) string {
+	if msg == "" || !strings.Contains(msg, "=") {
+		return msg
+	}
+	return urlSecretParamRE.ReplaceAllString(msg, "${1}[REDACTED]")
+}
+
+// canonicalProtocol 经协议注册表归一化协议别名（如 kiro -> kiro_eventstream），确保注册表、发送端与流式转换端一致。
+func canonicalProtocol(p appcfg.Protocol) appcfg.Protocol {
+	if codec, ok := ir.DefaultRegistry.Get(ir.ProtocolID(p)); ok {
+		return appcfg.Protocol(codec.ID())
+	}
+	return p
+}
+
+// readGatewayRequestBody 读取入站请求体，按需解压 Codex CLI 等客户端发送的 zstd/gzip 载荷；
+// 同时限制压缩输入字节、zstd 解码器窗口/内存上限（8 MiB 窗口 / 32 MiB 内存 / 单并发）及解压输出字节，防内存放大攻击。
+func readGatewayRequestBody(r *http.Request) ([]byte, error) {
+	rawLim := &io.LimitedReader{R: r.Body, N: maxGatewayBodyBytes + 1}
+	var reader io.Reader = rawLim
+	enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
+	switch enc {
+	case "", "identity":
+	case "gzip":
+		gr, err := gzip.NewReader(rawLim)
+		if err != nil {
+			return nil, fmt.Errorf("invalid gzip request body: %w", err)
+		}
+		defer gr.Close()
+		reader = gr
+	case "zstd":
+		zr, err := zstd.NewReader(
+			rawLim,
+			zstd.WithDecoderMaxWindow(8<<20),
+			zstd.WithDecoderMaxMemory(32<<20),
+			zstd.WithDecoderConcurrency(1),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("invalid zstd request body: %w", err)
+		}
+		defer zr.Close()
+		reader = zr
+	}
+	body, err := io.ReadAll(io.LimitReader(reader, maxGatewayBodyBytes+1))
+	if err != nil {
+		if rawLim.N <= 0 {
+			return nil, errGatewayBodyTooLarge
+		}
+		return nil, err
+	}
+	if rawLim.N <= 0 || len(body) > maxGatewayBodyBytes {
+		return nil, errGatewayBodyTooLarge
+	}
+	return body, nil
+}
+
+// sanitizeAnthropicCountTokensBody 剥离官方 /v1/messages/count_tokens 拒绝的生成采样字段。
+func sanitizeAnthropicCountTokensBody(body []byte) []byte {
+	if len(body) == 0 {
+		return body
+	}
+	raw, err := ir.DecodeRawMap(body)
+	if err != nil {
+		return body
+	}
+	changed := false
+	for _, k := range []string{"max_tokens", "temperature", "top_p", "top_k", "stream", "stop_sequences", "metadata"} {
+		if _, exists := raw[k]; exists {
+			delete(raw, k)
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return body
+	}
+	return encoded
+}
+
+// sanitizeChatGPTCodexBody 按官方 chatgpt.com/backend-api/codex 契约规范化请求体：
+// 强制 store=false 与 stream=true，确保非空 instructions 与结构化 input 数组，并剥离不支持的采样与输出上限字段。
+// 返回 forcedStream 表示本次是否将非流式请求提升为流式以便网关侧聚合还原。
+func sanitizeChatGPTCodexBody(body []byte) ([]byte, bool) {
+	if len(body) == 0 {
+		return body, false
+	}
+	raw, err := ir.DecodeRawMap(body)
+	if err != nil {
+		return body, false
+	}
+	changed := false
+	forcedStream := false
+	if string(bytes.TrimSpace(raw["store"])) != "false" {
+		raw["store"] = json.RawMessage("false")
+		changed = true
+	}
+	if string(bytes.TrimSpace(raw["stream"])) != "true" {
+		raw["stream"] = json.RawMessage("true")
+		changed = true
+		forcedStream = true
+	}
+	if strings.TrimSpace(ir.RawString(raw["instructions"])) == "" {
+		if b, merr := json.Marshal("You are a helpful coding assistant."); merr == nil {
+			raw["instructions"] = b
+			changed = true
+		}
+	}
+	if inpRaw := bytes.TrimSpace(raw["input"]); len(inpRaw) > 0 && inpRaw[0] == '"' {
+		var text string
+		if json.Unmarshal(inpRaw, &text) == nil {
+			structured := []any{
+				map[string]any{
+					"type": "message",
+					"role": "user",
+					"content": []any{
+						map[string]any{"type": "input_text", "text": text},
+					},
+				},
+			}
+			if b, merr := json.Marshal(structured); merr == nil {
+				raw["input"] = b
+				changed = true
+			}
+		}
+	}
+	for _, k := range []string{"temperature", "top_p", "max_output_tokens"} {
+		if _, exists := raw[k]; exists {
+			delete(raw, k)
+			changed = true
+		}
+	}
+	if !changed {
+		return body, false
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return body, forcedStream
+	}
+	return encoded, forcedStream
+}
+
+// collectResponsesSSEToJSON 将 ChatGPT Codex 强制流式返回的 Responses SSE 汇总为单个标准 Responses JSON 响应体。
+// 完整跟踪 response.output_item.added/done 及文本/工具/推理增量事件（兼容 Codex 结束事件仅含 response.id 的场景），
+// 并在收到 response.completed / response.incomplete 后立即停止读取流，不等待上游 EOF。
+func collectResponsesSSEToJSON(r io.Reader) ([]byte, error) {
+	type itemSlot struct {
+		order   int
+		item    map[string]any
+		parts   map[int64]map[string]any
+		buffers map[int64]*strings.Builder
+		done    bool
+	}
+	var (
+		finalResp []byte
+		streamErr string
+		baseMeta  = map[string]any{}
+		slots     []*itemSlot
+		slotByIdx = map[int]*itemSlot{}
+		slotByID  = map[string]*itemSlot{}
+	)
+
+	getOrCreateSlot := func(idx int, hasIdx bool, itemID string, defaultType string) *itemSlot {
+		if hasIdx {
+			if s, ok := slotByIdx[idx]; ok {
+				if itemID != "" {
+					slotByID[itemID] = s
+				}
+				return s
+			}
+		}
+		if itemID != "" {
+			if s, ok := slotByID[itemID]; ok {
+				if hasIdx {
+					slotByIdx[idx] = s
+					s.order = idx
+				}
+				return s
+			}
+		}
+		s := &itemSlot{
+			order: idx,
+			parts: map[int64]map[string]any{}, buffers: map[int64]*strings.Builder{},
+			item: map[string]any{"type": defaultType},
+		}
+		if itemID != "" {
+			s.item["id"] = itemID
+			slotByID[itemID] = s
+		}
+		if hasIdx {
+			slotByIdx[idx] = s
+		}
+		slots = append(slots, s)
+		return s
+	}
+
+	stream := &io.LimitedReader{R: r, N: maxGatewayBodyBytes + 1}
+	err := readSSEStream(stream, func(ev sseEvent) error {
+		if stream.N <= 0 {
+			return fmt.Errorf("Codex SSE response exceeds size limit")
+		}
+		data := strings.TrimSpace(ev.Data)
+		if data == "" || data == "[DONE]" {
+			return nil
+		}
+		m, err := decodeJSONMap([]byte(data))
+		if err != nil {
+			return fmt.Errorf("invalid Codex event: %w", err)
+		}
+		evType := asString(m["type"])
+		if evType == "" {
+			evType = ev.Event
+		}
+		outIdx64, hasOutIdx := asInt64(m["output_index"])
+		outIdx := int(outIdx64)
+		itemID := asString(m["item_id"])
+
+		switch evType {
+		case "response.created", "response.in_progress":
+			if respObj := asMap(m["response"]); respObj != nil {
+				for k, v := range respObj {
+					if k != "output" && k != "status" && v != nil {
+						baseMeta[k] = v
+					}
+				}
+			}
+		case "response.output_item.added", "response.output_item.done":
+			if item := asMap(m["item"]); item != nil {
+				id := firstNonEmptyStr(asString(item["id"]), itemID)
+				slot := getOrCreateSlot(outIdx, hasOutIdx, id, asString(item["type"]))
+				slot.item = item
+				slot.done = evType == "response.output_item.done"
+				if slot.done {
+					slot.parts = nil
+					slot.buffers = nil
+				}
+			}
+		case "response.completed", "response.incomplete":
+			finalObj := make(map[string]any, len(baseMeta)+4)
+			for k, v := range baseMeta {
+				finalObj[k] = v
+			}
+			if respObj := asMap(m["response"]); respObj != nil {
+				for k, v := range respObj {
+					if v != nil {
+						finalObj[k] = v
+					}
+				}
+			}
+			if asString(finalObj["object"]) == "" {
+				finalObj["object"] = "response"
+			}
+			finalObj["status"] = strings.TrimPrefix(evType, "response.")
+			if len(asSlice(finalObj["output"])) == 0 {
+				assembled := make([]any, 0, len(slots)+1)
+				sort.SliceStable(slots, func(i, j int) bool { return slots[i].order < slots[j].order })
+				for _, s := range slots {
+					if !s.done {
+						if s.item["status"] == "in_progress" {
+							s.item["status"] = finalObj["status"]
+						}
+						switch s.item["type"] {
+						case "function_call", "custom_tool_call":
+							if b := s.buffers[0]; b != nil {
+								field := "arguments"
+								if s.item["type"] == "custom_tool_call" {
+									field = "input"
+								}
+								s.item[field] = b.String()
+							}
+						case "message", "reasoning":
+							field := "content"
+							if s.item["type"] == "reasoning" {
+								field = "summary"
+							} else {
+								s.item["role"] = "assistant"
+							}
+							idxs := make([]int64, 0, len(s.parts))
+							for idx := range s.parts {
+								idxs = append(idxs, idx)
+							}
+							sort.Slice(idxs, func(i, j int) bool { return idxs[i] < idxs[j] })
+							parts := make([]any, 0, len(idxs))
+							for _, idx := range idxs {
+								p := s.parts[idx]
+								if b := s.buffers[idx]; b != nil {
+									f := "text"
+									if p["type"] == "refusal" {
+										f = "refusal"
+									}
+									p[f] = b.String()
+								}
+								parts = append(parts, p)
+							}
+							if len(parts) > 0 {
+								s.item[field] = parts
+							}
+						}
+					}
+					if len(s.item) > 0 {
+						assembled = append(assembled, s.item)
+					}
+				}
+				finalObj["output"] = assembled
+			}
+			encoded, merr := json.Marshal(finalObj)
+			if merr != nil {
+				return merr
+			}
+			finalResp = encoded
+			return errStopSSERead
+		case "response.failed", "error":
+			streamErr = extractStreamErrorMessage(m)
+			return errors.New(streamErr)
+		default:
+			var typ, partType, field string
+			idx, _ := asInt64(m["content_index"])
+			switch evType {
+			case "response.output_text.delta", "response.output_text.done":
+				typ, partType, field = "message", "output_text", "text"
+			case "response.refusal.delta", "response.refusal.done":
+				typ, partType, field = "message", "refusal", "refusal"
+			case "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done":
+				typ, partType, field = "reasoning", "summary_text", "text"
+				idx, _ = asInt64(m["summary_index"])
+			case "response.function_call_arguments.delta", "response.function_call_arguments.done":
+				typ, field = "function_call", "arguments"
+			case "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
+				typ, field = "custom_tool_call", "input"
+			case "response.content_part.added", "response.content_part.done":
+				typ = "message"
+			case "response.reasoning_summary_part.added", "response.reasoning_summary_part.done":
+				typ = "reasoning"
+				idx, _ = asInt64(m["summary_index"])
+			default:
+				return nil
+			}
+			slot := getOrCreateSlot(outIdx, hasOutIdx || itemID == "", itemID, typ)
+			if slot.done {
+				return nil
+			}
+			if part := asMap(m["part"]); part != nil {
+				slot.parts[idx] = part
+				if strings.HasSuffix(evType, ".done") {
+					delete(slot.buffers, idx)
+				}
+				return nil
+			}
+			if partType != "" && slot.parts[idx] == nil {
+				slot.parts[idx] = map[string]any{"type": partType}
+			}
+			b := slot.buffers[idx]
+			if b == nil {
+				b = &strings.Builder{}
+				slot.buffers[idx] = b
+			}
+			if strings.HasSuffix(evType, ".done") {
+				if value, ok := m[field].(string); ok {
+					b.Reset()
+					b.WriteString(value)
+				}
+			} else {
+				b.WriteString(asString(m["delta"]))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if streamErr != "" {
+			return nil, errors.New(streamErr)
+		}
+		return nil, err
+	}
+	if len(finalResp) == 0 {
+		return nil, fmt.Errorf("codex SSE stream ended without response.completed")
+	}
+	return finalResp, nil
+}
+
 // prepareOutboundBody 根据源/目标协议决定同协议模型替换或跨协议请求转换（覆盖 5×5 全协议矩阵）
 func prepareOutboundBody(
 	sourceProto, targetProto appcfg.Protocol,
@@ -1508,6 +2027,8 @@ func prepareOutboundBody(
 	isStream bool,
 	isCountTokens bool,
 ) ([]byte, bool, error) {
+	sourceProto = canonicalProtocol(sourceProto)
+	targetProto = canonicalProtocol(targetProto)
 	if isSameProtocolFamily(sourceProto, targetProto) {
 		if codec, ok := ir.DefaultRegistry.Get(ir.ProtocolID(targetProto)); ok {
 			return codec.PatchSameProtocolBody(body, reqModel, targetModel), true, nil
@@ -1651,6 +2172,25 @@ func applyUpstreamHeaders(upReq *http.Request, incoming http.Header, upstream ap
 	ir.ApplyDefaultUpstreamHeaders(upReq, spec, isStream)
 }
 
+type upstreamContact struct{ endpoint, name string }
+
+func localAssistantRequest(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	return err == nil && net.ParseIP(host).IsLoopback() && r.Host != "" && isLoopbackListenAddr(r.Host)
+}
+
+func sanitizeGatewayUpstreamEndpoint(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
+		return ""
+	}
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	if path == "" || path == "/" {
+		return u.Scheme + "://" + u.Host
+	}
+	return u.Scheme + "://" + u.Host + path
+}
+
 // passthroughJSON 同协议非流式响应透传并顺带提取 Usage
 func passthroughJSON(resp *http.Response, w http.ResponseWriter, proto appcfg.Protocol) (Usage, error) {
 	body, err := io.ReadAll(resp.Body)
@@ -1687,8 +2227,51 @@ var (
 	}
 )
 
+const (
+	// sseUsageLineCap 限制同协议 SSE 被动用量合并器的单行解析缓冲硬上限（256 KiB），
+	// 防止超长无换行流在多路并发时滞留数百 MB 内存；超限行始终零阻塞原样透传给下游客户端。
+	sseUsageLineCap = 256 * 1024
+	// sseUsageBufShrinkCap 限制单行解析结束后保留的复用切片容量上限（64 KiB），
+	// 超过该阈值即释放底层数组避免大缓冲永久滞留内存。
+	sseUsageBufShrinkCap = 64 * 1024
+)
+
+// ssePassthroughStats 记录单次同协议 SSE 透明转发中被动用量解析器的缓冲与截断观测指标。
+type ssePassthroughStats struct {
+	Truncated      bool
+	Incomplete     bool
+	TruncatedLines int
+	MaxBufferCap   int
+}
+
+// appendBoundedSSELine 在不超过 limit 硬上限的前提下将 frag 追加到 buf，并将扩容容量严格封顶在 limit 以内。
+func appendBoundedSSELine(buf, frag []byte, limit int) ([]byte, bool) {
+	need := len(buf) + len(frag)
+	if need > limit {
+		return nil, false
+	}
+	if need > cap(buf) {
+		newCap := cap(buf) * 2
+		if newCap < need {
+			newCap = need
+		}
+		if newCap > limit {
+			newCap = limit
+		}
+		next := make([]byte, len(buf), newCap)
+		copy(next, buf)
+		buf = next
+	}
+	return append(buf, frag...), true
+}
+
 // passthroughSSE 同协议 SSE 透明流式转发并被动提取 Usage 供统计与日志记录
 func passthroughSSE(resp *http.Response, w http.ResponseWriter, proto appcfg.Protocol) (Usage, error) {
+	usage, _, err := passthroughSSEWithStats(resp, w, proto)
+	return usage, err
+}
+
+func passthroughSSEWithStats(resp *http.Response, w http.ResponseWriter, proto appcfg.Protocol) (Usage, ssePassthroughStats, error) {
 	setSSEHeaders(w)
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
@@ -1710,6 +2293,25 @@ func passthroughSSE(resp *http.Response, w http.ResponseWriter, proto appcfg.Pro
 	usageMarker := usageBytesByProto[proto]
 	var irUsage ir.Usage
 	var overflow []byte
+	var skippingOversizedLine bool
+	var stats ssePassthroughStats
+
+	resetOverflow := func() {
+		if cap(overflow) > sseUsageBufShrinkCap {
+			overflow = nil
+		} else {
+			overflow = overflow[:0]
+		}
+	}
+	markTruncated := func() {
+		if !skippingOversizedLine {
+			skippingOversizedLine = true
+			stats.Truncated = true
+			stats.Incomplete = true
+			stats.TruncatedLines++
+		}
+		overflow = nil
+	}
 
 	processLine := func(line []byte) {
 		if merger == nil || len(line) == 0 {
@@ -1728,28 +2330,55 @@ func passthroughSSE(resp *http.Response, w http.ResponseWriter, proto appcfg.Pro
 		}
 	}
 
+	finishUsage := func() Usage {
+		u := usageFromIR(irUsage)
+		u.UsageTruncated = stats.Truncated
+		return u
+	}
+
 	for {
 		frag, err := br.ReadSlice('\n')
 		if err == bufio.ErrBufferFull {
 			if len(frag) > 0 {
 				if _, werr := w.Write(frag); werr != nil {
-					return usageFromIR(irUsage), werr
+					return finishUsage(), stats, werr
 				}
-				if merger != nil {
-					overflow = append(overflow, frag...)
+				if merger != nil && !skippingOversizedLine {
+					next, ok := appendBoundedSSELine(overflow, frag, sseUsageLineCap)
+					if !ok {
+						markTruncated()
+					} else {
+						overflow = next
+						if cap(overflow) > stats.MaxBufferCap {
+							stats.MaxBufferCap = cap(overflow)
+						}
+					}
 				}
 			}
 			continue
 		}
 		if len(frag) > 0 {
 			if _, werr := w.Write(frag); werr != nil {
-				return usageFromIR(irUsage), werr
+				return finishUsage(), stats, werr
 			}
 		}
-		if len(overflow) > 0 {
-			overflow = append(overflow, frag...)
-			processLine(overflow)
-			overflow = overflow[:0]
+		if skippingOversizedLine {
+			// 超长单行已遇到换行或 EOF，跳过剩余片段并恢复解析下一行。
+			skippingOversizedLine = false
+			overflow = nil
+		} else if len(overflow) > 0 {
+			next, ok := appendBoundedSSELine(overflow, frag, sseUsageLineCap)
+			if !ok {
+				markTruncated()
+				skippingOversizedLine = false
+			} else {
+				overflow = next
+				if cap(overflow) > stats.MaxBufferCap {
+					stats.MaxBufferCap = cap(overflow)
+				}
+				processLine(overflow)
+				resetOverflow()
+			}
 		} else if len(frag) > 0 {
 			if flusher != nil && (bytes.Equal(frag, sseNewlineLF) || bytes.Equal(frag, sseNewlineCRLF)) {
 				flusher.Flush()
@@ -1761,15 +2390,17 @@ func passthroughSSE(resp *http.Response, w http.ResponseWriter, proto appcfg.Pro
 				if flusher != nil {
 					flusher.Flush()
 				}
-				return usageFromIR(irUsage), nil
+				return finishUsage(), stats, nil
 			}
-			return usageFromIR(irUsage), err
+			return finishUsage(), stats, err
 		}
 	}
 }
 
 // translateJSONResponse 执行跨协议非流式响应转换并写回客户端
 func translateJSONResponse(sourceProto, targetProto appcfg.Protocol, resp *http.Response, w http.ResponseWriter, reqModel string, customTools map[string]bool) (Usage, error) {
+	sourceProto = canonicalProtocol(sourceProto)
+	targetProto = canonicalProtocol(targetProto)
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return Usage{}, err
@@ -1798,13 +2429,14 @@ func translateJSONResponse(sourceProto, targetProto appcfg.Protocol, resp *http.
 		case appcfg.ProtocolOpenAIChat:
 			out, usage, terr = openAIChatToResponsesRespWithCustom(raw, reqModel, customTools)
 		case appcfg.ProtocolAnthropicMessages:
-			out, usage, terr = anthropicToResponsesRespWithCustom(raw, reqModel, customTools)
+			out, usage, terr = anthropicToResponsesRespWithCustom(raw, reqModel, customTools, true)
 		case appcfg.ProtocolGemini:
 			anthRaw, gUsage, gErr := GeminiToAnthropicResp(raw, reqModel)
 			if gErr != nil {
 				terr = gErr
 			} else {
-				out, _, terr = anthropicToResponsesRespWithCustom(anthRaw, reqModel, customTools)
+				// 经 Anthropic 中间格式中转的 Gemini 响应不得打上 anth_sig: 原生 Claude 签名前缀
+				out, _, terr = anthropicToResponsesRespWithCustom(anthRaw, reqModel, customTools, false)
 				usage = gUsage
 			}
 		default:
@@ -1919,6 +2551,8 @@ func translateJSONResponseViaIR(sourceProto, targetProto appcfg.Protocol, raw []
 type streamTranslatorFunc func(io.Reader, http.ResponseWriter, http.Flusher, string) (Usage, error)
 
 func resolveStreamTranslator(sourceProto, targetProto appcfg.Protocol, customTools map[string]bool) (streamTranslatorFunc, error) {
+	sourceProto = canonicalProtocol(sourceProto)
+	targetProto = canonicalProtocol(targetProto)
 	switch sourceProto {
 	case appcfg.ProtocolAnthropicMessages:
 		switch targetProto {
@@ -1933,8 +2567,11 @@ func resolveStreamTranslator(sourceProto, targetProto appcfg.Protocol, customToo
 		}
 
 	case appcfg.ProtocolOpenAIResponses, appcfg.ProtocolGrokResponses:
-		toResponses := func(in io.Reader, dst http.ResponseWriter, fl http.Flusher, m string) (Usage, error) {
-			return streamAnthropicToResponsesWithCustom(in, dst, fl, m, customTools)
+		toResponsesNativeAnth := func(in io.Reader, dst http.ResponseWriter, fl http.Flusher, m string) (Usage, error) {
+			return streamAnthropicToResponsesWithCustom(in, dst, fl, m, customTools, true)
+		}
+		toResponsesIntermediate := func(in io.Reader, dst http.ResponseWriter, fl http.Flusher, m string) (Usage, error) {
+			return streamAnthropicToResponsesWithCustom(in, dst, fl, m, customTools, false)
 		}
 		switch targetProto {
 		case appcfg.ProtocolOpenAIChat:
@@ -1942,14 +2579,14 @@ func resolveStreamTranslator(sourceProto, targetProto appcfg.Protocol, customToo
 				return streamOpenAIChatToResponsesWithCustom(in, dst, fl, m, customTools)
 			}, nil
 		case appcfg.ProtocolAnthropicMessages:
-			return toResponses, nil
+			return toResponsesNativeAnth, nil
 		case appcfg.ProtocolGemini:
 			return func(in io.Reader, dst http.ResponseWriter, fl http.Flusher, m string) (Usage, error) {
-				return pipeStreamViaAnthropic(in, dst, fl, m, StreamGeminiToAnthropic, toResponses)
+				return pipeStreamViaAnthropic(in, dst, fl, m, StreamGeminiToAnthropic, toResponsesIntermediate)
 			}, nil
 		case appcfg.ProtocolKiroEventStream:
 			return func(in io.Reader, dst http.ResponseWriter, fl http.Flusher, m string) (Usage, error) {
-				return pipeStreamViaAnthropic(in, dst, fl, m, StreamKiroToAnthropic, toResponses)
+				return pipeStreamViaAnthropic(in, dst, fl, m, StreamKiroToAnthropic, toResponsesIntermediate)
 			}, nil
 		}
 

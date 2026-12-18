@@ -12,21 +12,22 @@ import (
 
 // probeLiveWSLEnv 仅针对真实 Windows->WSL UNC 环境执行一次有界登录 shell env 采样（受 Win32 Job Object 约束）
 func probeLiveWSLEnv(env envscan.Environment) map[string]string {
-	if env.Kind != envscan.KindWSL || strings.TrimSpace(env.Distro) == "" {
+	return probeLiveWSLEnvCtx(context.Background(), env)
+}
+
+func probeLiveWSLEnvCtx(ctx context.Context, env envscan.Environment) map[string]string {
+	if env.Kind != envscan.KindWSL || strings.TrimSpace(env.Distro) == "" || wslUNCRootFromHome(env.HomeDir) == "" {
 		return nil
 	}
-	if wslUNCRootFromHome(env.HomeDir) == "" {
+	user := extractWSLUser(env)
+	if user == "" {
 		return nil
 	}
-	args := []string{"-d", strings.TrimSpace(env.Distro)}
-	if user := extractWSLUserFromEnv(env); user != "" {
-		args = append(args, "-u", user)
+	exe, err := resolveSystemWSLExecutable()
+	if err != nil {
+		return nil
 	}
-	args = append(args, "-e", "/bin/sh", "-s")
-	script := wslEnvironmentScript("")
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-	raw, err := runHiddenCmdInJob(ctx, 6*time.Second, script, "wsl.exe", args...)
+	raw, err := runHiddenCmdInJob(ctx, 6*time.Second, wslEnvironmentScript(""), exe, "-d", env.Distro, "-u", user, "--cd", "~", "-e", "/bin/sh", "-s")
 	if err != nil {
 		return nil
 	}

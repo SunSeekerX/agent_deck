@@ -50,20 +50,22 @@ type AgentDescriptor struct {
 
 // VisualConfigData carries visual configuration fields across the driver boundary.
 type VisualConfigData struct {
-	ReplaceProviderAuth bool
-	BaseURL             string
-	APIKey              string
-	Model               string
-	FastModel           string
-	SonnetModel         string
-	OpusModel           string
-	HaikuModel          string
-	SubagentModel       string
-	ReasoningModel      string
-	WireAPI             string
-	AuthMode            string
-	ExtraEnv            map[string]string
-	GatewayActive       bool
+	ReplaceProviderAuth  bool
+	AutoCompactEdited    bool
+	BaseURL              string
+	APIKey               string
+	Model                string
+	FastModel            string
+	SonnetModel          string
+	OpusModel            string
+	HaikuModel           string
+	SubagentModel        string
+	ReasoningModel       string
+	AutoCompactThreshold string
+	WireAPI              string
+	AuthMode             string
+	ExtraEnv             map[string]string
+	GatewayActive        bool
 }
 
 // VisualConfigDriver handles custom agent visual configuration read and patch writes.
@@ -240,4 +242,90 @@ type MCPFormatDriver interface {
 	AgentDriver
 	MCPConfigFormat() string
 	MCPTopKey() string
+}
+
+// AutoCompactStorageKind describes where an agent persists its auto-compaction threshold.
+type AutoCompactStorageKind string
+
+const (
+	AutoCompactStorageEnv        AutoCompactStorageKind = "env"
+	AutoCompactStorageConfigFile AutoCompactStorageKind = "config_file"
+)
+
+// AutoCompactPreset defines one recommended preset tier for an agent's auto-compaction threshold.
+type AutoCompactPreset struct {
+	ID          string
+	Value       string
+	LabelKey    string
+	HintKey     string
+	Recommended bool
+}
+
+// AutoCompactSpec declares official auto-compaction threshold metadata and presets for an agent.
+type AutoCompactSpec struct {
+	Supported       bool
+	StorageKind     AutoCompactStorageKind
+	KeyName         string
+	FormatKind      string // "agy_override" | "percent_int" | "tokens_int"
+	Placeholder     string
+	DefaultLabelKey string
+	NoteKey         string
+	Presets         []AutoCompactPreset
+}
+
+// AutoCompactDriver declares native auto-compaction threshold support and recommended preset tiers.
+type AutoCompactDriver interface {
+	AgentDriver
+	AutoCompactSpec() AutoCompactSpec
+}
+
+// UninstallSpec declares verified package, extension, native layout, and sibling-sharing metadata
+// used to plan safe multi-installation agent uninstallation and optional exclusive config cleanup.
+type UninstallSpec struct {
+	NPMPackages          []string
+	PNPMPackages         []string
+	BunPackages          []string
+	BrewFormulae         []string
+	BrewCasks            []string
+	WingetIDs            []string
+	MSStoreIDs           []string
+	ScoopPackages        []string
+	UVToolPackages       []string
+	PipxPackages         []string
+	PipPackages          []string
+	VSCodeExtensionIDs   []string
+	SelfUninstallArgs    []string // Official CLI self-uninstall args run against the verified binary (e.g. ["uninstall", "--yes"] for hermes)
+	PreUninstallSvcArgs  []string // Official pre-uninstall service stop/remove args that must succeed first (e.g. ["uninstall", "--service", "--yes", "--non-interactive"] for openclaw)
+	NativeLayoutKind     string   // Official native installer layout identifier (claude | codex | grok | opencode | kiro_cli | cursor_cli | antigravity_cli | omp)
+	ExclusiveConfigDirs  []string // Optional exclusive config/cache dirs ("home:.claude", "appdata:Cursor", "localappdata:Kiro-Cli", "xdg_config:opencode", "xdg_data:opencode")
+	SiblingAgentIDs      []string // Sibling agents that share config directories (locked against deletion while sibling remains installed)
+	SoftwareManagerQuery string   // Search hint when handing off a Windows Desktop/IDE app to ModuleSoftware
+}
+
+// IsEmpty reports whether the UninstallSpec declares no lifecycle uninstall metadata.
+func (u UninstallSpec) IsEmpty() bool {
+	return len(u.NPMPackages) == 0 &&
+		len(u.PNPMPackages) == 0 &&
+		len(u.BunPackages) == 0 &&
+		len(u.BrewFormulae) == 0 &&
+		len(u.BrewCasks) == 0 &&
+		len(u.WingetIDs) == 0 &&
+		len(u.MSStoreIDs) == 0 &&
+		len(u.ScoopPackages) == 0 &&
+		len(u.UVToolPackages) == 0 &&
+		len(u.PipxPackages) == 0 &&
+		len(u.PipPackages) == 0 &&
+		len(u.VSCodeExtensionIDs) == 0 &&
+		len(u.SelfUninstallArgs) == 0 &&
+		len(u.PreUninstallSvcArgs) == 0 &&
+		u.NativeLayoutKind == "" &&
+		len(u.ExclusiveConfigDirs) == 0 &&
+		len(u.SiblingAgentIDs) == 0 &&
+		u.SoftwareManagerQuery == ""
+}
+
+// LifecycleSpecDriver declares official uninstall ownership and cleanup metadata for an agent.
+type LifecycleSpecDriver interface {
+	AgentDriver
+	UninstallSpec() UninstallSpec
 }

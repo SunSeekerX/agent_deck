@@ -63,6 +63,10 @@ func resolveEffectiveProtocol(agent DiscoveredAgent, auth EndpointAuthInfo, allo
 			if wire == "chat" || wire == "chat_completions" || wire == "openai_chat" || wire == "openai_chat_completions" {
 				return refineVendorProtocol("openai_chat_completions", "OpenAI Chat", "/v1/chat/completions", endpoint)
 			}
+			if (wire == "messages" || wire == "anthropic" || wire == "anthropic_messages" || wire == "claude_messages") &&
+				containsProtocol(drv.SupportedProtocols(), "anthropic_messages") {
+				return refineVendorProtocol("claude_messages", "Claude Messages", "/v1/messages", endpoint)
+			}
 			if wp.AllowVendorRefine {
 				return refineVendorProtocol(wp.Code, wp.Label, wp.WirePath, endpoint)
 			}
@@ -115,6 +119,77 @@ func resolveEffectiveProtocol(agent DiscoveredAgent, auth EndpointAuthInfo, allo
 	default:
 		return refineVendorProtocol("openai_chat_completions", "OpenAI Chat", "/v1/chat/completions", endpoint)
 	}
+}
+
+// WireAPIOption 表示 Agent 基础连接表单中允许用户切换的官方协议选项。
+type WireAPIOption struct {
+	Value string
+	Label string
+}
+
+// WireAPIOptionsForAgent 按各官方 CLI 真实支持的线协议返回可选 Wire API 列表。
+// 返回 nil 表示该 Agent 为单一固定协议（如 Codex / Claude Code / Gemini CLI / Kiro / Cursor），界面应隐藏 Wire API 选择区。
+func WireAPIOptionsForAgent(agentID string) []WireAPIOption {
+	canonical := strings.ToLower(strings.TrimSpace(contract.DefaultRegistry.ResolveID(agentID)))
+	switch canonical {
+	case "grokbuild":
+		return []WireAPIOption{
+			{Value: "responses", Label: "responses"},
+			{Value: "chat_completions", Label: "chat_completions"},
+			{Value: "messages", Label: "messages"},
+		}
+	case "antigravity", "antigravity_cli":
+		return []WireAPIOption{
+			{Value: "gemini", Label: "gemini"},
+			{Value: "anthropic", Label: "anthropic"},
+			{Value: "responses", Label: "responses"},
+		}
+	case "cursor", "cursor_cli":
+		return nil
+	}
+	drv, ok := contract.DefaultRegistry.LookupProtocolProfile(canonical)
+	if !ok {
+		return nil
+	}
+	wp := drv.WireProtocol()
+	protos := drv.SupportedProtocols()
+	if len(protos) <= 1 || wp.FixedNative || wp.DetectFromConfig {
+		return nil
+	}
+	seen := map[string]bool{}
+	var opts []WireAPIOption
+	add := func(val string) {
+		if val == "" || seen[val] {
+			return
+		}
+		seen[val] = true
+		opts = append(opts, WireAPIOption{Value: val, Label: val})
+	}
+	for _, proto := range protos {
+		switch strings.ToLower(strings.TrimSpace(proto)) {
+		case "openai_responses", "grok_responses":
+			add("responses")
+		case "openai_chat":
+			add("chat")
+		case "anthropic_messages":
+			add("anthropic")
+		case "gemini":
+			add("gemini")
+		}
+	}
+	if len(opts) <= 1 {
+		return nil
+	}
+	return opts
+}
+
+func containsProtocol(protos []string, target string) bool {
+	for _, p := range protos {
+		if strings.EqualFold(strings.TrimSpace(p), target) {
+			return true
+		}
+	}
+	return false
 }
 
 // detectOpenCodeWireProtocol 从 opencode.jsonc 的 model / provider.@ai-sdk npm 包解析真实线协议

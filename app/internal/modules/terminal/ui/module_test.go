@@ -206,6 +206,7 @@ type stubCodeWorkspacePort struct {
 }
 
 func (p *stubCodeWorkspacePort) IsWorkspaceMode() bool { return p.workspaceMode }
+func (p *stubCodeWorkspacePort) HandleDroppedPaths(_ []string) {}
 func (p *stubCodeWorkspacePort) JumpToLocation(path string, line, col int) {
 	p.jumps = append(p.jumps, struct {
 		path string
@@ -222,6 +223,7 @@ func (p *stubCodeWorkspacePort) RenderSidebar(_ uikit.Palette) {}
 func (p *stubCodeWorkspacePort) SidebarWidth() float32         { return 280 }
 func (p *stubCodeWorkspacePort) SetSidebarWidth(_ float32)     {}
 func (p *stubCodeWorkspacePort) IsTerminalOnlyLayout() bool    { return false }
+func (p *stubCodeWorkspacePort) SetProjectTerminalMode(bool)   {}
 
 type stubEditorPort struct {
 	opened []host.EditorOpenRequest

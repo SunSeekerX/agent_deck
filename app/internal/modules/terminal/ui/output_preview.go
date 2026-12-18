@@ -1,6 +1,7 @@
 package ui
 
 import (
+	termkit "agent_deck/internal/drivers/terminal/kit"
 	"sync"
 	"sync/atomic"
 )
@@ -9,11 +10,12 @@ const terminalPreviewBytes = 4096
 
 // terminalOutputPreview 只保留输出流尾部，读取成本不依赖 Ghostty 的滚屏历史长度。
 type terminalOutputPreview struct {
-	mu           sync.Mutex
-	tail         []byte
-	seq          atomic.Uint64
-	bytesWritten atomic.Uint64
-	onWrite      *atomic.Uint64
+	historyFilter termkit.HistoryPreviewFilter
+	mu            sync.Mutex
+	tail          []byte
+	seq           atomic.Uint64
+	bytesWritten  atomic.Uint64
+	onWrite       *atomic.Uint64
 }
 
 func (p *terminalOutputPreview) Write(data []byte) {
@@ -21,6 +23,8 @@ func (p *terminalOutputPreview) Write(data []byte) {
 		return
 	}
 	p.mu.Lock()
+	rawLen := len(data)
+	data = p.historyFilter.Feed(data)
 	if len(data) >= terminalPreviewBytes {
 		p.tail = append(p.tail[:0], data[len(data)-terminalPreviewBytes:]...)
 	} else {
@@ -31,7 +35,7 @@ func (p *terminalOutputPreview) Write(data []byte) {
 		p.tail = append(p.tail, data...)
 	}
 	p.seq.Add(1)
-	p.bytesWritten.Add(uint64(len(data)))
+	p.bytesWritten.Add(uint64(rawLen))
 	p.mu.Unlock()
 	if p.onWrite != nil {
 		p.onWrite.Add(1)

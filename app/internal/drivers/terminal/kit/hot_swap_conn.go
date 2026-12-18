@@ -155,6 +155,11 @@ type namedOutputWatcher struct {
 	fn func([]byte)
 }
 
+type streamLoggerBinding struct {
+	writer io.Writer
+	wg     sync.WaitGroup
+}
+
 // ReconnectableConn 透明包裹底层 PTY 连接与工厂函数，实现 io.ReadWriteCloser + Resize + ClearConsole：
 //   - 进程退出保活：不向前端 mygo 返回 EOF，输出由调用方本地化的退出横幅并阻塞等待 Restart() 或 Close()；
 //   - 无缝热重启：Restart() 先注入 DECSTR 与模式清理序列（完整保留滚动历史），再拉起全新底层 ConPTY 续读；
@@ -170,6 +175,7 @@ type ReconnectableConn struct {
 	eofReached     bool
 	keepAlive      bool
 	generation     uint64
+	inputVersion   atomic.Uint64
 	cols           int
 	rows           int
 	feCols         int
@@ -217,8 +223,9 @@ type ReconnectableConn struct {
 	extraWatchMu     sync.Mutex
 	extraWatchers    atomic.Pointer[[]namedOutputWatcher]
 	hasLogger        atomic.Bool
+	logSetMu         sync.Mutex
 	logMu            sync.Mutex
-	streamLogger     io.Writer
+	streamLogger     *streamLoggerBinding
 	osc7501ReplyBusy atomic.Bool
 }
 
@@ -326,6 +333,11 @@ func (r *ReconnectableConn) WriteControlReply(p []byte) error {
 	r.mu.Unlock()
 
 	r.writeMu.Lock()
+	if control, ok := cur.(interface{ WriteControlReply([]byte) error }); ok {
+		err := control.WriteControlReply(p)
+		r.writeMu.Unlock()
+		return err
+	}
 	_, err := WriteAllChunked(cur, p, DefaultPTYWriteChunkBytes)
 	r.writeMu.Unlock()
 	return err
@@ -349,15 +361,28 @@ func (r *ReconnectableConn) SetDebugTap(tap *DebugTapPipe) {
 	r.debugTap.Store(tap)
 }
 
-// SetStreamLogger 绑定（或传入 nil 解绑）零丢行流式日志写入器；返回后确保不再有并发写入旧 Writer。
+// SetStreamLogger 绑定（或传入 nil 解绑）零丢行流式日志写入器；
+// 锁外等待旧 Writer 全部在途 Write 返回，确保解绑返回后不再有并发写入旧 Writer 且避免 AB-BA 锁反转。
 func (r *ReconnectableConn) SetStreamLogger(w io.Writer) {
 	if r == nil {
 		return
 	}
+	var next *streamLoggerBinding
+	if w != nil {
+		next = &streamLoggerBinding{writer: w}
+	}
+	r.logSetMu.Lock()
+	defer r.logSetMu.Unlock()
+
 	r.logMu.Lock()
-	r.streamLogger = w
-	r.hasLogger.Store(w != nil)
+	prev := r.streamLogger
+	r.streamLogger = next
+	r.hasLogger.Store(next != nil)
 	r.logMu.Unlock()
+
+	if prev != nil {
+		prev.wg.Wait()
+	}
 }
 
 // SetOutputWatcher 绑定（或传入 nil 解绑）主输出监控钩子（用于内部 Bracketed Paste 等系统级状态追踪）。
@@ -766,6 +791,9 @@ func (r *ReconnectableConn) Write(p []byte) (int, error) {
 	}
 
 	r.writeMu.Lock()
+	if len(p) > 0 {
+		r.inputVersion.Add(1)
+	}
 	n, err := cur.Write(p)
 	r.writeMu.Unlock()
 	if n > 0 {
@@ -1210,10 +1238,15 @@ func (r *ReconnectableConn) dispatchReadHooks(chunk []byte) {
 	}
 	if r.hasLogger.Load() {
 		r.logMu.Lock()
-		if r.streamLogger != nil {
-			_, _ = r.streamLogger.Write(chunk)
+		binding := r.streamLogger
+		if binding != nil {
+			binding.wg.Add(1)
 		}
 		r.logMu.Unlock()
+		if binding != nil {
+			_, _ = binding.writer.Write(chunk)
+			binding.wg.Done()
+		}
 	}
 	if box := r.outputWatcher.Load(); box != nil && box.fn != nil {
 		box.fn(chunk)
@@ -1232,4 +1265,42 @@ func (r *ReconnectableConn) wakeReader() {
 	case r.wakeCh <- struct{}{}:
 	default:
 	}
+}
+
+// InputGeneration is zero while disconnected, starting or read-only.
+func (r *ReconnectableConn) InputGeneration() uint64 {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.state != reconnectStateRunning || r.curConn == nil || r.readOnly.Load() {
+		return 0
+	}
+	return r.generation
+}
+
+func (r *ReconnectableConn) InputVersion() uint64 { return r.inputVersion.Load() }
+
+// WriteHistory binds a unicast write to the original PTY, even across a hot restart.
+func (r *ReconnectableConn) WriteHistory(generation uint64, prepare func() []byte) bool {
+	if r == nil || generation == 0 {
+		return false
+	}
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	r.mu.Lock()
+	if r.closed || r.state != reconnectStateRunning || r.curConn == nil || r.generation != generation || r.readOnly.Load() {
+		r.mu.Unlock()
+		return false
+	}
+	cur := r.curConn
+	r.mu.Unlock()
+	data := prepare()
+	if len(data) == 0 || r.InputGeneration() != generation {
+		return false
+	}
+	r.inputVersion.Add(1)
+	n, err := cur.Write(data)
+	return err == nil && n == len(data)
 }

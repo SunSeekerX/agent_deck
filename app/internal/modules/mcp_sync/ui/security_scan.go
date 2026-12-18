@@ -159,35 +159,10 @@ func (ctrl *Controller) guardedSyncSingleMCP(srvIdx int, agentID string, nextEna
 	})
 }
 
-// guardedSyncAllMCP checks whether any enabled MCP server has unresolved high-severity audit risks.
+// guardedSyncAllMCP opens the read-only change preview modal (merging any high-severity audit warnings)
+// and keeps unchecked-agent removal opt-in by default.
 func (ctrl *Controller) guardedSyncAllMCP() {
-	st := ctrl.ensureMCPSecUI()
-	var riskyNames []string
-	for _, srv := range ctrl.mcpServers {
-		if srv.Disabled {
-			continue
-		}
-		key := firstNonEmpty(srv.ID, srv.Name)
-		if res, ok := st.AuditResults[key]; ok && syncmgr.HasHighMCPAuditSecurityRisks(res) {
-			riskyNames = append(riskyNames, srv.Name)
-		}
-	}
-	if len(riskyNames) == 0 {
-		ctrl.syncAllMCPAsync()
-		return
-	}
-	ctrl.confirm(host.ConfirmSpec{
-		Title: i18n.T("t_mcp_sec_sync_confirm_title"),
-		Message: i18n.Tf("t_mcp_sec_sync_all_confirm_msg", i18n.Args{
-			"count": len(riskyNames),
-			"names": strings.Join(riskyNames, ", "),
-		}),
-		ConfirmLabel: i18n.T("t_mcp_sec_sync_confirm_btn"),
-		Danger:       true,
-		OnConfirm: func() {
-			ctrl.syncAllMCPAsync()
-		},
-	})
+	ctrl.OpenSyncAllMCPPreview()
 }
 
 func formatMCPAuditRiskSummary(res syncmgr.MCPAuditResult) string {

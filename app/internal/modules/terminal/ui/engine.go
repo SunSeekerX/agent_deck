@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -43,6 +44,7 @@ type terminalPane struct {
 	ErrorMsg           string
 	SearchStatus       terminal.SearchStatus
 	searchStatusSig    *ui.Signal[terminal.SearchStatus]
+	hoverLinkSig       *ui.Signal[string]
 	DemoLines          []string
 	LaunchOpts         termkit.LaunchOptions
 	ExtraEnv           map[string]string
@@ -57,6 +59,8 @@ type terminalPane struct {
 	Sniffer            *termkit.TerminalStreamSniffer
 	ScrollbarTracker   *termkit.ScrollbarTracker
 	HistoryRing        *termkit.CommandHistoryRing
+	cmdTracker         *termkit.CmdLineInputTracker
+	historyDir         atomic.Pointer[string]
 	Progress           termkit.ProgressReport
 	LastCmdExit        int
 	HasLastCmdExit     bool
@@ -64,6 +68,7 @@ type terminalPane struct {
 	Elevated           bool
 	LazyPending        bool
 	LazyFeed           []byte
+	LazyHistory        []string
 	IsDebugTap         bool
 	DebugTapTarget     string
 	DebugTapPaneID     string
@@ -77,6 +82,8 @@ type terminalPane struct {
 	bracketedMode      atomic.Bool
 	kittyPasteMode     atomic.Bool
 	pasteModes         termkit.PasteModeTracker
+	seedMu             sync.Mutex
+	activeSeedPath     string
 }
 
 func (p *terminalPane) currentDir() string {
@@ -212,6 +219,13 @@ type terminalSession struct {
 	ZoomedPaneID       string
 	PaneFocusMRU       []string
 	TornOut            bool
+}
+
+func (p *terminalPane) hoverLinkSignal() *ui.Signal[string] {
+	if p.hoverLinkSig == nil {
+		p.hoverLinkSig = ui.NewSignal("")
+	}
+	return p.hoverLinkSig
 }
 
 func (p *terminalPane) searchStatusSignal() *ui.Signal[terminal.SearchStatus] {
@@ -498,6 +512,10 @@ type terminalWorkspaceState struct {
 	KeybindConflict keybindConflictModalState
 	MRUSwitcher     mruSwitcherModalState
 	SaveSnippet     saveSnippetModalState
+	CommandHistory  termtheme.CommandHistoryModalState
+	historyInput    terminal.HistoryInput
+	historyPane     *terminalPane
+	HistoryStore    *termkit.CommandHistoryStore
 	ClosedHistory   *termkit.ClosedHistoryStack
 	Quake           quakeWindowState
 	TearOutWindows  map[string]*tearOutWindowEntry
@@ -1103,10 +1121,10 @@ func (m *Module) terminalShellTempDir() string {
 }
 
 func (m *Module) createTerminalPaneWithOptsAndEnv(sessID string, prof termkit.Profile, workDir, command string, env envscan.Environment, initialTitle string, launchOpts termkit.LaunchOptions, extraEnv map[string]string, reusePaneID string) (*terminalPane, error) {
-	return m.createTerminalPaneInternal(sessID, prof, workDir, command, env, initialTitle, launchOpts, extraEnv, reusePaneID, nil)
+	return m.createTerminalPaneInternal(sessID, prof, workDir, command, env, initialTitle, launchOpts, extraEnv, reusePaneID, nil, nil)
 }
 
-func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile, workDir, command string, env envscan.Environment, initialTitle string, launchOpts termkit.LaunchOptions, extraEnv map[string]string, reusePaneID string, initialFeed []byte) (*terminalPane, error) {
+func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile, workDir, command string, env envscan.Environment, initialTitle string, launchOpts termkit.LaunchOptions, extraEnv map[string]string, reusePaneID string, initialFeed []byte, seedCommands []string) (*terminalPane, error) {
 	spec := termkit.BuildLaunchSpecWithOptions(prof, workDir, command, env, launchOpts)
 	paneID := strings.TrimSpace(reusePaneID)
 	if paneID == "" {
@@ -1126,12 +1144,17 @@ func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile,
 	launchCmd := append([]string(nil), spec.Command...)
 	mergedExtra := make(map[string]string, len(extraEnv)+2)
 	for k, v := range extraEnv {
-		mergedExtra[k] = v
+		if !strings.EqualFold(strings.TrimSpace(k), "AGENT_DECK_HIST_SEED") {
+			mergedExtra[k] = v
+		}
 	}
 	shellIntegrationPS := false
+	siInjected := false
+	shellFamily := ""
 	if len(launchCmd) > 0 {
-		shellFamily := termkit.ShellFamily(launchCmd[0], spec.IsWSL)
+		shellFamily = termkit.ShellFamily(launchCmd[0], spec.IsWSL)
 		siPlan := termkit.PrepareShellIntegration(shellFamily, spec.IsWSL, launchCmd[0], launchCmd[1:], m.terminalShellTempDir(), tc.ShellIntegrationEnabled())
+		siInjected = siPlan.Injected
 		if strings.TrimSpace(siPlan.Program) != "" {
 			launchCmd = append([]string{siPlan.Program}, siPlan.Args...)
 		}
@@ -1143,25 +1166,20 @@ func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile,
 		}
 	}
 
-	envBuilder := func() []string {
-		var base []string
-		if m.cfg().Terminal.ReloadEnvEnabled() {
-			base = termkit.RegenerateWindowsEnvironment()
-		}
-		if len(base) == 0 {
-			base = os.Environ()
-		}
-		merged := termkit.InjectTerminalSessionEnv(base, paneID, prof.ID, mergedExtra)
-		if launchOpts.SanitizeEnv {
-			merged, _ = termkit.SanitizeLaunchEnv(merged, launchOpts.SanitizeAgentID)
-		}
-		return merged
-	}
-	if len(extraEnv) > 0 {
-		spec.Env = mergeTerminalExtraEnv(spec.Env, extraEnv, spec.IsWSL)
-	}
-
+	m.refreshHistoryPolicy()
 	histRing := termkit.NewCommandHistoryRing(termkit.DefaultCommandHistoryLimit)
+	histRing.BindPersistence(&m.historyAllowed)
+	if !m.historyAllowed.Load() {
+		seedCommands = nil
+	}
+	elevated := m.isPaneElevated(prof.Elevate)
+	if !elevated && len(seedCommands) > 0 {
+		histRing.SeedCommands(seedCommands)
+	}
+	var cmdTracker *termkit.CmdLineInputTracker
+	if !elevated && !spec.IsWSL && shellFamily == "cmd" {
+		cmdTracker = &termkit.CmdLineInputTracker{}
+	}
 	pane := &terminalPane{
 		ID:                 paneID,
 		Title:              strings.TrimSpace(initialTitle),
@@ -1175,8 +1193,50 @@ func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile,
 		ExtraEnv:           envCopy,
 		CreatedAt:          time.Now(),
 		HistoryRing:        histRing,
-		Elevated:           termkit.IsCurrentProcessElevated() || prof.Elevate,
+		cmdTracker:         cmdTracker,
+		Elevated:           elevated,
 		shellIntegrationPS: shellIntegrationPS,
+	}
+	initialDir := firstNonEmpty(spec.DisplayDir, workDir)
+	pane.historyDir.Store(&initialDir)
+
+	buildEnv := func(withHistorySeed bool) []string {
+		var base []string
+		if m.historyReloadEnv.Load() {
+			base = termkit.RegenerateWindowsEnvironment()
+		}
+		if len(base) == 0 {
+			base = os.Environ()
+		}
+		spawnExtra := make(map[string]string, len(mergedExtra)+2)
+		for k, v := range mergedExtra {
+			spawnExtra[k] = v
+		}
+		// 仅在真正启动且启用了会话级 Shell Integration 的交互式终端时单次生成种子，
+		// 杜绝构造 Options 时重复生成或向非交互进程泄露种子文件路径。
+		if withHistorySeed && siInjected {
+			if seedPath, seedExtra := m.prepareHistorySeedEnvForPane(pane, shellFamily, spec.IsWSL, histRing); len(seedExtra) > 0 {
+				pane.setActiveSeedPath(seedPath)
+				for k, v := range seedExtra {
+					if strings.EqualFold(k, "WSLENV") && spawnExtra["WSLENV"] != "" {
+						spawnExtra["WSLENV"] = spawnExtra["WSLENV"] + ":" + v
+					} else {
+						spawnExtra[k] = v
+					}
+				}
+			}
+		}
+		merged := termkit.InjectTerminalSessionEnv(base, paneID, prof.ID, spawnExtra)
+		if launchOpts.SanitizeEnv {
+			merged, _ = termkit.SanitizeLaunchEnv(merged, launchOpts.SanitizeAgentID)
+		}
+		return merged
+	}
+	baseEnvBuilder := func() []string { return buildEnv(false) }
+	spawnEnvBuilder := func() []string { return buildEnv(true) }
+	if len(extraEnv) > 0 {
+		spec.Env = mergeTerminalExtraEnv(spec.Env, extraEnv, spec.IsWSL)
+		pane.Spec = spec
 	}
 
 	if m.isDemo() || m.disableDesktop() {
@@ -1241,11 +1301,15 @@ func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile,
 				m.bumpMain()
 			})
 		},
+		OnCommandRecorded: func(mark termkit.CommandMark) {
+			m.recordTerminalCommandToStore(pane, mark)
+		},
 		OnCWD: func(path string) {
 			clean := strings.TrimSpace(path)
 			if clean == "" {
 				return
 			}
+			pane.historyDir.Store(&clean)
 			m.updateUI(func() {
 				if !m.isCurrentTerminalPaneAllowExited(sessID, pane) {
 					return
@@ -1296,7 +1360,7 @@ func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile,
 	opts := terminal.Options{
 		Command:          launchCmd,
 		Dir:              spec.Dir,
-		Env:              envBuilder(),
+		Env:              baseEnvBuilder(),
 		Font:             m.resolveTerminalFont(),
 		Theme:            lightTh,
 		DarkTheme:        darkTh,
@@ -1389,24 +1453,7 @@ func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile,
 			}
 		},
 		OnPaste: func(d transfer.Data) bool {
-			if txt, err := d.Read(transfer.Text); err == nil && len(txt) > 0 {
-				return m.handleTerminalPanePaste(sessID, pane, txt)
-			}
-			if files, err := d.Files(); err == nil && len(files) > 0 && pane.Term != nil {
-				if m.warnCMDPathPaste(files, pane.Spec) {
-					return true
-				}
-				if formatted := termkit.FormatPathsForLaunchSpec(files, pane.Spec); formatted != "" {
-					pane.Term.Paste(formatted)
-					return true
-				}
-			}
-			if !pane.kittyPasteMode.Load() && pane.Term != nil {
-				if pngBytes, err := d.Read(transfer.PNG); err == nil && termkit.IsValidPNG(pngBytes) {
-					return m.pasteTerminalClipboardImageTemp(pane, pngBytes)
-				}
-			}
-			return false
+			return m.handleTerminalOnPaste(sessID, pane, d)
 		},
 		OnDrop: func(files []string) bool {
 			if len(files) == 0 || pane.Term == nil {
@@ -1427,6 +1474,9 @@ func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile,
 				s.searchStatusSignal().Set(st)
 			}
 		},
+		OnHoverLink: func(link string, _ bool, _ ui.Rect) {
+			pane.hoverLinkSignal().Set(link)
+		},
 		OpenLink: func(link string) bool {
 			return m.handleTerminalLinkOpen(pane, link)
 		},
@@ -1444,7 +1494,7 @@ func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile,
 	attachTerminalManagedConn(&opts, pane, managedConnConfig{
 		Command:          launchCmd,
 		Dir:              spec.Dir,
-		EnvBuilder:       envBuilder,
+		EnvBuilder:       spawnEnvBuilder,
 		DisableKeepAlive: closeMode == "always",
 		Sniffer:          sniffer,
 		OnProcessExit: func(code int) {
@@ -1477,6 +1527,20 @@ func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile,
 			return m.broadcastConnsForSession(sessID, pane.ID)
 		},
 		PreviewWriteCounter: &m.previewWriteSeq,
+		OnInputWrite: func(b []byte, rootPID int) {
+			if pane.cmdTracker == nil || pane.Elevated || len(b) == 0 {
+				return
+			}
+			if termkit.ProcessHasActiveChild(rootPID) {
+				pane.cmdTracker.Reset()
+				return
+			}
+			for _, cmd := range pane.cmdTracker.Feed(b) {
+				if mark, ok := pane.HistoryRing.RecordExplicitCommand(cmd, nil); ok {
+					m.recordTerminalCommandToStore(pane, mark)
+				}
+			}
+		},
 	})
 
 	term, err := terminal.New(opts)
@@ -1518,7 +1582,43 @@ func (m *Module) warnCMDPathPaste(files []string, spec termkit.LaunchSpec) bool 
 	return true
 }
 
-func (m *Module) handleTerminalPanePaste(sessID string, pane *terminalPane, rawBytes []byte) bool {
+func (m *Module) handleTerminalOnPaste(sessID string, pane *terminalPane, d transfer.Data) bool {
+	if pane == nil {
+		return false
+	}
+	files, _ := d.Files()
+	txt, txtErr := d.Read(transfer.Text)
+	kittyMode := pane.kittyPasteMode.Load()
+	// 仅在非 Kitty 5522 模式下将文件列表转为目标 Shell 转义路径文本；
+	// Kitty 5522 模式下保留原始多格式 transfer.Data（含 text/uri-list 与 text/plain）直通给终端应用。
+	if !kittyMode && len(files) > 0 && pane.Term != nil && (txtErr != nil || len(txt) == 0 || termkit.ClipboardTextMatchesFiles(string(txt), files)) {
+		if m.warnCMDPathPaste(files, pane.Spec) {
+			return true
+		}
+		if formatted := termkit.FormatPathsForLaunchSpec(files, pane.Spec); formatted != "" {
+			pane.Term.Paste(formatted)
+			return true
+		}
+	}
+	if txtErr == nil && len(txt) > 0 {
+		return m.handleTerminalPanePaste(sessID, pane, txt, d)
+	}
+	if !kittyMode && pane.Term != nil {
+		if pngBytes, err := d.Read(transfer.PNG); err == nil && termkit.IsValidPNG(pngBytes) {
+			return m.pasteTerminalClipboardImageTemp(pane, pngBytes)
+		}
+		if !m.disableDesktop() {
+			if payload, ok := termkit.ReadNativeClipboardImage(); ok {
+				if pngBytes, okPNG := termkit.ClipboardImagePayloadToPNG(payload); okPNG {
+					return m.pasteTerminalClipboardImageTemp(pane, pngBytes)
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (m *Module) handleTerminalPanePaste(sessID string, pane *terminalPane, rawBytes []byte, clipboard ...transfer.Data) bool {
 	if pane == nil || len(rawBytes) == 0 {
 		return false
 	}
@@ -1537,13 +1637,22 @@ func (m *Module) handleTerminalPanePaste(sessID string, pane *terminalPane, rawB
 	}
 	if dec.NeedsConfirm {
 		m.openPasteConfirmModal(sessID, pane.ID, dec)
+		if kittyMode && !dec.HasUnsafeControl && len(clipboard) > 0 {
+			snapshot, err := clipboard[0].Materialize(clipboard[0].Formats())
+			if err != nil {
+				m.closePasteConfirmModal()
+				m.toast(i18n.T("t_term_paste_confirm_title"), err.Error(), "error")
+				return true
+			}
+			m.ws.PasteConfirm.ClipboardData = snapshot
+		}
 		return true
 	}
 	if dec.Text == "" {
 		return true
 	}
 	if kittyMode {
-		if dec.Text != raw && pane.Term != nil {
+		if dec.HasUnsafeControl && pane.Term != nil {
 			pane.Term.Paste(dec.Text)
 			return true
 		}
@@ -1617,6 +1726,13 @@ func (m *Module) pasteTerminalClipboardImageChoosePath(pane *terminalPane) {
 		data, _ = mygo.Clipboard.Read(transfer.PNG)
 	}
 	pngBytes, _ := data.Read(transfer.PNG)
+	if !termkit.IsValidPNG(pngBytes) && !m.disableDesktop() {
+		if payload, ok := termkit.ReadNativeClipboardImage(); ok {
+			if converted, okPNG := termkit.ClipboardImagePayloadToPNG(payload); okPNG {
+				pngBytes = converted
+			}
+		}
+	}
 	if !termkit.IsValidPNG(pngBytes) {
 		m.toast(i18n.T("t_term_toast_clipboard_no_image"), "", "info")
 		return
@@ -1887,6 +2003,7 @@ func (m *Module) CloseNativeTerminalPane(sessID, paneID string) {
 			m.pushClosedPane(sess, pane, parentAxis)
 		}
 		m.detachDebugTapForPane(sess, pane)
+		pane.cleanupActiveSeedFile()
 		if pane.Term != nil {
 			_ = pane.Term.Close()
 			pane.Term = nil
@@ -1934,6 +2051,7 @@ func (m *Module) CloseTerminalSession(sessID string) {
 			m.autoArchiveBeforeClose(entry.Session)
 			for _, p := range entry.Session.Panes {
 				if p != nil {
+					p.cleanupActiveSeedFile()
 					if p.Term != nil {
 						_ = p.Term.Close()
 						p.Term = nil
@@ -1967,6 +2085,7 @@ func (m *Module) CloseTerminalSession(sessID string) {
 	m.autoArchiveBeforeClose(sess)
 	for _, p := range sess.Panes {
 		if p != nil {
+			p.cleanupActiveSeedFile()
 			if p.Term != nil {
 				_ = p.Term.Close()
 				p.Term = nil
@@ -2058,7 +2177,11 @@ func (m *Module) RestartTerminalPane(sessID, paneID string) error {
 		_ = old.Term.Close()
 		old.Term = nil
 	}
-	fresh, err := m.createTerminalPaneWithOptsAndEnv(sess.ID, old.Profile, dir, old.Command, old.Env, old.Title, old.LaunchOpts, old.ExtraEnv, old.ID)
+	var seedHistory []string
+	if !old.Elevated && old.HistoryRing != nil {
+		seedHistory = old.HistoryRing.ExportSafeCommands(termkit.MaxWindowCommandHistory)
+	}
+	fresh, err := m.createTerminalPaneInternal(sess.ID, old.Profile, dir, old.Command, old.Env, old.Title, old.LaunchOpts, old.ExtraEnv, old.ID, nil, seedHistory)
 	if err != nil {
 		return err
 	}
@@ -2272,7 +2395,8 @@ func (m *Module) handleTerminalPaneKey(sessID, paneID string, mods ui.Modifiers,
 			return false
 		}
 		if m.executeCustomTerminalKeybinding(kb, sess, targetSess, targetPane, paneID, isService) {
-			if !strings.EqualFold(strings.TrimSpace(kb.Action), termkit.KeyActionSearch) {
+			act := strings.TrimSpace(kb.Action)
+			if !strings.EqualFold(act, termkit.KeyActionSearch) && !strings.EqualFold(act, termkit.KeyActionSearchCommandHistory) {
 				m.bumpSessionsAndChrome()
 				m.bumpCmd()
 			}
@@ -2318,6 +2442,10 @@ func (m *Module) handleTerminalPaneKey(sessID, paneID string, mods ui.Modifiers,
 	}
 	if mods == ui.Ctrl && key == ui.KeyF {
 		m.openSessionSearch(sess)
+		return true
+	}
+	if mods == (ui.Ctrl|ui.Shift) && key == ui.KeyH {
+		m.OpenCommandHistoryModal(sess, targetPane)
 		return true
 	}
 	if mods == 0 && key == ui.KeyEscape && sess.SearchOpen {
@@ -2421,6 +2549,10 @@ func (m *Module) handleTerminalLinkOpen(pane *terminalPane, raw string) bool {
 		return true
 	default:
 		if !val.IsLocalPath {
+			if val.IDNWarning != "" {
+				m.openLinkConfirmModal(pane, val)
+				return true
+			}
 			return false
 		}
 		return m.openLocalTerminalLink(pane, firstNonEmpty(val.Normalized, link))

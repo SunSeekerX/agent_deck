@@ -175,25 +175,25 @@ export const CLI_QUICK_COMMANDS = [
   {
     id: 'portable',
     command: '.\\agent_deck.exe --portable',
-    zhLabel: '绿色便携模式（全部配置/数据库/缓存/日志隔离在同目录 .\\data\\）',
-    enLabel: 'Portable mode (isolates all config, DBs, cache & logs inside .\\data\\)',
+    zhLabel: '便携模式（全部配置、缓存与备份保存在程序旁 .\\data\\）',
+    enLabel: 'Portable mode (keeps all configs, cache, and backups in .\\data\\)',
   },
   {
     id: 'demo',
     command: '.\\agent_deck.exe --demo --theme dark',
-    zhLabel: '隔离演示模式启动深邃曜石主题，零触碰本机真实 Agent 配置',
-    enLabel: 'Launch isolated demo mode in Obsidian Night without touching real configs',
+    zhLabel: '演示模式体验深色界面，不触碰本机真实配置',
+    enLabel: 'Try dark demo mode without touching any real local configs',
   },
   {
     id: 'module',
     command: '.\\agent_deck.exe --module terminal',
-    zhLabel: '启动直达多 Agent 并发终端指挥塔（支持 agents / gateway / sessions / disk 等）',
-    enLabel: 'Jump straight into Terminal Commander (supports agents / gateway / sessions / disk)',
+    zhLabel: '启动直达指定功能页（支持 agents / terminal / gateway / sessions / disk 等）',
+    enLabel: 'Open directly into a specific view (agents / terminal / gateway / sessions / disk)',
   },
   {
     id: 'mcp_serve',
     command: '.\\agent_deck.exe mcp-serve',
-    zhLabel: '启用内置只读本地 MCP Server（stdio 传输，向外部 AI 提供跨 Agent 记忆检索）',
-    enLabel: 'Run built-in read-only local MCP Server (stdio) for cross-agent memory recall',
+    zhLabel: '启动内置只读本地 MCP Server，向外部 AI 提供对话与规则检索',
+    enLabel: 'Start built-in read-only local MCP Server for session and rule search',
   },
 ] as const satisfies readonly CliCommandExample[]

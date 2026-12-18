@@ -2,9 +2,11 @@ package ui
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
 	disklens "agent_deck/internal/modules/disk_lens"
@@ -358,6 +360,7 @@ func (m *Module) renderDiskBrowseWorkspace(p uikit.Palette) {
 			selCount   int
 			activePath string
 			entryCount int
+			recycleSeq uint64
 			locale     string
 		}
 		ui.DynamicOn(func() browseFooterKey {
@@ -368,6 +371,7 @@ func (m *Module) renderDiskBrowseWorkspace(p uikit.Palette) {
 				selCount:   len(m.diskWS.BrowseSelected),
 				activePath: m.diskWS.BrowseActivePath,
 				entryCount: len(m.diskWS.BrowseEntries),
+				recycleSeq: m.diskWS.recycleMetaSeq,
 				locale:     m.effectiveLocale(),
 			}
 		}, func(_ browseFooterKey) {
@@ -606,6 +610,21 @@ func (m *Module) buildDiskBrowseContextMenu(menu *ui.Menu, target disklens.ScanT
 		menu.Item(i18n.T("t_disk_multi_btn_copy_paths")).OnClick(uikit.Action(func() {
 			m.copySelectedDiskBrowsePaths()
 		}))
+		if len(sum.All) == 2 && m.host != nil {
+			if cmp, ok := host.LookupService[host.ComparePort](m.host.Services()); ok {
+				p1, p2 := sum.All[0].FullPath, sum.All[1].FullPath
+				if isWSL {
+					p1, p2 = disklens.WSLPathToUNC(target.Distro, p1), disklens.WSLPathToUNC(target.Distro, p2)
+				}
+				menu.Item(i18n.T("t_compare_ctx_compare_selected_two")).Icon(uikit.MenuIconForSVG(uikit.IconCompare)).OnClick(uikit.Action(func() {
+					cmp.OpenCompare(host.CompareRoutePayload{
+						SessionKind: "auto",
+						Left:        p1,
+						Right:       p2,
+					})
+				}))
+			}
+		}
 		menu.Item(i18n.T("t_disk_menu_select_all")).Shortcut(ui.Cmd, ui.KeyA).OnClick(uikit.Action(func() {
 			m.toggleDiskBrowseSelectAll(visible)
 			m.contentRev.Bump()
@@ -654,6 +673,29 @@ func (m *Module) buildDiskBrowseContextMenu(menu *ui.Menu, target disklens.ScanT
 		}))
 	}
 	menu.Separator()
+	if m.host != nil {
+		if cmp, ok := host.LookupService[host.ComparePort](m.host.Services()); ok {
+			fp := entry.FullPath
+			if isWSL {
+				fp = disklens.WSLPathToUNC(target.Distro, fp)
+			}
+			menu.Item(i18n.T("t_compare_ctx_select_left")).Icon(uikit.MenuIconForSVG(uikit.IconCompare)).OnClick(uikit.Action(func() {
+				cmp.SetPendingLeft(fp, "")
+			}))
+			if leftP, leftH := cmp.PendingLeft(); leftP != "" && leftP != fp {
+				lp, lh := leftP, leftH
+				menu.Item(i18n.Tf("t_compare_ctx_compare_with_item", i18n.Args{"item": filepath.Base(lp)})).Icon(uikit.MenuIconForSVG(uikit.IconCompare)).OnClick(uikit.Action(func() {
+					cmp.OpenCompare(host.CompareRoutePayload{
+						SessionKind: "auto",
+						Left:        lp,
+						LeftHostID:  lh,
+						Right:       fp,
+					})
+				}))
+			}
+			menu.Separator()
+		}
+	}
 	menu.Item(i18n.T("t_disk_action_reveal")).OnClick(uikit.Action(func() {
 		m.revealDiskItem(target, entry.FullPath, entry.IsDir)
 	}))
@@ -771,6 +813,9 @@ func (m *Module) renderDiskBrowseInspectorBar(p uikit.Palette, target disklens.S
 				note := i18n.T("t_disk_no_note_hint")
 				if entry.Attr != nil && entry.Attr.LocalizedNote(m.effectiveLocale()) != "" {
 					note = entry.Attr.LocalizedNote(m.effectiveLocale())
+				}
+				if recHint := m.resolveRecycleBinHint(target, entry.FullPath); recHint != "" {
+					note = recHint
 				}
 
 				ui.Text(note).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary), s.SingleLine(true))

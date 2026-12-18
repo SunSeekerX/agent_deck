@@ -2,8 +2,8 @@ package declarative
 
 import "agent_deck/internal/drivers/agents/contract"
 
-// standaloneQuickstartSpecs registers quickstart onboarding metadata for targets
-// that are outside the builtin catalog agent specs (e.g., IDE plugins, standalone CLIs, universal batch).
+// standaloneQuickstartSpecs registers quickstart onboarding metadata for virtual targets
+// that are outside the builtin catalog agent specs (VS Code Claude companion and universal batch).
 var standaloneQuickstartSpecs = map[string]contract.QuickstartCapability{
 	"vscode_claude": {
 		Supported:          true,
@@ -22,92 +22,5 @@ var standaloneQuickstartSpecs = map[string]contract.QuickstartCapability{
 		ProtocolRule:       contract.QSProtocolFixed,
 		FixedProtocol:      "anthropic_messages",
 		AnthropicProbeMode: contract.QSProbeKeepRaw,
-	},
-	"droid": {
-		Supported:    true,
-		DefaultModel: "claude-sonnet-4-5",
-		ProtocolRule: contract.QSProtocolAnthropicNoV1,
-		PreviewPaths: []contract.QuickstartPathSpec{
-			{BaseDir: "home", RelPath: ".factory/settings.json"},
-		},
-	},
-	"qwen_code": {
-		Supported:    true,
-		DefaultModel: "gpt-5.4",
-		PreviewPaths: []contract.QuickstartPathSpec{
-			{BaseDir: "home", RelPath: ".qwen/settings.json"},
-		},
-	},
-	"crush": {
-		Supported:    true,
-		DefaultModel: "claude-sonnet-4-5",
-		ProtocolRule: contract.QSProtocolAnthropicNoV1,
-		PreviewPaths: []contract.QuickstartPathSpec{
-			{BaseDir: "home", RelPath: ".config/crush/crush.json"},
-		},
-	},
-	"forge": {
-		Supported:          true,
-		DefaultModel:       "claude-sonnet-4-5",
-		ProtocolRule:       contract.QSProtocolAnthropicOnURL,
-		AnthropicProbeMode: contract.QSProbeEnsureV1,
-		PreviewPaths: []contract.QuickstartPathSpec{
-			{BaseDir: "home", RelPath: ".forge/.forge.toml"},
-			{BaseDir: "home", RelPath: ".forge/.env"},
-		},
-	},
-	"kode": {
-		Supported:    true,
-		DefaultModel: "claude-sonnet-4-5",
-		ProtocolRule: contract.QSProtocolAnthropicNoV1,
-		PreviewPaths: []contract.QuickstartPathSpec{
-			{BaseDir: "home", RelPath: ".kode.json"},
-		},
-	},
-	"openhands": {
-		Supported:    true,
-		DefaultModel: "claude-sonnet-4-5",
-		PreviewPaths: []contract.QuickstartPathSpec{
-			{BaseDir: "home", RelPath: ".openhands/profiles/relay.json"},
-		},
-	},
-	"openinterpreter": {
-		Supported:    true,
-		DefaultModel: "claude-sonnet-4-5",
-		ProtocolRule: contract.QSProtocolAnthropicOrCodex,
-		PreviewPaths: []contract.QuickstartPathSpec{
-			{BaseDir: "home", RelPath: ".openinterpreter/config.toml"},
-		},
-	},
-	"trae_cn": {
-		Supported:      true,
-		ManualOnly:     true,
-		DefaultModel:   "claude-sonnet-4-5",
-		ManualMenuPath: "Settings -> Models -> + Add Model -> OpenAI Compatible",
-	},
-	"qoder": {
-		Supported:      true,
-		ManualOnly:     true,
-		DefaultModel:   "claude-sonnet-4-5",
-		ManualMenuPath: "Settings (Ctrl+,) -> Personal -> Models -> + Add Model -> OpenAI Compatible",
-	},
-	"jetbrains": {
-		Supported:      true,
-		ManualOnly:     true,
-		DefaultModel:   "claude-sonnet-4-5",
-		ManualMenuPath: "Settings | Tools | AI Assistant | Providers & API keys -> OpenAI-compatible",
-	},
-	"warp": {
-		Supported:      true,
-		ManualOnly:     true,
-		DefaultModel:   "claude-sonnet-4-5",
-		ManualMenuPath: "Settings -> AI -> Custom Inference Endpoint (OpenAI Chat Completions)",
-	},
-	"dyad": {
-		Supported:           true,
-		ManualOnly:          true,
-		DefaultModel:        "claude-sonnet-4-5",
-		ManualMenuPath:      "Settings -> Model Providers -> Add Custom Provider (OpenAI Compatible)",
-		RuntimeAPIKeyEnvVar: "RELAY_API_KEY",
 	},
 }

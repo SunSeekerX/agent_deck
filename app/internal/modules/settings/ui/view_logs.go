@@ -39,6 +39,7 @@ func (m *Controller) renderSettingsSectionLogs(p uikit.Palette, secRad float32, 
 		exportBusy   bool
 		exportDesc   string
 		exportErr    string
+		privacyMask  bool
 		locale       string
 	}
 	ui.DynamicOn(func() logPolicyKey {
@@ -64,6 +65,7 @@ func (m *Controller) renderSettingsSectionLogs(p uikit.Palette, secRad float32, 
 			exportBusy:   m.logs.ExportBusy,
 			exportDesc:   m.logs.ExportLastDesc,
 			exportErr:    m.logs.ExportErr,
+			privacyMask:  m.privacyMask(),
 			locale:       i18n.Active(),
 		}
 	}, func(_ logPolicyKey) {
@@ -74,7 +76,7 @@ func (m *Controller) renderSettingsSectionLogs(p uikit.Palette, secRad float32, 
 		liveStats := applog.LiveMemoryStats()
 
 		ui.Column().Style(s.Gap(9), s.Padding(11, 13), s.Radius(secRad), s.Background(secBg), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
-			uikit.RenderFieldLabel(p, i18n.T("t_logs_policy_card_title"), i18n.T("t_logs_policy_card_hint"))
+			uikit.RenderFieldLabel(p, i18n.T("t_logs_policy_card_title"), "")
 
 			ui.Row().Style(s.Gap(5), s.Wrap(true), s.Align(s.Center)).Children(func() {
 				if liveStats.CrashCaptureOn {
@@ -164,12 +166,12 @@ func (m *Controller) renderSettingsSectionLogs(p uikit.Palette, secRad float32, 
 			})
 
 			if h.ActiveLogPath != "" {
-				ui.Text(h.ActiveLogPath).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+				ui.Text(m.maskPath(h.ActiveLogPath)).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 			}
 			if errText := strings.TrimSpace(liveStats.LastWriteError); errText != "" {
 				ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Padding(7, 9), s.Radius(6), s.Background(p.DangerSoft), s.BorderWidth(1), s.BorderColor(p.Danger)).Children(func() {
 					ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(13, 13), s.TextColor(p.Danger), s.NoShrink(true))
-					ui.Text(i18n.T("t_logs_init_failed_title")+": "+errText).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.TextColor(p.Danger), s.Grow(1)).Direction(ui.LeftToRight)
+					ui.Text(i18n.T("t_logs_init_failed_title")+": "+m.maskFreeText(errText)).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.TextColor(p.Danger), s.Grow(1)).Direction(ui.LeftToRight)
 				})
 			}
 
@@ -207,21 +209,22 @@ func (m *Controller) renderSettingsSectionLogs(p uikit.Palette, secRad float32, 
 			})
 
 			if m.logs.ExportLastDesc != "" {
-				ui.Text(m.logs.ExportLastDesc).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.TextColor(p.Success)).Direction(ui.LeftToRight)
+				ui.Text(m.maskPath(m.logs.ExportLastDesc)).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.TextColor(p.Success)).Direction(ui.LeftToRight)
 			}
 
 			if m.logs.ExportErr != "" {
-				ui.Text(m.logs.ExportErr).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.Danger))
+				ui.Text(m.maskFreeText(m.logs.ExportErr)).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.Danger))
 			}
 		})
 	})
 
 	// 卡片 2：崩溃与异常退出报告（ScrollView 固定挂载在 DynamicOn 外部，点击切换选中不滚回顶部）
 	type crashListKey struct {
-		count     int
-		firstFile string
-		lastFile  string
-		locale    string
+		count       int
+		firstFile   string
+		lastFile    string
+		privacyMask bool
+		locale      string
 	}
 	ui.Column().Style(s.Gap(8), s.Padding(11, 13), s.Radius(secRad), s.Background(secBg), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
 		ui.DynamicOn(func() struct {
@@ -258,8 +261,6 @@ func (m *Controller) renderSettingsSectionLogs(p uikit.Palette, secRad float32, 
 				}
 			})
 		})
-
-		ui.Text(i18n.T("t_logs_crashes_card_hint")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary))
 
 		ui.Show(func() bool {
 			m.logsRev.Track()
@@ -302,7 +303,7 @@ func (m *Controller) renderSettingsSectionLogs(p uikit.Palette, secRad float32, 
 						first = m.logs.Crashes[0].FileName
 						last = m.logs.Crashes[n-1].FileName
 					}
-					return crashListKey{count: n, firstFile: first, lastFile: last, locale: i18n.Active()}
+					return crashListKey{count: n, firstFile: first, lastFile: last, privacyMask: m.privacyMask(), locale: i18n.Active()}
 				}, func(_ crashListKey) {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
 						for idx, rep := range m.logs.Crashes {
@@ -339,7 +340,7 @@ func (m *Controller) renderSettingsSectionLogs(p uikit.Palette, secRad float32, 
 										}
 										uikit.RenderTinyTag(p, p.Card, p.TextMuted, formatByteSize(repCopy.SizeBytes))
 									})
-									summary := firstNonEmpty(repCopy.Summary, repCopy.FileName)
+									summary := m.maskFreeText(firstNonEmpty(repCopy.Summary, repCopy.FileName))
 									ui.Text(summary).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
 								})
 							})
@@ -392,7 +393,7 @@ func (m *Controller) renderSettingsSectionLogs(p uikit.Palette, secRad float32, 
 					}, func() {
 						ui.Text(func() string {
 							m.logsRev.Track()
-							return m.logs.SelectedCrashErr
+							return m.maskFreeText(m.logs.SelectedCrashErr)
 						}).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger))
 					})
 					ui.Show(func() bool {
@@ -402,7 +403,7 @@ func (m *Controller) renderSettingsSectionLogs(p uikit.Palette, secRad float32, 
 						ui.ScrollView().Key("set-crash-content-scroll").Style(s.MaxHeight(260), s.Width(s.Fill)).Children(func() {
 							ui.Text(func() string {
 								m.logsRev.Track()
-								return m.logs.SelectedCrashContent
+								return m.maskConfigText(m.logs.SelectedCrashContent)
 							}).Selectable().Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
 						})
 					})

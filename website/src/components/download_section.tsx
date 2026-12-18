@@ -8,7 +8,7 @@ import {
   Loader2,
   Package,
   RefreshCw,
-  Server,
+  ShieldCheck,
   Terminal,
 } from 'lucide-react'
 import { useState } from 'react'
@@ -202,7 +202,7 @@ export function DownloadSection({ localeCode, copy, releaseState, onRetryManifes
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 rounded-xl bg-emerald-500/15 px-3 py-1.5 text-[12px] font-bold text-emerald-400">
                     <Package className="h-4 w-4" />
-                    Windows x64 · NSIS · {details.distribution.installer}
+                    Windows x64 · {details.distribution.installer}
                   </span>
                   <span className="font-mono-tech text-[13px] font-bold text-[var(--text-secondary)]">
                     v{readyManifest.version}
@@ -258,7 +258,7 @@ export function DownloadSection({ localeCode, copy, releaseState, onRetryManifes
           </div>
         )}
 
-        {/* CLI Quick Launch Strip + Jenkins/Nginx Note */}
+        {/* CLI Quick Launch Strip + Open Source & Updates Note */}
         <div className="mt-8 grid gap-6 lg:grid-cols-12">
           <div className="deck-card min-w-0 rounded-3xl p-6 lg:col-span-8">
             <div className="flex items-center gap-2 text-[13px] font-bold text-[var(--accent-cyan)]">
@@ -300,45 +300,37 @@ export function DownloadSection({ localeCode, copy, releaseState, onRetryManifes
           <div className="deck-card flex min-w-0 flex-col justify-between rounded-3xl p-6 lg:col-span-4">
             <div>
               <span className="inline-flex items-center gap-2 rounded-xl bg-sky-500/15 px-3 py-1.5 text-[12px] font-bold text-[var(--accent-cyan)]">
-                <Server className="h-4 w-4" />
-                {details.distribution.deployment}
+                <ShieldCheck className="h-4 w-4" />
+                {details.distribution.updates}
               </span>
               <h3 className="mt-4 text-[18px] font-extrabold text-[var(--text-primary)]">
-                {t.download.deployHintTitle}
+                {t.download.openSourceTitle}
               </h3>
               <p className="mt-2.5 text-[13px] leading-relaxed text-[var(--text-secondary)]">
-                {t.download.deployHintDesc}
+                {t.download.openSourceDesc}
               </p>
             </div>
 
-            <div className="mt-5 space-y-3">
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-void)]/65 p-3 font-mono-tech text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                <div className="text-[var(--accent-cyan)]"># Static Website + Auto-Feed</div>
-                <div>website/dist/ → agentdeck.itssx.com</div>
-                <div>dist/*        → ossacc.itssx.com/releases/agent_deck/</div>
-              </div>
-
-              <div className="flex flex-wrap gap-2">
-                <a
-                  href={GITHUB_REPO_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex h-10 flex-1 items-center justify-center gap-2 rounded-xl border border-[var(--border-hover)] bg-[var(--bg-pill)] px-3.5 text-[12.5px] font-bold text-[var(--text-primary)] transition-colors hover:border-[var(--accent-cyan)] hover:text-[var(--accent-cyan)]"
-                >
-                  <GitHubMark className="h-4 w-4 shrink-0" />
-                  <span dir="ltr">GitHub</span>
-                  <ExternalLink className="h-3.5 w-3.5 shrink-0 opacity-75" />
-                </a>
-                <a
-                  href={GITHUB_RELEASES_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-void)]/55 px-3.5 text-[12.5px] font-semibold text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <span>Releases</span>
-                  <ExternalLink className="h-3.5 w-3.5 shrink-0 opacity-75" />
-                </a>
-              </div>
+            <div className="mt-5 flex flex-wrap gap-2">
+              <a
+                href={GITHUB_REPO_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-10 flex-1 items-center justify-center gap-2 rounded-xl border border-[var(--border-hover)] bg-[var(--bg-pill)] px-3.5 text-[12.5px] font-bold text-[var(--text-primary)] transition-colors hover:border-[var(--accent-cyan)] hover:text-[var(--accent-cyan)]"
+              >
+                <GitHubMark className="h-4 w-4 shrink-0" />
+                <span dir="ltr">GitHub</span>
+                <ExternalLink className="h-3.5 w-3.5 shrink-0 opacity-75" />
+              </a>
+              <a
+                href={GITHUB_RELEASES_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-void)]/55 px-3.5 text-[12.5px] font-semibold text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>Releases</span>
+                <ExternalLink className="h-3.5 w-3.5 shrink-0 opacity-75" />
+              </a>
             </div>
           </div>
         </div>

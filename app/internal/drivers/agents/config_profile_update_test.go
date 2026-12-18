@@ -28,6 +28,9 @@ func TestCodexEndpointEditsPreserveURLAndAuth(t *testing.T) {
 				ag := makeProfileUpdateFixtureAgent(t, "codex", map[string]string{"config": configBefore, "auth": authBefore})
 				visual := ReadVisualConfig(ag)
 				visual.BaseURL = tc.after
+				if !SameModelEndpoint(tc.before, tc.after) {
+					visual.CodexCatalogURL = tc.catalog
+				}
 				var configAfter, authAfter string
 				switch mode {
 				case "direct":
@@ -52,7 +55,7 @@ func TestCodexEndpointEditsPreserveURLAndAuth(t *testing.T) {
 						t.Fatal(err)
 					}
 					_, err = UpdateUpstreamConfigProfile(dataDir, original.ID, ag, UpstreamProfileInput{
-						Name: original.Name, Note: original.Note, BaseURL: visual.BaseURL,
+						Name: original.Name, Note: original.Note, BaseURL: visual.BaseURL, CodexCatalogURL: visual.CodexCatalogURL,
 						Model: visual.Model, APIKey: visual.APIKey, AuthMode: visual.AuthMode, WireAPI: visual.WireAPI,
 					})
 					if err != nil {

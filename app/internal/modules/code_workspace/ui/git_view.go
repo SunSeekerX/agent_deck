@@ -644,6 +644,7 @@ func (m *Module) renderGitReviewDiffPane(p uikit.Palette, rm *gitReviewModalStat
 		// Diff toolbar
 		type gitDiffToolbarKey struct {
 			relPath string
+			viewer  *editor.DiffState
 			hasDiff bool
 			add     int
 			del     int
@@ -665,6 +666,7 @@ func (m *Module) renderGitReviewDiffPane(p uikit.Palette, rm *gitReviewModalStat
 			}
 			return gitDiffToolbarKey{
 				relPath: rm.SelectedRelPath,
+				viewer:  rm.DiffViewer,
 				hasDiff: rm.DiffViewer != nil,
 				add:     add,
 				del:     del,
@@ -675,7 +677,7 @@ func (m *Module) renderGitReviewDiffPane(p uikit.Palette, rm *gitReviewModalStat
 				locale:  i18n.Active(),
 			}
 		}, func(tk gitDiffToolbarKey) {
-			ui.Row().Unselectable().Style(s.Height(36), s.NoShrink(true), s.Padding(0, 12), s.Gap(8), s.Background(p.SurfaceSub), s.BorderColor(p.Divider), s.Align(s.Center), s.BorderWidth(0, 0, 1, 0)).Children(func() {
+			ui.Row().Unselectable().Style(s.MinHeight(36), s.NoShrink(true), s.Padding(5, 12), s.Gap(6), s.Wrap(true), s.Background(p.SurfaceSub), s.BorderColor(p.Divider), s.Align(s.Center), s.BorderWidth(0, 0, 1, 0)).Children(func() {
 
 				if tk.relPath != "" {
 
@@ -704,6 +706,9 @@ func (m *Module) renderGitReviewDiffPane(p uikit.Palette, rm *gitReviewModalStat
 					m.renderCompactGitActionBtn(p, "gdiff-blame", uikit.IconUser, i18n.T("t_git_blame_tab"), p.TextSecondary, func() {
 						m.OpenFileGitHistoryModal(absTarget, true)
 					})
+				}
+				if tk.viewer != nil {
+					uikit.RenderDiffHunkNav(tk.viewer, p, "gdiff")
 				}
 				uikit.RenderToggleChip(p, "gdiff-split", i18n.T("t_git_review_layout_split"), tk.layout == editor.DiffSplit, func() {
 					rm.DiffLayout = editor.DiffSplit
@@ -798,10 +803,9 @@ func (m *Module) renderGitReviewDiffPane(p uikit.Palette, rm *gitReviewModalStat
 				return
 			}
 
-			diffHost := ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Direction(ui.LeftToRight)
-			uikit.AttachDiffFont(k.viewer, p, -0.5, diffHost)
-			diffHost.Children(func() {
-				editor.DiffView(k.viewer).Key("git-diff-view-"+k.relPath).Style(s.Grow(1), s.Width(s.Fill))
+			uikit.RenderDiffWithMinimap(k.viewer, p, uikit.DiffMinimapOptions{
+				Key:        "git-diff-view-" + k.relPath,
+				FontOffset: -0.5,
 			})
 		})
 	})
@@ -1051,6 +1055,11 @@ func (m *Module) renderWorktreeManagerModal(p uikit.Palette) {
 									h ^= uint64(v)
 									h *= 1099511628211
 								}
+								if m.privacyMask() {
+									mixInt(1)
+								} else {
+									mixInt(0)
+								}
 								for i := range wm.Worktrees {
 									wt := wm.Worktrees[i]
 									mixStr(wt.Path)
@@ -1252,7 +1261,7 @@ func (m *Module) renderWorktreeCard(p uikit.Palette, wm *gitWorktreeManagerState
 			}
 		})
 
-		ui.Text(wt.Path).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
+		ui.Text(m.maskPath(wt.Path)).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
 
 		ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
 			uikit.RenderPillButton(p, "wt-rev-"+wt.Path, uikit.IconDiff, i18n.T("t_git_wt_btn_review"), false, func() {

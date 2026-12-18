@@ -62,7 +62,7 @@ func copyCappedVTBufferTail(raw []byte, maxBytes int) []byte {
 	if len(raw) == 0 || maxBytes <= 0 {
 		return nil
 	}
-	tail := raw
+	tail := termkit.StripOSC633Sequences(raw)
 	if len(tail) > maxBytes {
 		tail = tail[len(tail)-maxBytes:]
 		if nl := bytes.IndexByte(tail, '\n'); nl >= 0 && nl+1 < len(tail) {
@@ -84,6 +84,15 @@ func copyCappedVTBufferTail(raw []byte, maxBytes int) []byte {
 }
 
 func extractPersistedPaneBuffer(pane *terminalPane, periodic bool) []byte {
+	raw := extractPersistedPaneBufferRaw(pane, periodic)
+	if len(raw) == 0 {
+		return nil
+	}
+	// 落盘前彻底剥离全部 OSC 633 控制序列，防止 buf_*.vt 残留原始命令行与敏感赋值文本。
+	return termkit.StripOSC633Sequences(raw)
+}
+
+func extractPersistedPaneBufferRaw(pane *terminalPane, periodic bool) []byte {
 	if pane == nil || pane.Elevated || pane.IsDebugTap {
 		return nil
 	}
@@ -158,8 +167,16 @@ func (m *Module) buildPersistedPaneSpecOpts(pane *terminalPane, sess *terminalSe
 		TabColor:   tabColor,
 		Elevated:   pane.Elevated,
 	}
-	// 安全边界：提权窗格与调试分屏绝不采集滚动缓冲
-	if includeBuffer && !pane.Elevated && !pane.IsDebugTap {
+	// 安全与模式边界：
+	//   - 提权窗格与调试分屏绝不采集滚动缓冲与命令历史；
+	//   - 仅在 includeBuffer == true（layout_and_content 或撤销关闭）时保存 RecentCommands，
+	//     确保「仅恢复布局（layout）」模式零命令内容落盘。
+	if !pane.Elevated && !pane.IsDebugTap && includeBuffer {
+		if pane.LazyPending && len(pane.LazyHistory) > 0 {
+			spec.RecentCommands = termkit.SanitizeWindowCommands(pane.LazyHistory, termkit.MaxWindowCommandHistory)
+		} else if pane.HistoryRing != nil {
+			spec.RecentCommands = pane.HistoryRing.ExportSafeCommands(termkit.MaxWindowCommandHistory)
+		}
 		return spec, extractPersistedPaneBuffer(pane, periodic)
 	}
 	return spec, nil
@@ -271,8 +288,19 @@ func (m *Module) saveTerminalSessionStateSync() error {
 	if store == nil {
 		return nil
 	}
+	seq := m.sessionSaveSeq.Add(1)
 	layout, buffers := m.capturePersistedTerminalLayout(mode == "layout_and_content")
-	return store.SaveLayoutAndBuffers(layout, buffers, termkit.DefaultMaxPaneBufferBytes)
+	m.sessionSaveMu.Lock()
+	defer m.sessionSaveMu.Unlock()
+	if seq != m.sessionSaveSeq.Load() {
+		return nil
+	}
+	histErr := m.saveCommandHistoryStoreSync()
+	saveErr := store.SaveLayoutAndBuffers(layout, buffers, termkit.DefaultMaxPaneBufferBytes)
+	if saveErr != nil {
+		return saveErr
+	}
+	return histErr
 }
 
 // saveTerminalSessionStateAsync 在 UI 线程采集快照后于后台协程无锁落盘（供 OnTick 5 分钟周期落盘）。
@@ -291,9 +319,16 @@ func (m *Module) saveTerminalSessionStateAsync() {
 	if !m.sessionPersisting.CompareAndSwap(false, true) {
 		return
 	}
+	seq := m.sessionSaveSeq.Add(1)
 	layout, buffers := m.capturePersistedTerminalLayoutOpts(mode == "layout_and_content", true)
+	m.saveCommandHistoryStoreAsync()
 	go func() {
 		defer m.sessionPersisting.Store(false)
+		m.sessionSaveMu.Lock()
+		defer m.sessionSaveMu.Unlock()
+		if seq != m.sessionSaveSeq.Load() {
+			return
+		}
 		_ = store.SaveLayoutAndBuffers(layout, buffers, termkit.DefaultMaxPaneBufferBytes)
 	}()
 }
@@ -427,15 +462,17 @@ func (m *Module) restoreSessionFromSpecOpts(ps termkit.PersistedSessionSpec, def
 		prof := m.resolveProfileForPersistedPane(pspec)
 		env := m.findEnvForProfile(prof, pspec.EnvDistro)
 		var feed []byte
-		if loadBuf != nil {
+		if !m.commandHistoryPersistenceEnabled() || pspec.Elevated || m.isPaneElevated(prof.Elevate) {
+			pspec.RecentCommands = nil
+		} else if loadBuf != nil {
 			feed = loadBuf(pspec)
 		}
 		var pane *terminalPane
 		var err error
 		if deferLazy {
-			pane = m.createLazyTerminalPane(prof, pspec.WorkDir, env, pspec.Title, feed)
+			pane = m.createLazyTerminalPane(prof, pspec.WorkDir, env, pspec.Title, feed, pspec.RecentCommands)
 		} else {
-			pane, err = m.createTerminalPaneInternal(sessID, prof, pspec.WorkDir, "", env, pspec.Title, termkit.LaunchOptions{}, nil, "", feed)
+			pane, err = m.createTerminalPaneInternal(sessID, prof, pspec.WorkDir, "", env, pspec.Title, termkit.LaunchOptions{}, nil, "", feed, pspec.RecentCommands)
 		}
 		if err != nil || pane == nil {
 			continue
@@ -620,7 +657,7 @@ func (m *Module) RestoreLastClosedTerminal() bool {
 				if !entry.Pane.Elevated && len(entry.Buffer) > 0 {
 					feed = append(append([]byte(nil), entry.Buffer...), banner...)
 				}
-				pane, err := m.createTerminalPaneInternal(targetSess.ID, prof, entry.Pane.WorkDir, "", env, entry.Pane.Title, termkit.LaunchOptions{}, nil, "", feed)
+				pane, err := m.createTerminalPaneInternal(targetSess.ID, prof, entry.Pane.WorkDir, "", env, entry.Pane.Title, termkit.LaunchOptions{}, nil, "", feed, entry.Pane.RecentCommands)
 				if err == nil && pane != nil {
 					if targetSess.Root.SplitPane(cur.ID, pane.ID, entry.SplitAxis) {
 						targetSess.Panes[pane.ID] = pane
@@ -697,13 +734,32 @@ func (m *Module) RestoreLastClosedTerminalWithToast() {
 	}
 }
 
-func (m *Module) createLazyTerminalPane(prof termkit.Profile, workDir string, env envscan.Environment, initialTitle string, feed []byte) *terminalPane {
+func (m *Module) isPaneElevated(profElevate bool) bool {
+	if profElevate {
+		return true
+	}
+	if m.disableDesktop() {
+		return false
+	}
+	return termkit.IsCurrentProcessElevated()
+}
+
+func (m *Module) createLazyTerminalPane(prof termkit.Profile, workDir string, env envscan.Environment, initialTitle string, feed []byte, recentCommands []string) *terminalPane {
 	spec := termkit.BuildLaunchSpecWithOptions(prof, workDir, "", env, termkit.LaunchOptions{})
 	paneID := m.nextTerminalID("tp")
 	var feedCopy []byte
 	if len(feed) > 0 {
 		feedCopy = make([]byte, len(feed))
 		copy(feedCopy, feed)
+	}
+	elevated := m.isPaneElevated(prof.Elevate)
+	m.refreshHistoryPolicy()
+	ring := termkit.NewCommandHistoryRing(termkit.DefaultCommandHistoryLimit)
+	ring.BindPersistence(&m.historyAllowed)
+	var histCopy []string
+	if !elevated && len(recentCommands) > 0 {
+		histCopy = termkit.SanitizeWindowCommands(recentCommands, termkit.MaxWindowCommandHistory)
+		ring.SeedCommands(histCopy)
 	}
 	return &terminalPane{
 		ID:          paneID,
@@ -715,9 +771,10 @@ func (m *Module) createLazyTerminalPane(prof termkit.Profile, workDir string, en
 		Running:     false,
 		LazyPending: true,
 		LazyFeed:    feedCopy,
+		LazyHistory: histCopy,
 		CreatedAt:   time.Now(),
-		HistoryRing: termkit.NewCommandHistoryRing(termkit.DefaultCommandHistoryLimit),
-		Elevated:    termkit.IsCurrentProcessElevated() || prof.Elevate,
+		HistoryRing: ring,
+		Elevated:    elevated,
 	}
 }
 
@@ -728,7 +785,9 @@ func (m *Module) materializeLazyTerminalPane(sess *terminalSession, pane *termin
 	pane.LazyPending = false
 	feed := pane.LazyFeed
 	pane.LazyFeed = nil
-	fresh, err := m.createTerminalPaneInternal(sess.ID, pane.Profile, pane.WorkDir, pane.Command, pane.Env, pane.Title, pane.LaunchOpts, pane.ExtraEnv, pane.ID, feed)
+	seedHistory := pane.LazyHistory
+	pane.LazyHistory = nil
+	fresh, err := m.createTerminalPaneInternal(sess.ID, pane.Profile, pane.WorkDir, pane.Command, pane.Env, pane.Title, pane.LaunchOpts, pane.ExtraEnv, pane.ID, feed, seedHistory)
 	if err != nil || fresh == nil {
 		pane.Exited = true
 		pane.ExitCode = 1

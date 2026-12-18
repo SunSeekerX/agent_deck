@@ -22,6 +22,7 @@ type ModelInfo struct {
 
 // FetchRequest 控制向上游中转站拉取模型列表或探活的请求参数
 type FetchRequest struct {
+	ProbeCodex        bool
 	BaseURL           string
 	APIKey            string
 	Model             string
@@ -35,6 +36,8 @@ type FetchRequest struct {
 
 // FetchResult 返回规范化去重后的模型列表及诊断元数据
 type FetchResult struct {
+	BaseURL         string
+	CodexCatalogURL string
 	Models          []ModelInfo `json:"models"`
 	FilteredNonChat int         `json:"filteredNonChat"`
 	UsedURL         string      `json:"usedUrl"`

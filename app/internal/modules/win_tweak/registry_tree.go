@@ -20,16 +20,22 @@ func coveredByRegTrees(trees []RegTreeSnapshot, root, path string) bool {
 	return false
 }
 
+func specRegTreeTargets(spec TweakSpec) []RegTarget {
+	var targets []RegTarget
+	for _, ops := range spec.ApplyOps {
+		for _, op := range ops {
+			if op.Kind == RegDeleteKey || op.Kind == RegCreateKey {
+				targets = append(targets, RegTarget{Root: op.Root, Path: op.Path})
+			}
+		}
+	}
+	return targets
+}
+
 func registryLifecycleTargets(specs []TweakSpec) []RegTarget {
 	var targets []RegTarget
 	for _, spec := range specs {
-		for _, ops := range spec.ApplyOps {
-			for _, op := range ops {
-				if op.Kind == RegDeleteKey || op.Kind == RegCreateKey {
-					targets = append(targets, RegTarget{Root: op.Root, Path: op.Path})
-				}
-			}
-		}
+		targets = append(targets, specRegTreeTargets(spec)...)
 	}
 	sort.Slice(targets, func(i, j int) bool {
 		return strings.ToLower(targets[i].Root+`\`+targets[i].Path) < strings.ToLower(targets[j].Root+`\`+targets[j].Path)

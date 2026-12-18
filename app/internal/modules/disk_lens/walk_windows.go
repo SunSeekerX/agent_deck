@@ -35,10 +35,37 @@ const (
 
 var (
 	procFindFirstFileExW     = kernel32DiskDLL.NewProc("FindFirstFileExW")
+	procFindNextFileW        = kernel32DiskDLL.NewProc("FindNextFileW")
 	procGetDiskFreeSpW       = kernel32DiskDLL.NewProc("GetDiskFreeSpaceW")
 	ntdllDiskDLL             = windows.NewLazySystemDLL("ntdll.dll")
 	procNtQueryDirectoryFile = ntdllDiskDLL.NewProc("NtQueryDirectoryFile")
 )
+
+// win32FindDataW 精确匹配 Windows 原生 WIN32_FIND_DATAW (592 字节)，
+// 避免直接向 FindFirstFileExW 传入 588 字节的 windows.Win32finddata 造成 4 字节越界写入。
+type win32FindDataW struct {
+	FileAttributes    uint32
+	CreationTime      windows.Filetime
+	LastAccessTime    windows.Filetime
+	LastWriteTime     windows.Filetime
+	FileSizeHigh      uint32
+	FileSizeLow       uint32
+	Reserved0         uint32
+	Reserved1         uint32
+	FileName          [windows.MAX_PATH]uint16
+	AlternateFileName [14]uint16
+}
+
+func findNextFileNativeW(handle windows.Handle, data *win32FindDataW) error {
+	r, _, err := procFindNextFileW.Call(uintptr(handle), uintptr(unsafe.Pointer(data)))
+	if r == 0 {
+		if err != nil {
+			return err
+		}
+		return windows.ERROR_NO_MORE_FILES
+	}
+	return nil
+}
 
 type ioStatusBlock struct {
 	Status uintptr
@@ -402,7 +429,7 @@ func scanWinDirFast(dirPath string, clusterSize int64, out *[]walkChildItem) boo
 		return false
 	}
 
-	var fd windows.Win32finddata
+	var fd win32FindDataW
 	h, _, _ := procFindFirstFileExW.Call(
 		uintptr(unsafe.Pointer(patPtr)),
 		uintptr(findExInfoBasic),
@@ -448,7 +475,7 @@ func scanWinDirFast(dirPath string, clusterSize int64, out *[]walkChildItem) boo
 				fullPath:    childFull,
 			})
 		}
-		if err := windows.FindNextFile(handle, &fd); err != nil {
+		if err := findNextFileNativeW(handle, &fd); err != nil {
 			break
 		}
 	}

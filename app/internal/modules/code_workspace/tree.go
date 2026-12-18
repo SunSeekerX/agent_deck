@@ -1,7 +1,6 @@
 package codews
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -144,60 +143,14 @@ func matchFileScore(fileName, relPath, query string) int {
 	return 0
 }
 
-// ReadEditableTextFile 安全读取源码文本，自动拦截超大文件与二进制文件防止 UI 编辑器卡死
+// ReadEditableTextFile 安全读取源码文本，自动识别 BOM/UTF-16/UTF-8/GB18030 并拦截超大文件与二进制文件防止 UI 编辑器卡死
 func ReadEditableTextFile(absPath string, maxBytes int64) (TextFileReadResult, error) {
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxEditableFileBytes
-	}
-	clean := filepath.Clean(strings.TrimSpace(absPath))
-	info, err := os.Stat(clean)
-	if err != nil {
-		return TextFileReadResult{}, err
-	}
-	if info.IsDir() {
-		return TextFileReadResult{}, fmt.Errorf("target path is a directory")
-	}
-	res := TextFileReadResult{
-		Size:    info.Size(),
-		ModTime: info.ModTime().UTC(),
-	}
-	if info.Size() > maxBytes {
-		res.TooLarge = true
-		return res, nil
-	}
-	raw, err := os.ReadFile(clean)
-	if err != nil {
-		return TextFileReadResult{}, err
-	}
-	probeLen := len(raw)
-	if probeLen > 8192 {
-		probeLen = 8192
-	}
-	if bytes.IndexByte(raw[:probeLen], 0) >= 0 {
-		res.IsBinary = true
-		return res, nil
-	}
-	res.Content = string(raw)
-	return res, nil
+	return ReadEditableTextFileWithEncoding(absPath, maxBytes, "")
 }
 
 // SaveTextFileAtomic 将编辑器内容原子写回目标源码文件并返回最新修改时间
 func SaveTextFileAtomic(absPath, content string) (time.Time, error) {
-	clean := filepath.Clean(strings.TrimSpace(absPath))
-	if clean == "" || clean == "." {
-		return time.Time{}, fmt.Errorf("file path is empty")
-	}
-	perm := os.FileMode(0o644)
-	if info, err := os.Stat(clean); err == nil && !info.IsDir() {
-		perm = info.Mode().Perm()
-	}
-	if err := appcfg.AtomicWriteFile(clean, []byte(content), perm); err != nil {
-		return time.Time{}, err
-	}
-	if info, err := os.Stat(clean); err == nil {
-		return info.ModTime().UTC(), nil
-	}
-	return time.Now().UTC(), nil
+	return SaveTextFileAtomicWithEncoding(absPath, content, EncodingUTF8)
 }
 
 // DetectProjectQuickCommands 探测项目根目录下的常见脚本与测试命令（不执行任何子进程）

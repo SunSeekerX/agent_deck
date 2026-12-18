@@ -2,12 +2,14 @@ package ui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/modules/network"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -47,11 +49,14 @@ func networkTargetDesc(t netcheck.ProbeTarget) string {
 type netTopBarKey struct {
 	tab            int
 	mode           netcheck.ProxyMode
+	ipAuditRunning bool
+	ipAuditSentCN  int
 	traceRunning   bool
 	speedRunning   bool
 	speedHistCount int
 	portsCount     int
 	hostsConflicts int
+	privacyMask    bool
 	locale         string
 }
 
@@ -70,28 +75,35 @@ type netDiagActionsKey struct {
 }
 
 type netExitAuditKey struct {
-	loaded      bool
-	running     bool
-	expanded    bool
-	checkedNs   int64
-	domIP       string
-	glbIP       string
-	glbColo     string
-	aiLen       int
-	dnsLeak     string
-	tunName     string
-	ipv4        bool
-	ipv6        bool
-	http2       bool
-	tlsVer      string
-	fakeIP      bool
-	proxyKey    string
-	privacyMask bool
-	locale      string
+	loaded        bool
+	running       bool
+	expanded      bool
+	checkedNs     int64
+	domIP         string
+	glbIP         string
+	glbColo       string
+	aiLen         int
+	dnsLeak       string
+	cnSendStatus  netcheck.CNSendStatus
+	ytRegion      string
+	googleRegion  string
+	googleCaptcha bool
+	exitSplit     bool
+	geoSrcLen     int
+	tunName       string
+	ipv4          bool
+	ipv6          bool
+	http2         bool
+	tlsVer        string
+	fakeIP        bool
+	proxyKey      string
+	privacyMask   bool
+	locale        string
 }
 
 type netSummaryBannerKey struct {
-	reportRev   uint64
+	headline    string
+	advice      string
 	total       int
 	reachable   int
 	failed      int
@@ -104,7 +116,7 @@ type netSummaryBannerKey struct {
 }
 
 type netFilterBarKey struct {
-	reportRev    uint64
+	groups       [5][2]int
 	catFilter    string
 	statusFilter string
 	resultsLen   int
@@ -114,36 +126,42 @@ type netFilterBarKey struct {
 }
 
 type netDiagListKey struct {
-	reportRev    uint64
-	faviconVer   uint64
-	catFilter    string
-	statusFilter string
-	query        string
-	privacyMask  bool
-	locale       string
+	empty       bool
+	hasResults  bool
+	privacyMask bool
+	locale      string
 }
 
 type netCustomProbeResKey struct {
-	running     bool
-	url         string
-	hasRes      bool
-	resTarget   string
-	resStatus   netcheck.ProbeStatus
-	resTotalMs  int64
-	resChecked  int64
-	privacyMask bool
-	locale      string
+	running      bool
+	url          string
+	hasRes       bool
+	resReachable bool
+	resTarget    string
+	resStatus    netcheck.ProbeStatus
+	resTotalMs   int64
+	resErr       string
+	resChecked   int64
+	privacyMask  bool
+	locale       string
 }
 
 func (m *Module) renderNetworkModule(p uikit.Palette) {
 	m.reconcileProxyContext()
 
-	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Padding(12, 16), s.Gap(10)).Children(func() {
-		// 顶部共享控制条：6 项子页签切换（连通性诊断 / 链路地图 / 带宽测速 / 端口与进程 / Hosts 方案 / 系统代理与工具箱）
-		ui.Row().Selectable().Style(s.Width(s.Fill), s.Padding(9, 13), s.Gap(8), s.Radius(11), s.Align(s.Center), s.Wrap(true), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard}), s.NoShrink(true)).Children(func() {
+	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Padding(8, 14), s.Gap(7)).Children(func() {
+		// 顶部共享控制条：7 项子页签切换（连通性诊断 / IP送中体检 / 链路地图 / 带宽测速 / 端口与进程 / Hosts 方案 / 系统代理与工具箱）
+		ui.Row().Selectable().Style(s.Width(s.Fill), s.Padding(7, 11), s.Gap(6), s.Radius(10), s.Align(s.Center), s.Wrap(true), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.NoShrink(true)).Children(func() {
 			ui.DynamicOn(func() netTopBarKey {
 				m.tabRev.Track()
 				traceRunning := m.mapWS != nil && m.mapWS.TraceRunning
+				ipAuditRunning := false
+				ipAuditSentCN := 0
+				if ipSt := m.ipAuditUI; ipSt != nil {
+					ipAuditRunning = ipSt.Running || ipSt.hasActiveSingles()
+					sum := m.ipAuditSummary(ipSt)
+					ipAuditSentCN = sum.SentCN + sum.Suspected + sum.GeoCN
+				}
 				portsCount := 0
 				hostsConflicts := 0
 				if st := m.sysNetUI; st != nil {
@@ -155,16 +173,29 @@ func (m *Module) renderNetworkModule(p uikit.Palette) {
 				return netTopBarKey{
 					tab:            m.netTab,
 					mode:           m.netMode,
+					ipAuditRunning: ipAuditRunning,
+					ipAuditSentCN:  ipAuditSentCN,
 					traceRunning:   traceRunning,
 					speedRunning:   m.speedWS.Running,
 					speedHistCount: len(m.speedWS.History),
 					portsCount:     portsCount,
 					hostsConflicts: hostsConflicts,
+					privacyMask:    m.privacyMask(),
 					locale:         m.effectiveLocale(),
 				}
 			}, func(k netTopBarKey) {
 				uikit.RenderPillButton(p, "net-tab-diag", uikit.IconNetwork, i18n.T("t_network_tab_diag"), k.tab == netTabDiag, func() {
 					m.setActiveTab(netTabDiag)
+				})
+
+				ipTabLabel := i18n.T("t_network_tab_ip_audit")
+				if k.ipAuditRunning {
+					ipTabLabel = i18n.T("t_network_tab_ip_audit_running")
+				} else if k.ipAuditSentCN > 0 {
+					ipTabLabel = i18n.Tf("t_network_tab_ip_audit_alert", i18n.Args{"count": k.ipAuditSentCN})
+				}
+				uikit.RenderPillButton(p, "net-tab-ip-audit", uikit.IconShield, ipTabLabel, k.tab == netTabIPAudit, func() {
+					m.setActiveTab(netTabIPAudit)
 				})
 
 				mapTabLabel := i18n.T("t_network_tab_map")
@@ -215,10 +246,10 @@ func (m *Module) renderNetworkModule(p uikit.Palette) {
 					m.setActiveTab(netTabTools)
 				})
 
-				if k.tab == netTabDiag || k.tab == netTabMap || k.tab == netTabSpeed {
+				if k.tab == netTabDiag || k.tab == netTabIPAudit || k.tab == netTabMap || k.tab == netTabSpeed {
 					ui.Box().Style(s.Width(1), s.Height(18), s.Background(p.Divider), s.NoShrink(true))
 
-					// 共享代理模式切换芯片（连通性诊断、链路地图与带宽测速共用同一代理上下文）
+					// 共享代理模式切换芯片（连通性诊断、IP 体检、链路地图与带宽测速共用同一代理上下文）
 					modes := []struct {
 						mode  netcheck.ProxyMode
 						label string
@@ -238,19 +269,20 @@ func (m *Module) renderNetworkModule(p uikit.Palette) {
 
 			ui.Show(func() bool {
 				m.tabRev.Track()
-				return (m.netTab == netTabDiag || m.netTab == netTabMap || m.netTab == netTabSpeed) && m.netMode == netcheck.ProxyCustom
+				return (m.netTab == netTabDiag || m.netTab == netTabIPAudit || m.netTab == netTabMap || m.netTab == netTabSpeed) && m.netMode == netcheck.ProxyCustom
 			}, func() {
 				box := ui.Row().Style(s.Width(215), s.Height(26), s.Padding(0, 8), s.Radius(7), s.Background(p.Input), s.BorderWidth(1), s.BorderColor(p.BorderAccent), s.Align(s.Center)).Direction(ui.LeftToRight)
 				box.Children(func() {
 					proxySig := bindSyncedStringOn(&m.tabRev, &m.netCustomProxy, func(_ string) {
-						m.reconcileProxyContext()
-						m.tabRev.Bump()
-						m.probeRev.Bump()
-						m.speedRev.Bump()
-						m.mapRev.Bump()
+						m.customProxyEdited()
 					})
 					ui.TextInputBase(proxySig).
 						Placeholder(i18n.T("t_network_proxy_custom_placeholder")).
+						Password(func() bool {
+							m.tabRev.Track()
+							v := proxySig.Get()
+							return m.privacyMask() && privacy.IsPrivateEndpoint(v)
+						}).
 						OnSubmit(uikit.Action(func() {
 							if m.netTab == netTabDiag {
 								m.RunNetworkCheckAsync(false, true)
@@ -265,7 +297,7 @@ func (m *Module) renderNetworkModule(p uikit.Palette) {
 
 			ui.Show(func() bool {
 				m.tabRev.Track()
-				return m.netTab == netTabDiag || m.netTab == netTabMap || m.netTab == netTabSpeed
+				return m.netTab == netTabDiag || m.netTab == netTabIPAudit || m.netTab == netTabMap || m.netTab == netTabSpeed
 			}, func() {
 				ui.Spacer()
 				ui.Row().Style(s.Padding(3, 8), s.Radius(99), s.Background(p.SurfaceSub), s.Align(s.Center), s.NoShrink(true)).Children(func() {
@@ -274,14 +306,38 @@ func (m *Module) renderNetworkModule(p uikit.Palette) {
 						m.probeRev.Track()
 						rep := m.netReport
 						if m.netMode == netcheck.ProxyCustom && strings.TrimSpace(m.netCustomProxy) != "" {
-							return i18n.Tf("t_network_channel_custom_proxy", i18n.Args{"proxy": redactProxyForDisplay(strings.TrimSpace(m.netCustomProxy))})
+							clean := netcheck.SanitizeAuditURL(m.netCustomProxy)
+							return i18n.Tf("t_network_channel_custom_proxy", i18n.Args{"proxy": m.maskEndpoint(clean)})
 						}
-						if m.netMode == netcheck.ProxyAuto && rep.EffectiveProxy != "" {
-							return i18n.Tf("t_network_channel_auto_proxy", i18n.Args{"proxy": redactProxyForDisplay(rep.EffectiveProxy)})
+						if m.netMode == netcheck.ProxyAuto {
+							autoProxy := rep.EffectiveProxy
+							if m.autoProxyKnown {
+								autoProxy = m.lastAutoProxy
+							}
+							if autoProxy != "" {
+								clean := netcheck.SanitizeAuditURL(autoProxy)
+								return i18n.Tf("t_network_channel_auto_proxy", i18n.Args{"proxy": m.maskEndpoint(clean)})
+							}
 						}
 						return i18n.T("t_network_channel_direct")
 					}).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.SingleLine(true))
 				})
+			})
+
+			ui.DynamicOn(func() struct {
+				mask   bool
+				locale string
+			} {
+				m.tabRev.Track()
+				return struct {
+					mask   bool
+					locale string
+				}{m.privacyMask(), m.effectiveLocale()}
+			}, func(pk struct {
+				mask   bool
+				locale string
+			}) {
+				uikit.RenderPrivacyToggleButton(p, "net-privacy", pk.mask, true, m.togglePrivacyMask)
 			})
 		})
 
@@ -291,6 +347,8 @@ func (m *Module) renderNetworkModule(p uikit.Palette) {
 			return m.netTab
 		}, func(tab int) {
 			switch tab {
+			case netTabIPAudit:
+				m.renderIPAuditTab(p)
 			case netTabMap:
 				m.renderRouteMapTab(p)
 			case netTabSpeed:
@@ -309,7 +367,9 @@ func (m *Module) renderNetworkModule(p uikit.Palette) {
 }
 
 func (m *Module) renderNetworkDiagTab(p uikit.Palette) {
-	m.EnsureExitAuditLoaded(false)
+	if m.isDemo() {
+		m.EnsureExitAuditLoaded(false)
+	}
 
 	// 1. 连通性诊断标题、快照时效标记与核心操作按钮行（外壳稳定挂载一次）
 	ui.Row().Selectable().Style(s.Width(s.Fill), s.Padding(0, 2), s.Gap(8), s.Align(s.Center), s.Wrap(true), s.NoShrink(true)).Children(func() {
@@ -363,7 +423,7 @@ func (m *Module) renderNetworkDiagTab(p uikit.Palette) {
 			}
 			if k.hasResults {
 				uikit.RenderPillButton(p, "net-copy-rep", uikit.IconCopy, i18n.T("t_network_btn_copy_report"), false, func() {
-					m.copyTextToClipboard(i18n.T("t_network_copy_report_label"), netcheck.FormatReport(m.netReport))
+					m.copyTextToClipboard(i18n.T("t_network_copy_report_label"), m.maskReportText(netcheck.FormatReport(m.netReport)))
 				})
 			}
 		})
@@ -379,24 +439,30 @@ func (m *Module) renderNetworkDiagTab(p uikit.Palette) {
 		ms := m.ensureRouteMapUI()
 		aud := ms.ExitAudit
 		return netExitAuditKey{
-			loaded:      ms.ExitAuditLoaded,
-			running:     ms.ExitAuditRunning,
-			expanded:    ms.ExitAuditExpanded,
-			checkedNs:   aud.CheckedAt.UnixNano(),
-			domIP:       aud.DomesticExit.IP,
-			glbIP:       aud.GlobalExit.IP,
-			glbColo:     aud.GlobalColo,
-			aiLen:       len(aud.AIServices),
-			dnsLeak:     aud.DNSLeakStatus,
-			tunName:     aud.TUNName,
-			ipv4:        aud.IPv4Ready,
-			ipv6:        aud.IPv6Ready,
-			http2:       aud.HTTP2Supported,
-			tlsVer:      aud.TLSVersion,
-			fakeIP:      aud.FakeIPDetected,
-			proxyKey:    ms.ExitAuditProxyKey,
-			privacyMask: m.privacyMask(),
-			locale:      m.effectiveLocale(),
+			loaded:        ms.ExitAuditLoaded,
+			running:       ms.ExitAuditRunning,
+			expanded:      ms.ExitAuditExpanded,
+			checkedNs:     aud.CheckedAt.UnixNano(),
+			domIP:         aud.DomesticExit.IP,
+			glbIP:         aud.GlobalExit.IP,
+			glbColo:       aud.GlobalColo,
+			aiLen:         len(aud.AIServices),
+			dnsLeak:       aud.DNSLeakStatus,
+			cnSendStatus:  aud.CNSendStatus,
+			ytRegion:      aud.YouTubeRegionCode,
+			googleRegion:  aud.GoogleRegionCode,
+			googleCaptcha: aud.GoogleCaptcha,
+			exitSplit:     aud.ExitSplit,
+			geoSrcLen:     len(aud.GlobalGeoSources),
+			tunName:       aud.TUNName,
+			ipv4:          aud.IPv4Ready,
+			ipv6:          aud.IPv6Ready,
+			http2:         aud.HTTP2Supported,
+			tlsVer:        aud.TLSVersion,
+			fakeIP:        aud.FakeIPDetected,
+			proxyKey:      ms.ExitAuditProxyKey,
+			privacyMask:   m.privacyMask(),
+			locale:        m.effectiveLocale(),
 		}
 	}, func(_ netExitAuditKey) {
 		m.renderNetworkExitAuditCard(p)
@@ -413,10 +479,14 @@ func (m *Module) renderNetworkDiagTab(p uikit.Palette) {
 			ui.Box().Style(uikit.SizeAttr(6.5, 6.5), s.Radius(99), s.Background(p.Accent), s.NoShrink(true))
 			ui.Text(func() string {
 				m.probeRev.Track()
+				lbl := firstNonEmpty(m.netCurrentLabel, i18n.T("t_network_progress_probing"))
+				if m.privacyMask() {
+					lbl = privacy.MaskFreeText(lbl)
+				}
 				return i18n.Tf("t_network_progress_scanning", i18n.Args{
 					"done":   m.netDone,
 					"total":  m.netTotal,
-					"target": firstNonEmpty(m.netCurrentLabel, i18n.T("t_network_progress_probing")),
+					"target": lbl,
 				})
 			}).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Accent), s.Grow(1), s.SingleLine(true))
 
@@ -443,7 +513,8 @@ func (m *Module) renderNetworkDiagTab(p uikit.Palette) {
 		rep := m.netReport
 		sum := m.localizedReportSummary(rep)
 		return netSummaryBannerKey{
-			reportRev:   m.netReportRev.Value(),
+			headline:    sum.Headline,
+			advice:      sum.Advice,
 			total:       sum.Total,
 			reachable:   sum.Reachable,
 			failed:      sum.Failed,
@@ -506,8 +577,7 @@ func (m *Module) renderNetworkDiagTab(p uikit.Palette) {
 		m.probeRev.Track()
 		rep := m.netReport
 		sum := m.localizedReportSummary(rep)
-		return netFilterBarKey{
-			reportRev:    m.netReportRev.Value(),
+		key := netFilterBarKey{
 			catFilter:    m.netCatFilter,
 			statusFilter: m.netStatusFilter,
 			resultsLen:   len(rep.Results),
@@ -515,9 +585,12 @@ func (m *Module) renderNetworkDiagTab(p uikit.Palette) {
 			reachable:    sum.Reachable,
 			locale:       m.effectiveLocale(),
 		}
+		for i, cat := range m.orderedNetworkCategories() {
+			group := sum.ByCategory[cat]
+			key.groups[i] = [2]int{group.Reachable, group.Total}
+		}
+		return key
 	}, func(k netFilterBarKey) {
-		rep := m.netReport
-		sum := m.localizedReportSummary(rep)
 		cats := m.orderedNetworkCategories()
 		ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true), s.NoShrink(true)).Children(func() {
 			uikit.RenderToggleChip(p, "netc-all", i18n.Tf("t_network_filter_all_groups", i18n.Args{"count": k.resultsLen}), k.catFilter == "all", func() {
@@ -525,12 +598,12 @@ func (m *Module) renderNetworkDiagTab(p uikit.Palette) {
 				m.probeRev.Bump()
 			})
 
-			for _, cat := range cats {
+			for i, cat := range cats {
 				catVal := cat
-				cs := sum.ByCategory[catVal]
+				counts := k.groups[i]
 				lbl := networkCategoryLabel(catVal)
-				if cs.Total > 0 {
-					lbl = fmt.Sprintf("%s (%d/%d)", lbl, cs.Reachable, cs.Total)
+				if counts[1] > 0 {
+					lbl = fmt.Sprintf("%s (%d/%d)", lbl, counts[0], counts[1])
 				}
 				uikit.RenderToggleChip(p, "netc-"+string(catVal), lbl, k.catFilter == string(catVal), func() {
 					m.netCatFilter = string(catVal)
@@ -555,54 +628,77 @@ func (m *Module) renderNetworkDiagTab(p uikit.Palette) {
 		})
 	})
 
-	// 3. 高密度节点检测明细列表（ScrollView 挂载在 DynamicOn 外部，永不因刷新/点击重建导致滚回顶部）
-	ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-		ui.DynamicOn(func() netDiagListKey {
-			m.probeRev.Track()
-			uikit.TrackQuery()
-			q := ""
-			if m.host != nil && m.host.ActiveModule() == host.ModuleNetwork {
-				q = strings.ToLower(strings.TrimSpace(m.host.Query()))
-			}
-			return netDiagListKey{
-				reportRev:    m.netReportRev.Value(),
-				faviconVer:   m.netFaviconVer,
-				catFilter:    m.netCatFilter,
-				statusFilter: m.netStatusFilter,
-				query:        q,
-				privacyMask:  m.privacyMask(),
-				locale:       m.effectiveLocale(),
-			}
-		}, func(k netDiagListKey) {
-			rep := m.netReport
-			filtered := m.filteredOrderedResults(rep, k.query)
-			if len(filtered) == 0 {
-				ui.Column().Style(s.Width(s.Fill), s.Padding(36, 0), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
-					ui.Icon(uikit.IconNetwork).Style(uikit.SizeAttr(28, 28), s.TextColor(p.TextMuted))
-					if len(rep.Results) == 0 {
-						ui.Text(i18n.T("t_network_empty_not_run")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
-					} else {
-						ui.Text(i18n.T("t_network_empty_no_match")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
-						uikit.RenderPillButton(p, "net-reset-f", uikit.IconRefresh, i18n.T("t_network_btn_show_all"), false, func() {
-							m.netCatFilter = "all"
-							m.netStatusFilter = "all"
-							if m.host != nil {
-								m.host.SetQuery("")
-							}
-							m.probeRev.Bump()
-						})
-					}
-				})
-				return
-			}
-
-			ui.Column().Selectable().Style(s.Gap(6), s.Padding(0, 2, 14, 0)).Children(func() {
-				for _, item := range filtered {
-					m.renderNetworkResultRow(p, item)
+	// 列表仅绑定稳定目标 ID 切片；流式探测回包时行框架与按钮/图标零重建，仅局部刷新变化行的状态与耗时。
+	resultIDs := ui.NewMemoFunc(func() []string {
+		m.probeRev.Track()
+		uikit.TrackQuery()
+		q := ""
+		if m.host != nil && m.host.ActiveModule() == host.ModuleNetwork {
+			q = strings.ToLower(strings.TrimSpace(m.host.Query()))
+		}
+		ordered := m.filteredOrderedResults(m.netReport, q)
+		ids := make([]string, len(ordered))
+		for i, item := range ordered {
+			ids[i] = item.Target.ID
+		}
+		return ids
+	}, slices.Equal)
+	ui.DynamicOn(func() netDiagListKey {
+		m.probeRev.Track()
+		return netDiagListKey{
+			empty:       len(resultIDs.Get()) == 0,
+			hasResults:  len(m.netReport.Results) > 0,
+			privacyMask: m.privacyMask(),
+			locale:      m.effectiveLocale(),
+		}
+	}, func(k netDiagListKey) {
+		if k.empty {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(36, 0), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
+				ui.Icon(uikit.IconNetwork).Style(uikit.SizeAttr(28, 28), s.TextColor(p.TextMuted))
+				if !k.hasResults {
+					ui.Text(i18n.T("t_network_empty_not_run")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+				} else {
+					ui.Text(i18n.T("t_network_empty_no_match")).Style(s.FontSize(p.FS(13)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+					uikit.RenderPillButton(p, "net-reset-f", uikit.IconRefresh, i18n.T("t_network_btn_show_all"), false, func() {
+						m.netCatFilter = "all"
+						m.netStatusFilter = "all"
+						if m.host != nil {
+							m.host.SetQuery("")
+						}
+						m.probeRev.Bump()
+					})
 				}
 			})
+			return
+		}
+		list := ui.List(resultIDs, func(id string) string { return id }, func(id string, row ui.ListRow) {
+			row.Element().Selectable()
+			if item, ok := m.probeResultByID(id); ok {
+				m.renderNetworkResultRow(p, item)
+			}
 		})
+		list.EstimatedRowHeight(66).Key("net-results").Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Padding(0, 2, 8, 0))
 	})
+}
+
+func probeRowStatusColors(p uikit.Palette, item netcheck.ProbeResult) (s.Color, s.Color) {
+	switch item.Status {
+	case netcheck.StatusRunning:
+		return p.AccentSoft, p.Accent
+	case netcheck.StatusPending:
+		return p.SurfaceSub, p.TextMuted
+	case netcheck.StatusOK:
+		if item.TotalMs > 1200 {
+			return p.WarningSoft, p.Warning
+		}
+		return p.SuccessSoft, p.Success
+	case netcheck.StatusAuthOK:
+		return p.CyanSoft, p.Cyan
+	case netcheck.StatusWarn:
+		return p.WarningSoft, p.Warning
+	default:
+		return p.DangerSoft, p.Danger
+	}
 }
 
 func (m *Module) formatNetworkSnapshotTime(t time.Time) string {
@@ -615,131 +711,194 @@ func (m *Module) formatNetworkSnapshotTime(t time.Time) string {
 	return lt.Format("01-02 15:04")
 }
 
-func (m *Module) renderNetworkResultRow(p uikit.Palette, item netcheck.ProbeResult) {
-	targetName := networkTargetName(item.Target)
-	targetDesc := networkTargetDesc(item.Target)
-	catLabel := networkCategoryLabel(item.Target.Category)
-	isPending := item.Status == netcheck.StatusPending || item.Status == netcheck.StatusRunning
-
-	statusBg, statusFg := p.SuccessSoft, p.Success
-	switch item.Status {
-	case netcheck.StatusRunning:
-		statusBg, statusFg = p.AccentSoft, p.Accent
-	case netcheck.StatusPending:
-		statusBg, statusFg = p.SurfaceSub, p.TextMuted
-	case netcheck.StatusOK:
-		if item.TotalMs > 1200 {
-			statusBg, statusFg = p.WarningSoft, p.Warning
+func (m *Module) renderNetworkResultRow(p uikit.Palette, initial netcheck.ProbeResult) {
+	target := initial.Target
+	targetID := target.ID
+	catLabel := networkCategoryLabel(target.Category)
+	curTarget := func() netcheck.ProbeTarget {
+		if cur, ok := m.probeResultByID(targetID); ok {
+			return cur.Target
 		}
-	case netcheck.StatusAuthOK:
-		statusBg, statusFg = p.CyanSoft, p.Cyan
-	case netcheck.StatusWarn:
-		statusBg, statusFg = p.WarningSoft, p.Warning
-	default:
-		statusBg, statusFg = p.DangerSoft, p.Danger
+		return target
 	}
 
-	row := ui.Row().Key("netr-"+item.Target.ID).Style(
-		s.Width(s.Fill), s.Padding(8, 12), s.Gap(10), s.Radius(9), s.Align(s.Center),
+	type rowTargetKey struct {
+		name    string
+		url     string
+		privacy bool
+		locale  string
+	}
+	type rowDynKey struct {
+		status    netcheck.ProbeStatus
+		reachable bool
+		totalMs   int64
+		dnsMs     int64
+		tcpMs     int64
+		tlsMs     int64
+		ttfbMs    int64
+		ip        string
+		httpCode  int
+		errKind   string
+		errMsg    string
+		desc      string
+		privacy   bool
+		locale    string
+	}
+	readRowDyn := func() (rowDynKey, netcheck.ProbeResult) {
+		m.probeRev.Track()
+		cur, ok := m.probeResultByID(targetID)
+		if !ok {
+			cur = initial
+		}
+		return rowDynKey{
+			status:    cur.Status,
+			reachable: cur.Reachable,
+			totalMs:   cur.TotalMs,
+			dnsMs:     cur.DNSms,
+			tcpMs:     cur.TCPms,
+			tlsMs:     cur.TLSms,
+			ttfbMs:    cur.TTFBms,
+			ip:        cur.ResolvedIP,
+			httpCode:  cur.StatusCode,
+			errKind:   cur.ErrorKind,
+			errMsg:    cur.ErrorDetail,
+			desc:      networkTargetDesc(cur.Target),
+			privacy:   m.privacyMask(),
+			locale:    m.effectiveLocale(),
+		}, cur
+	}
+
+	row := ui.Row().Key("netr-"+targetID).Style(
+		s.Width(s.Fill), s.Margin(0, 0, 6, 0), s.Padding(8, 12), s.Gap(10), s.Radius(9), s.Align(s.Center),
 		s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border),
 		s.Hover(s.Background(p.CardHover), s.BorderColor(p.BorderStrong)),
 	)
 	row.Children(func() {
+		ui.Box().Style(uikit.SizeAttr(7.5, 7.5), s.Radius(99), s.Background(func() s.Color {
+			_, cur := readRowDyn()
+			_, fg := probeRowStatusColors(p, cur)
+			return fg
+		}), s.NoShrink(true))
+		m.renderNetTargetIcon(p, target, 24)
 
-		ui.Box().Style(uikit.SizeAttr(7.5, 7.5), s.Radius(99), s.Background(statusFg), s.NoShrink(true))
-		m.renderNetTargetIcon(p, item.Target, 24)
-
-		// 名称与分组
-
+		// 名称与分组（支持同一主机切换自定义路径或隐私打码热更新）
 		ui.Column().Style(s.Width(m.kvLabelWidth(152, 168)), s.NoShrink(true), s.Gap(1)).Children(func() {
-
-			ui.Text(targetName).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
-
+			ui.Text(func() string {
+				m.probeRev.Track()
+				return m.displayTargetName(curTarget())
+			}).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
 			ui.Text(catLabel).Style(s.FontSize(p.FS(10)), s.TextColor(p.TextMuted), s.SingleLine(true))
 		})
 
-		// 明文可点击 URL + 错误详情/解析 IP
+		// 可点击 URL（严格遵守隐私掩码与最新目标 URL）+ 局部增量刷新状态详情/瀑布条
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
-				urlBtn := ui.ButtonBase().Key("netu-"+item.Target.ID).Style(
-					s.Grow(1), s.MinWidth(0), s.Height(20), s.Padding(0, 3), s.Radius(4),
-					s.Justify(s.Start), s.Align(s.Center), s.Gap(4), s.Cursor(s.CursorPointer),
-					s.Hover(s.Background(p.AccentSoft)),
-				).
-					Label(i18n.Tf("t_network_row_open_url_a11y", i18n.Args{"name": targetName, "url": item.Target.URL}))
-				urlBtn.Children(func() {
-
-					ui.Text(item.Target.URL).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Accent), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
-
-					ui.Icon(uikit.IconExternalLink).Style(uikit.SizeAttr(9.5, 9.5), s.TextColor(p.Accent), s.NoShrink(true))
+			ui.DynamicOn(func() rowTargetKey {
+				m.probeRev.Track()
+				tg := curTarget()
+				return rowTargetKey{
+					name:    m.displayTargetName(tg),
+					url:     m.displayProbeURL(tg.URL),
+					privacy: m.privacyMask(),
+					locale:  m.effectiveLocale(),
+				}
+			}, func(tk rowTargetKey) {
+				ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+					urlBtn := ui.ButtonBase().Key("netu-"+targetID).Style(
+						s.Grow(1), s.MinWidth(0), s.Height(20), s.Padding(0, 3), s.Radius(4),
+						s.Justify(s.Start), s.Align(s.Center), s.Gap(4), s.Cursor(s.CursorPointer),
+						s.Hover(s.Background(p.AccentSoft)),
+					).
+						Label(i18n.Tf("t_network_row_open_url_a11y", i18n.Args{"name": tk.name, "url": tk.url}))
+					urlBtn.Children(func() {
+						ui.Text(tk.url).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Accent), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+						ui.Icon(uikit.IconExternalLink).Style(uikit.SizeAttr(9.5, 9.5), s.TextColor(p.Accent), s.NoShrink(true))
+					})
+					urlBtn.OnClick(uikit.Action(func() {
+						tg := curTarget()
+						m.openExternalURL(m.displayTargetName(tg), tg.URL)
+					}))
+					renderLazyCopyIconButton(p, "netucp-"+targetID, i18n.Tf("t_network_copy_link_label", i18n.Args{"name": tk.name}), func() string {
+						return m.displayProbeURL(curTarget().URL)
+					}, m.copyTextToClipboard)
 				})
-				urlBtn.OnClick(uikit.Action(func() {
-					m.openExternalURL(targetName, item.Target.URL)
-				}))
-				uikit.RenderCopyIconButton(p, "netucp-"+item.Target.ID, i18n.Tf("t_network_copy_link_label", i18n.Args{"name": targetName}), item.Target.URL, m.copyTextToClipboard)
 			})
-			errDetail := netcheck.LocalizedResultErrorDetail(item)
-
-			if item.Status == netcheck.StatusRunning {
-
-				ui.Text(i18n.T("t_network_row_probing_detail")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.Accent), s.SingleLine(true))
-			} else if !isPending && !item.Reachable && errDetail != "" {
-
-				ui.Text(errDetail).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.Danger), s.SingleLine(true))
-			} else if item.TotalMs > 0 || item.ResolvedIP != "" {
-				// 彩色分段耗时瀑布条（DNS 天蓝 / TCP 靛蓝 / TLS 紫 / TTFB 翠绿）+ 毫秒明细与解析 IP
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7), s.Wrap(true)).Direction(ui.LeftToRight).Children(func() {
-					renderProbeTimingWaterfall(p, "wf-"+item.Target.ID, item.DNSms, item.TCPms, item.TLSms, item.TTFBms, item.TotalMs)
-					meta := fmt.Sprintf("DNS %dms · TCP %dms · TLS %dms", item.DNSms, item.TCPms, item.TLSms)
-					if item.ResolvedIP != "" {
-						ipDisp := item.ResolvedIP
-						if m.privacyMask() {
-							ipDisp = netcheck.MaskIPPrivacy(ipDisp)
+			ui.DynamicOn(func() rowDynKey {
+				k, _ := readRowDyn()
+				return k
+			}, func(k rowDynKey) {
+				cur, ok := m.probeResultByID(targetID)
+				if !ok {
+					cur = initial
+				}
+				isPending := cur.Status == netcheck.StatusPending || cur.Status == netcheck.StatusRunning
+				errDetail := m.displayProbeErrorDetail(cur)
+				if cur.Status == netcheck.StatusRunning {
+					ui.Text(i18n.T("t_network_row_probing_detail")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.Accent), s.SingleLine(true))
+				} else if !isPending && !cur.Reachable && errDetail != "" {
+					ui.Text(errDetail).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.Danger), s.SingleLine(true))
+				} else if cur.TotalMs > 0 || cur.ResolvedIP != "" {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7), s.Wrap(true)).Direction(ui.LeftToRight).Children(func() {
+						renderProbeTimingWaterfall(p, "wf-"+targetID, cur.DNSms, cur.TCPms, cur.TLSms, cur.TTFBms, cur.TotalMs)
+						meta := fmt.Sprintf("DNS %dms · TCP %dms · TLS %dms", cur.DNSms, cur.TCPms, cur.TLSms)
+						if cur.ResolvedIP != "" {
+							ipDisp := cur.ResolvedIP
+							if m.privacyMask() {
+								ipDisp = netcheck.MaskIPPrivacy(ipDisp)
+							}
+							meta += " · IP " + ipDisp
 						}
-						meta += " · IP " + ipDisp
-					}
+						ui.Text(meta).Style(s.FontSize(p.FS(10.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
+					})
+				} else if k.desc != "" {
+					ui.Text(k.desc).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.SingleLine(true))
+				}
+			})
+		})
 
-					ui.Text(meta).Style(s.FontSize(p.FS(10.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
-				})
-			} else if targetDesc != "" {
-
-				ui.Text(targetDesc).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.SingleLine(true))
+		// 耗时与状态徽章（单行增量刷新）
+		ui.DynamicOn(func() rowDynKey {
+			k, _ := readRowDyn()
+			return k
+		}, func(_ rowDynKey) {
+			cur, ok := m.probeResultByID(targetID)
+			if !ok {
+				cur = initial
 			}
+			statusBg, statusFg := probeRowStatusColors(p, cur)
+			latText := fmt.Sprintf("%dms", cur.TotalMs)
+			statusText := netcheck.LocalizedResultStatus(cur)
+			if cur.Status == netcheck.StatusRunning {
+				latText = "..."
+			} else if cur.Status == netcheck.StatusPending {
+				latText = "--"
+			} else if !cur.Reachable {
+				latText = "FAIL"
+			}
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				ui.Box().Direction(ui.LeftToRight).Style(s.NoShrink(true)).Children(func() {
+					uikit.RenderBadge(p, statusBg, statusFg, latText)
+				})
+				uikit.RenderBadge(p, p.SurfaceSub, statusFg, statusText)
+			})
 		})
 
-		// 耗时与状态徽章（按当前语言动态生成，确保历史缓存快照切换语言后即时刷新）
-		latText := fmt.Sprintf("%dms", item.TotalMs)
-		statusText := netcheck.LocalizedResultStatus(item)
-		if item.Status == netcheck.StatusRunning {
-			latText = "..."
-		} else if item.Status == netcheck.StatusPending {
-			latText = "--"
-		} else if !item.Reachable {
-			latText = "FAIL"
-		}
-		ui.Box().Direction(ui.LeftToRight).Style(s.NoShrink(true)).Children(func() {
-			uikit.RenderBadge(p, statusBg, statusFg, latText)
-		})
-		uikit.RenderBadge(p, p.SurfaceSub, statusFg, statusText)
-
-		// 跨工具一键钻取联动与单点重测（全部带清晰简短文字标签）
+		// 跨工具一键钻取联动与单点重测（点击时动态读取当前最新目标，杜绝同主机不同路径捕获旧闭包）
 		ui.Row().Style(s.Gap(4), s.NoShrink(true), s.Align(s.Center)).Children(func() {
-			uikit.RenderPillButton(p, "net-tr-"+item.Target.ID, uikit.IconTunnel, i18n.T("t_netmap_action_trace"), false, func() {
-				m.JumpToTraceTarget(item.Target.URL)
+			uikit.RenderPillButton(p, "net-tr-"+targetID, uikit.IconTunnel, i18n.T("t_netmap_action_trace"), false, func() {
+				m.JumpToTraceTarget(curTarget().URL)
 			})
 
-			uikit.RenderPillButton(p, "net-dns-"+item.Target.ID, nil, i18n.T("t_netmap_action_dns"), false, func() {
-				m.JumpToDNSCompare(item.Target.URL)
+			uikit.RenderPillButton(p, "net-dns-"+targetID, nil, i18n.T("t_netmap_action_dns"), false, func() {
+				m.JumpToDNSCompare(curTarget().URL)
 			})
 
-			uikit.RenderPillButton(p, "net-tls-"+item.Target.ID, nil, i18n.T("t_netmap_action_tls"), false, func() {
-				m.JumpToTLSInspect(item.Target.URL)
+			uikit.RenderPillButton(p, "net-tls-"+targetID, nil, i18n.T("t_netmap_action_tls"), false, func() {
+				m.JumpToTLSInspect(curTarget().URL)
 			})
 
-			uikit.RenderPillButton(p, "net-re-"+item.Target.ID, uikit.IconRefresh, i18n.T("t_network_btn_retest_short"), false, func() {
-				m.ProbeSingleNetworkTargetAsync(item.Target)
+			uikit.RenderPillButton(p, "net-re-"+targetID, uikit.IconRefresh, i18n.T("t_network_btn_retest_short"), false, func() {
+				m.ProbeSingleNetworkTargetAsync(curTarget())
 			})
-
 		})
 	})
 }
@@ -761,10 +920,12 @@ func (m *Module) renderNetworkCustomProbeBar(p uikit.Palette) {
 				urlSig := bindSyncedStringOn(&m.probeRev, &m.netCustomURL)
 				ui.TextInputBase(urlSig).
 					Placeholder(i18n.T("t_network_custom_probe_placeholder")).
+					Password(func() bool {
+						m.probeRev.Track()
+						return m.privacyMask() && isPrivateProbeURL(urlSig.Get())
+					}).
 					OnSubmit(uikit.Action(func() {
-						if !m.netCustomRunning {
-							m.ProbeCustomURLAsync(m.netCustomURL)
-						}
+						m.ProbeCustomURLAsync(m.netCustomURL)
 					})).
 					Key("net-custom-url").
 					Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(12)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
@@ -791,9 +952,7 @@ func (m *Module) renderNetworkCustomProbeBar(p uikit.Palette) {
 					probeLbl = i18n.T("t_network_custom_probing")
 				}
 				uikit.RenderPrimaryAction(p, "net-custom-probe-go", uikit.IconBolt, probeLbl, func() {
-					if !m.netCustomRunning {
-						m.ProbeCustomURLAsync(m.netCustomURL)
-					}
+					m.ProbeCustomURLAsync(m.netCustomURL)
 				})
 
 				if k.hasRes {
@@ -813,13 +972,15 @@ func (m *Module) renderNetworkCustomProbeBar(p uikit.Palette) {
 				locale:      m.effectiveLocale(),
 			}
 			if k.running {
-				k.url = strings.TrimSpace(m.netCustomURL)
+				k.url = m.displayProbeURL(strings.TrimSpace(m.netCustomURL))
 			}
 			if res := m.netCustomResult; res != nil {
 				k.hasRes = true
-				k.resTarget = firstNonEmpty(res.Target.URL, res.Target.Name)
+				k.resReachable = res.Reachable
+				k.resTarget = m.displayProbeURL(firstNonEmpty(res.Target.URL, res.Target.Name))
 				k.resStatus = res.Status
 				k.resTotalMs = res.TotalMs
+				k.resErr = m.displayProbeErrorDetail(*res)
 				k.resChecked = res.CheckedAt.UnixNano()
 			}
 			return k
@@ -843,7 +1004,7 @@ func (m *Module) renderNetworkCustomProbeBar(p uikit.Palette) {
 				ui.Column().Style(s.Width(s.Fill), s.Padding(7, 10), s.Gap(5), s.Radius(8), s.Background(bg), s.BorderWidth(1), s.BorderColor(fg.Alpha(0.32))).Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7), s.Wrap(true)).Children(func() {
 						ui.Box().Style(uikit.SizeAttr(7, 7), s.Radius(99), s.Background(fg), s.NoShrink(true))
-						ui.Text(firstNonEmpty(res.Target.URL, res.Target.Name)).
+						ui.Text(k.resTarget).
 							Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
 						uikit.RenderBadge(p, p.Card, fg, netcheck.LocalizedResultStatus(*res))
 						latText := fmt.Sprintf("%dms", res.TotalMs)
@@ -868,15 +1029,21 @@ func (m *Module) renderNetworkCustomProbeBar(p uikit.Palette) {
 							uikit.RenderTinyTag(p, p.Card, p.TextMuted, "IP "+ipDisp)
 						}
 						if res.ViaProxy != "" {
-							uikit.RenderTinyTag(p, p.Card, p.Cyan, "Proxy "+redactProxyForDisplay(res.ViaProxy))
+							uikit.RenderTinyTag(p, p.Card, p.Cyan, "Proxy "+m.maskEndpoint(redactProxyForDisplay(res.ViaProxy)))
 						}
 						ui.Spacer()
+						if isUsableTargetIP(*res) {
+							resolvedIP := res.ResolvedIP
+							uikit.RenderPillButton(p, "net-custom-ipaudit", uikit.IconShield, i18n.T("t_netip_action_audit_ip"), false, func() {
+								m.JumpToIPAudit(resolvedIP)
+							})
+						}
 						uikit.RenderPillButton(p, "net-custom-trace", uikit.IconTunnel, i18n.T("t_netmap_action_trace"), false, func() {
 							m.JumpToTraceTarget(firstNonEmpty(res.Target.URL, m.netCustomURL))
 						})
 					})
 					if !res.Reachable {
-						if errDetail := netcheck.LocalizedResultErrorDetail(*res); errDetail != "" {
+						if errDetail := m.displayProbeErrorDetail(*res); errDetail != "" {
 							ui.Text(errDetail).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger))
 						}
 					}
@@ -937,10 +1104,9 @@ func renderProbeTimingWaterfall(p uikit.Palette, key string, dnsMs, tcpMs, tlsMs
 // renderNetworkExitAuditCard 渲染「网络出口画像、双栈协议栈、DNS 泄漏与 5 大 AI 服务地区可用性体检卡」
 func (m *Module) renderNetworkExitAuditCard(p uikit.Palette) {
 	ms := m.ensureRouteMapUI()
-	m.EnsureExitAuditLoaded(false)
 	aud := ms.ExitAudit
 
-	ui.Column().Selectable().Style(s.Width(s.Fill), s.Padding(9, 13), s.Gap(8), s.Radius(11), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.ShadowCard}), s.NoShrink(true)).Children(func() {
+	ui.Column().Selectable().Style(s.Width(s.Fill), s.Padding(7, 11), s.Gap(7), s.Radius(10), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border), s.NoShrink(true)).Children(func() {
 		// 标题栏 + 双栈/隐私快速徽章 + 刷新/展开操作
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7), s.Wrap(true)).Children(func() {
 
@@ -984,9 +1150,28 @@ func (m *Module) renderNetworkExitAuditCard(p uikit.Palette) {
 				case "direct":
 					uikit.RenderTinyTag(p, p.SurfaceSub, p.TextSecondary, i18n.T("t_netexit_dns_direct"))
 				}
+				if aud.CNSendStatus != "" {
+					cnBg, cnFg := cnSendStatusColors(p, aud.CNSendStatus)
+					cnLbl := localizedCNSendStatus(aud.CNSendStatus)
+					if aud.YouTubeRegionCode != "" {
+						cnLbl += " · YouTube " + aud.YouTubeRegionCode
+					}
+					if aud.GoogleRegionCode != "" {
+						cnLbl += " · Google " + aud.GoogleRegionCode
+					}
+					uikit.RenderTinyTag(p, cnBg, cnFg, cnLbl)
+				}
+				if aud.ExitSplit {
+					uikit.RenderTinyTag(p, p.WarningSoft, p.Warning, i18n.T("t_netip_badge_exit_split"))
+				}
+				if aud.GoogleCaptcha {
+					uikit.RenderTinyTag(p, p.WarningSoft, p.Warning, i18n.T("t_netip_badge_captcha"))
+				}
 			}
 
 			ui.Spacer()
+
+			uikit.RenderPillButton(p, "net-exit-ip-audit", uikit.IconShield, i18n.T("t_netip_btn_open_batch"), false, m.openExitIPAudit)
 
 			uikit.RenderPillButton(p, "net-exit-open-map", uikit.IconGlobe, i18n.T("t_netexit_btn_open_map"), false, func() {
 				m.setRouteMapMode(mapModeTopology)
@@ -1027,8 +1212,8 @@ func (m *Module) renderNetworkExitAuditCard(p uikit.Palette) {
 
 		// 国内外双出口画像双栏卡
 		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true)).Children(func() {
-			m.renderExitGeoSubCard(p, i18n.T("t_netexit_domestic_label"), aud.DomesticExit, "", p.Accent)
-			m.renderExitGeoSubCard(p, i18n.T("t_netexit_global_label"), aud.GlobalExit, aud.GlobalColo, p.Cyan)
+			m.renderExitGeoSubCard(p, i18n.T("t_netexit_domestic_label"), aud.DomesticExit, "", nil, "", false, p.Accent)
+			m.renderExitGeoSubCard(p, i18n.T("t_netexit_global_label"), aud.GlobalExit, aud.GlobalColo, aud.GlobalGeoSources, aud.GlobalExit.CountryCode, aud.CNSendStatus == netcheck.CNSendNativeCN, p.Cyan)
 		})
 
 		if len(aud.AIServices) > 0 {
@@ -1080,7 +1265,7 @@ func renderAIServiceAudit(p uikit.Palette, svc netcheck.AIServiceAccess) {
 	})
 }
 
-func (m *Module) renderExitGeoSubCard(p uikit.Palette, title string, geo netcheck.GeoPoint, colo string, accent s.Color) {
+func (m *Module) renderExitGeoSubCard(p uikit.Palette, title string, geo netcheck.GeoPoint, colo string, sources []netcheck.GeoSourceVerdict, consensusCC string, isNativeCN bool, accent s.Color) {
 	ipDisp := "--"
 	if geo.IP != "" {
 		ipDisp = geo.IP
@@ -1089,7 +1274,7 @@ func (m *Module) renderExitGeoSubCard(p uikit.Palette, title string, geo netchec
 		}
 	}
 
-	ui.Column().Style(s.Grow(1), s.MinWidth(250), s.Padding(7, 10), s.Gap(3), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+	ui.Column().Style(s.Grow(1), s.MinWidth(250), s.Padding(7, 10), s.Gap(4), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
 
 			ui.Text(title).Style(s.FontSize(p.FS(10.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary), s.NoShrink(true))
@@ -1118,6 +1303,13 @@ func (m *Module) renderExitGeoSubCard(p uikit.Palette, title string, geo netchec
 		}
 
 		ui.Text(metaLine).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.SingleLine(true))
+		if len(sources) > 0 {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5), s.Wrap(true)).Direction(ui.LeftToRight).Children(func() {
+				for _, src := range sources {
+					renderGeoSourceChip(p, src, consensusCC, isNativeCN)
+				}
+			})
+		}
 	})
 }
 

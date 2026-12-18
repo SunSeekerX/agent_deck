@@ -2,8 +2,11 @@ package termkit
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"os"
@@ -224,4 +227,501 @@ func TestReserveAndSaveClipboardImageConcurrent(t *testing.T) {
 	if len(seen) != workers {
 		t.Fatalf("expected %d distinct saved image files, got %d", workers, len(seen))
 	}
+}
+
+func TestDecodeDIBToPNGFormats(t *testing.T) {
+	t.Parallel()
+	le := binary.LittleEndian
+
+	t.Run("32bit_bottom_up_BI_RGB", func(t *testing.T) {
+		t.Parallel()
+		dib := make([]byte, 40+2*2*4)
+		le.PutUint32(dib[0:], 40)
+		le.PutUint32(dib[4:], 2)
+		le.PutUint32(dib[8:], 2) // bottom-up
+		le.PutUint16(dib[12:], 1)
+		le.PutUint16(dib[14:], 32)
+		le.PutUint32(dib[16:], dibCompRGB)
+		// Bottom row (y=1): pixel(0,1) = B=10, G=20, R=30
+		dib[40+0], dib[40+1], dib[40+2], dib[40+3] = 10, 20, 30, 0
+		// Top row (y=0): pixel(0,0) = B=40, G=150, R=220
+		dib[40+8+0], dib[40+8+1], dib[40+8+2], dib[40+8+3] = 40, 150, 220, 0
+
+		pngBytes, err := DecodeDIBToPNG(dib)
+		if err != nil {
+			t.Fatalf("DecodeDIBToPNG failed: %v", err)
+		}
+		img, err := png.Decode(bytes.NewReader(pngBytes))
+		if err != nil {
+			t.Fatalf("png.Decode failed: %v", err)
+		}
+		got := color.NRGBAModel.Convert(img.At(0, 0)).(color.NRGBA)
+		if got != (color.NRGBA{R: 220, G: 150, B: 40, A: 255}) {
+			t.Fatalf("pixel(0,0)=%+v, want RGB(220,150,40,255)", got)
+		}
+	})
+
+	t.Run("32bit_V5_bitfields_with_alpha_and_duplicate_mask_quirk", func(t *testing.T) {
+		t.Parallel()
+		// Simulate Windows synthesized CF_DIBV5 quirk: 124-byte header + repeated 12-byte masks + 1x1 top-down pixel.
+		dib := make([]byte, 124+12+4)
+		le.PutUint32(dib[0:], 124)
+		le.PutUint32(dib[4:], 1)
+		le.PutUint32(dib[8:], ^uint32(0)) // height = -1 (top-down)
+		le.PutUint16(dib[12:], 1)
+		le.PutUint16(dib[14:], 32)
+		le.PutUint32(dib[16:], dibCompBitfields)
+		le.PutUint32(dib[40:], 0x00FF0000)
+		le.PutUint32(dib[44:], 0x0000FF00)
+		le.PutUint32(dib[48:], 0x000000FF)
+		le.PutUint32(dib[52:], 0xFF000000)
+		copy(dib[124:136], dib[40:52])
+		// BGRA = (10, 80, 200, 128)
+		dib[136], dib[137], dib[138], dib[139] = 10, 80, 200, 128
+
+		pngBytes, err := DecodeDIBToPNG(dib)
+		if err != nil {
+			t.Fatalf("DecodeDIBToPNG V5 quirk failed: %v", err)
+		}
+		img, err := png.Decode(bytes.NewReader(pngBytes))
+		if err != nil {
+			t.Fatalf("png.Decode failed: %v", err)
+		}
+		got := color.NRGBAModel.Convert(img.At(0, 0)).(color.NRGBA)
+		if got != (color.NRGBA{R: 200, G: 80, B: 10, A: 128}) {
+			t.Fatalf("V5 pixel=%+v, want RGBA(200,80,10,128)", got)
+		}
+	})
+
+	t.Run("24bit_BGR_and_BMP_wrapper", func(t *testing.T) {
+		t.Parallel()
+		dib := make([]byte, 40+4) // 1x1 24-bit row padded to 4 bytes
+		le.PutUint32(dib[0:], 40)
+		le.PutUint32(dib[4:], 1)
+		le.PutUint32(dib[8:], 1)
+		le.PutUint16(dib[12:], 1)
+		le.PutUint16(dib[14:], 24)
+		dib[40], dib[41], dib[42] = 5, 100, 250
+
+		bmp := make([]byte, 14+len(dib))
+		bmp[0], bmp[1] = 'B', 'M'
+		le.PutUint32(bmp[2:], uint32(len(bmp)))
+		le.PutUint32(bmp[10:], 54)
+		copy(bmp[14:], dib)
+
+		pngBytes, err := BMPBytesToPNG(bmp)
+		if err != nil {
+			t.Fatalf("BMPBytesToPNG failed: %v", err)
+		}
+		img, err := png.Decode(bytes.NewReader(pngBytes))
+		if err != nil {
+			t.Fatalf("png.Decode failed: %v", err)
+		}
+		got := color.NRGBAModel.Convert(img.At(0, 0)).(color.NRGBA)
+		if got != (color.NRGBA{R: 250, G: 100, B: 5, A: 255}) {
+			t.Fatalf("24-bit pixel=%+v, want RGB(250,100,5,255)", got)
+		}
+	})
+
+	t.Run("16bit_RGB565_bitfields", func(t *testing.T) {
+		t.Parallel()
+		dib := make([]byte, 40+12+4)
+		le.PutUint32(dib[0:], 40)
+		le.PutUint32(dib[4:], 1)
+		le.PutUint32(dib[8:], 1)
+		le.PutUint16(dib[12:], 1)
+		le.PutUint16(dib[14:], 16)
+		le.PutUint32(dib[16:], dibCompBitfields)
+		le.PutUint32(dib[40:], 0xF800)
+		le.PutUint32(dib[44:], 0x07E0)
+		le.PutUint32(dib[48:], 0x001F)
+		// Pure red in RGB565 = 0xF800
+		le.PutUint16(dib[52:], 0xF800)
+
+		pngBytes, err := DecodeDIBToPNG(dib)
+		if err != nil {
+			t.Fatalf("16-bit DecodeDIBToPNG failed: %v", err)
+		}
+		img, err := png.Decode(bytes.NewReader(pngBytes))
+		if err != nil {
+			t.Fatalf("png.Decode failed: %v", err)
+		}
+		got := color.NRGBAModel.Convert(img.At(0, 0)).(color.NRGBA)
+		if got != (color.NRGBA{R: 255, G: 0, B: 0, A: 255}) {
+			t.Fatalf("RGB565 pixel=%+v, want RGB(255,0,0,255)", got)
+		}
+	})
+
+	t.Run("8bit_paletted", func(t *testing.T) {
+		t.Parallel()
+		dib := make([]byte, 40+2*4+4)
+		le.PutUint32(dib[0:], 40)
+		le.PutUint32(dib[4:], 1)
+		le.PutUint32(dib[8:], 1)
+		le.PutUint16(dib[12:], 1)
+		le.PutUint16(dib[14:], 8)
+		le.PutUint32(dib[32:], 2) // biClrUsed = 2
+		// Entry 1: B=20, G=180, R=60
+		dib[40+4], dib[40+5], dib[40+6] = 20, 180, 60
+		dib[48] = 1
+
+		pngBytes, err := DecodeDIBToPNG(dib)
+		if err != nil {
+			t.Fatalf("8-bit DecodeDIBToPNG failed: %v", err)
+		}
+		img, err := png.Decode(bytes.NewReader(pngBytes))
+		if err != nil {
+			t.Fatalf("png.Decode failed: %v", err)
+		}
+		got := color.NRGBAModel.Convert(img.At(0, 0)).(color.NRGBA)
+		if got != (color.NRGBA{R: 60, G: 180, B: 20, A: 255}) {
+			t.Fatalf("8-bit pixel=%+v, want RGB(60,180,20,255)", got)
+		}
+	})
+
+	t.Run("BI_PNG_and_invalid", func(t *testing.T) {
+		t.Parallel()
+		rawPNG := makeTestPNGBytes(t)
+		dib := make([]byte, 40+len(rawPNG))
+		le.PutUint32(dib[0:], 40)
+		le.PutUint32(dib[16:], dibCompPNG)
+		copy(dib[40:], rawPNG)
+		got, err := DecodeDIBToPNG(dib)
+		if err != nil || !bytes.Equal(got, rawPNG) {
+			t.Fatalf("BI_PNG decode mismatch: err=%v len=%d", err, len(got))
+		}
+		if _, err := DecodeDIBToPNG([]byte("short")); err == nil {
+			t.Fatal("expected error for malformed DIB")
+		}
+	})
+}
+
+func TestDetectClipboardImageFormatHTMLAndPayloadSave(t *testing.T) {
+	t.Parallel()
+
+	pngBytes := makeTestPNGBytes(t)
+	var jpgBuf bytes.Buffer
+	if err := jpeg.Encode(&jpgBuf, image.NewRGBA(image.Rect(0, 0, 4, 4)), nil); err != nil {
+		t.Fatalf("encode jpeg: %v", err)
+	}
+	jpgBytes := jpgBuf.Bytes()
+
+	cases := []struct {
+		name string
+		data []byte
+		ext  string
+		ok   bool
+	}{
+		{"png", pngBytes, ".png", true},
+		{"jpeg", jpgBytes, ".jpg", true},
+		{"gif", []byte("GIF89a\x01\x00\x01\x00"), ".gif", true},
+		{"webp", []byte("RIFF\x10\x00\x00\x00WEBPVP8 "), ".webp", true},
+		{"svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`), ".svg", true},
+		{"text", []byte("hello world"), "", false},
+	}
+	for _, tc := range cases {
+		ext, ok := DetectClipboardImageFormat(tc.data)
+		if ok != tc.ok || ext != tc.ext {
+			t.Fatalf("%s: got (%q, %v), want (%q, %v)", tc.name, ext, ok, tc.ext, tc.ok)
+		}
+	}
+
+	b64 := base64.StdEncoding.EncodeToString(pngBytes)
+	html := []byte(`<p>hi</p><img src="data:image/png;base64,` + b64[:12] + "\n" + b64[12:] + `">`)
+	extracted, ok := ExtractDataURIImageFromHTML(html)
+	if !ok || extracted.Ext != ".png" || !bytes.Equal(extracted.Bytes, pngBytes) {
+		t.Fatalf("ExtractDataURIImageFromHTML failed: ok=%v ext=%q len=%d", ok, extracted.Ext, len(extracted.Bytes))
+	}
+	if _, ok := ExtractDataURIImageFromHTML([]byte(`<p>plain html</p>`)); ok {
+		t.Fatal("expected plain HTML not to match data-URI image")
+	}
+
+	dir := t.TempDir()
+	p0, err := ReserveAndSaveClipboardImagePayload(dir, "image", ClipboardImagePayload{Bytes: jpgBytes, Ext: ".jpg"})
+	if err != nil || filepath.Base(p0) != "image.jpg" {
+		t.Fatalf("expected image.jpg, got %q err=%v", p0, err)
+	}
+	p1, err := ReserveAndSaveClipboardImagePayload(dir, "image", ClipboardImagePayload{Bytes: jpgBytes, Ext: ".jpg"})
+	if err != nil || filepath.Base(p1) != "image_1.jpg" {
+		t.Fatalf("expected image_1.jpg, got %q err=%v", p1, err)
+	}
+	if conv, ok := ClipboardImagePayloadToPNG(ClipboardImagePayload{Bytes: jpgBytes, Ext: ".jpg"}); !ok || !IsValidPNG(conv) {
+		t.Fatal("expected JPEG payload conversion to PNG to succeed")
+	}
+}
+
+func TestClipboardTextMatchesFiles(t *testing.T) {
+	t.Parallel()
+	files := []string{`D:\code\ssx\agent_deck\docs`, `D:\code\ssx\agent_deck\app`}
+	if !ClipboardTextMatchesFiles("D:\\code\\ssx\\agent_deck\\docs\r\nD:\\code\\ssx\\agent_deck\\app\r\n", files) {
+		t.Fatal("expected CRLF-joined file paths to match")
+	}
+	if !ClipboardTextMatchesFiles("d:/code/ssx/agent_deck/docs\nD:\\code\\ssx\\agent_deck\\app", files) {
+		t.Fatal("expected slash/case normalized paths to match")
+	}
+	if ClipboardTextMatchesFiles("some unrelated code snippet", files) {
+		t.Fatal("unrelated text must not match file list")
+	}
+	if ClipboardTextMatchesFiles(`D:\code\ssx\agent_deck\docs`, nil) {
+		t.Fatal("empty file list must not match")
+	}
+}
+
+func makePatchedJPEGDimensions(t *testing.T, width, height uint16) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 1, 1)), nil); err != nil {
+		t.Fatalf("encode base jpeg: %v", err)
+	}
+	raw := bytes.Clone(buf.Bytes())
+	// Locate SOF0 (0xFF 0xC0) or SOF2 (0xFF 0xC2) marker and overwrite height (offset+5..6) & width (offset+7..8).
+	for i := 2; i+9 < len(raw); {
+		if raw[i] != 0xFF {
+			i++
+			continue
+		}
+		for i < len(raw) && raw[i] == 0xFF {
+			i++
+		}
+		if i >= len(raw) {
+			break
+		}
+		marker := raw[i]
+		i++
+		if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+			continue
+		}
+		if i+2 > len(raw) {
+			break
+		}
+		segLen := int(binary.BigEndian.Uint16(raw[i : i+2]))
+		if marker == 0xC0 || marker == 0xC2 {
+			if i+7 > len(raw) {
+				t.Fatal("truncated SOF segment")
+			}
+			binary.BigEndian.PutUint16(raw[i+3:i+5], height)
+			binary.BigEndian.PutUint16(raw[i+5:i+7], width)
+			return raw
+		}
+		if segLen < 2 {
+			break
+		}
+		i += segLen
+	}
+	t.Fatal("SOF marker not found in encoded JPEG")
+	return nil
+}
+
+func TestJPEGDecodeRejectsOversizedDimensions(t *testing.T) {
+	t.Parallel()
+	le := binary.LittleEndian
+
+	// 10000x10000x4 = 400 MB >> maxClipboardPixelMem (64 MB)
+	oversized := makePatchedJPEGDimensions(t, 10000, 10000)
+
+	if out, ok := ClipboardImagePayloadToPNG(ClipboardImagePayload{Bytes: oversized, Ext: ".jpg"}); ok || len(out) > 0 {
+		t.Fatalf("expected oversized JPEG payload conversion to be rejected, got ok=%v len=%d", ok, len(out))
+	}
+
+	dib := make([]byte, 40+len(oversized))
+	le.PutUint32(dib[0:], 40)
+	le.PutUint32(dib[16:], dibCompJPEG)
+	copy(dib[40:], oversized)
+	if _, err := DecodeDIBToPNG(dib); err != ErrInvalidClipboardImage {
+		t.Fatalf("expected ErrInvalidClipboardImage for oversized BI_JPEG, got %v", err)
+	}
+
+	// Normal small BI_JPEG must still decode cleanly.
+	var smallBuf bytes.Buffer
+	smallImg := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	smallImg.Set(0, 0, color.RGBA{R: 200, G: 50, B: 20, A: 255})
+	if err := jpeg.Encode(&smallBuf, smallImg, nil); err != nil {
+		t.Fatalf("encode small jpeg: %v", err)
+	}
+	smallDIB := make([]byte, 40+smallBuf.Len())
+	le.PutUint32(smallDIB[0:], 40)
+	le.PutUint32(smallDIB[16:], dibCompJPEG)
+	copy(smallDIB[40:], smallBuf.Bytes())
+	if gotPNG, err := DecodeDIBToPNG(smallDIB); err != nil || !IsValidPNG(gotPNG) {
+		t.Fatalf("expected valid small BI_JPEG to decode to PNG, err=%v len=%d", err, len(gotPNG))
+	}
+}
+
+func TestBMPBytesToPNGRespectsBfOffBitsAndRejectsInvalidOffsets(t *testing.T) {
+	t.Parallel()
+	le := binary.LittleEndian
+
+	// Build a valid 2x1 24-bit BMP with a 16-byte non-zero gap between BITMAPINFOHEADER and pixel data.
+	const gapBytes = 16
+	dibHeader := make([]byte, 40)
+	le.PutUint32(dibHeader[0:], 40)
+	le.PutUint32(dibHeader[4:], 2) // width = 2
+	le.PutUint32(dibHeader[8:], 1) // height = 1
+	le.PutUint16(dibHeader[12:], 1)
+	le.PutUint16(dibHeader[14:], 24)
+
+	gap := bytes.Repeat([]byte{0xAA}, gapBytes)
+	// Row stride = ((2*24 + 31) / 32) * 4 = 8 bytes
+	pixels := []byte{
+		10, 20, 30, // pixel(0,0) BGR -> RGB(30,20,10)
+		5, 100, 250, // pixel(1,0) BGR -> RGB(250,100,5)
+		0, 0, // row padding
+	}
+	bfOffBits := uint32(14 + len(dibHeader) + gapBytes)
+	bmp := make([]byte, 0, int(bfOffBits)+len(pixels))
+	var fileHdr [14]byte
+	fileHdr[0], fileHdr[1] = 'B', 'M'
+	le.PutUint32(fileHdr[2:], uint32(int(bfOffBits)+len(pixels)))
+	le.PutUint32(fileHdr[10:], bfOffBits)
+	bmp = append(bmp, fileHdr[:]...)
+	bmp = append(bmp, dibHeader...)
+	bmp = append(bmp, gap...)
+	bmp = append(bmp, pixels...)
+
+	pngBytes, err := BMPBytesToPNG(bmp)
+	if err != nil {
+		t.Fatalf("BMPBytesToPNG with bfOffBits gap failed: %v", err)
+	}
+	img, err := png.Decode(bytes.NewReader(pngBytes))
+	if err != nil {
+		t.Fatalf("png.Decode failed: %v", err)
+	}
+	p0 := color.NRGBAModel.Convert(img.At(0, 0)).(color.NRGBA)
+	p1 := color.NRGBAModel.Convert(img.At(1, 0)).(color.NRGBA)
+	if p0 != (color.NRGBA{R: 30, G: 20, B: 10, A: 255}) {
+		t.Fatalf("pixel(0,0)=%+v, want RGB(30,20,10,255)", p0)
+	}
+	if p1 != (color.NRGBA{R: 250, G: 100, B: 5, A: 255}) {
+		t.Fatalf("pixel(1,0)=%+v, want RGB(250,100,5,255)", p1)
+	}
+
+	// Corrupted bfOffBits pointing inside the header must fail cleanly.
+	badLow := bytes.Clone(bmp)
+	le.PutUint32(badLow[10:], 20)
+	if _, err := BMPBytesToPNG(badLow); err != ErrInvalidClipboardImage {
+		t.Fatalf("expected ErrInvalidClipboardImage for bfOffBits inside header, got %v", err)
+	}
+
+	// Corrupted bfOffBits pointing past EOF must fail cleanly.
+	badHigh := bytes.Clone(bmp)
+	le.PutUint32(badHigh[10:], uint32(len(bmp)+8))
+	if _, err := BMPBytesToPNG(badHigh); err != ErrInvalidClipboardImage {
+		t.Fatalf("expected ErrInvalidClipboardImage for bfOffBits past EOF, got %v", err)
+	}
+}
+
+func TestDecodeDIBExplicitAlphaPreservesTransparentPixels(t *testing.T) {
+	t.Parallel()
+	le := binary.LittleEndian
+
+	t.Run("V5_BI_BITFIELDS_explicit_alpha_all_zero_stays_transparent", func(t *testing.T) {
+		t.Parallel()
+		dib := make([]byte, 124+4)
+		le.PutUint32(dib[0:], 124)
+		le.PutUint32(dib[4:], 1)
+		le.PutUint32(dib[8:], ^uint32(0)) // top-down height = -1
+		le.PutUint16(dib[12:], 1)
+		le.PutUint16(dib[14:], 32)
+		le.PutUint32(dib[16:], dibCompBitfields)
+		le.PutUint32(dib[40:], 0x00FF0000)
+		le.PutUint32(dib[44:], 0x0000FF00)
+		le.PutUint32(dib[48:], 0x000000FF)
+		le.PutUint32(dib[52:], 0xFF000000) // explicit alpha mask
+		// Fully transparent red pixel: BGRA = (0, 0, 255, 0)
+		dib[124], dib[125], dib[126], dib[127] = 0, 0, 255, 0
+
+		pngBytes, err := DecodeDIBToPNG(dib)
+		if err != nil {
+			t.Fatalf("DecodeDIBToPNG failed: %v", err)
+		}
+		img, err := png.Decode(bytes.NewReader(pngBytes))
+		if err != nil {
+			t.Fatalf("png.Decode failed: %v", err)
+		}
+		got := color.NRGBAModel.Convert(img.At(0, 0)).(color.NRGBA)
+		if got.A != 0 {
+			t.Fatalf("expected explicit alpha=0 pixel to remain transparent, got %+v", got)
+		}
+	})
+
+	t.Run("V1_BI_ALPHABITFIELDS_explicit_alpha_all_zero_stays_transparent", func(t *testing.T) {
+		t.Parallel()
+		dib := make([]byte, 40+16+4)
+		le.PutUint32(dib[0:], 40)
+		le.PutUint32(dib[4:], 1)
+		le.PutUint32(dib[8:], 1)
+		le.PutUint16(dib[12:], 1)
+		le.PutUint16(dib[14:], 32)
+		le.PutUint32(dib[16:], dibCompAlphaBitfields)
+		le.PutUint32(dib[40:], 0x00FF0000)
+		le.PutUint32(dib[44:], 0x0000FF00)
+		le.PutUint32(dib[48:], 0x000000FF)
+		le.PutUint32(dib[52:], 0xFF000000) // explicit 4th alpha mask
+		dib[56], dib[57], dib[58], dib[59] = 0, 0, 255, 0
+
+		pngBytes, err := DecodeDIBToPNG(dib)
+		if err != nil {
+			t.Fatalf("DecodeDIBToPNG BI_ALPHABITFIELDS failed: %v", err)
+		}
+		img, err := png.Decode(bytes.NewReader(pngBytes))
+		if err != nil {
+			t.Fatalf("png.Decode failed: %v", err)
+		}
+		got := color.NRGBAModel.Convert(img.At(0, 0)).(color.NRGBA)
+		if got.A != 0 {
+			t.Fatalf("expected BI_ALPHABITFIELDS alpha=0 pixel to remain transparent, got %+v", got)
+		}
+	})
+
+	t.Run("V4_BI_RGB_explicit_header_alpha_mask_stays_transparent", func(t *testing.T) {
+		t.Parallel()
+		dib := make([]byte, 108+4)
+		le.PutUint32(dib[0:], 108)
+		le.PutUint32(dib[4:], 1)
+		le.PutUint32(dib[8:], 1)
+		le.PutUint16(dib[12:], 1)
+		le.PutUint16(dib[14:], 32)
+		le.PutUint32(dib[16:], dibCompRGB)
+		le.PutUint32(dib[52:], 0xFF000000) // explicit bV4AlphaMask
+		dib[108], dib[109], dib[110], dib[111] = 0, 0, 255, 0
+
+		pngBytes, err := DecodeDIBToPNG(dib)
+		if err != nil {
+			t.Fatalf("DecodeDIBToPNG V4 BI_RGB failed: %v", err)
+		}
+		img, err := png.Decode(bytes.NewReader(pngBytes))
+		if err != nil {
+			t.Fatalf("png.Decode failed: %v", err)
+		}
+		got := color.NRGBAModel.Convert(img.At(0, 0)).(color.NRGBA)
+		if got.A != 0 {
+			t.Fatalf("expected V4 BI_RGB with explicit bV4AlphaMask to stay transparent, got %+v", got)
+		}
+	})
+
+	t.Run("V5_BI_RGB_zero_alpha_mask_still_falls_back_opaque_BGRX", func(t *testing.T) {
+		t.Parallel()
+		dib := make([]byte, 124+4)
+		le.PutUint32(dib[0:], 124)
+		le.PutUint32(dib[4:], 1)
+		le.PutUint32(dib[8:], 1)
+		le.PutUint16(dib[12:], 1)
+		le.PutUint16(dib[14:], 32)
+		le.PutUint32(dib[16:], dibCompRGB)
+		// bV5AlphaMask = 0 -> opaque BGRX padding
+		dib[124], dib[125], dib[126], dib[127] = 10, 20, 255, 0
+
+		pngBytes, err := DecodeDIBToPNG(dib)
+		if err != nil {
+			t.Fatalf("DecodeDIBToPNG V5 BI_RGB BGRX failed: %v", err)
+		}
+		img, err := png.Decode(bytes.NewReader(pngBytes))
+		if err != nil {
+			t.Fatalf("png.Decode failed: %v", err)
+		}
+		got := color.NRGBAModel.Convert(img.At(0, 0)).(color.NRGBA)
+		if got != (color.NRGBA{R: 255, G: 20, B: 10, A: 255}) {
+			t.Fatalf("expected opaque BGRX fallback RGB(255,20,10,255), got %+v", got)
+		}
+	})
 }

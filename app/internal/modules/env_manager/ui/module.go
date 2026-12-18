@@ -16,6 +16,7 @@ import (
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/netproxy"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 	envmgr "agent_deck/internal/modules/env_manager"
 	"github.com/egoist/mygo/ui"
@@ -51,12 +52,17 @@ type Module struct {
 	doctor envDoctorState
 	wsl    wslGovernorState
 
-	headerRev uikit.Rev
-	tabRev    uikit.Rev
-	bodyRev   uikit.Rev
-	modalRev  uikit.Rev
+	headerRev           uikit.Rev
+	tabRev              uikit.Rev
+	bodyRev             uikit.Rev
+	modalRev            uikit.Rev
+	globalPkgElapsedRev uikit.Rev
+
+	onGlobalPkgRowRender func(pkgName string)
 
 	unsubLocale    func()
+	unsubConfig    func()
+	unsubRelock    func()
 	proxyMu        sync.Mutex
 	proxyRefreshMu sync.Mutex
 	proxyCacheCfg  netproxy.ProxyConfig
@@ -125,6 +131,16 @@ func (m *Module) Init(h host.HostContext) error {
 				m.RefreshDemoLocalizedData()
 			}
 		})
+		m.unsubRelock = uistore.Subscribe(bus, func(host.PrivacyRelockEvent) { m.relockPrivacy() })
+		m.unsubConfig = uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
+			if m.privacyMask() && len(m.ws.RevealedSecrets) > 0 {
+				clear(m.ws.RevealedSecrets)
+			}
+			m.headerRev.Bump()
+			m.tabRev.Bump()
+			m.bodyRev.Bump()
+			m.modalRev.Bump()
+		})
 	}
 	return nil
 }
@@ -158,7 +174,14 @@ func (m *Module) OnEnter() {
 }
 
 // OnLeave 离开环境管理视图时回调
-func (m *Module) OnLeave() {}
+func (m *Module) OnLeave() { m.relockPrivacy() }
+
+func (m *Module) relockPrivacy() {
+	if len(m.ws.RevealedSecrets) != 0 {
+		clear(m.ws.RevealedSecrets)
+		m.bodyRev.Bump()
+	}
+}
 
 // BeforeQuit 退出前守卫（环境管理无阻塞性未保存草稿）
 func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker { return nil }
@@ -189,11 +212,42 @@ func (m *Module) Shutdown(_ context.Context) error {
 		m.unsubLocale()
 		m.unsubLocale = nil
 	}
+	if m.unsubRelock != nil {
+		m.unsubRelock()
+		m.unsubRelock = nil
+	}
+	if m.unsubConfig != nil {
+		m.unsubConfig()
+		m.unsubConfig = nil
+	}
 	return nil
+}
+
+func (m *Module) privacyMask() bool {
+	return host.PrivacyMaskEnabled(m.host)
+}
+
+func (m *Module) togglePrivacyMask() {
+	host.TogglePrivacyMask(m.host)
+}
+
+func (m *Module) maskPath(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskPath(raw)
+}
+
+func (m *Module) maskFreeText(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskFreeText(privacy.MaskPath(raw))
 }
 
 // OnNavigate 处理来自其他模块的带参路由跳转
 func (m *Module) OnNavigate(payload any) {
+	m.relockPrivacy()
 	switch v := payload.(type) {
 	case RoutePayload:
 		if v.Tab >= 0 && v.Tab <= 6 {
@@ -372,6 +426,7 @@ func (m *Module) Commands() []host.CommandAction {
 
 // OpenAgentDoctor 实现 host.EnvDoctorPort：跳转至「Agent 安装体检与安装医生」并定位目标 Agent
 func (m *Module) OpenAgentDoctor(agentID string) {
+	m.relockPrivacy()
 	if id := strings.TrimSpace(agentID); id != "" {
 		m.selectedAgentID = id
 	}
@@ -386,6 +441,7 @@ func (m *Module) OpenAgentDoctor(agentID string) {
 
 // OpenVersionsForRuntime 实现 host.EnvDoctorPort：跳转至「多版本与 SDK 管理」并选中指定语言运行时
 func (m *Module) OpenVersionsForRuntime(runtimeID string) {
+	m.relockPrivacy()
 	if id := strings.TrimSpace(runtimeID); id != "" {
 		m.ws.SelectedRuntimeID = id
 	}
@@ -405,6 +461,9 @@ func (m *Module) ActiveTab() int { return m.activeTab }
 // SetActiveTab 切换子页签（0..6）
 func (m *Module) SetActiveTab(tab int) {
 	if tab >= 0 && tab <= 6 {
+		if m.activeTab != tab {
+			m.relockPrivacy()
+		}
 		m.activeTab = tab
 		m.tabRev.Bump()
 	}
@@ -462,6 +521,23 @@ func (m *Module) updateUI(fn func()) {
 		return
 	}
 	wrapped()
+}
+
+// runScopedUI 在 UI 主线程执行局部细粒度信号更新并标记 scoped update，
+// 防止 250ms 计时类更新触发整页 bodyRev/headerRev/ChromeRev/UIRev 失效。
+func (m *Module) runScopedUI(fn func()) {
+	if fn == nil {
+		return
+	}
+	wrapped := func() {
+		uikit.MarkScopedUpdate()
+		fn()
+	}
+	if m.host != nil {
+		m.host.UpdateUI(wrapped)
+		return
+	}
+	uikit.RunCoalescedUI(wrapped)
 }
 
 func (m *Module) toast(title, desc, kind string) {

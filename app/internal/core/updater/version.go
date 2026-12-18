@@ -8,13 +8,14 @@ import (
 // 以下构建元数据由 build.ps1 / package.ps1 通过 -ldflags 注入（采用单整数递增版本号：1, 2, 3...），
 // 默认值与仓库根 package.json 保持同步（由 app/scripts/version.mjs 自动维护）。
 var (
-	BuildVersion  = "4"
-	BuildChannel  = "stable"
-	BuildCommit   = ""
-	BuildTime     = ""
-	BuildProfile  = ""
-	BuildTags     = ""
-	BuildCompiler = ""
+	BuildVersion         = "13"
+	BuildChannel         = "stable"
+	BuildCommit          = ""
+	BuildTime            = ""
+	BuildProfile         = ""
+	BuildTags            = ""
+	BuildCompiler        = ""
+	BuildUpdatePublicKey = ""
 )
 
 // PEVersion 返回满足 Windows PE VS_FIXEDFILEINFO 规范的四段式映射版本号（如 v3 -> 3.0.0.0）

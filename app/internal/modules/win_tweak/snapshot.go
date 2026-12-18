@@ -13,6 +13,7 @@ import (
 var rollbackBackendFactory = NewPlatformBackend
 
 func init() {
+	appcfg.RegisterRollbackTarget("win11_tweak", SnapshotBucketTargetPath, RollbackKindWinTweak)
 	// 将 Windows 调优快照回退处理器注册到 AgentDeck 通用「更新记录」引擎，
 	// 使用户在全局「更新记录」页点击一键回退时也能完整还原注册表与系统服务状态。
 	appcfg.RegisterRollbackHandler(RollbackKindWinTweak, func(snapDir, agentID string, entry appcfg.RollbackFileEntry, maxKeep int) (appcfg.RollbackFileEntry, error) {

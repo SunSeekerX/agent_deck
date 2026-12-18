@@ -47,7 +47,7 @@ func ListDirectory(ctx context.Context, target ScanTarget, dirPath string, ae *A
 		full := filepath.Join(norm, name)
 		var attr *Attribution
 		if ae != nil {
-			attr = ae.MatchSinglePath(full, isDir, sz)
+			attr = ae.MatchSinglePathForFS(full, isDir, sz, target.FileSystem)
 		}
 		out = append(out, BrowseEntry{
 			Name:        name,
@@ -79,7 +79,7 @@ func CreateFolder(ctx context.Context, target ScanTarget, parentDir, name string
 }
 
 func RenameItem(ctx context.Context, target ScanTarget, fullPath, newName string) (string, error) {
-	if IsProtectedPath(fullPath, true) {
+	if IsProtectedPathForFS(fullPath, target.Kind == TargetWSL || strings.HasPrefix(fullPath, "/"), target.FileSystem) {
 		return "", ErrProtectedSystemPath
 	}
 	if err := ValidateEntryName(newName, true); err != nil {

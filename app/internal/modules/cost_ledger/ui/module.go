@@ -7,6 +7,7 @@ import (
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 	costledger "agent_deck/internal/modules/cost_ledger"
 	s "github.com/egoist/mygo/style"
@@ -69,13 +70,24 @@ func (m *Module) Init(h host.HostContext) error {
 			uistore.Subscribe(h.Events(), func(_ host.SessionsRefreshedEvent) {
 				if m.state != nil {
 					m.state.LastFingerprint = ""
+					m.state.LastFailedFingerprint = ""
+					m.state.hasFailedFastKey = false
 				}
 			}),
-			uistore.Subscribe(h.Events(), func(_ host.ConfigChangedEvent) {
+			uistore.Subscribe(h.Events(), func(ev host.ConfigChangedEvent) {
+				if ev.Reason == "privacy_mask" {
+					m.summaryRev.Bump()
+					m.pricingRev.Bump()
+					return
+				}
 				if m.state != nil {
 					m.state.BudgetDraftSynced = false
 					m.state.LastFingerprint = ""
+					m.state.LastFailedFingerprint = ""
+					m.state.hasFailedFastKey = false
 				}
+				m.summaryRev.Bump()
+				m.pricingRev.Bump()
 			}),
 		)
 	}
@@ -111,9 +123,10 @@ func (m *Module) RenderEmbedded(p uikit.Palette) {
 }
 
 type costToolbarKey struct {
-	loading  bool
-	expanded bool
-	locale   string
+	loading     bool
+	expanded    bool
+	privacyMask bool
+	locale      string
 }
 
 type costStatusBadgeKey struct {
@@ -131,12 +144,14 @@ func (m *Module) RenderToolbarActions(p uikit.Palette) {
 		m.pricingRev.Track()
 		st := m.ensureState()
 		return costToolbarKey{
-			loading:  st.Loading,
-			expanded: st.PricingExpanded,
-			locale:   i18n.Active(),
+			loading:     st.Loading,
+			expanded:    st.PricingExpanded,
+			privacyMask: m.privacyMask(),
+			locale:      i18n.Active(),
 		}
 	}, func(tk costToolbarKey) {
 		st := m.ensureState()
+		uikit.RenderPrivacyToggleButton(p, "cost-privacy", tk.privacyMask, true, m.togglePrivacyMask)
 		refLbl := i18n.T("t_cost_btn_refresh")
 		if tk.loading {
 			refLbl = i18n.T("t_cost_btn_refreshing")
@@ -207,6 +222,8 @@ func (m *Module) InvalidatePricing() {
 	st.CustomPricesLoaded = false
 	st.PricingVersion++
 	st.LastFingerprint = ""
+	st.LastFailedFingerprint = ""
+	st.hasFailedFastKey = false
 }
 
 // Summary 返回当前已计算的账本汇总及是否就绪标志。
@@ -224,6 +241,21 @@ func (m *Module) PricingExpanded() bool {
 func (m *Module) SetPricingExpanded(expanded bool) {
 	m.ensureState().PricingExpanded = expanded
 	m.pricingRev.Bump()
+}
+
+func (m *Module) privacyMask() bool {
+	return host.PrivacyMaskEnabled(m.host)
+}
+
+func (m *Module) togglePrivacyMask() {
+	host.TogglePrivacyMask(m.host)
+}
+
+func (m *Module) maskPath(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskPath(raw)
 }
 
 // OnEnter 在进入模块时确保预算草稿同步并按需刷新账本。
@@ -258,6 +290,9 @@ func (m *Module) Shutdown(_ context.Context) error {
 func (m *Module) LoadDemoData() {
 	st := m.ensureState()
 	st.LastFingerprint = ""
+	st.LastFailedFingerprint = ""
+	st.hasFailedFastKey = false
+	st.LoadError = ""
 	m.syncBudgetDraftsFromConfig()
 	m.EnsureFresh(true)
 }

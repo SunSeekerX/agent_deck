@@ -73,10 +73,100 @@ type artifactFilterKey struct {
 	query   string
 }
 
+func normalizeCleanerDeleteMode(mode string) string {
+	if strings.TrimSpace(mode) == "permanent" {
+		return "permanent"
+	}
+	return "recycle"
+}
+
+type artifactCleanPlan struct {
+	Items           []winclean.ArtifactHit
+	TotalBytes      int64
+	DeleteMode      string
+	IsPermanent     bool
+	TitleKey        string
+	MessageKey      string
+	ConfirmLabelKey string
+	Danger          bool
+}
+
+func buildArtifactCleanPlan(items []winclean.ArtifactHit, deleteMode string) artifactCleanPlan {
+	copied := append([]winclean.ArtifactHit(nil), items...)
+	var totalBytes int64
+	for _, h := range copied {
+		totalBytes += h.SizeBytes
+	}
+	mode := normalizeCleanerDeleteMode(deleteMode)
+	isPerm := mode == "permanent"
+	plan := artifactCleanPlan{
+		Items:       copied,
+		TotalBytes:  totalBytes,
+		DeleteMode:  mode,
+		IsPermanent: isPerm,
+		Danger:      isPerm,
+	}
+	if isPerm {
+		plan.TitleKey = "t_cleaner_confirm_art_perm_title"
+		plan.MessageKey = "t_cleaner_confirm_art_perm_msg"
+		plan.ConfirmLabelKey = "t_cleaner_btn_delete_permanent_selected"
+	} else {
+		plan.TitleKey = "t_cleaner_confirm_art_title"
+		plan.MessageKey = "t_cleaner_confirm_art_msg"
+		plan.ConfirmLabelKey = "t_cleaner_btn_move_recycle_selected"
+	}
+	return plan
+}
+
+func (p artifactCleanPlan) confirmSpec(onConfirm func()) host.ConfirmSpec {
+	return host.ConfirmSpec{
+		Title:        i18n.T(p.TitleKey),
+		Message:      i18n.Tf(p.MessageKey, i18n.Args{"count": len(p.Items), "size": formatBytesClean(p.TotalBytes)}),
+		ConfirmLabel: i18n.T(p.ConfirmLabelKey),
+		Danger:       p.Danger,
+		OnConfirm:    onConfirm,
+	}
+}
+
+type regularCleanPlan struct {
+	Items           []junkcleaner.ScannedItem
+	Preview         junkcleaner.CleanPreview
+	DeleteMode      string
+	ExcludePaths    []string
+	IsPermanent     bool
+	TitleKey        string
+	ConfirmLabelKey string
+	Danger          bool
+}
+
+func buildRegularCleanPlan(items []junkcleaner.ScannedItem, deleteMode string, excludePaths []string) regularCleanPlan {
+	copiedItems := append([]junkcleaner.ScannedItem(nil), items...)
+	copiedExcludes := append([]string(nil), excludePaths...)
+	mode := normalizeCleanerDeleteMode(deleteMode)
+	prev := junkcleaner.BuildCleanPreview(copiedItems, mode)
+	isPerm := mode == "permanent"
+	plan := regularCleanPlan{
+		Items:        copiedItems,
+		Preview:      prev,
+		DeleteMode:   mode,
+		ExcludePaths: copiedExcludes,
+		IsPermanent:  isPerm,
+		Danger:       isPerm,
+		TitleKey:     "t_cleaner_prev_title",
+	}
+	if isPerm {
+		plan.ConfirmLabelKey = "t_cleaner_btn_delete_permanent_selected"
+	} else {
+		plan.ConfirmLabelKey = "t_cleaner_btn_confirm_clean"
+	}
+	return plan
+}
+
 type previewModalState struct {
 	Open    bool
 	Items   []junkcleaner.ScannedItem
 	Preview junkcleaner.CleanPreview
+	Plan    regularCleanPlan
 }
 
 type resultModalState struct {
@@ -139,6 +229,9 @@ type cleanerWorkspaceState struct {
 	ScanRunner     uistore.LatestRunner
 	ArtifactRunner uistore.LatestRunner
 	CleanRunner    uistore.LatestRunner
+
+	cleanArtifactsFn func(context.Context, []winclean.ArtifactHit, string) junkcleaner.CleanResult
+	executeCleanFn   func(context.Context, []junkcleaner.ScannedItem, junkcleaner.CleanExecOptions, func(string, int, int)) junkcleaner.CleanResult
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
@@ -339,18 +432,23 @@ func (m *Module) OpenCleanPreview(safeOnly bool) {
 		m.toast(i18n.T("t_cleaner_toast_nothing_selected"), "", "info")
 		return
 	}
-	prev := junkcleaner.BuildCleanPreview(picked, m.ws.cfg.DeleteMode)
+	plan := buildRegularCleanPlan(picked, m.ws.cfg.DeleteMode, m.ws.cfg.ExcludePaths)
 	m.ws.PreviewModal = previewModalState{
 		Open:    true,
-		Items:   picked,
-		Preview: prev,
+		Items:   plan.Items,
+		Preview: plan.Preview,
+		Plan:    plan,
 	}
 	m.bumpModal()
 }
 
 func (m *Module) ConfirmAndRunCleanAsync() {
 	pm := &m.ws.PreviewModal
-	if m.ws.Cleaning || m.ws.HeavyBusy || len(pm.Items) == 0 {
+	plan := pm.Plan
+	if len(plan.Items) == 0 && len(pm.Items) > 0 {
+		plan = buildRegularCleanPlan(pm.Items, pm.Preview.DeleteMode, m.ws.cfg.ExcludePaths)
+	}
+	if m.ws.Cleaning || m.ws.HeavyBusy || len(plan.Items) == 0 {
 		return
 	}
 	if m.host != nil && m.host.IsDemo() {
@@ -358,8 +456,8 @@ func (m *Module) ConfirmAndRunCleanAsync() {
 		m.ws.ResultModal = resultModalState{
 			Open: true,
 			Result: junkcleaner.CleanResult{
-				FreedBytes:   pm.Preview.EstimatedBytes,
-				CleanedItems: len(pm.Items),
+				FreedBytes:   plan.Preview.EstimatedBytes,
+				CleanedItems: len(plan.Items),
 				DeletedFiles: 1420,
 				FinishedAt:   time.Now(),
 			},
@@ -368,12 +466,16 @@ func (m *Module) ConfirmAndRunCleanAsync() {
 		return
 	}
 
-	items := append([]junkcleaner.ScannedItem(nil), pm.Items...)
-	mode := m.ws.cfg.DeleteMode
-	excludes := append([]string(nil), m.ws.cfg.ExcludePaths...)
+	items := append([]junkcleaner.ScannedItem(nil), plan.Items...)
+	mode := plan.DeleteMode
+	excludes := append([]string(nil), plan.ExcludePaths...)
 	protDrivers := m.readProtectedDriverKeys()
 	drvBackupRoot := m.driverBackupRoot()
 	eng := m.ws.engine
+	execFn := m.ws.executeCleanFn
+	if execFn == nil {
+		execFn = eng.ExecuteCleanWithOptions
+	}
 	hasOldDrv := false
 	for _, it := range items {
 		if it.Rule.Kind == junkcleaner.KindOldDrivers {
@@ -390,7 +492,7 @@ func (m *Module) ConfirmAndRunCleanAsync() {
 		c, cancel := context.WithTimeout(ctx, 8*time.Minute)
 		defer cancel()
 		lastTick := time.Now()
-		return eng.ExecuteCleanWithOptions(c, items, junkcleaner.CleanExecOptions{
+		return execFn(c, items, junkcleaner.CleanExecOptions{
 			DeleteMode:       mode,
 			BackupRoot:       drvBackupRoot,
 			ExcludePaths:     excludes,
@@ -565,54 +667,59 @@ func (m *Module) RequestCleanSelectedArtifacts() {
 		return
 	}
 	var picked []winclean.ArtifactHit
-	var totalBytes int64
 	for _, h := range m.ws.ArtifactHits {
 		if m.ws.ArtifactSelection.Has(h.ID) {
 			picked = append(picked, h)
-			totalBytes += h.SizeBytes
 		}
 	}
 	if len(picked) == 0 || m.host == nil {
 		return
 	}
-	m.host.Confirm(host.ConfirmSpec{
-		Title:        i18n.T("t_cleaner_confirm_art_title"),
-		Message:      i18n.Tf("t_cleaner_confirm_art_msg", i18n.Args{"count": len(picked), "size": formatBytesClean(totalBytes)}),
-		ConfirmLabel: i18n.T("t_cleaner_btn_clean_selected_short"),
-		Danger:       m.ws.cfg.DeleteMode == "permanent",
-		OnConfirm: func() {
-			if m.host.IsDemo() {
-				m.ws.ArtifactSelection.Clear()
-				m.listRev.Bump()
-				m.toast(i18n.T("t_cleaner_toast_clean_done"), formatBytesClean(totalBytes), "success")
-				return
-			}
-			mode := m.ws.cfg.DeleteMode
-			eng := m.ws.engine
-			if m.ws.Cleaning || m.ws.HeavyBusy {
-				return
-			}
-			cleanCtx := m.beginClean()
-			uistore.RunLatest(&m.ws.CleanRunner, cleanCtx, m.updateUI, func(ctx context.Context) junkcleaner.CleanResult {
-				c, cancel := context.WithTimeout(ctx, 5*time.Minute)
-				defer cancel()
-				return eng.CleanArtifacts(c, picked, mode)
-			}, func(res junkcleaner.CleanResult) {
-				m.finishClean()
-				if res.FreedBytes > 0 {
-					m.ws.cfg.TotalFreedBytes += res.FreedBytes
-					m.saveModuleConfig()
-					m.recordChange("clean_artifacts", fmt.Sprintf("cleaned %d artifact dirs (%s)", res.CleanedItems, formatBytesClean(res.FreedBytes)))
-				} else if res.RecycledBytes > 0 {
-					m.recordChange("clean_artifacts", fmt.Sprintf("moved %d artifact dirs to Recycle Bin (%s)", res.CleanedItems, formatBytesClean(res.RecycledBytes)))
-				}
-				m.ws.ResultModal = resultModalState{Open: true, Result: res}
-				m.ws.ArtifactSelection.Clear()
-				m.bumpModal()
-				m.bumpAll()
-				m.ScanArtifactsAsync()
-			})
-		},
+	plan := buildArtifactCleanPlan(picked, m.ws.cfg.DeleteMode)
+	m.host.Confirm(plan.confirmSpec(func() {
+		m.executeArtifactCleanPlan(plan)
+	}))
+}
+
+func (m *Module) executeArtifactCleanPlan(plan artifactCleanPlan) {
+	if m.host == nil || len(plan.Items) == 0 {
+		return
+	}
+	if m.host.IsDemo() {
+		m.ws.ArtifactSelection.Clear()
+		m.listRev.Bump()
+		m.toast(i18n.T("t_cleaner_toast_clean_done"), formatBytesClean(plan.TotalBytes), "success")
+		return
+	}
+	if m.ws.Cleaning || m.ws.HeavyBusy {
+		return
+	}
+	items := append([]winclean.ArtifactHit(nil), plan.Items...)
+	mode := plan.DeleteMode
+	eng := m.ws.engine
+	cleanFn := m.ws.cleanArtifactsFn
+	if cleanFn == nil {
+		cleanFn = eng.CleanArtifacts
+	}
+	cleanCtx := m.beginClean()
+	uistore.RunLatest(&m.ws.CleanRunner, cleanCtx, m.updateUI, func(ctx context.Context) junkcleaner.CleanResult {
+		c, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		return cleanFn(c, items, mode)
+	}, func(res junkcleaner.CleanResult) {
+		m.finishClean()
+		if res.FreedBytes > 0 {
+			m.ws.cfg.TotalFreedBytes += res.FreedBytes
+			m.saveModuleConfig()
+			m.recordChange("clean_artifacts", fmt.Sprintf("cleaned %d artifact dirs (%s)", res.CleanedItems, formatBytesClean(res.FreedBytes)))
+		} else if res.RecycledBytes > 0 {
+			m.recordChange("clean_artifacts", fmt.Sprintf("moved %d artifact dirs to Recycle Bin (%s)", res.CleanedItems, formatBytesClean(res.RecycledBytes)))
+		}
+		m.ws.ResultModal = resultModalState{Open: true, Result: res}
+		m.ws.ArtifactSelection.Clear()
+		m.bumpModal()
+		m.bumpAll()
+		m.ScanArtifactsAsync()
 	})
 }
 
@@ -819,13 +926,14 @@ func (m *Module) RequestPurgeMSIQuarantine() {
 	if m.host == nil || len(m.ws.QuarantineItems) == 0 {
 		return
 	}
+	items := append([]winclean.MSIQuarantineItem(nil), m.ws.QuarantineItems...)
 	var total int64
-	for _, it := range m.ws.QuarantineItems {
+	for _, it := range items {
 		total += it.SizeBytes
 	}
 	m.host.Confirm(host.ConfirmSpec{
 		Title:        i18n.T("t_cleaner_msi_purge_title"),
-		Message:      i18n.Tf("t_cleaner_msi_purge_msg", i18n.Args{"count": len(m.ws.QuarantineItems), "size": formatBytesClean(total)}),
+		Message:      i18n.Tf("t_cleaner_msi_purge_msg", i18n.Args{"count": len(items), "size": formatBytesClean(total)}),
 		ConfirmLabel: i18n.T("t_cleaner_btn_purge_quarantine"),
 		Danger:       true,
 		OnConfirm: func() {
@@ -835,7 +943,6 @@ func (m *Module) RequestPurgeMSIQuarantine() {
 			if m.host.IsDemo() {
 				return
 			}
-			items := append([]winclean.MSIQuarantineItem(nil), m.ws.QuarantineItems...)
 			deleted, freed, errs := winclean.PurgeMSIQuarantineItems(m.quarantineDir(), items)
 			if freed > 0 {
 				m.ws.cfg.TotalFreedBytes += freed
@@ -986,6 +1093,18 @@ func (m *Module) selectedRegularBytes() (int, int64) {
 		if m.ws.CheckedIDs.Has(it.Rule.ID) {
 			cnt++
 			bytes += it.SizeBytes
+		}
+	}
+	return cnt, bytes
+}
+
+func (m *Module) selectedArtifactBytes() (int, int64) {
+	cnt := 0
+	var bytes int64
+	for _, h := range m.ws.ArtifactHits {
+		if m.ws.ArtifactSelection.Has(h.ID) {
+			cnt++
+			bytes += h.SizeBytes
 		}
 	}
 	return cnt, bytes

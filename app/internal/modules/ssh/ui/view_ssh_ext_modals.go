@@ -9,6 +9,7 @@ import (
 
 	"agent_deck/internal/drivers/ssh"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -102,7 +103,7 @@ func (a *Module) renderSSHSFTPBookmarkModal(p uikit.Palette) {
 
 						if h, ok := a.findSSHHost(m.HostID); ok {
 
-							ui.Text(h.Name+" ("+h.EndpointLabel()+")").Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.TextColor(p.TextMuted), style.SingleLine(true)).Direction(ui.LeftToRight)
+							ui.Text(h.Name+" ("+a.maskSSHEndpoint(h.EndpointLabel())+")").Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.TextColor(p.TextMuted), style.SingleLine(true)).Direction(ui.LeftToRight)
 						}
 						uikit.RenderFieldLabel(p, i18n.T("t_ssh_sftp_bm_name_label"), "")
 						uikit.RenderStyledInput(p, "sftpbm-name", &m.Name, "nginx-conf", i18n.T("t_ssh_sftp_bm_name_label"), false)
@@ -1352,6 +1353,7 @@ func (a *Module) renderSSHHTTPShareModal(p uikit.Palette) {
 							h.writeInt64(m.Status.ExpiresAt.Unix())
 							h.writeInt(len(m.Status.URLs))
 							h.writeString(m.Status.CurlCmd)
+							h.writeBool(a.privacyMask())
 							return h.sum()
 						}, func(_ uint64) {
 							ui.Column().Style(style.Padding(14, 16), style.Gap(10)).Children(func() {
@@ -1366,7 +1368,10 @@ func (a *Module) renderSSHHTTPShareModal(p uikit.Palette) {
 							uikit.RenderFieldLabel(p, i18n.T("t_ssh_share_path_label"), "")
 							ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
 								ui.Box().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
-									a.renderSSHLTRInput(p, "sshshr-path", &m.LocalPath, `C:\path\to\file_or_dir`, i18n.T("t_ssh_share_path_label"), false)
+									a.renderSSHLTRInputDynamicPassword(p, "sshshr-path", &m.LocalPath, `C:\path\to\file_or_dir`, i18n.T("t_ssh_share_path_label"), func() bool {
+										a.modalRev.Track()
+										return a.privacyMask() && strings.TrimSpace(m.LocalPath) != "" && privacy.MaskPath(m.LocalPath) != m.LocalPath
+									})
 								})
 								uikit.RenderPillButton(p, "sshshr-pf", uikit.IconFile, i18n.T("t_ssh_share_pick_file_btn"), false, func() {
 									a.pickHTTPSharePath(false)
@@ -1430,7 +1435,7 @@ func (a *Module) renderSSHHTTPShareModal(p uikit.Palette) {
 
 										ui.Row().Key(fmt.Sprintf("sshshr-u-%d", idx)).Style(style.Width(style.Fill), style.Padding(5, 8), style.Gap(6), style.Radius(6), style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Border), style.Align(style.Center)).Children(func() {
 
-											ui.Text(uCopy).Style(style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
+											ui.Text(a.maskURL(uCopy)).Style(style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
 
 											a.renderSSHTinyBtn(p, fmt.Sprintf("sshshr-cu-%d", idx), uikit.IconCopy, i18n.T("t_ssh_share_copy_url_btn"), false, func() {
 												a.copyTextToClipboard("URL", uCopy)
@@ -1442,7 +1447,7 @@ func (a *Module) renderSSHHTTPShareModal(p uikit.Palette) {
 
 										ui.Row().Style(style.Width(style.Fill), style.Padding(5, 8), style.Gap(6), style.Radius(6), style.Background(p.CodeBg), style.BorderWidth(1), style.BorderColor(p.Border), style.Align(style.Center)).Children(func() {
 
-											ui.Text(m.Status.CurlCmd).Style(style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.TextColor(p.Accent), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
+											ui.Text(a.maskFreeText(m.Status.CurlCmd)).Style(style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.TextColor(p.Accent), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
 
 											a.renderSSHTinyBtn(p, "sshshr-curl", uikit.IconCopy, i18n.T("t_ssh_share_copy_curl_btn"), false, func() {
 												a.copyTextToClipboard("curl", m.Status.CurlCmd)

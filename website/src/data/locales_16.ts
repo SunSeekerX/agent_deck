@@ -80,9 +80,7 @@ export interface SiteCopyShape {
     stage: string
     previews: string
     features: string
-    storage: string
     ecosystem: string
-    architecture: string
     download: string
   }
   actions: {
@@ -107,7 +105,6 @@ export interface SiteCopyShape {
     langSwitch: string
     copy: string
     copied: string
-    inspectIn3d: string
     zoomIn: string
     zoomOut: string
   }
@@ -149,8 +146,6 @@ export interface SiteCopyShape {
     eyebrow: string
     title: string
     subtitle: string
-    nativeResLabel: string
-    pipelineLabel: string
     inspectOn3d: string
     items: ReadonlyArray<{
       id: string
@@ -162,7 +157,6 @@ export interface SiteCopyShape {
     }>
   }
   bento: { eyebrow: string; title: string; subtitle: string }
-  storage: { eyebrow: string; title: string; subtitle: string }
   ecosystem: {
     eyebrow: string
     title: string
@@ -172,7 +166,6 @@ export interface SiteCopyShape {
     filterExtended: string
     searchPlaceholder: string
   }
-  architecture: { eyebrow: string; title: string; subtitle: string }
   download: {
     eyebrow: string
     title: string
@@ -185,8 +178,8 @@ export interface SiteCopyShape {
     installerCta: string
     shaLabel: string
     cliTitle: string
-    deployHintTitle: string
-    deployHintDesc: string
+    openSourceTitle: string
+    openSourceDesc: string
   }
   footer: { tagline: string; builtWith: string }
 }
@@ -204,24 +197,22 @@ const BASE_ZH_HANS: SiteCopyShape = {
     buttonLabel: '外观主题',
     menuLabel: '菜单',
     system: '跟随系统',
-    dark: '曜石夜色',
-    light: '冷雾纸白',
+    dark: '深色模式',
+    light: '浅色模式',
     modern: '现代质感',
     guofeng: '国风雅韵',
-    classic: '管理端经典',
+    classic: '经典风格',
     autoLang: '跟随系统语言',
-    syncHint: '17 套主题与日夜偏好自动持久保存，并实时同步驱动 3D 展台光影色板。',
+    syncHint: '17 套主题与深浅外观会自动保存，并实时同步页面与 3D 展示配色。',
   },
   hero: {
     ...SITE_COPY.zh.hero,
-    pureStudioTitle: 'AgentDeck Nexus Rig · 纯享 3D 工坊',
-    pureStudioHint: '左键 360° 旋转 · 滚轮无级缩放 · 右键平移 · 双击复位 · H 隐藏界面 · Esc 退出',
+    pureStudioTitle: 'AgentDeck · 3D 互动展示',
+    pureStudioHint: '左键旋转 · 滚轮缩放 · 右键平移 · 双击复位 · H 隐藏界面 · Esc 退出',
   },
   previews: {
     ...SITE_COPY.zh.previews,
-    nativeResLabel: '原始渲染分辨率',
-    pipelineLabel: '图形管线',
-    inspectOn3d: '投射到上方 3D 悬浮屏检视',
+    inspectOn3d: '在上方 3D 屏幕预览',
   },
 }
 
@@ -236,24 +227,22 @@ const BASE_EN: SiteCopyShape = {
     buttonLabel: 'Appearance',
     menuLabel: 'Menu',
     system: 'System',
-    dark: 'Obsidian',
-    light: 'Mist Day',
+    dark: 'Dark',
+    light: 'Light',
     modern: 'Modern',
     guofeng: 'Guofeng',
     classic: 'Classic',
     autoLang: 'Auto (System)',
-    syncHint: 'All 17 themes & light/dark modes persist automatically and live-sync the 3D WebGL stage.',
+    syncHint: 'All 17 themes and light/dark preferences save automatically and sync with the 3D preview.',
   },
   hero: {
     ...SITE_COPY.en.hero,
-    pureStudioTitle: 'AgentDeck Nexus Rig · Pure 3D Studio',
-    pureStudioHint: 'Left-drag orbit · Scroll zoom · Right-drag pan · Double-click reset · H hide HUD · Esc exit',
+    pureStudioTitle: 'AgentDeck · Interactive 3D',
+    pureStudioHint: 'Left-drag orbit · Scroll zoom · Right-drag pan · Double-click reset · H hide controls · Esc exit',
   },
   previews: {
     ...SITE_COPY.en.previews,
-    nativeResLabel: 'Native Capture Resolution',
-    pipelineLabel: 'Rendering Pipeline',
-    inspectOn3d: 'Inspect on 3D Floating Display',
+    inspectOn3d: 'Preview on 3D Display',
   },
 }
 
@@ -315,9 +304,7 @@ export function getLocalizedCopy(code: AppLocaleCode): SiteCopyShape {
     ...base,
     previews: { ...base.previews, eyebrow: eyebrows.previews },
     bento: { ...base.bento, eyebrow: eyebrows.bento },
-    storage: { ...base.storage, eyebrow: eyebrows.storage },
     ecosystem: { ...base.ecosystem, eyebrow: eyebrows.ecosystem },
-    architecture: { ...base.architecture, eyebrow: eyebrows.architecture },
     download: { ...base.download, eyebrow: eyebrows.download },
   }
 }

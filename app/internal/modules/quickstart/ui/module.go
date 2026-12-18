@@ -17,6 +17,7 @@ import (
 	"agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/netproxy"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 	"agent_deck/internal/modules/quickstart/relay_dir"
 	"github.com/egoist/mygo/ui"
@@ -24,19 +25,28 @@ import (
 
 // Module 是「5 步新手快速引导与中转目录」垂直业务积木的独立 UI 入口。
 type Module struct {
-	host          host.HostContext
-	relayDir      *relaydir.Manager
-	state         quickstartUIState
-	stepRev       uikit.Rev
-	modalRev      uikit.Rev
-	unsubLocale    func()
-	proxyMu        sync.Mutex
-	proxyRefreshMu sync.Mutex
-	proxyCacheCfg  netproxy.ProxyConfig
-	proxyCacheKey  string
-	proxyCacheAt   time.Time
-	proxyProbing   bool
-	detectProxyFn  func() netproxy.ProxyConfig
+	host              host.HostContext
+	relayDir          *relaydir.Manager
+	state             quickstartUIState
+	stepRev           uikit.Rev
+	modalRev          uikit.Rev
+	unsubLocale       func()
+	unsubConfig       func()
+	unsubRelock       func()
+	proxyMu           sync.Mutex
+	proxyRefreshMu    sync.Mutex
+	proxyCacheCfg     netproxy.ProxyConfig
+	proxyCacheKey     string
+	proxyCacheAt      time.Time
+	proxyProbing      bool
+	detectProxyFn     func() netproxy.ProxyConfig
+	applyConfigFn     func(registry.QuickstartApplyRequest, string, int) (registry.QuickstartApplyResult, error)
+	saveMu            sync.Mutex
+	saveWorkerRunning bool
+	saveDone          chan struct{}
+	saveCallbacks     int
+	failedSaveKind    string
+	pendingSave       []queuedQuickstartSave
 }
 
 func (m *Module) bumpStep() {
@@ -90,6 +100,14 @@ func (m *Module) Init(h host.HostContext) error {
 		m.unsubLocale = uistore.Subscribe(h.Events(), func(_ host.LocaleChangedEvent) {
 			if m.isDemo() {
 				m.RefreshDemoLocalizedData()
+			}
+			m.bumpStep()
+			m.bumpModal()
+		})
+		m.unsubRelock = uistore.Subscribe(h.Events(), func(host.PrivacyRelockEvent) { m.relockPrivacy() })
+		m.unsubConfig = uistore.Subscribe(h.Events(), func(_ host.ConfigChangedEvent) {
+			if m.privacyMask() {
+				m.state.ShowAPIKey = false
 			}
 			m.bumpStep()
 			m.bumpModal()
@@ -167,30 +185,121 @@ func (m *Module) OnEnter() {
 }
 
 // OnLeave 在离开引导视图时保持状态不丢弃。
-func (m *Module) OnLeave() {}
+func (m *Module) OnLeave() { m.relockPrivacy() }
 
-// BeforeQuit 引导向导无阻塞退出的未保存文档。
+func (m *Module) relockPrivacy() {
+	if m.state.ShowAPIKey {
+		m.state.ShowAPIKey = false
+		m.bumpStep()
+	}
+}
+
+// A change of draft clears Saving, but may leave a previous disk write running.
 func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
+	m.saveMu.Lock()
+	busy := m.saveWorkerRunning || m.pendingSave != nil || m.saveCallbacks > 0
+	m.saveMu.Unlock()
+	if busy {
+		return &host.QuitBlocker{ModuleID: m.ID(), WaitOnly: true, Reason: i18n.T("t_quickstart_saving")}
+	}
+	if m.state.SaveErr != "" && m.failedSaveKind != "" {
+		return &host.QuitBlocker{ModuleID: m.ID(), HasUnsaved: true, Reason: m.state.SaveErr, RetrySave: func() error {
+			if m.failedSaveKind == "restore_claude_desktop_1p" {
+				m.restoreClaudeDesktop1PAsync()
+			} else {
+				m.applyQuickstartConfigAsync()
+			}
+			if !m.state.Saving && m.state.SaveErr != "" {
+				return fmt.Errorf("%s", m.state.SaveErr)
+			}
+			return nil
+		}}
+	}
 	return nil
 }
 
 // Shutdown 推进全部异步任务代际号使在途回调静默失效，并退订事件总线。
-func (m *Module) Shutdown(_ context.Context) error {
+func (m *Module) Shutdown(ctx context.Context) error {
+	m.saveMu.Lock()
+	done := m.saveDone
+	m.saveMu.Unlock()
+	if done != nil {
+		// Normal user exits are gated by BeforeQuit. For forced shutdown use
+		// the host's deadline, without discarding an accepted submission.
+		if ctx == nil || ctx.Done() == nil {
+			return fmt.Errorf("%s", i18n.T("t_quickstart_saving"))
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	m.state.DoctorSeq++
 	m.state.LineSeq++
 	m.state.FetchSeq++
 	m.state.ProbeSeq++
+	m.bumpSaveGen()
 	m.state.lookPathProbeSeq++
 	m.state.DoctorBusy = false
 	m.state.LineProbing = false
 	m.state.FetchingModels = false
 	m.state.Probing = false
+	m.state.Saving = false
+	m.state.SavingGen = 0
 	m.state.lookPathProbeInFlight = false
 	if m.unsubLocale != nil {
 		m.unsubLocale()
 		m.unsubLocale = nil
 	}
+	if m.unsubRelock != nil {
+		m.unsubRelock()
+		m.unsubRelock = nil
+	}
+	if m.unsubConfig != nil {
+		m.unsubConfig()
+		m.unsubConfig = nil
+	}
 	return nil
+}
+
+func (m *Module) togglePrivacyMask() {
+	host.TogglePrivacyMask(m.host)
+}
+
+func (m *Module) maskEndpoint(raw string) string {
+	if m.privacyMask() {
+		return privacy.MaskEndpoint(raw)
+	}
+	return raw
+}
+
+func (m *Module) maskPath(raw string) string {
+	if m.privacyMask() {
+		return privacy.MaskPath(raw)
+	}
+	return raw
+}
+
+func (m *Module) maskEnvLabel(raw string) string {
+	if m.privacyMask() {
+		return privacy.MaskEnvLabel(raw)
+	}
+	return raw
+}
+
+func (m *Module) maskFreeText(raw string) string {
+	if m.privacyMask() {
+		return privacy.MaskFreeText(raw)
+	}
+	return raw
+}
+
+func (m *Module) maskConfigText(raw string) string {
+	if m.privacyMask() {
+		return privacy.RedactConfigText(raw)
+	}
+	return raw
 }
 
 // OnNavigate 接收跨模块路由参数：支持 agentdeck:// / ccswitch:// 深度导入链接、ImportPayload 或目标客户端 ID。
@@ -282,6 +391,7 @@ func (m *Module) Commands() []host.CommandAction {
 			Priority: 66,
 			Execute: func() {
 				m.initQuickstartWorkspace()
+				m.state.ShowAPIKey = false
 				m.state.Step = 2
 				m.navigateSelf()
 				m.runQuickstartDoctorAsync(true)

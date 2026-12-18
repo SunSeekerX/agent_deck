@@ -2,6 +2,8 @@ package ui
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"net"
 	"net/url"
 	"strings"
@@ -279,7 +281,7 @@ func (m *Module) ensureRouteMapUI() *routeMapState {
 			LiveGeoMap:        map[string]netcheck.GeoPoint{},
 			LiveProcFilter:    "all",
 			LiveAutoRefresh:   true,
-			ExitAuditExpanded: true,
+			ExitAuditExpanded: false,
 			GeoResolver:       netcheck.NewGeoResolver(store),
 			ProxyContextKey:   m.currentProxyContextKey(),
 		}
@@ -616,15 +618,145 @@ func maskTextIfIP(s string, privacy bool) string {
 	return s
 }
 
+type autoProxyObservation struct {
+	seq   uint64
+	route *netcheck.AutoProxySnapshot
+}
+
+// 后台探测只传递本次观察值，旧回调不能覆盖较新的观察结果。
+func (m *Module) observeAutoProxy(mode netcheck.ProxyMode) autoProxyObservation {
+	if mode != netcheck.ProxyAuto {
+		return autoProxyObservation{}
+	}
+	seq := m.autoObservationSeq.Add(1)
+	if m.autoProxyResolver != nil {
+		return autoProxyObservation{seq, netcheck.NewAutoProxySnapshot(m.autoProxyResolver())}
+	}
+	return autoProxyObservation{seq, netcheck.ReadAutoProxy()}
+}
+
+func (m *Module) applyAutoProxy(obs autoProxyObservation) {
+	if m.netMode != netcheck.ProxyAuto || obs.route == nil || obs.seq <= m.autoAppliedSeq {
+		return
+	}
+	m.autoAppliedSeq = obs.seq
+	key := obs.route.Key()
+	if m.autoProxyKnown && key == m.autoProxyKey {
+		return
+	}
+	known := m.autoProxyKnown
+	m.autoProxyKey = key
+	m.lastAutoProxy = obs.route.Display()
+	m.autoProxyKnown = true
+	m.clearDiagnosticExit()
+	if known {
+		m.autoProxyNeedsRecheck = true
+		m.netLiveChecked = false
+		m.cancelDiagnosticContext()
+		m.netCustomResult = nil
+		m.invalidateMapProxyContext()
+	} else {
+		if ms := m.mapWS; ms != nil {
+			ms.ProxyContextKey = m.currentProxyContextKey()
+		}
+		if st := m.ipAuditUI; st != nil {
+			st.ProxyContext = m.currentProxyContextKey()
+		}
+	}
+	m.tabRev.Bump()
+	m.probeRev.Bump()
+	m.mapRev.Bump()
+}
+
+func (m *Module) refreshAutoProxySnapshot() *netcheck.AutoProxySnapshot {
+	if m.netMode != netcheck.ProxyAuto || m.isDemo() {
+		return nil
+	}
+	obs := m.observeAutoProxy(m.netMode)
+	m.applyAutoProxy(obs)
+	return obs.route
+}
+
+func (m *Module) flushAutoProxyRecheck() {
+	if !m.autoProxyNeedsRecheck {
+		return
+	}
+	if m.netMode != netcheck.ProxyAuto {
+		m.autoProxyNeedsRecheck = false
+		return
+	}
+	if !m.isNetworkVisible() {
+		return
+	}
+	m.autoProxyNeedsRecheck = false
+	switch m.netTab {
+	case netTabDiag:
+		m.EnsureChecked()
+		m.EnsureExitAuditLoaded(false)
+	case netTabMap:
+		m.EnsureExitAuditLoaded(false)
+		if ms := m.ensureRouteMapUI(); ms.Mode == mapModeTopology {
+			m.EnsureChecked()
+			m.EnsureTopoGeoEnriched(false)
+		}
+	}
+}
+
+func (m *Module) refreshAutoProxySnapshotAsync() {
+	if m.netMode != netcheck.ProxyAuto || m.isDemo() {
+		return
+	}
+	if m.disableDesktop() {
+		m.refreshAutoProxySnapshot()
+		m.flushAutoProxyRecheck()
+		return
+	}
+	mode := m.netMode
+	go func() {
+		obs := m.observeAutoProxy(mode)
+		m.updateUI(func() {
+			m.applyAutoProxy(obs)
+			m.flushAutoProxyRecheck()
+			uikit.MarkScopedUpdate()
+		})
+	}()
+}
+
+// 仅接受使用当前身份完成的探测。End 可能先于另一个已应用的刷新被排入 UI。
+func (m *Module) acceptsProxyResult(mode netcheck.ProxyMode, key string, start *netcheck.AutoProxySnapshot, end autoProxyObservation) bool {
+	if mode != m.netMode {
+		return false
+	}
+	if mode == netcheck.ProxyAuto {
+		m.applyAutoProxy(end)
+		accepted := start != nil && start.Key() == m.autoProxyKey && end.route != nil && end.route.Key() == m.autoProxyKey
+		if !accepted {
+			m.autoProxyNeedsRecheck = true
+		}
+		return accepted
+	}
+	return key == m.currentProxyContextKey()
+}
+
+func (m *Module) clearDiagnosticExit() {
+	m.netReport.ExitIP = netcheck.ExitIPInfo{}
+	m.netExitKey = ""
+	m.netReportRev.Bump()
+}
+
 func (m *Module) currentProxyContextKey() string {
-	if m.netMode == netcheck.ProxyCustom {
+	switch m.netMode {
+	case netcheck.ProxyCustom:
 		proxy := netproxy.NormalizeProxyURL(m.netCustomProxy, "http")
 		if proxy == "" {
-			return string(m.netMode) + "|invalid|" + strings.TrimSpace(m.netCustomProxy)
+			proxy = "invalid|" + strings.TrimSpace(m.netCustomProxy)
 		}
-		return string(m.netMode) + "|" + proxy
+		return fmt.Sprintf("%s|%x", m.netMode, sha256.Sum256([]byte(proxy)))
+	case netcheck.ProxyAuto:
+		return string(m.netMode) + "|" + m.autoProxyKey
+	default:
+		return string(m.netMode)
 	}
-	return string(m.netMode)
 }
 
 // reconcileProxyContext 检测代理模式或自定义代理地址是否变更：一旦变化立即取消旧体检/旧拓扑/旧追踪并清空陈旧结果
@@ -677,20 +809,33 @@ func (m *Module) invalidateMapProxyContext() {
 		m.stopRouteTraceSilent()
 	}
 	ms.sceneDataRev.Bump()
+	m.invalidateIPAuditProxyContext()
 	m.syncTickNeedFlags()
 }
 
-// SetCustomProxyAddress 更新自定义代理地址并立即失效旧出口体检与全景缓存
+// SetCustomProxyAddress 更新自定义代理地址并立即失效旧出口体检、旧诊断出口 IP、IP 体检与全景缓存
 func (m *Module) SetCustomProxyAddress(raw string) {
 	if m.netCustomProxy == raw {
 		return
 	}
 	m.netCustomProxy = raw
+	m.customProxyEdited()
+}
+
+func (m *Module) customProxyEdited() {
+	if m.netMode == netcheck.ProxyCustom {
+		if ms := m.mapWS; ms == nil || ms.ProxyContextKey != m.currentProxyContextKey() {
+			m.clearDiagnosticExit()
+			m.cancelDiagnosticContext()
+		}
+	}
 	m.reconcileProxyContext()
+	m.invalidateIPAuditProxyContext()
 	m.tabRev.Bump()
 	m.probeRev.Bump()
 	m.speedRev.Bump()
 	m.mapRev.Bump()
+	m.ipAuditRev.Bump()
 }
 
 // EnsureExitAuditLoaded 按需触发网络出口画像与 AI 可用性体检（感知自定义代理地址变化并立即失效旧结果）
@@ -755,27 +900,41 @@ func (m *Module) refreshExitAuditAsync(bumpSync bool) {
 	if auditFn == nil {
 		auditFn = netcheck.RunExitAudit
 	}
+	type exitResult struct {
+		report netcheck.ExitAuditReport
+		start  *netcheck.AutoProxySnapshot
+		end    autoProxyObservation
+	}
 	uistore.RunLatest(
 		&ms.ExitAuditRunner,
 		context.Background(),
 		m.updateUI,
-		func(ctx context.Context) netcheck.ExitAuditReport {
-			return auditFn(ctx, netcheck.ExitAuditOptions{
-				Mode:        mode,
-				CustomProxy: customProxy,
-				Timeout:     5500 * time.Millisecond,
-			}, resolver)
+		func(ctx context.Context) exitResult {
+			start := m.observeAutoProxy(mode)
+			rep := auditFn(ctx, netcheck.ExitAuditOptions{Mode: mode, CustomProxy: customProxy, AutoProxy: start.route, Timeout: 5500 * time.Millisecond}, resolver)
+			return exitResult{rep, start.route, m.observeAutoProxy(mode)}
 		},
-		func(rep netcheck.ExitAuditReport) {
+		func(out exitResult) {
 			cur := m.ensureRouteMapUI()
-			if m.currentProxyContextKey() != proxyKey {
-				uikit.MarkScopedUpdate()
+			cur.ExitAuditRunning = false
+			if !m.acceptsProxyResult(mode, proxyKey, out.start, out.end) {
+				cur.ExitAuditLoaded = false
+				cur.ExitAudit = netcheck.ExitAuditReport{}
+				cur.ExitAuditProxyKey = ""
+				m.flushAutoProxyRecheck()
+				m.syncTickNeedFlags()
+				m.mapRev.Bump()
+				m.probeRev.Bump()
+				uikit.BumpChrome()
 				return
 			}
-			cur.ExitAuditRunning = false
+			rep := out.report
+			proxyKey = m.currentProxyContextKey()
+			cur.ProxyContextKey = proxyKey
 			cur.ExitAuditLoaded = true
 			cur.ExitAuditProxyKey = proxyKey
 			cur.ExitAudit = rep
+			m.flushAutoProxyRecheck()
 			cur.sceneDataRev.Bump()
 			m.syncTickNeedFlags()
 			m.mapRev.Bump()
@@ -1022,6 +1181,7 @@ func (m *Module) seedDemoExitAudit(ms *routeMapState) {
 	} else if m.netMode == netcheck.ProxyCustom {
 		demoProxy = redactProxyForDisplay(strings.TrimSpace(m.netCustomProxy))
 	}
+	ytOK := true
 	ms.ExitAudit = netcheck.ExitAuditReport{
 		ProxyMode:      m.netMode,
 		EffectiveProxy: demoProxy,
@@ -1038,16 +1198,27 @@ func (m *Module) seedDemoExitAudit(ms *routeMapState) {
 			ASN: "AS20473", Org: "Vultr Tokyo Edge", ISP: "Choopa LLC",
 			RouteTag: "Vultr", NetworkType: "datacenter", Source: "cache", Resolved: true,
 		},
-		GlobalColo:     "NRT",
-		IPv4Ready:      true,
-		IPv6Ready:      true,
-		IPv6Address:    "240e:3b4:2a11::108",
-		HTTP2Supported: true,
-		TLSVersion:     "TLS 1.3",
-		TUNDetected:    true,
-		TUNName:        "Mihomo",
-		FakeIPDetected: true,
-		DNSLeakStatus:  "unverified",
+		GlobalColo:        "NRT",
+		IPv4Ready:         true,
+		IPv6Ready:         true,
+		IPv6Address:       "240e:3b4:2a11::108",
+		HTTP2Supported:    true,
+		TLSVersion:        "TLS 1.3",
+		TUNDetected:       true,
+		TUNName:           "Mihomo",
+		FakeIPDetected:    true,
+		DNSLeakStatus:     "unverified",
+		YouTubeRegionCode: "JP",
+		YouTubePremiumOK:  &ytOK,
+		CNSendStatus:      netcheck.CNSendClean,
+		CNSendReasonCode:  "channel_google_clean",
+		GlobalGeoSources: []netcheck.GeoSourceVerdict{
+			{Source: "youtube", Label: "YouTube", CountryCode: "JP", LiveProbe: true, Available: &ytOK},
+			{Source: "cloudflare", Label: "Cloudflare", CountryCode: "JP", LiveProbe: true},
+			{Source: "ipwhois", Label: "IPWhois", CountryCode: "JP"},
+			{Source: "ipinfo", Label: "IPinfo", CountryCode: "JP"},
+			{Source: "rdap", Label: "RIR · APNIC", CountryCode: "JP", RIR: "APNIC"},
+		},
 		AIServices: []netcheck.AIServiceAccess{
 			{ID: "openai", Name: "OpenAI", Status: "reachable", RegionStatus: "unverified", LatencyMs: 112, StatusCode: 401},
 			{ID: "anthropic", Name: "Claude", Status: "reachable", RegionStatus: "unverified", LatencyMs: 134, StatusCode: 404},

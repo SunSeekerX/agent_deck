@@ -94,11 +94,13 @@ type stubCodeWorkspacePort struct {
 
 func (c *stubCodeWorkspacePort) IsWorkspaceMode() bool             { return true }
 func (c *stubCodeWorkspacePort) JumpToLocation(_ string, _, _ int) {}
+func (c *stubCodeWorkspacePort) HandleDroppedPaths(_ []string)     {}
 func (c *stubCodeWorkspacePort) OpenQuickOpen()                    {}
 func (c *stubCodeWorkspacePort) RenderSidebar(_ uikit.Palette)     {}
 func (c *stubCodeWorkspacePort) SidebarWidth() float32             { return 260 }
 func (c *stubCodeWorkspacePort) SetSidebarWidth(_ float32)         {}
 func (c *stubCodeWorkspacePort) IsTerminalOnlyLayout() bool        { return false }
+func (c *stubCodeWorkspacePort) SetProjectTerminalMode(bool)       {}
 func (c *stubCodeWorkspacePort) AddWorkspaceFolder(dir string) {
 	c.mu.Lock()
 	c.mounted = append(c.mounted, dir)
@@ -872,10 +874,10 @@ func TestLocalCopyBlocksSelfRecursionAndHonorsCancel(t *testing.T) {
 func TestDecodeWSLPUADisplayAndLocalBreadcrumbs(t *testing.T) {
 	rawSeg := "d\uF03A\uF05Cdata\uF05Cnode_package\uF05Cnpm_cache"
 	wantDisp := `d:\data\node_package\npm_cache`
-	if got := decodeWSLPUADisplay(rawSeg); got != wantDisp {
-		t.Fatalf("decodeWSLPUADisplay got %q, want %q", got, wantDisp)
+	if got := uikit.DisplayFileName(rawSeg); got != wantDisp {
+		t.Fatalf("DisplayFileName got %q, want %q", got, wantDisp)
 	}
-	if got := decodeWSLPUADisplay("normal_folder"); got != "normal_folder" {
+	if got := uikit.DisplayFileName("normal_folder"); got != "normal_folder" {
 		t.Fatalf("plain name mutated: %q", got)
 	}
 

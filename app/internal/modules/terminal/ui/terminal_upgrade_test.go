@@ -188,6 +188,11 @@ func TestTerminalPasteSafetyAndLinkGuard(t *testing.T) {
 	}
 	mod.ws.LinkConfirm.clear()
 
+	if !mod.handleTerminalLinkOpen(pane, "https://\u0430pple.com/login") || !mod.ws.LinkConfirm.Open || mod.ws.LinkConfirm.Validation.IDNWarning == "" {
+		t.Fatal("internationalized host must show its ASCII form before opening")
+	}
+	mod.ws.LinkConfirm.clear()
+
 	// Link guard: safe https passes through
 	if mod.handleTerminalLinkOpen(pane, "https://example.com/docs") {
 		t.Fatal("safe https link should pass through to default opener")

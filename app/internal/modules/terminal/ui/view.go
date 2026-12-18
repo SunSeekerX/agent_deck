@@ -1156,7 +1156,7 @@ func (m *Module) renderTerminalArchiveSidebarSection(p uikit.Palette, arcs []ter
 							})
 						})
 					})
-					subText := firstNonEmpty(arc.SummaryLine, arc.WorkDir, arc.ProjectName)
+					subText := firstNonEmpty(arc.SummaryLine, m.maskPath(arc.WorkDir), arc.ProjectName)
 					if subText != "" {
 						ui.Text(subText).Style(style.FontSize(p.FS(10)), style.TextColor(p.TextMuted), style.SingleLine(true))
 					}
@@ -2025,7 +2025,7 @@ func (m *Module) renderTerminalTopTabBar(p uikit.Palette) {
 						if dir := ap.currentDir(); dir != "" {
 							menu.Item(i18n.T("t_terminal_menu_copy_dir")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(func() {
 								m.copyToClipboard(dir)
-								m.toast(i18n.T("t_terminal_toast_dir_copied"), dir, "info")
+								m.toast(i18n.T("t_terminal_toast_dir_copied"), m.maskPath(dir), "info")
 							})
 						}
 					}
@@ -2079,6 +2079,9 @@ func (m *Module) renderTerminalTopTabBar(p uikit.Palette) {
 					})
 					menu.Item(i18n.T("t_term_act_tear_out")).Icon(uikit.MenuIconForSVG(uikit.IconMonitor)).OnClick(func() {
 						_ = m.TearOutSession(sess.ID)
+					})
+					menu.Item(i18n.T("t_term_hist_title")).Icon(uikit.MenuIconForSVG(uikit.IconHistory)).Shortcut(ui.Ctrl|ui.Shift, ui.KeyH).OnClick(func() {
+						m.OpenCommandHistoryModal(sess, ap)
 					})
 					menu.Item(i18n.T("t_term_act_mru_switcher")).Icon(uikit.MenuIconForSVG(uikit.IconList)).OnClick(m.modalRev.Action(func() {
 						m.openMRUSwitcher(1)
@@ -2587,13 +2590,7 @@ func (m *Module) renderTerminalPaneView(p uikit.Palette, sess *terminalSession, 
 	}
 	if multiPane {
 		boxAttrs = append(boxAttrs,
-			style.BorderWidth(func() float32 {
-				m.mainRev.Track()
-				if sess.ActivePaneID == pane.ID {
-					return 1.5
-				}
-				return 1
-			}),
+			style.BorderWidth(1.5),
 			style.BorderColor(func() style.Color {
 				m.mainRev.Track()
 				if sess.ActivePaneID == pane.ID {
@@ -2879,11 +2876,7 @@ func (m *Module) renderTerminalPaneView(p uikit.Palette, sess *terminalSession, 
 				})
 
 				// 底部悬浮超链接预览条
-				ui.DynamicOn(func() string {
-					m.mainRev.Track()
-					rawLink, _, _ := pane.Term.HoveredLink()
-					return rawLink
-				}, func(rawLink string) {
+				ui.DynamicOn(pane.hoverLinkSignal().Get, func(rawLink string) {
 					if rawLink == "" {
 						return
 					}
@@ -2908,7 +2901,7 @@ func (m *Module) renderTerminalPaneView(p uikit.Palette, sess *terminalSession, 
 				uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.T("t_term_lazy_badge"))
 				ui.Text(pane.displayTitle()).Style(style.FontSize(p.FS(14)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.SingleLine(true))
 				if dir := pane.currentDir(); dir != "" {
-					ui.Text(dir).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.TextColor(p.TextMuted), style.SingleLine(true)).Direction(ui.LeftToRight)
+					ui.Text(m.maskPath(dir)).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.TextColor(p.TextMuted), style.SingleLine(true)).Direction(ui.LeftToRight)
 				}
 				ui.Text(i18n.T("t_term_lazy_standby_desc")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary))
 				uikit.RenderPrimaryAction(p, "tlazy-go-"+pane.ID, uikit.IconPlay, i18n.T("t_term_lazy_start_btn"), func() {

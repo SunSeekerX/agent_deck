@@ -40,7 +40,7 @@ func (m *Module) selectDiskSidebarTarget(t disklens.ScanTarget) {
 	m.diskWS.SelectedTargetID = t.ID
 	m.diskWS.ScanErr = ""
 	if cached, ok := m.diskWS.AnalyzedTrees[t.ID]; ok && cached != nil {
-		m.diskWS.ActiveTree = cached
+		m.setActiveDiskTreeLocked(cached)
 		m.diskWS.BrowseMode = false
 		m.diskWS.DrillRoot = 0
 		m.clearDiskSelection()
@@ -49,7 +49,7 @@ func (m *Module) selectDiskSidebarTarget(t disklens.ScanTarget) {
 		m.diskWS.FlatDirty = true
 		return
 	}
-	m.diskWS.ActiveTree = nil
+	m.setActiveDiskTreeLocked(nil)
 	m.diskWS.BrowseMode = true
 	m.clearDiskSelection()
 	m.openDiskBrowseDir(t, t.Path)
@@ -78,7 +78,7 @@ func (m *Module) switchDiskToAnalysisMode() {
 		return
 	}
 	if cached, exists := m.diskWS.AnalyzedTrees[tgt.ID]; exists && cached != nil {
-		m.diskWS.ActiveTree = cached
+		m.setActiveDiskTreeLocked(cached)
 		m.diskWS.BrowseMode = false
 		m.diskWS.FlatDirty = true
 	}
@@ -128,18 +128,27 @@ func (m *Module) AnalyzeFolder(baseTarget disklens.ScanTarget, dirPath string) {
 
 // openDiskBrowseDir 实时列出指定目录单层子项并附加微秒级软件归属匹配。
 func (m *Module) openDiskBrowseDir(target disklens.ScanTarget, dirPath string, fallback ...bool) {
+	fb := len(fallback) > 0 && fallback[0]
+	m.openDiskBrowseDirInternal(target, dirPath, fb, false)
+}
+
+func (m *Module) openDiskBrowseDirInternal(target disklens.ScanTarget, dirPath string, fallback, preserveSelection bool) {
 	norm := disklens.NormalizeBrowsePath(target, dirPath)
-	if m.diskWS.BrowseTarget.ID != target.ID || m.diskWS.BrowsePath != norm {
+	sameDir := m.diskWS.BrowseTarget.ID == target.ID && m.diskWS.BrowsePath == norm
+	if !sameDir {
 		if m.diskWS.BrowseScroll != nil {
 			m.diskWS.BrowseScroll.ScrollTo(0, 0)
 		}
 	}
+	m.invalidateRecycleMetaCacheLocked()
 	m.diskWS.lastBrowseClickPath = ""
 	m.diskWS.lastBrowseClickAt = time.Time{}
 	m.diskWS.BrowseTarget = target
 	m.diskWS.BrowsePath = norm
 	m.diskWS.BrowseErr = ""
-	m.clearDiskBrowseSelection()
+	if !preserveSelection || !sameDir {
+		m.clearDiskBrowseSelection()
+	}
 
 	if m.isDemo() {
 		entries := buildDemoBrowseEntries(target, norm, m.diskWS.RuleMgr)
@@ -151,7 +160,9 @@ func (m *Module) openDiskBrowseDir(target disklens.ScanTarget, dirPath string, f
 
 	m.diskWS.BrowseSeq++
 	seq := m.diskWS.BrowseSeq
-	m.diskWS.BrowseEntries = nil
+	if !preserveSelection || !sameDir {
+		m.diskWS.BrowseEntries = nil
+	}
 	m.diskWS.BrowseLoading = true
 	rm := m.diskWS.RuleMgr
 	localIdx := m.diskWS.LocalApps
@@ -170,13 +181,16 @@ func (m *Module) openDiskBrowseDir(target disklens.ScanTarget, dirPath string, f
 		if err == nil {
 			disklens.SortBrowseEntries(entries, sortCol, sortAsc)
 		}
+		if m.shuttingDown.Load() {
+			return
+		}
 		m.updateUI(func() {
 			if m.diskWS.BrowseSeq != seq {
 				return
 			}
 			m.diskWS.BrowseLoading = false
 			if err != nil {
-				if len(fallback) > 0 && fallback[0] {
+				if fallback {
 					if parent, ok := disklens.ParentDirPath(target, norm); ok {
 						m.openDiskBrowseDir(target, parent, true)
 						return
@@ -188,6 +202,27 @@ func (m *Module) openDiskBrowseDir(target disklens.ScanTarget, dirPath string, f
 			}
 			m.diskWS.BrowseErr = ""
 			m.diskWS.BrowseEntries = entries
+			if preserveSelection && len(m.diskWS.BrowseSelected) > 0 {
+				present := make(map[string]bool, len(entries))
+				for _, e := range entries {
+					present[e.FullPath] = true
+				}
+				for p := range m.diskWS.BrowseSelected {
+					if !present[p] {
+						delete(m.diskWS.BrowseSelected, p)
+					}
+				}
+				if m.diskWS.BrowseActivePath != "" && !present[m.diskWS.BrowseActivePath] {
+					m.diskWS.BrowseActivePath = ""
+					for p := range m.diskWS.BrowseSelected {
+						m.diskWS.BrowseActivePath = p
+						break
+					}
+				}
+				if m.diskWS.BrowseAnchorPath != "" && !present[m.diskWS.BrowseAnchorPath] {
+					m.diskWS.BrowseAnchorPath = m.diskWS.BrowseActivePath
+				}
+			}
 		})
 	}()
 }
@@ -200,6 +235,13 @@ func (m *Module) refreshDiskBrowseDir() {
 		return
 	}
 	m.openDiskBrowseDir(m.diskWS.BrowseTarget, m.diskWS.BrowsePath)
+}
+
+func (m *Module) refreshDiskBrowseDirPreserveSel() {
+	if m.diskWS.BrowsePath == "" {
+		return
+	}
+	m.openDiskBrowseDirInternal(m.diskWS.BrowseTarget, m.diskWS.BrowsePath, false, true)
 }
 
 func (m *Module) reattributeDiskBrowseEntriesLocked() {
@@ -217,7 +259,7 @@ func (m *Module) reattributeDiskBrowseEntriesLocked() {
 		if e.LogicalSize > sz {
 			sz = e.LogicalSize
 		}
-		e.Attr = ae.MatchSinglePath(e.FullPath, e.IsDir, sz)
+		e.Attr = ae.MatchSinglePathForFS(e.FullPath, e.IsDir, sz, m.diskWS.BrowseTarget.FileSystem)
 	}
 }
 
@@ -421,10 +463,17 @@ func (m *Module) openDiskBrowseDeleteForTarget(tgt disklens.ScanTarget, entries 
 	items := make([]diskDeleteItem, 0, len(entries))
 	var totalBytes int64
 	protectedSkip := 0
-	for _, e := range entries {
+	autoPairedCount := 0
+	seenPath := make(map[string]bool, len(entries))
+	addEntry := func(e disklens.BrowseEntry, autoPaired bool) bool {
+		lk := diskDeletePathLockKey(tgt, e.FullPath)
+		if seenPath[lk] {
+			return false
+		}
+		seenPath[lk] = true
 		if err := disklens.CheckDeletePathSafety(tgt, e.FullPath, e.Attr); err != nil {
 			protectedSkip++
-			continue
+			return false
 		}
 		sz := int64(0)
 		fc := uint32(0)
@@ -433,31 +482,65 @@ func (m *Module) openDiskBrowseDeleteForTarget(tgt disklens.ScanTarget, entries 
 			fc = 1
 		}
 		items = append(items, diskDeleteItem{
-			Path:      e.FullPath,
-			Name:      e.Name,
-			SizeBytes: sz,
-			FileCount: fc,
-			Attr:      e.Attr,
-			IsBrowse:  true,
+			Path:       e.FullPath,
+			Name:       e.Name,
+			SizeBytes:  sz,
+			FileCount:  fc,
+			Attr:       e.Attr,
+			IsBrowse:   true,
+			IsDir:      e.IsDir,
+			AutoPaired: autoPaired,
 		})
+		if autoPaired {
+			autoPairedCount++
+		}
 		totalBytes += sz
+		return true
+	}
+	for _, e := range entries {
+		addEntry(e, false)
+	}
+
+	if !isWSL {
+		var wanted map[string]bool
+		for _, it := range items {
+			if comp, ok := disklens.RecycleBinCompanionPath(it.Path); ok {
+				if wanted == nil {
+					wanted = make(map[string]bool)
+				}
+				wanted[diskDeletePathLockKey(tgt, comp)] = true
+			}
+		}
+		if len(wanted) > 0 {
+			for _, entry := range m.diskWS.BrowseEntries {
+				if wanted[diskDeletePathLockKey(tgt, entry.FullPath)] {
+					addEntry(entry, true)
+				}
+			}
+		}
 	}
 
 	if len(items) == 0 {
 		m.toast(i18n.T("t_disk_del_failed"), i18n.T("t_disk_protected_hint"), "warning")
 		return
 	}
+	m.dismissDiskDeleteModal()
+	m.diskWS.DeleteModalSeq++
+	modalSeq := m.diskWS.DeleteModalSeq
 	m.diskWS.DeleteModal = diskDeleteModalState{
-		Open:          true,
-		Target:        tgt,
-		IsBrowse:      true,
-		Items:         items,
-		TotalBytes:    totalBytes,
-		TotalFiles:    uint64(len(items)),
-		ProtectedSkip: protectedSkip,
-		Permanent:     permanent,
-		IsWSL:         isWSL,
+		Open:            true,
+		ModalSeq:        modalSeq,
+		Target:          tgt,
+		IsBrowse:        true,
+		Items:           items,
+		TotalBytes:      totalBytes,
+		TotalFiles:      uint64(len(items)),
+		ProtectedSkip:   protectedSkip,
+		AutoPairedCount: autoPairedCount,
+		Permanent:       permanent,
+		IsWSL:           isWSL,
 	}
+	m.prepareDeleteModalIdentitiesLocked(modalSeq)
 }
 
 // OpenTagModalForPath 支持在普通文件管理模式下对任意路径标记软件归属。
@@ -588,7 +671,7 @@ func (m *Module) confirmDiskNewFolderAsync() {
 
 // OpenRenameModal 打开文件/文件夹重命名弹窗（同时兼容普通浏览模式与已分析树模式）。
 func (m *Module) OpenRenameModal(target disklens.ScanTarget, fullPath, oldName string, isBrowse bool, nodeIdx uint32, source ...*disklens.ScanTree) {
-	if disklens.IsProtectedPath(fullPath, target.Kind == disklens.TargetWSL) {
+	if disklens.IsProtectedPathForFS(fullPath, target.Kind == disklens.TargetWSL, target.FileSystem) {
 		m.toast(i18n.T("t_disk_toast_op_failed"), i18n.T("t_disk_protected_hint"), "warning")
 		return
 	}
@@ -691,6 +774,7 @@ func (m *Module) confirmDiskRenameAsync() {
 				return
 			}
 			m.diskWS.RenameModal.Open = false
+			m.invalidateRecycleMetaCacheLocked()
 			if rm.IsBrowse {
 				m.clearDiskBrowseSelection()
 				m.syncAnalyzedCacheAfterRenameLocked(rm.Target, rm.TargetPath, newName)

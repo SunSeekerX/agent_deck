@@ -14,6 +14,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/modules/gateway"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -30,6 +31,7 @@ type gwStatusKey struct {
 	byAgentCnt  int
 	byModelCnt  int
 	locale      string
+	privacyMask bool
 }
 
 type gwHourlyKey struct {
@@ -41,12 +43,13 @@ type gwHourlyKey struct {
 }
 
 type gwSecurityKey struct {
-	rev      uint64
-	statsRev uint64
-	loopOn   bool
-	leakMode string
-	alertCnt int
-	locale   string
+	rev         uint64
+	statsRev    uint64
+	loopOn      bool
+	leakMode    string
+	alertCnt    int
+	locale      string
+	privacyMask bool
 }
 
 type gwTabBarKey struct {
@@ -72,14 +75,16 @@ type gwUpstreamsKey struct {
 	poolEnabled bool
 	poolAgCnt   int
 	locale      string
+	privacyMask bool
 }
 
 type gwMatrixKey struct {
-	rev      uint64
-	statsRev uint64
-	agentCnt int
-	addr     string
-	locale   string
+	rev         uint64
+	statsRev    uint64
+	agentCnt    int
+	addr        string
+	locale      string
+	privacyMask bool
 }
 
 type gwLogsKey struct {
@@ -92,6 +97,7 @@ type gwLogsKey struct {
 	agentFilter string
 	expandedKey string
 	locale      string
+	privacyMask bool
 }
 
 func (m *Module) renderGatewayModule(p uikit.Palette) {
@@ -114,6 +120,7 @@ func (m *Module) renderGatewayModule(p uikit.Palette) {
 				byAgentCnt:  len(m.gwByAgent),
 				byModelCnt:  len(m.gwByModel),
 				locale:      i18n.Active(),
+				privacyMask: m.privacyMask(),
 			}
 		}, func(sk gwStatusKey) {
 			cfg := m.cfg()
@@ -137,7 +144,7 @@ func (m *Module) renderGatewayModule(p uikit.Palette) {
 				ui.Row().Style(style.Grow(1), style.MinWidth(200), style.Align(style.Center), style.Gap(7), style.Wrap(true)).Children(func() {
 					uikit.RenderBadge(p, statusBg, statusFg, statusTxt)
 					ui.Box().Direction(ui.LeftToRight).Style(style.NoShrink(true)).Children(func() {
-						uikit.RenderBadge(p, p.CyanSoft, p.Cyan, "http://"+addr)
+						uikit.RenderBadge(p, p.CyanSoft, p.Cyan, m.maskEndpoint("http://"+addr))
 					})
 					if cfg.Gateway.RequireAuth {
 						uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_gateway_badge_auth_enabled"))
@@ -148,6 +155,9 @@ func (m *Module) renderGatewayModule(p uikit.Palette) {
 				})
 
 				ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Wrap(true), style.NoShrink(true)).Children(func() {
+					uikit.RenderPrivacyToggleButton(p, "gw-privacy", sk.privacyMask, true, func() {
+						m.togglePrivacyMask()
+					})
 					if running {
 						uikit.RenderDangerAction(p, "gw-stop", uikit.IconStop, i18n.T("t_gateway_btn_stop"), func() {
 							m.ToggleGateway()
@@ -219,9 +229,10 @@ func (m *Module) renderGatewayModule(p uikit.Palette) {
 				rev:      m.statusRev.Peek(),
 				statsRev: m.gwStatsRev.Load(),
 				loopOn:   cfg.Gateway.LoopGuardEnabled,
-				leakMode: cfg.Gateway.RelayLeakGuard,
-				alertCnt: alertCnt,
-				locale:   i18n.Active(),
+				leakMode:    cfg.Gateway.RelayLeakGuard,
+				alertCnt:    alertCnt,
+				locale:      i18n.Active(),
+				privacyMask: m.privacyMask(),
 			}
 		}, func(_ gwSecurityKey) {
 			m.renderGatewaySecurityGuardBar(p, m.cfg())
@@ -346,6 +357,7 @@ func (m *Module) renderGatewayUpstreamsTab(p uikit.Palette) {
 			poolEnabled: cfg.Gateway.OAuthPoolEnabled,
 			poolAgCnt:   len(cfg.Gateway.OAuthPoolAgents),
 			locale:      i18n.Active(),
+			privacyMask: m.privacyMask(),
 		}
 	}
 
@@ -386,7 +398,7 @@ func (m *Module) renderGatewayUpstreamsTab(p uikit.Palette) {
 							}
 							ui.Column().Style(style.Grow(1), style.MinWidth(200), style.Gap(2)).Children(func() {
 								ui.Row().Style(style.Align(style.Center), style.Gap(7), style.Wrap(true)).Children(func() {
-									ui.Text(upCopy.Name).Style(style.FontSize(p.FS(13)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+									ui.Text(m.maskFreeText(upCopy.Name)).Style(style.FontSize(p.FS(13)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
 									uikit.RenderBadge(p, p.AccentSoft, p.Accent, protocolLabel(upCopy.Protocol))
 									if upCopy.DefaultModel != "" {
 										uikit.RenderBadge(p, p.CyanSoft, p.Cyan, upCopy.DefaultModel)
@@ -402,9 +414,9 @@ func (m *Module) renderGatewayUpstreamsTab(p uikit.Palette) {
 								})
 								maskedKey := i18n.T("t_gateway_key_unset")
 								if strings.TrimSpace(upCopy.APIKey) != "" {
-									maskedKey = uikit.MaskSecret(upCopy.APIKey)
+									maskedKey = privacy.MaskSecret(upCopy.APIKey, m.privacyMask())
 								}
-								ui.Text(upCopy.BaseURL+" · Key "+maskedKey).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.SingleLine(true)).Direction(ui.LeftToRight)
+								ui.Text(m.maskEndpoint(upCopy.BaseURL)+" · Key "+maskedKey).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.SingleLine(true)).Direction(ui.LeftToRight)
 							})
 
 							if hasHealth {
@@ -426,7 +438,7 @@ func (m *Module) renderGatewayUpstreamsTab(p uikit.Palette) {
 								m.saveConfigAsync()
 								m.listRev.Bump()
 							})
-							ui.Switch(enSig, "").Key("up-en-" + upCopy.ID).Label(i18n.Tf("t_gateway_switch_enable_upstream_a11y", i18n.Args{"name": upCopy.Name}))
+							ui.Switch(enSig, "").Key("up-en-" + upCopy.ID).Label(i18n.Tf("t_gateway_switch_enable_upstream_a11y", i18n.Args{"name": m.maskFreeText(upCopy.Name)}))
 							uikit.RenderPillButton(p, "up-tst-"+upCopy.ID, uikit.IconBolt, i18n.T("t_quickstart_btn_fetch_models"), false, func() {
 								m.OpenModelTestModal(upCopy.ID)
 							})
@@ -453,7 +465,7 @@ func (m *Module) renderGatewayUpstreamsTab(p uikit.Palette) {
 										uikit.RenderBadge(p, p.Danger, p.AccentText, i18n.Tf("t_gateway_breaker_cooldown", i18n.Args{"sec": int(math.Ceil(rem.Seconds()))}))
 									}
 								}
-								errText := lastErr
+								errText := m.maskFreeText(lastErr)
 								if errText == "" {
 									errText = i18n.Tf("t_gateway_breaker_failures_hint", i18n.Args{"count": h.ConsecutiveFailures})
 								}
@@ -494,9 +506,10 @@ func (m *Module) renderGatewayAgentMatrixTab(p uikit.Palette) {
 				return gwMatrixKey{
 					rev:      m.listRev.Peek(),
 					statsRev: m.gwStatsRev.Load(),
-					agentCnt: len(m.discoveredAgents()),
-					addr:     m.Addr(),
-					locale:   i18n.Active(),
+					agentCnt:    len(m.discoveredAgents()),
+					addr:        m.Addr(),
+					locale:      i18n.Active(),
+					privacyMask: m.privacyMask(),
 				}
 			}, func(_ gwMatrixKey) {
 				var targets []registry.DiscoveredAgent
@@ -516,14 +529,14 @@ func (m *Module) renderGatewayAgentMatrixTab(p uikit.Palette) {
 								ui.Text(agCopy.Spec.Name).Style(style.FontSize(p.FS(13)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.SingleLine(true))
 							})
 							ui.Row().Style(style.Align(style.Center), style.Gap(5)).Children(func() {
-								ui.Text(agCopy.Env.Label).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted), style.SingleLine(true))
+								ui.Text(m.maskEnvLabel(agCopy.Env.Label)).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted), style.SingleLine(true))
 								uikit.RenderTinyTag(p, p.SurfaceSub, p.TextSecondary, protocolLabel(agCopy.Spec.Protocol))
 							})
 						})
 						proxyURL := m.gatewayProxyURLForAgent(agCopy)
 						ui.Row().Style(style.Grow(1), style.MinWidth(180), style.Align(style.Center), style.Gap(4)).Children(func() {
 							ui.Text(i18n.T("t_gateway_matrix_endpoint_prefix")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted), style.NoShrink(true), style.SingleLine(true))
-							ui.Text(proxyURL).
+							ui.Text(m.maskEndpoint(proxyURL)).
 								Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextSecondary), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
 							uikit.RenderCopyIconButton(p, "gwmx-cp-"+agCopy.Key, i18n.T("t_gateway_copy_proxy_endpoint"), proxyURL, m.copyToClipboard)
 						})
@@ -605,6 +618,7 @@ func (m *Module) renderGatewayLogsTab(p uikit.Palette) {
 			agentFilter: m.gwLogAgentFilter,
 			expandedKey: m.gwExpandedLogKey,
 			locale:      i18n.Active(),
+			privacyMask: m.privacyMask(),
 		}
 	}
 
@@ -750,7 +764,7 @@ func (m *Module) renderGatewayLogsTab(p uikit.Palette) {
 										renderGatewayLogKV(p, i18n.T("t_gateway_logs_detail_model"),
 											firstNonEmpty(rowCopy.RequestModel, "-")+" -> "+firstNonEmpty(rowCopy.UpstreamModel, rowCopy.RequestModel, "-"), true)
 										renderGatewayLogKV(p, i18n.T("t_gateway_logs_detail_upstream"),
-											firstNonEmpty(rowCopy.UpstreamName, "-"), false)
+											m.maskFreeText(firstNonEmpty(rowCopy.UpstreamName, "-")), false)
 										renderGatewayLogKV(p, i18n.T("t_gateway_logs_detail_mode"),
 											firstNonEmpty(rowCopy.RouteMode, "-"), true)
 									})
@@ -771,7 +785,7 @@ func (m *Module) renderGatewayLogsTab(p uikit.Palette) {
 													m.copyToClipboard(i18n.T("t_gateway_logs_detail_error"), errMsg)
 												})
 											})
-											ui.Text(errMsg).Selectable().Style(style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.FontSize(p.FS(11)), style.TextColor(p.Danger)).Direction(ui.LeftToRight)
+											ui.Text(m.maskFreeText(errMsg)).Selectable().Style(style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.FontSize(p.FS(11)), style.TextColor(p.Danger)).Direction(ui.LeftToRight)
 										})
 									}
 								})

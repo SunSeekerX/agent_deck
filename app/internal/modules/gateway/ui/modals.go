@@ -16,6 +16,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/devnet"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -256,7 +257,10 @@ func (m *Module) renderUpstreamModal(p uikit.Palette) {
 								})
 
 								uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_name"), "")
-								uikit.RenderStyledInput(p, "upm-name", &m.upstreamModal.Name, i18n.T("t_modals_upstream_name_placeholder"), i18n.T("t_modals_upstream_name_aria"), false)
+								uikit.RenderStyledInputDynamicPassword(p, "upm-name", &m.upstreamModal.Name, i18n.T("t_modals_upstream_name_placeholder"), i18n.T("t_modals_upstream_name_aria"), func() bool {
+									m.modalRev.Track()
+									return m.privacyMask() && privacy.MaskFreeText(m.upstreamModal.Name) != m.upstreamModal.Name
+								})
 
 								ui.DynamicOn(func() upstreamModalOptsKey {
 									m.modalRev.Track()
@@ -282,7 +286,10 @@ func (m *Module) renderUpstreamModal(p uikit.Palette) {
 
 								uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_base_url"), "")
 								ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
-									uikit.RenderStyledInput(p, "upm-url", &m.upstreamModal.BaseURL, "https://api.openai.com/v1", i18n.T("t_modals_upstream_base_url"), false)
+									uikit.RenderStyledInputDynamicPassword(p, "upm-url", &m.upstreamModal.BaseURL, "https://api.openai.com/v1", i18n.T("t_modals_upstream_base_url"), func() bool {
+										m.modalRev.Track()
+										return m.privacyMask() && privacy.IsPrivateEndpoint(m.upstreamModal.BaseURL)
+									})
 								})
 								uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_api_key"), "")
 								ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
@@ -355,7 +362,10 @@ func (m *Module) renderUpstreamModal(p uikit.Palette) {
 
 								uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_extra_headers"), i18n.T("t_modals_upstream_extra_headers_hint"))
 								ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
-									uikit.RenderStyledInput(p, "upm-headers", &m.upstreamModal.ExtraHeadersText, "X-Title=AgentDeck; HTTP-Referer=https://agentdeck.app", i18n.T("t_modals_upstream_extra_headers"), false)
+									uikit.RenderStyledInputDynamicPassword(p, "upm-headers", &m.upstreamModal.ExtraHeadersText, "X-Title=AgentDeck; HTTP-Referer=https://agentdeck.app", i18n.T("t_modals_upstream_extra_headers"), func() bool {
+										m.modalRev.Track()
+										return m.privacyMask() && strings.TrimSpace(m.upstreamModal.ExtraHeadersText) != ""
+									})
 								})
 							})
 						})
@@ -452,7 +462,7 @@ func (m *Module) commitUpstreamModal() {
 	m.saveConfigAsync()
 	m.modalRev.Bump()
 	m.listRev.Bump()
-	m.toast(i18n.T("t_modals_upstream_toast_saved"), up.Name, "success")
+	m.toast(i18n.T("t_modals_upstream_toast_saved"), m.maskFreeText(up.Name), "success")
 }
 
 // ==================== 2. OAuth 多账号池检视与管理弹窗 ====================
@@ -469,6 +479,7 @@ type oauthPoolModalKey struct {
 	filter      string
 	cacheRev    uint64
 	locale      string
+	privacyMask bool
 }
 
 // OpenOAuthPoolModal 打开显式 OAuth 账号池检视弹窗，展示各 Agent 可用池凭据并支持快速启停与冷却重置。
@@ -498,6 +509,7 @@ func (m *Module) renderOAuthPoolModal(p uikit.Palette) {
 				filter:      m.oauthPoolModal.AgentFilter,
 				cacheRev:    m.oauthPoolCacheRev.Load(),
 				locale:      i18n.Active(),
+				privacyMask: m.privacyMask(),
 			}
 		}
 		closePool := func() {
@@ -524,6 +536,9 @@ func (m *Module) renderOAuthPoolModal(p uikit.Palette) {
 								} else {
 									uikit.RenderBadge(p, p.SurfaceSub, p.TextMuted, i18n.T("t_gateway_pro_oauth_pool_off"))
 								}
+								uikit.RenderPrivacyToggleButton(p, "gw-pool-privacy", pk.privacyMask, true, func() {
+									m.togglePrivacyMask()
+								})
 							})
 							uikit.RenderIconButton(p, "gw-pool-close", uikit.IconClose, i18n.T("t_common_close"), false, closePool)
 						})
@@ -604,7 +619,7 @@ func (m *Module) renderOAuthPoolModal(p uikit.Palette) {
 											uikit.RenderAgentIcon(p, agentID, 22)
 											ui.Column().Style(s.Grow(1), s.MinWidth(160), s.Gap(2)).Children(func() {
 												ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
-													ui.Text(cr.Label).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+													ui.Text(m.maskPoolLabel(cr.Label)).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
 													uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, protocolLabel(cr.Protocol))
 													if expired {
 														uikit.RenderTinyTag(p, p.DangerSoft, p.Danger, i18n.T("t_accounts_status_expired"))
@@ -612,7 +627,7 @@ func (m *Module) renderOAuthPoolModal(p uikit.Palette) {
 														uikit.RenderTinyTag(p, p.SuccessSoft, p.Success, i18n.T("t_accounts_status_active"))
 													}
 												})
-												ui.Text(cr.BaseURL+" · "+uikit.MaskSecret(cr.Token)).
+												ui.Text(m.maskEndpoint(cr.BaseURL)+" · "+privacy.MaskSecret(cr.Token, m.privacyMask())).
 													Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 											})
 										})
@@ -792,7 +807,7 @@ func probeUpstreamModels(ctx context.Context, client *http.Client, proto appcfg.
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return 0, 0, nil, i18n.Tf("t_quickstart_probe_diag_network", i18n.Args{"msg": err.Error()})
+		return 0, 0, nil, i18n.Tf("t_quickstart_probe_diag_network", i18n.Args{"msg": privacy.MaskFreeText(err.Error())})
 	}
 	req.Header.Set("Accept", "application/json")
 	if apiKey != "" {
@@ -810,7 +825,7 @@ func probeUpstreamModels(ctx context.Context, client *http.Client, proto appcfg.
 	resp, err := client.Do(req)
 	latMs := time.Since(started).Milliseconds()
 	if err != nil {
-		return 0, latMs, nil, i18n.Tf("t_quickstart_probe_diag_network", i18n.Args{"msg": err.Error()})
+		return 0, latMs, nil, i18n.Tf("t_quickstart_probe_diag_network", i18n.Args{"msg": privacy.MaskFreeText(err.Error())})
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
@@ -876,16 +891,18 @@ type modelTestOptsKey struct {
 	protocol    appcfg.Protocol
 	upstreamCnt int
 	locale      string
+	privacyMask bool
 }
 
 type modelTestResKey struct {
-	rev      uint64
-	busy     bool
-	status   int
-	diagOK   bool
-	diagMsg  string
-	modelCnt int
-	locale   string
+	rev         uint64
+	busy        bool
+	status      int
+	diagOK      bool
+	diagMsg     string
+	modelCnt    int
+	locale      string
+	privacyMask bool
 }
 
 func (m *Module) renderModelTestModal(p uikit.Palette) {
@@ -926,6 +943,7 @@ func (m *Module) renderModelTestModal(p uikit.Palette) {
 										protocol:    m.modelTestModal.Protocol,
 										upstreamCnt: len(m.cfg().Gateway.Upstreams),
 										locale:      i18n.Active(),
+										privacyMask: m.privacyMask(),
 									}
 								}, func(ok modelTestOptsKey) {
 									upstreams := m.cfg().Gateway.Upstreams
@@ -933,7 +951,7 @@ func (m *Module) renderModelTestModal(p uikit.Palette) {
 										ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
 											for _, u := range upstreams {
 												uCopy := u
-												uikit.RenderToggleChip(p, "gw-mtest-up-"+uCopy.ID, firstNonEmpty(uCopy.Name, uCopy.ID), ok.upstreamID == uCopy.ID, func() {
+												uikit.RenderToggleChip(p, "gw-mtest-up-"+uCopy.ID, m.maskFreeText(firstNonEmpty(uCopy.Name, uCopy.ID)), ok.upstreamID == uCopy.ID, func() {
 													m.modelTestModal.UpstreamID = uCopy.ID
 													m.modelTestModal.Protocol = uCopy.Protocol
 													m.modelTestModal.BaseURL = uCopy.BaseURL
@@ -972,7 +990,10 @@ func (m *Module) renderModelTestModal(p uikit.Palette) {
 								}, func(_ uint64) {
 									uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_base_url"), "")
 									ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
-										uikit.RenderStyledInput(p, "gw-mtest-url", &m.modelTestModal.BaseURL, "https://api.openai.com/v1", i18n.T("t_modals_upstream_base_url"), false)
+										uikit.RenderStyledInputDynamicPassword(p, "gw-mtest-url", &m.modelTestModal.BaseURL, "https://api.openai.com/v1", i18n.T("t_modals_upstream_base_url"), func() bool {
+											m.modalRev.Track()
+											return m.privacyMask() && privacy.IsPrivateEndpoint(m.modelTestModal.BaseURL)
+										})
 									})
 
 									uikit.RenderFieldLabel(p, i18n.T("t_modals_upstream_api_key"), "")
@@ -988,9 +1009,10 @@ func (m *Module) renderModelTestModal(p uikit.Palette) {
 										busy:     m.modelTestModal.Busy,
 										status:   m.modelTestModal.StatusCode,
 										diagOK:   m.modelTestModal.DiagOK,
-										diagMsg:  m.modelTestModal.DiagMsg,
-										modelCnt: len(m.modelTestModal.Models),
-										locale:   i18n.Active(),
+										diagMsg:     m.modelTestModal.DiagMsg,
+										modelCnt:    len(m.modelTestModal.Models),
+										locale:      i18n.Active(),
+										privacyMask: m.privacyMask(),
 									}
 								}, func(rk modelTestResKey) {
 									if rk.diagMsg != "" {
@@ -1002,7 +1024,7 @@ func (m *Module) renderModelTestModal(p uikit.Palette) {
 											if rk.status > 0 {
 												uikit.RenderBadge(p, fg, p.AccentText, fmt.Sprintf("HTTP %d", rk.status))
 											}
-											ui.Text(rk.diagMsg).Style(s.FontSize(p.FS(11.5)), s.TextColor(fg), s.Grow(1))
+											ui.Text(m.maskFreeText(rk.diagMsg)).Style(s.FontSize(p.FS(11.5)), s.TextColor(fg), s.Grow(1))
 										})
 									}
 

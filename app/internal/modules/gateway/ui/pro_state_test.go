@@ -1,10 +1,13 @@
 package ui
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	appcfg "agent_deck/internal/core/config"
+	envscan "agent_deck/internal/core/env"
 	registry "agent_deck/internal/drivers/agents"
 )
 
@@ -307,10 +310,10 @@ func TestClaudeCodexGrokOAuthPoolExtraction(t *testing.T) {
 			},
 		},
 		{
-			ID:      "acc-grok",
+			ID: "acc-grok", Account: "saved@test.example",
 			AgentID: "grokbuild",
 			Files: []registry.SavedOAuthFile{
-				{RelKey: "grok_auth", Content: `{"z_second":{"key":"xai-second"},"a_first":{"key":"xai-first"}}`},
+				{RelKey: "grok_auth", Content: `{"z_second":{"key":"xai-second","auth_mode":"oidc"},"xai::api_key":{"key":"xai-first","auth_mode":"api_key","email":"saved@test.example"}}`},
 			},
 		},
 	}
@@ -375,5 +378,125 @@ func TestOAuthPoolSnapshotCachePreservesDynamicFreshBeforeStaleOrdering(t *testi
 	atT30 := lookupCachedOAuthPoolCreds(&snap, "windows:claude", t0.Add(30*time.Minute))
 	if len(atT30) != 2 || atT30[0].AccountID != "acc-long" || atT30[1].AccountID != "acc-soon" {
 		t.Fatalf("expected fresh-before-stale dynamic reordering at t0+30m, got %+v", atT30)
+	}
+}
+
+func TestGrokOAuthPoolScopeHeadersAndExternalExclusion(t *testing.T) {
+	accounts := []registry.SavedOAuthAccount{
+		{
+			ID: "acc-grok-oidc", Account: "oidc@test.example",
+			AgentID: "grokbuild",
+			Files: []registry.SavedOAuthFile{
+				{
+					RelKey: "grok_auth",
+					Content: `{
+						"000_legacy": {"key":"legacy-tok","auth_mode":"grok"},
+						"aaa_external": {"key":"ext-tok","auth_mode":"external"},
+						"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {"key":"oidc-real-tok","auth_mode":"oidc","email":"oidc@test.example"}
+					}`,
+				},
+			},
+		},
+		{
+			ID:      "acc-grok-external-only",
+			AgentID: "grokbuild",
+			Files: []registry.SavedOAuthFile{
+				{
+					RelKey:  "grok_auth",
+					Content: `{"corp::ext":{"key":"corp-ext-secret","auth_mode":"external"}}`,
+				},
+			},
+		},
+		{
+			ID:      "acc-grok-legacy-only",
+			AgentID: "grokbuild",
+			Files: []registry.SavedOAuthFile{
+				{
+					RelKey:  "grok_auth",
+					Content: `{"https://accounts.x.ai/sign-in":{"key":"deprecated-web-tok","auth_mode":"grok"}}`,
+				},
+			},
+		},
+	}
+
+	creds := extractOAuthPoolCredsFromAccounts(accounts, "grokbuild")
+	if len(creds) != 1 {
+		t.Fatalf("expected only 1 valid grok OIDC cred (excluding external & legacy grok), got %+v", creds)
+	}
+	c := creds[0]
+	if c.Token != "oidc-real-tok" || c.BaseURL != "https://cli-chat-proxy.grok.com/v1" {
+		t.Fatalf("unexpected grok OIDC pool cred: %+v", c)
+	}
+	for k, want := range map[string]string{
+		"X-XAI-Token-Auth":       "xai-grok-cli",
+		"x-authenticateresponse": "authenticate-response",
+	} {
+		if c.ExtraHeaders[k] != want {
+			t.Fatalf("missing or wrong Grok OIDC header %q: got %q, want %q", k, c.ExtraHeaders[k], want)
+		}
+	}
+	// Pool ExtraHeaders must NOT pre-populate client version/identifier/mode so client-supplied headers are never overwritten.
+	for _, forbidden := range []string{"x-grok-client-version", "x-grok-client-identifier", "x-grok-client-mode"} {
+		if _, exists := c.ExtraHeaders[forbidden]; exists {
+			t.Fatalf("pool ExtraHeaders must not hardcode %q (would overwrite incoming client header)", forbidden)
+		}
+	}
+}
+
+func TestGrokOAuthPoolCaptureReloadPreservesConfiguredCorporateScope(t *testing.T) {
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	grokDir := filepath.Join(homeDir, ".grok")
+	if err := os.MkdirAll(grokDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	futureISO := time.Now().UTC().Add(6 * time.Hour).Format(time.RFC3339)
+	if err := os.WriteFile(filepath.Join(grokDir, "config.toml"), []byte("[auth.oidc]\nissuer = \"https://idp.corp.example\"\nclient_id = \"corp-cli\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(grokDir, "auth.json"), []byte(`{
+		"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
+			"key": "personal-default-tok",
+			"auth_mode": "oidc",
+			"email": "personal@x.test",
+			"expires_at": "`+futureISO+`"
+		},
+		"https://idp.corp.example::corp-cli": {
+			"key": "corp-oidc-tok",
+			"auth_mode": "oidc",
+			"email": "corp-a@corp.example",
+			"expires_at": "`+futureISO+`"
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	env := envscan.Environment{ID: "windows", Kind: envscan.KindWindows, Label: "Windows", HomeDir: homeDir}
+	grokSpec, ok := registry.FindSpec("grokbuild")
+	if !ok {
+		t.Fatal("grokbuild spec missing")
+	}
+	oa := registry.DetectOAuthAccount(env, "grokbuild")
+	if oa == nil || oa.Account != "corp-a@corp.example" {
+		t.Fatalf("homepage detection expected corporate account A, got %+v", oa)
+	}
+	ag := registry.DiscoveredAgent{
+		Key:       "windows:grokbuild",
+		Spec:      grokSpec,
+		Env:       env,
+		Installed: true,
+		OAuth:     oa,
+	}
+	if _, err := registry.CaptureCurrentAccount(dataDir, ag, "Corp A"); err != nil {
+		t.Fatalf("CaptureCurrentAccount(grokbuild) failed: %v", err)
+	}
+	saved, err := registry.ListSavedAccounts(dataDir)
+	if err != nil || len(saved) != 1 {
+		t.Fatalf("ListSavedAccounts failed: len=%d err=%v", len(saved), err)
+	}
+	creds := extractOAuthPoolCredsFromAccounts(saved, "grokbuild")
+	if len(creds) != 1 || creds[0].Token != "corp-oidc-tok" || creds[0].BaseURL != "https://cli-chat-proxy.grok.com/v1" {
+		t.Fatalf("OAuth pool reloaded wrong Grok account (expected corp-oidc-tok, never personal-default-tok): %+v", creds)
 	}
 }

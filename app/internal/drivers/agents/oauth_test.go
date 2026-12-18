@@ -176,9 +176,12 @@ func TestDetectOAuthAllProviders(t *testing.T) {
 		t.Fatalf("unexpected cursor oauth: %+v", curOA)
 	}
 
-	// 8. Privacy mask
-	if got := MaskAccountPrivacy("demo0001@example.com"); got != "de***01@example.com" {
+	// 8. Privacy mask (masks both local handle and custom domain, keeps public consumer mailbox domain)
+	if got := MaskAccountPrivacy("demo0001@example.com"); got != "de***01@ex***.com" {
 		t.Fatalf("unexpected masked email: %s", got)
+	}
+	if got := MaskAccountPrivacy("ssx@gmail.com"); got != "s***@gmail.com" {
+		t.Fatalf("unexpected masked public mailbox email: %s", got)
 	}
 }
 
@@ -331,7 +334,171 @@ func TestAccountVaultCaptureAndSwitchClaudeAndKiro(t *testing.T) {
 	}
 }
 
+func TestGrokOAuthScopeSelectionLegacyAliasAndExternal(t *testing.T) {
+	futureISO := time.Now().UTC().Add(4 * time.Hour).Format(time.RFC3339)
+
+	// 1. Official default OAuth2 scope beats alphabetically earlier scope & skips legacy "grok" alias.
+	home1 := t.TempDir()
+	env1 := envscan.Environment{ID: "win", Kind: envscan.KindWindows, Label: "Windows", HomeDir: home1}
+	writeTestFile(t, env1.JoinHome(".grok", "auth.json"), []byte(`{
+		"000_legacy_grok": {
+			"key": "old-tok",
+			"auth_mode": "grok",
+			"email": "legacy@x.test"
+		},
+		"aaa_other": {
+			"key": "xai-other-key",
+			"auth_mode": "api_key",
+			"email": "other@x.test"
+		},
+		"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
+			"key": "oidc-main-tok",
+			"auth_mode": "oidc",
+			"email": "default-oidc@x.test",
+			"expires_at": "`+futureISO+`"
+		}
+	}`))
+	oa1 := DetectOAuthAccount(env1, "grokbuild")
+	if oa1 == nil || oa1.Account != "default-oidc@x.test" || oa1.AuthMethod != "oidc" {
+		t.Fatalf("expected default xAI OAuth2 scope selected, got %+v", oa1)
+	}
+
+	// 2. config.toml [auth.oidc] overrides default scope selection.
+	writeTestFile(t, env1.JoinHome(".grok", "config.toml"), []byte("[auth.oidc]\nissuer = \"https://idp.corp.example\"\nclient_id = \"corp-cli\"\n"))
+	writeTestFile(t, env1.JoinHome(".grok", "auth.json"), []byte(`{
+		"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
+			"key": "oidc-default-tok",
+			"auth_mode": "oidc",
+			"email": "default-oidc@x.test",
+			"expires_at": "`+futureISO+`"
+		},
+		"https://idp.corp.example::corp-cli": {
+			"key": "oidc-corp-tok",
+			"auth_mode": "oidc",
+			"email": "corp@corp.example",
+			"expires_at": "`+futureISO+`"
+		}
+	}`))
+	oaCorp := DetectOAuthAccount(env1, "grokbuild")
+	if oaCorp == nil || oaCorp.Account != "corp@corp.example" {
+		t.Fatalf("expected config.toml configured OIDC scope selected, got %+v", oaCorp)
+	}
+
+	// 3. Only deprecated "grok" alias returns nil.
+	home2 := t.TempDir()
+	env2 := envscan.Environment{ID: "win", Kind: envscan.KindWindows, Label: "Windows", HomeDir: home2}
+	writeTestFile(t, env2.JoinHome(".grok", "auth.json"), []byte(`{
+		"https://accounts.x.ai/sign-in": {
+			"key": "old-web-tok",
+			"auth_mode": "grok",
+			"email": "old@x.test"
+		}
+	}`))
+	if oa2 := DetectOAuthAccount(env2, "grokbuild"); oa2 != nil {
+		t.Fatalf("expected deprecated grok auth_mode skipped, got %+v", oa2)
+	}
+
+	// 4. Enterprise external auth mode is distinguished from plain OIDC/API key.
+	home3 := t.TempDir()
+	env3 := envscan.Environment{ID: "win", Kind: envscan.KindWindows, Label: "Windows", HomeDir: home3}
+	writeTestFile(t, env3.JoinHome(".grok", "auth.json"), []byte(`{
+		"https://corp.example::ext": {
+			"key": "ext-tok",
+			"auth_mode": "external",
+			"email": "ext@corp.test"
+		}
+	}`))
+	oa3 := DetectOAuthAccount(env3, "grokbuild")
+	if oa3 == nil || oa3.AuthMethod != "external" || oa3.Provider != "xAI External" {
+		t.Fatalf("expected external Grok auth distinguished, got %+v", oa3)
+	}
+
+	// 5. preferred_method = "api_key" is strictly fail-closed: fails if api_key missing (never falls back to OIDC),
+	// and beats configured OIDC scope when api_key IS present.
+	home4 := t.TempDir()
+	env4 := envscan.Environment{ID: "win", Kind: envscan.KindWindows, Label: "Windows", HomeDir: home4}
+	writeTestFile(t, env4.JoinHome(".grok", "config.toml"), []byte("[auth]\npreferred_method = \"api_key\"\n[auth.oidc]\nissuer = \"https://idp.corp.example\"\nclient_id = \"corp-cli\"\n"))
+	writeTestFile(t, env4.JoinHome(".grok", "auth.json"), []byte(`{
+		"https://idp.corp.example::corp-cli": {"key": "oidc-tok", "auth_mode": "oidc", "email": "corp@corp.example", "expires_at": "`+futureISO+`"}
+	}`))
+	if oaFail := DetectOAuthAccount(env4, "grokbuild"); oaFail != nil {
+		t.Fatalf("preferred_method=api_key must fail closed when api_key missing, got %+v", oaFail)
+	}
+	writeTestFile(t, env4.JoinHome(".grok", "auth.json"), []byte(`{
+		"https://idp.corp.example::corp-cli": {"key": "oidc-tok", "auth_mode": "oidc", "email": "corp@corp.example", "expires_at": "`+futureISO+`"},
+		"xai::api_key": {"key": "xai-key-real", "auth_mode": "api_key", "email": "key@x.test"}
+	}`))
+	oaKey := DetectOAuthAccount(env4, "grokbuild")
+	if oaKey == nil || oaKey.AuthMethod != "api_key" || oaKey.Account != "key@x.test" {
+		t.Fatalf("preferred_method=api_key must beat [auth.oidc] scope, got %+v", oaKey)
+	}
+
+	// 6. preferred_method = "oidc" is strictly fail-closed when only api_key exists.
+	writeTestFile(t, env4.JoinHome(".grok", "config.toml"), []byte("[auth]\npreferred_method = \"oidc\"\n"))
+	writeTestFile(t, env4.JoinHome(".grok", "auth.json"), []byte(`{
+		"xai::api_key": {"key": "xai-key-only", "auth_mode": "api_key", "email": "key@x.test"}
+	}`))
+	if oaFailOIDC := DetectOAuthAccount(env4, "grokbuild"); oaFailOIDC != nil {
+		t.Fatalf("preferred_method=oidc must fail closed when oidc missing, got %+v", oaFailOIDC)
+	}
+
+	// 7. Explicit configured OIDC scope missing in auth.json must NOT fall back to an unrelated corporate/default scope.
+	writeTestFile(t, env4.JoinHome(".grok", "config.toml"), []byte("[auth.oidc]\nissuer = \"https://idp.target.example\"\nclient_id = \"target-cli\"\n"))
+	writeTestFile(t, env4.JoinHome(".grok", "auth.json"), []byte(`{
+		"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {"key": "personal-tok", "auth_mode": "oidc", "email": "personal@x.test", "expires_at": "`+futureISO+`"},
+		"https://idp.other.example::other-cli": {"key": "other-tok", "auth_mode": "oidc", "email": "other@corp.example", "expires_at": "`+futureISO+`"}
+	}`))
+	if oaMissingScope := DetectOAuthAccount(env4, "grokbuild"); oaMissingScope != nil {
+		t.Fatalf("missing configured OIDC scope must fail closed instead of falling back, got %+v", oaMissingScope)
+	}
+}
+
 func jsonInt(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+func TestGrokSavedIdentityAndRestrictions(t *testing.T) {
+	const raw = `{"corp":{"key":"corp-token","auth_mode":"oidc","email":"a@example.test"},"xai::api_key":{"key":"other-token","auth_mode":"api_key","email":"b@example.test"}}`
+	saved := SavedOAuthAccount{AgentID: "grokbuild", Files: []SavedOAuthFile{{RelKey: "grok_auth", Content: raw}}}
+	if _, ok := SavedGrokAuthEntry(saved); ok {
+		t.Fatal("ambiguous legacy credentials must stay disabled")
+	}
+	saved.Account = "a@example.test"
+	entry, ok := SavedGrokAuthEntry(saved)
+	if !ok || entry.Scope != "corp" {
+		t.Fatal("unique legacy identity not recovered")
+	}
+	saved.Files = append(saved.Files, SavedOAuthFile{RelKey: "grok_auth_meta", Content: "{"})
+	if _, ok := SavedGrokAuthEntry(saved); ok {
+		t.Fatal("corrupt metadata must not trigger fallback")
+	}
+	saved.Files[1].Content = `{"scope":"corp"}`
+	env := envscan.Environment{ID: "win", Kind: envscan.KindWindows, HomeDir: t.TempDir()}
+	if _, _, err := oauthSwitchPlanners["grokbuild"](saved, env); err == nil {
+		t.Fatal("different target scope must block switch")
+	}
+	for _, config := range []string{"[auth]\nforce_login_team_uuid='team-a'", "[auth]\nforce_login_team_uuid=['team-a','team-b']"} {
+		policy, ok := grokAuthPolicy([]byte(config), nil)
+		if !ok || !policy.DisableAPIKeyAuth {
+			t.Fatal("team pin not recognized")
+		}
+		for _, id := range []string{"team-a", "wrong", ""} {
+			token := makeSyntheticJWT(t, map[string]any{"principal_id": id})
+			body := []byte(`{"` + grokDefaultOAuth2Scope + `":{"key":"` + token + `","auth_mode":"oidc"}}`)
+			_, ok = selectGrokEntry(body, policy, nil)
+			if ok != (id == "team-a") {
+				t.Fatalf("incorrect principal match for %q", id)
+			}
+		}
+	}
+	policy, _ := grokAuthPolicy(nil, func(k string) string {
+		if k == "GROK_DISABLE_API_KEY_AUTH" {
+			return "1"
+		}
+		return ""
+	})
+	if _, ok := selectGrokEntry([]byte(raw), policy, nil); ok {
+		t.Fatal("environment lockdown bypassed")
+	}
 }

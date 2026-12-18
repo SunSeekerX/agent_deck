@@ -10,6 +10,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/modules/quickstart/model_fetch"
 	"agent_deck/internal/modules/quickstart/relay_dir"
 	s "github.com/egoist/mygo/style"
@@ -20,6 +21,7 @@ type quickstartHeaderKey struct {
 	stepRev         uint64
 	step            int
 	protocolRegDone bool
+	privacyMask     bool
 }
 
 type quickstartBodyKey struct {
@@ -68,6 +70,9 @@ type quickstartBodyKey struct {
 	selectedGroup          string
 	useAccRoute            bool
 	saving                 bool
+	draftRev               uint64
+	saveGen                uint64
+	savedDraftValid        bool
 	saveResPtr             *registry.QuickstartApplyResult
 	reloadPlanPtr          *registry.ClientReloadPlan
 	saveErr                string
@@ -75,15 +80,17 @@ type quickstartBodyKey struct {
 	probeSeq               uint64
 	probeResPtr            *modelfetch.ProbeResult
 	relayTotalCnt          int
+	privacyMask            bool
 }
 
 type quickstartDockKey struct {
-	stepRev    uint64
-	step       int
-	envID      string
-	targetID   string
-	saving     bool
-	doctorBusy bool
+	stepRev     uint64
+	step        int
+	envID       string
+	targetID    string
+	saving      bool
+	doctorBusy  bool
+	privacyMask bool
 }
 
 func (m *Module) makeQuickstartBodyKey() quickstartBodyKey {
@@ -139,6 +146,9 @@ func (m *Module) makeQuickstartBodyKey() quickstartBodyKey {
 		selectedGroup:        qs.SelectedGroup,
 		useAccRoute:          qs.UseAccRoute,
 		saving:               qs.Saving,
+		draftRev:             qs.DraftRev,
+		saveGen:              qs.SaveGen,
+		savedDraftValid:      qs.SavedDraftValid,
 		saveResPtr:           qs.SaveResult,
 		reloadPlanPtr:        qs.ReloadPlan,
 		saveErr:              qs.SaveErr,
@@ -146,6 +156,7 @@ func (m *Module) makeQuickstartBodyKey() quickstartBodyKey {
 		probeSeq:             qs.ProbeSeq,
 		probeResPtr:          qs.ProbeResult,
 		relayTotalCnt:        relayTotal,
+		privacyMask:          m.privacyMask(),
 	}
 }
 
@@ -178,6 +189,7 @@ func (m *Module) renderQuickstartModule(p uikit.Palette) {
 					stepRev:         m.stepRev.Peek(),
 					step:            qs.Step,
 					protocolRegDone: qs.ProtocolRegDone,
+					privacyMask:     m.privacyMask(),
 				}
 			}, func(_ quickstartHeaderKey) {
 				ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
@@ -213,12 +225,13 @@ func (m *Module) renderQuickstartModule(p uikit.Palette) {
 		ui.DynamicOn(func() quickstartDockKey {
 			m.stepRev.Track()
 			return quickstartDockKey{
-				stepRev:    m.stepRev.Peek(),
-				step:       qs.Step,
-				envID:      qs.EnvID,
-				targetID:   qs.TargetID,
-				saving:     qs.Saving,
-				doctorBusy: qs.DoctorBusy,
+				stepRev:     m.stepRev.Peek(),
+				step:        qs.Step,
+				envID:       qs.EnvID,
+				targetID:    qs.TargetID,
+				saving:      qs.Saving,
+				doctorBusy:  qs.DoctorBusy,
+				privacyMask: m.privacyMask(),
 			}
 		}, func(_ quickstartDockKey) {
 			m.renderQuickstartBottomDock(p)
@@ -230,6 +243,9 @@ func (m *Module) renderQuickstartHeader(p uikit.Palette) {
 	qs := &m.state
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
 		ui.Spacer()
+		uikit.RenderPrivacyToggleButton(p, "qs-privacy", m.privacyMask(), true, func() {
+			m.togglePrivacyMask()
+		})
 		uikit.RenderPillButton(p, "qs-import-uri", uikit.IconLink, i18n.T("t_quickstart_btn_import_uri"), false, func() {
 			qs.ImportModal.Open = true
 			qs.ImportModal.ErrMsg = ""
@@ -313,6 +329,7 @@ func (m *Module) renderQuickstartStepper(p uikit.Palette) {
 				ui.Text(i18n.T(stCopy.labelKey)).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(fw))), s.TextColor(fg), s.SingleLine(true))
 			})
 			btn.OnClick(m.stepRev.Action(func() {
+				qs.ShowAPIKey = false
 				qs.Step = stCopy.num
 				if stCopy.num == 2 && !qs.DoctorScanned && !qs.DoctorBusy {
 					m.runQuickstartDoctorAsync(true)
@@ -354,7 +371,7 @@ func (m *Module) renderQuickstartStep1(p uikit.Palette) {
 						if st[0].(bool) {
 							ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true), s.NoShrink(true)).Children(func() {
 								uikit.RenderToggleChip(p, "qs-vscode-sync", i18n.T("t_quickstart_sync_vscode_plugin"), qs.SyncVSCodePlugin, func() {
-									qs.SyncVSCodePlugin = !qs.SyncVSCodePlugin
+									m.setQuickstartSyncVSCodePlugin(!qs.SyncVSCodePlugin)
 									m.bumpStep()
 								})
 
@@ -482,6 +499,26 @@ func renderQuickstartTargetIcon(p uikit.Palette, targetID string, boxSize float3
 			ui.Icon(uikit.IconLayers).Style(uikit.SizeAttr(boxSize*0.58, boxSize*0.58), s.TextColor(p.Accent))
 		})
 	default:
+		if uikit.LookupBrandIcon(id) == nil {
+			var fallback string
+			switch id {
+			case "cline_cli":
+				fallback = "cline"
+			case "kilo_cli":
+				fallback = "kilocode"
+			case "trae_cli":
+				fallback = "trae_cn"
+			case "qoder_cli":
+				fallback = "qoder"
+			case "mimo_desktop":
+				fallback = "mimo_code"
+			case "zeroclaw_desktop":
+				fallback = "zeroclaw"
+			}
+			if fallback != "" && uikit.LookupBrandIcon(fallback) != nil {
+				id = fallback
+			}
+		}
 		uikit.RenderAgentIcon(p, id, boxSize)
 	}
 }
@@ -496,7 +533,8 @@ func (m *Module) renderQuickstartEnvDockChip(p uikit.Palette, env envscan.Enviro
 	if active {
 		chipStyle = s.Of(s.Background(p.AccentSoft), s.BorderWidth(1.5), s.BorderColor(p.Accent))
 	}
-	chip := ui.ButtonBase().Key("qs-env-"+env.ID).Style(s.MinHeight(36), s.Padding(4, 10), s.Radius(9), s.Align(s.Center), s.Justify(s.Start), s.Gap(7), s.NoShrink(true), s.Cursor(s.CursorPointer), chipStyle).Label(env.Label)
+	envLbl := m.maskEnvLabel(env.Label)
+	chip := ui.ButtonBase().Key("qs-env-"+env.ID).Style(s.MinHeight(36), s.Padding(4, 10), s.Radius(9), s.Align(s.Center), s.Justify(s.Start), s.Gap(7), s.NoShrink(true), s.Cursor(s.CursorPointer), chipStyle).Label(envLbl)
 
 	fg := p.Text
 	iconTint := p.TextSecondary
@@ -505,9 +543,9 @@ func (m *Module) renderQuickstartEnvDockChip(p uikit.Palette, env envscan.Enviro
 		fg = p.Accent
 		iconTint = p.Accent
 	}
-	sub := strings.TrimSpace(env.HomeDir)
+	sub := m.maskPath(strings.TrimSpace(env.HomeDir))
 	if env.Kind == envscan.KindSSH && strings.TrimSpace(env.SSHHost) != "" {
-		sub = env.SSHHost
+		sub = m.maskEndpoint(env.SSHHost)
 	} else if sub == "" && env.OSPrettyName != "" {
 		sub = env.OSPrettyName
 	}
@@ -525,7 +563,7 @@ func (m *Module) renderQuickstartEnvDockChip(p uikit.Palette, env envscan.Enviro
 		ui.Column().Style(s.Gap(1), s.NoShrink(true)).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
 
-				ui.Text(env.Label).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(fg), s.SingleLine(true))
+				ui.Text(envLbl).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(fg), s.SingleLine(true))
 				if active {
 
 					ui.Icon(uikit.IconCheck).Style(uikit.SizeAttr(12, 12), s.TextColor(p.Accent), s.NoShrink(true))
@@ -630,7 +668,7 @@ func (m *Module) renderQuickstartStep2(p uikit.Palette) {
 											}
 										})
 
-										ui.Text(cCopy.Detail).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
+										ui.Text(m.maskPath(m.maskFreeText(cCopy.Detail))).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 									})
 									if cCopy.FixKind != fixNone && cCopy.FixKind != fixCleanEnvConflicts {
 										btnLbl := cCopy.FixLabel
@@ -712,7 +750,7 @@ func (m *Module) renderQuickstartStep2(p uikit.Palette) {
 											uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_quickstart_badge_uac"))
 										}
 
-										ui.Text(cfCopy.Name+" = "+cfCopy.MaskedValue).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text), s.Grow(1), s.MinWidth(180)).Direction(ui.LeftToRight)
+										ui.Text(cfCopy.Name+" = "+m.maskFreeText(cfCopy.MaskedValue)).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text), s.Grow(1), s.MinWidth(180)).Direction(ui.LeftToRight)
 										uikit.RenderPillButton(p, fmt.Sprintf("qs-cf-ign-%d-%s", idx, cfCopy.Name), uikit.IconCheck, i18n.T("t_quickstart_conflict_btn_ignore"), false, func() {
 											m.ignoreQuickstartEnvVar(cfCopy.Name)
 										})
@@ -797,7 +835,7 @@ func (m *Module) renderQuickstartStep3(p uikit.Palette) {
 
 							if loc != "" {
 
-								ui.Text(loc).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted)).Direction(ui.LeftToRight)
+								ui.Text(m.maskPath(loc)).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted)).Direction(ui.LeftToRight)
 							}
 						})
 						if !plan.IsDesktop {
@@ -1198,10 +1236,10 @@ func (m *Module) renderQuickstartStep4RelayDirCardInner(p uikit.Palette, fillPan
 		}
 
 		// 若存在线路测速结果，固定展示在目录卡底栏便于一键切换
-		ui.DynamicOn(func() [3]any {
+		ui.DynamicOn(func() [4]any {
 			m.stepRev.Track()
-			return [3]any{qs.LineSeq, len(qs.LineResults), qs.BaseURL}
-		}, func(_ [3]any) {
+			return [4]any{qs.LineSeq, len(qs.LineResults), qs.BaseURL, m.privacyMask()}
+		}, func(_ [4]any) {
 			if len(qs.LineResults) > 0 {
 
 				ui.Row().Style(s.Width(s.Fill), s.Padding(7, 12), s.Gap(6), s.Wrap(true), s.Align(s.Center), s.NoShrink(true), s.BorderColor(p.Divider), s.BorderWidth(1, 0, 0, 0)).Children(func() {
@@ -1209,9 +1247,10 @@ func (m *Module) renderQuickstartStep4RelayDirCardInner(p uikit.Palette, fillPan
 					ui.Text(i18n.T("t_quickstart_lines_label")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.TextSecondary))
 					for idx, lr := range qs.LineResults {
 						lCopy := lr
-						lbl := fmt.Sprintf("%s · %dms", uikit.TruncateText(lCopy.URL, 36), lCopy.LatencyMs)
+						dispURL := m.maskEndpoint(lCopy.URL)
+						lbl := fmt.Sprintf("%s · %dms", uikit.TruncateText(dispURL, 36), lCopy.LatencyMs)
 						if !lCopy.Reachable {
-							lbl = uikit.TruncateText(lCopy.URL, 30) + " · " + i18n.T("t_quickstart_line_timeout")
+							lbl = uikit.TruncateText(dispURL, 30) + " · " + i18n.T("t_quickstart_line_timeout")
 						}
 						uikit.RenderToggleChip(p, fmt.Sprintf("qs-line-%d", idx), lbl, strings.EqualFold(qs.BaseURL, lCopy.URL), func() {
 							m.applyQuickstartSelectedLineURL(lCopy.URL)
@@ -1274,7 +1313,10 @@ func (m *Module) renderQuickstartStep4FormCard(p uikit.Palette, fillPane bool) {
 				ui.Row().Style(s.Gap(10), s.Wrap(true), s.Align(s.End)).Children(func() {
 					ui.Column().Style(s.Grow(1), s.MinWidth(240), s.Gap(3)).Children(func() {
 						uikit.RenderFieldLabel(p, i18n.T("t_quickstart_field_base_url"), "")
-						uikit.RenderStyledInput(p, "qs-base-url", &qs.BaseURL, "https://...", i18n.T("t_quickstart_field_base_url"), false).OnChange(func() {
+						uikit.RenderStyledInputDynamicPassword(p, "qs-base-url", &qs.BaseURL, "https://...", i18n.T("t_quickstart_field_base_url"), func() bool {
+							m.stepRev.Track()
+							return m.privacyMask() && privacy.IsPrivateEndpoint(qs.BaseURL)
+						}).OnChange(func() {
 							m.reconcileQuickstartEndpointEdits()
 						})
 					})
@@ -1282,15 +1324,19 @@ func (m *Module) renderQuickstartStep4FormCard(p uikit.Palette, fillPane bool) {
 						uikit.RenderFieldLabel(p, i18n.T("t_quickstart_field_api_key"), "")
 						ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 							ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-								uikit.RenderStyledInput(p, "qs-api-key", &qs.APIKey, "sk-...", i18n.T("t_quickstart_field_api_key"), !qs.ShowAPIKey).OnChange(func() {
+								uikit.RenderStyledInputDynamicPassword(p, "qs-api-key", &qs.APIKey, "sk-...", i18n.T("t_quickstart_field_api_key"), func() bool {
+									m.stepRev.Track()
+									return !qs.ShowAPIKey
+								}).OnChange(func() {
 									m.reconcileQuickstartEndpointEdits()
 								})
 							})
+							keyShown := qs.ShowAPIKey
 							visLbl := i18n.T("t_heatmap_btn_show_token")
-							if qs.ShowAPIKey {
+							if keyShown {
 								visLbl = i18n.T("t_heatmap_btn_hide_token")
 							}
-							uikit.RenderPillButton(p, "qs-key-vis", uikit.IconEye, visLbl, false, func() {
+							uikit.RenderPillButton(p, "qs-key-vis", uikit.IconEye, visLbl, keyShown, func() {
 								qs.ShowAPIKey = !qs.ShowAPIKey
 								m.bumpStep()
 							})
@@ -1318,7 +1364,7 @@ func (m *Module) renderQuickstartStep4FormCard(p uikit.Palette, fillPane bool) {
 
 							ui.Text(i18n.T("t_quickstart_models_fetch_failed")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Danger))
 
-							ui.Text(qs.FetchErr).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).Direction(ui.LeftToRight)
+							ui.Text(m.maskFreeText(qs.FetchErr)).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).Direction(ui.LeftToRight)
 						})
 						uikit.RenderPillButton(p, "qs-fetch-err-dismiss", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
 							qs.FetchErr = ""
@@ -1392,7 +1438,7 @@ func (m *Module) renderQuickstartStep4FormCard(p uikit.Palette, fillPane bool) {
 				// 模型选择区：所有模型字段统一提供「可手填输入框 + 可搜索模型下拉选择面板」
 				ui.Row().Style(s.Gap(10), s.Wrap(true)).Children(func() {
 					m.renderQuickstartModelCombobox(p, "model", "qs-model-inp", &qs.Model, "claude-sonnet-4-5-20250929", i18n.T("t_quickstart_field_model"), 240)
-					if qs.TargetID == "claude" || qs.TargetID == "vscode_claude" || qs.TargetID == "crush" || qs.TargetID == "kilocode" || qs.TargetID == "universal" {
+					if qs.TargetID == "claude" || qs.TargetID == "vscode_claude" || qs.TargetID == "crush" || qs.TargetID == "kilocode" || qs.TargetID == "kilo_cli" || qs.TargetID == "universal" {
 						m.renderQuickstartModelCombobox(p, "fast", "qs-fast-model-inp", &qs.FastModel, "claude-haiku-4-5-20251001", i18n.T("t_quickstart_field_fast_model"), 240)
 					}
 					if qs.TargetID == "universal" {
@@ -1409,17 +1455,17 @@ func (m *Module) renderQuickstartStep4FormCard(p uikit.Palette, fillPane bool) {
 
 								ui.Text(i18n.T("t_quickstart_adv_claude_auth")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
 								uikit.RenderToggleChip(p, "qs-auth-tok", "ANTHROPIC_AUTH_TOKEN", qs.ClaudeAuthMode != "api_key", func() {
-									qs.ClaudeAuthMode = "auth_token"
+									m.setQuickstartClaudeAuthMode("auth_token")
 									m.bumpStep()
 								})
 
 								uikit.RenderToggleChip(p, "qs-auth-key", "ANTHROPIC_API_KEY", qs.ClaudeAuthMode == "api_key", func() {
-									qs.ClaudeAuthMode = "api_key"
+									m.setQuickstartClaudeAuthMode("api_key")
 									m.bumpStep()
 								})
 
 								uikit.RenderToggleChip(p, "qs-no-1m", i18n.T("t_quickstart_adv_disable_1m"), qs.DisableClaude1M, func() {
-									qs.DisableClaude1M = !qs.DisableClaude1M
+									m.setQuickstartDisableClaude1M(!qs.DisableClaude1M)
 									m.bumpStep()
 								})
 
@@ -1432,7 +1478,7 @@ func (m *Module) renderQuickstartStep4FormCard(p uikit.Palette, fillPane bool) {
 								for _, ef := range []string{"low", "medium", "high"} {
 									efCopy := ef
 									uikit.RenderToggleChip(p, "qs-ef-"+efCopy, efCopy, qs.CodexReasoning == efCopy, func() {
-										qs.CodexReasoning = efCopy
+										m.setQuickstartCodexReasoning(efCopy)
 										m.bumpStep()
 									})
 
@@ -1450,7 +1496,7 @@ func (m *Module) renderQuickstartStep4FormCard(p uikit.Palette, fillPane bool) {
 											chipKey = "qs-wsb-default"
 										}
 										uikit.RenderToggleChip(p, chipKey, lbl, qs.CodexWindowsSandbox == sbCopy, func() {
-											qs.CodexWindowsSandbox = sbCopy
+											m.setQuickstartCodexWindowsSandbox(sbCopy)
 											m.bumpStep()
 										})
 									}
@@ -1506,6 +1552,9 @@ func (m *Module) renderQuickstartModelCombobox(p uikit.Palette, fieldID, inputKe
 
 func (m *Module) renderQuickstartStep5(p uikit.Palette) {
 	qs := &m.state
+	if !m.isDemo() {
+		m.refreshTargetPreview(m.buildQuickstartApplyRequest())
+	}
 
 	ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0), s.Padding(10, 16)).Children(func() {
 		card := ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0), s.Overflow(s.Clip))
@@ -1521,8 +1570,23 @@ func (m *Module) renderQuickstartStep5(p uikit.Palette) {
 			ui.ScrollView().Key("qs-step5-scroll").Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 				ui.DynamicOn(m.makeQuickstartBodyKey, func(_ quickstartBodyKey) {
 					req := m.buildQuickstartApplyRequest()
-					paths := registry.PreviewQuickstartTargetPaths(req)
 					guide := registry.BuildQuickstartManualGuide(req)
+					if !m.isDemo() && qs.previewKey != previewKeyFor(req) {
+						m.refreshTargetPreview(req)
+					}
+					if qs.previewBusy {
+						ui.Text(i18n.T("t_common_loading")).Style(s.TextColor(p.TextSecondary))
+						return
+					}
+					if qs.previewErr != "" {
+						ui.Text(qs.previewErr).Style(s.TextColor(p.Danger))
+						uikit.RenderPillButton(p, "qs-preview-refresh", nil, i18n.T("t_common_refresh"), false, func() { m.refreshTargetPreview(req) })
+						return
+					}
+					paths := qs.preview.Paths
+					if m.isDemo() {
+						paths = registry.StaticQuickstartPaths(req)
+					}
 					ui.Column().Style(s.Width(s.Fill), s.Padding(12, 14, 14, 14), s.Gap(12)).Children(func() {
 					// 配置摘要预览
 
@@ -1537,17 +1601,17 @@ func (m *Module) renderQuickstartStep5(p uikit.Palette) {
 
 						if qs.TargetID == "universal" {
 
-							ui.Text("Claude: "+req.ClaudeBaseURL).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
+							ui.Text("Claude: "+m.maskEndpoint(req.ClaudeBaseURL)).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
 
-							ui.Text("Codex: "+req.CodexBaseURL).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
+							ui.Text("Codex: "+m.maskEndpoint(req.CodexBaseURL)).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
 
-							ui.Text("Gemini: "+req.GeminiBaseURL).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
+							ui.Text("Gemini: "+m.maskEndpoint(req.GeminiBaseURL)).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
 						} else {
 
-							ui.Text(i18n.T("t_quickstart_field_base_url")+": "+req.BaseURL).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
+							ui.Text(i18n.T("t_quickstart_field_base_url")+": "+m.maskEndpoint(req.BaseURL)).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
 						}
 
-						ui.Text(i18n.T("t_quickstart_field_api_key")+": "+uikit.MaskSecret(qs.APIKey)).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
+						ui.Text(i18n.T("t_quickstart_field_api_key")+": "+privacy.MaskSecret(qs.APIKey, m.privacyMask())).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
 
 						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
 
@@ -1561,6 +1625,9 @@ func (m *Module) renderQuickstartStep5(p uikit.Palette) {
 
 								ui.Text(i18n.T("t_quickstart_manual_menu_label")+": "+guide.MenuPath).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
 							}
+							if guide.Note != "" {
+								ui.Text(guide.Note).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Warning))
+							}
 							renderManualCopyRow := func(key, label, displayVal, copyVal string) {
 
 								ui.Row().Style(s.Width(s.Fill), s.Padding(7, 10), s.Radius(8), s.Background(p.Card), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
@@ -1572,10 +1639,10 @@ func (m *Module) renderQuickstartStep5(p uikit.Palette) {
 								})
 							}
 							if guide.BaseURL != "" {
-								renderManualCopyRow("qs-man-url", i18n.T("t_quickstart_field_base_url"), guide.BaseURL, guide.BaseURL)
+								renderManualCopyRow("qs-man-url", i18n.T("t_quickstart_field_base_url"), m.maskEndpoint(guide.BaseURL), guide.BaseURL)
 							}
 							if strings.TrimSpace(qs.APIKey) != "" {
-								renderManualCopyRow("qs-man-key", i18n.T("t_quickstart_field_api_key"), uikit.MaskSecret(qs.APIKey), strings.TrimSpace(qs.APIKey))
+								renderManualCopyRow("qs-man-key", i18n.T("t_quickstart_field_api_key"), privacy.MaskSecret(qs.APIKey, m.privacyMask()), strings.TrimSpace(qs.APIKey))
 							}
 							if guide.Model != "" {
 								renderManualCopyRow("qs-man-model", i18n.T("t_quickstart_field_model"), guide.Model, guide.Model)
@@ -1589,15 +1656,27 @@ func (m *Module) renderQuickstartStep5(p uikit.Palette) {
 
 								ui.Box().Style(s.Width(s.Fill), s.Padding(8, 10), s.Radius(8), s.Background(p.Card)).Children(func() {
 
-									ui.Text(guide.EnvSnippet).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).Direction(ui.LeftToRight)
+									ui.Text(m.maskConfigText(guide.EnvSnippet)).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).Direction(ui.LeftToRight)
 								})
 							}
 						} else {
 
 							ui.Text(i18n.T("t_quickstart_files_to_write")).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
+							if len(qs.preview.AgentNames) > 1 {
+								ui.Text(i18n.T("t_zero_choose_agent")).Style(s.TextColor(p.Text))
+								ui.Row().Style(s.Wrap(true), s.Gap(6)).Children(func() {
+									for _, name := range qs.preview.AgentNames {
+										uikit.RenderPillButton(p, "qs-agent-"+name, nil, name, qs.zeroClawAgent == name, func() {
+											qs.zeroClawAgent = name
+											m.invalidateQuickstartSaveState()
+											m.bumpStep()
+										})
+									}
+								})
+							}
 							for _, fp := range paths {
 
-								ui.Text(fp).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
+								ui.Text(m.maskPath(fp)).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
 							}
 							if guide.EnvSnippet != "" {
 
@@ -1610,7 +1689,7 @@ func (m *Module) renderQuickstartStep5(p uikit.Palette) {
 
 								ui.Box().Style(s.Width(s.Fill), s.Padding(8, 10), s.Radius(8), s.Background(p.Card)).Children(func() {
 
-									ui.Text(guide.EnvSnippet).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).Direction(ui.LeftToRight)
+									ui.Text(m.maskConfigText(guide.EnvSnippet)).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).Direction(ui.LeftToRight)
 								})
 							}
 						}
@@ -1623,6 +1702,9 @@ func (m *Module) renderQuickstartStep5(p uikit.Palette) {
 							probeLbl = i18n.T("t_quickstart_probing")
 						}
 						if !guide.IsManualOnly {
+							if len(qs.preview.AgentNames) > 1 && req.ZeroClawAgent == "" {
+								return
+							}
 							saveLbl := i18n.T("t_quickstart_btn_save_config")
 							if qs.Saving {
 								saveLbl = i18n.T("t_quickstart_saving")
@@ -1653,11 +1735,11 @@ func (m *Module) renderQuickstartStep5(p uikit.Palette) {
 
 						ui.Box().Style(s.Width(s.Fill), s.Padding(9, 12), s.Radius(8), s.Background(p.DangerSoft), s.BorderWidth(1), s.BorderColor(p.Danger.Alpha(0.35))).Children(func() {
 
-							ui.Text(qs.SaveErr).Style(s.FontSize(p.FS(12)), s.TextColor(p.Danger))
+							ui.Text(m.maskPath(m.maskFreeText(qs.SaveErr))).Style(s.FontSize(p.FS(12)), s.TextColor(p.Danger))
 						})
 					}
 
-					if qs.SaveResult != nil {
+					if m.hasCurrentQuickstartSaveResult(req) {
 
 						ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Radius(8), s.Background(p.SuccessSoft), s.BorderWidth(1), s.BorderColor(p.Success.Alpha(0.35)), s.Gap(3)).Children(func() {
 
@@ -1669,7 +1751,7 @@ func (m *Module) renderQuickstartStep5(p uikit.Palette) {
 						})
 					}
 
-					if qs.ReloadPlan != nil && qs.ReloadPlan.RequiredBlockingCount() > 0 {
+					if m.hasCurrentQuickstartReloadPlan(req) && qs.ReloadPlan.RequiredBlockingCount() > 0 {
 						planCopy := *qs.ReloadPlan
 
 						ui.Row().Style(s.Width(s.Fill), s.Padding(10, 12), s.Radius(8), s.Gap(10), s.Align(s.Center), s.Wrap(true), s.Background(p.WarningSoft), s.BorderWidth(1), s.BorderColor(p.Warning.Alpha(0.45))).Children(func() {
@@ -1698,7 +1780,7 @@ func (m *Module) renderQuickstartStep5(p uikit.Palette) {
 
 						ui.Box().Style(s.Width(s.Fill), s.Padding(10, 12), s.Radius(8), s.Background(bg), s.BorderWidth(1), s.BorderColor(fg.Alpha(0.35))).Children(func() {
 
-							ui.Text(localizeProbeDiagnosis(pr)).Style(s.FontSize(p.FS(12)), s.TextColor(fg))
+							ui.Text(m.maskFreeText(localizeProbeDiagnosis(pr))).Style(s.FontSize(p.FS(12)), s.TextColor(fg))
 						})
 					}
 
@@ -1708,7 +1790,10 @@ func (m *Module) renderQuickstartStep5(p uikit.Palette) {
 					ui.Row().Style(s.Gap(10), s.Wrap(true), s.Align(s.End)).Children(func() {
 						ui.Column().Style(s.Grow(1), s.MinWidth(260), s.Gap(4)).Children(func() {
 							uikit.RenderFieldLabel(p, i18n.T("t_quickstart_field_workdir"), "")
-							uikit.RenderStyledInput(p, "qs-workdir-inp", &qs.LaunchWorkDir, m.quickstartActiveEnv().HomeDir, i18n.T("t_quickstart_field_workdir"), false)
+							uikit.RenderStyledInputDynamicPassword(p, "qs-workdir-inp", &qs.LaunchWorkDir, m.maskPath(m.quickstartActiveEnv().HomeDir), i18n.T("t_quickstart_field_workdir"), func() bool {
+								m.stepRev.Track()
+								return m.privacyMask() && privacy.MaskPath(qs.LaunchWorkDir) != qs.LaunchWorkDir
+							})
 						})
 						uikit.RenderPrimaryAction(p, "qs-launch-now", uikit.IconPlay, i18n.T("t_quickstart_btn_launch_now"), func() {
 							m.launchQuickstartTarget()
@@ -1771,12 +1856,14 @@ func (m *Module) renderQuickstartBottomDock(p uikit.Palette) {
 		ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 			if qs.Step > 1 {
 				uikit.RenderPillButton(p, "qs-prev", nil, i18n.T("t_quickstart_btn_prev"), false, func() {
+					qs.ShowAPIKey = false
 					qs.Step--
 				})
 
 			}
 			if qs.Step < 5 {
 				uikit.RenderPrimaryAction(p, "qs-next", uikit.IconChevronRight, i18n.T("t_quickstart_btn_next"), func() {
+					qs.ShowAPIKey = false
 					qs.Step++
 					if qs.Step == 2 && !qs.DoctorScanned && !qs.DoctorBusy {
 						m.runQuickstartDoctorAsync(true)
@@ -1815,6 +1902,7 @@ type qsSyncModalBodyKey struct {
 	totalCount   int
 	onlineCount  int
 	userEntryCnt int
+	privacyMask  bool
 }
 
 func (m *Module) renderQuickstartSyncModal(p uikit.Palette) {
@@ -1866,6 +1954,7 @@ func (m *Module) renderQuickstartSyncModal(p uikit.Palette) {
 								totalCount:   totalCnt,
 								onlineCount:  onlineCnt,
 								userEntryCnt: len(m.userCustomRelayEntries()),
+								privacyMask:  m.privacyMask(),
 							}
 						}, func(_ qsSyncModalBodyKey) {
 							ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
@@ -1882,7 +1971,10 @@ func (m *Module) renderQuickstartSyncModal(p uikit.Palette) {
 									})
 								}
 								uikit.RenderFieldLabel(p, i18n.T("t_relaydir_feed_url_label"), "")
-								uikit.RenderStyledInput(p, "qs-sync-feed", &sm.FeedURLDraft, "https://.../manifest.json", i18n.T("t_relaydir_feed_url_label"), false)
+								uikit.RenderStyledInputDynamicPassword(p, "qs-sync-feed", &sm.FeedURLDraft, "https://.../manifest.json", i18n.T("t_relaydir_feed_url_label"), func() bool {
+									m.modalRev.Track()
+									return m.privacyMask() && privacy.IsPrivateEndpoint(sm.FeedURLDraft)
+								})
 								ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
 									syncLbl := i18n.T("t_relaydir_btn_sync_now")
 									if sm.Busy {
@@ -1923,10 +2015,16 @@ func (m *Module) renderQuickstartSyncModal(p uikit.Palette) {
 										uikit.RenderStyledInput(p, "qs-add-name", &sm.AddName, i18n.T("t_relaydir_custom_name_ph"), i18n.T("t_relaydir_custom_name_ph"), false)
 									})
 									ui.Column().Style(s.Grow(1), s.MinWidth(220)).Children(func() {
-										uikit.RenderStyledInput(p, "qs-add-url", &sm.AddBaseURL, "https://api.example.com/v1", i18n.T("t_quickstart_field_base_url"), false)
+										uikit.RenderStyledInputDynamicPassword(p, "qs-add-url", &sm.AddBaseURL, "https://api.example.com/v1", i18n.T("t_quickstart_field_base_url"), func() bool {
+											m.modalRev.Track()
+											return m.privacyMask() && privacy.IsPrivateEndpoint(sm.AddBaseURL)
+										})
 									})
 								})
-								uikit.RenderStyledInput(p, "qs-add-home", &sm.AddHomepage, i18n.T("t_relaydir_custom_homepage_ph"), i18n.T("t_relaydir_custom_homepage_ph"), false)
+								uikit.RenderStyledInputDynamicPassword(p, "qs-add-home", &sm.AddHomepage, i18n.T("t_relaydir_custom_homepage_ph"), i18n.T("t_relaydir_custom_homepage_ph"), func() bool {
+									m.modalRev.Track()
+									return m.privacyMask() && privacy.IsPrivateEndpoint(sm.AddHomepage)
+								})
 								ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Wrap(true)).Children(func() {
 									uikit.RenderPillButton(p, "qs-add-submit", submitIco, submitLbl, strings.TrimSpace(sm.EditID) != "", func() {
 										m.addCustomUserRelayEntry()
@@ -1943,11 +2041,11 @@ func (m *Module) renderQuickstartSyncModal(p uikit.Palette) {
 								})
 
 								if sm.StatusMsg != "" {
-									ui.Text(sm.StatusMsg).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Success))
+									ui.Text(m.maskFreeText(sm.StatusMsg)).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Success))
 								}
 
 								if sm.ErrMsg != "" {
-									ui.Text(sm.ErrMsg).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger))
+									ui.Text(m.maskFreeText(sm.ErrMsg)).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger))
 								}
 
 								// 已保存的用户自定义中转列表（支持编辑 / 删除）
@@ -1971,8 +2069,8 @@ func (m *Module) renderQuickstartSyncModal(p uikit.Palette) {
 
 											ui.Row().Key("qs-uentry-"+uCopy.ID).Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(8), s.Radius(8), s.Align(s.Center), s.Background(rowBg), s.BorderWidth(1), s.BorderColor(rowBorder)).Children(func() {
 												ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-													ui.Text(uCopy.Name).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
-													ui.Text(firstNonEmpty(primaryEndpointOfRelay(uCopy), uCopy.Homepage, "-")).
+													ui.Text(m.maskFreeText(uCopy.Name)).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
+													ui.Text(m.maskEndpoint(firstNonEmpty(primaryEndpointOfRelay(uCopy), uCopy.Homepage, "-"))).
 														Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 												})
 												uikit.RenderPillButton(p, "qs-ued-"+uCopy.ID, uikit.IconEdit, i18n.T("t_relaydir_btn_edit_custom"), isEditing, func() {
@@ -2023,7 +2121,10 @@ func (m *Module) renderQuickstartImportModal(p uikit.Palette) {
 					})
 					ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
 						ui.Text(i18n.T("t_quickstart_import_desc")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextSecondary))
-						uikit.RenderStyledInput(p, "qs-imp-uri-inp", &im.RawURI, "agentdeck://v1/import?... / ccswitch://v1/import?...", i18n.T("t_quickstart_import_title"), false)
+						uikit.RenderStyledInputDynamicPassword(p, "qs-imp-uri-inp", &im.RawURI, "agentdeck://v1/import?... / ccswitch://v1/import?...", i18n.T("t_quickstart_import_title"), func() bool {
+							m.modalRev.Track()
+							return m.privacyMask() && strings.TrimSpace(im.RawURI) != ""
+						})
 						ui.Show(func() bool {
 							m.modalRev.Track()
 							return im.ErrMsg != ""
@@ -2219,18 +2320,19 @@ func (m *Module) renderQuickstartModelPickerModal(p uikit.Palette) {
 					})
 
 					// 固定上限错误提示条
-					ui.DynamicOn(func() string {
+					ui.DynamicOn(func() [2]any {
 						m.modalRev.Track()
 						m.stepRev.Track()
 						_, fieldErr, _ := m.quickstartFetchStateForField(effectiveField())
-						return fieldErr
-					}, func(fieldErr string) {
+						return [2]any{fieldErr, m.privacyMask()}
+					}, func(st [2]any) {
+						fieldErr := st[0].(string)
 						if fieldErr == "" {
 							return
 						}
 						ui.ScrollView().Key("qs-mp-err-scroll").Style(s.Width(s.Fill), s.MaxHeight(84), s.NoShrink(true), s.BorderColor(p.Divider), s.BorderWidth(0, 0, 1, 0)).Children(func() {
 							ui.Box().Style(s.Width(s.Fill), s.Padding(8, 12), s.Background(p.DangerSoft)).Children(func() {
-								ui.Text(fieldErr).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Danger)).Direction(ui.LeftToRight)
+								ui.Text(m.maskFreeText(fieldErr)).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Danger)).Direction(ui.LeftToRight)
 							})
 						})
 					})

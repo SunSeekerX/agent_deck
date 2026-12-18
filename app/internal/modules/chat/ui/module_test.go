@@ -1129,3 +1129,222 @@ func TestChatReactivityFineGrainedBudget(t *testing.T) {
 		t.Fatalf("Handoff filename update rebuilt %d nodes, want 0", delta)
 	}
 }
+
+type queuedChatHost struct {
+	*fakeHost
+	pending chan func()
+}
+
+func (q *queuedChatHost) UpdateUI(fn func()) {
+	if fn != nil {
+		q.pending <- fn
+	}
+}
+
+func drainChatHostUI(t *testing.T, q *queuedChatHost, cond func() bool) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for !cond() {
+		select {
+		case fn := <-q.pending:
+			fn()
+		case <-deadline:
+			t.Fatal("timed out waiting for queued chat UI callback")
+		}
+	}
+}
+
+func drainAllPendingChatUI(q *queuedChatHost) {
+	for {
+		select {
+		case fn := <-q.pending:
+			fn()
+		default:
+			return
+		}
+	}
+}
+
+func TestArenaClearDropsInFlightStreamAndCompletionCallbacks(t *testing.T) {
+	prevLocale := i18n.Active()
+	defer i18n.SetActive(prevLocale)
+	i18n.SetActive("en")
+
+	h := &queuedChatHost{fakeHost: newFakeHost(t, false), pending: make(chan func(), 64)}
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer func() { _ = m.Shutdown(context.Background()) }()
+
+	startedCh := make(chan struct{})
+	canceledCh := make(chan struct{})
+	runnerDoneCh := make(chan struct{})
+
+	m.runArenaFn = func(
+		ctx context.Context,
+		cols []chatarena.ArenaColumn,
+		_ []chatarena.ArenaMessage,
+		onDelta func(colID, chunk string),
+		onDone func(resp chatarena.ArenaResponse),
+	) []chatarena.ArenaResponse {
+		defer close(runnerDoneCh)
+		onDelta(cols[0].ID, "partial response before clear")
+		onDelta(cols[1].ID, "second column partial")
+		close(startedCh)
+
+		<-ctx.Done()
+		close(canceledCh)
+
+		// 模拟取消后仍有迟到 chunk、带部分正文的完成回调与错误回调陆续抵达
+		onDelta(cols[0].ID, " + late chunk after clear")
+		onDone(chatarena.ArenaResponse{
+			ColumnID: cols[0].ID,
+			Content:  "partial response before clear + late chunk after clear",
+			Canceled: true,
+			Error:    context.Canceled.Error(),
+			Done:     true,
+		})
+		onDone(chatarena.ArenaResponse{
+			ColumnID: cols[1].ID,
+			Content:  "second column partial",
+			Error:    "upstream stream aborted",
+			Done:     true,
+		})
+		return nil
+	}
+
+	m.state.PromptDraft = "Compare architectures"
+	m.startArenaComparison()
+	oldSeq := m.state.RunSeq
+	if oldSeq == 0 || !m.state.Running {
+		t.Fatalf("expected active arena run, seq=%d running=%v", oldSeq, m.state.Running)
+	}
+
+	<-startedCh
+	// 先放行一次常规流式刷帧，确认已有部分内容进入对话区
+	drainChatHostUI(t, h, func() bool {
+		return m.state.Columns[0].Content != ""
+	})
+
+	// 生成进行中点击「清空对话」
+	m.clearArenaConversation()
+	if m.state.RunSeq <= oldSeq {
+		t.Fatalf("clearArenaConversation must increment RunSeq: old=%d cur=%d", oldSeq, m.state.RunSeq)
+	}
+	if m.state.Running || len(m.state.History) != 0 || m.state.LastPrompt != "" || m.state.PromptDraft != "" {
+		t.Fatalf("clearArenaConversation left stale conversation state: running=%v history=%d lastPrompt=%q", m.state.Running, len(m.state.History), m.state.LastPrompt)
+	}
+
+	select {
+	case <-canceledCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("clearArenaConversation did not cancel in-flight context")
+	}
+	select {
+	case <-runnerDoneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight runner did not exit after clear")
+	}
+
+	// 额外直接注入旧 seq 的流式/完成/演示回调，然后排空全部 UI 队列
+	m.applyArenaStreamFlush(oldSeq, []colStreamSnapshot{{colID: m.state.Columns[0].ID, content: "stale flush"}})
+	m.applyDemoArenaChunk(oldSeq, m.state.Columns[0].ID, "stale demo chunk", 12)
+	m.finishDemoArenaCol(oldSeq, m.state.Columns[0].ID, "stale demo finish", 12, 34, 10, 5, true)
+	time.Sleep(40 * time.Millisecond)
+	drainAllPendingChatUI(h)
+
+	if m.state.Running || len(m.state.History) != 0 || m.state.LastPrompt != "" {
+		t.Fatalf("stale callbacks polluted cleared arena header/history: running=%v history=%d lastPrompt=%q", m.state.Running, len(m.state.History), m.state.LastPrompt)
+	}
+	for i, col := range m.state.Columns {
+		if col.Running || col.Status != "idle" || col.Content != "" || col.Error != "" {
+			t.Fatalf("stale callback wrote back to cleared column[%d]: status=%q content=%q err=%q running=%v", i, col.Status, col.Content, col.Error, col.Running)
+		}
+	}
+}
+
+func TestArenaStopPreservesGeneratedContent(t *testing.T) {
+	prevLocale := i18n.Active()
+	defer i18n.SetActive(prevLocale)
+	i18n.SetActive("en")
+
+	h := &queuedChatHost{fakeHost: newFakeHost(t, false), pending: make(chan func(), 64)}
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer func() { _ = m.Shutdown(context.Background()) }()
+
+	startedCh := make(chan struct{})
+	runnerDoneCh := make(chan struct{})
+
+	m.runArenaFn = func(
+		ctx context.Context,
+		cols []chatarena.ArenaColumn,
+		_ []chatarena.ArenaMessage,
+		onDelta func(colID, chunk string),
+		onDone func(resp chatarena.ArenaResponse),
+	) []chatarena.ArenaResponse {
+		defer close(runnerDoneCh)
+		onDelta(cols[0].ID, "kept text col0")
+		onDelta(cols[1].ID, "kept text col1")
+		close(startedCh)
+		<-ctx.Done()
+
+		// 模拟第 0 列取消回调返回空 Content（绝不可清空已有正文），第 1 列返回完整截断正文
+		onDone(chatarena.ArenaResponse{
+			ColumnID: cols[0].ID,
+			Content:  "",
+			Canceled: true,
+			Error:    context.Canceled.Error(),
+			Done:     true,
+		})
+		onDone(chatarena.ArenaResponse{
+			ColumnID: cols[1].ID,
+			Content:  "kept text col1 + final token",
+			Canceled: true,
+			Error:    context.Canceled.Error(),
+			Done:     true,
+		})
+		return nil
+	}
+
+	m.state.PromptDraft = "Draft response then stop"
+	m.startArenaComparison()
+	seqBeforeStop := m.state.RunSeq
+	<-startedCh
+	drainChatHostUI(t, h, func() bool {
+		return m.state.Columns[0].Content == "kept text col0" && m.state.Columns[1].Content == "kept text col1"
+	})
+
+	// 点击「停止生成」：取消上下文并保留已生成正文
+	m.stopArenaComparison()
+	if m.state.RunSeq != seqBeforeStop {
+		t.Fatalf("stopArenaComparison should not discard same-run completion metrics: before=%d after=%d", seqBeforeStop, m.state.RunSeq)
+	}
+	if m.state.Running {
+		t.Fatal("expected Running=false immediately after stopArenaComparison")
+	}
+	if m.state.Columns[0].Content != "kept text col0" || m.state.Columns[0].Status != "canceled" {
+		t.Fatalf("stop did not preserve col0 generated text: content=%q status=%q", m.state.Columns[0].Content, m.state.Columns[0].Status)
+	}
+
+	select {
+	case <-runnerDoneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runner did not stop after stopArenaComparison")
+	}
+	time.Sleep(40 * time.Millisecond)
+	drainAllPendingChatUI(h)
+
+	if m.state.Columns[0].Content != "kept text col0" || m.state.Columns[0].Status != "canceled" {
+		t.Fatalf("col0 content lost after cancel completion: content=%q status=%q", m.state.Columns[0].Content, m.state.Columns[0].Status)
+	}
+	if m.state.Columns[1].Content != "kept text col1 + final token" || m.state.Columns[1].Status != "canceled" {
+		t.Fatalf("col1 content mismatch after cancel completion: content=%q status=%q", m.state.Columns[1].Content, m.state.Columns[1].Status)
+	}
+	if m.state.LastPrompt != "Draft response then stop" || len(m.state.History) == 0 {
+		t.Fatalf("stop should preserve conversation prompt/history, got prompt=%q history=%d", m.state.LastPrompt, len(m.state.History))
+	}
+}

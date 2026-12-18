@@ -696,3 +696,98 @@ func TestStripVTSequencesAndCleanPreviewNoGarbledEscapeText(t *testing.T) {
 		t.Fatalf("SanitizeTerminalTitle unexpected: %q", got)
 	}
 }
+
+func TestMergeWTFragmentProfilesDeduplicatesWSLAndRespectsHidden(t *testing.T) {
+	settingsJSON := `{
+		"profiles": {
+			"list": [
+				{
+					"guid": "{d8e96812-b789-5068-a5ae-10b2fb53e95f}",
+					"name": "Ubuntu 24.04.1 LTS",
+					"source": "CanonicalGroupLimited.Ubuntu24.04LTS_79rhkp1fndgsc",
+					"commandline": "wsl.exe -d Ubuntu-24.04"
+				},
+				{
+					"guid": "{4ff56d04-d9cf-57ea-bae2-ad396374e7e3}",
+					"name": "Ubuntu 22.04.5 LTS",
+					"source": "CanonicalGroupLimited.Ubuntu22.04LTS_79rhkp1fndgsc",
+					"commandline": "wsl.exe -d Ubuntu-22.04"
+				},
+				{
+					"guid": "{0677abbc-9e1e-577d-a051-eff6d3a56ae2}",
+					"name": "Ubuntu-24.04",
+					"source": "Microsoft.WSL"
+				},
+				{
+					"guid": "{5dd5868d-2f6f-53f9-8ceb-65af79aef6e2}",
+					"name": "Ubuntu-22.04",
+					"source": "Microsoft.WSL"
+				},
+				{
+					"guid": "{11111111-1111-1111-1111-111111111111}",
+					"name": "Debian",
+					"source": "Microsoft.WSL",
+					"hidden": true
+				},
+				{
+					"guid": "{22222222-2222-2222-2222-222222222222}",
+					"name": "docker-desktop",
+					"source": "Microsoft.WSL"
+				}
+			]
+		}
+	}`
+	base, meta, err := ParseWindowsTerminalSettings(settingsJSON, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("ParseWindowsTerminalSettings failed: %v", err)
+	}
+	if len(base) != 2 {
+		t.Fatalf("expected 2 deduplicated WSL profiles from settings.json, got %d: %+v", len(base), base)
+	}
+
+	fragU24 := `{
+		"profiles": [
+			{
+				"guid": "{0677abbc-9e1e-577d-a051-eff6d3a56ae2}",
+				"name": "Ubuntu-24.04",
+				"commandline": "C:\\Windows\\system32\\wsl.exe --distribution-id {62660f89-fad8-4056-921f-d85e4da18433}",
+				"startingDirectory": "~"
+			}
+		]
+	}`
+	fragU22 := `{
+		"profiles": [
+			{
+				"guid": "{5dd5868d-2f6f-53f9-8ceb-65af79aef6e2}",
+				"name": "Ubuntu-22.04",
+				"commandline": "C:\\Windows\\system32\\wsl.exe --distribution-id {1739e594-92e0-4abc-b717-9215abf2fa4e}",
+				"startingDirectory": "~"
+			}
+		]
+	}`
+	fragHiddenDebian := `{
+		"profiles": [
+			{
+				"guid": "{11111111-1111-1111-1111-111111111111}",
+				"name": "Debian",
+				"commandline": "C:\\Windows\\system32\\wsl.exe --distribution-id {33333333-3333-3333-3333-333333333333}"
+			}
+		]
+	}`
+	var frags []Profile
+	for _, raw := range []string{fragU24, fragU22, fragHiddenDebian} {
+		fps, _, _, perr := ParseWTFragmentJSON(raw, "Microsoft.WSL")
+		if perr != nil {
+			t.Fatalf("ParseWTFragmentJSON failed: %v", perr)
+		}
+		frags = append(frags, fps...)
+	}
+
+	merged := MergeWTFragmentProfiles(base, meta.HiddenGUIDs, frags, nil)
+	if len(merged) != 2 {
+		t.Fatalf("expected exactly 2 unique WSL profiles after fragment merge (no 4x duplicate and no hidden resurrection), got %d: %+v", len(merged), merged)
+	}
+	if merged[0].Distro != "Ubuntu-24.04" || merged[1].Distro != "Ubuntu-22.04" {
+		t.Fatalf("unexpected merged WSL distros: %+v", merged)
+	}
+}

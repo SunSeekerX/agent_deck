@@ -24,6 +24,7 @@ const (
 // GatewayLogRecord 描述写入 DuckDB 分析层的单条代理网关请求流水
 type GatewayLogRecord struct {
 	ID               int64
+	EventID          string
 	ResponseID       string
 	Timestamp        int64
 	AgentID          string
@@ -251,6 +252,13 @@ func (a *AnalyticsDB) migrate() error {
 			schema_version INTEGER NOT NULL,
 			next_slot INTEGER NOT NULL
 		);`,
+		`CREATE TABLE IF NOT EXISTS gateway_log_dedup (
+			event_id VARCHAR PRIMARY KEY,
+			timestamp_ms BIGINT
+		);`,
+		`CREATE TABLE IF NOT EXISTS gateway_archived_event_ids (event_id VARCHAR PRIMARY KEY);`,
+		`CREATE VIEW IF NOT EXISTS gateway_seen_events AS
+			SELECT event_id FROM gateway_log_dedup UNION ALL SELECT event_id FROM gateway_archived_event_ids;`,
 		`CREATE TABLE IF NOT EXISTS ssh_host_metrics (
 			timestamp_ms BIGINT NOT NULL,
 			host_id VARCHAR NOT NULL,
@@ -394,6 +402,17 @@ func (a *AnalyticsDB) AppendGatewayLog(row GatewayLogRecord) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if row.EventID != "" {
+		var exists int
+		derr := tx.QueryRow(`SELECT 1 FROM gateway_seen_events WHERE event_id = ?`, row.EventID).Scan(&exists)
+		if derr == nil {
+			return nil
+		}
+		if !errors.Is(derr, sql.ErrNoRows) {
+			return derr
+		}
+	}
+
 	var insertedID int64
 	if err := tx.QueryRow(`
 		INSERT INTO gateway_request_logs (
@@ -448,6 +467,14 @@ func (a *AnalyticsDB) AppendGatewayLog(row GatewayLogRecord) error {
 	if _, err := tx.Exec(`UPDATE gateway_recent_state SET next_slot = ? WHERE id = 1`, nextSlot); err != nil {
 		return err
 	}
+	if row.EventID != "" {
+		if _, err := tx.Exec(
+			`INSERT INTO gateway_log_dedup (event_id, timestamp_ms) VALUES (?, ?) ON CONFLICT (event_id) DO NOTHING`,
+			row.EventID, row.Timestamp,
+		); err != nil {
+			return err
+		}
+	}
 
 	if err := tx.Commit(); err != nil {
 		return err
@@ -483,13 +510,7 @@ type recentLatencyEntry struct {
 	latencyMs   int64
 }
 
-// AppendGatewayLogsBatch 在单个 DuckDB 事务内批量写入多条网关流水并同步聚合小时表与延迟环，显著降低大批量写入开销。
-func (a *AnalyticsDB) AppendGatewayLogsBatch(rows []GatewayLogRecord) error {
-	if a == nil || len(rows) == 0 {
-		return nil
-	}
-
-	nowMs := time.Now().UnixMilli()
+func buildGatewayBatchAgg(rows []GatewayLogRecord, nowMs int64) ([]int64, map[hourlyAggKey]*hourlyAggDelta, []hourlyAggKey) {
 	timestamps := make([]int64, len(rows))
 	hourlyCap := min(len(rows), 32)
 	hourlyMap := make(map[hourlyAggKey]*hourlyAggDelta, hourlyCap)
@@ -530,6 +551,52 @@ func (a *AnalyticsDB) AppendGatewayLogsBatch(rows []GatewayLogRecord) error {
 		delta.reasoningTokens += row.ReasoningTokens
 		delta.totalLatencyMs += row.LatencyMs
 	}
+	return timestamps, hourlyMap, hourlyKeys
+}
+
+// AppendGatewayLogsBatch 在单个 DuckDB 事务内批量写入多条网关流水并同步聚合小时表与延迟环，显著降低大批量写入开销。
+// 当批次中包含非空 EventID 时，在同一事务内对 gateway_log_dedup 执行批内及跨重启幂等去重，杜绝重放重复记账；
+// 若批次全部 EventID 为空，走零开销快路径避免额外查询。
+func (a *AnalyticsDB) AppendGatewayLogsBatch(rows []GatewayLogRecord) error {
+	if a == nil || len(rows) == 0 {
+		return nil
+	}
+
+	hasEventID := false
+	for i := range rows {
+		if rows[i].EventID != "" {
+			hasEventID = true
+			break
+		}
+	}
+
+	nowMs := time.Now().UnixMilli()
+	var (
+		activeRows []GatewayLogRecord
+		uniqueIDs  []string
+		timestamps []int64
+		hourlyMap  map[hourlyAggKey]*hourlyAggDelta
+		hourlyKeys []hourlyAggKey
+	)
+	if !hasEventID {
+		activeRows = rows
+		timestamps, hourlyMap, hourlyKeys = buildGatewayBatchAgg(activeRows, nowMs)
+	} else {
+		seen := make(map[string]struct{}, len(rows))
+		activeRows = make([]GatewayLogRecord, 0, len(rows))
+		uniqueIDs = make([]string, 0, len(rows))
+		for i := range rows {
+			id := rows[i].EventID
+			if id != "" {
+				if _, dup := seen[id]; dup {
+					continue
+				}
+				seen[id] = struct{}{}
+				uniqueIDs = append(uniqueIDs, id)
+			}
+			activeRows = append(activeRows, rows[i])
+		}
+	}
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -547,21 +614,80 @@ func (a *AnalyticsDB) AppendGatewayLogsBatch(rows []GatewayLogRecord) error {
 		logBatchChunkSize     = 250
 		hourlyBatchChunkSize  = 250
 		latencyBatchChunkSize = 250
+		dedupLookupChunkSize  = 500
+		dedupInsertChunkSize  = 250
 		logRowTuple           = "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 		hourlyRowTuple        = "(?,?,?,?,?,?,?,?,?,?,?,?)"
 		latRowTuple           = "(?,?,?,?)"
 	)
 
-	startLatIdx := len(rows) - recentLatencyWindowSize
+	if len(uniqueIDs) > 0 {
+		var existing map[string]struct{}
+		for start := 0; start < len(uniqueIDs); start += dedupLookupChunkSize {
+			end := min(start+dedupLookupChunkSize, len(uniqueIDs))
+			chunk := uniqueIDs[start:end]
+			var sb strings.Builder
+			sb.Grow(64 + len(chunk)*2)
+			sb.WriteString(`SELECT event_id FROM gateway_seen_events WHERE event_id IN (`)
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				sb.WriteByte('?')
+				args[i] = id
+			}
+			sb.WriteByte(')')
+			r, qerr := tx.Query(sb.String(), args...)
+			if qerr != nil {
+				return qerr
+			}
+			for r.Next() {
+				var foundID string
+				if serr := r.Scan(&foundID); serr != nil {
+					_ = r.Close()
+					return serr
+				}
+				if existing == nil {
+					existing = make(map[string]struct{}, len(chunk))
+				}
+				existing[foundID] = struct{}{}
+			}
+			rErr := r.Err()
+			_ = r.Close()
+			if rErr != nil {
+				return rErr
+			}
+		}
+		if len(existing) > 0 {
+			filtered := make([]GatewayLogRecord, 0, len(activeRows))
+			for i := range activeRows {
+				id := activeRows[i].EventID
+				if id != "" {
+					if _, dup := existing[id]; dup {
+						continue
+					}
+				}
+				filtered = append(filtered, activeRows[i])
+			}
+			activeRows = filtered
+			if len(activeRows) == 0 {
+				return nil
+			}
+		}
+		timestamps, hourlyMap, hourlyKeys = buildGatewayBatchAgg(activeRows, nowMs)
+	}
+
+	startLatIdx := len(activeRows) - recentLatencyWindowSize
 	if startLatIdx < 0 {
 		startLatIdx = 0
 	}
 	baseSlot := a.recentNextSlot
-	recentEntries := make([]recentLatencyEntry, 0, len(rows)-startLatIdx)
+	recentEntries := make([]recentLatencyEntry, 0, len(activeRows)-startLatIdx)
 
 	// 1. 分块多行 INSERT 写入 gateway_request_logs；仅对落入最近 2000 延迟环尾部的分块请求 RETURNING id
-	for start := 0; start < len(rows); start += logBatchChunkSize {
-		end := min(start+logBatchChunkSize, len(rows))
+	for start := 0; start < len(activeRows); start += logBatchChunkSize {
+		end := min(start+logBatchChunkSize, len(activeRows))
 		chunkLen := end - start
 		needIDs := end > startLatIdx
 
@@ -579,7 +705,7 @@ func (a *AnalyticsDB) AppendGatewayLogsBatch(rows []GatewayLogRecord) error {
 				sb.WriteByte(',')
 			}
 			sb.WriteString(logRowTuple)
-			row := &rows[i]
+			row := &activeRows[i]
 			args = append(args,
 				timestamps[i], row.AgentID, row.RouteMode, row.SourceProtocol, row.TargetProtocol,
 				row.UpstreamName, row.RequestModel, row.UpstreamModel, row.StatusCode, row.LatencyMs,
@@ -605,7 +731,7 @@ func (a *AnalyticsDB) AppendGatewayLogsBatch(rows []GatewayLogRecord) error {
 						slot:        (baseSlot + idx) % recentLatencyWindowSize,
 						id:          insertedID,
 						timestampMs: timestamps[idx],
-						latencyMs:   rows[idx].LatencyMs,
+						latencyMs:   activeRows[idx].LatencyMs,
 					})
 				}
 				idx++
@@ -692,7 +818,43 @@ func (a *AnalyticsDB) AppendGatewayLogsBatch(rows []GatewayLogRecord) error {
 		}
 	}
 
-	nextSlot := (baseSlot + len(rows)) % recentLatencyWindowSize
+	// 4. 在同一事务内固化新入库记录的 EventID，保证崩溃重启续排绝对幂等
+	if hasEventID {
+		type dedupEntry struct {
+			eventID     string
+			timestampMs int64
+		}
+		dedupEntries := make([]dedupEntry, 0, len(activeRows))
+		for i := range activeRows {
+			if activeRows[i].EventID != "" {
+				dedupEntries = append(dedupEntries, dedupEntry{
+					eventID:     activeRows[i].EventID,
+					timestampMs: timestamps[i],
+				})
+			}
+		}
+		for start := 0; start < len(dedupEntries); start += dedupInsertChunkSize {
+			end := min(start+dedupInsertChunkSize, len(dedupEntries))
+			chunkLen := end - start
+			var sb strings.Builder
+			sb.Grow(96 + chunkLen*6)
+			sb.WriteString(`INSERT INTO gateway_log_dedup (event_id, timestamp_ms) VALUES `)
+			args := make([]any, 0, chunkLen*2)
+			for i := start; i < end; i++ {
+				if i > start {
+					sb.WriteByte(',')
+				}
+				sb.WriteString(`(?,?)`)
+				args = append(args, dedupEntries[i].eventID, dedupEntries[i].timestampMs)
+			}
+			sb.WriteString(` ON CONFLICT (event_id) DO NOTHING`)
+			if _, err := tx.Exec(sb.String(), args...); err != nil {
+				return err
+			}
+		}
+	}
+
+	nextSlot := (baseSlot + len(activeRows)) % recentLatencyWindowSize
 	if _, err := tx.Exec(`UPDATE gateway_recent_state SET next_slot = ? WHERE id = 1`, nextSlot); err != nil {
 		return err
 	}
@@ -1309,6 +1471,29 @@ func (a *AnalyticsDB) ArchiveColdDataToParquet(olderThanDays int) (ArchiveResult
 		}
 		res.GatewayRowsArchived = gwCnt
 		res.Files = append(res.Files, outPath)
+	}
+
+	// A replay can predate the retention window. Keep exact IDs without the
+	// timestamp after archiving, so a lost queue ACK cannot bill a second time.
+	dedupCutoffMs := cutoffMs
+	recentDedupGuardMs := time.Now().Add(-24 * time.Hour).UnixMilli()
+	if dedupCutoffMs > recentDedupGuardMs {
+		dedupCutoffMs = recentDedupGuardMs
+	}
+	tx, err := a.db.Begin()
+	if err != nil {
+		return res, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO gateway_archived_event_ids (event_id)
+		SELECT event_id FROM gateway_log_dedup WHERE timestamp_ms <= ? ON CONFLICT DO NOTHING`, dedupCutoffMs); err != nil {
+		return res, err
+	}
+	if _, err := tx.Exec(`DELETE FROM gateway_log_dedup WHERE timestamp_ms <= ?`, dedupCutoffMs); err != nil {
+		return res, err
+	}
+	if err := tx.Commit(); err != nil {
+		return res, err
 	}
 
 	var sshCnt int64

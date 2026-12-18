@@ -48,6 +48,27 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 						{ToolID: "git", Label: "Git", Optional: true, Reason: "推荐安装以支持仓库级上下文与补丁回退"},
 					},
 				},
+				{
+					ID:         "ps1",
+					Label:      "PowerShell 独立安装脚本 (Windows)",
+					Platform:   "windows",
+					Command:    "irm https://chatgpt.com/codex/install.ps1 | iex",
+					UpgradeCmd: "irm https://chatgpt.com/codex/install.ps1 | iex",
+					VerifyCmd:  "codex --version",
+					Notes:      "OpenAI 官方独立发布包，免 Node.js 运行时，安装到 %LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin",
+				},
+				{
+					ID:         "sh",
+					Label:      "Shell 独立安装脚本 (WSL / Linux)",
+					Platform:   "unix",
+					Command:    "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+					UpgradeCmd: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+					VerifyCmd:  "codex --version",
+					Notes:      "OpenAI 官方独立发布包，免 Node.js 运行时，安装到 ~/.codex/packages/standalone 并链接至 ~/.local/bin",
+					Requires: []ToolRequirement{
+						{ToolID: "curl", Label: "curl", Reason: "下载官方独立安装脚本"},
+					},
+				},
 			},
 		},
 	},
@@ -482,6 +503,27 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 						{ToolID: "npm", Label: "npm 包管理器", Reason: "安装 @oh-my-pi/pi-coding-agent"},
 					},
 				},
+				{
+					ID:         "ps1",
+					Label:      "PowerShell 原生脚本 (Windows)",
+					Platform:   "windows",
+					Command:    "irm https://omp.sh/install.ps1 | iex",
+					UpgradeCmd: "irm https://omp.sh/install.ps1 | iex",
+					VerifyCmd:  "omp --version",
+					Notes:      "未安装 Bun 时自动拉取官方预编译原生二进制至 %LOCALAPPDATA%\\omp",
+				},
+				{
+					ID:         "sh",
+					Label:      "Shell 原生脚本 (WSL / Linux)",
+					Platform:   "unix",
+					Command:    "curl -fsSL https://omp.sh/install | sh",
+					UpgradeCmd: "curl -fsSL https://omp.sh/install | sh",
+					VerifyCmd:  "omp --version",
+					Notes:      "未安装 Bun 时自动拉取官方预编译原生二进制至 ~/.local/bin/omp",
+					Requires: []ToolRequirement{
+						{ToolID: "curl", Label: "curl", Reason: "下载官方安装脚本"},
+					},
+				},
 			},
 		},
 	},
@@ -666,8 +708,31 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 	"antigravity_cli": {
 		DocsURL: "https://antigravity.google",
 		Install: &InstallSpec{
-			Summary: "通过 Antigravity 官方安装包获取 agy CLI，已安装后内置 agy update 自更新",
+			Summary: "支持通过官方 PowerShell / Shell 脚本安装 agy CLI，已安装后内置 agy update 自更新",
 			Methods: []InstallMethod{
+				{
+					ID:          "ps1",
+					Label:       "PowerShell 官方脚本 (Windows)",
+					Platform:    "windows",
+					Command:     "irm https://antigravity.google/cli/install.ps1 | iex",
+					UpgradeCmd:  "agy update",
+					VerifyCmd:   "agy --version",
+					Recommended: true,
+					Notes:       "安装官方原生二进制并自动配置 PATH，后续可直接执行 agy update 自更新",
+				},
+				{
+					ID:          "sh",
+					Label:       "Shell 官方脚本 (WSL / Linux)",
+					Platform:    "unix",
+					Command:     "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+					UpgradeCmd:  "agy update",
+					VerifyCmd:   "agy --version",
+					Recommended: true,
+					Notes:       "安装至 ~/.local/bin/agy，后续可直接执行 agy update 自更新",
+					Requires: []ToolRequirement{
+						{ToolID: "curl", Label: "curl", Reason: "下载官方 agy 安装脚本"},
+					},
+				},
 				{
 					ID:          "download",
 					Label:       "官网获取 Antigravity CLI (agy)",
@@ -675,7 +740,6 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 					UpgradeCmd:  "agy update",
 					VerifyCmd:   "agy --version",
 					DownloadURL: "https://antigravity.google",
-					Recommended: true,
 					Notes:       "已安装 agy 后可直接执行 agy update 自动升级至官方最新清单版本",
 				},
 			},
@@ -709,7 +773,7 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 	"cline": {
 		DocsURL: "https://docs.cline.bot",
 		Install: &InstallSpec{
-			Summary: "在 VS Code 扩展市场安装 saoudrizwan.claude-dev，或通过 npm 安装 Cline CLI",
+			Summary: "在 VS Code 扩展市场安装 Cline 扩展 (saoudrizwan.claude-dev)",
 			Methods: []InstallMethod{
 				{
 					ID:          "download",
@@ -717,17 +781,6 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 					Platform:    "all",
 					DownloadURL: "https://marketplace.visualstudio.com/items?itemName=saoudrizwan.claude-dev",
 					Recommended: true,
-				},
-				{
-					ID:        "npm",
-					Label:     "npm 全局安装 Cline CLI",
-					Platform:  "all",
-					Command:   "npm install -g cline",
-					VerifyCmd: "cline --version",
-					Requires: []ToolRequirement{
-						{ToolID: "node", Label: "Node.js (>= 18)", MinVersion: "18.0.0", Reason: "运行 Cline CLI"},
-						{ToolID: "npm", Label: "npm 包管理器", Reason: "安装 cline CLI"},
-					},
 				},
 			},
 		},
@@ -832,14 +885,46 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 	"mcode": {
 		DocsURL: "https://www.minimaxi.com",
 		Install: &InstallSpec{
-			Summary: "访问 MiniMax 官网获取 MCode 客户端与文档",
+			Summary: "支持通过 MiniMax 官方脚本或 npm 全局安装 @minimax-ai/code",
 			Methods: []InstallMethod{
+				{
+					ID:          "ps1",
+					Label:       "PowerShell 官方脚本 (Windows)",
+					Platform:    "windows",
+					Command:     "irm https://filecdn.minimax.chat/public/install.ps1 | iex",
+					UpgradeCmd:  "irm https://filecdn.minimax.chat/public/install.ps1 | iex",
+					VerifyCmd:   "mcode --version",
+					Recommended: true,
+				},
+				{
+					ID:          "sh",
+					Label:       "Shell 官方脚本 (WSL / Linux)",
+					Platform:    "unix",
+					Command:     "curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash",
+					UpgradeCmd:  "curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash",
+					VerifyCmd:   "mcode --version",
+					Recommended: true,
+					Requires: []ToolRequirement{
+						{ToolID: "curl", Label: "curl", Reason: "下载 MiniMax Code 官方安装脚本"},
+					},
+				},
+				{
+					ID:         "npm",
+					Label:      "npm 全局安装 (@minimax-ai/code)",
+					Platform:   "all",
+					Command:    `npm install -g @minimax-ai/code@latest --ignore-scripts=false --include=optional "--allow-scripts=@minimax-ai/code,better-sqlite3"`,
+					UpgradeCmd: `npm install -g @minimax-ai/code@latest --ignore-scripts=false --include=optional "--allow-scripts=@minimax-ai/code,better-sqlite3"`,
+					VerifyCmd:  "mcode --version",
+					Requires: []ToolRequirement{
+						{ToolID: "node", Label: "Node.js (>= 20)", MinVersion: "20.0.0", Reason: "运行 @minimax-ai/code"},
+						{ToolID: "npm", Label: "npm 包管理器", Reason: "安装 @minimax-ai/code"},
+					},
+				},
 				{
 					ID:          "download",
 					Label:       "访问 MiniMax 官网",
 					Platform:    "all",
 					DownloadURL: "https://www.minimaxi.com",
-					Recommended: true,
 				},
 			},
 		},
@@ -847,14 +932,26 @@ var builtinInstallMeta = map[string]agentExtraMeta{
 	"dsh": {
 		DocsURL: "https://github.com/deepseek-ai/deepseek-harness",
 		Install: &InstallSpec{
-			Summary: "参考 DeepSeek Harness 开源仓库指引安装与运行",
+			Summary: "支持通过 npm 全局安装 @deepseek-ai/dsh 或参考开源仓库指引安装",
 			Methods: []InstallMethod{
+				{
+					ID:          "npm",
+					Label:       "npm 全局安装 (@deepseek-ai/dsh)",
+					Platform:    "all",
+					Command:     "npm install -g @deepseek-ai/dsh@latest --engine-strict",
+					UpgradeCmd:  "npm install -g @deepseek-ai/dsh@latest --engine-strict",
+					VerifyCmd:   "dsh --version",
+					Recommended: true,
+					Requires: []ToolRequirement{
+						{ToolID: "node", Label: "Node.js (>= 22)", MinVersion: "22.0.0", Reason: "DeepSeek Harness 运行时依赖"},
+						{ToolID: "npm", Label: "npm 包管理器", Reason: "安装 @deepseek-ai/dsh"},
+					},
+				},
 				{
 					ID:          "download",
 					Label:       "查看 GitHub 安装指引",
 					Platform:    "all",
 					DownloadURL: "https://github.com/deepseek-ai/deepseek-harness",
-					Recommended: true,
 				},
 			},
 		},

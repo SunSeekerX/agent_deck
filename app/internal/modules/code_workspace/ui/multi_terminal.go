@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"agent_deck/internal/core/telemetry"
 	"agent_deck/internal/core/uikit"
 	termkit "agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/drivers/terminal/native"
 	"agent_deck/internal/kit/fuzzy"
 	"agent_deck/internal/kit/i18n"
 	codews "agent_deck/internal/modules/code_workspace"
@@ -354,7 +356,7 @@ func (m *Module) totalEmbeddedPaneCount() int {
 func (m *Module) lazyStandbySessionCount(folderID string) int {
 	cnt := 0
 	for _, s := range m.term.Sessions {
-		if s == nil || !s.isLazyStandby() {
+		if s == nil || !s.isLazyStandby() || !m.sessionBelongsToActiveWorkspace(s) {
 			continue
 		}
 		if folderID != "" && !m.sessionBelongsToFolderID(s, folderID) {
@@ -373,14 +375,92 @@ func (s *embeddedTermSession) isLazyStandby() bool {
 	return ap != nil && ap.LazyPending && ap.Term == nil
 }
 
-func (m *Module) captureSavedWorkspaceTerminals() []codews.PersistedWorkspaceTerm {
-	if m.isDemo() || m.cfg().Terminal.NormalizedSessionRestoreMode() == "off" {
-		return nil
+// savedDockBottomPaneOrder 将悬浮窗插回仍存活的原相邻窗格旁，保留当前底坞成员的相对顺序。
+func savedDockBottomPaneOrder(paneIDs []string, tearOuts []*wsTearOutEntry) []string {
+	if len(tearOuts) == 0 {
+		return paneIDs
 	}
-	if len(m.term.Sessions) == 0 && len(m.term.TearOutWindows) == 0 {
-		return nil
+	order := append([]string(nil), paneIDs...)
+	pending := make(map[string]*wsTearOutEntry, len(tearOuts))
+	var original []string
+	for _, entry := range tearOuts {
+		pending[entry.Session.ID] = entry
+		if len(entry.OrigZoneOrder) > len(original) {
+			original = entry.OrigZoneOrder
+		}
+	}
+	entries := make([]*wsTearOutEntry, 0, len(tearOuts))
+	for _, sid := range original {
+		if entry := pending[sid]; entry != nil {
+			entries = append(entries, entry)
+			delete(pending, sid)
+		}
+	}
+	for _, entry := range tearOuts {
+		if pending[entry.Session.ID] != nil {
+			entries = append(entries, entry)
+			delete(pending, entry.Session.ID)
+		}
+	}
+	indexOf := func(ids []string, target string) int {
+		for i, id := range ids {
+			if id == target {
+				return i
+			}
+		}
+		return -1
+	}
+	for _, entry := range entries {
+		sid := entry.Session.ID
+		if indexOf(order, sid) >= 0 {
+			continue
+		}
+		insertAt := -1
+		reference := original
+		pos := indexOf(reference, sid)
+		if pos < 0 {
+			reference = entry.OrigZoneOrder
+			pos = indexOf(reference, sid)
+		}
+		if pos >= 0 {
+			for _, next := range reference[pos+1:] {
+				if insertAt = indexOf(order, next); insertAt >= 0 {
+					break
+				}
+			}
+			if insertAt < 0 {
+				for i := pos - 1; i >= 0; i-- {
+					if prev := indexOf(order, reference[i]); prev >= 0 {
+						insertAt = prev + 1
+						break
+					}
+				}
+			}
+		}
+		if insertAt < 0 {
+			insertAt = len(order)
+		}
+		order = append(order, "")
+		copy(order[insertAt+1:], order[insertAt:])
+		order[insertAt] = sid
+	}
+	return order
+}
+
+func (m *Module) captureSavedWorkspaceTerminals() []codews.PersistedWorkspaceTerm {
+	terms, _ := m.captureSavedWorkspaceTerminalsWithActive()
+	return terms
+}
+
+func (m *Module) captureSavedWorkspaceTerminalsWithActive() ([]codews.PersistedWorkspaceTerm, map[string]string) {
+	if m.isDemo() || m.cfg().Terminal.NormalizedSessionRestoreMode() == "off" {
+		return nil, nil
+	}
+	if len(m.term.Sessions) == 0 && len(m.term.TearOutWindows) == 0 && len(m.codeWS.UnassignedLegacyTerms) == 0 {
+		return nil, nil
 	}
 	includeContent := m.cfg().Terminal.NormalizedSessionRestoreMode() == "layout_and_content"
+	curWSKey := m.activeWorkspaceScopeKey()
 
 	canvasBySess := make(map[string]codews.CanvasWindow, len(m.codeWS.Data.Canvas.Windows))
 	for _, w := range m.codeWS.Data.Canvas.Windows {
@@ -388,7 +468,12 @@ func (m *Module) captureSavedWorkspaceTerminals() []codews.PersistedWorkspaceTer
 			canvasBySess[w.SessionID] = w
 		}
 	}
+	if m.codeWS.Data.LayoutMode == codews.LayoutDock {
+		m.ensureDockSynced()
+	}
+
 	dockZoneBySess := make(map[string]string, len(m.term.Sessions))
+	bgWSBySess := make(map[string]string)
 	for idx, st := range m.codeWS.DockTopStacks {
 		if st == nil {
 			continue
@@ -397,10 +482,82 @@ func (m *Module) captureSavedWorkspaceTerminals() []codews.PersistedWorkspaceTer
 			dockZoneBySess[sid] = fmt.Sprintf("top:%d", idx)
 		}
 	}
-	for sid, place := range m.codeWS.DockPlacement {
-		if place == "bottom" {
-			dockZoneBySess[sid] = "bottom"
+	for idx, z := range m.codeWS.DockBottomZones {
+		if z == nil || len(z.PaneIDs) == 0 {
+			continue
 		}
+		tag := fmt.Sprintf("bottom:%d", idx)
+		for _, sid := range z.PaneIDs {
+			dockZoneBySess[sid] = tag
+		}
+	}
+
+	bgKeys := make([]string, 0, len(m.codeWS.DockWorkspaceStates))
+	for k := range m.codeWS.DockWorkspaceStates {
+		if k != "" && k != curWSKey {
+			bgKeys = append(bgKeys, k)
+		}
+	}
+	sort.Strings(bgKeys)
+	for _, k := range bgKeys {
+		rt := m.codeWS.DockWorkspaceStates[k]
+		if rt == nil {
+			continue
+		}
+		for idx, st := range rt.TopStacks {
+			if st == nil {
+				continue
+			}
+			tag := fmt.Sprintf("top:%d", idx)
+			for _, sid := range st.Order {
+				bgWSBySess[sid] = k
+				if _, ok := dockZoneBySess[sid]; !ok {
+					dockZoneBySess[sid] = tag
+				}
+			}
+		}
+		for idx, z := range rt.BottomZones {
+			if z == nil || len(z.PaneIDs) == 0 {
+				continue
+			}
+			tag := fmt.Sprintf("bottom:%d", idx)
+			for _, sid := range z.PaneIDs {
+				bgWSBySess[sid] = k
+				if _, ok := dockZoneBySess[sid]; !ok {
+					dockZoneBySess[sid] = tag
+				}
+			}
+		}
+	}
+
+	for sid, place := range m.codeWS.DockPlacement {
+		if place == "bottom" || place == "top" {
+			if _, ok := dockZoneBySess[sid]; !ok {
+				dockZoneBySess[sid] = place
+			}
+		}
+	}
+
+	findAnySession := func(sid string) *embeddedTermSession {
+		if s := m.workspaceFindSessionByID(sid); s != nil {
+			return s
+		}
+		if entry := m.term.TearOutWindows[sid]; entry != nil {
+			return entry.Session
+		}
+		return nil
+	}
+	resolveSessionWSKey := func(s *embeddedTermSession) string {
+		if s == nil {
+			return ""
+		}
+		if wsKey := strings.TrimSpace(s.WorkspaceKey); wsKey != "" {
+			return wsKey
+		}
+		if bgKey := bgWSBySess[s.ID]; bgKey != "" {
+			return bgKey
+		}
+		return curWSKey
 	}
 
 	type saveTermItem struct {
@@ -408,26 +565,126 @@ func (m *Module) captureSavedWorkspaceTerminals() []codews.PersistedWorkspaceTer
 		dockZone string
 	}
 	candidates := make([]saveTermItem, 0, len(m.term.Sessions)+len(m.term.TearOutWindows))
-	for _, s := range m.term.Sessions {
-		if s == nil || s.IsService {
+	seen := make(map[string]bool, len(m.term.Sessions)+len(m.term.TearOutWindows))
+	addCandidate := func(s *embeddedTermSession, dz string) {
+		if s == nil || s.IsService || s.WorkspaceKey == legacyUnassignedWorkspaceKey || seen[s.ID] {
+			return
+		}
+		seen[s.ID] = true
+		candidates = append(candidates, saveTermItem{sess: s, dockZone: dz})
+	}
+	tearOutIDs := m.sortedWorkspaceTearOutIDs()
+	bottomTearOuts := make(map[string][]*wsTearOutEntry, len(tearOutIDs))
+	for _, tid := range tearOutIDs {
+		entry := m.term.TearOutWindows[tid]
+		if entry != nil && entry.Session != nil && !entry.Session.IsService && entry.OrigSide != "top" && entry.OrigZoneID != "" {
+			bottomTearOuts[entry.OrigZoneID] = append(bottomTearOuts[entry.OrigZoneID], entry)
+		}
+	}
+	addBottomZone := func(zoneID string, idx int, paneIDs []string) {
+		tag := fmt.Sprintf("bottom:%d", idx)
+		for _, sid := range savedDockBottomPaneOrder(paneIDs, bottomTearOuts[zoneID]) {
+			addCandidate(findAnySession(sid), tag)
+		}
+	}
+	for idx, st := range m.codeWS.DockTopStacks {
+		if st == nil {
 			continue
 		}
-		candidates = append(candidates, saveTermItem{sess: s, dockZone: dockZoneBySess[s.ID]})
+		tag := fmt.Sprintf("top:%d", idx)
+		for _, sid := range st.Order {
+			addCandidate(findAnySession(sid), tag)
+		}
 	}
-	for _, tid := range m.sortedWorkspaceTearOutIDs() {
+	for idx, z := range m.codeWS.DockBottomZones {
+		if z == nil {
+			continue
+		}
+		addBottomZone(z.ID, idx, z.PaneIDs)
+	}
+	for _, k := range bgKeys {
+		rt := m.codeWS.DockWorkspaceStates[k]
+		if rt == nil {
+			continue
+		}
+		for idx, st := range rt.TopStacks {
+			if st == nil {
+				continue
+			}
+			tag := fmt.Sprintf("top:%d", idx)
+			for _, sid := range st.Order {
+				addCandidate(findAnySession(sid), tag)
+			}
+		}
+		for idx, z := range rt.BottomZones {
+			if z == nil {
+				continue
+			}
+			addBottomZone(z.ID, idx, z.PaneIDs)
+		}
+	}
+	for _, s := range m.term.Sessions {
+		if s == nil {
+			continue
+		}
+		addCandidate(s, dockZoneBySess[s.ID])
+	}
+	nextBottomZoneIdx := len(m.codeWS.DockBottomZones)
+	for _, tid := range tearOutIDs {
 		entry := m.term.TearOutWindows[tid]
-		if entry == nil || entry.Session == nil || entry.Session.IsService {
+		if entry == nil || entry.Session == nil || entry.Session.IsService || seen[entry.Session.ID] {
 			continue
 		}
 		dz := "bottom"
 		if entry.OrigSide == "top" {
 			dz = "top:0"
+		} else if len(bottomTearOuts[entry.OrigZoneID]) >= 2 {
+			addBottomZone(entry.OrigZoneID, nextBottomZoneIdx, nil)
+			nextBottomZoneIdx++
+			continue
 		}
-		candidates = append(candidates, saveTermItem{sess: entry.Session, dockZone: dz})
+		addCandidate(entry.Session, dz)
 	}
 
-	activeID := firstNonEmpty(m.codeWS.ActiveTermID, m.term.ActiveSessionID)
-	out := make([]codews.PersistedWorkspaceTerm, 0, min(len(candidates), maxSavedWorkspaceTerms))
+	// 按工作区独立计算每个工作区的活跃终端 ID，杜绝切到空工作区 B 后把 A 的终端误标为 B 的活跃项。
+	activeByWS := make(map[string]string, len(bgKeys)+1)
+	if candID := firstNonEmpty(m.codeWS.ActiveTermID, m.term.ActiveSessionID); candID != "" {
+		if candSess := findAnySession(candID); candSess != nil && resolveSessionWSKey(candSess) == curWSKey {
+			activeByWS[curWSKey] = candID
+		}
+	}
+	if activeByWS[curWSKey] == "" && m.term.ActiveSessionID != "" {
+		if candSess := findAnySession(m.term.ActiveSessionID); candSess != nil && resolveSessionWSKey(candSess) == curWSKey {
+			activeByWS[curWSKey] = m.term.ActiveSessionID
+		}
+	}
+	for _, k := range bgKeys {
+		rt := m.codeWS.DockWorkspaceStates[k]
+		if rt == nil {
+			continue
+		}
+		pick := func(id string) bool {
+			if id == "" {
+				return false
+			}
+			if s := findAnySession(id); s != nil && resolveSessionWSKey(s) == k {
+				activeByWS[k] = id
+				return true
+			}
+			return false
+		}
+		if pick(rt.ActiveTermID) || pick(rt.FocusedBottomID) {
+			continue
+		}
+		for _, st := range rt.TopStacks {
+			if st != nil && pick(st.ActiveID) {
+				break
+			}
+		}
+	}
+
+	wsActiveOut := map[string]string{}
+	out := make([]codews.PersistedWorkspaceTerm, 0, min(len(candidates)+len(m.codeWS.UnassignedLegacyTerms), maxSavedWorkspaceTerms))
 	for _, item := range candidates {
 		s := item.sess
 		if len(out) >= maxSavedWorkspaceTerms {
@@ -437,50 +694,340 @@ func (m *Module) captureSavedWorkspaceTerminals() []codews.PersistedWorkspaceTer
 		if ap == nil {
 			continue
 		}
-		folderID := m.inferFolderIDForSession(s)
-		folderPath := m.folderPathByID(folderID)
-		if folderPath == "" {
-			folderPath = m.sessionFolderPath(s)
+		wsKey := resolveSessionWSKey(s)
+		var folderID, folderPath string
+		if wsKey == curWSKey {
+			folderID = m.inferFolderIDForSession(s)
+			folderPath = m.folderPathByID(folderID)
+			if folderPath == "" {
+				folderPath = m.sessionFolderPath(s)
+			}
+		} else {
+			folderID = firstNonEmpty(s.OriginFolderID, s.cachedOwnerFolderID, s.ProjectID)
+			folderPath = strings.TrimSpace(s.OriginFolderPath)
+			if folderPath == "" {
+				if d := strings.TrimSpace(ap.currentDir()); d != "" {
+					if strings.HasPrefix(d, "/") {
+						if win, ok := termkit.WSLToWindowsPath(d); ok {
+							folderPath = win
+						} else {
+							folderPath = d
+						}
+					} else {
+						folderPath = d
+					}
+				}
+			}
 		}
 		var tail []string
-		// 安全红线：提权窗格绝不持久化输出预览内容
+		var recentCmds []string
+		// 安全与恢复模式边界：
+		//   - 提权窗格绝不持久化输出预览内容与命令历史；
+		//   - 仅在 layout_and_content 模式（includeContent == true）下持久化 RecentCommands，
+		//     确保「仅恢复布局（layout）」模式零命令内容落盘。
 		if includeContent && !ap.Elevated {
+			if ap.LazyPending && len(ap.LazyHistory) > 0 {
+				recentCmds = termkit.SanitizeWindowCommands(ap.LazyHistory, termkit.MaxWindowCommandHistory)
+			} else if ap.CommandHistory != nil {
+				recentCmds = ap.CommandHistory.ExportSafeCommands(termkit.MaxWindowCommandHistory)
+			}
 			if ap.LazyPending && len(ap.LazyRestoreTail) > 0 {
 				tail = append([]string(nil), ap.LazyRestoreTail...)
 			} else {
 				tail = terminalTailPreviewLines(s, 24)
 			}
 		}
-		rec := codews.PersistedWorkspaceTerm{
-			SessionID:    s.ID,
-			FolderID:     folderID,
-			FolderPath:   folderPath,
-			WorkDir:      ap.currentDir(),
-			Title:        s.displayTitle(),
-			CustomTitle:  strings.TrimSpace(s.CustomTitle),
-			AgentID:      firstNonEmpty(s.AgentID, "shell"),
-			Target:       m.sessionTargetString(s),
-			Command:      ap.Command,
-			ProfileID:    s.Profile.ID,
-			DockZone:     item.dockZone,
-			WasActive:    s.ID == activeID,
-			RestoredTail: tail,
+
+		// 采集内部分屏全窗格拓扑与各自独立 Profile/历史（单窗格时保持极简，多分屏时全量保留不丢窗格）。
+		var savedPanes []codews.PersistedWorkspacePane
+		var splitRoot *termkit.SplitNode
+		var activePaneID string
+		if len(s.Panes) > 1 && s.Root != nil {
+			paneIDs := s.Root.PaneIDs()
+			savedPanes = make([]codews.PersistedWorkspacePane, 0, len(paneIDs))
+			for _, pid := range paneIDs {
+				p := s.Panes[pid]
+				if p == nil {
+					continue
+				}
+				var pCmds []string
+				var pTail []string
+				if includeContent && !p.Elevated {
+					if p.LazyPending && len(p.LazyHistory) > 0 {
+						pCmds = termkit.SanitizeWindowCommands(p.LazyHistory, termkit.MaxWindowCommandHistory)
+					} else if p.CommandHistory != nil {
+						pCmds = p.CommandHistory.ExportSafeCommands(termkit.MaxWindowCommandHistory)
+					}
+					if p.LazyPending && len(p.LazyRestoreTail) > 0 {
+						pTail = append([]string(nil), p.LazyRestoreTail...)
+					} else if len(p.TailPreview) > 0 {
+						pTail = append([]string(nil), p.TailPreview...)
+					}
+				}
+				launch, cmd := captureWorkspaceLaunch(p, includeContent)
+				if p.Command != "" && cmd == "" {
+					pTail = nil
+				}
+				savedPanes = append(savedPanes, codews.PersistedWorkspacePane{
+					Launch:         launch,
+					PaneID:         p.ID,
+					ProfileID:      p.Profile.ID,
+					Program:        p.Profile.Program,
+					WorkDir:        p.currentDir(),
+					Title:          safeWorkspaceTerminalTitle(p.Title, p.Command),
+					Command:        cmd,
+					Elevated:       p.Elevated,
+					RestoredTail:   pTail,
+					RecentCommands: pCmds,
+				})
+			}
+			if len(savedPanes) > 1 {
+				splitRoot = cloneWorkspaceSplitNode(s.Root)
+				activePaneID = ap.ID
+			} else {
+				savedPanes = nil
+			}
 		}
-		if cw, ok := canvasBySess[s.ID]; ok {
-			rec.StackGroup = cw.StackGroup
-			rec.CanvasX = cw.X
-			rec.CanvasY = cw.Y
-			rec.CanvasW = cw.W
-			rec.CanvasH = cw.H
+
+		wasActive := wsKey != "" && activeByWS[wsKey] == s.ID
+		activeLaunch, activeCmd := captureWorkspaceLaunch(ap, includeContent)
+		if ap.Command != "" && activeCmd == "" {
+			tail = nil
+		}
+		rec := codews.PersistedWorkspaceTerm{
+			Launch:          activeLaunch,
+			WorkspaceID:     wsKey,
+			SessionID:       s.ID,
+			FolderID:        folderID,
+			FolderPath:      folderPath,
+			WorkDir:         ap.currentDir(),
+			Title:           safeWorkspaceTerminalTitle(s.displayTitle(), ap.Command),
+			CustomTitle:     safeWorkspaceTerminalTitle(strings.TrimSpace(s.CustomTitle), ap.Command),
+			AgentID:         firstNonEmpty(s.AgentID, "shell"),
+			Target:          activeLaunch.Target,
+			Command:         activeCmd,
+			ProfileID:       firstNonEmpty(ap.Profile.ID, s.Profile.ID),
+			Program:         firstNonEmpty(ap.Profile.Program, s.Profile.Program),
+			DockZone:        item.dockZone,
+			WasActive:       wasActive,
+			ManualStartOnly: s.ManualStartOnly,
+			RestoredTail:    tail,
+			RecentCommands:  recentCmds,
+			ActivePaneID:    activePaneID,
+			SplitRoot:       splitRoot,
+			Panes:           savedPanes,
+		}
+		if wasActive {
+			wsActiveOut[wsKey] = s.ID
+		}
+		if wsKey == curWSKey {
+			if cw, ok := canvasBySess[s.ID]; ok {
+				rec.StackGroup = cw.StackGroup
+				rec.CanvasX = cw.X
+				rec.CanvasY = cw.Y
+				rec.CanvasW = cw.W
+				rec.CanvasH = cw.H
+			}
 		}
 		out = append(out, rec)
 	}
-	return out
+	// 无损保留未能确定归属的旧版记录（不写入 WorkspaceID、不置 WasActive、锁定手动启动），避免跨重启静默丢数据或误执行。
+	for _, legacy := range m.codeWS.UnassignedLegacyTerms {
+		if len(out) >= maxSavedWorkspaceTerms {
+			break
+		}
+		cp := legacy
+		cp.WorkspaceID = ""
+		cp.WasActive = false
+		cp.ManualStartOnly = true
+		sanitizeWorkspaceTerminal(&cp, includeContent)
+		out = append(out, cp)
+	}
+	if len(wsActiveOut) == 0 {
+		wsActiveOut = nil
+	}
+	return out, wsActiveOut
+}
+
+func (m *Module) resolveLegacyTermWorkspaceOwner(
+	rec codews.PersistedWorkspaceTerm,
+	curWSKey string,
+	wsFoldersCache map[string][]codews.WorkspaceFolder,
+) (wsKey string, matchedFolder *codews.WorkspaceFolder, ok bool) {
+	targetDir := strings.TrimSpace(rec.FolderPath)
+	if targetDir == "" {
+		targetDir = strings.TrimSpace(rec.WorkDir)
+	}
+	if targetDir == "" {
+		return "", nil, false
+	}
+	for i := range m.codeWS.Data.Folders {
+		if equalPath(m.codeWS.Data.Folders[i].Path, targetDir) {
+			return curWSKey, &m.codeWS.Data.Folders[i], true
+		}
+	}
+
+	// 检查已知托管/最近工作区文件中是否有唯一精确命中根文件夹的工作区。
+	candidatePaths := make([]string, 0, len(m.codeWS.ManagedWorkspaces)+len(m.codeWS.Data.RecentWorkspaces))
+	seenWS := map[string]bool{curWSKey: true}
+	addWSPath := func(raw string) {
+		clean := strings.TrimSpace(raw)
+		if clean == "" || !codews.IsAgentDeckWorkspaceFile(clean) {
+			return
+		}
+		k := workspaceScopeKeyForPath(clean)
+		if seenWS[k] {
+			return
+		}
+		seenWS[k] = true
+		candidatePaths = append(candidatePaths, clean)
+	}
+	for _, ws := range m.codeWS.ManagedWorkspaces {
+		addWSPath(ws.Path)
+	}
+	for _, p := range m.codeWS.Data.RecentWorkspaces {
+		addWSPath(p)
+	}
+
+	matchedWSKey := ""
+	for _, wsPath := range candidatePaths {
+		k := workspaceScopeKeyForPath(wsPath)
+		folders, cached := wsFoldersCache[k]
+		if !cached {
+			_, loaded, err := codews.LoadWorkspaceFile(wsPath)
+			if err != nil {
+				wsFoldersCache[k] = nil
+				continue
+			}
+			folders = loaded
+			wsFoldersCache[k] = loaded
+		}
+		for _, f := range folders {
+			if equalPath(f.Path, targetDir) {
+				if matchedWSKey != "" && matchedWSKey != k {
+					// 多个工作区包含同一根文件夹，无法唯一确定旧记录归属，拒绝误绑定。
+					return "", nil, false
+				}
+				matchedWSKey = k
+				break
+			}
+		}
+	}
+	if matchedWSKey != "" {
+		return matchedWSKey, nil, true
+	}
+	return "", nil, false
+}
+
+func (m *Module) restoreBackgroundDockSession(
+	wsKey string,
+	sess *embeddedTermSession,
+	rec codews.PersistedWorkspaceTerm,
+	bgBottomZones map[string]map[int]*dockBottomZone,
+	isWSActive bool,
+) {
+	if wsKey == "" || sess == nil {
+		return
+	}
+	if m.codeWS.DockWorkspaceStates == nil {
+		m.codeWS.DockWorkspaceStates = map[string]*dockWorkspaceRuntime{}
+	}
+	if m.codeWS.DockPlacement == nil {
+		m.codeWS.DockPlacement = map[string]string{}
+	}
+	rt := m.codeWS.DockWorkspaceStates[wsKey]
+	if rt == nil {
+		rt = &dockWorkspaceRuntime{
+			TopActiveByFolder:     map[string]string{},
+			BottomActiveZoneByDir: map[string]string{},
+			ActiveSideByFolder:    map[string]string{},
+			BottomVisible:         map[string]bool{},
+		}
+		m.codeWS.DockWorkspaceStates[wsKey] = rt
+	}
+	if rt.BottomVisible == nil {
+		rt.BottomVisible = map[string]bool{}
+	}
+
+	dockZone := strings.TrimSpace(rec.DockZone)
+	if dockZone == "" {
+		if isSessionWSL(sess) {
+			dockZone = "top:0"
+		} else {
+			dockZone = "bottom"
+		}
+	}
+
+	if dockZone == "top" || strings.HasPrefix(dockZone, "top:") {
+		idx := 0
+		if strings.HasPrefix(dockZone, "top:") {
+			if parsed, err := strconv.Atoi(strings.TrimPrefix(dockZone, "top:")); err == nil && parsed >= 0 && parsed < 4 {
+				idx = parsed
+			}
+		}
+		for len(rt.TopStacks) <= idx && len(rt.TopStacks) < 4 {
+			rt.TopStacks = append(rt.TopStacks, &dockTopStack{ID: m.nextDockStackID()})
+		}
+		if idx < len(rt.TopStacks) {
+			st := rt.TopStacks[idx]
+			st.Order = append(st.Order, sess.ID)
+			if isWSActive || st.ActiveID == "" {
+				st.ActiveID = sess.ID
+			}
+			if isWSActive || rt.FocusedStackID == "" {
+				rt.FocusedStackID = st.ID
+			}
+		}
+		m.codeWS.DockPlacement[sess.ID] = "top"
+	} else {
+		var zone *dockBottomZone
+		if strings.HasPrefix(dockZone, "bottom:") {
+			if idx, err := strconv.Atoi(strings.TrimPrefix(dockZone, "bottom:")); err == nil && idx >= 0 {
+				wsMap := bgBottomZones[wsKey]
+				if wsMap == nil {
+					wsMap = map[int]*dockBottomZone{}
+					bgBottomZones[wsKey] = wsMap
+				}
+				zone = wsMap[idx]
+				if zone == nil {
+					zone = &dockBottomZone{ID: m.nextDockBottomZoneID()}
+					wsMap[idx] = zone
+					rt.BottomZones = append(rt.BottomZones, zone)
+				}
+			}
+		}
+		if zone == nil {
+			zone = &dockBottomZone{ID: m.nextDockBottomZoneID()}
+			rt.BottomZones = append(rt.BottomZones, zone)
+		}
+		zone.PaneIDs = append(zone.PaneIDs, sess.ID)
+		if isWSActive || zone.ActivePaneID == "" {
+			zone.ActivePaneID = sess.ID
+		}
+		rt.BottomVisible[sess.ID] = true
+		if isWSActive || rt.ActiveBottomZoneID == "" {
+			rt.ActiveBottomZoneID = zone.ID
+		}
+		if isWSActive || rt.FocusedBottomID == "" {
+			rt.FocusedBottomID = sess.ID
+		}
+		m.codeWS.DockPlacement[sess.ID] = "bottom"
+	}
+
+	if isWSActive {
+		rt.ActiveTermID = sess.ID
+		if isSessionWSL(sess) {
+			rt.ActiveWSLTermID = sess.ID
+		} else {
+			rt.ActiveWinTermID = sess.ID
+		}
+	}
 }
 
 // restoreSavedWorkspaceTerminals 启动恢复工作台终端：
-// 仅立即拉起 1 个前台活跃终端的 ConPTY，其余后台终端一律以零进程开销的懒启动占位态还原，
-// 用户点击/聚焦或一键「全部启动」时再原地拉起真实 ConPTY。
+// 严格按工作区归属还原：仅明确归属当前工作区的 1 个前台活跃终端立即拉起 ConPTY，
+// 其余后台终端与其他工作区的终端一律以零进程开销的懒启动占位态还原并隔离到各自工作区，
+// 旧版无 WorkspaceID 归属记录绝不自动执行命令。
 func (m *Module) restoreSavedWorkspaceTerminals() {
 	if m.isDemo() || m.cfg().Terminal.NormalizedSessionRestoreMode() == "off" {
 		return
@@ -493,68 +1040,169 @@ func (m *Module) restoreSavedWorkspaceTerminals() {
 		m.refreshTerminalProfiles()
 	}
 
-	activeIdx := 0
-	for i, rec := range saved {
-		if rec.WasActive {
-			activeIdx = i
+	curWSKey := m.activeWorkspaceScopeKey()
+	m.codeWS.UnassignedLegacyTerms = nil
+	wsFoldersCache := map[string][]codews.WorkspaceFolder{}
+
+	type resolvedSavedTerm struct {
+		rec            codews.PersistedWorkspaceTerm
+		wsKey          string
+		matchedFolder  *codews.WorkspaceFolder
+		allowAutoStart bool
+	}
+	resolved := make([]resolvedSavedTerm, 0, min(len(saved), maxSavedWorkspaceTerms))
+	for idx, rec := range saved {
+		sanitizeWorkspaceTerminal(&rec, m.embeddedCommandHistoryPersistenceEnabled())
+		if idx >= maxSavedWorkspaceTerms {
 			break
+		}
+		explicitWS := strings.TrimSpace(rec.WorkspaceID)
+		if explicitWS != "" {
+			resolved = append(resolved, resolvedSavedTerm{
+				rec:            rec,
+				wsKey:          explicitWS,
+				allowAutoStart: explicitWS == curWSKey && !rec.ManualStartOnly,
+			})
+			continue
+		}
+		// 旧版无 WorkspaceID 记录：绝不自动启动/自动执行命令；仅目录路径精确命中某工作区根文件夹时才安全懒归属并锁定手动启动。
+		ownerKey, matchedFolder, ok := m.resolveLegacyTermWorkspaceOwner(rec, curWSKey, wsFoldersCache)
+		if !ok {
+			cp := rec
+			cp.WorkspaceID = ""
+			cp.WasActive = false
+			cp.ManualStartOnly = true
+			m.codeWS.UnassignedLegacyTerms = append(m.codeWS.UnassignedLegacyTerms, cp)
+			continue
+		}
+		cp := rec
+		cp.ManualStartOnly = true
+		resolved = append(resolved, resolvedSavedTerm{
+			rec:            cp,
+			wsKey:          ownerKey,
+			matchedFolder:  matchedFolder,
+			allowAutoStart: false,
+		})
+	}
+	if len(resolved) == 0 {
+		return
+	}
+
+	// 仅从明确归属当前工作区且允许自动启动的记录中挑选 1 个前台活跃终端。
+	activeIdx := -1
+	preferredCurActiveID := ""
+	if m.codeWS.Data.WorkspaceActiveTerms != nil {
+		preferredCurActiveID = strings.TrimSpace(m.codeWS.Data.WorkspaceActiveTerms[curWSKey])
+	}
+	if preferredCurActiveID != "" {
+		for i, item := range resolved {
+			if item.wsKey == curWSKey && item.allowAutoStart && item.rec.SessionID == preferredCurActiveID {
+				activeIdx = i
+				break
+			}
+		}
+	}
+	if activeIdx < 0 {
+		for i, item := range resolved {
+			if item.wsKey == curWSKey && item.allowAutoStart && item.rec.WasActive {
+				activeIdx = i
+				break
+			}
+		}
+	}
+	if activeIdx < 0 {
+		for i, item := range resolved {
+			if item.wsKey == curWSKey && item.allowAutoStart {
+				activeIdx = i
+				break
+			}
+		}
+	}
+	// 当前工作区中若仅有旧版精确匹配记录（禁止自动启动），最多记录焦点选中项，绝不拉起进程。
+	legacyFocusIdx := -1
+	if activeIdx < 0 {
+		for i, item := range resolved {
+			if item.wsKey == curWSKey && item.rec.WasActive {
+				legacyFocusIdx = i
+				break
+			}
 		}
 	}
 
 	restoredLazy := 0
 	restoredLive := 0
+	shouldDeferMaterialize := false
 	var activeSess *embeddedTermSession
+	restoredBottomZones := make(map[int]string)
+	bgBottomZones := make(map[string]map[int]*dockBottomZone)
+	prevCollapsed := m.codeWS.Data.Dock.BottomCollapsed
+	prevTileAll := m.codeWS.Data.Dock.BottomTileAll
 	// 桌面真实启动期：先以零开销懒占位完成 Init（不阻塞窗口首帧显示），窗口显现后立即异步拉起前台活跃终端 ConPTY；
 	// 无头测试模式（disableDesktop）保持同步拉起以确保单测断言确定性。
 	deferActiveLive := !m.disableDesktop() && !m.isDemo()
 
-	for idx, rec := range saved {
-		if idx >= maxSavedWorkspaceTerms {
-			break
+	for idx, item := range resolved {
+		rec := item.rec
+		if item.wsKey != curWSKey {
+			workDir := firstNonEmpty(rec.WorkDir, rec.FolderPath)
+			sess := m.createLazyWorkspaceSessionForWorkspace(item.wsKey, nil, workDir, rec, "", false)
+			if sess != nil {
+				isWSActive := rec.WasActive
+				if m.codeWS.Data.WorkspaceActiveTerms != nil {
+					if wantID := strings.TrimSpace(m.codeWS.Data.WorkspaceActiveTerms[item.wsKey]); wantID != "" {
+						isWSActive = (rec.SessionID == wantID)
+					}
+				}
+				m.restoreBackgroundDockSession(item.wsKey, sess, rec, bgBottomZones, isWSActive)
+			}
+			continue
 		}
-		var folder *codews.WorkspaceFolder
-		for i := range m.codeWS.Data.Folders {
-			f := &m.codeWS.Data.Folders[i]
-			if (rec.FolderID != "" && f.ID == rec.FolderID) ||
-				(rec.FolderPath != "" && (equalPath(f.Path, rec.FolderPath) || pathWithinDir(rec.FolderPath, f.Path))) {
-				folder = f
-				break
+
+		folder := item.matchedFolder
+		if folder == nil {
+			for i := range m.codeWS.Data.Folders {
+				f := &m.codeWS.Data.Folders[i]
+				if (rec.FolderID != "" && f.ID == rec.FolderID) ||
+					(rec.FolderPath != "" && (equalPath(f.Path, rec.FolderPath) || pathWithinDir(rec.FolderPath, f.Path))) {
+					folder = f
+					break
+				}
 			}
 		}
 		workDir := firstNonEmpty(rec.WorkDir, rec.FolderPath)
 		if workDir == "" && folder != nil {
 			workDir = folder.Path
 		}
-		dockSlot := m.resolveRestoredDockSlot(rec.DockZone)
+		dockSlot, bottomIdx, hasBottomIdx := m.resolveRestoredDockSlot(rec.DockZone, restoredBottomZones)
 
-		var sess *embeddedTermSession
-		if idx == activeIdx && !deferActiveLive {
-			// 前台活跃终端立即拉起真实 ConPTY
-			sess = m.launchWorkspaceTerminalCustom(folder, workDir, rec.AgentID, rec.Command, rec.Title, rec.Target, false, dockSlot)
-			if sess != nil {
-				if rec.CustomTitle != "" {
-					sess.CustomTitle = rec.CustomTitle
-				}
+		sess := m.createLazyWorkspaceSessionForWorkspace(curWSKey, folder, workDir, rec, dockSlot, true)
+		if sess != nil {
+			if idx == activeIdx && item.allowAutoStart {
 				activeSess = sess
-				restoredLive++
-			}
-		} else {
-			// 后台终端（以及桌面启动期首帧前的前台活跃终端）以零进程懒启动态还原，避免 ConPTY 阻塞首帧显示
-			sess = m.createLazyWorkspaceSession(folder, workDir, rec, dockSlot)
-			if sess != nil {
-				if idx == activeIdx {
-					activeSess = sess
+				if deferActiveLive {
+					shouldDeferMaterialize = true
+					restoredLive++
+				} else if m.materializeRestorablePanes(sess) {
 					restoredLive++
 				} else {
 					restoredLazy++
 				}
+			} else {
+				restoredLazy++
+				if activeSess == nil && idx == legacyFocusIdx {
+					activeSess = sess
+				}
 			}
 		}
+		m.recordRestoredBottomZone(sess, bottomIdx, hasBottomIdx, restoredBottomZones)
 
 		if sess != nil && m.codeWS.Data.LayoutMode == codews.LayoutCanvas {
 			m.applyRestoredCanvasCoords(sess, rec)
 		}
 	}
+
+	m.codeWS.Data.Dock.BottomCollapsed = prevCollapsed
+	m.codeWS.Data.Dock.BottomTileAll = prevTileAll
 
 	if activeSess != nil {
 		m.codeWS.ActiveTermID = activeSess.ID
@@ -564,7 +1212,35 @@ func (m *Module) restoreSavedWorkspaceTerminals() {
 		} else {
 			m.codeWS.ActiveWinTermID = activeSess.ID
 		}
-		if deferActiveLive && activeSess.isLazyStandby() {
+		if m.codeWS.DockPlacement[activeSess.ID] == "bottom" {
+			if z := m.findDockBottomZoneByPane(activeSess.ID); z != nil {
+				z.ActivePaneID = activeSess.ID
+				m.codeWS.DockActiveBottomZoneID = z.ID
+				m.codeWS.DockFocusedBottomID = activeSess.ID
+				if scopeKey := m.activeDockScopeKey(); scopeKey != "" {
+					m.recordDockBottomActiveZone(scopeKey, z.ID)
+					m.recordDockActiveSide(scopeKey, "bottom")
+				}
+			}
+		} else if m.codeWS.DockPlacement[activeSess.ID] == "top" {
+			for _, st := range m.codeWS.DockTopStacks {
+				if st == nil {
+					continue
+				}
+				for _, sid := range st.Order {
+					if sid == activeSess.ID {
+						st.ActiveID = activeSess.ID
+						m.codeWS.DockFocusedStackID = st.ID
+						if scopeKey := m.activeDockScopeKey(); scopeKey != "" {
+							m.recordDockTopActive(st.ID, scopeKey, activeSess.ID)
+							m.recordDockActiveSide(scopeKey, "top")
+						}
+						break
+					}
+				}
+			}
+		}
+		if deferActiveLive && shouldDeferMaterialize && activeSess.isLazyStandby() {
 			target := activeSess
 			time.AfterFunc(120*time.Millisecond, func() {
 				m.updateUI(func() {
@@ -582,22 +1258,45 @@ func (m *Module) restoreSavedWorkspaceTerminals() {
 	}
 }
 
-func (m *Module) resolveRestoredDockSlot(dockZone string) string {
+func (m *Module) resolveRestoredDockSlot(dockZone string, restoredBottomZones map[int]string) (slot string, bottomIdx int, hasBottomIdx bool) {
 	if strings.HasPrefix(dockZone, "top:") {
 		if idx, err := strconv.Atoi(strings.TrimPrefix(dockZone, "top:")); err == nil && idx >= 0 {
 			for len(m.codeWS.DockTopStacks) <= idx && len(m.codeWS.DockTopStacks) < 4 {
 				m.codeWS.DockTopStacks = append(m.codeWS.DockTopStacks, &dockTopStack{ID: m.nextDockStackID()})
 			}
 			if idx < len(m.codeWS.DockTopStacks) && m.codeWS.DockTopStacks[idx] != nil {
-				return "top:" + m.codeWS.DockTopStacks[idx].ID
+				return "top:" + m.codeWS.DockTopStacks[idx].ID, 0, false
 			}
 		}
-		return "top"
+		return "top", 0, false
+	}
+	if strings.HasPrefix(dockZone, "bottom:") {
+		if idx, err := strconv.Atoi(strings.TrimPrefix(dockZone, "bottom:")); err == nil && idx >= 0 {
+			if restoredBottomZones != nil {
+				if zoneID := restoredBottomZones[idx]; zoneID != "" {
+					return "bottom:" + zoneID, idx, true
+				}
+			}
+			return "bottom", idx, true
+		}
+		return "bottom", 0, false
 	}
 	if dockZone == "bottom" || dockZone == "top" {
-		return dockZone
+		return dockZone, 0, false
 	}
-	return ""
+	return "", 0, false
+}
+
+func (m *Module) recordRestoredBottomZone(sess *embeddedTermSession, bottomIdx int, hasBottomIdx bool, restoredBottomZones map[int]string) {
+	if sess == nil || !hasBottomIdx || restoredBottomZones == nil {
+		return
+	}
+	if _, exists := restoredBottomZones[bottomIdx]; exists {
+		return
+	}
+	if z := m.findDockBottomZoneByPane(sess.ID); z != nil {
+		restoredBottomZones[bottomIdx] = z.ID
+	}
 }
 
 func (m *Module) applyRestoredCanvasCoords(sess *embeddedTermSession, rec codews.PersistedWorkspaceTerm) {
@@ -627,60 +1326,208 @@ func (m *Module) applyRestoredCanvasCoords(sess *embeddedTermSession, rec codews
 }
 
 func (m *Module) createLazyWorkspaceSession(folder *codews.WorkspaceFolder, dirOverride string, rec codews.PersistedWorkspaceTerm, dockSlot string) *embeddedTermSession {
-	prof, isWSL, env, err := m.workspaceResolveTerminalTarget(rec.Target)
-	if err != nil {
-		prof = m.defaultTerminalProfile()
-		isWSL = isWSLTermProfile(prof)
+	wsKey := firstNonEmpty(strings.TrimSpace(rec.WorkspaceID), m.activeWorkspaceScopeKey())
+	return m.createLazyWorkspaceSessionForWorkspace(wsKey, folder, dirOverride, rec, dockSlot, true)
+}
+
+func cloneWorkspaceSplitNode(node *termkit.SplitNode) *termkit.SplitNode {
+	if node == nil {
+		return nil
 	}
-	workDir := strings.TrimSpace(dirOverride)
-	if workDir != "" && isWSL {
-		if _, unixPath, ok := envscan.ToWSLUnixPath(workDir); ok {
-			workDir = unixPath
-		} else if wslDir, ok := termkit.WindowsToWSLPath(workDir); ok {
-			workDir = wslDir
+	if node.IsLeaf() {
+		return termkit.NewLeaf(node.PaneID)
+	}
+	return &termkit.SplitNode{
+		Axis:   node.Axis,
+		Ratio:  node.Ratio,
+		First:  cloneWorkspaceSplitNode(node.First),
+		Second: cloneWorkspaceSplitNode(node.Second),
+	}
+}
+
+func remapWorkspaceSplitNodeIDs(node *termkit.SplitNode, idMap map[string]string) *termkit.SplitNode {
+	if node == nil {
+		return nil
+	}
+	if node.IsLeaf() {
+		newID := idMap[node.PaneID]
+		if newID == "" {
+			return nil
+		}
+		return termkit.NewLeaf(newID)
+	}
+	first := remapWorkspaceSplitNodeIDs(node.First, idMap)
+	second := remapWorkspaceSplitNodeIDs(node.Second, idMap)
+	if first == nil {
+		return second
+	}
+	if second == nil {
+		return first
+	}
+	return &termkit.SplitNode{
+		Axis:   node.Axis,
+		Ratio:  node.Ratio,
+		First:  first,
+		Second: second,
+	}
+}
+
+func (m *Module) buildLazyWorkspacePane(
+	prof termkit.Profile,
+	isWSL bool,
+	env envscan.Environment,
+	workDir, command, title string,
+	savedElevated bool,
+	restoredTail, recentCommands []string,
+	now time.Time,
+	opts termkit.LaunchOptions,
+) *embeddedTermPane {
+	wd := strings.TrimSpace(workDir)
+	if wd != "" && isWSL {
+		if _, unixPath, ok := envscan.ToWSLUnixPath(wd); ok {
+			wd = unixPath
+		} else if wslDir, ok := termkit.WindowsToWSLPath(wd); ok {
+			wd = wslDir
 		}
 	}
-	spec := termkit.BuildLaunchSpecWithOptions(prof, workDir, rec.Command, env, termkit.LaunchOptions{})
-
-	sessID := m.nextTerminalID("ts")
+	spec := termkit.BuildLaunchSpecWithOptions(prof, wd, command, env, opts)
 	paneID := m.nextTerminalID("tp")
-	title := strings.TrimSpace(rec.Title)
-	if title == "" {
-		title = firstNonEmpty(prof.Name, "Terminal")
+	t := strings.TrimSpace(title)
+	if t == "" {
+		t = firstNonEmpty(prof.Name, "Terminal")
 	}
-	now := time.Now()
-	pane := &embeddedTermPane{
+	elevated := savedElevated || m.isPaneElevated(prof.Elevate)
+	m.refreshHistoryPolicy()
+	histRing := termkit.NewCommandHistoryRing(termkit.DefaultCommandHistoryLimit)
+	histRing.BindPersistence(&m.historyAllowed)
+	var histCopy []string
+	if !elevated && len(recentCommands) > 0 {
+		histCopy = termkit.SanitizeWindowCommands(recentCommands, termkit.MaxWindowCommandHistory)
+		histRing.SeedCommands(histCopy)
+	}
+	var tailCopy []string
+	if !elevated && len(restoredTail) > 0 {
+		tailCopy = append([]string(nil), restoredTail...)
+	}
+	p := &embeddedTermPane{
 		ID:              paneID,
-		Title:           title,
+		Title:           t,
 		Profile:         prof,
 		Spec:            spec,
 		Env:             env,
-		WorkDir:         workDir,
-		Command:         rec.Command,
+		WorkDir:         wd,
+		Command:         command,
 		Running:         false,
 		Exited:          false,
+		Elevated:        elevated,
 		LazyPending:     true,
-		LazyRestoreTail: append([]string(nil), rec.RestoredTail...),
-		TailPreview:     append([]string(nil), rec.RestoredTail...),
-		CommandHistory:  termkit.NewCommandHistoryRing(termkit.DefaultCommandHistoryLimit),
+		LaunchOpts:      opts,
+		LazyRestoreTail: tailCopy,
+		LazyHistory:     histCopy,
+		TailPreview:     append([]string(nil), tailCopy...),
+		CommandHistory:  histRing,
 		CreatedAt:       now,
+	}
+	p.historyDir.Store(&wd)
+	return p
+}
+
+func (m *Module) createLazyWorkspaceSessionForWorkspace(
+	wsKey string,
+	folder *codews.WorkspaceFolder,
+	dirOverride string,
+	rec codews.PersistedWorkspaceTerm,
+	dockSlot string,
+	attachToActiveUI bool,
+) *embeddedTermSession {
+	sanitizeWorkspaceTerminal(&rec, m.embeddedCommandHistoryPersistenceEnabled())
+	sessID := m.nextTerminalID("ts")
+	title := strings.TrimSpace(rec.Title)
+	var prof termkit.Profile
+	var env envscan.Environment
+	var isWSL bool
+	now := time.Now()
+
+	panes := make(map[string]*embeddedTermPane, max(1, len(rec.Panes)))
+	var rootNode *termkit.SplitNode
+	activePaneID := ""
+
+	if len(rec.Panes) > 1 {
+		idMap := make(map[string]string, len(rec.Panes))
+		var firstPane *embeddedTermPane
+		for _, pspec := range rec.Panes {
+			pspec.WorkDir = firstNonEmpty(pspec.WorkDir, dirOverride)
+			pspec.Title = firstNonEmpty(pspec.Title, title)
+			p := m.restoredWorkspacePane(pspec, rec.Target, now)
+			panes[p.ID] = p
+			idMap[pspec.PaneID] = p.ID
+			if firstPane == nil {
+				firstPane = p
+			}
+			if rec.ActivePaneID != "" && pspec.PaneID == rec.ActivePaneID {
+				activePaneID = p.ID
+			}
+		}
+		if rec.SplitRoot != nil {
+			rootNode = remapWorkspaceSplitNodeIDs(rec.SplitRoot, idMap)
+		}
+		if rootNode == nil && firstPane != nil {
+			rootNode = termkit.NewLeaf(firstPane.ID)
+			for _, p := range panes {
+				if p.ID != firstPane.ID {
+					rootNode = &termkit.SplitNode{
+						Axis:   termkit.SplitVertical,
+						Ratio:  0.5,
+						First:  rootNode,
+						Second: termkit.NewLeaf(p.ID),
+					}
+				}
+			}
+		}
+		if activePaneID == "" && firstPane != nil {
+			activePaneID = firstPane.ID
+		}
+	}
+	if len(panes) == 0 {
+		pane := m.restoredWorkspacePane(codews.PersistedWorkspacePane{Launch: rec.Launch, ProfileID: rec.ProfileID, Program: rec.Program, WorkDir: dirOverride, Command: rec.Command, Title: title, RestoredTail: rec.RestoredTail, RecentCommands: rec.RecentCommands}, rec.Target, now)
+		panes[pane.ID] = pane
+		rootNode = termkit.NewLeaf(pane.ID)
+		activePaneID = pane.ID
+	}
+	if ap := panes[activePaneID]; ap != nil {
+		prof = ap.Profile
+		env = ap.Env
+		isWSL = ap.Spec.IsWSL
+		title = firstNonEmpty(title, ap.Title)
 	}
 
 	projID := rec.FolderID
+	originFolderID := rec.FolderID
+	originFolderPath := firstNonEmpty(rec.FolderPath, dirOverride)
 	if folder != nil {
 		projID = m.resolveOrSyncProjectIDForFolder(folder)
+		originFolderID = folder.ID
+		originFolderPath = folder.Path
+	}
+	if strings.TrimSpace(wsKey) == "" {
+		wsKey = m.activeWorkspaceScopeKey()
 	}
 	sess := &embeddedTermSession{
-		ID:           sessID,
-		CustomTitle:  strings.TrimSpace(rec.CustomTitle),
-		AutoTitle:    title,
-		ProjectID:    projID,
-		AgentID:      firstNonEmpty(rec.AgentID, "shell"),
-		Profile:      prof,
-		Env:          env,
-		Root:         termkit.NewLeaf(paneID),
-		Panes:        map[string]*embeddedTermPane{paneID: pane},
-		ActivePaneID: paneID,
+		ID:               sessID,
+		CustomTitle:      strings.TrimSpace(rec.CustomTitle),
+		AutoTitle:        title,
+		WorkspaceKey:     wsKey,
+		OriginFolderID:   originFolderID,
+		OriginFolderPath: originFolderPath,
+		ProjectID:        projID,
+		AgentID:          firstNonEmpty(rec.AgentID, "shell"),
+		Profile:          prof,
+		Env:              env,
+		Root:             rootNode,
+		Panes:            panes,
+		ActivePaneID:     activePaneID,
+		ManualStartOnly:  rec.ManualStartOnly || strings.TrimSpace(rec.WorkspaceID) == "",
+		SearchOpen:       ui.NewSignal(false), SearchQuery: ui.NewSignal(""), SearchStatus: ui.NewSignal(terminal.SearchStatus{}),
 		Activity:     "idle",
 		LastOutputAt: now,
 		CreatedAt:    now,
@@ -688,29 +1535,38 @@ func (m *Module) createLazyWorkspaceSession(folder *codews.WorkspaceFolder, dirO
 	}
 
 	m.term.Sessions = append(m.term.Sessions, sess)
-	if m.codeWS.Data.LayoutMode == codews.LayoutCanvas {
-		m.attachTerminalToCanvas(sess, false)
-	} else if m.codeWS.Data.LayoutMode == codews.LayoutDock || dockSlot != "" {
-		slot := dockSlot
-		if slot == "" {
-			if isWSL {
-				slot = "top"
-			} else {
-				slot = "bottom"
-			}
+	m.invalidateSessionByIDCache()
+	if attachToActiveUI {
+		if m.codeWS.Data.LayoutMode == codews.LayoutCanvas {
+			m.attachTerminalToCanvas(sess, false)
 		}
-		m.assignDockSessionPlacement(sess.ID, slot)
+		if m.codeWS.Data.LayoutMode == codews.LayoutDock || dockSlot != "" {
+			slot := dockSlot
+			if slot == "" {
+				if isWSL {
+					slot = "top"
+				} else {
+					slot = "bottom"
+				}
+			}
+			m.assignDockSessionPlacement(sess.ID, slot)
+		}
 	}
 	return sess
 }
 
 // materializeLazyPane 将处于零开销懒启动占位态的终端原地升级为真实运行中的 ConPTY。
 func (m *Module) materializeLazyPane(sess *embeddedTermSession, pane *embeddedTermPane) bool {
-	if sess == nil || pane == nil || !pane.LazyPending {
+	if sess == nil || pane == nil || sess.Panes[pane.ID] != pane || !pane.LazyPending || !m.canMaterializeWorkspacePane(pane) {
 		return false
 	}
-	pane.LazyPending = false
-	fresh, err := m.createTerminalPaneWithOptsAndEnv(
+	seedHistory := pane.LazyHistory
+	if !m.embeddedCommandHistoryPersistenceEnabled() || pane.Elevated {
+		seedHistory = nil
+		pane.LazyRestoreTail = nil
+	}
+	pane.LaunchOpts.SanitizeEnv = pane.LaunchOpts.SanitizeEnv || m.cfg().Terminal.DefaultSanitizedEnv
+	fresh, err := m.createTerminalPaneWithSeed(
 		sess.ID,
 		pane.Profile,
 		pane.WorkDir,
@@ -720,6 +1576,7 @@ func (m *Module) materializeLazyPane(sess *embeddedTermSession, pane *embeddedTe
 		pane.LaunchOpts,
 		pane.ExtraEnv,
 		pane.ID,
+		seedHistory,
 	)
 	if err != nil {
 		pane.ErrorMsg = err.Error()
@@ -728,12 +1585,24 @@ func (m *Module) materializeLazyPane(sess *embeddedTermSession, pane *embeddedTe
 		m.toast(i18n.T("t_terminal_toast_new_failed"), i18n.FormatError(err), "error")
 		return false
 	}
+	pane.LazyPending = false
+	pane.LazyHistory = nil
 	if len(pane.LazyRestoreTail) > 0 && fresh.Term == nil && len(fresh.DemoLines) > 0 {
 		fresh.TailPreview = append([]string(nil), pane.LazyRestoreTail...)
 	}
 	sess.Panes[pane.ID] = fresh
 	if sess.ActivePaneID == "" {
 		sess.ActivePaneID = fresh.ID
+	}
+	hasLazyPane := false
+	for _, p := range sess.Panes {
+		if p != nil && p.LazyPending {
+			hasLazyPane = true
+			break
+		}
+	}
+	if !hasLazyPane {
+		sess.ManualStartOnly = false
 	}
 	sess.Activity = "working"
 	sess.LastActiveAt = time.Now()
@@ -748,7 +1617,7 @@ func (m *Module) materializeLazySession(sess *embeddedTermSession) bool {
 	}
 	started := false
 	for _, p := range sess.Panes {
-		if p != nil && p.LazyPending {
+		if p != nil && p.LazyPending && (!p.ManualStartOnly || sess.ManualStartOnly && p.ID == sess.ActivePaneID) {
 			if m.materializeLazyPane(sess, p) {
 				started = true
 			}
@@ -762,13 +1631,13 @@ func (m *Module) materializeLazySession(sess *embeddedTermSession) bool {
 // materializeDeferredActiveSession 仅在会话尚未被关闭且仍存在于 m.term.Sessions 活跃列表时才拉起 ConPTY，
 // 防止启动延迟恢复定时回调复活用户在首帧后已手动关闭的会话。
 func (m *Module) materializeDeferredActiveSession(target *embeddedTermSession) bool {
-	if m.quitting || target == nil || !target.isLazyStandby() {
+	if m.quitting || target == nil || target.ManualStartOnly || !target.isLazyStandby() {
 		return false
 	}
 	if m.workspaceFindSessionByID(target.ID) != target {
 		return false
 	}
-	return m.materializeLazySession(target)
+	return m.materializeRestorablePanes(target)
 }
 
 func (m *Module) lazyStandbySessionCountForScope(scope dockScopeTarget) int {
@@ -851,7 +1720,7 @@ func (m *Module) materializeLazySessionTargets(targets []*embeddedTermSession) i
 func (m *Module) MaterializeAllLazyWorkspaceTerminals(folderID string) int {
 	var targets []*embeddedTermSession
 	for _, s := range m.term.Sessions {
-		if s == nil || !s.isLazyStandby() {
+		if s == nil || !s.isLazyStandby() || !m.sessionBelongsToActiveWorkspace(s) {
 			continue
 		}
 		if folderID != "" && !m.sessionBelongsToFolderID(s, folderID) {
@@ -924,7 +1793,7 @@ func (m *Module) sessionBelongsToFolderID(s *embeddedTermSession, folderID strin
 func (m *Module) folderSessionsAll(f codews.WorkspaceFolder) []*embeddedTermSession {
 	out := make([]*embeddedTermSession, 0, len(m.term.Sessions))
 	for _, s := range m.term.Sessions {
-		if m.sessionBelongsToFolder(s, f) {
+		if m.sessionBelongsToActiveWorkspace(s) && m.sessionBelongsToFolder(s, f) {
 			out = append(out, s)
 		}
 	}
@@ -1294,8 +2163,54 @@ func (m *Module) SaveFolderTermTemplate(f codews.WorkspaceFolder, name string) (
 			canvasBySess[w.SessionID] = w
 		}
 	}
-	items := make([]codews.FolderTermTemplateItem, 0, len(sessions))
+	if m.codeWS.Data.LayoutMode == codews.LayoutDock {
+		m.ensureDockSynced()
+	}
+	tplDockZoneBySess := make(map[string]string, len(sessions))
+	allowed := make(map[string]*embeddedTermSession, len(sessions))
 	for _, s := range sessions {
+		if s != nil {
+			allowed[s.ID] = s
+		}
+	}
+	ordered := make([]*embeddedTermSession, 0, len(sessions))
+	seen := make(map[string]bool, len(sessions))
+	addOrdered := func(s *embeddedTermSession) {
+		if s == nil || seen[s.ID] {
+			return
+		}
+		seen[s.ID] = true
+		ordered = append(ordered, s)
+	}
+	for idx, st := range m.codeWS.DockTopStacks {
+		if st == nil {
+			continue
+		}
+		tag := fmt.Sprintf("top:%d", idx)
+		for _, sid := range st.Order {
+			tplDockZoneBySess[sid] = tag
+			if s := allowed[sid]; s != nil {
+				addOrdered(s)
+			}
+		}
+	}
+	for idx, z := range m.codeWS.DockBottomZones {
+		if z == nil {
+			continue
+		}
+		tag := fmt.Sprintf("bottom:%d", idx)
+		for _, sid := range z.PaneIDs {
+			tplDockZoneBySess[sid] = tag
+			if s := allowed[sid]; s != nil {
+				addOrdered(s)
+			}
+		}
+	}
+	for _, s := range sessions {
+		addOrdered(s)
+	}
+	items := make([]codews.FolderTermTemplateItem, 0, len(ordered))
+	for _, s := range ordered {
 		ap := s.activePane()
 		if ap == nil {
 			continue
@@ -1304,9 +2219,11 @@ func (m *Module) SaveFolderTermTemplate(f codews.WorkspaceFolder, name string) (
 		if sub == "root" {
 			sub = ""
 		}
-		dz := ""
-		if p := m.codeWS.DockPlacement[s.ID]; p == "top" || p == "bottom" {
-			dz = p
+		dz := tplDockZoneBySess[s.ID]
+		if dz == "" {
+			if p := m.codeWS.DockPlacement[s.ID]; p == "top" || p == "bottom" {
+				dz = p
+			}
 		}
 		sg := ""
 		if cw, ok := canvasBySess[s.ID]; ok {
@@ -1360,12 +2277,15 @@ func (m *Module) LaunchFolderTermTemplate(f codews.WorkspaceFolder, templateID s
 		return 0
 	}
 	folderCopy := f
+	restoredBottomZones := make(map[int]string)
 	launchOne := func(it codews.FolderTermTemplateItem) bool {
 		dir := folderCopy.Path
 		if sub := strings.TrimSpace(it.SubDir); sub != "" {
 			dir = joinWorkspaceSubPath(folderCopy.Path, sub)
 		}
-		sess := m.launchWorkspaceTerminalCustom(&folderCopy, dir, it.AgentID, it.Command, it.Title, it.Target, false, it.DockZone)
+		dockSlot, bottomIdx, hasBottomIdx := m.resolveRestoredDockSlot(it.DockZone, restoredBottomZones)
+		sess := m.launchWorkspaceTerminalCustom(&folderCopy, dir, it.AgentID, it.Command, it.Title, it.Target, false, dockSlot)
+		m.recordRestoredBottomZone(sess, bottomIdx, hasBottomIdx, restoredBottomZones)
 		if sess != nil && it.StackGroup != "" && m.codeWS.Data.LayoutMode == codews.LayoutCanvas {
 			for i := range m.codeWS.Data.Canvas.Windows {
 				if m.codeWS.Data.Canvas.Windows[i].SessionID == sess.ID {

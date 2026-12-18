@@ -20,6 +20,8 @@ const (
 
 	gestureDataDragged    = 1
 	gestureDataAutoscroll = 2
+	gestureDataBehavior   = 3
+	gestureBehaviorWord   = 1
 )
 
 // Gesture turns presses and drags of the pointer into selections as
@@ -87,6 +89,26 @@ func (g *Gesture) Press(t *Terminal, ref GridRef, x, y float64, ns uint64) (Sele
 	call(fnGestureEventSet, g.press, gestureOptPosition, uintptr(unsafe.Pointer(&pos)))
 	call(fnGestureEventSet, g.press, gestureOptTime, uintptr(unsafe.Pointer(&ns)))
 	return g.apply(t, g.press)
+}
+
+// SelectsWord uses the gesture's own click timing, distance and repeat cycle.
+func (g *Gesture) SelectsWord(t *Terminal) bool {
+	var behavior int32
+	return ok(call(fnGestureGet, g.h, t.h, gestureDataBehavior, uintptr(unsafe.Pointer(&behavior)))) && behavior == gestureBehaviorWord
+}
+
+// SelectCells selects an inclusive range while both viewport references are valid.
+func (t *Terminal) SelectCells(x0, y0, x1, y1 int) bool {
+	start, ok := t.CellAt(x0, y0)
+	if !ok {
+		return false
+	}
+	end, ok := t.CellAt(x1, y1)
+	if !ok {
+		return false
+	}
+	s := Selection{size: unsafe.Sizeof(Selection{}), start: start, end: end}
+	return t.set(21, unsafe.Pointer(&s)) == nil
 }
 
 // Drag moves the pressed pointer to cell ref at x, y pixels, selecting a

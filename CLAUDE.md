@@ -20,10 +20,11 @@ AgentDeck (`agent_deck`) 是面向多 AI 编程智能体的全功能桌面控制
 
 ## 设计与体验约束
 
-- 视觉理念继承自 `browser_launcher`：简约、紧凑、高效、次世代科技感，长期盯屏护眼日夜双模式（冷雾纸白 `#ECEFF4` / 雾瓷白 `#F5F7FA` 与深邃曜石蓝灰 `#0E121A` / `#151B27`，科技蓝青强调色，支持跟随系统 / 柔和日间 / 深邃夜间三态实时切换）
+- 视觉理念继承自 `browser_launcher`：简约、紧凑、高效、次世代科技感，长期盯屏护眼日夜双模式（禁用刺眼纯白 `#ffffff` 与边框套边框；浅色三层冷雾白：侧栏 `#E6EAF1` < 画布 `#EDF0F5` < 卡片 `#F8FAFC`；深色深邃曜石：侧栏 `#10151F` < 画布 `#131823` < 卡片 `#1B2232` 配文字 `#D8E1EE`；钴蓝主色 `#2563EB` / `#3B82F6`；控件平时靠微凹色阶识别，仅聚焦/筛选生效/报错显边线或光环；支持跟随系统 / 柔和日间 / 深邃夜间及亮度 `35%~100%`、对比度 `80%~135%` 色阶深度调节；列表多选与批量操作条默认常驻显示、未勾选置灰禁用）
 - 组件交互参考 `MujicaUI` 的 `agent`/`chat`/`code` 语义设计，在 MyGo 原生 UI 上提供：可折叠纤细导航轨、高密度卡片/列表切换、右侧滑出式可视化+语法高亮原始编辑抽屉（含 Diff 对比与快照回滚）、结构化对话时间线（Markdown、可折叠思考块、工具调用卡片、Diff 统计、Turn 大纲、一键恢复终端）
 - 按钮文字与窗口尺寸约束：除日夜外观、语言切换与关闭（`×`）等零学习成本的通用图标外，所有功能与操作按钮必须展示清晰简短文字（禁止纯图标按钮）；主窗口最小宽高锁定 `1080 × 680`（高缩放时动态抬升且不超过当前显示器工作区），防止首页筛选条、卡片与顶栏在窄窗口下错位；默认开启「记住上次关闭时的窗口位置与尺寸」（`remember_window_bounds = true`）及「关闭窗口时最小化到系统托盘」（`enable_tray = true`、`close_to_tray = true`）
 - 极简低噪、去啰嗦与全局动效约束：侧栏已明确当前模块/分区时，页面顶部不再重复渲染「重边框卡片 + 重复大标题 + 长段说明副标题」（有操作与状态徽标时收口为单行紧凑无框工具条，无顶部操作时直接省略，如偏好设置全页模式）；打开方式、语言、时区、外观、主题等自解释设置项一律紧凑单行芯片/分段控件，**不附大段解释文案与双行说明卡**（仅在不可逆/重启生效等必要场景给极短提示）；优先靠留白与浅色阶分层而非多层边框线；侧栏激活指示条统一采用 `ui.Show(isActive, ...)` + `uikit.NavIndicatorMotion` / `uikit.TabIndicatorMotion`（零 hover 重建闪烁），按钮配 `uikit.ControlMotion`，全部模块页与子页签/分区切换统一挂 `uikit.PageEnterMotion`（140ms 纯 GPU 淡入轻浮，静止 0 FPS）
+- 弹出菜单锚点生命周期约束（防移动鼠标菜单消失）：MyGo 的 `.Menu(...)` / `.PopoverMenuButton(...)` / `.ContextMenu(...)` 均向当前响应式作用域注册 `reactive.OnCleanup(t.close)`，锚点按钮一旦被卸载或重建，已展开的 Popover 菜单会立即关闭。**严禁**将带弹出菜单的按钮放进仅靠 `hover` 保活的 `ui.Show`（鼠标移出原行移向菜单即触发 `OnHover(false)` 卸载锚点导致菜单秒消失）或随高频无关状态（`termRev`/裸 `rev`/计时器）重建的 `ui.DynamicOn` 中；悬停显现的菜单按钮必须在外层声明 `openSig := ui.NewSignal(false)`、使用 `.PopoverMenuButton(build, ui.PopoverMenuButtonOptions{Open: openSig})` 并在所有包裹 `ui.Show` 条件中追加 `|| openSig.Get()` 保活，工具栏菜单按钮优先放在稳定外层作用域（受 `TestArchGuardHoverShowMenuLifetime` AST 门禁与无头指针离行单测守卫）
 - 极致性能与画布架构约束：所有渲染与交互以原生 60/120fps 零卡顿、低内存/低 CPU 空载为最高标准——高频拖拽/滚轮/双指缩放路径严禁逐帧写盘（统一防抖落盘）与逐帧全量重算；无限画布强制执行视口视锥裁剪（视口外终端跳过重型网格挂载）与叠放懒挂载（同一叠放牌堆仅最前终端渲染完整 `terminal.View`，其余叠放层仅绘制 34px 标题状态条）；工作台文件预览/源码编辑固定于不缩放的可折叠内容区，无限画布专注组织多项目开发任务与 AI Agent 终端（垂直露标题叠放 + 平铺切换），焦点不在终端/输入框时按住 `Space` 切全画布抓手平移
 - Agent 形态识别、快捷切换与官方更新：准确探测桌面软件 / IDE / CLI / 软件+CLI 双形态 / 扩展插件及对应可执行路径；支持按系统/形态/可更新正交筛选、列表项正下方一键切换完整多文件上游配置方案（含实时指纹匹配、切前语法预校验与强制备份回滚）、精准识别真实登录/认证方式与生效端点、自动检测官方最新版本与一键触发官方更新（更新完成后自动轻量刷新版本与配置状态），以及按检测形态一键快速启动对应软件或 CLI 终端
 - 零无感破坏：写任何 Agent 配置前必做语法校验、创建时间戳快照并走临时文件原子替换；按各 Agent 真实能力采用智能重载，绝不盲杀运行中的终端对话进程
@@ -107,6 +108,15 @@ agent_deck/
 └── README.md
 ```
 
+## 最简实现与禁止过度防御
+
+- 默认信任内部调用契约、类型系统、框架保证及已完成的上游校验，同一数据同一约束只校验一次。
+- 新增防御、兼容、兜底及异常处理必须有明确的触发路径或业务契约依据，禁止以“以防万一”“未来可能”为由添加。
+- 禁止无依据的判空、类型转换、默认值、重复校验、异常吞噬和静默降级。内部契约被破坏时应暴露错误并修复源头。
+- 不为假想需求预留扩展点、配置项、兼容层或抽象层。
+- 保留必要的系统边界校验、安全、权限、并发、幂等、数据一致性及明确约定的业务容错。
+- 每次实现完成后，主动检查本次 Diff，删除所有没有实际必要性的防御分支、兜底、抽象和冗余代码，在保持业务正确性的前提下交付最简实现。
+
 ## 编码定理与积木化约束
 
 - 严格遵循 `AGENTS.md` 中的「积木化架构定理与编码铁律」：ADP/SDP 四层单向依赖、CCP/LoB 一功能一域与可删性检验、海勒姆定律（用 Go 包边界锁死私有状态，严禁跨模块私锁）、OCP/ISP 可选能力接口与双轴注册表、Canonical IR + 同协议 Fast-Path + `RawExtras` 官方特性无损透传、反熵增命名（零 `p0_`/`fix_`/`audit_`/`recheck_` 命名）。
@@ -115,11 +125,11 @@ agent_deck/
 ## 开发与验证约定
 
 - **严禁在 WSL 中安装依赖或执行构建/测试**：代码编辑可在 WSL 下进行；无论是 Go 桌面端（`app/`）还是前端官网（`website/`），**所有依赖安装（`npm`/`pnpm install`）、编译、测试、vet、打包、前端 `vite` 调试与真机验证一律统一调用 Windows 原生工具链**（`npm.cmd`/`node.exe`/`go.exe`），杜绝在 Windows 仓库内混入 Linux `node_modules/.bin` 软链或 Linux 原生二进制。
-- **次世代 3D 官网选型与发布偏好 (`website/`)**：
-  - 3D 主角路线：**精密硬件中枢「Nexus Rig」**（严格基于 `app/internal/kit/appicon/icon.go` 的 3D 编织 Nexus X 核心 + 可物理爆炸拆解五层原生数据晶圆栈 + 8 大主力 Agent 星座与 6 协议星型光纤 + 悬浮无边框实机 GPU 屏）。
-  - 视觉默认策略：**曜石夜色默认 + 一键热切冷雾纸白**，切换外观时同步重算 3D 棚拍 `PMREM` 光影、雾效与金属材质反射；全站操作按钮保持简短文字标签。
-  - 布局与纯享体验：首屏 3D 展台采用 **100% 全宽通栏无边框** 铺满视口，正文采用大屏流式宽容器（`max-w-[1760px]`，超宽屏自动 5 列舒展）；内置 **网页全屏「纯享 3D 工坊」模式**（快捷键 `F` 进入 / `H` 隐藏界面 / `Esc` 退出，模型自动居中、解锁滚轮直接无级缩放与右键平移、支持 `0x` 定格至 `2.5x` 超频流光流速、一键导出高清截图及可选浏览器真全屏）。
-  - 渲染、性能与图片规范：**React 19 + TypeScript + Vite + 纯 Three.js 定制 PBR/GLSL 引擎**（零重型封装、程序化离线棚拍环境光、热循环零每帧分配、离屏自动休眠）；**网站全部静态位图强制转为 WebP、矢量图标与品牌标强制使用 SVG（零 PNG 资源加载）**；纯静态构建产物 `website/dist/` 面向 Jenkins + Nginx 静态空间分发，并动态读取 `/releases/update-windows-amd64.json` 与软件本体更新体系统一闭环（配套 `website/deploy/nginx_site.conf` 与 `jenkins_pipeline.groovy`）。
+- **官网设计与发布偏好 (`website/`)**：
+  - 3D 展示主角：围绕 AgentDeck 标志性编织几何与核心功能模块构建 3D 交互展台，全部控件、视角预设与空间标注仅使用纯产品功能描述（零底层架构、存储引擎或编译参数术语）。
+  - 视觉默认策略：**曜石夜色默认 + 一键热切冷雾纸白**，切换外观时同步重算 3D 棚拍光影、雾效与材质反射；全站操作按钮保持简短文字标签。
+  - 布局与纯享体验：首屏 3D 展台采用 **100% 全宽通栏无边框** 铺满视口，正文采用大屏流式宽容器（`max-w-[1760px]`）；内置 **网页全屏「纯享 3D 工坊」模式**（快捷键 `F` 进入 / `H` 隐藏界面 / `Esc` 退出，支持滚轮缩放、右键平移、流光流速调节、导出截图与浏览器全屏）。
+  - 对外简约原则：官网聚焦产品能力、实机界面、支持工具与下载，不放内部架构分层、数据库引擎或内部部署脚本宣传区块；技术栈内部采用 React 19 + TypeScript + Vite + 纯 Three.js，静态资源严格使用 WebP + SVG（零 PNG），产物 `website/dist/` 动态读取 `/releases/update-windows-amd64.json` 并适配 Jenkins + Nginx 静态托管（配套 `website/deploy/nginx_site.conf` 与 `jenkins_pipeline.groovy`）。
 - 单元测试与无头 UI 测试全部使用隔离临时目录与内存模拟，绝不修改本机真实 Agent 配置。
 - 编码与命名规范：文件夹名与文件名统一使用小写下划线 `_` 连接，不使用连字符 `-`（便于双击整体选中复制；仅第三方框架或标准强制约定的路径/文件名如 MyGo 自动查找的 `icon-dev.png` 或 BCP-47 `zh-Hans` 除外）；注释单行简洁、不加 emoji、开发协作默认中文回复；界面全面支持 16 种语言实时热切换（含阿拉伯语 RTL 镜像布局），词条统一采用单语言文件 `app/internal/kit/i18n/catalogs/<lang>.json` 与 `t_` 前缀小写下划线键规范（`^t_[a-z0-9_]+$`，复数走 `key_<category>`），严禁在 `shell`、`core/uikit` 或任意 `modules/*/ui` 视图层新增未走 `i18n` 的裸写中文文案（受 `TestArchGuardZeroHardcodedCJKInAllUI` 与 `TestCatalogIntegrityAll16Locales` 强制守卫）。
 - 协作与决策约定：遇到需用户拍板的设计/实现分支时，优先通过选择器列出带 `(Recommended)` 标记的最佳实践选项供选择。
@@ -131,17 +141,29 @@ agent_deck/
   - 开发态启动默认自动展开 MyGo 原生 UI Inspector（`AGENT_DECK_NO_INSPECTOR=1` 可临时关闭），并内置底部可调高 DevTools 网络调试停靠面板（`Ctrl+Shift+L` + 顶栏 Dev 实时请求数/异常数徽标），拦截全应用 HTTP（Gateway / NetCheck / SpeedTest / Updater / 默认 Transport，测速大包仅元数据、Body 截断 64KB、敏感头默认脱敏、支持分段 Timing 瀑布条、JSON 格式化、一键复制给 AI / cURL 与一键重放 Replay）。
   - 正式发布版经 `-tags mygo_noinspector` 彻底编译期剥离 Inspector 触发逻辑与网络调试面板及拦截器，确保零体积与运行时开销。
 
-## 官方协议基准与生态对齐（处理协议/认证/配置/切换/更新问题时优先核对）
+## 官方协议基准与本地参考仓库（处理协议/认证/配置/切换/更新问题时优先核对）
 
-一切参数、路径、认证模式与更新通道均以各官方客户端文档、开放源码与实际规范为准：
+排查或改动协议转换、认证、配置读写、上游切换与更新逻辑时，先查看参考项目的请求数据链路与成熟做法，**但一切参数、请求路径、响应格式与更新通道最终一律以官方源码与逆向标准为准**，禁止臆造字段：
 
-- **主力 Agent 官方协议与更新基准**：
-  - **Claude Code / Cursor**：Claude Messages 协议、官方环境变量清单与端点规范
-  - **Codex CLI**：OpenAI Responses 协议、`config.toml` / `auth.json` 与官方更新通道
-  - **Grok Build**：Grok Responses 协议、`~/.grok/config.toml` / `auth.json` 与官方更新通道
-  - **Kiro IDE / `kiro-cli`**：AWS EventStream、Social/IdC 认证与官方 Manifest
-  - **Antigravity / Gemini CLI**：公开 Gemini API / OAuth 认证轨道与官方更新 Manifest
-- **协议转发与多供应商生态参考**：遵循业界主流多协议网关与供应商配置切换最佳实践（保持官方线格式无损透传与注释保真补丁）。
+- **官方协议标准与逆向分析目录（最高权威基准）**：
+  - `D:\code\github_codex\codex`：Codex 官方 CLI 源码（OpenAI Responses 协议标准、`config.toml` / `auth.json` 与更新通道）
+  - `D:\code\github\grok-build`：Grok Build 官方 CLI 源码（Grok Responses 协议标准、`~/.grok/config.toml` / `auth.json` 与更新通道）
+  - `D:\code\ssx\llysc\reverse_lab\reverse_cursor`：含 Claude Code 客户端与 schema/协议笔记（逆向核对 Claude Messages 协议、官方环境变量与端点标准）
+  - `D:\code\ssx\llysc\reverse_lab\reverse_kiro`：Kiro IDE / `kiro-cli` 逆向分析（AWS EventStream、Social/IdC 认证与官方 Manifest）
+  - `D:\code\ssx\llysc\reverse_lab\reverse_antigravity`：Antigravity / Gemini 逆向分析（公开 Gemini API / Cloud Code Private API 协议对比与 OAuth 轨道）
+- **请求数据链路与多供应商切换参考项目**：
+  - `D:\code\github_claude\CLIProxyAPI`：多协议 CLI 代理转发与 OAuth 链路参考
+  - `D:\code\github_claude\sub2api` 与 `D:\code\github_claude\sub2api_ranxi2001`（中转版）：多协议中转与流式转换参考
+  - `D:\code\github_claude\new-api`：多上游模型聚合与协议兼容参考
+  - `D:\code\github_claude\cc-switch`：使用广泛的多 Agent 供应商配置切换管理参考
+  - `D:\code\ssx\llysc`：自研网关项目参考
+  - `D:\code\github_code_agent`：各类主流 AI Coding Agent 源码参考合集
+  - `D:\code\github_claude`：其他同类协议代理与 Claude 生态参考项目合集
+
+## 对外界面与文案简约原则
+
+- 底层架构分层（L0–L4）、嵌入式存储引擎选型（Otter/Turso/Pebble/DuckDB/Zvec）、编译标签、Go AST 门禁与 CI/Nginx 部署细节仅保留在指导文件（`AGENTS.md` / `CLAUDE.md` / `DEC.md`）中，**不在官网、桌面端主界面文案或用户向 `README.md` 中做技术架构宣传**。
+- 官网、应用内文案（含 16 语词表）与 `README.md` 保持简约、克制、直白：直接说明功能与体验，避免“次世代/重炮/底座/硬核/全链路/零 WebView2”等营销或底层炫技表述；应用内「关于」页默认展示简洁版本、更新、目录与诊断入口，构建信息与开源组件清单默认折叠按需展开。
 
 ## 源码草稿与跨环境终端
 

@@ -335,7 +335,17 @@ func (m *Module) runSingleClientReloadActionAsync(cl registry.AffectedRunningCli
 				if nextPlan != nil {
 					m.applyRecheckedPlanLocked(*nextPlan)
 				}
-				m.toast(cl.DisplayName, res.Message, "success")
+				// 复检若证实旧进程仍未替换，立即撤回成功回执与成功 Toast，杜绝虚报成功。
+				if !m.clientReloadModal.Resolved[cl.Key()] {
+					staleErr := m.reloadVerificationError(cl.Key())
+					m.clientReloadModal.Results[cl.Key()] = registry.ClientReloadActionResult{
+						Success: false,
+						Error:   staleErr,
+					}
+					m.toast(i18n.T("t_client_reload_toast_action_failed"), staleErr, "error")
+				} else {
+					m.toast(cl.DisplayName, res.Message, "success")
+				}
 			} else {
 				m.toast(i18n.T("t_client_reload_toast_action_failed"), firstNonEmpty(res.Error, res.Message), "error")
 			}
@@ -434,6 +444,23 @@ func (m *Module) runBatchClientReloadAsync() {
 				}
 			}
 			m.applyRecheckedPlanLocked(rechecked)
+			// 复检后核销虚报：命令返回成功但目标仍为陈旧时撤回成功回执并修正批处理统计。
+			for id, res := range results {
+				if res.Success && !m.clientReloadModal.Resolved[id] {
+					staleErr := m.reloadVerificationError(id)
+					m.clientReloadModal.Results[id] = registry.ClientReloadActionResult{
+						Success: false,
+						Error:   staleErr,
+					}
+					if okCnt > 0 {
+						okCnt--
+					}
+					failCnt++
+					if firstErr == "" {
+						firstErr = staleErr
+					}
+				}
+			}
 			m.syncPendingReloadPlanFromModalLocked()
 			if failCnt > 0 {
 				m.toast(i18n.T("t_client_reload_toast_action_failed"), i18n.Tf("t_client_reload_batch_partial", i18n.Args{
@@ -487,6 +514,17 @@ func (m *Module) recheckClientReloadModalAsync() {
 	}
 }
 
+func (m *Module) reloadVerificationError(key string) string {
+	for _, issue := range m.clientReloadModal.Plan.ProbeErrors {
+		for _, cl := range m.clientReloadModal.Plan.Clients {
+			if cl.Key() == key && issue.Request.MatchesClient(cl) && issue.Message != "" {
+				return issue.Message
+			}
+		}
+	}
+	return i18n.T("t_client_reload_verify_still_stale")
+}
+
 func (m *Module) applyRecheckedPlanLocked(rechecked registry.ClientReloadPlan) {
 	rm := &m.clientReloadModal
 	rechecked.ConfirmedRequests = append(rechecked.ConfirmedRequests, rm.Plan.ConfirmedRequests...)
@@ -512,10 +550,13 @@ func (m *Module) applyRecheckedPlanLocked(rechecked registry.ClientReloadPlan) {
 				unknown = unknown || issue.Request.MatchesClient(*cur)
 			}
 			if unknown {
+				delete(rm.Resolved, cur.Key())
+				delete(rm.Fresh, cur.Key())
 				continue
 			}
 			cur.Stale = false
 			cur.PIDs = nil
+			delete(rm.Fresh, cur.Key())
 			rm.Resolved[cur.Key()] = true
 			continue
 		}
@@ -628,9 +669,9 @@ func (m *Module) renderClientReloadModal(p uikit.Palette) {
 				}
 			}
 
-			ui.Column().Key("cr-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(ui.Current())), s.Right(0), s.Bottom(0), s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("cr-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(ui.Current())), s.Right(0), s.Bottom(0), s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(39), uikit.EditorModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("cr-panel").Selectable().Style(s.Width(m.coreModalWidthFunc(650, 48)), s.MaxWidth(s.Percent(100)), s.MaxHeight(uikit.OverlayMaxHeightFunc(ui.Current(), 680, 24)), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_client_reload_modal_title"))
-					uikit.StyleFloatingPanel(panel, p, 13, false)
+					styleAgentDialog(panel, p, 13)
 
 					panel.Children(func() {
 						// 顶部标题栏
@@ -870,6 +911,12 @@ func (m *Module) renderClientReloadCard(p uikit.Palette, cl registry.AffectedRun
 						m.runSingleClientReloadActionAsync(cl, registry.ActionRestartDaemon)
 					})
 
+					if cmdText := strings.TrimSpace(cl.CLICommand); cmdText != "" {
+						uikit.RenderPillButton(p, "cr-act-daemon-copy-"+cl.Key(), uikit.IconCopy, i18n.T("t_client_reload_btn_copy_daemon_cmd"), false, func() {
+							m.copyDaemonRestartCommand(cl, cmdText)
+						})
+					}
+
 					if cl.CanKillOnly {
 						uikit.RenderPillButton(p, "cr-act-daemon-kill-"+cl.Key(), uikit.IconClose, i18n.T("t_client_reload_btn_kill_only"), false, func() {
 							m.runSingleClientReloadActionAsync(cl, registry.ActionKillOnly)
@@ -941,6 +988,18 @@ func (m *Module) copyVSCodeReloadCommand(ideName string) {
 	m.toast(
 		i18n.T("t_client_reload_copied_cmd_title"),
 		i18n.Tf("t_client_reload_copied_cmd_desc", i18n.Args{"ide": ideName}),
+		"info",
+	)
+}
+
+func (m *Module) copyDaemonRestartCommand(cl registry.AffectedRunningClient, cmdText string) {
+	if m.host != nil {
+		m.host.CopyToClipboard(cmdText)
+	}
+	envLabel := firstNonEmpty(cl.Env.Label, cl.Env.Distro, cl.Env.ID, cl.DisplayName)
+	m.toast(
+		i18n.T("t_client_reload_copied_daemon_cmd_title"),
+		i18n.Tf("t_client_reload_copied_daemon_cmd_desc", i18n.Args{"env": envLabel, "cmd": cmdText}),
 		"info",
 	)
 }

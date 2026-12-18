@@ -585,6 +585,7 @@ func runElevatedTerminalApp(spec termkit.ElevatedLaunchSpec) error {
 			w.SetOpacity(float64(op) / 100.0)
 		}
 		_ = w.SetIcon(appIcon)
+		_ = uikit.SetWindowCornerPreference(w.NativeHandle(), uikit.WindowCornerRound)
 		w.OnClose(func(*mygo.CloseEvent) { cleanup() })
 		w.OnClosed(cleanup)
 		mu.Lock()

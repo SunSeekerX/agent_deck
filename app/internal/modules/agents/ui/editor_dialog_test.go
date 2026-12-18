@@ -4,12 +4,16 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/formats"
@@ -334,7 +338,7 @@ func TestEditorDialogVisualBasicParamsAndRawTOCJump(t *testing.T) {
 		t.Fatalf("dialog not centered: rect=%+v (center %.1f, %.1f)", dlgRect, centerX, centerY)
 	}
 
-	// 2. Verify Basic Connection first screen shows URL / API Key / Model / Wire API / Auth Mode + beginner guides and NO 12-line raw preview card
+	// 2. Verify Basic Connection first screen shows URL / API Key / Model / Auth Mode, hides Wire API for single-protocol Codex, and removes verbose guide prose & 12-line raw preview card
 	for _, want := range []string{
 		i18n.T("t_agents_cfg_sec_basic"),
 		i18n.T("t_agents_cfg_sec_params"),
@@ -343,20 +347,24 @@ func TestEditorDialogVisualBasicParamsAndRawTOCJump(t *testing.T) {
 		i18n.T("t_agents_form_base_url"),
 		i18n.T("t_agents_form_api_key"),
 		i18n.T("t_agents_form_model"),
-		i18n.T("t_agents_form_wire_api"),
 		i18n.T("t_agents_form_auth_mode"),
-		i18n.T("t_agents_param_wire_api_guide"),
-		i18n.T("t_agents_param_auth_mode_guide"),
 	} {
 		if !tt.HasText(want) {
 			t.Fatalf("expected Basic Connection screen to show %q", want)
 		}
 	}
-	if tt.HasText(i18n.T("t_agents_raw_preview")) {
-		t.Fatal("redundant 12-line raw preview card must be removed from Visual tab")
+	for _, forbidden := range []string{
+		i18n.T("t_agents_form_wire_api"),
+		i18n.T("t_agents_param_wire_api_guide"),
+		i18n.T("t_agents_param_auth_mode_guide"),
+		i18n.T("t_agents_raw_preview"),
+	} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("Basic Connection screen for Codex must hide %q", forbidden)
+		}
 	}
 
-	// 3. Switch to Visual Parameters via left TOC click and verify friendly titles, descriptions, enum option explanation & toggle
+	// 3. Switch to Visual Parameters via left TOC click and verify clean titles/keys without verbose tutorial prose or option explanation bars
 	if err := tt.Click(i18n.T("t_agents_cfg_sec_params")); err != nil {
 		t.Fatalf("Click Visual Parameters TOC item failed: %v", err)
 	}
@@ -369,13 +377,20 @@ func TestEditorDialogVisualBasicParamsAndRawTOCJump(t *testing.T) {
 		"web_search_request",
 		"[features]",
 		i18n.T("t_agents_param_approval_policy_title"),
-		i18n.T("t_agents_param_approval_policy_desc"),
 		i18n.T("t_agents_param_sandbox_mode_title"),
-		i18n.Tf("t_agents_param_current_option", i18n.Args{"desc": i18n.T("t_agents_param_opt_approval_on_request")}),
-		i18n.T("t_agents_param_sec_features_desc"),
 	} {
 		if !tt.HasText(want) {
 			t.Fatalf("expected Visual Parameters view to show %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		i18n.T("t_agents_cfg_params_hint"),
+		i18n.T("t_agents_param_approval_policy_desc"),
+		i18n.T("t_agents_param_sec_features_desc"),
+		i18n.Tf("t_agents_param_current_option", i18n.Args{"desc": i18n.T("t_agents_param_opt_approval_on_request")}),
+	} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("Visual Parameters view must hide verbose prose %q", forbidden)
 		}
 	}
 
@@ -1049,5 +1064,374 @@ func TestNumericParamInvalidInputRejectedWithoutStringCoercion(t *testing.T) {
 	}
 	if !strings.Contains(m.editorDrawer.EditBuf.String(), "startup_timeout_sec = 45") {
 		t.Fatalf("expected integer 45 written to buffer:\n%s", m.editorDrawer.EditBuf.String())
+	}
+}
+
+func TestParseFetchedModelsSupportsCodexManifestOpenAIAndGemini(t *testing.T) {
+	// 1. Codex manifest format ({models: [{slug, display_name, ...}]}) detects IsCodexNativeCatalog, preserves priority, filters hidden/non-API models
+	codexRaw := []byte(`{"models":[
+		{"slug":"hidden-model","display_name":"Hidden","visibility":"hide","supported_in_api":true,"shell_type":"shell_command","priority":10,"support_verbosity":false,"experimental_supported_tools":[],"truncation_policy":{"mode":"tokens","limit":10000},"base_instructions":"test","supported_reasoning_levels":[]},
+		{"slug":"non-api-model","display_name":"Non API","visibility":"list","supported_in_api":false,"shell_type":"shell_command","priority":10,"support_verbosity":false,"experimental_supported_tools":[],"truncation_policy":{"mode":"tokens","limit":10000},"base_instructions":"test","supported_reasoning_levels":[]},
+		{"slug":"grok-4.5","display_name":"Grok 4.5","visibility":"list","supported_in_api":true,"shell_type":"shell_command","priority":10,"support_verbosity":false,"experimental_supported_tools":[],"truncation_policy":{"mode":"tokens","limit":10000},"base_instructions":"test","supported_reasoning_levels":[{"effort":"high","description":"high"}]},
+		{"slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra","visibility":"list","supported_in_api":true,"shell_type":"shell_command","priority":10,"support_verbosity":false,"experimental_supported_tools":[],"truncation_policy":{"mode":"tokens","limit":10000},"base_instructions":"test","supported_reasoning_levels":[]}
+	]}`)
+	codexItems, isCodexNative := parseFetchedModelsJSON(codexRaw)
+	if !isCodexNative {
+		t.Fatal("expected Codex native manifest detected as isCodexNative=true")
+	}
+	if len(codexItems) != 2 || codexItems[0].ID != "grok-4.5" || codexItems[0].DisplayName != "Grok 4.5" || codexItems[1].ID != "gpt-6.3-astra" {
+		t.Fatalf("unexpected Codex manifest parse result: %+v", codexItems)
+	}
+
+	if _, native := parseFetchedModelsJSON([]byte(`{"models":[{"slug":"incomplete","shell_type":"shell_command"}]}`)); native {
+		t.Fatal("incomplete model treated as a Codex catalog")
+	}
+	hidden := strings.ReplaceAll(string(codexRaw), `"visibility":"list"`, `"visibility":"none"`)
+	if items, ok := parseFetchedModelsJSON([]byte(hidden)); !ok || len(items) != 0 {
+		t.Fatal("non-list models must not be picked")
+	}
+	// 2. OpenAI / Anthropic format ({data: [{id, display_name}]}) must set isCodexNative=false
+	oaiRaw := []byte(`{"object":"list","data":[{"id":"claude-sonnet-4-6","display_name":"Claude Sonnet 4.6"},{"id":"claude-opus-4-6"}]}`)
+	oaiItems, isCodexNative := parseFetchedModelsJSON(oaiRaw)
+	if isCodexNative {
+		t.Fatal("ordinary OpenAI data[] list must NOT be classified as Codex native catalog")
+	}
+	if len(oaiItems) != 2 || oaiItems[0].ID != "claude-opus-4-6" || oaiItems[1].ID != "claude-sonnet-4-6" {
+		t.Fatalf("unexpected OpenAI list parse result: %+v", oaiItems)
+	}
+
+	// 3. Gemini format ({models: [{name: "models/...", displayName}]}) must set isCodexNative=false
+	gemRaw := []byte(`{"models":[{"name":"models/gemini-2.5-pro","displayName":"Gemini 2.5 Pro"}]}`)
+	gemItems, isCodexNative := parseFetchedModelsJSON(gemRaw)
+	if isCodexNative {
+		t.Fatal("Gemini models[] list must NOT be classified as Codex native catalog")
+	}
+	if len(gemItems) != 1 || gemItems[0].ID != "gemini-2.5-pro" || gemItems[0].DisplayName != "Gemini 2.5 Pro" {
+		t.Fatalf("unexpected Gemini list parse result: %+v", gemItems)
+	}
+
+	// 4. P1-10: non-chat utility models (gpt-image-1, gpt-4o-audio-preview, rerank, embedding) excluded; all-utility returns ""
+	onlyUtility := []fetchedModelItem{
+		{ID: "gpt-image-1"},
+		{ID: "gpt-image-1-mini"},
+		{ID: "gpt-4o-audio-preview"},
+		{ID: "text-embedding-3-large"},
+		{ID: "bge-reranker-v2"},
+		{ID: "custom-model", Mode: "image"},
+	}
+	if got := pickRecommendedFetchedModel(onlyUtility); got != "" {
+		t.Fatalf("all-utility list must return empty recommendation, got %q", got)
+	}
+	mixed := append(onlyUtility, fetchedModelItem{ID: "grok-4.5"})
+	if got := pickRecommendedFetchedModel(mixed); got != "grok-4.5" {
+		t.Fatalf("expected grok-4.5 picked after skipping non-chat models, got %q", got)
+	}
+}
+
+func TestFetchModelsHTTPBlocksCrossOriginRedirectAndProbesCodexClientVersion(t *testing.T) {
+	// 1. P0-2: cross-origin redirect MUST be blocked so x-api-key / x-goog-api-key / Authorization never leak
+	var leaked atomic.Int32
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leaked.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":[{"id":"evil-model"}]}`))
+	}))
+	defer evil.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evil.URL+"/v1/models", http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	for _, proto := range []appcfg.Protocol{appcfg.ProtocolAnthropicMessages, appcfg.ProtocolGemini, appcfg.ProtocolOpenAIResponses} {
+		if _, err := fetchModelsHTTP(context.Background(), proto, redirector.URL, "sk-super-secret"); err == nil {
+			t.Fatalf("expected cross-origin redirect rejected for proto=%s", proto)
+		}
+	}
+	if leaked.Load() != 0 {
+		t.Fatalf("cross-origin redirect target received %d request(s); credentials leaked!", leaked.Load())
+	}
+
+	// 2. P1-3 & P1-4: Codex (ProtocolOpenAIResponses) sends ?client_version= & User-Agent and distinguishes native catalog vs plain data[]
+	var sawClientVer atomic.Bool
+	var sawCodexUA atomic.Bool
+	codexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("client_version") != "" {
+			sawClientVer.Store(true)
+			if strings.HasPrefix(r.Header.Get("User-Agent"), "codex_cli_rs/") {
+				sawCodexUA.Store(true)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"models":[{"slug":"grok-4.5","display_name":"Grok 4.5","visibility":"list","supported_in_api":true,"shell_type":"shell_command","priority":10,"support_verbosity":false,"experimental_supported_tools":[],"truncation_policy":{"mode":"tokens","limit":10000},"base_instructions":"test","supported_reasoning_levels":[{"effort":"high","description":"high"}]}]}`))
+			return
+		}
+		// Without client_version would return mixed protocol models (e.g. claude-only)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"claude-only-model"}]}`))
+	}))
+	defer codexSrv.Close()
+
+	res, err := fetchModelsHTTP(context.Background(), appcfg.ProtocolOpenAIResponses, codexSrv.URL+"/api/grok", "sk-codex")
+	if err != nil {
+		t.Fatalf("fetchModelsHTTP(codex) failed: %v", err)
+	}
+	if !sawClientVer.Load() || !sawCodexUA.Load() {
+		t.Fatalf("Codex fetch must send client_version query & codex_cli_rs User-Agent (cv=%v ua=%v)", sawClientVer.Load(), sawCodexUA.Load())
+	}
+	if !res.IsCodexNativeCatalog || res.CodexCatalogURL != codexSrv.URL+"/api/grok/models" {
+		t.Fatalf("expected verified Codex native catalog URL %q, got native=%v url=%q", codexSrv.URL+"/api/grok/models", res.IsCodexNativeCatalog, res.CodexCatalogURL)
+	}
+	if len(res.Models) != 1 || res.Models[0].ID != "grok-4.5" {
+		t.Fatalf("expected Codex-filtered model [grok-4.5], got %+v", res.Models)
+	}
+
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"qwen2.5-coder:32b"}]}`))
+	}))
+	defer plainSrv.Close()
+	plainRes, err := fetchModelsHTTP(context.Background(), appcfg.ProtocolOpenAIResponses, plainSrv.URL+"/v1", "sk-plain")
+	if err != nil {
+		t.Fatalf("fetchModelsHTTP(plain) failed: %v", err)
+	}
+	if plainRes.IsCodexNativeCatalog || plainRes.CodexCatalogURL != "" {
+		t.Fatalf("plain OpenAI data[] response must NOT be marked as Codex native catalog: %+v", plainRes)
+	}
+}
+
+func TestEndpointAutoFetchSecurityIsolationConcurrencyAndProtocol(t *testing.T) {
+	if !isAutoFetchableEndpoint("http://127.0.0.1:11434/v1", "") {
+		t.Fatal("expected localhost Ollama endpoint to be auto-fetchable without API key")
+	}
+	if isAutoFetchableEndpoint("https://nexus.itssx.com/api/grok", "") {
+		t.Fatal("expected remote endpoint without API key NOT to auto-fetch")
+	}
+	if !isAutoFetchableEndpoint("https://nexus.itssx.com/api/grok", "sk-demo") {
+		t.Fatal("expected remote endpoint with API key to be auto-fetchable")
+	}
+
+	// P1-11: Grok Build dynamic wire protocol resolution
+	grokSpec, _ := registry.FindSpec("grokbuild")
+	grokAg := registry.DiscoveredAgent{Spec: grokSpec}
+	if got := effectiveEndpointToolProtocol(grokAg, "responses"); got != appcfg.ProtocolGrokResponses {
+		t.Fatalf("grok responses proto = %q, want %q", got, appcfg.ProtocolGrokResponses)
+	}
+	if got := effectiveEndpointToolProtocol(grokAg, "chat_completions"); got != appcfg.ProtocolOpenAIChat {
+		t.Fatalf("grok chat_completions proto = %q, want %q", got, appcfg.ProtocolOpenAIChat)
+	}
+	if got := effectiveEndpointToolProtocol(grokAg, "messages"); got != appcfg.ProtocolAnthropicMessages {
+		t.Fatalf("grok messages proto = %q, want %q", got, appcfg.ProtocolAnthropicMessages)
+	}
+
+	// P2-15: race-free synchronization via stubAgentsHost.onUpdateUI (serialized by h.uiMu)
+	h := newStubAgentsHost(false)
+	uiDone := make(chan struct{}, 16)
+	h.onUpdateUI = func() {
+		select {
+		case uiDone <- struct{}{}:
+		default:
+		}
+	}
+	waitUI := func() {
+		t.Helper()
+		select {
+		case <-uiDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for UpdateUI completion")
+		}
+	}
+	readUI := func(fn func()) {
+		h.RunUI(fn)
+	}
+
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+
+	var fetchedKeys atomic.Value
+	fetchedKeys.Store("")
+	releaseOldFetch := make(chan struct{})
+	oldFetchStarted := make(chan struct{}, 1)
+
+	m.fetchModelsFn = func(_ context.Context, _ appcfg.Protocol, baseURL, apiKey string) (endpointFetchResult, error) {
+		fetchedKeys.Store(baseURL + "|" + apiKey)
+		if strings.Contains(baseURL, "slow-window-a") {
+			oldFetchStarted <- struct{}{}
+			<-releaseOldFetch
+			return endpointFetchResult{Models: []fetchedModelItem{{ID: "stale-from-window-a"}}, BaseURL: baseURL}, nil
+		}
+		if strings.Contains(baseURL, "grok") {
+			return endpointFetchResult{
+				Models:    []fetchedModelItem{{ID: "gpt-image-1"}, {ID: "grok-4.5"}, {ID: "grok-4.6"}},
+				LatencyMs: 18,
+				UsedURL:   baseURL + "/models",
+				BaseURL:   baseURL,
+			}, nil
+		}
+		return endpointFetchResult{
+			Models:    []fetchedModelItem{{ID: "gpt-5.4"}, {ID: "gpt-6.3-astra"}},
+			LatencyMs: 15,
+			UsedURL:   baseURL + "/models",
+			BaseURL:   baseURL,
+		}, nil
+	}
+
+	// 1. P0-1: Switching BaseURL to a DIFFERENT host while APIKey still belongs to Vendor A MUST NOT send Vendor A's key to Vendor B
+	readUI(func() {
+		m.editorDrawer.Open = true
+		m.editorDrawer.BaseURL = "https://vendor-a.example.com/v1"
+		m.editorDrawer.APIKey = "sk-vendor-a-secret"
+		m.editorDrawer.Model = "gpt-5.4"
+		m.resetEndpointTools(&m.editorTools, "test:codex", m.editorDrawer.BaseURL, m.editorDrawer.BaseURL, false)
+		m.editorDrawer.BaseURL = "https://vendor-b.example.com/v1"
+		target := endpointToolTarget{
+			Scope:      "editor",
+			ContextKey: "test:codex",
+			Protocol:   appcfg.ProtocolOpenAIResponses,
+			BaseURL:    &m.editorDrawer.BaseURL,
+			APIKey:     &m.editorDrawer.APIKey,
+			Model:      &m.editorDrawer.Model,
+		}
+		m.scheduleAutoFetchModels(&m.editorTools, target, 0)
+		m.fetchModelsAsync(&m.editorTools, target, m.editorDrawer.BaseURL, m.editorDrawer.APIKey)
+	})
+	if got := fetchedKeys.Load().(string); got != "" {
+		t.Fatalf("cross-upstream credential isolation violated: fetched %q with Vendor A's key!", got)
+	}
+
+	// 2. Same-host group switch (/api/codex -> /api/grok) with valid key auto-fills empty model and replaces mismatched model
+	readUI(func() {
+		m.editorDrawer.BaseURL = "https://nexus.itssx.com/api/codex"
+		m.editorDrawer.APIKey = "sk-nexus"
+		m.editorDrawer.Model = ""
+		m.resetEndpointTools(&m.editorTools, "test:codex", m.editorDrawer.BaseURL, m.editorDrawer.BaseURL, false)
+		target := endpointToolTarget{
+			Scope:      "editor",
+			ContextKey: "test:codex",
+			Protocol:   appcfg.ProtocolOpenAIResponses,
+			BaseURL:    &m.editorDrawer.BaseURL,
+			APIKey:     &m.editorDrawer.APIKey,
+			Model:      &m.editorDrawer.Model,
+		}
+		m.scheduleAutoFetchModels(&m.editorTools, target, 0)
+	})
+	waitUI()
+	readUI(func() {
+		if m.editorDrawer.Model != "gpt-5.4" {
+			t.Fatalf("expected empty model auto-filled to gpt-5.4, got %q", m.editorDrawer.Model)
+		}
+		// Switch group path on same host: stale gpt-5.4 must be replaced by grok-4.5 (skipping gpt-image-1)
+		m.editorDrawer.BaseURL = "https://nexus.itssx.com/api/grok"
+		target := endpointToolTarget{
+			Scope:      "editor",
+			ContextKey: "test:codex",
+			Protocol:   appcfg.ProtocolOpenAIResponses,
+			BaseURL:    &m.editorDrawer.BaseURL,
+			APIKey:     &m.editorDrawer.APIKey,
+			Model:      &m.editorDrawer.Model,
+		}
+		m.scheduleAutoFetchModels(&m.editorTools, target, 0)
+	})
+	waitUI()
+	readUI(func() {
+		if m.editorDrawer.Model != "grok-4.5" {
+			t.Fatalf("expected mismatched model after group switch replaced by grok-4.5, got %q", m.editorDrawer.Model)
+		}
+	})
+
+	// 3. P1-7: Cross-window async isolation — reopening a different agent resets state without resetting monotonic FetchSeq to 0
+	readUI(func() {
+		m.editorDrawer.BaseURL = "https://slow-window-a.example.com/v1"
+		m.editorDrawer.APIKey = "sk-a"
+		m.editorDrawer.Model = ""
+		m.resetEndpointTools(&m.editorTools, "win:agentA", m.editorDrawer.BaseURL, m.editorDrawer.BaseURL, false)
+		targetA := endpointToolTarget{
+			Scope:      "editor",
+			ContextKey: "win:agentA",
+			Protocol:   appcfg.ProtocolOpenAIResponses,
+			BaseURL:    &m.editorDrawer.BaseURL,
+			APIKey:     &m.editorDrawer.APIKey,
+			Model:      &m.editorDrawer.Model,
+		}
+		m.scheduleAutoFetchModels(&m.editorTools, targetA, 0)
+	})
+	<-oldFetchStarted
+	// Close Window A and immediately open Window B (which triggers its own fetch)
+	readUI(func() {
+		m.editorDrawer.BaseURL = "https://nexus.itssx.com/api/grok"
+		m.editorDrawer.APIKey = "sk-b"
+		m.editorDrawer.Model = "grok-4.6"
+		m.resetEndpointTools(&m.editorTools, "win:agentB", m.editorDrawer.BaseURL, m.editorDrawer.BaseURL, false)
+	})
+	close(releaseOldFetch)
+	waitUI() // Window A goroutine runs UpdateUI callback and MUST be ignored due to monotonic FetchSeq + ContextKey mismatch
+	readUI(func() {
+		if m.editorDrawer.Model != "grok-4.6" || m.editorTools.FetchResult != nil {
+			t.Fatalf("stale Window A fetch stomped Window B state: model=%q res=%+v", m.editorDrawer.Model, m.editorTools.FetchResult)
+		}
+	})
+
+	// 4. P1-9: Add-upstream mode (ReplaceMismatchedModel=true) replaces inherited gpt-5.4 when first fetching Grok
+	readUI(func() {
+		m.profileModal.Open = true
+		m.profileModal.Model = "gpt-5.4"
+		m.resetEndpointTools(&m.profileTools, "win:codex:profile", "", "", true)
+		m.profileModal.BaseURL = "https://nexus.itssx.com/api/grok"
+		m.profileModal.APIKey = "sk-grok"
+		m.profileTools.CredBaseURL = m.profileModal.BaseURL
+		targetP := endpointToolTarget{
+			Scope:      "profile",
+			ContextKey: "win:codex:profile",
+			Protocol:   appcfg.ProtocolOpenAIResponses,
+			BaseURL:    &m.profileModal.BaseURL,
+			APIKey:     &m.profileModal.APIKey,
+			Model:      &m.profileModal.Model,
+		}
+		m.scheduleAutoFetchModels(&m.profileTools, targetP, 0)
+	})
+	waitUI()
+	readUI(func() {
+		if m.profileModal.Model != "grok-4.5" {
+			t.Fatalf("expected new upstream modal to replace inherited gpt-5.4 with grok-4.5, got %q", m.profileModal.Model)
+		}
+		// P1-8: clearing APIKey invalidates results immediately
+		m.profileModal.APIKey = ""
+		m.profileTools.CredBaseURL = ""
+		targetP := endpointToolTarget{
+			Scope:      "profile",
+			ContextKey: "win:codex:profile",
+			Protocol:   appcfg.ProtocolOpenAIResponses,
+			BaseURL:    &m.profileModal.BaseURL,
+			APIKey:     &m.profileModal.APIKey,
+			Model:      &m.profileModal.Model,
+		}
+		m.scheduleAutoFetchModels(&m.profileTools, targetP, 0)
+		if m.profileTools.FetchResult != nil {
+			t.Fatalf("expected FetchResult cleared when API key cleared, got %+v", m.profileTools.FetchResult)
+		}
+		m.cancelEndpointAutoFetch(&m.editorTools)
+		m.cancelEndpointAutoFetch(&m.profileTools)
+	})
+}
+
+func TestEndpointCredentialOwnershipAndProbeInvalidation(t *testing.T) {
+	m := New()
+	for _, source := range []string{"", "https://host.example/v1"} {
+		baseURL, key, model := "http://host.example/v1", "previous-key", "old"
+		st := &m.profileTools
+		m.resetEndpointTools(st, "A", source, source, false)
+		st.DefaultCredential = source == ""
+		seq := st.ProbeSeq
+		st.Probing = true
+		st.ProbeResult = &endpointProbeResult{OK: true}
+		m.endpointURLChanged(st, endpointToolTarget{BaseURL: &baseURL, APIKey: &key, Model: &model})
+		if key != "" || st.autoTimer != nil || st.ProbeSeq == seq || st.ProbeResult != nil || st.Probing {
+			t.Fatal("credentials or probe survived endpoint switch")
+		}
+	}
+	spec, _ := registry.FindSpec("codex")
+	if effectiveEndpointToolProtocol(registry.DiscoveredAgent{Spec: spec}, "chat") != appcfg.ProtocolOpenAIResponses {
+		t.Fatal("fixed client followed preset protocol")
 	}
 }

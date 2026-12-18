@@ -36,6 +36,7 @@ type codeWSSaveQueue struct {
 	jobs         []*codeWSFileSaveJob
 	pendingWS    map[string]*codeWSFileSaveJob
 	activeKey    string
+	activePath   string
 	lastWSErr    map[string]error
 	SaveWSFileFn func(wsFilePath, name string, folders []codews.WorkspaceFolder) error
 }
@@ -145,6 +146,35 @@ func (q *codeWSSaveQueue) FlushAll(trackPath string) error {
 	return errors.Join(errs...)
 }
 
+// WaitForTargets lets existing saves finish. Failed preflight must not discard pending edits.
+func (q *codeWSSaveQueue) WaitForTargets(targets []deleteTargetEntry) error {
+	if q == nil {
+		return nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.ensureInitLocked()
+	for q.workerAlive {
+		pending := pathMatchesAnyDeleteTarget(q.activePath, targets)
+		for _, job := range q.jobs {
+			if job != nil && pathMatchesAnyDeleteTarget(job.path, targets) {
+				pending = true
+				break
+			}
+		}
+		if !pending {
+			break
+		}
+		q.cond.Wait()
+	}
+	for key, err := range q.lastWSErr {
+		if err != nil && pathMatchesAnyDeleteTarget(filepath.FromSlash(key), targets) {
+			return err
+		}
+	}
+	return nil
+}
+
 func (q *codeWSSaveQueue) DiscardPending() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -201,6 +231,7 @@ func (q *codeWSSaveQueue) workerLoop() {
 			delete(q.pendingWS, job.key)
 		}
 		q.activeKey = job.key
+		q.activePath = job.path
 		saveFn := q.SaveWSFileFn
 		q.mu.Unlock()
 
@@ -220,6 +251,7 @@ func (q *codeWSSaveQueue) workerLoop() {
 		q.mu.Lock()
 		q.lastWSErr[job.key] = err
 		q.activeKey = ""
+		q.activePath = ""
 		if job.result != nil {
 			job.result <- err
 		}

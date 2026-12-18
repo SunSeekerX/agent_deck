@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
@@ -38,7 +37,13 @@ func (m *Module) BatchSetPinSelectedSessions(pinned bool) {
 		keys[i] = s.Key
 	}
 	changed := m.annotStore().SetPinnedBatch(keys, pinned)
+	m.annotRev.Add(1)
 	m.selectedKeys.Clear()
+	if m.pinnedOnly && m.hasActiveSearchQuery() {
+		m.applySessionFilterLocked()
+	} else {
+		m.listRev.Bump()
+	}
 	if pinned {
 		m.toast(i18n.T("t_sessions_batch_pin_done"), i18n.Tf("t_sessions_batch_pin_desc", i18n.Args{"count": changed}), "success")
 	} else {
@@ -77,18 +82,20 @@ func (m *Module) BatchExportSelectedSessionsMarkdownAsync() {
 	}
 
 	m.batchExportBusy = true
-	dir, err := os.UserHomeDir()
-	if err != nil {
-		dir = appcfg.TempDir()
-	}
-	exportDir := filepath.Join(dir, "Downloads", "agent_deck_sessions_"+time.Now().Format("20060102_150405"))
+	exportDir := filepath.Join(m.resolveExportDir(), "agent_deck_sessions_"+time.Now().Format("20060102_150405"))
 	store := m.store
 	enableCache := m.cfg().Storage.EnableDetailCache
-	snapList := append([]sessions.SessionMeta(nil), checked...)
+	snapList := make([]sessions.SessionMeta, 0, len(checked))
+	for _, meta := range checked {
+		if latest, ok := m.FindSession(meta.Key); ok {
+			meta = latest
+		}
+		snapList = append(snapList, meta)
+	}
 
 	go func() {
 		if mkErr := os.MkdirAll(exportDir, 0o755); mkErr != nil {
-			m.updateUI(func() {
+			m.runOnUI(func() {
 				m.batchExportBusy = false
 				m.toast(i18n.T("t_sessions_toast_export_failed"), i18n.FormatError(mkErr), "error")
 			})
@@ -97,7 +104,13 @@ func (m *Module) BatchExportSelectedSessionsMarkdownAsync() {
 		okCnt, failCnt := 0, 0
 		repl := strings.NewReplacer("/", "_", `\`, "_", ":", "_", " ", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
 		for idx, meta := range snapList {
-			det, lerr := m.loadSessionDetail(meta, store, enableCache)
+			if isLocalFileSessionSource(meta.SourcePath) {
+				if fi, serr := os.Stat(meta.SourcePath); serr == nil && !fi.IsDir() {
+					meta.SourceSize = fi.Size()
+					meta.SourceMtime = fi.ModTime().UnixMilli()
+				}
+			}
+			det, lerr := m.loadDetail(meta, store, enableCache)
 			if lerr != nil {
 				failCnt++
 				continue
@@ -110,9 +123,10 @@ func (m *Module) BatchExportSelectedSessionsMarkdownAsync() {
 			}
 			okCnt++
 		}
-		m.updateUI(func() {
+		m.runOnUI(func() {
 			m.batchExportBusy = false
 			m.selectedKeys.Clear()
+			m.listRev.Bump()
 			kind := "success"
 			if failCnt > 0 && okCnt > 0 {
 				kind = "warning"
@@ -183,7 +197,7 @@ func (m *Module) RequestDeleteSelectedSessions() {
 		Message: i18n.Tf("t_sessions_batch_del_confirm_msg", i18n.Args{
 			"count": len(candCopy),
 			"size":  uikit.FormatBytes(totalBytes),
-		}),
+		}) + recordScopeNote(candCopy),
 		Details:      strings.Join(details, "\n"),
 		ConfirmLabel: i18n.Tf("t_sessions_cleanup_confirm_ok", i18n.Args{"count": len(candCopy)}),
 		Danger:       true,

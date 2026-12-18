@@ -9,6 +9,7 @@ import (
 
 	"agent_deck/internal/core/config"
 	"agent_deck/internal/drivers/protocols/ir"
+	"agent_deck/internal/drivers/protocols/routing"
 )
 
 const (
@@ -126,61 +127,11 @@ func (r *Router) Config() appcfg.GatewayConfig {
 
 // RouteModeForAgent 解析当前 Agent 生效的接入模式
 func (r *Router) RouteModeForAgent(agentID string, reqModel string) appcfg.RouteMode {
-	return routeModeFromConfig(r.ConfigSnapshot(), agentID, reqModel)
+	return routing.Mode(r.ConfigSnapshot(), agentID, reqModel)
 }
 
-// baseAgentID 从带环境前缀的键（如 windows:claude、wsl:ubuntu:ssx:claude）提取基础产品 ID
 func baseAgentID(agentID string) string {
-	id := strings.TrimSpace(agentID)
-	if idx := strings.LastIndexByte(id, ':'); idx >= 0 && idx < len(id)-1 {
-		return id[idx+1:]
-	}
-	return id
-}
-
-// routeModeFromConfig 基于只读配置快照解析接入模式（优先精确匹配环境键，其次兼容旧版产品 ID）
-func routeModeFromConfig(cfg *appcfg.GatewayConfig, agentID string, reqModel string) appcfg.RouteMode {
-	if cfg != nil && agentID != "" && len(cfg.AgentModes) > 0 {
-		raw, ok := lookupCaseInsensitive(cfg.AgentModes, agentID)
-		if !ok {
-			if base := baseAgentID(agentID); base != agentID {
-				raw, ok = lookupCaseInsensitive(cfg.AgentModes, base)
-			}
-		}
-		if ok {
-			switch appcfg.RouteMode(strings.ToLower(strings.TrimSpace(raw))) {
-			case appcfg.RouteDirect:
-				return appcfg.RouteDirect
-			case appcfg.RouteRouting:
-				return appcfg.RouteRouting
-			case appcfg.RouteAggregation:
-				return appcfg.RouteAggregation
-			}
-		}
-	}
-	if cfg != nil && reqModel != "" && len(cfg.ModelRoutes) > 0 {
-		if _, ok := lookupCaseInsensitive(cfg.ModelRoutes, reqModel); ok {
-			return appcfg.RouteAggregation
-		}
-	}
-	if agentID == "" {
-		return appcfg.RouteAggregation
-	}
-	return appcfg.RouteRouting
-}
-
-// routeModeLocked 在持有锁状态下解析接入模式（优先精确匹配环境键，其次兼容旧版产品 ID）
-func (r *Router) routeModeLocked(agentID string, reqModel string) appcfg.RouteMode {
-	return routeModeFromConfig(&r.cfg, agentID, reqModel)
-}
-
-// hasExplicitModelRouteLocked 判断 ModelRoutes 是否显式声明了指定模型路由
-func (r *Router) hasExplicitModelRouteLocked(reqModel string) bool {
-	if len(r.cfg.ModelRoutes) == 0 {
-		return false
-	}
-	_, ok := lookupCaseInsensitive(r.cfg.ModelRoutes, reqModel)
-	return ok
+	return routing.BaseAgentID(agentID)
 }
 
 // SelectCandidates 按接入模式、优先级与熔断状态返回有序候选上游列表
@@ -189,47 +140,7 @@ func (r *Router) SelectCandidates(agentID string, sourceProto appcfg.Protocol, r
 	defer r.mu.RUnlock()
 
 	now := r.nowFunc()
-	mode := r.routeModeLocked(agentID, reqModel)
-	reqModel = strings.TrimSpace(reqModel)
-
-	enabled := make([]appcfg.GatewayUpstream, 0, len(r.cfg.Upstreams))
-	for _, u := range r.cfg.Upstreams {
-		if !u.Enabled || strings.TrimSpace(u.BaseURL) == "" {
-			continue
-		}
-		if !matchesAgentScope(u.AgentScope, agentID, mode) {
-			continue
-		}
-		enabled = append(enabled, u)
-	}
-	if len(enabled) == 0 {
-		return mode, nil
-	}
-
-	sortUpstreamsByPriority(enabled)
-
-	var ordered []appcfg.GatewayUpstream
-	var pinnedIDs map[string]struct{}
-	switch mode {
-	case appcfg.RouteDirect:
-		sameProto := make([]appcfg.GatewayUpstream, 0, len(enabled))
-		for _, u := range enabled {
-			if isSameProtocolFamily(sourceProto, u.Protocol) {
-				sameProto = append(sameProto, u)
-			}
-		}
-		if len(sameProto) > 0 {
-			ordered = sameProto
-		} else {
-			ordered = enabled
-		}
-
-	case appcfg.RouteAggregation:
-		ordered, pinnedIDs = r.orderForAggregationLocked(enabled, reqModel)
-
-	default:
-		ordered, pinnedIDs = r.orderForRoutingLocked(enabled, sourceProto, reqModel)
-	}
+	mode, ordered, pinnedIDs := routing.Candidates(&r.cfg, agentID, sourceProto, reqModel)
 
 	// 过滤处于熔断打开期内的上游，冷却结束后自动进入半开试探
 	available := make([]appcfg.GatewayUpstream, 0, len(ordered))
@@ -250,7 +161,7 @@ func (r *Router) SelectProtocolCandidates(agentID string, protos ...appcfg.Proto
 	defer r.mu.RUnlock()
 
 	now := r.nowFunc()
-	mode := r.routeModeLocked(agentID, "")
+	mode := routing.Mode(&r.cfg, agentID, "")
 	protoSet := make(map[appcfg.Protocol]struct{}, len(protos))
 	for _, p := range protos {
 		protoSet[p] = struct{}{}
@@ -260,7 +171,7 @@ func (r *Router) SelectProtocolCandidates(agentID string, protos ...appcfg.Proto
 		if !u.Enabled || strings.TrimSpace(u.BaseURL) == "" {
 			continue
 		}
-		if !matchesAgentScope(u.AgentScope, agentID, mode) {
+		if !routing.MatchesAgentScope(u.AgentScope, agentID, mode) {
 			continue
 		}
 		if len(protoSet) > 0 {
@@ -276,7 +187,7 @@ func (r *Router) SelectProtocolCandidates(agentID string, protos ...appcfg.Proto
 	if len(matched) == 0 {
 		return nil
 	}
-	sortUpstreamsByPriority(matched)
+	routing.SortByPriority(matched)
 	r.applySWRRByPriority(matched, nil)
 	return matched
 }
@@ -363,83 +274,6 @@ func (r *Router) applySWRRToGroup(group []appcfg.GatewayUpstream) {
 	})
 	group[0] = winner
 	copy(group[1:], rest)
-}
-
-// orderForAggregationLocked 按 ModelRoutes 与上游声明模型精确匹配排序
-func (r *Router) orderForAggregationLocked(enabled []appcfg.GatewayUpstream, reqModel string) ([]appcfg.GatewayUpstream, map[string]struct{}) {
-	if reqModel == "" {
-		return enabled, nil
-	}
-	matched := make([]appcfg.GatewayUpstream, 0, len(enabled))
-	seen := make(map[string]struct{}, len(enabled))
-	var pinned map[string]struct{}
-	addIfNew := func(u appcfg.GatewayUpstream) {
-		if _, exists := seen[u.ID]; exists {
-			return
-		}
-		seen[u.ID] = struct{}{}
-		matched = append(matched, u)
-	}
-
-	if target, ok := lookupCaseInsensitive(r.cfg.ModelRoutes, reqModel); ok && strings.TrimSpace(target) != "" {
-		target = strings.TrimSpace(target)
-		for _, u := range enabled {
-			if strings.EqualFold(u.ID, target) || strings.EqualFold(u.Name, target) {
-				if pinned == nil {
-					pinned = make(map[string]struct{})
-				}
-				pinned[u.ID] = struct{}{}
-				addIfNew(u)
-			}
-		}
-	}
-
-	for _, u := range enabled {
-		if upstreamMatchesModel(u, reqModel) {
-			addIfNew(u)
-		}
-	}
-
-	if len(matched) > 0 {
-		return matched, pinned
-	}
-	return enabled, nil
-}
-
-// orderForRoutingLocked 在 Routing 模式下结合显式路由与优先级排序
-func (r *Router) orderForRoutingLocked(enabled []appcfg.GatewayUpstream, sourceProto appcfg.Protocol, reqModel string) ([]appcfg.GatewayUpstream, map[string]struct{}) {
-	if reqModel != "" {
-		if target, ok := lookupCaseInsensitive(r.cfg.ModelRoutes, reqModel); ok && strings.TrimSpace(target) != "" {
-			target = strings.TrimSpace(target)
-			ordered := make([]appcfg.GatewayUpstream, 0, len(enabled))
-			rest := make([]appcfg.GatewayUpstream, 0, len(enabled))
-			var pinned map[string]struct{}
-			for _, u := range enabled {
-				if strings.EqualFold(u.ID, target) || strings.EqualFold(u.Name, target) {
-					if pinned == nil {
-						pinned = make(map[string]struct{})
-					}
-					pinned[u.ID] = struct{}{}
-					ordered = append(ordered, u)
-				} else {
-					rest = append(rest, u)
-				}
-			}
-			return append(ordered, rest...), pinned
-		}
-	}
-	// 同优先级下优先同协议减少转换损耗，不同优先级严格遵循 Priority 升序
-	out := make([]appcfg.GatewayUpstream, len(enabled))
-	copy(out, enabled)
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Priority != out[j].Priority {
-			return out[i].Priority < out[j].Priority
-		}
-		iSame := isSameProtocolFamily(sourceProto, out[i].Protocol)
-		jSame := isSameProtocolFamily(sourceProto, out[j].Protocol)
-		return iSame && !jSame
-	})
-	return out, nil
 }
 
 // allowLocked 判断单条上游是否允许放行请求（熔断冷却到期自动半开恢复）
@@ -593,7 +427,7 @@ func (r *Router) BuildModelsList() ModelsListResponse {
 			byName[name] = u
 		}
 	}
-	sortUpstreamsByPriority(enabled)
+	routing.SortByPriority(enabled)
 
 	cards := make([]ModelCard, 0, len(enabled)*2)
 	seen := make(map[string]struct{})
@@ -733,7 +567,7 @@ func (r *Router) ResolveAgentModelOverride(agentID, reqModel string) string {
 	if len(rules) == 0 {
 		return req
 	}
-	if mapped, ok := lookupCaseInsensitive(rules, req); ok && strings.TrimSpace(mapped) != "" {
+	if mapped, ok := routing.Lookup(rules, req); ok && strings.TrimSpace(mapped) != "" {
 		return strings.TrimSpace(mapped)
 	}
 	if mapped := strings.TrimSpace(rules["*"]); mapped != "" {
@@ -742,75 +576,13 @@ func (r *Router) ResolveAgentModelOverride(agentID, reqModel string) string {
 	return req
 }
 
-// upstreamMatchesModel 判断单条上游是否显式承接指定请求模型
-func upstreamMatchesModel(u appcfg.GatewayUpstream, reqModel string) bool {
-	if containsModel(u.Models, reqModel) {
-		return true
-	}
-	if strings.EqualFold(strings.TrimSpace(u.DefaultModel), reqModel) {
-		return true
-	}
-	if len(u.ModelMap) > 0 {
-		for k := range u.ModelMap {
-			if k != "*" && strings.EqualFold(strings.TrimSpace(k), reqModel) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// containsModel 判断模型切片中是否存在指定模型名
 func containsModel(models []string, target string) bool {
-	for _, m := range models {
-		if strings.EqualFold(strings.TrimSpace(m), target) {
-			return true
-		}
-	}
-	return false
-}
-
-// matchesAgentScope 判断上游 AgentScope 是否允许当前 agentID 使用（支持环境隔离键与产品 ID）
-func matchesAgentScope(scope string, agentID string, mode appcfg.RouteMode) bool {
-	s := strings.TrimSpace(scope)
-	if s == "" || s == "*" || strings.EqualFold(s, "all") {
-		return true
-	}
-	if agentID == "" {
-		return mode == appcfg.RouteAggregation
-	}
-	if strings.EqualFold(s, agentID) {
-		return true
-	}
-	return strings.EqualFold(s, baseAgentID(agentID))
+	return routing.ContainsModel(models, target)
 }
 
 // isSameProtocolFamily 经协议驱动注册表判断源协议与目标协议是否属于同一原生线协议族
 func isSameProtocolFamily(src, dst appcfg.Protocol) bool {
 	return ir.DefaultRegistry.SameFamily(ir.ProtocolID(src), ir.ProtocolID(dst))
-}
-
-// sortUpstreamsByPriority 按 Priority 升序稳定排序（数值越小优先级越高）
-func sortUpstreamsByPriority(upstreams []appcfg.GatewayUpstream) {
-	sort.SliceStable(upstreams, func(i, j int) bool {
-		return upstreams[i].Priority < upstreams[j].Priority
-	})
-}
-
-// lookupCaseInsensitive 在 map 中执行精确优先、大小写不敏感回退的查找
-func lookupCaseInsensitive(m map[string]string, key string) (string, bool) {
-	if len(m) == 0 {
-		return "", false
-	}
-	if v, ok := m[key]; ok {
-		return v, true
-	}
-	for k, v := range m {
-		if strings.EqualFold(strings.TrimSpace(k), strings.TrimSpace(key)) {
-			return v, true
-		}
-	}
-	return "", false
 }
 
 // cloneGatewayConfig 深拷贝网关配置，防止调用方后续修改引发并发数据竞争

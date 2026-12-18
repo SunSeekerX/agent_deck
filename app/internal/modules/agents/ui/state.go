@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
@@ -19,6 +20,7 @@ import (
 	"agent_deck/internal/kit/filelock"
 	"agent_deck/internal/kit/formats"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"github.com/egoist/mygo/ui/editor"
 )
 
@@ -59,6 +61,7 @@ func (m *Module) RefreshAgentsForEnvsAsync(explicitEnvs []envscan.Environment) {
 		overrides[k] = v
 	}
 	dataDir := m.dataDir()
+	pendingUninstallPlans := m.snapshotPendingUninstallPlans()
 	discover := m.discoverFn
 	if discover == nil {
 		discover = registry.DiscoverAll
@@ -77,10 +80,11 @@ func (m *Module) RefreshAgentsForEnvsAsync(explicitEnvs []envscan.Environment) {
 		}
 
 		var (
-			wg       sync.WaitGroup
-			agents   []registry.DiscoveredAgent
-			profiles []registry.ConfigProfile
-			accounts []registry.SavedOAuthAccount
+			wg          sync.WaitGroup
+			agents      []registry.DiscoveredAgent
+			profiles    []registry.ConfigProfile
+			accounts    []registry.SavedOAuthAccount
+			goneTargets map[string]bool
 		)
 		wg.Add(2)
 		go func() {
@@ -92,6 +96,16 @@ func (m *Module) RefreshAgentsForEnvsAsync(explicitEnvs []envscan.Environment) {
 			if dataDir != "" {
 				profiles, _ = registry.ListConfigProfiles(dataDir)
 				accounts, _ = registry.ListSavedAccounts(dataDir)
+			}
+			if len(pendingUninstallPlans) > 0 {
+				goneTargets = make(map[string]bool, len(pendingUninstallPlans))
+				chkCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				for k, plan := range pendingUninstallPlans {
+					if registry.IsUninstallPlanTargetGone(chkCtx, plan) {
+						goneTargets[k] = true
+					}
+				}
 			}
 		}()
 		wg.Wait()
@@ -119,6 +133,7 @@ func (m *Module) RefreshAgentsForEnvsAsync(explicitEnvs []envscan.Environment) {
 				m.savedAccounts = accounts
 			}
 			m.syncAgentActiveProfilesLocked()
+			m.reconcilePendingLifecycleLocked(goneTargets)
 			m.scanning = false
 			m.scanStage = ""
 			m.agentVersionChecked = false
@@ -427,15 +442,16 @@ func (m *Module) confirmSwitchAccount(acc registry.SavedOAuthAccount) {
 	case "antigravity", "antigravity_cli":
 		extra = i18n.T("t_accounts_confirm_switch_extra_antigravity")
 	}
-	msg := i18n.Tf("t_accounts_confirm_switch_msg", i18n.Args{
-		"agent":   firstNonEmpty(acc.AgentName, acc.AgentID),
-		"env":     firstNonEmpty(acc.EnvLabel, acc.EnvID),
-		"account": m.formatAccountDisplay(acc.Account),
-		"extra":   extra,
-	})
+	message := func(env, account string) string {
+		return i18n.Tf("t_accounts_confirm_switch_msg", i18n.Args{
+			"agent": firstNonEmpty(acc.AgentName, acc.AgentID), "env": env, "account": account, "extra": extra,
+		})
+	}
+	env := firstNonEmpty(acc.EnvLabel, acc.EnvID)
 	m.confirm(host.ConfirmSpec{
-		Title:        i18n.T("t_accounts_confirm_switch_title"),
-		Message:      msg,
+		Title:         i18n.T("t_accounts_confirm_switch_title"),
+		Message:       message(env, acc.Account),
+		MaskedMessage: message(privacy.MaskEnvLabel(env), privacy.MaskAccount(acc.Account)),
 		ConfirmLabel: i18n.T("t_accounts_confirm_switch_ok"),
 		OnConfirm: func() {
 			m.switchSavedAccountAsync(acc)

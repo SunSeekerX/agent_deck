@@ -9,6 +9,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/drivers/sysnet"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -75,6 +76,7 @@ type sysNetPortsListKey struct {
 	selHash      uint64
 	killBusyPID  int
 	batchKilling bool
+	privacyMask  bool
 	locale       string
 }
 
@@ -100,6 +102,7 @@ type sysNetHostsHeaderKey struct {
 	hostsErr      string
 	hostsPath     string
 	locale        string
+	privacyMask   bool
 }
 
 type sysNetHostsListKey struct {
@@ -122,6 +125,7 @@ type sysNetHostsParsedKey struct {
 	hostsVer     uint64
 	selectedID   string
 	conflictsLen int
+	privacyMask  bool
 	locale       string
 }
 
@@ -142,6 +146,7 @@ type sysNetAdaptersKey struct {
 	toggleBusy  bool
 	filter      string
 	selHash     uint64
+	privacyMask bool
 	locale      string
 }
 
@@ -343,6 +348,7 @@ func (m *Module) renderSysNetPortsTab(p uikit.Palette) {
 					selHash:      selectionFingerprint(&st.SelectedPorts, selectablePortKeys),
 					killBusyPID:  st.KillBusyPID,
 					batchKilling: st.PortsBatchKilling,
+					privacyMask:  m.privacyMask(),
 					locale:       m.effectiveLocale(),
 				}
 			}, func(k sysNetPortsListKey) {
@@ -649,9 +655,10 @@ func (m *Module) renderSysNetPortRow(p uikit.Palette, st *sysNetUIState, idx int
 		})
 
 		// 绑定地址
-		bindText := fmt.Sprintf("%s:%d", port.Address, port.Port)
-		if strings.Contains(port.Address, ":") {
-			bindText = fmt.Sprintf("[%s]:%d", port.Address, port.Port)
+		dispAddr := m.maskIP(port.Address)
+		bindText := fmt.Sprintf("%s:%d", dispAddr, port.Port)
+		if strings.Contains(dispAddr, ":") {
+			bindText = fmt.Sprintf("[%s]:%d", dispAddr, port.Port)
 		}
 		ui.Column().Style(s.Width(150), s.NoShrink(true), s.Gap(1)).Children(func() {
 
@@ -674,7 +681,7 @@ func (m *Module) renderSysNetPortRow(p uikit.Palette, st *sysNetUIState, idx int
 			})
 			if port.ExePath != "" {
 
-				ui.Text(port.ExePath).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+				ui.Text(m.maskPath(port.ExePath)).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 			}
 		})
 
@@ -752,6 +759,7 @@ func (m *Module) renderSysNetHostsTab(p uikit.Palette) {
 				hostsErr:      st.HostsErr,
 				hostsPath:     st.HostsPath,
 				locale:        m.effectiveLocale(),
+				privacyMask:   m.privacyMask(),
 			}
 		}, func(k sysNetHostsHeaderKey) {
 			enabledCount := 0
@@ -835,10 +843,18 @@ func (m *Module) renderSysNetHostsTab(p uikit.Palette) {
 					}
 					for i := 0; i < limit; i++ {
 						cf := st.HostsConflicts[i]
+						maskedIPs := make([]string, len(cf.IPs))
+						for j, ip := range cf.IPs {
+							maskedIPs[j] = m.maskIP(ip)
+						}
+						maskedSources := make([]string, len(cf.Sources))
+						for j, src := range cf.Sources {
+							maskedSources[j] = m.maskReportText(src)
+						}
 						ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Direction(ui.LeftToRight).Children(func() {
-							uikit.RenderTinyTag(p, p.Card, p.Danger, cf.Hostname)
-							ui.Text(strings.Join(cf.IPs, " / ")).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(600))), s.TextColor(p.Text))
-							ui.Text("("+strings.Join(cf.Sources, ", ")+")").Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextSecondary))
+							uikit.RenderTinyTag(p, p.Card, p.Danger, m.maskEndpoint(cf.Hostname))
+							ui.Text(strings.Join(maskedIPs, " / ")).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(600))), s.TextColor(p.Text))
+							ui.Text("("+strings.Join(maskedSources, ", ")+")").Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextSecondary))
 						})
 					}
 				})
@@ -1058,7 +1074,7 @@ func (m *Module) renderSysNetHostsTab(p uikit.Palette) {
 									if baseContent == "" {
 										return i18n.T("t_sysnet_hosts_sys_base_empty")
 									}
-									return baseContent
+									return m.maskReportText(baseContent)
 								}).Style(s.FontSize(p.FS(12)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text))
 							})
 						})
@@ -1107,9 +1123,10 @@ func (m *Module) renderSysNetHostsTab(p uikit.Palette) {
 						hostsVer:     st.HostsVer,
 						selectedID:   st.SelectedProfileID,
 						conflictsLen: len(st.HostsConflicts),
+						privacyMask:  m.privacyMask(),
 						locale:       m.effectiveLocale(),
 					}
-				}, func(_ sysNetHostsParsedKey) {
+				}, func(hk sysNetHostsParsedKey) {
 					_, _, parsed, _ := resolveHostsSelection()
 					if len(parsed) > 0 {
 						conflictSet := make(map[string]bool, len(st.HostsConflicts))
@@ -1136,7 +1153,15 @@ func (m *Module) renderSysNetHostsTab(p uikit.Palette) {
 								if hasConflict {
 									bg, fg = p.DangerSoft, p.Danger
 								}
-								label := fmt.Sprintf("%s -> %s", mp.IP, uikit.TruncateText(strings.Join(mp.Hostnames, ", "), 36))
+								dispHosts := make([]string, len(mp.Hostnames))
+								for hi, hn := range mp.Hostnames {
+									if hk.privacyMask && !privacy.IsPublicOfficialHost(hn) {
+										dispHosts[hi] = privacy.MaskDomain(hn)
+									} else {
+										dispHosts[hi] = hn
+									}
+								}
+								label := fmt.Sprintf("%s -> %s", m.maskIP(mp.IP), uikit.TruncateText(strings.Join(dispHosts, ", "), 36))
 								uikit.RenderTinyTag(p, bg, fg, label)
 							}
 							if len(parsed) > limit {
@@ -1299,6 +1324,10 @@ func (m *Module) renderSysNetProxyCard(p uikit.Palette, st *sysNetUIState) {
 					})
 					ui.TextInputBase(serverSig).
 						Placeholder("127.0.0.1:7890").
+						Password(func() bool {
+							m.sysnetRev.Track()
+							return m.privacyMask() && privacy.IsPrivateEndpoint(st.ProxyServer)
+						}).
 						Key("sn-proxy-server").
 						Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(12)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
 						Label(i18n.T("t_sysnet_proxy_label_server"))
@@ -1311,6 +1340,10 @@ func (m *Module) renderSysNetProxyCard(p uikit.Palette, st *sysNetUIState) {
 					pacSig := bindSyncedStringOn(&m.sysnetRev, &st.ProxyPAC)
 					ui.TextInputBase(pacSig).
 						Placeholder("http://127.0.0.1:7890/pac").
+						Password(func() bool {
+							m.sysnetRev.Track()
+							return m.privacyMask() && privacy.IsPrivateEndpoint(st.ProxyPAC)
+						}).
 						Key("sn-proxy-pac").
 						Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FS(12)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).
 						Label(i18n.T("t_sysnet_proxy_label_pac"))
@@ -1409,20 +1442,23 @@ func (m *Module) renderSysNetDNSCard(p uikit.Palette, st *sysNetUIState) {
 		})
 
 		ui.DynamicOn(func() struct {
-			ver    uint64
-			domain string
-			locale string
+			ver         uint64
+			domain      string
+			privacyMask bool
+			locale      string
 		} {
 			m.sysnetRev.Track()
 			return struct {
-				ver    uint64
-				domain string
-				locale string
-			}{ver: st.DNSVer, domain: strings.ToLower(strings.TrimSpace(st.DNSDomain)), locale: m.effectiveLocale()}
+				ver         uint64
+				domain      string
+				privacyMask bool
+				locale      string
+			}{ver: st.DNSVer, domain: strings.ToLower(strings.TrimSpace(st.DNSDomain)), privacyMask: m.privacyMask(), locale: m.effectiveLocale()}
 		}, func(k struct {
-			ver    uint64
-			domain string
-			locale string
+			ver         uint64
+			domain      string
+			privacyMask bool
+			locale      string
 		}) {
 			// 快捷域名芯片
 			ui.Row().Style(s.Width(s.Fill), s.Gap(5), s.Wrap(true)).Direction(ui.LeftToRight).Children(func() {
@@ -1452,17 +1488,25 @@ func (m *Module) renderSysNetDNSCard(p uikit.Palette, st *sysNetUIState) {
 						ui.Column().Style(s.Width(m.kvLabelWidth(118, 134)), s.NoShrink(true), s.Gap(1)).Children(func() {
 							ui.Text(serverLbl).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
 							if rCopy.ServerAddr != "" {
-								ui.Text(rCopy.ServerAddr).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+								srvDisp := rCopy.ServerAddr
+								if k.privacyMask && rCopy.ServerID == "system" {
+									srvDisp = m.maskIP(srvDisp)
+								}
+								ui.Text(srvDisp).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 							}
 						})
 
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Direction(ui.LeftToRight).Children(func() {
 							if rCopy.Error != "" {
-								ui.Text(rCopy.Error).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger), s.SingleLine(true))
+								ui.Text(m.maskReportText(rCopy.Error)).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger), s.SingleLine(true))
 							} else if len(rCopy.IPs) == 0 {
 								ui.Text("--").Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted), s.SingleLine(true))
 							} else {
-								ui.Text(strings.Join(rCopy.IPs, ", ")).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text), s.SingleLine(true))
+								dispIPs := make([]string, len(rCopy.IPs))
+								for ii, rawIP := range rCopy.IPs {
+									dispIPs[ii] = m.maskIP(rawIP)
+								}
+								ui.Text(strings.Join(dispIPs, ", ")).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text), s.SingleLine(true))
 							}
 						})
 
@@ -1863,6 +1907,7 @@ func (m *Module) renderSysNetAdaptersCard(p uikit.Palette, st *sysNetUIState) {
 				toggleBusy:  st.AdapterToggleBusy,
 				filter:      st.AdapterFilter,
 				selHash:     selectionFingerprint(&st.SelectedAdapters, toggleableNames),
+				privacyMask: m.privacyMask(),
 				locale:      m.effectiveLocale(),
 			}
 		}, func(k sysNetAdaptersKey) {
@@ -2010,10 +2055,10 @@ func (m *Module) renderSysNetAdaptersCard(p uikit.Palette, st *sysNetUIState) {
 						if len(adCopy.IPv4Addrs) > 0 || len(adCopy.IPv6Addrs) > 0 {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5), s.Wrap(true)).Direction(ui.LeftToRight).Children(func() {
 								for _, ip4 := range adCopy.IPv4Addrs {
-									uikit.RenderTinyTag(p, p.Card, p.Accent, ip4)
+									uikit.RenderTinyTag(p, p.Card, p.Accent, m.maskCIDR(ip4))
 								}
 								for _, ip6 := range adCopy.IPv6Addrs {
-									uikit.RenderTinyTag(p, p.Card, p.TextSecondary, uikit.TruncateText(ip6, 32))
+									uikit.RenderTinyTag(p, p.Card, p.TextSecondary, uikit.TruncateText(m.maskCIDR(ip6), 32))
 								}
 								ui.Spacer()
 								copyTarget := ""
@@ -2032,7 +2077,7 @@ func (m *Module) renderSysNetAdaptersCard(p uikit.Palette, st *sysNetUIState) {
 
 						meta := fmt.Sprintf("MTU %d", adCopy.MTU)
 						if adCopy.MAC != "" {
-							meta = fmt.Sprintf("MAC %s · MTU %d", adCopy.MAC, adCopy.MTU)
+							meta = fmt.Sprintf("MAC %s · MTU %d", m.maskMAC(adCopy.MAC), adCopy.MTU)
 						}
 
 						ui.Text(meta).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)

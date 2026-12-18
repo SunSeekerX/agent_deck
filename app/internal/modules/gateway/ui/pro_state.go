@@ -235,6 +235,7 @@ func savedAccountToOAuthPoolCredentials(acc registry.SavedOAuthAccount) []gatewa
 			OpenAIAPIKey string `json:"OPENAI_API_KEY"`
 			Tokens       *struct {
 				AccessToken string `json:"access_token"`
+				AccountID   string `json:"account_id"`
 			} `json:"tokens"`
 		}
 		if json.Unmarshal([]byte(raw), &doc) != nil {
@@ -242,9 +243,14 @@ func savedAccountToOAuthPoolCredentials(acc registry.SavedOAuthAccount) []gatewa
 		}
 		tok := ""
 		baseURL := "https://api.openai.com/v1"
+		var extraHeaders map[string]string
 		if doc.Tokens != nil && strings.TrimSpace(doc.Tokens.AccessToken) != "" {
 			tok = strings.TrimSpace(doc.Tokens.AccessToken)
 			baseURL = "https://chatgpt.com/backend-api/codex"
+			extraHeaders = map[string]string{"originator": "codex_cli_rs"}
+			if acctID := strings.TrimSpace(doc.Tokens.AccountID); acctID != "" {
+				extraHeaders["chatgpt-account-id"] = acctID
+			}
 		} else if strings.TrimSpace(doc.OpenAIAPIKey) != "" {
 			tok = strings.TrimSpace(doc.OpenAIAPIKey)
 		}
@@ -252,14 +258,15 @@ func savedAccountToOAuthPoolCredentials(acc registry.SavedOAuthAccount) []gatewa
 			return nil
 		}
 		return []gateway.OAuthPoolCredential{{
-			AccountID:  acc.ID,
-			Label:      label,
-			AgentID:    agentID,
-			Provider:   "openai",
-			BaseURL:    baseURL,
-			Protocol:   appcfg.ProtocolOpenAIResponses,
-			AuthHeader: "Authorization",
-			Token:      tok,
+			AccountID:    acc.ID,
+			Label:        label,
+			AgentID:      agentID,
+			Provider:     "openai",
+			BaseURL:      baseURL,
+			Protocol:     appcfg.ProtocolOpenAIResponses,
+			AuthHeader:   "Authorization",
+			Token:        tok,
+			ExtraHeaders: extraHeaders,
 		}}
 
 	case "gemini", "antigravity":
@@ -334,35 +341,31 @@ func savedAccountToOAuthPoolCredentials(acc registry.SavedOAuthAccount) []gatewa
 		}}
 
 	case "grokbuild":
-		raw := findFile("grok_auth")
-		if raw == "" {
+		ent, ok := registry.SavedGrokAuthEntry(acc)
+		if !ok || ent.Key == "" {
 			return nil
 		}
-		var entries map[string]struct {
-			Key string `json:"key"`
-		}
-		if json.Unmarshal([]byte(raw), &entries) != nil || len(entries) == 0 {
-			return nil
-		}
-		keys := make([]string, 0, len(entries))
-		for k := range entries {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			if tok := strings.TrimSpace(entries[k].Key); tok != "" {
-				return []gateway.OAuthPoolCredential{{
-					AccountID:  acc.ID,
-					Label:      label,
-					AgentID:    agentID,
-					Provider:   "xai",
-					BaseURL:    "https://api.x.ai/v1",
-					Protocol:   appcfg.ProtocolGrokResponses,
-					AuthHeader: "Authorization",
-					Token:      tok,
-				}}
+		baseURL := "https://api.x.ai/v1"
+		var extraHeaders map[string]string
+		if ent.AuthMode == "oidc" {
+			baseURL = "https://cli-chat-proxy.grok.com/v1"
+			// 仅写入 cli-chat-proxy 认证中间件头；x-grok-client-version/identifier/mode 由协议驱动按入站优先、缺失补默认注入，避免覆盖客户端显式值。
+			extraHeaders = map[string]string{
+				"X-XAI-Token-Auth":       "xai-grok-cli",
+				"x-authenticateresponse": "authenticate-response",
 			}
 		}
+		return []gateway.OAuthPoolCredential{{
+			AccountID:    acc.ID,
+			Label:        label,
+			AgentID:      agentID,
+			Provider:     "xai",
+			BaseURL:      baseURL,
+			Protocol:     appcfg.ProtocolGrokResponses,
+			AuthHeader:   "Authorization",
+			Token:        ent.Key,
+			ExtraHeaders: extraHeaders,
+		}}
 
 	case "opencode":
 		raw := findFile("opencode_auth")
@@ -486,14 +489,16 @@ type gwRoutesCardKey struct {
 	routeCnt      int
 	selectedDraft string
 	locale        string
+	privacyMask   bool
 }
 
 type gwLogBodiesKey struct {
-	rev        uint64
-	logBodies  bool
-	captureCnt int
-	expandedID string
-	locale     string
+	rev         uint64
+	logBodies   bool
+	captureCnt  int
+	expandedID  string
+	locale      string
+	privacyMask bool
 }
 
 // renderGatewayModelRoutesCard 渲染全局精确模型路由（ModelRoutes: request_model -> upstream_id）配置卡。
@@ -508,6 +513,7 @@ func (m *Module) renderGatewayModelRoutesCard(p uikit.Palette) {
 			routeCnt:      len(cfg.Gateway.ModelRoutes),
 			selectedDraft: m.routeUpstreamDraft,
 			locale:        i18n.Active(),
+			privacyMask:   m.privacyMask(),
 		}
 	}
 
@@ -552,7 +558,7 @@ func (m *Module) renderGatewayModelRoutesCard(p uikit.Palette) {
 					ui.Row().Style(style.Gap(5), style.Wrap(true), style.Align(style.Center)).Children(func() {
 						for _, u := range upstreams {
 							uID := u.ID
-							uLabel := firstNonEmpty(u.Name, u.ID)
+							uLabel := m.maskFreeText(firstNonEmpty(u.Name, u.ID))
 							uikit.RenderToggleChip(p, "gw-rt-up-"+uID, uLabel, m.routeUpstreamDraft == uID, func() {
 								m.routeUpstreamDraft = uID
 								m.listRev.Bump()
@@ -602,7 +608,7 @@ func (m *Module) renderGatewayModelRoutesCard(p uikit.Palette) {
 					for _, rk := range keys {
 						kCopy := rk
 						targetID := cfg.Gateway.ModelRoutes[kCopy]
-						targetLabel := firstNonEmpty(upNameByID[targetID], targetID)
+						targetLabel := m.maskFreeText(firstNonEmpty(upNameByID[targetID], targetID))
 						ui.Row().Key("gw-rt-row-"+kCopy).Style(style.Width(style.Fill), style.Padding(6, 10), style.Gap(8), style.Radius(7), style.Background(p.SurfaceSub), style.Align(style.Center), style.Wrap(true)).Children(func() {
 							ui.Text(kCopy).Style(style.FontSize(p.FS(11.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoFW(600))), style.TextColor(p.Text)).Direction(ui.LeftToRight)
 							ui.Text("->").Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.TextColor(p.TextMuted))
@@ -745,11 +751,12 @@ func (m *Module) renderGatewayLogBodiesCard(p uikit.Palette) {
 			cnt = len(m.gw.RecentCapturedBodies())
 		}
 		return gwLogBodiesKey{
-			rev:        m.listRev.Peek(),
-			logBodies:  cfg.Gateway.LogBodies,
-			captureCnt: cnt,
-			expandedID: m.expandedCaptureID,
-			locale:     i18n.Active(),
+			rev:         m.listRev.Peek(),
+			logBodies:   cfg.Gateway.LogBodies,
+			captureCnt:  cnt,
+			expandedID:  m.expandedCaptureID,
+			locale:      i18n.Active(),
+			privacyMask: m.privacyMask(),
 		}
 	}
 
@@ -828,7 +835,8 @@ func (m *Module) renderGatewayLogBodiesCard(p uikit.Palette) {
 
 							itemBox := ui.Column().Key("gw-cap-"+rCopy.ID).Style(style.Width(style.Fill), style.Radius(7), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border))
 							itemBox.Children(func() {
-								hdr := ui.ButtonBase().Key("gw-cap-hdr-"+rCopy.ID).Style(style.Width(style.Fill), style.Padding(6, 10), style.Gap(8), style.Align(style.Center), style.Cursor(style.CursorPointer)).Label(rCopy.Path)
+								displayPath := m.maskEndpoint(rCopy.Path)
+								hdr := ui.ButtonBase().Key("gw-cap-hdr-"+rCopy.ID).Style(style.Width(style.Fill), style.Padding(6, 10), style.Gap(8), style.Align(style.Center), style.Cursor(style.CursorPointer)).Label(displayPath)
 								hdr.Children(func() {
 									chev := uikit.IconChevronRight
 									if expanded {
@@ -838,7 +846,7 @@ func (m *Module) renderGatewayLogBodiesCard(p uikit.Palette) {
 									ui.Text(uikit.FormatShortTime(rCopy.Timestamp, loc)).Style(style.Width(66), style.NoShrink(true), style.FontSize(p.FS(10.5)), style.FontFeatures("tnum"), style.TextColor(p.TextMuted)).Direction(ui.LeftToRight)
 									uikit.RenderBadge(p, stBg, stFg, fmt.Sprintf("%d", rCopy.StatusCode))
 									uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, rCopy.Method)
-									ui.Text(rCopy.Path).Style(style.Grow(1), style.MinWidth(80), style.FontSize(p.FS(11)), style.Font(p.Mono()), style.TextColor(p.Text), style.SingleLine(true)).Direction(ui.LeftToRight)
+									ui.Text(displayPath).Style(style.Grow(1), style.MinWidth(80), style.FontSize(p.FS(11)), style.Font(p.Mono()), style.TextColor(p.Text), style.SingleLine(true)).Direction(ui.LeftToRight)
 									if rCopy.RequestModel != "" {
 										uikit.RenderTinyTag(p, p.CyanSoft, p.Cyan, rCopy.RequestModel)
 									}
@@ -869,12 +877,12 @@ func (m *Module) renderGatewayLogBodiesCard(p uikit.Palette) {
 											})
 										})
 										ui.Box().Style(style.Width(style.Fill), style.Padding(7, 9), style.Radius(6), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Divider)).Direction(ui.LeftToRight).Children(func() {
-											reqPreview := uikit.TruncateText(firstNonEmpty(rCopy.RequestBody, i18n.T("t_gateway_pro_cap_empty_body")), 1200)
+											reqPreview := uikit.TruncateText(m.maskConfigText(firstNonEmpty(rCopy.RequestBody, i18n.T("t_gateway_pro_cap_empty_body"))), 1200)
 											ui.Text(reqPreview).Selectable().Style(style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.FontSize(p.FS(10.5)), style.TextColor(p.TextSecondary))
 										})
 										ui.Text(i18n.T("t_gateway_pro_cap_resp_label")).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
 										ui.Box().Style(style.Width(style.Fill), style.Padding(7, 9), style.Radius(6), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Divider)).Direction(ui.LeftToRight).Children(func() {
-											respPreview := uikit.TruncateText(firstNonEmpty(rCopy.ResponseBody, i18n.T("t_gateway_pro_cap_empty_body")), 1200)
+											respPreview := uikit.TruncateText(m.maskConfigText(firstNonEmpty(rCopy.ResponseBody, i18n.T("t_gateway_pro_cap_empty_body"))), 1200)
 											ui.Text(respPreview).Selectable().Style(style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.FontSize(p.FS(10.5)), style.TextColor(p.TextSecondary))
 										})
 									})

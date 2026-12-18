@@ -10,16 +10,19 @@ import (
 	termkit "agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/i18n"
 	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 )
 
 // terminalPasteConfirmState holds pending paste safety confirmation modal state.
 // Closing the modal always clears PendingText and Preview from memory.
 type terminalPasteConfirmState struct {
+	HistorySeq       uint64
 	Open             bool
 	SessionID        string
 	PaneID           string
 	PendingText      string
+	ClipboardData    transfer.Data
 	Preview          string
 	Reason           string
 	LineCount        int
@@ -51,9 +54,10 @@ func (m *Module) terminalPastePolicy() termkit.PastePolicy {
 	}
 }
 
-// handleEmbeddedTerminalKittyPaste guards clipboard pastes when Kitty paste-events mode (5522) is active.
-// Returning false lets MyGo offer the full unmodified transfer.Data (preserving text/plain LF & other MIME formats).
-func (m *Module) handleEmbeddedTerminalKittyPaste(sessID string, pane *embeddedTermPane, raw string) bool {
+// handleEmbeddedTerminalOnPaste 统一处理内嵌终端剪贴板粘贴：
+// 非 Kitty 5522 模式下对纯文件或双格式（文件+匹配路径文本）剪贴板做目标环境路径转换与转义；
+// Kitty 5522 模式下保留原始多格式 transfer.Data（含 text/uri-list 与 text/plain）直通给终端应用。
+func (m *Module) handleEmbeddedTerminalOnPaste(sessID string, pane *embeddedTermPane, d transfer.Data) bool {
 	if pane == nil {
 		return false
 	}
@@ -61,12 +65,65 @@ func (m *Module) handleEmbeddedTerminalKittyPaste(sessID string, pane *embeddedT
 		m.notifyReadOnlyBlocked(pane)
 		return true
 	}
-	decision := termkit.EvaluatePasteSafety(raw, true, m.terminalPastePolicy())
+	files, _ := d.Files()
+	txt, txtErr := d.Read(transfer.Text)
+	kittyMode := pane.kittyPasteMode.Load()
+	if !kittyMode && len(files) > 0 && pane.Term != nil && (txtErr != nil || len(txt) == 0 || termkit.ClipboardTextMatchesFiles(string(txt), files)) {
+		if m.warnCMDPathPaste(files, pane.Spec) {
+			return true
+		}
+		if formatted := termkit.FormatPathsForLaunchSpec(files, pane.Spec); formatted != "" {
+			pane.Term.Paste(formatted)
+			return true
+		}
+	}
+	if txtErr == nil && len(txt) > 0 {
+		if kittyMode {
+			return m.handleEmbeddedTerminalKittyPaste(sessID, pane, d)
+		}
+		return m.handleEmbeddedTerminalClipboardPaste(sessID, pane, string(txt))
+	}
+	if !kittyMode && pane.Term != nil {
+		if pngBytes, err := d.Read(transfer.PNG); err == nil && termkit.IsValidPNG(pngBytes) {
+			return m.pasteEmbeddedTerminalClipboardImageTemp(pane, pngBytes)
+		}
+		if !m.disableDesktop() {
+			if payload, ok := termkit.ReadNativeClipboardImage(); ok {
+				if pngBytes, okPNG := termkit.ClipboardImagePayloadToPNG(payload); okPNG {
+					return m.pasteEmbeddedTerminalClipboardImageTemp(pane, pngBytes)
+				}
+			}
+		}
+	}
+	return false
+}
+
+// handleEmbeddedTerminalKittyPaste guards clipboard pastes when Kitty paste-events mode (5522) is active.
+// Returning false lets MyGo offer the full unmodified transfer.Data (preserving text/plain LF & other MIME formats).
+func (m *Module) handleEmbeddedTerminalKittyPaste(sessID string, pane *embeddedTermPane, data transfer.Data) bool {
+	if pane == nil {
+		return false
+	}
+	if pane.ReadOnly {
+		m.notifyReadOnlyBlocked(pane)
+		return true
+	}
+	raw, _ := data.Read(transfer.Text)
+	decision := termkit.EvaluatePasteSafety(string(raw), true, m.terminalPastePolicy())
 	if decision.HasUnsafeControl {
 		m.toast(i18n.T("t_term_paste_confirm_title"), i18n.T("t_term_paste_stripped_notice"), "info")
 	}
 	if decision.NeedsConfirm {
 		m.openPasteConfirmModal(sessID, pane.ID, decision)
+		if !decision.HasUnsafeControl {
+			snapshot, err := data.Materialize(data.Formats())
+			if err != nil {
+				m.closePasteConfirmModal()
+				m.toast(i18n.T("t_term_paste_confirm_title"), err.Error(), "error")
+				return true
+			}
+			m.term.PasteConfirm.ClipboardData = snapshot
+		}
 		return true
 	}
 	if decision.HasUnsafeControl && pane.Term != nil {
@@ -159,15 +216,23 @@ func (m *Module) confirmPasteModal(singleLine bool) {
 	if text == "" {
 		return
 	}
+	if st.HistorySeq != 0 {
+		if singleLine {
+			m.submitHistoryCommand(st.HistorySeq, text, false)
+		} else {
+			m.blockedHistoryInput()
+		}
+		return
+	}
 	sess := m.findTerminalSession(st.SessionID)
 	if sess == nil {
 		return
 	}
 	pane := sess.Panes[st.PaneID]
-	if pane == nil {
+	if pane == nil && st.PaneID == "" {
 		pane = sess.activePane()
 	}
-	if pane == nil {
+	if pane == nil || pane.Exited {
 		return
 	}
 	if pane.ReadOnly {
@@ -175,6 +240,11 @@ func (m *Module) confirmPasteModal(singleLine bool) {
 		return
 	}
 	if pane.Term != nil {
+		if !singleLine && pane.kittyPasteMode.Load() && len(st.ClipboardData.Formats()) > 0 {
+			pane.Term.PasteData(st.ClipboardData)
+			pane.ViewHandle.Focus()
+			return
+		}
 		payload := text
 		if !pane.kittyPasteMode.Load() {
 			payload = termkit.NormalizePasteForTerminalInput(payload)
@@ -298,8 +368,10 @@ func (m *Module) renderTerminalPasteConfirmModal(p uikit.Palette) {
 								m.confirmPasteModal(true)
 							})
 						})
-						uikit.RenderPrimaryAction(p, "cws-tpaste-direct", uikit.IconClipboard, i18n.T("t_term_paste_btn_direct"), func() {
-							m.confirmPasteModal(false)
+						ui.Show(func() bool { m.modalRev.Track(); return m.term.PasteConfirm.HistorySeq == 0 }, func() {
+							uikit.RenderPrimaryAction(p, "cws-tpaste-direct", uikit.IconClipboard, i18n.T("t_term_paste_btn_direct"), func() {
+								m.confirmPasteModal(false)
+							})
 						})
 
 					})

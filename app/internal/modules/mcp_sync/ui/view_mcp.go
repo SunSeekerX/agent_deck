@@ -7,7 +7,9 @@ import (
 	envscan "agent_deck/internal/core/env"
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/uikit"
+	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/secguard"
 	syncmgr "agent_deck/internal/modules/mcp_sync"
 	s "github.com/egoist/mygo/style"
@@ -40,6 +42,14 @@ func (ctrl *Controller) renderMCPModule(p uikit.Palette) {
 			).Key("mcp-subtab")
 
 			ui.Spacer()
+			ui.DynamicOn(func() bool {
+				ctrl.mcpRev.Track()
+				return ctrl.privacyMask()
+			}, func(pm bool) {
+				uikit.RenderPrivacyToggleButton(p, "mcp-privacy", pm, true, func() {
+					ctrl.togglePrivacyMask()
+				})
+			})
 			ui.Show(func() bool {
 				ctrl.mcpRev.Track()
 				return ctrl.mcpTab == 1
@@ -81,9 +91,10 @@ type mcpCardsKey struct {
 	auditRes  int
 	auditBusy int
 	expanded  int
-	targetEnv string
-	query     string
-	locale    string
+	targetEnv   string
+	query       string
+	locale      string
+	privacyMask bool
 }
 
 func (ctrl *Controller) computeMCPCardsKey() mcpCardsKey {
@@ -126,9 +137,10 @@ func (ctrl *Controller) computeMCPCardsKey() mcpCardsKey {
 		auditRes:  len(st.AuditResults),
 		auditBusy: auditBusy,
 		expanded:  expanded,
-		targetEnv: ctrl.mcpSelectedTargetEnv().ID,
-		query:     q,
-		locale:    i18n.Active(),
+		targetEnv:   ctrl.mcpSelectedTargetEnv().ID,
+		query:       q,
+		locale:      i18n.Active(),
+		privacyMask: ctrl.privacyMask(),
 	}
 }
 
@@ -372,12 +384,14 @@ func (ctrl *Controller) renderMCPServerCard(p uikit.Palette, idx int, supportedA
 		})
 
 		targetSummary := srv.URL
+		displaySummary := ctrl.maskEndpoint(srv.URL)
 		if srv.Transport == "" || srv.Transport == "stdio" {
 			targetSummary = strings.TrimSpace(srv.Command + " " + strings.Join(srv.Args, " "))
+			displaySummary = ctrl.maskConfigText(ctrl.maskPath(targetSummary))
 		}
 		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 
-			ui.Text(targetSummary).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+			ui.Text(displaySummary).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
 			uikit.RenderCopyIconButton(p, "mcp-cmd-"+srvKey, i18n.T("t_mcp_copy_target_label"), targetSummary, ctrl.copyToClipboard)
 		})
 
@@ -399,7 +413,7 @@ func (ctrl *Controller) renderMCPServerCard(p uikit.Palette, idx int, supportedA
 
 		if hasAudit && !auditRes.Reachable && auditRes.Error != "" {
 
-			ui.Text(uikit.TruncateText(auditRes.Error, 180)).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger))
+			ui.Text(uikit.TruncateText(ctrl.maskFreeText(auditRes.Error), 180)).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger))
 		} else if hasAudit && auditRes.HighContextWarning {
 
 			ui.Text(i18n.Tf("t_mcp_audit_high_ctx_hint", i18n.Args{"tokens": auditRes.EstimatedContextTokens})).Style(s.FontSize(p.FS(11)), s.TextColor(p.Warning))
@@ -453,7 +467,7 @@ func (ctrl *Controller) renderMCPModal(p uikit.Palette) {
 		ui.Overlay(func() {
 			back := ui.Box().Key("mcp-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(30)).Style(uikit.BackdropMotion)
 			back.OnClick(uikit.Action(func() {
-				ctrl.mcpModal.Open = false
+				ctrl.closeMCPModal()
 				ctrl.modalRev.Bump()
 			}))
 			ui.Column().Key("mcp-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(31), uikit.ModalMotion).PassThrough(true).Children(func() {
@@ -469,7 +483,7 @@ func (ctrl *Controller) renderMCPModal(p uikit.Palette) {
 						ui.Row().Style(s.Padding(12, 16), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 							ui.Text(title).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
 							uikit.RenderIconButton(p, "mcp-m-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
-								ctrl.mcpModal.Open = false
+								ctrl.closeMCPModal()
 								ctrl.modalRev.Bump()
 							})
 						})
@@ -509,6 +523,9 @@ func (ctrl *Controller) renderMCPModal(p uikit.Palette) {
 										for _, tr := range []string{"stdio", "http", "sse"} {
 											trCopy := tr
 											uikit.RenderToggleChip(p, "mcptr-"+trCopy, strings.ToUpper(trCopy), tk.tr == trCopy, func() {
+												if ctrl.mcpModal.Transport != trCopy {
+													st.ModalRevealSecrets = false
+												}
 												ctrl.mcpModal.Transport = trCopy
 												ctrl.modalRev.Bump()
 											})
@@ -536,28 +553,39 @@ func (ctrl *Controller) renderMCPModal(p uikit.Palette) {
 										})
 										uikit.RenderFieldLabel(p, i18n.T("t_modals_mcp_args"), i18n.T("t_modals_mcp_args_hint"))
 										ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
-											uikit.RenderStyledInput(p, "mcpm-args", &ctrl.mcpModal.ArgsText, `-y @modelcontextprotocol/server-filesystem "D:\my code"`, i18n.T("t_modals_mcp_args_aria"), false)
+											uikit.RenderStyledInputDynamicPassword(p, "mcpm-args", &ctrl.mcpModal.ArgsText, `-y @modelcontextprotocol/server-filesystem "D:\my code"`, i18n.T("t_modals_mcp_args_aria"), func() bool {
+												ctrl.modalRev.Track()
+												if !ctrl.privacyMask() {
+													return false
+												}
+												raw := ctrl.mcpModal.ArgsText
+												return privacy.MaskPath(raw) != raw || privacy.RedactConfigText(raw) != raw
+											})
 										})
 
 										ui.DynamicOn(func() struct {
-											reveal bool
-											sens   bool
-											locale string
+											reveal      bool
+											sens        bool
+											locale      string
+											privacyMask bool
 										} {
 											ctrl.modalRev.Track()
 											return struct {
-												reveal bool
-												sens   bool
-												locale string
+												reveal      bool
+												sens        bool
+												locale      string
+												privacyMask bool
 											}{
 												st.ModalRevealSecrets,
 												st.ModalEnvCache.hasSensitiveKV(ctrl.mcpModal.EditIndex, ctrl.mcpModal.EnvText, false),
 												i18n.Active(),
+												ctrl.privacyMask(),
 											}
 										}, func(ek struct {
-											reveal bool
-											sens   bool
-											locale string
+											reveal      bool
+											sens        bool
+											locale      string
+											privacyMask bool
 										}) {
 											ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
 												ui.Text(i18n.T("t_modals_mcp_env_label")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
@@ -574,9 +602,9 @@ func (ctrl *Controller) renderMCPModal(p uikit.Palette) {
 													ctrl.modalRev.Bump()
 												})
 											})
-											if !ek.reveal && ek.sens {
+											if !ek.reveal && (ek.sens || ek.privacyMask) {
 												ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(6), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
-													ui.Text(st.ModalEnvCache.maskedPreview(ctrl.mcpModal.EditIndex, ctrl.mcpModal.EnvText, false)).
+													ui.Text(ctrl.mcpPreview(&st.ModalEnvCache, ctrl.mcpModal.EnvText, false)).
 														Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
 													ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 														ui.Text(i18n.T("t_modals_mcp_secret_masked_hint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.Grow(1))
@@ -606,28 +634,35 @@ func (ctrl *Controller) renderMCPModal(p uikit.Palette) {
 
 									uikit.RenderFieldLabel(p, i18n.T("t_modals_mcp_url"), "")
 									ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
-										uikit.RenderStyledInput(p, "mcpm-url", &ctrl.mcpModal.URL, "https://mcp.example.com/mcp", i18n.T("t_modals_mcp_url_aria"), false)
+										uikit.RenderStyledInputDynamicPassword(p, "mcpm-url", &ctrl.mcpModal.URL, "https://mcp.example.com/mcp", i18n.T("t_modals_mcp_url_aria"), func() bool {
+											ctrl.modalRev.Track()
+											return ctrl.privacyMask() && privacy.IsPrivateEndpoint(ctrl.mcpModal.URL)
+										})
 									})
 
 									ui.DynamicOn(func() struct {
-										reveal bool
-										sens   bool
-										locale string
+										reveal      bool
+										sens        bool
+										locale      string
+										privacyMask bool
 									} {
 										ctrl.modalRev.Track()
 										return struct {
-											reveal bool
-											sens   bool
-											locale string
+											reveal      bool
+											sens        bool
+											locale      string
+											privacyMask bool
 										}{
 											st.ModalRevealSecrets,
 											st.ModalHeadersCache.hasSensitiveKV(ctrl.mcpModal.EditIndex, ctrl.mcpModal.HeadersText, true),
 											i18n.Active(),
+											ctrl.privacyMask(),
 										}
 									}, func(hk struct {
-										reveal bool
-										sens   bool
-										locale string
+										reveal      bool
+										sens        bool
+										locale      string
+										privacyMask bool
 									}) {
 										ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
 											ui.Text(i18n.T("t_modals_mcp_headers_label")).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text))
@@ -644,9 +679,9 @@ func (ctrl *Controller) renderMCPModal(p uikit.Palette) {
 												ctrl.modalRev.Bump()
 											})
 										})
-										if !hk.reveal && hk.sens {
+										if !hk.reveal && (hk.sens || hk.privacyMask) {
 											ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(6), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
-												ui.Text(st.ModalHeadersCache.maskedPreview(ctrl.mcpModal.EditIndex, ctrl.mcpModal.HeadersText, true)).
+												ui.Text(ctrl.mcpPreview(&st.ModalHeadersCache, ctrl.mcpModal.HeadersText, true)).
 													Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
 												ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 													ui.Text(i18n.T("t_modals_mcp_secret_masked_hint")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.Grow(1))
@@ -686,7 +721,7 @@ func (ctrl *Controller) renderMCPModal(p uikit.Palette) {
 						ui.Row().Style(s.Padding(10, 16), s.Gap(8), s.Wrap(true), s.NoShrink(true)).Children(func() {
 							ui.Spacer()
 							uikit.RenderPillButton(p, "mcpm-cancel", nil, i18n.T("t_modals_action_cancel"), false, func() {
-								ctrl.mcpModal.Open = false
+								ctrl.closeMCPModal()
 								ctrl.modalRev.Bump()
 							})
 							uikit.RenderPrimaryAction(p, "mcpm-save", uikit.IconCheck, i18n.T("t_modals_action_save_close"), func() {
@@ -914,6 +949,25 @@ func (ctrl *Controller) renderSystemFilterChip(p uikit.Palette, key, envID, labe
 	}
 }
 
+func (ctrl *Controller) mcpPreview(cache *mcpModalPreviewCache, raw string, headers bool) string {
+	if !ctrl.privacyMask() {
+		return cache.maskedPreview(ctrl.mcpModal.EditIndex, raw, headers)
+	}
+	// 自定义键名无法说明值是否敏感。只展示键，不解密或回显任意值。
+	sep := "="
+	if headers {
+		sep = ":"
+	}
+	var out []string
+	for _, line := range strings.Split(raw, "\n") {
+		key, _, ok := strings.Cut(line, sep)
+		if ok && strings.TrimSpace(key) != "" {
+			out = append(out, privacy.MaskFreeText(strings.TrimSpace(key))+sep+privacy.MaskPlaceholder)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 // formatCommandArgs serializes command args preserving spaces and Windows trailing backslashes.
 func formatCommandArgs(args []string) string {
 	if len(args) == 0 {
@@ -1018,7 +1072,8 @@ func splitCommandArgs(input string) []string {
 }
 
 func shortAgentName(id string) string {
-	switch id {
+	norm := syncmgr.NormalizeAgentID(id)
+	switch norm {
 	case "claude":
 		return "Claude"
 	case "claude_desktop":
@@ -1043,10 +1098,14 @@ func shortAgentName(id string) string {
 		return "VS Code"
 	case "cline":
 		return "Cline"
+	case "cline_cli":
+		return "Cline CLI"
 	case "roo":
 		return "Roo Code"
 	case "kilocode":
 		return "Kilo Code"
+	case "kilo_cli":
+		return "Kilo CLI"
 	case "windsurf":
 		return "Windsurf"
 	case "zed":
@@ -1055,6 +1114,8 @@ func shortAgentName(id string) string {
 		return "Hermes"
 	case "omp":
 		return "OMP"
+	case "pi":
+		return "Pi"
 	case "kimi":
 		return "Kimi"
 	case "openclaw":
@@ -1069,9 +1130,87 @@ func shortAgentName(id string) string {
 		return "CodeBuddy"
 	case "zcode":
 		return "ZCode"
+	case "mcode":
+		return "MCode"
+	case "dsh":
+		return "DSH"
+	case "amazon_q":
+		return "Amazon Q"
+	case "aider":
+		return "Aider"
+	case "cody":
+		return "Cody"
+	case "droid":
+		return "Droid"
+	case "qwen_code":
+		return "Qwen"
+	case "forge":
+		return "Forge"
+	case "kode":
+		return "Kode"
+	case "trae":
+		return "Trae"
+	case "trae_cli":
+		return "Trae CLI"
+	case "qoder":
+		return "Qoder"
+	case "jetbrains":
+		return "JetBrains"
+	case "warp":
+		return "Warp"
+	case "auggie":
+		return "Auggie"
+	case "junie":
+		return "Junie"
+	case "comate":
+		return "Comate"
+	case "codebuff":
+		return "Codebuff"
+	case "void":
+		return "Void"
+	case "nanocoder":
+		return "Nanocoder"
+	case "jcode":
+		return "JCode"
+	case "claw_code":
+		return "Claw Code"
+	case "codewhale":
+		return "CodeWhale"
+	case "ante":
+		return "Ante"
+	case "fx":
+		return "FX"
+	case "crush":
+		return "Crush"
+	case "mimo_code":
+		return "MiMo"
+	case "amp":
+		return "Amp"
+	case "openharness":
+		return "OpenHarness"
+	case "nanobot":
+		return "Nanobot"
+	case "openinterpreter":
+		return "OpenInterp"
+	case "every_code":
+		return "Every Code"
+	case "zeroclaw":
+		return "ZeroClaw"
+	case "mistral_vibe":
+		return "Vibe"
+	case "gptme":
+		return "gptme"
 	case "agents", "shared":
 		return "SSOT"
 	default:
+		if spec, ok := registry.FindSpec(id); ok && strings.TrimSpace(spec.Name) != "" {
+			return spec.Name
+		}
+		if norm != "" && norm != id {
+			if spec, ok := registry.FindSpec(norm); ok && strings.TrimSpace(spec.Name) != "" {
+				return spec.Name
+			}
+		}
 		return id
 	}
 }

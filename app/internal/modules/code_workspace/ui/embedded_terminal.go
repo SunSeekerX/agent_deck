@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -64,13 +65,19 @@ type embeddedTermPane struct {
 	Sniffer             *termkit.TerminalStreamSniffer
 	ScrollbarTracker    *termkit.ScrollbarTracker
 	CommandHistory      *termkit.CommandHistoryRing
+	cmdTracker          *termkit.CmdLineInputTracker
+	historyDir          atomic.Pointer[string]
 	Progress            termkit.ProgressReport
 	LastCmdExitCode     int
 	HasLastCmdExit      bool
 	ReadOnly            bool
 	Elevated            bool
 	LazyPending         bool
+	LazyLaunch          *codews.WorkspacePaneLaunch
+	ManualStartOnly     bool
+	MissingProfile      bool
 	LazyRestoreTail     []string
+	LazyHistory         []string
 	LastReadOnlyToastAt time.Time
 	LastMissingCmdAt    time.Time
 	shellIntegrationPS  bool
@@ -84,6 +91,8 @@ type embeddedTermPane struct {
 	cachedTitleFallback string
 	cachedTitleLocale   string
 	cachedTitleFriendly string
+	seedMu              sync.Mutex
+	activeSeedPath      string
 }
 
 func (p *embeddedTermPane) requestFocus() {
@@ -215,6 +224,8 @@ type embeddedTermSession struct {
 	CustomTitle      string
 	AutoTitle        string
 	WorkspaceKey     string
+	OriginFolderID   string
+	OriginFolderPath string
 	ProjectID        string
 	AgentID          string
 	IsService        bool
@@ -228,6 +239,7 @@ type embeddedTermSession struct {
 	SearchStatus     *ui.Signal[terminal.SearchStatus]
 	SearchInput      *ui.TextInputElement
 	Pinned           bool
+	ManualStartOnly  bool
 	Activity         string // idle | working | attention | exited
 	NeedsAttention   bool
 	AttentionReason  string
@@ -371,6 +383,10 @@ type embeddedTermState struct {
 	LastScrollMult      float32
 	PasteConfirm        terminalPasteConfirmState
 	LinkConfirm         terminalLinkConfirmState
+	CommandHistoryModal termtheme.CommandHistoryModalState
+	historyInput        terminal.HistoryInput
+	historyPane         *embeddedTermPane
+	HistoryStore        *termkit.CommandHistoryStore
 	Sessions            []*embeddedTermSession
 	ActiveSessionID     string
 	TearOutWindows      map[string]*wsTearOutEntry
@@ -681,13 +697,15 @@ func (m *Module) findEnvForProfile(prof termkit.Profile, fallbackDistro string) 
 
 func (m *Module) activeTerminalSession() *embeddedTermSession {
 	for _, s := range m.term.Sessions {
-		if s.ID == m.term.ActiveSessionID {
+		if s != nil && s.ID == m.term.ActiveSessionID && m.sessionBelongsToActiveWorkspace(s) {
 			return s
 		}
 	}
-	if len(m.term.Sessions) > 0 {
-		m.term.ActiveSessionID = m.term.Sessions[0].ID
-		return m.term.Sessions[0]
+	for _, s := range m.term.Sessions {
+		if s != nil && m.sessionBelongsToActiveWorkspace(s) {
+			m.term.ActiveSessionID = s.ID
+			return s
+		}
 	}
 	return nil
 }
@@ -1181,6 +1199,10 @@ func (m *Module) launchExternalTerminal(req host.TerminalLaunchRequest) error {
 
 // openEmbeddedTerminal spawns a lightweight workspace-owned embedded terminal session using mygo/plugins/terminal + termkit.
 func (m *Module) openEmbeddedTerminal(req host.TerminalLaunchRequest) (*embeddedTermSession, error) {
+	return m.openEmbeddedTerminalWithSeed(req, nil)
+}
+
+func (m *Module) openEmbeddedTerminalWithSeed(req host.TerminalLaunchRequest, seedCommands []string) (*embeddedTermSession, error) {
 	if len(m.term.Profiles) == 0 {
 		m.refreshTerminalProfiles()
 	}
@@ -1213,11 +1235,11 @@ func (m *Module) openEmbeddedTerminal(req host.TerminalLaunchRequest) (*embedded
 
 	sessID := m.nextTerminalID("ts")
 	sanitizeEnv := req.SanitizeEnv || m.cfg().Terminal.DefaultSanitizedEnv
-	pane, err := m.createTerminalPaneWithOptsAndEnv(sessID, prof, req.WorkDir, req.Command, req.Env, req.Title, termkit.LaunchOptions{
+	pane, err := m.createTerminalPaneWithSeed(sessID, prof, req.WorkDir, req.Command, req.Env, req.Title, termkit.LaunchOptions{
 		StrictWorkDir:   req.StrictWorkDir,
 		SanitizeEnv:     sanitizeEnv,
 		SanitizeAgentID: req.AgentID,
-	}, req.ExtraEnv, "")
+	}, req.ExtraEnv, "", seedCommands)
 	if err != nil {
 		return nil, err
 	}
@@ -1280,14 +1302,30 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(
 	extraEnv map[string]string,
 	reusePaneID string,
 ) (*embeddedTermPane, error) {
+	return m.createTerminalPaneWithSeed(sessID, prof, workDir, command, env, initialTitle, launchOpts, extraEnv, reusePaneID, nil)
+}
+
+func (m *Module) createTerminalPaneWithSeed(
+	sessID string,
+	prof termkit.Profile,
+	workDir, command string,
+	env envscan.Environment,
+	initialTitle string,
+	launchOpts termkit.LaunchOptions,
+	extraEnv map[string]string,
+	reusePaneID string,
+	seedCommands []string,
+) (*embeddedTermPane, error) {
 	cfg := m.cfg()
 	spec := termkit.BuildLaunchSpecWithOptions(prof, workDir, command, env, launchOpts)
 
 	var siExtraEnv map[string]string
 	launchCmd := append([]string(nil), spec.Command...)
 	shellIntegrationPS := false
+	siInjected := false
+	shellFamily := ""
 	if len(launchCmd) > 0 {
-		shellFamily := termkit.ShellFamily(prof.Program, spec.IsWSL)
+		shellFamily = termkit.ShellFamily(prof.Program, spec.IsWSL)
 		initTempDir := ""
 		if d := strings.TrimSpace(m.dataDir()); d != "" {
 			initTempDir = filepath.Join(d, "tmp", "shell_init")
@@ -1300,6 +1338,7 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(
 			initTempDir,
 			cfg.Terminal.ShellIntegrationEnabled(),
 		)
+		siInjected = plan.Injected
 		if strings.TrimSpace(plan.Program) != "" {
 			launchCmd = append([]string{plan.Program}, plan.Args...)
 		}
@@ -1316,7 +1355,9 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(
 			mergedExtra[k] = v
 		}
 		for k, v := range extraEnv {
-			mergedExtra[k] = v
+			if !strings.EqualFold(strings.TrimSpace(k), "AGENT_DECK_HIST_SEED") {
+				mergedExtra[k] = v
+			}
 		}
 	}
 
@@ -1332,6 +1373,20 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(
 			envCopy[k] = v
 		}
 	}
+	elevated := m.isPaneElevated(prof.Elevate)
+	m.refreshHistoryPolicy()
+	histRing := termkit.NewCommandHistoryRing(termkit.DefaultCommandHistoryLimit)
+	histRing.BindPersistence(&m.historyAllowed)
+	if !m.historyAllowed.Load() {
+		seedCommands = nil
+	}
+	if !elevated && len(seedCommands) > 0 {
+		histRing.SeedCommands(seedCommands)
+	}
+	var cmdTracker *termkit.CmdLineInputTracker
+	if !elevated && !spec.IsWSL && shellFamily == "cmd" {
+		cmdTracker = &termkit.CmdLineInputTracker{}
+	}
 	pane := &embeddedTermPane{
 		ID:                 paneID,
 		SessionGUID:        sessionGUID,
@@ -1342,21 +1397,49 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(
 		WorkDir:            workDir,
 		Command:            command,
 		Running:            true,
-		Elevated:           termkit.IsCurrentProcessElevated() || prof.Elevate,
+		Elevated:           elevated,
 		LaunchOpts:         launchOpts,
 		ExtraEnv:           envCopy,
-		CommandHistory:     termkit.NewCommandHistoryRing(termkit.DefaultCommandHistoryLimit),
+		CommandHistory:     histRing,
+		cmdTracker:         cmdTracker,
 		ScrollbarTracker:   termkit.NewScrollbarTracker(),
 		CreatedAt:          time.Now(),
 		shellIntegrationPS: shellIntegrationPS,
 	}
+	initialDir := firstNonEmpty(spec.DisplayDir, workDir)
+	pane.historyDir.Store(&initialDir)
 
 	if m.isDemo() || m.disableDesktop() {
 		pane.DemoLines = buildDemoTerminalLines(prof, spec, command)
 		return pane, nil
 	}
 
-	spec.Env = buildEmbeddedPTYEnv(spec.Env, sessionGUID, prof.ID, mergedExtra, cfg.Terminal.ReloadEnvEnabled())
+	baseSpecEnv := append([]string(nil), spec.Env...)
+	envBuilder := func() []string {
+		spawnExtra := make(map[string]string, len(mergedExtra)+2)
+		for k, v := range mergedExtra {
+			spawnExtra[k] = v
+		}
+		// 仅对真正加载了会话级 Shell Integration 的交互式终端生成单次历史种子，并记录路径待退出回收。
+		if siInjected {
+			if seedPath, seedExtra := m.prepareHistorySeedEnvForEmbeddedPane(pane, shellFamily, spec.IsWSL, histRing); len(seedExtra) > 0 {
+				pane.setActiveSeedPath(seedPath)
+				for k, v := range seedExtra {
+					if strings.EqualFold(k, "WSLENV") && spawnExtra["WSLENV"] != "" {
+						spawnExtra["WSLENV"] = spawnExtra["WSLENV"] + ":" + v
+					} else {
+						spawnExtra[k] = v
+					}
+				}
+			}
+		}
+		built := buildEmbeddedPTYEnv(baseSpecEnv, sessionGUID, prof.ID, spawnExtra, m.historyReloadEnv.Load())
+		if launchOpts.SanitizeEnv {
+			built, _ = termkit.SanitizeLaunchEnv(built, launchOpts.SanitizeAgentID)
+		}
+		return built
+	}
+	spec.Env = buildEmbeddedPTYEnv(baseSpecEnv, sessionGUID, prof.ID, mergedExtra, cfg.Terminal.ReloadEnvEnabled())
 	if launchOpts.SanitizeEnv {
 		spec.Env, _ = termkit.SanitizeLaunchEnv(spec.Env, launchOpts.SanitizeAgentID)
 	}
@@ -1443,31 +1526,7 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(
 			}
 		},
 		OnPaste: func(d transfer.Data) bool {
-			if pane.ReadOnly {
-				m.notifyReadOnlyBlocked(pane)
-				return true
-			}
-			if txt, err := d.Read(transfer.Text); err == nil && len(txt) > 0 {
-				if pane.kittyPasteMode.Load() {
-					return m.handleEmbeddedTerminalKittyPaste(sessID, pane, string(txt))
-				}
-				return m.handleEmbeddedTerminalClipboardPaste(sessID, pane, string(txt))
-			}
-			if files, err := d.Files(); err == nil && len(files) > 0 && pane.Term != nil {
-				if m.warnCMDPathPaste(files, pane.Spec) {
-					return true
-				}
-				if formatted := termkit.FormatPathsForLaunchSpec(files, pane.Spec); formatted != "" {
-					pane.Term.Paste(formatted)
-					return true
-				}
-			}
-			if !pane.kittyPasteMode.Load() && pane.Term != nil {
-				if pngBytes, err := d.Read(transfer.PNG); err == nil && termkit.IsValidPNG(pngBytes) {
-					return m.pasteEmbeddedTerminalClipboardImageTemp(pane, pngBytes)
-				}
-			}
-			return false
+			return m.handleEmbeddedTerminalOnPaste(sessID, pane, d)
 		},
 		OnDrop: func(files []string) bool {
 			if len(files) == 0 || pane.Term == nil {
@@ -1529,9 +1588,29 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(
 		SessionGUID: sessionGUID,
 		ProfileID:   prof.ID,
 		ExtraEnv:    mergedExtra,
+		EnvBuilder:  envBuilder,
 		ReloadEnv:   cfg.Terminal.ReloadEnvEnabled(),
 		IsWSL:       spec.IsWSL,
-		ResolveDir:  pane.currentDir,
+		ResolveDir: func() string {
+			if d := pane.historyDir.Load(); d != nil {
+				return *d
+			}
+			return ""
+		},
+		OnInputWrite: func(b []byte, rootPID int) {
+			if pane.cmdTracker == nil || pane.Elevated || len(b) == 0 {
+				return
+			}
+			if termkit.ProcessHasActiveChild(rootPID) {
+				pane.cmdTracker.Reset()
+				return
+			}
+			for _, cmd := range pane.cmdTracker.Feed(b) {
+				if mark, ok := pane.CommandHistory.RecordExplicitCommand(cmd, nil); ok {
+					m.recordEmbeddedCommandToStore(pane, mark)
+				}
+			}
+		},
 		FormatExitBanner: func(code int) string {
 			return formatEmbeddedExitBanner(m.cfg().Terminal.NormalizedCloseOnExit(), code)
 		},
@@ -1630,11 +1709,15 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(
 					m.bumpFromAsync(&m.termRev)
 				})
 			},
+			OnCommandRecorded: func(mark termkit.CommandMark) {
+				m.recordEmbeddedCommandToStore(pane, mark)
+			},
 			OnCWD: func(path string) {
 				cleaned := strings.TrimSpace(path)
 				if cleaned == "" {
 					return
 				}
+				pane.historyDir.Store(&cleaned)
 				m.updateUI(func() {
 					if !m.isCurrentTerminalPane(sessID, pane) {
 						m.bumpFromAsync()
@@ -1734,6 +1817,7 @@ func (m *Module) closeNativeTerminalPane(sessID, paneID string) {
 		return
 	}
 	if pane := sess.Panes[paneID]; pane != nil {
+		pane.cleanupActiveSeedFile()
 		if pane.Term != nil {
 			_ = pane.Term.Close()
 			pane.Term = nil
@@ -1755,6 +1839,9 @@ func (m *Module) closeNativeTerminalPane(sessID, paneID string) {
 			}
 		}
 	}
+	if entry := m.term.TearOutWindows[sessID]; entry != nil {
+		m.termRev.Bump()
+	}
 	m.syncWorkspaceTaskbarProgress()
 }
 
@@ -1771,9 +1858,12 @@ func (m *Module) closeTerminalSession(sessID string) {
 			delete(m.term.TearOutWindows, sessID)
 			if entry.Session != nil {
 				for _, p := range entry.Session.Panes {
-					if p != nil && p.Term != nil {
-						_ = p.Term.Close()
-						p.Term = nil
+					if p != nil {
+						p.cleanupActiveSeedFile()
+						if p.Term != nil {
+							_ = p.Term.Close()
+							p.Term = nil
+						}
 					}
 				}
 			}
@@ -1790,6 +1880,9 @@ func (m *Module) closeTerminalSession(sessID string) {
 	}
 	sess := m.term.Sessions[idx]
 	for _, p := range sess.Panes {
+		if p != nil {
+			p.cleanupActiveSeedFile()
+		}
 		if p != nil && p.Term != nil {
 			_ = p.Term.Close()
 			p.Term = nil
@@ -1867,7 +1960,11 @@ func (m *Module) restartTerminalPane(sessID, paneID string) error {
 		_ = old.Term.Close()
 		old.Term = nil
 	}
-	fresh, err := m.createTerminalPaneWithOptsAndEnv(sess.ID, old.Profile, dir, old.Command, old.Env, old.Title, old.LaunchOpts, old.ExtraEnv, old.ID)
+	var seedHistory []string
+	if !old.Elevated && old.CommandHistory != nil {
+		seedHistory = old.CommandHistory.ExportSafeCommands(termkit.MaxWindowCommandHistory)
+	}
+	fresh, err := m.createTerminalPaneWithSeed(sess.ID, old.Profile, dir, old.Command, old.Env, old.Title, old.LaunchOpts, old.ExtraEnv, old.ID, seedHistory)
 	if err != nil {
 		return err
 	}
@@ -2369,19 +2466,27 @@ func (m *Module) handleTerminalPaneKey(sessID, paneID string, mods ui.Modifiers,
 		}
 	}
 
+	// 自定义键位优先于内置默认快捷键；若显式配置为 KeyActionUnbound，则直接放行透传给终端而不触发内置默认动作。
+	if kb, ok := termtheme.MatchCustomKeybinding(mods, key, m.cfg().Terminal.Keybindings); ok {
+		if strings.EqualFold(strings.TrimSpace(kb.Action), termkit.KeyActionUnbound) {
+			return false
+		}
+		if m.executeCustomEmbeddedKeybinding(kb, sess, pane, paneID) {
+			return true
+		}
+	}
+
 	if (mods == ui.Ctrl || mods == ui.Cmd) && key == ui.KeyF {
 		m.openEmbeddedTerminalSearch(sess)
+		return true
+	}
+	if mods == (ui.Ctrl|ui.Shift) && key == ui.KeyH {
+		m.OpenEmbeddedCommandHistoryModal(sess, pane)
 		return true
 	}
 	if mods == 0 && key == ui.KeyEscape && sess.isSearchOpen() {
 		m.closeEmbeddedTerminalSearch(sess)
 		return true
-	}
-
-	if kb, ok := termtheme.MatchCustomKeybinding(mods, key, m.cfg().Terminal.Keybindings); ok {
-		if m.executeCustomEmbeddedKeybinding(kb, sess, pane, paneID) {
-			return true
-		}
 	}
 
 	if mods == (ui.Alt|ui.Shift) && key == ui.KeyEqual {
@@ -2495,6 +2600,9 @@ func (m *Module) executeCustomEmbeddedKeybinding(
 		return true
 	case termkit.KeyActionSearch:
 		m.openEmbeddedTerminalSearch(sess)
+		return true
+	case termkit.KeyActionSearchCommandHistory:
+		m.OpenEmbeddedCommandHistoryModal(sess, pane)
 		return true
 	case termkit.KeyActionClearScreen:
 		if pane == nil {

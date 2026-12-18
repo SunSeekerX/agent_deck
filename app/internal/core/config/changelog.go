@@ -21,12 +21,21 @@ const (
 	maxDiffLines     = 240
 )
 
+const (
+	ChangeAfterStateSnapshot = "snapshot"
+	ChangeAfterStateAbsent   = "absent"
+	ChangeAfterStateMissing  = "missing"
+)
+
 // RollbackFileEntry 描述多文件变更（如多文件 OAuth 切号、SQLite 同步）中单个目标与备份快照的精确映射
 type RollbackFileEntry struct {
-	TargetPath    string `json:"targetPath"`
-	SnapshotPath  string `json:"snapshotPath,omitempty"`
-	ExistedBefore bool   `json:"existedBefore"`
-	Kind          string `json:"kind,omitempty"` // ""|"file" | "kiro_cli_sqlite"
+	Notice            string `json:"notice,omitempty"`
+	TargetPath        string `json:"targetPath"`
+	SnapshotPath      string `json:"snapshotPath,omitempty"`
+	ExistedBefore     bool   `json:"existedBefore"`
+	Kind              string `json:"kind,omitempty"`              // ""|"file" | "kiro_cli_sqlite"
+	AfterSnapshotPath string `json:"afterSnapshotPath,omitempty"` // 紧邻后继记录被删除时承接的变更后快照路径
+	AfterState        string `json:"afterState,omitempty"`        // "" | "snapshot" | "absent" | "missing"
 }
 
 // RollbackKindHandler 允许业务域注册非普通文件（如 SQLite 表状态）的精确回退处理器
@@ -36,6 +45,7 @@ var (
 	rollbackHandlersMu    sync.RWMutex
 	rollbackHandlers      = map[string]RollbackKindHandler{}
 	rollbackSnapshotKinds = map[string]string{}
+	rollbackTargetKinds   = map[[2]string]string{}
 )
 
 // RegisterRollbackHandler 注册自定义 Kind 的回退恢复处理器（如 kiro_cli_sqlite）
@@ -54,6 +64,13 @@ func RegisterRollbackHandler(kind string, fn RollbackKindHandler, snapshotSuffix
 	rollbackHandlersMu.Unlock()
 }
 
+// RegisterRollbackTarget 为使用通用扩展名的虚拟目标注册恢复类型，兼容早期未记录 Kind 的快照。
+func RegisterRollbackTarget(agentID, target, kind string) {
+	rollbackHandlersMu.Lock()
+	defer rollbackHandlersMu.Unlock()
+	rollbackTargetKinds[[2]string{agentID, target}] = kind
+}
+
 func snapshotKindForPath(path string) string {
 	name := strings.ToLower(filepath.Base(path))
 	rollbackHandlersMu.RLock()
@@ -68,7 +85,16 @@ func snapshotKindForPath(path string) string {
 }
 
 // resolveRollbackEntry 防止序列化状态快照被当成目标数据库的原始文件写回。
-func resolveRollbackEntry(entry RollbackFileEntry) (RollbackFileEntry, error) {
+func resolveRollbackEntry(agentID string, entry RollbackFileEntry) (RollbackFileEntry, error) {
+	rollbackHandlersMu.RLock()
+	targetKind := rollbackTargetKinds[[2]string{agentID, entry.TargetPath}]
+	rollbackHandlersMu.RUnlock()
+	if targetKind != "" {
+		if entry.Kind != "" && entry.Kind != "file" && entry.Kind != targetKind {
+			return entry, fmt.Errorf("目标类型 %s 与回退类型 %s 不匹配", targetKind, entry.Kind)
+		}
+		entry.Kind = targetKind
+	}
 	if kind := snapshotKindForPath(entry.SnapshotPath); kind != "" {
 		if entry.Kind != "" && entry.Kind != "file" && entry.Kind != kind {
 			return entry, fmt.Errorf("快照类型 %s 与回退类型 %s 不匹配", kind, entry.Kind)
@@ -137,10 +163,18 @@ type ChangeRecord struct {
 type ChangeLogBackend interface {
 	InsertChangeRecord(rec ChangeRecord, maxKeep int) error
 	ListChangeRecords(limit int) ([]ChangeRecord, error)
+	DeleteChangeRecords(ids []string) (int, error)
+	ClearChangeRecords() (int, error)
+}
+
+type changeLogAtomicMutator interface {
+	DeleteAndUpdateChangeRecords(deleteIDs []string, updates []ChangeRecord) (int, error)
+	ClearChangeRecordsSnapshot() ([]ChangeRecord, error)
 }
 
 var (
 	changeLogMu       sync.Mutex
+	changeLogDeleteMu sync.Mutex
 	changeLogSeq      atomic.Uint64
 	changeLogBackends = map[string]ChangeLogBackend{}
 )
@@ -304,6 +338,777 @@ func ListChangeLogs(dataDir string, limit int) ([]ChangeRecord, error) {
 	return all, nil
 }
 
+func normalizeChangeRecordIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+// DeleteChangeLogs 按 ID 批量删除持久化变更记录（仅删除更新记录条目，绝不修改目标配置文件或本地快照/baseline；
+// 删除中间或后继记录时自动将变更后版本状态承接给紧邻前驱记录，确保剩余记录完整 Diff 不跳变）
+func DeleteChangeLogs(dataDir string, ids []string) (int, error) {
+	cleanIDs := normalizeChangeRecordIDs(ids)
+	if len(cleanIDs) == 0 {
+		return 0, nil
+	}
+	n, _, _, _, err := deleteChangeLogsCore(dataDir, cleanIDs)
+	return n, err
+}
+
+// ClearChangeLogs 清空全部持久化变更记录（仅清理更新记录条目，绝不修改目标配置文件或本地快照/baseline）
+func ClearChangeLogs(dataDir string) (int, error) {
+	deletedRecs, err := clearChangeLogsCore(dataDir)
+	if err != nil {
+		return 0, err
+	}
+	return len(deletedRecs), nil
+}
+
+// ChangeLogDeleteOptions 配置删除更新记录时的附加清理选项。
+type ChangeLogDeleteOptions struct {
+	SnapDir               string
+	DeleteOrphanSnapshots bool
+}
+
+// ChangeLogDeleteResult 描述一次更新记录删除操作的精确结果。
+type ChangeLogDeleteResult struct {
+	RecordsDeleted     int
+	DeletedIDs         []string
+	UpdatedRecords     []ChangeRecord
+	SnapshotsDeleted   int
+	SnapshotBytesFreed int64
+}
+
+// OrphanSnapshotPreview 描述待删除记录关联的无引用非 baseline 孤立快照统计。
+type OrphanSnapshotPreview struct {
+	Count      int
+	TotalBytes int64
+}
+
+func listChangeLogsRaw(dataDir string, limit int) ([]ChangeRecord, error) {
+	if backend := getChangeLogBackend(dataDir); backend != nil {
+		return backend.ListChangeRecords(limit)
+	}
+	path, err := ChangeLogPath(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	changeLogMu.Lock()
+	defer changeLogMu.Unlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+
+	var all []ChangeRecord
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	for scanner.Scan() {
+		raw := strings.TrimSpace(scanner.Text())
+		if raw == "" {
+			continue
+		}
+		var rec ChangeRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+			continue
+		}
+		all = append(all, rec)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(all)-1; i < j; i, j = i+1, j-1 {
+		all[i], all[j] = all[j], all[i]
+	}
+	if limit > 0 && len(all) > limit {
+		all = all[:limit]
+	}
+	return all, nil
+}
+
+func normSnapPathKey(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	return strings.ToLower(filepath.Clean(trimmed))
+}
+
+func canonicalPathKey(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(trimmed)
+	abs, err := filepath.Abs(cleaned)
+	if err != nil {
+		return strings.ToLower(cleaned)
+	}
+	abs = filepath.Clean(abs)
+	if eval, err := filepath.EvalSymlinks(abs); err == nil {
+		return strings.ToLower(filepath.Clean(eval))
+	}
+	if parentEval, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return strings.ToLower(filepath.Clean(filepath.Join(parentEval, filepath.Base(abs))))
+	}
+	return strings.ToLower(abs)
+}
+
+func addCanonicalPathKeys(dst map[string]struct{}, rawPaths map[string]struct{}, p string) {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return
+	}
+	cleaned := filepath.Clean(trimmed)
+	dst[strings.ToLower(cleaned)] = struct{}{}
+	if rawPaths != nil {
+		rawPaths[cleaned] = struct{}{}
+	}
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		abs = filepath.Clean(abs)
+		dst[strings.ToLower(abs)] = struct{}{}
+		if eval, err := filepath.EvalSymlinks(abs); err == nil {
+			dst[strings.ToLower(filepath.Clean(eval))] = struct{}{}
+		}
+		if parentEval, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+			dst[strings.ToLower(filepath.Clean(filepath.Join(parentEval, filepath.Base(abs))))] = struct{}{}
+		}
+	}
+}
+
+func isRegularFilePath(p string) bool {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return false
+	}
+	fi, err := os.Stat(trimmed)
+	return err == nil && !fi.IsDir()
+}
+
+func resolveCanonicalDir(dir string) (string, bool) {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return "", false
+	}
+	abs, err := filepath.Abs(filepath.Clean(trimmed))
+	if err != nil {
+		return "", false
+	}
+	fi, err := os.Stat(abs)
+	if err != nil || !fi.IsDir() {
+		return "", false
+	}
+	if eval, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(eval), true
+	}
+	return abs, true
+}
+
+func pathStrictlyWithinDir(rootDir, childDir string) bool {
+	rel, err := filepath.Rel(rootDir, childDir)
+	if err != nil {
+		return false
+	}
+	if rel == ".." || filepath.IsAbs(rel) {
+		return false
+	}
+	if strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
+}
+
+type orphanSnapCandidate struct {
+	path string
+	size int64
+}
+
+func collectRecordSnapshotPaths(rec ChangeRecord, out map[string]string) {
+	add := func(p string) {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			return
+		}
+		cleaned := filepath.Clean(trimmed)
+		k := strings.ToLower(cleaned)
+		if _, exists := out[k]; !exists {
+			out[k] = cleaned
+		}
+	}
+	add(rec.SnapshotPath)
+	for _, f := range rec.Files {
+		add(f.SnapshotPath)
+		add(f.AfterSnapshotPath)
+	}
+}
+
+func collectRecordTargetPaths(rec ChangeRecord, keys map[string]struct{}, rawPaths map[string]struct{}) {
+	addCanonicalPathKeys(keys, rawPaths, rec.TargetPath)
+	for _, f := range rec.Files {
+		addCanonicalPathKeys(keys, rawPaths, f.TargetPath)
+	}
+}
+
+func collectRecordReferencedSnapshots(rec ChangeRecord, keys map[string]struct{}, rawPaths map[string]struct{}) {
+	addCanonicalPathKeys(keys, rawPaths, rec.SnapshotPath)
+	for _, f := range rec.Files {
+		addCanonicalPathKeys(keys, rawPaths, f.SnapshotPath)
+		addCanonicalPathKeys(keys, rawPaths, f.AfterSnapshotPath)
+	}
+}
+
+func findSafeOrphanSnapshots(deletedRecords, remainingRecords []ChangeRecord, snapDir string) []orphanSnapCandidate {
+	if len(deletedRecords) == 0 {
+		return nil
+	}
+	snapRoot, ok := resolveCanonicalDir(snapDir)
+	if !ok {
+		return nil
+	}
+
+	candidates := make(map[string]string)
+	protectedTargets := make(map[string]struct{})
+	referenced := make(map[string]struct{})
+	protectedRawPaths := make(map[string]struct{})
+
+	for _, rec := range deletedRecords {
+		collectRecordSnapshotPaths(rec, candidates)
+		collectRecordTargetPaths(rec, protectedTargets, protectedRawPaths)
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	for _, rec := range remainingRecords {
+		collectRecordTargetPaths(rec, protectedTargets, protectedRawPaths)
+		collectRecordReferencedSnapshots(rec, referenced, protectedRawPaths)
+	}
+
+	// 额外收集仍被引用或受保护文件的 FileInfo，用 os.SameFile 兜底防硬链接/盘符映射/8.3短路径别名碰撞
+	protectedInfos := make([]os.FileInfo, 0, len(protectedRawPaths))
+	for raw := range protectedRawPaths {
+		if fi, err := os.Stat(raw); err == nil && !fi.IsDir() {
+			protectedInfos = append(protectedInfos, fi)
+		}
+	}
+
+	seenCanon := make(map[string]struct{}, len(candidates))
+	out := make([]orphanSnapCandidate, 0, len(candidates))
+	for normKey, origPath := range candidates {
+		if _, stillUsed := referenced[normKey]; stillUsed {
+			continue
+		}
+		if _, isTarget := protectedTargets[normKey]; isTarget {
+			continue
+		}
+		base := filepath.Base(origPath)
+		if isBaselineFileName(base) {
+			continue
+		}
+		absPath, err := filepath.Abs(origPath)
+		if err != nil {
+			continue
+		}
+		absPath = filepath.Clean(absPath)
+		absKey := strings.ToLower(absPath)
+		if _, stillUsed := referenced[absKey]; stillUsed {
+			continue
+		}
+		if _, isTarget := protectedTargets[absKey]; isTarget {
+			continue
+		}
+		fi, err := os.Lstat(absPath)
+		if err != nil || fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		parentEval, err := filepath.EvalSymlinks(filepath.Dir(absPath))
+		if err != nil {
+			continue
+		}
+		parentEval = filepath.Clean(parentEval)
+		if !pathStrictlyWithinDir(snapRoot, parentEval) {
+			continue
+		}
+		canonPath := filepath.Clean(filepath.Join(parentEval, base))
+		if isBaselineFileName(filepath.Base(canonPath)) {
+			continue
+		}
+		canonKey := strings.ToLower(canonPath)
+		if _, dup := seenCanon[canonKey]; dup {
+			continue
+		}
+		if _, stillUsed := referenced[canonKey]; stillUsed {
+			continue
+		}
+		if _, isTarget := protectedTargets[canonKey]; isTarget {
+			continue
+		}
+		sameAsProtected := false
+		for _, pfi := range protectedInfos {
+			if os.SameFile(fi, pfi) {
+				sameAsProtected = true
+				break
+			}
+		}
+		if sameAsProtected {
+			continue
+		}
+		seenCanon[canonKey] = struct{}{}
+		out = append(out, orphanSnapCandidate{path: canonPath, size: fi.Size()})
+	}
+	return out
+}
+
+func extractAfterStateFromSuccessor(nextRec ChangeRecord, targetKey string) (afterState string, afterSnap string) {
+	for _, f := range nextRec.Files {
+		if canonicalPathKey(f.TargetPath) != targetKey {
+			continue
+		}
+		if kind := strings.TrimSpace(f.Kind); kind != "" && kind != "file" {
+			return ChangeAfterStateMissing, ""
+		}
+		if !f.ExistedBefore {
+			return ChangeAfterStateAbsent, ""
+		}
+		if strings.TrimSpace(f.SnapshotPath) != "" && isRegularFilePath(f.SnapshotPath) {
+			return ChangeAfterStateSnapshot, f.SnapshotPath
+		}
+		return ChangeAfterStateMissing, ""
+	}
+	if canonicalPathKey(nextRec.TargetPath) == targetKey {
+		if strings.TrimSpace(nextRec.SnapshotPath) != "" && isRegularFilePath(nextRec.SnapshotPath) {
+			return ChangeAfterStateSnapshot, nextRec.SnapshotPath
+		}
+		return ChangeAfterStateMissing, ""
+	}
+	return ChangeAfterStateMissing, ""
+}
+
+func cloneChangeRecord(rec ChangeRecord) ChangeRecord {
+	cp := rec
+	if len(rec.Files) > 0 {
+		cp.Files = make([]RollbackFileEntry, len(rec.Files))
+		copy(cp.Files, rec.Files)
+	}
+	return cp
+}
+
+// planChangeLogDeletion 计算待删除记录、剩余记录，以及需要承接“紧邻后继前状态”的前驱记录。
+// 当连续变更 A -> B -> C 中删除 B 时，将 B 的变更前快照（即 A 的精确变更后版本）封存到 A.Files[].AfterSnapshotPath/AfterState，
+// 防止 A 的完整 Diff 错误跳过 B 混入 C/当前文件修改，并确保孤立快照清理不会误删 A 仍需引用的快照。
+func planChangeLogDeletion(allNewestFirst []ChangeRecord, dropSet map[string]struct{}) (deletedRecs, remainingRecs, updatedPredecessors []ChangeRecord) {
+	if len(allNewestFirst) == 0 || len(dropSet) == 0 {
+		return nil, allNewestFirst, nil
+	}
+	working := make([]ChangeRecord, len(allNewestFirst))
+	for i, r := range allNewestFirst {
+		working[i] = cloneChangeRecord(r)
+	}
+
+	// 按目标路径建立时间升序（旧 -> 新）的时间线索引
+	timelines := make(map[string][]int)
+	for i := len(working) - 1; i >= 0; i-- {
+		rec := working[i]
+		seenTarget := make(map[string]struct{})
+		addTarget := func(p string) {
+			k := canonicalPathKey(p)
+			if k == "" {
+				return
+			}
+			if _, dup := seenTarget[k]; dup {
+				return
+			}
+			seenTarget[k] = struct{}{}
+			timelines[k] = append(timelines[k], i)
+		}
+		for _, f := range rec.Files {
+			addTarget(f.TargetPath)
+		}
+		addTarget(rec.TargetPath)
+	}
+
+	modified := make([]bool, len(working))
+	for targetKey, indices := range timelines {
+		for k := 0; k < len(indices)-1; k++ {
+			predIdx := indices[k]
+			nextIdx := indices[k+1]
+			if _, predDropped := dropSet[working[predIdx].ID]; predDropped {
+				continue
+			}
+			if _, nextDropped := dropSet[working[nextIdx].ID]; !nextDropped {
+				continue
+			}
+
+			afterState, afterSnap := extractAfterStateFromSuccessor(working[nextIdx], targetKey)
+			pred := &working[predIdx]
+
+			if len(pred.Files) > 0 {
+				for fi := range pred.Files {
+					f := &pred.Files[fi]
+					if canonicalPathKey(f.TargetPath) != targetKey {
+						continue
+					}
+					if kind := strings.TrimSpace(f.Kind); kind != "" && kind != "file" {
+						continue
+					}
+					if strings.TrimSpace(f.AfterState) != "" {
+						continue
+					}
+					// 仅当前驱记录自身具备可用变更前状态时才持有后继快照，避免为已失效前驱永久锁死快照文件
+					beforeUsable := !f.ExistedBefore || (strings.TrimSpace(f.SnapshotPath) != "" && isRegularFilePath(f.SnapshotPath))
+					if beforeUsable {
+						f.AfterState = afterState
+						f.AfterSnapshotPath = afterSnap
+					} else {
+						f.AfterState = ChangeAfterStateMissing
+						f.AfterSnapshotPath = ""
+					}
+					modified[predIdx] = true
+				}
+			} else if canonicalPathKey(pred.TargetPath) == targetKey && strings.TrimSpace(pred.SnapshotPath) != "" {
+				entry := RollbackFileEntry{
+					TargetPath:    pred.TargetPath,
+					SnapshotPath:  pred.SnapshotPath,
+					ExistedBefore: true,
+				}
+				if isRegularFilePath(pred.SnapshotPath) {
+					entry.AfterState = afterState
+					entry.AfterSnapshotPath = afterSnap
+				} else {
+					entry.AfterState = ChangeAfterStateMissing
+				}
+				pred.Files = []RollbackFileEntry{entry}
+				modified[predIdx] = true
+			}
+		}
+	}
+
+	for i, r := range working {
+		if _, drop := dropSet[r.ID]; drop {
+			deletedRecs = append(deletedRecs, r)
+			continue
+		}
+		if modified[i] {
+			r.CanRollback = canRecordRollback(r)
+			updatedPredecessors = append(updatedPredecessors, r)
+		}
+		remainingRecs = append(remainingRecs, r)
+	}
+	return deletedRecs, remainingRecs, updatedPredecessors
+}
+
+func deleteChangeLogsCore(dataDir string, cleanIDs []string) (int, []ChangeRecord, []ChangeRecord, []string, error) {
+	changeLogDeleteMu.Lock()
+	defer changeLogDeleteMu.Unlock()
+
+	allBefore, err := listChangeLogsRaw(dataDir, 0)
+	if err != nil {
+		return 0, nil, nil, nil, err
+	}
+	if len(allBefore) == 0 {
+		return 0, nil, nil, nil, nil
+	}
+
+	dropSet := make(map[string]struct{}, len(cleanIDs))
+	for _, id := range cleanIDs {
+		dropSet[id] = struct{}{}
+	}
+	deletedRecs, _, updatedPredecessors := planChangeLogDeletion(allBefore, dropSet)
+	if len(deletedRecs) == 0 {
+		return 0, nil, nil, nil, nil
+	}
+	actualDeletedIDs := make([]string, len(deletedRecs))
+	for i, r := range deletedRecs {
+		actualDeletedIDs[i] = r.ID
+	}
+
+	if backend := getChangeLogBackend(dataDir); backend != nil {
+		if atomicBackend, ok := backend.(changeLogAtomicMutator); ok {
+			n, err := atomicBackend.DeleteAndUpdateChangeRecords(actualDeletedIDs, updatedPredecessors)
+			if err != nil {
+				return 0, nil, nil, nil, err
+			}
+			return n, deletedRecs, updatedPredecessors, actualDeletedIDs, nil
+		}
+		for _, upd := range updatedPredecessors {
+			if err := backend.InsertChangeRecord(upd, 0); err != nil {
+				return 0, nil, nil, nil, err
+			}
+		}
+		n, err := backend.DeleteChangeRecords(actualDeletedIDs)
+		if err != nil {
+			return 0, nil, nil, nil, err
+		}
+		return n, deletedRecs, updatedPredecessors, actualDeletedIDs, nil
+	}
+
+	path, err := ChangeLogPath(dataDir)
+	if err != nil {
+		return 0, nil, nil, nil, err
+	}
+	changeLogMu.Lock()
+	defer changeLogMu.Unlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil, nil, nil, nil
+		}
+		return 0, nil, nil, nil, err
+	}
+
+	updatedByID := make(map[string]ChangeRecord, len(updatedPredecessors))
+	for _, upd := range updatedPredecessors {
+		updatedByID[upd.ID] = upd
+	}
+	var kept []string
+	deleted := 0
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	for scanner.Scan() {
+		raw := strings.TrimSpace(scanner.Text())
+		if raw == "" {
+			continue
+		}
+		var rec ChangeRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err == nil {
+			if _, drop := dropSet[rec.ID]; drop {
+				deleted++
+				continue
+			}
+			if upd, changed := updatedByID[rec.ID]; changed {
+				rec.Files = upd.Files
+				rec.CanRollback = upd.CanRollback
+				if line, merr := json.Marshal(rec); merr == nil {
+					kept = append(kept, string(line))
+					continue
+				}
+			}
+		}
+		kept = append(kept, raw)
+	}
+	scanErr := scanner.Err()
+	_ = f.Close()
+	if scanErr != nil {
+		return 0, nil, nil, nil, scanErr
+	}
+	if deleted == 0 {
+		return 0, nil, nil, nil, nil
+	}
+	var payload []byte
+	if len(kept) > 0 {
+		payload = []byte(strings.Join(kept, "\n") + "\n")
+	}
+	if err := writeTempAndReplace(path, payload, 0o600); err != nil {
+		return 0, nil, nil, nil, err
+	}
+	return deleted, deletedRecs, updatedPredecessors, actualDeletedIDs, nil
+}
+
+func clearChangeLogsCore(dataDir string) ([]ChangeRecord, error) {
+	changeLogDeleteMu.Lock()
+	defer changeLogDeleteMu.Unlock()
+
+	if backend := getChangeLogBackend(dataDir); backend != nil {
+		if atomicBackend, ok := backend.(changeLogAtomicMutator); ok {
+			return atomicBackend.ClearChangeRecordsSnapshot()
+		}
+		allBefore, _ := backend.ListChangeRecords(0)
+		n, err := backend.ClearChangeRecords()
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 && len(allBefore) == 0 {
+			return nil, nil
+		}
+		return allBefore, nil
+	}
+
+	path, err := ChangeLogPath(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	changeLogMu.Lock()
+	defer changeLogMu.Unlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var all []ChangeRecord
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	for scanner.Scan() {
+		raw := strings.TrimSpace(scanner.Text())
+		if raw == "" {
+			continue
+		}
+		var rec ChangeRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err == nil {
+			all = append(all, rec)
+		}
+	}
+	scanErr := scanner.Err()
+	_ = f.Close()
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	for i, j := 0, len(all)-1; i < j; i, j = i+1, j-1 {
+		all[i], all[j] = all[j], all[i]
+	}
+	return all, nil
+}
+
+func removeSafeOrphanSnapshots(candidates []orphanSnapCandidate, snapDir string) (int, int64) {
+	if len(candidates) == 0 {
+		return 0, 0
+	}
+	snapRoot, ok := resolveCanonicalDir(snapDir)
+	if !ok {
+		return 0, 0
+	}
+	deleted := 0
+	var freed int64
+	touchedDirs := make(map[string]struct{})
+	for _, c := range candidates {
+		if err := os.Remove(c.path); err == nil {
+			deleted++
+			freed += c.size
+			touchedDirs[filepath.Dir(c.path)] = struct{}{}
+		}
+	}
+	// 仅尝试清理已完全变空的快照桶目录（绝不删除 snapRoot 本身或含 baseline 的目录）
+	for dir := range touchedDirs {
+		cur := filepath.Clean(dir)
+		for i := 0; i < 2; i++ {
+			evalDir, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				break
+			}
+			evalDir = filepath.Clean(evalDir)
+			if strings.EqualFold(evalDir, snapRoot) || !pathStrictlyWithinDir(snapRoot, evalDir) {
+				break
+			}
+			entries, rerr := os.ReadDir(evalDir)
+			if rerr != nil || len(entries) > 0 {
+				break
+			}
+			if os.Remove(evalDir) != nil {
+				break
+			}
+			cur = filepath.Dir(cur)
+		}
+	}
+	return deleted, freed
+}
+
+// PreviewOrphanSnapshots 统计待删除记录关联的无引用非 baseline 孤立快照数量与体积（纯只读，自动计入前驱完整 Diff 承接引用）。
+func PreviewOrphanSnapshots(dataDir, snapDir string, ids []string, clearAll bool) (OrphanSnapshotPreview, error) {
+	if strings.TrimSpace(snapDir) == "" {
+		return OrphanSnapshotPreview{}, nil
+	}
+	all, err := listChangeLogsRaw(dataDir, 0)
+	if err != nil || len(all) == 0 {
+		return OrphanSnapshotPreview{}, err
+	}
+	var deletedRecs, remainingRecs []ChangeRecord
+	if clearAll {
+		deletedRecs = all
+	} else {
+		cleanIDs := normalizeChangeRecordIDs(ids)
+		if len(cleanIDs) == 0 {
+			return OrphanSnapshotPreview{}, nil
+		}
+		dropSet := make(map[string]struct{}, len(cleanIDs))
+		for _, id := range cleanIDs {
+			dropSet[id] = struct{}{}
+		}
+		deletedRecs, remainingRecs, _ = planChangeLogDeletion(all, dropSet)
+	}
+	candidates := findSafeOrphanSnapshots(deletedRecs, remainingRecs, snapDir)
+	var prev OrphanSnapshotPreview
+	prev.Count = len(candidates)
+	for _, c := range candidates {
+		prev.TotalBytes += c.size
+	}
+	return prev, nil
+}
+
+// DeleteChangeLogsWithOptions 删除指定 ID 的更新记录，承接前驱 Diff 边界，并按选项安全清理无引用的非 baseline 孤立快照。
+func DeleteChangeLogsWithOptions(dataDir string, ids []string, opts ChangeLogDeleteOptions) (ChangeLogDeleteResult, error) {
+	cleanIDs := normalizeChangeRecordIDs(ids)
+	if len(cleanIDs) == 0 {
+		return ChangeLogDeleteResult{}, nil
+	}
+	n, deletedRecs, updatedPredecessors, deletedIDs, err := deleteChangeLogsCore(dataDir, cleanIDs)
+	if err != nil {
+		return ChangeLogDeleteResult{}, err
+	}
+	res := ChangeLogDeleteResult{
+		RecordsDeleted: n,
+		DeletedIDs:     deletedIDs,
+		UpdatedRecords: updatedPredecessors,
+	}
+	wantOrphans := opts.DeleteOrphanSnapshots && strings.TrimSpace(opts.SnapDir) != ""
+	if wantOrphans && n > 0 && len(deletedRecs) > 0 {
+		remaining, remErr := listChangeLogsRaw(dataDir, 0)
+		if remErr == nil {
+			candidates := findSafeOrphanSnapshots(deletedRecs, remaining, opts.SnapDir)
+			res.SnapshotsDeleted, res.SnapshotBytesFreed = removeSafeOrphanSnapshots(candidates, opts.SnapDir)
+		}
+	}
+	return res, nil
+}
+
+// ClearChangeLogsWithOptions 清空全部更新记录，返回被清空记录 ID 列表，并按选项安全清理无引用的非 baseline 孤立快照。
+func ClearChangeLogsWithOptions(dataDir string, opts ChangeLogDeleteOptions) (ChangeLogDeleteResult, error) {
+	deletedRecs, err := clearChangeLogsCore(dataDir)
+	if err != nil {
+		return ChangeLogDeleteResult{}, err
+	}
+	deletedIDs := make([]string, len(deletedRecs))
+	for i, r := range deletedRecs {
+		deletedIDs[i] = r.ID
+	}
+	res := ChangeLogDeleteResult{
+		RecordsDeleted: len(deletedRecs),
+		DeletedIDs:     deletedIDs,
+	}
+	wantOrphans := opts.DeleteOrphanSnapshots && strings.TrimSpace(opts.SnapDir) != ""
+	if wantOrphans && len(deletedRecs) > 0 {
+		remaining, remErr := listChangeLogsRaw(dataDir, 0)
+		if remErr == nil {
+			candidates := findSafeOrphanSnapshots(deletedRecs, remaining, opts.SnapDir)
+			res.SnapshotsDeleted, res.SnapshotBytesFreed = removeSafeOrphanSnapshots(candidates, opts.SnapDir)
+		}
+	}
+	return res, nil
+}
+
 // canRecordRollback 检查变更记录（单文件或多文件事务）是否具备完整可用的回退快照
 func canRecordRollback(rec ChangeRecord) bool {
 	if len(rec.Files) > 0 {
@@ -400,7 +1205,7 @@ func RollbackChange(snapDir, dataDir string, rec ChangeRecord, maxKeep int) (Cha
 	if strings.TrimSpace(rec.TargetPath) == "" {
 		return ChangeRecord{}, fmt.Errorf("该条记录缺少目标文件路径")
 	}
-	entry, err := resolveRollbackEntry(RollbackFileEntry{
+	entry, err := resolveRollbackEntry(rec.AgentID, RollbackFileEntry{
 		TargetPath: rec.TargetPath, SnapshotPath: rec.SnapshotPath, ExistedBefore: true,
 	})
 	if err != nil {
@@ -482,7 +1287,7 @@ func rollbackMultiFiles(snapDir, dataDir string, rec ChangeRecord, maxKeep int) 
 			return ChangeRecord{}, fmt.Errorf("多文件回退记录包含空目标路径")
 		}
 		var err error
-		f, err = resolveRollbackEntry(f)
+		f, err = resolveRollbackEntry(rec.AgentID, f)
 		if err != nil {
 			return ChangeRecord{}, err
 		}
@@ -603,6 +1408,11 @@ func rollbackMultiFiles(snapDir, dataDir string, rec ChangeRecord, maxKeep int) 
 		Files:        undoEntries,
 		Summary:      fmt.Sprintf("完整回退 %s（共恢复 %d 项）", rec.Action, len(prepared)),
 		CanRollback:  canRecordRollback(ChangeRecord{Files: undoEntries}),
+	}
+	for _, entry := range undoEntries {
+		if entry.Notice != "" {
+			newRec.Summary += "\n" + entry.Notice
+		}
 	}
 	saved, err := AppendChangeLog(dataDir, newRec)
 	if err != nil {

@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"agent_deck/internal/core/config"
@@ -17,9 +18,13 @@ import (
 
 // Module 是空间占用分析与实时文件管理模块的独立垂直业务 UI 积木。
 type Module struct {
-	host      host.HostContext
-	diskWS    diskWorkspaceState
-	analytics diskAnalyticsState
+	host                 host.HostContext
+	diskWS               diskWorkspaceState
+	analytics            diskAnalyticsState
+	shuttingDown         atomic.Bool
+	shutdownWaitTimeout  time.Duration
+	recycleInfoValidator func(string) bool
+	captureDeleteIDs     func(context.Context, disklens.ScanTarget, []string) []*disklens.DeleteTargetIdentity
 
 	sidebarRev   uikit.Rev
 	headerRev    uikit.Rev
@@ -62,10 +67,10 @@ func (m *Module) Meta() host.ModuleMeta {
 		Icon:         uikit.IconDisk,
 		ShortcutHint: "Ctrl+Shift+U",
 		Loading: func() bool {
-			return m.diskWS.Scanning
+			return m.diskWS.Scanning || m.diskWS.DeleteJob.Active
 		},
 		AccentDot: func() bool {
-			return m.diskWS.Scanning
+			return m.diskWS.Scanning || m.diskWS.DeleteJob.Active
 		},
 		Badge: func() string {
 			return m.diskModuleBadge()
@@ -101,16 +106,16 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 		return
 	}
 	stack.Register(host.OverlaySpec{
-		ID:   "disk.delete",
-		Kind: uistore.OverlayModal,
-		Order: 36,
+		ID:     "disk.delete",
+		Kind:   uistore.OverlayModal,
+		Order:  36,
 		IsOpen: func() bool { return m.diskWS.DeleteModal.Open },
 		OnEscape: func() bool {
 			if !m.diskWS.DeleteModal.Open {
 				return false
 			}
 			if !m.diskWS.DeleteModal.Busy {
-				m.diskWS.DeleteModal.Open = false
+				m.dismissDiskDeleteModal()
 				m.modalRev.Bump()
 			}
 			return true
@@ -118,9 +123,9 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 		Render: m.renderDiskDeleteModal,
 	})
 	stack.Register(host.OverlaySpec{
-		ID:   "disk.tag",
-		Kind: uistore.OverlayModal,
-		Order: 36,
+		ID:     "disk.tag",
+		Kind:   uistore.OverlayModal,
+		Order:  36,
 		IsOpen: func() bool { return m.diskWS.TagModal.Open },
 		OnEscape: func() bool {
 			if !m.diskWS.TagModal.Open {
@@ -133,9 +138,9 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 		Render: m.renderDiskTagModal,
 	})
 	stack.Register(host.OverlaySpec{
-		ID:   "disk.rules",
-		Kind: uistore.OverlayModal,
-		Order: 36,
+		ID:     "disk.rules",
+		Kind:   uistore.OverlayModal,
+		Order:  36,
 		IsOpen: func() bool { return m.diskWS.RulesModal.Open },
 		OnEscape: func() bool {
 			if !m.diskWS.RulesModal.Open {
@@ -150,9 +155,9 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 		Render: m.renderDiskRulesModal,
 	})
 	stack.Register(host.OverlaySpec{
-		ID:   "disk.vhdx",
-		Kind: uistore.OverlayModal,
-		Order: 36,
+		ID:     "disk.vhdx",
+		Kind:   uistore.OverlayModal,
+		Order:  36,
 		IsOpen: func() bool { return m.diskWS.VHDXModal.Open },
 		OnEscape: func() bool {
 			if !m.diskWS.VHDXModal.Open {
@@ -165,9 +170,9 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 		Render: m.renderDiskVHDXModal,
 	})
 	stack.Register(host.OverlaySpec{
-		ID:   "disk.new_folder",
-		Kind: uistore.OverlayModal,
-		Order: 36,
+		ID:     "disk.new_folder",
+		Kind:   uistore.OverlayModal,
+		Order:  36,
 		IsOpen: func() bool { return m.diskWS.NewFolderModal.Open },
 		OnEscape: func() bool {
 			if !m.diskWS.NewFolderModal.Open {
@@ -182,9 +187,9 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 		Render: m.renderDiskNewFolderModal,
 	})
 	stack.Register(host.OverlaySpec{
-		ID:   "disk.rename",
-		Kind: uistore.OverlayModal,
-		Order: 36,
+		ID:     "disk.rename",
+		Kind:   uistore.OverlayModal,
+		Order:  36,
 		IsOpen: func() bool { return m.diskWS.RenameModal.Open },
 		OnEscape: func() bool {
 			if !m.diskWS.RenameModal.Open {
@@ -239,16 +244,53 @@ func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
 	return nil
 }
 
-// Shutdown 有序取消全部在途扫盘、异步搜索、重复文件扫描、扩展名统计与增长对比后台任务。
-func (m *Module) Shutdown(_ context.Context) error {
+// Shutdown 有序取消全部在途扫盘、后台删除、异步搜索、重复文件扫描、扩展名统计与增长对比后台任务，并等待在途删除协程安全退出。
+func (m *Module) Shutdown(ctx context.Context) error {
+	m.diskWS.deleteMu.Lock()
+	m.shuttingDown.Store(true)
+	m.diskWS.deleteMu.Unlock()
+	m.dismissDiskDeleteModal()
 	m.StopScan()
-	m.stopDiskFlatSearchLocked()
-	m.StopDuplicateScan()
-	m.analytics.DiskExtRunner.Cancel()
-	m.analytics.DiskGrowthRunner.Cancel()
+	m.CancelDiskDelete()
+	for tree, q := range m.diskWS.treeRefreshes {
+		if q.cancel != nil {
+			q.cancel()
+		}
+		delete(m.diskWS.treeRefreshes, tree)
+	}
+	m.stopDiskTreeReadersForLocked(nil)
 	m.analytics.DiskExtComputing = false
 	m.analytics.DiskGrowthLoading = false
-	return nil
+
+	done := make(chan struct{})
+	go func() {
+		m.diskWS.deleteWG.Wait()
+		m.diskWS.growthWG.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	waitLimit := m.shutdownWaitTimeout
+	if waitLimit <= 0 {
+		waitLimit = 5 * time.Second
+	}
+	timer := time.NewTimer(waitLimit)
+	defer timer.Stop()
+	var waitErr error
+	select {
+	case <-done:
+	case <-ctx.Done():
+		waitErr = ctx.Err()
+	case <-timer.C:
+		waitErr = context.DeadlineExceeded
+	}
+	if waitErr == nil {
+		m.diskWS.DeleteJob.Active = false
+		m.diskWS.DeleteJob.Cancelling = false
+		m.diskWS.DeleteJob.Cancel = nil
+	}
+	return waitErr
 }
 
 // LoadDemoData 加载演示模式下的磁盘列表与预分析 C 盘演示树。
@@ -266,8 +308,8 @@ func (m *Module) LoadDemoData() {
 	m.diskWS.TargetsLoading = false
 	m.diskWS.SelectedTargetID = m.diskWS.Targets[0].ID
 	demoTree := buildDemoDiskTree(m.diskWS.Targets[0], m.diskWS.RuleMgr)
-	m.diskWS.ActiveTree = demoTree
 	m.diskWS.AnalyzedTrees[m.diskWS.Targets[0].ID] = demoTree
+	m.setActiveDiskTreeLocked(demoTree)
 	m.diskWS.BrowseMode = false
 	m.diskWS.DrillRoot = 0
 	m.clearDiskSelection()
@@ -275,9 +317,7 @@ func (m *Module) LoadDemoData() {
 	m.expandTopDiskChildrenLocked()
 	m.diskWS.FlatDirty = true
 	m.rebuildDiskFlatRowsLocked()
-	m.analytics.DiskDupScanned = false
-	m.analytics.DiskExtItems = nil
-	m.analytics.DiskGrowthTrackedKey = ""
+	m.invalidateAnalyticsForTreeChangeLocked()
 }
 
 // RefreshDemoLocalizedData 在语言切换后刷新演示模式树节点与残留项的本地化文案。
@@ -293,7 +333,7 @@ func (m *Module) RefreshDemoLocalizedData() {
 		rebuilt := buildDemoDiskTree(tr.Target, m.diskWS.RuleMgr)
 		m.diskWS.AnalyzedTrees[id] = rebuilt
 		if m.diskWS.ActiveTree == tr {
-			m.diskWS.ActiveTree = rebuilt
+			m.setActiveDiskTreeLocked(rebuilt)
 		}
 	}
 	if m.diskWS.BrowseMode && len(m.diskWS.BrowseEntries) > 0 {

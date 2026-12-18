@@ -151,7 +151,47 @@ func BuildSafeResumeCommand(env envscan.Environment, m SessionMeta) string {
 			return ""
 		}
 		return "kimi --session " + QuoteShellArg(env, sid)
-	case cursorAgentID, antigravityAgentID, "cline", "roo", "hermes", "openclaw", "aider":
+	case "goose":
+		if sid == "" {
+			return ""
+		}
+		return "goose session --resume --session-id " + QuoteShellArg(env, sid)
+	case "kilo_cli":
+		if sid == "" {
+			return ""
+		}
+		return "kilo -s " + QuoteShellArg(env, sid)
+	case "mimo_code":
+		if sid == "" {
+			return ""
+		}
+		return "mimo -s " + QuoteShellArg(env, sid)
+	case "zcode", "zcode_cli":
+		if sid == "" {
+			return ""
+		}
+		return "zcode --resume " + QuoteShellArg(env, sid)
+	case "qwen_code":
+		if sid == "" {
+			return ""
+		}
+		return "qwen --resume " + QuoteShellArg(env, sid)
+	case "crush":
+		if sid == "" {
+			return ""
+		}
+		return "crush --session " + QuoteShellArg(env, sid)
+	case "mistral_vibe":
+		if sid == "" {
+			return ""
+		}
+		return "vibe --resume " + QuoteShellArg(env, sid)
+	case "dsh":
+		if sid == "" {
+			return ""
+		}
+		return "dsh tui --resume " + QuoteShellArg(env, sid)
+	case cursorAgentID, antigravityAgentID, "cline", "roo", "kilocode", "hermes", "openclaw", "aider", "continue", "mcode", "zed":
 		return ""
 	default:
 		return strings.TrimSpace(m.ResumeCommand)

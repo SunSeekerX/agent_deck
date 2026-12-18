@@ -33,13 +33,18 @@ func (c *Codec) Family() ir.ProtocolFamily {
 }
 
 func (c *Codec) MatchInbound(method, subPath string, _ url.Values) (ir.InboundMatch, bool) {
-	if method == http.MethodPost && subPath == "/v1/responses" {
+	if method != http.MethodPost {
+		return ir.InboundMatch{}, false
+	}
+	switch subPath {
+	case "/v1/responses", "/responses", "/backend-api/codex/responses":
 		return ir.InboundMatch{
 			Protocol: ir.ProtocolOpenAIResponses,
 			Matched:  true,
 		}, true
+	default:
+		return ir.InboundMatch{}, false
 	}
-	return ir.InboundMatch{}, false
 }
 
 func (c *Codec) BuildUpstreamURL(spec ir.UpstreamSpec, _ string, _, _ bool, _ string) string {
@@ -59,11 +64,93 @@ func BuildURL(rawBase string) string {
 	return base + "/v1/responses"
 }
 
-func (c *Codec) ApplyUpstreamHeaders(req *http.Request, _ http.Header, spec ir.UpstreamSpec, _, isStream bool) {
+var responsesPassthroughHeaderKeys = []string{
+	"chatgpt-account-id",
+	"originator",
+	"session-id",
+	"session_id",
+	"thread-id",
+	"x-client-request-id",
+	"x-openai-subagent",
+	"openai-organization",
+	"openai-project",
+	"openai-beta",
+	"x-responsesapi-include-timing-metrics",
+}
+
+// IsChatGPTCodexBaseURL 判断目标地址是否为 ChatGPT Codex 专用后端（chatgpt.com/backend-api/codex）。
+func IsChatGPTCodexBaseURL(rawBase string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawBase))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), "chatgpt.com") &&
+		strings.Contains(strings.ToLower(u.Path), "/backend-api/codex")
+}
+
+func (c *Codec) ApplyUpstreamHeaders(req *http.Request, incoming http.Header, spec ir.UpstreamSpec, _, isStream bool) {
 	ir.ApplyDefaultUpstreamHeaders(req, spec, isStream)
+	for _, k := range responsesPassthroughHeaderKeys {
+		if req.Header.Get(k) == "" {
+			if v := strings.TrimSpace(incoming.Get(k)); v != "" {
+				req.Header.Set(k, v)
+			}
+		}
+	}
+	for k, vals := range incoming {
+		if !strings.HasPrefix(strings.ToLower(k), "x-codex-") {
+			continue
+		}
+		if req.Header.Get(k) != "" || len(vals) == 0 {
+			continue
+		}
+		if v := strings.TrimSpace(vals[0]); v != "" {
+			req.Header.Set(k, v)
+		}
+	}
+	if IsChatGPTCodexBaseURL(spec.BaseURL) && req.Header.Get("originator") == "" {
+		req.Header.Set("originator", "codex_cli_rs")
+	}
+}
+
+var foreignAnthropicSigPrefixBytes = []byte("anth_sig:")
+
+// StripForeignAnthropicReasoningItems 在切回同协议 Responses/Grok 上游时剔除网关人工标记的 anth_sig: 推理项，防止官方接口校验 encrypted_content 失败。
+func StripForeignAnthropicReasoningItems(body []byte) []byte {
+	if !bytes.Contains(body, foreignAnthropicSigPrefixBytes) && !ir.ContainsJSONEscapedIdent(body) {
+		return body
+	}
+	doc, err := ir.DecodeJSONMap(body)
+	if err != nil {
+		return body
+	}
+	inputs := ir.AsSlice(doc["input"])
+	if len(inputs) == 0 {
+		return body
+	}
+	kept := make([]any, 0, len(inputs))
+	changed := false
+	for _, rawItem := range inputs {
+		item := ir.AsMap(rawItem)
+		if item != nil && ir.AsString(item["type"]) == "reasoning" && strings.HasPrefix(ir.AsString(item["encrypted_content"]), "anth_sig:") {
+			changed = true
+			continue
+		}
+		kept = append(kept, rawItem)
+	}
+	if !changed {
+		return body
+	}
+	doc["input"] = kept
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		return body
+	}
+	return encoded
 }
 
 func (c *Codec) PatchSameProtocolBody(body []byte, reqModel, targetModel string) []byte {
+	body = StripForeignAnthropicReasoningItems(body)
 	return ir.PatchModelInBody(body, reqModel, targetModel)
 }
 
@@ -73,7 +160,8 @@ type responsesUsageWire struct {
 	InputTokens        int64 `json:"input_tokens"`
 	OutputTokens       int64 `json:"output_tokens"`
 	InputTokensDetails *struct {
-		CachedTokens int64 `json:"cached_tokens"`
+		CachedTokens     int64 `json:"cached_tokens"`
+		CacheWriteTokens int64 `json:"cache_write_tokens"`
 	} `json:"input_tokens_details"`
 	OutputTokensDetails *struct {
 		ReasoningTokens int64 `json:"reasoning_tokens"`
@@ -87,6 +175,7 @@ func (w responsesUsageWire) toIR() ir.Usage {
 	}
 	if w.InputTokensDetails != nil {
 		out.CacheReadTokens = w.InputTokensDetails.CachedTokens
+		out.CacheWriteTokens = w.InputTokensDetails.CacheWriteTokens
 	}
 	if w.OutputTokensDetails != nil {
 		out.ReasoningTokens = w.OutputTokensDetails.ReasoningTokens
@@ -171,6 +260,7 @@ func ExtractUsageMap(raw any) ir.Usage {
 	out.OutputTokens, _ = ir.AsInt64(u["output_tokens"])
 	if inDet := ir.AsMap(u["input_tokens_details"]); inDet != nil {
 		out.CacheReadTokens, _ = ir.AsInt64(inDet["cached_tokens"])
+		out.CacheWriteTokens, _ = ir.AsInt64(inDet["cache_write_tokens"])
 	}
 	if outDet := ir.AsMap(u["output_tokens_details"]); outDet != nil {
 		out.ReasoningTokens, _ = ir.AsInt64(outDet["reasoning_tokens"])
@@ -278,6 +368,7 @@ func EncodeRequestWithOptions(req *ir.CanonicalRequest, targetModel string, isGr
 
 	stripBilling := req.SourceProtocol == ir.ProtocolAnthropicMessages
 	instructions := ir.SystemBlocksText(req.SystemBlocks, stripBilling)
+	customCallIDs := collectCustomToolCallIDs(req.Messages)
 	inputItems := make([]any, 0, len(req.Messages)*2)
 	conversationStarted := false
 
@@ -313,7 +404,7 @@ func EncodeRequestWithOptions(req *ir.CanonicalRequest, targetModel string, isGr
 			inputItems = append(inputItems, encodeAssistantMessageToInput(msg.Blocks, sameFamily, isGrok)...)
 		default:
 			conversationStarted = true
-			inputItems = append(inputItems, encodeUserMessageToInput(msg.Blocks, sameFamily)...)
+			inputItems = append(inputItems, encodeUserMessageToInput(msg.Blocks, sameFamily, customCallIDs)...)
 		}
 	}
 
@@ -371,6 +462,7 @@ func EncodeRequestWithOptions(req *ir.CanonicalRequest, targetModel string, isGr
 
 type responsesOutputItemWire struct {
 	Type             string          `json:"type"`
+	Status           string          `json:"status"`
 	ID               string          `json:"id"`
 	CallID           string          `json:"call_id"`
 	Name             string          `json:"name"`
@@ -399,18 +491,45 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 	blocks := make([]ir.ContentBlock, 0, 4)
 	hasToolUse := false
 
-	var outputItems []responsesOutputItemWire
+	unfinished := ir.RawString(rawTop["status"]) != "completed"
+	var rawOutputItems []json.RawMessage
 	if rawOut := bytes.TrimSpace(rawTop["output"]); len(rawOut) > 0 && rawOut[0] == '[' {
-		_ = json.Unmarshal(rawOut, &outputItems)
+		if json.Unmarshal(rawOut, &rawOutputItems) != nil {
+			unfinished = true
+		}
 	}
-	for _, item := range outputItems {
+	for _, rawItem := range rawOutputItems {
+		var item responsesOutputItemWire
+		if json.Unmarshal(rawItem, &item) != nil {
+			unfinished = true
+			continue
+		}
+		if item.Status != "" && item.Status != "completed" {
+			unfinished = true
+		}
 		switch item.Type {
 		case "reasoning":
-			if text := extractReasoningItemTextRaw(item.Summary, item.Content); text != "" {
+			text := extractReasoningItemTextRaw(item.Summary, item.Content)
+			if text != "" || item.EncryptedContent != "" {
+				var extras map[string]json.RawMessage
+				if rawObj, rerr := ir.DecodeRawMap(rawItem); rerr == nil {
+					extras = ir.ExtractRawExtras(rawObj, "type", "summary", "content", "encrypted_content", "status")
+				}
+				if item.ID != "" {
+					if extras == nil {
+						extras = make(map[string]json.RawMessage, 1)
+					}
+					if _, exists := extras["id"]; !exists {
+						if rawID, merr := json.Marshal(item.ID); merr == nil {
+							extras["id"] = rawID
+						}
+					}
+				}
 				blocks = append(blocks, ir.ContentBlock{
 					Kind:             ir.BlockThinking,
 					Thinking:         text,
 					ThoughtSignature: item.EncryptedContent,
+					RawExtras:        extras,
 				})
 			}
 		case "message":
@@ -420,7 +539,9 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 				Refusal string `json:"refusal"`
 			}
 			if rawContent := bytes.TrimSpace(item.Content); len(rawContent) > 0 && rawContent[0] == '[' {
-				_ = json.Unmarshal(rawContent, &parts)
+				if json.Unmarshal(rawContent, &parts) != nil {
+					unfinished = true
+				}
 			}
 			for _, part := range parts {
 				switch part.Type {
@@ -429,6 +550,7 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 						blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockText, Text: part.Text})
 					}
 				case "refusal":
+					unfinished = true
 					if part.Refusal != "" {
 						blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockText, Text: part.Refusal})
 					}
@@ -470,25 +592,26 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 	}
 
 	stopReason := "end_turn"
-	if hasToolUse {
-		stopReason = "tool_use"
-	} else if ir.RawString(rawTop["status"]) == "incomplete" {
+	if ir.RawString(rawTop["status"]) == "incomplete" {
 		if rawInc := bytes.TrimSpace(rawTop["incomplete_details"]); len(rawInc) > 0 && rawInc[0] == '{' {
 			var inc struct {
 				Reason string `json:"reason"`
 			}
 			if json.Unmarshal(rawInc, &inc) == nil {
 				switch inc.Reason {
-				case "max_output_tokens", "max_tokens":
+				case "max_output_tokens", "max_tokens", "max_prompt_tokens", "max_time_limit":
 					stopReason = "max_tokens"
 				case "content_filter":
 					stopReason = "refusal"
 				}
 			}
 		}
+	} else if hasToolUse {
+		stopReason = "tool_use"
 	}
 
 	return &ir.CanonicalResponse{
+		Unfinished: unfinished,
 		ID:         id,
 		Model:      model,
 		Role:       "assistant",
@@ -517,13 +640,21 @@ func (c *Codec) EncodeResponse(resp *ir.CanonicalResponse, reqModel string) ([]b
 	for _, b := range resp.Blocks {
 		switch b.Kind {
 		case ir.BlockThinking:
-			if b.Thinking != "" {
-				item := map[string]any{
-					"id":   ir.NextSynthID("rs"),
-					"type": "reasoning",
-					"summary": []any{
+			if b.Thinking != "" || b.ThoughtSignature != "" {
+				rsID := ir.RawString(b.RawExtras["id"])
+				if rsID == "" {
+					rsID = ir.NextSynthID("rs")
+				}
+				summary := []any{}
+				if b.Thinking != "" {
+					summary = []any{
 						map[string]any{"type": "summary_text", "text": b.Thinking},
-					},
+					}
+				}
+				item := map[string]any{
+					"id":      rsID,
+					"type":    "reasoning",
+					"summary": summary,
 				}
 				if b.ThoughtSignature != "" {
 					item["encrypted_content"] = b.ThoughtSignature
@@ -542,36 +673,34 @@ func (c *Codec) EncodeResponse(resp *ir.CanonicalResponse, reqModel string) ([]b
 					},
 				})
 			}
-		case ir.BlockCustomTool:
+		case ir.BlockCustomTool, ir.BlockToolUse:
 			callID := b.ToolCallID
 			if callID == "" {
 				callID = ir.NextSynthID("call")
 			}
-			output = append(output, map[string]any{
-				"id":      ir.NextSynthID("ctc"),
-				"type":    "custom_tool_call",
-				"status":  "completed",
-				"call_id": callID,
-				"name":    b.ToolName,
-				"input":   b.RawInput,
-			})
-		case ir.BlockToolUse:
-			callID := b.ToolCallID
-			if callID == "" {
-				callID = ir.NextSynthID("call")
+			if b.Kind == ir.BlockCustomTool || b.IsCustom {
+				output = append(output, map[string]any{
+					"id":      ir.NextSynthID("ctc"),
+					"type":    "custom_tool_call",
+					"status":  "completed",
+					"call_id": callID,
+					"name":    b.ToolName,
+					"input":   customToolInputString(b),
+				})
+			} else {
+				args := b.RawInput
+				if args == "" {
+					args = ir.MarshalArgumentsJSON(b.ToolInput)
+				}
+				output = append(output, map[string]any{
+					"id":        ir.NextSynthID("fc"),
+					"type":      "function_call",
+					"status":    "completed",
+					"call_id":   callID,
+					"name":      b.ToolName,
+					"arguments": args,
+				})
 			}
-			args := b.RawInput
-			if args == "" {
-				args = ir.MarshalArgumentsJSON(b.ToolInput)
-			}
-			output = append(output, map[string]any{
-				"id":        ir.NextSynthID("fc"),
-				"type":      "function_call",
-				"status":    "completed",
-				"call_id":   callID,
-				"name":      b.ToolName,
-				"arguments": args,
-			})
 		}
 	}
 
@@ -811,7 +940,37 @@ func decodeMessagePartsRaw(raw json.RawMessage) []ir.ContentBlock {
 	return blocks
 }
 
-func encodeUserMessageToInput(blocks []ir.ContentBlock, sameFamily bool) []any {
+func collectCustomToolCallIDs(msgs []ir.CanonicalMessage) map[string]bool {
+	var ids map[string]bool
+	for _, msg := range msgs {
+		for _, b := range msg.Blocks {
+			if (b.Kind == ir.BlockCustomTool || (b.Kind == ir.BlockToolUse && b.IsCustom)) && b.ToolCallID != "" {
+				if ids == nil {
+					ids = make(map[string]bool)
+				}
+				ids[b.ToolCallID] = true
+			}
+		}
+	}
+	return ids
+}
+
+func customToolInputString(b ir.ContentBlock) string {
+	if b.RawInput != "" {
+		return b.RawInput
+	}
+	if len(b.ToolInput) == 0 {
+		return ""
+	}
+	if len(b.ToolInput) == 1 {
+		if s, ok := b.ToolInput["input"].(string); ok {
+			return s
+		}
+	}
+	return ir.MarshalArgumentsJSON(b.ToolInput)
+}
+
+func encodeUserMessageToInput(blocks []ir.ContentBlock, sameFamily bool, customCallIDs map[string]bool) []any {
 	items := make([]any, 0, len(blocks))
 	pending := make([]any, 0)
 	flush := func() {
@@ -831,7 +990,7 @@ func encodeUserMessageToInput(blocks []ir.ContentBlock, sameFamily bool) []any {
 		case ir.BlockToolResult:
 			flush()
 			outType := "function_call_output"
-			if b.IsCustom {
+			if b.IsCustom || customCallIDs[b.ToolCallID] {
 				outType = "custom_tool_call_output"
 			}
 			item := map[string]any{
@@ -911,13 +1070,17 @@ func encodeAssistantMessageToInput(blocks []ir.ContentBlock, sameFamily, isGrok 
 	for _, b := range blocks {
 		switch b.Kind {
 		case ir.BlockThinking:
-			if b.Thinking != "" && !isGrok {
+			if (b.Thinking != "" || b.ThoughtSignature != "") && !isGrok {
 				flush()
-				item := map[string]any{
-					"type": "reasoning",
-					"summary": []any{
+				summary := []any{}
+				if b.Thinking != "" {
+					summary = []any{
 						map[string]any{"type": "summary_text", "text": b.Thinking},
-					},
+					}
+				}
+				item := map[string]any{
+					"type":    "reasoning",
+					"summary": summary,
 				}
 				if b.ThoughtSignature != "" {
 					item["encrypted_content"] = b.ThoughtSignature
@@ -931,42 +1094,39 @@ func encodeAssistantMessageToInput(blocks []ir.ContentBlock, sameFamily, isGrok 
 			if b.Text != "" {
 				pending = append(pending, map[string]any{"type": "output_text", "text": b.Text})
 			}
-		case ir.BlockCustomTool:
+		case ir.BlockCustomTool, ir.BlockToolUse:
 			flush()
 			callID := b.ToolCallID
 			if callID == "" {
 				callID = ir.NextSynthID("call")
 			}
-			item := map[string]any{
-				"type":    "custom_tool_call",
-				"call_id": callID,
-				"name":    b.ToolName,
-				"input":   b.RawInput,
+			if b.Kind == ir.BlockCustomTool || b.IsCustom {
+				item := map[string]any{
+					"type":    "custom_tool_call",
+					"call_id": callID,
+					"name":    b.ToolName,
+					"input":   customToolInputString(b),
+				}
+				if sameFamily {
+					ir.MergeRawExtras(item, b.RawExtras, "type", "call_id", "name", "input")
+				}
+				items = append(items, item)
+			} else {
+				args := b.RawInput
+				if args == "" {
+					args = ir.MarshalArgumentsJSON(b.ToolInput)
+				}
+				item := map[string]any{
+					"type":      "function_call",
+					"call_id":   callID,
+					"name":      b.ToolName,
+					"arguments": args,
+				}
+				if sameFamily {
+					ir.MergeRawExtras(item, b.RawExtras, "type", "call_id", "name", "arguments")
+				}
+				items = append(items, item)
 			}
-			if sameFamily {
-				ir.MergeRawExtras(item, b.RawExtras, "type", "call_id", "name", "input")
-			}
-			items = append(items, item)
-		case ir.BlockToolUse:
-			flush()
-			callID := b.ToolCallID
-			if callID == "" {
-				callID = ir.NextSynthID("call")
-			}
-			args := b.RawInput
-			if args == "" {
-				args = ir.MarshalArgumentsJSON(b.ToolInput)
-			}
-			item := map[string]any{
-				"type":      "function_call",
-				"call_id":   callID,
-				"name":      b.ToolName,
-				"arguments": args,
-			}
-			if sameFamily {
-				ir.MergeRawExtras(item, b.RawExtras, "type", "call_id", "name", "arguments")
-			}
-			items = append(items, item)
 		case ir.BlockRaw:
 			if sameFamily && len(b.RawBlock) > 0 {
 				flush()
@@ -1041,7 +1201,13 @@ func encodeTools(tools []ir.ToolDef, sameFamily bool) []any {
 			if t.Description != "" {
 				item["description"] = t.Description
 			}
-			ir.MergeRawExtras(item, t.RawExtras, "type", "name", "description")
+			if len(t.InputSchema) > 0 {
+				item["parameters"] = t.InputSchema
+			}
+			if len(t.Format) > 0 {
+				item["format"] = t.Format
+			}
+			ir.MergeRawExtras(item, t.RawExtras, "type", "name", "description", "parameters", "format")
 			out = append(out, item)
 			continue
 		}

@@ -261,7 +261,7 @@ func (m *Module) renderOverviewTab(p uikit.Palette, q string) {
 								rightMeta = append(rightMeta, hw.FormatLinkSpeedMbps(n.SpeedMbps))
 							}
 							if len(n.IPv4) > 0 {
-								rightMeta = append(rightMeta, n.IPv4[0])
+								rightMeta = append(rightMeta, m.maskIP(n.IPv4[0]))
 							}
 							name := firstNonEmptyUI(n.Description, n.Name)
 							ui.Row().Style(s.Width(s.Fill), s.Padding(2, 5), s.Radius(5), s.Background(p.SurfaceSub.Alpha(0.5)), s.Gap(5), s.Align(s.Center)).Children(func() {
@@ -652,7 +652,7 @@ func (m *Module) renderStorageTab(p uikit.Palette, q string) {
 						})
 						m.renderKVRow(p, i18n.T("t_hw_field_bus"), fmt.Sprintf("%s / %s", firstNonEmptyUI(d.BusType), firstNonEmptyUI(d.MediaType)), true, false)
 						if d.Firmware != "" || d.Serial != "" {
-							m.renderKVRow(p, i18n.T("t_hw_field_firmware"), fmt.Sprintf("FW %s · SN %s", firstNonEmptyUI(d.Firmware), firstNonEmptyUI(d.Serial)), true, true)
+							m.renderKVRow(p, i18n.T("t_hw_field_firmware"), fmt.Sprintf("FW %s · SN %s", firstNonEmptyUI(d.Firmware), firstNonEmptyUI(m.maskSerial(d.Serial))), true, true)
 						}
 						for _, v := range d.Volumes {
 							m.renderVolumeBarRow(p, v)
@@ -711,10 +711,14 @@ func (m *Module) renderStorageTab(p uikit.Palette, q string) {
 						}
 						var meta []string
 						if len(n.IPv4) > 0 {
-							meta = append(meta, strings.Join(n.IPv4, ", "))
+							ips := make([]string, len(n.IPv4))
+							for ii, rawIP := range n.IPv4 {
+								ips[ii] = m.maskIP(rawIP)
+							}
+							meta = append(meta, strings.Join(ips, ", "))
 						}
 						if n.MAC != "" {
-							meta = append(meta, n.MAC)
+							meta = append(meta, m.maskMAC(n.MAC))
 						}
 						if len(meta) > 0 {
 							ui.Text(strings.Join(meta, " · ")).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.TextColor(p.TextMuted), s.SingleLine(true))

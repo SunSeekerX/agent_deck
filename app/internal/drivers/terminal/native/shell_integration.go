@@ -81,10 +81,13 @@ precmd_functions+=(_mygo_install_marks)
 // Track only OSC 133, across read boundaries. Other control strings are
 // opaque and OSC payloads are bounded; a TUI's text must not mark a prompt.
 type promptTracker struct {
-	state    byte
-	body     []byte
-	length   int
-	atPrompt bool
+	state                    byte
+	body                     []byte
+	length                   int
+	atPrompt                 bool
+	inputID, inputSeq        uint64
+	inputVersion, generation uint64
+	empty                    bool
 }
 
 func (p *promptTracker) feed(data []byte) {
@@ -97,6 +100,14 @@ func (p *promptTracker) feed(data []byte) {
 		switch p.state {
 		case 0:
 			if b == 0x1b {
+				p.state = 1
+			} else if b >= 0x20 || b == '\n' || b == '\r' || b == '\t' {
+				p.empty = false
+			}
+		case 6: // CSI
+			if b >= 0x40 && b <= 0x7e {
+				p.state = 0
+			} else if b == 0x1b {
 				p.state = 1
 			}
 		case 1:
@@ -138,11 +149,14 @@ func (p *promptTracker) feed(data []byte) {
 func (p *promptTracker) escape(b byte) {
 	p.state = 0
 	switch b {
+	case '[':
+		p.state = 6
 	case ']':
 		p.state, p.length, p.body = 2, 0, p.body[:0]
 	case 'P', '_', '^', 'X': // DCS, APC, PM, SOS
 		p.state = 4
 	case 'c': // RIS
+		p.empty = false
 		p.atPrompt = false
 	case 0x1b:
 		p.state = 1
@@ -156,6 +170,10 @@ func (p *promptTracker) finish() {
 	mark, ok := strings.CutPrefix(string(p.body), "133;")
 	if !ok || mark == "" || len(mark) > 1 && mark[1] != ';' {
 		return
+	}
+	p.empty = mark[0] == 'B'
+	if p.empty {
+		p.inputID++
 	}
 	switch mark[0] {
 	case 'A', 'B', 'I', 'N', 'P':

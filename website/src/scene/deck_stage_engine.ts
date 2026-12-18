@@ -89,9 +89,9 @@ export class DeckStageEngine {
   private container: HTMLElement
   private callbacks: DeckStageCallbacks
   private renderer: THREE.WebGLRenderer | null = null
-  private scene: THREE.Scene
-  private camera: THREE.PerspectiveCamera
-  private rig: NexusRigHandle
+  private scene: THREE.Scene | null = null
+  private camera: THREE.PerspectiveCamera | null = null
+  private rig: NexusRigHandle | null = null
   private envCache: StudioEnvironmentCache | null = null
   private envWarmHandle: number | null = null
   private envWarmUsesRic = false
@@ -100,10 +100,10 @@ export class DeckStageEngine {
   private displayScreenReqId = 0
 
   // Lights updated dynamically with theme
-  private hemiLight: THREE.HemisphereLight
-  private keyLight: THREE.DirectionalLight
-  private rimLightCyan: THREE.PointLight
-  private rimLightBlue: THREE.PointLight
+  private hemiLight: THREE.HemisphereLight | null = null
+  private keyLight: THREE.DirectionalLight | null = null
+  private rimLightCyan: THREE.PointLight | null = null
+  private rimLightBlue: THREE.PointLight | null = null
 
   // Spherical orbit spring state
   private currentAzimuth = CAMERA_PRESETS.overview.azimuth
@@ -132,14 +132,20 @@ export class DeckStageEngine {
   private rtlLayout = false
   private timeScale = 1.0
 
-  // Pointer drag / pan state
+  // Pointer drag / pan / multi-touch pinch state
   private isDragging = false
   private isPanning = false
+  private isPinching = false
   private lastPointerX = 0
   private lastPointerY = 0
   private pointerId: number | null = null
+  private activeTouchPointers = new Map<number, { x: number; y: number }>()
+  private lastPinchDistance = 0
+  private lastPinchMidX = 0
+  private lastPinchMidY = 0
   private panRight = new THREE.Vector3()
   private panUp = new THREE.Vector3()
+  private eventsBound = false
 
   // Demand-driven rAF lifecycle & telemetry
   private rafId = 0
@@ -198,11 +204,59 @@ export class DeckStageEngine {
     this.goalTarget.copy(initGoal.target)
     this.workstationEmphasis = this.preset === 'workstation' ? 1 : 0
 
-    this.scene = new THREE.Scene()
-    this.updateSceneBackdrop(this.theme, this.fogBgHex)
-
     const width = Math.max(container.clientWidth, 320)
     const height = Math.max(container.clientHeight, 320)
+
+    // Initialize WebGLRenderer + PMREM first; early-return on failure so 2D fallback allocates zero 3D rig/textures
+    let renderer: THREE.WebGLRenderer | null = null
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        alpha: true,
+        powerPreference: 'high-performance',
+      })
+      const gl = renderer.getContext()
+      if (!gl) {
+        throw new Error('WebGL context unavailable')
+      }
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+      renderer.setSize(width, height, false)
+      renderer.toneMapping = THREE.ACESFilmicToneMapping
+      renderer.toneMappingExposure = this.theme === 'light' ? 1.14 : 1.08
+      renderer.outputColorSpace = THREE.SRGBColorSpace
+
+      const envCache = createStudioEnvironmentCache(renderer)
+      this.renderer = renderer
+      this.envCache = envCache
+      this.rendererLabel = gl instanceof WebGL2RenderingContext ? 'WebGL2 ACES PBR' : 'WebGL1 PBR'
+    } catch {
+      renderer?.dispose()
+      this.renderer = null
+      this.envCache = null
+      this.callbacks.onTelemetry?.({
+        fps: 0,
+        triangles: 0,
+        drawCalls: 0,
+        rendererLabel: 'Fallback 2D',
+        webglSupported: false,
+      })
+      return
+    }
+
+    const canvas = this.renderer.domElement
+    canvas.style.width = '100%'
+    canvas.style.height = '100%'
+    canvas.style.display = 'block'
+    canvas.style.touchAction = this.pureMode ? 'none' : 'pan-y'
+    canvas.style.cursor = 'grab'
+    container.innerHTML = ''
+    container.appendChild(canvas)
+
+    this.scene = new THREE.Scene()
+    this.updateSceneBackdrop(this.theme, this.fogBgHex)
+    this.scene.environment = this.envCache.get(this.theme)
+    this.scheduleOppositeEnvWarm(this.theme === 'light' ? 'dark' : 'light')
+
     this.camera = new THREE.PerspectiveCamera(40, width / height, 0.1, 80)
     this.applyResponsiveCameraOffset(width, height)
 
@@ -221,47 +275,6 @@ export class DeckStageEngine {
     this.rimLightBlue = new THREE.PointLight(this.accentSecondaryHex, 16, 22, 1.8)
     this.rimLightBlue.position.set(-4.8, 1.5, -3.5)
     this.scene.add(this.rimLightBlue)
-
-    // Initialize WebGLRenderer with graceful failure handling
-    try {
-      const renderer = new THREE.WebGLRenderer({
-        antialias: true,
-        alpha: true,
-        powerPreference: 'high-performance',
-      })
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
-      renderer.setSize(width, height, false)
-      renderer.toneMapping = THREE.ACESFilmicToneMapping
-      renderer.toneMappingExposure = this.theme === 'light' ? 1.14 : 1.08
-      renderer.outputColorSpace = THREE.SRGBColorSpace
-
-      const canvas = renderer.domElement
-      canvas.style.width = '100%'
-      canvas.style.height = '100%'
-      canvas.style.display = 'block'
-      canvas.style.touchAction = this.pureMode ? 'none' : 'pan-y'
-      canvas.style.cursor = 'grab'
-      container.innerHTML = ''
-      container.appendChild(canvas)
-
-      this.renderer = renderer
-      const gl = renderer.getContext()
-      this.rendererLabel = gl instanceof WebGL2RenderingContext ? 'WebGL2 ACES PBR' : 'WebGL1 PBR'
-
-      // Dual-cached PMREM environment: bake active theme now, pre-warm opposite theme in idle
-      this.envCache = createStudioEnvironmentCache(renderer)
-      this.scene.environment = this.envCache.get(this.theme)
-      this.scheduleOppositeEnvWarm(this.theme === 'light' ? 'dark' : 'light')
-    } catch {
-      this.renderer = null
-      this.callbacks.onTelemetry?.({
-        fps: 0,
-        triangles: 0,
-        drawCalls: 0,
-        rendererLabel: 'Fallback 2D',
-        webglSupported: false,
-      })
-    }
 
     // Build procedural Nexus Rig MK-I with exact initial palette (zero redundant apply passes)
     this.rig = buildNexusRig({
@@ -293,12 +306,10 @@ export class DeckStageEngine {
       options.displayScreen ?? (this.theme === 'light' ? 'agents_light' : 'agents_dark')
     this.setDisplayScreen(initialScreen)
 
-    if (this.renderer) {
-      this.bindEvents()
-      this.timer.connect(document)
-      this.timer.reset()
-      this.wake(2)
-    }
+    this.bindEvents()
+    this.timer.connect(document)
+    this.timer.reset()
+    this.wake(2)
   }
 
   private scheduleOppositeEnvWarm(opposite: SiteTheme) {
@@ -329,6 +340,7 @@ export class DeckStageEngine {
   }
 
   private applyResponsiveCameraOffset(width: number, height: number) {
+    if (!this.camera) return
     if (this.pureMode || width < 1024) {
       this.camera.clearViewOffset()
     } else {
@@ -338,11 +350,13 @@ export class DeckStageEngine {
   }
 
   private updateSceneBackdrop(theme: SiteTheme, customBgHex?: string) {
+    if (!this.scene) return
     const bgColor = new THREE.Color(customBgHex || (theme === 'light' ? '#e7ecf4' : '#060911'))
     this.scene.fog = new THREE.FogExp2(bgColor.getHex(), theme === 'light' ? 0.013 : 0.042)
   }
 
   private syncLightRig(theme: SiteTheme) {
+    if (!this.hemiLight || !this.keyLight || !this.rimLightCyan || !this.rimLightBlue) return
     const isLight = theme === 'light'
     this.hemiLight.color.setHex(isLight ? 0xffffff : 0xdbeafe)
     this.hemiLight.groundColor.setHex(isLight ? 0xcbd5e1 : 0x070c16)
@@ -353,6 +367,18 @@ export class DeckStageEngine {
     if (this.renderer) {
       this.renderer.toneMappingExposure = isLight ? 1.14 : 1.08
     }
+  }
+
+  public get isWebGLSupported(): boolean {
+    return this.renderer !== null
+  }
+
+  public get hasRig(): boolean {
+    return this.rig !== null
+  }
+
+  public getCameraDistance(): number {
+    return this.targetDistance
   }
 
   public setThemePalette(theme: SiteTheme, primaryHex: string, secondaryHex: string, bgHex: string) {
@@ -366,10 +392,12 @@ export class DeckStageEngine {
     this.accentSecondaryHex = secondaryHex
     this.fogBgHex = bgHex
 
+    if (!this.renderer || !this.scene || !this.rig) return
+
     this.updateSceneBackdrop(theme, bgHex)
     this.syncLightRig(theme)
-    this.rimLightCyan.color.set(primaryHex)
-    this.rimLightBlue.color.set(secondaryHex)
+    this.rimLightCyan?.color.set(primaryHex)
+    this.rimLightBlue?.color.set(secondaryHex)
 
     // O(1) instant swap from dual PMREM cache (zero GPU re-bake stutter)
     if (themeChanged && this.envCache) {
@@ -388,6 +416,7 @@ export class DeckStageEngine {
   public setMaterialMode(mode: MaterialModeId) {
     if (this.materialMode === mode) return
     this.materialMode = mode
+    if (!this.rig) return
     this.rig.applyMaterialMode(mode, this.theme)
     this.wake(2)
   }
@@ -457,16 +486,27 @@ export class DeckStageEngine {
   }
 
   public captureSnapshot(): string | null {
-    if (!this.renderer || this.disposed) return null
+    if (!this.renderer || !this.scene || !this.camera || this.disposed) return null
     this.renderer.render(this.scene, this.camera)
     return this.renderer.domElement.toDataURL('image/png')
   }
 
+  private getZoomBounds(): [number, number] {
+    return this.pureMode ? [2.65, 12.8] : [3.6, 11.5]
+  }
+
   public zoomBy(delta: number) {
-    const minD = this.pureMode ? 2.65 : 3.6
-    const maxD = this.pureMode ? 12.8 : 11.5
+    const [minD, maxD] = this.getZoomBounds()
     this.targetDistance = THREE.MathUtils.clamp(this.targetDistance + delta, minD, maxD)
     this.wake(2)
+  }
+
+  public zoomIn(step = 0.95) {
+    this.zoomBy(-Math.abs(step))
+  }
+
+  public zoomOut(step = 0.95) {
+    this.zoomBy(Math.abs(step))
   }
 
   public resetView() {
@@ -476,6 +516,7 @@ export class DeckStageEngine {
   }
 
   public setDisplayScreen(screenId: DisplayScreenId) {
+    if (!this.renderer || !this.rig || this.disposed) return
     if (this.activeDisplayScreen === screenId) return
     const reqId = ++this.displayScreenReqId
     this.activeDisplayScreen = screenId
@@ -491,7 +532,7 @@ export class DeckStageEngine {
     img.crossOrigin = 'anonymous'
     img.decoding = 'async'
     img.onload = () => {
-      if (this.disposed) return
+      if (this.disposed || !this.rig) return
       let tex = this.screenTextureCache.get(screenId)
       if (!tex) {
         tex = new THREE.Texture(img)
@@ -515,12 +556,65 @@ export class DeckStageEngine {
   }
 
   public syncHotspotsNow() {
-    if (this.disposed) return
+    if (this.disposed || !this.renderer || !this.camera) return
     this.emitHotspots(performance.now(), true)
+  }
+
+  private getFirstTwoTouchPointers(): [{ x: number; y: number }, { x: number; y: number }] | null {
+    const it = this.activeTouchPointers.values()
+    const first = it.next().value
+    const second = it.next().value
+    if (!first || !second) return null
+    return [first, second]
+  }
+
+  private applyPanDelta(dx: number, dy: number, speedFactor = 0.0014) {
+    if (!this.camera) return
+    const panSpeed = this.currentDistance * speedFactor
+    this.camera.matrixWorld.extractBasis(this.panRight, this.panUp, this.projVec)
+    this.goalTarget.addScaledVector(this.panRight, -dx * panSpeed)
+    this.goalTarget.addScaledVector(this.panUp, dy * panSpeed)
+    this.goalTarget.x = THREE.MathUtils.clamp(this.goalTarget.x, -4.5, 4.5)
+    this.goalTarget.y = THREE.MathUtils.clamp(this.goalTarget.y, -3.5, 3.5)
+    this.goalTarget.z = THREE.MathUtils.clamp(this.goalTarget.z, -4.5, 4.5)
   }
 
   private onPointerDown = (ev: PointerEvent) => {
     if (!this.renderer) return
+
+    if (ev.pointerType === 'touch') {
+      this.activeTouchPointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY })
+      try {
+        this.renderer.domElement.setPointerCapture(ev.pointerId)
+      } catch {
+        // Ignore synthetic pointer capture error
+      }
+
+      if (this.activeTouchPointers.size === 1) {
+        this.isDragging = true
+        this.isPanning = false
+        this.isPinching = false
+        this.lastPinchDistance = 0
+        this.pointerId = ev.pointerId
+        this.lastPointerX = ev.clientX
+        this.lastPointerY = ev.clientY
+      } else {
+        const pair = this.getFirstTwoTouchPointers()
+        if (pair) {
+          const [p1, p2] = pair
+          this.isDragging = true
+          this.isPanning = false
+          this.isPinching = true
+          this.pointerId = null
+          this.lastPinchDistance = Math.hypot(p2.x - p1.x, p2.y - p1.y)
+          this.lastPinchMidX = (p1.x + p2.x) * 0.5
+          this.lastPinchMidY = (p1.y + p2.y) * 0.5
+        }
+      }
+      this.wake(2)
+      return
+    }
+
     const rightOrMiddle = ev.button === 2 || ev.button === 1 || (ev.button === 0 && ev.shiftKey)
     if (ev.pointerType === 'mouse' && ev.button !== 0 && !rightOrMiddle) return
     this.isDragging = true
@@ -538,6 +632,56 @@ export class DeckStageEngine {
   }
 
   private onPointerMove = (ev: PointerEvent) => {
+    if (ev.pointerType === 'touch' || this.activeTouchPointers.has(ev.pointerId)) {
+      if (!this.activeTouchPointers.has(ev.pointerId)) return
+      this.activeTouchPointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY })
+
+      if (this.activeTouchPointers.size >= 2) {
+        const pair = this.getFirstTwoTouchPointers()
+        if (!pair) return
+        const [p1, p2] = pair
+        const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y)
+        const midX = (p1.x + p2.x) * 0.5
+        const midY = (p1.y + p2.y) * 0.5
+
+        if (!this.isPinching || this.lastPinchDistance <= 4) {
+          this.isPinching = true
+          this.lastPinchDistance = dist
+          this.lastPinchMidX = midX
+          this.lastPinchMidY = midY
+          return
+        }
+
+        if (dist > 4) {
+          const ratio = THREE.MathUtils.clamp(this.lastPinchDistance / dist, 0.65, 1.5)
+          const [minD, maxD] = this.getZoomBounds()
+          this.targetDistance = THREE.MathUtils.clamp(this.targetDistance * ratio, minD, maxD)
+        }
+
+        const midDx = midX - this.lastPinchMidX
+        const midDy = midY - this.lastPinchMidY
+        if (this.pureMode && (midDx !== 0 || midDy !== 0)) {
+          this.applyPanDelta(midDx, midDy, 0.0015)
+        }
+
+        this.lastPinchDistance = dist
+        this.lastPinchMidX = midX
+        this.lastPinchMidY = midY
+        this.wake(2)
+        return
+      }
+
+      if (this.isPinching || !this.isDragging || ev.pointerId !== this.pointerId) return
+      const dx = ev.clientX - this.lastPointerX
+      const dy = ev.clientY - this.lastPointerY
+      this.lastPointerX = ev.clientX
+      this.lastPointerY = ev.clientY
+      this.targetAzimuth -= dx * 0.0075
+      this.targetPolar = THREE.MathUtils.clamp(this.targetPolar - dy * 0.0062, 0.18, 1.92)
+      this.wake(2)
+      return
+    }
+
     if (!this.isDragging || ev.pointerId !== this.pointerId) return
     const dx = ev.clientX - this.lastPointerX
     const dy = ev.clientY - this.lastPointerY
@@ -545,13 +689,7 @@ export class DeckStageEngine {
     this.lastPointerY = ev.clientY
 
     if (this.isPanning) {
-      const panSpeed = this.currentDistance * 0.0014
-      this.camera.matrixWorld.extractBasis(this.panRight, this.panUp, this.projVec)
-      this.goalTarget.addScaledVector(this.panRight, -dx * panSpeed)
-      this.goalTarget.addScaledVector(this.panUp, dy * panSpeed)
-      this.goalTarget.x = THREE.MathUtils.clamp(this.goalTarget.x, -4.5, 4.5)
-      this.goalTarget.y = THREE.MathUtils.clamp(this.goalTarget.y, -3.5, 3.5)
-      this.goalTarget.z = THREE.MathUtils.clamp(this.goalTarget.z, -4.5, 4.5)
+      this.applyPanDelta(dx, dy, 0.0014)
       this.wake(2)
       return
     }
@@ -562,6 +700,48 @@ export class DeckStageEngine {
   }
 
   private onPointerUp = (ev: PointerEvent) => {
+    if (this.activeTouchPointers.has(ev.pointerId)) {
+      this.activeTouchPointers.delete(ev.pointerId)
+      if (this.renderer) {
+        try {
+          this.renderer.domElement.releasePointerCapture(ev.pointerId)
+        } catch {
+          // Ignore release errors
+        }
+      }
+
+      if (this.activeTouchPointers.size === 0) {
+        this.isDragging = false
+        this.isPanning = false
+        this.isPinching = false
+        this.lastPinchDistance = 0
+        this.pointerId = null
+      } else if (this.activeTouchPointers.size === 1) {
+        const remaining = this.activeTouchPointers.entries().next().value
+        if (remaining) {
+          const [remId, remPos] = remaining
+          this.isPinching = false
+          this.lastPinchDistance = 0
+          this.isDragging = true
+          this.isPanning = false
+          this.pointerId = remId
+          this.lastPointerX = remPos.x
+          this.lastPointerY = remPos.y
+        }
+      } else {
+        const pair = this.getFirstTwoTouchPointers()
+        if (pair) {
+          const [p1, p2] = pair
+          this.isPinching = true
+          this.lastPinchDistance = Math.hypot(p2.x - p1.x, p2.y - p1.y)
+          this.lastPinchMidX = (p1.x + p2.x) * 0.5
+          this.lastPinchMidY = (p1.y + p2.y) * 0.5
+        }
+      }
+      this.wake(2)
+      return
+    }
+
     if (ev.pointerId !== this.pointerId) return
     this.isDragging = false
     this.isPanning = false
@@ -598,6 +778,12 @@ export class DeckStageEngine {
   private onVisibilityChange = () => {
     this.isTabVisible = !document.hidden
     if (!this.isTabVisible) {
+      this.activeTouchPointers.clear()
+      this.isDragging = false
+      this.isPanning = false
+      this.isPinching = false
+      this.lastPinchDistance = 0
+      this.pointerId = null
       this.stopLoop()
     } else if (this.isVisible && !this.disposed) {
       this.wake(2)
@@ -605,7 +791,7 @@ export class DeckStageEngine {
   }
 
   private handleResize() {
-    if (!this.renderer || this.disposed) return
+    if (!this.renderer || !this.camera || this.disposed) return
     const w = Math.max(this.container.clientWidth, 320)
     const h = Math.max(this.container.clientHeight, 320)
     this.camera.aspect = w / h
@@ -617,7 +803,8 @@ export class DeckStageEngine {
 
   private bindEvents() {
     const dom = this.renderer?.domElement
-    if (!dom) return
+    if (!dom || this.eventsBound) return
+    this.eventsBound = true
 
     dom.addEventListener('pointerdown', this.onPointerDown)
     window.addEventListener('pointermove', this.onPointerMove)
@@ -649,7 +836,7 @@ export class DeckStageEngine {
   }
 
   private emitHotspots(now: number, force = false) {
-    if (!this.callbacks.onHotspots) return
+    if (!this.callbacks.onHotspots || !this.camera) return
     if (!force && now - this.lastHotspotAt < 16) return
     this.lastHotspotAt = now
 
@@ -722,7 +909,15 @@ export class DeckStageEngine {
 
   private tick = () => {
     this.rafId = 0
-    if (this.disposed || !this.renderer || !this.isVisible || !this.isTabVisible) {
+    if (
+      this.disposed ||
+      !this.renderer ||
+      !this.scene ||
+      !this.camera ||
+      !this.rig ||
+      !this.isVisible ||
+      !this.isTabVisible
+    ) {
       return
     }
 
@@ -730,8 +925,14 @@ export class DeckStageEngine {
     const dt = Math.min(Math.max(this.timer.getDelta(), 0), 0.05)
     this.elapsed += dt * this.timeScale
 
-    // Smooth gentle auto-orbit when idle (paused in workstation mode, dragging, or frozen flow)
-    if (this.autoRotate && !this.isDragging && this.preset !== 'workstation' && this.timeScale > 0) {
+    // Smooth gentle auto-orbit when idle (paused in workstation mode, dragging/pinching, or frozen flow)
+    if (
+      this.autoRotate &&
+      !this.isDragging &&
+      !this.isPinching &&
+      this.preset !== 'workstation' &&
+      this.timeScale > 0
+    ) {
       this.targetAzimuth += dt * 0.17 * this.timeScale
     }
 
@@ -798,6 +999,7 @@ export class DeckStageEngine {
     const needsContinue =
       this.timeScale > 0 ||
       this.isDragging ||
+      this.isPinching ||
       this.dirtyFrames > 0 ||
       !this.isKinematicsSettled() ||
       !this.rig.isSettled()
@@ -831,27 +1033,40 @@ export class DeckStageEngine {
     this.stopLoop()
     this.timer.dispose()
     this.cancelOppositeEnvWarm()
+    this.activeTouchPointers.clear()
 
-    const dom = this.renderer?.domElement
-    if (dom) {
-      dom.removeEventListener('pointerdown', this.onPointerDown)
-      dom.removeEventListener('wheel', this.onWheel)
-      dom.removeEventListener('contextmenu', this.onContextMenu)
-      dom.removeEventListener('dblclick', this.onDoubleClick)
+    if (this.eventsBound) {
+      this.eventsBound = false
+      const dom = this.renderer?.domElement
+      if (dom) {
+        dom.removeEventListener('pointerdown', this.onPointerDown)
+        dom.removeEventListener('wheel', this.onWheel)
+        dom.removeEventListener('contextmenu', this.onContextMenu)
+        dom.removeEventListener('dblclick', this.onDoubleClick)
+      }
+      window.removeEventListener('pointermove', this.onPointerMove)
+      window.removeEventListener('pointerup', this.onPointerUp)
+      window.removeEventListener('pointercancel', this.onPointerUp)
+      document.removeEventListener('visibilitychange', this.onVisibilityChange)
     }
-    window.removeEventListener('pointermove', this.onPointerMove)
-    window.removeEventListener('pointerup', this.onPointerUp)
-    window.removeEventListener('pointercancel', this.onPointerUp)
-    document.removeEventListener('visibilitychange', this.onVisibilityChange)
 
     this.resizeObserver?.disconnect()
+    this.resizeObserver = null
     this.intersectionObserver?.disconnect()
+    this.intersectionObserver = null
 
     this.screenTextureCache.forEach((tex) => tex.dispose())
     this.screenTextureCache.clear()
     this.envCache?.dispose()
     this.envCache = null
-    this.rig.dispose()
+    this.rig?.dispose()
+    this.rig = null
+    this.scene = null
+    this.camera = null
+    this.hemiLight = null
+    this.keyLight = null
+    this.rimLightCyan = null
+    this.rimLightBlue = null
     this.renderer?.dispose()
     this.renderer = null
   }

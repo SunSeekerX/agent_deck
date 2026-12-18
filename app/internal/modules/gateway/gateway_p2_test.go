@@ -812,7 +812,7 @@ func TestKiroOAuthPoolEndToEndEventStreamEndpoint(t *testing.T) {
 	if gotPath != "/generateAssistantResponse" {
 		t.Fatalf("expected Kiro request path /generateAssistantResponse, got %q", gotPath)
 	}
-	if gotAuth != "Bearer kiro-oauth-secret" || gotAccept != kiro.EventStreamContentType || gotOptOut != "true" {
+	if gotAuth != "Bearer kiro-oauth-secret" || gotAccept != "" || gotOptOut != "true" {
 		t.Fatalf("unexpected Kiro upstream headers: auth=%q accept=%q optout=%q", gotAuth, gotAccept, gotOptOut)
 	}
 	if !strings.Contains(gotBody, `"conversationState"`) {

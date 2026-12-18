@@ -43,6 +43,16 @@ type sysOpsUIState struct {
 	StartupDemoUndoID   string
 	StartupDemoUndoPrev bool
 	StartupRunner       uistore.LatestRunner
+
+	// 多余繁体输入语言清理专项状态（增量快照，严格隔离于常规双向开关与 UAC 提权）
+	IMELoaded       bool
+	IMELoading      bool
+	IMEBusy         bool
+	IMEState        wintweak.IMECleanupState
+	IMELastSnapPath string
+	IMENotice       string
+	IMEDemoBefore   *wintweak.IMECleanupState
+	IMERunner       uistore.LatestRunner
 }
 
 func defaultSysOpsUIState() *sysOpsUIState {
@@ -676,6 +686,311 @@ func (m *Module) UndoLastStartupToggleAsync() {
 			m.bumpStartup()
 			m.toast(i18n.T("t_sysops_start_title"), i18n.T("t_sysops_start_toast_undone"), "success")
 			m.RefreshStartupItemsAsync(false)
+		})
+	}()
+}
+
+// --- 3. 多余繁体输入语言清理专项（独立于双向开关列表，增量快照回滚） ---
+
+type imeProbeLoadResult struct {
+	state    wintweak.IMECleanupState
+	lastSnap string
+}
+
+func (m *Module) ensureIMECleanupLoaded() {
+	st := m.ensureSysOpsUI()
+	if st.IMELoaded || st.IMELoading {
+		return
+	}
+	m.RefreshIMECleanupAsync(false)
+}
+
+// RefreshIMECleanupAsync 异步探测当前用户是否混入多余繁体中文输入语言，并加载最近一次增量清理快照路径。
+func (m *Module) RefreshIMECleanupAsync(notify bool) {
+	st := m.ensureSysOpsUI()
+	if st.IMEBusy || st.IMELoading {
+		return
+	}
+	if notify {
+		st.IMENotice = ""
+	}
+	if m.isDemo() {
+		if !st.IMELoaded {
+			st.IMEState = wintweak.IMECleanupState{
+				Supported:           true,
+				HasExtraTraditional: true,
+				DetectedLangTags:    []string{"zh-Hant-TW"},
+				DetectedPreloadIDs:  []string{"00000404"},
+				KeptLangTags:        []string{"zh-Hans-CN", "en-US"},
+			}
+			st.IMELoaded = true
+		}
+		m.bumpBody()
+		if notify {
+			m.toast(i18n.T("t_sysops_ime_card_title"), i18n.T("t_sysops_ime_btn_refresh"), "info")
+		}
+		return
+	}
+
+	st.IMELoading = true
+	m.bumpBody()
+	snapDir := m.snapDir()
+	uistore.RunLatest(
+		&st.IMERunner,
+		context.Background(),
+		m.updateUI,
+		func(_ context.Context) imeProbeLoadResult {
+			state := wintweak.ProbeExtraTraditionalIME()
+			lastSnap, err := wintweak.LatestIMECleanupSnapshot(snapDir)
+			if err != nil {
+				state.Error = strings.TrimSpace(state.Error + "\n" + i18n.FormatError(err))
+			}
+			return imeProbeLoadResult{state: state, lastSnap: lastSnap}
+		},
+		func(res imeProbeLoadResult) {
+			st.IMELoading = false
+			st.IMELoaded = true
+			st.IMEState = res.state
+			st.IMELastSnapPath = res.lastSnap
+			m.bumpAll()
+			if notify && res.state.Error != "" {
+				m.toast(i18n.T("t_sysops_ime_card_title"), res.state.Error, "warning")
+			} else if notify {
+				m.toast(i18n.T("t_sysops_ime_card_title"), i18n.T("t_sysops_ime_btn_refresh"), "success")
+			}
+		},
+	)
+}
+
+func formatIMEDetectedSummary(state wintweak.IMECleanupState) string {
+	var parts []string
+	seen := map[string]bool{}
+	add := func(v string) {
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return
+		}
+		low := strings.ToLower(s)
+		if !seen[low] {
+			seen[low] = true
+			parts = append(parts, s)
+		}
+	}
+	for _, t := range state.DetectedLangTags {
+		add(t)
+	}
+	for _, p := range state.DetectedPreloadIDs {
+		add(p)
+	}
+	for _, c := range state.DetectedCTFLangIDs {
+		add(c)
+	}
+	if state.InputMethodOverride != "" {
+		add("InputMethodOverride " + state.InputMethodOverride)
+	}
+	if state.HasWinUIOverrideLock {
+		add("WindowsOverride:zh-Hant")
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, ", ")
+}
+
+// RequestCleanExtraTraditionalIME 弹窗展示待移除繁体项、保留语言与注销说明，确认后执行用户态增量清理。
+func (m *Module) RequestCleanExtraTraditionalIME() {
+	st := m.ensureSysOpsUI()
+	if st.IMEBusy || st.IMELoading || !st.IMEState.Supported || !st.IMEState.HasExtraTraditional {
+		return
+	}
+	confirmed := st.IMEState
+	detected := formatIMEDetectedSummary(confirmed)
+	kept := strings.Join(st.IMEState.KeptLangTags, ", ")
+	if kept == "" {
+		kept = "zh-Hans-CN"
+	}
+	m.confirm(host.ConfirmSpec{
+		Title: i18n.T("t_sysops_ime_confirm_clean_title"),
+		Message: i18n.Tf("t_sysops_ime_confirm_clean_msg", i18n.Args{
+			"detected": detected,
+			"kept":     kept,
+		}),
+		ConfirmLabel: i18n.T("t_sysops_ime_btn_clean"),
+		Danger:       false,
+		OnConfirm: func() {
+			if st.IMEBusy || st.IMELoading {
+				return
+			}
+			m.cleanExtraTraditionalIMEAsync(confirmed, detected)
+		},
+	})
+}
+
+func (m *Module) cleanExtraTraditionalIMEAsync(confirmed wintweak.IMECleanupState, detectedSummary string) {
+	st := m.ensureSysOpsUI()
+	if m.isDemo() {
+		prev := st.IMEState
+		prev.DetectedLangTags = append([]string(nil), st.IMEState.DetectedLangTags...)
+		prev.DetectedPreloadIDs = append([]string(nil), st.IMEState.DetectedPreloadIDs...)
+		prev.DetectedCTFLangIDs = append([]string(nil), st.IMEState.DetectedCTFLangIDs...)
+		prev.KeptLangTags = append([]string(nil), st.IMEState.KeptLangTags...)
+		st.IMEDemoBefore = &prev
+		st.IMEState.HasExtraTraditional = false
+		st.IMEState.DetectedLangTags = nil
+		st.IMEState.DetectedPreloadIDs = nil
+		st.IMEState.DetectedCTFLangIDs = nil
+		st.IMEState.HasWinUIOverrideLock = false
+		st.IMEState.InputMethodOverride = ""
+		st.IMELastSnapPath = "demo://ime/extra_traditional"
+		m.bumpAll()
+		m.toast(i18n.T("t_sysops_ime_card_title"), i18n.Tf("t_sysops_ime_toast_cleaned_live", i18n.Args{"items": detectedSummary}), "success")
+		return
+	}
+
+	st.IMEBusy = true
+	st.IMENotice = ""
+	m.bumpAll()
+	snapDir := m.snapDir()
+	dataDir := m.dataDir()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		res, err := wintweak.CleanExtraTraditionalIME(ctx, snapDir, confirmed)
+		if err == nil && res.SnapshotMeta.SnapPath != "" && dataDir != "" {
+			itemsTxt := strings.Join(res.RemovedItems, ", ")
+			if itemsTxt == "" {
+				itemsTxt = detectedSummary
+			}
+			_, err = appcfg.AppendChangeLog(dataDir, appcfg.ChangeRecord{
+				Category:     "wintweak",
+				Action:       i18n.T("t_sysops_ime_card_title"),
+				ActionCode:   "ime_extra_cht_cleanup",
+				AgentID:      "win11_tweak",
+				AgentName:    i18n.T("t_wintweak_changelog_agent_name"),
+				EnvID:        "windows",
+				TargetPath:   wintweak.IMECleanupTargetPath,
+				SnapshotPath: res.SnapshotMeta.SnapPath,
+				Files: []appcfg.RollbackFileEntry{{
+					TargetPath:    wintweak.IMECleanupTargetPath,
+					SnapshotPath:  res.SnapshotMeta.SnapPath,
+					ExistedBefore: true,
+					Kind:          wintweak.RollbackKindIMECleanup,
+				}},
+				Summary:     fmt.Sprintf("- [%s] (keep: %s)", itemsTxt, strings.Join(res.KeptLangTags, ", ")),
+				CanRollback: true,
+			})
+		}
+		m.updateUI(func() {
+			st.IMEBusy = false
+			if m.host != nil {
+				m.host.RefreshChangeLogs()
+			}
+			if err != nil {
+				st.IMENotice = i18n.FormatError(err)
+				m.toast(i18n.T("t_sysops_ime_toast_failed"), st.IMENotice, "error")
+				m.RefreshIMECleanupAsync(false)
+				return
+			}
+			if res.SnapshotMeta.SnapPath != "" {
+				st.IMELastSnapPath = res.SnapshotMeta.SnapPath
+			}
+			if res.RequiresSignOut && m.wtWS.PendingEffect != wintweak.EffectReboot {
+				m.wtWS.PendingEffect = wintweak.EffectSignOut
+			}
+			itemsTxt := strings.Join(res.RemovedItems, ", ")
+			if itemsTxt == "" {
+				itemsTxt = detectedSummary
+			}
+			toastMsg := i18n.Tf("t_sysops_ime_toast_cleaned_live", i18n.Args{"items": itemsTxt})
+			if res.RequiresSignOut {
+				toastMsg = i18n.Tf("t_sysops_ime_toast_cleaned_signout", i18n.Args{"items": itemsTxt})
+			}
+			if res.LayoutStatusUnknown {
+				st.IMENotice = res.Notice()
+				m.toast(i18n.T("t_sysops_ime_card_title"), st.IMENotice, "warning")
+			} else {
+				m.toast(i18n.T("t_sysops_ime_card_title"), toastMsg, "success")
+			}
+			m.RefreshIMECleanupAsync(false)
+		})
+	}()
+}
+
+// RequestRollbackExtraTraditionalIME 弹窗确认后按增量快照恢复上一次被清理的繁体输入语言。
+func (m *Module) RequestRollbackExtraTraditionalIME() {
+	st := m.ensureSysOpsUI()
+	if st.IMEBusy || st.IMELoading || st.IMELastSnapPath == "" {
+		return
+	}
+	snapshot := st.IMELastSnapPath
+	m.confirm(host.ConfirmSpec{
+		Title:        i18n.T("t_sysops_ime_confirm_rollback_title"),
+		Message:      i18n.T("t_sysops_ime_confirm_rollback_msg"),
+		ConfirmLabel: i18n.T("t_sysops_ime_btn_rollback"),
+		Danger:       false,
+		OnConfirm: func() {
+			if st.IMEBusy || st.IMELoading || st.IMELastSnapPath != snapshot {
+				return
+			}
+			m.rollbackExtraTraditionalIMEAsync()
+		},
+	})
+}
+
+func (m *Module) rollbackExtraTraditionalIMEAsync() {
+	st := m.ensureSysOpsUI()
+	if m.isDemo() {
+		if st.IMEDemoBefore != nil {
+			st.IMEState = *st.IMEDemoBefore
+			st.IMEDemoBefore = nil
+		}
+		st.IMELastSnapPath = ""
+		m.bumpAll()
+		m.toast(i18n.T("t_sysops_ime_card_title"), i18n.T("t_sysops_ime_toast_rolled_back"), "success")
+		return
+	}
+
+	st.IMEBusy = true
+	st.IMENotice = ""
+	m.bumpAll()
+	snapPath := st.IMELastSnapPath
+	snapDir := m.snapDir()
+	dataDir := m.dataDir()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		res, err := wintweak.RestoreExtraTraditionalIMEFromSnapshot(ctx, snapPath, snapDir)
+		if err == nil && dataDir != "" && res.SnapshotMeta.SnapPath != "" {
+			_, err = appcfg.AppendChangeLog(dataDir, appcfg.ChangeRecord{
+				Category: "rollback", Action: i18n.T("t_sysops_ime_confirm_rollback_title"), ActionCode: "ime_extra_cht_rollback",
+				AgentID: "win11_tweak", AgentName: i18n.T("t_wintweak_changelog_agent_name"), EnvID: "windows",
+				TargetPath: wintweak.IMECleanupTargetPath, SnapshotPath: res.SnapshotMeta.SnapPath,
+				Files:   []appcfg.RollbackFileEntry{{TargetPath: wintweak.IMECleanupTargetPath, SnapshotPath: res.SnapshotMeta.SnapPath, Kind: wintweak.RollbackKindIMECleanup, ExistedBefore: true}},
+				Summary: strings.TrimSpace(i18n.T("t_sysops_ime_toast_rolled_back") + "\n" + res.Notice()), CanRollback: true,
+			})
+		}
+		m.updateUI(func() {
+			st.IMEBusy = false
+			if m.host != nil {
+				m.host.RefreshChangeLogs()
+			}
+			if err != nil {
+				st.IMENotice = i18n.FormatError(err)
+				m.toast(i18n.T("t_sysops_ime_toast_failed"), st.IMENotice, "error")
+				m.RefreshIMECleanupAsync(false)
+				return
+			}
+			st.IMELastSnapPath = ""
+			if res.RequiresSignOut && m.wtWS.PendingEffect != wintweak.EffectReboot {
+				m.wtWS.PendingEffect = wintweak.EffectSignOut
+			}
+			st.IMENotice = res.Notice()
+			if st.IMENotice != "" {
+				m.toast(i18n.T("t_sysops_ime_card_title"), st.IMENotice, "warning")
+			} else {
+				m.toast(i18n.T("t_sysops_ime_card_title"), i18n.T("t_sysops_ime_toast_rolled_back"), "success")
+			}
+			m.RefreshIMECleanupAsync(false)
 		})
 	}()
 }

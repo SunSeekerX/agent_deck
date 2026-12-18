@@ -440,21 +440,24 @@ func ReorderConfigProfiles(dataDir, envID, agentID string, orderedIDs []string) 
 
 // UpstreamProfileInput 描述快速新建或原地更新上游/中转/官方配置方案的输入参数
 type UpstreamProfileInput struct {
-	Name            string
-	Note            string
-	BaseURL         string
-	APIKey          string
-	Model           string
-	FastModel       string
-	SonnetModel     string
-	OpusModel       string
-	HaikuModel      string
-	SubagentModel   string
-	ReasoningModel  string
-	WireAPI         string
-	AuthMode        string
-	OfficialDefault bool
-	AuthEdited      bool
+	Name                    string
+	Note                    string
+	BaseURL                 string
+	APIKey                  string
+	Model                   string
+	FastModel               string
+	SonnetModel             string
+	OpusModel               string
+	HaikuModel              string
+	SubagentModel           string
+	ReasoningModel          string
+	WireAPI                 string
+	AuthMode                string
+	OfficialDefault         bool
+	AuthEdited              bool
+	CodexCatalogURL         string
+	CodexCatalogUnsupported bool
+	UseOnlineCatalog        bool
 }
 
 // IsDifferentUpstreamEndpoint 判断两个端点地址是否指向不同的上游服务（用于防止更换上游时误覆写原配置方案）
@@ -479,7 +482,7 @@ func IsDifferentUpstreamEndpoint(beforeURL, afterURL string) bool {
 	ub, errB := url.Parse(b)
 	ua, errA := url.Parse(a)
 	if errB == nil && errA == nil && ub.Host != "" && ua.Host != "" {
-		return !strings.EqualFold(ub.Host, ua.Host)
+		return !strings.EqualFold(ub.Scheme, ua.Scheme) || !strings.EqualFold(ub.Host, ua.Host)
 	}
 	return true
 }
@@ -699,7 +702,7 @@ func UpdateUpstreamConfigProfile(dataDir, profileID string, agent DiscoveredAgen
 		(strings.TrimSpace(input.ReasoningModel) != "" && strings.TrimSpace(input.ReasoningModel) != strings.TrimSpace(prevVisual.ReasoningModel))
 
 	// 仅修改名称/备注时原样保留全部配置文件快照与指纹，避免无谓重排或丢失特殊格式
-	if !urlChanged && !officialSwitched && !authChanged && !modelChanged && !fastChanged && !wireChanged && !slotChanged {
+	if !urlChanged && !officialSwitched && !authChanged && !modelChanged && !fastChanged && !wireChanged && !slotChanged && !input.UseOnlineCatalog {
 		return RenameConfigProfile(dataDir, profileID, trimmedName, input.Note)
 	}
 
@@ -724,6 +727,9 @@ func UpdateUpstreamConfigProfile(dataDir, profileID string, agent DiscoveredAgen
 	if w := strings.TrimSpace(input.WireAPI); w != "" {
 		visual.WireAPI = w
 	}
+	visual.CodexCatalogURL = strings.TrimSpace(input.CodexCatalogURL)
+	visual.CodexCatalogUnsupported = input.CodexCatalogUnsupported
+	visual.UseOnlineCatalog = input.UseOnlineCatalog
 
 	isCodex := strings.EqualFold(agent.Spec.ID, "codex") || strings.EqualFold(agent.Spec.ID, "codex_desktop")
 	isGemini := strings.EqualFold(agent.Spec.ID, "gemini")
@@ -1023,6 +1029,9 @@ func CreateUpstreamConfigProfile(dataDir string, agent DiscoveredAgent, input Up
 		if w := strings.TrimSpace(input.WireAPI); w != "" {
 			visual.WireAPI = w
 		}
+		visual.CodexCatalogURL = strings.TrimSpace(input.CodexCatalogURL)
+		visual.CodexCatalogUnsupported = input.CodexCatalogUnsupported
+		visual.UseOnlineCatalog = input.UseOnlineCatalog
 		if am := strings.TrimSpace(input.AuthMode); am != "" {
 			visual.AuthMode = am
 		} else if visual.BaseURL != "" || visual.APIKey != "" {

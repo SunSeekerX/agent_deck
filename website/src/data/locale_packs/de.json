@@ -1,39 +1,36 @@
 {
-  "brandSub": "Native GPU-Steuerzentrale für KI-Coding-Agenten",
+  "brandSub": "Desktop-Arbeitsbereich für KI-Coding-Agenten",
   "nav": {
-    "stage": "3D-Bühne",
-    "previews": "Live-UI",
+    "stage": "3D-Ansicht",
+    "previews": "Screenshots",
     "features": "Funktionen",
-    "storage": "5-Schichten",
-    "ecosystem": "31 Agenten",
-    "architecture": "Architektur",
+    "ecosystem": "Unterstützte Tools",
     "download": "Download v1"
   },
   "actions": {
     "downloadNow": "Windows v1 herunterladen",
-    "enterExplode": "3D-Explosionsansicht",
-    "enterPureMode": "3D-Vollbildstudio",
-    "exitPureMode": "Studio beenden (Esc)",
-    "browserFullscreen": "Vollbildmodus",
+    "enterExplode": "Ebenen öffnen",
+    "enterPureMode": "Vollbild-3D",
+    "exitPureMode": "3D beenden (Esc)",
+    "browserFullscreen": "Browser-Vollbild",
     "exitBrowserFullscreen": "Vollbild verlassen",
-    "hideHud": "HUD ausblenden (H)",
+    "hideHud": "Steuerung ausblenden (H)",
     "showHud": "Steuerung zeigen (H)",
-    "exportSnapshot": "HD-Snapshot speichern",
-    "snapshotSaved": "PNG gespeichert",
-    "speedLabel": "Flussrate",
+    "exportSnapshot": "Screenshot speichern",
+    "snapshotSaved": "Gespeichert",
+    "speedLabel": "Tempo",
     "resetCamera": "Ansicht zurücksetzen",
-    "autoRotateOn": "Rotation pausieren",
-    "autoRotateOff": "Auto-Rotation",
+    "autoRotateOn": "Drehung stoppen",
+    "autoRotateOff": "Auto-Drehung",
     "hotspotsOn": "Pins ausblenden",
-    "hotspotsOff": "Pins einblenden",
-    "themeToLight": "Tagmodus",
-    "themeToDark": "Nachtmodus",
+    "hotspotsOff": "Pins anzeigen",
+    "themeToLight": "Hell",
+    "themeToDark": "Dunkel",
     "langSwitch": "EN",
     "copy": "Kopieren",
     "copied": "Kopiert",
-    "inspectIn3d": "Schicht im 3D-Modell fokussieren",
     "zoomIn": "Zoom +",
-    "zoomOut": "Zoom −"
+    "zoomOut": "Zoom -"
   },
   "appearancePanel": {
     "buttonLabel": "Design",
@@ -42,180 +39,168 @@
     "dark": "Dunkel",
     "light": "Hell",
     "modern": "Modern",
-    "guofeng": "Fernost",
+    "guofeng": "Klassisch Fernost",
     "classic": "Klassisch",
     "autoLang": "Systemsprache",
-    "syncHint": "Alle 17 Designs und Hell/Dunkel-Modi werden lokal gespeichert und steuern live die 3D-Beleuchtung."
+    "syncHint": "Alle 17 Themes und Hell/Dunkel-Einstellungen werden automatisch gespeichert und mit der 3D-Vorschau synchronisiert."
   },
   "hero": {
-    "eyebrow": "GO 1.27 · MYGO NATIVE GPU UI · KEIN WEBVIEW2 · RELEASE V1",
-    "titleLine1": "Native GPU-Kommandozentrale",
-    "titleLine2": "für jeden AI-Coding-Agenten",
-    "subtitle": "Kein Electron- oder WebView2-Ballast. Eine reine Go-GPU-Oberfläche für 31 KI-Programmieragenten unter Windows, WSL und SSH — mit 5-Schichten-Datenengine, 6-Protokoll-Gateway und Ghostty-Terminal-Tower.",
-    "dragHint": "360° ziehen zum Drehen · Taste F für 3D-Vollbildstudio · Pins anklicken für Details",
-    "pureStudioTitle": "AgentDeck Nexus Rig · 3D-Vollbildstudio",
-    "pureStudioHint": "Links ziehen Drehen · Mausrad Zoom · Rechts ziehen Verschieben · Doppelklick Reset · H HUD · Esc Beenden",
+    "eyebrow": "WINDOWS · WSL · SSH · V1",
+    "titleLine1": "Ein Desktop-Arbeitsbereich",
+    "titleLine2": "für alle KI-Coding-Agenten",
+    "subtitle": "Verwalten Sie Konfigurationen, Anbieterwechsel, Gesprächsverläufe, Protokoll-Routing und parallele Terminals für 39 KI-Coding-Tools unter Windows, WSL und SSH in einer schlanken Desktop-App.",
+    "dragHint": "Ziehen für 360°-Drehung · F für Vollbild-3D · Pins anklicken",
+    "pureStudioTitle": "AgentDeck · Interaktive 3D-Ansicht",
+    "pureStudioHint": "Links ziehen drehen · Scrollen zoomen · Rechts ziehen verschieben · Doppelklick zurücksetzen · H ausblenden · Esc beenden",
     "kpiStrip": [
       {
-        "value": "31",
-        "label": "Verwaltete KI-Coding-Agenten"
+        "value": "39",
+        "label": "KI-Coding-Tools & Formen"
       },
       {
-        "value": "20",
-        "label": "Entkoppelte Funktionsmodule"
+        "value": "6",
+        "label": "Unterstützte Protokolle"
       },
       {
-        "value": "5 Ebenen",
-        "label": "Eingebettete Datenengine"
+        "value": "Win + WSL",
+        "label": "Umgebungsübergreifend"
       },
       {
-        "value": "0 MB",
-        "label": "WebView2 / Electron Overhead"
+        "value": "17",
+        "label": "Augenschonende Themes"
       },
       {
-        "value": "2.35s",
-        "label": "NTFS-MFT-Scan (3,17 Mio. Dateien)"
+        "value": "16",
+        "label": "Sprachen inkl. RTL"
       },
       {
-        "value": "16 Spr.",
-        "label": "Sofortwechsel inkl. Arabisch RTL"
+        "value": "Portabel",
+        "label": "ZIP & Installer"
       }
     ]
   },
   "controls": {
-    "cameraGroup": "Kameraperspektiven",
-    "materialGroup": "PBR / Shader-Modus",
-    "explodeLabel": "Explosionsansicht",
-    "displayGroup": "3D-Display-Quelle",
+    "cameraGroup": "Ansicht",
+    "materialGroup": "Stil",
+    "explodeLabel": "Ebenen",
+    "displayGroup": "Vorschau",
     "presets": {
-      "overview": "Gesamtansicht",
-      "storage": "5-Schichten-Stapel",
-      "gateway": "Protokoll-Hub",
-      "workstation": "GPU-Display",
+      "overview": "Übersicht",
+      "storage": "Module",
+      "gateway": "Gateway",
+      "workstation": "Oberfläche",
       "blueprint": "Draufsicht"
     },
     "materials": {
-      "obsidian": "Obsidian-Metall",
-      "ceramic": "Keramik-Hell",
-      "wireframe": "CAD-Drahtgitter",
-      "hologram": "Holo-Röntgen"
+      "obsidian": "Dunkel",
+      "ceramic": "Hell",
+      "wireframe": "Drahtgitter",
+      "hologram": "Röntgen"
     },
     "screens": {
-      "agents_dark": "Agenten-Konfig",
-      "terminal_dark": "Terminal-Tower",
-      "gateway_dark": "Gateway-Hub",
-      "software_dark": "Software-Mgr",
-      "agents_light": "Tagmodus",
-      "canvas_light": "Endlos-Canvas"
+      "agents_dark": "Agent-Konfig",
+      "terminal_dark": "Terminals",
+      "gateway_dark": "Gateway",
+      "software_dark": "Software",
+      "agents_light": "Hellmodus",
+      "canvas_light": "Arbeitsbereich"
     }
   },
   "previews": {
-    "eyebrow": "REAL 2X NATIVE GPU CAPTURE",
-    "title": "Ungefilterte Live-Aufnahmen direkt aus der GPU",
-    "subtitle": "Direkt aus dem nativen 2560×1600-GPU-Renderer von AgentDeck aufgenommen: Dunkel-/Tagmodus, Endlos-Canvas, Terminal-Tower, Protokoll-Gateway, Software-Verwaltung und 16-Sprachen-RTL.",
-    "nativeResLabel": "Native Aufnahmeauflösung",
-    "pipelineLabel": "Grafikpipeline",
-    "inspectOn3d": "Auf dem 3D-Schwebebildschirm prüfen",
+    "eyebrow": "ECHTE OBERFLÄCHE",
+    "title": "Klare, aufgeräumte Desktop-Oberfläche",
+    "subtitle": "Echte Aufnahmen aus AgentDeck mit hellen und dunklen Themes, Anbieterwechsel, parallelen Terminals, Code-Arbeitsbereich, Gateway, Verlaufssuche und Systemwerkzeugen.",
+    "inspectOn3d": "Auf dem 3D-Bildschirm anzeigen",
     "items": [
       {
         "id": "agents_dark",
-        "tab": "Agenten-Zentrale",
-        "badge": "Dunkelmodus · 1-Klick-Upstream",
-        "title": "Automatische Erkennung von 31 Agenten & atomarer Profilwechsel",
-        "desc": "Erkennt Desktop-, IDE-, CLI- und Plugin-Varianten sowie echte OAuth/API-Zugänge mit 1-Klick-Upstream-Umschaltung und Versionsprüfung.",
+        "tab": "Agent-Konfig",
+        "badge": "Dunkel · 1-Klick-Anbieterwechsel",
+        "title": "39 KI-Tool-Formen erkennen & Profile sofort wechseln",
+        "desc": "Erkennt Desktop-Apps, IDEs, CLIs und Erweiterungen samt Anmeldung und aktivem Endpunkt – inklusive Profilwechsel und offizieller Update-Prüfung.",
         "src": "./previews/agents_dark.webp"
       },
       {
         "id": "terminal_dark",
-        "tab": "Terminal-Tower",
-        "badge": "ConPTY + Ghostty VT",
-        "title": "Parallele WSL-Agenten × angedockte Windows-Dienste",
-        "desc": "Für parallele WSL-Agenten und lokale PowerShell-Server konzipiert — mit 2×2-Raster, Statusradar und VS-Code-Zeilensprung.",
+        "tab": "Terminals",
+        "badge": "Parallele Agenten · Service-Schublade",
+        "title": "Mehrere WSL-Agenten neben lokalen Dev-Servern betreiben",
+        "desc": "Starten Sie parallele Agent-Aufgaben und überwachen Sie lokale Dienste im ausklappbaren unteren Bereich – mit 2×2-Raster, Hinweisen und VS-Code-Sprung.",
         "src": "./previews/terminal_dark.webp"
       },
       {
         "id": "canvas_light",
-        "tab": "Endlos-Canvas",
-        "badge": "Tagmodus · Leertaste zum Verschieben",
-        "title": "Fester Code-Editor + Viewport-gecullte Terminal-Leinwand",
-        "desc": "Quellcode bleibt gestochen scharf ohne Skalierung; überdeckte Terminals klappen automatisch auf 34px-Leisten für konstante 120fps zusammen.",
+        "tab": "Arbeitsbereich",
+        "badge": "Hell · Leertaste zum Verschieben",
+        "title": "Fester Code-Editor + freie Multi-Projekt-Terminalfläche",
+        "desc": "Code lesen und bearbeiten links ohne Zoom-Verzerrung, während rechts Stapel, Raster und Minimap Ordnung in mehrere Projekt-Terminals bringen.",
         "src": "./previews/canvas_light.webp"
       },
       {
         "id": "gateway_dark",
-        "tab": "Protokoll-Gateway",
-        "badge": "6-Protokoll-Matrix · DuckDB-Telemetrie",
-        "title": "Spezifikationskonformes Routing, Aggregation & Failover",
-        "desc": "Direct-, Routing- und Aggregationsmodi mit SSE-Übersetzung für Claude, OpenAI, Gemini, Grok und Kiro samt 429/5xx-Schutzschalter.",
+        "tab": "Gateway",
+        "badge": "Multiprotokoll · Auto-Failover",
+        "title": "Lokal routen, bündeln und bei Fehlern umschalten",
+        "desc": "Direkt-, Routing- und Aggregationsmodus für Claude, OpenAI, Gemini, Grok und Kiro mit automatischem Wechsel bei 429/5xx-Fehlern.",
         "src": "./previews/gateway_dark.webp"
       },
       {
         "id": "sessions_light",
-        "tab": "Sitzungsverlauf",
-        "badge": "Zvec + FTS5 Hybridsuche",
-        "title": "Umgebungsübergreifende Suche über Windows & WSL",
-        "desc": "Natives GPU-Markdown, einklappbare Denkprozesse, Tool-Diff-Statistiken und 1-Klick-Fortsetzung im integrierten Terminal.",
+        "tab": "Verlauf",
+        "badge": "Suche · 1-Klick-Fortsetzung",
+        "title": "Alle Agent-Gespräche unter Windows & WSL durchsuchen",
+        "desc": "Übersichtliche Darstellung von Markdown, einklappbaren Gedankengängen, Tool-Aufrufen und Diffs – per Klick direkt im Terminal fortsetzen.",
         "src": "./previews/sessions_light.webp"
       },
       {
         "id": "software_dark",
-        "tab": "Software-Manager",
-        "badge": "18ms Scan · Tiefenreinigung",
-        "title": "Millisekunden-Win32/Store-Inventar & sichere Restbereinigung",
-        "desc": "Klassifiziert MSI, Inno, NSIS, WiX, Squirrel & AppX mit stiller Stapel-Deinstallation, Papierkorb-Schutz und Registry-Backup.",
+        "tab": "Software",
+        "badge": "Stapel-Deinstallation · Reste-Scan",
+        "title": "Installierte Apps prüfen und Reste sicher entfernen",
+        "desc": "Desktop- und Store-Programme auf einen Blick mit Stapel-Deinstallation, Risikostufen für Restdaten, Papierkorb-Schutz und Sperren-Freigabe.",
         "src": "./previews/software_dark.webp"
       },
       {
         "id": "about_rtl_ar",
-        "tab": "16 Sprachen & RTL",
-        "badge": "Vollständiges arabisches RTL",
-        "title": "16 Sprachen ohne Neustart mit eingebetteten Schriftarten",
-        "desc": "Sperrfreie O(1)-JSON-Kataloge und voll gespiegeltes Arabisch-RTL, während Code, Pfade, Terminals und API-Keys strikt LTR bleiben.",
+        "tab": "16 Sprachen",
+        "badge": "Ohne Neustart · Arabisch RTL",
+        "title": "16 Oberflächensprachen sofort wechseln inkl. RTL",
+        "desc": "Sofortiger Sprachwechsel ohne Neustart inklusive vollständigem arabischem RTL-Layout, während Code, Pfade und Terminals lesbar LTR bleiben.",
         "src": "./previews/about_rtl_ar.webp"
       }
     ]
   },
   "bento": {
-    "eyebrow": "CAPABILITY MATRIX · 20 VERTICAL MODULES",
-    "title": "Durchgängige Systemtiefe von KI-Konfiguration bis OS-Betrieb",
-    "subtitle": "Keine dünne Web-Hülle — jedes Modul nutzt native Betriebssystem-APIs und offizielle CLI-Spezifikationen."
-  },
-  "storage": {
-    "eyebrow": "FIVE-TIER EMBEDDED DATA ENGINE",
-    "title": "Redis, SQL, LSM, ClickHouse & Vektorsuche in einer Desktop-Datei",
-    "subtitle": "Keine externen Dienste; Portable-Builds isolieren alle Daten in .\\data\\. Klicken Sie auf eine Schicht, um den 3D-Wafer oben zu fokussieren."
+    "eyebrow": "KERNFUNKTIONEN",
+    "title": "Gemacht für den täglichen Multi-Agent-Alltag",
+    "subtitle": "Bringt verstreute Konfigurationen, Chat-Verläufe, Terminals und Entwicklerwerkzeuge in einer konsistenten Oberfläche zusammen."
   },
   "ecosystem": {
-    "eyebrow": "31 AI AGENTS · WINDOWS + WSL + SSH",
-    "title": "Alle wichtigen KI-Coding-Agenten unter einer nativen Oberfläche",
-    "subtitle": "8 tief integrierte Kerntreiber plus 23 deklarative Treiber mit echten Marken-Icons und sofortiger Filterung.",
-    "filterAll": "Alle 31 Agenten",
-    "filterCore": "8 Kerntreiber",
-    "filterExtended": "23 Erweiterte",
-    "searchPlaceholder": "Agent, Konfig-Format oder Protokoll suchen…"
-  },
-  "architecture": {
-    "eyebrow": "CLEAN SLATE MODULAR MONOLITH · GO AST GUARDED",
-    "title": "Vier konzentrische Schichten + 20 entkoppelte Funktionsblöcke",
-    "subtitle": "Kontinuierlich per Go-AST-Gate in app/arch_guard_test.go geprüft: strikte L0→L4-Abhängigkeiten ohne Querverbindungen zwischen Modulen."
+    "eyebrow": "39 KI-CODING-TOOLS & FORMEN · WINDOWS + WSL + SSH",
+    "title": "Passt zu Ihren vorhandenen KI-Coding-Tools",
+    "subtitle": "Deckt 31 Marken als Desktop-App, IDE, CLI und Erweiterung ab – sofort filterbar nach Kategorie und Unterstützungsstufe.",
+    "filterAll": "Alle 39 Formen",
+    "filterCore": "Tiefenintegration (11)",
+    "filterExtended": "Erweitert (28)",
+    "searchPlaceholder": "Tool-Name, Konfigurationsformat oder Protokoll suchen…"
   },
   "download": {
-    "eyebrow": "RELEASE V1 · DUAL DISTRIBUTION · VERIFIED SHA256",
-    "title": "Duale Distribution mit SHA256-Prüfung & Snapshot-Updates",
-    "subtitle": "Einzel-Integer-Versionen (v1 / v2 / v3) mit automatischem Komplett-Backup vor jedem Update über /releases/update-windows-amd64.json.",
-    "portableTitle": "Portable-Archiv (Windows x64 ZIP)",
-    "portableDesc": "Entpacken und starten inkl. portable.flag, ghostty-vt.dll & zvec_c_api.dll; alle Daten bleiben strikt in .\\data\\ isoliert.",
-    "portableCta": "Portable ZIP laden",
-    "installerTitle": "Windows-Setup-Assistent (NSIS EXE)",
-    "installerDesc": "Installation ohne UAC nach %LOCALAPPDATA%\\Programs\\agent_deck mit 16-Sprachen-Assistent und datenerhaltenden Updates.",
+    "eyebrow": "WINDOWS X64 · V1 · SHA256 GEPRÜFT",
+    "title": "Portables ZIP & Windows-Installer",
+    "subtitle": "Wählen Sie zwischen installationsfreiem ZIP und normalem Installer. Jedes Release enthält SHA256-Prüfsummen und automatische Backups vor Updates.",
+    "portableTitle": "Portable Version (Windows x64 ZIP)",
+    "portableDesc": "Entpacken und direkt starten. Alle Einstellungen, Caches und Backups bleiben in .\\data\\ neben der App.",
+    "portableCta": "Portables ZIP laden",
+    "installerTitle": "Windows-Installer (Setup EXE)",
+    "installerDesc": "Installation im Benutzerordner ohne Admin-Abfrage, erkennt Ihre Systemsprache und behält beim Aktualisieren alle Daten.",
     "installerCta": "Installer EXE laden",
     "shaLabel": "SHA256-Prüfsumme",
-    "cliTitle": "CLI-Schnellstart & Automatisierungs-Flags",
-    "deployHintTitle": "Bereit für Jenkins + Nginx Static Hosting",
-    "deployHintDesc": "Enthält website/Jenkinsfile und nginx_site.conf. Neue Pakete plus update-windows-amd64.json nach /releases/ laden genügt."
+    "cliTitle": "Praktische Startoptionen per Kommandozeile",
+    "openSourceTitle": "Auto-Updates & Open Source",
+    "openSourceDesc": "Updates lassen sich direkt in der App mit automatischem Backup installieren; Quellcode und Releases finden Sie auf GitHub."
   },
   "footer": {
-    "tagline": "Native GPU-Desktop-Kommandozentrale für Multi-Agent-Engineering · Go 1.27 + MyGo + 5-Schichten-Engine",
-    "builtWith": "3D-Bühne mit eigener Three.js PBR/GLSL-Engine · Ohne externes CDN · Statisches Hosting bereit"
+    "tagline": "Desktop-Arbeitsbereich für KI-Coding-Agenten",
+    "builtWith": "Windows 10 / 11 · WSL · SSH"
   }
 }

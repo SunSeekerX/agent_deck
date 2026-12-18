@@ -1,6 +1,9 @@
 package disklens
 
-import "time"
+import (
+	"sync"
+	"time"
+)
 
 // TargetKind 标识待扫描目标的类型（Windows 逻辑磁盘、自定义目录或 WSL 发行版）
 type TargetKind string
@@ -250,6 +253,8 @@ type VHDXSummary struct {
 
 // ScanTree 承载单次完整扫描结果（Arena 内存布局，低内存、零 GC 抖动）
 type ScanTree struct {
+	mu              sync.RWMutex
+	ScanGen         uint64
 	Revision        uint64
 	Target          ScanTarget
 	Engine          ScanEngine
@@ -272,4 +277,32 @@ type ScanTree struct {
 	SafeReclaimableBytes int64                   // 预计算可安全清理总物理占用（供 UI 120fps O(1) 读取）
 	HardlinkGroups       map[uint32][]uint32     // 仅记录存在 >=2 条硬链接的同 inode 节点组（用于删除主链接时过户物理占用）
 	HardlinkKeys         map[uint32]FileIdentity // 组首节点对应的文件身份，局部刷新时连接仍在扫描范围外的链接
+}
+
+// RLock 获取扫描树读锁，保护后台统计/搜索/导出与主线程原位变更并发安全。
+func (t *ScanTree) RLock() {
+	if t != nil {
+		t.mu.RLock()
+	}
+}
+
+// RUnlock 释放扫描树读锁。
+func (t *ScanTree) RUnlock() {
+	if t != nil {
+		t.mu.RUnlock()
+	}
+}
+
+// Lock 获取扫描树写锁，在修改节点标志/结构/派生缓存前串行化后台只读遍历。
+func (t *ScanTree) Lock() {
+	if t != nil {
+		t.mu.Lock()
+	}
+}
+
+// Unlock 释放扫描树写锁。
+func (t *ScanTree) Unlock() {
+	if t != nil {
+		t.mu.Unlock()
+	}
 }

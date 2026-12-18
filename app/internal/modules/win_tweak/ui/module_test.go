@@ -257,6 +257,63 @@ func TestWinTweakModuleContractAndHeadlessRender(t *testing.T) {
 		t.Fatalf("expected startup item restored after undo")
 	}
 
+	// Verify System Maintenance dedicated Extra Traditional IME Cleanup card (clean + isolation from batch recommended + incremental rollback)
+	mod.wtWS.Tab = winTweakTabTools
+	uikit.BumpUI()
+	tt.Frame()
+	tt.Advance(20 * time.Millisecond)
+	tt.Frame()
+	if !mod.sysOps.IMELoaded || !mod.sysOps.IMEState.HasExtraTraditional {
+		t.Fatalf("expected demo IME cleanup card loaded with extra Traditional IME detected, got %+v", mod.sysOps.IMEState)
+	}
+	if !tt.HasText("zh-Hant-TW") {
+		t.Fatalf("expected zh-Hant-TW visible on maintenance IME cleanup card")
+	}
+	mod.sysOps.IMEBusy = true
+	if b := mod.BeforeQuit(false); b == nil || !b.WaitOnly {
+		t.Fatal("in-progress input settings change must finish before quitting")
+	}
+	mod.sysOps.IMEBusy = false
+	beforeConfirm := len(h.confirms)
+	mod.sysOps.IMELoading = true
+	mod.RequestCleanExtraTraditionalIME()
+	mod.sysOps.IMELoading = false
+	if len(h.confirms) != beforeConfirm {
+		t.Fatal("refresh allowed confirmation of stale settings")
+	}
+	mod.RequestCleanExtraTraditionalIME()
+	if len(h.confirms) == 0 {
+		t.Fatalf("expected IME cleanup confirm dialog")
+	}
+	h.confirms[len(h.confirms)-1].OnConfirm()
+	tt.Frame()
+	if mod.sysOps.IMEState.HasExtraTraditional || mod.sysOps.IMELastSnapPath == "" {
+		t.Fatalf("expected demo IME state cleaned with rollback snapshot, got state=%+v snap=%q", mod.sysOps.IMEState, mod.sysOps.IMELastSnapPath)
+	}
+	mod.RequestRollbackExtraTraditionalIME()
+	h.confirms[len(h.confirms)-1].OnConfirm()
+	tt.Frame()
+	if !mod.sysOps.IMEState.HasExtraTraditional || mod.sysOps.IMELastSnapPath != "" {
+		t.Fatalf("expected demo IME state restored after incremental rollback, got state=%+v snap=%q", mod.sysOps.IMEState, mod.sysOps.IMELastSnapPath)
+	}
+
+	// Verify SelectAll + BatchApplySelectedRecommended never includes Traditional IME removal (P2-5)
+	mod.wtWS.Tab = winTweakTabOverview
+	mod.wtWS.SelectedTweaks.Clear()
+	for _, sp := range wintweak.Catalog() {
+		mod.wtWS.SelectedTweaks.Toggle(sp.ID)
+	}
+	if mod.wtWS.SelectedTweaks.Has("remove_extra_cht_ime") {
+		t.Fatalf("P2-5 regression: full catalog selection must never contain remove_extra_cht_ime")
+	}
+	mod.RequestApplySelectedWinTweaks(true)
+	if len(h.confirms) > 0 && h.confirms[len(h.confirms)-1].OnConfirm != nil {
+		h.confirms[len(h.confirms)-1].OnConfirm()
+	}
+	if !mod.sysOps.IMEState.HasExtraTraditional {
+		t.Fatalf("P2-5 regression: batch apply recommended must not touch IMEState")
+	}
+
 	// Verify English and Arabic RTL hot switch render
 	i18n.SetActive("en")
 	h.locale = "en"

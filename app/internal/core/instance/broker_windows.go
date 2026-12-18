@@ -77,11 +77,13 @@ func Acquire(ctx context.Context, dataDir string, launch Launch, waitForExit boo
 			b := &Broker{}
 			serverCtx, cancel := context.WithCancel(context.Background())
 			done := make(chan struct{})
-			b.stop = func() {
+			b.stopPipe = func() {
 				cancel()
 				_ = windows.CancelIoEx(pipe, nil)
 				<-done
 				_ = windows.CloseHandle(pipe)
+			}
+			b.stop = func() {
 				_ = windows.CloseHandle(gate)
 			}
 			go func() {

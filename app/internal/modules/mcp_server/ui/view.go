@@ -6,6 +6,7 @@ import (
 	"agent_deck/internal/core/config"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	mcpserver "agent_deck/internal/modules/mcp_server"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -139,6 +140,9 @@ func (m *Module) renderPanelCard(p uikit.Palette) {
 			}, func() {
 				ui.Text(func() string {
 					m.statusRev.Track()
+					if m.cfg().PrivacyMask {
+						return privacy.MaskFreeText(privacy.MaskPath(st.lastErr))
+					}
 					return st.lastErr
 				}).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.Danger))
 			})
@@ -264,6 +268,10 @@ func (m *Module) renderPanelCard(p uikit.Palette) {
 		}, func() {
 			ui.Text(func() string {
 				m.indexRev.Track()
+				m.statusRev.Track()
+				if m.cfg().PrivacyMask {
+					return privacy.MaskFreeText(privacy.MaskPath(st.lastIndexErr))
+				}
 				return st.lastIndexErr
 			}).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.Danger))
 		})
@@ -330,7 +338,7 @@ func (m *Module) renderPanelCard(p uikit.Palette) {
 				ui.Text(func() string {
 					m.snippetRev.Track()
 					m.statusRev.Track()
-					return m.BuildClientJSON(st.snippetMode)
+					return m.DisplayClientJSON(st.snippetMode)
 				}).Selectable().Style(s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.FontSize(p.FS(11)), s.LineHeight(1.4), s.TextColor(p.Text)).Direction(ui.LeftToRight)
 			})
 		})

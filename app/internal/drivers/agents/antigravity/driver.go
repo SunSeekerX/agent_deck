@@ -13,6 +13,7 @@ var (
 	_ contract.OAuthAccountDriver    = (*Driver)(nil)
 	_ contract.QuickstartMetaDriver  = (*Driver)(nil)
 	_ contract.MCPFormatDriver       = (*Driver)(nil)
+	_ contract.LifecycleSpecDriver   = (*Driver)(nil)
 )
 
 // New returns a new Antigravity driver instance.
@@ -30,7 +31,13 @@ func (*Driver) DefaultOfficialAuthMode() string { return "" }
 func (*Driver) DefaultAPIKeyAuthMode() string   { return "api_key" }
 
 func (*Driver) OfficialEndpoints() []string {
-	return []string{"Google Antigravity"}
+	return []string{
+		"Google Antigravity",
+		"https://cloudcode-pa.googleapis.com",
+		"https://daily-cloudcode-pa.googleapis.com",
+		"https://aicode.googleapis.com",
+		"https://generativelanguage.googleapis.com",
+	}
 }
 
 func (*Driver) EnvKeyNames() []string {
@@ -95,3 +102,11 @@ func (*Driver) QuickstartSpec() contract.QuickstartCapability {
 
 func (*Driver) MCPConfigFormat() string { return "json" }
 func (*Driver) MCPTopKey() string       { return "mcpServers" }
+
+func (*Driver) UninstallSpec() contract.UninstallSpec {
+	return contract.UninstallSpec{
+		ExclusiveConfigDirs:  []string{"appdata:Antigravity"},
+		SiblingAgentIDs:      []string{"antigravity_cli", "gemini"},
+		SoftwareManagerQuery: "Antigravity",
+	}
+}

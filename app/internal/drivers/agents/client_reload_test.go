@@ -421,7 +421,8 @@ func TestEvaluateClientReloadAntigravityKiroAndIDEExtensions(t *testing.T) {
 	env := ClientReloadEnv{
 		ListProcesses: reloadTestProcesses(func() []ProcessRecord {
 			return []ProcessRecord{
-				{PID: 1101, Name: "antigravity.exe", ExePath: `C:\Users\demo\AppData\Local\Programs\Antigravity\Antigravity.exe`, StartedAt: startedBefore, IsGUI: true, GUIKnown: true},
+				{PID: 1101, Name: "antigravity ide.exe", ExePath: `C:\Users\demo\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe`, StartedAt: startedBefore, IsGUI: true, GUIKnown: true},
+				{PID: 1103, Name: "antigravity.exe", ExePath: `C:\Users\demo\AppData\Local\Programs\Antigravity\Antigravity.exe`, StartedAt: startedBefore, IsGUI: true, GUIKnown: true},
 				{PID: 1102, Name: "agy.exe", ExePath: `C:\Users\demo\.local\bin\agy.exe`, StartedAt: startedBefore, IsGUI: false, GUIKnown: true},
 				{PID: 1201, Name: "kiro.exe", ExePath: `C:\Users\demo\AppData\Local\Programs\Kiro\Kiro.exe`, StartedAt: startedBefore, IsGUI: true, GUIKnown: true},
 				{PID: 1301, Name: "code.exe", ExePath: `C:\Users\demo\AppData\Local\Programs\Microsoft VS Code\Code.exe`, StartedAt: startedBefore, IsGUI: true, GUIKnown: true},
@@ -444,7 +445,7 @@ func TestEvaluateClientReloadAntigravityKiroAndIDEExtensions(t *testing.T) {
 	if !agyPlan.ShouldPromptModal() {
 		t.Fatalf("expected Antigravity IDE to prompt modal")
 	}
-	if cl, ok := findClientByID(agyPlan, "antigravity_desktop"); !ok || cl.Kind != ClientKindIDEHost || cl.HostIDEName != "Antigravity" || !cl.Required || cl.ActionMode != ActionRestartApp {
+	if cl, ok := findClientByID(agyPlan, "antigravity_desktop"); !ok || len(cl.PIDs) != 1 || cl.PIDs[0] != 1101 || cl.Kind != ClientKindIDEHost || cl.HostIDEName != "Antigravity" || !cl.Required || cl.ActionMode != ActionRestartApp {
 		t.Fatalf("unexpected antigravity_desktop (must be ClientKindIDEHost): %+v", agyPlan.Clients)
 	}
 	if cli, ok := findClientByID(agyPlan, "antigravity_cli"); !ok || cli.Required || cli.ActionMode != ActionNewCLISession {
@@ -827,8 +828,8 @@ func TestEvaluateClientReloadIDEWindowReloadClearsStaleWhileMainProcessLives(t *
 func reloadTestProcesses(fn func() []ProcessRecord) func(envscan.Environment) ([]ProcessRecord, error) {
 	return func(envscan.Environment) ([]ProcessRecord, error) { return fn(), nil }
 }
-func reloadTestDaemon(fn func(envscan.Environment) *DaemonPIDRecord) func(envscan.Environment, []ProcessRecord) (*DaemonPIDRecord, error) {
-	return func(env envscan.Environment, _ []ProcessRecord) (*DaemonPIDRecord, error) { return fn(env), nil }
+func reloadTestDaemon(fn func(envscan.Environment) *DaemonPIDRecord) func(ClientReloadRequest, []ProcessRecord) (*DaemonPIDRecord, error) {
+	return func(req ClientReloadRequest, _ []ProcessRecord) (*DaemonPIDRecord, error) { return fn(req.Env), nil }
 }
 func reloadTestExtension(fn func(string, string) bool) func(envscan.Environment, string, string) bool {
 	return func(_ envscan.Environment, ide, prefix string) bool { return fn(ide, prefix) }

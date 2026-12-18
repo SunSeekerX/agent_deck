@@ -14,8 +14,8 @@ import (
 func TestCatalogAndPresetsIntegrity(t *testing.T) {
 	t.Parallel()
 	specs := Catalog()
-	if len(specs) != 39 {
-		t.Fatalf("期望内置 39 个 Agent，实际 %d", len(specs))
+	if len(specs) != 90 {
+		t.Fatalf("期望内置 90 个 Agent，实际 %d", len(specs))
 	}
 
 	coreCount := 0
@@ -38,8 +38,22 @@ func TestCatalogAndPresetsIntegrity(t *testing.T) {
 			t.Fatalf("Agent %s 梯队值异常: %d", s.ID, s.Tier)
 		}
 	}
-	if coreCount != 11 || extCount != 28 {
-		t.Fatalf("期望 11 个核心 + 28 个扩展（含独立桌面端与 IDE 插件），实际 core=%d ext=%d", coreCount, extCount)
+	if coreCount != 11 || extCount != 79 {
+		t.Fatalf("期望 11 个核心 + 79 个扩展（含独立桌面端与 IDE 插件），实际 core=%d ext=%d", coreCount, extCount)
+	}
+
+	if piSpec, ok := FindSpec("pi"); !ok || piSpec.RepoURL != "https://github.com/earendil-works/pi" {
+		t.Fatalf("pi RepoURL 应为 https://github.com/earendil-works/pi，实际 ok=%v repo=%q", ok, piSpec.RepoURL)
+	}
+	if aqSpec, ok := FindSpec("amazon_q"); !ok || len(aqSpec.ConfigFiles) < 3 {
+		t.Fatalf("amazon_q 应包含 mcp/agent/settings 三项配置，实际 ok=%v files=%+v", ok, aqSpec.ConfigFiles)
+	} else {
+		if aqSpec.ConfigFiles[1].RelPath != ".aws/amazonq/cli-agents/default.json" || len(aqSpec.ConfigFiles[1].AltRelPaths) == 0 || aqSpec.ConfigFiles[1].AltRelPaths[0] != ".aws/amazonq/agents/default.json" {
+			t.Fatalf("amazon_q agent 路径配置不符: %+v", aqSpec.ConfigFiles[1])
+		}
+		if aqSpec.ConfigFiles[2].RelPath != "amazon-q/settings.json" || aqSpec.ConfigFiles[2].BaseDir != "local_appdata" {
+			t.Fatalf("amazon_q settings local_appdata 路径配置不符: %+v", aqSpec.ConfigFiles[2])
+		}
 	}
 
 	if claude, ok := FindSpec("CLAUDE"); !ok || claude.ID != "claude" {
@@ -543,8 +557,8 @@ func TestDiscoverAllTempDirAndCustomEntries(t *testing.T) {
 	}
 
 	discovered := DiscoverAll(envs, customEntries, overrides)
-	if len(discovered) != 40 {
-		t.Fatalf("期望扫描出 39 个内置 + 1 个自定义共 40 项，实际 %d", len(discovered))
+	if len(discovered) != 91 {
+		t.Fatalf("期望扫描出 90 个内置 + 1 个自定义共 91 项，实际 %d", len(discovered))
 	}
 
 	byID := map[string]DiscoveredAgent{}

@@ -201,6 +201,25 @@ func (s *Store) migrate() error {
 			last_used_at INTEGER NOT NULL DEFAULT 0
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_ssh_cmd_hist_last ON ssh_cmd_history(last_used_at DESC);`,
+		`CREATE TABLE IF NOT EXISTS ssh_cmd_history_hosts (
+			host_id TEXT NOT NULL,
+			host_name TEXT NOT NULL DEFAULT '',
+			command TEXT NOT NULL,
+			used_count INTEGER NOT NULL DEFAULT 1,
+			last_used_at INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY(host_id, command)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_ssh_cmd_hist_hosts_host ON ssh_cmd_history_hosts(host_id, last_used_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_ssh_cmd_hist_command ON ssh_cmd_history_hosts(command, last_used_at DESC);`,
+		`INSERT OR IGNORE INTO ssh_cmd_history_hosts(host_id, host_name, command, used_count, last_used_at)
+			SELECT host_id, host_name, command, used_count, last_used_at
+			FROM ssh_cmd_history
+			WHERE host_id <> '';`,
+		`CREATE TABLE IF NOT EXISTS ssh_tab_cmd_history (
+			tab_key TEXT PRIMARY KEY,
+			commands_json TEXT NOT NULL DEFAULT '[]',
+			updated_at INTEGER NOT NULL DEFAULT 0
+		);`,
 		`CREATE TABLE IF NOT EXISTS ssh_macros (
 			id TEXT PRIMARY KEY,
 			name TEXT NOT NULL,
@@ -1483,7 +1502,12 @@ func (s *Store) RecordCommandHistory(hostID, hostName, command string) error {
 	id := "hist-" + uuid.NewString()[:8]
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`
 		INSERT INTO ssh_cmd_history(id, host_id, host_name, command, used_count, last_used_at)
 		VALUES(?, ?, ?, ?, 1, ?)
 		ON CONFLICT(command) DO UPDATE SET
@@ -1491,8 +1515,22 @@ func (s *Store) RecordCommandHistory(hostID, hostName, command string) error {
 			host_name = excluded.host_name,
 			used_count = ssh_cmd_history.used_count + 1,
 			last_used_at = excluded.last_used_at
-	`, id, hostID, hostName, cmd, now)
-	return err
+	`, id, hostID, hostName, cmd, now); err != nil {
+		return err
+	}
+	if hostID != "" {
+		if _, err := tx.Exec(`
+			INSERT INTO ssh_cmd_history_hosts(host_id, host_name, command, used_count, last_used_at)
+			VALUES(?, ?, ?, 1, ?)
+			ON CONFLICT(host_id, command) DO UPDATE SET
+				host_name = excluded.host_name,
+				used_count = ssh_cmd_history_hosts.used_count + 1,
+				last_used_at = excluded.last_used_at
+		`, hostID, hostName, cmd, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) ListCommandHistory(limit int) ([]CommandHistoryEntry, error) {
@@ -1504,7 +1542,7 @@ func (s *Store) ListCommandHistory(limit int) ([]CommandHistoryEntry, error) {
 	rows, err := s.db.Query(`
 		SELECT id, host_id, host_name, command, used_count, last_used_at
 		FROM ssh_cmd_history
-		ORDER BY last_used_at DESC
+		ORDER BY last_used_at DESC, rowid DESC
 		LIMIT ?
 	`, limit)
 	if err != nil {
@@ -1517,14 +1555,145 @@ func (s *Store) ListCommandHistory(limit int) ([]CommandHistoryEntry, error) {
 		if err := rows.Scan(&e.ID, &e.HostID, &e.HostName, &e.Command, &e.UsedCount, &e.LastUsedAt); err != nil {
 			return nil, err
 		}
+		if e.HostID != "" {
+			e.HostIDs = []string{e.HostID}
+		}
 		out = append(out, e)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return out, nil
+	}
+	// 批量聚合每条命令的历史主机归属集合，确保跨主机复用同一命令时绝不丢失原主机归属。
+	args := make([]any, len(out))
+	for i := range out {
+		args[i] = out[i].Command
+	}
+	hRows, herr := s.db.Query(`SELECT host_id, command FROM ssh_cmd_history_hosts WHERE command IN (`+strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")+`) ORDER BY last_used_at DESC, rowid DESC`, args...)
+	if herr != nil {
+		return nil, herr
+	}
+	{
+		defer hRows.Close()
+		byCmd := make(map[string][]string, len(out))
+		for hRows.Next() {
+			var hid, c string
+			if err := hRows.Scan(&hid, &c); err != nil {
+				return nil, err
+			}
+			if hid != "" && c != "" {
+				byCmd[c] = append(byCmd[c], hid)
+			}
+		}
+		if err := hRows.Err(); err != nil {
+			return nil, err
+		}
+		for i := range out {
+			if list := byCmd[out[i].Command]; len(list) > 0 {
+				out[i].HostIDs = list
+			}
+		}
+	}
+	return out, nil
+}
+
+// ListHostCommandHistory 按单台主机独立查询该主机执行过的命令历史（最新优先）。
+func (s *Store) ListHostCommandHistory(hostID string, limit int) ([]CommandHistoryEntry, error) {
+	hostID = sanitizeDBText(hostID)
+	if hostID == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 150
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(`
+		SELECT host_id, host_name, command, used_count, last_used_at
+		FROM ssh_cmd_history_hosts
+		WHERE host_id = ?
+		ORDER BY last_used_at DESC, rowid DESC
+		LIMIT ?
+	`, hostID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CommandHistoryEntry
+	idx := 0
+	for rows.Next() {
+		var e CommandHistoryEntry
+		if err := rows.Scan(&e.HostID, &e.HostName, &e.Command, &e.UsedCount, &e.LastUsedAt); err != nil {
+			return nil, err
+		}
+		e.ID = fmt.Sprintf("host-%s-%d", hostID, idx)
+		e.HostIDs = []string{e.HostID}
+		out = append(out, e)
+		idx++
+	}
 	return out, rows.Err()
+}
+
+// SaveTabCommandHistory 持久化指定 SSH 标签页/主机上下文的最近窗口历史（最多 200 条），供重建标签页后恢复。
+func (s *Store) SaveTabCommandHistory(tabKey string, cmds []string) error {
+	tabKey = sanitizeDBText(tabKey)
+	if tabKey == "" {
+		return nil
+	}
+	if len(cmds) > 200 {
+		cmds = cmds[:200]
+	}
+	raw, err := json.Marshal(cmds)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UnixMilli()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err = s.db.Exec(`
+		INSERT INTO ssh_tab_cmd_history(tab_key, commands_json, updated_at)
+		VALUES(?, ?, ?)
+		ON CONFLICT(tab_key) DO UPDATE SET
+			commands_json = excluded.commands_json,
+			updated_at = excluded.updated_at
+	`, tabKey, string(raw), now)
+	return err
+}
+
+// LoadTabCommandHistory 读取指定 SSH 标签页/主机上次持久化的窗口历史命令列表（最新优先）。
+func (s *Store) LoadTabCommandHistory(tabKey string) ([]string, error) {
+	tabKey = sanitizeDBText(tabKey)
+	if tabKey == "" {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var raw string
+	err := s.db.QueryRow(`SELECT commands_json FROM ssh_tab_cmd_history WHERE tab_key = ?`, tabKey).Scan(&raw)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var cmds []string
+	if err := json.Unmarshal([]byte(raw), &cmds); err != nil {
+		return nil, err
+	}
+	return cmds, nil
 }
 
 func (s *Store) ClearCommandHistory() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, err := s.db.Exec(`DELETE FROM ssh_cmd_history_hosts`); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`DELETE FROM ssh_tab_cmd_history`); err != nil {
+		return err
+	}
 	_, err := s.db.Exec(`DELETE FROM ssh_cmd_history`)
 	return err
 }

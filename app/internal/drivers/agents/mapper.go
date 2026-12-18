@@ -122,7 +122,11 @@ func ReadVisualConfig(agent DiscoveredAgent) VisualConfig {
 			return visual
 		}
 	}
-	if reader, ok := visualConfigReaders[canonicalID]; ok {
+	if editor, matched := providerEditors[canonicalID]; matched {
+		if editor.read != nil {
+			visual = editor.read(agent)
+		}
+	} else if reader, ok := visualConfigReaders[canonicalID]; ok {
 		visual = reader(agent)
 	} else {
 		visual = readGenericVisual(agent)
@@ -133,9 +137,29 @@ func ReadVisualConfig(agent DiscoveredAgent) VisualConfig {
 
 // ApplyVisualConfig 将可视化配置以保真局部补丁方式写回目标 Agent 的配置文件
 func ApplyVisualConfig(agent DiscoveredAgent, visual VisualConfig, snapDir string, maxSnaps int) error {
+	// 只有明确编辑阈值的操作才能提交系统环境。合成方案时读回的值不代表写入意图。
+	if visual.AutoCompactEdited && agent.configDraft == nil {
+		if spec, ok := LookupAutoCompactSpec(agent.Spec.ID); ok && spec.StorageKind == contract.AutoCompactStorageEnv {
+			draft, err := LoadConfigDraft(agent)
+			if err != nil {
+				return err
+			}
+			if err := draft.ApplyVisual(visual); err != nil {
+				return err
+			}
+			_, err = draft.Save(snapDir, maxSnaps)
+			return err
+		}
+	}
 	canonicalID := contract.DefaultRegistry.ResolveID(agent.Spec.ID)
 	if drv, ok := contract.DefaultRegistry.LookupVisualConfig(canonicalID); ok {
 		return drv.ApplyVisual(toAgentDescriptor(agent), toVisualConfigData(visual), snapDir, maxSnaps)
+	}
+	if editor, matched := providerEditors[canonicalID]; matched {
+		if editor.apply == nil {
+			return i18n.NewError("t_provider_raw_only", "Use the file editor or the client's own settings to configure this connection.", nil, nil)
+		}
+		return editor.apply(agent, visual, snapDir, maxSnaps)
 	}
 	if writer, ok := visualConfigWriters[canonicalID]; ok {
 		return writer(agent, visual, snapDir, maxSnaps)
@@ -290,6 +314,7 @@ func readClaudeVisual(agent DiscoveredAgent) VisualConfig {
 		v.HaikuModel = stringField(envMap, "ANTHROPIC_DEFAULT_HAIKU_MODEL")
 		v.SubagentModel = stringField(envMap, "CLAUDE_CODE_SUBAGENT_MODEL")
 		v.ReasoningModel = stringField(envMap, "ANTHROPIC_REASONING_MODEL")
+		v.AutoCompactThreshold = stringField(envMap, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
 		if v.FastModel == "" {
 			v.FastModel = v.HaikuModel
 		}
@@ -301,7 +326,7 @@ func readClaudeVisual(agent DiscoveredAgent) VisualConfig {
 				"ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_MODEL",
 				"ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
 				"ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL",
-				"ANTHROPIC_REASONING_MODEL":
+				"ANTHROPIC_REASONING_MODEL", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":
 				continue
 			}
 			if s, ok := val.(string); ok {
@@ -333,33 +358,44 @@ func applyClaudeVisual(agent DiscoveredAgent, visual VisualConfig, snapDir strin
 		envMap = map[string]any{}
 	}
 
-	if baseURL := strings.TrimSpace(visual.BaseURL); baseURL != "" {
+	prev := readClaudeVisual(agent)
+	baseURL := strings.TrimSpace(visual.BaseURL)
+	baseURLChanged := baseURL != strings.TrimSpace(prev.BaseURL)
+	authChanged := visual.ReplaceProviderAuth ||
+		strings.TrimSpace(visual.APIKey) != strings.TrimSpace(prev.APIKey) ||
+		strings.TrimSpace(visual.AuthMode) != strings.TrimSpace(prev.AuthMode)
+
+	if baseURL != "" {
 		envMap["ANTHROPIC_BASE_URL"] = baseURL
-		// 配置显式 Anthropic / 中转 / 网关地址时清除云托管轨道开关，避免继续路由至 Bedrock / Vertex / Foundry
-		for _, ck := range claudeCloudTrackEnvKeys {
-			delete(envMap, ck)
-		}
-		for _, ck := range []string{"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"} {
-			envMap[ck] = "0"
+		// 仅在新增/变更上游端点或显式替换供应商认证时清除云托管轨道开关，避免仅调压缩阈值等非连接项时破坏原有 Bedrock / Vertex / Foundry 配置
+		if baseURLChanged || visual.ReplaceProviderAuth {
+			for _, ck := range claudeCloudTrackEnvKeys {
+				delete(envMap, ck)
+			}
+			for _, ck := range []string{"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"} {
+				envMap[ck] = "0"
+			}
 		}
 	} else {
 		delete(envMap, "ANTHROPIC_BASE_URL")
 	}
 
-	useAPIKey := visual.AuthMode == "api_key" ||
-		(visual.AuthMode == "" && stringField(envMap, "ANTHROPIC_API_KEY") != "" && stringField(envMap, "ANTHROPIC_AUTH_TOKEN") == "")
+	if authChanged {
+		useAPIKey := visual.AuthMode == "api_key" ||
+			(visual.AuthMode == "" && stringField(envMap, "ANTHROPIC_API_KEY") != "" && stringField(envMap, "ANTHROPIC_AUTH_TOKEN") == "")
 
-	apiKey := strings.TrimSpace(visual.APIKey)
-	if apiKey == "" {
-		delete(envMap, "ANTHROPIC_AUTH_TOKEN")
-		delete(envMap, "ANTHROPIC_API_KEY")
-	} else if useAPIKey {
-		envMap["ANTHROPIC_API_KEY"] = apiKey
-		delete(envMap, "ANTHROPIC_AUTH_TOKEN")
-	} else {
-		envMap["ANTHROPIC_AUTH_TOKEN"] = apiKey
-		if visual.AuthMode == "auth_token" {
+		apiKey := strings.TrimSpace(visual.APIKey)
+		if apiKey == "" {
+			delete(envMap, "ANTHROPIC_AUTH_TOKEN")
 			delete(envMap, "ANTHROPIC_API_KEY")
+		} else if useAPIKey {
+			envMap["ANTHROPIC_API_KEY"] = apiKey
+			delete(envMap, "ANTHROPIC_AUTH_TOKEN")
+		} else {
+			envMap["ANTHROPIC_AUTH_TOKEN"] = apiKey
+			if visual.AuthMode == "auth_token" {
+				delete(envMap, "ANTHROPIC_API_KEY")
+			}
 		}
 	}
 
@@ -387,6 +423,18 @@ func applyClaudeVisual(agent DiscoveredAgent, visual VisualConfig, snapDir strin
 	setOptEnv("ANTHROPIC_DEFAULT_HAIKU_MODEL", visual.HaikuModel)
 	setOptEnv("CLAUDE_CODE_SUBAGENT_MODEL", visual.SubagentModel)
 	setOptEnv("ANTHROPIC_REASONING_MODEL", visual.ReasoningModel)
+
+	if compactRaw := strings.TrimSpace(visual.AutoCompactThreshold); compactRaw != "" {
+		if spec, ok := LookupAutoCompactSpec("claude"); ok {
+			norm, cerr := NormalizeAutoCompactValue(spec, compactRaw)
+			if cerr != nil {
+				return cerr
+			}
+			envMap[spec.KeyName] = norm
+		}
+	} else if visual.AutoCompactEdited {
+		delete(envMap, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
+	}
 
 	for k, val := range visual.ExtraEnv {
 		key := strings.TrimSpace(k)
@@ -423,6 +471,7 @@ func readCodexVisual(agent DiscoveredAgent) VisualConfig {
 	if raw, err := readAgentConfigFile(agent, configPath); err == nil {
 		if doc, err := formats.ParseTOML(string(raw)); err == nil {
 			v.Model = stringField(doc, "model")
+			v.AutoCompactThreshold = intTokenStringField(doc, "model_auto_compact_token_limit")
 			providerID = stringField(doc, "model_provider")
 			provider = mapField(mapField(doc, "model_providers"), providerID)
 			v.BaseURL = stringField(provider, "base_url")
@@ -463,6 +512,114 @@ func readCodexVisual(agent DiscoveredAgent) VisualConfig {
 	return v
 }
 
+func buildCodexModelCatalogURL(baseURL string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return "", err
+	}
+	cleanPath := strings.TrimRight(u.Path, "/")
+	if !strings.HasSuffix(strings.ToLower(cleanPath), "/models") {
+		u = u.JoinPath("models")
+	} else {
+		u.Path = cleanPath
+	}
+	return u.String(), nil
+}
+
+func codexCatalogNeedsSync(prevURL, nextCatalogURL string) bool {
+	nextParsed, err := url.Parse(nextCatalogURL)
+	if err != nil || nextParsed == nil {
+		return true
+	}
+	prevCatalog, prevErr := buildCodexModelCatalogURL(prevURL)
+	if prevErr != nil {
+		return true
+	}
+	prevParsed, err := url.Parse(prevCatalog)
+	if err != nil || prevParsed == nil {
+		return true
+	}
+	nextParsed.Scheme = strings.ToLower(nextParsed.Scheme)
+	nextParsed.Host = strings.ToLower(nextParsed.Host)
+	prevParsed.Scheme = strings.ToLower(prevParsed.Scheme)
+	prevParsed.Host = strings.ToLower(prevParsed.Host)
+	return prevParsed.String() != nextParsed.String()
+}
+
+func intTokenStringField(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	switch n := v.(type) {
+	case int64:
+		if n > 0 {
+			return strconv.FormatInt(n, 10)
+		}
+	case int:
+		if n > 0 {
+			return strconv.Itoa(n)
+		}
+	case uint64:
+		if n > 0 {
+			return strconv.FormatUint(n, 10)
+		}
+	case float64:
+		if n > 0 {
+			return strconv.FormatInt(int64(n), 10)
+		}
+	case json.Number:
+		if i, err := n.Int64(); err == nil && i > 0 {
+			return strconv.FormatInt(i, 10)
+		}
+	case string:
+		return strings.TrimSpace(n)
+	}
+	return ""
+}
+
+func patchCodexAutoCompact(tomlSrc string, visual VisualConfig, prevThreshold string, cleanedStale bool) (string, error) {
+	compactRaw := strings.TrimSpace(visual.AutoCompactThreshold)
+	prevTrim := strings.TrimSpace(prevThreshold)
+	if !visual.AutoCompactEdited {
+		if cleanedStale || compactRaw == "" || compactRaw == prevTrim {
+			return tomlSrc, nil
+		}
+	}
+	if compactRaw != "" {
+		spec, ok := LookupAutoCompactSpec("codex")
+		if !ok {
+			return tomlSrc, nil
+		}
+		norm, err := NormalizeAutoCompactValue(spec, compactRaw)
+		if err != nil {
+			return "", err
+		}
+		limit, err := strconv.ParseInt(norm, 10, 64)
+		if err != nil {
+			return "", err
+		}
+		return formats.PatchTOMLKey(tomlSrc, "", spec.KeyName, limit)
+	}
+	return formats.DeleteTOMLKey(tomlSrc, "", "model_auto_compact_token_limit")
+}
+
+func cleanCodexStaleCatalogAndWindowKeys(tomlSrc string, parsed map[string]any) (string, error) {
+	var err error
+	for _, key := range []string{"model_catalog_json", "model_context_window", "model_auto_compact_token_limit"} {
+		if _, exists := parsed[key]; exists {
+			tomlSrc, err = formats.DeleteTOMLKey(tomlSrc, "", key)
+			if err != nil {
+				return "", err
+			}
+		}
+	}
+	return tomlSrc, nil
+}
+
 func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string, maxSnaps int) error {
 	configPath := resolveRolePath(agent, "config")
 	if configPath == "" {
@@ -485,6 +642,8 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 	prevURL := strings.TrimSpace(previous.BaseURL)
 	nextURL := strings.TrimSpace(visual.BaseURL)
 	urlChanged := prevURL != nextURL
+	endpointChanged := !SameModelEndpoint(prevURL, nextURL)
+	cleanedStale := false
 	upstreamChanged := IsDifferentUpstreamEndpoint(prevURL, nextURL)
 	authChanged := visual.ReplaceProviderAuth || strings.TrimSpace(visual.APIKey) != previous.APIKey || normalizeCodexAuthMode(visual.AuthMode) != normalizeCodexAuthMode(previous.AuthMode)
 	replaceAuth := upstreamChanged || authChanged
@@ -503,19 +662,58 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 	if replaceAuth && baseURL == "" && authMode == "none" {
 		baseURL = "https://api.openai.com/v1"
 	}
-	wireAPI := strings.TrimSpace(visual.WireAPI)
+	verifiedCatalogURL := strings.TrimSpace(visual.CodexCatalogURL)
+	catalogUnsupported := visual.CodexCatalogUnsupported
 
 	if !urlChanged && !replaceAuth {
-		if wireAPI != "" && wireAPI != previous.WireAPI && existingProvider != "" && !codexReservedProviders[existingProvider] {
-			tomlSrc, err = formats.PatchTOMLKey(tomlSrc, "model_providers."+formatTOMLSegment(existingProvider), "wire_api", wireAPI)
-			if err != nil {
-				return err
+		if existingProvider != "" && !codexReservedProviders[strings.ToLower(existingProvider)] {
+			tablePath := "model_providers." + formatTOMLSegment(existingProvider)
+			var existingTable map[string]any
+			if providers := mapField(parsed, "model_providers"); providers != nil {
+				existingTable = mapField(providers, existingProvider)
 			}
+			if previous.WireAPI != "" && !strings.EqualFold(previous.WireAPI, "responses") {
+				tomlSrc, err = formats.PatchTOMLKey(tomlSrc, tablePath, "wire_api", "responses")
+				if err != nil {
+					return err
+				}
+			}
+			existingCatalog := ""
+			if existingTable != nil {
+				existingCatalog = strings.TrimSpace(stringField(existingTable, "model_catalog_url"))
+			}
+			// 仅在主动选择在线目录时覆盖静态目录或用户指定的目录地址。
+			if verifiedCatalogURL != "" && (visual.UseOnlineCatalog || (existingCatalog == "" && stringField(parsed, "model_catalog_json") == "")) {
+				tomlSrc, err = formats.PatchTOMLKey(tomlSrc, tablePath, "model_catalog_url", verifiedCatalogURL)
+				if err != nil {
+					return err
+				}
+				if visual.UseOnlineCatalog && stringField(parsed, "model_catalog_json") != "" {
+					tomlSrc, err = cleanCodexStaleCatalogAndWindowKeys(tomlSrc, parsed)
+					if err != nil {
+						return err
+					}
+					cleanedStale = true
+				}
+			} else if existingCatalog != "" && catalogUnsupported && !codexCatalogNeedsSync(prevURL, existingCatalog) {
+				tomlSrc, err = formats.DeleteTOMLKey(tomlSrc, tablePath, "model_catalog_url")
+				if err != nil {
+					return err
+				}
+			}
+		}
+		tomlSrc, err = patchCodexAutoCompact(tomlSrc, visual, previous.AutoCompactThreshold, cleanedStale)
+		if err != nil {
+			return err
 		}
 		return saveAgentConfigFile(agent, configPath, formats.FormatTOML, tomlSrc, snapDir, maxSnaps)
 	}
-	if !replaceAuth && urlChanged && baseURL != "" && (existingProvider == "" || strings.EqualFold(existingProvider, "openai")) && stringField(parsed, "openai_base_url") != "" {
+	if !replaceAuth && urlChanged && !endpointChanged && baseURL != "" && (existingProvider == "" || strings.EqualFold(existingProvider, "openai")) && stringField(parsed, "openai_base_url") != "" {
 		tomlSrc, err = formats.PatchTOMLKey(tomlSrc, "", "openai_base_url", baseURL)
+		if err != nil {
+			return err
+		}
+		tomlSrc, err = patchCodexAutoCompact(tomlSrc, visual, previous.AutoCompactThreshold, cleanedStale)
 		if err != nil {
 			return err
 		}
@@ -551,28 +749,32 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 		if err != nil {
 			return err
 		}
-		// 切换或调整自定义 base_url 时同步更新已有的 model_catalog_url，避免模型目录仍指向旧分组或旧中转地址
-		if urlChanged && existingTable != nil && stringField(existingTable, "model_catalog_url") != "" {
-			nextCatalog, err := url.Parse(baseURL)
-			if err != nil {
-				return err
-			}
-			nextCatalog = nextCatalog.JoinPath("models")
-			catalogURL := nextCatalog.String()
-			nextCatalog.Scheme = strings.ToLower(nextCatalog.Scheme)
-			nextCatalog.Host = strings.ToLower(nextCatalog.Host)
-			prevCatalog, prevErr := url.Parse(prevURL)
-			if prevErr == nil {
-				prevCatalog = prevCatalog.JoinPath("models")
-				prevCatalog.Scheme = strings.ToLower(prevCatalog.Scheme)
-				prevCatalog.Host = strings.ToLower(prevCatalog.Host)
-			}
-			if prevErr != nil || prevCatalog.String() != nextCatalog.String() {
-				tomlSrc, err = formats.PatchTOMLKey(tomlSrc, tablePath, "model_catalog_url", catalogURL)
+		existingCatalog := ""
+		if existingTable != nil {
+			existingCatalog = strings.TrimSpace(stringField(existingTable, "model_catalog_url"))
+		}
+		switch {
+		case verifiedCatalogURL != "":
+			if (endpointChanged || visual.UseOnlineCatalog || (existingCatalog == "" && stringField(parsed, "model_catalog_json") == "")) && existingCatalog != verifiedCatalogURL {
+				tomlSrc, err = formats.PatchTOMLKey(tomlSrc, tablePath, "model_catalog_url", verifiedCatalogURL)
 				if err != nil {
 					return err
 				}
 			}
+		case existingCatalog != "" && (endpointChanged || (catalogUnsupported && !codexCatalogNeedsSync(prevURL, existingCatalog))):
+			tomlSrc, err = formats.DeleteTOMLKey(tomlSrc, tablePath, "model_catalog_url")
+			if err != nil {
+				return err
+			}
+		}
+		// 仅在真正切换端点/分组（urlChanged）或已验证启用 Codex 在线目录且存在冲突静态目录时清理旧覆盖键；
+		// 同上游仅轮换密钥（!urlChanged）严格保留用户主动配置的窗口与本地目录。
+		if endpointChanged || (visual.UseOnlineCatalog && verifiedCatalogURL != "" && stringField(parsed, "model_catalog_json") != "") {
+			tomlSrc, err = cleanCodexStaleCatalogAndWindowKeys(tomlSrc, parsed)
+			if err != nil {
+				return err
+			}
+			cleanedStale = true
 		}
 		// 写入自定义 model_provider 时移除遗留顶层 openai_base_url，避免冲突
 		if stringField(parsed, "openai_base_url") != "" {
@@ -581,14 +783,8 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 				return err
 			}
 		}
-		effectiveWire := wireAPI
-		if effectiveWire == "" && existingTable != nil {
-			effectiveWire = stringField(existingTable, "wire_api")
-		}
-		if effectiveWire == "" {
-			effectiveWire = "responses"
-		}
-		tomlSrc, err = formats.PatchTOMLKey(tomlSrc, tablePath, "wire_api", effectiveWire)
+		// Codex CLI 仅支持 responses 线协议
+		tomlSrc, err = formats.PatchTOMLKey(tomlSrc, tablePath, "wire_api", "responses")
 		if err != nil {
 			return err
 		}
@@ -622,6 +818,18 @@ func applyCodexVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string
 				return err
 			}
 		}
+		if upstreamChanged {
+			tomlSrc, err = cleanCodexStaleCatalogAndWindowKeys(tomlSrc, parsed)
+			if err != nil {
+				return err
+			}
+			cleanedStale = true
+		}
+	}
+
+	tomlSrc, err = patchCodexAutoCompact(tomlSrc, visual, previous.AutoCompactThreshold, cleanedStale)
+	if err != nil {
+		return err
 	}
 
 	files := []ConfigProfileFile{{Role: "config", Format: formats.FormatTOML, Exists: true, Content: tomlSrc}}
@@ -936,6 +1144,12 @@ func applyGrokVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string,
 		return err
 	}
 	if baseURL != "" {
+		if existingEntry != nil && IsDifferentUpstreamEndpoint(stringField(existingEntry, "base_url"), baseURL) {
+			if !visual.ReplaceProviderAuth && apiKey == stringField(existingEntry, "api_key") {
+				apiKey = ""
+			}
+			visual.ReplaceProviderAuth = true
+		}
 		tomlSrc, err = formats.PatchTOMLKey(tomlSrc, tablePath, "base_url", baseURL)
 		if err != nil {
 			return err
@@ -983,12 +1197,11 @@ func applyGrokVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string,
 			}
 		}
 	}
-	backend := strings.TrimSpace(visual.WireAPI)
-	if backend == "" && existingEntry != nil {
-		backend = stringField(existingEntry, "api_backend")
-	}
-	if backend == "" {
-		backend = "responses"
+	backend := normalizeGrokAPIBackend(visual.WireAPI)
+	if strings.TrimSpace(visual.WireAPI) == "" && existingEntry != nil {
+		if existingBackend := stringField(existingEntry, "api_backend"); existingBackend != "" {
+			backend = normalizeGrokAPIBackend(existingBackend)
+		}
 	}
 	tomlSrc, err = formats.PatchTOMLKey(tomlSrc, tablePath, "api_backend", backend)
 	if err != nil {
@@ -1002,6 +1215,19 @@ func applyGrokVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string,
 	}
 
 	return saveAgentConfigFile(agent, path, formats.FormatTOML, tomlSrc, snapDir, maxSnaps)
+}
+
+func normalizeGrokAPIBackend(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "responses", "openai_responses", "grok_responses":
+		return "responses"
+	case "chat", "openai_chat", "chat_completions", "openai_chat_completions":
+		return "chat_completions"
+	case "anthropic", "anthropic_messages", "claude_messages", "messages":
+		return "messages"
+	default:
+		return strings.TrimSpace(raw)
+	}
 }
 
 // --- OpenCode 读写映射 ---
@@ -1359,10 +1585,37 @@ func readAntigravityVisual(agent DiscoveredAgent) VisualConfig {
 			}
 		}
 	}
+	if spec, ok := LookupAutoCompactSpec(agent.Spec.ID); ok && spec.StorageKind == contract.AutoCompactStorageEnv {
+		if d := agent.configDraft; d != nil {
+			v.AutoCompactThreshold = d.autoCompact
+		} else {
+			v.AutoCompactThreshold = ReadAutoCompactEnv(agent.Env, spec.KeyName)
+		}
+	}
 	return v
 }
 
 func applyAntigravityVisual(agent DiscoveredAgent, visual VisualConfig, snapDir string, maxSnaps int) error {
+	spec, ok := LookupAutoCompactSpec(agent.Spec.ID)
+	hasEnvCompact := ok && spec.StorageKind == contract.AutoCompactStorageEnv
+	prev := readAntigravityVisual(agent)
+	if d := agent.configDraft; d != nil && hasEnvCompact && visual.AutoCompactEdited {
+		norm, err := NormalizeAutoCompactValue(spec, visual.AutoCompactThreshold)
+		if err != nil {
+			return err
+		}
+		d.autoCompact = norm
+	}
+	fileFieldsChanged := strings.TrimSpace(visual.BaseURL) != strings.TrimSpace(prev.BaseURL) ||
+		strings.TrimSpace(visual.APIKey) != strings.TrimSpace(prev.APIKey) ||
+		strings.TrimSpace(visual.Model) != strings.TrimSpace(prev.Model) ||
+		strings.TrimSpace(visual.WireAPI) != strings.TrimSpace(prev.WireAPI) ||
+		strings.TrimSpace(visual.AuthMode) != strings.TrimSpace(prev.AuthMode) ||
+		visual.ReplaceProviderAuth
+	if hasEnvCompact && !fileFieldsChanged {
+		return nil
+	}
+
 	gwPath := resolveRolePath(agent, "gateway")
 	if gwPath == "" {
 		return i18n.NewError("t_err_mapper_antigravity_path_not_found", "Antigravity config.json path not found", nil, nil)

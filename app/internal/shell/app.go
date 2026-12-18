@@ -35,29 +35,22 @@ type Options struct {
 	OnHubClosing                                                               func(layout appcfg.DataLayout)
 }
 
-type themeCache struct {
-	theme             *ui.Theme
-	dark              bool
-	preset, font, loc string
-	bright, fontSize  int
-}
+type themeCache struct { theme *ui.Theme; dark bool; preset, font, loc string; bright, fontSize int }
 
 // App is the thin L4 desktop shell microkernel hosting vertical feature modules.
 type App struct {
 	opts                                                                                     Options
 	layout                                                                                   appcfg.DataLayout
 	cfg                                                                                      appcfg.Config
-	loadErr, query, scanStage, registeredHotKey, registeredQuakeKey                          string
-	writable, scanning, revealed, quitting, quitApproved, quitDiscard, quitBlockersBypass    bool
-	forceQuitForRelaunch, devInspectorOpened, syncingLocale, shutdownDone, prevCrashNotified bool
-	alwaysOnTop, fullScreen                                                                  bool
+	loadErr, query, scanStage, registeredHotKey, registeredQuakeKey, renderCrashMsg, renderCrashFile, lastSyncKey string
+	writable, scanning, revealed, initialBootstrapped, testTray, quitting, quitApproved, quitDiscard, quitBlockersBypass bool
+	forceQuitForRelaunch, devInspectorOpened, syncingLocale, shutdownDone, prevCrashNotified, alwaysOnTop, fullScreen, prevSettingsWasWS bool
 	winOpacity                                                                               float64
-	renderCrashMsg, renderCrashFile                                                          string
 	hub                                                                                      *storage.Hub
-	storageRestoreMu                                                                         sync.Mutex
+	storageRestoreMu, preWinMu                                                               sync.Mutex
 	telemetry                                                                                *telemetry.Collector
 	startedAt, lastScanAt                                                                    time.Time
-	lastScanElap                                                                             time.Duration
+	lastScanElap, schedActiveInterval, schedIdleInterval, initialScanDelay                   time.Duration
 	registry                                                                                 *host.FeatureRegistry
 	overlays                                                                                 *host.OverlayStack
 	events                                                                                   *uistore.EventBus
@@ -65,40 +58,41 @@ type App struct {
 	saveCoord                                                                                *host.SaveCoordinator
 	cfgSavePart                                                                              *host.SerialSaveParticipant[appcfg.Config]
 	cfgSaveFn                                                                                func(string, appcfg.Config) error
-	activeModule                                                                             host.ModuleID
+	activeModule, lastConsole, prevSettingsMod host.ModuleID
 	searchInput                                                                              *ui.TextInputElement
 	querySig                                                                                 *ui.Signal[string]
 	themeRev                                                                                 *ui.Signal[uint64]
-	lastSyncKey                                                                              string
 	envMu                                                                                    sync.RWMutex
 	envs                                                                                     []envscan.Environment
 	refreshRunner                                                                            uistore.LatestRunner
 	win                                                                                      *mygo.Window
+	testWin                                                                                  focusableWindow
+	raiseHook                                                                                func(uintptr, bool); trayCreateHook, trayVerifyHook func(string) bool
 	tray                                                                                     *mygo.Tray
 	lastButtonsTheme                                                                         mygo.ThemeSource
-	hidden, windowVisible                                                                    atomic.Bool
-	awakeTimerUntilUnix                                                                      atomic.Int64
-	quitRequestFn                                                                            func()
-	uiUpdateHook                                                                             func(func())
-	desktopNotifyHook                                                                        func(mygo.NotificationOptions, func())
-	stopCh                                                                                   chan struct{}
+	hidden, windowVisible, shutdownAtomic, inBgTick                                          atomic.Bool
+	awakeTimerUntilUnix, awakeGraceUntilUnix, schedWakeCount                                 atomic.Int64
+	stopCh, schedWakeCh                                                                      chan struct{}
 	stopOnce                                                                                 sync.Once
+	quitRequestFn                                                                            func()
+	uiUpdateHook                                                                             func(func()); preWinQueue []func()
+	desktopNotifyHook                                                                        func(mygo.NotificationOptions, func())
 	theme                                                                                    themeCache
 	pendingToasts                                                                            []host.ToastSpec
+	clearActiveToasts                                                                        bool
 	confirmModal                                                                             confirmModalState
 	fileLockModal                                                                            fileLockModalState
 	quitModal                                                                                quitModalState
+	approvedTerminalCount                                                                    int
 	hubUI                                                                                    shellHubState
 	devNet                                                                                   devNetworkPanelState
 }
-
 var (
 	_ host.HostContext        = (*App)(nil)
 	_ host.EditorPort         = (*App)(nil)
 	_ host.StorageRestorePort = (*App)(nil)
 	_ host.WindowControlPort  = (*App)(nil)
 )
-
 func pick[T any](cond bool, a, b T) T { if cond { return a }; return b }
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals { if s := strings.TrimSpace(v); s != "" { return s } }
@@ -111,7 +105,7 @@ func New(opts Options, features ...host.Feature) *App {
 		opts: opts, cfg: appcfg.DefaultConfig(), startedAt: time.Now(),
 		registry: host.NewFeatureRegistry(), overlays: &host.OverlayStack{},
 		events: uistore.NewEventBus(), services: host.NewServiceStore(),
-		saveCoord: host.NewSaveCoordinator(), stopCh: make(chan struct{}), hubUI: shellHubState{PaletteCategory: "all"},
+		saveCoord: host.NewSaveCoordinator(), stopCh: make(chan struct{}), schedWakeCh: make(chan struct{}, 1), hubUI: shellHubState{PaletteCategory: "all"},
 		querySig: ui.NewSignal(""), themeRev: ui.NewSignal[uint64](0),
 	}
 	a.windowVisible.Store(opts.DisableDesktop)
@@ -125,10 +119,7 @@ func New(opts Options, features ...host.Feature) *App {
 		applog.L("shell").Error("resolve data layout failed", "error", err)
 	} else {
 		a.layout, a.cfg, a.writable = layout, cfg, lerr == nil
-		onClick(lerr != nil, func() {
-			a.loadErr = i18n.FormatError(lerr)
-			applog.L("shell").Warn("load app config failed", "path", layout.ConfigFile, "error", lerr)
-		})
+		onClick(lerr != nil, func() { a.loadErr = i18n.FormatError(lerr); applog.L("shell").Warn("load app config failed", "path", layout.ConfigFile, "error", lerr) })
 		if hub, herr := storage.OpenHub(layout, storage.HubOptions{AppVersion: updater.BuildVersion, HotCacheMB: a.cfg.Storage.HotCacheMB, MaxBackups: a.cfg.Storage.MaxBackups, EnableZvec: a.cfg.Storage.EnableZvec, BackupBeforeUpgrade: a.cfg.Updater.BackupBeforeUpgrade}); herr == nil {
 			a.hub = hub
 			onClick(opts.OnHubOpened != nil, func() { opts.OnHubOpened(layout, hub) })
@@ -146,42 +137,40 @@ func New(opts Options, features ...host.Feature) *App {
 	i18n.SetActive(i18n.ResolveLocale(opts.LanguageOverride, a.cfg.NormalizedLanguage(), a.preferredLanguages()))
 	a.initConfigSaveQueue()
 	a.registerShellOverlays()
-	uistore.Subscribe(a.events, func(ev host.LocaleChangedEvent) {
-		if !a.syncingLocale { a.applyResolvedLocale(ev.Locale, false); a.syncHostLocale() }
-	})
+	uistore.Subscribe(a.events, func(ev host.LocaleChangedEvent) { if !a.syncingLocale { a.applyResolvedLocale(ev.Locale, false); a.syncHostLocale() } })
 	uistore.Subscribe(a.events, func(ev host.ConfigChangedEvent) {
 		a.theme.theme = nil
+		a.hubUI.paletteCache.Invalidate()
 		uikit.SetEditorFontSize(a.cfg.EffectiveEditorFontSize())
 		uikit.SetEditorMinimapVisible(a.cfg.EditorMinimapEnabled())
-		a.applyAppearanceToHost()
-		a.syncWindowMinimumSize()
-		a.syncDesktopIntegrations()
-		a.evaluateSmartAwakeAt(time.Now())
+		a.applyAppearanceToHost(); a.syncWindowMinimumSize(); a.syncDesktopIntegrations()
+		a.evaluateSmartAwakeAt(time.Now()); a.WakeScheduler()
+		onClick(ev.Reason == "privacy_mask", func() { a.refreshTrayMenu(); uikit.BumpChrome() })
 		onClick(ev.Reason == "logging" || ev.Reason == "logging_policy" || ev.Reason == "backup_restore", func() { a.applyLoggingConfig(ev.Reason) })
-		if a.telemetry != nil {
-			a.telemetry.SetEnabled(a.cfg.Telemetry.Enabled)
-			if role := a.cfg.NormalizedUserRole(); role != "" { a.telemetry.SetUserRole(role) }
-		}
+		if a.telemetry != nil { a.telemetry.SetEnabled(a.cfg.Telemetry.Enabled); if role := a.cfg.NormalizedUserRole(); role != "" { a.telemetry.SetUserRole(role) } }
 	})
-	uistore.Subscribe(a.events, func(_ host.GatewayStateChangedEvent) { a.refreshTrayMenu() })
-	uistore.Subscribe(a.events, func(ev host.OpenCommandGuideDrawerEvent) {
-		if cg, ok := host.LookupService[host.CommandGuidePort](a.services); ok { cg.OpenDrawer(ev.AgentID) }
-	})
+	uistore.Subscribe(a.events, func(_ host.GatewayStateChangedEvent) { a.refreshTrayMenu(); a.WakeScheduler() })
+	uistore.Subscribe(a.events, func(_ host.AppUpdateStateChangedEvent) { uikit.BumpChrome(); a.refreshTrayMenu(); a.WakeScheduler() })
+	uistore.Subscribe(a.events, func(ev host.OpenCommandGuideDrawerEvent) { if cg, ok := host.LookupService[host.CommandGuidePort](a.services); ok { cg.OpenDrawer(ev.AgentID) } })
 	uistore.Subscribe(a.events, func(ev host.RemoteHostSyncEvent) { a.upsertRemoteEnv(ev.Env) })
 	a.telemetry = telemetry.NewCollector(pick(!opts.Demo && a.writable, a.layout.Root, ""), updater.BuildVersion, a.cfg.NormalizedUserRole(), a.cfg.Telemetry.Enabled)
 	onClick(opts.Demo, func() { a.telemetry.SeedDemoStats(firstNonEmpty(a.cfg.NormalizedUserRole(), "ai_coder")) })
-	host.RegisterService(a.services, a.telemetry)
-	host.RegisterService[host.StorageRestorePort](a.services, a)
-	host.RegisterService[host.WindowControlPort](a.services, a)
-	host.RegisterService[host.CommandPalettePort](a.services, a)
-	for _, f := range features {
-		if rerr := a.RegisterFeature(f); rerr != nil { applog.L("shell").Error("register feature failed", "module", string(f.ID()), "error", rerr) }
-	}
+	host.RegisterService(a.services, a.telemetry); host.RegisterService[host.StorageRestorePort](a.services, a); host.RegisterService[host.WindowControlPort](a.services, a); host.RegisterService[host.CommandPalettePort](a.services, a)
+	uistore.Subscribe(a.events, func(ev host.ConfigChangedEvent) {
+		if ev.Reason == "privacy_mask" && a.cfg.PrivacyMask {
+			a.clearActiveToasts = true
+			kept := a.pendingToasts[:0]
+			for _, t := range a.pendingToasts { if t.ID == "privacy-mask-toggle" { kept = append(kept, t) } }
+			a.pendingToasts = kept
+		}
+	})
+	for _, f := range features { if rerr := a.RegisterFeature(f); rerr != nil { applog.L("shell").Error("register feature failed", "module", string(f.ID()), "error", rerr) } }
 	applog.L("shell").Info("shell initialized", "demo", opts.Demo, "dev", opts.DevMode, "mode", string(a.layout.Mode), "features", a.registry.Len())
+	saved := host.ModuleID(strings.TrimSpace(a.cfg.ActiveModule))
+	_, savedOK := a.registry.Get(saved)
+	a.lastConsole, a.activeModule = pick(saved != "" && saved != host.ModuleAssistant && saved != host.ModuleCodeWorkspace && savedOK, saved, a.fallbackConsoleModule()), ""
 	if !a.routeModuleName(string(opts.InitialModule)) {
-		saved := host.ModuleID(strings.TrimSpace(a.cfg.ActiveModule))
-		_, ok := a.registry.Get(saved)
-		a.activeModule = pick(saved != "" && ok, saved, a.fallbackConsoleModule())
+		a.activeModule = pick(saved != "" && savedOK, saved, a.lastConsole)
 		onClick(a.activeModule != "", func() { a.registry.DispatchNavigate("", a.activeModule, nil) })
 	}
 	onClick(strings.TrimSpace(opts.InitialImportURI) != "", func() { a.HandleImportURI(opts.InitialImportURI) })
@@ -197,6 +186,7 @@ func (a *App) RegisterFeature(f host.Feature) error {
 	if op, ok := f.(host.OverlayProvider); ok { op.RegisterOverlays(a.overlays) }
 	if dl, ok := f.(host.DemoLoader); ok && a.opts.Demo { dl.LoadDemoData() }
 	if a.activeModule == "" && !f.Meta().Hidden { a.activeModule = f.ID() }
+	a.WakeScheduler()
 	return nil
 }
 func (a *App) routeModuleName(raw string) bool {
@@ -204,9 +194,12 @@ func (a *App) routeModuleName(raw string) bool {
 	case "": return false
 	case "workspace", string(host.ModuleCodeWorkspace):
 		a.SetSidebarMode("workspace")
-		a.activeModule = pick(a.activeModule != "", a.activeModule, a.fallbackConsoleModule())
+		a.activeModule = pick(a.activeModule != "", a.activeModule, pick(a.lastConsole != "", a.lastConsole, a.fallbackConsoleModule()))
 	case "settings", "about": a.Navigate(host.ModuleSettings, pick(mod == "about", "about", "general"))
 	case "heatmap": a.Navigate(host.ModuleHeatmap, nil)
+	case string(host.ModuleAssistant):
+		if _, ok := a.registry.Get(host.ModuleAssistant); !ok { return false }
+		a.Navigate(host.ModuleAssistant, "chat")
 	case "sftp":
 		_, ok := a.registry.Get(host.ModuleSFTP)
 		a.Navigate(pick(ok, host.ModuleSFTP, host.ModuleSSH), pick(ok, any(nil), any("sftp")))
@@ -258,16 +251,28 @@ func (a *App) HandleHostLocaleChanged(lang string) {
 func (a *App) SetSidebarMode(mode string) {
 	next := pick(strings.EqualFold(strings.TrimSpace(mode), "workspace"), "workspace", "console")
 	if a.cfg.NormalizedSidebarMode() == next { return }
+	if next == "workspace" && a.activeModule != "" && a.activeModule != host.ModuleCodeWorkspace { a.fireLifecycle(a.activeModule, false) }
 	a.cfg.SidebarMode = next
 	a.fireLifecycle(host.ModuleCodeWorkspace, next == "workspace")
-	if next == "console" { a.fireLifecycle(a.activeModule, true) }
-	a.SaveConfigAsync()
-	uikit.BumpUI()
+	if next == "console" && a.activeModule != "" && a.activeModule != host.ModuleCodeWorkspace { a.fireLifecycle(a.activeModule, true) }
+	a.SaveConfigAsync(); a.WakeScheduler(); uikit.BumpUI()
 }
 func (a *App) fireLifecycle(id host.ModuleID, enter bool) {
 	if f, ok := a.registry.Get(id); ok { if lh, ok := f.(host.LifecycleHook); ok { pick(enter, lh.OnEnter, lh.OnLeave)() } }
 }
-func (a *App) ToggleSidebar()                   { a.cfg.SidebarCollapsed = !a.cfg.SidebarCollapsed; a.SaveConfigAsync(); uikit.BumpUI() }
+func (a *App) ToggleSidebar() { a.cfg.SidebarCollapsed = !a.cfg.SidebarCollapsed; a.SaveConfigAsync(); uikit.BumpUI() }
+func (a *App) toggleSettings() {
+	if a.overlays.TopOpenID() == "settings_drawer" && a.overlays.HandleEscape() { return }
+	if !a.isWorkspaceMode() && a.activeModule == host.ModuleSettings {
+		if a.prevSettingsWasWS {
+			a.fireLifecycle(host.ModuleSettings, false)
+			if a.prevSettingsMod != "" && a.prevSettingsMod != host.ModuleSettings { a.activeModule = a.prevSettingsMod }
+			a.cfg.SidebarMode = "workspace"; a.fireLifecycle(host.ModuleCodeWorkspace, true); a.SaveConfigAsync(); a.WakeScheduler(); uikit.BumpUI(); return
+		}
+		a.Navigate(pick(a.prevSettingsMod != "" && a.prevSettingsMod != host.ModuleSettings, a.prevSettingsMod, a.fallbackConsoleModule()), nil); return
+	}
+	a.Navigate(host.ModuleSettings, "general")
+}
 func (a *App) SetActiveModule(id host.ModuleID) { a.Navigate(id, nil) }
 func (a *App) Navigate(id host.ModuleID, payload any) {
 	if id == "" { return }
@@ -275,17 +280,17 @@ func (a *App) Navigate(id host.ModuleID, payload any) {
 	if id == host.ModuleCodeWorkspace {
 		a.SetSidebarMode("workspace")
 		if f, ok := a.registry.Get(host.ModuleCodeWorkspace); ok && payload != nil { if rr, ok := f.(host.RouteReceiver); ok { rr.OnNavigate(payload) } }
-		uikit.BumpUI()
-		return
+		uikit.BumpUI(); return
 	}
-	onClick(a.isWorkspaceMode(), func() { a.SetSidebarMode("console") })
-	prev := a.activeModule
+	wasWS, origPrev := a.isWorkspaceMode(), a.activeModule
+	if id == host.ModuleSettings && (wasWS || origPrev != host.ModuleSettings) { a.prevSettingsWasWS, a.prevSettingsMod = wasWS, origPrev }
+	if wasWS { a.cfg.SidebarMode = "console"; a.fireLifecycle(host.ModuleCodeWorkspace, false) }
+	if id == host.ModuleAssistant && origPrev != "" && origPrev != id && origPrev != host.ModuleSettings { a.lastConsole = origPrev }
 	a.activeModule = id
 	onClick(id != host.ModuleSettings, func() { a.cfg.ActiveModule = string(id) })
-	a.registry.DispatchNavigate(prev, id, payload)
+	a.registry.DispatchNavigate(pick(wasWS, host.ModuleID(""), origPrev), id, payload)
 	onClick(a.telemetry != nil, func() { a.telemetry.EnterModule(string(id)) })
-	a.SaveConfigAsync()
-	uikit.BumpUI()
+	a.SaveConfigAsync(); a.WakeScheduler(); uikit.BumpUI()
 }
 func (a *App) HandleImportURI(uri string) { onClick(strings.TrimSpace(uri) != "", func() { a.UpdateUI(func() { a.Navigate(host.ModuleQuickstart, strings.TrimSpace(uri)) }) }) }
 func (a *App) HandleSecondInstanceModule(raw string) { onClick(strings.TrimSpace(raw) != "", func() { a.UpdateUI(func() { a.routeModuleName(raw) }) }) }
@@ -307,6 +312,22 @@ func (a *App) HandleOpenFileArg(spec string) {
 		if cw, ok := host.LookupService[host.CodeWorkspacePort](a.services); ok { cw.JumpToLocation(filePath, line, col) } else { _ = a.OpenFile(host.EditorOpenRequest{Path: filePath, Line: line, Column: col}) }
 	})
 }
+func (a *App) HandleWindowDroppedFiles(paths []string) {
+	if len(paths) == 0 || a.overlays.HasBlockingModal() { return }
+	a.ShowAndFocus()
+	if !a.isWorkspaceMode() && a.ActiveModule() == host.ModuleCompare { if cmp, ok := host.LookupService[host.ComparePort](a.services); ok { cmp.HandleDroppedPaths(paths); return } }
+	a.SetSidebarMode("workspace")
+	if cw, ok := host.LookupService[host.CodeWorkspacePort](a.services); ok { cw.HandleDroppedPaths(paths) }
+}
+func (a *App) HandleOpenPathsArg(specs []string) {
+	if len(specs) == 0 { return }
+	if len(specs) == 1 { if _, line, col := host.ParseFileLocationSpec(specs[0]); line > 0 || col > 0 { a.HandleOpenFileArg(specs[0]); return } }
+	a.UpdateUI(func() {
+		a.ShowAndFocus()
+		a.SetSidebarMode("workspace")
+		if cw, ok := host.LookupService[host.CodeWorkspacePort](a.services); ok { cw.HandleDroppedPaths(specs) } else { a.HandleOpenFileArg(specs[0]) }
+	})
+}
 func (a *App) upsertRemoteEnv(env envscan.Environment) {
 	if strings.TrimSpace(env.ID) == "" { return }
 	a.envMu.Lock(); defer a.envMu.Unlock()
@@ -323,6 +344,7 @@ func (a *App) RefreshAll() {
 		return
 	}
 	a.scanning, a.scanStage = true, i18n.T("t_nav_scan_stage_envs")
+	a.WakeScheduler()
 	includeWSL, started := a.cfg.IncludeWSL, time.Now()
 	uistore.RunLatest(&a.refreshRunner, context.Background(), a.UpdateUI,
 		func(context.Context) []envscan.Environment { return envscan.Discover(includeWSL) },
@@ -360,16 +382,25 @@ func (a *App) Shutdown() error {
 		return err
 	}
 	a.quitting, a.shutdownDone = true, true
+	a.shutdownAtomic.Store(true); a.preWinMu.Lock(); a.preWinQueue = nil; a.preWinMu.Unlock()
 	a.finishConfirmation(false); a.releaseAwakeOnQuit(); a.refreshRunner.Cancel()
 	a.stopOnce.Do(func() { close(a.stopCh) })
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	shutErr := a.registry.ShutdownAll(ctx); cancel()
+	defer cancel()
+	shutErr := a.registry.ShutdownAll(ctx)
 	onClick(!a.quitDiscard, func() { _ = a.saveCoord.FlushAll() })
 	onClick(a.telemetry != nil, func() { a.telemetry.Close(); a.telemetry = nil })
 	a.stopDevNetworkSubscription(); a.cleanupDesktopIntegrations(); a.events.Clear()
 	if a.hub != nil {
 		onClick(a.opts.OnHubClosing != nil, func() { a.opts.OnHubClosing(a.layout) })
-		if cerr := a.hub.Close(); cerr != nil { applog.L("shell").Error("storage hub close error", "error", cerr) }
+		hub, closed := a.hub, make(chan error, 1)
+		go func() { closed <- hub.Close() }()
+		select {
+		case cerr := <-closed:
+			if cerr != nil { applog.L("shell").Error("storage hub close error", "error", cerr) }
+		case <-ctx.Done():
+			applog.L("shell").Warn("storage close exceeded shutdown deadline", "error", ctx.Err())
+		}
 		a.hub = nil
 	} else if a.layout.Root != "" { appcfg.RegisterChangeLogBackend(a.layout.Root, nil) }
 	applog.L("shell").Info("shell shutdown completed", "elapsed", time.Since(shutStart).String(), "error", shutErr)
@@ -455,9 +486,13 @@ func (a *App) OpenAgentConfig(agentKey string, fileIndex int) error {
 }
 func (a *App) SetUIUpdateHook(fn func(func())) { a.uiUpdateHook = fn }
 func (a *App) UpdateUI(fn func()) {
-	if fn == nil { return }
-	safe := func() { defer applog.Recover("shell.ui", "update_ui", nil); uikit.RunCoalescedUI(fn) }
-	if a.uiUpdateHook != nil { a.uiUpdateHook(safe) } else if a.win != nil && !a.win.IsDestroyed() { a.win.Update(safe) } else { safe() }
+	if fn == nil || a.shutdownAtomic.Load() { return }
+	safe := func() { if !a.shutdownAtomic.Load() { defer applog.Recover("shell.ui", "update_ui", nil); uikit.RunCoalescedUI(fn) } }
+	if a.uiUpdateHook != nil { a.uiUpdateHook(safe); return }
+	a.preWinMu.Lock(); w := a.win
+	if w == nil && !a.opts.DisableDesktop { a.preWinQueue = append(a.preWinQueue, safe); a.preWinMu.Unlock(); return }
+	a.preWinMu.Unlock()
+	if w != nil { if !w.IsDestroyed() { w.Update(safe) } } else { safe() }
 }
 func (a *App) TrackFeature(cat, action, target string, props map[string]any) {
 	if a.telemetry == nil { return }

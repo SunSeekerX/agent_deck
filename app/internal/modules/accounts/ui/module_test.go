@@ -27,6 +27,8 @@ import (
 
 type stubAccountsHost struct {
 	cfg           appcfg.Config
+	dataDir       string
+	snapDir       string
 	activeMod     host.ModuleID
 	query         string
 	demo          bool
@@ -41,6 +43,7 @@ type stubAccountsHost struct {
 	copiedTexts   []string
 	saveCfgCalled int
 	refreshCalled int
+	updateHook    func(func())
 }
 
 func newStubAccountsHost(demo bool) *stubAccountsHost {
@@ -72,9 +75,14 @@ func (h *stubAccountsHost) Notify(_ host.NotificationSpec) {
 }
 func (h *stubAccountsHost) TrackFeature(_, _, _ string, _ map[string]any) {}
 func (h *stubAccountsHost) UpdateUI(fn func()) {
-	if fn != nil {
-		fn()
+	if fn == nil {
+		return
 	}
+	if h.updateHook != nil {
+		h.updateHook(fn)
+		return
+	}
+	fn()
 }
 func (h *stubAccountsHost) Config() appcfg.Config { return h.cfg }
 func (h *stubAccountsHost) UpdateConfig(fn func(*appcfg.Config)) {
@@ -83,9 +91,9 @@ func (h *stubAccountsHost) UpdateConfig(fn func(*appcfg.Config)) {
 	}
 }
 func (h *stubAccountsHost) SaveConfigAsync()                    { h.saveCfgCalled++ }
-func (h *stubAccountsHost) Layout() appcfg.DataLayout           { return appcfg.DataLayout{} }
-func (h *stubAccountsHost) DataDir() string                     { return "" }
-func (h *stubAccountsHost) SnapDir() string                     { return "" }
+func (h *stubAccountsHost) Layout() appcfg.DataLayout           { return appcfg.DataLayout{Root: h.dataDir} }
+func (h *stubAccountsHost) DataDir() string                     { return h.dataDir }
+func (h *stubAccountsHost) SnapDir() string                     { return h.snapDir }
 func (h *stubAccountsHost) ConfigPath() string                  { return "" }
 func (h *stubAccountsHost) Hub() *storage.Hub                   { return nil }
 func (h *stubAccountsHost) Writable() bool                      { return true }
@@ -238,8 +246,8 @@ func TestAccountsFeatureAndOverlayRegistration(t *testing.T) {
 	}
 
 	m.RegisterOverlays(h.Overlays())
-	if h.Overlays().Len() != 3 {
-		t.Fatalf("expected 3 overlays registered, got %d", h.Overlays().Len())
+	if h.Overlays().Len() != 4 {
+		t.Fatalf("expected 4 overlays registered, got %d", h.Overlays().Len())
 	}
 
 	// 1. 账号备注弹窗
@@ -272,6 +280,18 @@ func TestAccountsFeatureAndOverlayRegistration(t *testing.T) {
 		t.Fatal("expected Escape to close accounts_vault_crypto_modal")
 	}
 
+	// 4. 跨环境同步选择弹窗
+	m.OpenAccountEnvSyncModal(fx.savedAccounts[0], h.envs[1])
+	if h.Overlays().TopOpenID() != "accounts_env_sync_modal" {
+		t.Fatalf("expected accounts_env_sync_modal top, got %q", h.Overlays().TopOpenID())
+	}
+	if m.envSync.Mode != 0 {
+		t.Fatalf("expected default Mode == 0 (copy to vault only), got %d", m.envSync.Mode)
+	}
+	if !h.Overlays().HandleEscape() || h.Overlays().HasBlockingModal() {
+		t.Fatal("expected Escape to close accounts_env_sync_modal")
+	}
+
 	if cmds := m.Commands(); len(cmds) < 4 {
 		t.Fatalf("expected >=4 command palette actions, got %d", len(cmds))
 	}
@@ -295,20 +315,24 @@ func TestAccountsFilterPrivacyMaskAndNoteCommit(t *testing.T) {
 		t.Fatalf("Init failed: %v", err)
 	}
 
-	// 1. 隐私打码开关与脱敏效果
-	if m.PrivacyMask() {
-		t.Fatal("expected PrivacyMask false by default")
+	// 1. 隐私打码开关与脱敏效果（默认开启隐私打码，点击可切明文并持久化）
+	if !m.PrivacyMask() {
+		t.Fatal("expected PrivacyMask true by default")
+	}
+	masked := m.FormatAccountDisplay("alice@example.com")
+	if masked == "alice@example.com" || (!strings.Contains(masked, "*") && !strings.Contains(masked, "•")) {
+		t.Fatalf("expected masked account string by default, got %q", masked)
+	}
+	m.TogglePrivacyMask()
+	if m.PrivacyMask() || h.Config().PrivacyMask || h.saveCfgCalled == 0 {
+		t.Fatalf("expected PrivacyMask toggled off and persisted")
 	}
 	if got := m.FormatAccountDisplay("alice@example.com"); got != "alice@example.com" {
 		t.Fatalf("unmasked FormatAccountDisplay = %q", got)
 	}
 	m.TogglePrivacyMask()
-	if !m.PrivacyMask() || !h.Config().PrivacyMask || h.saveCfgCalled == 0 {
-		t.Fatalf("expected PrivacyMask persisted on toggle")
-	}
-	masked := m.FormatAccountDisplay("alice@example.com")
-	if masked == "alice@example.com" || !strings.Contains(masked, "*") && !strings.Contains(masked, "•") {
-		t.Fatalf("expected masked account string, got %q", masked)
+	if !m.PrivacyMask() || !h.Config().PrivacyMask {
+		t.Fatalf("expected PrivacyMask toggled back on and persisted")
 	}
 
 	// 2. 系统环境、Agent 与搜索词正交筛选
@@ -378,10 +402,11 @@ func TestHeadlessRenderAccountsAndModals(t *testing.T) {
 		tt.Frame()
 	}
 
-	// 打开全部 3 个弹窗并验证无头渲染零 panic
+	// 打开全部 4 个弹窗并验证无头渲染零 panic
 	m.OpenAccountNoteModal(fx.savedAccounts[0])
 	m.OpenAccountSwitchGuardModal(fx.savedAccounts[1])
 	m.OpenVaultCryptoModal(1)
+	m.OpenAccountEnvSyncModal(fx.savedAccounts[0], h.envs[1])
 	p := uikit.PaletteFor(false)
 	tt := ui.NewTester(func() {
 		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {

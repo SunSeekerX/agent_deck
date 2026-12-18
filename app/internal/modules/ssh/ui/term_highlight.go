@@ -670,38 +670,6 @@ func computeLineCustomHighlightsWithSig(cells []termemu.SnapshotCell, profile, h
 	return out
 }
 
-// detectURLAtPosition 从终端某行某列提取 OSC 8 超链接或明文 http(s):// URL（供 Ctrl+Click 直开）
-func detectURLAtPosition(snap termemu.FrameSnapshot, pos termCellPos) string {
-	rowIdx := pos.line - (snap.ScrollbackLen - snap.ScrollOffset)
-	if rowIdx < 0 || rowIdx >= len(snap.Lines) {
-		return ""
-	}
-	cells := snap.Lines[rowIdx].Cells
-	if pos.col < 0 || pos.col >= len(cells) {
-		return ""
-	}
-	if u := strings.TrimSpace(cells[pos.col].LinkURL); strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
-		return u
-	}
-	lineText, colMap := buildLineTextWithColMap(cells)
-	for _, loc := range termURLRe.FindAllStringIndex(lineText, -1) {
-		if loc[0] >= len(colMap) {
-			continue
-		}
-		startCol := colMap[loc[0]]
-		endIdx := loc[1] - 1
-		if endIdx >= len(colMap) {
-			endIdx = len(colMap) - 1
-		}
-		endCol := colMap[endIdx]
-		if pos.col >= startCol && pos.col <= endCol {
-			raw := lineText[loc[0]:loc[1]]
-			return strings.TrimRight(raw, ".,;:!?\"'")
-		}
-	}
-	return ""
-}
-
 var sensitiveCmdRe = regexp.MustCompile(`(?i)(\bsshpass\s+-p\b|\bmysql\b[^;\n]*\s-p\S|--password(=|\s+)\S|\b[a-z0-9_]*(password|passwd|passphrase|secret|token|api_?key|access_?key|private_?key|auth_?token)\s*=\s*\S|\bcurl\b[^;\n]*\s(-u|--user)\s+\S+:\S+)`)
 
 // extractTerminalPromptAndCommand 从当前终端实时快照的光标行（含自动折行）提取提示符前缀与回显的活跃命令行。

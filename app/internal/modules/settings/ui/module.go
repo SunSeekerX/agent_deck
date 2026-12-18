@@ -11,9 +11,9 @@ import (
 	"agent_deck/internal/core/storage"
 	"agent_deck/internal/core/telemetry"
 	"agent_deck/internal/core/uikit"
-	"agent_deck/internal/core/updater"
 	termkit "agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 	syncbundle "agent_deck/internal/modules/settings/sync_bundle"
 	"github.com/egoist/mygo/ui"
@@ -21,11 +21,12 @@ import (
 )
 
 const (
-	overlaySettingsDrawer  = "settings_drawer"
-	overlayUIFontPicker    = "settings_ui_font_picker_modal"
-	overlayMonoFontPicker  = "settings_mono_font_picker_modal"
-	overlayRoleOnboarding  = "settings_role_onboarding_modal"
-	overlaySyncBundleModal = "settings_sync_bundle_modal"
+	overlaySettingsDrawer     = "settings_drawer"
+	overlayUIFontPicker       = "settings_ui_font_picker_modal"
+	overlayMonoFontPicker     = "settings_mono_font_picker_modal"
+	overlayRoleOnboarding     = "settings_role_onboarding_modal"
+	overlaySyncBundleModal    = "settings_sync_bundle_modal"
+	overlayHistoryDeleteModal = "settings_history_delete_modal"
 )
 
 // GlobalShortcutPreset 描述可选的全局唤起热键预设
@@ -122,17 +123,15 @@ type Controller struct {
 	backupRestoring     bool
 	backupVerify        map[string]BackupVerifyState
 
-	// 应用内版本更新检查与下载状态
-	updateChecking bool
-	updateApplying bool
-	updateProgress float32
-	updateErr      string
-	updateResult   *updater.CheckResult
+	// 应用内版本更新状态机（单一真源，同时通过 host.AppUpdaterPort 暴露给壳层与代码工作台）
+	appUpdate appUpdateState
 
 	// 变更审计历史与异步快照核验缓存
 	changeLogs              []appcfg.ChangeRecord
 	historyFilter           string
 	selectedChangeID        string
+	historyRevealKey        string
+	historyRelock           uikit.Rev
 	historySummaryRecID     string
 	historySummaryText      string
 	historySummaryEditor    *editor.State
@@ -145,7 +144,13 @@ type Controller struct {
 	historyDiffLayout       editor.DiffLayout
 	historyDiffWrap         bool
 	historyDiffGen          uint64
-	changeLogReloadMu       sync.Mutex
+	historySelectMode       bool
+	historySelectedIDs      map[string]bool
+	historyDeleteBusy       bool
+	historyDeleteModal      historyDeleteModalState
+	changeLogReloadMu      sync.Mutex
+	changeLogGen           uint64
+	changeLogAppendedSeq   uint64
 	changeLogReloadTimer   *time.Timer
 	changeLogReloadRunning bool
 	changeLogReloadDirty   bool
@@ -207,6 +212,7 @@ func NewController() *Controller {
 		historyFullDiffBusy:     map[string]bool{},
 		historyFullDiffFile:     map[string]string{},
 		historyDiffModeOverride: map[string]string{},
+		historySelectedIDs:      map[string]bool{},
 		historyDiffLayout:       editor.DiffSplit,
 		historyDiffWrap:         true,
 		syncBundle: syncBundleUIState{
@@ -233,6 +239,7 @@ func (m *Controller) attachHost(h host.HostContext) {
 		m.registerOverlaysTo(h.Overlays())
 		m.subscribeEvents()
 		m.initLogSubscription()
+		m.initAppUpdater()
 		m.refreshStorageStatsAsync()
 		if !h.IsDemo() {
 			m.reloadChangeLogsAsync(true)
@@ -326,6 +333,34 @@ func (m *Controller) registerOverlaysTo(stack *uistore.OverlayStack[uikit.Palett
 		},
 		Render: m.renderRoleOnboardingModal,
 	})
+	stack.Register(uistore.OverlaySpec[uikit.Palette]{
+		ID:     overlayAppUpdateModal,
+		Kind:   uistore.OverlayModal,
+		Order:  54,
+		IsOpen: func() bool { return m.appUpdate.modalOpen },
+		OnEscape: func() bool {
+			if m.appUpdate.phase == host.AppUpdateApplying {
+				return true
+			}
+			m.CloseUpdateModal()
+			return true
+		},
+		Render: m.renderAppUpdateModal,
+	})
+	stack.Register(uistore.OverlaySpec[uikit.Palette]{
+		ID:     overlayHistoryDeleteModal,
+		Kind:   uistore.OverlayModal,
+		Order:  55,
+		IsOpen: func() bool { return m.historyDeleteModal.Open },
+		OnEscape: func() bool {
+			if m.historyDeleteBusy {
+				return true
+			}
+			m.closeHistoryDeleteModal()
+			return true
+		},
+		Render: m.renderHistoryDeleteModal,
+	})
 }
 
 func (m *Controller) subscribeEvents() {
@@ -333,6 +368,9 @@ func (m *Controller) subscribeEvents() {
 		return
 	}
 	unsubChg := uistore.Subscribe(m.host.Events(), func(ev host.ChangeLogAppendedEvent) {
+		m.changeLogReloadMu.Lock()
+		m.changeLogAppendedSeq++
+		m.changeLogReloadMu.Unlock()
 		if ev.RecordID != "" {
 			delete(m.historySnapCache, ev.RecordID)
 		}
@@ -342,6 +380,18 @@ func (m *Controller) subscribeEvents() {
 		}
 	})
 	unsubCfg := uistore.Subscribe(m.host.Events(), func(ev host.ConfigChangedEvent) {
+		if ev.Reason == "privacy_mask" {
+			m.resetHistoryDiffCache()
+			m.relockHistory()
+			m.logs.liveCacheValid = false
+			m.settingsRev.Bump()
+			m.historyRev.Bump()
+			m.logsRev.Bump()
+			m.heatmapRev.Bump()
+			m.modalRev.Bump()
+			m.bumpLiveLogs()
+			return
+		}
 		m.syncWindowSizeInputs()
 		cfg := m.cfg()
 		if m.telemetry != nil {
@@ -351,15 +401,23 @@ func (m *Controller) subscribeEvents() {
 			}
 			m.invalidateTelemetrySnapCache()
 		}
+		m.resetHistoryDiffCache()
+		m.relockHistory()
+		m.logs.liveCacheValid = false
 		m.settingsRev.Bump()
+		m.historyRev.Bump()
 		m.heatmapRev.Bump()
 		m.logsRev.Bump()
+		m.bumpLiveLogs()
+		m.onUpdaterConfigChanged()
 	})
-	m.unsubEvents = append(m.unsubEvents, unsubChg, unsubCfg)
+	unsubRelock := uistore.Subscribe(m.host.Events(), func(host.PrivacyRelockEvent) { m.relockHistory() })
+	m.unsubEvents = append(m.unsubEvents, unsubChg, unsubCfg, unsubRelock)
 }
 
 func (m *Controller) shutdown() {
 	m.shutDown = true
+	m.stopAppUpdater()
 	m.stopChangeLogsReload()
 	m.stopLogSubscription()
 	for _, fn := range m.unsubEvents {
@@ -381,6 +439,42 @@ func (m *Controller) shutdown() {
 // Telemetry 返回模块托管的脱敏热力采集器（可能为 nil）
 func (m *Controller) Telemetry() *telemetry.Collector {
 	return m.telemetry
+}
+
+func (m *Controller) privacyMask() bool {
+	return host.PrivacyMaskEnabled(m.host)
+}
+
+func (m *Controller) togglePrivacyMask() {
+	host.TogglePrivacyMask(m.host)
+}
+
+func (m *Controller) maskPath(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskPath(raw)
+}
+
+func (m *Controller) maskEnvLabel(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskEnvLabel(raw)
+}
+
+func (m *Controller) maskFreeText(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskFreeText(privacy.MaskPath(raw))
+}
+
+func (m *Controller) maskConfigText(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.RedactConfigText(raw)
 }
 
 // OpenDrawer 打开右侧设置抽屉
@@ -595,7 +689,12 @@ func (f *SettingsFeature) OnLeave() {
 	}
 }
 
-func (f *SettingsFeature) BeforeQuit(sessionEnding bool) *host.QuitBlocker { return nil }
+func (f *SettingsFeature) BeforeQuit(sessionEnding bool) *host.QuitBlocker {
+	if f.ctrl == nil {
+		return nil
+	}
+	return f.ctrl.QuitBlockerForUpdate()
+}
 
 func (f *SettingsFeature) Shutdown(ctx context.Context) error {
 	if f.ctrl != nil {
@@ -638,6 +737,21 @@ func (f *SettingsFeature) Commands() []host.CommandAction {
 			Execute: func() {
 				if f.ctrl != nil {
 					f.ctrl.ToggleDrawer()
+				}
+			},
+		},
+		{
+			ID:       "settings.check_updates",
+			Category: "action",
+			Title:    i18n.T("t_settings_updater_cmd_title"),
+			Subtitle: i18n.T("t_settings_updater_cmd_desc"),
+			Keywords: "update upgrade check version release download restart",
+			Icon:     uikit.IconDownload,
+			Priority: 58,
+			Execute: func() {
+				if f.ctrl != nil {
+					f.ctrl.OpenUpdateModal()
+					f.ctrl.CheckNow(true)
 				}
 			},
 		},
@@ -698,6 +812,13 @@ func (f *SettingsFeature) Commands() []host.CommandAction {
 			},
 		},
 	}
+}
+
+func (f *SettingsFeature) AwakeActivityReason() (bool, string) {
+	if f.ctrl == nil {
+		return false, ""
+	}
+	return f.ctrl.AwakeActivityReason()
 }
 
 func (f *SettingsFeature) LoadDemoData() {
@@ -773,7 +894,30 @@ func (f *HistoryFeature) OnEnter() {
 	}
 }
 
-func (f *HistoryFeature) OnLeave() {}
+func (f *HistoryFeature) OnLeave() {
+	if f.ctrl != nil {
+		f.ctrl.relockHistory()
+	}
+}
+
+func (m *Controller) relockHistory() {
+	m.historyRevealKey = ""
+	m.historySummaryRecID, m.historySummaryText, m.historySummaryEditor = "", "", nil
+	m.historyRelock.Bump()
+}
+
+func (f *HistoryFeature) OnRoute(payload any) {
+	if f.ctrl == nil || payload == nil {
+		return
+	}
+	if cat, ok := payload.(string); ok {
+		cat = strings.TrimSpace(cat)
+		if cat != "" {
+			f.ctrl.historyFilter = cat
+			f.ctrl.historyRev.Bump()
+		}
+	}
+}
 
 func (f *HistoryFeature) BeforeQuit(sessionEnding bool) *host.QuitBlocker { return nil }
 
@@ -926,12 +1070,14 @@ func (f *HeatmapFeature) RefreshDemoLocalizedData() {}
 
 // 编译期接口契约守卫
 var (
-	_ host.Feature         = (*SettingsFeature)(nil)
-	_ host.OverlayProvider = (*SettingsFeature)(nil)
-	_ host.LifecycleHook   = (*SettingsFeature)(nil)
-	_ host.RouteReceiver   = (*SettingsFeature)(nil)
-	_ host.CommandProvider = (*SettingsFeature)(nil)
-	_ host.DemoLoader      = (*SettingsFeature)(nil)
+	_ host.Feature               = (*SettingsFeature)(nil)
+	_ host.OverlayProvider       = (*SettingsFeature)(nil)
+	_ host.LifecycleHook         = (*SettingsFeature)(nil)
+	_ host.RouteReceiver         = (*SettingsFeature)(nil)
+	_ host.CommandProvider       = (*SettingsFeature)(nil)
+	_ host.DemoLoader            = (*SettingsFeature)(nil)
+	_ host.AwakeActivityProvider = (*SettingsFeature)(nil)
+	_ host.AppUpdaterPort        = (*Controller)(nil)
 
 	_ host.Feature         = (*HistoryFeature)(nil)
 	_ host.LifecycleHook   = (*HistoryFeature)(nil)

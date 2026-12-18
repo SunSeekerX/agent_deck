@@ -3,10 +3,12 @@ package ui
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	envscan "agent_deck/internal/core/env"
+	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/telemetry"
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
@@ -18,13 +20,14 @@ import (
 
 type sidebarTreeRowKind uint8
 
+const sidebarTreeRowHeight = 24
+
 const (
 	sidebarRowRoot sidebarTreeRowKind = iota
 	sidebarRowFolderTerms
 	sidebarRowDir
 	sidebarRowDirTerms
 	sidebarRowFile
-	sidebarRowLoadMore
 	sidebarRowStatus
 )
 
@@ -39,13 +42,13 @@ type sidebarTreeRow struct {
 	Depth        int
 	ParentRow    int
 	Expanded     bool
-	Remaining    int
 	StatusText   string
 	StatusDanger bool
 	TermKey      string
 }
 
 type sidebarStickyItem struct {
+	Key      string
 	RowIdx   int
 	FolderID string
 	RootPath string
@@ -65,9 +68,13 @@ type sidebarTreeRowsCache struct {
 	compactFolders  bool
 	dirCacheGen     uint64
 	treeRevision    uint64
+	workspaceRev    uint64
 	termExpandSig   uint64
+	watchDirs       map[string]map[string]bool
 	rows            []sidebarTreeRow
 	indexByFolderID map[string]int
+	indexByKey      map[string]int
+	hasTermRows     bool
 }
 
 func (m *Module) computeExpandedTermsSig(folderTerms map[string][]*embeddedTermSession, dirTerms map[string][]*embeddedTermSession) uint64 {
@@ -391,12 +398,14 @@ func (m *Module) ensureSidebarTreeRows(
 		cache.compactFolders == !m.codeWS.Data.DisableCompactFolders &&
 		cache.dirCacheGen == m.codeWS.DirCacheGen &&
 		cache.treeRevision == m.codeWS.TreeRevision &&
+		cache.workspaceRev == m.codeWS.WorkspaceRevision &&
 		cache.termExpandSig == termSig {
 		return cache.rows, cache.indexByFolderID
 	}
 
 	indexByID := make(map[string]int, len(folders))
 	rows := make([]sidebarTreeRow, 0, len(folders)*2)
+	watchDirs := make(map[string]map[string]bool)
 	expFolderTerms := m.ensureExpandedFolderTermsMap()
 	expDirTerms := m.ensureExpandedDirTermsMap()
 
@@ -404,6 +413,11 @@ func (m *Module) ensureSidebarTreeRows(
 	appendDirChildren = func(folder codews.WorkspaceFolder, folderIdx int, dirPath string, depth, parentRow int) {
 		if depth > 40 {
 			return
+		}
+		if !codews.IsRemoteSSHURI(folder.Path) && !codews.IsRemoteSSHURI(dirPath) {
+			if mDir := watchDirs[folder.Path]; mDir != nil {
+				mDir[dirPath] = true
+			}
 		}
 		if errMsg := m.codeWS.DirErrors[dirPath]; errMsg != "" {
 			rows = append(rows, sidebarTreeRow{
@@ -422,7 +436,7 @@ func (m *Module) ensureSidebarTreeRows(
 		entries, loaded := m.codeWS.DirCache[dirPath]
 		if !loaded {
 			m.ensureDirLoaded(dirPath)
-			if m.codeWS.DirLoading[dirPath] {
+			if _, loading := m.codeWS.DirLoading[dirPath]; loading {
 				rows = append(rows, sidebarTreeRow{
 					Key:        "s:" + folder.ID + ":" + dirPath,
 					Kind:       sidebarRowStatus,
@@ -439,31 +453,25 @@ func (m *Module) ensureSidebarTreeRows(
 		if len(entries) == 0 {
 			return
 		}
-		visible := make([]codews.DirEntry, 0, len(entries))
+		// 单层目录已经在后台排序完毕。整层进入虚拟列表，滚动时只构建视口内的行。
+		rows = slices.Grow(rows, len(entries))
 		for _, ent := range entries {
-			if strings.EqualFold(ent.Name, ".git") {
-				if !m.codeWS.Data.ShowHiddenFiles || !m.codeWS.Data.ShowGitDir {
-					continue
-				}
-			} else if ent.Hidden && !m.codeWS.Data.ShowHiddenFiles {
+			if !m.treeEntryVisible(ent) {
 				continue
 			}
-			visible = append(visible, ent)
-		}
-		if len(visible) == 0 {
-			return
-		}
-		limit := 120
-		if custom := m.codeWS.DirDisplayLimit[dirPath]; custom > limit {
-			limit = custom
-		}
-		if limit > len(visible) {
-			limit = len(visible)
-		}
-		for i := 0; i < limit; i++ {
-			ent := visible[i]
 			if ent.IsDir {
 				dispName, leafEnt, exp := m.resolveCompactDirChain(folder.ID, folder.Path, ent)
+				// A compact row also depends on the intermediate directories (local folders only; SSH roots are never watched, #2).
+				if !codews.IsRemoteSSHURI(folder.Path) && watchDirs[folder.Path] != nil {
+					for d := leafEnt.Path; d != ent.Path; {
+						parent := filepath.Dir(d)
+						if parent == d {
+							break
+						}
+						watchDirs[folder.Path][parent] = true
+						d = parent
+					}
+				}
 				leafEnt.Name = dispName
 				dtKey := sidebarDirTermKey(folder.ID, leafEnt.Path)
 				rowIdx := len(rows)
@@ -502,22 +510,10 @@ func (m *Module) ensureSidebarTreeRows(
 				Kind:      sidebarRowFile,
 				FolderIdx: folderIdx,
 				Folder:    folder,
-				DirPath:   filepath.Dir(ent.Path),
+				DirPath:   dirPath,
 				Entry:     ent,
 				Depth:     depth,
 				ParentRow: parentRow,
-			})
-		}
-		if remaining := len(visible) - limit; remaining > 0 {
-			rows = append(rows, sidebarTreeRow{
-				Key:       "m:" + folder.ID + ":" + dirPath,
-				Kind:      sidebarRowLoadMore,
-				FolderIdx: folderIdx,
-				Folder:    folder,
-				DirPath:   dirPath,
-				Depth:     depth,
-				ParentRow: parentRow,
-				Remaining: remaining,
 			})
 		}
 	}
@@ -548,6 +544,9 @@ func (m *Module) ensureSidebarTreeRows(
 			})
 		}
 		if exp {
+			if !codews.IsRemoteSSHURI(f.Path) {
+				watchDirs[f.Path] = make(map[string]bool)
+			}
 			appendDirChildren(f, idx, f.Path, 1, rootRowIdx)
 		}
 	}
@@ -561,9 +560,20 @@ func (m *Module) ensureSidebarTreeRows(
 	cache.compactFolders = !m.codeWS.Data.DisableCompactFolders
 	cache.dirCacheGen = m.codeWS.DirCacheGen
 	cache.treeRevision = m.codeWS.TreeRevision
+	cache.workspaceRev = m.codeWS.WorkspaceRevision
 	cache.termExpandSig = termSig
+	cache.watchDirs = watchDirs
 	cache.rows = rows
 	cache.indexByFolderID = indexByID
+	cache.indexByKey = make(map[string]int, len(rows))
+	cache.hasTermRows = false
+	for i := range rows {
+		cache.indexByKey[rows[i].Key] = i
+		if rows[i].Kind == sidebarRowFolderTerms || rows[i].Kind == sidebarRowDirTerms {
+			cache.hasTermRows = true
+		}
+	}
+	m.reconcileTreeSelection()
 	return rows, indexByID
 }
 
@@ -603,11 +613,12 @@ func computeSidebarStickyChain(rows []sidebarTreeRow, firstVisible int, maxLevel
 				name = pr.Entry.Name
 			}
 			rev = append(rev, sidebarStickyItem{
+				Key:      pr.Key,
 				RowIdx:   pIdx,
 				FolderID: pr.Folder.ID,
 				RootPath: pr.Folder.Path,
 				DirPath:  pr.DirPath,
-				Name:     name,
+				Name:     uikit.DisplayFileName(name),
 				Depth:    pr.Depth,
 				IsRoot:   pr.Kind == sidebarRowRoot,
 			})
@@ -660,13 +671,28 @@ func (m *Module) renderVirtualizedWorkspaceTree(
 		var treeList *ui.ListElement[sidebarTreeRow, string]
 
 		// 外层裁剪容器：底层全高虚拟化 ui.List，顶层按需悬浮叠加 VS Code 风格 Tree Sticky Scroll（不挤压列表高度、零振荡）
-		ui.Box().Key("cws-tree-stage").Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Overflow(style.Clip)).Children(func() {
+		stage := ui.Box().Key("cws-tree-stage").Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Overflow(style.Clip))
+		cancelReveal := func() {
+			m.codeWS.treeRevealGeneration++
+			m.codeWS.PendingRevealPath = ""
+			m.codeWS.PendingRevealIfOffscreen = false
+		}
+		stage.OnScroll(func(ev ui.ScrollEvent) bool {
+			if ev.DY != 0 {
+				cancelReveal()
+			}
+			return false // 保留列表原生滚轮惯性和触控板精细滚动。
+		})
+		stage.Children(func() {
 			type sidebarRowRenderSig struct {
 				activeFolder  bool
 				hasActiveSub  bool
 				activeDir     bool
 				activeScope   bool
 				activeFile    bool
+				selectedRow   bool
+				extended      bool
+				selectionEnd  bool
 				expanded      bool
 				termsExpanded bool
 				termCount     int
@@ -676,6 +702,7 @@ func (m *Module) renderVirtualizedWorkspaceTree(
 				explicitScope bool
 				gitChanged    int
 				gitBranch     string
+				gitCode       string
 				treeRev       uint64
 				dirGen        uint64
 				termHash      uint64
@@ -701,14 +728,51 @@ func (m *Module) renderVirtualizedWorkspaceTree(
 				return h
 			}
 
-			treeList = ui.List(func() []sidebarTreeRow {
+			rowsMemo := ui.NewMemoFunc(func() []sidebarTreeRow {
 				m.sidebarRev.Track()
 				_ = m.termRev.Get()
 				curFolders := m.sortedCodeFolders()
 				curFT, curFR, curDT, curDR = m.aggregateSidebarDirSessions(curFolders)
 				curRows, curIndexByID = m.ensureSidebarTreeRows(curFolders, curFT, curDT)
 				return curRows
-			}, func(r sidebarTreeRow) string {
+			}, func(a, b []sidebarTreeRow) bool {
+				if len(a) != len(b) {
+					return false
+				}
+				if len(a) == 0 {
+					return true
+				}
+				return &a[0] == &b[0]
+			})
+			if !m.isDemo() && (!m.disableDesktop() || m.shouldRunWorkspaceIOAsync()) {
+				c := ui.Current()
+				hidden, active := c.WindowHidden(), c.WindowActive()
+				wasActive := active.Peek()
+				ui.Effect(func() {
+					if hidden.Get() {
+						m.stopSidebarWatches()
+						return
+					}
+					_ = rowsMemo.Get()
+					focused := active.Get()
+					// The shell can mount this view before AttachWindow.
+					if !m.shouldRunWorkspaceIOAsync() {
+						return
+					}
+					m.syncSidebarWatches(m.codeWS.treeRowsCache.watchDirs)
+					if focused && !wasActive {
+						for _, w := range m.treeWatches {
+							// UNC providers can miss changes made outside Windows.
+							if w.unavailable || strings.HasPrefix(w.root, "\\\\") {
+								m.sidebarDirectoriesChanged(w, nil)
+							}
+						}
+					}
+					wasActive = focused
+				})
+				ui.OnCleanup(m.stopSidebarWatches)
+			}
+			treeList = ui.List(rowsMemo, func(r sidebarTreeRow) string {
 				return r.Key
 			}, func(row sidebarTreeRow, _ ui.ListRow) {
 				rowCopy := row
@@ -718,10 +782,13 @@ func (m *Module) renderVirtualizedWorkspaceTree(
 					_ = m.gitRev.Get()
 					_ = m.editorRev.Get()
 					sig := sidebarRowRenderSig{
-						expanded: rowCopy.Expanded,
-						pinned:   rowCopy.Folder.Pinned,
-						treeRev:  m.codeWS.TreeRevision,
-						dirGen:   m.codeWS.DirCacheGen,
+						expanded:     rowCopy.Expanded,
+						pinned:       rowCopy.Folder.Pinned,
+						treeRev:      m.codeWS.TreeRevision,
+						dirGen:       m.codeWS.DirCacheGen,
+						selectedRow:  m.treeRowSelected(rowCopy),
+						extended:     m.codeWS.treeSelection.keys != nil,
+						selectionEnd: m.codeWS.treeSelection.focus == rowCopy.Key,
 					}
 					activeFolderID := m.codeWS.Data.ActiveFolderID
 					sig.activeFolder = rowCopy.Folder.ID == activeFolderID
@@ -750,13 +817,14 @@ func (m *Module) renderVirtualizedWorkspaceTree(
 						sig.runCount = lookupSidebarDirRun(curDR, rowCopy.DirPath)
 						if ge := m.cachedGitStatus(m.effectiveGitRootForPath(rowCopy.Folder.Path, rowCopy.Entry.Path)); ge != nil {
 							sig.gitChanged = ge.ChangedCount
+							sig.gitCode, _ = m.workspaceDirGitBadgeWithEntry(ge, rowCopy.Entry.Path)
 						}
 					case sidebarRowDirTerms:
 						sig.termHash = hashRowTerms(lookupSidebarDirTerms(curDT, rowCopy.DirPath))
 					case sidebarRowFile:
 						sig.activeFile = equalPath(m.codeWS.ActiveTabPath, rowCopy.Entry.Path)
 						if ge := m.cachedGitStatus(m.effectiveGitRootForPath(rowCopy.Folder.Path, rowCopy.Entry.Path)); ge != nil {
-							sig.gitChanged = ge.ChangedCount
+							sig.gitCode, _ = m.workspaceFileGitBadgeWithEntry(ge, rowCopy.Entry.Path)
 						}
 					}
 					return sig
@@ -776,57 +844,91 @@ func (m *Module) renderVirtualizedWorkspaceTree(
 						m.renderSidebarDirTerminalSublist(p, rowCopy.Folder, rowCopy.DirPath, "d-"+rowCopy.TermKey, leftMargin, false, lookupSidebarDirTerms(curDT, rowCopy.DirPath))
 					case sidebarRowFile:
 						m.renderVirtualizedFileRow(p, rowCopy, activeFolderID, activeWorkDir)
-					case sidebarRowLoadMore:
-						m.renderVirtualizedLoadMoreRow(p, rowCopy)
 					case sidebarRowStatus:
 						m.renderVirtualizedStatusRow(p, rowCopy)
 					}
 				})
 			})
-			treeList.TrackScroll(treeScroll)
+			treeList.EstimatedRowHeight(sidebarTreeRowHeight).TrackScroll(treeScroll)
+			// 文件、目录和占位行等高，避免高速滚动时已测行均值不断修正整个列表的滚距。
+			// 只有展开行内终端面板时才需要实测高度。
+			ui.Effect(func() {
+				_ = rowsMemo.Get()
+				if m.codeWS.treeRowsCache.hasTermRows {
+					treeList.RowHeight(0)
+				} else {
+					treeList.RowHeight(sidebarTreeRowHeight)
+				}
+			})
 			treeList.Key("cws-tree-list").
 				Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(2, 6, 12, 6))
 
-			// Auto-scroll to revealed file/directory once its ancestor chain is loaded in curRows.
+			// 定位等待祖先加载。用户主动滚动或定位到其他行时，旧请求立即失效。
 			ui.Effect(func() {
 				m.sidebarRev.Track()
+				curRows = rowsMemo.Get()
 				target := strings.TrimSpace(m.codeWS.PendingRevealPath)
 				if target == "" || treeList == nil || !treeList.Valid() {
 					return
 				}
-				for idx, r := range curRows {
-					match := false
-					switch r.Kind {
-					case sidebarRowFile:
-						match = equalPath(r.Entry.Path, target)
-					case sidebarRowDir:
-						match = equalPath(r.DirPath, target)
-					case sidebarRowRoot:
-						match = equalPath(r.Folder.Path, target)
-					}
-					if match {
-						m.codeWS.PendingRevealPath = ""
-						rowIdx := idx
-						if cur := ui.Current(); cur != nil {
-							cur.After(0, func() {
-								if treeList != nil && treeList.Valid() {
-									treeList.ScrollTo(rowIdx, style.Center)
-								}
-							})
-						} else {
-							treeList.ScrollTo(rowIdx, style.Center)
+				rowIdx, ok := m.codeWS.treeRowsCache.indexByKey[m.codeWS.treeSelection.focus]
+				if !ok {
+					// 外部定位的路径可能大小写不同，或由异步粘贴产生，尚未绑定行键。
+					rowIdx = -1
+					for i := range curRows {
+						if path, _ := sidebarTreeRowTarget(curRows[i]); equalPath(path, target) {
+							rowIdx = i
+							break
 						}
-						break
 					}
+					if rowIdx < 0 {
+						return
+					}
+					m.codeWS.treeSelection.focus = curRows[rowIdx].Key
+					m.codeWS.treeSelection.anchor = curRows[rowIdx].Key
 				}
+				key := curRows[rowIdx].Key
+				onlyIfOffscreen := m.codeWS.PendingRevealIfOffscreen
+				cancelReveal()
+				gen := m.codeWS.treeRevealGeneration
+				ui.Current().After(0, func() {
+					if gen != m.codeWS.treeRevealGeneration || !treeList.Valid() {
+						return
+					}
+					idx, ok := m.codeWS.treeRowsCache.indexByKey[key]
+					if !ok {
+						return
+					}
+					if onlyIfOffscreen {
+						first, last := treeList.Visible()
+						sticky := len(m.codeWS.TreeStickyCache)
+						if idx >= first+sticky && idx < last {
+							return
+						}
+						if sticky == 0 || idx >= first+sticky {
+							treeList.ScrollTo(idx, 0)
+							return
+						}
+					}
+					treeList.ScrollTo(idx, style.Center)
+				})
 			})
 
 			// 读取可见首行计算 Sticky Scroll 祖先路径（悬浮叠放，避让右侧 8px 滚动条）
-			ui.DynamicOn(func() string {
+			stickyParent := ui.NewMemo(func() int {
 				_ = treeScroll.Y()
+				rows := rowsMemo.Get()
+				first, _ := treeList.Visible()
+				if first <= 0 || first >= len(rows) {
+					return -1
+				}
+				return rows[first].ParentRow
+			})
+			ui.DynamicOn(func() string {
 				m.sidebarRev.Track()
 				_ = m.termRev.Get()
-				if treeList == nil || !treeList.Valid() {
+				if stickyParent.Get() < 0 {
+					m.codeWS.TreeStickyCache = nil
 					return ""
 				}
 				firstVis, _ := treeList.Visible()
@@ -850,10 +952,12 @@ func (m *Module) renderVirtualizedWorkspaceTree(
 				if key == "" || len(m.codeWS.TreeStickyCache) == 0 {
 					return
 				}
-				m.renderSidebarStickyOverlay(p, m.codeWS.TreeStickyCache, curFT, curFR, curDT, curDR, func(rowIdx int, align style.Alignment) {
-					if treeList != nil && treeList.Valid() {
-						treeList.ScrollTo(rowIdx, align)
+				m.renderSidebarStickyOverlay(p, m.codeWS.TreeStickyCache, curFT, curFR, curDT, curDR, treeList, func(ev ui.ScrollEvent) bool {
+					if ev.DY == 0 || ev.Mods != 0 {
+						return false
 					}
+					cancelReveal()
+					return treeList.ScrollBy(ev.DY)
 				})
 			})
 		})
@@ -867,9 +971,10 @@ func (m *Module) renderSidebarStickyOverlay(
 	folderRun map[string]int,
 	dirTerms map[string][]*embeddedTermSession,
 	dirRun map[string]int,
-	scrollTo func(rowIdx int, align style.Alignment),
+	treeList *ui.ListElement[sidebarTreeRow, string],
+	forwardWheel func(ui.ScrollEvent) bool,
 ) {
-	ui.Column().Key("cws-tree-sticky").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(8), style.ZIndex(12), style.Background(p.Rail), style.BorderColor(p.NavDivider), style.Shadow(style.BoxShadow{X: 0, Y: 3, Blur: 10, Spread: 0, Color: p.ShadowCard}), style.Padding(1, 6, 2, 6), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+	ui.Column().Key("cws-tree-sticky").OnScroll(forwardWheel).Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(8), style.ZIndex(12), style.Background(p.Rail), style.BorderColor(p.NavDivider), style.Shadow(style.BoxShadow{X: 0, Y: 3, Blur: 10, Spread: 0, Color: p.ShadowCard}), style.Padding(1, 6, 2, 6), style.BorderWidth(0, 0, 1, 0)).Children(func() {
 		for idx, item := range chain {
 			itCopy := item
 			indent := float32(min(itCopy.Depth, 8)*10 + 6)
@@ -893,9 +998,7 @@ func (m *Module) renderSidebarStickyOverlay(
 				})
 				chevBtn.OnClick(uikit.Action(func() {
 					m.setWorkspaceDirExpanded(itCopy.FolderID, itCopy.RootPath, itCopy.DirPath, false)
-					if scrollTo != nil {
-						scrollTo(itCopy.RowIdx, style.Start)
-					}
+					treeList.ScrollTo(itCopy.RowIdx, style.Start)
 				}))
 				m.renderFolderIcon(p, itCopy.Name, itCopy.IsRoot, true, 13)
 				fw := 600
@@ -927,21 +1030,44 @@ func (m *Module) renderSidebarStickyOverlay(
 				}
 			})
 			row.OnClick(uikit.Action(func() {
+				if m.handleModifiedTreeClick(itCopy.Key) {
+					return
+				}
+				m.selectSingleTreePath(itCopy.Key, itCopy.DirPath, true)
+				m.focusSidebarTree()
 				if itCopy.IsRoot {
 					m.codeWS.Data.ActiveFolderID = itCopy.FolderID
 					m.codeWS.Data.ActiveSubDir = ""
 					m.syncDockActiveTargetForCurrentFolder()
 					m.bumpFolderSelection()
-					if scrollTo != nil {
-						scrollTo(itCopy.RowIdx, style.Start)
-					}
+					treeList.ScrollTo(itCopy.RowIdx, style.Start)
 				} else {
 					m.setActiveSubDir(itCopy.FolderID, itCopy.DirPath)
-					if scrollTo != nil {
-						scrollTo(itCopy.RowIdx, style.Center)
-					}
+					treeList.ScrollTo(itCopy.RowIdx, style.Center)
 				}
 			}))
+			row.ContextMenu(func(menu *ui.Menu) {
+				if m.appendTreeSelectionMenu(menu, itCopy.Key) {
+					return
+				}
+				menu.Item(i18n.T("t_codews_menu_new_file")).Icon(uikit.MenuIconForSVG(uikit.IconFilePlus)).OnClick(uikit.Action(func() {
+					m.OpenTreeNewFileModal(itCopy.DirPath)
+				}))
+				menu.Item(i18n.T("t_codews_menu_new_folder")).Icon(uikit.MenuIconForSVG(uikit.IconFolderPlus)).OnClick(uikit.Action(func() {
+					m.OpenTreeNewFolderModal(itCopy.DirPath)
+				}))
+				m.appendTreePasteMenuItems(menu, itCopy.DirPath)
+				menu.Separator()
+				menu.Item(i18n.T("t_codews_menu_reveal_dir")).Icon(uikit.MenuIconForSVG(uikit.IconFolderOpen)).OnClick(uikit.Action(func() {
+					m.RevealTreeEntryInExplorer(itCopy.DirPath)
+				}))
+				menu.Item(i18n.T("t_codews_tree_menu_copy")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).Shortcut(ui.Cmd, ui.KeyC).OnClick(uikit.Action(func() {
+					m.CopyTreeEntryToInternalClipboard(itCopy.DirPath)
+				}))
+				menu.Item(i18n.T("t_codews_menu_copy_abs_path")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).Shortcut(ui.Shift|ui.Alt, ui.KeyC).OnClick(uikit.Action(func() {
+					m.CopyTreeEntryPath(itCopy.RootPath, itCopy.DirPath, false)
+				}))
+			})
 		}
 	})
 }
@@ -1011,28 +1137,36 @@ func (m *Module) renderVirtualizedRootRow(
 	curIdx := row.FolderIdx
 	isActive := f.ID == m.codeWS.Data.ActiveFolderID
 	hasActiveSub := isActive && m.activeWorkingDirRel() != ""
+	isSelectedRow := m.treeRowSelected(row)
+	selectedBG, selectedBorder := m.treeSelectionColors(p, row.Key)
+	showActive := isActive && m.codeWS.treeSelection.keys == nil
 	expanded := row.Expanded
 	folderTermsExpanded := m.ensureExpandedFolderTermsMap()[f.ID]
 	isContainer := m.isDirProjectContainer(f.Path)
 
 	dragging := ui.NewSignal(false)
 	hovered := ui.NewSignal(false)
+	extFileDragOver := ui.NewSignal(false)
 	dragInsert := ui.NewSignal(0) // 0=none, -1=top, 1=bottom
 
 	// 统一固定 1px Border 占位，彻底消除选中切换时的像素高度抖动；拖拽插入线通过 Draw 叠加，零流式占位高度
+	displayName := uikit.DisplayFileName(f.Name)
 	btn := ui.ButtonBase().Key("cws-root-"+f.ID).Style(
-		style.Width(style.Fill), style.Height(26), style.Padding(0, 7), style.Radius(5),
+		style.Width(style.Fill), style.Height(sidebarTreeRowHeight), style.Padding(0, 7), style.Radius(5),
 		style.Justify(style.Start), style.Align(style.Center), style.Gap(5),
 		style.Cursor(style.CursorPointer),
 		style.BorderWidth(1),
 		style.Background(func() style.Color {
+			if extFileDragOver.Get() {
+				return p.AccentSoft
+			}
 			if dragging.Get() {
 				return p.NavHoverBg.Alpha(0.45)
 			}
-			if isActive && !hasActiveSub {
-				return p.NavActiveBg
+			if isSelectedRow || (showActive && !hasActiveSub) {
+				return selectedBG
 			}
-			if hasActiveSub {
+			if showActive && hasActiveSub {
 				return p.NavActiveBg.Alpha(0.42)
 			}
 			if hovered.Get() {
@@ -1041,19 +1175,31 @@ func (m *Module) renderVirtualizedRootRow(
 			return style.Transparent
 		}),
 		style.BorderColor(func() style.Color {
+			if extFileDragOver.Get() {
+				return p.Accent
+			}
 			if dragging.Get() {
 				return p.AccentBorder
 			}
-			if isActive && !hasActiveSub {
-				return p.NavActiveBorder
+			if isSelectedRow || (showActive && !hasActiveSub) {
+				return selectedBorder
 			}
-			if hasActiveSub {
+			if showActive && hasActiveSub {
 				return p.NavActiveBorder.Alpha(0.55)
 			}
 			return style.Transparent
 		}),
-	).Label(f.Name)
+	).Label(displayName)
 	btn.OnHover(hovered.Set)
+	btn.OnFileDragOver(extFileDragOver.Set)
+	btn.OnFileDrop(func(dropped []string) {
+		extFileDragOver.Set(false)
+		if len(dropped) > 0 {
+			uikit.Action(func() {
+				m.handleTreeFolderRowFileDrop(f.Path, true, dropped)
+			})()
+		}
+	})
 
 	if !m.workspaceChangesBlocked() {
 		btn.Drag(workspaceFolderDrag{ID: f.ID}).OnDragging(dragging.Set)
@@ -1093,7 +1239,7 @@ func (m *Module) renderVirtualizedRootRow(
 			return
 		}
 		uikit.Action(func() {
-			m.MoveTreeEntryToDir(src.Path, f.Path)
+			m.moveDraggedTreeEntries(src, f.Path)
 		})()
 	})
 
@@ -1127,7 +1273,10 @@ func (m *Module) renderVirtualizedRootRow(
 			ui.Icon(uikit.IconPin).Style(uikit.SizeAttr(10, 10), style.TextColor(p.NavActiveAccent), style.NoShrink(true))
 		}
 
-		ui.Text(f.Name).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(fw))), style.TextColor(fg), style.Grow(1), style.SingleLine(true))
+		ui.Text(displayName).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(fw))), style.TextColor(fg), style.Grow(1), style.SingleLine(true))
+		if f.Source == "ssh" || codews.IsRemoteSSHURI(f.Path) {
+			uikit.RenderTinyTag(p, p.CyanSoft, p.Cyan, "SSH")
+		}
 		if isContainer && (expanded || m.codeWS.Data.ContainerFolders[codews.PathKey(f.Path)]) {
 			uikit.RenderTinyTag(p, p.SurfaceSub, p.NavTextMuted, i18n.T("t_codews_container_badge_short"))
 		}
@@ -1140,9 +1289,13 @@ func (m *Module) renderVirtualizedRootRow(
 	})
 
 	btn.OnClick(uikit.Action(func() {
+		if m.handleModifiedTreeClick(row.Key) {
+			return
+		}
 		m.codeWS.Data.ActiveFolderID = f.ID
 		m.codeWS.Data.ActiveSubDir = ""
-		m.codeWS.LastTreeDir = f.Path
+		m.selectSingleTreePath(row.Key, f.Path, true)
+		m.focusSidebarTree()
 		m.ensureDirMetaLoaded(f.Path)
 		m.syncDockActiveTargetForCurrentFolder()
 		// 更新最近打开时间用于持久化，但不破坏当前已锚定排序顺序（防止 Recent 模式下点击即飞顶）
@@ -1160,6 +1313,9 @@ func (m *Module) renderVirtualizedRootRow(
 	}))
 
 	btn.ContextMenu(func(menu *ui.Menu) {
+		if m.appendTreeSelectionMenu(menu, row.Key) {
+			return
+		}
 		blocked := m.workspaceChangesBlocked()
 		// 分区 1：新建文件 / 文件夹与剪贴板粘贴
 		menu.Item(i18n.T("t_codews_menu_new_file")).Icon(uikit.MenuIconForSVG(uikit.IconFilePlus)).OnClick(uikit.Action(func() {
@@ -1185,6 +1341,24 @@ func (m *Module) renderVirtualizedRootRow(
 		menu.Item(i18n.T("t_codews_tree_collapse_all")).Icon(uikit.MenuIconForSVG(uikit.IconArrowUp)).OnClick(uikit.Action(func() {
 			m.CollapseAllWorkspaceDirs()
 		}))
+		if m.host != nil {
+			if cmp, ok := host.LookupService[host.ComparePort](m.host.Services()); ok {
+				menu.Item(i18n.T("t_compare_ctx_select_left")).Icon(uikit.MenuIconForSVG(uikit.IconCompare)).OnClick(uikit.Action(func() {
+					cmp.SetPendingLeft(f.Path, "")
+				}))
+				if leftP, leftH := cmp.PendingLeft(); leftP != "" && !equalPath(leftP, f.Path) {
+					lp, lh := leftP, leftH
+					menu.Item(i18n.Tf("t_compare_ctx_compare_with_item", i18n.Args{"item": filepath.Base(lp)})).Icon(uikit.MenuIconForSVG(uikit.IconCompare)).IconColor(p.Accent).OnClick(uikit.Action(func() {
+						cmp.OpenCompare(host.CompareRoutePayload{
+							SessionKind: "folder",
+							Left:        lp,
+							LeftHostID:  lh,
+							Right:       f.Path,
+						})
+					}))
+				}
+			}
+		}
 
 		// 分区 3：终端坞打开（顶部 / 底部 + 自选终端与 Agent）与外部打开
 		menu.Separator()
@@ -1223,6 +1397,17 @@ func (m *Module) renderVirtualizedRootRow(
 				}))
 			}
 		}).Icon(uikit.MenuIconForSVG(uikit.IconLayers)).IconColor(p.Accent)
+		if f.Source == "ssh" || codews.IsRemoteSSHURI(f.Path) {
+			hid := f.HostID
+			if hid == "" {
+				hid, _, _ = codews.ParseRemoteSSHURI(f.Path)
+			}
+			if hid != "" {
+				menu.Item(i18n.T("t_codews_ssh_open_terminal")).Icon(uikit.MenuIconForSVG(uikit.IconTerminal)).IconColor(p.Cyan).OnClick(uikit.Action(func() {
+					m.OpenRemoteSSHTerminal(hid)
+				}))
+			}
+		}
 		menu.Item(i18n.T("t_codews_menu_open_vscode")).Icon(uikit.MenuIconForTool("vscode")).OnClick(uikit.Action(func() {
 			_ = registry.OpenInVSCode(registry.VSCodeOpenOptions{Path: f.Path})
 		}))
@@ -1239,29 +1424,30 @@ func (m *Module) renderVirtualizedRootRow(
 			m.OpenWorktreeManagerModal(f.Path)
 		}))
 
-		// 分区 5：路径复制与重命名
+		// 分区 5：复制、重命名与置顶排序
 		menu.Separator()
-		menu.Item(i18n.T("t_codews_menu_copy_abs_path")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(uikit.Action(func() {
+		menu.Item(i18n.T("t_codews_tree_menu_copy")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).Shortcut(ui.Cmd, ui.KeyC).OnClick(uikit.Action(func() {
+			m.CopyTreeEntryToInternalClipboard(f.Path)
+		}))
+		menu.Item(i18n.T("t_codews_menu_copy_abs_path")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).Shortcut(ui.Shift|ui.Alt, ui.KeyC).OnClick(uikit.Action(func() {
 			m.CopyTreeEntryPath(f.Path, f.Path, false)
 		}))
 		menu.Item(i18n.T("t_codews_menu_rename_alias")).Icon(uikit.MenuIconForSVG(uikit.IconEdit)).Disabled(blocked).OnClick(uikit.Action(func() {
 			m.OpenRenameWorkspaceFolderModal(f.ID)
 		}))
-
-		// 分区 6：置顶与列表排序
-		menu.Separator()
-		pinLbl := i18n.T("t_codews_menu_pin")
-		if f.Pinned {
-			pinLbl = i18n.T("t_codews_menu_unpin")
-		}
-		pinItem := menu.Item(pinLbl).Icon(uikit.MenuIconForSVG(uikit.IconPin)).Disabled(blocked)
-		if f.Pinned {
-			pinItem.IconColor(p.Accent)
-		}
-		pinItem.OnClick(uikit.Action(func() {
-			m.TogglePinWorkspaceFolder(f.ID)
-		}))
 		menu.Submenu(i18n.T("t_codews_btn_sort"), func(sub *ui.Menu) {
+			pinLbl := i18n.T("t_codews_menu_pin")
+			if f.Pinned {
+				pinLbl = i18n.T("t_codews_menu_unpin")
+			}
+			pinItem := sub.Item(pinLbl).Icon(uikit.MenuIconForSVG(uikit.IconPin)).Checked(f.Pinned).Disabled(blocked)
+			if f.Pinned {
+				pinItem.IconColor(p.Accent)
+			}
+			pinItem.OnClick(uikit.Action(func() {
+				m.TogglePinWorkspaceFolder(f.ID)
+			}))
+			sub.Separator()
 			sub.Item(i18n.T("t_codews_menu_move_up")).Icon(uikit.MenuIconForSVG(uikit.IconMoveUp)).Disabled(blocked).OnClick(uikit.Action(func() {
 				m.StepWorkspaceFolder(f.ID, -1)
 			}))
@@ -1277,10 +1463,14 @@ func (m *Module) renderVirtualizedRootRow(
 			}))
 		}).Icon(uikit.MenuIconForSVG(uikit.IconSliders)).Disabled(blocked)
 
-		// 分区 7：危险操作
+		// 分区 7：危险操作（从列表移除 vs 彻底删除项目磁盘文件夹）
+		isSSHRoot := f.Source == "ssh" || codews.IsRemoteSSHURI(f.Path)
 		menu.Separator()
-		menu.Item(i18n.T("t_codews_menu_remove_folder")).Icon(uikit.MenuIconForSVG(uikit.IconTrash)).Danger().Disabled(blocked).OnClick(uikit.Action(func() {
+		menu.Item(i18n.T("t_codews_menu_remove_folder")).Icon(uikit.MenuIconForSVG(uikit.IconClose)).Disabled(blocked).OnClick(uikit.Action(func() {
 			m.RemoveWorkspaceFolder(f.ID)
+		}))
+		menu.Item(i18n.T("t_codews_menu_delete_project_folder")).Icon(uikit.MenuIconForSVG(uikit.IconTrash)).Danger().Disabled(blocked || isSSHRoot).OnClick(uikit.Action(func() {
+			m.OpenDeleteWorkspaceProjectModal(f.ID)
 		}))
 	})
 }
@@ -1297,7 +1487,7 @@ func (m *Module) renderVirtualizedDirRow(
 	folderID := row.Folder.ID
 	rootPath := row.Folder.Path
 	indent := float32(min(row.Depth, 16)*12 + 8)
-	isSelectedSub := folderID == activeFolderID && equalPath(activeWorkDir, ent.Path) && !equalPath(rootPath, ent.Path)
+	isSelectedSub := m.treeRowSelected(row) || (m.codeWS.treeSelection.keys == nil && folderID == activeFolderID && equalPath(activeWorkDir, ent.Path) && !equalPath(rootPath, ent.Path))
 	isActiveTermScope := activeScope.Active && activeScope.IsSubDir && folderID == activeFolderID && equalPath(activeScope.Dir, ent.Path)
 	dirTermsExpanded := m.ensureExpandedDirTermsMap()[row.TermKey]
 	isExplicitScope := m.isDirExplicitTerminalScope(ent.Path)
@@ -1328,22 +1518,47 @@ func (m *Module) renderVirtualizedDirRow(
 	borderCol := style.Transparent
 	hoverAttr := style.Hover(style.Background(p.NavHoverBg))
 	if isSelectedSub {
-		bgCol = p.NavActiveBg
-		borderCol = p.NavActiveBorder
-		hoverAttr = style.Hover(style.Background(p.NavActiveBg))
-	} else if isActiveTermScope {
+		bgCol, borderCol = m.treeSelectionColors(p, row.Key)
+		hoverAttr = style.Hover(style.Background(bgCol))
+	} else if isActiveTermScope && m.codeWS.treeSelection.keys == nil {
 		bgCol = p.NavActiveBg.Alpha(0.5)
 		borderCol = p.NavActiveBorder.Alpha(0.55)
 		hoverAttr = style.Hover(style.Background(p.NavActiveBg.Alpha(0.5)))
 	}
+	extFileDragOver := ui.NewSignal(false)
 
+	displayName := uikit.DisplayFileName(ent.Name)
 	btn := ui.ButtonBase().Key("cws-d-"+folderID+"-"+ent.Path).Style(
-		style.Width(style.Fill), style.Height(24), style.Padding(0, 6, 0, indent),
+		style.Width(style.Fill), style.Height(sidebarTreeRowHeight), style.Padding(0, 6, 0, indent),
 		style.Radius(5), style.Justify(style.Start), style.Align(style.Center),
 		style.Gap(5), style.Cursor(style.CursorPointer),
-		style.Background(bgCol), style.BorderWidth(1), style.BorderColor(borderCol),
+		style.Background(func() style.Color {
+			if extFileDragOver.Get() {
+				return p.AccentSoft
+			}
+			return bgCol
+		}),
+		style.BorderWidth(1),
+		style.BorderColor(func() style.Color {
+			if extFileDragOver.Get() {
+				return p.Accent
+			}
+			return borderCol
+		}),
 		hoverAttr,
-	).Label(ent.Name)
+	).Label(displayName)
+	if displayName != ent.Name {
+		btn.Tooltip(displayName)
+	}
+	btn.OnFileDragOver(extFileDragOver.Set)
+	btn.OnFileDrop(func(dropped []string) {
+		extFileDragOver.Set(false)
+		if len(dropped) > 0 {
+			uikit.Action(func() {
+				m.handleTreeFolderRowFileDrop(ent.Path, false, dropped)
+			})()
+		}
+	})
 
 	activeGuideDepth := -1
 	if folderID == activeFolderID && activeWorkDir != "" && pathWithinDir(activeWorkDir, ent.Path) {
@@ -1381,7 +1596,7 @@ func (m *Module) renderVirtualizedDirRow(
 			m.renderFolderIcon(p, ent.Name, false, row.Expanded, 14)
 		}
 
-		ui.Text(ent.Name).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(dirFw))), style.TextColor(dirFg), style.Grow(1), style.SingleLine(true))
+		ui.Text(displayName).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(dirFw))), style.TextColor(dirFg), style.Grow(1), style.SingleLine(true))
 
 		if isSelectedSub && len(subTerms) == 0 {
 			ui.Box().Style(uikit.SizeAttr(5, 5), style.Radius(99), style.Background(p.NavActiveAccent), style.NoShrink(true))
@@ -1401,6 +1616,9 @@ func (m *Module) renderVirtualizedDirRow(
 	})
 
 	btn.ContextMenu(func(menu *ui.Menu) {
+		if m.appendTreeSelectionMenu(menu, row.Key) {
+			return
+		}
 		// 分区 1：新建文件 / 文件夹与剪贴板粘贴
 		menu.Item(i18n.T("t_codews_menu_new_file")).Icon(uikit.MenuIconForSVG(uikit.IconFilePlus)).OnClick(uikit.Action(func() {
 			m.OpenTreeNewFileModal(ent.Path)
@@ -1447,6 +1665,11 @@ func (m *Module) renderVirtualizedDirRow(
 				m.RequestCloseWorkspaceTerminalsForDir(folderID, ent.Path)
 			}))
 		}
+		if hid, _, ok := codews.ParseRemoteSSHURI(ent.Path); ok && hid != "" {
+			menu.Item(i18n.T("t_codews_ssh_open_terminal")).Icon(uikit.MenuIconForSVG(uikit.IconTerminal)).IconColor(p.Cyan).OnClick(uikit.Action(func() {
+				m.OpenRemoteSSHTerminal(hid)
+			}))
+		}
 		menu.Item(i18n.T("t_codews_menu_open_vscode")).Icon(uikit.MenuIconForTool("vscode")).OnClick(uikit.Action(func() {
 			_ = registry.OpenInVSCode(registry.VSCodeOpenOptions{Path: ent.Path})
 		}))
@@ -1456,10 +1679,10 @@ func (m *Module) renderVirtualizedDirRow(
 
 		// 分区 4：路径复制
 		menu.Separator()
-		menu.Item(i18n.T("t_codews_menu_copy_abs_path")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(uikit.Action(func() {
+		menu.Item(i18n.T("t_codews_menu_copy_abs_path")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).Shortcut(ui.Shift|ui.Alt, ui.KeyC).OnClick(uikit.Action(func() {
 			m.CopyTreeEntryPath(rootPath, ent.Path, false)
 		}))
-		menu.Item(i18n.T("t_codews_menu_copy_rel_path")).Icon(uikit.MenuIconForSVG(uikit.IconLink)).OnClick(uikit.Action(func() {
+		menu.Item(i18n.T("t_codews_menu_copy_rel_path")).Icon(uikit.MenuIconForSVG(uikit.IconLink)).Shortcut(ui.Cmd|ui.Shift|ui.Alt, ui.KeyC).OnClick(uikit.Action(func() {
 			m.CopyTreeEntryPath(rootPath, ent.Path, true)
 		}))
 
@@ -1488,15 +1711,14 @@ func (m *Module) renderVirtualizedDirRow(
 			return
 		}
 		uikit.Action(func() {
-			m.MoveTreeEntryToDir(src.Path, ent.Path)
+			m.moveDraggedTreeEntries(src, ent.Path)
 		})()
 	})
 	btn.OnClick(uikit.Action(func() {
-		m.codeWS.LastTreeDir = ent.Path
-		m.codeWS.TreeSelectedPath = ent.Path
-		m.codeWS.TreeSelectedIsDir = true
-		m.setActiveSubDir(folderID, ent.Path)
-		m.toggleWorkspaceDirExpandedInFolder(folderID, rootPath, ent.Path)
+		if m.handleModifiedTreeClick(row.Key) {
+			return
+		}
+		m.selectAndToggleWorkspaceSubDir(folderID, rootPath, ent.Path)
 	}))
 }
 
@@ -1510,6 +1732,7 @@ func (m *Module) renderVirtualizedFileRow(
 	rootPath := row.Folder.Path
 	indent := float32(min(row.Depth, 16)*12 + 8)
 	activeFile := equalPath(m.codeWS.ActiveTabPath, ent.Path)
+	isSelectedFile := m.treeRowSelected(row)
 
 	gitRoot := m.effectiveGitRootForPath(rootPath, ent.Path)
 	gitEntry := m.cachedGitStatus(gitRoot)
@@ -1529,19 +1752,26 @@ func (m *Module) renderVirtualizedFileRow(
 	bgCol := style.Transparent
 	borderCol := style.Transparent
 	hoverAttr := style.Hover(style.Background(p.NavHoverBg))
-	if activeFile {
-		bgCol = p.NavActiveBg
+	if isSelectedFile {
+		bgCol, borderCol = m.treeSelectionColors(p, row.Key)
+		hoverAttr = style.Hover(style.Background(bgCol))
+	} else if activeFile && m.codeWS.treeSelection.keys == nil {
+		bgCol = p.NavActiveBg.Alpha(0.75)
 		borderCol = p.NavActiveBorder.Alpha(0.55)
 		hoverAttr = style.Hover(style.Background(p.NavActiveBg))
 	}
 
+	displayName := uikit.DisplayFileName(ent.Name)
 	btn := ui.ButtonBase().Key("cws-f-"+folderID+"-"+ent.Path).Style(
-		style.Width(style.Fill), style.Height(24), style.Padding(0, 6, 0, indent+12),
+		style.Width(style.Fill), style.Height(sidebarTreeRowHeight), style.Padding(0, 6, 0, indent+12),
 		style.Radius(5), style.Justify(style.Start), style.Align(style.Center),
 		style.Gap(5), style.Cursor(style.CursorPointer),
 		style.Background(bgCol), style.BorderWidth(1), style.BorderColor(borderCol),
 		hoverAttr,
-	).Label(ent.Name)
+	).Label(displayName)
+	if displayName != ent.Name {
+		btn.Tooltip(displayName)
+	}
 
 	activeGuideDepth := -1
 	if folderID == activeFolderID && activeWorkDir != "" && pathWithinDir(ent.Path, activeWorkDir) {
@@ -1572,7 +1802,7 @@ func (m *Module) renderVirtualizedFileRow(
 			m.renderFileIcon(p, ent.Name, 14)
 		}
 
-		ui.Text(ent.Name).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(fw))), style.TextColor(fg), style.Grow(1), style.SingleLine(true))
+		ui.Text(displayName).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(fw))), style.TextColor(fg), style.Grow(1), style.SingleLine(true))
 		if gitCode != "" {
 			badgeCol := gitCol
 			if badgeCol == (style.Color{}) {
@@ -1583,6 +1813,9 @@ func (m *Module) renderVirtualizedFileRow(
 	})
 
 	btn.ContextMenu(func(menu *ui.Menu) {
+		if m.appendTreeSelectionMenu(menu, row.Key) {
+			return
+		}
 		parentDir := filepath.Dir(ent.Path)
 		menu.Item(i18n.T("t_codews_menu_new_file")).Icon(uikit.MenuIconForSVG(uikit.IconFilePlus)).OnClick(uikit.Action(func() {
 			m.OpenTreeNewFileModal(parentDir)
@@ -1593,6 +1826,16 @@ func (m *Module) renderVirtualizedFileRow(
 		m.appendTreePasteMenuItems(menu, parentDir)
 		menu.Separator()
 		m.appendWorkspaceDirDockMenus(menu, p, folderID, parentDir)
+		if hid, _, ok := codews.ParseRemoteSSHURI(ent.Path); ok && hid != "" {
+			menu.Item(i18n.T("t_codews_ssh_open_terminal")).Icon(uikit.MenuIconForSVG(uikit.IconTerminal)).IconColor(p.Cyan).OnClick(uikit.Action(func() {
+				m.OpenRemoteSSHTerminal(hid)
+			}))
+		}
+		if !ent.IsDir {
+			menu.Item(i18n.T("t_codews_lh_title")).Icon(uikit.MenuIconForSVG(uikit.IconHistory)).OnClick(uikit.Action(func() {
+				m.OpenLocalHistoryModal(ent.Path)
+			}))
+		}
 		menu.Item(i18n.T("t_codews_menu_open_vscode")).Icon(uikit.MenuIconForTool("vscode")).OnClick(uikit.Action(func() {
 			_ = registry.OpenInVSCode(registry.VSCodeOpenOptions{Path: ent.Path})
 		}))
@@ -1600,10 +1843,10 @@ func (m *Module) renderVirtualizedFileRow(
 			m.RevealTreeEntryInExplorer(ent.Path)
 		}))
 		menu.Separator()
-		menu.Item(i18n.T("t_codews_menu_copy_abs_path")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(uikit.Action(func() {
+		menu.Item(i18n.T("t_codews_menu_copy_abs_path")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).Shortcut(ui.Shift|ui.Alt, ui.KeyC).OnClick(uikit.Action(func() {
 			m.CopyTreeEntryPath(rootPath, ent.Path, false)
 		}))
-		menu.Item(i18n.T("t_codews_menu_copy_rel_path")).Icon(uikit.MenuIconForSVG(uikit.IconLink)).OnClick(uikit.Action(func() {
+		menu.Item(i18n.T("t_codews_menu_copy_rel_path")).Icon(uikit.MenuIconForSVG(uikit.IconLink)).Shortcut(ui.Cmd|ui.Shift|ui.Alt, ui.KeyC).OnClick(uikit.Action(func() {
 			m.CopyTreeEntryPath(rootPath, ent.Path, true)
 		}))
 		menu.Separator()
@@ -1622,6 +1865,24 @@ func (m *Module) renderVirtualizedFileRow(
 		menu.Item(i18n.T("t_codews_compare_clipboard")).Icon(uikit.MenuIconForSVG(uikit.IconDiff)).OnClick(uikit.Action(func() {
 			m.CompareFileWithClipboard(ent.Path)
 		}))
+		if m.host != nil {
+			if cmp, ok := host.LookupService[host.ComparePort](m.host.Services()); ok {
+				menu.Item(i18n.T("t_compare_ctx_select_left")).Icon(uikit.MenuIconForSVG(uikit.IconCompare)).OnClick(uikit.Action(func() {
+					cmp.SetPendingLeft(ent.Path, "")
+				}))
+				if leftP, leftH := cmp.PendingLeft(); leftP != "" && !equalPath(leftP, ent.Path) {
+					lp, lh := leftP, leftH
+					menu.Item(i18n.Tf("t_compare_ctx_compare_with_item", i18n.Args{"item": filepath.Base(lp)})).Icon(uikit.MenuIconForSVG(uikit.IconCompare)).IconColor(p.Accent).OnClick(uikit.Action(func() {
+						cmp.OpenCompare(host.CompareRoutePayload{
+							SessionKind: "auto",
+							Left:        lp,
+							LeftHostID:  lh,
+							Right:       ent.Path,
+						})
+					}))
+				}
+			}
+		}
 		menu.Item(i18n.T("t_git_timeline_open")).Icon(uikit.MenuIconForSVG(uikit.IconHistory)).OnClick(uikit.Action(func() {
 			m.OpenFileGitHistoryModal(ent.Path, false)
 		}))
@@ -1647,49 +1908,38 @@ func (m *Module) renderVirtualizedFileRow(
 	})
 
 	btn.Drag(treeEntryDrag{Path: ent.Path, IsDir: false, FolderID: folderID})
+	dblClick := false
 	btn.OnPointer(func(ev ui.PointerEvent) {
-		if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 {
-			uikit.Action(func() {
-				m.openWorkspaceFile(ent.Path)
-				m.PromotePreviewCodeTab(ent.Path)
-			})()
+		if ev.Kind == ui.PointerPress && ev.Button == 0 {
+			dblClick = ev.Clicks >= 2 && ev.Mods&(ui.Shift|ui.Cmd|ui.Ctrl) == 0
+			if dblClick {
+				uikit.Action(func() {
+					m.withSuppressAutoReveal(func() {
+						m.openWorkspaceFile(ent.Path)
+						m.PromotePreviewCodeTab(ent.Path)
+					})
+					if tab := m.activeCodeTab(); tab != nil && tab.EditorHandle.Valid() {
+						tab.EditorHandle.Focus()
+					}
+				})()
+			}
 		}
 	})
 	btn.OnClick(uikit.Action(func() {
+		if m.handleModifiedTreeClick(row.Key) {
+			return
+		}
 		m.codeWS.Data.ActiveFolderID = folderID
-		m.codeWS.LastTreeDir = filepath.Dir(ent.Path)
-		m.codeWS.TreeSelectedPath = ent.Path
-		m.codeWS.TreeSelectedIsDir = false
-		m.openWorkspaceFilePreview(ent.Path)
-		m.bumpEditorTabChange()
-	}))
-}
-
-func (m *Module) renderVirtualizedLoadMoreRow(p uikit.Palette, row sidebarTreeRow) {
-	indent := float32(min(row.Depth, 16)*12 + 20)
-	moreLbl := i18n.Tf("t_codews_tree_show_more", i18n.Args{"count": row.Remaining})
-
-	moreBtn := ui.ButtonBase().Key("cws-more-"+row.Folder.ID+"-"+row.DirPath).Style(
-		style.Width(style.Fill), style.Height(24), style.Padding(0, 8, 0, indent),
-		style.Radius(5), style.Justify(style.Start), style.Align(style.Center),
-		style.Gap(5), style.Cursor(style.CursorPointer),
-		style.Hover(style.Background(p.NavHoverBg)),
-	).Label(moreLbl)
-	m.drawTreeIndentGuides(moreBtn, p, row.Depth, -1)
-	moreBtn.Children(func() {
-		ui.Icon(uikit.IconPlus).Style(uikit.SizeAttr(10, 10), style.TextColor(p.Accent), style.NoShrink(true))
-		ui.Text(moreLbl).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Accent), style.SingleLine(true))
-	})
-	moreBtn.OnClick(m.sidebarRev.Action(func() {
-		if m.codeWS.DirDisplayLimit == nil {
-			m.codeWS.DirDisplayLimit = map[string]int{}
+		m.selectSingleTreePath(row.Key, ent.Path, false)
+		wasDbl := dblClick
+		dblClick = false
+		if !wasDbl {
+			m.focusSidebarTree()
+			m.withSuppressAutoReveal(func() {
+				m.openWorkspaceFilePreview(ent.Path)
+			})
+			m.bumpEditorTabChange()
 		}
-		cur := m.codeWS.DirDisplayLimit[row.DirPath]
-		if cur < 120 {
-			cur = 120
-		}
-		m.codeWS.DirDisplayLimit[row.DirPath] = cur + 200
-		m.codeWS.TreeRevision++
 	}))
 }
 
@@ -1699,10 +1949,239 @@ func (m *Module) renderVirtualizedStatusRow(p uikit.Palette, row sidebarTreeRow)
 		col = p.Danger
 	}
 
-	box := ui.Row().Key("cws-st-"+row.Folder.ID+"-"+row.DirPath).Style(style.Width(style.Fill), style.Height(22), style.Padding(0, 6, 0, float32(min(row.Depth, 16)*12+12)), style.Align(style.Center))
+	box := ui.Row().Key("cws-st-"+row.Folder.ID+"-"+row.DirPath).Style(style.Width(style.Fill), style.Height(sidebarTreeRowHeight), style.Padding(0, 6, 0, float32(min(row.Depth, 16)*12+12)), style.Align(style.Center))
 	m.drawTreeIndentGuides(box, p, row.Depth, -1)
 	box.Children(func() {
 
 		ui.Text(row.StatusText).Style(style.FontSize(p.FS(10.5)), style.TextColor(col), style.SingleLine(true))
 	})
+}
+
+// handleTreeFolderRowFileDrop 处理从系统资源管理器拖放文件到具体目录行：
+// 子目录行直接复制拖入的文件/目录；根目录行在拖入普通文件（如图片）时直接复制到该根目录，拖入目录或工作区配置时沿用添加/导入逻辑。
+func (m *Module) handleTreeFolderRowFileDrop(targetDir string, isRoot bool, dropped []string) {
+	cleanDir := filepath.Clean(strings.TrimSpace(targetDir))
+	if cleanDir == "" || cleanDir == "." || len(dropped) == 0 {
+		return
+	}
+	copied := append([]string(nil), dropped...)
+	if !isRoot {
+		m.PasteClipboardFilesToDir(cleanDir, copied)
+		return
+	}
+	epoch := m.codeWS.WorkspaceEpoch
+	apply := func(dirs, wsFiles, regularFiles []string) {
+		if !m.acceptWorkspaceFolderResult(epoch) {
+			return
+		}
+		if len(dirs) > 0 || len(wsFiles) > 0 {
+			m.HandleWorkspaceSidebarDroppedPaths(copied)
+			return
+		}
+		if len(regularFiles) > 0 {
+			m.PasteClipboardFilesToDir(cleanDir, regularFiles)
+		}
+	}
+	if m.shouldRunWorkspaceIOAsync() {
+		go func() {
+			dirs, wsFiles, regularFiles := classifyDroppedWorkspacePaths(copied)
+			m.updateUI(func() {
+				apply(dirs, wsFiles, regularFiles)
+			})
+		}()
+		return
+	}
+	dirs, wsFiles, regularFiles := classifyDroppedWorkspacePaths(copied)
+	apply(dirs, wsFiles, regularFiles)
+}
+
+func isNavigableTreeRow(row sidebarTreeRow) bool {
+	return row.Kind == sidebarRowRoot || row.Kind == sidebarRowDir || row.Kind == sidebarRowFile
+}
+
+func sidebarTreeRowTarget(row sidebarTreeRow) (path string, isDir bool) {
+	switch row.Kind {
+	case sidebarRowRoot:
+		return row.Folder.Path, true
+	case sidebarRowDir:
+		return row.Entry.Path, true
+	case sidebarRowFile:
+		return row.Entry.Path, false
+	default:
+		return "", false
+	}
+}
+
+func (m *Module) currentSidebarTreeRows() []sidebarTreeRow {
+	cache := &m.codeWS.treeRowsCache
+	if cache.valid && cache.treeRevision == m.codeWS.TreeRevision && cache.dirCacheGen == m.codeWS.DirCacheGen &&
+		cache.workspaceRev == m.codeWS.WorkspaceRevision &&
+		cache.treeFilter == m.codeWS.TreeFilter && cache.sortMode == m.codeWS.Data.FolderSortMode {
+		return cache.rows
+	}
+	folders := m.sortedCodeFolders()
+	ft, _, dt, _ := m.aggregateSidebarDirSessions(folders)
+	rows, _ := m.ensureSidebarTreeRows(folders, ft, dt)
+	return rows
+}
+
+func (m *Module) findSelectedSidebarTreeRowIndex(rows []sidebarTreeRow) int {
+	if key := m.codeWS.treeSelection.focus; key != "" {
+		if idx, ok := m.codeWS.treeRowsCache.indexByKey[key]; ok && idx < len(rows) && rows[idx].Key == key {
+			return idx
+		}
+	}
+	sel := strings.TrimSpace(m.codeWS.TreeSelectedPath)
+	if sel != "" {
+		for i, r := range rows {
+			if !isNavigableTreeRow(r) {
+				continue
+			}
+			p, _ := sidebarTreeRowTarget(r)
+			if equalPath(p, sel) {
+				return i
+			}
+		}
+	}
+	if wd := strings.TrimSpace(m.activeWorkingDir()); wd != "" {
+		for i, r := range rows {
+			if r.Kind == sidebarRowDir && equalPath(r.Entry.Path, wd) {
+				return i
+			}
+			if r.Kind == sidebarRowRoot && equalPath(r.Folder.Path, wd) {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func (m *Module) selectSidebarTreeRow(row sidebarTreeRow) {
+	p, isDir := sidebarTreeRowTarget(row)
+	if p == "" {
+		return
+	}
+	m.codeWS.Data.ActiveFolderID = row.Folder.ID
+	m.selectSingleTreePath(row.Key, p, isDir)
+	m.codeWS.PendingRevealPath = p
+	m.codeWS.PendingRevealIfOffscreen = true
+	if isDir {
+		if row.Kind == sidebarRowRoot {
+			m.codeWS.Data.ActiveSubDir = ""
+			m.syncDockActiveTargetForCurrentFolder()
+		} else {
+			m.setActiveSubDir(row.Folder.ID, p)
+		}
+	}
+	m.focusSidebarTree()
+	m.sidebarRev.Bump()
+}
+
+func (m *Module) stepSidebarTreeSelection(delta int, mods ui.Modifiers) bool {
+	rows := m.currentSidebarTreeRows()
+	if len(rows) == 0 || delta == 0 {
+		return false
+	}
+	cur := m.findSelectedSidebarTreeRowIndex(rows)
+	if cur < 0 && delta < 0 {
+		cur = len(rows)
+	}
+	for i := cur + delta; i >= 0 && i < len(rows); i += delta {
+		if !isNavigableTreeRow(rows[i]) {
+			continue
+		}
+		if mods&ui.Shift != 0 {
+			m.extendTreeSelection(i, mods, true)
+		} else {
+			m.selectSidebarTreeRow(rows[i])
+		}
+		return true
+	}
+	return cur >= 0 && cur < len(rows)
+}
+
+func (m *Module) handleSidebarTreeHorizontalKey(expand bool) bool {
+	rows := m.currentSidebarTreeRows()
+	idx := m.findSelectedSidebarTreeRowIndex(rows)
+	if idx < 0 || idx >= len(rows) {
+		return false
+	}
+	row := rows[idx]
+	switch row.Kind {
+	case sidebarRowRoot, sidebarRowDir:
+		dirPath := row.Folder.Path
+		if row.Kind == sidebarRowDir {
+			dirPath = row.Entry.Path
+		}
+		if expand {
+			if !row.Expanded {
+				m.setWorkspaceDirExpanded(row.Folder.ID, row.Folder.Path, dirPath, true)
+				m.ensureDirLoaded(dirPath)
+				m.focusSidebarTree()
+				m.codeWS.TreeRevision++
+				m.sidebarRev.Bump()
+				return true
+			}
+			// 已展开时按右键步入首个子节点
+			for j := idx + 1; j < len(rows); j++ {
+				if isNavigableTreeRow(rows[j]) && rows[j].ParentRow == idx {
+					m.selectSidebarTreeRow(rows[j])
+					return true
+				}
+			}
+			return true
+		}
+		if row.Expanded {
+			m.setWorkspaceDirExpanded(row.Folder.ID, row.Folder.Path, dirPath, false)
+			m.focusSidebarTree()
+			m.codeWS.TreeRevision++
+			m.sidebarRev.Bump()
+			return true
+		}
+		if row.ParentRow >= 0 && row.ParentRow < len(rows) && isNavigableTreeRow(rows[row.ParentRow]) {
+			m.selectSidebarTreeRow(rows[row.ParentRow])
+			return true
+		}
+		return false
+	case sidebarRowFile:
+		if !expand && row.ParentRow >= 0 && row.ParentRow < len(rows) && isNavigableTreeRow(rows[row.ParentRow]) {
+			m.selectSidebarTreeRow(rows[row.ParentRow])
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Module) activateSelectedTreeRow() bool {
+	rows := m.currentSidebarTreeRows()
+	idx := m.findSelectedSidebarTreeRowIndex(rows)
+	if idx >= 0 && idx < len(rows) {
+		row := rows[idx]
+		switch row.Kind {
+		case sidebarRowRoot:
+			m.focusSidebarTree()
+			m.toggleWorkspaceDirExpandedInFolder(row.Folder.ID, row.Folder.Path, row.Folder.Path)
+			return true
+		case sidebarRowDir:
+			m.focusSidebarTree()
+			m.toggleWorkspaceDirExpandedInFolder(row.Folder.ID, row.Folder.Path, row.Entry.Path)
+			return true
+		case sidebarRowFile:
+			m.openWorkspaceFile(row.Entry.Path)
+			m.PromotePreviewCodeTab(row.Entry.Path)
+			if tab := m.activeCodeTab(); tab != nil && tab.EditorHandle.Valid() {
+				tab.EditorHandle.Focus()
+			}
+			return true
+		}
+	}
+	if sel := strings.TrimSpace(m.codeWS.TreeSelectedPath); sel != "" && !m.codeWS.TreeSelectedIsDir {
+		m.openWorkspaceFile(sel)
+		m.PromotePreviewCodeTab(sel)
+		if tab := m.activeCodeTab(); tab != nil && tab.EditorHandle.Valid() {
+			tab.EditorHandle.Focus()
+		}
+		return true
+	}
+	return false
 }

@@ -77,6 +77,11 @@ type ExternalNavProvider interface {
 	HasUnsavedDrafts() bool
 }
 
+// TerminalQuitProvider 仅统计退出时会中断的内嵌终端，不触发保存或关闭。
+type TerminalQuitProvider interface {
+	RunningTerminalCount() int
+}
+
 // AwakeActivityProvider 可选能力接口：向智能防休眠报告模块当前是否存在正在运行的长任务（如活跃终端/Agent、下载、传输）。
 type AwakeActivityProvider interface {
 	AwakeActivityReason() (active bool, reasonKey string)

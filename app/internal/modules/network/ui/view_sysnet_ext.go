@@ -204,22 +204,25 @@ func (m *Module) renderSysNetTracerouteCard(p uikit.Palette, st *sysNetUIState) 
 		})
 
 		ui.DynamicOn(func() struct {
-			ver    uint64
-			locale string
+			ver         uint64
+			privacyMask bool
+			locale      string
 		} {
 			m.sysnetRev.Track()
 			return struct {
-				ver    uint64
-				locale string
-			}{ver: st.TraceVer, locale: m.effectiveLocale()}
+				ver         uint64
+				privacyMask bool
+				locale      string
+			}{ver: st.TraceVer, privacyMask: m.privacyMask(), locale: m.effectiveLocale()}
 		}, func(_ struct {
-			ver    uint64
-			locale string
+			ver         uint64
+			privacyMask bool
+			locale      string
 		}) {
 			if st.TraceErr != "" {
 				ui.Row().Style(s.Width(s.Fill), s.Padding(6, 10), s.Gap(7), s.Radius(7), s.Background(p.DangerSoft), s.Align(s.Center)).Children(func() {
 					ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(13.5, 13.5), s.TextColor(p.Danger), s.NoShrink(true))
-					ui.Text(st.TraceErr).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger), s.Grow(1))
+					ui.Text(m.maskReportText(st.TraceErr)).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.Danger), s.Grow(1))
 				})
 			}
 
@@ -236,7 +239,7 @@ func (m *Module) renderSysNetTracerouteCard(p uikit.Palette, st *sysNetUIState) 
 						if hop.Timeout {
 							addrCol = p.TextMuted
 						}
-						ui.Text(hop.Address).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(600))), s.TextColor(addrCol), s.Grow(1), s.SingleLine(true))
+						ui.Text(m.maskReportText(hop.Address)).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(600))), s.TextColor(addrCol), s.Grow(1), s.SingleLine(true))
 						if len(hop.RTTs) > 0 {
 							ui.Text(strings.Join(hop.RTTs, " / ")).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.TextColor(p.TextSecondary), s.NoShrink(true))
 						}
@@ -416,6 +419,10 @@ func (m *Module) renderSysNetWoLCard(p uikit.Palette, st *sysNetUIState) {
 				macSig := bindSyncedStringOn(&m.sysnetRev, &st.WoLMAC)
 				ui.TextInputBase(macSig).
 					Placeholder("AA:BB:CC:DD:EE:FF").
+					Password(func() bool {
+						m.sysnetRev.Track()
+						return m.privacyMask() && strings.TrimSpace(st.WoLMAC) != ""
+					}).
 					OnSubmit(uikit.Action(func() {
 						if !st.WoLSending {
 							m.sendWakeOnLANAsync()

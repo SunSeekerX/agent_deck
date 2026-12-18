@@ -47,6 +47,12 @@ func (b *versionOutputBuffer) Write(p []byte) (int, error) {
 }
 
 func runVersionCommandWin(parent context.Context, timeout time.Duration, stdin *string, name string, args ...string) (string, error) {
+	return runJobCommand(parent, timeout, stdin, nil, name, args...)
+}
+
+// runJobCommand binds a suspended child to the job before any user code runs.
+// Duplex clients need a separate stderr and an isolated working directory.
+func runJobCommand(parent context.Context, timeout time.Duration, stdin *string, dialog *cliDialog, name string, args ...string) (string, error) {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -56,7 +62,13 @@ func runVersionCommandWin(parent context.Context, timeout time.Duration, stdin *
 		return "", err
 	}
 
-	appName, cmdLine, err := resolveVersionCommandLine(name, args)
+	var appName, cmdLine string
+	var err error
+	if dialog != nil {
+		appName, cmdLine, err = delegateCommandLine(name, args)
+	} else {
+		appName, cmdLine, err = resolveVersionCommandLine(name, args)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -67,6 +79,27 @@ func runVersionCommandWin(parent context.Context, timeout time.Duration, stdin *
 	cmdLineUTF16, err := windows.UTF16PtrFromString(cmdLine)
 	if err != nil {
 		return "", err
+	}
+
+	var dir *uint16
+	var envBlock []uint16
+	var errHandle windows.Handle
+	if dialog != nil {
+		envBlock, err = buildUTF16EnvBlock(dialog.env)
+		if err != nil {
+			return "", err
+		}
+		dir, err = windows.UTF16PtrFromString(dialog.dir)
+		if err != nil {
+			return "", err
+		}
+		nul, _ := windows.UTF16PtrFromString("NUL")
+		sa := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), InheritHandle: 1}
+		errHandle, err = windows.CreateFile(nul, windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, &sa, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		if err != nil {
+			return "", err
+		}
+		defer windows.CloseHandle(errHandle)
 	}
 
 	// 1. 先创建 KILL_ON_JOB_CLOSE Job Object，供挂起进程在 ResumeThread 前原子绑定
@@ -97,7 +130,7 @@ func runVersionCommandWin(parent context.Context, timeout time.Duration, stdin *
 		return "", err
 	}
 
-	if stdin != nil {
+	if stdin != nil || dialog != nil {
 		if err := windows.CreatePipe(&inR, &inW, nil, 0); err != nil {
 			_ = windows.CloseHandle(outR)
 			_ = windows.CloseHandle(outW)
@@ -145,6 +178,9 @@ func runVersionCommandWin(parent context.Context, timeout time.Duration, stdin *
 	defer attrList.Delete()
 
 	inheritHandles := []windows.Handle{inR, outW}
+	if dialog != nil {
+		inheritHandles = append(inheritHandles, errHandle)
+	}
 	if err := attrList.Update(
 		windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
 		unsafe.Pointer(&inheritHandles[0]),
@@ -165,10 +201,18 @@ func runVersionCommandWin(parent context.Context, timeout time.Duration, stdin *
 	siEx.StartupInfo.StdInput = inR
 	siEx.StartupInfo.StdOutput = outW
 	siEx.StartupInfo.StdErr = outW
+	if dialog != nil {
+		siEx.StartupInfo.StdErr = errHandle
+	}
 	siEx.ProcThreadAttributeList = attrList.List()
 
 	var pi windows.ProcessInformation
 	createFlags := uint32(windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW | windows.EXTENDED_STARTUPINFO_PRESENT)
+	var envPtr *uint16
+	if len(envBlock) > 0 {
+		createFlags |= windows.CREATE_UNICODE_ENVIRONMENT
+		envPtr = &envBlock[0]
+	}
 	createErr := windows.CreateProcess(
 		appNameUTF16,
 		cmdLineUTF16,
@@ -176,11 +220,12 @@ func runVersionCommandWin(parent context.Context, timeout time.Duration, stdin *
 		nil,
 		true,
 		createFlags,
-		nil,
-		nil,
+		envPtr,
+		dir,
 		&siEx.StartupInfo,
 		&pi,
 	)
+	runtime.KeepAlive(envBlock)
 	runtime.KeepAlive(inheritHandles)
 	runtime.KeepAlive(attrList)
 
@@ -229,6 +274,9 @@ func runVersionCommandWin(parent context.Context, timeout time.Duration, stdin *
 	}
 	_ = windows.CloseHandle(pi.Thread)
 
+	if dialog != nil {
+		return communicateCLI(ctx, job, pi.Process, inW, outR, dialog)
+	}
 	// 4. 后台投递 stdin 与流式读取合并输出
 	inputDone := make(chan struct{})
 	var inputFile *os.File

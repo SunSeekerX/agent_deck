@@ -4,6 +4,7 @@ package winfs
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -19,16 +20,16 @@ var (
 	ole32DLL    = windows.NewLazySystemDLL("ole32.dll")
 	kernel32DLL = windows.NewLazySystemDLL("kernel32.dll")
 
-	procSHQueryRecycleBinW         = shell32DLL.NewProc("SHQueryRecycleBinW")
-	procSHEmptyRecycleBinW         = shell32DLL.NewProc("SHEmptyRecycleBinW")
-	procSHCreateItemFromParsingNm  = shell32DLL.NewProc("SHCreateItemFromParsingName")
-	procSHUpdateRecycleBinIcon     = shell32DLL.NewProc("SHUpdateRecycleBinIcon")
-	procCoInitializeEx             = ole32DLL.NewProc("CoInitializeEx")
-	procCoUninitialize             = ole32DLL.NewProc("CoUninitialize")
-	procCoCreateInstance           = ole32DLL.NewProc("CoCreateInstance")
-	procGetVolumePathNameW         = kernel32DLL.NewProc("GetVolumePathNameW")
-	procGetVolumeNameForVolumeMPW  = kernel32DLL.NewProc("GetVolumeNameForVolumeMountPointW")
-	procGetDriveTypeW              = kernel32DLL.NewProc("GetDriveTypeW")
+	procSHQueryRecycleBinW        = shell32DLL.NewProc("SHQueryRecycleBinW")
+	procSHEmptyRecycleBinW        = shell32DLL.NewProc("SHEmptyRecycleBinW")
+	procSHCreateItemFromParsingNm = shell32DLL.NewProc("SHCreateItemFromParsingName")
+	procSHUpdateRecycleBinIcon    = shell32DLL.NewProc("SHUpdateRecycleBinIcon")
+	procCoInitializeEx            = ole32DLL.NewProc("CoInitializeEx")
+	procCoUninitialize            = ole32DLL.NewProc("CoUninitialize")
+	procCoCreateInstance          = ole32DLL.NewProc("CoCreateInstance")
+	procGetVolumePathNameW        = kernel32DLL.NewProc("GetVolumePathNameW")
+	procGetVolumeNameForVolumeMPW = kernel32DLL.NewProc("GetVolumeNameForVolumeMountPointW")
+	procGetDriveTypeW             = kernel32DLL.NewProc("GetDriveTypeW")
 )
 
 const (
@@ -41,11 +42,11 @@ const (
 	driveFixed              = 3
 	driveRemote             = 4
 
-	fofSilent          = 0x0004
-	fofNoConfirmation  = 0x0010
-	fofAllowUndo       = 0x0040
-	fofNoErrorUI       = 0x0400
-	fofxRecycleOnDel   = 0x00080000 // Win8+ 强制移入回收站，不支持回收站时拒绝静默永久删除
+	fofSilent         = 0x0004
+	fofNoConfirmation = 0x0010
+	fofAllowUndo      = 0x0040
+	fofNoErrorUI      = 0x0400
+	fofxRecycleOnDel  = 0x00080000 // Win8+ 强制移入回收站，不支持回收站时拒绝静默永久删除
 )
 
 var (
@@ -154,6 +155,15 @@ func VolumeRootForPath(path string) (string, error) {
 
 // CheckRecycleBinPolicy 在移入回收站前核验目标卷的 BitBucket 注册表策略（NukeOnDelete 与 MaxCapacity）。
 func CheckRecycleBinPolicy(path string, batchBytesOnVolume int64) (RecyclePolicyCheck, error) {
+	return checkRecycleBinPolicy(path, batchBytesOnVolume, false)
+}
+
+// CheckProjectRecyclePolicy distinguishes missing preferences from unreadable ones.
+func CheckProjectRecyclePolicy(path string) (RecyclePolicyCheck, error) {
+	return checkRecycleBinPolicy(path, 0, true)
+}
+
+func checkRecycleBinPolicy(path string, batchBytesOnVolume int64, strict bool) (RecyclePolicyCheck, error) {
 	clean := filepath.Clean(path)
 	if strings.HasPrefix(clean, `\\`) {
 		return RecyclePolicyCheck{
@@ -175,6 +185,9 @@ func CheckRecycleBinPolicy(path string, batchBytesOnVolume int64) (RecyclePolicy
 		return res, err
 	}
 	dt, _, _ := procGetDriveTypeW.Call(uintptr(unsafe.Pointer(u16Root)))
+	if strict && dt <= 1 {
+		return res, windows.ERROR_NOT_READY
+	}
 	if dt == driveRemote {
 		res.Allowed = false
 		res.Reason = ErrUnsupportedRecyclePath.Error()
@@ -188,18 +201,24 @@ func CheckRecycleBinPolicy(path string, batchBytesOnVolume int64) (RecyclePolicy
 	}
 
 	guidBuf := make([]uint16, 128)
-	ok, _, _ := procGetVolumeNameForVolumeMPW.Call(
+	ok, _, volErr := procGetVolumeNameForVolumeMPW.Call(
 		uintptr(unsafe.Pointer(u16Root)),
 		uintptr(unsafe.Pointer(&guidBuf[0])),
 		uintptr(len(guidBuf)),
 	)
 	if ok == 0 {
+		if strict {
+			return res, volErr
+		}
 		return res, nil
 	}
 	volName := windows.UTF16ToString(guidBuf)
 	start := strings.IndexByte(volName, '{')
 	end := strings.LastIndexByte(volName, '}')
 	if start < 0 || end <= start {
+		if strict {
+			return res, windows.ERROR_INVALID_DATA
+		}
 		return res, nil
 	}
 	volGUID := volName[start : end+1]
@@ -208,17 +227,28 @@ func CheckRecycleBinPolicy(path string, batchBytesOnVolume int64) (RecyclePolicy
 	regPath := `Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\` + volGUID
 	k, kerr := winreg.OpenKey(winreg.CURRENT_USER, regPath, winreg.QUERY_VALUE)
 	if kerr != nil {
+		if strict && !os.IsNotExist(kerr) {
+			return res, kerr
+		}
 		return res, nil
 	}
 	defer k.Close()
 
-	if nuke, _, nerr := k.GetIntegerValue("NukeOnDelete"); nerr == nil && nuke != 0 {
+	nuke, _, nerr := k.GetIntegerValue("NukeOnDelete")
+	if strict && nerr != nil && !os.IsNotExist(nerr) {
+		return res, nerr
+	}
+	if nerr == nil && nuke != 0 {
 		res.Allowed = false
 		res.NukeOnDelete = true
 		res.Reason = ErrRecycleNukeEnabled.Error()
 		return res, ErrRecycleNukeEnabled
 	}
-	if maxMB, _, merr := k.GetIntegerValue("MaxCapacity"); merr == nil && maxMB > 0 {
+	maxMB, _, merr := k.GetIntegerValue("MaxCapacity")
+	if strict && merr != nil && !os.IsNotExist(merr) {
+		return res, merr
+	}
+	if merr == nil && maxMB > 0 {
 		res.MaxCapacityBytes = int64(maxMB) * 1024 * 1024
 		if batchBytesOnVolume > 0 && batchBytesOnVolume > res.MaxCapacityBytes {
 			res.Allowed = false
@@ -259,6 +289,49 @@ func MoveBatchToRecycleBin(paths []string) error {
 }
 
 func movePathsToRecycleBinCOM(paths []string) error {
+	return performRecycle(paths, nil)
+}
+
+// RecycleVerified 保留原名称和还原位置。Shell 按路径执行，在提交前复核并在返回后验证移走结果。
+func RecycleVerified(path string, id PathIdentity) error {
+	if !id.Valid {
+		return ErrTargetIdentityChanged
+	}
+	if _, err := CheckProjectRecyclePolicy(path); err != nil {
+		return err
+	}
+	parent, err := openPathForIdentity(filepath.Dir(path), windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(parent)
+	h, err := openPathForIdentity(path, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	current, err := identityFromHandle(h)
+	if err != nil {
+		return err
+	}
+	if !id.Matches(current) {
+		return ErrTargetIdentityChanged
+	}
+	if err = performRecycle([]string{path}, func() error {
+		if _, e := CheckProjectRecyclePolicy(path); e != nil {
+			return e
+		}
+		return VerifyPathIdentity(path, id)
+	}); err != nil {
+		return err
+	}
+	if _, err = os.Lstat(path); !os.IsNotExist(err) {
+		return ErrTargetIdentityChanged
+	}
+	return nil
+}
+
+func performRecycle(paths []string, before func() error) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -318,6 +391,11 @@ func movePathsToRecycleBinCOM(paths []string) error {
 		}
 	}
 
+	if before != nil {
+		if err := before(); err != nil {
+			return err
+		}
+	}
 	// IFileOperation::PerformOperations (vtable index 21)
 	hrPerf, _, _ := syscall.SyscallN(fileOp.vtblProc(21), uintptr(unsafe.Pointer(fileOp)))
 	if int32(hrPerf) < 0 {
@@ -326,7 +404,10 @@ func movePathsToRecycleBinCOM(paths []string) error {
 
 	// IFileOperation::GetAnyOperationsAborted (vtable index 22)
 	var aborted int32
-	_, _, _ = syscall.SyscallN(fileOp.vtblProc(22), uintptr(unsafe.Pointer(fileOp)), uintptr(unsafe.Pointer(&aborted)))
+	hrAbort, _, _ := syscall.SyscallN(fileOp.vtblProc(22), uintptr(unsafe.Pointer(fileOp)), uintptr(unsafe.Pointer(&aborted)))
+	if int32(hrAbort) < 0 {
+		return fmt.Errorf("GetAnyOperationsAborted: 0x%08X", uint32(hrAbort))
+	}
 	if aborted != 0 {
 		return fmt.Errorf("recycle bin operation aborted")
 	}

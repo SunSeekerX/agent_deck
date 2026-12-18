@@ -27,6 +27,7 @@ type previewPTY struct {
 	opts         terminal.Options
 	preview      *terminalOutputPreview
 	onWrite      func([]byte)
+	cleanupSeed  func()
 	outFilter    termkit.ConPTYOutputFilter
 	readOverflow []byte
 	closed       bool
@@ -171,6 +172,15 @@ func (c *previewPTY) exitCode() int {
 	return int(c.code.Load())
 }
 
+func (c *previewPTY) WriteControlReply(b []byte) error {
+	c.start()
+	if c.err != nil {
+		return c.err
+	}
+	_, err := termkit.WriteAllChunked(c.pty, b, termkit.DefaultPTYWriteChunkBytes)
+	return err
+}
+
 func (c *previewPTY) Write(b []byte) (int, error) {
 	c.start()
 	if c.err != nil {
@@ -198,6 +208,9 @@ func (c *previewPTY) Resize(cols, rows int) error {
 
 func (c *previewPTY) Close() error {
 	c.closeOnce.Do(func() {
+		if c.cleanupSeed != nil {
+			c.cleanupSeed()
+		}
 		c.mu.Lock()
 		c.closed = true
 		pty := c.pty
@@ -268,10 +281,12 @@ func attachTerminalOutputPreview(opts *terminal.Options, pane *embeddedTermPane,
 		runOpts := baseOpts
 		runOpts.Command = append([]string(nil), baseOpts.Command...)
 
+		if cfg.EnvBuilder != nil {
+			runOpts.Env = cfg.EnvBuilder()
+		} else if attempt > 1 && cfg.ReloadEnv {
+			runOpts.Env = buildEmbeddedPTYEnv(nil, cfg.SessionGUID, cfg.ProfileID, cfg.ExtraEnv, true)
+		}
 		if attempt > 1 {
-			if cfg.ReloadEnv {
-				runOpts.Env = buildEmbeddedPTYEnv(nil, cfg.SessionGUID, cfg.ProfileID, cfg.ExtraEnv, true)
-			}
 			if !cfg.IsWSL && cfg.ResolveDir != nil {
 				if curDir := strings.TrimSpace(cfg.ResolveDir()); curDir != "" && !strings.HasPrefix(curDir, "/") {
 					if info, err := os.Stat(curDir); err == nil && info.IsDir() {
@@ -285,10 +300,18 @@ func attachTerminalOutputPreview(opts *terminal.Options, pane *embeddedTermPane,
 		}
 
 		p := &previewPTY{
-			opts: runOpts,
+			cleanupSeed: pane.currentSeedCleanup(),
+			opts:        runOpts,
 			onWrite: func(b []byte) {
 				if pane != nil && termkit.ShouldClearPromptReadyOnWrite(b) {
 					pane.psPromptReady.Store(false)
+				}
+				if cfg.OnInputWrite != nil && len(b) > 0 {
+					pid := 0
+					if cur := activePTY.Load(); cur != nil {
+						pid = cur.rootPID()
+					}
+					cfg.OnInputWrite(b, pid)
 				}
 			},
 			cols: max(1, cols),
@@ -298,10 +321,16 @@ func attachTerminalOutputPreview(opts *terminal.Options, pane *embeddedTermPane,
 		p.code.Store(-1)
 		p.start()
 		if p.err != nil {
+			_ = p.Close()
 			return nil, nil, p.err
 		}
 		activePTY.Store(p)
-		return p, p.exitCode, nil
+		return p, func() int {
+			if p.cleanupSeed != nil {
+				p.cleanupSeed()
+			}
+			return p.exitCode()
+		}, nil
 	}
 
 	rc := termkit.NewReconnectableConn(termkit.ReconnectableOptions{
@@ -310,9 +339,13 @@ func attachTerminalOutputPreview(opts *terminal.Options, pane *embeddedTermPane,
 		WaitForInitialResize: 250 * time.Millisecond,
 		Spawn:                spawnFn,
 		DisableKeepAlive:     false,
-		OnProcessExit:        cfg.OnProcessExit,
-		FormatExitBanner:     cfg.FormatExitBanner,
-		OnReadOnlyBlocked:    cfg.OnReadOnlyBlocked,
+		OnProcessExit: func(code int) {
+			if cfg.OnProcessExit != nil {
+				cfg.OnProcessExit(code)
+			}
+		},
+		FormatExitBanner:  cfg.FormatExitBanner,
+		OnReadOnlyBlocked: cfg.OnReadOnlyBlocked,
 	})
 	rc.SetSniffer(sniffer)
 	rc.SetOutputWatcher(func(chunk []byte) {

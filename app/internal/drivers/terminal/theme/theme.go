@@ -287,61 +287,6 @@ func (c *Cache) Invalidate() {
 	c.dark = nil
 }
 
-// BoostNativeDragAutoscroll 在左键按住拖选并超出 MyGo 终端上下边缘时，
-// 按越界像素距离动态缩短下一帧间隔，实现拖出越远滚越快；未按住左键时零开销、不触发额外重绘。
-func BoostNativeDragAutoscroll(tv ui.Element) {
-	c := ui.Current()
-	if c == nil || !tv.Valid() {
-		return
-	}
-	var (
-		dragging bool
-		lastY    float32
-		cancel   func()
-	)
-	var schedule func()
-	schedule = func() {
-		if !dragging || !tv.Valid() {
-			return
-		}
-		b := tv.Bounds()
-		if interval := termkit.NativeDragAutoscrollInterval(lastY, b.H); interval > 0 {
-			cancel = c.After(interval, func() {
-				if dragging && tv.Valid() {
-					tv.Repaint()
-					schedule()
-				}
-			})
-		}
-	}
-	tv.OnPointer(func(ev ui.PointerEvent) {
-		if ev.Button != 0 {
-			return
-		}
-		switch ev.Kind {
-		case ui.PointerPress:
-			dragging = true
-			lastY = ev.Y
-		case ui.PointerMove:
-			if dragging {
-				lastY = ev.Y
-				if cancel == nil {
-					schedule()
-				}
-			}
-		case ui.PointerRelease, ui.PointerCancel:
-			dragging = false
-			if cancel != nil {
-				cancel()
-				cancel = nil
-			}
-		}
-	})
-	ui.OnCleanup(func() {
-		dragging = false
-		if cancel != nil {
-			cancel()
-			cancel = nil
-		}
-	})
-}
+// BoostNativeDragAutoscroll 为历史兼容空操作：原生 terminal.View 已内置对齐 Windows Terminal
+// 的二次距离加速 + 持续按住加速自动滚动，不再需要外部高频强制 Repaint。
+func BoostNativeDragAutoscroll(_ ui.Element) {}

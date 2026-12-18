@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -31,12 +32,15 @@ import (
 )
 
 const (
-	quickOpenIndexCacheTTL  = 15 * time.Second
-	editorAutoReloadHintTTL = 4 * time.Second
-	workspaceSearchDebounce = 150 * time.Millisecond
-	maxEditorFindHighlights = 500
-	maxSavedScenePresets    = 30
-	maxRestoredSceneTerms   = 8
+	quickOpenIndexCacheTTL   = 15 * time.Second
+	editorAutoReloadHintTTL  = 4 * time.Second
+	workspaceSearchDebounce  = 150 * time.Millisecond
+	maxEditorFindHighlights  = 500
+	maxEditorFindMatches     = 20000
+	editorFindAsyncThreshold = 64 * 1024
+	editorFindDebounce       = 55 * time.Millisecond
+	maxSavedScenePresets     = 30
+	maxRestoredSceneTerms    = 8
 )
 
 // workspaceContentSearchModalState holds state for the workspace content search (Ctrl+Shift+F) and replace (Ctrl+Shift+H) modal.
@@ -70,17 +74,17 @@ type workspaceContentSearchModalState struct {
 
 // codeEditorFindBarState holds state for the inline editor find & replace bar (Ctrl+F / Ctrl+H).
 type codeEditorFindBarState struct {
-	Open          bool
-	ShowReplace   bool
-	Query         string
-	ReplaceText   string
-	CaseSensitive bool
-	WholeWord     bool
-	UseRegex      bool
-	InSelection   bool
-	ScopeStart    int
-	ScopeEnd      int
-	RegexErr      string
+	Open            bool
+	ShowReplace     bool
+	Query           string
+	ReplaceText     string
+	CaseSensitive   bool
+	WholeWord       bool
+	UseRegex        bool
+	InSelection     bool
+	ScopeStart      int
+	ScopeEnd        int
+	RegexErr        string
 	TabPath         string
 	TargetSecondary bool
 	QueryInput      *ui.TextInputElement
@@ -98,6 +102,8 @@ type codeEditorFindBarState struct {
 	cachedScopeEnd   int
 	compiledRe       *regexp.Regexp
 	matches          [][2]int
+	MatchesTruncated bool
+	Searching        bool
 	currentIdx       int
 }
 
@@ -153,15 +159,28 @@ type scenePresetsModalState struct {
 
 // codeWorkspacePowerState aggregates search, find-bar, external diff, index cache, tree CRUD, outline, compare, and scene preset state.
 type codeWorkspacePowerState struct {
-	SearchModal    workspaceContentSearchModalState
-	FindBar        codeEditorFindBarState
-	ExtDiffModal   codeExternalDiffModalState
-	CompareModal   compareDiffModalState
-	FileIndexCache quickOpenFileIndexCache
-	TreeModal      treeEntryInputModalState
-	SceneModal     scenePresetsModalState
-	OutlineModal   outlineModalState
-	diskPollBusy   atomic.Bool
+	SearchModal       workspaceContentSearchModalState
+	FindBar           codeEditorFindBarState
+	ExtDiffModal      codeExternalDiffModalState
+	CompareModal      compareDiffModalState
+	FileIndexCache    quickOpenFileIndexCache
+	TreeModal         treeEntryInputModalState
+	SceneModal        scenePresetsModalState
+	OutlineModal      outlineModalState
+	ProblemsModal     problemsModalState
+	DefPickerModal    definitionPickerModalState
+	LocalHistoryModal localHistoryModalState
+	MountSSHModal     mountRemoteSSHModalState
+	LSPExtModal       lspExtensionsModalState
+	LSPRenameModal    lspRenameModalState
+	LSPActionsModal   lspCodeActionsModalState
+	WSSymbolHits      []codews.WorkspaceSymbolHit
+	WSSymbolSearching bool
+	WSSymbolGen       uint64
+	diskPollBusy      atomic.Bool
+	findSearchGen     atomic.Uint64
+	findDebounceMu    sync.Mutex
+	findDebounceTimer *time.Timer
 }
 
 func (m *Module) ensureCWSPower() *codeWorkspacePowerState {
@@ -176,7 +195,7 @@ func (m *Module) hasCodeWorkspacePowerModalOpen() bool {
 		return false
 	}
 	pw := m.cwsPower
-	return pw.SearchModal.Open || pw.ExtDiffModal.Open || pw.CompareModal.Open || pw.TreeModal.Open || pw.SceneModal.Open || pw.OutlineModal.Open
+	return pw.SearchModal.Open || pw.ExtDiffModal.Open || pw.CompareModal.Open || pw.TreeModal.Open || pw.SceneModal.Open || pw.OutlineModal.Open || pw.ProblemsModal.Open || pw.DefPickerModal.Open || pw.LocalHistoryModal.Open || pw.MountSSHModal.Open || pw.LSPExtModal.Open || pw.LSPRenameModal.Open || pw.LSPActionsModal.Open
 }
 
 // =============================================================================
@@ -507,7 +526,7 @@ func (m *Module) searchDemoWorkspaceContent(opts codews.ContentSearchOptions) (c
 func (m *Module) openWorkspaceFileAtLine(absPath string, line, col int) {
 	m.recordCurrentCursorForNav()
 	m.openWorkspaceFile(absPath)
-	clean := filepath.Clean(strings.TrimSpace(absPath))
+	clean := cleanWorkspacePath(absPath)
 	for _, tab := range m.codeWS.Tabs {
 		if equalPath(tab.Path, clean) {
 			if tab.State != nil && !tab.Loading {
@@ -523,7 +542,18 @@ func (m *Module) openWorkspaceFileAtLine(absPath string, line, col int) {
 }
 
 func jumpCodeTabToLineCol(tab *codeEditorTab, line, col int) {
-	if tab == nil || tab.State == nil || tab.EditBuf == nil {
+	jumpCodeTabPaneToLineCol(tab, false, line, col)
+}
+
+func jumpCodeTabPaneToLineCol(tab *codeEditorTab, isSecondary bool, line, col int) {
+	if tab == nil || tab.EditBuf == nil {
+		return
+	}
+	st := tab.State
+	if isSecondary && tab.SecondaryState != nil {
+		st = tab.SecondaryState
+	}
+	if st == nil {
 		return
 	}
 	tab.MarkdownPrev = false
@@ -556,7 +586,7 @@ func jumpCodeTabToLineCol(tab *codeEditorTab, line, col int) {
 			byteCol = len(lineStr)
 		}
 	}
-	tab.State.GoTo(editor.Pos{Line: line0, Col: byteCol})
+	st.GoTo(editor.Pos{Line: line0, Col: byteCol})
 }
 
 func (m *Module) renderWorkspaceSearchModal(p uikit.Palette) {
@@ -1006,12 +1036,13 @@ func (m *Module) renderWorkspaceSearchModal(p uikit.Palette) {
 // =============================================================================
 
 type codeTabDiskSnap struct {
-	Path        string
-	LoadGen     uint64
-	ModTime     time.Time
-	Size        int64
-	DiskContent string
-	DiskLoaded  bool
+	Path         string
+	LoadGen      uint64
+	ModTime      time.Time
+	Size         int64
+	DiskContent  string
+	DiskEncoding string
+	DiskLoaded   bool
 }
 
 type codeTabDiskDelta struct {
@@ -1036,16 +1067,17 @@ func (m *Module) pollCodeWorkspaceOpenTabsDiskChanges() {
 
 	snaps := make([]codeTabDiskSnap, 0, len(m.codeWS.Tabs))
 	for _, t := range m.codeWS.Tabs {
-		if t == nil || t.Path == "" || t.Loading || t.Saving || t.TooLarge || t.IsBinary || t.LoadErr != "" {
+		if t == nil || t.Path == "" || t.Untitled || t.TruncatedPreview || t.Loading || t.Saving || t.TooLarge || t.IsBinary || t.LoadErr != "" {
 			continue
 		}
 		snaps = append(snaps, codeTabDiskSnap{
-			Path:        t.Path,
-			LoadGen:     t.LoadGen,
-			ModTime:     t.ModTime,
-			Size:        t.Size,
-			DiskContent: t.DiskContent,
-			DiskLoaded:  t.DiskLoaded,
+			Path:         t.Path,
+			LoadGen:      t.LoadGen,
+			ModTime:      t.ModTime,
+			Size:         t.Size,
+			DiskContent:  t.DiskContent,
+			DiskEncoding: t.DiskEncoding,
+			DiskLoaded:   t.DiskLoaded,
 		})
 	}
 	if len(snaps) == 0 {
@@ -1056,6 +1088,9 @@ func (m *Module) pollCodeWorkspaceOpenTabsDiskChanges() {
 	runScan := func() []codeTabDiskDelta {
 		var deltas []codeTabDiskDelta
 		for _, s := range snaps {
+			if codews.IsRemoteSSHURI(s.Path) {
+				continue
+			}
 			info, err := os.Stat(s.Path)
 			if err != nil || info.IsDir() {
 				continue
@@ -1063,7 +1098,7 @@ func (m *Module) pollCodeWorkspaceOpenTabsDiskChanges() {
 			if !s.ModTime.IsZero() && info.ModTime().Equal(s.ModTime) && info.Size() == s.Size {
 				continue
 			}
-			res, rerr := codews.ReadEditableTextFile(s.Path, codews.DefaultMaxEditableFileBytes)
+			res, rerr := codews.ReadEditableTextFileWithEncoding(s.Path, codews.DefaultMaxEditableFileBytes, s.DiskEncoding)
 			if rerr != nil || res.TooLarge || res.IsBinary {
 				continue
 			}
@@ -1135,6 +1170,7 @@ func (m *Module) applyCodeTabDiskDeltas(deltas []codeTabDiskDelta) {
 			}
 			tab.invalidateCachedText()
 			tab.AutoReloadedAt = time.Now()
+			m.syncTearOutWindowForTab(tab)
 			continue
 		}
 		if tab.ExternalChanged && tab.ExternalDiskContent == d.Content && tab.ExternalModTime.Equal(d.ModTime) {
@@ -1306,7 +1342,7 @@ func (m *Module) renderExternalDiffModal(p uikit.Palette) {
 						m.modalRev.Track()
 						return extDiffHdrKey{tabName: dm.TabName, split: dm.Split, locale: i18n.Active()}
 					}, func(hk extDiffHdrKey) {
-						ui.Row().Unselectable().Style(style.Padding(11, 16), style.Gap(8), style.Align(style.Center), style.Background(p.Card), style.BorderColor(p.Divider), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+						ui.Row().Unselectable().Style(style.Padding(10, 16), style.Gap(6), style.Wrap(true), style.Align(style.Center), style.Background(p.Card), style.BorderColor(p.Divider), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0)).Children(func() {
 
 							ui.Icon(uikit.IconDiff).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Warning), style.NoShrink(true))
 							ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
@@ -1315,6 +1351,9 @@ func (m *Module) renderExternalDiffModal(p uikit.Palette) {
 
 								ui.Text(i18n.T("t_codews_ext_diff_subtitle")).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted), style.SingleLine(true))
 							})
+							if dm.Diff != nil {
+								uikit.RenderDiffHunkNav(dm.Diff, p, "cws-extdiff")
+							}
 							uikit.RenderToggleChip(p, "cws-extdiff-uni", i18n.T("t_codews_ext_diff_unified"), !hk.split, func() {
 								dm.Split = false
 								dm.LayoutSet = true
@@ -1349,10 +1388,9 @@ func (m *Module) renderExternalDiffModal(p uikit.Palette) {
 						if k.diff == nil {
 							return
 						}
-						diffHost := ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill)).Direction(ui.LeftToRight)
-						uikit.AttachDiffFont(k.diff, p, -0.5, diffHost)
-						diffHost.Children(func() {
-							editor.DiffView(k.diff).Key("cws-extdiff-view-"+k.path).Style(style.Grow(1), style.Width(style.Fill))
+						uikit.RenderDiffWithMinimap(k.diff, p, uikit.DiffMinimapOptions{
+							Key:        "cws-extdiff-view-" + k.path,
+							FontOffset: -0.5,
 						})
 					})
 
@@ -1684,12 +1722,27 @@ func (m *Module) openCodeEditorFindBarWith(showReplace bool) {
 	m.trackFeature(telemetry.CategoryShortcut, "workspace.editor.find", "workspace", nil)
 }
 
+func (m *Module) cancelCodeTabFindDebounce() {
+	if m.cwsPower == nil {
+		return
+	}
+	pw := m.cwsPower
+	pw.findSearchGen.Add(1)
+	pw.findDebounceMu.Lock()
+	if pw.findDebounceTimer != nil {
+		pw.findDebounceTimer.Stop()
+		pw.findDebounceTimer = nil
+	}
+	pw.findDebounceMu.Unlock()
+}
+
 func (m *Module) closeCodeEditorFindBar() {
 	pw := m.ensureCWSPower()
 	fb := &pw.FindBar
 	if !fb.Open {
 		return
 	}
+	m.cancelCodeTabFindDebounce()
 	wasSecondary := fb.TargetSecondary
 	fb.Open = false
 	fb.InSelection = false
@@ -1709,6 +1762,8 @@ func (m *Module) closeCodeEditorFindBar() {
 	}
 	fb.cachedPath = ""
 	fb.matches = nil
+	fb.MatchesTruncated = false
+	fb.Searching = false
 	fb.RegexErr = ""
 	if wasSecondary {
 		if sec := m.secondarySplitTab(); sec != nil && sec.SecondaryEditorHandle.Valid() {
@@ -1729,89 +1784,457 @@ func isPureASCIIString(s string) bool {
 	return true
 }
 
-func asciiEqualFoldString(a, b string) bool {
-	if len(a) != len(b) {
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func asciiEqualFoldLowerNeedle(segment string, lowerNeedle []byte) bool {
+	if len(segment) != len(lowerNeedle) {
 		return false
 	}
-	for i := 0; i < len(a); i++ {
-		ca, cb := a[i], b[i]
-		if ca == cb {
-			continue
+	for i := 0; i < len(lowerNeedle); i++ {
+		c := segment[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
 		}
-		if ca >= 'A' && ca <= 'Z' {
-			ca += 'a' - 'A'
-		}
-		if cb >= 'A' && cb <= 'Z' {
-			cb += 'a' - 'A'
-		}
-		if ca != cb {
+		if c != lowerNeedle[i] {
 			return false
 		}
 	}
 	return true
 }
 
-func indexASCIIFoldString(haystack, needle string, lowerFirst, upperFirst byte) int {
-	qLen := len(needle)
-	n := len(haystack)
-	if qLen == 0 {
-		return 0
+func canonicalFoldRune(r rune) rune {
+	if r < utf8.RuneSelf {
+		if r >= 'a' && r <= 'z' {
+			return r - ('a' - 'A')
+		}
+		return r
 	}
-	if qLen > n {
-		return -1
+	minR := r
+	for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+		if next < minR {
+			minR = next
+		}
 	}
-	maxStart := n - qLen
-	if lowerFirst == upperFirst {
-		for pos := 0; pos <= maxStart; {
-			rel := strings.IndexByte(haystack[pos:maxStart+1], lowerFirst)
-			if rel < 0 {
-				return -1
+	return minR
+}
+
+func findAllASCIIFoldKMP(
+	text, sub string,
+	lowerNeedle []byte,
+	scopeStart, startPos int,
+	wholeWord bool,
+	maxMatches int,
+	isCanceled func() bool,
+	out [][2]int,
+) ([][2]int, bool, bool) {
+	m := len(lowerNeedle)
+	lps := make([]int, m)
+	for i, l := 1, 0; i < m; {
+		if lowerNeedle[i] == lowerNeedle[l] {
+			l++
+			lps[i] = l
+			i++
+		} else if l > 0 {
+			l = lps[l-1]
+		} else {
+			i++
+		}
+	}
+	n := len(sub)
+	for i, j := startPos, 0; i < n; i++ {
+		if (i&0x3ff) == 0 && isCanceled != nil && isCanceled() {
+			return nil, false, true
+		}
+		b := asciiLowerByte(sub[i])
+		for j > 0 && b != lowerNeedle[j] {
+			j = lps[j-1]
+		}
+		if b == lowerNeedle[j] {
+			j++
+			if j == m {
+				s := scopeStart + i - m + 1
+				e := scopeStart + i + 1
+				if !wholeWord || isEditorWholeWordRange(text, s, e) {
+					if maxMatches > 0 && len(out) >= maxMatches {
+						return out, true, false
+					}
+					out = append(out, [2]int{s, e})
+					j = 0
+				} else {
+					j = lps[j-1]
+				}
 			}
-			idx := pos + rel
-			if qLen == 1 || asciiEqualFoldString(haystack[idx+1:idx+qLen], needle[1:]) {
-				return idx
+		}
+	}
+	return out, false, false
+}
+
+// findAllASCIIFoldMatches performs a strictly O(N) single-pass case-insensitive ASCII search.
+// Both lowercase and uppercase first-byte cursors advance monotonically without ever rescanning
+// previously searched text, and degenerate multi-byte inputs automatically switch to linear KMP.
+func findAllASCIIFoldMatches(
+	text, query string,
+	scopeStart, scopeEnd int,
+	wholeWord bool,
+	maxMatches int,
+	isCanceled func() bool,
+) ([][2]int, bool, bool) {
+	sub := text[scopeStart:scopeEnd]
+	n := len(sub)
+	qLen := len(query)
+	if qLen == 0 || qLen > n {
+		return nil, false, false
+	}
+
+	var stackNeedle [64]byte
+	var lowerNeedle []byte
+	if qLen <= len(stackNeedle) {
+		lowerNeedle = stackNeedle[:qLen]
+	} else {
+		lowerNeedle = make([]byte, qLen)
+	}
+	for i := 0; i < qLen; i++ {
+		lowerNeedle[i] = asciiLowerByte(query[i])
+	}
+
+	lowerFirst := lowerNeedle[0]
+	upperFirst := lowerFirst
+	if lowerFirst >= 'a' && lowerFirst <= 'z' {
+		upperFirst = lowerFirst - ('a' - 'A')
+	}
+
+	var out [][2]int
+	maxStart := n - qLen
+	steps := 0
+
+	// Lightweight prefix sampling to pre-size result slice and eliminate growslice copies
+	// on dense matches while keeping 0 allocations for zero-match queries.
+	estimateSingleCap := func() int {
+		sampleLen := min(n, 256)
+		hits := 0
+		if lowerFirst == upperFirst {
+			for i := 0; i < sampleLen; i++ {
+				if sub[i] == lowerFirst {
+					hits++
+				}
+			}
+		} else {
+			for i := 0; i < sampleLen; i++ {
+				if b := sub[i]; b == lowerFirst || b == upperFirst {
+					hits++
+				}
+			}
+		}
+		if hits == 0 {
+			return 0
+		}
+		est := (hits*n)/sampleLen + 64
+		if est > n {
+			est = n
+		}
+		if maxMatches > 0 && est > maxMatches {
+			est = maxMatches
+		}
+		return est
+	}
+
+	if qLen == 1 {
+		if capHint := estimateSingleCap(); capHint > 0 {
+			out = make([][2]int, 0, capHint)
+		}
+		if lowerFirst == upperFirst {
+			for pos := 0; pos <= maxStart; {
+				steps++
+				if (steps&0x3ff) == 0 && isCanceled != nil && isCanceled() {
+					return nil, false, true
+				}
+				var idx int
+				if sub[pos] == lowerFirst {
+					idx = pos
+				} else {
+					rel := strings.IndexByte(sub[pos:], lowerFirst)
+					if rel < 0 {
+						break
+					}
+					idx = pos + rel
+				}
+				s, e := scopeStart+idx, scopeStart+idx+1
+				if !wholeWord || isEditorWholeWordRange(text, s, e) {
+					if maxMatches > 0 && len(out) >= maxMatches {
+						return out, true, false
+					}
+					out = append(out, [2]int{s, e})
+				}
+				pos = idx + 1
+			}
+			return out, false, false
+		}
+		if !wholeWord && isCanceled == nil && maxMatches == 0 {
+			nextLo, nextHi := -2, -2
+			for pos := 0; pos <= maxStart; {
+				if b := sub[pos]; b == lowerFirst || b == upperFirst {
+					out = append(out, [2]int{scopeStart + pos, scopeStart + pos + 1})
+					pos++
+					continue
+				}
+				if nextLo != -1 && nextLo < pos {
+					rel := strings.IndexByte(sub[pos:], lowerFirst)
+					if rel < 0 {
+						nextLo = -1
+					} else {
+						nextLo = pos + rel
+					}
+				}
+				if nextHi != -1 && nextHi < pos {
+					rel := strings.IndexByte(sub[pos:], upperFirst)
+					if rel < 0 {
+						nextHi = -1
+					} else {
+						nextHi = pos + rel
+					}
+				}
+				var idx int
+				switch {
+				case nextLo < 0 && nextHi < 0:
+					return out, false, false
+				case nextLo < 0:
+					idx = nextHi
+				case nextHi < 0:
+					idx = nextLo
+				case nextLo < nextHi:
+					idx = nextLo
+				default:
+					idx = nextHi
+				}
+				out = append(out, [2]int{scopeStart + idx, scopeStart + idx + 1})
+				pos = idx + 1
+			}
+			return out, false, false
+		}
+		nextLo, nextHi := -2, -2
+		for pos := 0; pos <= maxStart; {
+			steps++
+			if (steps&0x3ff) == 0 && isCanceled != nil && isCanceled() {
+				return nil, false, true
+			}
+			var idx int
+			if b := sub[pos]; b == lowerFirst || b == upperFirst {
+				idx = pos
+			} else {
+				if nextLo != -1 && nextLo < pos {
+					rel := strings.IndexByte(sub[pos:], lowerFirst)
+					if rel < 0 {
+						nextLo = -1
+					} else {
+						nextLo = pos + rel
+					}
+				}
+				if nextHi != -1 && nextHi < pos {
+					rel := strings.IndexByte(sub[pos:], upperFirst)
+					if rel < 0 {
+						nextHi = -1
+					} else {
+						nextHi = pos + rel
+					}
+				}
+				switch {
+				case nextLo < 0 && nextHi < 0:
+					return out, false, false
+				case nextLo < 0:
+					idx = nextHi
+				case nextHi < 0:
+					idx = nextLo
+				case nextLo < nextHi:
+					idx = nextLo
+				default:
+					idx = nextHi
+				}
+			}
+			s, e := scopeStart+idx, scopeStart+idx+1
+			if !wholeWord || isEditorWholeWordRange(text, s, e) {
+				if maxMatches > 0 && len(out) >= maxMatches {
+					return out, true, false
+				}
+				out = append(out, [2]int{s, e})
 			}
 			pos = idx + 1
 		}
-		return -1
+		return out, false, false
 	}
+
+	// Multi-byte ASCII query: persistent non-backtracking first-byte cursors + O(1) tail/mid probes,
+	// with automatic fallback to linear KMP if comparison budget indicates adversarial periodic input.
+	lastIdx := qLen - 1
+	lastByte := lowerNeedle[lastIdx]
+	midIdx := qLen / 2
+	for k := 1; k < lastIdx; k++ {
+		if lowerNeedle[k] != lowerFirst && lowerNeedle[k] != lastByte {
+			midIdx = k
+			break
+		}
+	}
+	midByte := lowerNeedle[midIdx]
+	compBudget := n * 4
+	compWork := 0
+
 	nextLo, nextHi := -2, -2
 	for pos := 0; pos <= maxStart; {
-		if nextLo != -1 && nextLo < pos {
-			rel := strings.IndexByte(haystack[pos:maxStart+1], lowerFirst)
-			if rel < 0 {
-				nextLo = -1
-			} else {
-				nextLo = pos + rel
-			}
-		}
-		if nextHi != -1 && nextHi < pos {
-			rel := strings.IndexByte(haystack[pos:maxStart+1], upperFirst)
-			if rel < 0 {
-				nextHi = -1
-			} else {
-				nextHi = pos + rel
-			}
+		steps++
+		if (steps&0x3ff) == 0 && isCanceled != nil && isCanceled() {
+			return nil, false, true
 		}
 		var idx int
-		switch {
-		case nextLo < 0 && nextHi < 0:
-			return -1
-		case nextLo < 0:
-			idx = nextHi
-		case nextHi < 0:
-			idx = nextLo
-		case nextLo < nextHi:
-			idx = nextLo
-		default:
-			idx = nextHi
+		if lowerFirst == upperFirst {
+			if sub[pos] == lowerFirst {
+				idx = pos
+			} else {
+				rel := strings.IndexByte(sub[pos:maxStart+1], lowerFirst)
+				if rel < 0 {
+					break
+				}
+				idx = pos + rel
+			}
+		} else {
+			if b := sub[pos]; b == lowerFirst || b == upperFirst {
+				idx = pos
+			} else {
+				if nextLo != -1 && nextLo < pos {
+					rel := strings.IndexByte(sub[pos:maxStart+1], lowerFirst)
+					if rel < 0 {
+						nextLo = -1
+					} else {
+						nextLo = pos + rel
+					}
+				}
+				if nextHi != -1 && nextHi < pos {
+					rel := strings.IndexByte(sub[pos:maxStart+1], upperFirst)
+					if rel < 0 {
+						nextHi = -1
+					} else {
+						nextHi = pos + rel
+					}
+				}
+				switch {
+				case nextLo < 0 && nextHi < 0:
+					return out, false, false
+				case nextLo < 0:
+					idx = nextHi
+				case nextHi < 0:
+					idx = nextLo
+				case nextLo < nextHi:
+					idx = nextLo
+				default:
+					idx = nextHi
+				}
+			}
 		}
-		if qLen == 1 || asciiEqualFoldString(haystack[idx+1:idx+qLen], needle[1:]) {
-			return idx
+
+		matched := false
+		if asciiLowerByte(sub[idx+lastIdx]) == lastByte &&
+			(qLen <= 2 || asciiLowerByte(sub[idx+midIdx]) == midByte) {
+			compWork += qLen
+			if qLen <= 2 || asciiEqualFoldLowerNeedle(sub[idx+1:idx+lastIdx], lowerNeedle[1:lastIdx]) {
+				matched = true
+			} else if compWork > compBudget {
+				return findAllASCIIFoldKMP(text, sub, lowerNeedle, scopeStart, idx+1, wholeWord, maxMatches, isCanceled, out)
+			}
+		}
+		if matched {
+			s, e := scopeStart+idx, scopeStart+idx+qLen
+			if !wholeWord || isEditorWholeWordRange(text, s, e) {
+				if maxMatches > 0 && len(out) >= maxMatches {
+					return out, true, false
+				}
+				out = append(out, [2]int{s, e})
+				pos = idx + qLen
+				continue
+			}
 		}
 		pos = idx + 1
 	}
-	return -1
+	return out, false, false
+}
+
+// findAllUnicodeFoldMatches performs a strictly O(N+M) streaming KMP search over canonical
+// Unicode simple-case-folded runes while tracking exact original UTF-8 byte boundaries.
+func findAllUnicodeFoldMatches(
+	text, query string,
+	scopeStart, scopeEnd int,
+	wholeWord bool,
+	maxMatches int,
+	isCanceled func() bool,
+) ([][2]int, bool, bool) {
+	qRunes := make([]rune, 0, len(query))
+	for _, r := range query {
+		qRunes = append(qRunes, canonicalFoldRune(r))
+	}
+	m := len(qRunes)
+	if m == 0 {
+		return nil, false, false
+	}
+
+	lps := make([]int, m)
+	for i, l := 1, 0; i < m; {
+		if qRunes[i] == qRunes[l] {
+			l++
+			lps[i] = l
+			i++
+		} else if l > 0 {
+			l = lps[l-1]
+		} else {
+			i++
+		}
+	}
+
+	sub := text[scopeStart:scopeEnd]
+	recentStarts := make([]int, m)
+	var out [][2]int
+	runeCount := 0
+	j := 0
+
+	for bytePos := 0; bytePos < len(sub); {
+		if (runeCount&0x3ff) == 0 && isCanceled != nil && isCanceled() {
+			return nil, false, true
+		}
+		var r rune
+		var w int
+		if b := sub[bytePos]; b < utf8.RuneSelf {
+			r = rune(b)
+			w = 1
+		} else {
+			r, w = utf8.DecodeRuneInString(sub[bytePos:])
+		}
+		recentStarts[runeCount%m] = bytePos
+		runeCount++
+
+		fr := canonicalFoldRune(r)
+		for j > 0 && fr != qRunes[j] {
+			j = lps[j-1]
+		}
+		if fr == qRunes[j] {
+			j++
+			if j == m {
+				startOff := scopeStart + recentStarts[(runeCount-m)%m]
+				endOff := scopeStart + bytePos + w
+				if !wholeWord || isEditorWholeWordRange(text, startOff, endOff) {
+					if maxMatches > 0 && len(out) >= maxMatches {
+						return out, true, false
+					}
+					out = append(out, [2]int{startOff, endOff})
+					j = 0
+				} else {
+					j = lps[j-1]
+				}
+			}
+		}
+		bytePos += w
+	}
+	return out, false, false
 }
 
 func isEditorWordRune(r rune) bool {
@@ -1844,8 +2267,19 @@ func findAllBufferByteMatchesAdvanced(
 	caseSensitive, wholeWord, useRegex bool,
 	scopeStart, scopeEnd int,
 ) ([][2]int, *regexp.Regexp, error) {
+	matches, _, re, _, err := findAllBufferByteMatchesBounded(text, query, caseSensitive, wholeWord, useRegex, scopeStart, scopeEnd, 0, nil)
+	return matches, re, err
+}
+
+func findAllBufferByteMatchesBounded(
+	text, query string,
+	caseSensitive, wholeWord, useRegex bool,
+	scopeStart, scopeEnd int,
+	maxMatches int,
+	isCanceled func() bool,
+) ([][2]int, bool, *regexp.Regexp, bool, error) {
 	if text == "" || query == "" {
-		return nil, nil, nil
+		return nil, false, nil, false, nil
 	}
 	if scopeStart < 0 {
 		scopeStart = 0
@@ -1854,7 +2288,10 @@ func findAllBufferByteMatchesAdvanced(
 		scopeEnd = len(text)
 	}
 	if scopeStart >= scopeEnd {
-		return nil, nil, nil
+		return nil, false, nil, false, nil
+	}
+	if isCanceled != nil && isCanceled() {
+		return nil, false, nil, true, nil
 	}
 	if useRegex {
 		expr := query
@@ -1863,32 +2300,57 @@ func findAllBufferByteMatchesAdvanced(
 		}
 		re, err := regexp.Compile("(?m)" + expr)
 		if err != nil {
-			return nil, nil, err
+			return nil, false, nil, false, err
 		}
-		raw := re.FindAllStringIndex(text[scopeStart:scopeEnd], -1)
+		regexLimit := -1
+		if maxMatches > 0 && !wholeWord {
+			regexLimit = maxMatches + 1
+		}
+		raw := re.FindAllStringIndex(text[scopeStart:scopeEnd], regexLimit)
+		if isCanceled != nil && isCanceled() {
+			return nil, false, re, true, nil
+		}
 		if len(raw) == 0 {
-			return nil, re, nil
+			return nil, false, re, false, nil
 		}
-		out := make([][2]int, 0, len(raw))
-		for _, pair := range raw {
+		capHint := len(raw)
+		if maxMatches > 0 && capHint > maxMatches {
+			capHint = maxMatches
+		}
+		out := make([][2]int, 0, capHint)
+		truncated := false
+		for i, pair := range raw {
+			if (i&0x3ff) == 0 && isCanceled != nil && isCanceled() {
+				return nil, false, re, true, nil
+			}
 			if len(pair) == 2 && pair[1] >= pair[0] {
 				s, e := scopeStart+pair[0], scopeStart+pair[1]
 				if wholeWord && e > s && !isEditorWholeWordRange(text, s, e) {
 					continue
 				}
+				if maxMatches > 0 && len(out) >= maxMatches {
+					truncated = true
+					break
+				}
 				out = append(out, [2]int{s, e})
 			}
 		}
-		return out, re, nil
+		return out, truncated, re, false, nil
 	}
-	if len(query) > scopeEnd-scopeStart {
-		return nil, nil, nil
-	}
+
 	sub := text[scopeStart:scopeEnd]
-	var out [][2]int
 	if caseSensitive {
 		qLen := len(query)
+		if qLen > len(sub) {
+			return nil, false, nil, false, nil
+		}
+		var out [][2]int
+		steps := 0
 		for pos := 0; pos <= len(sub)-qLen; {
+			steps++
+			if (steps&0x3ff) == 0 && isCanceled != nil && isCanceled() {
+				return nil, false, nil, true, nil
+			}
 			rel := strings.Index(sub[pos:], query)
 			if rel < 0 {
 				break
@@ -1896,56 +2358,73 @@ func findAllBufferByteMatchesAdvanced(
 			idx := pos + rel
 			s, e := scopeStart+idx, scopeStart+idx+qLen
 			if !wholeWord || isEditorWholeWordRange(text, s, e) {
+				if maxMatches > 0 && len(out) >= maxMatches {
+					return out, true, nil, false, nil
+				}
 				out = append(out, [2]int{s, e})
 			}
 			pos = idx + qLen
 		}
-		return out, nil, nil
+		return out, false, nil, false, nil
 	}
 	if isPureASCIIString(query) {
-		first := query[0]
-		lowerFirst, upperFirst := first, first
-		if first >= 'A' && first <= 'Z' {
-			lowerFirst = first + ('a' - 'A')
-		} else if first >= 'a' && first <= 'z' {
-			upperFirst = first - ('a' - 'A')
+		if len(query) > len(sub) {
+			return nil, false, nil, false, nil
 		}
-		qLen := len(query)
-		for pos := 0; pos <= len(sub)-qLen; {
-			rel := indexASCIIFoldString(sub[pos:], query, lowerFirst, upperFirst)
-			if rel < 0 {
-				break
-			}
-			idx := pos + rel
-			s, e := scopeStart+idx, scopeStart+idx+qLen
-			if !wholeWord || isEditorWholeWordRange(text, s, e) {
-				out = append(out, [2]int{s, e})
-			}
-			pos = idx + qLen
-		}
-		return out, nil, nil
+		out, truncated, canceled := findAllASCIIFoldMatches(text, query, scopeStart, scopeEnd, wholeWord, maxMatches, isCanceled)
+		return out, truncated, nil, canceled, nil
 	}
-	re, err := regexp.Compile("(?i)" + regexp.QuoteMeta(query))
+	out, truncated, canceled := findAllUnicodeFoldMatches(text, query, scopeStart, scopeEnd, wholeWord, maxMatches, isCanceled)
+	return out, truncated, nil, canceled, nil
+}
+
+func (m *Module) applyCodeTabFindResult(
+	p uikit.Palette,
+	tab *codeEditorTab,
+	matches [][2]int,
+	truncated bool,
+	re *regexp.Regexp,
+	err error,
+) {
+	pw := m.ensureCWSPower()
+	fb := &pw.FindBar
+	st := m.findBarEditorState(tab)
+	fb.Searching = false
 	if err != nil {
-		return nil, nil, err
-	}
-	raw := re.FindAllStringIndex(sub, -1)
-	if len(raw) == 0 {
-		return nil, nil, nil
-	}
-	out = make([][2]int, 0, len(raw))
-	for _, pair := range raw {
-		if len(pair) == 2 && pair[1] > pair[0] {
-			s, e := scopeStart+pair[0], scopeStart+pair[1]
-			if !wholeWord || isEditorWholeWordRange(text, s, e) {
-				out = append(out, [2]int{s, e})
+		fb.RegexErr = err.Error()
+		fb.compiledRe = nil
+		fb.matches = nil
+		fb.MatchesTruncated = false
+		fb.currentIdx = 0
+	} else {
+		fb.RegexErr = ""
+		fb.compiledRe = re
+		fb.matches = matches
+		fb.MatchesTruncated = truncated
+		if len(fb.matches) == 0 {
+			fb.currentIdx = 0
+		} else if fb.currentIdx < 0 || fb.currentIdx >= len(fb.matches) {
+			curOff := 0
+			if st != nil {
+				curOff = ui.Untrack(func() int { return st.Cursor() })
+			}
+			fb.currentIdx = 0
+			for i, match := range fb.matches {
+				if match[0] >= curOff {
+					fb.currentIdx = i
+					break
+				}
 			}
 		}
 	}
-	return out, nil, nil
+	m.applyCodeTabFindHighlights(p, tab)
 }
 
 func (m *Module) syncCodeTabFindMatches(p uikit.Palette, tab *codeEditorTab, forceHighlights bool) {
+	m.syncCodeTabFindMatchesInternal(p, tab, forceHighlights, false)
+}
+
+func (m *Module) syncCodeTabFindMatchesInternal(p uikit.Palette, tab *codeEditorTab, forceHighlights, forceResolvePending bool) {
 	pw := m.ensureCWSPower()
 	fb := &pw.FindBar
 	if tab == nil || tab.EditBuf == nil {
@@ -1972,7 +2451,8 @@ func (m *Module) syncCodeTabFindMatches(p uikit.Palette, tab *codeEditorTab, for
 		fb.cachedInSel != fb.InSelection ||
 		fb.cachedScopeStart != fb.ScopeStart ||
 		fb.cachedScopeEnd != fb.ScopeEnd
-	if changed {
+	if changed || (forceResolvePending && fb.Searching) {
+		m.cancelCodeTabFindDebounce()
 		fb.cachedPath = tab.Path
 		fb.cachedBufVer = ver
 		fb.cachedQuery = fb.Query
@@ -1984,6 +2464,8 @@ func (m *Module) syncCodeTabFindMatches(p uikit.Palette, tab *codeEditorTab, for
 		fb.cachedScopeEnd = fb.ScopeEnd
 		fb.RegexErr = ""
 		fb.compiledRe = nil
+		fb.MatchesTruncated = false
+		fb.Searching = false
 		if fb.Query == "" {
 			fb.matches = nil
 			fb.currentIdx = 0
@@ -1994,33 +2476,104 @@ func (m *Module) syncCodeTabFindMatches(p uikit.Palette, tab *codeEditorTab, for
 				s0 = max(0, min(fb.ScopeStart, len(full)))
 				s1 = max(s0, min(fb.ScopeEnd, len(full)))
 			}
-			matches, re, err := findAllBufferByteMatchesAdvanced(full, fb.Query, fb.CaseSensitive, fb.WholeWord, fb.UseRegex, s0, s1)
-			if err != nil {
-				fb.RegexErr = err.Error()
-				fb.matches = nil
-				fb.currentIdx = 0
-			} else {
-				fb.compiledRe = re
-				fb.matches = matches
-				if len(fb.matches) == 0 {
-					fb.currentIdx = 0
-				} else if fb.currentIdx < 0 || fb.currentIdx >= len(fb.matches) {
-					curOff := ui.Untrack(func() int { return st.Cursor() })
-					fb.currentIdx = 0
-					for i, match := range fb.matches {
-						if match[0] >= curOff {
-							fb.currentIdx = i
-							break
-						}
-					}
-				}
-			}
+			matches, truncated, re, _, err := findAllBufferByteMatchesBounded(
+				full, fb.Query, fb.CaseSensitive, fb.WholeWord, fb.UseRegex, s0, s1, maxEditorFindMatches, nil,
+			)
+			m.applyCodeTabFindResult(p, tab, matches, truncated, re, err)
+			return
 		}
 		forceHighlights = true
 	}
 	if forceHighlights {
 		m.applyCodeTabFindHighlights(p, tab)
 	}
+}
+
+// scheduleCodeTabFindMatches handles live FindBar input changes: small non-regex buffers run
+// immediately in sub-millisecond O(N) time; large buffers (>64 KiB) or regex queries debounce
+// and scan off the UI thread with generation-based stale-query cancellation.
+func (m *Module) scheduleCodeTabFindMatches(p uikit.Palette, tab *codeEditorTab, findRev *ui.Signal[uint64]) {
+	if tab == nil || tab.EditBuf == nil {
+		return
+	}
+	pw := m.ensureCWSPower()
+	fb := &pw.FindBar
+	if fb.Query == "" || !m.shouldRunWorkspaceIOAsync() || (!fb.UseRegex && tab.EditBuf.Len() <= editorFindAsyncThreshold) {
+		m.syncCodeTabFindMatches(p, tab, false)
+		if findRev != nil {
+			findRev.Set(findRev.Peek() + 1)
+		}
+		return
+	}
+
+	gen := pw.findSearchGen.Add(1)
+	ver := tab.EditBuf.Version()
+	tabPath := tab.Path
+	query := fb.Query
+	caseSens := fb.CaseSensitive
+	wholeWord := fb.WholeWord
+	useRegex := fb.UseRegex
+	inSel := fb.InSelection
+	scopeStart := fb.ScopeStart
+	scopeEnd := fb.ScopeEnd
+
+	fb.cachedPath = tabPath
+	fb.cachedBufVer = ver
+	fb.cachedQuery = query
+	fb.cachedCase = caseSens
+	fb.cachedWholeWord = wholeWord
+	fb.cachedUseRegex = useRegex
+	fb.cachedInSel = inSel
+	fb.cachedScopeStart = scopeStart
+	fb.cachedScopeEnd = scopeEnd
+	fb.Searching = true
+	fb.RegexErr = ""
+	if findRev != nil {
+		findRev.Set(findRev.Peek() + 1)
+	}
+
+	pw.findDebounceMu.Lock()
+	if pw.findDebounceTimer != nil {
+		pw.findDebounceTimer.Stop()
+	}
+	pw.findDebounceTimer = time.AfterFunc(editorFindDebounce, func() {
+		m.updateUI(func() {
+			if m.quitting || pw.findSearchGen.Load() != gen {
+				return
+			}
+			if !fb.Open || tab.EditBuf == nil || tab.EditBuf.Version() != ver || !equalPath(tab.Path, tabPath) {
+				return
+			}
+			full := tab.EditBuf.String()
+			s0, s1 := 0, len(full)
+			if inSel {
+				s0 = max(0, min(scopeStart, len(full)))
+				s1 = max(s0, min(scopeEnd, len(full)))
+			}
+			go func() {
+				matches, truncated, re, canceled, err := findAllBufferByteMatchesBounded(
+					full, query, caseSens, wholeWord, useRegex, s0, s1, maxEditorFindMatches,
+					func() bool { return m.quittingAtomic.Load() || pw.findSearchGen.Load() != gen },
+				)
+				if canceled {
+					return
+				}
+				m.updateUI(func() {
+					if m.quitting || pw.findSearchGen.Load() != gen {
+						return
+					}
+					if !fb.Open || tab.EditBuf == nil || tab.EditBuf.Version() != ver || !equalPath(tab.Path, tabPath) {
+						return
+					}
+					m.applyCodeTabFindResult(p, tab, matches, truncated, re, err)
+					if findRev != nil {
+						findRev.Set(findRev.Peek() + 1)
+					}
+				})
+			}()
+		})
+	})
+	pw.findDebounceMu.Unlock()
 }
 
 func (m *Module) applyCodeTabFindHighlights(p uikit.Palette, tab *codeEditorTab) {
@@ -2064,7 +2617,7 @@ func (m *Module) applyCodeTabFindHighlights(p uikit.Palette, tab *codeEditorTab)
 func (m *Module) stepCodeTabFindMatch(p uikit.Palette, tab *codeEditorTab, delta int) {
 	pw := m.ensureCWSPower()
 	fb := &pw.FindBar
-	m.syncCodeTabFindMatches(p, tab, false)
+	m.syncCodeTabFindMatchesInternal(p, tab, false, true)
 	st := m.findBarEditorState(tab)
 	if len(fb.matches) == 0 || tab == nil || st == nil || tab.EditBuf == nil {
 		return
@@ -2092,7 +2645,7 @@ func expandFindBarReplacement(fb *codeEditorFindBarState, fullText string, match
 func (m *Module) replaceCurrentCodeTabMatch(p uikit.Palette, tab *codeEditorTab) {
 	pw := m.ensureCWSPower()
 	fb := &pw.FindBar
-	m.syncCodeTabFindMatches(p, tab, false)
+	m.syncCodeTabFindMatchesInternal(p, tab, false, true)
 	st := m.findBarEditorState(tab)
 	if len(fb.matches) == 0 || tab == nil || tab.EditBuf == nil || st == nil {
 		return
@@ -2125,18 +2678,35 @@ func (m *Module) replaceCurrentCodeTabMatch(p uikit.Palette, tab *codeEditorTab)
 func (m *Module) replaceAllCodeTabMatches(p uikit.Palette, tab *codeEditorTab) {
 	pw := m.ensureCWSPower()
 	fb := &pw.FindBar
-	m.syncCodeTabFindMatches(p, tab, false)
+	m.syncCodeTabFindMatchesInternal(p, tab, false, true)
 	if len(fb.matches) == 0 || tab == nil || tab.EditBuf == nil {
 		return
 	}
-	count := len(fb.matches)
-	edits := make([]editor.Edit, count)
+	matches := fb.matches
 	fullText := ""
-	if fb.UseRegex && fb.compiledRe != nil {
+	if fb.MatchesTruncated {
+		fullText = tab.EditBuf.String()
+		s0, s1 := 0, len(fullText)
+		if fb.InSelection {
+			s0 = max(0, min(fb.ScopeStart, len(fullText)))
+			s1 = max(s0, min(fb.ScopeEnd, len(fullText)))
+		}
+		allMatches, re, err := findAllBufferByteMatchesAdvanced(fullText, fb.Query, fb.CaseSensitive, fb.WholeWord, fb.UseRegex, s0, s1)
+		if err != nil || len(allMatches) == 0 {
+			return
+		}
+		matches = allMatches
+		if re != nil {
+			fb.compiledRe = re
+		}
+	}
+	count := len(matches)
+	edits := make([]editor.Edit, count)
+	if fullText == "" && fb.UseRegex && fb.compiledRe != nil {
 		fullText = tab.EditBuf.String()
 	}
 	totalDelta := 0
-	for i, match := range fb.matches {
+	for i, match := range matches {
 		rep := fb.ReplaceText
 		if fullText != "" {
 			rep = expandFindBarReplacement(fb, fullText, match)
@@ -2192,8 +2762,7 @@ func (m *Module) renderCodeTabFindReplaceBarForPane(p uikit.Palette, tab *codeEd
 
 					ui.Icon(uikit.IconSearch).Style(uikit.SizeAttr(12, 12), style.TextColor(p.TextMuted), style.NoShrink(true))
 					qSig := uikit.BindString(&fb.Query, func(string) {
-						m.syncCodeTabFindMatches(p, tab, false)
-						findRev.Set(findRev.Peek() + 1)
+						m.scheduleCodeTabFindMatches(p, tab, findRev)
 					})
 					var qInp *ui.TextInputElement
 					qInp = ui.TextInputBase(qSig).
@@ -2234,26 +2803,34 @@ func (m *Module) renderCodeTabFindReplaceBarForPane(p uikit.Palette, tab *codeEd
 					fb.QueryInput = qInp
 
 					type findCountKey struct {
-						hasQuery bool
-						regexErr string
-						cur      int
-						total    int
-						locale   string
+						hasQuery  bool
+						searching bool
+						truncated bool
+						regexErr  string
+						cur       int
+						total     int
+						locale    string
 					}
 					ui.DynamicOn(func() findCountKey {
 						m.editorRev.Track()
 						_ = findRev.Get()
 						m.syncCodeTabFindMatches(p, tab, false)
 						return findCountKey{
-							hasQuery: fb.Query != "",
-							regexErr: fb.RegexErr,
-							cur:      fb.currentIdx,
-							total:    len(fb.matches),
-							locale:   i18n.Active(),
+							hasQuery:  fb.Query != "",
+							searching: fb.Searching,
+							truncated: fb.MatchesTruncated,
+							regexErr:  fb.RegexErr,
+							cur:       fb.currentIdx,
+							total:     len(fb.matches),
+							locale:    i18n.Active(),
 						}
 					}, func(ck findCountKey) {
 						if ck.regexErr != "" {
 							ui.Text(i18n.T("t_codews_find_regex_err")).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.Danger), style.NoShrink(true), style.SingleLine(true))
+							return
+						}
+						if ck.searching {
+							ui.Text(i18n.T("t_terminal_search_searching")).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted), style.NoShrink(true), style.SingleLine(true))
 							return
 						}
 						if ck.hasQuery {
@@ -2263,9 +2840,13 @@ func (m *Module) renderCodeTabFindReplaceBarForPane(p uikit.Palette, tab *codeEd
 								cntLbl = i18n.T("t_codews_find_no_match")
 								cntCol = p.Warning
 							} else {
+								var totalVal any = ck.total
+								if ck.truncated {
+									totalVal = fmt.Sprintf("%d+", ck.total)
+								}
 								cntLbl = i18n.Tf("t_codews_find_count", i18n.Args{
 									"cur":   ck.cur + 1,
-									"total": ck.total,
+									"total": totalVal,
 								})
 							}
 
@@ -2430,19 +3011,27 @@ func (m *Module) refreshQuickOpenHitsCached(query string) {
 	folders, fp := m.quickOpenSearchFoldersAndFingerprint()
 	gen := m.codeWS.DirCacheGen
 
+	if len(folders) == 0 {
+		m.codeWS.QuickOpen.Hits = codews.FilterQuickOpenWithRecent(nil, m.codeWS.Data.RecentFiles, folders, query, 45)
+		m.codeWS.QuickOpen.Searching = false
+		return
+	}
+
 	fresh := cache.Fingerprint == fp &&
 		cache.DirCacheGen == gen &&
 		!cache.BuiltAt.IsZero() &&
 		time.Since(cache.BuiltAt) < quickOpenIndexCacheTTL
 
 	if fresh {
-		m.codeWS.QuickOpen.Hits = codews.FilterCachedWorkspaceFiles(cache.Items, query, 45)
+		m.codeWS.QuickOpen.Hits = codews.FilterQuickOpenWithRecent(cache.Items, m.codeWS.Data.RecentFiles, folders, query, 45)
 		m.codeWS.QuickOpen.Searching = false
 		return
 	}
 
 	if cache.Fingerprint == fp && len(cache.Items) > 0 {
-		m.codeWS.QuickOpen.Hits = codews.FilterCachedWorkspaceFiles(cache.Items, query, 45)
+		m.codeWS.QuickOpen.Hits = codews.FilterQuickOpenWithRecent(cache.Items, m.codeWS.Data.RecentFiles, folders, query, 45)
+	} else if len(m.codeWS.Data.RecentFiles) > 0 {
+		m.codeWS.QuickOpen.Hits = codews.FilterQuickOpenWithRecent(nil, m.codeWS.Data.RecentFiles, folders, query, 45)
 	}
 
 	if !m.shouldRunWorkspaceIOAsync() {
@@ -2452,7 +3041,7 @@ func (m *Module) refreshQuickOpenHitsCached(query string) {
 		cache.BuiltAt = time.Now()
 		cache.Items = items
 		cache.Building = false
-		m.codeWS.QuickOpen.Hits = codews.FilterCachedWorkspaceFiles(items, query, 45)
+		m.codeWS.QuickOpen.Hits = codews.FilterQuickOpenWithRecent(items, m.codeWS.Data.RecentFiles, folders, query, 45)
 		m.codeWS.QuickOpen.Searching = false
 		return
 	}
@@ -2483,7 +3072,10 @@ func (m *Module) refreshQuickOpenHitsCached(query string) {
 			cache.BuiltAt = time.Now()
 			cache.Items = items
 			if m.codeWS.QuickOpen.Open {
-				m.codeWS.QuickOpen.Hits = codews.FilterCachedWorkspaceFiles(items, m.codeWS.QuickOpen.Query, 45)
+				parsed := codews.ParseQuickOpenQuery(m.codeWS.QuickOpen.Query)
+				if parsed.Mode == codews.QuickOpenModeFile {
+					m.codeWS.QuickOpen.Hits = codews.FilterQuickOpenWithRecent(items, m.codeWS.Data.RecentFiles, targetFolders, parsed.Query, 45)
+				}
 				m.codeWS.QuickOpen.Searching = false
 				if m.codeWS.QuickOpen.SelectedIdx >= len(m.codeWS.QuickOpen.Hits) {
 					m.codeWS.QuickOpen.SelectedIdx = 0
@@ -2602,7 +3194,7 @@ func (m *Module) reloadExpandedWorkspaceDirsAfterVisibilityChange() {
 	m.codeWS.DirCacheGen++
 	m.codeWS.TreeRevision++
 	m.codeWS.DirCache = map[string][]codews.DirEntry{}
-	m.codeWS.DirLoading = map[string]bool{}
+	m.codeWS.DirLoading = map[string]uint64{}
 	m.codeWS.DirErrors = map[string]string{}
 	for rawKey, exp := range m.codeWS.Data.ExpandedDirs {
 		if exp {
@@ -2799,23 +3391,48 @@ func (m *Module) remapWorkspacePathsAfterRename(oldPath, newPath string, isDir b
 		}
 		return p, false
 	}
+	if !isDir {
+		m.migrateLocalHistoryFile(oldPath, newPath)
+	}
 	for _, tab := range m.codeWS.Tabs {
 		if tab == nil {
 			continue
 		}
 		if next, ok := remapOne(tab.Path); ok {
+			prevTabPath := tab.Path
+			m.syncTabLSPClose(prevTabPath)
 			tab.Path = next
 			tab.Name = filepath.Base(next)
 			for _, f := range m.codeWS.Data.Folders {
+				if codews.IsRemoteSSHURI(f.Path) {
+					continue
+				}
 				if rel, err := filepath.Rel(f.Path, next); err == nil && !strings.HasPrefix(rel, "..") {
 					tab.RelPath = f.Name + "/" + filepath.ToSlash(rel)
 					break
 				}
 			}
+			m.rekeyEditorTearOutWindow(prevTabPath, next)
+			m.syncTearOutWindowForTab(tab)
+			if isDir {
+				m.migrateLocalHistoryFile(prevTabPath, next)
+			}
+			if tab.EditBuf != nil {
+				m.recordLocalHistorySnapshotWithMeta(next, tab.EditBuf.String(), "rename", tab.Encoding, tab.LineEnding)
+			}
+			m.syncTabLSPOpen(tab)
+		}
+	}
+	if !isDir && m.findWorkspaceCodeTab(newPath) == nil {
+		if txt, enc, eol, ok := readLocalFileSnapshotForHistory(newPath); ok {
+			m.recordLocalHistorySnapshotWithMeta(newPath, txt, "rename", enc, eol)
 		}
 	}
 	if next, ok := remapOne(m.codeWS.ActiveTabPath); ok {
 		m.codeWS.ActiveTabPath = next
+	}
+	if next, ok := remapOne(m.codeWS.Data.SecondaryFilePath); ok {
+		m.codeWS.Data.SecondaryFilePath = next
 	}
 	if next, ok := remapOne(m.codeWS.Data.ActiveSubDir); ok {
 		m.codeWS.Data.ActiveSubDir = next
@@ -2904,39 +3521,44 @@ func (m *Module) remapWorkspacePathsAfterRename(oldPath, newPath string, isDir b
 }
 
 func (m *Module) cleanupWorkspacePathsAfterDelete(targetPath string, isDir bool) {
-	matches := func(p string) bool {
-		if equalPath(p, targetPath) {
-			return true
+	m.cleanupDeletedTreeItems([]treeSelectionItem{{path: targetPath, dir: isDir}})
+}
+
+func (m *Module) cleanupDeletedTreeItems(items []treeSelectionItem) {
+	removed := make(map[string]bool, len(items))
+	dirs := make(map[string]bool)
+	parents := make(map[string]bool)
+	for _, item := range items {
+		key := codews.PathKey(item.path)
+		removed[key] = true
+		if item.dir {
+			dirs[key] = true
 		}
-		return isDir && pathWithinDir(p, targetPath)
+		parents[filepath.Dir(item.path)] = true
 	}
+	matchesKey := func(key string) bool {
+		return removed[key] || (len(dirs) > 0 && treeHasAncestor(dirs, key))
+	}
+	matches := func(p string) bool { return p != "" && matchesKey(codews.PathKey(p)) }
 	kept := make([]*codeEditorTab, 0, len(m.codeWS.Tabs))
 	for _, t := range m.codeWS.Tabs {
-		if t != nil && matches(t.Path) {
+		if t != nil && matches(t.Path) && !t.modified() {
+			m.teardownRemovedCodeTab(t)
 			continue
 		}
 		kept = append(kept, t)
 	}
 	m.codeWS.Tabs = kept
-	if matches(m.codeWS.ActiveTabPath) {
+	if matches(m.codeWS.ActiveTabPath) && m.activeCodeTab() == nil {
+		m.codeWS.ActiveTabPath = ""
 		if len(kept) > 0 {
 			m.codeWS.ActiveTabPath = kept[0].Path
-		} else {
-			m.codeWS.ActiveTabPath = ""
 		}
 	}
 	if matches(m.codeWS.Data.ActiveSubDir) {
 		m.codeWS.Data.ActiveSubDir = ""
 	}
-	if isDir {
-		delKey := strings.TrimRight(codews.PathKey(targetPath), "/")
-		matchesKey := func(k string) bool {
-			if delKey == "" {
-				return false
-			}
-			normK := strings.TrimRight(k, "/")
-			return normK == delKey || strings.HasPrefix(normK, delKey+"/")
-		}
+	if len(dirs) > 0 {
 		for k := range m.codeWS.Data.ScopedSubDirs {
 			if matchesKey(k) {
 				delete(m.codeWS.Data.ScopedSubDirs, k)
@@ -2953,6 +3575,11 @@ func (m *Module) cleanupWorkspacePathsAfterDelete(targetPath string, isDir bool)
 				delete(m.codeWS.ExpandedDirTerms, k)
 			}
 		}
+		for k := range m.codeWS.DirCache {
+			if matches(k) {
+				delete(m.codeWS.DirCache, k)
+			}
+		}
 	}
 	for k := range m.codeWS.Data.ExpandedDirs {
 		_, p := splitExpandedDirKey(k)
@@ -2960,106 +3587,66 @@ func (m *Module) cleanupWorkspacePathsAfterDelete(targetPath string, isDir bool)
 			delete(m.codeWS.Data.ExpandedDirs, k)
 		}
 	}
-	m.codeWS.TreeRevision++
-	m.invalidateTreeDirAndReload(filepath.Dir(targetPath))
+	if matches(m.codeWS.TreeSelectedPath) {
+		m.selectSingleTreePath("", "", false)
+	}
+	reload := make([]string, 0, len(parents))
+	for dir := range parents {
+		reload = append(reload, dir)
+	}
+	m.invalidateTreeDirAndReload(reload...)
+	m.bumpEditorTabChange()
 	m.saveCodeWorkspaceAsync()
 }
 
 // ConfirmDeleteTreeEntry asks confirmation before recycling (Windows local) or deleting (WSL/UNC) a tree entry.
+// Directories open the dedicated preflight occupancy & delete modal (handling terminals, VS Code, and file locks).
 func (m *Module) ConfirmDeleteTreeEntry(targetPath string, isDir bool) {
-	clean := filepath.Clean(strings.TrimSpace(targetPath))
+	if strings.TrimSpace(targetPath) != targetPath {
+		m.toast(i18n.T("t_codews_tree_toast_op_failed"), i18n.T("t_codews_delproj_err_identity_changed"), "error")
+		return
+	}
+	raw := strings.TrimSpace(targetPath)
+	if raw == "" {
+		return
+	}
+	// 先校验远程 SSH URI，避免 Windows 上 filepath.Clean 将 ssh://host/dir 改写为 ssh:\host\dir 导致判断失效（#26）
+	if codews.IsRemoteSSHURI(raw) {
+		m.toast(i18n.T("t_codews_delproj_subdir_modal_title"), i18n.T("t_codews_delproj_err_ssh_unsupported"), "warning")
+		return
+	}
+	clean := filepath.Clean(raw)
 	if clean == "" || clean == "." {
 		return
 	}
-	name := filepath.Base(clean)
-	distro, unixPath, isWSLUNC := envscan.ToWSLUnixPath(clean)
-	permanent := isWSLUNC || strings.HasPrefix(clean, `\\`)
-
-	titleKey := "t_codews_tree_confirm_recycle_title"
-	msgKey := "t_codews_tree_confirm_recycle_msg"
-	confirmKey := "t_disk_action_recycle"
-	if permanent {
-		titleKey = "t_codews_tree_confirm_delete_title"
-		msgKey = "t_codews_tree_confirm_delete_msg"
-		confirmKey = "t_disk_action_delete_perm"
-	}
-
-	m.confirm(host.ConfirmSpec{
-		Title:        i18n.T(titleKey),
-		Message:      i18n.Tf(msgKey, i18n.Args{"name": name, "path": clean}),
-		ConfirmLabel: i18n.T(confirmKey),
-		Danger:       true,
-		OnConfirm: func() {
-			m.executeDeleteTreeEntryAsync(clean, isDir, isWSLUNC, distro, unixPath, permanent)
-		},
-	})
-}
-
-func (m *Module) executeDeleteTreeEntryAsync(cleanPath string, isDir, isWSLUNC bool, wslDistro, wslUnixPath string, permanent bool) {
-	name := filepath.Base(cleanPath)
-	if m.isDemo() {
-		m.toast(i18n.T("t_demo_mode_title"), name, "info")
+	if isDir {
+		m.OpenDeleteSubFolderModal(clean)
 		return
 	}
-
-	opLabel := i18n.T("t_codews_tree_op_delete")
-	runDelete := func() error {
-		err := deleteWorkspaceTreeEntry(context.Background(), cleanPath, isWSLUNC, wslDistro, wslUnixPath, permanent)
-		if err != nil {
-			return filelock.WrapIfLocked(cleanPath, opLabel, err)
-		}
-		return nil
-	}
-
-	handleResult := func(err error) {
-		if err == nil {
-			m.cleanupWorkspacePathsAfterDelete(cleanPath, isDir)
-			m.toast(i18n.T("t_codews_tree_toast_deleted"), name, "success")
-			return
-		}
-		m.toast(i18n.T("t_codews_tree_toast_op_failed"), err.Error(), "error")
-		if !isWSLUNC {
-			retryLabel := i18n.T("t_disk_action_recycle")
-			if permanent {
-				retryLabel = i18n.T("t_disk_action_delete_perm")
-			}
-			m.openFileLock(host.FileLockSpec{
-				Path:       cleanPath,
-				Operation:  opLabel,
-				RetryLabel: retryLabel,
-				RetryAction: func() error {
-					rerr := deleteWorkspaceTreeEntry(context.Background(), cleanPath, isWSLUNC, wslDistro, wslUnixPath, permanent)
-					if rerr == nil {
-						m.updateUI(func() {
-							m.cleanupWorkspacePathsAfterDelete(cleanPath, isDir)
-							m.toast(i18n.T("t_codews_tree_toast_deleted"), name, "success")
-						})
-					}
-					return rerr
-				},
-			})
-		}
-	}
-
-	if !m.shouldRunWorkspaceIOAsync() {
-		handleResult(runDelete())
-		return
-	}
-	go func() {
-		err := runDelete()
-		m.updateUI(func() { handleResult(err) })
-	}()
+	m.confirmFileDeletion([]treeSelectionItem{{path: clean}})
 }
 
-func (m *Module) CopyTreeEntryPath(folderRoot, targetPath string, relative bool) {
+func treePathText(folderRoot, targetPath string, relative bool) string {
 	val := targetPath
 	if relative && folderRoot != "" {
-		if rel, err := filepath.Rel(folderRoot, targetPath); err == nil && !strings.HasPrefix(rel, "..") {
+		if rel, err := filepath.Rel(folderRoot, targetPath); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			val = filepath.ToSlash(rel)
 		}
 	}
+	return val
+}
+
+func (m *Module) CopyTreeEntryPath(folderRoot, targetPath string, relative bool) {
+	m.copyTreePathText(treePathText(folderRoot, targetPath, relative), filepath.Base(targetPath))
+}
+
+func (m *Module) copyTreePathText(val, summary string) {
+	m.clearInternalTreeClipboard()
+	if m.focusContext != nil && m.disableDesktop() {
+		m.focusContext.Clipboard().SetText(val)
+	}
 	m.copyToClipboard(val)
-	m.toast(i18n.T("t_common_copied"), filepath.Base(targetPath), "info")
+	m.toast(i18n.T("t_common_copied"), summary, "info")
 }
 
 func (m *Module) RevealTreeEntryInExplorer(targetPath string) {
@@ -3100,7 +3687,7 @@ func (m *Module) LaunchDockTerminalInDir(folderID, dirPath, dockSlot, agentID, t
 	if isTopSlot || isBottomSlot {
 		m.ensureDockSynced()
 		if m.codeWS.Data.LayoutMode != codews.LayoutDock {
-			m.codeWS.Data.LayoutMode = codews.LayoutDock
+			m.applyWorkspaceLayout(codews.LayoutDock)
 		}
 		if isTopSlot {
 			m.codeWS.Data.Dock.TopMode = "stack"
@@ -3462,6 +4049,9 @@ func (m *Module) SaveCurrentWorkspaceScenePreset(name string) codews.ScenePreset
 	}
 	canvasCopy.Windows = noteWins
 
+	if m.codeWS.Data.LayoutMode == codews.LayoutDock {
+		m.ensureDockSynced()
+	}
 	dockZoneBySession := map[string]string{}
 	for stIdx, st := range m.codeWS.DockTopStacks {
 		if st == nil {
@@ -3469,6 +4059,15 @@ func (m *Module) SaveCurrentWorkspaceScenePreset(name string) codews.ScenePreset
 		}
 		for _, sid := range st.Order {
 			dockZoneBySession[sid] = fmt.Sprintf("top:%d", stIdx)
+		}
+	}
+	for zIdx, z := range m.codeWS.DockBottomZones {
+		if z == nil {
+			continue
+		}
+		tag := fmt.Sprintf("bottom:%d", zIdx)
+		for _, sid := range z.PaneIDs {
+			dockZoneBySession[sid] = tag
 		}
 	}
 	for sid, slot := range m.codeWS.DockPlacement {
@@ -3500,6 +4099,14 @@ func (m *Module) SaveCurrentWorkspaceScenePreset(name string) codews.ScenePreset
 				continue
 			}
 			for _, sid := range st.Order {
+				addSess(m.workspaceFindSessionByID(sid))
+			}
+		}
+		for _, z := range m.codeWS.DockBottomZones {
+			if z == nil {
+				continue
+			}
+			for _, sid := range z.PaneIDs {
 				addSess(m.workspaceFindSessionByID(sid))
 			}
 		}
@@ -3576,7 +4183,7 @@ func (m *Module) RestoreWorkspaceScenePreset(id string) bool {
 		return false
 	}
 
-	m.codeWS.Data.LayoutMode = preset.LayoutMode
+	m.applyWorkspaceLayout(preset.LayoutMode)
 	if preset.StackStyle != "" {
 		m.codeWS.Data.StackStyle = preset.StackStyle
 	}
@@ -3613,6 +4220,7 @@ func (m *Module) RestoreWorkspaceScenePreset(id string) bool {
 	}
 
 	launched := 0
+	restoredBottomZones := make(map[int]string)
 	for _, spec := range preset.TermSpecs {
 		if launched >= maxRestoredSceneTerms {
 			break
@@ -3630,20 +4238,15 @@ func (m *Module) RestoreWorkspaceScenePreset(id string) bool {
 		}
 
 		dockSlot := ""
+		bottomIdx := 0
+		hasBottomIdx := false
 		if preset.LayoutMode == codews.LayoutDock {
-			if strings.HasPrefix(spec.DockZone, "top:") {
-				if idx, err := strconv.Atoi(strings.TrimPrefix(spec.DockZone, "top:")); err == nil && idx >= 0 && idx < len(m.codeWS.DockTopStacks) && m.codeWS.DockTopStacks[idx] != nil {
-					dockSlot = "top:" + m.codeWS.DockTopStacks[idx].ID
-				} else {
-					dockSlot = "top"
-				}
-			} else if spec.DockZone == "bottom" || spec.DockZone == "top" {
-				dockSlot = spec.DockZone
-			}
+			dockSlot, bottomIdx, hasBottomIdx = m.resolveRestoredDockSlot(spec.DockZone, restoredBottomZones)
 		}
 
 		sess := m.launchWorkspaceTerminalCustom(folder, spec.FolderPath, spec.AgentID, "", spec.Title, spec.Target, false, dockSlot)
 		if sess != nil {
+			m.recordRestoredBottomZone(sess, bottomIdx, hasBottomIdx, restoredBottomZones)
 			launched++
 			if preset.LayoutMode == codews.LayoutCanvas {
 				for i := range m.codeWS.Data.Canvas.Windows {

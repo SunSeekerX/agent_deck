@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"strings"
@@ -25,6 +26,7 @@ func StreamKiroToAnthropic(upstream io.Reader, w http.ResponseWriter, flusher ht
 	activeKind := ""
 	activeToolID := ""
 	hasToolUse := false
+	explicitStopReason := ""
 
 	ensureStarted := func() error {
 		if started {
@@ -100,9 +102,13 @@ func StreamKiroToAnthropic(upstream io.Reader, w http.ResponseWriter, flusher ht
 		if err := closeActiveBlock(); err != nil {
 			return err
 		}
-		stopReason := "end_turn"
-		if hasToolUse {
-			stopReason = "tool_use"
+		stopReason := explicitStopReason
+		if stopReason == "" {
+			if hasToolUse {
+				stopReason = "tool_use"
+			} else {
+				stopReason = "end_turn"
+			}
 		}
 		if err := writeSSEEvent(w, flusher, "message_delta", map[string]any{
 			"type": "message_delta",
@@ -134,6 +140,9 @@ func StreamKiroToAnthropic(upstream io.Reader, w http.ResponseWriter, flusher ht
 		usage = usageFromIR(canon.Usage)
 		if canon.ID != "" {
 			msgID = canon.ID
+		}
+		if canon.StopReason != "" {
+			explicitStopReason = canon.StopReason
 		}
 		for _, blk := range canon.Blocks {
 			switch blk.Kind {
@@ -236,7 +245,7 @@ func StreamKiroToAnthropic(upstream io.Reader, w http.ResponseWriter, flusher ht
 
 		if frame.MessageType() == "exception" || frame.MessageType() == "error" {
 			stopped = true
-			errMsg := fmt.Sprintf("kiro eventstream %s %s: %s", frame.MessageType(), frame.ExceptionType(), strings.TrimSpace(string(frame.Payload)))
+			errMsg := fmt.Sprintf("kiro eventstream %s %s: %s", frame.MessageType(), frame.ExceptionType(), frame.ErrorMessage())
 			_ = writeSSEEvent(w, flusher, "error", map[string]any{
 				"type": "error",
 				"error": map[string]any{
@@ -255,6 +264,17 @@ func StreamKiroToAnthropic(upstream io.Reader, w http.ResponseWriter, flusher ht
 		}
 
 		switch frame.EventType() {
+		case "invalidStateEvent":
+			stopped = true
+			errMsg := fmt.Sprintf("kiro invalidStateEvent (%s): %s", asString(payloadMap["reason"]), asString(payloadMap["message"]))
+			_ = writeSSEEvent(w, flusher, "error", map[string]any{
+				"type": "error",
+				"error": map[string]any{
+					"type":    "api_error",
+					"message": errMsg,
+				},
+			})
+			return usage, errors.New(errMsg)
 		case "assistantResponseEvent":
 			if content := asString(payloadMap["content"]); content != "" {
 				if err := openBlock("text"); err != nil {
@@ -265,11 +285,18 @@ func StreamKiroToAnthropic(upstream io.Reader, w http.ResponseWriter, flusher ht
 					"index": activeBlockIdx,
 					"delta": map[string]any{
 						"type": "text_delta",
-						"text": content,
+						"text": html.UnescapeString(content),
 					},
 				}); err != nil {
 					return usage, err
 				}
+			}
+			if sr, _, ok := kiro.ParseStopReasonMap(payloadMap); ok && sr != "" {
+				explicitStopReason = sr
+			}
+		case "messageStopEvent", "messageStop":
+			if sr, _, ok := kiro.ParseStopReasonMap(payloadMap); ok && sr != "" {
+				explicitStopReason = sr
 			}
 		case "reasoningContentEvent":
 			text := asString(payloadMap["text"])
@@ -286,6 +313,21 @@ func StreamKiroToAnthropic(upstream io.Reader, w http.ResponseWriter, flusher ht
 					"delta": map[string]any{
 						"type":     "thinking_delta",
 						"thinking": text,
+					},
+				}); err != nil {
+					return usage, err
+				}
+			}
+			if sig := asString(payloadMap["signature"]); sig != "" {
+				if err := openBlock("thinking"); err != nil {
+					return usage, err
+				}
+				if err := writeSSEEvent(w, flusher, "content_block_delta", map[string]any{
+					"type":  "content_block_delta",
+					"index": activeBlockIdx,
+					"delta": map[string]any{
+						"type":      "signature_delta",
+						"signature": sig,
 					},
 				}); err != nil {
 					return usage, err
@@ -347,6 +389,9 @@ func StreamKiroToAnthropic(upstream io.Reader, w http.ResponseWriter, flusher ht
 			}
 		case "meteringEvent", "metadataEvent":
 			mergeKiroStreamUsage(&usage, payloadMap)
+			if sr, _, ok := kiro.ParseStopReasonMap(payloadMap); ok && sr != "" {
+				explicitStopReason = sr
+			}
 		}
 	}
 
@@ -367,27 +412,20 @@ func mergeKiroStreamUsage(dst *Usage, payload map[string]any) {
 	if dst == nil || payload == nil {
 		return
 	}
-	u := asMap(payload["usage"])
-	if u == nil {
-		u = payload
+	u := kiro.ExtractUsageFromMap(payload)
+	if u.InputTokens > 0 {
+		dst.InputTokens = u.InputTokens
 	}
-	if v, ok := asInt64(u["inputTokens"]); ok && v > 0 {
-		dst.InputTokens = v
-	} else if v, ok := asInt64(u["input_tokens"]); ok && v > 0 {
-		dst.InputTokens = v
+	if u.OutputTokens > 0 {
+		dst.OutputTokens = u.OutputTokens
 	}
-	if v, ok := asInt64(u["outputTokens"]); ok && v > 0 {
-		dst.OutputTokens = v
-	} else if v, ok := asInt64(u["output_tokens"]); ok && v > 0 {
-		dst.OutputTokens = v
+	if u.CacheReadTokens > 0 {
+		dst.CacheReadTokens = u.CacheReadTokens
 	}
-	if v, ok := asInt64(u["cacheReadInputTokens"]); ok && v > 0 {
-		dst.CacheReadTokens = v
+	if u.CacheWriteTokens > 0 {
+		dst.CacheWriteTokens = u.CacheWriteTokens
 	}
-	if v, ok := asInt64(u["cacheWriteInputTokens"]); ok && v > 0 {
-		dst.CacheWriteTokens = v
-	}
-	if v, ok := asInt64(u["reasoningTokens"]); ok && v > 0 {
-		dst.ReasoningTokens = v
+	if u.ReasoningTokens > 0 {
+		dst.ReasoningTokens = u.ReasoningTokens
 	}
 }

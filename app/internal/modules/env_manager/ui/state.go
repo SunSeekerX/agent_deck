@@ -960,6 +960,7 @@ func (m *Module) OpenNewEnvVarModal(scope envmgr.EnvVarScope) {
 
 // OpenEditEnvVarModal 打开编辑 Windows 环境变量模态弹窗
 func (m *Module) OpenEditEnvVarModal(v envmgr.EnvVarEntry) {
+	m.relockPrivacy()
 	rt := v.RegType
 	if rt == "" {
 		rt = "REG_SZ"
@@ -2772,6 +2773,11 @@ func (m *Module) LoadGlobalPackagesAsync(env envscan.Environment, managerID stri
 	}(env, managerID, rk)
 }
 
+var (
+	checkGlobalPackagesOutdatedFn = envmgr.CheckGlobalPackagesOutdated
+	globalPkgUpdTickInterval      = 250 * time.Millisecond
+)
+
 // CheckGlobalPackagesOutdatedAsync 按需检查全部已装全局包的最新可用版本
 func (m *Module) CheckGlobalPackagesOutdatedAsync(env envscan.Environment, managerID string) {
 	m.checkGlobalPackagesOutdatedAsync(env, managerID, true)
@@ -2810,14 +2816,20 @@ func (m *Module) checkGlobalPackagesOutdatedAsync(env envscan.Environment, manag
 	m.ws.GlobalPkgUpdCancel[rk] = cancel
 	m.ws.GlobalPkgUpdElapsedMs[rk] = 0
 	m.ws.GlobalPkgUpdCmd[rk] = defaultGlobalOutdatedCmdHint(env, managerID)
+	m.bodyRev.Bump()
+	m.globalPkgElapsedRev.Bump()
 	started := time.Now()
 	pkgsCopy := append([]envmgr.GlobalPackage(nil), rep.Packages...)
+	tickInterval := globalPkgUpdTickInterval
+	if tickInterval <= 0 {
+		tickInterval = 250 * time.Millisecond
+	}
 
 	go func(target envscan.Environment, mgrID, key string, pkgs []envmgr.GlobalPackage, showToast bool) {
 		defer cancel()
 		stopTick := make(chan struct{})
 		go func() {
-			tk := time.NewTicker(250 * time.Millisecond)
+			tk := time.NewTicker(tickInterval)
 			defer tk.Stop()
 			for {
 				select {
@@ -2827,16 +2839,17 @@ func (m *Module) checkGlobalPackagesOutdatedAsync(env envscan.Environment, manag
 					return
 				case <-tk.C:
 					el := time.Since(started).Milliseconds()
-					m.updateUI(func() {
+					m.runScopedUI(func() {
 						if m.ws.GlobalPkgCheckingUpd[key] && m.ws.GlobalPkgUpdSeq[key] == seq {
 							m.ws.GlobalPkgUpdElapsedMs[key] = el
+							m.globalPkgElapsedRev.Bump()
 						}
 					})
 				}
 			}
 		}()
 
-		latestMap, cmdStr, err := envmgr.CheckGlobalPackagesOutdated(ctx, target, mgrID, pkgs)
+		latestMap, cmdStr, err := checkGlobalPackagesOutdatedFn(ctx, target, mgrID, pkgs)
 		close(stopTick)
 		checkCtxErr := ctx.Err()
 
@@ -2847,6 +2860,7 @@ func (m *Module) checkGlobalPackagesOutdatedAsync(env envscan.Environment, manag
 			m.ws.GlobalPkgCheckingUpd[key] = false
 			delete(m.ws.GlobalPkgUpdCancel, key)
 			m.ws.GlobalPkgUpdElapsedMs[key] = time.Since(started).Milliseconds()
+			m.globalPkgElapsedRev.Bump()
 			if cmdStr != "" {
 				m.ws.GlobalPkgUpdCmd[key] = cmdStr
 			}
@@ -2924,6 +2938,8 @@ func (m *Module) CancelGlobalPackagesOutdatedCheck(env envscan.Environment, mana
 		m.ws.GlobalPkgCheckingUpd[rk] = false
 		delete(m.ws.GlobalPkgUpdCancel, rk)
 		cancel()
+		m.bodyRev.Bump()
+		m.globalPkgElapsedRev.Bump()
 	}
 }
 
@@ -2933,17 +2949,21 @@ func (m *Module) ToggleFetchGlobalPackageVersions(managerID, pkgName string) {
 	vk := env.ID + ":" + globalPkgVerKey(managerID, pkgName)
 	if m.ws.GlobalPkgVerExpanded == vk {
 		m.ws.GlobalPkgVerExpanded = ""
+		m.bodyRev.Bump()
 		return
 	}
 	m.ws.GlobalPkgVerExpanded = vk
 	if len(m.ws.GlobalPkgVerOpts[vk]) > 0 || m.ws.GlobalPkgVerLoading[vk] {
+		m.bodyRev.Bump()
 		return
 	}
 	if m.isDemo() {
 		m.ws.GlobalPkgVerOpts[vk] = buildDemoPkgVersionOptions(pkgName)
+		m.bodyRev.Bump()
 		return
 	}
 	m.ws.GlobalPkgVerLoading[vk] = true
+	m.bodyRev.Bump()
 	go func(mgrID, pkg, key string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()

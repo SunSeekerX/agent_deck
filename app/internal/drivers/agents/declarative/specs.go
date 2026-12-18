@@ -32,6 +32,11 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "json",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			WingetIDs:            []string{"Anthropic.Claude"},
+			ExclusiveConfigDirs:  []string{"appdata:Claude"},
+			SoftwareManagerQuery: "Claude",
+		},
 	},
 	{
 		ID:           "codex_desktop",
@@ -52,14 +57,14 @@ var builtinTier2Specs = []Spec{
 			"auth_mode",
 		},
 		PrimaryProto:  "openai_responses",
-		SupportProtos: []string{"openai_responses", "openai_chat"},
+		SupportProtos: []string{"openai_responses"},
 		GatewayPrefix: "/proxy/codex",
 		WireProto: contract.WireProtocolDescriptor{
 			Code:              "openai_responses",
 			Label:             "OpenAI Responses",
 			WirePath:          "/v1/responses",
 			AllowVendorRefine: true,
-			AllowChatFallback: true,
+			AllowChatFallback: false,
 		},
 		Release: contract.ReleaseChannelSpec{
 			SkipDesktopRemote: true,
@@ -97,6 +102,26 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "toml",
 		MCPTopKey: "mcp_servers",
+		AutoCompact: contract.AutoCompactSpec{
+			Supported:       true,
+			StorageKind:     contract.AutoCompactStorageConfigFile,
+			KeyName:         "model_auto_compact_token_limit",
+			FormatKind:      "tokens_int",
+			Placeholder:     "180000",
+			DefaultLabelKey: "t_agents_compact_default_codex",
+			NoteKey:         "t_agents_compact_note_codex_cap",
+			Presets: []contract.AutoCompactPreset{
+				{ID: "default", Value: "", LabelKey: "t_agents_compact_preset_codex_default", HintKey: "t_agents_compact_hint_codex_default"},
+				{ID: "fast", Value: "128000", LabelKey: "t_agents_compact_preset_codex_fast", HintKey: "t_agents_compact_hint_codex_fast"},
+				{ID: "balanced", Value: "180000", LabelKey: "t_agents_compact_preset_codex_balanced", HintKey: "t_agents_compact_hint_codex_balanced", Recommended: true},
+				{ID: "deep", Value: "300000", LabelKey: "t_agents_compact_preset_codex_deep", HintKey: "t_agents_compact_hint_codex_deep"},
+			},
+		},
+		Uninstall: contract.UninstallSpec{
+			MSStoreIDs:           []string{"9PLM9XGG6VKS"},
+			SiblingAgentIDs:      []string{"codex"},
+			SoftwareManagerQuery: "Codex",
+		},
 	},
 	{
 		ID:            "opencode_desktop",
@@ -156,6 +181,10 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "jsonc",
 		MCPTopKey: "mcp",
+		Uninstall: contract.UninstallSpec{
+			SiblingAgentIDs:      []string{"opencode"},
+			SoftwareManagerQuery: "OpenCode",
+		},
 	},
 	{
 		ID:          "copilot",
@@ -207,6 +236,13 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "json",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			NPMPackages:         []string{"@github/copilot"},
+			WingetIDs:           []string{"GitHub.Copilot"},
+			BrewCasks:           []string{"copilot-cli"},
+			ExclusiveConfigDirs: []string{"home:.copilot"},
+			SiblingAgentIDs:     []string{"vscode_copilot"},
+		},
 	},
 	{
 		ID:          "vscode_copilot",
@@ -224,6 +260,10 @@ var builtinTier2Specs = []Spec{
 		OAuthProvider: "GitHub OAuth",
 		MCPFormat:     "jsonc",
 		MCPTopKey:     "servers",
+		Uninstall: contract.UninstallSpec{
+			VSCodeExtensionIDs: []string{"GitHub.copilot-chat", "GitHub.copilot"},
+			SiblingAgentIDs:    []string{"copilot"},
+		},
 	},
 	{
 		ID:            "cline",
@@ -232,17 +272,7 @@ var builtinTier2Specs = []Spec{
 		PrimaryProto:  "anthropic_messages",
 		SupportProtos: []string{"anthropic_messages", "openai_chat"},
 		Release: contract.ReleaseChannelSpec{
-			DefaultCLIChannel: "npm",
-			Sources: []contract.ReleaseSourceSpec{
-				{
-					Kind:        contract.ReleaseProbeNPM,
-					Package:     "cline",
-					SourceLabel: "npm",
-					ReleaseURL:  "https://github.com/cline/cline",
-				},
-			},
 			UpdateOptions: []contract.UpdateCommandSpec{
-				{Channel: "npm", Label: "npm (cline)", Command: "npm install -g cline@latest", CLIOnly: true},
 				{Channel: "download", Label: "VS Code Marketplace", DownloadURL: "https://marketplace.visualstudio.com/items?itemName=saoudrizwan.claude-dev"},
 			},
 		},
@@ -257,6 +287,10 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "json",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			VSCodeExtensionIDs: []string{"saoudrizwan.claude-dev"},
+			SiblingAgentIDs:    []string{"cline_cli"},
+		},
 	},
 	{
 		ID:            "roo",
@@ -275,6 +309,10 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "json",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			VSCodeExtensionIDs:  []string{"RooVeterinaryInc.roo-cline"},
+			ExclusiveConfigDirs: []string{"home:.roo"},
+		},
 	},
 	{
 		ID:            "hermes",
@@ -307,6 +345,10 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "yaml",
 		MCPTopKey: "mcp_servers",
+		Uninstall: contract.UninstallSpec{
+			SelfUninstallArgs:   []string{"uninstall", "--yes"},
+			ExclusiveConfigDirs: []string{"home:.hermes"},
+		},
 	},
 	{
 		ID:            "pi",
@@ -337,6 +379,10 @@ var builtinTier2Specs = []Spec{
 				{BaseDir: "home", RelPath: ".pi/agent/models.json"},
 				{BaseDir: "home", RelPath: ".pi/agent/settings.json"},
 			},
+		},
+		Uninstall: contract.UninstallSpec{
+			NPMPackages:         []string{"@earendil-works/pi-coding-agent"},
+			ExclusiveConfigDirs: []string{"home:.pi"},
 		},
 	},
 	{
@@ -372,6 +418,12 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "json",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			BunPackages:         []string{"@oh-my-pi/pi-coding-agent"},
+			NPMPackages:         []string{"@oh-my-pi/pi-coding-agent"},
+			NativeLayoutKind:    "omp",
+			ExclusiveConfigDirs: []string{"home:.omp"},
+		},
 	},
 	{
 		ID:          "kimi",
@@ -406,11 +458,15 @@ var builtinTier2Specs = []Spec{
 			DefaultModel: "kimi-k2.5",
 			ProtocolRule: contract.QSProtocolAnthropicNoV1,
 			PreviewPaths: []contract.QuickstartPathSpec{
-				{BaseDir: "home", RelPath: ".kimi/config.toml"},
+				{BaseDir: "home", RelPath: ".kimi-code/config.toml"},
 			},
 		},
 		MCPFormat: "json",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			NPMPackages:         []string{"@moonshot-ai/kimi-code"},
+			ExclusiveConfigDirs: []string{"home:.kimi-code", "home:.kimi"},
+		},
 	},
 	{
 		ID:            "openclaw",
@@ -442,6 +498,14 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "jsonc",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			NPMPackages:         []string{"openclaw"},
+			PNPMPackages:        []string{"openclaw"},
+			BunPackages:         []string{"openclaw"},
+			PreUninstallSvcArgs: []string{"uninstall", "--service", "--yes", "--non-interactive"},
+			ExclusiveConfigDirs: []string{"home:.openclaw"},
+			SiblingAgentIDs:     []string{"openclaw_desktop"},
+		},
 	},
 	{
 		ID:            "openclaw_desktop",
@@ -465,6 +529,10 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "jsonc",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			SiblingAgentIDs:      []string{"openclaw"},
+			SoftwareManagerQuery: "OpenClaw",
+		},
 	},
 	{
 		ID:            "workbuddy",
@@ -482,6 +550,10 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "json",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			ExclusiveConfigDirs:  []string{"home:.workbuddy"},
+			SoftwareManagerQuery: "WorkBuddy",
+		},
 	},
 	{
 		ID:            "codebuddy",
@@ -514,6 +586,10 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "json",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			NPMPackages:         []string{"@tencent-ai/codebuddy-code"},
+			ExclusiveConfigDirs: []string{"home:.codebuddy"},
+		},
 	},
 	{
 		ID:            "zcode",
@@ -558,6 +634,10 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "json",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			SiblingAgentIDs:      []string{"zcode_cli"},
+			SoftwareManagerQuery: "ZCode",
+		},
 	},
 	{
 		ID:            "zcode_cli",
@@ -594,6 +674,10 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "json",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			ExclusiveConfigDirs: []string{"home:.zcode/cli"},
+			SiblingAgentIDs:     []string{"zcode"},
+		},
 	},
 	{
 		ID:            "mcode",
@@ -603,6 +687,22 @@ var builtinTier2Specs = []Spec{
 		EnvKeys:       []string{"MINIMAX_API_KEY"},
 		PrimaryProto:  "anthropic_messages",
 		SupportProtos: []string{"anthropic_messages"},
+		Release: contract.ReleaseChannelSpec{
+			DefaultCLIChannel: "npm",
+			Sources: []contract.ReleaseSourceSpec{
+				{
+					Kind:        contract.ReleaseProbeNPM,
+					Package:     "@minimax-ai/code",
+					SourceLabel: "npm",
+					ReleaseURL:  "https://www.minimaxi.com",
+				},
+			},
+			UpdateOptions: []contract.UpdateCommandSpec{
+				{Channel: "npm", Label: "npm (@minimax-ai/code)", Command: `npm install -g @minimax-ai/code@latest --ignore-scripts=false --include=optional "--allow-scripts=@minimax-ai/code,better-sqlite3"`},
+				{Channel: "native", Label: "Official PowerShell Installer", Command: "irm https://filecdn.minimax.chat/public/install.ps1 | iex", Platform: "windows"},
+				{Channel: "native", Label: "Official Shell Installer", Command: "curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash", Platform: "wsl"},
+			},
+		},
 		Quickstart: contract.QuickstartCapability{
 			Supported:          true,
 			DefaultModel:       "claude-sonnet-4-5",
@@ -613,8 +713,12 @@ var builtinTier2Specs = []Spec{
 				{BaseDir: "home", RelPath: ".minimax/config.yaml"},
 			},
 		},
-		MCPFormat: "yaml",
+		MCPFormat: "json",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			NPMPackages:         []string{"@minimax-ai/code"},
+			ExclusiveConfigDirs: []string{"home:.minimax"},
+		},
 	},
 	{
 		ID:            "dsh",
@@ -624,6 +728,20 @@ var builtinTier2Specs = []Spec{
 		EnvKeys:       []string{"DEEPSEEK_API_KEY"},
 		PrimaryProto:  "openai_chat",
 		SupportProtos: []string{"openai_chat", "anthropic_messages"},
+		Release: contract.ReleaseChannelSpec{
+			DefaultCLIChannel: "npm",
+			Sources: []contract.ReleaseSourceSpec{
+				{
+					Kind:        contract.ReleaseProbeNPM,
+					Package:     "@deepseek-ai/dsh",
+					SourceLabel: "npm",
+					ReleaseURL:  "https://github.com/deepseek-ai/deepseek-harness",
+				},
+			},
+			UpdateOptions: []contract.UpdateCommandSpec{
+				{Channel: "npm", Label: "npm (@deepseek-ai/dsh)", Command: "npm install -g @deepseek-ai/dsh@latest --engine-strict"},
+			},
+		},
 		Quickstart: contract.QuickstartCapability{
 			Supported:           true,
 			DefaultModel:        "deepseek-chat",
@@ -636,6 +754,10 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "yaml",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			NPMPackages:         []string{"@deepseek-ai/dsh"},
+			ExclusiveConfigDirs: []string{"home:.dsh"},
+		},
 	},
 	{
 		ID:            "aider",
@@ -667,6 +789,11 @@ var builtinTier2Specs = []Spec{
 			PreviewPaths: []contract.QuickstartPathSpec{
 				{BaseDir: "home", RelPath: ".aider.conf.yml"},
 			},
+		},
+		Uninstall: contract.UninstallSpec{
+			UVToolPackages: []string{"aider-chat"},
+			PipxPackages:   []string{"aider-chat"},
+			PipPackages:    []string{"aider-chat"},
 		},
 	},
 	{
@@ -700,6 +827,10 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "yaml",
 		MCPTopKey: "extensions",
+		Uninstall: contract.UninstallSpec{
+			ExclusiveConfigDirs: []string{"xdg_config:goose"},
+			SiblingAgentIDs:     []string{"goose_desktop"},
+		},
 	},
 	{
 		ID:            "goose_desktop",
@@ -741,6 +872,10 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "yaml",
 		MCPTopKey: "extensions",
+		Uninstall: contract.UninstallSpec{
+			SiblingAgentIDs:      []string{"goose"},
+			SoftwareManagerQuery: "Goose",
+		},
 	},
 	{
 		ID:            "continue",
@@ -757,6 +892,10 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "yaml",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			VSCodeExtensionIDs:  []string{"Continue.continue"},
+			ExclusiveConfigDirs: []string{"home:.continue"},
+		},
 	},
 	{
 		ID:            "kilocode",
@@ -770,11 +909,16 @@ var builtinTier2Specs = []Spec{
 			ProtocolRule:       contract.QSProtocolAnthropicOnURL,
 			AnthropicProbeMode: contract.QSProbeEnsureV1,
 			PreviewPaths: []contract.QuickstartPathSpec{
-				{BaseDir: "home", RelPath: ".config/kilo/kilo.json"},
+				{BaseDir: "xdg_config", RelPath: "kilo/kilo.json"},
 			},
 		},
 		MCPFormat: "json",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			VSCodeExtensionIDs:  []string{"kilocode.kilo-code"},
+			ExclusiveConfigDirs: []string{"home:.kilocode"},
+			SiblingAgentIDs:     []string{"kilo_cli"},
+		},
 	},
 	{
 		ID:            "cody",
@@ -783,6 +927,10 @@ var builtinTier2Specs = []Spec{
 		Endpoints:     []string{"https://sourcegraph.com"},
 		PrimaryProto:  "anthropic_messages",
 		SupportProtos: []string{"anthropic_messages"},
+		Uninstall: contract.UninstallSpec{
+			VSCodeExtensionIDs:  []string{"sourcegraph.cody-ai"},
+			ExclusiveConfigDirs: []string{"xdg_config:cody"},
+		},
 	},
 	{
 		ID:            "windsurf",
@@ -799,6 +947,10 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "json",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			ExclusiveConfigDirs:  []string{"appdata:Windsurf", "home:.codeium/windsurf"},
+			SoftwareManagerQuery: "Windsurf",
+		},
 	},
 	{
 		ID:            "amazon_q",
@@ -815,6 +967,10 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "json",
 		MCPTopKey: "mcpServers",
+		Uninstall: contract.UninstallSpec{
+			VSCodeExtensionIDs:  []string{"amazonwebservices.amazon-q-vscode"},
+			ExclusiveConfigDirs: []string{"home:.aws/amazonq"},
+		},
 	},
 	{
 		ID:            "zed",
@@ -847,5 +1003,10 @@ var builtinTier2Specs = []Spec{
 		},
 		MCPFormat: "jsonc",
 		MCPTopKey: "context_servers",
+		Uninstall: contract.UninstallSpec{
+			WingetIDs:            []string{"ZedIndustries.Zed"},
+			ExclusiveConfigDirs:  []string{"appdata:Zed", "xdg_config:zed"},
+			SoftwareManagerQuery: "Zed",
+		},
 	},
 }

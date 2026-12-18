@@ -15,7 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// scanExtra 扫描第二梯队 Agent（Copilot / Cline / Roo / Hermes / Pi / OMP / Kimi / OpenClaw / Aider）
+// scanExtra 扫描第二梯队与生态扩展 Agent
 func scanExtra(env envscan.Environment) []SessionMeta {
 	return scanExtraCached(env, nil)
 }
@@ -27,12 +27,26 @@ func scanExtraCached(env envscan.Environment, cache *scanCache) []SessionMeta {
 		func() []SessionMeta {
 			return scanClineFamily(env, "roo", "Roo Code", "rooveterinaryinc.roo-cline", cache)
 		},
+		func() []SessionMeta {
+			return scanClineFamily(env, "kilocode", "Kilo Code", "kilocode.kilo-code", cache)
+		},
 		func() []SessionMeta { return scanHermes(env, cache) },
 		func() []SessionMeta { return scanPiFamily(env, "pi", "Pi", ".pi", cache) },
 		func() []SessionMeta { return scanPiFamily(env, "omp", "Oh My Pi", ".omp", cache) },
 		func() []SessionMeta { return scanKimi(env, cache) },
 		func() []SessionMeta { return scanOpenClaw(env, cache) },
 		func() []SessionMeta { return scanAider(env, cache) },
+		func() []SessionMeta { return scanGoose(env, cache) },
+		func() []SessionMeta { return scanKiloCLI(env, cache) },
+		func() []SessionMeta { return scanMimoCode(env, cache) },
+		func() []SessionMeta { return scanZCode(env, cache) },
+		func() []SessionMeta { return scanContinue(env, cache) },
+		func() []SessionMeta { return scanQwenCode(env, cache) },
+		func() []SessionMeta { return scanCrush(env, cache) },
+		func() []SessionMeta { return scanMCode(env, cache) },
+		func() []SessionMeta { return scanMistralVibe(env, cache) },
+		func() []SessionMeta { return scanZed(env, cache) },
+		func() []SessionMeta { return scanDSH(env, cache) },
 	}
 	buckets := make([][]SessionMeta, len(tasks))
 	const workers = 6
@@ -67,12 +81,12 @@ func scanExtraCached(env envscan.Environment, cache *scanCache) []SessionMeta {
 	return all
 }
 
-// loadExtra 按 AgentID 分发加载第二梯队会话详情
+// loadExtra 按 AgentID 分发加载第二梯队及生态扩展会话详情
 func loadExtra(meta SessionMeta) (SessionDetail, error) {
 	switch meta.AgentID {
 	case "copilot":
 		return loadCopilot(meta)
-	case "cline", "roo":
+	case "cline", "roo", "kilocode":
 		return loadClineFamily(meta)
 	case "hermes":
 		return loadHermes(meta)
@@ -82,6 +96,28 @@ func loadExtra(meta SessionMeta) (SessionDetail, error) {
 		return loadKimi(meta)
 	case "aider":
 		return loadAider(meta)
+	case "goose":
+		return loadGoose(meta)
+	case "kilo_cli":
+		return loadKiloCLI(meta)
+	case "mimo_code":
+		return loadMimoCode(meta)
+	case "zcode":
+		return loadZCode(meta)
+	case "continue":
+		return loadContinue(meta)
+	case "qwen_code":
+		return loadQwenCode(meta)
+	case "crush":
+		return loadCrush(meta)
+	case "mcode":
+		return loadMCode(meta)
+	case "mistral_vibe":
+		return loadMistralVibe(meta)
+	case "zed":
+		return loadZed(meta)
+	case "dsh":
+		return loadDSH(meta)
 	default:
 		return SessionDetail{}, fmt.Errorf("不支持的会话类型: %s", meta.AgentID)
 	}
@@ -1131,6 +1167,190 @@ func loadPiStyleJSONL(meta SessionMeta) (SessionDetail, error) {
 
 // ─── Kimi Code ────────────────────────────────────────────────────────────
 
+func pickKimiSessionFile(dir string) (string, os.FileInfo, bool) {
+	candidates := []string{
+		filepath.Join(dir, "agents", "main", "wire.jsonl"),
+		filepath.Join(dir, "context.jsonl"),
+		filepath.Join(dir, "wire.jsonl"),
+	}
+	for _, p := range candidates {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p, info, true
+		}
+	}
+	return "", nil, false
+}
+
+func extractKimiText(v any) string {
+	switch val := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return val
+	case []any:
+		parts := make([]string, 0, len(val))
+		for _, item := range val {
+			if m := asMap(item); m != nil {
+				pt := strings.ToLower(asString(m["type"]))
+				if pt == "think" || pt == "thinking" || pt == "image" || pt == "input_image" {
+					continue
+				}
+				if t := asString(m["text"]); strings.TrimSpace(t) != "" {
+					parts = append(parts, t)
+					continue
+				}
+				if c := extractKimiText(m["content"]); strings.TrimSpace(c) != "" {
+					parts = append(parts, c)
+				}
+			} else if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.Join(parts, "\n")
+	case map[string]any:
+		pt := strings.ToLower(asString(val["type"]))
+		if pt == "think" || pt == "thinking" {
+			return ""
+		}
+		if t := asString(val["text"]); strings.TrimSpace(t) != "" {
+			return t
+		}
+		if c, ok := val["content"]; ok {
+			return extractKimiText(c)
+		}
+		return ""
+	default:
+		return ""
+	}
+}
+
+func mapKimiTurnEndStatus(reason string) string {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "completed", "done", "success", "finished":
+		return SessionStatusCompleted
+	case "cancelled", "canceled", "aborted", "interrupted", "blocked":
+		return SessionStatusInterrupted
+	case "failed", "error":
+		return SessionStatusError
+	default:
+		return normalizeEndStatus(reason)
+	}
+}
+
+func parseKimiMessageObject(msg map[string]any, ts int64) (SessionMessage, bool) {
+	if msg == nil {
+		return SessionMessage{}, false
+	}
+	role := strings.ToLower(strings.TrimSpace(asString(msg["role"])))
+	if role == "" || strings.HasPrefix(role, "_") {
+		return SessionMessage{}, false
+	}
+	if role != "user" && role != "assistant" && role != "tool" && role != "system" {
+		return SessionMessage{}, false
+	}
+
+	callID := firstNonEmpty(asString(msg["toolCallId"]), asString(msg["tool_call_id"]), asString(msg["id"]))
+	isErr := asBool(msg["isError"]) || asBool(msg["is_error"])
+
+	if role == "tool" {
+		out := strings.TrimSpace(extractKimiText(msg["content"]))
+		status := "ok"
+		if isErr {
+			status = "error"
+		}
+		if out == "" && callID == "" && !isErr {
+			return SessionMessage{}, false
+		}
+		return SessionMessage{
+			ID:        asString(msg["id"]),
+			Role:      "tool",
+			Timestamp: ts,
+			Blocks:    []SessionBlock{buildToolResultBlock(callID, status, out, 0)},
+		}, true
+	}
+
+	var blocks []SessionBlock
+	switch content := msg["content"].(type) {
+	case string:
+		if strings.TrimSpace(content) != "" {
+			blocks = append(blocks, SessionBlock{Type: BlockText, Text: content})
+		}
+	case []any:
+		for _, rawPart := range content {
+			if s, ok := rawPart.(string); ok {
+				if strings.TrimSpace(s) != "" {
+					blocks = append(blocks, SessionBlock{Type: BlockText, Text: s})
+				}
+				continue
+			}
+			part := asMap(rawPart)
+			if part == nil {
+				continue
+			}
+			switch strings.ToLower(asString(part["type"])) {
+			case "text":
+				if t := asString(part["text"]); strings.TrimSpace(t) != "" {
+					blocks = append(blocks, SessionBlock{Type: BlockText, Text: t})
+				}
+			case "think", "thinking":
+				if t := firstNonEmpty(asString(part["think"]), asString(part["thinking"]), asString(part["text"])); t != "" {
+					blocks = append(blocks, SessionBlock{Type: BlockThinking, Text: t})
+				}
+			case "tool_call", "toolcall", "tool_use":
+				tcID := firstNonEmpty(asString(part["id"]), asString(part["toolCallId"]), asString(part["tool_call_id"]))
+				tcName := firstNonEmpty(asString(part["name"]), "tool")
+				tcArgs := firstNonNil(part["arguments"], part["input"])
+				blocks = append(blocks, buildToolCallBlock("kimi", tcID, tcName, "", tcArgs))
+			case "tool_result", "toolresult":
+				trID := firstNonEmpty(asString(part["toolCallId"]), asString(part["tool_call_id"]), asString(part["tool_use_id"]), asString(part["id"]))
+				st := "ok"
+				if asBool(part["isError"]) || asBool(part["is_error"]) {
+					st = "error"
+				}
+				blocks = append(blocks, buildToolResultBlock(trID, st, extractKimiText(firstNonNil(part["content"], part["output"], part["text"])), 0))
+			default:
+				if t := asString(part["text"]); strings.TrimSpace(t) != "" {
+					blocks = append(blocks, SessionBlock{Type: BlockText, Text: t})
+				}
+			}
+		}
+	}
+
+	if rawCalls := firstNonNil(msg["toolCalls"], msg["tool_calls"]); rawCalls != nil {
+		blocks = append(blocks, parseOpenAIToolCalls("kimi", rawCalls)...)
+	}
+
+	var msgMeta *MessageMeta
+	if role == "assistant" {
+		mm := &MessageMeta{
+			Model:      asString(msg["model"]),
+			StopReason: firstNonEmpty(asString(msg["stopReason"]), asString(msg["stop_reason"]), asString(msg["finish_reason"])),
+		}
+		if usage := asMap(msg["usage"]); usage != nil {
+			mm.InputTokens = asInt64(firstNonNil(usage["inputTokens"], usage["input_tokens"], usage["promptTokens"], usage["prompt_tokens"]))
+			mm.OutputTokens = asInt64(firstNonNil(usage["outputTokens"], usage["output_tokens"], usage["completionTokens"], usage["completion_tokens"]))
+			mm.CacheReadTokens = asInt64(firstNonNil(usage["cacheReadTokens"], usage["cache_read_tokens"], usage["cachedTokens"]))
+			mm.CacheWriteTokens = asInt64(firstNonNil(usage["cacheWriteTokens"], usage["cache_write_tokens"]))
+			mm.ReasoningTokens = asInt64(firstNonNil(usage["reasoningTokens"], usage["reasoning_tokens"]))
+		}
+		if isNonEmptyMessageMeta(mm) {
+			msgMeta = mm
+		}
+	}
+
+	if len(blocks) == 0 {
+		return SessionMessage{}, false
+	}
+	return SessionMessage{
+		ID:        asString(msg["id"]),
+		Role:      role,
+		Timestamp: ts,
+		Injected:  role == "system",
+		Blocks:    blocks,
+		Meta:      msgMeta,
+	}, true
+}
+
 func scanKimi(env envscan.Environment, cache *scanCache) []SessionMeta {
 	roots := []string{
 		env.JoinHome(".kimi-code", "sessions"),
@@ -1157,19 +1377,22 @@ func scanKimi(env envscan.Environment, cache *scanCache) []SessionMeta {
 					continue
 				}
 				dir := filepath.Join(sessionsRoot, ws.Name(), e.Name())
-				wirePath := filepath.Join(dir, "agents", "main", "wire.jsonl")
-				wInfo, err := os.Stat(wirePath)
-				if err != nil {
+				sessPath, wInfo, ok := pickKimiSessionFile(dir)
+				if !ok {
 					continue
 				}
-				if cached, hit := cache.hit(env, wirePath, wInfo.Size(), wInfo.ModTime().UnixMilli()); hit && !seen[cached.SessionID] {
+				if cached, hit := cache.hit(env, sessPath, wInfo.Size(), wInfo.ModTime().UnixMilli()); hit && !seen[cached.SessionID] {
 					seen[cached.SessionID] = true
 					results = append(results, cached)
 					continue
 				}
 				var state map[string]any
-				for _, sp := range []string{filepath.Join(dir, "state.json"), filepath.Join(dir, "session-meta", "state.json")} {
-					if raw, rerr := os.ReadFile(sp); rerr == nil {
+				for _, sp := range []string{
+					filepath.Join(dir, "state.json"),
+					filepath.Join(dir, "session-meta", "state.json"),
+					filepath.Join(dir, "metadata.json"),
+				} {
+					if raw, _, rerr := readFilePreview(sp, 2*1024*1024); rerr == nil {
 						if json.Unmarshal(raw, &state) == nil {
 							break
 						}
@@ -1187,62 +1410,220 @@ func scanKimi(env envscan.Environment, cache *scanCache) []SessionMeta {
 				if state != nil {
 					meta.Title = strFromMap(state, "title")
 					meta.Summary = strFromMap(state, "lastPrompt", "title")
-					meta.ProjectDir = strFromMap(state, "cwd", "workDir")
-					meta.CreatedAt = parseTimestampMs(state["createdAt"])
-					meta.LastActiveAt = parseTimestampMs(state["updatedAt"])
+					meta.ProjectDir = strFromMap(state, "cwd", "workDir", "work_dir")
+					meta.Model = strFromMap(state, "model")
+					meta.CreatedAt = parseTimestampMs(firstNonNil(state["createdAt"], state["created_at"]))
+					meta.LastActiveAt = parseTimestampMs(firstNonNil(state["updatedAt"], state["updated_at"], state["wire_mtime"]))
 				}
-				if head, tail, werr := readHeadTailLines(wirePath, 16, 16); werr == nil {
+				if head, tail, werr := readHeadTailLines(sessPath, 24, 24); werr == nil {
 					for _, line := range head {
 						var rec map[string]any
 						if json.Unmarshal([]byte(line), &rec) != nil {
 							continue
 						}
+						if meta.CreatedAt == 0 {
+							meta.CreatedAt = parseTimestampMs(firstNonNil(rec["time"], rec["timestamp"], rec["ts"]))
+						}
+						if meta.ProjectDir == "" {
+							meta.ProjectDir = strFromMap(rec, "cwd", "workDir", "work_dir")
+						}
 						rt := asString(rec["type"])
 						payload := asMap(rec["payload"])
 						if payload == nil {
 							payload = rec
 						}
-						if rt == "user" || rt == "user.message" || rt == "prompt" || asString(rec["role"]) == "user" {
-							if t := strings.TrimSpace(extractAnyText(firstNonNil(payload["content"], payload["text"], payload["prompt"]))); t != "" {
-								meta.FirstMessage = t
-								break
+						switch rt {
+						case "context.append_message":
+							if msg := asMap(rec["message"]); msg != nil {
+								if meta.Model == "" {
+									meta.Model = asString(msg["model"])
+								}
+								if meta.FirstMessage == "" && strings.EqualFold(asString(msg["role"]), "user") {
+									meta.FirstMessage = strings.TrimSpace(extractKimiText(msg["content"]))
+								}
+							}
+						case "turn.prompt":
+							if meta.FirstMessage == "" {
+								meta.FirstMessage = strings.TrimSpace(extractKimiText(firstNonNil(rec["input"], payload["input"], rec["content"], payload["content"])))
+							}
+						case "user", "user.message", "prompt":
+							if meta.FirstMessage == "" {
+								meta.FirstMessage = strings.TrimSpace(extractKimiText(firstNonNil(payload["content"], payload["text"], payload["prompt"])))
+							}
+						case "":
+							if msg := asMap(rec["message"]); msg != nil && asString(msg["type"]) == "TurnBegin" {
+								if p := asMap(msg["payload"]); p != nil && meta.FirstMessage == "" {
+									meta.FirstMessage = strings.TrimSpace(extractKimiText(firstNonNil(p["user_input"], p["input"], p["content"])))
+								}
+							} else if strings.EqualFold(asString(rec["role"]), "user") && meta.FirstMessage == "" {
+								meta.FirstMessage = strings.TrimSpace(extractKimiText(rec["content"]))
 							}
 						}
 					}
+
+					decidedEnd := false
 					for i := len(tail) - 1; i >= 0; i-- {
 						var rec map[string]any
 						if json.Unmarshal([]byte(tail[i]), &rec) != nil {
 							continue
 						}
+						if ts := parseTimestampMs(firstNonNil(rec["time"], rec["timestamp"], rec["ts"])); ts > meta.LastActiveAt {
+							meta.LastActiveAt = ts
+						}
 						rt := asString(rec["type"])
 						payload := asMap(rec["payload"])
 						if payload == nil {
 							payload = rec
 						}
-						role := ""
-						switch {
-						case rt == "assistant" || rt == "assistant.message" || rt == "response" || asString(rec["role"]) == "assistant":
-							role = "assistant"
-						case rt == "user" || rt == "user.message" || rt == "prompt" || asString(rec["role"]) == "user":
-							role = "user"
-						}
-						if role == "" {
-							continue
-						}
-						if t := strings.TrimSpace(extractAnyText(firstNonNil(payload["content"], payload["text"], payload["prompt"]))); t != "" {
-							meta.LastMessage = t
-							meta.LastMessageRole = role
-							if role == "assistant" {
-								meta.EndStatus = SessionStatusCompleted
-							} else {
-								meta.EndStatus = SessionStatusWaitingReply
+						switch rt {
+						case "turn.ended":
+							if !decidedEnd {
+								if st := mapKimiTurnEndStatus(firstNonEmpty(asString(rec["reason"]), asString(payload["reason"]))); st != SessionStatusUnknown {
+									meta.EndStatus = st
+									decidedEnd = true
+								}
 							}
-							break
+						case "context.append_message":
+							if msg := asMap(rec["message"]); msg != nil {
+								if meta.Model == "" {
+									meta.Model = asString(msg["model"])
+								}
+								parsed, ok := parseKimiMessageObject(msg, 0)
+								if !ok || parsed.Injected {
+									continue
+								}
+								if !decidedEnd {
+									if st := inferMessageEndStatus(parsed); st != SessionStatusUnknown {
+										meta.EndStatus = st
+										decidedEnd = true
+									}
+								}
+								if meta.LastMessage == "" {
+									if txt := strings.TrimSpace(extractMessagePrimaryText(parsed)); txt != "" {
+										meta.LastMessage = txt
+										meta.LastMessageRole = parsed.Role
+									}
+								}
+							}
+						case "turn.prompt":
+							if t := strings.TrimSpace(extractKimiText(firstNonNil(rec["input"], payload["input"], rec["content"], payload["content"]))); t != "" {
+								if !decidedEnd {
+									meta.EndStatus = SessionStatusWaitingReply
+									decidedEnd = true
+								}
+								if meta.LastMessage == "" {
+									meta.LastMessage = t
+									meta.LastMessageRole = "user"
+								}
+							}
+						case "assistant", "assistant.message", "response":
+							if t := strings.TrimSpace(extractKimiText(firstNonNil(payload["content"], payload["text"]))); t != "" {
+								if !decidedEnd {
+									meta.EndStatus = SessionStatusCompleted
+									decidedEnd = true
+								}
+								if meta.LastMessage == "" {
+									meta.LastMessage = t
+									meta.LastMessageRole = "assistant"
+								}
+							}
+						case "user", "user.message", "prompt":
+							if t := strings.TrimSpace(extractKimiText(firstNonNil(payload["content"], payload["text"], payload["prompt"]))); t != "" {
+								if !decidedEnd {
+									meta.EndStatus = SessionStatusWaitingReply
+									decidedEnd = true
+								}
+								if meta.LastMessage == "" {
+									meta.LastMessage = t
+									meta.LastMessageRole = "user"
+								}
+							}
+						case "":
+							if msg := asMap(rec["message"]); msg != nil && asString(msg["type"]) != "" {
+								p := asMap(msg["payload"])
+								switch asString(msg["type"]) {
+								case "TurnEnd":
+									if !decidedEnd {
+										meta.EndStatus = SessionStatusCompleted
+										decidedEnd = true
+									}
+								case "ContentPart":
+									if p != nil && strings.EqualFold(asString(p["type"]), "text") {
+										if t := strings.TrimSpace(asString(p["text"])); t != "" {
+											if !decidedEnd {
+												meta.EndStatus = SessionStatusCompleted
+												decidedEnd = true
+											}
+											if meta.LastMessage == "" {
+												meta.LastMessage = t
+												meta.LastMessageRole = "assistant"
+											}
+										}
+									}
+								case "ToolCall":
+									if !decidedEnd {
+										meta.EndStatus = SessionStatusToolPending
+										decidedEnd = true
+									}
+								case "ToolResult":
+									if p != nil {
+										rv := asMap(p["return_value"])
+										isErr := asBool(p["is_error"]) || (rv != nil && asBool(rv["is_error"]))
+										if !decidedEnd {
+											if isErr {
+												meta.EndStatus = SessionStatusError
+											} else {
+												meta.EndStatus = SessionStatusToolPending
+											}
+											decidedEnd = true
+										}
+										if meta.LastMessage == "" {
+											var rvOut, rvMsg string
+											if rv != nil {
+												rvOut = extractKimiText(rv["output"])
+												rvMsg = asString(rv["message"])
+											}
+											if t := firstNonEmpty(rvOut, rvMsg, extractKimiText(p["output"]), extractKimiText(p["content"])); t != "" {
+												meta.LastMessage = t
+												meta.LastMessageRole = "tool"
+											}
+										}
+									}
+								case "TurnBegin":
+									if p != nil {
+										if t := strings.TrimSpace(extractKimiText(firstNonNil(p["user_input"], p["input"], p["content"]))); t != "" {
+											if !decidedEnd {
+												meta.EndStatus = SessionStatusWaitingReply
+												decidedEnd = true
+											}
+											if meta.LastMessage == "" {
+												meta.LastMessage = t
+												meta.LastMessageRole = "user"
+											}
+										}
+									}
+								}
+							} else if parsed, ok := parseKimiMessageObject(rec, 0); ok && !parsed.Injected {
+								if !decidedEnd {
+									if st := inferMessageEndStatus(parsed); st != SessionStatusUnknown {
+										meta.EndStatus = st
+										decidedEnd = true
+									}
+								}
+								if meta.LastMessage == "" {
+									if txt := strings.TrimSpace(extractMessagePrimaryText(parsed)); txt != "" {
+										meta.LastMessage = txt
+										meta.LastMessageRole = parsed.Role
+									}
+								}
+							}
 						}
 					}
 				}
+				meta.Title = firstNonEmpty(meta.Title, meta.FirstMessage)
+				meta.Summary = firstNonEmpty(meta.Summary, meta.LastMessage, meta.FirstMessage)
 				meta.ResumeCommand = "kimi --session " + QuoteShellArg(env, id)
-				fillFileMeta(&meta, wirePath)
+				fillFileMetaKnownStat(&meta, sessPath, wInfo.Size(), wInfo.ModTime().UnixMilli())
 				results = append(results, meta)
 			}
 		}
@@ -1251,13 +1632,64 @@ func scanKimi(env envscan.Environment, cache *scanCache) []SessionMeta {
 }
 
 func loadKimi(meta SessionMeta) (SessionDetail, error) {
-	var messages []SessionMessage
+	var (
+		messages          []SessionMessage
+		pendingPromptText string
+		pendingPromptTS   int64
+		legacyBlocks      []SessionBlock
+		legacyTS          int64
+		lastTurnEndStatus string
+	)
+
+	flushPendingPrompt := func() {
+		if strings.TrimSpace(pendingPromptText) != "" {
+			messages = append(messages, SessionMessage{
+				Role:      "user",
+				Timestamp: pendingPromptTS,
+				Blocks:    []SessionBlock{{Type: BlockText, Text: pendingPromptText}},
+			})
+		}
+		pendingPromptText = ""
+		pendingPromptTS = 0
+	}
+
+	flushLegacyAssistant := func() {
+		if len(legacyBlocks) > 0 {
+			for i := range legacyBlocks {
+				if legacyBlocks[i].Type == BlockText || legacyBlocks[i].Type == BlockThinking {
+					legacyBlocks[i].Text = strings.TrimSpace(legacyBlocks[i].Text)
+				}
+			}
+			messages = append(messages, SessionMessage{
+				Role:      "assistant",
+				Timestamp: legacyTS,
+				Blocks:    legacyBlocks,
+			})
+		}
+		legacyBlocks = nil
+		legacyTS = 0
+	}
+
+	appendLegacyCoalesced := func(bType BlockType, text string, ts int64) {
+		if text == "" {
+			return
+		}
+		if legacyTS == 0 {
+			legacyTS = ts
+		}
+		if n := len(legacyBlocks); n > 0 && legacyBlocks[n-1].Type == bType {
+			legacyBlocks[n-1].Text += text
+			return
+		}
+		legacyBlocks = append(legacyBlocks, SessionBlock{Type: bType, Text: text})
+	}
+
 	err := readJSONLLines(meta.SourcePath, func(line []byte) error {
 		var rec map[string]any
 		if json.Unmarshal(line, &rec) != nil {
 			return nil
 		}
-		ts := parseTimestampMs(firstNonNil(rec["timestamp"], rec["ts"]))
+		ts := parseTimestampMs(firstNonNil(rec["time"], rec["timestamp"], rec["ts"]))
 		recType := asString(rec["type"])
 		payload := asMap(rec["payload"])
 		if payload == nil {
@@ -1265,31 +1697,172 @@ func loadKimi(meta SessionMeta) (SessionDetail, error) {
 		}
 
 		switch recType {
+		case "context.append_message":
+			flushLegacyAssistant()
+			msgObj := asMap(rec["message"])
+			if msgObj == nil {
+				return nil
+			}
+			role := strings.ToLower(strings.TrimSpace(asString(msgObj["role"])))
+			if role == "user" {
+				// context.append_message 的 user 消息为权威记录，清除同一轮的 turn.prompt 避免重复
+				pendingPromptText = ""
+				pendingPromptTS = 0
+			} else {
+				flushPendingPrompt()
+			}
+			if parsed, ok := parseKimiMessageObject(msgObj, ts); ok {
+				if parsed.Meta == nil && role == "assistant" {
+					if usage := asMap(rec["usage"]); usage != nil {
+						mm := &MessageMeta{
+							Model:        asString(rec["model"]),
+							InputTokens:  asInt64(firstNonNil(usage["inputTokens"], usage["input_tokens"])),
+							OutputTokens: asInt64(firstNonNil(usage["outputTokens"], usage["output_tokens"])),
+						}
+						if isNonEmptyMessageMeta(mm) {
+							parsed.Meta = mm
+						}
+					}
+				}
+				messages = append(messages, parsed)
+			}
+
+		case "turn.prompt":
+			flushLegacyAssistant()
+			flushPendingPrompt()
+			if t := strings.TrimSpace(extractKimiText(firstNonNil(rec["input"], payload["input"], rec["content"], payload["content"]))); t != "" {
+				pendingPromptText = t
+				pendingPromptTS = ts
+			}
+
+		case "turn.ended":
+			flushLegacyAssistant()
+			flushPendingPrompt()
+			reason := firstNonEmpty(asString(rec["reason"]), asString(payload["reason"]))
+			st := mapKimiTurnEndStatus(reason)
+			if st != SessionStatusUnknown {
+				lastTurnEndStatus = st
+			}
+			switch st {
+			case SessionStatusInterrupted:
+				messages = append(messages, SessionMessage{
+					Role:      "system",
+					Timestamp: ts,
+					Blocks:    []SessionBlock{{Type: BlockEvent, Status: "interrupted", Text: "Turn " + firstNonEmpty(reason, "cancelled")}},
+				})
+			case SessionStatusError:
+				errText := firstNonEmpty(asString(rec["error"]), asString(payload["error"]), "Turn "+firstNonEmpty(reason, "failed"))
+				messages = append(messages, SessionMessage{
+					Role:      "system",
+					Timestamp: ts,
+					Blocks:    []SessionBlock{{Type: BlockEvent, Status: "error", Text: errText}},
+				})
+			}
+
 		case "user", "user.message", "prompt":
-			if t := strings.TrimSpace(extractAnyText(firstNonNil(payload["content"], payload["text"], payload["prompt"]))); t != "" {
+			flushLegacyAssistant()
+			flushPendingPrompt()
+			if t := strings.TrimSpace(extractKimiText(firstNonNil(payload["content"], payload["text"], payload["prompt"]))); t != "" {
 				messages = append(messages, SessionMessage{
 					Role:      "user",
 					Timestamp: ts,
 					Blocks:    []SessionBlock{{Type: BlockText, Text: t}},
 				})
 			}
+
 		case "assistant", "assistant.message", "response":
-			if t := strings.TrimSpace(extractAnyText(firstNonNil(payload["content"], payload["text"]))); t != "" {
+			flushLegacyAssistant()
+			flushPendingPrompt()
+			if t := strings.TrimSpace(extractKimiText(firstNonNil(payload["content"], payload["text"]))); t != "" {
 				messages = append(messages, SessionMessage{
 					Role:      "assistant",
 					Timestamp: ts,
 					Blocks:    []SessionBlock{{Type: BlockText, Text: t}},
 				})
 			}
+
 		default:
-			if role := asString(rec["role"]); role == "user" || role == "assistant" {
-				if t := strings.TrimSpace(extractAnyText(rec["content"])); t != "" {
-					messages = append(messages, SessionMessage{
-						Role:      role,
-						Timestamp: ts,
-						Blocks:    []SessionBlock{{Type: BlockText, Text: t}},
-					})
+			// 兼容旧版 ~/.kimi/sessions/<hash>/<sid>/wire.jsonl（{"timestamp": float, "message": {"type": "TurnBegin"|..., "payload": ...}}）
+			if recType == "" {
+				if msg := asMap(rec["message"]); msg != nil && asString(msg["type"]) != "" {
+					p := asMap(msg["payload"])
+					switch asString(msg["type"]) {
+					case "TurnBegin":
+						flushLegacyAssistant()
+						flushPendingPrompt()
+						if p != nil {
+							if t := strings.TrimSpace(extractKimiText(firstNonNil(p["user_input"], p["input"], p["content"]))); t != "" {
+								messages = append(messages, SessionMessage{
+									Role:      "user",
+									Timestamp: ts,
+									Blocks:    []SessionBlock{{Type: BlockText, Text: t}},
+								})
+							}
+						}
+					case "ContentPart":
+						flushPendingPrompt()
+						if p != nil {
+							rawStr := func(v any) string {
+								s, _ := v.(string)
+								return s
+							}
+							switch strings.ToLower(asString(p["type"])) {
+							case "text":
+								appendLegacyCoalesced(BlockText, rawStr(p["text"]), ts)
+							case "think", "thinking":
+								chunk := rawStr(p["think"])
+								if chunk == "" {
+									chunk = rawStr(p["thinking"])
+								}
+								if chunk == "" {
+									chunk = rawStr(p["text"])
+								}
+								appendLegacyCoalesced(BlockThinking, chunk, ts)
+							}
+						}
+					case "ToolCall":
+						flushPendingPrompt()
+						if p != nil {
+							if legacyTS == 0 {
+								legacyTS = ts
+							}
+							legacyBlocks = append(legacyBlocks, parseOpenAIToolCalls("kimi", []any{p})...)
+						}
+					case "ToolResult":
+						flushLegacyAssistant()
+						flushPendingPrompt()
+						if p != nil {
+							callID := firstNonEmpty(asString(p["tool_call_id"]), asString(p["toolCallId"]), asString(p["id"]))
+							rv := asMap(p["return_value"])
+							isErr := asBool(p["is_error"]) || (rv != nil && asBool(rv["is_error"]))
+							status := "ok"
+							if isErr {
+								status = "error"
+							}
+							var rvOut, rvMsg string
+							if rv != nil {
+								rvOut = extractKimiText(rv["output"])
+								rvMsg = asString(rv["message"])
+							}
+							out := firstNonEmpty(rvOut, rvMsg, extractKimiText(p["output"]), extractKimiText(p["content"]))
+							messages = append(messages, SessionMessage{
+								Role:      "tool",
+								Timestamp: ts,
+								Blocks:    []SessionBlock{buildToolResultBlock(callID, status, out, 0)},
+							})
+						}
+					case "TurnEnd":
+						flushLegacyAssistant()
+						lastTurnEndStatus = SessionStatusCompleted
+					}
+					return nil
 				}
+			}
+			// 兼容旧版 ~/.kimi/sessions/<hash>/<sid>/context.jsonl（直接 OpenAI 风格 JSONL）
+			if parsed, ok := parseKimiMessageObject(rec, ts); ok {
+				flushLegacyAssistant()
+				flushPendingPrompt()
+				messages = append(messages, parsed)
 			}
 		}
 		return nil
@@ -1297,7 +1870,15 @@ func loadKimi(meta SessionMeta) (SessionDetail, error) {
 	if err != nil {
 		return SessionDetail{}, err
 	}
-	return finalizeSessionDetail(meta, messages), nil
+	flushLegacyAssistant()
+	flushPendingPrompt()
+	detail := finalizeSessionDetail(meta, messages)
+	if lastTurnEndStatus != SessionStatusUnknown {
+		if detail.Meta.EndStatus == SessionStatusUnknown || (lastTurnEndStatus == SessionStatusCompleted && !isExplicitTerminalStatus(detail.Meta.EndStatus)) {
+			detail.Meta.EndStatus = lastTurnEndStatus
+		}
+	}
+	return detail, nil
 }
 
 // ─── Aider ────────────────────────────────────────────────────────────────

@@ -62,6 +62,25 @@ func (e Environment) JoinAppData(elem ...string) string {
 	return filepath.Join(parts...)
 }
 
+// JoinLocalAppData 拼接相对于目标环境 LocalAppData（Windows）或 XDG Data（Unix/WSL）目录的路径
+func (e Environment) JoinLocalAppData(elem ...string) string {
+	base := e.LocalAppDataDir
+	if base == "" && e.Kind == KindWindows && e.HomeDir != "" {
+		base = filepath.Join(e.HomeDir, "AppData", "Local")
+	}
+	if base == "" {
+		base = e.XDGDataDir
+	}
+	if base == "" && e.HomeDir != "" {
+		base = filepath.Join(e.HomeDir, ".local", "share")
+	}
+	if base == "" {
+		return ""
+	}
+	parts := append([]string{base}, elem...)
+	return filepath.Join(parts...)
+}
+
 // JoinXDGConfig 拼接目标环境 XDG 配置目录路径（默认 ~/.config）
 func (e Environment) JoinXDGConfig(elem ...string) string {
 	base := e.XDGConfigDir

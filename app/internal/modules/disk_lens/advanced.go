@@ -27,12 +27,76 @@ const (
 	defaultExportMaxRows       = 250000
 )
 
-// DuplicateFile 表示重复文件组中的单个文件实例
+// DuplicateFile 表示重复文件组中的单个文件实例（携带路径与文件身份，防止跨重扫下标错位）
 type DuplicateFile struct {
-	NodeIdx uint32 `json:"nodeIdx"`
-	Path    string `json:"path"`
-	Name    string `json:"name"`
-	ModTime int64  `json:"modTime"`
+	NodeIdx   uint32       `json:"nodeIdx"`
+	Path      string       `json:"path"`
+	Name      string       `json:"name"`
+	SizeBytes int64        `json:"sizeBytes"`
+	AllocSize int64        `json:"allocSize"`
+	ModTime   int64        `json:"modTime"`
+	Identity  FileIdentity `json:"identity,omitempty"`
+}
+
+func makeDuplicateFile(tree *ScanTree, idx uint32, fullPath string) DuplicateFile {
+	nd := tree.Nodes[idx]
+	id, _ := tree.NodeIdentity(idx)
+	return DuplicateFile{
+		NodeIdx:   idx,
+		Path:      fullPath,
+		Name:      tree.NodeName(idx),
+		SizeBytes: nd.LogicalSize,
+		AllocSize: nd.AllocSize,
+		ModTime:   nd.ModTime,
+		Identity:  id,
+	}
+}
+
+// VerifyDuplicateFileNode 复核查重条目下标在当前分析树中是否仍指向同一路径与同一文件身份，防止重扫换树后错位定位或删除。
+func VerifyDuplicateFileNode(tree *ScanTree, f DuplicateFile) bool {
+	if tree == nil || f.NodeIdx == 0 {
+		return false
+	}
+	tree.RLock()
+	defer tree.RUnlock()
+	if int(f.NodeIdx) >= len(tree.Nodes) {
+		return false
+	}
+	nd := tree.Nodes[f.NodeIdx]
+	if nd.IsDeleted() || nd.IsDir() {
+		return false
+	}
+	if f.Path == "" {
+		return false
+	}
+	curPath := tree.FullPath(f.NodeIdx)
+	if tree.Target.Kind == TargetWSL {
+		if curPath != f.Path {
+			return false
+		}
+	} else {
+		if !strings.EqualFold(filepath.Clean(curPath), filepath.Clean(f.Path)) {
+			return false
+		}
+	}
+	if f.SizeBytes > 0 && nd.LogicalSize != f.SizeBytes {
+		return false
+	}
+	if f.AllocSize > 0 && nd.AllocSize != f.AllocSize {
+		return false
+	}
+	if f.ModTime != 0 && nd.ModTime != f.ModTime {
+		return false
+	}
+	curID, hasCurID := tree.NodeIdentity(f.NodeIdx)
+	if f.Identity != (FileIdentity{}) {
+		if !hasCurID || curID != f.Identity {
+			return false
+		}
+	} else if hasCurID {
+		return false
+	}
+	return true
 }
 
 // DuplicateGroup 表示一组内容完全一致（SHA-256 相同）的重复文件
@@ -97,7 +161,7 @@ func FindDuplicateFiles(ctx context.Context, tree *ScanTree, minBytes int64, max
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if tree == nil || len(tree.Nodes) == 0 {
+	if tree == nil {
 		return nil, nil
 	}
 	if minBytes <= 0 {
@@ -107,11 +171,17 @@ func FindDuplicateFiles(ctx context.Context, tree *ScanTree, minBytes int64, max
 		maxGroups = defaultDupMaxGroups
 	}
 
-	// Stage 1: O(N) 内存 Arena 按精确逻辑大小分桶
+	// Stage 1: O(N) 内存 Arena 按精确逻辑大小分桶（仅在短读锁内扫描内存节点，不持锁执行磁盘 I/O）
 	sizeBuckets := make(map[int64][]uint32, 1024)
+	tree.RLock()
+	if len(tree.Nodes) == 0 {
+		tree.RUnlock()
+		return nil, nil
+	}
 	for i := 1; i < len(tree.Nodes); i++ {
 		if i&0x3FFF == 0 {
 			if err := ctx.Err(); err != nil {
+				tree.RUnlock()
 				return nil, err
 			}
 		}
@@ -124,6 +194,7 @@ func FindDuplicateFiles(ctx context.Context, tree *ScanTree, minBytes int64, max
 		}
 		sizeBuckets[nd.LogicalSize] = append(sizeBuckets[nd.LogicalSize], uint32(i))
 	}
+	tree.RUnlock()
 
 	type sizeCand struct {
 		size  int64
@@ -156,6 +227,7 @@ func FindDuplicateFiles(ctx context.Context, tree *ScanTree, minBytes int64, max
 		idx    uint32
 		path   string
 		osPath string
+		file   DuplicateFile
 	}
 	type quickRes struct {
 		hash [32]byte
@@ -262,15 +334,28 @@ func FindDuplicateFiles(ctx context.Context, tree *ScanTree, minBytes int64, max
 			return sortedResult(), err
 		}
 
-		// Stage 2: 8 Worker 并发计算 8KB 首尾快速指纹
-		resolved := make([]resolvedNode, len(c.nodes))
-		quickResults := make([]quickRes, len(c.nodes))
-		var batchWG sync.WaitGroup
-		for i, idx := range c.nodes {
+		// Stage 2: 8 Worker 并发计算 8KB 首尾快速指纹（先在短读锁内快照候选文件元数据，再无锁读盘）
+		resolved := make([]resolvedNode, 0, len(c.nodes))
+		tree.RLock()
+		for _, idx := range c.nodes {
+			if int(idx) >= len(tree.Nodes) || tree.Nodes[idx].IsDeleted() || tree.Nodes[idx].IsDir() {
+				continue
+			}
 			fullPath := tree.FullPath(idx)
 			osPath := resolveNodeOSPath(tree, fullPath)
-			resolved[i] = resolvedNode{idx: idx, path: fullPath, osPath: osPath}
+			resolved = append(resolved, resolvedNode{
+				idx:    idx,
+				path:   fullPath,
+				osPath: osPath,
+				file:   makeDuplicateFile(tree, idx, fullPath),
+			})
 		}
+		tree.RUnlock()
+		if len(resolved) < 2 {
+			continue
+		}
+		quickResults := make([]quickRes, len(resolved))
+		var batchWG sync.WaitGroup
 		batchWG.Add(len(resolved))
 		for i := range resolved {
 			jobCh <- hashJob{
@@ -322,12 +407,7 @@ func FindDuplicateFiles(ctx context.Context, tree *ScanTree, minBytes int64, max
 				// <=16KB 文件在 Stage 2 已完成完整内容 SHA-256，免去重复读盘
 				files := make([]DuplicateFile, 0, len(sb.nodes))
 				for _, rn := range sb.nodes {
-					files = append(files, DuplicateFile{
-						NodeIdx: rn.idx,
-						Path:    rn.path,
-						Name:    tree.NodeName(rn.idx),
-						ModTime: tree.Nodes[rn.idx].ModTime,
-					})
+					files = append(files, rn.file)
 				}
 				sort.Slice(files, func(i, j int) bool {
 					return files[i].Path < files[j].Path
@@ -362,12 +442,7 @@ func FindDuplicateFiles(ctx context.Context, tree *ScanTree, minBytes int64, max
 					continue
 				}
 				rn := sb.nodes[i]
-				fullBuckets[res.hash] = append(fullBuckets[res.hash], DuplicateFile{
-					NodeIdx: rn.idx,
-					Path:    rn.path,
-					Name:    tree.NodeName(rn.idx),
-					ModTime: tree.Nodes[rn.idx].ModTime,
-				})
+				fullBuckets[res.hash] = append(fullBuckets[res.hash], rn.file)
 			}
 			for sum, files := range fullBuckets {
 				if len(files) < 2 {
@@ -516,6 +591,23 @@ func fullFileSHA256(ctx context.Context, path string, buf []byte) (string, bool)
 
 // AggregateByExtension O(N) 一次扫描 Arena 树聚合各类文件扩展名空间占用与占比
 func AggregateByExtension(tree *ScanTree, topN int) []ExtBreakdown {
+	return AggregateByExtensionContext(context.Background(), tree, topN)
+}
+
+// AggregateByExtensionContext 支持取消与并发读锁保护的扩展名占用统计，杜绝与删除回写并发竞态。
+func AggregateByExtensionContext(ctx context.Context, tree *ScanTree, topN int) []ExtBreakdown {
+	if tree == nil {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
+	tree.RLock()
+	defer tree.RUnlock()
+	return aggregateByExtensionLocked(ctx, tree, topN)
+}
+
+func aggregateByExtensionLocked(ctx context.Context, tree *ScanTree, topN int) []ExtBreakdown {
 	if tree == nil || len(tree.Nodes) == 0 {
 		return nil
 	}
@@ -527,6 +619,9 @@ func AggregateByExtension(tree *ScanTree, topN int) []ExtBreakdown {
 	byExt := make(map[string]*agg, 128)
 	var totalAlloc int64
 	for i := 1; i < len(tree.Nodes); i++ {
+		if i&0xFFF == 0 && ctx != nil && ctx.Err() != nil {
+			return nil
+		}
 		nd := tree.Nodes[i]
 		if nd.Flags&(FlagDir|FlagDeleted) != 0 {
 			continue
@@ -622,7 +717,12 @@ func BuildScanSummarySnapshot(tree *ScanTree) ScanSummarySnapshot {
 	snap := ScanSummarySnapshot{
 		Dirs: map[string]int64{},
 	}
-	if tree == nil || len(tree.Nodes) == 0 {
+	if tree == nil {
+		return snap
+	}
+	tree.RLock()
+	defer tree.RUnlock()
+	if len(tree.Nodes) == 0 {
 		return snap
 	}
 	snap.TargetID = tree.Target.ID
@@ -653,15 +753,18 @@ func BuildScanSummarySnapshot(tree *ScanTree) ScanSummarySnapshot {
 
 // SaveScanSummarySnapshot 将当前扫描摘要原子持久化，并在存在前次不同扫描时自动保留 Previous 用于增长对比
 func SaveScanSummarySnapshot(dataDir string, tree *ScanTree) (string, error) {
-	if strings.TrimSpace(dataDir) == "" || tree == nil || len(tree.Nodes) == 0 {
+	if strings.TrimSpace(dataDir) == "" || tree == nil {
 		return "", fmt.Errorf("invalid dataDir or empty scan tree")
 	}
-	targetID := strings.TrimSpace(tree.Target.ID)
+	curr := BuildScanSummarySnapshot(tree)
+	if curr.TargetID == "" && curr.TargetPath == "" && curr.RootAlloc == 0 && len(curr.Dirs) == 0 {
+		return "", fmt.Errorf("invalid dataDir or empty scan tree")
+	}
+	targetID := strings.TrimSpace(curr.TargetID)
 	if targetID == "" {
-		targetID = tree.RootPrefix
+		targetID = curr.TargetPath
 	}
 	outPath := GrowthSnapshotPath(dataDir, targetID)
-	curr := BuildScanSummarySnapshot(tree)
 	curr.TargetID = targetID
 
 	hist, _ := LoadScanGrowthHistory(dataDir, targetID)
@@ -793,7 +896,7 @@ func DiffScanSummaries(prev, curr *ScanSummarySnapshot, topN int) GrowthDiffRepo
 
 // ExportTreeCSV 将扫描树导出为 UTF-8 BOM CSV 报告（兼容 Excel 直接打开中文路径）
 func ExportTreeCSV(tree *ScanTree, outPath string) error {
-	if tree == nil || len(tree.Nodes) == 0 {
+	if tree == nil {
 		return fmt.Errorf("empty scan tree")
 	}
 	if strings.TrimSpace(outPath) == "" {
@@ -806,6 +909,11 @@ func ExportTreeCSV(tree *ScanTree, outPath string) error {
 		return err
 	}
 
+	tree.RLock()
+	if len(tree.Nodes) == 0 {
+		tree.RUnlock()
+		return fmt.Errorf("empty scan tree")
+	}
 	written := 0
 	var walk func(idx uint32) error
 	walk = func(idx uint32) error {
@@ -852,7 +960,9 @@ func ExportTreeCSV(tree *ScanTree, outPath string) error {
 		}
 		return nil
 	}
-	if err := walk(0); err != nil {
+	err := walk(0)
+	tree.RUnlock()
+	if err != nil {
 		return err
 	}
 	w.Flush()
@@ -891,11 +1001,16 @@ type DirExportRow struct {
 
 // ExportTreeJSON 将扫描树及扩展名/软件归属/大文件/目录占用汇总导出为格式化 JSON 报告
 func ExportTreeJSON(tree *ScanTree, outPath string) error {
-	if tree == nil || len(tree.Nodes) == 0 {
+	if tree == nil {
 		return fmt.Errorf("empty scan tree")
 	}
 	if strings.TrimSpace(outPath) == "" {
 		return fmt.Errorf("empty output path")
+	}
+	tree.RLock()
+	if len(tree.Nodes) == 0 {
+		tree.RUnlock()
+		return fmt.Errorf("empty scan tree")
 	}
 	root := tree.Nodes[0]
 	topDirs := make([]DirExportRow, 0, 64)
@@ -938,13 +1053,14 @@ func ExportTreeJSON(tree *ScanTree, outPath string) error {
 		RootLogicalBytes: root.LogicalSize,
 		TotalFiles:       root.FileCount,
 		TotalDirs:        root.DirCount,
-		Extensions:       AggregateByExtension(tree, 30),
+		Extensions:       aggregateByExtensionLocked(context.Background(), tree, 30),
 		TopFiles:         tree.TopFiles,
 		AppAggregates:    tree.AppAggregates,
 		Leftovers:        tree.Leftovers,
 		TopDirectories:   topDirs,
 	}
 	raw, err := json.MarshalIndent(report, "", "  ")
+	tree.RUnlock()
 	if err != nil {
 		return err
 	}

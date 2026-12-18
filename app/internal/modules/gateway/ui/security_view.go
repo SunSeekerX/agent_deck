@@ -120,7 +120,7 @@ func (m *Module) renderGatewaySecurityGuardBar(p uikit.Palette, cfg appcfg.Confi
 
 				ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(13, 13), s.TextColor(p.Danger), s.NoShrink(true))
 
-				ui.Text(gatewaySecurityAlertTitle(latest.Kind)+": "+latest.Detail).
+				ui.Text(gatewaySecurityAlertTitle(latest.Kind)+": "+m.maskFreeText(latest.Detail)).
 					Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger), s.Grow(1), s.SingleLine(true))
 			})
 		}

@@ -206,3 +206,189 @@ func TestDeleteTreeFilteredHonorsPatternsRecurseAndExcludes(t *testing.T) {
 		}
 	}
 }
+
+func TestProtectedSystemPathMatrix(t *testing.T) {
+	t.Parallel()
+
+	protectedCases := []struct {
+		path  string
+		isWSL bool
+	}{
+		{`C:`, false},
+		{`C:\`, false},
+		{`D:\`, false},
+		{`C:\Windows`, false},
+		{`C:\Windows\System32`, false},
+		{`C:\Program Files`, false},
+		{`C:\ProgramData`, false},
+		{`C:\Users`, false},
+		{`C:\Users\ssx`, false},
+		{`C:\Users\ssx\Desktop`, false},
+		{`C:\Users\ssx\AppData`, false},
+		{`C:\Users\ssx\AppData\Local`, false},
+		{`\\fileserver`, false},
+		{`\\fileserver\shared_root`, false},
+		{`\\fileserver\c$\Windows`, false},
+		{`\\fileserver\c$\Users\ssx`, false},
+		{`\\wsl.localhost\Ubuntu`, false},
+		{`\\wsl.localhost\Ubuntu\home`, false},
+		{`\\wsl.localhost\Ubuntu\home\ssx`, false},
+		{`\\wsl.localhost\Ubuntu\mnt\c`, false},
+		{`\\wsl.localhost\Ubuntu\mnt\d`, false},
+		{`\\wsl.localhost\Ubuntu\mnt\c\Windows`, false},
+		{`\\wsl.localhost\Ubuntu\mnt\c\Users\ssx`, false},
+		{`/`, true},
+		{`/home`, true},
+		{`/home/ssx`, true},
+		{`/home/ssx/.ssh`, true},
+		{`/mnt`, true},
+		{`/mnt/c`, true},
+		{`/mnt/d`, true},
+		{`/mnt/c/Windows`, true},
+		{`/mnt/c/Users`, true},
+		{`/mnt/c/Users/ssx`, true},
+		{`/mnt/c/Users/ssx/AppData`, true},
+	}
+	for _, tc := range protectedCases {
+		if !IsProtectedSystemPath(tc.path, tc.isWSL) {
+			t.Errorf("expected IsProtectedSystemPath(%q, isWSL=%v) = true", tc.path, tc.isWSL)
+		}
+	}
+
+	allowedCases := []struct {
+		path  string
+		isWSL bool
+	}{
+		{`D:\code\ssx\demo_project`, false},
+		{`C:\Users\ssx\Desktop\demo_project`, false},
+		{`\\fileserver\shared_root\team_repos\demo_project`, false},
+		{`\\wsl.localhost\Ubuntu\home\ssx\code\demo_project`, false},
+		{`/home/ssx/code/demo_project`, true},
+		{`/mnt/d/code/ssx/demo_project`, true},
+	}
+	for _, tc := range allowedCases {
+		if IsProtectedSystemPath(tc.path, tc.isWSL) {
+			t.Errorf("expected IsProtectedSystemPath(%q, isWSL=%v) = false", tc.path, tc.isWSL)
+		}
+	}
+}
+
+func TestDeleteDirectoryAtomicPermanentZeroLossOnDeepFileLockAndJunctionSafety(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows only")
+	}
+	t.Parallel()
+
+	base := t.TempDir()
+	projDir := filepath.Join(base, "large_repo")
+	gitPackDir := filepath.Join(projDir, ".git", "objects", "pack")
+	srcDir := filepath.Join(projDir, "src")
+	dbDir := filepath.Join(projDir, "data")
+	nodeMods := filepath.Join(projDir, "node_modules")
+	extStorePkg := filepath.Join(base, "pnpm_store_pkg")
+
+	for _, d := range []string{gitPackDir, srcDir, dbDir, nodeMods, extStorePkg} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	roPack := filepath.Join(gitPackDir, "pack-abc.pack")
+	srcA := filepath.Join(srcDir, "main.go")
+	srcB := filepath.Join(srcDir, "service.go")
+	dbFile := filepath.Join(dbDir, "local.db")
+	extStoreFile := filepath.Join(extStorePkg, "index.js")
+	for f, content := range map[string]string{
+		roPack:       "pack-binary",
+		srcA:         "package main",
+		srcB:         "package main // service",
+		dbFile:       "sqlite-data",
+		extStoreFile: "module.exports = 42;",
+	} {
+		if err := os.WriteFile(f, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.Chmod(roPack, 0o444)
+
+	// 在 node_modules 下创建真实 Junction 指向项目外部的共享包存储
+	juncLink := filepath.Join(nodeMods, "linked_pkg")
+	if out, err := exec.Command("cmd.exe", "/c", "mklink", "/J", juncLink, extStorePkg).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J failed: %v (%s)", err, string(out))
+	}
+
+	// Go os.OpenFile 在 Windows 上默认不带 FILE_SHARE_DELETE，精确复现外部进程独占/共享锁住深层数据库文件
+	lockedFH, err := os.OpenFile(dbFile, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lockedFH.Close() }()
+
+	id, err := CapturePathIdentity(projDir)
+	if err != nil {
+		t.Fatalf("CapturePathIdentity: %v", err)
+	}
+
+	// 1. 深层文件被锁时永久删除必须失败，且项目内未锁定的源码与 .git 文件 100% 零丢失！
+	if err := DeleteDirectoryAtomicPermanent(context.Background(), projDir, id, nil); err == nil {
+		t.Fatal("expected DeleteDirectoryAtomicPermanent to fail while data/local.db is locked")
+	}
+	for _, mustExist := range []string{roPack, srcA, srcB, dbFile, extStoreFile} {
+		if _, serr := os.Stat(mustExist); serr != nil {
+			t.Fatalf("file %s was destroyed during failed permanent delete (partial wipeout bug!): %v", mustExist, serr)
+		}
+	}
+
+	// 2. 释放文件锁后再次执行：项目目录（含只读 pack 与 Junction 链接本身）彻底清除，外部 Junction 目标内容完好无损
+	_ = lockedFH.Close()
+	if err := DeleteDirectoryAtomicPermanent(context.Background(), projDir, id, nil); err != nil {
+		t.Fatalf("expected DeleteDirectoryAtomicPermanent to succeed after lock release: %v", err)
+	}
+	if _, serr := os.Stat(projDir); !os.IsNotExist(serr) {
+		t.Fatalf("expected projDir removed, stat err=%v", serr)
+	}
+	if _, serr := os.Stat(extStoreFile); serr != nil {
+		t.Fatalf("junction target file outside project must never be deleted: %v", serr)
+	}
+}
+
+func TestDeleteDirectoryAtomicPermanentBlocksTOCTOUPathReplacement(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows only")
+	}
+	t.Parallel()
+
+	base := t.TempDir()
+	target := filepath.Join(base, "swap_target")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "old.txt"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origID, err := CapturePathIdentity(target)
+	if err != nil {
+		t.Fatalf("CapturePathIdentity: %v", err)
+	}
+
+	// 模拟预检到提交期间原目录被重命名移走，同路径被另一个重要项目替换
+	moved := filepath.Join(base, "moved_away")
+	if err := os.Rename(target, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	valuableFile := filepath.Join(target, "important_new_repo.go")
+	if err := os.WriteFile(valuableFile, []byte("package valuable"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err = DeleteDirectoryAtomicPermanent(context.Background(), target, origID, nil)
+	if err == nil {
+		t.Fatal("expected TOCTOU replacement directory to be rejected by PathIdentity verification")
+	}
+	if _, serr := os.Stat(valuableFile); serr != nil {
+		t.Fatalf("replacement directory contents must remain intact: %v", serr)
+	}
+}

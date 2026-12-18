@@ -16,21 +16,24 @@ type embeddedPTYAttachConfig struct {
 	SessionGUID       string
 	ProfileID         string
 	ExtraEnv          map[string]string
+	EnvBuilder        func() []string
 	ReloadEnv         bool
 	IsWSL             bool
 	ResolveDir        func() string
 	FormatExitBanner  func(exitCode int) string
 	OnProcessExit     func(exitCode int)
 	OnReadOnlyBlocked func()
+	OnInputWrite      func(b []byte, rootPID int)
 	StreamCallbacks   termkit.StreamCallbacks
 	CommandHistory    *termkit.CommandHistoryRing
 }
 
 // terminalOutputPreview retains only the rolling tail of PTY output so preview cost is O(1).
 type terminalOutputPreview struct {
-	mu   sync.Mutex
-	tail []byte
-	seq  atomic.Uint64
+	historyFilter termkit.HistoryPreviewFilter
+	mu            sync.Mutex
+	tail          []byte
+	seq           atomic.Uint64
 }
 
 func (p *terminalOutputPreview) Write(data []byte) {
@@ -38,6 +41,8 @@ func (p *terminalOutputPreview) Write(data []byte) {
 		return
 	}
 	p.mu.Lock()
+
+	data = p.historyFilter.Feed(data)
 	defer p.mu.Unlock()
 	if len(data) >= terminalPreviewBytes {
 		p.tail = append(p.tail[:0], data[len(data)-terminalPreviewBytes:]...)
@@ -103,15 +108,65 @@ func (p *embeddedTermPane) updateBracketedPasteMode(chunk []byte) {
 	p.pasteModes.Feed(chunk)
 	p.bracketedPaste.Store(p.pasteModes.BracketedPaste())
 	p.kittyPasteMode.Store(p.pasteModes.KittyPasteEvents())
+	if p.cmdTracker != nil {
+		p.cmdTracker.NoteOutput(chunk)
+	}
 }
 
 func (p *embeddedTermPane) resetPasteModes() {
 	if p == nil {
 		return
 	}
+	p.cmdTracker.Reset()
 	p.pasteModes.Reset()
 	p.bracketedPaste.Store(false)
 	p.kittyPasteMode.Store(false)
+}
+
+func (p *embeddedTermPane) setActiveSeedPath(path string) {
+	if p == nil {
+		return
+	}
+	p.seedMu.Lock()
+	prev := p.activeSeedPath
+	p.activeSeedPath = path
+	p.seedMu.Unlock()
+	if prev != "" && prev != path {
+		_ = os.Remove(prev)
+		_ = os.Remove(prev + ".zsh")
+	}
+}
+
+func (p *embeddedTermPane) currentSeedCleanup() func() {
+	if p == nil {
+		return nil
+	}
+	p.seedMu.Lock()
+	path := p.activeSeedPath
+	p.seedMu.Unlock()
+	if path == "" {
+		return nil
+	}
+	return func() { p.cleanupSeedFile(path) }
+}
+
+func (p *embeddedTermPane) cleanupActiveSeedFile() { p.cleanupSeedFile("") }
+func (p *embeddedTermPane) cleanupSeedFile(expected string) {
+	if p == nil {
+		return
+	}
+	p.seedMu.Lock()
+	prev := p.activeSeedPath
+	if expected != "" && prev != expected {
+		p.seedMu.Unlock()
+		return
+	}
+	p.activeSeedPath = ""
+	p.seedMu.Unlock()
+	if prev != "" {
+		_ = os.Remove(prev)
+		_ = os.Remove(prev + ".zsh")
+	}
 }
 
 func (p *embeddedTermPane) isBracketedPasteActive() bool {

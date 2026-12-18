@@ -11,6 +11,7 @@ var (
 	_ contract.VersionSourceDriver   = (*Driver)(nil)
 	_ contract.ProtocolProfileDriver = (*Driver)(nil)
 	_ contract.MCPFormatDriver       = (*Driver)(nil)
+	_ contract.LifecycleSpecDriver   = (*Driver)(nil)
 )
 
 // New returns a new Cursor CLI driver instance.
@@ -64,3 +65,11 @@ func (*Driver) WireProtocol() contract.WireProtocolDescriptor {
 
 func (*Driver) MCPConfigFormat() string { return "json" }
 func (*Driver) MCPTopKey() string       { return "mcpServers" }
+
+func (*Driver) UninstallSpec() contract.UninstallSpec {
+	return contract.UninstallSpec{
+		NativeLayoutKind:    "cursor_cli",
+		ExclusiveConfigDirs: []string{"localappdata:cursor-agent"},
+		SiblingAgentIDs:     []string{"cursor"},
+	}
+}

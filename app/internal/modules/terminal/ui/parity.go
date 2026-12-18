@@ -23,17 +23,86 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+type termLogSink interface {
+	WriteRaw(p []byte)
+	LastError() error
+	Close() error
+}
+
 // localTermRecorder 托管本地原生终端的实时日志录制器（优先走 ReconnectableConn 流式零丢行直写，无 Conn 时优雅回退快照轮询）
 type localTermRecorder struct {
 	mu         sync.Mutex
-	logger     *termemu.SessionLogger
+	detachOnce sync.Once
+	logger     termLogSink
 	streamPane *terminalPane
+	streamConn atomic.Pointer[termkit.ReconnectableConn]
 	logPath    string
 	started    time.Time
 	stopCh     chan struct{}
 	stopped    bool
 	lastSnap   string
 	buf        strings.Builder
+}
+
+func (r *localTermRecorder) hasWriteError() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	lg := r.logger
+	r.mu.Unlock()
+	return lg != nil && lg.LastError() != nil
+}
+
+// stop 在 rec.mu 外立即解绑流式日志钩子并等待全部在途输出回调返回，随后再加锁有序落盘关闭记录器，彻底避免 AB-BA 锁反转与高频输出饥饿。
+func (r *localTermRecorder) stop(finalSnapshot func() string) {
+	if r == nil {
+		return
+	}
+	conn := r.streamConn.Load()
+	if conn == nil {
+		r.mu.Lock()
+		if r.streamPane != nil {
+			conn = r.streamPane.Conn
+		}
+		r.mu.Unlock()
+	}
+
+	if conn != nil {
+		r.detachOnce.Do(func() {
+			conn.SetStreamLogger(nil)
+		})
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	wasStream := conn != nil || r.streamPane != nil
+	r.streamConn.Store(nil)
+	r.streamPane = nil
+	if !r.stopped {
+		r.stopped = true
+		if r.stopCh != nil {
+			close(r.stopCh)
+		}
+		if !wasStream && finalSnapshot != nil {
+			if curr := finalSnapshot(); curr != "" {
+				if delta := diffTerminalSnapshot(r.lastSnap, curr); delta != "" {
+					r.lastSnap = curr
+					if r.buf.Len() < 512*1024 {
+						r.buf.WriteString(delta)
+					}
+					if r.logger != nil {
+						r.logger.WriteRaw([]byte(delta))
+					}
+				}
+			}
+		}
+	}
+	if r.logger != nil {
+		_ = r.logger.Close()
+		r.logger = nil
+	}
 }
 
 type streamRecorderWriter struct {
@@ -79,12 +148,15 @@ type localTermSearchMatch struct {
 }
 
 type localTermDangerConfirmState struct {
-	Open      bool
-	SessionID string
-	RuleID    string
-	Pattern   string
-	Command   string
-	AutoEnter bool
+	Open         bool
+	SessionID    string
+	PaneID       string
+	StrictTarget bool
+	HistorySeq   uint64
+	RuleID       string
+	Pattern      string
+	Command      string
+	AutoEnter    bool
 }
 
 type localTermParityState struct {
@@ -346,14 +418,19 @@ func (m *Module) toggleLocalTermRecording(sess *terminalSession) {
 		rec.buf.WriteString(initial)
 		logger.WriteRaw([]byte(initial + "\n"))
 	}
+	var streamConn *termkit.ReconnectableConn
+	if ap != nil && ap.Conn != nil {
+		rec.streamPane = ap
+		rec.streamConn.Store(ap.Conn)
+		streamConn = ap.Conn
+	}
 	lp.Recorders[sess.ID] = rec
 	lp.LastLogPath[sess.ID] = logger.Path()
 	m.toast(i18n.T("t_term_parity_rec_started"), fileName, "info")
 
 	// 优先挂接 ReconnectableConn 流式旁路直写文件，彻底替代旧 400ms 轮询截屏实现零丢行录制
-	if ap != nil && ap.Conn != nil {
-		rec.streamPane = ap
-		ap.Conn.SetStreamLogger(&streamRecorderWriter{rec: rec})
+	if streamConn != nil {
+		streamConn.SetStreamLogger(&streamRecorderWriter{rec: rec})
 		return
 	}
 
@@ -367,13 +444,7 @@ func (m *Module) toggleLocalTermRecording(sess *terminalSession) {
 			case <-r.stopCh:
 				return
 			case <-stopCh:
-				r.mu.Lock()
-				if r.logger != nil {
-					_ = r.logger.Close()
-					r.logger = nil
-				}
-				r.stopped = true
-				r.mu.Unlock()
+				r.stop(nil)
 				return
 			case <-ticker.C:
 				m.updateUI(func() {
@@ -419,57 +490,27 @@ func (m *Module) stopLocalTermRecording(sess *terminalSession) {
 	logPath := rec.logPath
 	lp.LastLogPath[sess.ID] = logPath
 
-	rec.mu.Lock()
-	if rec.streamPane != nil && rec.streamPane.Conn != nil {
-		rec.streamPane.Conn.SetStreamLogger(nil)
-		rec.streamPane = nil
-	}
-	if !rec.stopped {
-		rec.stopped = true
-		close(rec.stopCh)
-	}
-	if rec.streamPane == nil {
-		if curr := captureLocalPaneRawText(sess.activePane()); curr != "" {
-			if delta := diffTerminalSnapshot(rec.lastSnap, curr); delta != "" {
-				if rec.buf.Len() < 512*1024 {
-					rec.buf.WriteString(delta)
-				}
-				if rec.logger != nil {
-					rec.logger.WriteRaw([]byte(delta))
-				}
-			}
-		}
-	}
-	if rec.logger != nil {
-		_ = rec.logger.Close()
-		rec.logger = nil
-	}
-	rec.mu.Unlock()
+	rec.stop(func() string {
+		return captureLocalPaneRawText(sess.activePane())
+	})
 
 	m.toast(i18n.T("t_term_parity_rec_stopped"), filepath.Base(logPath), "success")
 }
 
 func (m *Module) stopAllLocalTermRecordings() {
 	lp := &m.ws.LocalParity
+	if len(lp.Recorders) == 0 {
+		return
+	}
+	recs := make([]*localTermRecorder, 0, len(lp.Recorders))
 	for id, rec := range lp.Recorders {
-		if rec == nil {
-			continue
-		}
-		rec.mu.Lock()
-		if rec.streamPane != nil && rec.streamPane.Conn != nil {
-			rec.streamPane.Conn.SetStreamLogger(nil)
-			rec.streamPane = nil
-		}
-		if !rec.stopped {
-			rec.stopped = true
-			close(rec.stopCh)
-		}
-		if rec.logger != nil {
-			_ = rec.logger.Close()
-			rec.logger = nil
-		}
-		rec.mu.Unlock()
 		delete(lp.Recorders, id)
+		if rec != nil {
+			recs = append(recs, rec)
+		}
+	}
+	for _, rec := range recs {
+		rec.stop(nil)
 	}
 }
 
@@ -477,68 +518,93 @@ func detectLocalDangerousCommand(cmd string) (ruleID, pattern string, matched bo
 	if m, ok := sshcore.DetectDangerousCommand(cmd); ok {
 		return m.RuleID, m.Pattern, true
 	}
-	low := strings.ToLower(strings.TrimSpace(cmd))
-	extraPatterns := []struct {
-		id  string
-		sub string
-	}{
-		{"git-reset-hard", "git reset --hard"},
-		{"git-clean-fdx", "git clean -fdx"},
-		{"sql-drop-table", "drop table"},
-		{"sql-drop-database", "drop database"},
-		{"rm-rf", "rm -rf"},
-		{"ps-remove-force", "remove-item -recurse -force"},
-		{"cmd-del-force", "del /f /s /q"},
-	}
-	for _, ep := range extraPatterns {
-		if strings.Contains(low, ep.sub) {
-			return ep.id, ep.sub, true
-		}
-	}
-	return "", "", false
+	return termkit.DetectDangerousCommand(cmd)
 }
 
 func (m *Module) sendTextToLocalTerminalGuarded(sess *terminalSession, cmd string, autoEnter bool) {
-	if sess == nil || strings.TrimSpace(cmd) == "" {
+	if sess == nil {
+		return
+	}
+	m.sendTextToLocalPaneGuarded(sess, sess.activePane(), cmd, autoEnter, false)
+}
+
+func (m *Module) sendTextToLocalPaneGuarded(sess *terminalSession, pane *terminalPane, cmd string, autoEnter, strictTarget bool) {
+	if sess == nil || pane == nil || strings.TrimSpace(cmd) == "" {
 		return
 	}
 	lp := m.ensureLocalParity()
 	if lp.DangerGuardEnabled {
 		if ruleID, pat, danger := detectLocalDangerousCommand(cmd); danger {
 			lp.DangerConfirm = localTermDangerConfirmState{
-				Open:      true,
-				SessionID: sess.ID,
-				RuleID:    ruleID,
-				Pattern:   pat,
-				Command:   cmd,
-				AutoEnter: autoEnter,
+				Open:         true,
+				SessionID:    sess.ID,
+				PaneID:       pane.ID,
+				StrictTarget: strictTarget,
+				RuleID:       ruleID,
+				Pattern:      pat,
+				Command:      cmd,
+				AutoEnter:    autoEnter,
 			}
+			m.bumpModal()
 			return
 		}
 	}
-	m.sendTextToLocalTerminalDirect(sess, cmd, autoEnter)
+	m.sendTextToLocalPaneDirect(sess, pane, cmd, autoEnter)
 }
 
 func (m *Module) sendTextToLocalTerminalDirect(sess *terminalSession, cmd string, autoEnter bool) {
-	if sess == nil || cmd == "" {
+	if sess == nil {
 		return
 	}
-	ap := sess.activePane()
-	if ap == nil {
+	m.sendTextToLocalPaneDirect(sess, sess.activePane(), cmd, autoEnter)
+}
+
+func (m *Module) sendTextToLocalPaneDirect(sess *terminalSession, ap *terminalPane, cmd string, autoEnter bool) {
+	if sess == nil || ap == nil || cmd == "" {
 		return
 	}
-	payload := cmd
-	if autoEnter && !strings.HasSuffix(payload, "\r") && !strings.HasSuffix(payload, "\n") {
-		payload += "\r"
+	if ap.ReadOnly {
+		m.toast(i18n.T("t_term_badge_readonly"), i18n.T("t_term_act_readonly_blocked"), "warning")
+		return
+	}
+	if ap.Exited || !ap.Running {
+		return
 	}
 	if ap.Term != nil {
-		wire := payload
-		if !ap.kittyPasteMode.Load() {
-			wire = termkit.NormalizePasteForTerminalInput(wire)
-		}
-		if wire != "" {
-			ap.Term.Paste(wire)
-			ap.ViewHandle.Focus()
+		if autoEnter {
+			// 执行路径必须保证正文与提交回车严格原子有序，避免 Kitty 5522 异步剪贴板握手导致回车抢跑。
+			wire := termkit.NormalizePasteForTerminalInput(cmd)
+			if wire == "" {
+				return
+			}
+			wire = strings.TrimRight(wire, "\r\n")
+			var seq []byte
+			if strings.ContainsRune(wire, '\r') && ap.bracketedMode.Load() {
+				clean := strings.ReplaceAll(wire, "\x1b[201~", "")
+				seq = make([]byte, 0, len(clean)+16)
+				seq = append(seq, "\x1b[200~"...)
+				seq = append(seq, clean...)
+				seq = append(seq, "\x1b[201~\r"...)
+			} else {
+				seq = make([]byte, 0, len(wire)+1)
+				seq = append(seq, wire...)
+				seq = append(seq, '\r')
+			}
+			ap.Term.Send(seq)
+			if ap.ViewHandle.Valid() {
+				ap.ViewHandle.Focus()
+			}
+		} else {
+			wire := cmd
+			if !ap.kittyPasteMode.Load() {
+				wire = termkit.NormalizePasteForTerminalInput(wire)
+			}
+			if wire != "" {
+				ap.Term.Paste(wire)
+				if ap.ViewHandle.Valid() {
+					ap.ViewHandle.Focus()
+				}
+			}
 		}
 	} else {
 		ap.DemoLines = append(ap.DemoLines, "$ "+strings.TrimSpace(cmd))
@@ -608,7 +674,7 @@ func renderTermTinyBtn(p uikit.Palette, key string, icon *ui.SVG, label string, 
 			s.Hover(s.Background(p.CardHover), s.BorderColor(p.BorderStrong)),
 		)
 	}
-	btn := ui.ButtonBase().Key("ttb-"+key).Style(attrs...).Label(label)
+	btn := ui.ButtonBase().Key("ttb-" + key).Style(attrs...).Label(label)
 	fg := p.TextSecondary
 	if active {
 		fg = p.Accent
@@ -666,7 +732,7 @@ func (m *Module) renderLocalTerminalParityBar(p uikit.Palette, activeSess *termi
 			ui.DynamicOn(func() bool {
 				m.mainRev.Track()
 				rec := lp.Recorders[activeSess.ID]
-				return rec != nil && rec.logger != nil && rec.logger.LastError() != nil
+				return rec.hasWriteError()
 			}, func(failed bool) {
 				if failed {
 					uikit.RenderBadge(p, p.DangerSoft, p.Danger, i18n.T("t_term_parity_log_failed_badge"))
@@ -734,6 +800,17 @@ func (m *Module) renderLocalTerminalParityBar(p uikit.Palette, activeSess *termi
 			func() {
 				lp.SafePasteOpen = !lp.SafePasteOpen
 				m.bumpMain()
+			})
+
+		renderTermTinyBtnReactive(p, "loc-cmd-history",
+			func() *ui.SVG { return uikit.IconHistory },
+			func() string { return i18n.T("t_term_hist_btn_short") },
+			func() bool {
+				m.modalRev.Track()
+				return m.ws.CommandHistory.Open
+			},
+			func() {
+				m.OpenCommandHistoryModal(activeSess, activeSess.activePane())
 			})
 
 		renderTermTinyBtnReactive(p, "loc-out-search",
@@ -1783,50 +1860,71 @@ func (m *Module) renderLocalDangerConfirmModal(p uikit.Palette) {
 
 			ui.Column().Key("loc-danger-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(47), uikit.ModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("loc-danger-panel").Selectable().Style(s.Width(modalW), s.Overflow(s.Clip)).Modal().Role(ui.RoleDialog).Label(i18n.T("t_term_parity_danger_title"))
-					uikit.StyleFloatingPanel(panel, p, 13, false)
-					panel.Children(func() {
-						ui.Row().Unselectable().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center), s.Background(p.DangerSoft), s.BorderColor(p.Danger.Alpha(0.35)), s.BorderWidth(0, 0, 1, 0)).Children(func() {
-							ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Danger), s.NoShrink(true))
-							ui.Text(i18n.T("t_term_parity_danger_title")).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Danger), s.Grow(1), s.SingleLine(true))
-							uikit.RenderIconButton(p, "loc-dng-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
-								dm.Open = false
-								m.bumpModal()
-							})
+				uikit.StyleFloatingPanel(panel, p, 13, false)
+				panel.Children(func() {
+					ui.Row().Unselectable().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center), s.Background(p.DangerSoft), s.BorderColor(p.Danger.Alpha(0.35)), s.BorderWidth(0, 0, 1, 0)).Children(func() {
+						ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Danger), s.NoShrink(true))
+						ui.Text(i18n.T("t_term_parity_danger_title")).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Danger), s.Grow(1), s.SingleLine(true))
+						uikit.RenderIconButton(p, "loc-dng-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
+							dm.Open = false
+							m.bumpModal()
 						})
-						ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+					})
+					ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+						ui.Text(func() string {
+							m.modalRev.Track()
+							return i18n.Tf("t_term_parity_danger_desc", i18n.Args{"rule": firstNonEmpty(dm.Pattern, dm.RuleID)})
+						}).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextSecondary))
+						ui.Box().Selectable().Style(s.Width(s.Fill), s.Padding(9, 10), s.Radius(8), s.Background(p.CodeBg), s.BorderWidth(1), s.BorderColor(p.Danger.Alpha(0.4))).Direction(ui.LeftToRight).Children(func() {
 							ui.Text(func() string {
 								m.modalRev.Track()
-								return i18n.Tf("t_term_parity_danger_desc", i18n.Args{"rule": firstNonEmpty(dm.Pattern, dm.RuleID)})
-							}).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextSecondary))
-							ui.Box().Selectable().Style(s.Width(s.Fill), s.Padding(9, 10), s.Radius(8), s.Background(p.CodeBg), s.BorderWidth(1), s.BorderColor(p.Danger.Alpha(0.4))).Direction(ui.LeftToRight).Children(func() {
-								ui.Text(func() string {
-									m.modalRev.Track()
-									return dm.Command
-								}).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.TextColor(p.Danger)).Direction(ui.LeftToRight)
-							})
+								return dm.Command
+							}).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.TextColor(p.Danger)).Direction(ui.LeftToRight)
 						})
+					})
 
-						ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
 
-						ui.Row().Unselectable().Style(s.Padding(10, 16), s.Gap(8), s.Align(s.Center), s.Background(p.Card)).Children(func() {
-							ui.Spacer()
-							uikit.RenderPillButton(p, "loc-dng-cancel", nil, i18n.T("t_common_cancel"), false, func() {
-								dm.Open = false
-								m.bumpModal()
-							})
-							uikit.RenderDangerAction(p, "loc-dng-confirm", uikit.IconPlay, i18n.T("t_term_parity_danger_confirm"), func() {
-								sess := m.findTerminalSession(dm.SessionID)
-								if sess == nil {
-									sess = m.activeTerminalSession()
+					ui.Row().Unselectable().Style(s.Padding(10, 16), s.Gap(8), s.Align(s.Center), s.Background(p.Card)).Children(func() {
+						ui.Spacer()
+						uikit.RenderPillButton(p, "loc-dng-cancel", nil, i18n.T("t_common_cancel"), false, func() {
+							dm.Open = false
+							m.bumpModal()
+						})
+						uikit.RenderDangerAction(p, "loc-dng-confirm", uikit.IconPlay, i18n.T("t_term_parity_danger_confirm"), func() {
+							sessID, paneID, strict := dm.SessionID, dm.PaneID, dm.StrictTarget
+							cmd, autoEnter := dm.Command, dm.AutoEnter
+							dm.Open = false
+							m.bumpModal()
+							if dm.HistorySeq != 0 {
+								m.submitHistoryCommand(dm.HistorySeq, cmd, autoEnter)
+								return
+							}
+							sess, _ := m.findSessionByIDAny(sessID)
+							if sess == nil {
+								if strict {
+									return
 								}
-								cmd, autoEnter := dm.Command, dm.AutoEnter
-								dm.Open = false
-								m.bumpModal()
-								m.sendTextToLocalTerminalDirect(sess, cmd, autoEnter)
-							})
+								sess = m.activeTerminalSession()
+							}
+							if sess == nil {
+								return
+							}
+							var pane *terminalPane
+							if paneID != "" {
+								pane = sess.Panes[paneID]
+							}
+							if pane == nil {
+								if strict {
+									return
+								}
+								pane = sess.activePane()
+							}
+							m.sendTextToLocalPaneDirect(sess, pane, cmd, autoEnter)
 						})
 					})
 				})
 			})
 		})
+	})
 }

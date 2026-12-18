@@ -7,6 +7,7 @@ import (
 	envscan "agent_deck/internal/core/env"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	envmgr "agent_deck/internal/modules/env_manager"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -18,9 +19,10 @@ type envVarsBarKey struct {
 	subTab    int
 	pathCnt   int
 	varCnt    int
-	conflict  int
-	snapCnt   int
-	locale    string
+	conflict    int
+	snapCnt     int
+	privacyMask bool
+	locale      string
 }
 
 type envVarsSlotKey struct {
@@ -37,6 +39,7 @@ type envPathSubKey struct {
 	query       string
 	pathCnt     int
 	selHash     uint64
+	privacyMask bool
 	locale      string
 }
 
@@ -48,6 +51,7 @@ type envVarsListKey struct {
 	varCnt      int
 	selHash     uint64
 	revealHash  uint64
+	privacyMask bool
 	locale      string
 }
 
@@ -107,9 +111,10 @@ func (m *Module) renderEnvVarsAndPathTab(p uikit.Palette, curEnv envscan.Environ
 				subTab:    m.ws.VarSubTab,
 				pathCnt:   pathCnt,
 				varCnt:    varCnt,
-				conflict:  conflictCnt,
-				snapCnt:   len(m.ws.Snapshots),
-				locale:    i18n.Active(),
+				conflict:    conflictCnt,
+				snapCnt:     len(m.ws.Snapshots),
+				privacyMask: m.privacyMask(),
+				locale:      i18n.Active(),
 			}
 		}, func(bk envVarsBarKey) {
 			curRep, _ := m.currentEnvReport()
@@ -131,17 +136,20 @@ func (m *Module) renderEnvVarsAndPathTab(p uikit.Palette, curEnv envscan.Environ
 				for _, st := range subTabs {
 					idx := st.idx
 					uikit.RenderToggleChip(p, fmt.Sprintf("evsub-%d", idx), st.label, m.ws.VarSubTab == idx, func() {
+						m.relockPrivacy()
 						m.ws.VarSubTab = idx
 						m.bodyRev.Bump()
 					})
 				}
 				ui.Spacer()
+				uikit.RenderPrivacyToggleButton(p, "env-privacy", bk.privacyMask, true, m.togglePrivacyMask)
 				if isWin {
 					uikit.RenderPillButton(p, "ev-new-var", uikit.IconPlus, i18n.T("t_env_vars_btn_add_var"), true, func() {
 						m.OpenNewEnvVarModal(envmgr.ScopeUser)
 					})
 					uikit.RenderPillButton(p, "ev-export-json", uikit.IconCopy, i18n.T("t_env_vars_btn_export_json"), false, func() {
-						m.copyToClipboard(i18n.T("t_env_vars_copy_export_title"), envmgr.ExportWinEnvAsJSON(winEnv))
+						exported := envmgr.ExportWinEnvAsJSON(winEnv)
+						m.copyToClipboard(i18n.T("t_env_vars_copy_export_title"), exported)
 					})
 				}
 			})
@@ -188,6 +196,7 @@ func (m *Module) renderEnvPathEditorSubTab(p uikit.Palette, curEnv envscan.Envir
 			query:       m.moduleQuery(),
 			pathCnt:     pathCnt,
 			selHash:     envHashBoolMap(m.ws.PathSelected),
+			privacyMask: m.privacyMask(),
 			locale:      i18n.Active(),
 		}
 	}
@@ -453,7 +462,7 @@ func (m *Module) renderPathItemRow(p uikit.Palette, isWin bool, it envmgr.PathIt
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
 
-				ui.Text(it.Raw).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(500))), s.TextColor(p.Text)).Direction(ui.LeftToRight)
+				ui.Text(m.maskPath(it.Raw)).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(500))), s.TextColor(p.Text)).Direction(ui.LeftToRight)
 				if it.RuntimeHint != "" {
 					uikit.RenderTinyTag(p, p.SurfaceSub, p.TextSecondary, it.RuntimeHint)
 				}
@@ -466,7 +475,7 @@ func (m *Module) renderPathItemRow(p uikit.Palette, isWin bool, it envmgr.PathIt
 			})
 			if it.Expanded != "" && !strings.EqualFold(it.Expanded, it.Raw) {
 
-				ui.Text("-> "+it.Expanded).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+				ui.Text("-> "+m.maskPath(it.Expanded)).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 			}
 		})
 
@@ -523,6 +532,7 @@ func (m *Module) renderEnvVarsListSubTab(p uikit.Palette, curEnv envscan.Environ
 			varCnt:      varCnt,
 			selHash:     envHashBoolMap(m.ws.VarSelected),
 			revealHash:  envHashBoolMap(m.ws.RevealedSecrets),
+			privacyMask: m.privacyMask(),
 			locale:      i18n.Active(),
 		}
 	}
@@ -613,10 +623,22 @@ func (m *Module) renderEnvVarRow(p uikit.Palette, isWin bool, v envmgr.EnvVarEnt
 	selKey := envVarSelectionKey(v)
 	selectable := isWin && !strings.EqualFold(strings.TrimSpace(v.Name), "Path")
 	checked := selectable && m.ws.VarSelected[selKey]
+	priv := m.privacyMask()
+	isSensitive := v.IsSecret || envmgr.IsSensitiveEnvName(v.Name) || privacy.IsSensitiveKeyName(v.Name)
 	revealed := m.ws.RevealedSecrets[secKey]
 	dispVal := v.Value
-	if v.IsSecret && !revealed {
-		dispVal = envmgr.MaskEnvValue(v.Value)
+	if isSensitive && !revealed {
+		if priv {
+			dispVal = privacy.MaskPlaceholder
+		} else {
+			dispVal = envmgr.MaskEnvValue(v.Value)
+		}
+	} else if !revealed && priv {
+		if privacy.IsEndpointKeyName(v.Name) {
+			dispVal = privacy.MaskEndpoint(v.Value)
+		} else {
+			dispVal = m.maskFreeText(v.Value)
+		}
 	}
 	bg := p.Card
 	borderCol := p.Border
@@ -682,16 +704,23 @@ func (m *Module) renderEnvVarRow(p uikit.Palette, isWin bool, v envmgr.EnvVarEnt
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 
 			ui.Text(dispVal).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.SingleLine(true)).Direction(ui.LeftToRight)
-			if !v.IsSecret && v.Expanded != "" && !strings.EqualFold(v.Expanded, v.Value) {
+			if !isSensitive && v.Expanded != "" && !strings.EqualFold(v.Expanded, v.Value) {
 
-				ui.Text("-> "+v.Expanded).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+				ui.Text("-> "+m.maskFreeText(v.Expanded)).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 			}
 		})
 
 		ui.Row().Style(s.Gap(4), s.NoShrink(true), s.Align(s.Center)).Children(func() {
-			if v.IsSecret {
+			if isSensitive {
 				uikit.RenderIconButton(p, rk+"-eye", uikit.IconEye, i18n.T("t_env_vars_tip_toggle_secret"), revealed, func() {
-					m.ws.RevealedSecrets[secKey] = !revealed
+					if m.ws.RevealedSecrets == nil {
+						m.ws.RevealedSecrets = map[string]bool{}
+					}
+					if revealed {
+						delete(m.ws.RevealedSecrets, secKey)
+					} else {
+						m.ws.RevealedSecrets[secKey] = true
+					}
 					m.bodyRev.Bump()
 				})
 			}
@@ -920,14 +949,32 @@ func (m *Module) renderEnvVarModal(p uikit.Palette) {
 								})
 							})
 
+							nameSig := uikit.BindString(&m.ws.VarModal.Name)
+							valSig := uikit.BindString(&m.ws.VarModal.Value)
 							uikit.RenderFieldLabel(p, i18n.T("t_env_modal_name"), i18n.T("t_env_modal_name_hint"))
 							ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
-								uikit.RenderStyledInput(p, "evm-name", &m.ws.VarModal.Name, "JAVA_HOME", i18n.T("t_env_modal_name"), false)
+								uikit.RenderStyledInputSigDynamicPassword(p, "evm-name", nameSig, "JAVA_HOME", i18n.T("t_env_modal_name"), func() bool {
+									return false
+								})
 							})
 
 							uikit.RenderFieldLabel(p, i18n.T("t_env_modal_value"), i18n.T("t_env_modal_value_hint"))
 							ui.Box().Style(s.Width(s.Fill)).Direction(ui.LeftToRight).Children(func() {
-								uikit.RenderStyledInput(p, "evm-val", &m.ws.VarModal.Value, `C:\Program Files\Java\jdk-21`, i18n.T("t_env_modal_value"), false)
+								uikit.RenderStyledInputSigDynamicPassword(p, "evm-val", valSig, `C:\Program Files\Java\jdk-21`, i18n.T("t_env_modal_value"), func() bool {
+									m.modalRev.Track()
+									name := nameSig.Get()
+									val := valSig.Get()
+									if !m.privacyMask() || strings.TrimSpace(val) == "" {
+										return false
+									}
+									if envmgr.IsSensitiveEnvName(name) || privacy.IsSensitiveKeyName(name) {
+										return true
+									}
+									if privacy.IsEndpointKeyName(name) && privacy.IsPrivateEndpoint(val) {
+										return true
+									}
+									return privacy.MaskPath(val) != val || privacy.MaskFreeText(val) != val
+								})
 							})
 						})
 

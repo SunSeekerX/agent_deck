@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { STORAGE_LAYERS } from '../data/architecture_data'
+import { DECK_LAYERS } from '../data/architecture_data'
 
 /**
  * Deterministic PRNG so procedural circuit traces look engineered and identical across frames.
@@ -58,7 +58,7 @@ export function createWaferTextures(waferIndex: number): {
   map: THREE.CanvasTexture
   emissiveMap: THREE.CanvasTexture
 } {
-  const layer = STORAGE_LAYERS[waferIndex] || STORAGE_LAYERS[0]
+  const layer = DECK_LAYERS[waferIndex] || DECK_LAYERS[0]
   const logicalSize = 1024
   const pixelSize = 512
   const scale = pixelSize / logicalSize
@@ -195,7 +195,7 @@ export function createWaferTextures(waferIndex: number): {
     }
   }
 
-  // Laser-etched tier code & engine label along front bezel edge
+  // Laser-etched feature code & label along front bezel edge
   const drawLabel = (ctx: CanvasRenderingContext2D, primary: string, secondary: string) => {
     ctx.textAlign = 'center'
     ctx.fillStyle = primary
@@ -204,12 +204,12 @@ export function createWaferTextures(waferIndex: number): {
 
     ctx.fillStyle = secondary
     ctx.font = '700 44px "AgentDeck Nunito", system-ui, sans-serif'
-    ctx.fillText(layer.engineName, size * 0.5, size - 80)
+    ctx.fillText(layer.labelEn, size * 0.5, size - 80)
 
     // Top edge inverse stamp
     ctx.font = '600 24px "JetBrains Mono", Consolas, monospace'
     ctx.fillStyle = primary
-    ctx.fillText(layer.pathLabel.toUpperCase(), size * 0.5, 114)
+    ctx.fillText(layer.subtitleEn, size * 0.5, 114)
   }
 
   drawLabel(cctx, layer.accentHex, '#F1F5F9')
@@ -340,7 +340,7 @@ export function createDialRingTexture(): THREE.CanvasTexture {
     ctx.fillRect(x, 12, major ? 3 : 1.5, tickH)
   }
 
-  const labels = ['L0 KIT', 'L1 CORE', 'L2 DRIVERS', 'L3 MODULES (20)', 'L4 SHELL', 'CANONICAL IR', 'FAST-PATH', 'NATIVE GPU']
+  const labels = ['AGENTS', 'TERMINAL', 'GATEWAY', 'SESSIONS', 'WORKSPACE', 'SSH & SFTP', 'ENV & DISK', '16 LANGUAGES']
   ctx.font = '700 20px "JetBrains Mono", Consolas, monospace'
   ctx.fillStyle = 'rgba(224, 242, 254, 0.85)'
   ctx.textAlign = 'center'
@@ -406,7 +406,7 @@ export function createInstantHomeScreenTexture(isLight: boolean): THREE.CanvasTe
   ctx.fillText('● Gateway 127.0.0.1:18787', w - 204, 33)
 
   // Sidebar items
-  const navLabels = ['Agent 配置', 'OAuth 账号', '对话历史', 'MCP 服务', '协议网关', '原生终端', '空间分析']
+  const navLabels = ['Agent 配置', 'OAuth 账号', '对话历史', 'MCP 服务', '协议网关', '并发终端', '空间分析']
   navLabels.forEach((lbl, i) => {
     const y = 84 + i * 42
     if (i === 0) {
@@ -423,11 +423,11 @@ export function createInstantHomeScreenTexture(isLight: boolean): THREE.CanvasTe
   // Agent cards grid
   const agents = [
     { name: 'Claude Code', model: 'claude-sonnet-4-5', color: '#F97316' },
-    { name: 'Codex CLI', model: 'gpt-5.4 · Responses', color: '#10B981' },
+    { name: 'Codex CLI', model: 'gpt-5.4', color: '#10B981' },
     { name: 'Gemini CLI', model: 'gemini-2.5-pro', color: '#3B82F6' },
-    { name: 'Grok Build', model: 'grok-4.7 · OIDC', color: '#E2E8F0' },
+    { name: 'Grok Build', model: 'grok-4.7', color: '#E2E8F0' },
     { name: 'OpenCode', model: 'opencode.jsonc', color: '#38DCFA' },
-    { name: 'Antigravity', model: 'gemini-3-pro · IDE', color: '#0EA5E9' },
+    { name: 'Antigravity', model: 'gemini-3-pro', color: '#0EA5E9' },
   ]
   agents.forEach((a, idx) => {
     const col = idx % 2

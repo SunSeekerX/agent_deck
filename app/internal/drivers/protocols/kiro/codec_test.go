@@ -161,3 +161,195 @@ func TestKiroCodecRequestResponseAndFastPath(t *testing.T) {
 		t.Fatalf("decoded Kiro response blocks mismatch: %+v", gotResp.Blocks)
 	}
 }
+
+func TestKiroEncodeAndDecodeMultimodalImagesAndJSONStopReason(t *testing.T) {
+	t.Parallel()
+	c := kiro.New()
+
+	req := &ir.CanonicalRequest{
+		Model: "claude-sonnet-4",
+		Messages: []ir.CanonicalMessage{
+			{
+				Role: "user",
+				Blocks: []ir.ContentBlock{
+					{Kind: ir.BlockText, Text: "Look at the history image."},
+					{Kind: ir.BlockImage, SourceType: "base64", MediaType: "image/jpg", Data: "data:image/jpg;base64,/9j/4AAQHist=="},
+				},
+			},
+			{
+				Role: "assistant",
+				Blocks: []ir.ContentBlock{
+					{Kind: ir.BlockText, Text: "I see it."},
+				},
+			},
+			{
+				Role: "user",
+				Blocks: []ir.ContentBlock{
+					{Kind: ir.BlockText, Text: "Now compare these."},
+					{Kind: ir.BlockImage, SourceType: "base64", MediaType: "image/png", Data: "iVBORw0KGgoPNG=="},
+					{Kind: ir.BlockImage, Data: "data:image/webp;base64,UklGRWebP=="},
+					{Kind: ir.BlockImage, URL: "data:image/gif;base64,R0lGODGif=="},
+					// Unsupported SVG and non-data URL should be ignored without failing.
+					{Kind: ir.BlockImage, MediaType: "image/svg+xml", Data: "PHN2Zz48L3N2Zz4="},
+					{Kind: ir.BlockImage, SourceType: "url", URL: "https://example.com/remote.png"},
+				},
+			},
+		},
+	}
+
+	encoded, err := c.EncodeRequest(req, "claude-sonnet-4")
+	if err != nil {
+		t.Fatalf("EncodeRequest failed: %v", err)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(encoded, &doc); err != nil {
+		t.Fatalf("unmarshal encoded kiro request: %v", err)
+	}
+	state := ir.AsMap(doc["conversationState"])
+	if state == nil {
+		t.Fatalf("missing conversationState: %s", encoded)
+	}
+
+	// Verify history userInputMessage.images (image/jpg normalized -> jpeg, data URI prefix stripped)
+	history := ir.AsSlice(state["history"])
+	if len(history) != 2 {
+		t.Fatalf("expected 2 history items, got %d: %s", len(history), encoded)
+	}
+	histUser := ir.AsMap(ir.AsMap(history[0])["userInputMessage"])
+	histImgs := ir.AsSlice(histUser["images"])
+	if len(histImgs) != 1 {
+		t.Fatalf("expected 1 history image, got %#v", histUser["images"])
+	}
+	hImg0 := ir.AsMap(histImgs[0])
+	if hImg0["format"] != "jpeg" || ir.AsString(ir.AsMap(hImg0["source"])["bytes"]) != "/9j/4AAQHist==" {
+		t.Fatalf("unexpected history image wire format: %#v", hImg0)
+	}
+
+	// Verify currentMessage.userInputMessage.images
+	curUser := ir.AsMap(ir.AsMap(state["currentMessage"])["userInputMessage"])
+	curImgs := ir.AsSlice(curUser["images"])
+	if len(curImgs) != 3 {
+		t.Fatalf("expected 3 current images (png, webp, gif), got %d: %#v", len(curImgs), curUser["images"])
+	}
+	wantCur := []struct {
+		format string
+		bytes  string
+	}{
+		{"png", "iVBORw0KGgoPNG=="},
+		{"webp", "UklGRWebP=="},
+		{"gif", "R0lGODGif=="},
+	}
+	for i, want := range wantCur {
+		got := ir.AsMap(curImgs[i])
+		gotBytes := ir.AsString(ir.AsMap(got["source"])["bytes"])
+		if got["format"] != want.format || gotBytes != want.bytes {
+			t.Fatalf("current image[%d] got (%v, %q), want (%q, %q)", i, got["format"], gotBytes, want.format, want.bytes)
+		}
+	}
+
+	// Verify DecodeRequest round-trips images back into ir.BlockImage.
+	decodedReq, err := c.DecodeRequest(encoded, "", false)
+	if err != nil {
+		t.Fatalf("DecodeRequest failed: %v", err)
+	}
+	if len(decodedReq.Messages) != 3 {
+		t.Fatalf("expected 3 decoded messages, got %d", len(decodedReq.Messages))
+	}
+	var histImgBlocks, curImgBlocks []ir.ContentBlock
+	for _, b := range decodedReq.Messages[0].Blocks {
+		if b.Kind == ir.BlockImage {
+			histImgBlocks = append(histImgBlocks, b)
+		}
+	}
+	for _, b := range decodedReq.Messages[2].Blocks {
+		if b.Kind == ir.BlockImage {
+			curImgBlocks = append(curImgBlocks, b)
+		}
+	}
+	if len(histImgBlocks) != 1 || histImgBlocks[0].MediaType != "image/jpeg" || histImgBlocks[0].Data != "/9j/4AAQHist==" {
+		t.Fatalf("unexpected decoded history image blocks: %+v", histImgBlocks)
+	}
+	if len(curImgBlocks) != 3 || curImgBlocks[0].MediaType != "image/png" || curImgBlocks[1].MediaType != "image/webp" || curImgBlocks[2].MediaType != "image/gif" {
+		t.Fatalf("unexpected decoded current image blocks: %+v", curImgBlocks)
+	}
+
+	// Verify Kiro JSON fallback preserves MAX_TOKENS stopReason and Unfinished=true.
+	jsonResp, err := c.DecodeResponse([]byte(`{"content":"cut off","stopReason":"MAX_TOKENS","inputTokens":12,"outputTokens":34}`), "claude-sonnet-4")
+	if err != nil {
+		t.Fatalf("DecodeResponse JSON failed: %v", err)
+	}
+	if !jsonResp.Unfinished || jsonResp.StopReason != "max_tokens" || len(jsonResp.Blocks) != 1 || jsonResp.Blocks[0].Text != "cut off" {
+		t.Fatalf("unexpected Kiro JSON MAX_TOKENS decode: %+v", jsonResp)
+	}
+}
+
+func TestKiroOfficialComplianceFixes(t *testing.T) {
+	t.Parallel()
+	c := kiro.New()
+
+	// 1. ApplyUpstreamHeaders must NOT send Accept: application/vnd.amazon.eventstream.
+	req, _ := http.NewRequest(http.MethodPost, "https://q.eu-central-1.amazonaws.com/generateAssistantResponse", nil)
+	c.ApplyUpstreamHeaders(req, http.Header{}, ir.UpstreamSpec{APIKey: "tok"}, false, true)
+	if req.Header.Get("Accept") != "" {
+		t.Fatalf("expected empty Accept header for Kiro upstream, got %q", req.Header.Get("Accept"))
+	}
+
+	// 2. EncodeRequest emits agentTaskType="vibe", UUID conversationId, and normalizes Anthropic model IDs.
+	enc, err := c.EncodeRequest(&ir.CanonicalRequest{
+		SourceProtocol: ir.ProtocolAnthropicMessages,
+		Messages:       []ir.CanonicalMessage{{Role: "user", Blocks: []ir.ContentBlock{{Kind: ir.BlockText, Text: "hi"}}}},
+	}, "claude-sonnet-4-5-20250929")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sEnc := string(enc)
+	if !strings.Contains(sEnc, `"agentTaskType":"vibe"`) || !strings.Contains(sEnc, `"modelId":"claude-sonnet-4.5"`) {
+		t.Fatalf("unexpected Kiro encoded request: %s", sEnc)
+	}
+
+	// 3. metadataEvent.tokenUsage + float meteringEvent.usage + HTML unescape in assistantResponseEvent.
+	var stream bytes.Buffer
+	writeEv := func(evType, payload string) {
+		b, err := kiro.EncodeEventStreamFrame(kiro.EventStreamFrame{
+			Headers: []kiro.EventStreamHeader{
+				kiro.StringHeader(":message-type", "event"),
+				kiro.StringHeader(":event-type", evType),
+				kiro.StringHeader(":content-type", "application/json"),
+			},
+			Payload: []byte(payload),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream.Write(b)
+	}
+	writeEv("assistantResponseEvent", `{"content":"a &lt; b &amp; c"}`)
+	writeEv("meteringEvent", `{"usage":0.042,"unit":"credit"}`)
+	writeEv("metadataEvent", `{"tokenUsage":{"uncachedInputTokens":40,"cacheReadInputTokens":60,"cacheWriteInputTokens":10,"outputTokens":25}}`)
+	decoded, err := c.DecodeResponse(stream.Bytes(), "claude-sonnet-4.5")
+	if err != nil {
+		t.Fatalf("DecodeResponse failed: %v", err)
+	}
+	if len(decoded.Blocks) != 1 || decoded.Blocks[0].Text != "a < b & c" {
+		t.Fatalf("HTML unescape mismatch: %+v", decoded.Blocks)
+	}
+	if decoded.Usage.InputTokens != 110 || decoded.Usage.CacheReadTokens != 60 || decoded.Usage.CacheWriteTokens != 10 || decoded.Usage.OutputTokens != 25 {
+		t.Fatalf("metadataEvent.tokenUsage mismatch: %+v", decoded.Usage)
+	}
+
+	// 4. invalidStateEvent returns an error instead of silently succeeding.
+	var invStream bytes.Buffer
+	invBytes, _ := kiro.EncodeEventStreamFrame(kiro.EventStreamFrame{
+		Headers: []kiro.EventStreamHeader{
+			kiro.StringHeader(":message-type", "event"),
+			kiro.StringHeader(":event-type", "invalidStateEvent"),
+			kiro.StringHeader(":content-type", "application/json"),
+		},
+		Payload: []byte(`{"reason":"CONTENT_LENGTH_EXCEEDS_THRESHOLD","message":"too long"}`),
+	})
+	invStream.Write(invBytes)
+	if _, err := c.DecodeResponse(invStream.Bytes(), "claude-sonnet-4.5"); err == nil || !strings.Contains(err.Error(), "CONTENT_LENGTH_EXCEEDS_THRESHOLD") {
+		t.Fatalf("expected invalidStateEvent error, got %v", err)
+	}
+}

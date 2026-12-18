@@ -10,8 +10,16 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+var scanTreeGenCounter atomic.Uint64
+
+// NextScanTreeGen 返回全进程单调递增的扫描树代次号（换树/重扫必递增，避免同目标同局部版本混淆）。
+func NextScanTreeGen() uint64 {
+	return scanTreeGenCounter.Add(1)
+}
 
 // NewScanTree 初始化一棵以根节点（索引 0）开始的紧凑扫描树
 func NewScanTree(target ScanTarget, engine ScanEngine, initNodesCap int) *ScanTree {
@@ -33,6 +41,7 @@ func NewScanTree(target ScanTarget, engine ScanEngine, initNodesCap int) *ScanTr
 	}
 
 	t := &ScanTree{
+		ScanGen:    NextScanTreeGen(),
 		Target:     target,
 		Engine:     engine,
 		PathSep:    sep,
@@ -141,6 +150,22 @@ func (t *ScanTree) NodeAttr(idx uint32) *Attribution {
 	return &t.Attributions[ai]
 }
 
+// NodeIdentity 返回节点在扫描树中登记的文件身份（如 MFT Record / Inode），未登记时返回零值与 false。
+func (t *ScanTree) NodeIdentity(idx uint32) (FileIdentity, bool) {
+	if t == nil || idx == 0 || len(t.HardlinkGroups) == 0 || len(t.HardlinkKeys) == 0 {
+		return FileIdentity{}, false
+	}
+	grp := t.HardlinkGroups[idx]
+	if len(grp) == 0 {
+		return FileIdentity{}, false
+	}
+	key, ok := t.HardlinkKeys[grp[0]]
+	if !ok || key == (FileIdentity{}) {
+		return FileIdentity{}, false
+	}
+	return key, true
+}
+
 // FullPath 重建节点的完整路径（Windows 或 WSL 规范格式）
 func (t *ScanTree) FullPath(idx uint32) string {
 	if t == nil || len(t.Nodes) == 0 || int(idx) >= len(t.Nodes) {
@@ -153,7 +178,10 @@ func (t *ScanTree) FullPath(idx uint32) string {
 	var dynSegs [][]byte
 	count := 0
 	cur := idx
-	for cur != 0 && count < 256 {
+	for cur != 0 {
+		if int(cur) >= len(t.Nodes) || count >= len(t.Nodes) {
+			return ""
+		}
 		nb := t.NodeNameBytes(cur)
 		if count < len(segs) {
 			segs[count] = nb
@@ -166,8 +194,8 @@ func (t *ScanTree) FullPath(idx uint32) string {
 		}
 		count++
 		p := t.Nodes[cur].Parent
-		if p == cur || int(p) >= len(t.Nodes) {
-			break
+		if p == cur || int(p) >= len(t.Nodes) || len(nb) == 0 {
+			return ""
 		}
 		cur = p
 	}
@@ -209,7 +237,7 @@ func (t *ScanTree) Breadcrumb(idx uint32) []BreadcrumbItem {
 	}
 	var rev []BreadcrumbItem
 	cur := idx
-	for guard := 0; guard < 256; guard++ {
+	for guard := 0; guard < len(t.Nodes); guard++ {
 		rev = append(rev, BreadcrumbItem{NodeIdx: cur, Name: t.NodeName(cur)})
 		if cur == 0 {
 			break
@@ -433,18 +461,82 @@ func (t *ScanTree) RegisterHardlinkGroup(indices []uint32) {
 
 // FindNodeByPath 根据完整路径在当前扫描树中快速定位节点下标（用于文件浏览操作后增量同步分析缓存）
 func (t *ScanTree) FindNodeByPath(fullPath string) (uint32, bool) {
-	if t == nil || len(t.Nodes) == 0 || fullPath == "" {
+	if t == nil || fullPath == "" {
+		return 0, false
+	}
+	t.RLock()
+	defer t.RUnlock()
+	return t.findNodeByPathLocked(fullPath)
+}
+
+// trimWinRootPrefix 按反斜杠分段做 Unicode 安全的大小写折叠前缀匹配，绝不拿 ToLower 后的字节长度去切片原始路径（防止 Ⱥ/K/İ 越界或错位）。
+func trimWinRootPrefix(cleanP, cleanR string) (rel string, isRoot bool, ok bool) {
+	p := strings.TrimRight(cleanP, `\`)
+	r := strings.TrimRight(cleanR, `\`)
+	if p == "" || r == "" {
+		return "", false, false
+	}
+	// 处理 UNC 双反斜杠起始前缀
+	pUNC := strings.HasPrefix(p, `\\`)
+	rUNC := strings.HasPrefix(r, `\\`)
+	if pUNC != rUNC {
+		return "", false, false
+	}
+	if pUNC {
+		p = p[2:]
+		r = r[2:]
+	}
+	pi, ri := 0, 0
+	for ri < len(r) {
+		for ri < len(r) && r[ri] == '\\' {
+			ri++
+		}
+		if ri >= len(r) {
+			break
+		}
+		rStart := ri
+		for ri < len(r) && r[ri] != '\\' {
+			ri++
+		}
+		rSeg := r[rStart:ri]
+
+		for pi < len(p) && p[pi] == '\\' {
+			pi++
+		}
+		if pi >= len(p) {
+			return "", false, false
+		}
+		pStart := pi
+		for pi < len(p) && p[pi] != '\\' {
+			pi++
+		}
+		pSeg := p[pStart:pi]
+		if !strings.EqualFold(pSeg, rSeg) {
+			return "", false, false
+		}
+	}
+	for pi < len(p) && p[pi] == '\\' {
+		pi++
+	}
+	if pi >= len(p) {
+		return "", true, true
+	}
+	return p[pi:], false, true
+}
+
+func (t *ScanTree) findNodeByPathLocked(fullPath string) (uint32, bool) {
+	if len(t.Nodes) == 0 || fullPath == "" {
 		return 0, false
 	}
 	isWSL := t.Target.Kind == TargetWSL
 	root := t.RootPrefix
-	var rel string
 	if isWSL {
 		cleanP := pathCleanWSL(fullPath)
 		cleanR := pathCleanWSL(root)
 		if cleanP == cleanR {
 			return 0, true
 		}
+		var rel string
 		if cleanR == "/" {
 			rel = strings.TrimPrefix(cleanP, "/")
 		} else if strings.HasPrefix(cleanP, cleanR+"/") {
@@ -452,54 +544,288 @@ func (t *ScanTree) FindNodeByPath(fullPath string) (uint32, bool) {
 		} else {
 			return 0, false
 		}
-		cur := uint32(0)
-		for _, seg := range strings.Split(rel, "/") {
-			if seg == "" {
-				continue
-			}
-			found := false
-			for ch := t.Nodes[cur].FirstChild; ch != 0; ch = t.Nodes[ch].NextSibling {
-				if !t.Nodes[ch].IsDeleted() && string(t.NodeNameBytes(ch)) == seg {
-					cur = ch
-					found = true
-					break
-				}
-			}
-			if !found {
-				return 0, false
-			}
-		}
-		return cur, true
+		return t.findRelPathLocked(rel, true)
 	}
 
 	cleanP := filepath.Clean(strings.TrimSpace(fullPath))
 	cleanR := filepath.Clean(strings.TrimSpace(root))
-	if strings.EqualFold(cleanP, cleanR) {
-		return 0, true
-	}
-	prefix := strings.TrimRight(cleanR, `\`) + `\`
-	if !strings.HasPrefix(strings.ToLower(cleanP), strings.ToLower(prefix)) {
+	rel, isRoot, ok := trimWinRootPrefix(cleanP, cleanR)
+	if !ok {
 		return 0, false
 	}
-	rel = cleanP[len(prefix):]
+	if isRoot {
+		return 0, true
+	}
+	return t.findRelPathLocked(rel, false)
+}
+
+func (t *ScanTree) findRelPathLocked(rel string, isWSL bool) (uint32, bool) {
+	return t.resolveRelativePath(rel, isWSL, false)
+}
+
+func (t *ScanTree) resolveRelativePath(rel string, isWSL, exact bool) (uint32, bool) {
+	if rel == "" {
+		return 0, true
+	}
+	sep := `\`
+	if isWSL {
+		sep = "/"
+	}
 	cur := uint32(0)
-	for _, seg := range strings.Split(rel, `\`) {
+	for _, seg := range strings.Split(rel, sep) {
 		if seg == "" {
 			continue
 		}
-		found := false
+		var exactMatch, foldMatch uint32
 		for ch := t.Nodes[cur].FirstChild; ch != 0; ch = t.Nodes[ch].NextSibling {
-			if !t.Nodes[ch].IsDeleted() && strings.EqualFold(t.NodeName(ch), seg) {
-				cur = ch
-				found = true
+			if t.Nodes[ch].IsDeleted() {
+				continue
+			}
+			if string(t.NodeNameBytes(ch)) == seg {
+				exactMatch = ch
 				break
 			}
+			if !exact && !isWSL && foldMatch == 0 && strings.EqualFold(t.NodeName(ch), seg) {
+				foldMatch = ch
+			}
 		}
-		if !found {
+		if exactMatch != 0 {
+			cur = exactMatch
+		} else if foldMatch != 0 {
+			cur = foldMatch
+		} else {
 			return 0, false
 		}
 	}
 	return cur, true
+}
+
+func (t *ScanTree) FindExactNodeByPath(p string) (uint32, bool) {
+	if t == nil || p == "" {
+		return 0, false
+	}
+	t.RLock()
+	defer t.RUnlock()
+	if len(t.Nodes) == 0 || !ContainsDeletePath(t.Target, t.RootPrefix, p) {
+		return 0, false
+	}
+	if t.Target.Kind == TargetWSL {
+		return t.findNodeByPathLocked(p)
+	}
+	rel, root, ok := trimWinRootPrefix(filepath.Clean(p), filepath.Clean(t.RootPrefix))
+	if !ok || root {
+		return 0, ok
+	}
+	return t.resolveRelativePath(rel, false, true)
+}
+
+// FindNodesByPaths 批量将完整路径映射为扫描树中未删除的节点下标。
+// 按父目录分组、Unicode 安全分段匹配、且优先精确区分大小写（兼容 Windows 大小写敏感 NTFS 目录），
+// 每个父目录子链仅线性扫描一次，将大量同级文件批量删除后的树回写从 O(N^2) 降至 O(N)。
+func (t *ScanTree) FindNodesByPaths(fullPaths []string) []uint32 {
+	return t.findNodesByPaths(fullPaths, false)
+}
+
+// FindExactNodesByPaths is used for mutations and selection restoration. Never substitute a folded sibling.
+func (t *ScanTree) FindExactNodesByPaths(paths []string) []uint32 {
+	return t.findNodesByPaths(paths, true)
+}
+
+func (t *ScanTree) findNodesByPaths(fullPaths []string, exact bool) []uint32 {
+	if t == nil || len(fullPaths) == 0 {
+		return nil
+	}
+	t.RLock()
+	defer t.RUnlock()
+	if len(t.Nodes) == 0 {
+		return nil
+	}
+	if !exact && len(fullPaths) <= 8 {
+		out := make([]uint32, 0, len(fullPaths))
+		seen := make(map[uint32]struct{}, len(fullPaths))
+		for _, p := range fullPaths {
+			if idx, ok := t.findNodeByPathLocked(p); ok {
+				if _, dup := seen[idx]; !dup {
+					seen[idx] = struct{}{}
+					out = append(out, idx)
+				}
+			}
+		}
+		return out
+	}
+
+	isWSL := t.Target.Kind == TargetWSL
+	var cleanR string
+	if isWSL {
+		cleanR = pathCleanWSL(t.RootPrefix)
+	} else {
+		cleanR = filepath.Clean(t.RootPrefix)
+	}
+
+	type parentGroup struct {
+		parentRel string
+		names     []string
+	}
+	groups := make([]parentGroup, 0, 16)
+	groupIdxByKey := make(map[string]int, 16)
+	out := make([]uint32, 0, len(fullPaths))
+	seen := make(map[uint32]struct{}, len(fullPaths))
+
+	addFound := func(idx uint32) {
+		if _, dup := seen[idx]; !dup {
+			seen[idx] = struct{}{}
+			out = append(out, idx)
+		}
+	}
+
+	for _, raw := range fullPaths {
+		if raw == "" {
+			continue
+		}
+		var rel string
+		if isWSL {
+			cleanP := pathCleanWSL(raw)
+			if cleanP == cleanR {
+				addFound(0)
+				continue
+			}
+			if cleanR == "/" {
+				rel = strings.TrimPrefix(cleanP, "/")
+			} else if strings.HasPrefix(cleanP, cleanR+"/") {
+				rel = cleanP[len(cleanR)+1:]
+			} else {
+				continue
+			}
+		} else {
+			cleanP := filepath.Clean(raw)
+			if exact && !ContainsDeletePath(t.Target, t.RootPrefix, raw) {
+				continue
+			}
+			var isRoot, ok bool
+			rel, isRoot, ok = trimWinRootPrefix(cleanP, cleanR)
+			if !ok {
+				continue
+			}
+			if isRoot {
+				addFound(0)
+				continue
+			}
+		}
+		if rel == "" {
+			addFound(0)
+			continue
+		}
+
+		var parentRel, baseName string
+		if isWSL {
+			if slash := strings.LastIndexByte(rel, '/'); slash >= 0 {
+				parentRel = rel[:slash]
+				baseName = rel[slash+1:]
+			} else {
+				baseName = rel
+			}
+		} else {
+			if slash := strings.LastIndexByte(rel, '\\'); slash >= 0 {
+				parentRel = rel[:slash]
+				baseName = rel[slash+1:]
+			} else {
+				baseName = rel
+			}
+		}
+		if baseName == "" {
+			continue
+		}
+		// 保留原始父目录大小写分组，确保 NTFS 大小写敏感目录中同名不同大小写父目录互不合并
+		gi, ok := groupIdxByKey[parentRel]
+		if !ok {
+			gi = len(groups)
+			groupIdxByKey[parentRel] = gi
+			groups = append(groups, parentGroup{parentRel: parentRel})
+		}
+		groups[gi].names = append(groups[gi].names, baseName)
+	}
+
+	dirCache := make(map[string]uint32, len(groups)+1)
+	dirCache[""] = 0
+	dirMissing := make(map[string]bool)
+
+	resolveDir := func(parentRel string) (uint32, bool) {
+		if idx, ok := dirCache[parentRel]; ok {
+			return idx, true
+		}
+		if dirMissing[parentRel] {
+			return 0, false
+		}
+		idx, ok := t.resolveRelativePath(parentRel, isWSL, exact)
+		if !ok {
+			dirMissing[parentRel] = true
+			return 0, false
+		}
+		dirCache[parentRel] = idx
+		return idx, true
+	}
+
+	for _, g := range groups {
+		parentIdx, ok := resolveDir(g.parentRel)
+		if !ok {
+			continue
+		}
+		if len(g.names) <= 2 {
+			for _, name := range g.names {
+				var exactMatch, foldMatch uint32
+				for ch := t.Nodes[parentIdx].FirstChild; ch != 0; ch = t.Nodes[ch].NextSibling {
+					if t.Nodes[ch].IsDeleted() {
+						continue
+					}
+					if string(t.NodeNameBytes(ch)) == name {
+						exactMatch = ch
+						break
+					}
+					if !exact && !isWSL && foldMatch == 0 && strings.EqualFold(t.NodeName(ch), name) {
+						foldMatch = ch
+					}
+				}
+				if exactMatch != 0 {
+					addFound(exactMatch)
+				} else if foldMatch != 0 {
+					addFound(foldMatch)
+				}
+			}
+			continue
+		}
+		exactMap := make(map[string]uint32, len(g.names))
+		var foldMap map[string]uint32
+		if !exact && !isWSL {
+			foldMap = make(map[string]uint32, len(g.names))
+		}
+		for ch := t.Nodes[parentIdx].FirstChild; ch != 0; ch = t.Nodes[ch].NextSibling {
+			if t.Nodes[ch].IsDeleted() {
+				continue
+			}
+			nm := t.NodeName(ch)
+			if _, exists := exactMap[nm]; !exists {
+				exactMap[nm] = ch
+			}
+			if !exact && !isWSL {
+				low := strings.ToLower(nm)
+				if _, exists := foldMap[low]; !exists {
+					foldMap[low] = ch
+				}
+			}
+		}
+		for _, name := range g.names {
+			if ch, exists := exactMap[name]; exists {
+				addFound(ch)
+				continue
+			}
+			if !exact && !isWSL {
+				if ch, exists := foldMap[strings.ToLower(name)]; exists {
+					addFound(ch)
+				}
+			}
+		}
+	}
+	return out
 }
 
 func pathCleanWSL(p string) string {
@@ -543,6 +869,38 @@ func (t *ScanTree) RefreshVHDXSummary() {
 	}
 }
 
+// UpdateTargetCapacity 在写锁保护下更新扫描树的卷容量与 VHDX 信息，消除与后台 JSON 导出/快照的并发数据竞争。
+func (t *ScanTree) UpdateTargetCapacity(updated ScanTarget) bool {
+	if t == nil || updated.ID == "" {
+		return false
+	}
+	t.Lock()
+	defer t.Unlock()
+	updatedDriveRoot := ""
+	if updated.Kind != TargetWSL && len(updated.Path) >= 2 && updated.Path[1] == ':' {
+		updatedDriveRoot = strings.ToUpper(updated.Path[:2]) + `\`
+	}
+	sameDrive := updatedDriveRoot != "" && t.Target.Kind != TargetWSL && len(t.Target.Path) >= 2 && t.Target.Path[1] == ':' &&
+		strings.EqualFold(t.Target.Path[:2]+`\`, updatedDriveRoot)
+	sameWSL := updated.Kind == TargetWSL && t.Target.Kind == TargetWSL && strings.EqualFold(t.Target.Distro, updated.Distro)
+	if t.Target.ID != updated.ID && !sameDrive && !sameWSL {
+		return false
+	}
+	if updated.TotalBytes > 0 {
+		t.Target.TotalBytes = updated.TotalBytes
+		t.Target.UsedBytes = updated.UsedBytes
+		t.Target.FreeBytes = updated.FreeBytes
+	}
+	if updated.VHDXPath != "" {
+		t.Target.VHDXPath = updated.VHDXPath
+	}
+	if updated.VHDXPath != "" || updated.VHDXPhysical > 0 {
+		t.Target.VHDXPhysical = updated.VHDXPhysical
+	}
+	t.RefreshVHDXSummary()
+	return true
+}
+
 // ComputeSafeReclaimableBytes 基于 AttributedNodes 毫秒级汇总“可安全清理”物理占用（自动祖先去重，供 UI 每帧 O(1) 读取）
 func (t *ScanTree) ComputeSafeReclaimableBytes() int64 {
 	if t == nil || len(t.Nodes) == 0 || len(t.Attributions) == 0 {
@@ -558,7 +916,7 @@ func (t *ScanTree) ComputeSafeReclaimableBytes() int64 {
 			return
 		}
 		cur := nd.Parent
-		for guard := 0; cur != 0 && guard < 128; guard++ {
+		for guard := 0; cur != 0 && guard < len(t.Nodes); guard++ {
 			pnd := t.Nodes[cur]
 			if pnd.AttrIdx >= 0 && int(pnd.AttrIdx) < len(t.Attributions) && t.Attributions[pnd.AttrIdx].Safety == SafetySafe {
 				return
@@ -659,7 +1017,12 @@ func (t *ScanTree) FlattenVisibleContext(
 	locale string,
 	maxRows int,
 ) []FlatRow {
-	if t == nil || len(t.Nodes) == 0 || int(rootIdx) >= len(t.Nodes) {
+	if t == nil {
+		return nil
+	}
+	t.RLock()
+	defer t.RUnlock()
+	if len(t.Nodes) == 0 || int(rootIdx) >= len(t.Nodes) {
 		return nil
 	}
 	if ctx != nil && ctx.Err() != nil {
@@ -922,7 +1285,7 @@ func (t *ScanTree) isDescendantOf(idx, rootIdx uint32) bool {
 		return !t.Nodes[idx].IsDeleted()
 	}
 	cur := t.Nodes[idx].Parent
-	for guard := 0; guard < 256; guard++ {
+	for guard := 0; guard < len(t.Nodes); guard++ {
 		if cur == rootIdx {
 			return true
 		}
@@ -1283,7 +1646,7 @@ func (t *ScanTree) ComputeAppAggregates() []AppAggregate {
 
 func (t *ScanTree) hasAncestorWithAppID(idx uint32, appID string) bool {
 	cur := t.Nodes[idx].Parent
-	for guard := 0; cur != 0 && guard < 128; guard++ {
+	for guard := 0; cur != 0 && guard < len(t.Nodes); guard++ {
 		nd := t.Nodes[cur]
 		if nd.AttrIdx >= 0 && int(nd.AttrIdx) < len(t.Attributions) {
 			if t.Attributions[nd.AttrIdx].AppID == appID {
@@ -1346,7 +1709,7 @@ func (t *ScanTree) ComputeLeftovers() []LeftoverEntry {
 
 func (t *ScanTree) hasAncestorLeftover(idx uint32) bool {
 	cur := t.Nodes[idx].Parent
-	for guard := 0; cur != 0 && guard < 128; guard++ {
+	for guard := 0; cur != 0 && guard < len(t.Nodes); guard++ {
 		nd := t.Nodes[cur]
 		if nd.AttrIdx >= 0 && int(nd.AttrIdx) < len(t.Attributions) && t.Attributions[nd.AttrIdx].IsLeftover {
 			return true
@@ -1421,7 +1784,12 @@ func (t *ScanTree) MarkDeleted(idx uint32) {
 // MarkDeletedBatch 批量标记多个已删除子树，合并祖先扣减、硬链接过户、父目录重排与派生缓存刷新，
 // 避免批量删除 N 项时重复 N 次百万节点 TopFiles 扫描与全量重排。
 func (t *ScanTree) MarkDeletedBatch(indices []uint32) {
-	if t == nil || len(t.Nodes) == 0 || len(indices) == 0 {
+	if t == nil || len(indices) == 0 {
+		return
+	}
+	t.Lock()
+	defer t.Unlock()
+	if len(t.Nodes) == 0 {
 		return
 	}
 	targetSet := make(map[uint32]bool, len(indices))
@@ -1452,7 +1820,7 @@ func (t *ScanTree) MarkDeletedBatch(indices []uint32) {
 	for _, idx := range roots {
 		covered := false
 		cur := t.Nodes[idx].Parent
-		for guard := 0; cur != 0 && guard < 256; guard++ {
+		for guard := 0; cur != 0 && guard < len(t.Nodes); guard++ {
 			if fullSet[cur] {
 				covered = true
 				break
@@ -1505,7 +1873,7 @@ func (t *ScanTree) MarkDeletedBatch(indices []uint32) {
 		}
 
 		cur := target.Parent
-		for guard := 0; guard < 256; guard++ {
+		for guard := 0; guard < len(t.Nodes); guard++ {
 			if int(cur) >= len(t.Nodes) {
 				break
 			}
@@ -1561,7 +1929,7 @@ func (t *ScanTree) MarkDeletedBatch(indices []uint32) {
 			t.Nodes[survivor].Flags &^= FlagHardlink
 			t.Nodes[survivor].AllocSize += transfer
 			acur := t.Nodes[survivor].Parent
-			for guard := 0; guard < 256; guard++ {
+			for guard := 0; guard < len(t.Nodes); guard++ {
 				if int(acur) >= len(t.Nodes) {
 					break
 				}
@@ -1611,7 +1979,12 @@ func (t *ScanTree) MarkDeletedBatch(indices []uint32) {
 
 // ReplaceSubtree 使用单目录局部重扫结果无痛替换目标子树并更新祖先统计
 func (t *ScanTree) ReplaceSubtree(idx uint32, sub *ScanTree) {
-	if t == nil || sub == nil || len(sub.Nodes) == 0 || int(idx) >= len(t.Nodes) {
+	if t == nil || sub == nil {
+		return
+	}
+	t.Lock()
+	defer t.Unlock()
+	if len(sub.Nodes) == 0 || int(idx) >= len(t.Nodes) {
 		return
 	}
 	t.Revision++
@@ -1689,7 +2062,7 @@ func (t *ScanTree) ReplaceSubtree(idx uint32, sub *ScanTree) {
 	diffDirs := int64(sub.Nodes[0].DirCount) - int64(oldDirs)
 
 	cur := t.Nodes[idx].Parent
-	for guard := 0; guard < 256; guard++ {
+	for guard := 0; guard < len(t.Nodes); guard++ {
 		if int(cur) >= len(t.Nodes) {
 			break
 		}
@@ -1717,7 +2090,12 @@ func (t *ScanTree) ReplaceSubtree(idx uint32, sub *ScanTree) {
 // RenameNode 原地更新已分析树中某个节点的名称（支持扫描根目录直接子项 parent==0），
 // 并仅原地修补 TopFiles 中受影响条目的 Name/Path（O(K)），无需整盘重扫即可保持分析缓存同步。
 func (t *ScanTree) RenameNode(idx uint32, newName string) bool {
-	if t == nil || idx == 0 || int(idx) >= len(t.Nodes) || t.Nodes[idx].IsDeleted() || newName == "" {
+	if t == nil || idx == 0 || newName == "" {
+		return false
+	}
+	t.Lock()
+	defer t.Unlock()
+	if int(idx) >= len(t.Nodes) || t.Nodes[idx].IsDeleted() {
 		return false
 	}
 	t.Revision++
@@ -1746,7 +2124,12 @@ func (t *ScanTree) RenameNode(idx uint32, newName string) bool {
 }
 
 func (t *ScanTree) RelocateRoot(newPath string) {
-	if t == nil || len(t.Nodes) == 0 {
+	if t == nil {
+		return
+	}
+	t.Lock()
+	defer t.Unlock()
+	if len(t.Nodes) == 0 {
 		return
 	}
 	t.Target = RelocatedFolderTarget(t.Target, newPath)
@@ -1763,13 +2146,18 @@ func (t *ScanTree) RelocateRoot(newPath string) {
 
 // AddDirChild 在已分析树指定目录节点下原地追加一个空子目录（兼容 parentIdx==0），并同步祖先 DirCount。
 func (t *ScanTree) AddDirChild(parentIdx uint32, name string, modTime int64) (uint32, bool) {
-	if t == nil || int(parentIdx) >= len(t.Nodes) || !t.Nodes[parentIdx].IsDir() || t.Nodes[parentIdx].IsDeleted() || name == "" {
+	if t == nil || name == "" {
+		return 0, false
+	}
+	t.Lock()
+	defer t.Unlock()
+	if int(parentIdx) >= len(t.Nodes) || !t.Nodes[parentIdx].IsDir() || t.Nodes[parentIdx].IsDeleted() {
 		return 0, false
 	}
 	t.Revision++
 	idx := t.AddChild(parentIdx, name, FlagDir, modTime, 0, 0)
 	cur := parentIdx
-	for guard := 0; guard < 256; guard++ {
+	for guard := 0; guard < len(t.Nodes); guard++ {
 		if int(cur) >= len(t.Nodes) {
 			break
 		}

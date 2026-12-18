@@ -1312,74 +1312,43 @@ func buildTreeFromMFTRecords(
 	}
 	setDirNode(mftRootRecordID, 0)
 
-	var chainBuf [128]uint64
-	var ensureDir func(mftID uint64) uint32
-	ensureDir = func(mftID uint64) uint32 {
-		if idx, ok := getDirNode(mftID); ok {
-			return idx
-		}
-		depth := 0
-		cur := mftID
-		var anchor uint32
-		foundAnchor := false
-		for depth < len(chainBuf) {
-			if idx, ok := getDirNode(cur); ok {
-				anchor = idx
-				foundAnchor = true
-				break
+	// MFT record order is unrelated to depth. An unresolved parent must
+	// never be silently mapped to the volume root or another file there.
+	const invalidDir = ^uint32(0) - 1
+	chain := make([]uint64, 0, 64)
+	ensureDir := func(id uint64) uint32 {
+		chain = chain[:0]
+		cur := id
+		for {
+			if parent, ok := getDirNode(cur); ok {
+				if parent == invalidDir {
+					return invalidDir
+				}
+				for i := len(chain) - 1; i >= 0; i-- {
+					cid := chain[i]
+					m := lookupMeta(cid)
+					name := linkNameBytes(m.primary)
+					flags := m.flags | FlagDir
+					if cid < 16 || tree.Nodes[parent].Flags&FlagMetadata != 0 {
+						flags |= FlagMetadata | FlagSystem
+					}
+					parent = tree.AddChildBytes(parent, name, flags, m.modTime, 0, 0)
+					setDirNode(cid, parent)
+				}
+				return parent
 			}
 			m := lookupMeta(cur)
 			if m == nil || !m.isDir || !m.primarySet {
-				anchor = 0
-				foundAnchor = true
-				break
+				return invalidDir
 			}
-			loop := false
-			for k := 0; k < depth; k++ {
-				if chainBuf[k] == cur {
-					loop = true
-					break
-				}
-			}
-			if loop {
-				anchor = 0
-				foundAnchor = true
-				break
-			}
-			chainBuf[depth] = cur
-			depth++
-			pRef := m.primary.parentRef
-			if pRef == cur {
-				anchor = 0
-				foundAnchor = true
-				break
-			}
-			cur = pRef
-		}
-		if !foundAnchor {
-			anchor = 0
-		}
-		parentNode := anchor
-		for i := depth - 1; i >= 0; i-- {
-			cid := chainBuf[i]
-			if existing, ok := getDirNode(cid); ok {
-				parentNode = existing
-				continue
-			}
-			m := lookupMeta(cid)
-			if m == nil {
-				break
-			}
+			setDirNode(cur, invalidDir)
 			nb := linkNameBytes(m.primary)
-			if len(nb) == 0 || (len(nb) == 1 && nb[0] == '.') {
-				setDirNode(cid, parentNode)
-				continue
+			if len(nb) == 0 || string(nb) == "." || string(nb) == ".." {
+				return invalidDir
 			}
-			nodeIdx := tree.AddChildBytes(parentNode, nb, m.flags|FlagDir, m.modTime, 0, 0)
-			setDirNode(cid, nodeIdx)
-			parentNode = nodeIdx
+			chain = append(chain, cur)
+			cur = m.primary.parentRef
 		}
-		return parentNode
 	}
 
 	// Pass 1: 先按拓扑序插入全部目录（父恒先于子，零字符串堆分配）
@@ -1414,7 +1383,9 @@ func buildTreeFromMFTRecords(
 			}
 			id := baseID + uint64(off)
 			if id < 16 {
-				if (id != 0 && id != 2 && id != 6 && id != 9) || m.allocSize <= 0 {
+				// 仅跳过 $BadClus(#8，其稀疏坏簇流逻辑尺寸常等于整卷容量) 与零占用保留记录；
+				// 其余真实占空间的 NTFS 内核元文件（$MFT/#0, $MFTMirr/#1, $LogFile/#2, $Volume/#3, $AttrDef/#4, $Bitmap/#6, $Boot/#7, $Secure/#9, $UpCase/#10 等）全部纳入扫描树并打上系统元数据标记。
+				if id == 8 || m.allocSize <= 0 {
 					continue
 				}
 			}
@@ -1423,7 +1394,14 @@ func buildTreeFromMFTRecords(
 				continue
 			}
 			parentNode := ensureDir(m.primary.parentRef)
-			primaryNodeIdx := tree.AddChildBytes(parentNode, nb, m.flags, m.modTime, m.logicalSize, m.allocSize)
+			if parentNode == invalidDir {
+				continue
+			}
+			fileFlags := m.flags
+			if id < 16 || (parentNode > 0 && tree.Nodes[parentNode].Flags&FlagMetadata != 0) {
+				fileFlags |= FlagMetadata | FlagSystem
+			}
+			primaryNodeIdx := tree.AddChildBytes(parentNode, nb, fileFlags, m.modTime, m.logicalSize, m.allocSize)
 
 			if m.extraStart != 0 {
 				var hlGroup []uint32
@@ -1433,7 +1411,15 @@ func buildTreeFromMFTRecords(
 						enb := linkNameBytes(el.link)
 						if len(enb) > 0 {
 							eparent := ensureDir(el.link.parentRef)
-							eIdx := tree.AddChildBytes(eparent, enb, m.flags|FlagHardlink, m.modTime, m.logicalSize, 0)
+							if eparent == invalidDir {
+								cur, ca = el.next, el.nextArena
+								continue
+							}
+							linkFlags := m.flags | FlagHardlink
+							if tree.Nodes[eparent].Flags&FlagMetadata != 0 {
+								linkFlags |= FlagSystem | FlagMetadata
+							}
+							eIdx := tree.AddChildBytes(eparent, enb, linkFlags, m.modTime, m.logicalSize, 0)
 							if hlGroup == nil {
 								hlGroup = []uint32{primaryNodeIdx, eIdx}
 							} else {

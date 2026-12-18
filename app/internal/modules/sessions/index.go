@@ -4,12 +4,16 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agent_deck/internal/core/config"
+	envscan "agent_deck/internal/core/env"
 	"agent_deck/internal/core/storage"
 )
 
@@ -21,9 +25,10 @@ const (
 // Store 封装基于统一五层存储中枢（Turso MVCC + Otter/FastCache + Pebble zstd + DuckDB 2.0 + Zvec/FTS5）
 // 的会话元数据索引、多级详情缓存、混合全文语义检索与网关分析存储
 type Store struct {
-	hub        *storage.Hub
-	ownsHub    bool
-	mutationMu sync.Mutex
+	hub                 *storage.Hub
+	ownsHub             bool
+	mutationMu          sync.Mutex
+	bodyIndexStatsCalls atomic.Int64
 }
 
 // OpenStoreWithHub 基于已有统一存储中枢挂载会话与网关数据门面（生产入口）
@@ -684,10 +689,23 @@ func (s *Store) IndexSessionBodyIfExists(meta SessionMeta, plainText string) (bo
 	return n > 0, err
 }
 
+// BodyIndexBatchDelta 记录单次批量正文索引提交对统计计数的精确增量，避免每批全表聚合扫描。
+type BodyIndexBatchDelta struct {
+	Committed     int
+	CompleteDelta int
+	SampledDelta  int
+}
+
 // IndexSessionBodiesBatch 串行校验源文件代际，搜索写入成功后才提交正文完成标记。
 func (s *Store) IndexSessionBodiesBatch(items []BodyIndexItem) (int, error) {
+	n, _, err := s.IndexSessionBodiesBatchWithDelta(items)
+	return n, err
+}
+
+// IndexSessionBodiesBatchWithDelta 串行校验源文件代际并返回本次提交的统计增量，供进度条增量更新与周期校准。
+func (s *Store) IndexSessionBodiesBatchWithDelta(items []BodyIndexItem) (int, BodyIndexBatchDelta, error) {
 	if s == nil || len(items) == 0 {
-		return 0, nil
+		return 0, BodyIndexBatchDelta{}, nil
 	}
 	s.mutationMu.Lock()
 	defer s.mutationMu.Unlock()
@@ -697,22 +715,22 @@ func (s *Store) IndexSessionBodiesBatch(items []BodyIndexItem) (int, error) {
 	}
 	db := s.DB()
 	if db == nil || s.hub.Search == nil {
-		return 0, fmt.Errorf("会话索引存储不可用")
+		return 0, BodyIndexBatchDelta{}, fmt.Errorf("会话索引存储不可用")
 	}
 	if err := s.ensureSessionMirrorLocked(); err != nil {
-		return 0, err
+		return 0, BodyIndexBatchDelta{}, err
 	}
 
 	tx, err := db.Begin()
 	if err != nil {
-		return 0, err
+		return 0, BodyIndexBatchDelta{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	selStmt, err := tx.Prepare(`SELECT title, summary, project_dir, agent_id, env_id, model, first_message, last_message, last_message_role, end_status, message_count, total_input_tokens, total_output_tokens, body_index_kind, body_indexed_mtime
 		FROM sessions_meta WHERE session_key = ? AND source_path = ? AND source_mtime = ? AND source_size = ?`)
 	if err != nil {
-		return 0, err
+		return 0, BodyIndexBatchDelta{}, err
 	}
 	defer selStmt.Close()
 	updStmt, err := tx.Prepare(`UPDATE sessions_meta SET
@@ -724,12 +742,13 @@ func (s *Store) IndexSessionBodiesBatch(items []BodyIndexItem) (int, error) {
 		message_count = ?, total_input_tokens = ?, total_output_tokens = ?, body_indexed_mtime = ?, body_index_kind = ?
 		WHERE session_key = ? AND source_path = ? AND source_mtime = ? AND source_size = ?`)
 	if err != nil {
-		return 0, err
+		return 0, BodyIndexBatchDelta{}, err
 	}
 	defer updStmt.Close()
 
 	docs := make([]storage.SearchDoc, 0, len(items))
 	var mirrorDirtyKeys []string
+	var delta BodyIndexBatchDelta
 	for _, item := range items {
 		m := item.Meta
 		if m.Key == "" {
@@ -756,7 +775,7 @@ func (s *Store) IndexSessionBodiesBatch(items []BodyIndexItem) (int, error) {
 			continue
 		}
 		if err != nil {
-			return 0, err
+			return 0, BodyIndexBatchDelta{}, err
 		}
 		if item.Sampled && currentKind == "complete" && currentIndexedMtime > 0 && currentIndexedMtime >= m.SourceMtime {
 			continue
@@ -778,7 +797,20 @@ func (s *Store) IndexSessionBodiesBatch(items []BodyIndexItem) (int, error) {
 			m.MessageCount, m.TotalInputTokens, m.TotalOutputTokens,
 			indexedMtime, coverage, m.Key, m.SourcePath, m.SourceMtime, m.SourceSize,
 		); err != nil {
-			return 0, err
+			return 0, BodyIndexBatchDelta{}, err
+		}
+		wasCurrent := currentIndexedMtime > 0 && (m.SourceMtime == 0 || currentIndexedMtime >= m.SourceMtime)
+		wasComplete := wasCurrent && currentKind == "complete"
+		wasSampled := wasCurrent && currentKind == "sampled"
+		if coverage == "complete" {
+			if !wasComplete {
+				delta.CompleteDelta++
+			}
+			if wasSampled {
+				delta.SampledDelta--
+			}
+		} else if !wasSampled && !wasComplete {
+			delta.SampledDelta++
 		}
 		effectiveModel := curModel
 		if m.Model != "" {
@@ -798,26 +830,35 @@ func (s *Store) IndexSessionBodiesBatch(items []BodyIndexItem) (int, error) {
 	}
 	if len(docs) == 0 {
 		_ = tx.Rollback()
-		return 0, nil
+		return 0, BodyIndexBatchDelta{}, nil
 	}
 	// 尚未提交核心库事务。搜索失败会回滚完成标记，下一轮仍能重试。
 	if err := s.hub.Search.UpsertDocsBatch(docs); err != nil {
-		return 0, err
+		return 0, BodyIndexBatchDelta{}, err
 	}
 	if len(mirrorDirtyKeys) > 0 {
 		if err := s.hub.Search.InvalidateSessionsMirror(); err != nil {
-			return 0, err
+			return 0, BodyIndexBatchDelta{}, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return 0, BodyIndexBatchDelta{}, err
 	}
+	delta.Committed = len(docs)
 	if len(mirrorDirtyKeys) > 0 {
 		if err := s.publishSessionMirrorLocked(mirrorDirtyKeys, nil); err != nil {
-			return len(docs), err
+			return len(docs), delta, err
 		}
 	}
-	return len(docs), nil
+	return len(docs), delta, nil
+}
+
+// BodyIndexStatsCalls 返回本 Store 实例累计执行全表正文索引聚合统计的次数。
+func (s *Store) BodyIndexStatsCalls() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.bodyIndexStatsCalls.Load()
 }
 
 // BodyIndexProgress 描述当前会话正文全文索引的覆盖进度
@@ -834,6 +875,7 @@ func (s *Store) BodyIndexStats() (BodyIndexProgress, error) {
 	if db == nil {
 		return BodyIndexProgress{}, nil
 	}
+	s.bodyIndexStatsCalls.Add(1)
 	var total, indexed, sampled int
 	err := db.QueryRow(`
 		SELECT
@@ -940,7 +982,7 @@ func (s *Store) SessionsNeedingBodyIndexForMode(limit int, sinceUnixMs int64, ex
 // --- 三级会话详情缓存：Otter v2 -> FastCache -> Pebble v2 (zstd) -> 磁盘解析 ---
 
 func detailCacheKey(meta SessionMeta) string {
-	return fmt.Sprintf("%s@%d:%d:usage_v2:meta_v%d", meta.Key, meta.SourceMtime, meta.SourceSize, CurrentSessionMetaVersion)
+	return fmt.Sprintf("%s@%d:%d:usage_v2:meta_v%d", meta.Key, meta.SourceMtime, meta.SourceSize, requiredSessionMetaVersion(meta.AgentID))
 }
 
 // LoadDetailCached 优先命中 Otter v2 / FastCache / Pebble zstd 缓存，未命中时再从磁盘解析并回填三级缓存
@@ -1106,12 +1148,27 @@ func ExtractDetailPlainText(detail SessionDetail) string {
 	return sb.String()
 }
 
+// SearchOptions 描述支持精确项目路径下推与前置键集合（如仅看收藏）约束的会话检索条件。
+type SearchOptions struct {
+	SearchQuery
+	AllowedKeys     []string
+	RestrictToKeys  bool
+	ExactProjectDir bool
+}
+
 // Search 按关键词（Zvec Proxima + SQLite FTS5 trigram/CJK 2-gram RRF 混合检索）与维度筛选查询会话列表
 func (s *Store) Search(q SearchQuery) ([]SessionMeta, error) {
+	return s.SearchWithOptions(SearchOptions{SearchQuery: q})
+}
+
+// SearchWithOptions 执行支持项目路径下推与键集合前置过滤/自适应扩窗召回的会话检索，
+// 防止指定项目或收藏会话在正文命中排在全局前 200 条之后时被截断漏检。
+func (s *Store) SearchWithOptions(opts SearchOptions) ([]SessionMeta, error) {
 	db := s.DB()
 	if db == nil {
 		return nil, nil
 	}
+	q := opts.SearchQuery
 	limit := q.Limit
 	if limit <= 0 {
 		limit = 200
@@ -1121,32 +1178,242 @@ func (s *Store) Search(q SearchQuery) ([]SessionMeta, error) {
 		offset = 0
 	}
 
-	queryText := strings.TrimSpace(q.Text)
-	if queryText != "" && s.hub.Search != nil {
-		hits, err := s.hub.Search.Search(storage.HybridQuery{
-			Text:       queryText,
-			DocType:    "session",
-			AgentID:    strings.TrimSpace(q.AgentID),
-			EnvID:      strings.TrimSpace(q.EnvID),
-			EnvPrefix:  strings.TrimSpace(q.EnvPrefix),
-			ProjectDir: strings.TrimSpace(q.ProjectDir),
-			Limit:      offset + limit,
-		})
+	agentFilter := strings.TrimSpace(q.AgentID)
+	envFilter := strings.TrimSpace(q.EnvID)
+	envPrefix := strings.TrimSpace(q.EnvPrefix)
+	projectFilter := strings.TrimSpace(q.ProjectDir)
+
+	var (
+		allowedSet    map[string]struct{}
+		allowedKeys   []string
+		commonAgent   string
+		commonEnv     string
+		commonProject string
+	)
+	if opts.RestrictToKeys {
+		dedup := make(map[string]struct{}, len(opts.AllowedKeys))
+		cleanKeys := make([]string, 0, len(opts.AllowedKeys))
+		for _, k := range opts.AllowedKeys {
+			ck := strings.TrimSpace(k)
+			if ck == "" {
+				continue
+			}
+			if _, ok := dedup[ck]; ok {
+				continue
+			}
+			dedup[ck] = struct{}{}
+			cleanKeys = append(cleanKeys, ck)
+		}
+		if len(cleanKeys) == 0 {
+			return nil, nil
+		}
+		candMetas, err := s.loadSessionMetasChunked(cleanKeys)
 		if err != nil {
 			return nil, err
 		}
-		if len(hits) == 0 || offset >= len(hits) {
+		allowedSet = make(map[string]struct{}, len(candMetas))
+		allowedKeys = make([]string, 0, len(candMetas))
+		sameAgent, sameEnv, sameProject := true, true, true
+		for _, m := range candMetas {
+			if !sessionMetaMatchesFilter(m, agentFilter, envFilter, envPrefix, projectFilter, opts.ExactProjectDir) {
+				continue
+			}
+			allowedSet[m.Key] = struct{}{}
+			allowedKeys = append(allowedKeys, m.Key)
+			if len(allowedKeys) == 1 {
+				commonAgent = m.AgentID
+				commonEnv = m.EnvID
+				commonProject = m.ProjectDir
+			} else {
+				if commonAgent != m.AgentID {
+					sameAgent = false
+				}
+				if commonEnv != m.EnvID {
+					sameEnv = false
+				}
+				if commonProject != m.ProjectDir {
+					sameProject = false
+				}
+			}
+		}
+		if len(allowedSet) == 0 {
 			return nil, nil
 		}
-		pageHits := hits[offset:]
-		if len(pageHits) > limit {
-			pageHits = pageHits[:limit]
+		if !sameAgent {
+			commonAgent = ""
 		}
-		keys := make([]string, 0, len(pageHits))
-		for _, h := range pageHits {
-			keys = append(keys, h.Key)
+		if !sameEnv {
+			commonEnv = ""
 		}
-		return s.loadSessionsByKeysOrdered(keys)
+		if !sameProject {
+			commonProject = ""
+		}
+	}
+
+	var exactRawProjects []string
+	if opts.ExactProjectDir && projectFilter != "" {
+		rawDirs, err := s.matchingStoredProjectDirs(projectFilter)
+		if err != nil {
+			return nil, err
+		}
+		if len(rawDirs) == 0 {
+			return nil, nil
+		}
+		exactRawProjects = rawDirs
+	}
+
+	queryText := strings.TrimSpace(q.Text)
+	if queryText != "" && s.hub != nil && s.hub.Search != nil {
+		baseHQ := storage.HybridQuery{
+			Text:      queryText,
+			DocType:   "session",
+			AgentID:   agentFilter,
+			EnvID:     envFilter,
+			EnvPrefix: envPrefix,
+		}
+		if opts.RestrictToKeys {
+			if baseHQ.AgentID == "" && commonAgent != "" {
+				baseHQ.AgentID = commonAgent
+			}
+			if baseHQ.EnvID == "" && baseHQ.EnvPrefix == "" && commonEnv != "" {
+				baseHQ.EnvID = commonEnv
+			}
+			if projectFilter == "" && commonProject != "" {
+				baseHQ.ProjectDir = commonProject
+			}
+		}
+
+		projectPushdowns := []string{projectFilter}
+		if opts.ExactProjectDir && projectFilter != "" {
+			projectPushdowns = exactRawProjects
+		} else if projectFilter == "" && baseHQ.ProjectDir != "" {
+			projectPushdowns = []string{baseHQ.ProjectDir}
+		}
+
+		need := offset + limit
+		if opts.RestrictToKeys && len(allowedSet) < need {
+			need = len(allowedSet)
+		}
+		needsPostFilter := opts.RestrictToKeys || (opts.ExactProjectDir && projectFilter != "") || len(projectPushdowns) > 1
+		if !needsPostFilter {
+			baseHQ.ProjectDir = projectPushdowns[0]
+			baseHQ.Limit = need
+			hits, err := s.hub.Search.Search(baseHQ)
+			if err != nil {
+				return nil, err
+			}
+			if len(hits) == 0 || offset >= len(hits) {
+				return nil, nil
+			}
+			pageHits := hits[offset:]
+			if len(pageHits) > limit {
+				pageHits = pageHits[:limit]
+			}
+			keys := make([]string, 0, len(pageHits))
+			for _, h := range pageHits {
+				keys = append(keys, h.Key)
+			}
+			return s.loadSessionsByKeysOrdered(keys)
+		}
+
+		totalDocs := int(s.hub.Search.DocCount())
+		fetchLimit := need
+		if opts.RestrictToKeys {
+			if fetchLimit < 512 {
+				fetchLimit = 512
+			}
+		} else if fetchLimit < 256 {
+			fetchLimit = 256
+		}
+		if totalDocs > 0 && fetchLimit > totalDocs {
+			fetchLimit = totalDocs
+		}
+		if fetchLimit < 1 {
+			fetchLimit = 1
+		}
+
+		var matchedKeys []string
+		for {
+			bestByKey := make(map[string]storage.SearchHit, fetchLimit)
+			hitLimitReached := false
+			for _, pdir := range projectPushdowns {
+				hq := baseHQ
+				hq.ProjectDir = pdir
+				hq.Limit = fetchLimit
+				hits, err := s.hub.Search.Search(hq)
+				if err != nil {
+					return nil, err
+				}
+				if len(hits) >= fetchLimit {
+					hitLimitReached = true
+				}
+				for _, h := range hits {
+					if prev, exists := bestByKey[h.Key]; !exists || h.Score > prev.Score {
+						bestByKey[h.Key] = h
+					}
+				}
+			}
+
+			merged := make([]storage.SearchHit, 0, len(bestByKey))
+			for _, h := range bestByKey {
+				if opts.RestrictToKeys {
+					if _, ok := allowedSet[h.Key]; !ok {
+						continue
+					}
+				}
+				merged = append(merged, h)
+			}
+			sort.Slice(merged, func(i, j int) bool {
+				if merged[i].Score != merged[j].Score {
+					return merged[i].Score > merged[j].Score
+				}
+				return merged[i].Key < merged[j].Key
+			})
+
+			if opts.ExactProjectDir && projectFilter != "" && len(merged) > 0 {
+				candKeys := make([]string, len(merged))
+				for i, h := range merged {
+					candKeys[i] = h.Key
+				}
+				docMeta, merr := s.getDocsMetaChunked(candKeys)
+				if merr != nil {
+					return nil, merr
+				}
+				filtered := make([]string, 0, len(merged))
+				for _, h := range merged {
+					if dm, ok := docMeta[h.Key]; ok && equalSessionProjectPath(dm.ProjectDir, projectFilter) {
+						filtered = append(filtered, h.Key)
+					}
+				}
+				matchedKeys = filtered
+			} else {
+				matchedKeys = make([]string, len(merged))
+				for i, h := range merged {
+					matchedKeys[i] = h.Key
+				}
+			}
+
+			if len(matchedKeys) >= need || !hitLimitReached || (totalDocs > 0 && fetchLimit >= totalDocs) {
+				break
+			}
+			nextLimit := fetchLimit * 4
+			if totalDocs > 0 && nextLimit > totalDocs {
+				nextLimit = totalDocs
+			}
+			if nextLimit <= fetchLimit {
+				break
+			}
+			fetchLimit = nextLimit
+		}
+
+		if len(matchedKeys) == 0 || offset >= len(matchedKeys) {
+			return nil, nil
+		}
+		pageKeys := matchedKeys[offset:]
+		if len(pageKeys) > limit {
+			pageKeys = pageKeys[:limit]
+		}
+		return s.loadSessionsByKeysOrdered(pageKeys)
 	}
 
 	// 无文本关键词时直接走 Turso 核心索引按维度筛选
@@ -1154,21 +1421,37 @@ func (s *Store) Search(q SearchQuery) ([]SessionMeta, error) {
 		where []string
 		args  []any
 	)
-	if v := strings.TrimSpace(q.AgentID); v != "" {
+	if agentFilter != "" {
 		where = append(where, "agent_id = ?")
-		args = append(args, v)
+		args = append(args, agentFilter)
 	}
-	if v := strings.TrimSpace(q.EnvID); v != "" {
+	if envFilter != "" {
 		where = append(where, "env_id = ?")
-		args = append(args, v)
+		args = append(args, envFilter)
 	}
-	if v := strings.TrimSpace(q.EnvPrefix); v != "" {
+	if envPrefix != "" {
 		where = append(where, `LOWER(env_id) LIKE ? ESCAPE '\'`)
-		args = append(args, escapeSQLLike(strings.ToLower(v))+"%")
+		args = append(args, escapeSQLLike(strings.ToLower(envPrefix))+"%")
 	}
-	if v := strings.TrimSpace(q.ProjectDir); v != "" {
-		where = append(where, "LOWER(project_dir) LIKE ?")
-		args = append(args, "%"+strings.ToLower(v)+"%")
+	if projectFilter != "" {
+		if opts.ExactProjectDir {
+			phs := strings.TrimSuffix(strings.Repeat("?,", len(exactRawProjects)), ",")
+			where = append(where, "project_dir IN ("+phs+")")
+			for _, dir := range exactRawProjects {
+				args = append(args, dir)
+			}
+		} else {
+			where = append(where, "LOWER(project_dir) LIKE ?")
+			args = append(args, "%"+strings.ToLower(projectFilter)+"%")
+		}
+	}
+	inSQLKeys := opts.RestrictToKeys && len(allowedKeys) <= 500
+	if inSQLKeys {
+		phs := strings.TrimSuffix(strings.Repeat("?,", len(allowedKeys)), ",")
+		where = append(where, "session_key IN ("+phs+")")
+		for _, k := range allowedKeys {
+			args = append(args, k)
+		}
 	}
 
 	sqlQuery := `
@@ -1183,8 +1466,11 @@ func (s *Store) Search(q SearchQuery) ([]SessionMeta, error) {
 	if len(where) > 0 {
 		sqlQuery += " WHERE " + strings.Join(where, " AND ")
 	}
-	sqlQuery += " ORDER BY last_active_at DESC, session_key ASC LIMIT ? OFFSET ?"
-	args = append(args, limit, offset)
+	sqlQuery += " ORDER BY last_active_at DESC, session_key ASC"
+	if !opts.RestrictToKeys || inSQLKeys {
+		sqlQuery += " LIMIT ? OFFSET ?"
+		args = append(args, limit, offset)
+	}
 
 	rows, err := db.Query(sqlQuery, args...)
 	if err != nil {
@@ -1193,6 +1479,7 @@ func (s *Store) Search(q SearchQuery) ([]SessionMeta, error) {
 	defer rows.Close()
 
 	var results []SessionMeta
+	skipped := 0
 	for rows.Next() {
 		var m SessionMeta
 		if err := rows.Scan(
@@ -1204,58 +1491,151 @@ func (s *Store) Search(q SearchQuery) ([]SessionMeta, error) {
 		); err != nil {
 			return nil, err
 		}
+		if opts.RestrictToKeys && !inSQLKeys {
+			if _, ok := allowedSet[m.Key]; !ok {
+				continue
+			}
+			if skipped < offset {
+				skipped++
+				continue
+			}
+		}
 		m.ResumeCommand = BuildSafeResumeCommand(inferEnvFromMeta(m), m)
 		results = append(results, m)
+		if opts.RestrictToKeys && !inSQLKeys && len(results) >= limit {
+			break
+		}
 	}
 	return results, rows.Err()
+}
+
+func (s *Store) getDocsMetaChunked(keys []string) (map[string]storage.SearchDocMeta, error) {
+	if s == nil || s.hub == nil || s.hub.Search == nil || len(keys) == 0 {
+		return map[string]storage.SearchDocMeta{}, nil
+	}
+	const chunkSize = 400
+	if len(keys) <= chunkSize {
+		return s.hub.Search.GetDocsMeta(keys)
+	}
+	out := make(map[string]storage.SearchDocMeta, len(keys))
+	for start := 0; start < len(keys); start += chunkSize {
+		end := start + chunkSize
+		if end > len(keys) {
+			end = len(keys)
+		}
+		part, err := s.hub.Search.GetDocsMeta(keys[start:end])
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range part {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) loadSessionMetasChunked(keys []string) ([]SessionMeta, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	const chunkSize = 400
+	if len(keys) <= chunkSize {
+		return s.loadSessionMetas(keys)
+	}
+	out := make([]SessionMeta, 0, len(keys))
+	for start := 0; start < len(keys); start += chunkSize {
+		end := start + chunkSize
+		if end > len(keys) {
+			end = len(keys)
+		}
+		part, err := s.loadSessionMetas(keys[start:end])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, part...)
+	}
+	return out, nil
+}
+
+func (s *Store) matchingStoredProjectDirs(target string) ([]string, error) {
+	db := s.DB()
+	if db == nil {
+		return nil, nil
+	}
+	rows, err := db.Query(`SELECT DISTINCT project_dir FROM sessions_meta WHERE project_dir <> ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var dirs []string
+	for rows.Next() {
+		var dir string
+		if serr := rows.Scan(&dir); serr == nil && equalSessionProjectPath(dir, target) {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs, rows.Err()
+}
+
+func sessionMetaMatchesFilter(m SessionMeta, agentID, envID, envPrefix, projectDir string, exactProject bool) bool {
+	if agentID != "" {
+		a := strings.ToLower(strings.TrimSpace(m.AgentID))
+		f := strings.ToLower(agentID)
+		if a != f && !((f == "grokbuild" && a == "grok") || (f == "grok" && a == "grokbuild")) {
+			return false
+		}
+	}
+	if envID != "" && !strings.EqualFold(strings.TrimSpace(m.EnvID), envID) {
+		return false
+	}
+	if envPrefix != "" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.EnvID)), strings.ToLower(envPrefix)) {
+		return false
+	}
+	if projectDir != "" {
+		if exactProject {
+			if !equalSessionProjectPath(m.ProjectDir, projectDir) {
+				return false
+			}
+		} else if !strings.Contains(strings.ToLower(m.ProjectDir), strings.ToLower(projectDir)) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalSessionProjectPath(a, b string) bool {
+	sa := strings.TrimSpace(a)
+	sb := strings.TrimSpace(b)
+	if sa == "" || sb == "" {
+		return sa == sb
+	}
+	if dA, uA, okA := envscan.ToWSLUnixPath(sa); okA {
+		dB, uB, okB := envscan.ToWSLUnixPath(sb)
+		if !okB {
+			return false
+		}
+		return strings.EqualFold(dA, dB) && path.Clean(uA) == path.Clean(uB)
+	}
+	if _, _, okB := envscan.ToWSLUnixPath(sb); okB {
+		return false
+	}
+	ca := strings.TrimRight(filepath.ToSlash(filepath.Clean(sa)), "/")
+	cb := strings.TrimRight(filepath.ToSlash(filepath.Clean(sb)), "/")
+	return strings.EqualFold(ca, cb)
 }
 
 func (s *Store) loadSessionsByKeysOrdered(keys []string) ([]SessionMeta, error) {
 	if len(keys) == 0 {
 		return nil, nil
 	}
-	db := s.DB()
-	placeholders := make([]string, len(keys))
-	args := make([]any, len(keys))
-	for i, k := range keys {
-		placeholders[i] = "?"
-		args[i] = k
-	}
-	q := `
-		SELECT
-			session_key, agent_id, agent_name, env_id, env_label, session_id,
-			title, summary, first_message, last_message, last_message_role, end_status, meta_ver,
-			project_dir, model, created_at, last_active_at,
-			message_count, total_input_tokens, total_output_tokens,
-			source_path, source_size, source_mtime, resume_command, format
-		FROM sessions_meta
-		WHERE session_key IN (` + strings.Join(placeholders, ",") + `)`
-
-	rows, err := db.Query(q, args...)
+	loaded, err := s.loadSessionMetasChunked(keys)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	byKey := make(map[string]SessionMeta, len(keys))
-	for rows.Next() {
-		var m SessionMeta
-		if err := rows.Scan(
-			&m.Key, &m.AgentID, &m.AgentName, &m.EnvID, &m.EnvLabel, &m.SessionID,
-			&m.Title, &m.Summary, &m.FirstMessage, &m.LastMessage, &m.LastMessageRole, &m.EndStatus, &m.MetaVersion,
-			&m.ProjectDir, &m.Model, &m.CreatedAt, &m.LastActiveAt,
-			&m.MessageCount, &m.TotalInputTokens, &m.TotalOutputTokens,
-			&m.SourcePath, &m.SourceSize, &m.SourceMtime, &m.ResumeCommand, &m.Format,
-		); err != nil {
-			return nil, err
-		}
-		m.ResumeCommand = BuildSafeResumeCommand(inferEnvFromMeta(m), m)
+	byKey := make(map[string]SessionMeta, len(loaded))
+	for _, m := range loaded {
 		byKey[m.Key] = m
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
 	ordered := make([]SessionMeta, 0, len(byKey))
 	for _, k := range keys {
 		if m, ok := byKey[k]; ok {

@@ -352,12 +352,13 @@ type SSHKeyRecord struct {
 
 // CommandHistoryEntry 记录跨主机复用的终端命令历史
 type CommandHistoryEntry struct {
-	ID         string `json:"id"`
-	HostID     string `json:"hostId,omitempty"`
-	HostName   string `json:"hostName,omitempty"`
-	Command    string `json:"command"`
-	UsedCount  int    `json:"usedCount"`
-	LastUsedAt int64  `json:"lastUsedAt"`
+	ID         string   `json:"id"`
+	HostID     string   `json:"hostId,omitempty"`
+	HostIDs    []string `json:"hostIds,omitempty"`
+	HostName   string   `json:"hostName,omitempty"`
+	Command    string   `json:"command"`
+	UsedCount  int      `json:"usedCount"`
+	LastUsedAt int64    `json:"lastUsedAt"`
 }
 
 // MacroStepType 描述终端自动化宏的单个动作类型

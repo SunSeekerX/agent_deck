@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agent_deck/internal/drivers/ssh"
@@ -61,9 +62,10 @@ const (
 const DefaultPackThreshold = 15
 
 const (
-	packResumeMaxSingleFileBytes = 16 * 1024 * 1024 // 启用断点续传时，单文件超过 16MB 走逐文件续传
-	packResumeMaxAvgFileBytes    = 2 * 1024 * 1024  // 启用断点续传时，平均文件大于 2MB 走逐文件续传
-	packMaxAvgFileBytes          = 8 * 1024 * 1024  // 纯大文件目录直接走 64 并发 SFTP 流水线避免多余 gzip CPU
+	packResumeMaxSingleFileBytes  = 16 * 1024 * 1024 // 启用断点续传时，单文件超过 16MB 走逐文件续传
+	packResumeMaxAvgFileBytes     = 2 * 1024 * 1024  // 启用断点续传时，平均文件大于 2MB 走逐文件续传
+	packMaxAvgFileBytes           = 8 * 1024 * 1024  // 纯大文件目录直接走 64 并发 SFTP 流水线避免多余 gzip CPU
+	defaultTransferNotifyInterval = 33 * time.Millisecond
 )
 
 // TransferOptions 控制传输冲突策略、断点续传、海量小文件打包快传、双端 SHA-256 校验与 SCP 回退
@@ -178,23 +180,52 @@ func (t TransferItem) Progress() float32 {
 	return p
 }
 
+// TransferSpec 描述一条待批量入队的 SFTP 传输任务规格（调用方可在后台预检后通过 EnqueueBatch 零磁盘 I/O 一次性入队）
+type TransferSpec struct {
+	Lease      *sshcore.Lease
+	DstLease   *sshcore.Lease
+	Direction  TransferDirection
+	LocalPath  string
+	RemotePath string
+	FileName   string
+	TotalBytes int64
+	Options    *TransferOptions // nil 时使用队列默认选项
+}
+
 type transferJob struct {
 	item     TransferItem
 	opts     TransferOptions
 	lease    *sshcore.Lease
 	dstLease *sshcore.Lease
+	ctx      context.Context
 	cancel   context.CancelFunc
 }
 
 // TransferQueue 提供带并发限制、实时速率、冲突策略、断点续传与打包快传能力的 SFTP 传输队列
 type TransferQueue struct {
-	mgr         *Manager
-	sem         chan struct{}
-	mu          sync.Mutex
-	order       []string
-	jobs        map[string]*transferJob
-	onChange    func()
-	defaultOpts TransferOptions
+	mgr            *Manager
+	sem            chan struct{}
+	mu             sync.Mutex
+	order          []string // 按入队时间正序尾部追加（O(1)），Snapshot() 倒序输出最新在前
+	jobs           map[string]*transferJob
+	pending        []*transferJob
+	pendingHead    int
+	activeWorkers  int
+	runningWorkers int
+	onChange       func()
+	defaultOpts    TransferOptions
+
+	rev            atomic.Uint64 // 单调队列版本号，用于 UI 侧 O(1) 快照缓存命中
+	dirtyJobs      map[string]struct{}
+	resetSnapshot  bool
+	notifyInterval time.Duration // 变更通知合并窗口（默认 33ms / ~30Hz，空闲零常驻定时器）
+	notifyDirty    bool
+	notifyTimer    *time.Timer
+	notifyTimerGen uint64
+	notifyEmitting bool
+	notifyFlushNow bool
+
+	execJobFn func(ctx context.Context, job *transferJob) error // 包内单测快速执行钩子（生产恒为 nil）
 }
 
 // NewTransferQueue 创建传输队列（默认并发数 3）
@@ -225,20 +256,315 @@ func (q *TransferQueue) DefaultOptions() TransferOptions {
 	return normalizeTransferOptions(q.defaultOpts)
 }
 
-// SetChangeHook 设置任务状态/进度变更回调（限频触发 UI 刷新）
+// Revision 返回随每次队列状态或进度变更单调递增的版本号（无锁 O(1)）
+func (q *TransferQueue) Revision() uint64 {
+	if q == nil {
+		return 0
+	}
+	return q.rev.Load()
+}
+
+// SetChangeHook 设置任务状态/进度变更回调（按 ~30Hz 合并窗口节流，队列归于空闲时立即送达终态）
 func (q *TransferQueue) SetChangeHook(fn func()) {
 	q.mu.Lock()
 	q.onChange = fn
+	if fn == nil {
+		q.notifyDirty = false
+		q.notifyFlushNow = false
+		if q.notifyTimer != nil {
+			q.notifyTimer.Stop()
+			q.notifyTimer = nil
+			q.notifyTimerGen++
+		}
+	}
 	q.mu.Unlock()
 }
 
-func (q *TransferQueue) emitChange() {
-	q.mu.Lock()
-	cb := q.onChange
-	q.mu.Unlock()
-	if cb != nil {
-		cb()
+func (q *TransferQueue) notifyIntervalDuration() time.Duration {
+	if q.notifyInterval > 0 {
+		return q.notifyInterval
 	}
+	return defaultTransferNotifyInterval
+}
+
+func (q *TransferQueue) emitChange(job *transferJob) {
+	q.scheduleChange(false, job)
+}
+
+func (q *TransferQueue) emitChangeImmediate() {
+	q.scheduleChange(true, nil)
+}
+
+func (q *TransferQueue) scheduleChange(immediate bool, job *transferJob) {
+	q.mu.Lock()
+	q.rev.Add(1)
+	if job == nil {
+		q.resetSnapshot = true
+	} else if !q.resetSnapshot && q.jobs[job.item.ID] == job {
+		if q.dirtyJobs == nil {
+			q.dirtyJobs = make(map[string]struct{})
+		}
+		q.dirtyJobs[job.item.ID] = struct{}{}
+	}
+	if q.onChange == nil {
+		q.notifyDirty = false
+		q.notifyFlushNow = false
+		if q.notifyTimer != nil {
+			q.notifyTimer.Stop()
+			q.notifyTimer = nil
+			q.notifyTimerGen++
+		}
+		q.mu.Unlock()
+		return
+	}
+	q.notifyDirty = true
+	if !immediate {
+		if !q.notifyEmitting && q.notifyTimer == nil {
+			q.notifyTimerGen++
+			gen := q.notifyTimerGen
+			interval := q.notifyIntervalDuration()
+			q.notifyTimer = time.AfterFunc(interval, func() {
+				q.onNotifyTimer(gen)
+			})
+		}
+		q.mu.Unlock()
+		return
+	}
+	if q.notifyTimer != nil {
+		q.notifyTimer.Stop()
+		q.notifyTimer = nil
+		q.notifyTimerGen++
+	}
+	if q.notifyEmitting {
+		q.notifyFlushNow = true
+		q.mu.Unlock()
+		return
+	}
+	q.notifyEmitting = true
+	q.mu.Unlock()
+
+	q.runNotifyLoop()
+}
+
+func (q *TransferQueue) flushPendingChange() {
+	q.mu.Lock()
+	if q.notifyTimer != nil {
+		q.notifyTimer.Stop()
+		q.notifyTimer = nil
+		q.notifyTimerGen++
+	}
+	if !q.notifyDirty || q.onChange == nil {
+		q.notifyDirty = false
+		q.notifyFlushNow = false
+		q.mu.Unlock()
+		return
+	}
+	if q.notifyEmitting {
+		q.notifyFlushNow = true
+		q.mu.Unlock()
+		return
+	}
+	q.notifyEmitting = true
+	q.mu.Unlock()
+
+	q.runNotifyLoop()
+}
+
+func (q *TransferQueue) onNotifyTimer(gen uint64) {
+	q.mu.Lock()
+	if q.notifyTimerGen != gen {
+		q.mu.Unlock()
+		return
+	}
+	q.notifyTimer = nil
+	if !q.notifyDirty || q.onChange == nil || q.notifyEmitting {
+		q.mu.Unlock()
+		return
+	}
+	q.notifyEmitting = true
+	q.mu.Unlock()
+
+	q.runNotifyLoop()
+}
+
+func (q *TransferQueue) runNotifyLoop() {
+	for {
+		q.mu.Lock()
+		if !q.notifyDirty || q.onChange == nil {
+			q.notifyDirty = false
+			q.notifyFlushNow = false
+			q.notifyEmitting = false
+			q.mu.Unlock()
+			return
+		}
+		q.notifyDirty = false
+		q.notifyFlushNow = false
+		cb := q.onChange
+		q.mu.Unlock()
+
+		cb()
+
+		q.mu.Lock()
+		if !q.notifyDirty || q.onChange == nil {
+			q.notifyDirty = false
+			q.notifyFlushNow = false
+			q.notifyEmitting = false
+			q.mu.Unlock()
+			return
+		}
+		if q.notifyFlushNow {
+			if q.notifyTimer != nil {
+				q.notifyTimer.Stop()
+				q.notifyTimer = nil
+				q.notifyTimerGen++
+			}
+			q.mu.Unlock()
+			continue
+		}
+		q.notifyEmitting = false
+		if q.notifyTimer == nil {
+			q.notifyTimerGen++
+			gen := q.notifyTimerGen
+			interval := q.notifyIntervalDuration()
+			q.notifyTimer = time.AfterFunc(interval, func() {
+				q.onNotifyTimer(gen)
+			})
+		}
+		q.mu.Unlock()
+		return
+	}
+}
+
+// ResolveUploadRemoteTarget 计算上传本地路径到远端目录的目标远端路径与显示文件名（不执行磁盘 I/O）
+func ResolveUploadRemoteTarget(localPath, remoteDir string) (fileName, remoteTarget string) {
+	base := filepath.Base(localPath)
+	dirClean := strings.TrimSpace(remoteDir)
+	switch {
+	case dirClean == "" || dirClean == "~":
+		return base, "~/" + base
+	case strings.HasPrefix(dirClean, "~/"):
+		return base, "~/" + path.Join(strings.TrimPrefix(dirClean, "~/"), base)
+	default:
+		return base, path.Join(dirClean, base)
+	}
+}
+
+// ResolveDownloadLocalTarget 计算下载远端路径到本地目录的目标本地路径与显示文件名
+func ResolveDownloadLocalTarget(remotePath, localDir string) (fileName, localTarget string) {
+	base := path.Base(remotePath)
+	return base, filepath.Join(localDir, base)
+}
+
+// ResolveRemoteCopyTarget 计算跨机远端复制的目标路径与显示文件名
+func ResolveRemoteCopyTarget(srcPath, dstDir string) (fileName, dstTarget string) {
+	base := path.Base(strings.TrimRight(strings.TrimSpace(srcPath), "/"))
+	if base == "" || base == "." || base == "/" {
+		base = "item"
+	}
+	dirClean := strings.TrimSpace(dstDir)
+	switch {
+	case dirClean == "" || dirClean == "~":
+		return base, "~/" + base
+	case strings.HasPrefix(dirClean, "~/"):
+		return base, "~/" + path.Join(strings.TrimPrefix(dirClean, "~/"), base)
+	default:
+		return base, path.Join(dirClean, base)
+	}
+}
+
+// EnqueueBatch 单次加锁将多条预检通过的传输规格一次性批量插入队列，仅触发一次变更通知并按需调度有界 Worker
+func (q *TransferQueue) EnqueueBatch(specs []TransferSpec) []*TransferItem {
+	if q == nil || len(specs) == 0 {
+		return nil
+	}
+	defOpts := q.DefaultOptions()
+	now := time.Now()
+	jobs := make([]*transferJob, 0, len(specs))
+	items := make([]*TransferItem, 0, len(specs))
+
+	for _, sp := range specs {
+		if sp.Lease == nil || sp.Lease.IsClosed() {
+			continue
+		}
+		if sp.Direction == DirectionRemoteCopy && (sp.DstLease == nil || sp.DstLease.IsClosed()) {
+			continue
+		}
+		opts := defOpts
+		if sp.Options != nil {
+			opts = normalizeTransferOptions(*sp.Options)
+		}
+		dir := sp.Direction
+		if dir == "" {
+			dir = DirectionUpload
+		}
+		name := strings.TrimSpace(sp.FileName)
+		if name == "" {
+			switch dir {
+			case DirectionDownload:
+				name = path.Base(sp.RemotePath)
+			case DirectionRemoteCopy:
+				name = path.Base(strings.TrimRight(strings.TrimSpace(sp.LocalPath), "/"))
+			default:
+				name = filepath.Base(sp.LocalPath)
+			}
+		}
+		id := "xfer-" + uuid.NewString()[:8]
+		item := TransferItem{
+			ID:         id,
+			HostID:     sp.Lease.HostID,
+			HostName:   sp.Lease.Profile.Name,
+			Direction:  dir,
+			LocalPath:  sp.LocalPath,
+			RemotePath: sp.RemotePath,
+			FileName:   name,
+			TotalBytes: sp.TotalBytes,
+			State:      StateQueued,
+			StartedAt:  now,
+		}
+		if sp.DstLease != nil {
+			item.DstHostID = sp.DstLease.HostID
+			item.DstHostName = sp.DstLease.Profile.Name
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		job := &transferJob{
+			item:     item,
+			opts:     opts,
+			lease:    sp.Lease,
+			dstLease: sp.DstLease,
+			ctx:      ctx,
+			cancel:   cancel,
+		}
+		jobs = append(jobs, job)
+		itemCopy := item
+		items = append(items, &itemCopy)
+	}
+	if len(jobs) == 0 {
+		return nil
+	}
+
+	q.mu.Lock()
+	if q.jobs == nil {
+		q.jobs = make(map[string]*transferJob, len(jobs))
+	}
+	if cap(q.order)-len(q.order) < len(jobs) {
+		nextOrder := make([]string, len(q.order), len(q.order)+len(jobs))
+		copy(nextOrder, q.order)
+		q.order = nextOrder
+	}
+	for _, job := range jobs {
+		q.order = append(q.order, job.item.ID)
+		q.jobs[job.item.ID] = job
+		q.pending = append(q.pending, job)
+	}
+	q.mu.Unlock()
+
+	q.emitChangeImmediate()
+
+	q.mu.Lock()
+	q.dispatchWorkersLocked()
+	q.mu.Unlock()
+
+	return items
 }
 
 // EnqueueUpload 将本地文件或目录加入上传队列（零阻塞入队：目录大小统计与 ~ 路径展开全部移交后台传输协程）
@@ -255,17 +581,7 @@ func (q *TransferQueue) EnqueueUploadWithOptions(lease *sshcore.Lease, localPath
 	if err != nil {
 		return TransferItem{}, i18n.NewError("t_err_sftp_read_local_failed", "Failed to read local file", nil, err)
 	}
-	base := filepath.Base(localPath)
-	dirClean := strings.TrimSpace(remoteDir)
-	var remoteTarget string
-	switch {
-	case dirClean == "" || dirClean == "~":
-		remoteTarget = "~/" + base
-	case strings.HasPrefix(dirClean, "~/"):
-		remoteTarget = "~/" + path.Join(strings.TrimPrefix(dirClean, "~/"), base)
-	default:
-		remoteTarget = path.Join(dirClean, base)
-	}
+	base, remoteTarget := ResolveUploadRemoteTarget(localPath, remoteDir)
 	total := int64(0)
 	if !info.IsDir() {
 		total = info.Size()
@@ -283,8 +599,7 @@ func (q *TransferQueue) EnqueueDownloadWithOptions(lease *sshcore.Lease, remoteP
 	if lease == nil || lease.IsClosed() {
 		return TransferItem{}, i18n.NewError("t_err_ssh_not_ready", "SSH connection is not ready", nil, nil)
 	}
-	base := path.Base(remotePath)
-	localTarget := filepath.Join(localDir, base)
+	base, localTarget := ResolveDownloadLocalTarget(remotePath, localDir)
 	return q.enqueue(lease, DirectionDownload, localTarget, remotePath, base, totalBytes, normalizeTransferOptions(opts)), nil
 }
 
@@ -298,83 +613,43 @@ func (q *TransferQueue) EnqueueRemoteCopyWithOptions(srcLease, dstLease *sshcore
 	if srcLease == nil || srcLease.IsClosed() || dstLease == nil || dstLease.IsClosed() {
 		return TransferItem{}, i18n.NewError("t_err_ssh_not_ready", "SSH connection is not ready", nil, nil)
 	}
-	base := path.Base(strings.TrimRight(strings.TrimSpace(srcPath), "/"))
-	if base == "" || base == "." || base == "/" {
-		base = "item"
+	base, dstTarget := ResolveRemoteCopyTarget(srcPath, dstDir)
+	normOpts := normalizeTransferOptions(opts)
+	items := q.EnqueueBatch([]TransferSpec{{
+		Lease:      srcLease,
+		DstLease:   dstLease,
+		Direction:  DirectionRemoteCopy,
+		LocalPath:  srcPath,
+		RemotePath: dstTarget,
+		FileName:   base,
+		TotalBytes: totalBytes,
+		Options:    &normOpts,
+	}})
+	if len(items) == 0 {
+		return TransferItem{}, i18n.NewError("t_err_ssh_not_ready", "SSH connection is not ready", nil, nil)
 	}
-	dirClean := strings.TrimSpace(dstDir)
-	var dstTarget string
-	switch {
-	case dirClean == "" || dirClean == "~":
-		dstTarget = "~/" + base
-	case strings.HasPrefix(dirClean, "~/"):
-		dstTarget = "~/" + path.Join(strings.TrimPrefix(dirClean, "~/"), base)
-	default:
-		dstTarget = path.Join(dirClean, base)
-	}
-	id := "xfer-" + uuid.NewString()[:8]
-	item := TransferItem{
-		ID:          id,
-		HostID:      srcLease.HostID,
-		HostName:    srcLease.Profile.Name,
-		DstHostID:   dstLease.HostID,
-		DstHostName: dstLease.Profile.Name,
-		Direction:   DirectionRemoteCopy,
-		LocalPath:   srcPath,
-		RemotePath:  dstTarget,
-		FileName:    base,
-		TotalBytes:  totalBytes,
-		State:       StateQueued,
-		StartedAt:   time.Now(),
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	job := &transferJob{
-		item:     item,
-		opts:     normalizeTransferOptions(opts),
-		lease:    srcLease,
-		dstLease: dstLease,
-		cancel:   cancel,
-	}
-
-	q.mu.Lock()
-	q.order = append([]string{id}, q.order...)
-	q.jobs[id] = job
-	q.mu.Unlock()
-
-	q.emitChange()
-	go q.runJob(ctx, job)
-	return item, nil
+	return *items[0], nil
 }
 
 func (q *TransferQueue) enqueue(lease *sshcore.Lease, dir TransferDirection, localPath, remotePath, name string, total int64, opts TransferOptions) TransferItem {
-	id := "xfer-" + uuid.NewString()[:8]
-	item := TransferItem{
-		ID:         id,
-		HostID:     lease.HostID,
-		HostName:   lease.Profile.Name,
+	items := q.EnqueueBatch([]TransferSpec{{
+		Lease:      lease,
 		Direction:  dir,
 		LocalPath:  localPath,
 		RemotePath: remotePath,
 		FileName:   name,
 		TotalBytes: total,
-		State:      StateQueued,
-		StartedAt:  time.Now(),
+		Options:    &opts,
+	}})
+	if len(items) == 0 {
+		return TransferItem{}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	job := &transferJob{item: item, opts: opts, lease: lease, cancel: cancel}
-
-	q.mu.Lock()
-	q.order = append([]string{id}, q.order...)
-	q.jobs[id] = job
-	q.mu.Unlock()
-
-	q.emitChange()
-	go q.runJob(ctx, job)
-	return item
+	return *items[0]
 }
 
 // Cancel 取消指定传输任务
 func (q *TransferQueue) Cancel(id string) {
+	canceled := false
 	q.mu.Lock()
 	job, ok := q.jobs[id]
 	if ok && (job.item.State == StateQueued || job.item.State == StateRunning) {
@@ -383,9 +658,37 @@ func (q *TransferQueue) Cancel(id string) {
 		}
 		job.item.State = StateCanceled
 		job.item.FinishedAt = time.Now()
+		canceled = true
 	}
 	q.mu.Unlock()
-	q.emitChange()
+	if canceled {
+		q.scheduleChange(true, job)
+	}
+}
+
+// CancelAll 单次加锁批量取消所有排队或执行中的传输任务，并仅触发一次变更通知
+func (q *TransferQueue) CancelAll() int {
+	now := time.Now()
+	canceled := 0
+	q.mu.Lock()
+	for _, job := range q.jobs {
+		if job == nil || (job.item.State != StateQueued && job.item.State != StateRunning) {
+			continue
+		}
+		if job.cancel != nil {
+			job.cancel()
+		}
+		job.item.State = StateCanceled
+		job.item.FinishedAt = now
+		canceled++
+	}
+	q.pending = nil
+	q.pendingHead = 0
+	q.mu.Unlock()
+	if canceled > 0 {
+		q.emitChangeImmediate()
+	}
+	return canceled
 }
 
 // Retry 对失败或已取消的传输任务复用原参数与 Lease 重新入队执行
@@ -410,7 +713,7 @@ func (q *TransferQueue) Retry(id string) (TransferItem, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	// 已取消尝试的 I/O 与清理可能尚在收尾，重试必须持有独立的进度和状态。
-	job = &transferJob{item: job.item, opts: job.opts, lease: job.lease, dstLease: job.dstLease, cancel: cancel}
+	job = &transferJob{item: job.item, opts: job.opts, lease: job.lease, dstLease: job.dstLease, ctx: ctx, cancel: cancel}
 	job.item.State = StateQueued
 	job.item.DoneBytes = 0
 	job.item.SpeedBPS = 0
@@ -418,30 +721,55 @@ func (q *TransferQueue) Retry(id string) (TransferItem, error) {
 	job.item.StartedAt = time.Now()
 	job.item.FinishedAt = time.Time{}
 	q.jobs[id] = job
+	q.pending = append(q.pending, job)
 	item := job.item
 	q.mu.Unlock()
 
-	q.emitChange()
-	go q.runJob(ctx, job)
+	q.scheduleChange(true, job)
+
+	q.mu.Lock()
+	q.dispatchWorkersLocked()
+	q.mu.Unlock()
 	return item, nil
 }
 
-// RetryAllFailed 批量重试队列中所有失败或已取消的任务，返回成功重新入队的任务数
+// RetryAllFailed 批量重试队列中所有失败或已取消的任务（单次加锁合并通知），返回成功重新入队的任务数
 func (q *TransferQueue) RetryAllFailed() int {
+	now := time.Now()
+	retried := 0
+
 	q.mu.Lock()
-	retryIDs := make([]string, 0, len(q.order))
-	for _, id := range q.order {
-		if j, ok := q.jobs[id]; ok && (j.item.State == StateFailed || j.item.State == StateCanceled) {
-			retryIDs = append(retryIDs, id)
+	for i := len(q.order) - 1; i >= 0; i-- {
+		id := q.order[i]
+		job, ok := q.jobs[id]
+		if !ok || (job.item.State != StateFailed && job.item.State != StateCanceled) {
+			continue
 		}
+		if job.lease == nil || job.lease.IsClosed() {
+			continue
+		}
+		if job.item.Direction == DirectionRemoteCopy && (job.dstLease == nil || job.dstLease.IsClosed()) {
+			continue
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		nextJob := &transferJob{item: job.item, opts: job.opts, lease: job.lease, dstLease: job.dstLease, ctx: ctx, cancel: cancel}
+		nextJob.item.State = StateQueued
+		nextJob.item.DoneBytes = 0
+		nextJob.item.SpeedBPS = 0
+		nextJob.item.Error = ""
+		nextJob.item.StartedAt = now
+		nextJob.item.FinishedAt = time.Time{}
+		q.jobs[id] = nextJob
+		q.pending = append(q.pending, nextJob)
+		retried++
 	}
 	q.mu.Unlock()
 
-	retried := 0
-	for _, id := range retryIDs {
-		if _, err := q.Retry(id); err == nil {
-			retried++
-		}
+	if retried > 0 {
+		q.emitChangeImmediate()
+		q.mu.Lock()
+		q.dispatchWorkersLocked()
+		q.mu.Unlock()
 	}
 	return retried
 }
@@ -460,27 +788,131 @@ func (q *TransferQueue) ClearFinished() {
 	}
 	q.order = kept
 	q.mu.Unlock()
-	q.emitChange()
+	q.emitChangeImmediate()
 }
 
-// Snapshot 返回按最新倒序排列的任务快照
-func (q *TransferQueue) Snapshot() []TransferItem {
+// SnapshotWithRevision 在同一把锁下原子返回最新倒序任务快照与对应的单调版本号
+func (q *TransferQueue) SnapshotWithRevision() ([]TransferItem, uint64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.snapshotLocked(), q.rev.Load()
+}
+
+// TakeChanges is consumed by the single change hook. Only structural or
+// bulk operations replace the order; other notifications contain changed IDs.
+func (q *TransferQueue) TakeChanges() (items []TransferItem, reset bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.resetSnapshot {
+		items = q.snapshotLocked()
+		reset = true
+		q.resetSnapshot = false
+	} else {
+		items = make([]TransferItem, 0, len(q.dirtyJobs))
+		for id := range q.dirtyJobs {
+			if job := q.jobs[id]; job != nil {
+				items = append(items, job.item)
+			}
+		}
+	}
+	clear(q.dirtyJobs)
+	return items, reset
+}
+
+func (q *TransferQueue) snapshotLocked() []TransferItem {
 	out := make([]TransferItem, 0, len(q.order))
-	for _, id := range q.order {
-		if j, ok := q.jobs[id]; ok {
+	for i := len(q.order) - 1; i >= 0; i-- {
+		if j, ok := q.jobs[q.order[i]]; ok {
 			out = append(out, j.item)
 		}
 	}
 	return out
 }
 
-func (q *TransferQueue) runJob(ctx context.Context, job *transferJob) {
-	select {
-	case q.sem <- struct{}{}:
-		defer func() { <-q.sem }()
-	case <-ctx.Done():
+// Snapshot 返回按最新倒序排列的任务快照
+func (q *TransferQueue) Snapshot() []TransferItem {
+	snap, _ := q.SnapshotWithRevision()
+	return snap
+}
+
+func (q *TransferQueue) dispatchWorkersLocked() {
+	maxWorkers := cap(q.sem)
+	if maxWorkers <= 0 {
+		maxWorkers = 1
+	}
+	avail := len(q.pending) - q.pendingHead
+	for q.activeWorkers < maxWorkers && (q.activeWorkers-q.runningWorkers) < avail {
+		q.activeWorkers++
+		go q.workerLoop()
+	}
+}
+
+func (q *TransferQueue) workerLoop() {
+	defer func() {
+		q.mu.Lock()
+		q.activeWorkers--
+		if q.pendingHead < len(q.pending) {
+			q.dispatchWorkersLocked()
+		}
+		q.mu.Unlock()
+	}()
+
+	for {
+		q.sem <- struct{}{}
+
+		q.mu.Lock()
+		var job *transferJob
+		for q.pendingHead < len(q.pending) {
+			cand := q.pending[q.pendingHead]
+			q.pending[q.pendingHead] = nil
+			q.pendingHead++
+			if cand == nil || (cand.ctx != nil && cand.ctx.Err() != nil) || cand.item.State == StateCanceled {
+				continue
+			}
+			job = cand
+			break
+		}
+		if q.pendingHead >= len(q.pending) {
+			q.pending = nil
+			q.pendingHead = 0
+		} else if q.pendingHead > 64 && q.pendingHead*2 >= len(q.pending) {
+			rem := len(q.pending) - q.pendingHead
+			copy(q.pending, q.pending[q.pendingHead:])
+			clear(q.pending[rem:])
+			q.pending = q.pending[:rem]
+			q.pendingHead = 0
+		}
+		if job == nil {
+			drained := q.runningWorkers == 0 && q.pendingHead >= len(q.pending) && q.notifyDirty
+			q.mu.Unlock()
+			<-q.sem
+			if drained {
+				q.flushPendingChange()
+			}
+			return
+		}
+		q.runningWorkers++
+		q.mu.Unlock()
+
+		q.executeJob(job)
+
+		q.mu.Lock()
+		q.runningWorkers--
+		drained := q.runningWorkers == 0 && q.pendingHead >= len(q.pending) && q.notifyDirty
+		q.mu.Unlock()
+		<-q.sem
+		if drained {
+			q.flushPendingChange()
+		}
+	}
+}
+
+func (q *TransferQueue) executeJob(job *transferJob) {
+	ctx := job.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
 		return
 	}
 
@@ -494,17 +926,22 @@ func (q *TransferQueue) runJob(ctx context.Context, job *transferJob) {
 	dir := job.item.Direction
 	localPath := job.item.LocalPath
 	remotePath := job.item.RemotePath
+	execFn := q.execJobFn
 	q.mu.Unlock()
-	q.emitChange()
+	q.emitChange(job)
 
 	var err error
-	switch dir {
-	case DirectionUpload:
-		err = q.execUpload(ctx, job, localPath, remotePath)
-	case DirectionRemoteCopy:
-		err = q.execRemoteCopy(ctx, job, localPath, remotePath)
-	default:
-		err = q.execDownload(ctx, job, remotePath, localPath)
+	if execFn != nil {
+		err = execFn(ctx, job)
+	} else {
+		switch dir {
+		case DirectionUpload:
+			err = q.execUpload(ctx, job, localPath, remotePath)
+		case DirectionRemoteCopy:
+			err = q.execRemoteCopy(ctx, job, localPath, remotePath)
+		default:
+			err = q.execDownload(ctx, job, remotePath, localPath)
+		}
 	}
 
 	q.mu.Lock()
@@ -522,7 +959,7 @@ func (q *TransferQueue) runJob(ctx context.Context, job *transferJob) {
 		}
 	}
 	q.mu.Unlock()
-	q.emitChange()
+	q.emitChange(job)
 }
 
 func (q *TransferQueue) addDoneBytes(job *transferJob, delta int64) {
@@ -532,7 +969,7 @@ func (q *TransferQueue) addDoneBytes(job *transferJob, delta int64) {
 	q.mu.Lock()
 	job.item.DoneBytes += delta
 	q.mu.Unlock()
-	q.emitChange()
+	q.emitChange(job)
 }
 
 type conflictAction int
@@ -640,7 +1077,7 @@ func (q *TransferQueue) execUpload(ctx context.Context, job *transferJob, localP
 					job.item.TotalBytes = fi.Size()
 				}
 				q.mu.Unlock()
-				q.emitChange()
+				q.emitChange(job)
 
 				// SCP 回退前严格执行冲突策略判定（跳过、自动改名、仅覆盖较旧文件）
 				if job.opts.Conflict != ConflictOverwrite {
@@ -665,7 +1102,7 @@ func (q *TransferQueue) execUpload(ctx context.Context, job *transferJob, localP
 						job.item.RemotePath = remotePath
 						job.item.FileName = path.Base(remotePath)
 						q.mu.Unlock()
-						q.emitChange()
+						q.emitChange(job)
 					}
 				}
 
@@ -676,7 +1113,7 @@ func (q *TransferQueue) execUpload(ctx context.Context, job *transferJob, localP
 						job.item.TotalBytes = total
 					}
 					q.mu.Unlock()
-					q.emitChange()
+					q.emitChange(job)
 				}
 
 				// SCP always stages before replacing the destination, even when digest verification is off.
@@ -743,7 +1180,7 @@ func (q *TransferQueue) execUpload(ctx context.Context, job *transferJob, localP
 	q.mu.Lock()
 	job.item.TotalBytes = dirTotal
 	q.mu.Unlock()
-	q.emitChange()
+	q.emitChange(job)
 
 	// 达到小文件数量阈值且满足策略/断点续传安全条件时，自动尝试远程打包快传，失败则无缝回退逐文件 SFTP
 	if job.opts.PackSmallFiles && fileCount >= job.opts.PackThreshold {
@@ -764,7 +1201,7 @@ func (q *TransferQueue) execUpload(ctx context.Context, job *transferJob, localP
 				}
 				q.mu.Unlock()
 				if shouldEmit {
-					q.emitChange()
+					q.emitChange(job)
 				}
 			})
 			if packErr == nil {
@@ -777,7 +1214,7 @@ func (q *TransferQueue) execUpload(ctx context.Context, job *transferJob, localP
 			q.mu.Lock()
 			job.item.DoneBytes = 0
 			q.mu.Unlock()
-			q.emitChange()
+			q.emitChange(job)
 		}
 	}
 
@@ -854,7 +1291,7 @@ func (q *TransferQueue) uploadSingleFileWithDirCache(ctx context.Context, cli *s
 			job.item.RemotePath = remotePath
 			job.item.FileName = path.Base(remotePath)
 			q.mu.Unlock()
-			q.emitChange()
+			q.emitChange(job)
 		}
 	}
 
@@ -1004,7 +1441,7 @@ func (q *TransferQueue) execRemoteCopy(ctx context.Context, job *transferJob, sr
 		q.mu.Unlock()
 		if now.Sub(lastEmit) >= 120*time.Millisecond || (total > 0 && done >= total) {
 			lastEmit = now
-			q.emitChange()
+			q.emitChange(job)
 		}
 	}, func(finalDst string) {
 		if finalDst == "" {
@@ -1014,7 +1451,7 @@ func (q *TransferQueue) execRemoteCopy(ctx context.Context, job *transferJob, sr
 		job.item.RemotePath = finalDst
 		job.item.FileName = path.Base(finalDst)
 		q.mu.Unlock()
-		q.emitChange()
+		q.emitChange(job)
 	}, func(status, dig string, singleFile bool) {
 		q.recordIntegrityResult(job, status, dig, singleFile)
 	})
@@ -1027,7 +1464,7 @@ func (q *TransferQueue) execDownload(ctx context.Context, job *transferJob, remo
 			q.mu.Lock()
 			job.item.TransportMode = "scp"
 			q.mu.Unlock()
-			q.emitChange()
+			q.emitChange(job)
 
 			// SCP 回退下载前执行本地冲突策略判定
 			var dstModTime time.Time
@@ -1066,7 +1503,7 @@ func (q *TransferQueue) execDownload(ctx context.Context, job *transferJob, remo
 					job.item.LocalPath = localPath
 					job.item.FileName = filepath.Base(localPath)
 					q.mu.Unlock()
-					q.emitChange()
+					q.emitChange(job)
 				}
 			}
 
@@ -1079,7 +1516,7 @@ func (q *TransferQueue) execDownload(ctx context.Context, job *transferJob, remo
 					job.item.TotalBytes = total
 				}
 				q.mu.Unlock()
-				q.emitChange()
+				q.emitChange(job)
 			})
 			if scpErr != nil {
 				_ = os.Remove(tmpLocal)
@@ -1152,7 +1589,7 @@ func (q *TransferQueue) execDownload(ctx context.Context, job *transferJob, remo
 					}
 					q.mu.Unlock()
 					if shouldEmit {
-						q.emitChange()
+						q.emitChange(job)
 					}
 				})
 				if packErr == nil {
@@ -1169,7 +1606,7 @@ func (q *TransferQueue) execDownload(ctx context.Context, job *transferJob, remo
 				q.mu.Lock()
 				job.item.DoneBytes = 0
 				q.mu.Unlock()
-				q.emitChange()
+				q.emitChange(job)
 			}
 		}
 	}
@@ -1246,7 +1683,7 @@ func (q *TransferQueue) downloadSingleFile(ctx context.Context, cli *sftp.Client
 			job.item.LocalPath = localPath
 			job.item.FileName = filepath.Base(localPath)
 			q.mu.Unlock()
-			q.emitChange()
+			q.emitChange(job)
 		}
 	}
 
@@ -1581,7 +2018,7 @@ func (t *transferProgressTracker) add(n int64) {
 	}
 	t.q.mu.Unlock()
 	if emit {
-		t.q.emitChange()
+		t.q.emitChange(t.job)
 	}
 }
 

@@ -8,12 +8,15 @@ import (
 	"strings"
 
 	appcfg "agent_deck/internal/core/config"
+	envscan "agent_deck/internal/core/env"
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
+	"agent_deck/internal/drivers/agents/contract"
 	sshcore "agent_deck/internal/drivers/ssh"
 	"agent_deck/internal/kit/formats"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -40,14 +43,17 @@ type editorHeaderKey struct {
 	snapCount        int
 	externalModified bool
 	validationErr    string
+	privacyMask      bool
 }
 
 type editorContentKey struct {
-	subTab   int
-	codeEd   *editor.State
-	diffEd   *editor.DiffState
-	remote   bool
-	agentKey string
+	subTab      int
+	codeEd      *editor.State
+	diffEd      *editor.DiffState
+	remote      bool
+	agentKey    string
+	privacyMask bool
+	redactedGen uint64
 }
 
 type editorVisualTOCKey struct {
@@ -57,6 +63,7 @@ type editorVisualTOCKey struct {
 	profileCount  int
 	accountCount  int
 	mapRuleCount  int
+	basicDirty    bool
 	paramsDirty   bool
 }
 
@@ -72,6 +79,8 @@ type editorBasicPresetsKey struct {
 }
 
 type editorBasicToolsKey struct {
+	wire         string
+	online       bool
 	contextKey   string
 	pickerOpen   bool
 	fetching     bool
@@ -81,12 +90,20 @@ type editorBasicToolsKey struct {
 	probeResPtr  *endpointProbeResult
 	ollamaActive bool
 	lmsActive    bool
+	privacyMask  bool
 }
 
 type editorBasicChipsKey struct {
 	agentKey string
 	wireAPI  string
 	authMode string
+}
+
+type editorAutoCompactKey struct {
+	agentKey string
+	envKind  envscan.Kind
+	current  string
+	initial  string
 }
 
 type editorParamsListKey struct {
@@ -96,6 +113,7 @@ type editorParamsListKey struct {
 	filter          string
 	paramsStructRev uint64
 	bufVersion      uint64
+	privacyMask     bool
 }
 
 type editorRawTOCKey struct {
@@ -105,6 +123,7 @@ type editorRawTOCKey struct {
 	origLen       int
 	activeTOCID   string
 	activeTOCLine int
+	privacyMask   bool
 }
 
 type editorFooterKey struct {
@@ -123,6 +142,7 @@ type editorFooterKey struct {
 	activeProfileName string
 	syncActiveProfile bool
 	upstreamChanged   bool
+	privacyMask       bool
 }
 
 func dialogWidthForWindow(winW float32) float32 {
@@ -154,6 +174,13 @@ func dialogTOCWidthForWindow(winW float32) float32 {
 		return 178
 	}
 	return 210
+}
+
+// 密集文字保持实底，避免卡片和编辑区叠字，也省去整块弹窗的背景采样。
+func styleAgentDialog(panel ui.Element, p uikit.Palette, radius float32) {
+	p.UseLiquidGlass, p.DrawerBlurRadius = false, 0
+	p.Drawer = p.Drawer.Alpha(1)
+	uikit.StyleFloatingPanel(panel, p, radius, false)
 }
 
 // renderEditorDrawer 渲染 Agent 居中配置大弹窗 Dialog（左侧双模式 TOC + 新手减负可视化 + 源码大纲跳转）。
@@ -203,14 +230,14 @@ func (m *Module) renderEditorDrawer(p uikit.Palette) {
 				drawerTitle = i18n.Tf("t_agents_drawer_remote_title", i18n.Args{"file": path.Base(m.editorDrawer.RemotePath)})
 			}
 
-			// 使用直接一级 Overlay 全屏 Flex 居中容器挂接 ModalMotion，确保在开发态 Inspector 停靠、
+			// 使用直接一级 Overlay 全屏 Flex 居中容器挂接 EditorModalMotion，确保在开发态 Inspector 停靠、
 			// 任意显示缩放与窗口尺寸下始终严格居中，同时对称预留顶栏安全区避免遮挡原生关闭按钮。
 			padV := max(float32(48), uikit.OverlaySafeTop(ui.Current())+2)
 			ui.Column().Key("agent-editor-center-wrap").Style(
 				style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0),
 				style.Padding(padV, 24, padV, 24),
 				style.Align(style.Center), style.Justify(style.Center),
-				style.ZIndex(21), uikit.ModalMotion,
+				style.ZIndex(21), uikit.EditorModalMotion,
 			).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("agent-editor-panel").Selectable().Style(
 					style.Width(func() float32 { return dialogWidthForWindow(winSize.Get().Width) }),
@@ -222,7 +249,7 @@ func (m *Module) renderEditorDrawer(p uikit.Palette) {
 					m.editorRev.Track()
 					return m.editorDrawer.Saving
 				})
-				uikit.StyleFloatingPanel(panel, p, 14, true)
+				styleAgentDialog(panel, p, 14)
 
 				panel.Children(func() {
 					// 1. 顶栏 + 子页签 + 文件切换药丸 + 外部变更/校验警告
@@ -240,9 +267,13 @@ func (m *Module) renderEditorDrawer(p uikit.Palette) {
 								subTab = 1
 							}
 							ck := editorContentKey{
-								subTab:   subTab,
-								remote:   m.editorDrawer.RemoteMode,
-								agentKey: m.editorDrawer.AgentKey,
+								subTab:      subTab,
+								remote:      m.editorDrawer.RemoteMode,
+								agentKey:    m.editorDrawer.AgentKey,
+								privacyMask: m.privacyMask() && !m.editorDrawer.RevealRawForEdit,
+							}
+							if ck.privacyMask {
+								ck.redactedGen = m.editorDrawer.redactedCacheGen
 							}
 							if subTab == 1 {
 								ck.codeEd = m.editorDrawer.CodeEditor
@@ -276,13 +307,7 @@ func (m *Module) renderEditorDrawer(p uikit.Palette) {
 func (m *Module) isEditorConfigFileDirty(absPath string, idx int) bool {
 	d := &m.editorDrawer
 	if f := d.DraftFiles[absPath]; f != nil && f.buffer != nil {
-		if f.buffer.Modified() {
-			return true
-		}
-		if f.original != nil {
-			return f.buffer.String() != f.original.String()
-		}
-		return f.buffer.String() != f.file.Original
+		return f.modified()
 	}
 	if idx == d.FileIndex && d.EditBuf != nil {
 		if d.EditBuf.Modified() {
@@ -316,14 +341,15 @@ func (m *Module) renderEditorDialogHeader(p uikit.Palette) {
 			snapCount:        len(m.editorDrawer.Snapshots),
 			externalModified: m.editorDrawer.ExternalModified,
 			validationErr:    m.editorDrawer.ValidationErr,
+			privacyMask:      m.privacyMask(),
 		}
 	}, func(hk editorHeaderKey) {
 		curAg, _, curHasAgent := m.findAgentByKey(hk.agentKey)
 		curTitle := i18n.Tf("t_agents_drawer_title", i18n.Args{"name": curAg.Spec.Name})
-		curSub := curAg.Env.Label + " · " + hk.loadedPath
+		curSub := m.maskEnvLabel(curAg.Env.Label) + " · " + m.maskPath(hk.loadedPath)
 		if hk.remoteMode {
 			curTitle = i18n.Tf("t_agents_drawer_remote_title", i18n.Args{"file": path.Base(hk.remotePath)})
-			curSub = "SSH · " + hk.remoteHostName + ":" + hk.remotePath
+			curSub = "SSH · " + m.maskEnvLabel(hk.remoteHostName) + ":" + m.maskPath(hk.remotePath)
 		}
 
 		ui.Column().Style(style.Width(style.Fill), style.NoShrink(true)).Children(func() {
@@ -348,6 +374,9 @@ func (m *Module) renderEditorDialogHeader(p uikit.Palette) {
 				if hk.remoteMode {
 					uikit.RenderBadge(p, p.AccentSoft, p.Accent, i18n.T("t_agents_drawer_sftp_badge"))
 				}
+				uikit.RenderPrivacyToggleButton(p, "ed-privacy", hk.privacyMask, true, func() {
+					m.togglePrivacyMask()
+				})
 				if strings.TrimSpace(hk.loadedPath) != "" {
 					uikit.RenderCopyPillButton(p, "ed-copy-path", i18n.T("t_agents_cfg_copy_path"), i18n.T("t_agents_copy_file_path"), hk.loadedPath, m.copyTextToClipboard)
 				}
@@ -378,6 +407,7 @@ func (m *Module) renderEditorDialogHeader(p uikit.Palette) {
 						remTab = 1
 					}
 					remSig := uikit.BindInt(&remTab, func(v int) {
+						m.editorDrawer.RevealRawForEdit = false
 						m.editorDrawer.SubTab = v + 1
 						m.bumpEditor()
 					})
@@ -387,6 +417,8 @@ func (m *Module) renderEditorDialogHeader(p uikit.Palette) {
 					).Key("ed-subtab-remote")
 				} else {
 					tabSig := uikit.BindInt(&m.editorDrawer.SubTab, func(_ int) {
+						m.editorDrawer.RevealRawForEdit = false
+						m.editorDrawer.ShowAPIKey = false
 						m.bumpEditor()
 					})
 					uikit.RenderSegmented(p, tabSig,
@@ -526,6 +558,7 @@ func (m *Module) renderEditorVisualWorkspace(p uikit.Palette, winSize ui.Reader[
 						profileCount:  profCnt,
 						accountCount:  accCnt,
 						mapRuleCount:  ruleCnt,
+						basicDirty:    m.editorDrawer.hasAutoCompactChanges(),
 						paramsDirty:   m.editorDrawer.ParamsDirty,
 					}
 				}, func(tk editorVisualTOCKey) {
@@ -537,7 +570,7 @@ func (m *Module) renderEditorVisualWorkspace(p uikit.Palette, winSize ui.Reader[
 						badge int
 						dot   bool
 					}{
-						{0, uikit.IconLink, i18n.T("t_agents_cfg_sec_basic"), i18n.T("t_agents_cfg_sec_basic_desc"), 0, false},
+						{0, uikit.IconLink, i18n.T("t_agents_cfg_sec_basic"), i18n.T("t_agents_cfg_sec_basic_desc"), 0, tk.basicDirty},
 						{1, uikit.IconSliders, i18n.T("t_agents_cfg_sec_params"), i18n.T("t_agents_cfg_sec_params_desc"), tk.paramCount, tk.paramsDirty},
 						{2, uikit.IconUser, i18n.T("t_agents_cfg_sec_profiles"), i18n.T("t_agents_cfg_sec_profiles_desc"), tk.profileCount + tk.accountCount, false},
 						{3, uikit.IconSwitch, i18n.T("t_agents_cfg_sec_gateway"), i18n.T("t_agents_cfg_sec_gateway_desc"), tk.mapRuleCount, false},
@@ -602,6 +635,7 @@ func (m *Module) renderEditorVisualWorkspace(p uikit.Palette, winSize ui.Reader[
 							})
 							btn.OnClick(m.editorRev.Action(func() {
 								if m.editorDrawer.VisualSection != item.idx {
+									m.editorDrawer.ShowAPIKey = false
 									m.editorDrawer.VisualSection = item.idx
 									visualScroll.ScrollTo(0, 0)
 								}
@@ -614,6 +648,7 @@ func (m *Module) renderEditorVisualWorkspace(p uikit.Palette, winSize ui.Reader[
 
 		// 右侧单屏内容区：ScrollView 位于 DynamicOn 外部只挂载一次，永不因局部交互重置滚距
 		ui.ScrollView().Key("ed-visual-main-scroll").TrackScroll(visualScroll).Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+			firstSection := true
 			ui.DynamicOn(func() editorVisualSectionMountKey {
 				m.editorRev.Track()
 				return editorVisualSectionMountKey{
@@ -625,9 +660,22 @@ func (m *Module) renderEditorVisualWorkspace(p uikit.Palette, winSize ui.Reader[
 				if !ok {
 					return
 				}
-				ui.Column().Key(fmt.Sprintf("ed-vsec-%s-%d", vk.agentKey, vk.section)).Selectable().Style(
-					style.Width(style.Fill), style.Padding(14, 18, 20, 18), style.Gap(12), uikit.PageEnterMotion,
-				).Children(func() {
+				section := ui.Column().Key(fmt.Sprintf("ed-vsec-%s-%d", vk.agentKey, vk.section)).Selectable().Style(
+					style.Width(style.Fill), style.Padding(14, 18, 20, 18), style.Gap(12),
+				)
+				if !firstSection {
+					section.Style(uikit.PageEnterMotion)
+				}
+				firstSection = false
+				section.Children(func() {
+					if (vk.section == 0 || vk.section == 3) && !registry.SupportsVisualConnection(ag.Spec.ID) {
+						ui.Text(i18n.T("t_provider_raw_only")).Style(style.FontSize(p.FS(12)), style.TextColor(p.TextSecondary))
+						uikit.RenderPillButton(p, "ed-connection-raw", uikit.IconCode, i18n.T("t_agents_cfg_params_goto_raw"), true, func() {
+							m.editorDrawer.SubTab = 1
+							m.bumpEditor()
+						})
+						return
+					}
 					switch vk.section {
 					case 0:
 						m.renderEditorVisualBasicSection(p, ag)
@@ -655,29 +703,46 @@ func clampVisualSection(sec int) int {
 
 func (m *Module) renderEditorVisualBasicSection(p uikit.Palette, ag registry.DiscoveredAgent) {
 	// 稳定信号：所有基础连接输入框绑定同一套 Signal，局部刷新绝不失焦
-	baseURLSig := m.bindEditorBasicField(&m.editorDrawer.BaseURL, nil)
+	baseURLSig := m.bindEditorBasicField(&m.editorDrawer.BaseURL, func(string) {
+		m.editorDrawer.ShowAPIKey = false
+		m.endpointURLChanged(&m.editorTools, m.editorEndpointTarget(ag))
+	})
 	showKeySig := ui.NewSignal(m.editorDrawer.ShowAPIKey)
 	var apiKeySig *ui.Signal[string]
 	var authModeSig *ui.Signal[string]
 	apiKeySig = m.bindEditorBasicField(&m.editorDrawer.APIKey, func(v string) {
 		m.editorDrawer.AuthEdited = true
-		if ag.Spec.ID == "codex" && v != "" && authModeSig != nil && authModeSig.Peek() != "api_key" {
+		m.editorTools.DefaultCredential = false
+		if strings.TrimSpace(v) != "" {
+			m.editorTools.CredBaseURL = strings.TrimSpace(m.editorDrawer.BaseURL)
+		} else {
+			m.editorTools.CredBaseURL = ""
+		}
+		if (ag.Spec.ID == "codex" || ag.Spec.ID == "codex_desktop") && v != "" && authModeSig != nil && authModeSig.Peek() != "api_key" {
 			m.editorDrawer.AuthMode = "api_key"
 			authModeSig.Set("api_key")
 		}
+		m.scheduleAutoFetchModels(&m.editorTools, m.editorEndpointTarget(ag), endpointAutoFetchDebounce)
 	})
 	modelSig := m.bindEditorBasicField(&m.editorDrawer.Model, nil)
 	fastModelSig := m.bindEditorBasicField(&m.editorDrawer.FastModel, nil)
 	wireAPISig := m.bindEditorBasicField(&m.editorDrawer.WireAPI, nil)
+	compactSig := m.bindEditorBasicField(&m.editorDrawer.AutoCompactThreshold, func(string) {
+		m.editorDrawer.AutoCompactEdited = true
+	})
 	authModeSig = m.bindEditorBasicField(&m.editorDrawer.AuthMode, func(v string) {
+		m.editorDrawer.ShowAPIKey = false
 		m.editorDrawer.AuthEdited = true
-		if ag.Spec.ID == "codex" {
+		if ag.Spec.ID == "codex" || ag.Spec.ID == "codex_desktop" {
 			switch strings.ToLower(strings.TrimSpace(v)) {
 			case "chatgpt", "oauth", "none", "no_auth":
 				if apiKeySig != nil && apiKeySig.Peek() != "" {
+					m.editorDrawer.ShowAPIKey = false
 					m.editorDrawer.APIKey = ""
 					apiKeySig.Set("")
 				}
+				m.editorTools.CredBaseURL = ""
+				m.clearEndpointToolsResults(&m.editorTools)
 			}
 		}
 	})
@@ -705,6 +770,9 @@ func (m *Module) renderEditorVisualBasicSection(p uikit.Palette, ag registry.Dis
 		if showKeySig.Peek() != m.editorDrawer.ShowAPIKey {
 			showKeySig.Set(m.editorDrawer.ShowAPIKey)
 		}
+		if compactSig.Peek() != m.editorDrawer.AutoCompactThreshold {
+			compactSig.Set(m.editorDrawer.AutoCompactThreshold)
+		}
 	})
 
 	// 紧凑单行生效状态徽标条（避免挤占首屏核心输入空间）
@@ -714,7 +782,10 @@ func (m *Module) renderEditorVisualBasicSection(p uikit.Palette, ag registry.Dis
 	ui.Column().Style(style.Width(style.Fill), style.Gap(6)).Children(func() {
 		uikit.RenderFieldLabel(p, i18n.T("t_agents_form_base_url"), i18n.T("t_agents_form_base_url_hint"))
 		ui.Box().Style(style.Width(style.Fill)).Direction(ui.LeftToRight).Children(func() {
-			renderStyledInputSig(p, "ed-baseurl", baseURLSig, i18n.T("t_agents_form_base_url_placeholder"), i18n.T("t_agents_form_base_url_aria"), false)
+			renderStyledInputSigPassword(p, "ed-baseurl", baseURLSig, i18n.T("t_agents_form_base_url_placeholder"), i18n.T("t_agents_form_base_url_aria"), func() bool {
+				m.editorRev.Track()
+				return m.privacyMask() && privacy.IsPrivateEndpoint(baseURLSig.Get())
+			})
 		})
 
 		presets := registry.PresetsForProtocol(ag.Spec.Protocol)
@@ -739,8 +810,26 @@ func (m *Module) renderEditorVisualBasicSection(p uikit.Palette, ag registry.Dis
 						ep := strings.TrimRight(preCopy.BaseURLs[ag.Spec.Protocol], "/")
 						active := ep != "" && strings.EqualFold(pk.baseURL, ep)
 						uikit.RenderToggleChip(p, "pre-"+preCopy.ID, agentsPresetLabel(preCopy), active, func() {
-							if u := preCopy.BaseURLs[ag.Spec.Protocol]; u != "" {
-								m.editorDrawer.BaseURL = u
+							prevURL := m.editorDrawer.BaseURL
+							nextURL := preCopy.BaseURLs[ag.Spec.Protocol]
+							if preCopy.ID == "agentdeck_gateway" {
+								nextURL = m.gatewayProxyURLForAgent(ag)
+								m.editorDrawer.ShowAPIKey = false
+								m.editorDrawer.BaseURL = nextURL
+								m.editorDrawer.APIKey = m.gatewayClientKey()
+								m.editorTools.CredBaseURL = nextURL
+								m.editorTools.ReplaceMismatchedModel = true
+							} else if nextURL != "" {
+								m.editorDrawer.ShowAPIKey = false
+								m.editorDrawer.BaseURL = nextURL
+								if registry.IsDifferentUpstreamEndpoint(prevURL, nextURL) {
+									// 切换至不同供应商预设时必须清空原密钥，杜绝自动拉模把旧密钥发给新供应商
+									m.editorDrawer.APIKey = ""
+									m.editorDrawer.AuthEdited = false
+									m.editorTools.CredBaseURL = ""
+									m.editorTools.ReplaceMismatchedModel = true
+									m.clearEndpointToolsResults(&m.editorTools)
+								}
 							}
 							if dm := preCopy.DefaultModels[ag.Spec.Protocol]; dm != "" {
 								m.editorDrawer.Model = dm
@@ -751,10 +840,7 @@ func (m *Module) renderEditorVisualBasicSection(p uikit.Palette, ag registry.Dis
 							if preCopy.WireAPI != "" {
 								m.editorDrawer.WireAPI = preCopy.WireAPI
 							}
-							if preCopy.ID == "agentdeck_gateway" {
-								m.editorDrawer.BaseURL = m.gatewayProxyURLForAgent(ag)
-								m.editorDrawer.APIKey = m.gatewayClientKey()
-							}
+							m.scheduleAutoFetchModels(&m.editorTools, m.editorEndpointTarget(ag), 0)
 							m.bumpEditor()
 						})
 					}
@@ -783,21 +869,26 @@ func (m *Module) renderEditorVisualBasicSection(p uikit.Palette, ag registry.Dis
 					uikit.MarkScopedUpdate()
 				})
 			})
-			ui.DynamicOn(showKeySig.Get, func(shown bool) {
+			ui.DynamicOn(func() bool {
+				m.editorRev.Track()
+				return showKeySig.Get() && m.editorDrawer.ShowAPIKey
+			}, func(shown bool) {
 				eyeLabel := i18n.T("t_agents_form_show_key")
 				if shown {
 					eyeLabel = i18n.T("t_agents_form_hide_key")
 				}
 				uikit.RenderToggleChip(p, "toggle-key", eyeLabel, shown, func() {
-					m.editorDrawer.ShowAPIKey = !m.editorDrawer.ShowAPIKey
-					showKeySig.Set(m.editorDrawer.ShowAPIKey)
+					next := !(showKeySig.Get() && m.editorDrawer.ShowAPIKey)
+					m.editorDrawer.ShowAPIKey = next
+					showKeySig.Set(next)
 					uikit.MarkScopedUpdate()
 				})
 			})
 		})
 		ui.Box().Style(style.Width(style.Fill)).Direction(ui.LeftToRight).Children(func() {
 			renderStyledInputSigPassword(p, "ed-apikey", apiKeySig, i18n.T("t_agents_form_api_key_placeholder"), i18n.T("t_agents_form_api_key_aria"), func() bool {
-				return !showKeySig.Get()
+				m.editorRev.Track()
+				return !(showKeySig.Get() && m.editorDrawer.ShowAPIKey)
 			})
 		})
 	})
@@ -807,6 +898,7 @@ func (m *Module) renderEditorVisualBasicSection(p uikit.Palette, ag registry.Dis
 		m.editorRev.Track()
 		lowURL := strings.ToLower(strings.TrimSpace(m.editorDrawer.BaseURL))
 		return editorBasicToolsKey{
+			wire: m.editorDrawer.WireAPI, online: m.editorTools.UseOnlineCatalog,
 			contextKey:   ag.Key,
 			pickerOpen:   m.editorTools.PickerOpen,
 			fetching:     m.editorTools.FetchingModels,
@@ -816,18 +908,10 @@ func (m *Module) renderEditorVisualBasicSection(p uikit.Palette, ag registry.Dis
 			probeResPtr:  m.editorTools.ProbeResult,
 			ollamaActive: strings.HasPrefix(lowURL, "http://127.0.0.1:11434") || strings.HasPrefix(lowURL, "http://localhost:11434"),
 			lmsActive:    strings.HasPrefix(lowURL, "http://127.0.0.1:1234") || strings.HasPrefix(lowURL, "http://localhost:1234"),
+			privacyMask:  m.privacyMask(),
 		}
 	}, func(_ editorBasicToolsKey) {
-		m.renderEndpointToolbar(p, &m.editorTools, endpointToolTarget{
-			Scope:      "editor",
-			ContextKey: ag.Key,
-			Protocol:   ag.Spec.Protocol,
-			BaseURL:    &m.editorDrawer.BaseURL,
-			APIKey:     &m.editorDrawer.APIKey,
-			Model:      &m.editorDrawer.Model,
-			FastModel:  &m.editorDrawer.FastModel,
-			WireAPI:    &m.editorDrawer.WireAPI,
-		})
+		m.renderEndpointToolbar(p, &m.editorTools, m.editorEndpointTarget(ag))
 	})
 
 	// 4. 主模型 + 可选轻量模型
@@ -846,50 +930,42 @@ func (m *Module) renderEditorVisualBasicSection(p uikit.Palette, ag registry.Dis
 		})
 	})
 
-	// 5. 协议（Wire API）与认证方式（Auth Mode）直观选择芯片 + 新手白话说明 + 自由输入框
+	// 5. 协议（按官方 CLI 真实支持收口，单一协议 Agent 自动隐藏）与认证方式（紧凑芯片，零冗长说明）
+	wireOpts := registry.WireAPIOptionsForAgent(ag.Spec.ID)
 	ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Align(style.Start)).Children(func() {
-		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(6)).Children(func() {
-			uikit.RenderFieldLabel(p, i18n.T("t_agents_form_wire_api"), i18n.T("t_agents_form_wire_api_hint"))
-			ui.Text(i18n.T("t_agents_param_wire_api_guide")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary))
-			ui.DynamicOn(func() editorBasicChipsKey {
-				m.editorRev.Track()
-				return editorBasicChipsKey{agentKey: ag.Key, wireAPI: strings.ToLower(strings.TrimSpace(wireAPISig.Get()))}
-			}, func(ck editorBasicChipsKey) {
-				wireOpts := []struct{ val, label string }{
-					{"responses", "responses"},
-					{"chat", "chat"},
-					{"anthropic", "anthropic"},
-				}
-				ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
+		if len(wireOpts) > 0 {
+			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(6)).Children(func() {
+				uikit.RenderFieldLabel(p, i18n.T("t_agents_form_wire_api"), "")
+				ui.DynamicOn(func() editorBasicChipsKey {
+					m.editorRev.Track()
+					return editorBasicChipsKey{agentKey: ag.Key, wireAPI: strings.ToLower(strings.TrimSpace(wireAPISig.Get()))}
+				}, func(ck editorBasicChipsKey) {
 					ui.Row().Style(style.Gap(5), style.Wrap(true)).Children(func() {
 						for _, opt := range wireOpts {
 							o := opt
-							uikit.RenderToggleChip(p, "ed-wire-chip-"+o.val, o.label, ck.wireAPI == o.val, func() {
-								m.editorDrawer.WireAPI = o.val
-								wireAPISig.Set(o.val)
+							active := strings.EqualFold(ck.wireAPI, o.Value) ||
+								(o.Value == "chat_completions" && ck.wireAPI == "chat") ||
+								(o.Value == "messages" && ck.wireAPI == "anthropic")
+							uikit.RenderToggleChip(p, "ed-wire-chip-"+o.Value, o.Label, active, func() {
+								m.editorDrawer.WireAPI = o.Value
+								wireAPISig.Set(o.Value)
+								m.scheduleAutoFetchModels(&m.editorTools, m.editorEndpointTarget(ag), 0)
 								m.bumpEditor()
 							})
 						}
 					})
-					if desc := resolveParamOptionDoc("", "wire_api", ck.wireAPI); desc != "" {
-						renderParamOptionExplanationBar(p, desc)
-					}
 				})
 			})
-			ui.Box().Style(style.Width(style.Fill)).Direction(ui.LeftToRight).Children(func() {
-				renderStyledInputSig(p, "ed-wire", wireAPISig, "responses", i18n.T("t_agents_form_wire_api_aria"), false)
-			})
-		})
+		}
 
 		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(6)).Children(func() {
-			uikit.RenderFieldLabel(p, i18n.T("t_agents_form_auth_mode"), i18n.T("t_agents_form_auth_mode_hint"))
-			ui.Text(i18n.T("t_agents_param_auth_mode_guide")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary))
+			uikit.RenderFieldLabel(p, i18n.T("t_agents_form_auth_mode"), "")
 			ui.DynamicOn(func() editorBasicChipsKey {
 				m.editorRev.Track()
 				return editorBasicChipsKey{agentKey: ag.Key, authMode: strings.ToLower(strings.TrimSpace(authModeSig.Get()))}
 			}, func(ck editorBasicChipsKey) {
 				var authOpts []struct{ val, label string }
-				if strings.EqualFold(ag.Spec.ID, "codex") {
+				if strings.EqualFold(ag.Spec.ID, "codex") || strings.EqualFold(ag.Spec.ID, "codex_desktop") {
 					authOpts = []struct{ val, label string }{
 						{"api_key", i18n.T("t_agents_cfg_auth_api_key")},
 						{"chatgpt", i18n.T("t_agents_auth_badge_chatgpt_oauth")},
@@ -902,31 +978,232 @@ func (m *Module) renderEditorVisualBasicSection(p uikit.Palette, ag registry.Dis
 						{"none", i18n.T("t_agents_cfg_auth_none")},
 					}
 				}
-				ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
-					ui.Row().Style(style.Gap(5), style.Wrap(true)).Children(func() {
-						for _, opt := range authOpts {
-							o := opt
-							active := ck.authMode == o.val || (o.val == "api_key" && (ck.authMode == "api-key" || ck.authMode == "apikey"))
-							uikit.RenderToggleChip(p, "ed-auth-chip-"+o.val, o.label, active, func() {
-								m.editorDrawer.AuthMode = o.val
-								m.editorDrawer.AuthEdited = true
-								authModeSig.Set(o.val)
-								if strings.EqualFold(ag.Spec.ID, "codex") && o.val != "api_key" {
-									m.editorDrawer.APIKey = ""
-									apiKeySig.Set("")
-								}
+				ui.Row().Style(style.Gap(5), style.Wrap(true)).Children(func() {
+					for _, opt := range authOpts {
+						o := opt
+						active := ck.authMode == o.val || (o.val == "api_key" && (ck.authMode == "api-key" || ck.authMode == "apikey"))
+						uikit.RenderToggleChip(p, "ed-auth-chip-"+o.val, o.label, active, func() {
+							m.editorDrawer.ShowAPIKey = false
+							m.editorDrawer.AuthMode = o.val
+							m.editorDrawer.AuthEdited = true
+							authModeSig.Set(o.val)
+							if (strings.EqualFold(ag.Spec.ID, "codex") || strings.EqualFold(ag.Spec.ID, "codex_desktop")) && o.val != "api_key" {
+								m.editorDrawer.ShowAPIKey = false
+								m.editorDrawer.APIKey = ""
+								apiKeySig.Set("")
+								m.editorTools.CredBaseURL = ""
+								m.clearEndpointToolsResults(&m.editorTools)
+							}
+							m.bumpEditor()
+						})
+					}
+				})
+			})
+		})
+	})
+
+	// 6. 自动压缩阈值设置与推荐预设挡位（按驱动能力注册表按需渲染，三态高光 + 一键还原）
+	m.renderEditorAutoCompactCard(p, ag, compactSig)
+}
+
+func (m *Module) renderEditorAutoCompactCard(p uikit.Palette, ag registry.DiscoveredAgent, compactSig *ui.Signal[string]) {
+	spec, ok := registry.LookupAutoCompactSpec(ag.Spec.ID)
+	if !ok || !spec.Supported {
+		return
+	}
+
+	evalVisualState := func(curRaw, initRaw string) (dirty, nonDefault, invalid bool, valErr error, cliffWarn bool) {
+		curTrim := strings.TrimSpace(curRaw)
+		initTrim := strings.TrimSpace(initRaw)
+		dirty = curTrim != initTrim
+		nonDefault = curTrim != ""
+		if curTrim != "" {
+			if _, err := registry.NormalizeAutoCompactValue(spec, curTrim); err != nil {
+				invalid = true
+				valErr = err
+			} else {
+				cliffWarn = registry.AutoCompactCacheCliffWarning(spec, curTrim)
+			}
+		}
+		return
+	}
+
+	storageBadge := func(envKind envscan.Kind) string {
+		if spec.StorageKind == contract.AutoCompactStorageEnv {
+			if envKind == envscan.KindWindows || envKind == "" {
+				return i18n.T("t_agents_compact_storage_win_env")
+			}
+			return i18n.T("t_agents_compact_storage_shell_rc")
+		}
+		return i18n.T("t_agents_compact_storage_config")
+	}
+
+	ui.Row().Key("ed-autocompact-card").Style(
+		style.Width(style.Fill),
+		style.Radius(10),
+		style.Overflow(style.Clip),
+		style.BorderWidth(1),
+		style.Background(func() style.Color {
+			m.editorRev.Track()
+			dirty, nonDefault, invalid, _, _ := evalVisualState(compactSig.Get(), m.editorDrawer.SavedAutoCompact)
+			switch {
+			case invalid:
+				return p.DangerSoft
+			case dirty:
+				return p.WarningSoft
+			case nonDefault:
+				return p.AccentSoft
+			default:
+				return p.Card
+			}
+		}),
+		style.BorderColor(func() style.Color {
+			m.editorRev.Track()
+			dirty, nonDefault, invalid, _, _ := evalVisualState(compactSig.Get(), m.editorDrawer.SavedAutoCompact)
+			switch {
+			case invalid:
+				return p.Danger.Alpha(0.42)
+			case dirty:
+				return p.Warning.Alpha(0.42)
+			case nonDefault:
+				return p.AccentBorder
+			default:
+				return p.Border
+			}
+		}),
+	).Children(func() {
+		// 左侧 3px 三态能量竖条（错误红 / 待保存琥珀 / 已启用主题蓝 / 默认透明）
+		ui.Box().Style(
+			style.Width(3),
+			style.Height(style.Fill),
+			style.NoShrink(true),
+			style.Background(func() style.Color {
+				m.editorRev.Track()
+				dirty, nonDefault, invalid, _, _ := evalVisualState(compactSig.Get(), m.editorDrawer.SavedAutoCompact)
+				switch {
+				case invalid:
+					return p.Danger
+				case dirty:
+					return p.Warning
+				case nonDefault:
+					return p.Accent
+				default:
+					return style.Color{}
+				}
+			}),
+		)
+
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Padding(10, 12), style.Gap(8)).Children(func() {
+			// 顶部状态栏 + 预设推荐挡位（细粒度动态更新，不触碰下方输入框焦点）
+			ui.DynamicOn(func() editorAutoCompactKey {
+				m.editorRev.Track()
+				return editorAutoCompactKey{
+					agentKey: ag.Key,
+					envKind:  ag.Env.Kind,
+					current:  strings.TrimSpace(compactSig.Get()),
+					initial:  strings.TrimSpace(m.editorDrawer.SavedAutoCompact),
+				}
+			}, func(ck editorAutoCompactKey) {
+				dirty, nonDefault, invalid, _, _ := evalVisualState(ck.current, ck.initial)
+				ui.Column().Style(style.Width(style.Fill), style.Gap(7)).Children(func() {
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+						ui.Icon(uikit.IconLayers).Style(uikit.SizeAttr(14, 14), style.TextColor(p.Accent), style.NoShrink(true))
+						ui.Text(i18n.T("t_agents_compact_title")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
+						ui.Box().Style(
+							style.Padding(1.5, 6), style.Radius(5), style.Background(p.SurfaceSub),
+							style.BorderWidth(1), style.BorderColor(p.Divider), style.NoShrink(true),
+						).Direction(ui.LeftToRight).Children(func() {
+							ui.Text(spec.KeyName).Style(
+								style.FontSize(p.FS(10)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())),
+								style.TextColor(p.TextSecondary), style.SingleLine(true),
+							)
+						})
+						uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, storageBadge(ck.envKind))
+						ui.Spacer()
+						if invalid {
+							uikit.RenderBadge(p, p.Danger.Alpha(0.18), p.Danger, i18n.T("t_agents_compact_state_invalid"))
+						}
+						switch {
+						case dirty:
+							uikit.RenderPillButton(p, "ed-compact-revert", uikit.IconRefresh, i18n.T("t_agents_compact_pending_revert"), false, func() {
+								initVal := m.editorDrawer.SavedAutoCompact
+								m.editorDrawer.AutoCompactThreshold = initVal
+								m.editorDrawer.AutoCompactEdited = true
+								compactSig.Set(initVal)
+								m.bumpEditor()
+							})
+						case !invalid && nonDefault:
+							uikit.RenderBadge(p, p.Card, p.Accent, i18n.Tf("t_agents_compact_state_custom", i18n.Args{"value": ck.current}))
+						case !invalid:
+							uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.T(spec.DefaultLabelKey))
+						}
+					})
+
+					// 推荐预设挡位芯片行
+					var activeHint string
+					ui.Row().Style(style.Width(style.Fill), style.Gap(5), style.Wrap(true), style.Align(style.Center)).Children(func() {
+						ui.Text(i18n.T("t_agents_compact_presets_label")).Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.NoShrink(true))
+						for _, pre := range spec.Presets {
+							preCopy := pre
+							active := registry.AutoCompactPresetMatches(spec, ck.current, preCopy.Value)
+							if active && preCopy.HintKey != "" {
+								activeHint = i18n.T(preCopy.HintKey)
+							}
+							lbl := i18n.T(preCopy.LabelKey)
+							if preCopy.Recommended {
+								lbl = i18n.Tf("t_agents_compact_preset_rec_fmt", i18n.Args{"label": lbl})
+							}
+							uikit.RenderToggleChip(p, "ed-compact-pre-"+preCopy.ID, lbl, active, func() {
+								m.editorDrawer.AutoCompactThreshold = preCopy.Value
+								m.editorDrawer.AutoCompactEdited = true
+								compactSig.Set(preCopy.Value)
 								m.bumpEditor()
 							})
 						}
 					})
-					if desc := resolveParamOptionDoc("", "auth_mode", ck.authMode); desc != "" {
-						renderParamOptionExplanationBar(p, desc)
+					if activeHint != "" {
+						ui.Text(activeHint).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted))
 					}
 				})
 			})
-			ui.Box().Style(style.Width(style.Fill)).Direction(ui.LeftToRight).Children(func() {
-				renderStyledInputSig(p, "ed-auth", authModeSig, "api-key", i18n.T("t_agents_form_auth_mode_aria"), false)
+
+			// 自定义输入框与恢复默认按钮（位于稳定外层作用域，输入过程永不失焦）
+			ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+				ui.Box().Style(style.Grow(1), style.MinWidth(0)).Direction(ui.LeftToRight).Children(func() {
+					renderStyledInputSig(p, "ed-autocompact", compactSig, spec.Placeholder, i18n.T("t_agents_compact_input_aria"), false)
+				})
+				ui.Show(func() bool { return strings.TrimSpace(compactSig.Get()) != "" }, func() {
+					uikit.RenderPillButton(p, "ed-compact-clear", uikit.IconRefresh, i18n.T("t_agents_compact_reset_default"), false, func() {
+						m.editorDrawer.AutoCompactThreshold = ""
+						m.editorDrawer.AutoCompactEdited = true
+						compactSig.Set("")
+						m.bumpEditor()
+					})
+				})
 			})
+
+			// 内联格式错误或缓存断崖风险提示
+			ui.DynamicOn(func() string {
+				m.editorRev.Track()
+				return strings.TrimSpace(compactSig.Get())
+			}, func(cur string) {
+				_, _, invalid, valErr, cliffWarn := evalVisualState(cur, m.editorDrawer.SavedAutoCompact)
+				if invalid && valErr != nil {
+					ui.Row().Style(style.Width(style.Fill), style.Gap(5), style.Align(style.Center)).Children(func() {
+						ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(12.5, 12.5), style.TextColor(p.Danger), style.NoShrink(true))
+						ui.Text(i18n.FormatError(valErr)).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.Danger), style.Grow(1))
+					})
+				} else if cliffWarn {
+					ui.Row().Style(style.Width(style.Fill), style.Gap(5), style.Align(style.Center)).Children(func() {
+						ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(12.5, 12.5), style.TextColor(p.Warning), style.NoShrink(true))
+						ui.Text(i18n.T("t_agents_compact_cliff_warn")).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.Warning), style.Grow(1))
+					})
+				}
+			})
+
+			if spec.NoteKey != "" {
+				ui.Text(i18n.T(spec.NoteKey)).Style(style.FontSize(p.FS(10)), style.TextColor(p.TextMuted))
+			}
 		})
 	})
 }
@@ -1001,8 +1278,6 @@ func (m *Module) renderEditorVisualParamsSection(p uikit.Palette, ag registry.Di
 			})
 		})
 
-		ui.Text(i18n.T("t_agents_cfg_params_hint")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted))
-
 		// 未保存参数编辑提示横幅
 		ui.Show(func() bool {
 			m.editorRev.Track()
@@ -1039,6 +1314,7 @@ func (m *Module) renderEditorVisualParamsSection(p uikit.Palette, ag registry.Di
 			filter:          strings.ToLower(strings.TrimSpace(filterSig.Get())),
 			paramsStructRev: m.editorDrawer.ParamsStructRev,
 			bufVersion:      externalVer,
+			privacyMask:     m.privacyMask(),
 		}
 	}, func(pk editorParamsListKey) {
 		sections := m.editorDrawer.cachedVisualParamSections()
@@ -1068,36 +1344,32 @@ func (m *Module) renderEditorVisualParamsSection(p uikit.Palette, ag registry.Di
 				isRoot := secTitle == ""
 				if isRoot {
 					secTitle = i18n.T("t_agents_cfg_params_root_section")
-				} else if effectiveOutlineFormat(m.editorDrawer.LoadedFormat, m.editorDrawer.currentRawContent()) == formats.FormatTOML {
-					secTitle = "[" + secTitle + "]"
+				} else {
+					secTitle = m.maskFreeText(m.maskPath(secTitle))
+					if effectiveOutlineFormat(m.editorDrawer.LoadedFormat, m.editorDrawer.currentRawContent()) == formats.FormatTOML {
+						secTitle = "[" + secTitle + "]"
+					}
 				}
-
-				secDoc := resolveSectionDoc(secCopy.Name)
 
 				ui.Column().Key(fmt.Sprintf("ed-psec-%d-%s", secIdx, secCopy.Name)).Style(
 					style.Width(style.Fill), style.Padding(12, 14), style.Gap(9), style.Radius(10),
 					style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Border),
 				).Children(func() {
-					ui.Column().Style(style.Width(style.Fill), style.Gap(3)).Children(func() {
-						ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(7), style.Wrap(true)).Children(func() {
-							titleEl := ui.Text(secTitle).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.SingleLine(true))
-							if !isRoot {
-								titleEl.Style(style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoFW(700)))).Direction(ui.LeftToRight)
-							}
-							uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, fmt.Sprintf("%d", len(secCopy.Items)))
-							if secCopy.Line > 0 {
-								uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, fmt.Sprintf("L%d", secCopy.Line))
-							}
-							ui.Spacer()
-							if secCopy.Line > 0 {
-								targetLine := secCopy.Line
-								uikit.RenderPillButton(p, fmt.Sprintf("ed-psec-jump-%d", secIdx), uikit.IconCode, i18n.T("t_agents_cfg_params_goto_raw"), false, func() {
-									m.jumpEditorToLine(targetLine, "", p.AccentSoft)
-								})
-							}
-						})
-						if secDoc.Description != "" {
-							ui.Text(secDoc.Description).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary))
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(7), style.Wrap(true)).Children(func() {
+						titleEl := ui.Text(secTitle).Style(style.FontSize(p.FS(12.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.SingleLine(true))
+						if !isRoot {
+							titleEl.Style(style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoFW(700)))).Direction(ui.LeftToRight)
+						}
+						uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, fmt.Sprintf("%d", len(secCopy.Items)))
+						if secCopy.Line > 0 {
+							uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, fmt.Sprintf("L%d", secCopy.Line))
+						}
+						ui.Spacer()
+						if secCopy.Line > 0 {
+							targetLine := secCopy.Line
+							uikit.RenderPillButton(p, fmt.Sprintf("ed-psec-jump-%d", secIdx), uikit.IconCode, i18n.T("t_agents_cfg_params_goto_raw"), false, func() {
+								m.jumpEditorToLine(targetLine, "", p.AccentSoft)
+							})
 						}
 					})
 
@@ -1137,18 +1409,6 @@ func filterVisualParamSections(sections []visualParamSection, q string) []visual
 	return out
 }
 
-func renderParamOptionExplanationBar(p uikit.Palette, desc string) {
-	ui.Row().Style(
-		style.Width(style.Fill), style.Padding(5, 9), style.Radius(7), style.Gap(6), style.Align(style.Center),
-		style.Background(p.AccentSoft), style.BorderWidth(1), style.BorderColor(p.AccentBorder),
-	).Children(func() {
-		ui.Icon(uikit.IconInfo).Style(uikit.SizeAttr(12, 12), style.TextColor(p.Accent), style.NoShrink(true))
-		ui.Text(i18n.Tf("t_agents_param_current_option", i18n.Args{"desc": desc})).Style(
-			style.FontSize(p.FS(11)), style.TextColor(p.Text), style.Grow(1),
-		)
-	})
-}
-
 func (m *Module) renderVisualParamRow(p uikit.Palette, item visualParamItem) {
 	itemCopy := item
 	doc := resolveParamDoc(itemCopy.Section, itemCopy.Key, itemCopy.Kind)
@@ -1157,7 +1417,7 @@ func (m *Module) renderVisualParamRow(p uikit.Palette, item visualParamItem) {
 		style.Width(style.Fill), style.Padding(9, 11), style.Gap(6), style.Radius(8),
 		style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Divider),
 	).Children(func() {
-		// 1. 顶部：通俗中文/多语言名称（粗体）+ 原始键名等宽微标签 + 跳转源码行按钮
+		// 1. 顶部：参数名称 + 原始键名等宽微标签 + 跳转源码行按钮
 		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
 			ui.Text(doc.Title).Style(
 				style.FontSize(p.FS(12.2)), style.FontWeight(style.Weight(p.FW(600))),
@@ -1181,14 +1441,7 @@ func (m *Module) renderVisualParamRow(p uikit.Palette, item visualParamItem) {
 			}
 		})
 
-		// 2. 通俗白话解释（一句读懂用途）
-		if doc.Description != "" {
-			ui.Text(doc.Description).Style(
-				style.FontSize(p.FS(11.2)), style.TextColor(p.TextSecondary),
-			)
-		}
-
-		// 3. 参数交互控件（布尔开关 / 枚举芯片+当前项含义条 / 数值与文本输入框）
+		// 2. 参数交互控件（布尔开关 / 枚举芯片 / 数值与文本输入框）
 		switch itemCopy.Kind {
 		case "bool":
 			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
@@ -1204,17 +1457,12 @@ func (m *Module) renderVisualParamRow(p uikit.Palette, item visualParamItem) {
 				})
 			})
 		case "enum":
-			ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
-				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
-					for _, opt := range itemCopy.Options {
-						o := opt
-						uikit.RenderToggleChip(p, "vp-opt-"+itemCopy.ID+"-"+o, o, strings.EqualFold(itemCopy.StrVal, o), func() {
-							m.applyVisualParamEdit(itemCopy, o, true)
-						})
-					}
-				})
-				if optDesc := resolveParamOptionDoc(itemCopy.Section, itemCopy.Key, itemCopy.StrVal); optDesc != "" {
-					renderParamOptionExplanationBar(p, optDesc)
+			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+				for _, opt := range itemCopy.Options {
+					o := opt
+					uikit.RenderToggleChip(p, "vp-opt-"+itemCopy.ID+"-"+o, o, strings.EqualFold(itemCopy.StrVal, o), func() {
+						m.applyVisualParamEdit(itemCopy, o, true)
+					})
 				}
 			})
 		default:
@@ -1225,8 +1473,27 @@ func (m *Module) renderVisualParamRow(p uikit.Palette, item visualParamItem) {
 			valSig := uikit.BindString(&draft, func(v string) {
 				m.applyVisualParamEdit(itemCopy, v, false)
 			})
+			isSensitiveKey := itemCopy.Sensitive || privacy.IsSensitiveKeyName(itemCopy.Key)
+			isIdentKey := privacy.IsIdentityKeyName(itemCopy.Key)
+			isEpKey := privacy.IsEndpointKeyName(itemCopy.Key)
 			ui.Box().Style(style.Width(style.Fill), style.MinWidth(180)).Direction(ui.LeftToRight).Children(func() {
-				renderStyledInputSig(p, "vp-in-"+itemCopy.ID, valSig, itemCopy.Key, doc.Title, false)
+				renderStyledInputSigPassword(p, "vp-in-"+itemCopy.ID, valSig, itemCopy.Key, doc.Title, func() bool {
+					m.editorRev.Track()
+					if !m.privacyMask() {
+						return false
+					}
+					v := strings.TrimSpace(valSig.Get())
+					if v == "" {
+						return false
+					}
+					if isSensitiveKey || isIdentKey {
+						return true
+					}
+					if isEpKey && privacy.IsPrivateEndpoint(v) {
+						return true
+					}
+					return privacy.MaskPath(v) != v || privacy.MaskFreeText(v) != v
+				})
 			})
 		}
 	})
@@ -1242,6 +1509,7 @@ type editorProfilesAccountsKey struct {
 	accountCount  int
 	oauthActive   bool
 	oauthAccount  string
+	privacyMask   bool
 }
 
 func (m *Module) renderEditorVisualProfilesAccountsSection(p uikit.Palette, ag registry.DiscoveredAgent) {
@@ -1265,6 +1533,7 @@ func (m *Module) renderEditorVisualProfilesAccountsSection(p uikit.Palette, ag r
 			accountCount:  len(m.savedAccountsForAgent(curAg.Spec.ID, curAg.Env.ID)),
 			oauthActive:   oaActive,
 			oauthAccount:  oaAcc,
+			privacyMask:   m.privacyMask(),
 		}
 	}, func(_ editorProfilesAccountsKey) {
 		curAg, _, ok := m.findAgentByKey(ag.Key)
@@ -1332,7 +1601,7 @@ func (m *Module) renderEditorOAuthAccountCard(p uikit.Palette, ag registry.Disco
 			if oa.SourcePath != "" {
 				ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
 					ui.Text(i18n.T("t_agents_oauth_cred_file")).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted), style.NoShrink(true))
-					ui.Text(oa.SourcePath).Style(style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
+					ui.Text(m.maskPath(oa.SourcePath)).Style(style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
 					uikit.RenderCopyPillButton(p, "ed-oa-path", i18n.T("t_common_copy"), i18n.T("t_agents_copy_cred_path"), oa.SourcePath, m.copyTextToClipboard)
 				})
 			}
@@ -1346,7 +1615,7 @@ func (m *Module) renderEditorOAuthAccountCard(p uikit.Palette, ag registry.Disco
 					active := m.isSavedAccountCurrentlyActive(accCopy)
 					lbl := m.formatAccountDisplay(accCopy.Account)
 					if accCopy.Note != "" {
-						lbl = accCopy.Note + " (" + uikit.TruncateText(lbl, 16) + ")"
+						lbl = m.maskFreeText(accCopy.Note) + " (" + uikit.TruncateText(lbl, 16) + ")"
 					}
 					uikit.RenderToggleChip(p, "ed-sw-"+accCopy.ID, lbl, active, func() {
 						if !active {
@@ -1366,6 +1635,7 @@ type editorGatewaySectionKey struct {
 	gatewayMode string
 	ruleCount   int
 	listRev     uint64
+	privacyMask bool
 }
 
 func (m *Module) renderEditorVisualGatewaySection(p uikit.Palette, ag registry.DiscoveredAgent) {
@@ -1382,6 +1652,7 @@ func (m *Module) renderEditorVisualGatewaySection(p uikit.Palette, ag registry.D
 			gatewayMode: string(m.gatewayModeForAgent(curAg)),
 			ruleCount:   len(m.agentGatewayModelMap(curAg)),
 			listRev:     m.listRev.Peek(),
+			privacyMask: m.privacyMask(),
 		}
 	}, func(gk editorGatewaySectionKey) {
 		curAg, _, ok := m.findAgentByKey(ag.Key)
@@ -1566,7 +1837,15 @@ func (m *Module) renderEditorRawWorkspace(p uikit.Palette, winSize ui.Reader[ui.
 		})
 		return
 	}
+	privacyOn := m.privacyMask() && !m.editorDrawer.RevealRawForEdit
+	displaySt := st
+	if privacyOn {
+		if red := m.editorDrawer.ensureRedactedCodeEditor(); red != nil {
+			displaySt = red
+		}
+	}
 	st.SoftWrap = m.editorDrawer.SoftWrap
+	displaySt.SoftWrap = m.editorDrawer.SoftWrap
 	wrapSig := ui.NewSignal(m.editorDrawer.SoftWrap)
 	diffViewer := m.editorDrawer.DiffViewer
 
@@ -1580,7 +1859,7 @@ func (m *Module) renderEditorRawWorkspace(p uikit.Palette, winSize ui.Reader[ui.
 	rawSnapSig := ui.NewSignal(rawEditorSnapshot{
 		bufVer:    st.Buffer.Version(),
 		modified:  st.Buffer.Modified(),
-		lineCount: st.Buffer.LineCount(),
+		lineCount: displaySt.Buffer.LineCount(),
 	})
 
 	ui.Row().Key("ed-raw-split").Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Align(style.Stretch)).Children(func() {
@@ -1613,6 +1892,7 @@ func (m *Module) renderEditorRawWorkspace(p uikit.Palette, winSize ui.Reader[ui.
 						origLen:       len(m.editorDrawer.OriginalText),
 						activeTOCID:   m.editorDrawer.ActiveTOCID,
 						activeTOCLine: m.editorDrawer.ActiveTOCLine,
+						privacyMask:   m.privacyMask(),
 					}
 				}, func(rk editorRawTOCKey) {
 					entries := m.editorDrawer.cachedOutlineEntries()
@@ -1657,7 +1937,8 @@ func (m *Module) renderEditorRawWorkspace(p uikit.Palette, winSize ui.Reader[ui.
 								fg = p.Accent
 								fw = 700
 							}
-							btn := ui.ButtonBase().Key("ed-rtoc-" + eCopy.ID).Style(attrs...).Label(fmt.Sprintf("%s L%d", eCopy.Label, eCopy.Line))
+							tocLabel := m.maskFreeText(m.maskPath(eCopy.Label))
+							btn := ui.ButtonBase().Key("ed-rtoc-" + eCopy.ID).Style(attrs...).Label(fmt.Sprintf("%s L%d", tocLabel, eCopy.Line))
 							btn.Children(func() {
 								if active {
 									ui.Box().Key("ed-rtoc-ind").Style(
@@ -1665,7 +1946,7 @@ func (m *Module) renderEditorRawWorkspace(p uikit.Palette, winSize ui.Reader[ui.
 										uikit.TabIndicatorMotion("agent-cfg-raw-toc"),
 									)
 								}
-								ui.Text(eCopy.Label).Style(
+								ui.Text(tocLabel).Style(
 									style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoFW(fw))),
 									style.TextColor(fg), style.Grow(1), style.MinWidth(0), style.SingleLine(true),
 								).Direction(ui.LeftToRight)
@@ -1692,20 +1973,26 @@ func (m *Module) renderEditorRawWorkspace(p uikit.Palette, winSize ui.Reader[ui.
 					uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_agents_raw_modified"))
 				})
 				ui.Spacer()
-				uikit.RenderPillButton(p, "ed-pretty", uikit.IconSparkle, i18n.T("t_agents_raw_format"), false, func() {
-					if formatted, err := formats.PrettyFormat(m.editorDrawer.LoadedFormat, st.Buffer.String()); err != nil {
-						m.editorDrawer.ValidationErr = i18n.FormatError(err)
-					} else {
-						st.Buffer.Set(formatted)
-						m.editorDrawer.ValidationErr = ""
-					}
-					m.bumpEditor()
-				})
+				if !privacyOn {
+					uikit.RenderPillButton(p, "ed-pretty", uikit.IconSparkle, i18n.T("t_agents_raw_format"), false, func() {
+						if formatted, err := formats.PrettyFormat(m.editorDrawer.LoadedFormat, st.Buffer.String()); err != nil {
+							m.editorDrawer.ValidationErr = i18n.FormatError(err)
+						} else {
+							st.Buffer.Set(formatted)
+							m.editorDrawer.ValidationErr = ""
+						}
+						m.bumpEditor()
+					})
+				}
 				ui.DynamicOn(wrapSig.Get, func(wrap bool) {
 					uikit.RenderToggleChip(p, "ed-wrap", i18n.T("t_agents_raw_soft_wrap"), wrap, func() {
 						m.editorDrawer.SoftWrap = !m.editorDrawer.SoftWrap
 						st.SoftWrap = m.editorDrawer.SoftWrap
 						st.Refresh()
+						if displaySt != st {
+							displaySt.SoftWrap = m.editorDrawer.SoftWrap
+							displaySt.Refresh()
+						}
 						if diffViewer != nil {
 							diffViewer.Wrap = m.editorDrawer.SoftWrap
 							diffViewer.Refresh()
@@ -1724,8 +2011,39 @@ func (m *Module) renderEditorRawWorkspace(p uikit.Palette, winSize ui.Reader[ui.
 					})
 				})
 			})
-			uikit.RenderEditorWithMinimap(st, p, uikit.EditorMinimapOptions{
-				Key:        "agents-raw-ed",
+			if privacyOn {
+				ui.Row().Style(
+					style.Width(style.Fill), style.Padding(6, 14), style.Gap(8), style.Align(style.Center),
+					style.Background(p.AccentSoft.Alpha(0.75)), style.BorderColor(p.AccentBorder.Alpha(0.55)),
+					style.BorderWidth(0, 0, 1, 0), style.NoShrink(true),
+				).Children(func() {
+					ui.Icon(uikit.IconEyeOff).Style(uikit.SizeAttr(13, 13), style.TextColor(p.Accent), style.NoShrink(true))
+					ui.Text(i18n.T("t_privacy_raw_readonly_notice")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Text), style.Grow(1))
+					uikit.RenderPillButton(p, "ed-raw-reveal-edit", uikit.IconEye, i18n.T("t_privacy_action_reveal_edit"), true, func() {
+						m.editorDrawer.RevealRawForEdit = true
+						m.editorRev.Bump()
+					})
+				})
+			} else if m.privacyMask() && m.editorDrawer.RevealRawForEdit {
+				ui.Row().Style(
+					style.Width(style.Fill), style.Padding(6, 14), style.Gap(8), style.Align(style.Center),
+					style.Background(p.WarningSoft.Alpha(0.75)), style.BorderColor(p.Warning.Alpha(0.45)),
+					style.BorderWidth(0, 0, 1, 0), style.NoShrink(true),
+				).Children(func() {
+					ui.Icon(uikit.IconEye).Style(uikit.SizeAttr(13, 13), style.TextColor(p.Warning), style.NoShrink(true))
+					ui.Text(i18n.T("t_privacy_toast_off_desc")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Text), style.Grow(1))
+					uikit.RenderPillButton(p, "ed-raw-relock", uikit.IconEyeOff, i18n.T("t_privacy_btn_on"), false, func() {
+						m.editorDrawer.RevealRawForEdit = false
+						m.editorRev.Bump()
+					})
+				})
+			}
+			edKey := "agents-raw-ed"
+			if privacyOn {
+				edKey = "agents-raw-ed-redacted"
+			}
+			uikit.RenderEditorWithMinimap(displaySt, p, uikit.EditorMinimapOptions{
+				Key:        edKey,
 				CursorLine: func() int { return rawSnapSig.Peek().line },
 			})
 			ui.Row().Style(style.Padding(4, 14), style.Gap(12), style.Background(p.StatusBar), style.Align(style.Center), style.NoShrink(true)).Children(func() {
@@ -1749,11 +2067,14 @@ func (m *Module) renderEditorRawWorkspace(p uikit.Palette, winSize ui.Reader[ui.
 
 	// 单一 Watch 订阅编辑器变更，避免在多个视图绑定中重复调用 st.ensure()/notifyChanges() 触发 OwnedWrites
 	ui.Watch(func() rawEditorSnapshot {
-		pos := st.CursorPos()
+		pos := displaySt.CursorPos()
+		if displaySt != st {
+			_ = st.CursorPos()
+		}
 		return rawEditorSnapshot{
 			bufVer:    st.Buffer.Version(),
 			modified:  st.Buffer.Modified(),
-			lineCount: st.Buffer.LineCount(),
+			lineCount: displaySt.Buffer.LineCount(),
 			line:      pos.Line,
 			col:       pos.Col,
 		}
@@ -1773,24 +2094,36 @@ func (m *Module) renderEditorRawWorkspace(p uikit.Palette, winSize ui.Reader[ui.
 }
 
 func (m *Module) renderEditorDiffTab(p uikit.Palette) {
-	d := m.editorDrawer.DiffViewer
-	if d == nil {
+	rawDiff := m.editorDrawer.DiffViewer
+	if rawDiff == nil {
 		return
 	}
+	privacyOn := m.privacyMask() && !m.editorDrawer.RevealRawForEdit
+	d := rawDiff
+	if privacyOn {
+		if red := m.editorDrawer.ensureRedactedDiffViewer(); red != nil {
+			d = red
+		}
+	}
+	rawDiff.Wrap = m.editorDrawer.SoftWrap
 	d.Wrap = m.editorDrawer.SoftWrap
 	layoutSig := ui.NewSignal(d.Layout)
-	ui.Watch(func() uint64 {
-		_, _ = d.Stats()
-		return d.New.Version()
-	}, func(version, _ uint64) {
-		if version != m.editorDrawer.DraftBufferVersion {
-			m.syncEditorRawDraft()
-			m.editorRev.Bump()
-		}
-	})
+	if !privacyOn {
+		ui.Watch(func() uint64 {
+			_, _ = d.Stats()
+			return d.New.Version()
+		}, func(version, _ uint64) {
+			if version != m.editorDrawer.DraftBufferVersion {
+				m.syncEditorRawDraft()
+				m.editorRev.Bump()
+			}
+		})
+	}
 
 	ui.Show(func() bool {
-		return len(d.Hunks()) == 0 && !d.Comparing()
+		// 始终以真实未脱敏 Diff 判断是否存在变更，防止仅修改密钥时误报“无变更”
+		m.editorRev.Track()
+		return len(rawDiff.Hunks()) == 0 && !rawDiff.Comparing()
 	}, func() {
 		ui.Column().Style(style.Grow(1), style.Align(style.Center), style.Justify(style.Center), style.Gap(6)).Children(func() {
 			ui.Icon(uikit.IconDiff).Style(uikit.SizeAttr(24, 24), style.TextColor(p.TextMuted))
@@ -1798,28 +2131,60 @@ func (m *Module) renderEditorDiffTab(p uikit.Palette) {
 		})
 	}, func() {
 		ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill)).Children(func() {
+			if privacyOn {
+				ui.Row().Style(
+					style.Width(style.Fill), style.Padding(6, 12), style.Gap(8), style.Align(style.Center),
+					style.Background(p.AccentSoft.Alpha(0.75)), style.BorderColor(p.AccentBorder.Alpha(0.55)),
+					style.BorderWidth(0, 0, 1, 0), style.NoShrink(true),
+				).Children(func() {
+					ui.Icon(uikit.IconEyeOff).Style(uikit.SizeAttr(13, 13), style.TextColor(p.Accent), style.NoShrink(true))
+					ui.Text(i18n.T("t_privacy_raw_readonly_notice")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Text), style.Grow(1))
+					uikit.RenderPillButton(p, "ed-diff-reveal-edit", uikit.IconEye, i18n.T("t_privacy_action_reveal_edit"), true, func() {
+						m.editorDrawer.RevealRawForEdit = true
+						m.editorRev.Bump()
+					})
+				})
+			} else if m.privacyMask() && m.editorDrawer.RevealRawForEdit {
+				ui.Row().Style(
+					style.Width(style.Fill), style.Padding(6, 12), style.Gap(8), style.Align(style.Center),
+					style.Background(p.WarningSoft.Alpha(0.75)), style.BorderColor(p.Warning.Alpha(0.45)),
+					style.BorderWidth(0, 0, 1, 0), style.NoShrink(true),
+				).Children(func() {
+					ui.Icon(uikit.IconEye).Style(uikit.SizeAttr(13, 13), style.TextColor(p.Warning), style.NoShrink(true))
+					ui.Text(i18n.T("t_privacy_toast_off_desc")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Text), style.Grow(1))
+					uikit.RenderPillButton(p, "ed-diff-relock", uikit.IconEyeOff, i18n.T("t_privacy_btn_on"), false, func() {
+						m.editorDrawer.RevealRawForEdit = false
+						m.editorRev.Bump()
+					})
+				})
+			}
 			ui.DynamicOn(func() editor.DiffLayout {
 				return layoutSig.Get()
 			}, func(curLayout editor.DiffLayout) {
 				ui.Row().Unselectable().Style(
 					style.Width(style.Fill), style.NoShrink(true),
-					style.Padding(6, 12), style.Gap(6), style.Align(style.Center),
+					style.Padding(6, 12), style.Gap(6), style.Align(style.Center), style.Wrap(true),
 					style.Background(p.Card), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0),
 				).Children(func() {
 					ui.Spacer()
+					uikit.RenderDiffHunkNav(d, p, "ed-diff")
 					uikit.RenderToggleChip(p, "ed-diff-split", i18n.T("t_codews_ext_diff_split"), curLayout == editor.DiffSplit, func() {
+						rawDiff.Layout = editor.DiffSplit
 						d.Layout = editor.DiffSplit
 						layoutSig.Set(editor.DiffSplit)
 					})
 					uikit.RenderToggleChip(p, "ed-diff-unified", i18n.T("t_codews_ext_diff_unified"), curLayout == editor.DiffUnified, func() {
+						rawDiff.Layout = editor.DiffUnified
 						d.Layout = editor.DiffUnified
 						layoutSig.Set(editor.DiffUnified)
 					})
 				})
-				diffHost := ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill)).Direction(ui.LeftToRight)
-				uikit.AttachDiffFont(d, p, 0, diffHost)
-				diffHost.Children(func() {
-					editor.DiffView(d).Key(fmt.Sprintf("ed-diff-%d", curLayout)).Style(style.Grow(1), style.Width(style.Fill))
+				diffKeyPrefix := "ed-diff"
+				if privacyOn {
+					diffKeyPrefix = "ed-diff-redacted"
+				}
+				uikit.RenderDiffWithMinimap(d, p, uikit.DiffMinimapOptions{
+					Key: fmt.Sprintf("%s-%d", diffKeyPrefix, curLayout),
 				})
 			})
 		})
@@ -1960,6 +2325,7 @@ func (m *Module) renderEditorFooterRegion(p uikit.Palette) {
 			activeProfileName: m.editorDrawer.ActiveProfileName,
 			syncActiveProfile: m.editorDrawer.SyncActiveProfile,
 			upstreamChanged:   m.editorDrawer.UpstreamChanged,
+			privacyMask:       m.privacyMask(),
 		}
 	}, func(fk editorFooterKey) {
 		ag, _, _ := m.findAgentByKey(fk.agentKey)
@@ -2010,7 +2376,7 @@ func (m *Module) renderEditorFooterRegion(p uikit.Palette) {
 			}
 
 			if !fk.remoteMode && (fk.subTab == 0 || fk.subTab == 1) && fk.activeProfileID != "" && fk.upstreamChanged && !fk.syncActiveProfile {
-				shortName := uikit.TruncateText(fk.activeProfileName, 22)
+				shortName := uikit.TruncateText(m.maskFreeText(fk.activeProfileName), 22)
 				ui.Row().Style(
 					style.Width(style.Fill), style.Padding(6, 10), style.Radius(8), style.Gap(8), style.Align(style.Center), style.Wrap(true),
 					style.Background(p.WarningSoft), style.BorderWidth(1), style.BorderColor(p.Warning.Alpha(0.38)),
@@ -2044,7 +2410,7 @@ func (m *Module) renderEditorFooterRegion(p uikit.Palette) {
 					})
 				}
 				if !fk.remoteMode && (fk.subTab == 0 || fk.subTab == 1) && fk.activeProfileID != "" {
-					syncLbl := i18n.Tf("t_agents_editor_sync_profile", i18n.Args{"name": uikit.TruncateText(fk.activeProfileName, 20)})
+					syncLbl := i18n.Tf("t_agents_editor_sync_profile", i18n.Args{"name": uikit.TruncateText(m.maskFreeText(fk.activeProfileName), 20)})
 					btnAttrs := []style.Attr{
 						style.Height(26), style.Padding(0, 9), style.Radius(7), style.Align(style.Center), style.Gap(6),
 						style.Cursor(style.CursorPointer), style.NoShrink(true), style.BorderWidth(1),

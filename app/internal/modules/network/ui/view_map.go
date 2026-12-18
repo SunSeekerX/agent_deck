@@ -270,7 +270,7 @@ func (m *Module) renderRouteMapControlCard(p uikit.Palette, ms *routeMapState) {
 						}
 						if k.hasHops {
 							uikit.RenderPillButton(p, "nm-trace-copy", uikit.IconCopy, i18n.T("t_netmap_btn_copy_trace"), false, func() {
-								m.copyTextToClipboard(i18n.T("t_netmap_mode_trace"), netcheck.FormatRouteTraceReport(ms.TraceSession))
+								m.copyTextToClipboard(i18n.T("t_netmap_mode_trace"), m.maskReportText(netcheck.FormatRouteTraceReport(ms.TraceSession)))
 							})
 						}
 					})

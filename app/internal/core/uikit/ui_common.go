@@ -276,7 +276,7 @@ func RenderIconButton(p Palette, key string, icon *ui.SVG, tip string, active bo
 	} else {
 		attrs = append(attrs, style.BorderColor(style.Transparent), style.Hover(style.Background(p.SurfaceSub)))
 	}
-	btn := ui.ButtonBase().Key("ib-"+key).Style(attrs...).Label(tip)
+	btn := ui.ButtonBase().Key("ib-" + key).Style(attrs...).Label(tip)
 	col := p.TextSecondary
 	if active {
 		col = activeAccentFG(p)
@@ -315,7 +315,7 @@ func RenderPillButton(p Palette, key string, icon *ui.SVG, label string, active 
 			attrs = append(attrs, style.Shadow(style.BoxShadow{X: 0, Y: 1, Color: p.InnerGlow, Inset: true}))
 		}
 	}
-	btn := ui.ButtonBase().Key("pb-"+key).Style(attrs...).Label(label)
+	btn := ui.ButtonBase().Key("pb-" + key).Style(attrs...).Label(label)
 	fg := p.TextSecondary
 	if active {
 		fg = activeAccentFG(p)
@@ -432,6 +432,93 @@ func RenderStyledInput(p Palette, key string, val *string, placeholder, a11yLabe
 	return inp
 }
 
+// RenderStyledInputDynamicPassword 渲染支持响应式密码遮罩切换（零重建不丢焦点）的文本输入框。
+// 输入值由 BindString 写回。密码判定不能在外部更新时用旧信号反写表单。
+func RenderStyledInputDynamicPassword(p Palette, key string, val *string, placeholder, a11yLabel string, passwordFn func() bool) *ui.TextInputElement {
+	sig := BindString(val)
+	return RenderStyledInputSigDynamicPassword(p, key, sig, placeholder, a11yLabel, passwordFn)
+}
+
+// RenderStyledInputSigDynamicPassword 允许调用方传入已有文本信号（便于多个联动输入框互相订阅），
+// 输入变化时立即重新评估遮罩状态。
+func RenderStyledInputSigDynamicPassword(p Palette, key string, sig *ui.Signal[string], placeholder, a11yLabel string, passwordFn func() bool) *ui.TextInputElement {
+	var inp *ui.TextInputElement
+	box := ui.Row().Style(style.Width(style.Fill), style.MinHeight(32), style.Padding(4, 9), style.Align(style.Center))
+	StyleInputBox(box, p, false)
+	box.Children(func() {
+		inp = ui.TextInputBase(sig).Placeholder(placeholder).Password(func() bool {
+			_ = sig.Get()
+			return passwordFn()
+		})
+		inp.Key(key).Label(a11yLabel).Style(style.Grow(1), style.MinWidth(0), style.FontSize(p.FS(12.5)), style.TextColor(p.Text))
+	})
+	return inp
+}
+
+// RenderPrivacyToggleButton 渲染统一的带清晰文字标签隐私保护切换按钮（默认隐私开启态展示闭眼护隐，明文态给予柔和橙色提醒）。
+func RenderPrivacyToggleButton(p Palette, key string, active, compact bool, onToggle func()) ui.Element {
+	icon := IconEye
+	labelKey := "t_privacy_btn_off"
+	tipKey := "t_privacy_tip_off"
+	if compact {
+		labelKey = "t_privacy_pill_off"
+	}
+	if active {
+		icon = IconEyeOff
+		labelKey = "t_privacy_btn_on"
+		tipKey = "t_privacy_tip_on"
+		if compact {
+			labelKey = "t_privacy_pill_on"
+		}
+	}
+	label := i18n.T(labelKey)
+	tip := i18n.T(tipKey)
+
+	height := float32(28)
+	padX := float32(10)
+	radius := p.ControlRadius
+	iconSz := float32(13)
+	fontSz := float32(12)
+	if compact {
+		padX = 9
+		radius = 99
+		iconSz = 12.5
+		fontSz = 11.5
+	}
+
+	bg := p.WarningSoft
+	bd := p.Warning.Alpha(0.45)
+	fg := p.Warning
+	if active {
+		bg = p.AccentSoft
+		bd = p.AccentBorder.Alpha(0.55)
+		fg = activeAccentFG(p)
+	}
+
+	btn := ui.ButtonBase().Key("priv-"+key).Style(
+		style.MinHeight(height),
+		style.Padding(4, padX),
+		style.Radius(radius),
+		style.Align(style.Center),
+		style.Gap(5),
+		style.Cursor(style.CursorPointer),
+		style.NoShrink(true),
+		style.BorderWidth(1),
+		style.Background(bg),
+		style.BorderColor(bd),
+		style.Hover(style.Background(p.CardHover), style.BorderColor(p.BorderStrong)),
+		ControlMotion,
+	).Label(tip).Tooltip(tip)
+	btn.Children(func() {
+		ui.Icon(icon).Style(SizeAttr(iconSz, iconSz), style.TextColor(fg), style.NoShrink(true))
+		ui.Text(label).Style(style.FontSize(p.FS(fontSz)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(fg), style.SingleLine(true))
+	})
+	if onToggle != nil {
+		btn.OnClick(Action(onToggle))
+	}
+	return btn
+}
+
 // RenderToggleChip 渲染筛选栏使用的可切换圆角芯片
 func RenderToggleChip(p Palette, key, label string, active bool, onClick ...func()) ui.Element {
 	attrs := []style.Attr{
@@ -454,7 +541,7 @@ func RenderToggleChip(p Palette, key, label string, active bool, onClick ...func
 			style.Hover(style.Background(p.SurfaceSub), style.BorderColor(p.Border)),
 		)
 	}
-	btn := ui.ButtonBase().Key("chip-"+key).Style(attrs...).Label(label)
+	btn := ui.ButtonBase().Key("chip-" + key).Style(attrs...).Label(label)
 	fg := p.TextSecondary
 	if active {
 		fg = activeAccentFG(p)
@@ -663,37 +750,37 @@ func RenderBusyLoadingCard(p Palette, key, title, detail, cmdLine, metricsLine s
 	})
 }
 
-// AttachResponsiveWheelScroll 为纵向 ScrollView 绑定响应式快速滚轮加速，并可选将标题/工具栏等非滚区（forwarders）的滚轮透传到该 ScrollView：
-//   - 触控板精准滚动（Precise=true）保持原生 1:1 像素跟随，不干扰惯性手势；
-//   - 鼠标滚轮短时间内连续同向快速滚动时平滑加速（1.25× → 2.55×）并缩短缓动时长（90ms EaseOut），消除长列表在紧凑视口中发粘/不敏感的手感；
-//   - 滚动已触达顶/底边界时返回 false，自动把滚轮交还外层容器。
+// AttachResponsiveWheelScroll 为纵向滚动容器绑定 ScrollState，并交由 MyGo 原生 wheelScroll 引擎
+// 直接接管主滚区（引擎内同步读取实时 scrollY、自动跟踪滚动条拖拽/布局位移、原生支持虚拟列表与
+// 高精度滚轮，彻底避免应用层延迟状态机引起的反向回滚与嵌套列表劫持）；
+// 若传入 forwarders（如固定表头/工具栏），仅在非滚区安全转发纵向滚轮到目标容器。
 func AttachResponsiveWheelScroll(sv ui.Element, st *ui.ScrollState, forwarders ...ui.Element) *ui.ScrollState {
 	if st == nil {
 		st = ui.NewScrollState()
 	}
 	sv.TrackScroll(st)
-
-	handleWheel := newResponsiveWheelHandler(st)
-	sv.OnScroll(func(ev ui.ScrollEvent) bool {
-		return handleWheel(ev, false)
-	})
+	if len(forwarders) == 0 {
+		return st
+	}
+	handleForward := newWheelForwardHandler(st)
 	for _, f := range forwarders {
-		f.OnScroll(func(ev ui.ScrollEvent) bool {
-			return handleWheel(ev, true)
-		})
+		f.OnScroll(handleForward)
 	}
 	return st
 }
 
-func newResponsiveWheelHandler(st *ui.ScrollState) func(ev ui.ScrollEvent, fromForwarder bool) bool {
+// newWheelForwardHandler 仅用于非滚区（forwarders）把纵向滚轮转发到目标 ScrollState：
+// 直接按实时 st.Y() 即时步进，仅在同一帧（<40ms 且 st.Y() 尚未呈像刷新）合并连发增量，
+// 一旦外部滚动条/程序移动或反向滚动立即以当前 st.Y() 为基准，杜绝任何反向回滚。
+func newWheelForwardHandler(st *ui.ScrollState) func(ev ui.ScrollEvent) bool {
 	var (
-		lastAt   time.Time
-		lastDir  float32
-		streak   int
-		lastCurY float32
-		targetY  float32
+		hasPending bool
+		lastAt     time.Time
+		lastDir    float32
+		lastBaseY  float32
+		pendingY   float32
 	)
-	return func(ev ui.ScrollEvent, fromForwarder bool) bool {
+	return func(ev ui.ScrollEvent) bool {
 		if ev.DY == 0 || ev.Mods != 0 {
 			return false
 		}
@@ -701,87 +788,38 @@ func newResponsiveWheelHandler(st *ui.ScrollState) func(ev ui.ScrollEvent, fromF
 		if maxY <= 0.5 {
 			return false
 		}
-		if ev.Precise {
-			if !fromForwarder {
-				return false
-			}
-			nextY := curY + ev.DY
-			if nextY < 0 {
-				nextY = 0
-			} else if nextY > maxY {
-				nextY = maxY
-			}
-			if nextY == curY {
-				return false
-			}
-			lastAt = time.Time{}
-			streak = 0
-			lastCurY = nextY
-			targetY = nextY
-			st.ScrollTo(st.X(), nextY)
-			return true
-		}
-
 		dir := float32(1)
 		if ev.DY < 0 {
 			dir = -1
 		}
 		now := time.Now()
-		dt := now.Sub(lastAt)
-		externalMoved := false
-		if !lastAt.IsZero() && dir == lastDir {
-			const eps = float32(1.5)
-			if dir > 0 {
-				if curY < lastCurY-eps || curY > targetY+eps {
-					externalMoved = true
-				}
-			} else {
-				if curY > lastCurY+eps || curY < targetY-eps {
-					externalMoved = true
-				}
-			}
-			if !externalMoved && dt > 110*time.Millisecond {
-				diff := curY - targetY
-				if diff < 0 {
-					diff = -diff
-				}
-				if diff > eps {
-					externalMoved = true
-				}
-			}
+		baseY := curY
+		if hasPending && curY == lastBaseY && dir == lastDir && now.Sub(lastAt) < 40*time.Millisecond {
+			baseY = pendingY
 		}
-		if lastAt.IsZero() || dt > 220*time.Millisecond || dir != lastDir || externalMoved {
-			targetY = curY
-			streak = 0
-		} else if dt < 150*time.Millisecond {
-			if streak < 6 {
-				streak++
-			}
-		} else if streak > 0 {
-			streak--
-		}
-		if (dir > 0 && targetY < curY) || (dir < 0 && targetY > curY) {
-			targetY = curY
-			streak = 0
-		}
-
-		if (dir > 0 && curY >= maxY-0.5 && targetY >= maxY-0.5) || (dir < 0 && curY <= 0.5 && targetY <= 0.5) {
-			streak = 0
-			return false
-		}
-
-		mult := float32(1.25) + float32(streak)*0.22
-		nextY := targetY + ev.DY*mult
+		nextY := baseY + ev.DY
 		if nextY < 0 {
 			nextY = 0
 		} else if nextY > maxY {
 			nextY = maxY
 		}
-		lastCurY = curY
-		targetY = nextY
-		lastDir = dir
+		if nextY == baseY {
+			if hasPending && curY == lastBaseY && dir != lastDir {
+				hasPending = false
+				st.ScrollTo(st.X(), curY)
+				return true
+			}
+			if !hasPending || curY != lastBaseY {
+				hasPending = false
+			}
+			return false
+		}
+		hasPending = true
 		lastAt = now
-		st.ScrollTo(st.X(), nextY, ui.Animation{Duration: 90 * time.Millisecond, Ease: ui.EaseOut})
+		lastDir = dir
+		lastBaseY = curY
+		pendingY = nextY
+		st.ScrollTo(st.X(), nextY)
 		return true
 	}
 }
@@ -857,4 +895,89 @@ func RenderSegmented(p Palette, selected *ui.Signal[int], labels ...string) *ui.
 		)
 	}
 	return ch
+}
+
+// RenderNonDefaultDot renders a compact accent dot when a setting deviates from its default value.
+func RenderNonDefaultDot(p Palette, changed func() bool) {
+	ui.Show(changed, func() {
+		ui.Box().Style(SizeAttr(6, 6), style.Radius(99), style.Background(p.Accent), style.NoShrink(true))
+	})
+}
+
+// RenderTonedSwitchRow renders a switch row with a 3px left accent energy bar and tinted surface when enabled.
+func RenderTonedSwitchRow(p Palette, key, title, hint, a11yLabel string, sig *ui.Signal[bool]) {
+	RenderTonedSwitchRowDefault(p, key, title, hint, a11yLabel, sig, false)
+}
+
+// RenderTonedSwitchRowDefault highlights both enabled switches (accent bar) and disabled-from-default switches (warning bar + non-default dot).
+func RenderTonedSwitchRowDefault(p Palette, key, title, hint, a11yLabel string, sig *ui.Signal[bool], defaultOn bool) {
+	if a11yLabel == "" {
+		a11yLabel = title
+	}
+	ui.Row().Style(
+		style.Width(style.Fill),
+		style.Padding(5, 9),
+		style.Radius(p.ControlRadius),
+		style.Align(style.Center),
+		style.Gap(8),
+		style.BorderWidth(1),
+		style.Background(func() style.Color {
+			if sig.Get() {
+				return p.AccentSoft
+			}
+			if defaultOn {
+				return p.WarningSoft
+			}
+			return style.Transparent
+		}),
+		style.BorderColor(func() style.Color {
+			if sig.Get() {
+				return p.AccentBorder.Alpha(0.55)
+			}
+			if defaultOn {
+				return p.Warning.Alpha(0.45)
+			}
+			return style.Transparent
+		}),
+	).Children(func() {
+		ui.Box().Style(
+			SizeAttr(3, 16),
+			style.Radius(2),
+			style.NoShrink(true),
+			style.Background(func() style.Color {
+				if sig.Get() {
+					return p.Accent
+				}
+				if defaultOn {
+					return p.Warning
+				}
+				return style.Transparent
+			}),
+		)
+		nonDefDot := func() {
+			ui.Show(func() bool { return sig.Get() != defaultOn }, func() {
+				ui.Box().Style(SizeAttr(6, 6), style.Radius(99), style.NoShrink(true), style.Background(func() style.Color {
+					if sig.Get() {
+						return p.Accent
+					}
+					return p.Warning
+				}))
+			})
+		}
+		if hint != "" {
+			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
+				ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+					ui.Text(title).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text))
+					nonDefDot()
+				})
+				ui.Text(hint).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted))
+			})
+		} else {
+			ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Align(style.Center), style.Gap(6)).Children(func() {
+				ui.Text(title).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text))
+				nonDefDot()
+			})
+		}
+		ui.Switch(sig, "").Key(key).Label(a11yLabel)
+	})
 }

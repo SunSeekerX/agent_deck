@@ -1960,6 +1960,7 @@ type sshTreeViewModelCache struct {
 	recentExpanded    bool
 	extSSHExpanded    bool
 	sharedExpanded    bool
+	privacyMask       bool
 	rows              []sshTreeFlatRow
 	rowKeys           []string
 	rowByKey          map[string]int
@@ -1998,7 +1999,8 @@ func (a *Module) ensureSSHTreeViewModel(globalQ, treeQ, quickF string) *sshTreeV
 		c.favoritesExpanded == ws.favoritesExpanded &&
 		c.recentExpanded == ws.recentExpanded &&
 		c.extSSHExpanded == ws.extSSHExpanded &&
-		c.sharedExpanded == ws.sharedExpanded {
+		c.sharedExpanded == ws.sharedExpanded &&
+		c.privacyMask == a.privacyMask() {
 		return c
 	}
 
@@ -2327,6 +2329,7 @@ func (a *Module) ensureSSHTreeViewModel(globalQ, treeQ, quickF string) *sshTreeV
 		recentExpanded:    ws.recentExpanded,
 		extSSHExpanded:    ws.extSSHExpanded,
 		sharedExpanded:    ws.sharedExpanded,
+		privacyMask:       a.privacyMask(),
 		rows:              rows,
 		rowKeys:           rowKeys,
 		rowByKey:          rowByKey,
@@ -2458,8 +2461,23 @@ func (a *Module) renderSSHSessionTreePanelV2(p uikit.Palette) {
 					a.testAllHostsAsync()
 					a.bumpTree()
 				})
-			// 锁屏状态按钮 + 多选批量管理开关
+			// 锁屏状态按钮 + 隐私模式切换 + 多选批量管理开关
 			a.renderSSHVaultLockTreeBtn(p)
+			ui.DynamicOn(func() struct {
+				mask   bool
+				locale string
+			} {
+				a.treeRev.Track()
+				return struct {
+					mask   bool
+					locale string
+				}{a.privacyMask(), i18n.Active()}
+			}, func(pk struct {
+				mask   bool
+				locale string
+			}) {
+				uikit.RenderPrivacyToggleButton(p, "ssh-privacy", pk.mask, true, a.togglePrivacyMask)
+			})
 			a.renderSSHTinyBtnReactive(p, "ssh-multi-select",
 				func() *ui.SVG { return uikit.IconCheck },
 				func() string {
@@ -2687,6 +2705,7 @@ type sshTreeRowSig struct {
 	testOK      bool
 	testMs      int64
 	lastUsedAt  int64
+	privacyMask bool
 	profileHash uint64
 }
 
@@ -2742,7 +2761,8 @@ func (a *Module) computeSSHTreeRowSig(vm *sshTreeViewModelCache, rowKey string) 
 	}
 	multiMode := a.isSSHMultiSelectActive()
 	sig := sshTreeRowSig{
-		kind: r.Kind,
+		kind:        r.Kind,
+		privacyMask: a.privacyMask(),
 	}
 	switch r.Kind {
 	case sshRowFavHeader:
@@ -2990,7 +3010,7 @@ func (a *Module) buildSSHHostContextMenu(m *ui.Menu, h, eff sshcore.HostProfile)
 	}))
 	m.Item(i18n.T("t_ssh_host_menu_delete")).Danger().OnClick(uikit.Action(func() {
 		a.confirm(host.ConfirmSpec{Title: i18n.T("t_ssh_confirm_delete_host_title"),
-			Message:      i18n.Tf("t_ssh_confirm_delete_host_msg", i18n.Args{"name": h.Name, "endpoint": eff.EndpointLabel()}),
+			Message:      i18n.Tf("t_ssh_confirm_delete_host_msg", i18n.Args{"name": h.Name, "endpoint": a.maskSSHEndpoint(eff.EndpointLabel())}),
 			ConfirmLabel: i18n.T("t_ssh_action_confirm_delete"),
 			Danger:       true,
 			OnConfirm:    func() { a.deleteSSHHost(h.ID); a.bumpTreeAndChrome() },
@@ -3230,8 +3250,8 @@ func (a *Module) renderSSHTreeFlatRow(p uikit.Palette, r sshTreeFlatRow, latestV
 		).Label(ec.Alias)
 		row.OnHover(func(in bool) { hoveredSig.Set(in) })
 		row.Children(func() {
-			ui.Text(firstNonEmpty(ec.Alias, ec.Host)).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
-			ui.Text(r.ExtEndpoint).Style(s.FontSize(p.FS(9.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+			ui.Text(firstNonEmpty(ec.Alias, a.maskHostOrDomain(ec.Host))).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true)).Direction(ui.LeftToRight)
+			ui.Text(a.maskSSHEndpoint(r.ExtEndpoint)).Style(s.FontSize(p.FS(9.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
 			ui.Show(hoveredSig.Get, func() {
 				a.renderSSHTreeInlineAction(p, fmt.Sprintf("ext-cl-%d", idx), i18n.T("t_ssh_tree_clone_btn"), true, false, func() {
 					a.cloneExternalSSHConfigHost(ec)
@@ -3290,8 +3310,8 @@ func (a *Module) renderSSHTreeFlatRow(p uikit.Palette, r sshTreeFlatRow, latestV
 		).Label(sc.Name)
 		row.OnHover(func(in bool) { hoveredSig.Set(in) })
 		row.Children(func() {
-			ui.Text(firstNonEmpty(sc.Name, sc.Host)).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
-			ui.Text(effSc.EndpointLabel()).Style(s.FontSize(p.FS(9.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+			ui.Text(firstNonEmpty(sc.Name, a.maskHostOrDomain(sc.Host))).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.SingleLine(true))
+			ui.Text(a.maskSSHEndpoint(effSc.EndpointLabel())).Style(s.FontSize(p.FS(9.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
 			ui.Show(hoveredSig.Get, func() {
 				a.renderSSHTreeInlineAction(p, fmt.Sprintf("sh-cl-%d", idx), i18n.T("t_ssh_tree_clone_btn"), true, false, func() {
 					_, _ = a.cloneSharedCatalogHost(sc)
@@ -4019,10 +4039,10 @@ func (a *Module) renderSSHHostTreeRowV2WithMenu(p uikit.Palette, h, eff sshcore.
 
 	draggingSig := ui.NewSignal(false)
 	hoveredSig := ui.NewSignal(false)
-	displayName := firstNonEmpty(h.Name, h.Host)
+	displayName := firstNonEmpty(h.Name, a.maskHostOrDomain(h.Host))
 	subEndpoint := ""
 	if eff.Host != "" && !strings.Contains(strings.ToLower(displayName), strings.ToLower(eff.Host)) {
-		subEndpoint = compactHostTreeEndpoint(eff)
+		subEndpoint = a.maskSSHEndpoint(compactHostTreeEndpoint(eff))
 	}
 
 	cardAttrs := []s.Attr{

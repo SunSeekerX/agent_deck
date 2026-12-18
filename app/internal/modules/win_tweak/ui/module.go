@@ -136,6 +136,8 @@ func (m *Module) Render(p uikit.Palette) {
 func (m *Module) OnEnter() {
 	m.EnsureScanned()
 	switch m.wtWS.Tab {
+	case winTweakTabTools:
+		m.RefreshIMECleanupAsync(false)
 	case winTweakTabDefender:
 		m.ensureDefenderExclusionsLoaded()
 	case winTweakTabStartup:
@@ -148,8 +150,11 @@ func (m *Module) OnEnter() {
 // OnLeave 在切出模块时保留状态以便快速切回。
 func (m *Module) OnLeave() {}
 
-// BeforeQuit 报告退出前阻塞项（本模块无未保存源码草稿）。
-func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
+// BeforeQuit 在输入法变更和快照写入完成前保护当前操作。
+func (m *Module) BeforeQuit(sessionEnding bool) *host.QuitBlocker {
+	if !sessionEnding && m.sysOps != nil && m.sysOps.IMEBusy {
+		return &host.QuitBlocker{ModuleID: host.ModuleWinTweak, WaitOnly: true, Reason: i18n.T("t_sysops_ime_card_title") + " · " + i18n.T("t_wintweak_ui_busy")}
+	}
 	return nil
 }
 
@@ -158,6 +163,7 @@ func (m *Module) Shutdown(_ context.Context) error {
 	if m.sysOps != nil {
 		m.sysOps.DefenderRunner.Cancel()
 		m.sysOps.StartupRunner.Cancel()
+		m.sysOps.IMERunner.Cancel()
 	}
 	if m.advisor != nil {
 		m.advisor.ScanRunner.Cancel()

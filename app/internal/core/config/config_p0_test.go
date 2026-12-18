@@ -1,6 +1,7 @@
 package appcfg
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -280,5 +281,41 @@ func TestConfigP0DefaultsNormalizeAndRoundtrip(t *testing.T) {
 	}
 	if len(loaded.Gateway.Upstreams) != 1 || loaded.Gateway.Upstreams[0].Weight != 80 {
 		t.Fatalf("Gateway upstream weight mismatch after roundtrip: %+v", loaded.Gateway.Upstreams)
+	}
+}
+
+func TestPrivacyMaskDefaultTrueAndLegacyMigration(t *testing.T) {
+	t.Parallel()
+
+	def := DefaultConfig()
+	if !def.PrivacyMask || !def.PrivacyMaskInitialized {
+		t.Fatalf("expected DefaultConfig PrivacyMask=true and PrivacyMaskInitialized=true, got %+v", def)
+	}
+
+	// 旧版 config.toml 未含 privacy_mask_initialized 且落盘了旧默认值 privacy_mask = false 时，自动迁移为默认开启隐私保护。
+	legacyPath := filepath.Join(t.TempDir(), "legacy_config.toml")
+	if err := os.WriteFile(legacyPath, []byte("language = \"zh-Hans\"\nprivacy_mask = false\n"), 0o600); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+	res, err := Load(legacyPath)
+	if err != nil {
+		t.Fatalf("load legacy config: %v", err)
+	}
+	if !res.Config.PrivacyMask || !res.Config.PrivacyMaskInitialized {
+		t.Fatalf("expected legacy config to migrate PrivacyMask to true, got mask=%v init=%v", res.Config.PrivacyMask, res.Config.PrivacyMaskInitialized)
+	}
+
+	// 用户显式关闭隐私保护并保存后，再次加载必须保留用户选择（false）。
+	cfg := res.Config
+	cfg.SetPrivacyMask(false)
+	if err := SaveAtomic(legacyPath, cfg); err != nil {
+		t.Fatalf("SaveAtomic(false): %v", err)
+	}
+	reloaded, err := Load(legacyPath)
+	if err != nil {
+		t.Fatalf("reload after explicit disable: %v", err)
+	}
+	if reloaded.Config.PrivacyMask || !reloaded.Config.PrivacyMaskInitialized {
+		t.Fatalf("expected explicit PrivacyMask=false to persist, got mask=%v init=%v", reloaded.Config.PrivacyMask, reloaded.Config.PrivacyMaskInitialized)
 	}
 }

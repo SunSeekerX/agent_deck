@@ -121,7 +121,7 @@ func TestAgentsViewModeSwitcherAndProfileMenu(t *testing.T) {
 	}
 	tt.Frame()
 	tableMenuItems := agentsTestMenuItems(tt)
-	otherLabel := profileMenuItemLabel(otherProf)
+	otherLabel := profileMenuItemLabel(otherProf, m.privacyMask())
 	if !slices.Contains(tableMenuItems, otherLabel) {
 		t.Fatalf("table profile menu missing target profile %q; got %v", otherLabel, tableMenuItems)
 	}

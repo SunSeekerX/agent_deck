@@ -664,28 +664,43 @@ func (c *CoreDB) InsertChangeRecord(rec appcfg.ChangeRecord, maxKeep int) error 
 	return nil
 }
 
-// ListChangeRecords 按最新在前返回持久化变更记录
+// ListChangeRecords 按最新在前返回持久化变更记录（limit <= 0 时返回全部记录）
 func (c *CoreDB) ListChangeRecords(limit int) ([]appcfg.ChangeRecord, error) {
 	if c == nil || c.db == nil {
 		return nil, nil
 	}
-	if limit <= 0 {
-		limit = 300
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if limit > 0 {
+		rows, err = c.db.Query(`
+			SELECT
+				id, timestamp_ms, category, action, action_code, agent_id, agent_name,
+				env_id, env_label, target_path, snapshot_path, files_json,
+				summary, added_lines, removed_lines, diff_preview
+			FROM change_logs
+			ORDER BY timestamp_ms DESC, id DESC
+			LIMIT ?
+		`, limit)
+	} else {
+		rows, err = c.db.Query(`
+			SELECT
+				id, timestamp_ms, category, action, action_code, agent_id, agent_name,
+				env_id, env_label, target_path, snapshot_path, files_json,
+				summary, added_lines, removed_lines, diff_preview
+			FROM change_logs
+			ORDER BY timestamp_ms DESC, id DESC
+		`)
 	}
-	rows, err := c.db.Query(`
-		SELECT
-			id, timestamp_ms, category, action, action_code, agent_id, agent_name,
-			env_id, env_label, target_path, snapshot_path, files_json,
-			summary, added_lines, removed_lines, diff_preview
-		FROM change_logs
-		ORDER BY timestamp_ms DESC, id DESC
-		LIMIT ?
-	`, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	return scanChangeRecordRows(rows)
+}
 
+func scanChangeRecordRows(rows *sql.Rows) ([]appcfg.ChangeRecord, error) {
 	var out []appcfg.ChangeRecord
 	for rows.Next() {
 		var (
@@ -712,6 +727,138 @@ func (c *CoreDB) ListChangeRecords(limit int) ([]appcfg.ChangeRecord, error) {
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+// DeleteChangeRecords 按 ID 批量删除持久化配置变更记录（分批事务执行，单批 ≤400 规避参数上限）
+func (c *CoreDB) DeleteChangeRecords(ids []string) (int, error) {
+	return c.DeleteAndUpdateChangeRecords(ids, nil)
+}
+
+// DeleteAndUpdateChangeRecords 在单一事务内先更新受影响前驱记录的 files_json，再按 ID 批量删除变更记录。
+func (c *CoreDB) DeleteAndUpdateChangeRecords(ids []string, updates []appcfg.ChangeRecord) (int, error) {
+	if c == nil || c.db == nil {
+		return 0, nil
+	}
+	if c.readOnly {
+		return 0, fmt.Errorf("core database is opened in read-only mode")
+	}
+	seen := make(map[string]struct{}, len(ids))
+	clean := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		clean = append(clean, id)
+	}
+	if len(clean) == 0 && len(updates) == 0 {
+		return 0, nil
+	}
+	tx, err := c.db.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("failed to begin delete change_logs tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, upd := range updates {
+		if strings.TrimSpace(upd.ID) == "" {
+			continue
+		}
+		filesRaw := "[]"
+		if len(upd.Files) > 0 {
+			b, merr := json.Marshal(upd.Files)
+			if merr != nil {
+				return 0, fmt.Errorf("failed to marshal updated change_logs files: %w", merr)
+			}
+			filesRaw = string(b)
+		}
+		if _, err := tx.Exec(`UPDATE change_logs SET files_json = ? WHERE id = ?`, filesRaw, upd.ID); err != nil {
+			return 0, fmt.Errorf("failed to update predecessor change_logs: %w", err)
+		}
+	}
+
+	const batchSize = 400
+	total := 0
+	for start := 0; start < len(clean); start += batchSize {
+		end := min(start+batchSize, len(clean))
+		chunk := clean[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		res, err := tx.Exec("DELETE FROM change_logs WHERE id IN ("+placeholders+")", args...)
+		if err != nil {
+			return 0, fmt.Errorf("failed to delete change_logs: %w", err)
+		}
+		if n, rerr := res.RowsAffected(); rerr == nil {
+			total += int(n)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("failed to commit delete change_logs tx: %w", err)
+	}
+	return total, nil
+}
+
+// ClearChangeRecords 清空 change_logs 表中的全部变更记录
+func (c *CoreDB) ClearChangeRecords() (int, error) {
+	if c == nil || c.db == nil {
+		return 0, nil
+	}
+	if c.readOnly {
+		return 0, fmt.Errorf("core database is opened in read-only mode")
+	}
+	res, err := c.db.Exec(`DELETE FROM change_logs`)
+	if err != nil {
+		return 0, fmt.Errorf("failed to clear change_logs: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// ClearChangeRecordsSnapshot 在单一事务内读取并清空 change_logs 表全部记录，确保返回列表与实际清空集合完全一致。
+func (c *CoreDB) ClearChangeRecordsSnapshot() ([]appcfg.ChangeRecord, error) {
+	if c == nil || c.db == nil {
+		return nil, nil
+	}
+	if c.readOnly {
+		return nil, fmt.Errorf("core database is opened in read-only mode")
+	}
+	tx, err := c.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin clear change_logs tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.Query(`
+		SELECT
+			id, timestamp_ms, category, action, action_code, agent_id, agent_name,
+			env_id, env_label, target_path, snapshot_path, files_json,
+			summary, added_lines, removed_lines, diff_preview
+		FROM change_logs
+		ORDER BY timestamp_ms DESC, id DESC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to snapshot change_logs before clear: %w", err)
+	}
+	deletedRecs, scanErr := scanChangeRecordRows(rows)
+	_ = rows.Close()
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	if _, err := tx.Exec(`DELETE FROM change_logs`); err != nil {
+		return nil, fmt.Errorf("failed to clear change_logs: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit clear change_logs tx: %w", err)
+	}
+	return deletedRecs, nil
 }
 
 // --- DPAPI 加密 OAuth 多账号库 CRUD ---

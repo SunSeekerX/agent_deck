@@ -184,9 +184,9 @@ type doctorConflictRule struct {
 }
 
 var doctorConflictAllowlist = map[string]doctorConflictRule{
-	"ANTHROPIC_API_KEY":                        {targets: []string{"claude", "claude_desktop", "vscode_claude", "opencode", "opencode_desktop", "goose", "goose_desktop", "crush", "pi", "omp", "kimi", "universal"}, reason: "dual_auth_401"},
-	"ANTHROPIC_AUTH_TOKEN":                     {targets: []string{"claude", "claude_desktop", "vscode_claude", "universal"}, reason: "override_config"},
-	"ANTHROPIC_BASE_URL":                       {targets: []string{"claude", "claude_desktop", "vscode_claude", "opencode", "opencode_desktop", "goose", "goose_desktop", "crush", "pi", "omp", "kimi", "universal"}, reason: "override_config"},
+	"ANTHROPIC_API_KEY":                        {targets: []string{"claude", "claude_desktop", "vscode_claude", "opencode", "opencode_desktop", "goose", "goose_desktop", "crush", "pi", "omp", "kimi", "claurst", "claw_code", "mimo_code", "mimo_desktop", "trae_cli", "gptme", "jcode", "ante", "openharness", "universal"}, reason: "dual_auth_401"},
+	"ANTHROPIC_AUTH_TOKEN":                     {targets: []string{"claude", "claude_desktop", "vscode_claude", "claurst", "claw_code", "universal"}, reason: "override_config"},
+	"ANTHROPIC_BASE_URL":                       {targets: []string{"claude", "claude_desktop", "vscode_claude", "opencode", "opencode_desktop", "goose", "goose_desktop", "crush", "pi", "omp", "kimi", "claurst", "claw_code", "mimo_code", "mimo_desktop", "trae_cli", "gptme", "jcode", "ante", "openharness", "universal"}, reason: "override_config"},
 	"ANTHROPIC_MODEL":                          {targets: []string{"claude", "vscode_claude", "universal"}, reason: "override_config"},
 	"ANTHROPIC_SMALL_FAST_MODEL":               {targets: []string{"claude", "vscode_claude", "universal"}, reason: "override_config"},
 	"ANTHROPIC_DEFAULT_SONNET_MODEL":           {targets: []string{"claude", "vscode_claude", "universal"}, reason: "override_config"},
@@ -196,9 +196,9 @@ var doctorConflictAllowlist = map[string]doctorConflictRule{
 	"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": {targets: []string{"claude", "vscode_claude", "universal"}, reason: "user_preference", isPreference: true},
 	"CLAUDE_CODE_DISABLE_1M_CONTEXT":           {targets: []string{"claude", "vscode_claude", "universal"}, reason: "user_preference", isPreference: true},
 	"CLAUDE_CODE_MAX_OUTPUT_TOKENS":            {targets: []string{"claude", "vscode_claude", "universal"}, reason: "user_preference", isPreference: true},
-	"OPENAI_API_KEY":                           {targets: []string{"codex", "codex_desktop", "opencode", "opencode_desktop", "qwen_code", "aider", "goose", "goose_desktop", "forge", "crush", "pi", "omp", "kimi", "openhands", "openinterpreter", "universal"}, reason: "override_config"},
-	"OPENAI_BASE_URL":                          {targets: []string{"codex", "codex_desktop", "opencode", "opencode_desktop", "qwen_code", "aider", "goose", "goose_desktop", "forge", "crush", "pi", "omp", "kimi", "openhands", "openinterpreter", "universal"}, reason: "override_config"},
-	"OPENAI_API_BASE":                          {targets: []string{"codex", "codex_desktop", "aider", "universal"}, reason: "override_config"},
+	"OPENAI_API_KEY":                           {targets: []string{"codex", "codex_desktop", "every_code", "opencode", "opencode_desktop", "qwen_code", "aider", "goose", "goose_desktop", "forge", "crush", "pi", "omp", "kimi", "openhands", "openinterpreter", "cline_cli", "kilo_cli", "mimo_code", "mimo_desktop", "mistral_vibe", "trae_cli", "gptme", "nanocoder", "jcode", "codewhale", "ante", "openharness", "zeroclaw", "zeroclaw_desktop", "picoclaw", "nanobot", "letta_code", "universal"}, reason: "override_config"},
+	"OPENAI_BASE_URL":                          {targets: []string{"codex", "codex_desktop", "every_code", "opencode", "opencode_desktop", "qwen_code", "aider", "goose", "goose_desktop", "forge", "crush", "pi", "omp", "kimi", "openhands", "openinterpreter", "cline_cli", "kilo_cli", "mimo_code", "mimo_desktop", "mistral_vibe", "trae_cli", "gptme", "nanocoder", "jcode", "codewhale", "ante", "openharness", "zeroclaw", "zeroclaw_desktop", "picoclaw", "nanobot", "letta_code", "universal"}, reason: "override_config"},
+	"OPENAI_API_BASE":                          {targets: []string{"codex", "codex_desktop", "every_code", "aider", "universal"}, reason: "override_config"},
 	"NEXUS_OAI_KEY":                            {targets: []string{"codex", "codex_desktop", "universal"}, reason: "stale_proxy_key"},
 	"CRS_OAI_KEY":                              {targets: []string{"codex", "codex_desktop", "universal"}, reason: "stale_proxy_key"},
 	"GEMINI_API_KEY":                           {targets: []string{"gemini", "antigravity", "antigravity_cli", "universal"}, reason: "override_config"},
@@ -940,7 +940,8 @@ func sortDoctorConflicts(out []envConflictItem) {
 
 func doctorRequiredUV(target string) bool {
 	switch strings.ToLower(strings.TrimSpace(target)) {
-	case "kimi", "aider", "openhands", "openinterpreter":
+	case "kimi", "aider", "openhands", "openinterpreter",
+		"mistral_vibe", "trae_cli", "gptme", "openharness", "nanobot":
 		return true
 	default:
 		return false
@@ -948,8 +949,11 @@ func doctorRequiredUV(target string) bool {
 }
 
 func doctorRequiredNodeVersion(target string) string {
-	switch target {
-	case "codex", "gemini", "universal", "pi", "qwen_code", "copilot", "codebuddy", "openclaw", "cline", "kilocode", "continue":
+	switch strings.ToLower(strings.TrimSpace(target)) {
+	case "nanocoder", "letta_code":
+		return "22.0.0"
+	case "codex", "gemini", "universal", "pi", "qwen_code", "copilot", "codebuddy", "openclaw", "cline", "cline_cli", "kilocode", "kilo_cli", "continue",
+		"qoder_cli", "amp", "auggie", "junie", "every_code":
 		return "20.0.0"
 	case "claude", "vscode_claude", "opencode", "crush", "forge", "kode", "mcode", "dsh":
 		return "18.0.0"
@@ -972,7 +976,7 @@ type doctorMissingPathDir struct {
 	dir string
 }
 
-// buildRecommendedInstallPlan 根据目标客户端、运行环境与国内镜像策略生成最佳安装方案（覆盖全 41 款客户端）
+// buildRecommendedInstallPlan 根据目标客户端、运行环境与国内镜像策略生成最佳安装方案（覆盖全部内置目标客户端）
 func buildRecommendedInstallPlan(targetID string, env envscan.Environment, preferChinaMirror bool) recommendedInstallPlan {
 	target := strings.ToLower(strings.TrimSpace(targetID))
 	isWin := env.Kind == envscan.KindWindows || (env.Kind == "" && runtime.GOOS == "windows")
@@ -1385,7 +1389,7 @@ func buildRecommendedInstallPlan(targetID string, env envscan.Environment, prefe
 			DownloadURL: "https://docs.continue.dev/reference",
 			UsesMirror:  preferChinaMirror,
 		}
-	case "trae_cn":
+	case "trae", "trae_cn":
 		return recommendedInstallPlan{
 			TargetID:    "trae_cn",
 			DownloadURL: "https://docs.trae.cn/ide_models",
@@ -1401,6 +1405,279 @@ func buildRecommendedInstallPlan(targetID string, env envscan.Environment, prefe
 		return recommendedInstallPlan{
 			TargetID:    "jetbrains",
 			DownloadURL: "https://www.jetbrains.com/help/ai-assistant/use-custom-models.html",
+			IsDesktop:   true,
+		}
+	case "cline_cli":
+		return recommendedInstallPlan{
+			TargetID:    "cline_cli",
+			InstallCmd:  "npm install -g cline" + mirrorFlag,
+			UpgradeCmd:  "npm install -g cline@latest" + mirrorFlag,
+			VerifyCmd:   "cline --version",
+			DownloadURL: "https://docs.cline.bot",
+			UsesMirror:  preferChinaMirror,
+		}
+	case "kilo_cli":
+		return recommendedInstallPlan{
+			TargetID:    "kilo_cli",
+			InstallCmd:  "npm install -g @kilocode/cli" + mirrorFlag,
+			UpgradeCmd:  "npm install -g @kilocode/cli@latest" + mirrorFlag,
+			VerifyCmd:   "kilo --version",
+			DownloadURL: "https://kilo.ai/docs/ai-providers/openai-compatible",
+			UsesMirror:  preferChinaMirror,
+		}
+	case "mimo_code":
+		if isWin {
+			return recommendedInstallPlan{
+				TargetID:    "mimo_code",
+				InstallCmd:  "irm https://mimo.xiaomi.com/install.ps1 | iex",
+				VerifyCmd:   "mimo --version",
+				DownloadURL: "https://mimo.xiaomi.com/coder",
+			}
+		}
+		return recommendedInstallPlan{
+			TargetID:    "mimo_code",
+			InstallCmd:  "curl -fsSL https://mimo.xiaomi.com/install | bash",
+			VerifyCmd:   "mimo --version",
+			DownloadURL: "https://mimo.xiaomi.com/coder",
+		}
+	case "mimo_desktop":
+		dl := "https://mimo-ai.xiaomimimo.com/desktop/"
+		if preferChinaMirror {
+			dl = "https://mimo.xiaomimimo.com/desktop/"
+		}
+		return recommendedInstallPlan{
+			TargetID:    "mimo_desktop",
+			DownloadURL: dl,
+			IsDesktop:   true,
+		}
+	case "mistral_vibe":
+		return recommendedInstallPlan{
+			TargetID:    "mistral_vibe",
+			InstallCmd:  "uv tool install --python 3.14 mistral-vibe",
+			UpgradeCmd:  "uv tool upgrade mistral-vibe",
+			VerifyCmd:   "vibe --version",
+			DownloadURL: "https://github.com/mistralai/mistral-vibe",
+		}
+	case "trae_cli":
+		return recommendedInstallPlan{
+			TargetID:    "trae_cli",
+			InstallCmd:  "uv tool install git+https://github.com/bytedance/trae-agent.git",
+			UpgradeCmd:  "uv tool upgrade trae-agent",
+			VerifyCmd:   "trae-cli --help",
+			DownloadURL: "https://github.com/bytedance/trae-agent",
+		}
+	case "qoder_cli":
+		return recommendedInstallPlan{
+			TargetID:    "qoder_cli",
+			InstallCmd:  "npm install -g @qoder-ai/qodercli" + mirrorFlag,
+			UpgradeCmd:  "npm install -g @qoder-ai/qodercli@latest" + mirrorFlag,
+			VerifyCmd:   "qodercli --version",
+			DownloadURL: "https://qoder.com",
+			UsesMirror:  preferChinaMirror,
+		}
+	case "amp":
+		return recommendedInstallPlan{
+			TargetID:    "amp",
+			InstallCmd:  "npm install -g @ampcode/cli" + mirrorFlag,
+			UpgradeCmd:  "npm install -g @ampcode/cli@latest" + mirrorFlag,
+			VerifyCmd:   "amp --version",
+			DownloadURL: "https://ampcode.com/manual",
+			UsesMirror:  preferChinaMirror,
+		}
+	case "auggie":
+		return recommendedInstallPlan{
+			TargetID:    "auggie",
+			InstallCmd:  "npm install -g @augmentcode/auggie" + mirrorFlag,
+			UpgradeCmd:  "npm install -g @augmentcode/auggie@latest" + mirrorFlag,
+			VerifyCmd:   "auggie --version",
+			DownloadURL: "https://docs.augmentcode.com/cli/overview",
+			UsesMirror:  preferChinaMirror,
+		}
+	case "junie":
+		return recommendedInstallPlan{
+			TargetID:    "junie",
+			InstallCmd:  "npm install -g @jetbrains/junie-cli" + mirrorFlag,
+			UpgradeCmd:  "npm install -g @jetbrains/junie-cli@latest" + mirrorFlag,
+			VerifyCmd:   "junie --version",
+			DownloadURL: "https://www.jetbrains.com/junie/",
+			UsesMirror:  preferChinaMirror,
+		}
+	case "every_code":
+		return recommendedInstallPlan{
+			TargetID:    "every_code",
+			InstallCmd:  "npm install -g @just-every/code" + mirrorFlag,
+			UpgradeCmd:  "npm install -g @just-every/code@latest" + mirrorFlag,
+			VerifyCmd:   "coder --version",
+			DownloadURL: "https://github.com/just-every/code",
+			UsesMirror:  preferChinaMirror,
+		}
+	case "gptme":
+		return recommendedInstallPlan{
+			TargetID:    "gptme",
+			InstallCmd:  "uv tool install gptme",
+			UpgradeCmd:  "uv tool upgrade gptme",
+			VerifyCmd:   "gptme --version",
+			DownloadURL: "https://gptme.org/docs/getting-started.html",
+		}
+	case "nanocoder":
+		return recommendedInstallPlan{
+			TargetID:    "nanocoder",
+			InstallCmd:  "npm install -g @nanocollective/nanocoder" + mirrorFlag,
+			UpgradeCmd:  "npm install -g @nanocollective/nanocoder@latest" + mirrorFlag,
+			VerifyCmd:   "nanocoder --version",
+			DownloadURL: "https://github.com/Nano-Collective/nanocoder",
+			UsesMirror:  preferChinaMirror,
+		}
+	case "jcode":
+		if isWin {
+			return recommendedInstallPlan{
+				TargetID:    "jcode",
+				InstallCmd:  "irm https://jcode.sh/install.ps1 | iex",
+				UpgradeCmd:  "jcode update",
+				VerifyCmd:   "jcode --version",
+				DownloadURL: "https://jcode.sh",
+			}
+		}
+		return recommendedInstallPlan{
+			TargetID:    "jcode",
+			InstallCmd:  "curl -fsSL https://jcode.sh/install | bash",
+			UpgradeCmd:  "jcode update",
+			VerifyCmd:   "jcode --version",
+			DownloadURL: "https://jcode.sh",
+		}
+	case "claurst":
+		if isWin {
+			return recommendedInstallPlan{
+				TargetID:    "claurst",
+				InstallCmd:  "irm https://github.com/kuberwastaken/claurst/releases/latest/download/install.ps1 | iex",
+				UpgradeCmd:  "claurst upgrade",
+				VerifyCmd:   "claurst --version",
+				DownloadURL: "https://github.com/kuberwastaken/claurst/releases",
+			}
+		}
+		return recommendedInstallPlan{
+			TargetID:    "claurst",
+			InstallCmd:  "curl -fsSL https://github.com/kuberwastaken/claurst/releases/latest/download/install.sh | bash",
+			UpgradeCmd:  "claurst upgrade",
+			VerifyCmd:   "claurst --version",
+			DownloadURL: "https://github.com/kuberwastaken/claurst/releases",
+		}
+	case "claw_code":
+		return recommendedInstallPlan{
+			TargetID:    "claw_code",
+			VerifyCmd:   "claw --version",
+			DownloadURL: "https://github.com/ultraworkers/claw-code",
+		}
+	case "codewhale":
+		if preferChinaMirror {
+			return recommendedInstallPlan{
+				TargetID:    "codewhale",
+				InstallCmd:  "npm install -g codewhale" + mirrorFlag,
+				UpgradeCmd:  "npm install -g codewhale@latest" + mirrorFlag,
+				VerifyCmd:   "codewhale --version",
+				DownloadURL: "https://codewhale.net/install",
+				UsesMirror:  true,
+			}
+		}
+		if isWin {
+			return recommendedInstallPlan{
+				TargetID:    "codewhale",
+				InstallCmd:  "winget install --id HunterBown.CodeWhale --exact --source winget",
+				UpgradeCmd:  "codewhale update",
+				VerifyCmd:   "codewhale --version",
+				DownloadURL: "https://codewhale.net/install",
+			}
+		}
+		return recommendedInstallPlan{
+			TargetID:    "codewhale",
+			InstallCmd:  "curl -fsSL https://codewhale.net/install.sh | sh",
+			UpgradeCmd:  "codewhale update",
+			VerifyCmd:   "codewhale --version",
+			DownloadURL: "https://codewhale.net/install",
+		}
+	case "ante":
+		cmd := "curl -fsSL https://ante.run/install.sh | bash"
+		upg := "ante update"
+		if isWin {
+			cmd = ""
+		}
+		return recommendedInstallPlan{
+			TargetID:    "ante",
+			InstallCmd:  cmd,
+			UpgradeCmd:  upg,
+			VerifyCmd:   "ante --version",
+			DownloadURL: "https://github.com/AntigmaLabs/ante/releases",
+		}
+	case "openharness":
+		return recommendedInstallPlan{
+			TargetID:    "openharness",
+			InstallCmd:  "uv tool install openharness-ai",
+			UpgradeCmd:  "uv tool upgrade openharness-ai",
+			VerifyCmd:   "oh --version",
+			DownloadURL: "https://github.com/HKUDS/OpenHarness",
+		}
+	case "zeroclaw":
+		cmd := "curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/install.sh | sh"
+		if isWin {
+			cmd = ""
+		}
+		return recommendedInstallPlan{
+			TargetID:    "zeroclaw",
+			InstallCmd:  cmd,
+			VerifyCmd:   "zeroclaw --version",
+			DownloadURL: "https://github.com/zeroclaw-labs/zeroclaw/releases/latest",
+		}
+	case "zeroclaw_desktop":
+		return recommendedInstallPlan{
+			TargetID:    "zeroclaw_desktop",
+			DownloadURL: "https://github.com/zeroclaw-labs/zeroclaw/releases/latest",
+			IsDesktop:   true,
+		}
+	case "picoclaw":
+		return recommendedInstallPlan{
+			TargetID:    "picoclaw",
+			VerifyCmd:   "picoclaw --version",
+			DownloadURL: "https://picoclaw.io",
+		}
+	case "nanobot":
+		return recommendedInstallPlan{
+			TargetID:    "nanobot",
+			InstallCmd:  "uv tool install nanobot-ai",
+			UpgradeCmd:  "uv tool upgrade nanobot-ai",
+			VerifyCmd:   "nanobot --version",
+			DownloadURL: "https://github.com/HKUDS/nanobot",
+		}
+	case "letta_code":
+		return recommendedInstallPlan{
+			TargetID:    "letta_code",
+			InstallCmd:  "npm install -g @letta-ai/letta-code" + mirrorFlag,
+			UpgradeCmd:  "npm install -g @letta-ai/letta-code@latest" + mirrorFlag,
+			VerifyCmd:   "letta --version",
+			DownloadURL: "https://github.com/letta-ai/letta-code",
+			UsesMirror:  preferChinaMirror,
+		}
+	case "chatbox":
+		return recommendedInstallPlan{
+			TargetID:    "chatbox",
+			DownloadURL: "https://chatboxai.app",
+			IsDesktop:   true,
+		}
+	case "cherry_studio":
+		return recommendedInstallPlan{
+			TargetID:    "cherry_studio",
+			DownloadURL: "https://cherryai.com/download",
+			IsDesktop:   true,
+		}
+	case "lobehub":
+		return recommendedInstallPlan{
+			TargetID:    "lobehub",
+			DownloadURL: "https://github.com/lobehub/lobehub/releases",
+			IsDesktop:   true,
+		}
+	case "void":
+		return recommendedInstallPlan{
+			TargetID:    "void",
+			DownloadURL: "https://voideditor.com",
 			IsDesktop:   true,
 		}
 	default: // universal

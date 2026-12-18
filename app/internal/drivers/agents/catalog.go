@@ -11,7 +11,7 @@ import (
 	"agent_deck/internal/kit/i18n"
 )
 
-// builtinCatalog 维护 39 个主流 AI Agent（严格区分单形态 CLI / IDE / 桌面端 / 编辑器插件）的官方配置规格
+// builtinCatalog 与 catalog_ecosystem.go 的 ecosystemCatalog 共同维护 90 个主流 AI Agent（严格区分单形态 CLI / IDE / 桌面端 / 编辑器插件）的官方配置规格
 var builtinCatalog = []AgentSpec{
 	// 第一梯队：11 个核心主力 Agent（IDE 与 CLI 各自独立成项，杜绝混合形态）
 	{
@@ -448,7 +448,7 @@ var builtinCatalog = []AgentSpec{
 		Protocol:       appcfg.ProtocolGemini,
 		ReloadKind:     ReloadAppRestart,
 		ReloadHint:     "修改配置后建议重启 Antigravity IDE 使最新设置生效",
-		ProcessNames:   []string{"Antigravity.exe", "antigravity.exe"},
+		ProcessNames:   []string{"Antigravity IDE.exe"},
 		CLICommand:     "",
 		ResumeTemplate: "",
 		Description:    "Google 推出的多智能体协同桌面 IDE，支持独立 IDE 版本追踪、子代理编排、Skills 技能与 MCP 生态。",
@@ -788,51 +788,15 @@ var builtinCatalog = []AgentSpec{
 		ReloadKind:     ReloadHot,
 		ReloadHint:     "Cline 扩展自动监听 MCP 与状态文件变更，必要时重载 VS Code 窗口",
 		ProcessNames:   []string{"Code.exe", "code"},
-		CLICommand:     "cline",
-		ResumeTemplate: "cline",
-		Description:    "开源自主编程智能体（VS Code 扩展与 CLI），支持人工审批流、MCP 工具生态与全主流模型接入。",
+		CLICommand:     "",
+		ResumeTemplate: "",
+		Description:    "开源自主编程智能体（VS Code 扩展），支持人工审批流、MCP 工具生态与全主流模型接入。",
 		Homepage:       "https://cline.bot",
 		RepoURL:        "https://github.com/cline/cline",
-		ConfigFiles: []ConfigFileSpec{
-			{
-				Role:    "mcp",
-				Label:   "MCP 配置 (cline_mcp_settings.json)",
-				RelPath: "Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
-				BaseDir: "appdata",
-				AltRelPaths: []string{
-					"Code - Insiders/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
-					"Cursor/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
-					"Windsurf/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
-					"Kiro/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
-					"Antigravity/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
-				},
-				Format:          formats.FormatJSON,
-				Editable:        true,
-				ContainsSecrets: true,
-				Primary:         true,
-			},
-			{
-				Role:            "cli_config",
-				Label:           "全局状态 (globalState.json)",
-				RelPath:         ".cline/data/globalState.json",
-				BaseDir:         "home",
-				Format:          formats.FormatJSON,
-				Editable:        true,
-				ContainsSecrets: false,
-			},
-			{
-				Role:            "providers",
-				Label:           "供应商配置 (providers.json)",
-				RelPath:         ".cline/data/settings/providers.json",
-				BaseDir:         "home",
-				Format:          formats.FormatJSON,
-				Editable:        true,
-				ContainsSecrets: true,
-			},
-		},
-		RulesPath:     ".clinerules",
-		SkillsRelPath: ".cline/skills",
-		MCPTarget:     true,
+		ConfigFiles:    clineSharedFiles(),
+		RulesPath:      ".cline/rules",
+		SkillsRelPath:  ".cline/skills",
+		MCPTarget:      true,
 	},
 	{
 		ID:             "roo",
@@ -941,7 +905,7 @@ var builtinCatalog = []AgentSpec{
 		ResumeTemplate: "pi --resume {{session_id}}",
 		Description:    "极简高扩展开源终端编程智能体（pi-mono），支持扩展插件、Skills 技能包与多供应商模型路由。",
 		Homepage:       "https://pi.dev",
-		RepoURL:        "https://github.com/badlogic/pi-mono",
+		RepoURL:        "https://github.com/earendil-works/pi",
 		ConfigFiles: []ConfigFileSpec{
 			{
 				Role:            "settings",
@@ -1298,6 +1262,7 @@ var builtinCatalog = []AgentSpec{
 				ContainsSecrets: true,
 				Primary:         true,
 			},
+			{Role: "mcp", Label: "MCP (mcp.json)", BaseDir: "home", RelPath: ".minimax/mcp.json", Format: formats.FormatJSON, Editable: true, ContainsSecrets: true},
 		},
 		RulesPath:     ".minimax/AGENTS.md",
 		SkillsRelPath: ".minimax/skills",
@@ -1380,7 +1345,7 @@ var builtinCatalog = []AgentSpec{
 				ContainsSecrets: false,
 			},
 		},
-		RulesPath:     ".aider.conf.yml",
+		RulesPath:     "",
 		SkillsRelPath: "",
 		MCPTarget:     false,
 	},
@@ -1515,18 +1480,18 @@ var builtinCatalog = []AgentSpec{
 
 	// 第三组：主流 VS Code / IDE 插件与原生 AI 编辑器
 	{
-		ID:             "vscode_copilot",
-		Name:           "VS Code Copilot Chat",
-		Vendor:         "GitHub / Microsoft",
-		Category:       "Extension",
-		Tier:           TierExtended,
-		Protocol:       appcfg.ProtocolOpenAIResponses,
-		ReloadKind:     ReloadHot,
-		ReloadHint:     "VS Code 自动热加载 User/mcp.json 与自定义 Prompts，无需重启编辑器",
-		ProcessNames:   []string{"Code.exe", "Code - Insiders.exe", "code"},
-		Description:    "VS Code 官方 GitHub Copilot Chat 与 Agent Mode 插件，支持原生 User/mcp.json 工具配置与自定义 Prompts。",
-		Homepage:       "https://code.visualstudio.com/docs/copilot/overview",
-		RepoURL:        "https://github.com/microsoft/vscode-copilot-chat",
+		ID:           "vscode_copilot",
+		Name:         "VS Code Copilot Chat",
+		Vendor:       "GitHub / Microsoft",
+		Category:     "Extension",
+		Tier:         TierExtended,
+		Protocol:     appcfg.ProtocolOpenAIResponses,
+		ReloadKind:   ReloadHot,
+		ReloadHint:   "VS Code 自动热加载 User/mcp.json 与自定义 Prompts，无需重启编辑器",
+		ProcessNames: []string{"Code.exe", "Code - Insiders.exe", "code"},
+		Description:  "VS Code 官方 GitHub Copilot Chat 与 Agent Mode 插件，支持原生 User/mcp.json 工具配置与自定义 Prompts。",
+		Homepage:     "https://code.visualstudio.com/docs/copilot/overview",
+		RepoURL:      "https://github.com/microsoft/vscode-copilot-chat",
 		ConfigFiles: []ConfigFileSpec{
 			{
 				Role:            "mcp",
@@ -1544,18 +1509,18 @@ var builtinCatalog = []AgentSpec{
 		MCPTarget: true,
 	},
 	{
-		ID:             "continue",
-		Name:           "Continue",
-		Vendor:         "Continue Dev",
-		Category:       "Extension",
-		Tier:           TierExtended,
-		Protocol:       appcfg.ProtocolOpenAIChat,
-		ReloadKind:     ReloadHot,
-		ReloadHint:     "Continue 插件实时监听 ~/.continue/config.yaml 变更并自动热重载",
-		ProcessNames:   []string{"Code.exe", "code", "idea64.exe"},
-		Description:    "老牌开源 VS Code / JetBrains AI 编程插件，通过 ~/.continue/config.yaml 统一配置补全、对话、MCP 与规则。",
-		Homepage:       "https://www.continue.dev",
-		RepoURL:        "https://github.com/continuedev/continue",
+		ID:           "continue",
+		Name:         "Continue",
+		Vendor:       "Continue Dev",
+		Category:     "Extension",
+		Tier:         TierExtended,
+		Protocol:     appcfg.ProtocolOpenAIChat,
+		ReloadKind:   ReloadHot,
+		ReloadHint:   "Continue 插件实时监听 ~/.continue/config.yaml 变更并自动热重载",
+		ProcessNames: []string{"Code.exe", "code", "idea64.exe"},
+		Description:  "老牌开源 VS Code / JetBrains AI 编程插件，通过 ~/.continue/config.yaml 统一配置补全、对话、MCP 与规则。",
+		Homepage:     "https://www.continue.dev",
+		RepoURL:      "https://github.com/continuedev/continue",
 		ConfigFiles: []ConfigFileSpec{
 			{
 				Role:            "config",
@@ -1573,18 +1538,18 @@ var builtinCatalog = []AgentSpec{
 		MCPTarget: true,
 	},
 	{
-		ID:             "kilocode",
-		Name:           "Kilo Code",
-		Vendor:         "Kilo Org",
-		Category:       "Extension",
-		Tier:           TierExtended,
-		Protocol:       appcfg.ProtocolAnthropicMessages,
-		ReloadKind:     ReloadHot,
-		ReloadHint:     "Kilo Code 扩展自动热加载 MCP 与自定义模式配置，兼容 VS Code / Cursor / Kiro / Windsurf",
-		ProcessNames:   []string{"Code.exe", "Cursor.exe", "code"},
-		Description:    "高速迭代的开源 VS Code / Cursor 自主编程插件，融合多模式工作流、自动审批与原生 MCP 工具生态。",
-		Homepage:       "https://kilocode.ai",
-		RepoURL:        "https://github.com/Kilo-Org/kilocode",
+		ID:           "kilocode",
+		Name:         "Kilo Code",
+		Vendor:       "Kilo Org",
+		Category:     "Extension",
+		Tier:         TierExtended,
+		Protocol:     appcfg.ProtocolAnthropicMessages,
+		ReloadKind:   ReloadHot,
+		ReloadHint:   "Kilo Code 扩展自动热加载 MCP 与自定义模式配置，兼容 VS Code / Cursor / Kiro / Windsurf",
+		ProcessNames: []string{"Code.exe", "Cursor.exe", "code"},
+		Description:  "高速迭代的开源 VS Code / Cursor 自主编程插件，融合多模式工作流、自动审批与原生 MCP 工具生态。",
+		Homepage:     "https://kilocode.ai",
+		RepoURL:      "https://github.com/Kilo-Org/kilocode",
 		ConfigFiles: []ConfigFileSpec{
 			{
 				Role:    "mcp",
@@ -1616,14 +1581,15 @@ var builtinCatalog = []AgentSpec{
 				ContainsSecrets: false,
 			},
 			{
-				Role:            "cli_config",
-				Label:           "CLI 配置 (kilo.json)",
-				RelPath:         ".config/kilo/kilo.json",
-				BaseDir:         "home",
-				AltRelPaths:     []string{".kilo/kilo.json"},
-				Format:          formats.FormatJSON,
-				Editable:        true,
-				ContainsSecrets: true,
+				Role:              "cli_config",
+				Label:             "共享配置 (kilo/kilo.json)",
+				RelPath:           "kilo/kilo.jsonc",
+				BaseDir:           "xdg_config",
+				AltRelPaths:       []string{"kilo/kilo.json"},
+				Format:            formats.FormatJSONC,
+				Editable:          true,
+				ContainsSecrets:   true,
+				SharedWithSibling: true,
 			},
 		},
 		RulesPath:     ".kilocode/rules",
@@ -1631,18 +1597,18 @@ var builtinCatalog = []AgentSpec{
 		MCPTarget:     true,
 	},
 	{
-		ID:             "cody",
-		Name:           "Sourcegraph Cody",
-		Vendor:         "Sourcegraph",
-		Category:       "Extension",
-		Tier:           TierExtended,
-		Protocol:       appcfg.ProtocolAnthropicMessages,
-		ReloadKind:     ReloadHot,
-		ReloadHint:     "Cody 插件保存设置后自动生效，如更改认证端点建议重载 VS Code 窗口",
-		ProcessNames:   []string{"Code.exe", "code", "idea64.exe"},
-		Description:    "Sourcegraph 推出的开源代码图谱 AI 插件（VS Code / JetBrains），擅长超大型多仓库代码检索与上下文理解。",
-		Homepage:       "https://sourcegraph.com/cody",
-		RepoURL:        "https://github.com/sourcegraph/cody",
+		ID:           "cody",
+		Name:         "Sourcegraph Cody",
+		Vendor:       "Sourcegraph",
+		Category:     "Extension",
+		Tier:         TierExtended,
+		Protocol:     appcfg.ProtocolAnthropicMessages,
+		ReloadKind:   ReloadHot,
+		ReloadHint:   "Cody 插件保存设置后自动生效，如更改认证端点建议重载 VS Code 窗口",
+		ProcessNames: []string{"Code.exe", "code", "idea64.exe"},
+		Description:  "Sourcegraph 推出的开源代码图谱 AI 插件（VS Code / JetBrains），擅长超大型多仓库代码检索与上下文理解。",
+		Homepage:     "https://sourcegraph.com/cody",
+		RepoURL:      "https://github.com/sourcegraph/cody",
 		ConfigFiles: []ConfigFileSpec{
 			{
 				Role:    "settings",
@@ -1671,17 +1637,17 @@ var builtinCatalog = []AgentSpec{
 		MCPTarget: false,
 	},
 	{
-		ID:             "windsurf",
-		Name:           "Windsurf",
-		Vendor:         "Codeium",
-		Category:       "IDE",
-		Tier:           TierExtended,
-		Protocol:       appcfg.ProtocolOpenAIChat,
-		ReloadKind:     ReloadHot,
-		ReloadHint:     "Windsurf 自动热加载 ~/.codeium/windsurf/mcp_config.json 与全局规则记忆",
-		ProcessNames:   []string{"Windsurf.exe", "windsurf"},
-		Description:    "Codeium 打造的 Cascade 智能体 IDE 及 VS Code 插件，原生支持 MCP 工具链、全局 Memories 与多文件协作。",
-		Homepage:       "https://windsurf.com",
+		ID:           "windsurf",
+		Name:         "Windsurf",
+		Vendor:       "Codeium",
+		Category:     "IDE",
+		Tier:         TierExtended,
+		Protocol:     appcfg.ProtocolOpenAIChat,
+		ReloadKind:   ReloadHot,
+		ReloadHint:   "Windsurf 自动热加载 ~/.codeium/windsurf/mcp_config.json 与全局规则记忆",
+		ProcessNames: []string{"Windsurf.exe", "windsurf"},
+		Description:  "Codeium 打造的 Cascade 智能体 IDE 及 VS Code 插件，原生支持 MCP 工具链、全局 Memories 与多文件协作。",
+		Homepage:     "https://windsurf.com",
 		ConfigFiles: []ConfigFileSpec{
 			{
 				Role:            "mcp",
@@ -1745,9 +1711,19 @@ var builtinCatalog = []AgentSpec{
 			},
 			{
 				Role:            "agent",
-				Label:           "默认 Agent (agents/default.json)",
-				RelPath:         ".aws/amazonq/agents/default.json",
+				Label:           "默认 Agent (cli-agents/default.json)",
+				RelPath:         ".aws/amazonq/cli-agents/default.json",
 				BaseDir:         "home",
+				AltRelPaths:     []string{".aws/amazonq/agents/default.json"},
+				Format:          formats.FormatJSON,
+				Editable:        true,
+				ContainsSecrets: false,
+			},
+			{
+				Role:            "settings",
+				Label:           "本地设置 (amazon-q/settings.json)",
+				RelPath:         "amazon-q/settings.json",
+				BaseDir:         "local_appdata",
 				Format:          formats.FormatJSON,
 				Editable:        true,
 				ContainsSecrets: false,
@@ -1757,19 +1733,19 @@ var builtinCatalog = []AgentSpec{
 		MCPTarget: true,
 	},
 	{
-		ID:             "zed",
-		Name:           "Zed AI",
-		Vendor:         "Zed Industries",
-		Category:       "IDE",
-		Tier:           TierExtended,
-		Protocol:       appcfg.ProtocolAnthropicMessages,
-		ReloadKind:     ReloadHot,
-		ReloadHint:     "Zed 实时监听 settings.json 变更并立即热重载模型与 MCP 配置",
-		ProcessNames:   []string{"Zed.exe", "zed"},
-		CLICommand:     "",
-		Description:    "高性能 Rust 原生开源代码编辑器，内置多模型 AI 助手、ACP 代理协议与 MCP 上下文服务器支持。",
-		Homepage:       "https://zed.dev",
-		RepoURL:        "https://github.com/zed-industries/zed",
+		ID:           "zed",
+		Name:         "Zed AI",
+		Vendor:       "Zed Industries",
+		Category:     "IDE",
+		Tier:         TierExtended,
+		Protocol:     appcfg.ProtocolAnthropicMessages,
+		ReloadKind:   ReloadHot,
+		ReloadHint:   "Zed 实时监听 settings.json 变更并立即热重载模型与 MCP 配置",
+		ProcessNames: []string{"Zed.exe", "zed"},
+		CLICommand:   "",
+		Description:  "高性能 Rust 原生开源代码编辑器，内置多模型 AI 助手、ACP 代理协议与 MCP 上下文服务器支持。",
+		Homepage:     "https://zed.dev",
+		RepoURL:      "https://github.com/zed-industries/zed",
 		ConfigFiles: []ConfigFileSpec{
 			{
 				Role:            "settings",
@@ -1818,11 +1794,17 @@ func cachedCatalogSnapshot() *catalogSnapshot {
 	if snap := catalogCache.Load(); snap != nil && snap.locale == locale && snap.regVersion == regVer {
 		return snap
 	}
-	specs := make([]AgentSpec, len(builtinCatalog))
-	byID := make(map[string]AgentSpec, len(builtinCatalog))
-	for i, spec := range builtinCatalog {
+	total := len(builtinCatalog) + len(ecosystemCatalog)
+	specs := make([]AgentSpec, 0, total)
+	byID := make(map[string]AgentSpec, total)
+	for _, spec := range builtinCatalog {
 		cloned := cloneAgentSpec(spec)
-		specs[i] = cloned
+		specs = append(specs, cloned)
+		byID[strings.ToLower(strings.TrimSpace(cloned.ID))] = cloned
+	}
+	for _, spec := range ecosystemCatalog {
+		cloned := cloneAgentSpec(spec)
+		specs = append(specs, cloned)
 		byID[strings.ToLower(strings.TrimSpace(cloned.ID))] = cloned
 	}
 	snap := &catalogSnapshot{
@@ -1837,10 +1819,10 @@ func cachedCatalogSnapshot() *catalogSnapshot {
 
 // CatalogCount 返回内置 Agent 规格总数（零拷贝、零分配，适合渲染帧中仅需计数的徽标与文案）
 func CatalogCount() int {
-	return len(builtinCatalog)
+	return len(builtinCatalog) + len(ecosystemCatalog)
 }
 
-// Catalog 返回全部内置 39 个主流 Agent 规格的当前语言本地化只读快照（按活跃语言与驱动注册版本自动失效缓存）
+// Catalog 返回全部内置 90 个主流 Agent 规格的当前语言本地化只读快照（按活跃语言与驱动注册版本自动失效缓存）
 func Catalog() []AgentSpec {
 	return cachedCatalogSnapshot().specs
 }
@@ -1925,9 +1907,17 @@ func localizeSpecFields(dst *AgentSpec) {
 	}
 }
 
+func lookupBuiltinInstallMeta(id string) (agentExtraMeta, bool) {
+	if extra, ok := builtinInstallMeta[id]; ok {
+		return extra, true
+	}
+	extra, ok := ecosystemInstallMeta[id]
+	return extra, ok
+}
+
 func cloneAgentSpec(src AgentSpec) AgentSpec {
 	dst := src
-	if extra, ok := builtinInstallMeta[strings.ToLower(strings.TrimSpace(src.ID))]; ok {
+	if extra, ok := lookupBuiltinInstallMeta(strings.ToLower(strings.TrimSpace(src.ID))); ok {
 		if dst.DocsURL == "" && extra.DocsURL != "" {
 			dst.DocsURL = extra.DocsURL
 		}

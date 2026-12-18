@@ -65,6 +65,7 @@ type WTSettingsMeta struct {
 	DefaultGUID  string
 	DefaultFont  string
 	FontSize     float32
+	HiddenGUIDs  []string
 }
 
 // LaunchSpec 描述可直接传给 mygo/plugins/terminal.New 的最终启动参数
@@ -142,6 +143,9 @@ func ParseWindowsTerminalSettings(raw string, lookupEnv func(string) (string, bo
 
 	for i, entry := range doc.Profiles.List {
 		if entry.Hidden {
+			if g := normalizeWTGuidKey(entry.GUID); g != "" {
+				meta.HiddenGUIDs = append(meta.HiddenGUIDs, g)
+			}
 			continue
 		}
 		name := strings.TrimSpace(entry.Name)
@@ -188,6 +192,9 @@ func ParseWindowsTerminalSettings(raw string, lookupEnv func(string) (string, bo
 		kind := "windows"
 		osFamily := "windows11"
 		if isWSL {
+			if isInternalWSLDistro(distro) {
+				continue
+			}
 			kind = "wsl"
 			osFamily = inferOSFamilyFromName(firstNonEmpty(distro, name))
 		}
@@ -227,24 +234,95 @@ func ParseWindowsTerminalSettings(raw string, lookupEnv func(string) (string, bo
 	return deduplicateProfiles(profiles), meta, nil
 }
 
+// isInternalWSLDistro 识别 Docker Desktop 等内部托管发行版（非交互开发 Shell，应与 envscan 保持一致过滤）。
+func isInternalWSLDistro(distro string) bool {
+	d := strings.ToLower(strings.TrimSpace(distro))
+	return d != "" && strings.HasPrefix(d, "docker-desktop")
+}
+
 // deduplicateProfiles 去除指向同一 WSL 发行版的重复条目（优先保留 IsDefault 与带显式命令行的条目）
 func deduplicateProfiles(in []Profile) []Profile {
 	seenDistro := map[string]int{}
+	seenGenericWSL := false
 	out := make([]Profile, 0, len(in))
 	for _, p := range in {
-		if p.Kind == "wsl" && p.Distro != "" {
+		if p.Kind == "wsl" {
 			key := strings.ToLower(strings.TrimSpace(p.Distro))
-			if prevIdx, exists := seenDistro[key]; exists {
-				if p.IsDefault && !out[prevIdx].IsDefault {
-					out[prevIdx] = p
+			if key == "" {
+				if seenGenericWSL {
+					continue
 				}
-				continue
+				seenGenericWSL = true
+			} else {
+				if prevIdx, exists := seenDistro[key]; exists {
+					if p.IsDefault && !out[prevIdx].IsDefault {
+						out[prevIdx] = p
+					}
+					continue
+				}
+				seenDistro[key] = len(out)
 			}
-			seenDistro[key] = len(out)
 		}
 		out = append(out, p)
 	}
 	return out
+}
+
+// MergeWTFragmentProfiles 将 Windows Terminal Fragment 新增条目与 updates 补丁合并到基础配置列表：
+// 1. 跳过 GUID / ID 已存在或已在 settings.json 中显式 hidden 的 Fragment 条目；
+// 2. 跳过指向同一 WSL 发行版（如 Canonical Store 条目与 Microsoft.WSL Fragment 共存）的重复条目；
+// 3. 应用 updates 补丁并再次执行 WSL 发行版去重。
+func MergeWTFragmentProfiles(base []Profile, hiddenGUIDs []string, fragProfiles []Profile, fragPatches map[string]ProfilePatch) []Profile {
+	out := append([]Profile(nil), base...)
+	if len(fragProfiles) > 0 {
+		existingGuids := map[string]bool{}
+		existingIDs := map[string]bool{}
+		existingDistros := map[string]bool{}
+		for _, g := range hiddenGUIDs {
+			if norm := normalizeWTGuidKey(g); norm != "" {
+				existingGuids[norm] = true
+			}
+		}
+		for _, p := range out {
+			if g := normalizeWTGuidKey(p.WTGuid); g != "" {
+				existingGuids[g] = true
+			}
+			existingIDs[strings.ToLower(p.ID)] = true
+			if p.Kind == "wsl" {
+				if key := strings.ToLower(strings.TrimSpace(p.Distro)); key != "" {
+					existingDistros[key] = true
+				}
+			}
+		}
+		for _, fp := range fragProfiles {
+			g := normalizeWTGuidKey(fp.WTGuid)
+			if (g != "" && existingGuids[g]) || existingIDs[strings.ToLower(fp.ID)] {
+				continue
+			}
+			if fp.Kind == "wsl" {
+				if isInternalWSLDistro(fp.Distro) {
+					continue
+				}
+				if key := strings.ToLower(strings.TrimSpace(fp.Distro)); key != "" && existingDistros[key] {
+					continue
+				}
+			}
+			out = append(out, fp)
+			if g != "" {
+				existingGuids[g] = true
+			}
+			existingIDs[strings.ToLower(fp.ID)] = true
+			if fp.Kind == "wsl" {
+				if key := strings.ToLower(strings.TrimSpace(fp.Distro)); key != "" {
+					existingDistros[key] = true
+				}
+			}
+		}
+	}
+	if len(fragPatches) > 0 {
+		out = ApplyProfilePatches(out, fragPatches)
+	}
+	return deduplicateProfiles(out)
 }
 
 // inferDynamicWTCommandLine 为 Windows Terminal 自动生成的动态 Profile 补全真实启动命令
@@ -1133,6 +1211,9 @@ func parseWTFragmentJSONWithEnv(raw, sourceName string, lookupEnv func(string) (
 		kind := "windows"
 		osFamily := "windows11"
 		if isWSL {
+			if isInternalWSLDistro(distro) {
+				continue
+			}
 			kind = "wsl"
 			osFamily = inferOSFamilyFromName(firstNonEmpty(distro, name))
 		}

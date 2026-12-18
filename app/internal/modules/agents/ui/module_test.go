@@ -53,6 +53,11 @@ type stubAgentsHost struct {
 	copiedTexts   []string
 	saveCfgCalled int
 	refreshCalled int
+	uiMu          sync.Mutex
+	uiCond        *sync.Cond
+	uiRunning     bool
+	uiQueue       []func()
+	onUpdateUI    func()
 }
 
 type stubTerminalPort struct {
@@ -152,10 +157,64 @@ func (h *stubAgentsHost) Toast(spec host.ToastSpec) {
 }
 func (h *stubAgentsHost) Notify(_ host.NotificationSpec)                {}
 func (h *stubAgentsHost) TrackFeature(_, _, _ string, _ map[string]any) {}
-func (h *stubAgentsHost) UpdateUI(fn func()) {
-	if fn != nil {
-		fn()
+func (h *stubAgentsHost) drainUILocked() {
+	for len(h.uiQueue) > 0 {
+		next := h.uiQueue[0]
+		h.uiQueue = h.uiQueue[1:]
+		onUI := h.onUpdateUI
+		h.uiMu.Unlock()
+		next()
+		if onUI != nil {
+			onUI()
+		}
+		h.uiMu.Lock()
 	}
+}
+
+func (h *stubAgentsHost) UpdateUI(fn func()) {
+	if fn == nil {
+		return
+	}
+	h.uiMu.Lock()
+	h.uiQueue = append(h.uiQueue, fn)
+	if h.uiRunning {
+		h.uiMu.Unlock()
+		return
+	}
+	h.uiRunning = true
+	defer func() {
+		h.uiRunning = false
+		if h.uiCond != nil {
+			h.uiCond.Broadcast()
+		}
+		h.uiMu.Unlock()
+	}()
+	h.drainUILocked()
+}
+
+// RunUI runs fn on the caller goroutine serialized against all UpdateUI callbacks (safe for t.Fatalf and -race).
+func (h *stubAgentsHost) RunUI(fn func()) {
+	if fn == nil {
+		return
+	}
+	h.uiMu.Lock()
+	if h.uiCond == nil {
+		h.uiCond = sync.NewCond(&h.uiMu)
+	}
+	for h.uiRunning {
+		h.uiCond.Wait()
+	}
+	h.uiRunning = true
+	h.uiMu.Unlock()
+
+	defer func() {
+		h.uiMu.Lock()
+		h.drainUILocked()
+		h.uiRunning = false
+		h.uiCond.Broadcast()
+		h.uiMu.Unlock()
+	}()
+	fn()
 }
 func (h *stubAgentsHost) Config() appcfg.Config {
 	h.mu.Lock()
@@ -321,8 +380,8 @@ func TestAgentsOverlaysAndCustomConfigModal(t *testing.T) {
 		t.Fatalf("Init failed: %v", err)
 	}
 	m.RegisterOverlays(h.Overlays())
-	if h.Overlays().Len() != 6 {
-		t.Fatalf("expected 6 overlays registered, got %d", h.Overlays().Len())
+	if h.Overlays().Len() != 8 {
+		t.Fatalf("expected 8 overlays registered, got %d", h.Overlays().Len())
 	}
 	m.LoadDemoData()
 
@@ -626,12 +685,23 @@ func TestMyGo10ReactivityEditorAndSearchFocusRetention(t *testing.T) {
 	tt.Resize(700, 800)
 	tt.Resize(1280, 800)
 
-	// 2. 打开配置编辑抽屉 -> Raw Tab，确认 editor.View 处于粗粒度 uikit.Dynamic 之外，
-	// 触发 uikit.BumpUI() 时编辑器焦点、内容与软换行切换均稳定保持
+	// 2. 打开配置编辑抽屉 -> Raw Tab：默认隐私模式下展示只读脱敏预览，点击「切明文编辑」后进入可编辑 CodeEditor，
+	// 确认 editor.View 处于粗粒度 uikit.Dynamic 之外，触发 uikit.BumpUI() 时焦点、内容与软换行切换均稳定保持
 	ag := m.agents[0]
 	m.OpenAgentEditor(ag.Key, 1)
 	uikit.BumpUI()
 	tt.Frame()
+
+	if !m.privacyMask() {
+		t.Fatal("expected PrivacyMask enabled by default")
+	}
+	if err := tt.Click(i18n.T("t_privacy_action_reveal_edit")); err != nil {
+		t.Fatalf("click reveal-edit in privacy raw tab failed: %v", err)
+	}
+	tt.Frame()
+	if !m.privacyMask() || !m.editorDrawer.RevealRawForEdit {
+		t.Fatal("expected reveal-edit button to unlock locally while keeping global PrivacyMask enabled")
+	}
 
 	if m.editorDrawer.CodeEditor == nil {
 		t.Fatal("expected CodeEditor initialized for Raw tab")

@@ -134,13 +134,12 @@ func TestEditorVerticalTabRailAndOpenTabsDropdown(t *testing.T) {
 	t.Cleanup(tt.Close)
 	tt.Frame()
 
-	// 1. Horizontal mode shows duplicate disambig hints, Open (4) dropdown, and Vertical switch button.
+	// 1. Horizontal mode shows duplicate disambig hints and consolidated More dropdown menu (including vertical switch).
 	if !tt.HasText("core_pilot") || !tt.HasText("llysc") || !tt.HasText("website") || !tt.HasText("server_admin_ui") {
 		t.Fatal("expected horizontal tab bar to show duplicate-name parent disambiguation hints")
 	}
-	openLbl := i18n.Tf("t_codews_tabs_open_count", i18n.Args{"count": 4})
-	if err := tt.Click(openLbl); err != nil {
-		t.Fatalf("Click Open(4) dropdown button failed: %v", err)
+	if err := tt.Click(i18n.T("t_codews_tabs_more")); err != nil {
+		t.Fatalf("Click tab bar More dropdown button failed: %v", err)
 	}
 	tt.Frame()
 	if !tt.HasText("core_pilot (2)") || !tt.HasText("llysc (2)") {

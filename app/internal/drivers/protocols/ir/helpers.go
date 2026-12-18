@@ -668,7 +668,8 @@ func SanitizeGrokResponsesBody(body map[string]any) {
 	}
 	delete(body, "prompt_cache_retention")
 	delete(body, "safety_identifier")
-	if strings.HasPrefix(BaseModelName(AsString(body["model"])), "grok-4.5") {
+	baseModel := BaseModelName(AsString(body["model"]))
+	if strings.HasPrefix(baseModel, "grok-4.5") || strings.HasPrefix(baseModel, "grok-4.6") {
 		delete(body, "presence_penalty")
 		delete(body, "frequency_penalty")
 		delete(body, "stop")
@@ -694,8 +695,17 @@ func SanitizeGrokResponsesBody(body map[string]any) {
 				continue
 			}
 			if AsString(item["type"]) == "reasoning" {
-				if val, exists := item["content"]; exists && val == nil {
-					delete(item, "content")
+				delete(item, "status")
+				if val, exists := item["content"]; exists {
+					if val == nil {
+						delete(item, "content")
+					} else if parts := AsSlice(val); len(parts) > 0 {
+						for _, rawPart := range parts {
+							if pm := AsMap(rawPart); pm != nil && AsString(pm["type"]) == "" {
+								pm["type"] = "reasoning_text"
+							}
+						}
+					}
 				}
 			}
 		}

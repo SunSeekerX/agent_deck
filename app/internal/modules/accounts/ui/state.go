@@ -13,6 +13,7 @@ import (
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/filelock"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 )
 
@@ -26,6 +27,8 @@ type savedAccountsSnapshotSetter interface {
 type accountNoteModalState struct {
 	Open         bool
 	AccountID    string
+	AgentName    string
+	AccountRaw   string
 	AccountLabel string
 	Note         string
 }
@@ -37,6 +40,22 @@ type accountSwitchGuardModalState struct {
 	UnsavedCurrent   *registry.DiscoveredAgent
 	SaveCurrentFirst bool
 	Busy             bool
+}
+
+// accountEnvSyncModalState 跨环境同步账号弹窗状态（默认仅复制到目标账号库，可选立即切换并带切前防覆盖保护）
+type accountEnvSyncModalState struct {
+	Open              bool
+	ProbeSeq          uint64
+	Probing           bool
+	Busy              bool
+	Source            registry.SavedOAuthAccount
+	TargetEnv         envscan.Environment
+	Mode              int // 0=仅复制到目标账号库（默认）, 1=复制并立即切换登录
+	TargetActive      *registry.OAuthAccount
+	TargetAgent       *registry.DiscoveredAgent
+	TargetActiveSaved bool
+	SaveTargetFirst   bool
+	SourceInTarget    bool
 }
 
 // vaultCryptoModalState 加密导出/导入 OAuth 账号库弹窗状态
@@ -183,23 +202,50 @@ func (m *Module) ensureMutableDemoAgents() []registry.DiscoveredAgent {
 // PrivacyMask 返回当前是否开启隐私打码
 func (m *Module) PrivacyMask() bool { return m.privacyMask }
 
-// TogglePrivacyMask 切换隐私打码状态并持久化到应用配置
+// TogglePrivacyMask 切换隐私打码状态并持久化到应用配置、广播全局刷新事件
 func (m *Module) TogglePrivacyMask() {
-	m.privacyMask = !m.privacyMask
 	if m.host != nil {
-		mask := m.privacyMask
-		m.host.UpdateConfig(func(cfg *appcfg.Config) {
-			cfg.PrivacyMask = mask
-		})
-		m.host.SaveConfigAsync()
+		m.privacyMask = host.TogglePrivacyMask(m.host)
+		if m.privacyMask {
+			m.vaultCrypto.ShowPass = false
+		}
+		m.bumpList()
+		m.bumpModal()
+		return
+	}
+	m.privacyMask = !m.privacyMask
+	if m.privacyMask {
+		m.vaultCrypto.ShowPass = false
 	}
 	m.bumpList()
+	m.bumpModal()
 }
 
 // FormatAccountDisplay 按当前隐私打码开关返回用于展示的账号文本
 func (m *Module) FormatAccountDisplay(raw string) string {
 	if m.privacyMask {
 		return registry.MaskAccountPrivacy(raw)
+	}
+	return raw
+}
+
+func (m *Module) maskPath(raw string) string {
+	if m.privacyMask {
+		return privacy.MaskPath(raw)
+	}
+	return raw
+}
+
+func (m *Module) maskEnvLabel(raw string) string {
+	if m.privacyMask {
+		return privacy.MaskEnvLabel(raw)
+	}
+	return raw
+}
+
+func (m *Module) maskFreeText(raw string) string {
+	if m.privacyMask {
+		return privacy.MaskFreeText(raw)
 	}
 	return raw
 }
@@ -397,10 +443,173 @@ func (m *Module) OpenAccountNoteModal(acc registry.SavedOAuthAccount) {
 	m.noteModal = accountNoteModalState{
 		Open:         true,
 		AccountID:    acc.ID,
+		AgentName:    acc.AgentName,
+		AccountRaw:   acc.Account,
 		AccountLabel: acc.AgentName + " · " + m.FormatAccountDisplay(acc.Account),
 		Note:         acc.Note,
 	}
 	m.bumpModal()
+}
+
+func (m *Module) isOAuthSavedInEnv(agentID, envID string, oa *registry.OAuthAccount) bool {
+	if oa == nil {
+		return false
+	}
+	for _, acc := range m.savedAccounts() {
+		if !strings.EqualFold(acc.AgentID, agentID) || !strings.EqualFold(acc.EnvID, envID) {
+			continue
+		}
+		if acc.Fingerprint != "" && oa.Fingerprint != "" && acc.Fingerprint == oa.Fingerprint {
+			return true
+		}
+		if oa.Account != "" && strings.EqualFold(acc.Account, oa.Account) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Module) isAccountSavedInEnv(src registry.SavedOAuthAccount, envID string) bool {
+	for _, acc := range m.savedAccounts() {
+		if !strings.EqualFold(acc.AgentID, src.AgentID) || !strings.EqualFold(acc.EnvID, envID) {
+			continue
+		}
+		if src.Fingerprint != "" && acc.Fingerprint != "" && acc.Fingerprint == src.Fingerprint {
+			return true
+		}
+		if src.Account != "" && strings.EqualFold(acc.Account, src.Account) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Module) findTargetDiscoveredAgent(agentID string, targetEnv envscan.Environment, detected *registry.OAuthAccount) *registry.DiscoveredAgent {
+	for _, ag := range m.agents() {
+		if strings.EqualFold(ag.Spec.ID, agentID) && strings.EqualFold(ag.Env.ID, targetEnv.ID) {
+			cp := ag
+			if detected != nil {
+				cp.OAuth = detected
+			}
+			return &cp
+		}
+	}
+	if detected == nil {
+		return nil
+	}
+	spec, ok := registry.FindSpec(agentID)
+	if !ok {
+		spec = registry.AgentSpec{ID: agentID, Name: agentID}
+	}
+	return &registry.DiscoveredAgent{
+		Key:       targetEnv.ID + ":" + spec.ID,
+		Spec:      spec,
+		Env:       targetEnv,
+		Installed: true,
+		OAuth:     detected,
+	}
+}
+
+func (m *Module) envSyncHasUnsavedTarget() bool {
+	st := &m.envSync
+	return st.TargetActive != nil && st.TargetActive.Active && !st.TargetActiveSaved
+}
+
+// OpenAccountEnvSyncModal 打开跨环境同步选择弹窗：默认仅复制到目标环境账号库，并实时探测目标环境当前登录状态。
+func (m *Module) OpenAccountEnvSyncModal(acc registry.SavedOAuthAccount, targetEnv envscan.Environment) {
+	seq := m.envSync.ProbeSeq + 1
+	var (
+		initActive      *registry.OAuthAccount
+		initAgent       *registry.DiscoveredAgent
+		initActiveSaved bool
+	)
+	for _, ag := range m.agents() {
+		if strings.EqualFold(ag.Spec.ID, acc.AgentID) && strings.EqualFold(ag.Env.ID, targetEnv.ID) && ag.OAuth != nil && ag.OAuth.Active {
+			cpAg := ag
+			cpOA := *ag.OAuth
+			cpAg.OAuth = &cpOA
+			initActive = &cpOA
+			initAgent = &cpAg
+			initActiveSaved = m.isOAuthSavedInEnv(acc.AgentID, targetEnv.ID, initActive)
+			break
+		}
+	}
+	shouldProbe := !m.isDemo() && strings.TrimSpace(targetEnv.HomeDir) != ""
+	m.envSync = accountEnvSyncModalState{
+		Open:              true,
+		ProbeSeq:          seq,
+		Probing:           shouldProbe,
+		Busy:              false,
+		Source:            acc,
+		TargetEnv:         targetEnv,
+		Mode:              0, // 默认仅复制到目标环境账号库
+		TargetActive:      initActive,
+		TargetAgent:       initAgent,
+		TargetActiveSaved: initActiveSaved,
+		SaveTargetFirst:   initActive != nil && initActive.Active && !initActiveSaved && initActive.CanSwitch,
+		SourceInTarget:    m.isAccountSavedInEnv(acc, targetEnv.ID),
+	}
+	m.bumpModal()
+
+	if !shouldProbe {
+		return
+	}
+	agentID := acc.AgentID
+	envCopy := targetEnv
+	accCopy := acc
+	go func() {
+		detected := registry.DetectOAuthAccount(envCopy, agentID)
+		m.updateUI(func() {
+			if !m.envSync.Open || m.envSync.ProbeSeq != seq {
+				return
+			}
+			m.envSync.Probing = false
+			m.envSync.SourceInTarget = m.isAccountSavedInEnv(accCopy, envCopy.ID)
+			if detected != nil && detected.Active {
+				saved := m.isOAuthSavedInEnv(agentID, envCopy.ID, detected)
+				m.envSync.TargetActive = detected
+				m.envSync.TargetAgent = m.findTargetDiscoveredAgent(agentID, envCopy, detected)
+				m.envSync.TargetActiveSaved = saved
+				m.envSync.SaveTargetFirst = !saved && detected.CanSwitch
+			} else {
+				m.envSync.TargetActive = nil
+				m.envSync.TargetAgent = nil
+				m.envSync.TargetActiveSaved = false
+				m.envSync.SaveTargetFirst = false
+			}
+		})
+	}()
+}
+
+// commitAccountEnvSyncModal 按弹窗内用户明确选择的模式执行跨环境同步。
+func (m *Module) commitAccountEnvSyncModal() {
+	st := &m.envSync
+	if !st.Open || st.Busy {
+		return
+	}
+	if st.Mode == 1 && st.Probing {
+		return
+	}
+	mode := st.Mode
+	source := st.Source
+	targetEnv := st.TargetEnv
+	targetAgent := st.TargetAgent
+	saveFirst := mode == 1 && m.envSyncHasUnsavedTarget() && st.SaveTargetFirst &&
+		st.TargetActive != nil && st.TargetActive.CanSwitch && targetAgent != nil
+
+	st.Open = false
+	st.Busy = false
+	m.bumpModal()
+
+	if mode == 0 {
+		m.copyAccountToEnvAsync(source, targetEnv)
+		return
+	}
+	if saveFirst {
+		m.captureTargetThenSyncAccountToEnvAsync(*targetAgent, source, targetEnv)
+		return
+	}
+	m.syncAccountToEnvAsync(source, targetEnv)
 }
 
 // OpenAccountSwitchGuardModal 在切号前检测当前活跃账号是否已收藏，未收藏时提供“先收藏再切换”防丢保护
@@ -772,11 +981,95 @@ func (m *Module) commitAccountNoteModal() {
 	}()
 }
 
+func (m *Module) copyAccountToEnvAsync(acc registry.SavedOAuthAccount, targetEnv envscan.Environment) {
+	if m.isDemo() {
+		now := time.Now().UTC()
+		cloned := acc
+		cloned.ID = fmt.Sprintf("demo-copy-%s-%d", acc.AgentID, now.UnixMilli())
+		cloned.EnvID = targetEnv.ID
+		cloned.EnvLabel = firstNonEmpty(targetEnv.Label, targetEnv.ID)
+		cloned.SavedAt = now
+		cloned.LastUsedAt = time.Time{}
+		m.ensureMutableDemoAccounts()
+		m.upsertAccountOverride(cloned)
+		m.bumpList()
+		m.toast(i18n.T("t_accounts_copy_env_success_title"), i18n.Tf("t_accounts_copy_env_success_desc", i18n.Args{
+			"account": m.FormatAccountDisplay(acc.Account),
+			"env":     firstNonEmpty(targetEnv.Label, targetEnv.ID),
+		}), "success")
+		return
+	}
+	dataDir := m.dataDir()
+	go func() {
+		_, err := registry.CopyAccountToEnv(dataDir, acc.ID, targetEnv)
+		var (
+			list    []registry.SavedOAuthAccount
+			listErr error
+		)
+		if err == nil {
+			list, listErr = registry.ListSavedAccounts(dataDir)
+		}
+		m.updateUI(func() {
+			if err != nil {
+				m.toast(i18n.T("t_accounts_copy_env_failed_title"), i18n.FormatError(err), "error")
+				return
+			}
+			m.applyFreshSavedAccounts(list, listErr)
+			m.toast(i18n.T("t_accounts_copy_env_success_title"), i18n.Tf("t_accounts_copy_env_success_desc", i18n.Args{
+				"account": m.FormatAccountDisplay(acc.Account),
+				"env":     firstNonEmpty(targetEnv.Label, targetEnv.ID),
+			}), "success")
+		})
+	}()
+}
+
+func (m *Module) captureTargetThenSyncAccountToEnvAsync(targetAg registry.DiscoveredAgent, source registry.SavedOAuthAccount, targetEnv envscan.Environment) {
+	if m.isDemo() {
+		m.captureAgentAccountAsync(targetAg, "")
+		m.syncAccountToEnvAsync(source, targetEnv)
+		return
+	}
+	dataDir := m.dataDir()
+	go func() {
+		rec, capErr := registry.CaptureCurrentAccount(dataDir, targetAg, "")
+		m.updateUI(func() {
+			if capErr != nil {
+				m.toast(i18n.T("t_accounts_guard_save_failed_abort"), i18n.FormatError(capErr), "error")
+				return
+			}
+			m.upsertAccountOverride(rec)
+			m.syncAccountToEnvAsync(source, targetEnv)
+		})
+	}()
+}
+
 func (m *Module) syncAccountToEnvAsync(acc registry.SavedOAuthAccount, targetEnv envscan.Environment) {
 	if m.isDemo() {
+		now := time.Now().UTC()
+		cloned := acc
+		cloned.ID = fmt.Sprintf("demo-sync-%s-%d", acc.AgentID, now.UnixMilli())
+		cloned.EnvID = targetEnv.ID
+		cloned.EnvLabel = firstNonEmpty(targetEnv.Label, targetEnv.ID)
+		cloned.SavedAt = now
+		cloned.LastUsedAt = now
+		m.ensureMutableDemoAccounts()
+		m.upsertAccountOverride(cloned)
+		ags := m.ensureMutableDemoAgents()
+		for i := range ags {
+			if strings.EqualFold(ags[i].Spec.ID, acc.AgentID) && strings.EqualFold(ags[i].Env.ID, targetEnv.ID) {
+				ags[i].OAuth = &registry.OAuthAccount{
+					Provider: acc.Provider, Account: acc.Account, DisplayName: acc.DisplayName,
+					Plan: acc.Plan, AuthMethod: acc.AuthMethod, ExpiresAt: acc.ExpiresAt,
+					Active: true, Fingerprint: acc.Fingerprint, CanSwitch: true,
+				}
+				registry.RefreshAgentAuthInfo(&ags[i])
+			}
+		}
+		m.agentOverride = ags
+		m.bumpList()
 		m.toast(i18n.T("t_accounts_sync_success_title"), i18n.Tf("t_accounts_sync_success_desc", i18n.Args{
 			"account": m.FormatAccountDisplay(acc.Account),
-			"env":     targetEnv.Label,
+			"env":     firstNonEmpty(targetEnv.Label, targetEnv.ID),
 		}), "success")
 		return
 	}
@@ -819,7 +1112,7 @@ func (m *Module) syncAccountToEnvAsync(acc registry.SavedOAuthAccount, targetEnv
 			}
 			m.toast(i18n.T("t_accounts_sync_success_title"), i18n.Tf("t_accounts_sync_success_desc", i18n.Args{
 				"account": m.FormatAccountDisplay(acc.Account),
-				"env":     targetEnv.Label,
+				"env":     firstNonEmpty(targetEnv.Label, targetEnv.ID),
 			}), "success")
 			if reloadPlan != nil {
 				if reloadPort, ok := host.UseService[registry.ClientReloadPort](m.host); ok && reloadPort != nil {
@@ -863,8 +1156,9 @@ func (m *Module) exportVaultCryptoAsync(writeToFile bool) {
 				return
 			}
 			if writeToFile {
-				st.StatusMsg = i18n.Tf("t_accounts_crypto_export_file_ok", i18n.Args{"path": filePath})
-				m.toast(i18n.T("t_accounts_crypto_export_ok_title"), filePath, "success")
+				shownPath := m.maskPath(filePath)
+				st.StatusMsg = i18n.Tf("t_accounts_crypto_export_file_ok", i18n.Args{"path": shownPath})
+				m.toast(i18n.T("t_accounts_crypto_export_ok_title"), shownPath, "success")
 			} else {
 				m.copyToClipboard(i18n.T("t_accounts_crypto_modal_title"), string(blob))
 				st.StatusMsg = i18n.T("t_accounts_crypto_export_copy_ok")

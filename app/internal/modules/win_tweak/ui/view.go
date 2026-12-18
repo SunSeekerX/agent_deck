@@ -97,10 +97,20 @@ type wtBodyKey struct {
 	busyPreset   string
 	busySnap     string
 	busyTool     string
-	modCnt       int
-	totalCnt     int
-	snapCnt      int
-	locale       string
+	modCnt         int
+	totalCnt       int
+	snapCnt        int
+	imeLoaded      bool
+	imeLoading     bool
+	imeBusy        bool
+	imeSupported   bool
+	imeHasExtra    bool
+	imeReason      string
+	imeSnap        string
+	imeDetectedCnt int
+	imeWinOvLock   bool
+	imeErr         string
+	locale         string
 }
 
 func (m *Module) wtBodyStateKey(trackQuery bool) wtBodyKey {
@@ -111,25 +121,37 @@ func (m *Module) wtBodyStateKey(trackQuery bool) wtBodyKey {
 		q = m.currentWinTweakQuery()
 	}
 	modCnt, totalCnt := m.countModifiedWinTweaks()
+	st := m.ensureSysOpsUI()
+	imeDetCnt := len(st.IMEState.DetectedLangTags) + len(st.IMEState.DetectedPreloadIDs) + len(st.IMEState.DetectedCTFLangIDs)
 	return wtBodyKey{
-		rev:          m.bodyRev.Peek(),
-		query:        q,
-		riskFilter:   m.wtWS.RiskFilter,
-		appxCat:      m.wtWS.AppXCatFilter,
-		appxProv:     m.wtWS.AppXIncludeProv,
-		expandedSig:  wtBoolMapSig(m.wtWS.Expanded),
-		selTweaksSig: wtSelectionSig(&m.wtWS.SelectedTweaks),
-		selAppXSig:   wtSelectionSig(&m.wtWS.SelectedAppX),
-		selSWSig:     wtSelectionSig(&m.wtWS.SelectedSoftware),
-		busy:         m.wtWS.Busy,
-		busySpec:     m.wtWS.BusySpecID,
-		busyPreset:   m.wtWS.BusyPresetID,
-		busySnap:     m.wtWS.BusySnapID,
-		busyTool:     m.wtWS.BusyToolID,
-		modCnt:       modCnt,
-		totalCnt:     totalCnt,
-		snapCnt:      len(m.wtWS.Snapshots),
-		locale:       i18n.Active(),
+		rev:            m.bodyRev.Peek(),
+		query:          q,
+		riskFilter:     m.wtWS.RiskFilter,
+		appxCat:        m.wtWS.AppXCatFilter,
+		appxProv:       m.wtWS.AppXIncludeProv,
+		expandedSig:    wtBoolMapSig(m.wtWS.Expanded),
+		selTweaksSig:   wtSelectionSig(&m.wtWS.SelectedTweaks),
+		selAppXSig:     wtSelectionSig(&m.wtWS.SelectedAppX),
+		selSWSig:       wtSelectionSig(&m.wtWS.SelectedSoftware),
+		busy:           m.wtWS.Busy,
+		busySpec:       m.wtWS.BusySpecID,
+		busyPreset:     m.wtWS.BusyPresetID,
+		busySnap:       m.wtWS.BusySnapID,
+		busyTool:       m.wtWS.BusyToolID,
+		modCnt:         modCnt,
+		totalCnt:       totalCnt,
+		snapCnt:        len(m.wtWS.Snapshots),
+		imeLoaded:      st.IMELoaded,
+		imeLoading:     st.IMELoading,
+		imeBusy:        st.IMEBusy,
+		imeSupported:   st.IMEState.Supported,
+		imeHasExtra:    st.IMEState.HasExtraTraditional,
+		imeReason:      st.IMEState.UnsupportedReason,
+		imeSnap:        st.IMELastSnapPath,
+		imeDetectedCnt: imeDetCnt,
+		imeWinOvLock:   st.IMEState.HasWinUIOverrideLock,
+		imeErr:         st.IMEState.Error,
+		locale:         i18n.Active(),
 	}
 }
 
@@ -1249,6 +1271,10 @@ func (m *Module) renderCuratedSoftwareCard(p uikit.Palette, sw wintweak.CuratedS
 }
 
 func (m *Module) renderWinTweakToolsAndSnapshotsTab(p uikit.Palette) {
+	st := m.ensureSysOpsUI()
+	if !st.IMELoaded && !st.IMELoading {
+		ui.Current().After(0, m.ensureIMECleanupLoaded)
+	}
 	ui.ScrollView().Key("wt-scroll-tools").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
 		ui.Column().Selectable().Style(s.Gap(12), s.Padding(0, 2, 16, 0)).Children(func() {
 			ui.DynamicOn(func() wtBodyKey {
@@ -1257,6 +1283,10 @@ func (m *Module) renderWinTweakToolsAndSnapshotsTab(p uikit.Palette) {
 				lq := strings.ToLower(k.query)
 				cleanups := wintweak.CleanupActions()
 				tools := wintweak.QuickTools()
+
+			// 零、当前用户多余繁体输入语言专项清理（独立于双向开关列表，增量快照无损回退）
+			m.renderIMECleanupMaintenanceCard(p, lq)
+
 			// 一、Dism++ 风格安全空间回收与组件瘦身
 			ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
 
@@ -1364,6 +1394,94 @@ func (m *Module) renderWinTweakToolsAndSnapshotsTab(p uikit.Palette) {
 			}
 			})
 		})
+	})
+}
+
+func (m *Module) renderIMECleanupMaintenanceCard(p uikit.Palette, lq string) {
+	st := m.ensureSysOpsUI()
+	secTitle := i18n.T("t_sysops_ime_section_title")
+	cardTitle := i18n.T("t_sysops_ime_card_title")
+	detected := formatIMEDetectedSummary(st.IMEState)
+	kept := strings.Join(st.IMEState.KeptLangTags, ", ")
+	if kept == "" {
+		kept = "zh-Hans-CN"
+	}
+	if lq != "" {
+		hay := strings.ToLower(secTitle + " " + cardTitle + " " + detected + " " + kept + " ime cht zh-hant bopomofo")
+		if !strings.Contains(hay, lq) {
+			return
+		}
+	}
+
+	ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
+		ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(14, 14), s.TextColor(p.Accent), s.NoShrink(true))
+		ui.Text(secTitle).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+	})
+
+	active := st.IMELoaded && st.IMEState.Supported && st.IMEState.HasExtraTraditional
+	card := ui.Column().Key("wt-ime-cleanup-card").Style(s.Width(s.Fill), s.Padding(10, 13), s.Gap(6))
+	uikit.StyleCard(card, p, active, false).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(200), s.Gap(3)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+					ui.Text(cardTitle).Style(s.FontSize(p.FS(12.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
+					uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, wintweak.ScopeLabel(wintweak.ScopeUser))
+					switch {
+					case !st.IMELoaded || st.IMELoading || st.IMEBusy:
+						uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_wintweak_ui_busy"))
+					case !st.IMEState.Supported && st.IMEState.UnsupportedReason == "traditional_ui":
+						uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.T("t_sysops_ime_badge_protected"))
+					case !st.IMEState.Supported:
+						uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.T("t_sysops_ime_badge_no_simp"))
+					case st.IMEState.HasExtraTraditional:
+						uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_sysops_ime_badge_detected"))
+					default:
+						uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_sysops_ime_badge_clean"))
+					}
+				})
+
+				var summaryTxt string
+				switch {
+				case !st.IMELoaded && st.IMELoading:
+					summaryTxt = i18n.T("t_wintweak_ui_busy")
+				case !st.IMEState.Supported && st.IMEState.UnsupportedReason == "traditional_ui":
+					summaryTxt = i18n.T("t_sysops_ime_summary_protected")
+				case !st.IMEState.Supported:
+					summaryTxt = i18n.T("t_sysops_ime_summary_no_simp")
+				case st.IMEState.HasExtraTraditional:
+					summaryTxt = i18n.Tf("t_sysops_ime_summary_detected", i18n.Args{"detected": detected, "kept": kept})
+				default:
+					summaryTxt = i18n.Tf("t_sysops_ime_summary_clean", i18n.Args{"kept": kept})
+				}
+				ui.Text(summaryTxt).Style(s.FontSize(p.FS(11.5)), s.TextColor(p.TextSecondary))
+			})
+
+			ui.Row().Style(s.Gap(6), s.NoShrink(true), s.Align(s.Center), s.Wrap(true)).Children(func() {
+				if st.IMELastSnapPath != "" {
+					uikit.RenderPillButton(p, "wt-ime-rollback", uikit.IconHistory, i18n.T("t_sysops_ime_btn_rollback"), st.IMEBusy || st.IMELoading, func() {
+						m.RequestRollbackExtraTraditionalIME()
+					})
+				}
+				uikit.RenderPillButton(p, "wt-ime-refresh", uikit.IconRefresh, i18n.T("t_sysops_ime_btn_refresh"), st.IMELoading || st.IMEBusy, func() {
+					m.RefreshIMECleanupAsync(true)
+				})
+				if st.IMELoaded && st.IMEState.Supported && st.IMEState.HasExtraTraditional && !st.IMEBusy && !st.IMELoading {
+					uikit.RenderPrimaryAction(p, "wt-ime-clean", uikit.IconSparkle, i18n.T("t_sysops_ime_btn_clean"), func() {
+						m.RequestCleanExtraTraditionalIME()
+					})
+				}
+			})
+		})
+
+		if st.IMELoaded && st.IMEState.Supported && st.IMEState.HasWinUIOverrideLock {
+			ui.Text(i18n.T("t_sysops_ime_win_override_hint")).Style(s.FontSize(p.FS(11)), s.TextColor(p.Warning))
+		}
+		if strings.TrimSpace(st.IMEState.Error) != "" {
+			ui.Text(st.IMEState.Error).Style(s.FontSize(p.FS(11)), s.TextColor(p.Danger))
+		}
+		if st.IMENotice != "" {
+			ui.Text(st.IMENotice).Style(s.FontSize(p.FS(11)), s.TextColor(p.Warning))
+		}
 	})
 }
 

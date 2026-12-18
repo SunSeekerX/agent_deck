@@ -171,7 +171,31 @@ func (s *Service) probeSpec(ctx context.Context, spec TweakSpec, sys SystemOverv
 
 	for _, ov := range rule.Overrides {
 		ovVal, oerr := s.backend.ReadRegValue(ov.Target.Root, ov.Target.Path, ov.Target.Name)
-		if oerr != nil || !ovVal.ValExisted {
+		if oerr != nil {
+			if ov.RequireVal != "" || spec.ID == "disable_mspinyin_cht_switch" {
+				st.ReadError = oerr.Error()
+				st.CurrentValue = spec.DefaultValue
+				st.CurrentLabel = spec.OptionLabel(st.CurrentValue)
+				return st
+			}
+			continue
+		}
+		if ov.RequireVal != "" && ov.MismatchVal != "" {
+			if !ovVal.ValExisted || ovVal.Kind != ov.Kind || encodeRegValForMatch(ovVal, ov.Kind) != ov.RequireVal {
+				st.CurrentValue = ov.MismatchVal
+				st.CurrentLabel = spec.OptionLabel(st.CurrentValue)
+				st.Modified = st.CurrentValue != spec.DefaultValue
+				return st
+			}
+			continue
+		}
+		if !ovVal.ValExisted {
+			if ov.MissingVal != "" {
+				st.CurrentValue = ov.MissingVal
+				st.CurrentLabel = spec.OptionLabel(st.CurrentValue)
+				st.Modified = st.CurrentValue != spec.DefaultValue
+				return st
+			}
 			continue
 		}
 		ovKey := encodeRegValForMatch(ovVal, ov.Kind)
@@ -212,6 +236,9 @@ func (s *Service) probeSpec(ctx context.Context, spec TweakSpec, sys SystemOverv
 	}
 
 	rawKey := encodeRegValForMatch(val, rule.Kind)
+	if spec.ID == "disable_ime_toggle_hotkeys" && val.Kind != rule.Kind {
+		rawKey = ""
+	}
 	if mapped, ok := rule.ValueMap[rawKey]; ok {
 		st.CurrentValue = mapped
 	} else if mappedCI, ok := lookupCaseInsensitive(rule.ValueMap, rawKey); ok {
@@ -341,7 +368,8 @@ func (s *Service) ApplyBatch(ctx context.Context, sys SystemOverview, states map
 	seenReg := map[string]bool{}
 	var userRegOps []RegOp
 	var machineRegOps []RegOp
-	var specials []SpecialApplyItem
+	var userSpecials []SpecialApplyItem
+	var machineSpecials []SpecialApplyItem
 	needsAdmin := false
 	res := ApplyResult{
 		ActionTitle:  actionTitle,
@@ -374,10 +402,15 @@ func (s *Service) ApplyBatch(ctx context.Context, sys SystemOverview, states map
 
 		if spec.SpecialID != "" {
 			snapPayload.SpecialBefore[spec.SpecialID] = ch.BeforeValue
-			specials = append(specials, SpecialApplyItem{
+			spItem := SpecialApplyItem{
 				SpecialID: spec.SpecialID,
 				Value:     ch.AfterValue,
-			})
+			}
+			if spec.Scope == ScopeMachine {
+				machineSpecials = append(machineSpecials, spItem)
+			} else {
+				userSpecials = append(userSpecials, spItem)
+			}
 			continue
 		}
 
@@ -411,16 +444,22 @@ func (s *Service) ApplyBatch(ctx context.Context, sys SystemOverview, states map
 	res.SnapshotPath = snapMeta.SnapPath
 	res.BaselineCreated = snapMeta.BaselineCreated
 
-	// 3. 按当前权限安全分流执行：用户态直写；系统级在非管理员时走单次 UAC 提权执行
+	// 3. 按当前权限安全分流执行：用户态（含 ScopeUser SpecialID）始终在当前登录用户上下文直接执行，
+	// 防止非管理员跨管理员账户 UAC 提权时误写入管理员账户的 HKCU / 语言配置；仅系统级项在非管理员时走单次 UAC 提权。
 	if len(userRegOps) > 0 {
 		if err := s.backend.ApplyRegOps(userRegOps); err != nil {
 			return res, i18n.NewError("t_wintweak_err_apply_user_reg", "应用用户级注册表设置失败", nil, err)
 		}
 	}
-	if len(machineRegOps) > 0 || len(specials) > 0 {
+	for _, sp := range userSpecials {
+		if err := s.backend.ApplySpecial(ctx, sp.SpecialID, sp.Value, sys); err != nil {
+			return res, i18n.NewError("t_wintweak_err_apply_special", "应用系统项 {id} 失败", i18n.Args{"id": sp.SpecialID}, err)
+		}
+	}
+	if len(machineRegOps) > 0 || len(machineSpecials) > 0 {
 		if needsAdmin && !sys.IsAdmin {
 			res.UsedElevation = true
-			if err := s.backend.ApplyElevatedBatch(ctx, machineRegOps, nil, specials, sys); err != nil {
+			if err := s.backend.ApplyElevatedBatch(ctx, machineRegOps, nil, machineSpecials, sys); err != nil {
 				return res, err
 			}
 		} else {
@@ -429,7 +468,7 @@ func (s *Service) ApplyBatch(ctx context.Context, sys SystemOverview, states map
 					return res, i18n.NewError("t_wintweak_err_apply_machine_reg", "应用系统级注册表设置失败", nil, err)
 				}
 			}
-			for _, sp := range specials {
+			for _, sp := range machineSpecials {
 				if err := s.backend.ApplySpecial(ctx, sp.SpecialID, sp.Value, sys); err != nil {
 					return res, i18n.NewError("t_wintweak_err_apply_special", "应用系统项 {id} 失败", i18n.Args{"id": sp.SpecialID}, err)
 				}
@@ -487,6 +526,9 @@ func (s *Service) RollbackFromSnapshot(ctx context.Context, sys SystemOverview, 
 	if len(payload.Changes) == 0 && len(payload.RegSnapshots) == 0 && len(payload.RegTrees) == 0 {
 		return ApplyResult{}, i18n.NewError("t_wintweak_err_snapshot_empty", "快照内容为空，无法回退", nil, nil)
 	}
+	if containsLegacyIMECleanup(payload) {
+		return ApplyResult{}, legacyIMESnapshotError()
+	}
 
 	if payload.SchemaVersion > 2 {
 		return ApplyResult{}, i18n.NewError("t_wintweak_err_snapshot_parse", "解析调优快照失败", nil, fmt.Errorf("unsupported snapshot schema %d", payload.SchemaVersion))
@@ -531,7 +573,8 @@ func (s *Service) RollbackFromSnapshot(ctx context.Context, sys SystemOverview, 
 	var machineRestoreSnaps []RegSnapshotValue
 	var userRegOps []RegOp
 	var machineRegOps []RegOp
-	var specials []SpecialApplyItem
+	var userSpecials []SpecialApplyItem
+	var machineSpecials []SpecialApplyItem
 	needsAdmin := false
 	res := ApplyResult{
 		ActionTitle:  i18n.Lookupf("t_wintweak_rollback_action_title", "回退: {title}", i18n.Args{"title": payload.ActionTitle}),
@@ -573,10 +616,15 @@ func (s *Service) RollbackFromSnapshot(ctx context.Context, sys SystemOverview, 
 			if v, ok := payload.SpecialBefore[spec.SpecialID]; ok && v != "" {
 				restoreVal = v
 			}
-			specials = append(specials, SpecialApplyItem{
+			spItem := SpecialApplyItem{
 				SpecialID: spec.SpecialID,
 				Value:     restoreVal,
-			})
+			}
+			if spec.Scope == ScopeMachine {
+				machineSpecials = append(machineSpecials, spItem)
+			} else {
+				userSpecials = append(userSpecials, spItem)
+			}
 			continue
 		}
 	}
@@ -599,11 +647,16 @@ func (s *Service) RollbackFromSnapshot(ctx context.Context, sys SystemOverview, 
 			return res, i18n.NewError("t_wintweak_err_restore_user_key", "还原用户级注册表键失败", nil, err)
 		}
 	}
+	for _, sp := range userSpecials {
+		if err := s.backend.ApplySpecial(ctx, sp.SpecialID, sp.Value, sys); err != nil {
+			return res, i18n.NewError("t_wintweak_err_restore_special", "还原系统项 {id} 失败", i18n.Args{"id": sp.SpecialID}, err)
+		}
+	}
 
-	if len(machineRestoreSnaps) > 0 || len(machineRegOps) > 0 || len(specials) > 0 {
+	if len(machineRestoreSnaps) > 0 || len(machineRegOps) > 0 || len(machineSpecials) > 0 {
 		if needsAdmin && !sys.IsAdmin {
 			res.UsedElevation = true
-			if err := s.backend.ApplyElevatedBatch(ctx, machineRegOps, machineRestoreSnaps, specials, sys); err != nil {
+			if err := s.backend.ApplyElevatedBatch(ctx, machineRegOps, machineRestoreSnaps, machineSpecials, sys); err != nil {
 				return res, err
 			}
 		} else {
@@ -617,7 +670,7 @@ func (s *Service) RollbackFromSnapshot(ctx context.Context, sys SystemOverview, 
 					return res, i18n.NewError("t_wintweak_err_restore_machine_key", "还原系统级注册表键失败", nil, err)
 				}
 			}
-			for _, sp := range specials {
+			for _, sp := range machineSpecials {
 				if err := s.backend.ApplySpecial(ctx, sp.SpecialID, sp.Value, sys); err != nil {
 					return res, i18n.NewError("t_wintweak_err_restore_special", "还原系统项 {id} 失败", i18n.Args{"id": sp.SpecialID}, err)
 				}
@@ -730,14 +783,7 @@ func regSnapMapKey(root, path, name string) string {
 }
 
 func specUsesKeyLifecycleOp(spec TweakSpec) bool {
-	for _, ops := range spec.ApplyOps {
-		for _, op := range ops {
-			if op.Kind == RegDeleteKey || op.Kind == RegCreateKey {
-				return true
-			}
-		}
-	}
-	return false
+	return len(specRegTreeTargets(spec)) > 0
 }
 
 // CombineWSLFeatureStates 将 WSL 与 VirtualMachinePlatform 两个独立系统功能的状态组合为精确枚举值，

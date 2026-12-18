@@ -131,6 +131,7 @@ func ResponsesToOpenAIChatReq(body []byte, targetModel string) ([]byte, error) {
 					"role":    role,
 					"content": content,
 				})
+
 			case "function_call", "custom_tool_call":
 				callID := asString(item["call_id"])
 				if callID == "" {
@@ -1060,6 +1061,22 @@ func ResponsesToAnthropicReq(body []byte, targetModel string) ([]byte, error) {
 				blocks := convertResponsesContentToAnthropicBlocks(item["content"])
 				appendMessage(role, blocks)
 
+			case "reasoning":
+				// 仅将确认为 Anthropic 原生签名（anth_sig: 前缀）的加密推理项还原为 Claude thinking 块，严禁把 OpenAI encrypted_content 伪装为 Anthropic 签名。
+				rawEnc := asString(item["encrypted_content"])
+				if strings.HasPrefix(rawEnc, anthropicNativeSigPrefix) {
+					anthSig := strings.TrimPrefix(rawEnc, anthropicNativeSigPrefix)
+					if anthSig != "" {
+						appendMessage("assistant", []any{
+							map[string]any{
+								"type":      "thinking",
+								"thinking":  extractResponsesReasoningItemText(item),
+								"signature": anthSig,
+							},
+						})
+					}
+				}
+
 			case "function_call", "custom_tool_call":
 				callID := asString(item["call_id"])
 				if callID == "" {
@@ -1110,39 +1127,45 @@ func ResponsesToAnthropicReq(body []byte, targetModel string) ([]byte, error) {
 		out["system"] = strings.Join(sysParts, "\n\n")
 	}
 
+	tc := mapResponsesToolChoiceToAnthropic(req["tool_choice"])
+	forcedToolChoice := isForcedAnthropicToolChoice(tc)
 	thinkingEnabled := false
-	if reasoning := asMap(req["reasoning"]); reasoning != nil {
-		effort := strings.ToLower(strings.TrimSpace(asString(reasoning["effort"])))
-		var budget int64
-		switch effort {
-		case "low":
-			budget = 2048
-		case "medium":
-			budget = 8192
-		case "high", "xhigh", "max":
-			budget = 16384
-		}
-		if budget > 0 {
-			thinkingEnabled = true
-			if maxTokens <= budget {
-				maxTokens = budget + 4096
-				out["max_tokens"] = maxTokens
+	if !forcedToolChoice {
+		if reasoning := asMap(req["reasoning"]); reasoning != nil {
+			effort := strings.ToLower(strings.TrimSpace(asString(reasoning["effort"])))
+			var budget int64
+			switch effort {
+			case "minimal":
+				budget = 1024
+			case "low":
+				budget = 2048
+			case "medium":
+				budget = 8192
+			case "high", "xhigh", "max":
+				budget = 16384
 			}
-			out["thinking"] = map[string]any{
-				"type":          "enabled",
-				"budget_tokens": budget,
+			if budget > 0 {
+				thinkingEnabled = true
+				if maxTokens <= budget {
+					maxTokens = budget + 4096
+					out["max_tokens"] = maxTokens
+				}
+				out["thinking"] = map[string]any{
+					"type":          "enabled",
+					"budget_tokens": budget,
+				}
 			}
 		}
 	}
 
-	// Anthropic 启用 thinking 时不接受自定义 temperature，关闭时原样透传
+	// Anthropic 启用 thinking 时不接受自定义 temperature / top_p，关闭时原样透传
 	if !thinkingEnabled {
 		if v, ok := req["temperature"]; ok && v != nil {
 			out["temperature"] = v
 		}
-	}
-	if v, ok := req["top_p"]; ok && v != nil {
-		out["top_p"] = v
+		if v, ok := req["top_p"]; ok && v != nil {
+			out["top_p"] = v
+		}
 	}
 	if asBool(req["stream"]) {
 		out["stream"] = true
@@ -1193,7 +1216,7 @@ func ResponsesToAnthropicReq(body []byte, targetModel string) ([]byte, error) {
 		}
 	}
 
-	if tc := mapResponsesToolChoiceToAnthropic(req["tool_choice"]); tc != nil {
+	if tc != nil {
 		out["tool_choice"] = tc
 	}
 
@@ -1296,10 +1319,10 @@ func extractAnthropicUsage(raw any) Usage {
 
 // AnthropicToResponsesResp 将 Anthropic 非流式响应转换为 OpenAI Responses 响应
 func AnthropicToResponsesResp(body []byte, reqModel string) ([]byte, Usage, error) {
-	return anthropicToResponsesRespWithCustom(body, reqModel, nil)
+	return anthropicToResponsesRespWithCustom(body, reqModel, nil, true)
 }
 
-func anthropicToResponsesRespWithCustom(body []byte, reqModel string, customTools map[string]bool) ([]byte, Usage, error) {
+func anthropicToResponsesRespWithCustom(body []byte, reqModel string, customTools map[string]bool, tagNativeAnthropicSig bool) ([]byte, Usage, error) {
 	resp, err := decodeJSONMap(body)
 	if err != nil {
 		return nil, Usage{}, fmt.Errorf("failed to parse Anthropic response: %w", err)
@@ -1325,16 +1348,22 @@ func anthropicToResponsesRespWithCustom(body []byte, reqModel string, customTool
 		}
 		switch asString(block["type"]) {
 		case "thinking":
-			if t := asString(block["thinking"]); t != "" {
-				item := map[string]any{
-					"id":   nextSynthID("rs"),
-					"type": "reasoning",
-					"summary": []any{
+			t := asString(block["thinking"])
+			sig := asString(block["signature"])
+			if t != "" || sig != "" {
+				summary := []any{}
+				if t != "" {
+					summary = []any{
 						map[string]any{"type": "summary_text", "text": t},
-					},
+					}
 				}
-				if sig := asString(block["signature"]); sig != "" {
-					item["encrypted_content"] = sig
+				item := map[string]any{
+					"id":      nextSynthID("rs"),
+					"type":    "reasoning",
+					"summary": summary,
+				}
+				if tagNativeAnthropicSig && sig != "" && !strings.HasPrefix(sig, responsesEncryptedSigPrefix) {
+					item["encrypted_content"] = anthropicNativeSigPrefix + sig
 				}
 				output = append(output, item)
 			}
@@ -1406,15 +1435,16 @@ type anthToRespBlockState struct {
 	name        string
 	startInput  string
 	accum       strings.Builder
+	signature   strings.Builder
 	done        bool
 }
 
 // StreamAnthropicToResponses 将 Anthropic Messages SSE 流实时转换为 OpenAI Responses SSE 流
 func StreamAnthropicToResponses(upstream io.Reader, w http.ResponseWriter, flusher http.Flusher, reqModel string) (Usage, error) {
-	return streamAnthropicToResponsesWithCustom(upstream, w, flusher, reqModel, nil)
+	return streamAnthropicToResponsesWithCustom(upstream, w, flusher, reqModel, nil, true)
 }
 
-func streamAnthropicToResponsesWithCustom(upstream io.Reader, w http.ResponseWriter, flusher http.Flusher, reqModel string, customTools map[string]bool) (Usage, error) {
+func streamAnthropicToResponsesWithCustom(upstream io.Reader, w http.ResponseWriter, flusher http.Flusher, reqModel string, customTools map[string]bool, tagNativeAnthropicSig bool) (Usage, error) {
 	var usage Usage
 	respID := nextSynthID("resp")
 	model := strings.TrimSpace(reqModel)
@@ -1459,6 +1489,9 @@ func streamAnthropicToResponsesWithCustom(upstream io.Reader, w http.ResponseWri
 				"summary": []any{
 					map[string]any{"type": "summary_text", "text": full},
 				},
+			}
+			if sig := st.signature.String(); tagNativeAnthropicSig && sig != "" && !strings.HasPrefix(sig, responsesEncryptedSigPrefix) {
+				item["encrypted_content"] = anthropicNativeSigPrefix + sig
 			}
 			outputItems = append(outputItems, item)
 			if err := writeSSEEvent(w, flusher, "response.reasoning_summary_text.done", map[string]any{
@@ -1627,14 +1660,25 @@ func streamAnthropicToResponsesWithCustom(upstream io.Reader, w http.ResponseWri
 		if u == nil {
 			return
 		}
-		if v, ok := asInt64(u["cache_read_input_tokens"]); ok && v > 0 {
+		baseIn := usage.InputTokens - usage.CacheReadTokens - usage.CacheWriteTokens
+		if baseIn < 0 {
+			baseIn = 0
+		}
+		hasInputOrCache := false
+		if v, ok := asInt64(u["cache_read_input_tokens"]); ok && v >= 0 {
 			usage.CacheReadTokens = v
+			hasInputOrCache = true
 		}
-		if v, ok := asInt64(u["cache_creation_input_tokens"]); ok && v > 0 {
+		if v, ok := asInt64(u["cache_creation_input_tokens"]); ok && v >= 0 {
 			usage.CacheWriteTokens = v
+			hasInputOrCache = true
 		}
-		if v, ok := asInt64(u["input_tokens"]); ok && v > 0 {
-			usage.InputTokens = v + usage.CacheReadTokens + usage.CacheWriteTokens
+		if v, ok := asInt64(u["input_tokens"]); ok && v >= 0 {
+			baseIn = v
+			hasInputOrCache = true
+		}
+		if hasInputOrCache {
+			usage.InputTokens = baseIn + usage.CacheReadTokens + usage.CacheWriteTokens
 		}
 		if v, ok := asInt64(u["output_tokens"]); ok && v > 0 {
 			usage.OutputTokens = v
@@ -1835,6 +1879,10 @@ func streamAnthropicToResponsesWithCustom(upstream io.Reader, w http.ResponseWri
 						"summary_index": 0,
 						"delta":         t,
 					})
+				}
+			case "signature_delta":
+				if sig := asString(delta["signature"]); sig != "" {
+					st.signature.WriteString(sig)
 				}
 			case "text_delta":
 				if t := asString(delta["text"]); t != "" {

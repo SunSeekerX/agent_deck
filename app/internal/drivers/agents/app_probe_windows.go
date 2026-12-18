@@ -63,12 +63,12 @@ var desktopCandidatesByID = map[string]desktopCandidateSpec{
 	},
 	"antigravity": {
 		displayName: "Antigravity IDE",
-		exeNames:    []string{"antigravity.exe"},
+		exeNames:    []string{"antigravity ide.exe"},
 		knownRelPaths: []string{
-			`LOCALAPPDATA:Programs\Antigravity\Antigravity.exe`,
-			`PROGRAMFILES:Antigravity\Antigravity.exe`,
+			`LOCALAPPDATA:Programs\Antigravity IDE\Antigravity IDE.exe`,
+			`PROGRAMFILES:Antigravity IDE\Antigravity IDE.exe`,
 		},
-		displayTokens: []string{"antigravity"},
+		displayTokens: []string{"antigravity ide"},
 		requireGUI:    true,
 	},
 	"windsurf": {
@@ -153,6 +153,125 @@ var desktopCandidatesByID = map[string]desktopCandidateSpec{
 			`PROGRAMFILES:OpenClaw\OpenClaw.exe`,
 		},
 		displayTokens: []string{"openclaw"},
+		requireGUI:    true,
+	},
+	"trae": {
+		displayName: "Trae IDE",
+		exeNames:    []string{"trae.exe", "trae cn.exe"},
+		knownRelPaths: []string{
+			`LOCALAPPDATA:Programs\Trae\Trae.exe`,
+			`LOCALAPPDATA:Programs\Trae CN\Trae CN.exe`,
+			`PROGRAMFILES:Trae\Trae.exe`,
+			`PROGRAMFILES:Trae CN\Trae CN.exe`,
+		},
+		displayTokens: []string{"trae"},
+		requireGUI:    true,
+	},
+	"qoder": {
+		displayName: "Qoder IDE",
+		exeNames:    []string{"qoder.exe"},
+		knownRelPaths: []string{
+			`LOCALAPPDATA:Programs\Qoder\Qoder.exe`,
+			`PROGRAMFILES:Qoder\Qoder.exe`,
+		},
+		displayTokens: []string{"qoder"},
+		requireGUI:    true,
+	},
+	"jetbrains": {
+		displayName: "JetBrains IDE",
+		exeNames:    []string{"idea64.exe", "pycharm64.exe", "goland64.exe", "webstorm64.exe", "rider64.exe"},
+		knownRelPaths: []string{
+			`LOCALAPPDATA:Programs\IntelliJ IDEA Ultimate\bin\idea64.exe`,
+			`LOCALAPPDATA:Programs\IntelliJ IDEA Community Edition\bin\idea64.exe`,
+			`LOCALAPPDATA:Programs\PyCharm\bin\pycharm64.exe`,
+			`LOCALAPPDATA:Programs\GoLand\bin\goland64.exe`,
+			`LOCALAPPDATA:Programs\WebStorm\bin\webstorm64.exe`,
+			`LOCALAPPDATA:Programs\Rider\bin\rider64.exe`,
+		},
+		displayTokens: []string{"intellij idea", "pycharm", "goland", "webstorm", "rider"},
+		requireGUI:    true,
+	},
+	"warp": {
+		displayName: "Warp",
+		exeNames:    []string{"warp.exe"},
+		knownRelPaths: []string{
+			`LOCALAPPDATA:Programs\Warp\Warp.exe`,
+			`PROGRAMFILES:Warp\Warp.exe`,
+		},
+		displayTokens: []string{"warp"},
+		requireGUI:    true,
+	},
+	"dyad": {
+		displayName: "Dyad",
+		exeNames:    []string{"dyad.exe"},
+		knownRelPaths: []string{
+			`LOCALAPPDATA:Programs\Dyad\Dyad.exe`,
+			`LOCALAPPDATA:dyad\dyad.exe`,
+			`PROGRAMFILES:Dyad\Dyad.exe`,
+		},
+		displayTokens: []string{"dyad"},
+		requireGUI:    true,
+	},
+	"mimo_desktop": {
+		displayName: "MiMo Desktop",
+		exeNames:    []string{"mimo.exe", "xiaomi mimo.exe"},
+		knownRelPaths: []string{
+			`LOCALAPPDATA:Programs\MiMo\MiMo.exe`,
+			`LOCALAPPDATA:Programs\Xiaomi MiMo\Xiaomi MiMo.exe`,
+			`PROGRAMFILES:MiMo\MiMo.exe`,
+		},
+		displayTokens: []string{"mimo"},
+		requireGUI:    true,
+	},
+	"void": {
+		displayName: "Void Editor",
+		exeNames:    []string{"void.exe"},
+		knownRelPaths: []string{
+			`LOCALAPPDATA:Programs\Void\Void.exe`,
+			`PROGRAMFILES:Void\Void.exe`,
+		},
+		displayTokens: []string{"void"},
+		requireGUI:    true,
+	},
+	"zeroclaw_desktop": {
+		displayName: "ZeroClaw Desktop",
+		exeNames:    []string{"zeroclaw.exe"},
+		knownRelPaths: []string{
+			`LOCALAPPDATA:Programs\ZeroClaw\ZeroClaw.exe`,
+			`PROGRAMFILES:ZeroClaw\ZeroClaw.exe`,
+		},
+		displayTokens: []string{"zeroclaw"},
+		requireGUI:    true,
+	},
+	"chatbox": {
+		displayName: "Chatbox",
+		exeNames:    []string{"chatbox.exe"},
+		knownRelPaths: []string{
+			`LOCALAPPDATA:Programs\Chatbox\Chatbox.exe`,
+			`LOCALAPPDATA:Chatbox\Chatbox.exe`,
+			`PROGRAMFILES:Chatbox\Chatbox.exe`,
+		},
+		displayTokens: []string{"chatbox"},
+		requireGUI:    true,
+	},
+	"cherry_studio": {
+		displayName: "Cherry Studio",
+		exeNames:    []string{"cherry studio.exe"},
+		knownRelPaths: []string{
+			`LOCALAPPDATA:Programs\Cherry Studio\Cherry Studio.exe`,
+			`PROGRAMFILES:Cherry Studio\Cherry Studio.exe`,
+		},
+		displayTokens: []string{"cherry studio"},
+		requireGUI:    true,
+	},
+	"lobehub": {
+		displayName: "LobeHub",
+		exeNames:    []string{"lobehub.exe"},
+		knownRelPaths: []string{
+			`LOCALAPPDATA:Programs\LobeHub\LobeHub.exe`,
+			`PROGRAMFILES:LobeHub\LobeHub.exe`,
+		},
+		displayTokens: []string{"lobehub", "lobechat"},
 		requireGUI:    true,
 	},
 	// 扩展插件常用宿主 IDE
@@ -335,6 +454,9 @@ func probeDesktopAppExe(candidateID string, runningPIDs []int, snap *installedDe
 		return "", ""
 	}
 	matchesExe := func(path string) bool {
+		if strings.EqualFold(candidateID, "antigravity") && !strings.EqualFold(filepath.Base(path), cand.exeNames[0]) {
+			return false
+		}
 		if !isRegularOrAppExecAlias(path) {
 			return false
 		}
@@ -344,16 +466,19 @@ func probeDesktopAppExe(candidateID string, runningPIDs []int, snap *installedDe
 		return true
 	}
 
-	// 1. 正在运行的进程路径最准确（可命中 MSIX / WindowsApps / 自定义安装目录）
-	for _, pid := range runningPIDs {
-		p := queryWinProcessExePath(pid)
-		if p == "" {
-			continue
+	// 1. 正在运行的进程路径最准确（按 exeNames 优先级匹配）
+	if len(runningPIDs) > 0 {
+		runningPaths := make([]string, 0, len(runningPIDs))
+		for _, pid := range runningPIDs {
+			if p := queryWinProcessExePath(pid); p != "" {
+				runningPaths = append(runningPaths, p)
+			}
 		}
-		base := strings.ToLower(filepath.Base(p))
 		for _, want := range cand.exeNames {
-			if base == want && matchesExe(p) {
-				return p, cand.displayName
+			for _, p := range runningPaths {
+				if strings.ToLower(filepath.Base(p)) == want && matchesExe(p) {
+					return p, cand.displayName
+				}
 			}
 		}
 	}
@@ -372,26 +497,24 @@ func probeDesktopAppExe(candidateID string, runningPIDs []int, snap *installedDe
 				return p, cand.displayName
 			}
 		}
-		for dn, val := range snap.byDisplayHint {
-			matched := false
-			for _, tok := range cand.displayTokens {
-				if tok != "" && strings.Contains(dn, tok) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
+		for _, tok := range cand.displayTokens {
+			if tok == "" {
 				continue
 			}
-			if strings.HasSuffix(strings.ToLower(val), ".exe") {
-				if matchesExe(val) {
-					return val, cand.displayName
+			for dn, val := range snap.byDisplayHint {
+				if !strings.Contains(dn, tok) {
+					continue
 				}
-			} else if val != "" {
-				for _, want := range cand.exeNames {
-					p := filepath.Join(val, want)
-					if matchesExe(p) {
-						return p, cand.displayName
+				if strings.HasSuffix(strings.ToLower(val), ".exe") {
+					if matchesExe(val) {
+						return val, cand.displayName
+					}
+				} else if val != "" {
+					for _, want := range cand.exeNames {
+						p := filepath.Join(val, want)
+						if matchesExe(p) {
+							return p, cand.displayName
+						}
 					}
 				}
 			}
@@ -441,11 +564,19 @@ func probeHostWindowsCLI(spec AgentSpec, env envscan.Environment) string {
 		if strings.HasSuffix(strings.ToLower(p), ".exe") && isLikelyDesktopPath(p) {
 			return false
 		}
+		// 严禁将 VS Code 的 code.cmd 编辑器启动器误判为 Every Code (coder / code) CLI
+		if strings.EqualFold(spec.ID, "every_code") {
+			low := strings.ToLower(strings.ReplaceAll(p, `\`, "/"))
+			if strings.Contains(low, "microsoft vs code") || strings.Contains(low, "/vscode/") {
+				return false
+			}
+		}
 		return true
 	}
 
 	userBinDirs := []string{
 		env.JoinHome(".local", "bin"),
+		env.JoinHome(".gemini", "bin"),
 		env.JoinHome(".gemini", "antigravity-cli", "bin"),
 		env.JoinHome(".grok", "bin"),
 		env.JoinHome(".opencode", "bin"),

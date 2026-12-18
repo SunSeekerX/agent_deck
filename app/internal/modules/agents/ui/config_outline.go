@@ -736,7 +736,9 @@ func knownParamOptions(section, key string) []string {
 	case "model_verbosity":
 		return []string{"low", "medium", "high"}
 	case "wire_api":
-		return []string{"responses", "chat"}
+		return []string{"responses"}
+	case "api_backend":
+		return []string{"responses", "chat_completions", "messages"}
 	case "preferred_auth_method":
 		return []string{"chatgpt", "apikey"}
 	case "web_search":

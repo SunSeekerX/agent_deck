@@ -23,6 +23,7 @@ import (
 	termtheme "agent_deck/internal/drivers/terminal/theme"
 	"agent_deck/internal/kit/applog"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/style"
@@ -199,6 +200,10 @@ func (m *Module) Init(h host.HostContext) error {
 				if m.syncingConfig || m.host == nil {
 					return
 				}
+				if ev.Reason == "privacy_mask" {
+					m.bumpAllSSH()
+					return
+				}
 				if ev.Reason == "terminal_themes" {
 					m.loadCustomTerminalSchemes()
 				}
@@ -209,8 +214,7 @@ func (m *Module) Init(h host.HostContext) error {
 				m.sshCfg.Normalize()
 				m.applySSHSettingsRuntimeOnly()
 				m.syncTickAtomics()
-				m.bumpTerm()
-				m.bumpModal()
+				m.bumpAllSSH()
 			})
 		}
 	}
@@ -332,7 +336,7 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		func() bool { return m.sshWS.hostKeyModal.Open },
 		func() bool { m.submitHostKeyConfirmModal(false); return true },
 		m.renderSSHHostKeyConfirmModal)
-	reg("ssh_danger_guard_modal", 50,
+	reg("ssh_danger_guard_modal", 53,
 		func() bool { return m.sshWS.dangerModal.Open },
 		func() bool { m.sshWS.dangerModal.Open = false; return true },
 		m.renderSSHDangerGuardModal)
@@ -498,6 +502,19 @@ func (m *Module) finishSSHImportBeforeShutdown(ctx context.Context) error {
 	return err
 }
 
+func (m *Module) RunningTerminalCount() int {
+	if m.sshWS == nil {
+		return 0
+	}
+	n := 0
+	for _, tab := range m.sshWS.tabs {
+		if tab != nil && !tab.UserClosed && (tab.Connected || tab.Connecting) {
+			n++
+		}
+	}
+	return n
+}
+
 // BeforeQuit blocks normal quit while an asynchronous SSH import transaction is committing to storage.
 func (m *Module) BeforeQuit(sessionEnding bool) *host.QuitBlocker {
 	if !m.isSSHImportCommitting() {
@@ -547,6 +564,7 @@ func (m *Module) BeforeStorageRestore(ctx context.Context) error {
 		return err
 	}
 	if m.sshWS.store != nil {
+		m.sshWS.waitHistoryWrites()
 		_ = m.sshWS.store.Close()
 		m.sshWS.store = nil
 	}
@@ -858,8 +876,8 @@ func (m *Module) Commands() []host.CommandAction {
 			actions = append(actions, host.CommandAction{
 				ID:       "ssh:" + hCopy.ID,
 				Category: "ssh",
-				Title:    firstNonEmpty(hCopy.Name, hCopy.Host, hCopy.ID),
-				Subtitle: firstNonEmpty(addr, hCopy.Notes),
+				Title:    firstNonEmpty(hCopy.Name, m.maskHostOrDomain(hCopy.Host), hCopy.ID),
+				Subtitle: firstNonEmpty(m.maskSSHEndpoint(addr), m.maskFreeText(hCopy.Notes)),
 				Badge:    proto,
 				Keywords: strings.Join(hCopy.Tags, " ") + " " + hCopy.Host + " " + hCopy.User + " " + hCopy.EnvTier + " " + proto + " ssh sftp",
 				Icon:     uikit.IconSSH,
@@ -875,6 +893,49 @@ func (m *Module) Commands() []host.CommandAction {
 }
 
 // --- host.DemoLoader ---
+
+func (m *Module) privacyMask() bool {
+	return host.PrivacyMaskEnabled(m.host)
+}
+
+func (m *Module) togglePrivacyMask() {
+	host.TogglePrivacyMask(m.host)
+}
+
+func (m *Module) maskSSHEndpoint(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskSSHEndpoint(raw)
+}
+
+func (m *Module) maskHostOrDomain(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskDomain(raw)
+}
+
+func (m *Module) maskPath(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskPath(raw)
+}
+
+func (m *Module) maskURL(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskEndpoint(raw)
+}
+
+func (m *Module) maskFreeText(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskFreeText(privacy.MaskPath(raw))
+}
 
 // LoadDemoData seeds the full interactive SSH demo workspace (hosts, split tabs, SFTP, tunnels, snippets, telemetry).
 func (m *Module) LoadDemoData() {
@@ -1047,7 +1108,10 @@ func (m *Module) HasFocusedTerminalInContext() bool {
 
 func normalizeRemoteFileTarget(hostID, remotePath string) (string, string) {
 	hid := strings.TrimSpace(hostID)
-	rp := strings.TrimSpace(remotePath)
+	rp := remotePath
+	if !strings.HasPrefix(rp, "/") && !strings.HasPrefix(rp, "~/") && !strings.HasPrefix(rp, sftpRemotePathPrefix) && !strings.HasPrefix(rp, "sftp://") {
+		rp = strings.TrimSpace(rp)
+	}
 	switch {
 	case strings.HasPrefix(rp, sftpRemotePathPrefix):
 		if parsedHost, parsedPath, ok := sftpParseRemoteURI(rp); ok {
@@ -1172,7 +1236,9 @@ func (m *Module) ReadRemoteFile(ctx context.Context, hostID, remotePath string) 
 	if ownedLease {
 		defer ws.pool.Release(lease.HostID, false)
 	}
-	text, info, err := ws.sftpMgr.ReadTextFile(ctx, lease, rp, sftpDefaultMaxEditBytes)
+	// 远端端口支持最高 20 MiB 原始字节读取（由调用方工作台按 4 MiB 文本 / 20 MiB 图片分别限流，#24）。
+	const maxRemotePortReadBytes int64 = 20 << 20
+	raw, info, err := ws.sftpMgr.ReadRawBytes(ctx, lease, rp, maxRemotePortReadBytes)
 	if err != nil {
 		return nil, hostName, time.Time{}, err
 	}
@@ -1180,7 +1246,7 @@ func (m *Module) ReadRemoteFile(ctx context.Context, hostID, remotePath string) 
 	if info != nil {
 		mtime = info.ModTime()
 	}
-	return []byte(text), hostName, mtime, nil
+	return raw, hostName, mtime, nil
 }
 
 // WriteRemoteFile writes content atomically to a remote file over SFTP (or updates demo state in demo mode).
@@ -1216,14 +1282,13 @@ func (m *Module) WriteRemoteFile(ctx context.Context, hostID, remotePath string,
 	if ownedLease {
 		defer ws.pool.Release(lease.HostID, false)
 	}
-	if err := ws.sftpMgr.WriteTextFileAtomic(ctx, lease, rp, string(content)); err != nil {
+	st, err := ws.sftpMgr.WriteBytesAtomic(ctx, lease, rp, content)
+	if err != nil {
 		return time.Time{}, err
 	}
 	mtime := time.Now()
-	if cli, home, serr := ws.sftpMgr.Client(ctx, lease); serr == nil {
-		if st, stErr := cli.Stat(sftpResolvePath(rp, home)); stErr == nil {
-			mtime = st.ModTime()
-		}
+	if st != nil {
+		mtime = st.ModTime()
 	}
 	return mtime, nil
 }
@@ -1622,7 +1687,7 @@ func (m *Module) renderCompactIconBtn(p uikit.Palette, key string, icon *ui.SVG,
 	} else {
 		attrs = append(attrs, style.Hover(style.Background(p.SurfaceSub)))
 	}
-	btn := ui.ButtonBase().Key("cib-"+key).Style(attrs...).Label(tip)
+	btn := ui.ButtonBase().Key("cib-" + key).Style(attrs...).Label(tip)
 	col := p.TextSecondary
 	if active {
 		col = p.Accent

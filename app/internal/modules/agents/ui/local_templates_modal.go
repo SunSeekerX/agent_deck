@@ -11,6 +11,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -372,6 +373,7 @@ type localTplFormKey struct {
 	backupCurrent   bool
 	applyNow        bool
 	errMsg          string
+	privacyMask     bool
 }
 
 type localTplPreviewKey struct {
@@ -387,6 +389,7 @@ type localTplPreviewKey struct {
 	maxOutText      string
 	reasoningEffort string
 	singleSlotSafe  bool
+	privacyMask     bool
 }
 
 func (m *Module) renderLocalTemplatesModal(p uikit.Palette) {
@@ -407,12 +410,12 @@ func (m *Module) renderLocalTemplatesModal(p uikit.Palette) {
 
 			ui.Column().Key("ltpl-center-wrap").Style(
 				s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(ui.Current())), s.Right(0), s.Bottom(0),
-				s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(38), uikit.ModalMotion,
+				s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(38), uikit.EditorModalMotion,
 			).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("ltpl-panel").Selectable().Style(
 					s.Width(m.coreModalWidthFunc(820, 48)), s.MaxWidth(s.Percent(100)), s.MaxHeight(uikit.OverlayMaxHeightFunc(ui.Current(), 720, 24)), s.Overflow(s.Clip),
 				).Modal().Role(ui.RoleDialog).Label(i18n.T("t_local_tpl_modal_title"))
-				uikit.StyleFloatingPanel(panel, p, 13, false)
+				styleAgentDialog(panel, p, 13)
 
 				panel.Children(func() {
 					// 顶部标题栏静态挂载
@@ -424,6 +427,14 @@ func (m *Module) renderLocalTemplatesModal(p uikit.Palette) {
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 							ui.Text(i18n.T("t_local_tpl_modal_title")).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text))
 							ui.Text(i18n.T("t_local_tpl_modal_subtitle")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted), s.SingleLine(true))
+						})
+						ui.DynamicOn(func() bool {
+							m.modalRev.Track()
+							return m.privacyMask()
+						}, func(pm bool) {
+							uikit.RenderPrivacyToggleButton(p, "ltpl-privacy", pm, true, func() {
+								m.togglePrivacyMask()
+							})
 						})
 						uikit.RenderIconButton(p, "ltpl-close", uikit.IconClose, i18n.T("t_modals_action_close"), false, func() {
 							lm.Open = false
@@ -447,6 +458,7 @@ func (m *Module) renderLocalTemplatesModal(p uikit.Palette) {
 								backupCurrent:   lm.BackupCurrent,
 								applyNow:        lm.ApplyNow,
 								errMsg:          lm.ErrMsg,
+								privacyMask:     m.privacyMask(),
 							}
 						}, func(_ localTplFormKey) {
 							engines := registry.LocalEngineSpecs()
@@ -506,7 +518,10 @@ func (m *Module) renderLocalTemplatesModal(p uikit.Palette) {
 									ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 										ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
 											uikit.RenderFieldLabel(p, i18n.T("t_local_tpl_field_base_url"), "")
-											renderStyledInputSig(p, "ltpl-baseurl", baseURLSig, "http://127.0.0.1:8080/v1", i18n.T("t_local_tpl_field_base_url"), false)
+											renderStyledInputSigPassword(p, "ltpl-baseurl", baseURLSig, "http://127.0.0.1:8080/v1", i18n.T("t_local_tpl_field_base_url"), func() bool {
+												m.modalRev.Track()
+												return m.privacyMask() && privacy.IsPrivateEndpoint(baseURLSig.Get())
+											})
 										})
 										ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
 											uikit.RenderFieldLabel(p, i18n.T("t_local_tpl_field_model"), "")
@@ -517,7 +532,10 @@ func (m *Module) renderLocalTemplatesModal(p uikit.Palette) {
 									ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 										ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
 											uikit.RenderFieldLabel(p, i18n.T("t_local_tpl_field_token"), "")
-											renderStyledInputSig(p, "ltpl-token", apiKeySig, curEng.DefaultToken, i18n.T("t_local_tpl_field_token"), false)
+											renderStyledInputSigPassword(p, "ltpl-token", apiKeySig, curEng.DefaultToken, i18n.T("t_local_tpl_field_token"), func() bool {
+												m.modalRev.Track()
+												return m.privacyMask() && strings.TrimSpace(apiKeySig.Get()) != ""
+											})
 										})
 										ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
 											uikit.RenderFieldLabel(p, i18n.T("t_local_tpl_field_context"), "")
@@ -597,6 +615,7 @@ func (m *Module) renderLocalTemplatesModal(p uikit.Palette) {
 										maxOutText:      lm.MaxOutText,
 										reasoningEffort: lm.ReasoningEffort,
 										singleSlotSafe:  lm.SingleSlotSafe,
+										privacyMask:     m.privacyMask(),
 									}
 								}, func(_ localTplPreviewKey) {
 									params := m.currentLocalTemplateParams()
@@ -648,7 +667,7 @@ func (m *Module) renderLocalTemplatesModal(p uikit.Palette) {
 													ui.Text(i18n.T("t_local_tpl_clone_env_label")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextSecondary))
 													for _, cand := range cloneAgents {
 														cCopy := cand
-														lbl := cCopy.Spec.Name + " (" + cCopy.Env.Label + ")"
+														lbl := cCopy.Spec.Name + " (" + m.maskEnvLabel(cCopy.Env.Label) + ")"
 														uikit.RenderToggleChip(p, "ltpl-ag-"+cCopy.Key, lbl, lm.AgentKey == cCopy.Key, func() {
 															lm.AgentKey = cCopy.Key
 															m.bumpModal()
@@ -745,14 +764,14 @@ func (m *Module) renderLocalTemplateCodeBlock(p uikit.Palette, key, title, forma
 			s.Background(p.SurfaceSub), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.Divider),
 		).Children(func() {
 			ui.Icon(uikit.IconCode).Style(uikit.SizeAttr(13, 13), s.TextColor(p.Accent), s.NoShrink(true))
-			ui.Text(title).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+			ui.Text(m.maskPath(title)).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
 			uikit.RenderTinyTag(p, p.Card, p.TextMuted, formatBadge)
 			uikit.RenderPillButton(p, key+"-copy", uikit.IconCopy, copyBtnLabel, false, func() {
 				m.copyTextToClipboard(title, code)
 			})
 		})
 		ui.Box().Style(s.Width(s.Fill), s.Padding(10, 12)).Direction(ui.LeftToRight).Children(func() {
-			ui.Text(strings.TrimRight(code, "\n")).Style(
+			ui.Text(m.maskConfigText(strings.TrimRight(code, "\n"))).Style(
 				s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())),
 				s.TextColor(p.Text), s.LineHeight(1.45),
 			)

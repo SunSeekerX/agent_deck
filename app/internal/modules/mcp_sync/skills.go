@@ -18,6 +18,7 @@ import (
 	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/env"
 	"agent_deck/internal/core/model"
+	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
 )
 
@@ -340,28 +341,100 @@ func copySkillDirToAgent(srcDir, dirName, skillName, conflictOriginDir, targetAg
 	return dstDir, nil
 }
 
+// SupportedSkillAgents 返回支持 Skills 发现与分发的全部规范 Agent 标识（含共享 SSOT "agents" 与内置目录中声明了 SkillsRelPath 的全部 Agent）。
+func SupportedSkillAgents() []string {
+	core := []string{
+		"agents",
+		"claude",
+		"codex",
+		"gemini",
+		"antigravity",
+		"kiro",
+		"cursor",
+		"grokbuild",
+		"opencode",
+	}
+	seen := make(map[string]bool, len(core)+32)
+	out := make([]string, 0, len(core)+32)
+	for _, id := range core {
+		seen[id] = true
+		out = append(out, id)
+	}
+	for _, spec := range registry.Catalog() {
+		if strings.TrimSpace(spec.SkillsRelPath) == "" {
+			continue
+		}
+		norm := normalizeAgentID(spec.ID)
+		if norm == "" {
+			norm = strings.ToLower(strings.TrimSpace(spec.ID))
+		}
+		if norm == "" || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	return out
+}
+
 func envSkillRoots(env envscan.Environment) []skillRootSpec {
 	candidates := []skillRootSpec{
 		{agentID: "claude", dirPath: env.JoinHome(".claude", "skills")},
 		{agentID: "codex", dirPath: env.JoinHome(".codex", "skills")},
 		{agentID: "gemini", dirPath: env.JoinHome(".gemini", "skills")},
-		{agentID: "antigravity", dirPath: env.JoinHome(".gemini", "antigravity", "skills")},
+		{agentID: "antigravity", dirPath: env.JoinHome(".gemini", "config", "skills")},
 		{agentID: "kiro", dirPath: env.JoinHome(".kiro", "skills")},
 		{agentID: "grokbuild", dirPath: env.JoinHome(".grok", "skills")},
-		{agentID: "cursor", dirPath: env.JoinHome(".cursor", "skills-cursor")},
+		{agentID: "cursor", dirPath: env.JoinHome(".cursor", "skills")},
 		{agentID: "agents", dirPath: env.JoinHome(".agents", "skills")},
 	}
-	out := make([]skillRootSpec, 0, len(candidates))
-	for _, c := range candidates {
-		if strings.TrimSpace(c.dirPath) != "" {
-			out = append(out, c)
+	seenPaths := make(map[string]bool, 32)
+	out := make([]skillRootSpec, 0, len(candidates)+16)
+	appendRoot := func(agentID, dirPath string) {
+		if strings.TrimSpace(dirPath) == "" {
+			return
 		}
+		key := normalizedPathKey(dirPath)
+		if key == "" || seenPaths[key] {
+			return
+		}
+		seenPaths[key] = true
+		out = append(out, skillRootSpec{agentID: agentID, dirPath: dirPath})
+	}
+	for _, c := range candidates {
+		appendRoot(c.agentID, c.dirPath)
+	}
+
+	// 旧目录仅作为兼容读取来源，分发和新建使用目录声明的主路径。
+	appendRoot("antigravity", env.JoinHome(".gemini", "antigravity", "skills"))
+	appendRoot("cursor", env.JoinHome(".cursor", "skills-cursor"))
+
+	for _, spec := range registry.Catalog() {
+		rel := strings.TrimSpace(spec.SkillsRelPath)
+		if rel == "" {
+			continue
+		}
+		dirPath := resolveCatalogRelPath(env, rel)
+		if dirPath == "" {
+			continue
+		}
+		key := normalizedPathKey(dirPath)
+		if key == "" || seenPaths[key] {
+			continue
+		}
+		normID := normalizeAgentID(spec.ID)
+		if normID == "" {
+			normID = strings.ToLower(strings.TrimSpace(spec.ID))
+		}
+		appendRoot(normID, dirPath)
 	}
 	return out
 }
 
 func skillTargetRootDir(agentID string, env envscan.Environment) (string, bool) {
-	switch normalizeAgentID(agentID) {
+	rawID := strings.ToLower(strings.TrimSpace(agentID))
+	norm := normalizeAgentID(rawID)
+	switch norm {
 	case "claude":
 		p := env.JoinHome(".claude", "skills")
 		return p, p != ""
@@ -371,24 +444,29 @@ func skillTargetRootDir(agentID string, env envscan.Environment) (string, bool) 
 	case "gemini":
 		p := env.JoinHome(".gemini", "skills")
 		return p, p != ""
-	case "antigravity":
-		p := env.JoinHome(".gemini", "antigravity", "skills")
-		return p, p != ""
 	case "kiro":
 		p := env.JoinHome(".kiro", "skills")
 		return p, p != ""
 	case "grokbuild":
 		p := env.JoinHome(".grok", "skills")
 		return p, p != ""
-	case "cursor":
-		p := env.JoinHome(".cursor", "skills-cursor")
-		return p, p != ""
 	case "agents", "shared":
 		p := env.JoinHome(".agents", "skills")
 		return p, p != ""
-	default:
-		return "", false
 	}
+	if rawID != "" {
+		if spec, ok := registry.FindSpec(rawID); ok && strings.TrimSpace(spec.SkillsRelPath) != "" {
+			p := resolveCatalogRelPath(env, spec.SkillsRelPath)
+			return p, p != ""
+		}
+	}
+	if norm != "" && norm != rawID {
+		if spec, ok := registry.FindSpec(norm); ok && strings.TrimSpace(spec.SkillsRelPath) != "" {
+			p := resolveCatalogRelPath(env, spec.SkillsRelPath)
+			return p, p != ""
+		}
+	}
+	return "", false
 }
 
 func scanSkillsDir(env envscan.Environment, envLabel, agentID, rootDir string, forceReadOnly bool) []SkillEntry {
@@ -432,8 +510,14 @@ func scanSkillsDir(env envscan.Environment, envLabel, agentID, rootDir string, f
 		}
 		readOnly := forceReadOnly || isSymlink || mdInfo.Mode()&0o200 == 0
 		idSuffix := name
+		base := rootDir
 		if forceReadOnly {
 			idSuffix = ".system/" + name
+			base = filepath.Dir(rootDir)
+		}
+		if (agentID == "cursor" && filepath.Base(base) == "skills-cursor") ||
+			(agentID == "antigravity" && filepath.Base(filepath.Dir(base)) == "antigravity") {
+			idSuffix = ".legacy/" + idSuffix
 		}
 		out = append(out, SkillEntry{
 			ID:          fmt.Sprintf("%s:%s:%s", env.ID, agentID, idSuffix),

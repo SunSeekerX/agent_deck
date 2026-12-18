@@ -415,14 +415,30 @@ func TestCodeWorkspaceNativeTerminalClickFocusAndEscapeDeliveryToPTY(t *testing.
 	}
 	ap.ViewHandle.Focus()
 	tt.Frame()
-	conn.TakeWritten()
+	// 焦点报告和按键经同一个异步写队列。用内存连接里的标记分隔两批，避免把迟到的焦点报告当作 Esc。
+	drain := func() string {
+		t.Helper()
+		const marker = "<input-drained>"
+		term.Send([]byte(marker))
+		var written strings.Builder
+		until := time.Now().Add(time.Second)
+		for time.Now().Before(until) {
+			written.WriteString(conn.TakeWritten())
+			if data, ok := strings.CutSuffix(written.String(), marker); ok {
+				return data
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("terminal input queue did not flush: %q", written.String())
+		return ""
+	}
+	drain()
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
 	if sess.isSearchOpen() {
 		t.Fatal("Esc from terminal pane did not close active workspace terminal search")
 	}
-	time.Sleep(30 * time.Millisecond)
-	if leaked := conn.TakeWritten(); leaked != "" {
+	if leaked := drain(); leaked != "" {
 		t.Fatalf("Esc closing search must not leak bytes to PTY, got %q", leaked)
 	}
 }

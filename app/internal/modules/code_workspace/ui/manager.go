@@ -235,6 +235,9 @@ func (m *Module) saveWorkspaceFileThroughQueueSync(wsFile, wsName string, folder
 }
 
 func (m *Module) syncActiveWorkspaceFileAsync() {
+	if m.isPathUnderActiveDeletion(m.codeWS.Data.ActiveWorkspaceFile) {
+		return
+	}
 	if !m.writable() || m.isDemo() {
 		return
 	}
@@ -337,12 +340,13 @@ func (m *Module) applyLoadedWorkspaceToState(clean string, doc codews.WorkspaceD
 
 	m.codeWS.DirCacheGen++
 	m.codeWS.TreeRevision++
+	m.selectSingleTreePath("", "", false)
 	m.codeWS.DirCache = map[string][]codews.DirEntry{}
 	m.codeWS.DirMetaCache = map[string]codews.DirMeta{}
 	m.codeWS.DirMetaFailed = map[string]bool{}
 	m.codeWS.DirMetaLoading = map[string]bool{}
 	m.codeWS.DirErrors = map[string]string{}
-	m.codeWS.DirLoading = map[string]bool{}
+	m.codeWS.DirLoading = map[string]uint64{}
 	m.codeWS.QuickCmdCache = map[string][]codews.ProjectQuickCommand{}
 	m.codeWS.QuickCmdLoading = map[string]bool{}
 	m.codeWS.recentSortAnchorOrder = nil
@@ -411,9 +415,17 @@ func (m *Module) SwitchWorkspaceFile(wsFilePath string) error {
 }
 
 func (m *Module) SwitchWorkspaceFileAsync(wsFilePath string) {
+	m.SwitchWorkspaceFileAsyncWithCallback(wsFilePath, nil)
+}
+
+func (m *Module) SwitchWorkspaceFileAsyncWithCallback(wsFilePath string, onDone func(err error)) {
 	if !m.shouldRunWorkspaceIOAsync() {
-		if err := m.SwitchWorkspaceFile(wsFilePath); err != nil {
+		err := m.SwitchWorkspaceFile(wsFilePath)
+		if err != nil {
 			m.toast(i18n.T("t_codews_toast_ws_import_failed"), err.Error(), "error")
+		}
+		if onDone != nil {
+			onDone(err)
 		}
 		return
 	}
@@ -428,6 +440,9 @@ func (m *Module) SwitchWorkspaceFileAsync(wsFilePath string) {
 	op, err := m.beginWorkspaceOperation()
 	if err != nil {
 		m.toast(i18n.T("t_codews_toast_ws_import_failed"), i18n.FormatError(err), "error")
+		if onDone != nil {
+			onDone(err)
+		}
 		return
 	}
 	m.codeWS.WorkspaceSwitchGen++
@@ -469,6 +484,9 @@ func (m *Module) SwitchWorkspaceFileAsync(wsFilePath string) {
 				m.applyLoadedWorkspaceToState(clean, doc, folders, managed)
 			}
 			m.finishWorkspaceOperation(op, err)
+			if onDone != nil {
+				onDone(err)
+			}
 		})
 	}()
 }
@@ -493,7 +511,7 @@ func (m *Module) RefreshCodeWorkspaceTreeAsync() {
 	m.codeWS.DirMetaFailed = map[string]bool{}
 	m.codeWS.DirMetaLoading = map[string]bool{}
 	m.codeWS.DirErrors = map[string]string{}
-	m.codeWS.DirLoading = map[string]bool{}
+	m.codeWS.DirLoading = map[string]uint64{}
 	m.codeWS.QuickCmdCache = map[string][]codews.ProjectQuickCommand{}
 	m.codeWS.QuickCmdLoading = map[string]bool{}
 	m.codeWS.recentSortAnchorOrder = nil
@@ -984,31 +1002,26 @@ func classifyDroppedWorkspacePaths(paths []string) (dirs, wsFiles, regularFiles 
 }
 
 func (m *Module) HandleWorkspaceSidebarDroppedPaths(paths []string) {
-	if !m.allowWorkspaceChange() {
-		return
-	}
 	if len(paths) == 0 {
 		return
 	}
 	copied := append([]string(nil), paths...)
 	epoch := m.codeWS.WorkspaceEpoch
 	apply := func(dirs, wsFiles, regularFiles []string) {
-		if !m.acceptWorkspaceFolderResult(epoch) {
-			return
-		}
-		if len(dirs) > 0 {
-			m.AddWorkspaceFoldersBatch(dirs)
-		}
-		if len(wsFiles) > 0 {
-			m.OpenWorkspaceImportModal(wsFiles...)
-		}
-		if len(dirs) == 0 && len(wsFiles) == 0 && len(regularFiles) > 0 {
-			for i, fp := range regularFiles {
-				if i >= 6 {
-					break
-				}
-				m.openWorkspaceFile(fp)
+		if m.acceptWorkspaceFolderResult(epoch) && m.allowWorkspaceChange() {
+			if len(dirs) > 0 {
+				m.AddWorkspaceFoldersBatch(dirs)
 			}
+			if len(wsFiles) > 0 {
+				m.OpenWorkspaceImportModal(wsFiles...)
+			}
+		}
+		if len(regularFiles) > 0 {
+			specs := make([]droppedFileSpec, 0, len(regularFiles))
+			for _, fp := range regularFiles {
+				specs = append(specs, droppedFileSpec{Path: fp})
+			}
+			m.openDroppedRegularFiles(specs, false)
 		}
 	}
 	if m.shouldRunWorkspaceIOAsync() {
@@ -2058,5 +2071,5 @@ func (m *Module) folderSortModeLabel(mode codews.FolderSortMode) string {
 }
 
 func (m *Module) hasCodeWorkspaceModalOpen() bool {
-	return m.codeWS.ImportModal.Open || m.codeWS.CreateModal.Open || m.codeWS.RenameModal.Open
+	return m.codeWS.ImportModal.Open || m.codeWS.CreateModal.Open || m.codeWS.RenameModal.Open || m.codeWS.DeleteFolderModal.Open
 }

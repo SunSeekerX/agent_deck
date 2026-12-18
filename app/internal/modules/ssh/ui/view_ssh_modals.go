@@ -11,6 +11,7 @@ import (
 	"agent_deck/internal/core/config"
 	"agent_deck/internal/drivers/ssh"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -121,6 +122,31 @@ func (a *Module) renderSSHLTRInput(p uikit.Palette, key string, val *string, pla
 	})
 }
 
+func (a *Module) renderSSHLTRInputDynamicPassword(p uikit.Palette, key string, val *string, placeholder, a11yLabel string, passwordFn func() bool, onChange ...func(string)) {
+	sig := uikit.BindString(val, onChange...)
+	ui.Watch(func() string {
+		a.modalRev.Track()
+		return *val
+	}, func(value, _ string) {
+		if sig.Peek() != value {
+			sig.Set(value)
+		}
+	})
+	box := ui.Row().Style(style.Width(style.Fill), style.MinHeight(32), style.Padding(4, 9), style.Align(style.Center)).Direction(ui.LeftToRight)
+	uikit.StyleInputBox(box, p, false)
+	box.Children(func() {
+		inp := ui.TextInputBase(sig).
+			Placeholder(placeholder).
+			Password(func() bool {
+				_ = sig.Get()
+				return passwordFn()
+			})
+		inp.Key(key).Style(style.Grow(1), style.MinWidth(0), style.FontSize(p.FS(12.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(
+			p.MonoWeight())), style.TextColor(p.Text)).Direction(ui.LeftToRight).
+			Label(a11yLabel)
+	})
+}
+
 func (a *Module) renderSSHHostModal(p uikit.Palette) {
 	m := &a.sshWS.hostModal
 	if !m.Open {
@@ -149,6 +175,21 @@ func (a *Module) renderSSHHostModal(p uikit.Palette) {
 
 						ui.Text(title).Style(style.FontSize(p.FS(14)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
 						uikit.RenderBadge(p, p.SuccessSoft, p.Success, i18n.T("t_ssh_modal_host_dpapi_badge"))
+						ui.DynamicOn(func() struct {
+							mask   bool
+							locale string
+						} {
+							a.modalRev.Track()
+							return struct {
+								mask   bool
+								locale string
+							}{a.privacyMask(), i18n.Active()}
+						}, func(pk struct {
+							mask   bool
+							locale string
+						}) {
+							uikit.RenderPrivacyToggleButton(p, "sshh-privacy", pk.mask, true, a.togglePrivacyMask)
+						})
 						uikit.RenderIconButton(p, "sshh-close", uikit.IconClose, i18n.T("t_ssh_action_close"), false, func() {
 							a.cancelHostModalTest()
 							m.Open = false
@@ -189,6 +230,7 @@ func (a *Module) renderSSHHostModal(p uikit.Palette) {
 							h.writeBool(m.RDPClipboard)
 							h.writeBool(m.RDPAdmin)
 							h.writeString(m.ExecSSHHostID)
+							h.writeBool(a.privacyMask())
 							return h.sum()
 						}, func(_ uint64) {
 							ui.Column().Style(style.Padding(14, 16), style.Gap(10)).Children(func() {
@@ -253,14 +295,20 @@ func (a *Module) renderSSHHostModal(p uikit.Palette) {
 							ui.Row().Style(style.Gap(8)).Children(func() {
 								ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
 									uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_name_label"), "")
-									uikit.RenderStyledInput(p, "sshh-name", &m.Name, i18n.T("t_ssh_modal_host_name_placeholder"), i18n.T("t_ssh_modal_host_name_label"), false)
+									uikit.RenderStyledInputDynamicPassword(p, "sshh-name", &m.Name, i18n.T("t_ssh_modal_host_name_placeholder"), i18n.T("t_ssh_modal_host_name_label"), func() bool {
+										a.modalRev.Track()
+										return a.privacyMask() && privacy.MaskFreeText(m.Name) != m.Name
+									})
 								})
 
 								if curProto == sshcore.ProtocolSSH {
 
 									ui.Column().Style(style.Width(a.kvLabelWidth(120, 136)), style.NoShrink(true), style.Gap(4)).Children(func() {
 										uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_user_label"), "")
-										a.renderSSHLTRInput(p, "sshh-user", &m.User, "root", i18n.T("t_ssh_modal_host_user_label"), false)
+										a.renderSSHLTRInputDynamicPassword(p, "sshh-user", &m.User, "root", i18n.T("t_ssh_modal_host_user_label"), func() bool {
+											a.modalRev.Track()
+											return a.privacyMask() && strings.TrimSpace(m.User) != ""
+										})
 									})
 								}
 							})
@@ -306,7 +354,10 @@ func (a *Module) renderSSHHostModal(p uikit.Palette) {
 								ui.Row().Style(style.Gap(8)).Children(func() {
 									ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
 										uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_host_label"), "")
-										a.renderSSHLTRInput(p, "sshh-host", &m.Host, i18n.T("t_ssh_modal_host_host_placeholder"), i18n.T("t_ssh_modal_host_host_a11y"), false)
+										a.renderSSHLTRInputDynamicPassword(p, "sshh-host", &m.Host, i18n.T("t_ssh_modal_host_host_placeholder"), i18n.T("t_ssh_modal_host_host_a11y"), func() bool {
+											a.modalRev.Track()
+											return a.privacyMask() && strings.TrimSpace(m.Host) != "" && !privacy.IsLoopbackHost(m.Host)
+										})
 									})
 
 									ui.Column().Style(style.Width(portColW), style.NoShrink(true), style.Gap(4)).Children(func() {
@@ -326,7 +377,10 @@ func (a *Module) renderSSHHostModal(p uikit.Palette) {
 								ui.Row().Style(style.Gap(8)).Children(func() {
 									ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
 										uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_host_label"), "")
-										a.renderSSHLTRInput(p, "sshh-host", &m.Host, i18n.T("t_ssh_modal_host_host_placeholder"), i18n.T("t_ssh_modal_host_host_a11y"), false)
+										a.renderSSHLTRInputDynamicPassword(p, "sshh-host", &m.Host, i18n.T("t_ssh_modal_host_host_placeholder"), i18n.T("t_ssh_modal_host_host_a11y"), func() bool {
+											a.modalRev.Track()
+											return a.privacyMask() && strings.TrimSpace(m.Host) != "" && !privacy.IsLoopbackHost(m.Host)
+										})
 									})
 
 									ui.Column().Style(style.Width(portColW), style.NoShrink(true), style.Gap(4)).Children(func() {
@@ -404,18 +458,27 @@ func (a *Module) renderSSHHostModal(p uikit.Palette) {
 										uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_key_label"), i18n.T("t_ssh_modal_host_key_hint"))
 										ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
 											ui.Box().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
-												a.renderSSHLTRInput(p, "sshh-key", &m.KeyPath, `~/.ssh/id_ed25519`, i18n.T("t_ssh_modal_host_key_a11y"), false)
+												a.renderSSHLTRInputDynamicPassword(p, "sshh-key", &m.KeyPath, `~/.ssh/id_ed25519`, i18n.T("t_ssh_modal_host_key_a11y"), func() bool {
+													a.modalRev.Track()
+													return a.privacyMask() && strings.TrimSpace(m.KeyPath) != ""
+												})
 											})
 											uikit.RenderPillButton(p, "sshh-pick-key", uikit.IconFolder, i18n.T("t_ssh_modal_host_key_pick"), false, func() {
 												if !a.isDemo() {
 													keyTitle := i18n.T("t_ssh_dialog_pick_key_file")
+													editID, oldPath := m.EditID, m.KeyPath
 													go func() {
 														paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 															Parent: a.win(),
 															Title:  keyTitle,
 														})
 														if err == nil && len(paths) > 0 {
-															a.updateUI(func() { m.KeyPath = paths[0] })
+															a.updateUI(func() {
+																if m.Open && m.EditID == editID && m.KeyPath == oldPath {
+																	m.KeyPath = paths[0]
+																	a.modalRev.Bump()
+																}
+															})
 														}
 													}()
 												}
@@ -475,7 +538,10 @@ func (a *Module) renderSSHHostModal(p uikit.Palette) {
 									ui.Row().Style(style.Gap(8)).Children(func() {
 										ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
 											uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_proxy_host"), "")
-											a.renderSSHLTRInput(p, "sshh-pxh", &m.ProxyHost, "127.0.0.1", i18n.T("t_ssh_modal_host_proxy_host"), false)
+											a.renderSSHLTRInputDynamicPassword(p, "sshh-pxh", &m.ProxyHost, "127.0.0.1", i18n.T("t_ssh_modal_host_proxy_host"), func() bool {
+												a.modalRev.Track()
+												return a.privacyMask() && strings.TrimSpace(m.ProxyHost) != "" && !privacy.IsLoopbackHost(m.ProxyHost)
+											})
 										})
 
 										ui.Column().Style(style.Width(portColW), style.NoShrink(true), style.Gap(4)).Children(func() {
@@ -486,7 +552,10 @@ func (a *Module) renderSSHHostModal(p uikit.Palette) {
 									ui.Row().Style(style.Gap(8)).Children(func() {
 										ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
 											uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_proxy_user"), "")
-											a.renderSSHLTRInput(p, "sshh-pxu", &m.ProxyUser, "", i18n.T("t_ssh_modal_host_proxy_user"), false)
+											a.renderSSHLTRInputDynamicPassword(p, "sshh-pxu", &m.ProxyUser, "", i18n.T("t_ssh_modal_host_proxy_user"), func() bool {
+												a.modalRev.Track()
+												return a.privacyMask() && strings.TrimSpace(m.ProxyUser) != ""
+											})
 										})
 										ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
 											uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_proxy_pass"), "")
@@ -495,7 +564,10 @@ func (a *Module) renderSSHHostModal(p uikit.Palette) {
 									})
 								} else if m.ProxyType == sshcore.ProxyCommand {
 									uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_proxy_cmd_label"), i18n.T("t_ssh_modal_host_proxy_cmd_hint"))
-									a.renderSSHLTRInput(p, "sshh-pxcmd", &m.ProxyCommand, "cloudflared access ssh --hostname %h", "ProxyCommand", false)
+									a.renderSSHLTRInputDynamicPassword(p, "sshh-pxcmd", &m.ProxyCommand, "cloudflared access ssh --hostname %h", "ProxyCommand", func() bool {
+										a.modalRev.Track()
+										return a.privacyMask() && strings.TrimSpace(m.ProxyCommand) != ""
+									})
 								}
 
 								uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_startup_label"), i18n.T("t_ssh_modal_host_startup_hint"))
@@ -592,7 +664,11 @@ func (a *Module) renderSSHHostModal(p uikit.Palette) {
 												totpHint := i18n.T("t_ssh_modal_host_totp_hint")
 												if strings.TrimSpace(m.TOTPSecret) != "" {
 													if code, rem, terr := sshcore.GenerateTOTPCode(m.TOTPSecret, time.Now()); terr == nil {
-														totpHint = fmt.Sprintf("TOTP: %s (%ds)", code, rem)
+														if a.privacyMask() {
+															totpHint = fmt.Sprintf("TOTP: •••••• (%ds)", rem)
+														} else {
+															totpHint = fmt.Sprintf("TOTP: %s (%ds)", code, rem)
+														}
 													}
 												}
 												uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_totp_label"), totpHint)
@@ -607,7 +683,10 @@ func (a *Module) renderSSHHostModal(p uikit.Palette) {
 							uikit.RenderStyledInput(p, "sshh-tags", &m.TagsText, i18n.T("t_ssh_modal_host_tags_placeholder"), i18n.T("t_ssh_modal_host_tags_label"), false)
 
 							uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_notes_label"), i18n.T("t_ssh_modal_host_notes_hint"))
-							uikit.RenderStyledInput(p, "sshh-notes", &m.Notes, i18n.T("t_ssh_modal_host_notes_placeholder"), i18n.T("t_ssh_modal_host_notes_label"), false)
+							uikit.RenderStyledInputDynamicPassword(p, "sshh-notes", &m.Notes, i18n.T("t_ssh_modal_host_notes_placeholder"), i18n.T("t_ssh_modal_host_notes_label"), func() bool {
+								a.modalRev.Track()
+								return a.privacyMask() && strings.TrimSpace(m.Notes) != ""
+							})
 						})
 						})
 					})
@@ -856,7 +935,10 @@ func (a *Module) renderSSHHostModalRDPFields(p uikit.Palette, m *sshHostModalSta
 		ui.Row().Style(style.Gap(8)).Children(func() {
 			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
 				uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_host_label"), "")
-				a.renderSSHLTRInput(p, "sshh-host", &m.Host, "192.168.1.100", i18n.T("t_ssh_modal_host_host_a11y"), false)
+				a.renderSSHLTRInputDynamicPassword(p, "sshh-host", &m.Host, "192.168.1.100", i18n.T("t_ssh_modal_host_host_a11y"), func() bool {
+					a.modalRev.Track()
+					return a.privacyMask() && privacy.IsPrivateEndpoint(m.Host)
+				})
 			})
 			ui.Column().Style(style.Width(portColW), style.NoShrink(true), style.Gap(4)).Children(func() {
 				uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_port_label"), "")
@@ -866,11 +948,17 @@ func (a *Module) renderSSHHostModalRDPFields(p uikit.Palette, m *sshHostModalSta
 		ui.Row().Style(style.Gap(8)).Children(func() {
 			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
 				uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_user_label"), "")
-				a.renderSSHLTRInput(p, "sshh-rdp-user", &m.User, "Administrator", i18n.T("t_ssh_modal_host_user_label"), false)
+				a.renderSSHLTRInputDynamicPassword(p, "sshh-rdp-user", &m.User, "Administrator", i18n.T("t_ssh_modal_host_user_label"), func() bool {
+					a.modalRev.Track()
+					return a.privacyMask() && strings.TrimSpace(m.User) != ""
+				})
 			})
 			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
 				uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_rdp_domain_label"), "")
-				a.renderSSHLTRInput(p, "sshh-rdp-dom", &m.RDPDomain, "CORP", i18n.T("t_ssh_modal_rdp_domain_label"), false)
+				a.renderSSHLTRInputDynamicPassword(p, "sshh-rdp-dom", &m.RDPDomain, "CORP", i18n.T("t_ssh_modal_rdp_domain_label"), func() bool {
+					a.modalRev.Track()
+					return a.privacyMask() && strings.TrimSpace(m.RDPDomain) != ""
+				})
 			})
 		})
 		uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_password_label"), i18n.T("t_ssh_modal_host_password_hint"))
@@ -1155,7 +1243,10 @@ func (a *Module) renderSSHFolderModal(p uikit.Palette) {
 									// 默认用户名
 									ui.Column().Style(style.Gap(4)).Children(func() {
 										uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_folder_def_user"), "")
-										a.renderSSHLTRInput(p, "sshf-def-user", &m.DefaultUser, "deploy", i18n.T("t_ssh_modal_folder_def_user"), false)
+										a.renderSSHLTRInputDynamicPassword(p, "sshf-def-user", &m.DefaultUser, "deploy", i18n.T("t_ssh_modal_folder_def_user"), func() bool {
+											a.modalRev.Track()
+											return a.privacyMask() && strings.TrimSpace(m.DefaultUser) != ""
+										})
 									})
 
 									// 默认跳板机
@@ -1225,7 +1316,10 @@ func (a *Module) renderSSHFolderModal(p uikit.Palette) {
 										ui.Row().Style(style.Gap(8)).Children(func() {
 											ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
 												uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_proxy_host"), "")
-												a.renderSSHLTRInput(p, "sshf-pxh", &m.DefaultProxyHost, "127.0.0.1", i18n.T("t_ssh_modal_host_proxy_host"), false)
+												a.renderSSHLTRInputDynamicPassword(p, "sshf-pxh", &m.DefaultProxyHost, "127.0.0.1", i18n.T("t_ssh_modal_host_proxy_host"), func() bool {
+													a.modalRev.Track()
+													return a.privacyMask() && strings.TrimSpace(m.DefaultProxyHost) != "" && !privacy.IsLoopbackHost(m.DefaultProxyHost)
+												})
 											})
 
 											ui.Column().Style(style.Width(portColW), style.NoShrink(true), style.Gap(4)).Children(func() {
@@ -1236,7 +1330,10 @@ func (a *Module) renderSSHFolderModal(p uikit.Palette) {
 										ui.Row().Style(style.Gap(8)).Children(func() {
 											ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
 												uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_proxy_user"), "")
-												a.renderSSHLTRInput(p, "sshf-pxu", &m.DefaultProxyUser, "", i18n.T("t_ssh_modal_host_proxy_user"), false)
+												a.renderSSHLTRInputDynamicPassword(p, "sshf-pxu", &m.DefaultProxyUser, "", i18n.T("t_ssh_modal_host_proxy_user"), func() bool {
+													a.modalRev.Track()
+													return a.privacyMask() && strings.TrimSpace(m.DefaultProxyUser) != ""
+												})
 											})
 											ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
 												uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_proxy_pass"), "")
@@ -1245,7 +1342,10 @@ func (a *Module) renderSSHFolderModal(p uikit.Palette) {
 										})
 									} else if m.DefaultProxyType == sshcore.ProxyCommand {
 										uikit.RenderFieldLabel(p, i18n.T("t_ssh_modal_host_proxy_cmd_label"), "")
-										a.renderSSHLTRInput(p, "sshf-pxcmd", &m.DefaultProxyCommand, "cloudflared access ssh --hostname %h", "ProxyCommand", false)
+										a.renderSSHLTRInputDynamicPassword(p, "sshf-pxcmd", &m.DefaultProxyCommand, "cloudflared access ssh --hostname %h", "ProxyCommand", func() bool {
+											a.modalRev.Track()
+											return a.privacyMask() && strings.TrimSpace(m.DefaultProxyCommand) != ""
+										})
 									}
 								})
 							}

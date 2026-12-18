@@ -37,16 +37,40 @@ export const DEFAULTS = Object.freeze({
   region: 'us-east-1',
   forcePathStyle: true,
   keepVersions: 3,
+  deltasCount: 3,
   corsOrigins: '*',
   buildTimeoutSec: 1200,
   skipBucketConfig: false,
 })
 
+const PORTABLE_ARTIFACT_NAME = (ver) => `agent_deck_v${ver}_win64_portable.zip`
+const INSTALLER_ARTIFACT_NAME = (ver) => `agent_deck_v${ver}_win64_setup.exe`
+const DELTA_ARTIFACT_NAME = (fromVer, toVer) => `agent_deck_v${fromVer}_to_v${toVer}_win64.delta`
+const LEGACY_PORTABLE_ARTIFACT_NAME = (ver) => `agent_deck_v${ver}_windows_amd64_portable.zip`
+const LEGACY_INSTALLER_ARTIFACT_NAME = (ver) => `agent_deck_v${ver}_windows_amd64_setup.exe`
+
+function isManagedVersionArtifactName(ver, fileName) {
+  if (ALL_MANAGED_VERSION_ARTIFACTS(ver).includes(fileName)) return true
+  const deltaRe = new RegExp(`^agent_deck_v\\d+_to_v${String(ver)}_win64\\.delta$`)
+  return deltaRe.test(fileName)
+}
+
 const VERSION_ARTIFACTS = (ver) => [
-  `agent_deck_v${ver}_windows_amd64_portable.zip`,
-  `agent_deck_v${ver}_windows_amd64_setup.exe`,
+  PORTABLE_ARTIFACT_NAME(ver),
+  INSTALLER_ARTIFACT_NAME(ver),
   'SHA256SUMS.txt',
   'update-windows-amd64.json',
+]
+
+const LEGACY_VERSION_ARTIFACTS = (ver) => [
+  LEGACY_PORTABLE_ARTIFACT_NAME(ver),
+  LEGACY_INSTALLER_ARTIFACT_NAME(ver),
+  'SHA256SUMS.txt',
+  'update-windows-amd64.json',
+]
+
+const ALL_MANAGED_VERSION_ARTIFACTS = (ver) => [
+  ...new Set([...VERSION_ARTIFACTS(ver), ...LEGACY_VERSION_ARTIFACTS(ver)]),
 ]
 
 // 解析简单 .env 文件（忽略注释行与空行，支持单/双引号包裹）
@@ -295,10 +319,12 @@ export function extractReferencedVersionsFromManifest(manifest, prefix = DEFAULT
   return Array.from(versions).sort((a, b) => b - a)
 }
 
-// 判断某版本目录是否具备全部 4 个正式发布文件（只有完整版本才算正式版本并占用留存名额）
+// 判断某版本目录是否具备全部 4 个正式发布文件（同时兼容新版 win64 与历史 windows_amd64 命名）
 export function isCompleteVersionFiles(verNum, relativeFilesSet) {
-  const required = VERSION_ARTIFACTS(verNum)
-  return required.every((name) => relativeFilesSet.has(name))
+  return (
+    VERSION_ARTIFACTS(verNum).every((name) => relativeFilesSet.has(name)) ||
+    LEGACY_VERSION_ARTIFACTS(verNum).every((name) => relativeFilesSet.has(name))
+  )
 }
 
 // 规划历史版本留存与清理方案：
@@ -365,7 +391,7 @@ export function planVersionPrune(
   for (const v of prunedVersions) {
     for (const obj of byVersion.get(v)) {
       const base = cleanPrefix ? `${cleanPrefix}/v${v}/` : `v${v}/`
-      if (!VERSION_ARTIFACTS(v).includes(obj.key.slice(base.length))) continue
+      if (!isManagedVersionArtifactName(v, obj.key.slice(base.length))) continue
       deleteObjects.push(obj)
       deleteBytes += obj.size || 0
     }
@@ -380,9 +406,12 @@ export function planVersionPrune(
   }
 }
 
-// 构造规范化的发布清单（确保 portableUrl / installerUrl 指向公网单次编码绝对 URL 且包含精确字节数与 SHA256）
-export function buildNormalizedManifest(rawManifest, { version, publicVersionBaseUrl, portableFile, installerFile }) {
-  return {
+// 构造规范化的发布清单（确保 portableUrl / installerUrl / deltas 指向公网单次编码绝对 URL 且包含精确字节数、SHA256 与可选 Ed25519 签名）
+export function buildNormalizedManifest(
+  rawManifest,
+  { version, publicVersionBaseUrl, portableFile, installerFile, deltaFiles = [] }
+) {
+  const out = {
     version: String(version),
     channel: rawManifest?.channel || 'stable',
     publishedAt: rawManifest?.publishedAt || new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
@@ -392,10 +421,22 @@ export function buildNormalizedManifest(rawManifest, { version, publicVersionBas
     portableUrl: joinEncodedUrl(publicVersionBaseUrl, portableFile.name),
     portableSha256: portableFile.sha256,
     portableSizeBytes: portableFile.sizeBytes,
+    ...(portableFile.signature ? { portableSignature: portableFile.signature } : {}),
     installerUrl: joinEncodedUrl(publicVersionBaseUrl, installerFile.name),
     installerSha256: installerFile.sha256,
     installerSizeBytes: installerFile.sizeBytes,
+    ...(installerFile.signature ? { installerSignature: installerFile.signature } : {}),
   }
+  if (Array.isArray(deltaFiles) && deltaFiles.length > 0) {
+    out.deltas = deltaFiles.map((d) => ({
+      fromVersion: String(d.fromVersion),
+      url: joinEncodedUrl(publicVersionBaseUrl, d.name),
+      sha256: d.sha256,
+      sizeBytes: d.sizeBytes,
+      ...(d.signature ? { signature: d.signature } : {}),
+    }))
+  }
+  return out
 }
 
 export function buildPublicReadPolicy(bucket) {
@@ -476,8 +517,8 @@ export async function resolveDistArtifacts({
   buildStartedAtMs = 0,
   hashFile = computeFileSha256,
 }) {
-  const portableName = `agent_deck_v${version}_windows_amd64_portable.zip`
-  const installerName = `agent_deck_v${version}_windows_amd64_setup.exe`
+  const portableName = PORTABLE_ARTIFACT_NAME(version)
+  const installerName = INSTALLER_ARTIFACT_NAME(version)
   const portablePath = path.join(distDir, portableName)
   const installerPath = path.join(distDir, installerName)
 
@@ -861,6 +902,85 @@ export class S3Client {
     return this.requestWithRetry({ method: 'GET', objectKey, digestResponse: true, headers: { 'cache-control': 'no-cache' } })
   }
 
+  async downloadFile(objectKey, destPath) {
+    fs.mkdirSync(path.dirname(destPath), { recursive: true })
+    const tmpPath = `${destPath}.part`
+    const target = this.buildTarget(objectKey, null)
+    const signed = signAwsV4({
+      method: 'GET',
+      url: target.url,
+      rawPathname: target.rawPathname,
+      headers: { 'cache-control': 'no-cache' },
+      payloadHash: sha256Hex(''),
+      accessKey: this.accessKey,
+      secretKey: this.secretKey,
+      region: this.region,
+    })
+    const parsed = new URL(target.url)
+    const isHttps = parsed.protocol === 'https:'
+    const transport = isHttps ? https : http
+    return new Promise((resolve, reject) => {
+      let settled = false
+      const done = (err, val) => {
+        if (settled) return
+        settled = true
+        if (err) {
+          try { fs.rmSync(tmpPath, { force: true }) } catch {}
+          reject(err)
+        } else {
+          resolve(val)
+        }
+      }
+      const req = transport.request(
+        {
+          protocol: parsed.protocol,
+          hostname: parsed.hostname,
+          port: parsed.port || (isHttps ? 443 : 80),
+          method: 'GET',
+          path: signed.pathWithQuery,
+          headers: signed.headers,
+          agent: isHttps ? this.httpsAgent : this.httpAgent,
+        },
+        (res) => {
+          const status = res.statusCode || 0
+          if (status !== 200) {
+            res.resume()
+            done(null, { status })
+            return
+          }
+          const ws = fs.createWriteStream(tmpPath)
+          const hash = crypto.createHash('sha256')
+          let bytes = 0
+          res.on('data', (chunk) => {
+            bytes += chunk.length
+            hash.update(chunk)
+          })
+          res.on('error', (err) => {
+            ws.destroy(err)
+            done(err)
+          })
+          ws.on('error', (err) => done(err))
+          ws.on('finish', () => {
+            try {
+              fs.renameSync(tmpPath, destPath)
+              done(null, { status: 200, sha256: hash.digest('hex'), sizeBytes: bytes })
+            } catch (err) {
+              done(err)
+            }
+          })
+          res.pipe(ws)
+        }
+      )
+      req.setTimeout(this.requestTimeoutMs, () => {
+        const err = new Error(`S3 下载超时: ${objectKey}`)
+        req.destroy(err)
+        done(err)
+      })
+      req.on('error', (err) => done(err))
+      req.end()
+    })
+  }
+
   async putBucketPolicy(policyJson) {
     const buf = Buffer.from(policyJson, 'utf8')
     return this.requestWithRetry({
@@ -983,13 +1103,13 @@ export class S3Client {
 }
 
 // 有界超时执行外部命令：Windows 强制走原生 Job Object (run_in_job.ps1) 回收整棵子进程树；非 Windows 回收整个进程组
-export async function runCommandBounded(cmd, args, label, { cwd = ROOT_DIR, timeoutSec = DEFAULTS.buildTimeoutSec } = {}) {
+export async function runCommandBounded(cmd, args, label, { cwd = ROOT_DIR, timeoutSec = DEFAULTS.buildTimeoutSec, env = null } = {}) {
   console.log(`[执行] ${label}（总超时 ${timeoutSec}s）`)
   const boundedSec = Math.max(1, Number.parseInt(String(timeoutSec), 10) || DEFAULTS.buildTimeoutSec)
 
   let spawnExe = cmd
   let spawnArgs = args
-  const spawnEnv = { ...process.env }
+  const spawnEnv = env ? { ...process.env, ...env } : { ...process.env }
   if (process.platform === 'win32') {
     const jobScript = path.join(__dirname, 'run_in_job.ps1')
     const specB64 = Buffer.from(
@@ -1091,6 +1211,9 @@ function parseCliArgs(argv) {
     pruneOnly: false,
     skipBucketConfig: false,
     overwriteIncomplete: false,
+    noDelta: false,
+    deltas: null,
+    allowUnsigned: false,
     keep: null,
     timeoutSec: null,
     notes: '',
@@ -1126,6 +1249,15 @@ function parseCliArgs(argv) {
         break
       case '--overwrite-incomplete':
         opts.overwriteIncomplete = true
+        break
+      case '--no-delta':
+        opts.noDelta = true
+        break
+      case '--allow-unsigned':
+        opts.allowUnsigned = true
+        break
+      case '--deltas':
+        opts.deltas = Number.parseInt(argv[++i] || '', 10)
         break
       case '--unlock':
         opts.unlock = argv[++i] || ''
@@ -1214,6 +1346,23 @@ function loadConfig(cliOpts) {
         ? keepFromEnv
         : DEFAULTS.keepVersions
 
+  const deltasFromEnv = Number.parseInt(getVal('RELEASE_DELTAS', String(DEFAULTS.deltasCount)), 10)
+  const deltasCount = cliOpts.noDelta
+    ? 0
+    : Number.isInteger(cliOpts.deltas) && cliOpts.deltas >= 0
+      ? cliOpts.deltas
+      : Number.isInteger(deltasFromEnv) && deltasFromEnv >= 0
+        ? deltasFromEnv
+        : DEFAULTS.deltasCount
+
+  const { signingPrivateKey, embeddedPublicKey, publicKeySource } = resolveSigningConfig({
+    signingKeyFile: getVal('RELEASE_SIGNING_KEY_FILE', ''),
+    signingPrivateKey: getVal('RELEASE_SIGNING_PRIVATE_KEY', ''),
+    envPublicKey: getVal('AGENT_DECK_UPDATE_PUBLIC_KEY', ''),
+    rootDir: ROOT_DIR,
+    allowUnsigned: cliOpts.allowUnsigned || cliOpts.dryRun || cliOpts.initBucketOnly || cliOpts.pruneOnly || cliOpts.rollback !== null,
+  })
+
   const timeoutFromEnv = Number.parseInt(getVal('RELEASE_BUILD_TIMEOUT_SEC', String(DEFAULTS.buildTimeoutSec)), 10)
   const buildTimeoutSec =
     Number.isInteger(cliOpts.timeoutSec) && cliOpts.timeoutSec > 0
@@ -1236,10 +1385,395 @@ function loadConfig(cliOpts) {
     accessKey: getVal('RELEASE_S3_ACCESS_KEY', ''),
     secretKey: getVal('RELEASE_S3_SECRET_KEY', ''),
     keepVersions,
+    deltasCount,
+    signingPrivateKey,
+    embeddedPublicKey,
+    publicKeySource,
     buildTimeoutSec,
     skipBucketConfig,
     corsOrigins: getVal('RELEASE_CORS_ORIGINS', DEFAULTS.corsOrigins),
   }
+}
+
+const RELEASE_SIGNATURE_DOMAIN = 'agent_deck_release_v1'
+
+function parseEd25519PrivateKeyObj(privateKeyBase64) {
+  const raw = Buffer.from(String(privateKeyBase64 || '').trim(), 'base64')
+  const seed = raw.length === 64 ? raw.subarray(0, 32) : raw.length === 32 ? raw : null
+  if (!seed) {
+    throw new Error('Ed25519 私钥格式无效（应为 Base64 编码的 64 字节密钥或 32 字节种子）')
+  }
+  // PKCS#8 DER prefix for raw 32-byte Ed25519 private seed (RFC 8410)
+  const pkcs8Prefix = Buffer.from('302e020100300506032b657004220420', 'hex')
+  return crypto.createPrivateKey({
+    key: Buffer.concat([pkcs8Prefix, seed]),
+    format: 'der',
+    type: 'pkcs8',
+  })
+}
+
+export function deriveEd25519PublicKeyBase64(privateKeyBase64) {
+  const privObj = parseEd25519PrivateKeyObj(privateKeyBase64)
+  const pubSpki = crypto.createPublicKey(privObj).export({ format: 'der', type: 'spki' })
+  return pubSpki.subarray(pubSpki.length - 32).toString('base64')
+}
+
+export function resolveSigningConfig({
+  signingKeyFile = '',
+  signingPrivateKey = '',
+  envPublicKey = '',
+  rootDir = ROOT_DIR,
+  allowUnsigned = false,
+} = {}) {
+  const keyFile = String(signingKeyFile || '').trim()
+  let priv = String(signingPrivateKey || '').trim()
+  if (!priv && keyFile) {
+    if (!fs.existsSync(keyFile)) {
+      throw new Error(`配置的签名私钥文件不存在: ${keyFile}（已中止发布，避免静默发布无签名版本）`)
+    }
+    priv = fs.readFileSync(keyFile, 'utf8').trim()
+    if (!priv) {
+      throw new Error(`配置的签名私钥文件为空: ${keyFile}（已中止发布）`)
+    }
+  }
+  // 与 app/scripts/build.ps1 严格保持相同优先级：先 AGENT_DECK_UPDATE_PUBLIC_KEY 环境变量，其次 app/update_public.key
+  const envPub = String(envPublicKey || '').trim()
+  const embeddedPubPath = path.join(rootDir, 'app', 'update_public.key')
+  const filePub = fs.existsSync(embeddedPubPath) ? fs.readFileSync(embeddedPubPath, 'utf8').trim() : ''
+  const embeddedPub = envPub || filePub
+  const pubSource = envPub ? 'AGENT_DECK_UPDATE_PUBLIC_KEY' : embeddedPubPath
+
+  if (embeddedPub && !priv && !allowUnsigned) {
+    throw new Error(
+      `检测到 ${pubSource}（客户端已开启强制 Ed25519 验签），但未提供 RELEASE_SIGNING_KEY_FILE 或 RELEASE_SIGNING_PRIVATE_KEY；已中止发布以防客户端拒收（若确需无签名测试请显式传 --allow-unsigned）`
+    )
+  }
+  if (priv) {
+    const derivedPub = deriveEd25519PublicKeyBase64(priv)
+    if (embeddedPub && derivedPub !== embeddedPub) {
+      throw new Error(`签名私钥对应的公钥 (${derivedPub.slice(0, 12)}...) 与 ${pubSource} 不一致，已中止发布`)
+    }
+  }
+  return { signingPrivateKey: priv, embeddedPublicKey: embeddedPub, publicKeySource: embeddedPub ? pubSource : '' }
+}
+
+// buildPackageSubprocessEnv 构造传递给 package.ps1 / build.ps1 的环境变量，
+// 确保写在 .env.release.local 中的 AGENT_DECK_UPDATE_PUBLIC_KEY 与预检所验公钥 100% 一致透传给构建子进程。
+export function buildPackageSubprocessEnv(cfg, baseEnv = process.env) {
+  const next = { ...baseEnv }
+  const pub = String(cfg?.embeddedPublicKey || '').trim()
+  if (pub) {
+    next.AGENT_DECK_UPDATE_PUBLIC_KEY = pub
+  }
+  return next
+}
+
+export function buildReleaseSignaturePayload({ version, kind, fromVersion = '', sha256 }) {
+  const normVer = String(version || '').trim().replace(/^v/i, '')
+  if (!normVer) {
+    throw new Error('签名缺少发布版本号')
+  }
+  const rawKind = String(kind || '').trim().toLowerCase()
+  const normKind =
+    rawKind === 'portable_zip' || rawKind === 'zip'
+      ? 'portable'
+      : rawKind === 'setup' || rawKind === 'exe'
+        ? 'installer'
+        : rawKind === 'patch'
+          ? 'delta'
+          : rawKind
+  if (!['portable', 'installer', 'delta'].includes(normKind)) {
+    throw new Error(`不支持的签名资产类型: ${kind}`)
+  }
+  const normFrom = normKind === 'delta' ? String(fromVersion || '').trim().replace(/^v/i, '') : ''
+  if (normKind === 'delta' && !normFrom) {
+    throw new Error('差分包签名必须提供 fromVersion')
+  }
+  const normSha = String(sha256 || '').trim().toLowerCase()
+  if (!/^[a-f0-9]{64}$/.test(normSha)) {
+    throw new Error('待签名的 SHA256 摘要长度或格式无效')
+  }
+  return Buffer.from(
+    `${RELEASE_SIGNATURE_DOMAIN}\nversion=${normVer}\nkind=${normKind}\nfrom=${normFrom}\nsha256=${normSha}\n`,
+    'utf8'
+  )
+}
+
+export function signReleaseAssetEd25519({ version, kind, fromVersion = '', sha256, privateKeyBase64 }) {
+  const keyObj = parseEd25519PrivateKeyObj(privateKeyBase64)
+  const payload = buildReleaseSignaturePayload({ version, kind, fromVersion, sha256 })
+  return crypto.sign(null, payload, keyObj).toString('base64')
+}
+
+async function ensureGendeltaBinary() {
+  const appDir = path.join(ROOT_DIR, 'app')
+  const mainSrc = path.join(appDir, 'cmd', 'gendelta', 'main.go')
+  if (!fs.existsSync(mainSrc)) {
+    return ''
+  }
+  const cacheDir = path.join(ROOT_DIR, '.agent_tmp', 'build_cache')
+  fs.mkdirSync(cacheDir, { recursive: true })
+  const exePath = path.join(cacheDir, process.platform === 'win32' ? 'gendelta.exe' : 'gendelta')
+  const srcs = [
+    mainSrc,
+    path.join(appDir, 'internal', 'core', 'updater', 'bsdiff.go'),
+    path.join(appDir, 'internal', 'core', 'updater', 'delta.go'),
+    path.join(appDir, 'internal', 'core', 'updater', 'signature.go'),
+  ]
+  let needBuild = !fs.existsSync(exePath)
+  if (!needBuild) {
+    const exeMtime = fs.statSync(exePath).mtimeMs
+    for (const s of srcs) {
+      if (fs.existsSync(s) && fs.statSync(s).mtimeMs > exeMtime) {
+        needBuild = true
+        break
+      }
+    }
+  }
+  if (needBuild) {
+    await runCommandBounded(
+      'go',
+      ['build', '-buildvcs=false', '-o', exePath, './cmd/gendelta'],
+      '编译增量差分工具 gendelta',
+      { cwd: appDir, timeoutSec: 120, env: { CGO_ENABLED: '0' } }
+    )
+  }
+  return exePath
+}
+
+async function runGendeltaJSON(exePath, args, label, extraEnv = {}) {
+  const tmpDir = path.join(ROOT_DIR, '.agent_tmp', 'delta_cache')
+  fs.mkdirSync(tmpDir, { recursive: true })
+  const resultFile = path.join(tmpDir, `gendelta_result_${process.pid}_${Date.now()}_${Math.random().toString(16).slice(2)}.json`)
+  try {
+    await runCommandBounded(
+      exePath,
+      [...args, '-result-json', resultFile],
+      label || '生成 bsdiff+zstd 增量补丁',
+      { cwd: ROOT_DIR, timeoutSec: 360, env: extraEnv }
+    )
+    if (!fs.existsSync(resultFile)) {
+      throw new Error('gendelta 未输出预期结果文件')
+    }
+    return JSON.parse(fs.readFileSync(resultFile, 'utf8'))
+  } finally {
+    fs.rmSync(resultFile, { force: true })
+  }
+}
+
+export async function resolveExistingVersionDeltas({ client, versionPrefix, version, preLive }) {
+  const verNum = parseStrictPositiveVersion(version)
+  let existingManifest = null
+  const manifestKey = versionPrefix ? `${versionPrefix}/update-windows-amd64.json` : 'update-windows-amd64.json'
+  const res = await client.getObjectText(manifestKey)
+  if (res.status === 200) {
+    try {
+      existingManifest = JSON.parse(res.body.replace(/^\uFEFF/, ''))
+    } catch {
+      existingManifest = null
+    }
+  } else if (res.status === 404 && preLive?.exists && preLive.versionNum === verNum && preLive.manifest) {
+    existingManifest = preLive.manifest
+  }
+  if (!existingManifest) {
+    return null
+  }
+  const existingDeltas = Array.isArray(existingManifest.deltas) ? existingManifest.deltas : []
+  return existingDeltas
+    .map((d) => {
+      const fromVer = String(d?.fromVersion || '').trim().replace(/^v/i, '')
+      let name = DELTA_ARTIFACT_NAME(fromVer, version)
+      if (typeof d?.url === 'string' && d.url.trim()) {
+        try {
+          const segs = decodeURIComponent(new URL(d.url).pathname).split('/').filter(Boolean)
+          if (segs.length > 0) name = segs[segs.length - 1]
+        } catch {
+          // 保留标准命名
+        }
+      }
+      return {
+        fromVersion: fromVer,
+        name,
+        sha256: String(d?.sha256 || '').trim().toLowerCase(),
+        sizeBytes: Number(d?.sizeBytes) || 0,
+        signature: String(d?.signature || '').trim(),
+        remoteLocked: true,
+      }
+    })
+    .filter((d) => d.fromVersion && d.sha256 && d.sizeBytes > 0)
+}
+
+async function signArtifactsAndBuildDeltas({ client, cfg, version, versionPrefix, preLive, portableFile, installerFile, dryRun }) {
+  const versionNum = parseStrictPositiveVersion(version)
+  const deltaFiles = []
+
+  if (cfg.signingPrivateKey) {
+    console.log('  [sign] 使用 Ed25519 私钥签署便携版与安装包（版本域绑定）...')
+    portableFile.signature = signReleaseAssetEd25519({
+      version,
+      kind: 'portable',
+      sha256: portableFile.sha256,
+      privateKeyBase64: cfg.signingPrivateKey,
+    })
+    installerFile.signature = signReleaseAssetEd25519({
+      version,
+      kind: 'installer',
+      sha256: installerFile.sha256,
+      privateKeyBase64: cfg.signingPrivateKey,
+    })
+  }
+
+  // 若同版本远端已提交不可变清单（幂等重试场景），直接锁定复用既有差分集合，
+  // 避免历史旧版本已被留存策略清理导致重新计算的 SHA256SUMS.txt 漂移并阻塞重试。
+  if (!dryRun && versionPrefix) {
+    const lockedDeltas = await resolveExistingVersionDeltas({ client, versionPrefix, version, preLive })
+    if (lockedDeltas !== null) {
+      if (lockedDeltas.length > 0) {
+        console.log(`  [delta] 检测到 v${version} 已有已提交清单，锁定复用其 ${lockedDeltas.length} 个差分条目以保证重试幂等`)
+      }
+      const distDir = path.join(ROOT_DIR, 'dist')
+      return lockedDeltas.map((d) => {
+        const localPath = path.join(distDir, d.name)
+        return { ...d, path: fs.existsSync(localPath) ? localPath : '' }
+      })
+    }
+  }
+
+  if (cfg.deltasCount <= 0 || dryRun) {
+    return deltaFiles
+  }
+
+  const gendeltaExe = await ensureGendeltaBinary()
+  if (!gendeltaExe) {
+    return deltaFiles
+  }
+  const signEnv = cfg.signingPrivateKey ? { RELEASE_SIGNING_PRIVATE_KEY: cfg.signingPrivateKey } : {}
+
+  // 查找远端已完整发布的最近 N 个旧版本，生成文件级 bsdiff+zstd 增量补丁
+  const listPrefix = cfg.prefix ? `${cfg.prefix}/v` : 'v'
+  const objects = await client.listAllObjects(listPrefix)
+  const cleanPrefix = String(cfg.prefix || '').replace(/^\/+|\/+$/g, '')
+  const versionRe = cleanPrefix
+    ? new RegExp(`^${cleanPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/v(\\d+)/(.+)$`)
+    : /^v(\d+)\/(.+)$/
+  const filesByVer = new Map()
+  const existingCurrentDeltaNames = new Map()
+  for (const obj of objects) {
+    const m = versionRe.exec(obj.key)
+    if (!m) continue
+    const vNum = parseStrictPositiveVersion(m[1])
+    if (vNum === null) continue
+    if (vNum === versionNum) {
+      const dm = new RegExp(`^agent_deck_v(\\d+)_to_v${versionNum}_win64\\.delta$`).exec(m[2])
+      if (dm) existingCurrentDeltaNames.set(Number.parseInt(dm[1], 10), obj.key)
+      continue
+    }
+    if (vNum > versionNum) continue
+    if (!filesByVer.has(vNum)) filesByVer.set(vNum, new Set())
+    filesByVer.get(vNum).add(m[2])
+  }
+
+  // 若上次上传中途中断，已在 v<version>/ 上传的部分 .delta 对应源版本可能随后被清理，一并纳入以保持幂等
+  const candidateSet = new Set(
+    Array.from(filesByVer.keys())
+      .filter((v) => isCompleteVersionFiles(v, filesByVer.get(v)))
+      .sort((a, b) => b - a)
+      .slice(0, cfg.deltasCount)
+  )
+  for (const prevUploadedFrom of existingCurrentDeltaNames.keys()) {
+    if (prevUploadedFrom > 0 && prevUploadedFrom < versionNum) {
+      candidateSet.add(prevUploadedFrom)
+    }
+  }
+  const prevVersions = Array.from(candidateSet).sort((a, b) => b - a)
+
+  if (prevVersions.length === 0) {
+    return deltaFiles
+  }
+
+  const distDir = path.join(ROOT_DIR, 'dist')
+  const cacheDir = path.join(ROOT_DIR, '.agent_tmp', 'delta_cache')
+  fs.mkdirSync(cacheDir, { recursive: true })
+  console.log(`  [delta] 为最近 ${prevVersions.length} 个历史版本生成 bsdiff+zstd 增量补丁 (${prevVersions.map((v) => `v${v}`).join(', ')})...`)
+
+  for (const fromNum of prevVersions) {
+    const fromVer = String(fromNum)
+    const deltaName = DELTA_ARTIFACT_NAME(fromVer, version)
+    const deltaPath = path.join(distDir, deltaName)
+
+    // 若本版本远端已上传该 delta 且旧版源包已被清理，直接校验并复用远端已上传 delta
+    const existingRemoteKey = existingCurrentDeltaNames.get(fromNum)
+    if (existingRemoteKey && !filesByVer.has(fromNum)) {
+      const dig = await client.getObjectDigest(existingRemoteKey)
+      if (dig.status === 200 && dig.sha256 && dig.sizeBytes > 0) {
+        deltaFiles.push({
+          fromVersion: fromVer,
+          name: deltaName,
+          path: fs.existsSync(deltaPath) ? deltaPath : '',
+          sha256: dig.sha256,
+          sizeBytes: dig.sizeBytes,
+          signature: cfg.signingPrivateKey
+            ? signReleaseAssetEd25519({ version, kind: 'delta', fromVersion: fromVer, sha256: dig.sha256, privateKeyBase64: cfg.signingPrivateKey })
+            : '',
+          remoteLocked: true,
+        })
+        continue
+      }
+    }
+
+    const fileSet = filesByVer.get(fromNum)
+    if (!fileSet) continue
+    const remotePortableName = fileSet.has(PORTABLE_ARTIFACT_NAME(fromVer))
+      ? PORTABLE_ARTIFACT_NAME(fromVer)
+      : fileSet.has(LEGACY_PORTABLE_ARTIFACT_NAME(fromVer))
+        ? LEGACY_PORTABLE_ARTIFACT_NAME(fromVer)
+        : ''
+    if (!remotePortableName) continue
+
+    const localDistZip = path.join(distDir, remotePortableName)
+    let oldZipPath = fs.existsSync(localDistZip) ? localDistZip : path.join(cacheDir, remotePortableName)
+    if (!fs.existsSync(oldZipPath)) {
+      const objKey = cleanPrefix ? `${cleanPrefix}/v${fromVer}/${remotePortableName}` : `v${fromVer}/${remotePortableName}`
+      const dl = await client.downloadFile(objKey, oldZipPath)
+      if (dl.status !== 200) {
+        console.warn(`    [跳过] 无法下载旧版本 ${objKey} (HTTP ${dl.status})`)
+        continue
+      }
+    }
+
+    try {
+      const info = await runGendeltaJSON(
+        gendeltaExe,
+        ['diff', '-from', fromVer, '-to', version, '-old-zip', oldZipPath, '-new-zip', portableFile.path, '-out', deltaPath],
+        `生成 v${fromVer} -> v${version} 增量补丁`,
+        signEnv
+      )
+      const maxUseful = Math.floor(portableFile.sizeBytes * 0.85)
+      if (info.sizeBytes > 0 && info.sizeBytes < maxUseful) {
+        const savedPct = (((portableFile.sizeBytes - info.sizeBytes) / portableFile.sizeBytes) * 100).toFixed(1)
+        console.log(`    ✓ v${fromVer} -> v${version}: ${deltaName} (${formatMB(info.sizeBytes)}, 省流 ${savedPct}%)`)
+        deltaFiles.push({
+          fromVersion: fromVer,
+          name: deltaName,
+          path: deltaPath,
+          sha256: info.sha256,
+          sizeBytes: info.sizeBytes,
+          signature:
+            info.signature ||
+            (cfg.signingPrivateKey
+              ? signReleaseAssetEd25519({ version, kind: 'delta', fromVersion: fromVer, sha256: info.sha256, privateKeyBase64: cfg.signingPrivateKey })
+              : ''),
+        })
+      } else {
+        fs.rmSync(deltaPath, { force: true })
+        console.log(`    [跳过] v${fromVer} -> v${version} 差分体积未显著减小 (${formatMB(info.sizeBytes)})`)
+      }
+    } catch (err) {
+      fs.rmSync(deltaPath, { force: true })
+      console.warn(`    [跳过] 生成 v${fromVer} -> v${version} 增量补丁失败: ${err.message}`)
+    }
+  }
+  return deltaFiles
 }
 
 function readAppVersion() {
@@ -1465,8 +1999,28 @@ async function rollbackRetainedVersion(client, cfg, targetVersion, dryRun, store
   if (parseStrictPositiveVersion(manifest?.version) !== targetVersion) {
     throw new Error(`回滚版本 v${versionStr} 清单版本号不匹配`)
   }
-  const portableName = `agent_deck_v${versionStr}_windows_amd64_portable.zip`
-  const installerName = `agent_deck_v${versionStr}_windows_amd64_setup.exe`
+  const resolveRollbackArtifactName = (rawUrl, candidates) => {
+    if (typeof rawUrl === 'string' && rawUrl.trim()) {
+      try {
+        const pathname = decodeURIComponent(
+          /^https?:\/\//i.test(rawUrl.trim()) ? new URL(rawUrl.trim()).pathname : rawUrl.trim()
+        )
+        const baseName = pathname.split('/').filter(Boolean).pop() || ''
+        if (candidates.includes(baseName)) return baseName
+      } catch {
+        // 回退默认候选
+      }
+    }
+    return candidates[0]
+  }
+  const portableName = resolveRollbackArtifactName(manifest.portableUrl, [
+    PORTABLE_ARTIFACT_NAME(versionStr),
+    LEGACY_PORTABLE_ARTIFACT_NAME(versionStr),
+  ])
+  const installerName = resolveRollbackArtifactName(manifest.installerUrl, [
+    INSTALLER_ARTIFACT_NAME(versionStr),
+    LEGACY_INSTALLER_ARTIFACT_NAME(versionStr),
+  ])
   for (const [name, sha, size] of [
     [portableName, String(manifest.portableSha256 || '').toLowerCase(), Number(manifest.portableSizeBytes)],
     [installerName, String(manifest.installerSha256 || '').toLowerCase(), Number(manifest.installerSizeBytes)],
@@ -1601,6 +2155,7 @@ async function main() {
           if (cliOpts.notes) psArgs.push('-Notes', cliOpts.notes)
           await runCommandBounded('powershell.exe', psArgs, `Windows 双产物打包 v${version}`, {
             timeoutSec: cfg.buildTimeoutSec,
+            env: buildPackageSubprocessEnv(cfg),
           })
         }
       } else {
@@ -1627,18 +2182,35 @@ async function main() {
       const portableName = portableFile.name
       const installerName = installerFile.name
 
+      const versionPrefix = cfg.prefix ? `${cfg.prefix}/v${version}` : `v${version}`
+      const rootPrefix = cfg.prefix ? `${cfg.prefix}` : ''
+      const keyOf = (base, name) => (base ? `${base}/${name}` : name)
+
+      const deltaFiles = await signArtifactsAndBuildDeltas({
+        client,
+        cfg,
+        version,
+        versionPrefix,
+        preLive,
+        portableFile,
+        installerFile,
+        dryRun: cliOpts.dryRun,
+      })
+
       const normalizedManifest = buildNormalizedManifest(rawManifest, {
         version,
         publicVersionBaseUrl: publicVersionBase,
         portableFile,
         installerFile,
+        deltaFiles,
       })
       let manifestText = `${JSON.stringify(normalizedManifest, null, 2)}\n`
-      const sumsText = `${portableFile.sha256}  ${portableFile.name}\n${installerFile.sha256}  ${installerFile.name}\n`
-
-      const versionPrefix = cfg.prefix ? `${cfg.prefix}/v${version}` : `v${version}`
-      const rootPrefix = cfg.prefix ? `${cfg.prefix}` : ''
-      const keyOf = (base, name) => (base ? `${base}/${name}` : name)
+      const sumsLines = [
+        `${portableFile.sha256}  ${portableFile.name}`,
+        `${installerFile.sha256}  ${installerFile.name}`,
+        ...deltaFiles.map((d) => `${d.sha256}  ${d.name}`),
+      ]
+      const sumsText = `${sumsLines.join('\n')}\n`
 
       const noCache = 'no-cache, no-store, must-revalidate'
 
@@ -1656,13 +2228,17 @@ async function main() {
         await store.assertOwned()
         manifestText = await selectImmutableManifest(client, keyOf(versionPrefix, 'update-windows-amd64.json'), normalizedManifest, preLive, cliOpts.notes)
         if (preLive.exists && preLive.versionNum === versionNum) assertManifestMatches(preLive.manifest, normalizedManifest, cliOpts.notes)
-        const versionUploadTasks = [
-          () => reuseImmutableFile(client, keyOf(versionPrefix, portableName), portableFile, 'application/zip', { quietProgress: true }),
-          () => reuseImmutableFile(client, keyOf(versionPrefix, installerName), installerFile, 'application/vnd.microsoft.portable-executable', { quietProgress: true }),
-          () => reuseImmutableText(client, keyOf(versionPrefix, 'SHA256SUMS.txt'), sumsText, 'text/plain; charset=utf-8'),
-          () => reuseImmutableText(client, keyOf(versionPrefix, 'update-windows-amd64.json'), manifestText, 'application/json; charset=utf-8'),
-        ]
-        await runWithConcurrency(versionUploadTasks, UPLOAD_CONCURRENCY, (task) => task())
+        await uploadVersionArtifactsOrdered({
+          client,
+          cfg,
+          version,
+          versionPrefix,
+          portableFile,
+          installerFile,
+          deltaFiles,
+          sumsText,
+          manifestText,
+        })
 
         await store.assertOwned()
         // 根清单是发布提交点，严格在全部版本产物提交完成后再以 ETag 条件写切换；响应丢失时校验读回内容。
@@ -1688,6 +2264,127 @@ async function main() {
   } finally {
     client.close()
   }
+}
+
+export async function ensureLockedDeltaAvailable({
+  client,
+  cfg,
+  version,
+  versionPrefix,
+  portableFile,
+  df,
+  rebuildDeltaFn = null,
+  distDir = path.join(ROOT_DIR, 'dist'),
+  deltaCacheDir = path.join(ROOT_DIR, '.agent_tmp', 'delta_cache'),
+}) {
+  const keyOf = (base, name) => (base ? `${base}/${name}` : name)
+  const k = keyOf(versionPrefix, df.name)
+  if (df.path && fs.existsSync(df.path)) {
+    await reuseImmutableFile(client, k, df, 'application/octet-stream', { quietProgress: true })
+    return
+  }
+  const dig = await client.getObjectDigest(k)
+  if (dig.status === 200) {
+    if (dig.sha256 !== df.sha256 || dig.sizeBytes !== df.sizeBytes) {
+      throw new Error(`已锁定差分产物远端校验不一致: ${k}`)
+    }
+    return
+  }
+  if (dig.status !== 404) {
+    throw new Error(`校验已锁定差分产物失败 ${k}: HTTP ${dig.status}`)
+  }
+
+  // 若远端缺失该锁定差分且新工作区无本地文件，尝试按源版本便携包重建并补传（恢复异常中断上传）
+  const fromVer = String(df.fromVersion || '').trim()
+  const cacheDir = deltaCacheDir
+  fs.mkdirSync(cacheDir, { recursive: true })
+  const cleanPrefix = String(cfg?.prefix || '').replace(/^\/+|\/+$/g, '')
+
+  let oldZipPath = ''
+  for (const candName of [PORTABLE_ARTIFACT_NAME(fromVer), LEGACY_PORTABLE_ARTIFACT_NAME(fromVer)]) {
+    const localDist = path.join(distDir, candName)
+    if (fs.existsSync(localDist)) {
+      oldZipPath = localDist
+      break
+    }
+    const cached = path.join(cacheDir, candName)
+    if (fs.existsSync(cached)) {
+      oldZipPath = cached
+      break
+    }
+    const objKey = cleanPrefix ? `${cleanPrefix}/v${fromVer}/${candName}` : `v${fromVer}/${candName}`
+    const dl = await client.downloadFile(objKey, cached)
+    if (dl.status === 200) {
+      oldZipPath = cached
+      break
+    }
+  }
+  if (!oldZipPath) {
+    throw new Error(`已锁定差分产物在远端与本地均缺失且无法获取 v${fromVer} 源便携包重建: ${k}`)
+  }
+
+  const outPath = path.join(cacheDir, df.name)
+  let built
+  if (typeof rebuildDeltaFn === 'function') {
+    built = await rebuildDeltaFn({ fromVer, version, oldZipPath, newZipPath: portableFile.path, outPath })
+  } else {
+    const gendeltaExe = await ensureGendeltaBinary()
+    if (!gendeltaExe) {
+      throw new Error(`无法重建缺失差分产物（gendelta 源码不可用）: ${k}`)
+    }
+    const signEnv = cfg?.signingPrivateKey ? { RELEASE_SIGNING_PRIVATE_KEY: cfg.signingPrivateKey } : {}
+    built = await runGendeltaJSON(
+      gendeltaExe,
+      ['diff', '-from', fromVer, '-to', version, '-old-zip', oldZipPath, '-new-zip', portableFile.path, '-out', outPath],
+      `重建缺失的 v${fromVer} -> v${version} 增量补丁`,
+      signEnv
+    )
+  }
+  if (!built || String(built.sha256 || '').toLowerCase() !== df.sha256 || Number(built.sizeBytes) !== df.sizeBytes) {
+    fs.rmSync(outPath, { force: true })
+    throw new Error(`重建差分产物与已锁定清单摘要不一致: ${k}`)
+  }
+  await reuseImmutableFile(
+    client,
+    k,
+    { path: outPath, sha256: df.sha256, sizeBytes: df.sizeBytes, name: df.name },
+    'application/octet-stream',
+    { quietProgress: true }
+  )
+}
+
+export async function uploadVersionArtifactsOrdered({
+  client,
+  cfg,
+  version,
+  versionPrefix,
+  portableFile,
+  installerFile,
+  deltaFiles,
+  sumsText,
+  manifestText,
+  rebuildDeltaFn = null,
+  distDir = path.join(ROOT_DIR, 'dist'),
+  deltaCacheDir = path.join(ROOT_DIR, '.agent_tmp', 'delta_cache'),
+}) {
+  const keyOf = (base, name) => (base ? `${base}/${name}` : name)
+  // 阶段 A：先并发提交全部二进制与差分文件，全部确认落盘后再提交清单与校验和，
+  // 杜绝清单先成功而某个差分上传中断导致新工作区锁定缺失差分的半截状态！
+  const binaryTasks = [
+    () => reuseImmutableFile(client, keyOf(versionPrefix, portableFile.name), portableFile, 'application/zip', { quietProgress: true }),
+    () => reuseImmutableFile(client, keyOf(versionPrefix, installerFile.name), installerFile, 'application/vnd.microsoft.portable-executable', { quietProgress: true }),
+    ...deltaFiles.map((df) => () =>
+      ensureLockedDeltaAvailable({ client, cfg, version, versionPrefix, portableFile, df, rebuildDeltaFn, distDir, deltaCacheDir })
+    ),
+  ]
+  await runWithConcurrency(binaryTasks, UPLOAD_CONCURRENCY, (task) => task())
+
+  // 阶段 B：全部二进制与差分就绪后，再提交版本目录的 SHA256SUMS.txt 与不可变版本清单
+  const metadataTasks = [
+    () => reuseImmutableText(client, keyOf(versionPrefix, 'SHA256SUMS.txt'), sumsText, 'text/plain; charset=utf-8'),
+    () => reuseImmutableText(client, keyOf(versionPrefix, 'update-windows-amd64.json'), manifestText, 'application/json; charset=utf-8'),
+  ]
+  await runWithConcurrency(metadataTasks, UPLOAD_CONCURRENCY, (task) => task())
 }
 
 const isDirectEntry =

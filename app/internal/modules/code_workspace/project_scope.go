@@ -60,13 +60,23 @@ func IsProjectMarkerName(name string) bool {
 	return false
 }
 
-// ListDirEntriesWithMeta 在单次 os.ReadDir 中返回排序后的子项与目录项目特征元数据，零额外系统调用。
+// ReadDir(-1) avoids sorting twice. The tree applies its own natural ordering.
+func readWorkspaceDirectory(dir string) ([]os.DirEntry, error) {
+	f, err := openWorkspaceDirectory(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.ReadDir(-1)
+}
+
+// ListDirEntriesWithMeta 在单次读取中返回排序后的子项与目录项目特征元数据。
 func ListDirEntriesWithMeta(dirPath string, showHidden bool) ([]DirEntry, DirMeta, error) {
 	clean := filepath.Clean(strings.TrimSpace(dirPath))
 	if clean == "" || clean == "." {
 		return nil, DirMeta{}, fmt.Errorf("directory path is empty")
 	}
-	rawEntries, err := os.ReadDir(clean)
+	rawEntries, err := readWorkspaceDirectory(clean)
 	if err != nil {
 		return nil, DirMeta{}, err
 	}
@@ -84,19 +94,21 @@ func ListDirEntriesWithMeta(dirPath string, showHidden bool) ([]DirEntry, DirMet
 		if !showHidden && name == ".git" {
 			continue
 		}
-		var size int64
+		var size, modTimeNS int64
 		if !de.IsDir() {
 			if info, ierr := de.Info(); ierr == nil {
 				size = info.Size()
+				modTimeNS = info.ModTime().UnixNano()
 			}
 		}
 		out = append(out, DirEntry{
-			Name:   name,
-			Path:   filepath.Join(clean, name),
-			IsDir:  de.IsDir(),
-			Size:   size,
-			Ext:    strings.ToLower(filepath.Ext(name)),
-			Hidden: hidden,
+			Name:      name,
+			Path:      filepath.Join(clean, name),
+			IsDir:     de.IsDir(),
+			Size:      size,
+			ModTimeNS: modTimeNS,
+			Ext:       strings.ToLower(filepath.Ext(name)),
+			Hidden:    hidden,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -108,13 +120,13 @@ func ListDirEntriesWithMeta(dirPath string, showHidden bool) ([]DirEntry, DirMet
 	return out, meta, nil
 }
 
-// DetectDirMeta 轻量探测单层目录的项目特征（仅一次 os.ReadDir，不调用 Stat/Info，不递归）。
+// DetectDirMeta 轻量探测单层目录的项目特征（仅读取一次，不调用 Stat/Info，不递归）。
 func DetectDirMeta(dirPath string) (DirMeta, error) {
 	clean := filepath.Clean(strings.TrimSpace(dirPath))
 	if clean == "" || clean == "." {
 		return DirMeta{}, fmt.Errorf("directory path is empty")
 	}
-	rawEntries, err := os.ReadDir(clean)
+	rawEntries, err := readWorkspaceDirectory(clean)
 	if err != nil {
 		return DirMeta{}, err
 	}

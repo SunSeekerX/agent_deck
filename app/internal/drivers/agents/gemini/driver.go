@@ -13,6 +13,7 @@ var (
 	_ contract.OAuthAccountDriver    = (*Driver)(nil)
 	_ contract.QuickstartMetaDriver  = (*Driver)(nil)
 	_ contract.MCPFormatDriver       = (*Driver)(nil)
+	_ contract.LifecycleSpecDriver   = (*Driver)(nil)
 )
 
 // New returns a new Gemini CLI driver instance.
@@ -125,3 +126,13 @@ func (*Driver) QuickstartSpec() contract.QuickstartCapability {
 
 func (*Driver) MCPConfigFormat() string { return "json" }
 func (*Driver) MCPTopKey() string       { return "mcpServers" }
+
+func (*Driver) UninstallSpec() contract.UninstallSpec {
+	return contract.UninstallSpec{
+		NPMPackages:     []string{"@google/gemini-cli"},
+		PNPMPackages:    []string{"@google/gemini-cli"},
+		BunPackages:     []string{"@google/gemini-cli"},
+		BrewFormulae:    []string{"gemini-cli"},
+		SiblingAgentIDs: []string{"antigravity", "antigravity_cli"},
+	}
+}

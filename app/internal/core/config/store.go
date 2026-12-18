@@ -100,6 +100,10 @@ func Load(path string) (LoadResult, error) {
 	if metadata.IsDefined("logging", "level") {
 		cfg.Logging.Configured = true
 	}
+	if !metadata.IsDefined("privacy_mask_initialized") {
+		cfg.PrivacyMask = true
+		cfg.PrivacyMaskInitialized = true
+	}
 	cfg.Normalize()
 	return LoadResult{Config: cfg, Found: true, Path: path}, nil
 }
@@ -427,7 +431,7 @@ func ListSnapshots(baseDir, agentID, targetPath string) ([]SnapshotMeta, error) 
 
 // RestoreSnapshot 将指定快照原子恢复到目标路径（恢复前也会把当前版本另存一份快照）
 func RestoreSnapshot(baseDir, agentID, snapPath, targetPath string, maxKeep int) error {
-	entry, err := resolveRollbackEntry(RollbackFileEntry{
+	entry, err := resolveRollbackEntry(agentID, RollbackFileEntry{
 		TargetPath: targetPath, SnapshotPath: snapPath, ExistedBefore: true,
 	})
 	if err != nil {

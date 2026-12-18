@@ -192,6 +192,7 @@ func TestCodexAuthIntentAndMetadataPreservation(t *testing.T) {
 		})
 		v := ReadVisualConfig(ag)
 		v.BaseURL = "https://relay.example/codex/v1"
+		v.CodexCatalogURL = "https://relay.example/codex/v1/models"
 		if err := ApplyVisualConfig(ag, v, t.TempDir(), 5); err != nil {
 			t.Fatal(err)
 		}

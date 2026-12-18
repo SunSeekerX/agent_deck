@@ -89,6 +89,9 @@ func canonicalTabPathKey(p string) string {
 	if s == "" {
 		return ""
 	}
+	if hid, rp, ok := codews.ParseRemoteSSHURI(p); ok {
+		return "ssh:" + hid + ":" + rp
+	}
 	if distro, unixPath, ok := envscan.ToWSLUnixPath(s); ok {
 		return "wsl:" + strings.ToLower(distro) + ":" + path.Clean(unixPath)
 	}
@@ -417,18 +420,29 @@ func (m *Module) attachCodeTabContextMenu(btn ui.Element, tCopy *codeEditorTab) 
 				m.PromotePreviewCodeTab(tCopy.Path)
 			}))
 		}
+		menu.Item(i18n.T("t_codews_btn_save_as")).Icon(uikit.MenuIconForSVG(uikit.IconSave)).OnClick(uikit.Action(func() {
+			m.SaveCodeTabAsDialogAsync(tCopy)
+		}))
 		menu.Item(i18n.T("t_codews_split_open_right")).Icon(uikit.MenuIconForSVG(uikit.IconLayers)).OnClick(uikit.Action(func() {
 			m.OpenFileInSecondarySplit(tCopy.Path)
 		}))
-		menu.Item(i18n.T("t_codews_compare_clipboard")).Icon(uikit.MenuIconForSVG(uikit.IconDiff)).OnClick(uikit.Action(func() {
-			m.CompareFileWithClipboard(tCopy.Path)
+		menu.Item(i18n.T("t_codews_tearout_open")).Icon(uikit.MenuIconForSVG(uikit.IconExternalLink)).OnClick(uikit.Action(func() {
+			_ = m.TearOutEditorTab(tCopy.Path, false, false)
 		}))
-		menu.Item(i18n.T("t_git_timeline_open")).Icon(uikit.MenuIconForSVG(uikit.IconHistory)).OnClick(uikit.Action(func() {
-			m.OpenFileGitHistoryModal(tCopy.Path, false)
-		}))
-		menu.Item(i18n.T("t_git_blame_open")).Icon(uikit.MenuIconForSVG(uikit.IconUser)).OnClick(uikit.Action(func() {
-			m.OpenFileGitHistoryModal(tCopy.Path, true)
-		}))
+		if !tCopy.Untitled {
+			menu.Item(i18n.T("t_codews_lh_title")).Icon(uikit.MenuIconForSVG(uikit.IconHistory)).OnClick(uikit.Action(func() {
+				m.OpenLocalHistoryModal(tCopy.Path)
+			}))
+			menu.Item(i18n.T("t_codews_compare_clipboard")).Icon(uikit.MenuIconForSVG(uikit.IconDiff)).OnClick(uikit.Action(func() {
+				m.CompareFileWithClipboard(tCopy.Path)
+			}))
+			menu.Item(i18n.T("t_git_timeline_open")).Icon(uikit.MenuIconForSVG(uikit.IconHistory)).OnClick(uikit.Action(func() {
+				m.OpenFileGitHistoryModal(tCopy.Path, false)
+			}))
+			menu.Item(i18n.T("t_git_blame_open")).Icon(uikit.MenuIconForSVG(uikit.IconUser)).OnClick(uikit.Action(func() {
+				m.OpenFileGitHistoryModal(tCopy.Path, true)
+			}))
+		}
 		menu.Separator()
 		if m.effectiveEditorTabMode() == codews.EditorTabVertical {
 			menu.Item(i18n.T("t_codews_tabs_switch_horizontal")).Icon(uikit.MenuIconForSVG(uikit.IconList)).OnClick(uikit.Action(func() {
@@ -444,27 +458,29 @@ func (m *Module) attachCodeTabContextMenu(btn ui.Element, tCopy *codeEditorTab) 
 			m.saveCodeWorkspaceAsync()
 			m.bumpEditorTabChange()
 		}))
-		menu.Separator()
-		tabRoot := ""
-		if af := m.activeCodeFolder(); af != nil {
-			tabRoot = af.Path
+		if !tCopy.Untitled {
+			menu.Separator()
+			tabRoot := ""
+			if af := m.activeCodeFolder(); af != nil {
+				tabRoot = af.Path
+			}
+			menu.Item(i18n.T("t_codews_menu_copy_abs_path")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(uikit.Action(func() {
+				m.CopyTreeEntryPath(tabRoot, tCopy.Path, false)
+			}))
+			menu.Item(i18n.T("t_codews_menu_copy_rel_path")).Icon(uikit.MenuIconForSVG(uikit.IconLink)).OnClick(uikit.Action(func() {
+				m.CopyTreeEntryPath(tabRoot, tCopy.Path, true)
+			}))
+			menu.Separator()
+			menu.Item(i18n.T("t_codews_reveal_in_tree")).Icon(uikit.MenuIconForSVG(uikit.IconFocus)).OnClick(uikit.Action(func() {
+				m.revealPathInSidebarTree(tCopy.Path)
+			}))
+			menu.Item(i18n.T("t_codews_menu_open_vscode")).Icon(uikit.MenuIconForTool("vscode")).OnClick(uikit.Action(func() {
+				_ = registry.OpenInVSCode(registry.VSCodeOpenOptions{Path: tCopy.Path})
+			}))
+			menu.Item(i18n.T("t_codews_menu_reveal_dir")).Icon(uikit.MenuIconForSVG(uikit.IconFolderOpen)).OnClick(uikit.Action(func() {
+				m.RevealTreeEntryInExplorer(tCopy.Path)
+			}))
 		}
-		menu.Item(i18n.T("t_codews_menu_copy_abs_path")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(uikit.Action(func() {
-			m.CopyTreeEntryPath(tabRoot, tCopy.Path, false)
-		}))
-		menu.Item(i18n.T("t_codews_menu_copy_rel_path")).Icon(uikit.MenuIconForSVG(uikit.IconLink)).OnClick(uikit.Action(func() {
-			m.CopyTreeEntryPath(tabRoot, tCopy.Path, true)
-		}))
-		menu.Separator()
-		menu.Item(i18n.T("t_codews_reveal_in_tree")).Icon(uikit.MenuIconForSVG(uikit.IconFocus)).OnClick(uikit.Action(func() {
-			m.revealPathInSidebarTree(tCopy.Path)
-		}))
-		menu.Item(i18n.T("t_codews_menu_open_vscode")).Icon(uikit.MenuIconForTool("vscode")).OnClick(uikit.Action(func() {
-			_ = registry.OpenInVSCode(registry.VSCodeOpenOptions{Path: tCopy.Path})
-		}))
-		menu.Item(i18n.T("t_codews_menu_reveal_dir")).Icon(uikit.MenuIconForSVG(uikit.IconFolderOpen)).OnClick(uikit.Action(func() {
-			m.RevealTreeEntryInExplorer(tCopy.Path)
-		}))
 	})
 }
 
@@ -491,9 +507,8 @@ func (m *Module) buildOpenTabsMenu(menu *ui.Menu) {
 				dirtyCnt++
 			}
 			it := menu.Item(tCopy.Name).Icon(uikit.MenuIconForSVG(uikit.IconFile)).Checked(active).OnClick(uikit.Action(func() {
-				m.codeWS.ActiveTabPath = tCopy.Path
-				m.saveCodeWorkspaceAsync()
-				m.bumpEditorTabChange()
+				m.ensureCodeEditorVisible()
+				m.activateCodeTab(tCopy.Path)
 			}))
 			if sub := tabGroupRelDir(tCopy, grp); sub != "" {
 				it.Subtitle(sub)
@@ -505,6 +520,9 @@ func (m *Module) buildOpenTabsMenu(menu *ui.Menu) {
 	}
 
 	menu.Separator()
+	menu.Item(i18n.T("t_codews_btn_new_untitled")).Icon(uikit.MenuIconForSVG(uikit.IconFilePlus)).OnClick(uikit.Action(func() {
+		m.NewUntitledCodeTab()
+	}))
 	menu.Submenu(i18n.T("t_codews_tabs_quick_close"), func(sub *ui.Menu) {
 		sub.MaxWidth(320)
 		for gi, grp := range groups {
@@ -541,6 +559,60 @@ func (m *Module) buildOpenTabsMenu(menu *ui.Menu) {
 		menu.Item(i18n.Tf("t_codews_btn_save_all", i18n.Args{"count": dirtyCnt})).Icon(uikit.MenuIconForSVG(uikit.IconCheck)).OnClick(uikit.Action(func() {
 			m.saveAllDirtyCodeTabs()
 		}))
+	}
+	if cur := m.focusedCodeTab(); cur != nil {
+		curCopy := cur
+		hasState := curCopy.State != nil
+		menu.Separator()
+		if hasState {
+			if !curCopy.TruncatedPreview {
+				saveLbl := i18n.T("t_common_save")
+				if m.isSplitEditorActive() && curCopy.Name != "" {
+					saveLbl = saveLbl + " (" + curCopy.Name + ")"
+				}
+				menu.Item(saveLbl).Icon(uikit.MenuIconForSVG(uikit.IconCheck)).OnClick(uikit.Action(func() {
+					m.saveCodeTab(curCopy, false)
+				}))
+			}
+			menu.Item(i18n.T("t_codews_btn_save_as")).Icon(uikit.MenuIconForSVG(uikit.IconSave)).OnClick(uikit.Action(func() {
+				m.SaveCodeTabAsDialogAsync(curCopy)
+			}))
+			findOpen := m.cwsPower != nil && m.cwsPower.FindBar.Open
+			menu.Item(i18n.T("t_codews_btn_find_in_file")).Icon(uikit.MenuIconForSVG(uikit.IconSearch)).Checked(findOpen).OnClick(uikit.Action(func() {
+				if m.cwsPower != nil && m.cwsPower.FindBar.Open {
+					m.closeCodeEditorFindBar()
+				} else {
+					m.OpenCodeEditorFindBar()
+				}
+			}))
+			menu.Item(i18n.T("t_codews_btn_outline")).Icon(uikit.MenuIconForSVG(uikit.IconList)).OnClick(uikit.Action(func() {
+				m.OpenOutlineModal()
+			}))
+			if !curCopy.Untitled && !curCopy.TruncatedPreview {
+				menu.Item(i18n.T("t_codews_btn_reload_file")).Icon(uikit.MenuIconForSVG(uikit.IconRefresh)).OnClick(uikit.Action(func() {
+					m.reloadCodeTab(curCopy)
+				}))
+			}
+			menu.Item(i18n.T("t_agents_raw_soft_wrap")).Icon(uikit.MenuIconForSVG(uikit.IconList)).Checked(curCopy.SoftWrap).OnClick(uikit.Action(func() {
+				curCopy.SoftWrap = !curCopy.SoftWrap
+				m.editorRev.Bump()
+			}))
+			menu.Item(i18n.T("t_editor_minimap_label")).Icon(uikit.MenuIconForSVG(uikit.IconLayers)).Checked(uikit.EditorMinimapVisible()).OnClick(uikit.Action(func() {
+				uikit.ToggleEditorMinimap()
+				uikit.MarkScopedUpdate()
+			}))
+		}
+		if !curCopy.Untitled {
+			menu.Item(i18n.T("t_codews_menu_copy_abs_path")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(uikit.Action(func() {
+				m.copyToClipboard(curCopy.Path)
+				m.toast(i18n.T("t_common_copied"), curCopy.Name, "info")
+				uikit.MarkScopedUpdate()
+			}))
+			menu.Item(i18n.T("t_codews_menu_reveal_dir")).Icon(uikit.MenuIconForSVG(uikit.IconFolder)).OnClick(uikit.Action(func() {
+				_ = registry.OpenInExplorer(curCopy.Path)
+				uikit.MarkScopedUpdate()
+			}))
+		}
 	}
 	menu.Separator()
 	menu.Item(i18n.T("t_codews_tab_close_others")).Icon(uikit.MenuIconForSVG(uikit.IconClose)).Disabled(len(m.codeWS.Tabs) <= 1).OnClick(uikit.Action(func() {
@@ -579,25 +651,29 @@ func (m *Module) renderEditorHorizontalTabBar(p uikit.Palette) {
 	type editorTabBarKey struct {
 		count        int
 		activePath   string
+		codeVisible  bool
 		tabsHash     uint64
 		fileIconPack uikit.FileIconPackID
 		locale       string
 	}
-	ui.Row().Unselectable().Style(mygostyle.Height(33), mygostyle.NoShrink(true), mygostyle.Padding(0, 8), mygostyle.Gap(6), mygostyle.Align(mygostyle.Center), mygostyle.Background(p.SurfaceSub), mygostyle.BorderColor(p.Divider), mygostyle.BorderWidth(0, 0, 1, 0)).Children(func() {
+	ui.Row().Key("cws-persistent-tabbar").Unselectable().Style(mygostyle.Height(32), mygostyle.NoShrink(true), mygostyle.Padding(0, 8), mygostyle.Gap(6), mygostyle.Align(mygostyle.Center), mygostyle.Background(p.SurfaceSub), mygostyle.BorderColor(p.Divider), mygostyle.BorderWidth(0, 0, 1, 0)).Children(func() {
 		ui.ScrollView().Style(mygostyle.Direction(mygostyle.Horizontal), mygostyle.Overflow(mygostyle.ScrollX), mygostyle.Grow(1), mygostyle.MinWidth(0)).Children(func() {
 			ui.DynamicOn(func() editorTabBarKey {
 				m.editorRev.Track()
+				_ = m.dockRev.Get()
+				_ = m.canvasRev.Get()
 				h, _ := m.editorTabsHash()
 				return editorTabBarKey{
 					count:        len(m.codeWS.Tabs),
 					activePath:   m.codeWS.ActiveTabPath,
+					codeVisible:  m.isCodeEditorCurrentlyVisible(),
 					tabsHash:     h,
 					fileIconPack: m.effectiveFileIconPack(),
 					locale:       i18n.Active(),
 				}
-			}, func(_ editorTabBarKey) {
+			}, func(tbk editorTabBarKey) {
 				hints := computeTabDisambigHints(m.codeWS.Tabs)
-				ui.Row().Unselectable().Style(mygostyle.Height(31), mygostyle.Gap(4), mygostyle.Align(mygostyle.Center)).Children(func() {
+				ui.Row().Unselectable().Style(mygostyle.Height(30), mygostyle.Gap(4), mygostyle.Align(mygostyle.Center)).Children(func() {
 					for _, t := range m.codeWS.Tabs {
 						tCopy := t
 						active := equalPath(tCopy.Path, m.codeWS.ActiveTabPath)
@@ -607,19 +683,24 @@ func (m *Module) renderEditorHorizontalTabBar(p uikit.Palette) {
 						borderCol := mygostyle.Transparent
 						hoverAttr := mygostyle.Hover(mygostyle.Background(p.CardHover))
 						if active {
-							bgCol = p.Card
-							borderCol = p.AccentBorder
-							if dirty {
-								borderCol = p.Warning.Alpha(0.55)
+							if tbk.codeVisible {
+								bgCol = p.Card
+								borderCol = p.AccentBorder
+								if dirty {
+									borderCol = p.Warning.Alpha(0.55)
+								}
+								hoverAttr = mygostyle.Hover(mygostyle.Background(p.Card))
+							} else {
+								bgCol = p.Card.Alpha(0.65)
+								borderCol = p.Border
 							}
-							hoverAttr = mygostyle.Hover(mygostyle.Background(p.Card))
 						}
 						tabLabel := tCopy.Name
 						if dirty {
 							tabLabel = i18n.Tf("t_codews_tab_unsaved_a11y", i18n.Args{"file": tCopy.Name})
 						}
 						btn := ui.ButtonBase().Key("cwstab-"+tCopy.Path).Style(
-							mygostyle.Height(26), mygostyle.Padding(0, 8), mygostyle.Radius(6),
+							mygostyle.Height(25), mygostyle.Padding(0, 8), mygostyle.Radius(6),
 							mygostyle.Align(mygostyle.Center), mygostyle.Gap(5), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
 							mygostyle.Background(bgCol), mygostyle.BorderWidth(1), mygostyle.BorderColor(borderCol), hoverAttr,
 						).Label(tabLabel)
@@ -630,10 +711,10 @@ func (m *Module) renderEditorHorizontalTabBar(p uikit.Palette) {
 							m.renderFileIcon(p, tCopy.Name, 13.5)
 							fg := p.TextSecondary
 							fw := 500
-							if active {
+							if active && tbk.codeVisible {
 								fg = p.Text
 								fw = 600
-							} else if dirty {
+							} else if active || dirty {
 								fg = p.Text
 							}
 							nameAttr := []mygostyle.Attr{
@@ -669,7 +750,9 @@ func (m *Module) renderEditorHorizontalTabBar(p uikit.Palette) {
 							}
 						})
 						btn.OnClick(uikit.Action(func() {
-							if equalPath(m.codeWS.ActiveTabPath, tCopy.Path) && tCopy.Preview {
+							wasVisible := m.isCodeEditorCurrentlyVisible()
+							m.ensureCodeEditorVisible()
+							if equalPath(m.codeWS.ActiveTabPath, tCopy.Path) && tCopy.Preview && wasVisible {
 								m.PromotePreviewCodeTab(tCopy.Path)
 								return
 							}
@@ -682,42 +765,43 @@ func (m *Module) renderEditorHorizontalTabBar(p uikit.Palette) {
 		})
 
 		type tabBarControlsKey struct {
-			total  int
-			dirty  int
-			locale string
+			total       int
+			dirty       int
+			splitActive bool
+			locale      string
 		}
 		ui.DynamicOn(func() tabBarControlsKey {
 			m.editorRev.Track()
 			_, dirtyCnt := m.editorTabsHash()
-			return tabBarControlsKey{total: len(m.codeWS.Tabs), dirty: dirtyCnt, locale: i18n.Active()}
+			return tabBarControlsKey{
+				total:       len(m.codeWS.Tabs),
+				dirty:       dirtyCnt,
+				splitActive: m.isSplitEditorActive(),
+				locale:      i18n.Active(),
+			}
 		}, func(ck tabBarControlsKey) {
 			ui.Row().Unselectable().Style(mygostyle.Align(mygostyle.Center), mygostyle.Gap(4), mygostyle.NoShrink(true)).Children(func() {
-				if ck.dirty >= 2 {
-					uikit.RenderPillButton(p, "cws-save-all-tabs", uikit.IconCheck, i18n.Tf("t_codews_btn_save_all", i18n.Args{"count": ck.dirty}), true, func() {
-						m.saveAllDirtyCodeTabs()
-					})
-				}
-				openLbl := i18n.Tf("t_codews_tabs_open_count", i18n.Args{"count": ck.total})
-				dropBtn := ui.ButtonBase().Key("cws-tabs-open-menu").Style(
+				uikit.RenderPillButton(p, "cws-tabs-split-toggle", uikit.IconSplitH, i18n.T("t_codews_split_btn"), ck.splitActive, func() {
+					m.ensureCodeEditorVisible()
+					m.ToggleSplitEditor()
+				})
+
+				moreLbl := i18n.T("t_codews_tabs_more")
+				moreTip := i18n.Tf("t_codews_tabs_open_count", i18n.Args{"count": ck.total})
+				moreBtn := ui.ButtonBase().Key("cws-tabs-more-menu").Style(
 					mygostyle.Height(24), mygostyle.Padding(0, 7), mygostyle.Radius(6),
 					mygostyle.Align(mygostyle.Center), mygostyle.Gap(4), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.NoShrink(true),
 					mygostyle.Background(p.Card), mygostyle.BorderWidth(1), mygostyle.BorderColor(p.Border),
 					mygostyle.Hover(mygostyle.Background(p.CardHover)), uikit.ControlMotion,
-				).Label(openLbl)
-				dropBtn.Children(func() {
-					ui.Icon(uikit.IconList).Style(uikit.SizeAttr(11.5, 11.5), mygostyle.TextColor(p.TextSecondary), mygostyle.NoShrink(true))
-					ui.Text(openLbl).Style(mygostyle.FontSize(p.FS(11)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(p.Text), mygostyle.SingleLine(true))
-					ui.Icon(uikit.IconChevronDown).Style(uikit.SizeAttr(10, 10), mygostyle.TextColor(p.TextMuted), mygostyle.NoShrink(true))
+				).Label(moreLbl).Tooltip(moreTip)
+				moreBtn.Children(func() {
+					if ck.dirty > 0 {
+						ui.Box().Style(uikit.SizeAttr(6, 6), mygostyle.Radius(99), mygostyle.Background(p.Warning), mygostyle.NoShrink(true))
+					}
+					ui.Icon(uikit.IconMore).Style(uikit.SizeAttr(11.5, 11.5), mygostyle.TextColor(p.TextSecondary), mygostyle.NoShrink(true))
+					ui.Text(moreLbl).Style(mygostyle.FontSize(p.FS(11)), mygostyle.FontWeight(mygostyle.Weight(p.FW(600))), mygostyle.TextColor(p.TextSecondary), mygostyle.SingleLine(true))
 				})
-				dropBtn.Menu(m.buildOpenTabsMenu)
-
-				uikit.RenderPillButton(p, "cws-tabs-split-toggle", uikit.IconLayers, i18n.T("t_codews_split_btn"), m.isSplitEditorActive(), func() {
-					m.ToggleSplitEditor()
-				})
-
-				uikit.RenderPillButton(p, "cws-tabs-mode-vertical", uikit.IconSidebar, i18n.T("t_codews_tabs_vertical_btn"), false, func() {
-					m.setEditorTabMode(codews.EditorTabVertical)
-				})
+				moreBtn.Menu(m.buildOpenTabsMenu)
 			})
 		})
 
@@ -1000,7 +1084,9 @@ func (m *Module) renderEditorVerticalTabRail(p uikit.Palette) {
 				}
 			})
 			btn.OnClick(uikit.Action(func() {
-				if equalPath(m.codeWS.ActiveTabPath, tCopy.Path) && tCopy.Preview {
+				wasVisible := m.isCodeEditorCurrentlyVisible()
+				m.ensureCodeEditorVisible()
+				if equalPath(m.codeWS.ActiveTabPath, tCopy.Path) && tCopy.Preview && wasVisible {
 					m.PromotePreviewCodeTab(tCopy.Path)
 					return
 				}

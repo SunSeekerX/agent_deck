@@ -61,7 +61,7 @@ func TargetForFolder(dirPath string) ScanTarget {
 		base = clean
 	}
 	return ScanTarget{
-		ID:          "folder:" + strings.ToLower(clean),
+		ID:          "folder:" + WindowsDeletePath(clean),
 		Kind:        TargetFolder,
 		Label:       base,
 		Path:        clean,

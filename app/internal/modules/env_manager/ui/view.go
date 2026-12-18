@@ -164,6 +164,7 @@ func (m *Module) Render(p uikit.Palette) {
 								ui.Text(envItem.Label).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(500))), s.TextColor(fg), s.SingleLine(true))
 							})
 							btn.OnClick(uikit.BatchAction(func() {
+								m.relockPrivacy()
 								m.selectedEnvID = envItem.ID
 								m.ClearPathSelection()
 								m.ClearEnvVarSelection()
@@ -292,6 +293,7 @@ func (m *Module) Render(p uikit.Palette) {
 					}).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(500))), s.TextColor(fg), s.SingleLine(true))
 				})
 				btn.OnClick(m.tabRev.Action(func() {
+					m.relockPrivacy()
 					m.activeTab = tabIdx
 				}))
 			}

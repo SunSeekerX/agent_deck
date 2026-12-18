@@ -29,7 +29,8 @@ var paramDocRegistry = map[string]paramDocKeys{
 	// Codex CLI (config.toml)
 	"model":                       {"t_agents_param_model_title", "t_agents_param_model_desc"},
 	"model_provider":              {"t_agents_param_model_provider_title", "t_agents_param_model_provider_desc"},
-	"model_reasoning_effort":      {"t_agents_param_reasoning_effort_title", "t_agents_param_reasoning_effort_desc"},
+	"model_reasoning_effort":         {"t_agents_param_reasoning_effort_title", "t_agents_param_reasoning_effort_desc"},
+	"model_auto_compact_token_limit": {"t_agents_param_auto_compact_limit_title", "t_agents_param_auto_compact_limit_desc"},
 	"reasoning_effort":            {"t_agents_param_reasoning_effort_title", "t_agents_param_reasoning_effort_desc"},
 	"model_reasoning_summary":     {"t_agents_param_reasoning_summary_title", "t_agents_param_reasoning_summary_desc"},
 	"model_verbosity":             {"t_agents_param_verbosity_title", "t_agents_param_verbosity_desc"},
@@ -70,6 +71,8 @@ var paramDocRegistry = map[string]paramDocKeys{
 	"anthropic_small_fast_model":               {"t_agents_param_anthropic_fast_model_title", "t_agents_param_anthropic_fast_model_desc"},
 	"api_timeout_ms":                           {"t_agents_param_api_timeout_ms_title", "t_agents_param_api_timeout_ms_desc"},
 	"claude_code_max_output_tokens":            {"t_agents_param_claude_max_output_title", "t_agents_param_claude_max_output_desc"},
+	"claude_autocompact_pct_override":          {"t_agents_param_auto_compact_limit_title", "t_agents_param_claude_compact_desc"},
+	"agy_cli_auto_compact_override":            {"t_agents_param_auto_compact_limit_title", "t_agents_param_agy_compact_desc"},
 	"claude_code_disable_nonessential_traffic": {"t_agents_param_claude_disable_traffic_title", "t_agents_param_claude_disable_traffic_desc"},
 	"alwaysthinkingenabled":                    {"t_agents_param_always_thinking_title", "t_agents_param_always_thinking_desc"},
 	"includecoauthoredby":                      {"t_agents_param_co_authored_title", "t_agents_param_co_authored_desc"},

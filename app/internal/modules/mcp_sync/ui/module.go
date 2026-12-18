@@ -15,6 +15,7 @@ import (
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/filelock"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 	syncmgr "agent_deck/internal/modules/mcp_sync"
 	"github.com/egoist/mygo/ui"
@@ -60,10 +61,11 @@ type Controller struct {
 	skills     []syncmgr.SkillEntry
 	folders    []ProjectFolder
 
-	// MCP sub-tab (0=MCP Servers, 1=Hooks & Permissions Security) + editor modal
-	mcpTab   int
-	mcpModal mcpModalState
-	secModal bool
+	// MCP sub-tab (0=MCP Servers, 1=Hooks & Permissions Security) + editor/preview modals
+	mcpTab      int
+	mcpModal    mcpModalState
+	syncPreview mcpSyncPreviewModalState
+	secModal    bool
 
 	// Rules / Skills sub-tab & editor state
 	rulesTab        int // 0=Rules, 1=Skills, 2=Project Assets, 3=Hooks & Security
@@ -93,6 +95,7 @@ type Controller struct {
 	scanSeq         uint64
 	unsubAgents     func()
 	unsubConfig     func()
+	unsubRelock     func()
 	unsubRefresh    func()
 	unsubRemoteSync func()
 
@@ -164,15 +167,24 @@ func (ctrl *Controller) init(h host.HostContext) error {
 			})
 		}
 		if ctrl.unsubConfig == nil {
-			ctrl.unsubConfig = uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
-				if !ctrl.isDemo() && ctrl.host != nil {
+			ctrl.unsubRelock = uistore.Subscribe(bus, func(host.PrivacyRelockEvent) { ctrl.relockPrivacy() })
+			ctrl.unsubConfig = uistore.Subscribe(bus, func(ev host.ConfigChangedEvent) {
+				if ctrl.privacyMask() && ctrl.secUI != nil {
+					ctrl.secUI.ModalRevealSecrets = false
+				}
+				if ev.Reason != "privacy_mask" && !ctrl.isDemo() && ctrl.host != nil {
 					cfgMCP := ctrl.host.Config().MCPServers
 					if len(cfgMCP) > 0 || len(ctrl.mcpServers) == 0 {
-						ctrl.mcpServers = append([]appcfg.MCPServerConfig(nil), cfgMCP...)
-						ctrl.mcpRev.Bump()
-						uikit.BumpChrome()
+						ctrl.mcpServers = cloneConfiguredMCPServers(cfgMCP)
 					}
 				}
+				ctrl.mcpRev.Bump()
+				ctrl.rulesRev.Bump()
+				ctrl.skillsRev.Bump()
+				ctrl.assetsRev.Bump()
+				ctrl.secRev.Bump()
+				ctrl.modalRev.Bump()
+				uikit.BumpChrome()
 			})
 		}
 		if ctrl.unsubRefresh == nil {
@@ -211,6 +223,10 @@ func (ctrl *Controller) shutdownContext(ctx context.Context) error {
 	if ctrl.unsubAgents != nil {
 		ctrl.unsubAgents()
 		ctrl.unsubAgents = nil
+	}
+	if ctrl.unsubRelock != nil {
+		ctrl.unsubRelock()
+		ctrl.unsubRelock = nil
 	}
 	if ctrl.unsubConfig != nil {
 		ctrl.unsubConfig()
@@ -324,7 +340,7 @@ func (f *MCPFeature) RegisterOverlays(stack *host.OverlayStack) {
 			if f.ctrl == nil || !f.ctrl.mcpModal.Open {
 				return false
 			}
-			f.ctrl.mcpModal.Open = false
+			f.ctrl.closeMCPModal()
 			f.ctrl.modalRev.Bump()
 			return true
 		},
@@ -389,6 +405,25 @@ func (f *MCPFeature) RegisterOverlays(stack *host.OverlayStack) {
 			f.ctrl.renderHooksSecurityModal(p)
 		},
 	})
+	stack.Register(host.OverlaySpec{
+		ID:    "mcp_sync_preview_modal",
+		Kind:  uistore.OverlayModal,
+		Order: 35,
+		IsOpen: func() bool {
+			return f.ctrl != nil && f.ctrl.syncPreview.Open
+		},
+		OnEscape: func() bool {
+			if f.ctrl == nil || !f.ctrl.syncPreview.Open || f.ctrl.syncPreview.Executing {
+				return false
+			}
+			f.ctrl.syncPreview.Open = false
+			f.ctrl.modalRev.Bump()
+			return true
+		},
+		Render: func(p uikit.Palette) {
+			f.ctrl.renderMCPSyncPreviewModal(p)
+		},
+	})
 }
 
 // OnEnter ensures security config is ready if the Hooks/Security tab is active.
@@ -399,7 +434,26 @@ func (f *MCPFeature) OnEnter() {
 }
 
 // OnLeave runs when leaving ModuleMCP.
-func (f *MCPFeature) OnLeave() {}
+func (f *MCPFeature) OnLeave() {
+	if f.ctrl != nil {
+		f.ctrl.relockPrivacy()
+	}
+}
+
+func (ctrl *Controller) relockPrivacy() {
+	if ctrl.secUI != nil && ctrl.secUI.ModalRevealSecrets {
+		ctrl.secUI.ModalRevealSecrets = false
+		ctrl.modalRev.Bump()
+	}
+}
+
+func (ctrl *Controller) closeMCPModal() {
+	ctrl.mcpModal.Open = false
+	if ctrl.secUI != nil {
+		ctrl.secUI.ModalRevealSecrets = false
+		ctrl.secUI.ModalHydratedOpen = false
+	}
+}
 
 // BeforeQuit delegates quit blocking strictly to RulesFeature to avoid duplicate blockers.
 func (f *MCPFeature) BeforeQuit(_ bool) *host.QuitBlocker { return nil }
@@ -509,7 +563,7 @@ func (f *MCPFeature) Commands() []host.CommandAction {
 					if f.ctrl.host != nil {
 						f.ctrl.host.Navigate(host.ModuleMCP, nil)
 					}
-					f.ctrl.syncAllMCPAsync()
+					f.ctrl.guardedSyncAllMCP()
 				}
 			},
 		},
@@ -1009,6 +1063,49 @@ func (ctrl *Controller) resolveEnvOSFamily(envID, envLabel string) string {
 
 func (ctrl *Controller) agentRuntime() (registry.AgentRuntimePort, bool) {
 	return host.UseService[registry.AgentRuntimePort](ctrl.host)
+}
+
+func (ctrl *Controller) privacyMask() bool {
+	return ctrl.cfg().PrivacyMask
+}
+
+func (ctrl *Controller) togglePrivacyMask() {
+	host.TogglePrivacyMask(ctrl.host)
+}
+
+func (ctrl *Controller) maskEndpoint(raw string) string {
+	if ctrl.privacyMask() {
+		return privacy.MaskEndpoint(raw)
+	}
+	return raw
+}
+
+func (ctrl *Controller) maskPath(raw string) string {
+	if ctrl.privacyMask() {
+		return privacy.MaskPath(raw)
+	}
+	return raw
+}
+
+func (ctrl *Controller) maskEnvLabel(raw string) string {
+	if ctrl.privacyMask() {
+		return privacy.MaskEnvLabel(raw)
+	}
+	return raw
+}
+
+func (ctrl *Controller) maskFreeText(raw string) string {
+	if ctrl.privacyMask() {
+		return privacy.MaskFreeText(raw)
+	}
+	return raw
+}
+
+func (ctrl *Controller) maskConfigText(raw string) string {
+	if ctrl.privacyMask() {
+		return privacy.RedactConfigText(raw)
+	}
+	return raw
 }
 
 func firstNonEmpty(values ...string) string {

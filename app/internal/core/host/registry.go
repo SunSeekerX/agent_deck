@@ -281,6 +281,16 @@ func (r *FeatureRegistry) DispatchTickIfNeeded(now time.Time, tickCount int, inc
 	}
 }
 
+func (r *FeatureRegistry) RunningTerminalCount() int {
+	total := 0
+	for _, f := range r.All() {
+		if p, ok := f.(TerminalQuitProvider); ok {
+			total += p.RunningTerminalCount()
+		}
+	}
+	return total
+}
+
 // CollectQuitBlockers 询问全部实现 LifecycleHook 的积木并收集需要阻断退出的未保存项
 func (r *FeatureRegistry) CollectQuitBlockers(sessionEnding bool) []QuitBlocker {
 	var blockers []QuitBlocker

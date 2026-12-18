@@ -48,6 +48,47 @@ func TestHistoryDiffChoicesIncludeCreatedFiles(t *testing.T) {
 	}
 }
 
+func TestHistoryDiffUsesPreservedAfterState(t *testing.T) {
+	for _, state := range []string{appcfg.ChangeAfterStateSnapshot, appcfg.ChangeAfterStateAbsent, appcfg.ChangeAfterStateMissing} {
+		t.Run(state, func(t *testing.T) {
+			h := &historyDiffTestHost{stubHost: newStubHost(t, false), updates: make(chan func(), 4)}
+			dir := t.TempDir()
+			before, after, target := filepath.Join(dir, "before.txt"), filepath.Join(dir, "after.txt"), filepath.Join(dir, "config.txt")
+			for path, contents := range map[string]string{before: "old\n", after: "historic\n", target: "unrelated current content\n"} {
+				if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rec := appcfg.ChangeRecord{ID: "preserved", DiffPreview: "+ historic", Files: []appcfg.RollbackFileEntry{{
+				TargetPath: target, SnapshotPath: before, ExistedBefore: true, AfterState: state, AfterSnapshotPath: after,
+			}}}
+			ctrl := NewController()
+			ctrl.host = h
+			ctrl.changeLogs = []appcfg.ChangeRecord{rec}
+			ctrl.ensureHistoryFullDiff(rec)
+			h.applyUpdate(t)
+			full := ctrl.historyFullDiffCache[historyDiffCacheKey(rec.ID, target)]
+			if full == nil {
+				t.Fatal("missing diff result")
+			}
+			switch state {
+			case appcfg.ChangeAfterStateSnapshot:
+				if !full.Available || full.OldText != "old\n" || full.NewText != "historic\n" {
+					t.Fatalf("preserved snapshot was replaced by current content: %+v", full)
+				}
+			case appcfg.ChangeAfterStateAbsent:
+				if !full.Available || full.NewText != "" {
+					t.Fatalf("known absent version must compare against empty text: %+v", full)
+				}
+			case appcfg.ChangeAfterStateMissing:
+				if full.Available || full.ErrKey != "t_history_diff_version_missing" || ctrl.changeLogs[0].DiffPreview != "+ historic" {
+					t.Fatalf("missing version must preserve the summary without using current content: %+v", full)
+				}
+			}
+		})
+	}
+}
+
 func TestHistoryCreatedFileLoadsCompleteDiff(t *testing.T) {
 	h := &historyDiffTestHost{stubHost: newStubHost(t, false), updates: make(chan func(), 4)}
 	dir := t.TempDir()
@@ -166,6 +207,7 @@ func TestHistoryDiffNeverSkipsTheNextChange(t *testing.T) {
 }
 
 func TestHistoryMissingVersionKeepsSummaryAndOtherFilesAccessible(t *testing.T) {
+	ui.TakeTurn(t)
 	previousLocale := i18n.Active()
 	i18n.SetActive("zh-Hans")
 	defer i18n.SetActive(previousLocale)
@@ -182,6 +224,13 @@ func TestHistoryMissingVersionKeepsSummaryAndOtherFilesAccessible(t *testing.T) 
 				ctrl.renderChangeLogDiffWindow(palette, rec, full)
 			})
 		}, 800, 500)
+		tt.Frame()
+		if _, found := tt.Find("Code editor"); found || !tt.HasExactText(i18n.T("t_history_diff_counts_only")) {
+			t.Fatal("incomplete history must hide values")
+		}
+		if err := tt.Click(i18n.T("t_history_diff_reveal_preview")); err != nil {
+			t.Fatal(err)
+		}
 		tt.Frame()
 		summaryShown := ctrl.historySummaryEditor != nil && ctrl.historySummaryEditor.Buffer != nil && ctrl.historySummaryEditor.Buffer.String() == rec.DiffPreview
 		_, edMounted := tt.Find("Code editor")
@@ -206,6 +255,14 @@ func TestHistoryMissingVersionKeepsSummaryAndOtherFilesAccessible(t *testing.T) 
 				t.Fatal(err)
 			}
 		}
+		if err := tt.Click(i18n.T("t_history_diff_hide_preview")); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if _, mounted := tt.Find("Code editor"); mounted {
+			t.Fatal("explicit relock did not close the summary")
+		}
+		tt.Close()
 	}
 	ctrl.historyFullDiffFile = nil
 	ctrl.historyDiffModeOverride = nil

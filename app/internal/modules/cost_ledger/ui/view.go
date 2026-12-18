@@ -23,6 +23,7 @@ type costLedgerMainKey struct {
 	query        string
 	dailyUSD     float64
 	monthlyUSD   float64
+	privacyMask  bool
 	locale       string
 }
 
@@ -71,16 +72,27 @@ func (m *Module) renderCostLedgerTab(p uikit.Palette, st *costLedgerUIState) {
 			query:        m.query(),
 			dailyUSD:     cfg.BudgetDailyUSD,
 			monthlyUSD:   cfg.BudgetMonthlyUSD,
+			privacyMask:  m.privacyMask(),
 			locale:       i18n.Active(),
 		}
 	}, func(_ costLedgerMainKey) {
-		m.EnsureFresh(false)
+		if !m.isCurrentInputFailed(st) {
+			m.EnsureFresh(false)
+		}
 		sum := st.Summary
 		ui.Row().Style(style.Gap(6), style.Wrap(true)).Children(func() {
 			for i, key := range []string{"t_cost_source_linked", "t_cost_source_sessions", "t_cost_source_gateway"} {
 				idx := i
 				uikit.RenderToggleChip(p, fmt.Sprintf("cost-source-%d", idx), i18n.T(key), st.SourceTab == idx, func() {
+					if st.SourceTab == idx {
+						return
+					}
 					st.SourceTab = idx
+					if st.LoadError != "" {
+						st.LastFailedFingerprint = ""
+						st.hasFailedFastKey = false
+						m.EnsureFresh(false)
+					}
 					m.summaryRev.Bump()
 				})
 			}
@@ -89,7 +101,26 @@ func (m *Module) renderCostLedgerTab(p uikit.Palette, st *costLedgerUIState) {
 		ui.Text(i18n.T("t_cost_sources_notice")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted))
 
 		if st.LoadError != "" {
-			ui.Text(st.LoadError).Style(style.FontSize(p.FS(11)), style.TextColor(p.Danger))
+			ui.Row().Key("cost-load-error-card").Style(
+				style.Width(style.Fill), style.Padding(10, 14), style.Gap(10),
+				style.Radius(9), style.Background(p.DangerSoft),
+				style.BorderWidth(1), style.BorderColor(p.Danger.Alpha(0.35)),
+				style.Align(style.Center), style.Wrap(true),
+			).Children(func() {
+				ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(16, 16), style.TextColor(p.Danger), style.NoShrink(true))
+				ui.Column().Style(style.Grow(1), style.MinWidth(200), style.Gap(2)).Children(func() {
+					ui.Text(i18n.T("t_cost_load_failed_title")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Danger))
+					ui.Text(st.LoadError).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary))
+				})
+				uikit.RenderPillButton(p, "cost-retry-load", uikit.IconRefresh, i18n.T("t_cost_btn_retry"), true, func() {
+					if !st.Loading {
+						m.RetryLoad()
+					}
+				})
+			})
+			if !st.HasSummary {
+				return
+			}
 		}
 		if st.SourceTab == 1 && sum.UnlinkedSessions != nil {
 			sum = *sum.UnlinkedSessions
@@ -665,7 +696,7 @@ func (m *Module) renderCostBreakdownCard(p uikit.Palette, st *costLedgerUIState,
 						})
 						if st.BreakdownTab == 2 && item.Key != "" {
 
-							ui.Text(item.Key).Style(style.FontSize(p.FS(10)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.SingleLine(true)).Direction(ui.LeftToRight)
+							ui.Text(m.maskPath(item.Key)).Style(style.FontSize(p.FS(10)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.SingleLine(true)).Direction(ui.LeftToRight)
 						} else {
 
 							ui.Text(i18n.Tf("t_cost_rank_row_meta", i18n.Args{

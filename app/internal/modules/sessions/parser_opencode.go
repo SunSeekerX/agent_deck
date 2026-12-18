@@ -104,46 +104,88 @@ func parseOpenCodeSQLiteSource(source, expectedSessionID string) (string, string
 	return rest[:idx], rest[idx+1:], true
 }
 
+type openCodeSQLiteSpec struct {
+	AgentID       string
+	AgentName     string
+	FormatPrefix  string
+	ResumePrefix  string
+	FilterDeleted bool
+	OrderSequence bool
+}
+
+var openCodeDefaultSQLiteSpec = openCodeSQLiteSpec{
+	AgentID:      opencodeAgentID,
+	AgentName:    opencodeAgentName,
+	FormatPrefix: "opencode-sqlite",
+	ResumePrefix: "opencode -s ",
+}
+
 func scanOpenCodeSQLite(env envscan.Environment, dbPath string, cache *scanCache) []SessionMeta {
+	return scanOpenCodeSQLiteWithSpec(env, dbPath, openCodeDefaultSQLiteSpec, cache)
+}
+
+func scanOpenCodeSQLiteWithSpec(env envscan.Environment, dbPath string, spec openCodeSQLiteSpec, cache *scanCache) []SessionMeta {
 	fileSize, fileMtime, ok := effectiveSQLiteStat(dbPath)
 	if !ok {
 		return nil
 	}
-	if cached, hit := cache.hitMulti(env, opencodeAgentID, dbPath, fileSize, fileMtime); hit {
+	if cached, hit := cache.hitMulti(env, spec.AgentID, dbPath, fileSize, fileMtime); hit {
 		return cached
 	}
 
 	db, err := openSQLiteReadOnly(dbPath)
 	if err != nil {
-		return cache.fallbackMulti(env, opencodeAgentID, dbPath)
+		return cache.fallbackMulti(env, spec.AgentID, dbPath)
 	}
 	defer db.Close()
 
 	isV2 := sqliteTableExists(db, "session_v2") && sqliteTableExists(db, "session_message")
 	if isV2 {
-		return scanOpenCodeSQLiteV2(env, db, dbPath, fileSize, fileMtime)
+		return scanOpenCodeSQLiteV2WithSpec(env, db, dbPath, spec, fileSize, fileMtime)
 	}
 	if sqliteTableExists(db, "session") {
-		return scanOpenCodeSQLiteV1(env, db, dbPath, fileSize, fileMtime)
+		return scanOpenCodeSQLiteV1WithSpec(env, db, dbPath, spec, fileSize, fileMtime)
 	}
 	return nil
 }
 
-func scanOpenCodeSQLiteV1(env envscan.Environment, db *sql.DB, dbPath string, fileSize, fileMtime int64) []SessionMeta {
-	rows, err := db.Query(
-		`SELECT id, COALESCE(title, ''), COALESCE(directory, ''), COALESCE(time_created, 0), COALESCE(time_updated, 0)
-		 FROM session ORDER BY time_updated DESC`,
+func scanOpenCodeSQLiteV1WithSpec(env envscan.Environment, db *sql.DB, dbPath string, spec openCodeSQLiteSpec, fileSize, fileMtime int64) []SessionMeta {
+	cols := sqliteTableColumns(db, "session")
+	titleExpr := "''"
+	if cols["title"] {
+		titleExpr = "COALESCE(title, '')"
+	}
+	dirExpr := "''"
+	if cols["directory"] {
+		dirExpr = "COALESCE(directory, '')"
+	}
+	createdExpr := "0"
+	if cols["time_created"] {
+		createdExpr = "COALESCE(time_created, 0)"
+	}
+	updatedExpr := "0"
+	if cols["time_updated"] {
+		updatedExpr = "COALESCE(time_updated, 0)"
+	}
+	whereClause := ""
+	if spec.FilterDeleted && cols["time_deleted"] {
+		whereClause = " WHERE time_deleted IS NULL"
+	}
+	query := fmt.Sprintf(
+		"SELECT id, %s, %s, %s, %s FROM session%s ORDER BY %s DESC",
+		titleExpr, dirExpr, createdExpr, updatedExpr, whereClause, updatedExpr,
 	)
+	rows, err := db.Query(query)
 	if err != nil {
 		return nil
 	}
-	list := collectOpenCodeSQLiteRows(env, rows, dbPath, "opencode-sqlite-v1", fileSize, fileMtime)
+	list := collectOpenCodeSQLiteRowsWithSpec(env, rows, dbPath, spec, spec.FormatPrefix+"-v1", fileSize, fileMtime)
 	_ = rows.Close()
-	enrichOpenCodeSQLiteV1Previews(db, list)
+	enrichOpenCodeSQLiteV1PreviewsWithSpec(db, list, spec)
 	return list
 }
 
-func scanOpenCodeSQLiteV2(env envscan.Environment, db *sql.DB, dbPath string, fileSize, fileMtime int64) []SessionMeta {
+func scanOpenCodeSQLiteV2WithSpec(env envscan.Environment, db *sql.DB, dbPath string, spec openCodeSQLiteSpec, fileSize, fileMtime int64) []SessionMeta {
 	rows, err := db.Query(
 		`SELECT s.id,
 		        COALESCE(s.title, ''),
@@ -158,9 +200,9 @@ func scanOpenCodeSQLiteV2(env envscan.Environment, db *sql.DB, dbPath string, fi
 	if err != nil {
 		return nil
 	}
-	sessions := collectOpenCodeSQLiteRows(env, rows, dbPath, "opencode-sqlite-v2", fileSize, fileMtime)
+	sessions := collectOpenCodeSQLiteRowsWithSpec(env, rows, dbPath, spec, spec.FormatPrefix+"-v2", fileSize, fileMtime)
 	_ = rows.Close()
-	enrichOpenCodeSQLiteV2Previews(db, sessions)
+	enrichOpenCodeSQLiteV2PreviewsWithSpec(db, sessions, spec)
 
 	// 兼容 V1/V2 混合库：将迁移截止之后仍在 V1 更新的会话合并进来
 	if sqliteTableExists(db, "session") {
@@ -171,9 +213,9 @@ func scanOpenCodeSQLiteV2(env envscan.Environment, db *sql.DB, dbPath string, fi
 			cutoff,
 		)
 		if err == nil {
-			v1List := collectOpenCodeSQLiteRows(env, v1Rows, dbPath, "opencode-sqlite-v1", fileSize, fileMtime)
+			v1List := collectOpenCodeSQLiteRowsWithSpec(env, v1Rows, dbPath, spec, spec.FormatPrefix+"-v1", fileSize, fileMtime)
 			_ = v1Rows.Close()
-			enrichOpenCodeSQLiteV1Previews(db, v1List)
+			enrichOpenCodeSQLiteV1PreviewsWithSpec(db, v1List, spec)
 
 			byID := make(map[string]int, len(sessions))
 			for i, s := range sessions {
@@ -197,7 +239,7 @@ func scanOpenCodeSQLiteV2(env envscan.Environment, db *sql.DB, dbPath string, fi
 	return sessions
 }
 
-func enrichOpenCodeSQLiteV2Previews(db *sql.DB, list []SessionMeta) {
+func enrichOpenCodeSQLiteV2PreviewsWithSpec(db *sql.DB, list []SessionMeta, spec openCodeSQLiteSpec) {
 	if db == nil || len(list) == 0 || !sqliteTableExists(db, "session_message") {
 		return
 	}
@@ -316,7 +358,7 @@ func enrichOpenCodeSQLiteV2Previews(db *sql.DB, list []SessionMeta) {
 			combined = append(combined, parts...)
 			parts = combined
 		}
-		msg := buildOpenCodeMessage(r.msgType, r.msgID, 0, info, parts)
+		msg := buildOpenCodeMessageForAgent(spec.AgentID, r.msgType, r.msgID, 0, info, parts)
 		return msg, len(msg.Blocks) > 0
 	}
 
@@ -345,7 +387,7 @@ func enrichOpenCodeSQLiteV2Previews(db *sql.DB, list []SessionMeta) {
 	}
 }
 
-func enrichOpenCodeSQLiteV1Previews(db *sql.DB, list []SessionMeta) {
+func enrichOpenCodeSQLiteV1PreviewsWithSpec(db *sql.DB, list []SessionMeta, spec openCodeSQLiteSpec) {
 	if db == nil || len(list) == 0 || !sqliteTableExists(db, "message") {
 		return
 	}
@@ -360,11 +402,17 @@ func enrichOpenCodeSQLiteV1Previews(db *sql.DB, list []SessionMeta) {
 		rnAsc  int
 		rnDesc int
 	}
+	orderAsc := "COALESCE(time_created, 0) ASC, id ASC"
+	orderDesc := "COALESCE(time_created, 0) DESC, id DESC"
+	if spec.OrderSequence && sqliteColumnExists(db, "message", "sequence") {
+		orderAsc = "CASE WHEN sequence IS NULL THEN 1 ELSE 0 END ASC, sequence ASC, COALESCE(time_created, 0) ASC, rowid ASC"
+		orderDesc = "CASE WHEN sequence IS NULL THEN 1 ELSE 0 END DESC, sequence DESC, COALESCE(time_created, 0) DESC, rowid DESC"
+	}
 	rows, err := db.Query(`
 		WITH ranked AS (
 			SELECT session_id, id, COALESCE(data, '') AS data,
-			       ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY COALESCE(time_created, 0) ASC, id ASC) AS rn_asc,
-			       ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY COALESCE(time_created, 0) DESC, id DESC) AS rn_desc
+			       ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY ` + orderAsc + `) AS rn_asc,
+			       ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY ` + orderDesc + `) AS rn_desc
 			FROM message
 		)
 		SELECT session_id, id, data, rn_asc, rn_desc
@@ -398,6 +446,10 @@ func enrichOpenCodeSQLiteV1Previews(db *sql.DB, list []SessionMeta) {
 	}
 	partsMap := make(map[string][]map[string]any)
 	if len(msgIDs) > 0 && sqliteTableExists(db, "part") {
+		partOrder := "COALESCE(time_created, 0) ASC, id ASC"
+		if spec.OrderSequence && sqliteColumnExists(db, "part", "sequence") {
+			partOrder = "sequence IS NULL, sequence ASC, COALESCE(time_created, 0) ASC, id ASC"
+		}
 		for start := 0; start < len(msgIDs); start += 400 {
 			end := start + 400
 			if end > len(msgIDs) {
@@ -410,7 +462,7 @@ func enrichOpenCodeSQLiteV1Previews(db *sql.DB, list []SessionMeta) {
 			}
 			ph := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
 			pRows, perr := db.Query(
-				`SELECT message_id, COALESCE(data, '') FROM part WHERE message_id IN (`+ph+`) ORDER BY time_created ASC, id ASC`,
+				`SELECT message_id, COALESCE(data, '') FROM part WHERE message_id IN (`+ph+`) ORDER BY `+partOrder,
 				args...,
 			)
 			if perr != nil {
@@ -436,7 +488,7 @@ func enrichOpenCodeSQLiteV1Previews(db *sql.DB, list []SessionMeta) {
 			continue
 		}
 		role := firstNonEmpty(asString(info["role"]), "assistant")
-		msg := buildOpenCodeMessage(role, r.msgID, 0, info, partsMap[r.msgID])
+		msg := buildOpenCodeMessageForAgent(spec.AgentID, role, r.msgID, 0, info, partsMap[r.msgID])
 		if len(msg.Blocks) > 0 {
 			msgsBySess[r.sessID] = append(msgsBySess[r.sessID], msg)
 		}
@@ -468,7 +520,7 @@ func getOpenCodeV2Cutoff(db *sql.DB) int64 {
 	return 0
 }
 
-func collectOpenCodeSQLiteRows(env envscan.Environment, rows *sql.Rows, dbPath, format string, fileSize, fileMtime int64) []SessionMeta {
+func collectOpenCodeSQLiteRowsWithSpec(env envscan.Environment, rows *sql.Rows, dbPath string, spec openCodeSQLiteSpec, format string, fileSize, fileMtime int64) []SessionMeta {
 	var list []SessionMeta
 	for rows.Next() {
 		var (
@@ -485,7 +537,7 @@ func collectOpenCodeSQLiteRows(env envscan.Environment, rows *sql.Rows, dbPath, 
 		if id == "" {
 			continue
 		}
-		meta := initSessionMeta(env, opencodeAgentID, opencodeAgentName, id, format)
+		meta := initSessionMeta(env, spec.AgentID, spec.AgentName, id, format)
 		meta.Title = strings.TrimSpace(title)
 		meta.Summary = meta.Title
 		meta.ProjectDir = strings.TrimSpace(dir)
@@ -494,7 +546,9 @@ func collectOpenCodeSQLiteRows(env envscan.Environment, rows *sql.Rows, dbPath, 
 		meta.SourcePath = formatOpenCodeSQLiteSource(dbPath, id)
 		meta.SourceSize = fileSize
 		meta.SourceMtime = fileMtime
-		meta.ResumeCommand = "opencode -s " + QuoteShellArg(env, id)
+		if spec.ResumePrefix != "" {
+			meta.ResumeCommand = spec.ResumePrefix + QuoteShellArg(env, id)
+		}
 		fillFileMeta(&meta, "")
 		list = append(list, meta)
 	}
@@ -687,15 +741,19 @@ func loadOpenCode(meta SessionMeta) (SessionDetail, error) {
 }
 
 func loadOpenCodeSQLite(meta SessionMeta, dbPath, sessionID string) (SessionDetail, error) {
+	return loadOpenCodeSQLiteWithSpec(meta, dbPath, sessionID, openCodeDefaultSQLiteSpec)
+}
+
+func loadOpenCodeSQLiteWithSpec(meta SessionMeta, dbPath, sessionID string, spec openCodeSQLiteSpec) (SessionDetail, error) {
 	db, err := openSQLiteReadOnly(dbPath)
 	if err != nil {
-		return SessionDetail{}, fmt.Errorf("打开 OpenCode 数据库失败: %w", err)
+		return SessionDetail{}, fmt.Errorf("打开 %s 数据库失败: %w", firstNonEmpty(spec.AgentName, opencodeAgentName), err)
 	}
 	defer db.Close()
 
 	hasV2 := sqliteTableExists(db, "session_v2") && sqliteTableExists(db, "session_message")
 	if !hasV2 {
-		msgs, err := loadOpenCodeSQLiteV1Messages(db, sessionID)
+		msgs, err := loadOpenCodeSQLiteV1MessagesWithSpec(db, sessionID, spec)
 		if err != nil {
 			return SessionDetail{}, err
 		}
@@ -716,13 +774,13 @@ func loadOpenCodeSQLite(meta SessionMeta, dbPath, sessionID string) (SessionDeta
 			}
 		}
 		if preferV1 {
-			msgs, err := loadOpenCodeSQLiteV1Messages(db, sessionID)
+			msgs, err := loadOpenCodeSQLiteV1MessagesWithSpec(db, sessionID, spec)
 			if err != nil {
 				return SessionDetail{}, err
 			}
 			return finalizeSessionDetail(meta, msgs), nil
 		}
-		msgs, err := loadOpenCodeSQLiteV2Messages(db, sessionID)
+		msgs, err := loadOpenCodeSQLiteV2MessagesWithSpec(db, sessionID, spec)
 		if err != nil {
 			return SessionDetail{}, err
 		}
@@ -730,26 +788,32 @@ func loadOpenCodeSQLite(meta SessionMeta, dbPath, sessionID string) (SessionDeta
 	}
 
 	if sqliteTableExists(db, "message") {
-		msgs, err := loadOpenCodeSQLiteV1Messages(db, sessionID)
+		msgs, err := loadOpenCodeSQLiteV1MessagesWithSpec(db, sessionID, spec)
 		if err != nil {
 			return SessionDetail{}, err
 		}
 		return finalizeSessionDetail(meta, msgs), nil
 	}
-	msgs, err := loadOpenCodeSQLiteV2Messages(db, sessionID)
+	msgs, err := loadOpenCodeSQLiteV2MessagesWithSpec(db, sessionID, spec)
 	if err != nil {
 		return SessionDetail{}, err
 	}
 	return finalizeSessionDetail(meta, msgs), nil
 }
 
-func loadOpenCodeSQLiteV1Messages(db *sql.DB, sessionID string) ([]SessionMessage, error) {
+func loadOpenCodeSQLiteV1MessagesWithSpec(db *sql.DB, sessionID string, spec openCodeSQLiteSpec) ([]SessionMessage, error) {
 	partsMap := make(map[string][]map[string]any)
 	if sqliteTableExists(db, "part") {
-		pRows, err := db.Query(
-			`SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC`,
-			sessionID,
-		)
+		partCols := sqliteTableColumns(db, "part")
+		partOrder := "COALESCE(time_created, 0) ASC, id ASC"
+		if spec.OrderSequence && partCols["sequence"] {
+			partOrder = "sequence IS NULL, sequence ASC, COALESCE(time_created, 0) ASC, id ASC"
+		}
+		partQuery := `SELECT message_id, COALESCE(data, '') FROM part WHERE session_id = ? ORDER BY ` + partOrder
+		if !partCols["session_id"] {
+			partQuery = `SELECT message_id, COALESCE(data, '') FROM part WHERE message_id IN (SELECT id FROM message WHERE session_id = ?) ORDER BY ` + partOrder
+		}
+		pRows, err := db.Query(partQuery, sessionID)
 		if err == nil {
 			for pRows.Next() {
 				var msgID, rawData string
@@ -765,8 +829,12 @@ func loadOpenCodeSQLiteV1Messages(db *sql.DB, sessionID string) ([]SessionMessag
 		}
 	}
 
+	msgOrder := "COALESCE(time_created, 0) ASC, id ASC"
+	if spec.OrderSequence && sqliteColumnExists(db, "message", "sequence") {
+		msgOrder = "sequence IS NULL, sequence ASC, COALESCE(time_created, 0) ASC, rowid ASC"
+	}
 	mRows, err := db.Query(
-		`SELECT id, COALESCE(time_created, 0), data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC`,
+		`SELECT id, COALESCE(time_created, 0), COALESCE(data, '') FROM message WHERE session_id = ? ORDER BY `+msgOrder,
 		sessionID,
 	)
 	if err != nil {
@@ -789,7 +857,7 @@ func loadOpenCodeSQLiteV1Messages(db *sql.DB, sessionID string) ([]SessionMessag
 			continue
 		}
 		role := firstNonEmpty(asString(info["role"]), "assistant")
-		msg := buildOpenCodeMessage(role, msgID, normalizeUnixMs(ts), info, partsMap[msgID])
+		msg := buildOpenCodeMessageForAgent(spec.AgentID, role, msgID, normalizeUnixMs(ts), info, partsMap[msgID])
 		if len(msg.Blocks) > 0 {
 			messages = append(messages, msg)
 		}
@@ -797,7 +865,7 @@ func loadOpenCodeSQLiteV1Messages(db *sql.DB, sessionID string) ([]SessionMessag
 	return messages, nil
 }
 
-func loadOpenCodeSQLiteV2Messages(db *sql.DB, sessionID string) ([]SessionMessage, error) {
+func loadOpenCodeSQLiteV2MessagesWithSpec(db *sql.DB, sessionID string, spec openCodeSQLiteSpec) ([]SessionMessage, error) {
 	splitParts := make(map[string][]map[string]any)
 	if sqliteTableExists(db, "session_part") {
 		pRows, err := db.Query(
@@ -871,7 +939,7 @@ func loadOpenCodeSQLiteV2Messages(db *sql.DB, sessionID string) ([]SessionMessag
 			parts = combined
 		}
 
-		msg := buildOpenCodeMessage(msgType, rowID, normalizeUnixMs(ts), info, parts)
+		msg := buildOpenCodeMessageForAgent(spec.AgentID, msgType, rowID, normalizeUnixMs(ts), info, parts)
 		if len(msg.Blocks) > 0 {
 			messages = append(messages, msg)
 		}
@@ -976,6 +1044,10 @@ func findOpenCodeStorageRoot(sourcePath string) string {
 }
 
 func buildOpenCodeMessage(role, id string, ts int64, info map[string]any, parts []map[string]any) SessionMessage {
+	return buildOpenCodeMessageForAgent(opencodeAgentID, role, id, ts, info, parts)
+}
+
+func buildOpenCodeMessageForAgent(agentID, role, id string, ts int64, info map[string]any, parts []map[string]any) SessionMessage {
 	var blocks []SessionBlock
 	for _, part := range parts {
 		switch asString(part["type"]) {
@@ -996,7 +1068,7 @@ func buildOpenCodeMessage(role, id string, ts int64, info map[string]any, parts 
 				})
 			}
 		case "tool":
-			blocks = append(blocks, buildOpenCodeToolBlocks(part)...)
+			blocks = append(blocks, buildOpenCodeToolBlocksForAgent(agentID, part)...)
 		case "patch":
 			files := asSlice(part["files"])
 			if len(files) > 0 {
@@ -1020,6 +1092,28 @@ func buildOpenCodeMessage(role, id string, ts int64, info map[string]any, parts 
 			if name := asString(part["name"]); name != "" {
 				blocks = append(blocks, SessionBlock{Type: BlockEvent, Text: "@" + name})
 			}
+		case "timeline":
+			title := firstNonEmpty(asString(part["title"]), asString(part["label"]), asString(part["kind"]), asString(part["event"]))
+			detail := firstNonEmpty(asString(part["text"]), asString(part["summary"]), extractAnyText(part["content"]), extractAnyText(part["items"]))
+			text := title
+			if text != "" && detail != "" && detail != text {
+				text = text + ": " + detail
+			} else if text == "" {
+				text = detail
+			}
+			if strings.TrimSpace(text) != "" {
+				blocks = append(blocks, SessionBlock{
+					Type:   BlockEvent,
+					Status: asString(part["status"]),
+					Text:   text,
+				})
+			}
+		}
+	}
+
+	if len(blocks) == 0 && len(parts) == 0 {
+		if text := strings.TrimSpace(extractAnyText(firstNonNil(info["content"], info["text"]))); text != "" {
+			blocks = append(blocks, SessionBlock{Type: BlockText, Text: text})
 		}
 	}
 
@@ -1043,7 +1137,7 @@ func buildOpenCodeMessage(role, id string, ts int64, info map[string]any, parts 
 	return msg
 }
 
-func buildOpenCodeToolBlocks(part map[string]any) []SessionBlock {
+func buildOpenCodeToolBlocksForAgent(agentID string, part map[string]any) []SessionBlock {
 	name := firstNonEmpty(asString(part["tool"]), asString(part["name"]), "unknown")
 	callID := firstNonEmpty(asString(part["callID"]), asString(part["id"]))
 	state := asMap(part["state"])
@@ -1052,7 +1146,7 @@ func buildOpenCodeToolBlocks(part map[string]any) []SessionBlock {
 		input = state["input"]
 	}
 
-	callBlock := buildToolCallBlock(opencodeAgentID, callID, name, "", input)
+	callBlock := buildToolCallBlock(firstNonEmpty(agentID, opencodeAgentID), callID, name, "", input)
 	if state != nil {
 		if title := strings.TrimSpace(asString(state["title"])); title != "" {
 			if callBlock.ToolKind == ToolEdit || callBlock.ToolKind == ToolWrite || callBlock.Title == name {

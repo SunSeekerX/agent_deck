@@ -45,11 +45,36 @@ func RelativeTargetPath(target ScanTarget, base, candidate string) (string, bool
 		if strings.EqualFold(candidate, base) {
 			return "", true
 		}
-		if strings.HasPrefix(strings.ToLower(candidate), strings.ToLower(prefix)) {
-			return candidate[len(prefix):], true
+		if rel, _, ok := trimWinRootPrefix(candidate, base); ok {
+			return rel, true
 		}
 	}
 	return "", false
+}
+
+// ContainsDeletePath compares names from a scan without folding distinct Windows siblings.
+func ContainsDeletePath(target ScanTarget, base, candidate string) bool {
+	if base == "" || candidate == "" {
+		return false
+	}
+	if target.Kind == TargetWSL {
+		if !strings.HasPrefix(base, "/") || !strings.HasPrefix(candidate, "/") {
+			return false
+		}
+		base, candidate = path.Clean(base), path.Clean(candidate)
+		return base == candidate || strings.HasPrefix(candidate, strings.TrimRight(base, "/")+"/")
+	}
+	base = WindowsDeletePath(base)
+	candidate = WindowsDeletePath(candidate)
+	return base == candidate || strings.HasPrefix(candidate, strings.TrimRight(base, "\\")+"\\")
+}
+
+func WindowsDeletePath(p string) string {
+	clean := filepath.Clean(p)
+	if len(clean) >= 2 && clean[1] == ':' && clean[0] >= 'a' && clean[0] <= 'z' {
+		return strings.ToUpper(clean[:1]) + clean[1:]
+	}
+	return clean
 }
 
 func JoinTargetPath(target ScanTarget, base, relative string) string {
@@ -69,7 +94,7 @@ func RelocatedFolderTarget(target ScanTarget, newPath string) ScanTarget {
 			target.Label = target.Distro + " · " + target.Path
 		}
 	} else if target.Kind == TargetFolder {
-		target.ID = "folder:" + strings.ToLower(target.Path)
+		target.ID = "folder:" + WindowsDeletePath(target.Path)
 		target.Label = filepath.Base(target.Path)
 	}
 	return target

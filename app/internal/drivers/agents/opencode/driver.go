@@ -13,6 +13,7 @@ var (
 	_ contract.OAuthAccountDriver    = (*Driver)(nil)
 	_ contract.QuickstartMetaDriver  = (*Driver)(nil)
 	_ contract.MCPFormatDriver       = (*Driver)(nil)
+	_ contract.LifecycleSpecDriver   = (*Driver)(nil)
 )
 
 // New returns a new OpenCode driver instance.
@@ -126,3 +127,16 @@ func (*Driver) QuickstartSpec() contract.QuickstartCapability {
 
 func (*Driver) MCPConfigFormat() string { return "jsonc" }
 func (*Driver) MCPTopKey() string       { return "mcp" }
+
+func (*Driver) UninstallSpec() contract.UninstallSpec {
+	return contract.UninstallSpec{
+		NPMPackages:         []string{"opencode-ai", "@opencode/cli"},
+		PNPMPackages:        []string{"opencode-ai", "@opencode/cli"},
+		BunPackages:         []string{"opencode-ai", "@opencode/cli"},
+		ScoopPackages:       []string{"opencode"},
+		BrewFormulae:        []string{"opencode", "opencode-v2", "anomalyco/tap/opencode", "anomalyco/tap/opencode-v2"},
+		NativeLayoutKind:    "opencode",
+		ExclusiveConfigDirs: []string{"xdg_config:opencode", "xdg_data:opencode"},
+		SiblingAgentIDs:     []string{"opencode_desktop"},
+	}
+}

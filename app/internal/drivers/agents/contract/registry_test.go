@@ -54,6 +54,58 @@ func TestDefaultRegistryRegistersAllTier1AndTier2Drivers(t *testing.T) {
 		"windsurf",
 		"amazon_q",
 		"zed",
+		// 51 ecosystem tier-2 drivers
+		"droid",
+		"qwen_code",
+		"crush",
+		"forge",
+		"kode",
+		"openhands",
+		"openinterpreter",
+		"trae",
+		"trae_cli",
+		"qoder",
+		"qoder_cli",
+		"jetbrains",
+		"warp",
+		"warp_cli",
+		"dyad",
+		"cline_cli",
+		"kilo_cli",
+		"amp",
+		"amp_ext",
+		"auggie",
+		"augment",
+		"mimo_code",
+		"mimo_desktop",
+		"mistral_vibe",
+		"junie",
+		"comate",
+		"codebuff",
+		"letta_code",
+		"void",
+		"gptme",
+		"nanocoder",
+		"jcode",
+		"claurst",
+		"claw_code",
+		"every_code",
+		"plandex",
+		"codewhale",
+		"ante",
+		"fx",
+		"openharness",
+		"tabby",
+		"twinny",
+		"zeroclaw",
+		"zeroclaw_desktop",
+		"picoclaw",
+		"nanobot",
+		"nanoclaw",
+		"chatbox",
+		"cherry_studio",
+		"lobehub",
+		"lobehub_cli",
 	}
 
 	gotAll := contract.DefaultRegistry.All()
@@ -264,19 +316,46 @@ func TestDeclarativeCapabilitiesAndISPBorders(t *testing.T) {
 	reg := contract.NewRegistry()
 	all.RegisterAll(reg)
 
-	// MCPFormatDriver ISP boundaries: aider, pi, cody do not support MCP sync
-	for _, noMCP := range []string{"aider", "pi", "cody"} {
+	// Alias resolution: "trae_cn" -> "trae"
+	if got := reg.ResolveID(" TRAE_CN "); got != "trae" {
+		t.Fatalf("expected alias TRAE_CN to resolve to trae, got %q", got)
+	}
+	if drv, ok := reg.Get("trae_cn"); !ok || drv.ID() != "trae" {
+		t.Fatalf("expected Get(trae_cn) to return trae driver, got ok=%v drv=%v", ok, drv)
+	}
+
+	// MCPFormatDriver ISP boundaries: agents without MCP sync must NOT expose MCPFormatDriver
+	for _, noMCP := range []string{
+		"aider", "pi", "cody",
+		"openhands", "dyad", "letta_code", "claurst", "plandex", "tabby",
+		"twinny", "picoclaw", "nanoclaw", "chatbox", "cherry_studio", "lobehub", "lobehub_cli",
+	} {
 		if _, ok := reg.LookupMCPFormat(noMCP); ok {
 			t.Errorf("%s: should not expose MCPFormatDriver", noMCP)
 		}
 	}
 	// Specific non-default MCP formats
 	wantMCP := map[string][2]string{
-		"vscode_copilot": {"jsonc", "servers"},
-		"zed":            {"jsonc", "context_servers"},
-		"hermes":         {"yaml", "mcp_servers"},
-		"goose":          {"yaml", "extensions"},
-		"continue":       {"yaml", "mcpServers"},
+		"vscode_copilot":   {"jsonc", "servers"},
+		"zed":              {"jsonc", "context_servers"},
+		"hermes":           {"yaml", "mcp_servers"},
+		"goose":            {"yaml", "extensions"},
+		"continue":         {"yaml", "mcpServers"},
+		"crush":            {"json", "mcp"},
+		"openinterpreter":  {"toml", "mcp_servers"},
+		"trae_cli":         {"yaml", "mcp_servers"},
+		"kilo_cli":         {"jsonc", "mcp"},
+		"amp":              {"json", "amp.mcpServers"},
+		"amp_ext":          {"json", "amp.mcpServers"},
+		"mimo_code":        {"jsonc", "mcp"},
+		"mimo_desktop":     {"jsonc", "mcp"},
+		"mistral_vibe":     {"toml", "mcp_servers"},
+		"gptme":            {"toml", "mcp.servers"},
+		"every_code":       {"toml", "mcp_servers"},
+		"openharness":      {"json", "mcp_servers"},
+		"zeroclaw":         {"toml", "mcp.servers"},
+		"zeroclaw_desktop": {"toml", "mcp.servers"},
+		"nanobot":          {"json", "tools.mcpServers"},
 	}
 	for id, pair := range wantMCP {
 		mcp, ok := reg.LookupMCPFormat(id)
@@ -303,11 +382,15 @@ func TestDeclarativeCapabilitiesAndISPBorders(t *testing.T) {
 		t.Errorf("claude_desktop: expected update options without remote feed")
 	}
 
-	// Standalone quickstart targets resolve cleanly.
+	// Standalone & promoted quickstart targets resolve cleanly.
 	for _, target := range []string{
 		"vscode_claude", "codex_desktop", "universal", "droid", "qwen_code",
 		"crush", "forge", "kode", "openhands", "openinterpreter",
-		"trae_cn", "qoder", "jetbrains", "warp", "dyad",
+		"trae", "trae_cn", "trae_cli", "qoder", "jetbrains", "warp", "dyad",
+		"cline_cli", "kilo_cli", "mimo_code", "mimo_desktop", "mistral_vibe",
+		"gptme", "nanocoder", "jcode", "claurst", "claw_code", "every_code",
+		"codewhale", "ante", "openharness", "zeroclaw", "zeroclaw_desktop",
+		"picoclaw", "nanobot", "letta_code",
 	} {
 		if spec, ok := reg.LookupQuickstartSpec(target); !ok || !spec.Supported {
 			t.Errorf("standalone quickstart target %q missing or unsupported", target)

@@ -12,6 +12,7 @@ import (
 	"agent_deck/internal/core/telemetry"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
+	codews "agent_deck/internal/modules/code_workspace"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
@@ -163,7 +164,7 @@ func (m *Module) ReorderCodeTab(srcPath, targetPath string, insertAfter bool) {
 }
 
 func (m *Module) touchTabMRU(tabPath string) {
-	p := strings.TrimSpace(tabPath)
+	p := cleanWorkspacePath(tabPath)
 	if p == "" {
 		return
 	}
@@ -222,7 +223,7 @@ func (m *Module) ReopenLastClosedCodeTab() bool {
 		if strings.TrimSpace(last) == "" {
 			continue
 		}
-		if !m.isDemo() {
+		if !m.isDemo() && !codews.IsRemoteSSHURI(last) {
 			if _, err := os.Stat(last); err != nil {
 				continue
 			}
@@ -375,13 +376,14 @@ func (m *Module) activateCodeTab(tabPath string) {
 
 // openWorkspaceFilePreview opens absPath as a reusable preview tab (italic) when preview tabs are enabled.
 func (m *Module) openWorkspaceFilePreview(absPath string) {
-	clean := filepath.Clean(strings.TrimSpace(absPath))
+	clean := cleanWorkspacePath(absPath)
 	if clean == "" || clean == "." {
 		return
 	}
 	// If already open, just activate it.
 	for _, t := range m.codeWS.Tabs {
 		if t != nil && equalPath(t.Path, clean) {
+			m.ensureCodeEditorVisible()
 			m.activateCodeTab(t.Path)
 			return
 		}
@@ -394,6 +396,7 @@ func (m *Module) openWorkspaceFilePreview(absPath string) {
 	for i, t := range m.codeWS.Tabs {
 		if t != nil && t.Preview && !t.Pinned && !t.modified() {
 			m.codeWS.Tabs = append(m.codeWS.Tabs[:i], m.codeWS.Tabs[i+1:]...)
+			m.teardownRemovedCodeTab(t)
 			break
 		}
 	}
@@ -440,6 +443,7 @@ func (m *Module) closeCodeTabsToRight(anchorPath string) {
 				continue
 			}
 			if i > anchorIdx && !t.Pinned {
+				m.teardownRemovedCodeTab(t)
 				m.pushClosedTabHistory(t.Path)
 				if equalPath(t.Path, m.codeWS.ActiveTabPath) {
 					activeGone = true
@@ -451,6 +455,9 @@ func (m *Module) closeCodeTabsToRight(anchorPath string) {
 		m.codeWS.Tabs = kept
 		if activeGone {
 			m.codeWS.ActiveTabPath = anchorPath
+		}
+		if m.codeWS.Data.SecondaryFilePath != "" && m.findWorkspaceCodeTab(m.codeWS.Data.SecondaryFilePath) == nil {
+			m.codeWS.Data.SecondaryFilePath = ""
 		}
 		m.syncTickNeedFlags()
 		m.saveCodeWorkspaceAsync()
@@ -484,6 +491,7 @@ func (m *Module) closeSavedCodeTabs() {
 				activeStillOpen = true
 			}
 		} else {
+			m.teardownRemovedCodeTab(t)
 			m.pushClosedTabHistory(t.Path)
 			closedAny = true
 		}
@@ -498,6 +506,9 @@ func (m *Module) closeSavedCodeTabs() {
 		} else {
 			m.codeWS.ActiveTabPath = ""
 		}
+	}
+	if m.codeWS.Data.SecondaryFilePath != "" && m.findWorkspaceCodeTab(m.codeWS.Data.SecondaryFilePath) == nil {
+		m.codeWS.Data.SecondaryFilePath = ""
 	}
 	m.syncTickNeedFlags()
 	m.saveCodeWorkspaceAsync()
@@ -517,7 +528,7 @@ func (m *Module) secondarySplitTab() *codeEditorTab {
 	if !m.isSplitEditorActive() || len(m.codeWS.Tabs) == 0 {
 		return nil
 	}
-	if secPath := strings.TrimSpace(m.codeWS.Data.SecondaryFilePath); secPath != "" {
+	if secPath := cleanWorkspacePath(m.codeWS.Data.SecondaryFilePath); secPath != "" {
 		for _, t := range m.codeWS.Tabs {
 			if t != nil && equalPath(t.Path, secPath) {
 				return t
@@ -560,6 +571,7 @@ func (m *Module) ensureTabSecondaryState(tab *codeEditorTab) *editor.State {
 			tab.SecondaryState.Indent = tab.State.Indent
 			tab.SecondaryState.TabSize = tab.State.TabSize
 		}
+		m.applyEditorViewOptionsToState(tab, tab.SecondaryState)
 		return tab.SecondaryState
 	}
 	st := &editor.State{
@@ -572,6 +584,7 @@ func (m *Module) ensureTabSecondaryState(tab *codeEditorTab) *editor.State {
 		st.TabSize = tab.State.TabSize
 	}
 	tab.SecondaryState = st
+	m.configureCodeEditorState(tab, st, true)
 	return st
 }
 
@@ -634,9 +647,18 @@ func (m *Module) SetSplitEditorMode(mode string) {
 	m.editorRev.Bump()
 }
 
+// EnsureSplitEditor ensures split editor is active in mode ("horizontal" for :vs, "vertical" for :sp)
+// without closing an already open split.
+func (m *Module) EnsureSplitEditor(mode string) {
+	if mode != "vertical" {
+		mode = "horizontal"
+	}
+	m.SetSplitEditorMode(mode)
+}
+
 // OpenFileInSecondarySplit opens tabPath in the secondary split pane, enabling horizontal split if closed.
 func (m *Module) OpenFileInSecondarySplit(tabPath string) {
-	clean := filepath.Clean(strings.TrimSpace(tabPath))
+	clean := cleanWorkspacePath(tabPath)
 	if clean == "" {
 		return
 	}
@@ -667,62 +689,80 @@ func (m *Module) OpenFileInSecondarySplit(tabPath string) {
 }
 
 func (m *Module) renderSecondarySplitEditorPane(p uikit.Palette) {
+	secDragOver := ui.NewSignal(false)
 	pane := ui.Column().Key("cws-ed-split-sec").Style(
+		style.Position(style.Relative),
 		style.Width(style.Fill), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0),
 		style.Background(p.Canvas),
 	)
+	pane.OnFileDragOver(func(over bool) {
+		secDragOver.Set(over)
+	})
+	pane.OnFileDrop(func(files []string) {
+		secDragOver.Set(false)
+		uikit.Action(func() {
+			m.HandleEditorDroppedPaths(files, true)
+		})()
+	})
+	pane.OnDragOver(func(src treeEntryDrag, over bool) {
+		secDragOver.Set(over && !src.IsDir)
+	})
+	pane.OnDrop(func(src treeEntryDrag, _ ui.Point) {
+		secDragOver.Set(false)
+		if !src.IsDir && strings.TrimSpace(src.Path) != "" {
+			uikit.Action(func() {
+				m.OpenFileInSecondarySplit(src.Path)
+				m.PromotePreviewCodeTab(src.Path)
+			})()
+		}
+	})
+	pane.OnDragOver(func(src editorTabDrag, over bool) {
+		secDragOver.Set(over && strings.TrimSpace(src.Path) != "")
+	})
+	pane.OnDrop(func(src editorTabDrag, _ ui.Point) {
+		secDragOver.Set(false)
+		if strings.TrimSpace(src.Path) != "" {
+			uikit.Action(func() {
+				m.OpenFileInSecondarySplit(src.Path)
+			})()
+		}
+	})
 	pane.OnPointer(func(ev ui.PointerEvent) {
 		if ev.Kind == ui.PointerPress {
 			m.codeWS.FocusedSplitPane = 1
 		}
 	})
 	pane.Children(func() {
-		ui.DynamicOn(func() struct {
-			secPath string
-			bufPtr  *editor.Buffer
-			isImg   bool
-			tabCnt  int
-			mode    string
-			locale  string
-		} {
+		type secSplitPaneKey struct {
+			body     codeEditorBodyKey
+			bufPtr   *editor.Buffer
+			modified bool
+			tabCnt   int
+			mode     string
+		}
+		ui.DynamicOn(func() secSplitPaneKey {
 			m.editorRev.Track()
 			sec := m.secondarySplitTab()
-			sp := ""
 			var bp *editor.Buffer
-			img := false
+			mod := false
 			if sec != nil {
-				sp = sec.Path
 				bp = sec.EditBuf
-				img = sec.isImageFile()
+				mod = sec.modified()
 			}
-			return struct {
-				secPath string
-				bufPtr  *editor.Buffer
-				isImg   bool
-				tabCnt  int
-				mode    string
-				locale  string
-			}{
-				secPath: sp,
-				bufPtr:  bp,
-				isImg:   img,
-				tabCnt:  len(m.codeWS.Tabs),
-				mode:    m.codeWS.Data.SplitEditorMode,
-				locale:  i18n.Active(),
+			return secSplitPaneKey{
+				body:     buildCodeEditorBodyKey(sec),
+				bufPtr:   bp,
+				modified: mod,
+				tabCnt:   len(m.codeWS.Tabs),
+				mode:     m.codeWS.Data.SplitEditorMode,
 			}
-		}, func(sk struct {
-			secPath string
-			bufPtr  *editor.Buffer
-			isImg   bool
-			tabCnt  int
-			mode    string
-			locale  string
-		}) {
+		}, func(sk secSplitPaneKey) {
 			sec := m.secondarySplitTab()
 			if sec == nil {
 				return
 			}
-			// Compact header for secondary pane: file picker + orient toggle + close split
+			secCopy := sec
+			// Compact header for secondary pane: file picker + independent dirty Save + orient toggle + close split
 			ui.Row().Unselectable().Style(
 				style.Height(33), style.NoShrink(true), style.Padding(0, 10), style.Gap(6),
 				style.Align(style.Center), style.Background(p.SurfaceSub),
@@ -754,6 +794,12 @@ func (m *Module) renderSecondarySplitEditorPane(p uikit.Palette) {
 					}
 				})
 
+				if sec.State != nil && !sec.TruncatedPreview && sk.modified {
+					uikit.RenderPrimaryAction(p, "cws-split-sec-save", uikit.IconCheck, i18n.T("t_codews_btn_save_file"), func() {
+						m.saveCodeTab(secCopy, false)
+					})
+				}
+
 				ui.Spacer()
 				nextMode := "vertical"
 				orientLbl := i18n.T("t_codews_split_vertical")
@@ -769,8 +815,41 @@ func (m *Module) renderSecondarySplitEditorPane(p uikit.Palette) {
 				})
 			})
 
-			if sec.isImageFile() {
+			switch {
+			case sk.body.loading:
+				ui.Column().Style(style.Grow(1), style.Align(style.Center), style.Justify(style.Center), style.Gap(8), style.Padding(20)).Children(func() {
+					ui.Text(i18n.T("t_common_loading")).Style(style.FontSize(p.FS(12)), style.TextColor(p.TextMuted))
+				})
+				return
+			case sk.body.loadErr != "":
+				ui.Column().Style(style.Grow(1), style.Align(style.Center), style.Justify(style.Center), style.Gap(8), style.Padding(20)).Children(func() {
+					ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(24, 24), style.TextColor(p.Danger))
+					ui.Text(sk.body.loadErr).Style(style.FontSize(p.FS(12)), style.TextColor(p.Danger))
+				})
+				return
+			case sk.body.tooLarge:
+				ui.Column().Style(style.Grow(1), style.Align(style.Center), style.Justify(style.Center), style.Gap(10), style.Padding(20)).Children(func() {
+					ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(24, 24), style.TextColor(p.Warning))
+					ui.Text(i18n.Tf("t_codews_file_too_large", i18n.Args{"size": uikit.FormatBytes(sec.Size)})).Style(style.FontSize(p.FS(12.5)), style.TextColor(p.Text))
+				})
+				return
+			case sk.body.isArchive:
+				m.renderArchiveFilePreview(p, sec)
+				return
+			case sk.body.isSQLite:
+				m.renderSQLiteFilePreview(p, sec)
+				return
+			case sk.body.isFont:
+				m.renderFontFilePreview(p, sec)
+				return
+			case sk.body.isImage:
 				m.renderImageFilePreview(p, sec)
+				return
+			case sk.body.isBinary:
+				m.renderBinaryHexPreview(p, sec)
+				return
+			case sk.body.csvTable:
+				m.renderCSVTablePreview(p, sec)
 				return
 			}
 			st := m.ensureTabSecondaryState(sec)
@@ -793,6 +872,9 @@ func (m *Module) renderSecondarySplitEditorPane(p uikit.Palette) {
 						m.maybeAutoSaveTabOnFocusLoss(sec)
 					}
 				},
+				CustomOnInput: func(ev editor.InputEvent) bool {
+					return m.handleCodeEditorCustomInput(sec, st, ev)
+				},
 			})
 			ui.Watch(func() uint64 {
 				_ = st.Version()
@@ -805,8 +887,8 @@ func (m *Module) renderSecondarySplitEditorPane(p uikit.Palette) {
 				if curVer == prevVer {
 					return
 				}
-				if sec.Preview {
-					sec.Preview = false
+				if sec.isSVGFile() {
+					m.scheduleSVGPreviewParse(sec)
 				}
 				nowDirty := sec.modified()
 				if nowDirty != secLastDirty {
@@ -814,9 +896,11 @@ func (m *Module) renderSecondarySplitEditorPane(p uikit.Palette) {
 					m.syncTickNeedFlags()
 					m.editorRev.Bump()
 				}
-				m.scheduleAutoSaveAfterDelay(sec)
-				m.scheduleCodeWorkspaceSaveDebounced(1500 * time.Millisecond)
+				m.onCodeTabBufferEdited(sec, st, curVer)
 			})
+		})
+		ui.Show(secDragOver.Get, func() {
+			renderEditorDropOverlay(p, true, false, true)
 		})
 	})
 }
@@ -873,7 +957,11 @@ func readFileContentForCompareFS(filePath string) (string, error) {
 	if len(raw) > maxCompareFileBytes {
 		return "", fmt.Errorf("file too large (> %s)", uikit.FormatBytes(maxCompareFileBytes))
 	}
-	return string(raw), nil
+	decoded, _, isBin := codews.DetectAndDecodeText(raw)
+	if isBin {
+		return "", fmt.Errorf("cannot compare binary file: %s", filepath.Base(filePath))
+	}
+	return decoded, nil
 }
 
 func (m *Module) readFileContentForCompare(filePath string) (string, error) {
@@ -1014,12 +1102,23 @@ func (m *Module) renderCompareDiffModal(p uikit.Palette) {
 			}
 
 			ui.Box().Key("cws-cmp-wrap").Style(style.Position(style.Absolute), style.Left(0), style.Top(uikit.OverlaySafeTop(c)), style.Right(0), style.Bottom(0), style.Padding(8, 12, 12, 12), style.Align(style.Center), style.Justify(style.Center), style.ZIndex(45), uikit.ModalMotion).PassThrough(true).Children(func() {
+				cmpDragOver := ui.NewSignal(false)
 				panel := ui.Column().Key("cws-cmp-panel").Selectable().Style(
+					style.Position(style.Relative),
 					style.Width(modalW), style.MaxWidth(style.Percent(100)),
 					style.Height(modalH), style.MaxHeight(style.Percent(100)),
 					style.Overflow(style.Clip),
 				).Modal().Role(ui.RoleDialog).Label(i18n.T("t_codews_compare_title"))
 				uikit.StyleFloatingPanel(panel, p, 13, false)
+				panel.OnFileDragOver(func(over bool) {
+					cmpDragOver.Set(over)
+				})
+				panel.OnFileDrop(func(files []string) {
+					cmpDragOver.Set(false)
+					uikit.Action(func() {
+						m.HandleCompareModalDroppedPaths(files)
+					})()
+				})
 
 				panel.Children(func() {
 					ui.DynamicOn(func() struct {
@@ -1050,9 +1149,12 @@ func (m *Module) renderCompareDiffModal(p uikit.Palette) {
 						right  string
 						locale string
 					}) {
-						ui.Row().Unselectable().Style(style.Height(46), style.NoShrink(true), style.Padding(0, 14), style.Gap(8), style.Align(style.Center), style.Background(p.Card), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+						ui.Row().Unselectable().Style(style.MinHeight(46), style.NoShrink(true), style.Padding(6, 14), style.Gap(6), style.Wrap(true), style.Align(style.Center), style.Background(p.Card), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
 							ui.Icon(uikit.IconDiff).Style(uikit.SizeAttr(15, 15), style.TextColor(p.Accent), style.NoShrink(true))
 							ui.Text(fmt.Sprintf("%s  ↔  %s", hk.left, hk.right)).Style(style.FontSize(p.FS(13)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1), style.MinWidth(0), style.SingleLine(true)).Direction(ui.LeftToRight)
+							if cm.Diff != nil {
+								uikit.RenderDiffHunkNav(cm.Diff, p, "cws-cmp")
+							}
 							uikit.RenderToggleChip(p, "cws-cmp-split", i18n.T("t_git_review_layout_split"), hk.split, func() {
 								cm.Split = true
 								if cm.Diff != nil {
@@ -1082,12 +1184,29 @@ func (m *Module) renderCompareDiffModal(p uikit.Palette) {
 					})
 
 					if cm.Diff != nil {
-						hostBox := ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill)).Direction(ui.LeftToRight)
-						uikit.AttachDiffFont(cm.Diff, p, -0.5, hostBox)
-						hostBox.Children(func() {
-							editor.DiffView(cm.Diff).Key("cws-cmp-diff-view").Style(style.Grow(1), style.Width(style.Fill))
+						uikit.RenderDiffWithMinimap(cm.Diff, p, uikit.DiffMinimapOptions{
+							Key:        "cws-cmp-diff-view",
+							FontOffset: -0.5,
 						})
 					}
+					ui.Show(cmpDragOver.Get, func() {
+						ui.Column().Key("cws-cmp-drop-overlay").PassThrough(true).Style(
+							style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0),
+							style.ZIndex(20), style.Padding(12), style.Align(style.Center), style.Justify(style.Center),
+							style.Background(p.Backdrop.Alpha(0.35)),
+						).Children(func() {
+							ui.Column().PassThrough(true).Style(
+								style.Padding(16, 24), style.Radius(10), style.Align(style.Center), style.Gap(6),
+								style.Background(p.AccentSoft.Alpha(0.95)), style.BorderWidth(2), style.BorderColor(p.Accent),
+							).Children(func() {
+								ui.Icon(uikit.IconDiff).Style(uikit.SizeAttr(20, 20), style.TextColor(p.Accent))
+								ui.Text(i18n.T("t_codews_drop_compare_hint")).Style(
+									style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(700))),
+									style.TextColor(p.Accent), style.SingleLine(true),
+								)
+							})
+						})
+					})
 				})
 			})
 		})
@@ -1098,8 +1217,69 @@ func (m *Module) renderCompareDiffModal(p uikit.Palette) {
 // 4. Placeholder hooks resolved in Step 5 & Step 6 (auto-save / image / reveal)
 // =============================================================================
 
+// onCodeTabBufferEdited unifies post-edit handling across primary editor, secondary split pane,
+// and floating tear-out windows, deduplicating by buffer version and debouncing heavy scans/LSP sync.
+func (m *Module) onCodeTabBufferEdited(tab *codeEditorTab, st *editor.State, ver uint64) {
+	if tab == nil || tab.EditBuf == nil || ver == 0 {
+		return
+	}
+	if tab.lastWatchedEditVer == ver {
+		return
+	}
+	tab.lastWatchedEditVer = ver
+	if tab.Preview {
+		tab.Preview = false
+	}
+	tab.invalidateCachedText()
+	m.syncTickNeedFlags()
+
+	// Post-insert LSP Signature Help trigger: runs AFTER MyGo has already written '(' or ',' into EditBuf.
+	if st != nil && tab.ActiveLSPID != "" {
+		sel := ui.Untrack(func() editor.Selection { return st.Selection() })
+		if sel.Head > 0 {
+			txt := tab.EditBuf.String()
+			if sel.Head <= len(txt) {
+				ch := txt[sel.Head-1]
+				if ch == '(' || ch == ',' {
+					m.triggerTabLSPSignatureHelp(tab, st)
+				} else if ch == ')' && tab.LSPSigText != "" {
+					tab.LSPSigText = ""
+					tab.LSPSigParam = ""
+					m.editorRev.Bump()
+				}
+			}
+		}
+	}
+
+	m.scheduleTabDiagnostics(tab)
+	m.scheduleAutoSaveAfterDelay(tab)
+	m.scheduleCodeWorkspaceSaveDebounced(1500 * time.Millisecond)
+
+	// Coalesce merge conflict re-scan & LSP didChange on rapid keystrokes in desktop mode.
+	if !m.shouldRunWorkspaceIOAsync() {
+		m.refreshTabMergeConflicts(tab)
+		m.syncTabLSPChange(tab)
+		return
+	}
+	tab.editDebounceGen++
+	gen := tab.editDebounceGen
+	if tab.editDebounceTimer != nil {
+		tab.editDebounceTimer.Stop()
+	}
+	tab.editDebounceTimer = time.AfterFunc(180*time.Millisecond, func() {
+		m.updateUI(func() {
+			if m.quitting || tab.editDebounceGen != gen || tab.EditBuf == nil {
+				return
+			}
+			tab.editDebounceTimer = nil
+			m.refreshTabMergeConflicts(tab)
+			m.syncTabLSPChange(tab)
+		})
+	})
+}
+
 func (m *Module) maybeAutoSaveTabOnFocusLoss(tab *codeEditorTab) {
-	if tab == nil || !tab.modified() || tab.Saving {
+	if tab == nil || tab.Untitled || tab.ReadOnly || tab.TruncatedPreview || !tab.modified() || tab.Saving {
 		return
 	}
 	if strings.EqualFold(strings.TrimSpace(m.codeWS.Data.AutoSaveMode), "onFocusChange") {
@@ -1151,7 +1331,7 @@ func (m *Module) cancelAllAutoSaveTimers() {
 }
 
 func (m *Module) scheduleAutoSaveAfterDelay(tab *codeEditorTab) {
-	if tab == nil || m.effectiveAutoSaveMode() != "afterDelay" {
+	if tab == nil || tab.Untitled || tab.ReadOnly || tab.TruncatedPreview || m.effectiveAutoSaveMode() != "afterDelay" || m.isPathUnderActiveDeletion(tab.Path) {
 		return
 	}
 	tabPath := tab.Path

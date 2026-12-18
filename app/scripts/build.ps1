@@ -137,6 +137,18 @@ try {
     }
 
     $verLdflags = "-X agent_deck/internal/core/updater.BuildVersion=$appVersion -X agent_deck/internal/core/updater.BuildTime=$buildTime -X agent_deck/internal/core/updater.BuildProfile=$buildProfile -X agent_deck/internal/core/updater.BuildTags=$buildTags"
+    $pubKeyVal = ''
+    if (-not [string]::IsNullOrWhiteSpace($env:AGENT_DECK_UPDATE_PUBLIC_KEY)) {
+        $pubKeyVal = $env:AGENT_DECK_UPDATE_PUBLIC_KEY.Trim()
+    } else {
+        $pubKeyFile = Join-Path $appDir 'update_public.key'
+        if (Test-Path -LiteralPath $pubKeyFile -PathType Leaf) {
+            $pubKeyVal = ([System.IO.File]::ReadAllText($pubKeyFile)).Trim()
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($pubKeyVal)) {
+        $verLdflags += " -X agent_deck/internal/core/updater.BuildUpdatePublicKey=$pubKeyVal"
+    }
     if ($buildCommit) {
         $verLdflags += " -X agent_deck/internal/core/updater.BuildCommit=$buildCommit"
     }

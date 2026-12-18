@@ -781,3 +781,140 @@ func TestArchGuardOverlayDirectChildrenForMotion(t *testing.T) {
 		t.Fatalf("found %d ui.Overlay animation-swallowing -layer wrappers:\n%s", len(violations), strings.Join(violations, "\n"))
 	}
 }
+
+// TestArchGuardHoverShowMenuLifetime 守卫 MyGo 弹出菜单锚点生命周期铁律（防移动鼠标菜单秒消失）：
+// MyGo 中 .Menu / .PopoverMenuButton / .ContextMenu 都会向当前响应式作用域注册 OnCleanup(t.close)；
+// 若带弹出菜单的按钮位于由 hover 信号控制的 ui.Show 内，鼠标移出原行移向菜单会触发 OnHover(false) 立即销毁菜单。
+// 因此任何 hover 条件的 ui.Show 内部严禁调用 .Menu/.ContextMenu，必须使用 PopoverMenuButtonOptions{Open: openSig}
+// 并在 ui.Show 条件中显式引用同一个 openSig 保活。
+func TestArchGuardHoverShowMenuLifetime(t *testing.T) {
+	collectIdents := func(n ast.Node) map[string]bool {
+		out := map[string]bool{}
+		ast.Inspect(n, func(sub ast.Node) bool {
+			if id, ok := sub.(*ast.Ident); ok {
+				out[id.Name] = true
+			}
+			return true
+		})
+		return out
+	}
+	hasHoverIdent := func(idents map[string]bool) bool {
+		for name := range idents {
+			if strings.Contains(strings.ToLower(name), "hover") {
+				return true
+			}
+		}
+		return false
+	}
+	extractOpenSigIdent := func(call *ast.CallExpr) string {
+		for _, arg := range call.Args {
+			var found string
+			ast.Inspect(arg, func(sub ast.Node) bool {
+				kv, ok := sub.(*ast.KeyValueExpr)
+				if !ok {
+					return true
+				}
+				k, ok := kv.Key.(*ast.Ident)
+				if !ok || k.Name != "Open" {
+					return true
+				}
+				if v, ok := kv.Value.(*ast.Ident); ok && v.Name != "nil" {
+					found = v.Name
+					return false
+				}
+				return true
+			})
+			if found != "" {
+				return found
+			}
+		}
+		return ""
+	}
+
+	var violations []string
+	walkInternalGoFiles(t, false, func(relPath, pkgImport string, file *ast.File, fset *token.FileSet) {
+		// 记录同文件内调用了菜单触发器（.Menu / .PopoverMenuButton / .ContextMenu）的私有/方法 helper
+		helperHasMenu := map[string]bool{}
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				sc, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := sc.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				switch sel.Sel.Name {
+				case "Menu", "PopoverMenuButton", "ContextMenu":
+					helperHasMenu[fd.Name.Name] = true
+					return false
+				}
+				return true
+			})
+		}
+
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) < 2 {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "Show" {
+				return true
+			}
+			pkgIdent, ok := sel.X.(*ast.Ident)
+			if !ok || pkgIdent.Name != "ui" {
+				return true
+			}
+			condIdents := collectIdents(call.Args[0])
+			if !hasHoverIdent(condIdents) {
+				return true
+			}
+			body := call.Args[1]
+			ast.Inspect(body, func(sub ast.Node) bool {
+				sc, ok := sub.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				ssel, ok := sc.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				pos := fset.Position(sc.Pos()).String()
+				switch ssel.Sel.Name {
+				case "Menu", "ContextMenu":
+					violations = append(violations, pos+": hover-gated ui.Show must not mount ."+ssel.Sel.Name+"(...); use .PopoverMenuButton(build, ui.PopoverMenuButtonOptions{Open: openSig}) and keep ui.Show alive with openSig.Get()")
+				case "PopoverMenuButton":
+					openName := extractOpenSigIdent(sc)
+					if openName == "" || !condIdents[openName] {
+						violations = append(violations, pos+": hover-gated ui.Show .PopoverMenuButton must pass PopoverMenuButtonOptions{Open: openSig} where openSig is also tracked by the enclosing ui.Show condition")
+					}
+				default:
+					if helperHasMenu[ssel.Sel.Name] {
+						keptAlive := false
+						for _, arg := range sc.Args {
+							if id, ok := arg.(*ast.Ident); ok && id.Name != "nil" && condIdents[id.Name] {
+								keptAlive = true
+								break
+							}
+						}
+						if !keptAlive {
+							violations = append(violations, pos+": hover-gated ui.Show calls menu helper "+ssel.Sel.Name+" without passing a keep-alive openSig tracked in the ui.Show condition")
+						}
+					}
+				}
+				return true
+			})
+			return true
+		})
+	})
+
+	if len(violations) > 0 {
+		t.Fatalf("found %d hover-unmounted popover menu violations (moving mouse off row closes menu):\n%s", len(violations), strings.Join(violations, "\n"))
+	}
+}

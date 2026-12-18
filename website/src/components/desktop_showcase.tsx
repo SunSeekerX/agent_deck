@@ -148,27 +148,18 @@ export function DesktopShowcase({ copy, onOpenIn3DDisplay }: DesktopShowcaseProp
               </p>
             </div>
 
-            <div className="mt-6 space-y-3 border-t border-[var(--border-subtle)] pt-5">
-              <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
-                <span>{t.nativeResLabel}</span>
-                <span className="font-mono-tech font-bold text-[var(--text-primary)]">2560 × 1600 (2x)</span>
-              </div>
-              <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
-                <span>{t.pipelineLabel}</span>
-                <span className="font-mono-tech font-bold text-[var(--accent-emerald)]">MyGo Native GPU</span>
-              </div>
-
-              {VALID_3D_SCREENS.has(active.id) && (
+            {VALID_3D_SCREENS.has(active.id) && (
+              <div className="mt-6 border-t border-[var(--border-subtle)] pt-5">
                 <button
                   type="button"
                   onClick={() => onOpenIn3DDisplay(active.id as DisplayScreenId)}
-                  className="mt-2 inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-[var(--border-hover)] bg-[var(--bg-pill)] px-4 text-[13px] font-bold text-[var(--accent-cyan)] transition-colors hover:border-[var(--border-active)]"
+                  className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-[var(--border-hover)] bg-[var(--bg-pill)] px-4 text-[13px] font-bold text-[var(--accent-cyan)] transition-colors hover:border-[var(--border-active)]"
                 >
                   <span>{t.inspectOn3d}</span>
                   <ArrowUpRight className="h-4 w-4" />
                 </button>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         </div>
       </div>

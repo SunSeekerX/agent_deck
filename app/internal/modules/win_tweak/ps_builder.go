@@ -44,11 +44,26 @@ func BuildElevatedScript(regOps []RegOp, restoreSnaps []RegSnapshotValue, specia
 	b.WriteString("$errors = @()\n")
 	b.WriteString("try {\n")
 
+	touchedLangToggle := false
 	for _, rs := range restoreSnaps {
+		if isKeyboardLayoutToggleOp(rs.Root, rs.Path) {
+			touchedLangToggle = true
+		}
 		writePSRestoreSnap(&b, rs)
 	}
 	for _, op := range regOps {
+		if isKeyboardLayoutToggleOp(op.Root, op.Path) {
+			touchedLangToggle = true
+		}
 		writePSRegOp(&b, op)
+	}
+	if touchedLangToggle {
+		b.WriteString("  if (-not ('AgentDeckLangToggle' -as [type])) {\n")
+		b.WriteString("    Add-Type -TypeDefinition 'using System; using System.ComponentModel; using System.Runtime.InteropServices; public static class AgentDeckLangToggle { [DllImport(\"user32.dll\", SetLastError=true)] public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, IntPtr pvParam, uint fWinIni); }'\n")
+		b.WriteString("  }\n")
+		b.WriteString("  if (-not [AgentDeckLangToggle]::SystemParametersInfo(0x005B, 0, [IntPtr]::Zero, 0)) {\n")
+		b.WriteString("    throw ('SystemParametersInfo(SPI_SETLANGTOGGLE) failed: ' + (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())).Message)\n")
+		b.WriteString("  }\n")
 	}
 	for _, sp := range specials {
 		writePSSpecialOp(&b, sp, sys)
@@ -288,6 +303,13 @@ func writePSSpecialOp(b *strings.Builder, sp SpecialApplyItem, sys SystemOvervie
 		} else {
 			b.WriteString("  & powercfg.exe /setactive 381b4222-f694-41f0-9685-ff5bb260df2e | Out-Null\n")
 		}
+	case "reload_lang_toggle":
+		b.WriteString("  if (-not ('AgentDeckLangToggle' -as [type])) {\n")
+		b.WriteString("    Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class AgentDeckLangToggle { [DllImport(\"user32.dll\", SetLastError = true)] public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, IntPtr pvParam, uint fWinIni); }'\n")
+		b.WriteString("  }\n")
+		b.WriteString("  if (-not [AgentDeckLangToggle]::SystemParametersInfo(0x005B, 0, [IntPtr]::Zero, 0)) {\n")
+		b.WriteString("    throw (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))\n")
+		b.WriteString("  }\n")
 	}
 }
 

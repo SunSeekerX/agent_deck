@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <g fill="currentColor">
+    <circle cx="2.63" cy="2.63" r="0.58"/>
+    <circle cx="6.38" cy="2.63" r="1.1"/>
+    <circle cx="4.5" cy="4.5" r="1.11"/>
+    <circle cx="2.63" cy="6.38" r="1.01"/>
+    <circle cx="10.13" cy="2.63" r="0.98"/>
+    <circle cx="8.25" cy="4.5" r="0.91"/>
+    <circle cx="6.38" cy="6.38" r="0.97"/>
+    <circle cx="4.5" cy="8.25" r="1.03"/>
+    <circle cx="2.63" cy="10.13" r="1.01"/>
+    <circle cx="13.87" cy="2.63" r="0.9"/>
+    <circle cx="12" cy="4.5" r="0.54"/>
+    <circle cx="10.13" cy="6.38" r="0.45"/>
+    <circle cx="8.25" cy="8.25" r="0.67"/>
+    <circle cx="6.38" cy="10.13" r="0.93"/>
+    <circle cx="4.5" cy="12" r="1"/>
+    <circle cx="2.63" cy="13.87" r="0.91"/>
+    <circle cx="17.62" cy="2.63" r="0.92"/>
+    <circle cx="15.75" cy="4.5" r="0.65"/>
+    <circle cx="10.13" cy="10.13" r="0.36"/>
+    <circle cx="8.25" cy="12" r="0.82"/>
+    <circle cx="6.38" cy="13.87" r="0.99"/>
+    <circle cx="4.5" cy="15.75" r="0.93"/>
+    <circle cx="2.63" cy="17.62" r="0.6"/>
+    <circle cx="19.5" cy="4.5" r="0.91"/>
+    <circle cx="17.62" cy="6.38" r="0.64"/>
+    <circle cx="10.13" cy="13.87" r="0.83"/>
+    <circle cx="8.25" cy="15.75" r="1"/>
+    <circle cx="6.38" cy="17.62" r="0.92"/>
+    <circle cx="4.5" cy="19.5" r="0.61"/>
+    <circle cx="21.37" cy="6.38" r="0.83"/>
+    <circle cx="19.5" cy="8.25" r="0.87"/>
+    <circle cx="17.62" cy="10.13" r="0.56"/>
+    <circle cx="15.75" cy="12" r="0.38"/>
+    <circle cx="13.87" cy="13.87" r="0.66"/>
+    <circle cx="12" cy="15.75" r="0.99"/>
+    <circle cx="10.13" cy="17.62" r="1.02"/>
+    <circle cx="8.25" cy="19.5" r="0.88"/>
+    <circle cx="6.38" cy="21.37" r="0.5"/>
+    <circle cx="21.37" cy="10.13" r="1.02"/>
+    <circle cx="19.5" cy="12" r="1.04"/>
+    <circle cx="17.62" cy="13.87" r="1.05"/>
+    <circle cx="15.75" cy="15.75" r="1.12"/>
+    <circle cx="13.87" cy="17.62" r="1.11"/>
+    <circle cx="12" cy="19.5" r="0.99"/>
+    <circle cx="10.13" cy="21.37" r="0.76"/>
+    <circle cx="21.37" cy="13.87" r="1.07"/>
+    <circle cx="19.5" cy="15.75" r="1.15"/>
+    <circle cx="17.62" cy="17.62" r="1.13"/>
+    <circle cx="15.75" cy="19.5" r="1.02"/>
+    <circle cx="13.87" cy="21.37" r="0.83"/>
+    <circle cx="21.37" cy="17.62" r="0.78"/>
+    <circle cx="19.5" cy="19.5" r="0.81"/>
+    <circle cx="17.62" cy="21.37" r="0.66"/>
+  </g>
+</svg>

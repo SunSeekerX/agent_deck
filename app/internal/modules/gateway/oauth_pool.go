@@ -16,14 +16,15 @@ const (
 
 // OAuthPoolCredential 描述显式 OAuth 账号池中的单条可用凭据
 type OAuthPoolCredential struct {
-	AccountID  string          `json:"accountId"`
-	Label      string          `json:"label"`
-	AgentID    string          `json:"agentId"`
-	Provider   string          `json:"provider,omitempty"`
-	BaseURL    string          `json:"baseUrl"`
-	Protocol   appcfg.Protocol `json:"protocol"`
-	AuthHeader string          `json:"authHeader"`
-	Token      string          `json:"token"`
+	AccountID    string            `json:"accountId"`
+	Label        string            `json:"label"`
+	AgentID      string            `json:"agentId"`
+	Provider     string            `json:"provider,omitempty"`
+	BaseURL      string            `json:"baseUrl"`
+	Protocol     appcfg.Protocol   `json:"protocol"`
+	AuthHeader   string            `json:"authHeader"`
+	Token        string            `json:"token"`
+	ExtraHeaders map[string]string `json:"extraHeaders,omitempty"`
 }
 
 // oauthPoolAccountState 记录单个 OAuth 池账号的限流冷却与失败状态
@@ -158,7 +159,8 @@ func providerForBaseURLHost(host string) string {
 		return "anthropic"
 	case h == "api.x.ai" || h == "cli-chat-proxy.grok.com":
 		return "xai"
-	case strings.HasSuffix(h, ".amazonaws.com") && (strings.HasPrefix(h, "codewhisperer.") || strings.HasPrefix(h, "q.")):
+	case (strings.HasSuffix(h, ".amazonaws.com") && (strings.HasPrefix(h, "codewhisperer.") || strings.HasPrefix(h, "q."))) ||
+		(strings.HasPrefix(h, "runtime.") && strings.HasSuffix(h, ".kiro.dev")):
 		return "kiro"
 	case h == "generativelanguage.googleapis.com":
 		return "google"
@@ -168,7 +170,7 @@ func providerForBaseURLHost(host string) string {
 }
 
 func providerForProtocol(proto appcfg.Protocol) string {
-	switch proto {
+	switch canonicalProtocol(proto) {
 	case appcfg.ProtocolAnthropicMessages:
 		return "anthropic"
 	case appcfg.ProtocolOpenAIResponses:
@@ -296,7 +298,7 @@ func isValidOAuthPoolCredential(cred OAuthPoolCredential) bool {
 				return false
 			}
 		case "kiro":
-			if cred.Protocol != appcfg.ProtocolKiroEventStream {
+			if canonicalProtocol(cred.Protocol) != appcfg.ProtocolKiroEventStream {
 				return false
 			}
 			if authHdr != "" && !strings.EqualFold(authHdr, "Authorization") {
@@ -315,7 +317,7 @@ func isValidOAuthPoolCredential(cred OAuthPoolCredential) bool {
 	if !loopback && hostProv != "" && protoProv != "" && hostProv != protoProv {
 		return false
 	}
-	if agentBase == "kiro" && cred.Protocol != "" && cred.Protocol != appcfg.ProtocolKiroEventStream {
+	if agentBase == "kiro" && cred.Protocol != "" && canonicalProtocol(cred.Protocol) != appcfg.ProtocolKiroEventStream {
 		return false
 	}
 	return true
@@ -504,7 +506,12 @@ func oauthCredentialToUpstream(cred OAuthPoolCredential, fallbackProto appcfg.Pr
 	if label == "" {
 		label = cred.AccountID
 	}
-	headers := make(map[string]string, 2)
+	headers := make(map[string]string, 2+len(cred.ExtraHeaders))
+	for k, v := range cred.ExtraHeaders {
+		if tk := strings.TrimSpace(k); tk != "" && strings.TrimSpace(v) != "" {
+			headers[tk] = strings.TrimSpace(v)
+		}
+	}
 	authHeader := strings.TrimSpace(cred.AuthHeader)
 	tok := strings.TrimSpace(cred.Token)
 	apiKey := tok

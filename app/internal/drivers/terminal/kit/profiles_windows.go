@@ -91,6 +91,9 @@ func DiscoverProfilesWithOptions(envs []envscan.Environment, opts ProfileDiscove
 	if profileDiscoveryCache.key == cacheKey && len(profileDiscoveryCache.profiles) > 0 && time.Since(profileDiscoveryCache.at) < profileDiscoveryCacheTTL {
 		cached := cloneProfiles(profileDiscoveryCache.profiles)
 		metaCopy := profileDiscoveryCache.meta
+		if len(metaCopy.HiddenGUIDs) > 0 {
+			metaCopy.HiddenGUIDs = append([]string(nil), metaCopy.HiddenGUIDs...)
+		}
 		profileDiscoveryCache.mu.Unlock()
 		return cached, metaCopy
 	}
@@ -164,35 +167,11 @@ func DiscoverProfilesWithOptions(envs []envscan.Environment, opts ProfileDiscove
 
 	probeWG.Wait()
 
-	// 1.5 合并 Windows Terminal JSON Fragment Extensions（新建条目去重 + updates 补丁覆写）
+	// 1.5 合并 Windows Terminal JSON Fragment Extensions（新建条目按 GUID/ID/WSL 发行版去重 + 尊重 hidden + updates 补丁覆写）
 	if opts.IncludeWTFragments {
-		if len(fragProfiles) > 0 {
-			existingGuids := map[string]bool{}
-			existingIDs := map[string]bool{}
-			for _, p := range result {
-				if g := normalizeWTGuidKey(p.WTGuid); g != "" {
-					existingGuids[g] = true
-				}
-				existingIDs[strings.ToLower(p.ID)] = true
-			}
-			for _, fp := range fragProfiles {
-				g := normalizeWTGuidKey(fp.WTGuid)
-				if (g != "" && existingGuids[g]) || existingIDs[strings.ToLower(fp.ID)] {
-					continue
-				}
-				fp.Program = resolveWindowsProgram(fp.Program)
-				result = append(result, fp)
-				if g != "" {
-					existingGuids[g] = true
-				}
-				existingIDs[strings.ToLower(fp.ID)] = true
-			}
-		}
-		if len(fragPatches) > 0 {
-			result = ApplyProfilePatches(result, fragPatches)
-			for i := range result {
-				result[i].Program = resolveWindowsProgram(result[i].Program)
-			}
+		result = MergeWTFragmentProfiles(result, meta.HiddenGUIDs, fragProfiles, fragPatches)
+		for i := range result {
+			result[i].Program = resolveWindowsProgram(result[i].Program)
 		}
 	}
 

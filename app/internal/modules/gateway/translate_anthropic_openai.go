@@ -93,11 +93,14 @@ func AnthropicToOpenAIChatReq(body []byte, targetModel string) ([]byte, error) {
 		out["reasoning_effort"] = effort
 	}
 
+	if err := validateForcedFunction(req); err != nil {
+		return nil, err
+	}
 	if tools := asSlice(req["tools"]); len(tools) > 0 {
 		chatTools := make([]any, 0, len(tools))
 		for _, item := range tools {
 			t := asMap(item)
-			if t == nil || asString(t["type"]) == "BatchTool" {
+			if t == nil || isAnthropicServerToolType(asString(t["type"])) {
 				continue
 			}
 			name := asString(t["name"])

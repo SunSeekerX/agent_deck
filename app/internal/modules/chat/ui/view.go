@@ -536,7 +536,7 @@ func (m *Module) renderArenaColumnCard(p uikit.Palette, st *chatUIState, colID s
 						ui.Text(func() string {
 							m.msgRev.Track()
 							if _, col := findArenaColumnByID(st, colID); col != nil {
-								return col.Error
+								return m.maskFreeText(col.Error)
 							}
 							return ""
 						}).Selectable().Style(s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.FontSize(p.FS(11)), s.TextColor(p.Danger)).Direction(ui.LeftToRight)
@@ -617,24 +617,26 @@ func (m *Module) renderArenaColumnCard(p uikit.Palette, st *chatUIState, colID s
 }
 
 type handoffSessionListKey struct {
-	rev      uint64
-	totalLen int
-	firstKey string
-	lastKey  string
-	query    string
-	selected string
+	rev         uint64
+	totalLen    int
+	firstKey    string
+	lastKey     string
+	query       string
+	selected    string
+	privacyMask bool
 }
 
 type handoffPkgKey struct {
-	present   bool
-	sessionID string
-	agentID   string
-	title     string
-	projDir   string
-	files     int
-	turns     int
-	errors    int
-	todos     int
+	present     bool
+	sessionID   string
+	agentID     string
+	title       string
+	projDir     string
+	files       int
+	turns       int
+	errors      int
+	todos       int
+	privacyMask bool
 }
 
 type handoffLaunchKey struct {
@@ -704,10 +706,11 @@ func (m *Module) renderChatHandoffTab(p uikit.Palette, st *chatUIState) {
 							allSessions = sp.AllSessions()
 						}
 						k := handoffSessionListKey{
-							rev:      st.handoffSessionsRev,
-							totalLen: len(allSessions),
-							query:    st.HandoffSessionQuery,
-							selected: st.HandoffSessionKey,
+							rev:         st.handoffSessionsRev,
+							totalLen:    len(allSessions),
+							query:       st.HandoffSessionQuery,
+							selected:    st.HandoffSessionKey,
+							privacyMask: m.privacyMask(),
 						}
 						if len(allSessions) > 0 {
 							k.firstKey = allSessions[0].Key
@@ -742,7 +745,7 @@ func (m *Module) renderChatHandoffTab(p uikit.Palette, st *chatUIState) {
 											Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
 									})
 									ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
-										envTag, _ := shortSessionEnvBadge(metaCopy.EnvID, metaCopy.EnvLabel)
+										envTag, _ := shortSessionEnvBadge(metaCopy.EnvID, m.maskEnvLabel(metaCopy.EnvLabel))
 										uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, envTag)
 										ui.Text(uikit.FormatShortTime(metaCopy.LastActiveAt, timeLoc)).Style(s.FontSize(p.FS(10)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true))
 									})
@@ -769,15 +772,16 @@ func (m *Module) renderChatHandoffTab(p uikit.Palette, st *chatUIState) {
 					}
 					pkg := st.HandoffPackage
 					return handoffPkgKey{
-						present:   true,
-						sessionID: pkg.SessionID,
-						agentID:   pkg.SourceAgentID,
-						title:     pkg.Title,
-						projDir:   pkg.ProjectDir,
-						files:     len(pkg.ModifiedFiles),
-						turns:     len(pkg.RecentTurns),
-						errors:    len(pkg.Errors),
-						todos:     len(pkg.TodoItems),
+						present:     true,
+						sessionID:   pkg.SessionID,
+						agentID:     pkg.SourceAgentID,
+						title:       pkg.Title,
+						projDir:     pkg.ProjectDir,
+						files:       len(pkg.ModifiedFiles),
+						turns:       len(pkg.RecentTurns),
+						errors:      len(pkg.Errors),
+						todos:       len(pkg.TodoItems),
+						privacyMask: m.privacyMask(),
 					}
 				}, func(k handoffPkgKey) {
 					if !k.present || st.HandoffPackage == nil {
@@ -790,7 +794,7 @@ func (m *Module) renderChatHandoffTab(p uikit.Palette, st *chatUIState) {
 							ui.Text(firstNonEmpty(pkg.Title, pkg.SessionID)).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
 						})
 						if pkg.ProjectDir != "" {
-							ui.Text(pkg.ProjectDir).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+							ui.Text(m.maskPath(pkg.ProjectDir)).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 						}
 						ui.Row().Style(s.Gap(5), s.Wrap(true)).Children(func() {
 							uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.Tf("t_chat_handoff_stat_files", i18n.Args{"count": len(pkg.ModifiedFiles)}))
@@ -940,7 +944,7 @@ func (m *Module) renderChatHandoffTab(p uikit.Palette, st *chatUIState) {
 					rBtn.Menu(func(menu *ui.Menu) {
 						for _, item := range m.ruleFiles() {
 							itemCopy := item
-							menu.Item(itemCopy.EnvLabel + " · " + itemCopy.Title).Icon(uikit.MenuIconForSVG(uikit.IconRules)).OnClick(m.handoffRev.Action(func() {
+							menu.Item(m.maskEnvLabel(itemCopy.EnvLabel) + " · " + itemCopy.Title).Icon(uikit.MenuIconForSVG(uikit.IconRules)).OnClick(m.handoffRev.Action(func() {
 								st.HandoffSaveRuleID = itemCopy.ID
 							}))
 						}

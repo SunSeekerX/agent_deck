@@ -268,6 +268,12 @@ func CaptureCurrentAccount(dataDir string, ag DiscoveredAgent, note string) (Sav
 	if err != nil {
 		return SavedOAuthAccount{}, err
 	}
+	if agentID == "grokbuild" && len(files) > 0 {
+		ent, ok := savedGrokEntry(SavedOAuthAccount{Files: files}, true)
+		if !ok || ent.fingerprint(oa.Account) != oa.Fingerprint {
+			files = nil
+		}
+	}
 	if len(files) == 0 {
 		return SavedOAuthAccount{}, i18n.NewError("t_err_account_no_credential_files", "No saveable OAuth credential files found for {agent}", i18n.Args{"agent": ag.Spec.Name}, nil)
 	}
@@ -314,7 +320,7 @@ func CaptureCurrentAccount(dataDir string, ag DiscoveredAgent, note string) (Sav
 		}
 		sameIdentity := cur.Fingerprint != "" && rec.Fingerprint != "" && cur.Fingerprint == rec.Fingerprint
 		recIDLow := strings.ToLower(strings.TrimSpace(rec.AgentID))
-		if !sameIdentity && recIDLow != "opencode" && recIDLow != "opencode_desktop" &&
+		if !sameIdentity && recIDLow != "grokbuild" && recIDLow != "opencode" && recIDLow != "opencode_desktop" &&
 			isEmailIdentity(cur.Account) && isEmailIdentity(rec.Account) &&
 			strings.EqualFold(cur.Account, rec.Account) {
 			sameIdentity = true
@@ -566,9 +572,15 @@ var oauthSwitchPlanners = map[string]oauthSwitchPlanner{
 		return steps, i18n.T("t_err_account_reload_kiro"), nil
 	},
 	"grokbuild": func(target SavedOAuthAccount, targetEnv envscan.Environment) ([]plannedSwitchStep, string, error) {
+		expected, matched := savedGrokEntry(target, true)
+		policy, valid := grokEnvironmentPolicy(targetEnv)
 		var steps []plannedSwitchStep
 		for _, f := range target.Files {
 			if f.RelKey == "grok_auth" {
+				active, ok := selectGrokEntry([]byte(f.Content), policy, nil)
+				if !matched || !valid || !ok || expected.Scope != active.Scope || expected.Key != active.Key {
+					return nil, "", i18n.NewError("t_err_account_grok_scope_conflict", "Grok account does not match the target authentication settings. Switch cancelled.", nil, nil)
+				}
 				steps = append(steps, plannedSwitchStep{
 					kind:    stepWriteRaw,
 					dstPath: targetEnv.JoinHome(".grok", "auth.json"),
@@ -971,8 +983,19 @@ var oauthBundleCollectors = map[string]oauthBundleCollector{
 		return extra
 	},
 	"grokbuild": func(env envscan.Environment, addRaw func(relKey, absPath string)) []SavedOAuthFile {
-		addRaw("grok_auth", env.JoinHome(".grok", "auth.json"))
-		return nil
+		authRaw, meta, _, ok := readGrokAuth(env)
+		if !ok {
+			return nil
+		}
+		encoded, err := json.Marshal(meta)
+		if err != nil {
+			return nil
+		}
+		return []SavedOAuthFile{{RelKey: "grok_auth", Name: "auth.json", Content: string(authRaw)}, {
+			RelKey:  "grok_auth_meta",
+			Name:    "grok-auth-meta.json",
+			Content: string(encoded),
+		}}
 	},
 	"opencode":         collectOpenCodeOAuthBundle,
 	"opencode_desktop": collectOpenCodeOAuthBundle,
@@ -1176,7 +1199,73 @@ func buildPatchedCopilotConfigBytes(path string, patchOrLegacyRaw []byte) ([]byt
 	return []byte(curText), nil
 }
 
-// SyncAccountToEnv 将账号库中已收藏的 OAuth 账号一键同步并激活到另一个环境（如 Windows <-> WSL）
+func lookupSavedAccountByID(dataDir, id string) (SavedOAuthAccount, bool, error) {
+	oauthVaultMu.Lock()
+	if lookupBackend, ok := getAccountVaultBackendLocked(dataDir).(AccountVaultLookupBackend); ok {
+		acc, exists, gerr := lookupBackend.GetSavedAccount(id)
+		oauthVaultMu.Unlock()
+		return acc, exists, gerr
+	}
+	saved, err := listSavedAccountsLocked(dataDir)
+	oauthVaultMu.Unlock()
+	if err != nil {
+		return SavedOAuthAccount{}, false, err
+	}
+	for _, acc := range saved {
+		if acc.ID == id {
+			return acc, true, nil
+		}
+	}
+	return SavedOAuthAccount{}, false, nil
+}
+
+// CopyAccountToEnv 仅将源账号凭证记录克隆并去重写入目标环境在 AgentDeck 加密保险库中的记录，
+// 绝对不读取、修改或覆盖目标环境的任何真实登录配置文件。
+func CopyAccountToEnv(dataDir, id string, targetEnv envscan.Environment) (SavedOAuthAccount, error) {
+	accID := strings.TrimSpace(id)
+	if accID == "" {
+		return SavedOAuthAccount{}, i18n.NewError("t_err_account_not_found", "Account record not found: {id}", i18n.Args{"id": accID}, nil)
+	}
+	targetEnvID := strings.TrimSpace(targetEnv.ID)
+	if targetEnvID == "" || strings.TrimSpace(targetEnv.HomeDir) == "" {
+		return SavedOAuthAccount{}, i18n.NewError("t_err_account_invalid_target_env", "Invalid target environment (missing home directory); account switch aborted", nil, nil)
+	}
+
+	src, found, err := lookupSavedAccountByID(dataDir, accID)
+	if err != nil {
+		return SavedOAuthAccount{}, err
+	}
+	if !found {
+		return SavedOAuthAccount{}, i18n.NewError("t_err_account_not_found", "Account record not found: {id}", i18n.Args{"id": accID}, nil)
+	}
+	if len(src.Files) == 0 {
+		return SavedOAuthAccount{}, i18n.NewError("t_err_account_missing_snapshot_files", "Account record {account} is missing credential snapshot files", i18n.Args{"account": src.Account}, nil)
+	}
+	if strings.EqualFold(strings.TrimSpace(src.EnvID), targetEnvID) {
+		return src, nil
+	}
+
+	now := time.Now().UTC()
+	cloned := src
+	cloned.ID = fmt.Sprintf("acc_%s_%s_%d", src.AgentID, firstNonEmptyStr(src.Fingerprint, "copy"), now.UnixMilli())
+	cloned.EnvID = targetEnvID
+	cloned.EnvLabel = firstNonEmptyStr(strings.TrimSpace(targetEnv.Label), targetEnvID)
+	cloned.SavedAt = now
+	cloned.LastUsedAt = time.Time{}
+	cloned.Files = append([]SavedOAuthFile(nil), src.Files...)
+
+	saved, err := upsertSavedAccountsWithResult(dataDir, []SavedOAuthAccount{cloned})
+	if err != nil {
+		return SavedOAuthAccount{}, err
+	}
+	if len(saved) > 0 {
+		return saved[0], nil
+	}
+	return cloned, nil
+}
+
+// SyncAccountToEnv 将账号库中已收藏的 OAuth 账号一键同步并激活到另一个环境（如 Windows <-> WSL），
+// 写入目标登录文件前严格经过校验、快照备份与原子替换。
 func SyncAccountToEnv(dataDir, accountID string, targetEnv envscan.Environment, snapDir string, maxSnaps int) (SwitchAccountResult, error) {
 	id := strings.TrimSpace(accountID)
 	if id == "" {
@@ -1186,31 +1275,9 @@ func SyncAccountToEnv(dataDir, accountID string, targetEnv envscan.Environment, 
 		return SwitchAccountResult{}, i18n.NewError("t_err_account_invalid_target_env", "Invalid target environment (missing home directory); account switch aborted", nil, nil)
 	}
 
-	var (
-		src   SavedOAuthAccount
-		found bool
-	)
-	oauthVaultMu.Lock()
-	if lookupBackend, ok := getAccountVaultBackendLocked(dataDir).(AccountVaultLookupBackend); ok {
-		acc, exists, gerr := lookupBackend.GetSavedAccount(id)
-		oauthVaultMu.Unlock()
-		if gerr != nil {
-			return SwitchAccountResult{}, gerr
-		}
-		src, found = acc, exists
-	} else {
-		saved, err := listSavedAccountsLocked(dataDir)
-		oauthVaultMu.Unlock()
-		if err != nil {
-			return SwitchAccountResult{}, err
-		}
-		for _, acc := range saved {
-			if acc.ID == id {
-				src = acc
-				found = true
-				break
-			}
-		}
+	src, found, err := lookupSavedAccountByID(dataDir, id)
+	if err != nil {
+		return SwitchAccountResult{}, err
 	}
 	if !found {
 		return SwitchAccountResult{}, i18n.NewError("t_err_account_not_found", "Account record not found: {id}", i18n.Args{"id": id}, nil)
@@ -1227,7 +1294,7 @@ func SyncAccountToEnv(dataDir, accountID string, targetEnv envscan.Environment, 
 		cloned := src
 		cloned.ID = fmt.Sprintf("acc_%s_%s_%d", src.AgentID, firstNonEmptyStr(src.Fingerprint, "sync"), now.UnixMilli())
 		cloned.EnvID = targetEnv.ID
-		cloned.EnvLabel = targetEnv.Label
+		cloned.EnvLabel = firstNonEmptyStr(strings.TrimSpace(targetEnv.Label), targetEnv.ID)
 		cloned.SavedAt = now
 		cloned.LastUsedAt = now
 		cloned.Files = append([]SavedOAuthFile(nil), src.Files...)
@@ -1388,6 +1455,11 @@ func ImportEncryptedAccountVault(dataDir, passphrase string, blob []byte) (int, 
 
 // upsertSavedAccounts 将一批 SavedOAuthAccount 去重合并写入账号库（兼容 SQLite 后端与加密文件存储）
 func upsertSavedAccounts(dataDir string, incoming []SavedOAuthAccount) error {
+	_, err := upsertSavedAccountsWithResult(dataDir, incoming)
+	return err
+}
+
+func upsertSavedAccountsWithResult(dataDir string, incoming []SavedOAuthAccount) ([]SavedOAuthAccount, error) {
 	oauthVaultMu.Lock()
 	defer oauthVaultMu.Unlock()
 
@@ -1403,11 +1475,13 @@ func upsertSavedAccounts(dataDir string, incoming []SavedOAuthAccount) error {
 		existing, err = listSavedAccountsLocked(dataDir)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 
+	results := make([]SavedOAuthAccount, 0, len(incoming))
 	for _, rec := range incoming {
 		matchedIdx := -1
+		recIDLow := strings.ToLower(strings.TrimSpace(rec.AgentID))
 		for i := range existing {
 			cur := existing[i]
 			if cur.ID == rec.ID {
@@ -1415,7 +1489,16 @@ func upsertSavedAccounts(dataDir string, incoming []SavedOAuthAccount) error {
 				break
 			}
 			sameAgentEnv := strings.EqualFold(cur.AgentID, rec.AgentID) && strings.EqualFold(cur.EnvID, rec.EnvID)
-			if sameAgentEnv && cur.Fingerprint != "" && rec.Fingerprint != "" && cur.Fingerprint == rec.Fingerprint {
+			if !sameAgentEnv {
+				continue
+			}
+			if cur.Fingerprint != "" && rec.Fingerprint != "" && cur.Fingerprint == rec.Fingerprint {
+				matchedIdx = i
+				break
+			}
+			if recIDLow != "grokbuild" && recIDLow != "opencode" && recIDLow != "opencode_desktop" &&
+				isEmailIdentity(cur.Account) && isEmailIdentity(rec.Account) &&
+				strings.EqualFold(cur.Account, rec.Account) {
 				matchedIdx = i
 				break
 			}
@@ -1425,20 +1508,27 @@ func upsertSavedAccounts(dataDir string, incoming []SavedOAuthAccount) error {
 			if strings.TrimSpace(rec.Note) == "" {
 				rec.Note = existing[matchedIdx].Note
 			}
+			if rec.LastUsedAt.IsZero() && !existing[matchedIdx].LastUsedAt.IsZero() {
+				rec.LastUsedAt = existing[matchedIdx].LastUsedAt
+			}
 			existing[matchedIdx] = rec
 		} else {
 			existing = append(existing, rec)
 		}
 		if backend != nil {
 			if err := backend.SaveSavedAccount(rec); err != nil {
-				return err
+				return nil, err
 			}
 		}
+		results = append(results, rec)
 	}
 	if backend != nil {
-		return nil
+		return results, nil
 	}
-	return saveVaultAccountsLocked(dataDir, existing)
+	if err := saveVaultAccountsLocked(dataDir, existing); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 func detectCurrentKiroClientRegName(ssoDir string) string {

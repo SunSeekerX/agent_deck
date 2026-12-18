@@ -53,6 +53,7 @@ func sampleCodexMixedReloadPlan(changedAt time.Time) registry.ClientReloadPlan {
 				Required:     true,
 				ActionMode:   registry.ActionRestartDaemon,
 				CanKillOnly:  true,
+				CLICommand:   "codex app-server daemon restart",
 				ReasonKey:    "t_client_reload_reason_codex_daemon",
 				GuideHintKey: "t_client_reload_guide_codex_daemon",
 			},
@@ -200,6 +201,14 @@ func TestClientReloadBatchStrictlyExcludesIDEHostAndSingleActionResolves(t *test
 	m.copyVSCodeReloadCommand("VS Code")
 	if len(h.copiedTexts) == 0 || h.copiedTexts[len(h.copiedTexts)-1] != vscodeReloadWindowCommand {
 		t.Fatalf("copiedTexts = %v, want %q", h.copiedTexts, vscodeReloadWindowCommand)
+	}
+
+	// 复制守护进程重启命令应准确写入 CLICommand
+	daemonCl := plan.Clients[1]
+	daemonCl.Env = envscan.Environment{ID: "wsl:Ubuntu-22.04:ssx", Kind: envscan.KindWSL, Distro: "Ubuntu-22.04", Label: "WSL · Ubuntu-22.04 (ssx)"}
+	m.copyDaemonRestartCommand(daemonCl, daemonCl.CLICommand)
+	if h.copiedTexts[len(h.copiedTexts)-1] != "codex app-server daemon restart" {
+		t.Fatalf("copied daemon command = %q, want %q", h.copiedTexts[len(h.copiedTexts)-1], "codex app-server daemon restart")
 	}
 
 	// 手动重载后再次检测全部清零时，自动清除待处理横幅

@@ -75,6 +75,7 @@ func TestApplyQuickstartCodexBestPracticesAndRemoteCompactionName(t *testing.T) 
 		TargetID:             "codex_desktop",
 		Env:                  env,
 		ProviderID:           "nexus_llysc",
+		CodexCatalogURL:      "https://nexus.itssx.com/api/common/v1/models",
 		BaseURL:              "https://nexus.itssx.com/api/common/v1/",
 		APIKey:               "sk-codex-999",
 		Model:                "gpt-5.4",
@@ -299,7 +300,7 @@ func TestApplyQuickstartExtendedEcosystemTargets(t *testing.T) {
 		{"droid", "https://relay.example.com", "gpt-5.4", `"provider": "openai"`, filepath.Join(".factory", "settings.json")},
 		{"pi", "https://relay.example.com", "gpt-5.4", `"defaultProvider": "relay"`, filepath.Join(".pi", "agent", "settings.json")},
 		{"omp", "https://relay.example.com", "gpt-5.4", `api: openai-responses`, filepath.Join(".omp", "agent", "models.yml")},
-		{"kimi", "https://relay.example.com", "kimi-k2.5", `default_model = "relay"`, filepath.Join(".kimi", "config.toml")},
+		{"kimi", "https://relay.example.com", "kimi-k2.5", `default_model = "relay"`, filepath.Join(".kimi-code", "config.toml")},
 		{"qwen_code", "https://relay.example.com", "gpt-5.4", `"$version": 4`, filepath.Join(".qwen", "settings.json")},
 		{"codebuddy", "https://relay.example.com", "claude-sonnet-4-5", `/v1/chat/completions`, filepath.Join(".codebuddy", "models.json")},
 		{"crush", "https://relay.example.com", "gpt-5.4", `"type": "openai-compat"`, filepath.Join(".config", "crush", "crush.json")},
@@ -317,9 +318,29 @@ func TestApplyQuickstartExtendedEcosystemTargets(t *testing.T) {
 		{"hermes", "https://relay.example.com", "gpt-5.4", `provider: custom:relay`, ""},
 		{"zed", "https://relay.example.com", "claude-sonnet-4-5", `"openai_compatible"`, ""},
 		{"cline", "https://relay.example.com", "claude-sonnet-4-5", `"baseUrl": "https://relay.example.com/v1"`, filepath.Join(".cline", "data", "settings", "providers.json")},
+		{"cline_cli", "https://relay.example.com", "claude-sonnet-4-5", `"baseUrl": "https://relay.example.com/v1"`, filepath.Join(".cline", "data", "settings", "providers.json")},
 		{"roo", "https://relay.example.com", "claude-sonnet-4-5", `"openAiBaseUrl": "https://relay.example.com/v1"`, "roo-code-settings.json"},
-		{"kilocode", "https://relay.example.com", "claude-sonnet-4-5", `"$schema": "https://app.kilo.ai/config.json"`, filepath.Join(".config", "kilo", "kilo.json")},
+		{"kilocode", "https://relay.example.com", "claude-sonnet-4-5", `"$schema": "https://app.kilo.ai/config.json"`, filepath.Join(".config", "kilo", "kilo.jsonc")},
+		{"kilo_cli", "https://relay.example.com", "claude-sonnet-4-5", `"$schema": "https://app.kilo.ai/config.json"`, filepath.Join(".config", "kilo", "kilo.jsonc")},
 		{"continue", "https://relay.example.com", "claude-sonnet-4-5", `schema: v1`, filepath.Join(".continue", "config.yaml")},
+		{"mimo_code", "https://relay.example.com", "claude-sonnet-4-5", `"@ai-sdk/anthropic"`, filepath.Join(".config", "mimocode", "mimocode.jsonc")},
+		{"mimo_desktop", "https://relay.example.com/v1", "gpt-5.4", `"@ai-sdk/openai-compatible"`, filepath.Join(".config", "mimocode", "mimocode.jsonc")},
+		{"mistral_vibe", "https://relay.example.com", "devstral-small-2505", `active_model = "relay"`, filepath.Join(".vibe", "config.toml")},
+		{"trae_cli", "https://relay.example.com", "gpt-5.4", `model_provider: relay`, filepath.Join(".trae", "trae_config.yaml")},
+		{"gptme", "https://relay.example.com", "gpt-5.4", `OPENAI_BASE_URL = "https://relay.example.com/v1"`, filepath.Join(".config", "gptme", "config.toml")},
+		{"nanocoder", "https://relay.example.com", "gpt-5.4", `"baseUrl": "https://relay.example.com/v1"`, ""},
+		{"jcode", "https://relay.example.com", "gpt-5.4", `default_model = "gpt-5.4"`, filepath.Join(".jcode", "config.toml")},
+		{"claurst", "https://relay.example.com", "claude-sonnet-4-5", `"ANTHROPIC_BASE_URL": "https://relay.example.com"`, filepath.Join(".config", "claurst", "settings.json")},
+		{"claw_code", "https://relay.example.com", "gpt-5.4", `"OPENAI_BASE_URL": "https://relay.example.com/v1"`, filepath.Join(".claw", "settings.json")},
+		{"every_code", "https://relay.example.com", "gpt-5.4", `wire_api = "responses"`, filepath.Join(".code", "config.toml")},
+		{"codewhale", "https://relay.example.com", "gpt-5.4", `provider = "relay"`, filepath.Join(".codewhale", "config.toml")},
+		{"ante", "https://relay.example.com", "gpt-5.4", `"baseUrl": "https://relay.example.com/v1"`, filepath.Join(".ante", "settings.json")},
+		{"openharness", "https://relay.example.com", "gpt-5.4", `"base_url": "https://relay.example.com/v1"`, filepath.Join(".openharness", "settings.json")},
+		{"zeroclaw", "https://relay.example.com", "gpt-5.4", `model_provider = "custom.agentdeck"`, filepath.Join(".zeroclaw", "config.toml")},
+		{"zeroclaw_desktop", "https://relay.example.com", "gpt-5.4", `model_provider = "custom.agentdeck"`, filepath.Join(".zeroclaw", "config.toml")},
+		{"picoclaw", "https://relay.example.com", "gpt-5.4", `"api_base": "https://relay.example.com/v1"`, filepath.Join(".picoclaw", "config.json")},
+		{"nanobot", "https://relay.example.com", "claude-sonnet-4-5", `"apiBase": "https://relay.example.com/v1"`, filepath.Join(".nanobot", "config.json")},
+		{"letta_code", "https://relay.example.com", "gpt-5.4", `"baseUrl": "https://relay.example.com/v1"`, filepath.Join(".letta", "settings.json")},
 	}
 
 	for _, tc := range fileTargets {
@@ -371,7 +392,7 @@ func TestApplyQuickstartExtendedEcosystemTargets(t *testing.T) {
 func TestQuickstartManualAndHybridGuides(t *testing.T) {
 	t.Parallel()
 	env := envscan.Environment{ID: "windows:local", Kind: envscan.KindWindows, HomeDir: t.TempDir()}
-	for _, id := range []string{"copilot", "cursor", "trae_cn", "qoder", "jetbrains", "warp", "dyad"} {
+	for _, id := range []string{"copilot", "cursor", "trae_cn", "qoder", "jetbrains", "warp", "dyad", "qoder_cli", "amp", "auggie", "junie", "chatbox", "cherry_studio", "lobehub", "void"} {
 		if !IsQuickstartManualTarget(id) {
 			t.Fatalf("%s 应识别为手动配置目标", id)
 		}
@@ -578,5 +599,86 @@ experimental_bearer_token = "sk-stale-token"
 		if !strings.Contains(cfgRaw, "default: relay/gpt-5.4") {
 			t.Fatalf("omp config.yml must set modelRoles.default=relay/gpt-5.4:\n%s", cfgRaw)
 		}
+	}
+}
+
+func TestApplyQuickstartKimiPathMigrationAndLegacyFallback(t *testing.T) {
+	t.Parallel()
+	snapDir := filepath.Join(t.TempDir(), "snaps")
+
+	// 1. Clean home -> default to ~/.kimi-code/config.toml
+	home1 := t.TempDir()
+	env1 := envscan.Environment{ID: "windows:local", Kind: envscan.KindWindows, HomeDir: home1}
+	preview := PreviewQuickstartTargetPaths(QuickstartApplyRequest{TargetID: "kimi", Env: env1})
+	wantNew := filepath.Join(home1, ".kimi-code", "config.toml")
+	if len(preview) != 1 || filepath.Clean(preview[0]) != filepath.Clean(wantNew) {
+		t.Fatalf("PreviewQuickstartTargetPaths(kimi) = %v, want [%s]", preview, wantNew)
+	}
+	res1, err := ApplyQuickstartConfig(QuickstartApplyRequest{
+		TargetID: "kimi", Env: env1, BaseURL: "https://relay.example.com", APIKey: "sk-kimi-1", Model: "kimi-k2.5",
+	}, snapDir, 5)
+	if err != nil {
+		t.Fatalf("kimi default apply failed: %v", err)
+	}
+	if len(res1.WrittenPaths) != 1 || filepath.Clean(res1.WrittenPaths[0]) != filepath.Clean(wantNew) {
+		t.Fatalf("kimi default written path = %v, want %s", res1.WrittenPaths, wantNew)
+	}
+
+	// 2. Existing legacy ~/.kimi/config.toml and no ~/.kimi-code dir -> fallback to ~/.kimi/config.toml
+	home2 := t.TempDir()
+	env2 := envscan.Environment{ID: "windows:local", Kind: envscan.KindWindows, HomeDir: home2}
+	legacyPath := filepath.Join(home2, ".kimi", "config.toml")
+	mustWriteFile(t, legacyPath, "default_model = \"old\"\n")
+	res2, err := ApplyQuickstartConfig(QuickstartApplyRequest{
+		TargetID: "kimi", Env: env2, BaseURL: "https://relay.example.com", APIKey: "sk-kimi-2", Model: "kimi-k2.5",
+	}, snapDir, 5)
+	if err != nil {
+		t.Fatalf("kimi legacy fallback apply failed: %v", err)
+	}
+	if len(res2.WrittenPaths) != 1 || filepath.Clean(res2.WrittenPaths[0]) != filepath.Clean(legacyPath) {
+		t.Fatalf("kimi legacy fallback written path = %v, want %s", res2.WrittenPaths, legacyPath)
+	}
+
+	// 3. Both ~/.kimi/config.toml AND ~/.kimi-code dir exist -> prefer ~/.kimi-code/config.toml
+	if err := os.MkdirAll(filepath.Join(home2, ".kimi-code"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantPreferNew := filepath.Join(home2, ".kimi-code", "config.toml")
+	res3, err := ApplyQuickstartConfig(QuickstartApplyRequest{
+		TargetID: "kimi", Env: env2, BaseURL: "https://relay.example.com", APIKey: "sk-kimi-3", Model: "kimi-k2.5",
+	}, snapDir, 5)
+	if err != nil {
+		t.Fatalf("kimi prefer new dir apply failed: %v", err)
+	}
+	if len(res3.WrittenPaths) != 1 || filepath.Clean(res3.WrittenPaths[0]) != filepath.Clean(wantPreferNew) {
+		t.Fatalf("kimi with .kimi-code dir written path = %v, want %s", res3.WrittenPaths, wantPreferNew)
+	}
+}
+
+func TestLocalAppDataSpecPathResolution(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	winLocal := filepath.Join(root, "LocalAppData")
+	winEnv := envscan.Environment{
+		ID:              "windows:local",
+		Kind:            envscan.KindWindows,
+		HomeDir:         filepath.Join(root, "home"),
+		LocalAppDataDir: winLocal,
+	}
+	gotWin := joinSpecPath(winEnv, "local_appdata", "amazon-q/settings.json")
+	wantWin := filepath.Join(winLocal, "amazon-q", "settings.json")
+	if filepath.Clean(gotWin) != filepath.Clean(wantWin) {
+		t.Fatalf("joinSpecPath(windows, local_appdata) = %q, want %q", gotWin, wantWin)
+	}
+
+	wslEnv := envscan.Environment{
+		ID:      "wsl:ubuntu",
+		Kind:    envscan.KindWSL,
+		HomeDir: filepath.Join(root, "wsl_home"),
+	}
+	gotWSL := joinSpecPath(wslEnv, "local_appdata", "warp/Warp/config/settings.toml")
+	wantWSL := filepath.Join(root, "wsl_home", ".local", "share", "warp", "Warp", "config", "settings.toml")
+	if filepath.Clean(gotWSL) != filepath.Clean(wantWSL) {
+		t.Fatalf("joinSpecPath(wsl, local_appdata) = %q, want %q", gotWSL, wantWSL)
 	}
 }

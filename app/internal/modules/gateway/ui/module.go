@@ -15,6 +15,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 	"agent_deck/internal/modules/gateway"
 	"github.com/egoist/mygo/ui"
@@ -67,17 +68,37 @@ type Module struct {
 	oauthPoolCache    atomic.Pointer[map[string][]cachedOAuthCred]
 	oauthPoolCacheRev atomic.Uint64
 
-	// 异步网关日志微批落盘队列（退出前先停网关再彻底排空，积压时无损弹性溢出绝不丢账本）
-	gwLogMu               sync.Mutex
-	gwLogCh               chan model.GatewayLogRow
-	gwLogWake             chan struct{}
-	gwLogDone             chan struct{}
-	gwLogClosed           bool
-	gwLogOverflow         []model.GatewayLogRow
-	gwLogOverflowHead     int
-	gwLogDrainingOverflow bool
-	gwLogOverflowWG       sync.WaitGroup
-	restoreWasRunning     bool
+	// 异步网关日志微批落盘队列（有界内存溢出 + Pebble KV 无损持久溢写 + 有界宽限期退出）
+	gwLogMu                sync.Mutex
+	gwLogCh                chan model.GatewayLogRow
+	gwLogWake              chan struct{}
+	gwLogDone              chan struct{}
+	gwLogClosed            bool
+	gwLogClosing           atomic.Bool
+	gwLogDrainDeadline     time.Time
+	gwLogActiveBatch       []model.GatewayLogRow
+	gwLogInFlight          []model.GatewayLogRow
+	gwLogInFlightFromSpill bool
+	gwLogInFlightSeq       uint64
+	gwLogRescueDone        bool
+	gwLogOverflow          []model.GatewayLogRow
+	gwLogOverflowHead      int
+	gwLogDrainingOverflow  bool
+	gwLogOverflowWG        *sync.WaitGroup
+	gwLogOverflowLimit     int
+	gwLogDrainTimeout      time.Duration
+	gwLogStatsInterval     time.Duration
+	gwLogRetryBaseBackoff  time.Duration
+	gwLogSpill             gwLogSpillBackend
+	gwLogSpillOverride     gwLogSpillBackend
+	gwLogWriteBatchFn      func(rows []model.GatewayLogRow) error
+	gwLogOverflowPeak      atomic.Int64
+	gwLogSpilledRows       atomic.Int64
+	gwLogRecoveredRows     atomic.Int64
+	gwLogDroppedRows       atomic.Int64
+	gwLogWorkerWakeups     atomic.Int64
+	gwLogStatsTimerFires   atomic.Int64
+	restoreWasRunning      bool
 
 	// 高频请求流水 UI 合并刷新缓冲（流量活跃时最高每 100ms 刷新一次 UI）
 	gwLogUIMu        sync.Mutex
@@ -230,7 +251,13 @@ func (m *Module) Init(h host.HostContext) error {
 		m.unsubAgents = uistore.Subscribe(bus, func(_ host.AgentsRefreshedEvent) {
 			m.syncGatewayOAuthPoolProvider()
 		})
-		m.unsubConfig = uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
+		m.unsubConfig = uistore.Subscribe(bus, func(ev host.ConfigChangedEvent) {
+			if ev.Reason == "privacy_mask" {
+				m.statusRev.Bump()
+				m.listRev.Bump()
+				m.modalRev.Bump()
+				return
+			}
 			if m.gw != nil && !m.isDemo() {
 				m.gw.ReloadConfig(m.cfg().Gateway)
 				m.syncGatewayOAuthPoolProvider()
@@ -241,6 +268,9 @@ func (m *Module) Init(h host.HostContext) error {
 					}
 				})
 			}
+			m.statusRev.Bump()
+			m.listRev.Bump()
+			m.modalRev.Bump()
 		})
 	}
 	return nil
@@ -257,9 +287,9 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		return
 	}
 	stack.Register(host.OverlaySpec{
-		ID:    "gateway_upstream_modal",
-		Kind:  uistore.OverlayModal,
-		Order: 30,
+		ID:     "gateway_upstream_modal",
+		Kind:   uistore.OverlayModal,
+		Order:  30,
 		IsOpen: func() bool { return m.upstreamModal.Open },
 		OnEscape: func() bool {
 			if !m.upstreamModal.Open {
@@ -274,9 +304,9 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		Render: m.renderUpstreamModal,
 	})
 	stack.Register(host.OverlaySpec{
-		ID:    "gateway_oauth_pool_modal",
-		Kind:  uistore.OverlayModal,
-		Order: 31,
+		ID:     "gateway_oauth_pool_modal",
+		Kind:   uistore.OverlayModal,
+		Order:  31,
 		IsOpen: func() bool { return m.oauthPoolModal.Open },
 		OnEscape: func() bool {
 			if !m.oauthPoolModal.Open {
@@ -289,9 +319,9 @@ func (m *Module) RegisterOverlays(stack *host.OverlayStack) {
 		Render: m.renderOAuthPoolModal,
 	})
 	stack.Register(host.OverlaySpec{
-		ID:    "gateway_model_test_modal",
-		Kind:  uistore.OverlayModal,
-		Order: 32,
+		ID:     "gateway_model_test_modal",
+		Kind:   uistore.OverlayModal,
+		Order:  32,
 		IsOpen: func() bool { return m.modelTestModal.Open },
 		OnEscape: func() bool {
 			if !m.modelTestModal.Open {
@@ -326,6 +356,12 @@ func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
 
 // Shutdown 优雅关停网关服务（5 秒超时排空在途请求）并在生产者彻底停止后排空异步日志写入队列。
 func (m *Module) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	drainCtx, cancel := context.WithTimeout(ctx, m.gatewayLogDrainTimeout())
+	defer cancel()
+	deadline, _ := drainCtx.Deadline()
 	m.clearSubscriptions()
 	m.gwHourlySeq.Add(1)
 	m.gwStatusSeq.Add(1)
@@ -333,23 +369,24 @@ func (m *Module) Shutdown(ctx context.Context) error {
 
 	var stopErr error
 	if m.gw != nil && m.gw.Running() {
-		stopCtx := ctx
-		if stopCtx == nil {
-			stopCtx = context.Background()
-		}
-		drainCtx, cancel := context.WithTimeout(stopCtx, 5*time.Second)
 		stopErr = m.gw.Stop(drainCtx)
-		cancel()
 		m.publishGatewayState()
 	}
 
 	// 必须在网关 HTTP 生产者彻底停止后再关闭日志通道并等待全部缓冲与溢出写入落库，确保零流水丢失。
 	m.stopCoalescedLogUITimer()
-	m.stopAndDrainGatewayLogWorker()
-	// 在 storeMu 写锁下暂停后续异步读登记（保留 m.store 供关停后诊断/测试查验），再安全等待在途任务退出。
 	m.pauseStoreReads()
-	m.gwStatusWG.Wait()
-	m.gwHourlyWG.Wait()
+	m.drainGatewayLogsUntil(deadline)
+	readsDone := make(chan struct{})
+	go func() {
+		m.gwStatusWG.Wait()
+		m.gwHourlyWG.Wait()
+		close(readsDone)
+	}()
+	select {
+	case <-readsDone:
+	case <-drainCtx.Done():
+	}
 	return stopErr
 }
 
@@ -380,6 +417,7 @@ func (m *Module) BeforeStorageRestore(ctx context.Context) error {
 
 	m.stopCoalescedLogUITimer()
 	m.stopAndDrainGatewayLogWorker()
+	m.resetGatewayLogSpill()
 	m.setStore(nil, true)
 	m.gwStatusWG.Wait()
 	m.gwHourlyWG.Wait()
@@ -399,6 +437,7 @@ func (m *Module) AfterStorageRestore(hub *storage.Hub) {
 
 	st := gateway.OpenStore(hub)
 	m.setStore(st, false)
+	m.resetGatewayLogSpill()
 	if m.gw != nil {
 		if hub != nil && hub.KV != nil {
 			m.gw.SetToolCallStore(hub.KV)
@@ -553,7 +592,7 @@ func (m *Module) Commands() []host.CommandAction {
 			ID:       "gateway.toggle",
 			Category: cat,
 			Title:    toggleTitle,
-			Subtitle: "http://" + m.Addr(),
+			Subtitle: m.maskEndpoint("http://" + m.Addr()),
 			Badge:    badge,
 			Keywords: "gateway start stop toggle proxy server",
 			Icon:     toggleIcon,
@@ -751,4 +790,57 @@ func (m *Module) modalWidth(cjkW, nonCJKDelta float32) float32 {
 		w = max(float32(300), winW-32)
 	}
 	return w
+}
+
+func (m *Module) privacyMask() bool {
+	return m.cfg().PrivacyMask
+}
+
+func (m *Module) togglePrivacyMask() {
+	host.TogglePrivacyMask(m.host)
+}
+
+func (m *Module) maskEndpoint(raw string) string {
+	if m.privacyMask() {
+		return privacy.MaskEndpoint(raw)
+	}
+	return raw
+}
+
+func (m *Module) maskEnvLabel(raw string) string {
+	if m.privacyMask() {
+		return privacy.MaskEnvLabel(raw)
+	}
+	return raw
+}
+
+func (m *Module) maskFreeText(raw string) string {
+	if m.privacyMask() {
+		return privacy.MaskFreeText(raw)
+	}
+	return raw
+}
+
+func (m *Module) maskConfigText(raw string) string {
+	if m.privacyMask() {
+		return privacy.RedactConfigText(raw)
+	}
+	return raw
+}
+
+func (m *Module) maskPoolLabel(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, " ") {
+		masked := privacy.MaskFreeText(s)
+		if masked != s {
+			return masked
+		}
+	}
+	return privacy.MaskAccount(s)
 }

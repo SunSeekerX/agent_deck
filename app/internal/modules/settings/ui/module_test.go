@@ -26,6 +26,7 @@ import (
 	"agent_deck/internal/core/telemetry"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 	syncbundle "agent_deck/internal/modules/settings/sync_bundle"
 	"github.com/egoist/mygo"
@@ -45,6 +46,9 @@ type stubHost struct {
 	cfgPath       string
 	hub           *storage.Hub
 	demo          bool
+	nonDev        bool
+	asyncUI       bool
+	pendingUI     []func()
 	active        host.ModuleID
 	query         string
 	overlays      *uistore.OverlayStack[uikit.Palette]
@@ -109,11 +113,32 @@ func (s *stubHost) TrackFeature(cat, act, tgt string, props map[string]any) {
 }
 func (s *stubHost) UpdateUI(fn func()) {
 	s.uiMu.Lock()
-	defer s.uiMu.Unlock()
 	if s.closed || fn == nil {
+		s.uiMu.Unlock()
 		return
 	}
+	if s.asyncUI {
+		s.pendingUI = append(s.pendingUI, fn)
+		s.uiMu.Unlock()
+		return
+	}
+	defer s.uiMu.Unlock()
 	fn()
+}
+func (s *stubHost) flushUI() {
+	for {
+		s.uiMu.Lock()
+		if len(s.pendingUI) == 0 || s.closed {
+			s.uiMu.Unlock()
+			return
+		}
+		batch := append([]func(){}, s.pendingUI...)
+		s.pendingUI = nil
+		s.uiMu.Unlock()
+		for _, fn := range batch {
+			fn()
+		}
+	}
 }
 func (s *stubHost) Config() appcfg.Config                          { return s.cfg }
 func (s *stubHost) UpdateConfig(fn func(*appcfg.Config))           { fn(&s.cfg) }
@@ -125,7 +150,7 @@ func (s *stubHost) ConfigPath() string                             { return s.cf
 func (s *stubHost) Hub() *storage.Hub                              { return s.hub }
 func (s *stubHost) Writable() bool                                 { return true }
 func (s *stubHost) IsDemo() bool                                   { return s.demo }
-func (s *stubHost) IsDev() bool                                    { return true }
+func (s *stubHost) IsDev() bool                                    { return !s.nonDev }
 func (s *stubHost) DisableDesktop() bool                           { return true }
 func (s *stubHost) IsRTL() bool                                    { return false }
 func (s *stubHost) IsCJK() bool                                    { return true }
@@ -204,8 +229,8 @@ func TestOverlaysRegistrationAndEscapeDismissal(t *testing.T) {
 	defer func() { _ = sf.Shutdown(context.Background()) }()
 	ctrl := sf.Controller()
 
-	if h.Overlays().Len() != 5 {
-		t.Fatalf("expected 5 overlays registered, got %d", h.Overlays().Len())
+	if h.Overlays().Len() != 7 {
+		t.Fatalf("expected 7 overlays registered, got %d", h.Overlays().Len())
 	}
 
 	ctrl.OpenDrawer()
@@ -213,22 +238,34 @@ func TestOverlaysRegistrationAndEscapeDismissal(t *testing.T) {
 	ctrl.OpenMonoFontPickerModal()
 	ctrl.OpenSyncBundleModal()
 	ctrl.OpenRoleOnboarding()
+	ctrl.OpenUpdateModal()
+	ctrl.historyDeleteModal.Open = true
 
+	if h.Overlays().TopOpenID() != overlayHistoryDeleteModal {
+		t.Fatalf("expected top overlay %q, got %q", overlayHistoryDeleteModal, h.Overlays().TopOpenID())
+	}
+	// 最高优先级 HistoryDeleteModal(55) 先关闭
+	if !h.Overlays().HandleEscape() || ctrl.historyDeleteModal.Open {
+		t.Fatal("expected Escape to close HistoryDeleteModal first")
+	}
+	if h.Overlays().TopOpenID() != overlayAppUpdateModal {
+		t.Fatalf("expected next top overlay %q, got %q", overlayAppUpdateModal, h.Overlays().TopOpenID())
+	}
+	// 次高优先级 AppUpdateModal(54) 关闭
+	if !h.Overlays().HandleEscape() || ctrl.appUpdate.modalOpen {
+		t.Fatal("expected Escape to close AppUpdateModal second")
+	}
 	if h.Overlays().TopOpenID() != overlayRoleOnboarding {
-		t.Fatalf("expected top overlay %q, got %q", overlayRoleOnboarding, h.Overlays().TopOpenID())
+		t.Fatalf("expected next top overlay %q, got %q", overlayRoleOnboarding, h.Overlays().TopOpenID())
 	}
-	// 最高优先级 RoleOnboarding(52) 先关闭
-	if !h.Overlays().HandleEscape() || ctrl.roleOnboardingOpen {
-		t.Fatal("expected Escape to close RoleOnboarding first")
-	}
-	// 依次关闭 SyncBundle(50), MonoFont(49), UIFont(48), Drawer(22)
-	for i := 0; i < 4; i++ {
+	// 依次关闭 RoleOnboarding(52), SyncBundle(50), MonoFont(49), UIFont(48), Drawer(22)
+	for i := 0; i < 5; i++ {
 		if !h.Overlays().HandleEscape() {
-			t.Fatalf("expected Escape #%d to close an overlay", i+2)
+			t.Fatalf("expected Escape #%d to close an overlay", i+3)
 		}
 	}
 	if h.Overlays().TopOpenID() != "" {
-		t.Fatalf("expected all overlays closed after 5 Escapes, still open: %q", h.Overlays().TopOpenID())
+		t.Fatalf("expected all overlays closed after 7 Escapes, still open: %q", h.Overlays().TopOpenID())
 	}
 }
 
@@ -945,6 +982,18 @@ func TestAboutOpenSourceLibrariesClickable(t *testing.T) {
 	}, 1280, 2800)
 	tt.Frame()
 
+	// 0. 默认折叠底层技术与依赖卡片，但主仓库地址立即可见；展开后全部开源地址均明文展示
+	if !tt.HasText("https://github.com/ssx/agent_deck") {
+		t.Fatal("expected project repo URL visible when technical details are collapsed")
+	}
+	if tt.HasText("https://github.com/tursodatabase/turso") {
+		t.Fatal("expected technical stack cards collapsed by default")
+	}
+	if err := tt.Click(i18n.T("t_about_btn_show_tech_details")); err != nil {
+		t.Fatalf("failed to expand about technical details: %v", err)
+	}
+	tt.Frame()
+
 	// 1. 验证项目自身与所有开源库 GitHub 地址均明文展示在界面上
 	for _, mustURL := range []string{
 		"https://github.com/ssx/agent_deck",
@@ -1111,8 +1160,9 @@ func TestAboutRuntimeMetricsLocalized(t *testing.T) {
 	ctrl.refreshAboutSnapshot()
 	p := uikit.SoftLightPalette()
 
-	// 1. 简体中文界面：全部运行指标均应译为中文，不泄漏硬编码英文
+	// 1. 简体中文界面：展开技术详情后全部运行指标均应译为中文，不泄漏硬编码英文
 	i18n.SetActive("zh-Hans")
+	ctrl.about.ShowTechDetails = true
 	ttZH := ui.NewTester(func() {
 		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
 			sf.Render(p)
@@ -1509,6 +1559,7 @@ func TestSettingsReactiveDiagnosticsAndInteractions(t *testing.T) {
 }
 
 func TestHistoryDetailDiffScrollsDown(t *testing.T) {
+	ui.TakeTurn(t)
 	origLocale := i18n.Active()
 	defer i18n.SetActive(origLocale)
 	i18n.SetActive("zh-Hans")
@@ -1558,12 +1609,21 @@ func TestHistoryDetailDiffScrollsDown(t *testing.T) {
 			hf.Render(p)
 		})
 	}, 1280, 720)
+	defer tt.Close()
 	tt.Frame()
 
-	hdrBefore, ok := tt.Find(`C:\Users\demo\.claude\settings.json`)
+	maskedTarget := privacy.MaskPath(`C:\Users\demo\.claude\settings.json`)
+	hdrBefore, ok := tt.Find(maskedTarget)
 	if !ok {
-		t.Fatalf("header target path not found")
+		t.Fatalf("header target path %q not found", maskedTarget)
 	}
+	if ctrl.historySummaryEditor != nil || !tt.HasText(i18n.T("t_history_diff_counts_only")) {
+		t.Fatal("without snapshots the editor must start locked")
+	}
+	if err := tt.Click(i18n.T("t_history_diff_reveal_preview")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
 	ed := ctrl.historySummaryEditor
 	if ed == nil || ed.Buffer == nil || ed.Buffer.LineCount() != 120 {
 		t.Fatalf("expected summary diff editor with 120 lines, got %+v", ed)
@@ -1584,7 +1644,7 @@ func TestHistoryDetailDiffScrollsDown(t *testing.T) {
 	}
 	tt.Frame()
 
-	hdrAfter, ok := tt.Find(`C:\Users\demo\.claude\settings.json`)
+	hdrAfter, ok := tt.Find(maskedTarget)
 	if !ok {
 		t.Fatalf("header target path missing after scrolling diff window")
 	}
@@ -1608,12 +1668,14 @@ func TestHistoryDetailDiffScrollsDown(t *testing.T) {
 }
 
 func TestHistoryFullSnapshotDiffLoadsCompleteAndScrollsInWindow(t *testing.T) {
+	ui.TakeTurn(t)
 	origLocale := i18n.Active()
 	defer i18n.SetActive(origLocale)
 	i18n.SetActive("zh-Hans")
 
 	h := newStubHost(t, false)
 	h.active = host.ModuleHistory
+	h.asyncUI = true
 	sf, hf, _ := NewFeatureSet()
 	if err := sf.Init(h); err != nil {
 		t.Fatalf("Settings Init: %v", err)
@@ -1659,6 +1721,10 @@ func TestHistoryFullSnapshotDiffLoadsCompleteAndScrollsInWindow(t *testing.T) {
 
 	now := time.Now()
 	ctrl := sf.Controller()
+	// 使启动时排队的空历史扫描失效，避免覆盖测试提供的两份快照。
+	ctrl.changeLogReloadMu.Lock()
+	ctrl.changeLogGen++
+	ctrl.changeLogReloadMu.Unlock()
 	// 两条按时间倒序排列的记录：r2(最新)对比 snapV2<->targetPath；r1(较早)精确对比 snapV1<->snapV2
 	ctrl.changeLogs = []appcfg.ChangeRecord{
 		{
@@ -1705,6 +1771,7 @@ func TestHistoryFullSnapshotDiffLoadsCompleteAndScrollsInWindow(t *testing.T) {
 	k1 := historyDiffCacheKey("chg-v1-to-v2", targetPath)
 	k2 := historyDiffCacheKey("chg-v2-to-v3", targetPath)
 	for time.Now().Before(deadline) {
+		h.flushUI()
 		e1 := ctrl.historyFullDiffCache[k1]
 		e2 := ctrl.historyFullDiffCache[k2]
 		if e1 != nil && e1.Ready && e2 != nil && e2.Ready {
@@ -1730,6 +1797,7 @@ func TestHistoryFullSnapshotDiffLoadsCompleteAndScrollsInWindow(t *testing.T) {
 	// 等待后台快照存在性核验完成，避免 Tester 运行期触发并发 UI 回调
 	_, _ = ctrl.ensureHistorySnapChecked(ctrl.changeLogs[1])
 	for time.Now().Before(deadline) {
+		h.flushUI()
 		if st, ok := ctrl.historySnapCache["chg-v1-to-v2"]; ok && st.Ready {
 			break
 		}
@@ -1742,6 +1810,7 @@ func TestHistoryFullSnapshotDiffLoadsCompleteAndScrollsInWindow(t *testing.T) {
 			hf.Render(p)
 		})
 	}, 1280, 760)
+	defer tt.Close()
 	tt.SetDark(true)
 	tt.Frame()
 	for i := 0; i < 20 && e1.Viewer.Comparing(); i++ {
@@ -1750,7 +1819,7 @@ func TestHistoryFullSnapshotDiffLoadsCompleteAndScrollsInWindow(t *testing.T) {
 	}
 
 	// 验证默认自动进入「完整差异」模式且工具栏展示模式/分栏切换按钮
-	if !tt.HasText(i18n.T("t_history_diff_mode_full")) || !tt.HasText(i18n.T("t_codews_ext_diff_split")) {
+	if tt.HasText(i18n.T("t_history_diff_mode_summary")) || !tt.HasText(i18n.T("t_codews_ext_diff_split")) {
 		t.Fatalf("expected full diff & split view controls rendered, texts=%v", tt.Texts())
 	}
 	if !tt.HasText(i18n.T("t_history_diff_src_next_snap")) {
@@ -1758,9 +1827,10 @@ func TestHistoryFullSnapshotDiffLoadsCompleteAndScrollsInWindow(t *testing.T) {
 	}
 
 	// 在完整 Diff 窗口内滚轮下滑，验证原生 editor.DiffView 窗口内独立滚动且顶部卡片固定不动
-	hdrBefore, ok := tt.Find(targetPath)
+	maskedTarget := privacy.MaskPath(targetPath)
+	hdrBefore, ok := tt.Find(maskedTarget)
 	if !ok {
-		t.Fatalf("header target path not found")
+		t.Fatalf("header target path %q not found", maskedTarget)
 	}
 	beforeSY := e1.Viewer.ScrollY()
 	for i := 0; i < 12; i++ {
@@ -1770,7 +1840,7 @@ func TestHistoryFullSnapshotDiffLoadsCompleteAndScrollsInWindow(t *testing.T) {
 	if e1.Viewer.ScrollY() <= beforeSY {
 		t.Fatalf("expected full DiffView to scroll down inside panel: scrollY %.1f -> %.1f", beforeSY, e1.Viewer.ScrollY())
 	}
-	if hdrAfter, ok := tt.Find(targetPath); !ok || hdrAfter.Y != hdrBefore.Y {
+	if hdrAfter, ok := tt.Find(maskedTarget); !ok || hdrAfter.Y != hdrBefore.Y {
 		t.Fatalf("expected header card pinned while scrolling full DiffView: before=%+v after=%+v", hdrBefore, hdrAfter)
 	}
 
@@ -1799,6 +1869,19 @@ func TestHistoryFullSnapshotDiffLoadsCompleteAndScrollsInWindow(t *testing.T) {
 		}
 	}
 
+	// 全局明文态保留完整/摘要切换。
+	if err := tt.Click(i18n.T("t_privacy_pill_on")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); {
+		h.flushUI()
+		tt.Frame()
+		if e := ctrl.historyFullDiffCache[k1]; e != nil && e.Ready && !e.Masked {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	// 点击「变更摘要」切换回摘要视图
 	if err := tt.Click(i18n.T("t_history_diff_mode_summary")); err != nil {
 		t.Fatalf("click summary toggle failed: %v", err)
@@ -1919,11 +2002,36 @@ func TestHistorySummaryDiffSelectableAndFullDiffDefaultsSplit(t *testing.T) {
 	t.Cleanup(func() { h.UpdateUI(tt.Close) })
 	tt.Frame()
 
-	ed := ctrl.historySummaryEditor
-	if ed == nil || !ed.ReadOnly {
-		t.Fatalf("expected cached read-only editor.State for summary diff, got %+v", ed)
+	if ctrl.historySummaryEditor != nil || !tt.HasText(i18n.T("t_history_diff_counts_only")) {
+		t.Fatal("no raw or partially redacted preview should mount before explicit reveal")
 	}
-	// Multi-line selection across deleted and added lines must yield exact selectable text.
+	if err := tt.Click(i18n.T("t_history_diff_reveal_preview")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	ed := ctrl.historySummaryEditor
+	if ed == nil || !ed.ReadOnly || !h.Config().PrivacyMask {
+		t.Fatal("expected a local read-only preview without changing the global preference")
+	}
+	ed.Select(0, len(diffText))
+	tt.Frame()
+	if got := ed.SelectedText(); got != diffText {
+		t.Fatalf("local preview selection got %q, want %q", got, diffText)
+	}
+	uistore.Publish(h.Events(), host.PrivacyRelockEvent{})
+	tt.Frame()
+	if _, found := tt.Find("Code editor"); found || ctrl.historySummaryEditor != nil {
+		t.Fatal("window deactivation must clear the temporary preview")
+	}
+	// Global plaintext mode still shows exactly the recorded summary.
+	if err := tt.Click(i18n.T("t_privacy_pill_on")); err != nil {
+		t.Fatalf("click hist-privacy failed: %v", err)
+	}
+	tt.Frame()
+	ed = ctrl.historySummaryEditor
+	if ed == nil || !ed.ReadOnly {
+		t.Fatalf("expected cached read-only editor.State after disabling privacy, got %+v", ed)
+	}
 	ed.Select(0, len(diffText))
 	tt.Frame()
 	if got := ed.SelectedText(); got != diffText {

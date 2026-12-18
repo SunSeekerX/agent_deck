@@ -12,6 +12,8 @@ import (
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
+	"agent_deck/internal/kit/uistore"
 	hw "agent_deck/internal/modules/hardware_info"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -51,6 +53,8 @@ type Module struct {
 	tabRev     uikit.Rev
 	contentRev uikit.Rev
 	liveRev    uikit.Rev
+
+	unsubConfig func()
 
 	// 跨线程只读原子节拍守卫状态（供后台定时协程安全调用 NeedsUITick 实现离页 0Hz 零唤醒）
 	activeFlag       atomic.Bool
@@ -126,8 +130,16 @@ func (m *Module) Init(h host.HostContext) error {
 		m.ws.Service = hw.NewService()
 	}
 	m.liveEnabledFlag.Store(m.ws.LiveEnabled)
-	if h != nil && h.IsDemo() {
-		m.LoadDemoData()
+	if h != nil {
+		if bus := h.Events(); bus != nil {
+			m.unsubConfig = uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
+				m.headerRev.Bump()
+				m.contentRev.Bump()
+			})
+		}
+		if h.IsDemo() {
+			m.LoadDemoData()
+		}
 	}
 	return nil
 }
@@ -159,7 +171,48 @@ func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
 // Shutdown 有序关闭模块。
 func (m *Module) Shutdown(_ context.Context) error {
 	m.activeFlag.Store(false)
+	if m.unsubConfig != nil {
+		m.unsubConfig()
+		m.unsubConfig = nil
+	}
 	return nil
+}
+
+func (m *Module) privacyMask() bool {
+	return host.PrivacyMaskEnabled(m.host)
+}
+
+func (m *Module) maskIP(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskIP(raw)
+}
+
+func (m *Module) maskMAC(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	s := strings.TrimSpace(raw)
+	sep := ":"
+	if strings.Contains(s, "-") {
+		sep = "-"
+	}
+	parts := strings.Split(s, sep)
+	if len(parts) == 6 {
+		return parts[0] + sep + parts[1] + sep + "**" + sep + "**" + sep + "**" + sep + parts[5]
+	}
+	return privacy.MaskPlaceholder
+}
+
+func (m *Module) maskSerial(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	return privacy.MaskSecret(raw, true)
 }
 
 // NeedsUITick 实现 host.TickNeedChecker：离页、暂停或采样中返回 false（0Hz 零唤醒）；

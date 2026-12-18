@@ -1,13 +1,13 @@
 {
   "name": "agent_deck",
   "private": true,
-  "version": "4",
+  "version": "13",
   "homepage": "https://agentdeck.itssx.com",
   "repository": {
     "type": "git",
     "url": "https://github.com/SunSeekerX/agent_deck.git"
   },
-  "description": "AgentDeck (agent_deck) 仓库根本地开发与双产物构建命令(Windows Go + MyGo 原生 GPU UI + 五层高性能本地数据底座)",
+  "description": "AgentDeck (agent_deck) 本地开发、构建与分发脚本",
   "scripts": {
     "gs": "git add -A && (git diff --cached --quiet || git commit -m \"1\") && git pull && git push",
     "native:libs": "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File app/scripts/fetch_native_libs.ps1",
@@ -56,7 +56,7 @@
     "verify:ui": "node ../llysc/server_data/dev_tools/browser/run.mjs -- app/scripts/verify_window.mjs light dark",
     "verify:ui:light": "node ../llysc/server_data/dev_tools/browser/run.mjs -- app/scripts/verify_window.mjs light",
     "verify:ui:dark": "node ../llysc/server_data/dev_tools/browser/run.mjs -- app/scripts/verify_window.mjs dark",
-    "verify:snapshots": "powershell -NoProfile -NonInteractive -Command \"$env:CGO_ENABLED='1'; $env:CAPTURE_UI_DIR=(Join-Path $PWD '.agent_tmp\\20261203_agent_deck_ui_review'); Set-Location app; go test -v -count=1 -tags purego,sqlite_fts5 -run TestShellMultiLanguageAndRender ./internal/shell\"",
+    "verify:snapshots": "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File app/scripts/verify_snapshots.ps1",
     "config:open": "powershell -NoProfile -NonInteractive -Command \"$p = Join-Path $env:APPDATA 'agent_deck\\config\\config.toml'; if (Test-Path $p) { explorer.exe /select,$p } else { explorer.exe (Split-Path $p) }\"",
     "web:install": "pnpm --dir website install --frozen-lockfile",
     "web:dev": "pnpm --dir website run dev",

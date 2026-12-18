@@ -373,7 +373,7 @@ func (a *Module) renderSSHHostTreeRow(p uikit.Palette, h sshcore.HostProfile, in
 				})
 			})
 
-			ui.Text(h.EndpointLabel()).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+			ui.Text(a.maskSSHEndpoint(h.EndpointLabel())).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 		})
 
 		ui.Show(func() bool { return hoveredSig.Get() || selected }, func() {
@@ -434,7 +434,7 @@ func (a *Module) renderSSHHostTreeRow(p uikit.Palette, h sshcore.HostProfile, in
 		}))
 		m.Item(i18n.T("t_ssh_host_menu_delete")).OnClick(uikit.Action(func() {
 			a.confirm(apphost.ConfirmSpec{Title: i18n.T("t_ssh_confirm_delete_host_title"),
-				Message:      i18n.Tf("t_ssh_confirm_delete_host_msg", i18n.Args{"name": h.Name, "endpoint": h.EndpointLabel()}),
+				Message:      i18n.Tf("t_ssh_confirm_delete_host_msg", i18n.Args{"name": h.Name, "endpoint": a.maskSSHEndpoint(h.EndpointLabel())}),
 				ConfirmLabel: i18n.T("t_ssh_action_confirm_delete"),
 				Danger:       true,
 				OnConfirm:    func() { a.deleteSSHHost(h.ID) },
@@ -972,6 +972,7 @@ func (a *Module) renderSSHTunnelsPanel(p uikit.Palette) {
 				a.portRev.Track()
 				a.treeRev.Track()
 				h := newSSHHash64()
+				h.writeBool(a.privacyMask())
 				h.writeInt(len(ws.tunnelRules))
 				for _, r := range ws.tunnelRules {
 					st, running := a.tunnelStatusSnapshot(r.ID)
@@ -1030,7 +1031,7 @@ func (a *Module) renderSSHTunnelsPanel(p uikit.Palette) {
 								ui.Text(i18n.Tf("t_ssh_tunnels_host_prefix", i18n.Args{"host": hostLabel})).
 									Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextSecondary), s.SingleLine(true), s.NoShrink(true))
 								ui.Text("·").Style(s.FontSize(p.FS(10)), s.TextColor(p.TextMuted), s.NoShrink(true))
-								ui.Text(tunnelMappingText(r)).
+								ui.Text(a.maskTunnelMappingText(r)).
 									Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
 							})
 							a.renderSSHTunnelTopologyDiagram(p, r, hostLabel, running)
@@ -1083,6 +1084,15 @@ func tunnelMappingText(r sshcore.TunnelRule) string {
 		return fmt.Sprintf("socks5://%s:%d", bind, r.ListenPort)
 	}
 	target := firstNonEmpty(r.TargetHost, "127.0.0.1")
+	return fmt.Sprintf("%s:%d -> %s:%d", bind, r.ListenPort, target, r.TargetPort)
+}
+
+func (a *Module) maskTunnelMappingText(r sshcore.TunnelRule) string {
+	bind := a.maskHostOrDomain(firstNonEmpty(r.BindHost, "127.0.0.1"))
+	if r.Mode == sshcore.TunnelDynamic {
+		return fmt.Sprintf("socks5://%s:%d", bind, r.ListenPort)
+	}
+	target := a.maskHostOrDomain(firstNonEmpty(r.TargetHost, "127.0.0.1"))
 	return fmt.Sprintf("%s:%d -> %s:%d", bind, r.ListenPort, target, r.TargetPort)
 }
 

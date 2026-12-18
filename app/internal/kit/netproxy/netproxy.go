@@ -67,6 +67,15 @@ var proxyDetectCache struct {
 // DetectProxyConfig reads process proxy environment variables and OS system proxy settings.
 // OS registry proxy state is cached for 3s while process env vars and active locale immediately bust the resolved entry.
 func DetectProxyConfig() ProxyConfig {
+	return detectProxyConfig(false)
+}
+
+// DetectProxyConfigFresh 在网络探测边界重新核验系统代理，并同步刷新常规读取缓存。
+func DetectProxyConfigFresh() ProxyConfig {
+	return detectProxyConfig(true)
+}
+
+func detectProxyConfig(fresh bool) ProxyConfig {
 	key := proxyEnvFingerprint{
 		httpProxy:  firstNonEmpty(os.Getenv("HTTP_PROXY"), os.Getenv("http_proxy")),
 		httpsProxy: firstNonEmpty(os.Getenv("HTTPS_PROXY"), os.Getenv("https_proxy")),
@@ -77,7 +86,7 @@ func DetectProxyConfig() ProxyConfig {
 	now := time.Now()
 
 	proxyDetectCache.mu.RLock()
-	if !proxyDetectCache.sysAt.IsZero() &&
+	if !fresh && !proxyDetectCache.sysAt.IsZero() &&
 		now.Sub(proxyDetectCache.sysAt) < proxyDetectCacheTTL &&
 		proxyDetectCache.hasResolved &&
 		proxyDetectCache.resolvedKey == key {
@@ -89,13 +98,13 @@ func DetectProxyConfig() ProxyConfig {
 
 	proxyDetectCache.mu.Lock()
 	defer proxyDetectCache.mu.Unlock()
-	if !proxyDetectCache.sysAt.IsZero() &&
+	if !fresh && !proxyDetectCache.sysAt.IsZero() &&
 		now.Sub(proxyDetectCache.sysAt) < proxyDetectCacheTTL &&
 		proxyDetectCache.hasResolved &&
 		proxyDetectCache.resolvedKey == key {
 		return proxyDetectCache.resolved
 	}
-	if proxyDetectCache.sysAt.IsZero() || now.Sub(proxyDetectCache.sysAt) >= proxyDetectCacheTTL {
+	if fresh || proxyDetectCache.sysAt.IsZero() || now.Sub(proxyDetectCache.sysAt) >= proxyDetectCacheTTL {
 		var sysCfg ProxyConfig
 		readSystemProxy(&sysCfg)
 		proxyDetectCache.sys = systemProxySnapshot{

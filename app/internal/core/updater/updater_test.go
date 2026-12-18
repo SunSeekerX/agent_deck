@@ -65,7 +65,7 @@ func TestCheckDownloadVerifyAndPreparePortableUpgrade(t *testing.T) {
 		switch r.URL.Path {
 		case "/update.json":
 			_ = json.NewEncoder(w).Encode(ReleaseInfo{
-				Version:        "2.5.0",
+				Version:        "999",
 				Channel:        "stable",
 				PublishedAt:    "2026-12-03T12:00:00Z",
 				Notes:          "升级 DuckDB 2.0 LTS 与 Zvec 混合检索",
@@ -88,7 +88,7 @@ func TestCheckDownloadVerifyAndPreparePortableUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CheckUpdate failed: %v", err)
 	}
-	if !res.HasUpdate || res.LatestVersion != "2.5.0" || res.Release == nil {
+	if !res.HasUpdate || res.LatestVersion != "999" || res.Release == nil {
 		t.Fatalf("unexpected CheckResult: %+v", res)
 	}
 

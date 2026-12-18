@@ -51,12 +51,30 @@ func DefaultTransferOptions() TransferOptions {
 // TransferItem aliases the canonical L2 drivers/sftp TransferItem type.
 type TransferItem = sftpdrv.TransferItem
 
+// TransferSpec aliases the canonical L2 drivers/sftp TransferSpec type.
+type TransferSpec = sftpdrv.TransferSpec
+
 // TransferQueue aliases the canonical L2 drivers/sftp TransferQueue type.
 type TransferQueue = sftpdrv.TransferQueue
 
 // NewTransferQueue constructs a shared L2 SFTP transfer queue.
 func NewTransferQueue(mgr *Manager, maxConcurrent int) *TransferQueue {
 	return sftpdrv.NewTransferQueue(mgr, maxConcurrent)
+}
+
+// ResolveUploadRemoteTarget computes remote target path and display filename for an upload without disk I/O.
+func ResolveUploadRemoteTarget(localPath, remoteDir string) (string, string) {
+	return sftpdrv.ResolveUploadRemoteTarget(localPath, remoteDir)
+}
+
+// ResolveDownloadLocalTarget computes local target path and display filename for a download.
+func ResolveDownloadLocalTarget(remotePath, localDir string) (string, string) {
+	return sftpdrv.ResolveDownloadLocalTarget(remotePath, localDir)
+}
+
+// ResolveRemoteCopyTarget computes remote destination path and display filename for a remote-to-remote copy.
+func ResolveRemoteCopyTarget(srcPath, dstDir string) (string, string) {
+	return sftpdrv.ResolveRemoteCopyTarget(srcPath, dstDir)
 }
 
 // PackAndUploadDir streams a local directory as tar.gz and extracts it remotely.

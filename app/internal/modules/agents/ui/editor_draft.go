@@ -15,14 +15,28 @@ import (
 )
 
 type editorFileDraft struct {
-	file        registry.ConfigDraftFile
-	original    *editor.Buffer
-	buffer      *editor.Buffer
-	code        *editor.State
-	diff        *editor.DiffState
-	snapshots   []appcfg.SnapshotMeta
-	paramErrs   map[string]string
-	paramValues map[string]string
+	file         registry.ConfigDraftFile
+	original     *editor.Buffer
+	buffer       *editor.Buffer
+	cleanVersion uint64
+	code         *editor.State
+	diff         *editor.DiffState
+	snapshots    []appcfg.SnapshotMeta
+	paramErrs    map[string]string
+	paramValues  map[string]string
+}
+
+func (f *editorFileDraft) modified() bool {
+	if f.buffer.Version() == f.cleanVersion && f.file.Content == f.file.Original {
+		return false
+	}
+	if f.buffer.Modified() {
+		return true
+	}
+	if f.original != nil {
+		return f.buffer.String() != f.original.String()
+	}
+	return f.buffer.String() != f.file.Original
 }
 
 func prepareEditorDraftFiles(draft *registry.ConfigDraft, snapDir, agentID string) map[string]*editorFileDraft {
@@ -34,7 +48,7 @@ func prepareEditorDraftFiles(draft *registry.ConfigDraft, snapDir, agentID strin
 		edit.SetLanguage(lang)
 		snaps, _ := appcfg.ListSnapshots(snapDir, agentID, f.File.AbsPath)
 		files[f.File.AbsPath] = &editorFileDraft{
-			file: f, original: orig, buffer: edit, snapshots: snaps,
+			file: f, original: orig, buffer: edit, cleanVersion: edit.Version(), snapshots: snaps,
 			code: &editor.State{Buffer: edit, DiffBase: orig, SoftWrap: true},
 			diff: &editor.DiffState{Old: orig, New: edit, Layout: editor.DiffSplit, Editable: true, Wrap: true},
 		}
@@ -43,11 +57,16 @@ func prepareEditorDraftFiles(draft *registry.ConfigDraft, snapDir, agentID strin
 }
 
 func (d *editorDrawerState) setDraftVisual(v registry.VisualConfig) {
+	if d.APIKey != v.APIKey || d.BaseURL != v.BaseURL || d.AuthMode != v.AuthMode {
+		d.ShowAPIKey = false
+	}
 	d.BaseURL, d.APIKey, d.Model, d.FastModel = v.BaseURL, v.APIKey, v.Model, v.FastModel
 	d.WireAPI, d.AuthMode = v.WireAPI, v.AuthMode
 	d.SonnetModel, d.OpusModel, d.HaikuModel = v.SonnetModel, v.OpusModel, v.HaikuModel
 	d.SubagentModel, d.ReasoningModel = v.SubagentModel, v.ReasoningModel
+	d.AutoCompactThreshold = v.AutoCompactThreshold
 	d.AuthEdited = false
+	d.AutoCompactEdited = false
 	d.InitialVisual = d.currentVisualConfig()
 }
 
@@ -57,6 +76,10 @@ func (m *Module) showEditorDraftFile(path string, fileIdx int) bool {
 	if f == nil {
 		return false
 	}
+	if d.LoadedPath != path {
+		d.ShowAPIKey = false
+		d.RevealRawForEdit = false
+	}
 	d.LoadedPath, d.FileIndex = path, fileIdx
 	d.LoadedFormat, d.LoadedMtime = f.file.File.Format, f.file.ModTime
 	d.OriginalText = f.file.Original
@@ -64,7 +87,7 @@ func (m *Module) showEditorDraftFile(path string, fileIdx int) bool {
 	d.CodeEditor, d.DiffViewer = f.code, f.diff
 	d.Snapshots, d.ParamValidationErrs = f.snapshots, f.paramErrs
 	d.ParamDraftValues = f.paramValues
-	d.ParamsDirty = f.buffer.String() != f.file.Original
+	d.ParamsDirty = f.modified()
 	d.ParamsSyncedVer = f.buffer.Version()
 	d.DraftBufferVersion = f.buffer.Version()
 	d.paramsCacheHasBuf, d.tocCacheHasBuf = false, false
@@ -116,12 +139,20 @@ func (m *Module) bindEditorBasicField(ptr *string, onChange func(string)) *ui.Si
 
 func (m *Module) syncEditorBasicDraft() bool {
 	d := &m.editorDrawer
-	if d.Draft == nil || d.DraftSyncing || d.Loading || d.Saving || !d.hasVisualBasicChanges() {
+	if d.Draft == nil || d.DraftSyncing || d.Loading || d.Saving || (!d.hasVisualBasicChanges() && !m.editorTools.CatalogPending) {
 		return true
 	}
 	d.DraftSyncing = true
 	defer func() { d.DraftSyncing = false }()
 	visual := d.currentVisualConfig()
+	if res := m.editorTools.FetchResult; res != nil && registry.SameModelEndpoint(res.BaseURL, visual.BaseURL) {
+		if res.IsCodexNativeCatalog {
+			visual.CodexCatalogURL = res.CodexCatalogURL
+			visual.UseOnlineCatalog = m.editorTools.UseOnlineCatalog
+		} else {
+			visual.CodexCatalogUnsupported = true
+		}
+	}
 	if err := d.Draft.ApplyVisual(visual); err != nil {
 		d.ValidationErr = i18n.FormatError(err)
 		return false
@@ -131,6 +162,7 @@ func (m *Module) syncEditorBasicDraft() bool {
 		d.ValidationErr = i18n.FormatError(err)
 		return false
 	}
+	m.editorTools.CatalogPending = false
 	d.setDraftVisual(v)
 	for _, f := range d.Draft.Files() {
 		if cached := d.DraftFiles[f.File.AbsPath]; cached != nil && cached.buffer.String() != f.Content {
@@ -169,6 +201,11 @@ func (m *Module) syncEditorRawDraft() bool {
 		return false
 	}
 	if v, err := d.Draft.Visual(); err == nil {
+		if d.BaseURL != v.BaseURL || d.APIKey != v.APIKey || d.WireAPI != v.WireAPI {
+			m.clearEndpointToolsResults(&m.editorTools)
+			m.editorTools.CredBaseURL = v.BaseURL
+			m.editorTools.DefaultCredential = v.APIKey != "" && v.BaseURL == ""
+		}
 		d.setDraftVisual(v)
 		m.reconcileEditorProfileSync()
 	} else {
@@ -257,7 +294,7 @@ func (m *Module) saveEditorConfigWithOptions(closeAfter bool, saveAsNewProfile b
 		return
 	}
 	owner, snapshot := d.Draft, d.Draft.Clone()
-	hasDraftChanges := false
+	hasDraftChanges := snapshot.AutoCompactChanged()
 	for _, f := range snapshot.Files() {
 		if f.Content != f.Original || f.File.Exists != f.Existed {
 			hasDraftChanges = true
@@ -372,6 +409,7 @@ func (m *Module) saveEditorConfigWithOptions(closeAfter bool, saveAsNewProfile b
 					}
 					cached.original.Set(f.Content)
 					cached.buffer.MarkSaved()
+					cached.cleanVersion = cached.buffer.Version()
 					cached.code.Refresh()
 					cached.diff.Refresh()
 					cached.paramErrs = nil
@@ -384,12 +422,14 @@ func (m *Module) saveEditorConfigWithOptions(closeAfter bool, saveAsNewProfile b
 			snapshot.MarkSaved()
 			d.Draft = snapshot
 			d.setDraftVisual(nextVisual)
+			d.SavedAutoCompact = nextVisual.AutoCompactThreshold
 			d.ParamValidationErrs = nil
 			d.ParamDraftValues = nil
 			d.ParamsDirty = false
 			if d.EditBuf != nil {
 				d.OriginalText = d.EditBuf.String()
 			}
+			d.invalidateRedactedCache()
 			if !demo {
 				if cached := d.DraftFiles[d.LoadedPath]; cached != nil {
 					d.LoadedMtime, d.Snapshots = cached.file.ModTime, cached.snapshots

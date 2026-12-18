@@ -19,6 +19,7 @@ import (
 	termtheme "agent_deck/internal/drivers/terminal/theme"
 	"agent_deck/internal/kit/applog"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -61,9 +62,15 @@ type Module struct {
 
 	bgImgCache           terminalBGImageCache
 	broadcastMu          sync.RWMutex
+	historyStoreMu       sync.Mutex
+	historyAllowed       atomic.Bool
+	historySeedEnabled   atomic.Bool
+	historyReloadEnv     atomic.Bool
 	readOnlyToastAt      time.Time
 	lastSessionPersistAt time.Time
 	sessionPersisting    atomic.Bool
+	sessionSaveMu        sync.Mutex
+	sessionSaveSeq       atomic.Uint64
 	previewBackup        *terminalAppearancePreviewBackup
 
 	// Scoped fine-grained reactive revision signals (MyGo 1.0 retained-mode reactivity).
@@ -103,20 +110,21 @@ type terminalAppearancePreviewBackup struct {
 }
 
 var (
-	_ host.Feature                     = (*Module)(nil)
-	_ host.OverlayProvider             = (*Module)(nil)
-	_ host.LifecycleHook               = (*Module)(nil)
-	_ host.BackgroundTicker            = (*Module)(nil)
-	_ host.TickNeedChecker             = (*Module)(nil)
-	_ host.CommandProvider             = (*Module)(nil)
-	_ host.ShortcutProvider            = (*Module)(nil)
-	_ host.RouteReceiver               = (*Module)(nil)
-	_ host.DemoLoader                  = (*Module)(nil)
-	_ host.AwakeActivityProvider       = (*Module)(nil)
-	_ host.TerminalPort                = (*Module)(nil)
-	_ host.TerminalControlPort         = (*Module)(nil)
-	_ host.TerminalAppearancePort      = (*Module)(nil)
-	_ host.TerminalCommandDispatchPort = (*Module)(nil)
+	_ host.Feature                      = (*Module)(nil)
+	_ host.OverlayProvider              = (*Module)(nil)
+	_ host.LifecycleHook                = (*Module)(nil)
+	_ host.BackgroundTicker             = (*Module)(nil)
+	_ host.TickNeedChecker              = (*Module)(nil)
+	_ host.CommandProvider              = (*Module)(nil)
+	_ host.ShortcutProvider             = (*Module)(nil)
+	_ host.RouteReceiver                = (*Module)(nil)
+	_ host.DemoLoader                   = (*Module)(nil)
+	_ host.AwakeActivityProvider        = (*Module)(nil)
+	_ host.TerminalPort                 = (*Module)(nil)
+	_ host.TerminalControlPort          = (*Module)(nil)
+	_ host.TerminalAppearancePort       = (*Module)(nil)
+	_ host.TerminalCommandDispatchPort  = (*Module)(nil)
+	_ host.ProjectTerminalOccupancyPort = (*Module)(nil)
 )
 
 // New 创建独立的终端指挥塔垂直业务积木实例。
@@ -169,6 +177,7 @@ func (m *Module) Init(h host.HostContext) error {
 		m.stopCh = make(chan struct{})
 	}
 	m.initTerminalWorkspace()
+	m.refreshHistoryPolicy()
 	m.registerSaveParticipants()
 
 	if h != nil {
@@ -176,6 +185,7 @@ func (m *Module) Init(h host.HostContext) error {
 		host.ProvideService[host.TerminalPort](h, m)
 		host.ProvideService[host.TerminalAppearancePort](h, m)
 		host.ProvideService[host.TerminalCommandDispatchPort](h, m)
+		host.ProvideService[host.ProjectTerminalOccupancyPort](h, m)
 		m.captureAppliedAppearanceFingerprints()
 
 		if bus := h.Events(); bus != nil {
@@ -196,6 +206,11 @@ func (m *Module) Init(h host.HostContext) error {
 				m.RefreshDemoLocalizedData()
 			})
 			m.unsubConfig = uistore.Subscribe(bus, func(ev host.ConfigChangedEvent) {
+				m.refreshHistoryPolicy()
+				if ev.Reason == "privacy_mask" {
+					m.bumpAllTerminalViews()
+					return
+				}
 				m.syncAppearanceOnConfigChange(ev.Reason)
 			})
 		}
@@ -212,6 +227,17 @@ func (m *Module) Init(h host.HostContext) error {
 }
 
 // RegisterOverlays 向宿主统一浮层栈注册终端外观抽屉、配色导入、任务启动/批量拆需求、项目分组、常驻服务、归档回看与高危确认弹窗。
+func (m *Module) privacyMask() bool {
+	return host.PrivacyMaskEnabled(m.host)
+}
+
+func (m *Module) maskPath(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskPath(raw)
+}
+
 func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 	if stack == nil {
 		return
@@ -434,6 +460,23 @@ func (m *Module) RegisterOverlays(stack *uistore.OverlayStack[uikit.Palette]) {
 		},
 		Render: m.renderSaveSnippetModal,
 	})
+	stack.Register(host.OverlaySpec{
+		ID:    "terminal.command_history_modal",
+		Kind:  uistore.OverlayModal,
+		Order: 45,
+		IsOpen: func() bool {
+			_ = m.modalRev.Get()
+			return m.ws.CommandHistory.Open
+		},
+		OnEscape: func() bool {
+			if !m.ws.CommandHistory.Open {
+				return false
+			}
+			m.CloseCommandHistoryModal()
+			return true
+		},
+		Render: m.renderCommandHistoryModal,
+	})
 }
 
 // Render 渲染原生 GPU 终端指挥塔主视图。
@@ -457,11 +500,26 @@ func (m *Module) OnEnter() {
 // OnLeave 切出终端模块时保留全部运行中的 PTY 会话与分屏布局。
 func (m *Module) OnLeave() {}
 
+func (m *Module) RunningTerminalCount() int {
+	live := make(map[*terminalPane]struct{})
+	for _, s := range m.allManagedTerminalSessions() {
+		if s == nil {
+			continue
+		}
+		for _, p := range s.Panes {
+			if p != nil && p.Running && !p.Exited {
+				live[p] = struct{}{}
+			}
+		}
+	}
+	return len(live)
+}
+
 // BeforeQuit 退出前采集未归档次抛对话快照、同步落盘终端会话持久化布局与滚动缓冲，并冲刷项目分组与归档落盘队列；失败时返回 QuitBlocker 允许重试或显式放弃。
 func (m *Module) BeforeQuit(sessionEnding bool) *host.QuitBlocker {
-	_ = m.saveTerminalSessionStateSync()
+	saveErr := m.saveTerminalSessionStateSync()
 	m.prepareTerminalQuitArchives()
-	err := m.FlushTerminalCommanderSaves()
+	err := errors.Join(saveErr, m.FlushTerminalCommanderSaves())
 	if err == nil {
 		return nil
 	}
@@ -473,8 +531,10 @@ func (m *Module) BeforeQuit(sessionEnding bool) *host.QuitBlocker {
 		ModuleID:   host.ModuleTerminal,
 		Reason:     err.Error(),
 		HasUnsaved: true,
-		RetrySave:  m.RetryLatestTerminalCommanderSaves,
-		Discard:    m.DiscardTerminalCommanderSaves,
+		RetrySave: func() error {
+			return errors.Join(m.saveTerminalSessionStateSync(), m.RetryLatestTerminalCommanderSaves())
+		},
+		Discard: m.DiscardTerminalCommanderSaves,
 	}
 }
 
@@ -493,17 +553,34 @@ func (m *Module) Shutdown(_ context.Context) error {
 
 	var flushErr error
 	if !m.quitDiscarded {
-		_ = m.saveTerminalSessionStateSync()
+		if err := m.saveTerminalSessionStateSync(); err != nil && flushErr == nil {
+			flushErr = err
+		}
 		m.prepareTerminalQuitArchives()
-		flushErr = m.FlushTerminalCommanderSaves()
+		if err := m.FlushTerminalCommanderSaves(); err != nil && flushErr == nil {
+			flushErr = err
+		}
 	}
 	// 归档已在退出检查阶段落盘或被用户明确放弃，销毁阶段不得再次触发保存
 	for _, sess := range m.ws.Sessions {
 		if sess != nil {
 			sess.Archived = true
+			for _, p := range sess.Panes {
+				p.cleanupActiveSeedFile()
+			}
+		}
+	}
+	for _, tw := range m.ws.TearOutWindows {
+		if tw != nil && tw.Session != nil {
+			for _, p := range tw.Session.Panes {
+				p.cleanupActiveSeedFile()
+			}
 		}
 	}
 	m.closeAllTerminals()
+	if td := m.terminalShellTempDir(); td != "" {
+		termkit.PruneHistorySeedFiles(td)
+	}
 	return flushErr
 }
 
@@ -875,6 +952,23 @@ func (m *Module) Commands() []host.CommandAction {
 			Priority:            82,
 			Execute: func() {
 				m.ToggleQuakeTerminal()
+			},
+		},
+		{
+			ID:                  "terminal.command_history",
+			Category:            "action",
+			Title:               i18n.T("t_term_hist_title"),
+			Subtitle:            "Ctrl+Shift+H",
+			Badge:               i18n.T("t_nav_module_terminal"),
+			Keywords:            "terminal command history search recent window directory",
+			LanguageNeutralName: "Terminal: Search Command History",
+			Icon:                uikit.IconHistory,
+			Priority:            81,
+			Execute: func() {
+				if m.host != nil && m.host.ActiveModule() != host.ModuleTerminal {
+					m.host.Navigate(host.ModuleTerminal, nil)
+				}
+				m.OpenCommandHistoryModal(nil, nil)
 			},
 		},
 		{

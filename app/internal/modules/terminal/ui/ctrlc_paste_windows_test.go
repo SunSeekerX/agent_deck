@@ -5,6 +5,7 @@ package ui
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"io"
 	"os"
 	"os/exec"
@@ -20,6 +21,7 @@ import (
 	"agent_deck/internal/drivers/terminal/native"
 	termtheme "agent_deck/internal/drivers/terminal/theme"
 	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"golang.org/x/sys/windows"
 )
@@ -580,4 +582,203 @@ function global:prompt { 'PASTE_PROMPT> ' }
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("PowerShell did not accept the pasted payload: %s", pane.OutputPreview.Text())
+}
+
+func TestTerminalOnPastePreservesKittyMultiFormatFiles(t *testing.T) {
+	h := newStubHost(false)
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatal(err)
+	}
+
+	conn := &kittyProbeConn{
+		rx:     make(chan []byte, 4),
+		closed: make(chan struct{}),
+	}
+	term, err := terminal.New(terminal.Options{Conn: conn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer term.Close()
+
+	conn.rx <- []byte("\x1b[?5522hREADY")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(term.Text(), "READY") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	conn.TakeSent()
+
+	samplePath := `D:\code\ssx\agent_deck\docs`
+	fd, err := transfer.FileData(samplePath)
+	if err != nil {
+		t.Fatalf("transfer.FileData: %v", err)
+	}
+	flBytes, err := fd.Read(transfer.FileList)
+	if err != nil {
+		t.Fatalf("read FileList: %v", err)
+	}
+	uriBytes, err := fd.Read(transfer.URIList)
+	if err != nil {
+		t.Fatalf("read URIList: %v", err)
+	}
+	// Include a trailing newline in Text to also verify TrimPaste does not downgrade Kitty multi-format data.
+	dualData := transfer.New(transfer.NewItem(
+		transfer.Bytes(transfer.FileList, flBytes),
+		transfer.Bytes(transfer.URIList, uriBytes),
+		transfer.Bytes(transfer.Text, []byte(samplePath+"\n")),
+	))
+
+	pane := &terminalPane{
+		ID:   "pane-term-kitty",
+		Term: term,
+		Spec: termkit.LaunchSpec{IsWSL: true},
+	}
+	pane.kittyPasteMode.Store(true)
+	if m.handleTerminalOnPaste("sess-term-kitty", pane, dualData) {
+		t.Fatal("expected handleTerminalOnPaste to return false in Kitty 5522 mode so text/uri-list is preserved")
+	}
+
+	term.PasteData(dualData)
+	deadline = time.Now().Add(time.Second)
+	var offer string
+	for time.Now().Before(deadline) {
+		if s := conn.TakeSent(); s != "" {
+			offer += s
+			if strings.Contains(offer, "status=DONE") {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	marker := "mime=Lg==:"
+	idx := strings.Index(offer, marker)
+	if idx < 0 {
+		t.Fatalf("expected Kitty 5522 mime list frame in %q", offer)
+	}
+	rest := offer[idx+len(marker):]
+	semi := strings.IndexByte(rest, ';')
+	st := strings.Index(rest[semi+1:], "\x1b\\")
+	if semi < 0 || st < 0 {
+		t.Fatalf("malformed Kitty 5522 DATA frame in %q", offer)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(rest[semi+1 : semi+1+st])
+	if err != nil {
+		t.Fatalf("decode Kitty 5522 mime list: %v", err)
+	}
+	if !strings.Contains(string(decoded), "text/uri-list") || !strings.Contains(string(decoded), "text/plain") {
+		t.Fatalf("expected Kitty 5522 paste offer to include text/uri-list and text/plain, decoded=%q raw=%q", string(decoded), offer)
+	}
+
+	// Non-Kitty WSL mode still converts dual-format D:\... -> /mnt/d/...
+	conn.rx <- []byte("\x1b[?5522lDONE")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(term.Text(), "DONE") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	conn.TakeSent()
+	pane.kittyPasteMode.Store(false)
+	if !m.handleTerminalOnPaste("sess-term-kitty", pane, dualData) {
+		t.Fatal("expected handleTerminalOnPaste to intercept dual-format file path when Kitty mode is off")
+	}
+	deadline = time.Now().Add(time.Second)
+	var pasted string
+	for time.Now().Before(deadline) {
+		if s := conn.TakeSent(); s != "" {
+			pasted += s
+			if strings.Contains(pasted, "/mnt/d/code/ssx/agent_deck/docs") {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(pasted, "/mnt/d/code/ssx/agent_deck/docs") {
+		t.Fatalf("expected WSL path paste '/mnt/d/code/ssx/agent_deck/docs', got %q", pasted)
+	}
+}
+
+func TestTerminalKittyPasteConfirmationKeepsClipboardSnapshot(t *testing.T) {
+	m, h := newIsolatedTerminalModule(t, false)
+	defer func() { _ = m.Shutdown(context.Background()) }()
+	h.cfg.Terminal.MultiLinePasteWarn = "always"
+	conn := &kittyProbeConn{rx: make(chan []byte, 4), closed: make(chan struct{})}
+	term, err := terminal.New(terminal.Options{Conn: conn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer term.Close()
+	conn.rx <- []byte("\x1b[?5522hREADY")
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(term.Text(), "READY") && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !strings.Contains(term.Text(), "READY") {
+		t.Fatal("terminal was not ready")
+	}
+	conn.TakeSent()
+	pane := &terminalPane{ID: "confirmed-pane", Term: term}
+	pane.kittyPasteMode.Store(true)
+	sess := &terminalSession{ID: "confirmed-session", ActivePaneID: pane.ID, Root: termkit.NewLeaf(pane.ID), Panes: map[string]*terminalPane{pane.ID: pane}}
+	m.ws.Sessions = append(m.ws.Sessions, sess)
+	files, err := transfer.FileData(`D:\docs\one.txt`, `D:\docs\two.txt`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := append(files.Items(), transfer.NewItem(transfer.Bytes(transfer.Text, []byte("D:\\docs\\one.txt\nD:\\docs\\two.txt"))))
+	data := transfer.New(items...)
+	if !m.handleTerminalOnPaste(sess.ID, pane, data) || !m.ws.PasteConfirm.Open {
+		t.Fatal("expected multiline confirmation")
+	}
+	if paths, err := m.ws.PasteConfirm.ClipboardData.Files(); err != nil || len(paths) != 2 {
+		t.Fatalf("confirmation lost its file list: %v, %v", paths, err)
+	}
+	m.confirmPasteModal(false)
+	if m.ws.PasteConfirm.Open || len(m.ws.PasteConfirm.ClipboardData.Formats()) > 0 {
+		t.Fatal("confirmation retained its clipboard snapshot")
+	}
+	var offer string
+	deadline = time.Now().Add(2 * time.Second)
+	for !strings.Contains(offer, "status=DONE") && time.Now().Before(deadline) {
+		offer += conn.TakeSent()
+		time.Sleep(5 * time.Millisecond)
+	}
+	_, frame, ok := strings.Cut(offer, "mime=Lg==:")
+	if !ok {
+		t.Fatalf("missing Kitty MIME offer: %q", offer)
+	}
+	_, payload, ok := strings.Cut(frame, ";")
+	encoded, _, done := strings.Cut(payload, "\x1b\\")
+	mimes, err := base64.StdEncoding.DecodeString(encoded)
+	if !ok || !done || err != nil || !strings.Contains(string(mimes), "text/uri-list") || !strings.Contains(string(mimes), "text/plain") {
+		t.Fatalf("confirmation lost formats: %q, %v", mimes, err)
+	}
+	if !m.handleTerminalOnPaste(sess.ID, pane, data) {
+		t.Fatal("expected another confirmation")
+	}
+	m.closePasteConfirmModal()
+	if len(m.ws.PasteConfirm.ClipboardData.Formats()) > 0 {
+		t.Fatal("cancellation retained its clipboard snapshot")
+	}
+	if !m.handleTerminalOnPaste(sess.ID, pane, data) {
+		t.Fatal("expected single-line paste confirmation")
+	}
+	m.confirmPasteModal(true)
+	offer = ""
+	deadline = time.Now().Add(2 * time.Second)
+	for !strings.Contains(offer, "status=DONE") && time.Now().Before(deadline) {
+		offer += conn.TakeSent()
+		time.Sleep(5 * time.Millisecond)
+	}
+	_, frame, ok = strings.Cut(offer, "mime=Lg==:")
+	_, payload, _ = strings.Cut(frame, ";")
+	encoded, _, done = strings.Cut(payload, "\x1b\\")
+	mimes, err = base64.StdEncoding.DecodeString(encoded)
+	if !ok || !done || err != nil || strings.Contains(string(mimes), "text/uri-list") || !strings.Contains(string(mimes), "text/plain") {
+		t.Fatalf("explicit single-line paste must send text only: %q, %v", mimes, err)
+	}
 }

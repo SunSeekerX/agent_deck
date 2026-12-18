@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -18,18 +19,20 @@ import (
 	"agent_deck/internal/drivers/sysnet"
 	"agent_deck/internal/kit/i18n"
 	"agent_deck/internal/kit/netproxy"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 	"agent_deck/internal/modules/network"
 	"github.com/egoist/mygo/ui"
 )
 
 const (
-	netTabDiag  = 0
-	netTabMap   = 1
-	netTabSpeed = 2
-	netTabPorts = 3
-	netTabHosts = 4
-	netTabTools = 5
+	netTabDiag    = 0
+	netTabMap     = 1
+	netTabSpeed   = 2
+	netTabPorts   = 3
+	netTabHosts   = 4
+	netTabTools   = 5
+	netTabIPAudit = 6
 )
 
 type netSummaryCacheKey struct {
@@ -59,7 +62,7 @@ type netFilteredCacheKey struct {
 type Module struct {
 	host host.HostContext
 
-	// 顶部子页签：0=连通性诊断, 1=链路地图, 2=带宽测速, 3=端口与进程, 4=Hosts方案, 5=系统代理与工具箱
+	// 顶部子页签：0=连通性诊断, 1=链路地图, 2=带宽测速, 3=端口与进程, 4=Hosts方案, 5=系统代理与工具箱, 6=IP送中体检
 	netTab int
 
 	// 连通性诊断状态
@@ -70,16 +73,20 @@ type Module struct {
 	netCustomURL      string
 	netCustomResult   *netcheck.ProbeResult
 	netCustomRunning  bool
+	netCustomSeq      uint64
 	netRunning        bool
 	netDone           int
 	netTotal          int
 	netCurrentLabel   string
 	netRunSeq         uint64
+	netTargetProbes   uistore.KeyedLatestRunner[string]
 	netLiveChecked    bool
 	netSnapshotCached bool
 	netSnapshotAt     time.Time
 	netReport         netcheck.CheckReport
 	netReportRev      uistore.Revision
+	netResultIdxRev   uint64
+	netResultIdx      map[string]int
 	netSummaryMemo    uistore.Memo[netSummaryCacheKey, netcheck.CheckSummary]
 	netFilteredMemo   uistore.Memo[netFilteredCacheKey, []netcheck.ProbeResult]
 	netAgentResults   map[string]netcheck.ProbeResult
@@ -100,7 +107,23 @@ type Module struct {
 	// 系统网络工具状态（端口进程 / Hosts / WinINet代理 / DNS / TCPing / TLS / 网卡）
 	sysNetUI *sysNetUIState
 
+	// IP 送中识别与批量归属体检状态
+	ipAuditUI           *ipAuditUIState
+	ipAuditBatchRunner  func(context.Context, []netcheck.IPAuditInput, netcheck.IPAuditOptions, func(netcheck.IPAuditProgress)) []netcheck.IPAuditResult
+	ipAuditSingleRunner func(context.Context, netcheck.IPAuditInput, netcheck.IPAuditOptions) netcheck.IPAuditResult
+
+	// 自动代理模式最新观测快照（仅在交互动作或后台回调刷新，Render 零系统调用）
+	autoProxyKnown        bool
+	autoProxyNeedsRecheck bool
+	lastAutoProxy         string
+	autoProxyKey       string
+	autoObservationSeq atomic.Uint64
+	autoAppliedSeq     uint64
+	netExitKey         string
+	autoProxyResolver  func() (proxyURL, source, noProxy, sysOverride string, err error)
+
 	// 跨线程只读原子节拍守卫状态（供后台定时器协程安全调用 NeedsUITick 实现静置 0Hz 唤醒）
+	enterSeq              atomic.Uint64
 	tickDemo              atomic.Bool
 	tickActiveNetwork     atomic.Bool
 	tickNetTab            atomic.Int32
@@ -110,19 +133,22 @@ type Module struct {
 	tickMapLiveLastNano   atomic.Int64
 	tickPortsPerfReady    atomic.Bool
 	tickPortsPerfLastNano atomic.Int64
+	tickNeedFast          atomic.Bool
 
 	// MyGo 1.0 细粒度响应式子域修订号（严格替代粗粒度全局 UIRev）
-	tabRev    uikit.Rev
-	probeRev  uikit.Rev
-	speedRev  uikit.Rev
-	mapRev    uikit.Rev
-	sysnetRev uikit.Rev
+	tabRev     uikit.Rev
+	probeRev   uikit.Rev
+	speedRev   uikit.Rev
+	mapRev     uikit.Rev
+	sysnetRev  uikit.Rev
+	ipAuditRev uikit.Rev
 
-	// 站点图标异步就绪版本号（供诊断列表语义键感知图标加载完成）
-	netFaviconVer uint64
+	// 只通知使用同一图标的可见行。
+	readyFavicons *ui.Set[uikit.SiteFaviconRequest]
 
 	// 事件总线退订句柄
-	unsubLocale func()
+	unsubLocale    func()
+	unsubIPPrivacy func()
 }
 
 func (m *Module) bumpAllRevs() {
@@ -131,6 +157,7 @@ func (m *Module) bumpAllRevs() {
 	m.speedRev.Bump()
 	m.mapRev.Bump()
 	m.sysnetRev.Bump()
+	m.ipAuditRev.Bump()
 }
 
 var (
@@ -171,7 +198,8 @@ func (m *Module) Meta() host.ModuleMeta {
 		ShortcutHint: "Ctrl+Shift+N",
 		Loading: func() bool {
 			mapBusy := m.mapWS != nil && (m.mapWS.TraceRunning || m.mapWS.ExitAuditRunning)
-			return m.netRunning || m.speedWS.Running || mapBusy
+			ipBusy := m.ipAuditUI != nil && (m.ipAuditUI.Running || m.ipAuditUI.hasActiveSingles())
+			return m.netRunning || m.speedWS.Running || mapBusy || ipBusy
 		},
 		AccentDot: func() bool {
 			return m.netReport.Summary.Total > 0 && m.netReport.Summary.Pending == 0 && m.netReport.Summary.Failed == 0
@@ -205,6 +233,14 @@ func (m *Module) Init(h host.HostContext) error {
 		host.ProvideService[host.NetworkProbePort](h, m)
 		m.ensureSysNetUI()
 		m.ensureRouteMapUI()
+		lastPrivacy := m.privacyMask()
+		m.unsubIPPrivacy = uistore.Subscribe(h.Events(), func(ev host.ConfigChangedEvent) {
+			curPrivacy := m.privacyMask()
+			if curPrivacy && m.ipAuditUI.clearImportedInput() || curPrivacy != lastPrivacy || ev.Reason == "privacy_mask" {
+				lastPrivacy = curPrivacy
+				m.bumpAllRevs()
+			}
+		})
 		m.unsubLocale = uistore.Subscribe(h.Events(), func(_ host.LocaleChangedEvent) {
 			if m.isDemo() {
 				m.RefreshDemoLocalizedData()
@@ -235,30 +271,60 @@ func (m *Module) Render(p uikit.Palette) {
 }
 
 // OnEnter 在切入本模块时按需触发实时网络探测或懒加载当前子页签数据。
+// 真实桌面环境下避让 140ms 切页淡入动效后再启动后台代理观测与探测，消除切入瞬间的首帧掉帧感。
 func (m *Module) OnEnter() {
+	if m.host != nil && !m.isNetworkVisible() {
+		m.tickActiveNetwork.Store(false)
+		return
+	}
 	m.tickActiveNetwork.Store(true)
-	m.EnsureChecked()
-	m.EnsureExitAuditLoaded(false)
-	switch m.netTab {
-	case netTabMap:
-		ms := m.ensureRouteMapUI()
-		if ms.Mode == mapModeTopology {
-			m.EnsureTopoGeoEnriched(false)
-		} else if ms.Mode == mapModeConnections {
-			m.RefreshLiveConnectionsAsync(false)
+	seq := m.enterSeq.Add(1)
+	startWork := func() {
+		if m.netMode == netcheck.ProxyAuto {
+			m.refreshAutoProxySnapshotAsync()
+			m.flushAutoProxyRecheck()
 		}
-	case netTabPorts:
-		m.ensureSysNetPortsLoaded(false)
-	case netTabHosts:
-		m.ensureSysNetHostsLoaded(false)
-	case netTabTools:
-		m.ensureSysNetToolsLoaded(false)
+		m.EnsureChecked()
+		m.EnsureExitAuditLoaded(false)
+		switch m.netTab {
+		case netTabMap:
+			ms := m.ensureRouteMapUI()
+			if ms.Mode == mapModeTopology {
+				m.EnsureTopoGeoEnriched(false)
+			} else if ms.Mode == mapModeConnections {
+				m.RefreshLiveConnectionsAsync(false)
+			}
+		case netTabPorts:
+			m.ensureSysNetPortsLoaded(false)
+		case netTabHosts:
+			m.ensureSysNetHostsLoaded(false)
+		case netTabTools:
+			m.ensureSysNetToolsLoaded(false)
+		}
+		m.syncTickNeedFlags()
+	}
+	if m.disableDesktop() || m.isDemo() {
+		startWork()
+		return
 	}
 	m.syncTickNeedFlags()
+	time.AfterFunc(160*time.Millisecond, func() {
+		if m.enterSeq.Load() != seq || !m.tickActiveNetwork.Load() {
+			return
+		}
+		m.updateUI(func() {
+			if m.enterSeq.Load() != seq || !m.tickActiveNetwork.Load() || (m.host != nil && !m.isNetworkVisible()) {
+				uikit.MarkScopedUpdate()
+				return
+			}
+			startWork()
+		})
+	})
 }
 
 // OnLeave 在切出本模块时回写 Hosts 编辑器草稿，并立即停止持续追踪/MTR 与实时外连后台采样。
 func (m *Module) OnLeave() {
+	m.enterSeq.Add(1)
 	m.tickActiveNetwork.Store(false)
 	m.stopRouteMapBackgroundWork()
 	if m.sysNetUI != nil {
@@ -272,13 +338,19 @@ func (m *Module) BeforeQuit(_ bool) *host.QuitBlocker {
 	return nil
 }
 
-// Shutdown 有序取消全部在途网络探测、链路追踪、带宽测速与系统网络后台任务并退订总线事件。
+// Shutdown 有序取消全部在途网络探测、链路追踪、带宽测速、IP 体检与系统网络后台任务并退订总线事件。
 func (m *Module) Shutdown(_ context.Context) error {
 	m.tickActiveNetwork.Store(false)
-	m.CancelNetworkCheck()
+	m.enterSeq.Add(1)
+	m.cancelDiagnosticContext()
 	m.cancelRouteMapRunners()
 	m.CancelSpeedTest()
+	m.cancelIPAuditRunners()
 	m.cancelSysNetRunners()
+	if m.unsubIPPrivacy != nil {
+		m.unsubIPPrivacy()
+		m.unsubIPPrivacy = nil
+	}
 	if m.unsubLocale != nil {
 		m.unsubLocale()
 		m.unsubLocale = nil
@@ -287,21 +359,28 @@ func (m *Module) Shutdown(_ context.Context) error {
 	return nil
 }
 
+func (m *Module) isNetworkVisible() bool {
+	return m.host != nil && m.host.ActiveModule() == host.ModuleNetwork && m.cfg().NormalizedSidebarMode() != "workspace"
+}
+
 // syncTickNeedFlags 将 UI 线程状态同步到并发安全的原子标志，供后台定时协程调用 NeedsUITick 时零锁无竞态判定。
 func (m *Module) syncTickNeedFlags() {
 	if m == nil {
 		return
 	}
-	m.tickDemo.Store(m.isDemo())
+	demo := m.isDemo()
+	m.tickDemo.Store(demo)
+	activeNet := m.tickActiveNetwork.Load()
 	if m.host != nil {
-		m.tickActiveNetwork.Store(m.host.ActiveModule() == host.ModuleNetwork)
+		activeNet = m.isNetworkVisible()
+		m.tickActiveNetwork.Store(activeNet)
 	}
 	m.tickNetTab.Store(int32(m.netTab))
 
 	ms := m.mapWS
 	st := m.sysNetUI
-	activeProbe := m.netRunning || m.netCustomRunning || m.speedWS.Running
-	if ms != nil && (ms.TraceRunning || ms.ExitAuditRunning) {
+	activeProbe := m.netCustomRunning || m.speedWS.Running
+	if ms != nil && ms.TraceRunning {
 		activeProbe = true
 	}
 	if st != nil && (st.PingRunning || st.TraceRunning || st.TCPingRunning) {
@@ -326,6 +405,15 @@ func (m *Module) syncTickNeedFlags() {
 		m.tickPortsPerfLastNano.Store(st.LastPerfRefresh.UnixNano())
 	} else {
 		m.tickPortsPerfLastNano.Store(0)
+	}
+
+	needFast := !demo && activeNet && (activeProbe || mapAnimActive ||
+		(m.netTab == netTabMap && mapLiveAuto) ||
+		(m.netTab == netTabPorts && portsReady))
+	if wasFast := m.tickNeedFast.Swap(needFast); !wasFast && needFast {
+		if w, ok := m.host.(interface{ WakeScheduler() }); ok {
+			w.WakeScheduler()
+		}
 	}
 }
 
@@ -357,6 +445,23 @@ func (m *Module) NeedsUITick(now time.Time, _ uint64) bool {
 	default:
 		return false
 	}
+}
+
+// probeResultByID 按目标 ID O(1) 检索当前最新探测结果（随 netReportRev 惰性重建哈希索引），供虚拟化列表单行增量刷新复用。
+func (m *Module) probeResultByID(id string) (netcheck.ProbeResult, bool) {
+	rev := m.netReportRev.Value()
+	if m.netResultIdx == nil || m.netResultIdxRev != rev || len(m.netResultIdx) != len(m.netReport.Results) {
+		idx := make(map[string]int, len(m.netReport.Results))
+		for i, r := range m.netReport.Results {
+			idx[r.Target.ID] = i
+		}
+		m.netResultIdx = idx
+		m.netResultIdxRev = rev
+	}
+	if i, ok := m.netResultIdx[id]; ok && i >= 0 && i < len(m.netReport.Results) && m.netReport.Results[i].Target.ID == id {
+		return m.netReport.Results[i], true
+	}
+	return netcheck.ProbeResult{}, false
 }
 
 // localizedReportSummary 按 (report revision + summary metrics + locale) 缓存 LocalizedSummary，避免每帧全量重算。
@@ -450,10 +555,11 @@ func (m *Module) filteredOrderedResults(rep netcheck.CheckReport, q string) []ne
 // OnTick 在「端口与进程」页签活跃时低频刷新本机遥测，或在「链路地图-本机实时连接」活跃时每 3 秒增量刷新外连。
 func (m *Module) OnTick(now time.Time, _ int) {
 	defer m.syncTickNeedFlags()
+	uikit.MarkScopedUpdate()
 	if m.host == nil || m.isDemo() {
 		return
 	}
-	if m.host.ActiveModule() != host.ModuleNetwork {
+	if !m.isNetworkVisible() {
 		return
 	}
 	switch m.netTab {
@@ -478,11 +584,11 @@ func (m *Module) OnTick(now time.Time, _ int) {
 	}
 }
 
-// OnNavigate 接收跨模块路由参数（支持子页签整数索引 0..5 或语义名称）。
+// OnNavigate 接收跨模块路由参数（支持子页签整数索引 0..6 或语义名称）。
 func (m *Module) OnNavigate(payload any) {
 	switch v := payload.(type) {
 	case int:
-		if v >= netTabDiag && v <= netTabTools {
+		if v >= netTabDiag && v <= netTabIPAudit {
 			m.setActiveTab(v)
 		}
 	case string:
@@ -503,11 +609,19 @@ func (m *Module) OnNavigate(payload any) {
 			m.setActiveTab(netTabHosts)
 		case "tools", "proxy", "5":
 			m.setActiveTab(netTabTools)
+		case "ip", "ip_audit", "cn_send", "cnsend", "6":
+			m.setActiveTab(netTabIPAudit)
 		}
 	}
 }
 
-func (m *Module) setActiveTab(tab int) {
+func (m *Module) setActiveTab(tab int) *netcheck.AutoProxySnapshot {
+	var auto *netcheck.AutoProxySnapshot
+	if tab == netTabIPAudit {
+		auto = m.refreshAutoProxySnapshot()
+	} else if m.netMode == netcheck.ProxyAuto && (tab == netTabDiag || tab == netTabMap) {
+		m.refreshAutoProxySnapshotAsync()
+	}
 	prevTab := m.netTab
 	if prevTab == netTabMap && tab != netTabMap {
 		m.stopRouteMapBackgroundWork()
@@ -535,6 +649,7 @@ func (m *Module) setActiveTab(tab int) {
 	}
 	m.syncTickNeedFlags()
 	m.tabRev.Bump()
+	return auto
 }
 
 // Commands 向全局命令面板贡献网络诊断、测速与系统网络工具快捷命令。
@@ -555,6 +670,20 @@ func (m *Module) Commands() []host.CommandAction {
 				m.setActiveTab(netTabDiag)
 				m.navigateSelf()
 				m.RunNetworkCheckAsync(false, true)
+			},
+		},
+		{
+			ID:       "network.ip_audit",
+			Category: cat,
+			Title:    i18n.T("t_network_tab_ip_audit"),
+			Subtitle: i18n.T("t_netip_cmd_subtitle"),
+			Badge:    badge,
+			Keywords: "ip audit cn send google youtube region geoip rir rdap batch proxy",
+			Icon:     uikit.IconShield,
+			Priority: 69,
+			Execute: func() {
+				m.setActiveTab(netTabIPAudit)
+				m.navigateSelf()
 			},
 		},
 		{
@@ -690,10 +819,11 @@ func (m *Module) Commands() []host.CommandAction {
 	}
 }
 
-// LoadDemoData 载入覆盖连通性诊断、全球链路地图、带宽测速与系统网络工具的演示数据。
+// LoadDemoData 载入覆盖连通性诊断、IP 体检、全球链路地图、带宽测速与系统网络工具的演示数据。
 func (m *Module) LoadDemoData() {
 	m.seedDemoNetwork()
 	m.seedDemoRouteMap()
+	m.seedDemoIPAudit()
 	m.seedDemoSpeedTest()
 	st := m.ensureSysNetUI()
 	m.seedDemoSysNetPorts(st)
@@ -703,10 +833,11 @@ func (m *Module) LoadDemoData() {
 	m.bumpAllRevs()
 }
 
-// RefreshDemoLocalizedData 在语言热切换时重新本地化演示模式的网络诊断、链路地图与测速文案。
+// RefreshDemoLocalizedData 在语言热切换时重新本地化演示模式的网络诊断、IP 体检、链路地图与测速文案。
 func (m *Module) RefreshDemoLocalizedData() {
 	m.seedDemoNetwork()
 	m.seedDemoRouteMap()
+	m.seedDemoIPAudit()
 	m.seedDemoSpeedTest()
 	m.publishProbeUpdated()
 	m.bumpAllRevs()
@@ -818,6 +949,67 @@ func (m *Module) privacyMask() bool {
 	return m.cfg().PrivacyMask
 }
 
+func (m *Module) togglePrivacyMask() {
+	host.TogglePrivacyMask(m.host)
+}
+
+func (m *Module) maskPath(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskPath(raw)
+}
+
+func (m *Module) maskIP(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskIP(raw)
+}
+
+func (m *Module) maskCIDR(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	if ip, prefix, ok := strings.Cut(strings.TrimSpace(raw), "/"); ok {
+		return privacy.MaskIP(ip) + "/" + prefix
+	}
+	return privacy.MaskIP(raw)
+}
+
+func (m *Module) maskMAC(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	s := strings.TrimSpace(raw)
+	if len(s) < 8 {
+		return privacy.MaskPlaceholder
+	}
+	sep := ":"
+	if strings.Contains(s, "-") {
+		sep = "-"
+	}
+	parts := strings.Split(s, sep)
+	if len(parts) == 6 {
+		return parts[0] + sep + parts[1] + sep + "**" + sep + "**" + sep + "**" + sep + parts[5]
+	}
+	return privacy.MaskPlaceholder
+}
+
+func (m *Module) maskEndpoint(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskEndpoint(raw)
+}
+
+func (m *Module) maskReportText(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskFreeText(privacy.MaskPath(netcheck.RedactTextForSnapshot(raw)))
+}
+
 func (m *Module) updateUI(fn func()) {
 	if fn == nil {
 		return
@@ -876,13 +1068,94 @@ func (m *Module) copyTextToClipboard(label, value string) {
 	uikit.MarkScopedUpdate()
 }
 
+func normalizeProbeURLForPrivacy(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.Contains(s, "://") || strings.HasPrefix(s, "/") || strings.ContainsAny(s, " \t\\") {
+		return s, false
+	}
+	if strings.ContainsAny(s, "@/?#") {
+		return "https://" + s, true
+	}
+	return s, false
+}
+
+func isPrivateProbeURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if strings.ContainsAny(s, " \t\r\n\\@?#") {
+		return true
+	}
+	norm, _ := normalizeProbeURLForPrivacy(s)
+	return privacy.IsPrivateEndpoint(norm)
+}
+
+func (m *Module) displayProbeURL(raw string) string {
+	if !m.privacyMask() {
+		return netcheck.RedactEmbeddedCredentials(raw)
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.ContainsAny(s, " \t\r\n\\") {
+		return privacy.MaskPlaceholder
+	}
+	sanitized := netcheck.RedactURLForSnapshot(s)
+	norm, added := normalizeProbeURLForPrivacy(sanitized)
+	masked := privacy.MaskEndpoint(norm)
+	if added {
+		masked = strings.TrimPrefix(masked, "https://")
+	}
+	if strings.Contains(masked, "://***") || masked == "***" {
+		return privacy.MaskPlaceholder
+	}
+	return masked
+}
+
+func (m *Module) displayTargetName(t netcheck.ProbeTarget) string {
+	name := networkTargetName(t)
+	if m.privacyMask() && t.Category == netcheck.CatCustom {
+		return m.displayProbeURL(name)
+	}
+	return name
+}
+
+func (m *Module) displayProbeErrorDetail(res netcheck.ProbeResult) string {
+	detail := netcheck.LocalizedResultErrorDetail(res)
+	if !m.privacyMask() || detail == "" {
+		return detail
+	}
+	if res.Target.Category == netcheck.CatCustom {
+		return firstNonEmpty(netcheck.LocalizedResultErrorKind(res), i18n.T("t_network_err_probe_failed"))
+	}
+	return privacy.MaskFreeText(netcheck.RedactTextForSnapshot(detail))
+}
+
+func (m *Module) displayInvalidProbeURLError(raw string, err error) string {
+	if !m.privacyMask() {
+		return i18n.FormatError(err)
+	}
+	var le *i18n.LocalizedError
+	if errors.As(err, &le) && le != nil && le.Code == "t_err_net_invalid_url" {
+		return i18n.Tf("t_err_net_invalid_url", i18n.Args{"url": privacy.MaskPlaceholder})
+	}
+	return privacy.MaskFreeText(netcheck.RedactTextForSnapshot(i18n.FormatError(err)))
+}
+
 func (m *Module) openExternalURL(title, rawURL string) {
 	uikit.MarkScopedUpdate()
-	if m.isDemo() {
-		m.toast(i18n.T("t_supported_toast_demo_mode"), title+": "+rawURL, "info")
+	if m.privacyMask() && isPrivateProbeURL(rawURL) {
+		m.toast(i18n.T("t_privacy_toast_on_title"), i18n.T("t_privacy_toast_on_desc"), "info")
 		return
 	}
-	if err := registry.OpenURL(rawURL); err != nil {
+	safeURL := netcheck.RedactEmbeddedCredentials(rawURL)
+	if m.isDemo() {
+		m.toast(i18n.T("t_supported_toast_demo_mode"), title+": "+m.displayProbeURL(safeURL), "info")
+		return
+	}
+	if err := registry.OpenURL(safeURL); err != nil {
 		m.toast(i18n.T("t_supported_toast_open_url_failed"), i18n.FormatError(err), "error")
 	}
 }
@@ -924,8 +1197,8 @@ func (m *Module) lookupOrQueueSiteFavicon(request uikit.SiteFaviconRequest) (ui.
 		},
 		OnLoaded: func() {
 			m.updateUI(func() {
-				m.netFaviconVer++
-				m.probeRev.Bump()
+				m.readyFavicons.Add(request)
+				uikit.MarkScopedUpdate()
 			})
 		},
 	})
@@ -940,7 +1213,14 @@ func (m *Module) renderNetTargetIcon(p uikit.Palette, target netcheck.ProbeTarge
 		AgentID:         target.AgentID,
 		AllowThirdParty: req.AllowThirdParty,
 	}
-	uikit.RenderNetTargetIcon(p, spec, boxSize, m.lookupOrQueueSiteFavicon)
+	if m.readyFavicons == nil {
+		m.readyFavicons = ui.NewSet[uikit.SiteFaviconRequest]()
+	}
+	ui.DynamicOn(func() bool {
+		return m.readyFavicons.Has(req)
+	}, func(bool) {
+		uikit.RenderNetTargetIcon(p, spec, boxSize, m.lookupOrQueueSiteFavicon)
+	})
 }
 
 func redactProxyForDisplay(raw string) string {

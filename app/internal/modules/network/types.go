@@ -89,17 +89,17 @@ type ProbeTarget struct {
 
 // ProbeResult 记录单次探测的分段耗时、状态码、解析 IP 与失败分类
 type ProbeResult struct {
-	Target      ProbeTarget `json:"target"`
-	Status      ProbeStatus `json:"status"`
-	Reachable   bool        `json:"reachable"`
-	StatusCode  int         `json:"statusCode,omitempty"`
-	StatusLabel string      `json:"statusLabel,omitempty"`
-	DNSms       int64       `json:"dnsMs,omitempty"`
-	TCPms       int64       `json:"tcpMs,omitempty"`
-	TLSms       int64       `json:"tlsMs,omitempty"`
-	TTFBms      int64       `json:"ttfbMs,omitempty"`
-	TotalMs     int64       `json:"totalMs,omitempty"`
-	ResolvedIP  string      `json:"resolvedIp,omitempty"`
+	Target          ProbeTarget       `json:"target"`
+	Status          ProbeStatus       `json:"status"`
+	Reachable       bool              `json:"reachable"`
+	StatusCode      int               `json:"statusCode,omitempty"`
+	StatusLabel     string            `json:"statusLabel,omitempty"`
+	DNSms           int64             `json:"dnsMs,omitempty"`
+	TCPms           int64             `json:"tcpMs,omitempty"`
+	TLSms           int64             `json:"tlsMs,omitempty"`
+	TTFBms          int64             `json:"ttfbMs,omitempty"`
+	TotalMs         int64             `json:"totalMs,omitempty"`
+	ResolvedIP      string            `json:"resolvedIp,omitempty"`
 	ErrorCode       string            `json:"errorCode,omitempty"`
 	ErrorKind       string            `json:"errorKind,omitempty"`
 	ErrorDetail     string            `json:"errorDetail,omitempty"`
@@ -107,16 +107,16 @@ type ProbeResult struct {
 	ErrorDetailArgs map[string]string `json:"errorDetailArgs,omitempty"`
 	ErrorCause      string            `json:"errorCause,omitempty"`
 	ViaProxy        string            `json:"viaProxy,omitempty"`
-	CheckedAt   time.Time   `json:"checkedAt"`
+	CheckedAt       time.Time         `json:"checkedAt"`
 }
 
 // ExitIPInfo 记录轻量探测到的国内外出口 IP 与地区概览
 type ExitIPInfo struct {
-	DomesticIP   string `json:"domesticIp,omitempty"`
-	DomesticLoc  string `json:"domesticLoc,omitempty"`
-	GlobalIP     string `json:"globalIp,omitempty"`
-	GlobalLoc    string `json:"globalLoc,omitempty"`
-	GlobalColo   string `json:"globalColo,omitempty"`
+	DomesticIP  string `json:"domesticIp,omitempty"`
+	DomesticLoc string `json:"domesticLoc,omitempty"`
+	GlobalIP    string `json:"globalIp,omitempty"`
+	GlobalLoc   string `json:"globalLoc,omitempty"`
+	GlobalColo  string `json:"globalColo,omitempty"`
 }
 
 // CategorySummary 汇总单个分组的连通率与平均耗时
@@ -157,6 +157,7 @@ type CheckReport struct {
 
 // Options 控制单次或批量网络检查行为
 type Options struct {
+	AutoProxy     *AutoProxySnapshot `json:"-"`
 	Mode          ProxyMode
 	CustomProxy   string
 	Timeout       time.Duration

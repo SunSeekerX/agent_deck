@@ -1,6 +1,7 @@
 import {
   Camera,
   Check,
+  ChevronDown,
   Cpu,
   Download,
   Eye,
@@ -9,6 +10,7 @@ import {
   Maximize2,
   Minimize2,
   MousePointerClick,
+  SlidersHorizontal,
   X,
   ZoomIn,
   ZoomOut,
@@ -30,10 +32,8 @@ import {
   type SiteTheme,
 } from '../scene/types'
 import { ShowroomControls } from './showroom_controls'
-import { createTelemetryStore, TelemetryBadge } from './telemetry_badge'
 
 export interface StageCommandHandle {
-  focusStorageWafer: (waferIdx: number) => void
   selectPreset: (preset: CameraPresetId) => void
   showDisplayScreen: (screenId: DisplayScreenId) => void
   enterPureMode: () => void
@@ -62,6 +62,42 @@ function prefersReducedMotion(): boolean {
     typeof window.matchMedia === 'function' &&
     window.matchMedia('(prefers-reduced-motion: reduce)').matches
   )
+}
+
+function isNarrowViewport(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(max-width: 767px)').matches
+  )
+}
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ')
+
+function getVisibleFocusableElements(root: HTMLElement): HTMLElement[] {
+  const nodes = root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
+  const result: HTMLElement[] = []
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes[i]
+    if (el.hasAttribute('disabled') || el.getAttribute('aria-hidden') === 'true') continue
+    if (el.tabIndex < 0) continue
+    const style = window.getComputedStyle(el)
+    if (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none') {
+      continue
+    }
+    if (el.getClientRects().length === 0) continue
+    const rect = el.getBoundingClientRect()
+    if (rect.width === 0 && rect.height === 0) continue
+    result.push(el)
+  }
+  return result
 }
 
 function applySingleHotspotDom(
@@ -94,8 +130,15 @@ export function HeroStage({
   commandRef,
 }: HeroStageProps) {
   const mountRef = useRef<HTMLDivElement | null>(null)
+  const pureDialogRef = useRef<HTMLDivElement | null>(null)
+  const pureExitBtnRef = useRef<HTMLButtonElement | null>(null)
+  const mobilePureBtnRef = useRef<HTMLButtonElement | null>(null)
+  const landingPureBtnRef = useRef<HTMLButtonElement | null>(null)
+  const desktopPureBtnRef = useRef<HTMLButtonElement | null>(null)
+  const returnFocusRef = useRef<HTMLElement | null>(null)
+  const returnTriggerKindRef = useRef<'mobile_hero' | 'landing_bar' | 'desktop_hero' | null>(null)
+  const wasPureModeRef = useRef<boolean>(false)
   const engineRef = useRef<DeckStageEngine | null>(null)
-  const pendingWaferRef = useRef<number | null>(null)
   const toastTimerRef = useRef<number>(0)
   const prevThemeRef = useRef<SiteTheme>(theme)
 
@@ -107,6 +150,8 @@ export function HeroStage({
   const userToggledAutoRotateRef = useRef<boolean>(false)
   const [showHotspots, setShowHotspots] = useState<boolean>(true)
   const [pureMode, setPureMode] = useState<boolean>(false)
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(isNarrowViewport)
+  const [mobileControlsOpen, setMobileControlsOpen] = useState<boolean>(false)
   const [hudHidden, setHudHidden] = useState<boolean>(false)
   const [isBrowserFs, setIsBrowserFs] = useState<boolean>(false)
   const [snapshotToast, setSnapshotToast] = useState<boolean>(false)
@@ -115,7 +160,6 @@ export function HeroStage({
   )
   const [activeHotspotId, setActiveHotspotId] = useState<string | null>(null)
   const [webglSupported, setWebglSupported] = useState<boolean>(true)
-  const [telemetryStore] = useState(createTelemetryStore)
 
   // Direct DOM refs & zero-re-render projection cache for 3D spatial hotspot pins
   const hotspotElRefs = useRef<Partial<Record<HotspotId, HTMLButtonElement | null>>>({})
@@ -197,14 +241,10 @@ export function HeroStage({
   const metricValues = useMemo(() => {
     const number = new Intl.NumberFormat(localeCode)
     return {
-      nexus_core: ['6 × 6', '0%', '429 / 5xx'],
-      storage_stack: [
-        `2.35s / ${number.format(3170000)}`,
-        `0.24s / ${number.format(376000)}`,
-        'DPAPI + AES-GCM',
-      ],
-      agent_orbit: [number.format(31), number.format(22), number.format(178)],
-      gpu_display: ['0 MB', number.format(17), `${number.format(16)} + RTL`],
+      nexus_core: [number.format(6), number.format(3), '429 / 5xx'],
+      storage_stack: ['100%', 'Win + WSL', 'Auto'],
+      agent_orbit: [number.format(39), number.format(22), number.format(178)],
+      gpu_display: [number.format(17), `${number.format(16)} + RTL`, '2×2'],
     }
   }, [localeCode])
 
@@ -236,7 +276,6 @@ export function HeroStage({
           autoRotate: userToggledAutoRotateRef.current ? init.autoRotate : undefined,
           callbacks: {
             onTelemetry: (snap) => {
-              telemetryStore.publish(snap)
               if (!snap.webglSupported) {
                 setWebglSupported(false)
               }
@@ -244,11 +283,6 @@ export function HeroStage({
             onHotspots: applyHotspotsDom,
           },
         })
-
-        if (pendingWaferRef.current !== null) {
-          engine.setFocusedWafer(pendingWaferRef.current)
-          pendingWaferRef.current = null
-        }
 
         engineRef.current = engine
       })
@@ -267,7 +301,7 @@ export function HeroStage({
       engineRef.current?.dispose()
       engineRef.current = null
     }
-  }, [applyHotspotsDom, telemetryStore])
+  }, [applyHotspotsDom])
 
   // Sync theme + 17-theme palette live to 3D studio lighting & rig accents (deduped in engine)
   useEffect(() => {
@@ -321,21 +355,132 @@ export function HeroStage({
     }
   }, [preset])
 
-  // Sync Pure 3D Studio mode
+  // Track narrow mobile breakpoint for compact Pure 3D Studio capsule + drawer
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(max-width: 767px)')
+    const onViewportChange = (ev: MediaQueryListEvent) => {
+      setIsMobileViewport(ev.matches)
+      if (!ev.matches) {
+        setMobileControlsOpen(false)
+      }
+    }
+    setIsMobileViewport(mq.matches)
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onViewportChange)
+      return () => mq.removeEventListener('change', onViewportChange)
+    }
+    return undefined
+  }, [])
+
+  const openPureMode = useCallback(
+    (
+      triggerKind?: 'mobile_hero' | 'landing_bar' | 'desktop_hero',
+      triggerEl?: HTMLElement | null
+    ) => {
+      if (latestStateRef.current.pureMode) return
+      const active =
+        triggerEl ??
+        (document.activeElement instanceof HTMLElement ? document.activeElement : null)
+      let resolvedKind = triggerKind ?? null
+      if (!resolvedKind && active) {
+        if (active === desktopPureBtnRef.current) resolvedKind = 'desktop_hero'
+        else if (active === landingPureBtnRef.current) resolvedKind = 'landing_bar'
+        else if (active === mobilePureBtnRef.current) resolvedKind = 'mobile_hero'
+      }
+      returnTriggerKindRef.current = resolvedKind
+      returnFocusRef.current =
+        active && active !== document.body && active !== document.documentElement ? active : null
+      setMobileControlsOpen(false)
+      setPureMode(true)
+    },
+    []
+  )
+
+  const closePureMode = useCallback(() => {
+    setMobileControlsOpen(false)
+    setPureMode(false)
+  }, [])
+
+  // Sync Pure 3D Studio mode, scroll lock, modal focus entry/trap, and exit focus restore
   useEffect(() => {
     engineRef.current?.setPureMode(pureMode)
     if (pureMode) {
+      wasPureModeRef.current = true
       document.body.style.overflow = 'hidden'
-    } else {
-      document.body.style.overflow = ''
-      setHudHidden(false)
-      if (document.fullscreenElement) {
-        document.exitFullscreen().catch(() => {})
+
+      const dialog = pureDialogRef.current
+      if (dialog) {
+        const exitBtn = pureExitBtnRef.current
+        if (exitBtn && exitBtn.isConnected && exitBtn.getClientRects().length > 0) {
+          exitBtn.focus({ preventScroll: true })
+        } else {
+          const focusables = getVisibleFocusableElements(dialog)
+          if (focusables.length > 0) {
+            focusables[0].focus({ preventScroll: true })
+          } else {
+            dialog.focus({ preventScroll: true })
+          }
+        }
+      }
+
+      const onFocusIn = (ev: FocusEvent) => {
+        const dlg = pureDialogRef.current
+        if (!dlg) return
+        const target = ev.target as Node | null
+        if (target && !dlg.contains(target)) {
+          const focusables = getVisibleFocusableElements(dlg)
+          if (focusables.length > 0) {
+            focusables[0].focus({ preventScroll: true })
+          } else {
+            dlg.focus({ preventScroll: true })
+          }
+        }
+      }
+      document.addEventListener('focusin', onFocusIn, true)
+
+      return () => {
+        document.removeEventListener('focusin', onFocusIn, true)
+        document.body.style.overflow = ''
       }
     }
-    return () => {
-      document.body.style.overflow = ''
+
+    document.body.style.overflow = ''
+    setHudHidden(false)
+    setMobileControlsOpen(false)
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {})
     }
+
+    if (wasPureModeRef.current) {
+      wasPureModeRef.current = false
+      const kind = returnTriggerKindRef.current
+      const prevEl = returnFocusRef.current
+      returnTriggerKindRef.current = null
+      returnFocusRef.current = null
+
+      const mappedEl =
+        kind === 'desktop_hero'
+          ? desktopPureBtnRef.current
+          : kind === 'landing_bar'
+            ? landingPureBtnRef.current
+            : kind === 'mobile_hero'
+              ? mobilePureBtnRef.current
+              : null
+
+      const targetToRestore =
+        mappedEl && mappedEl.isConnected && mappedEl.getClientRects().length > 0
+          ? mappedEl
+          : prevEl && prevEl.isConnected && prevEl.getClientRects().length > 0
+            ? prevEl
+            : null
+
+      if (targetToRestore) {
+        targetToRestore.focus({ preventScroll: true })
+      }
+    }
+
+    return undefined
   }, [pureMode])
 
   useEffect(() => {
@@ -346,25 +491,66 @@ export function HeroStage({
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (pureMode) {
+        if (ev.key === 'Escape') {
+          ev.preventDefault()
+          ev.stopPropagation()
+          closePureMode()
+          return
+        }
+
+        if (ev.key === 'Tab') {
+          const dialog = pureDialogRef.current
+          if (!dialog) return
+          const focusables = getVisibleFocusableElements(dialog)
+          ev.preventDefault()
+          if (focusables.length === 0) {
+            dialog.focus({ preventScroll: true })
+            return
+          }
+          const active = document.activeElement as HTMLElement | null
+          const idx = active ? focusables.indexOf(active) : -1
+          if (ev.shiftKey) {
+            const prevIdx = idx <= 0 ? focusables.length - 1 : idx - 1
+            focusables[prevIdx].focus()
+          } else {
+            const nextIdx = idx === -1 || idx >= focusables.length - 1 ? 0 : idx + 1
+            focusables[nextIdx].focus()
+          }
+          return
+        }
+      }
+
       const target = ev.target as HTMLElement | null
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+      const isTextInput = Boolean(
+        target &&
+          (target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable ||
+            (target.tagName === 'INPUT' && (target as HTMLInputElement).type !== 'range'))
+      )
+      if (isTextInput) {
         return
       }
-      if (ev.key === 'Escape' && pureMode) {
-        setPureMode(false)
-      } else if ((ev.key === 'h' || ev.key === 'H') && pureMode) {
+
+      if ((ev.key === 'h' || ev.key === 'H') && pureMode && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        ev.preventDefault()
         setHudHidden((prev) => !prev)
       } else if ((ev.key === 'f' || ev.key === 'F') && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-        setPureMode((prev) => !prev)
+        ev.preventDefault()
+        if (pureMode) {
+          closePureMode()
+        } else {
+          openPureMode()
+        }
       }
     }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [pureMode])
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [pureMode, closePureMode, openPureMode])
 
   const handleSelectPreset = useCallback((next: CameraPresetId) => {
     setPreset(next)
-    pendingWaferRef.current = null
     engineRef.current?.setFocusedWafer(null)
     const syncedExplode = engineRef.current?.setPreset(next)
     if (typeof syncedExplode === 'number') {
@@ -422,7 +608,6 @@ export function HeroStage({
     setMaterialMode('obsidian')
     setExplode(0.08)
     setTimeScale(1.0)
-    pendingWaferRef.current = null
     engineRef.current?.setTimeScale(1.0)
     engineRef.current?.setMaterialMode('obsidian')
     engineRef.current?.resetView()
@@ -431,6 +616,7 @@ export function HeroStage({
   const handleClickHotspot = useCallback((hotspotId: string) => {
     const def = HOTSPOT_DEFINITIONS.find((h) => h.id === hotspotId)
     if (!def) return
+    setMobileControlsOpen(false)
     setActiveHotspotId(hotspotId)
     setPreset(def.preset)
     const syncedExplode = engineRef.current?.setPreset(def.preset)
@@ -471,17 +657,6 @@ export function HeroStage({
 
   useEffect(() => {
     commandRef.current = {
-      focusStorageWafer: (waferIdx: number) => {
-        setPreset('storage')
-        setExplode(0.92)
-        setActiveHotspotId('storage_stack')
-        if (engineRef.current) {
-          engineRef.current.setFocusedWafer(waferIdx)
-        } else {
-          pendingWaferRef.current = waferIdx
-        }
-        document.getElementById('stage')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-      },
       selectPreset: (p: CameraPresetId) => {
         handleSelectPreset(p)
         document.getElementById('stage')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -492,10 +667,10 @@ export function HeroStage({
         document.getElementById('stage')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
       },
       enterPureMode: () => {
-        setPureMode(true)
+        openPureMode()
       },
     }
-  }, [commandRef, handleSelectPreset, handleSelectScreen])
+  }, [commandRef, handleSelectPreset, handleSelectScreen, openPureMode])
 
   const activeHotspot = HOTSPOT_DEFINITIONS.find((h) => h.id === activeHotspotId) || null
   const activePresetSpec = getThemePreset(themePreset)
@@ -507,9 +682,14 @@ export function HeroStage({
 
       {/* Full-Bleed 100% Width Hero 3D Stage */}
       <div
+        ref={pureDialogRef}
+        role={pureMode ? 'dialog' : undefined}
+        aria-modal={pureMode ? true : undefined}
+        aria-label={pureMode ? copy.hero.pureStudioTitle : undefined}
+        tabIndex={pureMode ? -1 : undefined}
         className={
           pureMode
-            ? 'fixed inset-0 z-[100] flex h-screen w-screen flex-col bg-[var(--bg-void)]'
+            ? 'fixed inset-0 z-[100] flex h-[100dvh] w-screen flex-col bg-[var(--bg-void)] outline-none'
             : 'relative w-full border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] pt-16'
         }
       >
@@ -542,8 +722,9 @@ export function HeroStage({
               </a>
 
               <button
+                ref={mobilePureBtnRef}
                 type="button"
-                onClick={() => setPureMode(true)}
+                onClick={(e) => openPureMode('mobile_hero', e.currentTarget)}
                 className="glass-panel-strong inline-flex h-10 items-center gap-2 rounded-xl border border-[var(--border-hover)] px-3.5 text-[13.5px] font-bold text-[var(--accent-cyan)]"
               >
                 <Maximize2 className="h-4 w-4" />
@@ -596,8 +777,8 @@ export function HeroStage({
             />
           )}
 
-          {/* PURE 3D STUDIO TOP HUD */}
-          {pureMode && !hudHidden && (
+          {/* PURE 3D STUDIO TOP HUD (Desktop >= 768px) */}
+          {pureMode && !isMobileViewport && !hudHidden && (
             <div className="pointer-events-none absolute inset-x-0 top-0 z-30 flex flex-wrap items-start justify-between gap-3 p-4 sm:p-6">
               <div className="pointer-events-auto glass-panel-strong flex flex-wrap items-center gap-3 rounded-2xl px-4 py-2.5 shadow-xl">
                 <img src="./brand_nexus.svg" alt="AgentDeck" width={26} height={26} className="h-6 w-6 rounded-md" />
@@ -606,7 +787,6 @@ export function HeroStage({
                     <span className="text-[13.5px] font-extrabold text-[var(--text-primary)]">
                       {copy.hero.pureStudioTitle}
                     </span>
-                    <TelemetryBadge store={telemetryStore} variant="studio" />
                   </div>
                   <div className="mt-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
                     {copy.hero.pureStudioHint}
@@ -615,6 +795,27 @@ export function HeroStage({
               </div>
 
               <div className="pointer-events-auto flex flex-wrap items-center gap-2">
+                <div className="glass-panel-strong flex items-center gap-1 rounded-xl p-1">
+                  <button
+                    type="button"
+                    data-action="pure-zoom-in"
+                    onClick={() => engineRef.current?.zoomIn()}
+                    className="inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-[12px] font-bold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-pill)]"
+                  >
+                    <ZoomIn className="h-3.5 w-3.5 text-[var(--accent-cyan)]" />
+                    <span>{copy.actions.zoomIn}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-action="pure-zoom-out"
+                    onClick={() => engineRef.current?.zoomOut()}
+                    className="inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-[12px] font-bold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-pill)]"
+                  >
+                    <ZoomOut className="h-3.5 w-3.5 text-[var(--accent-cyan)]" />
+                    <span>{copy.actions.zoomOut}</span>
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   onClick={handleExportSnapshot}
@@ -631,7 +832,7 @@ export function HeroStage({
                 <button
                   type="button"
                   onClick={handleToggleBrowserFullscreen}
-                  className="glass-panel-strong hidden h-10 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] px-3 text-[12px] font-bold text-[var(--text-primary)] transition-colors hover:border-[var(--border-hover)] sm:inline-flex"
+                  className="glass-panel-strong inline-flex h-10 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] px-3 text-[12px] font-bold text-[var(--text-primary)] transition-colors hover:border-[var(--border-hover)]"
                 >
                   {isBrowserFs ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4 text-[var(--accent-cyan)]" />}
                   <span>{isBrowserFs ? copy.actions.exitBrowserFullscreen : copy.actions.browserFullscreen}</span>
@@ -647,8 +848,10 @@ export function HeroStage({
                 </button>
 
                 <button
+                  ref={pureExitBtnRef}
                   type="button"
-                  onClick={() => setPureMode(false)}
+                  data-action="pure-exit"
+                  onClick={closePureMode}
                   className="btn-brand inline-flex h-10 items-center gap-1.5 rounded-xl px-3.5 text-[12px] font-bold"
                 >
                   <X className="h-4 w-4" />
@@ -670,8 +873,10 @@ export function HeroStage({
                 <span>{copy.actions.showHud}</span>
               </button>
               <button
+                ref={pureExitBtnRef}
                 type="button"
-                onClick={() => setPureMode(false)}
+                data-action="pure-exit"
+                onClick={closePureMode}
                 className="glass-panel-strong inline-flex h-9 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] px-3 text-[12px] font-bold text-[var(--text-primary)]"
               >
                 <X className="h-3.5 w-3.5" />
@@ -680,15 +885,13 @@ export function HeroStage({
             </div>
           )}
 
-          {/* LANDING MODE TOP-RIGHT TELEMETRY, ZOOM & PURE STUDIO TRIGGER */}
+          {/* LANDING MODE TOP-RIGHT ZOOM & PURE STUDIO TRIGGER */}
           {!pureMode && (
             <div className="absolute top-4 right-4 z-20 flex flex-wrap items-center justify-end gap-2 sm:right-6 xl:right-10">
-              <TelemetryBadge store={telemetryStore} variant="landing" />
-
               <div className="glass-panel flex items-center gap-1 rounded-xl p-1">
                 <button
                   type="button"
-                  onClick={() => engineRef.current?.zoomBy(-0.9)}
+                  onClick={() => engineRef.current?.zoomIn(0.9)}
                   className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-pill)]"
                 >
                   <ZoomIn className="h-3.5 w-3.5 text-[var(--accent-cyan)]" />
@@ -696,15 +899,16 @@ export function HeroStage({
                 </button>
                 <button
                   type="button"
-                  onClick={() => engineRef.current?.zoomBy(0.9)}
+                  onClick={() => engineRef.current?.zoomOut(0.9)}
                   className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-pill)]"
                 >
                   <ZoomOut className="h-3.5 w-3.5 text-[var(--accent-cyan)]" />
                   <span>{copy.actions.zoomOut}</span>
                 </button>
                 <button
+                  ref={landingPureBtnRef}
                   type="button"
-                  onClick={() => setPureMode(true)}
+                  onClick={(e) => openPureMode('landing_bar', e.currentTarget)}
                   className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent-cyan)] ring-1 ring-[var(--border-hover)] transition-colors hover:ring-[var(--border-active)]"
                 >
                   <Maximize2 className="h-3.5 w-3.5" />
@@ -781,8 +985,9 @@ export function HeroStage({
                     </a>
 
                     <button
+                      ref={desktopPureBtnRef}
                       type="button"
-                      onClick={() => setPureMode(true)}
+                      onClick={(e) => openPureMode('desktop_hero', e.currentTarget)}
                       className="glass-panel-strong inline-flex h-11 items-center gap-2 rounded-xl border border-[var(--border-active)] px-4 text-[14px] font-bold text-[var(--accent-cyan)] transition-all hover:bg-[var(--bg-elevated)]"
                     >
                       <Maximize2 className="h-4 w-4" />
@@ -812,18 +1017,18 @@ export function HeroStage({
           )}
 
           {/* Right Floating Component Inspection Card */}
-          {activeHotspot && !hudHidden && (
+          {activeHotspot && !hudHidden && !(pureMode && isMobileViewport && mobileControlsOpen) && (
             <div
               dir={localeCode === 'ar' ? 'rtl' : 'ltr'}
               className={`glass-panel-strong absolute right-4 z-30 w-[calc(100%-2rem)] max-w-[360px] rounded-2xl border border-[var(--border-active)] p-4 shadow-2xl sm:right-6 xl:right-10 ${
-                pureMode ? 'bottom-36' : 'bottom-4'
+                pureMode ? (isMobileViewport ? 'bottom-20' : 'bottom-36') : 'bottom-4'
               }`}
             >
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <span className="font-mono-tech inline-flex items-center gap-1.5 rounded-md bg-[var(--bg-pill)] px-2 py-0.5 text-[11px] font-bold text-[var(--accent-cyan)]">
                     <Cpu className="h-3 w-3" />
-                    {activeHotspot.badgeEn}
+                    {extras.hotspots[activeHotspot.id].badge}
                   </span>
                   <h3 className="mt-2 text-[16px] font-extrabold text-[var(--text-primary)]">
                     {extras.hotspots[activeHotspot.id].title}
@@ -861,8 +1066,8 @@ export function HeroStage({
             </div>
           )}
 
-          {/* PURE MODE FLOATING BOTTOM STUDIO DOCK */}
-          {pureMode && !hudHidden && (
+          {/* PURE MODE FLOATING BOTTOM STUDIO DOCK (Desktop >= 768px) */}
+          {pureMode && !isMobileViewport && !hudHidden && (
             <div className="pointer-events-none absolute inset-x-0 bottom-4 z-30 px-4 sm:px-6 xl:px-10">
               <div className="pointer-events-auto mx-auto max-w-[1640px]">
                 <ShowroomControls
@@ -887,6 +1092,139 @@ export function HeroStage({
                   onSelectScreen={handleSelectScreen}
                   onReset={handleReset}
                 />
+              </div>
+            </div>
+          )}
+
+          {/* PURE MODE MOBILE FLOATING CAPSULE + COLLAPSIBLE CONTROL DRAWER (< 768px) */}
+          {pureMode && isMobileViewport && !hudHidden && (
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-30 flex flex-col items-center gap-2 px-3 pt-2 pb-[max(0.875rem,env(safe-area-inset-bottom))]">
+              {mobileControlsOpen && (
+                <div
+                  dir={localeCode === 'ar' ? 'rtl' : 'ltr'}
+                  data-testid="pure-mobile-drawer"
+                  className="pointer-events-auto glass-panel-strong w-full max-h-[54vh] overflow-y-auto overscroll-contain rounded-2xl border border-[var(--border-hover)] p-3.5 shadow-2xl"
+                >
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <img
+                        src="./brand_nexus.svg"
+                        alt="AgentDeck"
+                        width={20}
+                        height={20}
+                        className="h-5 w-5 shrink-0 rounded"
+                      />
+                      <span className="truncate text-[12px] font-bold text-[var(--text-primary)]">AgentDeck</span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleExportSnapshot}
+                        className="inline-flex h-8 items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-pill)] px-2.5 text-[11.5px] font-bold text-[var(--text-primary)]"
+                      >
+                        {snapshotToast ? (
+                          <Check className="h-3.5 w-3.5 text-emerald-400" />
+                        ) : (
+                          <Camera className="h-3.5 w-3.5 text-[var(--accent-cyan)]" />
+                        )}
+                        <span>{snapshotToast ? copy.actions.snapshotSaved : copy.actions.exportSnapshot}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMobileControlsOpen(false)}
+                        className="inline-flex h-8 items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-pill)] px-2.5 text-[11.5px] font-bold text-[var(--text-secondary)]"
+                      >
+                        <ChevronDown className="h-3.5 w-3.5" />
+                        <span>{extras.studioCollapse}</span>
+                      </button>
+                    </div>
+                  </div>
+                  <ShowroomControls
+                    localeCode={localeCode}
+                    copy={copy}
+                    theme={theme}
+                    pureMode
+                    compact
+                    preset={preset}
+                    materialMode={materialMode}
+                    explode={explode}
+                    timeScale={timeScale}
+                    autoRotate={autoRotate}
+                    showHotspots={showHotspots}
+                    displayScreen={displayScreen}
+                    onSelectPreset={handleSelectPreset}
+                    onSelectMaterial={handleSelectMaterial}
+                    onChangeExplode={handleChangeExplode}
+                    onChangeTimeScale={handleChangeTimeScale}
+                    onToggleTheme={onToggleTheme}
+                    onToggleAutoRotate={handleToggleAutoRotate}
+                    onToggleHotspots={handleToggleHotspots}
+                    onSelectScreen={handleSelectScreen}
+                    onReset={handleReset}
+                  />
+                </div>
+              )}
+
+              <div
+                dir={localeCode === 'ar' ? 'rtl' : 'ltr'}
+                data-testid="pure-mobile-capsule"
+                className="pointer-events-auto glass-panel-strong flex max-w-full flex-wrap items-center justify-center gap-1 rounded-full border border-[var(--border-hover)] px-2 py-1.5 shadow-2xl"
+              >
+                <button
+                  type="button"
+                  data-action="pure-zoom-out"
+                  onClick={() => engineRef.current?.zoomOut()}
+                  className="inline-flex h-9 items-center gap-1 rounded-full px-2.5 text-[12px] font-bold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-pill)]"
+                >
+                  <ZoomOut className="h-3.5 w-3.5 text-[var(--accent-cyan)]" />
+                  <span>{copy.actions.zoomOut}</span>
+                </button>
+
+                <button
+                  type="button"
+                  data-action="pure-zoom-in"
+                  onClick={() => engineRef.current?.zoomIn()}
+                  className="inline-flex h-9 items-center gap-1 rounded-full px-2.5 text-[12px] font-bold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-pill)]"
+                >
+                  <ZoomIn className="h-3.5 w-3.5 text-[var(--accent-cyan)]" />
+                  <span>{copy.actions.zoomIn}</span>
+                </button>
+
+                <button
+                  type="button"
+                  data-action="pure-toggle-controls"
+                  aria-expanded={mobileControlsOpen}
+                  onClick={() => {
+                    setMobileControlsOpen((prev) => {
+                      const next = !prev
+                      if (next) setActiveHotspotId(null)
+                      return next
+                    })
+                  }}
+                  className={`inline-flex h-9 items-center gap-1 rounded-full px-3 text-[12px] font-bold transition-colors ${
+                    mobileControlsOpen
+                      ? 'bg-[var(--bg-elevated)] text-[var(--accent-cyan)] ring-1 ring-[var(--border-active)]'
+                      : 'bg-[var(--bg-pill)] text-[var(--text-primary)]'
+                  }`}
+                >
+                  {mobileControlsOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 text-[var(--accent-cyan)]" />
+                  ) : (
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--accent-cyan)]" />
+                  )}
+                  <span>{mobileControlsOpen ? extras.studioCollapse : extras.studioControls}</span>
+                </button>
+
+                <button
+                  ref={pureExitBtnRef}
+                  type="button"
+                  data-action="pure-exit"
+                  onClick={closePureMode}
+                  className="btn-brand inline-flex h-9 items-center gap-1 rounded-full px-3 text-[12px] font-bold"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  <span>{extras.studioExit}</span>
+                </button>
               </div>
             </div>
           )}

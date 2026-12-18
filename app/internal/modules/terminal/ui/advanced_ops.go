@@ -324,6 +324,10 @@ func (m *Module) executeCustomTerminalKeybindingDepth(
 		m.openSessionSearch(sess)
 		return true
 
+	case termkit.KeyActionSearchCommandHistory:
+		m.OpenCommandHistoryModal(targetSess, pane)
+		return true
+
 	case termkit.KeyActionCopyAll:
 		if pane == nil {
 			return false

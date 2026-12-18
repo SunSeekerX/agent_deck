@@ -13,12 +13,13 @@ import (
 
 // wsTearOutEntry 跟踪从工作台（顶部叠放/平铺区、底部终端坞或画布）弹出到独立悬浮窗口的活体终端会话。
 type wsTearOutEntry struct {
-	Session    *embeddedTermSession
-	Window     *mygo.Window
-	OrigSide   string // "bottom" | "top"
-	OrigZoneID string
-	Pinned     bool
-	Closing    bool
+	Session       *embeddedTermSession
+	Window        *mygo.Window
+	OrigSide      string // "bottom" | "top"
+	OrigZoneID    string
+	OrigZoneOrder []string
+	Pinned        bool
+	Closing       bool
 }
 
 func computeFloatingWindowBoundsAtCursor(width, height int) mygo.Rectangle {
@@ -83,8 +84,20 @@ func (m *Module) TearOutWorkspaceSession(sessID string, pinned, atCursor bool) e
 		origSide = "bottom"
 	}
 	origZoneID := ""
+	var origZoneOrder []string
 	if z := m.findDockBottomZoneByPane(sessID); z != nil {
 		origZoneID = z.ID
+		var tearOuts []*wsTearOutEntry
+		for _, tid := range m.sortedWorkspaceTearOutIDs() {
+			entry := m.term.TearOutWindows[tid]
+			if entry != nil && entry.Session != nil && !entry.Session.IsService && entry.OrigSide != "top" && entry.OrigZoneID == z.ID {
+				tearOuts = append(tearOuts, entry)
+			}
+		}
+		origZoneOrder = append([]string(nil), savedDockBottomPaneOrder(z.PaneIDs, tearOuts)...)
+		for _, entry := range tearOuts {
+			entry.OrigZoneOrder = origZoneOrder
+		}
 	}
 
 	// 从主窗口会话列表移出，先走 syncCardTabGroups 自动将同组剩余子标签提升为新宿主，再清理本会话自身在停靠/画布中的挂载位，确保同一 live terminal.View 绝不双重挂载
@@ -130,10 +143,11 @@ func (m *Module) TearOutWorkspaceSession(sessID string, pinned, atCursor bool) e
 		m.term.TearOutWindows = map[string]*wsTearOutEntry{}
 	}
 	entry := &wsTearOutEntry{
-		Session:    sess,
-		OrigSide:   origSide,
-		OrigZoneID: origZoneID,
-		Pinned:     pinned,
+		Session:       sess,
+		OrigSide:      origSide,
+		OrigZoneID:    origZoneID,
+		OrigZoneOrder: origZoneOrder,
+		Pinned:        pinned,
 	}
 	m.term.TearOutWindows[sess.ID] = entry
 	m.invalidateSessionByIDCache()
@@ -165,6 +179,7 @@ func (m *Module) TearOutWorkspaceSession(sessID string, pinned, atCursor bool) e
 	if atCursor {
 		win.SetBounds(computeFloatingWindowBoundsAtCursor(960, 600))
 	}
+	_ = uikit.SetWindowCornerPreference(win.NativeHandle(), uikit.WindowCornerRound)
 	entry.Window = win
 	win.OnClose(func(ev *mygo.CloseEvent) {
 		if m.quitting || entry.Closing {

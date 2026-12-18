@@ -17,16 +17,32 @@ func isSharingOrLockErrorOS(err error) bool {
 	return strings.Contains(msg, "text file busy") || strings.Contains(msg, "resource temporarily unavailable")
 }
 
-func inspectFileLocksOS(path string) ([]LockerProcess, error) {
+func inspectFileLocksDetailedOS(path string) (InspectReport, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		absPath = path
 	}
+	absClean := filepath.Clean(absPath)
+	isDir := false
+	if info, serr := os.Stat(absClean); serr == nil && info.IsDir() {
+		isDir = true
+	}
+	matchTarget := func(target string) bool {
+		clean := filepath.Clean(target)
+		if clean == absClean {
+			return true
+		}
+		if isDir {
+			return strings.HasPrefix(clean, absClean+string(filepath.Separator))
+		}
+		return false
+	}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return nil, nil
+		return InspectReport{Incomplete: true}, err
 	}
 	selfPID := uint32(os.Getpid())
+	incomplete := false
 	var out []LockerProcess
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -36,17 +52,31 @@ func inspectFileLocksOS(path string) ([]LockerProcess, error) {
 		if err != nil || pidNum == 0 {
 			continue
 		}
-		fdDir := filepath.Join("/proc", entry.Name(), "fd")
-		fds, err := os.ReadDir(fdDir)
-		if err != nil {
-			continue
-		}
 		matched := false
-		for _, fd := range fds {
-			target, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
-			if err == nil && filepath.Clean(target) == absPath {
+		appType := i18n.T("t_err_filelock_type_process")
+		if isDir {
+			if cwd, cerr := os.Readlink(filepath.Join("/proc", entry.Name(), "cwd")); cerr == nil && matchTarget(cwd) {
 				matched = true
-				break
+				appType = i18n.T("t_filelock_dir_match_cwd")
+			} else if cerr != nil && os.IsPermission(cerr) {
+				incomplete = true
+			}
+		}
+		if !matched {
+			fdDir := filepath.Join("/proc", entry.Name(), "fd")
+			fds, ferr := os.ReadDir(fdDir)
+			if ferr != nil {
+				if os.IsPermission(ferr) {
+					incomplete = true
+				}
+				continue
+			}
+			for _, fd := range fds {
+				target, rerr := os.Readlink(filepath.Join(fdDir, fd.Name()))
+				if rerr == nil && matchTarget(target) {
+					matched = true
+					break
+				}
 			}
 		}
 		if !matched {
@@ -64,12 +94,12 @@ func inspectFileLocksOS(path string) ([]LockerProcess, error) {
 			Name:     name,
 			AppName:  name,
 			ExePath:  exePath,
-			AppType:  i18n.T("t_err_filelock_type_process"),
+			AppType:  appType,
 			Critical: isProtectedSystemProcess(name),
 			IsSelf:   pid == selfPID,
 		})
 	}
-	return out, nil
+	return InspectReport{Lockers: out, Incomplete: incomplete}, nil
 }
 
 func terminateProcessByLocker(proc LockerProcess, force bool) error {

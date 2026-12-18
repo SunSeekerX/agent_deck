@@ -251,7 +251,22 @@ func InjectTerminalSessionEnv(base []string, sessionID, profileID string, extra 
 		if idx <= 0 {
 			continue
 		}
-		env.setOverride(kv[:idx], kv[idx+1:])
+		key, value := kv[:idx], kv[idx+1:]
+		if strings.EqualFold(key, "AGENT_DECK_HIST_SEED") {
+			continue
+		}
+		if strings.EqualFold(key, "WSLENV") {
+			parts := strings.Split(value, ":")
+			kept := parts[:0]
+			for _, part := range parts {
+				name, _, _ := strings.Cut(strings.TrimSpace(part), "/")
+				if !strings.EqualFold(name, "AGENT_DECK_HIST_SEED") {
+					kept = append(kept, part)
+				}
+			}
+			value = strings.Join(kept, ":")
+		}
+		env.setOverride(key, value)
 	}
 
 	var wslAdditions []string

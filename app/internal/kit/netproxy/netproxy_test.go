@@ -3,6 +3,7 @@ package netproxy
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNormalizeAndRedactProxyURL(t *testing.T) {
@@ -59,6 +60,21 @@ func TestParseWindowsProxyAndResolveConfig(t *testing.T) {
 	}
 	if strings.Contains(resolvedMismatch.Warning, "pass") {
 		t.Fatalf("warning leaked credentials: %q", resolvedMismatch.Warning)
+	}
+}
+
+func TestDetectProxyConfigFreshSkipsRegistryCache(t *testing.T) {
+	// 用缓存哨兵模拟 Windows 代理例外变化，无需写系统注册表。
+	const stale = "stale.invalid"
+	_ = DetectProxyConfig()
+	proxyDetectCache.mu.Lock()
+	proxyDetectCache.sysAt = time.Now()
+	proxyDetectCache.sys.override = stale
+	proxyDetectCache.resolved.SysProxyOverride = stale
+	proxyDetectCache.mu.Unlock()
+	fresh := DetectProxyConfigFresh()
+	if fresh.SysProxyOverride == stale || DetectProxyConfig().SysProxyOverride != fresh.SysProxyOverride {
+		t.Error("fresh detection kept stale registry cache")
 	}
 }
 

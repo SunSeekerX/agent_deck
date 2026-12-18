@@ -437,53 +437,56 @@ func (m *Module) renderEnvVersionsTab(p uikit.Palette, curEnv envscan.Environmen
 				})
 			})
 
-			// 3. 下方独立滚动内容区（ScrollView 永久挂载在 DynamicOn 外部）
-			ui.ScrollView().Key("env-ver-right-scroll").Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0)).Children(func() {
-				ui.Column().Selectable().Style(style.Gap(10), style.Padding(0, 2, 16, 0)).Children(func() {
-					ui.DynamicOn(func() envVersionsRightSlotKey {
-						m.bodyRev.Track()
-						m.headerRev.Track()
-						uikit.TrackQuery()
-						_, _, activeGroup, foundGroup := resolveGroups(m.moduleQuery())
-						if !foundGroup {
-							return envVersionsRightSlotKey{subTab: -1, locale: i18n.Active()}
-						}
-						sub := m.ws.VersionsSubTab
-						globalMgrs := envmgr.RuntimeGlobalManagers(activeGroup.ID)
-						if sub == 1 && !activeGroup.SupportsRemote {
-							sub = 0
-						}
-						if sub == 2 && curEnv.Kind != envscan.KindWindows {
-							sub = 0
-						}
-						if sub == 3 && len(globalMgrs) == 0 {
-							sub = 0
-						}
-						mgrID := ""
-						if sub == 3 {
-							mgrID = m.activeGlobalPkgManager(activeGroup.ID)
-						}
-						return envVersionsRightSlotKey{
-							subTab:    sub,
-							runtimeID: activeGroup.ID,
-							mgrID:     mgrID,
-							locale:    i18n.Active(),
-						}
-					}, func(rk envVersionsRightSlotKey) {
-						if rk.subTab < 0 {
-							return
-						}
-						_, _, activeGroup, foundGroup := resolveGroups(m.moduleQuery())
-						if !foundGroup {
-							return
-						}
+			// 3. 下方独立内容区：全局包管理（subTab == 3）内嵌 ui.List 虚拟滚动直占剩余视口高度，
+			// 其余子页签仍通过永久挂载 ScrollView 滚动。
+			ui.DynamicOn(func() envVersionsRightSlotKey {
+				m.bodyRev.Track()
+				m.headerRev.Track()
+				uikit.TrackQuery()
+				_, _, activeGroup, foundGroup := resolveGroups(m.moduleQuery())
+				if !foundGroup {
+					return envVersionsRightSlotKey{subTab: -1, locale: i18n.Active()}
+				}
+				sub := m.ws.VersionsSubTab
+				globalMgrs := envmgr.RuntimeGlobalManagers(activeGroup.ID)
+				if sub == 1 && !activeGroup.SupportsRemote {
+					sub = 0
+				}
+				if sub == 2 && curEnv.Kind != envscan.KindWindows {
+					sub = 0
+				}
+				if sub == 3 && len(globalMgrs) == 0 {
+					sub = 0
+				}
+				mgrID := ""
+				if sub == 3 {
+					mgrID = m.activeGlobalPkgManager(activeGroup.ID)
+				}
+				return envVersionsRightSlotKey{
+					subTab:    sub,
+					runtimeID: activeGroup.ID,
+					mgrID:     mgrID,
+					locale:    i18n.Active(),
+				}
+			}, func(rk envVersionsRightSlotKey) {
+				if rk.subTab < 0 {
+					return
+				}
+				_, _, activeGroup, foundGroup := resolveGroups(m.moduleQuery())
+				if !foundGroup {
+					return
+				}
+				if rk.subTab == 3 {
+					m.renderRuntimeGlobalPackagesPanel(p, curEnv, activeGroup, verKey)
+					return
+				}
+				ui.ScrollView().Key("env-ver-right-scroll").Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+					ui.Column().Selectable().Style(style.Gap(10), style.Padding(0, 2, 16, 0)).Children(func() {
 						switch rk.subTab {
 						case 1:
 							m.renderRemoteDownloadCard(p, curEnv, activeGroup, verKey)
 						case 2:
 							m.renderCustomScanDirsCard(p, verKey)
-						case 3:
-							m.renderRuntimeGlobalPackagesPanel(p, curEnv, activeGroup, verKey)
 						default:
 							ui.DynamicOn(verKey, func(vk envVersionsKey) {
 								_, _, curGroup, ok := resolveGroups(vk.query)

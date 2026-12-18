@@ -425,10 +425,53 @@ func rewriteToolCallBodyRestore(body []byte, protocol appcfg.Protocol, restore f
 	return rewriteToolCallBody(body, protocol, restore)
 }
 
+func (ids *toolCallIDs) restoreForResponses(id string) (string, bool, error) {
+	if !strings.HasPrefix(id, toolCallIDPrefix) || ids == nil || ids.store == nil {
+		return id, false, nil
+	}
+	raw, found, err := ids.store.Get(toolCallIDNamespace, id)
+	if err != nil {
+		return "", false, fmt.Errorf("read tool-call ID mapping: %w", err)
+	}
+	if !found {
+		return id, false, nil
+	}
+	var identity toolCallIdentity
+	if err := json.Unmarshal(raw, &identity); err != nil || identity.OriginalID == "" || shortToolCallID(identity.OriginalID) != id {
+		return "", false, fmt.Errorf("invalid tool-call ID mapping for %s", id)
+	}
+	// 源自 Gemini 思考签名的短 ID 仅在回传 Gemini 时展开，面向 Responses 上游继续保持合法短 ID。
+	if strings.Contains(identity.OriginalID, geminiThoughtSigIDMarker) {
+		return id, false, nil
+	}
+	return identity.OriginalID, true, nil
+}
+
 func (ids *toolCallIDs) prepareOutboundBody(sourceProto, targetProto appcfg.Protocol, body []byte, reqModel, targetModel string, isStream, isCountTokens bool) ([]byte, bool, error) {
 	var err error
+	var restoredOriginals map[string]bool
 	if targetProto == appcfg.ProtocolGemini && sourceProto != appcfg.ProtocolGemini {
 		body, err = rewriteToolCallBodyRestore(body, sourceProto, ids.restore)
+		if err != nil {
+			return nil, false, err
+		}
+	} else if (targetProto == appcfg.ProtocolOpenAIResponses || targetProto == appcfg.ProtocolGrokResponses) && sourceProto != targetProto {
+		body, err = rewriteToolCallBodyRestore(body, sourceProto, func(id string) (string, error) {
+			orig, restored, rerr := ids.restoreForResponses(id)
+			if rerr != nil {
+				return "", rerr
+			}
+			if restored {
+				if restoredOriginals == nil {
+					restoredOriginals = map[string]bool{}
+				}
+				restoredOriginals[orig] = true
+				if stripped, ok := decodeResponsesCustomCallID(orig); ok {
+					restoredOriginals[stripped] = true
+				}
+			}
+			return orig, nil
+		})
 		if err != nil {
 			return nil, false, err
 		}
@@ -437,7 +480,16 @@ func (ids *toolCallIDs) prepareOutboundBody(sourceProto, targetProto appcfg.Prot
 	if err != nil || targetProto == appcfg.ProtocolGemini {
 		return out, sameProto, err
 	}
-	out, err = rewriteToolCallBodyShorten(out, targetProto, ids.shorten)
+	shortenFn := ids.shorten
+	if len(restoredOriginals) > 0 {
+		shortenFn = func(id string) (string, error) {
+			if restoredOriginals[id] {
+				return id, nil
+			}
+			return ids.shorten(id)
+		}
+	}
+	out, err = rewriteToolCallBodyShorten(out, targetProto, shortenFn)
 	return out, sameProto, err
 }
 

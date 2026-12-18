@@ -6,13 +6,9 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
-)
 
-// urlPattern finds the URLs programs print as text, which a Command+click
-// opens as it does hyperlinks. A URL sends what is not ASCII encoded, so it
-// ends at the first such character: the CJK text or full-width punctuation
-// that often follows one without a space.
-var urlPattern = regexp.MustCompile(`(?:(?:https?|ftp|file)://|mailto:)[^\s"'<>` + "`" + `\x00-\x1f\x7f-\x{10ffff}]+`)
+	termkit "agent_deck/internal/drivers/terminal/kit"
+)
 
 // proseDelimiters end a path printed in Chinese or Japanese prose, which
 // puts no space around it; a quoted path may hold them.
@@ -70,6 +66,12 @@ func pathAt(text []rune, cols []int, col int) (path string, x0, x1 int) {
 		p, pa, pb := pathOf(s[a:b])
 		if p == "" {
 			continue
+		}
+		// Quoting is shell syntax. Exclude both quotes when the visible
+		// filename is contiguous, keeping a following ":line" intact.
+		if s[a+pb-1] == s[a] {
+			pa++
+			pb--
 		}
 		if x0, x1, ok := span(a+pa, a+pb); ok {
 			return p, x0, x1
@@ -141,17 +143,11 @@ func pathOf(tok string) (path string, a, b int) {
 		if i := strings.IndexByte(tok[a:], '='); i >= 0 && !strings.Contains(tok[a:a+i], "/") {
 			a += i + 1
 		}
-		b = a + len(balanced(tok[a:]))
+		b = a + len(termkit.TrimPrintedLink(tok[a:]))
 		if strings.HasSuffix(tok[a:b], ")") && !pathPlace.MatchString(tok[a:b]) {
 			if i := opening(tok[a:b]); i > 0 {
 				a, b = a+i+1, b-1
 			}
-		}
-		for b > a && strings.IndexByte(",;.!?]", tok[b-1]) >= 0 {
-			b--
-		}
-		if !pathPlace.MatchString(tok[a:b]) {
-			b = a + len(trimURL(tok[a:b]))
 		}
 		if b <= a {
 			return "", 0, 0
@@ -208,23 +204,6 @@ func pathOf(tok string) (path string, a, b int) {
 	return path, a, b
 }
 
-// balanced returns s up to a closing bracket it did not open, as the ) of
-// "(image.png)已保存".
-func balanced(s string) string {
-	var depth [3]int
-	for i, r := range s {
-		if k := strings.IndexRune("([{", r); k >= 0 {
-			depth[k]++
-		} else if k := strings.IndexRune(")]}", r); k >= 0 {
-			if depth[k] == 0 {
-				return s[:i]
-			}
-			depth[k]--
-		}
-	}
-	return s
-}
-
 // opening returns the index of the ( that opens the ) s ends with, or -1.
 func opening(s string) int {
 	depth := 0
@@ -244,41 +223,5 @@ func opening(s string) int {
 // urlAt returns the URL of text, a row whose runes are in columns cols, at
 // column col, and the columns it spans, x0 up to x1, or "".
 func urlAt(text []rune, cols []int, col int) (url string, x0, x1 int) {
-	return matchAt(urlPattern, text, cols, col)
-}
-
-func matchAt(re *regexp.Regexp, text []rune, cols []int, col int) (string, int, int) {
-	s := string(text)
-	for _, m := range re.FindAllStringIndex(s, -1) {
-		u := trimURL(s[m[0]:m[1]])
-		if u == "" {
-			continue
-		}
-		start := len([]rune(s[:m[0]]))
-		end := start + len([]rune(u))
-		if start < len(cols) && cols[start] <= col && col <= cols[end-1] {
-			return u, cols[start], cols[end-1] + 1
-		}
-	}
-	return "", 0, 0
-}
-
-// trimURL trims what likely ends the sentence around a URL rather than the
-// URL: punctuation, and closing brackets that the URL did not open.
-func trimURL(u string) string {
-	for len(u) > 0 {
-		switch last := u[len(u)-1]; last {
-		case '.', ',', ';', ':', '!', '?':
-			u = u[:len(u)-1]
-			continue
-		case ')', ']', '}':
-			open := map[byte]string{')': "(", ']': "[", '}': "{"}[last]
-			if strings.Count(u, open) < strings.Count(u, string(last)) {
-				u = u[:len(u)-1]
-				continue
-			}
-		}
-		return u
-	}
-	return u
+	return termkit.PrintedURLAt(text, cols, col)
 }

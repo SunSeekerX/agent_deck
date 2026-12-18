@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"agent_deck/internal/kit/i18n"
 )
@@ -211,5 +212,492 @@ func TestBuildFullDiffIncludesEveryChangedLine(t *testing.T) {
 	preview, previewAdded, previewRemoved := BuildCompactDiff(before, after, 10)
 	if previewAdded != added || previewRemoved != removed || !strings.Contains(preview, "其余差异已省略") {
 		t.Fatal("compact preview must retain its explicit output limit and complete totals")
+	}
+}
+
+func TestDeleteAndClearChangeLogsWithOptionalOrphanSnapshotCleanup(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	snapDir := filepath.Join(tmp, "snapshots")
+	outsideFile := filepath.Join(tmp, "outside_secret.txt")
+	target := filepath.Join(tmp, "settings.json")
+
+	if err := os.WriteFile(outsideFile, []byte("keep-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte(`{"v":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	snap1, err := CreateSnapshot(snapDir, "claude", target, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte(`{"v":2}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap2, err := CreateSnapshot(snapDir, "claude", target, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, ok := GetBaselineSnapshot(snapDir, "claude", target)
+	if !ok {
+		t.Fatal("expected baseline snapshot created")
+	}
+
+	r1, err := AppendChangeLog(tmp, ChangeRecord{
+		ID:           "chg-del-1",
+		Category:     "config",
+		Action:       "visual_save",
+		AgentID:      "claude",
+		TargetPath:   target,
+		SnapshotPath: snap1.SnapPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := AppendChangeLog(tmp, ChangeRecord{
+		ID:           "chg-del-2",
+		Category:     "config",
+		Action:       "visual_save",
+		AgentID:      "claude",
+		TargetPath:   target,
+		SnapshotPath: snap2.SnapPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// r3 shares snap2 AND also carries adversarial paths (baseline, target, outsideFile) that must NEVER be deleted
+	r3, err := AppendChangeLog(tmp, ChangeRecord{
+		ID:           "chg-del-3",
+		Category:     "rollback",
+		Action:       "rollback",
+		AgentID:      "claude",
+		TargetPath:   target,
+		SnapshotPath: snap2.SnapPath,
+		Files: []RollbackFileEntry{
+			{TargetPath: target, SnapshotPath: base.SnapPath, ExistedBefore: true},
+			{TargetPath: target, SnapshotPath: target, ExistedBefore: true},
+			{TargetPath: target, SnapshotPath: outsideFile, ExistedBefore: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default delete (DeleteOrphanSnapshots=false) deletes r1 record only and keeps snap1 intact.
+	prev1, err := PreviewOrphanSnapshots(tmp, snapDir, []string{r1.ID}, false)
+	if err != nil || prev1.Count != 1 || prev1.TotalBytes == 0 {
+		t.Fatalf("unexpected orphan preview for r1: err=%v prev=%+v", err, prev1)
+	}
+	res1, err := DeleteChangeLogsWithOptions(tmp, []string{r1.ID, "nonexistent"}, ChangeLogDeleteOptions{
+		SnapDir:               snapDir,
+		DeleteOrphanSnapshots: false,
+	})
+	if err != nil || res1.RecordsDeleted != 1 || res1.SnapshotsDeleted != 0 {
+		t.Fatalf("unexpected delete r1 result: err=%v res=%+v", err, res1)
+	}
+	if _, err := os.Stat(snap1.SnapPath); err != nil {
+		t.Fatalf("snap1 must remain intact when DeleteOrphanSnapshots=false: %v", err)
+	}
+
+	// 2. Deleting r2 with DeleteOrphanSnapshots=true MUST NOT delete snap2 because r3 still references snap2!
+	prev2, err := PreviewOrphanSnapshots(tmp, snapDir, []string{r2.ID}, false)
+	if err != nil || prev2.Count != 0 {
+		t.Fatalf("shared snap2 must not be reported as orphan: err=%v prev=%+v", err, prev2)
+	}
+	res2, err := DeleteChangeLogsWithOptions(tmp, []string{r2.ID}, ChangeLogDeleteOptions{
+		SnapDir:               snapDir,
+		DeleteOrphanSnapshots: true,
+	})
+	if err != nil || res2.RecordsDeleted != 1 || res2.SnapshotsDeleted != 0 {
+		t.Fatalf("unexpected delete r2 result: err=%v res=%+v", err, res2)
+	}
+	if _, err := os.Stat(snap2.SnapPath); err != nil {
+		t.Fatalf("snap2 still referenced by r3 must remain on disk: %v", err)
+	}
+
+	// 3. Clearing remaining r3 with DeleteOrphanSnapshots=true deletes ONLY snap2, never baseline/target/outsideFile!
+	prev3, err := PreviewOrphanSnapshots(tmp, snapDir, nil, true)
+	if err != nil || prev3.Count != 1 {
+		t.Fatalf("expected only snap2 eligible for cleanup on clear all, got err=%v prev=%+v", err, prev3)
+	}
+	res3, err := ClearChangeLogsWithOptions(tmp, ChangeLogDeleteOptions{
+		SnapDir:               snapDir,
+		DeleteOrphanSnapshots: true,
+	})
+	if err != nil || res3.RecordsDeleted != 1 || res3.SnapshotsDeleted != 1 || res3.SnapshotBytesFreed <= 0 {
+		t.Fatalf("unexpected clear result: err=%v res=%+v", err, res3)
+	}
+	if _, err := os.Stat(snap2.SnapPath); !os.IsNotExist(err) {
+		t.Fatalf("expected unreferenced snap2 deleted, stat err=%v", err)
+	}
+	for _, mustKeep := range []string{base.SnapPath, target, outsideFile, snap1.SnapPath} {
+		if _, err := os.Stat(mustKeep); err != nil {
+			t.Fatalf("protected path %s must NEVER be deleted: %v", mustKeep, err)
+		}
+	}
+	_ = r3
+	after, err := ListChangeLogs(tmp, 20)
+	if err != nil || len(after) != 0 {
+		t.Fatalf("expected empty changelog after clear, err=%v len=%d", err, len(after))
+	}
+}
+
+func TestOrphanSnapshotCleanupNormalizesRelativeAndAbsolutePaths(t *testing.T) {
+	// Uses os.Chdir to exercise genuine relative vs absolute path references; do not run in parallel.
+	tmp := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	snapDir := filepath.Join(tmp, "snapshots")
+	target := filepath.Join(tmp, "settings.json")
+	if err := os.WriteFile(target, []byte(`{"v":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := CreateSnapshot(snapDir, "claude", target, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	absSnap, err := filepath.Abs(snap.SnapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relSnap, err := filepath.Rel(tmp, absSnap)
+	if err != nil || filepath.IsAbs(relSnap) {
+		t.Fatalf("expected relative path, got %q (err=%v)", relSnap, err)
+	}
+
+	// Direction A: deleted record holds absolute path, surviving record holds relative path.
+	dataA := filepath.Join(tmp, "dir_a")
+	rAbs, err := AppendChangeLog(dataA, ChangeRecord{
+		ID:           "chg-abs",
+		Category:     "config",
+		Action:       "visual_save",
+		AgentID:      "claude",
+		TargetPath:   target,
+		SnapshotPath: absSnap,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rRel, err := AppendChangeLog(dataA, ChangeRecord{
+		ID:           "chg-rel",
+		Category:     "config",
+		Action:       "visual_save",
+		AgentID:      "claude",
+		TargetPath:   filepath.Join(tmp, "other_a.json"),
+		SnapshotPath: relSnap,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prevA, err := PreviewOrphanSnapshots(dataA, snapDir, []string{rAbs.ID}, false)
+	if err != nil || prevA.Count != 0 {
+		t.Fatalf("snapshot still referenced via relative path must not be orphaned: err=%v prev=%+v", err, prevA)
+	}
+	resA, err := DeleteChangeLogsWithOptions(dataA, []string{rAbs.ID}, ChangeLogDeleteOptions{
+		SnapDir:               snapDir,
+		DeleteOrphanSnapshots: true,
+	})
+	if err != nil || resA.RecordsDeleted != 1 || resA.SnapshotsDeleted != 0 {
+		t.Fatalf("unexpected delete result (abs deleted, rel kept): err=%v res=%+v", err, resA)
+	}
+	if _, err := os.Stat(absSnap); err != nil {
+		t.Fatalf("shared snapshot must remain on disk: %v", err)
+	}
+	_ = rRel
+
+	// Direction B: deleted record holds relative path, surviving record holds absolute path.
+	dataB := filepath.Join(tmp, "dir_b")
+	rRel2, err := AppendChangeLog(dataB, ChangeRecord{
+		ID:           "chg-rel-2",
+		Category:     "config",
+		Action:       "visual_save",
+		AgentID:      "claude",
+		TargetPath:   filepath.Join(tmp, "other_b.json"),
+		SnapshotPath: relSnap,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rAbs2, err := AppendChangeLog(dataB, ChangeRecord{
+		ID:           "chg-abs-2",
+		Category:     "config",
+		Action:       "visual_save",
+		AgentID:      "claude",
+		TargetPath:   filepath.Join(tmp, "other_b2.json"),
+		SnapshotPath: absSnap,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevB, err := PreviewOrphanSnapshots(dataB, snapDir, []string{rRel2.ID}, false)
+	if err != nil || prevB.Count != 0 {
+		t.Fatalf("snapshot still referenced via absolute path must not be orphaned: err=%v prev=%+v", err, prevB)
+	}
+	resB, err := DeleteChangeLogsWithOptions(dataB, []string{rRel2.ID}, ChangeLogDeleteOptions{
+		SnapDir:               snapDir,
+		DeleteOrphanSnapshots: true,
+	})
+	if err != nil || resB.RecordsDeleted != 1 || resB.SnapshotsDeleted != 0 {
+		t.Fatalf("unexpected delete result (rel deleted, abs kept): err=%v res=%+v", err, resB)
+	}
+	if _, err := os.Stat(absSnap); err != nil {
+		t.Fatalf("shared snapshot must remain on disk (reverse direction): %v", err)
+	}
+
+	// Direction C: deleting both relative & absolute references at once deduplicates to 1 orphan and deletes it cleanly.
+	if _, err := AppendChangeLog(dataB, ChangeRecord{
+		ID:           "chg-rel-dup",
+		Category:     "config",
+		Action:       "visual_save",
+		AgentID:      "claude",
+		TargetPath:   filepath.Join(tmp, "other_b3.json"),
+		SnapshotPath: relSnap,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	prevC, err := PreviewOrphanSnapshots(dataB, snapDir, []string{rAbs2.ID, "chg-rel-dup"}, false)
+	if err != nil || prevC.Count != 1 {
+		t.Fatalf("expected deduplicated orphan count 1, got err=%v prev=%+v", err, prevC)
+	}
+	resC, err := DeleteChangeLogsWithOptions(dataB, []string{rAbs2.ID, "chg-rel-dup"}, ChangeLogDeleteOptions{
+		SnapDir:               snapDir,
+		DeleteOrphanSnapshots: true,
+	})
+	if err != nil || resC.RecordsDeleted != 2 || resC.SnapshotsDeleted != 1 {
+		t.Fatalf("expected 2 records + 1 deduplicated snapshot deleted, got err=%v res=%+v", err, resC)
+	}
+	if _, err := os.Stat(absSnap); !os.IsNotExist(err) {
+		t.Fatalf("expected unreferenced snapshot deleted once all aliases removed, stat err=%v", err)
+	}
+}
+
+func TestDeleteIntermediateChangeRecordPreservesPredecessorAfterStateAndSnapshot(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	snapDir := filepath.Join(tmp, "snapshots")
+	target := filepath.Join(tmp, "settings.json")
+
+	// Sequential edits A (v0->v1), B (v1->v2), C (v2->v3)
+	if err := os.WriteFile(target, []byte("v0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapA, err := CreateSnapshot(snapDir, "claude", target, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapB, err := CreateSnapshot(snapDir, "claude", target, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapC, err := CreateSnapshot(snapDir, "claude", target, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("v3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base, ok := GetBaselineSnapshot(snapDir, "claude", target)
+	if !ok {
+		t.Fatal("expected baseline snapshot")
+	}
+
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	if _, err := AppendChangeLog(tmp, ChangeRecord{
+		ID: "chg-a", Timestamp: t0, Category: "config", Action: "visual_save", AgentID: "claude",
+		TargetPath: target, SnapshotPath: snapA.SnapPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AppendChangeLog(tmp, ChangeRecord{
+		ID: "chg-b", Timestamp: t0.Add(time.Minute), Category: "config", Action: "visual_save", AgentID: "claude",
+		TargetPath: target, SnapshotPath: snapB.SnapPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AppendChangeLog(tmp, ChangeRecord{
+		ID: "chg-c", Timestamp: t0.Add(2 * time.Minute), Category: "config", Action: "visual_save", AgentID: "claude",
+		TargetPath: target, SnapshotPath: snapC.SnapPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deleting middle record B must recognize snapB is handed off to A -> 0 orphan snapshots.
+	prevB, err := PreviewOrphanSnapshots(tmp, snapDir, []string{"chg-b"}, false)
+	if err != nil || prevB.Count != 0 {
+		t.Fatalf("snapB is still required for A's full diff, expected 0 orphans, got err=%v prev=%+v", err, prevB)
+	}
+	resB, err := DeleteChangeLogsWithOptions(tmp, []string{"chg-b"}, ChangeLogDeleteOptions{
+		SnapDir:               snapDir,
+		DeleteOrphanSnapshots: true,
+	})
+	if err != nil || resB.RecordsDeleted != 1 || resB.SnapshotsDeleted != 0 {
+		t.Fatalf("unexpected delete B result: err=%v res=%+v", err, resB)
+	}
+	if _, err := os.Stat(snapB.SnapPath); err != nil {
+		t.Fatalf("snapB must remain on disk while A needs it: %v", err)
+	}
+	if len(resB.UpdatedRecords) != 1 || resB.UpdatedRecords[0].ID != "chg-a" {
+		t.Fatalf("expected chg-a updated with after-state handoff, got %+v", resB.UpdatedRecords)
+	}
+	if len(resB.UpdatedRecords[0].Files) != 1 ||
+		resB.UpdatedRecords[0].Files[0].AfterState != ChangeAfterStateSnapshot ||
+		resB.UpdatedRecords[0].Files[0].AfterSnapshotPath != snapB.SnapPath {
+		t.Fatalf("unexpected chg-a handed-off files: %+v", resB.UpdatedRecords[0].Files)
+	}
+
+	// Reload from disk and verify handoff persisted cleanly.
+	loaded, err := ListChangeLogs(tmp, 20)
+	if err != nil || len(loaded) != 2 || loaded[1].ID != "chg-a" {
+		t.Fatalf("unexpected remaining records: err=%v loaded=%+v", err, loaded)
+	}
+	if len(loaded[1].Files) != 1 ||
+		loaded[1].Files[0].AfterState != ChangeAfterStateSnapshot ||
+		loaded[1].Files[0].AfterSnapshotPath != snapB.SnapPath ||
+		!loaded[1].CanRollback {
+		t.Fatalf("persisted chg-a handoff mismatch: %+v", loaded[1])
+	}
+
+	// Once A is also deleted with DeleteOrphanSnapshots=true, BOTH snapA and snapB are freed while snapC/base/target survive.
+	prevA, err := PreviewOrphanSnapshots(tmp, snapDir, []string{"chg-a"}, false)
+	if err != nil || prevA.Count != 2 {
+		t.Fatalf("expected 2 orphans (snapA+snapB) when deleting A, got err=%v prev=%+v", err, prevA)
+	}
+	resA, err := DeleteChangeLogsWithOptions(tmp, []string{"chg-a"}, ChangeLogDeleteOptions{
+		SnapDir:               snapDir,
+		DeleteOrphanSnapshots: true,
+	})
+	if err != nil || resA.RecordsDeleted != 1 || resA.SnapshotsDeleted != 2 {
+		t.Fatalf("expected 1 record + 2 snapshots (snapA+snapB) deleted, got err=%v res=%+v", err, resA)
+	}
+	for _, removed := range []string{snapA.SnapPath, snapB.SnapPath} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected %s deleted once A removed, stat err=%v", removed, err)
+		}
+	}
+	for _, kept := range []string{snapC.SnapPath, base.SnapPath, target} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s preserved, err=%v", kept, err)
+		}
+	}
+}
+
+func TestDeleteChangeLogsKeepsVersionAcrossDeletionOrders(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		batches [][]string
+	}{
+		{"batch", [][]string{{"b", "c"}}},
+		{"old_to_new", [][]string{{"b"}, {"c"}}},
+		{"new_to_old", [][]string{{"c"}, {"b"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			snapDir := filepath.Join(root, "snapshots")
+			if err := os.MkdirAll(snapDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(root, "config.txt")
+			for i, id := range []string{"a", "b", "c", "d"} {
+				path := filepath.Join(snapDir, id+".txt")
+				if err := os.WriteFile(path, []byte("before_"+id), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := AppendChangeLog(root, ChangeRecord{
+					ID: id, Timestamp: time.Unix(int64(i+1), 0), TargetPath: target, SnapshotPath: path,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, ids := range tc.batches {
+				if _, err := DeleteChangeLogsWithOptions(root, ids, ChangeLogDeleteOptions{
+					SnapDir: snapDir, DeleteOrphanSnapshots: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			records, err := ListChangeLogs(root, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(records) != 2 || records[0].ID != "d" || records[1].ID != "a" {
+				t.Fatalf("wrong survivors: %+v", records)
+			}
+			a := records[1]
+			if len(a.Files) != 1 || a.Files[0].AfterState != ChangeAfterStateSnapshot {
+				t.Fatalf("missing preserved after version: %+v", a)
+			}
+			after, err := os.ReadFile(a.Files[0].AfterSnapshotPath)
+			if err != nil || string(after) != "before_b" {
+				t.Fatalf("A's original after version changed: %q, %v", after, err)
+			}
+			if _, err := os.Stat(filepath.Join(snapDir, "c.txt")); !os.IsNotExist(err) {
+				t.Fatalf("unused C snapshot should be reclaimed: %v", err)
+			}
+		})
+	}
+}
+
+func TestDeleteChangeLogsRetainsEachFileAfterState(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	snapDir := filepath.Join(root, "snapshots")
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	first, second, third := filepath.Join(root, "first.txt"), filepath.Join(root, "second.txt"), filepath.Join(root, "third.txt")
+	aSnap, bSnap := filepath.Join(snapDir, "a.txt"), filepath.Join(snapDir, "b.txt")
+	for _, path := range []string{aSnap, bSnap} {
+		if err := os.WriteFile(path, []byte(path), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := ChangeRecord{ID: "a", Timestamp: time.Unix(1, 0), Files: []RollbackFileEntry{
+		{TargetPath: first, SnapshotPath: aSnap, ExistedBefore: true},
+		{TargetPath: second, ExistedBefore: false},
+		{TargetPath: third, SnapshotPath: aSnap, ExistedBefore: true},
+	}}
+	b := ChangeRecord{ID: "b", Timestamp: time.Unix(2, 0), Files: []RollbackFileEntry{
+		{TargetPath: first, SnapshotPath: bSnap, ExistedBefore: true},
+		{TargetPath: second, ExistedBefore: false},
+		{TargetPath: third, SnapshotPath: filepath.Join(snapDir, "missing.txt"), ExistedBefore: true},
+	}}
+	for _, rec := range []ChangeRecord{a, b} {
+		if _, err := AppendChangeLog(root, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := DeleteChangeLogsWithOptions(root, []string{"b"}, ChangeLogDeleteOptions{
+		SnapDir: snapDir, DeleteOrphanSnapshots: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	records, err := ListChangeLogs(root, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 1 || len(records[0].Files) != 3 {
+		t.Fatalf("wrong survivors: %+v", records)
+	}
+	files := records[0].Files
+	if files[0].AfterState != ChangeAfterStateSnapshot || files[0].AfterSnapshotPath != bSnap ||
+		files[1].AfterState != ChangeAfterStateAbsent || files[2].AfterState != ChangeAfterStateMissing {
+		t.Fatalf("per-file versions lost: %+v", files)
 	}
 }

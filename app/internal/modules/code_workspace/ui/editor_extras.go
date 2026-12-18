@@ -1,13 +1,8 @@
 package ui
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"image"
-	_ "image/gif"
-	_ "image/jpeg"
-	_ "image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +13,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	gitops "agent_deck/internal/drivers/git"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/uistore"
 	codews "agent_deck/internal/modules/code_workspace"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -26,18 +22,8 @@ import (
 
 const maxPreviewImageBytes = 20 << 20 // 20 MiB
 
-var rasterImageExts = map[string]bool{
-	".png":  true,
-	".jpg":  true,
-	".jpeg": true,
-	".webp": true,
-	".gif":  true,
-	".bmp":  true,
-	".ico":  true,
-}
-
 func isRasterImagePath(p string) bool {
-	return rasterImageExts[strings.ToLower(filepath.Ext(p))]
+	return codews.IsRasterImageExt(p)
 }
 
 func isSVGPath(p string) bool {
@@ -52,7 +38,23 @@ func (t *codeEditorTab) isSVGFile() bool {
 	return t != nil && isSVGPath(t.Path)
 }
 
-// isImageFile reports whether this tab should currently render the visual image/SVG preview.
+func (t *codeEditorTab) isCSVTableFile() bool {
+	return t != nil && codews.IsTablePreviewExt(t.Path)
+}
+
+func (t *codeEditorTab) effectiveSVGMode() string {
+	if t == nil {
+		return "split"
+	}
+	switch t.SVGViewMode {
+	case "source", "preview", "split":
+		return t.SVGViewMode
+	default:
+		return "split"
+	}
+}
+
+// isImageFile reports whether this tab should render the full-pane visual image/SVG preview.
 func (t *codeEditorTab) isImageFile() bool {
 	if t == nil {
 		return false
@@ -60,12 +62,71 @@ func (t *codeEditorTab) isImageFile() bool {
 	if t.isRasterImageFile() {
 		return true
 	}
-	return t.isSVGFile() && !t.SVGSourceMode
+	return t.isSVGFile() && t.effectiveSVGMode() == "preview"
+}
+
+func (t *codeEditorTab) isSVGSplitActive() bool {
+	return t != nil && t.isSVGFile() && t.effectiveSVGMode() == "split" && t.EditBuf != nil
+}
+
+func (t *codeEditorTab) isCSVTableActive() bool {
+	return t != nil && t.isCSVTableFile() && !t.TableSourceMode && t.EditBuf != nil && !t.IsBinary && !t.TooLarge
 }
 
 // =============================================================================
-// 1. Native GPU Image & SVG Preview
+// 1. Native GPU Image, Multi-Frame ICO/CUR & SVG Preview
 // =============================================================================
+
+func copyLoadedImageTabFields(dst, src *codeEditorTab) {
+	dst.Loading = false
+	dst.LoadErr = src.LoadErr
+	dst.Size = src.Size
+	dst.ModTime = src.ModTime
+	dst.TooLarge = src.TooLarge
+	dst.IsBinary = false
+	dst.ImageSource = src.ImageSource
+	dst.ImageFormat = src.ImageFormat
+	dst.ImageWidth = src.ImageWidth
+	dst.ImageHeight = src.ImageHeight
+	dst.ImageZoom = src.ImageZoom
+	dst.ImageFitMode = src.ImageFitMode
+	dst.ImageIsCursor = src.ImageIsCursor
+	dst.ImageFrames = src.ImageFrames
+	dst.ImageDecodedFrame = src.ImageDecodedFrame
+	dst.ImageSelectedFrame = src.ImageSelectedFrame
+}
+
+func applyRasterImageBytes(tab *codeEditorTab, raw []byte, size int64, modTime time.Time) {
+	tab.Loading = false
+	tab.LoadErr = ""
+	tab.Size = size
+	tab.ModTime = modTime
+	tab.IsBinary = false
+	tab.TooLarge = false
+	tab.ImageSource = nil
+	tab.ImageDecodedFrame = -1
+	tab.ImageSelectedFrame = 0
+	tab.ImageFitMode = true
+	if tab.ImageZoom <= 0 {
+		tab.ImageZoom = 1.0
+	}
+	prev, err := codews.DecodeImagePreview(tab.Path, raw)
+	if err != nil {
+		tab.LoadErr = err.Error()
+		return
+	}
+	tab.ImageFormat = prev.Format
+	tab.ImageWidth = prev.Width
+	tab.ImageHeight = prev.Height
+	tab.ImageIsCursor = prev.IsCursor
+	tab.ImageFrames = prev.Frames
+	if len(prev.Frames) > 0 {
+		if decoded, derr := ui.DecodeImage(prev.Frames[0].PNGBytes); derr == nil {
+			tab.ImageSource = decoded
+			tab.ImageDecodedFrame = 0
+		}
+	}
+}
 
 func loadRasterImageTab(tab *codeEditorTab, filePath string) {
 	info, err := os.Stat(filePath)
@@ -87,21 +148,113 @@ func loadRasterImageTab(tab *codeEditorTab, filePath string) {
 		tab.LoadErr = err.Error()
 		return
 	}
-	tab.Loading = false
-	tab.LoadErr = ""
-	tab.IsBinary = false
-	tab.TooLarge = false
-	tab.ImageBytes = raw
-	if tab.ImageZoom <= 0 {
-		tab.ImageZoom = 1.0
+	applyRasterImageBytes(tab, raw, info.Size(), info.ModTime())
+}
+
+func (m *Module) loadRemoteRasterImageTab(ctx context.Context, tab *codeEditorTab, uri string) {
+	raw, mtime, err := m.readRemoteSSHRawBytes(ctx, uri, maxPreviewImageBytes)
+	if err != nil {
+		tab.Loading = false
+		tab.LoadErr = err.Error()
+		return
 	}
-	if cfg, _, cerr := image.DecodeConfig(bytes.NewReader(raw)); cerr == nil {
-		tab.ImageWidth = cfg.Width
-		tab.ImageHeight = cfg.Height
+	applyRasterImageBytes(tab, raw, int64(len(raw)), mtime)
+}
+
+func parseSVGPreviewBytes(raw []byte) (w, h float32, parsed *ui.SVG, unsupported []string, errMsg string) {
+	if pw, ph, ok := codews.ParseSVGDimensions(raw); ok {
+		w, h = pw, ph
 	}
-	if decoded, derr := ui.DecodeImage(raw); derr == nil {
-		tab.ImageSource = decoded
+	svg, err := ui.ParseSVG(raw)
+	if err != nil {
+		return w, h, nil, nil, err.Error()
 	}
+	return w, h, svg, svg.Unsupported(), ""
+}
+
+type svgPreviewParseResult struct {
+	ver         uint64
+	w, h        float32
+	svg         *ui.SVG
+	unsupported []string
+	errMsg      string
+}
+
+func (m *Module) scheduleSVGPreviewParse(tab *codeEditorTab) {
+	if tab == nil || tab.EditBuf == nil || !tab.isSVGFile() {
+		return
+	}
+	ver := tab.EditBuf.Version()
+	if tab.cachedSVGValid && tab.cachedSVGVer == ver {
+		return
+	}
+	if !m.shouldRunWorkspaceIOAsync() {
+		raw := []byte(tab.EditBuf.String())
+		w, h, parsed, unsup, errMsg := parseSVGPreviewBytes(raw)
+		tab.SVGWidth = w
+		tab.SVGHeight = h
+		tab.cachedSVG = parsed
+		tab.SVGUnsupported = unsup
+		tab.cachedSVGErr = errMsg
+		tab.cachedSVGVer = ver
+		tab.svgQueuedVer = ver
+		tab.cachedSVGValid = true
+		tab.svgRenderRev++
+		return
+	}
+	runners := tab.ensurePreviewRunners()
+	if tab.svgQueuedVer == ver && (tab.svgParseTimer != nil || runners.svg.Running()) {
+		return
+	}
+	tab.svgQueuedVer = ver
+	if tab.svgParseTimer != nil {
+		tab.svgParseTimer.Stop()
+	}
+	delay := 90 * time.Millisecond
+	if tab.EditBuf.Len() >= 256*1024 {
+		delay = 280 * time.Millisecond
+	}
+	buf, gen := tab.EditBuf, tab.LoadGen
+	tab.svgParseTimer = time.AfterFunc(delay, func() {
+		m.updateUI(func() {
+			if tab.LoadGen != gen || tab.EditBuf != buf || tab.svgQueuedVer != ver {
+				uikit.MarkScopedUpdate()
+				return
+			}
+			tab.svgParseTimer = nil
+			curVer := buf.Version()
+			if tab.cachedSVGValid && tab.cachedSVGVer == curVer {
+				uikit.MarkScopedUpdate()
+				return
+			}
+			textSnap := buf.Snapshot()
+			uistore.RunLatest(&tab.ensurePreviewRunners().svg, context.Background(), m.updateUI,
+				func(ctx context.Context) svgPreviewParseResult {
+					if ctx.Err() != nil {
+						return svgPreviewParseResult{}
+					}
+					w, h, parsed, unsup, errMsg := parseSVGPreviewBytes([]byte(textSnap.String()))
+					return svgPreviewParseResult{ver: curVer, w: w, h: h, svg: parsed, unsupported: unsup, errMsg: errMsg}
+				},
+				func(out svgPreviewParseResult) {
+					if tab.LoadGen != gen || tab.EditBuf != buf || buf.Version() != out.ver {
+						uikit.MarkScopedUpdate()
+						return
+					}
+					tab.SVGWidth = out.w
+					tab.SVGHeight = out.h
+					tab.cachedSVG = out.svg
+					tab.SVGUnsupported = out.unsupported
+					tab.cachedSVGErr = out.errMsg
+					tab.cachedSVGVer = out.ver
+					tab.cachedSVGValid = true
+					tab.svgRenderRev++
+					m.editorRev.Bump()
+				},
+			)
+			uikit.MarkScopedUpdate()
+		})
+	})
 }
 
 func (m *Module) ensureTabImageDecoded(tab *codeEditorTab) (img ui.ImageSource, svg *ui.SVG, errMsg string) {
@@ -109,105 +262,325 @@ func (m *Module) ensureTabImageDecoded(tab *codeEditorTab) (img ui.ImageSource, 
 		return nil, nil, ""
 	}
 	if tab.isSVGFile() {
-		var raw []byte
 		if tab.EditBuf != nil {
 			ver := tab.EditBuf.Version()
-			if tab.cachedSVGValid && tab.cachedSVGVer == ver {
-				return nil, tab.cachedSVG, tab.cachedSVGErr
+			if !tab.cachedSVGValid || tab.cachedSVGVer != ver {
+				m.scheduleSVGPreviewParse(tab)
 			}
-			raw = []byte(tab.EditBuf.String())
-			parsed, err := ui.ParseSVG(raw)
-			tab.cachedSVGValid = true
-			tab.cachedSVGVer = ver
-			if err != nil {
-				tab.cachedSVG = nil
-				tab.cachedSVGErr = err.Error()
-				return nil, nil, err.Error()
-			}
-			tab.cachedSVG = parsed
-			tab.cachedSVGErr = ""
-			return nil, parsed, ""
+			return nil, tab.cachedSVG, tab.cachedSVGErr
 		}
 		return nil, nil, ""
 	}
-	if tab.ImageSource != nil {
-		return tab.ImageSource, nil, ""
+	if len(tab.ImageFrames) > 0 {
+		idx := tab.ImageSelectedFrame
+		if idx < 0 || idx >= len(tab.ImageFrames) {
+			idx = 0
+			tab.ImageSelectedFrame = 0
+		}
+		if tab.ImageSource != nil && tab.ImageDecodedFrame == idx {
+			return tab.ImageSource, nil, ""
+		}
+		decoded, err := ui.DecodeImage(tab.ImageFrames[idx].PNGBytes)
+		if err != nil {
+			return nil, nil, err.Error()
+		}
+		// 仅保留当前激活帧纹理引用，切换尺寸帧时释放旧帧纹理，杜绝多帧图标纹理累积驻留。
+		tab.ImageSource = decoded
+		tab.ImageDecodedFrame = idx
+		return decoded, nil, ""
 	}
-	if len(tab.ImageBytes) == 0 {
-		return nil, nil, ""
+	return tab.ImageSource, nil, ""
+}
+
+func imageScaleBounds(natW, natH float32) (minScale, maxScale float32) {
+	major := max(float32(1), max(natW, natH))
+	minScale = min(float32(1), float32(16)/major)
+	maxScale = min(float32(8.0), float32(16384)/major)
+	if maxScale < minScale {
+		maxScale = minScale
 	}
-	decoded, err := ui.DecodeImage(tab.ImageBytes)
-	if err != nil {
-		return nil, nil, err.Error()
+	return minScale, maxScale
+}
+
+func stepImageZoom(curScale, natW, natH float32, zoomIn bool) float32 {
+	minScale, maxScale := imageScaleBounds(natW, natH)
+	var next float32
+	if zoomIn {
+		if curScale < 0.5 {
+			next = curScale * 1.25
+		} else {
+			next = curScale + 0.25
+		}
+	} else {
+		if curScale <= 0.5 {
+			next = curScale * 0.8
+		} else {
+			next = curScale - 0.25
+		}
 	}
-	tab.ImageSource = decoded
-	return decoded, nil, ""
+	return min(maxScale, max(minScale, next))
+}
+
+// computeImageDisplayDims computes aspect-ratio-preserving rendered dimensions and effective zoom factor
+// from natural image size and measured viewport size (uniformly clamping scale so W:H never distorts).
+func computeImageDisplayDims(natW, natH, viewW, viewH, zoom float32, fitMode, inSplit bool) (w, h, effScale float32) {
+	if natW <= 0 || natH <= 0 {
+		natW, natH = 256, 256
+	}
+	if zoom <= 0 {
+		zoom = 1.0
+	}
+	const chromePad = float32(76) // 24*2 outer padding + 14*2 frame padding
+	availW := viewW - chromePad
+	availH := viewH - chromePad
+	if viewW <= 0 || viewH <= 0 {
+		fallback := float32(460)
+		if inSplit {
+			fallback = 340
+		}
+		availW, availH = fallback, fallback
+	}
+
+	availW, availH = max(1, availW), max(1, availH)
+	scale := zoom
+	if fitMode {
+		if natW > availW || natH > availH {
+			scale = min(availW/natW, availH/natH)
+		} else if natW < 64 && natH < 64 {
+			scale = min(float32(4.0), min(128.0/max(natW, natH), min(availW/natW, availH/natH)))
+		} else {
+			scale = 1.0
+		}
+	}
+
+	minScale, maxScale := imageScaleBounds(natW, natH)
+	scale = min(maxScale, max(minScale, scale))
+	return natW * scale, natH * scale, scale
+}
+
+func paintTransparencyCheckerboard(pt *ui.Painter, r ui.Rect, dark bool) {
+	c1 := style.Hex("#F3F4F6")
+	c2 := style.Hex("#E2E6EE")
+	if dark {
+		c1 = style.Hex("#1E2430")
+		c2 = style.Hex("#283040")
+	}
+	pt.Fill(r, c1, 8)
+	const tile = float32(12)
+	for y := r.Y; y < r.Y+r.H; y += tile {
+		rowIdx := int((y - r.Y) / tile)
+		h := min(tile, r.Y+r.H-y)
+		for x := r.X; x < r.X+r.W; x += tile {
+			colIdx := int((x - r.X) / tile)
+			if (rowIdx+colIdx)%2 == 0 {
+				continue
+			}
+			w := min(tile, r.X+r.W-x)
+			pt.Fill(ui.Rect{X: x, Y: y, W: w, H: h}, c2, 0)
+		}
+	}
 }
 
 func (m *Module) renderImageFilePreview(p uikit.Palette, tab *codeEditorTab) {
+	if tab != nil && tab.isSVGFile() {
+		ui.DynamicOn(func() uint64 {
+			m.editorRev.Track()
+			return tab.svgRenderRev
+		}, func(_ uint64) {
+			m.renderVisualImagePane(p, tab, false)
+		})
+		return
+	}
+	m.renderVisualImagePane(p, tab, false)
+}
+
+func (m *Module) renderVisualImagePane(p uikit.Palette, tab *codeEditorTab, inSplit bool) {
 	if tab == nil {
 		return
 	}
 	if tab.ImageZoom <= 0 {
 		tab.ImageZoom = 1.0
 	}
+	bgMode := tab.ImageBgMode
+	if bgMode == "" {
+		bgMode = "checker"
+	}
 	imgSrc, svgSrc, decErr := m.ensureTabImageDecoded(tab)
 
-	ui.Column().Key("cws-img-prev-"+tab.Path).Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Background(p.Canvas)).Children(func() {
-		// Compact zoom & info toolbar
-		ui.Row().Unselectable().Style(style.Height(32), style.NoShrink(true), style.Padding(0, 12), style.Gap(6), style.Align(style.Center), style.Background(p.SurfaceSub), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
-			if tab.ImageWidth > 0 && tab.ImageHeight > 0 {
-				uikit.RenderBadge(p, p.Card, p.TextSecondary, fmt.Sprintf("%d × %d px", tab.ImageWidth, tab.ImageHeight))
-			}
-			uikit.RenderBadge(p, p.Card, p.TextMuted, uikit.FormatBytes(tab.Size))
-			ui.Spacer()
-			uikit.RenderPillButton(p, "cws-img-zout", nil, "-", false, func() {
-				tab.ImageZoom = max(float32(0.15), tab.ImageZoom-0.25)
-				m.editorRev.Bump()
-			})
-			uikit.RenderPillButton(p, "cws-img-z100", nil, fmt.Sprintf("%d%%", int(tab.ImageZoom*100+0.5)), false, func() {
-				tab.ImageZoom = 1.0
-				m.editorRev.Bump()
-			})
-			uikit.RenderPillButton(p, "cws-img-zin", nil, "+", false, func() {
-				tab.ImageZoom = min(float32(6.0), tab.ImageZoom+0.25)
-				m.editorRev.Bump()
-			})
+	dispW, dispH := float32(tab.ImageWidth), float32(tab.ImageHeight)
+	var curFrame *codews.PreviewImageFrame
+	if len(tab.ImageFrames) > 0 {
+		idx := tab.ImageSelectedFrame
+		if idx < 0 || idx >= len(tab.ImageFrames) {
+			idx = 0
+		}
+		curFrame = &tab.ImageFrames[idx]
+		dispW, dispH = float32(curFrame.Width), float32(curFrame.Height)
+	} else if tab.isSVGFile() && tab.SVGWidth > 0 && tab.SVGHeight > 0 {
+		dispW, dispH = tab.SVGWidth, tab.SVGHeight
+	}
+	if dispW <= 0 || dispH <= 0 {
+		dispW, dispH = 256, 256
+	}
+
+	vpSizeSig := ui.NewSignal(ui.Size{})
+	dimsMemo := ui.NewMemo(func() [3]float32 {
+		m.editorRev.Track()
+		sz := vpSizeSig.Get()
+		w, h, sc := computeImageDisplayDims(dispW, dispH, sz.Width, sz.Height, tab.ImageZoom, tab.ImageFitMode, inSplit)
+		return [3]float32{w, h, sc}
+	})
+
+	ui.Column().Key("cws-img-prev-"+tab.Path).Style(style.Grow(1), style.MinHeight(0), style.MinWidth(0), style.Width(style.Fill), style.Background(p.Canvas)).Children(func() {
+		// Compact zoom, background board & metadata toolbar
+		ui.Row().Unselectable().Style(style.MinHeight(30), style.NoShrink(true), style.Padding(3, 10), style.Gap(5), style.Align(style.Center), style.Wrap(true), style.Background(p.SurfaceSub), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+			fmtLabel := tab.ImageFormat
 			if tab.isSVGFile() {
-				uikit.RenderToggleChip(p, "cws-svg-src", i18n.T("t_codews_btn_md_source"), tab.SVGSourceMode, func() {
-					tab.SVGSourceMode = !tab.SVGSourceMode
+				fmtLabel = "SVG"
+			}
+			if fmtLabel != "" {
+				uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, fmtLabel)
+			}
+			if dispW > 0 && dispH > 0 {
+				uikit.RenderBadge(p, p.Card, p.TextSecondary, fmt.Sprintf("%d × %d px", int(dispW+0.5), int(dispH+0.5)))
+			}
+			if curFrame != nil && curFrame.BitsPerPixel > 0 {
+				uikit.RenderBadge(p, p.Card, p.TextMuted, fmt.Sprintf("%dbpp", curFrame.BitsPerPixel))
+			}
+			if curFrame != nil && tab.ImageIsCursor {
+				uikit.RenderBadge(p, p.CyanSoft, p.Cyan, i18n.Tf("t_codews_preview_hotspot_fmt", i18n.Args{"x": curFrame.HotspotX, "y": curFrame.HotspotY}))
+			}
+			if tab.Size > 0 {
+				uikit.RenderBadge(p, p.Card, p.TextMuted, uikit.FormatBytes(tab.Size))
+			}
+			ui.Spacer()
+			for _, bm := range []struct {
+				id, lblKey string
+			}{
+				{"checker", "t_codews_preview_bg_checker"},
+				{"light", "t_codews_preview_bg_light"},
+				{"dark", "t_codews_preview_bg_dark"},
+			} {
+				bID := bm.id
+				uikit.RenderToggleChip(p, "cws-img-bg-"+bID, i18n.T(bm.lblKey), bgMode == bID, func() {
+					tab.ImageBgMode = bID
 					m.editorRev.Bump()
 				})
 			}
+			uikit.RenderToggleChip(p, "cws-img-fit", i18n.T("t_codews_preview_zoom_fit"), tab.ImageFitMode, func() {
+				tab.ImageFitMode = !tab.ImageFitMode
+				if !tab.ImageFitMode {
+					tab.ImageZoom = 1.0
+				}
+				m.editorRev.Bump()
+			})
+			uikit.RenderPillButton(p, "cws-img-zout", nil, "-", false, func() {
+				curScale := dimsMemo.Peek()[2]
+				tab.ImageFitMode = false
+				tab.ImageZoom = stepImageZoom(curScale, dispW, dispH, false)
+				m.editorRev.Bump()
+			})
+			z100Btn := ui.ButtonBase().Key("cws-img-z100").Style(
+				style.Height(24), style.Padding(0, 8), style.Radius(6),
+				style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true),
+				style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Border),
+				style.Hover(style.Background(p.CardHover)), uikit.ControlMotion,
+			).Label("100%")
+			z100Btn.Children(func() {
+				ui.Text(func() string {
+					sc := dimsMemo.Get()[2]
+					return fmt.Sprintf("%d%%", max(1, int(sc*100+0.5)))
+				}).Style(style.FontSize(p.FS(11)), style.FontFeatures("tnum"), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextSecondary), style.SingleLine(true))
+			})
+			z100Btn.OnClick(uikit.Action(func() {
+				tab.ImageFitMode = false
+				tab.ImageZoom = 1.0
+				m.editorRev.Bump()
+			}))
+			uikit.RenderPillButton(p, "cws-img-zin", nil, "+", false, func() {
+				curScale := dimsMemo.Peek()[2]
+				tab.ImageFitMode = false
+				tab.ImageZoom = stepImageZoom(curScale, dispW, dispH, true)
+				m.editorRev.Bump()
+			})
 		})
+
+		// Multi-frame selector strip for .ico / .cur containers with multiple resolutions
+		if len(tab.ImageFrames) > 1 {
+			ui.Row().Key("cws-ico-frames").Unselectable().Style(style.Padding(4, 10), style.Gap(5), style.Align(style.Center), style.Wrap(true), style.Background(p.Card), style.BorderColor(p.Divider), style.BorderWidth(0, 0, 1, 0), style.NoShrink(true)).Children(func() {
+				ui.Text(fmt.Sprintf("%s (%d)", i18n.T("t_codews_preview_ico_frames"), len(tab.ImageFrames))).Style(style.FontSize(p.FS(10.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.TextMuted), style.NoShrink(true))
+				for i, fr := range tab.ImageFrames {
+					idx := i
+					lbl := fmt.Sprintf("%d×%d", fr.Width, fr.Height)
+					if fr.Format != "" {
+						lbl += " " + fr.Format
+					}
+					uikit.RenderToggleChip(p, fmt.Sprintf("cws-ico-fr-%d", idx), lbl, tab.ImageSelectedFrame == idx, func() {
+						tab.ImageSelectedFrame = idx
+						m.editorRev.Bump()
+					})
+				}
+			})
+		}
+
+		if tab.isSVGFile() && len(tab.SVGUnsupported) > 0 && decErr == "" {
+			ui.Row().Key("cws-svg-warn").Unselectable().Style(style.Padding(4, 10), style.Gap(6), style.Align(style.Center), style.Background(p.WarningSoft), style.BorderColor(p.Warning.Alpha(0.35)), style.BorderWidth(0, 0, 1, 0), style.NoShrink(true)).Children(func() {
+				ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(12, 12), style.TextColor(p.Warning), style.NoShrink(true))
+				ui.Text(fmt.Sprintf("%s (%s)", i18n.T("t_codews_preview_svg_unsupported"), strings.Join(tab.SVGUnsupported, ", "))).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.Warning), style.Grow(1), style.SingleLine(true))
+			})
+		}
 
 		if decErr != "" {
 			ui.Column().Style(style.Grow(1), style.Align(style.Center), style.Justify(style.Center), style.Padding(24), style.Gap(8)).Children(func() {
 				ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(22, 22), style.TextColor(p.Warning))
 				ui.Text(decErr).Style(style.FontSize(p.FS(12)), style.TextColor(p.TextSecondary))
+				if tab.isSVGFile() && !inSplit {
+					uikit.RenderPillButton(p, "cws-svg-err-src", uikit.IconCode, i18n.T("t_codews_preview_svg_open_source"), false, func() {
+						tab.SVGViewMode = "source"
+						m.editorRev.Bump()
+					})
+				}
 			})
 			return
 		}
 
-		ui.ScrollView().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill)).Children(func() {
-			ui.Column().Style(style.Width(style.Fill), style.MinHeight(360), style.Padding(24), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
-				frame := ui.Box().Style(
-					style.Padding(12), style.Radius(10),
-					style.Background(p.Card), style.BorderWidth(1), style.BorderColor(p.Border),
+		viewport := ui.ScrollView().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill))
+		vpSize := viewport.Size()
+		ui.Effect(func() {
+			sz := vpSize.Get()
+			if sz != vpSizeSig.Peek() {
+				vpSizeSig.Set(sz)
+			}
+		})
+		viewport.Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.MinHeight(240), style.Padding(24), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
+				frameAttrs := []style.Attr{
+					style.Padding(14), style.Radius(10), style.Overflow(style.Clip),
+					style.BorderWidth(1), style.BorderColor(p.Border),
 					style.Align(style.Center), style.Justify(style.Center),
-				)
+				}
+				switch bgMode {
+				case "light":
+					frameAttrs = append(frameAttrs, style.Background(style.Hex("#F8FAFC")))
+				case "dark":
+					frameAttrs = append(frameAttrs, style.Background(style.Hex("#111622")))
+				}
+				frame := ui.Box().Style(frameAttrs...)
+				if bgMode == "checker" {
+					isDark := p.Dark
+					frame.Draw(func(pt *ui.Painter, r ui.Rect) {
+						paintTransparencyCheckerboard(pt, r, isDark)
+					})
+				}
 				frame.Children(func() {
-					baseW := float32(tab.ImageWidth)
-					baseH := float32(tab.ImageHeight)
-					if baseW <= 0 || baseH <= 0 {
-						baseW, baseH = 360, 260
-					}
-					w := max(float32(24), min(float32(3600), baseW*tab.ImageZoom))
-					h := max(float32(24), min(float32(3600), baseH*tab.ImageZoom))
+					imgW := style.Width(func() float32 { return dimsMemo.Get()[0] })
+					imgH := style.Height(func() float32 { return dimsMemo.Get()[1] })
 					if svgSrc != nil {
-						uikit.Image(svgSrc).Style(style.Width(w), style.Height(h))
+						uikit.Image(svgSrc).Style(imgW, imgH)
 					} else if imgSrc != nil {
-						uikit.Image(imgSrc).Style(style.Width(w), style.Height(h))
+						uikit.Image(imgSrc).Style(imgW, imgH)
+					} else if tab.isSVGFile() {
+						ui.Text(i18n.T("t_common_loading")).Style(style.FontSize(p.FS(12)), style.TextColor(p.TextMuted))
 					} else {
 						ui.Text(i18n.T("t_codews_file_binary")).Style(style.FontSize(p.FS(12)), style.TextColor(p.TextMuted))
 					}
@@ -272,6 +645,7 @@ func (m *Module) loadTabGitHeadDiffBaseAsync(tab *codeEditorTab) {
 				tab.SecondaryState.DiffBase = tab.OrigBuf
 			}
 		}
+		m.syncTearOutWindowForTab(tab)
 		m.editorRev.Bump()
 	}
 
@@ -333,21 +707,41 @@ func (m *Module) refreshOpenTabsGitHeadDiffBase(repoDir string) {
 
 // FormatActiveCodeTab formats the currently active source tab (Shift+Alt+F).
 func (m *Module) FormatActiveCodeTab() {
-	tab := m.focusedCodeTab()
+	m.FormatCodeTab(m.focusedCodeTab())
+}
+
+// FormatCodeTab formats the explicitly specified editor tab (used by main pane, context menus, and tear-out windows).
+func (m *Module) FormatCodeTab(tab *codeEditorTab) {
 	if tab == nil || tab.EditBuf == nil || tab.IsBinary || tab.TooLarge || tab.isRasterImageFile() {
+		return
+	}
+	if tab.ReadOnly || tab.TruncatedPreview {
+		m.toast(i18n.T("t_codews_readonly_toast_title"), tab.Name, "warning")
 		return
 	}
 	orig := tab.EditBuf.String()
 	tabPath := tab.Path
 	tabName := tab.Name
-	origVer := tab.EditBuf.Version()
+	query := m.captureLSPQuery(tab)
+	tabSize := 4
+	insertSpaces := true
+	if tab.State != nil {
+		if tab.State.TabSize > 0 {
+			tabSize = tab.State.TabSize
+		}
+		if tab.State.Indent == editor.IndentTabs {
+			insertSpaces = false
+		}
+	}
+	langID := m.tabLSPLanguageID(tab)
+	wsRoot := m.workspaceFolderRootForPath(tabPath)
 
 	applyFormatted := func(formatted, tool string, changed bool, err error) {
 		if err != nil {
 			m.toast(i18n.T("t_codews_format_err_title"), err.Error(), "error")
 			return
 		}
-		if !changed || tab.EditBuf == nil || tab.EditBuf.Version() != origVer {
+		if !changed || !query.current(m) || !writableLSPTab(tab) {
 			if !changed {
 				m.toast(i18n.T("t_codews_format_already_clean"), tabName, "info")
 			}
@@ -356,21 +750,33 @@ func (m *Module) FormatActiveCodeTab() {
 		tab.EditBuf.Edit(editor.Edit{Start: 0, End: len(orig), Text: formatted})
 		tab.Preview = false
 		tab.invalidateCachedText()
+		m.syncTearOutWindowForTab(tab)
 		m.editorRev.Bump()
 		m.toast(i18n.Tf("t_codews_format_done_toast", i18n.Args{"tool": tool}), tabName, "success")
 		m.trackFeature(telemetry.CategoryShortcut, "workspace.editor.format", "workspace", nil)
 	}
 
-	if !m.shouldRunWorkspaceIOAsync() || strings.EqualFold(filepath.Ext(tabPath), ".json") {
-		out, tool, changed, err := codews.FormatDocumentContent(context.Background(), tabPath, orig)
+	runFormat := func() (string, string, bool, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if formatted, tool, ok := m.tryFormatViaLSPWithOpts(ctx, tabPath, wsRoot, langID, orig, query, tabSize, insertSpaces); ok {
+			return formatted, tool, formatted != orig, nil
+		}
+		return codews.FormatDocumentContent(ctx, tabPath, orig)
+	}
+
+	if !m.shouldRunWorkspaceIOAsync() {
+		out, tool, changed, err := runFormat()
 		applyFormatted(out, tool, changed, err)
 		return
 	}
 
 	go func() {
-		out, tool, changed, err := codews.FormatDocumentContent(context.Background(), tabPath, orig)
+		out, tool, changed, err := runFormat()
 		m.updateUI(func() {
-			applyFormatted(out, tool, changed, err)
+			if !m.quitting {
+				applyFormatted(out, tool, changed, err)
+			}
 		})
 	}()
 }
@@ -418,6 +824,7 @@ func (m *Module) convertTabLineEnding(tab *codeEditorTab, target string) {
 		}
 	}
 	tab.LineEnding = target
+	tab.UserOverrodeEOL = true
 	if target == "CRLF" {
 		tab.EditBuf.SetLineEnding("\r\n")
 	} else {
@@ -449,6 +856,7 @@ func (m *Module) setTabLanguageOverride(tab *codeEditorTab, langName string) {
 	if tab.OrigBuf != nil {
 		tab.OrigBuf.SetLanguage(lang)
 	}
+	m.scheduleTabDiagnostics(tab)
 	m.editorRev.Bump()
 }
 
@@ -624,19 +1032,99 @@ func (m *Module) renderEditorStatusBar(p uikit.Palette, tab *codeEditorTab, live
 			})
 		})
 
+		// Problems & Bookmarks live badges + Vim mode status pill
+		type sbLeftDiagKey struct {
+			errs      int
+			warns     int
+			bms       int
+			ro        bool
+			trunc     bool
+			vimStatus string
+			ecMatched bool
+			locale    string
+		}
+		ui.DynamicOn(func() sbLeftDiagKey {
+			m.editorRev.Track()
+			errs, warns := m.totalOpenProblemsCounts()
+			return sbLeftDiagKey{
+				errs:      errs,
+				warns:     warns,
+				bms:       m.totalBookmarkCount(),
+				ro:        tab.ReadOnly,
+				trunc:     tab.TruncatedPreview,
+				vimStatus: m.vimStatusLabel(tab),
+				ecMatched: !m.codeWS.Data.DisableEditorConfig && tab.EditorConfig.Matched,
+				locale:    i18n.Active(),
+			}
+		}, func(dk sbLeftDiagKey) {
+			if dk.vimStatus != "" {
+				uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, dk.vimStatus)
+			}
+			if dk.ecMatched {
+				uikit.RenderTinyTag(p, p.SurfaceSub, p.TextSecondary, "EC")
+			}
+			probLbl := fmt.Sprintf("⊗ %d  ⚠ %d", dk.errs, dk.warns)
+			probFg := p.TextMuted
+			if dk.errs > 0 {
+				probFg = p.Danger
+			} else if dk.warns > 0 {
+				probFg = p.Warning
+			}
+			probBtn := ui.ButtonBase().Key("cws-sb-problems").Style(
+				style.Height(20), style.Padding(0, 6), style.Radius(4),
+				style.Align(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true),
+				style.Hover(style.Background(p.CardHover)),
+			).Label(i18n.T("t_codews_problems_title"))
+			probBtn.Children(func() {
+				ui.Text(probLbl).Style(style.FontSize(p.FS(10.5)), style.FontFeatures("tnum"), style.TextColor(probFg), style.SingleLine(true))
+			})
+			probBtn.OnClick(uikit.Action(func() {
+				m.OpenProblemsModal("current")
+			}))
+
+			if dk.bms > 0 {
+				renderStatusBarItemBtn(p, "cws-sb-bookmarks", i18n.Tf("t_codews_sb_bookmarks_fmt", i18n.Args{"count": dk.bms}), true, func() {
+					m.OpenProblemsModal("bookmarks")
+				})
+			}
+			if dk.ro || dk.trunc {
+				roLbl := i18n.T("t_codews_sb_readonly")
+				if dk.trunc {
+					roLbl = i18n.T("t_codews_sb_preview_ro")
+				}
+				uikit.RenderTinyTag(p, p.WarningSoft, p.Warning, roLbl)
+			}
+		})
+
 		ui.Spacer()
 
 		// Right side interactive status bar items (dynamic on editorRev)
 		type sbRightKey struct {
-			indent     string
-			eol        string
-			lang       string
-			autoSave   string
-			stickyOn   bool
-			size       int64
-			trimOnSave bool
-			eolOnSave  bool
-			locale     string
+			indent      string
+			eol         string
+			encoding    string
+			lang        string
+			autoSave    string
+			stickyOn    bool
+			size        int64
+			trimOnSave  bool
+			eolOnSave   bool
+			lineNums    string
+			whitespace  string
+			rulersCount int
+			hideGuides  bool
+			vimOn       bool
+			mcMod       string
+			ecOff       bool
+			emmetOff    bool
+			snipOff     bool
+			lspLabel    string
+			lspRunning  bool
+			inlayOff    bool
+			readOnly    bool
+			untitled    bool
+			trunc       bool
+			locale      string
 		}
 		ui.DynamicOn(func() sbRightKey {
 			m.editorRev.Track()
@@ -644,19 +1132,133 @@ func (m *Module) renderEditorStatusBar(p uikit.Palette, tab *codeEditorTab, live
 			if eol == "" {
 				eol = "LF"
 			}
+			lspLbl, lspRun := m.activeLSPStatusBadgeForTab(tab)
 			return sbRightKey{
-				indent:     editorTabIndentLabel(tab),
-				eol:        eol,
-				lang:       editorTabLanguageDisplayName(tab),
-				autoSave:   m.effectiveAutoSaveMode(),
-				stickyOn:   !m.codeWS.Data.DisableStickyScroll,
-				size:       tab.Size,
-				trimOnSave: m.codeWS.Data.TrimTrailingOnSave,
-				eolOnSave:  m.codeWS.Data.InsertNewlineOnSave,
-				locale:     i18n.Active(),
+				indent:      editorTabIndentLabel(tab),
+				eol:         eol,
+				encoding:    codews.NormalizeEncoding(tab.Encoding),
+				lang:        editorTabLanguageDisplayName(tab),
+				autoSave:    m.effectiveAutoSaveMode(),
+				stickyOn:    !m.codeWS.Data.DisableStickyScroll,
+				size:        tab.Size,
+				trimOnSave:  m.codeWS.Data.TrimTrailingOnSave,
+				eolOnSave:   m.codeWS.Data.InsertNewlineOnSave,
+				lineNums:    m.codeWS.Data.EditorLineNumbers,
+				whitespace:  m.codeWS.Data.EditorWhitespace,
+				rulersCount: len(m.codeWS.Data.EditorRulers),
+				hideGuides:  m.codeWS.Data.EditorHideIndentGuides,
+				vimOn:       m.codeWS.Data.VimModeEnabled,
+				mcMod:       m.codeWS.Data.MultiCursorModifier,
+				ecOff:       m.codeWS.Data.DisableEditorConfig,
+				emmetOff:    m.codeWS.Data.DisableEmmet,
+				snipOff:     m.codeWS.Data.DisableSnippets,
+				lspLabel:    lspLbl,
+				lspRunning:  lspRun,
+				inlayOff:    m.codeWS.Data.DisableInlayHints,
+				readOnly:    tab.ReadOnly,
+				untitled:    tab.Untitled,
+				trunc:       tab.TruncatedPreview,
+				locale:      i18n.Active(),
 			}
 		}, func(rk sbRightKey) {
 			ui.Row().Style(style.Gap(4), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+				// View options selector (Line Numbers, Whitespace, Rulers, Indent Guides, Read-Only)
+				viewAccent := rk.lineNums != "on" || rk.whitespace != "selection" || rk.rulersCount > 0 || rk.hideGuides || rk.readOnly
+				viewBtn := renderStatusBarItemBtn(p, "cws-sb-view", i18n.T("t_codews_sb_view_opts"), viewAccent, nil)
+				viewBtn.Menu(func(menu *ui.Menu) {
+					menu.Submenu(i18n.T("t_codews_view_line_numbers"), func(sub *ui.Menu) {
+						sub.Item(i18n.T("t_codews_view_ln_on")).Radio(rk.lineNums == "" || rk.lineNums == "on").OnClick(uikit.Action(func() {
+							m.SetEditorLineNumbers("on")
+						}))
+						sub.Item(i18n.T("t_codews_view_ln_relative")).Radio(rk.lineNums == "relative").OnClick(uikit.Action(func() {
+							m.SetEditorLineNumbers("relative")
+						}))
+						sub.Item(i18n.T("t_codews_view_ln_off")).Radio(rk.lineNums == "off").OnClick(uikit.Action(func() {
+							m.SetEditorLineNumbers("off")
+						}))
+					})
+					menu.Submenu(i18n.T("t_codews_view_whitespace"), func(sub *ui.Menu) {
+						sub.Item(i18n.T("t_codews_view_ws_selection")).Radio(rk.whitespace == "" || rk.whitespace == "selection").OnClick(uikit.Action(func() {
+							m.SetEditorWhitespace("selection")
+						}))
+						sub.Item(i18n.T("t_codews_view_ws_all")).Radio(rk.whitespace == "all").OnClick(uikit.Action(func() {
+							m.SetEditorWhitespace("all")
+						}))
+						sub.Item(i18n.T("t_codews_view_ws_trailing")).Radio(rk.whitespace == "trailing").OnClick(uikit.Action(func() {
+							m.SetEditorWhitespace("trailing")
+						}))
+						sub.Item(i18n.T("t_codews_view_ws_boundary")).Radio(rk.whitespace == "boundary").OnClick(uikit.Action(func() {
+							m.SetEditorWhitespace("boundary")
+						}))
+						sub.Item(i18n.T("t_codews_view_ws_none")).Radio(rk.whitespace == "none").OnClick(uikit.Action(func() {
+							m.SetEditorWhitespace("none")
+						}))
+					})
+					menu.Submenu(i18n.T("t_codews_view_rulers"), func(sub *ui.Menu) {
+						cur := m.codeWS.Data.EditorRulers
+						sub.Item(i18n.T("t_codews_view_rulers_off")).Radio(len(cur) == 0).OnClick(uikit.Action(func() {
+							m.SetEditorRulers(nil)
+						}))
+						sub.Item("80").Radio(rulerPresetEquals(cur, []int{80})).OnClick(uikit.Action(func() {
+							m.SetEditorRulers([]int{80})
+						}))
+						sub.Item("100").Radio(rulerPresetEquals(cur, []int{100})).OnClick(uikit.Action(func() {
+							m.SetEditorRulers([]int{100})
+						}))
+						sub.Item("120").Radio(rulerPresetEquals(cur, []int{120})).OnClick(uikit.Action(func() {
+							m.SetEditorRulers([]int{120})
+						}))
+						sub.Item("80, 120").Radio(rulerPresetEquals(cur, []int{80, 120})).OnClick(uikit.Action(func() {
+							m.SetEditorRulers([]int{80, 120})
+						}))
+					})
+					menu.Separator()
+					menu.Item(i18n.T("t_codews_view_indent_guides")).Checked(!rk.hideGuides).OnClick(uikit.Action(func() {
+						m.ToggleEditorIndentGuides()
+					}))
+					menu.Item(i18n.T("t_codews_view_readonly")).Disabled(rk.trunc).Checked(rk.readOnly || rk.trunc).OnClick(uikit.Action(func() {
+						m.ToggleActiveTabReadOnly()
+					}))
+					menu.Separator()
+					menu.Submenu(i18n.T("t_codews_multicursor_mod"), func(sub *ui.Menu) {
+						sub.Item("Alt + Click").Radio(rk.mcMod != "cmd").OnClick(uikit.Action(func() {
+							m.SetMultiCursorModifier("alt")
+						}))
+						sub.Item("Ctrl/Cmd + Click").Radio(rk.mcMod == "cmd").OnClick(uikit.Action(func() {
+							m.SetMultiCursorModifier("cmd")
+						}))
+					})
+					menu.Item(".editorconfig").Checked(!rk.ecOff).OnClick(uikit.Action(func() {
+						m.ToggleEditorConfigEnabled()
+					}))
+					menu.Item("Emmet (Tab)").Checked(!rk.emmetOff).OnClick(uikit.Action(func() {
+						m.ToggleEmmetEnabled()
+					}))
+					menu.Item(i18n.T("t_codews_snippets_title")).Checked(!rk.snipOff).OnClick(uikit.Action(func() {
+						m.ToggleSnippetsEnabled()
+					}))
+					menu.Item(i18n.T("t_codews_snippets_open_user")).OnClick(uikit.Action(func() {
+						m.OpenUserSnippetsFile()
+					}))
+					menu.Item(i18n.T("t_codews_lsp_inlay_hints")).Checked(!rk.inlayOff).OnClick(uikit.Action(func() {
+						m.ToggleInlayHints()
+					}))
+				})
+
+				// LSP Extensions Manager & live language server indicator
+				renderStatusBarItemBtn(p, "cws-sb-lsp", rk.lspLabel, rk.lspRunning, func() {
+					m.OpenLSPExtensionsModal()
+				})
+
+				// Vim mode one-click toggle
+				vimLbl := "Vim"
+				if rk.vimOn {
+					vimLbl = "VIM"
+				}
+				renderStatusBarItemBtn(p, "cws-sb-vim", vimLbl, rk.vimOn, func() {
+					m.ToggleVimMode()
+				})
+
 				// Format button
 				renderStatusBarItemBtn(p, "cws-sb-fmt", i18n.T("t_codews_sb_format"), false, func() {
 					m.FormatActiveCodeTab()
@@ -741,8 +1343,27 @@ func (m *Module) renderEditorStatusBar(p uikit.Palette, tab *codeEditorTab, live
 					}))
 				})
 
-				// Encoding badge
-				ui.Text("UTF-8").Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted), style.NoShrink(true), style.SingleLine(true))
+				// Interactive Encoding selector (Reopen with Encoding / Save with Encoding)
+				encBtn := renderStatusBarItemBtn(p, "cws-sb-enc", codews.EncodingDisplayName(rk.encoding), rk.encoding != "utf-8", nil)
+				encBtn.Menu(func(menu *ui.Menu) {
+					menu.MaxWidth(240)
+					menu.Submenu(i18n.T("t_codews_enc_reopen_menu"), func(sub *ui.Menu) {
+						for _, spec := range codews.SupportedEncodings() {
+							sp := spec
+							sub.Item(sp.Label).Radio(rk.encoding == sp.ID).Disabled(rk.untitled || rk.trunc).OnClick(uikit.Action(func() {
+								m.ReopenTabWithEncoding(tab, sp.ID)
+							}))
+						}
+					})
+					menu.Submenu(i18n.T("t_codews_enc_save_menu"), func(sub *ui.Menu) {
+						for _, spec := range codews.SupportedEncodings() {
+							sp := spec
+							sub.Item(sp.Label).Radio(rk.encoding == sp.ID).Disabled(rk.trunc).OnClick(uikit.Action(func() {
+								m.SaveTabWithEncoding(tab, sp.ID)
+							}))
+						}
+					})
+				})
 
 				// Language mode switcher
 				langBtn := renderStatusBarItemBtn(p, "cws-sb-lang", rk.lang, false, nil)

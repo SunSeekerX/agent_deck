@@ -104,6 +104,17 @@ func (f *EventStreamFrame) ExceptionType() string {
 	return v
 }
 
+// ErrorMessage 返回 :error-message 头（若缺省则回退至去空白后的 Payload 文本）。
+func (f *EventStreamFrame) ErrorMessage() string {
+	if v, ok := f.Header(":error-message"); ok && v != "" {
+		return v
+	}
+	if f == nil {
+		return ""
+	}
+	return string(bytes.TrimSpace(f.Payload))
+}
+
 // EncodeEventStreamFrame 按 AWS EventStream 官方二进制协议编码单帧（含 Prelude CRC32 与整帧 CRC32）。
 func EncodeEventStreamFrame(frame EventStreamFrame) ([]byte, error) {
 	var hdrBuf bytes.Buffer

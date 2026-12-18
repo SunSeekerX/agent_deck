@@ -14,6 +14,8 @@ import (
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/drivers/ssh"
 	"agent_deck/internal/drivers/terminal/emu"
+	termkit "agent_deck/internal/drivers/terminal/kit"
+	"agent_deck/internal/kit/fuzzy"
 	"agent_deck/internal/kit/i18n"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/vt"
@@ -100,6 +102,7 @@ type sshCredPromptModalState struct {
 }
 
 type sshDangerGuardModalState struct {
+	HistorySeq      uint64
 	Open            bool
 	Command         string
 	RuleID          string
@@ -125,9 +128,17 @@ type sshSnippetParamModalState struct {
 }
 
 type sshPaletteModalState struct {
-	Open   bool
-	Query  string
-	Filter string // all | hosts | snippets | history
+	Open            bool
+	Query           string
+	Filter          string // all | hosts | snippets | history
+	SelectedIdx     int
+	TargetTabID     string
+	Target          sshInputTarget
+	ConnectSeq, Seq uint64
+	HistoryPrompt   termemu.HistoryPrompt
+	HostEntries     []sshcore.CommandHistoryEntry
+	SelectedCommand string
+	Sending         bool
 }
 
 type sshSFTPOpModalState struct {
@@ -372,6 +383,10 @@ func (a *Module) confirmDangerGuard() {
 	}
 	m := a.sshWS.dangerModal
 	a.sshWS.dangerModal = sshDangerGuardModalState{}
+	if m.HistorySeq != 0 {
+		a.applySSHHistorySelection(m.HistorySeq, m.Payload, true, true)
+		return
+	}
 	for _, target := range m.Targets {
 		if !a.sshInputTargetValid(target) {
 			a.pushToast(i18n.T("t_ssh_toast_not_connected"), m.TargetSummary, "warning")
@@ -1159,7 +1174,7 @@ func (a *Module) commitSnippetParamModal() {
 func (a *Module) recordSSHCommandHistory(tab *sshTerminalTab, cmd string) {
 	ws := a.sshWS
 	trimmed := strings.TrimSpace(cmd)
-	if ws == nil || len(trimmed) < 2 || len(trimmed) > 600 || strings.ContainsAny(trimmed, "\r\n") || isSensitiveCommandText(cmd) {
+	if ws == nil || len(trimmed) < 2 || len(trimmed) > 600 || strings.ContainsAny(trimmed, "\r\n") || isSensitiveCommandText(cmd) || termkit.IsSensitiveCommand(cmd) {
 		return
 	}
 	cmd = trimmed
@@ -1167,46 +1182,241 @@ func (a *Module) recordSSHCommandHistory(tab *sshTerminalTab, cmd string) {
 	if tab != nil {
 		hostID = tab.HostID
 		hostName = tab.Title
+		recordTabWindowHistory(tab, cmd)
 	}
-	if a.isDemo() {
-		for i := range ws.cmdHistory {
-			if ws.cmdHistory[i].Command == cmd {
-				ws.cmdHistory[i].UsedCount++
-				ws.cmdHistory[i].LastUsedAt = time.Now().UnixMilli()
-				return
-			}
+	entry := sshcore.CommandHistoryEntry{ID: uuid.NewString(), HostID: hostID, HostName: hostName, Command: cmd, UsedCount: 1, LastUsedAt: time.Now().UnixMilli()}
+	for i, old := range ws.cmdHistory {
+		if old.Command != cmd {
+			continue
 		}
-		ws.cmdHistory = append([]sshcore.CommandHistoryEntry{{
-			ID:         "demo-h-" + uuid.NewString()[:6],
-			HostID:     hostID,
-			HostName:   hostName,
-			Command:    cmd,
-			UsedCount:  1,
-			LastUsedAt: time.Now().UnixMilli(),
-		}}, ws.cmdHistory...)
-		return
+		entry.ID = old.ID
+		entry.UsedCount += old.UsedCount
+		entry.HostIDs = append([]string{}, old.HostIDs...)
+		if old.HostID != "" && !sshEntryBelongsToHost(entry, old.HostID) {
+			entry.HostIDs = append(entry.HostIDs, old.HostID)
+		}
+		ws.cmdHistory = append(ws.cmdHistory[:i], ws.cmdHistory[i+1:]...)
+		break
 	}
-	if a.sshStorageReadOnlyErr() == "" {
+	ws.cmdHistory = append([]sshcore.CommandHistoryEntry{entry}, ws.cmdHistory...)
+	if len(ws.cmdHistory) > 200 {
+		ws.cmdHistory = ws.cmdHistory[:200]
+	}
+	if ws.paletteModal.Open {
+		a.bumpModal()
+	}
+	if !a.isDemo() && a.sshStorageReadOnlyErr() == "" && ws.store != nil {
 		store := ws.store
+		prev := ws.historyTail
+		done := make(chan struct{})
+		ws.historyTail = done
 		go func() {
-			_ = store.RecordCommandHistory(hostID, hostName, cmd)
-			if list, err := store.ListCommandHistory(150); err == nil {
-				a.updateUI(func() { ws.cmdHistory = list })
+			if prev != nil {
+				<-prev
+			}
+			err := store.RecordCommandHistory(hostID, hostName, cmd)
+			close(done)
+			if err != nil {
+				a.updateUI(func() {
+					if a.sshWS == ws && ws.store == store {
+						a.pushToast(i18n.T("t_term_hist_title"), i18n.FormatError(err), "error")
+					}
+				})
 			}
 		}()
 	}
 }
 
-func (a *Module) openSSHCommandPalette() {
+func sshEntryBelongsToHost(e sshcore.CommandHistoryEntry, hostID string) bool {
+	if hostID == "" {
+		return false
+	}
+	if e.HostID == hostID {
+		return true
+	}
+	for _, hid := range e.HostIDs {
+		if hid == hostID {
+			return true
+		}
+	}
+	return false
+}
+
+func recordTabWindowHistory(tab *sshTerminalTab, cmd string) {
+	if tab == nil || cmd == "" || termkit.IsSensitiveCommand(cmd) || isSensitiveCommandText(cmd) {
+		return
+	}
+	next := make([]string, 0, min(len(tab.windowCmdHistory)+1, termkit.MaxWindowCommandHistory))
+	next = append(next, cmd)
+	for _, old := range tab.windowCmdHistory {
+		if old == cmd {
+			continue
+		}
+		next = append(next, old)
+		if len(next) >= termkit.MaxWindowCommandHistory {
+			break
+		}
+	}
+	tab.windowCmdHistory = next
+}
+
+type sshPrioritizedHistoryRow struct {
+	ID       string
+	Command  string
+	HostName string
+	Tier     string // "window" | "host" | "global"
+}
+
+func prioritizedSSHCommandHistory(tab *sshTerminalTab, global []sshcore.CommandHistoryEntry) []sshPrioritizedHistoryRow {
+	seen := make(map[string]struct{}, len(global)+16)
+	out := make([]sshPrioritizedHistoryRow, 0, len(global)+16)
+
+	// 1. 当前 SSH 窗口/标签页内执行过的历史命令（最高优先级）
+	if tab != nil {
+		for i, cmd := range tab.windowCmdHistory {
+			if cmd == "" || termkit.IsSensitiveCommand(cmd) {
+				continue
+			}
+			if _, dup := seen[cmd]; dup {
+				continue
+			}
+			seen[cmd] = struct{}{}
+			out = append(out, sshPrioritizedHistoryRow{
+				ID:       fmt.Sprintf("win-%d", i),
+				Command:  cmd,
+				HostName: tab.Title,
+				Tier:     "window",
+			})
+		}
+	}
+
+	// 2. 同主机历史命令（次优先级：支持多主机 HostIDs 集合，跨主机复用同一命令后仍保留原主机归属）
+	if tab != nil && tab.HostID != "" {
+		for _, hi := range global {
+			if !sshEntryBelongsToHost(hi, tab.HostID) || hi.Command == "" || termkit.IsSensitiveCommand(hi.Command) {
+				continue
+			}
+			if _, dup := seen[hi.Command]; dup {
+				continue
+			}
+			seen[hi.Command] = struct{}{}
+			out = append(out, sshPrioritizedHistoryRow{
+				ID:       "host-" + hi.ID,
+				Command:  hi.Command,
+				HostName: firstNonEmpty(tab.Title, hi.HostName),
+				Tier:     "host",
+			})
+		}
+	}
+
+	// 3. 跨主机全局历史命令
+	for _, hi := range global {
+		if hi.Command == "" || termkit.IsSensitiveCommand(hi.Command) {
+			continue
+		}
+		if _, dup := seen[hi.Command]; dup {
+			continue
+		}
+		seen[hi.Command] = struct{}{}
+		out = append(out, sshPrioritizedHistoryRow{
+			ID:       "glob-" + hi.ID,
+			Command:  hi.Command,
+			HostName: hi.HostName,
+			Tier:     "global",
+		})
+	}
+	return out
+}
+
+// filterAndRankSSHCommandHistory 使用 fuzzy.Rank 对三层优先 SSH 历史执行模糊匹配（如 gsta -> git status），
+// 同时严格维持 本窗口 > 当前主机 > 跨主机 三层排序优先级。
+func filterAndRankSSHCommandHistory(tab *sshTerminalTab, global []sshcore.CommandHistoryEntry, query string) []sshPrioritizedHistoryRow {
+	base := prioritizedSSHCommandHistory(tab, global)
+	q := strings.TrimSpace(query)
+	if q == "" || len(base) == 0 {
+		return base
+	}
+	ranked := fuzzy.Rank(q, base, func(r sshPrioritizedHistoryRow) string {
+		if r.HostName != "" {
+			return r.Command + " " + r.HostName
+		}
+		return r.Command
+	})
+	tierRank := func(t string) int {
+		switch t {
+		case "window":
+			return 0
+		case "host":
+			return 1
+		default:
+			return 2
+		}
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		ti, tj := tierRank(ranked[i].Item.Tier), tierRank(ranked[j].Item.Tier)
+		if ti != tj {
+			return ti < tj
+		}
+		return ranked[i].Score > ranked[j].Score
+	})
+	out := make([]sshPrioritizedHistoryRow, len(ranked))
+	for i, r := range ranked {
+		out[i] = r.Item
+	}
+	return out
+}
+
+func (a *Module) paletteTargetTab() *sshTerminalTab {
 	if a.sshWS == nil {
+		return nil
+	}
+	m := &a.sshWS.paletteModal
+	tab := a.sshWS.tabs[m.TargetTabID]
+	if tab == nil || tab != m.Target.tab {
+		return nil
+	}
+	return tab
+}
+
+func (a *Module) openSSHCommandPalette() { a.openSSHCommandPaletteFor(a.focusedTerminalTab(), "all") }
+func (a *Module) openSSHCommandHistoryPalette() {
+	a.openSSHCommandPaletteFor(a.focusedTerminalTab(), "history")
+}
+func (a *Module) openSSHCommandPaletteFor(tab *sshTerminalTab, filter string) {
+	ws := a.sshWS
+	if ws == nil {
 		return
 	}
 	a.touchSSHVaultActivity()
-	a.sshWS.paletteModal = sshPaletteModalState{
-		Open:   true,
-		Query:  "",
-		Filter: "all",
+	ws.paletteSeq++
+	ws.paletteModal = sshPaletteModalState{Open: true, Filter: filter, Seq: ws.paletteSeq}
+	if tab == nil {
+		return
 	}
+	m := &ws.paletteModal
+	m.TargetTabID = tab.ID
+	m.Target = sshInputTarget{tab: tab, session: tab.session}
+	m.ConnectSeq = tab.ConnectSeq
+	m.HistoryPrompt = a.sshHistoryPrompt(m.Target)
+	if ws.store == nil || tab.HostID == "" || a.isDemo() {
+		return
+	}
+	seq, store, hostID, prev := m.Seq, ws.store, tab.HostID, ws.historyTail
+	go func() {
+		if prev != nil {
+			<-prev
+		}
+		entries, err := store.ListHostCommandHistory(hostID, termkit.MaxWindowCommandHistory)
+		if err != nil || len(entries) == 0 {
+			return
+		}
+		a.updateUI(func() {
+			if a.sshWS == ws && ws.store == store && m.Open && m.Seq == seq && m.Target.tab == tab {
+				m.HostEntries = entries
+				a.bumpModal()
+			}
+		})
+	}()
 }
 
 // --- 7. SFTP 专业增强操作（拖拽上传 / 重命名 / chmod / 新建文件 / 终端 cd 联动 / 过滤排序） ---
@@ -1856,4 +2066,111 @@ func (a *Module) seedDemoInspectSnapForHost(hostID string) {
 			{Schedule: "*/15 * * * *", Source: "/etc/cron.d/gpu-watch", Command: "/usr/local/bin/gpu_health_check.sh"},
 		},
 	}
+}
+
+func (a *Module) sshHistoryPrompt(target sshInputTarget) termemu.HistoryPrompt {
+	if !a.sshInputTargetValid(target) || !target.tab.Connected || target.tab.Connecting || target.tab.inputLineBuf != "" || target.tab.inputLineDirty {
+		return termemu.HistoryPrompt{}
+	}
+	token := target.session.HistoryPrompt()
+	if token == (termemu.HistoryPrompt{}) {
+		return token
+	}
+	snap := target.session.Snapshot()
+	prompt, command, ok := extractTerminalPromptAndCommand(snap)
+	prefix := strings.TrimSpace(prompt)
+	if !ok || snap.AltScreen || snap.ScrollOffset != 0 || command != "" || prefix == "" || prefix == ">" || isSensitiveTerminalPrompt(prefix) || target.session.HistoryPrompt() != token {
+		return termemu.HistoryPrompt{}
+	}
+	// Continuation prompts, REPLs and device questions can end in '>' as well.
+	if strings.HasSuffix(prefix, ">") && !strings.HasPrefix(prefix, "PS ") && !termkit.LooksLikeCMDPrompt(prefix) {
+		return termemu.HistoryPrompt{}
+	}
+	return token
+}
+
+func (a *Module) applySSHHistorySelection(seq uint64, cmd string, execute, confirmed bool) {
+	ws := a.sshWS
+	if ws == nil {
+		return
+	}
+	m := &ws.paletteModal
+	if !m.Open || m.Sending || seq != m.Seq || ws.dangerModal.Open {
+		return
+	}
+	target := m.Target
+	tab := a.paletteTargetTab()
+	blocked := func() { a.pushToast(i18n.T("t_term_hist_title"), i18n.T("t_term_hist_copy_only"), "warning") }
+	if tab == nil || tab.ConnectSeq != m.ConnectSeq || m.HistoryPrompt == (termemu.HistoryPrompt{}) || a.sshHistoryPrompt(target) != m.HistoryPrompt || strings.ContainsAny(cmd, "\r\n\t") || termkit.IsSensitiveCommand(cmd) || isSensitiveCommandText(cmd) {
+		blocked()
+		return
+	}
+	if execute && !confirmed && a.shouldGuardDangerousCommand(tab, false) {
+		match, danger := sshcore.DetectDangerousCommand(cmd)
+		if !danger {
+			if id, pat, ok := termkit.DetectDangerousCommand(cmd); ok {
+				danger = true
+				match = sshcore.DangerRuleMatch{RuleID: id, Pattern: pat}
+			}
+		}
+		if danger {
+			a.openDangerGuardModal(cmd, match, tab, false, true, false)
+			ws.dangerModal.HistorySeq = seq
+			a.bumpModal()
+			return
+		}
+	}
+	payload := cmd
+	if execute {
+		payload += "\r"
+	}
+	m.Sending = true
+	connectSeq := m.ConnectSeq
+	if !target.session.SendHistory(m.HistoryPrompt, payload, func(ok bool) {
+		a.updateUI(func() {
+			if a.sshWS != ws {
+				return
+			}
+			same := a.sshInputTargetValid(target) && tab.ConnectSeq == connectSeq
+			if ok && same {
+				if execute {
+					a.recordSSHCommandHistory(tab, cmd)
+				} else {
+					trackSSHInputText(tab, cmd)
+				}
+			}
+			if m.Seq != seq {
+				return
+			}
+			m.Sending = false
+			if !m.Open {
+				return
+			}
+			if ok {
+				m.Open = false
+				if same {
+					a.focusTerminalWidget(tab)
+				}
+			} else {
+				blocked()
+			}
+			a.bumpModal()
+		})
+	}) {
+		m.Sending = false
+		blocked()
+	}
+}
+
+func (a *Module) paletteHistoryRows() []sshPrioritizedHistoryRow {
+	ws := a.sshWS
+	m := &ws.paletteModal
+	if m.Filter != "history" && m.Filter != "all" || strings.HasPrefix(strings.TrimSpace(m.Query), "#") {
+		return nil
+	}
+	all := ws.cmdHistory
+	if len(m.HostEntries) > 0 {
+		all = append(append([]sshcore.CommandHistoryEntry(nil), m.HostEntries...), all...)
+	}
+	return filterAndRankSSHCommandHistory(a.paletteTargetTab(), all, m.Query)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode"
@@ -133,12 +135,16 @@ type fakeWorkspacePort struct {
 	jumpedPath     string
 	jumpedLine     int
 	jumpedCol      int
+	droppedPaths   []string
 	termOnly       bool
 }
 
 func (w *fakeWorkspacePort) IsWorkspaceMode() bool { return true }
 func (w *fakeWorkspacePort) JumpToLocation(p string, l, c int) {
 	w.jumpedPath, w.jumpedLine, w.jumpedCol = p, l, c
+}
+func (w *fakeWorkspacePort) HandleDroppedPaths(paths []string) {
+	w.droppedPaths = append([]string(nil), paths...)
 }
 func (w *fakeWorkspacePort) OpenQuickOpen() {}
 func (w *fakeWorkspacePort) RenderSidebar(p uikit.Palette) {
@@ -149,6 +155,7 @@ func (w *fakeWorkspacePort) RenderSidebar(p uikit.Palette) {
 func (w *fakeWorkspacePort) SidebarWidth() float32            { return w.width }
 func (w *fakeWorkspacePort) SetSidebarWidth(v float32)        { w.width = v }
 func (w *fakeWorkspacePort) IsTerminalOnlyLayout() bool       { return w.termOnly }
+func (w *fakeWorkspacePort) SetProjectTerminalMode(enabled bool) { w.termOnly = enabled }
 func (w *fakeWorkspacePort) FocusTerminalSession(string) bool { return false }
 
 type fakeGatewayPort struct {
@@ -1950,5 +1957,364 @@ func TestShellViewHasNoUntrackedLayoutSignalReads(t *testing.T) {
 	pal.FontScale = a.cfg.EffectiveFontScale()
 	if got := a.themeFor(pal).FontSize; got != pal.FS(12) {
 		t.Fatalf("expected shell ui.Theme FontSize = %v (matching menus/controls), got %v", pal.FS(12), got)
+	}
+}
+
+func TestConfirmModalBackdropRetriggerConfirmsOnSecondClick(t *testing.T) {
+	confirmed, cancelled := 0, 0
+	var triggerBtn ui.Element
+	var app *App
+
+	f := &fakeFeature{
+		id:   host.ModuleCodeWorkspace,
+		meta: host.ModuleMeta{Group: host.GroupTools, Label: "Workspace"},
+		render: func(p uikit.Palette) {
+			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(20)).Children(func() {
+				triggerBtn = ui.ButtonBase().Key("layer-close-x").Style(
+					s.Position(s.Absolute), s.Left(80), s.Top(80), s.Width(24), s.Height(24),
+				).Label("CloseLayerX")
+				triggerBtn.OnClick(func() {
+					app.Confirm(host.ConfirmSpec{
+						Title:         "Close Layer?",
+						Message:       "Layer has 2 tabs",
+						ConfirmLabel:  "Close",
+						Danger:        true,
+						RetriggerRect: triggerBtn.Bounds(),
+						RetriggerKey:  "close_layer:host-1",
+						OnConfirm:     func() { confirmed++ },
+						OnCancel:      func() { cancelled++ },
+					})
+				})
+			})
+		},
+	}
+	app = New(Options{Demo: true, DisableDesktop: true, DisableTrayAndHotKey: true, LanguageOverride: "en"}, f)
+	defer func() { _ = app.Shutdown() }()
+	app.activeModule = host.ModuleCodeWorkspace
+
+	tt := ui.NewTester(app.View, 1280, 800)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+
+	btnRect, ok := tt.Find("CloseLayerX")
+	if !ok {
+		t.Fatal("expected trigger close button in view")
+	}
+
+	// 1. First click opens confirm modal.
+	tt.ClickAt(btnRect.Center())
+	tt.Frame()
+	if !app.confirmModal.Open || confirmed != 0 || cancelled != 0 {
+		t.Fatalf("expected confirm modal open after first click, open=%v confirmed=%d cancelled=%d", app.confirmModal.Open, confirmed, cancelled)
+	}
+
+	// 2. Second click on the same × position pierces backdrop and confirms immediately.
+	tt.ClickAt(btnRect.Center())
+	tt.Frame()
+	if app.confirmModal.Open || confirmed != 1 || cancelled != 0 {
+		t.Fatalf("expected second click on × hotspot to confirm through backdrop, open=%v confirmed=%d cancelled=%d", app.confirmModal.Open, confirmed, cancelled)
+	}
+
+	// 3. Clicking elsewhere on the dimmed backdrop still cancels.
+	tt.ClickAt(btnRect.Center())
+	tt.Frame()
+	if !app.confirmModal.Open {
+		t.Fatal("expected confirm modal re-opened")
+	}
+	tt.ClickAt(ui.Point{X: 30, Y: 760})
+	tt.Frame()
+	if app.confirmModal.Open || confirmed != 1 || cancelled != 1 {
+		t.Fatalf("expected backdrop click outside × hotspot to cancel, open=%v confirmed=%d cancelled=%d", app.confirmModal.Open, confirmed, cancelled)
+	}
+
+	// 4. RetriggerKey deduplication confirms directly even if Confirm is called again before backdrop mounts.
+	tt.ClickAt(btnRect.Center())
+	tt.Frame()
+	app.Confirm(host.ConfirmSpec{
+		Title:        "Close Layer?",
+		RetriggerKey: "close_layer:host-1",
+		OnConfirm:    func() { confirmed++ },
+		OnCancel:     func() { cancelled++ },
+	})
+	if app.confirmModal.Open || confirmed != 2 || cancelled != 1 {
+		t.Fatalf("expected same RetriggerKey to confirm active modal, open=%v confirmed=%d cancelled=%d", app.confirmModal.Open, confirmed, cancelled)
+	}
+}
+
+func TestShutdownDropsLateConcurrentUpdateUI(t *testing.T) {
+	fAgents := &fakeFeature{id: host.ModuleAgents, meta: host.ModuleMeta{Group: host.GroupAgents}}
+	app := New(Options{DataDir: t.TempDir(), DisableDesktop: true, DisableTrayAndHotKey: true}, fAgents)
+	if err := app.Shutdown(); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+
+	var ran atomic.Int64
+	var wg sync.WaitGroup
+	var rev uikit.Rev
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 80; i++ {
+				app.UpdateUI(func() {
+					ran.Add(1)
+					rev.Bump()
+				})
+			}
+		}()
+	}
+	wg.Wait()
+	if got := ran.Load(); got != 0 {
+		t.Fatalf("expected UpdateUI callbacks dropped after Shutdown, executed %d", got)
+	}
+}
+
+func TestHandleWindowDroppedFilesAndOpenPathsArg(t *testing.T) {
+	fAgents := &fakeFeature{id: host.ModuleAgents, meta: host.ModuleMeta{Group: host.GroupAgents}}
+	app := New(Options{DataDir: t.TempDir(), DisableDesktop: true, DisableTrayAndHotKey: true}, fAgents)
+	defer func() { _ = app.Shutdown() }()
+
+	wsPort := &fakeWorkspacePort{width: 260}
+	host.RegisterService[host.CodeWorkspacePort](app.Services(), wsPort)
+
+	// 1. Window drop switches to workspace mode and forwards paths
+	app.SetSidebarMode("console")
+	app.HandleWindowDroppedFiles([]string{`D:\tmp\a.go`, `D:\tmp\b.go`})
+	if app.Config().NormalizedSidebarMode() != "workspace" {
+		t.Fatalf("expected window drop to switch sidebar mode to workspace")
+	}
+	if len(wsPort.droppedPaths) != 2 || wsPort.droppedPaths[0] != `D:\tmp\a.go` {
+		t.Fatalf("expected window drop forwarded to CodeWorkspacePort, got %+v", wsPort.droppedPaths)
+	}
+
+	// 2. Blocking modal guards window-level fallback drop
+	wsPort.droppedPaths = nil
+	app.Confirm(host.ConfirmSpec{Title: "Blocking"})
+	app.HandleWindowDroppedFiles([]string{`D:\tmp\blocked.go`})
+	if len(wsPort.droppedPaths) != 0 {
+		t.Fatalf("expected blocking modal to guard window-level drop, got %+v", wsPort.droppedPaths)
+	}
+	app.finishConfirmation(false)
+
+	// 3. HandleOpenPathsArg routes single path:line:col to JumpToLocation, multi-path to HandleDroppedPaths
+	app.HandleOpenPathsArg([]string{`D:\tmp\foo.go:42:5`})
+	if wsPort.jumpedPath != `D:\tmp\foo.go` || wsPort.jumpedLine != 42 || wsPort.jumpedCol != 5 {
+		t.Fatalf("expected path:line:col jump, got %q:%d:%d", wsPort.jumpedPath, wsPort.jumpedLine, wsPort.jumpedCol)
+	}
+	app.HandleOpenPathsArg([]string{`D:\tmp\one.go`, `D:\tmp\two.go`})
+	if len(wsPort.droppedPaths) != 2 || wsPort.droppedPaths[1] != `D:\tmp\two.go` {
+		t.Fatalf("expected multi-path open forwarded to HandleDroppedPaths, got %+v", wsPort.droppedPaths)
+	}
+}
+
+type fakeCompareDropPort struct {
+	dropped []string
+}
+
+func (f *fakeCompareDropPort) OpenCompare(host.CompareRoutePayload) {}
+func (f *fakeCompareDropPort) SetPendingLeft(string, string)        {}
+func (f *fakeCompareDropPort) PendingLeft() (string, string)        { return "", "" }
+func (f *fakeCompareDropPort) HandleDroppedPaths(paths []string)    { f.dropped = append([]string(nil), paths...) }
+
+func TestHandleWindowDroppedFilesRoutesToCompareStudioWhenActive(t *testing.T) {
+	fAgents := &fakeFeature{id: host.ModuleAgents, meta: host.ModuleMeta{Group: host.GroupAgents}}
+	fCmp := &fakeFeature{id: host.ModuleCompare, meta: host.ModuleMeta{Group: host.GroupConnect}}
+	app := New(Options{DataDir: t.TempDir(), DisableDesktop: true, DisableTrayAndHotKey: true}, fAgents, fCmp)
+	defer func() { _ = app.Shutdown() }()
+
+	wsPort := &fakeWorkspacePort{width: 260}
+	cmpPort := &fakeCompareDropPort{}
+	host.RegisterService[host.CodeWorkspacePort](app.Services(), wsPort)
+	host.RegisterService[host.ComparePort](app.Services(), cmpPort)
+
+	app.SetSidebarMode("console")
+	app.Navigate(host.ModuleCompare, nil)
+	app.HandleWindowDroppedFiles([]string{`D:\dir_a`, `D:\dir_b`})
+	if len(cmpPort.dropped) != 2 || cmpPort.dropped[0] != `D:\dir_a` {
+		t.Fatalf("expected drop routed to ComparePort when ModuleCompare active, got %+v", cmpPort.dropped)
+	}
+	if len(wsPort.droppedPaths) != 0 {
+		t.Fatalf("expected CodeWorkspacePort not hijacked when ModuleCompare active, got %+v", wsPort.droppedPaths)
+ }
+ app.SetSidebarMode("workspace")
+ app.HandleWindowDroppedFiles([]string{"workspace.go"})
+ if len(wsPort.droppedPaths)!=1||wsPort.droppedPaths[0]!="workspace.go"||len(cmpPort.dropped)!=2{t.Fatalf("workspace drop incorrectly routed: workspace=%v compare=%v",wsPort.droppedPaths,cmpPort.dropped)}
+}
+
+type stubFocusWindow struct {
+	minimized   bool
+	alwaysOnTop bool
+	handle      uintptr
+	ops         []string
+}
+
+func (w *stubFocusWindow) IsMinimized() bool { return w.minimized }
+func (w *stubFocusWindow) Restore()          { w.minimized = false; w.ops = append(w.ops, "restore") }
+func (w *stubFocusWindow) Show()             { w.ops = append(w.ops, "show") }
+func (w *stubFocusWindow) SetAlwaysOnTop(on bool) {
+	w.alwaysOnTop = on
+	if on {
+		w.ops = append(w.ops, "top:true")
+	} else {
+		w.ops = append(w.ops, "top:false")
+	}
+}
+func (w *stubFocusWindow) Focus()                { w.ops = append(w.ops, "focus") }
+func (w *stubFocusWindow) NativeHandle() uintptr { return w.handle }
+
+func TestAlwaysOnTopTrayMenuAndShowAndFocusPreservesPinState(t *testing.T) {
+	fAgents := &fakeFeature{id: host.ModuleAgents, meta: host.ModuleMeta{Group: host.GroupAgents}}
+	app := New(Options{DataDir: t.TempDir(), DisableDesktop: true, DisableTrayAndHotKey: true, LanguageOverride: "zh-Hans"}, fAgents)
+	defer func() { _ = app.Shutdown() }()
+
+	win := &stubFocusWindow{minimized: true, handle: 0xABCD}
+	app.testWin = win
+	app.raiseHook = func(hwnd uintptr, pinned bool) {
+		if pinned {
+			win.ops = append(win.ops, fmt.Sprintf("raise:%x:true", hwnd))
+		} else {
+			win.ops = append(win.ops, fmt.Sprintf("raise:%x:false", hwnd))
+		}
+	}
+
+	// 1. Unpinned ShowAndFocus restores before Show, transiently raises topmost->notopmost, and focuses.
+	app.ShowAndFocus()
+	wantUnpinned := []string{"restore", "show", "top:true", "top:false", "focus", "raise:abcd:false"}
+	if !slices.Equal(win.ops, wantUnpinned) {
+		t.Fatalf("unpinned ShowAndFocus ops = %v, want %v", win.ops, wantUnpinned)
+	}
+	if app.IsAlwaysOnTop() || win.alwaysOnTop {
+		t.Fatalf("expected alwaysOnTop=false after unpinned ShowAndFocus, got app=%v win=%v", app.IsAlwaysOnTop(), win.alwaysOnTop)
+	}
+
+	// 2. Tray menu places checkbox right below t_nav_tray_open and ignores mygo pre-toggling item.Checked.
+	items := app.buildTrayMenuItems()
+	if len(items) < 2 || items[0].Label != i18n.T("t_nav_tray_open") {
+		t.Fatalf("unexpected first tray menu item: %+v", items)
+	}
+	pinItem := items[1]
+	if pinItem.Label != i18n.T("t_term_act_always_on_top") || pinItem.Type != mygo.MenuItemCheckbox || pinItem.Checked {
+		t.Fatalf("expected unchecked checkbox %q at index 1, got %+v", i18n.T("t_term_act_always_on_top"), pinItem)
+	}
+
+	win.ops = nil
+	win.minimized = true
+	// Simulate mygo toggling item.Checked BEFORE calling Click.
+	pinItem.Checked = true
+	pinItem.Click(pinItem, nil)
+
+	if !app.IsAlwaysOnTop() || !win.alwaysOnTop {
+		t.Fatalf("expected tray checkbox click to enable AlwaysOnTop, got app=%v win=%v", app.IsAlwaysOnTop(), win.alwaysOnTop)
+	}
+	wantPinned := []string{"restore", "show", "top:true", "focus", "raise:abcd:true"}
+	if !slices.Equal(win.ops, wantPinned) {
+		t.Fatalf("enabling AlwaysOnTop ops = %v, want %v", win.ops, wantPinned)
+	}
+	if refreshed := app.buildTrayMenuItems(); !refreshed[1].Checked {
+		t.Fatal("expected refreshed tray menu checkbox Checked=true")
+	}
+
+	// 3. Subsequent ShowAndFocus while pinned MUST preserve AlwaysOnTop=true.
+	win.ops = nil
+	app.ShowAndFocus()
+	wantPinnedShow := []string{"show", "top:true", "focus", "raise:abcd:true"}
+	if !slices.Equal(win.ops, wantPinnedShow) || !app.IsAlwaysOnTop() || !win.alwaysOnTop {
+		t.Fatalf("pinned ShowAndFocus did not preserve AlwaysOnTop: ops=%v app=%v win=%v", win.ops, app.IsAlwaysOnTop(), win.alwaysOnTop)
+	}
+
+	// 4. Toggling off clears AlwaysOnTop on window and tray menu without re-showing.
+	win.ops = nil
+	nextItems := app.buildTrayMenuItems()
+	nextItems[1].Checked = false // Simulate mygo pre-toggle on uncheck
+	nextItems[1].Click(nextItems[1], nil)
+	if app.IsAlwaysOnTop() || win.alwaysOnTop {
+		t.Fatalf("expected AlwaysOnTop=false after unchecking, got app=%v win=%v", app.IsAlwaysOnTop(), win.alwaysOnTop)
+	}
+	if !slices.Equal(win.ops, []string{"top:false"}) {
+		t.Fatalf("disabling AlwaysOnTop ops = %v, want [top:false]", win.ops)
+	}
+	if refreshed := app.buildTrayMenuItems(); refreshed[1].Checked {
+		t.Fatal("expected refreshed tray menu checkbox Checked=false")
+	}
+}
+
+type stubBootstrapNetProbe struct {
+	checked chan struct{}
+}
+
+func (p *stubBootstrapNetProbe) AgentProbeResults() map[string]host.NetProbeInfo { return nil }
+func (p *stubBootstrapNetProbe) Summary() (int, int, int)                        { return 0, 0, 0 }
+func (p *stubBootstrapNetProbe) EnsureChecked() {
+	select {
+	case p.checked <- struct{}{}:
+	default:
+	}
+}
+
+func TestEarlyShowAndFocusBeforeRevealInitialWindowStillBootstrapsTray(t *testing.T) {
+	fAgents := &fakeFeature{id: host.ModuleAgents, meta: host.ModuleMeta{Group: host.GroupAgents}}
+	app := New(Options{DataDir: t.TempDir(), DisableDesktop: true, DisableTrayAndHotKey: false, LanguageOverride: "zh-Hans"}, fAgents)
+	defer func() { _ = app.Shutdown() }()
+
+	win := &stubFocusWindow{handle: 0x1357}
+	app.testWin = win
+	app.raiseHook = func(uintptr, bool) {}
+	app.uiUpdateHook = func(fn func()) { fn() }
+	app.lastScanAt = time.Now()
+	app.initialScanDelay = 5 * time.Millisecond
+	app.cfg.EnableTray = true
+	app.cfg.CloseToTray = true
+
+	netProbe := &stubBootstrapNetProbe{checked: make(chan struct{}, 1)}
+	host.RegisterService[host.NetworkProbePort](app.services, netProbe)
+
+	var trayCreates int
+	var trayLive atomic.Bool
+	trayLive.Store(true)
+	app.trayCreateHook = func(id string) bool {
+		trayCreates++
+		return id == "agent-deck-main"
+	}
+	app.trayVerifyHook = func(string) bool {
+		return trayLive.Load()
+	}
+
+	// Simulate second instance waking primary BEFORE OnReadyToShow calls RevealInitialWindow.
+	app.ShowAndFocus()
+	if !app.revealed || app.initialBootstrapped {
+		t.Fatalf("after early ShowAndFocus expected revealed=true initialBootstrapped=false, got revealed=%v bootstrapped=%v", app.revealed, app.initialBootstrapped)
+	}
+	if trayCreates != 0 {
+		t.Fatalf("ShowAndFocus should not have bootstrapped tray yet, got %d", trayCreates)
+	}
+
+	// Subsequent RevealInitialWindow MUST still run tray sync and startup bootstrap hooks.
+	app.RevealInitialWindow()
+	if !app.initialBootstrapped {
+		t.Fatal("expected initialBootstrapped=true after RevealInitialWindow")
+	}
+	if trayCreates != 1 {
+		t.Fatalf("expected RevealInitialWindow to execute tray bootstrap once, got %d", trayCreates)
+	}
+	if !app.CanKeepAliveInTray() {
+		t.Fatal("expected CanKeepAliveInTray() == true when tray registration verified")
+	}
+
+	select {
+	case <-netProbe.checked:
+	case <-time.After(time.Second):
+		t.Fatal("expected RevealInitialWindow delayed startup hook to run even after early ShowAndFocus")
+	}
+
+	// Calling RevealInitialWindow again must be idempotent.
+	app.RevealInitialWindow()
+	if trayCreates != 1 {
+		t.Fatalf("expected second RevealInitialWindow to be no-op, got trayCreates=%d", trayCreates)
+	}
+
+	// If Explorer drops/rejects the tray icon later, CanKeepAliveInTray MUST return false so closing exits cleanly.
+	trayLive.Store(false)
+	if app.CanKeepAliveInTray() {
+		t.Fatal("expected CanKeepAliveInTray() == false when tray verification reports icon absent")
 	}
 }

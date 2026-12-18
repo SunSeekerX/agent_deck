@@ -14,6 +14,7 @@ import (
 	"agent_deck/internal/core/updater"
 	termkit "agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	syncbundle "agent_deck/internal/modules/settings/sync_bundle"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -61,6 +62,18 @@ func renderBoundInputSig(p uikit.Palette, key string, val *string, placeholder, 
 	uikit.StyleInputBox(box, p, false)
 	box.Children(func() {
 		inp = ui.TextInputBase(sig).Placeholder(placeholder).Password(password)
+		inp.Key(key).Label(a11yLabel).Style(style.Grow(1), style.MinWidth(0), style.FontSize(p.FS(12.5)), style.TextColor(p.Text))
+	})
+	return inp, sig
+}
+
+func renderBoundInputDynamicPassword(p uikit.Palette, key string, val *string, placeholder, a11yLabel string, passwordFn func() bool, onChange ...func(string)) (*ui.TextInputElement, *ui.Signal[string]) {
+	sig := uikit.BindString(val, onChange...)
+	var inp *ui.TextInputElement
+	box := ui.Row().Style(style.Width(style.Fill), style.MinHeight(32), style.Padding(4, 9), style.Align(style.Center))
+	uikit.StyleInputBox(box, p, false)
+	box.Children(func() {
+		inp = ui.TextInputBase(sig).Placeholder(placeholder).Password(passwordFn)
 		inp.Key(key).Label(a11yLabel).Style(style.Grow(1), style.MinWidth(0), style.FontSize(p.FS(12.5)), style.TextColor(p.Text))
 	})
 	return inp, sig
@@ -174,7 +187,7 @@ func (m *Controller) renderSettingsPage(p uikit.Palette) {
 												return navKey{
 													telEvents: telTotal,
 													crashes:   len(m.logs.Crashes),
-													hasUpdate: m.updateResult != nil && m.updateResult.HasUpdate,
+													hasUpdate: m.appUpdate.result != nil && m.appUpdate.result.HasUpdate,
 												}
 											}, func(nk navKey) {
 												if secCopy.ID == "heatmap" && nk.telEvents > 0 {
@@ -342,6 +355,22 @@ func (m *Controller) renderSettingsDrawer(p uikit.Palette) {
 				panel.Children(func() {
 					ui.Row().Style(style.Height(settingsTopBarHeight), style.NoShrink(true), style.Padding(0, 14), style.Align(style.Center), style.Gap(8)).Children(func() {
 						ui.Text(i18n.T("t_settings_title")).Style(style.FontSize(p.FS(14)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text), style.Grow(1))
+						ui.DynamicOn(func() struct {
+							mask   bool
+							locale string
+						} {
+							m.settingsRev.Track()
+							m.modalRev.Track()
+							return struct {
+								mask   bool
+								locale string
+							}{m.privacyMask(), i18n.Active()}
+						}, func(pk struct {
+							mask   bool
+							locale string
+						}) {
+							uikit.RenderPrivacyToggleButton(p, "set-drawer-privacy", pk.mask, true, m.togglePrivacyMask)
+						})
 						uikit.RenderPillButton(p, "set-drawer-to-page", uikit.IconFocus, i18n.T("t_settings_btn_open_page"), false, func() {
 							m.setSettingsLayout(appcfg.SettingsLayoutPage)
 						})
@@ -466,7 +495,8 @@ func (m *Controller) renderSettingsSearchResults(p uikit.Palette, secRad float32
 			"t_settings_sec_general", "t_settings_sec_general_desc",
 			"t_settings_layout_title", "t_settings_lang_title", "t_settings_tz_title",
 			"t_settings_window_title", "t_settings_role_heatmap_title",
-		}, []string{"window", "locale", "language", "timezone"}},
+			"t_privacy_settings_label", "t_privacy_settings_opt_on", "t_privacy_settings_opt_off",
+		}, []string{"window", "locale", "language", "timezone", "privacy", "mask", "screenshot", "redact"}},
 		{"appearance", []string{
 			"t_settings_sec_appearance", "t_settings_sec_appearance_desc",
 			"t_settings_appearance_title", "t_settings_brightness_title", "t_settings_theme_title",
@@ -560,6 +590,43 @@ func (m *Controller) renderSettingsSectionGeneral(p uikit.Palette, secRad float3
 					m.setSettingsLayout(appcfg.SettingsLayoutDrawer)
 				})
 			})
+		})
+	})
+
+	// 隐私保护模式（截图防泄露默认开启，单行紧凑分段切换 + Ctrl+Alt+P 提示）
+	ui.Row().Style(style.Width(style.Fill), style.Padding(10, 12), style.Radius(secRad), style.Background(secBg), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+		ui.DynamicOn(func() struct {
+			mask   bool
+			locale string
+		} {
+			m.settingsRev.Track()
+			return struct {
+				mask   bool
+				locale string
+			}{m.privacyMask(), i18n.Active()}
+		}, func(pk struct {
+			mask   bool
+			locale string
+		}) {
+			ic := uikit.IconEye
+			icCol := p.Warning
+			if pk.mask {
+				ic = uikit.IconEyeOff
+				icCol = p.Accent
+			}
+			ui.Row().Style(style.Grow(1), style.MinWidth(180), style.Align(style.Center), style.Gap(6)).Children(func() {
+				ui.Icon(ic).Style(uikit.SizeAttr(14, 14), style.TextColor(icCol), style.NoShrink(true))
+				ui.Text(i18n.T("t_privacy_settings_label")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.SingleLine(true))
+				uikit.RenderTinyTag(p, p.SurfaceSub, p.TextMuted, "Ctrl+Alt+P")
+			})
+			idx := 1
+			if pk.mask {
+				idx = 0
+			}
+			segSig := uikit.BindInt(&idx, func(next int) {
+				host.SetPrivacyMask(m.host, next == 0)
+			})
+			uikit.RenderSegmented(p, segSig, i18n.T("t_privacy_settings_opt_on"), i18n.T("t_privacy_settings_opt_off")).Key("set-privacy-mode")
 		})
 	})
 
@@ -686,16 +753,12 @@ func (m *Controller) renderSettingsSectionGeneral(p uikit.Palette, secRad float3
 		})
 
 		startMax := cfg.StartMaximized
-		var startMaxSig *ui.Signal[bool]
-		ui.Row().Style(style.Align(style.Center)).Children(func() {
-			ui.Text(i18n.T("t_settings_window_start_maximized")).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text), style.Grow(1))
-			startMaxSig = uikit.BindBool(&startMax, func(v bool) {
-				m.updateConfig(func(c *appcfg.Config) { c.StartMaximized = v })
-				m.saveConfigAsync()
-				m.settingsRev.Bump()
-			})
-			ui.Switch(startMaxSig, "").Key("set-win-max").Label(i18n.T("t_settings_window_start_maximized_a11y"))
+		startMaxSig := uikit.BindBool(&startMax, func(v bool) {
+			m.updateConfig(func(c *appcfg.Config) { c.StartMaximized = v })
+			m.saveConfigAsync()
+			m.settingsRev.Bump()
 		})
+		uikit.RenderTonedSwitchRow(p, "set-win-max", i18n.T("t_settings_window_start_maximized"), "", i18n.T("t_settings_window_start_maximized_a11y"), startMaxSig)
 		ui.Watch(func() uint64 {
 			m.settingsRev.Track()
 			return m.settingsRev.Peek() ^ uikit.UIRev().Peek()
@@ -714,25 +777,22 @@ func (m *Controller) renderSettingsSectionGeneral(p uikit.Palette, secRad float3
 		})
 
 		remBounds := cfg.RememberWindowBounds
-		ui.Row().Style(style.Align(style.Center)).Children(func() {
-			ui.Text(i18n.T("t_settings_window_remember_bounds")).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text), style.Grow(1))
-			remBoundsSig := uikit.BindBool(&remBounds, func(v bool) {
-				m.updateConfig(func(c *appcfg.Config) {
-					c.RememberWindowBounds = v
-					if !v {
-						c.LastWindowX = 0
-						c.LastWindowY = 0
-						c.LastWindowWidth = 0
-						c.LastWindowHeight = 0
-						c.HasLastWindowPos = false
-						c.LastWindowMaximized = false
-					}
-				})
-				m.saveConfigAsync()
-				m.settingsRev.Bump()
+		remBoundsSig := uikit.BindBool(&remBounds, func(v bool) {
+			m.updateConfig(func(c *appcfg.Config) {
+				c.RememberWindowBounds = v
+				if !v {
+					c.LastWindowX = 0
+					c.LastWindowY = 0
+					c.LastWindowWidth = 0
+					c.LastWindowHeight = 0
+					c.HasLastWindowPos = false
+					c.LastWindowMaximized = false
+				}
 			})
-			ui.Switch(remBoundsSig, "").Key("set-win-rem").Label(i18n.T("t_settings_window_remember_bounds_a11y"))
+			m.saveConfigAsync()
+			m.settingsRev.Bump()
 		})
+		uikit.RenderTonedSwitchRowDefault(p, "set-win-rem", i18n.T("t_settings_window_remember_bounds"), "", i18n.T("t_settings_window_remember_bounds_a11y"), remBoundsSig, true)
 	})
 
 	// 用户角色画像与功能热力图入口
@@ -791,7 +851,15 @@ func (m *Controller) renderSettingsSectionAppearance(p uikit.Palette, secRad flo
 
 	// 外观日夜模式 + 主题亮度
 	ui.Column().Style(style.Gap(10), style.Padding(11, 12), style.Radius(secRad), style.Background(secBg), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
-		uikit.RenderFieldLabel(p, i18n.T("t_settings_appearance_title"), i18n.T("t_settings_appearance_hint"))
+		ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+			ui.Box().Style(style.Grow(1)).Children(func() {
+				uikit.RenderFieldLabel(p, i18n.T("t_settings_appearance_title"), "")
+			})
+			uikit.RenderNonDefaultDot(p, func() bool {
+				m.settingsRev.Track()
+				return m.cfg().Appearance() != appcfg.AppearanceSystem
+			})
+		})
 		ui.DynamicOn(func() struct {
 			app    appcfg.AppearanceMode
 			locale string
@@ -829,7 +897,12 @@ func (m *Controller) renderSettingsSectionAppearance(p uikit.Palette, secRad flo
 		curBright := cfg.EffectiveThemeBrightness()
 		brightSig := ui.NewSignal(float64(curBright))
 		ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
-			ui.Text(i18n.T("t_settings_brightness_title")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text), style.Grow(1))
+			ui.Row().Style(style.Align(style.Center), style.Gap(6), style.Grow(1)).Children(func() {
+				ui.Text(i18n.T("t_settings_brightness_title")).Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
+				uikit.RenderNonDefaultDot(p, func() bool {
+					return appcfg.ClampThemeBrightness(int(math.Round(brightSig.Get()))) != appcfg.DefaultThemeBrightness
+				})
+			})
 			ui.Box().Style(style.Padding(2, 7), style.Radius(99), style.Background(p.AccentSoft), style.NoShrink(true)).Children(func() {
 				ui.Text(func() string {
 					return fmt.Sprintf("%d%%", appcfg.ClampThemeBrightness(int(math.Round(brightSig.Get()))))
@@ -880,7 +953,15 @@ func (m *Controller) renderSettingsSectionAppearance(p uikit.Palette, secRad flo
 
 		ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
 
-		uikit.RenderFieldLabel(p, i18n.T("t_term_cfg_vibrancy"), i18n.T("t_term_cfg_vibrancy_restart_hint"))
+		ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+			ui.Box().Style(style.Grow(1)).Children(func() {
+				uikit.RenderFieldLabel(p, i18n.T("t_term_cfg_vibrancy"), i18n.T("t_term_cfg_vibrancy_restart_hint"))
+			})
+			uikit.RenderNonDefaultDot(p, func() bool {
+				m.settingsRev.Track()
+				return m.cfg().Terminal.NormalizedWindowVibrancy() != "none"
+			})
+		})
 		ui.DynamicOn(func() struct {
 			vib    string
 			locale string
@@ -1188,7 +1269,7 @@ func (m *Controller) renderSettingsSectionAppearance(p uikit.Palette, secRad flo
 
 		ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(p.Divider))
 
-		uikit.RenderFieldLabel(p, i18n.T("t_settings_uifont_title"), i18n.T("t_settings_uifont_hint"))
+		uikit.RenderFieldLabel(p, i18n.T("t_settings_uifont_title"), "")
 		ui.DynamicOn(func() struct {
 			fs       appcfg.FontStyle
 			noCustom bool
@@ -1979,7 +2060,10 @@ func (m *Controller) renderSettingsSectionGateway(p uikit.Palette, secRad float3
 	ui.Column().Style(style.Gap(8), style.Padding(10, 12), style.Radius(secRad), style.Background(secBg), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
 		uikit.RenderFieldLabel(p, i18n.T("t_settings_gateway_title"), i18n.T("t_settings_gateway_hint"))
 		gwAddr := cfg.Gateway.ListenAddr
-		_, gwAddrSig := renderBoundInputSig(p, "set-gwaddr", &gwAddr, i18n.T("t_settings_gateway_listen_placeholder"), i18n.T("t_settings_gateway_listen_a11y"), false, func(val string) {
+		_, gwAddrSig := renderBoundInputDynamicPassword(p, "set-gwaddr", &gwAddr, i18n.T("t_settings_gateway_listen_placeholder"), i18n.T("t_settings_gateway_listen_a11y"), func() bool {
+			m.settingsRev.Track()
+			return m.privacyMask() && privacy.IsPrivateEndpoint(m.cfg().Gateway.ListenAddr)
+		}, func(val string) {
 			m.updateConfig(func(c *appcfg.Config) { c.Gateway.ListenAddr = val })
 			m.saveConfigAsync()
 		})
@@ -2023,7 +2107,10 @@ func (m *Controller) renderSettingsSectionGateway(p uikit.Palette, secRad float3
 			var tokSig *ui.Signal[string]
 			ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
 				ui.Column().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
-					_, tokSig = renderBoundInputSig(p, "set-gw-tok", &tok, "adk_...", i18n.T("t_settings_gateway_api_key_a11y"), false, func(val string) {
+					_, tokSig = renderBoundInputDynamicPassword(p, "set-gw-tok", &tok, "adk_...", i18n.T("t_settings_gateway_api_key_a11y"), func() bool {
+						m.settingsRev.Track()
+						return m.privacyMask()
+					}, func(val string) {
 						m.updateConfig(func(c *appcfg.Config) { c.Gateway.AuthToken = val })
 						m.reloadGatewayPort()
 						m.saveConfigAsync()
@@ -2127,51 +2214,38 @@ func (m *Controller) renderSettingsSectionGateway(p uikit.Palette, secRad float3
 	ui.Column().Style(style.Gap(8), style.Padding(10, 12), style.Radius(secRad), style.Background(secBg), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
 		uikit.RenderFieldLabel(p, i18n.T("t_settings_desktop_title"), "")
 		enTray := cfg.EnableTray
-		ui.Row().Style(style.Align(style.Center)).Children(func() {
-			ui.Text(i18n.T("t_settings_desktop_enable_tray")).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text), style.Grow(1))
-			enTraySig := uikit.BindBool(&enTray, func(v bool) {
-				m.updateConfig(func(c *appcfg.Config) { c.EnableTray = v })
-				m.saveConfigAsync()
-				m.settingsRev.Bump()
-			})
-			ui.Switch(enTraySig, "").Key("set-tray").Label(i18n.T("t_settings_desktop_enable_tray_a11y"))
+		enTraySig := uikit.BindBool(&enTray, func(v bool) {
+			m.updateConfig(func(c *appcfg.Config) { c.EnableTray = v })
+			m.saveConfigAsync()
+			m.settingsRev.Bump()
 		})
+		uikit.RenderTonedSwitchRowDefault(p, "set-tray", i18n.T("t_settings_desktop_enable_tray"), "", i18n.T("t_settings_desktop_enable_tray_a11y"), enTraySig, true)
+
 		closeTray := cfg.CloseToTray
-		ui.Row().Style(style.Align(style.Center)).Children(func() {
-			ui.Text(i18n.T("t_settings_desktop_close_to_tray")).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text), style.Grow(1))
-			closeTraySig := uikit.BindBool(&closeTray, func(v bool) {
-				m.updateConfig(func(c *appcfg.Config) { c.CloseToTray = v })
-				m.saveConfigAsync()
-				m.settingsRev.Bump()
-			})
-			ui.Switch(closeTraySig, "").Key("set-close-tray").Label(i18n.T("t_settings_desktop_close_to_tray_a11y"))
+		closeTraySig := uikit.BindBool(&closeTray, func(v bool) {
+			m.updateConfig(func(c *appcfg.Config) { c.CloseToTray = v })
+			m.saveConfigAsync()
+			m.settingsRev.Bump()
 		})
+		uikit.RenderTonedSwitchRowDefault(p, "set-close-tray", i18n.T("t_settings_desktop_close_to_tray"), "", i18n.T("t_settings_desktop_close_to_tray_a11y"), closeTraySig, true)
+
 		notifyDesk := cfg.NotifyDesktop
-		ui.Row().Style(style.Align(style.Center)).Children(func() {
-			ui.Text(i18n.T("t_term_alert_cfg_desktop")).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text), style.Grow(1))
-			notifyDeskSig := uikit.BindBool(&notifyDesk, func(v bool) {
-				m.updateConfig(func(c *appcfg.Config) { c.NotifyDesktop = v })
-				m.saveConfigAsync()
-				m.settingsRev.Bump()
-			})
-			ui.Switch(notifyDeskSig, "").Key("set-notify-desktop").Label(i18n.T("t_term_alert_cfg_desktop"))
+		notifyDeskSig := uikit.BindBool(&notifyDesk, func(v bool) {
+			m.updateConfig(func(c *appcfg.Config) { c.NotifyDesktop = v })
+			m.saveConfigAsync()
+			m.settingsRev.Bump()
 		})
+		uikit.RenderTonedSwitchRowDefault(p, "set-notify-desktop", i18n.T("t_term_alert_cfg_desktop"), "", i18n.T("t_term_alert_cfg_desktop"), notifyDeskSig, true)
+
 		if !m.autoStartChecked && !m.autoStartBusy {
 			m.refreshAutoStartStateAsync()
 		}
 		autoOn := m.autoStartEnabled
-		var autoOnSig *ui.Signal[bool]
-		ui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
-			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
-				ui.Text(i18n.T("t_shell_autostart_label")).Style(style.FontSize(p.FS(12)), style.TextColor(p.Text))
-				ui.Text(i18n.T("t_shell_autostart_hint")).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted))
-			})
-			autoOnSig = uikit.BindBool(&autoOn, func(v bool) {
-				m.setAppAutoStartOnLogin(v)
-				m.settingsRev.Bump()
-			})
-			ui.Switch(autoOnSig, "").Key("set-autostart").Label(i18n.T("t_shell_autostart_label"))
+		autoOnSig := uikit.BindBool(&autoOn, func(v bool) {
+			m.setAppAutoStartOnLogin(v)
+			m.settingsRev.Bump()
 		})
+		uikit.RenderTonedSwitchRow(p, "set-autostart", i18n.T("t_shell_autostart_label"), i18n.T("t_shell_autostart_hint"), i18n.T("t_shell_autostart_label"), autoOnSig)
 		ui.Watch(func() uint64 {
 			m.settingsRev.Track()
 			return m.settingsRev.Peek() ^ uikit.UIRev().Peek()
@@ -2352,14 +2426,6 @@ func (m *Controller) renderSettingsSectionStorage(p uikit.Palette, secRad float3
 				"count": st.BackupCount,
 			}))
 			ui.Row().Style(style.Gap(5), style.Wrap(true)).Children(func() {
-				uikit.RenderBadge(p, p.AccentSoft, p.Accent, firstNonEmpty(st.CoreEngine, "Turso Rust (MVCC)"))
-				uikit.RenderBadge(p, p.CyanSoft, p.Cyan, firstNonEmpty(st.AnalyticsName, "DuckDB 2.0 LTS"))
-				uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, "Pebble v2 · "+formatByteSize(st.KVBytes))
-				if st.ZvecActive {
-					uikit.RenderBadge(p, p.SuccessSoft, p.Success, "Zvec Proxima + FTS5")
-				} else {
-					uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, "SQLite FTS5")
-				}
 				uikit.RenderBadge(p, p.SurfaceSub, p.TextMuted, i18n.Tf("t_settings_storage_cache_hit", i18n.Args{"pct": fmt.Sprintf("%.0f", st.Cache.HitRatio()*100)}))
 			})
 			m.renderStorageUsageBreakdown(p, st)
@@ -2650,7 +2716,6 @@ func (m *Controller) renderStorageUsageBreakdown(p uikit.Palette, st storage.Hub
 			labelKey:   "t_settings_storage_cat_core",
 			subDirHint: "core/",
 			subDirPath: layout.CoreDir,
-			meta:       firstNonEmpty(st.CoreEngine, "Turso Rust (MVCC)"),
 			bytes:      st.CoreBytes,
 			color:      p.Accent,
 		},
@@ -2659,7 +2724,6 @@ func (m *Controller) renderStorageUsageBreakdown(p uikit.Palette, st storage.Hub
 			labelKey:   "t_settings_storage_cat_kv",
 			subDirHint: "kv/",
 			subDirPath: layout.KVDir,
-			meta:       "Pebble v2",
 			bytes:      st.KVBytes,
 			color:      p.Cyan,
 			actionKey:  "t_settings_storage_compact",
@@ -2670,7 +2734,6 @@ func (m *Controller) renderStorageUsageBreakdown(p uikit.Palette, st storage.Hub
 			labelKey:   "t_settings_storage_cat_analytics",
 			subDirHint: "analytics/",
 			subDirPath: layout.AnalyticsDir,
-			meta:       firstNonEmpty(st.AnalyticsName, "DuckDB 2.0 LTS"),
 			bytes:      st.AnalyticsBytes,
 			color:      p.Purple,
 			actionKey:  "t_settings_storage_archive_parquet",
@@ -2887,7 +2950,7 @@ func (m *Controller) renderSettingsSyncBundleCard(p uikit.Palette, secRad float3
 			}, func() {
 				ui.Text(func() string {
 					m.settingsRev.Track()
-					return sb.ExportLastPath + " (" + formatByteSize(sb.ExportLastSize) + ")"
+					return m.maskPath(sb.ExportLastPath) + " (" + formatByteSize(sb.ExportLastSize) + ")"
 				}).Style(style.FontSize(p.FS(10.5)), style.Font(p.Mono()), style.TextColor(p.Success), style.SingleLine(true))
 			})
 			ui.Show(func() bool {
@@ -2896,7 +2959,7 @@ func (m *Controller) renderSettingsSyncBundleCard(p uikit.Palette, secRad float3
 			}, func() {
 				ui.Text(func() string {
 					m.settingsRev.Track()
-					return sb.ExportLastErr
+					return m.maskFreeText(sb.ExportLastErr)
 				}).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.Danger))
 			})
 		})
@@ -2904,7 +2967,10 @@ func (m *Controller) renderSettingsSyncBundleCard(p uikit.Palette, secRad float3
 		// 导入与预览区
 		ui.Column().Style(style.Gap(6), style.Padding(9, 10), style.Radius(8), style.Background(p.SurfaceSub), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
 			ui.Text(i18n.T("t_sync_bundle_btn_pick_import")).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(p.Text))
-			renderBoundInput(p, "sync-imp-path", &sb.ImportFilePath, "*"+syncbundle.BundleFileExtension, i18n.T("t_sync_bundle_import_dialog_title"), false, func(string) {
+			renderBoundInputDynamicPassword(p, "sync-imp-path", &sb.ImportFilePath, "*"+syncbundle.BundleFileExtension, i18n.T("t_sync_bundle_import_dialog_title"), func() bool {
+				m.settingsRev.Track()
+				return m.privacyMask() && strings.TrimSpace(sb.ImportFilePath) != "" && privacy.MaskPath(sb.ImportFilePath) != sb.ImportFilePath
+			}, func(string) {
 				m.onImportFilePathChanged()
 				m.settingsRev.Bump()
 			})
@@ -2933,7 +2999,7 @@ func (m *Controller) renderSettingsSyncBundleCard(p uikit.Palette, secRad float3
 			}, func() {
 				ui.Text(func() string {
 					m.settingsRev.Track()
-					return sb.ImportErr
+					return m.maskFreeText(sb.ImportErr)
 				}).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.Danger))
 			})
 		})
@@ -2976,7 +3042,10 @@ func (m *Controller) renderSettingsWebDAVSyncCard(p uikit.Palette, secRad float3
 		ui.Text(i18n.T("t_sync_webdav_card_hint")).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextSecondary))
 
 		urlVal := wd.URL
-		renderBoundInput(p, "wd-url", &urlVal, "https://dav.example.com/dav/", "WebDAV URL", false, func(val string) {
+		renderBoundInputDynamicPassword(p, "wd-url", &urlVal, "https://dav.example.com/dav/", "WebDAV URL", func() bool {
+			m.settingsRev.Track()
+			return m.privacyMask() && strings.TrimSpace(m.cfg().WebDAVSync.URL) != ""
+		}, func(val string) {
 			m.updateConfig(func(c *appcfg.Config) { c.WebDAVSync.URL = val })
 			m.saveConfigAsync()
 		})
@@ -2985,7 +3054,10 @@ func (m *Controller) renderSettingsWebDAVSyncCard(p uikit.Palette, secRad float3
 		var wdPassSig *ui.Signal[string]
 		ui.Row().Style(style.Gap(8), style.Wrap(true)).Children(func() {
 			ui.Column().Style(style.Grow(1), style.MinWidth(150)).Children(func() {
-				renderBoundInput(p, "wd-user", &userVal, "username", "WebDAV Username", false, func(val string) {
+				renderBoundInputDynamicPassword(p, "wd-user", &userVal, "username", "WebDAV Username", func() bool {
+					m.settingsRev.Track()
+					return m.privacyMask() && strings.TrimSpace(m.cfg().WebDAVSync.Username) != ""
+				}, func(val string) {
 					m.updateConfig(func(c *appcfg.Config) { c.WebDAVSync.Username = val })
 					m.saveConfigAsync()
 				})
@@ -3053,56 +3125,73 @@ func (m *Controller) renderSettingsUpdaterCard(p uikit.Palette, secRad float32, 
 			})
 			ui.Switch(autoCheckSig, "").Key("set-upd-auto").Label(i18n.T("t_settings_updater_auto_check"))
 		})
+		autoDownload := cfg.Updater.EffectiveAutoDownload()
+		ui.Row().Style(style.Align(style.Center)).Children(func() {
+			ui.Text(i18n.T("t_settings_updater_auto_download")).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.Text), style.Grow(1))
+			autoDLSig := uikit.BindBool(&autoDownload, func(v bool) {
+				m.updateConfig(func(c *appcfg.Config) { c.Updater.SetAutoDownload(v) })
+				m.saveConfigAsync()
+				m.settingsRev.Bump()
+			})
+			ui.Switch(autoDLSig, "").Key("set-upd-auto-dl").Label(i18n.T("t_settings_updater_auto_download"))
+		})
 		feedURL := cfg.Updater.FeedURL
-		renderBoundInput(p, "set-upd-feed", &feedURL, "https://.../latest.json", i18n.T("t_settings_updater_title"), false, func(val string) {
+		renderBoundInputDynamicPassword(p, "set-upd-feed", &feedURL, "https://.../latest.json", i18n.T("t_settings_updater_title"), func() bool {
+			m.settingsRev.Track()
+			return m.privacyMask() && privacy.IsPrivateEndpoint(m.cfg().Updater.FeedURL)
+		}, func(val string) {
 			m.updateConfig(func(c *appcfg.Config) { c.Updater.FeedURL = val })
 			m.saveConfigAsync()
 		})
 		uikit.RenderFieldLabel(p, i18n.T("t_settings_sec_advisories_label"), i18n.T("t_settings_sec_advisories_hint"))
 		secFeedURL := cfg.SecurityAdvisoriesURL
-		renderBoundInput(p, "set-sec-adv-feed", &secFeedURL, "https://.../security_advisories.json", i18n.T("t_settings_sec_advisories_label"), false, func(val string) {
+		renderBoundInputDynamicPassword(p, "set-sec-adv-feed", &secFeedURL, "https://.../security_advisories.json", i18n.T("t_settings_sec_advisories_label"), func() bool {
+			m.settingsRev.Track()
+			return m.privacyMask() && privacy.IsPrivateEndpoint(m.cfg().SecurityAdvisoriesURL)
+		}, func(val string) {
 			m.updateConfig(func(c *appcfg.Config) { c.SecurityAdvisoriesURL = val })
 			m.saveConfigAsync()
 		})
 
 		type updStateKey struct {
-			checking  bool
-			applying  bool
-			pct       int
-			hasUpdate bool
-			errMsg    string
-			locale    string
+			rev         uint64
+			privacyMask bool
+			locale      string
 		}
 		ui.DynamicOn(func() updStateKey {
 			m.settingsRev.Track()
 			return updStateKey{
-				checking:  m.updateChecking,
-				applying:  m.updateApplying,
-				pct:       int(m.updateProgress * 100),
-				hasUpdate: m.updateResult != nil && m.updateResult.HasUpdate,
-				errMsg:    m.updateErr,
-				locale:    i18n.Active(),
+				rev:         m.appUpdate.rev,
+				privacyMask: m.privacyMask(),
+				locale:      i18n.Active(),
 			}
-		}, func(uk updStateKey) {
+		}, func(_ updStateKey) {
+			snap := m.Snapshot()
 			ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
 				checkLbl := i18n.T("t_settings_updater_check_now")
-				if uk.checking {
-					checkLbl = i18n.T("t_common_loading")
+				if snap.Phase == host.AppUpdateChecking {
+					checkLbl = i18n.T("t_settings_updater_checking")
 				}
 				uikit.RenderPillButton(p, "set-upd-check", uikit.IconRefresh, checkLbl, false, func() {
-					if !m.updateChecking {
-						m.checkForUpdatesAsync(false)
-						m.settingsRev.Bump()
-					}
+					m.CheckNow(true)
 				})
-				if uk.hasUpdate {
-					uikit.RenderPrimaryAction(p, "set-upd-apply", uikit.IconDownload, i18n.T("t_settings_updater_apply_upgrade"), func() {
-						if !m.updateApplying {
-							m.downloadAndApplyUpdateAsync()
-							m.settingsRev.Bump()
-						}
+				switch snap.Phase {
+				case host.AppUpdateAvailable:
+					uikit.RenderPrimaryAction(p, "set-upd-download", uikit.IconDownload, i18n.T("t_settings_updater_download_now"), func() {
+						m.StartDownload()
+					})
+				case host.AppUpdateReady:
+					uikit.RenderPrimaryAction(p, "set-upd-restart", uikit.IconRefresh, i18n.T("t_settings_updater_restart_now"), func() {
+						m.ApplyAndRestart()
+					})
+				case host.AppUpdateDownloading:
+					uikit.RenderPillButton(p, "set-upd-cancel", uikit.IconClose, i18n.T("t_settings_updater_cancel_download"), false, func() {
+						m.CancelDownload()
 					})
 				}
+				uikit.RenderPillButton(p, "set-upd-modal", uikit.IconInfo, i18n.T("t_settings_updater_open_modal"), false, func() {
+					m.OpenUpdateModal()
+				})
 				if showSaveBtn {
 					ui.Spacer()
 					uikit.RenderPrimaryAction(p, "set-st-save", uikit.IconCheck, i18n.T("t_settings_save_button"), func() {
@@ -3112,12 +3201,17 @@ func (m *Controller) renderSettingsUpdaterCard(p uikit.Palette, secRad float32, 
 				}
 			})
 
-			if uk.applying {
-				ui.Textf("%d%%", uk.pct).Style(style.FontSize(p.FS(11)), style.FontFeatures("tnum"), style.TextColor(p.Accent))
+			switch snap.Phase {
+			case host.AppUpdateDownloading:
+				ui.Text(i18n.Tf("t_settings_updater_downloading", i18n.Args{"pct": snap.Percent})).Style(style.FontSize(p.FS(11)), style.FontFeatures("tnum"), style.TextColor(p.Accent))
+			case host.AppUpdateReady:
+				ui.Text(i18n.Tf("t_settings_updater_ready_title", i18n.Args{"version": snap.LatestVersion})).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Success))
+			case host.AppUpdateApplying:
+				ui.Text(i18n.T("t_settings_updater_status_applying")).Style(style.FontSize(p.FS(11)), style.TextColor(p.Accent))
 			}
 
-			if uk.errMsg != "" {
-				ui.Text(uk.errMsg).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.Danger))
+			if snap.Error != "" {
+				ui.Text(m.maskFreeText(snap.Error)).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.Danger))
 			}
 		})
 	})
@@ -3159,29 +3253,36 @@ func (m *Controller) renderSyncBundleModal(p uikit.Palette) {
 					})
 
 					ui.DynamicOn(func() struct {
-						hasSum     bool
-						hasPayload bool
-						applying   bool
-						locale     string
+						hasSum      bool
+						hasPayload  bool
+						applying    bool
+						privacyMask bool
+						locale      string
 					} {
 						m.modalRev.Track()
 						m.settingsRev.Track()
 						return struct {
-							hasSum     bool
-							hasPayload bool
-							applying   bool
-							locale     string
-						}{sb.ImportSummary != nil, sb.ImportPayload != nil, sb.ImportApplying, i18n.Active()}
+							hasSum      bool
+							hasPayload  bool
+							applying    bool
+							privacyMask bool
+							locale      string
+						}{sb.ImportSummary != nil, sb.ImportPayload != nil, sb.ImportApplying, m.privacyMask(), i18n.Active()}
 					}, func(_ struct {
-						hasSum     bool
-						hasPayload bool
-						applying   bool
-						locale     string
+						hasSum      bool
+						hasPayload  bool
+						applying    bool
+						privacyMask bool
+						locale      string
 					}) {
 						if sb.ImportSummary != nil {
 							sum := sb.ImportSummary
+							machineHint := firstNonEmpty(sum.MachineHint, "AgentDeck")
+							if m.privacyMask() && strings.TrimSpace(sum.MachineHint) != "" {
+								machineHint = privacy.MaskAccount(sum.MachineHint)
+							}
 							ui.Row().Style(style.Gap(6), style.Wrap(true)).Children(func() {
-								uikit.RenderBadge(p, p.AccentSoft, p.Accent, firstNonEmpty(sum.MachineHint, "AgentDeck"))
+								uikit.RenderBadge(p, p.AccentSoft, p.Accent, machineHint)
 								uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, "v"+strings.TrimPrefix(sum.AppVersion, "v"))
 								uikit.RenderBadge(p, p.SurfaceSub, p.TextMuted, m.formatDateTimeWithTZ(sum.CreatedAt))
 							})

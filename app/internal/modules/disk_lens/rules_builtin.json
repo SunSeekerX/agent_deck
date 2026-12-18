@@ -9,6 +9,12 @@
       "category": "system",
       "icon": "windows"
     },
+    "ntfs_meta": {
+      "name": { "zh-Hans": "NTFS 文件系统", "en": "NTFS File System" },
+      "vendor": "Microsoft",
+      "category": "system",
+      "icon": "windows"
+    },
     "wsl": {
       "name": { "zh-Hans": "WSL 虚拟磁盘", "en": "WSL Virtual Disk" },
       "vendor": "Microsoft",
@@ -558,6 +564,162 @@
       }
     },
     {
+      "id": "ntfs_mft",
+      "app_id": "ntfs_meta",
+      "os": "windows",
+      "paths": ["*\\$MFT", "*\\$MFTMirr"],
+      "role": "system",
+      "safety": "system",
+      "note": {
+        "zh-Hans": "NTFS 主文件表（记录卷内全部文件与目录索引），大盘文件多时会占数百 MB 至数 GB，系统内核锁定保护，不可删除。",
+        "en": "NTFS Master File Table indexing every file and directory on this volume. Kernel-protected metadata; cannot be deleted."
+      }
+    },
+    {
+      "id": "ntfs_logfile",
+      "app_id": "ntfs_meta",
+      "os": "windows",
+      "paths": ["*\\$LogFile"],
+      "role": "system",
+      "safety": "system",
+      "note": {
+        "zh-Hans": "NTFS 文件系统事务日志（防止异常断电损坏文件系统结构），由系统固定预分配，不可删除。",
+        "en": "NTFS transactional metadata journal for crash recovery. Pre-allocated by Windows; cannot be deleted."
+      }
+    },
+    {
+      "id": "ntfs_core_meta",
+      "app_id": "ntfs_meta",
+      "os": "windows",
+      "paths": ["*\\$Bitmap", "*\\$Secure", "*\\$Volume", "*\\$AttrDef", "*\\$Boot", "*\\$BadClus", "*\\$UpCase"],
+      "role": "system",
+      "safety": "system",
+      "note": {
+        "zh-Hans": "NTFS 核心卷元数据文件（簇位图 / 安全权限表 / 引导区等），系统内核保护，不可删除。",
+        "en": "Core NTFS volume metadata (cluster bitmap, security descriptors, boot sector, etc.). Protected and cannot be deleted."
+      }
+    },
+    {
+      "id": "ntfs_extend_dir",
+      "app_id": "ntfs_meta",
+      "os": "windows",
+      "paths": ["*\\$Extend"],
+      "role": "system",
+      "safety": "system",
+      "note": {
+        "zh-Hans": "NTFS 扩展元数据目录（含 USN 变更日志 $UsnJrnl、事务元数据 $RmMetadata、对象 ID 与配额等），系统内核保护，不可删除。",
+        "en": "NTFS extended metadata directory ($UsnJrnl, $RmMetadata, $ObjId, $Quota, etc.). Protected and cannot be deleted."
+      }
+    },
+    {
+      "id": "ntfs_usnjrnl",
+      "app_id": "ntfs_meta",
+      "os": "windows",
+      "paths": ["*\\$Extend\\$UsnJrnl"],
+      "role": "system",
+      "safety": "system",
+      "note": {
+        "zh-Hans": "NTFS 更新序列号（USN）变更日志，供系统索引、搜索与备份工具追踪文件变动，系统内核管理，不可手动删除。",
+        "en": "NTFS Update Sequence Number (USN) change journal used by indexing, search and backup tools. Managed by Windows; cannot be deleted."
+      }
+    },
+    {
+      "id": "ntfs_rm_metadata",
+      "app_id": "ntfs_meta",
+      "os": "windows",
+      "paths": ["*\\$Extend\\$RmMetadata", "*\\$Extend\\$RmMetadata\\$TxfLog", "*\\$Extend\\$RmMetadata\\$Txf", "*\\$Extend\\$RmMetadata\\$Repair"],
+      "role": "system",
+      "safety": "system",
+      "note": {
+        "zh-Hans": "NTFS 事务型文件系统（TxF）日志与恢复元数据，系统内核保护，不可删除。",
+        "en": "Transactional NTFS (TxF) resource manager metadata and logs. Kernel-protected; cannot be deleted."
+      }
+    },
+    {
+      "id": "ntfs_extend_misc",
+      "app_id": "ntfs_meta",
+      "os": "windows",
+      "paths": ["*\\$Extend\\$ObjId", "*\\$Extend\\$Quota", "*\\$Extend\\$Reparse", "*\\$Extend\\$Deleted"],
+      "role": "system",
+      "safety": "system",
+      "note": {
+        "zh-Hans": "NTFS 扩展卷元数据（对象标识符 / 磁盘配额 / 重解析点索引），系统内核保护，不可删除。",
+        "en": "NTFS extended metadata entries (Object IDs, Quotas, Reparse Points). Kernel-protected; cannot be deleted."
+      }
+    },
+    {
+      "id": "win_upgrade_temp_dirs",
+      "app_id": "windows_os",
+      "os": "windows",
+      "paths": ["*\\$WINDOWS.~BT", "*\\$Windows.~WS", "*\\$GetCurrent", "*\\$INPLACE.~TR"],
+      "role": "temp",
+      "safety": "safe",
+      "note": {
+        "zh-Hans": "Windows 版本升级产生的临时安装与迁移目录；确认当前系统稳定且无需回退旧版本后可安全清理。",
+        "en": "Temporary Windows feature upgrade installation folder. Safe to remove once you no longer need to roll back."
+      }
+    },
+    {
+      "id": "win_recovery_dollar_dirs",
+      "app_id": "windows_os",
+      "os": "windows",
+      "paths": ["*\\$WinREAgent", "*\\$SysReset"],
+      "role": "temp",
+      "safety": "caution",
+      "note": {
+        "zh-Hans": "Windows 恢复环境（WinRE）或系统重置残留目录；非排障/重置期间确认无异常后可谨慎清理。",
+        "en": "Windows Recovery Environment / System Reset staging folder. Can be removed cautiously when not troubleshooting."
+      }
+    },
+    {
+      "id": "win_patch_cache",
+      "app_id": "windows_os",
+      "os": "windows",
+      "paths": ["*\\$PatchCache$", "%WINDIR%\\Installer\\$PatchCache$"],
+      "role": "system",
+      "safety": "system",
+      "note": {
+        "zh-Hans": "Windows Installer 补丁基线文件缓存，删除会导致已装软件无法正常卸载、修复或打补丁。",
+        "en": "Windows Installer baseline patch cache required for repairing or uninstalling apps. Do not delete."
+      }
+    },
+    {
+      "id": "win_config_msi",
+      "app_id": "windows_os",
+      "os": "windows",
+      "paths": ["*\\Config.Msi"],
+      "role": "temp",
+      "safety": "caution",
+      "note": {
+        "zh-Hans": "Windows Installer（MSI）安装或更新期间的回滚临时目录，确认当前无安装任务运行后可清理。",
+        "en": "Temporary rollback folder created during MSI installations. Safe to remove only when no installer is active."
+      }
+    },
+    {
+      "id": "win_dumpstack",
+      "app_id": "windows_os",
+      "os": "windows",
+      "paths": ["*\\DumpStack.log.tmp"],
+      "role": "system",
+      "safety": "system",
+      "note": {
+        "zh-Hans": "Windows 内核崩溃转储临时日志，由系统启动时独占锁定，不可手动删除。",
+        "en": "Windows kernel crash dump staging log locked by the OS at boot. Cannot be deleted manually."
+      }
+    },
+    {
+      "id": "office_msocache",
+      "app_id": "office",
+      "os": "windows",
+      "paths": ["*\\MSOCache"],
+      "role": "cache",
+      "safety": "caution",
+      "note": {
+        "zh-Hans": "Microsoft Office 本地安装源缓存目录，删除可释放空间但后续修复或增删 Office 组件时可能需要重新提供安装包。",
+        "en": "Microsoft Office local installation source cache. Deleting frees space but may require installer media for repairs."
+      }
+    },
+    {
       "id": "win_package_cache",
       "app_id": "windows_os",
       "os": "windows",
@@ -1068,7 +1230,7 @@
       "id": "npm_pnpm_win",
       "app_id": "nodejs",
       "os": "windows",
-      "paths": ["%LOCALAPPDATA%\\npm-cache", "%APPDATA%\\npm-cache", "%LOCALAPPDATA%\\pnpm\\store", "%LOCALAPPDATA%\\Yarn\\Cache", "%USERPROFILE%\\.npm", "%USERPROFILE%\\.pnpm-store"],
+      "paths": ["%LOCALAPPDATA%\\npm-cache", "%APPDATA%\\npm-cache", "%LOCALAPPDATA%\\pnpm\\store", "%LOCALAPPDATA%\\Yarn\\Cache", "%USERPROFILE%\\.npm", "%USERPROFILE%\\.pnpm-store", "*\\.pnpm-store"],
       "role": "cache",
       "safety": "safe",
       "note": {

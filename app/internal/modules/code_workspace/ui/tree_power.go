@@ -12,7 +12,6 @@ import (
 	"agent_deck/internal/core/telemetry"
 	"agent_deck/internal/kit/i18n"
 	codews "agent_deck/internal/modules/code_workspace"
-	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -27,16 +26,26 @@ type treeEntryDrag struct {
 // 1. Reveal Path in Explorer Tree & Auto-Reveal
 // =============================================================================
 
+func (m *Module) withSuppressAutoReveal(fn func()) {
+	m.codeWS.suppressAutoReveal++
+	defer func() { m.codeWS.suppressAutoReveal-- }()
+	fn()
+}
+
 func (m *Module) maybeAutoRevealInSidebarTree(filePath string) {
-	if m.codeWS.Data.DisableAutoReveal || strings.TrimSpace(filePath) == "" {
+	if m.codeWS.suppressAutoReveal > 0 || m.codeWS.Data.DisableAutoReveal || strings.TrimSpace(filePath) == "" {
 		return
 	}
-	m.revealPathInSidebarTree(filePath)
+	m.revealPathInSidebarTreeOpts(filePath, true)
 }
 
 // revealPathInSidebarTree expands all ancestor directories of targetPath inside its
 // workspace root folder and queues a virtual-list scroll to center it.
 func (m *Module) revealPathInSidebarTree(targetPath string) bool {
+	return m.revealPathInSidebarTreeOpts(targetPath, false)
+}
+
+func (m *Module) revealPathInSidebarTreeOpts(targetPath string, onlyIfOffscreen bool) bool {
 	clean := filepath.Clean(strings.TrimSpace(targetPath))
 	if clean == "" || clean == "." {
 		return false
@@ -57,8 +66,18 @@ func (m *Module) revealPathInSidebarTree(targetPath string) bool {
 	}
 	root := filepath.Clean(matched.Path)
 	m.codeWS.Data.ActiveFolderID = matched.ID
-	m.setWorkspaceDirExpanded(matched.ID, root, root, true)
-	m.ensureDirLoaded(root)
+	if !m.isWorkspaceDirExpanded(matched.ID, root, root) {
+		m.setWorkspaceDirExpanded(matched.ID, root, root, true)
+	} else {
+		m.ensureDirLoaded(root)
+	}
+
+	isTargetDir := equalPath(clean, root)
+	if !isTargetDir {
+		if info, serr := os.Stat(clean); serr == nil && info.IsDir() {
+			isTargetDir = true
+		}
+	}
 
 	// Walk from root down to the parent directory of clean, expanding each segment.
 	if !equalPath(clean, root) {
@@ -68,7 +87,7 @@ func (m *Module) revealPathInSidebarTree(targetPath string) bool {
 			cur := root
 			// Expand all parent directories (exclude the final file segment unless target itself is a dir).
 			lastIdx := len(parts) - 1
-			if info, serr := os.Stat(clean); serr == nil && info.IsDir() {
+			if isTargetDir {
 				lastIdx = len(parts)
 			}
 			for i := 0; i < lastIdx; i++ {
@@ -76,15 +95,25 @@ func (m *Module) revealPathInSidebarTree(targetPath string) bool {
 					continue
 				}
 				cur = filepath.Join(cur, parts[i])
-				m.setWorkspaceDirExpanded(matched.ID, root, cur, true)
-				m.ensureDirLoaded(cur)
+				if !m.isWorkspaceDirExpanded(matched.ID, root, cur) {
+					m.setWorkspaceDirExpanded(matched.ID, root, cur, true)
+				} else {
+					m.ensureDirLoaded(cur)
+				}
 			}
 		}
 	}
 
-	m.codeWS.TreeSelectedPath = clean
+	key := "f:" + matched.ID + ":" + clean
+	if isTargetDir {
+		key = "d:" + matched.ID + ":" + clean
+		if equalPath(clean, root) {
+			key = "r:" + matched.ID
+		}
+	}
+	m.selectSingleTreePath(key, clean, isTargetDir)
 	m.codeWS.PendingRevealPath = clean
-	m.codeWS.TreeRevision++
+	m.codeWS.PendingRevealIfOffscreen = onlyIfOffscreen
 	m.sidebarRev.Bump()
 	return true
 }
@@ -94,26 +123,23 @@ func (m *Module) revealPathInSidebarTree(targetPath string) bool {
 // =============================================================================
 
 func (m *Module) snapshotExternalClipboardFingerprint(c *ui.Context) string {
-	hasImg, hasFiles := clipboardPasteKinds(c)
+	hasImg, hasFiles := m.clipboardPasteCapabilities(c)
 	if !hasImg && !hasFiles {
 		return ""
 	}
 	h := sha256.New()
 	if hasFiles {
 		h.Write([]byte("files:"))
-		d := m.readClipboardTransferData(c, transfer.FileList, transfer.URIList)
-		if files, err := d.Files(); err == nil {
-			for _, f := range files {
-				h.Write([]byte(f))
-				h.Write([]byte{0})
-			}
+		for _, f := range m.readClipboardFiles(c) {
+			h.Write([]byte(f))
+			h.Write([]byte{0})
 		}
 	}
 	if hasImg {
-		h.Write([]byte("png:"))
-		d := m.readClipboardTransferData(c, transfer.PNG)
-		if b, err := d.Read(transfer.PNG); err == nil {
-			fmt.Fprintf(h, "%d:", len(b))
+		h.Write([]byte("img:"))
+		if payload, ok := m.readClipboardImage(c); ok {
+			b := payload.Bytes
+			fmt.Fprintf(h, "%s:%d:", payload.Ext, len(b))
 			if len(b) > 256 {
 				h.Write(b[:256])
 				h.Write(b[len(b)-256:])
@@ -134,26 +160,42 @@ func (m *Module) clearInternalTreeClipboard() {
 
 func (m *Module) CopyTreeEntryToInternalClipboard(entryPath string) {
 	clean := filepath.Clean(strings.TrimSpace(entryPath))
-	if clean == "" {
+	if clean == "" || clean == "." {
 		return
 	}
-	m.codeWS.TreeClipboardPaths = []string{clean}
-	m.codeWS.TreeClipboardCut = false
-	m.codeWS.TreeClipboardSeq = osClipboardSequenceNumber()
-	m.codeWS.TreeClipboardOSFP = m.snapshotExternalClipboardFingerprint(m.focusContext)
-	m.toast(i18n.T("t_codews_tree_copied_toast"), filepath.Base(clean), "info")
+	m.setTreeClipboard([]string{clean}, false)
 }
 
 func (m *Module) CutTreeEntryToInternalClipboard(entryPath string) {
 	clean := filepath.Clean(strings.TrimSpace(entryPath))
-	if clean == "" {
+	if clean == "" || clean == "." {
 		return
 	}
-	m.codeWS.TreeClipboardPaths = []string{clean}
-	m.codeWS.TreeClipboardCut = true
+	m.setTreeClipboard([]string{clean}, true)
+}
+
+func treeItemSummary(first string, count int) string {
+	name := filepath.Base(first)
+	if count > 1 {
+		return i18n.Tf("t_codews_tree_toast_pasted_files_multi", i18n.Args{"name": name, "count": count})
+	}
+	return name
+}
+
+func (m *Module) setTreeClipboard(paths []string, cut bool) {
+	if len(paths) == 0 {
+		return
+	}
+	title := "t_codews_tree_cut_toast"
+	if !cut {
+		m.writeTreeEntriesToSystemClipboard(m.focusContext, paths)
+		title = "t_codews_tree_copied_toast"
+	}
+	m.codeWS.TreeClipboardPaths = paths
+	m.codeWS.TreeClipboardCut = cut
 	m.codeWS.TreeClipboardSeq = osClipboardSequenceNumber()
 	m.codeWS.TreeClipboardOSFP = m.snapshotExternalClipboardFingerprint(m.focusContext)
-	m.toast(i18n.T("t_codews_tree_cut_toast"), filepath.Base(clean), "info")
+	m.toast(i18n.T(title), treeItemSummary(paths[0], len(paths)), "info")
 }
 
 func (m *Module) HasInternalTreeClipboard() bool {
@@ -187,6 +229,7 @@ type treeMoveRecord struct {
 type treePasteOutcome struct {
 	movedOrCopied int
 	lastDst       string
+	lastDstIsDir  bool
 	affectedDirs  map[string]bool
 	movedRecords  []treeMoveRecord
 	firstErrTitle string
@@ -209,7 +252,12 @@ func (m *Module) PasteInternalTreeClipboardToDir(targetDir string) bool {
 		// Clear cut clipboard immediately so duplicate Ctrl+V cannot re-trigger a concurrent move.
 		m.clearInternalTreeClipboard()
 	}
+	return m.transferTreeEntries(sources, dstDir, isCut)
+}
 
+func (m *Module) transferTreeEntries(sources []string, dstDir string, isCut bool) bool {
+	selSnap := m.captureTreePasteSelectionSnapshot()
+	epoch := m.codeWS.WorkspaceEpoch
 	runWork := func() treePasteOutcome {
 		out := treePasteOutcome{
 			affectedDirs: map[string]bool{dstDir: true},
@@ -230,10 +278,11 @@ func (m *Module) PasteInternalTreeClipboardToDir(targetDir string) bool {
 				out.affectedDirs[filepath.Dir(src)] = true
 				out.movedRecords = append(out.movedRecords, treeMoveRecord{oldPath: src, newPath: dst, isDir: isDir})
 				out.lastDst = dst
+				out.lastDstIsDir = isDir
 				out.movedOrCopied++
 				continue
 			}
-			dst, _, err := copyEntryIntoDirUnique(src, dstDir, false)
+			dst, isDir, err := copyEntryIntoDirUnique(src, dstDir, false)
 			if err != nil {
 				if out.firstErrMsg == "" {
 					out.firstErrTitle = i18n.T("t_codews_tree_paste_err")
@@ -242,12 +291,16 @@ func (m *Module) PasteInternalTreeClipboardToDir(targetDir string) bool {
 				continue
 			}
 			out.lastDst = dst
+			out.lastDstIsDir = isDir
 			out.movedOrCopied++
 		}
 		return out
 	}
 
 	finish := func(out treePasteOutcome) bool {
+		if m.codeWS.WorkspaceEpoch != epoch {
+			return false
+		}
 		for _, rec := range out.movedRecords {
 			m.rebindOpenTabsAfterMove(rec.oldPath, rec.newPath, rec.isDir)
 		}
@@ -257,13 +310,22 @@ func (m *Module) PasteInternalTreeClipboardToDir(targetDir string) bool {
 		if out.movedOrCopied == 0 {
 			return false
 		}
-		for dir := range out.affectedDirs {
-			m.invalidateTreeDirCache(dir)
+		applySel := out.lastDst != "" && m.canApplyTreePasteSelection(selSnap, dstDir)
+		if applySel {
+			m.expandWorkspaceDirForPaste(dstDir)
+			m.selectSingleTreePath("", out.lastDst, out.lastDstIsDir)
+			m.codeWS.LastTreeDir = dstDir
+			m.codeWS.PendingRevealPath = out.lastDst
+			m.codeWS.PendingRevealIfOffscreen = false
+			m.codeWS.LastPasteSelectedPath = out.lastDst
 		}
-		m.codeWS.TreeRevision++
-		m.sidebarRev.Bump()
+		dirs := make([]string, 0, len(out.affectedDirs))
+		for dir := range out.affectedDirs {
+			dirs = append(dirs, dir)
+		}
+		m.invalidateTreeDirAndReload(dirs...)
 		if out.lastDst != "" {
-			m.toast(i18n.T("t_codews_tree_pasted_toast"), filepath.Base(out.lastDst), "success")
+			m.toast(i18n.T("t_codews_tree_pasted_toast"), treeItemSummary(out.lastDst, out.movedOrCopied), "success")
 		}
 		return true
 	}
@@ -294,9 +356,7 @@ func (m *Module) DuplicateTreeEntry(srcPath string) bool {
 			m.toast(i18n.T("t_codews_tree_paste_err"), err.Error(), "error")
 			return false
 		}
-		m.invalidateTreeDirCache(parent)
-		m.codeWS.TreeRevision++
-		m.sidebarRev.Bump()
+		m.invalidateTreeDirAndReload(parent)
 		m.toast(i18n.T("t_codews_tree_duplicated_toast"), filepath.Base(dst), "success")
 		if !isDir {
 			m.openWorkspaceFile(dst)
@@ -330,10 +390,7 @@ func (m *Module) MoveTreeEntryToDir(srcPath, dstDir string) bool {
 			return false
 		}
 		m.rebindOpenTabsAfterMove(src, dst, isDir)
-		m.invalidateTreeDirCache(filepath.Dir(src))
-		m.invalidateTreeDirCache(dir)
-		m.codeWS.TreeRevision++
-		m.sidebarRev.Bump()
+		m.invalidateTreeDirAndReload(filepath.Dir(src), dir)
 		m.toast(i18n.T("t_codews_tree_moved_toast"), filepath.Base(dst), "success")
 		m.trackFeature(telemetry.CategoryWorkspace, "workspace.tree.move", "workspace", nil)
 		return true
@@ -436,16 +493,6 @@ func (m *Module) rebindOpenTabsAfterMove(oldPath, newPath string, isDir bool) {
 	}
 }
 
-func (m *Module) invalidateTreeDirCache(dirPath string) {
-	clean := filepath.Clean(strings.TrimSpace(dirPath))
-	if clean == "" {
-		return
-	}
-	delete(m.codeWS.DirCache, clean)
-	m.codeWS.DirCacheGen++
-	m.ensureDirLoaded(clean)
-}
-
 func uniqueCopyPathInDir(dstDir, baseName string) string {
 	candidate := filepath.Join(dstDir, baseName)
 	if _, err := os.Stat(candidate); os.IsNotExist(err) {
@@ -472,22 +519,11 @@ func uniqueCopyPathInDir(dstDir, baseName string) string {
 	return filepath.Join(dstDir, fmt.Sprintf("%s_copy%s", stem, ext))
 }
 
-func (m *Module) filterVisibleDirEntries(entries []codews.DirEntry) []codews.DirEntry {
-	if len(entries) == 0 {
-		return nil
+func (m *Module) treeEntryVisible(ent codews.DirEntry) bool {
+	if strings.EqualFold(ent.Name, ".git") {
+		return m.codeWS.Data.ShowHiddenFiles && m.codeWS.Data.ShowGitDir
 	}
-	visible := make([]codews.DirEntry, 0, len(entries))
-	for _, ent := range entries {
-		if strings.EqualFold(ent.Name, ".git") {
-			if !m.codeWS.Data.ShowHiddenFiles || !m.codeWS.Data.ShowGitDir {
-				continue
-			}
-		} else if ent.Hidden && !m.codeWS.Data.ShowHiddenFiles {
-			continue
-		}
-		visible = append(visible, ent)
-	}
-	return visible
+	return !ent.Hidden || m.codeWS.Data.ShowHiddenFiles
 }
 
 // resolveCompactDirChain collapses a single-child directory chain (e.g. src -> main -> java)
@@ -505,11 +541,19 @@ func (m *Module) resolveCompactDirChain(folderID, rootPath string, ent codews.Di
 		if !loaded {
 			break
 		}
-		vis := m.filterVisibleDirEntries(children)
-		if len(vis) != 1 || !vis[0].IsDir {
+		var next codews.DirEntry
+		for _, child := range children {
+			if !m.treeEntryVisible(child) {
+				continue
+			}
+			if next.IsDir || !child.IsDir {
+				return displayName, leaf, expanded
+			}
+			next = child
+		}
+		if !next.IsDir {
 			break
 		}
-		next := vis[0]
 		displayName += "/" + next.Name
 		leaf = next
 		expanded = m.isWorkspaceDirExpanded(folderID, rootPath, leaf.Path)

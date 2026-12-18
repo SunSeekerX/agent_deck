@@ -9,6 +9,7 @@ import (
 
 	appcfg "agent_deck/internal/core/config"
 	"agent_deck/internal/core/uikit"
+	termkit "agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/i18n"
 	codews "agent_deck/internal/modules/code_workspace"
 	"github.com/egoist/mygo/ui"
@@ -142,6 +143,7 @@ func TestWorkspaceRestartLazyStartAndElevatedPrivacy(t *testing.T) {
 	mod1, h1 := newTestCodeWSModule(t, false)
 	defer func() { _ = mod1.Shutdown(context.Background()) }()
 	h1.dataDir = tmp
+	mod1.term.Profiles = []termkit.Profile{{ID: "plain", Kind: "windows", Program: "pwsh.exe", Name: "PS", IsDefault: true}}
 	folder := codews.WorkspaceFolder{ID: "wsf-lazy", Name: "proj", Path: projDir}
 	mod1.codeWS.Data.Folders = []codews.WorkspaceFolder{folder}
 	mod1.codeWS.Data.ActiveFolderID = folder.ID
@@ -167,6 +169,7 @@ func TestWorkspaceRestartLazyStartAndElevatedPrivacy(t *testing.T) {
 	// 重启恢复到新模块：前台 1 个立即就绪，后台 2 个进入零进程懒启动待机
 	mod2, _ := newTestCodeWSModule(t, false)
 	defer func() { _ = mod2.Shutdown(context.Background()) }()
+	mod2.term.Profiles = mod1.term.Profiles
 	mod2.codeWS.Data.Folders = []codews.WorkspaceFolder{folder}
 	mod2.codeWS.Data.ActiveFolderID = folder.ID
 	mod2.codeWS.Data.SavedTerminals = saved
@@ -182,10 +185,13 @@ func TestWorkspaceRestartLazyStartAndElevatedPrivacy(t *testing.T) {
 	// 选择其中一个待机终端应自动原地拉起
 	var lazyTarget *embeddedTermSession
 	for _, s := range mod2.term.Sessions {
-		if s.isLazyStandby() {
+		if s.isLazyStandby() && !s.activePane().Elevated {
 			lazyTarget = s
 			break
 		}
+	}
+	if lazyTarget == nil {
+		t.Fatal("missing non-elevated lazy session")
 	}
 	mod2.selectTerminalSession(lazyTarget.ID)
 	if lazyTarget.isLazyStandby() {
@@ -195,9 +201,9 @@ func TestWorkspaceRestartLazyStartAndElevatedPrivacy(t *testing.T) {
 		t.Fatalf("expected 1 remaining lazy session, got %d", lazy)
 	}
 
-	// 一键启动剩余全部待机终端
+	// 提权窗格只能由用户单独启动。
 	woken := mod2.MaterializeAllLazyWorkspaceTerminals("")
-	if woken != 1 || mod2.lazyStandbySessionCount("") != 0 {
+	if woken != 0 || mod2.lazyStandbySessionCount("") != 1 {
 		t.Fatalf("MaterializeAllLazyWorkspaceTerminals woken=%d remaining=%d", woken, mod2.lazyStandbySessionCount(""))
 	}
 }

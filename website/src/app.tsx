@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArchitectureRings } from './components/architecture_rings'
 import { DesktopShowcase } from './components/desktop_showcase'
 import { DownloadSection } from './components/download_section'
 import { EcosystemWall } from './components/ecosystem_wall'
@@ -7,7 +6,6 @@ import { FeatureBento } from './components/feature_bento'
 import { HeroStage, type StageCommandHandle } from './components/hero_stage'
 import { NavHeader } from './components/nav_header'
 import { SiteFooter } from './components/site_footer'
-import { StorageEngineBand } from './components/storage_engine_band'
 import {
   APP_LOCALE_MAP,
   getLocalizedCopy,
@@ -117,10 +115,6 @@ export function App({ initialPreferences: initialPrefs, initialLocale }: AppProp
     stageCommandRef.current?.enterPureMode()
   }, [])
 
-  const handleInspectWaferIn3D = useCallback((waferIdx: number) => {
-    stageCommandRef.current?.focusStorageWafer(waferIdx)
-  }, [])
-
   const handleRetryManifest = useCallback(() => {
     setReloadNonce((n) => n + 1)
   }, [])
@@ -180,15 +174,7 @@ export function App({ initialPreferences: initialPrefs, initialLocale }: AppProp
 
         <FeatureBento localeCode={resolvedLocale} copy={copy} />
 
-        <StorageEngineBand
-          localeCode={resolvedLocale}
-          copy={copy}
-          onInspectWaferIn3D={handleInspectWaferIn3D}
-        />
-
         <EcosystemWall localeCode={resolvedLocale} copy={copy} />
-
-        <ArchitectureRings localeCode={resolvedLocale} copy={copy} />
 
         <DownloadSection
           localeCode={resolvedLocale}

@@ -4,17 +4,48 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/google/uuid"
 
 	"agent_deck/internal/drivers/protocols/ir"
 )
 
 const (
-	defaultKiroOrigin      = "AI_EDITOR"
-	defaultKiroTriggerType = "MANUAL"
+	defaultKiroOrigin        = "AI_EDITOR"
+	defaultKiroTriggerType   = "MANUAL"
+	defaultKiroAgentTaskType = "vibe"
 )
+
+// NormalizeModelID 将常见 Anthropic 模型名归一化为官方 Kiro modelId（如 claude-sonnet-4-5-20250929 -> claude-sonnet-4.5）。
+func NormalizeModelID(raw string) string {
+	m := strings.TrimSpace(raw)
+	if m == "" {
+		return ""
+	}
+	low := strings.ToLower(m)
+	switch {
+	case strings.HasPrefix(low, "claude-opus-4-6"), strings.HasPrefix(low, "claude-opus-4.6"):
+		return "claude-opus-4.6"
+	case strings.HasPrefix(low, "claude-sonnet-4-6"), strings.HasPrefix(low, "claude-sonnet-4.6"):
+		return "claude-sonnet-4.6"
+	case strings.HasPrefix(low, "claude-opus-4-5"), strings.HasPrefix(low, "claude-opus-4.5"):
+		return "claude-opus-4.5"
+	case strings.HasPrefix(low, "claude-sonnet-4-5"), strings.HasPrefix(low, "claude-sonnet-4.5"):
+		return "claude-sonnet-4.5"
+	case strings.HasPrefix(low, "claude-haiku-4-5"), strings.HasPrefix(low, "claude-haiku-4.5"):
+		return "claude-haiku-4.5"
+	case strings.HasPrefix(low, "claude-sonnet-4-2025"):
+		return "claude-sonnet-4"
+	case strings.HasPrefix(low, "claude-opus-4-2025"):
+		return "claude-opus-4"
+	default:
+		return m
+	}
+}
 
 // Codec 实现 Kiro / Amazon Q Developer AWS EventStream 协议驱动。
 type Codec struct{}
@@ -58,7 +89,7 @@ func (c *Codec) BuildUpstreamURL(spec ir.UpstreamSpec, _ string, _, _ bool, _ st
 
 func (c *Codec) ApplyUpstreamHeaders(req *http.Request, _ http.Header, spec ir.UpstreamSpec, _, _ bool) {
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", EventStreamContentType)
+	// 注意：官方 AWS CodeWhisperer / Amazon Q 端点禁止发送 Accept: application/vnd.amazon.eventstream（否则部分区域会回退返回 JSON）
 	req.Header.Set("Accept-Encoding", "identity")
 	if !ir.HasCustomAuthorization(spec.ExtraHeaders) && spec.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+spec.APIKey)
@@ -112,6 +143,7 @@ func (c *Codec) PatchSameProtocolBody(body []byte, reqModel, targetModel string)
 type kiroUsageInnerWire struct {
 	InputTokens           int64 `json:"inputTokens"`
 	InputTokensSnake      int64 `json:"input_tokens"`
+	UncachedInputTokens   int64 `json:"uncachedInputTokens"`
 	OutputTokens          int64 `json:"outputTokens"`
 	OutputTokensSnake     int64 `json:"output_tokens"`
 	CacheReadInputTokens  int64 `json:"cacheReadInputTokens"`
@@ -123,6 +155,9 @@ func (u kiroUsageInnerWire) toIR() ir.Usage {
 	in := u.InputTokens
 	if in == 0 {
 		in = u.InputTokensSnake
+	}
+	if in == 0 && (u.UncachedInputTokens > 0 || u.CacheReadInputTokens > 0 || u.CacheWriteInputTokens > 0) {
+		in = u.UncachedInputTokens + u.CacheReadInputTokens + u.CacheWriteInputTokens
 	}
 	out := u.OutputTokens
 	if out == 0 {
@@ -142,15 +177,22 @@ func extractKiroUsageBytes(raw []byte) ir.Usage {
 		return ir.Usage{}
 	}
 	var doc struct {
-		Usage             *kiroUsageInnerWire `json:"usage"`
+		TokenUsage        *kiroUsageInnerWire `json:"tokenUsage"`
+		Usage             json.RawMessage     `json:"usage"`
 		InputTokens       int64               `json:"inputTokens"`
 		InputTokensSnake  int64               `json:"input_tokens"`
 		OutputTokens      int64               `json:"outputTokens"`
 		OutputTokensSnake int64               `json:"output_tokens"`
 	}
 	if err := json.Unmarshal(raw, &doc); err == nil {
-		if doc.Usage != nil {
-			return doc.Usage.toIR()
+		if doc.TokenUsage != nil {
+			return doc.TokenUsage.toIR()
+		}
+		if ub := bytes.TrimSpace(doc.Usage); len(ub) > 0 && ub[0] == '{' {
+			var inner kiroUsageInnerWire
+			if json.Unmarshal(ub, &inner) == nil {
+				return inner.toIR()
+			}
 		}
 		in := doc.InputTokens
 		if in == 0 {
@@ -163,7 +205,7 @@ func extractKiroUsageBytes(raw []byte) ir.Usage {
 		return ir.Usage{InputTokens: in, OutputTokens: out}
 	}
 	if m, err := ir.DecodeJSONMap(raw); err == nil {
-		return extractKiroUsageFromMap(m)
+		return ExtractUsageFromMap(m)
 	}
 	return ir.Usage{}
 }
@@ -206,19 +248,34 @@ func (c *Codec) ExtractUsage(body []byte) ir.Usage {
 	return usage
 }
 
-func extractKiroUsageFromMap(m map[string]any) ir.Usage {
+// ExtractUsageFromMap 从 Kiro metadataEvent.tokenUsage 或兼容 usage 映射提取标准 ir.Usage。
+// 注意：官方 meteringEvent.usage 为浮点 credit 计费值，不是 Token 映射，此处安全忽略非对象 usage。
+func ExtractUsageFromMap(m map[string]any) ir.Usage {
+	if m == nil {
+		return ir.Usage{}
+	}
 	var out ir.Usage
-	if u := ir.AsMap(m["usage"]); u != nil {
+	u := ir.AsMap(m["tokenUsage"])
+	if u == nil {
+		u = ir.AsMap(m["usage"])
+	}
+	if u != nil {
+		out.CacheReadTokens, _ = ir.AsInt64(u["cacheReadInputTokens"])
+		out.CacheWriteTokens, _ = ir.AsInt64(u["cacheWriteInputTokens"])
 		out.InputTokens, _ = ir.AsInt64(u["inputTokens"])
 		if out.InputTokens == 0 {
 			out.InputTokens, _ = ir.AsInt64(u["input_tokens"])
+		}
+		if out.InputTokens == 0 {
+			uncached, _ := ir.AsInt64(u["uncachedInputTokens"])
+			if uncached > 0 || out.CacheReadTokens > 0 || out.CacheWriteTokens > 0 {
+				out.InputTokens = uncached + out.CacheReadTokens + out.CacheWriteTokens
+			}
 		}
 		out.OutputTokens, _ = ir.AsInt64(u["outputTokens"])
 		if out.OutputTokens == 0 {
 			out.OutputTokens, _ = ir.AsInt64(u["output_tokens"])
 		}
-		out.CacheReadTokens, _ = ir.AsInt64(u["cacheReadInputTokens"])
-		out.CacheWriteTokens, _ = ir.AsInt64(u["cacheWriteInputTokens"])
 		out.ReasoningTokens, _ = ir.AsInt64(u["reasoningTokens"])
 		return out
 	}
@@ -235,6 +292,10 @@ func extractKiroUsageFromMap(m map[string]any) ir.Usage {
 		out.OutputTokens = outTok
 	}
 	return out
+}
+
+func extractKiroUsageFromMap(m map[string]any) ir.Usage {
+	return ExtractUsageFromMap(m)
 }
 
 type kiroToolSpecWire struct {
@@ -255,9 +316,17 @@ type kiroToolResultWire struct {
 	} `json:"content"`
 }
 
+type kiroImageWire struct {
+	Format string `json:"format"`
+	Source *struct {
+		Bytes string `json:"bytes"`
+	} `json:"source"`
+}
+
 type kiroUserInputWire struct {
-	Content                 string `json:"content"`
-	ModelID                 string `json:"modelId"`
+	Content                 string          `json:"content"`
+	ModelID                 string          `json:"modelId"`
+	Images                  []kiroImageWire `json:"images"`
 	UserInputMessageContext *struct {
 		Tools       []kiroToolSpecWire   `json:"tools"`
 		ToolResults []kiroToolResultWire `json:"toolResults"`
@@ -364,8 +433,9 @@ func (c *Codec) EncodeRequest(req *ir.CanonicalRequest, targetModel string) ([]b
 	if model == "" {
 		model = strings.TrimSpace(req.Model)
 	}
+	model = NormalizeModelID(model)
 
-	sameSource := req.SourceProtocol == "" || req.SourceProtocol == ir.ProtocolKiroEventStream
+	sameSource := req.SourceProtocol == "" || req.SourceProtocol == ir.ProtocolKiroEventStream || req.SourceProtocol == "kiro"
 	out := make(map[string]any, 4)
 	if sameSource {
 		ir.MergeRawExtras(out, req.RawExtras, "conversationState", "_kiro_conversation_id", "_kiro_chat_trigger_type")
@@ -385,7 +455,7 @@ func (c *Codec) EncodeRequest(req *ir.CanonicalRequest, targetModel string) ([]b
 		}
 	}
 	if convID == "" {
-		convID = ir.NextSynthID("conv")
+		convID = uuid.NewString()
 	}
 
 	stripBilling := req.SourceProtocol == ir.ProtocolAnthropicMessages
@@ -427,7 +497,7 @@ func (c *Codec) EncodeRequest(req *ir.CanonicalRequest, targetModel string) ([]b
 	var currentMsg map[string]any
 
 	if len(normMsgs) == 0 {
-		currentMsg = buildKiroUserInputMessage("Continue.", model, nil, nil)
+		currentMsg = buildKiroUserInputMessage("Continue.", model, nil, nil, nil)
 	} else {
 		lastIdx := len(normMsgs) - 1
 		for i := 0; i < lastIdx; i++ {
@@ -437,9 +507,9 @@ func (c *Codec) EncodeRequest(req *ir.CanonicalRequest, targetModel string) ([]b
 					"assistantResponseMessage": encodeKiroAssistantMsg(m.Blocks),
 				})
 			} else {
-				text, toolResults := splitKiroUserBlocks(m.Blocks)
+				text, toolResults, images := splitKiroUserBlocks(m.Blocks)
 				history = append(history, map[string]any{
-					"userInputMessage": buildKiroUserInputMessage(text, model, nil, toolResults),
+					"userInputMessage": buildKiroUserInputMessage(text, model, nil, toolResults, images),
 				})
 			}
 		}
@@ -448,14 +518,15 @@ func (c *Codec) EncodeRequest(req *ir.CanonicalRequest, targetModel string) ([]b
 			history = append(history, map[string]any{
 				"assistantResponseMessage": encodeKiroAssistantMsg(last.Blocks),
 			})
-			currentMsg = buildKiroUserInputMessage("Continue.", model, encodeKiroTools(req.Tools), nil)
+			currentMsg = buildKiroUserInputMessage("Continue.", model, encodeKiroTools(req.Tools), nil, nil)
 		} else {
-			text, toolResults := splitKiroUserBlocks(last.Blocks)
-			currentMsg = buildKiroUserInputMessage(text, model, encodeKiroTools(req.Tools), toolResults)
+			text, toolResults, images := splitKiroUserBlocks(last.Blocks)
+			currentMsg = buildKiroUserInputMessage(text, model, encodeKiroTools(req.Tools), toolResults, images)
 		}
 	}
 
 	state := map[string]any{
+		"agentTaskType":   defaultKiroAgentTaskType,
 		"chatTriggerType": triggerType,
 		"conversationId":  convID,
 		"currentMessage": map[string]any{
@@ -476,6 +547,10 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 	}
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
+		rawTop, rerr := ir.DecodeRawMap(trimmed)
+		if rerr != nil {
+			return nil, fmt.Errorf("decode kiro json response: %w", rerr)
+		}
 		m, err := ir.DecodeJSONMap(trimmed)
 		if err != nil {
 			return nil, fmt.Errorf("decode kiro json response: %w", err)
@@ -484,13 +559,23 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 		if content := ir.AsString(m["content"]); content != "" {
 			blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockText, Text: content})
 		}
+		stopReason := "end_turn"
+		unfinished := false
+		if sr, unfin, hasSR := parseKiroStopReasonMap(m); hasSR {
+			if sr != "" {
+				stopReason = sr
+			}
+			unfinished = unfin
+		}
 		return &ir.CanonicalResponse{
+			Unfinished: unfinished,
 			ID:         ir.NextSynthID("kiro"),
 			Model:      reqModel,
 			Role:       "assistant",
 			Blocks:     blocks,
-			StopReason: "end_turn",
+			StopReason: stopReason,
 			Usage:      extractKiroUsageFromMap(m),
+			RawExtras:  ir.ExtractRawExtras(rawTop, "content", "stopReason", "stop_reason", "usage", "inputTokens", "input_tokens", "outputTokens", "output_tokens"),
 		}, nil
 	}
 
@@ -498,21 +583,28 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 	if err != nil {
 		return nil, fmt.Errorf("decode kiro eventstream: %w", err)
 	}
+	if len(frames) == 0 {
+		return nil, fmt.Errorf("decode kiro eventstream: empty stream")
+	}
 
 	var textBuf strings.Builder
 	var thinkBuf strings.Builder
+	thinkSig := ""
 	type toolAcc struct {
-		id    string
-		name  string
-		input strings.Builder
+		id             string
+		name           string
+		input          strings.Builder
+		explicitUnstop bool
 	}
 	toolOrder := make([]string, 0)
 	toolsByID := make(map[string]*toolAcc)
 	var usage ir.Usage
+	stopReason := ""
+	unfinished := false
 
 	for _, f := range frames {
 		if f.MessageType() == "exception" || f.MessageType() == "error" {
-			return nil, fmt.Errorf("kiro eventstream exception %s: %s", f.ExceptionType(), string(f.Payload))
+			return nil, fmt.Errorf("kiro eventstream %s %s: %s", f.MessageType(), f.ExceptionType(), f.ErrorMessage())
 		}
 		if len(f.Payload) == 0 {
 			continue
@@ -522,15 +614,39 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 			continue
 		}
 		switch f.EventType() {
+		case "invalidStateEvent":
+			reason := ir.AsString(payloadMap["reason"])
+			msg := ir.AsString(payloadMap["message"])
+			return nil, fmt.Errorf("kiro invalidStateEvent (%s): %s", reason, msg)
 		case "assistantResponseEvent":
 			if s := ir.AsString(payloadMap["content"]); s != "" {
-				textBuf.WriteString(s)
+				textBuf.WriteString(html.UnescapeString(s))
+			}
+			if sr, unfin, hasSR := parseKiroStopReasonMap(payloadMap); hasSR {
+				if sr != "" {
+					stopReason = sr
+				}
+				if unfin {
+					unfinished = true
+				}
+			}
+		case "messageStopEvent", "messageStop":
+			if sr, unfin, hasSR := parseKiroStopReasonMap(payloadMap); hasSR {
+				if sr != "" {
+					stopReason = sr
+				}
+				if unfin {
+					unfinished = true
+				}
 			}
 		case "reasoningContentEvent":
 			if s := ir.AsString(payloadMap["text"]); s != "" {
 				thinkBuf.WriteString(s)
 			} else if s := ir.AsString(payloadMap["content"]); s != "" {
 				thinkBuf.WriteString(s)
+			}
+			if sig := ir.AsString(payloadMap["signature"]); sig != "" {
+				thinkSig = sig
 			}
 		case "toolUseEvent":
 			callID := ir.AsString(payloadMap["toolUseId"])
@@ -552,6 +668,11 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 			case map[string]any:
 				acc.input.WriteString(ir.MarshalArgumentsJSON(inp))
 			}
+			if rawStop, exists := payloadMap["stop"]; exists {
+				if stopped, ok := rawStop.(bool); ok {
+					acc.explicitUnstop = !stopped
+				}
+			}
 		case "meteringEvent", "metadataEvent":
 			u := extractKiroUsageFromMap(payloadMap)
 			if u.InputTokens > 0 {
@@ -566,18 +687,36 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 			if u.CacheWriteTokens > 0 {
 				usage.CacheWriteTokens = u.CacheWriteTokens
 			}
+			if u.ReasoningTokens > 0 {
+				usage.ReasoningTokens = u.ReasoningTokens
+			}
+			if sr, unfin, hasSR := parseKiroStopReasonMap(payloadMap); hasSR {
+				if sr != "" {
+					stopReason = sr
+				}
+				if unfin {
+					unfinished = true
+				}
+			}
 		}
 	}
 
 	blocks := make([]ir.ContentBlock, 0, 2+len(toolOrder))
-	if thinkBuf.Len() > 0 {
-		blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockThinking, Thinking: thinkBuf.String()})
+	if thinkBuf.Len() > 0 || thinkSig != "" {
+		blocks = append(blocks, ir.ContentBlock{
+			Kind:             ir.BlockThinking,
+			Thinking:         thinkBuf.String(),
+			ThoughtSignature: thinkSig,
+		})
 	}
 	if textBuf.Len() > 0 {
 		blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockText, Text: textBuf.String()})
 	}
 	for _, id := range toolOrder {
 		acc := toolsByID[id]
+		if acc.explicitUnstop {
+			unfinished = true
+		}
 		rawArgs := acc.input.String()
 		blocks = append(blocks, ir.ContentBlock{
 			Kind:       ir.BlockToolUse,
@@ -588,11 +727,15 @@ func (c *Codec) DecodeResponse(body []byte, reqModel string) (*ir.CanonicalRespo
 		})
 	}
 
-	stopReason := "end_turn"
-	if len(toolOrder) > 0 {
-		stopReason = "tool_use"
+	if stopReason == "" {
+		if len(toolOrder) > 0 {
+			stopReason = "tool_use"
+		} else {
+			stopReason = "end_turn"
+		}
 	}
 	return &ir.CanonicalResponse{
+		Unfinished: unfinished,
 		ID:         ir.NextSynthID("kiro"),
 		Model:      reqModel,
 		Role:       "assistant",
@@ -703,6 +846,21 @@ func decodeKiroUserInputWire(uim *kiroUserInputWire) (ir.CanonicalMessage, bool)
 	if uim.Content != "" {
 		blocks = append(blocks, ir.ContentBlock{Kind: ir.BlockText, Text: uim.Content})
 	}
+	for _, img := range uim.Images {
+		if img.Source == nil || strings.TrimSpace(img.Source.Bytes) == "" {
+			continue
+		}
+		format, ok := normalizeKiroImageFormat(img.Format)
+		if !ok {
+			format = "png"
+		}
+		blocks = append(blocks, ir.ContentBlock{
+			Kind:       ir.BlockImage,
+			SourceType: "base64",
+			MediaType:  "image/" + format,
+			Data:       strings.TrimSpace(img.Source.Bytes),
+		})
+	}
 	if len(blocks) == 0 {
 		return ir.CanonicalMessage{}, false
 	}
@@ -781,14 +939,109 @@ func encodeKiroTools(tools []ir.ToolDef) []any {
 	return out
 }
 
-func splitKiroUserBlocks(blocks []ir.ContentBlock) (string, []any) {
+// ParseStopReasonMap 从 Kiro 事件负载中解析规范 Anthropic/IR stop_reason 与未完成标记。
+func ParseStopReasonMap(m map[string]any) (stopReason string, unfinished bool, ok bool) {
+	return parseKiroStopReasonMap(m)
+}
+
+func parseKiroStopReasonMap(m map[string]any) (stopReason string, unfinished bool, ok bool) {
+	rawSR := ir.AsString(m["stopReason"])
+	if rawSR == "" {
+		rawSR = ir.AsString(m["stop_reason"])
+	}
+	sr := strings.ToUpper(strings.TrimSpace(rawSR))
+	if sr == "" {
+		return "", false, false
+	}
+	switch sr {
+	case "END_TURN":
+		return "end_turn", false, true
+	case "STOP_SEQUENCE":
+		return "stop_sequence", false, true
+	case "TOOL_USE":
+		return "tool_use", false, true
+	case "MAX_TOKENS", "LENGTH":
+		return "max_tokens", true, true
+	case "CONTENT_FILTERED", "GUARDRAIL_INTERVENED", "REFUSAL":
+		return "refusal", true, true
+	default:
+		return "", true, true
+	}
+}
+
+func normalizeKiroImageFormat(mediaType string) (string, bool) {
+	mt := strings.ToLower(strings.TrimSpace(mediaType))
+	if idx := strings.IndexByte(mt, ';'); idx >= 0 {
+		mt = strings.TrimSpace(mt[:idx])
+	}
+	mt = strings.TrimPrefix(mt, "image/")
+	switch mt {
+	case "png", "":
+		return "png", true
+	case "jpeg", "jpg":
+		return "jpeg", true
+	case "webp":
+		return "webp", true
+	case "gif":
+		return "gif", true
+	default:
+		return "", false
+	}
+}
+
+func parseKiroDataURI(s string) (mediaType, data string, ok bool) {
+	if len(s) >= 5 && strings.EqualFold(s[:5], "data:") && s[:5] != "data:" {
+		s = "data:" + s[5:]
+	}
+	return ir.ParseDataURI(s)
+}
+
+func encodeKiroImageBlock(b ir.ContentBlock) (map[string]any, bool) {
+	mediaType := b.MediaType
+	data := strings.TrimSpace(b.Data)
+	if data != "" {
+		if mt, raw, ok := parseKiroDataURI(data); ok {
+			if strings.TrimSpace(mediaType) == "" {
+				mediaType = mt
+			}
+			data = strings.TrimSpace(raw)
+		}
+	} else if u := strings.TrimSpace(b.URL); u != "" {
+		if mt, raw, ok := parseKiroDataURI(u); ok {
+			if strings.TrimSpace(mediaType) == "" {
+				mediaType = mt
+			}
+			data = strings.TrimSpace(raw)
+		}
+	}
+	if data == "" {
+		return nil, false
+	}
+	format, ok := normalizeKiroImageFormat(mediaType)
+	if !ok {
+		return nil, false
+	}
+	return map[string]any{
+		"format": format,
+		"source": map[string]any{
+			"bytes": data,
+		},
+	}, true
+}
+
+func splitKiroUserBlocks(blocks []ir.ContentBlock) (string, []any, []any) {
 	var texts []string
 	var toolResults []any
+	var images []any
 	for _, b := range blocks {
 		switch b.Kind {
 		case ir.BlockText:
 			if b.Text != "" {
 				texts = append(texts, b.Text)
+			}
+		case ir.BlockImage:
+			if img, ok := encodeKiroImageBlock(b); ok {
+				images = append(images, img)
 			}
 		case ir.BlockToolResult:
 			status := "success"
@@ -802,10 +1055,10 @@ func splitKiroUserBlocks(blocks []ir.ContentBlock) (string, []any) {
 			})
 		}
 	}
-	return strings.Join(texts, "\n"), toolResults
+	return strings.Join(texts, "\n"), toolResults, images
 }
 
-func buildKiroUserInputMessage(text, model string, tools, toolResults []any) map[string]any {
+func buildKiroUserInputMessage(text, model string, tools, toolResults, images []any) map[string]any {
 	if text == "" && len(toolResults) > 0 {
 		text = "Tool results provided."
 	}
@@ -815,6 +1068,9 @@ func buildKiroUserInputMessage(text, model string, tools, toolResults []any) map
 	}
 	if model != "" {
 		uim["modelId"] = model
+	}
+	if len(images) > 0 {
+		uim["images"] = images
 	}
 	ctxObj := map[string]any{}
 	if len(tools) > 0 {

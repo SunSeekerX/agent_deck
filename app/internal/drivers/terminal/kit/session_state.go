@@ -65,20 +65,21 @@ func ResolveScrollbackBytes(configMB, totalPanes int) int {
 	return AdaptiveScrollbackBytes(totalPanes)
 }
 
-// PersistedPaneSpec 描述单个持久化终端窗格的元数据与滚动缓冲引用。
+// PersistedPaneSpec 描述单个持久化终端窗格的元数据、滚动缓冲引用与本窗口命令历史。
 type PersistedPaneSpec struct {
-	PaneID     string   `json:"paneId"`
-	ProfileID  string   `json:"profileId,omitempty"`
-	Program    string   `json:"program,omitempty"`
-	Args       []string `json:"args,omitempty"`
-	WorkDir    string   `json:"workDir,omitempty"`
-	DisplayDir string   `json:"displayDir,omitempty"`
-	Title      string   `json:"title,omitempty"`
-	AgentID    string   `json:"agentId,omitempty"`
-	EnvDistro  string   `json:"envDistro,omitempty"`
-	TabColor   string   `json:"tabColor,omitempty"`
-	Elevated   bool     `json:"elevated,omitempty"`
-	BufferFile string   `json:"bufferFile,omitempty"`
+	PaneID         string   `json:"paneId"`
+	ProfileID      string   `json:"profileId,omitempty"`
+	Program        string   `json:"program,omitempty"`
+	Args           []string `json:"args,omitempty"`
+	WorkDir        string   `json:"workDir,omitempty"`
+	DisplayDir     string   `json:"displayDir,omitempty"`
+	Title          string   `json:"title,omitempty"`
+	AgentID        string   `json:"agentId,omitempty"`
+	EnvDistro      string   `json:"envDistro,omitempty"`
+	TabColor       string   `json:"tabColor,omitempty"`
+	Elevated       bool     `json:"elevated,omitempty"`
+	BufferFile     string   `json:"bufferFile,omitempty"`
+	RecentCommands []string `json:"recentCommands,omitempty"`
 }
 
 // PersistedSessionSpec 描述单个持久化终端标签页/会话的分屏拓扑与全部窗格规格。
@@ -162,10 +163,14 @@ func (s *SessionStateStore) SaveLayoutAndBuffers(layout PersistedTerminalLayout,
 	for si := range out.Sessions {
 		for pi := range out.Sessions[si].Panes {
 			pane := &out.Sessions[si].Panes[pi]
-			// 安全边界：提权窗格绝不落盘滚动缓冲，防止敏感管理员输出泄露到磁盘
+			// 安全边界：提权窗格绝不落盘滚动缓冲与命令历史，防止敏感管理员输出/命令泄露到磁盘
 			if pane.Elevated {
 				pane.BufferFile = ""
+				pane.RecentCommands = nil
 				continue
+			}
+			if len(pane.RecentCommands) > 0 {
+				pane.RecentCommands = SanitizeWindowCommands(pane.RecentCommands, MaxWindowCommandHistory)
 			}
 
 			buf, hasEntry := buffers[pane.PaneID]
@@ -174,7 +179,7 @@ func (s *SessionStateStore) SaveLayoutAndBuffers(layout PersistedTerminalLayout,
 					pane.BufferFile = ""
 					continue
 				}
-				trimmed := truncateVTBufferTail(buf, maxBytesPerPane)
+				trimmed := truncateVTBufferTail(StripOSC633Sequences(buf), maxBytesPerPane)
 				fileName := bufferFileNameForPane(pane.PaneID)
 				if err := writeBytesAtomic(filepath.Join(bufDir, fileName), trimmed); err != nil {
 					return err
@@ -279,7 +284,7 @@ func FormatRestoredBanner(savedAt time.Time, label string) []byte {
 
 // ClosedEntry 表示压入撤销关闭栈的一条已关闭会话或窗格快照。
 type ClosedEntry struct {
-	Kind      string               // "session" | "pane"
+	Kind      string // "session" | "pane"
 	SessionID string
 	Session   PersistedSessionSpec
 	Pane      PersistedPaneSpec
@@ -480,6 +485,9 @@ func clonePersistedPane(in PersistedPaneSpec) PersistedPaneSpec {
 	out := in
 	if len(in.Args) > 0 {
 		out.Args = append([]string(nil), in.Args...)
+	}
+	if len(in.RecentCommands) > 0 {
+		out.RecentCommands = append([]string(nil), in.RecentCommands...)
 	}
 	return out
 }

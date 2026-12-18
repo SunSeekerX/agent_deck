@@ -19,6 +19,7 @@ import (
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/filelock"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 	"agent_deck/internal/modules/sessions"
 )
@@ -144,6 +145,31 @@ func (m *Module) isStopped() bool {
 	}
 }
 
+func (m *Module) privacyMask() bool {
+	return host.PrivacyMaskEnabled(m.host)
+}
+
+func (m *Module) maskPath(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskPath(raw)
+}
+
+func (m *Module) maskEnvLabel(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskEnvLabel(raw)
+}
+
+func (m *Module) maskFreeText(raw string) string {
+	if !m.privacyMask() {
+		return raw
+	}
+	return privacy.MaskFreeText(privacy.MaskPath(raw))
+}
+
 func (m *Module) subscribeHostEvents() {
 	m.unsubscribeHostEvents()
 	if m.host == nil || m.host.Events() == nil {
@@ -180,6 +206,13 @@ func (m *Module) subscribeHostEvents() {
 		}),
 		uistore.Subscribe(bus, func(_ host.SessionAnnotationsChangedEvent) {
 			m.annotRev.Add(1)
+			if m.pinnedOnly && !m.isStopped() && m.hasActiveSearchQuery() {
+				m.runOnUI(func() {
+					if m.pinnedOnly && !m.isStopped() && m.hasActiveSearchQuery() {
+						m.applySessionFilterLocked()
+					}
+				})
+			}
 		}),
 		uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
 			if m.isStopped() {
@@ -187,6 +220,7 @@ func (m *Module) subscribeHostEvents() {
 			}
 			m.setRelTimeNow(time.Now())
 			m.relTimeBucket++
+			m.filterRev.Bump()
 			m.listRev.Bump()
 			m.detailRev.Bump()
 		}),
@@ -273,6 +307,7 @@ func (m *Module) RefreshSessionsAsync(envs []envscan.Environment) {
 			remote := m.collectRemoteSessionsLocked("", snapSessions)
 			m.setAllSessionsLocked(mergeAndSortSessions(localSessions, remote))
 			m.bodyIndexStats = bodyProg
+			m.indexProgRev.Bump()
 			m.scanning = false
 			m.applySessionFilterLocked()
 			m.publishSessionsRefreshed(len(m.allSessions))
@@ -750,6 +785,136 @@ func (m *Module) applySessionFilterCoreLocked(bump bool) {
 	}
 }
 
+func sessionMetaSourceChanged(loaded, latest sessions.SessionMeta) bool {
+	if loaded.Key != latest.Key {
+		return true
+	}
+	hasLoadedSrc := loaded.SourcePath != "" || loaded.SourceMtime != 0 || loaded.SourceSize != 0
+	hasLatestSrc := latest.SourcePath != "" || latest.SourceMtime != 0 || latest.SourceSize != 0
+	if hasLoadedSrc || hasLatestSrc {
+		if loaded.SourcePath != latest.SourcePath ||
+			loaded.SourceMtime != latest.SourceMtime ||
+			loaded.SourceSize != latest.SourceSize {
+			return true
+		}
+		if strings.HasPrefix(loaded.SourcePath, "sqlite:") || strings.HasPrefix(loaded.SourcePath, "cursor-vscdb:") {
+			if latest.LastActiveAt != 0 && loaded.LastActiveAt != 0 && latest.LastActiveAt != loaded.LastActiveAt {
+				return true
+			}
+		}
+		return false
+	}
+	return loaded.LastActiveAt != latest.LastActiveAt ||
+		loaded.MessageCount != latest.MessageCount ||
+		loaded.Title != latest.Title ||
+		loaded.Summary != latest.Summary
+}
+
+func sessionMetaMatchesSource(a, b sessions.SessionMeta) bool {
+	return !sessionMetaSourceChanged(a, b)
+}
+
+func normalizeLoadedDetailMeta(detail *sessions.SessionDetail, requested sessions.SessionMeta) {
+	if detail == nil {
+		return
+	}
+	if detail.Meta.Key == "" {
+		detail.Meta.Key = requested.Key
+	}
+	if detail.Meta.SourcePath == "" {
+		detail.Meta.SourcePath = requested.SourcePath
+	}
+	if detail.Meta.SourceSize == 0 && requested.SourceSize != 0 {
+		detail.Meta.SourceSize = requested.SourceSize
+	}
+	if detail.Meta.SourceMtime == 0 && requested.SourceMtime != 0 {
+		detail.Meta.SourceMtime = requested.SourceMtime
+	}
+	if detail.Meta.LastActiveAt == 0 && requested.LastActiveAt != 0 {
+		detail.Meta.LastActiveAt = requested.LastActiveAt
+	}
+}
+
+func mergedLoadedSessionMeta(requested, loaded sessions.SessionMeta) sessions.SessionMeta {
+	out := requested
+	if out.Key == "" {
+		out.Key = loaded.Key
+	}
+	if loaded.SourcePath != "" {
+		out.SourcePath = loaded.SourcePath
+	}
+	if loaded.SourceSize != 0 {
+		out.SourceSize = loaded.SourceSize
+	}
+	if loaded.SourceMtime != 0 {
+		out.SourceMtime = loaded.SourceMtime
+	}
+	if out.LastActiveAt == 0 && loaded.LastActiveAt != 0 {
+		out.LastActiveAt = loaded.LastActiveAt
+	}
+	if loaded.MessageCount > out.MessageCount {
+		out.MessageCount = loaded.MessageCount
+	}
+	return out
+}
+
+func isLocalFileSessionSource(src string) bool {
+	s := strings.TrimSpace(src)
+	if s == "" {
+		return false
+	}
+	return !strings.HasPrefix(s, "sqlite:") &&
+		!strings.HasPrefix(s, "cursor-vscdb:") &&
+		!strings.HasPrefix(s, "ssh://") &&
+		!strings.HasPrefix(s, "sftp://")
+}
+
+func (m *Module) hasActiveSearchQuery() bool {
+	if m.host == nil || m.host.ActiveModule() != host.ModuleSessions {
+		return false
+	}
+	return strings.TrimSpace(m.host.Query()) != ""
+}
+
+func (m *Module) currentDetailSourceMeta() (sessions.SessionMeta, bool) {
+	if m.sessionDetail == nil {
+		return sessions.SessionMeta{}, false
+	}
+	if m.detailLoadedValid && m.detailLoadedMeta.Key == m.sessionDetail.Meta.Key &&
+		sameSessionSourceVersion(m.detailLoadedMeta, m.sessionDetail.Meta) {
+		return m.detailLoadedMeta, true
+	}
+	return m.sessionDetail.Meta, true
+}
+
+// IsDetailRefreshing reports whether a non-destructive background reload is in flight for the active session.
+func (m *Module) IsDetailRefreshing() bool {
+	return m.detailRefreshing
+}
+
+func (m *Module) loadDetail(meta sessions.SessionMeta, store *sessions.Store, cache bool) (sessions.SessionDetail, error) {
+	if m.loadDetailFn != nil {
+		return m.loadDetailFn(meta, store, cache)
+	}
+	return m.loadSessionDetail(meta, store, cache)
+}
+
+func (m *Module) pinnedKeysSnapshot() ([]string, map[string]bool) {
+	snap := m.annotStore().Snapshot()
+	if len(snap) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(snap))
+	set := make(map[string]bool, len(snap))
+	for k, ann := range snap {
+		if ann.Pinned {
+			keys = append(keys, k)
+			set[k] = true
+		}
+	}
+	return keys, set
+}
+
 func (m *Module) scheduleAsyncSearchLocked(rawQ, lowerQ string) {
 	st := m.store
 	if st == nil {
@@ -757,10 +922,21 @@ func (m *Module) scheduleAsyncSearchLocked(rawQ, lowerQ string) {
 	}
 	agentFilter := m.sessionAgentFilter
 	envFilter := m.sessionEnvFilter
+	projectFilter := strings.TrimSpace(m.projectFilter)
+	pinnedOnly := m.pinnedOnly
+	var (
+		pinnedKeys []string
+		pinnedSet  map[string]bool
+	)
+	if pinnedOnly {
+		pinnedKeys, pinnedSet = m.pinnedKeysSnapshot()
+	}
+
 	sq := sessions.SearchQuery{
-		Text:    rawQ,
-		AgentID: filterValue(agentFilter),
-		Limit:   200,
+		Text:       rawQ,
+		AgentID:    filterValue(agentFilter),
+		ProjectDir: projectFilter,
+		Limit:      200,
 	}
 	switch envFilter {
 	case "", "all":
@@ -771,12 +947,27 @@ func (m *Module) scheduleAsyncSearchLocked(rawQ, lowerQ string) {
 	default:
 		sq.EnvID = envFilter
 	}
+	searchOpts := sessions.SearchOptions{
+		SearchQuery:     sq,
+		AllowedKeys:     pinnedKeys,
+		RestrictToKeys:  pinnedOnly,
+		ExactProjectDir: projectFilter != "",
+	}
 	allSnap := m.allSessions
 	debounce := m.searchDebounce
 	if debounce <= 0 {
 		debounce = 90 * time.Millisecond
 	}
-	uistore.RunLatest(&m.searchRunner, context.Background(), m.updateUI, func(ctx context.Context) []sessions.SessionMeta {
+	matchesExtra := func(s sessions.SessionMeta) bool {
+		if projectFilter != "" && !equalPath(s.ProjectDir, projectFilter) {
+			return false
+		}
+		if pinnedOnly && !pinnedSet[s.Key] {
+			return false
+		}
+		return true
+	}
+	uistore.RunLatest(&m.searchRunner, context.Background(), m.runOnUI, func(ctx context.Context) []sessions.SessionMeta {
 		timer := time.NewTimer(debounce)
 		select {
 		case <-ctx.Done():
@@ -790,7 +981,7 @@ func (m *Module) scheduleAsyncSearchLocked(rawQ, lowerQ string) {
 		if ctx.Err() != nil || m.isStopped() {
 			return nil
 		}
-		res, err := st.Search(sq)
+		res, err := st.SearchWithOptions(searchOpts)
 		if err == nil && len(res) > 0 {
 			seen := make(map[string]bool, len(res))
 			for _, s := range res {
@@ -800,7 +991,7 @@ func (m *Module) scheduleAsyncSearchLocked(rawQ, lowerQ string) {
 				if seen[s.Key] {
 					continue
 				}
-				if !matchesSessionAgentFilter(s.AgentID, agentFilter) || !matchesEnvFilter(s.EnvID, envFilter) {
+				if !matchesSessionAgentFilter(s.AgentID, agentFilter) || !matchesEnvFilter(s.EnvID, envFilter) || !matchesExtra(s) {
 					continue
 				}
 				if sessionMetaMatchesQuery(s, lowerQ) {
@@ -815,7 +1006,7 @@ func (m *Module) scheduleAsyncSearchLocked(rawQ, lowerQ string) {
 		}
 		out := make([]sessions.SessionMeta, 0, 32)
 		for _, s := range allSnap {
-			if !matchesSessionAgentFilter(s.AgentID, agentFilter) || !matchesEnvFilter(s.EnvID, envFilter) {
+			if !matchesSessionAgentFilter(s.AgentID, agentFilter) || !matchesEnvFilter(s.EnvID, envFilter) || !matchesExtra(s) {
 				continue
 			}
 			if sessionMetaMatchesQuery(s, lowerQ) {
@@ -830,6 +1021,8 @@ func (m *Module) scheduleAsyncSearchLocked(rawQ, lowerQ string) {
 		m.sessions = res
 		m.searchResultsRev++
 		m.reconcileSelectedSessionLocked()
+		m.filterRev.Bump()
+		m.listRev.Bump()
 	})
 }
 
@@ -839,17 +1032,48 @@ func (m *Module) reconcileSelectedSessionLocked() {
 
 func (m *Module) reconcileSelectedSessionCoreLocked(bump bool) {
 	if len(m.sessions) == 0 {
+		m.detailRunner.Cancel()
 		m.selectedSessionKey = ""
 		m.sessionDetail = nil
 		m.sessionLoading = false
+		m.detailLoadedValid = false
+		m.detailLoadingActive = false
+		m.detailRefreshing = false
+		if bump {
+			m.detailRev.Bump()
+		}
 		return
 	}
 	for _, s := range m.sessions {
 		if s.Key == m.selectedSessionKey {
+			if m.isDemo() {
+				if m.sessionDetail == nil {
+					m.loadSessionDetailAsync(s, false, bump)
+					return
+				}
+				if curMeta, ok := m.currentDetailSourceMeta(); !ok || sessionMetaSourceChanged(curMeta, s) {
+					m.loadSessionDetailAsync(s, true, bump)
+				}
+				return
+			}
+			if m.detailLoadingActive && m.detailLoadingMeta.Key == s.Key && !sessionMetaSourceChanged(m.detailLoadingMeta, s) {
+				return
+			}
+			if m.sessionDetail == nil {
+				m.loadSessionDetailAsync(s, false, bump)
+				return
+			}
+			if curMeta, ok := m.currentDetailSourceMeta(); !ok || sessionMetaSourceChanged(curMeta, s) {
+				m.loadSessionDetailAsync(s, true, bump)
+			}
 			return
 		}
 	}
-	m.selectSessionCore(m.sessions[0], bump)
+	if display := m.computeDisplaySessions(strings.TrimSpace(m.projectFilter)); len(display) > 0 {
+		m.loadSessionDetailAsync(display[0], false, bump)
+		return
+	}
+	m.loadSessionDetailAsync(m.sessions[0], false, bump)
 }
 
 // SelectSession selects a session and loads its structured messages asynchronously (or immediately in demo mode).
@@ -858,17 +1082,34 @@ func (m *Module) SelectSession(meta sessions.SessionMeta) {
 }
 
 func (m *Module) selectSessionCore(meta sessions.SessionMeta, bump bool) {
+	preserve := m.selectedSessionKey == meta.Key && m.sessionDetail != nil && m.sessionDetail.Meta.Key == meta.Key
+	m.loadSessionDetailAsync(meta, preserve, bump)
+}
+
+func (m *Module) loadSessionDetailAsync(meta sessions.SessionMeta, preserveDetail bool, bump bool) {
 	if m.selectedSessionKey != meta.Key {
 		m.activeTurnIdx = 0
+		preserveDetail = false
 	}
 	m.selectedSessionKey = meta.Key
 	if m.isDemo() {
+		m.detailRunner.Cancel()
+		if preserveDetail && m.msgList != nil && m.msgList.Valid() {
+			m.msgList.HoldPlace()
+		}
 		if d, ok := m.demoDetails[meta.Key]; ok {
 			copied := d
+			if sessionMetaSourceChanged(copied.Meta, meta) {
+				copied.Meta = meta
+			}
 			m.sessionDetail = &copied
 		} else {
 			m.sessionDetail = &sessions.SessionDetail{Meta: meta}
 		}
+		m.detailLoadedMeta = meta
+		m.detailLoadedValid = true
+		m.detailLoadingActive = false
+		m.detailRefreshing = false
 		m.sessionLoading = false
 		if bump {
 			m.listRev.Bump()
@@ -876,45 +1117,84 @@ func (m *Module) selectSessionCore(meta sessions.SessionMeta, bump bool) {
 		}
 		return
 	}
-	m.sessionLoading = true
-	m.sessionDetail = nil
-	if bump {
-		m.listRev.Bump()
-		m.detailRev.Bump()
+	keepExisting := preserveDetail && m.sessionDetail != nil && m.sessionDetail.Meta.Key == meta.Key
+	m.detailLoadingMeta = meta
+	m.detailLoadingActive = true
+	if keepExisting {
+		m.detailRefreshing = true
+		m.sessionLoading = false
+	} else {
+		m.detailRefreshing = false
+		m.sessionLoading = true
+		m.sessionDetail = nil
+		m.detailLoadedValid = false
+		if bump {
+			m.listRev.Bump()
+			m.detailRev.Bump()
+		}
 	}
 	st := m.store
 	enableCache := m.cfg().Storage.EnableDetailCache
-	go func() {
-		var (
-			detail sessions.SessionDetail
-			err    error
-		)
-		detail, err = m.loadSessionDetail(meta, st, enableCache)
+	displayAtStart := m.sessionDetail
+	type detailLoadOutcome struct {
+		detail         sessions.SessionDetail
+		shouldBackfill bool
+		err            error
+	}
+	uistore.RunLatest(&m.detailRunner, context.Background(), m.runOnUI, func(_ context.Context) detailLoadOutcome {
+		detail, err := m.loadDetail(meta, st, enableCache)
 		shouldBackfill := err == nil && detailMetaHasNewPreview(meta, detail.Meta)
 		if shouldBackfill && !m.isDemo() && !isSSHEnvID(meta.EnvID) && st != nil {
 			_ = st.UpdateSessionPreviewMeta(detail.Meta)
 		}
-		m.updateUI(func() {
-			if m.isStopped() || m.selectedSessionKey != meta.Key {
-				return
+		return detailLoadOutcome{
+			detail:         detail,
+			shouldBackfill: shouldBackfill,
+			err:            err,
+		}
+	}, func(res detailLoadOutcome) {
+		m.sessionLoading = false
+		m.detailRefreshing = false
+		m.detailLoadingActive = false
+		if m.isStopped() || m.selectedSessionKey != meta.Key {
+			return
+		}
+		if res.err != nil {
+			if !keepExisting {
+				m.detailRev.Bump()
 			}
-			m.sessionLoading = false
-			if err != nil {
-				m.toast(i18n.T("t_common_session_load_failed"), i18n.FormatError(err), "error")
-				return
+			m.toast(i18n.T("t_common_session_load_failed"), i18n.FormatError(res.err), "error")
+			return
+		}
+		detail := res.detail
+		normalizeLoadedDetailMeta(&detail, meta)
+		loadedMeta := mergedLoadedSessionMeta(meta, detail.Meta)
+
+		// Size and mtime identify a source, but neither orders rewrites or restores.
+		curDetailMeta, hasCurDetail := m.currentDetailSourceMeta()
+		curMatchesKey := hasCurDetail && curDetailMeta.Key == meta.Key
+		if curMatchesKey && m.sessionDetail != displayAtStart {
+			return
+		}
+		if cur, ok := m.FindSession(meta.Key); ok && sessionMetaSourceChanged(meta, cur) && sessionMetaSourceChanged(loadedMeta, cur) {
+			if !curMatchesKey || sessionMetaSourceChanged(curDetailMeta, cur) {
+				m.loadSessionDetailAsync(cur, curMatchesKey, false)
 			}
-			// Guard against late detail responses from an older source generation overwriting a newer scan.
-			if cur, hasCur := m.FindSession(meta.Key); hasCur && !sameSessionSourceVersion(cur, meta) {
-				m.selectSessionCore(cur, false)
-				return
-			}
-			if shouldBackfill {
-				m.mergeEnrichedSessionMetaLocked(detail.Meta)
-			}
-			m.setRelTimeNow(time.Now())
-			m.sessionDetail = &detail
-		})
-	}()
+			return
+		}
+		if res.shouldBackfill {
+			m.mergeEnrichedSessionMetaLocked(detail.Meta)
+			m.listRev.Bump()
+		}
+		if keepExisting && m.msgList != nil && m.msgList.Valid() {
+			m.msgList.HoldPlace()
+		}
+		m.detailLoadedMeta = loadedMeta
+		m.detailLoadedValid = true
+		m.setRelTimeNow(time.Now())
+		m.sessionDetail = &detail
+		m.detailRev.Bump()
+	})
 }
 
 // --- Background & Full Body Indexing ---
@@ -956,17 +1236,21 @@ func (m *Module) StartBackgroundBodyIndexing() {
 		batchPause = 2500 * time.Millisecond
 	}
 	ctx := m.resetBodyIndexCtx()
-	m.updateUI(func() {
+	m.runOnUI(func() {
 		m.bodyIndexScope = "recent"
 		m.bodyIndexPaused = false
+		m.indexProgRev.Bump()
+		uikit.BumpChrome()
 	})
 	go func() {
 		defer func() {
 			m.bodyIndexRunning.Store(false)
-			m.updateUI(func() {
+			m.runOnUI(func() {
 				if m.bodyIndexScope == "recent" {
 					m.bodyIndexScope = ""
 				}
+				m.indexProgRev.Bump()
+				uikit.BumpChrome()
 			})
 		}()
 		select {
@@ -980,6 +1264,14 @@ func (m *Module) StartBackgroundBodyIndexing() {
 			m.bodyIndexRescan.Store(false)
 			sinceMs := time.Now().Add(-time.Duration(sessions.DefaultAutoBodyIndexDays) * 24 * time.Hour).UnixMilli()
 			m.runBodyIndexPassWithOptions(ctx, itemDelay, batchPause, sinceMs, sessions.DefaultAutoBodyIndexLimit)
+			if st := m.store; st != nil {
+				if prog, perr := st.BodyIndexStats(); perr == nil {
+					m.runOnUI(func() {
+						m.bodyIndexStats = prog
+						m.indexProgRev.Bump()
+					})
+				}
+			}
 			if ctx.Err() != nil || !m.bodyIndexRescan.Swap(false) {
 				return
 			}
@@ -1012,16 +1304,20 @@ func (m *Module) StartFullBodyIndexingAsync() {
 	itemDelay := m.bodyIndexItemDelay
 	batchPause := m.bodyIndexBatchPause
 	ctx := m.resetBodyIndexCtx()
-	m.updateUI(func() {
+	m.runOnUI(func() {
 		m.bodyIndexScope = "full"
 		m.bodyIndexPaused = false
+		m.indexProgRev.Bump()
+		uikit.BumpChrome()
 	})
 	m.toast(i18n.T("t_sessions_body_index_started_title"), i18n.T("t_sessions_body_index_started_desc"), "info")
 	go func() {
 		defer func() {
 			m.bodyIndexRunning.Store(false)
-			m.updateUI(func() {
+			m.runOnUI(func() {
 				m.bodyIndexScope = ""
+				m.indexProgRev.Bump()
+				uikit.BumpChrome()
 			})
 		}()
 		indexed, failed := m.runBodyIndexPassWithOptions(ctx, itemDelay, batchPause, 0, 0)
@@ -1030,7 +1326,7 @@ func (m *Module) StartFullBodyIndexingAsync() {
 			finalProg, _ = m.store.BodyIndexStats()
 		}
 		canceled := ctx.Err() != nil
-		m.updateUI(func() {
+		m.runOnUI(func() {
 			m.bodyIndexStats = finalProg
 			if canceled {
 				m.bodyIndexPaused = true
@@ -1047,6 +1343,7 @@ func (m *Module) StartFullBodyIndexingAsync() {
 					"success",
 				)
 			}
+			m.indexProgRev.Bump()
 		})
 	}()
 }
@@ -1058,6 +1355,7 @@ func (m *Module) PauseBodyIndexing() {
 	}
 	m.cancelBodyIndexCtx()
 	m.bodyIndexPaused = true
+	m.indexProgRev.Bump()
 }
 
 func (m *Module) resetBodyIndexCtx() context.Context {
@@ -1099,12 +1397,64 @@ func (m *Module) runBodyIndexPassWithOptions(ctx context.Context, itemDelay, bat
 	}
 	failedKeys := make(map[string]bool)
 	attempted, lastPauseIndexed := 0, 0
-	flushProgress := func(st *sessions.Store) {
-		if prog, perr := st.BodyIndexStats(); perr == nil {
-			m.updateUI(func() {
-				m.bodyIndexStats = prog
-			})
+	calibrateBatches := m.bodyIndexCalibrateBatches
+	if calibrateBatches <= 0 {
+		calibrateBatches = 16
+	}
+	calibrateInterval := m.bodyIndexCalibrateInterval
+	if calibrateInterval <= 0 {
+		calibrateInterval = 2 * time.Second
+	}
+	var (
+		prog                  sessions.BodyIndexProgress
+		hasBaseline           bool
+		batchesSinceCalibrate int
+		lastCalibrateAt       time.Time
+	)
+	pushProgress := func(p sessions.BodyIndexProgress) {
+		m.runOnUI(func() {
+			m.bodyIndexStats = p
+			m.indexProgRev.Bump()
+		})
+	}
+	if st := m.store; st != nil {
+		if base, perr := st.BodyIndexStats(); perr == nil {
+			prog = base
+			hasBaseline = true
+			lastCalibrateAt = time.Now()
+			pushProgress(prog)
 		}
+	}
+	applyProgressDelta := func(st *sessions.Store, delta sessions.BodyIndexBatchDelta) {
+		batchesSinceCalibrate++
+		if !hasBaseline || batchesSinceCalibrate >= calibrateBatches || time.Since(lastCalibrateAt) >= calibrateInterval {
+			if calibrated, perr := st.BodyIndexStats(); perr == nil {
+				prog = calibrated
+				hasBaseline = true
+				batchesSinceCalibrate = 0
+				lastCalibrateAt = time.Now()
+				pushProgress(prog)
+				return
+			}
+		}
+		if delta.CompleteDelta != 0 || delta.SampledDelta != 0 {
+			prog.Indexed += delta.CompleteDelta
+			prog.Sampled += delta.SampledDelta
+			if prog.Sampled < 0 {
+				prog.Sampled = 0
+			}
+			if prog.Indexed < 0 {
+				prog.Indexed = 0
+			}
+			if prog.Total > 0 && prog.Indexed > prog.Total {
+				prog.Indexed = prog.Total
+			}
+			prog.Pending = prog.Total - prog.Indexed
+			if prog.Pending < 0 {
+				prog.Pending = 0
+			}
+		}
+		pushProgress(prog)
 	}
 	for {
 		select {
@@ -1135,7 +1485,7 @@ func (m *Module) runBodyIndexPassWithOptions(ctx context.Context, itemDelay, bat
 			if len(ready) == 0 {
 				return
 			}
-			committed, berr := st.IndexSessionBodiesBatch(ready)
+			committed, delta, berr := st.IndexSessionBodiesBatchWithDelta(ready)
 			indexed += committed
 			if berr != nil || committed < len(ready) {
 				failed += len(ready) - committed
@@ -1145,7 +1495,7 @@ func (m *Module) runBodyIndexPassWithOptions(ctx context.Context, itemDelay, bat
 			}
 			ready = nil
 			readyBytes = 0
-			flushProgress(st)
+			applyProgressDelta(st, delta)
 		}
 		if requireComplete && len(batch) > 1 {
 			workers := 6
@@ -1354,7 +1704,11 @@ func (m *Module) TogglePinSession(key string) {
 	}
 	pinned := m.annotStore().TogglePin(key)
 	m.annotRev.Add(1)
-	m.listRev.Bump()
+	if m.pinnedOnly && m.hasActiveSearchQuery() {
+		m.applySessionFilterLocked()
+	} else {
+		m.listRev.Bump()
+	}
 	m.detailRev.Bump()
 	if pinned {
 		m.toast(i18n.T("t_sessions_toast_pinned"), "", "success")
@@ -1408,6 +1762,14 @@ func parseSessionTags(raw string) []string {
 	return out
 }
 
+func recordScopeNote(list []sessions.SessionMeta) string {
+	for _, entry := range list {
+		if sessions.HasMultipleRecordFiles(entry) {
+			return "\n" + i18n.T("t_sessions_record_scope")
+		}
+	}
+	return ""
+}
 func isDeletableSessionSource(meta sessions.SessionMeta) bool {
 	src := strings.TrimSpace(meta.SourcePath)
 	if src == "" {
@@ -1488,7 +1850,7 @@ func (m *Module) previewAndConfirmOldSessionCleanup(days int) {
 			"count": len(candCopy),
 			"size":  uikit.FormatBytes(totalBytes),
 			"days":  days,
-		}),
+		}) + recordScopeNote(candCopy),
 		Details:      strings.Join(details, "\n"),
 		ConfirmLabel: i18n.Tf("t_sessions_cleanup_confirm_ok", i18n.Args{"count": len(candCopy)}),
 		Danger:       true,
@@ -1530,8 +1892,12 @@ func (m *Module) executeOldSessionCleanupAsync(candidates []sessions.SessionMeta
 		deletedKeys := make(map[string]bool, len(candidates))
 		deletedList := make([]string, 0, len(candidates))
 		failed := 0
+		firstFailure := ""
 		for _, meta := range candidates {
 			if err := sessions.DeleteSession(meta); err != nil {
+				if firstFailure == "" {
+					firstFailure = "\n" + i18n.FormatError(err)
+				}
 				failed++
 				continue
 			}
@@ -1561,10 +1927,15 @@ func (m *Module) executeOldSessionCleanupAsync(candidates []sessions.SessionMeta
 				m.setAllSessionsLocked(next)
 				if hasBodyProg {
 					m.bodyIndexStats = bodyProg
+					m.indexProgRev.Bump()
 				}
 				if deletedKeys[m.selectedSessionKey] {
+					m.detailRunner.Cancel()
 					m.selectedSessionKey = ""
 					m.sessionDetail = nil
+					m.detailLoadedValid = false
+					m.detailLoadingActive = false
+					m.detailRefreshing = false
 				}
 				m.applySessionFilterLocked()
 				m.publishSessionsRefreshed(len(m.allSessions))
@@ -1577,7 +1948,7 @@ func (m *Module) executeOldSessionCleanupAsync(candidates []sessions.SessionMeta
 			}
 			m.toast(
 				i18n.T("t_sessions_cleanup_done_title"),
-				i18n.Tf("t_sessions_cleanup_done_desc", i18n.Args{"deleted": len(deletedKeys), "failed": failed}),
+				i18n.Tf("t_sessions_cleanup_done_desc", i18n.Args{"deleted": len(deletedKeys), "failed": failed})+firstFailure,
 				kind,
 			)
 		})
@@ -1586,22 +1957,142 @@ func (m *Module) executeOldSessionCleanupAsync(candidates []sessions.SessionMeta
 
 // --- Handoff, Resume, Export & Delete ---
 
-// HandoffToChat navigates to ModuleChat with the given session detail.
+func detailSourceOnDisk(target sessions.SessionMeta) (sessions.SessionMeta, error) {
+	if isLocalFileSessionSource(target.SourcePath) {
+		fi, err := os.Stat(target.SourcePath)
+		if err != nil {
+			return target, err
+		}
+		target.SourceSize = fi.Size()
+		target.SourceMtime = fi.ModTime().UnixMilli()
+	}
+	return target, nil
+}
+
+const maxFreshDetailRetries = 2
+
+func (m *Module) resolveFreshDetail(detail *sessions.SessionDetail, failTitle string, onReady func(sessions.SessionDetail)) {
+	if detail == nil || onReady == nil {
+		return
+	}
+	if m.isDemo() {
+		if d, ok := m.demoDetails[detail.Meta.Key]; ok {
+			onReady(d)
+			return
+		}
+		onReady(*detail)
+		return
+	}
+	m.resolveFreshDetailTarget(*detail, failTitle, onReady, 0)
+}
+
+func (m *Module) resolveFreshDetailTarget(snapshot sessions.SessionDetail, failTitle string, onReady func(sessions.SessionDetail), attempt int) {
+	listed, ok := m.FindSession(snapshot.Meta.Key)
+	if !ok {
+		listed = snapshot.Meta
+	}
+	displayAtStart := m.sessionDetail
+	if cur, ok := m.currentDetailSourceMeta(); ok && cur.Key == listed.Key {
+		snapshot = *displayAtStart
+	}
+	if !isLocalFileSessionSource(listed.SourcePath) && sessionMetaMatchesSource(snapshot.Meta, listed) {
+		onReady(snapshot)
+		return
+	}
+	st := m.store
+	enableCache := m.cfg().Storage.EnableDetailCache
+	if strings.TrimSpace(failTitle) == "" {
+		failTitle = i18n.T("t_common_session_load_failed")
+	}
+	go func() {
+		target, err := detailSourceOnDisk(listed)
+		fresh := snapshot
+		reload := sessionMetaSourceChanged(snapshot.Meta, target)
+		if err == nil && reload {
+			fresh, err = m.loadDetail(target, st, enableCache)
+			normalizeLoadedDetailMeta(&fresh, target)
+			if err == nil {
+				target, err = detailSourceOnDisk(target)
+			}
+		}
+		m.runOnUI(func() {
+			if m.isStopped() {
+				return
+			}
+			if err != nil {
+				m.toast(failTitle, i18n.FormatError(err), "error")
+				return
+			}
+			loadedMeta := mergedLoadedSessionMeta(target, fresh.Meta)
+			latestMeta, hasLatest := m.FindSession(target.Key)
+			curMeta, hasCurDetail := m.currentDetailSourceMeta()
+			listChanged := hasLatest && sessionMetaSourceChanged(listed, latestMeta)
+			displayChanged := m.sessionDetail != displayAtStart && hasCurDetail && curMeta.Key == target.Key
+			if displayChanged && !isLocalFileSessionSource(target.SourcePath) && (!listChanged || sessionMetaMatchesSource(curMeta, latestMeta)) {
+				onReady(*m.sessionDetail)
+				return
+			}
+			if listChanged || (displayChanged && sessionMetaSourceChanged(curMeta, loadedMeta)) ||
+				(isLocalFileSessionSource(target.SourcePath) && sessionMetaSourceChanged(loadedMeta, target)) {
+				if attempt < maxFreshDetailRetries {
+					m.resolveFreshDetailTarget(fresh, failTitle, onReady, attempt+1)
+				} else {
+					m.toast(failTitle, i18n.Tf("t_err_envmgr_changed", i18n.Args{"name": target.SourcePath}), "error")
+				}
+				return
+			}
+			if reload && m.selectedSessionKey == target.Key {
+				if m.detailLoadingActive && m.detailLoadingMeta.Key == target.Key {
+					m.detailRunner.Cancel()
+				}
+				if m.msgList != nil && m.msgList.Valid() {
+					m.msgList.HoldPlace()
+				}
+				cp := fresh
+				m.sessionDetail = &cp
+				m.detailLoadedMeta = loadedMeta
+				m.detailLoadedValid = true
+				m.sessionLoading = false
+				m.detailRefreshing = false
+				m.detailLoadingActive = false
+				m.setRelTimeNow(time.Now())
+				m.detailRev.Bump()
+			}
+
+			onReady(fresh)
+		})
+	}()
+}
+
+// HandoffToChat navigates to ModuleChat with the latest verified session detail.
 func (m *Module) HandoffToChat(detail *sessions.SessionDetail) {
 	if detail == nil || m.host == nil {
 		return
 	}
-	m.host.Navigate(host.ModuleChat, detail)
+	m.resolveFreshDetail(detail, i18n.T("t_common_session_load_failed"), func(fresh sessions.SessionDetail) {
+		if m.host == nil {
+			return
+		}
+		cp := fresh
+		m.host.Navigate(host.ModuleChat, &cp)
+	})
 }
 
-// ExtractRuleSkillToChat navigates to ModuleChat's Handoff tab preselected for Rule/Skill extraction.
+// ExtractRuleSkillToChat navigates to ModuleChat's Handoff tab preselected for Rule/Skill extraction
+// using the latest verified session detail.
 func (m *Module) ExtractRuleSkillToChat(detail *sessions.SessionDetail) {
 	if detail == nil || m.host == nil {
 		return
 	}
-	m.host.Navigate(host.ModuleChat, map[string]any{
-		"detail":      detail,
-		"initialKind": "rule",
+	m.resolveFreshDetail(detail, i18n.T("t_common_session_load_failed"), func(fresh sessions.SessionDetail) {
+		if m.host == nil {
+			return
+		}
+		cp := fresh
+		m.host.Navigate(host.ModuleChat, map[string]any{
+			"detail":      &cp,
+			"initialKind": "rule",
+		})
 	})
 }
 
@@ -1635,7 +2126,24 @@ func (m *Module) resumeSessionInTerminal(meta sessions.SessionMeta, forceExterna
 	}
 }
 
+func (m *Module) resolveExportDir() string {
+	if dir := strings.TrimSpace(m.exportDirOverride); dir != "" {
+		return dir
+	}
+	dir, err := os.UserHomeDir()
+	if err != nil {
+		dir = appcfg.TempDir()
+	}
+	return filepath.Join(dir, "Downloads")
+}
+
 func (m *Module) exportSessionMarkdown(detail sessions.SessionDetail) {
+	m.resolveFreshDetail(&detail, i18n.T("t_sessions_toast_export_failed"), func(fresh sessions.SessionDetail) {
+		m.writeExportedMarkdown(fresh)
+	})
+}
+
+func (m *Module) writeExportedMarkdown(detail sessions.SessionDetail) {
 	cfg := m.cfg()
 	loc := cfg.EffectiveLocation()
 	md := sessions.ExportMarkdownInLocation(detail, loc, cfg.NormalizedTimeZone())
@@ -1643,17 +2151,13 @@ func (m *Module) exportSessionMarkdown(detail sessions.SessionDetail) {
 		m.toast(i18n.T("t_sessions_toast_demo_mode"), i18n.Tn("t_sessions_toast_demo_exported_md", len(md), nil), "success")
 		return
 	}
-	dir, err := os.UserHomeDir()
-	if err != nil {
-		dir = appcfg.TempDir()
-	}
 	outName := fmt.Sprintf("session_%s_%s.md", detail.Meta.AgentID, uikit.TruncateText(detail.Meta.SessionID, 12))
 	outName = strings.NewReplacer("/", "_", `\`, "_", ":", "_", " ", "_").Replace(outName)
-	outPath := filepath.Join(dir, "Downloads", outName)
+	outPath := filepath.Join(m.resolveExportDir(), outName)
 	go func() {
 		_ = os.MkdirAll(filepath.Dir(outPath), 0o755)
 		werr := os.WriteFile(outPath, []byte(md), 0o644)
-		m.updateUI(func() {
+		m.runOnUI(func() {
 			if werr != nil {
 				m.toast(i18n.T("t_sessions_toast_export_failed"), i18n.FormatError(werr), "error")
 				return
@@ -1664,6 +2168,12 @@ func (m *Module) exportSessionMarkdown(detail sessions.SessionDetail) {
 }
 
 func (m *Module) exportSessionJSON(detail sessions.SessionDetail) {
+	m.resolveFreshDetail(&detail, i18n.T("t_sessions_toast_export_failed"), func(fresh sessions.SessionDetail) {
+		m.writeExportedJSON(fresh)
+	})
+}
+
+func (m *Module) writeExportedJSON(detail sessions.SessionDetail) {
 	raw, err := sessions.ExportJSON(detail)
 	if err != nil {
 		m.toast(i18n.T("t_sessions_toast_export_failed"), i18n.FormatError(err), "error")
@@ -1677,17 +2187,13 @@ func (m *Module) exportSessionJSON(detail sessions.SessionDetail) {
 		)
 		return
 	}
-	dir, derr := os.UserHomeDir()
-	if derr != nil {
-		dir = appcfg.TempDir()
-	}
 	outName := fmt.Sprintf("session_%s_%s.json", detail.Meta.AgentID, uikit.TruncateText(detail.Meta.SessionID, 12))
 	outName = strings.NewReplacer("/", "_", `\`, "_", ":", "_", " ", "_").Replace(outName)
-	outPath := filepath.Join(dir, "Downloads", outName)
+	outPath := filepath.Join(m.resolveExportDir(), outName)
 	go func() {
 		_ = os.MkdirAll(filepath.Dir(outPath), 0o755)
 		werr := os.WriteFile(outPath, raw, 0o644)
-		m.updateUI(func() {
+		m.runOnUI(func() {
 			if werr != nil {
 				m.toast(i18n.T("t_sessions_toast_export_failed"), i18n.FormatError(werr), "error")
 				return
@@ -1747,11 +2253,16 @@ func (m *Module) deleteSessionAsync(meta sessions.SessionMeta) {
 			m.setAllSessionsLocked(next)
 			if hasBodyProg {
 				m.bodyIndexStats = bodyProg
+				m.indexProgRev.Bump()
 			}
 			m.applySessionFilterLocked()
 			if m.selectedSessionKey == meta.Key {
+				m.detailRunner.Cancel()
 				m.selectedSessionKey = ""
 				m.sessionDetail = nil
+				m.detailLoadedValid = false
+				m.detailLoadingActive = false
+				m.detailRefreshing = false
 			}
 			m.publishSessionsRefreshed(len(m.allSessions))
 			m.toast(i18n.T("t_sessions_toast_deleted"), filepath.Base(meta.SourcePath), "success")
@@ -1913,7 +2424,44 @@ func shortAgentName(id string) string {
 		return "Aider"
 	case "goose":
 		return "Goose"
+	case "hermes":
+		return "Hermes"
+	case "pi":
+		return "Pi"
+	case "omp":
+		return "OMP"
+	case "kimi":
+		return "Kimi"
+	case "openclaw":
+		return "OpenClaw"
+	case "kilocode":
+		return "Kilo Code"
+	case "kilo_cli":
+		return "Kilo CLI"
+	case "mimo_code":
+		return "MiMo Code"
+	case "zcode":
+		return "ZCode"
+	case "zcode_cli":
+		return "ZCode CLI"
+	case "continue":
+		return "Continue"
+	case "qwen_code":
+		return "Qwen Code"
+	case "crush":
+		return "Crush"
+	case "mcode":
+		return "MCode"
+	case "mistral_vibe":
+		return "Mistral Vibe"
+	case "zed":
+		return "Zed AI"
+	case "dsh":
+		return "DSH"
 	default:
+		if spec, ok := registry.FindSpec(id); ok && strings.TrimSpace(spec.Name) != "" {
+			return spec.Name
+		}
 		return id
 	}
 }

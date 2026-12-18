@@ -1504,3 +1504,145 @@ func TestStickyScrollSoftWrapUsesLogicalLine(t *testing.T) {
 		t.Fatalf("expected 0 untracked reads in soft-wrap sticky scroll, got %v", got)
 	}
 }
+
+func TestSidebarFileClickDoesNotJumpScrollPosition(t *testing.T) {
+	dir := t.TempDir()
+	entries := make([]codews.DirEntry, 0, 40)
+	for i := range 40 {
+		name := fmt.Sprintf("file_%02d.go", i)
+		fp := filepath.Join(dir, name)
+		if err := os.WriteFile(fp, []byte("package main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, codews.DirEntry{Name: name, Path: fp, IsDir: false})
+	}
+
+	mod, _ := newTestCodeWSModule(t, false)
+	mod.codeWS.Data.Folders = []codews.WorkspaceFolder{{ID: "f1", Name: "repo", Path: dir}}
+	mod.codeWS.Data.ActiveFolderID = "f1"
+	mod.setWorkspaceDirExpanded("f1", dir, dir, true)
+	mod.codeWS.DirCache = map[string][]codews.DirEntry{
+		dir: entries,
+	}
+
+	pal := uikit.PaletteFor(true)
+	theme := uikit.BuildUITheme(pal, appcfg.FontSystem)
+	tt := ui.NewTesterWith(func() {
+		c := ui.Current()
+		c.SetTheme(theme)
+		ui.Column().Style(s.Width(260), s.Height(220)).Children(func() {
+			folders := mod.sortedCodeFolders()
+			ft, fr, dt, dr := mod.aggregateSidebarDirSessions(folders)
+			mod.renderVirtualizedWorkspaceTree(pal, folders, ft, fr, dt, dr)
+		})
+	}, 260, 220, ui.TesterOptions{Dark: true})
+	t.Cleanup(tt.Close)
+	tt.Frame()
+
+	// Scroll down so file_18.go sits near the bottom of the visible viewport (NOT centered).
+	mod.codeWS.TreeScroll.ScrollTo(0, 320)
+	tt.Frame()
+	beforeY := mod.codeWS.TreeScroll.Y()
+
+	rect, ok := tt.Find("file_18.go")
+	if !ok {
+		t.Fatalf("expected file_18.go visible after scrollY=%.1f", beforeY)
+	}
+	tt.ClickAt(rect.Center())
+	tt.Frame()
+	tt.Frame()
+
+	if mod.codeWS.PendingRevealPath != "" {
+		t.Fatalf("direct sidebar file click should not queue PendingRevealPath, got %q", mod.codeWS.PendingRevealPath)
+	}
+	afterY := mod.codeWS.TreeScroll.Y()
+	if afterY != beforeY {
+		t.Fatalf("clicking visible file row jumped explorer scroll from %.1f to %.1f", beforeY, afterY)
+	}
+	rectAfter, ok := tt.Find("file_18.go")
+	if !ok || rectAfter.Y != rect.Y {
+		t.Fatalf("clicked file row moved from Y=%.1f to Y=%.1f (ok=%v)", rect.Y, rectAfter.Y, ok)
+	}
+
+	// External auto-reveal for an already-visible file should also leave scroll position untouched.
+	mod.maybeAutoRevealInSidebarTree(entries[17].Path)
+	tt.Frame()
+	tt.Frame()
+	if got := mod.codeWS.TreeScroll.Y(); got != beforeY {
+		t.Fatalf("auto-reveal of already-visible file jumped scroll from %.1f to %.1f", beforeY, got)
+	}
+
+	// Explicit Reveal still sets PendingRevealIfOffscreen=false (centers target).
+	mod.revealPathInSidebarTree(entries[0].Path)
+	if mod.codeWS.PendingRevealIfOffscreen {
+		t.Fatal("explicit revealPathInSidebarTree must not set PendingRevealIfOffscreen")
+	}
+}
+
+func TestSingleTabStackLayerClosesDirectlyAndMultiTabUsesRetriggerConfirm(t *testing.T) {
+	m, h, parent, sub := newWorkspaceCardGroup(t)
+	_ = sub
+
+	// 1. Single-tab running layer closes directly with zero confirmation dialogs.
+	single := m.LaunchDockTerminalInDir("child", m.codeWS.Data.Folders[1].Path, "bottom", "shell", "win")
+	if single == nil {
+		t.Fatal("single launch failed")
+	}
+	single.activePane().Running = true
+	h.confirms = nil
+	m.requestCloseCardGroupSessionsAt(single.ID, ui.Rect{X: 100, Y: 40, W: 18, H: 18})
+	if len(h.confirms) != 0 {
+		t.Fatalf("expected 1-tab running layer to close directly without confirm, got %d confirms", len(h.confirms))
+	}
+	if m.workspaceFindSessionByID(single.ID) != nil {
+		t.Fatal("1-tab running layer was not closed")
+	}
+
+	// 2. Multi-tab layer (>=2 tabs) asks for confirmation with RetriggerRect and RetriggerKey.
+	trig := ui.Rect{X: 320, Y: 60, W: 18, H: 18}
+	m.requestCloseCardGroupSessionsAt(parent.ID, trig)
+	if len(h.confirms) != 1 {
+		t.Fatalf("expected 1 confirmation for 2-tab layer, got %d", len(h.confirms))
+	}
+	if h.confirms[0].RetriggerRect != trig || h.confirms[0].RetriggerKey == "" {
+		t.Fatalf("expected RetriggerRect=%+v and non-empty RetriggerKey, got %+v", trig, h.confirms[0])
+	}
+	h.confirms[0].OnConfirm()
+	if m.workspaceFindSessionByID(parent.ID) != nil {
+		t.Fatal("confirmed 2-tab layer was not closed")
+	}
+
+	// 3. Single-tab running canvas window also closes directly without confirmation.
+	h.confirms = nil
+	cvSingle := m.LaunchDockTerminalInDir("child", m.codeWS.Data.Folders[1].Path, "bottom", "shell", "win")
+	if cvSingle == nil {
+		t.Fatal("canvas single launch failed")
+	}
+	cvSingle.activePane().Running = true
+	m.codeWS.Data.Canvas.Windows = []codews.CanvasWindow{
+		{ID: "cv-1", Kind: "term", SessionID: cvSingle.ID, Title: "Single"},
+	}
+	m.requestRemoveCanvasWindowAt("cv-1", trig)
+	if len(h.confirms) != 0 || len(m.codeWS.Data.Canvas.Windows) != 0 {
+		t.Fatalf("expected 1-tab canvas window to close directly, confirms=%d remaining=%d", len(h.confirms), len(m.codeWS.Data.Canvas.Windows))
+	}
+}
+
+func TestWorkspaceAvailableWSLProfilesDeduplicatesByDistro(t *testing.T) {
+	mod, _ := newTestCodeWSModule(t, true)
+	mod.term.Profiles = []termkit.Profile{
+		{ID: "wt:pwsh", Name: "PowerShell", Kind: "windows", Program: "pwsh.exe"},
+		{ID: "wt:u24-canon", Name: "Ubuntu 24.04.1 LTS", Kind: "wsl", Distro: "Ubuntu-24.04"},
+		{ID: "wt-frag:u24-ms", Name: "Ubuntu-24.04", Kind: "wsl", Distro: "ubuntu-24.04"},
+		{ID: "wt:u22-canon", Name: "Ubuntu 22.04.5 LTS", Kind: "wsl", Distro: "Ubuntu-22.04"},
+		{ID: "wt-frag:u22-ms", Name: "Ubuntu-22.04", Kind: "wsl", Distro: "Ubuntu-22.04"},
+		{ID: "wt:wsl-empty", Name: "WSL", Kind: "wsl", Distro: ""},
+	}
+	got := mod.workspaceAvailableWSLProfiles()
+	if len(got) != 2 {
+		t.Fatalf("expected 2 unique WSL profiles, got %d: %+v", len(got), got)
+	}
+	if got[0].Distro != "Ubuntu-24.04" || got[1].Distro != "Ubuntu-22.04" {
+		t.Fatalf("unexpected WSL distros: %+v", got)
+	}
+}

@@ -88,6 +88,10 @@ func BuildQuickstartManualGuide(req QuickstartApplyRequest) QuickstartManualGuid
 		}
 	}
 
+	note := ""
+	if target == "amp" || target == "auggie" || target == "junie" || target == "qoder_cli" {
+		note = i18n.T("t_quickstart_manual_account")
+	}
 	snippet := spec.ManualStaticSnippet
 	if snippet == "" && spec.RuntimeAPIKeyEnvVar != "" {
 		snippet = envPair([][2]string{{spec.RuntimeAPIKeyEnvVar, apiKey}})
@@ -99,6 +103,7 @@ func BuildQuickstartManualGuide(req QuickstartApplyRequest) QuickstartManualGuid
 		APIKey:       apiKey,
 		Model:        model,
 		EnvSnippet:   snippet,
+		Note:         note,
 	}
 }
 
@@ -108,6 +113,15 @@ func QuickstartRuntimeEnv(req QuickstartApplyRequest) map[string]string {
 	spec, ok := contract.DefaultRegistry.LookupQuickstartSpec(target)
 	if !ok {
 		return nil
+	}
+	if target == "trae_cli" {
+		path := req.Env.JoinHome(".trae", "trae_config.yaml")
+		if req.Env.Kind == envscan.KindWSL {
+			if _, unix, ok := envscan.ToWSLUnixPath(path); ok {
+				path = unix
+			}
+		}
+		return map[string]string{"TRAE_CONFIG_FILE": path}
 	}
 	apiKey := sanitizeEnvValue(req.APIKey)
 	if apiKey == "" {
@@ -135,6 +149,14 @@ func QuickstartRuntimeEnv(req QuickstartApplyRequest) map[string]string {
 		return map[string]string{spec.RuntimeAPIKeyEnvVar: apiKey}
 	}
 	return nil
+}
+
+// AgentCLIStartup is shared by the agent card and Quickstart. A CLI binary name is still used for discovery.
+func AgentCLIStartup(agentID, command string, env envscan.Environment) (string, map[string]string) {
+	if QuickstartAgentID(agentID) != "trae_cli" || strings.TrimSpace(command) == "" {
+		return command, nil
+	}
+	return command + " interactive", QuickstartRuntimeEnv(QuickstartApplyRequest{TargetID: agentID, Env: env})
 }
 
 // QuickstartProtocol 使用与各客户端配置生成器相同的协议选择条件。
@@ -258,8 +280,10 @@ var extendedQuickstartAppliers = map[string]quickstartTargetApplier{
 	"hermes":          applyQuickstartHermes,
 	"zed":             applyQuickstartZed,
 	"cline":           applyQuickstartCline,
+	"cline_cli":       applyQuickstartCline,
 	"roo":             applyQuickstartRoo,
 	"kilocode":        applyQuickstartKiloCode,
+	"kilo_cli":        applyQuickstartKiloCode,
 	"continue":        applyQuickstartContinue,
 }
 
@@ -267,6 +291,21 @@ func applyExtendedQuickstartConfig(target string, req QuickstartApplyRequest, sn
 	if applier, ok := extendedQuickstartAppliers[target]; ok {
 		res, err := applier(req, snapDir, maxSnaps)
 		return res, true, err
+	}
+	if applier, ok := ecosystemQuickstartAppliers[target]; ok {
+		res, err := applier(req, snapDir, maxSnaps)
+		return res, true, err
+	}
+	resolved := contract.DefaultRegistry.ResolveID(target)
+	if resolved != "" && resolved != target {
+		if applier, ok := extendedQuickstartAppliers[resolved]; ok {
+			res, err := applier(req, snapDir, maxSnaps)
+			return res, true, err
+		}
+		if applier, ok := ecosystemQuickstartAppliers[resolved]; ok {
+			res, err := applier(req, snapDir, maxSnaps)
+			return res, true, err
+		}
 	}
 	if spec, ok := contract.DefaultRegistry.LookupQuickstartSpec(target); ok && spec.ManualOnly {
 		return QuickstartApplyResult{
@@ -371,6 +410,9 @@ func applyQuickstartDroid(req QuickstartApplyRequest, snapDir string, maxSnaps i
 	}
 	if err := writeQuickstartFile(&res, "droid", path, formats.FormatJSON, out, snapDir, maxSnaps); err != nil {
 		return res, err
+	}
+	if sp, ok := FindSpec("droid"); ok {
+		res.ReloadHint = localizedReloadHint(sp)
 	}
 	return res, nil
 }
@@ -512,12 +554,24 @@ func applyQuickstartOMP(req QuickstartApplyRequest, snapDir string, maxSnaps int
 	return res, nil
 }
 
+func resolveKimiConfigPath(env envscan.Environment) string {
+	legacyPath := env.JoinHome(".kimi", "config.toml")
+	newDir := env.JoinHome(".kimi-code")
+	if fileExists(legacyPath) && !isExistingDir(newDir) {
+		return legacyPath
+	}
+	return env.JoinHome(".kimi-code", "config.toml")
+}
+
 func applyQuickstartKimi(req QuickstartApplyRequest, snapDir string, maxSnaps int) (QuickstartApplyResult, error) {
 	res := QuickstartApplyResult{TargetID: "kimi"}
-	path := req.Env.JoinHome(".kimi", "config.toml")
+	path := resolveKimiConfigPath(req.Env)
 	model := firstNonEmpty(strings.TrimSpace(req.Model), "kimi-k2.5")
 
-	provType := "openai_legacy"
+	provType := "openai"
+	if path == req.Env.JoinHome(".kimi", "config.toml") {
+		provType = "openai_legacy"
+	}
 	baseURL := ensureOpenAIV1BaseURL(req.BaseURL)
 	maxCtx := 262144
 	if looksAnthropicModel(model) && !strings.HasSuffix(strings.TrimRight(strings.TrimSpace(req.BaseURL), "/"), "/v1") {
@@ -526,11 +580,13 @@ func applyQuickstartKimi(req QuickstartApplyRequest, snapDir string, maxSnaps in
 		maxCtx = 200000
 	}
 
-	tomlSrc := readFileOrDefault(path, "")
+	tomlSrc, err := readOptionalConfig(path, "")
+	if err != nil {
+		return res, err
+	}
 	if _, err := formats.ParseTOML(tomlSrc); err != nil {
 		return res, err
 	}
-	var err error
 	for _, p := range []struct {
 		tbl, key string
 		val      any
@@ -568,55 +624,51 @@ func applyQuickstartQwenCode(req QuickstartApplyRequest, snapDir string, maxSnap
 	if err != nil {
 		return res, err
 	}
-	obj["$version"] = 4
-	mp := mapField(obj, "modelProviders")
-	if mp == nil {
-		mp = map[string]any{}
-		obj["modelProviders"] = mp
+	mp, err := checkedChild(obj, "modelProviders")
+	if err != nil {
+		return res, err
 	}
-	mp["openai"] = []any{
-		map[string]any{
-			"id":      model,
-			"name":    model + " relay",
-			"baseUrl": baseURL,
-			"envKey":  "OPENAI_API_KEY",
-			"generationConfig": map[string]any{
-				"contextWindowSize": 200000,
-			},
-		},
+	list, ok := mp["openai"].([]any)
+	if !ok && mp["openai"] != nil {
+		return res, invalidProviderConfig()
 	}
-	envMap := mapField(obj, "env")
-	if envMap == nil {
-		envMap = map[string]any{}
-		obj["env"] = envMap
+	p := nestedProvider{qwenModels: list, qwenIndex: -1, modelPath: []string{"model", "name"}}
+	for i, item := range list {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			return res, invalidProviderConfig()
+		}
+		if stringField(entry, "id") == model && stringField(entry, "baseUrl") == baseURL {
+			if p.qwenIndex >= 0 {
+				return res, invalidProviderConfig()
+			}
+			p.qwenIndex = i
+		}
 	}
-	if k := strings.TrimSpace(req.APIKey); k != "" {
-		envMap["OPENAI_API_KEY"] = k
+	p.keyPath = []string{"env", qwenCredentialKey(obj, p.qwenIndex)}
+	fields, err := patchQwenSelection(p, obj, VisualConfig{Model: model, BaseURL: baseURL})
+	if err != nil {
+		return res, err
 	}
-	sec := mapField(obj, "security")
-	if sec == nil {
-		sec = map[string]any{}
-		obj["security"] = sec
+	if version, _ := obj["$version"].(float64); version < 4 {
+		fields = append(fields, providerPatch{[]string{"$version"}, 4})
 	}
-	auth := mapField(sec, "auth")
-	if auth == nil {
-		auth = map[string]any{}
-		sec["auth"] = auth
+	if key := strings.TrimSpace(req.APIKey); key != "" {
+		fields = append(fields, providerPatch{p.keyPath, key})
 	}
-	auth["selectedType"] = "openai"
-	mObj := mapField(obj, "model")
-	if mObj == nil {
-		mObj = map[string]any{}
-		obj["model"] = mObj
+	raw, err := marshalPrettyJSON(obj)
+	if err != nil {
+		return res, err
 	}
-	mObj["name"] = model
-
-	out, err := marshalPrettyJSON(obj)
+	out, err := patchProviderFields(raw, fields)
 	if err != nil {
 		return res, err
 	}
 	if err := writeQuickstartFile(&res, "qwen_code", path, formats.FormatJSON, out, snapDir, maxSnaps); err != nil {
 		return res, err
+	}
+	if sp, ok := FindSpec("qwen_code"); ok {
+		res.ReloadHint = localizedReloadHint(sp)
 	}
 	return res, nil
 }
@@ -690,7 +742,7 @@ func applyQuickstartCodeBuddy(req QuickstartApplyRequest, snapDir string, maxSna
 
 func applyQuickstartCrush(req QuickstartApplyRequest, snapDir string, maxSnaps int) (QuickstartApplyResult, error) {
 	res := QuickstartApplyResult{TargetID: "crush"}
-	path := req.Env.JoinHome(".config", "crush", "crush.json")
+	path := req.Env.JoinXDGConfig("crush", "crush.json")
 	model := firstNonEmpty(strings.TrimSpace(req.Model), "claude-sonnet-4-5")
 	smallModel := firstNonEmpty(strings.TrimSpace(req.FastModel), model)
 	provID := sanitizeCodexProviderID(req.ProviderID)
@@ -752,6 +804,9 @@ func applyQuickstartCrush(req QuickstartApplyRequest, snapDir string, maxSnaps i
 	}
 	if err := writeQuickstartFile(&res, "crush", path, formats.FormatJSON, out, snapDir, maxSnaps); err != nil {
 		return res, err
+	}
+	if sp, ok := FindSpec("crush"); ok {
+		res.ReloadHint = localizedReloadHint(sp)
 	}
 	return res, nil
 }
@@ -945,6 +1000,9 @@ func applyQuickstartForge(req QuickstartApplyRequest, snapDir string, maxSnaps i
 	if err := writeQuickstartFile(&res, "forge", envPath, formats.FormatEnv, patchedEnv, snapDir, maxSnaps); err != nil {
 		return res, err
 	}
+	if sp, ok := FindSpec("forge"); ok {
+		res.ReloadHint = localizedReloadHint(sp)
+	}
 	return res, nil
 }
 
@@ -996,6 +1054,9 @@ func applyQuickstartKode(req QuickstartApplyRequest, snapDir string, maxSnaps in
 	if err := writeQuickstartFile(&res, "kode", path, formats.FormatJSON, out, snapDir, maxSnaps); err != nil {
 		return res, err
 	}
+	if sp, ok := FindSpec("kode"); ok {
+		res.ReloadHint = localizedReloadHint(sp)
+	}
 	return res, nil
 }
 
@@ -1026,6 +1087,9 @@ func applyQuickstartOpenHands(req QuickstartApplyRequest, snapDir string, maxSna
 	}
 	if err := writeQuickstartFile(&res, "openhands", path, formats.FormatJSON, out, snapDir, maxSnaps); err != nil {
 		return res, err
+	}
+	if sp, ok := FindSpec("openhands"); ok {
+		res.ReloadHint = localizedReloadHint(sp)
 	}
 	return res, nil
 }
@@ -1074,6 +1138,9 @@ func applyQuickstartOpenInterpreter(req QuickstartApplyRequest, snapDir string, 
 	}
 	if err := writeQuickstartFile(&res, "openinterpreter", path, formats.FormatTOML, tomlSrc, snapDir, maxSnaps); err != nil {
 		return res, err
+	}
+	if sp, ok := FindSpec("openinterpreter"); ok {
+		res.ReloadHint = localizedReloadHint(sp)
 	}
 	return res, nil
 }
@@ -1552,8 +1619,19 @@ func applyQuickstartZed(req QuickstartApplyRequest, snapDir string, maxSnaps int
 	return res, nil
 }
 
+func newClineProvider(provider, model, base, key string) map[string]any {
+	return map[string]any{
+		"settings":  map[string]any{"provider": provider, "apiKey": key, "model": model, "baseUrl": base, "contextWindow": 200000, "maxTokens": 32000},
+		"updatedAt": time.Now().UTC().Format(time.RFC3339), "tokenSource": "manual",
+	}
+}
+
 func applyQuickstartCline(req QuickstartApplyRequest, snapDir string, maxSnaps int) (QuickstartApplyResult, error) {
-	res := QuickstartApplyResult{TargetID: "cline"}
+	target := "cline"
+	if normalizeQuickstartTarget(req.TargetID) == "cline_cli" {
+		target = "cline_cli"
+	}
+	res := QuickstartApplyResult{TargetID: target}
 	path := req.Env.JoinHome(".cline", "data", "settings", "providers.json")
 	model := firstNonEmpty(strings.TrimSpace(req.Model), "claude-sonnet-4-5")
 	// Cline 中 openai-compatible 与 anthropic 两种协议均要求带 /v1
@@ -1574,26 +1652,15 @@ func applyQuickstartCline(req QuickstartApplyRequest, snapDir string, maxSnaps i
 		providers = map[string]any{}
 		obj["providers"] = providers
 	}
-	providers[provID] = map[string]any{
-		"settings": map[string]any{
-			"provider":      provID,
-			"apiKey":        strings.TrimSpace(req.APIKey),
-			"model":         model,
-			"baseUrl":       baseURL,
-			"contextWindow": 200000,
-			"maxTokens":     32000,
-		},
-		"updatedAt":   time.Now().UTC().Format(time.RFC3339),
-		"tokenSource": "manual",
-	}
+	providers[provID] = newClineProvider(provID, model, baseURL, strings.TrimSpace(req.APIKey))
 	out, err := marshalPrettyJSON(obj)
 	if err != nil {
 		return res, err
 	}
-	if err := writeQuickstartFile(&res, "cline", path, formats.FormatJSON, out, snapDir, maxSnaps); err != nil {
+	if err := writeQuickstartFile(&res, target, path, formats.FormatJSON, out, snapDir, maxSnaps); err != nil {
 		return res, err
 	}
-	if sp, ok := FindSpec("cline"); ok {
+	if sp, ok := FindSpec(target); ok {
 		res.ReloadHint = localizedReloadHint(sp)
 	}
 	return res, nil
@@ -1652,69 +1719,7 @@ func applyQuickstartRoo(req QuickstartApplyRequest, snapDir string, maxSnaps int
 }
 
 func applyQuickstartKiloCode(req QuickstartApplyRequest, snapDir string, maxSnaps int) (QuickstartApplyResult, error) {
-	res := QuickstartApplyResult{TargetID: "kilocode"}
-	path := req.Env.JoinHome(".config", "kilo", "kilo.json")
-	model := firstNonEmpty(strings.TrimSpace(req.Model), "claude-sonnet-4-5")
-	smallModel := firstNonEmpty(strings.TrimSpace(req.FastModel), model)
-	provID := sanitizeCodexProviderID(req.ProviderID)
-	if provID == "custom" {
-		provID = "relay"
-	}
-	// Kilo Code 两种协议 baseURL 均需带 /v1
-	baseURL := ensureOpenAIV1BaseURL(req.BaseURL)
-	npmPkg := "@ai-sdk/openai-compatible"
-	if looksAnthropicModel(model) && strings.Contains(strings.ToLower(req.BaseURL), "anthropic") {
-		npmPkg = "@ai-sdk/anthropic"
-	}
-
-	obj, err := parseExistingJSONObjectOrEmpty(path)
-	if err != nil {
-		return res, err
-	}
-	obj["$schema"] = "https://app.kilo.ai/config.json"
-	providers := mapField(obj, "provider")
-	if providers == nil {
-		providers = map[string]any{}
-		obj["provider"] = providers
-	}
-	modelsMap := map[string]any{
-		model: map[string]any{
-			"name":       model,
-			"attachment": true,
-			"limit":      map[string]any{"context": 200000, "output": 64000},
-		},
-	}
-	if smallModel != model {
-		modelsMap[smallModel] = map[string]any{
-			"name":       smallModel,
-			"attachment": true,
-			"limit":      map[string]any{"context": 200000, "output": 32000},
-		}
-	}
-	providers[provID] = map[string]any{
-		"npm":  npmPkg,
-		"name": firstNonEmpty(strings.TrimSpace(req.ProviderName), "Relay"),
-		"options": map[string]any{
-			"baseURL": baseURL,
-			"apiKey":  strings.TrimSpace(req.APIKey),
-		},
-		"models": modelsMap,
-	}
-	obj["model"] = provID + "/" + model
-	obj["small_model"] = provID + "/" + smallModel
-	obj["disabled_providers"] = []string{"kilo"}
-
-	out, err := marshalPrettyJSON(obj)
-	if err != nil {
-		return res, err
-	}
-	if err := writeQuickstartFile(&res, "kilocode", path, formats.FormatJSON, out, snapDir, maxSnaps); err != nil {
-		return res, err
-	}
-	if sp, ok := FindSpec("kilocode"); ok {
-		res.ReloadHint = localizedReloadHint(sp)
-	}
-	return res, nil
+	return applyQuickstartOpenCodeFamily(req, snapDir, maxSnaps)
 }
 
 func applyQuickstartContinue(req QuickstartApplyRequest, snapDir string, maxSnaps int) (QuickstartApplyResult, error) {

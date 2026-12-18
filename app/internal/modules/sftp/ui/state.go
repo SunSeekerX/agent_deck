@@ -785,36 +785,6 @@ func (m *Module) dualPaneParentPath(pane *sftpDualPaneState) string {
 	return parent
 }
 
-// decodeWSLPUADisplay 将 Windows NTFS 中由 WSL/DrvFS 映射的私用区字符（U+F000 + ASCII，
-// 如 U+F03A→':'、U+F05C→'\'、U+F02A→'*'、U+F03F→'?' 等）还原为可读字符，仅用于界面展示与检索，
-// 绝不修改底层实际文件系统路径，确保打开、进入和删除目录时仍准确命中真实 NTFS 条目。
-func decodeWSLPUADisplay(raw string) string {
-	hasPUA := false
-	for _, r := range raw {
-		if r >= 0xF001 && r <= 0xF07F {
-			hasPUA = true
-			break
-		}
-	}
-	if !hasPUA {
-		return raw
-	}
-	var b strings.Builder
-	b.Grow(len(raw))
-	for _, r := range raw {
-		if r >= 0xF001 && r <= 0xF07F {
-			mapped := rune(r - 0xF000)
-			switch mapped {
-			case ':', '\\', '*', '?', '"', '<', '>', '|', ' ', '.':
-				b.WriteRune(mapped)
-				continue
-			}
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
 func dualPaneBreadcrumbs(pane *sftpDualPaneState) []dualBreadcrumb {
 	if pane == nil || strings.TrimSpace(pane.Path) == "" {
 		return nil
@@ -847,7 +817,7 @@ func dualPaneBreadcrumbs(pane *sftpDualPaneState) []dualBreadcrumb {
 				continue
 			}
 			cur += "/" + seg
-			crumbs = append(crumbs, dualBreadcrumb{Label: decodeWSLPUADisplay(seg), Path: cur})
+			crumbs = append(crumbs, dualBreadcrumb{Label: uikit.DisplayFileName(seg), Path: cur})
 		}
 		return crumbs
 	}
@@ -860,10 +830,10 @@ func dualPaneBreadcrumbs(pane *sftpDualPaneState) []dualBreadcrumb {
 		}
 		if i == 0 {
 			cur = seg + `\`
-			crumbs = append(crumbs, dualBreadcrumb{Label: decodeWSLPUADisplay(seg), Path: cur})
+			crumbs = append(crumbs, dualBreadcrumb{Label: uikit.DisplayFileName(seg), Path: cur})
 		} else {
 			cur = filepath.Join(cur, seg)
-			crumbs = append(crumbs, dualBreadcrumb{Label: decodeWSLPUADisplay(seg), Path: cur})
+			crumbs = append(crumbs, dualBreadcrumb{Label: uikit.DisplayFileName(seg), Path: cur})
 		}
 	}
 	return crumbs
@@ -901,7 +871,7 @@ func cachedDualPaneRows(pane *sftpDualPaneState) []sftpDualCachedRow {
 		if !pane.ShowHidden && strings.HasPrefix(ent.Name, ".") {
 			continue
 		}
-		disp := decodeWSLPUADisplay(ent.Name)
+		disp := uikit.DisplayFileName(ent.Name)
 		lowerName := strings.ToLower(ent.Name)
 		if q != "" {
 			if !strings.Contains(lowerName, q) && (disp == ent.Name || !strings.Contains(strings.ToLower(disp), q)) {
@@ -1208,53 +1178,93 @@ func (m *Module) openDualBookmark(pane *sftpDualPaneState, bm sftpDualBookmark) 
 
 // --- Transfer policy, queue management, and dual-pane transfers ---
 
+func (m *Module) countTransferLocked(state sftpfs.TransferState, delta int) {
+	switch state {
+	case sftpfs.StateQueued, sftpfs.StateRunning:
+		m.xferActiveCnt += delta
+	case sftpfs.StateFailed, sftpfs.StateCanceled:
+		m.xferFailedCnt += delta
+	}
+}
+
 func (m *Module) onTransferQueueChanged() {
 	if m.xferQueue == nil {
 		return
 	}
-	snap := m.xferQueue.Snapshot()
-	var newlyCompleted []sftpfs.TransferItem
-	m.completedMu.Lock()
-	if m.completedID == nil {
-		m.completedID = map[string]bool{}
+	changes, reset := m.xferQueue.TakeChanges()
+	var (
+		refreshedHosts     map[string]bool
+		refreshedLocalDirs map[string]bool
+	)
+	m.xferSnapMu.Lock()
+	previous := m.xferSnapByID
+	if reset || previous == nil {
+		m.xferOrder = changes
+		m.xferSnapByID = make(map[string]sftpfs.TransferItem, len(changes))
+		m.xferActiveCnt, m.xferFailedCnt = 0, 0
 	}
-	for _, it := range snap {
-		if it.State == sftpfs.StateCompleted && !m.completedID[it.ID] {
-			m.completedID[it.ID] = true
-			newlyCompleted = append(newlyCompleted, it)
+	for _, it := range changes {
+		before, exists := previous[it.ID]
+		if !reset && exists {
+			m.countTransferLocked(before.State, -1)
+		}
+		m.countTransferLocked(it.State, 1)
+		m.xferSnapByID[it.ID] = it
+		if it.State == sftpfs.StateCompleted && before.State != sftpfs.StateCompleted {
+			switch it.Direction {
+			case sftpfs.DirectionUpload:
+				if it.HostID != "" {
+					if refreshedHosts == nil {
+						refreshedHosts = map[string]bool{}
+					}
+					refreshedHosts[it.HostID] = true
+				}
+			case sftpfs.DirectionRemoteCopy:
+				if it.DstHostID != "" {
+					if refreshedHosts == nil {
+						refreshedHosts = map[string]bool{}
+					}
+					refreshedHosts[it.DstHostID] = true
+				}
+			case sftpfs.DirectionDownload:
+				dstDir := filepath.Dir(it.LocalPath)
+				if dstDir != "" {
+					if refreshedLocalDirs == nil {
+						refreshedLocalDirs = map[string]bool{}
+					}
+					refreshedLocalDirs[dstDir] = true
+				}
+			}
 		}
 	}
-	m.completedMu.Unlock()
+	activeCnt := m.xferActiveCnt
+	chromeChanged := !m.hasChromeActiveCnt || m.lastChromeActiveCnt != activeCnt || len(refreshedHosts) > 0 || len(refreshedLocalDirs) > 0
+	m.lastChromeActiveCnt = activeCnt
+	m.hasChromeActiveCnt = true
+	m.xferSnapMu.Unlock()
 
 	m.updateUI(func() {
-		for _, it := range newlyCompleted {
-			m.refreshPanesAfterTransfer(it)
+		if reset {
+			m.xferOrderRev.Bump()
+		}
+		if m.dual != nil {
+			for hostID := range refreshedHosts {
+				m.refreshSFTPDualPanesForHost(hostID)
+			}
+			for dstDir := range refreshedLocalDirs {
+				if m.dual.Left.SourceType == "local" && equalPath(m.dual.Left.Path, dstDir) {
+					m.loadDualSFTPPaneAsync(&m.dual.Left, m.dual.Left.Path)
+				}
+				if m.dual.Right.SourceType == "local" && equalPath(m.dual.Right.Path, dstDir) {
+					m.loadDualSFTPPaneAsync(&m.dual.Right, m.dual.Right.Path)
+				}
+			}
 		}
 		m.transferRev.Bump()
-		uikit.BumpChrome()
+		if chromeChanged {
+			uikit.BumpChrome()
+		}
 	})
-}
-
-func (m *Module) refreshPanesAfterTransfer(it sftpfs.TransferItem) {
-	if m.dual == nil {
-		return
-	}
-	switch it.Direction {
-	case sftpfs.DirectionUpload:
-		m.refreshSFTPDualPanesForHost(it.HostID)
-	case sftpfs.DirectionRemoteCopy:
-		if it.DstHostID != "" {
-			m.refreshSFTPDualPanesForHost(it.DstHostID)
-		}
-	case sftpfs.DirectionDownload:
-		dstDir := filepath.Dir(it.LocalPath)
-		if m.dual.Left.SourceType == "local" && equalPath(m.dual.Left.Path, dstDir) {
-			m.loadDualSFTPPaneAsync(&m.dual.Left, m.dual.Left.Path)
-		}
-		if m.dual.Right.SourceType == "local" && equalPath(m.dual.Right.Path, dstDir) {
-			m.loadDualSFTPPaneAsync(&m.dual.Right, m.dual.Right.Path)
-		}
-	}
 }
 
 func (m *Module) currentDualTransferOptions() sftpfs.TransferOptions {
@@ -1273,25 +1283,32 @@ func (m *Module) currentDualTransferOptions() sftpfs.TransferOptions {
 	return opts
 }
 
-func (m *Module) dualTransferSnapshot() []sftpfs.TransferItem {
+func (m *Module) dualTransferOrder() []sftpfs.TransferItem {
 	d := m.ensureState()
 	if m.isDemo() {
 		return d.DemoTransfers
 	}
-	if m.xferQueue != nil {
-		return m.xferQueue.Snapshot()
-	}
-	return nil
+	m.xferSnapMu.RLock()
+	defer m.xferSnapMu.RUnlock()
+	return m.xferOrder
 }
 
 func (m *Module) activeTransferCount() int {
-	cnt := 0
-	for _, it := range m.dualTransferSnapshot() {
-		if it.State == sftpfs.StateQueued || it.State == sftpfs.StateRunning {
-			cnt++
+	if m.isDemo() {
+		cnt := 0
+		for _, it := range m.ensureState().DemoTransfers {
+			if it.State == sftpfs.StateQueued || it.State == sftpfs.StateRunning {
+				cnt++
+			}
 		}
+		return cnt
 	}
-	return cnt
+	if m.xferQueue == nil {
+		return 0
+	}
+	m.xferSnapMu.RLock()
+	defer m.xferSnapMu.RUnlock()
+	return m.xferActiveCnt
 }
 
 func (m *Module) cancelDualTransfer(id string) {
@@ -1332,11 +1349,7 @@ func (m *Module) cancelAllActiveTransfers() {
 	if m.xferQueue == nil {
 		return
 	}
-	for _, it := range m.xferQueue.Snapshot() {
-		if it.State == sftpfs.StateQueued || it.State == sftpfs.StateRunning {
-			m.xferQueue.Cancel(it.ID)
-		}
-	}
+	m.xferQueue.CancelAll()
 }
 
 func (m *Module) retryDualTransfer(id string) {
@@ -1400,12 +1413,91 @@ func (m *Module) clearFinishedDualTransfers() {
 			}
 		}
 		d.DemoTransfers = kept
+		m.xferOrderRev.Bump()
 		m.transferRev.Bump()
 		uikit.BumpChrome()
 		return
 	}
 	if m.xferQueue != nil {
 		m.xferQueue.ClearFinished()
+	}
+}
+
+type transferPreflightFailure struct {
+	Path   string
+	Name   string
+	Reason string
+}
+
+func formatTransferFailureSummary(failures []transferPreflightFailure, limit int) string {
+	if len(failures) == 0 {
+		return ""
+	}
+	if limit <= 0 {
+		limit = 3
+	}
+	shown := min(len(failures), limit)
+	parts := make([]string, 0, shown)
+	for i := 0; i < shown; i++ {
+		f := failures[i]
+		label := strings.TrimSpace(f.Name)
+		if label == "" {
+			label = f.Path
+		}
+		if f.Reason != "" {
+			parts = append(parts, fmt.Sprintf("%s: %s", label, f.Reason))
+		} else {
+			parts = append(parts, label)
+		}
+	}
+	out := strings.Join(parts, "; ")
+	if len(failures) > shown {
+		out += fmt.Sprintf(" (+%d)", len(failures)-shown)
+	}
+	return out
+}
+
+func preflightLocalUploadPath(localPath string) (int64, error) {
+	if strings.TrimSpace(localPath) == "" {
+		return 0, i18n.NewError("t_err_sftp_read_local_failed", "Failed to read local file", nil, os.ErrInvalid)
+	}
+	info, err := os.Stat(localPath)
+	if err != nil {
+		return 0, err
+	}
+	f, err := os.Open(localPath)
+	if err != nil {
+		return 0, err
+	}
+	_ = f.Close()
+	if info.IsDir() {
+		return 0, nil
+	}
+	return info.Size(), nil
+}
+
+func (m *Module) reportBatchTransferResult(queued int, failures []transferPreflightFailure, successTitle, successDesc string) {
+	reasonSummary := formatTransferFailureSummary(failures, 3)
+	switch {
+	case queued > 0 && len(failures) == 0:
+		m.toast(successTitle, successDesc, "success")
+	case queued > 0 && len(failures) > 0:
+		desc := i18n.Tf("t_sftp_toast_transfer_partial_desc", i18n.Args{
+			"queued": queued,
+			"failed": len(failures),
+		})
+		if reasonSummary != "" {
+			desc += " · " + reasonSummary
+		}
+		m.toast(i18n.T("t_sftp_toast_transfer_partial_title"), desc, "warning")
+	case len(failures) > 0:
+		desc := i18n.Tf("t_sftp_toast_transfer_preflight_failed_desc", i18n.Args{
+			"failed": len(failures),
+		})
+		if reasonSummary != "" {
+			desc += " · " + reasonSummary
+		}
+		m.toast(i18n.T("t_sftp_toast_transfer_preflight_failed_title"), desc, "error")
 	}
 }
 
@@ -1437,15 +1529,46 @@ func (m *Module) uploadDroppedFilesToSSH(hostID, remoteDir string, localPaths []
 		if baseCtx.Err() != nil {
 			return
 		}
-		enqueued := 0
-		var firstErr error
+		specs := make([]sftpfs.TransferSpec, 0, len(paths))
+		var failures []transferPreflightFailure
 		for _, lp := range paths {
-			if _, err := xferQueue.EnqueueUploadWithOptions(lease, lp, dir, opts); err != nil {
-				if firstErr == nil {
-					firstErr = err
+			if baseCtx.Err() != nil {
+				return
+			}
+			total, err := preflightLocalUploadPath(lp)
+			if err != nil {
+				failures = append(failures, transferPreflightFailure{
+					Path:   lp,
+					Name:   filepath.Base(lp),
+					Reason: i18n.FormatError(err),
+				})
+				continue
+			}
+			fileName, remoteTarget := sftpfs.ResolveUploadRemoteTarget(lp, dir)
+			optCopy := opts
+			specs = append(specs, sftpfs.TransferSpec{
+				Lease:      lease,
+				Direction:  sftpfs.DirectionUpload,
+				LocalPath:  lp,
+				RemotePath: remoteTarget,
+				FileName:   fileName,
+				TotalBytes: total,
+				Options:    &optCopy,
+			})
+		}
+		queued := 0
+		if len(specs) > 0 {
+			if lease.IsClosed() {
+				reason := i18n.T("t_ssh_sftp_err_not_connected")
+				for _, sp := range specs {
+					failures = append(failures, transferPreflightFailure{
+						Path:   sp.LocalPath,
+						Name:   sp.FileName,
+						Reason: reason,
+					})
 				}
 			} else {
-				enqueued++
+				queued = len(xferQueue.EnqueueBatch(specs))
 			}
 		}
 		if baseCtx.Err() != nil {
@@ -1454,11 +1577,16 @@ func (m *Module) uploadDroppedFilesToSSH(hostID, remoteDir string, localPaths []
 		m.updateUI(func() {
 			m.transferRev.Bump()
 			uikit.BumpChrome()
-			if enqueued > 0 {
-				m.toast(i18n.T("t_ssh_toast_upload_enqueued"), i18n.Tn("t_ssh_toast_upload_enqueued_desc", enqueued, i18n.Args{"dir": displayDir}), "info")
-			} else if firstErr != nil {
-				m.toast(i18n.T("t_ssh_sftp_op_failed"), i18n.FormatError(firstErr), "error")
+			if queued > 0 && len(failures) == 0 {
+				m.toast(i18n.T("t_ssh_toast_upload_enqueued"), i18n.Tn("t_ssh_toast_upload_enqueued_desc", queued, i18n.Args{"dir": displayDir}), "info")
+				return
 			}
+			m.reportBatchTransferResult(
+				queued,
+				failures,
+				i18n.T("t_ssh_toast_upload_enqueued"),
+				i18n.Tn("t_ssh_toast_upload_enqueued_desc", queued, i18n.Args{"dir": displayDir}),
+			)
 		})
 	}()
 }
@@ -1497,6 +1625,7 @@ func (m *Module) transferDualPaneSelection(src, dst *sftpDualPaneState, entries 
 				FinishedAt:  now,
 			}}, d.DemoTransfers...)
 		}
+		m.xferOrderRev.Bump()
 		src.Selected = map[string]bool{}
 		m.paneRev(src).Bump()
 		m.transferRev.Bump()
@@ -1565,7 +1694,42 @@ func (m *Module) transferDualPaneSelection(src, dst *sftpDualPaneState, entries 
 		return
 	}
 
-	queued := 0
+	copied := make([]sftpfs.Entry, len(entries))
+	copy(copied, entries)
+	srcPane := src
+	srcLoadSeq := src.LoadSeq
+	srcType := src.SourceType
+	srcPath := src.Path
+	dstDir := dst.Path
+	xferQueue := m.xferQueue
+	baseCtx := m.baseContext()
+
+	applySelectionAndNotify := func(enqueuedPaths map[string]bool, failures []transferPreflightFailure) {
+		if srcPane.LoadSeq == srcLoadSeq && srcPane.SourceType == srcType && equalPath(srcPane.Path, srcPath) {
+			if srcPane.Selected == nil {
+				srcPane.Selected = map[string]bool{}
+			}
+			for p := range enqueuedPaths {
+				delete(srcPane.Selected, p)
+			}
+			for _, f := range failures {
+				if f.Path != "" {
+					srcPane.Selected[f.Path] = true
+				}
+			}
+			m.paneRev(srcPane).Bump()
+		}
+		m.transferRev.Bump()
+		uikit.BumpChrome()
+		queued := len(enqueuedPaths)
+		m.reportBatchTransferResult(
+			queued,
+			failures,
+			i18n.T("t_sftp_toast_transfer_queued"),
+			i18n.Tf("t_sftp_toast_transfer_count", i18n.Args{"count": queued}),
+		)
+	}
+
 	switch {
 	case src.SourceType == "local" && dst.SourceType == "ssh":
 		lease, ok := pool.GetActiveLease(dst.HostID)
@@ -1573,11 +1737,79 @@ func (m *Module) transferDualPaneSelection(src, dst *sftpDualPaneState, entries 
 			m.toast(i18n.T("t_sftp_toast_connect_failed"), i18n.T("t_ssh_sftp_err_not_connected"), "warning")
 			return
 		}
-		for _, ent := range entries {
-			if _, err := m.xferQueue.EnqueueUploadWithOptions(lease, ent.Path, dst.Path, opts); err == nil {
-				queued++
+		// 全部 os.Stat 与目录/文件可读性预检在后台协程执行，UI 线程零磁盘系统调用
+		go func() {
+			if baseCtx.Err() != nil {
+				return
 			}
-		}
+			specs := make([]sftpfs.TransferSpec, 0, len(copied))
+			specSrcPaths := make([]string, 0, len(copied))
+			var failures []transferPreflightFailure
+			for _, ent := range copied {
+				if baseCtx.Err() != nil {
+					return
+				}
+				total, err := preflightLocalUploadPath(ent.Path)
+				if err != nil {
+					failures = append(failures, transferPreflightFailure{
+						Path:   ent.Path,
+						Name:   firstNonEmpty(ent.Name, filepath.Base(ent.Path)),
+						Reason: i18n.FormatError(err),
+					})
+					continue
+				}
+				fileName, remoteTarget := sftpfs.ResolveUploadRemoteTarget(ent.Path, dstDir)
+				optCopy := opts
+				specs = append(specs, sftpfs.TransferSpec{
+					Lease:      lease,
+					Direction:  sftpfs.DirectionUpload,
+					LocalPath:  ent.Path,
+					RemotePath: remoteTarget,
+					FileName:   fileName,
+					TotalBytes: total,
+					Options:    &optCopy,
+				})
+				specSrcPaths = append(specSrcPaths, ent.Path)
+			}
+
+			enqueuedPaths := make(map[string]bool, len(specs))
+			if len(specs) > 0 {
+				if lease.IsClosed() {
+					reason := i18n.T("t_ssh_sftp_err_not_connected")
+					for i, sp := range specs {
+						failures = append(failures, transferPreflightFailure{
+							Path:   specSrcPaths[i],
+							Name:   sp.FileName,
+							Reason: reason,
+						})
+					}
+				} else {
+					queuedItems := xferQueue.EnqueueBatch(specs)
+					for _, it := range queuedItems {
+						if it != nil {
+							enqueuedPaths[it.LocalPath] = true
+						}
+					}
+					for i, p := range specSrcPaths {
+						if !enqueuedPaths[p] {
+							failures = append(failures, transferPreflightFailure{
+								Path:   p,
+								Name:   specs[i].FileName,
+								Reason: i18n.T("t_ssh_sftp_err_not_connected"),
+							})
+						}
+					}
+				}
+			}
+
+			if baseCtx.Err() != nil {
+				return
+			}
+			m.updateUI(func() {
+				applySelectionAndNotify(enqueuedPaths, failures)
+			})
+		}()
+		return
 
 	case src.SourceType == "ssh" && dst.SourceType == "local":
 		lease, ok := pool.GetActiveLease(src.HostID)
@@ -1585,11 +1817,86 @@ func (m *Module) transferDualPaneSelection(src, dst *sftpDualPaneState, entries 
 			m.toast(i18n.T("t_sftp_toast_connect_failed"), i18n.T("t_ssh_sftp_err_not_connected"), "warning")
 			return
 		}
-		for _, ent := range entries {
-			if _, err := m.xferQueue.EnqueueDownloadWithOptions(lease, ent.Path, dst.Path, ent.Size, opts); err == nil {
-				queued++
+		go func() {
+			if baseCtx.Err() != nil {
+				return
 			}
-		}
+			var dirErr error
+			if st, err := os.Stat(dstDir); err != nil {
+				dirErr = err
+			} else if !st.IsDir() {
+				dirErr = i18n.NewError("t_err_sftp_not_directory", "{path} is not a directory", i18n.Args{"path": dstDir}, nil)
+			}
+			if dirErr != nil {
+				reason := i18n.FormatError(dirErr)
+				failures := make([]transferPreflightFailure, 0, len(copied))
+				for _, ent := range copied {
+					failures = append(failures, transferPreflightFailure{
+						Path:   ent.Path,
+						Name:   firstNonEmpty(ent.Name, path.Base(ent.Path)),
+						Reason: reason,
+					})
+				}
+				if baseCtx.Err() != nil {
+					return
+				}
+				m.updateUI(func() {
+					applySelectionAndNotify(nil, failures)
+				})
+				return
+			}
+
+			specs := make([]sftpfs.TransferSpec, 0, len(copied))
+			var failures []transferPreflightFailure
+			for _, ent := range copied {
+				if strings.TrimSpace(ent.Path) == "" {
+					failures = append(failures, transferPreflightFailure{
+						Path:   ent.Path,
+						Name:   ent.Name,
+						Reason: i18n.T("t_err_sftp_open_failed"),
+					})
+					continue
+				}
+				fileName, localTarget := sftpfs.ResolveDownloadLocalTarget(ent.Path, dstDir)
+				optCopy := opts
+				specs = append(specs, sftpfs.TransferSpec{
+					Lease:      lease,
+					Direction:  sftpfs.DirectionDownload,
+					LocalPath:  localTarget,
+					RemotePath: ent.Path,
+					FileName:   fileName,
+					TotalBytes: ent.Size,
+					Options:    &optCopy,
+				})
+			}
+
+			enqueuedPaths := make(map[string]bool, len(specs))
+			if len(specs) > 0 {
+				queuedItems := xferQueue.EnqueueBatch(specs)
+				for _, it := range queuedItems {
+					if it != nil {
+						enqueuedPaths[it.RemotePath] = true
+					}
+				}
+				for _, sp := range specs {
+					if !enqueuedPaths[sp.RemotePath] {
+						failures = append(failures, transferPreflightFailure{
+							Path:   sp.RemotePath,
+							Name:   sp.FileName,
+							Reason: i18n.T("t_ssh_sftp_err_not_connected"),
+						})
+					}
+				}
+			}
+
+			if baseCtx.Err() != nil {
+				return
+			}
+			m.updateUI(func() {
+				applySelectionAndNotify(enqueuedPaths, failures)
+			})
+		}()
+		return
 
 	case src.SourceType == "ssh" && dst.SourceType == "ssh":
 		srcLease, okS := pool.GetActiveLease(src.HostID)
@@ -1598,19 +1905,49 @@ func (m *Module) transferDualPaneSelection(src, dst *sftpDualPaneState, entries 
 			m.toast(i18n.T("t_sftp_toast_connect_failed"), i18n.T("t_ssh_sftp_err_not_connected"), "warning")
 			return
 		}
-		for _, ent := range entries {
-			if _, err := m.xferQueue.EnqueueRemoteCopyWithOptions(srcLease, dstLease, ent.Path, dst.Path, ent.Size, opts); err == nil {
-				queued++
+		specs := make([]sftpfs.TransferSpec, 0, len(copied))
+		var failures []transferPreflightFailure
+		for _, ent := range copied {
+			if strings.TrimSpace(ent.Path) == "" {
+				failures = append(failures, transferPreflightFailure{
+					Path:   ent.Path,
+					Name:   ent.Name,
+					Reason: i18n.T("t_err_sftp_open_failed"),
+				})
+				continue
+			}
+			fileName, dstTarget := sftpfs.ResolveRemoteCopyTarget(ent.Path, dstDir)
+			optCopy := opts
+			specs = append(specs, sftpfs.TransferSpec{
+				Lease:      srcLease,
+				DstLease:   dstLease,
+				Direction:  sftpfs.DirectionRemoteCopy,
+				LocalPath:  ent.Path,
+				RemotePath: dstTarget,
+				FileName:   fileName,
+				TotalBytes: ent.Size,
+				Options:    &optCopy,
+			})
+		}
+		enqueuedPaths := make(map[string]bool, len(specs))
+		if len(specs) > 0 {
+			queuedItems := xferQueue.EnqueueBatch(specs)
+			for _, it := range queuedItems {
+				if it != nil {
+					enqueuedPaths[it.LocalPath] = true
+				}
+			}
+			for _, sp := range specs {
+				if !enqueuedPaths[sp.LocalPath] {
+					failures = append(failures, transferPreflightFailure{
+						Path:   sp.LocalPath,
+						Name:   sp.FileName,
+						Reason: i18n.T("t_ssh_sftp_err_not_connected"),
+					})
+				}
 			}
 		}
-	}
-
-	src.Selected = map[string]bool{}
-	m.paneRev(src).Bump()
-	m.transferRev.Bump()
-	uikit.BumpChrome()
-	if queued > 0 {
-		m.toast(i18n.T("t_sftp_toast_transfer_queued"), i18n.Tf("t_sftp_toast_transfer_count", i18n.Args{"count": queued}), "success")
+		applySelectionAndNotify(enqueuedPaths, failures)
 	}
 }
 

@@ -91,9 +91,7 @@ export function NavHeader({
     { href: '#stage', label: copy.nav.stage },
     { href: '#previews', label: copy.nav.previews },
     { href: '#features', label: copy.nav.features },
-    { href: '#storage', label: copy.nav.storage },
     { href: '#ecosystem', label: copy.nav.ecosystem },
-    { href: '#architecture', label: copy.nav.architecture },
   ]
 
   const groupTitle = (g: ThemeGroupId) => {

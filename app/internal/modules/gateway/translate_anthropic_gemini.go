@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+
+	"agent_deck/internal/drivers/protocols/gemini"
+	"agent_deck/internal/drivers/protocols/ir"
 )
 
 const (
@@ -42,9 +45,9 @@ func decodeGeminiCallIDWithSig(rawID string) (cleanID, sig string) {
 }
 
 var (
-	geminiThoughtSigMu     sync.RWMutex
-	geminiThoughtSigByKey  = map[string]string{}
-	geminiThoughtSigOrder  = make([]string, 0, maxGeminiThoughtSigEntries)
+	geminiThoughtSigMu    sync.RWMutex
+	geminiThoughtSigByKey = map[string]string{}
+	geminiThoughtSigOrder = make([]string, 0, maxGeminiThoughtSigEntries)
 )
 
 func geminiThoughtSigFallbackKey(name string, args map[string]any) string {
@@ -167,7 +170,7 @@ func AnthropicToGeminiReq(body []byte, targetModel string) ([]byte, error) {
 		if asString(msg["role"]) == "assistant" {
 			geminiRole = "model"
 		}
-		parts := convertAnthropicContentToGeminiParts(msg["content"], toolNameByID)
+		parts := convertAnthropicContentToGeminiParts(msg["content"], toolNameByID, model)
 		if len(parts) == 0 {
 			continue
 		}
@@ -187,11 +190,15 @@ func AnthropicToGeminiReq(body []byte, targetModel string) ([]byte, error) {
 		out["generationConfig"] = genCfg
 	}
 
+	if err := validateForcedFunction(req); err != nil {
+		return nil, err
+	}
 	if tools := asSlice(req["tools"]); len(tools) > 0 {
 		decls := make([]any, 0, len(tools))
+		schemaBudget := gemini.NewSchemaBudget(gemini.MaxRequestSchemaBytes)
 		for _, rawTool := range tools {
 			t := asMap(rawTool)
-			if t == nil || asString(t["type"]) == "BatchTool" {
+			if t == nil || isAnthropicServerToolType(asString(t["type"])) {
 				continue
 			}
 			name := asString(t["name"])
@@ -205,7 +212,11 @@ func AnthropicToGeminiReq(body []byte, targetModel string) ([]byte, error) {
 				decl["description"] = desc
 			}
 			if schema := asMap(t["input_schema"]); len(schema) > 0 {
-				decl["parameters"] = sanitizeGeminiSchema(schema)
+				params, err := gemini.SanitizeSchemaWithBudget(schema, schemaBudget)
+				if err != nil {
+					return nil, err
+				}
+				decl["parameters"] = params
 			}
 			decls = append(decls, decl)
 		}
@@ -224,7 +235,7 @@ func AnthropicToGeminiReq(body []byte, targetModel string) ([]byte, error) {
 }
 
 // convertAnthropicContentToGeminiParts 将 Anthropic content 转为 Gemini parts 列表
-func convertAnthropicContentToGeminiParts(content any, toolNameByID map[string]string) []any {
+func convertAnthropicContentToGeminiParts(content any, toolNameByID map[string]string, model string) []any {
 	if s, ok := content.(string); ok {
 		if s == "" {
 			return nil
@@ -237,28 +248,73 @@ func convertAnthropicContentToGeminiParts(content any, toolNameByID map[string]s
 	}
 	parts := make([]any, 0, len(blocks))
 	pendingThoughtSig := ""
+	pendingEmptyThoughtSig := ""
 	attachedTurnFC := false
+	needsGemini3Sig := gemini.IsGemini3OrNewer(model)
+	isForeignGatewaySig := func(sig string) bool {
+		return strings.HasPrefix(sig, responsesEncryptedSigPrefix) || strings.HasPrefix(sig, anthropicNativeSigPrefix)
+	}
+	flushPendingEmptySig := func() {
+		if pendingEmptyThoughtSig != "" {
+			parts = append(parts, map[string]any{"thought": true, "thoughtSignature": pendingEmptyThoughtSig})
+			pendingEmptyThoughtSig = ""
+		}
+	}
 	for _, rawBlock := range blocks {
 		block := asMap(rawBlock)
 		if block == nil {
 			continue
 		}
-		switch asString(block["type"]) {
+		kind := asString(block["type"])
+		if kind != "text" && kind != "thinking" {
+			flushPendingEmptySig()
+		}
+		switch kind {
 		case "thinking":
 			sig := asString(block["signature"])
-			if sig != "" {
-				pendingThoughtSig = sig
+			if original, ok := strings.CutPrefix(sig, ir.GeminiPartSignature); ok {
+				flushPendingEmptySig()
+				parts = append(parts, map[string]any{"text": "", "thoughtSignature": original})
+				continue
+			}
+			if original, ok := strings.CutPrefix(sig, ir.GeminiTextSignature); ok {
+				flushPendingEmptySig()
+				pendingEmptyThoughtSig = original
+				continue
+			}
+			if original, ok := strings.CutPrefix(sig, ir.GeminiThoughtSignature); ok {
+				flushPendingEmptySig()
+				parts = append(parts, map[string]any{"thought": true, "text": asString(block["thinking"]), "thoughtSignature": original})
+				continue
+			}
+			if isForeignGatewaySig(sig) {
+				sig = ""
 			}
 			if t := asString(block["thinking"]); t != "" {
+				flushPendingEmptySig()
+				if sig != "" {
+					pendingThoughtSig = sig
+				}
 				p := map[string]any{"thought": true, "text": t}
 				if sig != "" {
 					p["thoughtSignature"] = sig
 				}
 				parts = append(parts, p)
+			} else if sig != "" {
+				flushPendingEmptySig()
+				pendingEmptyThoughtSig = sig
+				pendingThoughtSig = sig
 			}
 		case "text":
 			if t := asString(block["text"]); t != "" {
-				parts = append(parts, map[string]any{"text": t})
+				p := map[string]any{"text": t}
+				// 将紧邻前置的空 thinking 签名载体精确绑定回该普通文本 Part，并清空 pending，避免漏传或串绑到后续 functionCall。
+				if pendingEmptyThoughtSig != "" {
+					p["thoughtSignature"] = pendingEmptyThoughtSig
+					pendingEmptyThoughtSig = ""
+					pendingThoughtSig = ""
+				}
+				parts = append(parts, p)
 			}
 		case "image":
 			src := asMap(block["source"])
@@ -311,8 +367,23 @@ func convertAnthropicContentToGeminiParts(content any, toolNameByID map[string]s
 			if sig == "" && cleanID != rawID {
 				sig = lookupGeminiThoughtSignature(cleanID, fcName, fcArgs)
 			}
-			if sig == "" && !attachedTurnFC && pendingThoughtSig != "" {
+			if isForeignGatewaySig(sig) {
+				sig = ""
+			}
+			if sig != "" {
+				if pendingEmptyThoughtSig != "" && pendingEmptyThoughtSig != sig {
+					flushPendingEmptySig()
+				}
+				pendingEmptyThoughtSig = ""
+			} else if pendingEmptyThoughtSig != "" {
+				sig = pendingEmptyThoughtSig
+				pendingEmptyThoughtSig = ""
+				pendingThoughtSig = ""
+			} else if !attachedTurnFC && pendingThoughtSig != "" {
 				sig = pendingThoughtSig
+			}
+			if sig == "" && !attachedTurnFC && needsGemini3Sig {
+				sig = gemini.SkipThoughtSignatureValidator
 			}
 			if sig != "" {
 				part["thoughtSignature"] = sig
@@ -344,6 +415,7 @@ func convertAnthropicContentToGeminiParts(content any, toolNameByID map[string]s
 			parts = append(parts, map[string]any{"functionResponse": fr})
 		}
 	}
+	flushPendingEmptySig()
 	return parts
 }
 
@@ -381,6 +453,9 @@ func buildGeminiGenerationConfig(req map[string]any, model string) map[string]an
 
 // buildGeminiThinkingConfig 按模型代际将 Anthropic thinking 映射为 Gemini thinkingConfig
 func buildGeminiThinkingConfig(req map[string]any, model string) map[string]any {
+	if !gemini.SupportsThinking(model) {
+		return nil
+	}
 	effort := resolveReasoningEffort(req)
 	thinking := asMap(req["thinking"])
 	if effort == "" && thinking == nil {
@@ -397,13 +472,19 @@ func buildGeminiThinkingConfig(req map[string]any, model string) map[string]any 
 		return nil
 	}
 
-	if strings.HasPrefix(name, "gemini-3") || strings.HasPrefix(name, "gemini-4") {
+	if gemini.IsGemini3OrNewer(name) {
 		level := "high"
 		switch effort {
+		case "minimal":
+			if strings.Contains(name, "pro") {
+				level = "low"
+			} else {
+				level = "minimal"
+			}
 		case "low":
 			level = "low"
 		case "medium":
-			if strings.Contains(name, "pro") {
+			if strings.HasPrefix(name, "gemini-3-pro") {
 				level = "high"
 			} else {
 				level = "medium"
@@ -420,7 +501,7 @@ func buildGeminiThinkingConfig(req map[string]any, model string) map[string]any 
 		budget = b
 	} else {
 		switch effort {
-		case "low":
+		case "minimal", "low":
 			budget = 1024
 		case "medium":
 			budget = 8192
@@ -428,64 +509,11 @@ func buildGeminiThinkingConfig(req map[string]any, model string) map[string]any 
 			budget = 24576
 		}
 	}
+	budget = gemini.ClampThinkingBudget(name, budget)
 	return map[string]any{
 		"thinkingBudget":  budget,
 		"includeThoughts": true,
 	}
-}
-
-// sanitizeGeminiSchema 清洗 JSON Schema 中不被 Gemini functionDeclarations 接受的字段
-func sanitizeGeminiSchema(schema map[string]any) map[string]any {
-	out := make(map[string]any, len(schema))
-	for k, v := range schema {
-		switch k {
-		case "$schema", "additionalProperties", "$defs", "definitions", "exclusiveMinimum", "exclusiveMaximum", "$id", "default":
-			continue
-		case "const":
-			out["enum"] = []any{v}
-			continue
-		case "type":
-			if arr := asSlice(v); len(arr) > 0 {
-				var primary string
-				nullable := false
-				for _, item := range arr {
-					s := asString(item)
-					if s == "null" {
-						nullable = true
-					} else if primary == "" {
-						primary = s
-					}
-				}
-				if primary != "" {
-					out["type"] = primary
-				}
-				if nullable {
-					out["nullable"] = true
-				}
-				continue
-			}
-		case "properties":
-			if props := asMap(v); props != nil {
-				cleaned := make(map[string]any, len(props))
-				for pk, pv := range props {
-					if pm := asMap(pv); pm != nil {
-						cleaned[pk] = sanitizeGeminiSchema(pm)
-					} else {
-						cleaned[pk] = pv
-					}
-				}
-				out["properties"] = cleaned
-				continue
-			}
-		case "items":
-			if im := asMap(v); im != nil {
-				out["items"] = sanitizeGeminiSchema(im)
-				continue
-			}
-		}
-		out[k] = v
-	}
-	return out
 }
 
 // mapAnthropicToolChoiceToGemini 映射 Anthropic tool_choice 到 Gemini toolConfig
@@ -517,6 +545,14 @@ func mapAnthropicToolChoiceToGemini(raw any) map[string]any {
 	}
 }
 
+// partThoughtSignature 兼容 camelCase thoughtSignature 与 snake_case thought_signature
+func partThoughtSignature(part map[string]any) string {
+	if sig := strings.TrimSpace(asString(part["thoughtSignature"])); sig != "" {
+		return sig
+	}
+	return strings.TrimSpace(asString(part["thought_signature"]))
+}
+
 // extractGeminiUsage 从 Gemini usageMetadata 提取统一 Usage
 func extractGeminiUsage(raw any) Usage {
 	u := asMap(raw)
@@ -524,7 +560,9 @@ func extractGeminiUsage(raw any) Usage {
 		return Usage{}
 	}
 	var out Usage
-	out.InputTokens, _ = asInt64(u["promptTokenCount"])
+	promptTokens, _ := asInt64(u["promptTokenCount"])
+	toolPromptTokens, _ := asInt64(u["toolUsePromptTokenCount"])
+	out.InputTokens = promptTokens + toolPromptTokens
 	candidatesTokens, _ := asInt64(u["candidatesTokenCount"])
 	out.ReasoningTokens, _ = asInt64(u["thoughtsTokenCount"])
 	out.CacheReadTokens, _ = asInt64(u["cachedContentTokenCount"])
@@ -542,7 +580,8 @@ func mapGeminiFinishReasonToAnthropic(reason string, hasToolUse bool) string {
 	switch reason {
 	case "MAX_TOKENS":
 		return "max_tokens"
-	case "SAFETY", "RECITATION", "SPII", "BLOCKLIST", "PROHIBITED_CONTENT":
+	case "SAFETY", "RECITATION", "SPII", "BLOCKLIST", "PROHIBITED_CONTENT",
+		"IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "LANGUAGE":
 		return "refusal"
 	default:
 		if hasToolUse {
@@ -600,19 +639,34 @@ func GeminiToAnthropicResp(body []byte, reqModel string) ([]byte, Usage, error) 
 						continue
 					}
 					if asBool(part["thought"]) {
+						sig := partThoughtSignature(part)
 						if t := asString(part["text"]); t != "" {
 							block := map[string]any{
 								"type":     "thinking",
 								"thinking": t,
 							}
-							if sig := asString(part["thoughtSignature"]); sig != "" {
-								block["signature"] = sig
+							if sig != "" {
+								block["signature"] = ir.GeminiThoughtSignature + sig
 							}
 							content = append(content, block)
+						} else if sig != "" {
+
+							content = append(content, map[string]any{
+								"type":      "thinking",
+								"thinking":  "",
+								"signature": ir.GeminiThoughtSignature + sig,
+							})
 						}
 						continue
 					}
 					if t := asString(part["text"]); t != "" {
+						if sig := partThoughtSignature(part); sig != "" {
+							content = append(content, map[string]any{
+								"type":      "thinking",
+								"thinking":  "",
+								"signature": ir.GeminiTextSignature + sig,
+							})
+						}
 						content = append(content, map[string]any{
 							"type": "text",
 							"text": t,
@@ -627,7 +681,7 @@ func GeminiToAnthropicResp(body []byte, reqModel string) ([]byte, Usage, error) 
 						}
 						fcName := asString(fc["name"])
 						fcArgs := asMapOrEmpty(fc["args"])
-						sig := asString(part["thoughtSignature"])
+						sig := partThoughtSignature(part)
 						if sig != "" {
 							callID = encodeGeminiCallIDWithSig(callID, sig)
 							rememberGeminiThoughtSignature(callID, fcName, fcArgs, sig)
@@ -642,6 +696,14 @@ func GeminiToAnthropicResp(body []byte, reqModel string) ([]byte, Usage, error) 
 							tuBlock["thought_signature"] = sig
 						}
 						content = append(content, tuBlock)
+						continue
+					}
+					if sig := partThoughtSignature(part); sig != "" {
+						content = append(content, map[string]any{
+							"type":      "thinking",
+							"thinking":  "",
+							"signature": ir.GeminiPartSignature + sig,
+						})
 					}
 				}
 			}
@@ -767,6 +829,7 @@ func StreamGeminiToAnthropic(upstream io.Reader, w http.ResponseWriter, flusher 
 		})
 	}
 
+	var irUsage ir.Usage
 	err := readSSEStream(upstream, func(ev sseEvent) error {
 		data := strings.TrimSpace(ev.Data)
 		if data == "" || data == "[DONE]" {
@@ -796,10 +859,38 @@ func StreamGeminiToAnthropic(upstream io.Reader, w http.ResponseWriter, flusher 
 				model = asString(chunk["modelVersion"])
 			}
 		}
-		if rawUsage := chunk["usageMetadata"]; rawUsage != nil {
-			u := extractGeminiUsage(rawUsage)
-			if u.InputTokens > 0 || u.OutputTokens > 0 || u.ReasoningTokens > 0 || u.CacheReadTokens > 0 {
-				usage = u
+		if rawUsage := asMap(chunk["usageMetadata"]); rawUsage != nil {
+			promptTokens, _ := asInt64(rawUsage["promptTokenCount"])
+			toolPromptTokens, _ := asInt64(rawUsage["toolUsePromptTokenCount"])
+			candidatesTokens, _ := asInt64(rawUsage["candidatesTokenCount"])
+			thoughtsTokens, _ := asInt64(rawUsage["thoughtsTokenCount"])
+			cachedTokens, _ := asInt64(rawUsage["cachedContentTokenCount"])
+			totalTokens, _ := asInt64(rawUsage["totalTokenCount"])
+			gemini.MergeUsageMetadata(&irUsage, promptTokens, toolPromptTokens, candidatesTokens, thoughtsTokens, cachedTokens, totalTokens)
+			usage.InputTokens = irUsage.InputTokens
+			usage.OutputTokens = irUsage.OutputTokens
+			usage.CacheReadTokens = irUsage.CacheReadTokens
+			usage.CacheWriteTokens = irUsage.CacheWriteTokens
+			usage.ReasoningTokens = irUsage.ReasoningTokens
+		}
+
+		if pf := asMap(chunk["promptFeedback"]); pf != nil {
+			if blockReason := asString(pf["blockReason"]); blockReason != "" {
+				if err := openBlock("text"); err != nil {
+					return err
+				}
+				if err := writeSSEEvent(w, flusher, "content_block_delta", map[string]any{
+					"type":  "content_block_delta",
+					"index": activeBlockIdx,
+					"delta": map[string]any{
+						"type": "text_delta",
+						"text": "Request blocked by Gemini safety filters: " + blockReason,
+					},
+				}); err != nil {
+					return err
+				}
+				finishReason = "SAFETY"
+				return emitFinish()
 			}
 		}
 
@@ -811,7 +902,7 @@ func StreamGeminiToAnthropic(upstream io.Reader, w http.ResponseWriter, flusher 
 		if cand == nil {
 			return nil
 		}
-		if fr := asString(cand["finishReason"]); fr != "" {
+		if fr := asString(cand["finishReason"]); fr != "" && fr != "FINISH_REASON_UNSPECIFIED" {
 			finishReason = fr
 		}
 		candContent := asMap(cand["content"])
@@ -839,7 +930,7 @@ func StreamGeminiToAnthropic(upstream io.Reader, w http.ResponseWriter, flusher 
 						return err
 					}
 				}
-				if sig := asString(part["thoughtSignature"]); sig != "" {
+				if sig := partThoughtSignature(part); sig != "" {
 					if err := openBlock("thinking"); err != nil {
 						return err
 					}
@@ -848,7 +939,7 @@ func StreamGeminiToAnthropic(upstream io.Reader, w http.ResponseWriter, flusher 
 						"index": activeBlockIdx,
 						"delta": map[string]any{
 							"type":      "signature_delta",
-							"signature": sig,
+							"signature": ir.GeminiThoughtSignature + sig,
 						},
 					}); err != nil {
 						return err
@@ -857,6 +948,26 @@ func StreamGeminiToAnthropic(upstream io.Reader, w http.ResponseWriter, flusher 
 				continue
 			}
 			if t := asString(part["text"]); t != "" {
+				if sig := partThoughtSignature(part); sig != "" {
+					if activeKind == "thinking" {
+						if err := closeActiveBlock(); err != nil {
+							return err
+						}
+					}
+					if err := openBlock("thinking"); err != nil {
+						return err
+					}
+					if err := writeSSEEvent(w, flusher, "content_block_delta", map[string]any{
+						"type":  "content_block_delta",
+						"index": activeBlockIdx,
+						"delta": map[string]any{
+							"type":      "signature_delta",
+							"signature": ir.GeminiTextSignature + sig,
+						},
+					}); err != nil {
+						return err
+					}
+				}
 				if err := openBlock("text"); err != nil {
 					return err
 				}
@@ -888,7 +999,7 @@ func StreamGeminiToAnthropic(upstream io.Reader, w http.ResponseWriter, flusher 
 				}
 				fcName := asString(fc["name"])
 				fcArgs := asMapOrEmpty(fc["args"])
-				sig := asString(part["thoughtSignature"])
+				sig := partThoughtSignature(part)
 				if sig != "" {
 					callID = encodeGeminiCallIDWithSig(callID, sig)
 					rememberGeminiThoughtSignature(callID, fcName, fcArgs, sig)
@@ -923,6 +1034,27 @@ func StreamGeminiToAnthropic(upstream io.Reader, w http.ResponseWriter, flusher 
 				if err := writeSSEEvent(w, flusher, "content_block_stop", map[string]any{
 					"type":  "content_block_stop",
 					"index": idx,
+				}); err != nil {
+					return err
+				}
+				continue
+			}
+			if sig := partThoughtSignature(part); sig != "" {
+				if activeKind == "thinking" {
+					if err := closeActiveBlock(); err != nil {
+						return err
+					}
+				}
+				if err := openBlock("thinking"); err != nil {
+					return err
+				}
+				if err := writeSSEEvent(w, flusher, "content_block_delta", map[string]any{
+					"type":  "content_block_delta",
+					"index": activeBlockIdx,
+					"delta": map[string]any{
+						"type":      "signature_delta",
+						"signature": ir.GeminiPartSignature + sig,
+					},
 				}); err != nil {
 					return err
 				}

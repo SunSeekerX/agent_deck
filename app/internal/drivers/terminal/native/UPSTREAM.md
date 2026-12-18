@@ -10,4 +10,6 @@ Public extensions are in `viewport.go`: `SetResizePullBack`, `SetConPTYCompatibi
 
 Connections may implement `WriteControlReply([]byte) error` to receive terminal protocol responses separately from user input. Responses remain ordered through the existing input queue, bypassing user-input broadcast and read-only locks.
 
+Double-click selection uses Ghostty's word gesture and the same cell ranges as link hover and activation. The shared `kit.PrintedURLAt` detector infers web targets for bare domains and local services. Selection always keeps the displayed text, including for OSC 8 labels. Cached hits expire on viewport changes. See `link_selection_test.go`.
+
 The view's menu and clipboard permission labels use AgentDeck's locale bundles. Upstream tests use a local copy of MyGo's test wait helper and native Git Bash on Windows, avoiding the WSL launcher. Tests for the extensions are in `viewport_test.go`, `internal/vt/conpty_test.go`, and `internal/vt/prompts_test.go`; real ConPTY tests remain in the sibling `theme` package.

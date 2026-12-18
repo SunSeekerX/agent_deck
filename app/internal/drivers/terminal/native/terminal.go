@@ -857,8 +857,18 @@ func (t *Terminal) write(p []byte) {
 	var ev events
 	var title string
 	if t.term != nil {
-		if t.opts.ShellIntegration {
+		if t.opts.ShellIntegration || t.opts.Conn != nil {
+			prev := t.prompt.inputID
 			t.prompt.feed(p)
+			if t.prompt.inputID != prev {
+				t.in.mu.Lock()
+				t.prompt.inputSeq = t.in.userSeq
+				if c, ok := t.src.(historyConnection); ok {
+					t.prompt.inputVersion = c.InputVersion()
+					t.prompt.generation = c.InputGeneration()
+				}
+				t.in.mu.Unlock()
+			}
 		}
 		t.resetLeftModes()
 		t.term.Write(p)
@@ -1441,16 +1451,18 @@ func unhex(c byte) (byte, bool) {
 // goroutine of its own: a program that does not read its input must not
 // block the reader, which answers its queries.
 type inputQueue struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	queue  []queued
-	closed bool
+	mu      sync.Mutex
+	cond    *sync.Cond
+	queue   []queued
+	userSeq uint64
+	closed  bool
 }
 
 // queued is input to write, and what to run once it is written.
 type queued struct {
 	p       []byte
 	done    func()
+	cancel  func()
 	control bool
 }
 
@@ -1470,6 +1482,9 @@ func (q *inputQueue) pushInput(p []byte, done func(), control bool) {
 	q.mu.Lock()
 	q.init()
 	if !q.closed {
+		if !control && len(p) > 0 {
+			q.userSeq++
+		}
 		q.queue = append(q.queue, queued{p: p, done: done, control: control})
 		q.cond.Signal()
 	}
@@ -1480,9 +1495,15 @@ func (q *inputQueue) close() {
 	q.mu.Lock()
 	q.init()
 	q.closed = true
+	cancelled := q.queue
 	q.queue = nil
 	q.cond.Broadcast()
 	q.mu.Unlock()
+	for _, item := range cancelled {
+		if item.cancel != nil {
+			item.cancel()
+		}
+	}
 }
 
 func (q *inputQueue) run(w io.Writer) {

@@ -122,7 +122,7 @@ export function EcosystemWall({ localeCode, copy }: EcosystemWallProps) {
           </div>
         </div>
 
-        {/* 31 Agents Responsive Grid (scales smoothly up to 5 columns on 2K/4K screens) */}
+        {/* 39 Agent Forms Responsive Grid (scales smoothly up to 5 columns on 2K/4K screens) */}
         <div className="mt-6 grid gap-3.5 sm:grid-cols-2 lg:grid-cols-4 2xl:grid-cols-5">
           {filtered.map((agent) => (
             <div

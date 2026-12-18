@@ -52,20 +52,97 @@ func (c *Codec) MatchInbound(method, subPath string, _ url.Values) (ir.InboundMa
 	}
 }
 
-func (c *Codec) BuildUpstreamURL(spec ir.UpstreamSpec, _ string, _, isCountTokens bool, _ string) string {
+func isSensitiveQueryParam(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "key", "api_key", "apikey", "token", "access_token", "auth", "authorization", "secret":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeAnthropicQuery(rawQuery string, injectBeta bool) string {
+	q := strings.TrimPrefix(strings.TrimSpace(rawQuery), "?")
+	vals := url.Values{}
+	if q != "" {
+		if parsed, err := url.ParseQuery(q); err == nil {
+			for k, vs := range parsed {
+				if isSensitiveQueryParam(k) {
+					continue
+				}
+				vals[k] = vs
+			}
+		}
+	}
+	if injectBeta && !vals.Has("beta") {
+		vals.Set("beta", "true")
+	}
+	return vals.Encode()
+}
+
+func (c *Codec) BuildUpstreamURL(spec ir.UpstreamSpec, _ string, _, isCountTokens bool, rawQuery string) string {
 	base := strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/")
 	lowBase := strings.ToLower(base)
 	suffix := "/messages"
 	if isCountTokens {
 		suffix = "/messages/count_tokens"
 	}
-	if strings.HasSuffix(lowBase, suffix) {
-		return base
+	var target string
+	switch {
+	case strings.HasSuffix(lowBase, suffix):
+		target = base
+	case ir.HasExplicitAPIVersionPath(base):
+		target = base + suffix
+	default:
+		target = base + "/v1" + suffix
 	}
-	if ir.HasExplicitAPIVersionPath(base) {
-		return base + suffix
+	q := sanitizeAnthropicQuery(rawQuery, isAnthropicOAuthSpec(spec))
+	if q != "" {
+		if strings.Contains(target, "?") {
+			return target + "&" + q
+		}
+		return target + "?" + q
 	}
-	return base + "/v1" + suffix
+	return target
+}
+
+func isAnthropicOAuthSpec(spec ir.UpstreamSpec) bool {
+	for k, v := range spec.ExtraHeaders {
+		lk := strings.TrimSpace(k)
+		lv := strings.TrimSpace(v)
+		if strings.EqualFold(lk, "X-Anthropic-Auth") && strings.EqualFold(lv, "bearer") {
+			return true
+		}
+		if strings.EqualFold(lk, "Authorization") && strings.HasPrefix(strings.ToLower(lv), "bearer ") {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeAnthropicBetas(existing []string, extra ...string) string {
+	seen := make(map[string]struct{}, len(existing)+len(extra))
+	out := make([]string, 0, len(existing)+len(extra))
+	addList := func(raw string) {
+		for _, part := range strings.Split(raw, ",") {
+			tok := strings.TrimSpace(part)
+			if tok == "" {
+				continue
+			}
+			if _, ok := seen[tok]; ok {
+				continue
+			}
+			seen[tok] = struct{}{}
+			out = append(out, tok)
+		}
+	}
+	for _, s := range existing {
+		addList(s)
+	}
+	for _, s := range extra {
+		addList(s)
+	}
+	return strings.Join(out, ",")
 }
 
 func (c *Codec) ApplyUpstreamHeaders(req *http.Request, incoming http.Header, spec ir.UpstreamSpec, sameProto, isStream bool) {
@@ -99,16 +176,88 @@ func (c *Codec) ApplyUpstreamHeaders(req *http.Request, incoming http.Header, sp
 		ver = ir.DefaultAnthropicVersion
 	}
 	req.Header.Set("anthropic-version", ver)
+
+	var incomingBetas []string
 	if sameProto {
-		if beta := strings.TrimSpace(incoming.Get("anthropic-beta")); beta != "" {
-			req.Header.Set("anthropic-beta", beta)
-		}
+		incomingBetas = incoming.Values("anthropic-beta")
+	}
+	var requiredBetas []string
+	if isAnthropicOAuthSpec(spec) {
+		requiredBetas = append(requiredBetas, "oauth-2025-04-20")
+	}
+	if req.URL != nil && strings.HasSuffix(strings.ToLower(req.URL.Path), "/count_tokens") {
+		requiredBetas = append(requiredBetas, "token-counting-2024-11-01")
+	}
+	if merged := mergeAnthropicBetas(incomingBetas, requiredBetas...); merged != "" {
+		req.Header.Set("anthropic-beta", merged)
 	}
 
 	ir.CopyExtraHeaders(req, spec.ExtraHeaders)
+	if extraBeta := strings.TrimSpace(req.Header.Get("anthropic-beta")); extraBeta != "" && len(requiredBetas) > 0 {
+		req.Header.Set("anthropic-beta", mergeAnthropicBetas([]string{extraBeta}, requiredBetas...))
+	}
+}
+
+var foreignResponsesSigPrefixBytes = []byte("rs_enc:")
+
+// stripForeignResponsesThinkingSignatures 在切回同协议 Anthropic 上游时剔除网关人工标记的 rs_enc: 跨厂商思考块，防止官方接口报无效签名。
+func stripForeignResponsesThinkingSignatures(body []byte) []byte {
+	if !bytes.Contains(body, foreignResponsesSigPrefixBytes) && !bytes.Contains(body, []byte("gem_")) && !ir.ContainsJSONEscapedIdent(body) {
+		return body
+	}
+	doc, err := ir.DecodeJSONMap(body)
+	if err != nil {
+		return body
+	}
+	msgs := ir.AsSlice(doc["messages"])
+	if len(msgs) == 0 {
+		return body
+	}
+	changed := false
+	filtered := make([]any, 0, len(msgs))
+	for _, rawMsg := range msgs {
+		filtered = append(filtered, rawMsg)
+		msg := ir.AsMap(rawMsg)
+		if msg == nil || ir.AsString(msg["role"]) != "assistant" {
+			continue
+		}
+		blocks := ir.AsSlice(msg["content"])
+		if len(blocks) == 0 {
+			continue
+		}
+		kept := make([]any, 0, len(blocks))
+		msgChanged := false
+		for _, rb := range blocks {
+			blk := ir.AsMap(rb)
+			sig := ir.AsString(blk["signature"])
+			if ir.AsString(blk["type"]) == "thinking" && (strings.HasPrefix(sig, "rs_enc:") || strings.HasPrefix(sig, ir.GeminiTextSignature) || strings.HasPrefix(sig, ir.GeminiPartSignature) || strings.HasPrefix(sig, ir.GeminiThoughtSignature)) {
+				msgChanged = true
+				continue
+			}
+			kept = append(kept, rb)
+		}
+		if msgChanged {
+			if len(kept) == 0 {
+				filtered = filtered[:len(filtered)-1]
+			} else {
+				msg["content"] = kept
+			}
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	doc["messages"] = filtered
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		return body
+	}
+	return encoded
 }
 
 func (c *Codec) PatchSameProtocolBody(body []byte, reqModel, targetModel string) []byte {
+	body = stripForeignResponsesThinkingSignatures(body)
 	return ir.PatchModelInBody(body, reqModel, targetModel)
 }
 
@@ -165,6 +314,13 @@ func (c *Codec) ExtractUsage(body []byte) ir.Usage {
 	return extractUsageMap(m["usage"])
 }
 
+type anthropicUsageDeltaWire struct {
+	InputTokens              *int64 `json:"input_tokens"`
+	OutputTokens             *int64 `json:"output_tokens"`
+	CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
+}
+
 // MergeStreamUsage 从同协议 Anthropic SSE 事件载荷中增量合并 Token 统计。
 func (c *Codec) MergeStreamUsage(data []byte, dst *ir.Usage) {
 	if dst == nil || !ir.ContainsJSONMarkerOrEscapedIdent(data, usageKeyBytes) {
@@ -174,12 +330,12 @@ func (c *Codec) MergeStreamUsage(data []byte, dst *ir.Usage) {
 		Message *struct {
 			Usage *anthropicUsageWire `json:"usage"`
 		} `json:"message"`
-		Usage *anthropicUsageWire `json:"usage"`
+		Usage *anthropicUsageDeltaWire `json:"usage"`
 	}
 	if err := json.Unmarshal(data, &doc); err == nil {
 		if doc.Message != nil && doc.Message.Usage != nil {
 			u := doc.Message.Usage.toIR()
-			if u.InputTokens > 0 {
+			if u.InputTokens > 0 || u.CacheReadTokens > 0 || u.CacheWriteTokens > 0 {
 				dst.InputTokens = u.InputTokens
 				dst.CacheReadTokens = u.CacheReadTokens
 				dst.CacheWriteTokens = u.CacheWriteTokens
@@ -189,17 +345,28 @@ func (c *Codec) MergeStreamUsage(data []byte, dst *ir.Usage) {
 			}
 		}
 		if doc.Usage != nil {
-			if doc.Usage.CacheReadInputTokens > 0 {
-				dst.CacheReadTokens = doc.Usage.CacheReadInputTokens
+			baseIn := dst.InputTokens - dst.CacheReadTokens - dst.CacheWriteTokens
+			if baseIn < 0 {
+				baseIn = 0
 			}
-			if doc.Usage.CacheCreationInputTokens > 0 {
-				dst.CacheWriteTokens = doc.Usage.CacheCreationInputTokens
+			hasInputOrCache := false
+			if doc.Usage.CacheReadInputTokens != nil && *doc.Usage.CacheReadInputTokens >= 0 {
+				dst.CacheReadTokens = *doc.Usage.CacheReadInputTokens
+				hasInputOrCache = true
 			}
-			if doc.Usage.OutputTokens > 0 {
-				dst.OutputTokens = doc.Usage.OutputTokens
+			if doc.Usage.CacheCreationInputTokens != nil && *doc.Usage.CacheCreationInputTokens >= 0 {
+				dst.CacheWriteTokens = *doc.Usage.CacheCreationInputTokens
+				hasInputOrCache = true
 			}
-			if doc.Usage.InputTokens > 0 {
-				dst.InputTokens = doc.Usage.InputTokens + dst.CacheReadTokens + dst.CacheWriteTokens
+			if doc.Usage.InputTokens != nil && *doc.Usage.InputTokens >= 0 {
+				baseIn = *doc.Usage.InputTokens
+				hasInputOrCache = true
+			}
+			if hasInputOrCache {
+				dst.InputTokens = baseIn + dst.CacheReadTokens + dst.CacheWriteTokens
+			}
+			if doc.Usage.OutputTokens != nil && *doc.Usage.OutputTokens > 0 {
+				dst.OutputTokens = *doc.Usage.OutputTokens
 			}
 		}
 		return
@@ -210,7 +377,7 @@ func (c *Codec) MergeStreamUsage(data []byte, dst *ir.Usage) {
 	}
 	if msg := ir.AsMap(m["message"]); msg != nil {
 		u := extractUsageMap(msg["usage"])
-		if u.InputTokens > 0 {
+		if u.InputTokens > 0 || u.CacheReadTokens > 0 || u.CacheWriteTokens > 0 {
 			dst.InputTokens = u.InputTokens
 			dst.CacheReadTokens = u.CacheReadTokens
 			dst.CacheWriteTokens = u.CacheWriteTokens
@@ -220,17 +387,28 @@ func (c *Codec) MergeStreamUsage(data []byte, dst *ir.Usage) {
 		}
 	}
 	if rawU := ir.AsMap(m["usage"]); rawU != nil {
-		if v, ok := ir.AsInt64(rawU["cache_read_input_tokens"]); ok && v > 0 {
-			dst.CacheReadTokens = v
+		baseIn := dst.InputTokens - dst.CacheReadTokens - dst.CacheWriteTokens
+		if baseIn < 0 {
+			baseIn = 0
 		}
-		if v, ok := ir.AsInt64(rawU["cache_creation_input_tokens"]); ok && v > 0 {
+		hasInputOrCache := false
+		if v, ok := ir.AsInt64(rawU["cache_read_input_tokens"]); ok && v >= 0 {
+			dst.CacheReadTokens = v
+			hasInputOrCache = true
+		}
+		if v, ok := ir.AsInt64(rawU["cache_creation_input_tokens"]); ok && v >= 0 {
 			dst.CacheWriteTokens = v
+			hasInputOrCache = true
+		}
+		if v, ok := ir.AsInt64(rawU["input_tokens"]); ok && v >= 0 {
+			baseIn = v
+			hasInputOrCache = true
+		}
+		if hasInputOrCache {
+			dst.InputTokens = baseIn + dst.CacheReadTokens + dst.CacheWriteTokens
 		}
 		if v, ok := ir.AsInt64(rawU["output_tokens"]); ok && v > 0 {
 			dst.OutputTokens = v
-		}
-		if v, ok := ir.AsInt64(rawU["input_tokens"]); ok && v > 0 {
-			dst.InputTokens = v + dst.CacheReadTokens + dst.CacheWriteTokens
 		}
 	}
 }
@@ -348,24 +526,29 @@ func (c *Codec) EncodeRequest(req *ir.CanonicalRequest, targetModel string) ([]b
 		maxTokens = 4096
 	}
 
+	forcedToolChoice := isForcedToolChoice(req.ToolChoice)
 	thinkingEnabled := false
-	if thinkingObj, budget, enabled := encodeReasoning(req.Reasoning, sameSource); thinkingObj != nil {
-		out["thinking"] = thinkingObj
-		thinkingEnabled = enabled
-		if enabled && budget > 0 && maxTokens <= budget {
-			maxTokens = budget + 4096
+	if !forcedToolChoice {
+		if thinkingObj, budget, enabled := encodeReasoning(req.Reasoning, sameSource); thinkingObj != nil {
+			out["thinking"] = thinkingObj
+			thinkingEnabled = enabled
+			if enabled && budget > 0 && maxTokens <= budget {
+				maxTokens = budget + 4096
+			}
 		}
 	}
 	out["max_tokens"] = maxTokens
 
-	if !thinkingEnabled && req.Temperature != nil {
-		out["temperature"] = *req.Temperature
-	}
-	if req.TopP != nil {
-		out["top_p"] = *req.TopP
-	}
-	if req.TopK != nil {
-		out["top_k"] = *req.TopK
+	if !thinkingEnabled {
+		if req.Temperature != nil {
+			out["temperature"] = *req.Temperature
+		}
+		if req.TopP != nil {
+			out["top_p"] = *req.TopP
+		}
+		if req.TopK != nil {
+			out["top_k"] = *req.TopK
+		}
 	}
 	if len(req.StopSequences) > 0 {
 		out["stop_sequences"] = req.StopSequences
@@ -442,7 +625,7 @@ func (c *Codec) EncodeResponse(resp *ir.CanonicalResponse, reqModel string) ([]b
 	content := make([]any, 0, len(resp.Blocks))
 	hasToolUse := false
 	for _, b := range resp.Blocks {
-		if blk := encodeContentBlock(b, false); blk != nil {
+		if blk := encodeContentBlock(b, false, false); blk != nil {
 			if b.Kind == ir.BlockToolUse || b.Kind == ir.BlockCustomTool {
 				hasToolUse = true
 			}
@@ -457,9 +640,9 @@ func (c *Codec) EncodeResponse(resp *ir.CanonicalResponse, reqModel string) ([]b
 			stopReason = "end_turn"
 		}
 	}
-	inputTokens := resp.Usage.InputTokens
-	if resp.Usage.CacheReadTokens > 0 && inputTokens >= resp.Usage.CacheReadTokens {
-		inputTokens -= resp.Usage.CacheReadTokens
+	inputTokens := resp.Usage.InputTokens - resp.Usage.CacheReadTokens - resp.Usage.CacheWriteTokens
+	if inputTokens < 0 {
+		inputTokens = 0
 	}
 	usageMap := map[string]any{
 		"input_tokens":  inputTokens,
@@ -732,7 +915,7 @@ func encodeMessages(msgs []ir.CanonicalMessage, sameSource bool) []map[string]an
 		}
 		blocks := make([]any, 0, len(msg.Blocks))
 		for _, b := range msg.Blocks {
-			if encoded := encodeContentBlock(b, sameSource); encoded != nil {
+			if encoded := encodeContentBlock(b, sameSource, true); encoded != nil {
 				blocks = append(blocks, encoded)
 			}
 		}
@@ -741,7 +924,7 @@ func encodeMessages(msgs []ir.CanonicalMessage, sameSource bool) []map[string]an
 	return out
 }
 
-func encodeContentBlock(b ir.ContentBlock, sameSource bool) any {
+func encodeContentBlock(b ir.ContentBlock, sameSource, forRequest bool) any {
 	switch b.Kind {
 	case ir.BlockText:
 		if b.Text == "" && !sameSource {
@@ -758,6 +941,10 @@ func encodeContentBlock(b ir.ContentBlock, sameSource bool) any {
 
 	case ir.BlockThinking:
 		if b.Thinking == "" {
+			return nil
+		}
+		// Anthropic Messages API 要求请求历史中的 thinking 块必须携带非空签名，否则返回 400。
+		if forRequest && strings.TrimSpace(b.ThoughtSignature) == "" {
 			return nil
 		}
 		m := map[string]any{"type": "thinking", "thinking": b.Thinking}
@@ -991,6 +1178,18 @@ func decodeToolChoice(raw json.RawMessage) *ir.ToolChoice {
 		Mode:      mode,
 		ToolName:  ir.RawString(rawMap["name"]),
 		RawExtras: ir.ExtractRawExtras(rawMap, "type", "name"),
+	}
+}
+
+func isForcedToolChoice(tc *ir.ToolChoice) bool {
+	if tc == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(tc.Mode)) {
+	case "any", "required", "tool", "function", "custom":
+		return true
+	default:
+		return false
 	}
 }
 

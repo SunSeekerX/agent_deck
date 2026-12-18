@@ -25,26 +25,35 @@ type AIServiceAccess struct {
 	StatusCode   int    `json:"statusCode,omitempty"`
 }
 
-// ExitAuditReport 汇总网络出口画像、双栈协议栈、DNS 泄漏/TUN 健康度与 AI 服务地区可用性体检
+// ExitAuditReport 汇总网络出口画像、双栈协议栈、DNS 泄漏/TUN 健康度、Google 送中识别与 AI 服务地区可用性体检
 type ExitAuditReport struct {
-	ProxyMode      ProxyMode         `json:"proxyMode"`
-	EffectiveProxy string            `json:"effectiveProxy,omitempty"`
-	LocalIPs       []string          `json:"localIps,omitempty"`
-	DomesticExit   GeoPoint          `json:"domesticExit"`
-	GlobalExit     GeoPoint          `json:"globalExit"`
-	GlobalColo     string            `json:"globalColo,omitempty"`
-	IPv4Ready      bool              `json:"ipv4Ready"`
-	IPv6Ready      bool              `json:"ipv6Ready"`
-	IPv6Address    string            `json:"ipv6Address,omitempty"`
-	HTTP2Supported bool              `json:"http2Supported"`
-	TLSVersion     string            `json:"tlsVersion,omitempty"`
-	TUNDetected    bool              `json:"tunDetected"`
-	TUNName        string            `json:"tunName,omitempty"`
-	FakeIPDetected bool              `json:"fakeIpDetected"`
-	DNSLeakStatus  string            `json:"dnsLeakStatus"` // safe | possible_leak | unverified | direct | unknown
-	AIServices     []AIServiceAccess `json:"aiServices"`
-	CheckedAt      time.Time         `json:"checkedAt"`
-	ElapsedMs      int64             `json:"elapsedMs"`
+	ProxyMode         ProxyMode          `json:"proxyMode"`
+	EffectiveProxy    string             `json:"effectiveProxy,omitempty"`
+	LocalIPs          []string           `json:"localIps,omitempty"`
+	DomesticExit      GeoPoint           `json:"domesticExit"`
+	GlobalExit        GeoPoint           `json:"globalExit"`
+	GlobalColo        string             `json:"globalColo,omitempty"`
+	IPv4Ready         bool               `json:"ipv4Ready"`
+	IPv6Ready         bool               `json:"ipv6Ready"`
+	IPv6Address       string             `json:"ipv6Address,omitempty"`
+	HTTP2Supported    bool               `json:"http2Supported"`
+	TLSVersion        string             `json:"tlsVersion,omitempty"`
+	TUNDetected       bool               `json:"tunDetected"`
+	TUNName           string             `json:"tunName,omitempty"`
+	FakeIPDetected    bool               `json:"fakeIpDetected"`
+	DNSLeakStatus     string             `json:"dnsLeakStatus"` // safe | possible_leak | unverified | direct | unknown
+	YouTubeRegionCode string             `json:"youtubeRegionCode,omitempty"`
+	GoogleRegionCode  string             `json:"googleRegionCode,omitempty"`
+	YouTubePremiumOK  *bool              `json:"youtubePremiumOk,omitempty"`
+	GoogleCaptcha     bool               `json:"googleCaptcha,omitempty"`
+	SameExitProven    bool               `json:"sameExitProven,omitempty"`
+	ExitSplit         bool               `json:"exitSplit,omitempty"`
+	CNSendStatus      CNSendStatus       `json:"cnSendStatus,omitempty"`
+	CNSendReasonCode  string             `json:"cnSendReasonCode,omitempty"`
+	GlobalGeoSources  []GeoSourceVerdict `json:"globalGeoSources,omitempty"`
+	AIServices        []AIServiceAccess  `json:"aiServices"`
+	CheckedAt         time.Time          `json:"checkedAt"`
+	ElapsedMs         int64              `json:"elapsedMs"`
 }
 
 // AIServiceProbeSpec 描述单个 AI 服务体检目标（支持测试覆写端点）
@@ -57,17 +66,21 @@ type AIServiceProbeSpec struct {
 
 // ExitAuditOptions 控制网络出口画像与 AI 可用性体检参数（支持确定性离线单元测试注入）
 type ExitAuditOptions struct {
-	Mode           ProxyMode
-	CustomProxy    string
-	Timeout        time.Duration
-	Client         *http.Client
-	DirectClient   *http.Client
-	CFTraceURL     string
-	DomesticIPURL  string
-	AIServiceSpecs []AIServiceProbeSpec
-	DNSCompareFunc func(ctx context.Context, domain string) []sysnet.DNSCompareResult
-	IPv6ProbeFunc  func(ctx context.Context) (bool, string)
-	AdaptersFunc   func() ([]sysnet.LocalAdapterInfo, error)
+	AutoProxy        *AutoProxySnapshot `json:"-"`
+	Mode             ProxyMode
+	CustomProxy      string
+	NoProxy          string
+	SysOverride      string
+	Timeout          time.Duration
+	Client           *http.Client
+	DirectClient     *http.Client
+	CFTraceURL       string
+	DomesticIPURL    string
+	IPAuditEndpoints IPAuditEndpoints
+	AIServiceSpecs   []AIServiceProbeSpec
+	DNSCompareFunc   func(ctx context.Context, domain string) []sysnet.DNSCompareResult
+	IPv6ProbeFunc    func(ctx context.Context) (bool, string)
+	AdaptersFunc     func() ([]sysnet.LocalAdapterInfo, error)
 }
 
 func defaultAIServiceSpecs() []AIServiceProbeSpec {
@@ -103,7 +116,9 @@ func RunExitAudit(ctx context.Context, opts ExitAuditOptions, resolver *GeoResol
 	}
 
 	started := time.Now()
-	proxyURL, _, noProxy, sysOverride, perr := ResolveEffectiveProxyWithBypass(opts.Mode, opts.CustomProxy)
+	proxyURL, _, resolvedNoProxy, resolvedSysOverride, perr := opts.AutoProxy.resolve(opts.Mode, opts.CustomProxy)
+	noProxy := firstNonEmptyNet(opts.NoProxy, resolvedNoProxy)
+	sysOverride := firstNonEmptyNet(opts.SysOverride, resolvedSysOverride)
 	safeProxy := RedactProxyURL(proxyURL)
 
 	rep := ExitAuditReport{
@@ -113,8 +128,13 @@ func RunExitAudit(ctx context.Context, opts ExitAuditOptions, resolver *GeoResol
 		CheckedAt:      started,
 	}
 
+	isolated := opts.Client != nil || opts.DirectClient != nil
+
 	client := opts.Client
 	ownClient := false
+	if client == nil && isolated {
+		client = opts.DirectClient
+	}
 	if client == nil {
 		if perr != nil {
 			rep.ElapsedMs = time.Since(started).Milliseconds()
@@ -134,6 +154,9 @@ func RunExitAudit(ctx context.Context, opts ExitAuditOptions, resolver *GeoResol
 
 	directClient := opts.DirectClient
 	ownDirect := false
+	if directClient == nil && isolated {
+		directClient = opts.Client
+	}
 	if directClient == nil {
 		if dc, derr := BuildHTTPClient("", min(opts.Timeout, 3*time.Second)); derr == nil {
 			directClient = dc
@@ -144,29 +167,38 @@ func RunExitAudit(ctx context.Context, opts ExitAuditOptions, resolver *GeoResol
 		defer directClient.CloseIdleConnections()
 	}
 
-	cfTraceURL := firstNonEmptyNet(opts.CFTraceURL, "https://www.cloudflare.com/cdn-cgi/trace")
-	domesticIPURL := firstNonEmptyNet(opts.DomesticIPURL, "https://myip.ipip.net/s")
+	// 自定义传输默认隔离。所有公网探针都必须由调用方明确注入。
+	auditEP := opts.IPAuditEndpoints.resolveFor(isolated)
+	auditEP.CFTraceURL = firstNonEmptyNet(opts.IPAuditEndpoints.CFTraceURL, opts.CFTraceURL, auditEP.CFTraceURL)
+	domesticIPURL := strings.TrimSpace(opts.DomesticIPURL)
 	dnsCompareFn := opts.DNSCompareFunc
-	if dnsCompareFn == nil {
-		dnsCompareFn = sysnet.CompareDNSServers
+	ipv6ProbeFn := opts.IPv6ProbeFunc
+	aiSpecs := opts.AIServiceSpecs
+	if !isolated {
+		if domesticIPURL == "" {
+			domesticIPURL = "https://myip.ipip.net/s"
+		}
+		if dnsCompareFn == nil {
+			dnsCompareFn = sysnet.CompareDNSServers
+		}
+		if ipv6ProbeFn == nil {
+			ipv6ProbeFn = defaultIPv6Probe
+		}
+		if len(aiSpecs) == 0 {
+			aiSpecs = defaultAIServiceSpecs()
+		}
 	}
 	adaptersFn := opts.AdaptersFunc
 	if adaptersFn == nil {
 		adaptersFn = sysnet.ListLocalAdapters
 	}
-	ipv6ProbeFn := opts.IPv6ProbeFunc
-	if ipv6ProbeFn == nil {
-		ipv6ProbeFn = defaultIPv6Probe
-	}
-	aiSpecs := opts.AIServiceSpecs
-	if len(aiSpecs) == 0 {
-		aiSpecs = defaultAIServiceSpecs()
-	}
 
-	// 预算隔离：出口 IP 探测、AI 服务探测与 GeoIP 定位分别拥有独立有界子上下文，避免单个超时 AI 站点拖垮全局出口定位
+	// 预算隔离：出口 IP 探测、AI 服务探测、Google 送中实测与 GeoIP 定位分别拥有独立有界子上下文，避免单个超时站点拖垮全局出口定位
 	exitBudget := min(opts.Timeout, 3*time.Second)
 	aiBudget := min(opts.Timeout, 3800*time.Millisecond)
 	geoBudget := min(opts.Timeout, 3500*time.Millisecond)
+	googleBudget := min(opts.Timeout, 3800*time.Millisecond)
+	runCNSendAudit := !isolated || !opts.IPAuditEndpoints.isEmpty()
 
 	exitCtx, exitCancel := context.WithTimeout(ctx, exitBudget)
 	defer exitCancel()
@@ -175,52 +207,39 @@ func RunExitAudit(ctx context.Context, opts ExitAuditOptions, resolver *GeoResol
 		exitWG      sync.WaitGroup
 		otherWG     sync.WaitGroup
 		mu          sync.Mutex
-		globalIP    string
-		globalLoc   string
+		exitRes     dualExitProbeResult
 		domesticIP  string
+		adaptersOK  bool
 		dnsResults  []sysnet.DNSCompareResult
+		googleProbe GoogleExitProbeResult
+		globalMulti multiSourceGeoBundle
 		aiAccessMap = map[string]AIServiceAccess{}
 	)
 
-	// 1. 国际出口 IP + Cloudflare Colo + HTTP/2 & TLS 1.3 协议栈探测
+	// 1. 两个页面使用相同的回显校验、回退与路由追踪逻辑。
 	exitWG.Add(1)
 	go func() {
 		defer exitWG.Done()
-		req, rerr := http.NewRequestWithContext(exitCtx, http.MethodGet, cfTraceURL, nil)
-		if rerr != nil {
-			return
-		}
-		req.Header.Set("User-Agent", defaultUserAgent)
-		resp, derr := client.Do(req)
-		if derr != nil {
-			return
-		}
-		defer resp.Body.Close()
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		traceKV := parseCFTraceKV(string(raw))
-		tlsVer := ""
-		if resp.TLS != nil {
-			tlsVer = formatTLSVersion(resp.TLS.Version)
-		}
+		exitRes = probeDualExitIPViaClient(exitCtx, client, auditEP)
 		mu.Lock()
-		globalIP = traceKV["ip"]
-		globalLoc = strings.ToUpper(traceKV["loc"])
-		rep.GlobalColo = strings.ToUpper(traceKV["colo"])
-		rep.HTTP2Supported = resp.ProtoMajor >= 2
-		rep.TLSVersion = tlsVer
-		if ip := net.ParseIP(globalIP); ip != nil {
-			if ip.To4() != nil {
-				rep.IPv4Ready = true
-			} else {
-				rep.IPv6Ready = true
-				rep.IPv6Address = ip.String()
+		rep.GlobalColo = exitRes.CFColo
+		rep.HTTP2Supported = exitRes.HTTP2Supported
+		rep.TLSVersion = exitRes.TLSVersion
+		for _, raw := range []string{exitRes.PrimaryIP, exitRes.AltIP} {
+			if ip := net.ParseIP(raw); ip != nil {
+				if ip.To4() != nil {
+					rep.IPv4Ready = true
+				} else {
+					rep.IPv6Ready = true
+					rep.IPv6Address = ip.String()
+				}
 			}
 		}
 		mu.Unlock()
 	}()
 
 	// 2. 国内直连出口 IP 探测
-	if directClient != nil {
+	if directClient != nil && isSafeGeoEndpoint(domesticIPURL) {
 		exitWG.Add(1)
 		go func() {
 			defer exitWG.Done()
@@ -229,13 +248,11 @@ func RunExitAudit(ctx context.Context, opts ExitAuditOptions, resolver *GeoResol
 				return
 			}
 			req.Header.Set("User-Agent", "curl/8.0")
-			resp, derr := directClient.Do(req)
+			resp, derr := cloneClientNoRedirect(directClient).Do(req)
 			if derr != nil {
 				return
 			}
-			defer resp.Body.Close()
-			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-			ipStr := strings.TrimSpace(string(raw))
+			ipStr := exitIP(readExitBody(resp, 256))
 			if ip := net.ParseIP(ipStr); ip != nil {
 				mu.Lock()
 				domesticIP = ip.String()
@@ -247,13 +264,15 @@ func RunExitAudit(ctx context.Context, opts ExitAuditOptions, resolver *GeoResol
 		}()
 	}
 
-	// 3. 出口 IP 就绪后即刻在独立上下文并行补全 GeoIP，绝不等待慢速 AI 端点超时
+	// 3. 出口 IP 就绪后即刻在独立上下文并行补全 GeoIP 与国际出口多源交叉核验，绝不等待慢速 AI 端点超时
 	otherWG.Add(1)
 	go func() {
 		defer otherWG.Done()
 		exitWG.Wait()
 		mu.Lock()
-		dIP, gIP, gLoc := domesticIP, globalIP, globalLoc
+		dIP := domesticIP
+		gIP := exitRes.PrimaryIP
+		gLoc := exitRes.CFLoc
 		mu.Unlock()
 
 		var exitIPs []string
@@ -264,18 +283,44 @@ func RunExitAudit(ctx context.Context, opts ExitAuditOptions, resolver *GeoResol
 			exitIPs = append(exitIPs, gIP)
 		}
 		anchor := DefaultLocalAnchor()
-		var domGeo, glbGeo GeoPoint
+		var (
+			domGeo   GeoPoint
+			glbGeo   GeoPoint
+			multiRes multiSourceGeoBundle
+			geoWG    sync.WaitGroup
+		)
 		if resolver != nil && len(exitIPs) > 0 && ctx.Err() == nil {
-			geoCtx, geoCancel := context.WithTimeout(ctx, geoBudget)
-			geoMap := resolver.ResolveBatch(geoCtx, client, exitIPs, anchor)
-			geoCancel()
-			if pt, ok := geoMap[dIP]; ok {
-				domGeo = pt
-			}
-			if pt, ok := geoMap[gIP]; ok {
-				glbGeo = pt
+			geoWG.Add(1)
+			go func() {
+				defer geoWG.Done()
+				geoCtx, geoCancel := context.WithTimeout(ctx, geoBudget)
+				geoClient := client
+				if isolated && !resolver.hasOnlyLocalEndpoints() {
+					geoClient = nil
+				}
+				geoMap := resolver.ResolveBatch(geoCtx, geoClient, exitIPs, anchor)
+				geoCancel()
+				if pt, ok := geoMap[dIP]; ok {
+					domGeo = pt
+				}
+				if pt, ok := geoMap[gIP]; ok {
+					glbGeo = pt
+				}
+			}()
+		}
+		if runCNSendAudit && gIP != "" && ctx.Err() == nil {
+			if _, _, reserved := isNonPublicOrReservedIP(gIP); !reserved {
+				geoWG.Add(1)
+				go func() {
+					defer geoWG.Done()
+					mCtx, mCancel := context.WithTimeout(ctx, geoBudget)
+					multiRes = QueryMultiSourceGeo(mCtx, client, gIP, auditEP, nil)
+					mCancel()
+				}()
 			}
 		}
+		geoWG.Wait()
+
 		if dIP != "" && domGeo.IP == "" {
 			domGeo = GeoPoint{IP: dIP, CountryCode: "CN"}
 		}
@@ -290,8 +335,38 @@ func RunExitAudit(ctx context.Context, opts ExitAuditOptions, resolver *GeoResol
 		mu.Lock()
 		rep.DomesticExit = domGeo
 		rep.GlobalExit = glbGeo
+		globalMulti = multiRes
 		mu.Unlock()
 	}()
+
+	// 3b. 实测 Google / YouTube 内部地区归属（直连模式锁定出口 IP 协议族防双栈分裂；隔离测试未配置端点时零公网请求）
+	if runCNSendAudit {
+		otherWG.Add(1)
+		go func() {
+			defer otherWG.Done()
+			gClient := client
+			var ownGClient bool
+			if !isolated && proxyURL == "" {
+				exitWG.Wait()
+				mu.Lock()
+				gIP := exitRes.PrimaryIP
+				mu.Unlock()
+				if pinned, ok := buildFamilyPinnedDirectClient(gIP, googleBudget); ok {
+					gClient = pinned
+					ownGClient = true
+				}
+			}
+			gCtx, gCancel := context.WithTimeout(ctx, googleBudget)
+			gp := ProbeGoogleExitRegion(gCtx, gClient, auditEP)
+			gCancel()
+			if ownGClient {
+				gClient.CloseIdleConnections()
+			}
+			mu.Lock()
+			googleProbe = gp
+			mu.Unlock()
+		}()
+	}
 
 	// 4. 本机网卡、局域网 IP 与代理 TUN 适配器探测（零联网）
 	otherWG.Add(1)
@@ -324,6 +399,7 @@ func RunExitAudit(ctx context.Context, opts ExitAuditOptions, resolver *GeoResol
 			}
 		}
 		mu.Lock()
+		adaptersOK = true
 		rep.LocalIPs = lanIPs
 		rep.TUNDetected = tunFound
 		rep.TUNName = tunName
@@ -334,6 +410,9 @@ func RunExitAudit(ctx context.Context, opts ExitAuditOptions, resolver *GeoResol
 	otherWG.Add(1)
 	go func() {
 		defer otherWG.Done()
+		if ipv6ProbeFn == nil {
+			return
+		}
 		ok, addr := ipv6ProbeFn(exitCtx)
 		if !ok {
 			return
@@ -350,6 +429,9 @@ func RunExitAudit(ctx context.Context, opts ExitAuditOptions, resolver *GeoResol
 	otherWG.Add(1)
 	go func() {
 		defer otherWG.Done()
+		if dnsCompareFn == nil {
+			return
+		}
 		res := dnsCompareFn(exitCtx, "api.openai.com")
 		mu.Lock()
 		dnsResults = res
@@ -461,6 +543,61 @@ func RunExitAudit(ctx context.Context, opts ExitAuditOptions, resolver *GeoResol
 	// 汇总诚实的 DNS 泄漏与 Fake-IP 结论（无上游解析出口证据绝不虚报 safe）
 	rep.FakeIPDetected, rep.DNSLeakStatus = EvaluateDNSLeakStatus(dnsResults, safeProxy != "" || rep.TUNDetected)
 
+	// 汇总当前国际出口的 Google/YouTube 送中实测与多源 GeoIP 交叉结论（严守双源分离比较、路由一致性与 TUN 确定性边界）
+	if runCNSendAudit {
+		effectiveGlobalIP := exitRes.PrimaryIP
+		sameExit, routeSplit := assessSameExitEvidence(exitRes, googleProbe, proxyURL, noProxy, sysOverride, rep.TUNDetected, adaptersOK)
+		rep.YouTubeRegionCode = googleProbe.YouTubeGL
+		rep.GoogleRegionCode = googleProbe.GoogleRegion
+		rep.YouTubePremiumOK = googleProbe.YouTubePremiumOK
+		rep.GoogleCaptcha = googleProbe.GoogleCaptcha
+		rep.SameExitProven = sameExit
+		rep.ExitSplit = exitRes.SplitDetected || routeSplit
+
+		var geoSources []GeoSourceVerdict
+		if googleProbe.YouTubeGL != "" || googleProbe.YouTubePremiumOK != nil {
+			geoSources = append(geoSources, GeoSourceVerdict{
+				Source:      "youtube",
+				Label:       "YouTube",
+				CountryCode: googleProbe.YouTubeGL,
+				LiveProbe:   true,
+				Available:   googleProbe.YouTubePremiumOK,
+			})
+		}
+		if googleProbe.GoogleRegion != "" || googleProbe.GoogleCaptcha {
+			geoSources = append(geoSources, GeoSourceVerdict{
+				Source:      "google",
+				Label:       "Google",
+				CountryCode: googleProbe.GoogleRegion,
+				LiveProbe:   true,
+				Challenge:   googleProbe.GoogleCaptcha,
+			})
+		}
+		if exitRes.CFLoc != "" {
+			geoSources = append(geoSources, GeoSourceVerdict{
+				Source:      "cloudflare",
+				Label:       "Cloudflare",
+				CountryCode: exitRes.CFLoc,
+				LiveProbe:   true,
+			})
+		}
+		geoSources = append(geoSources, globalMulti.Sources...)
+		rep.GlobalGeoSources = geoSources
+		var consensusCC string
+		rep.CNSendStatus, rep.CNSendReasonCode, consensusCC = EvaluateCNSendVerdict(CNSendEvidence{
+			IP:             effectiveGlobalIP,
+			LiveMode:       true,
+			SameExitProven: sameExit,
+			ExitSplit:      exitRes.SplitDetected,
+			RouteSplit:     routeSplit,
+			Sources:        geoSources,
+			Google:         googleProbe,
+		})
+		if consensusCC != "" && len(globalMulti.Sources) > 0 {
+			mergeExitGeo(&rep.GlobalExit, globalMulti, consensusCC)
+		}
+	}
+
 	// 按固定顺序输出 AI 服务检测结果：仅采用服务自身响应与自身独立 trace，严禁借用无关 Cloudflare 出口国家覆盖分流服务结论
 	rep.AIServices = make([]AIServiceAccess, 0, len(aiSpecs))
 	for _, sp := range aiSpecs {
@@ -474,6 +611,38 @@ func RunExitAudit(ctx context.Context, opts ExitAuditOptions, resolver *GeoResol
 	rep.CheckedAt = time.Now()
 	rep.ElapsedMs = time.Since(started).Milliseconds()
 	return rep
+}
+
+func (r *GeoResolver) hasOnlyLocalEndpoints() bool {
+	for _, raw := range []string{r.baseURLs.batchHTTPS, r.baseURLs.ipWhoisFmt, r.baseURLs.ipInfoFmt} {
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(strings.ReplaceAll(raw, "%s", "1.1.1.1"))
+		if err != nil || !isLoopbackHost(u.Hostname()) {
+			return false
+		}
+	}
+	return true
+}
+
+func mergeExitGeo(pt *GeoPoint, bundle multiSourceGeoBundle, consensus string) {
+	city, asn, org, isp := selectConsistentGeoMetadata(bundle.Sources, bundle.ISPBySource, consensus)
+	if normalizeCountryCode(pt.CountryCode) != consensus {
+		// 旧坐标、地名和路由分类必须随所属国家一起失效。
+		*pt = GeoPoint{IP: pt.IP, CountryCode: consensus}
+	} else if pt.HasCoords() && pt.City != "" {
+		// 同一国家的不同城市也不能交叉拼接坐标。
+		city = pt.City
+	}
+	pt.City = firstNonEmptyNet(city, pt.City)
+	pt.ASN = firstNonEmptyNet(asn, pt.ASN)
+	pt.Org = firstNonEmptyNet(org, pt.Org)
+	pt.ISP = firstNonEmptyNet(isp, pt.ISP)
+	if pt.ASN != "" || pt.Org != "" || pt.ISP != "" {
+		pt.RouteTag = ClassifyRouteTag(pt.IP, pt.ASN, pt.Org, pt.ISP)
+		pt.NetworkType = classifyNetworkType(pt.IP, false, false, pt.RouteTag, pt.Org, pt.ISP)
+	}
 }
 
 func sameProbeOrigin(probeURL, traceURL string) bool {

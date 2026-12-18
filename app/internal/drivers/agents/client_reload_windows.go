@@ -5,6 +5,7 @@ package registry
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -65,7 +66,7 @@ var relevantReloadProcessNames = map[string]bool{
 	"windsurf.exe":             true,
 	"kiro.exe":                 true,
 	"kiro-cli.exe":             true,
-	"antigravity.exe":          true,
+	"antigravity ide.exe":      true,
 	"agy.exe":                  true,
 	"opencode.exe":             true,
 	"goose.exe":                true,
@@ -98,13 +99,13 @@ var cmdLineInspectNames = map[string]bool{
 	"cursor.exe":          true,
 	"windsurf.exe":        true,
 	"kiro.exe":            true,
-	"antigravity.exe":     true,
+	"antigravity ide.exe": true,
 }
 
 func defaultClientReloadEnv() ClientReloadEnv {
 	return ClientReloadEnv{
 		ListProcesses:      listRelevantProcessesWindows,
-		ReadCodexDaemon:    readCodexDaemonWindows,
+		ReadCodexDaemon:    detectCodexDaemonWindows,
 		DetectIDEExtension: detectInstalledIDEExtensionWindows,
 		FindAppAlias:       findWindowsAppAlias,
 		Now:                time.Now,
@@ -389,12 +390,174 @@ func filetimeToUint64(ft windows.Filetime) uint64 {
 	return uint64(ft.HighDateTime)<<32 | uint64(ft.LowDateTime)
 }
 
-func readCodexDaemonWindows(env envscan.Environment, processes []ProcessRecord) (*DaemonPIDRecord, error) {
-	codexHome := resolveCodexHomeDir(env)
+var (
+	codexDaemonRestartTotalBudget = 30 * time.Second
+	codexDaemonVerifyWindow       = 3 * time.Second
+	codexDaemonVerifyInterval     = 150 * time.Millisecond
+)
+
+var cancelReloadIO = kernel32ReloadDLL.NewProc("CancelSynchronousIo")
+
+// 9P 或网络盘的同步读取必须取消对应线程上的 I/O，退出后才能复用该线程。
+func readFileWithContext(ctx context.Context, path string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ctx.Done() == nil {
+		return os.ReadFile(path)
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	thread, err := windows.OpenThread(windows.THREAD_TERMINATE, false, windows.GetCurrentThreadId())
+	if err != nil {
+		return nil, err
+	}
+	defer windows.CloseHandle(thread)
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(stopped)
+		for {
+			cancelReloadIO.Call(uintptr(thread))
+			select {
+			case <-done:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	})
+	data, err := os.ReadFile(path)
+	close(done)
+	if !stop() {
+		<-stopped
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return data, err
+}
+
+// verifyWindowsCodexDaemonProcess 严格核验 Windows 本机目标 PID 确实是存活的 Codex Managed Daemon：
+// 1. 句柄存活且 CreationFiletime 与 expectedFT 精确一致；
+// 2. 通过句柄实时查询绝对镜像路径并确认属于 Codex 二进制；
+// 3. 核验命令行包含 `app-server --managed-daemon`，防止 daemon.pid 指向无关进程被误执行。
+func verifyWindowsCodexDaemonProcess(pid int, expectedFT uint64, processes []ProcessRecord) (string, bool, error) {
+	if pid <= 0 || expectedFT == 0 {
+		return "", false, fmt.Errorf("invalid Windows Codex daemon identity")
+	}
+	client := AffectedRunningClient{DisplayName: "Codex Managed Daemon", PIDs: []int{pid}, DaemonFiletime: expectedFT}
+	verified, err := openVerifiedReloadProcesses(client, false)
+	if err != nil {
+		return "", false, err
+	}
+	defer closeReloadProcesses(verified)
+	if len(verified) == 0 {
+		return "", false, nil
+	}
+	h := verified[0].handle
+	buf := make([]uint16, 1024)
+	size := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err != nil || size == 0 {
+		return "", false, fmt.Errorf("cannot inspect Windows Codex daemon PID %d executable", pid)
+	}
+	exePath := strings.TrimSpace(windows.UTF16ToString(buf[:size]))
+	if !filepath.IsAbs(exePath) || !isCodexBinaryName(filepath.Base(exePath)) {
+		return "", false, nil
+	}
+
+	cmdLine := ""
+	for _, process := range processes {
+		if process.PID == pid && !process.IsWSL && process.CreationFiletime == expectedFT && strings.TrimSpace(process.CmdLine) != "" {
+			cmdLine = process.CmdLine
+			break
+		}
+	}
+	if cmdLine == "" {
+		cmdLine, _, _ = queryWinProcessCmdLine(pid)
+	}
+	if exited, exErr := reloadProcessExited(verified[0]); exErr != nil {
+		return "", false, exErr
+	} else if exited {
+		return "", false, nil
+	}
+	if strings.TrimSpace(cmdLine) == "" {
+		return "", false, fmt.Errorf("cannot inspect Windows Codex daemon PID %d command line", pid)
+	}
+	args := parseReloadCommandLine(cmdLine)
+	if codexReloadSubcommand(args) != "app-server" || !reloadHasArgument(args, "--managed-daemon") {
+		return "", false, nil
+	}
+	return exePath, true, nil
+}
+
+func detectCodexDaemonWindows(req ClientReloadRequest, processes []ProcessRecord) (*DaemonPIDRecord, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	home, err := codexReloadHome(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return readCodexDaemonWindowsCtx(ctx, req.Env, home, processes)
+}
+
+func codexReloadHome(ctx context.Context, req ClientReloadRequest) (string, error) {
+	env := req.Env
+	if env.Kind != envscan.KindWSL {
+		return resolveCodexHomeDir(env), nil
+	}
+	root := wslUNCRootFromHome(env.HomeDir)
+	distro, _, ok := envscan.ToWSLUnixPath(env.HomeDir)
+	if !ok || !strings.EqualFold(distro, env.Distro) || extractWSLUser(env) == "" {
+		return "", fmt.Errorf("invalid WSL home or distribution")
+	}
+	if req.daemonHomeConflict {
+		return "", errors.New(codexHomeConflictMessage)
+	}
+	target := req.daemonHomeDir
+	for _, p := range req.WrittenPaths {
+		if base := filepath.Base(p); base != "config.toml" && base != "auth.json" {
+			continue
+		}
+		d, u, unc := envscan.ToWSLUnixPath(p)
+		if unc {
+			if !strings.EqualFold(d, env.Distro) {
+				return "", fmt.Errorf("Codex configuration belongs to a different WSL distribution")
+			}
+		} else if strings.HasPrefix(p, "/") {
+			u = p
+		} else {
+			return "", fmt.Errorf("cannot determine WSL Codex configuration directory")
+		}
+		dir := filepath.Dir(filepath.Join(root, filepath.FromSlash(u)))
+		if target != "" && target != dir {
+			return "", errors.New(codexHomeConflictMessage)
+		}
+		target = dir
+	}
+	if target != "" {
+		return target, nil
+	}
+	if len(req.WrittenPaths) > 0 {
+		return "", fmt.Errorf("no unambiguous Codex config or auth path; check the target directory")
+	}
+	login := lookupWSLCodexEnv(ctx, env)
+	if login == nil {
+		return "", fmt.Errorf("cannot determine login CODEX_HOME; check WSL environment")
+	}
+	if custom := login["CODEX_HOME"]; custom != "" {
+		if sanitizeWSLExecPath(custom) != custom || strings.Contains(custom, "\\") || filepath.Clean(filepath.FromSlash(custom)) == `\` {
+			return "", fmt.Errorf("invalid WSL CODEX_HOME")
+		}
+		return filepath.Join(root, filepath.FromSlash(custom)), nil
+	}
+	return env.JoinHome(".codex"), nil
+}
+
+func readCodexDaemonWindowsCtx(ctx context.Context, env envscan.Environment, codexHome string, processes []ProcessRecord) (*DaemonPIDRecord, error) {
 	if codexHome == "" {
 		return nil, fmt.Errorf("missing target Codex home")
 	}
-	raw, err := os.ReadFile(filepath.Join(codexHome, "app-server-daemon", "daemon.pid"))
+	raw, err := readFileWithContext(ctx, filepath.Join(codexHome, "app-server-daemon", "daemon.pid"))
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
@@ -415,7 +578,7 @@ func readCodexDaemonWindows(env envscan.Environment, processes []ProcessRecord) 
 				return nil, err
 			}
 			return &DaemonPIDRecord{PID: record.PID, StartedAt: process.StartedAt, Alive: true, IsWSL: true,
-				HomeDir: codexHome, BootID: process.BootID, StartTicks: process.StartTicks, StartText: process.StartText}, nil
+				HomeDir: codexHome, pidRecord: string(raw), ExePath: sanitizeWSLExecPath(process.ExePath), BootID: process.BootID, StartTicks: process.StartTicks, StartText: process.StartText}, nil
 		}
 		return nil, nil
 	}
@@ -423,17 +586,12 @@ func readCodexDaemonWindows(env envscan.Environment, processes []ProcessRecord) 
 	if err != nil || expectedFT == 0 {
 		return nil, fmt.Errorf("invalid Codex daemon creation time")
 	}
-	client := AffectedRunningClient{DisplayName: "Codex Managed Daemon", PIDs: []int{record.PID}, DaemonFiletime: expectedFT}
-	verified, err := openVerifiedReloadProcesses(client, false)
-	if err != nil {
+	exePath, ok, err := verifyWindowsCodexDaemonProcess(record.PID, expectedFT, processes)
+	if err != nil || !ok {
 		return nil, err
 	}
-	defer closeReloadProcesses(verified)
-	if len(verified) == 0 {
-		return nil, nil
-	}
 	return &DaemonPIDRecord{PID: record.PID, StartedAt: parseWindowsFiletimeToTime(expectedFT), RawFiletime: expectedFT,
-		Alive: true, HomeDir: codexHome}, nil
+		Alive: true, HomeDir: codexHome, ExePath: exePath}, nil
 }
 
 func resolveCodexHomeDir(env envscan.Environment) string {
@@ -527,8 +685,32 @@ func executeClientReloadActionOS(client AffectedRunningClient, mode ClientAction
 	}
 }
 
+func withEnvOverride(base []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(base)+1)
+	replaced := false
+	for _, item := range base {
+		if len(item) >= len(prefix) && strings.EqualFold(item[:len(prefix)], prefix) {
+			if !replaced {
+				out = append(out, prefix+value)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, item)
+	}
+	if !replaced {
+		out = append(out, prefix+value)
+	}
+	return out
+}
+
 func restartCodexDaemonWindows(client AffectedRunningClient, env envscan.Environment) ClientReloadActionResult {
-	// 优先调用官方 `codex app-server daemon restart`（优雅等待在途任务收尾并拉起新守护进程，不绑定 KILL_ON_JOB_CLOSE）
+	// 统一单调总超时覆盖环境采样、身份核验、重启执行与落盘验真全流程，杜绝 9P 挂死无超时。
+	// 严守 DEC.md 约束：WSL 与 Windows 守护进程重启均不绑定 KILL_ON_JOB_CLOSE Job Object。
+	ctx, cancel := context.WithTimeout(context.Background(), codexDaemonRestartTotalBudget)
+	defer cancel()
+
 	if client.IsWSLDaemon && env.Kind == envscan.KindWSL {
 		distro := strings.TrimSpace(env.Distro)
 		if distro == "" {
@@ -540,42 +722,68 @@ func restartCodexDaemonWindows(client AffectedRunningClient, env envscan.Environ
 		if len(client.PIDs) != 1 || client.DaemonBootID == "" || client.DaemonStartTicks == 0 {
 			return ClientReloadActionResult{Error: "cannot verify the original WSL daemon identity; re-check processes"}
 		}
-		processes, err := listWSLReloadProcesses(env)
+
+		home := client.DaemonHomeDir
+		if home == "" {
+			return ClientReloadActionResult{Error: "missing selected Codex home; re-check processes"}
+		}
+		login := lookupWSLCodexEnv(ctx, env)
+		if login == nil {
+			return ClientReloadActionResult{Error: "cannot read fresh WSL login environment; restart manually"}
+		}
+		config, err := readFileWithContext(ctx, filepath.Join(home, "config.toml"))
+		if err != nil && !os.IsNotExist(err) {
+			return ClientReloadActionResult{Error: err.Error()}
+		}
+		vars, err := codexDaemonEnv(config, login)
 		if err != nil {
 			return ClientReloadActionResult{Error: err.Error()}
 		}
-		current, err := readCodexDaemonWindows(env, processes)
+		vars["PATH"] = login["PATH"]
+		processes, err := listWSLReloadProcessesCtx(ctx, env)
+		if err != nil {
+			return ClientReloadActionResult{Error: err.Error()}
+		}
+		current, err := readCodexDaemonWindowsCtx(ctx, env, home, processes)
 		if err != nil {
 			return ClientReloadActionResult{Error: err.Error()}
 		}
 		if current == nil || current.PID != client.PIDs[0] || current.BootID != client.DaemonBootID || current.StartTicks != client.DaemonStartTicks {
+			for _, p := range processes {
+				if p.PID == client.PIDs[0] && p.BootID == client.DaemonBootID && p.StartTicks == client.DaemonStartTicks {
+					return ClientReloadActionResult{Error: "cannot verify original Codex daemon; re-check processes"}
+				}
+			}
 			return reloadClientNotRunning(client)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		args := make([]string, 0, 10)
-		args = append(args, "-d", distro)
-		if wslUser := extractWSLUser(env); wslUser != "" {
-			args = append(args, "-u", wslUser)
+
+		_, unixHome, _ := envscan.ToWSLUnixPath(env.HomeDir)
+		script := buildWSLCodexDaemonRestartScript(wslCodexDaemonRestartOptions{
+			EnvVars: vars, Home: unixHome, CodexHome: toWSLUnixCodexHome(env, current.HomeDir), Expected: *current,
+		})
+		deadline, _ := ctx.Deadline()
+		remaining := time.Until(deadline) - 2*time.Second
+		if remaining < time.Second {
+			return ClientReloadActionResult{Error: "insufficient time to restart Codex safely"}
 		}
-		args = append(args, "--", "bash", "-lc", "codex app-server daemon restart")
-		cmd := exec.CommandContext(ctx, "wsl.exe", args...)
-		cmd.Stdin = nil
-		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			detail := strings.TrimSpace(stderr.String())
-			if detail == "" {
-				detail = strings.TrimSpace(stdout.String())
-			}
-			if detail == "" {
-				detail = err.Error()
+		args := []string{"-d", distro, "-u", extractWSLUser(env), "--cd", "/", "-e", "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "/usr/bin/timeout", "-k", "1", fmt.Sprintf("%.3f", remaining.Seconds()), "/bin/sh", "-s"}
+
+		out, err := runWSLCodexDaemonRestart(ctx, script, args...)
+		if err != nil {
+			for key, value := range vars {
+				if key != "PATH" {
+					out = strings.ReplaceAll(out, value, "***")
+				}
 			}
 			return ClientReloadActionResult{
 				Success: false,
-				Error:   detail,
+				Error:   formatCodexDaemonRestartError(out, err),
+			}
+		}
+		if err := verifyCodexDaemonRestarted(ctx, env, *current, nil); err != nil {
+			return ClientReloadActionResult{
+				Success: false,
+				Error:   err.Error(),
 			}
 		}
 		return ClientReloadActionResult{
@@ -584,37 +792,193 @@ func restartCodexDaemonWindows(client AffectedRunningClient, env envscan.Environ
 		}
 	}
 
-	// Windows 本机守护进程：先确认其仍在运行，避免 `daemon restart` 在空闲时额外拉起新常驻进程
+	// Windows 本机守护进程：实时校验目标 PID 确实存活且是 Codex Managed Daemon，
+	// 绝不盲信外部传入的 client.DaemonExePath，防止 daemon.pid 被篡改后误执行无关程序。
 	processes, verifyErr := openVerifiedReloadProcesses(client, false)
 	if verifyErr != nil {
 		return ClientReloadActionResult{Error: verifyErr.Error()}
 	}
 	defer closeReloadProcesses(processes)
 	if len(processes) == 0 {
-		return ClientReloadActionResult{
-			Success:    true,
-			NotRunning: true,
-			Message:    i18n.Tf("t_client_reload_result_not_running", i18n.Args{"name": client.DisplayName}),
-		}
+		return reloadClientNotRunning(client)
+	}
+	prevFT := client.DaemonFiletime
+	if prevFT == 0 {
+		prevFT = client.PIDFiletimes[processes[0].pid]
+	}
+	verifiedExePath, ok, idErr := verifyWindowsCodexDaemonProcess(processes[0].pid, prevFT, nil)
+	if idErr != nil {
+		return ClientReloadActionResult{Error: idErr.Error()}
+	}
+	if !ok {
+		return reloadClientNotRunning(client)
 	}
 
-	spec, _ := FindSpec("codex")
-	codexBin := probeHostWindowsCLI(spec, env)
-	if codexBin != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, codexBin, "app-server", "daemon", "restart")
-		cmd.Stdin = nil
-		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			return ClientReloadActionResult{Error: fmt.Sprintf("Codex daemon restart failed: %v", err)}
-		}
-		return ClientReloadActionResult{Success: true, Message: i18n.T("t_client_reload_result_daemon_restarted")}
+	codexHome := client.DaemonHomeDir
+	if codexHome == "" {
+		return ClientReloadActionResult{Error: "missing selected Codex home; re-check processes"}
 	}
-	return ClientReloadActionResult{Error: "Codex executable could not be found; daemon was not stopped"}
+	current, err := readCodexDaemonWindowsCtx(ctx, env, codexHome, nil)
+	if err != nil {
+		return ClientReloadActionResult{Error: err.Error()}
+	}
+	if current == nil || current.PID != processes[0].pid || current.RawFiletime != prevFT || !strings.EqualFold(current.ExePath, verifiedExePath) {
+		return ClientReloadActionResult{Error: "Codex daemon identity changed; re-check processes"}
+	}
+	cmd := exec.CommandContext(ctx, verifiedExePath, "app-server", "daemon", "restart")
+	cmd.Stdin = nil
+	cmd.Env = withEnvOverride(os.Environ(), "CODEX_HOME", codexHome)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	cmd.WaitDelay = 2 * time.Second
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		combined := strings.TrimSpace(stderr.String())
+		if combined == "" {
+			combined = strings.TrimSpace(stdout.String())
+		}
+		return ClientReloadActionResult{Error: formatCodexDaemonRestartError(combined, fmt.Errorf("Codex daemon restart failed: %w", err))}
+	}
+	prev := DaemonPIDRecord{PID: processes[0].pid, RawFiletime: prevFT, HomeDir: codexHome}
+	if err := verifyCodexDaemonRestarted(ctx, env, prev, &processes[0]); err != nil {
+		return ClientReloadActionResult{
+			Success: false,
+			Error:   err.Error(),
+		}
+	}
+	return ClientReloadActionResult{Success: true, Message: i18n.T("t_client_reload_result_daemon_restarted")}
+}
+
+// verifyCodexDaemonRestarted 严格验证旧守护进程已被替换且新的合法 Codex Managed Daemon 已启动存活；
+// 严禁在旧进程未变、daemon.pid 损坏/未更新或新进程未存活时虚报重启成功。
+func verifyCodexDaemonRestarted(ctx context.Context, env envscan.Environment, prev DaemonPIDRecord, oldWinHandle *verifiedReloadProcess) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	verifyBudget := codexDaemonVerifyWindow
+	if verifyBudget <= 0 {
+		verifyBudget = time.Second
+	}
+	verifyCtx, cancel := context.WithTimeout(ctx, verifyBudget)
+	defer cancel()
+
+	interval := codexDaemonVerifyInterval
+	if interval <= 0 {
+		interval = 100 * time.Millisecond
+	}
+
+	codexHome := strings.TrimSpace(prev.HomeDir)
+	if codexHome == "" {
+		codexHome = resolveCodexHomeDir(env)
+	}
+	pidPath := ""
+	if codexHome != "" {
+		pidPath = filepath.Join(codexHome, "app-server-daemon", "daemon.pid")
+	}
+
+	var lastErr error
+	sawOldStillRunning := false
+	for {
+		replaced, stillOld, err := checkCodexDaemonReplacementOnce(verifyCtx, env, pidPath, prev, oldWinHandle)
+		if replaced {
+			return nil
+		}
+		sawOldStillRunning = stillOld
+		if err != nil && (lastErr == nil || !errors.Is(err, context.DeadlineExceeded)) {
+			lastErr = err
+		}
+
+		select {
+		case <-verifyCtx.Done():
+			if ctx.Err() != nil {
+				return fmt.Errorf("Codex daemon restart verification timed out: %w", ctx.Err())
+			}
+			if sawOldStillRunning {
+				return fmt.Errorf("Codex daemon restart did not replace PID %d", prev.PID)
+			}
+			if lastErr != nil {
+				return fmt.Errorf("Codex daemon did not reach a verified running state: %v", lastErr)
+			}
+			return fmt.Errorf("Codex daemon stopped, but a healthy restarted daemon could not be verified")
+		case <-time.After(interval):
+		}
+	}
+}
+
+func checkCodexDaemonReplacementOnce(ctx context.Context, env envscan.Environment, pidPath string, prev DaemonPIDRecord, oldWinHandle *verifiedReloadProcess) (replaced bool, oldStillRunning bool, err error) {
+	if pidPath == "" {
+		return false, false, fmt.Errorf("missing target Codex home")
+	}
+	raw, readErr := readFileWithContext(ctx, pidPath)
+	if readErr != nil {
+		if os.IsNotExist(readErr) {
+			if env.Kind != envscan.KindWSL && oldWinHandle != nil {
+				if exited, exErr := reloadProcessExited(*oldWinHandle); exErr != nil {
+					return false, false, exErr
+				} else if !exited {
+					return false, true, nil
+				}
+			}
+			return false, false, fmt.Errorf("daemon.pid was not published")
+		}
+		return false, false, readErr
+	}
+	rec, parseErr := parseCodexDaemonPIDFile(raw)
+	if parseErr != nil {
+		return false, false, parseErr
+	}
+
+	if env.Kind == envscan.KindWSL {
+		sameAsOld := rec.PID == prev.PID
+		if sameAsOld && rec.ProcessIdentity != nil {
+			sameAsOld = rec.ProcessIdentity.BootID == prev.BootID && rec.ProcessIdentity.StartTicks == prev.StartTicks
+		}
+		if sameAsOld {
+			return false, true, nil
+		}
+		procs, listErr := listWSLReloadProcessesCtx(ctx, env)
+		if listErr != nil {
+			return false, false, listErr
+		}
+		for _, proc := range procs {
+			if proc.PID == prev.PID && proc.BootID == prev.BootID && proc.StartTicks == prev.StartTicks {
+				return false, true, nil
+			}
+		}
+		live, liveErr := readCodexDaemonWindowsCtx(ctx, env, filepath.Dir(filepath.Dir(pidPath)), procs)
+		if liveErr != nil {
+			return false, false, liveErr
+		}
+		if live == nil || !live.Alive {
+			return false, false, fmt.Errorf("restarted daemon PID %d is not running", rec.PID)
+		}
+		if live.PID == prev.PID && live.BootID == prev.BootID && live.StartTicks == prev.StartTicks {
+			return false, true, nil
+		}
+		return true, false, nil
+	}
+
+	ft, ftErr := strconv.ParseUint(strings.TrimSpace(rec.ProcessStartTime), 10, 64)
+	if ftErr != nil || ft == 0 {
+		return false, false, fmt.Errorf("invalid restarted daemon creation time")
+	}
+	if rec.PID == prev.PID && prev.RawFiletime != 0 && ft == prev.RawFiletime {
+		return false, true, nil
+	}
+	if oldWinHandle != nil {
+		if exited, exErr := reloadProcessExited(*oldWinHandle); exErr != nil {
+			return false, false, exErr
+		} else if !exited {
+			return false, true, nil
+		}
+	}
+	if _, ok, verErr := verifyWindowsCodexDaemonProcess(rec.PID, ft, nil); verErr != nil {
+		return false, false, verErr
+	} else if !ok {
+		return false, false, fmt.Errorf("restarted daemon PID %d is not a verified Codex daemon", rec.PID)
+	}
+	return true, false, nil
 }
 
 func restartVerifiedClientAppWindows(client AffectedRunningClient) ClientReloadActionResult {

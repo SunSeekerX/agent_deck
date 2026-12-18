@@ -18,6 +18,7 @@ type ShellIntegrationPlan struct {
 	Args      []string
 	ExtraEnv  map[string]string
 	TempFiles []string
+	Injected  bool
 }
 
 // PrepareShellIntegration 为交互式 PowerShell / WSL / Bash 会话生成零污染会话级 OSC 133 Shell Integration 方案：
@@ -44,6 +45,7 @@ func PrepareShellIntegration(shellFamily string, isWSL bool, program string, arg
 		plan.ExtraEnv = map[string]string{
 			"AGENT_DECK_SHELL_INTEGRATION": "1",
 		}
+		plan.Injected = true
 		return plan
 	}
 
@@ -71,6 +73,7 @@ func PrepareShellIntegration(shellFamily string, isWSL bool, program string, arg
 			"AGENT_DECK_SHELL_INTEGRATION": "1",
 		}
 		plan.TempFiles = []string{scriptPath}
+		plan.Injected = true
 		return plan
 
 	case "bash":
@@ -87,6 +90,7 @@ func PrepareShellIntegration(shellFamily string, isWSL bool, program string, arg
 			"AGENT_DECK_SHELL_INTEGRATION": "1",
 		}
 		plan.TempFiles = []string{scriptPath}
+		plan.Injected = true
 		return plan
 	}
 
@@ -268,16 +272,164 @@ func ensureIdempotentInitScript(tempDir, filename, content string) (string, erro
 		if existing, rerr := os.ReadFile(target); rerr == nil && sha256.Sum256(existing) == wantSum {
 			return target, nil
 		}
+		// Windows 杀软/索引器短时以共享读打开 target 时 MoveFileExW 可能报共享冲突，回退原地覆盖修复。
+		if werr := os.WriteFile(target, wantBytes, 0o644); werr == nil {
+			return target, nil
+		}
 		return "", err
 	}
 	return target, nil
 }
 
 // powershellShellInitScript 保持纯 ASCII 编码，确保在 Windows PowerShell 5.1 与 PowerShell 7+ 下均无 BOM/编码兼容隐患。
-const powershellShellInitScript = `# AgentDeck session-scoped OSC 133 + OSC 9;9 Shell Integration (non-invasive)
+const powershellShellInitScript = `# AgentDeck session-scoped OSC 133 + OSC 633;E + OSC 9;9 Shell Integration (non-invasive)
 if (-not $global:__AgentDeckShellIntegrationLoaded) {
     $global:__AgentDeckShellIntegrationLoaded = $true
     $global:__AgentDeckHasExecuted = $false
+    $global:__AgentDeckHistSeeded = $true
+    $global:__AgentDeckHistSeedCmds = $null
+    $global:__AgentDeckHistOrigKeys = $null
+    $global:__AgentDeckRemembered = $null
+    $global:__AgentDeckSeeding = $false
+
+    function global:__AgentDeckEscapeOsc633([string]$s) {
+        if ([string]::IsNullOrEmpty($s)) { return "" }
+        $sb = [System.Text.StringBuilder]::new($s.Length)
+        for ($i = 0; $i -lt $s.Length; $i++) {
+            $ch = $s[$i]
+            $code = [int]$ch
+            if ($ch -eq '\') {
+                [void]$sb.Append('\\')
+            } elseif ($ch -eq ';') {
+                [void]$sb.Append('\x3b')
+            } elseif ($code -lt 32 -or $code -eq 127) {
+                [void]$sb.AppendFormat('\x{0:x2}', $code)
+            } else {
+                [void]$sb.Append($ch)
+            }
+        }
+        return $sb.ToString()
+    }
+
+    # Keep PSReadLine responsible for native locking, shared history and save policy.
+    $global:__AgentDeckHistoryFilter = [Func[string,object]]{
+        param([string]$line)
+        if ($global:__AgentDeckSeeding) { return [Microsoft.PowerShell.AddToHistoryOption]::MemoryOnly }
+        if ([string]::IsNullOrWhiteSpace($line) -or [char]::IsWhiteSpace($line[0])) {
+            return [Microsoft.PowerShell.AddToHistoryOption]::SkipAdding
+        }
+        $decision = [Microsoft.PowerShell.AddToHistoryOption]::MemoryAndFile
+        if ($null -ne $global:__AgentDeckPriorHandler) {
+            try { $decision = $global:__AgentDeckPriorHandler.Invoke($line) }
+            catch { return [Microsoft.PowerShell.AddToHistoryOption]::SkipAdding }
+        }
+        if ($null -ne $decision -and $decision.ToString() -in @('True','MemoryAndFile','2')) {
+            $global:__AgentDeckRemembered = $line
+        }
+        return $decision
+    }
+    $global:__AgentDeckExitHook = $false
+    function global:__AgentDeckWrapHistory {
+        try {
+            $options = Get-PSReadLineOption -ErrorAction Stop
+            $current = $options.AddToHistoryHandler
+            if (-not $global:__AgentDeckExitHook -and $options.HistorySaveStyle.ToString() -eq 'SaveAtExit') {
+                # An explicit exit under ConPTY may not trigger the console-close event.
+                $null = Register-EngineEvent -SourceIdentifier PowerShell.Exiting -SupportEvent -Action {
+                    if ((Get-PSReadLineOption).HistorySaveStyle.ToString() -eq 'SaveAtExit') {
+                        Set-PSReadLineOption -HistorySaveStyle SaveIncrementally -AddToHistoryHandler { [Microsoft.PowerShell.AddToHistoryOption]::MemoryOnly } -ErrorAction Stop
+                        [Microsoft.PowerShell.PSConsoleReadLine]::AddToHistory('# AgentDeck')
+                    }
+                } -ErrorAction Stop
+                $global:__AgentDeckExitHook = $true
+            }
+            if ($current -ne $global:__AgentDeckHistoryFilter) {
+                $global:__AgentDeckPriorHandler = $current
+                Set-PSReadLineOption -AddToHistoryHandler $global:__AgentDeckHistoryFilter -ErrorAction Stop
+            }
+        } catch {}
+    }
+
+    $global:__AgentDeckApplyHistSeed = {
+        if ($global:__AgentDeckHistSeeded) { return }
+        $global:__AgentDeckHistSeeded = $true
+        try {
+            if ($null -ne $global:__AgentDeckHistOrigKeys) {
+                foreach ($__k in @($global:__AgentDeckHistOrigKeys.Keys)) {
+                    $__fn = $global:__AgentDeckHistOrigKeys[$__k]
+                    try { Set-PSReadLineKeyHandler -Chord $__k -Function $__fn -ErrorAction SilentlyContinue } catch {}
+                }
+                $global:__AgentDeckHistOrigKeys = $null
+            }
+            $__cmds = $global:__AgentDeckHistSeedCmds
+            $global:__AgentDeckHistSeedCmds = $null
+            if ($null -eq $__cmds -or $__cmds.Count -eq 0) { return }
+            if ((Get-PSReadLineOption).AddToHistoryHandler -ne $global:__AgentDeckHistoryFilter) { return }
+            $global:__AgentDeckSeeding = $true
+            foreach ($__c in $__cmds) {
+                [Microsoft.PowerShell.PSConsoleReadLine]::AddToHistory($__c)
+            }
+        } catch {} finally { $global:__AgentDeckSeeding = $false }
+    }
+
+    $__ad_seedPath = $env:AGENT_DECK_HIST_SEED
+    if (-not [string]::IsNullOrWhiteSpace($__ad_seedPath)) {
+        Remove-Item Env:\AGENT_DECK_HIST_SEED -ErrorAction SilentlyContinue
+        if ($__ad_seedPath -match '[\\/]hist_seeds[\\/]hist_seed_[a-zA-Z0-9_-]+_[a-f0-9]{32}\.txt$' -and (Test-Path -LiteralPath $__ad_seedPath -PathType Leaf)) {
+            try {
+                $__ad_rawLines = [System.IO.File]::ReadAllLines($__ad_seedPath, [System.Text.Encoding]::UTF8)
+                $__ad_list = [System.Collections.Generic.List[string]]::new()
+                foreach ($__ad_b64 in $__ad_rawLines) {
+                    if ([string]::IsNullOrWhiteSpace($__ad_b64)) { continue }
+                    try {
+                        $__ad_cmd = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($__ad_b64.Trim()))
+                        if (-not [string]::IsNullOrWhiteSpace($__ad_cmd)) {
+                            [void]$__ad_list.Add($__ad_cmd)
+                        }
+                    } catch {}
+                }
+                if ($__ad_list.Count -gt 0) {
+                    $global:__AgentDeckHistSeedCmds = $__ad_list
+                    $global:__AgentDeckHistSeeded = $false
+                    if (Get-Command Get-PSReadLineKeyHandler -ErrorAction SilentlyContinue) {
+                        $__boundMap = @{}
+                        foreach ($__h in (Get-PSReadLineKeyHandler -Bound -ErrorAction SilentlyContinue)) {
+                            if (-not [string]::IsNullOrEmpty($__h.Key)) {
+                                $__boundMap[$__h.Key.ToLowerInvariant()] = $__h.Function
+                            }
+                        }
+                        $__origMap = @{}
+                        foreach ($__chord in @('UpArrow', 'Ctrl+r', 'F8', 'Shift+F8')) {
+                            $__curFn = $__boundMap[$__chord.ToLowerInvariant()]
+                            if ($__curFn -in @('PreviousHistory', 'HistorySearchBackward', 'ReverseSearchHistory', 'HistorySearchForward', 'ForwardSearchHistory')) {
+                                $__origMap[$__chord] = $__curFn
+                                $__wrapper = & {
+                                    param($__targetFn)
+                                    {
+                                        param($key, $arg)
+                                        & $global:__AgentDeckApplyHistSeed
+                                        switch ($__targetFn) {
+                                            'PreviousHistory' { [Microsoft.PowerShell.PSConsoleReadLine]::PreviousHistory($key, $arg) }
+                                            'HistorySearchBackward' { [Microsoft.PowerShell.PSConsoleReadLine]::HistorySearchBackward($key, $arg) }
+                                            'ReverseSearchHistory' { [Microsoft.PowerShell.PSConsoleReadLine]::ReverseSearchHistory($key, $arg) }
+                                            'HistorySearchForward' { [Microsoft.PowerShell.PSConsoleReadLine]::HistorySearchForward($key, $arg) }
+                                            'ForwardSearchHistory' { [Microsoft.PowerShell.PSConsoleReadLine]::ForwardSearchHistory($key, $arg) }
+                                        }
+                                    }.GetNewClosure()
+                                } $__curFn
+                                try { Set-PSReadLineKeyHandler -Chord $__chord -ScriptBlock $__wrapper -ErrorAction SilentlyContinue } catch {}
+                            }
+                        }
+                        if ($__origMap.Count -gt 0) {
+                            $global:__AgentDeckHistOrigKeys = $__origMap
+                        }
+                    }
+                }
+            } catch {}
+            Remove-Item -LiteralPath $__ad_seedPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     if (Test-Path Function:\prompt) {
         $global:__AgentDeckOrigPrompt = (Get-Item Function:\prompt).ScriptBlock
     } else {
@@ -305,6 +457,7 @@ if (-not $global:__AgentDeckShellIntegrationLoaded) {
             [Console]::Write("${__ad_esc}]133;D;${__ad_code}${__ad_bel}")
         } else {
             $global:__AgentDeckHasExecuted = $true
+            [Console]::Write("${__ad_esc}]633;P;HasExplicitCmd=1${__ad_bel}")
             [Console]::Write("${__ad_esc}]133;D${__ad_bel}")
         }
 
@@ -332,7 +485,38 @@ if (-not $global:__AgentDeckShellIntegrationLoaded) {
     if (Test-Path Function:\PSConsoleHostReadLine) {
         $global:__AgentDeckOrigReadLine = (Get-Item Function:\PSConsoleHostReadLine).ScriptBlock
         function global:PSConsoleHostReadLine {
+            __AgentDeckWrapHistory
+            $global:__AgentDeckRemembered = $null
             $__ad_line = & $global:__AgentDeckOrigReadLine
+            $__ad_allowed = $false
+            try {
+                $__ad_allowed = $global:__AgentDeckRemembered -ceq $__ad_line -and (Get-PSReadLineOption).HistorySaveStyle.ToString() -ne 'SaveNothing'
+            } catch {}
+            $global:__AgentDeckRemembered = $null
+            if (-not $global:__AgentDeckHistSeeded) {
+                & $global:__AgentDeckApplyHistSeed
+                if ($__ad_allowed) {
+                    try {
+                        $global:__AgentDeckSeeding = $true
+                        [Microsoft.PowerShell.PSConsoleReadLine]::AddToHistory($__ad_line)
+                    } catch {} finally { $global:__AgentDeckSeeding = $false }
+                }
+            }
+            $__ad_emitted = $false
+            if ($__ad_allowed -and -not [string]::IsNullOrWhiteSpace($__ad_line)) {
+                try {
+                    if ([System.Text.Encoding]::UTF8.GetByteCount($__ad_line) -le 4096) {
+                        $__ad_escaped = __AgentDeckEscapeOsc633 $__ad_line
+                        if ([System.Text.Encoding]::UTF8.GetByteCount($__ad_escaped) -le 12288) {
+                            [Console]::Write("$([char]27)]633;E;${__ad_escaped}$([char]7)")
+                            $__ad_emitted = $true
+                        }
+                    }
+                } catch {}
+            }
+            if (-not $__ad_emitted) {
+                [Console]::Write("$([char]27)]633;E;$([char]7)")
+            }
             [Console]::Write("$([char]27)]133;C$([char]7)")
             return $__ad_line
         }
@@ -340,7 +524,7 @@ if (-not $global:__AgentDeckShellIntegrationLoaded) {
 }
 `
 
-const bashShellInitScript = `# AgentDeck session-scoped OSC 133 + OSC 7 Shell Integration (non-invasive)
+const bashShellInitScript = `# AgentDeck session-scoped OSC 133 + OSC 633;E + OSC 7 Shell Integration (non-invasive)
 if [ -r /etc/profile ]; then
   . /etc/profile
 fi
@@ -357,6 +541,66 @@ fi
 if [ -z "${__AGENTDECK_SI_LOADED:-}" ]; then
   __AGENTDECK_SI_LOADED=1
   __AGENTDECK_SI_HAS_EXEC=0
+  __AGENTDECK_LAST_HLINE=""
+
+  __agentdeck_emit_633e() {
+    local __ad_s="$1"
+    local __ad_blen
+    if [ -z "${__ad_s}" ]; then
+      printf '\033]633;E;\007'
+      return 0
+    fi
+    case "${__ad_s}" in
+      ' '*|$'\t'*)
+        printf '\033]633;E;\007'
+        return 0
+        ;;
+    esac
+    local LC_ALL=C
+    __ad_blen="${#__ad_s}"
+    if [ "${__ad_blen}" -gt 4096 ]; then
+      printf '\033]633;E;\007'
+      return 0
+    fi
+    __ad_s="${__ad_s//\\/\\\\}"
+    __ad_s="${__ad_s//;/\\x3b}"
+    __ad_s="${__ad_s//$'\n'/\\x0a}"
+    __ad_s="${__ad_s//$'\r'/\\x0d}"
+    if [ "${#__ad_s}" -gt 12288 ]; then
+      printf '\033]633;E;\007'
+      return 0
+    fi
+    printf '\033]633;E;%s\007' "${__ad_s}"
+  }
+
+  __agentdeck_seed_history_once() {
+    if [ -n "${AGENT_DECK_HIST_SEED:-}" ]; then
+      local __ad_seed="${AGENT_DECK_HIST_SEED}"
+      unset AGENT_DECK_HIST_SEED
+      if [[ "${__ad_seed}" == */hist_seeds/hist_seed_*_????????????????????????????????.txt && -f "${__ad_seed}" && ! -L "${__ad_seed}" && -r "${__ad_seed}" ]]; then
+        builtin history -r "${__ad_seed}" 2>/dev/null || true
+        command rm -f -- "${__ad_seed}" 2>/dev/null || true
+      fi
+    fi
+  }
+
+  __agentdeck_preexec() {
+    local __ad_hline __ad_hcmd
+    __ad_hline="$(HISTTIMEFORMAT='' builtin history 1 2>/dev/null || true)"
+    if [[ -n "$__ad_hline" && "$__ad_hline" != "$__AGENTDECK_LAST_HLINE" ]]; then
+      __ad_hcmd="${__ad_hline#"${__ad_hline%%[![:space:]]*}"}"
+      __ad_hcmd="${__ad_hcmd#"${__ad_hcmd%%[[:space:]]*}"}"
+      case "$__ad_hcmd" in
+        '  '*) __ad_hcmd="${__ad_hcmd#  }" ;;
+        '* '*) __ad_hcmd="${__ad_hcmd#\* }" ;;
+        *) __ad_hcmd="" ;;
+      esac
+      __agentdeck_emit_633e "$__ad_hcmd"
+    else
+      printf '\033]633;E;\007'
+    fi
+    printf '\033]133;C\007'
+  }
 
   __agentdeck_precmd() {
     local __ad_rc=$?
@@ -364,6 +608,8 @@ if [ -z "${__AGENTDECK_SI_LOADED:-}" ]; then
       printf '\033]133;D;%s\007' "${__ad_rc}"
     else
       __AGENTDECK_SI_HAS_EXEC=1
+      __agentdeck_seed_history_once
+      printf '\033]633;P;HasExplicitCmd=1\007'
       printf '\033]133;D\007'
     fi
     local __ad_pwd="${PWD// /%20}"
@@ -372,13 +618,18 @@ if [ -z "${__AGENTDECK_SI_LOADED:-}" ]; then
   }
 
   __agentdeck_wrap_ps1() {
+    __AGENTDECK_LAST_HLINE="$(HISTTIMEFORMAT='' builtin history 1 2>/dev/null || true)"
     case "${PS1:-}" in
       *'133;A'*) ;;
       *) PS1="\[\e]133;A\a\]${PS1}\[\e]133;B\a\]" ;;
     esac
   }
 
-  PS0=$'\033]133;C\007'
+  if shopt -q promptvars; then
+    PS0='$( __agentdeck_preexec )'"${PS0:-}"
+  else
+    PS0=$'\033]633;E;\007\033]133;C\007'"${PS0:-}"
+  fi
 
   if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
     PROMPT_COMMAND=(__agentdeck_precmd "${PROMPT_COMMAND[@]}" __agentdeck_wrap_ps1)
@@ -413,12 +664,73 @@ fi
 if [ -z "${__AGENTDECK_SI_LOADED:-}" ]; then
   __AGENTDECK_SI_LOADED=1
   __AGENTDECK_SI_HAS_EXEC=0
+  __AGENTDECK_LAST_HLINE=""
+  __agentdeck_emit_633e() {
+    local __ad_s="$1"
+    local __ad_blen
+    if [ -z "${__ad_s}" ]; then
+      printf '\033]633;E;\007'
+      return 0
+    fi
+    case "${__ad_s}" in
+      ' '*|$'\t'*)
+        printf '\033]633;E;\007'
+        return 0
+        ;;
+    esac
+    local LC_ALL=C
+    __ad_blen="${#__ad_s}"
+    if [ "${__ad_blen}" -gt 4096 ]; then
+      printf '\033]633;E;\007'
+      return 0
+    fi
+    __ad_s="${__ad_s//\\/\\\\}"
+    __ad_s="${__ad_s//;/\\x3b}"
+    __ad_s="${__ad_s//$'\n'/\\x0a}"
+    __ad_s="${__ad_s//$'\r'/\\x0d}"
+    if [ "${#__ad_s}" -gt 12288 ]; then
+      printf '\033]633;E;\007'
+      return 0
+    fi
+    printf '\033]633;E;%s\007' "${__ad_s}"
+  }
+  __agentdeck_seed_history_once() {
+    if [ -n "${AGENT_DECK_HIST_SEED:-}" ]; then
+      local __ad_seed="${AGENT_DECK_HIST_SEED}"
+      unset AGENT_DECK_HIST_SEED
+      if [[ "${__ad_seed}" == */hist_seeds/hist_seed_*_????????????????????????????????.txt && -f "${__ad_seed}" && ! -L "${__ad_seed}" && -r "${__ad_seed}" ]]; then
+        builtin history -r "${__ad_seed}" 2>/dev/null || true
+        command rm -f -- "${__ad_seed}" 2>/dev/null || true
+      fi
+    fi
+  }
+
+  __agentdeck_preexec() {
+    local __ad_hline __ad_hcmd
+    __ad_hline="$(HISTTIMEFORMAT='' builtin history 1 2>/dev/null || true)"
+    if [[ -n "$__ad_hline" && "$__ad_hline" != "$__AGENTDECK_LAST_HLINE" ]]; then
+      __ad_hcmd="${__ad_hline#"${__ad_hline%%[![:space:]]*}"}"
+      __ad_hcmd="${__ad_hcmd#"${__ad_hcmd%%[[:space:]]*}"}"
+      case "$__ad_hcmd" in
+        '  '*) __ad_hcmd="${__ad_hcmd#  }" ;;
+        '* '*) __ad_hcmd="${__ad_hcmd#\* }" ;;
+        *) __ad_hcmd="" ;;
+      esac
+      __agentdeck_emit_633e "$__ad_hcmd"
+    else
+      printf '\033]633;E;\007'
+    fi
+    printf '\033]133;C\007'
+  }
+
   __agentdeck_precmd() {
     local __ad_rc=$?
     if [ "${__AGENTDECK_SI_HAS_EXEC}" = "1" ]; then
       printf '\033]133;D;%s\007' "${__ad_rc}"
     else
       __AGENTDECK_SI_HAS_EXEC=1
+      __agentdeck_seed_history_once
+      printf '\033]633;P;HasExplicitCmd=1\007'
       printf '\033]133;D\007'
     fi
     local __ad_pwd="${PWD// /%20}"
@@ -426,12 +738,17 @@ if [ -z "${__AGENTDECK_SI_LOADED:-}" ]; then
     return "${__ad_rc}"
   }
   __agentdeck_wrap_ps1() {
+    __AGENTDECK_LAST_HLINE="$(HISTTIMEFORMAT='' builtin history 1 2>/dev/null || true)"
     case "${PS1:-}" in
       *'133;A'*) ;;
       *) PS1="\[\e]133;A\a\]${PS1}\[\e]133;B\a\]" ;;
     esac
   }
-  PS0=$'\033]133;C\007'
+  if shopt -q promptvars; then
+    PS0='$( __agentdeck_preexec )'"${PS0:-}"
+  else
+    PS0=$'\033]633;E;\007\033]133;C\007'"${PS0:-}"
+  fi
   if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
     PROMPT_COMMAND=(__agentdeck_precmd "${PROMPT_COMMAND[@]}" __agentdeck_wrap_ps1)
   elif [ -n "${PROMPT_COMMAND:-}" ]; then
@@ -478,6 +795,28 @@ if [ -z "${__AGENTDECK_SI_LOADED:-}" ]; then
       printf '\033]133;D;%s\007' "${__ad_rc}"
     else
       __AGENTDECK_SI_HAS_EXEC=1
+      if [ -n "${AGENT_DECK_HIST_SEED:-}" ]; then
+        local __ad_seed="${AGENT_DECK_HIST_SEED}"
+        unset AGENT_DECK_HIST_SEED
+        if [[ "${__ad_seed}" == */hist_seeds/hist_seed_*_????????????????????????????????.txt && -f "${__ad_seed}" && ! -L "${__ad_seed}" && -r "${__ad_seed}" ]]; then
+          if [[ ! -o append_history && ! -o inc_append_history && ! -o inc_append_history_time && ! -o share_history ]]; then
+            setopt APPEND_HISTORY
+          fi
+          local __ad_ztmp="${__ad_seed}.zsh"
+          local __ad_l
+          if fc -p "${__ad_ztmp}" 1000 1000 2>/dev/null; then
+            while IFS= read -r __ad_l || [ -n "${__ad_l}" ]; do
+              [ -n "${__ad_l}" ] && print -rs -- "${__ad_l}"
+            done < "${__ad_seed}"
+            fc -W "${__ad_ztmp}" 2>/dev/null || true
+            fc -P 2>/dev/null || true
+            fc -R "${__ad_ztmp}" 2>/dev/null || true
+            command rm -f -- "${__ad_ztmp}" 2>/dev/null || true
+          fi
+          command rm -f -- "${__ad_seed}" 2>/dev/null || true
+        fi
+      fi
+      printf '\033]633;P;HasExplicitCmd=1\007'
       printf '\033]133;D\007'
     fi
     printf '\033]7;file://%s%s\007' "${HOST:-localhost}" "${PWD// /%20}"
@@ -487,6 +826,21 @@ if [ -z "${__AGENTDECK_SI_LOADED:-}" ]; then
     esac
   }
   __agentdeck_preexec() {
+    setopt localoptions nomultibyte 2>/dev/null || true
+    local __ad_s="$1"
+    if [ -n "${__ad_s}" ] && [ "${#__ad_s}" -le 4096 ] && [[ "${__ad_s}" != [[:space:]]* ]]; then
+      __ad_s="${__ad_s//\\/\\\\}"
+      __ad_s="${__ad_s//;/\\x3b}"
+      __ad_s="${__ad_s//$'\n'/\\x0a}"
+      __ad_s="${__ad_s//$'\r'/\\x0d}"
+      if [ "${#__ad_s}" -le 12288 ]; then
+        printf '\033]633;E;%s\007' "${__ad_s}"
+      else
+        printf '\033]633;E;\007'
+      fi
+    else
+      printf '\033]633;E;\007'
+    fi
     printf '\033]133;C\007'
   }
   add-zsh-hook precmd __agentdeck_precmd 2>/dev/null || true

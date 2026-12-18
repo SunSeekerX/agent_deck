@@ -25,10 +25,11 @@ const (
 	canvasZoneGapX     = float32(84)
 	canvasZoneGapY     = float32(84)
 	canvasStackStripH  = float32(34)
-	canvasTermDefaultW = float32(580)
-	canvasTermDefaultH = float32(360)
-	canvasCullMarginPx = float32(140)
-	canvasSaveDebounce = 450 * time.Millisecond
+	canvasTermDefaultW    = float32(580)
+	canvasTermDefaultH    = float32(360)
+	canvasCullMarginPx    = float32(140)
+	canvasSpatialCellSize = float32(1024)
+	canvasSaveDebounce    = 450 * time.Millisecond
 )
 
 func canvasZoneColors(p uikit.Palette, tag string) (accent mygostyle.Color, soft mygostyle.Color) {
@@ -77,14 +78,38 @@ func (m *Module) canvasPoseSignal() *ui.Signal[uint64] {
 	return m.codeWS.CanvasPoseRev
 }
 
+func (m *Module) canvasGeomSignal() *ui.Signal[uint64] {
+	if m.codeWS.CanvasGeomRev == nil {
+		m.codeWS.CanvasGeomRev = ui.NewSignal[uint64](0)
+	}
+	return m.codeWS.CanvasGeomRev
+}
+
+func (m *Module) canvasZoomedOutSignal() *ui.Signal[bool] {
+	if m.codeWS.CanvasZoomedOut == nil {
+		m.codeWS.CanvasZoomedOut = ui.NewSignal(clampCanvasZoom(m.codeWS.Data.Canvas.Zoom) < 0.42)
+	}
+	return m.codeWS.CanvasZoomedOut
+}
+
 func (m *Module) bumpCanvasPose() {
 	sig := m.canvasPoseSignal()
 	sig.Set(sig.Peek() + 1)
+	zSig := m.canvasZoomedOutSignal()
+	if next := clampCanvasZoom(m.codeWS.Data.Canvas.Zoom) < 0.42; zSig.Peek() != next {
+		zSig.Set(next)
+	}
 	uikit.MarkScopedUpdate()
 }
 
-func (m *Module) markCanvasDirty() {
+func (m *Module) bumpCanvasGeom() {
+	sig := m.canvasGeomSignal()
+	sig.Set(sig.Peek() + 1)
+	m.invalidateCanvasIndex()
 	m.bumpCanvasPose()
+}
+
+func (m *Module) scheduleCanvasDebouncedSave() {
 	if !m.writable() || m.isDemo() {
 		return
 	}
@@ -92,6 +117,562 @@ func (m *Module) markCanvasDirty() {
 	m.codeWS.CanvasDirty = true
 	m.codeWS.CanvasSaveDue = due
 	m.canvasSaveDueNano.Store(due.UnixNano())
+}
+
+func (m *Module) markCanvasDirty() {
+	m.bumpCanvasPose()
+	m.scheduleCanvasDebouncedSave()
+}
+
+func (m *Module) markCanvasGeomDirty() {
+	m.bumpCanvasGeom()
+	m.scheduleCanvasDebouncedSave()
+}
+
+type canvasGridCell struct {
+	x, y int32
+}
+
+type canvasStackIndexEntry struct {
+	key       string
+	memberIdx []int
+	maxZ      int
+	minX      float32
+	minY      float32
+	maxX      float32
+	maxY      float32
+}
+
+type canvasIndexCache struct {
+	valid       bool
+	uiRev       uint64
+	canvasRev   uint64
+	geomRev     uint64
+	stackStyle  codews.StackStyle
+	zoneLen     int
+	winLen      int
+	firstZoneID string
+	lastZoneID  string
+	firstWinID  string
+	lastWinID   string
+
+	zoneByFolder map[string]int
+	winByID      map[string]int
+	stacksByKey  map[string]*canvasStackIndexEntry
+	stackKeys    []string
+	freeWinIdx   []int
+	freeWinIDs   []string
+
+	zoneGrid        map[canvasGridCell][]int
+	zoneOversized   []int
+	stackGrid       map[canvasGridCell][]int
+	stackOversized  []int
+	freeGrid        map[canvasGridCell][]int
+	freeOversized   []int
+
+	boundsMinX float32
+	boundsMinY float32
+	boundsMaxX float32
+	boundsMaxY float32
+
+	sessByID      map[string]*embeddedTermSession
+	sessLen       int
+	sessFirst     *embeddedTermSession
+	sessLast      *embeddedTermSession
+
+	queryMark uint32
+	seenMark  []uint32
+	ordScratch []int
+}
+
+func (m *Module) invalidateCanvasIndex() {
+	m.codeWS.canvasIdx.valid = false
+}
+
+func canvasCellCoord(v float32) int32 {
+	return int32(math.Floor(float64(v / canvasSpatialCellSize)))
+}
+
+func insertCanvasGridBox(grid map[canvasGridCell][]int, oversized *[]int, ord int, minX, minY, maxX, maxY float32) {
+	gx0 := canvasCellCoord(minX)
+	gx1 := canvasCellCoord(maxX)
+	gy0 := canvasCellCoord(minY)
+	gy1 := canvasCellCoord(maxY)
+	if gx1-gx0 > 32 || gy1-gy0 > 32 {
+		*oversized = append(*oversized, ord)
+		return
+	}
+	for gy := gy0; gy <= gy1; gy++ {
+		for gx := gx0; gx <= gx1; gx++ {
+			cell := canvasGridCell{x: gx, y: gy}
+			grid[cell] = append(grid[cell], ord)
+		}
+	}
+}
+
+func (m *Module) ensureCanvasSessionLookup() map[string]*embeddedTermSession {
+	idx := &m.codeWS.canvasIdx
+	sessions := m.term.Sessions
+	var first, last *embeddedTermSession
+	if len(sessions) > 0 {
+		first = sessions[0]
+		last = sessions[len(sessions)-1]
+	}
+	if idx.sessByID != nil && idx.sessLen == len(sessions) && idx.sessFirst == first && idx.sessLast == last {
+		return idx.sessByID
+	}
+	if idx.sessByID == nil {
+		idx.sessByID = make(map[string]*embeddedTermSession, len(sessions))
+	} else {
+		clear(idx.sessByID)
+	}
+	for _, s := range sessions {
+		if s != nil && s.ID != "" {
+			idx.sessByID[s.ID] = s
+		}
+	}
+	idx.sessLen = len(sessions)
+	idx.sessFirst = first
+	idx.sessLast = last
+	return idx.sessByID
+}
+
+func (m *Module) ensureCanvasIndex() *canvasIndexCache {
+	cv := &m.codeWS.Data.Canvas
+	idx := &m.codeWS.canvasIdx
+	uiRev := uikit.UIRev().Peek()
+	cRev := m.canvasRev.Peek()
+	gRev := uint64(0)
+	if m.codeWS.CanvasGeomRev != nil {
+		gRev = m.codeWS.CanvasGeomRev.Peek()
+	}
+	st := m.effectiveStackStyle()
+	zLen := len(cv.Zones)
+	wLen := len(cv.Windows)
+	var firstZ, lastZ, firstW, lastW string
+	if zLen > 0 {
+		firstZ = cv.Zones[0].FolderID
+		lastZ = cv.Zones[zLen-1].FolderID
+	}
+	if wLen > 0 {
+		firstW = cv.Windows[0].ID
+		lastW = cv.Windows[wLen-1].ID
+	}
+	if idx.valid &&
+		idx.uiRev == uiRev &&
+		idx.canvasRev == cRev &&
+		idx.geomRev == gRev &&
+		idx.stackStyle == st &&
+		idx.zoneLen == zLen &&
+		idx.winLen == wLen &&
+		idx.firstZoneID == firstZ &&
+		idx.lastZoneID == lastZ &&
+		idx.firstWinID == firstW &&
+		idx.lastWinID == lastW {
+		return idx
+	}
+
+	idx.valid = true
+	idx.uiRev = uiRev
+	idx.canvasRev = cRev
+	idx.geomRev = gRev
+	idx.stackStyle = st
+	idx.zoneLen = zLen
+	idx.winLen = wLen
+	idx.firstZoneID = firstZ
+	idx.lastZoneID = lastZ
+	idx.firstWinID = firstW
+	idx.lastWinID = lastW
+
+	if idx.zoneByFolder == nil {
+		idx.zoneByFolder = make(map[string]int, zLen)
+	} else {
+		clear(idx.zoneByFolder)
+	}
+	if idx.winByID == nil {
+		idx.winByID = make(map[string]int, wLen)
+	} else {
+		clear(idx.winByID)
+	}
+	if idx.stacksByKey == nil {
+		idx.stacksByKey = make(map[string]*canvasStackIndexEntry)
+	} else {
+		clear(idx.stacksByKey)
+	}
+	if idx.zoneGrid == nil {
+		idx.zoneGrid = make(map[canvasGridCell][]int, zLen)
+	} else {
+		clear(idx.zoneGrid)
+	}
+	if idx.stackGrid == nil {
+		idx.stackGrid = make(map[canvasGridCell][]int)
+	} else {
+		clear(idx.stackGrid)
+	}
+	if idx.freeGrid == nil {
+		idx.freeGrid = make(map[canvasGridCell][]int, wLen)
+	} else {
+		clear(idx.freeGrid)
+	}
+	idx.stackKeys = idx.stackKeys[:0]
+	idx.freeWinIdx = idx.freeWinIdx[:0]
+	idx.freeWinIDs = idx.freeWinIDs[:0]
+	idx.zoneOversized = idx.zoneOversized[:0]
+	idx.stackOversized = idx.stackOversized[:0]
+	idx.freeOversized = idx.freeOversized[:0]
+
+	minX, minY := float32(0), float32(0)
+	maxX, maxY := float32(2400), float32(1300)
+
+	for zi := range cv.Zones {
+		z := &cv.Zones[zi]
+		idx.zoneByFolder[z.FolderID] = zi
+		insertCanvasGridBox(idx.zoneGrid, &idx.zoneOversized, zi, z.X, z.Y, z.X+z.W, z.Y+z.H)
+		if z.X < minX {
+			minX = z.X
+		}
+		if z.Y < minY {
+			minY = z.Y
+		}
+		if z.X+z.W > maxX {
+			maxX = z.X + z.W
+		}
+		if z.Y+z.H > maxY {
+			maxY = z.Y + z.H
+		}
+	}
+
+	for wi := range cv.Windows {
+		w := &cv.Windows[wi]
+		idx.winByID[w.ID] = wi
+		if w.X < minX {
+			minX = w.X
+		}
+		if w.Y < minY {
+			minY = w.Y
+		}
+		if w.X+w.W > maxX {
+			maxX = w.X + w.W
+		}
+		if w.Y+w.H > maxY {
+			maxY = w.Y + w.H
+		}
+		if w.Kind == "term" && w.StackGroup != "" {
+			sk := w.FolderID + "::" + w.StackGroup
+			ent := idx.stacksByKey[sk]
+			if ent == nil {
+				ent = &canvasStackIndexEntry{key: sk, maxZ: w.Z}
+				idx.stacksByKey[sk] = ent
+				idx.stackKeys = append(idx.stackKeys, sk)
+			} else if w.Z > ent.maxZ {
+				ent.maxZ = w.Z
+			}
+			ent.memberIdx = append(ent.memberIdx, wi)
+		} else {
+			idx.freeWinIdx = append(idx.freeWinIdx, wi)
+		}
+	}
+
+	sort.SliceStable(idx.stackKeys, func(i, j int) bool {
+		return idx.stacksByKey[idx.stackKeys[i]].maxZ < idx.stacksByKey[idx.stackKeys[j]].maxZ
+	})
+	for ord, sk := range idx.stackKeys {
+		ent := idx.stacksByKey[sk]
+		if len(ent.memberIdx) == 0 {
+			continue
+		}
+		frontIdx := ent.memberIdx[len(ent.memberIdx)-1]
+		bestZ := -1
+		for _, wi := range ent.memberIdx {
+			if cv.Windows[wi].Z >= bestZ {
+				bestZ = cv.Windows[wi].Z
+				frontIdx = wi
+			}
+		}
+		frontW := &cv.Windows[frontIdx]
+		stackX, stackY := cv.Windows[ent.memberIdx[0]].X, cv.Windows[ent.memberIdx[0]].Y
+		stackW := max(float32(340), frontW.W)
+		activeH := max(float32(220), frontW.H)
+		if frontW.W < 340 {
+			stackW = canvasTermDefaultW
+		}
+		if frontW.H < 220 {
+			activeH = canvasTermDefaultH
+		}
+		cnt := len(ent.memberIdx)
+		barOffY := float32(0)
+		if cnt > 1 {
+			barOffY = 28
+		}
+		totalW, totalH := stackW, barOffY+activeH
+		switch st {
+		case codews.StackStyleCascade:
+			occ := min(cnt-1, stackCascadeMaxCanvas-1)
+			totalW = stackW + float32(occ)*stackCascadeStepX
+			totalH = barOffY + activeH + float32(occ)*stackCascadeStepY
+		case codews.StackStyleSpine:
+			occ := min(cnt-1, maxVisibleCanvasSpines-1)
+			totalW = stackW + float32(occ)*(stackSpineWidth+stackSpineGap)
+			totalH = barOffY + activeH
+		default:
+			occ := min(cnt-1, maxVisibleCanvasStrips-1)
+			totalW = stackW
+			totalH = barOffY + float32(occ)*canvasStackStripH + activeH
+		}
+		ent.minX = stackX
+		ent.minY = stackY
+		ent.maxX = stackX + totalW
+		ent.maxY = stackY + totalH
+		insertCanvasGridBox(idx.stackGrid, &idx.stackOversized, ord, ent.minX, ent.minY, ent.maxX, ent.maxY)
+	}
+
+	sort.SliceStable(idx.freeWinIdx, func(i, j int) bool {
+		return cv.Windows[idx.freeWinIdx[i]].Z < cv.Windows[idx.freeWinIdx[j]].Z
+	})
+	for ord, wi := range idx.freeWinIdx {
+		w := &cv.Windows[wi]
+		idx.freeWinIDs = append(idx.freeWinIDs, w.ID)
+		ww := max(float32(300), w.W)
+		wh := max(float32(200), w.H)
+		insertCanvasGridBox(idx.freeGrid, &idx.freeOversized, ord, w.X, w.Y, w.X+ww, w.Y+wh)
+	}
+
+	idx.boundsMinX = minX
+	idx.boundsMinY = minY
+	idx.boundsMaxX = maxX
+	idx.boundsMaxY = maxY
+	return idx
+}
+
+func (idx *canvasIndexCache) nextQueryMark(total int) uint32 {
+	if cap(idx.seenMark) < total {
+		idx.seenMark = make([]uint32, total)
+		idx.queryMark = 1
+		return 1
+	}
+	idx.seenMark = idx.seenMark[:total]
+	idx.queryMark++
+	if idx.queryMark == 0 {
+		clear(idx.seenMark)
+		idx.queryMark = 1
+	}
+	return idx.queryMark
+}
+
+func sortIntsSmall(a []int) {
+	if len(a) <= 1 {
+		return
+	}
+	if len(a) <= 24 {
+		for i := 1; i < len(a); i++ {
+			v := a[i]
+			j := i - 1
+			for j >= 0 && a[j] > v {
+				a[j+1] = a[j]
+				j--
+			}
+			a[j+1] = v
+		}
+		return
+	}
+	sort.Ints(a)
+}
+
+func (idx *canvasIndexCache) collectVisibleOrds(
+	grid map[canvasGridCell][]int,
+	oversized []int,
+	total int,
+	gx0, gy0, gx1, gy1 int32,
+	isVis func(ord int) bool,
+) []int {
+	if total == 0 {
+		return nil
+	}
+	ords := idx.ordScratch[:0]
+	cellCount := int64(gx1-gx0+1) * int64(gy1-gy0+1)
+	if cellCount <= 64 && int64(total) > cellCount*2 {
+		mark := idx.nextQueryMark(total)
+		for _, ord := range oversized {
+			if ord >= 0 && ord < total && idx.seenMark[ord] != mark {
+				idx.seenMark[ord] = mark
+				if isVis(ord) {
+					ords = append(ords, ord)
+				}
+			}
+		}
+		for gy := gy0; gy <= gy1; gy++ {
+			for gx := gx0; gx <= gx1; gx++ {
+				for _, ord := range grid[canvasGridCell{x: gx, y: gy}] {
+					if ord >= 0 && ord < total && idx.seenMark[ord] != mark {
+						idx.seenMark[ord] = mark
+						if isVis(ord) {
+							ords = append(ords, ord)
+						}
+					}
+				}
+			}
+		}
+		sortIntsSmall(ords)
+	} else {
+		for ord := 0; ord < total; ord++ {
+			if isVis(ord) {
+				ords = append(ords, ord)
+			}
+		}
+	}
+	idx.ordScratch = ords
+	return ords
+}
+
+type canvasVisibleVersions struct {
+	zonesVer  uint64
+	stacksVer uint64
+	freeVer   uint64
+}
+
+type canvasVisibleTracker struct {
+	zones         []string
+	stacks        []string
+	free          []string
+	zonesVer      uint64
+	stacksVer     uint64
+	freeVer       uint64
+	syncedOnce    bool
+	lastSyncUIRev uint64
+	lastSyncCRev  uint64
+	lastSyncTRev  uint64
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Module) refreshVisibleCanvasTracker(tr *canvasVisibleTracker, vw, vh float32) canvasVisibleVersions {
+	cv := m.codeWS.Data.Canvas
+	idx := m.ensureCanvasIndex()
+
+	if vw < 80 || vh < 80 {
+		// Viewport not measured yet: fall back to full sets without dropping elements.
+		changedZ := len(tr.zones) != len(cv.Zones)
+		if !changedZ {
+			for i := range cv.Zones {
+				if tr.zones[i] != cv.Zones[i].FolderID {
+					changedZ = true
+					break
+				}
+			}
+		}
+		if changedZ {
+			nextZ := make([]string, len(cv.Zones))
+			for i := range cv.Zones {
+				nextZ[i] = cv.Zones[i].FolderID
+			}
+			tr.zones = nextZ
+			tr.zonesVer++
+		}
+		if !stringSlicesEqual(tr.stacks, idx.stackKeys) {
+			tr.stacks = append([]string(nil), idx.stackKeys...)
+			tr.stacksVer++
+		}
+		if !stringSlicesEqual(tr.free, idx.freeWinIDs) {
+			tr.free = append([]string(nil), idx.freeWinIDs...)
+			tr.freeVer++
+		}
+		return canvasVisibleVersions{zonesVer: tr.zonesVer, stacksVer: tr.stacksVer, freeVer: tr.freeVer}
+	}
+
+	z := clampCanvasZoom(cv.Zoom)
+	visMinX := (-canvasCullMarginPx - cv.CamX) / z
+	visMinY := (-canvasCullMarginPx - cv.CamY) / z
+	visMaxX := (vw + canvasCullMarginPx - cv.CamX) / z
+	visMaxY := (vh + canvasCullMarginPx - cv.CamY) / z
+	gx0 := canvasCellCoord(visMinX)
+	gy0 := canvasCellCoord(visMinY)
+	gx1 := canvasCellCoord(visMaxX)
+	gy1 := canvasCellCoord(visMaxY)
+
+	// 1. Visible zones
+	zOrds := idx.collectVisibleOrds(idx.zoneGrid, idx.zoneOversized, len(cv.Zones), gx0, gy0, gx1, gy1, func(zi int) bool {
+		zn := &cv.Zones[zi]
+		return isCanvasWorldRectVisible(cv, vw, vh, zn.X, zn.Y, zn.W, zn.H)
+	})
+	zonesChanged := len(zOrds) != len(tr.zones)
+	if !zonesChanged {
+		for i, zi := range zOrds {
+			if tr.zones[i] != cv.Zones[zi].FolderID {
+				zonesChanged = true
+				break
+			}
+		}
+	}
+	if zonesChanged {
+		next := make([]string, len(zOrds))
+		for i, zi := range zOrds {
+			next[i] = cv.Zones[zi].FolderID
+		}
+		tr.zones = next
+		tr.zonesVer++
+	}
+
+	// 2. Visible terminal stacks
+	sOrds := idx.collectVisibleOrds(idx.stackGrid, idx.stackOversized, len(idx.stackKeys), gx0, gy0, gx1, gy1, func(ord int) bool {
+		ent := idx.stacksByKey[idx.stackKeys[ord]]
+		return ent != nil && isCanvasWorldRectVisible(cv, vw, vh, ent.minX, ent.minY, ent.maxX-ent.minX, ent.maxY-ent.minY)
+	})
+	stacksChanged := len(sOrds) != len(tr.stacks)
+	if !stacksChanged {
+		for i, ord := range sOrds {
+			if tr.stacks[i] != idx.stackKeys[ord] {
+				stacksChanged = true
+				break
+			}
+		}
+	}
+	if stacksChanged {
+		next := make([]string, len(sOrds))
+		for i, ord := range sOrds {
+			next[i] = idx.stackKeys[ord]
+		}
+		tr.stacks = next
+		tr.stacksVer++
+	}
+
+	// 3. Visible free / tiled windows
+	fOrds := idx.collectVisibleOrds(idx.freeGrid, idx.freeOversized, len(idx.freeWinIdx), gx0, gy0, gx1, gy1, func(ord int) bool {
+		w := &cv.Windows[idx.freeWinIdx[ord]]
+		return isCanvasWorldRectVisible(cv, vw, vh, w.X, w.Y, max(float32(300), w.W), max(float32(200), w.H))
+	})
+	freeChanged := len(fOrds) != len(tr.free)
+	if !freeChanged {
+		for i, ord := range fOrds {
+			if tr.free[i] != idx.freeWinIDs[ord] {
+				freeChanged = true
+				break
+			}
+		}
+	}
+	if freeChanged {
+		next := make([]string, len(fOrds))
+		for i, ord := range fOrds {
+			next[i] = idx.freeWinIDs[ord]
+		}
+		tr.free = next
+		tr.freeVer++
+	}
+
+	return canvasVisibleVersions{
+		zonesVer:  tr.zonesVer,
+		stacksVer: tr.stacksVer,
+		freeVer:   tr.freeVer,
+	}
 }
 
 func (m *Module) flushDebouncedCanvasSave() {
@@ -104,7 +685,7 @@ func (m *Module) flushDebouncedCanvasSave() {
 	m.codeWS.CanvasDirty = false
 	m.codeWS.CanvasSaveDue = time.Time{}
 	m.canvasSaveDueNano.Store(0)
-	m.saveCodeWorkspaceAsync()
+	m.saveCodeWorkspaceNow()
 }
 
 func isCanvasWorldRectVisible(cv codews.SpatialCanvasState, vw, vh, wx, wy, ww, wh float32) bool {
@@ -169,6 +750,7 @@ func (m *Module) ensureCanvasSynced() {
 		filteredWins = append(filteredWins, w)
 	}
 	cv.Windows = filteredWins
+	m.invalidateCanvasIndex()
 
 	if !cv.Initialized {
 		cv.Initialized = true
@@ -238,12 +820,7 @@ func (m *Module) hasCanvasZone(folderID string) bool {
 }
 
 func (m *Module) findCanvasZone(folderID string) *codews.CanvasZone {
-	for i := range m.codeWS.Data.Canvas.Zones {
-		if m.codeWS.Data.Canvas.Zones[i].FolderID == folderID {
-			return &m.codeWS.Data.Canvas.Zones[i]
-		}
-	}
-	return nil
+	return m.findCanvasZoneByFolderID(folderID)
 }
 
 func (m *Module) ensureCanvasZoneForFolder(folderID string) *codews.CanvasZone {
@@ -485,7 +1062,7 @@ func (m *Module) snapCanvasWindowIntoStack(winID string) {
 func (m *Module) promoteCanvasStackCard(winID string) {
 	uikit.BatchUI(func() {
 		m.raiseCanvasWindow(winID)
-		m.markCanvasDirty()
+		m.markCanvasGeomDirty()
 		m.canvasRev.Bump()
 		m.termRev.Bump()
 	})
@@ -852,6 +1429,10 @@ func (m *Module) addCanvasNoteWindow(folderID string) {
 }
 
 func (m *Module) requestRemoveCanvasWindow(winID string) {
+	m.requestRemoveCanvasWindowAt(winID, ui.Rect{})
+}
+
+func (m *Module) requestRemoveCanvasWindowAt(winID string, triggerRect ui.Rect) {
 	cv := &m.codeWS.Data.Canvas
 	for _, w := range cv.Windows {
 		if w.ID != winID {
@@ -859,7 +1440,7 @@ func (m *Module) requestRemoveCanvasWindow(winID string) {
 		}
 		if w.Kind == "term" && w.SessionID != "" {
 			title, tabCount, runningCount := m.cardGroupCloseStats(w.SessionID)
-			if tabCount >= 2 || runningCount > 0 {
+			if tabCount >= 2 {
 				if title == "" {
 					title = w.Title
 				}
@@ -870,8 +1451,10 @@ func (m *Module) requestRemoveCanvasWindow(winID string) {
 						"tabs":    tabCount,
 						"running": runningCount,
 					}),
-					ConfirmLabel: i18n.T("t_codews_stack_close_layer_confirm_btn"),
-					Danger:       true,
+					ConfirmLabel:  i18n.T("t_codews_stack_close_layer_confirm_btn"),
+					Danger:        true,
+					RetriggerRect: triggerRect,
+					RetriggerKey:  "close_canvas_layer:" + winID,
 					OnConfirm: func() {
 						m.removeCanvasWindow(winID)
 					},
@@ -1150,7 +1733,7 @@ func (m *Module) renderWorkspaceCanvasLayout(p uikit.Palette) {
 						focusTracker.set("code-host", false)
 					})
 					codeHost.Children(func() {
-						m.renderCodeWorkspaceEditorPane(p)
+						m.renderCodeWorkspaceEditorPaneCore(p, true)
 					})
 				},
 				func() {
@@ -1344,10 +1927,21 @@ func (m *Module) renderSpatialTerminalCanvasCore(p uikit.Palette, focusTracker *
 		})
 
 		viewport := ui.Box().Key("cws-canvas-viewport").Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip), mygostyle.Background(p.SurfaceSub))
+		initVW, initVH := m.codeWS.CanvasViewportW, m.codeWS.CanvasViewportH
+		if initVW < 80 || initVH < 80 {
+			if sz := ui.Untrack(func() ui.Size { return c.Size().Get() }); sz.Width >= 80 && sz.Height >= 80 {
+				initVW, initVH = sz.Width, sz.Height
+			}
+		}
+		vpSizeSig := ui.NewSignal([2]float32{initVW, initVH})
 		updateViewportBounds := func() {
 			if vb := viewport.Bounds(); vb.W > 80 && vb.H > 80 {
 				m.codeWS.CanvasViewportW = vb.W
 				m.codeWS.CanvasViewportH = vb.H
+				prev := vpSizeSig.Peek()
+				if math.Abs(float64(prev[0]-vb.W)) > 0.5 || math.Abs(float64(prev[1]-vb.H)) > 0.5 {
+					vpSizeSig.Set([2]float32{vb.W, vb.H})
+				}
 			}
 		}
 		ui.Effect(func() {
@@ -1508,66 +2102,52 @@ func (m *Module) renderSpatialTerminalCanvasCore(p uikit.Palette, focusTracker *
 			).PassThrough(true)
 
 			world.Children(func() {
-				ui.For(func() []string {
+				geomSig := m.canvasGeomSignal()
+				visTracker := &canvasVisibleTracker{}
+				visMemo := ui.NewMemoFunc(func() canvasVisibleVersions {
 					m.canvasRev.Track()
-					_ = m.termRev.Get()
-					m.ensureCanvasSynced()
-					ids := make([]string, 0, len(cv.Zones))
-					for _, z := range cv.Zones {
-						ids = append(ids, z.FolderID)
+					uiRev := uikit.UIRev().Peek()
+					cRev := m.canvasRev.Peek()
+					tRev := m.termRev.Get()
+					_ = geomSig.Get()
+					_ = poseSig.Get()
+					vp := vpSizeSig.Get()
+					if !visTracker.syncedOnce || visTracker.lastSyncUIRev != uiRev || visTracker.lastSyncCRev != cRev || visTracker.lastSyncTRev != tRev {
+						m.ensureCanvasSynced()
+						visTracker.syncedOnce = true
+						visTracker.lastSyncUIRev = uiRev
+						visTracker.lastSyncCRev = cRev
+						visTracker.lastSyncTRev = tRev
 					}
-					return ids
+					vw, vh := vp[0], vp[1]
+					if m.codeWS.CanvasViewportW >= 80 && m.codeWS.CanvasViewportH >= 80 {
+						vw, vh = m.codeWS.CanvasViewportW, m.codeWS.CanvasViewportH
+					}
+					return m.refreshVisibleCanvasTracker(visTracker, vw, vh)
+				}, func(a, b canvasVisibleVersions) bool {
+					return a == b
+				})
+				zonesVisMemo := ui.NewMemoFunc(func() uint64 { return visMemo.Get().zonesVer }, func(a, b uint64) bool { return a == b })
+				stacksVisMemo := ui.NewMemoFunc(func() uint64 { return visMemo.Get().stacksVer }, func(a, b uint64) bool { return a == b })
+				freeVisMemo := ui.NewMemoFunc(func() uint64 { return visMemo.Get().freeVer }, func(a, b uint64) bool { return a == b })
+
+				ui.For(func() []string {
+					_ = zonesVisMemo.Get()
+					return visTracker.zones
 				}, func(id string) string { return id }, func(folderID string) {
 					m.renderCanvasProjectZone(p, folderID)
 				})
 
 				ui.For(func() []string {
-					m.canvasRev.Track()
-					_ = m.termRev.Get()
-					m.ensureCanvasSynced()
-					seen := map[string]int{}
-					var keys []string
-					for _, w := range cv.Windows {
-						if w.Kind == "term" && w.StackGroup != "" {
-							bk := w.FolderID + "::" + w.StackGroup
-							if prevZ, ok := seen[bk]; !ok {
-								seen[bk] = w.Z
-								keys = append(keys, bk)
-							} else if w.Z > prevZ {
-								seen[bk] = w.Z
-							}
-						}
-					}
-					sort.SliceStable(keys, func(i, j int) bool {
-						return seen[keys[i]] < seen[keys[j]]
-					})
-					return keys
+					_ = stacksVisMemo.Get()
+					return visTracker.stacks
 				}, func(k string) string { return k }, func(stackKey string) {
 					m.renderCanvasTerminalStack(p, stackKey, focusTracker)
 				})
 
 				ui.For(func() []string {
-					m.canvasRev.Track()
-					_ = m.termRev.Get()
-					m.ensureCanvasSynced()
-					type freeItem struct {
-						id string
-						z  int
-					}
-					var items []freeItem
-					for _, w := range cv.Windows {
-						if !(w.Kind == "term" && w.StackGroup != "") {
-							items = append(items, freeItem{id: w.ID, z: w.Z})
-						}
-					}
-					sort.SliceStable(items, func(i, j int) bool {
-						return items[i].z < items[j].z
-					})
-					ids := make([]string, len(items))
-					for i, it := range items {
-						ids[i] = it.id
-					}
-					return ids
+					_ = freeVisMemo.Get()
+					return visTracker.free
 				}, func(id string) string { return id }, func(winID string) {
 					m.renderCanvasFreeWindow(p, winID, focusTracker)
 				})
@@ -1734,17 +2314,24 @@ func (m *Module) renderSpatialTerminalCanvasCore(p uikit.Palette, focusTracker *
 
 func (m *Module) findCanvasZoneByFolderID(folderID string) *codews.CanvasZone {
 	cv := &m.codeWS.Data.Canvas
-	for i := range cv.Zones {
-		if cv.Zones[i].FolderID == folderID {
-			return &cv.Zones[i]
-		}
+	if len(cv.Zones) == 0 || folderID == "" {
+		return nil
+	}
+	idx := m.ensureCanvasIndex()
+	if i, ok := idx.zoneByFolder[folderID]; ok && i >= 0 && i < len(cv.Zones) && cv.Zones[i].FolderID == folderID {
+		return &cv.Zones[i]
+	}
+	m.invalidateCanvasIndex()
+	idx = m.ensureCanvasIndex()
+	if i, ok := idx.zoneByFolder[folderID]; ok && i >= 0 && i < len(cv.Zones) && cv.Zones[i].FolderID == folderID {
+		return &cv.Zones[i]
 	}
 	return nil
 }
 
 func (m *Module) renderCanvasProjectZone(p uikit.Palette, folderID string) {
 	cv := &m.codeWS.Data.Canvas
-	poseSig := m.canvasPoseSignal()
+	geomSig := m.canvasGeomSignal()
 	zInit := m.findCanvasZoneByFolderID(folderID)
 	if zInit == nil {
 		return
@@ -1754,7 +2341,7 @@ func (m *Module) renderCanvasProjectZone(p uikit.Palette, folderID string) {
 	zoneBox := ui.Column().Key("cv-zone-"+folderID).Style(
 		mygostyle.Position(mygostyle.Absolute),
 		mygostyle.Left(func() float32 {
-			_ = poseSig.Get()
+			_ = geomSig.Get()
 			m.canvasRev.Track()
 			if z := m.findCanvasZoneByFolderID(folderID); z != nil {
 				return z.X
@@ -1762,7 +2349,7 @@ func (m *Module) renderCanvasProjectZone(p uikit.Palette, folderID string) {
 			return 0
 		}),
 		mygostyle.Top(func() float32 {
-			_ = poseSig.Get()
+			_ = geomSig.Get()
 			m.canvasRev.Track()
 			if z := m.findCanvasZoneByFolderID(folderID); z != nil {
 				return z.Y
@@ -1770,7 +2357,7 @@ func (m *Module) renderCanvasProjectZone(p uikit.Palette, folderID string) {
 			return 0
 		}),
 		mygostyle.Width(func() float32 {
-			_ = poseSig.Get()
+			_ = geomSig.Get()
 			m.canvasRev.Track()
 			if z := m.findCanvasZoneByFolderID(folderID); z != nil {
 				return z.W
@@ -1778,7 +2365,7 @@ func (m *Module) renderCanvasProjectZone(p uikit.Palette, folderID string) {
 			return 0
 		}),
 		mygostyle.Height(func() float32 {
-			_ = poseSig.Get()
+			_ = geomSig.Get()
 			m.canvasRev.Track()
 			if z := m.findCanvasZoneByFolderID(folderID); z != nil {
 				return z.H
@@ -1811,7 +2398,7 @@ func (m *Module) renderCanvasProjectZone(p uikit.Palette, folderID string) {
 						cv.Windows[i].Y += wdy
 					}
 				}
-				m.markCanvasDirty()
+				m.markCanvasGeomDirty()
 			},
 			func() {
 				uikit.Action(func() {
@@ -1947,16 +2534,17 @@ type canvasStackGeom struct {
 
 func (m *Module) computeCanvasStackGeom(stackKey string) canvasStackGeom {
 	cv := &m.codeWS.Data.Canvas
-	var memberIdx []int
-	for wi := range cv.Windows {
-		w := cv.Windows[wi]
-		if w.Kind == "term" && w.StackGroup != "" && (w.FolderID+"::"+w.StackGroup) == stackKey {
-			memberIdx = append(memberIdx, wi)
+	idx := m.ensureCanvasIndex()
+	ent := idx.stacksByKey[stackKey]
+	if ent == nil || len(ent.memberIdx) == 0 {
+		m.invalidateCanvasIndex()
+		idx = m.ensureCanvasIndex()
+		ent = idx.stacksByKey[stackKey]
+		if ent == nil || len(ent.memberIdx) == 0 {
+			return canvasStackGeom{}
 		}
 	}
-	if len(memberIdx) == 0 {
-		return canvasStackGeom{}
-	}
+	memberIdx := ent.memberIdx
 	activePos := len(memberIdx) - 1
 	bestZ := -1
 	for pos, idx := range memberIdx {
@@ -2120,7 +2708,8 @@ type canvasPillViewState struct {
 
 func (m *Module) renderCanvasTerminalStack(p uikit.Palette, stackKey string, focusTracker *canvasFocusTracker) {
 	cv := &m.codeWS.Data.Canvas
-	poseSig := m.canvasPoseSignal()
+	geomSig := m.canvasGeomSignal()
+	zoomedOutSig := m.canvasZoomedOutSignal()
 
 	// 结构快照仅随 canvasRev/dockRev 重算一次，不订阅 termRev/poseSig：
 	// 高频 Agent 标题微调与 60fps 平移缩放均 0 次扫描 cv.Windows，单卡片查询严格 O(1)。
@@ -2131,12 +2720,7 @@ func (m *Module) renderCanvasTerminalStack(p uikit.Palette, stackKey string, foc
 		if !g.valid {
 			return &canvasStackStructSnap{}
 		}
-		sessByID := make(map[string]*embeddedTermSession, len(m.term.Sessions))
-		for _, s := range m.term.Sessions {
-			if s != nil && s.ID != "" {
-				sessByID[s.ID] = s
-			}
-		}
+		sessByID := m.ensureCanvasSessionLookup()
 		snap := &canvasStackStructSnap{
 			valid:     true,
 			showBar:   g.showBar,
@@ -2184,9 +2768,9 @@ func (m *Module) renderCanvasTerminalStack(p uikit.Palette, stackKey string, foc
 		return snap
 	}, func(_, _ *canvasStackStructSnap) bool { return false })
 
-	// 几何快照仅随 poseSig/canvasRev/dockRev 重算一次，不订阅 termRev，所有卡片几何绑定 O(1) 查表。
+	// 几何快照仅随 geomSig/canvasRev/dockRev 重算一次（纯相机平移缩放 0 次重算），所有卡片几何绑定 O(1) 查表。
 	poseMemo := ui.NewMemoFunc(func() *canvasStackPoseSnap {
-		_ = poseSig.Get()
+		_ = geomSig.Get()
 		m.canvasRev.Track()
 		_ = m.dockRev.Get()
 		g := m.computeCanvasStackGeom(stackKey)
@@ -2570,7 +3154,7 @@ func (m *Module) renderCanvasTerminalStack(p uikit.Palette, stackKey string, foc
 					m.renderStackCascadeOccludedReactive(p, "cv-cas-"+wID, shell, trackOcc,
 						func() stackOccludedViewState { return resolveOccState(wID, true) },
 						func() { m.promoteCanvasStackCard(wID) },
-						func() { m.requestRemoveCanvasWindow(wID) },
+						func(r ui.Rect) { m.requestRemoveCanvasWindowAt(wID, r) },
 					)
 				})
 
@@ -2595,7 +3179,7 @@ func (m *Module) renderCanvasTerminalStack(p uikit.Palette, stackKey string, foc
 						m.renderStackSpineStripReactive(p, "cv-sp-"+wID, true, trackOcc,
 							func() stackOccludedViewState { return resolveOccState(wID, false) },
 							func() { m.promoteCanvasStackCard(wID) },
-							func() { m.requestRemoveCanvasWindow(wID) },
+							func(r ui.Rect) { m.requestRemoveCanvasWindowAt(wID, r) },
 						)
 					})
 				})
@@ -2779,7 +3363,7 @@ func (m *Module) renderCanvasTerminalStack(p uikit.Palette, stackKey string, foc
 								cv.Windows[idx].Y = newY
 								cv.Windows[idx].FolderID = newFolder
 							}
-							m.markCanvasDirty()
+							m.markCanvasGeomDirty()
 						},
 						func() {
 							uikit.Action(func() {
@@ -2925,14 +3509,22 @@ func (m *Module) renderCanvasTerminalStack(p uikit.Palette, stackKey string, foc
 						ui.DynamicOn(func() canvasTermBodyKey {
 							m.canvasRev.Track()
 							_ = m.termRev.Get()
-							_ = poseSig.Get()
-							g := m.computeCanvasStackGeom(stackKey)
-							if !g.valid || g.activeSub == nil {
+							zoomedOut := zoomedOutSig.Get()
+							st := structMemo.Get()
+							if !st.valid || st.frontWinID == "" {
 								return canvasTermBodyKey{}
 							}
+							item, ok := st.byWinID[st.frontWinID]
+							if !ok || item.sess == nil {
+								return canvasTermBodyKey{}
+							}
+							_, _, activeSub := m.cardTabSessions(item.sess)
+							if activeSub == nil {
+								activeSub = item.sess
+							}
 							return canvasTermBodyKey{
-								sessionID: g.activeSub.ID,
-								zoomedOut: clampCanvasZoom(cv.Zoom) < 0.42,
+								sessionID: activeSub.ID,
+								zoomedOut: zoomedOut,
 							}
 						}, func(bk canvasTermBodyKey) {
 							if bk.sessionID == "" {
@@ -2984,7 +3576,7 @@ func (m *Module) renderCanvasTerminalStack(p uikit.Palette, stackKey string, foc
 							cv.Windows[idx].W = nextW
 							cv.Windows[idx].H = nextH
 						}
-						m.markCanvasDirty()
+						m.markCanvasGeomDirty()
 					},
 					nil,
 					nil,
@@ -2996,17 +3588,25 @@ func (m *Module) renderCanvasTerminalStack(p uikit.Palette, stackKey string, foc
 
 func (m *Module) findCanvasWindowByID(winID string) *codews.CanvasWindow {
 	cv := &m.codeWS.Data.Canvas
-	for i := range cv.Windows {
-		if cv.Windows[i].ID == winID {
-			return &cv.Windows[i]
-		}
+	if len(cv.Windows) == 0 || winID == "" {
+		return nil
+	}
+	idx := m.ensureCanvasIndex()
+	if i, ok := idx.winByID[winID]; ok && i >= 0 && i < len(cv.Windows) && cv.Windows[i].ID == winID {
+		return &cv.Windows[i]
+	}
+	m.invalidateCanvasIndex()
+	idx = m.ensureCanvasIndex()
+	if i, ok := idx.winByID[winID]; ok && i >= 0 && i < len(cv.Windows) && cv.Windows[i].ID == winID {
+		return &cv.Windows[i]
 	}
 	return nil
 }
 
 func (m *Module) renderCanvasFreeWindow(p uikit.Palette, winID string, focusTracker *canvasFocusTracker) {
 	cv := &m.codeWS.Data.Canvas
-	poseSig := m.canvasPoseSignal()
+	geomSig := m.canvasGeomSignal()
+	zoomedOutSig := m.canvasZoomedOutSignal()
 	wInit := m.findCanvasWindowByID(winID)
 	if wInit == nil {
 		return
@@ -3024,7 +3624,7 @@ func (m *Module) renderCanvasFreeWindow(p uikit.Palette, winID string, focusTrac
 	winBox := ui.Box().Key("cv-win-"+winID).Style(
 		mygostyle.Position(mygostyle.Absolute),
 		mygostyle.Left(func() float32 {
-			_ = poseSig.Get()
+			_ = geomSig.Get()
 			m.canvasRev.Track()
 			if w := m.findCanvasWindowByID(winID); w != nil {
 				return w.X
@@ -3032,7 +3632,7 @@ func (m *Module) renderCanvasFreeWindow(p uikit.Palette, winID string, focusTrac
 			return 0
 		}),
 		mygostyle.Top(func() float32 {
-			_ = poseSig.Get()
+			_ = geomSig.Get()
 			m.canvasRev.Track()
 			if w := m.findCanvasWindowByID(winID); w != nil {
 				return w.Y
@@ -3040,7 +3640,7 @@ func (m *Module) renderCanvasFreeWindow(p uikit.Palette, winID string, focusTrac
 			return 0
 		}),
 		mygostyle.Width(func() float32 {
-			_ = poseSig.Get()
+			_ = geomSig.Get()
 			m.canvasRev.Track()
 			if w := m.findCanvasWindowByID(winID); w != nil {
 				return max(float32(300), w.W)
@@ -3048,7 +3648,7 @@ func (m *Module) renderCanvasFreeWindow(p uikit.Palette, winID string, focusTrac
 			return 300
 		}),
 		mygostyle.Height(func() float32 {
-			_ = poseSig.Get()
+			_ = geomSig.Get()
 			m.canvasRev.Track()
 			if w := m.findCanvasWindowByID(winID); w != nil {
 				return max(float32(200), w.H)
@@ -3056,19 +3656,7 @@ func (m *Module) renderCanvasFreeWindow(p uikit.Palette, winID string, focusTrac
 			return 200
 		}),
 		mygostyle.Radius(10), mygostyle.Background(p.Canvas),
-		mygostyle.BorderWidth(func() float32 {
-			m.canvasRev.Track()
-			_ = m.termRev.Get()
-			if m.codeWS.CanvasFocusedWinID == winID {
-				return 1.5
-			}
-			if w := m.findCanvasWindowByID(winID); w != nil && w.Kind == "term" {
-				if ts := m.workspaceFindSessionByID(w.SessionID); ts != nil && m.cardHasExplicitAlert(ts) {
-					return 1.4
-				}
-			}
-			return 1.2
-		}),
+		mygostyle.BorderWidth(1.5),
 		mygostyle.BorderColor(func() mygostyle.Color {
 			m.canvasRev.Track()
 			_ = m.termRev.Get()
@@ -3130,7 +3718,7 @@ func (m *Module) renderCanvasFreeWindow(p uikit.Palette, winID string, focusTrac
 							break
 						}
 					}
-					m.markCanvasDirty()
+					m.markCanvasGeomDirty()
 				},
 				func() {
 					uikit.Action(func() {
@@ -3289,7 +3877,7 @@ func (m *Module) renderCanvasFreeWindow(p uikit.Palette, winID string, focusTrac
 						ui.Icon(uikit.IconClose).Style(uikit.SizeAttr(10, 10), mygostyle.TextColor(p.TextMuted))
 					})
 					cls.OnClick(uikit.Action(func() {
-						m.requestRemoveCanvasWindow(winID)
+						m.requestRemoveCanvasWindowAt(winID, cls.Bounds())
 					}))
 				}
 			})
@@ -3317,7 +3905,7 @@ func (m *Module) renderCanvasFreeWindow(p uikit.Palette, winID string, focusTrac
 					ui.DynamicOn(func() canvasTermBodyKey {
 						m.canvasRev.Track()
 						_ = m.termRev.Get()
-						_ = poseSig.Get()
+						zoomedOut := zoomedOutSig.Get()
 						w := m.findCanvasWindowByID(winID)
 						if w == nil {
 							return canvasTermBodyKey{}
@@ -3332,7 +3920,7 @@ func (m *Module) renderCanvasFreeWindow(p uikit.Palette, winID string, focusTrac
 						}
 						return canvasTermBodyKey{
 							sessionID: activeSub.ID,
-							zoomedOut: clampCanvasZoom(cv.Zoom) < 0.42,
+							zoomedOut: zoomedOut,
 						}
 					}, func(bk canvasTermBodyKey) {
 						if bk.sessionID == "" {
@@ -3396,7 +3984,7 @@ func (m *Module) renderCanvasFreeWindow(p uikit.Palette, winID string, focusTrac
 				zoom := clampCanvasZoom(cv.Zoom)
 				w.W = max(float32(320), min(float32(1400), w.W+dx/zoom))
 				w.H = max(float32(220), min(float32(1050), w.H+dy/zoom))
-				m.markCanvasDirty()
+				m.markCanvasGeomDirty()
 			},
 			nil,
 			nil,
@@ -3414,36 +4002,9 @@ func (m *Module) renderCanvasMinimap(p uikit.Palette) {
 	)
 
 	computeBounds := func() (minX, minY, mmScale float32) {
-		minX, minY = 0, 0
-		maxX, maxY := float32(2400), float32(1300)
-		for _, z := range cv.Zones {
-			if z.X < minX {
-				minX = z.X
-			}
-			if z.Y < minY {
-				minY = z.Y
-			}
-			if z.X+z.W > maxX {
-				maxX = z.X + z.W
-			}
-			if z.Y+z.H > maxY {
-				maxY = z.Y + z.H
-			}
-		}
-		for _, w := range cv.Windows {
-			if w.X < minX {
-				minX = w.X
-			}
-			if w.Y < minY {
-				minY = w.Y
-			}
-			if w.X+w.W > maxX {
-				maxX = w.X + w.W
-			}
-			if w.Y+w.H > maxY {
-				maxY = w.Y + w.H
-			}
-		}
+		idx := m.ensureCanvasIndex()
+		minX, minY = idx.boundsMinX, idx.boundsMinY
+		maxX, maxY := idx.boundsMaxX, idx.boundsMaxY
 		worldW := max(float32(600), maxX-minX+120)
 		worldH := max(float32(400), maxY-minY+120)
 		scaleX := (mmW - mmPad*2) / worldW
@@ -3463,6 +4024,7 @@ func (m *Module) renderCanvasMinimap(p uikit.Palette) {
 
 	mmBox.Draw(func(pt *ui.Painter, r ui.Rect) {
 		minX, minY, mmScale := computeBounds()
+		sessByID := m.ensureCanvasSessionLookup()
 		toRect := func(wx, wy, ww, wh float32) ui.Rect {
 			return ui.Rect{
 				X: r.X + mmPad + (wx-minX)*mmScale,
@@ -3480,7 +4042,7 @@ func (m *Module) renderCanvasMinimap(p uikit.Palette) {
 		for _, w := range cv.Windows {
 			col := p.Cyan
 			if w.Kind == "term" {
-				if ts := m.workspaceFindSessionByID(w.SessionID); ts != nil {
+				if ts := sessByID[w.SessionID]; ts != nil {
 					if m.cardHasExplicitAlert(ts) {
 						col = p.Warning
 					} else if !isSessionWSL(ts) {

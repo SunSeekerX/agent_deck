@@ -690,13 +690,29 @@ type StorageConfig struct {
 	EnableDetailCache bool `toml:"enable_detail_cache" json:"enableDetailCache"`
 }
 
-// UpdaterConfig 控制应用内检查更新与升级前备份策略
+// UpdaterConfig 控制应用内检查更新、后台自动下载与升级前备份策略
 type UpdaterConfig struct {
 	AutoCheck           bool   `toml:"auto_check" json:"autoCheck"`
+	AutoDownload        *bool  `toml:"auto_download,omitempty" json:"autoDownload,omitempty"`
+	IgnoredVersion      string `toml:"ignored_version,omitempty" json:"ignoredVersion,omitempty"`
 	Channel             string `toml:"channel" json:"channel"` // stable | beta
 	GitHubRepo          string `toml:"github_repo" json:"githubRepo,omitempty"`
 	FeedURL             string `toml:"feed_url" json:"feedUrl,omitempty"`
 	BackupBeforeUpgrade bool   `toml:"backup_before_upgrade" json:"backupBeforeUpgrade"`
+}
+
+// EffectiveAutoDownload 返回是否允许发现新版后静默后台下载校验（未显式配置时默认开启，对齐 VS Code / Cursor 体验）。
+func (u UpdaterConfig) EffectiveAutoDownload() bool {
+	if u.AutoDownload == nil {
+		return true
+	}
+	return *u.AutoDownload
+}
+
+// SetAutoDownload 显式设置后台自动下载更新开关。
+func (u *UpdaterConfig) SetAutoDownload(v bool) {
+	b := v
+	u.AutoDownload = &b
 }
 
 // TelemetryConfig 控制本地功能热力图采集与可选的后台分析服务端批量上报
@@ -855,9 +871,10 @@ type Config struct {
 	OnboardingDone       bool                      `toml:"onboarding_done"` // 是否已完成或跳过首次角色选择
 	IncludeWSL           bool                      `toml:"include_wsl"`
 	EnableTray           bool                      `toml:"enable_tray"`
-	CloseToTray          bool                      `toml:"close_to_tray"`
-	PrivacyMask          bool                      `toml:"privacy_mask"`
-	AutoStartOnLogin     bool                      `toml:"auto_start_on_login"`
+	CloseToTray            bool                      `toml:"close_to_tray"`
+	PrivacyMask            bool                      `toml:"privacy_mask"`
+	PrivacyMaskInitialized bool                      `toml:"privacy_mask_initialized,omitempty"`
+	AutoStartOnLogin       bool                      `toml:"auto_start_on_login"`
 	NotifyDesktop        bool                      `toml:"notify_desktop"`
 	AwakeMode            string                    `toml:"awake_mode"` // off | smart | always
 	WorktreeCopyEnv      bool                      `toml:"worktree_copy_env"`
@@ -921,9 +938,10 @@ func DefaultConfig() Config {
 		FileIconTheme:        "material",
 		IncludeWSL:           true,
 		EnableTray:           true,
-		CloseToTray:          true,
-		PrivacyMask:          false,
-		AutoStartOnLogin:     false,
+		CloseToTray:            true,
+		PrivacyMask:            true,
+		PrivacyMaskInitialized: true,
+		AutoStartOnLogin:       false,
 		NotifyDesktop:        true,
 		AwakeMode:            AwakeModeSmart,
 		WorktreeCopyEnv:      true,
@@ -1173,6 +1191,12 @@ func (c Config) EditorMinimapEnabled() bool {
 func (c *Config) SetEditorMinimapEnabled(v bool) {
 	b := v
 	c.EditorMinimap = &b
+}
+
+// SetPrivacyMask 显式设置全局隐私保护（截图安全打码）开关并标记已初始化。
+func (c *Config) SetPrivacyMask(v bool) {
+	c.PrivacyMask = v
+	c.PrivacyMaskInitialized = true
 }
 
 // ClampFontWeight 将字重限制在 DirectWrite/OpenType 标准区间 [100, 900] 内（未设置时返回默认 400）
@@ -1546,6 +1570,10 @@ func (c Config) PreferEmbeddedTerminal() bool {
 func (c *Config) Normalize() {
 	c.Language = c.NormalizedLanguage()
 	c.TimeZone = c.NormalizedTimeZone()
+	if !c.PrivacyMaskInitialized {
+		c.PrivacyMask = true
+		c.PrivacyMaskInitialized = true
+	}
 	if c.Theme == "" {
 		c.Theme = string(AppearanceSystem)
 	}

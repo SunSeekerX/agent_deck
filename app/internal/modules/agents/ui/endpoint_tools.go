@@ -2,10 +2,13 @@ package ui
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -23,19 +26,25 @@ import (
 )
 
 const (
-	ollamaDefaultBaseURL   = "http://127.0.0.1:11434/v1"
-	lmStudioDefaultBaseURL = "http://127.0.0.1:1234/v1"
+	ollamaDefaultBaseURL       = "http://127.0.0.1:11434/v1"
+	lmStudioDefaultBaseURL     = "http://127.0.0.1:1234/v1"
+	codexCatalogProbeClientVer = registry.CodexCatalogVersion
+	endpointAutoFetchDebounce  = 400 * time.Millisecond
 )
 
 type fetchedModelItem struct {
 	ID          string
 	DisplayName string
+	Mode        string
 }
 
 type endpointFetchResult struct {
-	Models    []fetchedModelItem
-	LatencyMs int
-	UsedURL   string
+	Models               []fetchedModelItem
+	LatencyMs            int
+	UsedURL              string
+	BaseURL              string
+	IsCodexNativeCatalog bool
+	CodexCatalogURL      string
 }
 
 type endpointProbeResult struct {
@@ -48,30 +57,42 @@ type endpointProbeResult struct {
 
 // endpointToolState 持有编辑抽屉与新建方案弹窗内联复用的供应商选取、拉模型与探活状态。
 type endpointToolState struct {
-	ContextKey     string
-	PickerOpen     bool
-	PickerQuery    string
-	FetchingModels bool
-	FetchSeq       uint64
-	FetchResult    *endpointFetchResult
-	FetchErr       string
-	ModelQuery     string
-	Probing        bool
-	ProbeSeq       uint64
-	ProbeResult    *endpointProbeResult
+	ContextKey             string
+	PickerOpen             bool
+	PickerQuery            string
+	FetchingModels         bool
+	FetchSeq               uint64
+	FetchResult            *endpointFetchResult
+	FetchErr               string
+	ModelQuery             string
+	Probing                bool
+	ProbeSeq               uint64
+	ProbeResult            *endpointProbeResult
+	UseOnlineCatalog       bool
+	CatalogPending         bool
+	DefaultCredential      bool
+	CredBaseURL            string // 当前 APIKey 所属的上游端点，用于严防跨上游凭据泄露
+	ReplaceMismatchedModel bool   // 新增上游或切换端点后首次拉模成功时，允许替换不兼容旧模型
+	autoTimer              *time.Timer
+	autoSeq                uint64
+	lastAutoKey            string
+	lastFetchedBaseURL     string
 }
 
 type endpointToolTarget struct {
-	Scope        string
-	ContextKey   string
-	Protocol     appcfg.Protocol
-	BaseURL      *string
-	APIKey       *string
-	Model        *string
-	FastModel    *string
-	Name         *string
-	WireAPI      *string
-	OnURLChanged func()
+	Scope                  string
+	ContextKey             string
+	Protocol               appcfg.Protocol
+	BaseURL                *string
+	APIKey                 *string
+	Model                  *string
+	FastModel              *string
+	Name                   *string
+	WireAPI                *string
+	OnURLChanged           func()
+	ClientVersion          string
+	ProtocolForWire        func(string) appcfg.Protocol
+	OnCrossUpstreamCleared func()
 }
 
 func (m *Module) bumpEndpointTools(st *endpointToolState) {
@@ -88,7 +109,11 @@ func (m *Module) renderEndpointToolbar(p uikit.Palette, st *endpointToolState, t
 		return
 	}
 	if st.ContextKey != target.ContextKey {
-		*st = endpointToolState{ContextKey: target.ContextKey}
+		credURL := ""
+		if strings.TrimSpace(*target.APIKey) != "" {
+			credURL = strings.TrimSpace(*target.BaseURL)
+		}
+		m.resetEndpointTools(st, target.ContextKey, *target.BaseURL, credURL, false)
 	}
 
 	keyPrefix := "sep-" + target.Scope + "-"
@@ -105,28 +130,48 @@ func (m *Module) renderEndpointToolbar(p uikit.Palette, st *endpointToolState, t
 			ollamaActive := strings.HasPrefix(strings.ToLower(strings.TrimSpace(*target.BaseURL)), "http://127.0.0.1:11434") ||
 				strings.HasPrefix(strings.ToLower(strings.TrimSpace(*target.BaseURL)), "http://localhost:11434")
 			uikit.RenderPillButton(p, keyPrefix+"ollama-btn", uikit.IconEnv, i18n.T("t_shared_ep_btn_ollama"), ollamaActive, func() {
+				prevURL := *target.BaseURL
 				*target.BaseURL = ollamaDefaultBaseURL
+				if registry.IsDifferentUpstreamEndpoint(prevURL, ollamaDefaultBaseURL) {
+					*target.APIKey = ""
+					st.CredBaseURL = ""
+					st.ReplaceMismatchedModel = true
+					if target.OnCrossUpstreamCleared != nil {
+						target.OnCrossUpstreamCleared()
+					}
+				}
 				if target.Name != nil && strings.TrimSpace(*target.Name) == "" {
 					*target.Name = "Ollama"
 				}
 				if target.OnURLChanged != nil {
 					target.OnURLChanged()
 				}
-				m.fetchModelsAsync(st, target.Protocol, *target.BaseURL, "")
+				m.clearEndpointToolsResults(st)
+				m.fetchModelsAsync(st, target, *target.BaseURL, "")
 				m.bumpEndpointTools(st)
 			})
 
 			lmsActive := strings.HasPrefix(strings.ToLower(strings.TrimSpace(*target.BaseURL)), "http://127.0.0.1:1234") ||
 				strings.HasPrefix(strings.ToLower(strings.TrimSpace(*target.BaseURL)), "http://localhost:1234")
 			uikit.RenderPillButton(p, keyPrefix+"lms-btn", uikit.IconEnv, i18n.T("t_shared_ep_btn_lmstudio"), lmsActive, func() {
+				prevURL := *target.BaseURL
 				*target.BaseURL = lmStudioDefaultBaseURL
+				if registry.IsDifferentUpstreamEndpoint(prevURL, lmStudioDefaultBaseURL) {
+					*target.APIKey = ""
+					st.CredBaseURL = ""
+					st.ReplaceMismatchedModel = true
+					if target.OnCrossUpstreamCleared != nil {
+						target.OnCrossUpstreamCleared()
+					}
+				}
 				if target.Name != nil && strings.TrimSpace(*target.Name) == "" {
 					*target.Name = "LM Studio"
 				}
 				if target.OnURLChanged != nil {
 					target.OnURLChanged()
 				}
-				m.fetchModelsAsync(st, target.Protocol, *target.BaseURL, "")
+				m.clearEndpointToolsResults(st)
+				m.fetchModelsAsync(st, target, *target.BaseURL, "")
 				m.bumpEndpointTools(st)
 			})
 
@@ -136,20 +181,28 @@ func (m *Module) renderEndpointToolbar(p uikit.Palette, st *endpointToolState, t
 			}
 			uikit.RenderPillButton(p, keyPrefix+"fetch-btn", uikit.IconSparkle, fetchLbl, st.FetchingModels, func() {
 				if !st.FetchingModels {
-					m.fetchModelsAsync(st, target.Protocol, *target.BaseURL, *target.APIKey)
+					m.cancelEndpointAutoFetch(st)
+					m.fetchModelsAsync(st, target, *target.BaseURL, *target.APIKey)
 					m.bumpEndpointTools(st)
 				} else {
 					uikit.MarkScopedUpdate()
 				}
 			})
 
+			if st.FetchResult != nil && st.FetchResult.IsCodexNativeCatalog && target.Protocol == appcfg.ProtocolOpenAIResponses {
+				uikit.RenderPillButton(p, keyPrefix+"online-catalog", uikit.IconGlobe, i18n.T("t_shared_ep_use_online_catalog"), st.UseOnlineCatalog, func() {
+					st.UseOnlineCatalog = true
+					st.CatalogPending = true
+					m.bumpEndpointTools(st)
+				})
+			}
 			probeLbl := i18n.T("t_shared_ep_btn_probe")
 			if st.Probing {
 				probeLbl = i18n.T("t_shared_ep_btn_probing")
 			}
 			uikit.RenderPillButton(p, keyPrefix+"probe-btn", uikit.IconBolt, probeLbl, st.Probing, func() {
 				if !st.Probing {
-					m.probeEndpointAsync(st, target.Protocol, *target.BaseURL, *target.APIKey)
+					m.probeEndpointAsync(st, target.Protocol, *target.BaseURL, *target.APIKey, target.ClientVersion)
 					m.bumpEndpointTools(st)
 				} else {
 					uikit.MarkScopedUpdate()
@@ -235,7 +288,7 @@ func (m *Module) renderEndpointToolbar(p uikit.Palette, st *endpointToolState, t
 											style.Hover(style.Background(p.SurfaceSub), style.BorderColor(p.Border)),
 										)
 									}
-									rowBtn := ui.ButtonBase().Key(keyPrefix+"rel-"+preCopy.ID).Style(rowAttrs...).Label(preCopy.Name)
+									rowBtn := ui.ButtonBase().Key(keyPrefix + "rel-" + preCopy.ID).Style(rowAttrs...).Label(preCopy.Name)
 									rowBtn.Children(func() {
 										ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
 											ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
@@ -245,12 +298,22 @@ func (m *Module) renderEndpointToolbar(p uikit.Palette, st *endpointToolState, t
 												}
 											})
 
-											ui.Text(ep).Style(style.FontSize(p.FS(10)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.SingleLine(true)).Direction(ui.LeftToRight)
+											ui.Text(m.maskEndpoint(ep)).Style(style.FontSize(p.FS(10)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextMuted), style.SingleLine(true)).Direction(ui.LeftToRight)
 										})
 										uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, i18n.T("t_shared_ep_relay_pick_tag"))
 									})
 									rowBtn.OnClick(uikit.Action(func() {
+										prevURL := *target.BaseURL
 										*target.BaseURL = ep
+										if registry.IsDifferentUpstreamEndpoint(prevURL, ep) {
+											// 跨上游切换预设必须清空旧密钥，严禁把旧供应商凭据发给新供应商（DEC.md 凭据隔离）
+											*target.APIKey = ""
+											st.CredBaseURL = ""
+											st.ReplaceMismatchedModel = true
+											if target.OnCrossUpstreamCleared != nil {
+												target.OnCrossUpstreamCleared()
+											}
+										}
 										if target.Name != nil {
 											*target.Name = agentsPresetLabel(preCopy)
 										}
@@ -269,9 +332,12 @@ func (m *Module) renderEndpointToolbar(p uikit.Palette, st *endpointToolState, t
 											target.OnURLChanged()
 										}
 										st.PickerOpen = false
-										st.FetchResult = nil
-										st.FetchErr = ""
+										m.clearEndpointToolsResults(st)
 										st.ProbeResult = nil
+										if target.WireAPI != nil && target.ProtocolForWire != nil {
+											target.Protocol = target.ProtocolForWire(*target.WireAPI)
+										}
+										m.scheduleAutoFetchModels(st, target, 0)
 										m.bumpEndpointTools(st)
 										m.toast(i18n.T("t_shared_ep_relay_applied"), agentsPresetLabel(preCopy), "success")
 									}))
@@ -292,7 +358,7 @@ func (m *Module) renderEndpointToolbar(p uikit.Palette, st *endpointToolState, t
 			summary := i18n.Tf("t_shared_ep_probe_fail", i18n.Args{
 				"code":   pr.StatusCode,
 				"ms":     pr.LatencyMs,
-				"detail": uikit.TruncateText(pr.Detail, 120),
+				"detail": uikit.TruncateText(m.maskFreeText(pr.Detail), 120),
 			})
 			if pr.OK {
 				bg, fg, brd = p.SuccessSoft, p.Success, p.Success.Alpha(0.35)
@@ -317,7 +383,7 @@ func (m *Module) renderEndpointToolbar(p uikit.Palette, st *endpointToolState, t
 
 				ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(12.5, 12.5), style.TextColor(p.Danger), style.NoShrink(true))
 
-				ui.Text(st.FetchErr).Selectable().Style(style.FontSize(p.FS(11)), style.TextColor(p.Danger), style.Grow(1))
+				ui.Text(m.maskFreeText(st.FetchErr)).Selectable().Style(style.FontSize(p.FS(11)), style.TextColor(p.Danger), style.Grow(1))
 			})
 		}
 
@@ -332,7 +398,6 @@ func (m *Module) renderEndpointToolbar(p uikit.Palette, st *endpointToolState, t
 						"ms":    st.FetchResult.LatencyMs,
 					}))
 
-					ui.Text(i18n.T("t_shared_ep_models_click_hint")).Style(style.FontSize(p.FS(10.5)), style.TextColor(p.TextMuted))
 					ui.Spacer()
 					if len(models) > 10 {
 						ui.Row().Style(style.Width(150), style.Height(24), style.Padding(0, 7), style.Gap(4), style.Radius(6), style.Background(p.Input), style.BorderWidth(1), style.BorderColor(p.Border), style.Align(style.Center)).Children(func() {
@@ -406,19 +471,307 @@ func pickPresetModel(pre registry.ProviderPreset, proto appcfg.Protocol) string 
 	return ""
 }
 
-func (m *Module) fetchModelsAsync(st *endpointToolState, proto appcfg.Protocol, baseURL, apiKey string) {
+func (m *Module) nextEndpointSeq() uint64 {
+	m.endpointOpSeq++
+	return m.endpointOpSeq
+}
+
+func (m *Module) resetEndpointTools(st *endpointToolState, contextKey, baseURL, credBaseURL string, replaceMismatched bool) {
+	if st == nil {
+		return
+	}
+	if st.autoTimer != nil {
+		st.autoTimer.Stop()
+		st.autoTimer = nil
+	}
+	seq := m.nextEndpointSeq()
+	*st = endpointToolState{
+		ContextKey:             contextKey,
+		FetchSeq:               seq,
+		ProbeSeq:               seq,
+		autoSeq:                seq,
+		CredBaseURL:            strings.TrimSpace(credBaseURL),
+		lastFetchedBaseURL:     strings.TrimSpace(baseURL),
+		ReplaceMismatchedModel: replaceMismatched,
+	}
+}
+
+// A saved key with an implicit official URL belongs to the client default.
+func (m *Module) endpointURLChanged(st *endpointToolState, target endpointToolTarget) {
+	if *target.APIKey != "" {
+		if st.CredBaseURL == "" && !st.DefaultCredential {
+			st.CredBaseURL = strings.TrimSpace(*target.BaseURL)
+		} else if registry.IsDifferentUpstreamEndpoint(st.CredBaseURL, *target.BaseURL) {
+			*target.APIKey = ""
+			st.CredBaseURL = ""
+			st.ReplaceMismatchedModel = true
+			if target.OnCrossUpstreamCleared != nil {
+				target.OnCrossUpstreamCleared()
+			}
+		}
+	}
+	m.scheduleAutoFetchModels(st, target, endpointAutoFetchDebounce)
+}
+
+func (m *Module) clearEndpointToolsResults(st *endpointToolState) {
+	if st == nil {
+		return
+	}
+	if st.autoTimer != nil {
+		st.autoTimer.Stop()
+		st.autoTimer = nil
+	}
+	st.autoSeq = m.nextEndpointSeq()
+	st.FetchSeq = m.nextEndpointSeq()
+	st.ProbeSeq = m.nextEndpointSeq()
+	st.Probing = false
+	st.ProbeResult = nil
+	st.UseOnlineCatalog = false
+	st.CatalogPending = false
+	st.FetchingModels = false
+	st.FetchResult = nil
+	st.FetchErr = ""
+	st.lastAutoKey = ""
+}
+
+func effectiveEndpointToolProtocol(ag registry.DiscoveredAgent, wireAPI string) appcfg.Protocol {
+	if len(registry.WireAPIOptionsForAgent(ag.Spec.ID)) == 0 {
+		return ag.Spec.Protocol
+	}
+	switch strings.ToLower(strings.TrimSpace(wireAPI)) {
+	case "messages", "anthropic", "anthropic_messages", "claude_messages":
+		return appcfg.ProtocolAnthropicMessages
+	case "chat", "chat_completions", "openai_chat", "openai_chat_completions":
+		return appcfg.ProtocolOpenAIChat
+	case "gemini", "gemini_generate":
+		return appcfg.ProtocolGemini
+	case "responses", "openai_responses":
+		if ag.Spec.Protocol == appcfg.ProtocolGrokResponses {
+			return appcfg.ProtocolGrokResponses
+		}
+		return appcfg.ProtocolOpenAIResponses
+	case "grok_responses":
+		return appcfg.ProtocolGrokResponses
+	default:
+		return ag.Spec.Protocol
+	}
+}
+
+func isLocalLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func isLocalLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return isLocalLoopbackHost(u.Hostname())
+}
+
+// effectiveEndpointFetchAPIKey 实施跨上游凭据隔离：若当前 APIKey 归属于另一上游主机，禁止将其发送至新上游。
+func effectiveEndpointFetchAPIKey(st *endpointToolState, baseURL, apiKey string) (key string, blockedCrossUpstream bool) {
+	key = strings.TrimSpace(apiKey)
+	if key == "" || st == nil {
+		return key, false
+	}
+	credBase := strings.TrimSpace(st.CredBaseURL)
+	if (st.DefaultCredential && credBase == "" && baseURL != "") || (credBase != "" && registry.IsDifferentUpstreamEndpoint(credBase, baseURL)) {
+		if isLocalLoopbackURL(baseURL) {
+			return "", false
+		}
+		return "", true
+	}
+	return key, false
+}
+
+func isAutoFetchableEndpoint(baseURL, apiKey string) bool {
+	raw := strings.TrimSpace(baseURL)
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	hostname := strings.TrimSpace(u.Hostname())
+	if hostname == "" {
+		return false
+	}
+	if isLocalLoopbackHost(hostname) {
+		return true
+	}
+	if !strings.Contains(hostname, ".") && net.ParseIP(hostname) == nil {
+		return false
+	}
+	return strings.TrimSpace(apiKey) != ""
+}
+
+func endpointAutoFetchKey(proto appcfg.Protocol, baseURL, apiKey string) string {
+	normURL := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	sum := sha256.Sum256([]byte(strings.TrimSpace(apiKey)))
+	return string(proto) + "|" + normURL + "|" + hex.EncodeToString(sum[:8])
+}
+
+func (m *Module) cancelEndpointAutoFetch(st *endpointToolState) {
+	if st == nil {
+		return
+	}
+	if st.autoTimer != nil {
+		st.autoTimer.Stop()
+		st.autoTimer = nil
+	}
+	st.autoSeq = m.nextEndpointSeq()
+	st.FetchSeq = m.nextEndpointSeq()
+	st.ProbeSeq = m.nextEndpointSeq()
+	st.Probing = false
+	st.FetchingModels = false
+}
+
+func (m *Module) scheduleAutoFetchModels(st *endpointToolState, target endpointToolTarget, delay time.Duration) {
+	if st == nil || target.BaseURL == nil || target.APIKey == nil || target.Model == nil {
+		return
+	}
+	urlStr := strings.TrimSpace(*target.BaseURL)
+	safeKey, crossBlocked := effectiveEndpointFetchAPIKey(st, urlStr, *target.APIKey)
+	if crossBlocked || !isAutoFetchableEndpoint(urlStr, safeKey) {
+		m.clearEndpointToolsResults(st)
+		return
+	}
+	dedupKey := endpointAutoFetchKey(target.Protocol, urlStr, safeKey)
+	if st.lastAutoKey == dedupKey && (st.FetchingModels || (st.FetchResult != nil && len(st.FetchResult.Models) > 0)) {
+		return
+	}
+	// 地址/密钥/协议变更时立即失效在途旧请求并清空旧结果，避免防抖窗口内旧结果串写
+	m.clearEndpointToolsResults(st)
+	seq := m.nextEndpointSeq()
+	st.autoSeq = seq
+	st.lastAutoKey = dedupKey
+	if delay <= 0 {
+		m.fetchModelsAsync(st, target, urlStr, safeKey)
+		return
+	}
+	expectedCtx := target.ContextKey
+	st.autoTimer = time.AfterFunc(delay, func() {
+		m.updateUI(func() {
+			if st.autoSeq != seq || st.ContextKey != expectedCtx {
+				return
+			}
+			st.autoTimer = nil
+			if st == &m.editorTools && !m.editorDrawer.Open {
+				return
+			}
+			if st == &m.profileTools && !m.profileModal.Open {
+				return
+			}
+			curURL := strings.TrimSpace(*target.BaseURL)
+			curKey, blocked := effectiveEndpointFetchAPIKey(st, curURL, *target.APIKey)
+			if blocked || !isAutoFetchableEndpoint(curURL, curKey) {
+				m.clearEndpointToolsResults(st)
+				m.bumpEndpointTools(st)
+				return
+			}
+			st.lastAutoKey = endpointAutoFetchKey(target.Protocol, curURL, curKey)
+			m.fetchModelsAsync(st, target, curURL, curKey)
+		})
+	})
+}
+
+func fetchedModelsContain(models []fetchedModelItem, targetID string) bool {
+	want := strings.TrimSpace(targetID)
+	if want == "" {
+		return false
+	}
+	for _, item := range models {
+		if strings.EqualFold(item.ID, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func isUtilityNonChatModel(item fetchedModelItem) bool {
+	mode := strings.ToLower(strings.TrimSpace(item.Mode))
+	if mode != "" && mode != "chat" && mode != "responses" && mode != "completion" && mode != "completions" {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(item.ID))
+	for _, kw := range []string{
+		"gpt-image", "image-gen", "imagen", "flux", "sdxl", "stable-diffusion",
+		"recraft", "ideogram", "midjourney", "dall-e", "imagine-image", "imagine-video",
+		"audio-preview", "gpt-4o-audio", "gpt-audio", "speech", "asr", "stt", "tts",
+		"whisper", "transcribe", "realtime", "sora", "veo", "kling", "video",
+		"embedding", "embed-", "rerank", "moderation", "babbage", "davinci",
+		"computer-use", "codex-auto-review",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func pickRecommendedFetchedModel(models []fetchedModelItem) string {
+	for _, item := range models {
+		if !isUtilityNonChatModel(item) {
+			return item.ID
+		}
+	}
+	return ""
+}
+
+func applyFetchedModelsSelection(st *endpointToolState, target endpointToolTarget, fetchedURL string, models []fetchedModelItem) {
+	if target.Model == nil || len(models) == 0 {
+		st.lastFetchedBaseURL = fetchedURL
+		st.ReplaceMismatchedModel = false
+		return
+	}
+	cur := strings.TrimSpace(*target.Model)
+	prevNorm := strings.TrimRight(strings.TrimSpace(st.lastFetchedBaseURL), "/")
+	nextNorm := strings.TrimRight(strings.TrimSpace(fetchedURL), "/")
+	endpointChanged := prevNorm != "" && !registry.SameModelEndpoint(prevNorm, nextNorm)
+	if cur == "" || ((endpointChanged || st.ReplaceMismatchedModel) && !fetchedModelsContain(models, cur)) {
+		if best := pickRecommendedFetchedModel(models); best != "" {
+			*target.Model = best
+		}
+	}
+	st.lastFetchedBaseURL = fetchedURL
+	st.ReplaceMismatchedModel = false
+}
+
+func (m *Module) fetchModelsAsync(st *endpointToolState, target endpointToolTarget, baseURL, apiKey string) {
 	urlStr := strings.TrimSpace(baseURL)
 	if urlStr == "" {
 		st.FetchErr = i18n.T("t_shared_ep_err_missing_url")
 		return
 	}
-	st.FetchSeq++
-	seq := st.FetchSeq
+	safeKey, crossBlocked := effectiveEndpointFetchAPIKey(st, urlStr, apiKey)
+	if crossBlocked {
+		// 严禁把旧上游密钥发往新上游；清掉旧结果并保持静默等待用户输入新密钥
+		m.clearEndpointToolsResults(st)
+		return
+	}
+	proto := target.Protocol
+	seq := m.nextEndpointSeq()
+	st.FetchSeq = seq
 	st.FetchingModels = true
 	st.FetchErr = ""
 	st.FetchResult = nil
+	st.lastAutoKey = endpointAutoFetchKey(proto, urlStr, safeKey)
+	expectedCtx := target.ContextKey
 
-	if m.isDemo() {
+	if m.isDemo() && m.fetchModelsFn == nil {
 		low := strings.ToLower(urlStr)
 		var demoModels []fetchedModelItem
 		if strings.Contains(low, "11434") || strings.Contains(low, "1234") {
@@ -438,18 +791,25 @@ func (m *Module) fetchModelsAsync(st *endpointToolState, proto appcfg.Protocol, 
 			}
 		}
 		st.FetchingModels = false
-		st.FetchResult = &endpointFetchResult{Models: demoModels, LatencyMs: 42, UsedURL: urlStr}
+		st.FetchResult = &endpointFetchResult{Models: demoModels, LatencyMs: 42, UsedURL: urlStr, BaseURL: urlStr}
+		applyFetchedModelsSelection(st, target, urlStr, demoModels)
 		m.bumpEndpointTools(st)
 		return
 	}
 
-	keyStr := strings.TrimSpace(apiKey)
+	startedModel := *target.Model
+	fetcher := m.fetchModelsFn
+	if fetcher == nil {
+		fetcher = func(ctx context.Context, p appcfg.Protocol, u, k string) (endpointFetchResult, error) {
+			return fetchModelsForVersion(ctx, p, u, k, target.ClientVersion)
+		}
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		res, err := fetchModelsHTTP(ctx, proto, urlStr, keyStr)
+		res, err := fetcher(ctx, proto, urlStr, safeKey)
 		m.updateUI(func() {
-			if st.FetchSeq != seq {
+			if st.FetchSeq != seq || st.ContextKey != expectedCtx || strings.TrimSpace(*target.BaseURL) != urlStr {
 				return
 			}
 			st.FetchingModels = false
@@ -464,13 +824,23 @@ func (m *Module) fetchModelsAsync(st *endpointToolState, proto appcfg.Protocol, 
 				return
 			}
 			cp := res
+			if cp.BaseURL == "" {
+				cp.BaseURL = urlStr
+			}
 			st.FetchResult = &cp
+			st.CatalogPending = proto == appcfg.ProtocolOpenAIResponses
+			if *target.Model == startedModel {
+				applyFetchedModelsSelection(st, target, urlStr, cp.Models)
+			} else {
+				st.lastFetchedBaseURL = urlStr
+				st.ReplaceMismatchedModel = false
+			}
 			m.bumpEndpointTools(st)
 		})
 	}()
 }
 
-func (m *Module) probeEndpointAsync(st *endpointToolState, proto appcfg.Protocol, baseURL, apiKey string) {
+func (m *Module) probeEndpointAsync(st *endpointToolState, proto appcfg.Protocol, baseURL, apiKey, version string) {
 	urlStr := strings.TrimSpace(baseURL)
 	if urlStr == "" {
 		st.ProbeResult = &endpointProbeResult{
@@ -480,10 +850,16 @@ func (m *Module) probeEndpointAsync(st *endpointToolState, proto appcfg.Protocol
 		m.bumpEndpointTools(st)
 		return
 	}
-	st.ProbeSeq++
-	seq := st.ProbeSeq
+	safeKey, crossBlocked := effectiveEndpointFetchAPIKey(st, urlStr, apiKey)
+	if crossBlocked {
+		m.clearEndpointToolsResults(st)
+		return
+	}
+	seq := m.nextEndpointSeq()
+	st.ProbeSeq = seq
 	st.Probing = true
 	st.ProbeResult = nil
+	expectedCtx := st.ContextKey
 
 	if m.isDemo() {
 		st.Probing = false
@@ -497,13 +873,12 @@ func (m *Module) probeEndpointAsync(st *endpointToolState, proto appcfg.Protocol
 		return
 	}
 
-	keyStr := strings.TrimSpace(apiKey)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
-		res := probeEndpointHTTP(ctx, proto, urlStr, keyStr)
+		res := probeEndpointHTTP(ctx, proto, urlStr, safeKey, version)
 		m.updateUI(func() {
-			if st.ProbeSeq != seq {
+			if st.ProbeSeq != seq || st.ContextKey != expectedCtx {
 				return
 			}
 			st.Probing = false
@@ -525,7 +900,13 @@ func buildModelsCandidateURLs(baseURL string, proto appcfg.Protocol) ([]string, 
 	add := func(p, q string) {
 		cl := *u
 		cl.Path = p
-		cl.RawQuery = q
+		cl.RawPath = ""
+		if u.RawPath != "" && strings.HasPrefix(p, cleanPath) {
+			cl.RawPath = strings.TrimRight(u.RawPath, "/") + strings.TrimPrefix(p, cleanPath)
+		}
+		if q != "" {
+			cl.RawQuery = strings.TrimPrefix(cl.RawQuery+"&"+q, "&")
+		}
 		s := cl.String()
 		if !seen[s] {
 			seen[s] = true
@@ -536,7 +917,32 @@ func buildModelsCandidateURLs(baseURL string, proto appcfg.Protocol) ([]string, 
 		add(cleanPath+"/v1beta/models", "")
 		add("/v1beta/models", "")
 	}
-	if strings.HasSuffix(cleanPath, "/v1") || strings.HasSuffix(cleanPath, "/v1beta/openai") {
+	if proto == appcfg.ProtocolOpenAIResponses {
+		// 对齐 Codex CLI 真实探测请求（?client_version=），确保兼容目录（如 llysc）返回 Codex 协议过滤后的 models[] 清单；
+		// 若上游不支持该参数，仍自动回退标准 /models 与 /v1/models。
+		cvQuery := "client_version=" + codexCatalogProbeClientVer
+		if strings.HasSuffix(strings.ToLower(cleanPath), "/models") {
+			add(cleanPath, cvQuery)
+			add(cleanPath, "")
+		} else if strings.HasSuffix(cleanPath, "/v1") || strings.HasSuffix(cleanPath, "/v1beta/openai") {
+			add(cleanPath+"/models", cvQuery)
+			add(cleanPath+"/models", "")
+		} else if cleanPath != "" {
+			add(cleanPath+"/models", cvQuery)
+			add(cleanPath+"/v1/models", cvQuery)
+			add(cleanPath+"/models", "")
+			add(cleanPath+"/v1/models", "")
+		} else {
+			add("/v1/models", cvQuery)
+			add("/models", cvQuery)
+			add("/v1/models", "")
+			add("/models", "")
+		}
+		return out, nil
+	}
+	if strings.HasSuffix(strings.ToLower(cleanPath), "/models") {
+		add(cleanPath, "")
+	} else if strings.HasSuffix(cleanPath, "/v1") || strings.HasSuffix(cleanPath, "/v1beta/openai") {
 		add(cleanPath+"/models", "")
 	} else {
 		add(cleanPath+"/v1/models", "")
@@ -546,12 +952,66 @@ func buildModelsCandidateURLs(baseURL string, proto appcfg.Protocol) ([]string, 
 	return out, nil
 }
 
+func effectiveURLPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func isSafeSameOriginRedirect(orig, next *url.URL) bool {
+	if orig == nil || next == nil {
+		return false
+	}
+	if !strings.EqualFold(orig.Hostname(), next.Hostname()) {
+		return false
+	}
+	origScheme := strings.ToLower(orig.Scheme)
+	nextScheme := strings.ToLower(next.Scheme)
+	if origScheme == "https" && nextScheme != "https" {
+		return false
+	}
+	if origScheme == nextScheme && effectiveURLPort(orig) == effectiveURLPort(next) {
+		return true
+	}
+	// 仅允许同主机默认端口 http:80 -> https:443 升级
+	return origScheme == "http" && nextScheme == "https" && effectiveURLPort(orig) == "80" && effectiveURLPort(next) == "443"
+}
+
 func endpointHTTPClient(timeout time.Duration) *http.Client {
 	tr := &http.Transport{Proxy: http.ProxyFromEnvironment}
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: devnet.WrapTransport(devnet.SourceHTTP, tr),
+		// 严禁跨域重定向转发自定义认证头（x-api-key / x-goog-api-key / Authorization）
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("stopped after 5 redirects")
+			}
+			if len(via) > 0 && !isSafeSameOriginRedirect(via[len(via)-1].URL, req.URL) {
+				return errors.New("cross-origin redirect blocked for credential safety")
+			}
+			return nil
+		},
 	}
+}
+
+func stripQueryParam(rawURL, param string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	q := u.Query()
+	q.Del(param)
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 func applyProtocolAuthHeaders(req *http.Request, proto appcfg.Protocol, apiKey string, useAnthropicKey bool) {
@@ -574,6 +1034,12 @@ func applyProtocolAuthHeaders(req *http.Request, proto appcfg.Protocol, apiKey s
 }
 
 func fetchModelsHTTP(ctx context.Context, proto appcfg.Protocol, baseURL, apiKey string) (endpointFetchResult, error) {
+	return fetchModelsForVersion(ctx, proto, baseURL, apiKey, codexCatalogProbeClientVer)
+}
+func fetchModelsForVersion(ctx context.Context, proto appcfg.Protocol, baseURL, apiKey, version string) (endpointFetchResult, error) {
+	if version == "" {
+		version = codexCatalogProbeClientVer
+	}
 	candidates, err := buildModelsCandidateURLs(baseURL, proto)
 	if err != nil {
 		return endpointFetchResult{}, err
@@ -586,6 +1052,10 @@ func fetchModelsHTTP(ctx context.Context, proto appcfg.Protocol, baseURL, apiKey
 
 	var lastErr error
 	for _, target := range candidates {
+		versioned := proto == appcfg.ProtocolOpenAIResponses && strings.Contains(target, "client_version=")
+		if versioned {
+			target = registry.CodexCatalogProbeURL(target, version)
+		}
 		for _, anthKey := range authModes {
 			start := time.Now()
 			req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
@@ -594,6 +1064,9 @@ func fetchModelsHTTP(ctx context.Context, proto appcfg.Protocol, baseURL, apiKey
 				continue
 			}
 			req.Header.Set("Accept", "application/json")
+			if versioned {
+				req.Header.Set("User-Agent", "codex_cli_rs/"+version)
+			}
 			applyProtocolAuthHeaders(req, proto, apiKey, anthKey)
 			resp, derr := client.Do(req)
 			if derr != nil {
@@ -603,13 +1076,22 @@ func fetchModelsHTTP(ctx context.Context, proto appcfg.Protocol, baseURL, apiKey
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 			_ = resp.Body.Close()
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				models := parseFetchedModelsJSON(raw)
+				models, isCodexNative := parseFetchedModelsJSON(raw)
+				if isCodexNative && len(models) == 0 {
+					return endpointFetchResult{}, errors.New("empty Codex catalog")
+				}
 				if len(models) > 0 {
-					return endpointFetchResult{
-						Models:    models,
-						LatencyMs: int(time.Since(start).Milliseconds()),
-						UsedURL:   target,
-					}, nil
+					res := endpointFetchResult{
+						Models:               models,
+						LatencyMs:            int(time.Since(start).Milliseconds()),
+						UsedURL:              target,
+						BaseURL:              baseURL,
+						IsCodexNativeCatalog: isCodexNative && versioned,
+					}
+					if isCodexNative && versioned {
+						res.CodexCatalogURL = stripQueryParam(target, "client_version")
+					}
+					return res, nil
 				}
 				lastErr = fmt.Errorf("HTTP %d: empty model list", resp.StatusCode)
 				continue
@@ -627,52 +1109,75 @@ func fetchModelsHTTP(ctx context.Context, proto appcfg.Protocol, baseURL, apiKey
 	return endpointFetchResult{}, lastErr
 }
 
-func parseFetchedModelsJSON(raw []byte) []fetchedModelItem {
+func parseFetchedModelsJSON(raw []byte) ([]fetchedModelItem, bool) {
+	if models, ok := registry.ParseCodexCatalog(raw); ok {
+		out := make([]fetchedModelItem, 0, len(models))
+		for _, m := range models {
+			out = append(out, fetchedModelItem{ID: m.Slug, DisplayName: *m.Name})
+		}
+		return out, true
+	}
 	var payload struct {
 		Data []struct {
 			ID          string `json:"id"`
 			DisplayName string `json:"display_name"`
+			Mode        string `json:"mode"`
 		} `json:"data"`
 		Models []struct {
-			ID          string `json:"id"`
-			Name        string `json:"name"`
-			DisplayName string `json:"displayName"`
+			Slug             string `json:"slug"`
+			ID               string `json:"id"`
+			Name             string `json:"name"`
+			DisplayName      string `json:"displayName"`
+			DisplayNameSnake string `json:"display_name"`
+			Mode             string `json:"mode"`
 		} `json:"models"`
 	}
 	if json.Unmarshal(raw, &payload) != nil {
-		return nil
+		return nil, false
 	}
 	seen := map[string]bool{}
 	var out []fetchedModelItem
-	add := func(id, disp string) {
+	add := func(id, disp, mode string) {
 		id = strings.TrimSpace(strings.TrimPrefix(id, "models/"))
 		if id == "" || seen[id] {
 			return
 		}
 		seen[id] = true
-		out = append(out, fetchedModelItem{ID: id, DisplayName: strings.TrimSpace(disp)})
+		out = append(out, fetchedModelItem{ID: id, DisplayName: strings.TrimSpace(disp), Mode: strings.TrimSpace(mode)})
 	}
 	for _, d := range payload.Data {
-		add(d.ID, d.DisplayName)
+		add(d.ID, d.DisplayName, d.Mode)
 	}
 	for _, item := range payload.Models {
-		add(firstNonEmpty(item.ID, item.Name), item.DisplayName)
+		if item.Slug != "" {
+			return nil, false
+		}
+		add(firstNonEmpty(item.ID, item.Name), firstNonEmpty(item.DisplayName, item.DisplayNameSnake), item.Mode)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out
+	return out, false
 }
 
-func probeEndpointHTTP(ctx context.Context, proto appcfg.Protocol, baseURL, apiKey string) endpointProbeResult {
+func probeEndpointHTTP(ctx context.Context, proto appcfg.Protocol, baseURL, apiKey, version string) endpointProbeResult {
 	candidates, err := buildModelsCandidateURLs(baseURL, proto)
 	if err != nil {
 		return endpointProbeResult{OK: false, Detail: err.Error()}
 	}
 	client := endpointHTTPClient(12 * time.Second)
 	target := candidates[0]
+	if proto == appcfg.ProtocolOpenAIResponses {
+		if version == "" {
+			version = codexCatalogProbeClientVer
+		}
+		target = registry.CodexCatalogProbeURL(target, version)
+	}
 	start := time.Now()
 	req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if rerr != nil {
 		return endpointProbeResult{OK: false, Detail: rerr.Error(), UsedURL: target}
+	}
+	if proto == appcfg.ProtocolOpenAIResponses {
+		req.Header.Set("User-Agent", "codex_cli_rs/"+version)
 	}
 	applyProtocolAuthHeaders(req, proto, apiKey, proto == appcfg.ProtocolAnthropicMessages)
 	resp, derr := client.Do(req)

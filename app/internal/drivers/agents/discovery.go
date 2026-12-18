@@ -23,9 +23,10 @@ func DiscoverAll(envs []envscan.Environment, customEntries []appcfg.CustomConfig
 	realHomeClean := cleanComparePath(realHome)
 
 	type scanJob struct {
-		idx  int
-		env  envscan.Environment
-		spec AgentSpec
+		idx        int
+		env        envscan.Environment
+		spec       AgentSpec
+		extensions map[string]string
 	}
 
 	totalBuiltIn := len(envs) * len(specs)
@@ -50,15 +51,16 @@ func DiscoverAll(envs []envscan.Environment, customEntries []appcfg.CustomConfig
 			go func() {
 				defer wg.Done()
 				for job := range jobs {
-					builtInResults[job.idx] = discoverSingleAgent(job.env, job.spec, pathOverrides, procSnapshot, appSnapshot, realHomeClean)
+					builtInResults[job.idx] = discoverAgentWithExtensions(job.env, job.spec, pathOverrides, procSnapshot, appSnapshot, realHomeClean, job.extensions)
 				}
 			}()
 		}
 
 		idx := 0
 		for _, env := range envs {
+			extensions := installedExtensions(env, specs)
 			for _, spec := range specs {
-				jobs <- scanJob{idx: idx, env: env, spec: spec}
+				jobs <- scanJob{idx: idx, env: env, spec: spec, extensions: extensions}
 				idx++
 			}
 		}
@@ -85,6 +87,10 @@ func discoverSingleAgent(
 	appSnapshot *installedDesktopSnapshot,
 	realHomeClean string,
 ) DiscoveredAgent {
+	return discoverAgentWithExtensions(env, spec, pathOverrides, procSnapshot, appSnapshot, realHomeClean, installedExtensions(env, []AgentSpec{spec}))
+}
+
+func discoverAgentWithExtensions(env envscan.Environment, spec AgentSpec, pathOverrides map[string]string, procSnapshot map[string][]int, appSnapshot *installedDesktopSnapshot, realHomeClean string, extensions map[string]string) DiscoveredAgent {
 	override := resolveAgentOverride(env, spec.ID, pathOverrides)
 	files := make([]DiscoveredFile, 0, len(spec.ConfigFiles))
 	primaryPath := ""
@@ -134,6 +140,10 @@ func discoverSingleAgent(
 		}
 	} else {
 		installed = anyOwnFileExists || (override != "" && anyExists)
+		if version, registered := extensions[spec.ID]; isExtension && registered {
+			installed = true
+			probe.AppVersion = version
+		}
 		if !installed && probe.HasCLI {
 			installed = true
 		}
@@ -349,6 +359,20 @@ func joinSpecPath(env envscan.Environment, baseDir, relPath string) string {
 		return env.JoinHome(parts...)
 	case "appdata":
 		return env.JoinAppData(parts...)
+	case "local_appdata", "localappdata":
+		return env.JoinLocalAppData(parts...)
+	case "claurst":
+		return resolveClaurstPath(env)
+	case "platform_config":
+		if env.Kind == envscan.KindWindows {
+			return env.JoinAppData(parts...)
+		}
+		if env.OSFamily == "macos" {
+			return env.JoinHome(append([]string{"Library", "Preferences"}, parts...)...)
+		}
+		return env.JoinXDGConfig(parts...)
+	case "warp_cli":
+		return warpCLIConfigPath(env, rel)
 	case "xdg_config":
 		return env.JoinXDGConfig(parts...)
 	case "xdg_data":
@@ -358,6 +382,40 @@ func joinSpecPath(env envscan.Environment, baseDir, relPath string) string {
 	default:
 		return env.JoinHome(parts...)
 	}
+}
+
+func warpCLIConfigPath(env envscan.Environment, file string) string {
+	if env.OSFamily == "macos" {
+		return env.JoinHome(".warp_cli", file)
+	}
+	var stable, oss string
+	if env.Kind == envscan.KindWindows {
+		stable = env.JoinLocalAppData("warp", "Warp", "config", "cli", file)
+		oss = env.JoinLocalAppData("warp", "WarpOss", "config", "cli", file)
+	} else {
+		stable = env.JoinXDGConfig("warp-terminal", "cli", file)
+		oss = env.JoinXDGConfig("warp-oss", "cli", file)
+	}
+	if !fileExists(stable) && (fileExists(oss) || (!isExistingDir(filepath.Dir(stable)) && isExistingDir(filepath.Dir(oss)))) {
+		return oss
+	}
+	return stable
+}
+
+func AgentFilePath(env envscan.Environment, agentID, role string) string {
+	spec, ok := FindSpec(agentID)
+	if !ok {
+		return ""
+	}
+	for _, cf := range spec.ConfigFiles {
+		if cf.Role == role || (role == "" && cf.Primary) {
+			if len(cf.AltRelPaths) == 0 {
+				return joinSpecPath(env, cf.BaseDir, cf.RelPath)
+			}
+			return probeConfigFile(env, cf, "").AbsPath
+		}
+	}
+	return ""
 }
 
 func detectInstalledByDirsOrCLI(env envscan.Environment, spec AgentSpec, primaryPath string, primaryShared bool, _ bool) bool {
@@ -370,9 +428,9 @@ func detectInstalledByDirsOrCLI(env envscan.Environment, spec AgentSpec, primary
 		return isExistingDir(env.JoinHome(".gemini", "antigravity-cli"))
 	case "kiro_cli":
 		return kiroCLIDBPath(env) != ""
-	case "gemini", "cursor_cli", "zcode_cli":
-		// 这些 CLI 与兄弟 IDE/桌面端共享父目录（如 ~/.gemini、~/.cursor、~/.zcode），
-		// 绝不能凭父目录存在误判 CLI 已安装，必须依赖专属配置文件或真实 CLI 可执行文件探测。
+	case "gemini", "cursor_cli", "zcode_cli", "trae_cli", "qoder_cli", "amp", "auggie", "mimo_code", "kilo_cli", "zeroclaw":
+		// 这些 CLI 与兄弟 IDE/桌面端/扩展共享父目录或配置文件（如 ~/.gemini、~/.cursor、~/.zcode、~/.trae、~/.qoder、~/.config/amp、~/.augment、~/.config/mimocode、~/.config/kilo、~/.zeroclaw），
+		// 绝不能凭共享目录或共享配置存在误判 CLI 已安装，必须依赖专属配置文件或真实 CLI 可执行文件探测。
 		return false
 	default:
 		if !primaryShared && primaryPath != "" {

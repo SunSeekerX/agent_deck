@@ -18,6 +18,7 @@ import (
 	"agent_deck/internal/drivers/agents/contract"
 	"agent_deck/internal/kit/formats"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	_ "github.com/mattn/go-sqlite3"
 	"gopkg.in/yaml.v3"
 )
@@ -50,27 +51,7 @@ func DetectOAuthAccount(env envscan.Environment, agentID string) *OAuthAccount {
 
 // MaskAccountPrivacy 按隐私打码规则遮罩邮箱或账号名（保留可读识别度，便于截图录屏）
 func MaskAccountPrivacy(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if at := strings.IndexByte(s, '@'); at > 0 {
-		local := []rune(s[:at])
-		domain := s[at:]
-		switch {
-		case len(local) <= 2:
-			return string(local[:1]) + "***" + domain
-		case len(local) <= 4:
-			return string(local[:1]) + "***" + string(local[len(local)-1:]) + domain
-		default:
-			return string(local[:2]) + "***" + string(local[len(local)-2:]) + domain
-		}
-	}
-	r := []rune(s)
-	if len(r) <= 4 {
-		return string(r[:1]) + "***"
-	}
-	return string(r[:2]) + "***" + string(r[len(r)-2:])
+	return privacy.MaskAccount(raw)
 }
 
 func readFileTrimBOM(path string) ([]byte, error) {
@@ -721,43 +702,206 @@ func normalizeKiroProvider(p string) string {
 	}
 }
 
-func detectGrokOAuth(env envscan.Environment) *OAuthAccount {
-	authPath := env.JoinHome(".grok", "auth.json")
-	raw, err := readFileTrimBOM(authPath)
+const (
+	grokDefaultOAuth2Issuer   = "https://auth.x.ai"
+	grokDefaultOAuth2ClientID = "b1a00492-073a-47ea-816f-4c329264a828"
+	grokDefaultOAuth2Scope    = grokDefaultOAuth2Issuer + "::" + grokDefaultOAuth2ClientID
+	grokAPIKeyScope           = "xai::api_key"
+	grokLegacyScope           = "https://accounts.x.ai/sign-in"
+)
+
+// GrokAuthEntry 表示从 ~/.grok/auth.json 按官方作用域规范选出的单条可用认证记录。
+type GrokAuthEntry struct {
+	Scope        string
+	Key          string
+	AuthMode     string // 规范化后的模式：oidc / api_key / external / ""（旧版无模式字段）
+	UserID       string
+	Email        string
+	FirstName    string
+	LastName     string
+	RefreshToken string
+	ExpiresAt    time.Time
+}
+
+// GrokAuthMeta 记录收藏 Grok 账号快照时解析出的目标作用域与认证方式约束，确保账号池与首页选型完全一致。
+type GrokAuthMeta struct {
+	Teams             []string `json:"teams,omitempty"`
+	Scope             string   `json:"scope,omitempty"`
+	PreferredMethod   string   `json:"preferred_method,omitempty"`
+	ConfiguredScope   string   `json:"configured_scope,omitempty"`
+	DisableAPIKeyAuth bool     `json:"disable_api_key_auth,omitempty"`
+}
+
+func grokAuthPolicy(raw []byte, getenv func(string) string) (GrokAuthMeta, bool) {
+	var p GrokAuthMeta
+	doc, err := formats.ParseTOML(string(raw))
 	if err != nil {
-		return nil
+		return p, false
 	}
+	section := mapField(doc, "grok_com_config")
+	if section == nil {
+		section = mapField(doc, "auth")
+	}
+	p.PreferredMethod = strings.ToLower(stringField(section, "preferred_method"))
+	if p.PreferredMethod != "" && p.PreferredMethod != "api_key" && p.PreferredMethod != "oidc" {
+		return p, false
+	}
+	p.DisableAPIKeyAuth, _ = section["disable_api_key_auth"].(bool)
+	pin := section["force_login_team_uuid"]
+	if getenv != nil {
+		switch strings.ToLower(strings.TrimSpace(getenv("GROK_DISABLE_API_KEY_AUTH"))) {
+		case "", "0", "false", "off", "no":
+		default:
+			p.DisableAPIKeyAuth = true
+		}
+		if team := strings.TrimSpace(getenv("GROK_FORCE_LOGIN_TEAM_ID")); team != "" {
+			if strings.HasPrefix(team, "[") {
+				var teams []string
+				if json.Unmarshal([]byte(team), &teams) != nil {
+					return p, false
+				}
+				pin = teams
+			} else {
+				pin = team
+			}
+		}
+	}
+	if pin != nil {
+		p.DisableAPIKeyAuth = true
+		switch v := pin.(type) {
+		case string:
+			p.Teams = []string{strings.TrimSpace(v)}
+		case []string:
+			p.Teams = v
+		case []any:
+			for _, r := range v {
+				id, _ := r.(string)
+				p.Teams = append(p.Teams, strings.TrimSpace(id))
+			}
+		default:
+			return p, false
+		}
+		if len(p.Teams) == 0 || containsString(p.Teams, "") {
+			return p, false
+		}
+	}
+	for _, kind := range []string{"oidc", "oauth2"} {
+		c := mapField(section, kind)
+		if c == nil {
+			continue
+		}
+		issuer := strings.TrimRight(stringField(c, "issuer"), "/")
+		client := stringField(c, "client_id")
+		if kind == "oauth2" {
+			issuer = firstNonEmptyStr(issuer, grokDefaultOAuth2Issuer)
+			client = firstNonEmptyStr(client, grokDefaultOAuth2ClientID)
+		}
+		if issuer == "" || client == "" {
+			return p, false
+		}
+		p.ConfiguredScope = issuer + "::" + client
+		break
+	}
+	return p, true
+}
+
+func grokEnvironmentPolicy(env envscan.Environment) (GrokAuthMeta, bool) {
+	cfg, err := readFileTrimBOM(env.JoinHome(".grok", "config.toml"))
+	if err != nil && !os.IsNotExist(err) {
+		return GrokAuthMeta{}, false
+	}
+	getenv := os.Getenv
+	if env.Kind == envscan.KindWSL {
+		getenv = buildWSLEnvLookup(env)
+	}
+	return grokAuthPolicy(cfg, getenv)
+}
+
+func readGrokAuth(env envscan.Environment) ([]byte, GrokAuthMeta, GrokAuthEntry, bool) {
+	raw, err := readFileTrimBOM(env.JoinHome(".grok", "auth.json"))
+	if err != nil {
+		return nil, GrokAuthMeta{}, GrokAuthEntry{}, false
+	}
+	p, ok := grokEnvironmentPolicy(env)
+	if !ok {
+		return nil, p, GrokAuthEntry{}, false
+	}
+	ent, ok := selectGrokEntry(raw, p, nil)
+	p.Scope = ent.Scope
+	return raw, p, ent, ok
+}
+
+// SavedGrokAuthEntry checks the saved identity before exposing a credential to the pool.
+func SavedGrokAuthEntry(acc SavedOAuthAccount) (GrokAuthEntry, bool) {
+	return savedGrokEntry(acc, false)
+}
+
+func savedGrokEntry(acc SavedOAuthAccount, allowExternal bool) (GrokAuthEntry, bool) {
+	var raw []byte
+	var p GrokAuthMeta
+	for _, f := range acc.Files {
+		switch f.RelKey {
+		case "grok_auth":
+			raw = []byte(f.Content)
+		case "grok_auth_meta":
+			if json.Unmarshal([]byte(f.Content), &p) != nil || strings.TrimSpace(p.Scope) == "" {
+				return GrokAuthEntry{}, false
+			}
+		}
+	}
+	ent, ok := selectGrokEntry(raw, p, &acc)
+	if !ok || (!allowExternal && ent.AuthMode == "external") {
+		return GrokAuthEntry{}, false
+	}
+	return ent, true
+}
+
+func selectGrokEntry(authRaw []byte, policy GrokAuthMeta, saved *SavedOAuthAccount) (GrokAuthEntry, bool) {
 	var entries map[string]struct {
-		Key          string `json:"key"`
-		AuthMode     string `json:"auth_mode"`
+		Key      string `json:"key"`
+		AuthMode string `json:"auth_mode"`
+
 		UserID       string `json:"user_id"`
 		Email        string `json:"email"`
 		FirstName    string `json:"first_name"`
 		LastName     string `json:"last_name"`
-		TeamID       string `json:"team_id"`
 		RefreshToken string `json:"refresh_token"`
 		ExpiresAt    string `json:"expires_at"`
 		OIDCIssuer   string `json:"oidc_issuer"`
 	}
-	if json.Unmarshal(raw, &entries) != nil || len(entries) == 0 {
-		return nil
+	if json.Unmarshal(authRaw, &entries) != nil {
+		return GrokAuthEntry{}, false
 	}
-
-	keys := make([]string, 0, len(entries))
-	for k := range entries {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	for _, k := range keys {
-		ent := entries[k]
-		if ent.Email == "" && ent.Key == "" && ent.RefreshToken == "" {
+	var selected GrokAuthEntry
+	best := 100
+	for scope, ent := range entries {
+		if scope == "" || policy.Scope != "" && policy.Scope != scope || strings.TrimSpace(ent.Key) == "" {
 			continue
 		}
-		email := strings.TrimSpace(ent.Email)
-		name := strings.TrimSpace(strings.TrimSpace(ent.FirstName) + " " + strings.TrimSpace(ent.LastName))
+		mode := strings.ToLower(strings.TrimSpace(ent.AuthMode))
+		if mode == "" {
+			if scope == grokAPIKeyScope {
+				mode = "api_key"
+			} else if ent.OIDCIssuer != "" || ent.RefreshToken != "" || strings.HasPrefix(scope, grokDefaultOAuth2Issuer+"::") {
+				mode = "oidc"
+			}
+		}
+		if mode != "oidc" && mode != "api_key" && mode != "external" {
+			continue
+		}
+		if policy.PreferredMethod != "" && policy.PreferredMethod != mode {
+			continue
+		}
+		if (mode == "api_key") != (scope == grokAPIKeyScope) || mode == "api_key" && policy.DisableAPIKeyAuth {
+			continue
+		}
+		if policy.PreferredMethod != "api_key" && policy.ConfiguredScope != "" && (scope != policy.ConfiguredScope || mode == "api_key") {
+			continue
+		}
 		exp := parseFlexibleTime(ent.ExpiresAt)
-		if claims := decodeJWTPayload(ent.Key); claims != nil {
+		email := strings.TrimSpace(ent.Email)
+		claims := decodeJWTPayload(ent.Key)
+		if claims != nil {
 			if email == "" {
 				email = claimString(claims, "email")
 			}
@@ -765,24 +909,91 @@ func detectGrokOAuth(env envscan.Environment) *OAuthAccount {
 				exp = claimUnixTime(claims, "exp")
 			}
 		}
-		account := firstNonEmptyStr(email, ent.UserID, i18n.T("t_err_oauth_xai_signed_in"))
-		return &OAuthAccount{
-			Provider:        "xAI OIDC",
-			Account:         account,
-			DisplayName:     name,
-			Plan:            strings.ToUpper(firstNonEmptyStr(ent.AuthMode, "OIDC")),
-			AuthMethod:      firstNonEmptyStr(ent.AuthMode, "oidc"),
-			ExpiresAt:       exp,
-			Expired:         !exp.IsZero() && time.Now().UTC().After(exp),
-			HasRefreshToken: strings.TrimSpace(ent.RefreshToken) != "",
-			Active:          true,
-			SourcePath:      authPath,
-			Fingerprint:     computeFingerprint("grok", account, ent.UserID, firstNonEmptyStr(ent.RefreshToken, ent.Key)),
-			CanSwitch:       true,
-			SwitchHint:      i18n.T("t_err_oauth_grok_switch_hint"),
+
+		if len(policy.Teams) > 0 {
+			id := firstNonEmptyStr(claimString(claims, "principal_id"), claimString(claims, "principalId"))
+			if id == "" || !containsString(policy.Teams, id) {
+				continue
+			}
+		}
+		candidate := GrokAuthEntry{Scope: scope, Key: strings.TrimSpace(ent.Key), AuthMode: mode, Email: email, UserID: strings.TrimSpace(ent.UserID), FirstName: strings.TrimSpace(ent.FirstName), LastName: strings.TrimSpace(ent.LastName), RefreshToken: strings.TrimSpace(ent.RefreshToken), ExpiresAt: exp}
+		if saved != nil {
+			if saved.AuthMethod != "" && !strings.EqualFold(saved.AuthMethod, mode) {
+				continue
+			}
+			if saved.Fingerprint != "" || (policy.Scope == "" && (len(entries) > 1 || saved.Account != "")) {
+				if saved.Fingerprint != "" {
+					legacy := computeFingerprint("grok", saved.Account, candidate.UserID, firstNonEmptyStr(candidate.RefreshToken, candidate.Key))
+					if saved.Fingerprint != legacy && saved.Fingerprint != candidate.fingerprint(saved.Account) {
+						continue
+					}
+				} else if saved.Account == "" || (!strings.EqualFold(saved.Account, email) && saved.Account != candidate.UserID) {
+					continue
+				}
+			}
+			if selected.Scope != "" {
+				return GrokAuthEntry{}, false
+			}
+			selected = candidate
+			continue
+		}
+		rank := 0
+		if policy.ConfiguredScope == "" && scope != grokDefaultOAuth2Scope {
+			switch {
+			case scope == grokLegacyScope:
+				rank = 1
+			case scope == grokAPIKeyScope:
+				rank = 2
+			case len(entries) == 1 && policy.PreferredMethod == "":
+				rank = 3
+			default:
+				continue
+			}
+		}
+		if rank < best {
+			selected = candidate
+			best = rank
 		}
 	}
-	return nil
+	return selected, selected.Scope != ""
+}
+
+func (e GrokAuthEntry) fingerprint(account string) string {
+	return computeFingerprint("grok", e.Scope, account, e.UserID, firstNonEmptyStr(e.RefreshToken, e.Key))
+}
+
+func detectGrokOAuth(env envscan.Environment) *OAuthAccount {
+	authPath := env.JoinHome(".grok", "auth.json")
+	_, _, ent, ok := readGrokAuth(env)
+	if !ok {
+		return nil
+	}
+
+	name := strings.TrimSpace(ent.FirstName + " " + ent.LastName)
+	account := firstNonEmptyStr(ent.Email, ent.UserID, i18n.T("t_err_oauth_xai_signed_in"))
+	mode := firstNonEmptyStr(ent.AuthMode, "oidc")
+	provider := "xAI OIDC"
+	switch mode {
+	case "api_key":
+		provider = "xAI API"
+	case "external":
+		provider = "xAI External"
+	}
+	return &OAuthAccount{
+		Provider:        provider,
+		Account:         account,
+		DisplayName:     name,
+		Plan:            strings.ToUpper(mode),
+		AuthMethod:      mode,
+		ExpiresAt:       ent.ExpiresAt,
+		Expired:         !ent.ExpiresAt.IsZero() && time.Now().UTC().After(ent.ExpiresAt),
+		HasRefreshToken: ent.RefreshToken != "",
+		Active:          true,
+		SourcePath:      authPath,
+		Fingerprint:     ent.fingerprint(account),
+		CanSwitch:       true,
+		SwitchHint:      i18n.T("t_err_oauth_grok_switch_hint"),
+	}
 }
 
 func detectOpenCodeOAuth(env envscan.Environment) *OAuthAccount {

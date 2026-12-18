@@ -71,6 +71,7 @@ var OSC7501SupportReply = []byte("\x1b]7501;?\x07")
 
 // CommandMark 记录一条由 OSC 133 Shell Integration 捕获的命令执行轨迹。
 type CommandMark struct {
+	memoryOnly bool
 	Command    string
 	ExitCode   *int
 	StartedAt  time.Time
@@ -87,14 +88,15 @@ type StreamCallbacks struct {
 	OnCommandStart       func()
 	OnCommandExec        func()
 	OnCommandEnd         func(exitCode int, hasCode bool)
+	OnCommandRecorded    func(CommandMark)
 	OnCWD                func(path string)
 	OnMissingCommand     func(cmd string)
 }
 
 const (
-	maxOSCStreamBuf               = 4096
+	maxOSCStreamBuf               = 16384
 	minVisibleAlertProgress       = 10
-	DefaultCommandHistoryLimit    = 100
+	DefaultCommandHistoryLimit    = 200
 	DefaultCommandOutputTailBytes = 32 * 1024
 	maxCapturedCommandBytes       = 4096
 )
@@ -105,6 +107,7 @@ var (
 	oscMark912      = []byte("9;12")
 	oscMark912Semi  = []byte("9;12;")
 	oscPrefix7      = []byte("7;")
+	oscPrefix633    = []byte("633;")
 	oscPrefix7501   = []byte("7501;")
 	oscPrefix99     = []byte("99;")
 	oscPrefix133    = []byte("133;")
@@ -337,6 +340,12 @@ func (s *TerminalStreamSniffer) dispatchOSC(raw []byte, cb *StreamCallbacks, que
 	// 1. OSC 133;A / B / C / D[;exitCode]
 	if bytes.HasPrefix(raw, oscPrefix133) {
 		s.handleOSC133(raw[len(oscPrefix133):], cb, history)
+		return
+	}
+
+	// 1.5 OSC 633;E;<escaped_command>[;<nonce>] (VS Code / AgentDeck 精准命令行上报)
+	if raw[0] == '6' && bytes.HasPrefix(raw, oscPrefix633) {
+		s.handleOSC633(raw[len(oscPrefix633):], history)
 		return
 	}
 
@@ -717,6 +726,112 @@ func (s *TerminalStreamSniffer) handleOSC99CWD(rest []byte, cb *StreamCallbacks)
 	}
 }
 
+func (s *TerminalStreamSniffer) handleOSC633(rest []byte, history *CommandHistoryRing) {
+	if history == nil || len(rest) < 2 || rest[1] != ';' {
+		return
+	}
+	switch rest[0] {
+	case 'P':
+		if bytes.Contains(rest[2:], []byte("HasExplicitCmd=1")) {
+			history.enableExplicitMode()
+		}
+	case 'E':
+		payload := rest[2:]
+		if semi := bytes.IndexByte(payload, ';'); semi >= 0 {
+			payload = payload[:semi]
+		}
+		if len(payload) == 0 {
+			history.onExplicitSuppressed()
+			return
+		}
+		cmd := UnescapeOSC633Value(payload)
+		if cmd == "" {
+			history.onExplicitSuppressed()
+			return
+		}
+		history.onExplicitCommand(cmd)
+	}
+}
+
+// StripOSC633Sequences 剥离字节流中全部 OSC 633 控制序列（含 BEL / ST 终止符），
+// 防止持久化 VT 滚动缓冲（buf_*.vt）在磁盘上残留 OSC 633;E 原始命令行与敏感赋值文本。
+func StripOSC633Sequences(raw []byte) []byte {
+	if len(raw) == 0 || !bytes.Contains(raw, []byte("\x1b]633;")) {
+		return raw
+	}
+	out := make([]byte, 0, len(raw))
+	i := 0
+	for i < len(raw) {
+		idx := bytes.Index(raw[i:], []byte("\x1b]633;"))
+		if idx < 0 {
+			out = append(out, raw[i:]...)
+			break
+		}
+		out = append(out, raw[i:i+idx]...)
+		j := i + idx + len("\x1b]633;")
+		for j < len(raw) {
+			if raw[j] == 0x07 {
+				j++
+				break
+			}
+			if raw[j] == 0x1b && j+1 < len(raw) && raw[j+1] == '\\' {
+				j += 2
+				break
+			}
+			j++
+		}
+		i = j
+	}
+	return out
+}
+
+// UnescapeOSC633Value 解码 OSC 633;E 转义序列（\\ -> \、\xHH -> 对应字节）。
+func UnescapeOSC633Value(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return string(raw)
+	}
+	out := make([]byte, 0, len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' || i+1 >= len(raw) {
+			out = append(out, raw[i])
+			continue
+		}
+		next := raw[i+1]
+		if next == '\\' {
+			out = append(out, '\\')
+			i++
+			continue
+		}
+		if (next == 'x' || next == 'X') && i+3 < len(raw) {
+			hi, okHi := parseHexNibble(raw[i+2])
+			lo, okLo := parseHexNibble(raw[i+3])
+			if okHi && okLo {
+				out = append(out, (hi<<4)|lo)
+				i += 3
+				continue
+			}
+		}
+		out = append(out, raw[i])
+	}
+	return string(out)
+}
+
+func parseHexNibble(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
 func (s *TerminalStreamSniffer) handleOSC133(rest []byte, cb *StreamCallbacks, history *CommandHistoryRing) {
 	if len(rest) == 0 {
 		return
@@ -727,8 +842,13 @@ func (s *TerminalStreamSniffer) handleOSC133(rest []byte, cb *StreamCallbacks, h
 	}
 	switch kind {
 	case 'A':
+		var recorded CommandMark
+		var ok bool
 		if history != nil {
-			history.onPromptStart()
+			recorded, ok = history.onPromptStart()
+		}
+		if ok && cb.OnCommandRecorded != nil {
+			cb.OnCommandRecorded(recorded)
 		}
 		if cb.OnPromptStart != nil {
 			cb.OnPromptStart()
@@ -763,8 +883,13 @@ func (s *TerminalStreamSniffer) handleOSC133(rest []byte, cb *StreamCallbacks, h
 				}
 			}
 		}
+		var recorded CommandMark
+		var ok bool
 		if history != nil {
-			history.onCommandEnd(exitCode, hasCode)
+			recorded, ok = history.onCommandEnd(exitCode, hasCode)
+		}
+		if ok && cb.OnCommandRecorded != nil {
+			cb.OnCommandRecorded(recorded)
 		}
 		if cb.OnCommandEnd != nil {
 			cb.OnCommandEnd(exitCode, hasCode)
@@ -889,9 +1014,11 @@ const (
 	cmdPhaseRunning
 )
 
-// CommandHistoryRing 是线程安全的环形命令历史缓冲（默认上限 100 条），
-// 结合 OSC 133 A/B/C/D 自动记录命令文本、最近命令输出尾（上限 32KB）与退出码。
+// CommandHistoryRing 是线程安全的环形命令历史缓冲（默认上限 200 条），
+// 结合 OSC 133 A/B/C/D 与 OSC 633;E 自动记录精确命令文本、最近命令输出尾（上限 32KB）与退出码。
 type CommandHistoryRing struct {
+	persistence    *atomic.Bool
+	privateInput   bool
 	mu             sync.Mutex
 	limit          int
 	maxOutputBytes int
@@ -899,12 +1026,18 @@ type CommandHistoryRing struct {
 	ring     []CommandMark
 	writeIdx int
 	count    int
+	seq      uint64
 
-	phase          uint8
-	cleaner        streamANSICleaner
-	cmdBuf         []byte
-	currentCommand string
-	currentStart   time.Time
+	phase              uint8
+	cleaner            streamANSICleaner
+	cmdBuf             []byte
+	cmdOverflow        bool
+	explicitMode       bool
+	explicitSuppressed bool
+	explicitCmd        string
+	hasExplicitCmd     bool
+	currentCommand     string
+	currentStart       time.Time
 
 	activeOut   []byte
 	lastOut     []byte
@@ -938,26 +1071,44 @@ func (r *CommandHistoryRing) ensureInitLocked() {
 	}
 }
 
-func (r *CommandHistoryRing) onPromptStart() {
+func (r *CommandHistoryRing) onPromptStart() (CommandMark, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.ensureInitLocked()
 
+	var recorded CommandMark
+	var ok bool
 	// 若上一条命令处于执行态且未收到 133;D（例如被中断直接回到提示符），先落库保存其轨迹。
 	if r.phase == cmdPhaseRunning {
 		r.flushCleanerLocked()
 		r.commitActiveOutputLocked()
-		r.pushMarkLocked(CommandMark{
-			Command:    r.currentCommand,
-			StartedAt:  r.currentStart,
-			FinishedAt: time.Now(),
-		})
+		if clean := sanitizeRingCommand(r.currentCommand); clean != "" {
+			mark := CommandMark{
+				Command:    clean,
+				StartedAt:  r.currentStart,
+				FinishedAt: time.Now(),
+			}
+			mark.memoryOnly = r.privateInput || r.memoryOnly()
+			r.pushMarkLocked(mark)
+			recorded = cloneCommandMark(mark)
+			ok = true
+		}
 	}
 	r.phase = cmdPhasePrompt
 	r.cmdBuf = r.cmdBuf[:0]
+	r.cmdOverflow = false
+	r.explicitCmd = ""
+	r.hasExplicitCmd = false
+	r.explicitSuppressed = false
 	r.currentCommand = ""
 	r.cleaner.reset()
+	return recorded, ok
 }
+
+// BindPersistence is called before attaching the ring to a stream. Marks made
+// in layout-only or disabled mode remain local even after a settings change.
+func (r *CommandHistoryRing) BindPersistence(enabled *atomic.Bool) { r.persistence = enabled }
+func (r *CommandHistoryRing) memoryOnly() bool                     { return r.persistence != nil && !r.persistence.Load() }
 
 func (r *CommandHistoryRing) onCommandStart() {
 	r.mu.Lock()
@@ -965,10 +1116,35 @@ func (r *CommandHistoryRing) onCommandStart() {
 	r.ensureInitLocked()
 
 	r.phase = cmdPhaseInput
+	r.privateInput = r.memoryOnly()
 	r.cmdBuf = r.cmdBuf[:0]
+	r.cmdOverflow = false
+	r.explicitCmd = ""
+	r.hasExplicitCmd = false
+	r.explicitSuppressed = false
 	r.currentCommand = ""
 	r.currentStart = time.Now()
 	r.cleaner.reset()
+}
+
+func (r *CommandHistoryRing) enableExplicitMode() {
+	r.mu.Lock()
+	r.explicitMode = true
+	r.mu.Unlock()
+}
+
+func (r *CommandHistoryRing) onExplicitSuppressed() { r.onExplicitCommand("") }
+
+func (r *CommandHistoryRing) onExplicitCommand(raw string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.phase != cmdPhaseInput {
+		return
+	}
+	r.explicitMode = true
+	r.explicitCmd = sanitizeRingCommand(normalizeExplicitCommand(raw))
+	r.hasExplicitCmd = true
+	r.explicitSuppressed = r.explicitCmd == ""
 }
 
 func (r *CommandHistoryRing) onCommandExec() {
@@ -977,15 +1153,29 @@ func (r *CommandHistoryRing) onCommandExec() {
 	r.ensureInitLocked()
 
 	r.flushCleanerLocked()
-	r.currentCommand = normalizeCapturedCommand(r.cmdBuf)
+	if r.explicitSuppressed {
+		r.currentCommand = ""
+	} else if r.hasExplicitCmd {
+		r.currentCommand = sanitizeRingCommand(r.explicitCmd)
+	} else if !r.explicitMode && !r.cmdOverflow {
+		r.currentCommand = sanitizeRingCommand(normalizeCapturedCommand(r.cmdBuf))
+	} else {
+		// Shell 已声明支持 OSC 633;E（如 Shell 已跳过隐私输入），
+		// 绝不回退采集噪声 PTY 回显（防止灰字预测、前导空格与 Ctrl+C 泄露）。
+		r.currentCommand = ""
+	}
 	r.cmdBuf = r.cmdBuf[:0]
+	r.cmdOverflow = false
+	r.explicitCmd = ""
+	r.hasExplicitCmd = false
 	r.activeOut = r.activeOut[:0]
 	r.currentStart = time.Now()
 	r.phase = cmdPhaseRunning
+	r.privateInput = r.privateInput || r.memoryOnly()
 	r.cleaner.reset()
 }
 
-func (r *CommandHistoryRing) onCommandEnd(exitCode int, hasCode bool) {
+func (r *CommandHistoryRing) onCommandEnd(exitCode int, hasCode bool) (CommandMark, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.ensureInitLocked()
@@ -996,6 +1186,8 @@ func (r *CommandHistoryRing) onCommandEnd(exitCode int, hasCode bool) {
 		r.hasLastExit = true
 	}
 
+	var recorded CommandMark
+	var ok bool
 	switch r.phase {
 	case cmdPhaseRunning:
 		r.flushCleanerLocked()
@@ -1005,20 +1197,46 @@ func (r *CommandHistoryRing) onCommandEnd(exitCode int, hasCode bool) {
 			c := exitCode
 			codePtr = &c
 		}
-		r.pushMarkLocked(CommandMark{
-			Command:    r.currentCommand,
-			ExitCode:   codePtr,
-			StartedAt:  r.currentStart,
-			FinishedAt: now,
-		})
+		clean := sanitizeRingCommand(r.currentCommand)
+		if clean != "" {
+			mark := CommandMark{
+				Command:    clean,
+				ExitCode:   codePtr,
+				StartedAt:  r.currentStart,
+				FinishedAt: now,
+			}
+			mark.memoryOnly = r.privateInput || r.memoryOnly()
+			r.pushMarkLocked(mark)
+			recorded = cloneCommandMark(mark)
+			ok = true
+		} else if !r.explicitSuppressed && !r.explicitMode {
+			// 纯 OSC 133 兼容模式允许保留空命令的退出码轨迹（不含敏感文本）
+			r.pushMarkLocked(CommandMark{
+				ExitCode:   codePtr,
+				StartedAt:  r.currentStart,
+				FinishedAt: now,
+			})
+		}
 
 	case cmdPhaseInput:
-		// 兼容未发送 133;C 的 Shell（仅发 A/B/D）：第一行为命令文本，后续为输出尾
+		// 兼容未发送 133;C 的外部 Shell（仅发 A/B/D）：
+		// 显式模式下仅信任非抑制的 633;E；否则严格过滤前导空格、敏感词与 Ctrl+C 取消行。
 		r.flushCleanerLocked()
-		if len(bytes.TrimSpace(r.cmdBuf)) > 0 {
+		cmd := ""
+		var restOut string
+		var hasNL bool
+		if r.explicitSuppressed {
+			cmd = ""
+		} else if r.hasExplicitCmd {
+			cmd = sanitizeRingCommand(r.explicitCmd)
+		} else if !r.explicitMode && !r.cmdOverflow && len(bytes.TrimSpace(r.cmdBuf)) > 0 {
 			raw := string(r.cmdBuf)
-			cmdLine, restOut, hasNL := strings.Cut(raw, "\n")
-			cmd := strings.TrimSpace(cmdLine)
+			cmdLine, rest, nl := strings.Cut(raw, "\n")
+			cmd = sanitizeRingCommand(normalizeCapturedCommand([]byte(cmdLine)))
+			restOut = rest
+			hasNL = nl
+		}
+		if cmd != "" {
 			r.activeOut = r.activeOut[:0]
 			if hasNL {
 				r.appendActiveOutBytesLocked([]byte(restOut))
@@ -1033,19 +1251,28 @@ func (r *CommandHistoryRing) onCommandEnd(exitCode int, hasCode bool) {
 			if started.IsZero() {
 				started = now
 			}
-			r.pushMarkLocked(CommandMark{
+			mark := CommandMark{
 				Command:    cmd,
 				ExitCode:   codePtr,
 				StartedAt:  started,
 				FinishedAt: now,
-			})
+			}
+			mark.memoryOnly = r.privateInput || r.memoryOnly()
+			r.pushMarkLocked(mark)
+			recorded = cloneCommandMark(mark)
+			ok = true
 		}
 	}
 
 	r.phase = cmdPhaseIdle
 	r.cmdBuf = r.cmdBuf[:0]
+	r.cmdOverflow = false
+	r.explicitCmd = ""
+	r.hasExplicitCmd = false
+	r.explicitSuppressed = false
 	r.currentCommand = ""
 	r.cleaner.reset()
+	return recorded, ok
 }
 
 func (r *CommandHistoryRing) feedRawByte(b byte) {
@@ -1090,26 +1317,24 @@ func (r *CommandHistoryRing) emitCommandRuneLocked(ch rune) {
 		}
 		return
 	}
-	if len(r.cmdBuf) >= maxCapturedCommandBytes {
+	if r.cmdOverflow || len(r.cmdBuf)+utf8.RuneLen(ch) > maxCapturedCommandBytes {
+		if ch != '\n' {
+			r.cmdOverflow = true
+		}
 		return
 	}
 	r.cmdBuf = utf8.AppendRune(r.cmdBuf, ch)
 }
 
 func (r *CommandHistoryRing) appendCommandBytesLocked(p []byte) {
-	if len(p) == 0 || len(r.cmdBuf) >= maxCapturedCommandBytes {
+	if r.cmdOverflow || len(p) == 0 {
 		return
 	}
-	rem := maxCapturedCommandBytes - len(r.cmdBuf)
-	if len(p) <= rem {
-		r.cmdBuf = append(r.cmdBuf, p...)
+	if len(r.cmdBuf)+len(p) > maxCapturedCommandBytes {
+		r.cmdOverflow = true
 		return
 	}
-	for k := 0; k < len(p) && len(r.cmdBuf) < maxCapturedCommandBytes; {
-		_, sz := utf8.DecodeRune(p[k:])
-		r.cmdBuf = append(r.cmdBuf, p[k:k+sz]...)
-		k += sz
-	}
+	r.cmdBuf = append(r.cmdBuf, p...)
 }
 
 func (r *CommandHistoryRing) emitOutputRuneLocked(ch rune) {
@@ -1150,11 +1375,110 @@ func (r *CommandHistoryRing) commitActiveOutputLocked() {
 }
 
 func (r *CommandHistoryRing) pushMarkLocked(mark CommandMark) {
+	mark.memoryOnly = mark.memoryOnly || r.memoryOnly()
 	r.ring[r.writeIdx] = mark
 	r.writeIdx = (r.writeIdx + 1) % r.limit
 	if r.count < r.limit {
 		r.count++
 	}
+	r.seq++
+}
+
+func cloneCommandMark(m CommandMark) CommandMark {
+	if m.ExitCode != nil {
+		c := *m.ExitCode
+		m.ExitCode = &c
+	}
+	return m
+}
+
+// Seq 返回环形缓冲的单调变更序号，供视图层与记忆化缓存 O(1) 判定脏态。
+func (r *CommandHistoryRing) Seq() uint64 {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.seq
+}
+
+// SeedCommands 将持久化恢复的本窗口历史命令（按从旧到新顺序）预热回环形缓冲，
+// 自动跳过前导空白与敏感凭据命令，且不污染 LastCommandOutput / LastExitCode。
+func (r *CommandHistoryRing) SeedCommands(cmds []string) int {
+	if r == nil || len(cmds) == 0 {
+		return 0
+	}
+	cleaned := SanitizeWindowCommands(cmds, r.limit)
+	if len(cleaned) == 0 {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ensureInitLocked()
+	for _, cmd := range cleaned {
+		r.pushMarkLocked(CommandMark{Command: cmd})
+	}
+	return len(cleaned)
+}
+
+// RecordExplicitCommand 直接记录一条显式提交的命令（供无 OSC 133 的 CMD 或历史面板直发使用）。
+func (r *CommandHistoryRing) RecordExplicitCommand(cmd string, exitCode *int) (CommandMark, bool) {
+	if r == nil {
+		return CommandMark{}, false
+	}
+	if cmd == "" || cmd[0] == ' ' || cmd[0] == '\t' {
+		return CommandMark{}, false
+	}
+	clean := normalizeExplicitCommand(cmd)
+	if clean == "" || IsSensitiveCommand(clean) {
+		return CommandMark{}, false
+	}
+	now := time.Now()
+	mark := CommandMark{
+		Command:    clean,
+		StartedAt:  now,
+		FinishedAt: now,
+	}
+	if exitCode != nil {
+		c := *exitCode
+		mark.ExitCode = &c
+	}
+	r.mu.Lock()
+	r.ensureInitLocked()
+	mark.memoryOnly = r.memoryOnly()
+	r.pushMarkLocked(mark)
+	r.mu.Unlock()
+	return cloneCommandMark(mark), true
+}
+
+// ExportSafeCommands 导出本窗口去重、按旧到新排序且经敏感词过滤的安全命令列表（上限 limit）。
+func (r *CommandHistoryRing) ExportSafeCommands(limit int) []string {
+	if r == nil {
+		return nil
+	}
+	if limit <= 0 {
+		limit = DefaultCommandHistoryLimit
+	}
+	r.mu.Lock()
+	hasRunningCmd := r.phase == cmdPhaseRunning && r.currentCommand != "" && !r.privateInput
+	if r.count == 0 && !hasRunningCmd {
+		r.mu.Unlock()
+		return nil
+	}
+	raw := make([]string, 0, r.count+1)
+	if r.count > 0 {
+		start := (r.writeIdx - r.count + r.limit) % r.limit
+		for i := 0; i < r.count; i++ {
+			if mark := r.ring[(start+i)%r.limit]; mark.Command != "" && !mark.memoryOnly {
+				raw = append(raw, mark.Command)
+			}
+		}
+	}
+	if hasRunningCmd {
+		raw = append(raw, r.currentCommand)
+	}
+	r.mu.Unlock()
+	return SanitizeWindowCommands(raw, limit)
 }
 
 // RecentCommands 按时间从旧到新返回当前环形队列中的全部命令记录副本。
@@ -1263,9 +1587,10 @@ func (r *CommandHistoryRing) MarkProcessExited(exitCode int) {
 		if started.IsZero() {
 			started = now
 		}
-		if strings.TrimSpace(r.currentCommand) != "" {
+		if clean := sanitizeRingCommand(r.currentCommand); clean != "" {
 			r.pushMarkLocked(CommandMark{
-				Command:    r.currentCommand,
+				memoryOnly: r.privateInput,
+				Command:    clean,
 				ExitCode:   &c,
 				StartedAt:  started,
 				FinishedAt: now,
@@ -1274,6 +1599,10 @@ func (r *CommandHistoryRing) MarkProcessExited(exitCode int) {
 	}
 	r.phase = cmdPhaseIdle
 	r.cmdBuf = r.cmdBuf[:0]
+	r.cmdOverflow = false
+	r.explicitCmd = ""
+	r.hasExplicitCmd = false
+	r.explicitSuppressed = false
 	r.currentCommand = ""
 	r.cleaner.reset()
 }
@@ -1307,14 +1636,45 @@ func (r *CommandHistoryRing) Clear() {
 	defer r.mu.Unlock()
 	r.writeIdx = 0
 	r.count = 0
+	r.seq++
 	r.phase = cmdPhaseIdle
 	r.cmdBuf = r.cmdBuf[:0]
+	r.cmdOverflow = false
+	r.explicitCmd = ""
+	r.hasExplicitCmd = false
 	r.currentCommand = ""
 	r.activeOut = r.activeOut[:0]
 	r.lastOut = r.lastOut[:0]
 	r.lastExit = 0
 	r.hasLastExit = false
 	r.cleaner.reset()
+}
+
+func sanitizeRingCommand(cmd string) string {
+	if cmd == "" || cmd[0] == ' ' || cmd[0] == '\t' {
+		return ""
+	}
+	if IsSensitiveCommand(cmd) {
+		return ""
+	}
+	return cmd
+}
+
+func normalizeExplicitCommand(raw string) string {
+	if len(raw) > maxCapturedCommandBytes {
+		return ""
+	}
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.TrimRight(s, " \t\n")
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	// 超过安全上限时直接放弃，绝不截断成半残命令保存为可执行历史。
+	if len(s) > maxCapturedCommandBytes {
+		return ""
+	}
+	return s
 }
 
 func normalizeCapturedCommand(buf []byte) string {
@@ -1325,7 +1685,19 @@ func normalizeCapturedCommand(buf []byte) string {
 	if nl := strings.IndexByte(s, '\n'); nl >= 0 {
 		s = s[:nl]
 	}
-	return strings.TrimSpace(s)
+	// 严禁在检查前导空白前 TrimSpace，遵守前导空格隐私抑制约定。
+	if s == "" || s[0] == ' ' || s[0] == '\t' {
+		return ""
+	}
+	s = strings.TrimRight(s, " \t\r")
+	if s == "" || len(s) > maxCapturedCommandBytes {
+		return ""
+	}
+	// 拦截被 Ctrl+C 中断取消的 PTY 回显（如 "echo foo^C" / "^C"）。
+	if strings.HasSuffix(s, "^C") || strings.ContainsRune(s, 0x03) {
+		return ""
+	}
+	return s
 }
 
 func trimLeadingUTF8Continuations(b []byte) []byte {
@@ -1572,4 +1944,57 @@ func (c *streamANSICleaner) flushLocked(r *CommandHistoryRing, isInput bool) {
 		}
 		c.utf8Len = rem
 	}
+}
+
+// HistoryPreviewFilter drops OSC 633 before a bounded preview can trim away
+// the escape prefix. The caller serializes Feed and consumes its result inline.
+type HistoryPreviewFilter struct {
+	prefix   int
+	skipping bool
+	escape   bool
+	scratch  []byte
+}
+
+func (f *HistoryPreviewFilter) Feed(data []byte) []byte {
+	const prefix = "\x1b]633;"
+	if f.prefix == 0 && !f.skipping && bytes.IndexByte(data, 0x1b) < 0 {
+		return data
+	}
+	out := f.scratch[:0]
+	for len(data) > 0 {
+		if f.skipping {
+			b := data[0]
+			data = data[1:]
+			if b == 7 || f.escape && b == '\\' {
+				f.skipping = false
+			}
+			f.escape = b == 0x1b
+			continue
+		}
+		if f.prefix == 0 {
+			idx := bytes.IndexByte(data, 0x1b)
+			if idx < 0 {
+				out = append(out, data...)
+				break
+			}
+			out = append(out, data[:idx]...)
+			data = data[idx:]
+		}
+		if data[0] != prefix[f.prefix] {
+			out = append(out, prefix[:f.prefix]...)
+			f.prefix = 0
+			continue
+		}
+		data = data[1:]
+		f.prefix++
+		if f.prefix == len(prefix) {
+			f.prefix = 0
+			f.skipping = true
+			f.escape = false
+		}
+	}
+	if cap(out) <= 64*1024 {
+		f.scratch = out[:0]
+	}
+	return out
 }

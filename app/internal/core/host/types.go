@@ -44,7 +44,9 @@ const (
 	ModuleTerminal      ModuleID = "terminal"
 	ModuleSSH           ModuleID = "ssh"
 	ModuleChat          ModuleID = "chat"
+	ModuleAssistant     ModuleID = "assistant"
 	ModuleSFTP          ModuleID = "sftp"
+	ModuleCompare       ModuleID = "compare"
 	ModuleCostLedger    ModuleID = "cost_ledger"
 	ModuleCodeWorkspace ModuleID = "code_workspace"
 )
@@ -122,13 +124,16 @@ type EditorOpenRequest struct {
 
 // ConfirmSpec 描述通用二次确认或高风险操作弹窗规格
 type ConfirmSpec struct {
-	Title        string
-	Message      string
-	Details      string
-	ConfirmLabel string
-	Danger       bool
-	OnConfirm    func()
-	OnCancel     func()
+	Title         string
+	Message       string
+	MaskedMessage string // 无法从自由文本推断的账号等，由业务域提供脱敏版本。
+	Details       string
+	ConfirmLabel  string
+	Danger        bool
+	OnConfirm     func()
+	OnCancel      func()
+	RetriggerRect ui.Rect // 可选：触发按钮（如关闭 ×）的窗口热区，弹窗展开后再次点击该热区穿透蒙层直接确认
+	RetriggerKey  string  // 可选：同一操作防重入键，已打开同键确认弹窗时再次触发直接确认
 }
 
 // ToastSpec 描述轻提示通知规格
@@ -211,4 +216,21 @@ type WorkspaceRoutePayload struct {
 	Branch         string
 	FocusSessionID string
 	Layout         string
+}
+
+// CompareRoutePayload 描述跨模块或 CLI 唤起全能对比与合并工作台（Compare Studio）的结构化意图。
+type CompareRoutePayload struct {
+	SessionKind string // auto | folder | folder_merge | folder_sync | text | text_merge | table | hex | picture | mp3 | version | registry | home
+	Left        string
+	Right       string
+	Base        string // 3-way merge 共同祖先（Center）
+	Output      string // 3-way merge 输出路径
+	LeftHostID  string // 可选：SSH/SFTP 主机 ID
+	RightHostID string // 可选：SSH/SFTP 主机 ID
+	Title       string
+	Clipboard   bool // 打开剪贴板对比
+	SelectLeft  bool // 仅将 Left 记录为待对比左侧项（仿 Explorer Select Left）
+	LeftText    string
+	RightText   string
+	BaseText    string
 }

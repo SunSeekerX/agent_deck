@@ -11,6 +11,12 @@ import (
 // ProtocolID 标识已注册的模型线协议，与 appcfg.Protocol 保持完全对齐。
 type ProtocolID string
 
+const (
+	GeminiTextSignature    = "gem_text:"
+	GeminiPartSignature    = "gem_part:"
+	GeminiThoughtSignature = "gem_thought:"
+)
+
 type ResponseIdentityCodec interface {
 	ResponseIdentityPaths() [][]string
 }
@@ -140,15 +146,20 @@ type CanonicalRequest struct {
 
 // Usage 记录单次模型调用的完整 Token 统计明细。
 type Usage struct {
-	InputTokens      int64 `json:"input_tokens"`
-	OutputTokens     int64 `json:"output_tokens"`
-	CacheReadTokens  int64 `json:"cache_read_tokens,omitempty"`
-	CacheWriteTokens int64 `json:"cache_write_tokens,omitempty"`
-	ReasoningTokens  int64 `json:"reasoning_tokens,omitempty"`
+	InputTokens       int64 `json:"input_tokens"`
+	OutputTokens      int64 `json:"output_tokens"`
+	CacheReadTokens   int64 `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens  int64 `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens   int64 `json:"reasoning_tokens,omitempty"`
+	EstimatedOutput   bool  `json:"-"`
+	StreamTotalTokens int64 `json:"-"`
+	ToolPromptTokens  int64 `json:"-"` // Gemini toolUsePromptTokenCount 独立分桶，保障乱序与重复快照合并幂等
 }
 
 // CanonicalResponse 表示非流式响应的规范表示。
 type CanonicalResponse struct {
+	// Unfinished prevents a partial provider response from authorizing a downstream action.
+	Unfinished bool                       `json:"-"`
 	ID         string                     `json:"id"`
 	Model      string                     `json:"model"`
 	Role       string                     `json:"role,omitempty"`

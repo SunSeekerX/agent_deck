@@ -11,8 +11,12 @@ import {
   buildCanonicalQueryString,
   buildCorsXml,
   buildNormalizedManifest,
+  buildPackageSubprocessEnv,
   buildPublicReadPolicy,
+  buildReleaseSignaturePayload,
   canonicalizeUrlPathname,
+  deriveEd25519PublicKeyBase64,
+  ensureLockedDeltaAvailable,
   extractReferencedVersionsFromManifest,
   joinEncodedUrl,
   normalizeS3Endpoint,
@@ -21,11 +25,15 @@ import {
   parseSha256Sums,
   planVersionPrune,
   resolveDistArtifacts,
+  resolveExistingVersionDeltas,
+  resolveSigningConfig,
   runCommandBounded,
   S3Client,
   signAwsV4,
+  signReleaseAssetEd25519,
+  uploadVersionArtifactsOrdered,
 } from './release_s3.mjs'
-import { reuseImmutableFile, reuseImmutableText } from './release_store.mjs'
+import { ReleaseStore, reuseImmutableFile, reuseImmutableText } from './release_store.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT_DIR = path.resolve(__dirname, '..', '..')
@@ -33,8 +41,8 @@ const ROOT_DIR = path.resolve(__dirname, '..', '..')
 function makeCompleteVersionObjects(prefix, ver) {
   const base = prefix ? `${prefix}/v${ver}` : `v${ver}`
   return [
-    { key: `${base}/agent_deck_v${ver}_windows_amd64_portable.zip`, size: 70_000_000 },
-    { key: `${base}/agent_deck_v${ver}_windows_amd64_setup.exe`, size: 60_000_000 },
+    { key: `${base}/agent_deck_v${ver}_win64_portable.zip`, size: 70_000_000 },
+    { key: `${base}/agent_deck_v${ver}_win64_setup.exe`, size: 60_000_000 },
     { key: `${base}/SHA256SUMS.txt`, size: 200 },
     { key: `${base}/update-windows-amd64.json`, size: 600 },
   ]
@@ -268,8 +276,8 @@ function makeTempReleaseWorkspace(version, { portableBody = 'PORTABLE-V' + versi
     fs.copyFileSync(path.join(ROOT_DIR, 'app', 'scripts', 'run_in_job.ps1'), path.join(scriptsDir, 'run_in_job.ps1'))
   }
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'agent_deck', version: String(version) }))
-  fs.writeFileSync(path.join(distDir, `agent_deck_v${version}_windows_amd64_portable.zip`), portableBody)
-  fs.writeFileSync(path.join(distDir, `agent_deck_v${version}_windows_amd64_setup.exe`), setupBody)
+  fs.writeFileSync(path.join(distDir, `agent_deck_v${version}_win64_portable.zip`), portableBody)
+  fs.writeFileSync(path.join(distDir, `agent_deck_v${version}_win64_setup.exe`), setupBody)
   return {
     dir,
     scriptPath: path.join(scriptsDir, 'release_s3.mjs'),
@@ -277,13 +285,14 @@ function makeTempReleaseWorkspace(version, { portableBody = 'PORTABLE-V' + versi
   }
 }
 
-function seedRemoteVersion(objects, prefix, ver, publicBase = 'http://127.0.0.1/releases') {
+function seedRemoteVersion(objects, prefix, ver, publicBase = 'http://127.0.0.1/releases', { legacy = false } = {}) {
   const cleanPrefix = prefix ? `${prefix}` : ''
   const vPrefix = cleanPrefix ? `${cleanPrefix}/v${ver}` : `v${ver}`
   const pBuf = Buffer.from(`PORTABLE-CONTENT-V${ver}`)
   const sBuf = Buffer.from(`SETUP-CONTENT-V${ver}`)
-  const pName = `agent_deck_v${ver}_windows_amd64_portable.zip`
-  const sName = `agent_deck_v${ver}_windows_amd64_setup.exe`
+  const archTag = legacy ? 'windows_amd64' : 'win64'
+  const pName = `agent_deck_v${ver}_${archTag}_portable.zip`
+  const sName = `agent_deck_v${ver}_${archTag}_setup.exe`
   const manifest = {
     version: String(ver),
     channel: 'stable',
@@ -318,7 +327,7 @@ test('planVersionPrune keeps latest 3 complete versions, ignores incomplete dirs
     ...makeCompleteVersionObjects('agent_deck', 4),
     ...makeCompleteVersionObjects('agent_deck', 10),
     // 残缺上传 v11（只有便携包，没有安装包和清单）不得挤掉正式版本
-    { key: 'agent_deck/v11/agent_deck_v11_windows_amd64_portable.zip', size: 75_000_000 },
+    { key: 'agent_deck/v11/agent_deck_v11_win64_portable.zip', size: 75_000_000 },
   ]
 
   const plan = planVersionPrune(objects, {
@@ -350,9 +359,9 @@ test('planVersionPrune keeps latest 3 complete versions, ignores incomplete dirs
 test('planVersionPrune does NOT delete live v1 when v2-v4 are incomplete uploads', () => {
   const objects = [
     ...makeCompleteVersionObjects('agent_deck', 1),
-    { key: 'agent_deck/v2/agent_deck_v2_windows_amd64_portable.zip', size: 100 },
-    { key: 'agent_deck/v3/agent_deck_v3_windows_amd64_portable.zip', size: 100 },
-    { key: 'agent_deck/v4/agent_deck_v4_windows_amd64_portable.zip', size: 100 },
+    { key: 'agent_deck/v2/agent_deck_v2_win64_portable.zip', size: 100 },
+    { key: 'agent_deck/v3/agent_deck_v3_win64_portable.zip', size: 100 },
+    { key: 'agent_deck/v4/agent_deck_v4_win64_portable.zip', size: 100 },
   ]
   const plan = planVersionPrune(objects, { prefix: 'agent_deck', keepVersions: 3, liveVersions: [1] })
   assert.deepEqual(plan.keptVersions, [1])
@@ -364,8 +373,8 @@ test('extractReferencedVersionsFromManifest extracts both declared version and U
   const versions = extractReferencedVersionsFromManifest(
     {
       version: '1',
-      portableUrl: 'https://ossacc.itssx.com/releases/agent_deck/v1/agent_deck_v1_windows_amd64_portable.zip',
-      installerUrl: 'https://ossacc.itssx.com/releases/agent_deck/v2/agent_deck_v2_windows_amd64_setup.exe',
+      portableUrl: 'https://ossacc.itssx.com/releases/agent_deck/v1/agent_deck_v1_win64_portable.zip',
+      installerUrl: 'https://ossacc.itssx.com/releases/agent_deck/v2/agent_deck_v2_win64_setup.exe',
     },
     'agent_deck'
   )
@@ -430,13 +439,13 @@ test('[#10] signAwsV4 and joinEncodedUrl never double-encode Chinese or space pr
     {
       version: '1',
       publicVersionBaseUrl: joinEncodedUrl('https://cdn.example.com', 'releases', '中文 前缀', 'v1'),
-      portableFile: { name: 'agent_deck_v1_windows_amd64_portable.zip', sha256: 'a'.repeat(64), sizeBytes: 123 },
-      installerFile: { name: 'agent_deck_v1_windows_amd64_setup.exe', sha256: 'b'.repeat(64), sizeBytes: 456 },
+      portableFile: { name: 'agent_deck_v1_win64_portable.zip', sha256: 'a'.repeat(64), sizeBytes: 123 },
+      installerFile: { name: 'agent_deck_v1_win64_setup.exe', sha256: 'b'.repeat(64), sizeBytes: 456 },
     }
   )
   assert.equal(
     m.portableUrl,
-    'https://cdn.example.com/releases/%E4%B8%AD%E6%96%87%20%E5%89%8D%E7%BC%80/v1/agent_deck_v1_windows_amd64_portable.zip'
+    'https://cdn.example.com/releases/%E4%B8%AD%E6%96%87%20%E5%89%8D%E7%BC%80/v1/agent_deck_v1_win64_portable.zip'
   )
 })
 
@@ -460,16 +469,16 @@ test('[#1 & #6] blocks republishing same version (immutable cache) and blocks do
     // 首次发布 v1 成功，且所有不可变文件均携带 If-None-Match: *
     const first = await runNodeScript(ws1.scriptPath, ['--skip-build'], baseEnv)
     assert.equal(first.status, 0, first.stderr || first.stdout)
-    const v1Put = mock.requests.find((r) => r.method === 'PUT' && r.key === 'agent_deck/v1/agent_deck_v1_windows_amd64_portable.zip')
+    const v1Put = mock.requests.find((r) => r.method === 'PUT' && r.key === 'agent_deck/v1/agent_deck_v1_win64_portable.zip')
     assert.equal(v1Put.headers['if-none-match'], '*')
     assert.equal(mock.requests.find((r) => r.method === 'PUT' && r.key === 'agent_deck/update-windows-amd64.json').headers['if-none-match'], '*')
-    const origPortable = mock.objects.get('agent_deck/v1/agent_deck_v1_windows_amd64_portable.zip').body.toString()
+    const origPortable = mock.objects.get('agent_deck/v1/agent_deck_v1_win64_portable.zip').body.toString()
 
     // 再次重复发布 v1（改了包内容）：必须失败退出非 0 且原包完全不被覆盖！
-    fs.writeFileSync(path.join(ws1.dir, 'dist', 'agent_deck_v1_windows_amd64_portable.zip'), 'MUTATED-V1')
+    fs.writeFileSync(path.join(ws1.dir, 'dist', 'agent_deck_v1_win64_portable.zip'), 'MUTATED-V1')
     const dup = await runNodeScript(ws1.scriptPath, ['--skip-build'], baseEnv)
     assert.notEqual(dup.status, 0)
-    assert.equal(mock.objects.get('agent_deck/v1/agent_deck_v1_windows_amd64_portable.zip').body.toString(), origPortable)
+    assert.equal(mock.objects.get('agent_deck/v1/agent_deck_v1_win64_portable.zip').body.toString(), origPortable)
 
     // 发布 v2 成功
     const pub2 = await runNodeScript(ws2.scriptPath, ['--skip-build'], baseEnv)
@@ -564,7 +573,7 @@ test('[#3] --prune-only protects live manifest version and ignores incomplete v2
   mock.objects.set('agent_deck/SHA256SUMS.txt', { body: sumsBuf, contentType: 'text/plain', etag: '"sums1"' })
   // 注入 3 个残缺上传目录 v2, v3, v4
   for (const v of [2, 3, 4]) {
-    mock.objects.set(`agent_deck/v${v}/agent_deck_v${v}_windows_amd64_portable.zip`, {
+    mock.objects.set(`agent_deck/v${v}/agent_deck_v${v}_win64_portable.zip`, {
       body: Buffer.from(`INCOMPLETE-${v}`),
       contentType: 'application/zip',
       etag: `"inc${v}"`,
@@ -583,8 +592,8 @@ test('[#3] --prune-only protects live manifest version and ignores incomplete v2
       RELEASE_S3_SECRET_KEY: 'testsk',
     })
     assert.equal(res.status, 0, res.stderr || res.stdout)
-    assert.equal(mock.objects.has('agent_deck/v1/agent_deck_v1_windows_amd64_portable.zip'), true, 'live v1 must survive prune')
-    assert.equal(mock.objects.has('agent_deck/v1/agent_deck_v1_windows_amd64_setup.exe'), true)
+    assert.equal(mock.objects.has('agent_deck/v1/agent_deck_v1_win64_portable.zip'), true, 'live v1 must survive prune')
+    assert.equal(mock.objects.has('agent_deck/v1/agent_deck_v1_win64_setup.exe'), true)
   } finally {
     ws.cleanup()
     await mock.close()
@@ -636,7 +645,7 @@ test('[#10] end-to-end upload with Chinese + space prefix keeps single-encoded S
     const putReq = mock.requests.find((r) => r.method === 'PUT' && r.key.endsWith('_portable.zip'))
     assert.ok(putReq, 'expected portable zip PUT request')
     assert.equal(putReq.rawPath.includes('%25'), false, `double-encoded path detected: ${putReq.rawPath}`)
-    assert.equal(putReq.key, `${prefix}/v1/agent_deck_v1_windows_amd64_portable.zip`)
+    assert.equal(putReq.key, `${prefix}/v1/agent_deck_v1_win64_portable.zip`)
 
     const manifest = JSON.parse(mock.objects.get(`${prefix}/update-windows-amd64.json`).body.toString())
     assert.equal(new URL(manifest.portableUrl).pathname, putReq.rawPath)
@@ -827,7 +836,7 @@ test('an in-flight publication excludes both pruning and incomplete overwrite wi
     pausedResponse.end('x')
     assert.equal((await writer).status, 0)
     const live = JSON.parse(mock.objects.get('agent_deck/update-windows-amd64.json').body)
-    assert.equal(live.portableSha256, sha256(mock.objects.get('agent_deck/v2/agent_deck_v2_windows_amd64_portable.zip').body))
+    assert.equal(live.portableSha256, sha256(mock.objects.get('agent_deck/v2/agent_deck_v2_win64_portable.zip').body))
   } finally { if (pausedResponse && !pausedResponse.writableEnded) pausedResponse.end('x'); if (writer) await writer; a.cleanup(); b.cleanup(); await mock.close() }
 })
 
@@ -860,14 +869,14 @@ test('a pending deletion excludes a new publisher until its old snapshot has fin
     assert.equal(mock.requests.some((r) => r.method === 'PUT' && r.key.startsWith('agent_deck/v5/')), false)
     resumeDelete()
     assert.equal((await prune).status, 0)
-    assert.equal(mock.objects.has('agent_deck/v4/agent_deck_v4_windows_amd64_portable.zip'), true)
+    assert.equal(mock.objects.has('agent_deck/v4/agent_deck_v4_win64_portable.zip'), true)
   } finally { resumeDelete(); if (prune) await prune; ws.cleanup(); await mock.close() }
 })
 
 test('partly deleted historical releases resume from the persisted exact deletion list', { timeout: 20000 }, async () => {
   let fail = true
   const mock = await createMockS3({ hook(record, _req, res) {
-    if (fail && record.method === 'DELETE' && record.key === 'agent_deck/v1/agent_deck_v1_windows_amd64_setup.exe') {
+    if (fail && record.method === 'DELETE' && record.key === 'agent_deck/v1/agent_deck_v1_win64_setup.exe') {
       res.writeHead(403); res.end('denied'); return true
     }
     return false
@@ -878,7 +887,7 @@ test('partly deleted historical releases resume from the persisted exact deletio
     seedLive(mock, 4)
     const first = await runNodeScript(ws.scriptPath, ['--prune-only'], releaseEnv(mock))
     assert.notEqual(first.status, 0)
-    assert.equal(mock.objects.has('agent_deck/v1/agent_deck_v1_windows_amd64_portable.zip'), false)
+    assert.equal(mock.objects.has('agent_deck/v1/agent_deck_v1_win64_portable.zip'), false)
     const state = JSON.parse(mock.objects.get('agent_deck/.release/state.json').body)
     assert.equal(state.owner, null)
     assert.deepEqual(state.pendingPrune.versions, [1])
@@ -890,7 +899,7 @@ test('partly deleted historical releases resume from the persisted exact deletio
     for (const entry of makeCompleteVersionObjects('agent_deck', 1)) assert.equal(mock.objects.has(entry.key), false)
     assert.equal(mock.objects.has(unrelatedKey), true)
     assert.equal(JSON.parse(mock.objects.get('agent_deck/.release/state.json').body).pendingPrune, null)
-    for (const v of [2, 3, 4]) assert.equal(mock.objects.has(`agent_deck/v${v}/agent_deck_v${v}_windows_amd64_portable.zip`), true)
+    for (const v of [2, 3, 4]) assert.equal(mock.objects.has(`agent_deck/v${v}/agent_deck_v${v}_win64_portable.zip`), true)
   } finally { ws.cleanup(); await mock.close() }
 })
 
@@ -921,7 +930,7 @@ test('a failed root commit resumes the exact immutable artifacts and original ma
 
 test('committed uploads with lost responses are recovered by checking remote bytes, including root commit', { timeout: 20000 }, async () => {
   const lost = new Set()
-  const targets = new Set(['agent_deck/v1/agent_deck_v1_windows_amd64_portable.zip', 'agent_deck/update-windows-amd64.json'])
+  const targets = new Set(['agent_deck/v1/agent_deck_v1_win64_portable.zip', 'agent_deck/update-windows-amd64.json'])
   const mock = await createMockS3({ hook(record, _req, res, { objects }) {
     if (record.method === 'PUT' && targets.has(record.key) && !lost.has(record.key)) {
       lost.add(record.key); storeRecord(objects, record)
@@ -935,7 +944,7 @@ test('committed uploads with lost responses are recovered by checking remote byt
     assert.equal(result.status, 0, result.stderr)
     assert.equal(lost.size, 2)
     const live = JSON.parse(mock.objects.get('agent_deck/update-windows-amd64.json').body)
-    assert.equal(live.portableSha256, sha256(mock.objects.get('agent_deck/v1/agent_deck_v1_windows_amd64_portable.zip').body))
+    assert.equal(live.portableSha256, sha256(mock.objects.get('agent_deck/v1/agent_deck_v1_win64_portable.zip').body))
     assert.equal(JSON.parse(mock.objects.get('agent_deck/.release/state.json').body).owner, null)
   } finally { ws.cleanup(); await mock.close() }
 })
@@ -945,7 +954,7 @@ test('different bytes in an incomplete version are never removed even with the l
   const ws = makeTempReleaseWorkspace(2, { portableBody: 'NEW-BYTES' })
   try {
     seedLive(mock, 1)
-    const key = 'agent_deck/v2/agent_deck_v2_windows_amd64_portable.zip'
+    const key = 'agent_deck/v2/agent_deck_v2_win64_portable.zip'
     mock.objects.set(key, { body: Buffer.from('OLD-BYTES'), etag: '"old"' })
     const res = await runNodeScript(ws.scriptPath, ['--skip-build', '--overwrite-incomplete'], releaseEnv(mock))
     assert.notEqual(res.status, 0)
@@ -1137,8 +1146,8 @@ test('reuseImmutableFile/Text verify via HEAD x-amz-meta-sha256 fast-path and fa
 test('resolveDistArtifacts reuses verified SHA256SUMS once and S3Client.putFile detects mid-upload mutation with keep-alive agents', async () => {
   const mock = await createMockS3()
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent_deck_sha_reuse_'))
-  const portableName = 'agent_deck_v7_windows_amd64_portable.zip'
-  const installerName = 'agent_deck_v7_windows_amd64_setup.exe'
+  const portableName = 'agent_deck_v7_win64_portable.zip'
+  const installerName = 'agent_deck_v7_win64_setup.exe'
   const pBuf = Buffer.from('PORTABLE-V7-DATA')
   const iBuf = Buffer.from('INSTALLER-V7-DATA')
   fs.writeFileSync(path.join(tmpDir, portableName), pBuf)
@@ -1376,5 +1385,501 @@ test('agent_deck Jenkinsfiles enforce manual UserIdCause deploy gate and pnpm fr
     assert.match(content, /when\s*\{\s*expression\s*\{\s*env\.DEPLOY_REQUESTED == 'true'\s*\}\s*\}/)
     assert.match(content, /pnpm install --frozen-lockfile/)
     assert.match(content, /buildDiscarder\(logRotator\(numToKeepStr: '10', artifactNumToKeepStr: '10'\)\)/)
+  }
+})
+
+test('legacy windows_amd64 releases coexist with win64 releases for prune and --rollback', { timeout: 20000 }, async () => {
+  const mock = await createMockS3()
+  const ws = makeTempReleaseWorkspace(5)
+  try {
+    seedRemoteVersion(mock.objects, 'agent_deck', 1, `${mock.endpoint}/releases`, { legacy: true })
+    seedRemoteVersion(mock.objects, 'agent_deck', 2, `${mock.endpoint}/releases`, { legacy: true })
+    seedRemoteVersion(mock.objects, 'agent_deck', 3, `${mock.endpoint}/releases`, { legacy: true })
+    seedRemoteVersion(mock.objects, 'agent_deck', 4, `${mock.endpoint}/releases`)
+    const v4Live = seedRemoteVersion(mock.objects, 'agent_deck', 4, `${mock.endpoint}/releases`)
+    mock.objects.set('agent_deck/update-windows-amd64.json', {
+      body: v4Live.mBuf,
+      contentType: 'application/json',
+      etag: '"live-v4"',
+    })
+
+    // 1. 发布 v5 时自动裁剪最旧的 legacy v1 与 v2，保留 legacy v3 + win64 v4/v5
+    const pub = await runNodeScript(ws.scriptPath, ['--skip-build', '--keep', '3'], releaseEnv(mock))
+    assert.equal(pub.status, 0, pub.stderr || pub.stdout)
+    assert.equal(mock.objects.has('agent_deck/v1/agent_deck_v1_windows_amd64_portable.zip'), false)
+    assert.equal(mock.objects.has('agent_deck/v2/agent_deck_v2_windows_amd64_setup.exe'), false)
+    assert.equal(mock.objects.has('agent_deck/v3/agent_deck_v3_windows_amd64_portable.zip'), true)
+    assert.equal(mock.objects.has('agent_deck/v5/agent_deck_v5_win64_portable.zip'), true)
+
+    // 2. 可安全回滚到仍保留的 legacy windows_amd64 v3
+    const rb = await runNodeScript(ws.scriptPath, ['--rollback', '3'], releaseEnv(mock))
+    assert.equal(rb.status, 0, rb.stderr || rb.stdout)
+    const live = JSON.parse(mock.objects.get('agent_deck/update-windows-amd64.json').body.toString())
+    assert.equal(live.version, '3')
+    assert.match(live.portableUrl, /agent_deck_v3_windows_amd64_portable\.zip$/)
+  } finally {
+    ws.cleanup()
+    await mock.close()
+  }
+})
+
+test('fetch_native_libs.ps1 matches go.mod zvec-go version and auto-replaces stale Zvec DLL without -Force', { timeout: 60000 }, async (t) => {
+  const goMod = fs.readFileSync(path.join(ROOT_DIR, 'app/go.mod'), 'utf8')
+  const goModMatch = goMod.match(/github\.com\/zvec-ai\/zvec-go\s+(v\S+)/)
+  assert.ok(goModMatch, 'app/go.mod should declare github.com/zvec-ai/zvec-go')
+  const zvecVer = goModMatch[1]
+
+  const fetchScriptSrc = path.join(ROOT_DIR, 'app/scripts/fetch_native_libs.ps1')
+  const scriptText = fs.readFileSync(fetchScriptSrc, 'utf8')
+  assert.ok(scriptText.includes(`$ZvecVersion = '${zvecVer}'`), `fetch_native_libs.ps1 should default $ZvecVersion to ${zvecVer}`)
+  const dllShaMatch = scriptText.match(new RegExp(`'${zvecVer.replaceAll('.', '\\.')}'\\s*=\\s*'([0-9a-f]{64})'`, 'g'))
+  assert.ok(dllShaMatch && dllShaMatch.length >= 2, `fetch_native_libs.ps1 should pin both zip and DLL SHA256 for ${zvecVer}`)
+
+  if (process.platform !== 'win32') {
+    t.skip('Windows PowerShell native library sync test')
+    return
+  }
+
+  const expectedDllSha = scriptText.match(/\$zvecPinnedDllShas\s*=\s*@\{[\s\S]*?'v[^']+'\s*=\s*'([0-9a-f]{64})'/)?.[1]
+  assert.ok(expectedDllSha, 'expected pinned Zvec DLL SHA256')
+
+  const cachedZip = path.join(ROOT_DIR, '.agent_tmp', `native_libs_${zvecVer}`, 'zvec-libs-windows-x64.zip')
+  if (!fs.existsSync(cachedZip)) {
+    t.skip(`cached ${zvecVer} archive not present for offline test`)
+    return
+  }
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-zvec-upgrade-'))
+  try {
+    const tmpApp = path.join(tmpRoot, 'app')
+    const tmpScripts = path.join(tmpApp, 'scripts')
+    const tmpLib = path.join(tmpApp, 'lib')
+    const tmpConpty = path.join(tmpLib, 'conpty')
+    const tmpCacheDir = path.join(tmpRoot, '.agent_tmp', `native_libs_${zvecVer}`)
+    fs.mkdirSync(tmpScripts, { recursive: true })
+    fs.mkdirSync(tmpConpty, { recursive: true })
+    fs.mkdirSync(tmpCacheDir, { recursive: true })
+
+    const tmpScript = path.join(tmpScripts, 'fetch_native_libs.ps1')
+    fs.copyFileSync(fetchScriptSrc, tmpScript)
+    fs.writeFileSync(path.join(tmpLib, 'ghostty-vt.dll'), 'DUMMY-GHOSTTY')
+    fs.writeFileSync(path.join(tmpConpty, 'conpty.dll'), 'DUMMY-CONPTY')
+    fs.writeFileSync(path.join(tmpConpty, 'OpenConsole.exe'), 'DUMMY-OPENCONSOLE')
+    // 放入旧版 v0.8.0 假 DLL（同时在 app/lib 与旧版 app/ 根目录）
+    fs.writeFileSync(path.join(tmpLib, 'zvec_c_api.dll'), 'STALE-ZVEC-V0.8.0-DLL')
+    fs.writeFileSync(path.join(tmpApp, 'zvec_c_api.dll'), 'STALE-LEGACY-ZVEC-V0.8.0-DLL')
+    fs.copyFileSync(cachedZip, path.join(tmpCacheDir, 'zvec-libs-windows-x64.zip'))
+
+    const runFetch = () =>
+      spawnSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', tmpScript, '-SkipDuckDBDev'],
+        { encoding: 'utf8', windowsHide: true, timeout: 45000 }
+      )
+
+    // 1. 不传 -Force 的正常构建路径必须自动识别并替换旧版 DLL
+    const r1 = runFetch()
+    assert.equal(r1.status, 0, r1.stderr || r1.stdout)
+    const deployedSha = crypto.createHash('sha256').update(fs.readFileSync(path.join(tmpLib, 'zvec_c_api.dll'))).digest('hex')
+    assert.equal(deployedSha, expectedDllSha, 'stale Zvec DLL must be replaced with verified target version without -Force')
+    assert.equal(fs.existsSync(path.join(tmpApp, 'zvec_c_api.dll')), false, 'legacy root zvec_c_api.dll should be cleaned up')
+
+    // 2. 清除缓存压缩包后再次不传 -Force 运行：已就绪的正确 DLL 必须跳过下载直接通过
+    fs.rmSync(tmpCacheDir, { recursive: true, force: true })
+    const r2 = runFetch()
+    assert.equal(r2.status, 0, r2.stderr || r2.stdout)
+    assert.equal(r2.stdout.includes('正在下载 Alibaba Zvec'), false, 'matching Zvec DLL should not re-download')
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('signReleaseAssetEd25519 binds version, kind, and fromVersion against replay/downgrade', () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519')
+  const pkcs8 = privateKey.export({ format: 'der', type: 'pkcs8' })
+  const seed = pkcs8.subarray(pkcs8.length - 32)
+  const spki = publicKey.export({ format: 'der', type: 'spki' })
+  const pubRaw = spki.subarray(spki.length - 32)
+  const full64B64 = Buffer.concat([seed, pubRaw]).toString('base64')
+  const seed32B64 = seed.toString('base64')
+
+  assert.equal(deriveEd25519PublicKeyBase64(full64B64), pubRaw.toString('base64'))
+
+  const digestHex = crypto.createHash('sha256').update('agent-deck-release-payload').digest('hex')
+  const sig64 = signReleaseAssetEd25519({ version: '6', kind: 'portable', sha256: digestHex, privateKeyBase64: full64B64 })
+  const sig32 = signReleaseAssetEd25519({ version: 'v6', kind: 'portable_zip', sha256: digestHex, privateKeyBase64: seed32B64 })
+  assert.equal(sig64, sig32)
+
+  const okPayload = buildReleaseSignaturePayload({ version: '6', kind: 'portable', sha256: digestHex })
+  assert.equal(crypto.verify(null, okPayload, publicKey, Buffer.from(sig64, 'base64')), true)
+
+  // 跨版本重放降级必须验签失败
+  const replayPayload = buildReleaseSignaturePayload({ version: '7', kind: 'portable', sha256: digestHex })
+  assert.equal(crypto.verify(null, replayPayload, publicKey, Buffer.from(sig64, 'base64')), false)
+
+  // 资产类型混淆必须验签失败
+  const kindPayload = buildReleaseSignaturePayload({ version: '6', kind: 'installer', sha256: digestHex })
+  assert.equal(crypto.verify(null, kindPayload, publicKey, Buffer.from(sig64, 'base64')), false)
+})
+
+test('resolveSigningConfig aborts on missing key file, missing key with embedded pubkey, or pubkey mismatch', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agent_deck_sign_cfg_'))
+  try {
+    fs.mkdirSync(path.join(tmpRoot, 'app'), { recursive: true })
+    // 1. 显式配置不存在的私钥文件必须报错中止，绝不静默跳过签名
+    assert.throws(
+      () => resolveSigningConfig({ signingKeyFile: path.join(tmpRoot, 'missing.key'), rootDir: tmpRoot }),
+      /配置的签名私钥文件不存在/
+    )
+
+    const kp1 = crypto.generateKeyPairSync('ed25519')
+    const seed1 = kp1.privateKey.export({ format: 'der', type: 'pkcs8' }).subarray(-32)
+    const pub1 = kp1.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64')
+    const kp2 = crypto.generateKeyPairSync('ed25519')
+    const seed2 = kp2.privateKey.export({ format: 'der', type: 'pkcs8' }).subarray(-32)
+
+    fs.writeFileSync(path.join(tmpRoot, 'app', 'update_public.key'), `${pub1}\n`, 'utf8')
+
+    // 2. 存在 app/update_public.key 但未提供私钥必须报错中止
+    assert.throws(
+      () => resolveSigningConfig({ rootDir: tmpRoot }),
+      /客户端已开启强制 Ed25519 验签/
+    )
+    // 3. 私钥与 app/update_public.key 不匹配必须报错中止
+    assert.throws(
+      () => resolveSigningConfig({ signingPrivateKey: seed2.toString('base64'), rootDir: tmpRoot }),
+      /不一致/
+    )
+    // 4. 匹配的私钥文件正常通过
+    const keyFile = path.join(tmpRoot, 'release.key')
+    fs.writeFileSync(keyFile, `${seed1.toString('base64')}\n`, 'utf8')
+    const ok = resolveSigningConfig({ signingKeyFile: keyFile, rootDir: tmpRoot })
+    assert.equal(ok.signingPrivateKey, seed1.toString('base64'))
+    assert.equal(ok.embeddedPublicKey, pub1)
+
+    // 5. #15 回归：AGENT_DECK_UPDATE_PUBLIC_KEY 环境变量优先级高于 app/update_public.key（与 build.ps1 一致）
+    const pub2 = kp2.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64')
+    assert.throws(
+      () => resolveSigningConfig({ signingKeyFile: keyFile, envPublicKey: pub2, rootDir: tmpRoot }),
+      /AGENT_DECK_UPDATE_PUBLIC_KEY/,
+      'env public key override must reject private key matching file pubkey instead of env pubkey'
+    )
+    const okEnv = resolveSigningConfig({ signingPrivateKey: seed2.toString('base64'), envPublicKey: pub2, rootDir: tmpRoot })
+    assert.equal(okEnv.embeddedPublicKey, pub2)
+    assert.equal(okEnv.publicKeySource, 'AGENT_DECK_UPDATE_PUBLIC_KEY')
+
+    // 6. 仅通过 AGENT_DECK_UPDATE_PUBLIC_KEY 启用公钥（无文件）但未配私钥也必须拦截
+    fs.rmSync(path.join(tmpRoot, 'app', 'update_public.key'), { force: true })
+    assert.throws(
+      () => resolveSigningConfig({ envPublicKey: pub2, rootDir: tmpRoot }),
+      /AGENT_DECK_UPDATE_PUBLIC_KEY/
+    )
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('uploadVersionArtifactsOrdered uploads binaries and deltas strictly before metadata and rebuilds missing locked delta', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent_deck_ordered_up_'))
+  const pBuf = Buffer.from('V6-PORTABLE-BYTES')
+  const iBuf = Buffer.from('V6-INSTALLER-BYTES')
+  const dBuf = Buffer.from('V5-TO-V6-DELTA-BYTES')
+  const v5Buf = Buffer.from('V5-OLD-PORTABLE-BYTES')
+  const pPath = path.join(tmpDir, 'agent_deck_v6_win64_portable.zip')
+  const iPath = path.join(tmpDir, 'agent_deck_v6_win64_setup.exe')
+  fs.writeFileSync(pPath, pBuf)
+  fs.writeFileSync(iPath, iBuf)
+
+  const initialObjects = new Map([
+    [
+      'agent_deck/v5/agent_deck_v5_win64_portable.zip',
+      { body: v5Buf, contentType: 'application/zip', etag: '"v5p"' },
+    ],
+  ])
+  const mock = await createMockS3({ initialObjects })
+  const client = new S3Client({
+    endpoint: mock.endpoint,
+    bucket: 'releases',
+    region: 'us-east-1',
+    accessKey: 'ak',
+    secretKey: 'sk',
+    forcePathStyle: true,
+  })
+  try {
+    let rebuildCalls = 0
+    const deltaDef = {
+      fromVersion: '5',
+      name: 'agent_deck_v5_to_v6_win64.delta',
+      path: '', // 模拟新工作区本地无 .delta 且远端因上次中断 404 缺失
+      sha256: sha256(dBuf),
+      sizeBytes: dBuf.length,
+      remoteLocked: true,
+    }
+    const sharedFakeDeltaPath = path.join(ROOT_DIR, '.agent_tmp', 'delta_cache', 'agent_deck_v5_to_v6_win64.delta')
+    const sharedExistedBefore = fs.existsSync(sharedFakeDeltaPath)
+    const sharedSizeBefore = sharedExistedBefore ? fs.statSync(sharedFakeDeltaPath).size : -1
+    const isolatedDistDir = path.join(tmpDir, 'dist')
+    const isolatedCacheDir = path.join(tmpDir, 'delta_cache')
+    fs.mkdirSync(isolatedDistDir, { recursive: true })
+
+    await uploadVersionArtifactsOrdered({
+      client,
+      cfg: { prefix: 'agent_deck' },
+      version: '6',
+      versionPrefix: 'agent_deck/v6',
+      portableFile: { name: 'agent_deck_v6_win64_portable.zip', path: pPath, sha256: sha256(pBuf), sizeBytes: pBuf.length },
+      installerFile: { name: 'agent_deck_v6_win64_setup.exe', path: iPath, sha256: sha256(iBuf), sizeBytes: iBuf.length },
+      deltaFiles: [deltaDef],
+      sumsText: `${sha256(pBuf)}  agent_deck_v6_win64_portable.zip\n`,
+      manifestText: '{"version":"6"}\n',
+      distDir: isolatedDistDir,
+      deltaCacheDir: isolatedCacheDir,
+      rebuildDeltaFn: async ({ outPath }) => {
+        rebuildCalls++
+        assert.equal(outPath.startsWith(isolatedCacheDir), true, `rebuild output must stay inside isolated cache dir, got ${outPath}`)
+        fs.writeFileSync(outPath, dBuf)
+        return { sha256: sha256(dBuf), sizeBytes: dBuf.length }
+      },
+    })
+
+    // #8 回归：测试绝不可向真实共享 .agent_tmp/delta_cache 写入或覆盖假补丁
+    assert.equal(fs.existsSync(sharedFakeDeltaPath), sharedExistedBefore, 'test must not pollute shared .agent_tmp/delta_cache')
+    if (sharedExistedBefore) {
+      assert.equal(fs.statSync(sharedFakeDeltaPath).size, sharedSizeBefore, 'test must not overwrite existing shared delta cache')
+    }
+
+    assert.equal(rebuildCalls, 1, 'missing locked delta must be rebuilt from remote source zip and uploaded')
+    assert.equal(mock.objects.has('agent_deck/v6/agent_deck_v5_to_v6_win64.delta'), true)
+
+    // 验证全部 PUT 顺序：metadata (SHA256SUMS.txt / update-windows-amd64.json) 严格在所有二进制与 delta 之后！
+    const putKeys = mock.requests.filter((r) => r.method === 'PUT').map((r) => r.key)
+    const idxPortable = putKeys.indexOf('agent_deck/v6/agent_deck_v6_win64_portable.zip')
+    const idxInstaller = putKeys.indexOf('agent_deck/v6/agent_deck_v6_win64_setup.exe')
+    const idxDelta = putKeys.indexOf('agent_deck/v6/agent_deck_v5_to_v6_win64.delta')
+    const idxSums = putKeys.indexOf('agent_deck/v6/SHA256SUMS.txt')
+    const idxManifest = putKeys.indexOf('agent_deck/v6/update-windows-amd64.json')
+    const lastBinary = Math.max(idxPortable, idxInstaller, idxDelta)
+    assert.ok(idxPortable >= 0 && idxInstaller >= 0 && idxDelta >= 0)
+    assert.ok(idxSums > lastBinary, `SHA256SUMS.txt must upload after all binaries/deltas: ${putKeys.join(', ')}`)
+    assert.ok(idxManifest > lastBinary, `manifest must upload after all binaries/deltas: ${putKeys.join(', ')}`)
+  } finally {
+    client.close()
+    await mock.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('ReleaseStore.resumePrune executes deletion of pruned version with managed .delta files without blocking next release', async () => {
+  const initialObjects = new Map()
+  for (const v of [3, 4, 5, 6]) {
+    for (const obj of makeCompleteVersionObjects('agent_deck', v)) {
+      initialObjects.set(obj.key, { body: Buffer.from(`data-${obj.key}`), contentType: 'application/octet-stream', etag: `"e${v}"` })
+    }
+  }
+  // v3 包含合法受管增量补丁 agent_deck_v2_to_v3_win64.delta
+  const v3DeltaKey = 'agent_deck/v3/agent_deck_v2_to_v3_win64.delta'
+  initialObjects.set(v3DeltaKey, { body: Buffer.from('delta-v2-to-v3'), contentType: 'application/octet-stream', etag: '"d3"' })
+  // v6 包含合法受管增量补丁 agent_deck_v5_to_v6_win64.delta
+  const v6DeltaKey = 'agent_deck/v6/agent_deck_v5_to_v6_win64.delta'
+  initialObjects.set(v6DeltaKey, { body: Buffer.from('delta-v5-to-v6'), contentType: 'application/octet-stream', etag: '"d6"' })
+
+  const mock = await createMockS3({ initialObjects })
+  const client = new S3Client({
+    endpoint: mock.endpoint,
+    bucket: 'releases',
+    region: 'us-east-1',
+    accessKey: 'ak',
+    secretKey: 'sk',
+    forcePathStyle: true,
+  })
+  try {
+    const store = new ReleaseStore(client, 'agent_deck', { pruneConcurrency: 2 })
+    await store.acquire()
+    const objects = await client.listAllObjects('agent_deck/v')
+    const plan = planVersionPrune(objects, { prefix: 'agent_deck', keepVersions: 3, protectVersion: 6, liveVersions: [6] })
+    assert.deepEqual(plan.prunedVersions, [3])
+    assert.equal(plan.deleteObjects.some((o) => o.key === v3DeltaKey), true)
+
+    // 真实写入 pendingPrune 并执行 resumePrune：过去会报「越界对象」并永久锁死后续发布，现在必须干净完成！
+    await store.beginPrune(plan)
+    await store.resumePrune([6])
+    await store.release()
+
+    assert.equal(mock.objects.has(v3DeltaKey), false, 'pruned v3 delta must be deleted from S3')
+    assert.equal(mock.objects.has(v6DeltaKey), true, 'kept v6 delta must remain in S3')
+    assert.equal(store.state.pendingPrune, null, 'pendingPrune must be cleared so subsequent releases proceed')
+    assert.equal(store.state.retiredThrough, 3)
+
+    // 模拟下一次发布再次获取锁与恢复检查：必须无阻塞通过
+    const storeNext = new ReleaseStore(client, 'agent_deck')
+    await storeNext.acquire()
+    await storeNext.resumePrune([6])
+    await storeNext.release()
+  } finally {
+    client.close()
+    await mock.close()
+  }
+})
+
+test('resolveExistingVersionDeltas locks committed version delta set across idempotent retries after older history was pruned', async () => {
+  const v6Manifest = {
+    version: '6',
+    portableUrl: 'https://ossacc.itssx.com/releases/agent_deck/v6/agent_deck_v6_win64_portable.zip',
+    portableSha256: 'a'.repeat(64),
+    portableSizeBytes: 80_000_000,
+    installerUrl: 'https://ossacc.itssx.com/releases/agent_deck/v6/agent_deck_v6_win64_setup.exe',
+    installerSha256: 'b'.repeat(64),
+    installerSizeBytes: 56_000_000,
+    deltas: [
+      {
+        fromVersion: '5',
+        url: 'https://ossacc.itssx.com/releases/agent_deck/v6/agent_deck_v5_to_v6_win64.delta',
+        sha256: '5'.repeat(64),
+        sizeBytes: 5_000_000,
+        signature: 'SIG5',
+      },
+      {
+        fromVersion: '3',
+        url: 'https://ossacc.itssx.com/releases/agent_deck/v6/agent_deck_v3_to_v6_win64.delta',
+        sha256: '3'.repeat(64),
+        sizeBytes: 7_000_000,
+        signature: 'SIG3',
+      },
+    ],
+  }
+  const initialObjects = new Map([
+    [
+      'agent_deck/v6/update-windows-amd64.json',
+      { body: Buffer.from(JSON.stringify(v6Manifest)), contentType: 'application/json', etag: '"m6"' },
+    ],
+  ])
+  const mock = await createMockS3({ initialObjects })
+  const client = new S3Client({
+    endpoint: mock.endpoint,
+    bucket: 'releases',
+    region: 'us-east-1',
+    accessKey: 'ak',
+    secretKey: 'sk',
+    forcePathStyle: true,
+  })
+  try {
+    // 即使 v3 已被清理，重试发布 v6 仍须锁定原有 [v5->v6, v3->v6] 差分集合，防止 SHA256SUMS.txt 漂移冲突
+    const locked = await resolveExistingVersionDeltas({
+      client,
+      versionPrefix: 'agent_deck/v6',
+      version: '6',
+      preLive: { exists: false },
+    })
+    assert.equal(Array.isArray(locked), true)
+    assert.equal(locked.length, 2)
+    assert.deepEqual(
+      locked.map((d) => ({ fromVersion: d.fromVersion, name: d.name, sha256: d.sha256 })),
+      [
+        { fromVersion: '5', name: 'agent_deck_v5_to_v6_win64.delta', sha256: '5'.repeat(64) },
+        { fromVersion: '3', name: 'agent_deck_v3_to_v6_win64.delta', sha256: '3'.repeat(64) },
+      ]
+    )
+  } finally {
+    client.close()
+    await mock.close()
+  }
+})
+
+test('buildNormalizedManifest preserves Ed25519 signatures and delta assets', () => {
+  const manifest = buildNormalizedManifest(
+    { channel: 'stable', publishedAt: '2026-12-11T09:00:00Z', notes: 'v6 delta test' },
+    {
+      version: '6',
+      publicVersionBaseUrl: 'https://ossacc.itssx.com/releases/agent_deck/v6',
+      portableFile: {
+        name: 'agent_deck_v6_win64_portable.zip',
+        sha256: 'a'.repeat(64),
+        sizeBytes: 80_000_000,
+        signature: 'PORTABLE_SIG_B64',
+      },
+      installerFile: {
+        name: 'agent_deck_v6_win64_setup.exe',
+        sha256: 'b'.repeat(64),
+        sizeBytes: 56_000_000,
+        signature: 'INSTALLER_SIG_B64',
+      },
+      deltaFiles: [
+        {
+          fromVersion: '5',
+          name: 'agent_deck_v5_to_v6_win64.delta',
+          sha256: 'c'.repeat(64),
+          sizeBytes: 6_500_000,
+          signature: 'DELTA_SIG_B64',
+        },
+      ],
+    }
+  )
+
+  assert.equal(manifest.portableSignature, 'PORTABLE_SIG_B64')
+  assert.equal(manifest.installerSignature, 'INSTALLER_SIG_B64')
+  assert.equal(Array.isArray(manifest.deltas), true)
+  assert.equal(manifest.deltas.length, 1)
+  assert.deepEqual(manifest.deltas[0], {
+    fromVersion: '5',
+    url: 'https://ossacc.itssx.com/releases/agent_deck/v6/agent_deck_v5_to_v6_win64.delta',
+    sha256: 'c'.repeat(64),
+    sizeBytes: 6_500_000,
+    signature: 'DELTA_SIG_B64',
+  })
+})
+
+test('planVersionPrune includes managed delta files in pruned versions only', () => {
+  const objects = [
+    ...makeCompleteVersionObjects('agent_deck', 6),
+    { key: 'agent_deck/v6/agent_deck_v5_to_v6_win64.delta', size: 5_000_000 },
+    ...makeCompleteVersionObjects('agent_deck', 5),
+    { key: 'agent_deck/v5/agent_deck_v4_to_v5_win64.delta', size: 4_000_000 },
+    ...makeCompleteVersionObjects('agent_deck', 4),
+    ...makeCompleteVersionObjects('agent_deck', 3),
+    { key: 'agent_deck/v3/agent_deck_v2_to_v3_win64.delta', size: 3_000_000 },
+  ]
+  const plan = planVersionPrune(objects, { prefix: 'agent_deck', keepVersions: 3, protectVersion: 6 })
+  assert.deepEqual(plan.keptVersions, [6, 5, 4])
+  assert.deepEqual(plan.prunedVersions, [3])
+  const deletedKeys = plan.deleteObjects.map((o) => o.key)
+  assert.equal(
+    deletedKeys.includes('agent_deck/v3/agent_deck_v2_to_v3_win64.delta'),
+    true,
+    'pruned version delta artifact must be included in deleteObjects'
+  )
+  assert.equal(
+    deletedKeys.includes('agent_deck/v6/agent_deck_v5_to_v6_win64.delta'),
+    false,
+    'kept version delta artifact must be preserved'
+  )
+})
+
+test('buildPackageSubprocessEnv propagates AGENT_DECK_UPDATE_PUBLIC_KEY from .env.release.local into build subprocess', () => {
+  const { privateKey } = crypto.generateKeyPairSync('ed25519')
+  const pkcs8 = privateKey.export({ format: 'der', type: 'pkcs8' })
+  const privSeedB64 = pkcs8.subarray(pkcs8.length - 32).toString('base64')
+  const derivedPub = deriveEd25519PublicKeyBase64(privSeedB64)
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agent_deck_env_pub_'))
+  try {
+    fs.mkdirSync(path.join(tmpRoot, 'app'), { recursive: true })
+    const envLocal = parseEnvFile(`AGENT_DECK_UPDATE_PUBLIC_KEY=${derivedPub}\nRELEASE_SIGNING_PRIVATE_KEY=${privSeedB64}\n`)
+    const resolved = resolveSigningConfig({
+      signingPrivateKey: envLocal.RELEASE_SIGNING_PRIVATE_KEY,
+      envPublicKey: envLocal.AGENT_DECK_UPDATE_PUBLIC_KEY,
+      rootDir: tmpRoot,
+    })
+    assert.equal(resolved.embeddedPublicKey, derivedPub)
+
+    // 即使外层进程环境完全没有 AGENT_DECK_UPDATE_PUBLIC_KEY，也必须原样透传给 package.ps1 / build.ps1 子进程
+    const childEnv = buildPackageSubprocessEnv(resolved, { PATH: 'C:\\Windows' })
+    assert.equal(childEnv.AGENT_DECK_UPDATE_PUBLIC_KEY, derivedPub)
+    assert.equal(childEnv.PATH, 'C:\\Windows')
+
+    // 未配置公钥时不注入空值覆盖
+    const unsignedEnv = buildPackageSubprocessEnv({ embeddedPublicKey: '' }, { PATH: 'C:\\Windows' })
+    assert.equal('AGENT_DECK_UPDATE_PUBLIC_KEY' in unsignedEnv, false)
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true })
   }
 })

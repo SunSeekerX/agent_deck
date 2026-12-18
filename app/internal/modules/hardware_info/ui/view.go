@@ -135,52 +135,59 @@ func (m *Module) renderHardwareModule(p uikit.Palette) {
 
 			ui.Spacer()
 
-			// 右侧操作按钮组（仅随 headerRev 刷新）
-			ui.DynamicOn(func() hwHeaderKey {
-				m.headerRev.Track()
-				return hwHeaderKey{
-					rev:         m.headerRev.Peek(),
-					loaded:      m.ws.Loaded,
-					scanning:    m.ws.Scanning,
-					liveEnabled: m.ws.LiveEnabled,
-					locale:      i18n.Active(),
-				}
-			}, func(_ hwHeaderKey) {
-				ui.Row().Style(s.Gap(3), s.NoShrink(true), s.Align(s.Center), s.Wrap(true)).Children(func() {
-					renderCompactToolbarButton(p, "hw-rescan", uikit.IconRefresh, i18n.T("t_hw_btn_rescan"), m.ws.Scanning, func() {
-						m.ScanAsync(true)
+			// 右侧操作按钮组（动态按钮随状态刷新，导出菜单按钮独立常驻外层，避免扫描完成时销毁已展开菜单）
+			ui.Row().Style(s.Gap(3), s.NoShrink(true), s.Align(s.Center), s.Wrap(true)).Children(func() {
+				ui.DynamicOn(func() hwHeaderKey {
+					m.headerRev.Track()
+					return hwHeaderKey{
+						loaded:      m.ws.Loaded,
+						scanning:    m.ws.Scanning,
+						liveEnabled: m.ws.LiveEnabled,
+						locale:      i18n.Active(),
+					}
+				}, func(_ hwHeaderKey) {
+					ui.Row().Style(s.Gap(3), s.NoShrink(true), s.Align(s.Center), s.Wrap(true)).Children(func() {
+						renderCompactToolbarButton(p, "hw-rescan", uikit.IconRefresh, i18n.T("t_hw_btn_rescan"), m.ws.Scanning, func() {
+							m.ScanAsync(true)
+						})
+						renderCompactToolbarButton(p, "hw-live-toggle", uikit.IconMonitor, i18n.T("t_hw_btn_live_toggle"), m.ws.LiveEnabled, func() {
+							m.ToggleLiveMonitor()
+						})
+						renderCompactToolbarButton(p, "hw-copy-spec", uikit.IconCopy, i18n.T("t_hw_btn_copy_spec"), false, func() {
+							if m.ws.Loaded {
+								m.CopySpecSheetText()
+							}
+						})
 					})
-					renderCompactToolbarButton(p, "hw-live-toggle", uikit.IconMonitor, i18n.T("t_hw_btn_live_toggle"), m.ws.LiveEnabled, func() {
-						m.ToggleLiveMonitor()
-					})
-					renderCompactToolbarButton(p, "hw-copy-spec", uikit.IconCopy, i18n.T("t_hw_btn_copy_spec"), false, func() {
-						if m.ws.Loaded {
-							m.CopySpecSheetText()
-						}
-					})
+				})
 
-					expBtn := ui.ButtonBase().Key("hw-export-menu").Style(
-						s.MinHeight(22), s.Padding(1, 7), s.Radius(6),
-						s.Align(s.Center), s.Gap(3), s.Cursor(s.CursorPointer), s.NoShrink(true),
-						s.Background(p.SurfaceSub.Alpha(0.72)),
-						s.Hover(s.Background(p.SurfaceSub)),
-					).Label(i18n.T("t_hw_btn_export"))
-					expBtn.Children(func() {
-						ui.Icon(uikit.IconDownload).Style(uikit.SizeAttr(11, 11), s.TextColor(p.TextSecondary), s.NoShrink(true))
-						ui.Text(i18n.T("t_hw_btn_export")).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(500))), s.TextColor(p.Text), s.SingleLine(true))
-						ui.Icon(uikit.IconChevronDown).Style(uikit.SizeAttr(9.5, 9.5), s.TextColor(p.TextMuted), s.NoShrink(true))
+				expBtn := ui.ButtonBase().Key("hw-export-menu").Style(
+					s.MinHeight(22), s.Padding(1, 7), s.Radius(6),
+					s.Align(s.Center), s.Gap(3), s.Cursor(s.CursorPointer), s.NoShrink(true),
+					s.Background(p.SurfaceSub.Alpha(0.72)),
+					s.Hover(s.Background(p.SurfaceSub)),
+				).Label(func() string {
+					m.headerRev.Track()
+					return i18n.T("t_hw_btn_export")
+				})
+				expBtn.Children(func() {
+					ui.Icon(uikit.IconDownload).Style(uikit.SizeAttr(11, 11), s.TextColor(p.TextSecondary), s.NoShrink(true))
+					ui.Text(func() string {
+						m.headerRev.Track()
+						return i18n.T("t_hw_btn_export")
+					}).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(500))), s.TextColor(p.Text), s.SingleLine(true))
+					ui.Icon(uikit.IconChevronDown).Style(uikit.SizeAttr(9.5, 9.5), s.TextColor(p.TextMuted), s.NoShrink(true))
+				})
+				expBtn.Menu(func(menu *ui.Menu) {
+					menu.Item(i18n.T("t_hw_export_markdown")).Icon(uikit.MenuIconForSVG(uikit.IconFile)).OnClick(func() {
+						m.ExportReportAsync("md")
 					})
-					expBtn.Menu(func(menu *ui.Menu) {
-						menu.Item(i18n.T("t_hw_export_markdown")).Icon(uikit.MenuIconForSVG(uikit.IconFile)).OnClick(func() {
-							m.ExportReportAsync("md")
-						})
-						menu.Item(i18n.T("t_hw_export_json")).Icon(uikit.MenuIconForSVG(uikit.IconSave)).OnClick(func() {
-							m.ExportReportAsync("json")
-						})
-						menu.Separator()
-						menu.Item(i18n.T("t_hw_copy_markdown")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(func() {
-							m.CopySpecSheetMarkdown()
-						})
+					menu.Item(i18n.T("t_hw_export_json")).Icon(uikit.MenuIconForSVG(uikit.IconSave)).OnClick(func() {
+						m.ExportReportAsync("json")
+					})
+					menu.Separator()
+					menu.Item(i18n.T("t_hw_copy_markdown")).Icon(uikit.MenuIconForSVG(uikit.IconCopy)).OnClick(func() {
+						m.CopySpecSheetMarkdown()
 					})
 				})
 			})

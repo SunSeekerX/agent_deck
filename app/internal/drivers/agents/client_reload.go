@@ -72,8 +72,10 @@ type DaemonPIDRecord struct {
 	StartedAt   time.Time
 	RawFiletime uint64
 	Alive       bool
+	pidRecord   string
 	IsWSL       bool
 	HomeDir     string
+	ExePath     string
 	BootID      string
 	StartTicks  uint64
 	StartText   string
@@ -82,7 +84,7 @@ type DaemonPIDRecord struct {
 // ClientReloadEnv 封装可注入的系统进程与扩展探测依赖，供单元测试完整模拟 Windows/WSL 场景。
 type ClientReloadEnv struct {
 	ListProcesses      func(env envscan.Environment) ([]ProcessRecord, error)
-	ReadCodexDaemon    func(env envscan.Environment, processes []ProcessRecord) (*DaemonPIDRecord, error)
+	ReadCodexDaemon    func(req ClientReloadRequest, processes []ProcessRecord) (*DaemonPIDRecord, error)
 	DetectIDEExtension func(env envscan.Environment, ideID, extPrefix string) bool
 	FindAppAlias       func(aliasName string) string
 	Now                func() time.Time
@@ -90,15 +92,17 @@ type ClientReloadEnv struct {
 
 // ClientReloadRequest 描述一次配置、方案、快速引导、MCP 或 OAuth 账号变更后的运行态检查请求。
 type ClientReloadRequest struct {
-	AgentID          string
-	AgentName        string
-	Env              envscan.Environment
-	ChangeKind       ClientChangeKind
-	ChangedAt        time.Time
-	WrittenPaths     []string
-	ConfigRemovedEnv bool
-	SyncVSCodePlugin bool
-	SubRequests      []ClientReloadRequest
+	AgentID            string
+	AgentName          string
+	Env                envscan.Environment
+	ChangeKind         ClientChangeKind
+	ChangedAt          time.Time
+	WrittenPaths       []string
+	ConfigRemovedEnv   bool
+	SyncVSCodePlugin   bool
+	SubRequests        []ClientReloadRequest
+	daemonHomeDir      string
+	daemonHomeConflict bool
 }
 
 // AffectedRunningClient 表示单个正在运行且受本次配置/账号变更影响的客户端进程组。
@@ -120,6 +124,8 @@ type AffectedRunningClient struct {
 	DaemonBootID      string              `json:"-"`
 	DaemonStartTicks  uint64              `json:"-"`
 	DaemonStartText   string              `json:"-"`
+	DaemonExePath     string              `json:"-"`
+	DaemonHomeDir     string              `json:"-"`
 	StartedAt         time.Time           `json:"startedAt,omitempty"`
 	Stale             bool                `json:"stale"`
 	Required          bool                `json:"required"`
@@ -328,14 +334,16 @@ func EvaluateClientReloadWithEnv(req ClientReloadRequest, probeEnv ClientReloadE
 	}
 
 	leafReq := ClientReloadRequest{
-		AgentID:          agentID,
-		AgentName:        agentName,
-		Env:              req.Env,
-		ChangeKind:       changeKind,
-		ChangedAt:        changedAt,
-		WrittenPaths:     append([]string(nil), req.WrittenPaths...),
-		ConfigRemovedEnv: req.ConfigRemovedEnv,
-		SyncVSCodePlugin: req.SyncVSCodePlugin,
+		daemonHomeDir:      req.daemonHomeDir,
+		daemonHomeConflict: req.daemonHomeConflict,
+		AgentID:            agentID,
+		AgentName:          agentName,
+		Env:                req.Env,
+		ChangeKind:         changeKind,
+		ChangedAt:          changedAt,
+		WrittenPaths:       append([]string(nil), req.WrittenPaths...),
+		ConfigRemovedEnv:   req.ConfigRemovedEnv,
+		SyncVSCodePlugin:   req.SyncVSCodePlugin,
 	}
 	plan := ClientReloadPlan{
 		AgentID:          rawID,
@@ -401,11 +409,12 @@ func EvaluateClientReloadWithEnv(req ClientReloadRequest, probeEnv ClientReloadE
 		plan.Clients = detectKiroCLIAffectedClients(req, changedAt, procs)
 	case "cursor_cli":
 		plan.Clients = detectCursorCLIAffectedClients(req, changedAt, procs)
-	case "cursor", "windsurf", "zed":
+	case "cursor", "windsurf", "zed", "trae", "qoder", "jetbrains", "void":
 		plan.Clients = detectIDECoreAffectedClients(agentID, spec, req, changedAt, procs)
-	case "opencode", "opencode_desktop", "goose", "goose_desktop", "zcode", "zcode_cli", "openclaw", "openclaw_desktop", "dsh", "workbuddy":
+	case "opencode", "opencode_desktop", "goose", "goose_desktop", "zcode", "zcode_cli", "openclaw", "openclaw_desktop", "dsh", "workbuddy",
+		"warp", "dyad", "mimo_code", "mimo_desktop", "zeroclaw", "zeroclaw_desktop", "chatbox", "cherry_studio", "lobehub":
 		plan.Clients = detectHybridOrDesktopAgentClients(agentID, spec, req, changedAt, procs)
-	case "cline", "roo", "kilocode", "vscode_copilot", "continue", "cody", "amazon_q":
+	case "cline", "roo", "kilocode", "vscode_copilot", "continue", "cody", "amazon_q", "amp_ext", "augment", "comate", "twinny":
 		plan.Clients = detectExtensionHostAffectedClients(agentID, spec, req, changedAt, procs, probeEnv)
 	default:
 		if hasSpec {
@@ -428,6 +437,9 @@ func EvaluateClientReloadWithEnv(req ClientReloadRequest, probeEnv ClientReloadE
 		}
 	}
 	for i := range plan.Clients {
+		if plan.Clients[i].IsWSLDaemon {
+			plan.SourceRequests[0].daemonHomeDir = plan.Clients[i].DaemonHomeDir
+		}
 		plan.Clients[i].Env = req.Env
 		plan.Clients[i].ChangedAt = changedAt
 		plan.Clients[i].ObservedAt = observedAt
@@ -466,6 +478,10 @@ func MergeClientReloadPlans(title string, env envscan.Environment, kind ClientCh
 		key := aid + "\x00" + clientReloadEnvironmentKey(r.Env)
 		if idx, ok := seenReqKey[key]; ok {
 			prev := &merged.SourceRequests[idx]
+			if prev.daemonHomeDir == "" {
+				prev.daemonHomeDir = r.daemonHomeDir
+			}
+			prev.daemonHomeConflict = prev.daemonHomeConflict || r.daemonHomeConflict || (r.daemonHomeDir != "" && prev.daemonHomeDir != r.daemonHomeDir)
 			if r.ChangedAt.After(prev.ChangedAt) {
 				prev.ChangedAt = r.ChangedAt
 			}
@@ -571,6 +587,18 @@ func MergeClientReloadPlans(title string, env envscan.Environment, kind ClientCh
 			}
 			indexByID[key] = len(merged.Clients)
 			merged.Clients = append(merged.Clients, cloneAffectedClient(cl))
+		}
+	}
+	for _, sr := range merged.SourceRequests {
+		if sr.daemonHomeConflict {
+			merged.ProbeErrors = append(merged.ProbeErrors, ClientReloadProbeError{Request: sr, Message: codexHomeConflictMessage})
+			kept := merged.Clients[:0]
+			for _, cl := range merged.Clients {
+				if !cl.IsWSLDaemon || !sr.MatchesClient(cl) {
+					kept = append(kept, cl)
+				}
+			}
+			merged.Clients = kept
 		}
 	}
 	merged.ApplyConfirmations()
@@ -743,7 +771,7 @@ var knownIDEHosts = []ideHostDef{
 	{ID: "cursor", Name: "Cursor", ExeNames: []string{"cursor.exe", "cursor"}, ExtDirRel: ".cursor/extensions"},
 	{ID: "windsurf", Name: "Windsurf", ExeNames: []string{"windsurf.exe", "windsurf"}, ExtDirRel: ".windsurf/extensions"},
 	{ID: "kiro", Name: "Kiro", ExeNames: []string{"kiro.exe", "kiro"}, ExtDirRel: ".kiro/extensions"},
-	{ID: "antigravity", Name: "Antigravity", ExeNames: []string{"antigravity.exe", "antigravity"}, ExtDirRel: ".antigravity/extensions"},
+	{ID: "antigravity", Name: "Antigravity", ExeNames: []string{"antigravity ide.exe", "antigravity ide"}, ExtDirRel: ".antigravity/extensions"},
 }
 
 func detectCodexAffectedClients(
@@ -817,11 +845,11 @@ func detectCodexAffectedClients(
 	daemonFiletimes := make(map[int]uint64)
 	var daemonStarted time.Time
 	var daemonFiletime uint64
-	var daemonBootID, daemonStartText string
+	var daemonBootID, daemonStartText, daemonExePath, daemonHomeDir string
 	var daemonStartTicks uint64
 	isWSLDaemon := false
 	if probeEnv.ReadCodexDaemon != nil {
-		rec, err := probeEnv.ReadCodexDaemon(req.Env, procs)
+		rec, err := probeEnv.ReadCodexDaemon(req, procs)
 		daemonErr = err
 		if rec != nil && rec.Alive && rec.PID > 0 {
 			daemonPIDs = append(daemonPIDs, rec.PID)
@@ -829,6 +857,8 @@ func detectCodexAffectedClients(
 			daemonFiletime = rec.RawFiletime
 			isWSLDaemon = rec.IsWSL
 			daemonBootID, daemonStartText, daemonStartTicks = rec.BootID, rec.StartText, rec.StartTicks
+			daemonExePath = strings.TrimSpace(rec.ExePath)
+			daemonHomeDir = strings.TrimSpace(rec.HomeDir)
 			if !rec.StartedAt.IsZero() {
 				daemonStartTimes[rec.PID] = rec.StartedAt
 			}
@@ -851,6 +881,12 @@ func detectCodexAffectedClients(
 		}
 		if process.CreationFiletime != 0 {
 			daemonFiletimes[process.PID] = process.CreationFiletime
+		}
+		if daemonExePath == "" {
+			exe := strings.TrimSpace(process.ExePath)
+			if exe != "" && !strings.HasSuffix(exe, " (deleted)") {
+				daemonExePath = exe
+			}
 		}
 	}
 
@@ -875,12 +911,14 @@ func detectCodexAffectedClients(
 			DaemonBootID:     daemonBootID,
 			DaemonStartTicks: daemonStartTicks,
 			DaemonStartText:  daemonStartText,
+			DaemonExePath:    daemonExePath,
+			DaemonHomeDir:    daemonHomeDir,
 			StartedAt:        daemonStarted,
 			Stale:            isProcessStale(daemonStarted, changedAt),
 			Required:         true,
 			ActionMode:       ActionRestartDaemon,
 			CanKillOnly:      !isWSLDaemon,
-			CLICommand:       "codex app-server daemon restart",
+			CLICommand:       formatCodexDaemonManualCommand(req.Env, daemonHomeDir, isWSLDaemon),
 			ReasonKey:        "t_client_reload_reason_codex_daemon",
 			ReasonText:       i18n.T("t_client_reload_reason_codex_daemon"),
 			GuideHintKey:     guideKey,
@@ -1185,7 +1223,7 @@ func detectAntigravityAffectedClients(req ClientReloadRequest, changedAt time.Ti
 	var deskProcs, cliProcs []ProcessRecord
 	for _, pr := range procs {
 		switch pr.Name {
-		case "antigravity.exe", "antigravity":
+		case "antigravity ide.exe", "antigravity ide":
 			deskProcs = append(deskProcs, pr)
 		case "agy.exe", "agy":
 			cliProcs = append(cliProcs, pr)
@@ -1193,14 +1231,14 @@ func detectAntigravityAffectedClients(req ClientReloadRequest, changedAt time.Ti
 	}
 	// Antigravity 是基于 VS Code 的完整编辑器/IDE：标记为 ClientKindIDEHost，禁止进入批量一键重启且点击重启必须二次确认防未保存编辑丢失
 	if len(deskProcs) > 0 && req.Env.Kind != envscan.KindWSL {
-		launchPath, pfn := pickDesktopLaunchInfo(deskProcs, []string{"antigravity.exe", "antigravity"})
+		launchPath, pfn := pickDesktopLaunchInfo(deskProcs, []string{"antigravity ide.exe", "antigravity ide"})
 		started, pids, startMap, ftMap := summarizeProcessGroup(deskProcs)
 		out = append(out, AffectedRunningClient{
 			ID:                "antigravity_desktop",
 			AgentID:           "antigravity",
 			Kind:              ClientKindIDEHost,
 			DisplayName:       "Antigravity IDE",
-			ProcessName:       primaryProcessName(deskProcs, "Antigravity.exe"),
+			ProcessName:       primaryProcessName(deskProcs, "Antigravity IDE.exe"),
 			HostIDEName:       "Antigravity",
 			PIDs:              pids,
 			PIDStartTimes:     startMap,
@@ -1564,6 +1602,10 @@ func detectExtensionHostAffectedClients(
 		"continue":       "continue.continue-",
 		"cody":           "sourcegraph.cody-ai-",
 		"amazon_q":       "amazonwebservices.amazon-q-vscode-",
+		"amp_ext":        "sourcegraph.amp-",
+		"augment":        "augment.vscode-augment-",
+		"comate":         "baidu.comate-",
+		"twinny":         "rjmacarthy.twinny-",
 	}
 	extPrefix := extPrefixByAgent[agentID]
 	targetHostID := inferIDEHostFromPaths(req.WrittenPaths)
@@ -1720,6 +1762,10 @@ var sharedExeNameAgents = map[string]bool{
 	"zcode_cli":        true,
 	"openclaw":         true,
 	"openclaw_desktop": true,
+	"mimo_code":        true,
+	"mimo_desktop":     true,
+	"zeroclaw":         true,
+	"zeroclaw_desktop": true,
 }
 
 func isSharedExeNameAgent(agentID string) bool {
@@ -2241,4 +2287,49 @@ func parseWindowsFiletimeToTime(ft uint64) time.Time {
 	sec := int64(ns100 / 10_000_000)
 	nsec := int64((ns100 % 10_000_000) * 100)
 	return time.Unix(sec, nsec).UTC()
+}
+
+const codexHomeConflictMessage = "multiple Codex homes changed; restart each manually"
+
+func posixSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func psSingleQuote(s string) string {
+	// PowerShell 也将弯引号视作字符串分隔符。
+	return "'" + strings.NewReplacer("'", "''", "‘", "'+[char]8216+'", "’", "'+[char]8217+'", "‚", "'+[char]8218+'", "‛", "'+[char]8219+'").Replace(s) + "'"
+}
+
+func toWSLUnixCodexHome(env envscan.Environment, daemonHomeDir string) string {
+	raw := strings.TrimSpace(daemonHomeDir)
+	if raw != "" {
+		if _, u, ok := envscan.ToWSLUnixPath(raw); ok && strings.HasPrefix(u, "/") {
+			return strings.TrimRight(u, "/")
+		}
+		if strings.HasPrefix(raw, "/") && !strings.ContainsAny(raw, "\r\n\x00") {
+			return strings.TrimRight(raw, "/")
+		}
+	}
+	if _, u, ok := envscan.ToWSLUnixPath(env.HomeDir); ok && strings.HasPrefix(u, "/") {
+		return strings.TrimRight(u, "/") + "/.codex"
+	}
+	return ""
+}
+
+// 固定目标目录，避免终端自己的 CODEX_HOME 影响目标或被永久改写。
+func formatCodexDaemonManualCommand(env envscan.Environment, daemonHomeDir string, isWSLDaemon bool) string {
+	const baseCmd = "codex app-server daemon restart"
+	if isWSLDaemon || env.Kind == envscan.KindWSL {
+		if target := toWSLUnixCodexHome(env, daemonHomeDir); target != "" {
+			return "CODEX_HOME=" + posixSingleQuote(target) + " " + baseCmd
+		}
+		return ""
+	}
+	if daemonHomeDir == "" {
+		return baseCmd
+	}
+	if env.Kind != envscan.KindWindows {
+		return "CODEX_HOME=" + posixSingleQuote(daemonHomeDir) + " " + baseCmd
+	}
+	return "& { $old = $env:CODEX_HOME; try { $env:CODEX_HOME = " + psSingleQuote(filepath.Clean(daemonHomeDir)) + "; " + baseCmd + " } finally { $env:CODEX_HOME = $old } }"
 }

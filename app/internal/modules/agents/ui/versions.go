@@ -11,6 +11,7 @@ import (
 	"agent_deck/internal/core/uikit"
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -111,7 +112,15 @@ func (m *Module) agentAuthBadge(ag registry.DiscoveredAgent, p uikit.Palette) (s
 			detail = strings.TrimSpace(strings.TrimPrefix(detail, "IdC"))
 		}
 		if detail != "" && !strings.EqualFold(detail, "oauth") && !strings.EqualFold(detail, "Antigravity") && !strings.Contains(strings.ToLower(base), strings.ToLower(detail)) {
-			return p.AccentSoft, p.Accent, base + " · " + uikit.TruncateText(detail, 14)
+			shownDetail := detail
+			if m.privacyMask() {
+				if strings.Contains(shownDetail, "@") {
+					shownDetail = privacy.MaskAccount(shownDetail)
+				} else {
+					shownDetail = privacy.MaskFreeText(shownDetail)
+				}
+			}
+			return p.AccentSoft, p.Accent, base + " · " + uikit.TruncateText(shownDetail, 14)
 		}
 		return p.AccentSoft, p.Accent, base
 	case registry.AuthKindOfficialAPIKey:
@@ -135,7 +144,7 @@ func (m *Module) agentAuthBadge(ag registry.DiscoveredAgent, p uikit.Palette) (s
 	case registry.AuthKindLocalProvider:
 		lbl := i18n.T("t_agents_auth_badge_local")
 		if info.ProviderLabel != "" {
-			lbl += " · " + uikit.TruncateText(info.ProviderLabel, 12)
+			lbl += " · " + uikit.TruncateText(m.maskFreeText(info.ProviderLabel), 12)
 		}
 		return p.CyanSoft, p.Cyan, lbl
 	case registry.AuthKindRelay:
@@ -173,9 +182,9 @@ func (m *Module) agentEffectiveEndpointDisplay(ag registry.DiscoveredAgent) (dis
 		return i18n.T("t_agents_field_endpoint_default"), ""
 	}
 	if strings.HasPrefix(ep, "http://") || strings.HasPrefix(ep, "https://") {
-		return ep, ep
+		return m.maskEndpoint(ep), ep
 	}
-	return ep, ""
+	return m.maskFreeText(ep), ""
 }
 
 func (m *Module) renderEditorAuthDiagnosticCard(p uikit.Palette, ag registry.DiscoveredAgent) {
@@ -229,18 +238,23 @@ func (m *Module) renderEditorAuthDiagnosticCard(p uikit.Palette, ag registry.Dis
 			})
 
 			if info.CredentialSource != "" {
+				credSrc := m.maskPath(m.maskFreeText(info.CredentialSource))
 				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 
 					ui.Text(i18n.T("t_agents_auth_source_label")).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextMuted), s.NoShrink(true))
 
-					ui.Text(info.CredentialSource).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+					ui.Text(credSrc).Style(s.FontSize(p.FS(11)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
 				})
 			}
 			credVal := ""
 			if info.AccountLabel != "" {
 				credVal = m.formatAccountDisplay(info.AccountLabel)
 			} else if info.MaskedCredential != "" {
-				credVal = info.MaskedCredential
+				if m.privacyMask() {
+					credVal = privacy.MaskPlaceholder
+				} else {
+					credVal = info.MaskedCredential
+				}
 			}
 			if credVal != "" {
 				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
@@ -798,10 +812,10 @@ func (m *Module) renderAgentUpdateModal(p uikit.Palette) {
 			}))
 
 			title := i18n.T("t_agents_ver_modal_title")
-			ui.Column().Key("agent-upd-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(34), uikit.ModalMotion).PassThrough(true).Children(func() {
+			ui.Column().Key("agent-upd-center-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(34), uikit.EditorModalMotion).PassThrough(true).Children(func() {
 				panel := ui.Column().Key("agent-upd-panel").Selectable().Style(s.Width(m.coreModalWidthFunc(540, 40)), s.Overflow(s.Clip)).
 						Modal().Role(ui.RoleDialog).Label(title)
-					uikit.StyleFloatingPanel(panel, p, 13, false)
+					styleAgentDialog(panel, p, 13)
 					panel.Children(func() {
 						ui.DynamicOn(func() agentUpdateModalBodyKey {
 							m.modalRev.Track()
@@ -981,6 +995,22 @@ func (m *Module) renderAgentUpdateModal(p uikit.Palette) {
 									m.checkSingleAgentVersionAsync(ag)
 									m.bumpVersions()
 								})
+
+								if ag.Spec.Install != nil && len(ag.Spec.Install.Methods) > 0 && !isAgentRemoteSFTP(ag) {
+									uikit.RenderPillButton(p, "aupd-reinstall", uikit.IconDownload, i18n.T("t_agents_inst_btn_reinstall"), false, func() {
+										m.agentUpdateModal.Open = false
+										m.bumpModal()
+										m.OpenAgentInstallModal(ag.Spec, ag.Env.ID)
+									})
+								}
+
+								if !isAgentRemoteSFTP(ag) {
+									uikit.RenderDangerAction(p, "aupd-uninstall", uikit.IconTrash, i18n.T("t_agents_uninst_btn_short"), func() {
+										m.agentUpdateModal.Open = false
+										m.bumpModal()
+										m.OpenAgentUninstallModal(ag)
+									})
+								}
 
 								ui.Spacer()
 								uikit.RenderPillButton(p, "aupd-cancel", nil, i18n.T("t_agents_action_close"), false, func() {

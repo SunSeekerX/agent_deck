@@ -26,8 +26,8 @@ $stagePortable = Join-Path $stagePortableRoot 'agent_deck'
 $distDir = if ([string]::IsNullOrWhiteSpace($OutDir)) { Join-Path $rootDir 'dist' } else { $OutDir }
 New-Item -ItemType Directory -Path $stageInstall, $stagePortable, $distDir -Force | Out-Null
 
-$portableZipName = "agent_deck_v${version}_windows_amd64_portable.zip"
-$installerExeName = "agent_deck_v${version}_windows_amd64_setup.exe"
+$portableZipName = "agent_deck_v${version}_win64_portable.zip"
+$installerExeName = "agent_deck_v${version}_win64_setup.exe"
 $portableZipPath = Join-Path $distDir $portableZipName
 $installerExePath = Join-Path $distDir $installerExeName
 $sumsPath = Join-Path $distDir 'SHA256SUMS.txt'

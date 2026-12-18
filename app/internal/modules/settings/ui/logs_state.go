@@ -14,6 +14,7 @@ import (
 	registry "agent_deck/internal/drivers/agents"
 	"agent_deck/internal/kit/applog"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/privacy"
 	"agent_deck/internal/kit/uistore"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -52,6 +53,7 @@ type logsUIState struct {
 	liveCacheBuffered      int
 	liveCacheLevel         string
 	liveCacheQuery         string
+	liveCachePrivacyMask   bool
 	liveCacheEntries       []applog.Entry
 	liveCacheLines         []string
 	liveCacheRows          []liveLogRow
@@ -471,11 +473,13 @@ func (m *Controller) filteredLiveLogsWithLines() ([]applog.Entry, []string) {
 			m.logs.liveCachePausedFirst == firstSeq &&
 			m.logs.liveCachePausedLast == lastSeq &&
 			m.logs.liveCacheLevel == m.logs.LevelFilter &&
-			m.logs.liveCacheQuery == m.logs.SearchQuery {
+			m.logs.liveCacheQuery == m.logs.SearchQuery &&
+			m.logs.liveCachePrivacyMask == m.privacyMask() {
 			return m.logs.liveCacheEntries, m.logs.liveCacheLines
 		}
+		masked := m.privacyMask()
 		entries := filterEntriesClientSide(m.logs.PausedSnapshot, m.logs.LevelFilter, m.logs.SearchQuery)
-		lines := buildCompactLogLines(entries)
+		lines := buildCompactLogLines(entries, masked)
 		rows := buildLiveLogRows(entries, lines)
 		m.logs.liveCacheValid = true
 		m.logs.liveCachePaused = true
@@ -485,6 +489,7 @@ func (m *Controller) filteredLiveLogsWithLines() ([]applog.Entry, []string) {
 		m.logs.liveCachePausedLast = lastSeq
 		m.logs.liveCacheLevel = m.logs.LevelFilter
 		m.logs.liveCacheQuery = m.logs.SearchQuery
+		m.logs.liveCachePrivacyMask = masked
 		m.logs.liveCacheEntries = entries
 		m.logs.liveCacheLines = lines
 		m.logs.liveCacheRows = rows
@@ -492,12 +497,14 @@ func (m *Controller) filteredLiveLogsWithLines() ([]applog.Entry, []string) {
 	}
 
 	stats := applog.LiveMemoryStats()
+	masked := m.privacyMask()
 	if m.logs.liveCacheValid &&
 		!m.logs.liveCachePaused &&
 		m.logs.liveCacheTotalSeq == stats.TotalLogged &&
 		m.logs.liveCacheBuffered == stats.BufferedEntries &&
 		m.logs.liveCacheLevel == m.logs.LevelFilter &&
-		m.logs.liveCacheQuery == m.logs.SearchQuery {
+		m.logs.liveCacheQuery == m.logs.SearchQuery &&
+		m.logs.liveCachePrivacyMask == masked {
 		return m.logs.liveCacheEntries, m.logs.liveCacheLines
 	}
 
@@ -522,7 +529,7 @@ func (m *Controller) filteredLiveLogsWithLines() ([]applog.Entry, []string) {
 		f.ExactOnly = true
 	}
 	entries := applog.Recent(f)
-	lines := buildCompactLogLines(entries)
+	lines := buildCompactLogLines(entries, masked)
 	rows := buildLiveLogRows(entries, lines)
 	m.logs.liveCacheValid = true
 	m.logs.liveCachePaused = false
@@ -530,6 +537,7 @@ func (m *Controller) filteredLiveLogsWithLines() ([]applog.Entry, []string) {
 	m.logs.liveCacheBuffered = stats.BufferedEntries
 	m.logs.liveCacheLevel = m.logs.LevelFilter
 	m.logs.liveCacheQuery = m.logs.SearchQuery
+	m.logs.liveCachePrivacyMask = masked
 	m.logs.liveCacheEntries = entries
 	m.logs.liveCacheLines = lines
 	m.logs.liveCacheRows = rows
@@ -556,7 +564,7 @@ func buildLiveLogRows(entries []applog.Entry, lines []string) []liveLogRow {
 	return rows
 }
 
-func buildCompactLogLines(entries []applog.Entry) []string {
+func buildCompactLogLines(entries []applog.Entry, masked bool) []string {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -565,6 +573,9 @@ func buildCompactLogLines(entries []applog.Entry) []string {
 		line := e.Message
 		if attrStr := formatCompactLogAttrs(e.Attrs); attrStr != "" {
 			line += "  " + attrStr
+		}
+		if masked {
+			line = privacy.MaskFreeText(privacy.MaskPath(line))
 		}
 		lines[i] = line
 	}

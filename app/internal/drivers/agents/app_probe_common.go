@@ -27,6 +27,9 @@ var editorLauncherOnlyAgents = map[string]bool{
 	"cursor":   true,
 	"zed":      true,
 	"windsurf": true,
+	"trae":     true,
+	"qoder":    true,
+	"void":     true,
 }
 
 func isDesktopOrIDECategory(category string) bool {
@@ -208,6 +211,7 @@ func buildWSLCLIDirIndex(env envscan.Environment, pathEnv string) *wslCLIDirInde
 	}
 	for _, rel := range [][]string{
 		{".gemini", "antigravity-cli", "bin"},
+		{".gemini", "bin"},
 		{".local", "bin"},
 		{".grok", "bin"},
 		{".opencode", "bin"},
@@ -264,6 +268,12 @@ func buildWSLCLIDirIndex(env envscan.Environment, pathEnv string) *wslCLIDirInde
 func probeWSLCLIPathForSpec(env envscan.Environment, spec AgentSpec) string {
 	for _, cmd := range specCLICommands(spec) {
 		if p := probeWSLCLIPath(env, cmd); p != "" {
+			if strings.EqualFold(spec.ID, "every_code") && strings.EqualFold(cmd, "code") {
+				low := strings.ToLower(strings.ReplaceAll(p, `\`, "/"))
+				if strings.Contains(low, "microsoft vs code") || strings.Contains(low, "/vscode/") || strings.Contains(low, "/vscode-server/") {
+					continue
+				}
+			}
 			return p
 		}
 	}
@@ -305,6 +315,7 @@ func probeWSLCLIPath(env envscan.Environment, cliCmd string) string {
 	}
 	candidates := []string{
 		env.JoinHome(".gemini", "antigravity-cli", "bin", cmd),
+		env.JoinHome(".gemini", "bin", cmd),
 		env.JoinHome(".local", "bin", cmd),
 		env.JoinHome(".grok", "bin", cmd),
 		env.JoinHome(".opencode", "bin", cmd),

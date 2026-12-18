@@ -35,6 +35,24 @@ type mcpModalState struct {
 	ErrMsg      string
 }
 
+type mcpSyncRiskItem struct {
+	ServerID   string
+	ServerName string
+	Summary    string
+}
+
+// mcpSyncPreviewModalState holds the full-sync change preview and opt-in removal modal state.
+type mcpSyncPreviewModalState struct {
+	Open            bool
+	Loading         bool
+	Executing       bool
+	PlanSeq         uint64
+	Env             envscan.Environment
+	Plan            syncmgr.MCPSyncPlan
+	IncludeRemovals bool // defaults to false; unchecked tools keep existing entries unless explicitly opted in
+	RiskyServers    []mcpSyncRiskItem
+}
+
 // mcpSecurityUIState holds MCP target env, audit cache, paste/template modals,
 // Skills creation/distribution, project assets cache, and Hooks & Permissions Security state.
 type mcpSecurityUIState struct {
@@ -218,7 +236,7 @@ func (ctrl *Controller) SetProjectFolders(folders []ProjectFolder) {
 // OpenAddMCPModal opens the Add MCP Server modal.
 func (ctrl *Controller) OpenAddMCPModal() {
 	st := ctrl.ensureMCPSecUI()
-	st.ModalRevealSecrets = true
+	st.ModalRevealSecrets = false
 	st.ModalHydratedOpen = true
 	st.ModalHydratedIdx = -1
 	ctrl.mcpModal = mcpModalState{Open: true, EditIndex: -1, Transport: "stdio"}
@@ -264,13 +282,13 @@ func (ctrl *Controller) OpenNewSkillModal() {
 func (ctrl *Controller) syncFromHostSources() {
 	if ctrl.host != nil {
 		if cfgMCP := ctrl.host.Config().MCPServers; len(cfgMCP) > 0 {
-			ctrl.mcpServers = append([]appcfg.MCPServerConfig(nil), cfgMCP...)
+			ctrl.mcpServers = cloneConfiguredMCPServers(cfgMCP)
 		}
 	}
 	if port, ok := ctrl.agentRuntime(); ok && port != nil {
 		if len(ctrl.mcpServers) == 0 {
 			if list := port.MCPServers(); len(list) > 0 {
-				ctrl.mcpServers = append([]appcfg.MCPServerConfig(nil), list...)
+				ctrl.mcpServers = cloneConfiguredMCPServers(list)
 			}
 		}
 		if len(ctrl.ruleFiles) == 0 {
@@ -727,7 +745,7 @@ func isSensitiveMCPKey(key string) bool {
 	if upper == "" {
 		return false
 	}
-	for _, tok := range []string{"TOKEN", "KEY", "SECRET", "PASSWORD", "PASSWD", "AUTH", "CREDENTIAL", "BEARER"} {
+	for _, tok := range []string{"TOKEN", "KEY", "SECRET", "PASSWORD", "PASSWD", "AUTH", "CREDENTIAL", "BEARER", "COOKIE"} {
 		if strings.Contains(upper, tok) {
 			return true
 		}
@@ -906,10 +924,8 @@ func (ctrl *Controller) syncMCPModalOnOpen() {
 		if strings.TrimSpace(ctrl.mcpModal.HeadersText) == "" && len(srv.Headers) > 0 {
 			ctrl.mcpModal.HeadersText = formatMCPKVLines(srv.Headers, ": ", true)
 		}
-		st.ModalRevealSecrets = !hasSensitiveMCPMap(srv.Env) && !hasSensitiveMCPMap(srv.Headers)
-	} else {
-		st.ModalRevealSecrets = true
 	}
+	st.ModalRevealSecrets = false
 }
 
 func (ctrl *Controller) openMCPEditor(idx int) {
@@ -931,7 +947,7 @@ func (ctrl *Controller) openMCPEditor(idx int) {
 	}
 	st.ModalHydratedOpen = true
 	st.ModalHydratedIdx = idx
-	st.ModalRevealSecrets = !hasSensitiveMCPMap(srv.Env) && !hasSensitiveMCPMap(srv.Headers)
+	st.ModalRevealSecrets = false
 	ctrl.modalRev.Bump()
 }
 
@@ -946,6 +962,13 @@ func (ctrl *Controller) commitMCPModal() {
 	parsedArgs := splitCommandArgs(ctrl.mcpModal.ArgsText)
 	parsedEnv := parseMCPEnvLines(ctrl.mcpModal.EnvText)
 	parsedHeaders := parseMCPHeaderLines(ctrl.mcpModal.HeadersText)
+	if idx := ctrl.mcpModal.EditIndex; idx >= 0 && idx < len(ctrl.mcpServers) {
+		prev := ctrl.mcpServers[idx]
+		if prev.URL != strings.TrimSpace(ctrl.mcpModal.URL) && len(prev.Headers) > 0 {
+			resolved := syncmgr.ResolveMCPServerSecrets(prev)
+			parsedHeaders = syncmgr.HeadersForEndpoint(prev.URL, ctrl.mcpModal.URL, resolved.Headers, parsedHeaders)
+		}
+	}
 	if !ctrl.isDemo() {
 		parsedEnv = protectMCPMap(parsedEnv)
 		parsedHeaders = protectMCPMap(parsedHeaders)
@@ -958,6 +981,9 @@ func (ctrl *Controller) commitMCPModal() {
 		existing.Transport = firstNonEmpty(ctrl.mcpModal.Transport, "stdio")
 		existing.Command = strings.TrimSpace(ctrl.mcpModal.Command)
 		existing.Args = parsedArgs
+		if existing.URL != strings.TrimSpace(ctrl.mcpModal.URL) {
+			existing.Headers = nil
+		}
 		existing.URL = strings.TrimSpace(ctrl.mcpModal.URL)
 		if hydrated || strings.TrimSpace(ctrl.mcpModal.EnvText) != "" {
 			existing.Env = parsedEnv
@@ -966,7 +992,7 @@ func (ctrl *Controller) commitMCPModal() {
 			existing.Headers = parsedHeaders
 		}
 		ctrl.mcpServers[ctrl.mcpModal.EditIndex] = existing
-		ctrl.mcpModal.Open = false
+		ctrl.closeMCPModal()
 		st.ModalHydratedOpen = false
 		st.ModalHydratedIdx = -2
 		ctrl.saveMCPServersToConfig()
@@ -988,7 +1014,7 @@ func (ctrl *Controller) commitMCPModal() {
 		EnabledAgents: map[string]bool{"claude": true, "codex": true},
 	}
 	ctrl.mcpServers = append(ctrl.mcpServers, srv)
-	ctrl.mcpModal.Open = false
+	ctrl.closeMCPModal()
 	st.ModalHydratedOpen = false
 	st.ModalHydratedIdx = -2
 	ctrl.saveMCPServersToConfig()
@@ -1108,21 +1134,179 @@ func (ctrl *Controller) syncSingleMCPAsync(srv appcfg.MCPServerConfig, agentID s
 	}()
 }
 
-func (ctrl *Controller) syncAllMCPAsync() {
+func (ctrl *Controller) collectMCPSyncRisks(servers []appcfg.MCPServerConfig) []mcpSyncRiskItem {
+	st := ctrl.ensureMCPSecUI()
+	var risky []mcpSyncRiskItem
+	for _, srv := range servers {
+		if srv.Disabled {
+			continue
+		}
+		key := firstNonEmpty(srv.ID, srv.Name)
+		if res, ok := st.AuditResults[key]; ok && syncmgr.HasHighMCPAuditSecurityRisks(res) {
+			risky = append(risky, mcpSyncRiskItem{
+				ServerID:   key,
+				ServerName: firstNonEmpty(srv.Name, key),
+				Summary:    formatMCPAuditRiskSummary(res),
+			})
+		}
+	}
+	return risky
+}
+
+func buildDemoMCPSyncPlan(servers []appcfg.MCPServerConfig, env envscan.Environment, agents []string) syncmgr.MCPSyncPlan {
+	locked := make([]appcfg.MCPServerConfig, len(servers))
+	for i, srv := range servers {
+		locked[i] = deepCloneMCPServer(srv)
+	}
+	plan := syncmgr.MCPSyncPlan{
+		EnvID:    env.ID,
+		EnvLabel: firstNonEmpty(env.Label, env.ID),
+		Env:      env,
+		Agents:   append([]string(nil), agents...),
+		Servers:  locked,
+	}
+	byAgentMap := make(map[string]*syncmgr.MCPAgentSyncPlan)
+	for _, srv := range locked {
+		if srv.Disabled {
+			continue
+		}
+		srvID := firstNonEmpty(srv.ID, srv.Name)
+		srvName := firstNonEmpty(srv.Name, srvID)
+		for _, agID := range agents {
+			if !srv.EnabledAgents[agID] {
+				continue
+			}
+			targetPath, _, _ := syncmgr.MCPTargetPath(agID, env)
+			item := syncmgr.MCPPlannedItem{
+				AgentID:    agID,
+				AgentName:  shortAgentName(agID),
+				TargetPath: targetPath,
+				ServerID:   srvID,
+				ServerName: srvName,
+				Action:     syncmgr.MCPPlanAdd,
+			}
+			plan.Adds = append(plan.Adds, item)
+			agPlan, ok := byAgentMap[agID]
+			if !ok {
+				agPlan = &syncmgr.MCPAgentSyncPlan{
+					AgentID:    agID,
+					AgentName:  shortAgentName(agID),
+					TargetPath: targetPath,
+				}
+				byAgentMap[agID] = agPlan
+			}
+			agPlan.Adds = append(agPlan.Adds, item)
+		}
+	}
+	for _, agID := range agents {
+		if agPlan, ok := byAgentMap[agID]; ok {
+			plan.ByAgent = append(plan.ByAgent, *agPlan)
+		}
+	}
+	return plan
+}
+
+// OpenSyncAllMCPPreview computes a read-only sync diff plan in the background and opens the preview confirmation modal.
+func (ctrl *Controller) OpenSyncAllMCPPreview() {
 	env := ctrl.mcpSelectedTargetEnv()
+	agents := syncmgr.SupportedMCPAgents()
+	servers := make([]appcfg.MCPServerConfig, 0, len(ctrl.mcpServers))
+	for _, srv := range ctrl.mcpServers {
+		servers = append(servers, deepCloneMCPServer(srv))
+	}
+	risky := ctrl.collectMCPSyncRisks(servers)
+	seq := ctrl.syncPreview.PlanSeq + 1
+
 	if ctrl.isDemo() {
-		ctrl.toast(i18n.T("t_mcp_toast_demo_sync_all"), i18n.Tf("t_mcp_toast_demo_sync_all_desc", i18n.Args{"count": len(ctrl.mcpServers)}), "success")
+		ctrl.syncPreview = mcpSyncPreviewModalState{
+			Open:            true,
+			Loading:         false,
+			Executing:       false,
+			PlanSeq:         seq,
+			Env:             env,
+			Plan:            buildDemoMCPSyncPlan(servers, env, agents),
+			IncludeRemovals: false,
+			RiskyServers:    risky,
+		}
+		ctrl.modalRev.Bump()
 		return
 	}
-	servers := make([]appcfg.MCPServerConfig, 0, len(ctrl.mcpServers))
-	for _, s := range ctrl.mcpServers {
+
+	ctrl.syncPreview = mcpSyncPreviewModalState{
+		Open:            true,
+		Loading:         true,
+		Executing:       false,
+		PlanSeq:         seq,
+		Env:             env,
+		IncludeRemovals: false,
+		RiskyServers:    risky,
+	}
+	ctrl.modalRev.Bump()
+
+	go func() {
+		plan := syncmgr.PlanSyncAllMCP(servers, env, agents)
+		ctrl.updateUI(func() {
+			if !ctrl.syncPreview.Open || ctrl.syncPreview.PlanSeq != seq {
+				return
+			}
+			ctrl.syncPreview.Loading = false
+			ctrl.syncPreview.Plan = plan
+		})
+	}()
+}
+
+// commitSyncAllMCPPreview executes the locked preview plan with the explicit RemoveUnchecked choice.
+func (ctrl *Controller) commitSyncAllMCPPreview() {
+	st := &ctrl.syncPreview
+	if !st.Open || st.Loading || st.Executing {
+		return
+	}
+	plan := st.Plan
+	removeUnchecked := st.IncludeRemovals && plan.HasRemovals()
+	st.Open = false
+	st.Executing = false
+	ctrl.modalRev.Bump()
+	ctrl.executeSyncAllMCPPlanAsync(plan, removeUnchecked)
+}
+
+func (ctrl *Controller) executeSyncAllMCPPlanAsync(plan syncmgr.MCPSyncPlan, removeUnchecked bool) {
+	env := plan.Env
+	if env.ID == "" {
+		env = ctrl.mcpSelectedTargetEnv()
+		plan.Env = env
+	}
+	if ctrl.isDemo() {
+		ctrl.toast(i18n.T("t_mcp_toast_demo_sync_all"), i18n.Tf("t_mcp_toast_demo_sync_all_desc", i18n.Args{"count": len(plan.Servers)}), "success")
+		return
+	}
+	servers := make([]appcfg.MCPServerConfig, 0, len(plan.Servers))
+	for _, s := range plan.Servers {
 		servers = append(servers, deepCloneMCPServer(s))
 	}
+	agents := append([]string(nil), plan.Agents...)
+	if len(agents) == 0 {
+		agents = syncmgr.SupportedMCPAgents()
+	}
+	lockedPlan := plan
+	lockedPlan.Env = env
+	lockedPlan.Servers = servers
+	lockedPlan.Agents = agents
+	lockedPlan.Removes = append([]syncmgr.MCPPlannedItem(nil), plan.Removes...)
+	seq := ctrl.syncPreview.PlanSeq
 	snapDir := ctrl.snapDir()
 	dataDir := ctrl.dataDir()
 	maxSnaps := ctrl.cfg().EffectiveMaxSnapshots()
 	go func() {
-		reports := syncmgr.SyncAllMCP(servers, env, snapDir, maxSnaps)
+		reports := syncmgr.ExecuteMCPSyncPlan(lockedPlan, snapDir, maxSnaps, removeUnchecked)
+		if len(reports) == 1 && reports[0].Action == "conflict" {
+			ctrl.updateUI(func() {
+				ctrl.toast(i18n.T("t_mcp_toast_sync_failed"), reports[0].Error, "warning")
+				if ctrl.syncPreview.PlanSeq == seq && !ctrl.syncPreview.Open && ctrl.mcpSelectedTargetEnv().ID == env.ID {
+					ctrl.OpenSyncAllMCPPreview()
+				}
+			})
+			return
+		}
 		okCnt, failCnt := 0, 0
 		var firstErr string
 		loggedTargets := map[string]bool{}
@@ -1200,6 +1384,10 @@ func (ctrl *Controller) syncAllMCPAsync() {
 					"fail": failCnt,
 					"err":  firstErr,
 				}), "warning")
+			} else if okCnt == 0 {
+				ctrl.toast(i18n.T("t_mcp_toast_sync_all_up_to_date"), i18n.Tf("t_mcp_toast_sync_all_up_to_date_desc", i18n.Args{
+					"env": shortEnvChipLabel(env),
+				}), "info")
 			} else {
 				ctrl.toast(i18n.T("t_mcp_toast_sync_all_done"), i18n.Tf("t_mcp_toast_sync_all_done_desc", i18n.Args{"count": okCnt}), "success")
 			}
@@ -2176,6 +2364,14 @@ func cloneStringMap(src map[string]string) map[string]string {
 	return dst
 }
 
+func cloneConfiguredMCPServers(src []appcfg.MCPServerConfig) []appcfg.MCPServerConfig {
+	out := make([]appcfg.MCPServerConfig, len(src))
+	for i, srv := range src {
+		out[i] = deepCloneMCPServer(srv)
+	}
+	return out
+}
+
 func deepCloneMCPServer(src appcfg.MCPServerConfig) appcfg.MCPServerConfig {
 	dst := src
 	if len(src.Args) > 0 {
@@ -2186,7 +2382,8 @@ func deepCloneMCPServer(src appcfg.MCPServerConfig) appcfg.MCPServerConfig {
 	if len(src.EnabledAgents) > 0 {
 		dst.EnabledAgents = make(map[string]bool, len(src.EnabledAgents))
 		for k, v := range src.EnabledAgents {
-			dst.EnabledAgents[k] = v
+			canonical := syncmgr.NormalizeAgentID(k)
+			dst.EnabledAgents[canonical] = dst.EnabledAgents[canonical] || v
 		}
 	}
 	return dst

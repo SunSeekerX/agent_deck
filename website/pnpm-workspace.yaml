@@ -1,3 +1,8 @@
 allowBuilds:
   esbuild: true
   '@tailwindcss/oxide': true
+minimumReleaseAgeExclude:
+  - '@types/react@19.3.4'
+  - lucide-react@1.92.0
+  - magic-string@1.5.0
+  - vite@8.4.3

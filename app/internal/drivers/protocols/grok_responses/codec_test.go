@@ -2,6 +2,7 @@ package grokresponses_test
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -98,5 +99,62 @@ func TestGrokResponsesSameProtocolZeroCopyFastPath(t *testing.T) {
 	sanitized := gc.PatchSameProtocolBody(withStop, "grok-4.5", "grok-4.5")
 	if strings.Contains(string(sanitized), `"stop"`) {
 		t.Fatalf("expected stop stripped for grok-4.5, got %s", sanitized)
+	}
+
+	// grok-4.6 strips stop/penalties and normalizes reasoning input status & content type.
+	grok46 := []byte(`{"model":"grok-4.6","presence_penalty":0.4,"stop":["END"],"input":[{"type":"reasoning","status":"completed","content":[{"text":"step"}]}]}`)
+	san46 := gc.PatchSameProtocolBody(grok46, "grok-4.6", "grok-4.6")
+	s46 := string(san46)
+	if strings.Contains(s46, `"presence_penalty"`) || strings.Contains(s46, `"stop"`) || strings.Contains(s46, `"status"`) || !strings.Contains(s46, `"type":"reasoning_text"`) {
+		t.Fatalf("unexpected grok-4.6 sanitized body: %s", s46)
+	}
+
+	// OIDC cli-chat-proxy.grok.com gets required token-auth + version-gate headers and forwards x-grok-* headers.
+	req, _ := http.NewRequest(http.MethodPost, "https://cli-chat-proxy.grok.com/v1/responses", nil)
+	in := http.Header{}
+	in.Set("x-grok-conv-id", "conv_7")
+	gc.ApplyUpstreamHeaders(req, in, ir.UpstreamSpec{BaseURL: "https://cli-chat-proxy.grok.com/v1", APIKey: "oidc-tok"}, true, true)
+	if req.Header.Get("X-XAI-Token-Auth") != "xai-grok-cli" ||
+		req.Header.Get("x-authenticateresponse") != "authenticate-response" ||
+		req.Header.Get("x-grok-conv-id") != "conv_7" ||
+		req.Header.Get("x-grok-client-version") == "" ||
+		req.Header.Get("x-grok-client-identifier") != "grok-shell" ||
+		req.Header.Get("x-grok-client-mode") != "headless" {
+		t.Fatalf("unexpected grok OIDC proxy headers: %+v", req.Header)
+	}
+
+	// Explicit incoming x-grok-client-version must not be overwritten by default.
+	reqCustom, _ := http.NewRequest(http.MethodPost, "https://cli-chat-proxy.grok.com/v1/responses", nil)
+	inCustom := http.Header{}
+	inCustom.Set("x-grok-client-version", "2.3.4")
+	gc.ApplyUpstreamHeaders(reqCustom, inCustom, ir.UpstreamSpec{BaseURL: "https://cli-chat-proxy.grok.com/v1", APIKey: "oidc-tok"}, true, true)
+	if reqCustom.Header.Get("x-grok-client-version") != "2.3.4" {
+		t.Fatalf("expected explicit x-grok-client-version preserved, got %q", reqCustom.Header.Get("x-grok-client-version"))
+	}
+
+	// Pool auth ExtraHeaders must NEVER overwrite client-supplied version, identifier, or interactive mode.
+	reqPool, _ := http.NewRequest(http.MethodPost, "https://cli-chat-proxy.grok.com/v1/responses", nil)
+	inPool := http.Header{}
+	inPool.Set("x-grok-client-version", "2.9.0")
+	inPool.Set("x-grok-client-identifier", "grok-desktop")
+	inPool.Set("x-grok-client-mode", "interactive")
+	gc.ApplyUpstreamHeaders(reqPool, inPool, ir.UpstreamSpec{
+		BaseURL: "https://cli-chat-proxy.grok.com/v1",
+		APIKey:  "oidc-tok",
+		ExtraHeaders: map[string]string{
+			"X-XAI-Token-Auth":       "xai-grok-cli",
+			"x-authenticateresponse": "authenticate-response",
+		},
+	}, true, true)
+	if reqPool.Header.Get("x-grok-client-version") != "2.9.0" ||
+		reqPool.Header.Get("x-grok-client-identifier") != "grok-desktop" ||
+		reqPool.Header.Get("x-grok-client-mode") != "interactive" {
+		t.Fatalf("pool ExtraHeaders overwrote incoming Grok client headers: %+v", reqPool.Header)
+	}
+
+	// PatchSameProtocolBody strips foreign anth_sig: reasoning items on same-protocol Grok failover.
+	grokFailover := []byte(`{"model":"grok-4.7","input":[{"type":"reasoning","encrypted_content":"anth_sig:Eq0B_claude"},{"type":"message","role":"user","content":"hi"}]}`)
+	if patched := string(gc.PatchSameProtocolBody(grokFailover, "grok-4.7", "grok-4.7")); strings.Contains(patched, "anth_sig:") {
+		t.Fatalf("Grok PatchSameProtocolBody leaked anth_sig: %s", patched)
 	}
 }

@@ -112,7 +112,7 @@ func NormalizeUserTarget(raw string) (ProbeTarget, error) {
 	}
 	u, err := url.Parse(s)
 	if err != nil || strings.TrimSpace(u.Host) == "" {
-		return ProbeTarget{}, i18n.NewError("t_err_net_invalid_url", "Invalid URL format: {url}", i18n.Args{"url": raw}, nil)
+		return ProbeTarget{}, i18n.NewError("t_err_net_invalid_url", "Invalid URL format: {url}", i18n.Args{"url": RedactURLForSnapshot(raw)}, nil)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return ProbeTarget{}, i18n.NewError("t_err_net_invalid_scheme", "Only http and https protocols are supported", nil, nil)
